@@ -749,6 +749,12 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 # (tests/repro/enc-inter-d0.md5 and enc-inter-motion.md5, the latter made by the bite-3 encoder before any bite-4
 # change). A _flip case alternates two pictures, A B A B ...: lossless, every cell after the second picture must be off
 # the picture two back — LAST2, or the key frame as GOLDEN — the only exact prediction there is.
+#
+# With the intra bit (128, 0.8.9 bite 1) an inter frame's block may be intra, chosen by RD against the inter
+# candidates, so "every cell inter" holds only without it, and so do the md5 anchors. A _cut case is a scene cut
+# (testsrc2, then mandelbrot); a _cutflat case is a testsrc2 picture then pictures of flat grey, every sample exactly
+# half the range: lossless, the first inter frame's only exact prediction is intra (DC_PRED), so a whole frame's worth
+# of cells must be intra.
 PAN_VF="scroll=horizontal=0.013:vertical=0.006"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
 intmono_99x61_q100_b3_f4 int420_99x61_q30_b3_f4 int420b12_64x64_q40_b12_f3 int420_17x9_q50_b3_f5 \
@@ -761,7 +767,11 @@ int420_176x144_q60_b3_f4_pan_d63 \
 int420_176x144_q60_b6_f6_pan_d96 int420ll_176x144_q0_b9_f5_pan_d96 int444_160x120_q90_b6_f5_pan_d96 \
 int422b10_72x40_q80_b3_f5_pan_d96 intmono_99x61_q100_b3_f5_pan_d96 int420_352x288_q60_b15_f4_pan_s128_d96 \
 int444b10ll_96x64_q0_b9_f4_pan_s128_d96 int420_176x144_q60_b6_f5_pan_d64 int420_176x144_q60_b3_f5_pan_d127 \
-int420_64x64_q60_b6_f18_pan_d96 int420ll_176x144_q0_b6_f5_flip_d96 int420_176x144_q60_b6_f6_flip_d96"
+int420_64x64_q60_b6_f18_pan_d96 int420ll_176x144_q0_b6_f5_flip_d96 int420_176x144_q60_b6_f6_flip_d96 \
+int420_176x144_q60_b6_f6_pan_d224 int420ll_176x144_q0_b9_f5_pan_d224 int444_160x120_q90_b6_f5_pan_d224 \
+int422b10_72x40_q80_b3_f5_pan_d224 intmono_99x61_q100_b3_f5_pan_d224 int420_352x288_q60_b15_f4_pan_s128_d224 \
+int444b10ll_96x64_q0_b9_f4_pan_s128_d224 int420_176x144_q60_b6_f6_cut_d224 int420ll_176x144_q0_b6_f4_cutflat_d192 \
+int420_176x144_q60_b6_f5_pan_d128 int420_176x144_q60_b3_f5_pan_d255"
 # the vector probe's output on stdin: 1 when every inter frame k (the k-th after the key frame) points LAST_FRAME at slot
 # ( k - 1 ) mod 3, LAST2 at ( k - 2 ) mod 3, LAST3 at k mod 3 and the other four at slot 3 (GOLDEN), and refreshes slot
 # k mod 3 and, when 16 divides k, slot 3 — the encoder's reference structure (0.8.8 bite 4) — else 0
@@ -785,6 +795,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
         case "$tk" in
             pan) vf="$PAN_VF"; pan=1 ;;
             flip) flip=1 ;;
+            cut) flip=2 ;;
+            cutflat) flip=3 ;;
             s128) sb=128; sbw=1 ;;
             d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]) dec="${tk#d}" ;;
             "") ;;
@@ -803,7 +815,24 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
     esac
     rm -f "${WORK:?}/$n.ivf" "${WORK:?}/$n.src.yuv" "${WORK:?}/$n.ll.yuv" build/enc-input.yuv build/enc-input.cfg \
       build/enc-out.ivf
-    if [ "$flip" = "1" ]; then
+    if [ "$flip" = "2" ] || [ "$flip" = "3" ]; then
+        # a scene cut: testsrc2 for half the pictures, then mandelbrot (cut) — or one testsrc2 picture, then pictures of
+        # flat grey, every sample exactly half the range (cutflat), written byte for byte
+        local half=$((fr / 2))
+        if [ "$flip" = "3" ]; then half=1; fi
+        ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=${w}x${h}:rate=30" -frames:v "$half" -pix_fmt "$pf" \
+            -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+        if [ "$flip" = "2" ]; then
+            ffmpeg -loglevel error -y -f lavfi -i "mandelbrot=size=${w}x${h}:rate=30" -frames:v $((fr - half)) \
+                -pix_fmt "$pf" -f rawvideo "$WORK/$n.b.yuv" 2>/dev/null \
+                || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+            cat "$WORK/$n.b.yuv" >> "$WORK/$n.src.yuv"
+        else
+            if [ "$bd" != "8" ]; then echo "  $n: SETUP FAILED (cutflat is 8-bit only)"; fail=$((fail+1)); return; fi
+            local fsz=$(( $(stat -c %s "$WORK/$n.src.yuv") * (fr - 1) ))
+            head -c "$fsz" /dev/zero | tr '\0' '\200' >> "$WORK/$n.src.yuv"
+        fi
+    elif [ "$flip" = "1" ]; then
         # A B A B ...: a testsrc2 picture and a mandelbrot picture, alternating (even sizes: testsrc2 rounds odd ones)
         ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=${w}x${h}:rate=30" -frames:v 1 -pix_fmt "$pf" \
             -f rawvideo "$WORK/$n.a.yuv" 2>/dev/null && ffmpeg -loglevel error -y -f lavfi \
@@ -840,12 +869,21 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
     nmov=$(echo "$out" | sed -n 's/^INTER .* moving=\([0-9]*\) .*/\1/p')
     nsub=$(echo "$out" | sed -n 's/^INTER .* subpel=\([0-9]*\) .*/\1/p')
     nskip=$(echo "$out" | sed -n 's/^INTER .* skip=\([0-9]*\).*/\1/p')
-    if [ "${nint:-}" != "$((fr - 1))" ] || [ -z "$cells" ] || [ "$cells" -le 0 ] || [ "${ninter:-}" != "$cells" ]; then
+    if [ "${nint:-}" != "$((fr - 1))" ] || [ -z "$cells" ] || [ "$cells" -le 0 ] \
+      || { [ $((dec & 128)) -eq 0 ] && [ "${ninter:-}" != "$cells" ]; }; then
         echo "  $n: SETUP FAILED (the decoder reads ${nint:-?} INTER_FRAMEs of $((fr - 1)), ${ninter:-?} inter" \
           "cells of ${cells:-?}: not the sequence the case names, it would prove nothing)"
         fail=$((fail+1)); return
     fi
-    if [ $((dec & 64)) -eq 0 ]; then
+    if [ "$flip" = "3" ] && [ "$q" = "0" ] && [ $((dec & 128)) -ne 0 ] \
+      && [ $((cells - ninter)) -lt $((cells / (fr - 1))) ]; then
+        # lossless, a picture then flat grey: the first inter frame has one exact prediction per block — DC_PRED's,
+        # flat grey from flat or no neighbours — and none off the reference, so every cell of it is intra
+        echo "  $n: REGRESSED (a picture, then flat grey: $((cells - ninter)) intra cells, fewer than the" \
+          "$((cells / (fr - 1))) of the first inter frame, whose only exact prediction is intra)"
+        fail=$((fail+1)); return
+    fi
+    if [ $((dec & (64 | 128))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -861,7 +899,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
             fail=$((fail+1)); return
         fi
     fi
-    if [ $((dec & 32)) -ne 0 ] && { [ "${nnew:-0}" -le 0 ] || [ "${nmov:-0}" -le 0 ]; }; then
+    if [ $((dec & 32)) -ne 0 ] && [ "$flip" = "0" ] && { [ "${nnew:-0}" -le 0 ] || [ "${nmov:-0}" -le 0 ]; }; then
         echo "  $n: SETUP FAILED (the motion search left ${nnew:-?} NEWMV and ${nmov:-?} moving cells: it would" \
           "prove nothing)"
         fail=$((fail+1)); return
@@ -893,7 +931,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
     fi
     echo "  $n ($(echo "$out" | grep -o 'bytes=[0-9]*'); ${sb}x${sb} superblocks; $((fr - 1)) inter frames, $cells" \
       "cells: $ngm GLOBALMV, $nnew NEWMV, $nmov moving, $nsub sub-sample, $nskip skip; LAST/LAST2/LAST3/GOLDEN" \
-      "$nl/$nl2/$nl3/$ngd; decide $dec; reconstruction = drishti's decode)"
+      "$nl/$nl2/$nl3/$ngd, $((cells - ninter)) intra; decide $dec; reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
     if [ "$q" = "0" ]; then
@@ -920,10 +958,13 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
 # MOTION SEARCH (32) against zero motion (0, every inter block GLOBALMV) over six-picture clips scrolled by PAN_VF
 # (KIND 420p: testsrc2 4:2:0; 420mp: mandelbrot 4:2:0), the identical key frame included in the rate: measured -42.2
 # and -51.8. The last two (bite 4) hold the REFERENCES (96: motion and references) against motion alone (32) on the
-# same clips: measured -4.0 and -6.8.
+# same clips: measured -4.0 and -6.8. The last two (0.8.9 bite 1) hold INTRA blocks in inter frames (224) against
+# motion and references alone (96): the testsrc2 clip, measured -4.9, and a scene cut (420c: three testsrc2 pictures,
+# then three mandelbrot ones), measured -11.9.
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
-rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9"
+rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9 \
+rd420p_176x144:-2.5:96:6:224:6 rd420c_176x144:-6:96:6:224:6"
 RD_QS="40 80 120 160 200"
 rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
     local spec="$1" kind geo pf bd fmt src w h q out pts="" dd bb pass_n fr=1 vf=""
@@ -938,12 +979,22 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
         rd444b10) pf=yuv444p10le; bd=10; fmt=3; src=mandelbrot ;;
         rd420p)   pf=yuv420p;     bd=8;  fmt=1; src=testsrc2; fr=6; vf="$PAN_VF" ;;
         rd420mp)  pf=yuv420p;     bd=8;  fmt=1; src=mandelbrot; fr=6; vf="$PAN_VF" ;;
+        rd420c)   pf=yuv420p;     bd=8;  fmt=1; src=cut; fr=6 ;;
         *) echo "  $n: SETUP FAILED (unknown case kind)"; fail=$((fail+1)); return ;;
     esac
     rm -f "${WORK:?}/$n.src.yuv"
-    ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" ${vf:+-vf "$vf"} -frames:v "$fr" \
-        -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
-        || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+    if [ "$src" = "cut" ]; then
+        # a scene cut: three testsrc2 pictures, then three mandelbrot ones
+        ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=${w}x${h}:rate=30" -frames:v 3 -pix_fmt "$pf" \
+            -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null && ffmpeg -loglevel error -y -f lavfi \
+            -i "mandelbrot=size=${w}x${h}:rate=30" -frames:v 3 -pix_fmt "$pf" -f rawvideo "$WORK/$n.b.yuv" 2>/dev/null \
+            || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+        cat "$WORK/$n.b.yuv" >> "$WORK/$n.src.yuv"
+    else
+        ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" ${vf:+-vf "$vf"} -frames:v "$fr" \
+            -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+            || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+    fi
     local which=0
     for dd in "$da:$ba" "$db:$bbb"; do
         local d="${dd%%:*}" b="${dd##*:}"

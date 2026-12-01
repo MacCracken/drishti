@@ -901,13 +901,148 @@ fn test_ie_refs_sequences() {
     Ie_Decide = 0;
 }
 
+# ================================================================
+# 0.8.9 bite 1: AN INTRA BLOCK IN AN INTER FRAME (AV1ENC_DECIDE_INTRA). Known by construction, on lossless pictures:
+# where exactly one of the two predicts a block exactly, that one is coded — flat grey, which DC_PRED predicts exactly
+# from nothing (its base value, 128 at 8 bits) and from flat neighbours, against a noise reference no motion vector
+# predicts; and a repeated noise picture, which only the reference predicts.
+# ================================================================
+# a 48 x 32 4:2:0 8-bit picture: noise seeded by seed, with its first flat_rows sample rows flat grey (128)
+fn ie_flat_top(seed, flat_rows): i64 {
+    var f = ie_pic(48, 32, 3, 1, 1, 8, 1, 0, 0, seed);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var sy = 0;
+        if (p > 0) { sy = 1; }
+        var y = 0;
+        while (y < (flat_rows >> sy)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) { dr_frame_set(f, p, x, y, 128); x = x + 1; }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# encode a then b losslessly in 16x16 blocks with decide, read b: 0, or the failing step
+fn ie_intra_pair(a, b, decide): i64 {
+    store64(Ie_Srcs, a);
+    store64(Ie_Srcs + 8, b);
+    Ie_Decide = decide;
+    var r = ie_run(Ie_Srcs, 2, 0, 6);
+    Ie_Decide = 0;
+    if (r != 0) { return 1; }
+    if (ie_sad(load64(Ie_Recs + 8), b) != 0) { return 2; }   # lossless: the picture back
+    Ie_Want_Ref = AV1_INTRA_FRAME;
+    if (ie_read(2, 1) != 0) { return 3; }
+    return 0;
+}
+fn test_ie_intra_known() {
+    var noise = ie_pic(48, 32, 3, 1, 1, 8, 1, 0, 0, 31);
+    var flat = ie_flat_top(77, 32);                  # flat grey throughout
+    # (1) flat grey after noise: every block intra, and skip (DC_PRED is exact)
+    assert_eq(ie_intra_pair(noise, flat, AV1ENC_DECIDE_INTRA), 0, "flat after noise, decide INTRA: decodes");
+    assert_eq(Ie_Ref_Hit, Ie_Cells, "every cell intra");
+    assert_eq(Ie_Skip, Ie_Cells, "and skip: DC_PRED predicts flat grey exactly");
+    assert_eq(ie_intra_pair(noise, flat, AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS), 0,
+      "with the motion search and references too");
+    assert_eq(Ie_Ref_Hit, Ie_Cells, "every cell intra still: no vector predicts flat grey from noise");
+    # without the bit: every cell inter (the encoder has no other choice)
+    assert_eq(ie_intra_pair(noise, flat, AV1ENC_DECIDE_MOTION), 0, "without AV1ENC_DECIDE_INTRA: decodes");
+    assert_eq(Ie_Ref_Hit, 0, "no cell intra");
+    # (2) the noise picture repeated: every block inter (the reference is exact, no intra mode is)
+    assert_eq(ie_intra_pair(noise, noise, AV1ENC_DECIDE_INTRA), 0, "noise repeated: decodes");
+    assert_eq(Ie_Ref_Hit, 0, "no cell intra");
+    assert_eq(Ie_Skip, Ie_Cells, "every block skip off the reference");
+    # (3) mixed: the first 16 rows flat grey, the rest the reference's own noise — the top block row intra, the rest
+    # inter, block by block
+    var mixed = ie_copy(noise);
+    var p = 0;
+    while (p < 3) {
+        var sy = 0;
+        if (p > 0) { sy = 1; }
+        var y = 0;
+        while (y < (16 >> sy)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(mixed, p)) { dr_frame_set(mixed, p, x, y, 128); x = x + 1; }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    assert_eq(ie_intra_pair(noise, mixed, AV1ENC_DECIDE_INTRA), 0, "flat top over the reference: decodes");
+    assert_eq(Ie_Ref_Hit, 48, "the top block row intra: 12 x 4 cells, and no other");
+    assert_eq(Ie_Skip, Ie_Cells, "every block skip: each predicted exactly by the side that can");
+    var top = 0;
+    var r = 0;
+    while (r < 4) {
+        var c = 0;
+        while (c < 12) { top = top + ie_skip_at(r, c); c = c + 1; }
+        r = r + 1;
+    }
+    assert_eq(top, 48, "the intra cells are the top row's");
+}
+# mixed content, so that intra blocks sit beside coded ones: gradient pictures, then flat grey with a noise square
+# (flat blocks intra and skip beside the square's coded ones), then noise — every frame decodes to its reconstruction.
+# A skip block that left the coefficient contexts as the coded block before it set them would desync the next one.
+fn test_ie_intra_mixed() {
+    store64(Ie_Srcs, ie_pic(64, 48, 3, 1, 1, 8, 0, 0, 0, 0));
+    store64(Ie_Srcs + 8, ie_pic(64, 48, 3, 1, 1, 8, 0, 1, 0, 0));
+    store64(Ie_Srcs + 16, ie_pic(64, 48, 3, 1, 1, 8, 3, 20, 10, 5));
+    store64(Ie_Srcs + 24, ie_pic(64, 48, 3, 1, 1, 8, 3, 22, 11, 6));
+    store64(Ie_Srcs + 32, ie_pic(64, 48, 3, 1, 1, 8, 1, 0, 0, 7));
+    var q = 0;
+    while (q < 3) {
+        var qi = 30 + (q * 60);
+        Ie_Decide = AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+        assert_eq(ie_run(Ie_Srcs, 5, qi, 3), 0, "mixed content with intra blocks: every frame its reconstruction");
+        Ie_Decide = AV1ENC_DECIDE_INTRA;
+        assert_eq(ie_run(Ie_Srcs, 5, qi, 6), 0, "and with intra blocks alone, 16x16 blocks");
+        q = q + 1;
+    }
+    Ie_Decide = 0;
+    # the sequence header enables filter intra with the bit, so an intra block's luma search has its five modes
+    var e = 0;
+    var enc = av1_encoder_new(60, 6, 0, AV1ENC_DECIDE_INTRA, &e);
+    var len = 0;
+    var rec = 0;
+    var tu = av1_encoder_encode(enc, load64(Ie_Srcs), &len, &rec, &e);
+    var it = av1_obu_iter_init(tu, len);
+    var t = 0;
+    var off = 0;
+    var sz = 0;
+    var fi = 0 - 1;
+    while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+        if (t == AV1_OBU_SEQUENCE_HEADER) {
+            var sq = av1_seq_parse(tu + off, sz, &e);
+            if (sq != 0) { fi = load64(sq + AV1_SEQ_ENABLE_FILTER_INTRA); }
+        }
+    }
+    assert_eq(fi, 1, "AV1ENC_DECIDE_INTRA: the sequence header enables filter intra");
+}
+# sequences with intra blocks allowed decode to their reconstructions, lossless to their pictures, in every format
+fn test_ie_intra_sequences() {
+    Ie_Decide = AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 4, 60, 9), 0, "intra: 4:2:0 64x64, moving gradient, q60, 32x32 blocks");
+    assert_eq(ie_case(37, 23, 3, 1, 1, 8, 2, 4, 0, 3), 0, "intra: 4:2:0 37x23, a moving square, lossless");
+    assert_eq(ie_case(48, 40, 3, 1, 0, 10, 1, 3, 120, 6), 0, "intra: 4:2:2 10-bit noise, q120");
+    assert_eq(ie_case(40, 24, 3, 0, 0, 12, 2, 3, 40, 3), 0, "intra: 4:4:4 12-bit 40x24, q40");
+    assert_eq(ie_case(33, 17, 1, 1, 1, 8, 2, 4, 0, 6), 0, "intra: monochrome 33x17 lossless");
+    Ie_Sb = 1;
+    assert_eq(ie_case(136, 72, 3, 1, 1, 8, 1, 3, 80, 15), 0, "intra: 128x128 blocks, 136x72 noise, q80");
+    Ie_Sb = 0;
+    Ie_Decide = AV1ENC_DECIDE_INTRA;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 1, 3, 60, 6), 0, "intra alone: noise, q60");
+    Ie_Decide = 0;
+}
+
 fn test_ie_refusals() {
     var e = 0;
     assert_eq(av1_encoder_new(40, 0, 0, 0, &e), 0, "BLOCK_4X4 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
     assert_eq(av1_encoder_new(40, 15, 0, 0, &e), 0, "BLOCK_128X128 at 64x64 superblocks refused");
     assert_eq(av1_encoder_new(40, 6, 2, 0, &e), 0, "sb128 2 refused");
-    assert_eq(av1_encoder_new(40, 6, 0, 128, &e), 0, "an unknown decide bit (128) refused");
+    assert_eq(av1_encoder_new(40, 6, 0, 256, &e), 0, "an unknown decide bit (256) refused");
     assert_eq(av1_encoder_new(256, 6, 0, 0, &e), 0, "base_q_idx 256 refused");
     assert_eq(av1_encoder_new(0 - 1, 6, 0, 0, &e), 0, "base_q_idx -1 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
@@ -974,6 +1109,13 @@ fn ie_oom_op(q): i64 {
     if (ivf == 0) { return e; }
     return DR_OK;
 }
+fn ie_oom_op2(q): i64 {
+    var n = 0;
+    var e = 0;
+    var ivf = av1_encode_ivf(Ie_Srcs, 2, q, 3, Ie_Sb, Ie_Decide, &n, 0, &e);
+    if (ivf == 0) { return e; }
+    return DR_OK;
+}
 fn test_ie_oom() {
     if (ie_seq(24, 16, 3, 1, 1, 8, 2, 3) != 0) { assert(0, "pictures"); return 0; }
     var n = 0 - 1;
@@ -985,6 +1127,15 @@ fn test_ie_oom() {
     assert(n > 40, "the sweep failed more than forty allocations");
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
     assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with motion and references");
+    Ie_Decide = 0;
+    # with intra blocks too: each block's sixty-odd intra trials multiply the allocations, and the sweep re-runs the
+    # whole encode once per allocation (and the encoder keeps what it allocates: roadmap 0.8.10's memory bound), so
+    # this one is two 8x8 pictures, one block each
+    store64(Ie_Srcs, ie_pic(8, 8, 3, 1, 1, 8, 1, 0, 0, 91));
+    store64(Ie_Srcs + 8, ie_pic(8, 8, 3, 1, 1, 8, 1, 0, 0, 92));
+    Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA;
+    assert_eq(dr_alloc_sweep(&ie_oom_op2, 60, &n), 0, "OOM sweep: two 8x8 pictures, lossy, with intra blocks too");
+    assert(n > 40, "the sweep failed more than forty allocations");
     Ie_Decide = 0;
 }
 
@@ -1029,6 +1180,13 @@ fn main() {
     test_ie_refs_known();
     Ie_Sb = 0;
     test_ie_refs_sequences();
+    test_group("intra blocks in inter frames (0.8.9 bite 1): answers known by construction, sequences");
+    test_ie_intra_known();
+    Ie_Sb = 1;
+    test_ie_intra_known();
+    Ie_Sb = 0;
+    test_ie_intra_mixed();
+    test_ie_intra_sequences();
     test_group("inter frame encoder: refusals and OOM");
     test_ie_refusals();
     test_ie_sticky();

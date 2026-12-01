@@ -4,6 +4,82 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 1: intra blocks in inter frames — each block intra or inter by RD
+
+**An inter frame's block may be intra.** A new `decide` bit, `AV1ENC_DECIDE_INTRA` (128), lets each block of an inter
+frame be coded intra where that costs less than its cheapest inter candidate. Without it every inter frame block is
+inter, as in 0.8.8, and every stream is 0.8.8's byte for byte (the md5 anchors hold). `decide` 255 decides everything.
+
+**The intra candidate** (`av1_enc_intra_decide`, `src/av1_enc.cyr`) is the key frame's machinery on the inter frame's
+block: the luma mode search (13 modes, filter intra, the angle deltas of the best two directional modes) and the
+chroma mode search (13 modes, angle deltas, CfL with its alphas), every trial the decoder's own `av1_residual` through
+the intra hook. Its cost against the inter candidates' is an exact trial of the decided block: its skip as its levels
+say, its mode info with `is_inter` 0, its tx size and its `coeffs( )`.
+
+**The syntax is the inter frame's.** `av1_enc_write_mode_info` and `av1_enc_write_tx_size` now dispatch on the tile:
+on an inter frame's they write `intra_block_mode_info` inside `inter_frame_mode_info` (5.11.22 in 5.11.18: the
+`is_inter` symbol, the size-group luma mode CDF) and the tx size against the inter-aware context, as the decoder's
+intra fork reads them. So every intra candidate is costed in the symbols the stream will carry. Key frames are
+untouched.
+
+**The coded block** (`av1_enc_intra_final`) follows the decoder's intra fork in order: the mode info,
+`palette_tokens( )` and the palette store, the tx size, the coefficient contexts reset when skip or each transform
+block's `coeffs( )`, and the intra stores (`av1_intra_store_mode` / `_block`). The sequence enables filter intra when
+the bit is set.
+
+**What it buys.** Against motion and references alone (`decide` 96), BD-rate over qindex 40 to 200: **−4.9%** on the
+scrolled testsrc2 clip, **−1.9%** on the scrolled mandelbrot one, and **−11.9%** on a scene cut (three testsrc2
+pictures, then three mandelbrot ones).
+
+**The gate.** `programs/enc-check.cyr`'s INTER line already counted the inter cells; the cells of an intra block are
+the rest. `make conformance`:
+- **11 intra cases** (`d128`, `d192`, `d224`, `d255`): every format and depth, both superblock sizes, two lossless, a
+  scene cut (`_cut`: testsrc2, then mandelbrot), each held to aomdec and dav1d frame for frame, and lossless, to the
+  source;
+- a **lossless `_cutflat` clip** (a testsrc2 picture, then pictures of flat grey, every sample exactly half the range,
+  written byte for byte): the first inter frame's only exact prediction is DC_PRED, so a whole frame's worth of its
+  cells must be intra (1,584 of 1,584 are);
+- the md5 anchors now apply wherever neither the references nor the intra bit is set: every 0.8.8 stream, byte for
+  byte;
+- **two BD-rate cases** hold intra blocks against motion and references alone: the testsrc2 clip at −2.5% (measured
+  −4.9%) and the scene cut at −6% (measured −11.9%).
+
+**Tests** (`tests/av1_enc_inter.tcyr`, 336 → 380 assertions):
+- **answers known by construction**, lossless, at both superblock sizes: flat grey after noise is intra in every cell
+  and skip (DC_PRED is exact, no vector into noise is), with or without the motion search, and inter in every cell
+  without the bit; a repeated noise picture is inter in every cell; a flat top block row over a copy of the reference
+  is intra in exactly that row;
+- **mixed content** (gradient pictures, then flat grey with a noise square, then noise) at three quantizers, so that
+  intra skip blocks sit beside coded ones;
+- the sequence header enabling filter intra with the bit; sequences in every format; an OOM sweep with intra blocks
+  on.
+
+**Found:**
+- **An OOM sweep that tried to use 56 GB.** `dr_alloc_sweep` re-runs the whole encode once per allocation, and each
+  intra block's sixty-odd trials multiply the allocations, while the encoder keeps everything it allocates
+  (roadmap 0.8.10). The sweep with intra blocks on now encodes two 8x8 pictures; the suite runs in 78 seconds.
+- **A desync only aomdec saw.** A mutant that skipped the coefficient-context reset after an intra skip block passed
+  the whole suite, because every known answer was all skip and no coded block ever left nonzero contexts beside one.
+  The mixed-content test now catches it.
+
+**Mutation testing**, with the canary: **18 mutants, 11 killed, 1 redundant (removed), 5 equivalent, 1
+quality-only.**
+- **Redundant, removed:** the intra record's reference fields, which the writer never reads.
+- **Equivalent:**
+  - two mirrors of the decoder that are dormant in these frames: the inter-aware tx-size context (inter frames are
+    TX_MODE_LARGEST, so no tx size is coded) and `palette_tokens( )` (palette is off);
+  - two defensive lines: the skip reset before a residual pass, and the intra decision's own context save, which the
+    inter decision has already made;
+  - an RD tie-break no real input reaches.
+- **Quality-only:** skipping the chroma mode search (+2.7% bytes on the pan). `av1_enc_pick_uv` is witnessed by the
+  key-frame suite.
+
+**Gates after bite 1:** `make test` 50 suites, **35,874** assertions (+44); `make fuzz` **7,429**; bench, `vet`,
+`lint`, `fmt-check`, `version-check` and `distlib --check` green, `dist/drishti.cyr` regenerated; `make conformance`
+**5299 matched / 0 known-gap / 0 regressed / 0 skipped** (+190: the 11 intra clips, every frame judged against aomdec
+and dav1d, and the two BD-rate cases, each of whose 60 decoded frames is judged too).
+
+
 ## [0.8.8] - 2026-12-01
 
 **drishti encodes inter frames.** The third encode batch: after its key frame, every picture is an inter frame — its

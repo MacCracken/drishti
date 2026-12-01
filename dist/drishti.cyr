@@ -33196,6 +33196,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_ALL    = 31;   # every key frame decision
     AV1ENC_DECIDE_MOTION = 32;   # the inter frames' motion: the search, and each block's mode by RD (0.8.8)
     AV1ENC_DECIDE_REFS   = 64;   # the inter frames' references: LAST / LAST2 / LAST3 + GOLDEN, each block's by RD
+    AV1ENC_DECIDE_INTRA  = 128;  # an inter frame's block may be intra: its intra modes searched, chosen by RD (0.8.9)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_CAND_W        = 40;   # bytes a candidate takes: reference, y_mode, RefMvIdx, mv row, mv col
     AV1ENC_CAND_MAX      = 20;   # candidates a block tries: five for each of at most four references
@@ -33761,6 +33762,7 @@ fn av1_enc_ctx_copy_buf(tile, buf, r, c, bw4, bh4, num_planes, save): i64 {
 # trial — from the block record and its neighbours. Palette is never used, so palette_tokens( ) between this and the tx
 # size codes nothing.
 fn av1_enc_write_mode_info(tile, enc, blk, nb): i64 {
+    if (load64(tile + AV1TILE_FH) != 0) { return av1_enc_write_intra_in_inter_mi(tile, enc, blk); }
     return av1_intra_frame_mode_info_encode(enc, load64(tile + AV1TILE_NCC), load64(blk + AV1BLK_MI),
       load64(blk + AV1BLK_MI_SIZE), load64(blk + AV1BLK_HAS_CHROMA),
       load64(blk + AV1BLK_AVAIL_U), load64(nb + 0), load64(blk + AV1BLK_AVAIL_L), load64(nb + 8),
@@ -33769,9 +33771,18 @@ fn av1_enc_write_mode_info(tile, enc, blk, nb): i64 {
       load64(tile + AV1TILE_ENABLE_FI), load64(tile + AV1TILE_CDEF_CTX),
       load64(blk + AV1BLK_MI_ROW), load64(blk + AV1BLK_MI_COL), tile);
 }
-# read_block_tx_size's mirror for the block (tx depth from AV1BLK_TX_SIZE)
+# read_block_tx_size's mirror for the block (tx depth from AV1BLK_TX_SIZE); on an inter frame's tile (0.8.9) its tx
+# depth context is the inter-aware one the decoder's intra fork reads it with (av1_tx_depth_ctx_inter)
 fn av1_enc_write_tx_size(tile, enc, blk, nb): i64 {
     var bsize = load64(blk + AV1BLK_MI_SIZE);
+    if (load64(tile + AV1TILE_FH) != 0) {
+        var st = load64(load64(tile + AV1TILE_EKEY) + AV1EC_ST);
+        var ictx = av1_tx_depth_ctx_inter(tile, load64(blk + AV1BLK_MI_ROW), load64(blk + AV1BLK_MI_COL),
+          load64(st + 0), load64(st + 8), av1_max_tx_size_rect(bsize));
+        av1_write_tx_size(enc, load64(tile + AV1TILE_NCC), bsize, load64(blk + AV1BLK_LOSSLESS),
+          load64(tile + AV1TILE_TX_MODE), 1, ictx, load64(blk + AV1BLK_TX_SIZE));
+        return av1_sym_enc_err(enc);
+    }
     var tx_ctx = av1_tx_depth_ctx(load64(blk + AV1BLK_AVAIL_U), load64(nb + 32), load64(blk + AV1BLK_AVAIL_L),
       load64(nb + 40), av1_max_tx_size_rect(bsize));
     av1_write_tx_size(enc, load64(tile + AV1TILE_NCC), bsize, load64(blk + AV1BLK_LOSSLESS),
@@ -34711,7 +34722,7 @@ fn av1_enc_cand_put(cand, n, ref, y_mode, rmi, mvr, mvc): i64 {
 # AV1ENC_DECIDE_MOTION NEWMV at RefMvIdx 0 (its predictor RefStackMv[ 0 ]: 5.11.26 takes position 0 for RefMvIdx 0
 # whatever NumMvFound is) at the searched vector, and at the search's whole-sample best where the refinement moved off
 # it.
-fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out): i64 {
+fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out_j): i64 {
     var decide = load64(ec + AV1EC_DECIDE);
     var cand = load64(ec + AV1EC_CAND);
     var refs4[32];   # 32 bytes: the references tried, at most four i64
@@ -34763,7 +34774,191 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out): i6
     var bp = cand + (best * AV1ENC_CAND_W);
     var w = 0;
     while (w < 5) { store64(out + (w * 8), load64(bp + (w * 8))); w = w + 1; }
+    store64(out_j, best_j);
     return DR_OK;
+}
+
+# ================================================================
+# AN INTRA BLOCK IN AN INTER FRAME (0.8.9, AV1ENC_DECIDE_INTRA). The decoder's intra fork (av1_decode_block_inter with
+# is_inter 0): intra_block_mode_info (5.11.22) inside inter_frame_mode_info (5.11.18), palette_tokens, read_tx_size with
+# the inter-aware context, the intra residual driver (av1_residual: prediction and reconstruction per transform block,
+# BlockDecoded marked as it goes), then storage (av1_intra_store_mode / _block). The encoder runs the key frame's intra
+# machinery on that block — av1_enc_pick_y / av1_enc_pick_uv, their trials the decoder's own av1_residual through the
+# intra hook — with av1_enc_write_mode_info and av1_enc_write_tx_size writing the inter frame's syntax on an inter
+# tile, so every candidate is costed in the symbols the stream will carry. Its cost against the inter candidates' is an
+# exact trial of the decided block: skip as its levels say, the mode info with is_inter 0, the tx size, the coeffs( ).
+# ================================================================
+
+# The mode info of the intra block blk on an inter frame's tile against enc: is_inter 0, the skip and the intra modes of
+# blk's Av1ModeInfo, segment 0, no skip mode, in AV1EC_FB, written by av1_write_inter_frame_mode_info (which reads no
+# reference of an intra record).
+fn av1_enc_write_intra_in_inter_mi(tile, enc, blk): i64 {
+    var ec = load64(tile + AV1TILE_EKEY);
+    var fb = load64(ec + AV1EC_FB);
+    var mi = load64(blk + AV1BLK_MI);
+    memset(fb, 0, AV1FB_SIZE);
+    store64(fb + AV1FB_SKIP, load64(mi + AV1MI_SKIP));
+    store64(fb + AV1FB_ISINTER, 0);
+    dr_copy(fb + AV1FB_MI, mi, AV1MI_SIZE);
+    return av1_enc_write_inter_mi(tile, enc, fb, load64(ec + AV1EC_ST), load64(blk + AV1BLK_HAS_CHROMA));
+}
+
+# The block record (AV1EC_BLK) and neighbours (AV1EC_NB) for an intra block at (r, c) of size bsize, as
+# av1_enc_block and the decoder's intra fork set them up: availability, chroma, Lossless, the largest transform (TX_4X4
+# lossless), DC_PRED / DC_PRED until decided. Returns the record.
+fn av1_enc_intra_setup(tile, ec, r, c, bsize, has_chroma): i64 {
+    var subx = load64(tile + AV1TILE_SUBX);
+    var suby = load64(tile + AV1TILE_SUBY);
+    var bw4 = av1_num_4x4_w(bsize);
+    var bh4 = av1_num_4x4_h(bsize);
+    var avail_u = av1_is_inside(tile, r - 1, c);
+    var avail_l = av1_is_inside(tile, r, c - 1);
+    var avail_uc = avail_u;
+    var avail_lc = avail_l;
+    if (has_chroma) {
+        if (suby && (bh4 == 1)) { avail_uc = av1_is_inside(tile, r - 2, c); }
+        if (subx && (bw4 == 1)) { avail_lc = av1_is_inside(tile, r, c - 2); }
+    } else {
+        avail_uc = 0;
+        avail_lc = 0;
+    }
+    var nb = load64(ec + AV1EC_NB);
+    var mi = load64(ec + AV1EC_MI);
+    var blk = load64(ec + AV1EC_BLK);
+    av1_enc_mi_reset(mi);
+    av1_block_neighbours(tile, r, c, avail_u, avail_l, nb);
+    var lossless = load64(tile + AV1TILE_CUR_LOSSLESS);
+    var tx_size = 0;
+    if (lossless == 0) { tx_size = av1_max_tx_size_rect(bsize); }
+    store64(blk + AV1BLK_MI_ROW, r);
+    store64(blk + AV1BLK_MI_COL, c);
+    store64(blk + AV1BLK_MI_SIZE, bsize);
+    store64(blk + AV1BLK_HAS_CHROMA, has_chroma);
+    store64(blk + AV1BLK_LOSSLESS, lossless);
+    store64(blk + AV1BLK_TX_SIZE, tx_size);
+    store64(blk + AV1BLK_MI, mi);
+    store64(blk + AV1BLK_AVAIL_L, avail_l);
+    store64(blk + AV1BLK_AVAIL_U, avail_u);
+    store64(blk + AV1BLK_AVAIL_LC, avail_lc);
+    store64(blk + AV1BLK_AVAIL_UC, avail_uc);
+    store64(blk + AV1BLK_FILTER_TYPE, 0);
+    store64(blk + AV1BLK_PLANE_SKIP, 0);
+    return blk;
+}
+
+# The residual pass of the intra block blk over every plane it has, in the block arena, its skip from the levels set in
+# its mode info; then, with cost set, its exact RD cost — the mode info, tx size and (unless skip) coeffs( ) against
+# the estimator, the coefficient contexts put back, the SSE of its reconstruction. Returns the cost (0 without cost),
+# or 0 - DR_ERR_*.
+fn av1_enc_intra_pass(tile, ec, blk, cost): i64 {
+    var mi = load64(blk + AV1BLK_MI);
+    var nb = load64(ec + AV1EC_NB);
+    var num_planes = 1;
+    if (load64(blk + AV1BLK_HAS_CHROMA)) { num_planes = 3; }
+    store64(mi + AV1MI_SKIP, 0);                    # the residual pass computes every level
+    var arena = load64(ec + AV1EC_ARENA);
+    var prev = dr_alloc_scope(arena);
+    var er = av1_enc_residual(tile, ec, blk, (1 << num_planes) - 1);
+    dr_alloc_scope(prev);
+    dr_arena_reset(arena);
+    if (er != DR_OK) { return 0 - er; }
+    var n = load64(ec + AV1EC_N);
+    var recs = load64(ec + AV1EC_RECS);
+    var skip = 1;
+    var k = 0;
+    while (k < n) {
+        if (load64(recs + (k * AV1ER_SIZE) + AV1ER_EOB) != 0) { skip = 0; }
+        k = k + 1;
+    }
+    store64(mi + AV1MI_SKIP, skip);
+    if (cost == 0) { return 0; }
+    var est = load64(ec + AV1EC_EST);
+    av1_sym_enc_set_cost(est, 0);
+    var e = av1_enc_write_mode_info(tile, est, blk, nb);
+    if (e == DR_OK) { e = av1_enc_write_tx_size(tile, est, blk, nb); }
+    if ((e == DR_OK) && (skip == 0)) { e = av1_enc_write_coeffs(tile, ec, est); }
+    var r = load64(blk + AV1BLK_MI_ROW);
+    var c = load64(blk + AV1BLK_MI_COL);
+    var bsize = load64(blk + AV1BLK_MI_SIZE);
+    av1_enc_ctx_copy(tile, ec, r, c, av1_num_4x4_w(bsize), av1_num_4x4_h(bsize), num_planes, 0);
+    if (e != DR_OK) { return 0 - e; }
+    var src = load64(ec + AV1EC_SRC);
+    var frame = load64(tile + AV1TILE_FRAME);
+    var sse = 0;
+    var plane = 0;
+    while (plane < num_planes) {
+        var sx = 0;
+        var sy = 0;
+        if (plane > 0) {
+            sx = load64(tile + AV1TILE_SUBX);
+            sy = load64(tile + AV1TILE_SUBY);
+        }
+        var psz = av1_get_plane_residual_size(bsize, plane, sx, sy);
+        sse = sse + av1_rd_sse(src, frame, plane, (c >> sx) * AV1_MI_SIZE, (r >> sy) * AV1_MI_SIZE,
+          av1_block_width(psz), av1_block_height(psz));
+        plane = plane + 1;
+    }
+    return av1_rd_cost(load64(ec + AV1EC_RDMULT), av1_sym_enc_cost(est), av1_rd_dist(sse, load64(ec + AV1EC_BD)));
+}
+
+# The intra candidate of the block at (r, c) of size bsize: its luma mode searched (av1_enc_pick_y: the 13 modes,
+# filter intra where the sequence enables it, the angle deltas of the best two directional ones), then its chroma mode
+# (av1_enc_pick_uv: the 13 modes, their angle deltas, CfL and its alphas), at the largest transform with DCT_DCT, the
+# coefficient contexts saved first and put back after every trial; then its exact cost (av1_enc_intra_pass). The
+# decided modes stay in AV1EC_MI. Returns the cost, or 0 - DR_ERR_*.
+fn av1_enc_intra_decide(tile, ec, r, c, bsize, has_chroma): i64 {
+    var blk = av1_enc_intra_setup(tile, ec, r, c, bsize, has_chroma);
+    var nb = load64(ec + AV1EC_NB);
+    var num_planes = 1;
+    if (has_chroma) { num_planes = 3; }
+    store64(ec + AV1EC_TXSEARCH, 0);
+    av1_enc_ctx_copy(tile, ec, r, c, av1_num_4x4_w(bsize), av1_num_4x4_h(bsize), num_planes, 1);
+    var arena = load64(ec + AV1EC_ARENA);
+    var prev = dr_alloc_scope(arena);
+    var ey = av1_enc_pick_y(tile, ec, blk, nb);
+    if ((ey == DR_OK) && (num_planes > 1)) { ey = av1_enc_pick_uv(tile, ec, blk, nb); }
+    dr_alloc_scope(prev);
+    dr_arena_reset(arena);
+    if (ey != DR_OK) { return 0 - ey; }
+    return av1_enc_intra_pass(tile, ec, blk, 1);
+}
+
+# The intra block decided by av1_enc_intra_decide, coded: its residual pass again (the inter trials since may have left
+# other samples in the frame), then the decoder's intra fork in order — the mode info, palette_tokens( ) and the palette
+# store, the tx size, the coefficient contexts reset when skip or each transform block's coeffs( ), and the intra
+# stores. Two of those are dormant in the frames this encoder makes, kept because the decoder takes them: palette is
+# off (allow_screen_content_tools 0), so palette_tokens( ) codes nothing; and an inter frame is TX_MODE_LARGEST, so the
+# tx size codes nothing and its inter-aware context (av1_enc_write_tx_size) is not read.
+fn av1_enc_intra_final(tile, ec, r, c, bsize, has_chroma): i64 {
+    var blk = load64(ec + AV1EC_BLK);
+    var mi = load64(blk + AV1BLK_MI);
+    var nb = load64(ec + AV1EC_NB);
+    var enc = load64(tile + AV1TILE_ENC);
+    var ep = av1_enc_intra_pass(tile, ec, blk, 0);
+    if (ep < 0) { return 0 - ep; }
+    var skip = load64(mi + AV1MI_SKIP);
+    var e = av1_enc_write_mode_info(tile, enc, blk, nb);
+    if (e != DR_OK) { return e; }
+    var subx = load64(tile + AV1TILE_SUBX);
+    var suby = load64(tile + AV1TILE_SUBY);
+    var bw4 = av1_num_4x4_w(bsize);
+    var bh4 = av1_num_4x4_h(bsize);
+    var pc = av1_tile_palctx(tile);
+    var ewt = av1_write_palette_tokens(enc, load64(tile + AV1TILE_NCC), pc, mi, bsize, r, c, subx, suby);
+    if (ewt != DR_OK) { return ewt; }
+    var eps = av1_pal_store(pc, mi, r, c, bw4, bh4);
+    if (eps != DR_OK) { return eps; }
+    e = av1_enc_write_tx_size(tile, enc, blk, nb);
+    if (e != DR_OK) { return e; }
+    if (skip) {
+        av1_reset_block_context(tile, c, r, bw4, bh4, has_chroma);
+    } else {
+        e = av1_enc_write_coeffs(tile, ec, enc);
+        if (e != DR_OK) { return e; }
+    }
+    av1_intra_store_mode(tile, r, c, bsize, mi);
+    av1_intra_store_block(tile, r, c, bsize, mi, load64(blk + AV1BLK_TX_SIZE), has_chroma, skip);
+    return av1_sym_enc_err(enc);
 }
 
 # One block of an INTER frame at (r, c) of size bsize — av1_decode_block_inter (5.11.5) run as an encoder: the decision
@@ -34789,9 +34984,17 @@ fn av1_enc_block_inter(tile, ec, r, c, bsize): i64 {
     var gmv = load64(ec + AV1EC_GMV);
     av1_setup_global_mv(gmv, fh, AV1_LAST_FRAME, c, r, bsize);
     av1_enc_cand_put(dec, 0, AV1_LAST_FRAME, AV1_GLOBALMV, 0, load64(gmv + AV1MV_ROW), load64(gmv + AV1MV_COL));
-    if (load64(ec + AV1EC_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS)) {
-        var ed = av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, dec);
+    var decide = load64(ec + AV1EC_DECIDE);
+    var jinter = AV1ENC_J_MAX;
+    if (decide & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA)) {
+        var ed = av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, dec, &jinter);
         if (ed != DR_OK) { return ed; }
+    }
+    if (decide & AV1ENC_DECIDE_INTRA) {
+        # the intra candidate against the cheapest inter one: an intra block is coded where it costs less
+        var jintra = av1_enc_intra_decide(tile, ec, r, c, bsize, has_chroma);
+        if (jintra < 0) { return 0 - jintra; }
+        if (jintra < jinter) { return av1_enc_intra_final(tile, ec, r, c, bsize, has_chroma); }
     }
     # ---- the residual pass at the decision ----
     var er = av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, load64(dec), load64(dec + 8),
@@ -35306,7 +35509,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 128)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 256)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -35347,7 +35550,7 @@ fn av1_enc_seq_for(src, sb128, decide, out_err): i64 {
     var s = av1_seq_init(dr_frame_width(src), dr_frame_height(src), dr_frame_bit_depth(src), mono, subx, suby, out_err);
     if (s == 0) { return 0; }
     av1_seq_set_sb128(s, sb128);
-    if (decide & AV1ENC_DECIDE_YMODE) { store64(s + AV1_SEQ_ENABLE_FILTER_INTRA, 1); }
+    if (decide & (AV1ENC_DECIDE_YMODE | AV1ENC_DECIDE_INTRA)) { store64(s + AV1_SEQ_ENABLE_FILTER_INTRA, 1); }
     return s;
 }
 # src's format is the sequence's: its size, depth, planes and subsampling
@@ -35375,8 +35578,8 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     av1_frame_dec_set_inter(fdc, dpb, refs);
     var tile = av1_frame_tile_setup(fdc, 0, &err);
     if (tile == 0) { store64(out_err, err); return 0; }
-    # an inter frame decides its motion and its references, or nothing
-    var decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS);
+    # an inter frame decides its motion, its references and its intra blocks, or nothing
+    var decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA);
     if (intra) { decide = load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_ALL; }
     var ec = av1_enc_new(src, s, fh, decide);
     var ncc = av1_ncdf_new();

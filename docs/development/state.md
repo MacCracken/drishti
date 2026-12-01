@@ -6,6 +6,17 @@
 
 ## Version
 
+**0.8.9 in progress** (bite 1 landed 2026-12-01, uncommitted until the user commits; no version bump). **An inter
+frame's block may be intra.**
+- Bite 1, **intra blocks in inter frames** (`AV1ENC_DECIDE_INTRA` = 128; `decide` 255 decides everything): each inter
+  frame block intra or inter by RD — the intra candidate the key frame's luma and chroma mode searches, written and
+  costed in the inter frame's syntax (`av1_enc_write_mode_info` / `_tx_size` dispatch on an inter tile); coded as the
+  decoder's intra fork (`av1_enc_intra_final`). BD-rate against motion and references alone -4.9% / -1.9% on scrolled
+  clips, -11.9% on a scene cut; without the bit every stream is 0.8.8's byte for byte (md5-gated).
+
+Gates after bite 1: 50 suites, 35,874 assertions; fuzz 7,429; everything else green; `make conformance`
+5299 matched / 0 known-gap / 0 regressed / 0 skipped.
+
 **0.8.8** — cut 2026-12-01, not yet tagged (user's git; bites 1–3 committed, bite 4 and the cut not yet). **drishti
 encodes video: a key frame, then inter frames with their motion searched and each block's mode and reference chosen
 by rate and distortion**, every frame decoding in `aomdec` and dav1d to drishti's reconstruction. The third encode
