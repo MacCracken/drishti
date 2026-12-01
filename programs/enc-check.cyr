@@ -18,13 +18,15 @@
 #     reads in the stream: how many distinct luma / chroma modes, the CfL cells, the luma modes as a bit mask, how many
 #     distinct luma transform sizes, the luma cells not DCT_DCT, how many distinct block sizes; of the key frame),
 #     with FRAMES > 1 "INTER frames=<n> cells=<n> inter=<n> globalmv=<n> nearest=<n> near=<n> newmv=<n> moving=<n>
-#     subpel=<n> last=<n> last2=<n> last3=<n> golden=<n> skip=<n>" (what the decoder reads in the frames after the
-#     first: how many are INTER_FRAMEs, their MI cells, the cells of an inter block, of a GLOBALMV / NEARESTMV / NEARMV
-#     / NEWMV block, of a block whose motion vector is not zero, whose vector has a fractional part, of a block off
-#     LAST_FRAME / LAST2_FRAME / LAST3_FRAME / GOLDEN_FRAME, of a skip block), "RD sse=<n> samples=<n> peak=<n>" (the
-#     reconstructions' squared error over every visible sample of every plane of every picture, the sample count, the
-#     largest sample value: a PSNR), "ENC bytes=<ivf bytes> decode_eq_recon=<1|0> lossless_exact=<1|0|->" and a SUMMARY
-#     line.
+#     subpel=<n> last=<n> last2=<n> last3=<n> golden=<n> skip=<n> bsizes=<n>" (what the decoder reads in the frames
+#     after the first: how many are INTER_FRAMEs, their MI cells, the cells of an inter block, of a GLOBALMV / NEARESTMV
+#     / NEARMV / NEWMV block, of a block whose motion vector is not zero, whose vector has a fractional part, of a block
+#     off LAST_FRAME / LAST2_FRAME / LAST3_FRAME / GOLDEN_FRAME, of a skip block, how many distinct block sizes),
+#     "RD sse=<n> samples=<n> peak=<n> inter_sse=<n> inter_samples=<n> inter_size=<n>" (the reconstructions' squared
+#     error over every visible sample of every plane of every picture, the sample count, the largest sample value: a
+#     PSNR; then the same over the pictures after the first, and the bytes of their temporal units: the inter frames'
+#     own rate and distortion, whatever the key frame), "ENC bytes=<ivf bytes> decode_eq_recon=<1|0>
+#     lossless_exact=<1|0|->" and a SUMMARY line.
 #     decode_eq_recon: drishti, decoding the .ivf it wrote (read back with the IVF reader, one temporal unit at a time
 #       through the streaming decoder), outputs exactly the reconstruction the encoder returned for every picture —
 #       the script then holds that output to aomdec's and dav1d's.
@@ -200,6 +202,7 @@ fn ec_inter(ivf, n): i64 {
     var nmov = 0;
     var nsub = 0;
     var nskip = 0;
+    var bsm = 0;               # the block sizes read, as a bit mask
     var nref = alloc(8 * 8);   # cells per RefFrame[ 0 ], 0 (intra) .. 7 (ALTREF_FRAME)
     var ri = 0;
     while (ri < 8) { store64(nref + (ri * 8), 0); ri = ri + 1; }
@@ -246,6 +249,7 @@ fn ec_inter(ivf, n): i64 {
                             if ((mvr != 0) || (mvc != 0)) { nmov = nmov + 1; }
                             if (((mvr & 7) != 0) || ((mvc & 7) != 0)) { nsub = nsub + 1; }
                             if (av1_grid_get(tile, AV1TILE_SKIPS, rr, cc) != 0) { nskip = nskip + 1; }
+                            bsm = bsm | (1 << av1_grid_get(tile, AV1TILE_MISIZES, rr, cc));
                             cc = cc + 1;
                         }
                         rr = rr + 1;
@@ -286,6 +290,10 @@ fn ec_inter(ivf, n): i64 {
     ec_putn(load64(nref + 32));
     ec_puts(" skip=");
     ec_putn(nskip);
+    ec_puts(" bsizes=");
+    var nbs = 0;
+    while (bsm != 0) { nbs = nbs + (bsm & 1); bsm = bsm >> 1; }
+    ec_putn(nbs);
     ec_puts("\n");
     return 0;
 }
@@ -378,6 +386,7 @@ fn main(): i64 {
     if (file_write_all("build/enc-out.ivf", ivf, ilen) < 0) { ec_puts("SUMMARY write-failed\n"); return 1; }
     # read the file back as a decoder would, and decode it a temporal unit at a time
     var same = 0;
+    var ibytes = 0;   # the temporal units after the first: the inter frames' bytes
     var r = dr_ivf_reader_init(ivf, ilen, &e);
     var dec = av1_decoder_new(0);
     if ((r != 0) && (dec != 0)) {
@@ -392,6 +401,7 @@ fn main(): i64 {
             if ((k >= nfr) || (out == 0) || (de != DR_OK)) { same = 0; }
             if (same == 1) { same = ec_same(out, load64(recons + (k * 8))); }
             if (k == 0) { ec_modes(pp, ps, w, h, np > 1); }
+            if (k > 0) { ibytes = ibytes + ps; }
             k = k + 1;
         }
         if (k != nfr) { same = 0; }
@@ -410,14 +420,22 @@ fn main(): i64 {
     # every visible sample of every plane of every picture, against the input
     var sse = 0;
     var nsamp = 0;
+    var isse = 0;     # and over the pictures after the first
+    var insamp = 0;
     f = 0;
     while (f < nfr) {
         var sf3 = load64(srcs + (f * 8));
         var rf = load64(recons + (f * 8));
         p = 0;
         while (p < np) {
-            sse = sse + av1_rd_sse(sf3, rf, p, 0, 0, dr_frame_plane_width(sf3, p), dr_frame_plane_height(sf3, p));
-            nsamp = nsamp + (dr_frame_plane_width(sf3, p) * dr_frame_plane_height(sf3, p));
+            var ps3 = av1_rd_sse(sf3, rf, p, 0, 0, dr_frame_plane_width(sf3, p), dr_frame_plane_height(sf3, p));
+            var pn3 = dr_frame_plane_width(sf3, p) * dr_frame_plane_height(sf3, p);
+            sse = sse + ps3;
+            nsamp = nsamp + pn3;
+            if (f > 0) {
+                isse = isse + ps3;
+                insamp = insamp + pn3;
+            }
             p = p + 1;
         }
         f = f + 1;
@@ -428,6 +446,12 @@ fn main(): i64 {
     ec_putn(nsamp);
     ec_puts(" peak=");
     ec_putn(maxv);
+    ec_puts(" inter_sse=");
+    ec_putn(isse);
+    ec_puts(" inter_samples=");
+    ec_putn(insamp);
+    ec_puts(" inter_size=");
+    ec_putn(ibytes);
     ec_puts("\n");
     ec_puts("ENC bytes=");
     ec_putn(ilen);

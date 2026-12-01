@@ -695,6 +695,67 @@ fn test_ie_motion_known() {
 # the search's helpers, by hand: the rounding to whole samples (halves away from zero; >> is logical, so the negative
 # side is the one a slip breaks), the bit estimate (1 for 0, else 3 + floor( log2( |d| / 2 ) )), and libaom's SAD per
 # bit (scripts/refs/rd_ref.py --emit, equal to libaom's double arithmetic at all 768 (bit depth, qindex))
+# the SAD of av1_enc_sad_full by its definition: every visible sample of the block (cut at the frame's edge) against
+# the reference at the displaced position, each coordinate clamped into the reference (its edge samples extended)
+fn ie_sad_def(src, ref, x0, y0, w, h, dx, dy): i64 {
+    var s = 0;
+    var y = y0;
+    while ((y < (y0 + h)) && (y < dr_frame_plane_height(src, 0))) {
+        var x = x0;
+        while ((x < (x0 + w)) && (x < dr_frame_plane_width(src, 0))) {
+            var rx = x + dx;
+            var ry = y + dy;
+            if (rx < 0) { rx = 0; }
+            if (ry < 0) { ry = 0; }
+            if (rx > (dr_frame_plane_width(ref, 0) - 1)) { rx = dr_frame_plane_width(ref, 0) - 1; }
+            if (ry > (dr_frame_plane_height(ref, 0) - 1)) { ry = dr_frame_plane_height(ref, 0) - 1; }
+            var d = dr_frame_get(src, 0, x, y) - dr_frame_get(ref, 0, rx, ry);
+            if (d < 0) { d = 0 - d; }
+            s = s + d;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return s;
+}
+# av1_enc_sad_full (whose rows skip the clamp where the displaced block is inside the reference) against that
+# definition: blocks inside the 37x23 frame and across its right and bottom edges, vectors inside the reference and
+# off each of its four edges, at 8 and 12 bits
+fn test_ie_sad_full() {
+    var bd = 8;
+    while (bd <= 12) {
+        var a = ie_pic(37, 23, 1, 1, 1, bd, 1, 0, 0, 5 + bd);
+        var b = ie_pic(37, 23, 1, 1, 1, bd, 1, 0, 0, 6 + bd);
+        var bad = 0;
+        var n = 0;
+        var blk = 0;
+        while (blk < 4) {
+            var x0 = 0;
+            var y0 = 0;
+            var w = 8;
+            var h = 8;
+            if (blk == 1) { x0 = 8; y0 = 8; w = 16; h = 8; }
+            if (blk == 2) { x0 = 32; y0 = 16; w = 8; h = 8; }     # across the right and bottom edges
+            if (blk == 3) { x0 = 24; y0 = 0; w = 16; h = 16; }    # across the right edge
+            var dy = 0 - 30;
+            while (dy <= 30) {
+                var dx = 0 - 45;
+                while (dx <= 45) {
+                    if (av1_enc_sad_full(a, b, x0, y0, w, h, dx, dy) != ie_sad_def(a, b, x0, y0, w, h, dx, dy)) {
+                        bad = bad + 1;
+                    }
+                    n = n + 1;
+                    dx = dx + 3;
+                }
+                dy = dy + 5;
+            }
+            blk = blk + 1;
+        }
+        assert(n > 1000, "the SAD cases ran");
+        assert_eq(bad, 0, "av1_enc_sad_full is the clamped SAD at every block and vector");
+        bd = bd + 4;
+    }
+}
 fn test_ie_me_helpers() {
     assert_eq(av1_enc_round_full(0), 0, "round 0");
     assert_eq(av1_enc_round_full(3), 0, "round 3/8 -> 0");
@@ -1036,13 +1097,168 @@ fn test_ie_intra_sequences() {
     Ie_Decide = 0;
 }
 
+# ================================================================
+# 0.8.9 bite 2: THE PARTITION SEARCH ON INTER FRAMES (AV1ENC_DECIDE_INTER_PARTITION). Known by construction, on
+# lossless pictures, where every reconstruction is exact whatever is coded, so a block's cost is its rate alone: a
+# block some reference predicts exactly codes skip, in a few bits, and any other codes its noise residual, about eight
+# bits a sample. Where a tree of blocks each predicted exactly exists, the search must find one — SPLIT down to the
+# smallest blocks is always among its candidates. Every encode runs with the search's self-check on
+# (av1_enc_set_verify): each superblock's plan coded again from the superblock's start costs what the search said.
+# ================================================================
+# a copy of the 4:2:0 picture a with the sq x sq luma square at (x0, y0), and its chroma, taken from b
+fn ie_paste(a, b, x0, y0, sq): i64 {
+    var f = ie_copy(a);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var s = 0;
+        if (p > 0) { s = 1; }
+        var y = y0 >> s;
+        while (y < ((y0 + sq) >> s)) {
+            var x = x0 >> s;
+            while (x < ((x0 + sq) >> s)) { dr_frame_set(f, p, x, y, dr_frame_get(b, p, x, y)); x = x + 1; }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+var Ie_Nodes = 0;     # the plan nodes the last ie_part_run's searches used
+# Ie_Srcs[0..n) encoded losslessly with decide in blocks from bs, the self-check on, picture n - 1 read: 0, or the
+# failing step (1 the run, 2 a reconstruction not its picture, 3 the self-check, 4 the read)
+fn ie_part_run(n, decide, bs): i64 {
+    Ie_Decide = decide;
+    av1_enc_set_verify(1);
+    var r = ie_run(Ie_Srcs, n, 0, bs);
+    var vn = Av1_Enc_Verify_N;
+    var vb = Av1_Enc_Verify_Bad;
+    Ie_Nodes = Av1_Enc_Verify_Nodes;
+    av1_enc_set_verify(0);
+    Ie_Decide = 0;
+    if (r != 0) { return 1; }
+    if (ie_sad(load64(Ie_Recs + ((n - 1) * 8)), load64(Ie_Srcs + ((n - 1) * 8))) != 0) { return 2; }
+    if (((decide & AV1ENC_DECIDE_INTER_PARTITION) != 0) && ((vn == 0) || (vb != 0))) { return 3; }
+    if (ie_read(n, n - 1) != 0) { return 4; }
+    return 0;
+}
+fn test_ie_part_known() {
+    var a = ie_pic(64, 64, 3, 1, 1, 8, 1, 0, 0, 41);
+    var b = ie_pic(64, 64, 3, 1, 1, 8, 1, 0, 0, 42);
+    # (1) a picture repeated: the superblock's NONE is exact, codes skip, and the search goes no deeper
+    store64(Ie_Srcs, a);
+    store64(Ie_Srcs + 8, a);
+    Ie_Bs = AV1ENC_BLOCK_64X64;
+    assert_eq(ie_part_run(2, AV1ENC_DECIDE_INTER_PARTITION, AV1ENC_BLOCK_8X8), 0,
+      "a picture repeated, the partition searched from 8x8: decodes, lossless, self-check");
+    assert_eq(Ie_Odd, 0, "one 64x64 block: nothing smaller pays");
+    assert_eq(Ie_Skip, Ie_Cells, "and skip");
+    # and the search tried nothing below it: one plan node (at 128x128 superblocks five — the implied SPLIT and the
+    # three quarters outside the 64x64 frame)
+    var want_nodes = 1;
+    if (Ie_Sb) { want_nodes = 5; }
+    assert_eq(Ie_Nodes, want_nodes, "the skip NONE ended the search: no deeper node");
+    # (2) a, b, then a with b's 16 x 16 square at (40, 8): LAST_FRAME is b, LAST2 a (the reference ring). A block is
+    # exact only inside the square (off b) or outside it (off a), so every block skip means a tree isolating the
+    # square: its quarter (x 32..63, y 0..31) split below 32x32 (40 and 8 are multiples of 8, not 16), and each of the
+    # other three quarters one 32x32 block, exact off a
+    var c = ie_paste(a, b, 40, 8, 16);
+    store64(Ie_Srcs + 8, b);
+    store64(Ie_Srcs + 16, c);
+    Ie_Bs = AV1ENC_BLOCK_32X32;
+    Ie_Want_Ref = AV1_LAST2_FRAME;
+    assert_eq(ie_part_run(3, AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_REFS, AV1ENC_BLOCK_8X8), 0,
+      "a square of b over a, references and the partition searched: decodes, lossless, self-check");
+    assert_eq(Ie_Skip, Ie_Cells, "every block skip: the tree isolates the square");
+    assert_eq(Ie_Inter, 16, "the square's 16 cells off LAST_FRAME (b)");
+    assert_eq(Ie_Ref_Hit, Ie_Cells - 16, "every other cell off LAST2 (a)");
+    assert_eq(Ie_Odd, 64, "three quarters one 32x32 block each; the square's quarter split below");
+    # with every inter-frame decision: no motion vector or intra mode predicts noise exactly, so the same answer
+    assert_eq(ie_part_run(3, AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_MOTION
+        | AV1ENC_DECIDE_INTRA, AV1ENC_BLOCK_8X8), 0, "with the motion search and intra blocks: decodes");
+    assert_eq(Ie_Skip, Ie_Cells, "every block skip still");
+    assert_eq(Ie_Inter, 16, "the square off b");
+    assert_eq(Ie_Ref_Hit, Ie_Cells - 16, "the rest off a");
+    # without the bit, in 16x16 blocks: the square (x 40..55) straddles the blocks at x 32 and 48
+    assert_eq(ie_part_run(3, AV1ENC_DECIDE_REFS, AV1ENC_BLOCK_16X16), 0, "without the bit, 16x16 blocks: decodes");
+    assert(Ie_Skip < Ie_Cells, "a fixed tree cannot isolate the square: some block codes its residual");
+    Ie_Want_Ref = 0;
+    Ie_Bs = 0;
+}
+# THE BOUND IS EXACT: the bounded search and the whole one (av1_enc_set_unbounded) choose the same trees — every
+# stream byte for byte the same, key frames and inter frames, lossy and lossless, at both superblock sizes
+fn ie_streams_same(n, q, bs, decide): i64 {
+    var lens = dr_alloc(IE_MAX * 8);
+    var tus = dr_alloc(IE_MAX * 8);
+    Ie_Decide = decide;
+    var r = ie_run(Ie_Srcs, n, q, bs);
+    var k = 0;
+    while (k < n) {
+        store64(lens + (k * 8), load64(Ie_Lens + (k * 8)));
+        store64(tus + (k * 8), load64(Ie_Tus + (k * 8)));
+        k = k + 1;
+    }
+    av1_enc_set_unbounded(1);
+    var r2 = ie_run(Ie_Srcs, n, q, bs);
+    av1_enc_set_unbounded(0);
+    Ie_Decide = 0;
+    if ((r != 0) || (r2 != 0)) { return 1; }
+    k = 0;
+    while (k < n) {
+        var l = load64(Ie_Lens + (k * 8));
+        if (l != load64(lens + (k * 8))) { return 2; }
+        var a = load64(Ie_Tus + (k * 8));
+        var b = load64(tus + (k * 8));
+        var i = 0;
+        while (i < l) {
+            if (load8(a + i) != load8(b + i)) { return 3; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+fn test_ie_part_bound() {
+    var all = AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA
+    | AV1ENC_DECIDE_INTER_PARTITION;
+    if (ie_seq(64, 64, 3, 1, 1, 8, 2, 3) != 0) { assert(0, "pictures"); return 0; }
+    assert_eq(ie_streams_same(3, 60, 3, all), 0, "bounded == whole: a moving square, q60, everything decided");
+    assert_eq(ie_streams_same(3, 0, 3, all), 0, "bounded == whole: the same lossless");
+    if (ie_seq(48, 40, 3, 1, 1, 8, 0, 3) != 0) { assert(0, "pictures"); return 0; }
+    assert_eq(ie_streams_same(3, 120, 3, AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_INTER_PARTITION),
+      0, "bounded == whole: a moving gradient, q120, the key frame's search and the inter frames'");
+    Ie_Sb = 1;
+    if (ie_seq(136, 72, 3, 1, 1, 8, 2, 2) != 0) { assert(0, "pictures"); return 0; }
+    assert_eq(ie_streams_same(2, 80, 3, all), 0, "bounded == whole: 128x128 superblocks");
+    Ie_Sb = 0;
+}
+# sequences with the partition searched decode to their reconstructions, lossless to their pictures, in every format,
+# and the search's self-check holds on every inter superblock
+fn test_ie_part_sequences() {
+    av1_enc_set_verify(1);
+    Ie_Decide = AV1ENC_DECIDE_INTER_PARTITION;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 3, 60, 3), 0, "partition alone: 4:2:0 64x64 moving gradient, q60");
+    Ie_Decide = AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 3, 60, 3), 0, "partition and all: 4:2:0 64x64 moving gradient, q60");
+    assert_eq(ie_case(37, 23, 3, 1, 1, 8, 2, 4, 0, 3), 0, "partition: 4:2:0 37x23, a moving square, lossless");
+    assert_eq(ie_case(48, 40, 3, 1, 0, 10, 1, 3, 120, 3), 0, "partition: 4:2:2 10-bit noise, q120");
+    assert_eq(ie_case(40, 24, 3, 0, 0, 12, 2, 3, 40, 3), 0, "partition: 4:4:4 12-bit 40x24, q40");
+    assert_eq(ie_case(33, 17, 1, 1, 1, 8, 2, 4, 0, 3), 0, "partition: monochrome 33x17 lossless");
+    Ie_Sb = 1;
+    assert_eq(ie_case(136, 72, 3, 1, 1, 8, 2, 3, 80, 3), 0, "partition: 128x128 superblocks, 136x72, q80");
+    Ie_Sb = 0;
+    Ie_Decide = 0;
+    assert(Av1_Enc_Verify_N > 0, "the search's self-check ran");
+    assert_eq(Av1_Enc_Verify_Bad, 0, "every inter superblock's plan costs what the search said");
+    av1_enc_set_verify(0);
+}
+
 fn test_ie_refusals() {
     var e = 0;
     assert_eq(av1_encoder_new(40, 0, 0, 0, &e), 0, "BLOCK_4X4 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
     assert_eq(av1_encoder_new(40, 15, 0, 0, &e), 0, "BLOCK_128X128 at 64x64 superblocks refused");
     assert_eq(av1_encoder_new(40, 6, 2, 0, &e), 0, "sb128 2 refused");
-    assert_eq(av1_encoder_new(40, 6, 0, 256, &e), 0, "an unknown decide bit (256) refused");
+    assert_eq(av1_encoder_new(40, 6, 0, 512, &e), 0, "an unknown decide bit (512) refused");
     assert_eq(av1_encoder_new(256, 6, 0, 0, &e), 0, "base_q_idx 256 refused");
     assert_eq(av1_encoder_new(0 - 1, 6, 0, 0, &e), 0, "base_q_idx -1 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
@@ -1136,6 +1352,9 @@ fn test_ie_oom() {
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA;
     assert_eq(dr_alloc_sweep(&ie_oom_op2, 60, &n), 0, "OOM sweep: two 8x8 pictures, lossy, with intra blocks too");
     assert(n > 40, "the sweep failed more than forty allocations");
+    Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_INTER_PARTITION;
+    assert_eq(dr_alloc_sweep(&ie_oom_op2, 60, &n), 0, "OOM sweep: the same with the partition searched");
+    assert(n > 40, "the sweep failed more than forty allocations");
     Ie_Decide = 0;
 }
 
@@ -1166,6 +1385,7 @@ fn main() {
     test_ie_decided_key();
     test_group("motion search (0.8.8 bite 3): answers known by construction");
     test_ie_me_helpers();
+    test_ie_sad_full();
     test_ie_motion_known();
     test_ie_motion_far();
     Ie_Sb = 1;
@@ -1187,6 +1407,13 @@ fn main() {
     Ie_Sb = 0;
     test_ie_intra_mixed();
     test_ie_intra_sequences();
+    test_group("the partition search on inter frames (0.8.9 bite 2): answers known by construction, sequences");
+    test_ie_part_known();
+    Ie_Sb = 1;
+    test_ie_part_known();
+    Ie_Sb = 0;
+    test_ie_part_sequences();
+    test_ie_part_bound();
     test_group("inter frame encoder: refusals and OOM");
     test_ie_refusals();
     test_ie_sticky();

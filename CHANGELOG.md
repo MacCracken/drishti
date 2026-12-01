@@ -4,6 +4,95 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 2: the partition search on inter frames — each inter superblock's tree by RD
+
+**An inter frame's partition is searched.** A new `decide` bit, `AV1ENC_DECIDE_INTER_PARTITION` (256), runs the key
+frame's partition search (0.8.7) on every inter superblock, from the encoder's block size up: NONE, SPLIT, and HORZ /
+VERT where SPLIT beat NONE, each candidate's blocks decided as the inter frame decides one, the cheapest tree by RD,
+then coded in a final pass. Without it the inter frames keep fixed block sizes, and every stream is bite 1's byte for
+byte. `decide` 511 decides everything; with a partition bit the block size is the smallest block the search may reach.
+
+**The searchable inter block.** `av1_enc_block_inter` now takes `av1_enc_block`'s arguments: the coder it writes to
+(the tile's, or the estimator during the search, `*out_j` then the block's RD cost), a plan leaf to code instead of
+deciding, and a leaf to record its decision in. A leaf (`Av1EncLeaf`, now 128 bytes) holds either an inter candidate
+(`AV1ENL_INTER` 1: reference, mode, RefMvIdx, vector) or an intra block's modes, so the search can code an earlier
+winner again. `av1_enc_block_any` dispatches on the frame, and the search, its replay and the final pass all call it.
+
+**One more piece of decoder state.** The search codes a region once per candidate, and the key frame's search already
+puts the coefficient contexts and BlockDecoded back between candidates. An inter frame adds one more: the MV grid's
+"decoded this frame" flag. The 7.10.2.4 scan point reads it to tell a decoded top-right neighbour from an undecoded
+one, and a flag left by an earlier candidate would show the decoder's MV stack a candidate it never sees.
+`av1_enc_mv_avail_reset` clears it over the region before each candidate, and over the superblock before the final
+pass.
+
+**Two exact speed-ups**, together about a third off the search (19.5 s from 30 s for the clip below). Neither
+changes a stream: ten configurations came out md5-identical with and without them, key frames included, and the suite
+holds the bounded search to the whole one (`av1_enc_set_unbounded`):
+- **the bound:** a candidate whose cost so far already reaches the best is abandoned, as libaom abandons a split. The
+  bound stays within a node: passing the remainder down to the quarters, as libaom does, would change which rectangles
+  the SPLIT-beat-NONE rule tries;
+- **a faster whole-sample SAD:** `av1_enc_sad_full` reads rows directly where the displaced block lies inside the
+  reference, held to the clamped definition by a new test.
+
+**What it buys.** BD-rate over qindex 40 to 200 against the same decisions in fixed 8x8 blocks, the best fixed size
+on every clip measured (16x16 is 10–75% worse over the inter frames), the identical key frame included:
+
+| Clip | Whole stream | Inter frames alone |
+|---|---|---|
+| testsrc2 176x144, scrolled (`decide` 352 vs 96) | −5.1% | −7.3% |
+| mandelbrot 176x144, scrolled (352 vs 96) | −10.9% | −17.9% |
+| mandelbrot 352x288, scrolled (480 vs 224) | −15.8% | −23.4% |
+| scene cut 176x144: three testsrc2, three mandelbrot (480 vs 224) | −6.3% | −9.8% |
+
+**What it costs.** Six to eight times the encode time of fixed 8x8 blocks with the same decisions, on the six-picture
+testsrc2 clip at qindex 60: 19.5 s against 2.4 s with motion and references (`decide` 352 vs 96), 38.0 s against
+6.3 s with intra blocks too (480 vs 224). Cutting the search's own decisions instead was measured and rejected: no
+rectangles, no intra candidate, or LAST alone each gave back a third to a half of the gain on testsrc2 (−4.8%, −4.5%,
+−3.4% over the inter frames), and all three together nearly all of it (−0.5%).
+
+**The gate.** `programs/enc-check.cyr`'s INTER line gains `bsizes=` (the distinct block sizes the decoder reads in the
+inter frames), and its RD line the inter frames' own SSE, sample count and bytes. `make conformance`:
+- **12 partition cases** (`d256`, `d352`, `d448`, `d480`, `d511`): every format and depth, both superblock sizes, two
+  lossless, a lossless A B A B clip and a lossless picture-then-flat-grey clip, each held to aomdec and dav1d frame for
+  frame, and lossless to the source. A partition case must read more than one block size, or it would prove nothing;
+- the md5 anchors now apply only without the references, intra and partition bits;
+- **two BD-rate cases** hold the partition search against fixed 8x8 blocks: testsrc2 at −2.5% (measured −5.1%) and
+  mandelbrot at −5% (measured −10.9%).
+
+**Tests** (`tests/av1_enc_inter.tcyr`, 380 → 429 assertions):
+- **answers known by construction**, lossless (where a block a reference predicts exactly codes skip in a few bits
+  and any other its noise residual in about eight a sample), at both superblock sizes:
+  - a repeated picture is one 64x64 block, and the search goes no deeper (its plan is one node: the skip NONE ends
+    it);
+  - a 16x16 square of picture b pasted at (40, 8) into picture a (LAST2) is isolated exactly — every block skip, its 16
+    cells off b (LAST), every other off a, three of the four quarters one 32x32 block each — with and without the
+    motion search and intra blocks; fixed 16x16 blocks cannot isolate it;
+- **the search's self-check** (`av1_enc_set_verify`) on every inter superblock: the plan coded again from the
+  superblock's start costs exactly what the search said;
+- **the bound is exact:** the bounded search and the whole one give byte-identical streams, key frames and inter
+  frames, lossy and lossless, at both superblock sizes;
+- sequences in every format; `av1_enc_sad_full` against its definition; an OOM sweep with the partition searched.
+
+**Mutation testing**, with the canary: **27 mutants, 23 killed by the suite, 1 by the conformance BD-rate gate, 3
+equivalent.** The first run left four mutants alive, and each got a witness:
+- **the skip shortcut disabled on inter frames** (the leaf's skip not recorded): the full search reached the same
+  one-block answer, only slower. The plan's node count is now checked;
+- **the bound made too eager**, twice (abandoning at half the best): +55% bytes on the pan, and the self-check could
+  not see it, since the search stays self-consistent. The bound-exactness test now kills both;
+- **distortion dropped from the block's cost**: every known answer is lossless, where distortion is 0 whatever is
+  chosen, so no suite case can see it. The BD-rate gate does: +3.25% against its bar of -2.5%.
+
+The three equivalent mutants:
+- **the flag reset before the search's replay:** the replay's costs are never used, and what it leaves (the MV grid
+  values, contexts and pixels) is fixed by the plan, whatever MV stack it sees;
+- **the intra plan's CfL alpha and transform size:** the search's cheaper chroma decision never tries CfL, and an
+  inter frame is TX_MODE_LARGEST. Both are kept, so a plan codes whatever its leaf holds, as `av1_enc_block`'s does.
+
+**Gates after bite 2:** `make test` 50 suites, **35,923** assertions (+49); `make fuzz` **7,429**; bench, `vet`,
+`lint`, `fmt-check`, `version-check` and `distlib --check` green, all programs build, `dist/drishti.cyr` regenerated;
+`make conformance` **5482 matched / 0 known-gap / 0 regressed / 0 skipped** (+183: the 12 partition clips, every
+frame judged against aomdec and dav1d, and the two BD-rate cases, each of whose 60 decoded frames is judged too).
+
 ### Added — 0.8.9 bite 1: intra blocks in inter frames — each block intra or inter by RD
 
 **An inter frame's block may be intra.** A new `decide` bit, `AV1ENC_DECIDE_INTRA` (128), lets each block of an inter
