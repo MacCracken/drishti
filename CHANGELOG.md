@@ -4,6 +4,117 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-01
+
+**drishti encodes inter frames.** The third encode batch: after its key frame, every picture is an inter frame — its
+motion searched, each block's mode and reference chosen by rate and distortion — and every stream decodes in `aomdec`
+and dav1d to exactly drishti's reconstruction, frame for frame. On scrolled clips the motion search needs 42.2–51.8%
+fewer bytes than zero motion for the same PSNR, and the choice of references 4.0–6.8% fewer again; on a clip that
+alternates two pictures, the references take 65% off. Each inter decision is a `decide` bit, and without it the encoder
+is the earlier bite's byte for byte (gated by md5). Four bites, listed below newest first:
+- **Reference selection (bite 4):** `AV1ENC_DECIDE_REFS` (64). A ring of the three previous pictures (LAST, LAST2,
+  LAST3) and a GOLDEN picture refreshed every 16th; each block tries every distinct reference, each with its own MV
+  stack and motion search.
+- **Motion estimation (bite 3):** `AV1ENC_DECIDE_MOTION` (32). An eight-point pattern search, an exhaustive ±3 window
+  and half- then quarter-sample refinement by the decoder's own MC; each block's mode among GLOBALMV, NEARESTMV, NEARMV
+  and NEWMV by RD trials, at libaom's inter-frame multiplier.
+- **The inter frame encoder (bite 2):** `av1_encoder_new` / `av1_encoder_encode`, one temporal unit per picture: a key
+  frame, then inter frames with their residual coded and skip decided. The reconstruction is the decoder's own
+  (`av1_inter_predict`, the encoder hook in `av1_transform_block_inter`, the decoder's frame end and reference update).
+- **The inter frame header writer (bite 1):** every frame type written against the reference state; every frame header
+  of the corpus rewritten bit-exact, with a census of the writer's branches gated.
+
+**Found on the way:**
+- The encoder grows with every frame it codes, as the decoder did before 0.8.5: roadmapped for 0.8.10, the encoder's
+  memory bound.
+- A motion search's known answers need a texture it can follow: a smooth texture with a noise floor has a flat trough
+  along its contours (the aperture problem), and a four-point diamond stalls in a diagonal valley. Both shaped the
+  search.
+- One quantizer point misled twice (dropping the search's rate term, a constant bit estimate); BD-rate over the whole
+  range said otherwise. libaom's SAD per bit was wrong at 10 and 12 bits until its known answers were computed.
+- ffmpeg's `testsrc2` rounds an odd size down to even without a word; the odd-size cases use `mandelbrot`.
+- drishti's comments cite `inter_frame_mode_info` as 5.11.15, which is the TX size syntax; it is 5.11.18.
+- Two harness lessons: a mutation runner needs a canary (one reported kills against a suite already red), and zsh's
+  `nomatch` aborts a chained command whose glob matches nothing (a gate run once ran nothing).
+
+The arc's limits, from the roadmap: every block is single-reference and inter (no intra block in an inter frame, no
+compound, OBMC or warp decisions), fixed block sizes on inter frames, TX_MODE_LARGEST, no primary reference frame,
+pictures coded in display order. Full RDO is 0.8.9, rate control 0.8.10.
+
+**Gates at the cut:**
+- `make test`: 50 suites, **35,830** assertions.
+- `make fuzz`: **7,429** assertions (4 harnesses).
+- bench, `vet`, `lint`, `fmt-check`, `version-check` and `distlib --check` all green; `dist/drishti.cyr` regenerated
+  (v0.8.8); all five programs build.
+- `make conformance`: **5109 matched / 0 known-gap / 0 regressed / 0 skipped** (was 4664 at 0.8.7), including 34 clips
+  drishti encodes with inter frames and four BD-rate cases holding the motion search and the references against less.
+- No new module (49 in all); one new test suite, `av1_enc_inter`. `drishti_version()` = 8008.
+
+### Added — 0.8.8 bite 4: reference selection — a ring of three past pictures and a GOLDEN one, each block's by RD
+
+**drishti chooses references.** A new `decide` bit, `AV1ENC_DECIDE_REFS` (64), gives the inter frames a reference
+structure, and each block a choice among its references. Without it the encoder is bite 3's (or bite 2's), byte for
+byte. `decide` 127 decides everything.
+
+**The structure** (`av1_enc_ref_structure`, `src/av1_enc.cyr`), for picture k:
+- slots 0, 1 and 2 hold the three pictures before it in a ring: LAST_FRAME is slot (k − 1) mod 3, LAST2 (k − 2) mod 3,
+  and LAST3 k mod 3, the slot the picture refreshes;
+- slot 3 holds a GOLDEN picture: the key frame, then every 16th picture (`AV1ENC_GOLDEN_INTERVAL`), which refreshes
+  slot 3 as well as its ring slot;
+- BWDREF, ALTREF2 and ALTREF point at GOLDEN too. Every picture is coded in display order, so nothing lies ahead, and
+  GOLDEN is the farthest reference there is.
+
+The header gains `av1_fh_set_ref_slot` (`src/av1_hdrw.cyr`): one reference pointed at a slot, its OrderHints[ ] entry
+derived from the reference state as the parser derives it. Bite 1's writer checks the result.
+
+**The choice** (`av1_enc_inter_decide`): each block tries LAST, LAST2, LAST3 and GOLDEN, in that order, skipping a
+reference whose slot holds a frame an earlier one already holds (`av1_enc_inter_refs`; the first pictures after a key
+frame find it in every slot). Each reference gets bite 3's candidates from its own MV stack (GLOBALMV, NEARESTMV,
+NEARMV, and with the motion bit a motion search off that reference and its two NEWMVs), every one an RD trial.
+
+**What it buys.** Against motion alone, BD-rate over qindex 40 to 200 on the two six-picture scrolled clips, the
+identical key frame included: **−4.0%** (testsrc2 176x144) and **−6.8%** (mandelbrot 352x288). On a clip that alternates
+two pictures, LAST2 holds the exact match from the third picture on: 13,523 bytes against 38,499 at q60.
+
+**The gate.** `programs/enc-check.cyr`'s INTER line now counts the cells the decoder reads off each of LAST, LAST2,
+LAST3 and GOLDEN. `make conformance`:
+- **12 references cases** (`d64`, `d96`, `d127`): every format and depth, both superblock sizes, two lossless, an
+  18-picture clip that reaches the GOLDEN refresh at picture 16, and two `_flip` clips alternating a testsrc2 and a
+  mandelbrot picture. Each must carry the structure in every inter frame header, as the vector probe reads it
+  (`ref_ring`), and each is held to aomdec and dav1d frame for frame, and lossless, to the source;
+- the **lossless A B A B clip** must take the picture two back (LAST2, or the key frame as GOLDEN) for every cell after
+  the second picture, the only exact prediction there is;
+- **every case without the bit** must be bite 2's or bite 3's stream **byte for byte**
+  (`tests/repro/enc-inter-motion.md5`, new, made by the committed bite-3 encoder before any bite-4 change, beside bite
+  2's `enc-inter-d0.md5`);
+- **two BD-rate cases** hold the references against motion alone, at −2% and −3.5%.
+
+**Tests** (`tests/av1_enc_inter.tcyr`, 299 → 336 assertions):
+- **the structure**, read back header by header over 18 pictures against the reference state each was written against:
+  every slot, every refresh, picture 16's GOLDEN refresh;
+- **answers known by construction**, on lossless noise pictures so that exactly one reference holds the picture: A B A
+  B (LAST2), A B C A (LAST3: GOLDEN holds the same key frame and is not tried again), A B C D E A (GOLDEN, the key
+  frame), pictures 0–19 then 16 again (the refreshed GOLDEN), at both superblock sizes; and A, noise, A moved, where
+  only a motion search off LAST2 finds the one exact prediction;
+- sequences with the references in every format, with and without the motion search; that without the motion bit no
+  block is NEWMV; an OOM sweep with both bits.
+
+**Found:**
+- **A survivor showed the search ran off LAST for every reference** without any test noticing: the known answers were
+  all exact at zero motion. The moved-LAST2 test now needs the search off the reference being tried.
+- **A redundant early return.** Without the bit every reference is slot 0, so the duplicate check already leaves LAST
+  alone; the shortcut gave identical streams and is gone.
+- **My own test overflowed its buffer.** The structure test wrote 18 picture pointers into a 16-slot array; it
+  surfaced when the 21-picture case was refused. The capacity is 24 now.
+
+**Mutation testing**, with the canary (the unmutated suite green and both baseline streams equal to aomdec's before
+any mutant is judged): **19 mutants, 18 killed, 1 redundant (removed)**.
+
+**Gates after bite 4:** `make test` 50 suites, **35,830** assertions (+37); `make fuzz` **7,429**; bench, `vet`, `lint`,
+`fmt-check`, `version-check` and `distlib --check` green, `dist/drishti.cyr` regenerated (still labelled v0.8.7); `make
+conformance` **5109 matched / 0 known-gap / 0 regressed / 0 skipped** (+210: the 12 references clips, every frame of
+each judged against aomdec and dav1d, and the two BD-rate cases, each of whose 60 decoded frames is judged too).
+
 ### Added — 0.8.8 bite 3: motion estimation and the inter mode decision — real motion vectors, chosen by RD
 
 **drishti searches motion.** A new `decide` bit, `AV1ENC_DECIDE_MOTION` (32), applies to the inter frames: each inter

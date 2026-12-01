@@ -742,6 +742,13 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 # the search rightly finds whole-sample vectors; the sub-sample search is held by the unit suite's exact quarter- and
 # half-sample answers); a case without the bit must be bite 2's stream byte for byte
 # (tests/repro/enc-inter-d0.md5, made by the bite-2 encoder) and every block GLOBALMV.
+#
+# With the references bit (64, 0.8.8 bite 4) the inter frames keep three pictures in a ring and a GOLDEN one, and each
+# block chooses among them by RD. A references case must have that structure in every inter frame header, as the
+# vector probe reads it (ref_ring); a case without the bit must be bite 2's or bite 3's stream byte for byte
+# (tests/repro/enc-inter-d0.md5 and enc-inter-motion.md5, the latter made by the bite-3 encoder before any bite-4
+# change). A _flip case alternates two pictures, A B A B ...: lossless, every cell after the second picture must be off
+# the picture two back — LAST2, or the key frame as GOLDEN — the only exact prediction there is.
 PAN_VF="scroll=horizontal=0.013:vertical=0.006"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
 intmono_99x61_q100_b3_f4 int420_99x61_q30_b3_f4 int420b12_64x64_q40_b12_f3 int420_17x9_q50_b3_f5 \
@@ -750,18 +757,36 @@ int420_176x144_q60_b3_f4_d31 int420_352x288_q60_b6_f3_s128_d31 \
 int420_176x144_q60_b6_f6_pan_d32 int420ll_176x144_q0_b9_f4_pan_d32 int444_160x120_q90_b6_f4_pan_d32 \
 int422b10_72x40_q80_b3_f4_pan_d32 intmono_99x61_q100_b3_f4_pan_d32 int420b12_64x64_q40_b12_f3_pan_d32 \
 int420_352x288_q60_b15_f3_pan_s128_d32 int444b10ll_96x64_q0_b9_f3_pan_s128_d32 \
-int420_176x144_q60_b3_f4_pan_d63"
-intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan][_s128][_dD]
+int420_176x144_q60_b3_f4_pan_d63 \
+int420_176x144_q60_b6_f6_pan_d96 int420ll_176x144_q0_b9_f5_pan_d96 int444_160x120_q90_b6_f5_pan_d96 \
+int422b10_72x40_q80_b3_f5_pan_d96 intmono_99x61_q100_b3_f5_pan_d96 int420_352x288_q60_b15_f4_pan_s128_d96 \
+int444b10ll_96x64_q0_b9_f4_pan_s128_d96 int420_176x144_q60_b6_f5_pan_d64 int420_176x144_q60_b3_f5_pan_d127 \
+int420_64x64_q60_b6_f18_pan_d96 int420ll_176x144_q0_b6_f5_flip_d96 int420_176x144_q60_b6_f6_flip_d96"
+# the vector probe's output on stdin: 1 when every inter frame k (the k-th after the key frame) points LAST_FRAME at slot
+# ( k - 1 ) mod 3, LAST2 at ( k - 2 ) mod 3, LAST3 at k mod 3 and the other four at slot 3 (GOLDEN), and refreshes slot
+# k mod 3 and, when 16 divides k, slot 3 — the encoder's reference structure (0.8.8 bite 4) — else 0
+ref_ring() {
+    awk '
+        /^ *frame_type=/ { k++ }
+        /^ *ref_frame_idx=/ { if (k > 1) { j = k - 1; split($0, a, "=")
+            if (a[2] != ((j + 2) % 3) "," ((j + 1) % 3) "," (j % 3) ",3,3,3,3") bad++ } }
+        /^ *refresh_frame_flags=/ { if (k > 1) { j = k - 1; split($0, a, "="); want = 2 ^ (j % 3)
+            if (j % 16 == 0) want += 8
+            if (a[2] + 0 != want) bad++ } }
+        END { print ((bad == 0 && k > 1) ? 1 : 0) }'
+}
+intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
     local n="$1" kind geo qs bs fs t1 t2 t3
     IFS=_ read -r kind geo qs bs fs t1 t2 t3 <<< "$n"
     local w="${geo%x*}" h="${geo#*x}" q="${qs#q}" b="${bs#b}" fr="${fs#f}" sb=64 pf bd fmt out sbw=0 dec=0 tk
-    local src=testsrc2 vf="" pan=0
+    local src=testsrc2 vf="" pan=0 flip=0
     if [ $((w % 2)) -ne 0 ] || [ $((h % 2)) -ne 0 ]; then src=mandelbrot; fi
     for tk in "${t1:-}" "${t2:-}" "${t3:-}"; do
         case "$tk" in
             pan) vf="$PAN_VF"; pan=1 ;;
+            flip) flip=1 ;;
             s128) sb=128; sbw=1 ;;
-            d[0-9]|d[0-9][0-9]) dec="${tk#d}" ;;
+            d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]) dec="${tk#d}" ;;
             "") ;;
             *) echo "  $n: SETUP FAILED (unknown case token $tk)"; fail=$((fail+1)); return ;;
         esac
@@ -778,18 +803,36 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan][_s128][_dD]
     esac
     rm -f "${WORK:?}/$n.ivf" "${WORK:?}/$n.src.yuv" "${WORK:?}/$n.ll.yuv" build/enc-input.yuv build/enc-input.cfg \
       build/enc-out.ivf
-    ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" ${vf:+-vf "$vf"} -frames:v "$fr" \
-        -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
-        || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+    if [ "$flip" = "1" ]; then
+        # A B A B ...: a testsrc2 picture and a mandelbrot picture, alternating (even sizes: testsrc2 rounds odd ones)
+        ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=${w}x${h}:rate=30" -frames:v 1 -pix_fmt "$pf" \
+            -f rawvideo "$WORK/$n.a.yuv" 2>/dev/null && ffmpeg -loglevel error -y -f lavfi \
+            -i "mandelbrot=size=${w}x${h}:rate=30" -frames:v 1 -pix_fmt "$pf" -f rawvideo "$WORK/$n.b.yuv" 2>/dev/null \
+            || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+        local fk=0
+        : > "$WORK/$n.src.yuv"
+        while [ "$fk" -lt "$fr" ]; do
+            if [ $((fk % 2)) -eq 0 ]; then cat "$WORK/$n.a.yuv"; else cat "$WORK/$n.b.yuv"; fi >> "$WORK/$n.src.yuv"
+            fk=$((fk + 1))
+        done
+    else
+        ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" ${vf:+-vf "$vf"} -frames:v "$fr" \
+            -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+            || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+    fi
     cp "$WORK/$n.src.yuv" build/enc-input.yuv
     echo "$w $h $bd $fmt $q $b $sb $dec $fr" > build/enc-input.cfg
-    out=$(timeout 300 ./build/drishti-enc-check 2>&1)
+    out=$(timeout 600 ./build/drishti-enc-check 2>&1)
     if ! echo "$out" | grep -q '^SUMMARY ok'; then
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
     fi
     cp build/enc-out.ivf "$WORK/$n.ivf"
-    local nint cells ninter ngm nskip nnew nmov nsub
+    local nint cells ninter ngm nskip nnew nmov nsub nl nl2 nl3 ngd
     nint=$(echo "$out" | sed -n 's/^INTER frames=\([0-9]*\) .*/\1/p')
+    nl=$(echo "$out" | sed -n 's/^INTER .* last=\([0-9]*\) .*/\1/p')
+    nl2=$(echo "$out" | sed -n 's/^INTER .* last2=\([0-9]*\) .*/\1/p')
+    nl3=$(echo "$out" | sed -n 's/^INTER .* last3=\([0-9]*\) .*/\1/p')
+    ngd=$(echo "$out" | sed -n 's/^INTER .* golden=\([0-9]*\) .*/\1/p')
     cells=$(echo "$out" | sed -n 's/^INTER .* cells=\([0-9]*\) .*/\1/p')
     ninter=$(echo "$out" | sed -n 's/^INTER .* inter=\([0-9]*\) .*/\1/p')
     ngm=$(echo "$out" | sed -n 's/^INTER .* globalmv=\([0-9]*\) .*/\1/p')
@@ -802,23 +845,34 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan][_s128][_dD]
           "cells of ${cells:-?}: not the sequence the case names, it would prove nothing)"
         fail=$((fail+1)); return
     fi
-    if [ $((dec & 32)) -eq 0 ]; then
-        local want got
-        want=$(awk -v c="$n" '$1 == c { print $2 }' tests/repro/enc-inter-d0.md5)
+    if [ $((dec & 64)) -eq 0 ]; then
+        # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
+        local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
+        if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
+        want=$(awk -v c="$n" '$1 == c { print $2 }' "$anchor")
         got=$(md5sum < "$WORK/$n.ivf" | cut -c1-32)
-        if [ "${ngm:-}" != "$cells" ] || [ -z "$want" ]; then
-            echo "  $n: SETUP FAILED (without the motion search: ${ngm:-?} GLOBALMV cells of $cells, md5 anchor" \
-              "'${want:-none}' — it would prove nothing)"
+        if [ -z "$want" ] || { [ $((dec & 32)) -eq 0 ] && [ "${ngm:-}" != "$cells" ]; }; then
+            echo "  $n: SETUP FAILED (${ngm:-?} GLOBALMV cells of $cells, md5 anchor '${want:-none}' in $anchor —" \
+              "it would prove nothing)"
             fail=$((fail+1)); return
         fi
         if [ "$got" != "$want" ]; then
-            echo "  $n: REGRESSED (without the motion search, the stream is not bite 2's byte for byte)"
+            echo "  $n: REGRESSED (without the references, the stream is not $what byte for byte)"
             fail=$((fail+1)); return
         fi
-    else
-        if [ "${nnew:-0}" -le 0 ] || [ "${nmov:-0}" -le 0 ]; then
-            echo "  $n: SETUP FAILED (the motion search left ${nnew:-?} NEWMV and ${nmov:-?} moving cells: it would" \
-              "prove nothing)"
+    fi
+    if [ $((dec & 32)) -ne 0 ] && { [ "${nnew:-0}" -le 0 ] || [ "${nmov:-0}" -le 0 ]; }; then
+        echo "  $n: SETUP FAILED (the motion search left ${nnew:-?} NEWMV and ${nmov:-?} moving cells: it would" \
+          "prove nothing)"
+        fail=$((fail+1)); return
+    fi
+    if [ "$flip" = "1" ] && [ "$q" = "0" ] && [ $((dec & 64)) -ne 0 ]; then
+        # lossless A B A B: from the third picture on, the picture two back (LAST2, or the key frame as GOLDEN) is the
+        # only exact prediction there is, so every cell of those pictures takes one of them
+        local cpf=$((cells / (fr - 1)))
+        if [ $((nl2 + ngd)) -ne $(( (fr - 2) * cpf )) ]; then
+            echo "  $n: REGRESSED (A B A B lossless: $nl2 LAST2 and $ngd GOLDEN cells, not the $(( (fr - 2) * cpf ))" \
+              "of the pictures after the second — the picture two back is the only exact prediction)"
             fail=$((fail+1)); return
         fi
     fi
@@ -833,9 +887,13 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan][_s128][_dD]
           "frames; the case names $sbw and $((fr - 1)) — it would prove nothing)"
         fail=$((fail+1)); return
     fi
+    if [ $((dec & 64)) -ne 0 ] && [ "$(echo "$probe" | ref_ring)" != "1" ]; then
+        echo "  $n: REGRESSED (the probe does not read the reference ring and GOLDEN in every inter frame header)"
+        fail=$((fail+1)); return
+    fi
     echo "  $n ($(echo "$out" | grep -o 'bytes=[0-9]*'); ${sb}x${sb} superblocks; $((fr - 1)) inter frames, $cells" \
-      "cells: $ngm GLOBALMV, $nnew NEWMV, $nmov moving, $nsub sub-sample, $nskip skip; decide $dec;" \
-      "reconstruction = drishti's decode)"
+      "cells: $ngm GLOBALMV, $nnew NEWMV, $nmov moving, $nsub sub-sample, $nskip skip; LAST/LAST2/LAST3/GOLDEN" \
+      "$nl/$nl2/$nl3/$ngd; decide $dec; reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
     if [ "$q" = "0" ]; then
@@ -861,10 +919,11 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan][_s128][_dD]
 # block size with every other decision (15 in 8x8 blocks: measured -9.9 and -3.3). The last two (0.8.8 bite 3) hold the
 # MOTION SEARCH (32) against zero motion (0, every inter block GLOBALMV) over six-picture clips scrolled by PAN_VF
 # (KIND 420p: testsrc2 4:2:0; 420mp: mandelbrot 4:2:0), the identical key frame included in the rate: measured -42.2
-# and -51.8.
+# and -51.8. The last two (bite 4) hold the REFERENCES (96: motion and references) against motion alone (32) on the
+# same clips: measured -4.0 and -6.8.
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
-rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9"
+rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9"
 RD_QS="40 80 120 160 200"
 rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
     local spec="$1" kind geo pf bd fmt src w h q out pts="" dd bb pass_n fr=1 vf=""

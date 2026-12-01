@@ -103,7 +103,7 @@ fn ie_copy(f): i64 {
     return g;
 }
 
-enum IeConst { IE_MAX = 16; }
+enum IeConst { IE_MAX = 24; }   # pictures a sequence below may hold (the reference tests use 21)
 var Ie_Tus = 0;       # IE_MAX temporal unit pointers of the last ie_run
 var Ie_Lens = 0;      # their lengths
 var Ie_Recs = 0;      # their reconstructions
@@ -307,6 +307,8 @@ var Ie_Want_R = 0;    # and the cells whose motion vector is (Ie_Want_R, Ie_Want
 var Ie_Want_C = 0;
 var Ie_Mv_Hit = 0;
 var Ie_Newmv = 0;     # the cells of a NEWMV block
+var Ie_Want_Ref = 0;  # and the cells whose RefFrame[ 0 ] is Ie_Want_Ref into Ie_Ref_Hit (0.8.8 bite 4)
+var Ie_Ref_Hit = 0;
 fn ie_read(n, k): i64 {
     var refs = av1_ref_state_new();
     var dpb = av1_dpb_new();
@@ -338,6 +340,7 @@ fn ie_read(n, k): i64 {
                     Ie_Odd = 0;
                     Ie_Mv_Hit = 0;
                     Ie_Newmv = 0;
+                    Ie_Ref_Hit = 0;
                     var r = 0;
                     while (r < av1_fh_mi_rows(fh)) {
                         var c = 0;
@@ -350,6 +353,7 @@ fn ie_read(n, k): i64 {
                             if (av1_grid_get(tile, AV1TILE_YMODES, r, c) == AV1_GLOBALMV) { Ie_Gm = Ie_Gm + 1; }
                             if (av1_grid_get(tile, AV1TILE_MISIZES, r, c) != Ie_Bs) { Ie_Odd = Ie_Odd + 1; }
                             if (av1_grid_get(tile, AV1TILE_YMODES, r, c) == AV1_NEWMV) { Ie_Newmv = Ie_Newmv + 1; }
+                            if (av1_grid_get(tile, AV1TILE_REF0S, r, c) == Ie_Want_Ref) { Ie_Ref_Hit = Ie_Ref_Hit + 1; }
                             var grid = load64(tile + AV1TILE_MVGRID);   # 0 on a key frame's (intra) tile
                             if (grid != 0) {
                                 var cell = av1_mv_grid_cell(grid, av1_fh_mi_cols(fh), r, c);
@@ -760,13 +764,150 @@ fn test_ie_motion_sequences() {
     Ie_Decide = 0;
 }
 
+# ================================================================
+# 0.8.8 bite 4: REFERENCE SELECTION (AV1ENC_DECIDE_REFS). The structure is read back from the headers, picture by
+# picture, against the reference state each was written against. The choice is known by construction where exactly one
+# reference holds the picture being coded: lossless noise pictures, so that no other one predicts any block exactly,
+# in orders that put the match in LAST2, LAST3, the key frame's GOLDEN and a refreshed GOLDEN.
+# ================================================================
+# picture k of a sequence of distinct noise pictures (16 x 16, 4:2:0, 8-bit): seeded by k, so that equal k is equal
+fn ie_noise(k): i64 { return ie_pic(16, 16, 3, 1, 1, 8, 1, 0, 0, 1000 + (k * 7919)); }
+# with AV1ENC_DECIDE_REFS, picture k's header: LAST_FRAME slot ( k - 1 ) mod 3, LAST2 ( k - 2 ) mod 3, LAST3 k mod 3,
+# the other four slot 3 (GOLDEN), refreshing slot k mod 3 and, every sixteenth picture, slot 3 too
+fn test_ie_ref_structure() {
+    var n = 18;
+    var k = 0;
+    while (k < n) { store64(Ie_Srcs + (k * 8), ie_noise(k)); k = k + 1; }
+    var e = 0;
+    var enc = av1_encoder_new(80, 6, 0, AV1ENC_DECIDE_REFS, &e);
+    var refs = av1_ref_state_new();
+    var dpb = av1_dpb_new();
+    var seq = 0;
+    var ok = 1;
+    var refresh16 = 0 - 1;
+    k = 0;
+    while (k < n) {
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(enc, load64(Ie_Srcs + (k * 8)), &len, &rec, &e);
+        if (tu == 0) { ok = 0; k = n; } else {
+            var it = av1_obu_iter_init(tu, len);
+            var t = 0;
+            var off = 0;
+            var sz = 0;
+            while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+                if (t == AV1_OBU_SEQUENCE_HEADER) { seq = av1_seq_parse(tu + off, sz, &e); }
+                if (t == AV1_OBU_FRAME) {
+                    var fh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, tu + off, sz, &e);
+                    if (fh == 0) { ok = 0; } else {
+                        if (k > 0) {
+                            if (av1_fh_ref_frame_idx(fh, 0) != ((k + 2) % 3)) { ok = 0; }
+                            if (av1_fh_ref_frame_idx(fh, 1) != ((k + 1) % 3)) { ok = 0; }
+                            if (av1_fh_ref_frame_idx(fh, 2) != (k % 3)) { ok = 0; }
+                            var i = 3;
+                            while (i < 7) { if (av1_fh_ref_frame_idx(fh, i) != 3) { ok = 0; } i = i + 1; }
+                            var want = 1 << (k % 3);
+                            if ((k % 16) == 0) { want = want | 8; }
+                            if (av1_fh_refresh_frame_flags(fh) != want) { ok = 0; }
+                            if (k == 16) { refresh16 = av1_fh_refresh_frame_flags(fh); }
+                        }
+                        var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
+                        var fr = av1_decode_frame_ref(seq, fh, dpb, refs, tu + off + hb, sz - hb, &e);
+                        if ((fr == 0) || (ie_sad(fr, rec) != 0)) { ok = 0; }
+                        if (fr != 0) { av1_dpb_update(dpb, refs, seq, fh, fr); }
+                    }
+                }
+            }
+        }
+        k = k + 1;
+    }
+    assert_eq(ok, 1, "18 pictures: every header has the ring and GOLDEN, every frame decodes to its reconstruction");
+    assert_eq(refresh16, 10, "picture 16 refreshes its ring slot (1) and GOLDEN (3): 0b1010");
+}
+# encode pictures order[0..n) of ie_noise (losslessly, with decide) and read picture last: 0, or a failing step
+fn ie_refs_case(order, n, decide, want_ref): i64 {
+    var k = 0;
+    while (k < n) { store64(Ie_Srcs + (k * 8), ie_noise(load64(order + (k * 8)))); k = k + 1; }
+    Ie_Decide = decide;
+    var r = ie_run(Ie_Srcs, n, 0, 6);
+    Ie_Decide = 0;
+    if (r != 0) { return 1; }
+    Ie_Want_Ref = want_ref;
+    if (ie_read(n, n - 1) != 0) { return 2; }
+    if (Ie_Cells != 16) { return 3; }
+    if (Ie_Ref_Hit != Ie_Cells) { return 4; }           # every cell off the one reference that holds the picture
+    if (Ie_Skip != Ie_Cells) { return 5; }              # and skip: it predicts the picture exactly
+    return 0;
+}
+fn test_ie_refs_known() {
+    var o = dr_alloc(24 * 8);
+    # A B A B: the last picture is LAST2's
+    store64(o, 0); store64(o + 8, 1); store64(o + 16, 0); store64(o + 24, 1);
+    assert_eq(ie_refs_case(o, 4, AV1ENC_DECIDE_REFS, AV1_LAST2_FRAME), 0, "A B A B: the last picture all LAST2");
+    assert_eq(ie_refs_case(o, 4, AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_MOTION, AV1_LAST2_FRAME), 0,
+      "A B A B with the motion search too: all LAST2");
+    assert_eq(ie_refs_case(o, 3, AV1ENC_DECIDE_REFS, AV1_LAST2_FRAME), 0, "A B A: the third picture all LAST2");
+    # A B C A: LAST3 (GOLDEN holds the same key frame, a duplicate the search does not try again)
+    store64(o, 0); store64(o + 8, 1); store64(o + 16, 2); store64(o + 24, 0);
+    assert_eq(ie_refs_case(o, 4, AV1ENC_DECIDE_REFS, AV1_LAST3_FRAME), 0, "A B C A: the last picture all LAST3");
+    # A B C D E A: GOLDEN, the key frame, behind a ring of C D E
+    var k = 0;
+    while (k < 5) { store64(o + (k * 8), k); k = k + 1; }
+    store64(o + 40, 0);
+    assert_eq(ie_refs_case(o, 6, AV1ENC_DECIDE_REFS, AV1_GOLDEN_FRAME), 0, "A B C D E A: the last picture all GOLDEN");
+    # 0 .. 19, then picture 16 again: the GOLDEN picture 16 refreshed, behind a ring of 17 18 19
+    k = 0;
+    while (k < 20) { store64(o + (k * 8), k); k = k + 1; }
+    store64(o + 160, 16);
+    assert_eq(ie_refs_case(o, 21, AV1ENC_DECIDE_REFS, AV1_GOLDEN_FRAME), 0,
+      "0 .. 19 then 16: the last picture all GOLDEN, refreshed at picture 16");
+    # a picture that is LAST2 moved (4 right, 2 up), with an unrelated LAST: only a motion search off LAST2 finds the
+    # one exact prediction there is — (-16, 32) off LAST2, every cell, every block skip (the convex 12-bit texture
+    # of the far moves, which a search follows; the picture between is 12-bit noise)
+    store64(Ie_Srcs, ie_shifted_tex(48, 40, 0, 0, 1));
+    store64(Ie_Srcs + 8, ie_pic(48, 40, 3, 1, 1, 12, 1, 0, 0, 4242));
+    store64(Ie_Srcs + 16, ie_shifted_tex(48, 40, 4, 0 - 2, 1));
+    Ie_Decide = AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_MOTION;
+    assert_eq(ie_run(Ie_Srcs, 3, 0, 6), 0, "A, noise, A moved: decodes");
+    Ie_Decide = 0;
+    Ie_Want_Ref = AV1_LAST2_FRAME;
+    Ie_Want_R = 0 - 16;
+    Ie_Want_C = 32;
+    assert_eq(ie_read(3, 2), 0, "and reads");
+    assert_eq(Ie_Ref_Hit, Ie_Cells, "every cell off LAST2");
+    assert_eq(Ie_Mv_Hit, Ie_Cells, "at (-16, 32): the search ran off LAST2, not off LAST");
+    assert_eq(Ie_Skip, Ie_Cells, "and every block skip");
+    # and without the bit, the same pictures all LAST (every reference is slot 0)
+    store64(o, 0); store64(o + 8, 1); store64(o + 16, 0); store64(o + 24, 1);
+    assert_eq(ie_refs_case(o, 4, AV1ENC_DECIDE_MOTION, AV1_LAST_FRAME) != 0, 1,
+      "A B A B without AV1ENC_DECIDE_REFS: not LAST2's — LAST, which cannot predict it exactly");
+}
+# sequences with the references decode to their reconstructions, lossless to their pictures, in every format
+fn test_ie_refs_sequences() {
+    Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 6, 60, 9), 0, "refs: 4:2:0 64x64, moving gradient, q60, 32x32 blocks");
+    assert_eq(ie_case(37, 23, 3, 1, 1, 8, 2, 6, 0, 3), 0, "refs: 4:2:0 37x23, a moving square, lossless");
+    assert_eq(ie_case(48, 40, 3, 1, 0, 10, 0, 5, 120, 6), 0, "refs: 4:2:2 10-bit 48x40, q120");
+    assert_eq(ie_case(40, 24, 3, 0, 0, 12, 2, 5, 40, 3), 0, "refs: 4:4:4 12-bit 40x24, q40");
+    assert_eq(ie_case(33, 17, 1, 1, 1, 8, 2, 5, 0, 6), 0, "refs: monochrome 33x17 lossless");
+    Ie_Sb = 1;
+    assert_eq(ie_case(136, 72, 3, 1, 1, 8, 2, 4, 80, 15), 0, "refs: 128x128 blocks, 136x72, q80");
+    Ie_Sb = 0;
+    Ie_Decide = AV1ENC_DECIDE_REFS;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 5, 60, 9), 0, "refs without the motion search: q60");
+    assert_eq(ie_read(5, 4), 0, "it reads");
+    assert_eq(Ie_Newmv, 0, "and without the motion bit no block is NEWMV: nothing was searched");
+    assert_eq(ie_case(37, 23, 3, 1, 1, 8, 2, 5, 0, 3), 0, "refs without the motion search: lossless");
+    Ie_Decide = 0;
+}
+
 fn test_ie_refusals() {
     var e = 0;
     assert_eq(av1_encoder_new(40, 0, 0, 0, &e), 0, "BLOCK_4X4 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
     assert_eq(av1_encoder_new(40, 15, 0, 0, &e), 0, "BLOCK_128X128 at 64x64 superblocks refused");
     assert_eq(av1_encoder_new(40, 6, 2, 0, &e), 0, "sb128 2 refused");
-    assert_eq(av1_encoder_new(40, 6, 0, 64, &e), 0, "an unknown decide bit (64) refused");
+    assert_eq(av1_encoder_new(40, 6, 0, 128, &e), 0, "an unknown decide bit (128) refused");
     assert_eq(av1_encoder_new(256, 6, 0, 0, &e), 0, "base_q_idx 256 refused");
     assert_eq(av1_encoder_new(0 - 1, 6, 0, 0, &e), 0, "base_q_idx -1 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
@@ -842,6 +983,8 @@ fn test_ie_oom() {
     Ie_Decide = AV1ENC_DECIDE_MOTION;
     assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with the motion search");
     assert(n > 40, "the sweep failed more than forty allocations");
+    Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with motion and references");
     Ie_Decide = 0;
 }
 
@@ -879,6 +1022,13 @@ fn main() {
     Ie_Sb = 0;
     test_group("motion search: sequences in every format");
     test_ie_motion_sequences();
+    test_group("reference selection (0.8.8 bite 4): the structure, answers known by construction, sequences");
+    test_ie_ref_structure();
+    test_ie_refs_known();
+    Ie_Sb = 1;
+    test_ie_refs_known();
+    Ie_Sb = 0;
+    test_ie_refs_sequences();
     test_group("inter frame encoder: refusals and OOM");
     test_ie_refusals();
     test_ie_sticky();
