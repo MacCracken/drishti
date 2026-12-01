@@ -4,6 +4,106 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.8 bite 3: motion estimation and the inter mode decision — real motion vectors, chosen by RD
+
+**drishti searches motion.** A new `decide` bit, `AV1ENC_DECIDE_MOTION` (32), applies to the inter frames: each inter
+block searches a motion vector and chooses its mode by rate and distortion. Without the bit the encoder is bite 2's,
+byte for byte: every block GLOBALMV, zero motion. The key frame's decisions stay bits 1–16, so `decide` 63 decides
+everything.
+
+**The search** (`av1_enc_motion_search`, `src/av1_enc.cyr`), on luma, off LAST_FRAME as the DPB maps it:
+- **whole samples:** a pattern search from the zero vector and from the NEWMV predictor rounded to whole samples, at
+  step 8 down to 1, each step trying its **eight** neighbours (the four directions and the four diagonals) until none
+  is cheaper; then every whole sample within ±3 of its best (`AV1ENC_ME_FINE`), within ±64 samples
+  (`AV1ENC_ME_RANGE`). Both were found necessary by known-answer tests, on the one block with no neighbour to lend it
+  a start:
+  - a four-point diamond stalls in a diagonal valley: moves of (12, 10) and (20, 6) each missed a block;
+  - a descent stops in the first local minimum, and a smooth texture's SAD has a trough along its contours (the
+    aperture problem) with the answer a lone pit in it: the window catches a pit near where the descent stops;
+- **sub-samples:** the eight half-sample, then the eight quarter-sample neighbours of the best, by the SAD of the
+  **decoder's own MC prediction** (`av1_mc_pred_core_ext` into its scratch; nothing written to the frame). Vectors are
+  quarter-sample (`allow_high_precision_mv` is 0);
+- the cost is SAD plus libaom's SAD-per-bit (`av1_init_me_luts`, 0.0418 q + 2.4107, in integer arithmetic) times an
+  estimate of the difference's bits. The search only proposes.
+
+**The decision** (`av1_enc_inter_decide`): GLOBALMV, NEARESTMV, NEARMV (RefMvIdx 1), NEWMV at the searched vector, and
+NEWMV at the whole-sample best where the refinement moved off it. Each is a **trial**: the decoder's prediction and
+`residual( )` at the vector the decoder would assign it, then its mode info and `coeffs( )` costed against the
+estimator. The NEAREST and NEAR vectors come from the decoder's own MV stack (`av1_enc_mv_stack`: 7.10.2
+`find_mv_stack` on the tile's context, set up as 5.11.23 sets it). The trial's reconstruction SSE is weighed by
+libaom's RDCOST at libaom's **inter-frame** multiplier, and the cheapest is coded. The coefficient contexts are put
+back after each trial.
+
+**`av1_rd_mult_inter`** (`src/av1_rd.cyr`): libaom's `def_inter_rd_multiplier`, q² (3.2 + 0.0015 q), in exact integer
+arithmetic. `scripts/refs/rd_ref.py` finds it equal to libaom's double arithmetic at all 768 (bit depth, qindex)
+pairs (the key frame's differs at four), and `tests/av1_rd.tcyr` pins eleven.
+
+**What it buys.** Against zero motion, BD-rate over qindex 40 to 200 on six-picture clips scrolled by ffmpeg's `scroll`
+filter, the identical key frame included: **−42.2%** (testsrc2 176x144, 16x16 blocks) and **−51.8%** (mandelbrot
+352x288, 32x32 blocks).
+
+**The gate.** `programs/enc-check.cyr`'s INTER line now counts what the decoder reads, per inter mode (GLOBALMV,
+NEARESTMV, NEARMV, NEWMV), plus the cells that move and those with a sub-sample vector. `make conformance`:
+- **9 motion cases** (`_pan` scrolls the clip; `d32`, and one `d63` with a decided key frame): every format and depth,
+  both superblock sizes, two lossless. Each must show its search ran (NEWMV cells and moving cells), is held to aomdec
+  and dav1d frame for frame, and, lossless, to the source;
+- **every case without the bit** must be bite 2's stream **byte for byte** (`tests/repro/enc-inter-d0.md5`, made by
+  the bite-2 encoder before any bite-3 change);
+- **two BD-rate cases** hold the motion search against zero motion, at −30% and −35%.
+
+**Tests** (`tests/av1_enc_inter.tcyr`, 237 → 299 assertions; `tests/av1_rd.tcyr` +11):
+- **Answers known by construction**, each built so that exactly one vector predicts the picture, wherever the block
+  lies (the decoder's MC clamps an out-of-frame fetch as the picture was built), on a smooth texture with a fixed
+  small noise so that the answer is unique:
+  - a whole-sample move (4 right, 2 up): every cell decodes with (−16, 32) and skips;
+  - far moves outside the window in all four diagonal directions, plus a shallow and a steep diagonal, so the search
+    must travel every one of its step directions. These use a separable convex texture at 12 bits (X² + Y²): on the
+    noised one, the noise floor is flat along the contours, and no descent reliably reaches a lone pit far away;
+  - the decoder's own prediction at (6, −10), a quarter step from a whole sample, and at (12, −4), which only the
+    half-sample step reaches: every cell decodes with it and skips at q100.
+- **The helpers by hand:** the rounding (negative side included), the bit estimate, and libaom's SAD per bit at ten
+  (bit depth, qindex) pairs.
+- **Sequences with the search** in every format, and an OOM sweep with it on.
+
+**Found:**
+- **The SAD per bit was wrong at 10 and 12 bits,** found by computing its known answers. I had divided the AC step by
+  64 / 1024 where libaom divides by 16 / 64, then rescaled a value libaom does not rescale. It is decision-only, but
+  it is now libaom's exactly, checked at all 768 pairs.
+- **The diagonal valley and the aperture problem**, above, both found by the known answers.
+- **A corner is not a fair known answer.** Moving up at the top-left corner makes ten of the first block's sixteen
+  rows its reference's top row, clamped and repeated: exact at the answer, but a landscape no descent follows. That
+  test was replaced, and documented as such.
+- **The mutation runner had no canary.** Its first run on the replaced test reported "killed" against a suite that was
+  already red. It now refuses to judge mutants until the unmutated suites pass.
+- **The sub-sample refinement moved off an exact whole-sample match** for a few bits of estimated rate, found by the
+  same test. Hence the second NEWMV trial, and a bit estimate of one bit per doubling instead of two.
+- **A single quantizer misled twice.** At q60 on one clip, dropping the search's rate term, and replacing the bit
+  estimate with a constant, each looked better. BD-rate over the range said the opposite (+0.41% / +0.23% and +0.57% /
+  +0.12% worse), and both stayed as they were.
+- **A gate condition that wasn't by construction.** The first full run required a pan to show sub-sample vectors. At
+  72x40 and 96x64 the scroll is about one whole sample a frame, and the search rightly found whole-sample vectors. The
+  gate now requires only what the case guarantees (NEWMV cells, moving cells); the sub-sample search is held by the
+  unit suite's exact answers.
+- **The test's own `>>`:** the moved picture's chroma shift was written `dy >> 1` with `dy` negative. `>>` is logical
+  in Cyrius, as CLAUDE.md warns.
+
+**Mutation testing, on the final code:** 25 mutants, 18 killed, 7 quality-only.
+- **Quality-only:** each of the seven still decodes in aomdec to drishti's reconstruction; each changes how good the
+  choice is, not whether it is coded right. They are the search's rate term, the second NEWMV trial, the inter
+  multiplier, two tie-breaks, a luma-only trial distortion, and the predictor's start row, each measured on the pan.
+  The rate term was also measured over the whole quantizer range: it pays.
+- **Killed only because earlier survivors forced new tests:**
+  - a broken step direction or a four-point pattern (the far moves, every diagonal direction);
+  - the negative rounding, the constant bit estimate and the 10 / 12-bit SAD per bit (the helper tests).
+- **On the way:** the first run's diagonal step after the diamond gave an identical stream (the window covered it) and
+  was removed. The far-move tests then showed a four-point pattern stalling in diagonal valleys, so the diagonals came
+  back, at every step size.
+
+**Gates after bite 3:** `make test` 50 suites, **35,793** assertions (+73); `make fuzz` **7,429**; bench, `vet`, `lint`,
+`fmt-check`, `version-check` and `distlib --check` green, `dist/drishti.cyr` regenerated (still labelled v0.8.7); `make
+conformance` **4899 matched / 0 known-gap / 0 regressed / 0 skipped** (+168: the 9 motion clips, every frame of each
+judged against aomdec and dav1d, and the two clip BD-rate cases, each of whose 60 decoded frames is judged too).
+
 ### Added — 0.8.8 bite 2: the inter frame encoder — drishti's inter frames decode in aomdec and dav1d
 
 **drishti encodes sequences.** The keyframe encoder became a streaming encoder (`src/av1_enc.cyr`):

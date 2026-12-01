@@ -303,6 +303,10 @@ var Ie_Cells = 0;
 var Ie_Skip_Map = 0;
 var Ie_Bs = 0;        # ie_read counts frame k's cells whose MiSize is not Ie_Bs into Ie_Odd
 var Ie_Odd = 0;
+var Ie_Want_R = 0;    # and the cells whose motion vector is (Ie_Want_R, Ie_Want_C) into Ie_Mv_Hit (0.8.8 bite 3)
+var Ie_Want_C = 0;
+var Ie_Mv_Hit = 0;
+var Ie_Newmv = 0;     # the cells of a NEWMV block
 fn ie_read(n, k): i64 {
     var refs = av1_ref_state_new();
     var dpb = av1_dpb_new();
@@ -332,6 +336,8 @@ fn ie_read(n, k): i64 {
                     Ie_Gm = 0;
                     Ie_Cells = 0;
                     Ie_Odd = 0;
+                    Ie_Mv_Hit = 0;
+                    Ie_Newmv = 0;
                     var r = 0;
                     while (r < av1_fh_mi_rows(fh)) {
                         var c = 0;
@@ -343,6 +349,13 @@ fn ie_read(n, k): i64 {
                             if (av1_grid_get(tile, AV1TILE_REF0S, r, c) == AV1_LAST_FRAME) { Ie_Inter = Ie_Inter + 1; }
                             if (av1_grid_get(tile, AV1TILE_YMODES, r, c) == AV1_GLOBALMV) { Ie_Gm = Ie_Gm + 1; }
                             if (av1_grid_get(tile, AV1TILE_MISIZES, r, c) != Ie_Bs) { Ie_Odd = Ie_Odd + 1; }
+                            if (av1_grid_get(tile, AV1TILE_YMODES, r, c) == AV1_NEWMV) { Ie_Newmv = Ie_Newmv + 1; }
+                            var grid = load64(tile + AV1TILE_MVGRID);   # 0 on a key frame's (intra) tile
+                            if (grid != 0) {
+                                var cell = av1_mv_grid_cell(grid, av1_fh_mi_cols(fh), r, c);
+                                if ((load64(cell + AV1MIR_MV0ROW) == Ie_Want_R)
+                                  && (load64(cell + AV1MIR_MV0COL) == Ie_Want_C)) { Ie_Mv_Hit = Ie_Mv_Hit + 1; }
+                            }
                             c = c + 1;
                         }
                         r = r + 1;
@@ -519,13 +532,241 @@ fn test_ie_sticky() {
     assert_eq(e, DR_ERR_BOUNDS, "is still a BOUNDS refusal");
 }
 
+# ================================================================
+# 0.8.8 bite 3: the MOTION SEARCH and the inter mode decision (AV1ENC_DECIDE_MOTION). Known by construction: a picture
+# that IS its reference moved by a whole number of samples, or that IS the decoder's own prediction off its reference
+# at a quarter-sample vector, has that vector's prediction exactly — and so a residual of zero there — wherever the
+# block lies, since the decoder's MC clamps an out-of-frame fetch as the picture was built. The search must find the
+# vector for every block, and each block is then skip. The texture is smooth (a quadratic bowl with a cross term) so
+# that the SAD falls toward the answer: the search descends, it does not enumerate.
+# ================================================================
+# the texture at luma position (X, Y) in plane p: a smooth bowl, which the SAD descends, plus a fixed small noise per
+# position (-2..2), so that only the true vector predicts a block exactly — a smooth 8-bit texture alone has flat runs,
+# where nearby vectors predict exactly too and the answer is not unique
+fn ie_tex(p, X, Y): i64 {
+    var v = 40 + ((((X - 30) * (X - 30)) + (2 * (Y - 20) * (Y - 20)) + (X * Y)) >> 5);
+    if (p > 0) { v = 80 + (p * 20) + ((((X - 20) * (X - 20)) + ((Y - 10) * (Y - 10))) >> 5); }
+    var hsh = (((X * 73856093) ^ (Y * 19349663) ^ (p * 83492791)) >> 7) & 1023;
+    v = v + ((hsh % 5) - 2);
+    if (v > 255) { v = 255; }
+    if (v < 0) { v = 0; }
+    return v;
+}
+# a w x h 4:2:0 8-bit picture of the texture moved by (dx, dy) whole luma samples (even: whole chroma samples too) —
+# sample (x, y) is the texture's at (x + dx, y + dy), each coordinate clamped to the picture as the decoder's MC clamps
+# a fetch, so it is exactly the prediction off the unmoved picture at the vector (8 dy, 8 dx)
+fn ie_shifted(w, h, dx, dy): i64 { return ie_shifted_tex(w, h, dx, dy, 0); }
+# the convex separable texture (convex 1: 12 bits, X^2 + Y^2 in luma, 2 ( x^2 + y^2 ) + an offset in chroma, at the
+# plane's own position): exact integers with no flat run anywhere, so the answer is unique without noise, and a SAD that
+# is near convex in the vector — a landscape a descent search follows from any start
+fn ie_tex_convex(p, x, y): i64 {
+    if (p == 0) { return (x * x) + (y * y); }
+    return 300 + (p * 200) + (2 * ((x * x) + (y * y)));
+}
+fn ie_shifted_tex(w, h, dx, dy, convex): i64 {
+    var e = 0;
+    var bd = 8;
+    if (convex) { bd = 12; }
+    var f = dr_frame_new(w, h, 3, 1, 1, bd, 8, &e);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var sx = 0;
+        if (p > 0) { sx = 1; }
+        var pw = dr_frame_plane_width(f, p);
+        var ph = dr_frame_plane_height(f, p);
+        var y = 0;
+        while (y < ph) {
+            var x = 0;
+            while (x < pw) {
+                var tx = av1_max(0, av1_min(pw - 1, x + (dx / (1 + sx))));   # / not >>: dx, dy may be negative
+                var ty = av1_max(0, av1_min(ph - 1, y + (dy / (1 + sx))));
+                var v = ie_tex(p, tx << sx, ty << sx);
+                if (convex) { v = ie_tex_convex(p, tx, ty); }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# the decoder's own prediction (av1_mc_pred_block, the regular filter) of every visible sample of ref at the 1/8-sample
+# vector (mvr, mvc), as a new picture of ref's format
+fn ie_mc_picture(ref, mvr, mvc): i64 {
+    var e = 0;
+    var f = dr_frame_new(dr_frame_width(ref), dr_frame_height(ref), dr_frame_num_planes(ref), dr_frame_subx(ref),
+      dr_frame_suby(ref), dr_frame_bit_depth(ref), 8, &e);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < dr_frame_num_planes(f)) {
+        var pw = dr_frame_plane_width(f, p);
+        var ph = dr_frame_plane_height(f, p);
+        var y = 0;
+        while (y < ph) {
+            var x = 0;
+            while (x < pw) {
+                var bw = av1_min(16, pw - x);
+                var bh = av1_min(16, ph - y);
+                if (av1_mc_pred_block(f, ref, p, x, y, bw, bh, mvr, mvc, 0, 0) != DR_OK) { return 0; }
+                x = x + 16;
+            }
+            y = y + 16;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# encode pictures a and b with the motion search, as one encoder (Ie_Tus / Ie_Lens / Ie_Recs) and the decoder reads
+# them back: 0, or the failing step
+fn ie_motion_pair(a, b, q, bs): i64 {
+    store64(Ie_Srcs, a);
+    store64(Ie_Srcs + 8, b);
+    Ie_Decide = AV1ENC_DECIDE_MOTION;
+    var r = ie_run(Ie_Srcs, 2, q, bs);
+    Ie_Decide = 0;
+    return r;
+}
+# at q100 with the motion search: a, then the decoder's prediction off a's reconstruction at (mvr, mvc). Every cell
+# must decode with that vector and skip, the inter frame reconstructing the picture exactly, and the decoder must output
+# both reconstructions. 0, or the number of the check that failed
+fn ie_subpel_case(a, mvr, mvc): i64 {
+    var e = 0;
+    var enc = av1_encoder_new(100, 6, Ie_Sb, AV1ENC_DECIDE_MOTION, &e);
+    var len0 = 0;
+    var rec0 = 0;
+    var t0 = av1_encoder_encode(enc, a, &len0, &rec0, &e);
+    if (t0 == 0) { return 1; }
+    var c = ie_mc_picture(rec0, mvr, mvc);
+    if (c == 0) { return 2; }
+    var len1 = 0;
+    var rec1 = 0;
+    var t1 = av1_encoder_encode(enc, c, &len1, &rec1, &e);
+    if (t1 == 0) { return 3; }
+    store64(Ie_Tus, t0);
+    store64(Ie_Lens, len0);
+    store64(Ie_Tus + 8, t1);
+    store64(Ie_Lens + 8, len1);
+    Ie_Want_R = mvr;
+    Ie_Want_C = mvc;
+    if (ie_read(2, 1) != 0) { return 4; }
+    if (Ie_Mv_Hit != Ie_Cells) { return 5; }        # every cell's motion vector is the answer
+    if (Ie_Skip != Ie_Cells) { return 6; }          # every block skip: the prediction is the picture
+    if (ie_sad(rec1, c) != 0) { return 7; }         # the inter frame reconstructs it exactly
+    var dec = av1_decoder_new(0);
+    var de = 0;
+    var o0 = av1_decoder_decode(dec, t0, len0, &de);
+    if ((o0 == 0) || (ie_sad(o0, rec0) != 0)) { return 8; }
+    var o1 = av1_decoder_decode(dec, t1, len1, &de);
+    if ((o1 == 0) || (ie_sad(o1, rec1) != 0)) { return 9; }
+    return 0;
+}
+fn test_ie_motion_known() {
+    # (1) a whole-sample move (4 right, 2 up): the vector (-16, 32) for every block, lossless, and every block skip
+    var a = ie_shifted(64, 48, 0, 0);
+    var b = ie_shifted(64, 48, 4, 0 - 2);
+    assert_eq(ie_motion_pair(a, b, 0, 6), 0, "a whole-sample move, lossless, with the motion search, decodes");
+    assert_eq(ie_sad(load64(Ie_Recs + 8), b), 0, "to the moved picture");
+    Ie_Want_R = 0 - 16;
+    Ie_Want_C = 32;
+    assert_eq(ie_read(2, 1), 0, "and reads");
+    assert_eq(Ie_Cells, 192, "64x48: 16 x 12 MI cells");
+    assert_eq(Ie_Mv_Hit, 192, "every cell's motion vector is (-16, 32): the move");
+    assert_eq(Ie_Skip, 192, "and every block skip: the prediction is the picture");
+    var mv_bytes = load64(Ie_Lens + 8);
+    store64(Ie_Srcs, a);
+    store64(Ie_Srcs + 8, b);
+    assert_eq(ie_run(Ie_Srcs, 2, 0, 6), 0, "the same without the motion search");
+    assert(mv_bytes < (load64(Ie_Lens + 8) / 4), "the motion search's inter frame is under a quarter of zero motion's");
+    # (2) at a lossy quantizer, the decoder's own sub-sample prediction off the key frame's reconstruction: (6, -10),
+    # a quarter step from the whole-sample (8, -8); and (12, -4), half-way between whole samples, which only the
+    # half-sample step reaches (a quarter step from any whole sample stops 2 short)
+    assert_eq(ie_subpel_case(a, 6, 0 - 10), 0, "the quarter-sample answer (6, -10) at q100");
+    assert_eq(ie_subpel_case(a, 12, 0 - 4), 0, "the half-sample answer (12, -4) at q100");
+    # (3) the cheaper candidate where the answer is the stack's: once a block carries the move, its neighbours' NEWMV
+    # would code a zero difference — NEARESTMV codes the same vector for less, so some block takes it
+    assert(Ie_Newmv < 192, "not every block NEWMV: the MV stack's candidates are taken where they are the answer");
+}
+# the search's helpers, by hand: the rounding to whole samples (halves away from zero; >> is logical, so the negative
+# side is the one a slip breaks), the bit estimate (1 for 0, else 3 + floor( log2( |d| / 2 ) )), and libaom's SAD per
+# bit (scripts/refs/rd_ref.py --emit, equal to libaom's double arithmetic at all 768 (bit depth, qindex))
+fn test_ie_me_helpers() {
+    assert_eq(av1_enc_round_full(0), 0, "round 0");
+    assert_eq(av1_enc_round_full(3), 0, "round 3/8 -> 0");
+    assert_eq(av1_enc_round_full(4), 1, "round 4/8 -> 1 (half away from zero)");
+    assert_eq(av1_enc_round_full(12), 2, "round 12/8 -> 2");
+    assert_eq(av1_enc_round_full(0 - 3), 0, "round -3/8 -> 0");
+    assert_eq(av1_enc_round_full(0 - 4), 0 - 1, "round -4/8 -> -1 (half away from zero)");
+    assert_eq(av1_enc_round_full(0 - 12), 0 - 2, "round -12/8 -> -2");
+    assert_eq(av1_enc_round_full(0 - 100), 0 - 13, "round -100/8 -> -13");
+    assert_eq(av1_enc_mv_bits(0), 1, "bits 0");
+    assert_eq(av1_enc_mv_bits(2), 3, "bits 2 (a quarter sample)");
+    assert_eq(av1_enc_mv_bits(0 - 2), 3, "bits -2");
+    assert_eq(av1_enc_mv_bits(6), 4, "bits 6 (q 3: log2 1)");
+    assert_eq(av1_enc_mv_bits(16), 6, "bits 16 (q 8: log2 3)");
+    assert_eq(av1_enc_mv_bits(0 - 32), 7, "bits -32 (q 16: log2 4)");
+    assert_eq(av1_enc_sad_per_bit(8, 0), 2, "sad per bit 8-bit qindex 0");
+    assert_eq(av1_enc_sad_per_bit(8, 60), 3, "sad per bit 8-bit qindex 60");
+    assert_eq(av1_enc_sad_per_bit(8, 128), 4, "sad per bit 8-bit qindex 128");
+    assert_eq(av1_enc_sad_per_bit(8, 255), 21, "sad per bit 8-bit qindex 255");
+    assert_eq(av1_enc_sad_per_bit(10, 0), 2, "sad per bit 10-bit qindex 0");
+    assert_eq(av1_enc_sad_per_bit(10, 60), 3, "sad per bit 10-bit qindex 60");
+    assert_eq(av1_enc_sad_per_bit(10, 255), 21, "sad per bit 10-bit qindex 255");
+    assert_eq(av1_enc_sad_per_bit(12, 60), 3, "sad per bit 12-bit qindex 60");
+    assert_eq(av1_enc_sad_per_bit(12, 200), 9, "sad per bit 12-bit qindex 200");
+    assert_eq(av1_enc_sad_per_bit(12, 255), 21, "sad per bit 12-bit qindex 255");
+}
+# whole-sample moves far outside the exhaustive window, in all four diagonal directions (12 samples across, 10 up or
+# down) — the pattern search must travel each from the zero vector on the first block, which has no neighbour to lend
+# it a start, so every one of its step directions is needed by one of them. On the convex texture (ie_tex_convex): on
+# the noised one, the noise floor makes the SAD flat along the smooth part's contours, and no descent reliably finds
+# a lone exact pit far away in it.
+fn ie_far_case(dx, dy): i64 {
+    var a = ie_shifted_tex(48, 40, 0, 0, 1);
+    var b = ie_shifted_tex(48, 40, dx, dy, 1);
+    if (ie_motion_pair(a, b, 0, 6) != 0) { return 1; }
+    if (ie_sad(load64(Ie_Recs + 8), b) != 0) { return 2; }
+    Ie_Want_R = dy * 8;
+    Ie_Want_C = dx * 8;
+    if (ie_read(2, 1) != 0) { return 3; }
+    if (Ie_Cells != 120) { return 4; }                 # 48x40: 12 x 10 MI cells
+    if (Ie_Mv_Hit != Ie_Cells) { return 5; }           # every cell's motion vector is the move
+    if (Ie_Skip != Ie_Cells) { return 6; }             # and every block skip
+    return 0;
+}
+fn test_ie_motion_far() {
+    assert_eq(ie_far_case(0 - 12, 10), 0, "a far move left and down: (80, -96) everywhere, all skip");
+    assert_eq(ie_far_case(12, 10), 0, "right and down: (80, 96)");
+    assert_eq(ie_far_case(12, 0 - 10), 0, "right and up: (-80, 96)");
+    assert_eq(ie_far_case(0 - 12, 0 - 10), 0, "left and up: (-80, -96)");
+    assert_eq(ie_far_case(20, 6), 0, "a shallow diagonal: (48, 160)");
+    assert_eq(ie_far_case(0 - 6, 18), 0, "a steep diagonal: (144, -48)");
+}
+
+# sequences with the motion search decode to their reconstructions, lossless to their pictures, in every format
+fn test_ie_motion_sequences() {
+    Ie_Decide = AV1ENC_DECIDE_MOTION;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 4, 60, 9), 0, "motion: 4:2:0 64x64, moving gradient, q60, 32x32 blocks");
+    assert_eq(ie_case(37, 23, 3, 1, 1, 8, 2, 4, 0, 3), 0, "motion: 4:2:0 37x23, a moving square, lossless, 8x8");
+    assert_eq(ie_case(48, 40, 3, 1, 0, 10, 0, 3, 120, 6), 0, "motion: 4:2:2 10-bit 48x40, q120, 16x16");
+    assert_eq(ie_case(40, 24, 3, 0, 0, 12, 2, 3, 40, 3), 0, "motion: 4:4:4 12-bit 40x24, q40, 8x8");
+    assert_eq(ie_case(33, 17, 1, 1, 1, 8, 2, 4, 0, 6), 0, "motion: monochrome 33x17 lossless");
+    assert_eq(ie_case(100, 70, 3, 1, 1, 8, 1, 3, 30, 12), 0, "motion: 100x70 noise, q30, 64x64 blocks");
+    Ie_Sb = 1;
+    assert_eq(ie_case(136, 72, 3, 1, 1, 8, 2, 3, 80, 15), 0, "motion: 128x128 blocks, 136x72, q80");
+    assert_eq(ie_case(37, 23, 3, 1, 1, 8, 2, 3, 0, 3), 0, "motion: 128x128 superblocks, 37x23 lossless");
+    Ie_Sb = 0;
+    Ie_Decide = 0;
+}
+
 fn test_ie_refusals() {
     var e = 0;
     assert_eq(av1_encoder_new(40, 0, 0, 0, &e), 0, "BLOCK_4X4 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
     assert_eq(av1_encoder_new(40, 15, 0, 0, &e), 0, "BLOCK_128X128 at 64x64 superblocks refused");
     assert_eq(av1_encoder_new(40, 6, 2, 0, &e), 0, "sb128 2 refused");
-    assert_eq(av1_encoder_new(40, 6, 0, 32, &e), 0, "an unknown decide bit refused");
+    assert_eq(av1_encoder_new(40, 6, 0, 64, &e), 0, "an unknown decide bit (64) refused");
     assert_eq(av1_encoder_new(256, 6, 0, 0, &e), 0, "base_q_idx 256 refused");
     assert_eq(av1_encoder_new(0 - 1, 6, 0, 0, &e), 0, "base_q_idx -1 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
@@ -588,7 +829,7 @@ fn test_ie_refusals() {
 fn ie_oom_op(q): i64 {
     var n = 0;
     var e = 0;
-    var ivf = av1_encode_ivf(Ie_Srcs, 3, q, 3, Ie_Sb, 0, &n, 0, &e);
+    var ivf = av1_encode_ivf(Ie_Srcs, 3, q, 3, Ie_Sb, Ie_Decide, &n, 0, &e);
     if (ivf == 0) { return e; }
     return DR_OK;
 }
@@ -598,6 +839,10 @@ fn test_ie_oom() {
     assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy");
     assert(n > 40, "the sweep failed more than forty allocations");
     assert_eq(dr_alloc_sweep(&ie_oom_op, 0, &n), 0, "OOM sweep: the same lossless");
+    Ie_Decide = AV1ENC_DECIDE_MOTION;
+    assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with the motion search");
+    assert(n > 40, "the sweep failed more than forty allocations");
+    Ie_Decide = 0;
 }
 
 fn main() {
@@ -625,6 +870,15 @@ fn main() {
     test_ie_ivf();
     test_group("inter frame encoder: a decided key frame");
     test_ie_decided_key();
+    test_group("motion search (0.8.8 bite 3): answers known by construction");
+    test_ie_me_helpers();
+    test_ie_motion_known();
+    test_ie_motion_far();
+    Ie_Sb = 1;
+    test_ie_motion_known();
+    Ie_Sb = 0;
+    test_group("motion search: sequences in every format");
+    test_ie_motion_sequences();
     test_group("inter frame encoder: refusals and OOM");
     test_ie_refusals();
     test_ie_sticky();

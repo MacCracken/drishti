@@ -33042,13 +33042,15 @@ fn av1_tables_init(): i64 {
 # decoder's output is cropped to them): av1_rd_sse. av1_rd_dist puts it in libaom's units, the SSE Round2'd to 8-bit
 # scale (2 ( BitDepth - 8 ) bits) and times 16, as av1/encoder/tx_search.c's `dist << 4`.
 #
-# The trade between them is libaom's: RDCOST( rdmult, R, D ) = Round2( R * rdmult, 9 ) + D * 2^7 (av1/encoder/rd.h),
-# at libaom's key-frame RD multiplier (av1/encoder/rd.c av1_compute_rd_mult_based_on_qindex): q = dc_q( qindex ),
-# q^2 ( 3.3 + 0.0015 q ), scaled to 8-bit units by Round2 4 / 8 bits at 10 / 12 bits, at least 1. drishti's is exact
-# integer arithmetic — q^2 ( 33000 + 15 q ) / 10000 — equal to libaom's double arithmetic at 764 of the 768 (bit depth,
-# qindex) pairs; at the other four (8-bit qindex 16, 63, 165, 190) the product is an exact integer that libaom's double
-# falls one short of. Every i64 here stays far from overflow: rdmult < 2^26 (12-bit qindex 255), a block's R < 2^30,
-# and a 128x128 4:4:4 block's D * 2^7 < 2^43.
+# The trade between them is libaom's: RDCOST( rdmult, R, D ) = Round2( R * rdmult, 9 ) + D * 2^7 (av1/encoder/rd.h), at
+# libaom's key-frame RD multiplier (av1/encoder/rd.c av1_compute_rd_mult_based_on_qindex): q = dc_q( qindex ), q^2 ( 3.3
+# + 0.0015 q ), scaled to 8-bit units by Round2 4 / 8 bits at 10 / 12 bits, at least 1. drishti's is exact integer
+# arithmetic — q^2 ( 33000 + 15 q ) / 10000 — equal to libaom's double arithmetic at 764 of the 768 (bit depth, qindex)
+# pairs; at the other four (8-bit qindex 16, 63, 165, 190) the product is an exact integer that libaom's double falls
+# one short of. An inter frame's (0.8.8) is libaom's def_inter_rd_multiplier, q^2 ( 3.2 + 0.0015 q ), likewise exact —
+# q^2 ( 32000 + 15 q ) / 10000 — and equal to libaom's double arithmetic at all 768 pairs (rd_ref.py). Every i64 here
+# stays far from overflow: rdmult < 2^26 (12-bit qindex 255), a block's R < 2^30, and a 128x128 4:4:4 block's D * 2^7 <
+# 2^43.
 #
 # FLAT module (no includes) — wiring in src/main.cyr, before av1_enc (the encoder that uses it): it reads frames
 # (src/frame.cyr) and the decoder's quantizer step (av1_get_dc_quant, src/av1_quant.cyr).
@@ -33057,15 +33059,21 @@ enum Av1RdConst {
     AV1_RDDIV_BITS = 7;    # libaom's RDDIV_BITS
 }
 
-# libaom's key-frame RD multiplier at (bit_depth, qindex), in 8-bit units (see the header).
-fn av1_rd_mult(bit_depth, qindex): i64 {
+# libaom's RD multiplier at (bit_depth, qindex) for a frame whose def_*_rd_multiplier is base / 10000 + 0.0015 q, in
+# 8-bit units (see the header): q^2 ( base + 15 q ) / 10000.
+fn av1_rd_mult_base(bit_depth, qindex, base): i64 {
     var q = av1_get_dc_quant(bit_depth, qindex, 0);
-    var r = (q * q * (33000 + (15 * q))) / 10000;
+    var r = (q * q * (base + (15 * q))) / 10000;
     if (bit_depth == 10) { r = (r + 8) >> 4; }
     if (bit_depth == 12) { r = (r + 128) >> 8; }
     if (r < 1) { r = 1; }
     return r;
 }
+# libaom's key-frame RD multiplier (KF_UPDATE: def_kf_rd_multiplier, 3.3 + 0.0015 q).
+fn av1_rd_mult(bit_depth, qindex): i64 { return av1_rd_mult_base(bit_depth, qindex, 33000); }
+# libaom's inter-frame RD multiplier (an LF_UPDATE frame, neither key, golden nor altref: def_inter_rd_multiplier,
+# 3.2 + 0.0015 q; 0.8.8). drishti's inter frames are each the next one off LAST_FRAME, libaom's ordinary inter frame.
+fn av1_rd_mult_inter(bit_depth, qindex): i64 { return av1_rd_mult_base(bit_depth, qindex, 32000); }
 
 # A sum of squared differences at bit_depth in libaom's distortion units: Round2( sse, 2 ( bit_depth - 8 ) ) * 16.
 fn av1_rd_dist(sse, bit_depth): i64 {
@@ -33171,7 +33179,10 @@ enum Av1EncConst {
     AV1ENC_DECIDE_TXSIZE = 4;    # the luma transform size: every tx depth the block allows
     AV1ENC_DECIDE_TXTYPE = 8;    # each luma transform block's type: its intra tx set
     AV1ENC_DECIDE_PARTITION = 16; # the partition tree: NONE / HORZ / VERT / SPLIT, down to block_size
-    AV1ENC_DECIDE_ALL    = 31;
+    AV1ENC_DECIDE_ALL    = 31;   # every key frame decision
+    AV1ENC_DECIDE_MOTION = 32;   # the inter frames' motion: the search, and each block's mode by RD (0.8.8)
+    AV1ENC_ME_RANGE      = 64;   # whole samples the motion search may move from the zero vector, each direction
+    AV1ENC_ME_FINE       = 3;    # the exhaustive window around the diamond's best: +-3 whole samples (7 x 7)
     AV1ENC_NODE_CAP      = 400;  # plan nodes one superblock's search can use (341 for 128x128 down to 8x8)
     AV1ENC_LEVELS        = 6;    # region context snapshots, one per depth (128 -> 8: five)
     AV1ENC_TOPY          = 3;    # luma candidates the transform search re-tries
@@ -33213,8 +33224,11 @@ enum Av1EncCtx {
     AV1EC_FAST    = 256;  # 1 while the partition search decides blocks: the cheaper decisions (av1_enc_search)
     AV1EC_FB      = 264;  # an inter block's record (Av1BlockInfo, AV1FB_SIZE bytes), reused block to block
     AV1EC_ST      = 272;  # its av1_inter_block_setup record (5 i64)
-    AV1EC_GMV     = 280;  # an Av1Mv (16 bytes): the block's global motion vector (av1_setup_global_mv)
-    AV1EC_SIZE    = 288;
+    AV1EC_GMV     = 280;  # an Av1Mv (16 bytes): the block's global motion vector, then the searched one
+    AV1EC_CAND    = 288;  # 5 x 4 i64: an inter block's candidates (y_mode, RefMvIdx, mv row, mv col)
+    AV1EC_DEC     = 296;  # 4 i64: its decision, in the same form
+    AV1EC_FMV     = 304;  # an Av1Mv (16 bytes): the motion search's whole-sample best
+    AV1EC_SIZE    = 312;
 }
 # A node of a superblock's partition plan: one square region the search decided (av1_enc_search), the plan the final
 # pass codes (av1_enc_partition).
@@ -33285,9 +33299,16 @@ fn av1_enc_new(src, s, fh, decide): i64 {
     var st = dr_alloc(5 * 8);
     var gmv = dr_alloc(16);
     if ((fb == 0) || (st == 0) || (gmv == 0)) { return 0; }
+    var cand = dr_alloc(20 * 8);
+    var dec = dr_alloc(4 * 8);
+    var fmv = dr_alloc(16);
+    if ((cand == 0) || (dec == 0) || (fmv == 0)) { return 0; }
+    store64(ec + AV1EC_FMV, fmv);
     store64(ec + AV1EC_FB, fb);
     store64(ec + AV1EC_ST, st);
     store64(ec + AV1EC_GMV, gmv);
+    store64(ec + AV1EC_CAND, cand);
+    store64(ec + AV1EC_DEC, dec);
     var pred = dr_alloc(256 * 8);
     var blv = dr_alloc(256 * 8);
     var txc = dr_alloc(64 * 8);
@@ -34309,43 +34330,50 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
     return av1_sym_enc_err(enc);
 }
 
-# One block of an INTER frame at (r, c) of size bsize — av1_decode_block_inter (5.11.5) run as an encoder (0.8.8). The
-# block is GLOBALMV off LAST_FRAME: single reference, its motion vector the global one the decoder derives for the block
-# (av1_setup_global_mv; with the identity model the encoder's frames carry, zero motion), the SIMPLE motion mode and the
-# frame's filter. Two passes, as on a key frame. The residual pass runs the decoder's own code: storage loop 1 and the
-# prediction (av1_inter_predict), then residual( ) (av1_residual_inter), whose av1_transform_block_inter takes each
-# transform block's levels from av1_enc_tx_levels — the source quantized against that prediction — and reconstructs from
-# them. The block is skip when every level is 0. The symbol pass then writes the mode info
-# (av1_write_inter_frame_mode_info, with that skip) and each recorded block's coeffs( ), and the decoder's storage loop
-# 2 and BlockDecoded marks finish the block. The mode info is written after storage loop 1 has filled the block's own MI
-# cells, where the decoder reads it before: nothing it reads lies inside the block (the neighbour cache, the MV
-# candidate scans and the skip context look above and to the left), so the symbols are the ones the decoder expects —
-# which aomdec and dav1d confirm. The frame codes no transform size for an inter block (TX_MODE_LARGEST, or ONLY_4X4
-# lossless), CDEF is off and so are the deltas.
-fn av1_enc_block_inter(tile, ec, r, c, bsize): i64 {
-    if (load64(tile + AV1TILE_ICDEF) != 0) { return DR_ERR_UNSUPPORTED; }   # a CDEF frame needs a cdef plan: not here
-    var frame = load64(tile + AV1TILE_FRAME);
-    var fh = load64(tile + AV1TILE_FH);
-    var enc = load64(tile + AV1TILE_ENC);
-    var subx = load64(tile + AV1TILE_SUBX);
-    var suby = load64(tile + AV1TILE_SUBY);
-    var bw4 = av1_num_4x4_w(bsize);
-    var bh4 = av1_num_4x4_h(bsize);
-    var has_chroma = av1_has_chroma(frame, r, c, bw4, bh4, subx, suby);
-    var st = load64(ec + AV1EC_ST);
-    av1_inter_block_setup(tile, r, c, bsize, st);
-    if (av1_tile_segctx_oom(tile)) { return DR_ERR_OOM; }
-    # the decision: GLOBALMV off LAST_FRAME, at the motion vector the decoder assigns it (assign_mv, 5.11.26)
-    var gmv = load64(ec + AV1EC_GMV);
-    av1_setup_global_mv(gmv, fh, AV1_LAST_FRAME, c, r, bsize);
+# ================================================================
+# INTER BLOCKS (0.8.8). An inter block is coded in the two passes a key frame's block is: the residual pass runs the
+# decoder's own code — storage loop 1 and the prediction (av1_inter_predict), then residual( ) (av1_residual_inter),
+# whose av1_transform_block_inter takes each transform block's levels from av1_enc_tx_levels (the source quantized
+# against that prediction) and reconstructs from them — and the block is skip when every level is 0; the symbol pass
+# then writes the mode info (av1_write_inter_frame_mode_info, with that skip) and each recorded block's coeffs( ), and
+# the decoder's storage loop 2 and BlockDecoded marks finish the block. The mode info is written after storage loop 1
+# has filled the block's own MI cells, where the decoder reads it before: nothing it reads lies inside the block (the
+# neighbour cache, the MV candidate scans and the skip context look above and to the left), so the symbols are the ones
+# the decoder expects — which aomdec and dav1d confirm. The frame codes no transform size for an inter block
+# (TX_MODE_LARGEST, or ONLY_4X4 lossless), CDEF is off and so are the deltas.
+#
+# THE DECISION. Every block is single-reference, off LAST_FRAME, in the SIMPLE motion mode with the frame's filter.
+# Without AV1ENC_DECIDE_MOTION it is GLOBALMV at the global motion vector (bite 2's encoder, byte for byte: zero motion
+# under the identity model). With it, the motion search (av1_enc_motion_search) finds a vector for NEWMV, and each of
+# GLOBALMV, NEARESTMV, NEARMV (RefMvIdx 1) and that NEWMV — and NEWMV at the search's whole-sample best, where its
+# sub-sample refinement moved off it — is a TRIAL: the residual pass at its motion vector — the one
+# the decoder assigns it (5.11.26 assign_mv: GlobalMvs, RefStackMv[ 0 ], RefStackMv[ 1 ] from the decoder's own MV
+# stack, av1_enc_mv_stack) or the searched one — its mode info and coeffs( ) costed against the estimator, its
+# reconstruction's SSE against the source, libaom's RDCOST at the inter-frame multiplier. The coefficient contexts are
+# put back after each, and each trial's prediction, MI cells and reconstruction are overwritten by the next and by the
+# final pass, so every trial starts where the decoder will be. The cheapest is coded; a tie keeps the earlier.
+# ================================================================
+
+# The block's mode info against enc — the coder in the symbol pass, the estimator in a trial — from its record fb and
+# its av1_inter_block_setup record st.
+fn av1_enc_write_inter_mi(tile, enc, fb, st, has_chroma): i64 {
+    return av1_write_inter_frame_mode_info(enc, load64(tile + AV1TILE_CCREF), load64(tile + AV1TILE_CCIM),
+      load64(tile + AV1TILE_CCII), load64(tile + AV1TILE_CCMV), load64(tile + AV1TILE_NCC), fb,
+      load64(tile + AV1TILE_MVCTX), load64(tile + AV1TILE_NB), load64(tile + AV1TILE_WS), load64(tile + AV1TILE_FH),
+      load64(tile + AV1TILE_REFS), load64(tile + AV1TILE_SEQ),
+      load64(st + 0), load64(st + 8), load64(st + 16), load64(st + 24), load64(st + 32), 0, has_chroma,
+      load64(tile + AV1TILE_ENABLE_FI), load64(tile + AV1TILE_LOSSLESS_MASK), av1_tile_segctx(tile),
+      av1_tile_dctx(tile), av1_tile_palctx(tile));
+}
+
+# The residual pass of the block at (r, c) of size bsize as the single-reference y_mode (RefMvIdx rmi) at the motion
+# vector (mvr, mvc), off LAST_FRAME: its record in AV1EC_FB (av1_fb_set_single), then the decoder's prediction and
+# residual( ), their scratch from the block arena, recording each transform block; the record's skip set from the
+# levels. DR_OK or the error.
+fn av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, y_mode, rmi, mvr, mvc): i64 {
     var fb = load64(ec + AV1EC_FB);
-    var ef = av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_GLOBALMV, 0, load64(gmv + AV1MV_ROW),
-      load64(gmv + AV1MV_COL), 0);
+    var ef = av1_fb_set_single(fb, load64(tile + AV1TILE_FH), AV1_LAST_FRAME, y_mode, rmi, mvr, mvc, 0);
     if (ef != DR_OK) { return ef; }
-    av1_tile_block_setup(tile, fh, 0);            # segment 0: the qindex, Lossless and the tx-type gate
-    var tx_size = av1_max_tx_size_rect(bsize);
-    if (load64(tile + AV1TILE_CUR_LOSSLESS) != 0) { tx_size = 0; }   # TX_4X4
-    # ---- the residual pass: the decoder's prediction and residual( ), their scratch from the block arena ----
     store64(ec + AV1EC_N, 0);
     store64(ec + AV1EC_LV_USED, 0);
     var arena = load64(ec + AV1EC_ARENA);
@@ -34364,14 +34392,362 @@ fn av1_enc_block_inter(tile, ec, r, c, bsize): i64 {
         k = k + 1;
     }
     store64(fb + AV1FB_SKIP, skip);
+    return DR_OK;
+}
+
+# One TRIAL of a candidate (av1_enc_inter_pass's arguments): its residual pass, the rate of its mode info and coeffs( )
+# against the estimator (the coefficient contexts put back after, from AV1EC_CTX), and the SSE of its reconstruction
+# over the block's planes. Returns the RD cost, or 0 - DR_ERR_*.
+fn av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, y_mode, rmi, mvr, mvc): i64 {
+    var e = av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, y_mode, rmi, mvr, mvc);
+    if (e != DR_OK) { return 0 - e; }
+    var est = load64(ec + AV1EC_EST);
+    var fb = load64(ec + AV1EC_FB);
+    av1_sym_enc_set_cost(est, 0);
+    e = av1_enc_write_inter_mi(tile, est, fb, st, has_chroma);
+    if ((e == DR_OK) && (av1_fb_skip(fb) == 0)) { e = av1_enc_write_coeffs(tile, ec, est); }
+    var num_planes = 1;
+    if (has_chroma) { num_planes = 3; }
+    av1_enc_ctx_copy(tile, ec, r, c, av1_num_4x4_w(bsize), av1_num_4x4_h(bsize), num_planes, 0);
+    if (e != DR_OK) { return 0 - e; }
+    var src = load64(ec + AV1EC_SRC);
+    var frame = load64(tile + AV1TILE_FRAME);
+    var sse = 0;
+    var plane = 0;
+    while (plane < num_planes) {
+        var sx = 0;
+        var sy = 0;
+        if (plane > 0) {
+            sx = load64(tile + AV1TILE_SUBX);
+            sy = load64(tile + AV1TILE_SUBY);
+        }
+        var psz = av1_get_plane_residual_size(bsize, plane, sx, sy);
+        sse = sse + av1_rd_sse(src, frame, plane, (c >> sx) * AV1_MI_SIZE, (r >> sy) * AV1_MI_SIZE,
+          av1_block_width(psz), av1_block_height(psz));
+        plane = plane + 1;
+    }
+    return av1_rd_cost(load64(ec + AV1EC_RDMULT), av1_sym_enc_cost(est), av1_rd_dist(sse, load64(ec + AV1EC_BD)));
+}
+
+# The decoder's MV stack for a single-reference block off ref at (r, c) of size bsize — 7.10.2's find_mv_stack on the
+# tile's Av1MvCtx, set up as inter_block_mode_info (5.11.23) sets it before reading the mode: the block's references and
+# global motion vector (av1_inter_block_setup has set its grid, tile, block and precision). Returns the stack
+# (av1_mv_stack_num candidates, RefStackMv[ ] padded as the decoder pads it).
+fn av1_enc_mv_stack(tile, r, c, bsize, ref): i64 {
+    var ctx = load64(tile + AV1TILE_MVCTX);
+    var fh = load64(tile + AV1TILE_FH);
+    av1_mvctx_set_refs(ctx, ref, AV1_REF_NONE);
+    var gm = av1_ibmi_scratch();
+    if (gm == 0) { return 0; }
+    av1_setup_global_mv(gm, fh, ref, c, r, bsize);
+    av1_mvctx_set_global(ctx, load64(gm + AV1MV_ROW), load64(gm + AV1MV_COL), 0, 0, av1_fh_gm_type(fh, ref), 0);
+    av1_find_mv_stack(ctx, 0);
+    return load64(ctx + AV1MVC_STACK);
+}
+
+# ---- the motion search (decision only: what it finds is coded, and reconstructed, by the decoder's code) ----
+
+# The luma SAD of the source's w x h block at (x0, y0) — clipped to its visible plane — against the reference at the
+# whole-sample displacement (dx, dy), each reference sample at its position clamped to the reference's visible plane,
+# as the decoder's MC clamps an integer-position fetch (7.11.3.3: lastX = width - 1, lastY = height - 1).
+fn av1_enc_sad_full(src, ref, x0, y0, w, h, dx, dy): i64 {
+    var x1 = av1_min(x0 + w, dr_frame_plane_width(src, 0));
+    var y1 = av1_min(y0 + h, dr_frame_plane_height(src, 0));
+    var lx = dr_frame_plane_width(ref, 0) - 1;
+    var ly = dr_frame_plane_height(ref, 0) - 1;
+    var s = 0;
+    var y = y0;
+    while (y < y1) {
+        var ry = av1_max(0, av1_min(ly, y + dy));
+        var x = x0;
+        while (x < x1) {
+            var rx = av1_max(0, av1_min(lx, x + dx));
+            var d = dr_frame_get(src, 0, x, y) - dr_frame_get(ref, 0, rx, ry);
+            if (d < 0) { d = 0 - d; }
+            s = s + d;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return s;
+}
+# The luma SAD of the same block against the decoder's MC prediction off ref at the 1/8-sample (mvr, mvc), the frame's
+# filter in both directions (av1_mc_pred_core_ext into its scratch: nothing is written to the frame). -1 on an MC error.
+fn av1_enc_sad_sub(frame, src, ref, x0, y0, w, h, mvr, mvc, filt): i64 {
+    var mw = av1_min(w, dr_frame_plane_alloc_w(frame, 0) - x0);
+    var mh = av1_min(h, dr_frame_plane_alloc_h(frame, 0) - y0);
+    if (av1_mc_drv_scratch() != DR_OK) { return 0 - 1; }   # Av1_McOut is built on first use, as av1_mc_pred_block's
+    if (av1_mc_pred_core_ext(Av1_McOut, frame, ref, 0, x0, y0, mw, mh, mvr, mvc, filt, filt, 0, 0, 0) != DR_OK) {
+        return 0 - 1;
+    }
+    var x1 = av1_min(mw, dr_frame_plane_width(src, 0) - x0);
+    var y1 = av1_min(mh, dr_frame_plane_height(src, 0) - y0);
+    var s = 0;
+    var y = 0;
+    while (y < y1) {
+        var x = 0;
+        while (x < x1) {
+            var d = dr_frame_get(src, 0, x0 + x, y0 + y) - load64(Av1_McOut + (((y * mw) + x) * 8));
+            if (d < 0) { d = 0 - d; }
+            s = s + d;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return s;
+}
+# An estimate of the bits a motion vector difference component of d (1/8 samples, even: quarter-sample precision) costs:
+# 1 for 0, else 3 + floor( log2( |d| / 2 ) ) — the sign, the class symbol and the fraction, then one offset bit per
+# doubling, as 5.11.32 read_mv_component spends them. The search's rate term only; the trials cost the real symbols.
+fn av1_enc_mv_bits(d): i64 {
+    var q = d;
+    if (q < 0) { q = 0 - q; }
+    q = q >> 1;
+    if (q == 0) { return 1; }
+    return 3 + dr_floor_log2(q);
+}
+# The search's cost of the vector (mvr, mvc) with SAD sad against the NEWMV predictor (pr, pc): the SAD and spb per
+# estimated bit of the difference.
+fn av1_enc_me_cost(sad, mvr, mvc, pr, pc, spb): i64 {
+    return sad + (spb * (av1_enc_mv_bits(mvr - pr) + av1_enc_mv_bits(mvc - pc)));
+}
+# A 1/8-sample vector component to the nearest whole sample, halves away from zero (>> is logical: the sign by hand).
+fn av1_enc_round_full(v): i64 {
+    if (v < 0) { return 0 - (((0 - v) + 4) >> 3); }
+    return (v + 4) >> 3;
+}
+# The SAD per bit at bit_depth and qindex: libaom's sad_per_bit (av1/encoder/rd.c init_me_luts_bd: (int)( 0.0418 q +
+# 2.4107 ), q = av1_convert_qindex_to_q, the AC step / 4, 16 or 64 at 8, 10 or 12 bits — libaom applies it to the SAD at
+# the frame's own depth, unscaled) in exact integer arithmetic: ( 418 ac + 24107 D ) / ( 10000 D ), D = 4 << ( bit_depth
+# - 8 ). scripts/refs/rd_ref.py holds it to libaom's double arithmetic at every ( bit depth, qindex ).
+fn av1_enc_sad_per_bit(bit_depth, qindex): i64 {
+    var d = 4 << (bit_depth - 8);
+    return ((418 * av1_get_ac_quant(bit_depth, qindex, 0)) + (24107 * d)) / (10000 * d);
+}
+
+# The motion search for the luma block at (r, c) of size bsize off reference ref_frame (LAST_FRAME..ALTREF_FRAME: the
+# DPB frame av1_dpb_ref_frame maps it to, as the decoder's prediction reads it), against the NEWMV predictor
+# (pr, pc): a FULL-SAMPLE pattern search — from the zero vector and from the predictor rounded to whole samples, each
+# step size from 8 samples down to 1 tried at its eight neighbours (the four directions and the four diagonals: a
+# four-point diamond stalls in a diagonal valley) until none is cheaper — and every whole sample within AV1ENC_ME_FINE
+# of its best, within AV1ENC_ME_RANGE samples, by SAD
+# (av1_enc_sad_full) and the estimated rate; then SUB-SAMPLE
+# refinement around the best, the eight half-sample and then the eight quarter-sample neighbours, by the SAD of the
+# decoder's own MC prediction (av1_enc_sad_sub). The vector, in 1/8 samples and even (quarter-sample precision:
+# allow_high_precision_mv is 0), into out_mv (an Av1Mv), and the whole-sample best before the refinement into out_full:
+# the refinement weighs SAD against estimated bits, the trials weigh the real cost, so both go to them. Returns DR_OK,
+# DR_ERR_BOUNDS for a reference the DPB does not hold, or DR_ERR_OOM from the MC scratch.
+fn av1_enc_motion_search(tile, ec, r, c, bsize, ref_frame, pr, pc, out_mv, out_full): i64 {
+    var src = load64(ec + AV1EC_SRC);
+    var frame = load64(tile + AV1TILE_FRAME);
+    var fh = load64(tile + AV1TILE_FH);
+    var ref = av1_dpb_ref_frame(load64(tile + AV1TILE_DPB), fh, ref_frame);   # the frame the decoder predicts from
+    if (ref == 0) { return DR_ERR_BOUNDS; }
+    var filt = av1_fh_interpolation_filter(fh);
+    var spb = av1_enc_sad_per_bit(load64(ec + AV1EC_BD), av1_fh_base_q_idx(fh));
+    var x0 = c * AV1_MI_SIZE;
+    var y0 = r * AV1_MI_SIZE;
+    var w = av1_block_width(bsize);
+    var h = av1_block_height(bsize);
+    var rg = AV1ENC_ME_RANGE;
+    # ---- full samples ----
+    var best_x = 0;
+    var best_y = 0;
+    var best_j = AV1ENC_J_MAX;
+    var st = 0;
+    while (st < 2) {
+        var cx = 0;
+        var cy = 0;
+        if (st == 1) {
+            cx = av1_max(0 - rg, av1_min(rg, av1_enc_round_full(pc)));
+            cy = av1_max(0 - rg, av1_min(rg, av1_enc_round_full(pr)));
+        }
+        if ((st == 0) || (cx != 0) || (cy != 0)) {
+            var cj = av1_enc_me_cost(av1_enc_sad_full(src, ref, x0, y0, w, h, cx, cy), cy * 8, cx * 8, pr, pc, spb);
+            var step = 8;
+            while (step >= 1) {
+                var moved = 0;
+                var k = 0;
+                var nx = cx;
+                var ny = cy;
+                var nj = cj;
+                while (k < 8) {
+                    # the eight neighbours at the step: the four directions, then the four diagonals
+                    var tx = cx;
+                    var ty = cy;
+                    if ((k == 0) || (k == 4) || (k == 6)) { tx = cx - step; }
+                    if ((k == 1) || (k == 5) || (k == 7)) { tx = cx + step; }
+                    if ((k == 2) || (k == 4) || (k == 5)) { ty = cy - step; }
+                    if ((k == 3) || (k == 6) || (k == 7)) { ty = cy + step; }
+                    if ((tx >= (0 - rg)) && (tx <= rg) && (ty >= (0 - rg)) && (ty <= rg)) {
+                        var tj = av1_enc_me_cost(av1_enc_sad_full(src, ref, x0, y0, w, h, tx, ty), ty * 8, tx * 8,
+                          pr, pc, spb);
+                        if (tj < nj) { nj = tj; nx = tx; ny = ty; moved = 1; }
+                    }
+                    k = k + 1;
+                }
+                if (moved) {
+                    cx = nx;
+                    cy = ny;
+                    cj = nj;
+                } else {
+                    step = step >> 1;
+                }
+            }
+            if (cj < best_j) { best_j = cj; best_x = cx; best_y = cy; }
+        }
+        st = st + 1;
+    }
+    # every whole sample within AV1ENC_ME_FINE of the diamond's best: a descent stops in the first local minimum, and a
+    # smooth texture's SAD has a trough along its contours (the aperture problem) with the answer a lone pit in it
+    var fx = best_x;
+    var fy = best_y;
+    var wy = fy - AV1ENC_ME_FINE;
+    while (wy <= (fy + AV1ENC_ME_FINE)) {
+        var wx = fx - AV1ENC_ME_FINE;
+        while (wx <= (fx + AV1ENC_ME_FINE)) {
+            if ((wx >= (0 - rg)) && (wx <= rg) && (wy >= (0 - rg)) && (wy <= rg) && ((wx != fx) || (wy != fy))) {
+                var wj = av1_enc_me_cost(av1_enc_sad_full(src, ref, x0, y0, w, h, wx, wy), wy * 8, wx * 8, pr, pc, spb);
+                if (wj < best_j) { best_j = wj; best_x = wx; best_y = wy; }
+            }
+            wx = wx + 1;
+        }
+        wy = wy + 1;
+    }
+    # ---- half, then quarter samples, by the decoder's prediction ----
+    var mr = best_y * 8;
+    var mc = best_x * 8;
+    store64(out_full + AV1MV_ROW, mr);
+    store64(out_full + AV1MV_COL, mc);
+    var s0 = av1_enc_sad_sub(frame, src, ref, x0, y0, w, h, mr, mc, filt);
+    if (s0 < 0) { return DR_ERR_OOM; }
+    var mj = av1_enc_me_cost(s0, mr, mc, pr, pc, spb);
+    var sub = 4;
+    while (sub >= 2) {
+        var br = mr;
+        var bc = mc;
+        var i = 0;
+        while (i < 9) {
+            var tr = mr + (((i / 3) - 1) * sub);
+            var tc = mc + (((i % 3) - 1) * sub);
+            if (i != 4) {
+                var ts = av1_enc_sad_sub(frame, src, ref, x0, y0, w, h, tr, tc, filt);
+                if (ts < 0) { return DR_ERR_OOM; }
+                var tj2 = av1_enc_me_cost(ts, tr, tc, pr, pc, spb);
+                if (tj2 < mj) { mj = tj2; br = tr; bc = tc; }
+            }
+            i = i + 1;
+        }
+        mr = br;
+        mc = bc;
+        sub = sub >> 1;
+    }
+    store64(out_mv + AV1MV_ROW, mr);
+    store64(out_mv + AV1MV_COL, mc);
+    return DR_OK;
+}
+
+# The decision for the block (THE DECISION above), into out: y_mode, RefMvIdx, the motion vector's row and column.
+fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out): i64 {
+    var mvs = av1_enc_mv_stack(tile, r, c, bsize, AV1_LAST_FRAME);
+    if (mvs == 0) { return DR_ERR_OOM; }
+    var gm = av1_ibmi_scratch();   # av1_enc_mv_stack left the block's global motion vector here
+    var gr = load64(gm + AV1MV_ROW);
+    var gc = load64(gm + AV1MV_COL);
+    var cand = load64(ec + AV1EC_CAND);
+    # GLOBALMV, NEARESTMV (RefStackMv[ 0 ]), NEARMV at RefMvIdx 1 (RefStackMv[ 1 ]) and NEWMV at RefMvIdx 0 (its
+    # predictor RefStackMv[ 0 ]: 5.11.26 takes position 0 for RefMvIdx 0 whatever NumMvFound is)
+    store64(cand + 0, AV1_GLOBALMV);
+    store64(cand + 8, 0);
+    store64(cand + 16, gr);
+    store64(cand + 24, gc);
+    store64(cand + 32, AV1_NEARESTMV);
+    store64(cand + 40, 0);
+    store64(cand + 48, av1_mv_stack_row(mvs, 0, 0));
+    store64(cand + 56, av1_mv_stack_col(mvs, 0, 0));
+    store64(cand + 64, AV1_NEARMV);
+    store64(cand + 72, 1);
+    store64(cand + 80, av1_mv_stack_row(mvs, 1, 0));
+    store64(cand + 88, av1_mv_stack_col(mvs, 1, 0));
+    var pr = av1_mv_stack_row(mvs, 0, 0);
+    var pc = av1_mv_stack_col(mvs, 0, 0);
+    var smv = load64(ec + AV1EC_GMV);
+    var fmv = load64(ec + AV1EC_FMV);
+    var ems = av1_enc_motion_search(tile, ec, r, c, bsize, AV1_LAST_FRAME, pr, pc, smv, fmv);
+    if (ems != DR_OK) { return ems; }
+    store64(cand + 96, AV1_NEWMV);
+    store64(cand + 104, 0);
+    store64(cand + 112, load64(smv + AV1MV_ROW));
+    store64(cand + 120, load64(smv + AV1MV_COL));
+    # the whole-sample best as a second NEWMV, where the refinement moved off it
+    var ncand = 4;
+    if ((load64(fmv + AV1MV_ROW) != load64(smv + AV1MV_ROW)) || (load64(fmv + AV1MV_COL) != load64(smv + AV1MV_COL))) {
+        store64(cand + 128, AV1_NEWMV);
+        store64(cand + 136, 0);
+        store64(cand + 144, load64(fmv + AV1MV_ROW));
+        store64(cand + 152, load64(fmv + AV1MV_COL));
+        ncand = 5;
+    }
+    var num_planes = 1;
+    if (has_chroma) { num_planes = 3; }
+    av1_enc_ctx_copy(tile, ec, r, c, av1_num_4x4_w(bsize), av1_num_4x4_h(bsize), num_planes, 1);
+    var best = 0;
+    var best_j = AV1ENC_J_MAX;
+    var k = 0;
+    while (k < ncand) {
+        var p = cand + (k * 32);
+        var j = av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, load64(p), load64(p + 8),
+          load64(p + 16), load64(p + 24));
+        if (j < 0) { return 0 - j; }
+        if (j < best_j) { best_j = j; best = k; }
+        k = k + 1;
+    }
+    var bp = cand + (best * 32);
+    store64(out, load64(bp));
+    store64(out + 8, load64(bp + 8));
+    store64(out + 16, load64(bp + 16));
+    store64(out + 24, load64(bp + 24));
+    return DR_OK;
+}
+
+# One block of an INTER frame at (r, c) of size bsize — av1_decode_block_inter (5.11.5) run as an encoder: the decision
+# (INTER BLOCKS above), the final residual pass at it, then the symbol pass.
+fn av1_enc_block_inter(tile, ec, r, c, bsize): i64 {
+    if (load64(tile + AV1TILE_ICDEF) != 0) { return DR_ERR_UNSUPPORTED; }   # a CDEF frame needs a cdef plan: not here
+    var frame = load64(tile + AV1TILE_FRAME);
+    var fh = load64(tile + AV1TILE_FH);
+    var enc = load64(tile + AV1TILE_ENC);
+    var subx = load64(tile + AV1TILE_SUBX);
+    var suby = load64(tile + AV1TILE_SUBY);
+    var bw4 = av1_num_4x4_w(bsize);
+    var bh4 = av1_num_4x4_h(bsize);
+    var has_chroma = av1_has_chroma(frame, r, c, bw4, bh4, subx, suby);
+    var st = load64(ec + AV1EC_ST);
+    av1_inter_block_setup(tile, r, c, bsize, st);
+    if (av1_tile_segctx_oom(tile)) { return DR_ERR_OOM; }
+    av1_tile_block_setup(tile, fh, 0);            # segment 0: the qindex, Lossless and the tx-type gate
+    var tx_size = av1_max_tx_size_rect(bsize);
+    if (load64(tile + AV1TILE_CUR_LOSSLESS) != 0) { tx_size = 0; }   # TX_4X4
+    # the decision: GLOBALMV at the global motion vector the decoder assigns it, or the RD choice
+    var dec = load64(ec + AV1EC_DEC);
+    var gmv = load64(ec + AV1EC_GMV);
+    av1_setup_global_mv(gmv, fh, AV1_LAST_FRAME, c, r, bsize);
+    store64(dec + 0, AV1_GLOBALMV);
+    store64(dec + 8, 0);
+    store64(dec + 16, load64(gmv + AV1MV_ROW));
+    store64(dec + 24, load64(gmv + AV1MV_COL));
+    if (load64(ec + AV1EC_DECIDE) & AV1ENC_DECIDE_MOTION) {
+        var ed = av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, dec);
+        if (ed != DR_OK) { return ed; }
+    }
+    # ---- the residual pass at the decision ----
+    var er = av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, load64(dec), load64(dec + 8),
+      load64(dec + 16), load64(dec + 24));
+    if (er != DR_OK) { return er; }
+    var fb = load64(ec + AV1EC_FB);
+    var skip = av1_fb_skip(fb);
     # ---- the symbol pass: the mode info, then each transform block's coeffs( ) ----
-    var e = av1_write_inter_frame_mode_info(enc, load64(tile + AV1TILE_CCREF), load64(tile + AV1TILE_CCIM),
-      load64(tile + AV1TILE_CCII), load64(tile + AV1TILE_CCMV), load64(tile + AV1TILE_NCC), fb,
-      load64(tile + AV1TILE_MVCTX), load64(tile + AV1TILE_NB), load64(tile + AV1TILE_WS), fh,
-      load64(tile + AV1TILE_REFS), load64(tile + AV1TILE_SEQ),
-      load64(st + 0), load64(st + 8), load64(st + 16), load64(st + 24), load64(st + 32), 0, has_chroma,
-      load64(tile + AV1TILE_ENABLE_FI), load64(tile + AV1TILE_LOSSLESS_MASK), av1_tile_segctx(tile),
-      av1_tile_dctx(tile), av1_tile_palctx(tile));
+    var e = av1_enc_write_inter_mi(tile, enc, fb, st, has_chroma);
     if (e != DR_OK) { return e; }
     if (skip) {
         av1_reset_block_context(tile, c, r, bw4, bh4, has_chroma);
@@ -34876,7 +35252,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 32)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 64)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -34945,8 +35321,8 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     av1_frame_dec_set_inter(fdc, dpb, refs);
     var tile = av1_frame_tile_setup(fdc, 0, &err);
     if (tile == 0) { store64(out_err, err); return 0; }
-    var decide = 0;
-    if (intra) { decide = load64(e + AV1E_DECIDE); }
+    var decide = load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_MOTION;     # an inter frame decides its motion, or nothing
+    if (intra) { decide = load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_ALL; }
     var ec = av1_enc_new(src, s, fh, decide);
     var ncc = av1_ncdf_new();
     var cc = av1_ccdf_new(av1_coeff_cdf_qbucket(av1_fh_base_q_idx(fh)));
@@ -34956,6 +35332,8 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     store64(tile + AV1TILE_CC, cc);
     store64(tile + AV1TILE_NCC, ncc);
     if (intra == 0) {
+        # libaom's multiplier for an ordinary inter frame (av1_enc_new set the key frame's)
+        store64(ec + AV1EC_RDMULT, av1_rd_mult_inter(av1_seq_bitdepth(s), av1_fh_base_q_idx(fh)));
         # the inter lane, as av1_frame_dec_tile wires it, and its four CDF families (as av1_decode_inter_tile)
         var ir = av1_tile_set_inter_ctx(tile, fh, refs, s, dpb);
         if (ir != DR_OK) { store64(out_err, ir); return 0; }

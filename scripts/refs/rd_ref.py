@@ -259,13 +259,27 @@ def load_dc_q():
     return [vals[i * 256:(i + 1) * 256] for i in range(3)]
 
 
+def load_ac_q():
+    import os
+    import re
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    spec = os.path.join(root, "build", "spec-dl", "08.decoding.process.md")
+    m = re.search(r"Ac_Qlookup\[ 3 \]\[ 256 \] = \{(.*?)\n\}", open(spec).read(), re.S)
+    vals = [int(v) for v in re.findall(r"-?\d+", m.group(1))]
+    check(len(vals) == 768, f"Ac_Qlookup has 3 x 256 entries ({len(vals)})")
+    return [vals[i * 256:(i + 1) * 256] for i in range(3)]
+
+
 DC_Q = load_dc_q()
+AC_Q = load_ac_q()
+SPB_PINS = [(8, 0), (8, 60), (8, 128), (8, 255), (10, 0), (10, 60), (10, 255), (12, 60), (12, 200), (12, 255)]
 
 
-def rdmult_libaom(bd, qindex):
+def rdmult_libaom(bd, qindex, kf=True):
     q = DC_Q[(bd - 8) >> 1][qindex]
     rdmult = q * q
-    rdmult = int(float(rdmult) * (3.3 + (0.0015 * float(q))))    # (int64_t) truncates toward zero
+    mult = 3.3 if kf else 3.2      # def_kf_rd_multiplier / def_inter_rd_multiplier (av1/encoder/rd.c)
+    rdmult = int(float(rdmult) * (mult + (0.0015 * float(q))))    # (int64_t) truncates toward zero
     if bd == 10:
         rdmult = round2(rdmult, 4)
     if bd == 12:
@@ -273,9 +287,10 @@ def rdmult_libaom(bd, qindex):
     return max(rdmult, 1)
 
 
-def rdmult_int(bd, qindex):
+def rdmult_int(bd, qindex, kf=True):
     q = DC_Q[(bd - 8) >> 1][qindex]
-    r = (q * q * (33000 + 15 * q)) // 10000
+    base = 33000 if kf else 32000
+    r = (q * q * (base + 15 * q)) // 10000
     if bd == 10:
         r = round2(r, 4)
     if bd == 12:
@@ -296,6 +311,35 @@ def check_rdmult():
     check(len(bad) == 4, f"rdmult: equal to libaom's double arithmetic at all but 4 of 768 (bd, qindex) ({bad})")
     print(f"  equal to libaom's double arithmetic at {768 - len(bad)} of 768; at {[b[1] for b in bad]} (8-bit) the "
           "exact product is an integer the double falls one short of")
+    # the inter frame's (0.8.8): the same rule, 3.2 in place of 3.3
+    badi = [(bd, qi) for bd in (8, 10, 12) for qi in range(256)
+            if rdmult_int(bd, qi, False) != rdmult_libaom(bd, qi, False)]
+    for bd, qi in badi:
+        q = DC_Q[(bd - 8) >> 1][qi]
+        ex = Fraction(q * q * (32000 + 15 * q), 10000)
+        check(ex.denominator == 1 and rdmult_libaom(bd, qi, False) == ex - 1 and rdmult_int(bd, qi, False) == ex,
+              f"inter rdmult {bd}-bit qindex {qi}: differs from libaom other than by its double falling short")
+    if badi:
+        print(f"  inter: equal to libaom's double arithmetic at {768 - len(badi)} of 768; at {badi} the exact product "
+              "is an integer the double falls one short of")
+    else:
+        print("  inter: equal to libaom's double arithmetic at all 768")
+
+
+def spb_libaom(bd, qindex):
+    q = AC_Q[(bd - 8) >> 1][qindex] / {8: 4.0, 10: 16.0, 12: 64.0}[bd]   # av1_convert_qindex_to_q (ratectrl.c)
+    return int(0.0418 * q + 2.4107)                                      # init_me_luts_bd (rd.c)
+
+
+def spb_int(bd, qindex):
+    d = 4 << (bd - 8)
+    return (418 * AC_Q[(bd - 8) >> 1][qindex] + 24107 * d) // (10000 * d)
+
+
+def check_spb():
+    bad = [(bd, qi) for bd in (8, 10, 12) for qi in range(256) if spb_int(bd, qi) != spb_libaom(bd, qi)]
+    check(not bad, f"sad_per_bit: equal to libaom's double arithmetic at every (bd, qindex) ({bad})")
+    print(f"  sad_per_bit equal to libaom's double arithmetic at {768 - len(bad)} of 768")
 
 
 def rd_dist(sse, bd):
@@ -319,6 +363,8 @@ def main():
     streams = check_streams()
     print("3. the RD multiplier")
     check_rdmult()
+    print("4. the motion search's SAD per bit (0.8.8)")
+    check_spb()
     if "--emit" in sys.argv:
         s1, s2 = table_digests()
         print("// cost table")
@@ -334,6 +380,12 @@ def main():
         print("// rdmult")
         for bd, qi in RDMULT_PINS:
             print(f"    assert_eq(av1_rd_mult({bd}, {qi}), {rdmult_int(bd, qi)}, \"rdmult {bd}-bit qindex {qi}\");")
+        for bd, qi in RDMULT_PINS:
+            print(f"    assert_eq(av1_rd_mult_inter({bd}, {qi}), {rdmult_int(bd, qi, False)}, "
+                  f"\"inter rdmult {bd}-bit qindex {qi}\");")
+        print("// sad per bit")
+        for bd, qi in SPB_PINS:
+            print(f"    assert_eq(av1_enc_sad_per_bit({bd}, {qi}), {spb_int(bd, qi)}, \"sad per bit {bd}-bit qindex {qi}\");")
         print("// rd_dist")
         for sse, bd in DIST_PINS:
             print(f"    assert_eq(av1_rd_dist({sse}, {bd}), {rd_dist(sse, bd)}, \"dist {sse} at {bd} bits\");")

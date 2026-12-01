@@ -2,14 +2,14 @@
 # the standalone .ivf for make conformance to decode with aomdec, dav1d and drishti.
 #
 # I/O contract (fixed paths, as the other harness programs):
-#   IN   build/enc-input.cfg   ASCII "W H BITDEPTH FORMAT QINDEX BLOCK SB [DECIDE [FRAMES]]": FORMAT 0 monochrome,
-#                              1 4:2:0, 2 4:2:2, 3 4:4:4; BLOCK the block size (3 = 8x8, 6 = 16x16, 9 = 32x32,
-#                              12 = 64x64, 15 = 128x128); SB the superblock size, 64 or 128; DECIDE what the encoder
-#                              decides on the key frame (AV1ENC_DECIDE_* bits: 1 the luma mode, 2 the chroma mode,
-#                              4 the luma transform size, 8 the luma transform types, 16 the partition — BLOCK is
-#                              then the smallest; 0, the default, nothing); FRAMES the pictures in the input, 1 (the
-#                              default: one key frame, av1_encode_keyframe_ivf) to 64 (a key frame, then inter frames:
-#                              one encoder, av1_encode_ivf; 0.8.8)
+#   IN   build/enc-input.cfg   ASCII "W H BITDEPTH FORMAT QINDEX BLOCK SB [DECIDE [FRAMES]]": FORMAT 0 monochrome, 1
+#                              4:2:0, 2 4:2:2, 3 4:4:4; BLOCK the block size (3 = 8x8, 6 = 16x16, 9 = 32x32, 12 = 64x64,
+#                              15 = 128x128); SB the superblock size, 64 or 128; DECIDE what the encoder decides
+#                              (AV1ENC_DECIDE_* bits; on the key frame 1 the luma mode, 2 the chroma mode, 4 the luma
+#                              transform size, 8 the luma transform types, 16 the partition — BLOCK is then the
+#                              smallest; on the inter frames 32 the motion; 0, the default, nothing); FRAMES the
+#                              pictures in the input, 1 (the default: one key frame, av1_encode_keyframe_ivf) to 64 (a
+#                              key frame, then inter frames: one encoder, av1_encode_ivf; 0.8.8)
 #   IN   build/enc-input.yuv   the pictures, each planar in the `aomdec --rawvideo` layout: Y, then U and V (none for
 #                              monochrome), each its visible rectangle, one byte per sample at 8 bits and two
 #                              little-endian at 10 / 12
@@ -17,11 +17,13 @@
 #   stdout: "MODES y=<n> uv=<n> cfl=<cells> ymask=<bits> txsizes=<n> txtypes=<cells> bsizes=<n>" (what the decoder
 #     reads in the stream: how many distinct luma / chroma modes, the CfL cells, the luma modes as a bit mask, how many
 #     distinct luma transform sizes, the luma cells not DCT_DCT, how many distinct block sizes; of the key frame),
-#     with FRAMES > 1 "INTER frames=<n> cells=<n> inter=<n> globalmv=<n> skip=<n>" (what the decoder reads in the
-#     frames after the first: how many are INTER_FRAMEs, their MI cells, the cells of an inter block, of a GLOBALMV
-#     block, of a skip block), "RD sse=<n> samples=<n> peak=<n>" (the reconstructions' squared error over every
-#     visible sample of every plane of every picture, the sample count, the largest sample value: a PSNR),
-#     "ENC bytes=<ivf bytes> decode_eq_recon=<1|0> lossless_exact=<1|0|->" and a SUMMARY line.
+#     with FRAMES > 1 "INTER frames=<n> cells=<n> inter=<n> globalmv=<n> nearest=<n> near=<n> newmv=<n> moving=<n>
+#     subpel=<n> skip=<n>" (what the decoder reads in the frames after the first: how many are INTER_FRAMEs, their MI
+#     cells, the cells of an inter block, of a GLOBALMV / NEARESTMV / NEARMV / NEWMV block, of a block whose motion
+#     vector is not zero, whose vector has a fractional part, of a skip block), "RD sse=<n> samples=<n> peak=<n>" (the
+#     reconstructions' squared error over every visible sample of every plane of every picture, the sample count, the
+#     largest sample value: a PSNR), "ENC bytes=<ivf bytes> decode_eq_recon=<1|0> lossless_exact=<1|0|->" and a SUMMARY
+#     line.
 #     decode_eq_recon: drishti, decoding the .ivf it wrote (read back with the IVF reader, one temporal unit at a time
 #       through the streaming decoder), outputs exactly the reconstruction the encoder returned for every picture —
 #       the script then holds that output to aomdec's and dav1d's.
@@ -175,11 +177,10 @@ fn ec_modes(tu, n, w, h, has_uv): i64 {
     ec_puts("\n");
     return 0;
 }
-# "INTER frames=<INTER_FRAMEs> cells=<their MI cells> inter=<cells of an inter block> globalmv=<cells of a GLOBALMV
-# block> skip=<cells of a skip block>": the frames after the first of the stream ivf[0..n), as the decoder reads them —
-# each temporal unit decoded by the decoder's own pieces against the reference state the frames before it left
+# The INTER line (see the header): the frames after the first of the stream ivf[0..n), as the decoder reads them — each
+# temporal unit decoded by the decoder's own pieces against the reference state the frames before it left
 # (av1_frame_parse_uncompressed_header, av1_frame_dec_new / _set_inter / _group, the grids of its tile, the frame end
-# and av1_dpb_update), its RefFrame[0], YModes and Skips grids counted over the frame's MI cells.
+# and av1_dpb_update), its RefFrame[0], YModes, Skips and motion vector grids counted over the frame's MI cells.
 fn ec_inter(ivf, n): i64 {
     var e = 0;
     var r = dr_ivf_reader_init(ivf, n, &e);
@@ -192,6 +193,11 @@ fn ec_inter(ivf, n): i64 {
     var cells = 0;
     var ninter = 0;
     var ngm = 0;
+    var nnear = 0;
+    var nnr = 0;
+    var nnew = 0;
+    var nmov = 0;
+    var nsub = 0;
     var nskip = 0;
     var pp = 0;
     var ps = 0;
@@ -223,7 +229,16 @@ fn ec_inter(ivf, n): i64 {
                         while (cc < av1_fh_mi_cols(fh)) {
                             cells = cells + 1;
                             if (av1_grid_get(tile, AV1TILE_REF0S, rr, cc) > AV1_INTRA_FRAME) { ninter = ninter + 1; }
-                            if (av1_grid_get(tile, AV1TILE_YMODES, rr, cc) == AV1_GLOBALMV) { ngm = ngm + 1; }
+                            var ym = av1_grid_get(tile, AV1TILE_YMODES, rr, cc);
+                            if (ym == AV1_GLOBALMV) { ngm = ngm + 1; }
+                            if (ym == AV1_NEARESTMV) { nnear = nnear + 1; }
+                            if (ym == AV1_NEARMV) { nnr = nnr + 1; }
+                            if (ym == AV1_NEWMV) { nnew = nnew + 1; }
+                            var cell = av1_mv_grid_cell(load64(tile + AV1TILE_MVGRID), av1_fh_mi_cols(fh), rr, cc);
+                            var mvr = load64(cell + AV1MIR_MV0ROW);
+                            var mvc = load64(cell + AV1MIR_MV0COL);
+                            if ((mvr != 0) || (mvc != 0)) { nmov = nmov + 1; }
+                            if (((mvr & 7) != 0) || ((mvc & 7) != 0)) { nsub = nsub + 1; }
                             if (av1_grid_get(tile, AV1TILE_SKIPS, rr, cc) != 0) { nskip = nskip + 1; }
                             cc = cc + 1;
                         }
@@ -245,6 +260,16 @@ fn ec_inter(ivf, n): i64 {
     ec_putn(ninter);
     ec_puts(" globalmv=");
     ec_putn(ngm);
+    ec_puts(" nearest=");
+    ec_putn(nnear);
+    ec_puts(" near=");
+    ec_putn(nnr);
+    ec_puts(" newmv=");
+    ec_putn(nnew);
+    ec_puts(" moving=");
+    ec_putn(nmov);
+    ec_puts(" subpel=");
+    ec_putn(nsub);
     ec_puts(" skip=");
     ec_putn(nskip);
     ec_puts("\n");

@@ -6,21 +6,22 @@
 
 ## Version
 
-**0.8.8 in progress** (bites 1–2 landed 2026-11-19 / 2026-11-20, uncommitted until the user commits; no version
-bump). **drishti encodes inter frames.**
-- Bite 2, **the inter frame encoder**: `av1_encoder_new` / `av1_encoder_encode` (`src/av1_enc.cyr`), one temporal unit
-  per picture. The first picture is 0.8.7's key frame; every later one is a shown INTER_FRAME, LAST_FRAME the picture
-  before it, every block GLOBALMV (zero motion) with its residual coded and skip where it quantizes to nothing. The
-  reconstruction is the decoder's: `av1_inter_predict` (lifted out of the inter block decoder), an encoder hook in
-  `av1_transform_block_inter`, and the decoder's frame end and 7.20 update for the reference state. Failures are
-  sticky. `av1_encode_ivf` writes a sequence; `av1_fb_set_single` is the reader's single-reference record. 13
-  drishti-encoded clips in `make conformance` decode in aomdec and dav1d to drishti's reconstruction, frame for frame.
-- Bite 1, **the inter frame header writer**: `av1_frame_write_uncompressed_header` takes the reference state its
-  parser reads (`refs`) and writes INTER_FRAME and SWITCH_FRAME headers, everything coded against the primary reference
-  frame's saved values; `av1_fh_init_inter`; every frame header of the corpus rewritten bit-exact, with a census of the
-  branches reached gated (short signaling and TRANSLATION / AFFINE models are unit- and fuzz-only).
+**0.8.8 in progress** (bites 1–3 landed 2026-11-19 / 2026-11-20; bites 1–2 committed by the user, bite 3 uncommitted;
+no version bump). **drishti encodes inter frames, with motion.**
+- Bite 3, **motion estimation and the inter mode decision** (`AV1ENC_DECIDE_MOTION` = 32, the inter frames' decide bit):
+  a whole-sample eight-point pattern search plus an exhaustive ±3 window, then half- and quarter-sample refinement by
+  the decoder's own MC (`av1_enc_motion_search`); each block's mode among GLOBALMV / NEARESTMV / NEARMV / NEWMV by RD
+  trials, the NEAREST / NEAR vectors from the decoder's own MV stack, at libaom's inter-frame multiplier
+  (`av1_rd_mult_inter`). BD-rate against zero motion -42.2% / -51.8% on scrolled clips, gated; without the bit the
+  encoder is bite 2's, byte for byte (md5-gated).
+- Bite 2, **the inter frame encoder**: `av1_encoder_new` / `av1_encoder_encode`, a key frame then shown inter frames off
+  LAST_FRAME, the residual coded and skip decided; the reconstruction the decoder's (`av1_inter_predict`, the hook in
+  `av1_transform_block_inter`, the decoder's frame end and 7.20 update); failures sticky; `av1_encode_ivf`.
+- Bite 1, **the inter frame header writer**: every frame type written against the reference state; every frame header
+  of the corpus rewritten bit-exact, a census of the branches reached gated.
 
-Gates after bite 2: 50 suites, 35,720 assertions; fuzz 7,429; everything else green; `make conformance` 4731 matched / 0 known-gap / 0 regressed / 0 skipped (the 13 inter frame encoder clips are the new cases).
+Gates after bite 3: 50 suites, 35,793 assertions; fuzz 7,429; everything else green; `make conformance`
+4899 matched / 0 known-gap / 0 regressed / 0 skipped.
 
 **0.8.7** — cut 2026-11-19, not yet tagged (user's git). **drishti decides: the keyframe encoder chooses its
 partition tree, each block's intra modes and its luma transform by rate and distortion**, for 14.9–56.9% fewer bytes
@@ -1880,9 +1881,12 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > and `av1_fh_init_inter`; bite 2 (2026-11-20) the inter frame encoder itself: `av1_encoder_new` /
 > `av1_encoder_encode`, a key frame then inter frames off LAST_FRAME, every block GLOBALMV with its residual and skip,
 > the reconstruction the decoder's inter lane (`av1_inter_predict` + the hook in `av1_transform_block_inter`), 13
-> clips decoded by aomdec and dav1d to drishti's reconstruction in `make conformance`. Bite 3 is motion estimation:
-> NEWMV off a searched vector (full-pel, then sub-pel), coded against the decoder's MV stack, chosen against GLOBALMV
-> by rate and distortion. Found in bite 2: the encoder grows with every frame it codes (roadmap 0.8.10, the encoder's
+> clips decoded by aomdec and dav1d to drishti's reconstruction in `make conformance`. Bite 3 (2026-11-20) motion
+> estimation: `AV1ENC_DECIDE_MOTION`, an eight-point pattern + ±3 window + half / quarter-sample search, the mode among GLOBALMV /
+> NEARESTMV / NEARMV / NEWMV by RD trials off the decoder's MV stack; -42.2% / -51.8% BD-rate against zero motion. What
+> is left of 0.8.8 is REFERENCE SELECTION (every reference is slot 0 today: distinct references, LAST / GOLDEN at
+> least, and the choice between them); an intra block inside an inter frame is 0.8.9's (full RDO across intra /
+> inter). Found in bite 2: the encoder grows with every frame it codes (roadmap 0.8.10, the encoder's
 > memory bound); drishti's comments cite `inter_frame_mode_info` as 5.11.15, which is the TX size syntax (it is
 > 5.11.18).
 >

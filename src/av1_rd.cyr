@@ -12,13 +12,15 @@
 # decoder's output is cropped to them): av1_rd_sse. av1_rd_dist puts it in libaom's units, the SSE Round2'd to 8-bit
 # scale (2 ( BitDepth - 8 ) bits) and times 16, as av1/encoder/tx_search.c's `dist << 4`.
 #
-# The trade between them is libaom's: RDCOST( rdmult, R, D ) = Round2( R * rdmult, 9 ) + D * 2^7 (av1/encoder/rd.h),
-# at libaom's key-frame RD multiplier (av1/encoder/rd.c av1_compute_rd_mult_based_on_qindex): q = dc_q( qindex ),
-# q^2 ( 3.3 + 0.0015 q ), scaled to 8-bit units by Round2 4 / 8 bits at 10 / 12 bits, at least 1. drishti's is exact
-# integer arithmetic — q^2 ( 33000 + 15 q ) / 10000 — equal to libaom's double arithmetic at 764 of the 768 (bit depth,
-# qindex) pairs; at the other four (8-bit qindex 16, 63, 165, 190) the product is an exact integer that libaom's double
-# falls one short of. Every i64 here stays far from overflow: rdmult < 2^26 (12-bit qindex 255), a block's R < 2^30,
-# and a 128x128 4:4:4 block's D * 2^7 < 2^43.
+# The trade between them is libaom's: RDCOST( rdmult, R, D ) = Round2( R * rdmult, 9 ) + D * 2^7 (av1/encoder/rd.h), at
+# libaom's key-frame RD multiplier (av1/encoder/rd.c av1_compute_rd_mult_based_on_qindex): q = dc_q( qindex ), q^2 ( 3.3
+# + 0.0015 q ), scaled to 8-bit units by Round2 4 / 8 bits at 10 / 12 bits, at least 1. drishti's is exact integer
+# arithmetic — q^2 ( 33000 + 15 q ) / 10000 — equal to libaom's double arithmetic at 764 of the 768 (bit depth, qindex)
+# pairs; at the other four (8-bit qindex 16, 63, 165, 190) the product is an exact integer that libaom's double falls
+# one short of. An inter frame's (0.8.8) is libaom's def_inter_rd_multiplier, q^2 ( 3.2 + 0.0015 q ), likewise exact —
+# q^2 ( 32000 + 15 q ) / 10000 — and equal to libaom's double arithmetic at all 768 pairs (rd_ref.py). Every i64 here
+# stays far from overflow: rdmult < 2^26 (12-bit qindex 255), a block's R < 2^30, and a 128x128 4:4:4 block's D * 2^7 <
+# 2^43.
 #
 # FLAT module (no includes) — wiring in src/main.cyr, before av1_enc (the encoder that uses it): it reads frames
 # (src/frame.cyr) and the decoder's quantizer step (av1_get_dc_quant, src/av1_quant.cyr).
@@ -27,15 +29,21 @@ enum Av1RdConst {
     AV1_RDDIV_BITS = 7;    # libaom's RDDIV_BITS
 }
 
-# libaom's key-frame RD multiplier at (bit_depth, qindex), in 8-bit units (see the header).
-fn av1_rd_mult(bit_depth, qindex): i64 {
+# libaom's RD multiplier at (bit_depth, qindex) for a frame whose def_*_rd_multiplier is base / 10000 + 0.0015 q, in
+# 8-bit units (see the header): q^2 ( base + 15 q ) / 10000.
+fn av1_rd_mult_base(bit_depth, qindex, base): i64 {
     var q = av1_get_dc_quant(bit_depth, qindex, 0);
-    var r = (q * q * (33000 + (15 * q))) / 10000;
+    var r = (q * q * (base + (15 * q))) / 10000;
     if (bit_depth == 10) { r = (r + 8) >> 4; }
     if (bit_depth == 12) { r = (r + 128) >> 8; }
     if (r < 1) { r = 1; }
     return r;
 }
+# libaom's key-frame RD multiplier (KF_UPDATE: def_kf_rd_multiplier, 3.3 + 0.0015 q).
+fn av1_rd_mult(bit_depth, qindex): i64 { return av1_rd_mult_base(bit_depth, qindex, 33000); }
+# libaom's inter-frame RD multiplier (an LF_UPDATE frame, neither key, golden nor altref: def_inter_rd_multiplier,
+# 3.2 + 0.0015 q; 0.8.8). drishti's inter frames are each the next one off LAST_FRAME, libaom's ordinary inter frame.
+fn av1_rd_mult_inter(bit_depth, qindex): i64 { return av1_rd_mult_base(bit_depth, qindex, 32000); }
 
 # A sum of squared differences at bit_depth in libaom's distortion units: Round2( sse, 2 ( bit_depth - 8 ) ) * 16.
 fn av1_rd_dist(sse, bit_depth): i64 {

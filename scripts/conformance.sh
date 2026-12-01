@@ -734,18 +734,32 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 #  - at qindex 0, aomdec's output IS the source clip, byte for byte, every frame.
 # So the inter frames mean, to two decoders drishti had no hand in, exactly the pictures the encoder says it coded —
 # their prediction read from the reference frames those decoders hold, their residual and their skips.
+#
+# With the motion bit (32, 0.8.8 bite 3) the inter frames search motion and choose each block's mode by RD, and a
+# _pan case scrolls the clip (ffmpeg's scroll filter, PAN_VF: about 2.3 and 0.9 samples a frame at 176x144). A motion
+# case must be shown to have searched — the decoder reads NEWMV blocks and moving blocks (whether a pan's vectors come
+# out sub-sample is the content's, not the search's, to say: at 72x40 the scroll is about one whole sample a frame and
+# the search rightly finds whole-sample vectors; the sub-sample search is held by the unit suite's exact quarter- and
+# half-sample answers); a case without the bit must be bite 2's stream byte for byte
+# (tests/repro/enc-inter-d0.md5, made by the bite-2 encoder) and every block GLOBALMV.
+PAN_VF="scroll=horizontal=0.013:vertical=0.006"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
 intmono_99x61_q100_b3_f4 int420_99x61_q30_b3_f4 int420b12_64x64_q40_b12_f3 int420_17x9_q50_b3_f5 \
 int420_352x288_q60_b15_f4_s128 int444b10ll_96x64_q0_b9_f3_s128 int422_200x136_q120_b12_f3_s128 \
-int420_176x144_q60_b3_f4_d31 int420_352x288_q60_b6_f3_s128_d31"
-intercase() { # name = intKIND_WxH_qQ_bB_fF[_s128][_dD]
-    local n="$1" kind geo qs bs fs t1 t2
-    IFS=_ read -r kind geo qs bs fs t1 t2 <<< "$n"
+int420_176x144_q60_b3_f4_d31 int420_352x288_q60_b6_f3_s128_d31 \
+int420_176x144_q60_b6_f6_pan_d32 int420ll_176x144_q0_b9_f4_pan_d32 int444_160x120_q90_b6_f4_pan_d32 \
+int422b10_72x40_q80_b3_f4_pan_d32 intmono_99x61_q100_b3_f4_pan_d32 int420b12_64x64_q40_b12_f3_pan_d32 \
+int420_352x288_q60_b15_f3_pan_s128_d32 int444b10ll_96x64_q0_b9_f3_pan_s128_d32 \
+int420_176x144_q60_b3_f4_pan_d63"
+intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan][_s128][_dD]
+    local n="$1" kind geo qs bs fs t1 t2 t3
+    IFS=_ read -r kind geo qs bs fs t1 t2 t3 <<< "$n"
     local w="${geo%x*}" h="${geo#*x}" q="${qs#q}" b="${bs#b}" fr="${fs#f}" sb=64 pf bd fmt out sbw=0 dec=0 tk
-    local src=testsrc2
+    local src=testsrc2 vf="" pan=0
     if [ $((w % 2)) -ne 0 ] || [ $((h % 2)) -ne 0 ]; then src=mandelbrot; fi
-    for tk in "${t1:-}" "${t2:-}"; do
+    for tk in "${t1:-}" "${t2:-}" "${t3:-}"; do
         case "$tk" in
+            pan) vf="$PAN_VF"; pan=1 ;;
             s128) sb=128; sbw=1 ;;
             d[0-9]|d[0-9][0-9]) dec="${tk#d}" ;;
             "") ;;
@@ -764,8 +778,9 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_s128][_dD]
     esac
     rm -f "${WORK:?}/$n.ivf" "${WORK:?}/$n.src.yuv" "${WORK:?}/$n.ll.yuv" build/enc-input.yuv build/enc-input.cfg \
       build/enc-out.ivf
-    ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" -frames:v "$fr" -pix_fmt "$pf" \
-        -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+    ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" ${vf:+-vf "$vf"} -frames:v "$fr" \
+        -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+        || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
     cp "$WORK/$n.src.yuv" build/enc-input.yuv
     echo "$w $h $bd $fmt $q $b $sb $dec $fr" > build/enc-input.cfg
     out=$(timeout 300 ./build/drishti-enc-check 2>&1)
@@ -773,17 +788,39 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_s128][_dD]
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
     fi
     cp build/enc-out.ivf "$WORK/$n.ivf"
-    local nint cells ninter ngm nskip
+    local nint cells ninter ngm nskip nnew nmov nsub
     nint=$(echo "$out" | sed -n 's/^INTER frames=\([0-9]*\) .*/\1/p')
     cells=$(echo "$out" | sed -n 's/^INTER .* cells=\([0-9]*\) .*/\1/p')
     ninter=$(echo "$out" | sed -n 's/^INTER .* inter=\([0-9]*\) .*/\1/p')
     ngm=$(echo "$out" | sed -n 's/^INTER .* globalmv=\([0-9]*\) .*/\1/p')
+    nnew=$(echo "$out" | sed -n 's/^INTER .* newmv=\([0-9]*\) .*/\1/p')
+    nmov=$(echo "$out" | sed -n 's/^INTER .* moving=\([0-9]*\) .*/\1/p')
+    nsub=$(echo "$out" | sed -n 's/^INTER .* subpel=\([0-9]*\) .*/\1/p')
     nskip=$(echo "$out" | sed -n 's/^INTER .* skip=\([0-9]*\).*/\1/p')
-    if [ "${nint:-}" != "$((fr - 1))" ] || [ -z "$cells" ] || [ "$cells" -le 0 ] || [ "${ninter:-}" != "$cells" ] \
-      || [ "${ngm:-}" != "$cells" ]; then
-        echo "  $n: SETUP FAILED (the decoder reads ${nint:-?} INTER_FRAMEs of $((fr - 1)), ${ninter:-?} inter and" \
-          "${ngm:-?} GLOBALMV cells of ${cells:-?}: not the sequence the case names, it would prove nothing)"
+    if [ "${nint:-}" != "$((fr - 1))" ] || [ -z "$cells" ] || [ "$cells" -le 0 ] || [ "${ninter:-}" != "$cells" ]; then
+        echo "  $n: SETUP FAILED (the decoder reads ${nint:-?} INTER_FRAMEs of $((fr - 1)), ${ninter:-?} inter" \
+          "cells of ${cells:-?}: not the sequence the case names, it would prove nothing)"
         fail=$((fail+1)); return
+    fi
+    if [ $((dec & 32)) -eq 0 ]; then
+        local want got
+        want=$(awk -v c="$n" '$1 == c { print $2 }' tests/repro/enc-inter-d0.md5)
+        got=$(md5sum < "$WORK/$n.ivf" | cut -c1-32)
+        if [ "${ngm:-}" != "$cells" ] || [ -z "$want" ]; then
+            echo "  $n: SETUP FAILED (without the motion search: ${ngm:-?} GLOBALMV cells of $cells, md5 anchor" \
+              "'${want:-none}' — it would prove nothing)"
+            fail=$((fail+1)); return
+        fi
+        if [ "$got" != "$want" ]; then
+            echo "  $n: REGRESSED (without the motion search, the stream is not bite 2's byte for byte)"
+            fail=$((fail+1)); return
+        fi
+    else
+        if [ "${nnew:-0}" -le 0 ] || [ "${nmov:-0}" -le 0 ]; then
+            echo "  $n: SETUP FAILED (the motion search left ${nnew:-?} NEWMV and ${nmov:-?} moving cells: it would" \
+              "prove nothing)"
+            fail=$((fail+1)); return
+        fi
     fi
     rm -f build/conformance-input.ivf
     cp "$WORK/$n.ivf" build/conformance-input.ivf
@@ -797,7 +834,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_s128][_dD]
         fail=$((fail+1)); return
     fi
     echo "  $n ($(echo "$out" | grep -o 'bytes=[0-9]*'); ${sb}x${sb} superblocks; $((fr - 1)) inter frames, $cells" \
-      "cells all GLOBALMV, $nskip skip; key frame decide $dec; reconstruction = drishti's decode)"
+      "cells: $ngm GLOBALMV, $nnew NEWMV, $nmov moving, $nsub sub-sample, $nskip skip; decide $dec;" \
+      "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
     if [ "$q" = "0" ]; then
@@ -811,7 +849,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_s128][_dD]
 }
 # ---- MODE DECISION PAYS (0.8.7's acceptance) — the keyframe encoder deciding against deciding less ----
 # rdKIND_WxH:MAX:DA:BA:DB:BB — an ffmpeg picture (KIND 420: mandelbrot 4:2:0; 420t: testsrc2 4:2:0; 444b10:
-# mandelbrot 4:4:4 10-bit) encoded at qindex 40, 80, 120, 160 and 200 twice: deciding DA in blocks of BA, and deciding
+# mandelbrot 4:4:4 10-bit), or a clip (420p / 420mp, below), encoded at qindex 40, 80, 120, 160 and 200 twice: deciding DA in blocks of BA, and deciding
 # DB in blocks of BB (AV1ENC_DECIDE_* bits; with 16, the partition, the block size is the smallest the search may
 # reach). Every stream is judged as the cases above (aomdec == drishti's decode, dav1d agreeing), so the quality
 # measured is what a decoder drishti had no hand in outputs. Then the BD-RATE of the second against the first — the
@@ -819,13 +857,17 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_s128][_dD]
 # interpolated piecewise linearly — must be at most MAX percent. The first four hold every decision but the partition
 # (15) against none (0: DC_PRED at the largest transform): the roadmap's bar, "measurably better than fixed-DC", is
 # -3; each MAX is set some way inside the measured value (-14.9, -56.9, -21.6, -42.7 at 0.8.7) so that a decision that
-# silently stops paying fails here. The last two hold the partition search (31, down to 8x8) against the best fixed
-# block size with every other decision (15 in 8x8 blocks: measured -9.9 and -3.3).
+# silently stops paying fails here. The next two hold the partition search (31, down to 8x8) against the best fixed
+# block size with every other decision (15 in 8x8 blocks: measured -9.9 and -3.3). The last two (0.8.8 bite 3) hold the
+# MOTION SEARCH (32) against zero motion (0, every inter block GLOBALMV) over six-picture clips scrolled by PAN_VF
+# (KIND 420p: testsrc2 4:2:0; 420mp: mandelbrot 4:2:0), the identical key frame included in the rate: measured -42.2
+# and -51.8.
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
-rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3"
+rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
+rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9"
 RD_QS="40 80 120 160 200"
 rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
-    local spec="$1" kind geo pf bd fmt src w h q out pts="" dd bb pass_n
+    local spec="$1" kind geo pf bd fmt src w h q out pts="" dd bb pass_n fr=1 vf=""
     local base mx da ba db bbb
     IFS=: read -r base mx da ba db bbb <<< "$spec"
     IFS=_ read -r kind geo <<< "$base"
@@ -835,24 +877,27 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
         rd420)    pf=yuv420p;     bd=8;  fmt=1; src=mandelbrot ;;
         rd420t)   pf=yuv420p;     bd=8;  fmt=1; src=testsrc2 ;;
         rd444b10) pf=yuv444p10le; bd=10; fmt=3; src=mandelbrot ;;
+        rd420p)   pf=yuv420p;     bd=8;  fmt=1; src=testsrc2; fr=6; vf="$PAN_VF" ;;
+        rd420mp)  pf=yuv420p;     bd=8;  fmt=1; src=mandelbrot; fr=6; vf="$PAN_VF" ;;
         *) echo "  $n: SETUP FAILED (unknown case kind)"; fail=$((fail+1)); return ;;
     esac
     rm -f "${WORK:?}/$n.src.yuv"
-    ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" -frames:v 1 -pix_fmt "$pf" \
-        -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+    ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" ${vf:+-vf "$vf"} -frames:v "$fr" \
+        -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+        || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
     local which=0
     for dd in "$da:$ba" "$db:$bbb"; do
         local d="${dd%%:*}" b="${dd##*:}"
         for q in $RD_QS; do
             rm -f build/enc-input.yuv build/enc-input.cfg build/enc-out.ivf "${WORK:?}/${n}_q${q}_$which.ivf"
             cp "$WORK/$n.src.yuv" build/enc-input.yuv
-            echo "$w $h $bd $fmt $q $b 64 $d" > build/enc-input.cfg
-            out=$(timeout 300 ./build/drishti-enc-check 2>&1)
+            echo "$w $h $bd $fmt $q $b 64 $d $fr" > build/enc-input.cfg
+            out=$(timeout 600 ./build/drishti-enc-check 2>&1)
             if ! echo "$out" | grep -q '^SUMMARY ok'; then
                 echo "  ${n}_q${q}_$which: REGRESSED (the encoder's own check)"; fail=$((fail+1)); return
             fi
             cp build/enc-out.ivf "$WORK/${n}_q${q}_$which.ivf"
-            vs_judge "${n}_q${q}_$which" 1
+            vs_judge "${n}_q${q}_$which" "$fr"
             pts="$pts $which $(echo "$out" | sed -n 's/^ENC bytes=\([0-9]*\) .*/\1/p') $(echo "$out" \
               | sed -n 's/^RD sse=\([0-9]*\) samples=\([0-9]*\) peak=\([0-9]*\).*/\1 \2 \3/p')"
         done
