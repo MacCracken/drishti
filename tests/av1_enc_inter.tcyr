@@ -312,6 +312,8 @@ var Ie_Ref_Hit = 0;
 var Ie_Comp = 0;      # the cells of a compound block (0.8.9 bite 3)
 var Ie_Comp_L2 = 0;   # those whose RefFrame[ 1 ] is LAST2_FRAME
 var Ie_Ref_Sel = 0;   # frame k's reference_select
+var Ie_Lf0 = 0;       # frame k's loop_filter_level[ 0 ] and [ 1 ] (0.8.9 bite 5)
+var Ie_Lf1 = 0;
 var Ie_Want_Filt = 0; # and the cells of an inter block whose interpolation filter is Ie_Want_Filt (0.8.9 bite 4)
 var Ie_Filt_Hit = 0;
 fn ie_read(n, k): i64 {
@@ -350,6 +352,8 @@ fn ie_read(n, k): i64 {
                     Ie_Comp_L2 = 0;
                     Ie_Filt_Hit = 0;
                     Ie_Ref_Sel = av1_fh_reference_select(fh);
+                    Ie_Lf0 = av1_fh_loop_filter_level(fh, 0);
+                    Ie_Lf1 = av1_fh_loop_filter_level(fh, 1);
                     var r = 0;
                     while (r < av1_fh_mi_rows(fh)) {
                         var c = 0;
@@ -1453,13 +1457,139 @@ fn test_ie_filter_sequences() {
     Ie_Decide = 0;
 }
 
+# ================================================================
+# 0.8.9 bite 5: THE DEBLOCKING LEVELS (AV1ENC_DECIDE_LOOP_FILTER). Known by construction: a lossless frame codes no loop
+# filter (5.9.11), so its stream is the same with the bit; a picture reconstructed exactly keeps level 0, since no
+# filtering lowers a zero error and the search raises a level only for a strictly lower one; and a key frame's search
+# starts at level 0 and moves only to a strictly better level, so its deblocked SSE is at most its unfiltered one —
+# below it, at a level above 0, on a blocky picture at a high quantizer.
+# ================================================================
+# the squared error of frame a against b over every visible sample
+fn ie_sse(a, b): i64 {
+    var n = 0;
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        n = n + av1_rd_sse(a, b, p, 0, 0, dr_frame_plane_width(a, p), dr_frame_plane_height(a, p));
+        p = p + 1;
+    }
+    return n;
+}
+# a w x h 4:2:0 8-bit ramp without a wrap: 32 + ( 3x + 2y ) / 2 in every plane (in its own sample coordinates)
+fn ie_ramp(w, h): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 8, &e);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                dr_frame_set(f, p, x, y, 32 + (((3 * x) + (2 * y)) / 2));
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+fn test_ie_lf_known() {
+    var lf = AV1ENC_DECIDE_LOOP_FILTER;
+    var mr = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    # (1) lossless: no loop filter is coded, the streams are the ones without the bit, byte for byte
+    if (ie_seq(48, 40, 3, 1, 1, 8, 0, 3) != 0) { assert(0, "pictures"); return 0; }
+    assert_eq(ie_streams_eq(3, 0, AV1ENC_BLOCK_8X8, mr, mr | lf), 1, "lossless: the same streams with the bit");
+    assert_eq(ie_read(3, 2), 0, "read");
+    assert_eq(Ie_Lf0 + Ie_Lf1, 0, "and no level coded");
+    # (2) flat grey at q160: DC_PRED reconstructs it exactly, so the key frame and the inter frames keep level 0
+    store64(Ie_Srcs, ie_pic(64, 48, 3, 1, 1, 8, 3, 100, 100, 1));   # kind 3 with its square off the picture
+    store64(Ie_Srcs + 8, ie_pic(64, 48, 3, 1, 1, 8, 3, 100, 100, 2));
+    Ie_Decide = mr | lf;
+    assert_eq(ie_run(Ie_Srcs, 2, 160, AV1ENC_BLOCK_16X16), 0, "flat grey at q160: decodes");
+    Ie_Decide = 0;
+    assert_eq(ie_sse(load64(Ie_Recs), load64(Ie_Srcs)), 0, "reconstructed exactly");
+    assert_eq(ie_read(2, 0), 0, "the key frame read");
+    assert_eq(Ie_Lf0 + Ie_Lf1, 0, "the key frame keeps level 0: nothing lowers a zero error");
+    assert_eq(ie_read(2, 1), 0, "the inter frame read");
+    assert_eq(Ie_Lf0 + Ie_Lf1, 0, "and so does the inter frame");
+    # (3) a blocky key frame: a ramp at q160 in 16x16 DC blocks, a staircase — filtered, below the unfiltered error.
+    # (Not a coarser one: the search climbs from level 0 by steps of 4 only while a level is strictly better, and the
+    # low levels leave a staircase step larger than their limits unfiltered — libaom's search the same.)
+    store64(Ie_Srcs, ie_ramp(96, 64));
+    Ie_Decide = lf;
+    assert_eq(ie_run(Ie_Srcs, 1, 160, AV1ENC_BLOCK_16X16), 0, "a ramp at q160 in 16x16 blocks: decodes");
+    Ie_Decide = 0;
+    var e_lf = ie_sse(load64(Ie_Recs), load64(Ie_Srcs));
+    assert_eq(ie_read(1, 0), 0, "read");
+    assert((Ie_Lf0 > 0) || (Ie_Lf1 > 0), "a luma level above 0");
+    assert_eq(ie_run(Ie_Srcs, 1, 160, AV1ENC_BLOCK_16X16), 0, "the same without the bit");
+    var e_no = ie_sse(load64(Ie_Recs), load64(Ie_Srcs));
+    assert(e_lf < e_no, "the deblocked key frame's error is below the unfiltered one's");
+    # and every decision but the levels: at 16x16 with the key frame's modes decided, still no worse
+    Ie_Decide = AV1ENC_DECIDE_ALL | lf;
+    assert_eq(ie_run(Ie_Srcs, 1, 200, AV1ENC_BLOCK_16X16), 0, "decided modes and the levels: decodes");
+    var d_lf = ie_sse(load64(Ie_Recs), load64(Ie_Srcs));
+    Ie_Decide = AV1ENC_DECIDE_ALL;
+    assert_eq(ie_run(Ie_Srcs, 1, 200, AV1ENC_BLOCK_16X16), 0, "decided modes alone: decodes");
+    Ie_Decide = 0;
+    assert(d_lf <= ie_sse(load64(Ie_Recs), load64(Ie_Srcs)), "the search never raises a key frame's error");
+}
+# 1 when Ie_Srcs[0..n) at q in blocks of bs make the same streams with decide a and with decide b, else 0
+fn ie_streams_eq(n, q, bs, a, b): i64 {
+    var lens = dr_alloc(IE_MAX * 8);
+    var tus = dr_alloc(IE_MAX * 8);
+    Ie_Decide = a;
+    if (ie_run(Ie_Srcs, n, q, bs) != 0) { Ie_Decide = 0; return 0; }
+    var k = 0;
+    while (k < n) {
+        store64(lens + (k * 8), load64(Ie_Lens + (k * 8)));
+        store64(tus + (k * 8), load64(Ie_Tus + (k * 8)));
+        k = k + 1;
+    }
+    Ie_Decide = b;
+    var r = ie_run(Ie_Srcs, n, q, bs);
+    Ie_Decide = 0;
+    if (r != 0) { return 0; }
+    k = 0;
+    while (k < n) {
+        var l = load64(Ie_Lens + (k * 8));
+        if (l != load64(lens + (k * 8))) { return 0; }
+        var i = 0;
+        while (i < l) {
+            if (load8(load64(Ie_Tus + (k * 8)) + i) != load8(load64(tus + (k * 8)) + i)) { return 0; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return 1;
+}
+# sequences with the levels searched decode to their reconstructions in every format, the levels coded where they pay
+fn test_ie_lf_sequences() {
+    Ie_Decide = AV1ENC_DECIDE_LOOP_FILTER | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 4, 160, 9), 0, "levels: 4:2:0 64x64 moving gradient, q160");
+    assert_eq(ie_case(37, 23, 3, 1, 1, 8, 2, 4, 200, 3), 0, "levels: 4:2:0 37x23, a moving square, q200");
+    assert_eq(ie_case(48, 40, 3, 1, 0, 10, 1, 3, 120, 6), 0, "levels: 4:2:2 10-bit noise, q120");
+    assert_eq(ie_case(40, 24, 3, 0, 0, 12, 0, 3, 180, 3), 0, "levels: 4:4:4 12-bit 40x24, q180");
+    assert_eq(ie_case(33, 17, 1, 1, 1, 8, 0, 4, 200, 6), 0, "levels: monochrome 33x17, q200");
+    Ie_Sb = 1;
+    assert_eq(ie_case(136, 72, 3, 1, 1, 8, 0, 3, 200, 15), 0, "levels: 128x128 blocks, 136x72, q200");
+    Ie_Sb = 0;
+    Ie_Decide = AV1ENC_DECIDE_LOOP_FILTER | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA
+    | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_FILTER;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 4, 200, 6), 0, "levels with every other decision: q200");
+    assert_eq(ie_read(4, 3), 0, "the last frame read");
+    assert((Ie_Lf0 > 0) || (Ie_Lf1 > 0), "a moving gradient at q200: the last inter frame filtered");
+    Ie_Decide = 0;
+}
+
 fn test_ie_refusals() {
     var e = 0;
     assert_eq(av1_encoder_new(40, 0, 0, 0, &e), 0, "BLOCK_4X4 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
     assert_eq(av1_encoder_new(40, 15, 0, 0, &e), 0, "BLOCK_128X128 at 64x64 superblocks refused");
     assert_eq(av1_encoder_new(40, 6, 2, 0, &e), 0, "sb128 2 refused");
-    assert_eq(av1_encoder_new(40, 6, 0, 2048, &e), 0, "an unknown decide bit (2048) refused");
+    assert_eq(av1_encoder_new(40, 6, 0, 4096, &e), 0, "an unknown decide bit (4096) refused");
     assert_eq(av1_encoder_new(256, 6, 0, 0, &e), 0, "base_q_idx 256 refused");
     assert_eq(av1_encoder_new(0 - 1, 6, 0, 0, &e), 0, "base_q_idx -1 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
@@ -1627,6 +1757,9 @@ fn main() {
     test_group("the interpolation filter (0.8.9 bite 4): answers known by construction, sequences");
     test_ie_filter_known();
     test_ie_filter_sequences();
+    test_group("the deblocking levels (0.8.9 bite 5): answers known by construction, sequences");
+    test_ie_lf_known();
+    test_ie_lf_sequences();
     test_group("inter frame encoder: refusals and OOM");
     test_ie_refusals();
     test_ie_sticky();

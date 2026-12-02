@@ -4,6 +4,82 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 5: the deblocking levels — every frame's loop filter searched by SSE
+
+**drishti's frames are deblocked.** A new `decide` bit, `AV1ENC_DECIDE_LOOP_FILTER` (2048), searches every frame's
+`loop_filter_level[ 0..3 ]` (5.9.11), the key frame's too. Until now every frame coded level 0, so no frame was
+filtered. Without the bit every stream is bite 4's byte for byte. `decide` 4095 decides everything.
+
+**The search** (`av1_enc_lf_pick`, `src/av1_enc.cyr`) follows libaom's `av1_pick_filter_level`
+(`av1/encoder/picklpf.c`, full-image mode):
+- **the order:** luma with one level for both directions, then the vertical and horizontal levels apart, then U and V;
+- **the walk** (`av1_enc_lf_search`, `search_filter_level`'s): from the last frame's level (an intra frame's from 0),
+  a step of 4 (or a quarter of the level from 16 up) below and above, moving to the better and halving the step when
+  neither is, with a bias toward the lower level. Each level's SSE is kept, so none is tried twice;
+- **each try:** the plane filtered in place by the decoder's own loop filter, its SSE against the source, the plane put
+  back. The decoder's deblock driver now loops through `av1_deblock_pass` (one plane, one pass), which the search
+  calls, so the level chosen is the one the frame end applies.
+
+The levels are set after the tile is coded and before the header is written. A coded lossless frame codes no loop
+filter and is not searched. Chroma is searched only beside a luma level, since 7.14.1 filters nothing without one.
+Sharpness stays 0 and the deltas off.
+
+**What it buys.** BD-rate over qindex 40 to 200, the identical decisions with and without the bit:
+
+| Clip | Added to motion, references, compound and filter (`decide` 3680 vs 1632) | Added to nothing (2048 vs 0) |
+|---|---|---|
+| testsrc2 176x144, scrolled | −4.70% (−5.50% over the inter frames) | −1.95% |
+| mandelbrot 176x144, scrolled | −4.56% (−5.27%) | −4.33% |
+| scene cut 176x144 | −3.72% (−4.14%) | −2.58% |
+
+On the CIF mandelbrot clip with motion, references and intra blocks in 8x8 blocks (2272 vs 224): −10.0% (−11.8%). On a
+key frame alone, its modes decided (CIF mandelbrot, 2063 vs 15): −2.89%. The search costs little beside the other
+decisions: a dozen filter passes per plane.
+
+**Found:**
+- **A coarse staircase stays unfiltered.** The search climbs from level 0 only while level 4 is strictly better, and
+  the low levels treat a step larger than their limits as a real edge. So a ramp at qindex 240 in 32x32 blocks keeps
+  level 0, while the same ramp at qindex 160 in 16x16 blocks takes level 4 for 28% less error. libaom's search has
+  the same shape; its two-pass intra-rating bias is not ported.
+
+**The gate.** `programs/enc-check.cyr`'s INTER line gains `lf=` (the frames, the key frame among them, that code a
+luma level). `make conformance`:
+- **10 deblocking cases** (`d2048`, `d2144`, `d3680`, `d3808`, `d4095`): every format and depth, both superblock
+  sizes, a scene cut, a 17x9 clip and a lossless one, each held to aomdec and dav1d frame for frame. A lossy case must
+  read a filtered frame, and the lossless one none (and come back from aomdec as its source);
+- the md5 anchors apply only without the references, intra, partition, compound, filter and deblocking bits;
+- **three BD-rate cases**: testsrc2 and mandelbrot against no deblocking, each at −2.5% (measured −4.70% and −4.56%),
+  and the key frame alone at −1.5% (measured −2.89%).
+
+**Tests** (`tests/av1_enc_inter.tcyr`, 519 → 545 assertions):
+- **answers known by construction**:
+  - lossless pictures make the same streams with the bit, with no level coded;
+  - flat grey at qindex 160, reconstructed exactly, keeps level 0 in the key frame and the inter frame: nothing lowers
+    a zero error;
+  - a ramp's blocky key frame takes a luma level above 0 and ends below its unfiltered error;
+  - with the key frame's modes decided as well, the search never raises its error;
+- sequences in every format, and with every other decision.
+
+**Mutation testing**, with the canary: **18 mutants, 13 killed, 3 equivalent, 1 near-equivalent, 1 heuristic
+measured.**
+- **Killed:** 12 by the inter encoder suite, and 1 by aomdec (the decoder's deblock passes swapped, run against
+  `tests/av1_deblock.tcyr`, which the published corpus in `make conformance` also covers).
+- **Equivalent:**
+  - an intra frame not restarting the search at level 0: the encoder's only intra frame is its first, which starts
+    there anyway;
+  - the tile window set to the frame before the search: the encoder codes one tile, whose window is the frame;
+  - 7.14.1's gate inside a try: with the deltas off, a zero level filters nothing anyway.
+- **Near-equivalent:** the joint luma search setting only the horizontal level (identical streams on both clips: the
+  joint result only seeds the horizontal level the vertical search runs beside).
+- **Heuristic, measured:** the bias against raising a level, which is libaom's: without it, −2 bytes and +0.15% SSE on
+  the pan.
+
+**Gates after bite 5:** `make test` 50 suites, **36,120** assertions (+26); `make fuzz` **7,429**; bench, `vet`,
+`lint`, `fmt-check`, `version-check` and `distlib --check` green, all programs build, `dist/drishti.cyr` regenerated;
+`make conformance` **6029 matched / 0 known-gap / 0 regressed / 0 skipped** (+181: the 10 deblocking clips, every
+frame judged against aomdec and dav1d, and the three BD-rate cases, each of whose decoded frames is judged too; the
+whole published corpus through the decoder's reshaped deblock driver unchanged).
+
 ### Added — 0.8.9 bite 4: the interpolation filter — each inter block's chosen by RD
 
 **An inter block chooses its filter.** A new `decide` bit, `AV1ENC_DECIDE_FILTER` (1024), makes the inter frames'

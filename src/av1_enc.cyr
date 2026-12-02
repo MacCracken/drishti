@@ -64,6 +64,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_INTER_PARTITION = 256; # the inter frames' partition tree, by RD (0.8.9; 16 is the key frame's)
     AV1ENC_DECIDE_COMPOUND = 512; # compound prediction: two references averaged, each pair's modes by RD (0.8.9)
     AV1ENC_DECIDE_FILTER = 1024; # the interpolation filter: a SWITCHABLE frame, each block's by RD (0.8.9)
+    AV1ENC_DECIDE_LOOP_FILTER = 2048; # every frame's deblocking levels, searched by SSE (0.8.9)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_CAND_W        = 72;   # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
@@ -2710,7 +2711,8 @@ enum Av1EncoderOff {
     AV1E_SB128  = 48;     # 1: 128x128 superblocks
     AV1E_DECIDE = 56;     # AV1ENC_DECIDE_* bits: the key frame takes 1-16, the inter frames 32-256
     AV1E_ERR    = 64;     # DR_OK, or the failure that ended the encoder (sticky: av1_encoder_encode)
-    AV1E_SIZE   = 72;
+    AV1E_LF     = 72;     # 4 i64: the last frame's loop_filter_level[ 0..3 ], where the next search starts
+    AV1E_SIZE   = 104;
 }
 
 # An encoder coding at base_q_idx (0..255; 0 = lossless), at 64x64 superblocks (sb128 0) or 128x128 (sb128 1), in
@@ -2726,7 +2728,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 2048)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 4096)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -2743,6 +2745,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
     store64(e + AV1E_SB128, sb128);
     store64(e + AV1E_DECIDE, decide);
     store64(e + AV1E_ERR, DR_OK);
+    dr_fill(e + AV1E_LF, 0, 32);                     # no last frame: the first search starts at level 0
     return e;
 }
 fn av1_encoder_count(e): i64 { return load64(e + AV1E_COUNT); }
@@ -2828,6 +2831,10 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     store64(tile + AV1TILE_EKEY, ec);
     av1_enc_tile(tile, ec, load64(e + AV1E_BSIZE));
     store64(tile + AV1TILE_EKEY, 0);
+    if (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_LOOP_FILTER) {
+        var lfe = av1_enc_lf_pick(e, tile, fh, src);
+        if (lfe != DR_OK) { store64(out_err, lfe); return 0; }
+    }
     var tlen = 0;
     var tbytes = av1_sym_enc_finish(enc, &tlen);
     if (tbytes == 0) {
@@ -2866,6 +2873,127 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
 # ALTREF2_FRAME and ALTREF_FRAME (every picture is coded in display order, so nothing lies ahead of it: GOLDEN is the
 # farthest reference there is). The key frame filled every slot. Every AV1ENC_GOLDEN_INTERVAL-th picture refreshes slot
 # 3 too, so GOLDEN is never more than that far behind. OrderHints[ ] follow the slots (av1_fh_set_ref_slot).
+# ================================================================
+# THE DEBLOCKING LEVELS (0.8.9, AV1ENC_DECIDE_LOOP_FILTER) — every frame's loop_filter_level[ 0..3 ] (5.9.11),
+# searched by the SSE of the deblocked frame against the source, as libaom's av1_pick_filter_level searches them
+# (av1/encoder/picklpf.c, LPF_PICK_FROM_FULL_IMAGE): luma with both directions at one level, then the vertical and the
+# horizontal levels apart, then U and V — each search_filter_level's walk (av1_enc_lf_search). The filter is the
+# decoder's own (av1_deblock_pass, 7.14), run in place on the coded frame and the plane put back after each try, so the
+# level chosen is the level the frame end then applies. The search starts from the last frame's levels (an intra
+# frame's from 0), the rate of the six-bit levels is not weighed, and sharpness stays 0 and the deltas off. A coded
+# lossless frame (or one with intra block copy) codes no loop filter and is not searched.
+# ================================================================
+# The plane p of frame f as stored: its buffer (border included) and its size in bytes
+fn av1_enc_plane_buf(f, p): i64 {
+    var b = dr_frame_border(f);
+    return dr_frame_plane_ptr(f, p) - (((b * dr_frame_plane_stride(f, p)) + b) * 2);
+}
+fn av1_enc_plane_size(f, p): i64 {
+    return dr_frame_plane_stride(f, p) * (dr_frame_plane_alloc_h(f, p) + (2 * dr_frame_border(f))) * 2;
+}
+# One try (libaom's try_filter_frame): plane filtered at level lvl — for luma, direction dir 0 (loop_filter_level[ 0 ],
+# vertical edges), 1 ([ 1 ], horizontal) or 2 (both) — in place on the tile's frame, its SSE against src, the plane
+# put back from save. The level stays set in fh. Returns the SSE.
+fn av1_enc_lf_try(tile, fh, src, plane, dir, lvl, save): i64 {
+    if (plane == 0) {
+        if (dir != 1) { store64(fh + AV1FH_LF_LEVEL, lvl); }
+        if (dir != 0) { store64(fh + AV1FH_LF_LEVEL + 8, lvl); }
+    } else {
+        store64(fh + AV1FH_LF_LEVEL + ((plane + 1) * 8), lvl);
+    }
+    var frame = load64(tile + AV1TILE_FRAME);
+    # 7.14.1's gate: no luma level, no filtering in any plane
+    if ((av1_fh_loop_filter_level(fh, 0) != 0) || (av1_fh_loop_filter_level(fh, 1) != 0)) {
+        av1_deblock_pass(tile, fh, plane, 0);
+        av1_deblock_pass(tile, fh, plane, 1);
+    }
+    var sse = av1_rd_sse(src, frame, plane, 0, 0, dr_frame_plane_width(src, plane),
+      dr_frame_plane_height(src, plane));
+    dr_copy(av1_enc_plane_buf(frame, plane), save, av1_enc_plane_size(frame, plane));
+    return sse;
+}
+# libaom's search_filter_level for plane (dir as av1_enc_lf_try) from level start: tries at start, then a step of 4
+# (or a quarter of the level from 16 up) below and above, moving to the better and halving the step when neither is,
+# with a bias toward the lower level ( best SSE >> ( 15 - level / 8 ) ) * step, halved unless the frame is ONLY_4X4.
+# Each level's SSE is kept, so none is tried twice. Returns the level.
+fn av1_enc_lf_search(tile, fh, src, plane, dir, start, save): i64 {
+    var ss[512];   # 512 bytes: the SSE at each level 0..MAX_LOOP_FILTER (64 i64), -1 untried
+    var i = 0;
+    while (i <= AV1_MAX_LOOP_FILTER) { store64(&ss + (i * 8), 0 - 1); i = i + 1; }
+    var mid = av1_clip3(0, AV1_MAX_LOOP_FILTER, start);
+    var step = 4;
+    if (mid >= 16) { step = mid / 4; }
+    var best_err = av1_enc_lf_try(tile, fh, src, plane, dir, mid, save);
+    var best = mid;
+    store64(&ss + (mid * 8), best_err);
+    var way = 0;
+    while (step > 0) {
+        var hi = av1_min(mid + step, AV1_MAX_LOOP_FILTER);
+        var lo = av1_max(mid - step, 0);
+        var bias = (best_err >> (15 - (mid / 8))) * step;
+        if (av1_fh_tx_mode(fh) != AV1_ONLY_4X4) { bias = bias >> 1; }
+        if ((way <= 0) && (lo != mid)) {
+            if (load64(&ss + (lo * 8)) < 0) {
+                store64(&ss + (lo * 8), av1_enc_lf_try(tile, fh, src, plane, dir, lo, save));
+            }
+            if (load64(&ss + (lo * 8)) < (best_err + bias)) {
+                if (load64(&ss + (lo * 8)) < best_err) { best_err = load64(&ss + (lo * 8)); }
+                best = lo;
+            }
+        }
+        if ((way >= 0) && (hi != mid)) {
+            if (load64(&ss + (hi * 8)) < 0) {
+                store64(&ss + (hi * 8), av1_enc_lf_try(tile, fh, src, plane, dir, hi, save));
+            }
+            if (load64(&ss + (hi * 8)) < (best_err - bias)) {
+                best_err = load64(&ss + (hi * 8));
+                best = hi;
+            }
+        }
+        if (best == mid) {
+            step = step >> 1;
+            way = 0;
+        } else {
+            way = 1;
+            if (best < mid) { way = 0 - 1; }
+            mid = best;
+        }
+    }
+    return best;
+}
+# The frame's deblocking levels (THE DEBLOCKING LEVELS above) into fh, from the coded frame on tile against src; the
+# chosen levels kept in the encoder for the next frame's start. DR_OK or DR_ERR_OOM.
+fn av1_enc_lf_pick(e, tile, fh, src): i64 {
+    if ((av1_fh_coded_lossless(fh) != 0) || (av1_fh_allow_intrabc(fh) != 0)) { return DR_OK; }
+    if (av1_lf_scratch() == 0) { return DR_ERR_OOM; }
+    var frame = load64(tile + AV1TILE_FRAME);
+    av1_tile_set_window(tile, 0, 0, av1_fh_mi_cols(fh), av1_fh_mi_rows(fh));   # the whole frame, as the frame end
+    var last = e + AV1E_LF;
+    if (av1_fh_frame_is_intra(fh)) { dr_fill(last, 0, 32); }
+    var save = dr_alloc(av1_enc_plane_size(frame, 0));   # the largest plane
+    if (save == 0) { return DR_ERR_OOM; }
+    dr_copy(save, av1_enc_plane_buf(frame, 0), av1_enc_plane_size(frame, 0));
+    var both = av1_enc_lf_search(tile, fh, src, 0, 2, (load64(last) + load64(last + 8) + 1) >> 1, save);
+    store64(fh + AV1FH_LF_LEVEL, both);
+    store64(fh + AV1FH_LF_LEVEL + 8, both);
+    var l0 = av1_enc_lf_search(tile, fh, src, 0, 0, load64(last), save);
+    store64(fh + AV1FH_LF_LEVEL, l0);
+    var l1 = av1_enc_lf_search(tile, fh, src, 0, 1, load64(last + 8), save);
+    store64(fh + AV1FH_LF_LEVEL + 8, l1);
+    var p = 1;
+    while (p < 3) {
+        var lp = 0;
+        # chroma is filtered only beside a luma level (7.14.1), and its levels are coded only then (5.9.11)
+        if ((p < dr_frame_num_planes(frame)) && ((l0 != 0) || (l1 != 0))) {
+            dr_copy(save, av1_enc_plane_buf(frame, p), av1_enc_plane_size(frame, p));
+            lp = av1_enc_lf_search(tile, fh, src, p, 0, load64(last + ((p + 1) * 8)), save);
+        }
+        store64(fh + AV1FH_LF_LEVEL + ((p + 1) * 8), lp);
+        p = p + 1;
+    }
+    dr_copy(last, fh + AV1FH_LF_LEVEL, 32);
+    return DR_OK;
+}
 # With AV1ENC_DECIDE_COMPOUND (0.8.9): reference_select 1 (5.9.22) on an inter frame whose references hold at least
 # two frames — a compound block needs a pair of them — and SkipModeFrame[ ] recorded as the parser derives it (5.9.23,
 # av1_skip_mode_frames), skip_mode_present 0. A frame whose seven references are one frame keeps reference_select 0,
