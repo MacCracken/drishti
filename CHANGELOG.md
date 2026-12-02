@@ -4,6 +4,108 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 6: CDEF — every frame's strengths and each 64x64's index, searched by RD
+
+**drishti's frames are CDEF-filtered.** A new `decide` bit, `AV1ENC_DECIDE_CDEF` (4096), sets `enable_cdef` in the
+sequence and searches every frame's `cdef_params` (5.9.19) and each 64x64's `cdef_idx` (5.11.56), the key frame's
+too. Without it every stream is bite 5's byte for byte. `decide` 8191 decides everything.
+
+**The search** (`av1_enc_cdef_pick`, `src/av1_enc.cyr`) follows libaom's `av1_cdef_search`
+(`av1/encoder/pickcdef.c`, full search):
+- **the errors:** each coded 64x64 at every one of the 64 strengths (primary 0 to 15, secondary 0, 1, 2 or 4), luma
+  and chroma apart, through the decoder's own CDEF (`av1_cdef_block`) on the frame its deblocker leaves at the levels
+  already chosen;
+- **the options:** for `cdef_bits` 0 to 3, the 1 << `cdef_bits` (luma, chroma) pairs of libaom's
+  `joint_strength_search_dual` — a greedy pick, then four refinement rounds per option;
+- **the bits:** by libaom's RDCOST of the error and the literal bits, with damping 3 + (base_q_idx >> 6). Each 64x64
+  then takes its best option.
+
+**Coding an index the tile writes before the frame exists.** `cdef_idx` sits in the tile, at the first coded block of
+each 64x64, but its choice needs the finished, deblocked frame. libaom packs its whole bitstream after the frame's
+decisions; drishti writes symbols as it decides. So:
+- **the first pass:** the tile is coded with `cdef_bits` 0, so the literal costs nothing and every decision is the one
+  it would be without CDEF;
+- **the log:** meanwhile the symbol coder logs every symbol as the interval it coded, and `av1_write_cdef` marks where
+  each literal goes (`av1_sym_enc_log_start` / `av1_sym_enc_mark`, `src/av1_symbol.cyr`);
+- **the replay:** after the search the log is coded again through a fresh coder (`av1_sym_encode_q`, the range coder
+  step split out of `av1_sym_encode`) with the chosen literals at the marks. The adaptive CDFs never see a literal, so
+  the frame context the tile saves is unchanged;
+- **shared indices:** a block wider or taller than 64 codes one literal for up to four 64x64s, which share it, chosen
+  on their summed error;
+- **trials:** a trial against the estimator writes no CDEF syntax, so it cannot mark a 64x64 as coded.
+
+The inter frame encoder no longer refuses a CDEF frame.
+
+**What it buys.** BD-rate over qindex 40 to 200 in 16x16 blocks (176x144), the identical decisions with and without:
+
+| Clip | Added to motion, references, compound, filter and deblocking (`decide` 7776 vs 3680) | Added to nothing (4096 vs 0) |
+|---|---|---|
+| testsrc2, scrolled | −20.41% (−23.06% over the inter frames) | −15.31% |
+| mandelbrot, scrolled | −9.68% (−12.00%) | −11.06% |
+| scene cut | −14.44% (−16.10%) | −12.89% |
+
+On the CIF mandelbrot clip with motion, references, intra blocks and deblocking in 8x8 blocks (6368 vs 2272): −5.68%
+(−7.21%). On a key frame alone, its modes and levels decided (CIF mandelbrot, 6159 vs 2063): −1.73%. It about doubles
+the encode time: each coded 64x64 runs the decoder's CDEF 64 times.
+
+**The gate.** `programs/enc-check.cyr`'s INTER line gains `cdef=` (the frames with a CDEF strength above 0, the key
+frame among them). `make conformance`:
+- **10 CDEF cases** (`d4096`, `d6240`, `d7776`, `d7904`, `d8191`): every format and depth, both superblock sizes
+  (128x128 blocks among them, one index shared by four 64x64s), a scene cut, a 17x9 clip and a lossless one, each held
+  to aomdec and dav1d frame for frame. A lossy case must read a CDEF frame, and the lossless one none (it comes back
+  from aomdec as its source);
+- the md5 anchors apply only without the references, intra, partition, compound, filter, deblocking and CDEF bits;
+- **three BD-rate cases**: testsrc2 at −15% (measured −20.41%), mandelbrot at −8% (measured −9.68%), and the key frame
+  alone at −0.8% (measured −1.73%).
+
+**Tests:**
+- `tests/av1_symbol.tcyr`, 413 → 420 assertions: **the symbol log** — 3000 symbols over alphabets of 2 to 16 with their
+  CDFs adapting, bools and literals among them, a marker every 97 — coded again from the log alone gives the same
+  stream byte for byte, and with literals at the markers a decoder reads every symbol and every literal; an estimator
+  logs nothing;
+- `tests/av1_enc_inter.tcyr`, 545 → 590 assertions:
+  - **answers known by construction:** a lossless frame codes no CDEF; flat grey codes every block skip, so no
+    `cdef_idx`, and keeps `cdef_bits` 0 at strength 0; sharp bars at qindex 170 ring, so their key frame takes a
+    strength above 0 and ends below its unfiltered error; and with the modes and levels decided, CDEF never raises a
+    key frame's error, since strength (0, 0) filters nothing at the fewest bits;
+  - **the witnesses mutation testing asked for** (below): bars in U alone; a 128x128 block over a flat and a ringing
+    64x64; two options on a flat and a ringing half; bars of changing period, whose inter frames take CDEF; literals of
+    two and three bits;
+  - sequences in every format, 128x128 blocks over 64x64s among them, and with every other decision under the
+    partition search's self-check.
+
+**Mutation testing**, with the canary: **24 mutants, 17 killed by the suites, 1 by the conformance BD-rate gate, 3
+equivalent, 1 near-equivalent, 2 heuristics measured.** The first run left five mutants alive that should not have
+been, and each got a witness:
+- **literal bits replayed in reverse:** no test and no clip had ever reached `cdef_bits` of 2 or more, where the
+  order matters. A test-only floor under `cdef_bits` (`av1_enc_set_cdef_min_bits`; libaom keeps one of its own) now
+  runs sequences at 2 and 3 bits;
+- **inter frames given no CDEF context:** they coded no `cdef_idx` and were never filtered (+35% error on the pan),
+  and only a key frame was ever checked. Bars of a new period every picture now make the inter frames ring (shifted
+  bars are predicted exactly, every block skip);
+- **chroma weighed on V alone:** bars in the U plane alone now need a chroma strength;
+- **a 128-wide block weighed on its first 64x64 alone:** one 128x128 block over a flat and a ringing 64x64 now needs a
+  strength;
+- **the greedy search without its per-group minimum:** with the floor at one bit, a flat half and a ringing half now
+  need two different options.
+
+The rest:
+- **caught by the BD-rate gate:** damping fixed at 3 instead of libaom's 3 + (base_q_idx >> 6) (−12.30% and −6.89%);
+  the two inter bars were tightened to −15% and −8% to catch it;
+- **killed:** the 4 symbol-log mutants, by `tests/av1_symbol.tcyr`;
+- **equivalent:** the per-64x64 tie-break; header options past the chosen ones (zero either way); chroma options on a
+  monochrome frame (zero either way);
+- **near-equivalent:** the marker recording the block's width as its height. It changes only a 64x128 block (VERT at a
+  128x128 node) with an index other than 0, which none of the searched content chose;
+- **heuristics, measured:** the literal bits left out of the RD (+0.9% bytes, −0.8% error on the pan), and the search
+  run on the frame before deblocking (+0.2% bytes on the pan).
+
+**Gates after bite 6:** `make test` 50 suites, **36,172** assertions (+52); `make fuzz` **7,429**; bench, `vet`,
+`lint`, `fmt-check`, `version-check` and `distlib --check` green, all programs build, `dist/drishti.cyr` regenerated;
+`make conformance` **6208 matched / 0 known-gap / 0 regressed / 0 skipped** (+179: the 10 CDEF clips, every frame
+judged against aomdec and dav1d, and the three BD-rate cases, each of whose decoded frames is judged too), in 39
+minutes.
+
 ### Added — 0.8.9 bite 5: the deblocking levels — every frame's loop filter searched by SSE
 
 **drishti's frames are deblocked.** A new `decide` bit, `AV1ENC_DECIDE_LOOP_FILTER` (2048), searches every frame's

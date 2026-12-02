@@ -769,6 +769,9 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 #
 # With the deblocking bit (2048, 0.8.9 bite 5) every frame's loop filter levels are searched (the key frame's too). A
 # lossy deblocking case must read a filtered frame; a lossless one must read none (5.9.11 codes no loop filter there).
+#
+# With the CDEF bit (4096, 0.8.9 bite 6) every frame's CDEF strengths and each 64x64's index are searched (the key
+# frame's too). A lossy CDEF case must read a frame with a CDEF strength; a lossless one must read none.
 PAN_VF="scroll=horizontal=0.013:vertical=0.006"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
 intmono_99x61_q100_b3_f4 int420_99x61_q30_b3_f4 int420b12_64x64_q40_b12_f3 int420_17x9_q50_b3_f5 \
@@ -801,7 +804,11 @@ int420b12_64x64_q40_b6_f4_pan_s128_d1120 int422_200x136_q120_b6_f4_pan_s128_d163
 int420_176x144_q120_b6_f4_pan_d3680 int420_176x144_q120_b3_f4_pan_d4095 int444_160x120_q140_b6_f4_pan_d2144 \
 int422b10_72x40_q140_b3_f4_pan_d2144 intmono_99x61_q160_b3_f4_pan_d2144 int420b12_64x64_q100_b6_f3_pan_s128_d2144 \
 int420_352x288_q120_b15_f3_pan_s128_d2144 int420_176x144_q160_b6_f5_cut_d3808 int420ll_176x144_q0_b6_f3_pan_d2144 \
-int420_17x9_q200_b3_f3_d2048"
+int420_17x9_q200_b3_f3_d2048 \
+int420_176x144_q120_b6_f4_pan_d7776 int420_176x144_q120_b3_f3_pan_d8191 int444_160x120_q140_b6_f3_pan_d6240 \
+int422b10_72x40_q140_b3_f4_pan_d6240 intmono_99x61_q160_b3_f4_pan_d6240 int420b12_64x64_q100_b6_f3_pan_s128_d6240 \
+int420_352x288_q120_b15_f3_pan_s128_d6240 int420_176x144_q160_b6_f5_cut_d7904 int420ll_176x144_q0_b6_f3_pan_d6240 \
+int420_17x9_q200_b3_f3_d4096"
 # the vector probe's output on stdin: 1 when every inter frame k (the k-th after the key frame) points LAST_FRAME at slot
 # ( k - 1 ) mod 3, LAST2 at ( k - 2 ) mod 3, LAST3 at k mod 3 and the other four at slot 3 (GOLDEN), and refreshes slot
 # k mod 3 and, when 16 divides k, slot 3 — the encoder's reference structure (0.8.8 bite 4) — else 0
@@ -886,7 +893,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
     fi
     cp build/enc-out.ivf "$WORK/$n.ivf"
-    local nint cells ninter ngm nskip nnew nmov nsub nl nl2 nl3 ngd nbsz ncomp nfilt nlf
+    local nint cells ninter ngm nskip nnew nmov nsub nl nl2 nl3 ngd nbsz ncomp nfilt nlf ncdef
     nint=$(echo "$out" | sed -n 's/^INTER frames=\([0-9]*\) .*/\1/p')
     nl=$(echo "$out" | sed -n 's/^INTER .* last=\([0-9]*\) .*/\1/p')
     nl2=$(echo "$out" | sed -n 's/^INTER .* last2=\([0-9]*\) .*/\1/p')
@@ -903,6 +910,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
     ncomp=$(echo "$out" | sed -n 's/^INTER .* comp=\([0-9]*\).*/\1/p')
     nfilt=$(echo "$out" | sed -n 's/^INTER .* filt=\([0-9]*\).*/\1/p')
     nlf=$(echo "$out" | sed -n 's/^INTER .* lf=\([0-9]*\).*/\1/p')
+    ncdef=$(echo "$out" | sed -n 's/^INTER .* cdef=\([0-9]*\).*/\1/p')
     if [ "${nint:-}" != "$((fr - 1))" ] || [ -z "$cells" ] || [ "$cells" -le 0 ] \
       || { [ $((dec & 128)) -eq 0 ] && [ "${ninter:-}" != "$cells" ]; }; then
         echo "  $n: SETUP FAILED (the decoder reads ${nint:-?} INTER_FRAMEs of $((fr - 1)), ${ninter:-?} inter" \
@@ -938,7 +946,15 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
         echo "  $n: REGRESSED (lossless: ${nlf:-?} frame(s) code a loop filter level, which 5.9.11 does not code)"
         fail=$((fail+1)); return
     fi
-    if [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048))) -eq 0 ]; then
+    if [ $((dec & 4096)) -ne 0 ] && [ "$q" != "0" ] && [ "${ncdef:-0}" -le 0 ]; then
+        echo "  $n: SETUP FAILED (the CDEF search left every frame at strength 0: it would prove nothing)"
+        fail=$((fail+1)); return
+    fi
+    if [ $((dec & 4096)) -ne 0 ] && [ "$q" = "0" ] && [ "${ncdef:-1}" != "0" ]; then
+        echo "  $n: REGRESSED (lossless: ${ncdef:-?} frame(s) code a CDEF strength, which 5.9.19 does not code)"
+        fail=$((fail+1)); return
+    fi
+    if [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -987,7 +1003,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
     echo "  $n ($(echo "$out" | grep -o 'bytes=[0-9]*'); ${sb}x${sb} superblocks; $((fr - 1)) inter frames, $cells" \
       "cells: $ngm GLOBALMV, $nnew NEWMV, $nmov moving, $nsub sub-sample, $nskip skip; LAST/LAST2/LAST3/GOLDEN" \
       "$nl/$nl2/$nl3/$ngd, $((cells - ninter)) intra, ${nbsz:-?} block sizes, ${ncomp:-?} compound, ${nfilt:-?}" \
-      "smooth or sharp, ${nlf:-?} frame(s) deblocked; decide $dec;" \
+      "smooth or sharp, ${nlf:-?} frame(s) deblocked, ${ncdef:-?} with CDEF; decide $dec;" \
       "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
@@ -1026,14 +1042,18 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
 # INTERPOLATION FILTER choice (1632) against the regular filter (608): the scene cut, measured -1.06 (-1.60), and the
 # mandelbrot clip, measured -0.87 (-1.04). The last two (0.8.9 bite 5) hold the DEBLOCKING LEVELS (3680) against
 # none (1632) on the testsrc2 and mandelbrot clips: measured -4.70 (-5.50) and -4.56 (-5.27); and on a key frame alone
-# (the CIF mandelbrot picture, its modes decided: 2063 against 15), measured -2.89.
+# (the CIF mandelbrot picture, its modes decided: 2063 against 15), measured -2.89. The last two (0.8.9 bite 6) hold
+# CDEF (7776) against none (3680) on the testsrc2 and mandelbrot clips: measured -20.41 (-23.06) and -9.68 (-12.00),
+# their bars set close enough to catch libaom's damping rule undone (-12.30 and -6.89 with damping 3);
+# and on a key frame alone (the CIF picture, its modes and levels decided: 6159 against 2063), measured -1.73.
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
 rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9 \
 rd420p_176x144:-2.5:96:6:224:6 rd420c_176x144:-6:96:6:224:6 rd420p_176x144:-2.5:96:3:352:3 \
 rd420mp_176x144:-5:96:3:352:3 rd420p_176x144:-2.5:96:6:608:6 rd420mp_176x144:-2.5:96:6:608:6 \
 rd420c_176x144:-0.5:608:6:1632:6 rd420mp_176x144:-0.4:608:6:1632:6 \
-rd420p_176x144:-2.5:1632:6:3680:6 rd420mp_176x144:-2.5:1632:6:3680:6 rd420_352x288:-1.5:15:3:2063:3"
+rd420p_176x144:-2.5:1632:6:3680:6 rd420mp_176x144:-2.5:1632:6:3680:6 rd420_352x288:-1.5:15:3:2063:3 \
+rd420p_176x144:-15:3680:6:7776:6 rd420mp_176x144:-8:3680:6:7776:6 rd420_352x288:-0.8:2063:3:6159:3"
 RD_QS="40 80 120 160 200"
 rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
     local spec="$1" kind geo pf bd fmt src w h q out pts="" dd bb pass_n fr=1 vf=""

@@ -6885,7 +6885,10 @@ enum Av1SymEncOff {
     AV1SE_BOOL_CDF    = 64;   # {1<<14, 1<<15, 0} for encode_bool (3 slots)
     AV1SE_EST         = 88;   # 1: an ESTIMATOR (av1_sym_enc_est_new) — it costs each symbol and codes none
     AV1SE_COST        = 96;   # the estimator's running cost, in 1/512 bits (AV1_COST_SHIFT)
-    AV1SE_SIZE        = 104;
+    AV1SE_LOG         = 104;  # 0.8.9: the symbol log (av1_sym_enc_log_start), 0 when off: growable i64 entries
+    AV1SE_LOGN        = 112;  # entries in it
+    AV1SE_LOGCAP      = 120;  # its capacity
+    AV1SE_SIZE        = 128;
 }
 enum Av1SymCostConst {
     AV1_COST_SHIFT = 9;        # costs are in 1/512 bits (libaom's AV1_PROB_COST_SHIFT, av1/encoder/cost.h)
@@ -7137,6 +7140,9 @@ fn av1_sym_enc_init(cap_hint, disable_cdf_update): i64 {
     store64(enc + AV1SE_BOOL_CDF + 16, 0);
     store64(enc + AV1SE_EST, 0);
     store64(enc + AV1SE_COST, 0);
+    store64(enc + AV1SE_LOG, 0);
+    store64(enc + AV1SE_LOGN, 0);
+    store64(enc + AV1SE_LOGCAP, 0);
     return enc;
 }
 
@@ -7247,33 +7253,54 @@ fn av1_sym_enc_push(enc, val): i64 {
     return DR_OK;
 }
 
-# Core encode — the exact inverse of av1_sym_decode. Encodes symbol `sym`
-# (in [0, n-1]) against cdf; adapts the cdf when adapt != 0. The daala
-# normalization + byte-carry mirrors rav1e's WriterBase::store.
-fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
-    var e = load64(enc + AV1SE_ERR);
-    if (e != DR_OK) { return e; }
-    # A symbol outside [0, n) has no interval to code: refuse it, sticky. Before 0.8.5 a plan whose
-    # coefficient at the EOB was zero coded coeff_base_eob as -1, reading cdf[-1] (one word before the CDF)
-    # and writing a stream no decoder reads back the same way; 8.2.4's padding check is what exposed it.
-    if ((sym < 0) || (sym >= n) || (av1_sym_cdf_ok(cdf, n) == 0)) {   # and the symbol-range bound's cdf / N
-        store64(enc + AV1SE_ERR, DR_ERR_BOUNDS);
-        return DR_ERR_BOUNDS;
+# ================================================================
+# THE SYMBOL LOG (0.8.9). A coder can log every symbol it codes as the interval the range coder took for it — the two
+# CDF entries the symbol reads (cdf[ sym ] and, above 0, cdf[ sym - 1 ]), the alphabet size and the symbol — which
+# is all 8.2.6's inverse needs (av1_sym_encode_q): no CDF state, so the log can be coded again through a fresh coder,
+# byte for byte the same stream. A writer can also drop a MARKER (av1_sym_enc_mark) where it wants to put symbols
+# decided later: the encoder's CDEF search (src/av1_enc.cyr) marks each cdef_idx literal, codes the tile with
+# cdef_bits 0, and replays the log with the chosen literals where the markers are. An entry is one i64: kind 0 (a
+# symbol) cdf[ sym ] | cdf[ sym - 1 ] << 16 | n << 32 | sym << 40; kind 1 (a marker) the writer's tag | 1 << 60.
+# An estimator logs nothing.
+# ================================================================
+fn av1_sym_enc_is_est(enc): i64 { return load64(enc + AV1SE_EST); }
+# Start logging (cap_hint entries to begin with; the log grows). DR_OK or DR_ERR_OOM.
+fn av1_sym_enc_log_start(enc, cap_hint): i64 {
+    var cap = cap_hint;
+    if (cap < 64) { cap = 64; }
+    var b = dr_alloc(cap * 8);
+    if (b == 0) { return av1_sym_enc_fail(enc, DR_ERR_OOM); }
+    store64(enc + AV1SE_LOG, b);
+    store64(enc + AV1SE_LOGN, 0);
+    store64(enc + AV1SE_LOGCAP, cap);
+    return DR_OK;
+}
+fn av1_sym_enc_log_put(enc, v): i64 {
+    var n = load64(enc + AV1SE_LOGN);
+    var cap = load64(enc + AV1SE_LOGCAP);
+    if (n >= cap) {
+        var nb = dr_alloc(cap * 2 * 8);
+        if (nb == 0) { return av1_sym_enc_fail(enc, DR_ERR_OOM); }
+        memcpy(nb, load64(enc + AV1SE_LOG), n * 8);
+        store64(enc + AV1SE_LOG, nb);
+        store64(enc + AV1SE_LOGCAP, cap * 2);
     }
+    store64(load64(enc + AV1SE_LOG) + (n * 8), v);
+    store64(enc + AV1SE_LOGN, n + 1);
+    return DR_OK;
+}
+# A marker with the writer's tag (below 2^60) where the log is on; nothing otherwise
+fn av1_sym_enc_mark(enc, tag): i64 {
+    if ((load64(enc + AV1SE_LOG) == 0) || (load64(enc + AV1SE_EST) != 0)) { return DR_OK; }
+    return av1_sym_enc_log_put(enc, tag | (1 << 60));
+}
+fn av1_sym_enc_log_n(enc): i64 { return load64(enc + AV1SE_LOGN); }
+fn av1_sym_enc_log_get(enc, i): i64 { return load64(load64(enc + AV1SE_LOG) + (i * 8)); }
+
+# The range coder step (8.2.6 inverted) for a symbol sym of an n-symbol alphabet whose CDF entries are cvs = cdf[ sym ]
+# and cvp = cdf[ sym - 1 ] (unread for sym 0): low and range updated, words pushed. The caller has validated them.
+fn av1_sym_encode_q(enc, cvs, cvp, n, sym): i64 {
     var r = load64(enc + AV1SE_RNG);
-    # the two entries this symbol reads must lie in [0, 1 << 15] (the symbol-range bound)
-    var cvs = load64(cdf + (sym * 8));
-    var cvp = 0;
-    if (sym > 0) { cvp = load64(cdf + ((sym - 1) * 8)); }
-    if ((cvs < 0) || (cvs > AV1_CDF_PROB_TOP) || (cvp < 0) || (cvp > AV1_CDF_PROB_TOP)) {
-        store64(enc + AV1SE_ERR, DR_ERR_BOUNDS);
-        return DR_ERR_BOUNDS;
-    }
-    if (load64(enc + AV1SE_EST) != 0) {
-        # an estimator: the symbol's cost, and nothing coded or adapted
-        store64(enc + AV1SE_COST, load64(enc + AV1SE_COST) + av1_sym_cost(cdf, n, sym));
-        return DR_OK;
-    }
     # v = U(r, sym)
     var fv = AV1_CDF_PROB_TOP - cvs;
     var v = ((r >> 8) * (fv >> AV1_EC_PROB_SHIFT)) >> (7 - AV1_EC_PROB_SHIFT);
@@ -7281,7 +7308,7 @@ fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
     # u = U(r, sym-1) (= r for sym == 0)
     var u = r;
     if (sym > 0) {
-        var fu = AV1_CDF_PROB_TOP - load64(cdf + ((sym - 1) * 8));
+        var fu = AV1_CDF_PROB_TOP - cvp;
         u = ((r >> 8) * (fu >> AV1_EC_PROB_SHIFT)) >> (7 - AV1_EC_PROB_SHIFT);
         u = u + (AV1_EC_MIN_PROB * (n - sym));
     }
@@ -7306,6 +7333,39 @@ fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
     store64(enc + AV1SE_CNT, s);
     store64(enc + AV1SE_LOW, low << d);
     store64(enc + AV1SE_RNG, new_rng << d);
+    return load64(enc + AV1SE_ERR);
+}
+
+# Core encode — the exact inverse of av1_sym_decode. Encodes symbol `sym`
+# (in [0, n-1]) against cdf; adapts the cdf when adapt != 0. The daala
+# normalization + byte-carry mirrors rav1e's WriterBase::store.
+fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
+    var e = load64(enc + AV1SE_ERR);
+    if (e != DR_OK) { return e; }
+    # A symbol outside [0, n) has no interval to code: refuse it, sticky. Before 0.8.5 a plan whose
+    # coefficient at the EOB was zero coded coeff_base_eob as -1, reading cdf[-1] (one word before the CDF)
+    # and writing a stream no decoder reads back the same way; 8.2.4's padding check is what exposed it.
+    if ((sym < 0) || (sym >= n) || (av1_sym_cdf_ok(cdf, n) == 0)) {   # and the symbol-range bound's cdf / N
+        store64(enc + AV1SE_ERR, DR_ERR_BOUNDS);
+        return DR_ERR_BOUNDS;
+    }
+    # the two entries this symbol reads must lie in [0, 1 << 15] (the symbol-range bound)
+    var cvs = load64(cdf + (sym * 8));
+    var cvp = 0;
+    if (sym > 0) { cvp = load64(cdf + ((sym - 1) * 8)); }
+    if ((cvs < 0) || (cvs > AV1_CDF_PROB_TOP) || (cvp < 0) || (cvp > AV1_CDF_PROB_TOP)) {
+        store64(enc + AV1SE_ERR, DR_ERR_BOUNDS);
+        return DR_ERR_BOUNDS;
+    }
+    if (load64(enc + AV1SE_EST) != 0) {
+        # an estimator: the symbol's cost, and nothing coded or adapted
+        store64(enc + AV1SE_COST, load64(enc + AV1SE_COST) + av1_sym_cost(cdf, n, sym));
+        return DR_OK;
+    }
+    if (load64(enc + AV1SE_LOG) != 0) {
+        av1_sym_enc_log_put(enc, cvs | (cvp << 16) | (n << 32) | (sym << 40));
+    }
+    av1_sym_encode_q(enc, cvs, cvp, n, sym);
     if (adapt) {
         av1_cdf_update(cdf, sym, n);
     }
@@ -15642,6 +15702,9 @@ fn av1_write_cdef(enc, grid, plan, stride, rows, mi_row, mi_col, mi_size, skip,
     if ((r1 >= rows) || (c1 >= stride)) { return 0; }   # mirror of read_cdef
     if (load64(grid + (((r1 * stride) + c1) * 8)) != (0 - 1)) { return 0; }
     var idx = load64(plan + (((r1 * stride) + c1) * 8));
+    # where the literal goes, for an encoder that decides it after the tile (0.8.9: av1_sym_enc_mark, a no-op unless
+    # the coder logs): the anchor and the block extent the decoder fills with it
+    av1_sym_enc_mark(enc, r1 | (c1 << 16) | (av1_num_4x4_w(mi_size) << 32) | (av1_num_4x4_h(mi_size) << 38));
     av1_sym_encode_literal(enc, idx, cdef_bits);
     return av1_cdef_fill(grid, stride, rows, r1, c1, av1_num_4x4_w(mi_size), av1_num_4x4_h(mi_size), idx);
 }
@@ -33253,6 +33316,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_COMPOUND = 512; # compound prediction: two references averaged, each pair's modes by RD (0.8.9)
     AV1ENC_DECIDE_FILTER = 1024; # the interpolation filter: a SWITCHABLE frame, each block's by RD (0.8.9)
     AV1ENC_DECIDE_LOOP_FILTER = 2048; # every frame's deblocking levels, searched by SSE (0.8.9)
+    AV1ENC_DECIDE_CDEF = 4096;   # CDEF: every frame's strengths and each 64x64's index, searched by RD (0.8.9)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_CAND_W        = 72;   # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
@@ -33850,7 +33914,7 @@ fn av1_enc_write_mode_info(tile, enc, blk, nb): i64 {
       load64(blk + AV1BLK_AVAIL_U), load64(nb + 0), load64(blk + AV1BLK_AVAIL_L), load64(nb + 8),
       load64(nb + 16), load64(nb + 24),
       load64(tile + AV1TILE_LOSSLESS_MASK), load64(tile + AV1TILE_SUBX), load64(tile + AV1TILE_SUBY),
-      load64(tile + AV1TILE_ENABLE_FI), load64(tile + AV1TILE_CDEF_CTX),
+      load64(tile + AV1TILE_ENABLE_FI), av1_enc_cdef_ctx(enc, load64(tile + AV1TILE_CDEF_CTX)),
       load64(blk + AV1BLK_MI_ROW), load64(blk + AV1BLK_MI_COL), tile);
 }
 # read_block_tx_size's mirror for the block (tx depth from AV1BLK_TX_SIZE); on an inter frame's tile (0.8.9) its tx
@@ -34486,7 +34550,8 @@ fn av1_enc_write_inter_mi(tile, enc, fb, st, has_chroma): i64 {
       load64(tile + AV1TILE_CCII), load64(tile + AV1TILE_CCMV), load64(tile + AV1TILE_NCC), fb,
       load64(tile + AV1TILE_MVCTX), load64(tile + AV1TILE_NB), load64(tile + AV1TILE_WS), load64(tile + AV1TILE_FH),
       load64(tile + AV1TILE_REFS), load64(tile + AV1TILE_SEQ),
-      load64(st + 0), load64(st + 8), load64(st + 16), load64(st + 24), load64(st + 32), 0, has_chroma,
+      load64(st + 0), load64(st + 8), load64(st + 16), load64(st + 24), load64(st + 32),
+      av1_enc_cdef_ctx(enc, load64(tile + AV1TILE_ICDEF)), has_chroma,
       load64(tile + AV1TILE_ENABLE_FI), load64(tile + AV1TILE_LOSSLESS_MASK), av1_tile_segctx(tile),
       av1_tile_dctx(tile), av1_tile_palctx(tile));
 }
@@ -35279,7 +35344,6 @@ fn av1_enc_block_sse(tile, ec, r, c, bsize, num_planes): i64 {
 # search, *out_j then the block's RD cost (the cost of its symbols, the SSE of its reconstruction) as av1_enc_block's.
 # The decision goes to out_leaf when it is not 0.
 fn av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
-    if (load64(tile + AV1TILE_ICDEF) != 0) { return DR_ERR_UNSUPPORTED; }   # a CDEF frame needs a cdef plan: not here
     var frame = load64(tile + AV1TILE_FRAME);
     var fh = load64(tile + AV1TILE_FH);
     var subx = load64(tile + AV1TILE_SUBX);
@@ -35916,7 +35980,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 4096)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 8192)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -35959,6 +36023,7 @@ fn av1_enc_seq_for(src, sb128, decide, out_err): i64 {
     if (s == 0) { return 0; }
     av1_seq_set_sb128(s, sb128);
     if (decide & (AV1ENC_DECIDE_YMODE | AV1ENC_DECIDE_INTRA)) { store64(s + AV1_SEQ_ENABLE_FILTER_INTRA, 1); }
+    if (decide & AV1ENC_DECIDE_CDEF) { store64(s + AV1_SEQ_ENABLE_CDEF, 1); }
     return s;
 }
 # src's format is the sequence's: its size, depth, planes and subsampling
@@ -35998,6 +36063,22 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     store64(tile + AV1TILE_ENC, enc);
     store64(tile + AV1TILE_CC, cc);
     store64(tile + AV1TILE_NCC, ncc);
+    # CDEF (0.8.9): the plan the writers take cdef_idx from (0 while the tile is coded with cdef_bits 0) — before the
+    # inter lane copies the context — and, searching CDEF, the coder's symbol log the search codes again
+    var cdef_on = 0;
+    var cctx = load64(tile + AV1TILE_CDEF_CTX);
+    if (cctx != 0) {
+        var cplan_n = load64(tile + AV1TILE_FMI_ROWS) * load64(tile + AV1TILE_FMI_COLS) * 8;
+        var cplan = dr_alloc(cplan_n);
+        if (cplan == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+        dr_fill(cplan, 0, cplan_n);
+        store64(cctx + AV1CDC_PLAN, cplan);
+        if (((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_CDEF) != 0) && (av1_fh_coded_lossless(fh) == 0)
+          && (av1_fh_allow_intrabc(fh) == 0)) {
+            cdef_on = 1;
+            if (av1_sym_enc_log_start(enc, 4096) != DR_OK) { store64(out_err, DR_ERR_OOM); return 0; }
+        }
+    }
     if (intra == 0) {
         # libaom's multiplier for an ordinary inter frame (av1_enc_new set the key frame's)
         store64(ec + AV1EC_RDMULT, av1_rd_mult_inter(av1_seq_bitdepth(s), av1_fh_base_q_idx(fh)));
@@ -36024,9 +36105,14 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
         if (lfe != DR_OK) { store64(out_err, lfe); return 0; }
     }
     var tlen = 0;
-    var tbytes = av1_sym_enc_finish(enc, &tlen);
-    if (tbytes == 0) {
+    var tbytes = 0;
+    if (cdef_on) {
+        tbytes = av1_enc_cdef_pick(ec, tile, fh, src, enc, &tlen, &err);   # the tile coded again with its cdef_idx
+    } else {
+        tbytes = av1_sym_enc_finish(enc, &tlen);
         err = av1_sym_enc_err(enc);
+    }
+    if (tbytes == 0) {
         if (err == DR_OK) { err = DR_ERR_OOM; }
         store64(out_err, err); return 0;
     }
@@ -36181,6 +36267,324 @@ fn av1_enc_lf_pick(e, tile, fh, src): i64 {
     }
     dr_copy(last, fh + AV1FH_LF_LEVEL, 32);
     return DR_OK;
+}
+# ================================================================
+# CDEF (0.8.9, AV1ENC_DECIDE_CDEF) — the frame's cdef_params (5.9.19) and each 64x64's cdef_idx (5.11.56), searched by
+# the SSE of the CDEF-filtered frame against the source, as libaom's av1_cdef_search searches them
+# (av1/encoder/pickcdef.c, CDEF_FULL_SEARCH): every one of the 64 strengths (primary 0..15, secondary 0, 1, 2, 4) on
+# every coded 64x64, luma and chroma apart; for cdef_bits 0..3 the 1 << cdef_bits (luma, chroma) pairs a greedy joint
+# search picks (joint_strength_search_dual, its four refinement rounds), each 64x64 then on its best pair; the bits by
+# libaom's RDCOST of the error and the literals, damping 3 + ( base_q_idx >> 6 ). The filter is the decoder's own
+# (av1_cdef_block, 7.15) on the frame the decoder's deblocker (av1_deblock, at the levels already chosen) leaves.
+#
+# cdef_idx is coded in the tile, at the first coded block of each 64x64, before the frame it is chosen from exists. So
+# the tile is coded with cdef_bits 0 — the literal costs nothing, and every decision is the one it is without CDEF —
+# its coder LOGGING every symbol and marking where each literal goes (av1_sym_enc_log_start / av1_sym_enc_mark, in
+# av1_write_cdef); after the search the log is coded again through a fresh coder with the chosen literals at the
+# markers (av1_sym_encode_q). The adaptive CDFs never see a literal, so the frame context the tile saves is the same.
+# One literal is coded per marker, and the decoder fills the whole block it belongs to with it: a block wider or
+# taller than 64 (128x128 superblocks) covers up to four 64x64s, which then share one index, chosen on their summed
+# error. A trial against the estimator codes no cdef syntax (the literal costs nothing then, and must not mark the
+# 64x64 as coded).
+# ================================================================
+# The cdef context a writer gets: the tile's ctx for the coder, none for an estimator
+fn av1_enc_cdef_ctx(enc, ctx): i64 {
+    if (av1_sym_enc_is_est(enc)) { return 0; }
+    return ctx;
+}
+# strength s (0..63) into entry i of fh's luma (plane 0) or chroma arrays: primary s >> 2, secondary s & 3 with 3
+# meaning 4 (5.9.19)
+fn av1_enc_cdef_set(fh, i, s, chroma): i64 {
+    var sec = s & 3;
+    if (sec == 3) { sec = 4; }
+    if (chroma) {
+        store64(fh + AV1FH_CDEF_UV_PRI + (i * 8), s >> 2);
+        store64(fh + AV1FH_CDEF_UV_SEC + (i * 8), sec);
+    } else {
+        store64(fh + AV1FH_CDEF_Y_PRI + (i * 8), s >> 2);
+        store64(fh + AV1FH_CDEF_Y_SEC + (i * 8), sec);
+    }
+    return 0;
+}
+# One try: the 64x64s marker tag covers (its anchor r1, c1 and block extent w4 x h4, as av1_cdef_fill fills them)
+# filtered at strength s in both luma and chroma (entry 0 of fh) from frame into scr, the luma SSE at *out_y and the
+# chroma SSE at *out_uv against src. DR_OK or the filter's error.
+fn av1_enc_cdef_try(tile, fh, frame, scr, src, tag, s, out_y, out_uv): i64 {
+    var r1 = tag & 0xFFFF;
+    var c1 = (tag >> 16) & 0xFFFF;
+    var w4 = (tag >> 32) & 63;
+    var h4 = (tag >> 38) & 63;
+    av1_enc_cdef_set(fh, 0, s, 0);
+    av1_enc_cdef_set(fh, 0, s, 1);
+    var mi_rows = load64(tile + AV1TILE_MI_ROWS);
+    var mi_cols = load64(tile + AV1TILE_MI_COLS);
+    var subx = dr_frame_subx(frame);
+    var suby = dr_frame_suby(frame);
+    var ey = 0;
+    var euv = 0;
+    var ar = r1;
+    while ((ar < (r1 + h4)) && (ar < mi_rows)) {
+        var ac = c1;
+        while ((ac < (c1 + w4)) && (ac < mi_cols)) {
+            var r = ar;
+            while ((r < (ar + 16)) && (r < mi_rows)) {
+                var c = ac;
+                while ((c < (ac + 16)) && (c < mi_cols)) {
+                    var e = av1_cdef_block(frame, scr, fh, tile, r, c, 0);
+                    if (e != DR_OK) { return e; }
+                    c = c + 2;
+                }
+                r = r + 2;
+            }
+            ey = ey + av1_rd_sse(src, scr, 0, ac * 4, ar * 4, 64, 64);
+            var p = 1;
+            while (p < dr_frame_num_planes(frame)) {
+                euv = euv + av1_rd_sse(src, scr, p, (ac * 4) >> subx, (ar * 4) >> suby, 64 >> subx, 64 >> suby);
+                p = p + 1;
+            }
+            ac = ac + 16;
+        }
+        ar = ar + 16;
+    }
+    store64(out_y, ey);
+    store64(out_uv, euv);
+    return DR_OK;
+}
+# libaom's search_one_dual: the (luma, chroma) strength pair to add as option nb to lev0 / lev1[0..nb), the one whose
+# addition gives the least total error when each of the ng groups takes its best option (my / muv: ng x 64 errors);
+# tot is 64 x 64 i64 scratch. Returns that total.
+fn av1_enc_cdef_one(lev0, lev1, nb, my, muv, ng, tot): i64 {
+    dr_fill(tot, 0, 64 * 64 * 8);
+    var g = 0;
+    while (g < ng) {
+        var gy = my + (g * 512);
+        var gu = muv + (g * 512);
+        var best = AV1ENC_J_MAX;
+        var gi = 0;
+        while (gi < nb) {
+            var cur = load64(gy + (load64(lev0 + (gi * 8)) * 8)) + load64(gu + (load64(lev1 + (gi * 8)) * 8));
+            if (cur < best) { best = cur; }
+            gi = gi + 1;
+        }
+        var j = 0;
+        while (j < 64) {
+            var yj = load64(gy + (j * 8));
+            var row = tot + (j * 512);
+            var k = 0;
+            while (k < 64) {
+                var t = yj + load64(gu + (k * 8));
+                if (best < t) { t = best; }
+                store64(row + (k * 8), load64(row + (k * 8)) + t);
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        g = g + 1;
+    }
+    var bt = AV1ENC_J_MAX;
+    var bj = 0;
+    var bk = 0;
+    var j2 = 0;
+    while (j2 < 64) {
+        var k2 = 0;
+        while (k2 < 64) {
+            var v = load64(tot + (((j2 * 64) + k2) * 8));
+            if (v < bt) { bt = v; bj = j2; bk = k2; }
+            k2 = k2 + 1;
+        }
+        j2 = j2 + 1;
+    }
+    store64(lev0 + (nb * 8), bj);
+    store64(lev1 + (nb * 8), bk);
+    return bt;
+}
+# libaom's joint_strength_search_dual: nb options added greedily, then 4 nb rounds each dropping the oldest and
+# searching it again. Returns the total error.
+fn av1_enc_cdef_joint(lev0, lev1, nb, my, muv, ng, tot): i64 {
+    var best = AV1ENC_J_MAX;
+    var i = 0;
+    while (i < nb) {
+        best = av1_enc_cdef_one(lev0, lev1, i, my, muv, ng, tot);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < (4 * nb)) {
+        var j = 0;
+        while (j < (nb - 1)) {
+            store64(lev0 + (j * 8), load64(lev0 + ((j + 1) * 8)));
+            store64(lev1 + (j * 8), load64(lev1 + ((j + 1) * 8)));
+            j = j + 1;
+        }
+        best = av1_enc_cdef_one(lev0, lev1, nb - 1, my, muv, ng, tot);
+        i = i + 1;
+    }
+    return best;
+}
+# A test's floor under cdef_bits (0.8.9): while above 0 the search weighs only cdef_bits from it up, so a suite can
+# reach the literals of two and three bits real pictures seldom ask for (libaom keeps a floor of its own:
+# min_signaling_bits)
+var Av1_Enc_Cdef_Min_Bits = 0;
+fn av1_enc_set_cdef_min_bits(b): i64 {
+    Av1_Enc_Cdef_Min_Bits = b;
+    return 0;
+}
+# The frame's CDEF (CDEF above): the search on the coded tile, fh's cdef_params and the tile's CdefIdx set, and the
+# tile's symbols coded again from enc's log with each marker's literal. Returns the tile's bytes (their count at
+# *out_len), or 0 with *out_err.
+fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
+    store64(out_err, DR_OK);
+    if (av1_sym_enc_err(enc) != DR_OK) { store64(out_err, av1_sym_enc_err(enc)); return 0; }
+    var frame = load64(tile + AV1TILE_FRAME);
+    var np = dr_frame_num_planes(frame);
+    var nlog = av1_sym_enc_log_n(enc);
+    var ng = 0;
+    var i = 0;
+    while (i < nlog) {
+        if ((av1_sym_enc_log_get(enc, i) >> 60) & 1) { ng = ng + 1; }
+        i = i + 1;
+    }
+    var tags = dr_alloc((ng + 1) * 8);
+    var gidx = dr_alloc((ng + 1) * 8);
+    var my = dr_alloc((ng + 1) * 512);   # ng x 64 i64: each group's luma error at each strength
+    var muv = dr_alloc((ng + 1) * 512);  # and chroma
+    var tot = dr_alloc(64 * 64 * 8);
+    var lev = dr_alloc(4 * 8 * 8);       # lev0 / lev1 being searched, then the best of each (8 i64 each)
+    var scr_err = 0;
+    var scr = av1_cdef_frame_new(frame, &scr_err);
+    if ((tags == 0) || (gidx == 0) || (my == 0) || (muv == 0) || (tot == 0) || (lev == 0) || (scr == 0)) {
+        store64(out_err, DR_ERR_OOM);
+        return 0;
+    }
+    var g = 0;
+    i = 0;
+    while (i < nlog) {
+        var v = av1_sym_enc_log_get(enc, i);
+        if ((v >> 60) & 1) {
+            store64(tags + (g * 8), v & ((1 << 60) - 1));
+            g = g + 1;
+        }
+        i = i + 1;
+    }
+    # the frame as the decoder filters it: deblocked at fh's levels — the planes saved first and put back after
+    var saves[24];   # 24 bytes: a copy of each plane (3 i64)
+    var p = 0;
+    while (p < np) {
+        var sv = dr_alloc(av1_enc_plane_size(frame, p));
+        if (sv == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+        dr_copy(sv, av1_enc_plane_buf(frame, p), av1_enc_plane_size(frame, p));
+        store64(&saves + (p * 8), sv);
+        p = p + 1;
+    }
+    var de = av1_deblock(tile, fh);
+    if (de != DR_OK) { store64(out_err, de); return 0; }
+    store64(fh + AV1FH_CDEF_DAMPING, 3 + (av1_fh_base_q_idx(fh) >> 6));
+    g = 0;
+    while (g < ng) {
+        var s = 0;
+        while (s < 64) {
+            var ey = 0;
+            var euv = 0;
+            var te = av1_enc_cdef_try(tile, fh, frame, scr, src, load64(tags + (g * 8)), s, &ey, &euv);
+            if (te != DR_OK) { store64(out_err, te); return 0; }
+            store64(my + (g * 512) + (s * 8), ey);
+            store64(muv + (g * 512) + (s * 8), euv);
+            s = s + 1;
+        }
+        g = g + 1;
+    }
+    p = 0;
+    while (p < np) {
+        dr_copy(av1_enc_plane_buf(frame, p), load64(&saves + (p * 8)), av1_enc_plane_size(frame, p));
+        p = p + 1;
+    }
+    # cdef_bits by RD: each 64x64 group codes cdef_bits, and each option 6 bits a plane class
+    var lev0 = lev;
+    var lev1 = lev + 64;
+    var best0 = lev + 128;
+    var best1 = lev + 192;
+    var bd = dr_frame_bit_depth(frame);
+    var classes = 1;
+    if (np > 1) { classes = 2; }
+    var best_rd = AV1ENC_J_MAX;
+    var bits = 0;
+    var b = av1_clip3(0, 3, Av1_Enc_Cdef_Min_Bits);
+    while (b <= 3) {
+        var nb = 1 << b;
+        dr_fill(lev, 0, 128);
+        var te2 = av1_enc_cdef_joint(lev0, lev1, nb, my, muv, ng, tot);
+        var rd = av1_rd_cost(load64(ec + AV1EC_RDMULT), ((ng * b) + (nb * 6 * classes)) << AV1_COST_SHIFT,
+          av1_rd_dist(te2, bd));
+        if (rd < best_rd) {
+            best_rd = rd;
+            bits = b;
+            dr_copy(best0, lev0, 64);
+            dr_copy(best1, lev1, 64);
+        }
+        b = b + 1;
+    }
+    # the header: the options found, every entry past them 0 (and no chroma strength for a monochrome frame)
+    var nbest = 1 << bits;
+    store64(fh + AV1FH_CDEF_BITS, bits);
+    i = 0;
+    while (i < 8) {
+        var y = 0;
+        var uv = 0;
+        if (i < nbest) {
+            y = load64(best0 + (i * 8));
+            if (np > 1) { uv = load64(best1 + (i * 8)); }
+        }
+        av1_enc_cdef_set(fh, i, y, 0);
+        av1_enc_cdef_set(fh, i, uv, 1);
+        i = i + 1;
+    }
+    # each group's option, into the tile's CdefIdx as the decoder fills it (av1_cdef_fill)
+    var grid = load64(tile + AV1TILE_CDEFIDX);
+    var stride = load64(tile + AV1TILE_FMI_COLS);
+    var rows = load64(tile + AV1TILE_FMI_ROWS);
+    g = 0;
+    while (g < ng) {
+        var bg = AV1ENC_J_MAX;
+        var bi = 0;
+        var gi = 0;
+        while (gi < nbest) {
+            var cur = load64(my + (g * 512) + (load64(best0 + (gi * 8)) * 8));
+            if (np > 1) { cur = cur + load64(muv + (g * 512) + (load64(best1 + (gi * 8)) * 8)); }
+            if (cur < bg) { bg = cur; bi = gi; }
+            gi = gi + 1;
+        }
+        store64(gidx + (g * 8), bi);
+        var tg = load64(tags + (g * 8));
+        av1_cdef_fill(grid, stride, rows, tg & 0xFFFF, (tg >> 16) & 0xFFFF, (tg >> 32) & 63, (tg >> 38) & 63, bi);
+        g = g + 1;
+    }
+    # the tile coded again from the log, each marker's literal now coded with cdef_bits
+    var out = av1_sym_enc_init(4096, 0);
+    if (out == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+    g = 0;
+    i = 0;
+    while (i < nlog) {
+        var w = av1_sym_enc_log_get(enc, i);
+        if ((w >> 60) & 1) {
+            var idx = load64(gidx + (g * 8));
+            var k = bits;
+            while (k > 0) {
+                k = k - 1;
+                if ((idx >> k) & 1) { av1_sym_encode_q(out, 32768, 16384, 2, 1); }   # read_bool's CDF, 1
+                else { av1_sym_encode_q(out, 16384, 0, 2, 0); }                      # and 0
+            }
+            g = g + 1;
+        } else {
+            av1_sym_encode_q(out, w & 0xFFFF, (w >> 16) & 0xFFFF, (w >> 32) & 31, (w >> 40) & 15);
+        }
+        i = i + 1;
+    }
+    var bytes = av1_sym_enc_finish(out, out_len);
+    if (bytes == 0) {
+        var oe = av1_sym_enc_err(out);
+        if (oe == DR_OK) { oe = DR_ERR_OOM; }
+        store64(out_err, oe);
+    }
+    return bytes;
 }
 # With AV1ENC_DECIDE_COMPOUND (0.8.9): reference_select 1 (5.9.22) on an inter frame whose references hold at least
 # two frames — a compound block needs a pair of them — and SkipModeFrame[ ] recorded as the parser derives it (5.9.23,

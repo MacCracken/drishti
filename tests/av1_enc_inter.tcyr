@@ -312,6 +312,9 @@ var Ie_Ref_Hit = 0;
 var Ie_Comp = 0;      # the cells of a compound block (0.8.9 bite 3)
 var Ie_Comp_L2 = 0;   # those whose RefFrame[ 1 ] is LAST2_FRAME
 var Ie_Ref_Sel = 0;   # frame k's reference_select
+var Ie_Cdef_Bits = 0; # frame k's cdef_bits and the sum of its CDEF strengths (0.8.9 bite 6)
+var Ie_Cdef_Str = 0;
+var Ie_Cdef_Two = 0;  # 1 when its first two CDEF options differ
 var Ie_Lf0 = 0;       # frame k's loop_filter_level[ 0 ] and [ 1 ] (0.8.9 bite 5)
 var Ie_Lf1 = 0;
 var Ie_Want_Filt = 0; # and the cells of an inter block whose interpolation filter is Ie_Want_Filt (0.8.9 bite 4)
@@ -353,6 +356,18 @@ fn ie_read(n, k): i64 {
                     Ie_Filt_Hit = 0;
                     Ie_Ref_Sel = av1_fh_reference_select(fh);
                     Ie_Lf0 = av1_fh_loop_filter_level(fh, 0);
+                    Ie_Cdef_Bits = av1_fh_cdef_bits(fh);
+                    Ie_Cdef_Str = 0;
+                    Ie_Cdef_Two = (av1_fh_cdef_y_pri(fh, 0) != av1_fh_cdef_y_pri(fh, 1))
+                    || (av1_fh_cdef_y_sec(fh, 0) != av1_fh_cdef_y_sec(fh, 1))
+                    || (av1_fh_cdef_uv_pri(fh, 0) != av1_fh_cdef_uv_pri(fh, 1))
+                    || (av1_fh_cdef_uv_sec(fh, 0) != av1_fh_cdef_uv_sec(fh, 1));
+                    var ci = 0;
+                    while (ci < 8) {
+                        Ie_Cdef_Str = Ie_Cdef_Str + av1_fh_cdef_y_pri(fh, ci) + av1_fh_cdef_y_sec(fh, ci)
+                        + av1_fh_cdef_uv_pri(fh, ci) + av1_fh_cdef_uv_sec(fh, ci);
+                        ci = ci + 1;
+                    }
                     Ie_Lf1 = av1_fh_loop_filter_level(fh, 1);
                     var r = 0;
                     while (r < av1_fh_mi_rows(fh)) {
@@ -1583,13 +1598,161 @@ fn test_ie_lf_sequences() {
     Ie_Decide = 0;
 }
 
+# ================================================================
+# 0.8.9 bite 6: CDEF (AV1ENC_DECIDE_CDEF). Known by construction: a lossless frame codes no CDEF (5.9.19); a picture
+# every block of which codes skip codes no cdef_idx, so the search has nothing to weigh and keeps cdef_bits 0 at
+# strength 0; and a key frame's CDEF'd error is at most its unfiltered one — cdef_bits 0 at strength (0, 0) filters
+# nothing and costs the fewest bits, so the RD choice can only lower the error — below it, with a strength above 0, on
+# sharp bars at a high quantizer, which ring.
+# ================================================================
+# a w x h 4:2:0 picture of vertical bars period samples wide, 64 and 192 by turns (chroma the luma's)
+fn ie_bars(w, h, period): i64 { return ie_bars_ex(w, h, period, 0, 0); }
+# the same moved shift samples right, in the planes and region mode says: 0 every plane and column; 1 the U plane alone
+# (Y and V flat 128); 2 the right half alone (the left flat 128)
+fn ie_bars_ex(w, h, period, shift, mode): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 8, &e);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var xx = x;
+                if (p > 0) { xx = x * 2; }
+                var v = 64;
+                if ((((xx + shift) / period) & 1) == 1) { v = 192; }
+                if ((mode == 1) && (p != 1)) { v = 128; }
+                if ((mode == 2) && (xx < (w / 2))) { v = 128; }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+fn test_ie_cdef_known() {
+    var cd = AV1ENC_DECIDE_CDEF;
+    var mr = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    # (1) lossless: nothing coded, the pictures back
+    if (ie_seq(48, 40, 3, 1, 1, 8, 2, 3) != 0) { assert(0, "pictures"); return 0; }
+    Ie_Decide = mr | cd | AV1ENC_DECIDE_LOOP_FILTER;
+    assert_eq(ie_case(48, 40, 3, 1, 1, 8, 2, 3, 0, AV1ENC_BLOCK_8X8), 0, "lossless with CDEF on: decodes, lossless");
+    Ie_Decide = 0;
+    assert_eq(ie_read(3, 2), 0, "read");
+    assert_eq(Ie_Cdef_Bits + Ie_Cdef_Str, 0, "no CDEF coded");
+    # (2) flat grey at q160: every block skip, no cdef_idx coded — cdef_bits 0 at strength 0
+    store64(Ie_Srcs, ie_pic(64, 48, 3, 1, 1, 8, 3, 100, 100, 1));
+    store64(Ie_Srcs + 8, ie_pic(64, 48, 3, 1, 1, 8, 3, 100, 100, 2));
+    Ie_Decide = mr | cd;
+    assert_eq(ie_run(Ie_Srcs, 2, 160, AV1ENC_BLOCK_16X16), 0, "flat grey with CDEF: decodes");
+    Ie_Decide = 0;
+    assert_eq(ie_read(2, 0), 0, "the key frame read");
+    assert_eq(Ie_Skip, Ie_Cells, "every block skip");
+    assert_eq(Ie_Cdef_Bits + Ie_Cdef_Str, 0, "cdef_bits 0, strength 0");
+    assert_eq(ie_read(2, 1), 0, "the inter frame read");
+    assert_eq(Ie_Cdef_Bits + Ie_Cdef_Str, 0, "and the same");
+    # (3) bars at q170 in 16x16 blocks: the key frame filtered, below the unfiltered error
+    store64(Ie_Srcs, ie_bars(96, 64, 8));
+    Ie_Decide = cd;
+    assert_eq(ie_run(Ie_Srcs, 1, 170, AV1ENC_BLOCK_16X16), 0, "bars at q170: decodes");
+    Ie_Decide = 0;
+    var e_cd = ie_sse(load64(Ie_Recs), load64(Ie_Srcs));
+    assert_eq(ie_read(1, 0), 0, "read");
+    assert(Ie_Cdef_Str > 0, "a CDEF strength above 0");
+    assert_eq(ie_run(Ie_Srcs, 1, 170, AV1ENC_BLOCK_16X16), 0, "without the bit");
+    assert(e_cd < ie_sse(load64(Ie_Recs), load64(Ie_Srcs)), "the CDEF'd key frame's error is below the unfiltered");
+    # (4) the bound, with the modes decided and the levels searched too
+    Ie_Decide = AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_LOOP_FILTER | cd;
+    assert_eq(ie_run(Ie_Srcs, 1, 120, AV1ENC_BLOCK_8X8), 0, "decided modes, levels and CDEF: decodes");
+    var d_cd = ie_sse(load64(Ie_Recs), load64(Ie_Srcs));
+    Ie_Decide = AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_LOOP_FILTER;
+    assert_eq(ie_run(Ie_Srcs, 1, 120, AV1ENC_BLOCK_8X8), 0, "decided modes and levels: decodes");
+    Ie_Decide = 0;
+    assert(d_cd <= ie_sse(load64(Ie_Recs), load64(Ie_Srcs)), "CDEF never raises a key frame's error");
+    # (5) bars in the U plane alone: only chroma rings, so the strength the search takes is chroma's — weighed on U
+    store64(Ie_Srcs, ie_bars_ex(96, 64, 8, 0, 1));
+    Ie_Decide = cd;
+    assert_eq(ie_run(Ie_Srcs, 1, 170, AV1ENC_BLOCK_16X16), 0, "bars in U alone: decodes");
+    Ie_Decide = 0;
+    var e_u = ie_sse(load64(Ie_Recs), load64(Ie_Srcs));
+    assert_eq(ie_read(1, 0), 0, "read");
+    assert(Ie_Cdef_Str > 0, "a chroma strength above 0: U's ringing weighed");
+    assert_eq(ie_run(Ie_Srcs, 1, 170, AV1ENC_BLOCK_16X16), 0, "without the bit");
+    assert(e_u < ie_sse(load64(Ie_Recs), load64(Ie_Srcs)), "and the error below the unfiltered");
+    # (6) one 128x128 block over two 64x64s, the left flat, the right bars: one cdef_idx serves both, chosen on their
+    # summed error — the right one's ringing takes a strength
+    Ie_Sb = 1;
+    store64(Ie_Srcs, ie_bars_ex(128, 128, 8, 0, 2));
+    Ie_Decide = cd;
+    assert_eq(ie_run(Ie_Srcs, 1, 170, AV1ENC_BLOCK_128X128), 0, "a 128x128 block, bars in its right half: decodes");
+    Ie_Decide = 0;
+    Ie_Sb = 0;
+    assert_eq(ie_read(1, 0), 0, "read");
+    assert(Ie_Cdef_Str > 0, "a strength above 0: the block's right 64x64 weighed");
+    # (7) two options (the floor at one bit) on a flat half and a ringing half: the greedy search's second option is
+    # the one that serves what the first does not, so they differ
+    store64(Ie_Srcs, ie_bars_ex(128, 64, 8, 0, 2));
+    av1_enc_set_cdef_min_bits(1);
+    Ie_Decide = cd;
+    assert_eq(ie_run(Ie_Srcs, 1, 170, AV1ENC_BLOCK_16X16), 0, "two options, a flat half and bars: decodes");
+    Ie_Decide = 0;
+    av1_enc_set_cdef_min_bits(0);
+    assert_eq(ie_read(1, 0), 0, "read");
+    assert_eq(Ie_Cdef_Bits, 1, "cdef_bits 1");
+    assert_eq(Ie_Cdef_Two, 1, "and the two options differ");
+}
+# sequences with CDEF decode to their reconstructions in every format; at 128x128 superblocks in 128x128 blocks one
+# cdef_idx covers four 64x64s, which must all take it
+fn test_ie_cdef_sequences() {
+    Ie_Decide = AV1ENC_DECIDE_CDEF | AV1ENC_DECIDE_LOOP_FILTER | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 4, 160, 9), 0, "CDEF: 4:2:0 64x64 moving gradient, q160");
+    assert_eq(ie_case(37, 23, 3, 1, 1, 8, 2, 4, 200, 3), 0, "CDEF: 4:2:0 37x23, a moving square, q200");
+    assert_eq(ie_case(48, 40, 3, 1, 0, 10, 1, 3, 120, 6), 0, "CDEF: 4:2:2 10-bit noise, q120");
+    assert_eq(ie_case(40, 24, 3, 0, 0, 12, 2, 3, 180, 3), 0, "CDEF: 4:4:4 12-bit 40x24, q180");
+    assert_eq(ie_case(33, 17, 1, 1, 1, 8, 2, 4, 200, 6), 0, "CDEF: monochrome 33x17, q200");
+    # bars of a new period every picture, which no motion predicts: the inter frames code their residual and ring too,
+    # and take CDEF of their own
+    var k = 0;
+    while (k < 3) {
+        store64(Ie_Srcs + (k * 8), ie_bars_ex(96, 64, 8 + (k * 3), 0, 0));
+        k = k + 1;
+    }
+    assert_eq(ie_run(Ie_Srcs, 3, 170, AV1ENC_BLOCK_16X16), 0, "CDEF: bars of changing period, q170");
+    assert_eq(ie_read(3, 2), 0, "the last inter frame read");
+    assert(Ie_Cdef_Str > 0, "an inter frame CDEF'd: its blocks code cdef_idx");
+    # literals of two and three bits (the floor): decoded where they were put
+    av1_enc_set_cdef_min_bits(3);
+    assert_eq(ie_run(Ie_Srcs, 3, 170, AV1ENC_BLOCK_16X16), 0, "CDEF at cdef_bits 3: decodes to the reconstructions");
+    assert_eq(ie_read(3, 2), 0, "read");
+    assert_eq(Ie_Cdef_Bits, 3, "cdef_bits 3");
+    av1_enc_set_cdef_min_bits(2);
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 2, 4, 160, 9), 0, "CDEF at cdef_bits 2: a moving square");
+    av1_enc_set_cdef_min_bits(0);
+    Ie_Sb = 1;
+    assert_eq(ie_case(136, 136, 3, 1, 1, 8, 2, 3, 200, 15), 0, "CDEF: 128x128 blocks over 64x64s, 136x136, q200");
+    Ie_Sb = 0;
+    Ie_Decide = AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_CDEF | AV1ENC_DECIDE_LOOP_FILTER | AV1ENC_DECIDE_MOTION
+    | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND
+    | AV1ENC_DECIDE_FILTER;
+    av1_enc_set_verify(1);
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 2, 3, 160, 3), 0, "CDEF with everything: a moving square, q160");
+    assert_eq(Av1_Enc_Verify_Bad, 0, "the partition search's self-check holds with CDEF on");
+    av1_enc_set_verify(0);
+    assert_eq(ie_read(3, 2), 0, "the last frame read");
+    Ie_Decide = 0;
+}
+
 fn test_ie_refusals() {
     var e = 0;
     assert_eq(av1_encoder_new(40, 0, 0, 0, &e), 0, "BLOCK_4X4 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
     assert_eq(av1_encoder_new(40, 15, 0, 0, &e), 0, "BLOCK_128X128 at 64x64 superblocks refused");
     assert_eq(av1_encoder_new(40, 6, 2, 0, &e), 0, "sb128 2 refused");
-    assert_eq(av1_encoder_new(40, 6, 0, 4096, &e), 0, "an unknown decide bit (4096) refused");
+    assert_eq(av1_encoder_new(40, 6, 0, 8192, &e), 0, "an unknown decide bit (8192) refused");
     assert_eq(av1_encoder_new(256, 6, 0, 0, &e), 0, "base_q_idx 256 refused");
     assert_eq(av1_encoder_new(0 - 1, 6, 0, 0, &e), 0, "base_q_idx -1 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
@@ -1760,6 +1923,9 @@ fn main() {
     test_group("the deblocking levels (0.8.9 bite 5): answers known by construction, sequences");
     test_ie_lf_known();
     test_ie_lf_sequences();
+    test_group("CDEF (0.8.9 bite 6): answers known by construction, sequences");
+    test_ie_cdef_known();
+    test_ie_cdef_sequences();
     test_group("inter frame encoder: refusals and OOM");
     test_ie_refusals();
     test_ie_sticky();

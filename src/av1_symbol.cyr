@@ -57,7 +57,10 @@ enum Av1SymEncOff {
     AV1SE_BOOL_CDF    = 64;   # {1<<14, 1<<15, 0} for encode_bool (3 slots)
     AV1SE_EST         = 88;   # 1: an ESTIMATOR (av1_sym_enc_est_new) — it costs each symbol and codes none
     AV1SE_COST        = 96;   # the estimator's running cost, in 1/512 bits (AV1_COST_SHIFT)
-    AV1SE_SIZE        = 104;
+    AV1SE_LOG         = 104;  # 0.8.9: the symbol log (av1_sym_enc_log_start), 0 when off: growable i64 entries
+    AV1SE_LOGN        = 112;  # entries in it
+    AV1SE_LOGCAP      = 120;  # its capacity
+    AV1SE_SIZE        = 128;
 }
 enum Av1SymCostConst {
     AV1_COST_SHIFT = 9;        # costs are in 1/512 bits (libaom's AV1_PROB_COST_SHIFT, av1/encoder/cost.h)
@@ -309,6 +312,9 @@ fn av1_sym_enc_init(cap_hint, disable_cdf_update): i64 {
     store64(enc + AV1SE_BOOL_CDF + 16, 0);
     store64(enc + AV1SE_EST, 0);
     store64(enc + AV1SE_COST, 0);
+    store64(enc + AV1SE_LOG, 0);
+    store64(enc + AV1SE_LOGN, 0);
+    store64(enc + AV1SE_LOGCAP, 0);
     return enc;
 }
 
@@ -419,33 +425,54 @@ fn av1_sym_enc_push(enc, val): i64 {
     return DR_OK;
 }
 
-# Core encode — the exact inverse of av1_sym_decode. Encodes symbol `sym`
-# (in [0, n-1]) against cdf; adapts the cdf when adapt != 0. The daala
-# normalization + byte-carry mirrors rav1e's WriterBase::store.
-fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
-    var e = load64(enc + AV1SE_ERR);
-    if (e != DR_OK) { return e; }
-    # A symbol outside [0, n) has no interval to code: refuse it, sticky. Before 0.8.5 a plan whose
-    # coefficient at the EOB was zero coded coeff_base_eob as -1, reading cdf[-1] (one word before the CDF)
-    # and writing a stream no decoder reads back the same way; 8.2.4's padding check is what exposed it.
-    if ((sym < 0) || (sym >= n) || (av1_sym_cdf_ok(cdf, n) == 0)) {   # and the symbol-range bound's cdf / N
-        store64(enc + AV1SE_ERR, DR_ERR_BOUNDS);
-        return DR_ERR_BOUNDS;
+# ================================================================
+# THE SYMBOL LOG (0.8.9). A coder can log every symbol it codes as the interval the range coder took for it — the two
+# CDF entries the symbol reads (cdf[ sym ] and, above 0, cdf[ sym - 1 ]), the alphabet size and the symbol — which
+# is all 8.2.6's inverse needs (av1_sym_encode_q): no CDF state, so the log can be coded again through a fresh coder,
+# byte for byte the same stream. A writer can also drop a MARKER (av1_sym_enc_mark) where it wants to put symbols
+# decided later: the encoder's CDEF search (src/av1_enc.cyr) marks each cdef_idx literal, codes the tile with
+# cdef_bits 0, and replays the log with the chosen literals where the markers are. An entry is one i64: kind 0 (a
+# symbol) cdf[ sym ] | cdf[ sym - 1 ] << 16 | n << 32 | sym << 40; kind 1 (a marker) the writer's tag | 1 << 60.
+# An estimator logs nothing.
+# ================================================================
+fn av1_sym_enc_is_est(enc): i64 { return load64(enc + AV1SE_EST); }
+# Start logging (cap_hint entries to begin with; the log grows). DR_OK or DR_ERR_OOM.
+fn av1_sym_enc_log_start(enc, cap_hint): i64 {
+    var cap = cap_hint;
+    if (cap < 64) { cap = 64; }
+    var b = dr_alloc(cap * 8);
+    if (b == 0) { return av1_sym_enc_fail(enc, DR_ERR_OOM); }
+    store64(enc + AV1SE_LOG, b);
+    store64(enc + AV1SE_LOGN, 0);
+    store64(enc + AV1SE_LOGCAP, cap);
+    return DR_OK;
+}
+fn av1_sym_enc_log_put(enc, v): i64 {
+    var n = load64(enc + AV1SE_LOGN);
+    var cap = load64(enc + AV1SE_LOGCAP);
+    if (n >= cap) {
+        var nb = dr_alloc(cap * 2 * 8);
+        if (nb == 0) { return av1_sym_enc_fail(enc, DR_ERR_OOM); }
+        memcpy(nb, load64(enc + AV1SE_LOG), n * 8);
+        store64(enc + AV1SE_LOG, nb);
+        store64(enc + AV1SE_LOGCAP, cap * 2);
     }
+    store64(load64(enc + AV1SE_LOG) + (n * 8), v);
+    store64(enc + AV1SE_LOGN, n + 1);
+    return DR_OK;
+}
+# A marker with the writer's tag (below 2^60) where the log is on; nothing otherwise
+fn av1_sym_enc_mark(enc, tag): i64 {
+    if ((load64(enc + AV1SE_LOG) == 0) || (load64(enc + AV1SE_EST) != 0)) { return DR_OK; }
+    return av1_sym_enc_log_put(enc, tag | (1 << 60));
+}
+fn av1_sym_enc_log_n(enc): i64 { return load64(enc + AV1SE_LOGN); }
+fn av1_sym_enc_log_get(enc, i): i64 { return load64(load64(enc + AV1SE_LOG) + (i * 8)); }
+
+# The range coder step (8.2.6 inverted) for a symbol sym of an n-symbol alphabet whose CDF entries are cvs = cdf[ sym ]
+# and cvp = cdf[ sym - 1 ] (unread for sym 0): low and range updated, words pushed. The caller has validated them.
+fn av1_sym_encode_q(enc, cvs, cvp, n, sym): i64 {
     var r = load64(enc + AV1SE_RNG);
-    # the two entries this symbol reads must lie in [0, 1 << 15] (the symbol-range bound)
-    var cvs = load64(cdf + (sym * 8));
-    var cvp = 0;
-    if (sym > 0) { cvp = load64(cdf + ((sym - 1) * 8)); }
-    if ((cvs < 0) || (cvs > AV1_CDF_PROB_TOP) || (cvp < 0) || (cvp > AV1_CDF_PROB_TOP)) {
-        store64(enc + AV1SE_ERR, DR_ERR_BOUNDS);
-        return DR_ERR_BOUNDS;
-    }
-    if (load64(enc + AV1SE_EST) != 0) {
-        # an estimator: the symbol's cost, and nothing coded or adapted
-        store64(enc + AV1SE_COST, load64(enc + AV1SE_COST) + av1_sym_cost(cdf, n, sym));
-        return DR_OK;
-    }
     # v = U(r, sym)
     var fv = AV1_CDF_PROB_TOP - cvs;
     var v = ((r >> 8) * (fv >> AV1_EC_PROB_SHIFT)) >> (7 - AV1_EC_PROB_SHIFT);
@@ -453,7 +480,7 @@ fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
     # u = U(r, sym-1) (= r for sym == 0)
     var u = r;
     if (sym > 0) {
-        var fu = AV1_CDF_PROB_TOP - load64(cdf + ((sym - 1) * 8));
+        var fu = AV1_CDF_PROB_TOP - cvp;
         u = ((r >> 8) * (fu >> AV1_EC_PROB_SHIFT)) >> (7 - AV1_EC_PROB_SHIFT);
         u = u + (AV1_EC_MIN_PROB * (n - sym));
     }
@@ -478,6 +505,39 @@ fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
     store64(enc + AV1SE_CNT, s);
     store64(enc + AV1SE_LOW, low << d);
     store64(enc + AV1SE_RNG, new_rng << d);
+    return load64(enc + AV1SE_ERR);
+}
+
+# Core encode — the exact inverse of av1_sym_decode. Encodes symbol `sym`
+# (in [0, n-1]) against cdf; adapts the cdf when adapt != 0. The daala
+# normalization + byte-carry mirrors rav1e's WriterBase::store.
+fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
+    var e = load64(enc + AV1SE_ERR);
+    if (e != DR_OK) { return e; }
+    # A symbol outside [0, n) has no interval to code: refuse it, sticky. Before 0.8.5 a plan whose
+    # coefficient at the EOB was zero coded coeff_base_eob as -1, reading cdf[-1] (one word before the CDF)
+    # and writing a stream no decoder reads back the same way; 8.2.4's padding check is what exposed it.
+    if ((sym < 0) || (sym >= n) || (av1_sym_cdf_ok(cdf, n) == 0)) {   # and the symbol-range bound's cdf / N
+        store64(enc + AV1SE_ERR, DR_ERR_BOUNDS);
+        return DR_ERR_BOUNDS;
+    }
+    # the two entries this symbol reads must lie in [0, 1 << 15] (the symbol-range bound)
+    var cvs = load64(cdf + (sym * 8));
+    var cvp = 0;
+    if (sym > 0) { cvp = load64(cdf + ((sym - 1) * 8)); }
+    if ((cvs < 0) || (cvs > AV1_CDF_PROB_TOP) || (cvp < 0) || (cvp > AV1_CDF_PROB_TOP)) {
+        store64(enc + AV1SE_ERR, DR_ERR_BOUNDS);
+        return DR_ERR_BOUNDS;
+    }
+    if (load64(enc + AV1SE_EST) != 0) {
+        # an estimator: the symbol's cost, and nothing coded or adapted
+        store64(enc + AV1SE_COST, load64(enc + AV1SE_COST) + av1_sym_cost(cdf, n, sym));
+        return DR_OK;
+    }
+    if (load64(enc + AV1SE_LOG) != 0) {
+        av1_sym_enc_log_put(enc, cvs | (cvp << 16) | (n << 32) | (sym << 40));
+    }
+    av1_sym_encode_q(enc, cvs, cvp, n, sym);
     if (adapt) {
         av1_cdf_update(cdf, sym, n);
     }

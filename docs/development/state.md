@@ -6,9 +6,15 @@
 
 ## Version
 
-**0.8.9 in progress** (bites 1–5 landed 2026-12-01; bites 1–4 committed, bite 5 uncommitted until the user commits; no
+**0.8.9 in progress** (bites 1–6 landed 2026-12-01; bites 1–5 committed, bite 6 uncommitted until the user commits; no
 version bump). **An inter frame's block may be intra or compound and chooses its interpolation filter, its partition
-tree is searched, and every frame is deblocked at searched levels.**
+tree is searched, and every frame is deblocked and CDEF-filtered at searched strengths.**
+- Bite 6, **the CDEF strength search** (`AV1ENC_DECIDE_CDEF` = 4096; `decide` 8191 decides everything):
+  `enable_cdef`, every frame's cdef_params and each 64x64's cdef_idx searched in libaom's av1_cdef_search shape
+  (`av1_enc_cdef_pick`) through the decoder's own CDEF on the deblocked frame; the tile coded with cdef_bits 0 while
+  its symbol coder logs every symbol and marks each literal (`av1_sym_enc_log_start` / `_mark`), then coded again
+  from the log with the chosen literals (`av1_sym_encode_q`). BD-rate against no CDEF -9.7% to -20.4% on 176x144
+  clips, -5.7% on CIF, -1.7% on a key frame alone (gated); about twice the encode time.
 - Bite 5, **the deblocking level search** (`AV1ENC_DECIDE_LOOP_FILTER` = 2048; `decide` 4095 decides everything):
   every frame's loop_filter_level[ 0..3 ] searched by SSE (`av1_enc_lf_pick` / `_search`, libaom's
   av1_pick_filter_level walk), each try the decoder's own filter (`av1_deblock_pass`, split out of `av1_deblock`) on
@@ -40,8 +46,8 @@ tree is searched, and every frame is deblocked at searched levels.**
   decoder's intra fork (`av1_enc_intra_final`). BD-rate against motion and references alone -4.9% / -1.9% on scrolled
   clips, -11.9% on a scene cut; without the bit every stream is 0.8.8's byte for byte (md5-gated).
 
-Gates after bite 5: 50 suites, 36,120 assertions; fuzz 7,429; everything else green; `make conformance`
-6029 matched / 0 known-gap / 0 regressed / 0 skipped.
+Gates after bite 6: 50 suites, 36,172 assertions; fuzz 7,429; everything else green; `make conformance`
+6208 matched / 0 known-gap / 0 regressed / 0 skipped (39 minutes).
 
 **0.8.8** — cut 2026-12-01, not yet tagged (user's git; bites 1–3 committed, bite 4 and the cut not yet). **drishti
 encodes video: a key frame, then inter frames with their motion searched and each block's mode and reference chosen
@@ -1921,9 +1927,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >   remuxed from .mkv; the svc vectors at every operating point);
 > - streams from libaom, rav1e and SVT-AV1, and committed reproducers under `tests/repro/` that run without libaom.
 >
-> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–5 done (an
+> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–6 done (an
 > intra block inside an inter frame; the inter frames' partition search; compound prediction; the interpolation-filter
-> choice; the deblocking levels); left: masked compound / OBMC / warp mode decisions and the CDEF and loop-restoration
+> choice; the deblocking levels; CDEF); left: masked compound / OBMC / warp mode decisions and the loop-restoration
 > parameter search. Output to compare against `aomenc --cpu-used=8`. 0.8.8's encoder is the base: the inter block's
 > two passes and its RD trials (`av1_enc_inter_decide`, one trial per candidate through the decoder's own prediction
 > and residual), the motion

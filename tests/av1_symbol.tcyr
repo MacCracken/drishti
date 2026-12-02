@@ -467,6 +467,109 @@ fn test_sym_range_bound() {
     return 0;
 }
 
+# THE SYMBOL LOG (0.8.9): a coder logging every symbol it codes, and markers between them, can be coded again from the
+# log alone (av1_sym_encode_q, no CDF state) — byte for byte the same stream — and with literals put in at the markers
+# a decoder reads the original symbols and the literals where the markers were. 3000 symbols over alphabets of 2..16,
+# their CDFs adapting, bools and literals among them, a marker every 97.
+var Sl_Seed = 7;
+fn sl_rnd(): i64 {
+    Sl_Seed = ((Sl_Seed * 1103515245) + 12345) & 2147483647;
+    return Sl_Seed >> 8;
+}
+fn test_sym_log_replay() {
+    var cdfs = alloc(17 * 8);       # an adapting CDF for each alphabet size 2..16 (encoder side)
+    var n = 2;
+    while (n <= 16) { store64(cdfs + (n * 8), mk_uniform_cdf(n)); n = n + 1; }
+    var ops = alloc(3000 * 3 * 8);  # kind (0 symbol, 1 bool, 2 literal, 3 marker), n, value
+    var enc = av1_sym_enc_init(64, 0);
+    assert_eq(av1_sym_enc_log_start(enc, 16), DR_OK, "the log starts (16 entries: it must grow)");
+    Sl_Seed = 7;
+    var i = 0;
+    while (i < 3000) {
+        var kind = sl_rnd() % 3;
+        if ((i % 97) == 96) { kind = 3; }
+        var nn = 2 + (sl_rnd() % 15);
+        var v = sl_rnd() % nn;
+        if (kind == 1) { v = sl_rnd() & 1; }
+        if (kind == 2) { nn = 5; v = sl_rnd() & 31; }
+        if (kind == 3) { v = i & 7; }
+        store64(ops + (i * 24), kind);
+        store64(ops + (i * 24) + 8, nn);
+        store64(ops + (i * 24) + 16, v);
+        if (kind == 0) { av1_sym_encode_symbol(enc, load64(cdfs + (nn * 8)), nn, v); }
+        if (kind == 1) { av1_sym_encode_bool(enc, v); }
+        if (kind == 2) { av1_sym_encode_literal(enc, v, 5); }
+        if (kind == 3) { av1_sym_enc_mark(enc, v); }
+        i = i + 1;
+    }
+    var la = 0;
+    var a = av1_sym_enc_finish(enc, &la);
+    assert(av1_sym_enc_log_n(enc) > 3000, "every symbol logged, and the markers");
+    # (1) the log coded again, the markers carrying nothing: the same bytes
+    var rb = av1_sym_enc_init(64, 0);
+    var rc = av1_sym_enc_init(64, 0);
+    var j = 0;
+    var marks = 0;
+    while (j < av1_sym_enc_log_n(enc)) {
+        var w = av1_sym_enc_log_get(enc, j);
+        if ((w >> 60) & 1) {
+            # (2) with a 3-bit literal of the marker's tag where it was
+            var t = w & 7;
+            var k = 3;
+            while (k > 0) {
+                k = k - 1;
+                if ((t >> k) & 1) { av1_sym_encode_q(rc, 32768, 16384, 2, 1); }
+                else { av1_sym_encode_q(rc, 16384, 0, 2, 0); }
+            }
+            marks = marks + 1;
+        } else {
+            av1_sym_encode_q(rb, w & 0xFFFF, (w >> 16) & 0xFFFF, (w >> 32) & 31, (w >> 40) & 15);
+            av1_sym_encode_q(rc, w & 0xFFFF, (w >> 16) & 0xFFFF, (w >> 32) & 31, (w >> 40) & 15);
+        }
+        j = j + 1;
+    }
+    assert(marks > 20, "the markers logged");
+    var lb = 0;
+    var b = av1_sym_enc_finish(rb, &lb);
+    assert_eq(lb, la, "the replay's length is the stream's");
+    var same = 1;
+    var x = 0;
+    while (x < la) {
+        if (load8(a + x) != load8(b + x)) { same = 0; }
+        x = x + 1;
+    }
+    assert_eq(same, 1, "the replay is the stream, byte for byte");
+    # the decoder reads (2): every symbol, bool and literal as coded, and each marker's literal where it was
+    var lc = 0;
+    var c = av1_sym_enc_finish(rc, &lc);
+    var dcdfs = alloc(17 * 8);
+    n = 2;
+    while (n <= 16) { store64(dcdfs + (n * 8), mk_uniform_cdf(n)); n = n + 1; }
+    var sd = av1_sym_dec_init(c, lc, 0);
+    var bad = 0;
+    i = 0;
+    while (i < 3000) {
+        var kd = load64(ops + (i * 24));
+        var nd = load64(ops + (i * 24) + 8);
+        var vd = load64(ops + (i * 24) + 16);
+        var got = 0;
+        if (kd == 0) { got = av1_sym_read_symbol(sd, load64(dcdfs + (nd * 8)), nd); }
+        if (kd == 1) { got = av1_sym_read_bool(sd); }
+        if (kd == 2) { got = av1_sym_read_literal(sd, 5); }
+        if (kd == 3) { got = av1_sym_read_literal(sd, 3); }
+        if (got != vd) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "with literals at the markers, the decoder reads every symbol and every literal");
+    # an estimator logs nothing
+    var est = av1_sym_enc_init(64, 0);
+    store64(est + AV1SE_EST, 1);
+    av1_sym_enc_log_start(est, 16);
+    av1_sym_enc_mark(est, 5);
+    assert_eq(av1_sym_enc_log_n(est), 0, "an estimator's marker is not logged");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("av1 symbol coder — the symbol-range bound (8.2.6 precondition)");
@@ -485,6 +588,8 @@ fn main() {
     test_sym_symbol_roundtrip_adapt();
     test_sym_mixed_roundtrip();
     test_sym_large();
+    test_group("av1 symbol coder — the symbol log (0.8.9): replayed byte for byte, literals put in at its markers");
+    test_sym_log_replay();
     test_group("av1 symbol coder — subexp-bool (NS / subexp / signed-with-ref)");
     test_subexp_ns();
     test_subexp_bool();
