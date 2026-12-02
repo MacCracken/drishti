@@ -4,6 +4,145 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 7: loop restoration — each restoration unit's self-guided filter, searched by RD
+
+**drishti's frames are restored.** A new `decide` bit, `AV1ENC_DECIDE_LOOP_RESTORATION` (8192), sets
+`enable_restoration` in the sequence and searches every frame's `lr_params` (5.9.20) and each restoration unit's
+self-guided parameters (5.11.57), the key frame's too. Without it every stream is bite 6's byte for byte (twelve
+streams across every format, depth and both superblock sizes compared with bite 6's encoder). `decide` 16383 decides
+everything. Wiener filtering and RESTORE_SWITCHABLE are not searched yet: the Wiener solve is a separate port of its own
+(roadmap 0.8.9).
+
+**The search** (`av1_enc_lr_pick`, a new module `src/av1_enc_lr.cyr`) follows libaom's `av1_pick_filter_restoration`
+at its speed 0 (`av1/encoder/pickrst.c`), its self-guided path:
+- **the unit sizes:** 256 down to the superblock's (64 at the least), chroma units the luma size (libaom's
+  COUPLED_CHROMA_FROM_LUMA_RESTORATION 0: no `lr_uv_shift`). A size no cheaper than the last ends the search, and so
+  does one where no plane restores (libaom's two heuristics), so a frame that 256 and 128 divide alike never tries 64;
+- **each unit**, in coding order (superblock by superblock, `av1_lr_sb_units`): its unrestored error, then all 16
+  parameter sets (`search_selfguided_restoration`). For each set: the two box filters, the projection weights fitted
+  to the source by least squares (`get_proj_subspace`, `encode_xq`), then refined (`finer_search_pixel_proj_error`
+  from a step of 2, its loop exits as written). The set with the least error is kept;
+- **the RD**, unit by unit (`search_sgrproj`): RESTORE_SGRPROJ or RESTORE_NONE by libaom's RDCOST of the error and the
+  unit's bits, following the RefSgrXqd predictor as the decoder does. The bits are the writer's own:
+  `av1_write_lr_unit` against the symbol coder's estimator, under the frame's starting CDFs;
+- **each plane** RESTORE_SGRPROJ or RESTORE_NONE by the RDCOST of its units' totals.
+
+Two departures from libaom, both toward the decoder:
+- **the filter:** the box filters are the decoder's arithmetic over the decoder's samples, with
+  `av1_lr_get_source_sample`'s stripe boundaries (7.17.7). Window sums are taken once per stripe and plane, and every
+  set's filter runs once over the whole plane for every unit size. libaom's search filters each unit from its extended
+  borders and measures only the chosen set through the decoder's filter;
+- **the error:** the decoder's output, clipped (libaom's projection error leaves out the clip).
+
+So every error the search weighs is the decoder's, and the error it reports for a frame is the frame's exactly.
+
+**Coding units the tile writes before the frame exists.** A superblock's restoration units come first in it (5.11.2),
+before the frame they are chosen from is decoded. Bite 6's symbol log carries them:
+- **the marker:** `av1_enc_tile` marks each superblock in the log;
+- **the decisions:** CDEF's search now only decides (`av1_enc_cdef_pick` returns each marker's index), then the
+  restoration search runs on the frame the decoder's deblocker and CDEF leave;
+- **the replay** (`av1_enc_log_replay`): the log is coded again with CDEF's literals at its markers and the units at
+  each superblock's (`av1_write_lr`, from RefSgrXqd's reset). The units' type symbols adapt the tile's CDFs, which no
+  symbol of the first pass touched, so the frame context the tile saves is a decoder's.
+
+`av1_read_lr` and `av1_write_lr` now take a superblock's unit range from one function, `av1_lr_sb_units`, which the
+search's coding order uses too.
+
+**What it buys.** BD-rate over qindex 40 to 200 in 16x16 blocks (176x144), the identical decisions with and without:
+
+| Clip | Added to everything else (`decide` 15968 vs 7776) | Added to nothing (8192 vs 0) |
+|---|---|---|
+| testsrc2, scrolled | −6.31% (−6.76% over the inter frames) | −11.81% |
+| mandelbrot, scrolled | −0.18% (+0.14%) | −8.67% |
+| scene cut | −2.97% (−2.53%) | −11.47% |
+
+Where it pays little:
+- **the CIF mandelbrot clip** with motion, references, intra blocks, deblocking and CDEF in 8x8 blocks (14560 vs
+  6368): −0.04% (+0.18% over the inter frames);
+- **a key frame alone,** its modes, levels and strengths decided (CIF mandelbrot, 14351 vs 6159): −0.27%.
+
+On mandelbrot, CDEF has already taken what restoration would. It costs about a fifth more encode time with everything
+else on: 16 sets of box filters over each plane.
+
+**The gate.** `programs/enc-check.cyr`'s INTER line gains `lr=` (the frames, the key frame among them, that restore a
+plane); `programs/vector-probe.cyr` reports each frame's luma unit size and how many units cover the luma plane
+(`lr_unit_size`, `lr_units_y`). `make conformance`:
+- **12 restoration cases** (`d8192`, `d14432`, `d15968`, `d16096`, `d16383`): every format and depth, both superblock
+  sizes, a scene cut, a 99x61 clip and a lossless one, each held to aomdec and dav1d frame for frame. A lossy case
+  must read a frame that restores a plane, and the lossless one none (it comes back from aomdec as its source);
+- **a new `_lrunits` token:** the case must read a frame whose luma plane restores in several units, where the
+  RefSgrXqd predictor runs from unit to unit and `use_sgrproj`'s CDF adapts within the frame. Two CIF cases carry it,
+  each with a frame of six 128-sample units;
+- **why 99x61:** a 17x9 frame never pays a unit's bits, at any quantizer tried;
+- the md5 anchors apply only without the restoration bit as well;
+- **four BD-rate cases:**
+  - testsrc2 and the scene cut against everything else, at −3% (measured −6.31%) and −1.5% (−2.97%);
+  - mandelbrot against nothing, at −4% (−8.67%);
+  - the key frame alone, at −0.1% (−0.27%: thin, held for direction).
+
+**Tests** (`tests/av1_enc_lr.tcyr`, a new suite, 87 assertions in about 40 seconds — the inter suite already runs
+near `make test`'s per-suite limit):
+- **the decoder's numbers:**
+  - **the filter:** every set and pass of the search's box filter is `av1_lr_box_filter`'s over the decoder's 4x4
+    blocks, sample for sample, in 4:2:0, 4:2:2, 4:4:4 and monochrome at 8, 10 and 12 bits, across stripe boundaries
+    where the frame before CDEF differs from the frame after it;
+  - **the error:** every unit's error, for sets with both passes and with either off, beside units of other sets and
+    weights, is the error of `av1_lr_process`'s output over that unit (4:2:0 chroma in two unit rows among them);
+- **the fit, known by construction:** over synthetic box outputs the source is the exact projection of, the
+  least-squares weights come out exact for every kind of set, and the refinement keeps them at error 0;
+- **the refinement and the size loop:** the walks and the size choices above, worked out by hand;
+- **every frame's report** (lossy frames in every sequence below):
+  - the error the search states is the reconstruction's, which the decoder outputs;
+  - it is never above the frame's unrestored error;
+  - the bits it states are what `av1_write_lr` codes for the units it chose;
+- **answers known by construction:**
+  - a lossless sequence codes no restoration and gives its pictures back;
+  - flat grey, reconstructed exactly, restores nothing;
+  - a blurred field's key frame restores, below its unrestored error, which is the frame's error without the bit;
+- **unit sizes:**
+  - a blurred field beside noise takes units of 64;
+  - beside flat grey it takes units of 128, the flat half's unit RESTORE_NONE beside the field's self-guided one;
+  - at 128x128 superblocks the smallest unit is 128, the picture of units of 64 among them;
+- **sequences** in every format and depth, odd sizes, three stripes, 128x128 superblocks, after deblocking (both
+  frames deblocked and restored), after deblocking and CDEF, and with every other decision under the partition
+  search's self-check;
+- **the OOM sweep.**
+
+**Mutation testing**, with the canary: **65 mutants, 58 killed by the new suite, 7 equivalent.** The first run left
+eight alive that should not have been, and each got a witness:
+- **the deblocked frame:** the search weighing the frame before the deblocker (−58 bytes on the pan, +49 on the cut).
+  Every "after deblocking" case had kept loop filter level 0 — blurred fields need none — so the frames' reports could
+  not see it. A half-blurred clip in 32x32 blocks now deblocks and restores both its frames;
+- **the chroma unit offset** (4 rows at 4:2:0): every 4:2:0 test plane had one chroma unit row, and every unit of the
+  error test the same parameters, so the unit a row fell in made no difference. The error test now restores a 100x200
+  frame, two chroma unit rows, its neighbouring units with different sets and weights;
+- **the 128x128 floor:** the 128x128-superblock cases never found units of 64 cheaper. The picture that takes 64 at
+  64x64 superblocks must take 128 at 128x128;
+- **the size loop's two breaks:** 256 and 128 divide a 176x144 frame alike, so only one size was ever weighed. The
+  loop's decision is now a function of each size's cost and restore flag (`av1_enc_lr_size_pick`), held to known
+  answers, its strictness among them;
+- **the refinement as libaom writes it:** the weights' bounds, a tie taken as a move, and a step down ending that
+  step's pass (the cut's error changed without it). Over synthetic planes whose error is a known quadratic in the
+  weights, the walk's end is worked out by hand:
+  - each weight to each end of its range: xqd1 up to 95 and down to −32, xqd0 up to 31 and down to −96;
+  - from one step off in each weight, (−39, 29), it stops at (−40, 29), short of the truth;
+  - on ties, down to −96, then back up to −95.
+
+The rest are equivalent:
+- **the overflow guard** in the weights' division: no plane comes near it;
+- **the second weight of a set with no second pass,** in the error and in its final derivation: it multiplies a box
+  output equal to the source, which the decoder's output does not depend on;
+- **a tie between two sets' errors:** identical streams, and such ties do not arise;
+- **a plane's tie between its two types:** the self-guided type always costs its flags' bits;
+- **weighing a size the last one divides alike:** an equal cost ends the loop anyway;
+- **the lossless gate:** a lossless frame's unrestored error is 0, so nothing restores.
+
+**Gates after bite 7:** `make test` 51 suites, **36,259** assertions (+87: the new suite); `make fuzz` **7,429**;
+bench, `vet`, `lint`, `fmt-check`, `version-check` and `distlib --check` green, all programs build, `dist/drishti.cyr`
+regenerated; `make conformance` **6457 matched / 0 known-gap / 0 regressed / 0 skipped** (+249: the 12 restoration
+clips, every frame judged against aomdec and dav1d, and the four BD-rate cases, each of whose decoded frames is judged
+too), in 46 minutes.
+
 ### Added — 0.8.9 bite 6: CDEF — every frame's strengths and each 64x64's index, searched by RD
 
 **drishti's frames are CDEF-filtered.** A new `decide` bit, `AV1ENC_DECIDE_CDEF` (4096), sets `enable_cdef` in the

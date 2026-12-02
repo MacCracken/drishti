@@ -20265,35 +20265,44 @@ fn av1_write_lr_unit(enc, ncc, params, plane, unit_row, unit_col): i64 {
 # by SuperresDenom / SUPERRES_NUM. Called from decode_tile (the wiring is the next
 # bite, roadmap.md); the paired av1_write_lr mirrors it for round-trip testing.
 # ================================================================
-fn av1_read_lr(sd, ncc, params, r, c, bsize, allow_intrabc, use_superres, superres_denom): i64 {
-    if (allow_intrabc) { return 0; }
+# The restoration units of `plane` a superblock at MI (r, c) of size bSize codes (5.11.57): units [ *out, out[ 1 ] )
+# of rows by [ out[ 2 ], out[ 3 ] ) of columns, empty when either is. read_lr, write_lr and the encoder's search
+# (src/av1_enc_lr.cyr, which costs the units in this order) all take them from here. `use_superres` scales the
+# horizontal unit range by SuperresDenom / SUPERRES_NUM.
+fn av1_lr_sb_units(params, plane, r, c, bsize, use_superres, superres_denom, out): i64 {
     var w = av1_num_4x4_w(bsize);
     var h = av1_num_4x4_h(bsize);
+    var subx = 0;
+    var suby = 0;
+    if (plane > 0) { subx = load64(params + AV1LRP_SUBX); suby = load64(params + AV1LRP_SUBY); }
+    var unit_size = load64(params + AV1LRP_USIZE + (plane * 8));
+    var unit_rows = load64(params + AV1LRP_UROWS + (plane * 8));
+    var unit_cols = load64(params + AV1LRP_UCOLS + (plane * 8));
+    var mi_sy = 4 >> suby;                            # MI_SIZE >> subY
+    store64(out, (((r * mi_sy) + unit_size) - 1) / unit_size);
+    store64(out + 8, av1_min(unit_rows, ((((r + h) * mi_sy) + unit_size) - 1) / unit_size));
+    var num = 4 >> subx;                              # MI_SIZE >> subX
+    var den = unit_size;
+    if (use_superres) {
+        num = (4 >> subx) * superres_denom;           # * SuperresDenom
+        den = unit_size * AV1_SUPERRES_NUM;
+    }
+    store64(out + 16, (((c * num) + den) - 1) / den);
+    store64(out + 24, av1_min(unit_cols, ((((c + w) * num) + den) - 1) / den));
+    return 0;
+}
+fn av1_read_lr(sd, ncc, params, r, c, bsize, allow_intrabc, use_superres, superres_denom): i64 {
+    if (allow_intrabc) { return 0; }
     var np = load64(params + AV1LRP_NP);
+    var u[32];   # 32 bytes: the unit range (4 i64)
     var plane = 0;
     while (plane < np) {
         if (load64(params + AV1LRP_RTYPE + (plane * 8)) != AV1_RESTORE_NONE) {
-            var subx = 0;
-            var suby = 0;
-            if (plane > 0) { subx = load64(params + AV1LRP_SUBX); suby = load64(params + AV1LRP_SUBY); }
-            var unit_size = load64(params + AV1LRP_USIZE + (plane * 8));
-            var unit_rows = load64(params + AV1LRP_UROWS + (plane * 8));
-            var unit_cols = load64(params + AV1LRP_UCOLS + (plane * 8));
-            var mi_sy = 4 >> suby;                            # MI_SIZE >> subY
-            var row_start = (((r * mi_sy) + unit_size) - 1) / unit_size;
-            var row_end = av1_min(unit_rows, ((((r + h) * mi_sy) + unit_size) - 1) / unit_size);
-            var num = 4 >> subx;                              # MI_SIZE >> subX
-            var den = unit_size;
-            if (use_superres) {
-                num = (4 >> subx) * superres_denom;           # * SuperresDenom
-                den = unit_size * AV1_SUPERRES_NUM;
-            }
-            var col_start = (((c * num) + den) - 1) / den;
-            var col_end = av1_min(unit_cols, ((((c + w) * num) + den) - 1) / den);
-            var ur = row_start;
-            while (ur < row_end) {
-                var uc = col_start;
-                while (uc < col_end) {
+            av1_lr_sb_units(params, plane, r, c, bsize, use_superres, superres_denom, &u);
+            var ur = load64(&u);
+            while (ur < load64(&u + 8)) {
+                var uc = load64(&u + 16);
+                while (uc < load64(&u + 24)) {
                     av1_read_lr_unit(sd, ncc, params, plane, ur, uc);
                     uc = uc + 1;
                 }
@@ -20306,33 +20315,16 @@ fn av1_read_lr(sd, ncc, params, r, c, bsize, allow_intrabc, use_superres, superr
 }
 fn av1_write_lr(enc, ncc, params, r, c, bsize, allow_intrabc, use_superres, superres_denom): i64 {
     if (allow_intrabc) { return 0; }
-    var w = av1_num_4x4_w(bsize);
-    var h = av1_num_4x4_h(bsize);
     var np = load64(params + AV1LRP_NP);
+    var u[32];   # 32 bytes: the unit range (4 i64)
     var plane = 0;
     while (plane < np) {
         if (load64(params + AV1LRP_RTYPE + (plane * 8)) != AV1_RESTORE_NONE) {
-            var subx = 0;
-            var suby = 0;
-            if (plane > 0) { subx = load64(params + AV1LRP_SUBX); suby = load64(params + AV1LRP_SUBY); }
-            var unit_size = load64(params + AV1LRP_USIZE + (plane * 8));
-            var unit_rows = load64(params + AV1LRP_UROWS + (plane * 8));
-            var unit_cols = load64(params + AV1LRP_UCOLS + (plane * 8));
-            var mi_sy = 4 >> suby;
-            var row_start = (((r * mi_sy) + unit_size) - 1) / unit_size;
-            var row_end = av1_min(unit_rows, ((((r + h) * mi_sy) + unit_size) - 1) / unit_size);
-            var num = 4 >> subx;
-            var den = unit_size;
-            if (use_superres) {
-                num = (4 >> subx) * superres_denom;
-                den = unit_size * AV1_SUPERRES_NUM;
-            }
-            var col_start = (((c * num) + den) - 1) / den;
-            var col_end = av1_min(unit_cols, ((((c + w) * num) + den) - 1) / den);
-            var ur = row_start;
-            while (ur < row_end) {
-                var uc = col_start;
-                while (uc < col_end) {
+            av1_lr_sb_units(params, plane, r, c, bsize, use_superres, superres_denom, &u);
+            var ur = load64(&u);
+            while (ur < load64(&u + 8)) {
+                var uc = load64(&u + 16);
+                while (uc < load64(&u + 24)) {
                     av1_write_lr_unit(enc, ncc, params, plane, ur, uc);
                     uc = uc + 1;
                 }
@@ -33317,6 +33309,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_FILTER = 1024; # the interpolation filter: a SWITCHABLE frame, each block's by RD (0.8.9)
     AV1ENC_DECIDE_LOOP_FILTER = 2048; # every frame's deblocking levels, searched by SSE (0.8.9)
     AV1ENC_DECIDE_CDEF = 4096;   # CDEF: every frame's strengths and each 64x64's index, searched by RD (0.8.9)
+    AV1ENC_DECIDE_LOOP_RESTORATION = 8192; # loop restoration: each unit's self-guided filter, by RD (0.8.9)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_CAND_W        = 72;   # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
@@ -35924,6 +35917,9 @@ fn av1_enc_tile(tile, ec, target): i64 {
                     av1_enc_mv_avail_reset(tile, r, c, sb4, sb4);
                 }
             }
+            # where the superblock's restoration units go (5.11.57), for the loop restoration search that decides them
+            # after the tile (src/av1_enc_lr.cyr): a marker in the coder's symbol log, nothing when it does not log
+            av1_sym_enc_mark(load64(tile + AV1TILE_ENC), (r | (c << 16)) | (1 << 59));
             av1_enc_partition(tile, ec, r, c, sb_bsize, target, plan);
             c = c + sb4;
         }
@@ -35980,7 +35976,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 8192)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 16384)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -36024,6 +36020,7 @@ fn av1_enc_seq_for(src, sb128, decide, out_err): i64 {
     av1_seq_set_sb128(s, sb128);
     if (decide & (AV1ENC_DECIDE_YMODE | AV1ENC_DECIDE_INTRA)) { store64(s + AV1_SEQ_ENABLE_FILTER_INTRA, 1); }
     if (decide & AV1ENC_DECIDE_CDEF) { store64(s + AV1_SEQ_ENABLE_CDEF, 1); }
+    if (decide & AV1ENC_DECIDE_LOOP_RESTORATION) { store64(s + AV1_SEQ_ENABLE_RESTORATION, 1); }
     return s;
 }
 # src's format is the sequence's: its size, depth, planes and subsampling
@@ -36076,8 +36073,17 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
         if (((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_CDEF) != 0) && (av1_fh_coded_lossless(fh) == 0)
           && (av1_fh_allow_intrabc(fh) == 0)) {
             cdef_on = 1;
-            if (av1_sym_enc_log_start(enc, 4096) != DR_OK) { store64(out_err, DR_ERR_OOM); return 0; }
         }
+    }
+    # loop restoration (0.8.9): searched on a frame lr_params( ) codes for (5.9.20: not all lossless — drishti codes
+    # no superres, so CodedLossless — nor intra block copy), its units coded into the log's replay
+    var lr_on = 0;
+    if (((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_LOOP_RESTORATION) != 0) && (av1_fh_coded_lossless(fh) == 0)
+      && (av1_fh_allow_intrabc(fh) == 0)) {
+        lr_on = 1;
+    }
+    if (cdef_on || lr_on) {
+        if (av1_sym_enc_log_start(enc, 4096) != DR_OK) { store64(out_err, DR_ERR_OOM); return 0; }
     }
     if (intra == 0) {
         # libaom's multiplier for an ordinary inter frame (av1_enc_new set the key frame's)
@@ -36106,8 +36112,17 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     }
     var tlen = 0;
     var tbytes = 0;
-    if (cdef_on) {
-        tbytes = av1_enc_cdef_pick(ec, tile, fh, src, enc, &tlen, &err);   # the tile coded again with its cdef_idx
+    if (cdef_on || lr_on) {
+        # the filters the tile codes syntax for, decided on the coded frame, then the tile coded again from its log
+        err = DR_OK;
+        var gidx = 0;
+        if (cdef_on) { err = av1_enc_cdef_pick(ec, tile, fh, src, enc, &gidx); }
+        var lrp = 0;
+        if ((err == DR_OK) && lr_on) {
+            err = av1_enc_lr_pick(ec, tile, s, fh, src, &lrp);
+            store64(fdc + AV1FDEC_LR_PARAMS, lrp);      # what the frame end restores with
+        }
+        if (err == DR_OK) { tbytes = av1_enc_log_replay(tile, fh, enc, gidx, lrp, &tlen, &err); }
     } else {
         tbytes = av1_sym_enc_finish(enc, &tlen);
         err = av1_sym_enc_err(enc);
@@ -36428,19 +36443,19 @@ fn av1_enc_set_cdef_min_bits(b): i64 {
     Av1_Enc_Cdef_Min_Bits = b;
     return 0;
 }
-# The frame's CDEF (CDEF above): the search on the coded tile, fh's cdef_params and the tile's CdefIdx set, and the
-# tile's symbols coded again from enc's log with each marker's literal. Returns the tile's bytes (their count at
-# *out_len), or 0 with *out_err.
-fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
-    store64(out_err, DR_OK);
-    if (av1_sym_enc_err(enc) != DR_OK) { store64(out_err, av1_sym_enc_err(enc)); return 0; }
+# The frame's CDEF (CDEF above): the search on the coded tile, fh's cdef_params and the tile's CdefIdx set, and each
+# cdef_idx marker's index in enc's log, in log order, at *out_gidx (av1_enc_log_replay codes them). DR_OK or the
+# error.
+fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_gidx): i64 {
+    store64(out_gidx, 0);
+    if (av1_sym_enc_err(enc) != DR_OK) { return av1_sym_enc_err(enc); }
     var frame = load64(tile + AV1TILE_FRAME);
     var np = dr_frame_num_planes(frame);
     var nlog = av1_sym_enc_log_n(enc);
     var ng = 0;
     var i = 0;
     while (i < nlog) {
-        if ((av1_sym_enc_log_get(enc, i) >> 60) & 1) { ng = ng + 1; }
+        if (av1_enc_log_kind(av1_sym_enc_log_get(enc, i)) == 1) { ng = ng + 1; }
         i = i + 1;
     }
     var tags = dr_alloc((ng + 1) * 8);
@@ -36452,15 +36467,14 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
     var scr_err = 0;
     var scr = av1_cdef_frame_new(frame, &scr_err);
     if ((tags == 0) || (gidx == 0) || (my == 0) || (muv == 0) || (tot == 0) || (lev == 0) || (scr == 0)) {
-        store64(out_err, DR_ERR_OOM);
-        return 0;
+        return DR_ERR_OOM;
     }
     var g = 0;
     i = 0;
     while (i < nlog) {
         var v = av1_sym_enc_log_get(enc, i);
-        if ((v >> 60) & 1) {
-            store64(tags + (g * 8), v & ((1 << 60) - 1));
+        if (av1_enc_log_kind(v) == 1) {
+            store64(tags + (g * 8), v & ((1 << 59) - 1));
             g = g + 1;
         }
         i = i + 1;
@@ -36470,13 +36484,13 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
     var p = 0;
     while (p < np) {
         var sv = dr_alloc(av1_enc_plane_size(frame, p));
-        if (sv == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+        if (sv == 0) { return DR_ERR_OOM; }
         dr_copy(sv, av1_enc_plane_buf(frame, p), av1_enc_plane_size(frame, p));
         store64(&saves + (p * 8), sv);
         p = p + 1;
     }
     var de = av1_deblock(tile, fh);
-    if (de != DR_OK) { store64(out_err, de); return 0; }
+    if (de != DR_OK) { return de; }
     store64(fh + AV1FH_CDEF_DAMPING, 3 + (av1_fh_base_q_idx(fh) >> 6));
     g = 0;
     while (g < ng) {
@@ -36485,7 +36499,7 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
             var ey = 0;
             var euv = 0;
             var te = av1_enc_cdef_try(tile, fh, frame, scr, src, load64(tags + (g * 8)), s, &ey, &euv);
-            if (te != DR_OK) { store64(out_err, te); return 0; }
+            if (te != DR_OK) { return te; }
             store64(my + (g * 512) + (s * 8), ey);
             store64(muv + (g * 512) + (s * 8), euv);
             s = s + 1;
@@ -36557,14 +36571,42 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
         av1_cdef_fill(grid, stride, rows, tg & 0xFFFF, (tg >> 16) & 0xFFFF, (tg >> 32) & 63, (tg >> 38) & 63, bi);
         g = g + 1;
     }
-    # the tile coded again from the log, each marker's literal now coded with cdef_bits
-    var out = av1_sym_enc_init(4096, 0);
+    store64(out_gidx, gidx);
+    return DR_OK;
+}
+# A log entry's kind: 0 a symbol, 1 a cdef_idx marker (av1_write_cdef), 2 a superblock's restoration units marker
+# (av1_enc_tile: r | c << 16 | 1 << 59)
+fn av1_enc_log_kind(v): i64 {
+    if (((v >> 60) & 1) == 0) { return 0; }
+    if ((v >> 59) & 1) { return 2; }
+    return 1;
+}
+# THE TILE CODED AGAIN from enc's log (av1_sym_encode_q: its symbols as coded) through a fresh coder, with what the
+# searches decided at its markers: each cdef_idx marker's literal, gidx[ g ] in cdef_bits (fh's) bits, the g-th
+# marker's; and at each superblock's marker its restoration units as lrp holds them (av1_write_lr, from RefSgrXqd's
+# reset, as decode_tile reads them) — their type symbols adapting the tile's CDFs, which no symbol of the first pass
+# touched, so the frame context the tile saves is the one a decoder's ends with. gidx 0: no CDEF markers; lrp 0: no
+# restoration. Returns the tile's bytes (their count at *out_len), or 0 with *out_err.
+fn av1_enc_log_replay(tile, fh, enc, gidx, lrp, out_len, out_err): i64 {
+    store64(out_err, DR_OK);
+    if (av1_sym_enc_err(enc) != DR_OK) { store64(out_err, av1_sym_enc_err(enc)); return 0; }
+    var out = av1_sym_enc_init(4096, av1_fh_disable_cdf_update(fh));
     if (out == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-    g = 0;
-    i = 0;
+    var bits = av1_fh_cdef_bits(fh);
+    var ncc = load64(tile + AV1TILE_NCC);
+    var sb_bsize = AV1ENC_BLOCK_64X64;
+    if (load64(tile + AV1TILE_SB128) != 0) { sb_bsize = AV1ENC_BLOCK_128X128; }
+    if (lrp != 0) { av1_lr_ref_reset(lrp); }
+    var nlog = av1_sym_enc_log_n(enc);
+    var g = 0;
+    var i = 0;
     while (i < nlog) {
         var w = av1_sym_enc_log_get(enc, i);
-        if ((w >> 60) & 1) {
+        var kind = av1_enc_log_kind(w);
+        if (kind == 0) {
+            av1_sym_encode_q(out, w & 0xFFFF, (w >> 16) & 0xFFFF, (w >> 32) & 31, (w >> 40) & 15);
+        }
+        if ((kind == 1) && (gidx != 0)) {
             var idx = load64(gidx + (g * 8));
             var k = bits;
             while (k > 0) {
@@ -36573,8 +36615,9 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
                 else { av1_sym_encode_q(out, 16384, 0, 2, 0); }                      # and 0
             }
             g = g + 1;
-        } else {
-            av1_sym_encode_q(out, w & 0xFFFF, (w >> 16) & 0xFFFF, (w >> 32) & 31, (w >> 40) & 15);
+        }
+        if ((kind == 2) && (lrp != 0)) {
+            av1_write_lr(out, ncc, lrp, w & 0xFFFF, (w >> 16) & 0xFFFF, sb_bsize, 0, 0, AV1_SUPERRES_NUM);
         }
         i = i + 1;
     }
@@ -36715,6 +36758,904 @@ fn av1_encode_keyframe_ivf(src, base_q_idx, block_size, sb128, decide, out_len, 
     var one[8];   # 8 bytes: the one picture pointer
     store64(&one, src);
     return av1_encode_ivf(&one, 1, base_q_idx, block_size, sb128, decide, out_len, out_recon, out_err);
+}
+
+# --- av1_enc_lr.cyr ---
+
+# src/av1_enc_lr.cyr — THE LOOP RESTORATION SEARCH (0.8.9, AV1ENC_DECIDE_LOOP_RESTORATION): every frame's lr_params
+# (5.9.20) and each restoration unit's self-guided parameters (5.11.57), searched as libaom's
+# av1_pick_filter_restoration searches them at its speed 0 (av1/encoder/pickrst.c), its self-guided path:
+#   - the unit sizes from 256 down to the superblock's (64 at the least), each size's cost the sum of every plane's
+#     best: a size no cheaper than the last ends the search, and so does one whose planes all chose no restoration
+#     (libaom's two heuristics). Chroma units are the luma size (libaom's COUPLED_CHROMA_FROM_LUMA_RESTORATION 0: no
+#     lr_uv_shift);
+#   - each unit in coding order (superblock by superblock, av1_lr_sb_units): its unrestored error, and its best of the
+#     16 self-guided parameter sets (search_selfguided_restoration) — for each set the two box filter outputs, the
+#     projection weights fitted to the source by least squares (get_proj_subspace, encode_xq) and refined by
+#     finer_search_pixel_proj_error, the set with the least error kept; then RESTORE_SGRPROJ or RESTORE_NONE by
+#     libaom's RDCOST of the error and the unit's bits (search_sgrproj), the bits the writer's own (av1_write_lr_unit
+#     against the symbol coder's estimator, under the frame's starting CDFs, the RefSgrXqd predictor followed unit by
+#     unit as the decoder follows it);
+#   - each plane RESTORE_SGRPROJ or RESTORE_NONE by the RDCOST of its units' totals.
+# Two departures from libaom, both toward the decoder: the box filters are the decoder's own arithmetic over the
+# decoder's samples (av1_lr_get_source_sample's stripe boundaries, 7.17.7), where libaom's search filters each unit
+# from its extended borders and measures only the chosen set through the decoder's filter (try_restoration_unit); and
+# the error is the decoder's output, clipped, where libaom's projection error leaves out the clip. So every error the
+# search weighs is the decoder's, and the error it reports for the frame (Av1_Enc_Lr_Sse) is the frame's exactly.
+# Wiener filtering and RESTORE_SWITCHABLE are not searched yet (roadmap 0.8.9).
+#
+# The search runs on the frame the decoder's deblocker and CDEF leave (av1_enc_lr_pick: the planes are put back
+# after), after the levels and the strengths are chosen. Restoration units are coded in the tile, at the start of
+# each superblock, before the frame they are chosen from exists: the encoder marks each superblock in the coder's
+# symbol log, and codes them into the log's replay (av1_enc_log_replay, src/av1_enc.cyr).
+#
+# FLAT module (no includes) — wiring in src/main.cyr after av1_enc.cyr, whose constants it reads and whose frame
+# driver calls it.
+
+enum Av1EncLrConst {
+    AV1ENCLR_SETS  = 16;       # SGRPROJ_PARAMS: the self-guided parameter sets
+    AV1ENCLR_STEP  = 2;        # finer_search_pixel_proj_error's start_step
+    AV1ENCLR_STAT  = 49;       # i64 per unit in a size's statistics: the unrestored error, then per set (err, xqd)
+    AV1ENCLR_SIZES = 3;        # unit sizes searched at most: 256, 128, 64
+}
+
+# One plane's search state (av1_enc_lr_plane_new). The box sums are kept per stripe POSITION — stripe k's rows
+# ylo - 1 .. yhi (the A / B rows a decoder's 4x4 blocks in it read) by columns -1 .. W, each stripe from the samples
+# its own boundaries route (av1_lr_get_source_sample), so the stripes' rows overlap by two.
+enum Av1EncLrOff {
+    AV1ELP_CURR = 0;      # the deblocked frame (UpscaledCurrFrame: drishti codes no superres)
+    AV1ELP_CDEF = 8;      # the CDEF output (UpscaledCdefFrame; the deblocked frame when CDEF is off)
+    AV1ELP_SRC  = 16;     # the source
+    AV1ELP_PL   = 24;     # the plane
+    AV1ELP_W    = 32;     # its width, Round2( UpscaledWidth, subX ) (PlaneEndX + 1)
+    AV1ELP_H    = 40;     # its height, Round2( FrameHeight, subY )
+    AV1ELP_SUBY = 48;     # its subY
+    AV1ELP_BD   = 56;     # the bit depth
+    AV1ELP_S1   = 64;     # radius 1: the window sums at each stripe position ((H + 2 stripes) x (W + 2) i64)
+    AV1ELP_Q1   = 72;     # and the sums of squares
+    AV1ELP_S2   = 80;     # radius 2
+    AV1ELP_Q2   = 88;
+    AV1ELP_PAD  = 96;     # one stripe's samples as the decoder fetches them: 70 x (W + 6) i64
+    AV1ELP_HS   = 104;    # their horizontal window sums: 70 x (W + 2) i64
+    AV1ELP_HQ   = 112;    # and of squares
+    AV1ELP_A    = 120;    # one stripe's A: 66 x (W + 2) i64
+    AV1ELP_B    = 128;    # and B
+    AV1ELP_FLT0 = 136;    # the set being searched: flt0 of every sample (W x H i64; the source << 4 for r 0)
+    AV1ELP_FLT1 = 144;    # flt1
+    AV1ELP_SIZE = 152;
+}
+
+# The search's report on the last frame it searched, for the suites: the error and the restoration bits it chose
+# (in AV1_COST_SHIFT units), the frame's error unrestored (its CDEF output's), and the parameters it set (0 when the
+# frame restores nothing).
+var Av1_Enc_Lr_Sse = 0;
+var Av1_Enc_Lr_None = 0;
+var Av1_Enc_Lr_Bits = 0;
+var Av1_Enc_Lr_Params = 0;
+
+fn av1_enc_lr_cdef_px(lp, x, y): i64 { return dr_frame_get(load64(lp + AV1ELP_CDEF), load64(lp + AV1ELP_PL), x, y); }
+
+# stripe k of the plane (7.17.2): out = { ylo, yhi (its rows in the plane), StripeStartY, StripeEndY }
+fn av1_enc_lr_stripe(lp, k, out): i64 {
+    var suby = load64(lp + AV1ELP_SUBY);
+    var ssy = ((64 * k) - 8) >>> suby;
+    var sey = (ssy + (64 >> suby)) - 1;
+    store64(out, av1_max(0, ssy));
+    store64(out + 8, av1_min(load64(lp + AV1ELP_H), sey + 1));
+    store64(out + 16, ssy);
+    store64(out + 24, sey);
+    return 0;
+}
+fn av1_enc_lr_nstripes(lp): i64 {
+    var suby = load64(lp + AV1ELP_SUBY);
+    var k = 0;
+    while ((((64 * k) - 8) >>> suby) < load64(lp + AV1ELP_H)) { k = k + 1; }
+    return k;
+}
+
+# A plane's search state for plane pl of curr / cdef / src, its buffers sized for a w x h plane (the luma plane's,
+# so the chroma planes reuse them: av1_enc_lr_plane_set). 0 on OOM.
+fn av1_enc_lr_plane_new(w, h): i64 {
+    var lp = dr_alloc(AV1ELP_SIZE);
+    if (lp == 0) { return 0; }
+    var nst = ((h + 8) / 32) + 2;                    # a bound on any plane's stripes (chroma 4:2:0's are 32 rows)
+    var box = ((h + (2 * nst)) + 2) * (w + 2) * 8;
+    var bufs[96];   # 96 bytes: the 12 buffers' sizes
+    store64(&bufs, box);
+    store64(&bufs + 8, box);
+    store64(&bufs + 16, box);
+    store64(&bufs + 24, box);
+    store64(&bufs + 32, 70 * (w + 6) * 8);
+    store64(&bufs + 40, 70 * (w + 2) * 8);
+    store64(&bufs + 48, 70 * (w + 2) * 8);
+    store64(&bufs + 56, 66 * (w + 2) * 8);
+    store64(&bufs + 64, 66 * (w + 2) * 8);
+    store64(&bufs + 72, w * h * 8);
+    store64(&bufs + 80, w * h * 8);
+    var i = 0;
+    while (i < 11) {
+        var b = dr_alloc(load64(&bufs + (i * 8)));
+        if (b == 0) { return 0; }
+        store64(lp + AV1ELP_S1 + (i * 8), b);
+        i = i + 1;
+    }
+    return lp;
+}
+fn av1_enc_lr_plane_set(lp, curr, cdef, src, pl): i64 {
+    var subx = 0;
+    var suby = 0;
+    if (pl > 0) {
+        subx = dr_frame_subx(cdef);
+        suby = dr_frame_suby(cdef);
+    }
+    store64(lp + AV1ELP_CURR, curr);
+    store64(lp + AV1ELP_CDEF, cdef);
+    store64(lp + AV1ELP_SRC, src);
+    store64(lp + AV1ELP_PL, pl);
+    store64(lp + AV1ELP_W, av1_round2(dr_frame_width(cdef), subx));
+    store64(lp + AV1ELP_H, av1_round2(dr_frame_height(cdef), suby));
+    store64(lp + AV1ELP_SUBY, suby);
+    store64(lp + AV1ELP_BD, dr_frame_bit_depth(cdef));
+    return 0;
+}
+
+# The radius-r window sums of one stripe (hk rows, its samples in PAD) at its positions, from box row `base` of s / q
+fn av1_enc_lr_box_r(lp, hk, r, base, s, q): i64 {
+    var w = load64(lp + AV1ELP_W);
+    var bw = w + 2;
+    var pw = w + 6;
+    var pad = load64(lp + AV1ELP_PAD);
+    var hs = load64(lp + AV1ELP_HS);
+    var hq = load64(lp + AV1ELP_HQ);
+    # horizontal: PAD row py (plane row ylo - 3 + py) at position column j (plane column j - 1)
+    var py = 2 - r;
+    while (py < ((hk + 4) + r)) {
+        var prow = pad + (py * pw * 8);
+        var hrow = hs + (py * bw * 8);
+        var qrow = hq + (py * bw * 8);
+        var j = 0;
+        while (j < bw) {
+            var sm = 0;
+            var sq = 0;
+            var dx = 0 - r;
+            while (dx <= r) {
+                var v = load64(prow + (((j + 2) + dx) * 8));
+                sm = sm + v;
+                sq = sq + (v * v);
+                dx = dx + 1;
+            }
+            store64(hrow + (j * 8), sm);
+            store64(qrow + (j * 8), sq);
+            j = j + 1;
+        }
+        py = py + 1;
+    }
+    # vertical: position row i (plane row ylo - 1 + i) sums PAD rows i + 2 - r .. i + 2 + r
+    var i = 0;
+    while (i < (hk + 2)) {
+        var os = s + ((base + i) * bw * 8);
+        var oq = q + ((base + i) * bw * 8);
+        var j2 = 0;
+        while (j2 < bw) {
+            var sm2 = 0;
+            var sq2 = 0;
+            var dy = 0 - r;
+            while (dy <= r) {
+                var at = (((((i + 2) + dy) * bw) + j2) * 8);
+                sm2 = sm2 + load64(hs + at);
+                sq2 = sq2 + load64(hq + at);
+                dy = dy + 1;
+            }
+            store64(os + (j2 * 8), sm2);
+            store64(oq + (j2 * 8), sq2);
+            j2 = j2 + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+# Every stripe's window sums at radius 1 and 2, from the samples the decoder's box filter reads (7.17.3: the
+# get_source_sample of each position's window, clamped to the plane and routed by the stripe's boundaries)
+fn av1_enc_lr_boxes(lp): i64 {
+    var w = load64(lp + AV1ELP_W);
+    var h = load64(lp + AV1ELP_H);
+    var pw = w + 6;
+    var pad = load64(lp + AV1ELP_PAD);
+    var curr = load64(lp + AV1ELP_CURR);
+    var cdef = load64(lp + AV1ELP_CDEF);
+    var pl = load64(lp + AV1ELP_PL);
+    var st[32];   # 32 bytes: the stripe (4 i64)
+    var nst = av1_enc_lr_nstripes(lp);
+    var base = 0;
+    var k = 0;
+    while (k < nst) {
+        av1_enc_lr_stripe(lp, k, &st);
+        var ylo = load64(&st);
+        var hk = load64(&st + 8) - ylo;
+        var ssy = load64(&st + 16);
+        var sey = load64(&st + 24);
+        var py = 0;
+        while (py < (hk + 6)) {
+            var y = (ylo - 3) + py;
+            var row = pad + (py * pw * 8);
+            var px = 0;
+            while (px < pw) {
+                store64(row + (px * 8), av1_lr_get_source_sample(curr, cdef, pl, px - 3, y, w - 1, h - 1, ssy, sey));
+                px = px + 1;
+            }
+            py = py + 1;
+        }
+        av1_enc_lr_box_r(lp, hk, 1, base, load64(lp + AV1ELP_S1), load64(lp + AV1ELP_Q1));
+        av1_enc_lr_box_r(lp, hk, 2, base, load64(lp + AV1ELP_S2), load64(lp + AV1ELP_Q2));
+        base = (base + hk) + 2;
+        k = k + 1;
+    }
+    return 0;
+}
+
+# The box filter process (7.17.3) of pass `pass` of `set` over the whole plane into out (W x H i64): flt0 / flt1 of
+# every sample, as av1_lr_box_filter computes it for each 4x4 block the decoder restores — A and B from the window
+# sums (pass 0 only on the odd rows it reads), then the weighted 3x3. A pass of radius 0 gives the source << 4 (u),
+# which the self-guided projection then weighs as nothing.
+fn av1_enc_lr_filter(lp, set, pass, out): i64 {
+    var w = load64(lp + AV1ELP_W);
+    var h = load64(lp + AV1ELP_H);
+    var r = av1_lr_sgr_params(set, pass * 2);
+    if (r == 0) {
+        var y0 = 0;
+        while (y0 < h) {
+            var x0 = 0;
+            while (x0 < w) {
+                store64(out + ((((y0 * w) + x0)) * 8), av1_enc_lr_cdef_px(lp, x0, y0) << 4);
+                x0 = x0 + 1;
+            }
+            y0 = y0 + 1;
+        }
+        return 0;
+    }
+    var eps = av1_lr_sgr_params(set, (pass * 2) + 1);
+    var bd = load64(lp + AV1ELP_BD);
+    var n = ((2 * r) + 1) * ((2 * r) + 1);
+    var n2e = (n * n) * eps;
+    var s = ((1 << 20) + (n2e / 2)) / n2e;               # SGRPROJ_MTABLE_BITS = 20
+    var one_over_n = ((1 << 12) + (n / 2)) / n;           # SGRPROJ_RECIP_BITS = 12
+    var bs = load64(lp + AV1ELP_S1);
+    var bq = load64(lp + AV1ELP_Q1);
+    if (r == 2) {
+        bs = load64(lp + AV1ELP_S2);
+        bq = load64(lp + AV1ELP_Q2);
+    }
+    var bw = w + 2;
+    var ab = load64(lp + AV1ELP_A);
+    var bb = load64(lp + AV1ELP_B);
+    var cdef = load64(lp + AV1ELP_CDEF);
+    var pl = load64(lp + AV1ELP_PL);
+    var cstride = dr_frame_plane_stride(cdef, pl) * 2;
+    var cbase = dr_frame_plane_ptr(cdef, pl);
+    var st[32];   # 32 bytes: the stripe (4 i64)
+    var nst = av1_enc_lr_nstripes(lp);
+    var base = 0;
+    var k = 0;
+    while (k < nst) {
+        av1_enc_lr_stripe(lp, k, &st);
+        var ylo = load64(&st);
+        var yhi = load64(&st + 8);
+        var hk = yhi - ylo;
+        var i = 0;
+        while (i < (hk + 2)) {
+            var yy = (ylo - 1) + i;
+            if ((pass == 1) || ((yy & 1) != 0)) {
+                var srow = bs + ((base + i) * bw * 8);
+                var qrow = bq + ((base + i) * bw * 8);
+                var arow = ab + (i * bw * 8);
+                var brow = bb + (i * bw * 8);
+                var j = 0;
+                while (j < bw) {
+                    var bsum = load64(srow + (j * 8));
+                    var a = av1_round2(load64(qrow + (j * 8)), 2 * (bd - 8));
+                    var d = av1_round2(bsum, bd - 8);
+                    var p = (a * n) - (d * d);
+                    if (p < 0) { p = 0; }
+                    var z = av1_round2(p * s, 20);
+                    var a2 = 1;
+                    if (z >= 255) { a2 = 256; }
+                    if ((z > 0) && (z < 255)) { a2 = ((z << 8) + (z / 2)) / (z + 1); }   # SGRPROJ_SGR_BITS = 8
+                    store64(arow + (j * 8), a2);
+                    store64(brow + (j * 8), av1_round2(((1 << 8) - a2) * bsum * one_over_n, 12));
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        var y = ylo;
+        while (y < yhi) {
+            var ic = (y - ylo) + 1;
+            var am = ab + ((ic - 1) * bw * 8);
+            var a0 = ab + (ic * bw * 8);
+            var ap = ab + ((ic + 1) * bw * 8);
+            var bm = bb + ((ic - 1) * bw * 8);
+            var b0 = bb + (ic * bw * 8);
+            var bp = bb + ((ic + 1) * bw * 8);
+            var crow = cbase + (y * cstride);
+            var orow = out + (y * w * 8);
+            var x = 0;
+            while (x < w) {
+                var jo = (x + 1) * 8;
+                var fa = 0;
+                var fb = 0;
+                var sh = 9;
+                if (pass == 0) {
+                    if ((y & 1) != 0) {
+                        fa = (6 * load64(a0 + jo)) + (5 * (load64(a0 + jo - 8) + load64(a0 + jo + 8)));
+                        fb = (6 * load64(b0 + jo)) + (5 * (load64(b0 + jo - 8) + load64(b0 + jo + 8)));
+                        sh = 8;
+                    } else {
+                        fa = (6 * (load64(am + jo) + load64(ap + jo))) + (5 * (((load64(am + jo - 8)
+                                + load64(am + jo + 8)) + load64(ap + jo - 8)) + load64(ap + jo + 8)));
+                        fb = (6 * (load64(bm + jo) + load64(bp + jo))) + (5 * (((load64(bm + jo - 8)
+                                + load64(bm + jo + 8)) + load64(bp + jo - 8)) + load64(bp + jo + 8)));
+                    }
+                } else {
+                    fa = (4 * ((((load64(a0 + jo) + load64(am + jo)) + load64(ap + jo)) + load64(a0 + jo - 8))
+                        + load64(a0 + jo + 8))) + (3 * (((load64(am + jo - 8) + load64(am + jo + 8))
+                          + load64(ap + jo - 8)) + load64(ap + jo + 8)));
+                    fb = (4 * ((((load64(b0 + jo) + load64(bm + jo)) + load64(bp + jo)) + load64(b0 + jo - 8))
+                        + load64(b0 + jo + 8))) + (3 * (((load64(bm + jo - 8) + load64(bm + jo + 8))
+                          + load64(bp + jo - 8)) + load64(bp + jo + 8)));
+                }
+                var v = (fa * load16(crow + (x * 2))) + fb;
+                store64(orow + (x * 8), av1_round2(v, sh));   # SGR_BITS + shift - RST_BITS
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        base = (base + hk) + 2;
+        k = k + 1;
+    }
+    return 0;
+}
+
+# libaom's signed_rounded_divide: the quotient rounded half away from zero (C's truncating division)
+fn av1_enc_lr_rdiv(dividend, divisor): i64 {
+    if (dividend < 0) { return (dividend - (divisor / 2)) / divisor; }
+    return (dividend + (divisor / 2)) / divisor;
+}
+# get_proj_subspace's division of a 2x2 solve: dividend * 2^SGRPROJ_PRJ_BITS / det, or dividend / ( det / 2^7 ) when
+# the scaling would overflow (libaom's guard). A det below 2^7 there is ill-posed: 0.
+fn av1_enc_lr_pdiv(div, det): i64 {
+    if (((div > 0) && (div > 72057594037927935)) || ((div < 0) && (div < (0 - 72057594037927936)))) {
+        if ((det / 128) == 0) { return 0; }
+        return av1_enc_lr_rdiv(div, det / 128);
+    }
+    return av1_enc_lr_rdiv(div * 128, det);
+}
+# The projection fitted to the source over the rect [x0, x1) x [y0, y1) for `set` (flt0 / flt1 of it in lp), as
+# libaom's get_proj_subspace then encode_xq: out = { xqd0, xqd1 }
+fn av1_enc_lr_fit(lp, x0, y0, x1, y1, set, out): i64 {
+    var w = load64(lp + AV1ELP_W);
+    var f0 = load64(lp + AV1ELP_FLT0);
+    var f1 = load64(lp + AV1ELP_FLT1);
+    var src = load64(lp + AV1ELP_SRC);
+    var cdef = load64(lp + AV1ELP_CDEF);
+    var pl = load64(lp + AV1ELP_PL);
+    var ss = dr_frame_plane_stride(src, pl) * 2;
+    var cs = dr_frame_plane_stride(cdef, pl) * 2;
+    var h00 = 0;
+    var h01 = 0;
+    var h11 = 0;
+    var c0 = 0;
+    var c1 = 0;
+    var y = y0;
+    while (y < y1) {
+        var srow = dr_frame_plane_ptr(src, pl) + (y * ss);
+        var crow = dr_frame_plane_ptr(cdef, pl) + (y * cs);
+        var frow = (y * w) * 8;
+        var x = x0;
+        while (x < x1) {
+            var u = load16(crow + (x * 2)) << 4;
+            var sv = (load16(srow + (x * 2)) << 4) - u;
+            var e0 = load64(f0 + frow + (x * 8)) - u;
+            var e1 = load64(f1 + frow + (x * 8)) - u;
+            h00 = h00 + (e0 * e0);
+            h11 = h11 + (e1 * e1);
+            h01 = h01 + (e0 * e1);
+            c0 = c0 + (e0 * sv);
+            c1 = c1 + (e1 * sv);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var size = (x1 - x0) * (y1 - y0);
+    h00 = h00 / size;
+    h01 = h01 / size;
+    h11 = h11 / size;
+    c0 = c0 / size;
+    c1 = c1 / size;
+    var xq0 = 0;
+    var xq1 = 0;
+    var r0 = av1_lr_sgr_params(set, 0);
+    var r1 = av1_lr_sgr_params(set, 2);
+    if (r0 == 0) {
+        if (h11 != 0) { xq1 = av1_enc_lr_rdiv(c1 * 128, h11); }
+    } else {
+        if (r1 == 0) {
+            if (h00 != 0) { xq0 = av1_enc_lr_rdiv(c0 * 128, h00); }
+        } else {
+            var det = (h00 * h11) - (h01 * h01);
+            if (det != 0) {
+                xq0 = av1_enc_lr_pdiv((h11 * c0) - (h01 * c1), det);
+                xq1 = av1_enc_lr_pdiv((h00 * c1) - (h01 * c0), det);
+            }
+        }
+    }
+    # encode_xq: the weights as coded (Sgrproj_Xqd_Min / Max)
+    if (r0 == 0) {
+        store64(out, 0);
+        store64(out + 8, av1_clip3(0 - 32, 95, 128 - xq1));
+    } else {
+        var q0 = av1_clip3(0 - 96, 31, xq0);
+        store64(out, q0);
+        if (r1 == 0) {
+            store64(out + 8, av1_clip3(0 - 32, 95, 128 - q0));
+        } else {
+            store64(out + 8, av1_clip3(0 - 32, 95, (128 - q0) - xq1));
+        }
+    }
+    return 0;
+}
+# The error of the rect restored with (set, xqd0, xqd1): the decoder's output (7.17.2's projection, rounded and
+# clipped) against the source, summed squared
+fn av1_enc_lr_err(lp, x0, y0, x1, y1, set, xqd0, xqd1): i64 {
+    var xq0 = xqd0;
+    var xq1 = (128 - xqd0) - xqd1;                         # av1_decode_xq
+    if (av1_lr_sgr_params(set, 0) == 0) {
+        xq0 = 0;
+        xq1 = 128 - xqd1;
+    } else {
+        if (av1_lr_sgr_params(set, 2) == 0) { xq1 = 0; }
+    }
+    var w = load64(lp + AV1ELP_W);
+    var f0 = load64(lp + AV1ELP_FLT0);
+    var f1 = load64(lp + AV1ELP_FLT1);
+    var src = load64(lp + AV1ELP_SRC);
+    var cdef = load64(lp + AV1ELP_CDEF);
+    var pl = load64(lp + AV1ELP_PL);
+    var ss = dr_frame_plane_stride(src, pl) * 2;
+    var cs = dr_frame_plane_stride(cdef, pl) * 2;
+    var mx = (1 << load64(lp + AV1ELP_BD)) - 1;
+    var err = 0;
+    var y = y0;
+    while (y < y1) {
+        var srow = dr_frame_plane_ptr(src, pl) + (y * ss);
+        var crow = dr_frame_plane_ptr(cdef, pl) + (y * cs);
+        var frow = (y * w) * 8;
+        var x = x0;
+        while (x < x1) {
+            var d = load16(crow + (x * 2));
+            var u = d << 4;
+            var v = (xq0 * (load64(f0 + frow + (x * 8)) - u)) + (xq1 * (load64(f1 + frow + (x * 8)) - u));
+            var o = d + ((v + 1024) >>> 11);                 # Round2( u << 7 + v, RST_BITS + PRJ_BITS )
+            if (o < 0) { o = 0; }
+            if (o > mx) { o = mx; }
+            var e = o - load16(srow + (x * 2));
+            err = err + (e * e);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return err;
+}
+# The rect unrestored: its CDEF output against the source, summed squared
+fn av1_enc_lr_none(lp, x0, y0, x1, y1): i64 {
+    var src = load64(lp + AV1ELP_SRC);
+    var cdef = load64(lp + AV1ELP_CDEF);
+    var pl = load64(lp + AV1ELP_PL);
+    var ss = dr_frame_plane_stride(src, pl) * 2;
+    var cs = dr_frame_plane_stride(cdef, pl) * 2;
+    var err = 0;
+    var y = y0;
+    while (y < y1) {
+        var srow = dr_frame_plane_ptr(src, pl) + (y * ss);
+        var crow = dr_frame_plane_ptr(cdef, pl) + (y * cs);
+        var x = x0;
+        while (x < x1) {
+            var e = load16(crow + (x * 2)) - load16(srow + (x * 2));
+            err = err + (e * e);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return err;
+}
+# libaom's finer_search_pixel_proj_error from start_step 2: each weight the set uses moved by the step while that
+# lowers (or keeps) the error, the step halved to 1 — as written, a move down ends that step's pass over the weights.
+# xqd (2 i64) in and out; returns its error. A set with no second pass keeps xqd1 the decoder's derivation of xqd0.
+fn av1_enc_lr_finer(lp, x0, y0, x1, y1, set, xqd): i64 {
+    var err = av1_enc_lr_err(lp, x0, y0, x1, y1, set, load64(xqd), load64(xqd + 8));
+    var r0 = av1_lr_sgr_params(set, 0);
+    var r1 = av1_lr_sgr_params(set, 2);
+    var s = AV1ENCLR_STEP;
+    while (s >= 1) {
+        var p = 0;
+        var done = 0;
+        while ((p < 2) && (done == 0)) {
+            var used = 1;
+            if (((r0 == 0) && (p == 0)) || ((r1 == 0) && (p == 1))) { used = 0; }
+            if (used) {
+                var mn = 0 - 96;
+                var mx = 31;
+                if (p == 1) {
+                    mn = 0 - 32;
+                    mx = 95;
+                }
+                var at = xqd + (p * 8);
+                var skip = 0;
+                var go = 1;
+                while (go) {
+                    go = 0;
+                    if ((load64(at) - s) >= mn) {
+                        store64(at, load64(at) - s);
+                        var e2 = av1_enc_lr_err(lp, x0, y0, x1, y1, set, load64(xqd), load64(xqd + 8));
+                        if (e2 > err) {
+                            store64(at, load64(at) + s);
+                        } else {
+                            err = e2;
+                            skip = 1;
+                            if (s == AV1ENCLR_STEP) { go = 1; }
+                        }
+                    }
+                }
+                if (skip) {
+                    done = 1;
+                } else {
+                    go = 1;
+                    while (go) {
+                        go = 0;
+                        if ((load64(at) + s) <= mx) {
+                            store64(at, load64(at) + s);
+                            var e3 = av1_enc_lr_err(lp, x0, y0, x1, y1, set, load64(xqd), load64(xqd + 8));
+                            if (e3 > err) {
+                                store64(at, load64(at) - s);
+                            } else {
+                                err = e3;
+                                if (s == AV1ENCLR_STEP) { go = 1; }
+                            }
+                        }
+                    }
+                }
+            }
+            p = p + 1;
+        }
+        s = s >> 1;
+    }
+    if ((r0 != 0) && (r1 == 0)) { store64(xqd + 8, av1_clip3(0 - 32, 95, 128 - load64(xqd))); }
+    return err;
+}
+
+# Unit (ur, uc) of a size-`size` grid of urows x ucols units over the plane: out = { x0, y0, x1, y1 }, the samples the
+# decoder restores with it (7.17.2: unit rows start RESTORATION_UNIT_OFFSET >> subY above their multiple of the size,
+# the last row and column take what remains)
+fn av1_enc_lr_unit_rect(lp, size, urows, ucols, ur, uc, out): i64 {
+    var off = 8 >> load64(lp + AV1ELP_SUBY);
+    store64(out, uc * size);
+    store64(out + 8, av1_max(0, (ur * size) - off));
+    var x1 = (uc + 1) * size;
+    if (uc == (ucols - 1)) { x1 = load64(lp + AV1ELP_W); }
+    var y1 = ((ur + 1) * size) - off;
+    if (ur == (urows - 1)) { y1 = load64(lp + AV1ELP_H); }
+    store64(out + 16, x1);
+    store64(out + 24, y1);
+    return 0;
+}
+
+# One plane's statistics for every size of sizes[0..nz): per unit its unrestored error, then for each set its error
+# and weights (AV1ENCLR_STAT i64), into stats[z]. Each set's box filters run once over the plane, for every size.
+fn av1_enc_lr_plane_stats(lp, sizes, nz, stats): i64 {
+    var w = load64(lp + AV1ELP_W);
+    var h = load64(lp + AV1ELP_H);
+    var rc[32];   # 32 bytes: a unit's rect (4 i64)
+    var xqd[16];  # 16 bytes: its weights (2 i64)
+    av1_enc_lr_boxes(lp);
+    var z = 0;
+    while (z < nz) {
+        var size = load64(sizes + (z * 8));
+        var urows = av1_lr_count_units(size, h);
+        var ucols = av1_lr_count_units(size, w);
+        var st = load64(stats + (z * 8));
+        var u = 0;
+        while (u < (urows * ucols)) {
+            av1_enc_lr_unit_rect(lp, size, urows, ucols, u / ucols, u % ucols, &rc);
+            store64(st + (u * AV1ENCLR_STAT * 8), av1_enc_lr_none(lp, load64(&rc), load64(&rc + 8), load64(&rc + 16),
+                load64(&rc + 24)));
+            u = u + 1;
+        }
+        z = z + 1;
+    }
+    var set = 0;
+    while (set < AV1ENCLR_SETS) {
+        av1_enc_lr_filter(lp, set, 0, load64(lp + AV1ELP_FLT0));
+        av1_enc_lr_filter(lp, set, 1, load64(lp + AV1ELP_FLT1));
+        z = 0;
+        while (z < nz) {
+            var size2 = load64(sizes + (z * 8));
+            var urows2 = av1_lr_count_units(size2, h);
+            var ucols2 = av1_lr_count_units(size2, w);
+            var st2 = load64(stats + (z * 8));
+            var u2 = 0;
+            while (u2 < (urows2 * ucols2)) {
+                av1_enc_lr_unit_rect(lp, size2, urows2, ucols2, u2 / ucols2, u2 % ucols2, &rc);
+                var rx0 = load64(&rc);
+                var ry0 = load64(&rc + 8);
+                var rx1 = load64(&rc + 16);
+                var ry1 = load64(&rc + 24);
+                av1_enc_lr_fit(lp, rx0, ry0, rx1, ry1, set, &xqd);
+                var e = av1_enc_lr_finer(lp, rx0, ry0, rx1, ry1, set, &xqd);
+                var at = st2 + (((u2 * AV1ENCLR_STAT) + 1 + (set * 3)) * 8);
+                store64(at, e);
+                store64(at + 8, load64(&xqd));
+                store64(at + 16, load64(&xqd + 8));
+                u2 = u2 + 1;
+            }
+            z = z + 1;
+        }
+        set = set + 1;
+    }
+    return 0;
+}
+
+# The bits (AV1_COST_SHIFT units) the writer codes unit (ur, uc) of `plane` with, as params holds it, under ncc's
+# CDFs (unadapted: an estimator); the RefSgrXqd predictor advances as a decoder's would
+fn av1_enc_lr_unit_bits(est, ncc, params, plane, ur, uc): i64 {
+    av1_sym_enc_set_cost(est, 0);
+    av1_write_lr_unit(est, ncc, params, plane, ur, uc);
+    return av1_sym_enc_cost(est);
+}
+# One plane at one size, its frame type RESTORE_SGRPROJ in params (search_sgrproj, unit by unit in coding order):
+# each unit RESTORE_SGRPROJ with its best set, or RESTORE_NONE, by RDCOST, written into params' grids. out = { the
+# restoration bits, the error, the error unrestored }.
+fn av1_enc_lr_plane_rd(lp, ec, ncc, est, params, plane, st, mi_rows, mi_cols, sb_bsize, out): i64 {
+    var rdmult = load64(ec + AV1EC_RDMULT);
+    var bd = load64(lp + AV1ELP_BD);
+    var ucols = av1_lr_ucols_of(params, plane);
+    var sb4 = av1_num_4x4_w(sb_bsize);
+    var bits = 0;
+    var sse = 0;
+    var none = 0;
+    var ur4[32];   # 32 bytes: a superblock's unit range (4 i64)
+    var r = 0;
+    while (r < mi_rows) {
+        var c = 0;
+        while (c < mi_cols) {
+            av1_lr_sb_units(params, plane, r, c, sb_bsize, 0, AV1_SUPERRES_NUM, &ur4);
+            var ur = load64(&ur4);
+            while (ur < load64(&ur4 + 8)) {
+                var uc = load64(&ur4 + 16);
+                while (uc < load64(&ur4 + 24)) {
+                    var ub = st + (((ur * ucols) + uc) * AV1ENCLR_STAT * 8);
+                    var sse_n = load64(ub);
+                    var bset = 0;
+                    var berr = load64(ub + 8);
+                    var k = 1;
+                    while (k < AV1ENCLR_SETS) {
+                        if (load64(ub + ((1 + (k * 3)) * 8)) < berr) {
+                            berr = load64(ub + ((1 + (k * 3)) * 8));
+                            bset = k;
+                        }
+                        k = k + 1;
+                    }
+                    av1_lr_type_set(params, plane, ur, uc, AV1_RESTORE_NONE);
+                    var b0 = av1_enc_lr_unit_bits(est, ncc, params, plane, ur, uc);
+                    var ref0 = av1_lr_refx_get(params, plane, 0);
+                    var ref1 = av1_lr_refx_get(params, plane, 1);
+                    av1_lr_type_set(params, plane, ur, uc, AV1_RESTORE_SGRPROJ);
+                    av1_lr_sgrset_set(params, plane, ur, uc, bset);
+                    av1_lr_sgrxqd_set(params, plane, ur, uc, load64(ub + ((2 + (bset * 3)) * 8)),
+                      load64(ub + ((3 + (bset * 3)) * 8)));
+                    var b1 = av1_enc_lr_unit_bits(est, ncc, params, plane, ur, uc);
+                    var j0 = av1_rd_cost(rdmult, b0, av1_rd_dist(sse_n, bd));
+                    var j1 = av1_rd_cost(rdmult, b1, av1_rd_dist(berr, bd));
+                    if (j1 < j0) {
+                        bits = bits + b1;
+                        sse = sse + berr;
+                    } else {
+                        av1_lr_refx_set(params, plane, 0, ref0);
+                        av1_lr_refx_set(params, plane, 1, ref1);
+                        av1_lr_type_set(params, plane, ur, uc, AV1_RESTORE_NONE);
+                        bits = bits + b0;
+                        sse = sse + sse_n;
+                    }
+                    none = none + sse_n;
+                    uc = uc + 1;
+                }
+                ur = ur + 1;
+            }
+            c = c + sb4;
+        }
+        r = r + sb4;
+    }
+    store64(out, bits);
+    store64(out + 8, sse);
+    store64(out + 16, none);
+    return 0;
+}
+
+# libaom's loop over the unit sizes, largest first (av1_pick_filter_restoration), on each size's cost cost[ z ] and
+# whether any plane restores at it any[ z ]: a size is kept when strictly cheaper than the size kept before it; the loop
+# ends at the first size no cheaper ("the next size down will likely be even worse"), and after keeping a size at
+# which no plane restores ("we likely won't find any good filters at a smaller size either"). The index kept.
+fn av1_enc_lr_size_pick(cost, any, nz): i64 {
+    var best = AV1ENC_J_MAX;
+    var bz = 0;
+    var z = 0;
+    while (z < nz) {
+        if (load64(cost + (z * 8)) >= best) { return bz; }
+        best = load64(cost + (z * 8));
+        bz = z;
+        if (load64(any + (z * 8)) == 0) { return bz; }
+        z = z + 1;
+    }
+    return bz;
+}
+
+# THE SEARCH: on the coded tile's frame, deblocked at fh's levels and CDEF-filtered at its strengths (the planes put
+# back after), fh's lr_params set, and the Av1LrParams the frame restores with at *out_params (0 when it restores
+# nothing): the parameters the decoder's frame end applies (AV1FDEC_LR_PARAMS) and the log's replay codes. DR_OK or
+# the error.
+fn av1_enc_lr_pick(ec, tile, s, fh, src, out_params): i64 {
+    store64(out_params, 0);
+    var frame = load64(tile + AV1TILE_FRAME);
+    var np = dr_frame_num_planes(frame);
+    var bd = dr_frame_bit_depth(frame);
+    var uw = av1_fh_upscaled_width(fh);
+    var fhh = av1_fh_frame_height(fh);
+    var mi_rows = load64(tile + AV1TILE_MI_ROWS);
+    var mi_cols = load64(tile + AV1TILE_MI_COLS);
+    var sb_bsize = AV1ENC_BLOCK_64X64;
+    if (load64(tile + AV1TILE_SB128) != 0) { sb_bsize = AV1ENC_BLOCK_128X128; }
+    # the frame as the decoder restores it: deblocked, then CDEF-filtered — the planes saved first and put back after
+    var saves[24];   # 24 bytes: a copy of each plane (3 i64)
+    var p = 0;
+    while (p < np) {
+        var sv = dr_alloc(av1_enc_plane_size(frame, p));
+        if (sv == 0) { return DR_ERR_OOM; }
+        dr_copy(sv, av1_enc_plane_buf(frame, p), av1_enc_plane_size(frame, p));
+        store64(&saves + (p * 8), sv);
+        p = p + 1;
+    }
+    var de = av1_deblock(tile, fh);
+    if (de != DR_OK) { return de; }
+    var cdef = frame;
+    if (av1_seq_enable_cdef(s) != 0) {
+        var cerr = 0;
+        cdef = av1_cdef_frame_new(frame, &cerr);
+        if (cdef == 0) { return DR_ERR_OOM; }
+        var ce = av1_cdef_process(frame, cdef, fh, tile);
+        if (ce != DR_OK) { return ce; }
+    }
+    # the unit sizes: 256 down to the superblock's, stopping where a size divides every plane as the last did (its
+    # cost could only equal the last's, which ends libaom's search)
+    var sizes = dr_alloc(AV1ENCLR_SIZES * 8);
+    var stats = dr_alloc(np * AV1ENCLR_SIZES * 8);   # [plane][size]: the size's statistics
+    var lp = av1_enc_lr_plane_new(av1_round2(uw, 0), fhh);
+    var est = av1_sym_enc_est_new();
+    if ((sizes == 0) || (stats == 0) || (lp == 0) || (est == 0)) { return DR_ERR_OOM; }
+    var minsz = 64;
+    if (sb_bsize == AV1ENC_BLOCK_128X128) { minsz = 128; }
+    var nz = 0;
+    var size = 256;
+    while (size >= minsz) {
+        var same = 0;
+        if (nz > 0) {
+            same = 1;
+            p = 0;
+            while (p < np) {
+                av1_enc_lr_plane_set(lp, frame, cdef, src, p);
+                var pw = load64(lp + AV1ELP_W);
+                var ph = load64(lp + AV1ELP_H);
+                var last = load64(sizes + ((nz - 1) * 8));
+                if ((av1_lr_count_units(size, pw) != av1_lr_count_units(last, pw))
+                  || (av1_lr_count_units(size, ph) != av1_lr_count_units(last, ph))) {
+                    same = 0;
+                }
+                p = p + 1;
+            }
+        }
+        if (same) {
+            size = 0;
+        } else {
+            store64(sizes + (nz * 8), size);
+            nz = nz + 1;
+            size = size >> 1;
+        }
+    }
+    p = 0;
+    while (p < np) {
+        av1_enc_lr_plane_set(lp, frame, cdef, src, p);
+        var z = 0;
+        while (z < nz) {
+            var n = av1_lr_count_units(load64(sizes + (z * 8)), load64(lp + AV1ELP_W))
+            * av1_lr_count_units(load64(sizes + (z * 8)), load64(lp + AV1ELP_H));
+            var sa = dr_alloc(n * AV1ENCLR_STAT * 8);
+            if (sa == 0) { return DR_ERR_OOM; }
+            store64(stats + (((p * AV1ENCLR_SIZES) + z) * 8), sa);
+            z = z + 1;
+        }
+        av1_enc_lr_plane_stats(lp, sizes, nz, stats + (p * AV1ENCLR_SIZES * 8));
+        p = p + 1;
+    }
+    p = 0;
+    while (p < np) {
+        dr_copy(av1_enc_plane_buf(frame, p), load64(&saves + (p * 8)), av1_enc_plane_size(frame, p));
+        p = p + 1;
+    }
+    # libaom's size loop over the statistics: each plane's type by RDCOST, each size's cost the planes' sum
+    var ncc = load64(tile + AV1TILE_NCC);
+    var rdmult = load64(ec + AV1EC_RDMULT);
+    var pr[24];   # 24 bytes: a plane's (bits, error, error unrestored)
+    var zr = dr_alloc(5 * AV1ENCLR_SIZES * 8);   # per size: its cost, whether a plane restores, params, bits, error
+    if (zr == 0) { return DR_ERR_OOM; }
+    var none_all = 0;
+    var z2 = 0;
+    while (z2 < nz) {
+        var sz = load64(sizes + (z2 * 8));
+        var params = av1_lr_params_new(uw, fhh, np, dr_frame_subx(frame), dr_frame_suby(frame), 1);
+        if (params == 0) { return DR_ERR_OOM; }
+        av1_lr_ref_reset(params);
+        var tbits = 0;
+        var tsse = 0;
+        var tnone = 0;
+        var any = 0;
+        p = 0;
+        while (p < np) {
+            var pe = av1_lr_params_set_plane(params, p, AV1_RESTORE_SGRPROJ, sz);
+            if (pe != DR_OK) { return pe; }
+            av1_enc_lr_plane_set(lp, frame, cdef, src, p);
+            av1_enc_lr_plane_rd(lp, ec, ncc, est, params, p, load64(stats + (((p * AV1ENCLR_SIZES) + z2) * 8)),
+              mi_rows, mi_cols, sb_bsize, &pr);
+            var jn = av1_rd_cost(rdmult, 0, av1_rd_dist(load64(&pr + 16), bd));
+            var js = av1_rd_cost(rdmult, load64(&pr), av1_rd_dist(load64(&pr + 8), bd));
+            if (js < jn) {
+                any = 1;
+                tbits = tbits + load64(&pr);
+                tsse = tsse + load64(&pr + 8);
+            } else {
+                store64(params + AV1LRP_RTYPE + (p * 8), AV1_RESTORE_NONE);
+                tsse = tsse + load64(&pr + 16);
+            }
+            tnone = tnone + load64(&pr + 16);
+            p = p + 1;
+        }
+        none_all = tnone;
+        store64(zr + (z2 * 8), av1_rd_cost(rdmult, tbits, av1_rd_dist(tsse, bd)));
+        store64(zr + ((AV1ENCLR_SIZES + z2) * 8), any);
+        store64(zr + (((2 * AV1ENCLR_SIZES) + z2) * 8), params);
+        store64(zr + (((3 * AV1ENCLR_SIZES) + z2) * 8), tbits);
+        store64(zr + (((4 * AV1ENCLR_SIZES) + z2) * 8), tsse);
+        z2 = z2 + 1;
+    }
+    var zk = av1_enc_lr_size_pick(zr, zr + (AV1ENCLR_SIZES * 8), nz);
+    var bparams = 0;
+    if (load64(zr + ((AV1ENCLR_SIZES + zk) * 8)) != 0) { bparams = load64(zr + (((2 * AV1ENCLR_SIZES) + zk) * 8)); }
+    var bbits = load64(zr + (((3 * AV1ENCLR_SIZES) + zk) * 8));
+    var bsse = load64(zr + (((4 * AV1ENCLR_SIZES) + zk) * 8));
+    Av1_Enc_Lr_Sse = bsse;
+    Av1_Enc_Lr_None = none_all;
+    Av1_Enc_Lr_Bits = bbits;
+    Av1_Enc_Lr_Params = bparams;
+    # the header (5.9.20): each plane's type, and the unit size when any restores (chroma's the luma size)
+    var usize = 0;
+    if (bparams != 0) { usize = load64(bparams + AV1LRP_USIZE); }
+    p = 0;
+    while (p < 3) {
+        var rt = AV1_RESTORE_NONE;
+        if ((bparams != 0) && (p < np)) { rt = load64(bparams + AV1LRP_RTYPE + (p * 8)); }
+        store64(fh + AV1FH_FRAME_RESTORATION_TYPE + (p * 8), rt);
+        store64(fh + AV1FH_LR_SIZE + (p * 8), usize);
+        p = p + 1;
+    }
+    store64(fh + AV1FH_USES_LR, bparams != 0);
+    store64(out_params, bparams);
+    return DR_OK;
 }
 
 # --- h264_nal.cyr ---

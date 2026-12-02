@@ -724,35 +724,44 @@ fn av1_write_lr_unit(enc, ncc, params, plane, unit_row, unit_col): i64 {
 # by SuperresDenom / SUPERRES_NUM. Called from decode_tile (the wiring is the next
 # bite, roadmap.md); the paired av1_write_lr mirrors it for round-trip testing.
 # ================================================================
-fn av1_read_lr(sd, ncc, params, r, c, bsize, allow_intrabc, use_superres, superres_denom): i64 {
-    if (allow_intrabc) { return 0; }
+# The restoration units of `plane` a superblock at MI (r, c) of size bSize codes (5.11.57): units [ *out, out[ 1 ] )
+# of rows by [ out[ 2 ], out[ 3 ] ) of columns, empty when either is. read_lr, write_lr and the encoder's search
+# (src/av1_enc_lr.cyr, which costs the units in this order) all take them from here. `use_superres` scales the
+# horizontal unit range by SuperresDenom / SUPERRES_NUM.
+fn av1_lr_sb_units(params, plane, r, c, bsize, use_superres, superres_denom, out): i64 {
     var w = av1_num_4x4_w(bsize);
     var h = av1_num_4x4_h(bsize);
+    var subx = 0;
+    var suby = 0;
+    if (plane > 0) { subx = load64(params + AV1LRP_SUBX); suby = load64(params + AV1LRP_SUBY); }
+    var unit_size = load64(params + AV1LRP_USIZE + (plane * 8));
+    var unit_rows = load64(params + AV1LRP_UROWS + (plane * 8));
+    var unit_cols = load64(params + AV1LRP_UCOLS + (plane * 8));
+    var mi_sy = 4 >> suby;                            # MI_SIZE >> subY
+    store64(out, (((r * mi_sy) + unit_size) - 1) / unit_size);
+    store64(out + 8, av1_min(unit_rows, ((((r + h) * mi_sy) + unit_size) - 1) / unit_size));
+    var num = 4 >> subx;                              # MI_SIZE >> subX
+    var den = unit_size;
+    if (use_superres) {
+        num = (4 >> subx) * superres_denom;           # * SuperresDenom
+        den = unit_size * AV1_SUPERRES_NUM;
+    }
+    store64(out + 16, (((c * num) + den) - 1) / den);
+    store64(out + 24, av1_min(unit_cols, ((((c + w) * num) + den) - 1) / den));
+    return 0;
+}
+fn av1_read_lr(sd, ncc, params, r, c, bsize, allow_intrabc, use_superres, superres_denom): i64 {
+    if (allow_intrabc) { return 0; }
     var np = load64(params + AV1LRP_NP);
+    var u[32];   # 32 bytes: the unit range (4 i64)
     var plane = 0;
     while (plane < np) {
         if (load64(params + AV1LRP_RTYPE + (plane * 8)) != AV1_RESTORE_NONE) {
-            var subx = 0;
-            var suby = 0;
-            if (plane > 0) { subx = load64(params + AV1LRP_SUBX); suby = load64(params + AV1LRP_SUBY); }
-            var unit_size = load64(params + AV1LRP_USIZE + (plane * 8));
-            var unit_rows = load64(params + AV1LRP_UROWS + (plane * 8));
-            var unit_cols = load64(params + AV1LRP_UCOLS + (plane * 8));
-            var mi_sy = 4 >> suby;                            # MI_SIZE >> subY
-            var row_start = (((r * mi_sy) + unit_size) - 1) / unit_size;
-            var row_end = av1_min(unit_rows, ((((r + h) * mi_sy) + unit_size) - 1) / unit_size);
-            var num = 4 >> subx;                              # MI_SIZE >> subX
-            var den = unit_size;
-            if (use_superres) {
-                num = (4 >> subx) * superres_denom;           # * SuperresDenom
-                den = unit_size * AV1_SUPERRES_NUM;
-            }
-            var col_start = (((c * num) + den) - 1) / den;
-            var col_end = av1_min(unit_cols, ((((c + w) * num) + den) - 1) / den);
-            var ur = row_start;
-            while (ur < row_end) {
-                var uc = col_start;
-                while (uc < col_end) {
+            av1_lr_sb_units(params, plane, r, c, bsize, use_superres, superres_denom, &u);
+            var ur = load64(&u);
+            while (ur < load64(&u + 8)) {
+                var uc = load64(&u + 16);
+                while (uc < load64(&u + 24)) {
                     av1_read_lr_unit(sd, ncc, params, plane, ur, uc);
                     uc = uc + 1;
                 }
@@ -765,33 +774,16 @@ fn av1_read_lr(sd, ncc, params, r, c, bsize, allow_intrabc, use_superres, superr
 }
 fn av1_write_lr(enc, ncc, params, r, c, bsize, allow_intrabc, use_superres, superres_denom): i64 {
     if (allow_intrabc) { return 0; }
-    var w = av1_num_4x4_w(bsize);
-    var h = av1_num_4x4_h(bsize);
     var np = load64(params + AV1LRP_NP);
+    var u[32];   # 32 bytes: the unit range (4 i64)
     var plane = 0;
     while (plane < np) {
         if (load64(params + AV1LRP_RTYPE + (plane * 8)) != AV1_RESTORE_NONE) {
-            var subx = 0;
-            var suby = 0;
-            if (plane > 0) { subx = load64(params + AV1LRP_SUBX); suby = load64(params + AV1LRP_SUBY); }
-            var unit_size = load64(params + AV1LRP_USIZE + (plane * 8));
-            var unit_rows = load64(params + AV1LRP_UROWS + (plane * 8));
-            var unit_cols = load64(params + AV1LRP_UCOLS + (plane * 8));
-            var mi_sy = 4 >> suby;
-            var row_start = (((r * mi_sy) + unit_size) - 1) / unit_size;
-            var row_end = av1_min(unit_rows, ((((r + h) * mi_sy) + unit_size) - 1) / unit_size);
-            var num = 4 >> subx;
-            var den = unit_size;
-            if (use_superres) {
-                num = (4 >> subx) * superres_denom;
-                den = unit_size * AV1_SUPERRES_NUM;
-            }
-            var col_start = (((c * num) + den) - 1) / den;
-            var col_end = av1_min(unit_cols, ((((c + w) * num) + den) - 1) / den);
-            var ur = row_start;
-            while (ur < row_end) {
-                var uc = col_start;
-                while (uc < col_end) {
+            av1_lr_sb_units(params, plane, r, c, bsize, use_superres, superres_denom, &u);
+            var ur = load64(&u);
+            while (ur < load64(&u + 8)) {
+                var uc = load64(&u + 16);
+                while (uc < load64(&u + 24)) {
                     av1_write_lr_unit(enc, ncc, params, plane, ur, uc);
                     uc = uc + 1;
                 }

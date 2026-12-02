@@ -1,0 +1,743 @@
+# tests/av1_enc_lr.tcyr — the LOOP RESTORATION SEARCH (src/av1_enc_lr.cyr, 0.8.9 bite 7: AV1ENC_DECIDE_LOOP_RESTORATION)
+#
+# The search weighs only the decoder's own numbers, so the evidence is the decoder's restoration code (src/av1_lr.cyr,
+# which the published corpus holds bit-exact in make conformance) set against the search's:
+#   * its box filters over whole stripes are av1_lr_box_filter's over the decoder's 4x4 blocks, sample for sample, in
+#     every format and depth, across stripe boundaries where the frame before CDEF differs from the frame after it;
+#   * its error for a unit restored with any set and weights, beside units of others, is the error of
+#     av1_lr_process's output over that unit;
+#   * the least-squares weights are exact where the data is (synthetic box outputs the source is the exact
+#     projection of), and the refinement keeps them, or lowers the error from weights moved off them;
+#   * on every frame of every sequence below, the error the search reports is the reconstruction's, which the
+#     decoder outputs, and never above the frame's unrestored error; the bits it reports are what the writer codes
+#     for the restoration units it chose, against the frame's starting CDFs;
+#   * answers known by construction: a lossless frame codes no restoration (5.9.20), an exactly reconstructed one
+#     restores nothing (no filter lowers a zero error), and a blurred picture's restoration lowers its error.
+include "src/main.cyr"
+
+var Lt_Seed = 1;
+var Lt_Sb = 0;        # the superblock size the encodes below use: 0 = 64x64, 1 = 128x128
+var Lt_Decide = 0;    # what they decide (AV1ENC_DECIDE_*)
+fn lt_rnd(): i64 {
+    Lt_Seed = ((Lt_Seed * 1103515245) + 12345) & 2147483647;
+    return Lt_Seed >> 8;
+}
+# a w x h picture: kind 0 = LCG noise from seed; 1 = a gradient moved dx samples right; 2 = vertical bars 8 wide, a
+# quarter and three quarters of the range by turns; 3 = flat mid grey; 4 = the gradient with noise of amplitude 1 /
+# 16 of the range on it; 5 = a blurred noise field (each sample the mean of a 5x5 window of LCG noise); 6 = its left
+# half that field, its right half LCG noise; 8 = the left half the field, the right half flat mid grey
+fn lt_pic(w, h, np, subx, suby, bd, kind, dx, seed): i64 {
+    Lt_Seed = seed;
+    var e = 0;
+    var f = dr_frame_new(w, h, np, subx, suby, bd, 8, &e);
+    if (f == 0) { return 0; }
+    var maxv = (1 << bd) - 1;
+    var noise = 0;
+    if (kind >= 5) {
+        noise = dr_alloc((w + 4) * (h + 4) * 8);
+        if (noise == 0) { return 0; }
+        var i = 0;
+        while (i < ((w + 4) * (h + 4))) { store64(noise + (i * 8), lt_rnd() % (maxv + 1)); i = i + 1; }
+    }
+    var p = 0;
+    while (p < np) {
+        var sx = 0;
+        if (p > 0) { sx = subx; }
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var gx = x - (dx >> sx);
+                var v = (((gx * 3) + (y * 5) + (p * 40)) % (maxv + 1) + (maxv + 1)) % (maxv + 1);
+                if (kind == 0) { v = lt_rnd() % (maxv + 1); }
+                if (kind == 2) {
+                    v = (maxv + 1) >> 2;
+                    if ((((x << sx) >> 3) & 1) == 1) { v = (3 * (maxv + 1)) >> 2; }
+                }
+                if (kind == 3) { v = 1 << (bd - 1); }
+                if (kind == 4) { v = av1_clip3(0, maxv, v + ((lt_rnd() % ((maxv + 1) >> 4)) - ((maxv + 1) >> 5))); }
+                if ((kind >= 6) && ((x << sx) >= (w / 2))) {
+                    v = 1 << (bd - 1);
+                    if (kind == 6) { v = lt_rnd() % (maxv + 1); }
+                }
+                if ((kind == 5) || ((kind >= 6) && ((x << sx) < (w / 2)))) {
+                    var s = 0;
+                    var dy = 0;
+                    while (dy < 5) {
+                        var dxx = 0;
+                        while (dxx < 5) {
+                            s = s + load64(noise + (((((y + dy) % h) * (w + 4)) + ((x + dxx) % w)) * 8));
+                            dxx = dxx + 1;
+                        }
+                        dy = dy + 1;
+                    }
+                    v = s / 25;
+                }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# the sum of squared differences over every visible sample of every plane
+fn lt_sse(a, b): i64 {
+    var n = 0;
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        n = n + av1_rd_sse(a, b, p, 0, 0, dr_frame_plane_width(a, p), dr_frame_plane_height(a, p));
+        p = p + 1;
+    }
+    return n;
+}
+
+# ================================================================
+# The filter, the error and the fit against the decoder's restoration
+# ================================================================
+var Lt_Flt = 0;       # a plane's search output, and the decoder's 4x4 block output
+var Lt_Blk = 0;
+# every set and pass of the search's box filter over plane p of (curr, cdef) against av1_lr_box_filter over each 4x4
+# block the decoder restores (av1_lr_restore_block's geometry): the samples that differ, summed
+fn lt_filter_diff(curr, cdef, p): i64 {
+    var w = dr_frame_width(cdef);
+    var h = dr_frame_height(cdef);
+    var subx = 0;
+    var suby = 0;
+    if (p > 0) {
+        subx = dr_frame_subx(cdef);
+        suby = dr_frame_suby(cdef);
+    }
+    var pw = av1_round2(w, subx);
+    var ph = av1_round2(h, suby);
+    var lp = av1_enc_lr_plane_new(w, h);
+    if (lp == 0) { return 0 - 1; }
+    av1_enc_lr_plane_set(lp, curr, cdef, cdef, p);
+    av1_enc_lr_boxes(lp);
+    var bad = 0;
+    var set = 0;
+    while (set < 16) {
+        var pass = 0;
+        while (pass < 2) {
+            av1_enc_lr_filter(lp, set, pass, Lt_Flt);
+            var r = av1_lr_sgr_params(set, pass * 2);
+            var row = 0;
+            while ((row * 4) < h) {
+                var col = 0;
+                while ((col * 4) < w) {
+                    var ssy = ((((((row * 4) + 8) / 64) * 64) - 8) >>> suby);
+                    var sey = (ssy + (64 >> suby)) - 1;
+                    var x = (col * 4) >> subx;
+                    var y = (row * 4) >> suby;
+                    var bw = av1_min(4 >> subx, pw - x);
+                    var bh = av1_min(4 >> suby, ph - y);
+                    if (r != 0) {
+                        av1_lr_box_filter(curr, cdef, p, x, y, bw, bh, set, pass, Lt_Blk, pw - 1, ph - 1, ssy, sey);
+                    }
+                    var i = 0;
+                    while (i < bh) {
+                        var j = 0;
+                        while (j < bw) {
+                            var want = dr_frame_get(cdef, p, x + j, y + i) << 4;
+                            if (r != 0) { want = load64(Lt_Blk + (((i * bw) + j) * 8)); }
+                            if (load64(Lt_Flt + ((((y + i) * pw) + (x + j)) * 8)) != want) { bad = bad + 1; }
+                            j = j + 1;
+                        }
+                        i = i + 1;
+                    }
+                    col = col + 1;
+                }
+                row = row + 1;
+            }
+            pass = pass + 1;
+        }
+        set = set + 1;
+    }
+    return bad;
+}
+fn lt_filter_case(w, h, np, subx, suby, bd): i64 {
+    var curr = lt_pic(w, h, np, subx, suby, bd, 0, 0, (w * 7) + h);
+    var cdef = lt_pic(w, h, np, subx, suby, bd, 0, 0, (w * 13) + (h * 3) + 1);
+    if ((curr == 0) || (cdef == 0)) { return 0 - 1; }
+    var bad = 0;
+    var p = 0;
+    while (p < np) {
+        var d = lt_filter_diff(curr, cdef, p);
+        if (d < 0) { return d; }
+        bad = bad + d;
+        p = p + 1;
+    }
+    return bad;
+}
+fn test_lt_filter_exact() {
+    # noise before and after "CDEF" that differ: a sample from the wrong frame, row or stripe shows
+    assert_eq(lt_filter_case(70, 150, 3, 1, 1, 8), 0, "4:2:0 8-bit 70x150 (three stripes): the decoder's filter");
+    assert_eq(lt_filter_case(45, 77, 3, 1, 0, 10), 0, "4:2:2 10-bit 45x77: the decoder's filter");
+    assert_eq(lt_filter_case(33, 70, 3, 0, 0, 12), 0, "4:4:4 12-bit 33x70: the decoder's filter");
+    assert_eq(lt_filter_case(21, 139, 1, 1, 1, 8), 0, "monochrome 21x139: the decoder's filter");
+    assert_eq(lt_filter_case(9, 5, 3, 1, 1, 8), 0, "4:2:0 9x5, one stripe narrower than a block: the decoder's filter");
+}
+
+# every unit of a 64-unit grid over plane p restored, units of even (row + column) with (set, xqd0, xqd1) and odd ones
+# with (set2, xqd20, xqd21) — so which unit a row or column belongs to changes the decoder's output — the search's error
+# per unit against the error of the decoder's restoration of the whole frame over that unit's samples: the units that
+# differ
+fn lt_err_case(curr, cdef, src, p, set, xqd0, xqd1, set2, xqd20, xqd21): i64 {
+    var w = dr_frame_width(cdef);
+    var h = dr_frame_height(cdef);
+    var np = dr_frame_num_planes(cdef);
+    var params = av1_lr_params_new(w, h, np, dr_frame_subx(cdef), dr_frame_suby(cdef), 1);
+    if (params == 0) { return 0 - 1; }
+    if (av1_lr_params_set_plane(params, p, AV1_RESTORE_SGRPROJ, 64) != DR_OK) { return 0 - 1; }
+    var urows = load64(params + AV1LRP_UROWS + (p * 8));
+    var ucols = load64(params + AV1LRP_UCOLS + (p * 8));
+    var ur = 0;
+    while (ur < urows) {
+        var uc = 0;
+        while (uc < ucols) {
+            av1_lr_type_set(params, p, ur, uc, AV1_RESTORE_SGRPROJ);
+            if (((ur + uc) & 1) == 0) {
+                av1_lr_sgrset_set(params, p, ur, uc, set);
+                av1_lr_sgrxqd_set(params, p, ur, uc, xqd0, xqd1);
+            } else {
+                av1_lr_sgrset_set(params, p, ur, uc, set2);
+                av1_lr_sgrxqd_set(params, p, ur, uc, xqd20, xqd21);
+            }
+            uc = uc + 1;
+        }
+        ur = ur + 1;
+    }
+    var e = 0;
+    var lr = av1_cdef_frame_new(cdef, &e);
+    if (lr == 0) { return 0 - 1; }
+    if (av1_lr_process(curr, cdef, lr, params) != DR_OK) { return 0 - 1; }
+    var lp = av1_enc_lr_plane_new(w, h);
+    if (lp == 0) { return 0 - 1; }
+    av1_enc_lr_plane_set(lp, curr, cdef, src, p);
+    av1_enc_lr_boxes(lp);
+    var rc[32];   # 32 bytes: a unit's rect
+    var bad = 0;
+    var covered = 0;
+    var odd = 0;
+    while (odd < 2) {
+        var st = set;
+        var q0 = xqd0;
+        var q1 = xqd1;
+        if (odd) {
+            st = set2;
+            q0 = xqd20;
+            q1 = xqd21;
+        }
+        av1_enc_lr_filter(lp, st, 0, load64(lp + AV1ELP_FLT0));
+        av1_enc_lr_filter(lp, st, 1, load64(lp + AV1ELP_FLT1));
+        ur = 0;
+        while (ur < urows) {
+            var uc2 = 0;
+            while (uc2 < ucols) {
+                if (((ur + uc2) & 1) == odd) {
+                    av1_enc_lr_unit_rect(lp, 64, urows, ucols, ur, uc2, &rc);
+                    var x0 = load64(&rc);
+                    var y0 = load64(&rc + 8);
+                    var x1 = load64(&rc + 16);
+                    var y1 = load64(&rc + 24);
+                    var got = av1_enc_lr_err(lp, x0, y0, x1, y1, st, q0, q1);
+                    var want = av1_rd_sse(lr, src, p, x0, y0, x1 - x0, y1 - y0);
+                    if (got != want) { bad = bad + 1; }
+                    covered = covered + ((x1 - x0) * (y1 - y0));
+                }
+                uc2 = uc2 + 1;
+            }
+            ur = ur + 1;
+        }
+        odd = odd + 1;
+    }
+    if (covered != (load64(lp + AV1ELP_W) * load64(lp + AV1ELP_H))) { return 0 - 2; }
+    return bad;
+}
+fn lt_err_frames(w, h, np, subx, suby, bd): i64 {
+    var curr = lt_pic(w, h, np, subx, suby, bd, 1, 0, 1);
+    var cdef = lt_pic(w, h, np, subx, suby, bd, 4, 3, 5);
+    var src = lt_pic(w, h, np, subx, suby, bd, 0, 0, 9);
+    if ((curr == 0) || (cdef == 0) || (src == 0)) { return 0 - 1; }
+    var bad = 0;
+    var p = 0;
+    while (p < np) {
+        # both passes, a heavy pair of weights; r0 = 0 (sets 10..13); r1 = 0 (14, 15); the weights' extremes — each
+        # beside units of another set and weights
+        var r = lt_err_case(curr, cdef, src, p, 3, 0 - 50, 40, 15, 25, 95);
+        if (r < 0) { return r; }
+        bad = bad + r;
+        r = lt_err_case(curr, cdef, src, p, 11, 0, 0 - 20, 0, 0 - 96, 0 - 32);
+        if (r < 0) { return r; }
+        bad = bad + r;
+        r = lt_err_case(curr, cdef, src, p, 7, 31, 95, 3, 0 - 50, 40);
+        if (r < 0) { return r; }
+        bad = bad + r;
+        p = p + 1;
+    }
+    return bad;
+}
+fn test_lt_err_exact() {
+    assert_eq(lt_err_frames(150, 140, 3, 1, 1, 8), 0, "4:2:0 8-bit 150x140: each unit's error is the decoder's");
+    assert_eq(lt_err_frames(97, 70, 3, 1, 0, 10), 0, "4:2:2 10-bit 97x70: each unit's error is the decoder's");
+    assert_eq(lt_err_frames(70, 133, 3, 0, 0, 12), 0, "4:4:4 12-bit 70x133: each unit's error is the decoder's");
+    assert_eq(lt_err_frames(130, 66, 1, 1, 1, 8), 0, "monochrome 130x66: each unit's error is the decoder's");
+    # 4:2:0 chroma in two unit rows: a chroma unit row starts RESTORATION_UNIT_OFFSET >> 1 = 4 rows above its multiple
+    assert_eq(lt_err_frames(100, 200, 3, 1, 1, 8), 0, "4:2:0 100x200, chroma in two unit rows: the decoder's");
+}
+
+# The fit by construction. Synthetic box outputs over a 12-bit plane: at each sample, flt0 = u + 2048 a and flt1 = u +
+# 2048 b with a, b in { -1, 0, 1 } drawn independently (a = 0 where the set's first pass is off, b where its second
+# is), and the source d + xq0 a + xq1 b — exactly the decoder's projection of them with the weights (xq0, xq1)
+# av1_decode_xq makes of (xqd0, xqd1), so those weights restore the plane with no error at all. The least-squares fit
+# (get_proj_subspace, encode_xq) of such data is exact: it must give back (xqd0, xqd1); the refinement, started there,
+# must keep them (any one step raises the error) at error 0.
+fn lt_fit_case(set, xqd0, xqd1): i64 {
+    var w = 40;
+    var h = 24;
+    var r0 = av1_lr_sgr_params(set, 0);
+    var r1 = av1_lr_sgr_params(set, 2);
+    var xq0 = xqd0;
+    var xq1 = (128 - xqd0) - xqd1;
+    if (r0 == 0) {
+        xq0 = 0;
+        xq1 = 128 - xqd1;
+    }
+    if (r1 == 0) { xq1 = 0; }
+    var e = 0;
+    var cdef = dr_frame_new(w, h, 1, 1, 1, 12, 8, &e);
+    var src = dr_frame_new(w, h, 1, 1, 1, 12, 8, &e);
+    var lp = av1_enc_lr_plane_new(w, h);
+    if ((cdef == 0) || (src == 0) || (lp == 0)) { return 0 - 1; }
+    av1_enc_lr_plane_set(lp, cdef, cdef, src, 0);
+    Lt_Seed = (set * 977) + 5;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var d = 1000 + (lt_rnd() % 2000);
+            var a = (lt_rnd() % 3) - 1;
+            var b = (lt_rnd() % 3) - 1;
+            if (r0 == 0) { a = 0; }
+            if (r1 == 0) { b = 0; }
+            dr_frame_set(cdef, 0, x, y, d);
+            dr_frame_set(src, 0, x, y, (d + (xq0 * a)) + (xq1 * b));
+            store64(load64(lp + AV1ELP_FLT0) + (((y * w) + x) * 8), (d << 4) + (2048 * a));
+            store64(load64(lp + AV1ELP_FLT1) + (((y * w) + x) * 8), (d << 4) + (2048 * b));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var xqd[16];   # 16 bytes: the weights (2 i64)
+    av1_enc_lr_fit(lp, 0, 0, w, h, set, &xqd);
+    if ((load64(&xqd) != xqd0) || (load64(&xqd + 8) != xqd1)) { return 1; }
+    if (av1_enc_lr_finer(lp, 0, 0, w, h, set, &xqd) != 0) { return 2; }
+    if ((load64(&xqd) != xqd0) || (load64(&xqd + 8) != xqd1)) { return 3; }
+    # and one weight moved off them: the refinement brings the error down (never up) from there
+    var off = av1_enc_lr_err(lp, 0, 0, w, h, set, xqd0 + 3, xqd1);
+    store64(&xqd, xqd0 + 3);
+    var back = av1_enc_lr_finer(lp, 0, 0, w, h, set, &xqd);
+    if ((r0 != 0) && ((off == 0) || (back >= off))) { return 4; }
+    return 0;
+}
+fn test_lt_fit_known() {
+    assert_eq(lt_fit_case(2, 0 - 40, 30), 0, "set 2, both passes: the weights fitted exactly, kept at error 0");
+    assert_eq(lt_fit_case(9, 10, 0 - 10), 0, "set 9: fitted exactly");
+    assert_eq(lt_fit_case(0, 0 - 96, 95), 0, "set 0 at the weights' extremes: fitted exactly");
+    assert_eq(lt_fit_case(12, 0, 60), 0, "set 12 (r0 = 0): xqd1 fitted, xqd0 0");
+    assert_eq(lt_fit_case(14, 0 - 70, 95), 0, "set 14 (r1 = 0): xqd0 fitted, xqd1 its derivation");
+    assert_eq(lt_fit_case(15, 20, 95), 0, "set 15 (r1 = 0): fitted exactly");
+}
+
+# The refinement's walk, known in closed form. The same synthetic planes, the weights off the true ones by (D0, D1):
+# the error is the sum of ( D0 a - ( D0 + D1 ) b )^2 over the samples (a set with both passes: xq1 = 128 - xqd0 - xqd1
+# moves with both), of ( D0 a )^2 for a set with no second pass and of ( D1 b )^2 for one with no first. mode 0: a in
+# { -1, 1 }, b in { -1, 0, 1 }; mode 1: b = a, in { -1, 1 }. The refinement from (s0, s1): its weights at Lt_Q0 /
+# Lt_Q1, its error returned; Lt_B the samples with b != 0.
+var Lt_Q0 = 0;
+var Lt_Q1 = 0;
+var Lt_B = 0;
+fn lt_finer_case(set, mode, xqd0, xqd1, s0, s1): i64 {
+    var w = 40;
+    var h = 24;
+    var r0 = av1_lr_sgr_params(set, 0);
+    var r1 = av1_lr_sgr_params(set, 2);
+    var xq0 = xqd0;
+    var xq1 = (128 - xqd0) - xqd1;
+    if (r0 == 0) {
+        xq0 = 0;
+        xq1 = 128 - xqd1;
+    }
+    if (r1 == 0) { xq1 = 0; }
+    var e = 0;
+    var cdef = dr_frame_new(w, h, 1, 1, 1, 12, 8, &e);
+    var src = dr_frame_new(w, h, 1, 1, 1, 12, 8, &e);
+    var lp = av1_enc_lr_plane_new(w, h);
+    if ((cdef == 0) || (src == 0) || (lp == 0)) { return 0 - 1; }
+    av1_enc_lr_plane_set(lp, cdef, cdef, src, 0);
+    Lt_Seed = (set * 331) + mode + 7;
+    Lt_B = 0;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var d = 1000 + (lt_rnd() % 2000);
+            var a = ((lt_rnd() % 2) * 2) - 1;
+            var b = (lt_rnd() % 3) - 1;
+            if (mode == 1) { b = a; }
+            if (r0 == 0) { a = 0; }
+            if (r1 == 0) { b = 0; }
+            if (b != 0) { Lt_B = Lt_B + 1; }
+            dr_frame_set(cdef, 0, x, y, d);
+            dr_frame_set(src, 0, x, y, (d + (xq0 * a)) + (xq1 * b));
+            store64(load64(lp + AV1ELP_FLT0) + (((y * w) + x) * 8), (d << 4) + (2048 * a));
+            store64(load64(lp + AV1ELP_FLT1) + (((y * w) + x) * 8), (d << 4) + (2048 * b));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var xqd[16];   # 16 bytes: the weights (2 i64)
+    store64(&xqd, s0);
+    store64(&xqd + 8, s1);
+    var err = av1_enc_lr_finer(lp, 0, 0, w, h, set, &xqd);
+    Lt_Q0 = load64(&xqd);
+    Lt_Q1 = load64(&xqd + 8);
+    return err;
+}
+fn test_lt_finer_known() {
+    # a weight's error a pure square (one pass): steps of 2 while each is better, then of 1 — to the true weight,
+    # at each end of its range (Sgrproj_Xqd_Min / Max)
+    assert_eq(lt_finer_case(10, 0, 0, 95, 0, 85), 0, "set 10 (no first pass): xqd1 85 walks up to 95");
+    assert_eq(Lt_Q1, 95, "xqd1 = 95, its maximum");
+    assert_eq(lt_finer_case(10, 0, 0, 0 - 32, 0, 0 - 22), 0, "set 10: xqd1 -22 walks down to -32");
+    assert_eq(Lt_Q1, 0 - 32, "xqd1 = -32, its minimum");
+    assert_eq(lt_finer_case(14, 0, 31, 95, 21, 95), 0, "set 14 (no second pass): xqd0 21 walks up to 31");
+    assert_eq(Lt_Q0, 31, "xqd0 = 31, its maximum");
+    assert_eq(Lt_Q1, 95, "and xqd1 the decoder's derivation, Clip3( -32, 95, 128 - 31 )");
+    assert_eq(lt_finer_case(14, 0, 0 - 96, 95, 0 - 86, 95), 0, "set 14: xqd0 -86 walks down to -96");
+    assert_eq(Lt_Q0, 0 - 96, "xqd0 = -96, its minimum");
+    # libaom's loop as written: a step down that keeps or lowers the error ends that step size's pass over the weights.
+    # From (D0, D1) = (1, -1), error sum a^2 = N: at step 2 every move is worse; at step 1 D0 down to 0 leaves sum b^2,
+    # below N, and ends the pass — the second weight is never stepped back, so the walk stops one short of the truth
+    var e31 = lt_finer_case(2, 0, 0 - 40, 30, 0 - 39, 29);
+    assert((Lt_Q0 == (0 - 40)) && (Lt_Q1 == 29), "from (-39, 29): stops at (-40, 29), libaom's walk");
+    assert_eq(e31, Lt_B, "at error sum b^2");
+    assert(e31 > 0, "which is not 0");
+    # a tie is a move: with b = a the error does not depend on xqd0, so the step-2 walk goes down to -96 on ties, and
+    # step 1 back up one (a tie again), to -95
+    assert_eq(lt_finer_case(2, 1, 10, 30, 10, 30), 0, "b = a: error 0 all along xqd0");
+    assert_eq(Lt_Q0, 0 - 95, "the walk on ties: down to -96, back to -95");
+    assert_eq(Lt_Q1, 30, "xqd1 kept");
+}
+# libaom's size loop (av1_enc_lr_size_pick) on costs and restore flags, largest size first
+fn lt_pick3(c0, c1, c2, a0, a1, a2): i64 {
+    var t[48];   # 48 bytes: three costs, then three flags
+    store64(&t, c0);
+    store64(&t + 8, c1);
+    store64(&t + 16, c2);
+    store64(&t + 24, a0);
+    store64(&t + 32, a1);
+    store64(&t + 40, a2);
+    return av1_enc_lr_size_pick(&t, &t + 24, 3);
+}
+fn test_lt_size_pick() {
+    assert_eq(lt_pick3(10, 12, 5, 1, 1, 1), 0, "a size no cheaper ends the loop: 5 after 12 is never reached");
+    assert_eq(lt_pick3(10, 8, 5, 1, 1, 1), 2, "each cheaper: the smallest");
+    assert_eq(lt_pick3(10, 8, 9, 1, 1, 1), 1, "cheaper, then not: the middle");
+    assert_eq(lt_pick3(10, 10, 5, 1, 1, 1), 0, "an equal cost is no cheaper");
+    assert_eq(lt_pick3(10, 5, 1, 0, 1, 1), 0, "no plane restores at the largest: the loop ends there");
+    assert_eq(lt_pick3(10, 8, 5, 1, 0, 1), 1, "nor at the next: it ends there");
+    assert_eq(lt_pick3(10, 12, 5, 0, 1, 1), 0, "the largest kept, restoring nothing");
+}
+
+# ================================================================
+# The encoder with the search: every frame checked as it is made
+# ================================================================
+enum LtConst { LT_MAX = 8; }
+var Lt_Srcs = 0;      # LT_MAX pictures
+var Lt_Tus = 0;       # their temporal units
+var Lt_Lens = 0;
+var Lt_Recs = 0;      # their reconstructions
+var Lt_Err = 0;
+var Lt_Restored = 0;  # frames of the last lt_run that restore a plane
+var Lt_Planes = 0;    # and the planes they restore
+var Lt_Units = 0;     # the restoration units those planes code with the self-guided filter
+var Lt_None_Units = 0; # and with none
+var Lt_Size = 0;      # the unit size of the last frame that restores
+var Lt_Lower = 0;     # frames whose restoration lowered the error below the unrestored
+var Lt_Bad_Sse = 0;   # frames whose reported error is not the reconstruction's
+var Lt_Bad_Bits = 0;  # whose reported bits are not the writer's for the units chosen
+var Lt_Bad_Bound = 0; # whose error is above the unrestored
+var Lt_Lf_Lr = 0;     # frames that both deblock (a luma level above 0) and restore
+# the bits the writer codes for params' restoration units, in decode order, against default CDFs (an estimator)
+fn lt_lr_bits(params, w, h): i64 {
+    var est = av1_sym_enc_est_new();
+    var ncc = av1_ncdf_new();
+    if ((est == 0) || (ncc == 0)) { return 0 - 1; }
+    av1_lr_ref_reset(params);
+    var mi_rows = 2 * ((h + 7) >> 3);
+    var mi_cols = 2 * ((w + 7) >> 3);
+    var sb4 = 16;
+    var bs = AV1ENC_BLOCK_64X64;
+    if (Lt_Sb != 0) {
+        sb4 = 32;
+        bs = AV1ENC_BLOCK_128X128;
+    }
+    var r = 0;
+    while (r < mi_rows) {
+        var c = 0;
+        while (c < mi_cols) {
+            av1_write_lr(est, ncc, params, r, c, bs, 0, 0, AV1_SUPERRES_NUM);
+            c = c + sb4;
+        }
+        r = r + sb4;
+    }
+    return av1_sym_enc_cost(est);
+}
+# encode srcs[0..n) at q in blocks of bs, checking each frame's report as it comes; then decode every temporal unit
+# with a streaming decoder: 0 when each output is its reconstruction, else -1 encode, -2 decode, -3 output !=
+# reconstruction
+fn lt_run(n, q, bs): i64 {
+    Lt_Restored = 0;
+    Lt_Planes = 0;
+    Lt_Units = 0;
+    Lt_None_Units = 0;
+    Lt_Lower = 0;
+    Lt_Bad_Sse = 0;
+    Lt_Bad_Bits = 0;
+    Lt_Bad_Bound = 0;
+    Lt_Lf_Lr = 0;
+    var e = 0;
+    var enc = av1_encoder_new(q, bs, Lt_Sb, Lt_Decide, &e);
+    if (enc == 0) { Lt_Err = e; return 0 - 1; }
+    var k = 0;
+    while (k < n) {
+        var src = load64(Lt_Srcs + (k * 8));
+        var len = 0;
+        var rec = 0;
+        Av1_Enc_Lr_Params = 0;
+        Av1_Enc_Lr_Sse = 0 - 1;
+        var tu = av1_encoder_encode(enc, src, &len, &rec, &e);
+        if (tu == 0) { Lt_Err = e; return 0 - 1; }
+        store64(Lt_Tus + (k * 8), tu);
+        store64(Lt_Lens + (k * 8), len);
+        store64(Lt_Recs + (k * 8), rec);
+        if ((Lt_Decide & AV1ENC_DECIDE_LOOP_RESTORATION) && (q != 0)) {
+            if (Av1_Enc_Lr_Sse != lt_sse(rec, src)) { Lt_Bad_Sse = Lt_Bad_Sse + 1; }
+            if (Av1_Enc_Lr_Sse > Av1_Enc_Lr_None) { Lt_Bad_Bound = Lt_Bad_Bound + 1; }
+            if (Av1_Enc_Lr_Sse < Av1_Enc_Lr_None) { Lt_Lower = Lt_Lower + 1; }
+            var prm = Av1_Enc_Lr_Params;
+            if (prm != 0) {
+                Lt_Restored = Lt_Restored + 1;
+                if ((load64(enc + AV1E_LF) + load64(enc + AV1E_LF + 8)) != 0) { Lt_Lf_Lr = Lt_Lf_Lr + 1; }
+                Lt_Size = load64(prm + AV1LRP_USIZE);
+                var p = 0;
+                while (p < dr_frame_num_planes(src)) {
+                    if (load64(prm + AV1LRP_RTYPE + (p * 8)) == AV1_RESTORE_SGRPROJ) {
+                        Lt_Planes = Lt_Planes + 1;
+                        var u = 0;
+                        var nu = load64(prm + AV1LRP_UROWS + (p * 8)) * load64(prm + AV1LRP_UCOLS + (p * 8));
+                        while (u < nu) {
+                            if (load64(load64(prm + AV1LRP_TYPE + (p * 8)) + (u * 8)) == AV1_RESTORE_SGRPROJ) {
+                                Lt_Units = Lt_Units + 1;
+                            } else {
+                                Lt_None_Units = Lt_None_Units + 1;
+                            }
+                            u = u + 1;
+                        }
+                    }
+                    p = p + 1;
+                }
+                if (lt_lr_bits(prm, dr_frame_width(src), dr_frame_height(src)) != Av1_Enc_Lr_Bits) {
+                    Lt_Bad_Bits = Lt_Bad_Bits + 1;
+                }
+            } else {
+                if (Av1_Enc_Lr_Bits != 0) { Lt_Bad_Bits = Lt_Bad_Bits + 1; }
+            }
+        }
+        k = k + 1;
+    }
+    var dec = av1_decoder_new(0);
+    if (dec == 0) { return 0 - 4; }
+    k = 0;
+    while (k < n) {
+        var de = 0;
+        var out = av1_decoder_decode(dec, load64(Lt_Tus + (k * 8)), load64(Lt_Lens + (k * 8)), &de);
+        if ((out == 0) || (de != DR_OK)) { return 0 - 2; }
+        if (lt_sse(out, load64(Lt_Recs + (k * 8))) != 0) { return 0 - 3; }
+        k = k + 1;
+    }
+    return 0;
+}
+# n pictures of kind (lt_pic's, each moved 3 samples right of the last, a fresh seed each) into Lt_Srcs
+fn lt_seq(w, h, np, subx, suby, bd, kind, n): i64 {
+    var k = 0;
+    while (k < n) {
+        var pk = lt_pic(w, h, np, subx, suby, bd, kind, 3 * k, 101 + (k * 31));
+        if (pk == 0) { return 0 - 1; }
+        store64(Lt_Srcs + (k * 8), pk);
+        k = k + 1;
+    }
+    return 0;
+}
+# a sequence through lt_run: its result, or -5 when a frame's report broke (error, bits or bound)
+fn lt_case(w, h, np, subx, suby, bd, kind, n, q, bs): i64 {
+    if (lt_seq(w, h, np, subx, suby, bd, kind, n) != 0) { return 0 - 4; }
+    var r = lt_run(n, q, bs);
+    if (r != 0) { return r; }
+    if ((Lt_Bad_Sse + Lt_Bad_Bits + Lt_Bad_Bound) != 0) { return 0 - 5; }
+    return 0;
+}
+
+fn test_lt_known() {
+    var lr = AV1ENC_DECIDE_LOOP_RESTORATION;
+    var mr = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    # (1) lossless: 5.9.20 codes no lr_params, every picture back
+    if (lt_seq(48, 40, 3, 1, 1, 8, 0, 3) != 0) { assert(0, "pictures"); return 0; }
+    Lt_Decide = mr | lr;
+    assert_eq(lt_run(3, 0, AV1ENC_BLOCK_8X8), 0, "lossless with restoration on: decodes");
+    var k = 0;
+    while (k < 3) {
+        assert_eq(lt_sse(load64(Lt_Recs + (k * 8)), load64(Lt_Srcs + (k * 8))), 0, "lossless: the picture back");
+        k = k + 1;
+    }
+    # (2) flat grey at q160, reconstructed exactly: no restoration lowers a zero error, so none is coded
+    k = 0;
+    while (k < 2) {
+        store64(Lt_Srcs + (k * 8), lt_pic(64, 48, 3, 1, 1, 8, 3, 0, 1));
+        k = k + 1;
+    }
+    assert_eq(lt_run(2, 160, AV1ENC_BLOCK_16X16), 0, "flat grey with restoration: decodes");
+    assert_eq(Lt_Restored, 0, "flat grey: no frame restores");
+    assert_eq(Lt_Bad_Sse + Lt_Bad_Bits + Lt_Bad_Bound, 0, "and the reports hold");
+    # (3) a blurred noise field at q200 in 16x16 blocks: its blocks are flattened and the self-guided filter puts back
+    # what the blur left — the key frame restores, below its unrestored error, which the frame's report states
+    if (lt_seq(96, 80, 3, 1, 1, 8, 5, 1) != 0) { assert(0, "pictures"); return 0; }
+    Lt_Decide = lr;
+    assert_eq(lt_run(1, 200, AV1ENC_BLOCK_16X16), 0, "a blurred field at q200: decodes");
+    assert_eq(Lt_Restored, 1, "the key frame restores");
+    assert_eq(Lt_Lower, 1, "below its unrestored error");
+    assert_eq(Lt_Bad_Sse + Lt_Bad_Bits + Lt_Bad_Bound, 0, "the reports hold");
+    var e_lr = lt_sse(load64(Lt_Recs), load64(Lt_Srcs));
+    var none = Av1_Enc_Lr_None;
+    Lt_Decide = 0;
+    assert_eq(lt_run(1, 200, AV1ENC_BLOCK_16X16), 0, "without the bit");
+    assert_eq(lt_sse(load64(Lt_Recs), load64(Lt_Srcs)), none, "the unrestored error is the frame's without the bit");
+    assert(e_lr < none, "and the restored error below it");
+}
+# Restoration units: the sizes libaom's loop reaches, and units of one plane deciding apart. A picture whose halves
+# want different filtering — a blurred field beside LCG noise — takes units of 64 (its 256 x 128 luma in eight); a
+# blurred field beside flat grey takes units of 128, the flat half's luma unit coding RESTORE_NONE beside the field's
+# self-guided one; at 128x128 superblocks the smallest unit is 128.
+fn test_lt_units() {
+    Lt_Decide = AV1ENC_DECIDE_LOOP_RESTORATION;
+    assert_eq(lt_case(256, 128, 3, 1, 1, 8, 6, 1, 200, 6), 0, "a blurred field beside noise: decodes, reports hold");
+    assert_eq(Lt_Size, 64, "units of 64");
+    assert(Lt_Units > 3, "more than one self-guided unit in a plane");
+    assert_eq(lt_case(256, 128, 3, 1, 1, 8, 8, 1, 200, 6), 0, "a blurred field beside flat grey: decodes");
+    assert_eq(Lt_Size, 128, "units of 128");
+    var prm = Av1_Enc_Lr_Params;
+    assert((prm != 0) && (load64(prm + AV1LRP_UCOLS) == 2), "two luma units");
+    if (prm != 0) {
+        assert_eq(av1_lr_type_get(prm, 0, 0, 0), AV1_RESTORE_SGRPROJ, "the field's unit self-guided");
+        assert_eq(av1_lr_type_get(prm, 0, 0, 1), AV1_RESTORE_NONE, "the flat half's unit none");
+    }
+    Lt_Sb = 1;
+    assert_eq(lt_case(320, 192, 3, 1, 1, 8, 6, 1, 200, 6), 0, "128x128 superblocks, 320x192: decodes");
+    assert_eq(Lt_Size, 128, "units of 128, the smallest a 128x128 superblock allows");
+    assert(Lt_Units > 3, "and several of them");
+    # the picture that takes units of 64 at 64x64 superblocks: 64 cannot be coded at 128x128 ones (5.9.20)
+    assert_eq(lt_case(256, 128, 3, 1, 1, 8, 6, 1, 200, 6), 0, "128x128 superblocks, the picture of units of 64");
+    assert_eq(Lt_Size, 128, "units of 128, not 64");
+    Lt_Sb = 0;
+    Lt_Decide = 0;
+}
+# sequences with the search on decode to their reconstructions in every format, each frame's report holding
+fn test_lt_sequences() {
+    Lt_Decide = AV1ENC_DECIDE_LOOP_RESTORATION | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    assert_eq(lt_case(64, 64, 3, 1, 1, 8, 5, 3, 160, 9), 0, "restoration: 4:2:0 64x64 blurred field, q160");
+    assert_eq(lt_case(37, 23, 3, 1, 1, 8, 4, 3, 200, 3), 0, "restoration: 4:2:0 37x23 noisy gradient, q200");
+    assert_eq(lt_case(48, 40, 3, 1, 0, 10, 5, 3, 120, 6), 0, "restoration: 4:2:2 10-bit, q120");
+    assert_eq(lt_case(40, 72, 3, 0, 0, 12, 5, 3, 180, 3), 0, "restoration: 4:4:4 12-bit 40x72, q180");
+    assert_eq(lt_case(33, 17, 1, 1, 1, 8, 5, 3, 200, 6), 0, "restoration: monochrome 33x17, q200");
+    assert_eq(lt_case(64, 64, 1, 1, 1, 8, 5, 3, 200, 6), 0, "restoration: monochrome 64x64, q200");
+    assert(Lt_Restored > 0, "monochrome 64x64: a frame restores");
+    assert_eq(lt_case(150, 136, 3, 1, 1, 8, 5, 2, 200, 6), 0, "restoration: 150x136, three stripes, q200");
+    assert(Lt_Restored > 0, "150x136: a frame restores");
+    Lt_Sb = 1;
+    assert_eq(lt_case(136, 72, 3, 1, 1, 8, 5, 3, 200, 15), 0, "restoration: 128x128 superblocks, 136x72, q200");
+    Lt_Sb = 0;
+    # restoration of a frame the deblocker filters: each frame's report is only the reconstruction's if the search
+    # weighed the deblocked frame
+    Lt_Decide = AV1ENC_DECIDE_LOOP_RESTORATION | AV1ENC_DECIDE_LOOP_FILTER | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    assert_eq(lt_case(256, 128, 3, 1, 1, 8, 6, 2, 200, 9), 0, "restoration after deblocking, q200 in 32x32 blocks");
+    assert_eq(Lt_Lf_Lr, 2, "both frames deblocked and restored");
+    # restoration of the frame the deblocker and CDEF leave
+    Lt_Decide = AV1ENC_DECIDE_LOOP_RESTORATION | AV1ENC_DECIDE_CDEF | AV1ENC_DECIDE_LOOP_FILTER | AV1ENC_DECIDE_MOTION
+    | AV1ENC_DECIDE_REFS;
+    assert_eq(lt_case(256, 128, 3, 1, 1, 8, 6, 2, 200, 6), 0, "restoration after deblocking and CDEF, q200");
+    assert(Lt_Restored > 0, "a frame restores");
+    Lt_Decide = 16383;
+    av1_enc_set_verify(1);
+    assert_eq(lt_case(192, 128, 3, 1, 1, 8, 6, 2, 220, 9), 0, "restoration with every decision, q220");
+    assert(Lt_Restored > 0, "a frame restores");
+    assert_eq(Av1_Enc_Verify_Bad, 0, "the partition search's self-check holds with restoration on");
+    av1_enc_set_verify(0);
+    Lt_Decide = 0;
+}
+
+fn test_lt_refusals() {
+    var e = 0;
+    assert_eq(av1_encoder_new(40, 6, 0, 16384, &e), 0, "decide 16384 (no such decision) refused");
+    assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
+    var enc = av1_encoder_new(40, 6, 0, 16383, &e);
+    assert(enc != 0, "decide 16383, every decision, taken");
+}
+fn lt_oom_op(q): i64 {
+    var n = 0;
+    var e = 0;
+    var ivf = av1_encode_ivf(Lt_Srcs, 2, q, 3, Lt_Sb, Lt_Decide, &n, 0, &e);
+    if (ivf == 0) { return e; }
+    return DR_OK;
+}
+fn test_lt_oom() {
+    if (lt_seq(24, 16, 3, 1, 1, 8, 5, 2) != 0) { assert(0, "pictures"); return 0; }
+    Lt_Decide = AV1ENC_DECIDE_LOOP_RESTORATION | AV1ENC_DECIDE_MOTION;
+    var n = 0 - 1;
+    assert_eq(dr_alloc_sweep(&lt_oom_op, 200, &n), 0, "OOM sweep: two pictures, lossy, with restoration");
+    assert(n > 40, "the sweep failed more than forty allocations");
+    Lt_Decide = 0;
+}
+
+fn main() {
+    alloc_init();
+    if (av1_tables_init() != DR_OK) { return 1; }
+    Lt_Flt = dr_alloc(200 * 200 * 8);   # a plane's filter output (the largest plane below is 150 x 140)
+    Lt_Blk = dr_alloc(16 * 8);
+    Lt_Srcs = dr_alloc(LT_MAX * 8);
+    Lt_Tus = dr_alloc(LT_MAX * 8);
+    Lt_Lens = dr_alloc(LT_MAX * 8);
+    Lt_Recs = dr_alloc(LT_MAX * 8);
+    test_group("loop restoration search (0.8.9 bite 7): the filter and the error are the decoder's");
+    test_lt_filter_exact();
+    test_lt_err_exact();
+    test_group("loop restoration search: the fit, known by construction");
+    test_lt_fit_known();
+    test_group("loop restoration search: the refinement and the size loop, known answers");
+    test_lt_finer_known();
+    test_lt_size_pick();
+    test_group("loop restoration search: answers known by construction");
+    test_lt_known();
+    test_group("loop restoration search: unit sizes, units deciding apart");
+    test_lt_units();
+    test_group("loop restoration search: sequences in every format, each frame's report held");
+    test_lt_sequences();
+    test_group("loop restoration search: refusals and OOM");
+    test_lt_refusals();
+    test_lt_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

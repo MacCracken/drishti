@@ -66,6 +66,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_FILTER = 1024; # the interpolation filter: a SWITCHABLE frame, each block's by RD (0.8.9)
     AV1ENC_DECIDE_LOOP_FILTER = 2048; # every frame's deblocking levels, searched by SSE (0.8.9)
     AV1ENC_DECIDE_CDEF = 4096;   # CDEF: every frame's strengths and each 64x64's index, searched by RD (0.8.9)
+    AV1ENC_DECIDE_LOOP_RESTORATION = 8192; # loop restoration: each unit's self-guided filter, by RD (0.8.9)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_CAND_W        = 72;   # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
@@ -2673,6 +2674,9 @@ fn av1_enc_tile(tile, ec, target): i64 {
                     av1_enc_mv_avail_reset(tile, r, c, sb4, sb4);
                 }
             }
+            # where the superblock's restoration units go (5.11.57), for the loop restoration search that decides them
+            # after the tile (src/av1_enc_lr.cyr): a marker in the coder's symbol log, nothing when it does not log
+            av1_sym_enc_mark(load64(tile + AV1TILE_ENC), (r | (c << 16)) | (1 << 59));
             av1_enc_partition(tile, ec, r, c, sb_bsize, target, plan);
             c = c + sb4;
         }
@@ -2729,7 +2733,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 8192)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 16384)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -2773,6 +2777,7 @@ fn av1_enc_seq_for(src, sb128, decide, out_err): i64 {
     av1_seq_set_sb128(s, sb128);
     if (decide & (AV1ENC_DECIDE_YMODE | AV1ENC_DECIDE_INTRA)) { store64(s + AV1_SEQ_ENABLE_FILTER_INTRA, 1); }
     if (decide & AV1ENC_DECIDE_CDEF) { store64(s + AV1_SEQ_ENABLE_CDEF, 1); }
+    if (decide & AV1ENC_DECIDE_LOOP_RESTORATION) { store64(s + AV1_SEQ_ENABLE_RESTORATION, 1); }
     return s;
 }
 # src's format is the sequence's: its size, depth, planes and subsampling
@@ -2825,8 +2830,17 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
         if (((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_CDEF) != 0) && (av1_fh_coded_lossless(fh) == 0)
           && (av1_fh_allow_intrabc(fh) == 0)) {
             cdef_on = 1;
-            if (av1_sym_enc_log_start(enc, 4096) != DR_OK) { store64(out_err, DR_ERR_OOM); return 0; }
         }
+    }
+    # loop restoration (0.8.9): searched on a frame lr_params( ) codes for (5.9.20: not all lossless — drishti codes
+    # no superres, so CodedLossless — nor intra block copy), its units coded into the log's replay
+    var lr_on = 0;
+    if (((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_LOOP_RESTORATION) != 0) && (av1_fh_coded_lossless(fh) == 0)
+      && (av1_fh_allow_intrabc(fh) == 0)) {
+        lr_on = 1;
+    }
+    if (cdef_on || lr_on) {
+        if (av1_sym_enc_log_start(enc, 4096) != DR_OK) { store64(out_err, DR_ERR_OOM); return 0; }
     }
     if (intra == 0) {
         # libaom's multiplier for an ordinary inter frame (av1_enc_new set the key frame's)
@@ -2855,8 +2869,17 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     }
     var tlen = 0;
     var tbytes = 0;
-    if (cdef_on) {
-        tbytes = av1_enc_cdef_pick(ec, tile, fh, src, enc, &tlen, &err);   # the tile coded again with its cdef_idx
+    if (cdef_on || lr_on) {
+        # the filters the tile codes syntax for, decided on the coded frame, then the tile coded again from its log
+        err = DR_OK;
+        var gidx = 0;
+        if (cdef_on) { err = av1_enc_cdef_pick(ec, tile, fh, src, enc, &gidx); }
+        var lrp = 0;
+        if ((err == DR_OK) && lr_on) {
+            err = av1_enc_lr_pick(ec, tile, s, fh, src, &lrp);
+            store64(fdc + AV1FDEC_LR_PARAMS, lrp);      # what the frame end restores with
+        }
+        if (err == DR_OK) { tbytes = av1_enc_log_replay(tile, fh, enc, gidx, lrp, &tlen, &err); }
     } else {
         tbytes = av1_sym_enc_finish(enc, &tlen);
         err = av1_sym_enc_err(enc);
@@ -3177,19 +3200,19 @@ fn av1_enc_set_cdef_min_bits(b): i64 {
     Av1_Enc_Cdef_Min_Bits = b;
     return 0;
 }
-# The frame's CDEF (CDEF above): the search on the coded tile, fh's cdef_params and the tile's CdefIdx set, and the
-# tile's symbols coded again from enc's log with each marker's literal. Returns the tile's bytes (their count at
-# *out_len), or 0 with *out_err.
-fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
-    store64(out_err, DR_OK);
-    if (av1_sym_enc_err(enc) != DR_OK) { store64(out_err, av1_sym_enc_err(enc)); return 0; }
+# The frame's CDEF (CDEF above): the search on the coded tile, fh's cdef_params and the tile's CdefIdx set, and each
+# cdef_idx marker's index in enc's log, in log order, at *out_gidx (av1_enc_log_replay codes them). DR_OK or the
+# error.
+fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_gidx): i64 {
+    store64(out_gidx, 0);
+    if (av1_sym_enc_err(enc) != DR_OK) { return av1_sym_enc_err(enc); }
     var frame = load64(tile + AV1TILE_FRAME);
     var np = dr_frame_num_planes(frame);
     var nlog = av1_sym_enc_log_n(enc);
     var ng = 0;
     var i = 0;
     while (i < nlog) {
-        if ((av1_sym_enc_log_get(enc, i) >> 60) & 1) { ng = ng + 1; }
+        if (av1_enc_log_kind(av1_sym_enc_log_get(enc, i)) == 1) { ng = ng + 1; }
         i = i + 1;
     }
     var tags = dr_alloc((ng + 1) * 8);
@@ -3201,15 +3224,14 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
     var scr_err = 0;
     var scr = av1_cdef_frame_new(frame, &scr_err);
     if ((tags == 0) || (gidx == 0) || (my == 0) || (muv == 0) || (tot == 0) || (lev == 0) || (scr == 0)) {
-        store64(out_err, DR_ERR_OOM);
-        return 0;
+        return DR_ERR_OOM;
     }
     var g = 0;
     i = 0;
     while (i < nlog) {
         var v = av1_sym_enc_log_get(enc, i);
-        if ((v >> 60) & 1) {
-            store64(tags + (g * 8), v & ((1 << 60) - 1));
+        if (av1_enc_log_kind(v) == 1) {
+            store64(tags + (g * 8), v & ((1 << 59) - 1));
             g = g + 1;
         }
         i = i + 1;
@@ -3219,13 +3241,13 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
     var p = 0;
     while (p < np) {
         var sv = dr_alloc(av1_enc_plane_size(frame, p));
-        if (sv == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+        if (sv == 0) { return DR_ERR_OOM; }
         dr_copy(sv, av1_enc_plane_buf(frame, p), av1_enc_plane_size(frame, p));
         store64(&saves + (p * 8), sv);
         p = p + 1;
     }
     var de = av1_deblock(tile, fh);
-    if (de != DR_OK) { store64(out_err, de); return 0; }
+    if (de != DR_OK) { return de; }
     store64(fh + AV1FH_CDEF_DAMPING, 3 + (av1_fh_base_q_idx(fh) >> 6));
     g = 0;
     while (g < ng) {
@@ -3234,7 +3256,7 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
             var ey = 0;
             var euv = 0;
             var te = av1_enc_cdef_try(tile, fh, frame, scr, src, load64(tags + (g * 8)), s, &ey, &euv);
-            if (te != DR_OK) { store64(out_err, te); return 0; }
+            if (te != DR_OK) { return te; }
             store64(my + (g * 512) + (s * 8), ey);
             store64(muv + (g * 512) + (s * 8), euv);
             s = s + 1;
@@ -3306,14 +3328,42 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
         av1_cdef_fill(grid, stride, rows, tg & 0xFFFF, (tg >> 16) & 0xFFFF, (tg >> 32) & 63, (tg >> 38) & 63, bi);
         g = g + 1;
     }
-    # the tile coded again from the log, each marker's literal now coded with cdef_bits
-    var out = av1_sym_enc_init(4096, 0);
+    store64(out_gidx, gidx);
+    return DR_OK;
+}
+# A log entry's kind: 0 a symbol, 1 a cdef_idx marker (av1_write_cdef), 2 a superblock's restoration units marker
+# (av1_enc_tile: r | c << 16 | 1 << 59)
+fn av1_enc_log_kind(v): i64 {
+    if (((v >> 60) & 1) == 0) { return 0; }
+    if ((v >> 59) & 1) { return 2; }
+    return 1;
+}
+# THE TILE CODED AGAIN from enc's log (av1_sym_encode_q: its symbols as coded) through a fresh coder, with what the
+# searches decided at its markers: each cdef_idx marker's literal, gidx[ g ] in cdef_bits (fh's) bits, the g-th
+# marker's; and at each superblock's marker its restoration units as lrp holds them (av1_write_lr, from RefSgrXqd's
+# reset, as decode_tile reads them) — their type symbols adapting the tile's CDFs, which no symbol of the first pass
+# touched, so the frame context the tile saves is the one a decoder's ends with. gidx 0: no CDEF markers; lrp 0: no
+# restoration. Returns the tile's bytes (their count at *out_len), or 0 with *out_err.
+fn av1_enc_log_replay(tile, fh, enc, gidx, lrp, out_len, out_err): i64 {
+    store64(out_err, DR_OK);
+    if (av1_sym_enc_err(enc) != DR_OK) { store64(out_err, av1_sym_enc_err(enc)); return 0; }
+    var out = av1_sym_enc_init(4096, av1_fh_disable_cdf_update(fh));
     if (out == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-    g = 0;
-    i = 0;
+    var bits = av1_fh_cdef_bits(fh);
+    var ncc = load64(tile + AV1TILE_NCC);
+    var sb_bsize = AV1ENC_BLOCK_64X64;
+    if (load64(tile + AV1TILE_SB128) != 0) { sb_bsize = AV1ENC_BLOCK_128X128; }
+    if (lrp != 0) { av1_lr_ref_reset(lrp); }
+    var nlog = av1_sym_enc_log_n(enc);
+    var g = 0;
+    var i = 0;
     while (i < nlog) {
         var w = av1_sym_enc_log_get(enc, i);
-        if ((w >> 60) & 1) {
+        var kind = av1_enc_log_kind(w);
+        if (kind == 0) {
+            av1_sym_encode_q(out, w & 0xFFFF, (w >> 16) & 0xFFFF, (w >> 32) & 31, (w >> 40) & 15);
+        }
+        if ((kind == 1) && (gidx != 0)) {
             var idx = load64(gidx + (g * 8));
             var k = bits;
             while (k > 0) {
@@ -3322,8 +3372,9 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_len, out_err): i64 {
                 else { av1_sym_encode_q(out, 16384, 0, 2, 0); }                      # and 0
             }
             g = g + 1;
-        } else {
-            av1_sym_encode_q(out, w & 0xFFFF, (w >> 16) & 0xFFFF, (w >> 32) & 31, (w >> 40) & 15);
+        }
+        if ((kind == 2) && (lrp != 0)) {
+            av1_write_lr(out, ncc, lrp, w & 0xFFFF, (w >> 16) & 0xFFFF, sb_bsize, 0, 0, AV1_SUPERRES_NUM);
         }
         i = i + 1;
     }

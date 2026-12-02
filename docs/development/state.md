@@ -6,9 +6,17 @@
 
 ## Version
 
-**0.8.9 in progress** (bites 1–6 landed 2026-12-01; bites 1–5 committed, bite 6 uncommitted until the user commits; no
+**0.8.9 in progress** (bites 1–7 landed 2026-12-01; bites 1–6 committed, bite 7 uncommitted until the user commits; no
 version bump). **An inter frame's block may be intra or compound and chooses its interpolation filter, its partition
-tree is searched, and every frame is deblocked and CDEF-filtered at searched strengths.**
+tree is searched, and every frame is deblocked, CDEF-filtered and restored at searched strengths.**
+- Bite 7, **the loop restoration search, self-guided** (`AV1ENC_DECIDE_LOOP_RESTORATION` = 8192; `decide` 16383
+  decides everything): `enable_restoration`, every frame's lr_params and each unit's RESTORE_SGRPROJ set and weights
+  searched in libaom's av1_pick_filter_restoration shape at speed 0 (a new module, `src/av1_enc_lr.cyr`:
+  `av1_enc_lr_pick`), the box filters and the error the decoder's own; the units coded into bite 6's symbol-log replay
+  at a marker per superblock (`av1_enc_log_replay`, which now codes CDEF's literals too). BD-rate against everything
+  else -6.3% / -3.0% on 176x144 clips, -0.2% on mandelbrot and on CIF (CDEF took that gain), -0.3% on a key frame
+  alone; against nothing -8.7% to -11.8% (gated); about a fifth more encode time. Wiener and RESTORE_SWITCHABLE are
+  still to come (roadmap 0.8.9).
 - Bite 6, **the CDEF strength search** (`AV1ENC_DECIDE_CDEF` = 4096; `decide` 8191 decides everything):
   `enable_cdef`, every frame's cdef_params and each 64x64's cdef_idx searched in libaom's av1_cdef_search shape
   (`av1_enc_cdef_pick`) through the decoder's own CDEF on the deblocked frame; the tile coded with cdef_bits 0 while
@@ -46,8 +54,8 @@ tree is searched, and every frame is deblocked and CDEF-filtered at searched str
   decoder's intra fork (`av1_enc_intra_final`). BD-rate against motion and references alone -4.9% / -1.9% on scrolled
   clips, -11.9% on a scene cut; without the bit every stream is 0.8.8's byte for byte (md5-gated).
 
-Gates after bite 6: 50 suites, 36,172 assertions; fuzz 7,429; everything else green; `make conformance`
-6208 matched / 0 known-gap / 0 regressed / 0 skipped (39 minutes).
+Gates after bite 7: 51 suites, 36,259 assertions; fuzz 7,429; everything else green; `make conformance`
+6457 matched / 0 known-gap / 0 regressed / 0 skipped (46 minutes). 50 modules: bite 7 added `src/av1_enc_lr.cyr`.
 
 **0.8.8** — cut 2026-12-01, not yet tagged (user's git; bites 1–3 committed, bite 4 and the cut not yet). **drishti
 encodes video: a key frame, then inter frames with their motion searched and each block's mode and reference chosen
@@ -1635,7 +1643,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (44 `[lib]` modules, dependency order)
+## Source (50 `[lib]` modules, dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -1676,6 +1684,12 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/av1_mc.cyr` | `av1_` | inter prediction (motion comp) — Subpel_Filters[6][15][8] (dav1d_mc_subpel_filters: REGULAR/SMOOTH/SHARP + 2 w≤4 variants + scaled-bilinear; dav1d convention, rows sum 64; verified by row-sum/mirror-symmetry/independent position-checksum) + av1_subpel_filter accessor + **av1_mc_put_8tap** (2-pass 8-tap MC kernel == dav1d put_8tap_c: integer/H/V/H+V, dav1d intermediate precision, persistent mid scratch, reference-tested) + **av1_mc_emu_edge** (frame-boundary block fetch == dav1d emu_edge_c: out-of-frame reads clamp to the edge, reference-tested) + **av1_mc_pred_block** (the MC driver, spec 7.11.3.1 steps 10+13: unscaled 1/16-pel MV split av1_mc_pos16 → emu_edge gather → put_8tap → Clip1 into a DrFrame; single-ref/translation-only/non-compound/unscaled base case, scaled/BILINEAR MC rejected (compound + warp now in); spec-literal-reference-tested; 5-slice review → 3 defects fixed) + persistent scratch (av1_mc_drv_scratch / av1_mc_mid_scratch). now also ALL compound (AVERAGE/DISTANCE/DIFFWTD/WEDGE) + inter-intra + all four warp forms (av1_warp_affine_8x8/av1_warp_pred_block/_gen + warp-filter table) + OBMC + av1_mc_pred_compound; every MC geometry, motion mode, compound/masked form, interpolation filter and reference geometry is in (scaled-reference MC wired 0.7.110, BILINEAR 0.7.108); inter FRAMES decode end-to-end as of 0.7.119-0.7.125 (intra fork 0.7.122/123, segmentation 0.7.125); they still DIVERGE from an external reference (recon rounding E2b + entropy desync E2c) and delta-q/delta-lf reject |
 | `src/av1_intertile.cyr` | `av1_` | INTER tile decode (0.7.84+) — **av1_decode_block_inter** (the per-block inter prediction driver: sets up the MV context + inter mode-info, then per plane dispatches translation MC / compound (av1_mc_pred_compound) / inter-intra (av1_mc_pred_interintra_w) / warp — LOCALWARP + GLOBALWARP + inter-intra warp-blend + compound-global warp; the per-plane useWarp gate, the warp-model build LOCALWARP-via-warp_estimation / GLOBALWARP+compound-via-warp_model_from_global) + **av1_residual_inter_encode** (non-skip + var-tx inter residual, given-residual encoder) + **av1_decode_inter_tile** / **av1_encode_inter_tile** (the tile drivers) + **av1_tile_set_inter_ctx** (frame-start setup incl. the use_ref_frame_mvs-gated motion_field_estimation hook, 0.7.103). Only scaled-reference/BILINEAR MC remains for inter frames to decode end-to-end |
 | `src/av1_lr.cyr` | `av1_` | loop restoration (7.17) — filter kernels (Wiener 7.17.5/6/7 + self-guided/SGR 7.17.2/3) **and the driver**: av1_lr_process (7.17.1 copy + stripe loop) / av1_lr_restore_block (7.17.2 stripe geometry + Wiener/SGR dispatch) + count_units + Av1LrParams (per-unit LrType/LrWiener/LrSgrSet/LrSgrXqd) **and the bitstream read** (5.11.57): read_lr_unit (type CDFs + Wiener-coeff / SGR-set-xqd subexp + RefLrWiener/RefSgrXqd predictor) + read_lr (per-SB unit-range geometry) + the decode_tile wiring (AV1TILE_LRPARAMS, 0.7.39). Inert until a frame-level driver attaches the params |
+| `src/av1_hdrw.cyr` | `av1_` (`av1_hdrw_*`) | the header writers (0.8.6; inter frame headers 0.8.8) — sequence header, every frame header type, OBU / tile group framing; a record they accept is its parse, word for word |
+| `src/av1_ftx.cyr` | `av1_` | forward transform (0.8.6) — the 7.13 inverses transposed at 12-bit, bit-exact with libaom's forward transform |
+| `src/av1_fquant.cyr` | `av1_` | quantizer (0.8.6) — libaom's dead-zone rules in exact arithmetic, at the decoder's own steps and matrix weights |
+| `src/av1_rd.cyr` | `av1_` | rate and distortion (0.8.7) — libaom's key / inter frame RD multipliers, RDCOST, the SSE in libaom's distortion units |
+| `src/av1_enc.cyr` | `av1_` (`av1_enc_*` / `av1_encoder_*`) | the encoder (0.8.6 on) — key and inter frames, every `decide` bit's search (modes, transforms, partition, motion, references, intra / compound blocks, filters, deblocking levels, CDEF) by RD, the reconstruction the decoder's own code; the symbol-log replay of the filters' tile syntax (`av1_enc_log_replay`) |
+| `src/av1_enc_lr.cyr` | `av1_` (`av1_enc_lr_*`) | the loop restoration search (0.8.9) — libaom's `av1_pick_filter_restoration`, self-guided path, through the decoder's own box filter and projection |
 | `src/h264_nal.cyr` | `h264_` | Annex-B scan, NAL hdr, EPB strip/insert, composer |
 | `src/h264_ps.cyr` | `h264_` | SPS (full, incl. High branch + crop) / PPS (minimal) |
 | `src/h265_nal.cyr` | `h265_` | strict Annex-B scan, 2-byte NAL hdr, RBSP extract |
@@ -1927,10 +1941,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >   remuxed from .mkv; the svc vectors at every operating point);
 > - streams from libaom, rav1e and SVT-AV1, and committed reproducers under `tests/repro/` that run without libaom.
 >
-> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–6 done (an
+> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–7 done (an
 > intra block inside an inter frame; the inter frames' partition search; compound prediction; the interpolation-filter
-> choice; the deblocking levels; CDEF); left: masked compound / OBMC / warp mode decisions and the loop-restoration
-> parameter search. Output to compare against `aomenc --cpu-used=8`. 0.8.8's encoder is the base: the inter block's
+> choice; the deblocking levels; CDEF; loop restoration's self-guided search); left: masked compound / OBMC / warp mode
+> decisions, and the Wiener restoration search with RESTORE_SWITCHABLE. Output to compare against `aomenc --cpu-used=8`. 0.8.8's encoder is the base: the inter block's
 > two passes and its RD trials (`av1_enc_inter_decide`, one trial per candidate through the decoder's own prediction
 > and residual), the motion
 > search, the reference structure, and the key frame's intra decisions (`av1_enc_block`), which an intra block in an
