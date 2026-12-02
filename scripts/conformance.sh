@@ -779,6 +779,11 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 # restores in more than one unit (the vector probe's lr_units_y), where the RefSgrXqd predictor runs from unit to unit
 # and use_sgrproj's CDF adapts within the frame. A frame as small as 17x9 never pays a unit's bits, so the odd
 # geometry is 99x61's.
+#
+# With the Wiener bit (16384, 0.8.9 bite 8) each restoration unit's Wiener filter is searched too — alone, or with the
+# self-guided filter (8192), when a plane of more than one unit may also be RESTORE_SWITCHABLE. The same rules hold for
+# it (a lossy case restores a frame, a lossless one none). An _lrwiener case must read a unit coded with the Wiener
+# filter (enc-check's lrw); an _lrswitch case a RESTORE_SWITCHABLE plane, and units of both filters (lrsw, lrw, lrs).
 PAN_VF="scroll=horizontal=0.013:vertical=0.006"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
 intmono_99x61_q100_b3_f4 int420_99x61_q30_b3_f4 int420b12_64x64_q40_b12_f3 int420_17x9_q50_b3_f5 \
@@ -819,7 +824,13 @@ int420_17x9_q200_b3_f3_d4096 \
 int420_176x144_q120_b6_f4_pan_d15968 int420_176x144_q120_b3_f3_pan_d16383 int444_160x120_q140_b6_f3_pan_d14432 \
 int422b10_72x40_q140_b3_f4_pan_d14432 intmono_99x61_q160_b3_f4_pan_d14432 int420b12_64x64_q100_b6_f3_pan_s128_d14432 \
 int420_352x288_q120_b15_f3_pan_s128_d14432 int420_176x144_q160_b6_f5_cut_d16096 int420ll_176x144_q0_b6_f3_pan_d14432 \
-int420_99x61_q160_b3_f4_pan_d8192 int420_352x288_q160_b6_f3_pan_lrunits_d8192 int420_352x288_q120_b6_f3_cut_lrunits_d8192"
+int420_99x61_q160_b3_f4_pan_d8192 int420_352x288_q160_b6_f3_pan_lrunits_d8192 int420_352x288_q120_b6_f3_cut_lrunits_d8192 \
+int420_176x144_q120_b6_f4_pan_d32352 int420_176x144_q120_b3_f3_pan_d32767 \
+int444_160x120_q140_b6_f3_pan_lrwiener_d30816 int422b10_72x40_q140_b3_f4_pan_lrwiener_d30816 \
+intmono_99x61_q160_b3_f4_pan_lrwiener_d16480 int420b12_64x64_q100_b6_f3_pan_s128_d30816 \
+int420_352x288_q120_b15_f3_pan_s128_lrunits_lrswitch_d30816 int420_176x144_q160_b6_f5_cut_lrwiener_d32480 \
+int420ll_176x144_q0_b6_f3_pan_d30816 int420_99x61_q160_b3_f4_pan_lrwiener_d16384 \
+int420_352x288_q160_b6_f3_pan_lrunits_d24576 int420_352x288_q120_b6_f3_cut_lrunits_lrwiener_d16384"
 # the vector probe's output on stdin: 1 when every inter frame k (the k-th after the key frame) points LAST_FRAME at slot
 # ( k - 1 ) mod 3, LAST2 at ( k - 2 ) mod 3, LAST3 at k mod 3 and the other four at slot 3 (GOLDEN), and refreshes slot
 # k mod 3 and, when 16 divides k, slot 3 — the encoder's reference structure (0.8.8 bite 4) — else 0
@@ -833,13 +844,13 @@ ref_ring() {
             if (a[2] + 0 != want) bad++ } }
         END { print ((bad == 0 && k > 1) ? 1 : 0) }'
 }
-intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_dD]
-    local n="$1" kind geo qs bs fs t1 t2 t3
-    IFS=_ read -r kind geo qs bs fs t1 t2 t3 <<< "$n"
+intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwiener|_lrswitch][_dD]
+    local n="$1" kind geo qs bs fs t1 t2 t3 t4 t5
+    IFS=_ read -r kind geo qs bs fs t1 t2 t3 t4 t5 <<< "$n"
     local w="${geo%x*}" h="${geo#*x}" q="${qs#q}" b="${bs#b}" fr="${fs#f}" sb=64 pf bd fmt out sbw=0 dec=0 tk
-    local src=testsrc2 vf="" pan=0 flip=0 lrunits=0
+    local src=testsrc2 vf="" pan=0 flip=0 lrunits=0 lrwiener=0 lrswitch=0
     if [ $((w % 2)) -ne 0 ] || [ $((h % 2)) -ne 0 ]; then src=mandelbrot; fi
-    for tk in "${t1:-}" "${t2:-}" "${t3:-}"; do
+    for tk in "${t1:-}" "${t2:-}" "${t3:-}" "${t4:-}" "${t5:-}"; do
         case "$tk" in
             pan) vf="$PAN_VF"; pan=1 ;;
             flip) flip=1 ;;
@@ -847,6 +858,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_dD]
             cutflat) flip=3 ;;
             s128) sb=128; sbw=1 ;;
             lrunits) lrunits=1 ;;
+            lrwiener) lrwiener=1 ;;
+            lrswitch) lrswitch=1 ;;
             d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9]) dec="${tk#d}" ;;
             "") ;;
             *) echo "  $n: SETUP FAILED (unknown case token $tk)"; fail=$((fail+1)); return ;;
@@ -905,7 +918,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_dD]
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
     fi
     cp build/enc-out.ivf "$WORK/$n.ivf"
-    local nint cells ninter ngm nskip nnew nmov nsub nl nl2 nl3 ngd nbsz ncomp nfilt nlf ncdef nlr
+    local nint cells ninter ngm nskip nnew nmov nsub nl nl2 nl3 ngd nbsz ncomp nfilt nlf ncdef nlr nlrw nlrs nlrsw
     nint=$(echo "$out" | sed -n 's/^INTER frames=\([0-9]*\) .*/\1/p')
     nl=$(echo "$out" | sed -n 's/^INTER .* last=\([0-9]*\) .*/\1/p')
     nl2=$(echo "$out" | sed -n 's/^INTER .* last2=\([0-9]*\) .*/\1/p')
@@ -924,6 +937,9 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_dD]
     nlf=$(echo "$out" | sed -n 's/^INTER .* lf=\([0-9]*\).*/\1/p')
     ncdef=$(echo "$out" | sed -n 's/^INTER .* cdef=\([0-9]*\).*/\1/p')
     nlr=$(echo "$out" | sed -n 's/^INTER .* lr=\([0-9]*\).*/\1/p')
+    nlrw=$(echo "$out" | sed -n 's/^INTER .* lrw=\([0-9]*\).*/\1/p')
+    nlrs=$(echo "$out" | sed -n 's/^INTER .* lrs=\([0-9]*\).*/\1/p')
+    nlrsw=$(echo "$out" | sed -n 's/^INTER .* lrsw=\([0-9]*\).*/\1/p')
     if [ "${nint:-}" != "$((fr - 1))" ] || [ -z "$cells" ] || [ "$cells" -le 0 ] \
       || { [ $((dec & 128)) -eq 0 ] && [ "${ninter:-}" != "$cells" ]; }; then
         echo "  $n: SETUP FAILED (the decoder reads ${nint:-?} INTER_FRAMEs of $((fr - 1)), ${ninter:-?} inter" \
@@ -967,15 +983,24 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_dD]
         echo "  $n: REGRESSED (lossless: ${ncdef:-?} frame(s) code a CDEF strength, which 5.9.19 does not code)"
         fail=$((fail+1)); return
     fi
-    if [ $((dec & 8192)) -ne 0 ] && [ "$q" != "0" ] && [ "${nlr:-0}" -le 0 ]; then
+    if [ $((dec & (8192 | 16384))) -ne 0 ] && [ "$q" != "0" ] && [ "${nlr:-0}" -le 0 ]; then
         echo "  $n: SETUP FAILED (the restoration search restored no frame: it would prove nothing)"
         fail=$((fail+1)); return
     fi
-    if [ $((dec & 8192)) -ne 0 ] && [ "$q" = "0" ] && [ "${nlr:-1}" != "0" ]; then
+    if [ $((dec & (8192 | 16384))) -ne 0 ] && [ "$q" = "0" ] && [ "${nlr:-1}" != "0" ]; then
         echo "  $n: REGRESSED (lossless: ${nlr:-?} frame(s) restore a plane, which 5.9.20 does not code)"
         fail=$((fail+1)); return
     fi
-    if [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192))) -eq 0 ]; then
+    if [ "$lrwiener" = "1" ] && [ "${nlrw:-0}" -le 0 ]; then
+        echo "  $n: SETUP FAILED (no unit codes the Wiener filter: it would prove nothing)"
+        fail=$((fail+1)); return
+    fi
+    if [ "$lrswitch" = "1" ] && { [ "${nlrsw:-0}" -le 0 ] || [ "${nlrw:-0}" -le 0 ] || [ "${nlrs:-0}" -le 0 ]; }; then
+        echo "  $n: SETUP FAILED (${nlrsw:-?} RESTORE_SWITCHABLE plane(s), ${nlrw:-?} Wiener and ${nlrs:-?}" \
+          "self-guided unit(s): it would prove nothing)"
+        fail=$((fail+1)); return
+    fi
+    if [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -1034,7 +1059,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_dD]
       "cells: $ngm GLOBALMV, $nnew NEWMV, $nmov moving, $nsub sub-sample, $nskip skip; LAST/LAST2/LAST3/GOLDEN" \
       "$nl/$nl2/$nl3/$ngd, $((cells - ninter)) intra, ${nbsz:-?} block sizes, ${ncomp:-?} compound, ${nfilt:-?}" \
       "smooth or sharp, ${nlf:-?} frame(s) deblocked, ${ncdef:-?} with CDEF, ${nlr:-?} restored (in at most" \
-      "${lrmax:-0} luma units); decide $dec;" \
+      "${lrmax:-0} luma units; ${nlrw:-?} Wiener / ${nlrs:-?} self-guided units, ${nlrsw:-?} switchable plane(s));" \
+      "decide $dec;" \
       "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
@@ -1076,7 +1102,17 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_dD]
 # (the CIF mandelbrot picture, its modes decided: 2063 against 15), measured -2.89. The last two (0.8.9 bite 6) hold
 # CDEF (7776) against none (3680) on the testsrc2 and mandelbrot clips: measured -20.41 (-23.06) and -9.68 (-12.00),
 # their bars set close enough to catch libaom's damping rule undone (-12.30 and -6.89 with damping 3);
-# and on a key frame alone (the CIF picture, its modes and levels decided: 6159 against 2063), measured -1.73.
+# and on a key frame alone (the CIF picture, its modes and levels decided: 6159 against 2063), measured -1.73. The
+# next four (0.8.9 bite 7) hold LOOP RESTORATION's self-guided search: against everything else (15968 against 7776) on
+# the testsrc2 clip and the scene cut, measured -6.31 and -2.97; against nothing (8192 against 0) on the mandelbrot
+# clip, measured -8.67; and on a key frame alone (14351 against 6159), measured -0.27, held for direction. The last
+# four (0.8.9 bite 8) hold its WIENER filter and RESTORE_SWITCHABLE (16384): alone against nothing on the mandelbrot
+# clip, measured -3.42; added to everything else (32352 against 15968) there, measured -0.37; added to the
+# self-guided filter alone (24576 against 8192) on natural pictures (KIND 420np: libaom's published
+# av1-1-b8-02-allintra, trees against the sky, as aomdec decodes it, scaled; six pictures), measured -0.51; and on a
+# natural key frame alone (420n: its first picture at 352x288, everything else decided: 30735 against 14351),
+# measured -1.03. With everything else on, the six natural pictures measured +0.20: each frame's choice pays (the key
+# frame's -1.03), the restored references then predict the next frames no better.
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
 rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9 \
@@ -1086,7 +1122,8 @@ rd420c_176x144:-0.5:608:6:1632:6 rd420mp_176x144:-0.4:608:6:1632:6 \
 rd420p_176x144:-2.5:1632:6:3680:6 rd420mp_176x144:-2.5:1632:6:3680:6 rd420_352x288:-1.5:15:3:2063:3 \
 rd420p_176x144:-15:3680:6:7776:6 rd420mp_176x144:-8:3680:6:7776:6 rd420_352x288:-0.8:2063:3:6159:3 \
 rd420p_176x144:-3:7776:6:15968:6 rd420c_176x144:-1.5:7776:6:15968:6 rd420mp_176x144:-4:0:6:8192:6 \
-rd420_352x288:-0.1:6159:3:14351:3"
+rd420_352x288:-0.1:6159:3:14351:3 rd420mp_176x144:-1.5:0:6:16384:6 rd420mp_176x144:-0.15:15968:6:32352:6 \
+rd420np_176x144:-0.25:8192:6:24576:6 rd420n_352x288:-0.5:14351:3:30735:3"
 RD_QS="40 80 120 160 200"
 rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
     local spec="$1" kind geo pf bd fmt src w h q out pts="" dd bb pass_n fr=1 vf=""
@@ -1102,6 +1139,8 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
         rd420p)   pf=yuv420p;     bd=8;  fmt=1; src=testsrc2; fr=6; vf="$PAN_VF" ;;
         rd420mp)  pf=yuv420p;     bd=8;  fmt=1; src=mandelbrot; fr=6; vf="$PAN_VF" ;;
         rd420c)   pf=yuv420p;     bd=8;  fmt=1; src=cut; fr=6 ;;
+        rd420n)   pf=yuv420p;     bd=8;  fmt=1; src=natural ;;
+        rd420np)  pf=yuv420p;     bd=8;  fmt=1; src=natural; fr=6 ;;
         *) echo "  $n: SETUP FAILED (unknown case kind)"; fail=$((fail+1)); return ;;
     esac
     rm -f "${WORK:?}/$n.src.yuv"
@@ -1112,6 +1151,16 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
             -i "mandelbrot=size=${w}x${h}:rate=30" -frames:v 3 -pix_fmt "$pf" -f rawvideo "$WORK/$n.b.yuv" 2>/dev/null \
             || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
         cat "$WORK/$n.b.yuv" >> "$WORK/$n.src.yuv"
+    elif [ "$src" = "natural" ]; then
+        # natural pictures: libaom's published av1-1-b8-02-allintra (trees against the sky, 352x288 4:2:0, 39 pictures),
+        # as aomdec decodes it, scaled to W x H
+        if [ ! -s "$VDIR/av1-1-b8-02-allintra.ivf" ]; then
+            skip_case "$n" "no $VDIR/av1-1-b8-02-allintra.ivf (the published corpus)"; return
+        fi
+        aomdec --rawvideo -o "$WORK/$n.nat.yuv" "$VDIR/av1-1-b8-02-allintra.ivf" >/dev/null 2>&1 \
+            && ffmpeg -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 352x288 -i "$WORK/$n.nat.yuv" \
+              -vf "scale=${w}:${h}" -frames:v "$fr" -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+            || { echo "  $n: SETUP FAILED (aomdec / ffmpeg)"; fail=$((fail+1)); return; }
     else
         ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" ${vf:+-vf "$vf"} -frames:v "$fr" \
             -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \

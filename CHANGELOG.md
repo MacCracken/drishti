@@ -4,6 +4,142 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 8: loop restoration's Wiener filter and RESTORE_SWITCHABLE, searched by RD
+
+**drishti's restoration units can take the Wiener filter.** A new `decide` bit, `AV1ENC_DECIDE_WIENER` (16384), searches
+each restoration unit's Wiener filter (5.11.58, 7.17.4): alone, or beside the self-guided filter (8192), when a plane of
+more than one unit may also be RESTORE_SWITCHABLE, each unit taking whichever filter, or none, costs least. Without the
+bit every stream is bite 7's byte for byte (twelve streams across every format, depth and both superblock sizes,
+compared with bite 7's encoder). `decide` 32767 decides everything; 32768 is refused.
+
+**The search** (`src/av1_enc_lr.cyr`) follows libaom's `search_wiener` and `search_switchable` at its good-quality
+speed 0 (`av1/encoder/pickrst.c`):
+- **the statistics** (`av1_compute_stats`): M, the source against each sample of the unit's window (5x5, below), and
+  H, the window's samples against each other, about the unit's mean, divided by 4 at 10 bits and 16 at 12;
+- **the filter fitted to them** (`wiener_decompose_sep_sym`): four rounds of solving for the vertical taps with the
+  horizontal ones fixed and back, each a small system eliminated in integers (`linsolve_wiener`, its pivoting and
+  overflow scaling as written), rounded to the coded taps (`finalize_sym_filter`, its `int16_t` store included);
+- **kept** only where it scores better than the identity filter (`compute_score`), then **refined** tap by tap from a
+  step of 4 against the filtered unit's error (`finer_search_wiener`, its loop exits as written);
+- **the RD**, unit by unit in coding order: RESTORE_WIENER or RESTORE_NONE by libaom's RDCOST, the bits the writer's
+  own against the frame's starting CDFs, the RefLrWiener predictor followed as the decoder follows it; under
+  RESTORE_SWITCHABLE the least of none, Wiener and self-guided, a filter whose error is above the unrestored one not
+  weighed (libaom's prune), with predictors of its own;
+- **each plane** RESTORE_NONE, WIENER, SGRPROJ or (with more than one unit) SWITCHABLE by the RDCOST of its units'
+  totals, a tie to the earlier.
+
+**The window** is 5x5, luma's too: libaom's good-quality speed 0 narrows luma's 7x7 (`reduce_wiener_window_size`;
+its all-intra speed 0 keeps 7x7), so of the 7 taps luma codes the outermost stays 0. Both were measured: with the Wiener
+filter alone, -3.22% against -3.24% on the natural pictures below and -3.42% against -3.30% on mandelbrot; with
+everything else on, -0.37% against -0.55% on mandelbrot and +0.20% against +0.03% on the natural pictures — a wash,
+and 5x5 is the faster. The functions take any window, and the suite holds the 7x7 one to libaom too.
+
+The departure is bite 7's, toward the decoder: the statistics are taken over the samples the decoder's filter reads
+(`av1_lr_get_source_sample`, each stripe's own, the frame before CDEF outside it), where libaom takes them over its CDEF
+output alone; and every error the refinement weighs is the decoder's output, so the error a unit reports is the
+decoder's, and the frame's the reconstruction's.
+
+**How the statistics are formed.** libaom's loop adds a product per pair of window samples at every sample (325 for
+the 5x5 window, 1,225 for the 7x7), for every unit of every size. Each entry of H is a sum, over a rectangle of the
+unit, of one product of two samples a fixed lag apart; so drishti lays each stripe's samples out once and forms one
+integral image per lag (41 for the 5x5 window, 85 for the 7x7; one more per window sample for the source against it;
+two for the plain sums): every unit of every size reads its entries as rectangle sums, centred on its mean afterwards.
+The same integers, held to libaom's literal loop over the decoder's samples for every unit.
+
+**What it buys.** BD-rate over qindex 40 to 200 in 16x16 blocks (176x144):
+
+| Clip | Added to everything else (`decide` 32352 vs 15968) | Added to the self-guided filter alone (24576 vs 8192) | Alone (16384 vs 0) |
+|---|---|---|---|
+| testsrc2, scrolled | 0.00% (the self-guided filter wins every unit: the same stream) | 0.00% (the same) | −0.24% |
+| mandelbrot, scrolled | −0.37% (−0.48% over the inter frames) | −0.66% (−0.79%) | −3.42% |
+| scene cut | −0.24% (−0.33%) | −0.07% (−0.09%) | −0.11% |
+| natural pictures (trees against the sky) | +0.20% (+0.34%) | −0.51% (−0.60%) | −3.22% |
+
+The natural pictures are libaom's published `av1-1-b8-02-allintra` as aomdec decodes it, scaled; the synthetic clips,
+where the self-guided filter takes nearly every unit, gain little. On a **key frame alone** (352x288, its modes,
+levels and strengths decided: 30735 vs 14351) the Wiener filter gains −1.03% on the natural picture and −0.11% on
+mandelbrot. With everything else on, the six natural pictures come out +0.20%: each frame's choice pays (the key
+frame's −1.03%), and the restored references then predict the next frames no better — reported as measured.
+
+**It costs little time:** about 3% more encode time with everything else on at 176x144 (17.5 s to 18.0 s for six
+natural pictures), within the noise at 352x288. The statistics are integral images, and the refinement filters each
+unit a few dozen times.
+
+**The gate.** `programs/enc-check.cyr`'s INTER line gains `lrw=` / `lrs=` / `lrsw=` (units coded with the Wiener and
+the self-guided filter, and RESTORE_SWITCHABLE planes). `make conformance`:
+- **12 Wiener cases** (`d16384`, `d16480`, `d24576`, `d30816`, `d32352`, `d32480`, `d32767`): every format and depth,
+  both superblock sizes, a scene cut, a 99x61 clip and a lossless one, each held to aomdec and dav1d frame for frame;
+- **two new tokens:** an `_lrwiener` case must read a unit coded with the Wiener filter (six cases do), an `_lrswitch`
+  case a RESTORE_SWITCHABLE plane and units of both filters (the CIF clip at 128x128 superblocks, a plane of six luma
+  units). Case names take a fifth token;
+- the md5 anchors apply only without 16384 as well, and a lossy case with either restoration bit must restore a frame;
+- **four BD-rate cases**, a new source kind among them (`420n` / `420np`: libaom's published `av1-1-b8-02-allintra`
+  as aomdec decodes it, scaled — natural pictures, skipped without the published corpus):
+  - the Wiener filter alone against nothing on mandelbrot, at −1.5% (measured −3.42%);
+  - added to everything else there, at −0.15% (−0.37%);
+  - added to the self-guided filter alone on the natural pictures, at −0.25% (−0.51%);
+  - a natural key frame alone, at −0.5% (−1.03%);
+- the BD-rate section's notes gained bite 7's four cases, which it had left out.
+
+**Tests** (`tests/av1_enc_lr.tcyr`, 173 new assertions; the suite now runs in about 75 seconds):
+- **libaom's own arithmetic** (`scripts/refs/wiener_ref.py` + `wiener_libaom.c`, which compiles libaom's
+  `pickrst.c` from `ref/` and runs it): on nine planes — 8, 10 and 12 bits, both windows, filters at their tap limits,
+  an odd size, one where `compute_score` keeps the identity — drishti's statistics, solved filters, coded taps and
+  score are libaom's, integer for integer;
+- **the statistics over several stripes and units**, in every format and depth: held to libaom's literal loop over
+  the decoder's samples, for every unit at two sizes;
+- **the filter**: every unit's error with any taps, beside units of other taps, is the error of `av1_lr_process`'s
+  output over that unit (4:2:0 chroma in two unit rows among them); taps all negative on one-sample lines drive the
+  intermediate to both ends of the decoder's clip (counted, at 8 and 12 bits);
+- **the rounding to coded taps**, by hand from `finalize_sym_filter`: half away from zero, each tap's own range, the
+  5-tap window's taps moved in, and the `int16_t` store — an exploded solve's 2^29 - 1 rounds to 16 x 65536, which the
+  store wraps to 0;
+- **the refinement**, over bowls whose error is known (a test hook): each walk's end, error and number of tries worked
+  out by hand from libaom's loop — a tie taken as a move (up and down: a tie at step 4 carries a tap past its centre,
+  and the end differs without it), a move down ending that step's pass over a filter, only the largest step
+  continuing, each tap's range, the 5-tap window's untouched outer taps;
+- **the refinement over real units**: from libaom's own solve on its planes (filters at their tap limits among them),
+  the search's walk ends where libaom's loop — transcribed again in the suite, every try's error the decoder's
+  `av1_lr_process` output, no pass or cache of the search's — ends, at the same error; and the horizontal pass it
+  holds at the end is the final filter's;
+- **choices**: a blurred field restores with the Wiener filter alone, below its unrestored error; beside LCG noise,
+  with both filters, every plane is RESTORE_SWITCHABLE with units of each; beside flat grey, units of 128, the flat
+  half's none; lossless and exactly reconstructed frames code none;
+- **sequences** in every format and depth, three stripes, 128x128 superblocks, after deblocking, after deblocking and
+  CDEF, and with every decision under the partition search's self-check — each frame's reported error the
+  reconstruction's, its bits the writer's, never above the unrestored error;
+- **the OOM sweep** with both filters searched.
+
+**Mutation testing**, with the canary: **66 mutants, 59 killed, 6 equivalent, 1 unwitnessed.** The first run left
+four alive that should not have been, and each got a witness:
+- **the `int16_t` store** in the rounding: no real solve explodes far enough to reach it. The hand-derived rounding test
+  does;
+- **the intermediate's clip** (either end): no filter test's taps reached it. Both ends need every tap negative on
+  content one sample wide, and the line pictures now do it at 8 and 12 bits;
+- **a tie moving down**: every bowl's walk ended at the same taps, and even the same number of tries, either way. The
+  bowl centred at (3, −13, 9) separates them;
+- **the horizontal pass made again** after a move down undone with no move up possible: the error the walk returned
+  stayed the decoder's while the walk itself went elsewhere, so checking the final error was not enough. The suite now
+  walks libaom's loop on its own over the decoder's errors, and the two walks must end at the same taps.
+
+The equivalents:
+- **the source's six fetched rows per stripe** in the layout: no rectangle the statistics sum reaches them;
+- **a `compute_score` of exactly 0** counted as a filter or not: it comes where the window carries no variation, and
+  that filter's error is then the unrestored one at more bits;
+- **RESTORE_SWITCHABLE's prune** of a filter whose error is above the unrestored one, for either filter: such a filter
+  also costs more bits, so it never wins;
+- **a tie between a unit's costs, or a plane's types**, taken either way: exact RD ties do not arise.
+
+Unwitnessed: **RESTORE_SWITCHABLE for a plane of one unit** (libaom and drishti allow it only with more than one).
+Under the default CDFs the `restoration_type` symbol costs more than `use_wiener` / `use_sgrproj` for every type, so a
+lone unit never takes it; only CDFs inherited and adapted far enough could show the difference.
+
+**Gates after bite 8:** `make test` 51 suites, **36,432** assertions (+173: the restoration suite); `make fuzz` **7,429**;
+bench, `vet`, `lint`, `fmt-check`, `version-check` and `distlib --check` green, all programs build, `dist/drishti.cyr`
+regenerated; `make conformance` **6706 matched / 0 known-gap / 0 regressed / 0 skipped** (+249: the 12 Wiener clips,
+every frame judged against aomdec and dav1d, and the four BD-rate cases, each of whose decoded frames is judged too),
+in 55 minutes.
+
 ### Added — 0.8.9 bite 7: loop restoration — each restoration unit's self-guided filter, searched by RD
 
 **drishti's frames are restored.** A new `decide` bit, `AV1ENC_DECIDE_LOOP_RESTORATION` (8192), sets

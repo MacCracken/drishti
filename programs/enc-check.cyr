@@ -18,13 +18,15 @@
 #     reads in the stream: how many distinct luma / chroma modes, the CfL cells, the luma modes as a bit mask, how many
 #     distinct luma transform sizes, the luma cells not DCT_DCT, how many distinct block sizes; of the key frame),
 #     with FRAMES > 1 "INTER frames=<n> cells=<n> inter=<n> globalmv=<n> nearest=<n> near=<n> newmv=<n> moving=<n>
-#     subpel=<n> last=<n> last2=<n> last3=<n> golden=<n> skip=<n> bsizes=<n> comp=<n> filt=<n> lf=<n> cdef=<n> lr=<n>"
+#     subpel=<n> last=<n> last2=<n> last3=<n> golden=<n> skip=<n> bsizes=<n> comp=<n> filt=<n> lf=<n> cdef=<n> lr=<n>
+#     lrw=<n> lrs=<n> lrsw=<n>"
 #     (what the decoder reads in the frames after the first: how many are INTER_FRAMEs, their MI cells, the cells of an
 #     inter block, of a GLOBALMV / NEARESTMV / NEARMV / NEWMV block, of a block whose motion vector is not zero, whose
 #     vector has a fractional part, of a block whose RefFrame[ 0 ] is LAST_FRAME / LAST2_FRAME / LAST3_FRAME /
 #     GOLDEN_FRAME, of a skip block, how many distinct block sizes, the cells of a compound block, of an inter block
 #     whose filter is not EIGHTTAP; and of every frame, the key frame too, how many code a deblocking level, how many a
-#     CDEF strength and how many restore a plane),
+#     CDEF strength and how many restore a plane; in those, the restoration units coded with the Wiener filter, with the
+#     self-guided filter, and the planes whose frame type is RESTORE_SWITCHABLE),
 #     "RD sse=<n> samples=<n> peak=<n> inter_sse=<n> inter_samples=<n> inter_size=<n>" (the reconstructions' squared
 #     error over every visible sample of every plane of every picture, the sample count, the largest sample value: a
 #     PSNR; then the same over the pictures after the first, and the bytes of their temporal units: the inter frames'
@@ -211,6 +213,9 @@ fn ec_inter(ivf, n): i64 {
     var nlf = 0;               # frames, the key frame among them, with a luma deblocking level
     var ncdef = 0;             # and with a CDEF strength above 0
     var nlr = 0;               # and with a plane loop restoration restores
+    var nlrw = 0;              # the restoration units those planes code with the Wiener filter
+    var nlrs = 0;              # with the self-guided filter
+    var nlrsw = 0;             # and the planes whose frame type is RESTORE_SWITCHABLE
     var nref = alloc(8 * 8);   # cells per RefFrame[ 0 ], 0 (intra) .. 7 (ALTREF_FRAME)
     var ri = 0;
     while (ri < 8) { store64(nref + (ri * 8), 0); ri = ri + 1; }
@@ -247,7 +252,27 @@ fn ec_inter(ivf, n): i64 {
                     ci = ci + 1;
                 }
                 if (cs != 0) { ncdef = ncdef + 1; }
-                if (av1_fh_uses_lr(fh) != 0) { nlr = nlr + 1; }
+                if (av1_fh_uses_lr(fh) != 0) {
+                    nlr = nlr + 1;
+                    var lrp = load64(fdc + AV1FDEC_LR_PARAMS);
+                    var lpl = 0;
+                    while (lpl < av1_seq_num_planes(seq)) {
+                        var lft = load64(lrp + AV1LRP_RTYPE + (lpl * 8));
+                        if (lft == AV1_RESTORE_SWITCHABLE) { nlrsw = nlrsw + 1; }
+                        if (lft != AV1_RESTORE_NONE) {
+                            var lu = 0;
+                            var lnu = load64(lrp + AV1LRP_UROWS + (lpl * 8)) * load64(lrp + AV1LRP_UCOLS + (lpl * 8));
+                            while (lu < lnu) {
+                                var lut = av1_lr_type_get(lrp, lpl, lu / av1_lr_ucols_of(lrp, lpl),
+                                  lu % av1_lr_ucols_of(lrp, lpl));
+                                if (lut == AV1_RESTORE_WIENER) { nlrw = nlrw + 1; }
+                                if (lut == AV1_RESTORE_SGRPROJ) { nlrs = nlrs + 1; }
+                                lu = lu + 1;
+                            }
+                        }
+                        lpl = lpl + 1;
+                    }
+                }
                 if ((k > 0) && (av1_fh_frame_type(fh) == AV1_INTER_FRAME)) {
                     nint = nint + 1;
                     var rr = 0;
@@ -328,6 +353,12 @@ fn ec_inter(ivf, n): i64 {
     ec_putn(ncdef);
     ec_puts(" lr=");
     ec_putn(nlr);
+    ec_puts(" lrw=");
+    ec_putn(nlrw);
+    ec_puts(" lrs=");
+    ec_putn(nlrs);
+    ec_puts(" lrsw=");
+    ec_putn(nlrsw);
     ec_puts("\n");
     return 0;
 }

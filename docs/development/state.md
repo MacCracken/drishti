@@ -6,17 +6,27 @@
 
 ## Version
 
-**0.8.9 in progress** (bites 1–7 landed 2026-12-01; bites 1–6 committed, bite 7 uncommitted until the user commits; no
-version bump). **An inter frame's block may be intra or compound and chooses its interpolation filter, its partition
-tree is searched, and every frame is deblocked, CDEF-filtered and restored at searched strengths.**
+**0.8.9 in progress** (bites 1–7 landed 2026-12-01, bite 8 2026-12-02; bites 1–7 committed, bite 8 uncommitted until
+the user commits; no version bump). **An inter frame's block may be intra or compound and chooses its interpolation
+filter, its partition tree is searched, and every frame is deblocked, CDEF-filtered and restored at searched strengths,
+each restoration unit with the Wiener or the self-guided filter.**
+- Bite 8, **the Wiener restoration search and RESTORE_SWITCHABLE** (`AV1ENC_DECIDE_WIENER` = 16384; `decide` 32767
+  decides everything): each unit's Wiener filter searched in libaom's search_wiener shape at its good-quality speed 0
+  (5x5 window; the statistics, the separable solve, the rounding and the identity score libaom's own integers —
+  checked against libaom's compiled `pickrst.c`, `scripts/refs/wiener_ref.py` — the statistics formed from one
+  integral image per lag over the decoder's samples, the refinement against the decoder's error); with 8192 too, a
+  plane of more than one unit may be RESTORE_SWITCHABLE (search_switchable), each plane's type among the four by RD.
+  BD-rate added to everything else -0.37% / -0.24% on the mandelbrot and cut clips, 0.00% on testsrc2 (the self-guided
+  filter takes every unit), +0.20% on natural pictures (the key frame alone -1.03%); alone against nothing -3.42% /
+  -3.22% (gated, a natural clip from the published corpus among the cases); without the bit every stream is bite 7's.
 - Bite 7, **the loop restoration search, self-guided** (`AV1ENC_DECIDE_LOOP_RESTORATION` = 8192; `decide` 16383
   decides everything): `enable_restoration`, every frame's lr_params and each unit's RESTORE_SGRPROJ set and weights
   searched in libaom's av1_pick_filter_restoration shape at speed 0 (a new module, `src/av1_enc_lr.cyr`:
   `av1_enc_lr_pick`), the box filters and the error the decoder's own; the units coded into bite 6's symbol-log replay
   at a marker per superblock (`av1_enc_log_replay`, which now codes CDEF's literals too). BD-rate against everything
   else -6.3% / -3.0% on 176x144 clips, -0.2% on mandelbrot and on CIF (CDEF took that gain), -0.3% on a key frame
-  alone; against nothing -8.7% to -11.8% (gated); about a fifth more encode time. Wiener and RESTORE_SWITCHABLE are
-  still to come (roadmap 0.8.9).
+  alone; against nothing -8.7% to -11.8% (gated); about a fifth more encode time. Wiener and RESTORE_SWITCHABLE came
+  in bite 8.
 - Bite 6, **the CDEF strength search** (`AV1ENC_DECIDE_CDEF` = 4096; `decide` 8191 decides everything):
   `enable_cdef`, every frame's cdef_params and each 64x64's cdef_idx searched in libaom's av1_cdef_search shape
   (`av1_enc_cdef_pick`) through the decoder's own CDEF on the deblocked frame; the tile coded with cdef_bits 0 while
@@ -54,8 +64,9 @@ tree is searched, and every frame is deblocked, CDEF-filtered and restored at se
   decoder's intra fork (`av1_enc_intra_final`). BD-rate against motion and references alone -4.9% / -1.9% on scrolled
   clips, -11.9% on a scene cut; without the bit every stream is 0.8.8's byte for byte (md5-gated).
 
-Gates after bite 7: 51 suites, 36,259 assertions; fuzz 7,429; everything else green; `make conformance`
-6457 matched / 0 known-gap / 0 regressed / 0 skipped (46 minutes). 50 modules: bite 7 added `src/av1_enc_lr.cyr`.
+Gates after bite 8: 51 suites, 36,432 assertions; fuzz 7,429; everything else green; `make conformance`
+6706 matched / 0 known-gap / 0 regressed / 0 skipped (55 minutes). 50 modules: bite 7 added `src/av1_enc_lr.cyr`;
+bite 8 added none (the Wiener search is in it) and one reference port, `scripts/refs/wiener_ref.py`.
 
 **0.8.8** — cut 2026-12-01, not yet tagged (user's git; bites 1–3 committed, bite 4 and the cut not yet). **drishti
 encodes video: a key frame, then inter frames with their motion searched and each block's mode and reference chosen
@@ -1941,10 +1952,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >   remuxed from .mkv; the svc vectors at every operating point);
 > - streams from libaom, rav1e and SVT-AV1, and committed reproducers under `tests/repro/` that run without libaom.
 >
-> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–7 done (an
+> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–8 done (an
 > intra block inside an inter frame; the inter frames' partition search; compound prediction; the interpolation-filter
-> choice; the deblocking levels; CDEF; loop restoration's self-guided search); left: masked compound / OBMC / warp mode
-> decisions, and the Wiener restoration search with RESTORE_SWITCHABLE. Output to compare against `aomenc --cpu-used=8`. 0.8.8's encoder is the base: the inter block's
+> choice; the deblocking levels; CDEF; loop restoration's self-guided search, then its Wiener filter and
+> RESTORE_SWITCHABLE); left: masked compound / OBMC / warp mode decisions. Output to compare against `aomenc --cpu-used=8`. 0.8.8's encoder is the base: the inter block's
 > two passes and its RD trials (`av1_enc_inter_decide`, one trial per candidate through the decoder's own prediction
 > and residual), the motion
 > search, the reference structure, and the key frame's intra decisions (`av1_enc_block`), which an intra block in an

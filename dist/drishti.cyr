@@ -33310,6 +33310,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_LOOP_FILTER = 2048; # every frame's deblocking levels, searched by SSE (0.8.9)
     AV1ENC_DECIDE_CDEF = 4096;   # CDEF: every frame's strengths and each 64x64's index, searched by RD (0.8.9)
     AV1ENC_DECIDE_LOOP_RESTORATION = 8192; # loop restoration: each unit's self-guided filter, by RD (0.8.9)
+    AV1ENC_DECIDE_WIENER = 16384; # loop restoration's Wiener filter, by RD; with 8192, RESTORE_SWITCHABLE too (0.8.9)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_CAND_W        = 72;   # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
@@ -35976,7 +35977,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 16384)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 32768)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -36020,7 +36021,9 @@ fn av1_enc_seq_for(src, sb128, decide, out_err): i64 {
     av1_seq_set_sb128(s, sb128);
     if (decide & (AV1ENC_DECIDE_YMODE | AV1ENC_DECIDE_INTRA)) { store64(s + AV1_SEQ_ENABLE_FILTER_INTRA, 1); }
     if (decide & AV1ENC_DECIDE_CDEF) { store64(s + AV1_SEQ_ENABLE_CDEF, 1); }
-    if (decide & AV1ENC_DECIDE_LOOP_RESTORATION) { store64(s + AV1_SEQ_ENABLE_RESTORATION, 1); }
+    if (decide & (AV1ENC_DECIDE_LOOP_RESTORATION | AV1ENC_DECIDE_WIENER)) {
+        store64(s + AV1_SEQ_ENABLE_RESTORATION, 1);
+    }
     return s;
 }
 # src's format is the sequence's: its size, depth, planes and subsampling
@@ -36078,8 +36081,8 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     # loop restoration (0.8.9): searched on a frame lr_params( ) codes for (5.9.20: not all lossless — drishti codes
     # no superres, so CodedLossless — nor intra block copy), its units coded into the log's replay
     var lr_on = 0;
-    if (((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_LOOP_RESTORATION) != 0) && (av1_fh_coded_lossless(fh) == 0)
-      && (av1_fh_allow_intrabc(fh) == 0)) {
+    if (((load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_LOOP_RESTORATION | AV1ENC_DECIDE_WIENER)) != 0)
+      && (av1_fh_coded_lossless(fh) == 0) && (av1_fh_allow_intrabc(fh) == 0)) {
         lr_on = 1;
     }
     if (cdef_on || lr_on) {
@@ -36119,7 +36122,9 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
         if (cdef_on) { err = av1_enc_cdef_pick(ec, tile, fh, src, enc, &gidx); }
         var lrp = 0;
         if ((err == DR_OK) && lr_on) {
-            err = av1_enc_lr_pick(ec, tile, s, fh, src, &lrp);
+            var dl = load64(e + AV1E_DECIDE);
+            err = av1_enc_lr_pick(ec, tile, s, fh, src, (dl & AV1ENC_DECIDE_LOOP_RESTORATION) != 0,
+              (dl & AV1ENC_DECIDE_WIENER) != 0, &lrp);
             store64(fdc + AV1FDEC_LR_PARAMS, lrp);      # what the frame end restores with
         }
         if (err == DR_OK) { tbytes = av1_enc_log_replay(tile, fh, enc, gidx, lrp, &tlen, &err); }
@@ -36762,9 +36767,9 @@ fn av1_encode_keyframe_ivf(src, base_q_idx, block_size, sb128, decide, out_len, 
 
 # --- av1_enc_lr.cyr ---
 
-# src/av1_enc_lr.cyr — THE LOOP RESTORATION SEARCH (0.8.9, AV1ENC_DECIDE_LOOP_RESTORATION): every frame's lr_params
-# (5.9.20) and each restoration unit's self-guided parameters (5.11.57), searched as libaom's
-# av1_pick_filter_restoration searches them at its speed 0 (av1/encoder/pickrst.c), its self-guided path:
+# src/av1_enc_lr.cyr — THE LOOP RESTORATION SEARCH (0.8.9, AV1ENC_DECIDE_LOOP_RESTORATION and AV1ENC_DECIDE_WIENER):
+# every frame's lr_params (5.9.20) and each restoration unit's parameters (5.11.57), searched as libaom's
+# av1_pick_filter_restoration searches them at its speed 0 (av1/encoder/pickrst.c). Its self-guided path (bite 7):
 #   - the unit sizes from 256 down to the superblock's (64 at the least), each size's cost the sum of every plane's
 #     best: a size no cheaper than the last ends the search, and so does one whose planes all chose no restoration
 #     (libaom's two heuristics). Chroma units are the luma size (libaom's COUPLED_CHROMA_FROM_LUMA_RESTORATION 0: no
@@ -36777,12 +36782,17 @@ fn av1_encode_keyframe_ivf(src, base_q_idx, block_size, sb128, decide, out_len, 
 #     against the symbol coder's estimator, under the frame's starting CDFs, the RefSgrXqd predictor followed unit by
 #     unit as the decoder follows it);
 #   - each plane RESTORE_SGRPROJ or RESTORE_NONE by the RDCOST of its units' totals.
+# Its Wiener filter (bite 8: THE WIENER FILTER, below), alone or beside the self-guided filter: each unit's filter
+# found by search_wiener, then RESTORE_WIENER or RESTORE_NONE by RDCOST in coding order (the RefLrWiener predictor
+# followed); with both filters, a plane of more than one unit may also be RESTORE_SWITCHABLE (search_switchable: each
+# unit the least of none, Wiener and self-guided, a filter whose error is above the unrestored one not weighed), and
+# each plane's frame type is the least of NONE, WIENER, SGRPROJ and SWITCHABLE.
 # Two departures from libaom, both toward the decoder: the box filters are the decoder's own arithmetic over the
 # decoder's samples (av1_lr_get_source_sample's stripe boundaries, 7.17.7), where libaom's search filters each unit
 # from its extended borders and measures only the chosen set through the decoder's filter (try_restoration_unit); and
 # the error is the decoder's output, clipped, where libaom's projection error leaves out the clip. So every error the
-# search weighs is the decoder's, and the error it reports for the frame (Av1_Enc_Lr_Sse) is the frame's exactly.
-# Wiener filtering and RESTORE_SWITCHABLE are not searched yet (roadmap 0.8.9).
+# search weighs is the decoder's, and the error it reports for the frame (Av1_Enc_Lr_Sse) is the frame's exactly. The
+# Wiener filter's are the same: its statistics over the decoder's samples, its errors the decoder's output.
 #
 # The search runs on the frame the decoder's deblocker and CDEF leave (av1_enc_lr_pick: the planes are put back
 # after), after the levels and the strengths are chosen. Restoration units are coded in the tile, at the start of
@@ -36797,6 +36807,12 @@ enum Av1EncLrConst {
     AV1ENCLR_STEP  = 2;        # finer_search_pixel_proj_error's start_step
     AV1ENCLR_STAT  = 49;       # i64 per unit in a size's statistics: the unrestored error, then per set (err, xqd)
     AV1ENCLR_SIZES = 3;        # unit sizes searched at most: 256, 128, 64
+    AV1ENCLR_WSTEP = 4;        # finer_search_wiener's start_step
+    AV1ENCLR_TSF   = 65536;    # WIENER_TAP_SCALE_FACTOR: the solver's taps, 1.0 = 65536
+    AV1ENCLR_WIN_Y = 5;        # the luma Wiener window: libaom's good-quality speed 0 (reduce_wiener_window_size), as
+    # chroma's — so luma's outermost tap stays 0 (the 7x7 window measured no better)
+    AV1ENCLR_WRES  = 8;        # i64 per unit in a size's Wiener results: found, error, vfilter[ 3 ], hfilter[ 3 ]
+    AV1ENCLR_UMAX  = 384;      # a restoration unit's widest: the last of a row of 256s takes under 1.5 of them
 }
 
 # One plane's search state (av1_enc_lr_plane_new). The box sums are kept per stripe POSITION — stripe k's rows
@@ -36822,7 +36838,14 @@ enum Av1EncLrOff {
     AV1ELP_B    = 128;    # and B
     AV1ELP_FLT0 = 136;    # the set being searched: flt0 of every sample (W x H i64; the source << 4 for r 0)
     AV1ELP_FLT1 = 144;    # flt1
-    AV1ELP_SIZE = 152;
+    # the Wiener search's (av1_enc_lr_wplane_new: allocated only when it runs)
+    AV1ELP_RT   = 152;    # every stripe's samples as the decoder fetches them: stripe k's rows ylo - 3 .. yhi + 2 by
+    # columns -3 .. W + 2, the stripes one after the other (RTR x (W + 6) i64)
+    AV1ELP_SRT  = 160;    # the source in that layout: its own rows of each stripe, 0 in the six fetched beyond
+    AV1ELP_II   = 168;    # an integral image over that layout ((RTR + 1) x (W + 7) i64)
+    AV1ELP_WI   = 176;    # one unit's horizontal Wiener pass: per stripe it crosses, its rows - 3 .. + 2
+    AV1ELP_RTR  = 184;    # the layout's rows
+    AV1ELP_SIZE = 192;
 }
 
 # The search's report on the last frame it searched, for the suites: the error and the restoration bits it chose
@@ -37332,6 +37355,849 @@ fn av1_enc_lr_finer(lp, x0, y0, x1, y1, set, xqd): i64 {
     return err;
 }
 
+# ================================================================
+# THE WIENER FILTER (AV1ENC_DECIDE_WIENER): each unit's separable symmetric filter as libaom's search_wiener finds it
+# at its good-quality speed 0 — in a 5x5 window (reduce_wiener_window_size; chroma's always), so of the 7 taps luma
+# codes the outermost stays 0; the functions below take any window, and the suites hold the 7x7 one to libaom too:
+#   - the window statistics (av1_compute_stats): M, the source against each window sample, and H, the window samples
+#     against each other, both about the unit's mean (and divided by 4 at 10 bits, 16 at 12);
+#   - the separable filter fitted to them (wiener_decompose_sep_sym): four rounds of solving for the vertical taps with
+#     the horizontal ones fixed, then the reverse, each a small system eliminated in integers (linsolve_wiener);
+#   - rounded to the coded taps (finalize_sym_filter) and kept only when it scores better than the identity filter
+#     (compute_score);
+#   - then refined tap by tap against the error of the filtered unit (finer_search_wiener, from a step of 4).
+# The departure is the self-guided filter's: the statistics are taken over the samples the decoder's filter reads
+# (av1_lr_get_source_sample's, each stripe's own), where libaom takes them over its CDEF output alone, and every error
+# the refinement weighs is the decoder's output, so the error a unit reports is the error the decoder gives it.
+# ================================================================
+
+# The Wiener search's buffers in lp, for planes no larger than w x h. DR_OK or DR_ERR_OOM.
+fn av1_enc_lr_wplane_new(lp, w, h): i64 {
+    var nst = ((h + 8) / 32) + 2;                    # a bound on any plane's stripes (as av1_enc_lr_plane_new)
+    var rows = h + (6 * nst);                        # the layout's rows: each stripe's own, and three either side
+    var rt = dr_alloc(rows * (w + 6) * 8);
+    var srt = dr_alloc(rows * (w + 6) * 8);
+    var ii = dr_alloc((rows + 1) * (w + 7) * 8);
+    var wi = dr_alloc(rows * av1_min(w, AV1ENCLR_UMAX) * 8);
+    if ((rt == 0) || (srt == 0) || (ii == 0) || (wi == 0)) { return DR_ERR_OOM; }
+    store64(lp + AV1ELP_RT, rt);
+    store64(lp + AV1ELP_SRT, srt);
+    store64(lp + AV1ELP_II, ii);
+    store64(lp + AV1ELP_WI, wi);
+    return DR_OK;
+}
+# The layout of the plane lp is set to: each stripe's samples as the decoder's Wiener filter fetches them (7.17.7:
+# clamped to the plane and routed by the stripe's boundaries) at its rows ylo - 3 .. yhi + 2, the stripes one after
+# the other, and the source at each stripe's own rows
+fn av1_enc_lr_routed(lp): i64 {
+    var w = load64(lp + AV1ELP_W);
+    var h = load64(lp + AV1ELP_H);
+    var cw = w + 6;
+    var rt = load64(lp + AV1ELP_RT);
+    var srt = load64(lp + AV1ELP_SRT);
+    var curr = load64(lp + AV1ELP_CURR);
+    var cdef = load64(lp + AV1ELP_CDEF);
+    var src = load64(lp + AV1ELP_SRC);
+    var pl = load64(lp + AV1ELP_PL);
+    var st[32];   # 32 bytes: the stripe (4 i64)
+    var nst = av1_enc_lr_nstripes(lp);
+    var base = 0;
+    var k = 0;
+    while (k < nst) {
+        av1_enc_lr_stripe(lp, k, &st);
+        var ylo = load64(&st);
+        var yhi = load64(&st + 8);
+        var ssy = load64(&st + 16);
+        var sey = load64(&st + 24);
+        var y = ylo - 3;
+        while (y < (yhi + 3)) {
+            var ro = (base + ((y - ylo) + 3)) * cw * 8;
+            var inside = (y >= ylo) && (y < yhi);
+            var x = 0 - 3;
+            while (x < (w + 3)) {
+                var gv = av1_lr_get_source_sample(curr, cdef, pl, x, y, w - 1, h - 1, ssy, sey);
+                store64(rt + ro + ((x + 3) * 8), gv);
+                var sv = 0;
+                if (inside && (x >= 0) && (x < w)) { sv = dr_frame_get(src, pl, x, y); }
+                store64(srt + ro + ((x + 3) * 8), sv);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        base = (base + (yhi - ylo)) + 6;
+        k = k + 1;
+    }
+    store64(lp + AV1ELP_RTR, base);
+    return 0;
+}
+# The parts of rows y0 .. y1 - 1 in the layout, one per stripe they cross: out = pairs { the first layout row, the
+# rows }. Their count.
+fn av1_enc_lr_wparts(lp, y0, y1, out): i64 {
+    var st[32];   # 32 bytes: the stripe (4 i64)
+    var nst = av1_enc_lr_nstripes(lp);
+    var n = 0;
+    var base = 0;
+    var k = 0;
+    while (k < nst) {
+        av1_enc_lr_stripe(lp, k, &st);
+        var ylo = load64(&st);
+        var yhi = load64(&st + 8);
+        var ya = av1_max(y0, ylo);
+        var yb = av1_min(y1, yhi);
+        if (ya < yb) {
+            store64(out + (n * 16), base + ((ya - ylo) + 3));
+            store64(out + (n * 16) + 8, yb - ya);
+            n = n + 1;
+        }
+        base = (base + (yhi - ylo)) + 6;
+        k = k + 1;
+    }
+    return n;
+}
+# The integral image over the layout of a( q ) * b( q + ( e rows, d columns ) ), b taken as 0 past the layout and the
+# product as a( q ) alone when b is 0: II[ r ][ c ] the sum over the rows above r and the columns left of c
+fn av1_enc_lr_wint(lp, a, b, e, d): i64 {
+    var cw = load64(lp + AV1ELP_W) + 6;
+    var nr = load64(lp + AV1ELP_RTR);
+    var ii = load64(lp + AV1ELP_II);
+    var iw = cw + 1;
+    var c = 0;
+    while (c < iw) {
+        store64(ii + (c * 8), 0);
+        c = c + 1;
+    }
+    var r = 0;
+    while (r < nr) {
+        var arow = a + (r * cw * 8);
+        var prev = ii + (r * iw * 8);
+        var cur = prev + (iw * 8);
+        store64(cur, 0);
+        var run = 0;
+        if (b == 0) {
+            c = 0;
+            while (c < cw) {
+                run = run + load64(arow + (c * 8));
+                store64(cur + ((c + 1) * 8), load64(prev + ((c + 1) * 8)) + run);
+                c = c + 1;
+            }
+        } else {
+            var clo = av1_max(0, 0 - d);
+            var chi = av1_min(cw, cw - d);
+            var brow = b + ((r + e) * cw * 8);
+            if (((r + e) < 0) || ((r + e) >= nr)) { chi = 0; }
+            c = 0;
+            while (c < cw) {
+                if ((c >= clo) && (c < chi)) { run = run + (load64(arow + (c * 8)) * load64(brow + ((c + d) * 8))); }
+                store64(cur + ((c + 1) * 8), load64(prev + ((c + 1) * 8)) + run);
+                c = c + 1;
+            }
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+# The integral image's sum over layout rows r0 .. r1 - 1 by columns c0 .. c1 - 1
+fn av1_enc_lr_rsum(lp, r0, r1, c0, c1): i64 {
+    var iw = (load64(lp + AV1ELP_W) + 7) * 8;
+    var ii = load64(lp + AV1ELP_II);
+    return ((load64(ii + (r1 * iw) + (c1 * 8)) - load64(ii + (r0 * iw) + (c1 * 8))) - load64(ii + (r1 * iw) + (c0 * 8)))
+    + load64(ii + (r0 * iw) + (c0 * 8));
+}
+# i64 per unit of a size's raw window statistics (window win): H (win^2 x win^2), M (win^2), each window sample's sum
+# (win^2), the source's sum
+fn av1_enc_lr_wstat_n(win): i64 { return ((win * win) * (win * win)) + (2 * (win * win)) + 1; }
+# Adds the integral image's rectangles to every unit's statistics of every size: kind 0 the H entries of the window
+# sample pairs at lag ( p1 rows, p2 columns ); 1 M[ p1 ]; 2 every window sample's sum; 3 the source's sum
+fn av1_enc_lr_wacc(lp, sizes, nz, wst, win, kind, p1, p2): i64 {
+    var w = load64(lp + AV1ELP_W);
+    var h = load64(lp + AV1ELP_H);
+    var w2 = win * win;
+    var half = win >> 1;
+    var ns = av1_enc_lr_wstat_n(win);
+    var rc[32];       # 32 bytes: a unit's rect (4 i64)
+    var parts[256];   # 256 bytes: its parts (16 pairs: a unit's rows cross at most 13 stripes)
+    var z = 0;
+    while (z < nz) {
+        var size = load64(sizes + (z * 8));
+        var urows = av1_lr_count_units(size, h);
+        var ucols = av1_lr_count_units(size, w);
+        var u = 0;
+        while (u < (urows * ucols)) {
+            av1_enc_lr_unit_rect(lp, size, urows, ucols, u / ucols, u % ucols, &rc);
+            var c0 = load64(&rc) + 3;
+            var c1 = load64(&rc + 16) + 3;
+            var np = av1_enc_lr_wparts(lp, load64(&rc + 8), load64(&rc + 24), &parts);
+            var ws = load64(wst + (z * 8)) + (u * ns * 8);
+            if (kind == 0) {
+                var ja = 0;
+                while (ja < (win - p1)) {
+                    var ia = av1_max(0, 0 - p2);
+                    while (ia < av1_min(win, win - p2)) {
+                        var a = (ia * win) + ja;
+                        var b = ((ia + p2) * win) + (ja + p1);
+                        var v = 0;
+                        var q = 0;
+                        while (q < np) {
+                            var r0 = (load64(&parts + (q * 16)) + ja) - half;
+                            v = v + av1_enc_lr_rsum(lp, r0, r0 + load64(&parts + (q * 16) + 8), (c0 + ia) - half,
+                              (c1 + ia) - half);
+                            q = q + 1;
+                        }
+                        store64(ws + (((a * w2) + b) * 8), load64(ws + (((a * w2) + b) * 8)) + v);
+                        if (a != b) { store64(ws + (((b * w2) + a) * 8), load64(ws + (((b * w2) + a) * 8)) + v); }
+                        ia = ia + 1;
+                    }
+                    ja = ja + 1;
+                }
+            }
+            if ((kind == 1) || (kind == 3)) {
+                var v1 = 0;
+                var q1 = 0;
+                while (q1 < np) {
+                    var s0 = load64(&parts + (q1 * 16));
+                    v1 = v1 + av1_enc_lr_rsum(lp, s0, s0 + load64(&parts + (q1 * 16) + 8), c0, c1);
+                    q1 = q1 + 1;
+                }
+                var at = ws + (((w2 * w2) + p1) * 8);
+                if (kind == 3) { at = ws + (((w2 * w2) + (2 * w2)) * 8); }
+                store64(at, load64(at) + v1);
+            }
+            if (kind == 2) {
+                var a2 = 0;
+                while (a2 < w2) {
+                    var dy = (a2 % win) - half;
+                    var dx = (a2 / win) - half;
+                    var v2 = 0;
+                    var q2 = 0;
+                    while (q2 < np) {
+                        var t0 = load64(&parts + (q2 * 16)) + dy;
+                        v2 = v2 + av1_enc_lr_rsum(lp, t0, t0 + load64(&parts + (q2 * 16) + 8), c0 + dx, c1 + dx);
+                        q2 = q2 + 1;
+                    }
+                    var at2 = ws + ((((w2 * w2) + w2) + a2) * 8);
+                    store64(at2, load64(at2) + v2);
+                    a2 = a2 + 1;
+                }
+            }
+            u = u + 1;
+        }
+        z = z + 1;
+    }
+    return 0;
+}
+# Every unit's raw window statistics, of every size of sizes[ 0..nz ), into wst[ z ] (av1_enc_lr_wstat_n( win ) i64 a
+# unit; zeroed here). Window sample a = i * win + j is the sample i - half columns and j - half rows away (libaom's
+# order). Each statistic is a sum of rectangles of one integral image: of the samples at each lag between two window
+# samples (85 lags for the 7x7 window), of each window sample against the source, and of the samples and the source
+# alone — the same integers libaom's loop over every sample and every window pair adds up.
+fn av1_enc_lr_wstats(lp, sizes, nz, wst, win): i64 {
+    var w = load64(lp + AV1ELP_W);
+    var h = load64(lp + AV1ELP_H);
+    var ns = av1_enc_lr_wstat_n(win);
+    var z = 0;
+    while (z < nz) {
+        var n = av1_lr_count_units(load64(sizes + (z * 8)), w) * av1_lr_count_units(load64(sizes + (z * 8)), h);
+        dr_fill(load64(wst + (z * 8)), 0, n * ns * 8);
+        z = z + 1;
+    }
+    var rt = load64(lp + AV1ELP_RT);
+    var srt = load64(lp + AV1ELP_SRT);
+    var half = win >> 1;
+    var e = 0;
+    while (e < win) {
+        var d = 0 - (win - 1);
+        while (d < win) {
+            if ((e > 0) || (d >= 0)) {
+                av1_enc_lr_wint(lp, rt, rt, e, d);
+                av1_enc_lr_wacc(lp, sizes, nz, wst, win, 0, e, d);
+            }
+            d = d + 1;
+        }
+        e = e + 1;
+    }
+    var a = 0;
+    while (a < (win * win)) {
+        av1_enc_lr_wint(lp, srt, rt, (a % win) - half, (a / win) - half);
+        av1_enc_lr_wacc(lp, sizes, nz, wst, win, 1, a, 0);
+        a = a + 1;
+    }
+    av1_enc_lr_wint(lp, rt, 0, 0, 0);
+    av1_enc_lr_wacc(lp, sizes, nz, wst, win, 2, 0, 0);
+    av1_enc_lr_wint(lp, srt, 0, 0, 0);
+    av1_enc_lr_wacc(lp, sizes, nz, wst, win, 3, 0, 0);
+    return 0;
+}
+# A unit's statistics as av1_compute_stats leaves them, from its raw sums ws over n samples: about the unit's mean (its
+# CDEF output's, truncated: find_average) and, as av1_compute_stats_highbd divides them, by 4 at 10 bits and 16 at 12,
+# toward zero. Into m (win^2 i64) and h (win^2 x win^2 i64).
+fn av1_enc_lr_wcenter(ws, win, n, bd, m, h): i64 {
+    var w2 = win * win;
+    var sy = ws + (((w2 * w2) + w2) * 8);
+    var sx = load64(ws + (((w2 * w2) + (2 * w2)) * 8));
+    var avg = load64(sy + ((w2 >> 1) * 8)) / n;        # the window's centre is the unit's own sample
+    var div = 1;
+    if (bd == 10) { div = 4; }
+    if (bd == 12) { div = 16; }
+    var nav = (n * avg) * avg;
+    var a = 0;
+    while (a < w2) {
+        var mv = ((load64(ws + (((w2 * w2) + a) * 8)) - (avg * load64(sy + (a * 8)))) - (avg * sx)) + nav;
+        store64(m + (a * 8), mv / div);
+        var b = 0;
+        while (b < w2) {
+            var hv = ((load64(ws + (((a * w2) + b) * 8)) - (avg * load64(sy + (a * 8)))) - (avg * load64(sy + (b * 8))))
+            + nav;
+            store64(h + (((a * w2) + b) * 8), hv / div);
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return 0;
+}
+
+fn av1_enc_lr_abs(x): i64 {
+    if (x < 0) { return 0 - x; }
+    return x;
+}
+# libaom's wrap_index: a window index folded onto its half (the filter is symmetric)
+fn av1_enc_lr_wrap(i, win): i64 {
+    if (i >= ((win >> 1) + 1)) { return (win - 1) - i; }
+    return i;
+}
+# linsolve_wiener: the n x n system a (stride) x = b by Gaussian elimination in integers, as libaom writes it — partial
+# pivoting bubbled up from the bottom row, its scaling of rows whose largest entry reaches 2^22 against overflow, C's
+# truncating divisions in its order; x in WIENER_TAP_SCALE_FACTOR units. 0 when a pivot is 0 (x then not all set).
+fn av1_enc_lr_linsolve(n, am, stride, bv, x): i64 {
+    var k = 0;
+    while (k < (n - 1)) {
+        var i = n - 1;
+        while (i > k) {
+            if (av1_enc_lr_abs(load64(am + ((((i - 1) * stride) + k) * 8)))
+              < av1_enc_lr_abs(load64(am + (((i * stride) + k) * 8)))) {
+                var j = 0;
+                while (j < n) {
+                    var t = load64(am + (((i * stride) + j) * 8));
+                    store64(am + (((i * stride) + j) * 8), load64(am + ((((i - 1) * stride) + j) * 8)));
+                    store64(am + ((((i - 1) * stride) + j) * 8), t);
+                    j = j + 1;
+                }
+                var tb = load64(bv + (i * 8));
+                store64(bv + (i * 8), load64(bv + ((i - 1) * 8)));
+                store64(bv + ((i - 1) * 8), tb);
+            }
+            i = i - 1;
+        }
+        var mx = 0;
+        var j2 = 0;
+        while (j2 < n) {
+            mx = av1_max(mx, av1_enc_lr_abs(load64(am + (((k * stride) + j2) * 8))));
+            j2 = j2 + 1;
+        }
+        var sa = 1;
+        var sc = 1;
+        if (mx >= (1 << 22)) {
+            sa = 64;
+            sc = 128;
+        }
+        var scaler = sc * sa;
+        i = k;
+        while (i < (n - 1)) {
+            var cd = load64(am + (((k * stride) + k) * 8));
+            if (cd == 0) { return 0; }
+            var c = load64(am + ((((i + 1) * stride) + k) * 8)) / sc;
+            var j3 = 0;
+            while (j3 < n) {
+                var at = am + ((((i + 1) * stride) + j3) * 8);
+                store64(at, load64(at) - ((((load64(am + (((k * stride) + j3) * 8)) / sa) * c) / cd) * scaler));
+                j3 = j3 + 1;
+            }
+            store64(bv + ((i + 1) * 8), load64(bv + ((i + 1) * 8)) - (((c * load64(bv + (k * 8))) / cd) * sc));
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    var r = n - 1;
+    while (r >= 0) {
+        var piv = load64(am + (((r * stride) + r) * 8));
+        if (piv == 0) { return 0; }
+        var cs = 0;
+        var j4 = r + 1;
+        while (j4 < n) {
+            cs = cs + ((load64(am + (((r * stride) + j4) * 8)) * load64(x + (j4 * 8))) / AV1ENCLR_TSF);
+            j4 = j4 + 1;
+        }
+        store64(x + (r * 8), (AV1ENCLR_TSF * (load64(bv + (r * 8)) - cs)) / piv);
+        r = r - 1;
+    }
+    return 1;
+}
+# update_a_sep_sym's and update_b_sep_sym's shared end: the unit-gain constraint folded into the system av (h1) /
+# bm (h1 x h1), solved, the solution mirrored about the centre (which takes the rest of the unit gain) and clipped to
+# WIENER_FILT_BITS into out (win i64) — left as it was when the solve fails
+fn av1_enc_lr_wsolve(win, av, bm, out): i64 {
+    var h1 = (win >> 1) + 1;
+    var l = h1 - 1;
+    var i = 0;
+    while (i < l) {
+        store64(av + (i * 8), load64(av + (i * 8)) - (((load64(av + (l * 8)) * 2) + load64(bm + (((i * h1) + l) * 8)))
+            - (2 * load64(bm + (((l * h1) + l) * 8)))));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < l) {
+        var j = 0;
+        while (j < l) {
+            var at = bm + (((i * h1) + j) * 8);
+            store64(at, load64(at) - (2 * ((load64(bm + (((i * h1) + l) * 8)) + load64(bm + (((l * h1) + j) * 8)))
+                  - (2 * load64(bm + (((l * h1) + l) * 8))))));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var sv[56];   # 56 bytes: S[ WIENER_WIN ] (7 i64)
+    if (av1_enc_lr_linsolve(l, bm, h1, av, &sv) != 0) {
+        store64(&sv + (l * 8), AV1ENCLR_TSF);
+        i = h1;
+        while (i < win) {
+            store64(&sv + (i * 8), load64(&sv + (((win - 1) - i) * 8)));
+            store64(&sv + (l * 8), load64(&sv + (l * 8)) - (2 * load64(&sv + (i * 8))));
+            i = i + 1;
+        }
+        i = 0;
+        while (i < win) {
+            store64(out + (i * 8), av1_clip3(0 - (1 << 29), (1 << 29) - 1, load64(&sv + (i * 8))));
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+# split_wiener_filter_coefficients then multiply_and_scale: x * w / WIENER_TAP_SCALE_FACTOR as libaom forms it
+fn av1_enc_lr_mscale(x, w): i64 {
+    var w1 = w / AV1ENCLR_TSF;
+    var w2 = w - (w1 * AV1ENCLR_TSF);
+    return (x * w1) + ((x * w2) / AV1ENCLR_TSF);
+}
+# update_a_sep_sym: the vertical taps a (win i64) for the horizontal taps b fixed
+fn av1_enc_lr_update_a(win, m, h, a, b): i64 {
+    var w2 = win * win;
+    var h1 = (win >> 1) + 1;
+    var av[32];    # 32 bytes: A[ WIENER_HALFWIN1 ] (4 i64)
+    var bm[128];   # 128 bytes: B[ WIENER_HALFWIN1 ^ 2 ] (16 i64)
+    dr_fill(&av, 0, 32);
+    dr_fill(&bm, 0, 128);
+    var i = 0;
+    while (i < win) {
+        var j = 0;
+        while (j < win) {
+            var jj = av1_enc_lr_wrap(j, win);
+            store64(&av + (jj * 8), load64(&av + (jj * 8))
+              + ((load64(m + (((i * win) + j) * 8)) * load64(b + (i * 8))) / AV1ENCLR_TSF));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < win) {
+        var j2 = 0;
+        while (j2 < win) {
+            var k = 0;
+            while (k < win) {
+                var kk = av1_enc_lr_wrap(k, win);
+                var l = 0;
+                while (l < win) {
+                    var ll = av1_enc_lr_wrap(l, win);
+                    # Hc[ j * win + i ][ k * win2 + l ]
+                    var x = (load64(h + (((((j2 * win) + k) * w2) + ((i * win) + l)) * 8)) * load64(b + (i * 8)))
+                    / AV1ENCLR_TSF;
+                    var at = &bm + (((ll * h1) + kk) * 8);
+                    store64(at, load64(at) + av1_enc_lr_mscale(x, load64(b + (j2 * 8))));
+                    l = l + 1;
+                }
+                k = k + 1;
+            }
+            j2 = j2 + 1;
+        }
+        i = i + 1;
+    }
+    av1_enc_lr_wsolve(win, &av, &bm, a);
+    return 0;
+}
+# update_b_sep_sym: the horizontal taps b for the vertical taps a fixed
+fn av1_enc_lr_update_b(win, m, h, a, b): i64 {
+    var w2 = win * win;
+    var h1 = (win >> 1) + 1;
+    var av[32];    # 32 bytes: A[ WIENER_HALFWIN1 ] (4 i64)
+    var bm[128];   # 128 bytes: B[ WIENER_HALFWIN1 ^ 2 ] (16 i64)
+    dr_fill(&av, 0, 32);
+    dr_fill(&bm, 0, 128);
+    var i = 0;
+    while (i < win) {
+        var ii = av1_enc_lr_wrap(i, win);
+        var j = 0;
+        while (j < win) {
+            store64(&av + (ii * 8), load64(&av + (ii * 8))
+              + ((load64(m + (((i * win) + j) * 8)) * load64(a + (j * 8))) / AV1ENCLR_TSF));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < win) {
+        var i2 = av1_enc_lr_wrap(i, win);
+        var j2 = 0;
+        while (j2 < win) {
+            var jj = av1_enc_lr_wrap(j2, win);
+            var k = 0;
+            while (k < win) {
+                var l = 0;
+                while (l < win) {
+                    # Hc[ i * win + j ][ k * win2 + l ]
+                    var x = (load64(h + (((((i * win) + k) * w2) + ((j2 * win) + l)) * 8)) * load64(a + (k * 8)))
+                    / AV1ENCLR_TSF;
+                    var at = &bm + (((jj * h1) + i2) * 8);
+                    store64(at, load64(at) + av1_enc_lr_mscale(x, load64(a + (l * 8))));
+                    l = l + 1;
+                }
+                k = k + 1;
+            }
+            j2 = j2 + 1;
+        }
+        i = i + 1;
+    }
+    av1_enc_lr_wsolve(win, &av, &bm, b);
+    return 0;
+}
+# wiener_decompose_sep_sym: the separable filter fitted to m / h — a, b (win i64, WIENER_TAP_SCALE_FACTOR units) from
+# the coded taps' midpoints, then four rounds of update_a_sep_sym and update_b_sep_sym (NUM_WIENER_ITERS 5)
+fn av1_enc_lr_decompose(win, m, h, a, b): i64 {
+    var off = (7 - win) >> 1;
+    var i = 0;
+    while (i < win) {
+        var t = i + off;
+        var f = 0;
+        if (t > 3) { t = 6 - t; }
+        if (t == 3) { f = 128 - (2 * ((av1_lr_wtap_mid(0) + av1_lr_wtap_mid(1)) + av1_lr_wtap_mid(2))); }
+        if (t < 3) { f = av1_lr_wtap_mid(t); }
+        store64(a + (i * 8), (AV1ENCLR_TSF / 128) * f);
+        store64(b + (i * 8), (AV1ENCLR_TSF / 128) * f);
+        i = i + 1;
+    }
+    var it = 1;
+    while (it < 5) {
+        av1_enc_lr_update_a(win, m, h, a, b);
+        av1_enc_lr_update_b(win, m, h, a, b);
+        it = it + 1;
+    }
+    return 0;
+}
+# C's (int16_t) conversion, as finalize_sym_filter stores a rounded tap before clipping it
+fn av1_enc_lr_i16(v): i64 { return ((v + 32768) & 65535) - 32768; }
+# finalize_sym_filter: the coded taps (out, 3 i64) of the filter f (win i64): each outer tap rounded half away from
+# zero to WIENER_FILT_STEP units and clipped to its range; a 5-tap window's taps moved in, its outermost 0
+fn av1_enc_lr_wfinal(win, f, out): i64 {
+    var fi[24];   # 24 bytes: 3 i64
+    var i = 0;
+    while (i < (win >> 1)) {
+        var dv = load64(f + (i * 8)) * 128;
+        var q = (dv + (AV1ENCLR_TSF / 2)) / AV1ENCLR_TSF;
+        if (dv < 0) { q = (dv - (AV1ENCLR_TSF / 2)) / AV1ENCLR_TSF; }
+        store64(&fi + (i * 8), av1_enc_lr_i16(q));
+        i = i + 1;
+    }
+    if (win == 7) {
+        store64(out, av1_clip3(av1_lr_wtap_min(0), av1_lr_wtap_max(0), load64(&fi)));
+        store64(out + 8, av1_clip3(av1_lr_wtap_min(1), av1_lr_wtap_max(1), load64(&fi + 8)));
+        store64(out + 16, av1_clip3(av1_lr_wtap_min(2), av1_lr_wtap_max(2), load64(&fi + 16)));
+    } else {
+        store64(out + 16, av1_clip3(av1_lr_wtap_min(2), av1_lr_wtap_max(2), load64(&fi + 8)));
+        store64(out + 8, av1_clip3(av1_lr_wtap_min(1), av1_lr_wtap_max(1), load64(&fi)));
+        store64(out, 0);
+    }
+    return 0;
+}
+# compute_score: x'Hx - 2 x'M of the filter the coded taps vf / hf (3 i64 each) make, less the identity filter's — above
+# 0, libaom keeps no Wiener filter for the unit
+fn av1_enc_lr_wscore(win, m, h, vf, hf): i64 {
+    var off = (7 - win) >> 1;
+    var w2 = win * win;
+    var a[56];   # 56 bytes: the vertical filter (7 i64)
+    var b[56];   # 56 bytes: the horizontal
+    av1_lr_wiener_coeff(vf, &a);
+    av1_lr_wiener_coeff(hf, &b);
+    var ab[392];   # 392 bytes: the 2D filter (49 i64)
+    var k = 0;
+    while (k < win) {
+        var l = 0;
+        while (l < win) {
+            store64(&ab + (((k * win) + l) * 8), load64(&a + ((l + off) * 8)) * load64(&b + ((k + off) * 8)));
+            l = l + 1;
+        }
+        k = k + 1;
+    }
+    var p = 0;
+    var q = 0;
+    k = 0;
+    while (k < w2) {
+        var abk = load64(&ab + (k * 8));
+        p = p + (((abk * load64(m + (k * 8))) / 128) / 128);
+        var l2 = 0;
+        while (l2 < w2) {
+            var hq = (abk * load64(h + (((k * w2) + l2) * 8))) * load64(&ab + (l2 * 8));
+            q = q + ((((hq / 128) / 128) / 128) / 128);
+            l2 = l2 + 1;
+        }
+        k = k + 1;
+    }
+    var c = w2 >> 1;
+    return (q - (2 * p)) - (load64(h + (((c * w2) + c) * 8)) - (2 * load64(m + (c * 8))));
+}
+
+# The Wiener filter's horizontal pass (7.17.5) with the coded taps hc (3 i64) over unit [ x0, x1 ) x [ y0, y1 ), into
+# WI: for each stripe the unit's rows cross, the decoder's intermediate at its rows ya - 3 .. yb + 2 (from that
+# stripe's samples), Round2'd by InterRound0 and clipped as the decoder clips it
+fn av1_enc_lr_whoriz(lp, x0, y0, x1, y1, hc): i64 {
+    var hf[56];   # 56 bytes: the 7 taps
+    av1_lr_wiener_coeff(hc, &hf);
+    var h0 = load64(&hf);
+    var h1 = load64(&hf + 8);
+    var h2 = load64(&hf + 16);
+    var h3 = load64(&hf + 24);
+    var bd = load64(lp + AV1ELP_BD);
+    var ir0 = av1_lr_inter_round0(bd);
+    var offset = 1 << ((bd + 7 - ir0) - 1);
+    var limit = (1 << ((bd + 1 + 7) - ir0)) - 1;
+    var lo = 0 - offset;
+    var hi = limit - offset;
+    var rnd = 1 << (ir0 - 1);
+    var cw = (load64(lp + AV1ELP_W) + 6) * 8;
+    var rt = load64(lp + AV1ELP_RT);
+    var wi = load64(lp + AV1ELP_WI);
+    var uw = (x1 - x0) * 8;
+    var parts[256];   # 256 bytes: the unit's parts (16 pairs)
+    var np = av1_enc_lr_wparts(lp, y0, y1, &parts);
+    var at = wi;
+    var q = 0;
+    while (q < np) {
+        var r = load64(&parts + (q * 16)) - 3;
+        var rend = (load64(&parts + (q * 16)) + load64(&parts + (q * 16) + 8)) + 3;
+        while (r < rend) {
+            var rr = rt + (r * cw);
+            var x = x0;
+            while (x < x1) {
+                var s = rr + (x * 8);           # layout column x: the plane's x - 3, the first tap's
+                var sm = (((h0 * (load64(s) + load64(s + 48))) + (h1 * (load64(s + 8) + load64(s + 40))))
+                  + (h2 * (load64(s + 16) + load64(s + 32)))) + (h3 * load64(s + 24));
+                var v = (sm + rnd) >>> ir0;
+                if (v < lo) { v = lo; }
+                if (v > hi) { v = hi; }
+                store64(at + ((x - x0) * 8), v);
+                x = x + 1;
+            }
+            at = at + uw;
+            r = r + 1;
+        }
+        q = q + 1;
+    }
+    return 0;
+}
+# The vertical pass with the coded taps vc over the intermediate WI holds, and its error: the decoder's output
+# (Round2'd by InterRound1, clipped to the bit depth) against the source over the unit, summed squared
+fn av1_enc_lr_wvert(lp, x0, y0, x1, y1, vc): i64 {
+    var vf[56];   # 56 bytes: the 7 taps
+    av1_lr_wiener_coeff(vc, &vf);
+    var v0 = load64(&vf);
+    var v1 = load64(&vf + 8);
+    var v2 = load64(&vf + 16);
+    var v3 = load64(&vf + 24);
+    var bd = load64(lp + AV1ELP_BD);
+    var ir1 = av1_lr_inter_round1(bd);
+    var rnd = 1 << (ir1 - 1);
+    var mx = (1 << bd) - 1;
+    var src = load64(lp + AV1ELP_SRC);
+    var pl = load64(lp + AV1ELP_PL);
+    var ss = dr_frame_plane_stride(src, pl) * 2;
+    var sbase = dr_frame_plane_ptr(src, pl);
+    var uw = (x1 - x0) * 8;
+    var parts[256];   # 256 bytes: the unit's parts (16 pairs)
+    var np = av1_enc_lr_wparts(lp, y0, y1, &parts);
+    var at = load64(lp + AV1ELP_WI);
+    var err = 0;
+    var ya = y0;
+    var q = 0;
+    while (q < np) {
+        var n = load64(&parts + (q * 16) + 8);
+        var y = 0;
+        while (y < n) {
+            var w0 = at + (y * uw);
+            var srow = sbase + ((ya + y) * ss);
+            var c = 0;
+            while (c < (x1 - x0)) {
+                var s = w0 + (c * 8);
+                var sm = (((v0 * (load64(s) + load64(s + (6 * uw)))) + (v1 * (load64(s + uw) + load64(s + (5 * uw)))))
+                  + (v2 * (load64(s + (2 * uw)) + load64(s + (4 * uw))))) + (v3 * load64(s + (3 * uw)));
+                var o = (sm + rnd) >>> ir1;
+                if (o < 0) { o = 0; }
+                if (o > mx) { o = mx; }
+                var e = o - load16(srow + ((x0 + c) * 2));
+                err = err + (e * e);
+                c = c + 1;
+            }
+            y = y + 1;
+        }
+        at = at + ((n + 6) * uw);
+        ya = ya + n;
+        q = q + 1;
+    }
+    return err;
+}
+# For the suites: when set, the refinement weighs this bowl instead of the filtered unit — 6 weights then 6 centres
+# over the taps (vfilter[ 0..2 ], hfilter[ 0..2 ]), the error the weighted sum of squared distances — and counts its
+# tries in Av1_Enc_Lr_Bowl_N
+var Av1_Enc_Lr_Bowl = 0;
+var Av1_Enc_Lr_Bowl_N = 0;
+# One try of the refinement: the error of the unit filtered with taps (vfilter[ 3 ], hfilter[ 3 ]); the horizontal
+# pass is run again only when hz (the hfilter has moved)
+fn av1_enc_lr_wtry(lp, x0, y0, x1, y1, taps, hz): i64 {
+    if (Av1_Enc_Lr_Bowl != 0) {
+        Av1_Enc_Lr_Bowl_N = Av1_Enc_Lr_Bowl_N + 1;
+        var be = 0;
+        var i = 0;
+        while (i < 6) {
+            var dd = load64(taps + (i * 8)) - load64(Av1_Enc_Lr_Bowl + ((6 + i) * 8));
+            be = be + (load64(Av1_Enc_Lr_Bowl + (i * 8)) * (dd * dd));
+            i = i + 1;
+        }
+        return be;
+    }
+    if (hz) { av1_enc_lr_whoriz(lp, x0, y0, x1, y1, taps + 24); }
+    return av1_enc_lr_wvert(lp, x0, y0, x1, y1, taps);
+}
+# libaom's finer_search_wiener from start_step 4: the hfilter's taps, then the vfilter's, each moved by the step while
+# that lowers (or keeps) the error, the step halved to 1 — as written, a move down ends that step's pass over that
+# filter's taps, and only the largest step keeps moving. taps (6 i64: vfilter then hfilter, coded) in and out; its
+# error. A 5-tap window leaves the outermost taps 0.
+fn av1_enc_lr_wfiner(lp, x0, y0, x1, y1, win, taps): i64 {
+    var err = av1_enc_lr_wtry(lp, x0, y0, x1, y1, taps, 1);
+    var p0 = (7 - win) >> 1;
+    var s = AV1ENCLR_WSTEP;
+    while (s >= 1) {
+        var hz = 1;
+        while (hz >= 0) {
+            var fl = taps + (hz * 24);
+            var stale = 0;                     # WI holds a filter the walk has moved back from
+            var p = p0;
+            var done = 0;
+            while ((p < 3) && (done == 0)) {
+                var at = fl + (p * 8);
+                var skip = 0;
+                var go = 1;
+                while (go) {
+                    go = 0;
+                    if ((load64(at) - s) >= av1_lr_wtap_min(p)) {
+                        store64(at, load64(at) - s);
+                        var e2 = av1_enc_lr_wtry(lp, x0, y0, x1, y1, taps, hz);
+                        if (e2 > err) {
+                            store64(at, load64(at) + s);
+                            stale = hz;
+                        } else {
+                            err = e2;
+                            stale = 0;
+                            skip = 1;
+                            if (s == AV1ENCLR_WSTEP) { go = 1; }
+                        }
+                    }
+                }
+                if (skip) {
+                    done = 1;
+                } else {
+                    go = 1;
+                    while (go) {
+                        go = 0;
+                        if ((load64(at) + s) <= av1_lr_wtap_max(p)) {
+                            store64(at, load64(at) + s);
+                            var e3 = av1_enc_lr_wtry(lp, x0, y0, x1, y1, taps, hz);
+                            if (e3 > err) {
+                                store64(at, load64(at) - s);
+                                stale = hz;
+                            } else {
+                                err = e3;
+                                stale = 0;
+                                if (s == AV1ENCLR_WSTEP) { go = 1; }
+                            }
+                        }
+                    }
+                }
+                p = p + 1;
+            }
+            if (stale && (Av1_Enc_Lr_Bowl == 0)) { av1_enc_lr_whoriz(lp, x0, y0, x1, y1, taps + 24); }
+            hz = hz - 1;
+        }
+        s = s >> 1;
+    }
+    return err;
+}
+# One plane's Wiener search (window win) for every size of sizes[ 0..nz ): wres[ z ] per unit (AV1ENCLR_WRES i64)
+# 1, the refined filter's error and its taps (vfilter[ 3 ], hfilter[ 3 ]); or 0 where compute_score keeps the identity
+# filter (libaom's sse[ RESTORE_WIENER ] INT64_MAX). DR_OK or DR_ERR_OOM.
+fn av1_enc_lr_wplane(lp, sizes, nz, wres, win): i64 {
+    var w = load64(lp + AV1ELP_W);
+    var h = load64(lp + AV1ELP_H);
+    var w2 = win * win;
+    var ns = av1_enc_lr_wstat_n(win);
+    var wst = dr_alloc(nz * 8);
+    var m = dr_alloc(w2 * 8);
+    var hm = dr_alloc(w2 * w2 * 8);
+    if ((wst == 0) || (m == 0) || (hm == 0)) { return DR_ERR_OOM; }
+    var z = 0;
+    while (z < nz) {
+        var n = av1_lr_count_units(load64(sizes + (z * 8)), w) * av1_lr_count_units(load64(sizes + (z * 8)), h);
+        var b = dr_alloc(n * ns * 8);
+        if (b == 0) { return DR_ERR_OOM; }
+        store64(wst + (z * 8), b);
+        z = z + 1;
+    }
+    av1_enc_lr_routed(lp);
+    av1_enc_lr_wstats(lp, sizes, nz, wst, win);
+    var rc[32];     # 32 bytes: a unit's rect (4 i64)
+    var fa[56];     # 56 bytes: the vertical filter as solved (7 i64)
+    var fb[56];     # 56 bytes: the horizontal
+    var taps[48];   # 48 bytes: the coded taps, vfilter[ 3 ] then hfilter[ 3 ]
+    z = 0;
+    while (z < nz) {
+        var size = load64(sizes + (z * 8));
+        var urows = av1_lr_count_units(size, h);
+        var ucols = av1_lr_count_units(size, w);
+        var u = 0;
+        while (u < (urows * ucols)) {
+            av1_enc_lr_unit_rect(lp, size, urows, ucols, u / ucols, u % ucols, &rc);
+            var rx0 = load64(&rc);
+            var ry0 = load64(&rc + 8);
+            var rx1 = load64(&rc + 16);
+            var ry1 = load64(&rc + 24);
+            av1_enc_lr_wcenter(load64(wst + (z * 8)) + (u * ns * 8), win, (rx1 - rx0) * (ry1 - ry0),
+              load64(lp + AV1ELP_BD), m, hm);
+            av1_enc_lr_decompose(win, m, hm, &fa, &fb);
+            av1_enc_lr_wfinal(win, &fa, &taps);
+            av1_enc_lr_wfinal(win, &fb, &taps + 24);
+            var out = load64(wres + (z * 8)) + (u * AV1ENCLR_WRES * 8);
+            store64(out, 0);
+            store64(out + 8, 0);
+            if (av1_enc_lr_wscore(win, m, hm, &taps, &taps + 24) <= 0) {
+                store64(out, 1);
+                store64(out + 8, av1_enc_lr_wfiner(lp, rx0, ry0, rx1, ry1, win, &taps));
+            }
+            var i = 0;
+            while (i < 6) {
+                store64(out + ((2 + i) * 8), load64(&taps + (i * 8)));
+                i = i + 1;
+            }
+            u = u + 1;
+        }
+        z = z + 1;
+    }
+    return DR_OK;
+}
+
 # Unit (ur, uc) of a size-`size` grid of urows x ucols units over the plane: out = { x0, y0, x1, y1 }, the samples the
 # decoder restores with it (7.17.2: unit rows start RESTORATION_UNIT_OFFSET >> subY above their multiple of the size,
 # the last row and column take what remains)
@@ -37350,12 +38216,12 @@ fn av1_enc_lr_unit_rect(lp, size, urows, ucols, ur, uc, out): i64 {
 
 # One plane's statistics for every size of sizes[0..nz): per unit its unrestored error, then for each set its error
 # and weights (AV1ENCLR_STAT i64), into stats[z]. Each set's box filters run once over the plane, for every size.
-fn av1_enc_lr_plane_stats(lp, sizes, nz, stats): i64 {
+# Without the self-guided search (sgr 0) only the unrestored errors.
+fn av1_enc_lr_plane_stats(lp, sizes, nz, stats, sgr): i64 {
     var w = load64(lp + AV1ELP_W);
     var h = load64(lp + AV1ELP_H);
     var rc[32];   # 32 bytes: a unit's rect (4 i64)
     var xqd[16];  # 16 bytes: its weights (2 i64)
-    av1_enc_lr_boxes(lp);
     var z = 0;
     while (z < nz) {
         var size = load64(sizes + (z * 8));
@@ -37371,6 +38237,8 @@ fn av1_enc_lr_plane_stats(lp, sizes, nz, stats): i64 {
         }
         z = z + 1;
     }
+    if (sgr == 0) { return 0; }
+    av1_enc_lr_boxes(lp);
     var set = 0;
     while (set < AV1ENCLR_SETS) {
         av1_enc_lr_filter(lp, set, 0, load64(lp + AV1ELP_FLT0));
@@ -37410,10 +38278,52 @@ fn av1_enc_lr_unit_bits(est, ncc, params, plane, ur, uc): i64 {
     av1_write_lr_unit(est, ncc, params, plane, ur, uc);
     return av1_sym_enc_cost(est);
 }
-# One plane at one size, its frame type RESTORE_SGRPROJ in params (search_sgrproj, unit by unit in coding order):
-# each unit RESTORE_SGRPROJ with its best set, or RESTORE_NONE, by RDCOST, written into params' grids. out = { the
-# restoration bits, the error, the error unrestored }.
-fn av1_enc_lr_plane_rd(lp, ec, ncc, est, params, plane, st, mi_rows, mi_cols, sb_bsize, out): i64 {
+# Unit (ur, uc) of `plane` in params as candidate t (RESTORE_NONE, RESTORE_WIENER with the Wiener result wb, or
+# RESTORE_SGRPROJ with the self-guided statistics ub's set bset)
+fn av1_enc_lr_unit_as(params, plane, ur, uc, t, wb, ub, bset): i64 {
+    av1_lr_type_set(params, plane, ur, uc, t);
+    if (t == AV1_RESTORE_WIENER) {
+        av1_lr_wiener_set(params, plane, ur, uc, 0, load64(wb + 16), load64(wb + 24), load64(wb + 32));
+        av1_lr_wiener_set(params, plane, ur, uc, 1, load64(wb + 40), load64(wb + 48), load64(wb + 56));
+    }
+    if (t == AV1_RESTORE_SGRPROJ) {
+        av1_lr_sgrset_set(params, plane, ur, uc, bset);
+        av1_lr_sgrxqd_set(params, plane, ur, uc, load64(ub + ((2 + (bset * 3)) * 8)),
+          load64(ub + ((3 + (bset * 3)) * 8)));
+    }
+    return 0;
+}
+# The plane's RefLrWiener and RefSgrXqd predictors saved to (save 1) or restored from (save 0) sv (8 i64)
+fn av1_enc_lr_refs(params, plane, sv, save): i64 {
+    var i = 0;
+    while (i < 6) {
+        if (save) {
+            store64(sv + (i * 8), av1_lr_refw_get(params, plane, i / 3, i % 3));
+        } else {
+            av1_lr_refw_set(params, plane, i / 3, i % 3, load64(sv + (i * 8)));
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 2) {
+        if (save) {
+            store64(sv + ((6 + i) * 8), av1_lr_refx_get(params, plane, i));
+        } else {
+            av1_lr_refx_set(params, plane, i, load64(sv + ((6 + i) * 8)));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+# One plane at one size under frame type frt in params (RESTORE_WIENER, RESTORE_SGRPROJ or RESTORE_SWITCHABLE), unit by
+# unit in coding order — search_wiener's, search_sgrproj's and search_switchable's choices: each unit RESTORE_NONE or a
+# filter its frame type allows, the least by libaom's RDCOST of its error and its bits, a tie to the earlier of NONE,
+# WIENER, SGRPROJ. st holds the self-guided statistics (always the unrestored errors), wr the Wiener results (0
+# without that search). Under RESTORE_WIENER a unit compute_score left no filter for is RESTORE_NONE; under
+# RESTORE_SWITCHABLE a filter whose error is above the unrestored one is not weighed (libaom prunes by error). The bits
+# are the writer's, the RefLrWiener / RefSgrXqd predictors followed unit by unit as the decoder follows them. Written
+# into params' grids; out = { the restoration bits, the error, the error unrestored }.
+fn av1_enc_lr_plane_rd(lp, ec, ncc, est, params, plane, frt, st, wr, mi_rows, mi_cols, sb_bsize, out): i64 {
     var rdmult = load64(ec + AV1EC_RDMULT);
     var bd = load64(lp + AV1ELP_BD);
     var ucols = av1_lr_ucols_of(params, plane);
@@ -37422,6 +38332,7 @@ fn av1_enc_lr_plane_rd(lp, ec, ncc, est, params, plane, st, mi_rows, mi_cols, sb
     var sse = 0;
     var none = 0;
     var ur4[32];   # 32 bytes: a superblock's unit range (4 i64)
+    var sv[64];    # 64 bytes: the plane's predictors before the unit (8 i64)
     var r = 0;
     while (r < mi_rows) {
         var c = 0;
@@ -37431,39 +38342,67 @@ fn av1_enc_lr_plane_rd(lp, ec, ncc, est, params, plane, st, mi_rows, mi_cols, sb
             while (ur < load64(&ur4 + 8)) {
                 var uc = load64(&ur4 + 16);
                 while (uc < load64(&ur4 + 24)) {
-                    var ub = st + (((ur * ucols) + uc) * AV1ENCLR_STAT * 8);
+                    var ui = (ur * ucols) + uc;
+                    var ub = st + (ui * AV1ENCLR_STAT * 8);
                     var sse_n = load64(ub);
+                    # the candidates: the self-guided filter's best set, the Wiener filter found
                     var bset = 0;
-                    var berr = load64(ub + 8);
-                    var k = 1;
-                    while (k < AV1ENCLR_SETS) {
-                        if (load64(ub + ((1 + (k * 3)) * 8)) < berr) {
-                            berr = load64(ub + ((1 + (k * 3)) * 8));
-                            bset = k;
+                    var serr = 0;
+                    var s_ok = 0;
+                    if ((frt == AV1_RESTORE_SGRPROJ) || (frt == AV1_RESTORE_SWITCHABLE)) {
+                        serr = load64(ub + 8);
+                        var k = 1;
+                        while (k < AV1ENCLR_SETS) {
+                            if (load64(ub + ((1 + (k * 3)) * 8)) < serr) {
+                                serr = load64(ub + ((1 + (k * 3)) * 8));
+                                bset = k;
+                            }
+                            k = k + 1;
                         }
-                        k = k + 1;
+                        s_ok = (frt == AV1_RESTORE_SGRPROJ) || (serr <= sse_n);
                     }
-                    av1_lr_type_set(params, plane, ur, uc, AV1_RESTORE_NONE);
-                    var b0 = av1_enc_lr_unit_bits(est, ncc, params, plane, ur, uc);
-                    var ref0 = av1_lr_refx_get(params, plane, 0);
-                    var ref1 = av1_lr_refx_get(params, plane, 1);
-                    av1_lr_type_set(params, plane, ur, uc, AV1_RESTORE_SGRPROJ);
-                    av1_lr_sgrset_set(params, plane, ur, uc, bset);
-                    av1_lr_sgrxqd_set(params, plane, ur, uc, load64(ub + ((2 + (bset * 3)) * 8)),
-                      load64(ub + ((3 + (bset * 3)) * 8)));
-                    var b1 = av1_enc_lr_unit_bits(est, ncc, params, plane, ur, uc);
-                    var j0 = av1_rd_cost(rdmult, b0, av1_rd_dist(sse_n, bd));
-                    var j1 = av1_rd_cost(rdmult, b1, av1_rd_dist(berr, bd));
-                    if (j1 < j0) {
-                        bits = bits + b1;
-                        sse = sse + berr;
-                    } else {
-                        av1_lr_refx_set(params, plane, 0, ref0);
-                        av1_lr_refx_set(params, plane, 1, ref1);
-                        av1_lr_type_set(params, plane, ur, uc, AV1_RESTORE_NONE);
-                        bits = bits + b0;
-                        sse = sse + sse_n;
+                    var wb = 0;
+                    var werr = 0;
+                    var w_ok = 0;
+                    if ((frt == AV1_RESTORE_WIENER) || (frt == AV1_RESTORE_SWITCHABLE)) {
+                        wb = wr + (ui * AV1ENCLR_WRES * 8);
+                        werr = load64(wb + 8);
+                        w_ok = (load64(wb) != 0) && ((frt == AV1_RESTORE_WIENER) || (werr <= sse_n));
                     }
+                    av1_enc_lr_refs(params, plane, &sv, 1);
+                    var bt = AV1_RESTORE_NONE;
+                    av1_enc_lr_unit_as(params, plane, ur, uc, AV1_RESTORE_NONE, wb, ub, bset);
+                    var bb = av1_enc_lr_unit_bits(est, ncc, params, plane, ur, uc);
+                    var be = sse_n;
+                    var bj = av1_rd_cost(rdmult, bb, av1_rd_dist(sse_n, bd));
+                    var t = AV1_RESTORE_WIENER;
+                    while (t <= AV1_RESTORE_SGRPROJ) {
+                        var ok = w_ok;
+                        var te = werr;
+                        if (t == AV1_RESTORE_SGRPROJ) {
+                            ok = s_ok;
+                            te = serr;
+                        }
+                        if (ok) {
+                            av1_enc_lr_refs(params, plane, &sv, 0);
+                            av1_enc_lr_unit_as(params, plane, ur, uc, t, wb, ub, bset);
+                            var tb = av1_enc_lr_unit_bits(est, ncc, params, plane, ur, uc);
+                            var tj = av1_rd_cost(rdmult, tb, av1_rd_dist(te, bd));
+                            if (tj < bj) {
+                                bt = t;
+                                bb = tb;
+                                be = te;
+                                bj = tj;
+                            }
+                        }
+                        t = t + 1;
+                    }
+                    # the unit as chosen, coded once more from the predictors before it: they advance as it codes
+                    av1_enc_lr_refs(params, plane, &sv, 0);
+                    av1_enc_lr_unit_as(params, plane, ur, uc, bt, wb, ub, bset);
+                    av1_enc_lr_unit_bits(est, ncc, params, plane, ur, uc);
+                    bits = bits + bb;
+                    sse = sse + be;
                     none = none + sse_n;
                     uc = uc + 1;
                 }
@@ -37497,11 +38436,32 @@ fn av1_enc_lr_size_pick(cost, any, nz): i64 {
     return bz;
 }
 
+# Plane p of params dst takes plane p of src: its frame type, unit grid and units
+fn av1_enc_lr_take(dst, src, p): i64 {
+    var offs[64];   # 64 bytes: the per-plane fields (8 i64)
+    store64(&offs, AV1LRP_RTYPE);
+    store64(&offs + 8, AV1LRP_USIZE);
+    store64(&offs + 16, AV1LRP_UROWS);
+    store64(&offs + 24, AV1LRP_UCOLS);
+    store64(&offs + 32, AV1LRP_TYPE);
+    store64(&offs + 40, AV1LRP_WIEN);
+    store64(&offs + 48, AV1LRP_SSET);
+    store64(&offs + 56, AV1LRP_SXQD);
+    var i = 0;
+    while (i < 8) {
+        var o = load64(&offs + (i * 8)) + (p * 8);
+        store64(dst + o, load64(src + o));
+        i = i + 1;
+    }
+    return 0;
+}
+
 # THE SEARCH: on the coded tile's frame, deblocked at fh's levels and CDEF-filtered at its strengths (the planes put
 # back after), fh's lr_params set, and the Av1LrParams the frame restores with at *out_params (0 when it restores
-# nothing): the parameters the decoder's frame end applies (AV1FDEC_LR_PARAMS) and the log's replay codes. DR_OK or
-# the error.
-fn av1_enc_lr_pick(ec, tile, s, fh, src, out_params): i64 {
+# nothing): the parameters the decoder's frame end applies (AV1FDEC_LR_PARAMS) and the log's replay codes. sgr and
+# wiener say which filters it searches: with both, a plane with more than one unit may also be RESTORE_SWITCHABLE
+# (libaom's disable_lr_filter flags). DR_OK or the error.
+fn av1_enc_lr_pick(ec, tile, s, fh, src, sgr, wiener, out_params): i64 {
     store64(out_params, 0);
     var frame = load64(tile + AV1TILE_FRAME);
     var np = dr_frame_num_planes(frame);
@@ -37535,10 +38495,15 @@ fn av1_enc_lr_pick(ec, tile, s, fh, src, out_params): i64 {
     # the unit sizes: 256 down to the superblock's, stopping where a size divides every plane as the last did (its
     # cost could only equal the last's, which ends libaom's search)
     var sizes = dr_alloc(AV1ENCLR_SIZES * 8);
-    var stats = dr_alloc(np * AV1ENCLR_SIZES * 8);   # [plane][size]: the size's statistics
+    var stats = dr_alloc(np * AV1ENCLR_SIZES * 8);   # [plane][size]: the size's self-guided statistics
+    var wres = dr_alloc(np * AV1ENCLR_SIZES * 8);    # [plane][size]: its Wiener results
     var lp = av1_enc_lr_plane_new(av1_round2(uw, 0), fhh);
     var est = av1_sym_enc_est_new();
-    if ((sizes == 0) || (stats == 0) || (lp == 0) || (est == 0)) { return DR_ERR_OOM; }
+    if ((sizes == 0) || (stats == 0) || (wres == 0) || (lp == 0) || (est == 0)) { return DR_ERR_OOM; }
+    if (wiener) {
+        var we = av1_enc_lr_wplane_new(lp, av1_round2(uw, 0), fhh);
+        if (we != DR_OK) { return we; }
+    }
     var minsz = 64;
     if (sb_bsize == AV1ENC_BLOCK_128X128) { minsz = 128; }
     var nz = 0;
@@ -37578,9 +38543,20 @@ fn av1_enc_lr_pick(ec, tile, s, fh, src, out_params): i64 {
             var sa = dr_alloc(n * AV1ENCLR_STAT * 8);
             if (sa == 0) { return DR_ERR_OOM; }
             store64(stats + (((p * AV1ENCLR_SIZES) + z) * 8), sa);
+            if (wiener) {
+                var wa = dr_alloc(n * AV1ENCLR_WRES * 8);
+                if (wa == 0) { return DR_ERR_OOM; }
+                store64(wres + (((p * AV1ENCLR_SIZES) + z) * 8), wa);
+            }
             z = z + 1;
         }
-        av1_enc_lr_plane_stats(lp, sizes, nz, stats + (p * AV1ENCLR_SIZES * 8));
+        av1_enc_lr_plane_stats(lp, sizes, nz, stats + (p * AV1ENCLR_SIZES * 8), sgr);
+        if (wiener) {
+            var win = AV1ENCLR_WIN_Y;
+            if (p > 0) { win = 5; }
+            var wpe = av1_enc_lr_wplane(lp, sizes, nz, wres + (p * AV1ENCLR_SIZES * 8), win);
+            if (wpe != DR_OK) { return wpe; }
+        }
         p = p + 1;
     }
     p = 0;
@@ -37588,47 +38564,91 @@ fn av1_enc_lr_pick(ec, tile, s, fh, src, out_params): i64 {
         dr_copy(av1_enc_plane_buf(frame, p), load64(&saves + (p * 8)), av1_enc_plane_size(frame, p));
         p = p + 1;
     }
-    # libaom's size loop over the statistics: each plane's type by RDCOST, each size's cost the planes' sum
+    # libaom's size loop over the statistics: each plane's frame type by RDCOST, each size's cost the planes' sum
     var ncc = load64(tile + AV1TILE_NCC);
     var rdmult = load64(ec + AV1EC_RDMULT);
-    var pr[24];   # 24 bytes: a plane's (bits, error, error unrestored)
+    var pr[24];      # 24 bytes: a plane's (bits, error, error unrestored) under one frame type
+    var cand[32];    # 32 bytes: the params each frame type is searched in, by type (4 i64; NONE's unused)
     var zr = dr_alloc(5 * AV1ENCLR_SIZES * 8);   # per size: its cost, whether a plane restores, params, bits, error
     if (zr == 0) { return DR_ERR_OOM; }
     var none_all = 0;
     var z2 = 0;
     while (z2 < nz) {
         var sz = load64(sizes + (z2 * 8));
-        var params = av1_lr_params_new(uw, fhh, np, dr_frame_subx(frame), dr_frame_suby(frame), 1);
-        if (params == 0) { return DR_ERR_OOM; }
-        av1_lr_ref_reset(params);
+        var fin = av1_lr_params_new(uw, fhh, np, dr_frame_subx(frame), dr_frame_suby(frame), 1);
+        if (fin == 0) { return DR_ERR_OOM; }
+        # a params per frame type searched, every plane set to it at this size
+        var first = 0;
+        var t = AV1_RESTORE_WIENER;
+        while (t <= AV1_RESTORE_SWITCHABLE) {
+            store64(&cand + (t * 8), 0);
+            if (((t == AV1_RESTORE_WIENER) && wiener) || ((t == AV1_RESTORE_SGRPROJ) && sgr)
+              || ((t == AV1_RESTORE_SWITCHABLE) && wiener && sgr)) {
+                var par = av1_lr_params_new(uw, fhh, np, dr_frame_subx(frame), dr_frame_suby(frame), 1);
+                if (par == 0) { return DR_ERR_OOM; }
+                av1_lr_ref_reset(par);
+                p = 0;
+                while (p < np) {
+                    var pe = av1_lr_params_set_plane(par, p, t, sz);
+                    if (pe != DR_OK) { return pe; }
+                    p = p + 1;
+                }
+                store64(&cand + (t * 8), par);
+                if (first == 0) { first = par; }
+            }
+            t = t + 1;
+        }
         var tbits = 0;
         var tsse = 0;
         var tnone = 0;
         var any = 0;
         p = 0;
         while (p < np) {
-            var pe = av1_lr_params_set_plane(params, p, AV1_RESTORE_SGRPROJ, sz);
-            if (pe != DR_OK) { return pe; }
             av1_enc_lr_plane_set(lp, frame, cdef, src, p);
-            av1_enc_lr_plane_rd(lp, ec, ncc, est, params, p, load64(stats + (((p * AV1ENCLR_SIZES) + z2) * 8)),
-              mi_rows, mi_cols, sb_bsize, &pr);
-            var jn = av1_rd_cost(rdmult, 0, av1_rd_dist(load64(&pr + 16), bd));
-            var js = av1_rd_cost(rdmult, load64(&pr), av1_rd_dist(load64(&pr + 8), bd));
-            if (js < jn) {
-                any = 1;
-                tbits = tbits + load64(&pr);
-                tsse = tsse + load64(&pr + 8);
-            } else {
-                store64(params + AV1LRP_RTYPE + (p * 8), AV1_RESTORE_NONE);
-                tsse = tsse + load64(&pr + 16);
+            var nunits = av1_lr_count_units(sz, load64(lp + AV1ELP_W)) * av1_lr_count_units(sz, load64(lp + AV1ELP_H));
+            var st = load64(stats + (((p * AV1ENCLR_SIZES) + z2) * 8));
+            var wr = load64(wres + (((p * AV1ENCLR_SIZES) + z2) * 8));
+            var bt = AV1_RESTORE_NONE;
+            var bbits = 0;
+            var bsse = 0;
+            var bj = 0;
+            var pnone = 0;
+            t = AV1_RESTORE_WIENER;
+            while (t <= AV1_RESTORE_SWITCHABLE) {
+                var cp = load64(&cand + (t * 8));
+                if ((cp != 0) && ((t != AV1_RESTORE_SWITCHABLE) || (nunits > 1))) {
+                    av1_enc_lr_plane_rd(lp, ec, ncc, est, cp, p, t, st, wr, mi_rows, mi_cols, sb_bsize, &pr);
+                    if (bt == AV1_RESTORE_NONE) {
+                        pnone = load64(&pr + 16);
+                        bsse = pnone;
+                        bj = av1_rd_cost(rdmult, 0, av1_rd_dist(pnone, bd));
+                    }
+                    var tj = av1_rd_cost(rdmult, load64(&pr), av1_rd_dist(load64(&pr + 8), bd));
+                    if (tj < bj) {
+                        bt = t;
+                        bbits = load64(&pr);
+                        bsse = load64(&pr + 8);
+                        bj = tj;
+                    }
+                }
+                t = t + 1;
             }
-            tnone = tnone + load64(&pr + 16);
+            if (bt == AV1_RESTORE_NONE) {
+                av1_enc_lr_take(fin, first, p);
+                store64(fin + AV1LRP_RTYPE + (p * 8), AV1_RESTORE_NONE);
+            } else {
+                av1_enc_lr_take(fin, load64(&cand + (bt * 8)), p);
+                any = 1;
+            }
+            tbits = tbits + bbits;
+            tsse = tsse + bsse;
+            tnone = tnone + pnone;
             p = p + 1;
         }
         none_all = tnone;
         store64(zr + (z2 * 8), av1_rd_cost(rdmult, tbits, av1_rd_dist(tsse, bd)));
         store64(zr + ((AV1ENCLR_SIZES + z2) * 8), any);
-        store64(zr + (((2 * AV1ENCLR_SIZES) + z2) * 8), params);
+        store64(zr + (((2 * AV1ENCLR_SIZES) + z2) * 8), fin);
         store64(zr + (((3 * AV1ENCLR_SIZES) + z2) * 8), tbits);
         store64(zr + (((4 * AV1ENCLR_SIZES) + z2) * 8), tsse);
         z2 = z2 + 1;
@@ -37636,11 +38656,11 @@ fn av1_enc_lr_pick(ec, tile, s, fh, src, out_params): i64 {
     var zk = av1_enc_lr_size_pick(zr, zr + (AV1ENCLR_SIZES * 8), nz);
     var bparams = 0;
     if (load64(zr + ((AV1ENCLR_SIZES + zk) * 8)) != 0) { bparams = load64(zr + (((2 * AV1ENCLR_SIZES) + zk) * 8)); }
-    var bbits = load64(zr + (((3 * AV1ENCLR_SIZES) + zk) * 8));
-    var bsse = load64(zr + (((4 * AV1ENCLR_SIZES) + zk) * 8));
-    Av1_Enc_Lr_Sse = bsse;
+    var bbits2 = load64(zr + (((3 * AV1ENCLR_SIZES) + zk) * 8));
+    var bsse2 = load64(zr + (((4 * AV1ENCLR_SIZES) + zk) * 8));
+    Av1_Enc_Lr_Sse = bsse2;
     Av1_Enc_Lr_None = none_all;
-    Av1_Enc_Lr_Bits = bbits;
+    Av1_Enc_Lr_Bits = bbits2;
     Av1_Enc_Lr_Params = bparams;
     # the header (5.9.20): each plane's type, and the unit size when any restores (chroma's the luma size)
     var usize = 0;
