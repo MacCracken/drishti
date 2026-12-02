@@ -759,6 +759,9 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 # With the inter partition bit (256, 0.8.9 bite 2) each inter superblock's partition is searched by RD, down to blocks
 # of B, and the md5 anchors no longer apply. A partition case must be shown to have searched: the decoder reads more
 # than one block size in its inter frames (without the bit every block is B: SPLIT above B, NONE at it).
+#
+# With the compound bit (512, 0.8.9 bite 3) a block may average two references, chosen by RD. A compound case (other
+# than A B A B, whose lossless pictures one reference predicts exactly) must read compound blocks.
 PAN_VF="scroll=horizontal=0.013:vertical=0.006"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
 intmono_99x61_q100_b3_f4 int420_99x61_q30_b3_f4 int420b12_64x64_q40_b12_f3 int420_17x9_q50_b3_f5 \
@@ -779,7 +782,12 @@ int420_176x144_q60_b6_f5_pan_d128 int420_176x144_q60_b3_f5_pan_d255 \
 int420_176x144_q60_b3_f4_pan_d352 int420_176x144_q60_b3_f4_pan_d511 int420ll_176x144_q0_b3_f3_pan_d480 \
 int444_160x120_q90_b3_f3_pan_d480 int422b10_72x40_q80_b3_f4_pan_d480 intmono_99x61_q100_b3_f4_pan_d480 \
 int420_176x144_q60_b3_f3_pan_s128_d480 int444b10ll_96x64_q0_b3_f3_pan_s128_d480 int420_176x144_q60_b3_f4_d256 \
-int420ll_176x144_q0_b3_f5_flip_d352 int420ll_176x144_q0_b3_f4_cutflat_d448 int420_17x9_q50_b3_f4_d448"
+int420ll_176x144_q0_b3_f5_flip_d352 int420ll_176x144_q0_b3_f4_cutflat_d448 int420_17x9_q50_b3_f4_d448 \
+int420_176x144_q60_b6_f6_pan_d608 int420_176x144_q60_b3_f5_pan_d1023 int420ll_176x144_q0_b6_f4_pan_d608 \
+int444_160x120_q90_b6_f4_pan_d608 int422b10_72x40_q80_b3_f5_pan_d608 intmono_99x61_q100_b3_f5_pan_d608 \
+int420_352x288_q60_b15_f4_pan_s128_d608 int420b12_64x64_q40_b6_f4_pan_s128_d608 \
+int422_200x136_q120_b6_f4_pan_s128_d608 int420_176x144_q60_b6_f5_d576 int420ll_176x144_q0_b6_f5_flip_d576 \
+int420_176x144_q60_b6_f6_cut_d736"
 # the vector probe's output on stdin: 1 when every inter frame k (the k-th after the key frame) points LAST_FRAME at slot
 # ( k - 1 ) mod 3, LAST2 at ( k - 2 ) mod 3, LAST3 at k mod 3 and the other four at slot 3 (GOLDEN), and refreshes slot
 # k mod 3 and, when 16 divides k, slot 3 — the encoder's reference structure (0.8.8 bite 4) — else 0
@@ -806,7 +814,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
             cut) flip=2 ;;
             cutflat) flip=3 ;;
             s128) sb=128; sbw=1 ;;
-            d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]) dec="${tk#d}" ;;
+            d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9]) dec="${tk#d}" ;;
             "") ;;
             *) echo "  $n: SETUP FAILED (unknown case token $tk)"; fail=$((fail+1)); return ;;
         esac
@@ -864,7 +872,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
     fi
     cp build/enc-out.ivf "$WORK/$n.ivf"
-    local nint cells ninter ngm nskip nnew nmov nsub nl nl2 nl3 ngd nbsz
+    local nint cells ninter ngm nskip nnew nmov nsub nl nl2 nl3 ngd nbsz ncomp
     nint=$(echo "$out" | sed -n 's/^INTER frames=\([0-9]*\) .*/\1/p')
     nl=$(echo "$out" | sed -n 's/^INTER .* last=\([0-9]*\) .*/\1/p')
     nl2=$(echo "$out" | sed -n 's/^INTER .* last2=\([0-9]*\) .*/\1/p')
@@ -878,6 +886,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
     nsub=$(echo "$out" | sed -n 's/^INTER .* subpel=\([0-9]*\) .*/\1/p')
     nskip=$(echo "$out" | sed -n 's/^INTER .* skip=\([0-9]*\).*/\1/p')
     nbsz=$(echo "$out" | sed -n 's/^INTER .* bsizes=\([0-9]*\).*/\1/p')
+    ncomp=$(echo "$out" | sed -n 's/^INTER .* comp=\([0-9]*\).*/\1/p')
     if [ "${nint:-}" != "$((fr - 1))" ] || [ -z "$cells" ] || [ "$cells" -le 0 ] \
       || { [ $((dec & 128)) -eq 0 ] && [ "${ninter:-}" != "$cells" ]; }; then
         echo "  $n: SETUP FAILED (the decoder reads ${nint:-?} INTER_FRAMEs of $((fr - 1)), ${ninter:-?} inter" \
@@ -897,7 +906,11 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
           "prove nothing)"
         fail=$((fail+1)); return
     fi
-    if [ $((dec & (64 | 128 | 256))) -eq 0 ]; then
+    if [ $((dec & 512)) -ne 0 ] && [ "$flip" != "1" ] && [ "${ncomp:-0}" -le 0 ]; then
+        echo "  $n: SETUP FAILED (the compound decision left no compound cell: it would prove nothing)"
+        fail=$((fail+1)); return
+    fi
+    if [ $((dec & (64 | 128 | 256 | 512))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -945,7 +958,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
     fi
     echo "  $n ($(echo "$out" | grep -o 'bytes=[0-9]*'); ${sb}x${sb} superblocks; $((fr - 1)) inter frames, $cells" \
       "cells: $ngm GLOBALMV, $nnew NEWMV, $nmov moving, $nsub sub-sample, $nskip skip; LAST/LAST2/LAST3/GOLDEN" \
-      "$nl/$nl2/$nl3/$ngd, $((cells - ninter)) intra, ${nbsz:-?} block sizes; decide $dec;" \
+      "$nl/$nl2/$nl3/$ngd, $((cells - ninter)) intra, ${nbsz:-?} block sizes, ${ncomp:-?} compound; decide $dec;" \
       "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
@@ -978,12 +991,14 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_dD]
 # then three mandelbrot ones), measured -11.9. The last two (0.8.9 bite 2) hold the inter frames' PARTITION search
 # (352: motion, references and the partition, from 8x8 up) against the same in fixed 8x8 blocks (96), the best fixed
 # size on both clips, with the identical key frame: the testsrc2 clip, measured -5.1 (-7.3 over the inter frames
-# alone), and the mandelbrot one at 176x144, measured -10.9 (-17.9).
+# alone), and the mandelbrot one at 176x144, measured -10.9 (-17.9). The last two (0.8.9 bite 3) hold COMPOUND
+# prediction (608: motion, references and compound) against motion and references alone (96) on the same two clips:
+# measured -4.9 (-6.5 over the inter frames alone) and -4.7 (-6.7).
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
 rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9 \
 rd420p_176x144:-2.5:96:6:224:6 rd420c_176x144:-6:96:6:224:6 rd420p_176x144:-2.5:96:3:352:3 \
-rd420mp_176x144:-5:96:3:352:3"
+rd420mp_176x144:-5:96:3:352:3 rd420p_176x144:-2.5:96:6:608:6 rd420mp_176x144:-2.5:96:6:608:6"
 RD_QS="40 80 120 160 200"
 rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
     local spec="$1" kind geo pf bd fmt src w h q out pts="" dd bb pass_n fr=1 vf=""

@@ -6,8 +6,15 @@
 
 ## Version
 
-**0.8.9 in progress** (bites 1–2 landed 2026-12-01, uncommitted until the user commits; no version bump). **An inter
-frame's block may be intra, and its partition tree is searched.**
+**0.8.9 in progress** (bites 1–3 landed 2026-12-01; bites 1–2 committed, bite 3 uncommitted until the user commits; no
+version bump). **An inter frame's block may be intra or compound, and its partition tree is searched.**
+- Bite 3, **compound prediction** (`AV1ENC_DECIDE_COMPOUND` = 512; `decide` 1023 decides everything; needs the
+  references bit): `reference_select` on a frame whose references hold two frames (`av1_enc_compound_header`, with
+  SkipModeFrame[ ] recorded); each block of 8x8 or more tries every codable pair of distinct frames (LAST with LAST2 /
+  LAST3 / GOLDEN, LAST2 / LAST3 with ALTREF) at GLOBAL_GLOBAL / NEAREST_NEAREST / NEAR_NEAR and, with the motion bit,
+  NEW_NEW / NEAREST_NEW / NEW_NEAREST from the single-reference searches (`av1_enc_comp_cands`, `av1_fb_set_compound`),
+  COMPOUND_AVERAGE. BD-rate against motion and references alone -4.9% / -4.7% on scrolled clips (gated), -0.7% on a
+  scene cut; about one and a half times the encode time.
 - Bite 2, **the partition search on inter frames** (`AV1ENC_DECIDE_INTER_PARTITION` = 256; `decide` 511 decides
   everything): the key frame's partition search run on each inter superblock, its blocks decided as the inter frame
   decides one (`av1_enc_block_inter` now searchable: the estimator, a plan leaf holding an inter candidate or an intra
@@ -22,8 +29,8 @@ frame's block may be intra, and its partition tree is searched.**
   decoder's intra fork (`av1_enc_intra_final`). BD-rate against motion and references alone -4.9% / -1.9% on scrolled
   clips, -11.9% on a scene cut; without the bit every stream is 0.8.8's byte for byte (md5-gated).
 
-Gates after bite 2: 50 suites, 35,923 assertions; fuzz 7,429; everything else green; `make conformance`
-5482 matched / 0 known-gap / 0 regressed / 0 skipped.
+Gates after bite 3: 50 suites, 35,982 assertions; fuzz 7,429; everything else green; `make conformance`
+5675 matched / 0 known-gap / 0 regressed / 0 skipped.
 
 **0.8.8** — cut 2026-12-01, not yet tagged (user's git; bites 1–3 committed, bite 4 and the cut not yet). **drishti
 encodes video: a key frame, then inter frames with their motion searched and each block's mode and reference chosen
@@ -1903,9 +1910,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >   remuxed from .mkv; the svc vectors at every operating point);
 > - streams from libaom, rav1e and SVT-AV1, and committed reproducers under `tests/repro/` that run without libaom.
 >
-> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–2 done (an
-> intra block inside an inter frame; the inter frames' partition search); left: compound / masked / OBMC / warp mode
-> decisions, the interpolation-filter choice, and the loop-filter, CDEF and loop-restoration parameter search. Output to compare
+> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–3 done (an
+> intra block inside an inter frame; the inter frames' partition search; compound prediction); left: masked compound /
+> OBMC / warp mode decisions, the interpolation-filter choice, and the loop-filter, CDEF and loop-restoration parameter
+> search. Output to compare
 > against `aomenc --cpu-used=8`. 0.8.8's encoder is the base: the inter block's two passes and its RD trials
 > (`av1_enc_inter_decide`, one trial per candidate through the decoder's own prediction and residual), the motion
 > search, the reference structure, and the key frame's intra decisions (`av1_enc_block`), which an intra block in an

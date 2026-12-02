@@ -309,6 +309,9 @@ var Ie_Mv_Hit = 0;
 var Ie_Newmv = 0;     # the cells of a NEWMV block
 var Ie_Want_Ref = 0;  # and the cells whose RefFrame[ 0 ] is Ie_Want_Ref into Ie_Ref_Hit (0.8.8 bite 4)
 var Ie_Ref_Hit = 0;
+var Ie_Comp = 0;      # the cells of a compound block (0.8.9 bite 3)
+var Ie_Comp_L2 = 0;   # those whose RefFrame[ 1 ] is LAST2_FRAME
+var Ie_Ref_Sel = 0;   # frame k's reference_select
 fn ie_read(n, k): i64 {
     var refs = av1_ref_state_new();
     var dpb = av1_dpb_new();
@@ -341,6 +344,9 @@ fn ie_read(n, k): i64 {
                     Ie_Mv_Hit = 0;
                     Ie_Newmv = 0;
                     Ie_Ref_Hit = 0;
+                    Ie_Comp = 0;
+                    Ie_Comp_L2 = 0;
+                    Ie_Ref_Sel = av1_fh_reference_select(fh);
                     var r = 0;
                     while (r < av1_fh_mi_rows(fh)) {
                         var c = 0;
@@ -359,6 +365,8 @@ fn ie_read(n, k): i64 {
                                 var cell = av1_mv_grid_cell(grid, av1_fh_mi_cols(fh), r, c);
                                 if ((load64(cell + AV1MIR_MV0ROW) == Ie_Want_R)
                                   && (load64(cell + AV1MIR_MV0COL) == Ie_Want_C)) { Ie_Mv_Hit = Ie_Mv_Hit + 1; }
+                                if (load64(cell + AV1MIR_REF1) >= AV1_LAST_FRAME) { Ie_Comp = Ie_Comp + 1; }
+                                if (load64(cell + AV1MIR_REF1) == AV1_LAST2_FRAME) { Ie_Comp_L2 = Ie_Comp_L2 + 1; }
                             }
                             c = c + 1;
                         }
@@ -1252,13 +1260,125 @@ fn test_ie_part_sequences() {
     av1_enc_set_verify(0);
 }
 
+# ================================================================
+# 0.8.9 bite 3: COMPOUND PREDICTION (AV1ENC_DECIDE_COMPOUND). Known by construction, on lossless pictures: noise
+# pictures a and b, then c = ( a + b + 1 ) >> 1 sample by sample — the decoder's average of two whole-sample
+# predictions (each at the compound intermediate precision, Round2( p0 + p1, InterPostRound + 1 ) back) — which only
+# the pair of them predicts exactly: no single reference, motion vector or intra mode does.
+# ================================================================
+# the sample-wise compound average of the 4:2:0 pictures a and b, over rows y0..y1 (luma; chroma the matching rows),
+# into a copy of base
+fn ie_avg(base, a, b, y0, y1): i64 {
+    var f = ie_copy(base);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var s = 0;
+        if (p > 0) { s = 1; }
+        var y = y0 >> s;
+        while (y < (y1 >> s)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                dr_frame_set(f, p, x, y, (dr_frame_get(a, p, x, y) + dr_frame_get(b, p, x, y) + 1) >> 1);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# Ie_Srcs[0..3) losslessly in blocks of bs with decide, picture 2 read: 0, or the failing step
+fn ie_comp_run(decide, bs): i64 {
+    Ie_Decide = decide;
+    av1_enc_set_verify(1);
+    var r = ie_run(Ie_Srcs, 3, 0, bs);
+    var vb = Av1_Enc_Verify_Bad;
+    av1_enc_set_verify(0);
+    Ie_Decide = 0;
+    if (r != 0) { return 1; }
+    if (ie_sad(load64(Ie_Recs + 16), load64(Ie_Srcs + 16)) != 0) { return 2; }
+    if (vb != 0) { return 3; }
+    if (ie_read(3, 2) != 0) { return 4; }
+    return 0;
+}
+# the plan records hold a whole candidate: a leaf's decision fits before the next leaf, four leaves before the
+# node's next field
+fn test_ie_comp_layout() {
+    assert((AV1ENL_REF + AV1ENC_CAND_W) <= AV1ENL_SIZE, "a leaf holds its whole decision");
+    assert((AV1EN_LEAF + (4 * AV1ENL_SIZE)) <= AV1EN_TMP, "four leaves before the candidate's");
+    assert((AV1EN_TMP + (4 * AV1ENL_SIZE)) <= AV1EN_CHILD, "four candidate leaves before the children");
+    assert((AV1EN_CHILD + 32) <= AV1EN_CANDS, "four children before the partitions tried");
+    assert((AV1EN_CANDS + 32) <= AV1EN_SIZE, "four partitions tried within the node");
+    assert(AV1ENCC_MV1C + 8 <= AV1ENC_CAND_W, "a candidate holds its second vector");
+}
+fn test_ie_comp_known() {
+    var a = ie_pic(64, 32, 3, 1, 1, 8, 1, 0, 0, 61);
+    var b = ie_pic(64, 32, 3, 1, 1, 8, 1, 0, 0, 62);
+    var refs = AV1ENC_DECIDE_REFS;
+    var comp = AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND;
+    store64(Ie_Srcs, a);
+    store64(Ie_Srcs + 8, b);
+    store64(Ie_Srcs + 16, ie_avg(a, a, b, 0, 32));
+    # (1) c, the average of the two pictures before it: LAST_FRAME is b, LAST2 a, and every block is the pair of them
+    assert_eq(ie_comp_run(comp, AV1ENC_BLOCK_16X16), 0, "the average of a and b, compound on: decodes, lossless");
+    assert_eq(Ie_Ref_Sel, 1, "picture 2 codes reference_select: its references hold two frames");
+    assert_eq(Ie_Comp, Ie_Cells, "every cell compound");
+    assert_eq(Ie_Skip, Ie_Cells, "and skip: the average is exact");
+    # LAST3 and GOLDEN hold a, the frame LAST2 holds: the one pair tried is LAST_FRAME with LAST2
+    assert_eq(Ie_Comp_L2, Ie_Cells, "every compound cell's pair LAST_FRAME + LAST2: the others repeat its frames");
+    assert_eq(ie_read(3, 1), 0, "picture 1 read");
+    assert_eq(Ie_Ref_Sel, 0, "picture 1 does not: its references are all the key frame");
+    assert_eq(ie_comp_run(comp | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_INTRA, AV1ENC_BLOCK_16X16), 0,
+      "with the motion search and intra blocks: decodes");
+    assert_eq(Ie_Comp, Ie_Cells, "every cell compound still: no vector or intra mode predicts the average");
+    assert_eq(Ie_Skip, Ie_Cells, "and skip");
+    assert_eq(ie_comp_run(comp | AV1ENC_DECIDE_INTER_PARTITION, AV1ENC_BLOCK_8X8), 0,
+      "with the partition searched: decodes, self-check");
+    assert_eq(Ie_Comp, Ie_Cells, "every cell compound");
+    assert_eq(Ie_Skip, Ie_Cells, "and skip");
+    # without the bit: no block can be the pair, and none codes skip
+    assert_eq(ie_comp_run(refs, AV1ENC_BLOCK_16X16), 0, "without AV1ENC_DECIDE_COMPOUND: decodes");
+    assert_eq(Ie_Ref_Sel, 0, "no reference_select");
+    assert_eq(Ie_Comp, 0, "no cell compound");
+    assert(Ie_Skip < Ie_Cells, "the average is coded as a residual");
+    # (2) the top 16 rows the average, the rest a: the top block row compound, the rest off LAST2 (a) alone
+    store64(Ie_Srcs + 16, ie_avg(a, a, b, 0, 16));
+    Ie_Want_Ref = AV1_LAST2_FRAME;
+    assert_eq(ie_comp_run(comp, AV1ENC_BLOCK_16X16), 0, "the average over the top half: decodes, lossless");
+    assert_eq(Ie_Comp, Ie_Cells / 2, "the top half's cells compound, and no other");
+    assert_eq(Ie_Inter, Ie_Cells / 2, "the top half's pair LAST_FRAME (b) with LAST2 (a): RefFrame[ 0 ] LAST");
+    assert_eq(Ie_Ref_Hit, Ie_Cells / 2, "the bottom half off LAST2 (a) alone");
+    assert_eq(Ie_Skip, Ie_Cells, "every block skip");
+    Ie_Want_Ref = 0;
+}
+# sequences with compound prediction decode to their reconstructions, lossless to their pictures, in every format
+fn test_ie_comp_sequences() {
+    Ie_Decide = AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_MOTION;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 5, 60, 6), 0, "compound: 4:2:0 64x64 moving gradient, q60");
+    assert_eq(ie_case(37, 23, 3, 1, 1, 8, 2, 5, 0, 3), 0, "compound: 4:2:0 37x23, a moving square, lossless");
+    assert_eq(ie_case(48, 40, 3, 1, 0, 10, 1, 4, 120, 6), 0, "compound: 4:2:2 10-bit noise, q120");
+    assert_eq(ie_case(40, 24, 3, 0, 0, 12, 2, 4, 40, 3), 0, "compound: 4:4:4 12-bit 40x24, q40");
+    assert_eq(ie_case(33, 17, 1, 1, 1, 8, 2, 5, 0, 6), 0, "compound: monochrome 33x17 lossless");
+    Ie_Sb = 1;
+    assert_eq(ie_case(136, 72, 3, 1, 1, 8, 2, 4, 80, 15), 0, "compound: 128x128 blocks, 136x72, q80");
+    Ie_Sb = 0;
+    Ie_Decide = AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_INTRA
+    | AV1ENC_DECIDE_INTER_PARTITION;
+    av1_enc_set_verify(1);
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 2, 4, 60, 3), 0, "compound with everything: a moving square, q60");
+    assert_eq(Av1_Enc_Verify_Bad, 0, "the partition search's self-check holds with compound blocks");
+    av1_enc_set_verify(0);
+    Ie_Decide = 0;
+}
+
 fn test_ie_refusals() {
     var e = 0;
     assert_eq(av1_encoder_new(40, 0, 0, 0, &e), 0, "BLOCK_4X4 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
     assert_eq(av1_encoder_new(40, 15, 0, 0, &e), 0, "BLOCK_128X128 at 64x64 superblocks refused");
     assert_eq(av1_encoder_new(40, 6, 2, 0, &e), 0, "sb128 2 refused");
-    assert_eq(av1_encoder_new(40, 6, 0, 512, &e), 0, "an unknown decide bit (512) refused");
+    assert_eq(av1_encoder_new(40, 6, 0, 1024, &e), 0, "an unknown decide bit (1024) refused");
     assert_eq(av1_encoder_new(256, 6, 0, 0, &e), 0, "base_q_idx 256 refused");
     assert_eq(av1_encoder_new(0 - 1, 6, 0, 0, &e), 0, "base_q_idx -1 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
@@ -1343,6 +1463,8 @@ fn test_ie_oom() {
     assert(n > 40, "the sweep failed more than forty allocations");
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
     assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with motion and references");
+    Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND;
+    assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with compound blocks");
     Ie_Decide = 0;
     # with intra blocks too: each block's sixty-odd intra trials multiply the allocations, and the sweep re-runs the
     # whole encode once per allocation (and the encoder keeps what it allocates: roadmap 0.8.10's memory bound), so
@@ -1414,6 +1536,13 @@ fn main() {
     Ie_Sb = 0;
     test_ie_part_sequences();
     test_ie_part_bound();
+    test_group("compound prediction (0.8.9 bite 3): answers known by construction, sequences");
+    test_ie_comp_layout();
+    test_ie_comp_known();
+    Ie_Sb = 1;
+    test_ie_comp_known();
+    Ie_Sb = 0;
+    test_ie_comp_sequences();
     test_group("inter frame encoder: refusals and OOM");
     test_ie_refusals();
     test_ie_sticky();

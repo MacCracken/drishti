@@ -4,6 +4,84 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 3: compound prediction — a block may average two references, by RD
+
+**An inter block may be compound.** A new `decide` bit, `AV1ENC_DECIDE_COMPOUND` (512), lets each inter block of 8x8
+or more predict from a pair of references, averaged, where that costs less than every other candidate. It needs the
+references bit (64): without it all seven references hold one frame, and there is no pair. Without the bit every
+stream is bite 2's byte for byte. `decide` 1023 decides everything.
+
+**The frame.** `av1_enc_compound_header` sets `reference_select` (5.9.22) on an inter frame whose references hold at
+least two frames, and records SkipModeFrame[ ] as the parser derives it (5.9.23; `skip_mode_present` stays 0). A frame
+whose references are all one frame, the first after a key frame, keeps `reference_select` 0 and codes no `comp_mode`.
+
+**The candidates** (`av1_enc_comp_cands`), after every single-reference one:
+- **the pairs:** each pair `read_ref_frames` can code whose two frames differ and no earlier pair holds — LAST_FRAME
+  with LAST2, LAST3 and GOLDEN (the unidirectional pairs), then LAST2 and LAST3 with ALTREF_FRAME, which names the
+  GOLDEN slot (bidirectional pairs);
+- **the modes:** GLOBAL_GLOBALMV, NEAREST_NEARESTMV and NEAR_NEARMV at the vectors the decoder assigns them from the
+  pair's own MV stack (`av1_enc_mv_stack_pair`), and with the motion bit NEW_NEWMV, NEAREST_NEWMV and NEW_NEARESTMV,
+  each NEWMV half the vector the block's motion search found off that frame;
+- **the type:** COMPOUND_AVERAGE. The sequence enables neither masked nor distance-weighted compound, so no compound
+  type is coded.
+
+Each is a trial like any other: the record from the new `av1_fb_set_compound` (`src/av1_intermode.cyr`), the
+decoder's compound prediction and residual, the estimator's rate, the reconstruction's SSE. The candidate record and
+the plan leaf grow to carry the second reference and vector, so the partition search can code a compound winner again.
+
+**What it buys.** BD-rate over qindex 40 to 200 in 16x16 blocks, the identical key frame included:
+
+| Clip (176x144) | Against motion and references (`decide` 608 vs 96) | Against those and intra blocks (736 vs 224) |
+|---|---|---|
+| testsrc2, scrolled | −4.9% (−6.5% over the inter frames) | −2.4% (−3.3%) |
+| mandelbrot, scrolled | −4.7% (−6.7%) | −4.3% (−6.2%) |
+| scene cut | −0.7% (−0.9%) | −0.4% (−0.7%) |
+
+With the partition search as well (`decide` 992 vs 480, from 8x8): −0.3% on testsrc2, whose small blocks already catch
+most of what averaging buys, and −4.6% on mandelbrot (−7.4% over the inter frames). It costs 1.2 to 1.7 times the
+encode time.
+
+**The gate.** `programs/enc-check.cyr`'s INTER line gains `comp=` (the cells of a compound block). `make conformance`:
+- **12 compound cases** (`d576`, `d608`, `d736`, `d1023`): every format and depth, both superblock sizes, two
+  lossless clips (one of them A B A B) and a scene cut, each held to aomdec and dav1d frame for frame, and lossless to
+  the source. A compound case must read compound cells (the A B A B one excepted: one reference predicts each of its
+  pictures exactly);
+- the md5 anchors apply only without the references, intra, partition and compound bits;
+- **two BD-rate cases** hold compound against motion and references alone: testsrc2 and mandelbrot, each at −2.5%
+  (measured −4.9% and −4.7%).
+
+**Tests** (`tests/av1_enc_inter.tcyr`, 429 → 488 assertions):
+- **answers known by construction**, lossless, at both superblock sizes: noise pictures a and b, then
+  c = ( a + b + 1 ) >> 1, which only their compound average predicts — every cell compound and skip, with and without
+  the motion search, intra blocks and the partition search; no cell compound without the bit; picture 2 codes
+  `reference_select` and picture 1, whose references are all the key frame, does not; the one pair tried is LAST
+  with LAST2, since LAST3 and GOLDEN repeat their frames; the average over the top half alone gives compound cells
+  there and LAST2 below;
+- the plan records' layout: a leaf holds a whole candidate, the node's fields do not overlap;
+- sequences in every format; the partition search's self-check with compound blocks; an OOM sweep with compound on.
+
+**Mutation testing**, with the canary: **23 mutants, 14 killed by the suite, 2 by the conformance BD-rate gate, 5
+equivalent, 2 heuristics measured.** The first run left one mutant the suite should have caught: a leaf record
+shrunk until neighbouring leaves overlap, which only a compound leaf followed by an intra leaf in one partition shows.
+The layout test now kills it. The rest:
+- **caught by the BD-rate gate:** the NEW_NEWMV halves swapped, and the searched vectors recorded against the wrong
+  frame (+3.6% and +3.9% bytes on the pan; the gate reads −0.52% / −1.91% and −1.86% against its −2.5% bar);
+- **equivalent:**
+  - GLOBAL_GLOBALMV's second vector taken from the first: global motion is the identity, so both are zero;
+  - RefFrame[ 1 ] compared with `>` LAST_FRAME instead of `>=`, or a single candidate's RefFrame[ 1 ] stored as 0
+    instead of NONE: no pair has LAST_FRAME second, and only `>= LAST_FRAME` is ever asked;
+  - the block-height gate dropped: no block here is under 8 in either dimension;
+  - the NEW halves' second lookup dropped: every frame of a pair was searched off;
+- **heuristics, measured:** the pair dedupe (without it the same frames are tried again under other names: more
+  trials, and a stream 1.0% larger on the pan) and the same-frame check (pairs of one frame: +0.1% bytes, −0.14% SSE).
+  libaom likewise suppresses a reference whose buffer an earlier one holds (`av1/encoder/encoder.h`
+  `get_ref_frame_flags`).
+
+**Gates after bite 3:** `make test` 50 suites, **35,982** assertions (+59); `make fuzz` **7,429**; bench, `vet`,
+`lint`, `fmt-check`, `version-check` and `distlib --check` green, all programs build, `dist/drishti.cyr` regenerated;
+`make conformance` **5675 matched / 0 known-gap / 0 regressed / 0 skipped** (+193: the 12 compound clips, every frame
+judged against aomdec and dav1d, and the two BD-rate cases, each of whose 60 decoded frames is judged too).
+
 ### Added — 0.8.9 bite 2: the partition search on inter frames — each inter superblock's tree by RD
 
 **An inter frame's partition is searched.** A new `decide` bit, `AV1ENC_DECIDE_INTER_PARTITION` (256), runs the key

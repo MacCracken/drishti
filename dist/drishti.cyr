@@ -28978,6 +28978,42 @@ fn av1_fb_set_single(fb, fh, ref, y_mode, ref_mv_idx, mv_row, mv_col, skip): i64
     store64(ib + AV1IB_CT + AV1CT_TYPE, AV1_COMPOUND_AVERAGE);
     return DR_OK;
 }
+# The record av1_inter_frame_mode_info leaves for a COMPOUND inter block of segment 0 with no skip mode,
+# COMPOUND_AVERAGE prediction (comp_group_idx 0, compound_idx 1: what read_compound_type gives with masked and
+# distance-weighted compound off, or codes as their first choices with them on), the SIMPLE motion mode, no
+# inter-intra and the frame's own filter: RefFrame[ 0..1 ] ref0 / ref1, isCompound 1, YMode y_mode
+# (NEAREST_NEARESTMV..NEW_NEWMV), RefMvIdx ref_mv_idx, Mv[ 0 ] / Mv[ 1 ] and skip as given — the vectors the decoder
+# derives for y_mode (5.11.26), which the caller supplies (the writer codes only the NEWMV halves'). Whether the pair
+# is one read_ref_frames can code is the writer's to say (av1_write_ref_frames). Returns DR_OK, or DR_ERR_BOUNDS for a
+# reference outside LAST_FRAME..ALTREF_FRAME, a y_mode that is not a compound mode, or a SWITCHABLE frame filter.
+fn av1_fb_set_compound(fb, fh, ref0, ref1, y_mode, ref_mv_idx, mv0_row, mv0_col, mv1_row, mv1_col, skip): i64 {
+    if ((fb == 0) || (fh == 0) || (ref0 < AV1_LAST_FRAME) || (ref0 > AV1_ALTREF_FRAME) || (ref1 < AV1_LAST_FRAME)
+      || (ref1 > AV1_ALTREF_FRAME)) {
+        return DR_ERR_BOUNDS;
+    }
+    if ((y_mode < AV1_NEAREST_NEARESTMV) || (y_mode > AV1_NEW_NEWMV)) { return DR_ERR_BOUNDS; }
+    var filt = av1_fh_interpolation_filter(fh);
+    if (filt == AV1_INTERP_SWITCHABLE) { return DR_ERR_BOUNDS; }
+    memset(fb, 0, AV1FB_SIZE);
+    store64(fb + AV1FB_SKIP, skip);
+    store64(fb + AV1FB_ISINTER, 1);
+    var ib = fb + AV1FB_IB;
+    store64(ib + AV1IB_REF0, ref0);
+    store64(ib + AV1IB_REF1, ref1);
+    store64(ib + AV1IB_ISCOMP, 1);
+    store64(ib + AV1IB_YMODE, y_mode);
+    store64(ib + AV1IB_REFMVIDX, ref_mv_idx);
+    store64(ib + AV1IB_MV0 + AV1MV_ROW, mv0_row);
+    store64(ib + AV1IB_MV0 + AV1MV_COL, mv0_col);
+    store64(ib + AV1IB_MV1 + AV1MV_ROW, mv1_row);
+    store64(ib + AV1IB_MV1 + AV1MV_COL, mv1_col);
+    store64(ib + AV1IB_MOTIONMODE, AV1_MM_SIMPLE);
+    store64(ib + AV1IB_INTERP, filt);
+    store64(ib + AV1IB_INTERP + 8, filt);
+    store64(ib + AV1IB_CT + AV1CT_COMPIDX, 1);
+    store64(ib + AV1IB_CT + AV1CT_TYPE, AV1_COMPOUND_AVERAGE);
+    return DR_OK;
+}
 # inter_frame_mode_info (5.11.15) — the outer driver. The neighbour cache
 # (av1_nbctx_setup) is built HERE, at the spec's preamble position, from the ctx's
 # grid; ctx carries the block geometry as for 5.11.23. above_skip/left_skip and
@@ -33198,9 +33234,10 @@ enum Av1EncConst {
     AV1ENC_DECIDE_REFS   = 64;   # the inter frames' references: LAST / LAST2 / LAST3 + GOLDEN, each block's by RD
     AV1ENC_DECIDE_INTRA  = 128;  # an inter frame's block may be intra: its intra modes searched, chosen by RD (0.8.9)
     AV1ENC_DECIDE_INTER_PARTITION = 256; # the inter frames' partition tree, by RD (0.8.9; 16 is the key frame's)
+    AV1ENC_DECIDE_COMPOUND = 512; # compound prediction: two references averaged, each pair's modes by RD (0.8.9)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
-    AV1ENC_CAND_W        = 40;   # bytes a candidate takes: reference, y_mode, RefMvIdx, mv row, mv col
-    AV1ENC_CAND_MAX      = 20;   # candidates a block tries: five for each of at most four references
+    AV1ENC_CAND_W        = 64;   # bytes a candidate takes (Av1EncCand)
+    AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
     AV1ENC_ME_RANGE      = 64;   # whole samples the motion search may move from the zero vector, each direction
     AV1ENC_ME_FINE       = 3;    # the exhaustive window around the diamond's best: +-3 whole samples (7 x 7)
     AV1ENC_NODE_CAP      = 400;  # plan nodes one superblock's search can use (341 for 128x128 down to 8x8)
@@ -33209,6 +33246,17 @@ enum Av1EncConst {
     AV1ENC_J_MAX         = 4611686018427387904;   # 2^62: no candidate yet
 }
 
+# an inter block's candidate (and decision): single-reference with AV1ENCC_REF1 NONE, else compound
+enum Av1EncCand {
+    AV1ENCC_REF  = 0;     # RefFrame[ 0 ]
+    AV1ENCC_MODE = 8;     # YMode
+    AV1ENCC_RMI  = 16;    # RefMvIdx
+    AV1ENCC_MVR  = 24;    # Mv[ 0 ]
+    AV1ENCC_MVC  = 32;
+    AV1ENCC_REF1 = 40;    # RefFrame[ 1 ]: AV1_REF_NONE for a single-reference candidate
+    AV1ENCC_MV1R = 48;    # Mv[ 1 ]
+    AV1ENCC_MV1C = 56;
+}
 # the encoder context the tile's AV1TILE_EKEY points to
 enum Av1EncCtx {
     AV1EC_SRC     = 0;    # the source DrFrame
@@ -33246,9 +33294,10 @@ enum Av1EncCtx {
     AV1EC_ST      = 272;  # its av1_inter_block_setup record (5 i64)
     AV1EC_GMV     = 280;  # an Av1Mv (16 bytes): the block's global motion vector, then the searched one
     AV1EC_CAND    = 288;  # AV1ENC_CAND_MAX candidates of AV1ENC_CAND_W bytes: an inter block's candidates
-    AV1EC_DEC     = 296;  # 5 i64: its decision, a candidate in the same form
+    AV1EC_DEC     = 296;  # its decision, a candidate in the same form
     AV1EC_FMV     = 304;  # an Av1Mv (16 bytes): the motion search's whole-sample best
-    AV1EC_SIZE    = 312;
+    AV1EC_SMV     = 312;  # 13 i64: how many references were searched, then each one's frame and searched vector
+    AV1EC_SIZE    = 320;
 }
 # A node of a superblock's partition plan: one square region the search decided (av1_enc_search), the plan the final
 # pass codes (av1_enc_partition).
@@ -33256,10 +33305,10 @@ enum Av1EncNode {
     AV1EN_PART  = 0;      # the partition chosen; -1 for a region outside the frame (nothing is coded there)
     AV1EN_J     = 8;      # its RD cost
     AV1EN_LEAF  = 16;     # 4 x AV1ENL_SIZE: the decisions of the chosen partition's blocks, in decode order
-    AV1EN_TMP   = 528;    # 4 x AV1ENL_SIZE: those of the candidate being tried
-    AV1EN_CHILD = 1040;   # 4 i64: SPLIT's four children (node pointers)
-    AV1EN_CANDS = 1072;   # 4 i64: the partitions tried (av1_enc_part_candidates)
-    AV1EN_SIZE  = 1104;
+    AV1EN_TMP   = 624;    # 4 x AV1ENL_SIZE: those of the candidate being tried
+    AV1EN_CHILD = 1232;   # 4 i64: SPLIT's four children (node pointers)
+    AV1EN_CANDS = 1264;   # 4 i64: the partitions tried (av1_enc_part_candidates)
+    AV1EN_SIZE  = 1296;
 }
 # one block's decisions, what av1_enc_block codes it with when given them as a plan
 enum Av1EncLeaf {
@@ -33273,13 +33322,16 @@ enum Av1EncLeaf {
     AV1ENL_CFL_V    = 56;
     AV1ENL_TXSZ     = 64;
     AV1ENL_SKIP     = 72;     # the block was coded skip (an output: av1_enc_block ignores it in a plan)
-    AV1ENL_INTER    = 80;     # an inter frame's block (0.8.9): 1 when it is inter, its decision the five below
-    AV1ENL_REF      = 88;     # RefFrame[ 0 ]
+    AV1ENL_INTER    = 80;     # an inter frame's block (0.8.9): 1 when it is inter, its decision the eight below
+    AV1ENL_REF      = 88;     # the decision, an Av1EncCand from here on: RefFrame[ 0 ]
     AV1ENL_IMODE    = 96;     # the inter YMode
     AV1ENL_RMI      = 104;    # RefMvIdx
-    AV1ENL_MVR      = 112;    # the motion vector
+    AV1ENL_MVR      = 112;    # Mv[ 0 ]
     AV1ENL_MVC      = 120;
-    AV1ENL_SIZE     = 128;
+    AV1ENL_REF1     = 128;    # RefFrame[ 1 ] (NONE single-reference)
+    AV1ENL_MV1R     = 136;    # Mv[ 1 ]
+    AV1ENL_MV1C     = 144;
+    AV1ENL_SIZE     = 152;
 }
 # one recorded transform block: everything coeffs( ) needs, in the decoder's terms
 enum Av1EncRec {
@@ -33328,7 +33380,10 @@ fn av1_enc_new(src, s, fh, decide): i64 {
     var cand = dr_alloc(AV1ENC_CAND_MAX * AV1ENC_CAND_W);
     var dec = dr_alloc(AV1ENC_CAND_W);
     var fmv = dr_alloc(16);
-    if ((cand == 0) || (dec == 0) || (fmv == 0)) { return 0; }
+    var smvs = dr_alloc(13 * 8);
+    if ((cand == 0) || (dec == 0) || (fmv == 0) || (smvs == 0)) { return 0; }
+    store64(smvs, 0);
+    store64(ec + AV1EC_SMV, smvs);
     store64(ec + AV1EC_FMV, fmv);
     store64(ec + AV1EC_FB, fb);
     store64(ec + AV1EC_ST, st);
@@ -34378,7 +34433,7 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
 # the decoder expects — which aomdec and dav1d confirm. The frame codes no transform size for an inter block
 # (TX_MODE_LARGEST, or ONLY_4X4 lossless), CDEF is off and so are the deltas.
 #
-# THE DECISION. Every block is single-reference, in the SIMPLE motion mode with the frame's filter. Without
+# THE DECISION. Every block is in the SIMPLE motion mode with the frame's filter. Without
 # AV1ENC_DECIDE_MOTION or AV1ENC_DECIDE_REFS it is GLOBALMV off LAST_FRAME at the global motion vector (bite 2's
 # encoder, byte for byte: zero motion under the identity model). With either, each reference the block tries
 # (LAST_FRAME, and with AV1ENC_DECIDE_REFS LAST2, LAST3 and GOLDEN where their slots hold frames no earlier one does:
@@ -34390,6 +34445,11 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
 # reconstruction's SSE against the source, libaom's RDCOST at the inter-frame multiplier. The coefficient contexts are
 # put back after each, and each trial's prediction, MI cells and reconstruction are overwritten by the next and by the
 # final pass, so every trial starts where the decoder will be. The cheapest is coded; a tie keeps the earlier.
+#
+# COMPOUND (0.8.9, AV1ENC_DECIDE_COMPOUND): on a frame that codes reference_select (av1_enc_compound_header: its
+# references hold two frames at least), a block of 8x8 or more also tries pairs of references, COMPOUND_AVERAGE (the
+# sequence enables neither masked nor distance-weighted compound) — the pairs and modes of av1_enc_comp_cands, each a
+# trial as above (av1_fb_set_compound; the decoder's compound prediction), after every single-reference candidate.
 # ================================================================
 
 # The block's mode info against enc — the coder in the symbol pass, the estimator in a trial — from its record fb and
@@ -34404,13 +34464,22 @@ fn av1_enc_write_inter_mi(tile, enc, fb, st, has_chroma): i64 {
       av1_tile_dctx(tile), av1_tile_palctx(tile));
 }
 
-# The residual pass of the block at (r, c) of size bsize as the single-reference y_mode (RefMvIdx rmi) off reference
-# ref at the motion vector (mvr, mvc): its record in AV1EC_FB (av1_fb_set_single), then the decoder's prediction and
-# residual( ), their scratch from the block arena, recording each transform block; the record's skip set from the
-# levels. DR_OK or the error.
-fn av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, ref, y_mode, rmi, mvr, mvc): i64 {
+# The residual pass of the block at (r, c) of size bsize as the candidate cand (an Av1EncCand: single-reference, or
+# compound when AV1ENCC_REF1 names a reference): its record in AV1EC_FB (av1_fb_set_single / _compound), then the
+# decoder's prediction and residual( ), their scratch from the block arena, recording each transform block; the
+# record's skip set from the levels. DR_OK or the error.
+fn av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand): i64 {
     var fb = load64(ec + AV1EC_FB);
-    var ef = av1_fb_set_single(fb, load64(tile + AV1TILE_FH), ref, y_mode, rmi, mvr, mvc, 0);
+    var fh = load64(tile + AV1TILE_FH);
+    var ef = DR_OK;
+    if (load64(cand + AV1ENCC_REF1) >= AV1_LAST_FRAME) {
+        ef = av1_fb_set_compound(fb, fh, load64(cand + AV1ENCC_REF), load64(cand + AV1ENCC_REF1),
+          load64(cand + AV1ENCC_MODE), load64(cand + AV1ENCC_RMI), load64(cand + AV1ENCC_MVR),
+          load64(cand + AV1ENCC_MVC), load64(cand + AV1ENCC_MV1R), load64(cand + AV1ENCC_MV1C), 0);
+    } else {
+        ef = av1_fb_set_single(fb, fh, load64(cand + AV1ENCC_REF), load64(cand + AV1ENCC_MODE),
+          load64(cand + AV1ENCC_RMI), load64(cand + AV1ENCC_MVR), load64(cand + AV1ENCC_MVC), 0);
+    }
     if (ef != DR_OK) { return ef; }
     store64(ec + AV1EC_N, 0);
     store64(ec + AV1EC_LV_USED, 0);
@@ -34436,8 +34505,8 @@ fn av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, ref, y_mod
 # One TRIAL of a candidate (av1_enc_inter_pass's arguments): its residual pass, the rate of its mode info and coeffs( )
 # against the estimator (the coefficient contexts put back after, from AV1EC_CTX), and the SSE of its reconstruction
 # over the block's planes. Returns the RD cost, or 0 - DR_ERR_*.
-fn av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, ref, y_mode, rmi, mvr, mvc): i64 {
-    var e = av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, ref, y_mode, rmi, mvr, mvc);
+fn av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand): i64 {
+    var e = av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand);
     if (e != DR_OK) { return 0 - e; }
     var est = load64(ec + AV1EC_EST);
     var fb = load64(ec + AV1EC_FB);
@@ -34480,6 +34549,21 @@ fn av1_enc_mv_stack(tile, r, c, bsize, ref): i64 {
     av1_setup_global_mv(gm, fh, ref, c, r, bsize);
     av1_mvctx_set_global(ctx, load64(gm + AV1MV_ROW), load64(gm + AV1MV_COL), 0, 0, av1_fh_gm_type(fh, ref), 0);
     av1_find_mv_stack(ctx, 0);
+    return load64(ctx + AV1MVC_STACK);
+}
+# The same for a COMPOUND block off the pair (ref0, ref1), as 5.11.23 sets it up for isCompound 1: both references,
+# both global motion vectors (left at av1_ibmi_scratch( ) and + 16), the stack RefStackMv[ ][ 0..1 ].
+fn av1_enc_mv_stack_pair(tile, r, c, bsize, ref0, ref1): i64 {
+    var ctx = load64(tile + AV1TILE_MVCTX);
+    var fh = load64(tile + AV1TILE_FH);
+    av1_mvctx_set_refs(ctx, ref0, ref1);
+    var gm = av1_ibmi_scratch();
+    if (gm == 0) { return 0; }
+    av1_setup_global_mv(gm, fh, ref0, c, r, bsize);
+    av1_setup_global_mv(gm + 16, fh, ref1, c, r, bsize);
+    av1_mvctx_set_global(ctx, load64(gm + AV1MV_ROW), load64(gm + AV1MV_COL), load64(gm + 16 + AV1MV_ROW),
+      load64(gm + 16 + AV1MV_COL), av1_fh_gm_type(fh, ref0), av1_fh_gm_type(fh, ref1));
+    av1_find_mv_stack(ctx, 1);
     return load64(ctx + AV1MVC_STACK);
 }
 
@@ -34736,12 +34820,97 @@ fn av1_enc_inter_refs(tile, out): i64 {
 # a candidate (ref, y_mode, RefMvIdx, the motion vector) as entry n of cand; returns n + 1
 fn av1_enc_cand_put(cand, n, ref, y_mode, rmi, mvr, mvc): i64 {
     var p = cand + (n * AV1ENC_CAND_W);
-    store64(p, ref);
-    store64(p + 8, y_mode);
-    store64(p + 16, rmi);
-    store64(p + 24, mvr);
-    store64(p + 32, mvc);
+    store64(p + AV1ENCC_REF, ref);
+    store64(p + AV1ENCC_MODE, y_mode);
+    store64(p + AV1ENCC_RMI, rmi);
+    store64(p + AV1ENCC_MVR, mvr);
+    store64(p + AV1ENCC_MVC, mvc);
+    store64(p + AV1ENCC_REF1, AV1_REF_NONE);
+    store64(p + AV1ENCC_MV1R, 0);
+    store64(p + AV1ENCC_MV1C, 0);
     return n + 1;
+}
+# a compound candidate at cand[ n ]: the pair (ref0, ref1), y_mode, RefMvIdx rmi, Mv[ 0 ] and Mv[ 1 ]
+fn av1_enc_cand_put_comp(cand, n, ref0, ref1, y_mode, rmi, mv0r, mv0c, mv1r, mv1c): i64 {
+    av1_enc_cand_put(cand, n, ref0, y_mode, rmi, mv0r, mv0c);
+    var p = cand + (n * AV1ENC_CAND_W);
+    store64(p + AV1ENCC_REF1, ref1);
+    store64(p + AV1ENCC_MV1R, mv1r);
+    store64(p + AV1ENCC_MV1C, mv1c);
+    return n + 1;
+}
+# The vector the motion search found off the reference whose frame is f this block (AV1EC_SMV), or 0 when none was
+# searched off it.
+fn av1_enc_smv_find(ec, f): i64 {
+    var smvs = load64(ec + AV1EC_SMV);
+    var k = 0;
+    while (k < load64(smvs)) {
+        var e = smvs + 8 + (k * 24);
+        if (load64(e) == f) { return e + 8; }
+        k = k + 1;
+    }
+    return 0;
+}
+# The compound candidates of the block at (r, c) of size bsize, from cand[ n ] on (THE DECISION above): each reference
+# pair read_ref_frames can code whose two frames differ and no earlier pair holds, in this order — LAST_FRAME with
+# LAST2_FRAME, LAST3_FRAME and GOLDEN_FRAME (the unidirectional pairs), then LAST2_FRAME and LAST3_FRAME with
+# ALTREF_FRAME (bidirectional pairs; ALTREF_FRAME names the GOLDEN slot) — each with GLOBAL_GLOBALMV, NEAREST_NEARESTMV
+# and NEAR_NEARMV (RefMvIdx 1) at the vectors the decoder assigns them from the pair's own MV stack, and with
+# AV1ENC_DECIDE_MOTION NEW_NEWMV, NEAREST_NEWMV and NEW_NEARESTMV, each NEWMV half the vector the block's motion search
+# found off that frame. Returns the new count, or 0 - DR_ERR_OOM.
+fn av1_enc_comp_cands(tile, ec, r, c, bsize, cand, n): i64 {
+    var fh = load64(tile + AV1TILE_FH);
+    var dpb = load64(tile + AV1TILE_DPB);
+    var motion = load64(ec + AV1EC_DECIDE) & AV1ENC_DECIDE_MOTION;
+    var seen[80];   # 80 bytes: the frame pairs tried, at most five (two i64 each)
+    var nseen = 0;
+    var k = 0;
+    while (k < 5) {
+        var r0 = AV1_LAST_FRAME;
+        var r1 = AV1_LAST2_FRAME;
+        if (k == 1) { r1 = AV1_LAST3_FRAME; }
+        if (k == 2) { r1 = AV1_GOLDEN_FRAME; }
+        if (k >= 3) {
+            r0 = AV1_LAST2_FRAME + (k - 3);
+            r1 = AV1_ALTREF_FRAME;
+        }
+        var f0 = av1_dpb_ref_frame(dpb, fh, r0);
+        var f1 = av1_dpb_ref_frame(dpb, fh, r1);
+        var ok = (f0 != 0) && (f1 != 0) && (f0 != f1);
+        var i = 0;
+        while (i < nseen) {
+            var a = load64(&seen + (i * 16));
+            var b = load64(&seen + (i * 16) + 8);
+            if (((a == f0) && (b == f1)) || ((a == f1) && (b == f0))) { ok = 0; }
+            i = i + 1;
+        }
+        if (ok) {
+            store64(&seen + (nseen * 16), f0);
+            store64(&seen + (nseen * 16) + 8, f1);
+            nseen = nseen + 1;
+            var mvs = av1_enc_mv_stack_pair(tile, r, c, bsize, r0, r1);
+            if (mvs == 0) { return 0 - DR_ERR_OOM; }
+            var gm = av1_ibmi_scratch();
+            n = av1_enc_cand_put_comp(cand, n, r0, r1, AV1_GLOBAL_GLOBALMV, 0, load64(gm + AV1MV_ROW),
+              load64(gm + AV1MV_COL), load64(gm + 16 + AV1MV_ROW), load64(gm + 16 + AV1MV_COL));
+            n = av1_enc_cand_put_comp(cand, n, r0, r1, AV1_NEAREST_NEARESTMV, 0, av1_mv_stack_row(mvs, 0, 0),
+              av1_mv_stack_col(mvs, 0, 0), av1_mv_stack_row(mvs, 0, 1), av1_mv_stack_col(mvs, 0, 1));
+            n = av1_enc_cand_put_comp(cand, n, r0, r1, AV1_NEAR_NEARMV, 1, av1_mv_stack_row(mvs, 1, 0),
+              av1_mv_stack_col(mvs, 1, 0), av1_mv_stack_row(mvs, 1, 1), av1_mv_stack_col(mvs, 1, 1));
+            var m0 = av1_enc_smv_find(ec, f0);
+            var m1 = av1_enc_smv_find(ec, f1);
+            if (motion && (m0 != 0) && (m1 != 0)) {
+                n = av1_enc_cand_put_comp(cand, n, r0, r1, AV1_NEW_NEWMV, 0, load64(m0), load64(m0 + 8), load64(m1),
+                  load64(m1 + 8));
+                n = av1_enc_cand_put_comp(cand, n, r0, r1, AV1_NEAREST_NEWMV, 0, av1_mv_stack_row(mvs, 0, 0),
+                  av1_mv_stack_col(mvs, 0, 0), load64(m1), load64(m1 + 8));
+                n = av1_enc_cand_put_comp(cand, n, r0, r1, AV1_NEW_NEARESTMV, 0, load64(m0), load64(m0 + 8),
+                  av1_mv_stack_row(mvs, 0, 1), av1_mv_stack_col(mvs, 0, 1));
+            }
+        }
+        k = k + 1;
+    }
+    return n;
 }
 
 # The decision for the block (THE DECISION above), into out: a candidate — reference, y_mode, RefMvIdx, the motion
@@ -34756,6 +34925,8 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
     var refs4[32];   # 32 bytes: the references tried, at most four i64
     var nref = av1_enc_inter_refs(tile, &refs4);
     var ncand = 0;
+    var smvs = load64(ec + AV1EC_SMV);
+    store64(smvs, 0);
     var ri = 0;
     while (ri < nref) {
         var ref = load64(&refs4 + (ri * 8));
@@ -34776,6 +34947,12 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
             if (ems != DR_OK) { return ems; }
             ncand = av1_enc_cand_put(cand, ncand, ref, AV1_NEWMV, 0, load64(smv + AV1MV_ROW),
               load64(smv + AV1MV_COL));
+            # kept for the compound candidates' NEWMV halves, by the frame it was searched off
+            var se = smvs + 8 + (load64(smvs) * 24);
+            store64(se, av1_dpb_ref_frame(load64(tile + AV1TILE_DPB), load64(tile + AV1TILE_FH), ref));
+            store64(se + 8, load64(smv + AV1MV_ROW));
+            store64(se + 16, load64(smv + AV1MV_COL));
+            store64(smvs, load64(smvs) + 1);
             # the whole-sample best as a second NEWMV, where the refinement moved off it
             if ((load64(fmv + AV1MV_ROW) != load64(smv + AV1MV_ROW))
               || (load64(fmv + AV1MV_COL) != load64(smv + AV1MV_COL))) {
@@ -34785,6 +34962,13 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
         }
         ri = ri + 1;
     }
+    # compound (0.8.9): where the frame codes reference_select and the block is at least 8x8 (5.11.25 reads comp_mode
+    # only there)
+    if (((decide & AV1ENC_DECIDE_COMPOUND) != 0) && (av1_fh_reference_select(load64(tile + AV1TILE_FH)) != 0)
+      && (av1_num_4x4_w(bsize) >= 2) && (av1_num_4x4_h(bsize) >= 2)) {
+        ncand = av1_enc_comp_cands(tile, ec, r, c, bsize, cand, ncand);
+        if (ncand < 0) { return 0 - ncand; }
+    }
     var num_planes = 1;
     if (has_chroma) { num_planes = 3; }
     av1_enc_ctx_copy(tile, ec, r, c, av1_num_4x4_w(bsize), av1_num_4x4_h(bsize), num_planes, 1);
@@ -34793,15 +34977,12 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
     var k = 0;
     while (k < ncand) {
         var p = cand + (k * AV1ENC_CAND_W);
-        var j = av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, load64(p), load64(p + 8),
-          load64(p + 16), load64(p + 24), load64(p + 32));
+        var j = av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, p);
         if (j < 0) { return 0 - j; }
         if (j < best_j) { best_j = j; best = k; }
         k = k + 1;
     }
-    var bp = cand + (best * AV1ENC_CAND_W);
-    var w = 0;
-    while (w < 5) { store64(out + (w * 8), load64(bp + (w * 8))); w = w + 1; }
+    dr_copy(out, cand + (best * AV1ENC_CAND_W), AV1ENC_CAND_W);
     store64(out_j, best_j);
     return DR_OK;
 }
@@ -35056,8 +35237,7 @@ fn av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
     if (plan != 0) {
         is_inter = load64(plan + AV1ENL_INTER);
         if (is_inter) {
-            av1_enc_cand_put(dec, 0, load64(plan + AV1ENL_REF), load64(plan + AV1ENL_IMODE),
-              load64(plan + AV1ENL_RMI), load64(plan + AV1ENL_MVR), load64(plan + AV1ENL_MVC));
+            dr_copy(dec, plan + AV1ENL_REF, AV1ENC_CAND_W);
         } else {
             av1_enc_intra_plan(tile, ec, r, c, bsize, has_chroma, plan);
         }
@@ -35100,8 +35280,7 @@ fn av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
         }
     } else {
         # ---- the residual pass at the decision ----
-        var er = av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, load64(dec), load64(dec + 8),
-          load64(dec + 16), load64(dec + 24), load64(dec + 32));
+        var er = av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, dec);
         if (er != DR_OK) { return er; }
         var fb = load64(ec + AV1EC_FB);
         skip = av1_fb_skip(fb);
@@ -35119,8 +35298,7 @@ fn av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
         av1_bd_mark_block(tile, r, c, bsize, num_planes);
         if (out_leaf != 0) {
             store64(out_leaf + AV1ENL_INTER, 1);
-            var w = 0;
-            while (w < 5) { store64(out_leaf + AV1ENL_REF + (w * 8), load64(dec + (w * 8))); w = w + 1; }
+            dr_copy(out_leaf + AV1ENL_REF, dec, AV1ENC_CAND_W);
         }
     }
     if (out_leaf != 0) { store64(out_leaf + AV1ENL_SKIP, skip); }
@@ -35674,7 +35852,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 512)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 1024)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -35744,8 +35922,8 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     var tile = av1_frame_tile_setup(fdc, 0, &err);
     if (tile == 0) { store64(out_err, err); return 0; }
     # an inter frame decides its motion, its references, its intra blocks and its partition tree, or nothing
-    var decide = load64(e + AV1E_DECIDE)
-    & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_INTER_PARTITION);
+    var decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA
+      | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND);
     if (intra) { decide = load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_ALL; }
     var ec = av1_enc_new(src, s, fh, decide);
     var ncc = av1_ncdf_new();
@@ -35814,6 +35992,25 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
 # ALTREF2_FRAME and ALTREF_FRAME (every picture is coded in display order, so nothing lies ahead of it: GOLDEN is the
 # farthest reference there is). The key frame filled every slot. Every AV1ENC_GOLDEN_INTERVAL-th picture refreshes slot
 # 3 too, so GOLDEN is never more than that far behind. OrderHints[ ] follow the slots (av1_fh_set_ref_slot).
+# With AV1ENC_DECIDE_COMPOUND (0.8.9): reference_select 1 (5.9.22) on an inter frame whose references hold at least
+# two frames — a compound block needs a pair of them — and SkipModeFrame[ ] recorded as the parser derives it (5.9.23,
+# av1_skip_mode_frames), skip_mode_present 0. A frame whose seven references are one frame keeps reference_select 0,
+# so its blocks code no comp_mode.
+fn av1_enc_compound_header(fh, e): i64 {
+    var dpb = load64(e + AV1E_DPB);
+    var f0 = av1_dpb_ref_frame(dpb, fh, AV1_LAST_FRAME);
+    var two = 0;
+    var ref = AV1_LAST2_FRAME;
+    while (ref <= AV1_ALTREF_FRAME) {
+        var f = av1_dpb_ref_frame(dpb, fh, ref);
+        if ((f != 0) && (f != f0)) { two = 1; }
+        ref = ref + 1;
+    }
+    if (two == 0) { return 0; }
+    store64(fh + AV1FH_REFERENCE_SELECT, 1);
+    av1_skip_mode_frames(load64(e + AV1E_SEQ), load64(e + AV1E_REFS), fh, fh + AV1FH_SKIP_MODE_FRAME0);
+    return 0;
+}
 fn av1_enc_ref_structure(fh, e, k): i64 {
     var refs = load64(e + AV1E_REFS);
     av1_fh_set_ref_slot(fh, refs, 0, (k + 2) % 3);    # LAST_FRAME: ( k - 1 ) mod 3, kept non-negative
@@ -35858,6 +36055,7 @@ fn av1_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
         fh = av1_fh_init_inter(s, load64(e + AV1E_REFS), q, oh, 0, 1, &err);
         if ((fh != 0) && (av1_fh_tx_mode(fh) != AV1_ONLY_4X4)) { store64(fh + AV1FH_TX_MODE, AV1_TX_MODE_LARGEST); }
         if ((fh != 0) && (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_REFS)) { av1_enc_ref_structure(fh, e, count); }
+        if ((fh != 0) && (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_COMPOUND)) { av1_enc_compound_header(fh, e); }
     }
     if (fh == 0) { store64(out_err, err); return 0; }
     var tu = av1_enc_frame(e, src, fh, out_len, out_recon, out_err);
