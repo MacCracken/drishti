@@ -2641,18 +2641,18 @@ fn av1_fb_set_resid(b, plan): i64 { store64(b + AV1FB_RESID, plan); return 0; }
 fn av1_fb_vartx(b): i64 { return load64(b + AV1FB_VARTX); }
 fn av1_fb_set_vartx(b, plan): i64 { store64(b + AV1FB_VARTX, plan); return 0; }
 # The record av1_inter_frame_mode_info leaves for a SINGLE-reference inter block of segment 0 with no skip mode, the
-# SIMPLE motion mode, no inter-intra and the frame's own interpolation filter in both directions (an
-# interpolation_filter that is not SWITCHABLE): RefFrame[0] ref, RefFrame[1] NONE, YMode y_mode, RefMvIdx ref_mv_idx,
-# Mv[0] (mv_row, mv_col) and skip as given, and every other field as the reader sets it — comp_group_idx 0, compound_idx
-# 1, COMPOUND_AVERAGE, the rest 0. The inter frame encoder's record for such a block (src/av1_enc.cyr); the mv is the
-# one the decoder derives for y_mode, which the caller supplies (the writer codes only NEWMV's). Returns DR_OK, or
-# DR_ERR_BOUNDS for a ref outside LAST_FRAME..ALTREF_FRAME, a y_mode that is not a single-reference inter mode, or a
-# SWITCHABLE frame filter (the record would need the block's filter choice).
+# SIMPLE motion mode and no inter-intra: RefFrame[0] ref, RefFrame[1] NONE, YMode y_mode, RefMvIdx ref_mv_idx, Mv[0]
+# (mv_row, mv_col) and skip as given, the frame's interpolation filter in both directions — EIGHTTAP when the frame's
+# is SWITCHABLE, what the reader derives for a block that codes none (av1_fb_set_interp sets a coded one) — and every
+# other field as the reader sets it: comp_group_idx 0, compound_idx 1, COMPOUND_AVERAGE, the rest 0. The inter frame
+# encoder's record for such a block (src/av1_enc.cyr); the mv is the one the decoder derives for y_mode, which the
+# caller supplies (the writer codes only NEWMV's). Returns DR_OK, or DR_ERR_BOUNDS for a ref outside
+# LAST_FRAME..ALTREF_FRAME or a y_mode that is not a single-reference inter mode.
 fn av1_fb_set_single(fb, fh, ref, y_mode, ref_mv_idx, mv_row, mv_col, skip): i64 {
     if ((fb == 0) || (fh == 0) || (ref < AV1_LAST_FRAME) || (ref > AV1_ALTREF_FRAME)) { return DR_ERR_BOUNDS; }
     if ((y_mode < AV1_NEARESTMV) || (y_mode > AV1_NEWMV)) { return DR_ERR_BOUNDS; }
     var filt = av1_fh_interpolation_filter(fh);
-    if (filt == AV1_INTERP_SWITCHABLE) { return DR_ERR_BOUNDS; }
+    if (filt == AV1_INTERP_SWITCHABLE) { filt = AV1_EIGHTTAP; }
     memset(fb, 0, AV1FB_SIZE);
     store64(fb + AV1FB_SKIP, skip);
     store64(fb + AV1FB_ISINTER, 1);
@@ -2673,11 +2673,12 @@ fn av1_fb_set_single(fb, fh, ref, y_mode, ref_mv_idx, mv_row, mv_col, skip): i64
 # The record av1_inter_frame_mode_info leaves for a COMPOUND inter block of segment 0 with no skip mode,
 # COMPOUND_AVERAGE prediction (comp_group_idx 0, compound_idx 1: what read_compound_type gives with masked and
 # distance-weighted compound off, or codes as their first choices with them on), the SIMPLE motion mode, no
-# inter-intra and the frame's own filter: RefFrame[ 0..1 ] ref0 / ref1, isCompound 1, YMode y_mode
-# (NEAREST_NEARESTMV..NEW_NEWMV), RefMvIdx ref_mv_idx, Mv[ 0 ] / Mv[ 1 ] and skip as given — the vectors the decoder
-# derives for y_mode (5.11.26), which the caller supplies (the writer codes only the NEWMV halves'). Whether the pair
-# is one read_ref_frames can code is the writer's to say (av1_write_ref_frames). Returns DR_OK, or DR_ERR_BOUNDS for a
-# reference outside LAST_FRAME..ALTREF_FRAME, a y_mode that is not a compound mode, or a SWITCHABLE frame filter.
+# inter-intra and the frame's own filter (EIGHTTAP when the frame's is SWITCHABLE, as av1_fb_set_single): RefFrame[
+# 0..1 ] ref0 / ref1, isCompound 1, YMode y_mode (NEAREST_NEARESTMV..NEW_NEWMV), RefMvIdx ref_mv_idx, Mv[ 0 ] / Mv[ 1 ]
+# and skip as given — the vectors the decoder derives for y_mode (5.11.26), which the caller supplies (the writer codes
+# only the NEWMV halves'). Whether the pair is one read_ref_frames can code is the writer's to say
+# (av1_write_ref_frames). Returns DR_OK, or DR_ERR_BOUNDS for a reference outside LAST_FRAME..ALTREF_FRAME or a y_mode
+# that is not a compound mode.
 fn av1_fb_set_compound(fb, fh, ref0, ref1, y_mode, ref_mv_idx, mv0_row, mv0_col, mv1_row, mv1_col, skip): i64 {
     if ((fb == 0) || (fh == 0) || (ref0 < AV1_LAST_FRAME) || (ref0 > AV1_ALTREF_FRAME) || (ref1 < AV1_LAST_FRAME)
       || (ref1 > AV1_ALTREF_FRAME)) {
@@ -2685,7 +2686,7 @@ fn av1_fb_set_compound(fb, fh, ref0, ref1, y_mode, ref_mv_idx, mv0_row, mv0_col,
     }
     if ((y_mode < AV1_NEAREST_NEARESTMV) || (y_mode > AV1_NEW_NEWMV)) { return DR_ERR_BOUNDS; }
     var filt = av1_fh_interpolation_filter(fh);
-    if (filt == AV1_INTERP_SWITCHABLE) { return DR_ERR_BOUNDS; }
+    if (filt == AV1_INTERP_SWITCHABLE) { filt = AV1_EIGHTTAP; }
     memset(fb, 0, AV1FB_SIZE);
     store64(fb + AV1FB_SKIP, skip);
     store64(fb + AV1FB_ISINTER, 1);
@@ -2704,6 +2705,20 @@ fn av1_fb_set_compound(fb, fh, ref0, ref1, y_mode, ref_mv_idx, mv0_row, mv0_col,
     store64(ib + AV1IB_INTERP + 8, filt);
     store64(ib + AV1IB_CT + AV1CT_COMPIDX, 1);
     store64(ib + AV1IB_CT + AV1CT_TYPE, AV1_COMPOUND_AVERAGE);
+    return DR_OK;
+}
+# A block's own interpolation filter in the record fb (av1_fb_set_single / _compound's) on a frame whose filter is
+# SWITCHABLE: interp_filter[ 0..1 ] filt, one filter in both directions (what read_interp_filters leaves without dual
+# filter, and a choice it can code with it). Only a block that codes a filter (needs_interp_filter) may take one other
+# than EIGHTTAP; that is the caller's to keep. Returns DR_OK, or DR_ERR_BOUNDS for a frame filter that is not
+# SWITCHABLE or a filt outside EIGHTTAP..EIGHTTAP_SHARP.
+fn av1_fb_set_interp(fb, fh, filt): i64 {
+    if ((fb == 0) || (fh == 0) || (av1_fh_interpolation_filter(fh) != AV1_INTERP_SWITCHABLE) || (filt < 0)
+      || (filt >= AV1_INTERP_FILTERS)) {
+        return DR_ERR_BOUNDS;
+    }
+    store64(fb + AV1FB_IB + AV1IB_INTERP, filt);
+    store64(fb + AV1FB_IB + AV1IB_INTERP + 8, filt);
     return DR_OK;
 }
 # inter_frame_mode_info (5.11.15) — the outer driver. The neighbour cache

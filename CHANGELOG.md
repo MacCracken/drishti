@@ -4,6 +4,82 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 4: the interpolation filter — each inter block's chosen by RD
+
+**An inter block chooses its filter.** A new `decide` bit, `AV1ENC_DECIDE_FILTER` (1024), makes the inter frames'
+`interpolation_filter` SWITCHABLE (5.9.10) and lets each block that codes a filter take EIGHTTAP (regular),
+EIGHTTAP_SMOOTH or EIGHTTAP_SHARP, chosen by RD. Without it every frame keeps the regular filter, and every stream is
+bite 3's byte for byte. `decide` 2047 decides everything.
+
+**The decision.** Every candidate is tried with the regular filter, which the motion search also weighs vectors
+through. Where the decided candidate codes a filter, it is tried again with the smooth and the sharp ones, and the
+cheapest is kept. A block codes a filter unless 5.11.23's `needs_interp_filter` says otherwise: a GLOBALMV or
+GLOBAL_GLOBALMV block of 8x8 or more under a global model that is not a translation codes none and takes EIGHTTAP
+(`av1_enc_cand_needs_filter`). One filter serves both directions: the sequence leaves `enable_dual_filter` 0. libaom
+searches the filter of every mode, and with dual filter each direction apart; drishti searches only the decided one.
+
+**The record.** `av1_fb_set_single` and `av1_fb_set_compound` (`src/av1_intermode.cyr`) used to refuse a SWITCHABLE
+frame; they now give it EIGHTTAP, what the reader derives where nothing is coded, and the new `av1_fb_set_interp` sets
+a coded choice. The candidate record and the plan leaf carry the filter, so the partition search can code its
+winners again.
+
+**What it buys.** BD-rate over qindex 40 to 200 in 16x16 blocks (176x144), the identical key frame included:
+
+| Clip | Added to motion, references and compound (`decide` 1632 vs 608) | Added to those and intra blocks (1760 vs 736) |
+|---|---|---|
+| testsrc2, scrolled | −0.54% (−0.67% over the inter frames) | −1.15% (−1.57%) |
+| mandelbrot, scrolled | −0.87% (−1.04%) | −1.15% (−1.53%) |
+| scene cut | −1.06% (−1.60%) | −0.08% (−0.12%) |
+
+On the CIF mandelbrot clip, added to motion, references and intra blocks at fixed 8x8 (1248 vs 224): −1.57%
+(−1.89%). It costs about 5% more encode time: two more trials for each block that codes a filter.
+
+**Found:**
+- **The motion search can miss a smoothed picture's vector.** It weighs vectors through the regular filter, and a
+  picture made with the smooth filter at a quarter-sample vector is matched better by the regular filter at other
+  vectors, so the search never lands on the true one. The half-sample cases, and SHARP at the quarter-sample, hold
+  exactly. libaom also searches motion through one filter before choosing among them.
+- **`av1_fb_set_compound` (bite 3) had no word-for-word test.** It has one now, beside the switchable cases.
+
+**The gate.** `programs/enc-check.cyr`'s INTER line gains `filt=` (the cells of an inter block whose filter is not
+EIGHTTAP). `make conformance`:
+- **9 filter cases** (`d1120`, `d1632`, `d1760`, `d2047`): every format and depth, both superblock sizes, a lossless
+  clip and a scene cut, each held to aomdec and dav1d frame for frame, and lossless to the source. A filter case with
+  the motion search must read smooth or sharp blocks;
+- the md5 anchors apply only without the references, intra, partition, compound and filter bits;
+- **two BD-rate cases** hold the filter choice against the regular filter: the scene cut at −0.5% (measured −1.06%)
+  and mandelbrot at −0.4% (measured −0.87%).
+
+**Tests:**
+- `tests/av1_enc_inter.tcyr`, 488 → 519 assertions:
+  - **answers known by construction**, lossless: the decoder's own prediction of the key frame through SMOOTH or SHARP
+    at the half-sample vector (12, -4), and through SHARP at the quarter-sample (6, -10), which only that filter at
+    that vector predicts exactly. Every cell takes the vector and the filter, and every block codes skip; without the
+    bit, no regular-filter prediction reproduces the picture. The regular filter's own picture, at the half and the
+    quarter sample, keeps EIGHTTAP, and so does a whole-sample move, where every filter predicts alike and the regular
+    filter's symbol costs least;
+  - sequences in every format;
+- `tests/av1_intermode.tcyr`, 4,326 → 4,407 assertions: the single record on a SWITCHABLE frame (EIGHTTAP where
+  nothing is coded, the block's own filter where it is), the compound record in every mode, word for word against the
+  reader, and the refusals.
+
+**Mutation testing**, with the canary: **18 mutants, 14 killed, 3 equivalent, 1 heuristic measured.**
+- **Killed:** 10 by the inter encoder suite, and 4 by `tests/av1_intermode.tcyr` — the setters' refusals and the
+  SWITCHABLE-to-EIGHTTAP mapping, which the encoder suite cannot see. The runner now takes the suite to judge with.
+- **Equivalent:**
+  - the filter comparison `<` made `<=`: no two filters cost exactly the same, since their symbols differ;
+  - a candidate's filter left uninitialized: its memory starts zeroed (EIGHTTAP), and only local copies ever take
+    another filter;
+  - the second reference's global model in the needs-a-filter test: it is the identity, like the first.
+- **Heuristic, measured:** weighing vectors through SHARP instead of the regular filter: +0.75% bytes on the pan, a
+  better BD-rate on the cut (−1.33% against −1.06%) and a worse one on mandelbrot (−0.78% against −0.87%). drishti
+  keeps the regular filter, as libaom does (`av1_unswitchable_filter`).
+
+**Gates after bite 4:** `make test` 50 suites, **36,094** assertions (+112); `make fuzz` **7,429**; bench, `vet`,
+`lint`, `fmt-check`, `version-check` and `distlib --check` green, all programs build, `dist/drishti.cyr` regenerated;
+`make conformance` **5848 matched / 0 known-gap / 0 regressed / 0 skipped** (+173: the 9 filter clips, every frame
+judged against aomdec and dav1d, and the two BD-rate cases, each of whose 60 decoded frames is judged too).
+
 ### Added — 0.8.9 bite 3: compound prediction — a block may average two references, by RD
 
 **An inter block may be compound.** A new `decide` bit, `AV1ENC_DECIDE_COMPOUND` (512), lets each inter block of 8x8

@@ -63,8 +63,9 @@ enum Av1EncConst {
     AV1ENC_DECIDE_INTRA  = 128;  # an inter frame's block may be intra: its intra modes searched, chosen by RD (0.8.9)
     AV1ENC_DECIDE_INTER_PARTITION = 256; # the inter frames' partition tree, by RD (0.8.9; 16 is the key frame's)
     AV1ENC_DECIDE_COMPOUND = 512; # compound prediction: two references averaged, each pair's modes by RD (0.8.9)
+    AV1ENC_DECIDE_FILTER = 1024; # the interpolation filter: a SWITCHABLE frame, each block's by RD (0.8.9)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
-    AV1ENC_CAND_W        = 64;   # bytes a candidate takes (Av1EncCand)
+    AV1ENC_CAND_W        = 72;   # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
     AV1ENC_ME_RANGE      = 64;   # whole samples the motion search may move from the zero vector, each direction
     AV1ENC_ME_FINE       = 3;    # the exhaustive window around the diamond's best: +-3 whole samples (7 x 7)
@@ -84,6 +85,7 @@ enum Av1EncCand {
     AV1ENCC_REF1 = 40;    # RefFrame[ 1 ]: AV1_REF_NONE for a single-reference candidate
     AV1ENCC_MV1R = 48;    # Mv[ 1 ]
     AV1ENCC_MV1C = 56;
+    AV1ENCC_FILT = 64;    # interp_filter[ 0..1 ] on a SWITCHABLE frame (one filter, both directions): EIGHTTAP..SHARP
 }
 # the encoder context the tile's AV1TILE_EKEY points to
 enum Av1EncCtx {
@@ -133,10 +135,10 @@ enum Av1EncNode {
     AV1EN_PART  = 0;      # the partition chosen; -1 for a region outside the frame (nothing is coded there)
     AV1EN_J     = 8;      # its RD cost
     AV1EN_LEAF  = 16;     # 4 x AV1ENL_SIZE: the decisions of the chosen partition's blocks, in decode order
-    AV1EN_TMP   = 624;    # 4 x AV1ENL_SIZE: those of the candidate being tried
-    AV1EN_CHILD = 1232;   # 4 i64: SPLIT's four children (node pointers)
-    AV1EN_CANDS = 1264;   # 4 i64: the partitions tried (av1_enc_part_candidates)
-    AV1EN_SIZE  = 1296;
+    AV1EN_TMP   = 656;    # 4 x AV1ENL_SIZE: those of the candidate being tried
+    AV1EN_CHILD = 1296;   # 4 i64: SPLIT's four children (node pointers)
+    AV1EN_CANDS = 1328;   # 4 i64: the partitions tried (av1_enc_part_candidates)
+    AV1EN_SIZE  = 1360;
 }
 # one block's decisions, what av1_enc_block codes it with when given them as a plan
 enum Av1EncLeaf {
@@ -159,7 +161,8 @@ enum Av1EncLeaf {
     AV1ENL_REF1     = 128;    # RefFrame[ 1 ] (NONE single-reference)
     AV1ENL_MV1R     = 136;    # Mv[ 1 ]
     AV1ENL_MV1C     = 144;
-    AV1ENL_SIZE     = 152;
+    AV1ENL_FILT     = 152;    # the interpolation filter (SWITCHABLE frames)
+    AV1ENL_SIZE     = 160;
 }
 # one recorded transform block: everything coeffs( ) needs, in the decoder's terms
 enum Av1EncRec {
@@ -1278,6 +1281,13 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
 # references hold two frames at least), a block of 8x8 or more also tries pairs of references, COMPOUND_AVERAGE (the
 # sequence enables neither masked nor distance-weighted compound) — the pairs and modes of av1_enc_comp_cands, each a
 # trial as above (av1_fb_set_compound; the decoder's compound prediction), after every single-reference candidate.
+#
+# FILTER (0.8.9, AV1ENC_DECIDE_FILTER): the frame's interpolation_filter is SWITCHABLE, every candidate is tried with
+# EIGHTTAP (the regular filter, which the motion search weighs vectors through), and where the decision codes a filter
+# (av1_enc_cand_needs_filter) it is tried again with EIGHTTAP_SMOOTH and EIGHTTAP_SHARP, the cheapest kept. libaom
+# searches the filter of every mode once its vector is fixed (av1/encoder/interp_search.c
+# av1_interpolation_filter_search); drishti of the decided one alone. One filter for both directions: the sequence
+# leaves enable_dual_filter 0.
 # ================================================================
 
 # The block's mode info against enc — the coder in the symbol pass, the estimator in a trial — from its record fb and
@@ -1307,6 +1317,9 @@ fn av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand): i64
     } else {
         ef = av1_fb_set_single(fb, fh, load64(cand + AV1ENCC_REF), load64(cand + AV1ENCC_MODE),
           load64(cand + AV1ENCC_RMI), load64(cand + AV1ENCC_MVR), load64(cand + AV1ENCC_MVC), 0);
+    }
+    if ((ef == DR_OK) && (av1_fh_interpolation_filter(fh) == AV1_INTERP_SWITCHABLE)) {
+        ef = av1_fb_set_interp(fb, fh, load64(cand + AV1ENCC_FILT));
     }
     if (ef != DR_OK) { return ef; }
     store64(ec + AV1EC_N, 0);
@@ -1515,6 +1528,7 @@ fn av1_enc_motion_search(tile, ec, r, c, bsize, ref_frame, pr, pc, out_mv, out_f
     var ref = av1_dpb_ref_frame(load64(tile + AV1TILE_DPB), fh, ref_frame);   # the frame the decoder predicts from
     if (ref == 0) { return DR_ERR_BOUNDS; }
     var filt = av1_fh_interpolation_filter(fh);
+    if (filt == AV1_INTERP_SWITCHABLE) { filt = AV1_EIGHTTAP; }   # vectors weighed through the regular filter
     var spb = av1_enc_sad_per_bit(load64(ec + AV1EC_BD), av1_fh_base_q_idx(fh));
     var x0 = c * AV1_MI_SIZE;
     var y0 = r * AV1_MI_SIZE;
@@ -1656,6 +1670,7 @@ fn av1_enc_cand_put(cand, n, ref, y_mode, rmi, mvr, mvc): i64 {
     store64(p + AV1ENCC_REF1, AV1_REF_NONE);
     store64(p + AV1ENCC_MV1R, 0);
     store64(p + AV1ENCC_MV1C, 0);
+    store64(p + AV1ENCC_FILT, AV1_EIGHTTAP);
     return n + 1;
 }
 # a compound candidate at cand[ n ]: the pair (ref0, ref1), y_mode, RefMvIdx rmi, Mv[ 0 ] and Mv[ 1 ]
@@ -1811,8 +1826,39 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
         k = k + 1;
     }
     dr_copy(out, cand + (best * AV1ENC_CAND_W), AV1ENC_CAND_W);
+    # the interpolation filter (FILTER above): the decision again with SMOOTH and SHARP, where the block codes one
+    var fh = load64(tile + AV1TILE_FH);
+    if (((decide & AV1ENC_DECIDE_FILTER) != 0) && (av1_fh_interpolation_filter(fh) == AV1_INTERP_SWITCHABLE)
+      && av1_enc_cand_needs_filter(fh, bsize, out)) {
+        var tc[72];      # 72 bytes: a candidate (AV1ENC_CAND_W)
+        var tbest[72];   # 72 bytes: the cheapest so far, when it is not out
+        var won = 0;
+        var f = AV1_EIGHTTAP + 1;
+        while (f < AV1_INTERP_FILTERS) {
+            dr_copy(&tc, out, AV1ENC_CAND_W);
+            store64(&tc + AV1ENCC_FILT, f);
+            var jf = av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, &tc);
+            if (jf < 0) { return 0 - jf; }
+            if (jf < best_j) {
+                best_j = jf;
+                dr_copy(&tbest, &tc, AV1ENC_CAND_W);
+                won = 1;
+            }
+            f = f + 1;
+        }
+        if (won) { dr_copy(out, &tbest, AV1ENC_CAND_W); }
+    }
     store64(out_j, best_j);
     return DR_OK;
+}
+# 1 when the block coding candidate cand on frame fh codes an interpolation filter: 5.11.23's needs_interp_filter for
+# a block without skip mode in the SIMPLE motion mode — a GLOBALMV / GLOBAL_GLOBALMV block of 8x8 or more codes none
+# unless its reference's global model is a translation.
+fn av1_enc_cand_needs_filter(fh, bsize, cand): i64 {
+    var gm1 = 0;
+    if (load64(cand + AV1ENCC_REF1) >= AV1_LAST_FRAME) { gm1 = av1_fh_gm_type(fh, load64(cand + AV1ENCC_REF1)); }
+    return av1_needs_interp_filter(0, AV1_MM_SIMPLE, bsize, load64(cand + AV1ENCC_MODE),
+      av1_fh_gm_type(fh, load64(cand + AV1ENCC_REF)), gm1);
 }
 
 # ================================================================
@@ -2680,7 +2726,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 1024)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 2048)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -2751,7 +2797,7 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     if (tile == 0) { store64(out_err, err); return 0; }
     # an inter frame decides its motion, its references, its intra blocks and its partition tree, or nothing
     var decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA
-      | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND);
+      | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_FILTER);
     if (intra) { decide = load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_ALL; }
     var ec = av1_enc_new(src, s, fh, decide);
     var ncc = av1_ncdf_new();
@@ -2884,6 +2930,9 @@ fn av1_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
         if ((fh != 0) && (av1_fh_tx_mode(fh) != AV1_ONLY_4X4)) { store64(fh + AV1FH_TX_MODE, AV1_TX_MODE_LARGEST); }
         if ((fh != 0) && (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_REFS)) { av1_enc_ref_structure(fh, e, count); }
         if ((fh != 0) && (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_COMPOUND)) { av1_enc_compound_header(fh, e); }
+        if ((fh != 0) && (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_FILTER)) {
+            store64(fh + AV1FH_INTERP_FILTER, AV1_INTERP_SWITCHABLE);   # each block codes its own (5.9.10)
+        }
     }
     if (fh == 0) { store64(out_err, err); return 0; }
     var tu = av1_enc_frame(e, src, fh, out_len, out_recon, out_err);

@@ -3161,11 +3161,36 @@ fn fb_rt(fh, s, g, sz, au, al, a_skip, l_skip, sm_ctx, blk, exp_ref1, exp_mm, ta
 # model's: zero) and NEWMV's are the record's own and compared as they are. rmi is the RefMvIdx (NEARMV's starts at
 # 1). Returns the number of words that differ.
 fn fbs_case(filt, sz, ymode, rmi, mvr, mvc, skip, tag): i64 {
-    var s0 = ib_seq(0, 0, 0, 0);
+    return fbs_case_f(filt, 0 - 1, sz, ymode, rmi, mvr, mvc, skip, tag);
+}
+# the same with the block's own filter bfilt (av1_fb_set_interp) on a SWITCHABLE frame, -1 for none (0.8.9 bite 4)
+fn fbs_case_f(filt, bfilt, sz, ymode, rmi, mvr, mvc, skip, tag): i64 {
     var fh = ib_fh(0, filt, 0, 0, 0, 0);
     var g = ib_grid2(AV1_LAST_FRAME, AV1_REF_NONE);
     var blk = av1_blockinfo_new();
     assert_eq(av1_fb_set_single(blk, fh, AV1_LAST_FRAME, ymode, rmi, mvr, mvc, skip), DR_OK, tag);
+    if (bfilt >= 0) { assert_eq(av1_fb_set_interp(blk, fh, bfilt), DR_OK, tag); }
+    var got = fb_rt_got(blk, fh, g, sz, tag);
+    if ((ymode == AV1_NEARESTMV) || (ymode == AV1_NEARMV)) {
+        store64(blk + AV1FB_IB + AV1IB_MV0 + AV1MV_ROW, load64(got + AV1FB_IB + AV1IB_MV0 + AV1MV_ROW));
+        store64(blk + AV1FB_IB + AV1IB_MV0 + AV1MV_COL, load64(got + AV1FB_IB + AV1IB_MV0 + AV1MV_COL));
+    }
+    return fb_words_diff(blk, got);
+}
+# the words of the records a and b that differ
+fn fb_words_diff(a, b): i64 {
+    var diff = 0;
+    var w = 0;
+    while (w < (AV1FB_SIZE / 8)) {
+        if (load64(a + (w * 8)) != load64(b + (w * 8))) { diff = diff + 1; }
+        w = w + 1;
+    }
+    return diff;
+}
+# blk written by av1_write_inter_frame_mode_info and read back by av1_inter_frame_mode_info, at (4, 4) of grid g, block
+# size sz, frame fh: the reader's record (every word it leaves alone -1)
+fn fb_rt_got(blk, fh, g, sz, tag): i64 {
+    var s0 = ib_seq(0, 0, 0, 0);
     var ccr = av1_refcdf_blob();
     var ccim = av1_imcdf_blob();
     var ccii = av1_iicdf_blob();
@@ -3184,17 +3209,30 @@ fn fbs_case(filt, sz, ymode, rmi, mvr, mvc, skip, tag): i64 {
     assert_eq(av1_inter_frame_mode_info(sd, ccr, ccim, ccii, ccmv, ncc, got, ib_ctx(g, sz), av1_nbctx_new(),
         av1_warp_new(), fh, refs, s0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0), DR_OK, tag);
     assert_eq(av1_sym_read_literal(sd, 8), 165, tag);
-    if ((ymode == AV1_NEARESTMV) || (ymode == AV1_NEARMV)) {
-        store64(blk + AV1FB_IB + AV1IB_MV0 + AV1MV_ROW, load64(got + AV1FB_IB + AV1IB_MV0 + AV1MV_ROW));
-        store64(blk + AV1FB_IB + AV1IB_MV0 + AV1MV_COL, load64(got + AV1FB_IB + AV1IB_MV0 + AV1MV_COL));
+    return got;
+}
+# av1_fb_set_compound (0.8.9 bite 3): the same for a compound block of the pair LAST_FRAME + LAST2 beside neighbours of
+# that pair (reference_select on), its non-NEWMV halves' vectors the stack's, taken from the reader first; bfilt as
+# fbs_case_f
+fn fbc_case(filt, bfilt, sz, ymode, rmi, m0r, m0c, m1r, m1c, skip, tag): i64 {
+    var fh = ib_fh(1, filt, 0, 0, 0, 0);
+    var g = ib_grid2(AV1_LAST_FRAME, AV1_LAST2_FRAME);
+    var blk = av1_blockinfo_new();
+    assert_eq(av1_fb_set_compound(blk, fh, AV1_LAST_FRAME, AV1_LAST2_FRAME, ymode, rmi, m0r, m0c, m1r, m1c, skip),
+      DR_OK, tag);
+    if (bfilt >= 0) { assert_eq(av1_fb_set_interp(blk, fh, bfilt), DR_OK, tag); }
+    var got = fb_rt_got(blk, fh, g, sz, tag);
+    var li = 0;
+    while (li < 2) {
+        var m = av1_get_mode(ymode, li);
+        if ((m == AV1_NEARESTMV) || (m == AV1_NEARMV)) {
+            var o = AV1FB_IB + AV1IB_MV0 + (li * 16);
+            store64(blk + o + AV1MV_ROW, load64(got + o + AV1MV_ROW));
+            store64(blk + o + AV1MV_COL, load64(got + o + AV1MV_COL));
+        }
+        li = li + 1;
     }
-    var diff = 0;
-    var w = 0;
-    while (w < (AV1FB_SIZE / 8)) {
-        if (load64(blk + (w * 8)) != load64(got + (w * 8))) { diff = diff + 1; }
-        w = w + 1;
-    }
-    return diff;
+    return fb_words_diff(blk, got);
 }
 fn test_fb_set_single() {
     assert_eq(fbs_case(AV1_EIGHTTAP, 6, AV1_GLOBALMV, 0, 0, 0, 0, "GLOBALMV 16x16"), 0,
@@ -3217,9 +3255,59 @@ fn test_fb_set_single() {
     assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_NEWMV + 1, 0, 0, 0, 0), DR_ERR_BOUNDS,
       "a compound mode refused");
     var fsw = ib_fh(0, AV1_INTERP_SWITCHABLE, 0, 0, 0, 0);
-    assert_eq(av1_fb_set_single(fb, fsw, AV1_LAST_FRAME, AV1_GLOBALMV, 0, 0, 0, 0), DR_ERR_BOUNDS,
-      "a SWITCHABLE frame filter refused");
+    assert_eq(av1_fb_set_single(fb, fsw, AV1_LAST_FRAME, AV1_GLOBALMV, 0, 0, 0, 0), DR_OK,
+      "a SWITCHABLE frame filter (0.8.9): accepted");
+    assert_eq(load64(fb + AV1FB_IB + AV1IB_INTERP), AV1_EIGHTTAP, "EIGHTTAP, dir 0: what an uncoded block reads");
+    assert_eq(load64(fb + AV1FB_IB + AV1IB_INTERP + 8), AV1_EIGHTTAP, "EIGHTTAP, dir 1");
     assert_eq(av1_fb_set_single(0, fh, AV1_LAST_FRAME, AV1_GLOBALMV, 0, 0, 0, 0), DR_ERR_BOUNDS, "a null record");
+}
+# 0.8.9: a SWITCHABLE frame — the record carries EIGHTTAP where the block codes no filter, and the block's own filter
+# (av1_fb_set_interp) where it codes one; and the compound record (bite 3) is the reader's, word for word
+fn test_fb_set_switchable_compound() {
+    var sw = AV1_INTERP_SWITCHABLE;
+    assert_eq(fbs_case_f(sw, 0 - 1, 6, AV1_GLOBALMV, 0, 0, 0, 0, "GLOBALMV 16x16 switchable"), 0,
+      "GLOBALMV 16x16, SWITCHABLE: EIGHTTAP, no filter coded (needs_interp_filter 0)");
+    assert_eq(fbs_case_f(sw, 2, 9, AV1_NEWMV, 0, 12, 0 - 4, 0, "NEWMV switchable SHARP"), 0,
+      "NEWMV, SWITCHABLE, the block's SHARP: coded and read back");
+    assert_eq(fbs_case_f(sw, 1, 6, AV1_NEARESTMV, 0, 0, 0, 1, "NEARESTMV switchable SMOOTH skip"), 0,
+      "NEARESTMV skip, SMOOTH");
+    assert_eq(fbs_case_f(sw, 0 - 1, 3, AV1_NEWMV, 0, 4, 4, 0, "NEWMV 8x8 switchable EIGHTTAP"), 0,
+      "NEWMV 8x8, EIGHTTAP coded");
+    assert_eq(fbs_case_f(sw, 1, 3, AV1_GLOBALMV, 0, 0, 0, 0, "GLOBALMV 8x8 switchable SMOOTH"), 2,
+      "GLOBALMV 8x8 codes no filter: a block's SMOOTH is not what the reader reads, either direction (caller's)");
+    assert_eq(fbc_case(AV1_EIGHTTAP, 0 - 1, 6, AV1_NEAREST_NEARESTMV, 0, 0, 0, 0, 0, 0, "NEAREST_NEAREST"), 0,
+      "compound NEAREST_NEARESTMV: the reader's record");
+    assert_eq(fbc_case(AV1_EIGHTTAP, 0 - 1, 9, AV1_NEW_NEWMV, 0, 12, 0 - 4, 0 - 8, 20, 0, "NEW_NEW"), 0,
+      "compound NEW_NEWMV (12, -4) (-8, 20)");
+    assert_eq(fbc_case(AV1_EIGHTTAP, 0 - 1, 6, AV1_GLOBAL_GLOBALMV, 0, 0, 0, 0, 0, 1, "GLOBAL_GLOBAL skip"), 0,
+      "compound GLOBAL_GLOBALMV skip");
+    assert_eq(fbc_case(AV1_EIGHTTAP, 0 - 1, 6, AV1_NEAR_NEARMV, 1, 0, 0, 0, 0, 0, "NEAR_NEAR"), 0,
+      "compound NEAR_NEARMV (RefMvIdx 1)");
+    assert_eq(fbc_case(AV1_EIGHTTAP, 0 - 1, 6, AV1_NEAREST_NEWMV, 0, 0, 0, 6, 0 - 2, 0, "NEAREST_NEW"), 0,
+      "compound NEAREST_NEWMV");
+    assert_eq(fbc_case(AV1_EIGHTTAP, 0 - 1, 6, AV1_NEW_NEARESTMV, 0, 10, 2, 0, 0, 0, "NEW_NEAREST"), 0,
+      "compound NEW_NEARESTMV");
+    assert_eq(fbc_case(sw, 2, 6, AV1_NEW_NEWMV, 0, 4, 4, 0 - 4, 8, 0, "NEW_NEW switchable SHARP"), 0,
+      "compound NEW_NEWMV, SWITCHABLE, SHARP");
+    assert_eq(fbc_case(sw, 0 - 1, 6, AV1_GLOBAL_GLOBALMV, 0, 0, 0, 0, 0, 0, "GLOBAL_GLOBAL switchable"), 0,
+      "compound GLOBAL_GLOBALMV, SWITCHABLE: no filter coded");
+    # the refusals
+    var fb = av1_blockinfo_new();
+    var fh = ib_fh(1, AV1_EIGHTTAP, 0, 0, 0, 0);
+    var fsw = ib_fh(1, sw, 0, 0, 0, 0);
+    assert_eq(av1_fb_set_compound(fb, fh, AV1_LAST_FRAME, AV1_INTRA_FRAME, AV1_NEW_NEWMV, 0, 0, 0, 0, 0, 0),
+      DR_ERR_BOUNDS, "compound: RefFrame[ 1 ] INTRA refused");
+    assert_eq(av1_fb_set_compound(fb, fh, AV1_LAST_FRAME, AV1_LAST2_FRAME, AV1_NEWMV, 0, 0, 0, 0, 0, 0),
+      DR_ERR_BOUNDS, "compound: a single-reference mode refused");
+    assert_eq(av1_fb_set_compound(fb, fh, AV1_LAST_FRAME, AV1_LAST2_FRAME, AV1_NEW_NEWMV + 1, 0, 0, 0, 0, 0, 0),
+      DR_ERR_BOUNDS, "compound: a mode past NEW_NEWMV refused");
+    assert_eq(av1_fb_set_single(fb, fsw, AV1_LAST_FRAME, AV1_NEWMV, 0, 0, 0, 0), DR_OK, "a record");
+    assert_eq(av1_fb_set_interp(fb, fh, 1), DR_ERR_BOUNDS, "set_interp on a frame that is not SWITCHABLE refused");
+    assert_eq(av1_fb_set_interp(fb, fsw, 3), DR_ERR_BOUNDS, "BILINEAR (3) is not a block's choice: refused");
+    assert_eq(av1_fb_set_interp(fb, fsw, 0 - 1), DR_ERR_BOUNDS, "-1 refused");
+    assert_eq(av1_fb_set_interp(0, fsw, 1), DR_ERR_BOUNDS, "a null record refused");
+    assert_eq(av1_fb_set_interp(fb, fsw, 2), DR_OK, "SHARP");
+    assert_eq(load64(fb + AV1FB_IB + AV1IB_INTERP + 8), 2, "in both directions");
 }
 fn fb_fh(skip_mode_present, smf0, smf1): i64 {
     var fh = ib_fh(1, AV1_INTERP_SWITCHABLE, 1, 1, smf0, smf1);
@@ -3997,6 +4085,7 @@ fn main() {
     test_inter_frame_hardening();
     test_inter_frame_conformance();
     test_fb_set_single();
+    test_fb_set_switchable_compound();
     test_group("read_compound_type (5.11.29: comp_group_idx / compound_idx / compound_type)");
     test_comptype_cdf();
     test_wedge_bits();

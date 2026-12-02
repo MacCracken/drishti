@@ -312,6 +312,8 @@ var Ie_Ref_Hit = 0;
 var Ie_Comp = 0;      # the cells of a compound block (0.8.9 bite 3)
 var Ie_Comp_L2 = 0;   # those whose RefFrame[ 1 ] is LAST2_FRAME
 var Ie_Ref_Sel = 0;   # frame k's reference_select
+var Ie_Want_Filt = 0; # and the cells of an inter block whose interpolation filter is Ie_Want_Filt (0.8.9 bite 4)
+var Ie_Filt_Hit = 0;
 fn ie_read(n, k): i64 {
     var refs = av1_ref_state_new();
     var dpb = av1_dpb_new();
@@ -346,6 +348,7 @@ fn ie_read(n, k): i64 {
                     Ie_Ref_Hit = 0;
                     Ie_Comp = 0;
                     Ie_Comp_L2 = 0;
+                    Ie_Filt_Hit = 0;
                     Ie_Ref_Sel = av1_fh_reference_select(fh);
                     var r = 0;
                     while (r < av1_fh_mi_rows(fh)) {
@@ -367,6 +370,8 @@ fn ie_read(n, k): i64 {
                                   && (load64(cell + AV1MIR_MV0COL) == Ie_Want_C)) { Ie_Mv_Hit = Ie_Mv_Hit + 1; }
                                 if (load64(cell + AV1MIR_REF1) >= AV1_LAST_FRAME) { Ie_Comp = Ie_Comp + 1; }
                                 if (load64(cell + AV1MIR_REF1) == AV1_LAST2_FRAME) { Ie_Comp_L2 = Ie_Comp_L2 + 1; }
+                                if ((load64(cell + AV1MIR_REF0) > AV1_INTRA_FRAME)
+                                  && (load64(cell + AV1MIR_INTERP0) == Ie_Want_Filt)) { Ie_Filt_Hit = Ie_Filt_Hit + 1; }
                             }
                             c = c + 1;
                         }
@@ -606,7 +611,9 @@ fn ie_shifted_tex(w, h, dx, dy, convex): i64 {
 }
 # the decoder's own prediction (av1_mc_pred_block, the regular filter) of every visible sample of ref at the 1/8-sample
 # vector (mvr, mvc), as a new picture of ref's format
-fn ie_mc_picture(ref, mvr, mvc): i64 {
+fn ie_mc_picture(ref, mvr, mvc): i64 { return ie_mc_picture_f(ref, mvr, mvc, AV1_EIGHTTAP); }
+# the same through interpolation filter filt in both directions
+fn ie_mc_picture_f(ref, mvr, mvc, filt): i64 {
     var e = 0;
     var f = dr_frame_new(dr_frame_width(ref), dr_frame_height(ref), dr_frame_num_planes(ref), dr_frame_subx(ref),
       dr_frame_suby(ref), dr_frame_bit_depth(ref), 8, &e);
@@ -621,7 +628,7 @@ fn ie_mc_picture(ref, mvr, mvc): i64 {
             while (x < pw) {
                 var bw = av1_min(16, pw - x);
                 var bh = av1_min(16, ph - y);
-                if (av1_mc_pred_block(f, ref, p, x, y, bw, bh, mvr, mvc, 0, 0) != DR_OK) { return 0; }
+                if (av1_mc_pred_block(f, ref, p, x, y, bw, bh, mvr, mvc, filt, filt) != DR_OK) { return 0; }
                 x = x + 16;
             }
             y = y + 16;
@@ -1372,13 +1379,87 @@ fn test_ie_comp_sequences() {
     Ie_Decide = 0;
 }
 
+# ================================================================
+# 0.8.9 bite 4: THE INTERPOLATION FILTER (AV1ENC_DECIDE_FILTER). Known by construction, losslessly: the picture is the
+# decoder's own prediction of the key frame through filter filt at a sub-sample vector (ie_mc_picture_f), which only
+# that filter at that vector predicts exactly — the regular filter's prediction there differs, so its residual is
+# coded, and filt's codes skip.
+# ================================================================
+# a, then a's prediction through filt at (mvr, mvc), losslessly with decide in 16x16 blocks, the second picture read:
+# 0, or the failing step
+fn ie_filter_case(a, mvr, mvc, filt, decide): i64 {
+    var c = ie_mc_picture_f(a, mvr, mvc, filt);
+    if (c == 0) { return 1; }
+    store64(Ie_Srcs, a);
+    store64(Ie_Srcs + 8, c);
+    Ie_Decide = decide;
+    var r = ie_run(Ie_Srcs, 2, 0, AV1ENC_BLOCK_16X16);
+    Ie_Decide = 0;
+    if (r != 0) { return 2; }
+    if (ie_sad(load64(Ie_Recs + 8), c) != 0) { return 3; }
+    Ie_Want_R = mvr;
+    Ie_Want_C = mvc;
+    Ie_Want_Filt = filt;
+    if (ie_read(2, 1) != 0) { return 4; }
+    return 0;
+}
+fn test_ie_filter_known() {
+    var a = ie_shifted(64, 48, 0, 0);
+    var mf = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_FILTER;
+    # SMOOTH and SHARP at the half-sample (12, -4)
+    var f = AV1_EIGHTTAP + 1;
+    while (f < AV1_INTERP_FILTERS) {
+        assert_eq(ie_filter_case(a, 12, 0 - 4, f, mf), 0, "a picture through filter f at (12, -4): decodes, lossless");
+        assert_eq(Ie_Mv_Hit, Ie_Cells, "every cell's vector the answer");
+        assert_eq(Ie_Filt_Hit, Ie_Cells, "every cell's filter the picture's");
+        assert_eq(Ie_Skip, Ie_Cells, "every block skip: that filter at that vector is exact");
+        # without the bit the frame's filter is the regular one, which cannot reproduce it
+        assert_eq(ie_filter_case(a, 12, 0 - 4, f, AV1ENC_DECIDE_MOTION), 0, "without AV1ENC_DECIDE_FILTER: decodes");
+        assert(Ie_Skip < Ie_Cells, "the regular filter's prediction is not the picture");
+        f = f + 1;
+    }
+    # SHARP at the quarter-sample (6, -10) too. Not SMOOTH: the motion search weighs vectors through the regular filter,
+    # and the smooth filter's quarter-sample picture is matched better by the regular filter at other vectors, so the
+    # search does not land on (6, -10) and no filter predicts the picture there
+    assert_eq(ie_filter_case(a, 6, 0 - 10, AV1_EIGHTTAP + 2, mf), 0, "SHARP at the quarter-sample (6, -10): decodes");
+    assert_eq(Ie_Mv_Hit, Ie_Cells, "every cell's vector the answer");
+    assert_eq(Ie_Filt_Hit, Ie_Cells, "every cell SHARP");
+    assert_eq(Ie_Skip, Ie_Cells, "every block skip");
+    # the regular filter's own picture: with the bit, every block keeps EIGHTTAP
+    assert_eq(ie_filter_case(a, 12, 0 - 4, AV1_EIGHTTAP, mf), 0, "a picture through the regular filter: decodes");
+    assert_eq(Ie_Filt_Hit, Ie_Cells, "every cell EIGHTTAP");
+    assert_eq(Ie_Skip, Ie_Cells, "and skip");
+    # the regular filter's picture at the quarter-sample (6, -10) too: the search weighs vectors through that filter
+    assert_eq(ie_filter_case(a, 6, 0 - 10, AV1_EIGHTTAP, mf), 0, "the regular filter at (6, -10): decodes");
+    assert_eq(Ie_Mv_Hit, Ie_Cells, "every cell's vector the answer");
+    assert_eq(Ie_Filt_Hit, Ie_Cells, "every cell EIGHTTAP");
+    assert_eq(Ie_Skip, Ie_Cells, "and skip");
+    # and a whole-sample move: every filter predicts it alike, and the regular filter's symbol costs least
+    assert_eq(ie_filter_case(a, 16, 0 - 8, AV1_EIGHTTAP, mf), 0, "a whole-sample move: decodes");
+    assert_eq(Ie_Filt_Hit, Ie_Cells, "every cell EIGHTTAP");
+    Ie_Want_Filt = 0;
+}
+# sequences with the filter chosen decode to their reconstructions, lossless to their pictures, in every format
+fn test_ie_filter_sequences() {
+    Ie_Decide = AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND;
+    assert_eq(ie_case(64, 64, 3, 1, 1, 8, 0, 4, 60, 6), 0, "filter: 4:2:0 64x64 moving gradient, q60");
+    assert_eq(ie_case(37, 23, 3, 1, 1, 8, 2, 4, 0, 3), 0, "filter: 4:2:0 37x23, a moving square, lossless");
+    assert_eq(ie_case(48, 40, 3, 1, 0, 10, 1, 3, 120, 6), 0, "filter: 4:2:2 10-bit noise, q120");
+    assert_eq(ie_case(40, 24, 3, 0, 0, 12, 2, 3, 40, 3), 0, "filter: 4:4:4 12-bit 40x24, q40");
+    assert_eq(ie_case(33, 17, 1, 1, 1, 8, 2, 4, 0, 6), 0, "filter: monochrome 33x17 lossless");
+    Ie_Sb = 1;
+    assert_eq(ie_case(136, 72, 3, 1, 1, 8, 2, 3, 80, 15), 0, "filter: 128x128 blocks, 136x72, q80");
+    Ie_Sb = 0;
+    Ie_Decide = 0;
+}
+
 fn test_ie_refusals() {
     var e = 0;
     assert_eq(av1_encoder_new(40, 0, 0, 0, &e), 0, "BLOCK_4X4 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
     assert_eq(av1_encoder_new(40, 15, 0, 0, &e), 0, "BLOCK_128X128 at 64x64 superblocks refused");
     assert_eq(av1_encoder_new(40, 6, 2, 0, &e), 0, "sb128 2 refused");
-    assert_eq(av1_encoder_new(40, 6, 0, 1024, &e), 0, "an unknown decide bit (1024) refused");
+    assert_eq(av1_encoder_new(40, 6, 0, 2048, &e), 0, "an unknown decide bit (2048) refused");
     assert_eq(av1_encoder_new(256, 6, 0, 0, &e), 0, "base_q_idx 256 refused");
     assert_eq(av1_encoder_new(0 - 1, 6, 0, 0, &e), 0, "base_q_idx -1 refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
@@ -1543,6 +1624,9 @@ fn main() {
     test_ie_comp_known();
     Ie_Sb = 0;
     test_ie_comp_sequences();
+    test_group("the interpolation filter (0.8.9 bite 4): answers known by construction, sequences");
+    test_ie_filter_known();
+    test_ie_filter_sequences();
     test_group("inter frame encoder: refusals and OOM");
     test_ie_refusals();
     test_ie_sticky();
