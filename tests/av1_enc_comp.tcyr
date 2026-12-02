@@ -1,0 +1,458 @@
+# tests/av1_enc_comp.tcyr — THE COMPOUND TYPES (src/av1_enc.cyr, 0.8.9 bite 9: AV1ENC_DECIDE_COMPOUND_TYPE)
+#
+# With AV1ENC_DECIDE_COMPOUND, the cheapest compound candidate is tried again as COMPOUND_DISTANCE, COMPOUND_WEDGE and
+# COMPOUND_DIFFWTD, a masked type's mask picked first through the decoder's blend. The evidence is the decoder's:
+#   * answers known by construction — a picture BUILT by the decoder's own compound prediction (av1_mc_pred_compound)
+#     from its two references, distance-weighted with the weights 7.11.3.15 gives the frame, or block by block with a
+#     wedge of each block's own index and sign, or with a difference-weighted mask, is coded losslessly with that type
+#     in every block and no residual: the decoder reads each block's type from the stream (its CompGroupIdxs /
+#     CompoundIdxs grid) and every block skip, which only the exact type, wedge and sign can give. Without the bit
+#     the same pictures need a residual;
+#   * the mask pick is the decoder's: with Av1_Enc_Cm_Verify set, every pick is held to av1_inter_predict's own
+#     prediction of the candidate with the mask picked, its luma error against the source the pick's;
+#   * sequences in every format and depth decode to the encoder's reconstruction, the self-check holding;
+#   * the record setter's fields and refusals, the decide refusal, and OOM.
+include "src/main.cyr"
+
+var Ct_Seed = 1;
+var Ct_Sb = 0;        # the superblock size the encodes use: 0 = 64x64, 1 = 128x128
+fn ct_rnd(): i64 {
+    Ct_Seed = ((Ct_Seed * 1103515245) + 12345) & 2147483647;
+    return Ct_Seed >> 8;
+}
+# a w x h picture: kind 0 = LCG noise from seed; 1 = a gradient moved dx samples right; 2 = that gradient with a
+# 16 x 16 noise square at (2 dx, dx) (a moving object on a still background, which compound prediction can follow)
+fn ct_pic(w, h, np, subx, suby, bd, kind, dx, seed): i64 {
+    Ct_Seed = seed;
+    var e = 0;
+    var f = dr_frame_new(w, h, np, subx, suby, bd, 8, &e);
+    if (f == 0) { return 0; }
+    var maxv = (1 << bd) - 1;
+    var p = 0;
+    while (p < np) {
+        var sx = 0;
+        var sy = 0;
+        if (p > 0) {
+            sx = subx;
+            sy = suby;
+        }
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var gx = x - (dx >> sx);
+                var v = ((((gx * 3) + (y * 5)) + (p * 40)) % (maxv + 1) + (maxv + 1)) % (maxv + 1);
+                if (kind == 0) { v = ct_rnd() % (maxv + 1); }
+                if (kind == 2) {
+                    var lx = x << sx;
+                    var ly = y << sy;
+                    if ((lx >= (2 * dx)) && (lx < ((2 * dx) + 16)) && (ly >= dx) && (ly < (dx + 16))) {
+                        v = ct_rnd() % (maxv + 1);
+                    }
+                }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# sum of |a - b| over every visible sample
+fn ct_sad(a, b): i64 {
+    var n = 0;
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                var d = dr_frame_get(a, p, x, y) - dr_frame_get(b, p, x, y);
+                if (d < 0) { d = 0 - d; }
+                n = n + d;
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return n;
+}
+
+enum CtConst { CT_MAX = 8; }
+var Ct_Srcs = 0;      # CT_MAX pictures
+var Ct_Tus = 0;       # their temporal units
+var Ct_Lens = 0;
+var Ct_Recs = 0;      # their reconstructions
+var Ct_Err = 0;
+# encode srcs[0..n) with one encoder deciding decide, then decode the temporal units one at a time with a streaming
+# decoder: 0 when every output is its reconstruction (and, lossless, its source), else -1 encode, -2 decode, -3
+# output != reconstruction, -4 setup, -5 a lossless reconstruction that is not its source
+fn ct_run(n, q, bs, decide): i64 {
+    if (n > CT_MAX) { return 0 - 4; }
+    var e = 0;
+    var enc = av1_encoder_new(q, bs, Ct_Sb, decide, &e);
+    if (enc == 0) { Ct_Err = e; return 0 - 1; }
+    var k = 0;
+    while (k < n) {
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(enc, load64(Ct_Srcs + (k * 8)), &len, &rec, &e);
+        if (tu == 0) { Ct_Err = e; return 0 - 1; }
+        store64(Ct_Tus + (k * 8), tu);
+        store64(Ct_Lens + (k * 8), len);
+        store64(Ct_Recs + (k * 8), rec);
+        k = k + 1;
+    }
+    var dec = av1_decoder_new(0);
+    if (dec == 0) { return 0 - 4; }
+    k = 0;
+    while (k < n) {
+        var de = 0;
+        var out = av1_decoder_decode(dec, load64(Ct_Tus + (k * 8)), load64(Ct_Lens + (k * 8)), &de);
+        if ((out == 0) || (de != DR_OK)) { return 0 - 2; }
+        if (ct_sad(out, load64(Ct_Recs + (k * 8))) != 0) { return 0 - 3; }
+        if ((q == 0) && (ct_sad(out, load64(Ct_Srcs + (k * 8))) != 0)) { return 0 - 5; }
+        k = k + 1;
+    }
+    return 0;
+}
+var Ct_Cells = 0;     # frame k's MI cells (ct_read)
+var Ct_Skip = 0;      # its skip cells
+var Ct_Comp = 0;      # its compound cells
+var Ct_Masked = 0;    # of those, the cells of a masked type (comp_group_idx 1)
+var Ct_Dist = 0;      # and of COMPOUND_DISTANCE (compound_idx 0)
+# frame k of the last ct_run as the decoder reads it — the temporal units 0..k decoded by the decoder's own pieces
+# (av1_frame_dec_new / _set_inter / _group, the frame end and av1_dpb_update), frame k's grids counted. 0, or -1.
+fn ct_read(k): i64 {
+    var refs = av1_ref_state_new();
+    var dpb = av1_dpb_new();
+    var seq = 0;
+    var j = 0;
+    while (j <= k) {
+        var tu = load64(Ct_Tus + (j * 8));
+        var it = av1_obu_iter_init(tu, load64(Ct_Lens + (j * 8)));
+        var t = 0;
+        var off = 0;
+        var sz = 0;
+        while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+            var e = 0;
+            if (t == AV1_OBU_SEQUENCE_HEADER) { seq = av1_seq_parse(tu + off, sz, &e); }
+            if (t == AV1_OBU_FRAME) {
+                var fh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, tu + off, sz, &e);
+                if (fh == 0) { return 0 - 1; }
+                var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
+                var fdc = av1_frame_dec_new(seq, fh, &e);
+                if (fdc == 0) { return 0 - 1; }
+                av1_frame_dec_set_inter(fdc, dpb, refs);
+                if (av1_frame_dec_group(fdc, tu + off + hb, sz - hb, &e) < 1) { return 0 - 1; }
+                if (j == k) {
+                    var tile = av1_frame_dec_tile0(fdc);
+                    var grid = load64(tile + AV1TILE_MVGRID);
+                    Ct_Cells = 0;
+                    Ct_Skip = 0;
+                    Ct_Comp = 0;
+                    Ct_Masked = 0;
+                    Ct_Dist = 0;
+                    var r = 0;
+                    while (r < av1_fh_mi_rows(fh)) {
+                        var c = 0;
+                        while (c < av1_fh_mi_cols(fh)) {
+                            Ct_Cells = Ct_Cells + 1;
+                            Ct_Skip = Ct_Skip + av1_grid_get(tile, AV1TILE_SKIPS, r, c);
+                            if (grid != 0) {
+                                var cell = av1_mv_grid_cell(grid, av1_fh_mi_cols(fh), r, c);
+                                if (load64(cell + AV1MIR_REF1) >= AV1_LAST_FRAME) {
+                                    Ct_Comp = Ct_Comp + 1;
+                                    if (load64(cell + AV1MIR_COMPGRP) == 1) { Ct_Masked = Ct_Masked + 1; }
+                                    if (load64(cell + AV1MIR_COMPIDX) == 0) { Ct_Dist = Ct_Dist + 1; }
+                                }
+                            }
+                            c = c + 1;
+                        }
+                        r = r + 1;
+                    }
+                }
+                var fr = av1_frame_dec_finish(fdc, &e);
+                if (fr == 0) { return 0 - 1; }
+                av1_dpb_update(dpb, refs, seq, fh, fr);
+            }
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# The record setter
+# ================================================================
+fn test_ct_setter() {
+    var fh = dr_alloc(AV1FH_SIZE);   # a zeroed header: interpolation_filter EIGHTTAP
+    if (fh != 0) { dr_fill(fh, 0, AV1FH_SIZE); }
+    var fb = av1_blockinfo_new();
+    if ((fh == 0) || (fb == 0)) { assert(0, "setup"); return 0; }
+    var ct = fb + AV1FB_IB + AV1IB_CT;
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_GLOBALMV, 0, 0, 0, 0), DR_OK, "a single-reference record");
+    assert_eq(av1_fb_set_comp_type(fb, AV1ENC_BLOCK_16X16, AV1_COMPOUND_DISTANCE, 0, 0, 0), DR_ERR_BOUNDS,
+      "a single-reference record takes no compound type");
+    assert_eq(av1_fb_set_compound(fb, fh, AV1_LAST_FRAME, AV1_LAST2_FRAME, AV1_GLOBAL_GLOBALMV, 0, 0, 0, 0, 0, 0),
+      DR_OK, "a compound record");
+    assert_eq(av1_fb_set_comp_type(fb, AV1ENC_BLOCK_16X16, AV1_COMPOUND_DISTANCE, 0, 0, 0), DR_OK, "COMPOUND_DISTANCE");
+    assert((load64(ct + AV1CT_TYPE) == AV1_COMPOUND_DISTANCE) && (load64(ct + AV1CT_GROUPIDX) == 0)
+      && (load64(ct + AV1CT_COMPIDX) == 0), "COMPOUND_DISTANCE: comp_group_idx 0, compound_idx 0");
+    assert_eq(av1_fb_set_comp_type(fb, AV1ENC_BLOCK_16X16, AV1_COMPOUND_WEDGE, 13, 1, 0), DR_OK, "COMPOUND_WEDGE");
+    assert((load64(ct + AV1CT_TYPE) == AV1_COMPOUND_WEDGE) && (load64(ct + AV1CT_GROUPIDX) == 1)
+      && (load64(ct + AV1CT_COMPIDX) == 1) && (load64(ct + AV1CT_WEDGEIDX) == 13)
+      && (load64(ct + AV1CT_WEDGESIGN) == 1),
+      "COMPOUND_WEDGE: comp_group_idx 1, compound_idx 1, its index and sign");
+    assert_eq(av1_fb_set_comp_type(fb, AV1_BLOCK_64X64, AV1_COMPOUND_DIFFWTD, 0, 0, 1), DR_OK, "COMPOUND_DIFFWTD");
+    assert((load64(ct + AV1CT_TYPE) == AV1_COMPOUND_DIFFWTD) && (load64(ct + AV1CT_GROUPIDX) == 1)
+      && (load64(ct + AV1CT_COMPIDX) == 1) && (load64(ct + AV1CT_MASKTYPE) == 1) && (load64(ct + AV1CT_WEDGEIDX) == 0),
+      "COMPOUND_DIFFWTD: comp_group_idx 1, its mask_type, no wedge left over");
+    assert_eq(av1_fb_set_comp_type(fb, AV1ENC_BLOCK_16X16, AV1_COMPOUND_AVERAGE, 0, 0, 0), DR_OK, "back to AVERAGE");
+    assert((load64(ct + AV1CT_TYPE) == AV1_COMPOUND_AVERAGE) && (load64(ct + AV1CT_GROUPIDX) == 0)
+      && (load64(ct + AV1CT_COMPIDX) == 1) && (load64(ct + AV1CT_MASKTYPE) == 0), "COMPOUND_AVERAGE: 0, 1");
+    # refusals: a wedge where the block size has no codebook (64x64: comp_group_idx 1 there means DIFFWTD), indices
+    # and bits out of range, COMPOUND_INTRA (inter-intra's), a size outside the table
+    assert_eq(av1_fb_set_comp_type(fb, AV1_BLOCK_64X64, AV1_COMPOUND_WEDGE, 0, 0, 0), DR_ERR_BOUNDS, "no 64x64 wedge");
+    var b16 = AV1ENC_BLOCK_16X16;
+    assert_eq(av1_fb_set_comp_type(fb, b16, AV1_COMPOUND_WEDGE, 16, 0, 0), DR_ERR_BOUNDS, "wedge_index 16");
+    assert_eq(av1_fb_set_comp_type(fb, b16, AV1_COMPOUND_WEDGE, 0, 2, 0), DR_ERR_BOUNDS, "wedge_sign 2");
+    assert_eq(av1_fb_set_comp_type(fb, b16, AV1_COMPOUND_DIFFWTD, 0, 0, 2), DR_ERR_BOUNDS, "mask_type 2");
+    assert_eq(av1_fb_set_comp_type(fb, b16, AV1_COMPOUND_INTRA, 0, 0, 0), DR_ERR_BOUNDS, "COMPOUND_INTRA");
+    assert_eq(av1_fb_set_comp_type(fb, 0 - 1, AV1_COMPOUND_AVERAGE, 0, 0, 0), DR_ERR_BOUNDS, "MiSize -1");
+    assert((load64(ct + AV1CT_TYPE) == AV1_COMPOUND_AVERAGE), "a refusal changes nothing");
+}
+
+# The mask choice (av1_enc_mask_select), by hand from RDCOST ((rate * rdmult + 256) >> 9) + (SSE << 4 << 7) at 8 bits,
+# rdmult 1000: the first of least cost.
+fn ct_sel(n, s0, s1, s2, s3, r0, r1, r2, r3): i64 {
+    var sses[32];    # 32 bytes: four SSEs
+    var rates[32];   # 32 bytes: four rates
+    store64(&sses, s0);
+    store64(&sses + 8, s1);
+    store64(&sses + 16, s2);
+    store64(&sses + 24, s3);
+    store64(&rates, r0);
+    store64(&rates + 8, r1);
+    store64(&rates + 16, r2);
+    store64(&rates + 24, r3);
+    return av1_enc_mask_select(&sses, &rates, n, 1000, 8);
+}
+fn test_ct_select() {
+    # equal errors: the rate decides — 600, 500, 500, 700 cost 1172, 977, 977, 1367 over the errors' equal share; the
+    # two 977s tie and the first, mask 1, is kept (a choice blind to rate would keep mask 0, one keeping the last of a
+    # tie mask 2)
+    assert_eq(ct_sel(4, 100, 100, 100, 100, 600, 500, 500, 700), 1, "equal errors: the cheapest symbols, the first");
+    # the error dominates: SSE 10, 0, 0, 5 at rates 0, 600, 512, 0 cost 20480, 1172, 1000, 10240: mask 2
+    assert_eq(ct_sel(4, 10, 0, 0, 5, 0, 600, 512, 0), 2, "the error first, then the rate");
+    assert_eq(ct_sel(1, 7, 0, 0, 0, 999, 0, 0, 0), 0, "one mask: it");
+}
+
+# ================================================================
+# Answers known by construction
+# ================================================================
+# picture 2 of a lossless sequence of three 64 x 48 pictures (4:2:0, 8-bit): pictures 0 and 1 noise A and B, picture
+# 2 BUILT from them by the decoder's compound prediction at zero motion — its LAST_FRAME (picture 1, B) as preds[ 0 ],
+# LAST2_FRAME (picture 0, A) as preds[ 1 ] — over each 16 x 16 block, every plane: how = 0 distance-weighted (weights
+# below), 1 a wedge of each block's own index and sign, 2 a difference-weighted mask of each block's own type
+fn ct_built(how): i64 {
+    var a = ct_pic(64, 48, 3, 1, 1, 8, 0, 0, 11);
+    var b = ct_pic(64, 48, 3, 1, 1, 8, 0, 0, 29);
+    var p2 = ct_pic(64, 48, 3, 1, 1, 8, 0, 0, 47);
+    if ((a == 0) || (b == 0) || (p2 == 0)) { return 0 - 1; }
+    store64(Ct_Srcs, a);
+    store64(Ct_Srcs + 8, b);
+    store64(Ct_Srcs + 16, p2);
+    var by = 0;
+    while (by < 3) {
+        var bx = 0;
+        while (bx < 4) {
+            var p = 0;
+            while (p < 3) {
+                var sh = 0;
+                if (p > 0) { sh = 1; }
+                var x = (bx * 16) >> sh;
+                var y = (by * 16) >> sh;
+                var n = 16 >> sh;
+                # distance weights (7.11.3.15) for this frame: dist( LAST ) 1, dist( LAST2 ) 2, so d0 = 2, d1 = 1 and
+                # order 0; Quant_Dist_Weight row 0 (2, 3) fails 2 * 2 < 1 * 3, row 1 (2, 5) holds 2 * 2 < 1 * 5:
+                # FwdWeight = Quant_Dist_Lookup[ 1 ][ 0 ] = 11 for preds[ 0 ], BckWeight 16 - 11 = 5
+                var mode = 0;
+                var fwd = 11;
+                var bck = 5;
+                if (how == 1) { mode = 2; }
+                if (how == 2) { mode = 1; }
+                var er = av1_mc_pred_compound(p2, b, a, p, x, y, n, n, 0, 0, 0, 0, AV1_EIGHTTAP, AV1_EIGHTTAP, fwd, bck,
+                  mode, (bx + by) & 1, AV1ENC_BLOCK_16X16, ((bx * 5) + (by * 3)) % 16, (bx + (2 * by)) & 1, 0, 0, 0, 0);
+                if (er != DR_OK) { return 0 - 1; }
+                p = p + 1;
+            }
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+    return 0;
+}
+fn test_ct_known() {
+    var d = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND;
+    var dt = d | AV1ENC_DECIDE_COMPOUND_TYPE;
+    Av1_Enc_Cm_Verify = 1;
+    Av1_Enc_Cm_N = 0;
+    Av1_Enc_Cm_Bad = 0;
+    var how = 0;
+    while (how < 3) {
+        if (ct_built(how) != 0) { assert(0, "pictures"); return 0; }
+        assert_eq(ct_run(3, 0, AV1ENC_BLOCK_16X16, dt), 0, "built picture, lossless, compound types: decodes");
+        assert_eq(ct_read(2), 0, "the decoder reads picture 2");
+        assert_eq(Ct_Skip, Ct_Cells, "built picture: every block exact, no residual");
+        assert_eq(Ct_Comp, Ct_Cells, "built picture: every block compound");
+        if (how == 0) { assert_eq(Ct_Dist, Ct_Cells, "distance-weighted picture: every block COMPOUND_DISTANCE"); }
+        if (how >= 1) { assert_eq(Ct_Masked, Ct_Cells, "masked picture: every block of a masked type"); }
+        # without the bit no block has the type, so the same picture codes a residual
+        assert_eq(ct_run(3, 0, AV1ENC_BLOCK_16X16, d), 0, "built picture without the bit: decodes");
+        assert_eq(ct_read(2), 0, "the decoder reads it");
+        assert(Ct_Skip < Ct_Cells, "without the bit: a residual");
+        assert_eq(Ct_Masked + Ct_Dist, 0, "without the bit: no type but COMPOUND_AVERAGE");
+        how = how + 1;
+    }
+    assert(Av1_Enc_Cm_N > 20, "the masks picked were checked against the decoder");
+    assert_eq(Av1_Enc_Cm_Bad, 0, "each pick's luma error is the decoder's prediction's");
+    Av1_Enc_Cm_Verify = 0;
+}
+
+# ================================================================
+# Sequences, refusals, OOM
+# ================================================================
+# n pictures of a moving object over a moving gradient (ct_pic kind 2, k samples right each) into Ct_Srcs
+fn ct_seq(w, h, np, subx, suby, bd, n): i64 {
+    var k = 0;
+    while (k < n) {
+        var pk = ct_pic(w, h, np, subx, suby, bd, 2, 3 * k, 101 + (k * 31));
+        if (pk == 0) { return 0 - 1; }
+        store64(Ct_Srcs + (k * 8), pk);
+        k = k + 1;
+    }
+    return 0;
+}
+fn ct_case(w, h, np, subx, suby, bd, n, q, bs, decide): i64 {
+    if (ct_seq(w, h, np, subx, suby, bd, n) != 0) { return 0 - 4; }
+    return ct_run(n, q, bs, decide);
+}
+var Ct_Typed = 0;     # the masked and distance-weighted cells of the last ct_typed run's frames
+fn ct_typed(n): i64 {
+    Ct_Typed = 0;
+    var k = 1;
+    while (k < n) {
+        if (ct_read(k) != 0) { return 0 - 1; }
+        Ct_Typed = (Ct_Typed + Ct_Masked) + Ct_Dist;
+        k = k + 1;
+    }
+    return 0;
+}
+fn test_ct_sequences() {
+    var dt = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_COMPOUND_TYPE;
+    Av1_Enc_Cm_Verify = 1;
+    Av1_Enc_Cm_N = 0;
+    Av1_Enc_Cm_Bad = 0;
+    assert_eq(ct_case(64, 64, 3, 1, 1, 8, 4, 100, 6, dt), 0, "compound types: 4:2:0 64x64, q100");
+    assert_eq(ct_typed(4), 0, "read");
+    assert(Ct_Typed > 0, "4:2:0: a block of a compound type");
+    assert_eq(ct_case(37, 23, 3, 1, 1, 8, 4, 140, 3, dt), 0, "compound types: 4:2:0 37x23, q140");
+    assert_eq(ct_case(48, 40, 3, 1, 0, 10, 4, 120, 3, dt), 0, "compound types: 4:2:2 10-bit, q120");
+    assert_eq(ct_typed(4), 0, "read");
+    assert(Ct_Typed > 0, "4:2:2 10-bit: a block of a compound type");
+    assert_eq(ct_case(40, 72, 3, 0, 0, 12, 4, 120, 3, dt), 0, "compound types: 4:4:4 12-bit, q120");
+    assert_eq(ct_typed(4), 0, "read");
+    assert(Ct_Typed > 0, "4:4:4 12-bit: a block of a compound type");
+    assert_eq(ct_case(64, 48, 1, 1, 1, 8, 4, 120, 3, dt), 0, "compound types: monochrome, q120");
+    assert_eq(ct_case(64, 48, 3, 1, 1, 8, 4, 0, 6, dt), 0, "compound types: lossless, every picture back");
+    Ct_Sb = 1;
+    assert_eq(ct_case(136, 72, 3, 1, 1, 8, 3, 120, 6, dt), 0, "compound types: 128x128 superblocks");
+    Ct_Sb = 0;
+    # with every decision (the partition search's self-check on)
+    av1_enc_set_verify(1);
+    assert_eq(ct_case(96, 64, 3, 1, 1, 8, 3, 140, 3, 65535), 0, "every decision (65535), q140");
+    assert_eq(Av1_Enc_Verify_Bad, 0, "the partition search's self-check holds with the compound types");
+    av1_enc_set_verify(0);
+    assert(Av1_Enc_Cm_N > 0, "masks picked");
+    assert_eq(Av1_Enc_Cm_Bad, 0, "each pick's luma error is the decoder's prediction's");
+    Av1_Enc_Cm_Verify = 0;
+}
+# the bit without AV1ENC_DECIDE_COMPOUND decides nothing: every temporal unit the stream without it, byte for byte (the
+# sequence enables masked and distance-weighted compound only with both)
+fn test_ct_alone() {
+    if (ct_seq(64, 48, 3, 1, 1, 8, 3) != 0) { assert(0, "pictures"); return 0; }
+    var d = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
+    assert_eq(ct_run(3, 100, 6, d), 0, "without either bit: decodes");
+    var tus = dr_alloc(3 * 8);
+    var lens = dr_alloc(3 * 8);
+    var k = 0;
+    while (k < 3) {
+        store64(tus + (k * 8), load64(Ct_Tus + (k * 8)));
+        store64(lens + (k * 8), load64(Ct_Lens + (k * 8)));
+        k = k + 1;
+    }
+    assert_eq(ct_run(3, 100, 6, d | AV1ENC_DECIDE_COMPOUND_TYPE), 0, "the compound-type bit alone: decodes");
+    var same = 1;
+    k = 0;
+    while (k < 3) {
+        var n = load64(lens + (k * 8));
+        if (load64(Ct_Lens + (k * 8)) != n) { same = 0; }
+        var i = 0;
+        while ((same != 0) && (i < n)) {
+            if (load8(load64(tus + (k * 8)) + i) != load8(load64(Ct_Tus + (k * 8)) + i)) { same = 0; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    assert(same, "the compound-type bit alone: every temporal unit the stream without it");
+}
+fn test_ct_refusals() {
+    var e = 0;
+    assert_eq(av1_encoder_new(40, 6, 0, 65536, &e), 0, "decide 65536 (no such decision) refused");
+    assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
+    assert(av1_encoder_new(40, 6, 0, 65535, &e) != 0, "decide 65535, every decision, taken");
+}
+var Ct_Oom_D = 0;
+fn ct_oom_op(q): i64 {
+    var n = 0;
+    var e = 0;
+    var ivf = av1_encode_ivf(Ct_Srcs, 3, q, 3, 0, Ct_Oom_D, &n, 0, &e);
+    if (ivf == 0) { return e; }
+    return DR_OK;
+}
+# the sweep re-runs the whole encode once per allocation, so its input is the smallest that reaches the compound types:
+# three 16 x 16 pictures (the third the first with two references), no motion search
+fn test_ct_oom() {
+    if (ct_seq(16, 16, 3, 1, 1, 8, 3) != 0) { assert(0, "pictures"); return 0; }
+    Ct_Oom_D = AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_COMPOUND_TYPE;
+    var n = 0 - 1;
+    assert_eq(dr_alloc_sweep(&ct_oom_op, 120, &n), 0, "OOM sweep: three pictures with the compound types");
+    assert(n > 40, "the sweep failed more than forty allocations");
+}
+
+fn main() {
+    alloc_init();
+    if (av1_tables_init() != DR_OK) { return 1; }
+    Ct_Srcs = dr_alloc(CT_MAX * 8);
+    Ct_Tus = dr_alloc(CT_MAX * 8);
+    Ct_Lens = dr_alloc(CT_MAX * 8);
+    Ct_Recs = dr_alloc(CT_MAX * 8);
+    test_group("compound types (0.8.9 bite 9): the record setter, the mask choice");
+    test_ct_setter();
+    test_ct_select();
+    test_group("compound types: answers known by construction, the mask pick held to the decoder");
+    test_ct_known();
+    test_group("compound types: sequences in every format");
+    test_ct_sequences();
+    test_group("compound types: refusals and OOM");
+    test_ct_alone();
+    test_ct_refusals();
+    test_ct_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

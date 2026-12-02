@@ -4,6 +4,97 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 9: the compound types — distance-weighted, wedge and difference-weighted compound, by RD
+
+**drishti's compound blocks can weight and mask their two predictions.** A new `decide` bit,
+`AV1ENC_DECIDE_COMPOUND_TYPE` (32768), with `AV1ENC_DECIDE_COMPOUND` (512), enables masked and distance-weighted
+compound in the sequence (`enable_masked_compound`, `enable_jnt_comp`) and tries every compound candidate again as
+COMPOUND_DISTANCE, COMPOUND_WEDGE and COMPOUND_DIFFWTD (5.11.29, 7.11.3.11–15). Without the bit every stream is bite 8's
+byte for byte (fifteen streams compared with bite 8's encoder); the bit without 512 decides nothing, the stream the
+same byte for byte. `decide` 65535 decides everything; 65536 is refused. Inter-intra and the motion modes (OBMC, local
+warp) are the bites after this one.
+
+**The search** follows libaom's `av1_compound_type_rd` (`av1/encoder/compound_type.c`):
+- **every compound candidate**, after its own trial, is tried again with each type in libaom's order — distance-weighted
+  (where the sequence enables it), wedge (where the block size has a wedge codebook), difference-weighted — each a full
+  trial (its residual pass, its mode info and coefficients costed, its reconstruction's error), kept only where
+  cheaper than the decision so far;
+- **a masked type's mask is picked first**: every `wedge_index` with each `wedge_sign` (32 masks), or both `mask_type`s.
+  The two references' intermediate predictions are made once (`av1_mc_pred_core`, as `av1_mc_pred_compound` makes
+  them), each mask is the decoder's own (`av1_wedge_mask_build`, `av1_diffwtd_mask_build`), each blend 7.11.3.14's;
+  the least RDCOST of the blend's luma error against the source and the mask's symbols wins — as libaom's
+  `pick_wedge` / `pick_interinter_seg` weigh a model of the same luma error;
+- **the record**: a new setter, `av1_fb_set_comp_type` (src/av1_intermode.cyr), leaves what `read_compound_type`
+  leaves for each type (`comp_group_idx`, `compound_idx`, the wedge or the mask type) and refuses a wedge where the block
+  size has no codebook.
+
+Two departures from libaom: it picks each mode's type by a model of its rate and distortion and runs one full RD;
+drishti tries every type in full. And libaom refines a wedge's NEWMV halves (`interinter_compound_motion_search`);
+drishti keeps the candidate's vectors.
+
+**Why every candidate.** The first version tried the types on the cheapest average-compound candidate alone, as bite 4
+retries the filter on the decided one. The suite's known answers found it short: on noise, a sub-sample vector pair is
+the cheapest average, and the exact type sits at zero motion. Trying every candidate, as libaom does, about tripled the
+gain (−1.08% to −3.14% on testsrc2, −0.21% to −1.30% on the natural pictures) for about 2.6 times the encode time at
+`decide` 608.
+
+**What it buys.** BD-rate over qindex 40 to 200 in 16x16 blocks (176x144, six pictures):
+
+| Clip | Added to average compound (`decide` 33376 vs 608) | Added to everything else (65120 vs 32352) |
+|---|---|---|
+| testsrc2, scrolled | −3.14% (−4.19% over the inter frames) | −2.08% (−2.92%) |
+| mandelbrot, scrolled | −3.40% (−5.02%) | −3.03% (−4.64%) |
+| scene cut | −1.65% (−2.39%) | −1.65% (−2.41%) |
+| natural pictures (trees) | −1.30% (−1.70%) | −0.75% (−1.01%) |
+
+**It costs time:** about 2.7 times the encode time at `decide` 608 (4.9 s to 13.1 s for six natural pictures at
+176x144), and 40% more with everything else on (17.7 s to 24.7 s) — three more trials for every compound candidate.
+
+**The gate.** `programs/enc-check.cyr`'s INTER line gains `masked=` and `distwtd=`: the compound cells the decoder
+reads with `comp_group_idx` 1 (wedge or difference-weighted) and with `compound_idx` 0 (distance-weighted), from its
+CompGroupIdxs / CompoundIdxs grid. `make conformance`:
+- **12 compound-type cases** (`d33376`, `d34784`, `d65535`): every format and depth, both superblock sizes, a scene cut,
+  odd sizes and a lossless one, each held to aomdec and dav1d frame for frame. A lossy case must read a cell of a new
+  type; new tokens `_ctm` and `_ctd` demand a masked and a distance-weighted cell (ten cases read both);
+- the md5 anchors apply only without 32768 as well;
+- **four BD-rate cases**: the types added to average compound on testsrc2, mandelbrot and the natural pictures, at
+  −1.5%, −1.5% and −0.6% (measured −3.14%, −3.40%, −1.30%), and added to everything else on mandelbrot, at −1.5%
+  (−3.03%).
+
+**Tests** (`tests/av1_enc_comp.tcyr`, a new suite, 75 assertions in about 47 seconds — the inter suite runs near
+`make test`'s per-suite limit):
+- **answers known by construction**: a picture BUILT by the decoder's own compound prediction from its two references —
+  distance-weighted over the whole frame (the weights 7.11.3.15 gives it, 11 and 5, worked out by hand from the
+  spec's tables), or block by block with a wedge of each block's own index and sign, or a difference-weighted mask of
+  each block's own type — is coded losslessly with that type in every block and no residual. The decoder reads every
+  block's type (its grids) and every block skip, which only the exact type, wedge and sign can give. Without the bit
+  the same pictures need a residual;
+- **the mask pick is the decoder's**: with a self-check on (`Av1_Enc_Cm_Verify`), every pick is held to
+  `av1_inter_predict`'s own prediction of the candidate with the mask picked: its luma error against the source is
+  the pick's;
+- **sequences** in every format and depth, odd sizes, 128x128 superblocks, lossless (every picture back), and with
+  every decision under the partition search's self-check, each decoding to its reconstruction, with blocks of the new
+  types read in 4:2:0, 10-bit 4:2:2 and 12-bit 4:4:4;
+- **the record setter**: each type's `comp_group_idx` and `compound_idx`, its wedge or mask, and its refusals;
+- **the mask choice** (`av1_enc_mask_select`) by hand: the rate decides between equal errors, the first of a tie is
+  kept, the error first; and in the self-check, the rate each pick weighed is its wedge_index's costed again;
+- the bit alone decides nothing (byte for byte); the decide refusal; **the OOM sweep** (on the smallest input that
+  reaches the types: it re-runs the whole encode once per allocation).
+
+**Mutation testing**, with the canary: **35 mutants, 33 killed, 2 equivalent.** The first run left two alive that
+should not have been: the mask pick's rate dropped, and a later mask winning a tie. Both changed the streams (by 13 to
+73 bytes on the clips), yet nothing could see them — a picked wedge leaves no trace in the decoder's grids, and only
+near-ties move. The choice became a function of each mask's error and rate (`av1_enc_mask_select`), held to answers
+worked out by hand, and the self-check now costs the picked mask's rate again, which also catches the rates zeroed
+where they are stored (a mutant the second run added). The equivalents: a tie between two candidates' or two types'
+full trials, taken either way — exact RD ties do not arise (both clips byte-identical).
+
+**Gates after bite 9:** `make test` 52 suites, **36,507** assertions (+75: the new suite); `make fuzz` **7,429**;
+bench, `vet`, `lint`, `fmt-check`, `version-check` and `distlib --check` green, all programs build, `dist/drishti.cyr`
+regenerated; `make conformance` **7019 matched / 0 known-gap / 0 regressed / 0 skipped** (+313: the 12 compound-type
+clips, every frame judged against aomdec and dav1d, and the four BD-rate cases, each of whose decoded frames is judged
+too), in 67 minutes.
+
 ### Added — 0.8.9 bite 8: loop restoration's Wiener filter and RESTORE_SWITCHABLE, searched by RD
 
 **drishti's restoration units can take the Wiener filter.** A new `decide` bit, `AV1ENC_DECIDE_WIENER` (16384), searches

@@ -784,6 +784,11 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 # self-guided filter (8192), when a plane of more than one unit may also be RESTORE_SWITCHABLE. The same rules hold for
 # it (a lossy case restores a frame, a lossless one none). An _lrwiener case must read a unit coded with the Wiener
 # filter (enc-check's lrw); an _lrswitch case a RESTORE_SWITCHABLE plane, and units of both filters (lrsw, lrw, lrs).
+#
+# With the compound-type bit (32768, 0.8.9 bite 9, with 512) every compound candidate is tried again as
+# distance-weighted, wedge and difference-weighted compound. A lossy case must read a cell of one of those types (the
+# decoder's CompGroupIdxs / CompoundIdxs: enc-check's masked and distwtd); a _ctm case a masked cell (comp_group_idx
+# 1), a _ctd case a distance-weighted one (compound_idx 0).
 PAN_VF="scroll=horizontal=0.013:vertical=0.006"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
 intmono_99x61_q100_b3_f4 int420_99x61_q30_b3_f4 int420b12_64x64_q40_b12_f3 int420_17x9_q50_b3_f5 \
@@ -830,7 +835,13 @@ int444_160x120_q140_b6_f3_pan_lrwiener_d30816 int422b10_72x40_q140_b3_f4_pan_lrw
 intmono_99x61_q160_b3_f4_pan_lrwiener_d16480 int420b12_64x64_q100_b6_f3_pan_s128_d30816 \
 int420_352x288_q120_b15_f3_pan_s128_lrunits_lrswitch_d30816 int420_176x144_q160_b6_f5_cut_lrwiener_d32480 \
 int420ll_176x144_q0_b6_f3_pan_d30816 int420_99x61_q160_b3_f4_pan_lrwiener_d16384 \
-int420_352x288_q160_b6_f3_pan_lrunits_d24576 int420_352x288_q120_b6_f3_cut_lrunits_lrwiener_d16384"
+int420_352x288_q160_b6_f3_pan_lrunits_d24576 int420_352x288_q120_b6_f3_cut_lrunits_lrwiener_d16384 \
+int420_176x144_q60_b6_f6_pan_ctm_ctd_d33376 int420_176x144_q60_b3_f5_pan_d34784 \
+int444_160x120_q90_b6_f4_pan_ctm_ctd_d33376 int422b10_72x40_q80_b3_f5_pan_ctm_ctd_d33376 \
+intmono_99x61_q100_b3_f5_pan_ctm_ctd_d33376 int420_352x288_q60_b15_f4_pan_s128_ctm_ctd_d33376 \
+int420b12_64x64_q40_b6_f4_pan_s128_ctm_d33376 int420ll_176x144_q0_b6_f5_pan_ctm_d33376 \
+int420_176x144_q60_b6_f6_cut_ctm_ctd_d33376 int420_176x144_q120_b3_f3_pan_d65535 \
+int422_200x136_q120_b6_f4_pan_s128_ctm_ctd_d33376 int420_99x61_q100_b3_f5_pan_ctm_ctd_d33376"
 # the vector probe's output on stdin: 1 when every inter frame k (the k-th after the key frame) points LAST_FRAME at slot
 # ( k - 1 ) mod 3, LAST2 at ( k - 2 ) mod 3, LAST3 at k mod 3 and the other four at slot 3 (GOLDEN), and refreshes slot
 # k mod 3 and, when 16 divides k, slot 3 — the encoder's reference structure (0.8.8 bite 4) — else 0
@@ -844,11 +855,11 @@ ref_ring() {
             if (a[2] + 0 != want) bad++ } }
         END { print ((bad == 0 && k > 1) ? 1 : 0) }'
 }
-intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwiener|_lrswitch][_dD]
+intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwiener|_lrswitch][_ctm][_ctd][_dD]
     local n="$1" kind geo qs bs fs t1 t2 t3 t4 t5
     IFS=_ read -r kind geo qs bs fs t1 t2 t3 t4 t5 <<< "$n"
     local w="${geo%x*}" h="${geo#*x}" q="${qs#q}" b="${bs#b}" fr="${fs#f}" sb=64 pf bd fmt out sbw=0 dec=0 tk
-    local src=testsrc2 vf="" pan=0 flip=0 lrunits=0 lrwiener=0 lrswitch=0
+    local src=testsrc2 vf="" pan=0 flip=0 lrunits=0 lrwiener=0 lrswitch=0 ctm=0 ctd=0
     if [ $((w % 2)) -ne 0 ] || [ $((h % 2)) -ne 0 ]; then src=mandelbrot; fi
     for tk in "${t1:-}" "${t2:-}" "${t3:-}" "${t4:-}" "${t5:-}"; do
         case "$tk" in
@@ -860,6 +871,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             lrunits) lrunits=1 ;;
             lrwiener) lrwiener=1 ;;
             lrswitch) lrswitch=1 ;;
+            ctm) ctm=1 ;;
+            ctd) ctd=1 ;;
             d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9]) dec="${tk#d}" ;;
             "") ;;
             *) echo "  $n: SETUP FAILED (unknown case token $tk)"; fail=$((fail+1)); return ;;
@@ -919,6 +932,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     fi
     cp build/enc-out.ivf "$WORK/$n.ivf"
     local nint cells ninter ngm nskip nnew nmov nsub nl nl2 nl3 ngd nbsz ncomp nfilt nlf ncdef nlr nlrw nlrs nlrsw
+    local nmask ndist
     nint=$(echo "$out" | sed -n 's/^INTER frames=\([0-9]*\) .*/\1/p')
     nl=$(echo "$out" | sed -n 's/^INTER .* last=\([0-9]*\) .*/\1/p')
     nl2=$(echo "$out" | sed -n 's/^INTER .* last2=\([0-9]*\) .*/\1/p')
@@ -933,6 +947,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     nskip=$(echo "$out" | sed -n 's/^INTER .* skip=\([0-9]*\).*/\1/p')
     nbsz=$(echo "$out" | sed -n 's/^INTER .* bsizes=\([0-9]*\).*/\1/p')
     ncomp=$(echo "$out" | sed -n 's/^INTER .* comp=\([0-9]*\).*/\1/p')
+    nmask=$(echo "$out" | sed -n 's/^INTER .* masked=\([0-9]*\).*/\1/p')
+    ndist=$(echo "$out" | sed -n 's/^INTER .* distwtd=\([0-9]*\).*/\1/p')
     nfilt=$(echo "$out" | sed -n 's/^INTER .* filt=\([0-9]*\).*/\1/p')
     nlf=$(echo "$out" | sed -n 's/^INTER .* lf=\([0-9]*\).*/\1/p')
     ncdef=$(echo "$out" | sed -n 's/^INTER .* cdef=\([0-9]*\).*/\1/p')
@@ -991,6 +1007,17 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         echo "  $n: REGRESSED (lossless: ${nlr:-?} frame(s) restore a plane, which 5.9.20 does not code)"
         fail=$((fail+1)); return
     fi
+    if [ $((dec & 32768)) -ne 0 ] && [ $((dec & 512)) -ne 0 ] && [ "$q" != "0" ] \
+      && [ $(( ${nmask:-0} + ${ndist:-0} )) -le 0 ]; then
+        echo "  $n: SETUP FAILED (the compound-type search left every compound cell COMPOUND_AVERAGE: it would" \
+          "prove nothing)"
+        fail=$((fail+1)); return
+    fi
+    if { [ "$ctm" = "1" ] && [ "${nmask:-0}" -le 0 ]; } || { [ "$ctd" = "1" ] && [ "${ndist:-0}" -le 0 ]; }; then
+        echo "  $n: SETUP FAILED (${nmask:-?} masked and ${ndist:-?} distance-weighted compound cells: it would" \
+          "prove nothing)"
+        fail=$((fail+1)); return
+    fi
     if [ "$lrwiener" = "1" ] && [ "${nlrw:-0}" -le 0 ]; then
         echo "  $n: SETUP FAILED (no unit codes the Wiener filter: it would prove nothing)"
         fail=$((fail+1)); return
@@ -1000,7 +1027,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
           "self-guided unit(s): it would prove nothing)"
         fail=$((fail+1)); return
     fi
-    if [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384))) -eq 0 ]; then
+    if [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -1057,7 +1084,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     fi
     echo "  $n ($(echo "$out" | grep -o 'bytes=[0-9]*'); ${sb}x${sb} superblocks; $((fr - 1)) inter frames, $cells" \
       "cells: $ngm GLOBALMV, $nnew NEWMV, $nmov moving, $nsub sub-sample, $nskip skip; LAST/LAST2/LAST3/GOLDEN" \
-      "$nl/$nl2/$nl3/$ngd, $((cells - ninter)) intra, ${nbsz:-?} block sizes, ${ncomp:-?} compound, ${nfilt:-?}" \
+      "$nl/$nl2/$nl3/$ngd, $((cells - ninter)) intra, ${nbsz:-?} block sizes, ${ncomp:-?} compound" \
+      "(${nmask:-?} masked, ${ndist:-?} distance-weighted), ${nfilt:-?}" \
       "smooth or sharp, ${nlf:-?} frame(s) deblocked, ${ncdef:-?} with CDEF, ${nlr:-?} restored (in at most" \
       "${lrmax:-0} luma units; ${nlrw:-?} Wiener / ${nlrs:-?} self-guided units, ${nlrsw:-?} switchable plane(s));" \
       "decide $dec;" \
@@ -1112,7 +1140,10 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
 # av1-1-b8-02-allintra, trees against the sky, as aomdec decodes it, scaled; six pictures), measured -0.51; and on a
 # natural key frame alone (420n: its first picture at 352x288, everything else decided: 30735 against 14351),
 # measured -1.03. With everything else on, the six natural pictures measured +0.20: each frame's choice pays (the key
-# frame's -1.03), the restored references then predict the next frames no better.
+# frame's -1.03), the restored references then predict the next frames no better. The last four (0.8.9 bite 9) hold
+# the COMPOUND TYPES (32768: distance-weighted, wedge and difference-weighted compound) added to average compound
+# (33376 against 608) on the testsrc2 clip, the mandelbrot clip and the natural pictures, measured -3.14, -3.40 and
+# -1.30; and added to everything else on the mandelbrot clip (65120 against 32352), measured -3.03.
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
 rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9 \
@@ -1123,7 +1154,9 @@ rd420p_176x144:-2.5:1632:6:3680:6 rd420mp_176x144:-2.5:1632:6:3680:6 rd420_352x2
 rd420p_176x144:-15:3680:6:7776:6 rd420mp_176x144:-8:3680:6:7776:6 rd420_352x288:-0.8:2063:3:6159:3 \
 rd420p_176x144:-3:7776:6:15968:6 rd420c_176x144:-1.5:7776:6:15968:6 rd420mp_176x144:-4:0:6:8192:6 \
 rd420_352x288:-0.1:6159:3:14351:3 rd420mp_176x144:-1.5:0:6:16384:6 rd420mp_176x144:-0.15:15968:6:32352:6 \
-rd420np_176x144:-0.25:8192:6:24576:6 rd420n_352x288:-0.5:14351:3:30735:3"
+rd420np_176x144:-0.25:8192:6:24576:6 rd420n_352x288:-0.5:14351:3:30735:3 \
+rd420p_176x144:-1.5:608:6:33376:6 rd420mp_176x144:-1.5:608:6:33376:6 rd420np_176x144:-0.6:608:6:33376:6 \
+rd420mp_176x144:-1.5:32352:6:65120:6"
 RD_QS="40 80 120 160 200"
 rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
     local spec="$1" kind geo pf bd fmt src w h q out pts="" dd bb pass_n fr=1 vf=""
