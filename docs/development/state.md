@@ -6,12 +6,22 @@
 
 ## Version
 
-**0.8.9 in progress** (bites 1–7 landed 2026-12-01, bites 8–11 2026-12-02; bites 1–10 committed, bite 11 uncommitted
-until the user commits; no version bump; every item the roadmap lists for 0.8.9 now done). **An inter frame's block
-may be intra, inter-intra (smooth or wedge), compound — averaged, distance-weighted, wedge- or difference-masked — or
-single-reference in the OBMC or local warp motion mode, and chooses its interpolation filter, its partition tree is
-searched, and every frame is deblocked, CDEF-filtered and restored at searched strengths, each restoration unit with
-the Wiener or the self-guided filter.**
+**0.8.9 in progress** (bites 1–7 landed 2026-12-01, bites 8–11 2026-12-02; bites 1–11 committed; no version
+bump; every item the roadmap lists for 0.8.9 now done, and its acceptance measured and gated, uncommitted until
+the user commits). **An inter frame's block may be intra, inter-intra (smooth or wedge),
+compound — averaged, distance-weighted, wedge- or difference-masked — or single-reference in the OBMC or local warp
+motion mode, and chooses its interpolation filter, its partition tree is searched, and every frame is deblocked,
+CDEF-filtered and restored at searched strengths, each restoration unit with the Wiener or the self-guided filter.**
+- **The acceptance, measured** (after bite 11): drishti deciding everything (`decide` 262143) against libaom 3.15.3's
+  aomenc, BD-rate over qindex 40 to 200, both scored by aomdec's output. Against `aomenc --cpu-used=8` — aomenc's
+  good-quality usage, where speeds 6 to 9 code identically, so speed 6 — −3.19% (mandelbrot) to +31.23% (scene cut);
+  natural pictures +14.79% (176x144), +18.33% (CIF), +4.93% (thirty pictures). Against real-time speed 8
+  (`--rt --cpu-used=8`) −24.20% to −60.45% on every clip. Key frames alone are at parity with aomenc's (within 2% on
+  natural and mandelbrot pictures); the gap on synthetic clips is mostly palette and intra block copy, which drishti
+  never codes (testsrc2 +27.17% → +6.32% without them); drishti's frame structure is not the gap (aomenc in it is
+  ahead by much the same). What remains is inter coding of natural motion, cause not yet measured. drishti takes
+  hundreds to thousands of times aomenc's encode time. Gated: a `make conformance` section holds the natural pictures
+  and testsrc2 against both (at most +25% / −15% and +40% / −40%).
 - Bite 11, **the motion modes** (`AV1ENC_DECIDE_MOTION_MODE` = 131072, within the inter decision 32 / 64 / 128 turn on;
   `decide` 262143 decides everything): the sequence enables warped motion and every inter frame codes
   is_motion_mode_switchable and allow_warped_motion; every single-reference candidate is tried again with OBMC and
@@ -96,6 +106,8 @@ Gates after bite 11: 53 suites, 36,973 assertions; fuzz 7,429; everything else g
 7645 matched / 0 known-gap / 0 regressed / 0 skipped (92 minutes). 50 modules: bite 7 added `src/av1_enc_lr.cyr`;
 bites 8 to 11 none (bite 8 one reference port, `scripts/refs/wiener_ref.py`; bite 9 one suite,
 `tests/av1_enc_comp.tcyr`, which bite 10's inter-intra tests joined; bite 11 one suite, `tests/av1_enc_mm.tcyr`).
+After the acceptance (no source change): its four `make conformance` cases pass run alone, at the measured values;
+the whole gate with them in it not yet run (they add ten full-decision encodes, about an hour).
 
 **0.8.8** — cut 2026-12-01, not yet tagged (user's git; bites 1–3 committed, bite 4 and the cut not yet). **drishti
 encodes video: a key frame, then inter frames with their motion searched and each block's mode and reference chosen
@@ -1984,8 +1996,12 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–11 done (an
 > intra block inside an inter frame; the inter frames' partition search; compound prediction; the interpolation-filter
 > choice; the deblocking levels; CDEF; loop restoration's self-guided search, then its Wiener filter and
-> RESTORE_SWITCHABLE; the compound types; inter-intra; the OBMC / local warp motion modes) — every listed item. Left
-> before the cut: the batch's acceptance, output compared against `aomenc --cpu-used=8`, not yet measured. 0.8.8's
+> RESTORE_SWITCHABLE; the compound types; inter-intra; the OBMC / local warp motion modes) — every listed item — and
+> the batch's acceptance measured and gated: drishti's output beats `aomenc --rt --cpu-used=8` on every clip (−24%
+> to −60%) and is within −3% to +31% of `aomenc --cpu-used=8` (its good-quality usage; +5% to +18% on natural
+> pictures).
+> Left: the cut. Found, not yet roadmapped: the encoder codes no palette or intra block copy (most of the synthetic
+> clips' gap), and the inter frames of natural motion trail libaom's by an unmeasured cause. 0.8.8's
 > encoder is the base: the inter block's
 > two passes and its RD trials (`av1_enc_inter_decide`, one trial per candidate through the decoder's own prediction
 > and residual), the motion

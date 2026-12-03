@@ -257,6 +257,7 @@ skip_external() { # reason
     skip_case "rewrite-published+generated" "$1"
     for c in $ENC_CASES; do skip_case "$c" "$1"; done
     for c in $RD_CASES; do skip_case "${c%%:*}:$(echo "$c" | cut -d: -f3-)" "$1"; done
+    for c in $ACC_CASES; do skip_case "${c%%:*}:$(echo "$c" | cut -d: -f3-)" "$1"; done
 }
 # The verdict. Exit 0 ONLY when every case ran and matched.
 finish() {
@@ -1214,12 +1215,46 @@ rd420p_176x144:-2:65120:6:130656:6 \
 rd420np_176x144:-4:96:6:131168:6 rd420mp_176x144:-1.5:96:6:131168:6 rd420p_176x144:-0.6:96:6:131168:6 \
 rd420np_176x144:-3:130656:6:261728:6"
 RD_QS="40 80 120 160 200"
+declare -A RD_MEMO=()   # rdcase: a second configuration's points, by clip and configuration, for a later case to reuse
+# ---- 0.8.9's ACCEPTANCE — "output competitive enough to compare against `aomenc --cpu-used=8`" ----
+# rdKIND_WxH:MAX:aomgood|aomrt:-:DB:BB — rdcase with aomenc as the first configuration (aompt): drishti deciding
+# everything (262143, the partition from 8x8) against `aomenc --cpu-used=8` as the roadmap names it — aomenc's default
+# good-quality usage, where libaom 3.15.3 codes speeds 6 to 9 identically (speed 6 is its fastest distinct
+# good-quality setting) — and against `aomenc --rt --cpu-used=8`, its real-time speed 8; each over qindex 40 to 200 at
+# matching --cq-level, scored the same way, MAX the most the BD-rate of drishti against aomenc may reach. Measured at
+# 0.8.9 (176x144, six pictures): against the good-quality usage, natural pictures +14.79% and testsrc2 +27.17% (the
+# mandelbrot clip -3.19%, the scene cut +31.23%; most of the synthetic clips' gap is palette and intra block copy, which
+# drishti never codes: testsrc2 +6.32% without them, and key frames alone are within 2% of aomenc's on natural and
+# mandelbrot pictures), and against real-time speed 8, natural pictures -29.78% and testsrc2 -60.45% (mandelbrot
+# -37.06%, the scene cut -35.65%). Each MAX is set some way outside the measured value, for libaom to move: drishti's
+# curve is computed once per clip (RD_MEMO) and held to both. drishti takes hundreds to thousands of times the
+# good-quality usage's encode time, and thousands of times real-time speed 8's.
+ACC_CASES="rd420np_176x144:25:aomgood:-:262143:3 rd420np_176x144:-15:aomrt:-:262143:3 \
+rd420p_176x144:40:aomgood:-:262143:3 rd420p_176x144:-40:aomrt:-:262143:3"
+# aomenc's RD point, for an rdcase whose first configuration is aomenc (DA aomgood: `aomenc --cpu-used=8`, its default
+# good-quality usage; aomrt: `aomenc --rt --cpu-used=8`): the clip's pictures at --end-usage=q --cq-level QINDEX / 4
+# (the same qindex: libaom's av1_quantizer_to_qindex), one thread. Printed as "bytes sse samples peak", scored as
+# enc-check scores drishti's stream: the IVF file's bytes, and the squared error of aomdec's output over every sample of
+# every plane of every picture against the clip (cmp -l lists each differing byte, octal)
+aompt() { # n q which usage w h fr
+    local n="$1" q="$2" which="$3" usage="$4" w="$5" h="$6" fr="$7" f="$WORK/${1}_q${2}_$3" sse
+    rm -f "$f.ivf" "$f.yuv"
+    aomenc --codec=av1 -w "$w" -h "$h" --i420 --fps=30/1 --limit="$fr" --threads=1 --row-mt=0 "--$usage" \
+        --cpu-used=8 --end-usage=q --cq-level=$((q / 4)) --ivf -o "$f.ivf" "$WORK/$n.src.yuv" >/dev/null 2>&1 \
+        && aomdec --rawvideo -o "$f.yuv" "$f.ivf" >/dev/null 2>&1 || return 1
+    [ -s "$f.ivf" ] && [ "$(stat -c %s "$f.yuv")" = "$(stat -c %s "$WORK/$n.src.yuv")" ] || return 1
+    sse=$(cmp -l "$WORK/$n.src.yuv" "$f.yuv" | awk '
+        function oct(s,   v, i) { v = 0; for (i = 1; i <= length(s); i++) v = v * 8 + substr(s, i, 1); return v }
+        { e = oct($2) - oct($3); s += e * e } END { printf "%d", s }')
+    echo "$(stat -c %s "$f.ivf") $sse $(stat -c %s "$WORK/$n.src.yuv") 255"
+}
 rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
     local spec="$1" kind geo pf bd fmt src w h q out pts="" dd bb pass_n fr=1 vf=""
     local base mx da ba db bbb
     IFS=: read -r base mx da ba db bbb <<< "$spec"
     IFS=_ read -r kind geo <<< "$base"
-    local n="${base}_d${da}b${ba}_d${db}b${bbb}"
+    local n="${base}_d${da}b${ba}_d${db}b${bbb}" aom=""
+    case "$da" in aomgood | aomrt) aom="${da#aom}"; n="${base}_${da}8_d${db}b${bbb}" ;; esac
     w="${geo%x*}"; h="${geo#*x}"
     case "$kind" in
         rd420)    pf=yuv420p;     bd=8;  fmt=1; src=mandelbrot ;;
@@ -1255,14 +1290,25 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
             -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
             || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
     fi
-    local which=0
+    local which=0 memo="$base:$db:$bbb" before
     for dd in "$da:$ba" "$db:$bbb"; do
         local d="${dd%%:*}" b="${dd##*:}"
+        # the second configuration's curve on this clip, encoded and judged by an earlier case of this run: the same
+        # encoder on the same input, so the same points (the acceptance cases hold one curve to two anchors)
+        if [ "$which" = 1 ] && [ -n "${RD_MEMO[$memo]:-}" ]; then pts="$pts ${RD_MEMO[$memo]}"; break; fi
+        before="$pts"
         for q in $RD_QS; do
+            if [ "$which" = 0 ] && [ -n "$aom" ]; then
+                local ap
+                if [ "$pf" != yuv420p ] || ! ap=$(aompt "$n" "$q" "$which" "$aom" "$w" "$h" "$fr"); then
+                    echo "  ${n}_q${q}_$which: SETUP FAILED (aomenc / aomdec)"; fail=$((fail+1)); return
+                fi
+                pts="$pts $which $ap"; continue
+            fi
             rm -f build/enc-input.yuv build/enc-input.cfg build/enc-out.ivf "${WORK:?}/${n}_q${q}_$which.ivf"
             cp "$WORK/$n.src.yuv" build/enc-input.yuv
             echo "$w $h $bd $fmt $q $b 64 $d $fr" > build/enc-input.cfg
-            out=$(timeout 600 ./build/drishti-enc-check 2>&1)
+            out=$(timeout 1200 ./build/drishti-enc-check 2>&1)
             if ! echo "$out" | grep -q '^SUMMARY ok'; then
                 echo "  ${n}_q${q}_$which: REGRESSED (the encoder's own check)"; fail=$((fail+1)); return
             fi
@@ -1271,6 +1317,7 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
             pts="$pts $which $(echo "$out" | sed -n 's/^ENC bytes=\([0-9]*\) .*/\1/p') $(echo "$out" \
               | sed -n 's/^RD sse=\([0-9]*\) samples=\([0-9]*\) peak=\([0-9]*\).*/\1 \2 \3/p')"
         done
+        if [ "$which" = 1 ]; then RD_MEMO[$memo]="${pts#"$before" }"; fi
         which=1
     done
     # pts: which bytes sse samples peak, ten times; the BD-rate of the second configuration against the first
@@ -1296,8 +1343,11 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
                 acc += b - a }
             bd = (exp(acc / 201) - 1) * 100
             printf "%s %.2f %.2f %.2f\n", (bd <= bdmax + 0) ? "OK" : "WORSE", bd, lo, hi }')
+    local against="decide $da in $ba"
+    [ "$aom" = good ] && against="aomenc --cpu-used=8"
+    [ "$aom" = rt ] && against="aomenc --rt --cpu-used=8"
     case "$verdict" in
-        OK*) echo "  $n: BD-rate of decide $db in blocks from $bbb against decide $da in $ba" \
+        OK*) echo "  $n: BD-rate of decide $db in blocks from $bbb against $against" \
                "$(echo "$verdict" | awk '{print $2}')% over $(echo "$verdict" | awk '{print $3 "-" $4}') dB" \
                "(at most $mx%)"; pass=$((pass+1)) ;;
         WORSE*) echo "  $n: REGRESSED (BD-rate $(echo "$verdict" | awk '{print $2}')%, not at most $mx%)"
@@ -3263,6 +3313,8 @@ echo "--- keyframe encoder: real pictures encoded by drishti, decoded by drishti
 for c in $ENC_CASES; do enccase "$c"; done
 echo "--- keyframe encoder: decisions against fewer decisions, BD-rate at equal PSNR (0.8.7's acceptance) ---"
 for c in $RD_CASES; do rdcase "$c"; done
+echo "--- 0.8.9's acceptance: drishti deciding everything against aomenc --cpu-used=8, BD-rate at equal PSNR ---"
+for c in $ACC_CASES; do rdcase "$c"; done
 echo "--- inter frame encoder: drishti-encoded sequences, decoded by drishti = aomdec = dav1d, every frame ---"
 for c in $INTER_CASES; do intercase "$c"; done
 

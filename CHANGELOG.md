@@ -4,6 +4,74 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9's acceptance: drishti deciding everything, measured against `aomenc --cpu-used=8` and gated
+
+**The batch's acceptance, "output competitive enough to compare against `aomenc --cpu-used=8`", is measured.** drishti
+deciding everything (`decide` 262143, the partition searched from 8x8) against libaom 3.15.3's aomenc on the same
+clips, each stream scored the same way: the IVF file's bytes, and the PSNR of what aomdec outputs over every sample of
+every plane of every picture (enc-check's RD line; drishti's streams decode in aomdec to its reconstruction, checked at
+every point). BD-rate over qindex 40 to 200, aomenc at the matching `--cq-level` (qindex / 4), one thread. Positive:
+drishti needs that many more bytes than aomenc for the same PSNR; in parentheses, the inter frames alone (each
+encoder's own key frame as their reference, so only indicative).
+
+| Clip | against `aomenc --cpu-used=8` | against `aomenc --rt --cpu-used=8` |
+|---|---|---|
+| natural pictures (trees), 176x144, six pictures | +14.79% (+43.47%) | −29.78% (+1.51%) |
+| natural pictures, 176x144, thirty pictures | +4.93% (+6.58%) | −24.20% (−19.74%) |
+| natural pictures, 352x288, six pictures | +18.33% (+56.91%) | −32.67% (−0.49%) |
+| mandelbrot, scrolled, 176x144 | −3.19% (+26.51%) | −37.06% (+3.42%) |
+| mandelbrot, scrolled, 352x288 | −0.85% (+28.87%) | −46.58% (−20.95%) |
+| testsrc2, scrolled, 176x144 | +27.17% (+23.11%) | −60.45% (−58.42%) |
+| scene cut, 176x144 | +31.23% (+25.59%) | −35.65% (−28.11%) |
+
+**`aomenc --cpu-used=8` is libaom's good-quality usage at speed 6.** Its help gives 0..6 for the good-quality usage
+and 5..12 for real time; it accepts up to 9 for good quality (`av1/av1_cx_iface.c`), but its good-quality speed
+features end at speed 6 (`av1/encoder/speed_features.c` `set_good_speed_features_*`), so speeds 6, 7, 8 and 9 code
+the same stream byte for byte (checked on three clips, two quantizers); 10 is refused. So the roadmap's command is
+aomenc's fastest distinct good-quality encoder, and real-time speed 8 (`--rt`) is the other reading; drishti is
+measured against both.
+(Every `--cpu-used=8` stream `make conformance` has generated since 0.7.x is a speed-6 stream; nothing there depends
+on the speed.)
+
+**It holds.** drishti's output sits between the two: it beats real-time speed 8 on every clip, by 24% to 60%, and is
+within −3% to +31% of the good-quality usage — +5% to +18% on natural pictures, ahead of it on mandelbrot. Where the
+rest of the gap is, measured with aomenc alone:
+- **not drishti's frame structure.** aomenc's good-quality usage in drishti's structure (no lookahead, so no hidden
+  ALTREF; no TPL, no delta q; every frame at one qindex, `--min-q` = `--max-q`) is ahead by much the same: +14.84% on
+  the natural pictures, +29.31% on testsrc2, +5.44% over thirty natural pictures, −3.72% on mandelbrot. The frame
+  structure and the frame-level qindex ladder (roadmap 0.8.10) are not where drishti loses;
+- **on synthetic pictures, palette and intra block copy.** libaom's screen-content detection turns them on for testsrc2,
+  and drishti's encoder codes neither: without them (`--enable-palette=0 --enable-intrabc=0`) aomenc is ahead by +6.32%
+  on testsrc2 and +15.34% on the scene cut, not +27.17% and +31.23%;
+- **key frames are at parity.** A key frame alone, against aomenc's in drishti's structure: −0.22% and +1.84% on the
+  natural pictures, −1.59% and −2.01% on mandelbrot (testsrc2 +57.63%: palette again);
+- **so what remains is inter coding of natural motion**, +5% to +18% over the whole stream. Not yet measured which
+  part; the candidates are the departures each bite recorded from libaom: drishti's motion search is a pattern
+  search from two starts (0.8.8 bite 3), and its OBMC and warp trials keep the candidate's vector where libaom
+  re-searches a NEWMV and refines a warped one (bite 11).
+
+**It costs time:** with every decision on, drishti takes hundreds to thousands of times the good-quality usage's
+encode time, and thousands of times real-time speed 8's (six natural pictures at 176x144: about 470 s an encode
+against 0.5 s and 0.1 s, measured under load; one encode alone 344 s). The acceptance is about output; speed is not
+in it.
+
+**The gate.** A new `make conformance` section, *0.8.9's acceptance*: `rdcase` takes aomenc as its first configuration
+(`aomgood` / `aomrt`, scored by `aompt`: aomenc's stream, aomdec's output, its squared error from `cmp -l`), and holds
+drishti's BD-rate against it to a bar some way outside the measured value, for libaom to move:
+- **the natural pictures**, at most +25% against `aomenc --cpu-used=8` (measured +14.79%) and −15% against
+  `--rt --cpu-used=8` (−29.78%);
+- **testsrc2**, at most +40% (+27.17%) and −40% (−60.45%).
+
+drishti's curve on a clip is encoded and judged once (`RD_MEMO`) and held to both. The gate's aomenc streams are
+byte-identical to the measurement's, and its squared error equals numpy's at every point checked. The BD encodes'
+timeout is now 1200 s (a full-decision encode takes up to ~350 s, more under load).
+
+**Gates:** no source changed, so `make test`, fuzz and the rest stand as after bite 11. The new section's four cases,
+run alone through the gate's own functions: all pass at exactly the measured values (+14.79%, −29.78%, +27.17%,
+−60.45%), drishti's ten streams decoding in aomdec and dav1d to its reconstruction on every frame; a bar set past the
+measured value fails, and two existing BD-rate cases through the changed `rdcase` give bite 11's values exactly. The
+whole `make conformance` with the section in it has not run yet (it adds ten full-decision encodes, about an hour).
+
 ### Added — 0.8.9 bite 11: the motion modes — OBMC and local warp, by RD
 
 **drishti's inter blocks can take a motion mode.** A new `decide` bit, `AV1ENC_DECIDE_MOTION_MODE` (131072), enables
