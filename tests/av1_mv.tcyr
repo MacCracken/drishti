@@ -911,6 +911,45 @@ fn test_mi_store_mode_footprint() {
     assert_eq(mi_fld(g2, cols, 8, 6, AV1MIR_MV0COL), 6, "mv col reaches the far corner");
     return 0;
 }
+# (0.8.9) av1_mi_store_motion_mode's own footprint loop: exactly the block's cells (a non-square block, against a
+# transpose), clipped at the grid's edge, and refused for a MiSize past the tables
+fn test_mi_store_motion_mode() {
+    var cols = 16;
+    var rows = 16;
+    var g = av1_mv_grid_new(cols, rows);
+    var guard = dr_alloc(4096);   # 4096 bytes allocated right after the grid: a write past its end lands here
+    dr_fill(guard, 165, 4096);
+    assert_eq(av1_mi_store_motion_mode(g, cols, rows, 5, 5, 4, AV1_MM_LOCALWARP), DR_OK, "store_motion_mode 8x16");
+    var r = 0;
+    while (r < rows) {
+        var c = 0;
+        while (c < cols) {
+            var want = AV1_MM_SIMPLE;
+            if ((r >= 5) && (r < 9) && (c >= 5) && (c < 7)) { want = AV1_MM_LOCALWARP; }
+            assert_eq(mi_fld(g, cols, r, c, AV1MIR_MOTIONMODE), want, "store_motion_mode 8x16 footprint");
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    assert_eq(mi_fld(g, cols, 5, 5, AV1MIR_INTERP1), 0, "the motion mode leaves its neighbour field alone");
+    # a 16x16 block over the bottom-right corner: the in-grid cells only
+    assert_eq(av1_mi_store_motion_mode(g, cols, rows, 14, 14, 6, AV1_MM_OBMC), DR_OK, "store_motion_mode clipped");
+    assert_eq(mi_fld(g, cols, 15, 15, AV1MIR_MOTIONMODE), AV1_MM_OBMC, "clipped: the corner cell");
+    assert_eq(mi_fld(g, cols, 13, 15, AV1MIR_MOTIONMODE), AV1_MM_SIMPLE, "clipped: above the block untouched");
+    assert((mi_fld(g, cols, 15, 0, AV1MIR_MOTIONMODE) == AV1_MM_SIMPLE)
+      && (mi_fld(g, cols, 15, 1, AV1MIR_MOTIONMODE) == AV1_MM_SIMPLE), "clipped: no column wraps into the next row");
+    var gi = 0;
+    var gok = 1;
+    while (gi < 4096) {
+        if (load8(guard + gi) != 165) { gok = 0; }
+        gi = gi + 1;
+    }
+    assert(gok, "clipped: nothing written past the grid");
+    assert_eq(av1_mi_store_motion_mode(g, cols, rows, 0, 0, AV1_MV_BLOCK_SIZES, AV1_MM_OBMC), DR_ERR_BOUNDS,
+      "store_motion_mode: MiSize past the tables refused");
+    assert_eq(AV1MIR_MOTIONMODE + 8, AV1MIR_SIZE, "the motion mode is the record's last field");
+    return 0;
+}
 # field mapping: ymode/refs always; Mvs only when inter; Mvs[1] only when compound.
 fn test_mi_store_fields() {
     var cols = 8;
@@ -2036,6 +2075,7 @@ fn main() {
     test_group("MI-grid population (5.11.4 storage loops)");
     test_mi_store_footprint();
     test_mi_store_mode_footprint();
+    test_mi_store_motion_mode();
     test_mi_store_fields();
     test_mi_store_inter_fields();
     test_mi_store_clip();

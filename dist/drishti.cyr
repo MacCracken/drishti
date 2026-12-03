@@ -24569,7 +24569,11 @@ enum Av1MiRecOff {
     AV1MIR_COMPIDX = 88;    # CompoundIdxs[r][c]
     AV1MIR_INTERP0 = 96;    # InterpFilters[r][c][0]
     AV1MIR_INTERP1 = 104;   # InterpFilters[r][c][1]
-    AV1MIR_SIZE    = 112;
+    # (0.8.9) drishti's own, no spec array: the block's motion_mode (5.11.27) — SIMPLE / OBMC / LOCALWARP; SIMPLE for an
+    # intra block. No decoding process reads it (OBMC and the warp samples take a neighbour's Mvs and RefFrames, never
+    # its motion mode); it is what a test or the encoder's gate reads back of the motion modes the decoder decoded.
+    AV1MIR_MOTIONMODE = 112;
+    AV1MIR_SIZE    = 120;
 }
 enum Av1MiGridConst {
     # BLOCK_SIZES — the row count of the Num_4x4_Blocks_* tables a MiSize indexes.
@@ -24681,6 +24685,31 @@ fn av1_mi_store_mode(grid, fmi_cols, fmi_rows, r, c, mi_size, ymode, ref0, ref1,
                     store64(cell + AV1MIR_MV1COL, mv1c);
                 }
             }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return DR_OK;
+}
+
+# The block's motion_mode across its cells of the grid (AV1MIR_MOTIONMODE, drishti's own), clipped as
+# av1_mi_store_mode. Run with storage loop 1: av1_inter_store_mode (the decoded motion_mode), av1_intra_store_mode
+# (SIMPLE).
+fn av1_mi_store_motion_mode(grid, fmi_cols, fmi_rows, r, c, mi_size, motion_mode): i64 {
+    if (grid == 0) { return DR_ERR_BOUNDS; }
+    if (r < 0 || c < 0) { return DR_ERR_BOUNDS; }
+    if (mi_size < 0 || mi_size >= AV1_MV_BLOCK_SIZES) { return DR_ERR_BOUNDS; }
+    var bw4 = av1_num_4x4_w(mi_size);
+    var bh4 = av1_num_4x4_h(mi_size);
+    var y = 0;
+    while (y < bh4) {
+        var rr = r + y;
+        if (rr >= fmi_rows) { break; }
+        var x = 0;
+        while (x < bw4) {
+            var cx = c + x;
+            if (cx >= fmi_cols) { break; }
+            store64(av1_mv_grid_cell(grid, fmi_cols, rr, cx) + AV1MIR_MOTIONMODE, motion_mode);
             x = x + 1;
         }
         y = y + 1;
@@ -28504,28 +28533,36 @@ fn av1_read_motion_mode(sd, cc, out, ctx, ws, fh, refs, skip_mode, y_mode, ref0,
 }
 # the encoder inverse — replays the gate and emits exactly the symbol (if any) the
 # reader consumes: @@use_obmc on the warp-disabled branch (use_obmc = motion_mode ==
-# OBMC; LOCALWARP is not representable there), @@motion_mode on the warp-allowed one.
+# OBMC), @@motion_mode on the warp-allowed one. A motion_mode the reader cannot leave
+# there — anything but SIMPLE where the gate codes nothing, LOCALWARP on the use_obmc
+# branch, a value outside the three — is refused with DR_ERR_BOUNDS before any symbol
+# (0.8.9: it used to be dropped, the stream silently not the record; the
+# av1_write_ref_frames unrepresentable-pair convention).
 fn av1_write_motion_mode(enc, cc, ctx, ws, fh, refs, skip_mode, y_mode, ref0, ref1,
   is_compound, mv_row, mv_col, motion_mode): i64 {
     if (ws == 0) { return DR_ERR_BOUNDS; }
     memset(ws, 0, AV1WS_SIZE);
+    if ((motion_mode < AV1_MM_SIMPLE) || (motion_mode > AV1_MM_LOCALWARP)) { return DR_ERR_BOUNDS; }
     if ((ref0 < AV1_LAST_FRAME) || (ref0 > AV1_ALTREF_FRAME)) { return DR_ERR_BOUNDS; }
     var mi_size = load64(ctx + AV1MVC_MI_SIZE);
     if ((mi_size < 0) || (mi_size >= AV1_BLOCK_SIZES)) { return DR_ERR_BOUNDS; }
-    if (skip_mode != 0) { return DR_OK; }
-    if (av1_fh_is_motion_mode_switchable(fh) == 0) { return DR_OK; }
-    if (av1_min(av1_block_width(mi_size), av1_block_height(mi_size)) < 8) { return DR_OK; }
+    var none = DR_OK;                                # the gate codes nothing: SIMPLE alone
+    if (motion_mode != AV1_MM_SIMPLE) { none = DR_ERR_BOUNDS; }
+    if (skip_mode != 0) { return none; }
+    if (av1_fh_is_motion_mode_switchable(fh) == 0) { return none; }
+    if (av1_min(av1_block_width(mi_size), av1_block_height(mi_size)) < 8) { return none; }
     if (av1_fh_force_integer_mv(fh) == 0) {
         if ((y_mode == AV1_GLOBALMV) || (y_mode == AV1_GLOBAL_GLOBALMV)) {
-            if (av1_fh_gm_type(fh, ref0) > AV1_GM_TRANSLATION) { return DR_OK; }
+            if (av1_fh_gm_type(fh, ref0) > AV1_GM_TRANSLATION) { return none; }
         }
     }
-    if ((is_compound != 0) || (ref1 == AV1_INTRA_FRAME)) { return DR_OK; }
-    if (av1_has_overlappable_candidates(ctx) == 0) { return DR_OK; }
+    if ((is_compound != 0) || (ref1 == AV1_INTRA_FRAME)) { return none; }
+    if (av1_has_overlappable_candidates(ctx) == 0) { return none; }
     var e = av1_find_warp_samples(ctx, ws, mv_row, mv_col);
     if (e != DR_OK) { return e; }
     if ((av1_fh_force_integer_mv(fh) != 0) || (av1_warp_num(ws) == 0)
       || (av1_fh_allow_warped_motion(fh) == 0) || (av1_is_scaled(fh, refs, ref0) != 0)) {
+        if (motion_mode == AV1_MM_LOCALWARP) { return DR_ERR_BOUNDS; }
         av1_write_use_obmc(enc, cc, mi_size, motion_mode == AV1_MM_OBMC);
         return DR_OK;
     }
@@ -29161,6 +29198,45 @@ fn av1_fb_set_interintra(fb, mi_size, ii_mode, wedge, wedge_idx): i64 {
     store64(ct + AV1CT_WEDGEIDX, 0);
     store64(ct + AV1CT_WEDGESIGN, 0);
     store64(ct + AV1CT_MASKTYPE, 0);
+    return DR_OK;
+}
+# A single-reference block's motion mode in the record fb (av1_fb_set_single's) of size mi_size, on the frame of header
+# fh: what read_motion_mode (5.11.27) leaves for it — motion_mode mm, SIMPLE, OBMC or LOCALWARP — and for LOCALWARP the
+# filter read_interp_filters leaves a block that codes none (needs_interp_filter 0: the frame's, EIGHTTAP on a
+# SWITCHABLE frame). The frame-level gate is checked here: is_motion_mode_switchable, a block at least 8 wide and high,
+# no GLOBALMV block whose global model is beyond TRANSLATION, and for LOCALWARP allow_warped_motion with
+# force_integer_mv 0. What the block's neighbours allow (has_overlappable_candidates; find_warp_samples' NumSamples and
+# an unscaled reference for LOCALWARP) is the caller's to keep: av1_write_motion_mode refuses what it cannot code.
+# Returns DR_OK, or DR_ERR_BOUNDS for an mm outside the three, or an OBMC or LOCALWARP the frame-level gate refuses or
+# on a record that is not single-reference (compound, or inter-intra: RefFrame[ 1 ] INTRA_FRAME).
+fn av1_fb_set_motion_mode(fb, fh, mi_size, mm): i64 {
+    if ((fb == 0) || (fh == 0) || (mi_size < 0) || (mi_size >= AV1_BLOCK_SIZES)) { return DR_ERR_BOUNDS; }
+    if ((mm < AV1_MM_SIMPLE) || (mm > AV1_MM_LOCALWARP)) { return DR_ERR_BOUNDS; }
+    var ib = fb + AV1FB_IB;
+    if (mm != AV1_MM_SIMPLE) {
+        if ((load64(ib + AV1IB_ISCOMP) != 0) || (load64(ib + AV1IB_REF1) != AV1_REF_NONE)) { return DR_ERR_BOUNDS; }
+        if ((av1_fh_is_motion_mode_switchable(fh) == 0)
+          || (av1_min(av1_block_width(mi_size), av1_block_height(mi_size)) < 8)) {
+            return DR_ERR_BOUNDS;
+        }
+        var ref0 = load64(ib + AV1IB_REF0);
+        if ((ref0 < AV1_LAST_FRAME) || (ref0 > AV1_ALTREF_FRAME)) { return DR_ERR_BOUNDS; }
+        if ((av1_fh_force_integer_mv(fh) == 0) && (load64(ib + AV1IB_YMODE) == AV1_GLOBALMV)
+          && (av1_fh_gm_type(fh, ref0) > AV1_GM_TRANSLATION)) {
+            return DR_ERR_BOUNDS;
+        }
+    }
+    if ((mm == AV1_MM_LOCALWARP)
+      && ((av1_fh_allow_warped_motion(fh) == 0) || (av1_fh_force_integer_mv(fh) != 0))) {
+        return DR_ERR_BOUNDS;
+    }
+    store64(ib + AV1IB_MOTIONMODE, mm);
+    if (mm == AV1_MM_LOCALWARP) {
+        var filt = av1_fh_interpolation_filter(fh);
+        if (filt == AV1_INTERP_SWITCHABLE) { filt = AV1_EIGHTTAP; }
+        store64(ib + AV1IB_INTERP, filt);
+        store64(ib + AV1IB_INTERP + 8, filt);
+    }
     return DR_OK;
 }
 # inter_frame_mode_info (5.11.15) — the outer driver. The neighbour cache
@@ -31279,6 +31355,7 @@ fn av1_inter_store_mode(tile, r, c, sub_size, fb): i64 {
       av1_ib_ref(ib, 0), av1_ib_ref(ib, 1), 1, av1_mv_row(mv0), av1_mv_col(mv0),
       av1_mv_row(mv1), av1_mv_col(mv1), 0, load64(ct + AV1CT_GROUPIDX),
       load64(ct + AV1CT_COMPIDX), av1_ib_interp(ib, 0), av1_ib_interp(ib, 1));
+    av1_mi_store_motion_mode(grid, fmi_cols, fmi_rows, r, c, sub_size, av1_ib_motion_mode(ib));
     return DR_OK;
 }
 
@@ -32245,6 +32322,8 @@ fn av1_intra_store_mode(tile, r, c, sub_size, mi): i64 {
     av1_mi_store_mode(load64(tile + AV1TILE_MVGRID), load64(tile + AV1TILE_FMI_COLS),
       load64(tile + AV1TILE_FMI_ROWS), r, c, sub_size, load64(mi + AV1MI_YMODE),
       AV1_INTRA_FRAME, AV1_REF_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    av1_mi_store_motion_mode(load64(tile + AV1TILE_MVGRID), load64(tile + AV1TILE_FMI_COLS),
+      load64(tile + AV1TILE_FMI_ROWS), r, c, sub_size, AV1_MM_SIMPLE);
     return DR_OK;
 }
 # storage loop 2 (is_inter=0) + the intra YModes/UVModes/MiSizes/Skips grids.
@@ -33391,8 +33470,9 @@ enum Av1EncConst {
     AV1ENC_DECIDE_WIENER = 16384; # loop restoration's Wiener filter, by RD; with 8192, RESTORE_SWITCHABLE too (0.8.9)
     AV1ENC_DECIDE_COMPOUND_TYPE = 32768; # with 512: the compound type — distance-weighted, wedge, diff-weighted (0.8.9)
     AV1ENC_DECIDE_INTERINTRA = 65536; # with 32, 64 or 128: inter-intra, a single-reference block blended (0.8.9)
+    AV1ENC_DECIDE_MOTION_MODE = 131072; # with 32, 64 or 128: the motion modes, OBMC and local warp (0.8.9)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
-    AV1ENC_CAND_W        = 136;  # bytes a candidate takes (Av1EncCand)
+    AV1ENC_CAND_W        = 144;  # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
     AV1ENC_ME_RANGE      = 64;   # whole samples the motion search may move from the zero vector, each direction
     AV1ENC_ME_FINE       = 3;    # the exhaustive window around the diamond's best: +-3 whole samples (7 x 7)
@@ -33421,6 +33501,7 @@ enum Av1EncCand {
     AV1ENCC_IIMODE = 112; # and its interintra_mode, II_DC_PRED .. II_SMOOTH_PRED
     AV1ENCC_IIWEDGE = 120; # wedge_interintra
     AV1ENCC_IIWIDX = 128; # and its wedge_index
+    AV1ENCC_MM = 136;     # a single-reference candidate's motion_mode: SIMPLE, OBMC or LOCALWARP (0.8.9)
 }
 # the encoder context the tile's AV1TILE_EKEY points to
 enum Av1EncCtx {
@@ -33470,10 +33551,10 @@ enum Av1EncNode {
     AV1EN_PART  = 0;      # the partition chosen; -1 for a region outside the frame (nothing is coded there)
     AV1EN_J     = 8;      # its RD cost
     AV1EN_LEAF  = 16;     # 4 x AV1ENL_SIZE: the decisions of the chosen partition's blocks, in decode order
-    AV1EN_TMP   = 912;    # 4 x AV1ENL_SIZE: those of the candidate being tried
-    AV1EN_CHILD = 1808;   # 4 i64: SPLIT's four children (node pointers)
-    AV1EN_CANDS = 1840;   # 4 i64: the partitions tried (av1_enc_part_candidates)
-    AV1EN_SIZE  = 1872;
+    AV1EN_TMP   = 944;    # 4 x AV1ENL_SIZE: those of the candidate being tried
+    AV1EN_CHILD = 1872;   # 4 i64: SPLIT's four children (node pointers)
+    AV1EN_CANDS = 1904;   # 4 i64: the partitions tried (av1_enc_part_candidates)
+    AV1EN_SIZE  = 1936;
 }
 # one block's decisions, what av1_enc_block codes it with when given them as a plan
 enum Av1EncLeaf {
@@ -33505,7 +33586,8 @@ enum Av1EncLeaf {
     AV1ENL_IIMODE   = 200;
     AV1ENL_IIWEDGE  = 208;
     AV1ENL_IIWIDX   = 216;
-    AV1ENL_SIZE     = 224;
+    AV1ENL_MM       = 224;    # a single-reference block's motion mode (0.8.9)
+    AV1ENL_SIZE     = 232;
 }
 # one recorded transform block: everything coeffs( ) needs, in the decoder's terms
 enum Av1EncRec {
@@ -34655,6 +34737,18 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
 # inter-intra symbols wins, as libaom's compute_best_interintra_mode / compute_best_wedge_interintra weigh a model of
 # the same luma error. libaom refines a wedge's NEWMV (av1_compound_single_motion_search) and keeps one of the two by an
 # estimate before its full RD; drishti tries both in full, at the candidate's vector.
+#
+# MOTION MODES (0.8.9, AV1ENC_DECIDE_MOTION_MODE, within the decision AV1ENC_DECIDE_MOTION, _REFS or _INTRA turns on;
+# alone it decides nothing): the sequence enables warped motion and each inter frame codes is_motion_mode_switchable
+# and allow_warped_motion, so every single-reference block of 8x8 or more with an inter neighbour above or left codes
+# its motion mode (5.11.27). Every single-reference candidate, after its own trial and before inter-intra, is tried
+# again with OBMC (7.11.3.10: its neighbours' predictions blended over its top and left edges) and with LOCALWARP
+# (7.11.3.5: warped by the model its neighbours' vectors fit, 7.11.3.8), where the frame lets the block take them
+# (av1_enc_mm_allowed: read_motion_mode's gate at the candidate's reference and vector, and for LOCALWARP a model the
+# decoder warps with), each a trial, kept only where cheaper than the decision so far — libaom's motion_mode_rd, which
+# weighs SIMPLE_TRANSLATION, OBMC_CAUSAL and WARPED_CAUSAL for each single-reference mode before its inter-intra modes.
+# libaom searches a NEWMV again against the OBMC prediction (av1_single_motion_search) and refines it for the warp
+# (av1_refine_warped_mv); drishti keeps the candidate's vector.
 # ================================================================
 
 # The block's mode info against enc — the coder in the symbol pass, the estimator in a trial — from its record fb and
@@ -34697,6 +34791,16 @@ fn av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand): i64
     }
     if ((ef == DR_OK) && (av1_fh_interpolation_filter(fh) == AV1_INTERP_SWITCHABLE)) {
         ef = av1_fb_set_interp(fb, fh, load64(cand + AV1ENCC_FILT));
+    }
+    var mm = load64(cand + AV1ENCC_MM);
+    if ((ef == DR_OK) && (mm != AV1_MM_SIMPLE)) { ef = av1_fb_set_motion_mode(fb, fh, bsize, mm); }
+    if ((ef == DR_OK) && (mm == AV1_MM_LOCALWARP)) {
+        # the local warp's samples, which the decoder's read_motion_mode leaves in the tile's Av1WarpSamples before
+        # its prediction builds the model from them (7.11.3.8): find_warp_samples at the block's reference and Mv[ 0 ]
+        var mctx = load64(tile + AV1TILE_MVCTX);
+        av1_mvctx_set_refs(mctx, load64(cand + AV1ENCC_REF), AV1_REF_NONE);
+        ef = av1_find_warp_samples(mctx, load64(tile + AV1TILE_WS), load64(cand + AV1ENCC_MVR),
+          load64(cand + AV1ENCC_MVC));
     }
     if (ef != DR_OK) { return ef; }
     store64(ec + AV1EC_N, 0);
@@ -35056,6 +35160,7 @@ fn av1_enc_cand_put(cand, n, ref, y_mode, rmi, mvr, mvc): i64 {
     store64(p + AV1ENCC_IIMODE, 0);
     store64(p + AV1ENCC_IIWEDGE, 0);
     store64(p + AV1ENCC_IIWIDX, 0);
+    store64(p + AV1ENCC_MM, AV1_MM_SIMPLE);
     return n + 1;
 }
 # a compound candidate at cand[ n ]: the pair (ref0, ref1), y_mode, RefMvIdx rmi, Mv[ 0 ] and Mv[ 1 ]
@@ -35141,6 +35246,157 @@ fn av1_enc_comp_cands(tile, ec, r, c, bsize, cand, n): i64 {
     return n;
 }
 
+# ---- the motion modes (0.8.9, AV1ENC_DECIDE_MOTION_MODE) ----
+
+# the decision acts: the bit, within the inter decision AV1ENC_DECIDE_MOTION, _REFS or _INTRA turns on
+fn av1_enc_mm_on(decide): i64 {
+    return ((decide & AV1ENC_DECIDE_MOTION_MODE) != 0)
+    && ((decide & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA)) != 0);
+}
+# The motion modes the frame lets the single-reference candidate cand of the block at (r, c) of size bsize take: the
+# gate of read_motion_mode (5.11.27) at its reference and Mv[ 0 ] — AV1_MM_OBMC where it codes a motion mode at all,
+# plus AV1_MM_LOCALWARP where it codes @@motion_mode and the decoder's local warp model from the block's samples is one
+# it warps with (7.11.3.8 LocalValid, 7.11.3.6 warpValid; libaom's motion_mode_rd does not try WARPED_CAUSAL where
+# av1_find_projection fails). OBMC is 1 and LOCALWARP 2, so each mode is its own bit. 0 for a compound or inter-intra
+# candidate. Leaves the block's samples in the tile's Av1WarpSamples and the MV context's references at cand's;
+# 0 - DR_ERR_* on an error.
+fn av1_enc_mm_allowed(tile, r, c, bsize, cand): i64 {
+    var fh = load64(tile + AV1TILE_FH);
+    if ((load64(cand + AV1ENCC_REF1) != AV1_REF_NONE) || (load64(cand + AV1ENCC_II) != 0)) { return 0; }
+    if ((av1_fh_is_motion_mode_switchable(fh) == 0) || (av1_min(av1_block_width(bsize), av1_block_height(bsize)) < 8)) {
+        return 0;
+    }
+    var ref = load64(cand + AV1ENCC_REF);
+    if ((av1_fh_force_integer_mv(fh) == 0) && (load64(cand + AV1ENCC_MODE) == AV1_GLOBALMV)
+      && (av1_fh_gm_type(fh, ref) > AV1_GM_TRANSLATION)) {
+        return 0;
+    }
+    var ctx = load64(tile + AV1TILE_MVCTX);
+    av1_mvctx_set_refs(ctx, ref, AV1_REF_NONE);
+    if (av1_has_overlappable_candidates(ctx) == 0) { return 0; }
+    var ws = load64(tile + AV1TILE_WS);
+    var mvr = load64(cand + AV1ENCC_MVR);
+    var mvc = load64(cand + AV1ENCC_MVC);
+    var e = av1_find_warp_samples(ctx, ws, mvr, mvc);
+    if (e != DR_OK) { return 0 - e; }
+    if ((av1_fh_force_integer_mv(fh) != 0) || (av1_warp_num(ws) == 0) || (av1_fh_allow_warped_motion(fh) == 0)
+      || (av1_is_scaled(fh, load64(tile + AV1TILE_REFS), ref) != 0)) {
+        return AV1_MM_OBMC;
+    }
+    var wm = av1_warp_model_scratch();
+    if (wm == 0) { return 0 - DR_ERR_OOM; }
+    e = av1_warp_estimation(ws, r, c, bsize, mvr, mvc, wm);
+    if (e != DR_OK) { return 0 - e; }
+    if (av1_warp_model_valid(wm) == 0) { return AV1_MM_OBMC; }
+    e = av1_setup_shear(wm);
+    if (e != DR_OK) { return 0 - e; }
+    if (av1_warp_model_shear_valid(wm) == 0) { return AV1_MM_OBMC; }
+    return AV1_MM_OBMC | AV1_MM_LOCALWARP;
+}
+# A test's switch: while Av1_Enc_Mm_Verify is set, each candidate's gate (av1_enc_mm_allowed) is held to the writer's
+# own, av1_write_motion_mode, against the estimator — OBMC allowed exactly where the writer codes it, LOCALWARP exactly
+# where the writer codes it and the decoder's model, rebuilt from the samples the writer left, is one it warps with —
+# and each decision (av1_enc_inter_decide) to two exact invariants: its candidate costs, trialled again, what the
+# decision says it costs; and no single-reference candidate, in a motion mode its gate allows, costs less. Each
+# candidate counts in Av1_Enc_Mm_N, each LOCALWARP the writer codes but the decoder would not warp in Av1_Enc_Mm_Flat,
+# each decision checked in Av1_Enc_Mm_Dec, each failed check in Av1_Enc_Mm_Bad.
+var Av1_Enc_Mm_Verify = 0;
+var Av1_Enc_Mm_N = 0;
+var Av1_Enc_Mm_Flat = 0;
+var Av1_Enc_Mm_Dec = 0;
+var Av1_Enc_Mm_Bad = 0;
+fn av1_enc_mm_verify(tile, ec, r, c, bsize, cand, allowed): i64 {
+    var fh = load64(tile + AV1TILE_FH);
+    var ctx = load64(tile + AV1TILE_MVCTX);
+    var ws = load64(tile + AV1TILE_WS);
+    var est = load64(ec + AV1EC_EST);
+    var ref = load64(cand + AV1ENCC_REF);
+    var mvr = load64(cand + AV1ENCC_MVR);
+    var mvc = load64(cand + AV1ENCC_MVC);
+    Av1_Enc_Mm_N = Av1_Enc_Mm_N + 1;
+    av1_mvctx_set_refs(ctx, ref, AV1_REF_NONE);
+    var codes_obmc = av1_write_motion_mode(est, load64(tile + AV1TILE_CCIM), ctx, ws, fh, load64(tile + AV1TILE_REFS),
+      0, load64(cand + AV1ENCC_MODE), ref, AV1_REF_NONE, 0, mvr, mvc, AV1_MM_OBMC) == DR_OK;
+    if (codes_obmc != ((allowed & AV1_MM_OBMC) != 0)) { Av1_Enc_Mm_Bad = Av1_Enc_Mm_Bad + 1; }
+    var codes_warp = av1_write_motion_mode(est, load64(tile + AV1TILE_CCIM), ctx, ws, fh, load64(tile + AV1TILE_REFS),
+      0, load64(cand + AV1ENCC_MODE), ref, AV1_REF_NONE, 0, mvr, mvc, AV1_MM_LOCALWARP) == DR_OK;
+    var warps = 0;
+    if (codes_warp) {
+        var wm = av1_warp_model_new();
+        if (wm == 0) { return DR_ERR_OOM; }
+        var e = av1_warp_estimation(ws, r, c, bsize, mvr, mvc, wm);
+        if (e != DR_OK) { return e; }
+        if (av1_warp_model_valid(wm) != 0) {
+            e = av1_setup_shear(wm);
+            if (e != DR_OK) { return e; }
+            warps = av1_warp_model_shear_valid(wm) != 0;
+        }
+        if (warps == 0) { Av1_Enc_Mm_Flat = Av1_Enc_Mm_Flat + 1; }
+    }
+    if (((allowed & AV1_MM_LOCALWARP) != 0) != warps) { Av1_Enc_Mm_Bad = Av1_Enc_Mm_Bad + 1; }
+    return DR_OK;
+}
+# The decision's invariants (Av1_Enc_Mm_Verify): out, at cost best_j, the block's decision among the ncand candidates
+# at cand — out trialled again costs best_j, and no single-reference candidate in a motion mode its gate allows costs
+# less. Each trial starts where the decoder will be, as the decision's, and the final pass overwrites what it leaves.
+fn av1_enc_mm_check(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand, ncand, out, best_j): i64 {
+    if (best_j >= AV1ENC_J_MAX) { return DR_OK; }
+    Av1_Enc_Mm_Dec = Av1_Enc_Mm_Dec + 1;
+    var jo = av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, out);
+    if (jo < 0) { return 0 - jo; }
+    if (jo != best_j) { Av1_Enc_Mm_Bad = Av1_Enc_Mm_Bad + 1; }
+    var tc[144];   # 144 bytes: a candidate (AV1ENC_CAND_W)
+    var k = 0;
+    while (k < ncand) {
+        var p = cand + (k * AV1ENC_CAND_W);
+        if (load64(p + AV1ENCC_REF1) < AV1_LAST_FRAME) {
+            var allowed = av1_enc_mm_allowed(tile, r, c, bsize, p);
+            if (allowed < 0) { return 0 - allowed; }
+            var m = AV1_MM_OBMC;
+            while (m <= AV1_MM_LOCALWARP) {
+                if ((allowed & m) != 0) {
+                    dr_copy(&tc, p, AV1ENC_CAND_W);
+                    store64(&tc + AV1ENCC_MM, m);
+                    var j = av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, &tc);
+                    if (j < 0) { return 0 - j; }
+                    if (j < best_j) { Av1_Enc_Mm_Bad = Av1_Enc_Mm_Bad + 1; }
+                }
+                m = m + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return DR_OK;
+}
+# The single-reference candidate cb of the block at (r, c) again with each motion mode the frame lets it take
+# (av1_enc_mm_allowed), OBMC then LOCALWARP as libaom's motion_mode_rd orders them, each a trial kept only where it
+# costs less than *bj (then in out, its cost at *bj). A LOCALWARP record takes the filter the reader derives for it
+# (av1_fb_set_motion_mode: it codes none).
+fn av1_enc_mm(tile, ec, r, c, bsize, st, has_chroma, tx_size, cb, out, bj): i64 {
+    var allowed = av1_enc_mm_allowed(tile, r, c, bsize, cb);
+    if (allowed < 0) { return 0 - allowed; }
+    if (Av1_Enc_Mm_Verify) {
+        var ev = av1_enc_mm_verify(tile, ec, r, c, bsize, cb, allowed);
+        if (ev != DR_OK) { return ev; }
+    }
+    var tc[144];   # 144 bytes: a candidate (AV1ENC_CAND_W)
+    var m = AV1_MM_OBMC;
+    while (m <= AV1_MM_LOCALWARP) {
+        if ((allowed & m) != 0) {
+            dr_copy(&tc, cb, AV1ENC_CAND_W);
+            store64(&tc + AV1ENCC_MM, m);
+            var j = av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, &tc);
+            if (j < 0) { return 0 - j; }
+            if (j < load64(bj)) {
+                store64(bj, j);
+                dr_copy(out, &tc, AV1ENC_CAND_W);
+            }
+        }
+        m = m + 1;
+    }
+    return DR_OK;
+}
+
 # The decision for the block (THE DECISION above), into out: a candidate — reference, y_mode, RefMvIdx, the motion
 # vector's row and column. For each reference the block tries (av1_enc_inter_refs), in its order: GLOBALMV, NEARESTMV
 # (RefStackMv[ 0 ]), NEARMV at RefMvIdx 1 (RefStackMv[ 1 ]) from the decoder's MV stack for that reference, and with
@@ -35215,6 +35471,11 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
             var ect = av1_enc_comp_types(tile, ec, r, c, bsize, st, has_chroma, tx_size, p, out, &best_j);
             if (ect != DR_OK) { return ect; }
         }
+        # the motion modes (MOTION MODES above): a single-reference candidate again with OBMC and with local warp
+        if (((decide & AV1ENC_DECIDE_MOTION_MODE) != 0) && (load64(p + AV1ENCC_REF1) < AV1_LAST_FRAME)) {
+            var emm = av1_enc_mm(tile, ec, r, c, bsize, st, has_chroma, tx_size, p, out, &best_j);
+            if (emm != DR_OK) { return emm; }
+        }
         # inter-intra (INTER-INTRA above): a single-reference candidate again blended with an intra prediction
         if (((decide & AV1ENC_DECIDE_INTERINTRA) != 0) && (load64(p + AV1ENCC_REF1) < AV1_LAST_FRAME)
           && (bsize >= AV1_BLOCK_8X8) && (bsize <= AV1_BLOCK_32X32)) {
@@ -35227,8 +35488,8 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
     var fh = load64(tile + AV1TILE_FH);
     if (((decide & AV1ENC_DECIDE_FILTER) != 0) && (av1_fh_interpolation_filter(fh) == AV1_INTERP_SWITCHABLE)
       && av1_enc_cand_needs_filter(fh, bsize, out)) {
-        var tc[136];      # 136 bytes: a candidate (AV1ENC_CAND_W)
-        var tbest[136];   # 136 bytes: the cheapest so far, when it is not out
+        var tc[144];      # 144 bytes: a candidate (AV1ENC_CAND_W)
+        var tbest[144];   # 144 bytes: the cheapest so far, when it is not out
         var won = 0;
         var f = AV1_EIGHTTAP + 1;
         while (f < AV1_INTERP_FILTERS) {
@@ -35244,6 +35505,10 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
             f = f + 1;
         }
         if (won) { dr_copy(out, &tbest, AV1ENC_CAND_W); }
+    }
+    if (Av1_Enc_Mm_Verify && ((decide & AV1ENC_DECIDE_MOTION_MODE) != 0)) {
+        var ek = av1_enc_mm_check(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand, ncand, out, best_j);
+        if (ek != DR_OK) { return ek; }
     }
     store64(out_j, best_j);
     return DR_OK;
@@ -35393,7 +35658,7 @@ fn av1_enc_comp_mask(tile, ec, r, c, bsize, st, has_chroma, cand): i64 {
 # and its cost *bj. DR_OK or the error.
 fn av1_enc_comp_types(tile, ec, r, c, bsize, st, has_chroma, tx_size, cb, out, bj): i64 {
     var s = load64(tile + AV1TILE_SEQ);
-    var tc[136];   # 136 bytes: a candidate (AV1ENC_CAND_W)
+    var tc[144];   # 144 bytes: a candidate (AV1ENC_CAND_W)
     var t = 0;
     while (t < 3) {
         var ctype = AV1_COMPOUND_DISTANCE;
@@ -35604,8 +35869,8 @@ fn av1_enc_ii_pick(tile, ec, r, c, bsize, st, has_chroma, cand, sm, wg): i64 {
 # smooth inter-intra, then its wedge inter-intra where the block size has a wedge codebook, with what av1_enc_ii_pick
 # chose, each a trial; one cheaper than *bj becomes the decision (out) and its cost *bj. DR_OK or the error.
 fn av1_enc_ii(tile, ec, r, c, bsize, st, has_chroma, tx_size, cb, out, bj): i64 {
-    var sm[136];   # 136 bytes: the smooth variant (AV1ENC_CAND_W)
-    var wg[136];   # 136 bytes: the wedge variant
+    var sm[144];   # 144 bytes: the smooth variant (AV1ENC_CAND_W)
+    var wg[144];   # 144 bytes: the wedge variant
     dr_copy(&sm, cb, AV1ENC_CAND_W);
     dr_copy(&wg, cb, AV1ENC_CAND_W);
     var e = av1_enc_ii_pick(tile, ec, r, c, bsize, st, has_chroma, cb, &sm, &wg);
@@ -35627,12 +35892,12 @@ fn av1_enc_ii(tile, ec, r, c, bsize, st, has_chroma, tx_size, cb, out, bj): i64 
     return DR_OK;
 }
 # 1 when the block coding candidate cand on frame fh codes an interpolation filter: 5.11.23's needs_interp_filter for
-# a block without skip mode in the SIMPLE motion mode — a GLOBALMV / GLOBAL_GLOBALMV block of 8x8 or more codes none
-# unless its reference's global model is a translation.
+# a block without skip mode in cand's motion mode — a LOCALWARP block codes none, nor a GLOBALMV / GLOBAL_GLOBALMV block
+# of 8x8 or more unless its reference's global model is a translation.
 fn av1_enc_cand_needs_filter(fh, bsize, cand): i64 {
     var gm1 = 0;
     if (load64(cand + AV1ENCC_REF1) >= AV1_LAST_FRAME) { gm1 = av1_fh_gm_type(fh, load64(cand + AV1ENCC_REF1)); }
-    return av1_needs_interp_filter(0, AV1_MM_SIMPLE, bsize, load64(cand + AV1ENCC_MODE),
+    return av1_needs_interp_filter(0, load64(cand + AV1ENCC_MM), bsize, load64(cand + AV1ENCC_MODE),
       av1_fh_gm_type(fh, load64(cand + AV1ENCC_REF)), gm1);
 }
 
@@ -36504,7 +36769,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 131072)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 262144)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -36563,6 +36828,8 @@ fn av1_enc_seq_for(src, sb128, decide, out_err): i64 {
       && ((decide & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA)) != 0)) {
         store64(s + AV1_SEQ_ENABLE_INTERINTRA, 1);
     }
+    # the motion modes (0.8.9): local warp needs the sequence's enable_warped_motion (OBMC needs nothing here)
+    if (av1_enc_mm_on(decide)) { store64(s + AV1_SEQ_ENABLE_WARPED, 1); }
     return s;
 }
 # src's format is the sequence's: its size, depth, planes and subsampling
@@ -36593,7 +36860,7 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     # an inter frame decides its motion, its references, its intra blocks and its partition tree, or nothing
     var decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA
       | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_COMPOUND_TYPE
-      | AV1ENC_DECIDE_INTERINTRA);
+      | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE);
     if (intra) { decide = load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_ALL; }
     var ec = av1_enc_new(src, s, fh, decide);
     var ncc = av1_ncdf_new();
@@ -37240,6 +37507,11 @@ fn av1_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
         if ((fh != 0) && (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_COMPOUND)) { av1_enc_compound_header(fh, e); }
         if ((fh != 0) && (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_FILTER)) {
             store64(fh + AV1FH_INTERP_FILTER, AV1_INTERP_SWITCHABLE);   # each block codes its own (5.9.10)
+        }
+        if ((fh != 0) && av1_enc_mm_on(load64(e + AV1E_DECIDE))) {
+            # each block codes its motion mode (5.9.2 is_motion_mode_switchable), local warp among them
+            store64(fh + AV1FH_MOTION_MODE_SWITCHABLE, 1);
+            store64(fh + AV1FH_ALLOW_WARPED, 1);
         }
     }
     if (fh == 0) { store64(out_err, err); return 0; }

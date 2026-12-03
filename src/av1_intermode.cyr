@@ -2140,28 +2140,36 @@ fn av1_read_motion_mode(sd, cc, out, ctx, ws, fh, refs, skip_mode, y_mode, ref0,
 }
 # the encoder inverse — replays the gate and emits exactly the symbol (if any) the
 # reader consumes: @@use_obmc on the warp-disabled branch (use_obmc = motion_mode ==
-# OBMC; LOCALWARP is not representable there), @@motion_mode on the warp-allowed one.
+# OBMC), @@motion_mode on the warp-allowed one. A motion_mode the reader cannot leave
+# there — anything but SIMPLE where the gate codes nothing, LOCALWARP on the use_obmc
+# branch, a value outside the three — is refused with DR_ERR_BOUNDS before any symbol
+# (0.8.9: it used to be dropped, the stream silently not the record; the
+# av1_write_ref_frames unrepresentable-pair convention).
 fn av1_write_motion_mode(enc, cc, ctx, ws, fh, refs, skip_mode, y_mode, ref0, ref1,
   is_compound, mv_row, mv_col, motion_mode): i64 {
     if (ws == 0) { return DR_ERR_BOUNDS; }
     memset(ws, 0, AV1WS_SIZE);
+    if ((motion_mode < AV1_MM_SIMPLE) || (motion_mode > AV1_MM_LOCALWARP)) { return DR_ERR_BOUNDS; }
     if ((ref0 < AV1_LAST_FRAME) || (ref0 > AV1_ALTREF_FRAME)) { return DR_ERR_BOUNDS; }
     var mi_size = load64(ctx + AV1MVC_MI_SIZE);
     if ((mi_size < 0) || (mi_size >= AV1_BLOCK_SIZES)) { return DR_ERR_BOUNDS; }
-    if (skip_mode != 0) { return DR_OK; }
-    if (av1_fh_is_motion_mode_switchable(fh) == 0) { return DR_OK; }
-    if (av1_min(av1_block_width(mi_size), av1_block_height(mi_size)) < 8) { return DR_OK; }
+    var none = DR_OK;                                # the gate codes nothing: SIMPLE alone
+    if (motion_mode != AV1_MM_SIMPLE) { none = DR_ERR_BOUNDS; }
+    if (skip_mode != 0) { return none; }
+    if (av1_fh_is_motion_mode_switchable(fh) == 0) { return none; }
+    if (av1_min(av1_block_width(mi_size), av1_block_height(mi_size)) < 8) { return none; }
     if (av1_fh_force_integer_mv(fh) == 0) {
         if ((y_mode == AV1_GLOBALMV) || (y_mode == AV1_GLOBAL_GLOBALMV)) {
-            if (av1_fh_gm_type(fh, ref0) > AV1_GM_TRANSLATION) { return DR_OK; }
+            if (av1_fh_gm_type(fh, ref0) > AV1_GM_TRANSLATION) { return none; }
         }
     }
-    if ((is_compound != 0) || (ref1 == AV1_INTRA_FRAME)) { return DR_OK; }
-    if (av1_has_overlappable_candidates(ctx) == 0) { return DR_OK; }
+    if ((is_compound != 0) || (ref1 == AV1_INTRA_FRAME)) { return none; }
+    if (av1_has_overlappable_candidates(ctx) == 0) { return none; }
     var e = av1_find_warp_samples(ctx, ws, mv_row, mv_col);
     if (e != DR_OK) { return e; }
     if ((av1_fh_force_integer_mv(fh) != 0) || (av1_warp_num(ws) == 0)
       || (av1_fh_allow_warped_motion(fh) == 0) || (av1_is_scaled(fh, refs, ref0) != 0)) {
+        if (motion_mode == AV1_MM_LOCALWARP) { return DR_ERR_BOUNDS; }
         av1_write_use_obmc(enc, cc, mi_size, motion_mode == AV1_MM_OBMC);
         return DR_OK;
     }
@@ -2797,6 +2805,45 @@ fn av1_fb_set_interintra(fb, mi_size, ii_mode, wedge, wedge_idx): i64 {
     store64(ct + AV1CT_WEDGEIDX, 0);
     store64(ct + AV1CT_WEDGESIGN, 0);
     store64(ct + AV1CT_MASKTYPE, 0);
+    return DR_OK;
+}
+# A single-reference block's motion mode in the record fb (av1_fb_set_single's) of size mi_size, on the frame of header
+# fh: what read_motion_mode (5.11.27) leaves for it — motion_mode mm, SIMPLE, OBMC or LOCALWARP — and for LOCALWARP the
+# filter read_interp_filters leaves a block that codes none (needs_interp_filter 0: the frame's, EIGHTTAP on a
+# SWITCHABLE frame). The frame-level gate is checked here: is_motion_mode_switchable, a block at least 8 wide and high,
+# no GLOBALMV block whose global model is beyond TRANSLATION, and for LOCALWARP allow_warped_motion with
+# force_integer_mv 0. What the block's neighbours allow (has_overlappable_candidates; find_warp_samples' NumSamples and
+# an unscaled reference for LOCALWARP) is the caller's to keep: av1_write_motion_mode refuses what it cannot code.
+# Returns DR_OK, or DR_ERR_BOUNDS for an mm outside the three, or an OBMC or LOCALWARP the frame-level gate refuses or
+# on a record that is not single-reference (compound, or inter-intra: RefFrame[ 1 ] INTRA_FRAME).
+fn av1_fb_set_motion_mode(fb, fh, mi_size, mm): i64 {
+    if ((fb == 0) || (fh == 0) || (mi_size < 0) || (mi_size >= AV1_BLOCK_SIZES)) { return DR_ERR_BOUNDS; }
+    if ((mm < AV1_MM_SIMPLE) || (mm > AV1_MM_LOCALWARP)) { return DR_ERR_BOUNDS; }
+    var ib = fb + AV1FB_IB;
+    if (mm != AV1_MM_SIMPLE) {
+        if ((load64(ib + AV1IB_ISCOMP) != 0) || (load64(ib + AV1IB_REF1) != AV1_REF_NONE)) { return DR_ERR_BOUNDS; }
+        if ((av1_fh_is_motion_mode_switchable(fh) == 0)
+          || (av1_min(av1_block_width(mi_size), av1_block_height(mi_size)) < 8)) {
+            return DR_ERR_BOUNDS;
+        }
+        var ref0 = load64(ib + AV1IB_REF0);
+        if ((ref0 < AV1_LAST_FRAME) || (ref0 > AV1_ALTREF_FRAME)) { return DR_ERR_BOUNDS; }
+        if ((av1_fh_force_integer_mv(fh) == 0) && (load64(ib + AV1IB_YMODE) == AV1_GLOBALMV)
+          && (av1_fh_gm_type(fh, ref0) > AV1_GM_TRANSLATION)) {
+            return DR_ERR_BOUNDS;
+        }
+    }
+    if ((mm == AV1_MM_LOCALWARP)
+      && ((av1_fh_allow_warped_motion(fh) == 0) || (av1_fh_force_integer_mv(fh) != 0))) {
+        return DR_ERR_BOUNDS;
+    }
+    store64(ib + AV1IB_MOTIONMODE, mm);
+    if (mm == AV1_MM_LOCALWARP) {
+        var filt = av1_fh_interpolation_filter(fh);
+        if (filt == AV1_INTERP_SWITCHABLE) { filt = AV1_EIGHTTAP; }
+        store64(ib + AV1IB_INTERP, filt);
+        store64(ib + AV1IB_INTERP + 8, filt);
+    }
     return DR_OK;
 }
 # inter_frame_mode_info (5.11.15) — the outer driver. The neighbour cache

@@ -1,0 +1,690 @@
+# tests/av1_enc_mm.tcyr — THE MOTION MODES (src/av1_enc.cyr, 0.8.9 bite 11: AV1ENC_DECIDE_MOTION_MODE)
+#
+# Within the inter decision, every single-reference candidate is tried again with OBMC and with local warp where the
+# frame lets the block take them (av1_enc_mm_allowed: read_motion_mode's gate, and for LOCALWARP a model the decoder
+# warps with). The evidence is the decoder's:
+#   * answers known by construction — a picture BUILT block by block, in decode order, by the decoder's own prediction
+#     (av1_inter_predict on a decoder tile, each block stored as the decoder stores it): blocks of even rows SIMPLE at a
+#     whole-sample vector of their own, blocks of odd rows at the zero vector with OBMC (even columns) or LOCALWARP (odd
+#     columns, the samples find_warp_samples gives them) — is coded losslessly with exactly those motion modes, cell for
+#     cell as the decoder reads them (the grid's AV1MIR_MOTIONMODE), every block skip; only the exact mode can give
+#     that. Without the bit the same picture needs a residual. In 8x8, 16x16 and 32x32 blocks;
+#   * the gate is the writer's: with Av1_Enc_Mm_Verify set, every candidate's allowed modes are held to what
+#     av1_write_motion_mode codes for it (LOCALWARP only where the decoder's model warps), and every decision to two
+#     exact invariants — its candidate, trialled again, costs what the decision says, and no single-reference
+#     candidate in a motion mode its gate allows costs less;
+#   * sequences in every format and depth decode to the encoder's reconstruction, the self-check holding;
+#   * the record setter's fields and refusals, the bit alone a no-op, the decide refusal, and OOM.
+include "src/main.cyr"
+
+var Mm_Seed = 1;
+var Mm_Sb = 0;        # the superblock size the encodes use: 0 = 64x64, 1 = 128x128
+fn mm_rnd(): i64 {
+    Mm_Seed = ((Mm_Seed * 1103515245) + 12345) & 2147483647;
+    return Mm_Seed >> 8;
+}
+# a w x h picture: kind 0 = LCG noise from seed; 2 = a gradient moved dx samples right with a 16 x 16 noise square at
+# (2 dx, dx), its left half sheared one sample a row (a moving, turning object over a moving background)
+fn mm_pic(w, h, np, subx, suby, bd, kind, dx, seed): i64 {
+    Mm_Seed = seed;
+    var e = 0;
+    var f = dr_frame_new(w, h, np, subx, suby, bd, 8, &e);
+    if (f == 0) { return 0; }
+    var maxv = (1 << bd) - 1;
+    var p = 0;
+    while (p < np) {
+        var sx = 0;
+        var sy = 0;
+        if (p > 0) {
+            sx = subx;
+            sy = suby;
+        }
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var gx = x - (dx >> sx);
+                var v = ((((gx * 3) + (y * 5)) + (p * 40)) % (maxv + 1) + (maxv + 1)) % (maxv + 1);
+                if (kind == 0) { v = mm_rnd() % (maxv + 1); }
+                if (kind == 2) {
+                    var lx = x << sx;
+                    var ly = y << sy;
+                    if ((lx >= (2 * dx)) && (lx < ((2 * dx) + 16)) && (ly >= dx) && (ly < (dx + 16))) {
+                        v = mm_rnd() % (maxv + 1);
+                    }
+                    if ((lx < (w / 2)) && ((ly & 1) != 0)) { v = (v + ((ly * dx) & 63)) % (maxv + 1); }
+                }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# a w x h picture of BLURRED noise (each sample the mean of a 5 x 5 window of LCG noise from seed): unique under any
+# shift, yet smooth enough that the motion search's SAD falls towards the true vector from a few samples away — white
+# noise gives it nothing to follow (the search lands anywhere)
+fn mm_blur(w, h, np, subx, suby, bd, seed): i64 {
+    var n = mm_pic(w + 4, h + 4, np, subx, suby, bd, 0, 0, seed);
+    var e = 0;
+    var f = dr_frame_new(w, h, np, subx, suby, bd, 8, &e);
+    if ((n == 0) || (f == 0)) { return 0; }
+    var p = 0;
+    while (p < np) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var t = 0;
+                var dy = 0;
+                while (dy < 5) {
+                    var dx = 0;
+                    while (dx < 5) {
+                        t = t + dr_frame_get(n, p, av1_min(x + dx, dr_frame_plane_width(n, p) - 1),
+                          av1_min(y + dy, dr_frame_plane_height(n, p) - 1));
+                        dx = dx + 1;
+                    }
+                    dy = dy + 1;
+                }
+                dr_frame_set(f, p, x, y, t / 25);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# sum of |a - b| over every visible sample
+fn mm_sad(a, b): i64 {
+    var n = 0;
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                var d = dr_frame_get(a, p, x, y) - dr_frame_get(b, p, x, y);
+                if (d < 0) { d = 0 - d; }
+                n = n + d;
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return n;
+}
+
+enum MmConst {
+    MM_SMOOTH = 1;     # EIGHTTAP_SMOOTH (interp_filter 1)
+    MM_SHARP = 2;      # EIGHTTAP_SHARP
+    MM_B4X8 = 1;       # the MiSizes of 5.11.5's Num_4x4 tables that the source has no names for
+    MM_B8X4 = 2;
+    MM_B8X16 = 4;
+    MM_B16X8 = 5;
+    MM_B4X16 = 16;
+    MM_B16X4 = 17;
+    MM_MAX = 8;
+    MM_CELLS = 1024;   # the 4x4 cells a built picture may have (128 x 128)
+}
+var Mm_Srcs = 0;      # MM_MAX pictures
+var Mm_Tus = 0;       # their temporal units
+var Mm_Lens = 0;
+var Mm_Recs = 0;      # their reconstructions
+var Mm_Err = 0;
+# encode srcs[0..n) with one encoder deciding decide, then decode the temporal units one at a time with a streaming
+# decoder: 0 when every output is its reconstruction (and, lossless, its source), else -1 encode, -2 decode, -3
+# output != reconstruction, -4 setup, -5 a lossless reconstruction that is not its source
+fn mm_run(n, q, bs, decide): i64 {
+    if (n > MM_MAX) { return 0 - 4; }
+    var e = 0;
+    var enc = av1_encoder_new(q, bs, Mm_Sb, decide, &e);
+    if (enc == 0) { Mm_Err = e; return 0 - 1; }
+    var k = 0;
+    while (k < n) {
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(enc, load64(Mm_Srcs + (k * 8)), &len, &rec, &e);
+        if (tu == 0) { Mm_Err = e; return 0 - 1; }
+        store64(Mm_Tus + (k * 8), tu);
+        store64(Mm_Lens + (k * 8), len);
+        store64(Mm_Recs + (k * 8), rec);
+        k = k + 1;
+    }
+    var dec = av1_decoder_new(0);
+    if (dec == 0) { return 0 - 4; }
+    k = 0;
+    while (k < n) {
+        var de = 0;
+        var out = av1_decoder_decode(dec, load64(Mm_Tus + (k * 8)), load64(Mm_Lens + (k * 8)), &de);
+        if ((out == 0) || (de != DR_OK)) { return 0 - 2; }
+        if (mm_sad(out, load64(Mm_Recs + (k * 8))) != 0) { return 0 - 3; }
+        if ((q == 0) && (mm_sad(out, load64(Mm_Srcs + (k * 8))) != 0)) { return 0 - 5; }
+        k = k + 1;
+    }
+    return 0;
+}
+var Mm_Cells = 0;     # frame k's MI cells (mm_read)
+var Mm_Skip = 0;      # its skip cells
+var Mm_Obmc = 0;      # its OBMC cells (an inter block, the grid's motion mode OBMC)
+var Mm_Warp = 0;      # its LOCALWARP cells
+var Mm_Got = 0;       # MM_CELLS i64: each cell's motion mode, raster order
+var Mm_GotMv = 0;     # MM_CELLS i64: each cell's Mv[ 0 ], row * 65536 + column (each biased by 32768)
+var Mm_Expect = 0;    # MM_CELLS i64: the motion mode each cell of the built picture was predicted with
+var Mm_ExpMv = 0;     # MM_CELLS i64: and its vector, as Mm_GotMv
+fn mm_mvkey(mvr, mvc): i64 { return ((mvr + 32768) * 65536) + (mvc + 32768); }
+# frame k of the last mm_run as the decoder reads it — the temporal units 0..k decoded by the decoder's own pieces
+# (av1_frame_dec_new / _set_inter / _group, the frame end and av1_dpb_update), frame k's grids counted. 0, or -1.
+fn mm_read(k): i64 {
+    var refs = av1_ref_state_new();
+    var dpb = av1_dpb_new();
+    var seq = 0;
+    var j = 0;
+    while (j <= k) {
+        var tu = load64(Mm_Tus + (j * 8));
+        var it = av1_obu_iter_init(tu, load64(Mm_Lens + (j * 8)));
+        var t = 0;
+        var off = 0;
+        var sz = 0;
+        while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+            var e = 0;
+            if (t == AV1_OBU_SEQUENCE_HEADER) { seq = av1_seq_parse(tu + off, sz, &e); }
+            if (t == AV1_OBU_FRAME) {
+                var fh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, tu + off, sz, &e);
+                if (fh == 0) { return 0 - 1; }
+                var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
+                var fdc = av1_frame_dec_new(seq, fh, &e);
+                if (fdc == 0) { return 0 - 1; }
+                av1_frame_dec_set_inter(fdc, dpb, refs);
+                if (av1_frame_dec_group(fdc, tu + off + hb, sz - hb, &e) < 1) { return 0 - 1; }
+                if (j == k) {
+                    var tile = av1_frame_dec_tile0(fdc);
+                    var grid = load64(tile + AV1TILE_MVGRID);
+                    Mm_Cells = 0;
+                    Mm_Skip = 0;
+                    Mm_Obmc = 0;
+                    Mm_Warp = 0;
+                    var r = 0;
+                    while (r < av1_fh_mi_rows(fh)) {
+                        var c = 0;
+                        while (c < av1_fh_mi_cols(fh)) {
+                            Mm_Skip = Mm_Skip + av1_grid_get(tile, AV1TILE_SKIPS, r, c);
+                            var mm = AV1_MM_SIMPLE;
+                            var mk = 0;
+                            if (grid != 0) {
+                                var cell = av1_mv_grid_cell(grid, av1_fh_mi_cols(fh), r, c);
+                                if (load64(cell + AV1MIR_REF0) > AV1_INTRA_FRAME) {
+                                    mm = load64(cell + AV1MIR_MOTIONMODE);
+                                }
+                                mk = mm_mvkey(load64(cell + AV1MIR_MV0ROW), load64(cell + AV1MIR_MV0COL));
+                            }
+                            if (Mm_Cells < MM_CELLS) { store64(Mm_GotMv + (Mm_Cells * 8), mk); }
+                            if (mm == AV1_MM_OBMC) { Mm_Obmc = Mm_Obmc + 1; }
+                            if (mm == AV1_MM_LOCALWARP) { Mm_Warp = Mm_Warp + 1; }
+                            if (Mm_Cells < MM_CELLS) { store64(Mm_Got + (Mm_Cells * 8), mm); }
+                            Mm_Cells = Mm_Cells + 1;
+                            c = c + 1;
+                        }
+                        r = r + 1;
+                    }
+                }
+                var fr = av1_frame_dec_finish(fdc, &e);
+                if (fr == 0) { return 0 - 1; }
+                av1_dpb_update(dpb, refs, seq, fh, fr);
+            }
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# The record setter
+# ================================================================
+fn test_mm_setter() {
+    var fh = dr_alloc(AV1FH_SIZE);   # a zeroed header: interpolation_filter EIGHTTAP, no motion mode switching
+    if (fh != 0) { dr_fill(fh, 0, AV1FH_SIZE); }
+    var fb = av1_blockinfo_new();
+    if ((fh == 0) || (fb == 0)) { assert(0, "setup"); return 0; }
+    var ib = fb + AV1FB_IB;
+    var b16 = AV1ENC_BLOCK_16X16;
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_NEWMV, 0, 6, 2, 0), DR_OK, "a single-reference record");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_OBMC), DR_ERR_BOUNDS,
+      "OBMC refused where the frame does not switch motion modes");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_SIMPLE), DR_OK, "SIMPLE taken anywhere");
+    store64(fh + AV1FH_MOTION_MODE_SWITCHABLE, 1);
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_OBMC), DR_OK, "OBMC");
+    assert_eq(load64(ib + AV1IB_MOTIONMODE), AV1_MM_OBMC, "OBMC: motion_mode");
+    assert((load64(ib + AV1IB_MV0 + AV1MV_ROW) == 6) && (load64(ib + AV1IB_YMODE) == AV1_NEWMV)
+      && (load64(ib + AV1IB_REF1) == AV1_REF_NONE), "OBMC: the mode, the vector and the references kept");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_LOCALWARP), DR_ERR_BOUNDS,
+      "LOCALWARP refused where the frame does not allow warped motion");
+    store64(fh + AV1FH_ALLOW_WARPED, 1);
+    store64(fh + AV1FH_FORCE_INT_MV, 1);
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_LOCALWARP), DR_ERR_BOUNDS,
+      "LOCALWARP refused under force_integer_mv (5.11.27 codes use_obmc there)");
+    assert_eq(load64(ib + AV1IB_MOTIONMODE), AV1_MM_OBMC, "a refusal changes nothing");
+    store64(fh + AV1FH_FORCE_INT_MV, 0);
+    # a SWITCHABLE frame: a block's own filter, which LOCALWARP drops for the one the reader derives (EIGHTTAP)
+    store64(fh + AV1FH_INTERP_FILTER, AV1_INTERP_SWITCHABLE);
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_NEWMV, 0, 6, 2, 0), DR_OK, "again single");
+    assert_eq(av1_fb_set_interp(fb, fh, MM_SHARP), DR_OK, "its own filter, SHARP");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_OBMC), DR_OK, "OBMC keeps it");
+    assert_eq(load64(ib + AV1IB_INTERP), MM_SHARP, "OBMC: the filter it codes kept");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_LOCALWARP), DR_OK, "LOCALWARP");
+    assert_eq(load64(ib + AV1IB_MOTIONMODE), AV1_MM_LOCALWARP, "LOCALWARP: motion_mode");
+    assert((load64(ib + AV1IB_INTERP) == AV1_EIGHTTAP) && (load64(ib + AV1IB_INTERP + 8) == AV1_EIGHTTAP),
+      "LOCALWARP on a SWITCHABLE frame: EIGHTTAP both ways, what read_interp_filters leaves (no filter coded)");
+    # on a frame of one fixed filter LOCALWARP keeps the frame's
+    store64(fh + AV1FH_INTERP_FILTER, MM_SMOOTH);
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_NEWMV, 0, 6, 2, 0), DR_OK, "again single");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_LOCALWARP), DR_OK, "LOCALWARP, a SMOOTH frame");
+    assert((load64(ib + AV1IB_INTERP) == MM_SMOOTH) && (load64(ib + AV1IB_INTERP + 8) == MM_SMOOTH),
+      "LOCALWARP on a SMOOTH frame: the frame's filter");
+    store64(fh + AV1FH_INTERP_FILTER, AV1_EIGHTTAP);
+    # sizes: 8x8 the smallest (min(w, h) >= 8); 8x16 and 16x8 too; 8x4, 4x8, 4x16 and 16x4 not
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_NEWMV, 0, 6, 2, 0), DR_OK, "again single");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, AV1_BLOCK_8X8, AV1_MM_OBMC), DR_OK, "8x8 takes OBMC");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, MM_B8X16, AV1_MM_LOCALWARP), DR_OK, "8x16 takes LOCALWARP");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, MM_B16X8, AV1_MM_OBMC), DR_OK, "16x8 takes OBMC");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, AV1_BLOCK_128X128, AV1_MM_OBMC), DR_OK, "128x128 takes OBMC");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, MM_B8X4, AV1_MM_OBMC), DR_ERR_BOUNDS, "8x4: none");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, MM_B4X8, AV1_MM_OBMC), DR_ERR_BOUNDS, "4x8: none");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, MM_B4X16, AV1_MM_LOCALWARP), DR_ERR_BOUNDS, "4x16: none");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, MM_B16X4, AV1_MM_LOCALWARP), DR_ERR_BOUNDS, "16x4: none");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, AV1_BLOCK_4X4, AV1_MM_SIMPLE), DR_OK, "4x4 takes SIMPLE");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, AV1_BLOCK_SIZES, AV1_MM_SIMPLE), DR_ERR_BOUNDS, "MiSize past the table");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, 3), DR_ERR_BOUNDS, "motion_mode 3");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, 0 - 1), DR_ERR_BOUNDS, "motion_mode -1");
+    # a GLOBALMV block whose global model is beyond TRANSLATION codes none (5.11.27); a translation one does
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST2_FRAME, AV1_GLOBALMV, 0, 0, 0, 0), DR_OK, "GLOBALMV off LAST2");
+    store64(fh + AV1FH_GM_TYPE + ((AV1_LAST2_FRAME - 1) * 8), AV1_GM_ROTZOOM);
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_OBMC), DR_ERR_BOUNDS, "GLOBALMV, a ROTZOOM model: none");
+    store64(fh + AV1FH_FORCE_INT_MV, 1);
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_OBMC), DR_OK,
+      "GLOBALMV, a ROTZOOM model, force_integer_mv: OBMC (the global gate is skipped)");
+    store64(fh + AV1FH_FORCE_INT_MV, 0);
+    store64(fh + AV1FH_GM_TYPE + ((AV1_LAST2_FRAME - 1) * 8), AV1_GM_TRANSLATION);
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_LOCALWARP), DR_OK, "GLOBALMV, a TRANSLATION model: LOCALWARP");
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST2_FRAME, AV1_NEWMV, 0, 0, 0, 0), DR_OK, "NEWMV off LAST2");
+    store64(fh + AV1FH_GM_TYPE + ((AV1_LAST2_FRAME - 1) * 8), AV1_GM_AFFINE);
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_OBMC), DR_OK, "NEWMV, an AFFINE model: not gated");
+    store64(fh + AV1FH_GM_TYPE + ((AV1_LAST2_FRAME - 1) * 8), AV1_GM_IDENTITY);
+    # a compound record, an inter-intra one: neither takes a motion mode
+    assert_eq(av1_fb_set_compound(fb, fh, AV1_LAST_FRAME, AV1_LAST2_FRAME, AV1_GLOBAL_GLOBALMV, 0, 0, 0, 0, 0, 0),
+      DR_OK, "a compound record");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_OBMC), DR_ERR_BOUNDS, "a compound record: no OBMC");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_SIMPLE), DR_OK, "a compound record: SIMPLE");
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_NEWMV, 0, 6, 2, 0), DR_OK, "again single");
+    assert_eq(av1_fb_set_interintra(fb, b16, 1, 0, 0), DR_OK, "inter-intra");
+    assert_eq(av1_fb_set_motion_mode(fb, fh, b16, AV1_MM_LOCALWARP), DR_ERR_BOUNDS, "an inter-intra record: none");
+    assert_eq(load64(ib + AV1IB_MOTIONMODE), AV1_MM_SIMPLE, "refusals change nothing");
+}
+
+# ================================================================
+# Answers known by construction
+# ================================================================
+# the whole-sample vector (in 1/8 units) a SIMPLE block of the built picture takes: within two samples of zero (L1), so
+# each is a warp sample of the zero-vector block beside it (7.10.4.2: |difference| <= 16 for 8x8 to 16x16)
+fn mm_vec(i, row): i64 {
+    var k = i % 8;
+    var vr = 0;
+    var vc = 8;
+    if (k == 1) { vr = 8; vc = 0; }
+    if (k == 2) { vr = 0; vc = 0 - 8; }
+    if (k == 3) { vr = 0 - 8; vc = 0; }
+    if (k == 4) { vr = 8; vc = 0 - 8; }
+    if (k == 5) { vr = 0 - 8; vc = 8; }
+    if (k == 6) { vr = 0; vc = 16; }
+    if (k == 7) { vr = 16; vc = 0; }
+    if (row) { return vr; }
+    return vc;
+}
+# picture 1 of a lossless sequence of two w x h pictures (4:2:0, 8-bit) in blocks of n0 x n0 (bsize), 64x64
+# superblocks: picture 0 blurred noise A (mm_blur), picture 1 BUILT by the decoder's own prediction off A, block by
+# block in decode order (each superblock's blocks in Z order), on a decoder tile under the inter frame header the
+# encoder codes (motion modes switchable, warped motion allowed): a block of even block row SIMPLE at its own
+# whole-sample vector (mm_vec), a block of odd block row at the zero vector — OBMC in an even block column, LOCALWARP in
+# an odd one (OBMC where the decoder's model from its samples is not one it warps with). Each cell's motion mode and
+# vector into Mm_Expect and Mm_ExpMv. 0, or -1.
+fn mm_built(w, h, n0, bsize, seed): i64 {
+    var a = mm_blur(w, h, 3, 1, 1, 8, seed);
+    if (a == 0) { return 0 - 1; }
+    store64(Mm_Srcs, a);
+    # the encoder's state after its key frame, A coded losslessly: its sequence, references and DPB
+    var e = 0;
+    var enc = av1_encoder_new(0, bsize, 0, AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_MOTION_MODE, &e);
+    if (enc == 0) { return 0 - 1; }
+    var len = 0;
+    var rec = 0;
+    if (av1_encoder_encode(enc, a, &len, &rec, &e) == 0) { return 0 - 1; }
+    var s = load64(enc + AV1E_SEQ);
+    var refs = av1_encoder_refs(enc);
+    var dpb = av1_encoder_dpb(enc);
+    var fh = av1_fh_init_inter(s, refs, 0, 1, 0, 1, &e);
+    if (fh == 0) { return 0 - 1; }
+    store64(fh + AV1FH_MOTION_MODE_SWITCHABLE, 1);
+    store64(fh + AV1FH_ALLOW_WARPED, 1);
+    var fdc = av1_frame_dec_new(s, fh, &e);
+    if (fdc == 0) { return 0 - 1; }
+    av1_frame_dec_set_inter(fdc, dpb, refs);
+    var tile = av1_frame_tile_setup(fdc, 0, &e);
+    if (tile == 0) { return 0 - 1; }
+    if (av1_tile_set_inter_ctx(tile, fh, refs, s, dpb) != DR_OK) { return 0 - 1; }
+    var frame = load64(tile + AV1TILE_FRAME);
+    var ctx = load64(tile + AV1TILE_MVCTX);
+    var ws = load64(tile + AV1TILE_WS);
+    var fb = av1_blockinfo_new();
+    var st = dr_alloc(40);   # 40 bytes: av1_inter_block_setup's five i64
+    var wm = av1_warp_model_new();
+    if ((fb == 0) || (st == 0) || (wm == 0)) { return 0 - 1; }
+    var mi_cols = w / 4;
+    var n4 = n0 / 4;
+    var per = 64 / n0;       # blocks along a superblock's side
+    var i = 0;
+    while (i < MM_CELLS) {
+        store64(Mm_Expect + (i * 8), AV1_MM_SIMPLE);
+        store64(Mm_ExpMv + (i * 8), 0);
+        i = i + 1;
+    }
+    var sby = 0;
+    while ((sby * 64) < h) {
+        var sbx = 0;
+        while ((sbx * 64) < w) {
+            var k = 0;
+            while (k < (per * per)) {
+                # Z order: k's even bits the column within the superblock, its odd bits the row
+                var zc = 0;
+                var zr = 0;
+                var bit = 0;
+                while (bit < 4) {
+                    zc = zc | (((k >> (2 * bit)) & 1) << bit);
+                    zr = zr | (((k >> ((2 * bit) + 1)) & 1) << bit);
+                    bit = bit + 1;
+                }
+                var bx = (sbx * per) + zc;
+                var by = (sby * per) + zr;
+                if (((bx * n0) < w) && ((by * n0) < h)) {
+                    var r = by * n4;
+                    var c = bx * n4;
+                    var mm = AV1_MM_SIMPLE;
+                    var vr = 0;
+                    var vc = 0;
+                    var ym = AV1_GLOBALMV;
+                    if ((by & 1) == 0) {
+                        vr = mm_vec(bx + (3 * by), 1);
+                        vc = mm_vec(bx + (3 * by), 0);
+                        ym = AV1_NEWMV;
+                    } else {
+                        mm = AV1_MM_OBMC;
+                        if ((bx & 1) != 0) { mm = AV1_MM_LOCALWARP; }
+                    }
+                    if (av1_fb_set_single(fb, fh, AV1_LAST_FRAME, ym, 0, vr, vc, 0) != DR_OK) { return 0 - 1; }
+                    av1_inter_block_setup(tile, r, c, bsize, st);
+                    av1_mvctx_set_refs(ctx, AV1_LAST_FRAME, AV1_REF_NONE);
+                    if ((mm != AV1_MM_SIMPLE) && (av1_has_overlappable_candidates(ctx) == 0)) { return 0 - 1; }
+                    if (mm == AV1_MM_LOCALWARP) {
+                        if (av1_find_warp_samples(ctx, ws, 0, 0) != DR_OK) { return 0 - 1; }
+                        var valid = 0;
+                        if ((av1_warp_num(ws) > 0) && (av1_warp_estimation(ws, r, c, bsize, 0, 0, wm) == DR_OK)
+                          && (av1_warp_model_valid(wm) != 0) && (av1_setup_shear(wm) == DR_OK)) {
+                            valid = av1_warp_model_shear_valid(wm);
+                        }
+                        if (valid == 0) { mm = AV1_MM_OBMC; }
+                    }
+                    if (av1_fb_set_motion_mode(fb, fh, bsize, mm) != DR_OK) { return 0 - 1; }
+                    var has_chroma = av1_has_chroma(frame, r, c, n4, n4, 1, 1);
+                    if (av1_inter_predict(tile, r, c, bsize, fb, st, has_chroma) != DR_OK) { return 0 - 1; }
+                    av1_inter_store_block(tile, r, c, bsize, fb, 0, has_chroma, 0);
+                    var yy = 0;
+                    while (yy < n4) {
+                        var xx = 0;
+                        while (xx < n4) {
+                            var cell = ((r + yy) * mi_cols) + (c + xx);
+                            if (cell < MM_CELLS) {
+                                store64(Mm_Expect + (cell * 8), mm);
+                                store64(Mm_ExpMv + (cell * 8), mm_mvkey(vr, vc));
+                            }
+                            xx = xx + 1;
+                        }
+                        yy = yy + 1;
+                    }
+                }
+                k = k + 1;
+            }
+            sbx = sbx + 1;
+        }
+        sby = sby + 1;
+    }
+    # the prediction, the picture
+    var p1 = mm_pic(w, h, 3, 1, 1, 8, 0, 0, seed + 1);
+    if (p1 == 0) { return 0 - 1; }
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(p1, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(p1, p)) {
+                dr_frame_set(p1, p, x, y, dr_frame_get(frame, p, x, y));
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    store64(Mm_Srcs + 8, p1);
+    return 0;
+}
+# a built picture coded with the bit: every cell the motion mode it was built with, every block skip; without it a
+# residual and no motion mode
+fn mm_known(w, h, n0, bsize, seed, tag): i64 {
+    if (mm_built(w, h, n0, bsize, seed) != 0) { assert(0, tag); return 0; }
+    var nobmc = 0;
+    var nwarp = 0;
+    var i = 0;
+    while (i < ((w / 4) * (h / 4))) {
+        if (load64(Mm_Expect + (i * 8)) == AV1_MM_OBMC) { nobmc = nobmc + 1; }
+        if (load64(Mm_Expect + (i * 8)) == AV1_MM_LOCALWARP) { nwarp = nwarp + 1; }
+        i = i + 1;
+    }
+    assert((nobmc > 0) && (nwarp > 0), "the built picture has OBMC blocks and LOCALWARP ones");
+    var d = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_MOTION_MODE;
+    assert_eq(mm_run(2, 0, bsize, d), 0, tag);
+    assert_eq(mm_read(1), 0, "the decoder reads picture 1");
+    # the precondition: the motion search found every block's vector (the SIMPLE blocks' own, the others' zero)
+    var found = 1;
+    var same = 1;
+    i = 0;
+    while (i < Mm_Cells) {
+        if (load64(Mm_GotMv + (i * 8)) != load64(Mm_ExpMv + (i * 8))) { found = 0; }
+        if (load64(Mm_Got + (i * 8)) != load64(Mm_Expect + (i * 8))) { same = 0; }
+        i = i + 1;
+    }
+    assert(found, "built picture: every block at the vector it was built with");
+    assert(same, "built picture: every cell the motion mode it was built with");
+    assert_eq(Mm_Obmc, nobmc, "built picture: its OBMC cells");
+    assert_eq(Mm_Warp, nwarp, "built picture: its LOCALWARP cells");
+    assert_eq(Mm_Skip, Mm_Cells, "built picture: every block exact, no residual");
+    assert_eq(mm_run(2, 0, bsize, AV1ENC_DECIDE_MOTION), 0, "without the bit: decodes");
+    assert_eq(mm_read(1), 0, "the decoder reads it");
+    assert_eq(Mm_Obmc + Mm_Warp, 0, "without the bit: every block SIMPLE");
+    assert(Mm_Skip < Mm_Cells, "without the bit: a residual");
+    return 0;
+}
+fn test_mm_known() {
+    Av1_Enc_Mm_Verify = 1;
+    Av1_Enc_Mm_N = 0;
+    Av1_Enc_Mm_Dec = 0;
+    Av1_Enc_Mm_Bad = 0;
+    mm_known(64, 64, 16, AV1ENC_BLOCK_16X16, 17, "built picture in 16x16 blocks: decodes");
+    # (a seed whose 8x8 vectors the motion search finds: its diamond can step past a one-sample vector in an 8x8 block)
+    mm_known(32, 32, 8, AV1ENC_BLOCK_8X8, 24, "built picture in 8x8 blocks (the smallest that take one): decodes");
+    mm_known(128, 64, 32, AV1ENC_BLOCK_32X32, 41, "built picture in 32x32 blocks: decodes");
+    assert(Av1_Enc_Mm_N > 40, "every candidate's gate checked against the writer");
+    assert(Av1_Enc_Mm_Dec > 30, "every decision checked");
+    assert_eq(Av1_Enc_Mm_Bad, 0, "the gates the writer's; each decision its own cost, no motion mode cheaper");
+    Av1_Enc_Mm_Verify = 0;
+}
+
+# ================================================================
+# Sequences, the bit alone, refusals, OOM
+# ================================================================
+# n pictures of a moving, turning object over a moving gradient (mm_pic kind 2, 3 k samples right each) into Mm_Srcs
+fn mm_seq(w, h, np, subx, suby, bd, n): i64 {
+    var k = 0;
+    while (k < n) {
+        var pk = mm_pic(w, h, np, subx, suby, bd, 2, 3 * k, 101 + (k * 31));
+        if (pk == 0) { return 0 - 1; }
+        store64(Mm_Srcs + (k * 8), pk);
+        k = k + 1;
+    }
+    return 0;
+}
+fn mm_case(w, h, np, subx, suby, bd, n, q, bs, decide): i64 {
+    if (mm_seq(w, h, np, subx, suby, bd, n) != 0) { return 0 - 4; }
+    return mm_run(n, q, bs, decide);
+}
+var Mm_Mo = 0;        # the OBMC and LOCALWARP cells of the last mm_moded run's inter frames
+var Mm_Wo = 0;        # of those, the LOCALWARP ones
+fn mm_moded(n): i64 {
+    Mm_Mo = 0;
+    Mm_Wo = 0;
+    var k = 1;
+    while (k < n) {
+        if (mm_read(k) != 0) { return 0 - 1; }
+        Mm_Mo = (Mm_Mo + Mm_Obmc) + Mm_Warp;
+        Mm_Wo = Mm_Wo + Mm_Warp;
+        k = k + 1;
+    }
+    return 0;
+}
+fn test_mm_sequences() {
+    var d = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_MOTION_MODE;
+    Av1_Enc_Mm_Verify = 1;
+    Av1_Enc_Mm_N = 0;
+    Av1_Enc_Mm_Dec = 0;
+    Av1_Enc_Mm_Flat = 0;
+    Av1_Enc_Mm_Bad = 0;
+    assert_eq(mm_case(64, 64, 3, 1, 1, 8, 4, 100, 6, d), 0, "motion modes: 4:2:0 64x64, q100");
+    assert_eq(mm_moded(4), 0, "read");
+    assert((Mm_Mo > 0) && (Mm_Wo > 0), "4:2:0: OBMC and LOCALWARP blocks");
+    assert_eq(mm_case(37, 23, 3, 1, 1, 8, 4, 140, 3, d), 0, "motion modes: 4:2:0 37x23, q140");
+    assert_eq(mm_case(48, 40, 3, 1, 0, 10, 4, 120, 3, d), 0, "motion modes: 4:2:2 10-bit, q120");
+    assert_eq(mm_moded(4), 0, "read");
+    assert(Mm_Mo > 0, "4:2:2 10-bit: a block of a motion mode");
+    assert_eq(mm_case(40, 72, 3, 0, 0, 12, 4, 120, 3, d), 0, "motion modes: 4:4:4 12-bit, q120");
+    assert_eq(mm_moded(4), 0, "read");
+    assert(Mm_Mo > 0, "4:4:4 12-bit: a block of a motion mode");
+    assert_eq(mm_case(64, 48, 1, 1, 1, 8, 4, 120, 3, d), 0, "motion modes: monochrome, q120");
+    assert_eq(mm_case(64, 48, 3, 1, 1, 8, 3, 0, 6, d), 0, "motion modes: lossless, every picture back");
+    # with a SWITCHABLE frame: an OBMC block codes its filter, a LOCALWARP one none
+    assert_eq(mm_case(64, 64, 3, 1, 1, 8, 4, 100, 3, d | AV1ENC_DECIDE_FILTER), 0, "motion modes + filter, q100");
+    assert_eq(mm_moded(4), 0, "read");
+    assert((Mm_Mo > 0) && (Mm_Wo > 0), "with the filter: OBMC and LOCALWARP blocks");
+    # with inter-intra: each its own candidate (5.11.27 gives an inter-intra block SIMPLE)
+    assert_eq(mm_case(64, 48, 3, 1, 1, 8, 3, 120, 3, d | AV1ENC_DECIDE_INTERINTRA), 0, "motion modes + inter-intra");
+    Mm_Sb = 1;
+    assert_eq(mm_case(136, 72, 3, 1, 1, 8, 3, 120, 6, d), 0, "motion modes: 128x128 superblocks");
+    assert_eq(mm_moded(3), 0, "read");
+    assert(Mm_Mo > 0, "128x128 superblocks: a block of a motion mode");
+    Mm_Sb = 0;
+    # with every decision (the partition search's self-check on)
+    av1_enc_set_verify(1);
+    assert_eq(mm_case(96, 64, 3, 1, 1, 8, 3, 140, 3, 262143), 0, "every decision (262143), q140");
+    assert_eq(mm_moded(3), 0, "read");
+    assert(Mm_Mo > 0, "every decision: a block of a motion mode");
+    assert_eq(Av1_Enc_Verify_Bad, 0, "the partition search's self-check holds with the motion modes");
+    av1_enc_set_verify(0);
+    assert(Av1_Enc_Mm_N > 1000, "gates checked");
+    assert(Av1_Enc_Mm_Dec > 500, "decisions checked");
+    assert(Av1_Enc_Mm_Flat > 0, "a LOCALWARP the writer codes but the decoder would not warp, screened out");
+    assert_eq(Av1_Enc_Mm_Bad, 0, "the gates and each decision's invariants hold in every sequence");
+    Av1_Enc_Mm_Verify = 0;
+}
+# the bit without the inter decision decides nothing: every temporal unit the stream without it, byte for byte
+fn mm_alone(d, msg): i64 {
+    assert_eq(mm_run(3, 100, 6, d), 0, "without the bit: decodes");
+    var tus = dr_alloc(3 * 8);
+    var lens = dr_alloc(3 * 8);
+    var k = 0;
+    while (k < 3) {
+        store64(tus + (k * 8), load64(Mm_Tus + (k * 8)));
+        store64(lens + (k * 8), load64(Mm_Lens + (k * 8)));
+        k = k + 1;
+    }
+    assert_eq(mm_run(3, 100, 6, d | AV1ENC_DECIDE_MOTION_MODE), 0, "the bit alone: decodes");
+    var same = 1;
+    k = 0;
+    while (k < 3) {
+        var n = load64(lens + (k * 8));
+        if (load64(Mm_Lens + (k * 8)) != n) { same = 0; }
+        var i = 0;
+        while ((same != 0) && (i < n)) {
+            if (load8(load64(tus + (k * 8)) + i) != load8(load64(Mm_Tus + (k * 8)) + i)) { same = 0; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    assert(same, msg);
+    return 0;
+}
+fn test_mm_alone() {
+    if (mm_seq(64, 48, 3, 1, 1, 8, 3) != 0) { assert(0, "pictures"); return 0; }
+    mm_alone(0, "the motion-mode bit without the inter decision: the stream without it");
+    mm_alone(AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_INTER_PARTITION,
+      "the motion-mode bit with neither motion, references nor intra: the stream without it");
+}
+fn test_mm_refusals() {
+    var e = 0;
+    assert_eq(av1_encoder_new(40, 6, 0, 262144, &e), 0, "decide 262144 (no such decision) refused");
+    assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
+    assert(av1_encoder_new(40, 6, 0, 262143, &e) != 0, "decide 262143, every decision, taken");
+    assert(av1_encoder_new(40, 6, 0, AV1ENC_DECIDE_MOTION_MODE, &e) != 0, "the bit alone taken");
+}
+var Mm_Oom_D = 0;
+fn mm_oom_op(q): i64 {
+    var n = 0;
+    var e = 0;
+    var ivf = av1_encode_ivf(Mm_Srcs, 2, q, 3, 0, Mm_Oom_D, &n, 0, &e);
+    if (ivf == 0) { return e; }
+    return DR_OK;
+}
+# the sweep re-runs the whole encode once per allocation, so its input is the smallest that reaches both modes: two
+# 16 x 16 pictures in 8x8 blocks (three with an inter neighbour), no motion search
+fn test_mm_oom() {
+    if (mm_seq(16, 16, 3, 1, 1, 8, 2) != 0) { assert(0, "pictures"); return 0; }
+    Mm_Oom_D = AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_MOTION_MODE;
+    var n = 0 - 1;
+    assert_eq(dr_alloc_sweep(&mm_oom_op, 120, &n), 0, "OOM sweep: two pictures with the motion modes");
+    assert(n > 30, "the sweep failed more than thirty allocations");
+}
+
+fn main() {
+    alloc_init();
+    if (av1_tables_init() != DR_OK) { return 1; }
+    Mm_Srcs = dr_alloc(MM_MAX * 8);
+    Mm_Tus = dr_alloc(MM_MAX * 8);
+    Mm_Lens = dr_alloc(MM_MAX * 8);
+    Mm_Recs = dr_alloc(MM_MAX * 8);
+    Mm_Got = dr_alloc(MM_CELLS * 8);
+    Mm_GotMv = dr_alloc(MM_CELLS * 8);
+    Mm_Expect = dr_alloc(MM_CELLS * 8);
+    Mm_ExpMv = dr_alloc(MM_CELLS * 8);
+    test_group("motion modes (0.8.9 bite 11): the record setter");
+    test_mm_setter();
+    test_group("motion modes: answers known by construction, the gate held to the writer");
+    test_mm_known();
+    test_group("motion modes: sequences in every format");
+    test_mm_sequences();
+    test_group("motion modes: the bit alone, refusals and OOM");
+    test_mm_alone();
+    test_mm_refusals();
+    test_mm_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

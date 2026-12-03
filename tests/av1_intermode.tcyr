@@ -2183,7 +2183,10 @@ fn test_is_scaled() {
 }
 # round-trip motion_mode through the driver: write via the encoder inverse, decode via
 # the driver, assert the mode AND that the branch consumed exactly the writer's symbols
-# (proven by the trailing 8-bit 0xA5 literal marker).
+# (proven by the trailing 8-bit 0xA5 literal marker). Where the gate cannot code src_mode
+# (exp_mode, what the reader leaves, differs) the writer must REFUSE it, before any symbol
+# (0.8.9); exp_mode then round-trips in its place on the same coder, so a symbol the
+# refused call had coded would misplace the marker.
 fn mm_rt(fh, refs, g, sz, skip, y_mode, ref0, ref1, is_comp, src_mode, exp_mode, tag): i64 {
     var cc = av1_imcdf_blob();
     var wse = av1_warp_new();
@@ -2193,6 +2196,11 @@ fn mm_rt(fh, refs, g, sz, skip, y_mode, ref0, ref1, is_comp, src_mode, exp_mode,
     var ctxe = mm_ctx(g, sz, ref0, scan_ref1);
     var ctxd = mm_ctx(g, sz, ref0, scan_ref1);
     var enc = av1_sym_enc_init(64, 1);
+    if (src_mode != exp_mode) {
+        assert_eq(av1_write_motion_mode(enc, cc, ctxe, wse, fh, refs, skip, y_mode, ref0, ref1,
+            is_comp, 8, 8, src_mode), DR_ERR_BOUNDS, tag);
+        src_mode = exp_mode;
+    }
     assert_eq(av1_write_motion_mode(enc, cc, ctxe, wse, fh, refs, skip, y_mode, ref0, ref1,
         is_comp, 8, 8, src_mode), DR_OK, tag);
     av1_sym_encode_literal(enc, 165, 8);             # marker: 8-bit 0xA5 (a lucky one-symbol
@@ -2274,6 +2282,18 @@ fn test_read_motion_mode_gate() {
       AV1_MM_OBMC, "I NumSamples == 0 -> @@use_obmc (OBMC)");
     mm_rt(fh_ok, refs_ok, g_other, 6, 0, AV1_NEWMV, 1, AV1_REF_NONE, 0, AV1_MM_SIMPLE,
       AV1_MM_SIMPLE, "I2 NumSamples == 0 -> @@use_obmc (SIMPLE)");
+    # (0.8.9) LOCALWARP on the use_obmc branch is not representable: the writer refuses it
+    mm_rt(fh_ok, refs_ok, g_other, 6, 0, AV1_NEWMV, 1, AV1_REF_NONE, 0, AV1_MM_LOCALWARP,
+      AV1_MM_SIMPLE, "I3 NumSamples == 0 -> LOCALWARP refused");
+    mm_rt(mm_fh(1, 0, 0, AV1_GM_TRANSLATION, 64, 64), refs_ok, g_same, 6, 0, AV1_NEWMV, 1,
+      AV1_REF_NONE, 0, AV1_MM_LOCALWARP, AV1_MM_OBMC, "J2 !allow_warped_motion -> LOCALWARP refused");
+    # and a value outside the three, on the branch that codes all three
+    var cco = av1_imcdf_blob();
+    var enco = av1_sym_enc_init(64, 1);
+    assert_eq(av1_write_motion_mode(enco, cco, mm_ctx(g_same, 6, 1, AV1_REF_NONE), av1_warp_new(), fh_ok, refs_ok,
+        0, AV1_NEWMV, 1, AV1_REF_NONE, 0, 8, 8, 3), DR_ERR_BOUNDS, "motion_mode 3 refused");
+    assert_eq(av1_write_motion_mode(enco, cco, mm_ctx(g_same, 6, 1, AV1_REF_NONE), av1_warp_new(), fh_ok, refs_ok,
+        0, AV1_NEWMV, 1, AV1_REF_NONE, 0, 8, 8, 0 - 1), DR_ERR_BOUNDS, "motion_mode -1 refused");
     # J: !allow_warped_motion -> the OBMC branch.
     mm_rt(mm_fh(1, 0, 0, AV1_GM_TRANSLATION, 64, 64), refs_ok, g_same, 6, 0, AV1_NEWMV, 1,
       AV1_REF_NONE, 0, AV1_MM_OBMC, AV1_MM_OBMC, "J !allow_warped_motion -> @@use_obmc");

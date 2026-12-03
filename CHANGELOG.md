@@ -4,6 +4,118 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 11: the motion modes — OBMC and local warp, by RD
+
+**drishti's inter blocks can take a motion mode.** A new `decide` bit, `AV1ENC_DECIDE_MOTION_MODE` (131072), enables
+warped motion in the sequence (`enable_warped_motion`) and has every inter frame code `is_motion_mode_switchable` and
+`allow_warped_motion`, so each single-reference block of 8x8 or more with an inter neighbour above or left codes its
+motion mode (5.11.27). Every single-reference candidate is tried again with OBMC (7.11.3.10: the neighbours'
+predictions blended over its top and left edges) and with LOCALWARP (7.11.3.5: warped by the model its neighbours'
+vectors fit, 7.11.3.8). It acts within the inter decision that motion, references or intra blocks turn on (32, 64 or
+128), as inter-intra does; alone it decides nothing, the stream the same byte for byte. Without the bit every stream
+is bite 10's byte for byte (sixteen streams compared with bite 10's encoder, `decide` 131071 among them). `decide`
+262143 decides everything; 262144 is refused. With this bite every item the roadmap lists for 0.8.9 is done.
+
+**The search** follows libaom's `motion_mode_rd` (`av1/encoder/rdopt.c`), which weighs SIMPLE_TRANSLATION, OBMC_CAUSAL
+and WARPED_CAUSAL for each single-reference mode before its inter-intra modes:
+- **every single-reference candidate**, after its own trial and before inter-intra, is tried again with OBMC, then
+  with LOCALWARP, where the frame lets the block take them — each a full trial (its residual pass, its mode info and
+  coefficients costed, its reconstruction's error), kept only where cheaper than the decision so far;
+- **where the frame lets it** (`av1_enc_mm_allowed`): read_motion_mode's own gate at the candidate's reference and
+  vector — a block at least 8 wide and high, an inter neighbour above or left (`has_overlappable_candidates`), and for
+  LOCALWARP warp samples (`find_warp_samples`) from which the decoder's model is one it warps with (7.11.3.8
+  LocalValid, 7.11.3.6 warpValid), as libaom tries WARPED_CAUSAL only where `av1_find_projection` succeeds;
+- **the record**: a new setter, `av1_fb_set_motion_mode` (src/av1_intermode.cyr), leaves what `read_motion_mode`
+  leaves, and for LOCALWARP the filter `read_interp_filters` derives for a block that codes none. The encoder's pass
+  gives a LOCALWARP trial the samples the decoder's `read_motion_mode` would leave before its prediction reads them.
+
+Two departures from libaom: it searches a NEWMV again against the OBMC prediction (`av1_single_motion_search`) and
+refines it for the warp (`av1_refine_warped_mv`); drishti keeps the candidate's vector. And libaom prunes OBMC by
+per-frame statistics (`prune_obmc_prob_thresh`); drishti tries it wherever the frame lets it.
+
+**The writer refuses what it cannot code.** `av1_write_motion_mode` used to drop a motion mode the gate does not code
+— anything but SIMPLE where it codes nothing, LOCALWARP on the `use_obmc` branch — leaving a stream that is not the
+record. It now refuses it with DR_ERR_BOUNDS before any symbol, as `av1_write_ref_frames` refuses an unrepresentable
+pair. The 5.11.27 round-trip tests now hold each such case to the refusal.
+
+**The decoder keeps each block's motion mode** in its MV grid (`AV1MIR_MOTIONMODE`, drishti's own: no spec array, no
+decoding process reads it), so a test and `make conformance` can count what the decoder decoded.
+
+**What it buys.** BD-rate over qindex 40 to 200 in 16x16 blocks (176x144, six pictures):
+
+| Clip | Added to motion and references (`decide` 131168 vs 96) | Added to everything else (261728 vs 130656) |
+|---|---|---|
+| natural pictures (trees) | −8.66% (−12.06% over the inter frames) | −6.42% (−9.28%) |
+| mandelbrot, scrolled | −3.59% (−5.15%) | +0.09% (+0.15%) |
+| testsrc2, scrolled | −1.52% (−2.00%) | −0.21% (−0.24%) |
+| scene cut | −1.46% (−2.10%) | +0.28% (+0.41%) |
+
+The natural pictures take it most: trees move in ways no single translation predicts, and a block's neighbours' vectors
+fit a warp or blend over its edges. On the synthetic clips, with everything else on, the other inter tools already
+take most of what the motion modes offer, and the in-loop filters the rest: OBMC smooths a block's edges, which
+deblocking and CDEF then do again, and each block's choice is weighed before them. The scene cut with every inter tool
+but no in-loop filter gains −0.20%; with the filters it loses 0.28%.
+
+**It costs time:** about 1.9 times the encode time at `decide` 96 (five encodes of the six natural pictures, 14 s to
+27 s), and 5% more with everything else on (184 s to 193 s): two more trials for every single-reference candidate
+the frame lets take them. Measured as paired runs under the same machine load.
+
+**The gate.** `programs/enc-check.cyr`'s INTER line gains `obmc=` and `warp=`: the cells of an inter block the decoder
+decoded in OBMC and in LOCALWARP, from its grid. `make conformance`:
+- **12 motion-mode cases** (`d131168`, `d131424`, `d132192`, `d262143`): every format and depth, both superblock
+  sizes, a scene cut, odd sizes, the partition search, the filter choice, everything, and a lossless one, each held to
+  aomdec and dav1d frame for frame. A lossy case must read a cell of a motion mode; tokens `_obmc` and `_warp` demand
+  an OBMC and a LOCALWARP cell (eleven cases read both, the lossless one OBMC);
+- the md5 anchors apply only without 131072 as well;
+- **four BD-rate cases**: the motion modes added to motion and references on the natural pictures, the mandelbrot clip
+  and the testsrc2 clip, at −4%, −1.5% and −0.6% (measured −8.66%, −3.59%, −1.52%), and added to everything else on
+  the natural pictures, at −3% (−6.42%).
+
+**Tests** (`tests/av1_enc_mm.tcyr`, a new suite, 123 assertions in about 22 seconds):
+- **answers known by construction**, in 8x8, 16x16 and 32x32 blocks: a picture BUILT block by block, in decode order,
+  by the decoder's own prediction (`av1_inter_predict` on a decoder tile under the inter frame header the encoder
+  codes, each block stored as the decoder stores it) from blurred noise — blocks of even rows SIMPLE at whole-sample
+  vectors of their own, blocks of odd rows at the zero vector with OBMC or LOCALWARP — is coded losslessly with exactly
+  those motion modes, cell for cell as the decoder reads them, every block skip. Without the bit the same picture
+  needs a residual. Its precondition is held too: every block decodes at the vector it was built with;
+- **the gate is the writer's**: with a self-check on (`Av1_Enc_Mm_Verify`), every candidate's allowed modes are held
+  to what `av1_write_motion_mode` codes for it, and a LOCALWARP the writer codes but the search skips to a model the
+  decoder does not warp with;
+- **sequences** in every format and depth, odd sizes, 128x128 superblocks, lossless (every picture back), with the
+  filter choice, with inter-intra, and with every decision under the partition search's self-check;
+- **the record setter**: its fields, LOCALWARP's filter, and its refusals;
+- the bit without the inter decision decides nothing (byte for byte); the decide refusal; the OOM sweep.
+
+Decoder side: the grid's motion mode after OBMC and LOCALWARP tiles decode (`tests/av1_intertile.tcyr`), its store
+(footprint, clipping, nothing written past the grid; `tests/av1_mv.tcyr`), and the writer's refusals
+(`tests/av1_intermode.tcyr`).
+
+**Mutation testing**, with the canary: **39 mutants, 36 killed, 3 equivalent** (32 in the encoder against the new
+suite; 3 in the writer against `tests/av1_intermode.tcyr`, 4 in the grid's store against `tests/av1_mv.tcyr`). The
+first run left six alive that should not have been, each changing the streams or able to:
+- **the motion modes skipped for GLOBALMV candidates**, and **for NEWMV ones**: every known answer has another
+  candidate at the same vector, so a decision restricted to some candidates still found the exact mode;
+- **a local warp model the decoder does not warp with** (7.11.3.8's LocalValid or 7.11.3.6's warpValid) no longer
+  screened out: on these clips those candidates never won;
+- **the decision's cost left stale** after a motion mode won: the decision stayed exact on every known answer;
+- **the gate's MV context left at another candidate's references**: harmless only because the candidate's own trial
+  had just set them.
+
+Two exact invariants on every decision, under the self-check, kill all six: the decided candidate, trialled again,
+costs what the decision says; and no single-reference candidate, in a motion mode its gate allows, costs less. The
+self-check now also holds LOCALWARP's screen both ways against a model rebuilt from the writer's samples (1,770
+candidates in the sequences, 10 in the known answers, code a LOCALWARP the decoder would not warp). The equivalents:
+the filter gate given the candidate's motion mode (the setter already gives a LOCALWARP record the derived filter, so
+a SMOOTH or SHARP retry of it costs the same: time only), a tie between two full trials, and the intra block's SIMPLE
+in the grid (the grid starts zeroed every frame; the store keeps the encoder's grid the decoder's after an inter trial
+loses to intra). Both clips byte-identical for each.
+
+**Gates after bite 11:** `make test` 53 suites, **36,973** assertions (+415: the new suite's 123, the grid store's
+footprint and guard, the writer's refusals); `make fuzz` **7,429**; bench, `vet`, `lint`, `fmt-check`, `version-check`
+and `distlib --check` green, all programs build, `dist/drishti.cyr` regenerated; `make conformance` **7645 matched / 0
+known-gap / 0 regressed / 0 skipped** (+313: the 12 motion-mode clips, every frame judged against aomdec and dav1d,
+and the four BD-rate cases, each of whose decoded frames is judged too), in 92 minutes.
+
 ### Added — 0.8.9 bite 10: inter-intra — a single-reference block blended with an intra prediction, by RD
 
 **drishti's inter blocks can blend in an intra prediction.** A new `decide` bit, `AV1ENC_DECIDE_INTERINTRA` (65536),
