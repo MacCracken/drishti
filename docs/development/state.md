@@ -6,11 +6,19 @@
 
 ## Version
 
-**0.8.9 in progress** (bites 1–7 landed 2026-12-01, bites 8–9 2026-12-02; bites 1–8 committed, bite 9 uncommitted
-until the user commits; no version bump). **An inter frame's block may be intra or compound — averaged, distance-
-weighted, wedge- or difference-masked — and chooses its interpolation filter, its partition tree is searched, and every
-frame is deblocked, CDEF-filtered and restored at searched strengths, each restoration unit with the Wiener or the
-self-guided filter.**
+**0.8.9 in progress** (bites 1–7 landed 2026-12-01, bites 8–10 2026-12-02; bites 1–9 committed, bite 10 uncommitted
+until the user commits; no version bump). **An inter frame's block may be intra, inter-intra (smooth or wedge) or
+compound — averaged, distance-weighted, wedge- or difference-masked — and chooses its interpolation filter, its
+partition tree is searched, and every frame is deblocked, CDEF-filtered and restored at searched strengths, each
+restoration unit with the Wiener or the self-guided filter.**
+- Bite 10, **inter-intra** (`AV1ENC_DECIDE_INTERINTRA` = 65536, within the inter decision 32 / 64 / 128 turn on;
+  `decide` 131071 decides everything): the sequence enables inter-intra, and every single-reference candidate of 8x8 to
+  32x32 is tried again with smooth inter-intra in its best mode and wedge inter-intra in its best mode and wedge, each
+  a full trial, picked first through the decoder's own blend of the candidate's inter prediction and each mode's intra
+  one (`av1_enc_ii_pick`); the record setter `av1_fb_set_interintra`. BD-rate added to motion and references -10.68% /
+  -2.30% / -6.04% / -0.85% (testsrc2, mandelbrot, cut, natural), added to everything else -4.62% / +0.03% / -3.28% /
+  -0.28% (gated); about 2.5x the encode time at `decide` 96, 17% more with everything on. The OBMC / local warp
+  motion modes follow.
 - Bite 9, **the compound types** (`AV1ENC_DECIDE_COMPOUND_TYPE` = 32768, with 512; `decide` 65535 decides everything):
   the sequence enables masked and distance-weighted compound, and every compound candidate is tried again as
   COMPOUND_DISTANCE, COMPOUND_WEDGE and COMPOUND_DIFFWTD in libaom's av1_compound_type_rd order, each a full trial, a
@@ -73,10 +81,10 @@ self-guided filter.**
   decoder's intra fork (`av1_enc_intra_final`). BD-rate against motion and references alone -4.9% / -1.9% on scrolled
   clips, -11.9% on a scene cut; without the bit every stream is 0.8.8's byte for byte (md5-gated).
 
-Gates after bite 9: 52 suites, 36,507 assertions; fuzz 7,429; everything else green; `make conformance`
-7019 matched / 0 known-gap / 0 regressed / 0 skipped (67 minutes). 50 modules: bite 7 added `src/av1_enc_lr.cyr`;
-bites 8 and 9 none (bite 8 one reference port, `scripts/refs/wiener_ref.py`; bite 9 one suite,
-`tests/av1_enc_comp.tcyr`).
+Gates after bite 10: 52 suites, 36,558 assertions; fuzz 7,429; everything else green; `make conformance`
+7332 matched / 0 known-gap / 0 regressed / 0 skipped (83 minutes). 50 modules: bite 7 added `src/av1_enc_lr.cyr`;
+bites 8 to 10 none (bite 8 one reference port, `scripts/refs/wiener_ref.py`; bite 9 one suite,
+`tests/av1_enc_comp.tcyr`, which bite 10's inter-intra tests joined).
 
 **0.8.8** — cut 2026-12-01, not yet tagged (user's git; bites 1–3 committed, bite 4 and the cut not yet). **drishti
 encodes video: a key frame, then inter frames with their motion searched and each block's mode and reference chosen
@@ -1962,10 +1970,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >   remuxed from .mkv; the svc vectors at every operating point);
 > - streams from libaom, rav1e and SVT-AV1, and committed reproducers under `tests/repro/` that run without libaom.
 >
-> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–9 done (an
+> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–10 done (an
 > intra block inside an inter frame; the inter frames' partition search; compound prediction; the interpolation-filter
 > choice; the deblocking levels; CDEF; loop restoration's self-guided search, then its Wiener filter and
-> RESTORE_SWITCHABLE; the compound types); left: inter-intra, and the OBMC / local warp motion modes. Output to compare against `aomenc --cpu-used=8`. 0.8.8's encoder is the base: the inter block's
+> RESTORE_SWITCHABLE; the compound types; inter-intra); left: the OBMC / local warp motion modes. Output to compare against `aomenc --cpu-used=8`. 0.8.8's encoder is the base: the inter block's
 > two passes and its RD trials (`av1_enc_inter_decide`, one trial per candidate through the decoder's own prediction
 > and residual), the motion
 > search, the reference structure, and the key frame's intra decisions (`av1_enc_block`), which an intra block in an

@@ -69,8 +69,9 @@ enum Av1EncConst {
     AV1ENC_DECIDE_LOOP_RESTORATION = 8192; # loop restoration: each unit's self-guided filter, by RD (0.8.9)
     AV1ENC_DECIDE_WIENER = 16384; # loop restoration's Wiener filter, by RD; with 8192, RESTORE_SWITCHABLE too (0.8.9)
     AV1ENC_DECIDE_COMPOUND_TYPE = 32768; # with 512: the compound type — distance-weighted, wedge, diff-weighted (0.8.9)
+    AV1ENC_DECIDE_INTERINTRA = 65536; # with 32, 64 or 128: inter-intra, a single-reference block blended (0.8.9)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
-    AV1ENC_CAND_W        = 104;  # bytes a candidate takes (Av1EncCand)
+    AV1ENC_CAND_W        = 136;  # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
     AV1ENC_ME_RANGE      = 64;   # whole samples the motion search may move from the zero vector, each direction
     AV1ENC_ME_FINE       = 3;    # the exhaustive window around the diamond's best: +-3 whole samples (7 x 7)
@@ -95,6 +96,10 @@ enum Av1EncCand {
     AV1ENCC_WIDX = 80;    # COMPOUND_WEDGE's wedge_index
     AV1ENCC_WSIGN = 88;   # and wedge_sign
     AV1ENCC_MASK = 96;    # COMPOUND_DIFFWTD's mask_type
+    AV1ENCC_II = 104;     # a single-reference candidate's interintra (0 / 1)
+    AV1ENCC_IIMODE = 112; # and its interintra_mode, II_DC_PRED .. II_SMOOTH_PRED
+    AV1ENCC_IIWEDGE = 120; # wedge_interintra
+    AV1ENCC_IIWIDX = 128; # and its wedge_index
 }
 # the encoder context the tile's AV1TILE_EKEY points to
 enum Av1EncCtx {
@@ -144,10 +149,10 @@ enum Av1EncNode {
     AV1EN_PART  = 0;      # the partition chosen; -1 for a region outside the frame (nothing is coded there)
     AV1EN_J     = 8;      # its RD cost
     AV1EN_LEAF  = 16;     # 4 x AV1ENL_SIZE: the decisions of the chosen partition's blocks, in decode order
-    AV1EN_TMP   = 784;    # 4 x AV1ENL_SIZE: those of the candidate being tried
-    AV1EN_CHILD = 1552;   # 4 i64: SPLIT's four children (node pointers)
-    AV1EN_CANDS = 1584;   # 4 i64: the partitions tried (av1_enc_part_candidates)
-    AV1EN_SIZE  = 1616;
+    AV1EN_TMP   = 912;    # 4 x AV1ENL_SIZE: those of the candidate being tried
+    AV1EN_CHILD = 1808;   # 4 i64: SPLIT's four children (node pointers)
+    AV1EN_CANDS = 1840;   # 4 i64: the partitions tried (av1_enc_part_candidates)
+    AV1EN_SIZE  = 1872;
 }
 # one block's decisions, what av1_enc_block codes it with when given them as a plan
 enum Av1EncLeaf {
@@ -175,7 +180,11 @@ enum Av1EncLeaf {
     AV1ENL_WIDX     = 168;
     AV1ENL_WSIGN    = 176;
     AV1ENL_MASK     = 184;
-    AV1ENL_SIZE     = 192;
+    AV1ENL_II       = 192;    # a single-reference block's inter-intra prediction, its mode and its wedge (0.8.9)
+    AV1ENL_IIMODE   = 200;
+    AV1ENL_IIWEDGE  = 208;
+    AV1ENL_IIWIDX   = 216;
+    AV1ENL_SIZE     = 224;
 }
 # one recorded transform block: everything coeffs( ) needs, in the decoder's terms
 enum Av1EncRec {
@@ -1312,6 +1321,19 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
 # pick_interinter_seg weigh a model of the same luma error. libaom then chooses each mode's type by a model of its
 # rate and distortion and refines a wedge's NEWMV halves (interinter_compound_motion_search); drishti tries every type
 # in full, at the candidate's vectors.
+#
+# INTER-INTRA (0.8.9, AV1ENC_DECIDE_INTERINTRA, within the decision AV1ENC_DECIDE_MOTION, _REFS or _INTRA turns on;
+# alone it decides nothing): the sequence enables inter-intra, and every single-reference candidate of BLOCK_8X8 ..
+# BLOCK_32X32, after its own trial, is tried again with its prediction blended with an intra one
+# (5.11.28, 7.11.3.13) — smooth inter-intra in its best interintra_mode, then wedge inter-intra (where the block size
+# has a wedge codebook) in its best mode and wedge_index — each a trial, kept only where cheaper than the decision so
+# far, as libaom's av1_handle_inter_intra_mode weighs smooth and wedge for each single-reference mode. The modes and the
+# wedge are picked first (av1_enc_ii_pick): the candidate's luma inter prediction made once, each mode's intra
+# prediction once, and every mask — each mode's smooth one, each wedge_index with wedge_sign 0 — blended as the decoder
+# blends them (7.11.3.13); for each kind the least RDCOST of the blend's luma error against the source and of the
+# inter-intra symbols wins, as libaom's compute_best_interintra_mode / compute_best_wedge_interintra weigh a model of
+# the same luma error. libaom refines a wedge's NEWMV (av1_compound_single_motion_search) and keeps one of the two by an
+# estimate before its full RD; drishti tries both in full, at the candidate's vector.
 # ================================================================
 
 # The block's mode info against enc — the coder in the symbol pass, the estimator in a trial — from its record fb and
@@ -1347,6 +1369,10 @@ fn av1_enc_inter_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand): i64
       && (load64(cand + AV1ENCC_CTYPE) != AV1_COMPOUND_AVERAGE)) {
         ef = av1_fb_set_comp_type(fb, bsize, load64(cand + AV1ENCC_CTYPE), load64(cand + AV1ENCC_WIDX),
           load64(cand + AV1ENCC_WSIGN), load64(cand + AV1ENCC_MASK));
+    }
+    if ((ef == DR_OK) && (load64(cand + AV1ENCC_II) != 0)) {
+        ef = av1_fb_set_interintra(fb, bsize, load64(cand + AV1ENCC_IIMODE), load64(cand + AV1ENCC_IIWEDGE),
+          load64(cand + AV1ENCC_IIWIDX));
     }
     if ((ef == DR_OK) && (av1_fh_interpolation_filter(fh) == AV1_INTERP_SWITCHABLE)) {
         ef = av1_fb_set_interp(fb, fh, load64(cand + AV1ENCC_FILT));
@@ -1705,6 +1731,10 @@ fn av1_enc_cand_put(cand, n, ref, y_mode, rmi, mvr, mvc): i64 {
     store64(p + AV1ENCC_WIDX, 0);
     store64(p + AV1ENCC_WSIGN, 0);
     store64(p + AV1ENCC_MASK, 0);
+    store64(p + AV1ENCC_II, 0);
+    store64(p + AV1ENCC_IIMODE, 0);
+    store64(p + AV1ENCC_IIWEDGE, 0);
+    store64(p + AV1ENCC_IIWIDX, 0);
     return n + 1;
 }
 # a compound candidate at cand[ n ]: the pair (ref0, ref1), y_mode, RefMvIdx rmi, Mv[ 0 ] and Mv[ 1 ]
@@ -1864,14 +1894,20 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
             var ect = av1_enc_comp_types(tile, ec, r, c, bsize, st, has_chroma, tx_size, p, out, &best_j);
             if (ect != DR_OK) { return ect; }
         }
+        # inter-intra (INTER-INTRA above): a single-reference candidate again blended with an intra prediction
+        if (((decide & AV1ENC_DECIDE_INTERINTRA) != 0) && (load64(p + AV1ENCC_REF1) < AV1_LAST_FRAME)
+          && (bsize >= AV1_BLOCK_8X8) && (bsize <= AV1_BLOCK_32X32)) {
+            var eii = av1_enc_ii(tile, ec, r, c, bsize, st, has_chroma, tx_size, p, out, &best_j);
+            if (eii != DR_OK) { return eii; }
+        }
         k = k + 1;
     }
     # the interpolation filter (FILTER above): the decision again with SMOOTH and SHARP, where the block codes one
     var fh = load64(tile + AV1TILE_FH);
     if (((decide & AV1ENC_DECIDE_FILTER) != 0) && (av1_fh_interpolation_filter(fh) == AV1_INTERP_SWITCHABLE)
       && av1_enc_cand_needs_filter(fh, bsize, out)) {
-        var tc[104];      # 104 bytes: a candidate (AV1ENC_CAND_W)
-        var tbest[104];   # 104 bytes: the cheapest so far, when it is not out
+        var tc[136];      # 136 bytes: a candidate (AV1ENC_CAND_W)
+        var tbest[136];   # 136 bytes: the cheapest so far, when it is not out
         var won = 0;
         var f = AV1_EIGHTTAP + 1;
         while (f < AV1_INTERP_FILTERS) {
@@ -2036,7 +2072,7 @@ fn av1_enc_comp_mask(tile, ec, r, c, bsize, st, has_chroma, cand): i64 {
 # and its cost *bj. DR_OK or the error.
 fn av1_enc_comp_types(tile, ec, r, c, bsize, st, has_chroma, tx_size, cb, out, bj): i64 {
     var s = load64(tile + AV1TILE_SEQ);
-    var tc[104];   # 104 bytes: a candidate (AV1ENC_CAND_W)
+    var tc[136];   # 136 bytes: a candidate (AV1ENC_CAND_W)
     var t = 0;
     while (t < 3) {
         var ctype = AV1_COMPOUND_DISTANCE;
@@ -2061,6 +2097,208 @@ fn av1_enc_comp_types(tile, ec, r, c, bsize, st, has_chroma, tx_size, cb, out, b
             if (j < load64(bj)) {
                 store64(bj, j);
                 dr_copy(out, &tc, AV1ENC_CAND_W);
+            }
+        }
+        t = t + 1;
+    }
+    return DR_OK;
+}
+# The SSE against the source, over the visible vw x vh of the w-wide luma block at (x0, y0), of the decoder's
+# inter-intra blend (7.11.3.13) Round2( m intra + ( 64 - m ) inter, 6 ) of the mask in Av1_McMask, the intra prediction
+# in Av1_McIntra and the inter one in Av1_McOut (each w-stride)
+fn av1_enc_ii_sse(src, x0, y0, w, vw, vh): i64 {
+    var ss = dr_frame_plane_stride(src, 0) * 2;
+    var sbase = dr_frame_plane_ptr(src, 0) + (y0 * ss) + (x0 * 2);
+    var sse = 0;
+    var y = 0;
+    while (y < vh) {
+        var srow = sbase + (y * ss);
+        var o = y * w * 8;
+        var x = 0;
+        while (x < vw) {
+            var m = load64(Av1_McMask + o + (x * 8));
+            var v = ((m * load64(Av1_McIntra + o + (x * 8))) + ((64 - m) * load64(Av1_McOut + o + (x * 8))) + 32) >>> 6;
+            var d = v - load16(srow + (x * 2));
+            sse = sse + (d * d);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return sse;
+}
+# The inter-intra symbols' rate (AV1_COST_SHIFT units) for a block of size bsize coding interintra 1, interintra_mode
+# mode, wedge_interintra wedge and wedge_index widx: av1_write_interintra_mode against the estimator, under the tile's
+# CDFs
+fn av1_enc_ii_rate(tile, ec, bsize, mode, wedge, widx): i64 {
+    var rec[48];   # 48 bytes: an Av1InterIntraRec (AV1II_SIZE)
+    dr_fill(&rec, 0, 48);
+    store64(&rec + AV1II_INTERINTRA, 1);
+    store64(&rec + AV1II_MODE, mode);
+    store64(&rec + AV1II_WEDGE, wedge);
+    store64(&rec + AV1II_WEDGEIDX, widx);
+    var est = load64(ec + AV1EC_EST);
+    av1_sym_enc_set_cost(est, 0);
+    av1_write_interintra_mode(est, load64(tile + AV1TILE_CCII), &rec, 0, 0, bsize, 1);
+    return av1_sym_enc_cost(est);
+}
+# The self-checks' rate: the inter-intra symbols of the record av1_enc_pred_sse last set (av1_fb_set_interintra's,
+# not av1_enc_ii_rate's), written against the estimator
+fn av1_enc_ii_rate_fb(tile, ec, bsize): i64 {
+    var est = load64(ec + AV1EC_EST);
+    av1_sym_enc_set_cost(est, 0);
+    av1_write_interintra_mode(est, load64(tile + AV1TILE_CCII), load64(ec + AV1EC_FB) + AV1FB_IB + AV1IB_II, 0, 0,
+      bsize, 1);
+    return av1_sym_enc_cost(est);
+}
+# The decoder's luma prediction of the block as candidate cand (av1_inter_predict), and its SSE against the source over
+# the visible block — the self-checks' measure
+fn av1_enc_pred_sse(tile, ec, r, c, bsize, st, has_chroma, cand, out_sse): i64 {
+    var fh = load64(tile + AV1TILE_FH);
+    var fb = load64(ec + AV1EC_FB);
+    var ev = DR_OK;
+    if (load64(cand + AV1ENCC_REF1) >= AV1_LAST_FRAME) {
+        ev = av1_fb_set_compound(fb, fh, load64(cand + AV1ENCC_REF), load64(cand + AV1ENCC_REF1),
+          load64(cand + AV1ENCC_MODE), load64(cand + AV1ENCC_RMI), load64(cand + AV1ENCC_MVR),
+          load64(cand + AV1ENCC_MVC), load64(cand + AV1ENCC_MV1R), load64(cand + AV1ENCC_MV1C), 0);
+        if (ev == DR_OK) {
+            ev = av1_fb_set_comp_type(fb, bsize, load64(cand + AV1ENCC_CTYPE), load64(cand + AV1ENCC_WIDX),
+              load64(cand + AV1ENCC_WSIGN), load64(cand + AV1ENCC_MASK));
+        }
+    } else {
+        ev = av1_fb_set_single(fb, fh, load64(cand + AV1ENCC_REF), load64(cand + AV1ENCC_MODE),
+          load64(cand + AV1ENCC_RMI), load64(cand + AV1ENCC_MVR), load64(cand + AV1ENCC_MVC), 0);
+        if ((ev == DR_OK) && (load64(cand + AV1ENCC_II) != 0)) {
+            ev = av1_fb_set_interintra(fb, bsize, load64(cand + AV1ENCC_IIMODE), load64(cand + AV1ENCC_IIWEDGE),
+              load64(cand + AV1ENCC_IIWIDX));
+        }
+    }
+    if ((ev == DR_OK) && (av1_fh_interpolation_filter(fh) == AV1_INTERP_SWITCHABLE)) {
+        ev = av1_fb_set_interp(fb, fh, load64(cand + AV1ENCC_FILT));
+    }
+    if (ev != DR_OK) { return ev; }
+    var arena = load64(ec + AV1EC_ARENA);
+    var prev = dr_alloc_scope(arena);
+    ev = av1_inter_predict(tile, r, c, bsize, fb, st, has_chroma);
+    dr_alloc_scope(prev);
+    dr_arena_reset(arena);
+    if (ev != DR_OK) { return ev; }
+    store64(out_sse, av1_rd_sse(load64(ec + AV1EC_SRC), load64(tile + AV1TILE_FRAME), 0, c * 4, r * 4,
+        av1_block_width(bsize), av1_block_height(bsize)));
+    return DR_OK;
+}
+# The inter-intra modes and wedge of single-reference candidate cand (INTER-INTRA above), into two copies of it: sm (its
+# smooth inter-intra: the interintra_mode of least RDCOST) and wg (its wedge inter-intra: the mode and wedge_index of
+# least RDCOST; untouched where the block size has no wedge codebook). The candidate's luma inter prediction is made
+# once (av1_mc_pred_core at final precision, into Av1_McOut as av1_mc_pred_interintra_w makes it), each mode's intra
+# prediction once (av1_intra_predict_gen into Av1_McIntra, II_SMOOTH_PRED the intra SMOOTH_PRED, at the block's
+# neighbours as the decoder reads them), each mask the decoder's (av1_ii_smooth_mask_build, av1_wedge_mask_build at
+# sign 0); each blend's luma SSE (av1_enc_ii_sse) and its symbols' rate (av1_enc_ii_rate) weighed by
+# av1_enc_mask_select. DR_OK or the error.
+# A test's switch, as Av1_Enc_Cm_Verify: while Av1_Enc_Ii_Verify is set, each choice is held to the decoder's own
+# prediction of the candidate so chosen (av1_enc_pred_sse) and its rate costed again from the record that prediction
+# used (av1_enc_ii_rate_fb) (Av1_Enc_Ii_N choices checked, Av1_Enc_Ii_Bad checks failed).
+var Av1_Enc_Ii_Verify = 0;
+var Av1_Enc_Ii_N = 0;
+var Av1_Enc_Ii_Bad = 0;
+fn av1_enc_ii_pick(tile, ec, r, c, bsize, st, has_chroma, cand, sm, wg): i64 {
+    var fh = load64(tile + AV1TILE_FH);
+    var frame = load64(tile + AV1TILE_FRAME);
+    var f0 = av1_dpb_ref_frame(load64(tile + AV1TILE_DPB), fh, load64(cand + AV1ENCC_REF));
+    if (f0 == 0) { return DR_ERR_BOUNDS; }
+    if (av1_mc_drv_scratch() != DR_OK) { return DR_ERR_OOM; }
+    var filt = av1_fh_interpolation_filter(fh);
+    if (filt == AV1_INTERP_SWITCHABLE) { filt = load64(cand + AV1ENCC_FILT); }
+    var x0 = c * 4;
+    var y0 = r * 4;
+    var w = av1_block_width(bsize);
+    var h = av1_block_height(bsize);
+    var e = av1_mc_pred_core(Av1_McOut, frame, f0, 0, x0, y0, w, h, load64(cand + AV1ENCC_MVR),
+      load64(cand + AV1ENCC_MVC), filt, filt, 0);
+    if (e != DR_OK) { return e; }
+    var src = load64(ec + AV1EC_SRC);
+    var vw = av1_min(w, dr_frame_plane_width(src, 0) - x0);
+    var vh = av1_min(h, dr_frame_plane_height(src, 0) - y0);
+    var log2w = av1_mi_width_log2(bsize) + 2;
+    var log2h = av1_mi_height_log2(bsize) + 2;
+    var wedge = av1_wedge_bits(bsize) != 0;
+    var ssm[32];    # 32 bytes: each mode's smooth SSE (4 i64)
+    var rsm[32];    # 32 bytes: and rate
+    var swg[512];   # 512 bytes: each mode's each wedge's SSE (64 i64: mode * 16 + wedge_index)
+    var rwg[512];   # 512 bytes: and rate
+    var m = 0;
+    while (m < 4) {
+        var imode = m;
+        if (m == 3) { imode = AV1_SMOOTH_PRED; }
+        e = av1_intra_predict_gen(frame, 0, x0, y0, load64(st + 8), load64(st + 0), 0, 0, imode, 0, 0, 0, 0, 0, log2w,
+          log2h, load64(tile + AV1TILE_FMI_COLS), load64(tile + AV1TILE_FMI_ROWS), Av1_McIntra, w);
+        if (e != DR_OK) { return e; }
+        av1_ii_smooth_mask_build(w, h, w, h, m);
+        store64(&ssm + (m * 8), av1_enc_ii_sse(src, x0, y0, w, vw, vh));
+        store64(&rsm + (m * 8), av1_enc_ii_rate(tile, ec, bsize, m, 0, 0));
+        if (wedge) {
+            var k = 0;
+            while (k < AV1_WEDGE_TYPES) {
+                if (av1_wedge_mask_build(bsize, k, 0, w, h) != DR_OK) { return DR_ERR_OOM; }
+                var at = ((m * AV1_WEDGE_TYPES) + k) * 8;
+                store64(&swg + at, av1_enc_ii_sse(src, x0, y0, w, vw, vh));
+                store64(&rwg + at, av1_enc_ii_rate(tile, ec, bsize, m, 1, k));
+                k = k + 1;
+            }
+        }
+        m = m + 1;
+    }
+    var rdmult = load64(ec + AV1EC_RDMULT);
+    var bd = dr_frame_bit_depth(frame);
+    var bm = av1_enc_mask_select(&ssm, &rsm, 4, rdmult, bd);
+    store64(sm + AV1ENCC_II, 1);
+    store64(sm + AV1ENCC_IIMODE, bm);
+    store64(sm + AV1ENCC_IIWEDGE, 0);
+    store64(sm + AV1ENCC_IIWIDX, 0);
+    var bw = 0;
+    if (wedge) {
+        bw = av1_enc_mask_select(&swg, &rwg, 4 * AV1_WEDGE_TYPES, rdmult, bd);
+        store64(wg + AV1ENCC_II, 1);
+        store64(wg + AV1ENCC_IIMODE, bw / AV1_WEDGE_TYPES);
+        store64(wg + AV1ENCC_IIWEDGE, 1);
+        store64(wg + AV1ENCC_IIWIDX, bw % AV1_WEDGE_TYPES);
+    }
+    if (Av1_Enc_Ii_Verify) {
+        var vs = 0;
+        e = av1_enc_pred_sse(tile, ec, r, c, bsize, st, has_chroma, sm, &vs);
+        if (e != DR_OK) { return e; }
+        Av1_Enc_Ii_N = Av1_Enc_Ii_N + 1;
+        if (vs != load64(&ssm + (bm * 8))) { Av1_Enc_Ii_Bad = Av1_Enc_Ii_Bad + 1; }
+        if (av1_enc_ii_rate_fb(tile, ec, bsize) != load64(&rsm + (bm * 8))) { Av1_Enc_Ii_Bad = Av1_Enc_Ii_Bad + 1; }
+        if (wedge) {
+            e = av1_enc_pred_sse(tile, ec, r, c, bsize, st, has_chroma, wg, &vs);
+            if (e != DR_OK) { return e; }
+            Av1_Enc_Ii_N = Av1_Enc_Ii_N + 1;
+            if (vs != load64(&swg + (bw * 8))) { Av1_Enc_Ii_Bad = Av1_Enc_Ii_Bad + 1; }
+            if (av1_enc_ii_rate_fb(tile, ec, bsize) != load64(&rwg + (bw * 8))) { Av1_Enc_Ii_Bad = Av1_Enc_Ii_Bad + 1; }
+        }
+    }
+    return DR_OK;
+}
+# The inter-intra variants (INTER-INTRA above) of single-reference candidate cb, whose trial cost *bj or more: its
+# smooth inter-intra, then its wedge inter-intra where the block size has a wedge codebook, with what av1_enc_ii_pick
+# chose, each a trial; one cheaper than *bj becomes the decision (out) and its cost *bj. DR_OK or the error.
+fn av1_enc_ii(tile, ec, r, c, bsize, st, has_chroma, tx_size, cb, out, bj): i64 {
+    var sm[136];   # 136 bytes: the smooth variant (AV1ENC_CAND_W)
+    var wg[136];   # 136 bytes: the wedge variant
+    dr_copy(&sm, cb, AV1ENC_CAND_W);
+    dr_copy(&wg, cb, AV1ENC_CAND_W);
+    var e = av1_enc_ii_pick(tile, ec, r, c, bsize, st, has_chroma, cb, &sm, &wg);
+    if (e != DR_OK) { return e; }
+    var t = 0;
+    while (t < 2) {
+        var v = &sm;
+        if (t == 1) { v = &wg; }
+        if (load64(v + AV1ENCC_II) != 0) {
+            var j = av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, v);
+            if (j < 0) { return 0 - j; }
+            if (j < load64(bj)) {
+                store64(bj, j);
+                dr_copy(out, v, AV1ENC_CAND_W);
             }
         }
         t = t + 1;
@@ -2945,7 +3183,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 65536)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 131072)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -2999,6 +3237,11 @@ fn av1_enc_seq_for(src, sb128, decide, out_err): i64 {
         store64(s + AV1_SEQ_ENABLE_MASKED, 1);
         store64(s + AV1_SEQ_ENABLE_JNT_COMP, 1);
     }
+    # inter-intra (0.8.9): tried within the inter decision, which motion, references or intra blocks turn on
+    if (((decide & AV1ENC_DECIDE_INTERINTRA) != 0)
+      && ((decide & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA)) != 0)) {
+        store64(s + AV1_SEQ_ENABLE_INTERINTRA, 1);
+    }
     return s;
 }
 # src's format is the sequence's: its size, depth, planes and subsampling
@@ -3028,7 +3271,8 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     if (tile == 0) { store64(out_err, err); return 0; }
     # an inter frame decides its motion, its references, its intra blocks and its partition tree, or nothing
     var decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA
-      | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_COMPOUND_TYPE);
+      | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_COMPOUND_TYPE
+      | AV1ENC_DECIDE_INTERINTRA);
     if (intra) { decide = load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_ALL; }
     var ec = av1_enc_new(src, s, fh, decide);
     var ncc = av1_ncdf_new();

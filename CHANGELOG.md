@@ -4,6 +4,96 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.9 bite 10: inter-intra — a single-reference block blended with an intra prediction, by RD
+
+**drishti's inter blocks can blend in an intra prediction.** A new `decide` bit, `AV1ENC_DECIDE_INTERINTRA` (65536),
+enables inter-intra in the sequence (`enable_interintra_compound`) and tries every single-reference candidate of
+BLOCK_8X8 to BLOCK_32X32 again with its prediction blended with an intra one (5.11.28, 7.11.3.13): smooth inter-intra
+and wedge inter-intra. It acts within the inter decision that motion, references or intra blocks turn on (32, 64 or
+128), as the filter choice does; alone it decides nothing, the stream the same byte for byte. Without the bit every
+stream is bite 9's byte for byte (fifteen streams compared with bite 9's encoder). `decide` 131071 decides everything;
+131072 is refused. The OBMC and local warp motion modes are the bite after this one.
+
+**The search** follows libaom's `av1_handle_inter_intra_mode` (`av1/encoder/compound_type.c`), which weighs smooth and
+wedge inter-intra for each single-reference mode:
+- **every single-reference candidate**, after its own trial, is tried again twice — smooth inter-intra in its best
+  `interintra_mode`, then wedge inter-intra (where the block size has a wedge codebook) in its best mode and
+  `wedge_index` — each a full trial, kept only where cheaper than the decision so far;
+- **the modes and the wedge are picked first** (`av1_enc_ii_pick`): the candidate's luma inter prediction made once
+  (`av1_mc_pred_core` at final precision, as `av1_mc_pred_interintra_w` makes it), each mode's intra prediction once
+  (`av1_intra_predict_gen`, II_SMOOTH_PRED the intra SMOOTH_PRED, at the block's neighbours as the decoder reads
+  them), and every mask — each mode's smooth one, each `wedge_index` at `wedge_sign` 0 — blended as the decoder blends
+  them; for each kind the least RDCOST of the blend's luma error against the source and the inter-intra symbols' rate
+  wins (`av1_enc_mask_select`), as libaom's `compute_best_interintra_mode` / `compute_best_wedge_interintra` weigh a
+  model of the same error;
+- **the record**: a new setter, `av1_fb_set_interintra` (src/av1_intermode.cyr), leaves what `read_interintra_mode`
+  and its caller leave: `RefFrame[ 1 ]` INTRA_FRAME, the mode, the wedge at sign 0, and the compound type
+  `read_compound_type` derives (COMPOUND_INTRA, or COMPOUND_WEDGE).
+
+Two departures from libaom: it keeps one of smooth and wedge by an estimate before its full RD, drishti tries both in
+full; and it refines a wedge's NEWMV against the mask (`av1_compound_single_motion_search`), drishti keeps the vector.
+
+**What it buys.** BD-rate over qindex 40 to 200 in 16x16 blocks (176x144, six pictures):
+
+| Clip | Added to motion and references (`decide` 65632 vs 96) | Added to everything else (130656 vs 65120) |
+|---|---|---|
+| testsrc2, scrolled | −10.68% (−14.11% over the inter frames) | −4.62% (−6.60%) |
+| mandelbrot, scrolled | −2.30% (−3.04%) | +0.03% (+0.10%) |
+| scene cut | −6.04% (−8.52%) | −3.28% (−4.94%) |
+| natural pictures (trees) | −0.85% (−1.08%) | −0.28% (−0.39%) |
+
+The synthetic gradients take it most: an intra blend restores what motion alone predicts poorly. On mandelbrot, with
+everything else on, the other decisions already take what it offers.
+
+**It costs time:** about 2.5 times the encode time at `decide` 96 (3.1 s to 7.8 s for six natural pictures at
+176x144), and 17% more with everything else on (26.1 s to 30.4 s): two more trials for every single-reference
+candidate of 8x8 to 32x32.
+
+**The gate.** `programs/enc-check.cyr`'s INTER line gains `ii=`: the cells the decoder reads with an inter `RefFrame[ 0
+]` and `RefFrame[ 1 ]` INTRA_FRAME. `make conformance`:
+- **12 inter-intra cases** (`d65632`, `d98912`, `d100320`, `d131071`): every format and depth, both superblock sizes,
+  a scene cut, odd sizes and a lossless one, each held to aomdec and dav1d frame for frame. A lossy case must read an
+  inter-intra cell, and so must an `_ii` case (lossless included: all twelve carry it). Case names' `d` token now takes
+  six digits;
+- the md5 anchors apply only without 65536 as well;
+- **four BD-rate cases**: inter-intra added to motion and references on testsrc2, the scene cut and the natural
+  pictures, at −5%, −3% and −0.4% (measured −10.68%, −6.04%, −0.85%), and added to everything else on testsrc2, at −2%
+  (−4.62%).
+
+**Tests** (`tests/av1_enc_comp.tcyr`, which now holds the inter-intra tests too: 126 assertions, +51, in about two
+minutes):
+- **answers known by construction**, in 16x16 blocks and in 32x32 ones (the largest inter-intra allows): a picture
+  BUILT block by block by the decoder's own inter-intra prediction
+  (`av1_mc_pred_interintra_w`) from its reference — a smooth blend in each block's own mode, or a wedge of its own mode
+  and index, each block's intra half from the blocks built before it — is coded losslessly inter-intra in every block
+  with no residual: the decoder reads `RefFrame[ 1 ]` INTRA_FRAME in every cell and every block skip. Without the bit
+  the same picture needs a residual;
+- **the pick is the decoder's**: with a self-check on (`Av1_Enc_Ii_Verify`), every smooth and wedge choice is held to
+  `av1_inter_predict`'s own prediction of the candidate so chosen, its luma error against the source the pick's, and
+  its rate costed again from the record that prediction used (`av1_enc_ii_rate_fb`);
+- **sequences** in every format and depth, odd sizes, lossless (every picture back), with the compound types, and with
+  every decision under the partition search's self-check;
+- **the record setter**: its fields and refusals (a compound record, sizes outside 8x8 to 32x32, a mode or wedge out of
+  range);
+- the bit without the inter decision decides nothing (byte for byte); the decide refusal; the OOM sweep now with
+  inter-intra too.
+
+**Mutation testing**, with the canary: **27 mutants, 26 killed, 1 equivalent.** The first run left two alive that
+should not have been:
+- **inter-intra kept off 32x32 blocks**, the largest it allows: no test reached 32x32. The known answer is now built in
+  32x32 blocks too;
+- **the wedge index left out of the rate**: the streams changed (by 8 to 13 bytes on the clips), but the self-check
+  costed the rate again through the same helper, so it agreed with itself. It now costs the record the setter built,
+  the one the decoder's prediction used.
+
+The equivalent: a tie between two full trials, taken either way (both clips byte-identical).
+
+**Gates after bite 10:** `make test` 52 suites, **36,558** assertions (+51); `make fuzz` **7,429**; bench, `vet`,
+`lint`, `fmt-check`, `version-check` and `distlib --check` green, all programs build, `dist/drishti.cyr` regenerated;
+`make conformance` **7332 matched / 0 known-gap / 0 regressed / 0 skipped** (+313: the 12 inter-intra clips, every
+frame judged against aomdec and dav1d, and the four BD-rate cases, each of whose decoded frames is judged too), in 83
+minutes.
+
 ### Added — 0.8.9 bite 9: the compound types — distance-weighted, wedge and difference-weighted compound, by RD
 
 **drishti's compound blocks can weight and mask their two predictions.** A new `decide` bit,

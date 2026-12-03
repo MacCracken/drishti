@@ -1,4 +1,5 @@
-# tests/av1_enc_comp.tcyr — THE COMPOUND TYPES (src/av1_enc.cyr, 0.8.9 bite 9: AV1ENC_DECIDE_COMPOUND_TYPE)
+# tests/av1_enc_comp.tcyr — THE COMPOUND TYPES (src/av1_enc.cyr, 0.8.9 bite 9: AV1ENC_DECIDE_COMPOUND_TYPE) and
+# INTER-INTRA (bite 10: AV1ENC_DECIDE_INTERINTRA)
 #
 # With AV1ENC_DECIDE_COMPOUND, the cheapest compound candidate is tried again as COMPOUND_DISTANCE, COMPOUND_WEDGE and
 # COMPOUND_DIFFWTD, a masked type's mask picked first through the decoder's blend. The evidence is the decoder's:
@@ -12,6 +13,10 @@
 #     prediction of the candidate with the mask picked, its luma error against the source the pick's;
 #   * sequences in every format and depth decode to the encoder's reconstruction, the self-check holding;
 #   * the record setter's fields and refusals, the decide refusal, and OOM.
+# Inter-intra the same way: a picture built block by block by the decoder's own inter-intra prediction
+# (av1_mc_pred_interintra_w) from its reference — a smooth blend in each block's own interintra_mode, or a wedge of its
+# own mode and index — codes losslessly inter-intra in every block with no residual, the decoder reading RefFrame[ 1 ]
+# INTRA_FRAME in each; every pick held to av1_inter_predict's prediction (Av1_Enc_Ii_Verify); sequences, the setter.
 include "src/main.cyr"
 
 var Ct_Seed = 1;
@@ -123,6 +128,7 @@ var Ct_Skip = 0;      # its skip cells
 var Ct_Comp = 0;      # its compound cells
 var Ct_Masked = 0;    # of those, the cells of a masked type (comp_group_idx 1)
 var Ct_Dist = 0;      # and of COMPOUND_DISTANCE (compound_idx 0)
+var Ct_Ii = 0;        # its inter-intra cells (an inter RefFrame[ 0 ], RefFrame[ 1 ] INTRA_FRAME)
 # frame k of the last ct_run as the decoder reads it — the temporal units 0..k decoded by the decoder's own pieces
 # (av1_frame_dec_new / _set_inter / _group, the frame end and av1_dpb_update), frame k's grids counted. 0, or -1.
 fn ct_read(k): i64 {
@@ -155,6 +161,7 @@ fn ct_read(k): i64 {
                     Ct_Comp = 0;
                     Ct_Masked = 0;
                     Ct_Dist = 0;
+                    Ct_Ii = 0;
                     var r = 0;
                     while (r < av1_fh_mi_rows(fh)) {
                         var c = 0;
@@ -163,6 +170,10 @@ fn ct_read(k): i64 {
                             Ct_Skip = Ct_Skip + av1_grid_get(tile, AV1TILE_SKIPS, r, c);
                             if (grid != 0) {
                                 var cell = av1_mv_grid_cell(grid, av1_fh_mi_cols(fh), r, c);
+                                if ((load64(cell + AV1MIR_REF0) > AV1_INTRA_FRAME)
+                                  && (load64(cell + AV1MIR_REF1) == AV1_INTRA_FRAME)) {
+                                    Ct_Ii = Ct_Ii + 1;
+                                }
                                 if (load64(cell + AV1MIR_REF1) >= AV1_LAST_FRAME) {
                                     Ct_Comp = Ct_Comp + 1;
                                     if (load64(cell + AV1MIR_COMPGRP) == 1) { Ct_Masked = Ct_Masked + 1; }
@@ -223,6 +234,32 @@ fn test_ct_setter() {
     assert_eq(av1_fb_set_comp_type(fb, b16, AV1_COMPOUND_INTRA, 0, 0, 0), DR_ERR_BOUNDS, "COMPOUND_INTRA");
     assert_eq(av1_fb_set_comp_type(fb, 0 - 1, AV1_COMPOUND_AVERAGE, 0, 0, 0), DR_ERR_BOUNDS, "MiSize -1");
     assert((load64(ct + AV1CT_TYPE) == AV1_COMPOUND_AVERAGE), "a refusal changes nothing");
+    # inter-intra: a compound record takes none
+    assert_eq(av1_fb_set_interintra(fb, b16, 0, 0, 0), DR_ERR_BOUNDS, "a compound record takes no inter-intra");
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_NEWMV, 0, 6, 2, 0), DR_OK, "a single-reference record");
+    var ii = fb + AV1FB_IB + AV1IB_II;
+    assert_eq(av1_fb_set_interintra(fb, b16, 3, 0, 0), DR_OK, "smooth inter-intra, II_SMOOTH_PRED");
+    assert((load64(ii + AV1II_INTERINTRA) == 1) && (load64(ii + AV1II_MODE) == 3) && (load64(ii + AV1II_WEDGE) == 0)
+      && (load64(ii + AV1II_SETREF1) == 1), "smooth: interintra 1, its mode, no wedge, RefFrame[ 1 ] to set");
+    assert((load64(fb + AV1FB_IB + AV1IB_REF1) == AV1_INTRA_FRAME) && (load64(ct + AV1CT_TYPE) == AV1_COMPOUND_INTRA)
+      && (load64(ct + AV1CT_GROUPIDX) == 0) && (load64(ct + AV1CT_COMPIDX) == 1),
+      "smooth: RefFrame[ 1 ] INTRA_FRAME, COMPOUND_INTRA, comp_group_idx 0, compound_idx 1");
+    assert((load64(fb + AV1FB_IB + AV1IB_MV0 + AV1MV_ROW) == 6) && (load64(fb + AV1FB_IB + AV1IB_YMODE) == AV1_NEWMV),
+      "smooth: the mode and vector kept");
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_NEWMV, 0, 6, 2, 0), DR_OK, "again single");
+    assert_eq(av1_fb_set_interintra(fb, AV1ENC_BLOCK_8X8, 1, 1, 11), DR_OK, "wedge inter-intra at 8x8");
+    assert((load64(ii + AV1II_WEDGE) == 1) && (load64(ii + AV1II_WEDGEIDX) == 11) && (load64(ii + AV1II_WEDGESIGN) == 0)
+      && (load64(ct + AV1CT_TYPE) == AV1_COMPOUND_WEDGE), "wedge: its index, sign 0, COMPOUND_WEDGE");
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_NEWMV, 0, 6, 2, 0), DR_OK, "again single");
+    assert_eq(av1_fb_set_interintra(fb, AV1_BLOCK_32X32, 0, 0, 0), DR_OK, "32x32, the largest");
+    assert_eq(av1_fb_set_single(fb, fh, AV1_LAST_FRAME, AV1_NEWMV, 0, 6, 2, 0), DR_OK, "again single");
+    assert_eq(av1_fb_set_interintra(fb, AV1ENC_BLOCK_64X64, 0, 0, 0), DR_ERR_BOUNDS, "64x64: no inter-intra");
+    assert_eq(av1_fb_set_interintra(fb, AV1ENC_BLOCK_8X8 - 1, 0, 0, 0), DR_ERR_BOUNDS, "below 8x8: none");
+    assert_eq(av1_fb_set_interintra(fb, b16, 4, 0, 0), DR_ERR_BOUNDS, "interintra_mode 4");
+    assert_eq(av1_fb_set_interintra(fb, b16, 0, 2, 0), DR_ERR_BOUNDS, "wedge_interintra 2");
+    assert_eq(av1_fb_set_interintra(fb, b16, 0, 1, 16), DR_ERR_BOUNDS, "wedge_index 16");
+    assert((load64(ii + AV1II_INTERINTRA) == 0) && (load64(fb + AV1FB_IB + AV1IB_REF1) == AV1_REF_NONE),
+      "refusals change nothing");
 }
 
 # The mask choice (av1_enc_mask_select), by hand from RDCOST ((rate * rdmult + 256) >> 9) + (SSE << 4 << 7) at 8 bits,
@@ -294,6 +331,64 @@ fn ct_built(how): i64 {
         by = by + 1;
     }
     return 0;
+}
+# picture 1 of a lossless sequence of two 64 x ph pictures (4:2:0, 8-bit) in blocks of n x n (16, ph 48; or 32, ph
+# 64): picture 0 noise A, picture 1 BUILT by the decoder's inter-intra prediction of A at zero motion, block by block in
+# decode order (each block's intra half from the blocks built before it), every plane — a block of even (column + row)
+# smooth in interintra_mode (column + 3 row) mod 4, an odd one a wedge of mode (column + 2 row) mod 4 and wedge_index
+# (5 column + 3 row) mod 16
+fn ct_ii_built(bsz, n0, ph): i64 {
+    var a = ct_pic(64, ph, 3, 1, 1, 8, 0, 0, 13);
+    var p1 = ct_pic(64, ph, 3, 1, 1, 8, 0, 0, 31);
+    if ((a == 0) || (p1 == 0)) { return 0 - 1; }
+    store64(Ct_Srcs, a);
+    store64(Ct_Srcs + 8, p1);
+    var by = 0;
+    while (by < (ph / n0)) {
+        var bx = 0;
+        while (bx < (64 / n0)) {
+            var wedge = (bx + by) & 1;
+            var mode = (bx + (3 * by)) % 4;
+            if (wedge) { mode = (bx + (2 * by)) % 4; }
+            var p = 0;
+            while (p < 3) {
+                var sh = 0;
+                if (p > 0) { sh = 1; }
+                var n = n0 >> sh;
+                var er = av1_mc_pred_interintra_w(p1, a, p, (bx * n0) >> sh, (by * n0) >> sh, n, n, 0, 0, AV1_EIGHTTAP,
+                  AV1_EIGHTTAP, mode, wedge, ((bx * 5) + (by * 3)) % 16, bsz, bx > 0, by > 0, 16, ph / 4, 0, 0);
+                if (er != DR_OK) { return 0 - 1; }
+                p = p + 1;
+            }
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+    return 0;
+}
+fn test_ct_ii_known() {
+    Av1_Enc_Ii_Verify = 1;
+    Av1_Enc_Ii_N = 0;
+    Av1_Enc_Ii_Bad = 0;
+    if (ct_ii_built(AV1ENC_BLOCK_16X16, 16, 48) != 0) { assert(0, "pictures"); return 0; }
+    var dii = AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTERINTRA;
+    assert_eq(ct_run(2, 0, AV1ENC_BLOCK_16X16, dii), 0, "built inter-intra picture: decodes");
+    assert_eq(ct_read(1), 0, "the decoder reads picture 1");
+    assert_eq(Ct_Ii, Ct_Cells, "built inter-intra picture: every block inter-intra");
+    assert_eq(Ct_Skip, Ct_Cells, "built inter-intra picture: every block exact, no residual");
+    assert_eq(ct_run(2, 0, AV1ENC_BLOCK_16X16, AV1ENC_DECIDE_REFS), 0, "without the bit: decodes");
+    assert_eq(ct_read(1), 0, "the decoder reads it");
+    assert_eq(Ct_Ii, 0, "without the bit: no inter-intra");
+    assert(Ct_Skip < Ct_Cells, "without the bit: a residual");
+    # the largest inter-intra block, 32x32 (BLOCK_32X32 is the bound, 5.11.28)
+    if (ct_ii_built(AV1ENC_BLOCK_32X32, 32, 64) != 0) { assert(0, "pictures"); return 0; }
+    assert_eq(ct_run(2, 0, AV1ENC_BLOCK_32X32, dii), 0, "built 32x32 inter-intra picture: decodes");
+    assert_eq(ct_read(1), 0, "the decoder reads picture 1");
+    assert_eq(Ct_Ii, Ct_Cells, "built 32x32 picture: every block inter-intra");
+    assert_eq(Ct_Skip, Ct_Cells, "built 32x32 picture: every block exact, no residual");
+    assert(Av1_Enc_Ii_N >= 24, "every block's picks checked against the decoder");
+    assert_eq(Av1_Enc_Ii_Bad, 0, "each pick's luma error and rate are the decoder's prediction's and the writer's");
+    Av1_Enc_Ii_Verify = 0;
 }
 fn test_ct_known() {
     var d = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND;
@@ -368,24 +463,42 @@ fn test_ct_sequences() {
     assert(Ct_Typed > 0, "4:4:4 12-bit: a block of a compound type");
     assert_eq(ct_case(64, 48, 1, 1, 1, 8, 4, 120, 3, dt), 0, "compound types: monochrome, q120");
     assert_eq(ct_case(64, 48, 3, 1, 1, 8, 4, 0, 6, dt), 0, "compound types: lossless, every picture back");
+    # inter-intra, alone and with the compound types
+    var di = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTERINTRA;
+    Av1_Enc_Ii_Verify = 1;
+    Av1_Enc_Ii_N = 0;
+    Av1_Enc_Ii_Bad = 0;
+    assert_eq(ct_case(64, 64, 3, 1, 1, 8, 4, 100, 6, di), 0, "inter-intra: 4:2:0 64x64, q100");
+    assert_eq(ct_read(2), 0, "read");
+    assert(Ct_Ii > 0, "4:2:0: an inter-intra block");
+    assert_eq(ct_case(37, 23, 3, 1, 1, 8, 4, 140, 3, di | dt), 0, "inter-intra + compound types: 37x23, q140");
+    assert_eq(ct_case(48, 40, 3, 1, 0, 10, 4, 120, 3, di), 0, "inter-intra: 4:2:2 10-bit, q120");
+    assert_eq(ct_read(2), 0, "read");
+    assert(Ct_Ii > 0, "4:2:2 10-bit: an inter-intra block");
+    assert_eq(ct_case(40, 72, 3, 0, 0, 12, 4, 120, 3, di), 0, "inter-intra: 4:4:4 12-bit, q120");
+    assert_eq(ct_case(64, 48, 1, 1, 1, 8, 4, 120, 3, di), 0, "inter-intra: monochrome, q120");
+    assert_eq(ct_case(64, 48, 3, 1, 1, 8, 3, 0, 6, di), 0, "inter-intra: lossless, every picture back");
+    assert(Av1_Enc_Ii_N > 0, "inter-intra picks checked");
+    assert_eq(Av1_Enc_Ii_Bad, 0, "each inter-intra pick held to the decoder");
     Ct_Sb = 1;
     assert_eq(ct_case(136, 72, 3, 1, 1, 8, 3, 120, 6, dt), 0, "compound types: 128x128 superblocks");
     Ct_Sb = 0;
     # with every decision (the partition search's self-check on)
     av1_enc_set_verify(1);
-    assert_eq(ct_case(96, 64, 3, 1, 1, 8, 3, 140, 3, 65535), 0, "every decision (65535), q140");
+    assert_eq(ct_case(96, 64, 3, 1, 1, 8, 3, 140, 3, 131071), 0, "every decision (131071), q140");
     assert_eq(Av1_Enc_Verify_Bad, 0, "the partition search's self-check holds with the compound types");
     av1_enc_set_verify(0);
     assert(Av1_Enc_Cm_N > 0, "masks picked");
     assert_eq(Av1_Enc_Cm_Bad, 0, "each pick's luma error is the decoder's prediction's");
+    assert_eq(Av1_Enc_Ii_Bad, 0, "and each inter-intra pick, with every decision");
     Av1_Enc_Cm_Verify = 0;
+    Av1_Enc_Ii_Verify = 0;
 }
-# the bit without AV1ENC_DECIDE_COMPOUND decides nothing: every temporal unit the stream without it, byte for byte (the
-# sequence enables masked and distance-weighted compound only with both)
-fn test_ct_alone() {
-    if (ct_seq(64, 48, 3, 1, 1, 8, 3) != 0) { assert(0, "pictures"); return 0; }
-    var d = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
-    assert_eq(ct_run(3, 100, 6, d), 0, "without either bit: decodes");
+# a bit without the decision it acts in decides nothing: every temporal unit the stream without it, byte for byte —
+# the compound-type bit without AV1ENC_DECIDE_COMPOUND (the sequence enables masked and distance-weighted compound
+# only with both), and the inter-intra bit without the inter decision (MOTION, REFS or INTRA)
+fn ct_alone(d, extra, msg): i64 {
+    assert_eq(ct_run(3, 100, 6, d), 0, "without the bit: decodes");
     var tus = dr_alloc(3 * 8);
     var lens = dr_alloc(3 * 8);
     var k = 0;
@@ -394,7 +507,7 @@ fn test_ct_alone() {
         store64(lens + (k * 8), load64(Ct_Lens + (k * 8)));
         k = k + 1;
     }
-    assert_eq(ct_run(3, 100, 6, d | AV1ENC_DECIDE_COMPOUND_TYPE), 0, "the compound-type bit alone: decodes");
+    assert_eq(ct_run(3, 100, 6, d | extra), 0, "the bit alone: decodes");
     var same = 1;
     k = 0;
     while (k < 3) {
@@ -407,13 +520,22 @@ fn test_ct_alone() {
         }
         k = k + 1;
     }
-    assert(same, "the compound-type bit alone: every temporal unit the stream without it");
+    assert(same, msg);
+    return 0;
+}
+fn test_ct_alone() {
+    if (ct_seq(64, 48, 3, 1, 1, 8, 3) != 0) { assert(0, "pictures"); return 0; }
+    ct_alone(AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS, AV1ENC_DECIDE_COMPOUND_TYPE,
+      "the compound-type bit without compound: every temporal unit the stream without it");
+    ct_alone(0, AV1ENC_DECIDE_INTERINTRA, "the inter-intra bit without the inter decision: the stream without it");
+    ct_alone(AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_COMPOUND, AV1ENC_DECIDE_INTERINTRA,
+      "the inter-intra bit with neither motion, references nor intra: the stream without it");
 }
 fn test_ct_refusals() {
     var e = 0;
-    assert_eq(av1_encoder_new(40, 6, 0, 65536, &e), 0, "decide 65536 (no such decision) refused");
+    assert_eq(av1_encoder_new(40, 6, 0, 131072, &e), 0, "decide 131072 (no such decision) refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
-    assert(av1_encoder_new(40, 6, 0, 65535, &e) != 0, "decide 65535, every decision, taken");
+    assert(av1_encoder_new(40, 6, 0, 131071, &e) != 0, "decide 131071, every decision, taken");
 }
 var Ct_Oom_D = 0;
 fn ct_oom_op(q): i64 {
@@ -427,9 +549,9 @@ fn ct_oom_op(q): i64 {
 # three 16 x 16 pictures (the third the first with two references), no motion search
 fn test_ct_oom() {
     if (ct_seq(16, 16, 3, 1, 1, 8, 3) != 0) { assert(0, "pictures"); return 0; }
-    Ct_Oom_D = AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_COMPOUND_TYPE;
+    Ct_Oom_D = AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_COMPOUND_TYPE | AV1ENC_DECIDE_INTERINTRA;
     var n = 0 - 1;
-    assert_eq(dr_alloc_sweep(&ct_oom_op, 120, &n), 0, "OOM sweep: three pictures with the compound types");
+    assert_eq(dr_alloc_sweep(&ct_oom_op, 120, &n), 0, "OOM sweep: three pictures, compound types and inter-intra");
     assert(n > 40, "the sweep failed more than forty allocations");
 }
 
@@ -445,6 +567,7 @@ fn main() {
     test_ct_select();
     test_group("compound types: answers known by construction, the mask pick held to the decoder");
     test_ct_known();
+    test_ct_ii_known();
     test_group("compound types: sequences in every format");
     test_ct_sequences();
     test_group("compound types: refusals and OOM");
