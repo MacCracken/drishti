@@ -110,9 +110,9 @@ After the acceptance (no source change): its four `make conformance` cases pass 
 
 `drishti_version()` = 8009.
 
-**ALL gates green at the cut:** @@SUITES@@ suites with **@@TESTS@@** suite + **@@FUZZ@@** fuzz assertions (4 fuzz
+**ALL gates green at the cut:** 53 suites with **36,973** suite + **7,429** fuzz assertions (4 fuzz
 harnesses), bench, vet, lint, fmt-check, version-check, `distlib --check`, all five programs build, and
-`make conformance` at **@@CONF@@ matched / 0 known-gap / 0 regressed / 0 skipped** (was 5109 at 0.8.8; @@CONFMIN@@
+`make conformance` at **7709 matched / 0 known-gap / 0 regressed / 0 skipped** (was 5109 at 0.8.8; 121
 minutes), including 158 clips drishti encodes with inter frames, the BD-rate cases on its decisions and the four
 acceptance cases against aomenc. One new module (50): `av1_enc_lr`; three new suites, `av1_enc_lr`, `av1_enc_comp`
 and `av1_enc_mm`. NEXT: 0.8.10 (roadmap).
@@ -1989,7 +1989,7 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > inter frames — motion searched, each block's mode and reference chosen by RD — and since 0.8.9 it decides every
 > coding tool by RD: intra blocks in inter frames, compound and its types, inter-intra, OBMC and local warp, the
 > interpolation filter, the inter partition tree, and every frame's deblocking, CDEF and loop restoration.
-> **`make conformance` is @@CONF@@ matched / 0 KNOWN-GAP / 0 regressed / 0 skipped.** Every hard decode case is
+> **`make conformance` is 7709 matched / 0 KNOWN-GAP / 0 regressed / 0 skipped.** Every hard decode case is
 > BIT-EXACT against libaom on EVERY frame, with dav1d as a tiebreak, and every picture and clip drishti encodes decodes
 > in `aomdec` and dav1d to drishti's reconstruction, frame for frame.
 > The decode side covers:

@@ -154,7 +154,7 @@ close decode, and six build the encoder.
 > "nearly done" persisted for ~60 releases. What follows is only what is CHECKABLE against code
 > (decodes / rejects / diverges), so completeness is judged from facts, not from a number.
 >
-> **DECODE — externally verified:** **`make conformance` is @@CONF@@ matched / 0 KNOWN-GAP / 0 regressed / 0 skipped (0.8.9; 3971 at 0.8.5, the rest the refused streams, the header writers' and the encoder's sections).** Every hard case is BIT-EXACT
+> **DECODE — externally verified:** **`make conformance` is 7709 matched / 0 KNOWN-GAP / 0 regressed / 0 skipped (0.8.9; 3971 at 0.8.5, the rest the refused streams, the header writers' and the encoder's sections).** Every hard case is BIT-EXACT
 > against `aomdec` on every frame, keyframes and INTER frames alike, with dav1d as a tie-break; large-scale
 > tile lists are scored against libaom's own `lightfield_tile_list_decoder` (dav1d is not used there), and
 > libaom's invalid-stream corpus unit by unit against `aomdec --keep-going`. This is the only evidence in the arc that drishti did not produce itself.

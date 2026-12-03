@@ -64,7 +64,17 @@ The batch's limits, from the roadmap: a fixed qindex and no rate control (0.8.10
 intra block copy or global motion decisions; a NEWMV searched once, by SAD on the SIMPLE prediction. With every
 decision on, drishti takes hundreds to thousands of times aomenc's encode time.
 
-**Gates at the cut:** GATES_PENDING
+**Gates at the cut:**
+- `make test`: 53 suites, **36,973** assertions (+1,143 since 0.8.8; three new suites, `av1_enc_lr`, `av1_enc_comp`
+  and `av1_enc_mm`). Its first run at the cut shared the machine with `make conformance` and stopped at
+  `av1_enc_inter`, killed at `make test`'s 300-second per-suite limit; run alone, every suite passes.
+- `make fuzz`: **7,429** assertions (4 harnesses).
+- bench, `vet`, `lint`, `fmt-check`, `version-check` and `distlib --check` all green; `dist/drishti.cyr` regenerated
+  (v0.8.9); all five programs build.
+- `make conformance`: **7709 matched / 0 known-gap / 0 regressed / 0 skipped** (was 5109 at 0.8.8; 121 minutes),
+  including 158 clips drishti encodes with inter frames, 48 BD-rate cases, and the four acceptance cases at exactly the
+  measured values.
+- One new module (50 in all), `av1_enc_lr`. `drishti_version()` = 8009.
 
 ### Added — 0.8.9's acceptance: drishti deciding everything, measured against `aomenc --cpu-used=8` and gated
 
@@ -132,7 +142,8 @@ timeout is now 1200 s (a full-decision encode takes up to ~350 s, more under loa
 run alone through the gate's own functions: all pass at exactly the measured values (+14.79%, −29.78%, +27.17%,
 −60.45%), drishti's ten streams decoding in aomdec and dav1d to its reconstruction on every frame; a bar set past the
 measured value fails, and two existing BD-rate cases through the changed `rdcase` give bite 11's values exactly. The
-whole `make conformance` with the section in it has not run yet (it adds ten full-decision encodes, about an hour).
+whole `make conformance` with the section in it ran at the cut: 7709 matched / 0 known-gap / 0 regressed / 0 skipped,
+the four cases at the same values.
 
 ### Added — 0.8.9 bite 11: the motion modes — OBMC and local warp, by RD
 
