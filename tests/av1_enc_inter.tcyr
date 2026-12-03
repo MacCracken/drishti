@@ -1826,30 +1826,74 @@ fn ie_oom_op2(q): i64 {
     if (ivf == 0) { return e; }
     return DR_OK;
 }
+# EACH SWEEP RUN IN A CHILD PROCESS. A sweep re-runs the whole encode once per allocation, and the encoder keeps all it
+# allocates (the stdlib allocator never frees: roadmap 0.8.10's memory bound), so the seven sweeps below grew this one
+# process to 40 GB resident (measured 2026-12-03: 1.0 to 11.8 GB a sweep, the compound one the largest), and GitHub's
+# 16 GB runner was killed inside this suite on every push from 0.8.9 bite 3 on. Each run is now made in a forked child,
+# whose memory goes back when it exits; the parent grows by one encode a sweep. What dr_alloc_sweep reads from a run
+# crosses a shared page — the op's result, then Dr_Alloc_Calls and Dr_Alloc_Fail_Left — so it sees what an in-process
+# run would show it. A child that does not exit normally (a crash under a failed allocation) reports IE_FORK_DIED,
+# which no op returns, so the sweep stops at that k. The lazily-built state is built by a fault-free run here first
+# (ie_oom_sweep) and every child inherits it: the sweep fails the same allocations, and counts the same N, as before.
+enum IeFork { IE_FORK_DIED = 9999; }   # not a DrErrCode (those end at 99)
+var Ie_Fork_Op = 0;     # the op a child runs: a fn taking one argument and returning DR_OK or its error
+var Ie_Fork_Page = 0;   # one shared page: [ 0 ] the op's result, [ 8 ] Dr_Alloc_Calls, [ 16 ] Dr_Alloc_Fail_Left
+fn ie_forked(arg): i64 {
+    store64(Ie_Fork_Page, IE_FORK_DIED);
+    var pid = sys_fork();
+    if (pid < 0) { return IE_FORK_DIED; }
+    if (pid == 0) {
+        var rc = callptr(Ie_Fork_Op, arg);
+        store64(Ie_Fork_Page + 8, Dr_Alloc_Calls);
+        store64(Ie_Fork_Page + 16, Dr_Alloc_Fail_Left);
+        store64(Ie_Fork_Page, rc);
+        syscall(60, 0);
+    }
+    var st = 0;
+    if (sys_waitpid(pid, &st, 0) != pid) { return IE_FORK_DIED; }
+    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0)) { return IE_FORK_DIED; }
+    Dr_Alloc_Calls = load64(Ie_Fork_Page + 8);
+    Dr_Alloc_Fail_Left = load64(Ie_Fork_Page + 16);
+    return load64(Ie_Fork_Page);
+}
+# dr_alloc_sweep over op(q), each run in a child, after one fault-free run here builds the lazily-built state
+fn ie_oom_sweep(op, q, out_n): i64 {
+    if (Ie_Fork_Page == 0) {
+        var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
+        if (pg <= 0) { return 0 - 2; }
+        Ie_Fork_Page = pg;
+    }
+    dr_alloc_fail_at(0);
+    if (callptr(op, q) != DR_OK) { return 0 - 1; }
+    Ie_Fork_Op = op;
+    return dr_alloc_sweep(&ie_forked, q, out_n);
+}
 fn test_ie_oom() {
     if (ie_seq(24, 16, 3, 1, 1, 8, 2, 3) != 0) { assert(0, "pictures"); return 0; }
     var n = 0 - 1;
-    assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy");
+    assert_eq(ie_oom_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy");
     assert(n > 40, "the sweep failed more than forty allocations");
-    assert_eq(dr_alloc_sweep(&ie_oom_op, 0, &n), 0, "OOM sweep: the same lossless");
+    assert_eq(ie_oom_sweep(&ie_oom_op, 0, &n), 0, "OOM sweep: the same lossless");
+    assert(n > 40, "the sweep failed more than forty allocations");
     Ie_Decide = AV1ENC_DECIDE_MOTION;
-    assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with the motion search");
+    assert_eq(ie_oom_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with the motion search");
     assert(n > 40, "the sweep failed more than forty allocations");
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
-    assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with motion and references");
+    assert_eq(ie_oom_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with motion and references");
+    assert(n > 40, "the sweep failed more than forty allocations");
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND;
-    assert_eq(dr_alloc_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with compound blocks");
+    assert_eq(ie_oom_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with compound blocks");
+    assert(n > 40, "the sweep failed more than forty allocations");
     Ie_Decide = 0;
-    # with intra blocks too: each block's sixty-odd intra trials multiply the allocations, and the sweep re-runs the
-    # whole encode once per allocation (and the encoder keeps what it allocates: roadmap 0.8.10's memory bound), so
-    # this one is two 8x8 pictures, one block each
+    # with intra blocks too: each block's sixty-odd intra trials multiply the allocations, so this one is two 8x8
+    # pictures, one block each (each run is in a child now, but the run count still sets the sweep's time)
     store64(Ie_Srcs, ie_pic(8, 8, 3, 1, 1, 8, 1, 0, 0, 91));
     store64(Ie_Srcs + 8, ie_pic(8, 8, 3, 1, 1, 8, 1, 0, 0, 92));
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA;
-    assert_eq(dr_alloc_sweep(&ie_oom_op2, 60, &n), 0, "OOM sweep: two 8x8 pictures, lossy, with intra blocks too");
+    assert_eq(ie_oom_sweep(&ie_oom_op2, 60, &n), 0, "OOM sweep: two 8x8 pictures, lossy, with intra blocks too");
     assert(n > 40, "the sweep failed more than forty allocations");
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_INTER_PARTITION;
-    assert_eq(dr_alloc_sweep(&ie_oom_op2, 60, &n), 0, "OOM sweep: the same with the partition searched");
+    assert_eq(ie_oom_sweep(&ie_oom_op2, 60, &n), 0, "OOM sweep: the same with the partition searched");
     assert(n > 40, "the sweep failed more than forty allocations");
     Ie_Decide = 0;
 }
@@ -1862,6 +1906,9 @@ fn main() {
     Ie_Recs = dr_alloc(IE_MAX * 8);
     Ie_Srcs = dr_alloc(IE_MAX * 8);
     Ie_Skip_Map = dr_alloc(64 * 64 * 8);
+    # the OOM sweeps first: each of their runs forks this process (ie_forked), which costs least while it is small
+    test_group("inter frame encoder: OOM, every allocation failed in turn (each run in a child process)");
+    test_ie_oom();
     test_group("inter frame encoder: every frame decodes to its reconstruction, lossless to its picture");
     test_ie_sequences();
     test_group("inter frame encoder at 128x128 superblocks");
@@ -1926,10 +1973,9 @@ fn main() {
     test_group("CDEF (0.8.9 bite 6): answers known by construction, sequences");
     test_ie_cdef_known();
     test_ie_cdef_sequences();
-    test_group("inter frame encoder: refusals and OOM");
+    test_group("inter frame encoder: refusals");
     test_ie_refusals();
     test_ie_sticky();
-    test_ie_oom();
     return assert_summary();
 }
 

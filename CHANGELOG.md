@@ -4,6 +4,49 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — CI: the encoder suites' OOM sweeps run each encode in a child process (CI red since 0.8.9 bite 3)
+
+**CI had failed on every push since 0.8.9 bite 3** (`33f84a6`; bite 2 was the last green run). Each time, GitHub's
+runner was shut down inside `tests/av1_enc_inter.tcyr`, 4 to 12 minutes into the Test step, with no test failing:
+the suite peaked at **40 GB** resident, and passed here only because this machine has 59 GB. Everything before its
+OOM sweeps stayed under 1.5 GB; the seven sweeps took the rest, 1.0 to 11.8 GB each. A sweep re-runs the whole encode
+once per allocation (680 to 4724 allocations a sweep), and the encoder keeps all it allocates, since drishti's
+allocator never frees (roadmap 0.8.10, the encoder's memory bound); bite 3's compound sweep, the largest, put it over.
+`tests/av1_enc_comp.tcyr`'s one sweep (8400 allocations) held that suite at 23 GB.
+- **Each sweep run is made in a forked child** (`ie_forked`, `ct_forked`), whose memory goes back when it exits. The
+  child hands back the op's result, `Dr_Alloc_Calls` and `Dr_Alloc_Fail_Left` through a shared page, so
+  `dr_alloc_sweep` reads what an in-process run would show it; a child that does not exit normally reports a code no
+  op returns, so the sweep stops at that allocation; and one fault-free run in the parent builds the lazily-built
+  state first, so the children fail the same allocations as before. Every sweep counts the same allocations as the old
+  code: 948, 680, 2673, 3576, 4724, 2428 and 3291, and 8400.
+- **Peaks:** `av1_enc_inter` 40 GB → 1.5 GB, `av1_enc_comp` 23 GB → 261 MB. **Time:** 204 s → 232 s and 130 s → 144 s
+  (the sweeps cost about 15% more forked), against the 300 s per-suite limit `cyrius test` applies in CI.
+  `av1_enc_inter`'s sweeps now run first, while the process is small and a fork cheapest.
+- **Witnessed:** an unmutated copy passes; three mutants fail every sweep — a crash under a failed allocation
+  (reported at that allocation), the IVF writer's allocation failure reported as `DR_OK`, and the parent dropping the
+  child's allocation count. That last one showed three sweeps that never checked their count and so would have passed
+  testing nothing; all seven check it now (+3 assertions). A mutant in `dr_ivf_writer_finish`'s failure path was
+  equivalent: no sweep reaches it.
+- Every other suite measured: `av1_enc_lr` 7.8 GB, `av1_enc` 6.9 GB, `av1_decode` 6.3 GB, `av1_enc_mm` 3.5 GB, the
+  rest under 1.2 GB; left as they are.
+
+**Gates:** `make test` 53 suites, **36,976** assertions (+3), every suite run in turn; `lint` and `fmt-check` clean. No
+source file changed. CI itself is not verified until the fix is pushed.
+
+### Changed — roadmap: palette, intra block copy and the inter gap on natural motion added to 0.8.10
+
+0.8.9's acceptance found two gaps to `aomenc --cpu-used=8` that no batch held. Both go into 0.8.10, the last encode
+batch before the line closes; the count of releases does not grow.
+- **The encoder's screen-content tools:** drishti decodes palette and intra block copy but has never coded either, and
+  they are most of its gap on synthetic clips (testsrc2 +27.17%, +6.32% with aomenc's turned off). Palette and intra
+  block copy decided by RD, intra block copy a per-frame choice too, since `allow_intrabc` turns the frame's
+  deblocking, CDEF and loop restoration off; each gated by BD-rate against the encoder without it.
+- **The inter gap on natural motion** (+5% to +18%, key frames at parity, the frame structure ruled out): measured
+  first, one departure from libaom at a time (the two-start pattern search; the NEWMV not searched again for OBMC,
+  warp or wedge; no global motion), then closed where the measurement points.
+
+The acceptance section's bars are re-set to what each measures.
+
 ## [0.8.9] - 2026-12-03
 
 **drishti decides every coding tool by rate and distortion.** The fourth encode batch, full RDO: an inter frame's

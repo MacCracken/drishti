@@ -2005,14 +2005,21 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >
 > **NEXT: 0.8.10, "rate control: a target bitrate is HIT"** (roadmap table): rate control (CQ, VBR, CBR), GOP
 > structure and keyframe placement, the frame-level qindex ladder, lookahead if rate control needs it, and the
-> encoder's memory bound (open since 0.8.8: the encoder grows with every frame it codes). 0.8.9's encoder is the base:
-> every decision is a `decide` bit, the inter block's RD trials (`av1_enc_inter_decide`, one trial per candidate
-> through the decoder's own prediction and residual), and the frame-level searches (`av1_enc_lf_pick`,
-> `av1_enc_cdef_pick`, `av1_enc_lr_pick`) run on the decoder's own filters. Found at 0.8.9's acceptance, not yet
-> roadmapped: the encoder codes no palette or intra block copy (most of the synthetic clips' gap to
-> `aomenc --cpu-used=8`), and its inter frames of natural motion trail libaom's by an unmeasured cause; aomenc in
-> drishti's frame structure keeps much the same lead, so rate control alone will not close it. Also open:
-> drishti's comments cite `inter_frame_mode_info` as 5.11.15 (it is 5.11.18).
+> encoder's memory bound (open since 0.8.8: the encoder grows with every frame it codes). Added after 0.8.9's
+> acceptance found them: **the encoder's screen-content tools** — palette and intra block copy decided by RD (drishti
+> decodes both but codes neither; most of the synthetic clips' gap to `aomenc --cpu-used=8`; `allow_intrabc` turns
+> the frame's in-loop filters off, so it is a per-frame choice too) — and **the inter gap on natural motion** (+5% to
+> +18% against `aomenc --cpu-used=8`, key frames at parity, the frame structure ruled out, so rate control alone will
+> not close it): measured first, one departure from libaom at a time, then closed where the measurement points.
+> 0.8.9's encoder is the base: every decision is a `decide` bit, the inter block's RD trials (`av1_enc_inter_decide`,
+> one trial per candidate through the decoder's own prediction and residual), and the frame-level searches
+> (`av1_enc_lf_pick`, `av1_enc_cdef_pick`, `av1_enc_lr_pick`) run on the decoder's own filters. Also open: drishti's
+> comments cite `inter_frame_mode_info` as 5.11.15 (it is 5.11.18).
+> **CI** was red from 0.8.9 bite 3 to the cut, unnoticed: `av1_enc_inter`'s OOM sweeps held 40 GB and GitHub's runner
+> was shut down mid-suite. Fixed after the cut (CHANGELOG [Unreleased]): the encoder suites' sweeps run each encode in
+> a forked child. `av1_enc_inter` now takes about 230 s of the 300 s per-suite limit `cyrius test` applies in CI;
+> if 0.8.10's tests push it near, run its seven sweeps in parallel children, or wait on the memory bound. Check CI
+> after every push (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`).
 >
 > **0.8.9 (cut 2026-12-03), bite by bite:** bite 1 = **intra blocks in inter frames** (128). Bite 2 = **the inter
 > partition search** (256). Bite 3 = **compound prediction** (512). Bite 4 = **the interpolation filter** (1024).

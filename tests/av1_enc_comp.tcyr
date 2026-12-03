@@ -545,13 +545,51 @@ fn ct_oom_op(q): i64 {
     if (ivf == 0) { return e; }
     return DR_OK;
 }
+# EACH SWEEP RUN IN A CHILD PROCESS, as tests/av1_enc_inter.tcyr's (ie_forked) and for the same reason: the encoder
+# keeps all it allocates, so the sweep's runs held this process at 23 GB resident (measured 2026-12-03). Each run is
+# made in a forked child, whose memory goes back when it exits; the op's result, Dr_Alloc_Calls and Dr_Alloc_Fail_Left
+# come back through a shared page, a child that does not exit normally reports CT_FORK_DIED (no op returns it), and
+# the lazily-built state is built by a fault-free run here first, so the sweep fails the same allocations as before.
+enum CtFork { CT_FORK_DIED = 9999; }   # not a DrErrCode (those end at 99)
+var Ct_Fork_Op = 0;     # the op a child runs
+var Ct_Fork_Page = 0;   # one shared page: [ 0 ] the op's result, [ 8 ] Dr_Alloc_Calls, [ 16 ] Dr_Alloc_Fail_Left
+fn ct_forked(arg): i64 {
+    store64(Ct_Fork_Page, CT_FORK_DIED);
+    var pid = sys_fork();
+    if (pid < 0) { return CT_FORK_DIED; }
+    if (pid == 0) {
+        var rc = callptr(Ct_Fork_Op, arg);
+        store64(Ct_Fork_Page + 8, Dr_Alloc_Calls);
+        store64(Ct_Fork_Page + 16, Dr_Alloc_Fail_Left);
+        store64(Ct_Fork_Page, rc);
+        syscall(60, 0);
+    }
+    var st = 0;
+    if (sys_waitpid(pid, &st, 0) != pid) { return CT_FORK_DIED; }
+    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0)) { return CT_FORK_DIED; }
+    Dr_Alloc_Calls = load64(Ct_Fork_Page + 8);
+    Dr_Alloc_Fail_Left = load64(Ct_Fork_Page + 16);
+    return load64(Ct_Fork_Page);
+}
+# dr_alloc_sweep over op(q), each run in a child, after one fault-free run here builds the lazily-built state
+fn ct_oom_sweep(op, q, out_n): i64 {
+    if (Ct_Fork_Page == 0) {
+        var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
+        if (pg <= 0) { return 0 - 2; }
+        Ct_Fork_Page = pg;
+    }
+    dr_alloc_fail_at(0);
+    if (callptr(op, q) != DR_OK) { return 0 - 1; }
+    Ct_Fork_Op = op;
+    return dr_alloc_sweep(&ct_forked, q, out_n);
+}
 # the sweep re-runs the whole encode once per allocation, so its input is the smallest that reaches the compound types:
 # three 16 x 16 pictures (the third the first with two references), no motion search
 fn test_ct_oom() {
     if (ct_seq(16, 16, 3, 1, 1, 8, 3) != 0) { assert(0, "pictures"); return 0; }
     Ct_Oom_D = AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_COMPOUND_TYPE | AV1ENC_DECIDE_INTERINTRA;
     var n = 0 - 1;
-    assert_eq(dr_alloc_sweep(&ct_oom_op, 120, &n), 0, "OOM sweep: three pictures, compound types and inter-intra");
+    assert_eq(ct_oom_sweep(&ct_oom_op, 120, &n), 0, "OOM sweep: three pictures, compound types and inter-intra");
     assert(n > 40, "the sweep failed more than forty allocations");
 }
 
