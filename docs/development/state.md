@@ -6,9 +6,9 @@
 
 ## Version
 
-**0.8.9 in progress** (bites 1–7 landed 2026-12-01, bites 8–11 2026-12-02; bites 1–11 committed; no version
-bump; every item the roadmap lists for 0.8.9 now done, and its acceptance measured and gated, uncommitted until
-the user commits). **An inter frame's block may be intra, inter-intra (smooth or wedge),
+**0.8.9** — cut 2026-12-03, not yet tagged (user's git; bites 1–11 and the acceptance committed, the cut not yet).
+The fourth encode batch, full RDO: eleven bites and the acceptance, listed in the CHANGELOG newest first.
+**An inter frame's block may be intra, inter-intra (smooth or wedge),
 compound — averaged, distance-weighted, wedge- or difference-masked — or single-reference in the OBMC or local warp
 motion mode, and chooses its interpolation filter, its partition tree is searched, and every frame is deblocked,
 CDEF-filtered and restored at searched strengths, each restoration unit with the Wiener or the self-guided filter.**
@@ -106,10 +106,18 @@ Gates after bite 11: 53 suites, 36,973 assertions; fuzz 7,429; everything else g
 7645 matched / 0 known-gap / 0 regressed / 0 skipped (92 minutes). 50 modules: bite 7 added `src/av1_enc_lr.cyr`;
 bites 8 to 11 none (bite 8 one reference port, `scripts/refs/wiener_ref.py`; bite 9 one suite,
 `tests/av1_enc_comp.tcyr`, which bite 10's inter-intra tests joined; bite 11 one suite, `tests/av1_enc_mm.tcyr`).
-After the acceptance (no source change): its four `make conformance` cases pass run alone, at the measured values;
-the whole gate with them in it not yet run (they add ten full-decision encodes, about an hour).
+After the acceptance (no source change): its four `make conformance` cases pass run alone, at the measured values.
 
-**0.8.8** — cut 2026-12-01, not yet tagged (user's git; bites 1–3 committed, bite 4 and the cut not yet). **drishti
+`drishti_version()` = 8009.
+
+**ALL gates green at the cut:** @@SUITES@@ suites with **@@TESTS@@** suite + **@@FUZZ@@** fuzz assertions (4 fuzz
+harnesses), bench, vet, lint, fmt-check, version-check, `distlib --check`, all five programs build, and
+`make conformance` at **@@CONF@@ matched / 0 known-gap / 0 regressed / 0 skipped** (was 5109 at 0.8.8; @@CONFMIN@@
+minutes), including 158 clips drishti encodes with inter frames, the BD-rate cases on its decisions and the four
+acceptance cases against aomenc. One new module (50): `av1_enc_lr`; three new suites, `av1_enc_lr`, `av1_enc_comp`
+and `av1_enc_mm`. NEXT: 0.8.10 (roadmap).
+
+**0.8.8** — cut 2026-12-01, tagged 0.8.8 (user's git). **drishti
 encodes video: a key frame, then inter frames with their motion searched and each block's mode and reference chosen
 by rate and distortion**, every frame decoding in `aomdec` and dav1d to drishti's reconstruction. The third encode
 batch. Four bites, listed in the CHANGELOG newest first:
@@ -136,7 +144,7 @@ fmt-check, version-check, `distlib --check`, all five programs build, and `make 
 known-gap / 0 regressed / 0 skipped** (was 4664), including 34 clips drishti encodes with inter frames and four inter
 BD-rate cases. No new module (49); one new suite, `av1_enc_inter`. NEXT: 0.8.9 (roadmap).
 
-**0.8.7** — cut 2026-11-19, not yet tagged (user's git). **drishti decides: the keyframe encoder chooses its
+**0.8.7** — cut 2026-11-19, tagged 0.8.7 (user's git). **drishti decides: the keyframe encoder chooses its
 partition tree, each block's intra modes and its luma transform by rate and distortion**, for 14.9–56.9% fewer bytes
 than 0.8.6's fixed DC_PRED at the same PSNR, every decided stream decoding in `aomdec` and dav1d to drishti's
 reconstruction. The second encode batch. Four bites, listed newest first in the CHANGELOG:
@@ -161,7 +169,7 @@ lint, fmt-check, version-check, `distlib --check`, all five programs build, and 
 matched / 0 known-gap / 0 regressed / 0 skipped** (was 4486), including six BD-rate checks of the decisions. One new
 module (49): `av1_rd`. NEXT: 0.8.8 (roadmap).
 
-**0.8.6** — cut 2026-11-18, not yet tagged (user's git). **drishti encodes: a picture in, a standalone `.ivf` that
+**0.8.6** — cut 2026-11-18, tagged 0.8.6 (user's git). **drishti encodes: a picture in, a standalone `.ivf` that
 `aomdec` and dav1d decode to exactly drishti's reconstruction, at both superblock sizes.** The first encode batch.
 Six bites, listed newest first in the CHANGELOG:
 - the encode lane at 128x128 superblocks (the plan-driven tile writer's sbSize branch ran for the first time);
@@ -184,7 +192,7 @@ matched / 0 known-gap / 0 regressed / 0 skipped** (was 3971). Four new modules (
 1 (libaom and dav1d do), the `AV1TILE_EKEY` encoder hook, and `av1_frame_tile_setup` split out of
 `av1_frame_dec_tile`. NEXT: 0.8.7 (roadmap).
 
-**0.8.5** — cut 2026-11-16, not yet tagged (user's git). **Decode is conformance-clean, and hardened: all 242
+**0.8.5** — cut 2026-11-16, tagged 0.8.5 (user's git). **Decode is conformance-clean, and hardened: all 242
 published libaom vectors decode bit-exact on every frame, and the decode path is fuzzed and fault-injected.** The
 last decode batch. Twelve bites, listed newest first in the CHANGELOG:
 - the MV and superres reference ports restored (five unwitnessed MV-scan lines found and pinned);
@@ -206,7 +214,7 @@ matched / 0 known-gap / 0 regressed / 0 skipped** (was 3314). No new module (44)
 stream libaom and dav1d refuse that drishti decodes (libaom `--aq-mode=2 --cq-level=0`; SVT-AV1 with chroma qindex
 offsets).
 
-**0.8.4** — cut 2026-11-15, not yet tagged (user's git). **Every AV1 coding tool decodes; the rejects left are
+**0.8.4** — cut 2026-11-15, tagged 0.8.4 (user's git). **Every AV1 coding tool decodes; the rejects left are
 deliberate.** Five bites, listed newest first in the CHANGELOG:
 - scalability: operating point selection and 5.3.1's `drop_obu` in both OBU walks (it never rejected: every layer
   was decoded whatever the point);
@@ -224,7 +232,7 @@ known-gap / 0 regressed / 0 skipped** (was 1950 / 4). New modules `src/av1_qm.cy
 missing saved CDF context, references in another format, unreachable mode combinations), a tile list outside
 large-scale tile mode, and encode-lane plans the writer cannot code.
 
-**0.8.3** — cut 2026-11-15, not yet tagged (user's git). **Real streams in every shape: long GOPs and the full
+**0.8.3** — cut 2026-11-15, tagged 0.8.3 (user's git). **Real streams in every shape: long GOPs and the full
 geometry/format matrix decode bit-exact vs `aomdec`, as a standing matrix in `make conformance`.** Seven bites,
 listed newest first in the CHANGELOG:
 - 10/12-bit across every chroma format, gated (no decoder change), plus SVT-AV1 open-GOP intra-only frames;
@@ -242,7 +250,7 @@ version-check, `distlib --check`, all three programs build, and `make conformanc
 known-gap / 0 regressed / 0 skipped** (was 214). The 4 known gaps are still the `--enable-qm=1` frames, held as
 clean rejects until 0.8.4. No new module (41).
 
-**0.8.2** — cut 2026-11-13, not yet tagged (user's git). **The first AV1 batch release: no `DR_ERR_UNSUPPORTED`
+**0.8.2** — cut 2026-11-13, tagged 0.8.2 (user's git). **The first AV1 batch release: no `DR_ERR_UNSUPPORTED`
 on a stock `aomenc` stream at any preset, on a gate that cannot score a non-run as a pass.** Ten bites, listed
 newest first in the CHANGELOG:
 - the gate hardening;
@@ -262,7 +270,7 @@ version-check, `distlib --check`, and `make conformance` at **214 matched / 4 kn
 skipped** (was 33). The 4 known gaps are `--enable-qm=1` frames, held as clean rejects. The new module
 `src/av1_palette.cyr` makes 41 modules.
 
-**0.8.1** — cut 2026-11-13, not yet tagged (user's git). **Toolchain patch: cyrius 6.7.9 -> 6.7.18, and
+**0.8.1** — cut 2026-11-13, tagged 0.8.1 (user's git). **Toolchain patch: cyrius 6.7.9 -> 6.7.18, and
 `lib/` re-synced to the 6.7.18 bundled snapshot** (plain `cyrius lib sync --full`; no `--relock` this
 time, because 6.7.18 refuses the build BEFORE touching the lock when the pin moved and `lib/` is stale).
 - `lib/` is byte-identical to the snapshot: 66 files changed, 8 of the 12 undeclared bundles moved.
@@ -272,7 +280,7 @@ time, because 6.7.18 refuses the build BEFORE touching the lock when the pin mov
   fmt-check, version-check, `distlib --check`, and `make conformance` (strict: **33 / 0 / 0**).
 - The roadmap is not refreshed in this cut.
 
-**0.8.0** — cut 2026-11-13, not yet tagged (user's git). **Toolchain release: cyrius 6.6.20 -> 6.7.9 (the
+**0.8.0** — cut 2026-11-13, tagged 0.8.0 (user's git). **Toolchain release: cyrius 6.6.20 -> 6.7.9 (the
 6.7.x language minor), and `lib/` re-synced to the 6.7.9 bundled snapshot** (`cyrius lib sync --relock
 --full`). `lib/` is byte-identical to the snapshot: 67 files changed, the twelve undeclared bundles current.
 No decoder logic changed, and the toolchain needed no source change.
@@ -287,7 +295,7 @@ No decoder logic changed, and the toolchain needed no source change.
   refuses a component past 999.
 - The roadmap is not refreshed in this cut.
 
-**0.7.131** — cut 2026-11-13, not yet tagged (user's git). **Toolchain patch: cyrius 6.6.2 -> 6.6.20, and
+**0.7.131** — cut 2026-11-13, tagged 0.7.131 (user's git). **Toolchain patch: cyrius 6.6.2 -> 6.6.20, and
 `lib/` re-synced to the 6.6.20 bundled snapshot** (`cyrius lib sync --relock --full`: byte-identical to the
 snapshot, and the twelve held-back undeclared bundles are current). No decoder logic changed.
 **`make lint` and `make fmt-check` are green again.** Both had been red since 0.7.130.
@@ -303,7 +311,7 @@ references (still "6.6.2") were not refreshed in this cut.
 **0.7.130** — cut 2026-09-10. Toolchain patch, cyrius 6.4.78 -> 6.6.2 (the `Result`/`Option` value form);
 no source change was needed. `dist/` was not regenerated at this cut, and this file was not refreshed.
 
-**0.7.129** — cut 2026-07-26, not yet tagged (user's git). **AV1 DECODE IS CONFORMANCE-CLEAN ON THE GATE:
+**0.7.129** — cut 2026-07-26, tagged 0.7.129 (user's git). **AV1 DECODE IS CONFORMANCE-CLEAN ON THE GATE:
 `make conformance` = 33 matched / 0 KNOWN-GAP / 0 regressed. Every case — all eight published libaom
 vectors, the generated corpus WITH and WITHOUT loop filters, and the committed reproducers — is BIT-EXACT
 against `aomdec`, keyframes and INTER frames alike.** The release's acceptance test ("an inter frame decodes
@@ -342,7 +350,7 @@ per-frame `aomdec` MD5s, all six frames hard, running WITHOUT libaom. 38 suites,
 (roadmap G0-equivalent), `av1_read_cdef`/`av1_write_cdef` fill loops are unbounded, and conformance-harness
 hardening — plus everything in 0.7.130 onward. [[av1-decode-remaining-tracks]]
 
-**0.7.128** — cut 2026-07-26, not yet tagged (user's git). **TWO KEYFRAME DEFECTS CLOSED, BOTH MEMORY-SHAPED
+**0.7.128** — cut 2026-07-26, tagged 0.7.128 (user's git). **TWO KEYFRAME DEFECTS CLOSED, BOTH MEMORY-SHAPED
 RATHER THAN SPEC-SHAPED; ALL EIGHT PUBLISHED VECTORS BIT-EXACT. Toolchain pin 6.4.46 -> 6.4.78.**
 `make conformance` 17 matched / 6 known-gap -> **25 matched / 2 known-gap / 0 regressed** (the 2 are inter
 frames, INTER-FRAME PIXEL DRIFT/INTER-FRAME SYMBOL DESYNC). **the CDEF-grid heap overflow** — the last two published keyframe gaps and the committed 192x160 reproducer — was a
@@ -381,7 +389,7 @@ pin-drift and lib-shadow build warnings are now gone. STILL OPEN: INTER-FRAME PI
 on inter deblocking), per-superblock delta-q / delta-lf, temporal segmentation, and the encode lane has never run at 128 superblocks (roadmap encoder 128-SB coverage).
 [[av1-decode-remaining-tracks]]
 
-**0.7.127** — cut 2026-07-23, not yet tagged (user's git). **E2d DIAGNOSIS + COMMITTED REPRODUCER +
+**0.7.127** — cut 2026-07-23, tagged 0.7.127 (user's git). **E2d DIAGNOSIS + COMMITTED REPRODUCER +
 DOCUMENTATION SWEEP.** No functional decode change. E2d (the last keyframe gap) is now a 1.8 KB
 reproducible case with a long refuted-causes list: committed `tests/repro/e2d-192x160.ivf` (fails) vs
 `e2d-160x160.ivf` (passes) with their aomdec reference MD5s, wired into `make conformance` as a
@@ -400,7 +408,7 @@ av1_intermode headers and docs/sources.md. The historical per-version log below 
 38 suites, **30,246** suite + **7,410** fuzz, all six gates green; `make conformance` 17 matched /
 6 known-gap / 0 regressed. [[av1-decode-remaining-tracks]]
 
-**0.7.126** — cut 2026-07-22, not yet tagged (user's git). **PHASE E — FIRST EXTERNAL CONFORMANCE, AND
+**0.7.126** — cut 2026-07-22, tagged 0.7.126 (user's git). **PHASE E — FIRST EXTERNAL CONFORMANCE, AND
 128x128 SUPERBLOCKS DECODE. Six PUBLISHED libaom vectors decode their keyframe BIT-EXACTLY.** E1 built the
 harness (programs/conformance.cyr + vector-probe.cyr, scripts/conformance.sh, `make conformance`): libaom
 encodes and aomdec produces the reference pixels, so the reference cannot collude with drishti's own reading
@@ -421,7 +429,7 @@ max|d| 2..4, reproduces with CDEF+deblocking both off) and E2c (inter entropy de
 **30,246** suite + **7,410** fuzz, all six gates green; `make conformance` 16 matched / 5 known-gap /
 0 regressed. [[av1-decode-remaining-tracks]]
 
-**0.7.125** — cut 2026-07-21, not yet tagged (user's git). **PHASE D1 — SEGMENTATION decodes end-to-end to
+**0.7.125** — cut 2026-07-21, tagged 0.7.125 (user's git). **PHASE D1 — SEGMENTATION decodes end-to-end to
 PIXELS (intra + inter).** The full spatial-config segment-id path: `Default_Segment_Id_Cdf[3][8]` added to the
 ncc blob (1812→1839; the C1 saved-CDF bundle grows in lockstep 7181→7208, all downstream offsets +27);
 `av1_neg_deinterleave` (9.2.4) + `av1_read/write_segment_id` (5.11.11 spatial predictor — pred/ctx/clamp);
@@ -453,7 +461,7 @@ qindex==0 lossless shortcut from a hostile base_q-0-with-delta stream). WITNESSE
 DeltaQYDc reconstructs at the shifted DC quant vs a delta-0 oracle) + a plane→field selection unit test, all
 teeth-verified. 38 suites, **30,105** suite assertions, all six gates green.
 
-**0.7.124** — cut 2026-07-21, not yet tagged (user's git). **MIXED-TILE BlockDecoded FIX — closes the C2
+**0.7.124** — cut 2026-07-21, tagged 0.7.124 (user's git). **MIXED-TILE BlockDecoded FIX — closes the C2
 reconstruction follow-on.** av1_transform_block_inter never raised BlockDecoded, so a DIRECTIONAL intra
 block whose above-right/below-left neighbour was a prior INTER block in the same SB read have_ar/have_bl=0
 (fallback) instead of the decoded neighbour — a SILENT mis-prediction for mixed inter+intra tiles. Fix: new
@@ -468,7 +476,7 @@ workflow review (proportionate). 38 suites, **29,801** suite + **7,410** fuzz, a
 OPEN: segmentation/delta-q (Phase D — the next big gate for a real inter frame), a conformance harness
 (Phase E). [[av1-arc-cannot-close-yet]]
 
-**0.7.123** — cut 2026-07-21, not yet tagged (user's git). **C2 RECONSTRUCTION — an intra block inside an
+**0.7.123** — cut 2026-07-21, tagged 0.7.123 (user's git). **C2 RECONSTRUCTION — an intra block inside an
 inter frame now decodes to PIXELS.** The mode-info fork (0.7.122) read the intra Av1ModeInfo into AV1FB_MI;
 this reconstructs it. DECODE (av1_decode_block_inter is_inter=0 branch): build an Av1Block from that mode
 info (availability incl. sub-8x8 chroma avail_uc/avail_lc, the intra read_tx_size) and run the KEYFRAME
@@ -490,7 +498,7 @@ mixed inter frame earlier). 38 suites, **29,799** suite + **7,410** fuzz, all si
 the mixed-tile BlockDecoded fix, segmentation/delta-q (Phase D), conformance harness (Phase E); a real .ivf
 does not decode past its first few non-key frames. [[av1-arc-cannot-close-yet]]
 
-**0.7.122** — cut 2026-07-21, not yet tagged (user's git). **C2 — the intra-block fork inside an inter
+**0.7.122** — cut 2026-07-21, tagged 0.7.122 (user's git). **C2 — the intra-block fork inside an inter
 frame (intra_block_mode_info, 5.11.24): the MODE-INFO half.** An inter frame's block can be intra
 (is_inter=0); that fork was rejected. Now its mode-info decodes: a new neighbour-free Size-Group Y-mode CDF
 (Default_Y_Mode_Cdf[4][13], appended to the ncc blob at 1756 → blob grows 1756→1812, so the C1 saved-CDF
@@ -510,7 +518,7 @@ already-committed Default_Cfl_Sign_Cdf (libaom mirrors were unreachable — a kn
 follow-on), segmentation/delta-q (Phase D), conformance harness (Phase E); a real .ivf does not decode past
 its first few non-key frames. Next: the C2 reconstruction (intra block → pixels). [[av1-arc-cannot-close-yet]]
 
-**0.7.121** — cut 2026-07-20, not yet tagged (user's git). **CROSS-FRAME CDF INHERITANCE (C1) — the 7.20
+**0.7.121** — cut 2026-07-20, tagged 0.7.121 (user's git). **CROSS-FRAME CDF INHERITANCE (C1) — the 7.20
 save / 7.21 load, implemented + witnessed**, plus the sign-bias MV-negation witness (Phase C). CDF
 inheritance: a non-key frame whose primary_ref_frame != NONE starts its six adaptive-CDF families from the
 DPB slot ref_frame_idx[primary_ref_frame]'s saved bundle instead of the defaults; every frame saves its
@@ -535,7 +543,7 @@ assertions, all six gates green. STILL OPEN: the intra-block fork inside an inte
 segmentation / delta-q (Phase D), a conformance harness (Phase E); a real .ivf does not decode past its first
 few non-key frames; the "encoder" is a plan-driven bitstream writer. Next: C2 (intra fork). [[av1-arc-cannot-close-yet]]
 
-**0.7.120** — cut 2026-07-20, not yet tagged (user's git). **COMPOUND / BACKWARD-REF INTER FRAME DECODES
+**0.7.120** — cut 2026-07-20, tagged 0.7.120 (user's git). **COMPOUND / BACKWARD-REF INTER FRAME DECODES
 THROUGH THE STREAM** (Phase C). Rolls up three commit-stacked bites: (1) the realistic order-hint header
 (seq enable_order_hint=1, explicit primary_ref_frame f(3), order_hint, get_relative_dist non-zero on
 decoded data for the first time — test_inter_oh_header_parseback + test_inter_stream_motion_oh); (2)
@@ -560,7 +568,7 @@ assertions, all six gates green. (The 0.7.119 entry below reads "1,140 fuzz" —
 sign-bias MV-negation witness, then cross-frame CDF inheritance (Phase C), then segmentation/delta-q (Phase
 D), then a conformance harness (Phase E). See docs/development/roadmap.md "HONEST STATUS". [[av1-arc-cannot-close-yet]]
 
-**0.7.119** — cut 2026-07-20, not yet tagged (user's git). **FIRST MOTION-WITNESSING INTER FRAME DECODE
+**0.7.119** — cut 2026-07-20, tagged 0.7.119 (user's git). **FIRST MOTION-WITNESSING INTER FRAME DECODE
 FROM REAL BYTES** (Phase C part 1). Preceded by a scoping workflow that CORRECTED my own premise: a
 degenerate inter frame ALREADY decoded E2E (test_inter_stream_e2e) — but over a FLAT-128 reference (intra
 encode lane is skip-only), so MC of any MV yields 128 and the `==128` check survives skipping MC entirely.
@@ -585,7 +593,7 @@ fuzz, all six gates green. Next (Phase C part 2): the realistic order-hint-enabl
 enable_order_hint=1 + per-frame order_hint + explicit primary_ref_frame=7, exercising get_relative_dist and
 the order-hint machinery on a decoded frame for the first time. [[av1-arc-cannot-close-yet]]
 
-**0.7.118** — cut 2026-07-20, not yet tagged (user's git). **THE AV1 DECODE PATH IS NOW FUZZED**
+**0.7.118** — cut 2026-07-20, tagged 0.7.118 (user's git). **THE AV1 DECODE PATH IS NOW FUZZED**
 (roadmap item 12). The 0.7.116 audit found the only fuzz harness (tests/drishti.fcyr) contained ZERO
 codec symbols — IVF + generic bit readers only, so "fuzz from day one" was true only of the container.
 tests/av1_decode.fcyr hammers av1_decode_obus / av1_decode_stream / the OBU iterator with mutated OBU
@@ -628,7 +636,7 @@ tolerance when the oracle is only approximate. 38 suites, **29,494** suite + **1
 all six gates green. Next: decode-path fuzzing (roadmap item 12 — the cheapest confidence win, and the
 one the audit showed the "fuzz from day one" claim had overstated).
 
-**0.7.116** — cut 2026-07-20, not yet tagged (user's git). **ARC AUDIT + SILENT-MIS-DECODE REJECTS + the
+**0.7.116** — cut 2026-07-20, tagged 0.7.116 (user's git). **ARC AUDIT + SILENT-MIS-DECODE REJECTS + the
 stale-band fix. THE 0.7.x AV1 ARC DOES NOT CLOSE.** A full adversarial audit (doc claims / remaining gates /
 deferrals / test quality / charter, 21 agents, every critical+major finding independently re-verified)
 returned canClose=FALSE, and not close. **CORRECTNESS:** (a) inter prediction no longer leaves the MI-grid
@@ -664,7 +672,7 @@ fuzzing and a real encoder all remain.** roadmap.md now carries the 16 itemised 
 found MORE than any single bite's review, because it asked "is this claim true?" of prose that had been
 re-read dozens of times without being checked against code — [[av1-arc-end-audit]]'s premise, confirmed.
 
-**0.7.115** — cut 2026-07-20, not yet tagged (user's git). **INTER-INTRA BLOCKS MAY OVERHANG THE FRAME
+**0.7.115** — cut 2026-07-20, tagged 0.7.115 (user's git). **INTER-INTRA BLOCKS MAY OVERHANG THE FRAME
 EDGE — THE LAST TRACKED AV1 DECODE GAP CLOSES.** Both the decode reject and its encoder mirror are gone.
 av1_intra.cyr: av1_intra_predict keeps its EXACT signature as a wrapper (Cyrius does not hard-fail a wrong
 ARG COUNT, so changing it would have silently broken a dozen call sites) and delegates to a new
@@ -698,7 +706,7 @@ av1_mc_pred_block's bounds guard to bound against the ALLOCATED extent rather th
 likely means storing alloc_w/alloc_h on DrFrame. 38 suites, **29,462** suite + **1,140** fuzz assertions,
 all six gates green. Next: **the stale overhang band above**, then conformance vectors + the encode lane.
 
-**0.7.114** — cut 2026-07-20, not yet tagged (user's git). **SECURITY: HEAP BUFFER OVERFLOW IN THE AV1
+**0.7.114** — cut 2026-07-20, tagged 0.7.114 (user's git). **SECURITY: HEAP BUFFER OVERFLOW IN THE AV1
 INTRA DECODE PATH.** A conformant keyframe whose dimensions are not a multiple of the superblock size
 could make the decoder write PAST THE END of a plane allocation and still return DR_OK. Measured: a 64x40
 mono keyframe with one legal PARTITION_NONE/BLOCK_64X64 block wrote **2048 bytes** beyond the buffer.
@@ -735,7 +743,7 @@ overhang gate itself** — now that the allocation covers the nominal extent, li
 NOMINAL w x h (what spec/dav1d/libaom all do) rather than the clamped extent; note the plain-inter clamp
 at av1_intertile.cyr leaves the same band stale for every edge-cut inter block and is part of that bite.
 
-**0.7.113** — cut 2026-07-20, not yet tagged (user's git). **SUB-8x8 CHROMA SIBLING-MV PREDICTION (spec
+**0.7.113** — cut 2026-07-20, tagged 0.7.113 (user's git). **SUB-8x8 CHROMA SIBLING-MV PREDICTION (spec
 5.11.5 compute_prediction) — the sibling-span gate is LIFTED on both lanes.** At 4:2:0 four BLOCK_4X4 luma
 blocks share ONE 4x4 chroma unit, and the spec does NOT predict it with a single MV: it emits FOUR 2x2
 quadrants, each borrowing the MV of the sibling whose luma quarter it covers, read from the MI grid at
@@ -771,7 +779,7 @@ I invented it while paraphrasing a verifier's file:line reference. Now names com
 overhang** (av1_intra_predict writes the NOMINAL extent unclamped) — the last tracked AV1 decode gap; then
 conformance vectors + the encode lane.
 
-**0.7.112** — cut 2026-07-19, not yet tagged (user's git). **compute_prediction GROUNDWORK — OUTPUT-NEUTRAL.**
+**0.7.112** — cut 2026-07-19, tagged 0.7.112 (user's git). **compute_prediction GROUNDWORK — OUTPUT-NEUTRAL.**
 Two prerequisites for the sub-8x8 chroma sibling-MV bite, landed together because NEITHER is independently
 verifiable. Preceded by a multi-source understand workflow (spec 5.11.33 compute_prediction + 5.11.38
 get_plane_residual_size, dav1d recon_tmpl.c, libaom reconinter_template.inc) with three adversarial lenses;
@@ -810,7 +818,7 @@ already proven constructible (four BLOCK_4X4 at MI (6..7,6..7) with four distinc
 luma quadrant is bit-exact vs its own-MV oracle); note that a GREEN LUMA witness is NOT evidence for the
 hoist — luma reads the block's own ib and never touches the grid, so only a CHROMA comparison can redden it.
 
-**0.7.111** — cut 2026-07-19, not yet tagged (user's git). **WITNESSES FOR THE is_scaled GATES THAT 0.7.110
+**0.7.111** — cut 2026-07-19, tagged 0.7.111 (user's git). **WITNESSES FOR THE is_scaled GATES THAT 0.7.110
 MADE LOAD-BEARING.** Tests only, no shipped-code change. Until scaled references decoded these gates were
 OUTCOME-NEUTRAL (a scaled ref was rejected by the MC layer whatever the warp gate decided), and **all three
 were confirmed to SURVIVE mutation before these tests were written** — the honest way to find out what B5
@@ -841,7 +849,7 @@ passing". 38 suites, **29,400** suite + **1,140** fuzz assertions, all six gates
 remaining decode gaps are the sub-8x8 chroma sibling-span and the inter-intra edge overhang (both cleanly
 rejected, both tracked in roadmap.md), then conformance vectors + the encode lane.
 
-**0.7.110** — cut 2026-07-19, not yet tagged (user's git). **SCALED-REFERENCE MC IS WIRED — the last
+**0.7.110** — cut 2026-07-19, tagged 0.7.110 (user's git). **SCALED-REFERENCE MC IS WIRED — the last
 MC-GEOMETRY track closes.** A block whose reference differs in size from the current frame now decodes to
 correctly scaled pixels instead of DR_ERR_UNSUPPORTED. Every motion mode (SIMPLE/OBMC/LOCALWARP/GLOBALWARP),
 every compound and masked form, the full temporal-MV arc, every interpolation filter, and now every reference
@@ -887,7 +895,7 @@ Next: **B5 = witness the is_scaled gates that just became load-bearing** (the GL
 LOCALWARP symbol-not-consumed witness are DIFFERENT mechanisms and need separate fixtures; plus the
 metadata-vs-pixel-dims disagreement case — Av1RefState governs gating, the DrFrame governs MC geometry).
 
-**0.7.109** — cut 2026-07-19, not yet tagged (user's git). **THE SCALED CONVOLVE KERNEL (spec 7.11.3.4 with a
+**0.7.109** — cut 2026-07-19, tagged 0.7.109 (user's git). **THE SCALED CONVOLVE KERNEL (spec 7.11.3.4 with a
 non-unit step) — OUTPUT-NEUTRAL, not yet wired.** The largest and riskiest bite of the track; only the wiring
 (B4) and the is_scaled gate witnesses (B5) remain before inter frames decode end-to-end. av1_mc.cyr:
 av1_mc_put_8tap_scaled — a SEPARATE kernel, not a put_8tap flag, because a non-unit step changes the sub-pel
@@ -922,7 +930,7 @@ dims become the unscaled fast-path selector, any dim difference runs av1_mc_scal
 warp KEEPS rejecting a scaled ref) — the OUTPUT-CHANGING bite that closes the inter arc; then B5 the gate
 witnesses.**
 
-**0.7.108** — cut 2026-07-19, not yet tagged (user's git). **BILINEAR MC (output-CHANGING, lifts an explicit
+**0.7.108** — cut 2026-07-19, tagged 0.7.108 (user's git). **BILINEAR MC (output-CHANGING, lifts an explicit
 reject) + the 7.11.3.3 SCALING GEOMETRY (output-neutral leaves).** Two halves of the last inter track; only
 scaled-reference MC now remains. **BILINEAR:** av1_mc_filter_set gained `f == 3 -> set 5` and
 av1_mc_pred_core's reject is gone (filter guard widened 0..2 -> 0..3). NO table work — drishti set 5 already
@@ -962,7 +970,7 @@ test witnesses WIRING, not MATHS — recorded in the e2e test itself, mutation-d
 (unwired; carries the memory-safety lens's mandatory w/h/step guards — (h-1)*stepY WRAPS i64 so an
 intermediateHeight-only reject is insufficient), then B4 the wiring, B5 the is_scaled gate witnesses.**
 
-**0.7.107** — cut 2026-07-19, not yet tagged (user's git). **FILTER-SET + REFERENCE-GEOMETRY LEAVES — an
+**0.7.107** — cut 2026-07-19, tagged 0.7.107 (user's git). **FILTER-SET + REFERENCE-GEOMETRY LEAVES — an
 OUTPUT-NEUTRAL refactor opening the LAST inter track (scaled-reference / BILINEAR MC).** Preceded by a
 multi-source understand workflow (spec 7.11.3.3/7.11.3.4 + Subpel set map re-fetched from AOMediaCodec/av1-spec,
 dav1d mc_tmpl.c/tables.c, libaom convolve.c/scale.c/decodeframe.c — all md5-pinned in scratchpad/srcs/) whose
@@ -1007,7 +1015,7 @@ first time in the arc. Next: **B1 = BILINEAR (un-gate filt==3; the table already
 selection + reject-lift only), then B2 scaling-geometry leaves, B3 the scaled convolve kernel, B4 the wiring,
 B5 the is_scaled gate witnesses.**
 
-**0.7.106** — cut 2026-07-18, not yet tagged (user's git). **COMPOUND GLOBAL_GLOBALMV WARP — a latent-mis-
+**0.7.106** — cut 2026-07-18, tagged 0.7.106 (user's git). **COMPOUND GLOBAL_GLOBALMV WARP — a latent-mis-
 decode FIX.** A compound (2-ref) GLOBAL_GLOBALMV block whose refs carry >TRANSLATION global models was
 previously translation-MC'd SILENTLY (warp_valid gated on is_comp==0); now each ref WARPS at INTERMEDIATE
 precision + the existing combine runs unchanged. 3-source confirmed (spec 7.11.3.5 + dav1d warp_affine_8x8t_c
@@ -1040,7 +1048,7 @@ a compound-warp witness needs DISTINCT per-ref models (identical GMs make the re
 and the AVERAGE-of-self==single-ref anchor pins the intermediate precision without a fresh ref port. Next:
 scaled-reference / BILINEAR MC (the last inter-prediction track before inter frames decode end-to-end).
 
-**0.7.105** — cut 2026-07-18, not yet tagged (user's git). **INTER-INTRA WARP-BLEND.** Un-defers the
+**0.7.105** — cut 2026-07-18, tagged 0.7.105 (user's git). **INTER-INTRA WARP-BLEND.** Un-defers the
 `is_ii && warp_valid` reject (installed by 0.7.100's review): a GLOBALMV inter-intra block whose ref carries a
 >TRANSLATION global model (useWarp==2 / GLOBALWARP) now WARPS the inter part per plane + blends the intra
 instead of returning DR_ERR_UNSUPPORTED. 3-source confirmed (spec 7.11.3.1 + dav1d recon_tmpl.c + libaom
@@ -1070,7 +1078,7 @@ zero call-site churn; the complementary-oracle pattern (warp inter via the verif
 recompute the blend) validates the new path without a fresh ref port. Next: compound GLOBAL_GLOBALMV warp,
 then scaled-reference/BILINEAR MC.
 
-**0.7.104** — cut 2026-07-18, not yet tagged (user's git). **THE TEMPORAL SCAN (temporal-MV Bite 3) — the
+**0.7.104** — cut 2026-07-18, tagged 0.7.104 (user's git). **THE TEMPORAL SCAN (temporal-MV Bite 3) — the
 first OUTPUT-CHANGING temporal-MV bite.** The last find_mv_stack deferral: when use_ref_frame_mvs is set,
 find_mv_stack now reads the current frame's MotionFieldMvs (built by motion_field_estimation, 0.7.103), folds
 projected temporal MVs into the candidate stack, and derives ZeroMvContext — closing the temporal-MV arc
@@ -1097,7 +1105,7 @@ existing entry — the sentinel/dedup analogue of the earlier "projected off-gri
 (a sub-tile isolates is_inside from check_sb_border and vice versa). Next: **inter-intra + GLOBALWARP
 warp-blend, compound GLOBAL_GLOBALMV warp, then scaled-reference/BILINEAR MC.**
 
-**0.7.103** — cut 2026-07-18, not yet tagged (user's git). **motion_field_estimation (temporal-MV Bite 2).**
+**0.7.103** — cut 2026-07-18, tagged 0.7.103 (user's git). **motion_field_estimation (temporal-MV Bite 2).**
 The full projection process (spec 7.9) that builds MotionFieldMvs — the per-8×8 pre-scaled temporal-MV field
 the scan (7.10.2.5/6, Bite 3) will read — landed OUTPUT-NEUTRAL in two de-risked steps. **2a (leaves):** the
 pure arithmetic as un-wired KAT'd leaves (the warp_estimation/setup_shear pattern). av1_mv.cyr: Div_Mult[32]
@@ -1132,7 +1140,7 @@ refStamp/posValid gate (three mutations first SURVIVED for exactly this reason).
 temporal scan (7.10.2.5/6) — read MotionFieldMvs in find_mv_stack, add temporal candidates + ZeroMvContext;
 the output-CHANGING bite (needs a 2-frame fixture with a non-degenerate MotionFieldMvs).**
 
-**0.7.102** — cut 2026-07-18, not yet tagged (user's git). **Temporal-MV PRODUCER (Bite 1 of 3).** The
+**0.7.102** — cut 2026-07-18, tagged 0.7.102 (user's git). **Temporal-MV PRODUCER (Bite 1 of 3).** The
 first piece of temporal motion-vector prediction (the sole remaining find_mv_stack deferral). At inter-frame
 decode end, the per-8x8 motion field is saved into the DPB slots the frame refreshes, so a FUTURE frame can
 read it as temporal candidates (spec 7.19 storage + 7.20 save). OUTPUT-NEUTRAL — nothing reads it yet (the
@@ -1153,7 +1161,7 @@ frame-level save-hook aliasing test. MUTATIONS (6): list preference, dist<0 dire
 green. Next: **Bite 2 = motion_field_estimation (7.9 — Div_Mult table + get_mv_projection + the projection
 onto the 8x8 grid, order-hint scaled), still output-neutral; then Bite 3 = the temporal scan (7.10.2.5/6).**
 
-**0.7.101** — cut 2026-07-18, not yet tagged (user's git). **OBMC — overlapped block motion compensation
+**0.7.101** — cut 2026-07-18, tagged 0.7.101 (user's git). **OBMC — overlapped block motion compensation
 (spec 7.11.3.9/10).** The SECOND inter motion mode after LOCALWARP: an OBMC block decodes to overlap-blended
 pixels (its own MC smoothed at the top/left edges with the above-row + left-col neighbours). The mode-info
 read (av1_read_use_obmc) was already wired; the inter tile decode used to REJECT AV1_MM_OBMC. av1_mc.cyr:
@@ -1187,7 +1195,7 @@ nothing; the ref-anchored checksum + DISTINCT-contribution MVs are the guard. 38
 **1,140** fuzz assertions, all green. Next: **the temporal MV scan (7.10.2.5/6, needs the DPB's saved motion
 fields), then compound GLOBAL_GLOBALMV + inter-intra warp-blend, then scaled-reference/BILINEAR MC.**
 
-**0.7.100** — cut 2026-07-18, not yet tagged (user's git). **GLOBALWARP — the global-motion warp path
+**0.7.100** — cut 2026-07-18, tagged 0.7.100 (user's git). **GLOBALWARP — the global-motion warp path
 (spec 7.11.3.1 useWarp==2).** A single-ref GLOBALMV block whose reference carries a >TRANSLATION global
 model now decodes to GLOBALLY-WARPED pixels (previously it fell through to a translation MC). Second warp
 mode after LOCALWARP (0.7.98), reusing the whole verified warp pixel path. av1_mv.cyr:
@@ -1238,7 +1246,7 @@ synthetic warp fixture needs neighbour MVs with `|Δmv| ≤ 16` (vs the block Mv
 samples; larger MVs are force-kept as a single degenerate sample (valid det≠0 but often shear-unrealizable at
 8×8). Next: **GLOBALWARP (the global-motion warp path, useWarp==2 + gm_params), then OBMC + the temporal scan**.
 
-**0.7.98** — cut 2026-07-18, not yet tagged (user's git). **LOCALWARP DECODES TO PIXELS (the warp milestone).**
+**0.7.98** — cut 2026-07-18, tagged 0.7.98 (user's git). **LOCALWARP DECODES TO PIXELS (the warp milestone).**
 A LOCALWARP inter block now decodes end-to-end to WARPED pixels: the inter tile decode builds the local warp
 model (warp_estimation 0.7.93 → setup_shear 0.7.94) and predicts each plane through av1_warp_pred_block
 (0.7.97). Wires the whole warp arc (samples→model→shear→filter→warped block). av1_intertile.cyr (spec 7.11.3.1
@@ -1976,12 +1984,14 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 
 > ### Picking this up cold — the next task, concretely
 >
-> **Where we are (0.8.8, the third encode batch, cut 2026-12-01).** Decode closed at 0.8.5; since 0.8.6 drishti encodes
-> a key frame, since 0.8.7 it decides its partitions, intra modes and luma transforms by RD, and since 0.8.8 it encodes
-> inter frames — motion searched, each block's mode and reference chosen by RD. **`make conformance` is 5109 matched / 0
-> KNOWN-GAP / 0 regressed / 0 skipped.** Every hard decode case is BIT-EXACT against libaom on EVERY frame, with dav1d
-> as a tiebreak, and every picture and clip drishti encodes decodes in `aomdec` and dav1d to drishti's reconstruction,
-> frame for frame.
+> **Where we are (0.8.9, the fourth encode batch, cut 2026-12-03).** Decode closed at 0.8.5; since 0.8.6 drishti encodes
+> a key frame, since 0.8.7 it decides its partitions, intra modes and luma transforms by RD, since 0.8.8 it encodes
+> inter frames — motion searched, each block's mode and reference chosen by RD — and since 0.8.9 it decides every
+> coding tool by RD: intra blocks in inter frames, compound and its types, inter-intra, OBMC and local warp, the
+> interpolation filter, the inter partition tree, and every frame's deblocking, CDEF and loop restoration.
+> **`make conformance` is @@CONF@@ matched / 0 KNOWN-GAP / 0 regressed / 0 skipped.** Every hard decode case is
+> BIT-EXACT against libaom on EVERY frame, with dav1d as a tiebreak, and every picture and clip drishti encodes decodes
+> in `aomdec` and dav1d to drishti's reconstruction, frame for frame.
 > The decode side covers:
 > - every profile, bit depth (8/10/12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome);
 > - GOPs to 90 frames: hidden frames, `show_existing_frame`, every refresh slot, SWITCH frames, error resilience;
@@ -1993,22 +2003,27 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >   remuxed from .mkv; the svc vectors at every operating point);
 > - streams from libaom, rav1e and SVT-AV1, and committed reproducers under `tests/repro/` that run without libaom.
 >
-> **NEXT: 0.8.9, "full RDO across intra / inter, compound and motion modes"** (roadmap table): bites 1–11 done (an
-> intra block inside an inter frame; the inter frames' partition search; compound prediction; the interpolation-filter
-> choice; the deblocking levels; CDEF; loop restoration's self-guided search, then its Wiener filter and
-> RESTORE_SWITCHABLE; the compound types; inter-intra; the OBMC / local warp motion modes) — every listed item — and
-> the batch's acceptance measured and gated: drishti's output beats `aomenc --rt --cpu-used=8` on every clip (−24%
-> to −60%) and is within −3% to +31% of `aomenc --cpu-used=8` (its good-quality usage; +5% to +18% on natural
-> pictures).
-> Left: the cut. Found, not yet roadmapped: the encoder codes no palette or intra block copy (most of the synthetic
-> clips' gap), and the inter frames of natural motion trail libaom's by an unmeasured cause. 0.8.8's
-> encoder is the base: the inter block's
-> two passes and its RD trials (`av1_enc_inter_decide`, one trial per candidate through the decoder's own prediction
-> and residual), the motion
-> search, the reference structure, and the key frame's intra decisions (`av1_enc_block`), which an intra block in an
-> inter frame can reuse through the decoder's intra fork. Open since 0.8.8: the encoder grows with every frame it codes
-> (roadmap 0.8.10, the encoder's memory bound); drishti's comments cite `inter_frame_mode_info` as 5.11.15 (it is
-> 5.11.18).
+> **NEXT: 0.8.10, "rate control: a target bitrate is HIT"** (roadmap table): rate control (CQ, VBR, CBR), GOP
+> structure and keyframe placement, the frame-level qindex ladder, lookahead if rate control needs it, and the
+> encoder's memory bound (open since 0.8.8: the encoder grows with every frame it codes). 0.8.9's encoder is the base:
+> every decision is a `decide` bit, the inter block's RD trials (`av1_enc_inter_decide`, one trial per candidate
+> through the decoder's own prediction and residual), and the frame-level searches (`av1_enc_lf_pick`,
+> `av1_enc_cdef_pick`, `av1_enc_lr_pick`) run on the decoder's own filters. Found at 0.8.9's acceptance, not yet
+> roadmapped: the encoder codes no palette or intra block copy (most of the synthetic clips' gap to
+> `aomenc --cpu-used=8`), and its inter frames of natural motion trail libaom's by an unmeasured cause; aomenc in
+> drishti's frame structure keeps much the same lead, so rate control alone will not close it. Also open:
+> drishti's comments cite `inter_frame_mode_info` as 5.11.15 (it is 5.11.18).
+>
+> **0.8.9 (cut 2026-12-03), bite by bite:** bite 1 = **intra blocks in inter frames** (128). Bite 2 = **the inter
+> partition search** (256). Bite 3 = **compound prediction** (512). Bite 4 = **the interpolation filter** (1024).
+> Bite 5 = **the deblocking levels** (2048). Bite 6 = **CDEF** (4096). Bite 7 = **loop restoration, self-guided**
+> (8192; new module `av1_enc_lr`). Bite 8 = **the Wiener filter and RESTORE_SWITCHABLE** (16384). Bite 9 = **the
+> compound types** (32768). Bite 10 = **inter-intra** (65536). Bite 11 = **the motion modes, OBMC and local warp**
+> (131072). Then **the acceptance**: against `aomenc --rt --cpu-used=8` −24% to −60% on every clip, against
+> `aomenc --cpu-used=8` (good-quality speed 6) −3% to +31%, gated. LESSONS: self-checks that recompute through the
+> same helper agree with themselves; known answers must be able to see the fault (all-skip, lossless, blurred);
+> exact speed-ups before cutting the search's decisions; check what an anchor's speed setting actually does in its
+> source.
 >
 > **0.8.8 (cut 2026-12-01), bite by bite:** bite 1 = **the inter frame header writer** (every frame type against the
 > reference state; the corpus rewritten bit-exact; a branch census gated). Bite 2 = **the inter frame encoder**

@@ -4,6 +4,68 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.9] - 2026-12-03
+
+**drishti decides every coding tool by rate and distortion.** The fourth encode batch, full RDO: an inter frame's
+block may be intra, compound (averaged, distance-weighted, wedge- or difference-masked), inter-intra, or OBMC- or
+locally warped, each chooses its interpolation filter, and the inter frame's partition tree is searched; every frame's
+deblocking levels, CDEF strengths and loop restoration (self-guided and Wiener) are searched too. Every stream still
+decodes in `aomdec` and dav1d to exactly drishti's reconstruction, frame for frame. Against libaom 3.15.3, the batch's
+acceptance (gated): with every decision on, drishti needs 24–60% fewer bytes than `aomenc --rt --cpu-used=8` for the
+same PSNR on every clip measured, and is within −3% to +31% of `aomenc --cpu-used=8` (+5% to +18% on natural
+pictures). Each tool is a `decide` bit, and without it the encoder is the earlier bite's byte for byte (gated by md5);
+`decide` 262143 decides everything. Eleven bites and the acceptance, listed below newest first; each figure is BD-rate
+over qindex 40 to 200 against the decisions without that bit:
+- **The acceptance:** drishti against `aomenc --cpu-used=8`, which is libaom's good-quality usage at speed 6, and
+  against `aomenc --rt --cpu-used=8`; a new `make conformance` section holds four of the results to a bar.
+- **The motion modes (bite 11):** `AV1ENC_DECIDE_MOTION_MODE` (131072). Every single-reference candidate retried with
+  OBMC and LOCALWARP; −8.66% on natural pictures added to motion and references.
+- **Inter-intra (bite 10):** `AV1ENC_DECIDE_INTERINTRA` (65536). Smooth and wedge inter-intra for single-reference
+  candidates from 8x8 to 32x32; −0.85% to −10.68% added to motion and references.
+- **The compound types (bite 9):** `AV1ENC_DECIDE_COMPOUND_TYPE` (32768, with 512). Every compound candidate retried
+  distance-weighted, wedge and difference-weighted; −1.30% to −3.40% against average compound.
+- **The Wiener filter and RESTORE_SWITCHABLE (bite 8):** `AV1ENC_DECIDE_WIENER` (16384). libaom's good-quality search
+  at speed 0, its statistics, solve and rounding equal to libaom's compiled `pickrst.c`; −3.22% and −3.42% alone on
+  the natural pictures and mandelbrot.
+- **Loop restoration, self-guided (bite 7):** `AV1ENC_DECIDE_LOOP_RESTORATION` (8192). Every frame's `lr_params` and
+  each unit's parameters; −8.67% to −11.81% alone, −6.31% on testsrc2 added to everything before it.
+- **CDEF (bite 6):** `AV1ENC_DECIDE_CDEF` (4096). Every frame's strengths and each 64x64's index; −9.68% to −20.41%
+  added to the inter decisions and deblocking.
+- **The deblocking levels (bite 5):** `AV1ENC_DECIDE_LOOP_FILTER` (2048). libaom's `picklpf.c` walk on the decoder's
+  own deblocker; −3.72% to −4.70%, −10.0% on 352x288 mandelbrot.
+- **The interpolation filter (bite 4):** `AV1ENC_DECIDE_FILTER` (1024). SWITCHABLE inter frames, the decided candidate
+  retried smooth and sharp; −0.08% to −1.57%.
+- **Compound prediction (bite 3):** `AV1ENC_DECIDE_COMPOUND` (512, with 64). A pair of distinct references,
+  averaged, with `reference_select` and SkipModeFrame; −0.7% to −4.9% added to motion and references.
+- **The partition search on inter frames (bite 2):** `AV1ENC_DECIDE_INTER_PARTITION` (256). −5.1% to −15.8% against
+  the best fixed block size, at six to eight times the encode time.
+- **Intra blocks in inter frames (bite 1):** `AV1ENC_DECIDE_INTRA` (128). The key frame's mode searches on an inter
+  frame's block; −1.9% to −11.9% (the most on a scene cut).
+
+**Found on the way:**
+- `aomenc --cpu-used=8` is libaom's good-quality speed 6: its good-quality speed features end at 6, so speeds 6 to 9
+  code the same stream byte for byte. Every `--cpu-used=8` stream `make conformance` generates is a speed-6 stream.
+- Where drishti still loses to the good-quality usage: not its frame structure (aomenc in drishti's structure keeps
+  much the same lead); on synthetic pictures, palette and intra block copy, which drishti's encoder never codes; and
+  inter coding of natural motion, +5% to +18%, the part not yet measured. Key frames are at parity. Neither the
+  screen-content tools nor the inter gap is on the roadmap yet.
+- `av1_write_motion_mode` silently dropped a motion mode it could not code, leaving a stream that is not the record;
+  it now refuses with DR_ERR_BOUNDS (bite 11).
+- Self-checks that agree with themselves: a wedge index left out of the rate passed a self-check that re-costed the
+  rate through the same helper (bite 10), and a partition bound made too eager passed one that compared the search
+  with itself (bite 2). Each has an independent witness now.
+- Known answers that cannot see a fault: all-skip blocks cannot witness coefficient contexts (bite 1, a desync only
+  aomdec saw); lossless ones cannot witness distortion (bite 2); blurred fields keep loop filter level 0, so no
+  "after deblocking" case had deblocked (bite 7).
+- Cutting the search's own decisions for speed gave back a third to nearly all of its gain (bite 2); and an OOM sweep
+  re-runs the whole encode once per allocation, so with intra blocks on it tried to use 56 GB (bite 1).
+
+The batch's limits, from the roadmap: a fixed qindex and no rate control (0.8.10); no extended partitions, palette,
+intra block copy or global motion decisions; a NEWMV searched once, by SAD on the SIMPLE prediction. With every
+decision on, drishti takes hundreds to thousands of times aomenc's encode time.
+
+**Gates at the cut:** GATES_PENDING
+
 ### Added — 0.8.9's acceptance: drishti deciding everything, measured against `aomenc --cpu-used=8` and gated
 
 **The batch's acceptance, "output competitive enough to compare against `aomenc --cpu-used=8`", is measured.** drishti
