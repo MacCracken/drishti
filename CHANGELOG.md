@@ -4,6 +4,102 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 3: rate control — VBR, a target bitrate hit
+
+**An encoder can be given a bitrate, and it spends it.** `AV1ENC_RC_VBR` chooses every picture's qindex so the clip
+costs the target. It is one pass with no lookahead, integers only, and deterministic: a stream's own sizes predict
+every qindex it carries. [ADR 0004](docs/adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md) has
+the design and why.
+- **The API:**
+  - `av1_encoder_set_bitrate(e, bps, fps_num, fps_den)` sets the target;
+  - `av1_encoder_set_rc(e, AV1ENC_RC_VBR)` turns the controller on, and is refused until a target is set;
+  - `av1_encoder_set_q_range(e, qmin, qmax)` bounds it, [1, 255] by default, so lossless is never chosen by accident;
+  - `av1_encoder_set_frames_left(e, n)` tells it the clip's length, which `av1_encoder_encode_ivf` fills in when the
+    caller has not;
+  - `av1_encoder_rc_trial(e, &q, &bits)` reports the trial.
+
+  Each setter refuses a bad argument with `DR_ERR_BOUNDS` and leaves the encoder as it was.
+- **The controller** (`src/av1_rc.cyr`, from libaom's one-pass controller and rav1e's `src/rate.rs`):
+  - **A model fitted to drishti's own rates.** drishti's rates are not a power of the quantizer step: the exponent runs
+    from about 0.5 at small steps to 1.3 at large ones, on every clip and both frame types. So log2 bits is quadratic
+    in log2 step. The curvature and slope come from a least-squares fit over twelve measured curves (three sources,
+    sixteen qindices, deciding nothing, motion and references, everything). Only the scale adapts to the clip.
+  - **rav1e's reservoir plan.** Each picture's qindex is the one at which the pictures still to come are predicted to
+    cost their share of the target plus whatever is unspent. That window is the clip's rest when its length is known,
+    else two seconds' worth.
+  - **rav1e's trial.** The first picture is coded once to calibrate, then again at the qindex the calibrated model
+    chooses. The trial leaves nothing behind: a FIXED encoder at that qindex codes the key frame byte for byte the same.
+  - **rav1e's Bessel follower** for the inter scale.
+  - **rav1e's 5/4 limit** on an inter frame's step change.
+  - **Integers only** throughout, logarithms in Q16.
+- **rav1e's follower is transcribed code.** That is a first for drishti, so its BSD 2-Clause notice is kept beside
+  it in `src/av1_rc.cyr`.
+- **`enc-check`** takes an optional BPS field (RC 2) and prints the trial (`RC trial_q= trial_bits=`). Its lossless
+  check now applies only where QINDEX means something.
+
+**How the design was chosen (all measured).**
+- **libaom first** (3.15.3, `--passes=1 --lag-in-frames=0`, 176x144, five targets from 50 to 800 kb/s on three
+  clips): good-quality VBR missed by −62% to +152%. Real-time CBR came within ±5% on a 156-picture clip.
+- **A first controller** (one curve, a gain of 1/4, no trial) already landed within 0.6%, but:
+  - the key frame's prior was off by up to 1.3 log2, which put the key frame at q 79 and the inter frames at 150;
+  - q tracked a four-picture complexity cycle frame by frame.
+- **What fixed it:** the trial brought the key frame to the inter frames' level, and the follower halved the jitter.
+- **The step limit** traded the last fraction of a short clip's accuracy for no end-of-clip spike.
+
+**Measured on real encodes** (176x144, 64 pictures, motion and references decided, each target in kb/s):
+
+| Clip | 100 | 200 | 400 | 800 | 1600 |
+|---|---|---|---|---|---|
+| natural | out of reach (q 255) | −0.59% | +0.08% | +0.79% | +0.89% |
+| testsrc2 pan | +0.45% | +0.40% | +0.42% | +0.39% | +0.13% |
+| mandelbrot pan | −0.03% | +0.02% | +0.08% | +0.05% | +0.07% |
+
+The key frame lands at the inter frames' qindex: at 800 kb/s on the natural clip, 145 against 146 to 166.
+
+**Where it misses: the last frame.** Nothing comes after the last frame to absorb its error. Deciding everything,
+single frames come in at 0.1 to 2.8 times their prediction. Over 12 to 32 pictures that cost up to about 5%:
++4.6% on 12 pictures at 176x144, +5.0% on 32 at 64x48, where some frames are a bare 208-bit header. The two
+everything-decided cases `make conformance` keeps, 24 pictures at 96x64, land at −1.35% (testsrc2 pan) and −3.36%
+(natural).
+
+**Held by:**
+- **`scripts/refs/rc_ref.py`** writes the controller out again from its design and agrees with the Cyrius exactly. It
+  checks the fixed point against floating point: `log2` is never above `math.log2` and short of it by under 1.001 ulp.
+  It refits the model's constants from the measured curves it embeds and asserts them. Its `--replay` reruns the
+  controller over a stream's sizes.
+- **`tests/av1_enc_rc.tcyr`** (+311 assertions, 617):
+  - the fixed point's factors, points and digests;
+  - rav1e's follower coefficients;
+  - seven scenarios, sizes from an integer formula both sides compute, every qindex and the final state: a rising
+    clip, a heavy one pinned at its range's top, a four-picture cycle over 40 pictures with the length not told, two
+    key frames, a cheap stretch where the step clamp binds both ways, 5 pictures a second (the 12-picture window), and
+    a fixed-size key frame (the first inter frame free of the clamp);
+  - an absurd measurement, the budget's floor, a tie;
+  - the constants;
+  - VBR through the encoder: every `base_q_idx` a replay's, the trial re-encode byte-identical, the range, the length,
+    the refusals, and a FIXED encoder whose controller is told nothing.
+- **`make conformance`:** twelve `_vbr` cases:
+  - every format and depth, both superblock sizes;
+  - testsrc2, mandelbrot and natural pictures (a new `_nat` token: the published `av1-1-b8-02-allintra`);
+  - deciding nothing, motion and references, and everything;
+  - 16 to 64 pictures.
+
+  Each one's trial and every frame's `base_q_idx` must be `rc_ref.py --replay`'s over its own sizes. Its rate must be
+  within `VBR_TOL_BP` (5%) of the target: measured within 1.4% except the two everything-decided cases.
+- **63 mutants** of the new code: 61 killed, with an unmutated copy passing and a known-red mutant failing. The first
+  run of 61 left 11 survivors:
+  - nine got a witness: log2 of round( 2^30.5 ), whose mantissa squares to exactly 2^31; the constants pinned; the
+    budget's floor; a tie; scenario G for the first inter frame; a frame-rate refusal no other check covered; the
+    trial of an encoder never told its length;
+  - one showed dead code, a floor of one bit on a measured size (log2 is 0 below 1 already), which was removed;
+  - one is equivalent, the binary search's `>` against `>=`: at an exact hit, the nearer-of-two step chooses the
+    same qindex.
+
+  Review then fixed `av1_encoder_rc_trial`'s missing null check and `av1_encoder_encode_ivf` telling the length in
+  every mode (only VBR counts it down); the two mutants that undo the fixes are killed.
+
+**Gates:** BITE3GATES
+
 ### Added — 0.8.10 bite 2: each picture's qindex, and libaom's AOM_Q ladder (measured not to pay)
 
 **An encoder's qindex can change between pictures, by the caller or by a ladder.** Until now an encoder coded every

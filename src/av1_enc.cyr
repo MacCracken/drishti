@@ -74,6 +74,7 @@ enum Av1EncConst {
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_RC_FIXED      = 0;    # av1_encoder_set_rc: every picture at the encoder's qindex (the default)
     AV1ENC_RC_Q          = 1;    # ...each at libaom's AOM_Q ladder around it (av1_rc_ladder_qindex; 0.8.10)
+    AV1ENC_RC_VBR        = 2;    # ...each chosen to spend av1_encoder_set_bitrate's target (av1_rc_pick; bite 3)
     AV1ENC_CAND_W        = 144;  # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
     AV1ENC_ME_RANGE      = 64;   # whole samples the motion search may move from the zero vector, each direction
@@ -3372,8 +3373,9 @@ enum Av1EncoderOff {
     AV1E_SEQBUF = 120;    # the encoder's own copy of its sequence header (AV1_SEQ_SIZE bytes, kept)
     AV1E_BARENA = 128;    # av1_enc_new's block arena (256 KiB chunks)
     AV1E_CARENA = 136;    # and its candidate arena (64 KiB chunks)
-    AV1E_RC     = 144;    # AV1ENC_RC_FIXED or AV1ENC_RC_Q (0.8.10): how each picture's base_q_idx follows AV1E_QIDX
-    AV1E_SIZE   = 152;
+    AV1E_RC     = 144;    # AV1ENC_RC_* (0.8.10): how each picture's base_q_idx is chosen
+    AV1E_RCS    = 152;    # the rate controller (src/av1_rc.cyr; AV1ENC_RC_VBR's), kept
+    AV1E_SIZE   = 160;
 }
 
 # An encoder coding at qindex base_q_idx (0..255; 0 = lossless: every picture's base_q_idx, until
@@ -3410,7 +3412,8 @@ fn av1_encoder_new_in(base_q_idx, block_size, sb128, decide): i64 {
     var seqbuf = dr_alloc(AV1_SEQ_SIZE);
     var barena = dr_arena_new(1 << 18);  # 256 KiB chunks
     var carena = dr_arena_new(1 << 16);  # 64 KiB chunks
-    if ((arena == 0) || (pool == 0) || (seqbuf == 0) || (barena == 0) || (carena == 0)) { return 0; }
+    var rcs = av1_rc_new();
+    if ((arena == 0) || (pool == 0) || (seqbuf == 0) || (barena == 0) || (carena == 0) || (rcs == 0)) { return 0; }
     store64(e + AV1E_ARENA, arena);
     store64(e + AV1E_POOL, pool);
     store64(e + AV1E_SEQBUF, seqbuf);
@@ -3427,29 +3430,74 @@ fn av1_encoder_new_in(base_q_idx, block_size, sb128, decide): i64 {
     store64(e + AV1E_ERR, DR_OK);
     dr_fill(e + AV1E_LF, 0, 32);                     # no last frame: the first search starts at level 0
     store64(e + AV1E_RC, AV1ENC_RC_FIXED);
+    store64(e + AV1E_RCS, rcs);
     return e;
 }
 # THE QINDEX OF EACH PICTURE (0.8.10). av1_encoder_set_qindex sets the encoder's qindex (0..255) for the pictures
 # encoded after it, and av1_encoder_set_rc how each one's base_q_idx follows it: with AV1ENC_RC_FIXED (the default) it
 # is every picture's; with AV1ENC_RC_Q it is the level of libaom's AOM_Q ladder (av1_rc_ladder_qindex,
 # src/av1_rc.cyr), the key frame at the qindex whose quantizer step is 1/4 of the level's and picture k after it at
-# delta_rate[ k % 8 ] of it. Measured, the ladder does not pay (CHANGELOG 0.8.10 bite 2), hence the default. Either
-# setter returns DR_OK, or DR_ERR_BOUNDS (no encoder, a qindex out of range, a mode that is neither) leaving the
-# encoder as it was. A picture whose base_q_idx is 0 is coded lossless (no delta is coded), whatever the others are.
+# delta_rate[ k % 8 ] of it. Measured, the ladder does not pay (CHANGELOG 0.8.10 bite 2), hence the default. With
+# AV1ENC_RC_VBR (bite 3) the rate controller chooses each one to spend av1_encoder_set_bitrate's target, and the
+# encoder's qindex is unused; it is refused until a target is set. Either setter returns DR_OK, or DR_ERR_BOUNDS (no
+# encoder, a qindex out of range, a mode that is none of the three, VBR without a target) leaving the encoder as it
+# was. A picture whose base_q_idx is 0 is coded lossless (no delta is coded), whatever the others are.
 fn av1_encoder_set_qindex(e, q): i64 {
     if ((e == 0) || (q < 0) || (q > 255)) { return DR_ERR_BOUNDS; }
     store64(e + AV1E_QIDX, q);
     return DR_OK;
 }
 fn av1_encoder_set_rc(e, mode): i64 {
-    if ((e == 0) || ((mode != AV1ENC_RC_FIXED) && (mode != AV1ENC_RC_Q))) { return DR_ERR_BOUNDS; }
+    if ((e == 0) || ((mode != AV1ENC_RC_FIXED) && (mode != AV1ENC_RC_Q) && (mode != AV1ENC_RC_VBR))) {
+        return DR_ERR_BOUNDS;
+    }
+    if ((mode == AV1ENC_RC_VBR) && (av1_rc_has_target(load64(e + AV1E_RCS)) == 0)) { return DR_ERR_BOUNDS; }
     store64(e + AV1E_RC, mode);
     return DR_OK;
+}
+# AV1ENC_RC_VBR's target and bounds (bite 3; src/av1_rc.cyr): bps bits a second at fps_num / fps_den pictures a second
+# (1..2^40; each 1..2^20; at least one bit a picture); the qindex range it chooses in (0 <= qmin <= qmax <= 255; [ 1,
+# 255 ] until set, so no picture is coded lossless unless asked); the pictures still to come, the next one included (0:
+# not known; av1_encoder_encode_ivf sets its count when it is 0). Each returns DR_OK, or DR_ERR_BOUNDS leaving the
+# encoder as it was.
+fn av1_encoder_set_bitrate(e, bps, fps_num, fps_den): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return av1_rc_set_target(load64(e + AV1E_RCS), bps, fps_num, fps_den);
+}
+fn av1_encoder_set_q_range(e, qmin, qmax): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return av1_rc_set_range(load64(e + AV1E_RCS), qmin, qmax);
+}
+fn av1_encoder_set_frames_left(e, n): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return av1_rc_set_left(load64(e + AV1E_RCS), n);
+}
+# AV1ENC_RC_VBR's trial (the first picture coded once to calibrate; src/av1_rc.cyr's header): its qindex at *out_q
+# and its bits at *out_bits, or -1 and 0 before it (and for no encoder, DR_ERR_BOUNDS). What a stream cannot show:
+# the trial is in no temporal unit.
+fn av1_encoder_rc_trial(e, out_q, out_bits): i64 {
+    store64(out_q, 0 - 1);
+    store64(out_bits, 0);
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    var rcs = load64(e + AV1E_RCS);
+    store64(out_q, load64(rcs + AV1RC_TQ));
+    store64(out_bits, load64(rcs + AV1RC_TBITS));
+    return DR_OK;
+}
+# picture k's frame type for the controller (k 0, the first, is the key frame)
+fn av1_encoder_rc_type(k): i64 {
+    if (k == 0) { return AV1RC_KEY; }
+    return AV1RC_INTER;
 }
 # picture k's base_q_idx at the sequence's bit depth (k 0, the first, is the key frame)
 fn av1_encoder_frame_qindex(e, s, k): i64 {
     var q = load64(e + AV1E_QIDX);
-    if (load64(e + AV1E_RC) == AV1ENC_RC_Q) { return av1_rc_ladder_qindex(q, av1_seq_bitdepth(s), k == 0, k); }
+    var mode = load64(e + AV1E_RC);
+    if (mode == AV1ENC_RC_Q) { return av1_rc_ladder_qindex(q, av1_seq_bitdepth(s), k == 0, k); }
+    if (mode == AV1ENC_RC_VBR) {
+        return av1_rc_pick(load64(e + AV1E_RCS), av1_encoder_rc_type(k), av1_seq_bitdepth(s),
+          av1_seq_width(s) * av1_seq_height(s));
+    }
     return q;
 }
 fn av1_encoder_count(e): i64 { return load64(e + AV1E_COUNT); }
@@ -4207,12 +4255,36 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     }
     if (fh == 0) { store64(out_err, err); return 0; }
     var tu = av1_enc_frame(e, src, fh, out_len, out_recon, out_err);
+    if ((tu != 0) && (count == 0) && (load64(e + AV1E_RC) == AV1ENC_RC_VBR)) {
+        # THE TRIAL (bite 3; rav1e's trial encode): nothing measures a clip before its first picture, so the key frame
+        # coded at the prior's choice calibrates the controller, and is coded again at the choice it then makes. A
+        # key frame refreshes every reference slot, so the second leaves nothing of the first behind.
+        var rcs = load64(e + AV1E_RCS);
+        var bd = av1_seq_bitdepth(s);
+        var npix = av1_seq_width(s) * av1_seq_height(s);
+        av1_rc_calibrate(rcs, av1_fh_base_q_idx(fh), bd, npix, load64(out_len) * 8);
+        var q2 = av1_rc_pick(rcs, AV1RC_KEY, bd, npix);
+        if (q2 != av1_fh_base_q_idx(fh)) {
+            fh = av1_fh_init_key(s, q2, &err);
+            if (fh == 0) {
+                store64(out_err, err);
+                tu = 0;
+            } else {
+                tu = av1_enc_frame(e, src, fh, out_len, out_recon, out_err);
+            }
+        }
+    }
     if (tu == 0) {
         if (load64(out_err) == DR_OK) { store64(out_err, DR_ERR_BOUNDS); }   # every failure has a code
         store64(e + AV1E_ERR, load64(out_err));
         store64(out_len, 0);
         store64(out_recon, 0);
         return 0;
+    }
+    if (load64(e + AV1E_RC) == AV1ENC_RC_VBR) {
+        # the controller learns what the picture cost: its whole temporal unit
+        av1_rc_update(load64(e + AV1E_RCS), av1_encoder_rc_type(count), av1_fh_base_q_idx(fh), av1_seq_bitdepth(s),
+          av1_seq_width(s) * av1_seq_height(s), load64(out_len) * 8);
     }
     store64(e + AV1E_COUNT, count + 1);
     return tu;
@@ -4254,6 +4326,9 @@ fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
     if (first == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     var iw = dr_ivf_writer_init(DR_FOURCC_AV01, dr_frame_width(first), dr_frame_height(first), 30, 1);
     if (iw == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+    # a VBR controller not told the clip's length plans to its end (only VBR counts the pictures down)
+    var rcs = load64(e + AV1E_RCS);
+    if ((load64(e + AV1E_RC) == AV1ENC_RC_VBR) && (load64(rcs + AV1RC_LEFT) == 0)) { av1_rc_set_left(rcs, count); }
     var k = 0;
     while (k < count) {
         var n = 0;

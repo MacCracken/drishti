@@ -809,6 +809,19 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 # encoder's reconstruction; where the ladder puts the key frame at 0 (Q 8 at 8 bits), aomdec's first picture must be
 # the source's, byte for byte, the pictures after it lossy. An _rcq case's stream is no earlier bite's, so the md5
 # anchors do not apply to it.
+#
+# RATE CONTROL (0.8.10 bite 3): a _vbrK case codes with drishti's rate controller (enc-check's RC 2:
+# av1_encoder_set_bitrate K kb/s at 30 pictures a second, av1_encoder_set_rc AV1ENC_RC_VBR; QINDEX unused), which
+# chooses each picture's qindex. scripts/refs/rc_ref.py --replay, the controller written out again, is run over the
+# stream's own temporal unit sizes and the trial enc-check reports (the first picture coded once to calibrate, which no
+# temporal unit carries): the trial's qindex must be enc-check's, and every frame's base_q_idx as the probe reads it
+# must be the replay's (without python3 the case is skipped, never passed). Then the target must be HIT: the stream's
+# bits over the clip's length at 30 pictures a second within VBR_TOL_BP basis points of K. An _nat case codes
+# natural pictures (libaom's published av1-1-b8-02-allintra, as aomdec decodes it, scaled; skipped without the
+# corpus). Measured at bite 3: deciding motion and references, every case within 1.4% (natural pictures +139 bp the
+# most); deciding everything over 24 pictures, -135 and -336 bp — the last frames' misses, which no frame after them
+# repays (ADR 0004). The gate is 5%.
+VBR_TOL_BP=500
 PAN_VF="scroll=horizontal=0.013:vertical=0.006"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
 intmono_99x61_q100_b3_f4 int420_99x61_q30_b3_f4 int420b12_64x64_q40_b12_f3 int420_17x9_q50_b3_f5 \
@@ -875,7 +888,13 @@ int420_176x144_q60_b6_f6_cut_obmc_warp_d131168 int420_176x144_q120_b3_f3_pan_obm
 int422_200x136_q120_b6_f4_pan_s128_obmc_warp_d131168 int420_99x61_q100_b3_f5_pan_obmc_warp_d132192 \
 int420_176x144_q120_b6_f10_pan_rcq_d96 int420_64x64_q8_b6_f10_pan_rcq_d96 int422b10_72x40_q100_b3_f9_pan_rcq_d96 \
 int420b12_64x64_q60_b6_f9_pan_s128_rcq_d96 intmono_99x61_q200_b3_f9_pan_rcq_d96 int444_160x120_q255_b6_f3_pan_rcq_d96 \
-int420_176x144_q120_b3_f4_pan_rcq_d262143"
+int420_176x144_q120_b3_f4_pan_rcq_d262143 \
+int420_176x144_q120_b6_f64_pan_vbr200_d96 int420_176x144_q120_b6_f64_pan_vbr800_d96 \
+int420_177x145_q120_b6_f64_pan_vbr400_d96 int420_176x144_q120_b6_f39_nat_vbr300_d96 \
+int420_176x144_q120_b6_f39_nat_vbr1200_d96 int422b10_72x40_q100_b3_f48_pan_vbr60_d96 \
+int420b12_64x64_q60_b6_f32_pan_s128_vbr100_d96 intmono_99x61_q200_b3_f32_pan_vbr30_d96 \
+int444_160x120_q120_b6_f24_pan_vbr500_d96 int420_176x144_q120_b6_f16_vbr100_d0 \
+int420_96x64_q120_b3_f24_pan_vbr100_d262143 int420_96x64_q120_b3_f24_nat_vbr150_d262143"
 # the vector probe's output on stdin: 1 when every inter frame k (the k-th after the key frame) points LAST_FRAME at slot
 # ( k - 1 ) mod 3, LAST2 at ( k - 2 ) mod 3, LAST3 at k mod 3 and the other four at slot 3 (GOLDEN), and refreshes slot
 # k mod 3 and, when 16 divides k, slot 3 — the encoder's reference structure (0.8.8 bite 4) — else 0
@@ -890,12 +909,12 @@ ref_ring() {
         END { print ((bad == 0 && k > 1) ? 1 : 0) }'
 }
 intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwiener|_lrswitch][_ctm][_ctd][_ii][_obmc]
-    #                    [_warp][_rcq][_dD] (five tokens at most)
+    #                    [_warp][_rcq|_vbrK][_nat][_dD] (five tokens at most)
     local n="$1" kind geo qs bs fs t1 t2 t3 t4 t5
     IFS=_ read -r kind geo qs bs fs t1 t2 t3 t4 t5 <<< "$n"
     local w="${geo%x*}" h="${geo#*x}" q="${qs#q}" b="${bs#b}" fr="${fs#f}" sb=64 pf bd fmt out sbw=0 dec=0 tk
     local src=testsrc2 vf="" pan=0 flip=0 lrunits=0 lrwiener=0 lrswitch=0 ctm=0 ctd=0 iitok=0 obmctok=0 warptok=0
-    local rcq=0
+    local rcq=0 vbrk=0 rcm=0
     if [ $((w % 2)) -ne 0 ] || [ $((h % 2)) -ne 0 ]; then src=mandelbrot; fi
     for tk in "${t1:-}" "${t2:-}" "${t3:-}" "${t4:-}" "${t5:-}"; do
         case "$tk" in
@@ -913,6 +932,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             obmc) obmctok=1 ;;
             warp) warptok=1 ;;
             rcq) rcq=1 ;;
+            vbr[0-9]*) vbrk="${tk#vbr}" ;;
+            nat) src=natural ;;
             d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9][0-9])
                 dec="${tk#d}" ;;
             "") ;;
@@ -929,9 +950,22 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         intmono)         pf=gray;        bd=8;  fmt=0 ;;
         *) echo "  $n: SETUP FAILED (unknown case kind)"; fail=$((fail+1)); return ;;
     esac
+    if [ "$rcq" = "1" ]; then rcm=1; fi
+    if [ "$vbrk" != "0" ]; then
+        case "$vbrk" in *[!0-9]*) echo "  $n: SETUP FAILED (a bad _vbr token)"; fail=$((fail+1)); return ;; esac
+        rcm=2
+    fi
     rm -f "${WORK:?}/$n.ivf" "${WORK:?}/$n.src.yuv" "${WORK:?}/$n.ll.yuv" build/enc-input.yuv build/enc-input.cfg \
       build/enc-out.ivf
-    if [ "$flip" = "2" ] || [ "$flip" = "3" ]; then
+    if [ "$src" = "natural" ]; then
+        if [ ! -s "$VDIR/av1-1-b8-02-allintra.ivf" ]; then
+            skip_case "$n" "no $VDIR/av1-1-b8-02-allintra.ivf (the published corpus)"; return
+        fi
+        aomdec --rawvideo -o "$WORK/$n.nat.yuv" "$VDIR/av1-1-b8-02-allintra.ivf" >/dev/null 2>&1 \
+            && ffmpeg -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 352x288 -i "$WORK/$n.nat.yuv" \
+              -vf "scale=${w}:${h}" -frames:v "$fr" -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+            || { echo "  $n: SETUP FAILED (aomdec / ffmpeg)"; fail=$((fail+1)); return; }
+    elif [ "$flip" = "2" ] || [ "$flip" = "3" ]; then
         # a scene cut: testsrc2 for half the pictures, then mandelbrot (cut) — or one testsrc2 picture, then pictures of
         # flat grey, every sample exactly half the range (cutflat), written byte for byte
         local half=$((fr / 2))
@@ -966,7 +1000,11 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
     fi
     cp "$WORK/$n.src.yuv" build/enc-input.yuv
-    echo "$w $h $bd $fmt $q $b $sb $dec $fr $rcq" > build/enc-input.cfg
+    if [ "$rcm" = "2" ]; then
+        echo "$w $h $bd $fmt $q $b $sb $dec $fr $rcm $((vbrk * 1000))" > build/enc-input.cfg
+    else
+        echo "$w $h $bd $fmt $q $b $sb $dec $fr $rcm" > build/enc-input.cfg
+    fi
     out=$(timeout 600 ./build/drishti-enc-check 2>&1)
     if ! echo "$out" | grep -q '^SUMMARY ok'; then
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
@@ -1085,7 +1123,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
           "self-guided unit(s): it would prove nothing)"
         fail=$((fail+1)); return
     fi
-    if [ "$rcq" = "0" ] \
+    if [ "$rcm" = "0" ] \
       && [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
@@ -1143,6 +1181,31 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         wantq=$(python3 scripts/refs/qladder_ref.py --seq "$q" "$bd" "$fr") \
             || { echo "  $n: SETUP FAILED (scripts/refs/qladder_ref.py)"; fail=$((fail+1)); return; }
     fi
+    local rate=""
+    if [ "$rcm" = "2" ]; then
+        if ! command -v python3 >/dev/null 2>&1; then
+            skip_case "$n" "python3 not on PATH (the controller's port)"; return
+        fi
+        local tq tbits rep wanttq bits bp
+        tq=$(echo "$out" | sed -n 's/^RC trial_q=\([0-9]*\) .*/\1/p')
+        tbits=$(echo "$out" | sed -n 's/^RC .* trial_bits=\([0-9]*\).*/\1/p')
+        rep=$(python3 scripts/refs/rc_ref.py --replay $((vbrk * 1000)) 30 1 1 255 "$w" "$h" "$bd" "${tbits:-0}" \
+          "$WORK/$n.ivf") || { echo "  $n: SETUP FAILED (scripts/refs/rc_ref.py)"; fail=$((fail+1)); return; }
+        wanttq=$(echo "$rep" | sed -n 1p)
+        wantq=$(echo "$rep" | sed -n 2p)
+        bits=$(echo "$rep" | sed -n 3p)
+        if [ -z "$tq" ] || [ "$tq" != "$wanttq" ]; then
+            echo "  $n: REGRESSED (the trial at qindex ${tq:-none}; the controller's port chooses $wanttq)"
+            fail=$((fail+1)); return
+        fi
+        # the target HIT: the stream's rate against K, in basis points
+        bp=$(( (bits * 30 * 10000) / (fr * vbrk * 1000) - 10000 ))
+        rate="$((bits * 30 / fr / 1000)) kb/s against $vbrk ($bp bp), trial at $tq;"
+        if [ "$bp" -gt "$VBR_TOL_BP" ] || [ "$bp" -lt $((0 - VBR_TOL_BP)) ]; then
+            echo "  $n: REGRESSED (the target missed: $((bits * 30 / fr)) b/s against ${vbrk}000, $bp basis points)"
+            fail=$((fail+1)); return
+        fi
+    fi
     if [ "$gotq" != "$wantq" ]; then
         echo "  $n: REGRESSED (the probe reads base_q_idx $gotq; the case's mode gives $wantq)"
         fail=$((fail+1)); return
@@ -1162,7 +1225,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
       "(${nmask:-?} masked, ${ndist:-?} distance-weighted), ${nii:-?} inter-intra, ${nobmc:-?} OBMC, ${nwarp:-?}" \
       "local warp, ${nfilt:-?} smooth or sharp, ${nlf:-?} frame(s) deblocked, ${ncdef:-?} with CDEF, ${nlr:-?} restored (in at most" \
       "${lrmax:-0} luma units; ${nlrw:-?} Wiener / ${nlrs:-?} self-guided units, ${nlrsw:-?} switchable plane(s));" \
-      "decide $dec; base_q_idx $gotq;" \
+      "decide $dec; base_q_idx $gotq;${rate:+ $rate}" \
       "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"

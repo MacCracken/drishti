@@ -6,8 +6,17 @@
 
 ## Version
 
-**0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`; bite 2 landed 2026-12-03, uncommitted until the
-user commits; no version bump; outcome: a target bitrate is HIT, roadmap table).
+**0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`; bite 3 landed 2026-12-04,
+uncommitted until the user commits; no version bump; outcome: a target bitrate is HIT, roadmap table).
+- Bite 3, **rate control: VBR** ([ADR 0004](../adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md);
+  `src/av1_rc.cyr`'s controller, `AV1ENC_RC_VBR`): `av1_encoder_set_bitrate` / `set_q_range` / `set_frames_left`,
+  `av1_encoder_rc_trial`; one pass, no lookahead, integers only. A quadratic log-rate model fitted to drishti's own
+  curves (they are not power laws), rav1e's reservoir plan over the pictures still to come (the clip's rest when told,
+  `av1_encoder_encode_ivf` tells it), rav1e's trial encode of the key frame, Bessel follower and 5/4 step limit
+  (rav1e's follower transcribed, its BSD 2-Clause notice kept in the module). 64 pictures at 176x144: every reachable
+  target 100-1600 kb/s within 0.9% on three clips; deciding everything, short clips miss by up to about 5% (the last
+  frame). `scripts/refs/rc_ref.py` (the controller again, the constants refitted from the curves it embeds, `--replay`);
+  suite 617 assertions; `make conformance` `_vbr` cases held to the replay and to `VBR_TOL_BP`. Gates: BITE3STATE
 - Bite 2, **each picture's qindex and libaom's AOM_Q ladder** (new module `src/av1_rc.cyr`, new suite
   `tests/av1_enc_rc.tcyr`): `av1_encoder_set_qindex` sets the qindex for the pictures after it, and
   `av1_encoder_set_rc` picks `AV1ENC_RC_FIXED` (every picture at it; the default, streams unchanged) or `AV1ENC_RC_Q`
@@ -1780,7 +1789,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/av1_ftx.cyr` | `av1_` | forward transform (0.8.6) — the 7.13 inverses transposed at 12-bit, bit-exact with libaom's forward transform |
 | `src/av1_fquant.cyr` | `av1_` | quantizer (0.8.6) — libaom's dead-zone rules in exact arithmetic, at the decoder's own steps and matrix weights |
 | `src/av1_rd.cyr` | `av1_` | rate and distortion (0.8.7) — libaom's key / inter frame RD multipliers, RDCOST, the SSE in libaom's distortion units |
-| `src/av1_rc.cyr` | `av1_` (`av1_rc_*`) | rate control (0.8.10) — the qindex each frame is coded at: libaom's one-pass AOM_Q ladder in exact integers (`av1_rc_qindex_scaled`, `av1_rc_ladder_qindex`) |
+| `src/av1_rc.cyr` | `av1_` (`av1_rc_*`) | rate control (0.8.10) — the qindex each frame is coded at: libaom's one-pass AOM_Q ladder in exact integers (`av1_rc_qindex_scaled`, `av1_rc_ladder_qindex`); the VBR controller (bite 3, ADR 0004): Q16 `av1_rc_log2` / `av1_rc_exp2`, the fitted rate model, the reservoir plan `av1_rc_pick`, `av1_rc_calibrate` (the trial), `av1_rc_update` with rav1e's Bessel follower |
 | `src/av1_enc.cyr` | `av1_` (`av1_enc_*` / `av1_encoder_*`) | the encoder (0.8.6 on) — key and inter frames, every `decide` bit's search (modes, transforms, partition, motion, references, intra / compound blocks, filters, deblocking levels, CDEF) by RD, the reconstruction the decoder's own code; the symbol-log replay of the filters' tile syntax (`av1_enc_log_replay`) |
 | `src/av1_enc_lr.cyr` | `av1_` (`av1_enc_lr_*`) | the loop restoration search (0.8.9) — libaom's `av1_pick_filter_restoration`, self-guided path, through the decoder's own box filter and projection |
 | `src/h264_nal.cyr` | `h264_` | Annex-B scan, NAL hdr, EPB strip/insert, composer |
@@ -2041,8 +2050,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > ~~the encoder's memory bound~~ (done, bite 1: ADR 0003; a clip settles at a fixed footprint), ~~a qindex per frame
 > and the ladder~~ (done, bite 2: `av1_encoder_set_qindex` / `av1_encoder_set_rc`, `src/av1_rc.cyr`; libaom's AOM_Q
 > ladder measured NOT to pay in drishti or in libaom on these clips, so FIXED is the default and rate control starts
-> from a flat qindex). Next: rate control itself (CQ, VBR, CBR, driving `av1_encoder_set_qindex` from the bits each
-> frame took), then GOP structure and keyframe placement. Added after 0.8.9's
+> from a flat qindex), ~~VBR~~ (done, bite 3: ADR 0004, `AV1ENC_RC_VBR`, a reservoir plan over a model fitted to
+> drishti's own rate curves; every reachable target within 0.9% over 64 pictures). Next: CBR (a buffer model on the
+> same plan) and CQ (a quality floor), then GOP structure and keyframe placement. Added after 0.8.9's
 > acceptance found them: **the encoder's screen-content tools** — palette and intra block copy decided by RD (drishti
 > decodes both but codes neither; most of the synthetic clips' gap to `aomenc --cpu-used=8`; `allow_intrabc` turns
 > the frame's in-loop filters off, so it is a per-frame choice too) — and **the inter gap on natural motion** (+5% to

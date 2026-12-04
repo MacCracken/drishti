@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""rc_ref.py — drishti's RATE CONTROLLER (0.8.10 bite 3), transcribed from its design (src/av1_rc.cyr's header,
+docs/adr/0004): every known answer tests/av1_enc_rc.tcyr asserts for it, and the per-frame qindex `make conformance`
+holds a rate-controlled stream's headers to (--replay).
+
+The spec defines no encoder decision, and no implementation's controller is ported whole (ADR 0004 says what is
+taken from libaom's and from rav1e's). What makes this file a check and not a copy:
+  * the FIXED POINT is checked against floating point here: av1_rc_log2 never above log2 and short of it by less
+    than 1.001 units of the last place,
+    av1_rc_exp2 within its integer rounding of 2^y, its sixteen factors derived to 60 digits;
+  * the controller is the design written out again, apart from the Cyrius: it is integer-only too, so the two agree
+    exactly or not at all — and --replay reruns it over a stream's own frame sizes, so the qindex of every frame of a
+    stream drishti coded is predicted from the sizes alone.
+
+The AC tables are read from LIBAOM's source (ref/aom/av1/common/quant_common.c, as qladder_ref.py reads them);
+drishti's are the spec's, so agreement cross-checks the two.
+
+Usage:
+  python3 scripts/refs/rc_ref.py           # the fixed-point checks, then the suite's known answers
+  python3 scripts/refs/rc_ref.py --replay BPS FPSN FPSD QMIN QMAX W H BD TRIAL_BITS IVF
+                                           # the controller over a stream's sizes: the trial's qindex, each picture's,
+                                           # the stream's bits (three lines): what make conformance expects
+The source is ref/aom/av1/common/quant_common.c, relative to the repository root (--src PATH overrides it).
+"""
+import math
+import os
+import random
+import sys
+from decimal import Decimal, getcontext
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from qladder_ref import load_ac  # noqa: E402  (the same LIBAOM tables bite 2 reads)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+# ---------------------------------------------------------------- fixed point (Q16)
+def exp2_factors():
+    """round(2^30 * 2^(2^-i)) for i = 1..16, at 60 digits."""
+    getcontext().prec = 60
+    return [int((Decimal(2) ** (Decimal(1) / Decimal(2 ** i)) * Decimal(2 ** 30)).to_integral_value(
+        rounding='ROUND_HALF_EVEN')) for i in range(1, 17)]
+
+
+EXP2_K = exp2_factors()
+
+
+def log2_q16(x):
+    """av1_rc_log2: 0 for x < 1; else the top bit's index n, and sixteen fraction bits by squaring the Q30 mantissa,
+    each product truncated."""
+    if x < 1:
+        return 0
+    n = x.bit_length() - 1
+    m = (x >> (n - 30)) if n >= 30 else (x << (30 - n))
+    f = 0
+    for i in range(1, 17):
+        m = (m * m) >> 30
+        if m >= (1 << 31):
+            m >>= 1
+            f |= 1 << (16 - i)
+    return (n << 16) + f
+
+
+def exp2_q16(y):
+    """av1_rc_exp2: round(2^(y / 65536)); 0 below -1.0; y held below 61.0."""
+    if y >= (61 << 16):
+        y = (61 << 16) - 1
+    if y < -65536:
+        return 0
+    n = y >> 16                 # arithmetic (Cyrius >>>)
+    f = y & 65535
+    r = 1 << 30
+    for i in range(1, 17):
+        if f & (1 << (16 - i)):
+            r = (r * EXP2_K[i - 1]) >> 30
+    if n >= 30:
+        return r << (n - 30)
+    s = 30 - n
+    return (r + (1 << (s - 1))) >> s
+
+
+def lq(ac, q, bd):
+    """av1_rc_lq: log2 of qindex q's AC step normalized to 8 bits, Q16."""
+    return log2_q16(ac[bd][q]) - ((bd - 6) << 16)
+
+
+def check_fixed_point():
+    lo, hi = 0.0, 0.0
+    rng = random.Random(1)
+    xs = list(range(1, 5000)) + [rng.randrange(1, 1 << 62) for _ in range(50000)]
+    xs += [(1 << k) + d for k in range(1, 62) for d in (-1, 0, 1)]
+    for x in xs:
+        e = math.log2(x) * 65536 - log2_q16(x)
+        lo, hi = min(lo, e), max(hi, e)
+    # never above log2( x ), and short of it by less than 1.001 units of the last place (the squarings' truncation,
+    # and above 2^31 the mantissa's)
+    assert lo >= 0 and hi < 1.001, (lo, hi)
+    for y in range(-65536, 61 << 16, 331):
+        v = exp2_q16(y)
+        t = 2.0 ** (y / 65536)
+        # the integer rounding of 2^y, plus the factors' truncation: below 2^-27 of the value
+        assert abs(v - t) <= 0.5 + t * 2 ** -27, (y, v, t)
+    print('fixed point: log2 short of log2 by [%.4f, %.4f] ulp over %d values; exp2 within its rounding' % (
+        lo, hi, len(xs)))
+
+
+# ---------------------------------------------------------------- the controller (the design, written out again)
+KEY, INTER = 0, 1
+# the model's constants (Q16): curvature C and slope B of log2( bits / pixel ) over log2( step ) per frame type, a key
+# frame's prior scale, an inter frame's scale over a key frame's — model_fit( )'s, from CURVES (asserted in main)
+MODEL_C = (-5396, -6091)
+MODEL_B = (8181, 7519)
+MODEL_S0 = 126834
+MODEL_KI = -24352
+GAIN_KEY = 32768            # a later key frame: half way
+GAIN1 = 32768               # the first inter frame: half way from the prior
+DELAY0, DELAY_MAX = 10, 30  # the inter follower's delay, growing a frame at a time
+STEP_MAX = 21098            # log2( 5/4 ) in Q16: rav1e's per-frame clamp on its base quantizer
+WIN_MIN, WIN_MAX = 12, 1 << 20
+BITS_MAX = 1 << 40
+TAN = [0, 358, 722, 1098, 1491, 1910, 2365, 2868, 3437, 4096, 4881, 5850, 7094, 8784, 11254, 15286, 23230, 46817]
+
+
+# THE MEASURED RATE CURVES the model is fitted to (0.8.10 bite 3): enc-check at qindex Q, 176x144 4:2:0 8-bit,
+# blocks 16x16, the first picture's bits and the mean of the others', per (set, source): (Q, key bits, inter mean).
+# Sets: 'd96 17' motion and references decided, 17 pictures (another natural clip); 'd0' deciding nothing, 17;
+# 'd96 64' motion and references, 64; 'all 6' everything decided (262143), 6. Sources: natural pictures, a testsrc2
+# pan, a mandelbrot pan (ffmpeg, scroll=horizontal=0.013:vertical=0.006).
+CURVES = [
+    ('d96 17', 'nat', [
+        (16, 89328, 77360.5), (32, 69680, 55912.0), (48, 58360, 44814.0), (64, 50328, 37300.0), (80, 44248, 32134.5),
+        (96, 39352, 27950.0), (112, 32432, 22202.0), (128, 26320, 17562.0), (144, 20936, 14069.0), (160, 15968,
+        10465.5), (176, 11432, 7644.5), (192, 7944, 5501.5), (208, 5368, 3914.5), (224, 3424, 2857.5), (240, 2280,
+        1960.0), (255, 1576, 1347.0)
+    ]),
+    ('d96 17', 'pan', [
+        (16, 78560, 52953.0), (32, 63064, 41363.5), (48, 53760, 34972.5), (64, 47216, 30223.0), (80, 42352, 26680.5),
+        (96, 38288, 24066.5), (112, 32384, 19970.5), (128, 27256, 16333.0), (144, 22600, 13559.0), (160, 18288,
+        10207.5), (176, 14576, 7786.0), (192, 11056, 5479.5), (208, 7792, 3869.0), (224, 6056, 2625.0), (240, 4240,
+        1773.5), (255, 3104, 1150.5)
+    ]),
+    ('d96 17', 'mpan', [
+        (16, 74456, 49586.5), (32, 58192, 36162.5), (48, 49016, 29488.5), (64, 42472, 24856.5), (80, 37664, 21685.0),
+        (96, 33608, 18954.5), (112, 27648, 15167.5), (128, 22248, 11891.0), (144, 17600, 9423.5), (160, 13512, 6721.5),
+        (176, 9800, 4395.0), (192, 6728, 2575.5), (208, 4464, 1450.5), (224, 3112, 981.0), (240, 2248, 739.5), (255,
+        1632, 601.5)
+    ]),
+    ('d0', 'nat', [
+        (16, 177184, 184910.0), (32, 143128, 150729.0), (48, 121760, 129104.0), (64, 105840, 113120.5), (80, 94216,
+        100785.0), (96, 84352, 90416.5), (112, 70416, 75332.0), (128, 57496, 61967.5), (144, 47216, 50705.5), (160,
+        36864, 39767.0), (176, 28080, 30290.0), (192, 20936, 22445.5), (208, 15184, 16274.0), (224, 11600, 11716.5),
+        (240, 8360, 8230.0), (255, 5896, 5884.0)
+    ]),
+    ('d0', 'pan', [
+        (16, 78560, 106979.5), (32, 63064, 85298.5), (48, 53760, 72568.0), (64, 47216, 63665.5), (80, 42352, 57026.5),
+        (96, 38288, 51522.5), (112, 32384, 43456.5), (128, 27256, 36488.5), (144, 22600, 30206.5), (160, 18288,
+        23971.5), (176, 14576, 18304.5), (192, 11056, 13439.5), (208, 7792, 9498.0), (224, 6056, 6462.5), (240, 4240,
+        4332.5), (255, 3104, 2834.5)
+    ]),
+    ('d0', 'mpan', [
+        (16, 74456, 84596.0), (32, 58192, 64033.5), (48, 49016, 54155.0), (64, 42472, 47403.0), (80, 37664, 42345.0),
+        (96, 33608, 38050.5), (112, 27648, 31681.0), (128, 22248, 25952.5), (144, 17600, 20942.0), (160, 13512,
+        15836.0), (176, 9800, 10906.5), (192, 6728, 6740.0), (208, 4464, 3944.0), (224, 3112, 2350.5), (240, 2248,
+        1534.5), (255, 1632, 1039.0)
+    ]),
+    ('d96 64', 'nat', [
+        (16, 177184, 121894.9), (32, 143128, 93719.7), (48, 121760, 77785.4), (64, 105840, 66654.0), (80, 94216,
+        58628.8), (96, 84352, 52066.9), (112, 70416, 42914.8), (128, 57496, 35133.3), (144, 47216, 28855.0), (160,
+        36864, 22687.9), (176, 28080, 17296.6), (192, 20936, 13006.1), (208, 15184, 9555.2), (224, 11600, 7009.5), (240,
+        8360, 5011.3), (255, 5896, 3438.0)
+    ]),
+    ('d96 64', 'pan', [
+        (16, 78560, 50410.9), (32, 63064, 39291.4), (48, 53760, 33218.5), (64, 47216, 28689.0), (80, 42352, 25504.1),
+        (96, 38288, 22803.4), (112, 32384, 19086.6), (128, 27256, 15573.6), (144, 22600, 12862.9), (160, 18288, 9739.6),
+        (176, 14576, 7158.0), (192, 11056, 5031.9), (208, 7792, 3452.7), (224, 6056, 2316.6), (240, 4240, 1604.1), (255,
+        3104, 1092.8)
+    ]),
+    ('d96 64', 'mpan', [
+        (16, 74456, 71686.5), (32, 58192, 52787.7), (48, 49016, 43222.2), (64, 42472, 36577.4), (80, 37664, 31854.5),
+        (96, 33608, 27953.9), (112, 27648, 22347.0), (128, 22248, 17421.6), (144, 17600, 13705.7), (160, 13512, 9699.8),
+        (176, 9800, 6194.4), (192, 6728, 3400.4), (208, 4464, 1762.9), (224, 3112, 1061.8), (240, 2248, 760.4), (255,
+        1632, 595.7)
+    ]),
+    ('all 6', 'nat', [
+        (16, 148048, 133683.2), (32, 117632, 103550.4), (48, 102192, 85824.0), (64, 88816, 73305.6), (80, 81016,
+        64200.0), (96, 72384, 56793.6), (112, 60920, 46260.8), (128, 49192, 37492.8), (144, 40432, 29873.6), (160,
+        30480, 22779.2), (176, 21888, 16825.6), (192, 15576, 11760.0), (208, 10224, 7993.6), (224, 6704, 4988.8), (240,
+        4576, 3038.4), (255, 2824, 1712.0)
+    ]),
+    ('all 6', 'pan', [
+        (16, 35824, 44372.8), (32, 30280, 33804.8), (48, 26432, 28209.6), (64, 23584, 24033.6), (80, 21720, 21318.4),
+        (96, 20312, 18619.2), (112, 17488, 15105.6), (128, 15824, 12001.6), (144, 13016, 9580.8), (160, 11400, 7302.4),
+        (176, 9160, 5097.6), (192, 7408, 3536.0), (208, 6000, 2376.0), (224, 4496, 1758.4), (240, 3184, 1219.2), (255,
+        1928, 780.8)
+    ]),
+    ('all 6', 'mpan', [
+        (16, 56376, 27552.0), (32, 43528, 19656.0), (48, 36880, 15764.8), (64, 32336, 13084.8), (80, 29296, 11299.2),
+        (96, 26480, 9752.0), (112, 22392, 7676.8), (128, 19200, 5924.8), (144, 15672, 4713.6), (160, 12712, 3070.4),
+        (176, 9616, 2035.2), (192, 7112, 1052.8), (208, 4784, 718.4), (224, 2816, 414.4), (240, 1800, 328.0), (255,
+        1128, 334.4)
+    ]),
+]
+MOTION_SETS = ("d96 17", "d96 64", "all 6")   # the sets whose inter frames search motion: KI is theirs
+
+def solve(a, y):
+    """least squares: the normal equations, Gaussian elimination with partial pivoting (floats)."""
+    n = len(a[0])
+    m = [[sum(r[i] * r[j] for r in a) for j in range(n)] + [sum(r[i] * v for r, v in zip(a, y))] for i in range(n)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda i: abs(m[i][c]))
+        m[c], m[p] = m[p], m[c]
+        for i in range(n):
+            if i != c and m[i][c] != 0:
+                f = m[i][c] / m[c][c]
+                m[i] = [u - f * w for u, w in zip(m[i], m[c])]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def model_fit(ac):
+    """The model's constants from CURVES: per frame type, log2( bits / pixels ) = B L + C L^2 + one offset per (set,
+    source), least squares, L = log2( ac_q( Q ) / 4 ); then S0 the mean of the key offsets, KI the mean of (inter offset
+    - key offset) over MOTION_SETS. Each rounded to Q16."""
+    npix = 176 * 144
+    sets = [(t, c) for t, c, _ in CURVES]
+    out = {}
+    offs = {}
+    for ft, col in ((KEY, 1), (INTER, 2)):
+        a, y = [], []
+        for si, (t, c, rows) in enumerate(CURVES):
+            for row in rows:
+                L = math.log2(ac[8][row[0]] / 4)
+                a.append([L * L, L] + [1.0 if j == si else 0.0 for j in range(len(sets))])
+                y.append(math.log2(row[col] / npix))
+        x = solve(a, y)
+        out[ft] = (round(x[0] * 65536), round(x[1] * 65536))
+        offs[ft] = x[2:]
+    s0 = round(sum(offs[KEY]) / len(sets) * 65536)
+    mi = [i for i, (t, _) in enumerate(sets) if t in MOTION_SETS]
+    ki = round(sum(offs[INTER][i] - offs[KEY][i] for i in mi) / len(mi) * 65536)
+    return (out[KEY][0], out[INTER][0]), (out[KEY][1], out[INTER][1]), s0, ki
+
+
+def follower_params(delay):
+    """rav1e's iir_bessel2_get_parameters (src/rate.rs): (c0, c1, g), Q24. Transcribed from rav1e (BSD 2-Clause,
+    Copyright (c) 2017-2023, the rav1e contributors; the license's full text is in src/av1_rc.cyr above
+    av1_rc_tan)."""
+    alpha = (1 << 24) // delay
+    i = min((alpha * 36) >> 24, 16)
+    t0, t1 = TAN[i], TAN[i + 1]
+    d = alpha * 36 - (i << 24)
+    warp = max(((t0 << 32) + ((t1 - t0) << 8) * d) >> 32, 1)
+    k1 = 3 * warp
+    k2 = k1 * warp
+    dd = ((((1 << 12) + k1) << 12) + k2 + 256) >> 9
+    a = (k2 << 23) // dd
+    ik2 = (1 << 48) // k2
+    b1 = 2 * a * (ik2 - (1 << 24))
+    b2 = (1 << 56) - ((4 * a) << 24) - b1
+    return ((b1 + (1 << 31)) >> 32, (b2 + (1 << 31)) >> 32, (a + 128) >> 8)
+
+
+class Controller:
+    def __init__(self, ac, bd, w, h, bps, fps_num, fps_den, qmin=1, qmax=255, left=0):
+        self.ac, self.bd = ac, bd
+        self.npix = w * h
+        self.bpt = bps * fps_den // fps_num
+        assert self.bpt >= 1
+        self.fpsn, self.fpsd = fps_num, fps_den
+        self.qmin, self.qmax = qmin, qmax
+        self.left = left
+        self.S = [MODEL_S0, MODEL_S0 + MODEL_KI]
+        self.n = [0, 0]
+        self.off = 0
+        self.qprev = -1
+        self.delay = 0
+        self.c = (0, 0, 0)
+        self.x = [0, 0]
+        self.y = [0, 0]
+
+    def shape(self, t, L):
+        return ((MODEL_B[t] * L) >> 16) + ((MODEL_C[t] * ((L * L) >> 16)) >> 16)
+
+    def lq(self, q):
+        return lq(self.ac, q, self.bd)
+
+    def bits(self, t, q, lnpix):
+        return min(exp2_q16(self.S[t] + lnpix + self.shape(t, self.lq(q))), BITS_MAX)
+
+    def window(self):
+        w = self.left
+        if w == 0:
+            w = max(2 * self.fpsn // self.fpsd, WIN_MIN)
+        return min(w, WIN_MAX)
+
+    def pick(self, t):
+        lnpix = log2_q16(self.npix)
+        w = self.window()
+        nk = 1 if t == KEY else 0
+        ni = w - nk
+        budget = max(w * self.bpt + self.off, w * 8)
+        lo, hi = self.qmin, self.qmax
+        if t == INTER and self.n[INTER] > 0:
+            l0 = self.lq(self.qprev)
+            while lo < hi and self.lq(lo) < l0 - STEP_MAX:
+                lo += 1
+            while hi > lo and self.lq(hi) > l0 + STEP_MAX:
+                hi -= 1
+
+        def tot(q):
+            return nk * self.bits(KEY, q, lnpix) + ni * self.bits(INTER, q, lnpix)
+        a, b = lo, hi
+        while a < b:
+            m = (a + b) >> 1
+            if tot(m) > budget:
+                a = m + 1
+            else:
+                b = m
+        q = a
+        if q > lo:
+            under = budget - tot(q)
+            if under >= 0 and tot(q - 1) - budget < under:
+                q -= 1
+        return q
+
+    def measure(self, t, q, bits):
+        return log2_q16(bits) - log2_q16(self.npix) - self.shape(t, self.lq(q))
+
+    def calibrate(self, q, bits):
+        m = self.measure(KEY, q, bits)
+        self.S = [m, m + MODEL_KI]
+
+    def step(self, x):
+        c0, c1, g = self.c
+        ya = ((x + self.x[0] * 2 + self.x[1]) * g + self.y[0] * c0 + self.y[1] * c1 + (1 << 23)) >> 24
+        self.x = [x, self.x[0]]
+        self.y = [ya, self.y[0]]
+        return ya
+
+    def update(self, t, q, bits):
+        m = self.measure(t, q, bits)
+        n = self.n[t]
+        if t == KEY:
+            if n == 0:
+                self.S[KEY] = m
+                if self.n[INTER] == 0:
+                    self.S[INTER] = m + MODEL_KI
+            else:
+                self.S[KEY] += ((m - self.S[KEY]) * GAIN_KEY) >> 16
+        else:
+            s = self.S[INTER]
+            if n == 0:
+                s += ((m - s) * GAIN1) >> 16
+                self.delay = DELAY0
+                self.c = follower_params(DELAY0)
+                self.x = [s << 8, s << 8]
+                self.y = [s << 8, s << 8]
+            else:
+                if self.delay < DELAY_MAX and n >= self.delay:
+                    self.delay += 1
+                    self.c = follower_params(self.delay)
+                s = self.step(m << 8) >> 8
+            self.S[INTER] = s
+        self.n[t] = n + 1
+        self.off += self.bpt - bits
+        if self.left > 0:
+            self.left -= 1
+        self.qprev = q
+
+
+def encode_like(ctl, sizes_of, types):
+    """the encoder's loop: picture k of type types[k] at the controller's choice, its bits sizes_of(k, q); the first
+    key frame twice (the trial). Returns each picture's qindex, and the trial (q, bits)."""
+    qs = []
+    trial = None
+    for k, t in enumerate(types):
+        q = ctl.pick(t)
+        if k == 0 and t == KEY:
+            tb = sizes_of(-1, q)
+            trial = (q, tb)
+            ctl.calibrate(q, tb)
+            q = ctl.pick(t)
+        b = sizes_of(k, q)
+        ctl.update(t, q, b)
+        qs.append(q)
+    return qs, trial
+
+
+# ---------------------------------------------------------------- the suite's known answers
+
+
+def digests(ac):
+    out = []
+    out.append(('log2, x = 1..4096, position-weighted', sum((x * log2_q16(x)) for x in range(1, 4097))))
+    out.append(('log2 around 2^20, x = 2^20-2048..2^20+2047', sum(((i + 1) * log2_q16((1 << 20) - 2048 + i))
+                                                                  for i in range(4096))))
+    d = 0
+    for k in range(1, 62):
+        for dd in (-1, 0, 1):
+            d += k * log2_q16((1 << k) + dd)
+    out.append(('log2 at 2^k - 1, 2^k, 2^k + 1, k = 1..61', d))
+    # a 64-bit LCG (Knuth's MMIX constants), each value's top 62 bits
+    v = 1
+    d = 0
+    for i in range(1000):
+        v = (v * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+        d += (i + 1) * log2_q16(v >> 2)
+    out.append(('log2 of 1000 LCG values below 2^62', d))
+    out.append(('exp2, y = -1.0..30.0 step 97/65536', sum(exp2_q16(y) for y in range(-65536, 30 << 16, 97))))
+    out.append(('exp2 >> 20, y = 30.0..61.0 step 4093/65536', sum(exp2_q16(y) >> 20
+                                                                  for y in range(30 << 16, 61 << 16, 4093))))
+    for bd in (8, 10, 12):
+        out.append(('lq at %d bits, position-weighted over q = 0..255' % bd, sum((q + 1) * lq(ac, q, bd)
+                                                                                for q in range(256))))
+    return out
+
+
+def points():
+    return [('log2(1)', log2_q16(1)), ('log2(2)', log2_q16(2)), ('log2(3)', log2_q16(3)),
+            ('log2(2^62 - 1)', log2_q16((1 << 62) - 1)), ('log2(0)', log2_q16(0)),
+            ('exp2(0)', exp2_q16(0)), ('exp2(1.0)', exp2_q16(65536)), ('exp2(-0.5)', exp2_q16(-32768)),
+            ('exp2(-1.0)', exp2_q16(-65536)), ('exp2(-1.0 - 2^-16)', exp2_q16(-65537)),
+            ('exp2(0.5)', exp2_q16(32768)), ('exp2(1.5)', exp2_q16(98304)), ('exp2(40.0)', exp2_q16(40 << 16)),
+            ('exp2(61.0) (held below)', exp2_q16(61 << 16)), ('exp2(70.0) (held below)', exp2_q16(70 << 16))]
+
+
+# SCENARIOS: a controller driven by sizes from an integer formula of the picture and its qindex (both sides compute it:
+# tests/av1_enc_rc.tcyr rct_size), picture -1 the trial (picture 0's formula)
+def size_of(ac, kind, k, q):
+    kk = max(k, 0)
+    a = ac[8][q]
+    if kind == 1:      # complexity rising: a key frame, then inter frames a little dearer each
+        base = 3000000 if kk == 0 else 900000 + 25000 * kk
+        return base // (a + 16) + 37 * ((kk * 7) % 5)
+    if kind == 2:      # heavy: far above the target at any qindex
+        return 50000000 // (a + 4)
+    if kind == 3:      # a four-picture cycle
+        return (4000000 if kk == 0 else (1200000, 700000, 1500000, 900000)[kk % 4]) // (a + 10)
+    if kind == 4:      # two key frames (pictures 0 and 10)
+        return (5000000 if kk in (0, 10) else 600000 + 9000 * (kk % 10)) // (a + 8)
+    if kind == 6:      # a key frame of 8000 bits at any qindex, then dear inter frames: the first inter frame moves far
+        return 8000 if kk == 0 else 1200000 // (a + 12)
+    # kind 5: a scene that turns 8x cheaper at picture 6 and back at 11: the clamp, both ways
+    base = 2500000 if kk == 0 else (150000 if 6 <= kk < 11 else 1200000)
+    return base // (a + 12)
+
+
+SCENARIOS = [
+    # (name, bd, w, h, bps, fps_num, fps_den, qmin, qmax, left, kind, types)
+    ('A rising, 8-bit 176x144, 400 kb/s, 24 pictures told', 8, 176, 144, 400000, 30, 1, 1, 255, 24, 1,
+     [KEY] + [INTER] * 23),
+    ('B heavy, 10-bit 64x64, 20 kb/s, range 20..200', 10, 64, 64, 20000, 30, 1, 20, 200, 12, 2,
+     [KEY] + [INTER] * 11),
+    ('C a cycle, 8-bit 320x240, 1 Mb/s at 60000/1001, length not told', 8, 320, 240, 1000000, 60000, 1001, 1,
+     255, 0, 3, [KEY] + [INTER] * 39),
+    ('D two key frames, 12-bit 128x96, 300 kb/s at 25', 12, 128, 96, 300000, 25, 1, 1, 255, 20, 4,
+     [KEY] + [INTER] * 9 + [KEY] + [INTER] * 9),
+    ('E a cheap stretch, 8-bit 176x144, 300 kb/s: the step clamp both ways', 8, 176, 144, 300000, 30, 1, 1, 255, 16,
+     5,
+     [KEY] + [INTER] * 15),
+    ('F rising at 5 pictures a second, length not told: the 12-picture window', 8, 176, 144, 60000, 5, 1, 1, 255, 0, 1,
+     [KEY] + [INTER] * 19),
+    ('G a fixed-size key frame: the first inter frame free of the step clamp', 8, 176, 144, 300000, 30, 1, 1, 255, 10,
+     6, [KEY] + [INTER] * 9),
+]
+
+
+def scenario(ac, sc):
+    name, bd, w, h, bps, fn, fd, qmin, qmax, left, kind, types = sc
+    ctl = Controller(ac, bd, w, h, bps, fn, fd, qmin, qmax, left)
+    qs, trial = encode_like(ctl, lambda k, q: size_of(ac, kind, k, q), types)
+    return qs, trial, ctl
+
+
+def ivf_sizes(path):
+    import struct
+    b = open(path, 'rb').read()
+    p = struct.unpack('<H', b[6:8])[0]
+    out = []
+    while p + 12 <= len(b):
+        n = struct.unpack('<I', b[p:p + 4])[0]
+        out.append(n * 8)
+        p += 12 + n
+    return out
+
+
+def replay(ac, args):
+    """--replay BPS FPSN FPSD QMIN QMAX W H BD TRIAL_BITS IVF: the controller over a stream's own sizes (its temporal
+    units, the clip's length told as av1_encoder_encode_ivf tells it), the trial's bits from enc-check. Prints three
+    lines: the trial's qindex; each picture's, space-separated; the stream's bits (its temporal units')."""
+    bps, fn, fd, qmin, qmax, w, h, bd, tbits = (int(v) for v in args[:9])
+    sizes = ivf_sizes(args[9])
+    ctl = Controller(ac, bd, w, h, bps, fn, fd, qmin, qmax, len(sizes))
+    out = []
+    tq = None
+    for k, b in enumerate(sizes):
+        t = KEY if k == 0 else INTER
+        q = ctl.pick(t)
+        if k == 0:
+            tq = q
+            ctl.calibrate(q, tbits)
+            q = ctl.pick(t)
+        ctl.update(t, q, b)
+        out.append(q)
+    print(tq)
+    print(' '.join(str(q) for q in out))
+    print(sum(sizes))
+
+
+def main():
+    src = os.path.join(ROOT, 'ref', 'aom', 'av1', 'common', 'quant_common.c')
+    if '--src' in sys.argv:
+        i = sys.argv.index('--src')
+        src = sys.argv[i + 1]
+        del sys.argv[i:i + 2]
+    ac = load_ac(src)
+    if len(sys.argv) > 1 and sys.argv[1] == '--replay':
+        replay(ac, sys.argv[2:])
+        return
+    check_fixed_point()
+    fit = model_fit(ac)
+    assert fit == (MODEL_C, MODEL_B, MODEL_S0, MODEL_KI), fit
+    print('model: C %s B %s S0 %d KI %d — the least-squares fit of CURVES (%d curves)' % (
+        MODEL_C, MODEL_B, MODEL_S0, MODEL_KI, len(CURVES)))
+    print('exp2 factors:', ' '.join(str(k) for k in EXP2_K))
+    for name, v in points():
+        print('  %-28s %d' % (name, v))
+    for name, v in digests(ac):
+        print('  %-60s %d' % (name, v))
+    for d in (DELAY0, DELAY0 + 1, DELAY_MAX):
+        print('  follower coefficients at delay %2d: c0 c1 g = %d %d %d' % ((d,) + follower_params(d)))
+    assert STEP_MAX == round(math.log2(1.25) * 65536)
+    print('step: log2( 5/4 ) in Q16 = %d; log2( round( 2^30.5 ) ) = %d (the mantissa squares to 2^31 exactly)' % (
+        STEP_MAX, log2_q16(1518500250)))
+    # the budget's floor: a tiny model, the bits off target driven to -10^9; the window of 60 must cost 480 bits
+    ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0)
+    ctl.calibrate(255, 1)
+    ctl.off = -1000000000
+    print('floor: key scale %d, inter %d, the pick %d' % (ctl.S[0], ctl.S[1], ctl.pick(KEY)))
+    # a tie: the budget exactly half way between two qindices' window predictions keeps the higher (cheaper)
+    ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0)
+    ctl.off = 911667
+    lnp = log2_q16(176 * 144)
+    t99 = ctl.bits(KEY, 99, lnp) + 59 * ctl.bits(INTER, 99, lnp)
+    t100 = ctl.bits(KEY, 100, lnp) + 59 * ctl.bits(INTER, 100, lnp)
+    assert t99 - (60 * ctl.bpt + ctl.off) == (60 * ctl.bpt + ctl.off) - t100
+    print('tie: off 911667, window 99 -> %d, 100 -> %d, the pick %d' % (t99, t100, ctl.pick(KEY)))
+    # an absurd measurement: a key frame of 2^62 - 1 bits at qindex 255. Every prediction is held at 2^40, so the
+    # window's sum (12 pictures here) never wraps, and nothing fits the budget: the range's top
+    ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0)
+    ctl.calibrate(255, (1 << 62) - 1)
+    print('absurd: the key scale %d, the pick %d, a key frame predicted %d bits at qindex 1' % (
+        ctl.S[0], ctl.pick(KEY), ctl.bits(KEY, 1, log2_q16(176 * 144))))
+    for sc in SCENARIOS:
+        qs, trial, ctl = scenario(ac, sc)
+        print('scenario %s' % sc[0])
+        print('  trial q %d bits %d' % trial)
+        print('  q  %s' % ' '.join(str(q) for q in qs))
+        print('  after: scales %d %d, off %d, delay %d' % (ctl.S[0], ctl.S[1], ctl.off, ctl.delay))
+
+
+if __name__ == '__main__':
+    main()

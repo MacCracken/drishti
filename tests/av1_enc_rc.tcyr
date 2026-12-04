@@ -10,6 +10,15 @@
 #     av1_encoder_set_qindex and av1_encoder_set_rc between pictures, and every picture decodes to the encoder's
 #     reconstruction: a lossless picture among lossy ones too, exactly its source;
 #   * the setters' refusals (the encoder as it was), the default byte for byte, and av1_encoder_encode_ivf.
+# Bite 3: THE RATE CONTROLLER (AV1ENC_RC_VBR; docs/adr/0004), every known answer scripts/refs/rc_ref.py's:
+#   * the fixed point: av1_rc_exp2's sixteen factors, points and position-weighted digests of av1_rc_log2,
+#     av1_rc_exp2 and the step's log at every qindex and depth; the model's constants (rc_ref.py's least-squares fit);
+#   * rav1e's follower's coefficients; seven scenarios driven by sizes from an integer formula both sides compute
+#     (rct_size), each picture's qindex and the controller's state after; an absurd measurement, the budget's floor, a
+#     tie;
+#   * VBR through the encoder: every picture's base_q_idx, as a decoder reads it, a fresh controller's replay over the
+#     temporal units' sizes and the encoder's trial; the key frame coded again byte for byte a FIXED encoder's; the
+#     range; the clip's length told or kept; the setters' refusals and edges.
 # The encodes run poisoned, as every encoder suite: what an encoder returns dies at its next call (ADR 0003).
 include "src/main.cyr"
 
@@ -381,6 +390,448 @@ fn test_rc_default() {
     return 0;
 }
 
+# ---- bite 3: the fixed point (scripts/refs/rc_ref.py's known answers) ----
+fn test_rc_exp2_factors() {
+    assert_eq(av1_rc_exp2_k(1), 1518500250, "round( 2^30 * 2^( 1/2 ) )");
+    assert_eq(av1_rc_exp2_k(2), 1276901417, "2^( 1/4 )");
+    assert_eq(av1_rc_exp2_k(3), 1170923762, "2^( 1/8 )");
+    assert_eq(av1_rc_exp2_k(4), 1121280436, "2^( 1/16 )");
+    assert_eq(av1_rc_exp2_k(5), 1097253708, "2^( 1/32 )");
+    assert_eq(av1_rc_exp2_k(6), 1085434106, "2^( 1/64 )");
+    assert_eq(av1_rc_exp2_k(7), 1079572136, "2^( 1/128 )");
+    assert_eq(av1_rc_exp2_k(8), 1076653033, "2^( 1/256 )");
+    assert_eq(av1_rc_exp2_k(9), 1075196443, "2^( 1/512 )");
+    assert_eq(av1_rc_exp2_k(10), 1074468888, "2^( 1/1024 )");
+    assert_eq(av1_rc_exp2_k(11), 1074105294, "2^( 1/2048 )");
+    assert_eq(av1_rc_exp2_k(12), 1073923544, "2^( 1/4096 )");
+    assert_eq(av1_rc_exp2_k(13), 1073832680, "2^( 1/8192 )");
+    assert_eq(av1_rc_exp2_k(14), 1073787251, "2^( 1/16384 )");
+    assert_eq(av1_rc_exp2_k(15), 1073764537, "2^( 1/32768 )");
+    assert_eq(av1_rc_exp2_k(16), 1073753181, "2^( 1/65536 )");
+}
+fn test_rc_fixed_points() {
+    assert_eq(av1_rc_log2(1), 0, "log2( 1 )");
+    assert_eq(av1_rc_log2(2), 65536, "log2( 2 )");
+    assert_eq(av1_rc_log2(3), 103872, "log2( 3 ): 1.58496 in Q16, truncated");
+    assert_eq(av1_rc_log2(4611686018427387903), 4063231, "log2( 2^62 - 1 ): 61 + 65535/65536");
+    assert_eq(av1_rc_log2(0), 0, "log2 of nothing: 0");
+    assert_eq(av1_rc_exp2(0), 1, "exp2( 0 )");
+    assert_eq(av1_rc_exp2(65536), 2, "exp2( 1.0 )");
+    assert_eq(av1_rc_exp2(0 - 32768), 1, "exp2( -0.5 ) rounds to 1");
+    assert_eq(av1_rc_exp2(0 - 65536), 1, "exp2( -1.0 ): 0.5 rounds up");
+    assert_eq(av1_rc_exp2(0 - 65537), 0, "below -1.0: 0");
+    assert_eq(av1_rc_exp2(32768), 1, "exp2( 0.5 ) rounds to 1");
+    assert_eq(av1_rc_exp2(98304), 3, "exp2( 1.5 ) rounds to 3");
+    assert_eq(av1_rc_exp2(40 << 16), 1099511627776, "exp2( 40.0 ): 2^40 exactly");
+    assert_eq(av1_rc_exp2(61 << 16), 2305818612725710848, "exp2( 61.0 ): held just below");
+    assert_eq(av1_rc_exp2(70 << 16), 2305818612725710848, "exp2( 70.0 ): held just below too");
+}
+fn test_rc_fixed_digests() {
+    var d = 0;
+    var x = 1;
+    while (x <= 4096) { d = d + (x * av1_rc_log2(x)); x = x + 1; }
+    assert_eq(d, 6202111194738, "log2, x = 1..4096, position-weighted");
+    d = 0;
+    var i = 0;
+    while (i < 4096) { d = d + ((i + 1) * av1_rc_log2((1 << 20) - 2048 + i)); i = i + 1; }
+    assert_eq(d, 10998311910418, "log2 around 2^20");
+    d = 0;
+    var k = 1;
+    while (k < 62) {
+        d = d + (k * (av1_rc_log2((1 << k) - 1) + av1_rc_log2(1 << k) + av1_rc_log2((1 << k) + 1)));
+        k = k + 1;
+    }
+    assert_eq(d, 15243166947, "log2 at 2^k - 1, 2^k and 2^k + 1, k = 1..61");
+    d = 0;
+    var v = 1;
+    i = 0;
+    while (i < 1000) {
+        v = (v * 6364136223846793005) + 1442695040888963407;   # wraps mod 2^64, as the reference's mask
+        d = d + ((i + 1) * av1_rc_log2(v >> 2));
+        i = i + 1;
+    }
+    assert_eq(d, 1986534449640, "log2 of 1000 LCG values below 2^62");
+    d = 0;
+    var y = 0 - 65536;
+    while (y < (30 << 16)) { d = d + av1_rc_exp2(y); y = y + 97; }
+    assert_eq(d, 1046610004533, "exp2, y = -1.0..30.0");
+    d = 0;
+    y = 30 << 16;
+    while (y < (61 << 16)) { d = d + (av1_rc_exp2(y) >> 20); y = y + 4093; }
+    assert_eq(d, 51094484607814, "exp2 >> 20, y = 30.0..61.0");
+    var bd = 8;
+    var want = 14214525118;
+    while (bd <= 12) {
+        d = 0;
+        var q = 0;
+        while (q < 256) { d = d + ((q + 1) * av1_rc_lq(q, bd)); q = q + 1; }
+        if (bd == 10) { want = 14159815095; }
+        if (bd == 12) { want = 14142586342; }
+        assert_eq(d, want, "the quantizer step's log2, normalized to 8 bits, at each qindex (8 / 10 / 12 bits)");
+        bd = bd + 2;
+    }
+    assert_eq(av1_rc_lq(0, 8), 0, "qindex 0's step at 8 bits: 4 / 4, log2 0");
+}
+
+# ---- bite 3: the controller, driven by sizes from a formula (scripts/refs/rc_ref.py size_of / SCENARIOS) ----
+var Rct_Got = 0;    # 64 i64: a scenario's qindices
+var Rct_W = 0;      # 64 i64: what rc_ref.py gives
+fn rct_size(kind, k, q): i64 {
+    var kk = k;
+    if (kk < 0) { kk = 0; }
+    var a = av1_ac_q(8, q);
+    if (kind == 1) {
+        var base = 900000 + (25000 * kk);
+        if (kk == 0) { base = 3000000; }
+        return (base / (a + 16)) + (37 * ((kk * 7) % 5));
+    }
+    if (kind == 2) { return 50000000 / (a + 4); }
+    if (kind == 3) {
+        var c = 4000000;
+        if (kk > 0) {
+            var m = kk % 4;
+            c = 1200000;
+            if (m == 1) { c = 700000; }
+            if (m == 2) { c = 1500000; }
+            if (m == 3) { c = 900000; }
+        }
+        return c / (a + 10);
+    }
+    if (kind == 6) {
+        if (kk == 0) { return 8000; }
+        return 1200000 / (a + 12);
+    }
+    if (kind == 4) {
+        var b4 = 600000 + (9000 * (kk % 10));
+        if ((kk == 0) || (kk == 10)) { b4 = 5000000; }
+        return b4 / (a + 8);
+    }
+    var b5 = 1200000;
+    if ((kk >= 6) && (kk < 11)) { b5 = 150000; }
+    if (kk == 0) { b5 = 2500000; }
+    return b5 / (a + 12);
+}
+# the encoder's loop over n pictures, picture key2 (or 0 alone when key2 < 0) a key frame: each at the controller's
+# choice, its bits rct_size( kind, k, q ), the first key frame twice (the trial, picture -1's size). The controller.
+fn rct_run(bd, w, h, bps, fn_, fd, qmin, qmax, left, kind, key2, n): i64 {
+    var r = av1_rc_new();
+    assert_eq(av1_rc_set_target(r, bps, fn_, fd), DR_OK, "the scenario's target");
+    assert_eq(av1_rc_set_range(r, qmin, qmax), DR_OK, "...its range");
+    assert_eq(av1_rc_set_left(r, left), DR_OK, "...its length");
+    var k = 0;
+    while (k < n) {
+        var t = AV1RC_INTER;
+        if ((k == 0) || (k == key2)) { t = AV1RC_KEY; }
+        var q = av1_rc_pick(r, t, bd, w * h);
+        if (k == 0) {
+            av1_rc_calibrate(r, q, bd, w * h, rct_size(kind, 0 - 1, q));
+            q = av1_rc_pick(r, t, bd, w * h);
+        }
+        av1_rc_update(r, t, q, bd, w * h, rct_size(kind, k, q));
+        store64(Rct_Got + (k * 8), q);
+        k = k + 1;
+    }
+    return r;
+}
+fn rct_w10(i0, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9): i64 {
+    var p = Rct_W + (i0 * 8);
+    store64(p, a0); store64(p + 8, a1); store64(p + 16, a2); store64(p + 24, a3); store64(p + 32, a4);
+    store64(p + 40, a5); store64(p + 48, a6); store64(p + 56, a7); store64(p + 64, a8); store64(p + 72, a9);
+    return 0;
+}
+fn rct_cmp(n, what): i64 {
+    var i = 0;
+    var bad = 0 - 1;
+    while (i < n) {
+        if ((bad < 0) && (load64(Rct_Got + (i * 8)) != load64(Rct_W + (i * 8)))) { bad = i; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0 - 1, what);
+    if (bad >= 0) {
+        assert_eq(load64(Rct_Got + (bad * 8)), load64(Rct_W + (bad * 8)), "...the first picture that differs");
+    }
+    return 0;
+}
+fn rct_state(r, tq, tbits, skey, sinter, off, delay, what): i64 {
+    assert_eq(load64(r + AV1RC_TQ), tq, what);
+    assert_eq(load64(r + AV1RC_TBITS), tbits, "...the trial's bits");
+    assert_eq(load64(r + AV1RC_S), skey, "...the key scale after");
+    assert_eq(load64(r + AV1RC_S + 8), sinter, "...the inter scale after");
+    assert_eq(load64(r + AV1RC_OFF), off, "...the bits off target after");
+    assert_eq(load64(r + AV1RC_DELAY), delay, "...the follower's delay after");
+    return 0;
+}
+fn test_rc_follower() {
+    var r = av1_rc_new();
+    av1_rc_follower_set(r, 10);
+    assert_eq(load64(r + AV1RC_BC), 9979394, "rav1e's follower at delay 10: c0");
+    assert_eq(load64(r + AV1RC_BC + 8), 0 - 2497002, "...c1");
+    assert_eq(load64(r + AV1RC_BC + 16), 2323706, "...g");
+    av1_rc_follower_set(r, 11);
+    assert_eq(load64(r + AV1RC_BC), 11596557, "delay 11: c0");
+    assert_eq(load64(r + AV1RC_BC + 8), 0 - 2953130, "...c1");
+    assert_eq(load64(r + AV1RC_BC + 16), 2033447, "...g");
+    av1_rc_follower_set(r, 30);
+    assert_eq(load64(r + AV1RC_BC), 24069159, "delay 30: c0");
+    assert_eq(load64(r + AV1RC_BC + 8), 0 - 8937946, "...c1");
+    assert_eq(load64(r + AV1RC_BC + 16), 411501, "...g");
+}
+fn test_rc_scenarios() {
+    var r = rct_run(8, 176, 144, 400000, 30, 1, 1, 255, 24, 1, 0 - 1, 24);
+    rct_w10(0, 101, 110, 97, 78, 61, 48, 46, 50, 55, 58);
+    rct_w10(10, 60, 62, 63, 65, 68, 70, 72, 74, 77, 80);
+    rct_w10(20, 83, 87, 92, 99, 0, 0, 0, 0, 0, 0);
+    rct_cmp(24, "A: complexity rising, 8-bit 176x144, 400 kb/s, 24 pictures told: every qindex");
+    rct_state(r, 145, 11952, 77633, 27558, 0 - 448, 23, "A: the trial's qindex");
+    r = rct_run(10, 64, 64, 20000, 30, 1, 20, 200, 12, 2, 0 - 1, 12);
+    rct_w10(0, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200);
+    rct_w10(10, 200, 200, 0, 0, 0, 0, 0, 0, 0, 0);
+    rct_cmp(12, "B: heavy, 10-bit 64x64, 20 kb/s: pinned at the range's top, 200");
+    rct_state(r, 200, 77760, 507498, 549567, 0 - 925128, 11, "B: the trial's qindex");
+    r = rct_run(8, 320, 240, 1000000, 60000, 1001, 1, 255, 0, 3, 0 - 1, 40);
+    rct_w10(0, 104, 116, 102, 86, 68, 53, 41, 35, 43, 51);
+    rct_w10(10, 46, 41, 44, 48, 45, 43, 44, 46, 45, 44);
+    rct_w10(20, 44, 46, 45, 44, 45, 46, 45, 45, 45, 46);
+    rct_w10(30, 45, 45, 45, 46, 45, 45, 45, 46, 45, 45);
+    rct_cmp(40, "C: a four-picture cycle, 320x240, 1 Mb/s at 60000/1001, length not told (a 119-picture window)");
+    rct_state(r, 189, 7547, 3296, 0 - 89383, 0 - 11331, 30, "C: the trial's qindex (the inter scale goes negative)");
+    r = rct_run(12, 128, 96, 300000, 25, 1, 1, 255, 20, 4, 10, 20);
+    rct_w10(0, 154, 145, 133, 121, 107, 95, 77, 63, 52, 44);
+    rct_w10(10, 41, 49, 59, 66, 62, 60, 60, 62, 66, 70);
+    rct_cmp(20, "D: two key frames (0 and 10), 12-bit 128x96, 300 kb/s at 25");
+    rct_state(r, 103, 39682, 202011, 32087, 0 - 299, 18, "D: the trial's qindex");
+    r = rct_run(8, 176, 144, 300000, 30, 1, 1, 255, 16, 5, 0 - 1, 16);
+    rct_w10(0, 109, 120, 108, 106, 102, 99, 98, 80, 63, 49);
+    rct_w10(10, 38, 29, 22, 17, 23, 30, 0, 0, 0, 0);
+    rct_cmp(16, "E: a cheap stretch, 300 kb/s: the step held within 5/4 of the last, down and back up");
+    rct_state(r, 162, 7598, 60572, 34852, 0 - 51618, 15, "E: the trial's qindex");
+    r = rct_run(8, 176, 144, 60000, 5, 1, 1, 255, 0, 1, 0 - 1, 20);
+    rct_w10(0, 110, 119, 104, 89, 70, 55, 53, 58, 63, 67);
+    rct_w10(10, 69, 71, 73, 75, 77, 80, 82, 84, 86, 88);
+    rct_cmp(20, "F: complexity rising at 5 pictures a second, length not told: the window held at 12 pictures");
+    rct_state(r, 153, 10489, 74916, 21655, 0 - 3694, 19, "F: the trial's qindex");
+    r = rct_run(8, 176, 144, 300000, 30, 1, 1, 255, 10, 6, 0 - 1, 10);
+    rct_w10(0, 119, 47, 60, 76, 95, 107, 121, 129, 127, 124);
+    rct_cmp(10, "G: a key frame of 8000 bits at any qindex: the first inter frame drops past 4/5 of its step (free)");
+    rct_state(r, 164, 8000, 0 - 4271, 10258, 7, 10, "G: the trial's qindex");
+}
+# the model's constants and the step are rc_ref.py's (its least-squares fit of the measured curves; log2( 5/4 ))
+fn test_rc_constants() {
+    assert_eq(av1_rc_model_c(AV1RC_KEY), 0 - 5396, "the key frames' curvature C");
+    assert_eq(av1_rc_model_c(AV1RC_INTER), 0 - 6091, "the inter frames' curvature C");
+    assert_eq(av1_rc_model_b(AV1RC_KEY), 8181, "the key frames' slope B");
+    assert_eq(av1_rc_model_b(AV1RC_INTER), 7519, "the inter frames' slope B");
+    assert_eq(av1_rc_model_s0(), 126834, "a key frame's prior scale S0");
+    assert_eq(av1_rc_model_ki(), 0 - 24352, "an inter frame's scale over a key frame's, KI");
+    assert_eq(AV1RC_STEP_MAX, 21098, "the step clamp: log2( 5/4 ) in Q16");
+    assert_eq(av1_rc_log2(1518500250), 1998848, "log2( round( 2^30.5 ) ): the mantissa squares to 2^31 exactly, 30.5");
+}
+# the budget's floor (8 bits a picture) and a tie (the higher, cheaper qindex): the controller's state set by hand
+fn test_rc_floor_tie() {
+    var r = av1_rc_new();
+    av1_rc_set_target(r, 300000, 30, 1);
+    av1_rc_calibrate(r, 255, 8, 176 * 144, 1);
+    store64(r + AV1RC_OFF, 0 - 1000000000);
+    assert_eq(load64(r + AV1RC_S), 0 - 609739, "a key frame of one bit at 255: the key scale");
+    assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 123, "a budget below zero floored at 480 bits: qindex 123");
+    r = av1_rc_new();
+    av1_rc_set_target(r, 300000, 30, 1);
+    store64(r + AV1RC_OFF, 911667);
+    var lnp = av1_rc_log2(176 * 144);
+    assert_eq(av1_rc_window_bits(r, 1, 59, 99, 8, lnp), 1522199, "the window at 99");
+    assert_eq(av1_rc_window_bits(r, 1, 59, 100, 8, lnp), 1501135, "...at 100: the budget, 1511667, half way");
+    assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 100, "a tie keeps the higher qindex");
+}
+# an absurd measurement: every prediction held at 2^40, so a window's sum never wraps (2^61 a picture would)
+fn test_rc_absurd() {
+    var r = av1_rc_new();
+    av1_rc_set_target(r, 300000, 30, 1);
+    av1_rc_calibrate(r, 255, 8, 176 * 144, 4611686018427387903);
+    assert_eq(load64(r + AV1RC_S), 3453492, "a key frame of 2^62 - 1 bits at qindex 255: the key scale");
+    assert_eq(av1_rc_bits(r, AV1RC_KEY, 1, 8, av1_rc_log2(176 * 144)), 1099511627776, "...predicted 2^40 at 1");
+    assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 255, "...nothing fits the budget: the range's top");
+}
+
+# ---- bite 3: the controller in the encoder ----
+# A VBR encoder (target bps at 30 / 1, the range [ qmin, qmax ]) over pictures 0..n of the sequence (told its length);
+# every picture's base_q_idx must be a fresh controller's over the same sizes — its trial the encoder's — and every
+# picture decodes to its reconstruction. The encoder.
+fn rct_vbr(bps, qmin, qmax, decide, n, what): i64 {
+    var err = 0;
+    var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, decide, &err);
+    assert_eq(av1_encoder_set_bitrate(e, bps, 30, 1), DR_OK, "the target");
+    assert_eq(av1_encoder_set_q_range(e, qmin, qmax), DR_OK, "the range");
+    assert_eq(av1_encoder_set_frames_left(e, n), DR_OK, "the clip's length");
+    assert_eq(av1_encoder_set_rc(e, AV1ENC_RC_VBR), DR_OK, "VBR, with a target set");
+    var k = 0;
+    while (k < n) {
+        assert_eq(rct_enc(e, k), DR_OK, "a picture coded");
+        k = k + 1;
+    }
+    var tq = 0;
+    var tbits = 0;
+    av1_encoder_rc_trial(e, &tq, &tbits);
+    assert(tbits > 0, "the first picture was coded in a trial");
+    # the replay: a controller of its own, fed the temporal units' sizes
+    var s = rct_seq_first(load64(Rct_Tus), load64(Rct_Lens));
+    var bd = av1_seq_bitdepth(s);
+    var npix = av1_seq_width(s) * av1_seq_height(s);
+    var r = av1_rc_new();
+    av1_rc_set_target(r, bps, 30, 1);
+    av1_rc_set_range(r, qmin, qmax);
+    av1_rc_set_left(r, n);
+    k = 0;
+    while (k < n) {
+        var t = AV1RC_INTER;
+        if (k == 0) { t = AV1RC_KEY; }
+        var q = av1_rc_pick(r, t, bd, npix);
+        if (k == 0) {
+            assert_eq(q, tq, "the trial's qindex is the prior's choice");
+            av1_rc_calibrate(r, q, bd, npix, tbits);
+            q = av1_rc_pick(r, t, bd, npix);
+        }
+        store64(Rct_Want + (k * 8), q);
+        av1_rc_update(r, t, q, bd, npix, load64(Rct_Lens + (k * 8)) * 8);
+        k = k + 1;
+    }
+    rct_check(n, Rct_Want, what);
+    return e;
+}
+# the sequence header in the temporal unit tu (len bytes), parsed; 0 when there is none
+fn rct_seq_first(tu, len): i64 {
+    var it = av1_obu_iter_init(tu, len);
+    var t = 0;
+    var off = 0;
+    var sz = 0;
+    var e = 0;
+    while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+        if (t == AV1_OBU_SEQUENCE_HEADER) { return av1_seq_parse(tu + off, sz, &e); }
+    }
+    return 0;
+}
+fn test_rc_vbr() {
+    rct_seq(64, 48, 3, 1, 1, 8, 10);
+    var e = rct_vbr(60000, 1, 255, 96, 10, "VBR at 60 kb/s, 64x48 4:2:0, motion and references decided: each qindex");
+    var q0 = load64(Rct_Want);
+    var tq = 0;
+    var tbits = 0;
+    av1_encoder_rc_trial(e, &tq, &tbits);
+    assert(tq != q0, "the trial's qindex is not the key frame's: the key frame was coded again");
+    var distinct = 0;
+    var k = 1;
+    while (k < 10) {
+        if (load64(Rct_Want + (k * 8)) != load64(Rct_Want + ((k - 1) * 8))) { distinct = distinct + 1; }
+        k = k + 1;
+    }
+    assert(distinct >= 3, "the qindex moves from picture to picture");
+    var total = 0;
+    k = 0;
+    while (k < 10) { total = total + load64(Rct_Lens + (k * 8)); k = k + 1; }
+    # 10 pictures at 2000 bits each: 2500 bytes; the controller lands within 10% here
+    assert((total * 8 > 18000) && (total * 8 < 22000), "...and the ten pictures spend the target's 20000 bits");
+    # the key frame coded again leaves nothing of the trial behind: a FIXED encoder at its qindex codes it the same
+    var keep = dr_alloc(load64(Rct_Lens));
+    var klen = load64(Rct_Lens);
+    dr_copy(keep, load64(Rct_Tus), klen);
+    var err = 0;
+    var f = av1_encoder_new(q0, AV1ENC_BLOCK_16X16, 0, 96, &err);
+    assert_eq(rct_enc(f, 0), DR_OK, "a FIXED encoder at the key frame's qindex");
+    assert_eq(load64(Rct_Lens), klen, "...codes it at the same length");
+    var same = 1;
+    var i = 0;
+    while (i < klen) {
+        if (load8(keep + i) != load8(load64(Rct_Tus) + i)) { same = 0; }
+        i = i + 1;
+    }
+    assert(same, "...byte for byte");
+}
+fn test_rc_vbr_range() {
+    rct_seq(64, 48, 3, 1, 1, 8, 8);
+    rct_vbr(20000, 150, 170, 0, 8, "VBR held to [ 150, 170 ], deciding nothing: each base_q_idx");
+    var k = 0;
+    var inside = 1;
+    while (k < 8) {
+        var q = load64(Rct_Want + (k * 8));
+        if ((q < 150) || (q > 170)) { inside = 0; }
+        k = k + 1;
+    }
+    assert(inside, "...every one within the range");
+    rct_vbr(900000, 1, 40, 0, 8, "VBR at 900 kb/s held to [ 1, 40 ]: a target out of reach pins the range's bottom");
+    assert_eq(load64(Rct_Want + (7 * 8)), 1, "...the last picture at qindex 1");
+}
+fn test_rc_vbr_length() {
+    rct_seq(64, 48, 3, 1, 1, 8, 4);
+    var err = 0;
+    var len = 0;
+    var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    av1_encoder_set_bitrate(e, 50000, 30, 1);
+    av1_encoder_set_rc(e, AV1ENC_RC_VBR);
+    assert(av1_encoder_encode_ivf(e, Rct_Srcs, 4, &len, 0, &err) != 0, "encode_ivf through a VBR encoder");
+    assert_eq(load64(load64(e + AV1E_RCS) + AV1RC_LEFT), 0, "untold, it was told the file's 4 pictures: none left");
+    var tq = 0;
+    var tbits = 0;
+    av1_encoder_rc_trial(e, &tq, &tbits);
+    var r = av1_rc_new();
+    av1_rc_set_target(r, 50000, 30, 1);
+    av1_rc_set_left(r, 4);
+    assert_eq(tq, av1_rc_pick(r, AV1RC_KEY, 8, 64 * 48), "...its trial a plan over 4 pictures");
+    av1_rc_set_left(r, 0);
+    assert(tq != av1_rc_pick(r, AV1RC_KEY, 8, 64 * 48), "...not over the untold window's 60");
+    e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    av1_encoder_set_bitrate(e, 50000, 30, 1);
+    av1_encoder_set_frames_left(e, 100);
+    av1_encoder_set_rc(e, AV1ENC_RC_VBR);
+    assert(av1_encoder_encode_ivf(e, Rct_Srcs, 4, &len, 0, &err) != 0, "...and through one told 100 pictures");
+    assert_eq(load64(load64(e + AV1E_RCS) + AV1RC_LEFT), 96, "...which keeps the caller's count: 96 left");
+    e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    assert(av1_encoder_encode_ivf(e, Rct_Srcs, 4, &len, 0, &err) != 0, "...and through a FIXED encoder");
+    assert_eq(load64(load64(e + AV1E_RCS) + AV1RC_LEFT), 0, "...which tells its controller nothing (none counts down)");
+    var q = 7;
+    var b = 7;
+    assert_eq(av1_encoder_rc_trial(0, &q, &b), DR_ERR_BOUNDS, "rc_trial: no encoder");
+    assert_eq(q, 0 - 1, "...no trial's qindex");
+    assert_eq(b, 0, "...nor bits");
+}
+fn test_rc_vbr_refusals() {
+    var err = 0;
+    var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    var r = load64(e + AV1E_RCS);
+    assert_eq(av1_encoder_set_rc(e, AV1ENC_RC_VBR), DR_ERR_BOUNDS, "VBR without a target: BOUNDS");
+    assert_eq(load64(e + AV1E_RC), AV1ENC_RC_FIXED, "...the mode as it was");
+    assert_eq(av1_encoder_set_rc(e, 3), DR_ERR_BOUNDS, "mode 3: BOUNDS");
+    assert_eq(av1_encoder_set_bitrate(0, 1000, 30, 1), DR_ERR_BOUNDS, "set_bitrate: no encoder");
+    assert_eq(av1_encoder_set_bitrate(e, 0, 30, 1), DR_ERR_BOUNDS, "...0 bits a second");
+    assert_eq(av1_encoder_set_bitrate(e, 1099511627777, 1, 1), DR_ERR_BOUNDS, "...2^40 + 1 bits a second");
+    assert_eq(av1_encoder_set_bitrate(e, 1000, 0, 1), DR_ERR_BOUNDS, "...a frame rate of 0 / 1");
+    assert_eq(av1_encoder_set_bitrate(e, 1000, 30, 0), DR_ERR_BOUNDS, "...30 / 0");
+    assert_eq(av1_encoder_set_bitrate(e, 1099511627776, 1048577, 1), DR_ERR_BOUNDS, "...a numerator of 2^20 + 1");
+    assert_eq(av1_encoder_set_bitrate(e, 1000, 30, 1048577), DR_ERR_BOUNDS, "...a denominator of 2^20 + 1");
+    assert_eq(av1_encoder_set_bitrate(e, 29, 30, 1), DR_ERR_BOUNDS, "...29 bits a second at 30: under a bit a picture");
+    assert_eq(load64(r + AV1RC_BPS), 0, "...the target as it was: none");
+    assert_eq(av1_encoder_set_bitrate(e, 30, 30, 1), DR_OK, "30 bits a second at 30: one a picture");
+    assert_eq(load64(r + AV1RC_BPT), 1, "...BPT 1");
+    assert_eq(av1_encoder_set_bitrate(e, 1099511627776, 1048576, 1048576), DR_OK, "2^40 at 2^20 / 2^20");
+    assert_eq(load64(r + AV1RC_BPT), 1099511627776, "...BPT 2^40");
+    assert_eq(av1_encoder_set_bitrate(e, 1, 1, 1), DR_OK, "one bit a second at one picture a second");
+    assert_eq(av1_encoder_set_bitrate(e, 5, 1, 1), DR_OK, "five");
+    assert_eq(av1_encoder_set_bitrate(e, 4, 5, 1), DR_ERR_BOUNDS, "4 at 5 pictures a second: refused");
+    assert_eq(load64(r + AV1RC_BPS), 5, "...the target as it was: 5");
+    assert_eq(load64(r + AV1RC_FPSN), 1, "...its frame rate too");
+    assert_eq(av1_encoder_set_q_range(0, 1, 2), DR_ERR_BOUNDS, "set_q_range: no encoder");
+    assert_eq(av1_encoder_set_q_range(e, 0 - 1, 10), DR_ERR_BOUNDS, "...qmin -1");
+    assert_eq(av1_encoder_set_q_range(e, 11, 10), DR_ERR_BOUNDS, "...qmin above qmax");
+    assert_eq(av1_encoder_set_q_range(e, 0, 256), DR_ERR_BOUNDS, "...qmax 256");
+    assert_eq(load64(r + AV1RC_QMIN), 1, "...the range as it was: 1");
+    assert_eq(load64(r + AV1RC_QMAX), 255, "...255");
+    assert_eq(av1_encoder_set_q_range(e, 0, 0), DR_OK, "[ 0, 0 ]");
+    assert_eq(av1_encoder_set_q_range(e, 255, 255), DR_OK, "[ 255, 255 ]");
+    assert_eq(av1_encoder_set_frames_left(0, 1), DR_ERR_BOUNDS, "set_frames_left: no encoder");
+    assert_eq(av1_encoder_set_frames_left(e, 0 - 1), DR_ERR_BOUNDS, "...-1");
+    assert_eq(av1_encoder_set_frames_left(e, 0), DR_OK, "...0: not known");
+    assert_eq(av1_encoder_set_rc(e, AV1ENC_RC_VBR), DR_OK, "VBR, a target set");
+    assert_eq(av1_encoder_set_rc(e, AV1ENC_RC_FIXED), DR_OK, "...and back to FIXED");
+}
+
 fn main() {
     alloc_init();
     # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
@@ -403,5 +854,22 @@ fn main() {
     test_group("the setters' refusals, the default byte for byte, av1_encoder_encode_ivf");
     test_rc_refusals();
     test_rc_default();
+    test_group("bite 3, the fixed point: scripts/refs/rc_ref.py's known answers");
+    test_rc_exp2_factors();
+    test_rc_fixed_points();
+    test_rc_fixed_digests();
+    test_group("bite 3, the controller: the follower, seven scenarios, an absurd measure (rc_ref.py's known answers)");
+    Rct_Got = dr_alloc(64 * 8);
+    Rct_W = dr_alloc(64 * 8);
+    test_rc_follower();
+    test_rc_scenarios();
+    test_rc_absurd();
+    test_rc_constants();
+    test_rc_floor_tie();
+    test_group("bite 3, VBR in the encoder: each base_q_idx a replay's, the trial, the range, the length, refusals");
+    test_rc_vbr();
+    test_rc_vbr_range();
+    test_rc_vbr_length();
+    test_rc_vbr_refusals();
     return assert_summary();
 }

@@ -33435,8 +33435,9 @@ fn av1_rd_sse(a, b, p, x0, y0, w, h): i64 {
 
 # @public — drishti AV1: RATE CONTROL (0.8.10) — the qindex each frame is coded at.
 #
-# The spec defines no encoder decision, so what is chosen here is drishti's; scripts/refs/qladder_ref.py transcribes
-# the libaom code each part follows and holds every known answer tests/av1_enc_rc.tcyr asserts.
+# The spec defines no encoder decision, so what is chosen here is drishti's. scripts/refs/qladder_ref.py transcribes
+# the libaom code the ladder follows, scripts/refs/rc_ref.py writes the controller out again from its design; they hold
+# every known answer tests/av1_enc_rc.tcyr asserts.
 #
 # THE FRAME-LEVEL LADDER (bite 2) is libaom's one-pass, no-lookahead AOM_Q rule (av1/encoder/ratectrl.c
 # rc_pick_q_and_bounds_no_stats, AOM_Q: q = active_best_quality) around a constant-quality level cq: a frame's qindex
@@ -33451,6 +33452,31 @@ fn av1_rd_sse(a, b, p, x0, y0, w, h): i64 {
 # integers the qindex is the smallest i with den * ac_q( i ) >= num * ac_q( cq ), f = num / den: never below 0 (libaom's
 # best_quality) nor, f <= 1, above cq. qladder_ref.py asserts that equal to libaom's double arithmetic at every cq,
 # factor and bit depth (4,608 cases). The products stay below 2^21 (ac_q < 2^15, num and den <= 20).
+#
+# THE CONTROLLER (bite 3, AV1ENC_RC_VBR) chooses each picture's qindex so a clip spends a target bitrate: one pass, no
+# lookahead, integers only (logarithms in Q16: av1_rc_log2, av1_rc_exp2). Its design, and what it takes from libaom's
+# one-pass controller and from rav1e's (src/rate.rs), is docs/adr/0004:
+#   - THE MODEL. A frame of type t (key, inter) at qindex q costs log2( bits ) = S[ t ] + log2( pixels ) + B[ t ] L +
+#     C[ t ] L^2, L the log2 of q's quantizer step normalized to 8 bits (av1_rc_lq). drishti's rates are not a power
+#     of the step (libaom's bits ~ 1 / q, rav1e's ~ q^-e): their exponent runs from about 0.5 at small steps to 1.3 at
+#     large ones, on every clip and both frame types; the quadratic fits them. B and C are fitted to drishti's own
+#     curves (four sources, sixteen qindices, deciding nothing, motion and references, everything); only the scale S
+#     adapts to the clip.
+#   - THE PLAN (rav1e's reservoir planning). The next frame's qindex is the one at which the model predicts the
+#     window — the pictures still to come, the clip's rest when told (av1_rc_set_left), else two seconds' worth, at
+#     least 12 — to cost the budget: the window's share of the target, plus the bits left unspent (negative when
+#     overspent). A binary search over [ qmin, qmax ], then the nearer of the two qindices around the budget (libaom's
+#     find_closest_qindex_by_rate). One qindex for key and inter frames alike: bite 2 measured the ladder not to pay.
+#   - THE STEP of an inter frame after the first stays within 5/4 of the last frame's, either way (rav1e's clamp on
+#     its base quantizer).
+#   - THE TRIAL (rav1e's trial encode). Nothing measures a clip before its first picture: the encoder codes the key
+#     frame at the prior's choice, the controller calibrates on its size (av1_rc_calibrate), and the key frame is coded
+#     again at the qindex then chosen.
+#   - THE UPDATE. A frame's measured scale is log2( bits ) - log2( pixels ) - the shape at its qindex. The first key
+#     frame's becomes the key scale, and the inter prior (the key scale plus KI) follows it; a later key frame moves the
+#     key scale half way. The first inter frame moves the inter scale half way from its prior; every later one goes
+#     through rav1e's second-order Bessel follower, critically damped, its delay growing from 10 frames to 30.
+# Measured on real encodes, CHANGELOG 0.8.10 bite 3.
 #
 # FLAT module (no includes) — wiring in src/main.cyr, before av1_enc (the encoder that uses it): it reads the
 # decoder's quantizer table (av1_ac_q, src/av1_quant.cyr).
@@ -33484,6 +33510,378 @@ fn av1_rc_ladder_qindex(cq, bit_depth, intra, k): i64 {
         }
     }
     return av1_rc_qindex_scaled(cq, num, den, bit_depth);
+}
+
+# ================================================================
+# FIXED POINT (bite 3): the rate model works in base-2 logarithms in Q16 (65536 = 1.0), integers only.
+# ================================================================
+# log2( x ) in Q16 for x >= 1 (0 for x < 1): the integer part is the top bit's index n; the mantissa x / 2^n, in Q30
+# in [ 2^30, 2^31 ), is squared sixteen times, each product truncated to Q30, and each squaring that reaches 2 sets the
+# next fraction bit and is halved. Never above log2( x ), and short of it by less than 1.001 units of the last place
+# (2^-16) at every x the reference tries (scripts/refs/rc_ref.py). The products stay below 2^62.
+fn av1_rc_log2(x): i64 {
+    if (x < 1) { return 0; }
+    var n = 0;
+    while ((x >> (n + 1)) != 0) { n = n + 1; }
+    var m = 0;
+    if (n >= 30) { m = x >> (n - 30); } else { m = x << (30 - n); }
+    var f = 0;
+    var i = 1;
+    while (i <= 16) {
+        m = (m * m) >> 30;
+        if (m >= 2147483648) {
+            m = m >> 1;
+            f = f | (1 << (16 - i));
+        }
+        i = i + 1;
+    }
+    return (n << 16) + f;
+}
+# round( 2^30 * 2^( 2^-i ) ) for i 1..16: the factors av1_rc_exp2 multiplies by, one per fraction bit (derived to
+# 60 digits by scripts/refs/rc_ref.py, which tests/av1_enc_rc.tcyr pins each against)
+fn av1_rc_exp2_k(i): i64 {
+    if (i == 1) { return 1518500250; }
+    if (i == 2) { return 1276901417; }
+    if (i == 3) { return 1170923762; }
+    if (i == 4) { return 1121280436; }
+    if (i == 5) { return 1097253708; }
+    if (i == 6) { return 1085434106; }
+    if (i == 7) { return 1079572136; }
+    if (i == 8) { return 1076653033; }
+    if (i == 9) { return 1075196443; }
+    if (i == 10) { return 1074468888; }
+    if (i == 11) { return 1074105294; }
+    if (i == 12) { return 1073923544; }
+    if (i == 13) { return 1073832680; }
+    if (i == 14) { return 1073787251; }
+    if (i == 15) { return 1073764537; }
+    return 1073753181;
+}
+# round( 2^( y / 65536 ) ) for y in Q16: 0 below y = -1.0, and y held below 61.0 (so the result fits). The fraction's
+# power is the product of av1_rc_exp2_k( i ) over its set bits, in Q30 (each product truncated, below 2^62), then
+# shifted to the integer part, rounding half up.
+fn av1_rc_exp2(y): i64 {
+    if (y >= (61 << 16)) { y = (61 << 16) - 1; }
+    if (y < (0 - 65536)) { return 0; }
+    var n = y >>> 16;
+    var f = y & 65535;
+    var r = 1 << 30;
+    var i = 1;
+    while (i <= 16) {
+        if ((f & (1 << (16 - i))) != 0) { r = (r * av1_rc_exp2_k(i)) >> 30; }
+        i = i + 1;
+    }
+    if (n >= 30) { return r << (n - 30); }
+    var s = 30 - n;
+    return (r + (1 << (s - 1))) >> s;
+}
+
+# log2 of qindex q's quantizer step, normalized to 8 bits, in Q16: log2( ac_q( q ) ) - ( bit_depth - 6 ), the AC
+# quantizer over 4 / 16 / 64 at 8 / 10 / 12 bits (libaom's av1_convert_qindex_to_q, the step rav1e's model is on too)
+fn av1_rc_lq(q, bit_depth): i64 {
+    return av1_rc_log2(av1_ac_q(bit_depth, q)) - ((bit_depth - 6) << 16);
+}
+
+# ================================================================
+# THE CONTROLLER (bite 3) — see the header's THE CONTROLLER for the design and docs/adr/0004 for why.
+# ================================================================
+enum Av1RcOff {
+    AV1RC_BPS    = 0;    # the target: bits per second (0: none set)
+    AV1RC_FPSN   = 8;    # the frame rate, FPSN / FPSD pictures a second
+    AV1RC_FPSD   = 16;
+    AV1RC_BPT    = 24;   # bits per picture: BPS * FPSD / FPSN, at least 1
+    AV1RC_QMIN   = 32;   # the qindex range the controller chooses in
+    AV1RC_QMAX   = 40;
+    AV1RC_LEFT   = 48;   # pictures still to come, the next one included (0: not known)
+    AV1RC_S      = 56;   # 2 i64: the model's scale, of a key frame then of an inter frame (Q16 log2)
+    AV1RC_N      = 72;   # 2 i64: the frames of each type coded
+    AV1RC_OFF    = 88;   # bits off target: BPT for each picture coded, minus its bits (above 0: under spent)
+    AV1RC_QPREV  = 96;   # the qindex the last frame was coded at (-1: none yet)
+    AV1RC_DELAY  = 104;  # the inter scale's follower: its delay, in frames
+    AV1RC_BC     = 112;  # ...its coefficients c0, c1, g (3 i64, Q24)
+    AV1RC_BX     = 136;  # ...its last two inputs x0, x1 (Q24)
+    AV1RC_BY     = 152;  # ...its last two outputs y0, y1 (Q24)
+    AV1RC_TQ     = 168;  # the trial's qindex (-1: no trial yet)
+    AV1RC_TBITS  = 176;  # ...and its bits
+    AV1RC_SIZE   = 184;
+}
+enum Av1RcConst {
+    AV1RC_KEY       = 0;         # frame types: a key frame
+    AV1RC_INTER     = 1;         # ...any other
+    AV1RC_GAIN_KEY  = 32768;     # Q16: a later key frame moves the key scale half way to its measure
+    AV1RC_GAIN1     = 32768;     # Q16: the first inter frame moves the inter scale half way from its prior
+    AV1RC_DELAY0    = 10;        # the inter follower's delay at the first inter frame (rav1e's INTER_DELAY_TARGET_MIN)
+    AV1RC_DELAY_MAX = 30;        # ...growing a frame at a time to this
+    AV1RC_STEP_MAX  = 21098;     # Q16: an inter frame's step within 5/4 of the last inter frame's (log2 1.25)
+    AV1RC_WIN_MIN   = 12;        # pictures the plan spans at least when the clip's length is not known
+    AV1RC_WIN_MAX   = 1048576;   # pictures a plan may span (2^20)
+    AV1RC_BITS_MAX  = 1099511627776;  # bits a frame is predicted at most (2^40): a window's sum stays below 2^60
+    AV1RC_BPS_MAX   = 1099511627776;  # the largest target, bits per second (2^40)
+    AV1RC_FPS_MAX   = 1048576;   # the frame rate's numerator and denominator at most (2^20)
+}
+# THE MODEL'S CONSTANTS, fitted to drishti's own rate curves (scripts/refs/rc_ref.py, docs/adr/0004): in Q16, the
+# curvature C and the slope B of log2( bits / pixel ) over log2( step ), per frame type; a key frame's scale before
+# any is measured; an inter frame's scale over a key frame's. Functions: an enum takes no negative literal.
+fn av1_rc_model_c(t): i64 {
+    if (t == AV1RC_KEY) { return 0 - 5396; }
+    return 0 - 6091;
+}
+fn av1_rc_model_b(t): i64 {
+    if (t == AV1RC_KEY) { return 8181; }
+    return 7519;
+}
+fn av1_rc_model_s0(): i64 { return 126834; }
+fn av1_rc_model_ki(): i64 { return 0 - 24352; }
+# the model's shape at step log L (Q16, L >= 0): B[ t ] * L + C[ t ] * L^2
+fn av1_rc_shape(t, l): i64 {
+    return ((av1_rc_model_b(t) * l) >>> 16) + ((av1_rc_model_c(t) * ((l * l) >> 16)) >>> 16);
+}
+
+# THE FOLLOWER: rav1e's second-order low-pass Bessel follower (src/rate.rs IIRBessel2, warp_alpha,
+# iir_bessel2_get_parameters, ROUGH_TAN_LOOKUP), integer as rav1e's: its coefficients for a delay come from a rough
+# tangent table, interpolated. This is code transcribed from rav1e, under rav1e's license:
+#
+#   BSD 2-Clause License
+#
+#   Copyright (c) 2017-2023, the rav1e contributors
+#   All rights reserved.
+#
+#   Redistribution and use in source and binary forms, with or without
+#   modification, are permitted provided that the following conditions are met:
+#
+#   * Redistributions of source code must retain the above copyright notice, this
+#     list of conditions and the following disclaimer.
+#
+#   * Redistributions in binary form must reproduce the above copyright notice,
+#     this list of conditions and the following disclaimer in the documentation
+#     and/or other materials provided with the distribution.
+#
+#   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+#   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+#   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+#   DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+#   FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+#   DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+#   SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+#   CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+#   OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+#   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+#
+# rav1e's src/rate.rs is also subject to the Alliance for Open Media Patent License 1.0, as AV1 itself is.
+fn av1_rc_tan(i): i64 {
+    if (i == 0) { return 0; }
+    if (i == 1) { return 358; }
+    if (i == 2) { return 722; }
+    if (i == 3) { return 1098; }
+    if (i == 4) { return 1491; }
+    if (i == 5) { return 1910; }
+    if (i == 6) { return 2365; }
+    if (i == 7) { return 2868; }
+    if (i == 8) { return 3437; }
+    if (i == 9) { return 4096; }
+    if (i == 10) { return 4881; }
+    if (i == 11) { return 5850; }
+    if (i == 12) { return 7094; }
+    if (i == 13) { return 8784; }
+    if (i == 14) { return 11254; }
+    if (i == 15) { return 15286; }
+    if (i == 16) { return 23230; }
+    return 46817;
+}
+# alpha (Q24, in [ 0, 0.5 )) warped: Q12
+fn av1_rc_warp(alpha): i64 {
+    var i = (alpha * 36) >> 24;
+    if (i > 16) { i = 16; }
+    var t0 = av1_rc_tan(i);
+    var t1 = av1_rc_tan(i + 1);
+    var d = (alpha * 36) - (i << 24);
+    return ((t0 << 32) + (((t1 - t0) << 8) * d)) >> 32;
+}
+# the follower's coefficients c0, c1, g (Q24) for a delay of delay frames (2 .. AV1RC_DELAY_MAX), into r
+fn av1_rc_follower_set(r, delay): i64 {
+    var alpha = (1 << 24) / delay;
+    var warp = av1_rc_warp(alpha);
+    if (warp < 1) { warp = 1; }
+    var k1 = 3 * warp;
+    var k2 = k1 * warp;
+    var d = (((((1 << 12) + k1) << 12) + k2) + 256) >> 9;
+    var a = (k2 << 23) / d;
+    var ik2 = (1 << 48) / k2;
+    var b1 = 2 * a * (ik2 - (1 << 24));
+    var b2 = (1 << 56) - ((4 * a) << 24) - b1;
+    store64(r + AV1RC_BC, (b1 + (1 << 31)) >>> 32);
+    store64(r + AV1RC_BC + 8, (b2 + (1 << 31)) >>> 32);
+    store64(r + AV1RC_BC + 16, (a + 128) >> 8);
+    store64(r + AV1RC_DELAY, delay);
+    return 0;
+}
+# the follower at rest at value v (Q24)
+fn av1_rc_follower_reset(r, v): i64 {
+    store64(r + AV1RC_BX, v);
+    store64(r + AV1RC_BX + 8, v);
+    store64(r + AV1RC_BY, v);
+    store64(r + AV1RC_BY + 8, v);
+    return 0;
+}
+# one step: input x (Q24), its output (Q24)
+fn av1_rc_follower_step(r, x): i64 {
+    var x0 = load64(r + AV1RC_BX);
+    var x1 = load64(r + AV1RC_BX + 8);
+    var y0 = load64(r + AV1RC_BY);
+    var y1 = load64(r + AV1RC_BY + 8);
+    var ya = ((((x + (x0 * 2)) + x1) * load64(r + AV1RC_BC + 16)) + (y0 * load64(r + AV1RC_BC))
+      + (y1 * load64(r + AV1RC_BC + 8)) + (1 << 23)) >>> 24;
+    store64(r + AV1RC_BX + 8, x0);
+    store64(r + AV1RC_BX, x);
+    store64(r + AV1RC_BY + 8, y0);
+    store64(r + AV1RC_BY, ya);
+    return ya;
+}
+
+# A controller with no target, the range [ 1, 255 ], the model's prior scales. 0 on OOM.
+fn av1_rc_new(): i64 {
+    var r = dr_alloc(AV1RC_SIZE);
+    if (r == 0) { return 0; }
+    dr_fill(r, 0, AV1RC_SIZE);
+    store64(r + AV1RC_QMIN, 1);
+    store64(r + AV1RC_QMAX, 255);
+    store64(r + AV1RC_S, av1_rc_model_s0());
+    store64(r + AV1RC_S + 8, av1_rc_model_s0() + av1_rc_model_ki());
+    store64(r + AV1RC_QPREV, 0 - 1);
+    store64(r + AV1RC_TQ, 0 - 1);
+    return r;
+}
+# The target: bps bits a second (1..2^40) at fps_num / fps_den pictures a second (each 1..2^20); at least one bit a
+# picture. DR_OK, or DR_ERR_BOUNDS leaving the controller as it was.
+fn av1_rc_set_target(r, bps, fps_num, fps_den): i64 {
+    if ((r == 0) || (bps < 1) || (bps > AV1RC_BPS_MAX) || (fps_num < 1) || (fps_num > AV1RC_FPS_MAX)
+      || (fps_den < 1) || (fps_den > AV1RC_FPS_MAX)) {
+        return DR_ERR_BOUNDS;
+    }
+    var bpt = (bps * fps_den) / fps_num;
+    if (bpt < 1) { return DR_ERR_BOUNDS; }
+    store64(r + AV1RC_BPS, bps);
+    store64(r + AV1RC_FPSN, fps_num);
+    store64(r + AV1RC_FPSD, fps_den);
+    store64(r + AV1RC_BPT, bpt);
+    return DR_OK;
+}
+# The qindex range, 0 <= qmin <= qmax <= 255 (DR_ERR_BOUNDS otherwise, the controller as it was).
+fn av1_rc_set_range(r, qmin, qmax): i64 {
+    if ((r == 0) || (qmin < 0) || (qmin > qmax) || (qmax > 255)) { return DR_ERR_BOUNDS; }
+    store64(r + AV1RC_QMIN, qmin);
+    store64(r + AV1RC_QMAX, qmax);
+    return DR_OK;
+}
+# The pictures still to come, the next one included: n >= 0, 0 when not known (DR_ERR_BOUNDS for n < 0).
+fn av1_rc_set_left(r, n): i64 {
+    if ((r == 0) || (n < 0)) { return DR_ERR_BOUNDS; }
+    store64(r + AV1RC_LEFT, n);
+    return DR_OK;
+}
+fn av1_rc_has_target(r): i64 { return load64(r + AV1RC_BPS) != 0; }
+
+# The bits a frame of type t is predicted at qindex q (bit depth bd, log2 of its pixels lnpix), at most 2^40.
+fn av1_rc_bits(r, t, q, bd, lnpix): i64 {
+    var b = av1_rc_exp2(load64(r + AV1RC_S + (t * 8)) + lnpix + av1_rc_shape(t, av1_rc_lq(q, bd)));
+    if (b > AV1RC_BITS_MAX) { b = AV1RC_BITS_MAX; }
+    return b;
+}
+# the window's prediction at q: nk key frames and ni inter frames
+fn av1_rc_window_bits(r, nk, ni, q, bd, lnpix): i64 {
+    return (nk * av1_rc_bits(r, AV1RC_KEY, q, bd, lnpix)) + (ni * av1_rc_bits(r, AV1RC_INTER, q, bd, lnpix));
+}
+# the pictures the plan spans: those left in the clip when known, else two seconds' worth (at least AV1RC_WIN_MIN)
+fn av1_rc_window(r): i64 {
+    var w = load64(r + AV1RC_LEFT);
+    if (w == 0) {
+        w = (2 * load64(r + AV1RC_FPSN)) / load64(r + AV1RC_FPSD);
+        if (w < AV1RC_WIN_MIN) { w = AV1RC_WIN_MIN; }
+    }
+    if (w > AV1RC_WIN_MAX) { w = AV1RC_WIN_MAX; }
+    return w;
+}
+
+# THE CHOICE: the qindex for the next frame, of type t, at bit depth bd, npix pixels (luma).
+fn av1_rc_pick(r, t, bd, npix): i64 {
+    var lnpix = av1_rc_log2(npix);
+    var w = av1_rc_window(r);
+    var nk = 0;
+    if (t == AV1RC_KEY) { nk = 1; }
+    var ni = w - nk;
+    var budget = (w * load64(r + AV1RC_BPT)) + load64(r + AV1RC_OFF);
+    if (budget < (w * 8)) { budget = w * 8; }
+    var lo = load64(r + AV1RC_QMIN);
+    var hi = load64(r + AV1RC_QMAX);
+    # an inter frame after the first: its step within 5/4 of the last frame's, either way (rav1e's clamp)
+    if ((t == AV1RC_INTER) && (load64(r + AV1RC_N + 8) > 0)) {
+        var l0 = av1_rc_lq(load64(r + AV1RC_QPREV), bd);
+        while ((lo < hi) && (av1_rc_lq(lo, bd) < (l0 - AV1RC_STEP_MAX))) { lo = lo + 1; }
+        while ((hi > lo) && (av1_rc_lq(hi, bd) > (l0 + AV1RC_STEP_MAX))) { hi = hi - 1; }
+    }
+    # the smallest qindex in [ lo, hi ] whose window fits the budget (the prediction falls as q rises), then the one
+    # below it when that comes closer
+    var a = lo;
+    var b = hi;
+    while (a < b) {
+        var mid = (a + b) >> 1;
+        if (av1_rc_window_bits(r, nk, ni, mid, bd, lnpix) > budget) { a = mid + 1; } else { b = mid; }
+    }
+    var q = a;
+    if (q > lo) {
+        var under = budget - av1_rc_window_bits(r, nk, ni, q, bd, lnpix);
+        if (under >= 0) {
+            if ((av1_rc_window_bits(r, nk, ni, q - 1, bd, lnpix) - budget) < under) { q = q - 1; }
+        }
+    }
+    return q;
+}
+
+# the model's scale a frame of type t measures: coded at qindex q in bits bits (fewer than one measures as one:
+# av1_rc_log2 is 0 below 1)
+fn av1_rc_measure(t, q, bd, npix, bits): i64 {
+    return av1_rc_log2(bits) - av1_rc_log2(npix) - av1_rc_shape(t, av1_rc_lq(q, bd));
+}
+# THE TRIAL (the first key frame, coded once to measure the clip): the key scale is the trial's, and the inter prior
+# follows it. Nothing else changes: the trial is not a picture of the clip.
+fn av1_rc_calibrate(r, q, bd, npix, bits): i64 {
+    store64(r + AV1RC_TQ, q);
+    store64(r + AV1RC_TBITS, bits);
+    var m = av1_rc_measure(AV1RC_KEY, q, bd, npix, bits);
+    store64(r + AV1RC_S, m);
+    store64(r + AV1RC_S + 8, m + av1_rc_model_ki());
+    return 0;
+}
+# THE UPDATE after a frame of type t coded at qindex q in bits bits: its type's scale, the bits off target, the
+# pictures left, the last qindex.
+fn av1_rc_update(r, t, q, bd, npix, bits): i64 {
+    var m = av1_rc_measure(t, q, bd, npix, bits);
+    var n = load64(r + AV1RC_N + (t * 8));
+    if (t == AV1RC_KEY) {
+        if (n == 0) {
+            store64(r + AV1RC_S, m);
+            if (load64(r + AV1RC_N + 8) == 0) { store64(r + AV1RC_S + 8, m + av1_rc_model_ki()); }
+        } else {
+            store64(r + AV1RC_S, load64(r + AV1RC_S) + (((m - load64(r + AV1RC_S)) * AV1RC_GAIN_KEY) >>> 16));
+        }
+    } else {
+        var s = load64(r + AV1RC_S + 8);
+        if (n == 0) {
+            s = s + (((m - s) * AV1RC_GAIN1) >>> 16);
+            av1_rc_follower_set(r, AV1RC_DELAY0);
+            av1_rc_follower_reset(r, s << 8);
+        } else {
+            var dl = load64(r + AV1RC_DELAY);
+            if ((dl < AV1RC_DELAY_MAX) && (n >= dl)) { av1_rc_follower_set(r, dl + 1); }
+            s = av1_rc_follower_step(r, m << 8) >>> 8;
+        }
+        store64(r + AV1RC_S + 8, s);
+    }
+    store64(r + AV1RC_N + (t * 8), n + 1);
+    store64(r + AV1RC_OFF, load64(r + AV1RC_OFF) + load64(r + AV1RC_BPT) - bits);
+    if (load64(r + AV1RC_LEFT) > 0) { store64(r + AV1RC_LEFT, load64(r + AV1RC_LEFT) - 1); }
+    store64(r + AV1RC_QPREV, q);
+    return 0;
 }
 
 # --- av1_enc.cyr ---
@@ -33564,6 +33962,7 @@ enum Av1EncConst {
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_RC_FIXED      = 0;    # av1_encoder_set_rc: every picture at the encoder's qindex (the default)
     AV1ENC_RC_Q          = 1;    # ...each at libaom's AOM_Q ladder around it (av1_rc_ladder_qindex; 0.8.10)
+    AV1ENC_RC_VBR        = 2;    # ...each chosen to spend av1_encoder_set_bitrate's target (av1_rc_pick; bite 3)
     AV1ENC_CAND_W        = 144;  # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
     AV1ENC_ME_RANGE      = 64;   # whole samples the motion search may move from the zero vector, each direction
@@ -36862,8 +37261,9 @@ enum Av1EncoderOff {
     AV1E_SEQBUF = 120;    # the encoder's own copy of its sequence header (AV1_SEQ_SIZE bytes, kept)
     AV1E_BARENA = 128;    # av1_enc_new's block arena (256 KiB chunks)
     AV1E_CARENA = 136;    # and its candidate arena (64 KiB chunks)
-    AV1E_RC     = 144;    # AV1ENC_RC_FIXED or AV1ENC_RC_Q (0.8.10): how each picture's base_q_idx follows AV1E_QIDX
-    AV1E_SIZE   = 152;
+    AV1E_RC     = 144;    # AV1ENC_RC_* (0.8.10): how each picture's base_q_idx is chosen
+    AV1E_RCS    = 152;    # the rate controller (src/av1_rc.cyr; AV1ENC_RC_VBR's), kept
+    AV1E_SIZE   = 160;
 }
 
 # An encoder coding at qindex base_q_idx (0..255; 0 = lossless: every picture's base_q_idx, until
@@ -36900,7 +37300,8 @@ fn av1_encoder_new_in(base_q_idx, block_size, sb128, decide): i64 {
     var seqbuf = dr_alloc(AV1_SEQ_SIZE);
     var barena = dr_arena_new(1 << 18);  # 256 KiB chunks
     var carena = dr_arena_new(1 << 16);  # 64 KiB chunks
-    if ((arena == 0) || (pool == 0) || (seqbuf == 0) || (barena == 0) || (carena == 0)) { return 0; }
+    var rcs = av1_rc_new();
+    if ((arena == 0) || (pool == 0) || (seqbuf == 0) || (barena == 0) || (carena == 0) || (rcs == 0)) { return 0; }
     store64(e + AV1E_ARENA, arena);
     store64(e + AV1E_POOL, pool);
     store64(e + AV1E_SEQBUF, seqbuf);
@@ -36917,29 +37318,74 @@ fn av1_encoder_new_in(base_q_idx, block_size, sb128, decide): i64 {
     store64(e + AV1E_ERR, DR_OK);
     dr_fill(e + AV1E_LF, 0, 32);                     # no last frame: the first search starts at level 0
     store64(e + AV1E_RC, AV1ENC_RC_FIXED);
+    store64(e + AV1E_RCS, rcs);
     return e;
 }
 # THE QINDEX OF EACH PICTURE (0.8.10). av1_encoder_set_qindex sets the encoder's qindex (0..255) for the pictures
 # encoded after it, and av1_encoder_set_rc how each one's base_q_idx follows it: with AV1ENC_RC_FIXED (the default) it
 # is every picture's; with AV1ENC_RC_Q it is the level of libaom's AOM_Q ladder (av1_rc_ladder_qindex,
 # src/av1_rc.cyr), the key frame at the qindex whose quantizer step is 1/4 of the level's and picture k after it at
-# delta_rate[ k % 8 ] of it. Measured, the ladder does not pay (CHANGELOG 0.8.10 bite 2), hence the default. Either
-# setter returns DR_OK, or DR_ERR_BOUNDS (no encoder, a qindex out of range, a mode that is neither) leaving the
-# encoder as it was. A picture whose base_q_idx is 0 is coded lossless (no delta is coded), whatever the others are.
+# delta_rate[ k % 8 ] of it. Measured, the ladder does not pay (CHANGELOG 0.8.10 bite 2), hence the default. With
+# AV1ENC_RC_VBR (bite 3) the rate controller chooses each one to spend av1_encoder_set_bitrate's target, and the
+# encoder's qindex is unused; it is refused until a target is set. Either setter returns DR_OK, or DR_ERR_BOUNDS (no
+# encoder, a qindex out of range, a mode that is none of the three, VBR without a target) leaving the encoder as it
+# was. A picture whose base_q_idx is 0 is coded lossless (no delta is coded), whatever the others are.
 fn av1_encoder_set_qindex(e, q): i64 {
     if ((e == 0) || (q < 0) || (q > 255)) { return DR_ERR_BOUNDS; }
     store64(e + AV1E_QIDX, q);
     return DR_OK;
 }
 fn av1_encoder_set_rc(e, mode): i64 {
-    if ((e == 0) || ((mode != AV1ENC_RC_FIXED) && (mode != AV1ENC_RC_Q))) { return DR_ERR_BOUNDS; }
+    if ((e == 0) || ((mode != AV1ENC_RC_FIXED) && (mode != AV1ENC_RC_Q) && (mode != AV1ENC_RC_VBR))) {
+        return DR_ERR_BOUNDS;
+    }
+    if ((mode == AV1ENC_RC_VBR) && (av1_rc_has_target(load64(e + AV1E_RCS)) == 0)) { return DR_ERR_BOUNDS; }
     store64(e + AV1E_RC, mode);
     return DR_OK;
+}
+# AV1ENC_RC_VBR's target and bounds (bite 3; src/av1_rc.cyr): bps bits a second at fps_num / fps_den pictures a second
+# (1..2^40; each 1..2^20; at least one bit a picture); the qindex range it chooses in (0 <= qmin <= qmax <= 255; [ 1,
+# 255 ] until set, so no picture is coded lossless unless asked); the pictures still to come, the next one included (0:
+# not known; av1_encoder_encode_ivf sets its count when it is 0). Each returns DR_OK, or DR_ERR_BOUNDS leaving the
+# encoder as it was.
+fn av1_encoder_set_bitrate(e, bps, fps_num, fps_den): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return av1_rc_set_target(load64(e + AV1E_RCS), bps, fps_num, fps_den);
+}
+fn av1_encoder_set_q_range(e, qmin, qmax): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return av1_rc_set_range(load64(e + AV1E_RCS), qmin, qmax);
+}
+fn av1_encoder_set_frames_left(e, n): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return av1_rc_set_left(load64(e + AV1E_RCS), n);
+}
+# AV1ENC_RC_VBR's trial (the first picture coded once to calibrate; src/av1_rc.cyr's header): its qindex at *out_q
+# and its bits at *out_bits, or -1 and 0 before it (and for no encoder, DR_ERR_BOUNDS). What a stream cannot show:
+# the trial is in no temporal unit.
+fn av1_encoder_rc_trial(e, out_q, out_bits): i64 {
+    store64(out_q, 0 - 1);
+    store64(out_bits, 0);
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    var rcs = load64(e + AV1E_RCS);
+    store64(out_q, load64(rcs + AV1RC_TQ));
+    store64(out_bits, load64(rcs + AV1RC_TBITS));
+    return DR_OK;
+}
+# picture k's frame type for the controller (k 0, the first, is the key frame)
+fn av1_encoder_rc_type(k): i64 {
+    if (k == 0) { return AV1RC_KEY; }
+    return AV1RC_INTER;
 }
 # picture k's base_q_idx at the sequence's bit depth (k 0, the first, is the key frame)
 fn av1_encoder_frame_qindex(e, s, k): i64 {
     var q = load64(e + AV1E_QIDX);
-    if (load64(e + AV1E_RC) == AV1ENC_RC_Q) { return av1_rc_ladder_qindex(q, av1_seq_bitdepth(s), k == 0, k); }
+    var mode = load64(e + AV1E_RC);
+    if (mode == AV1ENC_RC_Q) { return av1_rc_ladder_qindex(q, av1_seq_bitdepth(s), k == 0, k); }
+    if (mode == AV1ENC_RC_VBR) {
+        return av1_rc_pick(load64(e + AV1E_RCS), av1_encoder_rc_type(k), av1_seq_bitdepth(s),
+          av1_seq_width(s) * av1_seq_height(s));
+    }
     return q;
 }
 fn av1_encoder_count(e): i64 { return load64(e + AV1E_COUNT); }
@@ -37697,12 +38143,36 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     }
     if (fh == 0) { store64(out_err, err); return 0; }
     var tu = av1_enc_frame(e, src, fh, out_len, out_recon, out_err);
+    if ((tu != 0) && (count == 0) && (load64(e + AV1E_RC) == AV1ENC_RC_VBR)) {
+        # THE TRIAL (bite 3; rav1e's trial encode): nothing measures a clip before its first picture, so the key frame
+        # coded at the prior's choice calibrates the controller, and is coded again at the choice it then makes. A
+        # key frame refreshes every reference slot, so the second leaves nothing of the first behind.
+        var rcs = load64(e + AV1E_RCS);
+        var bd = av1_seq_bitdepth(s);
+        var npix = av1_seq_width(s) * av1_seq_height(s);
+        av1_rc_calibrate(rcs, av1_fh_base_q_idx(fh), bd, npix, load64(out_len) * 8);
+        var q2 = av1_rc_pick(rcs, AV1RC_KEY, bd, npix);
+        if (q2 != av1_fh_base_q_idx(fh)) {
+            fh = av1_fh_init_key(s, q2, &err);
+            if (fh == 0) {
+                store64(out_err, err);
+                tu = 0;
+            } else {
+                tu = av1_enc_frame(e, src, fh, out_len, out_recon, out_err);
+            }
+        }
+    }
     if (tu == 0) {
         if (load64(out_err) == DR_OK) { store64(out_err, DR_ERR_BOUNDS); }   # every failure has a code
         store64(e + AV1E_ERR, load64(out_err));
         store64(out_len, 0);
         store64(out_recon, 0);
         return 0;
+    }
+    if (load64(e + AV1E_RC) == AV1ENC_RC_VBR) {
+        # the controller learns what the picture cost: its whole temporal unit
+        av1_rc_update(load64(e + AV1E_RCS), av1_encoder_rc_type(count), av1_fh_base_q_idx(fh), av1_seq_bitdepth(s),
+          av1_seq_width(s) * av1_seq_height(s), load64(out_len) * 8);
     }
     store64(e + AV1E_COUNT, count + 1);
     return tu;
@@ -37744,6 +38214,9 @@ fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
     if (first == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     var iw = dr_ivf_writer_init(DR_FOURCC_AV01, dr_frame_width(first), dr_frame_height(first), 30, 1);
     if (iw == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+    # a VBR controller not told the clip's length plans to its end (only VBR counts the pictures down)
+    var rcs = load64(e + AV1E_RCS);
+    if ((load64(e + AV1E_RC) == AV1ENC_RC_VBR) && (load64(rcs + AV1RC_LEFT) == 0)) { av1_rc_set_left(rcs, count); }
     var k = 0;
     while (k < count) {
         var n = 0;
