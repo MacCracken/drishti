@@ -6,7 +6,23 @@
 
 ## Version
 
-**0.8.9** — cut 2026-12-03, not yet tagged (user's git; bites 1–11 and the acceptance committed, the cut not yet).
+**0.8.10 in progress** (bite 1 landed 2026-12-03, uncommitted until the user commits; no version bump; outcome: a
+target bitrate is HIT, roadmap table).
+- Bite 1, **the encoder's memory bound** ([ADR 0003](../adr/0003-encoder-memory-the-decoders-arena-and-pool.md)): each
+  `av1_encoder_encode` call is scoped to the encoder's arena and frame pool, rewound and swept at the call's start
+  with the reference slots' frames rooted (`av1_encoder_frame_start`); the encoder (under `dr_persist`), its sequence
+  header (`AV1E_SEQBUF`) and the block / candidate arenas (`AV1E_BARENA` / `CARENA`, now `av1_enc_new` arguments) are
+  kept. What a call returns is valid until the next call; `av1_encode_ivf` copies its reconstructions with the new
+  `dr_frame_clone`. A clip settles by its sixth to eighth picture and takes nothing after (was 1.5 MB a frame at
+  176x144 deciding nothing, 7.7-28 MB deciding everything); streams byte-identical. A new `av1_enc_inter` section
+  holds the bound; the five encoder suites and `enc-check` run poisoned; every encoder OOM sweep runs unpoisoned,
+  `av1_enc`'s forked per run, `av1_enc_inter`'s seven in background children (suite 135 s of make test's 300 s).
+  A poisoned `dr_arena_reset` now fills only what was handed out since the last reset (`DR_ARENA_CLEAN`; the whole
+  chain still reads 0xA5 after it): filling the whole chain at every trial's rewind made a poisoned encode a third
+  slower (47.5 s against 36.2 s, now 35.8 s). Gates: make test 53 suites 36,995 (447 s); fuzz 7,429; bench /
+  vet / lint / fmt / version-check / distlib --check OK; dist regenerated; conformance 7709/0/0/0 in 120 min.
+
+**0.8.9** — cut 2026-12-03, tagged 0.8.9 (user's git).
 The fourth encode batch, full RDO: eleven bites and the acceptance, listed in the CHANGELOG newest first.
 **An inter frame's block may be intra, inter-intra (smooth or wedge),
 compound — averaged, distance-weighted, wedge- or difference-masked — or single-reference in the OBMC or local warp
@@ -2004,8 +2020,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > - streams from libaom, rav1e and SVT-AV1, and committed reproducers under `tests/repro/` that run without libaom.
 >
 > **NEXT: 0.8.10, "rate control: a target bitrate is HIT"** (roadmap table): rate control (CQ, VBR, CBR), GOP
-> structure and keyframe placement, the frame-level qindex ladder, lookahead if rate control needs it, and the
-> encoder's memory bound (open since 0.8.8: the encoder grows with every frame it codes). Added after 0.8.9's
+> structure and keyframe placement, the frame-level qindex ladder, lookahead if rate control needs it, and
+> ~~the encoder's memory bound~~ (done, bite 1: ADR 0003; a clip settles at a fixed footprint). Next: a qindex per
+> frame (today one is fixed for the encoder's life) and the frame-level ladder, which rate control then drives; then
+> rate control itself, GOP structure and keyframe placement. Added after 0.8.9's
 > acceptance found them: **the encoder's screen-content tools** — palette and intra block copy decided by RD (drishti
 > decodes both but codes neither; most of the synthetic clips' gap to `aomenc --cpu-used=8`; `allow_intrabc` turns
 > the frame's in-loop filters off, so it is a per-frame choice too) — and **the inter gap on natural motion** (+5% to
@@ -2017,9 +2035,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > comments cite `inter_frame_mode_info` as 5.11.15 (it is 5.11.18).
 > **CI** was red from 0.8.9 bite 3 to the cut, unnoticed: `av1_enc_inter`'s OOM sweeps held 40 GB and GitHub's runner
 > was shut down mid-suite. Fixed after the cut (CHANGELOG [Unreleased]): the encoder suites' sweeps run each encode in
-> a forked child. `av1_enc_inter` now takes about 230 s of the 300 s per-suite limit `cyrius test` applies in CI;
-> if 0.8.10's tests push it near, run its seven sweeps in parallel children, or wait on the memory bound. Check CI
-> after every push (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`).
+> a forked child. Since 0.8.10 bite 1 `av1_enc_inter`'s seven sweeps run in background children while the rest of
+> the suite runs (135 s of the 300 s per-suite limit `cyrius test` applies in CI). Check CI after every push (`curl`
+> the Actions API: `/repos/MacCracken/drishti/actions/runs`).
 >
 > **0.8.9 (cut 2026-12-03), bite by bite:** bite 1 = **intra blocks in inter frames** (128). Bite 2 = **the inter
 > partition search** (256). Bite 3 = **compound prediction** (512). Bite 4 = **the interpolation filter** (1024).

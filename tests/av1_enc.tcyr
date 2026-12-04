@@ -453,12 +453,56 @@ fn ec_oom_op(q): i64 {
     if (ivf == 0) { return e; }
     return DR_OK;
 }
+# EACH SWEEP RUN IN A CHILD PROCESS, as tests/av1_enc_inter.tcyr's (ie_forked) and for the same reason: the arena
+# zeroes every allocation (0.8.10), so each run's whole scratch is resident, and its runs, every one a new encoder,
+# held this process at 11 GB. Each run is made in a forked child, whose memory goes back when it exits; the op's
+# result, Dr_Alloc_Calls and Dr_Alloc_Fail_Left come back through a shared page, a child that does not exit normally
+# reports EC_FORK_DIED (no op returns it), and the lazily-built state is built by a fault-free run here first, so the
+# sweep fails the same allocations as before.
+enum EcFork { EC_FORK_DIED = 9999; }   # not a DrErrCode (those end at 99)
+var Ec_Fork_Op = 0;     # the op a child runs
+var Ec_Fork_Page = 0;   # one shared page: [ 0 ] the op's result, [ 8 ] Dr_Alloc_Calls, [ 16 ] Dr_Alloc_Fail_Left
+fn ec_forked(arg): i64 {
+    store64(Ec_Fork_Page, EC_FORK_DIED);
+    var pid = sys_fork();
+    if (pid < 0) { return EC_FORK_DIED; }
+    if (pid == 0) {
+        var rc = callptr(Ec_Fork_Op, arg);
+        store64(Ec_Fork_Page + 8, Dr_Alloc_Calls);
+        store64(Ec_Fork_Page + 16, Dr_Alloc_Fail_Left);
+        store64(Ec_Fork_Page, rc);
+        syscall(60, 0);
+    }
+    var st = 0;
+    if (sys_waitpid(pid, &st, 0) != pid) { return EC_FORK_DIED; }
+    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0)) { return EC_FORK_DIED; }
+    Dr_Alloc_Calls = load64(Ec_Fork_Page + 8);
+    Dr_Alloc_Fail_Left = load64(Ec_Fork_Page + 16);
+    return load64(Ec_Fork_Page);
+}
+# dr_alloc_sweep over fp(arg), each run in a child, after one fault-free run here builds the lazily-built state;
+# unpoisoned: it witnesses the failure codes, not lifetimes (each run's memory dies with its child)
+fn ec_sweep(fp, arg, out_n): i64 {
+    if (Ec_Fork_Page == 0) {
+        var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
+        if (pg <= 0) { return 0 - 2; }
+        Ec_Fork_Page = pg;
+    }
+    dr_alloc_fail_at(0);
+    if (callptr(fp, arg) != DR_OK) { return 0 - 1; }
+    Ec_Fork_Op = fp;
+    var pz = Dr_Alloc_Poison;
+    dr_alloc_set_poison(0);
+    var r = dr_alloc_sweep(&ec_forked, arg, out_n);
+    dr_alloc_set_poison(pz);
+    return r;
+}
 fn test_ec_oom() {
     Ec_Oom_Src = ec_pic(24, 16, 3, 1, 1, 8, 1, 11);
     var n = 0 - 1;
-    assert_eq(dr_alloc_sweep(&ec_oom_op, 60, &n), 0, "OOM sweep: a lossy 24x16 encode");
+    assert_eq(ec_sweep(&ec_oom_op, 60, &n), 0, "OOM sweep: a lossy 24x16 encode");
     assert(n > 20, "the sweep failed more than twenty allocations");
-    assert_eq(dr_alloc_sweep(&ec_oom_op, 0, &n), 0, "OOM sweep: the same encode lossless");
+    assert_eq(ec_sweep(&ec_oom_op, 0, &n), 0, "OOM sweep: the same encode lossless");
 }
 
 # ================================================================
@@ -952,15 +996,17 @@ fn test_ec_decide_rd() {
 # chunk) must code the same bytes as one that is not — nothing a trial allocated is read after it.
 fn test_ec_decide_poison() {
     var pic = ec_pic(72, 40, 3, 1, 1, 8, 3, 61);
+    var pz = Dr_Alloc_Poison;   # the suite's setting (main turns it on), restored below
     var bs = 3;
     while (bs <= 12) {
         Ec_Decide = EC_FIXED_ALL;
+        dr_alloc_set_poison(0);
         assert_eq(ec_run(pic, 90, bs), 0, "decided, unpoisoned: decoded = reconstruction");
         var n1 = Ec_Bytes;
         var t1 = Ec_Tu;
         dr_alloc_set_poison(1);
         var r2 = ec_run(pic, 90, bs);
-        dr_alloc_set_poison(0);
+        dr_alloc_set_poison(pz);
         assert_eq(r2, 0, "decided, poisoned: decoded = reconstruction");
         assert_eq(Ec_Bytes, n1, "the same length poisoned");
         var same = 1;
@@ -1002,9 +1048,9 @@ fn test_ec_decide_oom() {
     # trials' scratch, from the block arena)
     Ec_Oom_Src = ec_pic(8, 8, 3, 1, 1, 8, 1, 12);
     var n = 0 - 1;
-    assert_eq(dr_alloc_sweep(&ec_oom_op, 60, &n), 0, "OOM sweep: a decided lossy 8x8 encode");
+    assert_eq(ec_sweep(&ec_oom_op, 60, &n), 0, "OOM sweep: a decided lossy 8x8 encode");
     assert(n > 20, "the sweep failed more than twenty allocations");
-    assert_eq(dr_alloc_sweep(&ec_oom_op, 0, &n), 0, "OOM sweep: the same encode lossless");
+    assert_eq(ec_sweep(&ec_oom_op, 0, &n), 0, "OOM sweep: the same encode lossless");
     Ec_Decide = 0;
     return 0;
 }
@@ -1123,7 +1169,7 @@ fn test_ec_partition_oom() {
     Ec_Decide = AV1ENC_DECIDE_PARTITION;
     Ec_Oom_Src = ec_pic(16, 8, 3, 1, 1, 8, 1, 13);
     var n = 0 - 1;
-    assert_eq(dr_alloc_sweep(&ec_oom_op, 60, &n), 0, "OOM sweep: a partitioned lossy 16x8 encode");
+    assert_eq(ec_sweep(&ec_oom_op, 60, &n), 0, "OOM sweep: a partitioned lossy 16x8 encode");
     assert(n > 20, "the sweep failed more than twenty allocations");
     Ec_Decide = 0;
     return 0;
@@ -1144,6 +1190,8 @@ fn test_ec_decide_refusals() {
 
 fn main() {
     alloc_init();
+    # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
+    dr_alloc_set_poison(1);
     if (av1_tables_init() != DR_OK) { return 1; }
     test_group("keyframe encoder: lossless gives the source back — formats and bit depths");
     test_ec_lossless_formats();

@@ -149,9 +149,14 @@ fn mm_run(n, q, bs, decide): i64 {
         var rec = 0;
         var tu = av1_encoder_encode(enc, load64(Mm_Srcs + (k * 8)), &len, &rec, &e);
         if (tu == 0) { Mm_Err = e; return 0 - 1; }
-        store64(Mm_Tus + (k * 8), tu);
+        # the encoder's output is valid until its next call (0.8.10's memory bound): the run keeps copies
+        var tc = dr_alloc(len);
+        var rc = dr_frame_clone(rec, &e);
+        if ((tc == 0) || (rc == 0)) { Mm_Err = DR_ERR_OOM; return 0 - 1; }
+        dr_copy(tc, tu, len);
+        store64(Mm_Tus + (k * 8), tc);
         store64(Mm_Lens + (k * 8), len);
-        store64(Mm_Recs + (k * 8), rec);
+        store64(Mm_Recs + (k * 8), rc);
         k = k + 1;
     }
     var dec = av1_decoder_new(0);
@@ -654,16 +659,28 @@ fn mm_oom_op(q): i64 {
 }
 # the sweep re-runs the whole encode once per allocation, so its input is the smallest that reaches both modes: two
 # 16 x 16 pictures in 8x8 blocks (three with an inter neighbour), no motion search
+# an OOM sweep, unpoisoned: it witnesses the failure codes, not lifetimes, and its thousands of short-lived encoders
+# would each fill their arenas with poison at every frame start (0.8.10: av1_enc_inter's sweeps took 207 s
+# poisoned, 142 s not)
+fn mm_sweep(fp, arg, out_n): i64 {
+    var pz = Dr_Alloc_Poison;
+    dr_alloc_set_poison(0);
+    var r = dr_alloc_sweep(fp, arg, out_n);
+    dr_alloc_set_poison(pz);
+    return r;
+}
 fn test_mm_oom() {
     if (mm_seq(16, 16, 3, 1, 1, 8, 2) != 0) { assert(0, "pictures"); return 0; }
     Mm_Oom_D = AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_MOTION_MODE;
     var n = 0 - 1;
-    assert_eq(dr_alloc_sweep(&mm_oom_op, 120, &n), 0, "OOM sweep: two pictures with the motion modes");
+    assert_eq(mm_sweep(&mm_oom_op, 120, &n), 0, "OOM sweep: two pictures with the motion modes");
     assert(n > 30, "the sweep failed more than thirty allocations");
 }
 
 fn main() {
     alloc_init();
+    # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
+    dr_alloc_set_poison(1);
     if (av1_tables_init() != DR_OK) { return 1; }
     Mm_Srcs = dr_alloc(MM_MAX * 8);
     Mm_Tus = dr_alloc(MM_MAX * 8);

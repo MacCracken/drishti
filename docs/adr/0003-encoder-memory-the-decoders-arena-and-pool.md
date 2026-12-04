@@ -1,0 +1,73 @@
+# 0003 — Encoder memory: the decoder's arena and pool, and output valid until the next call
+
+**Status**: Accepted
+**Date**: 2026-12-03
+
+## Context
+
+[ADR 0002](0002-decoder-memory-frame-arena-and-pool.md) bounded the streaming decoder's memory in 0.8.5. The encoder
+(`av1_encoder_new` / `av1_encoder_encode`, 0.8.8) was left out: every frame it coded took its memory from the stdlib
+bump allocator, which never frees. Measured at 0.8.10's start, an encoder grew by about 1.5 MB a frame at 176x144
+deciding nothing, 3.2 MB at 352x288, and 7.7 to 28 MB a frame, still rising, deciding everything. Rate control
+(roadmap 0.8.10) needs long clips, and a 30-frame CIF clip deciding everything would have taken gigabytes.
+
+The encoder runs the decoder's per-frame machinery: `av1_frame_dec_new`, a tile, the frame end
+(`av1_frame_dec_finish`) and the 7.20 reference update (`av1_dpb_update`). Since 0.8.5 that machinery already
+distinguishes memory that dies with its frame from memory that outlives it. Only the encoder's own escapes were
+unmarked:
+- the sequence header, made from the first picture;
+- the two block arenas `av1_enc_new` created for every frame, whose chunks come straight from the global allocator.
+
+The 0.8.9 CI failure added urgency. The OOM sweeps re-ran whole encodes in one process, and the encoder's leak took
+one suite to 40 GB.
+
+## Decision
+
+**An encoder serves each frame's working memory from its own arena and its frames from its own pool, exactly as the
+streaming decoder does, and what it returns is valid until its next call.**
+
+- **One frame per call.** Every `av1_encoder_encode` call codes one frame, so the frame start is the start of the
+  call (`av1_encoder_frame_start`). The pool is swept and the eight reference slots' frames are rooted. The arena is
+  rewound, and so are the block and candidate arenas. The whole call is scoped to the arena (`dr_alloc_scope`) and
+  the pool (`dr_frame_pool_use`), which are restored on every return.
+- **Kept memory.** These outlive frames:
+  - the encoder's record, reference state, DPB, arenas and pool (`av1_encoder_new`, under `dr_persist`);
+  - the sequence header, copied into `AV1E_SEQBUF`;
+  - the slots' saved blocks, which are the decoder's own copies already.
+- **The block arenas belong to the encoder.** `av1_enc_new` now takes them as arguments instead of making two
+  per frame.
+- **The output contract.** The temporal unit and the reconstruction are valid until the next call on the same
+  encoder, refused or not. A caller that keeps them copies them: `dr_frame_clone` for a frame. `av1_encode_ivf`
+  returns all its reconstructions, so it copies each one. `av1_encode_keyframe` makes an encoder for one call, so its
+  output is never reclaimed.
+
+## Consequences
+
+- **Positive** — an encoder's memory is bounded. A clip settles once the reference ring holds distinct frames and the
+  arena reaches its high-water mark: by the sixth picture at 176x144 with motion and references, and by the eighth
+  deciding everything. After that, frames take nothing from the global allocator. Streams are byte-identical:
+  the md5 anchors hold, and so does every encoder case of `make conformance`. A test section holds the bound for
+  three configurations.
+- **Negative** — every allocation is zeroed by the arena. Bump memory came back zero for free, and large scratch
+  buffers that a small picture barely touches used to stay virtual. A real encode does not pay for it. Deciding
+  everything at 176x144 over three pictures takes 36.2 s against 0.8.9's 37.8 s, because the arena reuses memory the
+  leaking allocator kept taking fresh. The test suites do pay: their OOM sweeps create thousands of short-lived
+  encoders, and `av1_enc`'s sweeps peaked at 11 GB until each run was forked. A missed escape is a silent wrong
+  stream, not a crash. So the encoder suites run poisoned (0xA5 at every reset), and so does `enc-check` in
+  `make conformance`. A poisoned reset first filled its arena's whole chain. The search rewinds its arenas at every
+  trial, so that made a poisoned encode a third slower (47.5 s). Now a reset fills only what was handed out since the
+  last one (35.8 s). The OOM sweeps run unpoisoned: they witness failure codes, not lifetimes. Callers that kept
+  output across calls had to change: the suites' run helpers now copy what they keep.
+- **Neutral** — the frame arena's high-water mark includes per-frame scratch sized for the worst case (block records,
+  level storage, partition nodes). Holding that scratch in the encoder instead would shrink both the mark and the
+  zeroing.
+
+## Alternatives considered
+
+- **Copy every output into fresh memory** (keep the old contract). That costs a frame copy and a temporal-unit copy
+  per call, from the global allocator. The leak would stay, only smaller.
+- **An unbounded mode for tests.** The suites would then test an encoder that consumers do not use. Poisoning the
+  real one is the stronger check.
+- **Arenas per frame without a pool.** The reconstruction, CDEF and loop-restoration frames are a frame's largest
+  allocations, and the reference slots must keep some of them. Without a pool, each would need a whole-frame copy into
+  a slot-owned buffer.

@@ -237,6 +237,55 @@ fn test_dr_arena() {
     assert_eq(load64(q1 + 8), 0xA5A5A5A5A5A5A5A5, "poison: a reset fills the old memory with 0xA5");
     return 0;
 }
+# A poisoned reset fills only what was handed out since the last reset (0.8.10) and still leaves the WHOLE chain
+# reading 0xA5. The chain here: a 4096-byte chunk, then two requests past the chunk size, each a chunk of its own
+# (5000 and 6000 bytes). Each witness below is a word that one wrong reset leaves holding what was written there.
+fn test_dr_arena_poison_span() {
+    var pz = Dr_Alloc_Poison;
+    var a5 = 0xA5A5A5A5A5A5A5A5;
+    dr_alloc_set_poison(0);
+    var a = dr_arena_new(4096);
+    # cycle 1, unpoisoned, over all three chunks
+    var p1 = dr_arena_alloc(a, 4000);   # the first chunk (4096 bytes)
+    var p2 = dr_arena_alloc(a, 5000);   # 96 bytes left: the second, 5000 bytes
+    var p3 = dr_arena_alloc(a, 6000);   # the third, 6000 bytes
+    store64(p2 + 4992, 22);
+    store64(p3 + 5992, 33);
+    dr_arena_reset(a);
+    assert_eq(load64(p3 + 5992), 33, "poisoning off: a reset leaves the old memory as it was");
+    # cycle 2 reaches the first chunk only, then a POISONED reset: the last reset did not poison, so the whole chain
+    dr_alloc_set_poison(1);
+    var q1 = dr_arena_alloc(a, 100);
+    assert_eq(q1, p1, "the first allocation after a reset is the first chunk's");
+    store64(q1 + 92, 44);
+    dr_arena_reset(a);
+    assert_eq(load64(q1 + 92), a5, "poisoned reset: what was handed out reads 0xA5");
+    assert_eq(load64(p2 + 4992), a5, "...and, the last reset unpoisoned, a chunk the cycle never reached does too");
+    assert_eq(load64(p3 + 5992), a5, "...to the end of the chain");
+    # cycle 3 ends in the second chunk, its last word handed out: every chunk before the current one is filled whole,
+    # the current one to the bump pointer
+    var r1 = dr_arena_alloc(a, 4000);
+    var r2 = dr_arena_alloc(a, 5000);
+    assert_eq(r2, p2, "the chain is walked in order: the 5000-byte request reuses the second chunk");
+    store64(r1 + 3992, 55);   # the first chunk's last handed-out word
+    store64(r2, 66);          # the current chunk's first
+    store64(r2 + 4992, 77);   # ...and its last, just below the bump pointer
+    dr_arena_reset(a);
+    assert_eq(load64(r1 + 3992), a5, "poisoned again: a chunk before the current one is filled");
+    assert_eq(load64(r2), a5, "...the current one from its start");
+    assert_eq(load64(r2 + 4992), a5, "...to the bump pointer");
+    assert_eq(load64(p3 + 5992), a5, "...and the chunk past it still reads 0xA5 from the reset before");
+    dr_arena_reset(a);   # nothing handed out since the last reset: nothing to fill
+    assert_eq(load64(r2 + 4992), a5, "a reset with nothing handed out leaves the chain poisoned");
+    # the span, not the chain (what keeps poisoning cheap): a stale write past what was handed out is not refilled
+    store64(p3 + 5992, 88);   # the third chunk, unreached since cycle 1
+    var s1 = dr_arena_alloc(a, 8);
+    dr_arena_reset(a);
+    assert_eq(load64(s1), a5, "a cycle of one word: that word is filled");
+    assert_eq(load64(p3 + 5992), 88, "...and a word past the span is not touched");
+    dr_alloc_set_poison(pz);
+    return 0;
+}
 fn test_dr_alloc_scope() {
     var a = dr_arena_new(65536);
     var g0 = dr_alloc_global_bytes();
@@ -292,6 +341,7 @@ fn main() {
     test_dr_alloc_sweep();
     test_group("frame arena and allocation scope");
     test_dr_arena();
+    test_dr_arena_poison_span();
     test_dr_alloc_scope();
     return assert_summary();
 }

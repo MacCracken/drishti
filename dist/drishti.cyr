@@ -108,7 +108,7 @@ var Dr_Alloc_Fail_Left = 0;   # 0 = off; else the countdown to the failing call
 var Dr_Alloc_Calls = 0;       # dr_alloc / dr_alloc_keep calls since the last dr_alloc_fail_at
 var Dr_Alloc_Arena = 0;       # the scope's DrArena (0 = no scope: the global allocator)
 var Dr_Alloc_Persist = 0;     # > 0: inside dr_persist_begin / end, dr_alloc bypasses the arena
-var Dr_Alloc_Poison = 0;      # 1: dr_arena_reset fills its chunks with 0xA5 first (a stale pointer reads garbage)
+var Dr_Alloc_Poison = 0;      # 1: dr_arena_reset fills what it frees with 0xA5 first (a stale pointer reads garbage)
 var Dr_Alloc_Global = 0;      # bytes drishti has taken from the global allocator (arena chunks included)
 # 1 when this call must fail (counts it)
 fn dr_alloc_inject(): i64 {
@@ -188,7 +188,8 @@ enum DrArenaOff {
     DR_ARENA_PTR   = 16;   # the bump pointer in it
     DR_ARENA_END   = 24;   # its end
     DR_ARENA_CHUNK = 32;   # the chunk size
-    DR_ARENA_SIZE  = 40;   # bytes
+    DR_ARENA_CLEAN = 40;   # 1: the last reset poisoned, so the chain past what was used since reads 0xA5
+    DR_ARENA_SIZE  = 48;   # bytes
 }
 fn dr_arena_new(chunk_size): i64 {
     var a = dr_alloc_keep(DR_ARENA_SIZE);   # DR_ARENA_SIZE bytes
@@ -235,14 +236,28 @@ fn dr_arena_alloc(a, size): i64 {
     dr_fill(p, 0, sz);
     return p;
 }
-# everything allocated from the arena is dead from here (poisoned first when Dr_Alloc_Poison is on)
+# everything allocated from the arena is dead from here (poisoned first when Dr_Alloc_Poison is on). After a poisoned
+# reset the WHOLE chain reads 0xA5, but only what was handed out since the last reset is filled: the current chunk
+# only moves forward along the chain between resets (a new chunk is linked in right after it), so that is every
+# chunk before the current one, and the current one below the bump pointer. The rest still reads 0xA5 when the last
+# reset poisoned too (DR_ARENA_CLEAN); otherwise the whole chain is filled. Filling the whole chain at every reset
+# made a poisoned encode a third slower: the encoder's search rewinds its block arena at every trial and its
+# candidate arena at every candidate.
 fn dr_arena_reset(a): i64 {
     if (a == 0) { return 0; }
-    var ch = load64(a + DR_ARENA_FIRST);
     if (Dr_Alloc_Poison != 0) {
-        var c = ch;
-        while (c != 0) { dr_fill(c + 16, 0xA5, load64(c + 8)); c = load64(c); }
+        var c = load64(a + DR_ARENA_FIRST);
+        var cur = load64(a + DR_ARENA_CUR);
+        if (load64(a + DR_ARENA_CLEAN) == 0) {
+            while (c != 0) { dr_fill(c + 16, 0xA5, load64(c + 8)); c = load64(c); }
+        } else {
+            if (cur != 0) {
+                while (c != cur) { dr_fill(c + 16, 0xA5, load64(c + 8)); c = load64(c); }
+                dr_fill(cur + 16, 0xA5, load64(a + DR_ARENA_PTR) - (cur + 16));
+            }
+        }
     }
+    store64(a + DR_ARENA_CLEAN, Dr_Alloc_Poison != 0);
     store64(a + DR_ARENA_CUR, 0);
     store64(a + DR_ARENA_PTR, 0);
     store64(a + DR_ARENA_END, 0);
@@ -1745,6 +1760,26 @@ fn dr_frame_plane_stride(f, p): i64 { return load64(f + DR_FRAME_PLANE_STRIDE + 
 # (output crop, superres, loop restoration) uses dr_frame_plane_width/height instead.
 fn dr_frame_plane_alloc_w(f, p): i64 { return load64(f + DR_FRAME_PLANE_AW + (p * 8)); }
 fn dr_frame_plane_alloc_h(f, p): i64 { return load64(f + DR_FRAME_PLANE_AH + (p * 8)); }
+
+# A new frame in f's format (size, planes, subsampling, depth, border) holding f's VISIBLE samples (0.8.10) — the copy
+# a caller keeps of a frame whose owner reuses it: a streaming encoder's reconstruction is valid until its next call.
+# It comes from the active frame pool, if any (dr_frame_new). 0 with *out_err as dr_frame_new gives it.
+fn dr_frame_clone(f, out_err): i64 {
+    var g = dr_frame_new(dr_frame_width(f), dr_frame_height(f), dr_frame_num_planes(f), dr_frame_subx(f),
+      dr_frame_suby(f), dr_frame_bit_depth(f), dr_frame_border(f), out_err);
+    if (g == 0) { return 0; }
+    var p = 0;
+    while (p < dr_frame_num_planes(f)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            dr_copy(dr_frame_plane_ptr(g, p) + ((y * dr_frame_plane_stride(g, p)) * 2),
+              dr_frame_plane_ptr(f, p) + ((y * dr_frame_plane_stride(f, p)) * 2), dr_frame_plane_width(f, p) * 2);
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return g;
+}
 
 # 1 when the w x h block at plane-local (x, y) lies inside the memory plane p OWNS — x in [0, alloc_w + border - w],
 # y in [0, alloc_h + border - h] (each plane is allocated (alloc + 2 * border) square-on, origin at (border, border)).
@@ -33607,8 +33642,9 @@ enum Av1EncRec {
 
 # The context for coding src under sequence s / frame header fh, deciding what decide says: a quantizer per plane at
 # base_q_idx with the plane's deltas, the transform scratch, the record and level storage one block of the superblock
-# size needs, the block scratch, and when deciding the estimator and the RD multiplier. 0 on OOM.
-fn av1_enc_new(src, s, fh, decide): i64 {
+# size needs, the block scratch, and when deciding the estimator and the RD multiplier. 0 on OOM. barena and carena are
+# the block and candidate arenas its passes rewind (av1_encoder_new's, kept for the encoder's life: 0.8.10).
+fn av1_enc_new(src, s, fh, decide, barena, carena): i64 {
     var ec = dr_alloc(AV1EC_SIZE);
     if (ec == 0) { return 0; }
     store64(ec + AV1EC_SRC, src);
@@ -33626,9 +33662,8 @@ fn av1_enc_new(src, s, fh, decide): i64 {
     var mi = av1_modeinfo_new();
     var nb = dr_alloc(6 * 8);
     var mj = dr_alloc(13 * 8);
-    var arena = dr_arena_new(1 << 18);              # 256 KiB chunks
-    if ((ctx == 0) || (blk == 0) || (mi == 0) || (nb == 0) || (mj == 0) || (arena == 0)) { return 0; }
-    store64(ec + AV1EC_ARENA, arena);
+    if ((ctx == 0) || (blk == 0) || (mi == 0) || (nb == 0) || (mj == 0) || (barena == 0)) { return 0; }
+    store64(ec + AV1EC_ARENA, barena);
     var fb = av1_blockinfo_new();
     var st = dr_alloc(5 * 8);
     var gmv = dr_alloc(16);
@@ -33651,7 +33686,6 @@ fn av1_enc_new(src, s, fh, decide): i64 {
     var txc = dr_alloc(64 * 8);
     var dq = dr_alloc(3 * 8);
     var top = dr_alloc(AV1ENC_TOPY * 5 * 8);
-    var carena = dr_arena_new(1 << 16);             # 64 KiB chunks
     if ((pred == 0) || (blv == 0) || (txc == 0) || (dq == 0) || (top == 0) || (carena == 0)) { return 0; }
     store64(ec + AV1EC_CARENA, carena);
     store64(ec + AV1EC_NODES, 0);
@@ -36739,11 +36773,23 @@ fn av1_enc_tile(tile, ec, target): i64 {
 # frame is the picture a conforming decoder outputs, and an inter frame's prediction reads the very reference frames
 # the decoder's does. make conformance holds that against aomdec and dav1d.
 #
-# MEMORY: like av1_encode_keyframe, a frame's encode allocates from dr_alloc and never frees — the encoder grows with
-# the frames it codes (roadmap 0.8.10: the encoder's memory bound, ADR 0002's arena and frame pool on the encode side).
+# MEMORY (0.8.10), as the streaming decoder's (ADR 0002, docs/architecture/001): drishti's allocator never frees, and
+# an encoder that took everything from it grew by every frame it coded — 1.5 MB a frame at 176x144 deciding nothing,
+# 7.7 to 28 MB and rising deciding everything. Now an encoder owns its memory, and a long clip settles at a fixed
+# footprint:
+#   - while av1_encoder_encode runs, every allocation is served from the encoder's ARENA (dr_alloc_scope), rewound at
+#     the start of each call: a frame's header, tile, grids, CDF contexts, coder, block records and temporal unit are
+#     dead by then;
+#   - every frame it makes (the reconstruction, the CDEF / loop-restoration frames) comes from its frame POOL; at the
+#     start of each call the pool keeps only the eight reference slots' frames, and the rest is reused;
+#   - what outlives a frame is kept: the encoder's record, reference state and DPB (av1_encoder_new, under
+#     dr_persist), the reference slots' saved blocks (the slots' own copies, as the decoder's), the sequence header
+#     (copied into AV1E_SEQBUF), the block and candidate arenas av1_enc_new's passes rewind, the lazily-built tables.
+# The returned temporal unit and reconstruction are therefore valid until the NEXT av1_encoder_encode call on the
+# same encoder; consume them, or copy them (dr_frame_clone), before then. av1_encode_ivf copies its reconstructions.
 # ================================================================
 enum Av1EncoderOff {
-    AV1E_SEQ    = 0;      # the sequence header, made from the first picture (0 before it)
+    AV1E_SEQ    = 0;      # the sequence header, made from the first picture (0 before it; AV1E_SEQBUF once kept)
     AV1E_REFS   = 8;      # the reference state (Av1RefState) every frame header is written against
     AV1E_DPB    = 16;     # the reference frames (Av1Dpb)
     AV1E_COUNT  = 24;     # pictures encoded
@@ -36753,7 +36799,13 @@ enum Av1EncoderOff {
     AV1E_DECIDE = 56;     # AV1ENC_DECIDE_* bits: the key frame takes 1-16, the inter frames 32-256
     AV1E_ERR    = 64;     # DR_OK, or the failure that ended the encoder (sticky: av1_encoder_encode)
     AV1E_LF     = 72;     # 4 i64: the last frame's loop_filter_level[ 0..3 ], where the next search starts
-    AV1E_SIZE   = 104;
+    # memory (0.8.10) — see "MEMORY" above
+    AV1E_ARENA  = 104;    # the DrArena every frame's working memory comes from, reset at each call
+    AV1E_POOL   = 112;    # the DrFramePool every frame the encoder makes comes from, swept at each call
+    AV1E_SEQBUF = 120;    # the encoder's own copy of its sequence header (AV1_SEQ_SIZE bytes, kept)
+    AV1E_BARENA = 128;    # av1_enc_new's block arena (256 KiB chunks)
+    AV1E_CARENA = 136;    # and its candidate arena (64 KiB chunks)
+    AV1E_SIZE   = 144;
 }
 
 # An encoder coding at base_q_idx (0..255; 0 = lossless), at 64x64 superblocks (sb128 0) or 128x128 (sb128 1), in
@@ -36773,10 +36825,28 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
+    dr_persist_begin();   # the encoder and everything it owns outlive every frame (and any enclosing scope)
+    var e = av1_encoder_new_in(base_q_idx, block_size, sb128, decide);
+    dr_persist_end();
+    if (e == 0) { store64(out_err, DR_ERR_OOM); }
+    return e;
+}
+fn av1_encoder_new_in(base_q_idx, block_size, sb128, decide): i64 {
     var e = dr_alloc(AV1E_SIZE);
     var refs = av1_ref_state_new();
     var dpb = av1_dpb_new();
-    if ((e == 0) || (refs == 0) || (dpb == 0)) { store64(out_err, DR_ERR_OOM); return 0; }
+    if ((e == 0) || (refs == 0) || (dpb == 0)) { return 0; }
+    var arena = dr_arena_new(1 << 20);   # 1 MiB chunks
+    var pool = dr_frame_pool_new();
+    var seqbuf = dr_alloc(AV1_SEQ_SIZE);
+    var barena = dr_arena_new(1 << 18);  # 256 KiB chunks
+    var carena = dr_arena_new(1 << 16);  # 64 KiB chunks
+    if ((arena == 0) || (pool == 0) || (seqbuf == 0) || (barena == 0) || (carena == 0)) { return 0; }
+    store64(e + AV1E_ARENA, arena);
+    store64(e + AV1E_POOL, pool);
+    store64(e + AV1E_SEQBUF, seqbuf);
+    store64(e + AV1E_BARENA, barena);
+    store64(e + AV1E_CARENA, carena);
     store64(e + AV1E_SEQ, 0);
     store64(e + AV1E_REFS, refs);
     store64(e + AV1E_DPB, dpb);
@@ -36862,7 +36932,7 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
       | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_COMPOUND_TYPE
       | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE);
     if (intra) { decide = load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_ALL; }
-    var ec = av1_enc_new(src, s, fh, decide);
+    var ec = av1_enc_new(src, s, fh, decide, load64(e + AV1E_BARENA), load64(e + AV1E_CARENA));
     var ncc = av1_ncdf_new();
     var cc = av1_ccdf_new(av1_coeff_cdf_qbucket(av1_fh_base_q_idx(fh)));
     var enc = av1_sym_enc_init(4096, av1_fh_disable_cdf_update(fh));
@@ -37481,13 +37551,38 @@ fn av1_enc_ref_structure(fh, e, k): i64 {
 # UNSUPPORTED for a frame needing more than one tile, OOM. A refused picture — a bad argument, a picture out of the
 # first's format, a first picture no sequence header or key frame header can be made for — leaves the encoder as it
 # was. A failure while coding a frame is STICKY, as the streaming decoder's are: the reference state may be part-way
-# through its update, so that call and every later one return it.
+# through its update, so that call and every later one return it. The temporal unit and reconstruction it returns are
+# valid until the next call on the same encoder (MEMORY above).
 fn av1_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
     store64(out_len, 0);
     store64(out_recon, 0);
     store64(out_err, DR_OK);
     if ((e == 0) || (src == 0)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     if (load64(e + AV1E_ERR) != DR_OK) { store64(out_err, load64(e + AV1E_ERR)); return 0; }
+    # the encoder's memory scope for the length of the call (MEMORY above), restored on every return
+    av1_encoder_frame_start(e);
+    var prev_arena = dr_alloc_scope(load64(e + AV1E_ARENA));
+    var prev_pool = dr_frame_pool_use(load64(e + AV1E_POOL));
+    var tu = av1_encoder_encode_in(e, src, out_len, out_recon, out_err);
+    dr_frame_pool_use(prev_pool);
+    dr_alloc_scope(prev_arena);
+    return tu;
+}
+# The frame start: everything the arena served is dead, and every pooled frame no reference slot holds is free again
+# (poisoned first when dr_alloc_set_poison is on, so a stale pointer reads garbage).
+fn av1_encoder_frame_start(e): i64 {
+    var pool = load64(e + AV1E_POOL);
+    dr_frame_pool_sweep(pool);
+    var dpb = load64(e + AV1E_DPB);
+    var i = 0;
+    while (i < AV1_NUM_REF_FRAMES) { dr_frame_pool_root(pool, av1_dpb_frame(dpb, i)); i = i + 1; }
+    dr_frame_pool_poison_free(pool);
+    dr_arena_reset(load64(e + AV1E_ARENA));
+    dr_arena_reset(load64(e + AV1E_BARENA));
+    dr_arena_reset(load64(e + AV1E_CARENA));
+    return 0;
+}
+fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     var count = load64(e + AV1E_COUNT);
     var q = load64(e + AV1E_QIDX);
     var s = load64(e + AV1E_SEQ);
@@ -37496,7 +37591,11 @@ fn av1_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
     if (count == 0) {
         s = av1_enc_seq_for(src, load64(e + AV1E_SB128), load64(e + AV1E_DECIDE), out_err);
         if (s == 0) { return 0; }
-        store64(e + AV1E_SEQ, s);                        # until a picture is coded, each first picture makes its own
+        # the encoder's own copy: the record is arena memory, and the sequence outlives every frame. Until a picture
+        # is coded, each first picture makes its own.
+        dr_copy(load64(e + AV1E_SEQBUF), s, AV1_SEQ_SIZE);
+        s = load64(e + AV1E_SEQBUF);
+        store64(e + AV1E_SEQ, s);
         fh = av1_fh_init_key(s, q, &err);
     } else {
         if (av1_enc_same_format(s, src) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
@@ -37542,7 +37641,8 @@ fn av1_encode_keyframe(src, base_q_idx, block_size, sb128, decide, out_len, out_
 
 # The pictures srcs[0..count) (count >= 1 DrFrame pointers) encoded by one encoder as a standalone IVF file (DKIF,
 # AV01, the first picture's size, a 30 / 1 timebase, frame k at pts k), its length at *out_len; each picture's
-# reconstruction at out_recons[k] when out_recons is not 0. 0 on error, DR_ERR_* at *out_err (BOUNDS for count < 1).
+# reconstruction at out_recons[k] when out_recons is not 0 (each a copy, the caller's for good: dr_frame_clone). 0 on
+# error, DR_ERR_* at *out_err (BOUNDS for count < 1).
 fn av1_encode_ivf(srcs, count, base_q_idx, block_size, sb128, decide, out_len, out_recons, out_err): i64 {
     store64(out_len, 0);
     store64(out_err, DR_OK);
@@ -37559,7 +37659,12 @@ fn av1_encode_ivf(srcs, count, base_q_idx, block_size, sb128, decide, out_len, o
         var recon = 0;
         var tu = av1_encoder_encode(e, load64(srcs + (k * 8)), &n, &recon, out_err);
         if (tu == 0) { return 0; }
-        if (out_recons != 0) { store64(out_recons + (k * 8), recon); }
+        if (out_recons != 0) {
+            # the encoder's reconstruction lives until its next call (MEMORY above): the caller's is a copy
+            var cp = dr_frame_clone(recon, out_err);
+            if (cp == 0) { return 0; }
+            store64(out_recons + (k * 8), cp);
+        }
         var rc = dr_ivf_write_frame(iw, tu, n, k);
         if (rc != DR_OK) { store64(out_err, rc); return 0; }
         k = k + 1;

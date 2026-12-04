@@ -97,7 +97,7 @@ var Dr_Alloc_Fail_Left = 0;   # 0 = off; else the countdown to the failing call
 var Dr_Alloc_Calls = 0;       # dr_alloc / dr_alloc_keep calls since the last dr_alloc_fail_at
 var Dr_Alloc_Arena = 0;       # the scope's DrArena (0 = no scope: the global allocator)
 var Dr_Alloc_Persist = 0;     # > 0: inside dr_persist_begin / end, dr_alloc bypasses the arena
-var Dr_Alloc_Poison = 0;      # 1: dr_arena_reset fills its chunks with 0xA5 first (a stale pointer reads garbage)
+var Dr_Alloc_Poison = 0;      # 1: dr_arena_reset fills what it frees with 0xA5 first (a stale pointer reads garbage)
 var Dr_Alloc_Global = 0;      # bytes drishti has taken from the global allocator (arena chunks included)
 # 1 when this call must fail (counts it)
 fn dr_alloc_inject(): i64 {
@@ -177,7 +177,8 @@ enum DrArenaOff {
     DR_ARENA_PTR   = 16;   # the bump pointer in it
     DR_ARENA_END   = 24;   # its end
     DR_ARENA_CHUNK = 32;   # the chunk size
-    DR_ARENA_SIZE  = 40;   # bytes
+    DR_ARENA_CLEAN = 40;   # 1: the last reset poisoned, so the chain past what was used since reads 0xA5
+    DR_ARENA_SIZE  = 48;   # bytes
 }
 fn dr_arena_new(chunk_size): i64 {
     var a = dr_alloc_keep(DR_ARENA_SIZE);   # DR_ARENA_SIZE bytes
@@ -224,14 +225,28 @@ fn dr_arena_alloc(a, size): i64 {
     dr_fill(p, 0, sz);
     return p;
 }
-# everything allocated from the arena is dead from here (poisoned first when Dr_Alloc_Poison is on)
+# everything allocated from the arena is dead from here (poisoned first when Dr_Alloc_Poison is on). After a poisoned
+# reset the WHOLE chain reads 0xA5, but only what was handed out since the last reset is filled: the current chunk
+# only moves forward along the chain between resets (a new chunk is linked in right after it), so that is every
+# chunk before the current one, and the current one below the bump pointer. The rest still reads 0xA5 when the last
+# reset poisoned too (DR_ARENA_CLEAN); otherwise the whole chain is filled. Filling the whole chain at every reset
+# made a poisoned encode a third slower: the encoder's search rewinds its block arena at every trial and its
+# candidate arena at every candidate.
 fn dr_arena_reset(a): i64 {
     if (a == 0) { return 0; }
-    var ch = load64(a + DR_ARENA_FIRST);
     if (Dr_Alloc_Poison != 0) {
-        var c = ch;
-        while (c != 0) { dr_fill(c + 16, 0xA5, load64(c + 8)); c = load64(c); }
+        var c = load64(a + DR_ARENA_FIRST);
+        var cur = load64(a + DR_ARENA_CUR);
+        if (load64(a + DR_ARENA_CLEAN) == 0) {
+            while (c != 0) { dr_fill(c + 16, 0xA5, load64(c + 8)); c = load64(c); }
+        } else {
+            if (cur != 0) {
+                while (c != cur) { dr_fill(c + 16, 0xA5, load64(c + 8)); c = load64(c); }
+                dr_fill(cur + 16, 0xA5, load64(a + DR_ARENA_PTR) - (cur + 16));
+            }
+        }
     }
+    store64(a + DR_ARENA_CLEAN, Dr_Alloc_Poison != 0);
     store64(a + DR_ARENA_CUR, 0);
     store64(a + DR_ARENA_PTR, 0);
     store64(a + DR_ARENA_END, 0);

@@ -105,9 +105,14 @@ fn ct_run(n, q, bs, decide): i64 {
         var rec = 0;
         var tu = av1_encoder_encode(enc, load64(Ct_Srcs + (k * 8)), &len, &rec, &e);
         if (tu == 0) { Ct_Err = e; return 0 - 1; }
-        store64(Ct_Tus + (k * 8), tu);
+        # the encoder's output is valid until its next call (0.8.10's memory bound): the run keeps copies
+        var tc = dr_alloc(len);
+        var rc = dr_frame_clone(rec, &e);
+        if ((tc == 0) || (rc == 0)) { Ct_Err = DR_ERR_OOM; return 0 - 1; }
+        dr_copy(tc, tu, len);
+        store64(Ct_Tus + (k * 8), tc);
         store64(Ct_Lens + (k * 8), len);
-        store64(Ct_Recs + (k * 8), rec);
+        store64(Ct_Recs + (k * 8), rc);
         k = k + 1;
     }
     var dec = av1_decoder_new(0);
@@ -581,7 +586,13 @@ fn ct_oom_sweep(op, q, out_n): i64 {
     dr_alloc_fail_at(0);
     if (callptr(op, q) != DR_OK) { return 0 - 1; }
     Ct_Fork_Op = op;
-    return dr_alloc_sweep(&ct_forked, q, out_n);
+    # unpoisoned: it witnesses the failure codes, not lifetimes (each run's memory dies with its child), and its
+    # short-lived encoders would each poison their arenas at every frame start (0.8.10: 207 s poisoned, 142 s not)
+    var pz = Dr_Alloc_Poison;
+    dr_alloc_set_poison(0);
+    var r = dr_alloc_sweep(&ct_forked, q, out_n);
+    dr_alloc_set_poison(pz);
+    return r;
 }
 # the sweep re-runs the whole encode once per allocation, so its input is the smallest that reaches the compound types:
 # three 16 x 16 pictures (the third the first with two references), no motion search
@@ -595,6 +606,8 @@ fn test_ct_oom() {
 
 fn main() {
     alloc_init();
+    # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
+    dr_alloc_set_poison(1);
     if (av1_tables_init() != DR_OK) { return 1; }
     Ct_Srcs = dr_alloc(CT_MAX * 8);
     Ct_Tus = dr_alloc(CT_MAX * 8);

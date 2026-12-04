@@ -4,6 +4,93 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 1: the encoder's memory bound — a clip settles at a fixed footprint
+
+**An encoder's memory is bounded.** drishti's allocator never frees, and an encoder took everything it allocated from
+it. Measured at the start of 0.8.10, it grew by 1.5 MB a frame at 176x144 deciding nothing, 3.2 MB at 352x288, and
+7.7 to 28 MB a frame, still rising, deciding everything. Now an encoder does what the streaming decoder has done since
+0.8.5 ([ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md); this one is
+[ADR 0003](docs/adr/0003-encoder-memory-the-decoders-arena-and-pool.md)):
+- **Each `av1_encoder_encode` call is scoped** to the encoder's arena (`dr_alloc_scope`) and frame pool
+  (`dr_frame_pool_use`). Its start is the frame start (`av1_encoder_frame_start`): the pool is swept, the eight
+  reference slots' frames are rooted, and the arena is rewound (poisoned first when poisoning is on), as are the
+  block and candidate arenas.
+- **What outlives a frame is kept:** the encoder itself (`av1_encoder_new`, under `dr_persist`), its sequence header
+  (copied into `AV1E_SEQBUF`), and the block and candidate arenas, which `av1_enc_new` used to make for every frame
+  and now takes as arguments. The reference slots' saved blocks were already their own copies.
+- **The output contract:** the temporal unit and reconstruction a call returns are valid until the next call on the
+  same encoder, refused or not. `av1_encode_ivf` copies each reconstruction it returns with the new `dr_frame_clone`
+  (`src/frame.cyr`: a frame's visible samples in a new frame of its format). `av1_encode_keyframe`'s encoder is never
+  called again, so its output stays valid.
+
+**Measured:** a clip settles once the reference ring holds distinct frames and the arena has reached its high-water
+mark: at 176x144 with motion and references by the sixth picture, deciding everything by the eighth. From then on a
+frame takes nothing from the global allocator. Every stream is byte-identical: the md5 anchors hold, and so does every
+encoder case of `make conformance`.
+
+**The gate:**
+- A new `av1_enc_inter` section, *the memory bound*. One encoder codes twelve pictures (64x48 deciding nothing, and
+  with motion and references; 32x16 deciding everything). The encodes from the ninth picture on take no memory, and
+  every frame decodes at once to its reconstruction.
+- **The encoder suites run poisoned** (`dr_alloc_set_poison(1)` in all five), and so does `enc-check`, so
+  `make conformance`'s encoder cases do too. A pointer an encoder kept past its next call reads 0xA5, and the
+  decode = reconstruction checks fail.
+- The suites' run helpers (`ie_run`, `ct_run`, `mm_run`, `lt_run`) and two `av1_enc_inter` tests that kept output
+  across calls now keep copies. `test_ie_ivf` codes five pictures, so the encoder has reused two reconstructions'
+  frames before the end.
+- **Witnessed** by five mutants, each killed by the new section or the poisoned suite:
+  - no arena reset: 2 MB a frame after settling;
+  - no pool sweep: 279 KB a frame;
+  - no reference-frame roots: decodes stop matching reconstructions;
+  - the sequence header left in the arena: a crash;
+  - `av1_encode_ivf` returning its reconstructions uncopied: caught by the five-picture IVF test.
+
+  An unmutated copy passes.
+
+**Found on the way:**
+- **The arena's zeroing costs the suites.** Fresh bump memory came back zero for nothing, and large scratch that a
+  small picture barely touches stayed virtual. The arena zeroes every allocation, as the decoder's does. That is
+  negligible in a real encode (milliseconds a frame), but in the suites:
+  - the OOM sweeps' thousands of short-lived encoders now kept all their scratch resident (`av1_enc` 6.9 → 11 GB);
+  - poisoning their arenas made them half again as slow (`av1_enc_inter`'s sweeps: 207 s poisoned, 142 s not),
+    when a poisoned reset still filled its arena's whole chain (next item).
+
+  So every encoder sweep runs unpoisoned: it witnesses failure codes, not lifetimes. `av1_enc`'s sweeps run each
+  encode in a forked child, as `av1_enc_inter`'s and `av1_enc_comp`'s do: peak 8 GB → 15 MB, with the same allocation
+  counts (422, 338, 3397, 1656, 424). `av1_enc_inter`'s seven sweeps run in the background, one child process each,
+  while the rest of the suite runs. The suite now takes 135 s, against 231 s before the bite and `make test`'s 300 s
+  limit.
+- **Poisoning cost an encode a third of its time; it now costs nothing measurable.** `make conformance` first ran in
+  162 minutes, against 121 at 0.8.9. Timed on one 176x144 clip deciding everything over three pictures, the encode
+  took:
+  - 37.8 s at 0.8.9;
+  - 36.2 s now, unpoisoned (the arena reuses memory the leaking allocator kept taking fresh);
+  - 47.5 s poisoned.
+
+  A poisoned reset filled its arena's whole chain, and the search rewinds its block arena at every trial and its
+  candidate arena at every candidate. `dr_arena_reset` now fills only what was handed out since the last reset: every
+  chunk before the current one (the current chunk only moves forward between resets), and the current one up to the
+  bump pointer. The rest of the chain still reads 0xA5 from the reset before. When that reset was not poisoned, the
+  whole chain is filled (`DR_ARENA_CLEAN`). Either way, after a poisoned reset the whole chain reads 0xA5, as
+  before. The same encode poisoned: 35.8 s, with the same bytes. A new test, `test_dr_arena_poison_span`
+  (`tests/drishti.tcyr`), kills six mutants:
+  - the flag ignored;
+  - the flag always set;
+  - the earlier chunks skipped;
+  - the current chunk skipped;
+  - the current chunk filled a word short;
+  - the old whole-chain fill, caught by a stale word past the span that must stay untouched.
+- **A test's settle point is its sequence's.** One 32x16 clip deciding everything needs a ninth pooled frame at its
+  eighth picture (38,600 bytes, once), while a probe's different clip settled two pictures earlier.
+
+**Gates:**
+- `make test`: 53 suites, 36,995 assertions (+22 since the 0.8.9 cut), in 447 s.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: 7709 matched / 0 known-gap / 0 regressed, in 120 minutes. It took 162 minutes before the
+  poisoning fix and 121 at 0.8.9.
+
 ### Fixed — CI: the encoder suites' OOM sweeps run each encode in a child process (CI red since 0.8.9 bite 3)
 
 **CI had failed on every push since 0.8.9 bite 3** (`33f84a6`; bite 2 was the last green run). Each time, GitHub's

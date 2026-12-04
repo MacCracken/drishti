@@ -103,6 +103,14 @@ fn ie_copy(f): i64 {
     return g;
 }
 
+# a copy of the len bytes at tu: what a test keeps of an encoder's temporal unit past its next call (0.8.10)
+fn ie_keep_tu(tu, len): i64 {
+    var c = dr_alloc(len);
+    if (c == 0) { return 0; }
+    dr_copy(c, tu, len);
+    return c;
+}
+
 enum IeConst { IE_MAX = 24; }   # pictures a sequence below may hold (the reference tests use 21)
 var Ie_Tus = 0;       # IE_MAX temporal unit pointers of the last ie_run
 var Ie_Lens = 0;      # their lengths
@@ -122,9 +130,14 @@ fn ie_run(srcs, n, q, bs): i64 {
         var rec = 0;
         var tu = av1_encoder_encode(enc, load64(srcs + (k * 8)), &len, &rec, &e);
         if (tu == 0) { Ie_Err = e; return 0 - 1; }
-        store64(Ie_Tus + (k * 8), tu);
+        # the encoder's output is valid until its next call (0.8.10's memory bound): the run keeps copies
+        var tc = dr_alloc(len);
+        var rc = dr_frame_clone(rec, &e);
+        if ((tc == 0) || (rc == 0)) { Ie_Err = DR_ERR_OOM; return 0 - 1; }
+        dr_copy(tc, tu, len);
+        store64(Ie_Tus + (k * 8), tc);
         store64(Ie_Lens + (k * 8), len);
-        store64(Ie_Recs + (k * 8), rec);
+        store64(Ie_Recs + (k * 8), rc);
         k = k + 1;
     }
     var dec = av1_decoder_new(0);
@@ -500,15 +513,17 @@ fn test_ie_keyframe_same() {
     }
     assert_eq(same, 1, "and its bytes");
 }
-# av1_encode_ivf: one IVF file, frame k at pts k, each temporal unit the encoder's
+# av1_encode_ivf: one IVF file, frame k at pts k, each temporal unit the encoder's. Five pictures, so the encoder has
+# reused the frames of pictures 1 and 2 (each a reconstruction until its slot is refreshed: 0.8.10's memory bound)
+# before the end: the reconstructions av1_encode_ivf returns must be its copies.
 fn test_ie_ivf() {
-    if (ie_seq(40, 24, 3, 1, 1, 8, 2, 3) != 0) { assert(0, "pictures"); return 0; }
+    if (ie_seq(40, 24, 3, 1, 1, 8, 2, 5) != 0) { assert(0, "pictures"); return 0; }
     var n = 0;
     var e = 0;
-    var recs = dr_alloc(3 * 8);
-    var ivf = av1_encode_ivf(Ie_Srcs, 3, 60, 3, Ie_Sb, 0, &n, recs, &e);
+    var recs = dr_alloc(5 * 8);
+    var ivf = av1_encode_ivf(Ie_Srcs, 5, 60, 3, Ie_Sb, 0, &n, recs, &e);
     assert(ivf != 0, "av1_encode_ivf writes");
-    assert_eq(load8(ivf + 24) | (load8(ivf + 25) << 8), 3, "three frames in the IVF header");
+    assert_eq(load8(ivf + 24) | (load8(ivf + 25) << 8), 5, "five frames in the IVF header");
     var r = dr_ivf_reader_init(ivf, n, &e);
     var dec = av1_decoder_new(0);
     var pp = 0;
@@ -520,10 +535,10 @@ fn test_ie_ivf() {
         if (pt != k) { ok = 0; }
         var de = 0;
         var out = av1_decoder_decode(dec, pp, ps, &de);
-        if ((out == 0) || (k >= 3)) { ok = 0; } else { if (ie_sad(out, load64(recs + (k * 8))) != 0) { ok = 0; } }
+        if ((out == 0) || (k >= 5)) { ok = 0; } else { if (ie_sad(out, load64(recs + (k * 8))) != 0) { ok = 0; } }
         k = k + 1;
     }
-    assert_eq(k, 3, "three temporal units");
+    assert_eq(k, 5, "five temporal units");
     assert_eq(ok, 1, "each at pts k, decoding to its reconstruction");
 }
 
@@ -676,6 +691,10 @@ fn ie_subpel_case(a, mvr, mvc): i64 {
     var rec0 = 0;
     var t0 = av1_encoder_encode(enc, a, &len0, &rec0, &e);
     if (t0 == 0) { return 1; }
+    # the encoder's output is valid until its next call (0.8.10's memory bound): keep copies across the second one
+    t0 = ie_keep_tu(t0, len0);
+    rec0 = ie_copy(rec0);
+    if ((t0 == 0) || (rec0 == 0)) { return 1; }
     var c = ie_mc_picture(rec0, mvr, mvc);
     if (c == 0) { return 2; }
     var len1 = 0;
@@ -1767,7 +1786,9 @@ fn test_ie_refusals() {
     var t0 = av1_encoder_encode(enc, first, &len, &rec, &e);
     assert(t0 != 0, "the first picture");
     var l0 = len;
-    var r0 = rec;
+    # valid until the next call, refused or not (0.8.10's memory bound): kept as copies for the decode below
+    t0 = ie_keep_tu(t0, l0);
+    var r0 = ie_copy(rec);
     # every later picture must be in the first one's format; a refusal leaves the encoder as it was
     assert_eq(av1_encoder_encode(enc, ie_pic(32, 24, 3, 1, 1, 8, 1, 0, 0, 2), &len, &rec, &e), 0, "another height");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
@@ -1809,6 +1830,51 @@ fn test_ie_refusals() {
     assert_eq(av1_encode_ivf(Ie_Srcs, 0, 60, 6, 0, 0, &n, 0, &e), 0, "av1_encode_ivf of no pictures refused");
     assert_eq(e, DR_ERR_BOUNDS, "-> BOUNDS");
     assert_eq(av1_encode_ivf(0, 2, 60, 6, 0, 0, &n, 0, &e), 0, "a null picture list refused");
+}
+
+# THE MEMORY BOUND (0.8.10): an encoder serves a frame's working memory from its arena, rewound at its next call, and
+# its frames from its pool, so a clip settles at a fixed footprint. One encoder codes n pictures — a noise square moving
+# over a still gradient — and the global allocator's total is read around each encode; from picture settle on, the
+# encodes take nothing from it. Every frame decodes, at once, to its reconstruction, under the suite's poisoning: a
+# pointer the encoder kept into memory it reclaimed (its sequence header, a reference frame) reads 0xA5 and shows here.
+# 0, or the step that broke: 1 setup, 2 an encode, 3 a decode != reconstruction, 4 memory taken after settle
+var Ie_Bound_Grew = 0;   # bytes the encodes from picture settle on took
+fn ie_bound_case(w, h, decide, n, settle): i64 {
+    var e = 0;
+    var enc = av1_encoder_new(100, 3, 0, decide, &e);
+    var dec = av1_decoder_new(0);
+    if ((enc == 0) || (dec == 0)) { return 1; }
+    var grew = 0;
+    var k = 0;
+    while (k < n) {
+        var pic = ie_pic(w, h, 3, 1, 1, 8, 2, 2 * k, k, 77 + k);
+        if (pic == 0) { return 1; }
+        var len = 0;
+        var rec = 0;
+        var g0 = dr_alloc_global_bytes();
+        var tu = av1_encoder_encode(enc, pic, &len, &rec, &e);
+        if (tu == 0) { return 2; }
+        if (k >= settle) { grew = grew + (dr_alloc_global_bytes() - g0); }
+        var de = 0;
+        var out = av1_decoder_decode(dec, tu, len, &de);
+        if ((out == 0) || (de != DR_OK) || (ie_sad(out, rec) != 0)) { return 3; }
+        k = k + 1;
+    }
+    Ie_Bound_Grew = grew;
+    if (grew != 0) { return 4; }
+    return 0;
+}
+fn test_ie_memory_bound() {
+    assert_eq(ie_bound_case(64, 48, 0, 12, 8), 0,
+      "deciding nothing: pictures 8-11 take no memory, every frame decodes");
+    assert_eq(Ie_Bound_Grew, 0, "(the bytes they took)");
+    assert_eq(ie_bound_case(64, 48, AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS, 12, 8), 0,
+      "motion and references (a ring of three and GOLDEN to root): the same");
+    assert_eq(Ie_Bound_Grew, 0, "(the bytes they took)");
+    # (this sequence's eighth picture is the first to need a ninth pooled frame: 38,600 bytes once, then none)
+    assert_eq(ie_bound_case(32, 16, 262143, 12, 8), 0,
+      "every decision (decide 262143: CDEF, restoration and their frames too): the same");
+    assert_eq(Ie_Bound_Grew, 0, "(the bytes they took)");
 }
 
 # every allocation a three-picture encode makes, failed in turn, is reported as DR_ERR_OOM
@@ -1866,49 +1932,94 @@ fn ie_oom_sweep(op, q, out_n): i64 {
     dr_alloc_fail_at(0);
     if (callptr(op, q) != DR_OK) { return 0 - 1; }
     Ie_Fork_Op = op;
-    return dr_alloc_sweep(&ie_forked, q, out_n);
+    # unpoisoned: it witnesses the failure codes, not lifetimes (each run's memory dies with its child), and its
+    # short-lived encoders would each poison their arenas at every frame start (0.8.10: 207 s poisoned, 142 s not)
+    var pz = Dr_Alloc_Poison;
+    dr_alloc_set_poison(0);
+    var r = dr_alloc_sweep(&ie_forked, q, out_n);
+    dr_alloc_set_poison(pz);
+    return r;
 }
-fn test_ie_oom() {
+# THE SEVEN SWEEPS IN THE BACKGROUND (0.8.10). One after another they took 142 s of make test's 300 s per-suite limit,
+# so each runs in a child process of its own, all started first (while this process is small and a fork cheapest:
+# ie_oom_start), and the rest of the suite runs meanwhile; ie_oom_check then waits for them and makes the assertions,
+# in order. A sweep child takes a shared page of its own for its runs (Ie_Fork_Page reset), so no two sweeps read each
+# other's results, and reports its result and allocation count on Ie_Par_Page. One that dies reports nothing: its slot
+# keeps IE_FORK_DIED and -1, and the assertions fail.
+var Ie_Par_Page = 0;   # one shared page: sweep j's result at [ 16 j ], its allocation count at [ 16 j + 8 ]
+var Ie_Par_Pid = 0;    # 8 i64: sweep j's process
+fn ie_par_start(j, op, q): i64 {
+    store64(Ie_Par_Page + (j * 16), IE_FORK_DIED);
+    store64(Ie_Par_Page + (j * 16) + 8, 0 - 1);
+    var pid = sys_fork();
+    if (pid == 0) {
+        Ie_Fork_Page = 0;
+        var n = 0 - 1;
+        var r = ie_oom_sweep(op, q, &n);
+        store64(Ie_Par_Page + (j * 16) + 8, n);
+        store64(Ie_Par_Page + (j * 16), r);
+        syscall(60, 0);
+    }
+    store64(Ie_Par_Pid + (j * 8), pid);
+    return pid;
+}
+fn ie_par_check(j, what): i64 {
+    var pid = load64(Ie_Par_Pid + (j * 8));
+    if (pid > 0) {
+        var st = 0;
+        sys_waitpid(pid, &st, 0);
+    }
+    assert_eq(load64(Ie_Par_Page + (j * 16)), 0, what);
+    assert(load64(Ie_Par_Page + (j * 16) + 8) > 40, "the sweep failed more than forty allocations");
+    return 0;
+}
+fn ie_oom_start() {
+    var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
+    Ie_Par_Pid = dr_alloc(8 * 8);
+    if ((pg <= 0) || (Ie_Par_Pid == 0)) { assert(0, "the sweeps' shared page"); return 0; }
+    Ie_Par_Page = pg;
     if (ie_seq(24, 16, 3, 1, 1, 8, 2, 3) != 0) { assert(0, "pictures"); return 0; }
-    var n = 0 - 1;
-    assert_eq(ie_oom_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy");
-    assert(n > 40, "the sweep failed more than forty allocations");
-    assert_eq(ie_oom_sweep(&ie_oom_op, 0, &n), 0, "OOM sweep: the same lossless");
-    assert(n > 40, "the sweep failed more than forty allocations");
+    ie_par_start(0, &ie_oom_op, 60);                   # three pictures, lossy
+    ie_par_start(1, &ie_oom_op, 0);                    # the same lossless
     Ie_Decide = AV1ENC_DECIDE_MOTION;
-    assert_eq(ie_oom_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with the motion search");
-    assert(n > 40, "the sweep failed more than forty allocations");
+    ie_par_start(2, &ie_oom_op, 60);
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS;
-    assert_eq(ie_oom_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with motion and references");
-    assert(n > 40, "the sweep failed more than forty allocations");
+    ie_par_start(3, &ie_oom_op, 60);
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND;
-    assert_eq(ie_oom_sweep(&ie_oom_op, 60, &n), 0, "OOM sweep: three pictures, lossy, with compound blocks");
-    assert(n > 40, "the sweep failed more than forty allocations");
-    Ie_Decide = 0;
-    # with intra blocks too: each block's sixty-odd intra trials multiply the allocations, so this one is two 8x8
-    # pictures, one block each (each run is in a child now, but the run count still sets the sweep's time)
+    ie_par_start(4, &ie_oom_op, 60);
+    # with intra blocks too: each block's sixty-odd intra trials multiply the allocations, so these two sweeps code two
+    # 8x8 pictures, one block each (the sweeps already running keep their own copies of the pictures)
     store64(Ie_Srcs, ie_pic(8, 8, 3, 1, 1, 8, 1, 0, 0, 91));
     store64(Ie_Srcs + 8, ie_pic(8, 8, 3, 1, 1, 8, 1, 0, 0, 92));
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA;
-    assert_eq(ie_oom_sweep(&ie_oom_op2, 60, &n), 0, "OOM sweep: two 8x8 pictures, lossy, with intra blocks too");
-    assert(n > 40, "the sweep failed more than forty allocations");
+    ie_par_start(5, &ie_oom_op2, 60);
     Ie_Decide = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_INTER_PARTITION;
-    assert_eq(ie_oom_sweep(&ie_oom_op2, 60, &n), 0, "OOM sweep: the same with the partition searched");
-    assert(n > 40, "the sweep failed more than forty allocations");
+    ie_par_start(6, &ie_oom_op2, 60);
     Ie_Decide = 0;
+}
+fn ie_oom_check() {
+    if (Ie_Par_Page == 0) { return 0; }
+    ie_par_check(0, "OOM sweep: three pictures, lossy");
+    ie_par_check(1, "OOM sweep: the same lossless");
+    ie_par_check(2, "OOM sweep: three pictures, lossy, with the motion search");
+    ie_par_check(3, "OOM sweep: three pictures, lossy, with motion and references");
+    ie_par_check(4, "OOM sweep: three pictures, lossy, with compound blocks");
+    ie_par_check(5, "OOM sweep: two 8x8 pictures, lossy, with intra blocks too");
+    ie_par_check(6, "OOM sweep: the same with the partition searched");
 }
 
 fn main() {
     alloc_init();
+    # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
+    dr_alloc_set_poison(1);
     if (av1_tables_init() != DR_OK) { return 1; }
     Ie_Tus = dr_alloc(IE_MAX * 8);
     Ie_Lens = dr_alloc(IE_MAX * 8);
     Ie_Recs = dr_alloc(IE_MAX * 8);
     Ie_Srcs = dr_alloc(IE_MAX * 8);
     Ie_Skip_Map = dr_alloc(64 * 64 * 8);
-    # the OOM sweeps first: each of their runs forks this process (ie_forked), which costs least while it is small
-    test_group("inter frame encoder: OOM, every allocation failed in turn (each run in a child process)");
-    test_ie_oom();
+    # the OOM sweeps start first, in the background, while this process is small (ie_oom_start); checked last
+    ie_oom_start();
     test_group("inter frame encoder: every frame decodes to its reconstruction, lossless to its picture");
     test_ie_sequences();
     test_group("inter frame encoder at 128x128 superblocks");
@@ -1976,6 +2087,10 @@ fn main() {
     test_group("inter frame encoder: refusals");
     test_ie_refusals();
     test_ie_sticky();
+    test_group("the memory bound (0.8.10): a clip settles at a fixed footprint, every frame decoding, poisoned");
+    test_ie_memory_bound();
+    test_group("inter frame encoder: OOM, every allocation failed in turn (seven sweeps, run in the background)");
+    ie_oom_check();
     return assert_summary();
 }
 

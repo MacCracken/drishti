@@ -536,9 +536,14 @@ fn lt_run(n, q, bs): i64 {
         Av1_Enc_Lr_Sse = 0 - 1;
         var tu = av1_encoder_encode(enc, src, &len, &rec, &e);
         if (tu == 0) { Lt_Err = e; return 0 - 1; }
-        store64(Lt_Tus + (k * 8), tu);
+        # the encoder's output is valid until its next call (0.8.10's memory bound): the run keeps copies
+        var tc = dr_alloc(len);
+        var rc = dr_frame_clone(rec, &e);
+        if ((tc == 0) || (rc == 0)) { Lt_Err = DR_ERR_OOM; return 0 - 1; }
+        dr_copy(tc, tu, len);
+        store64(Lt_Tus + (k * 8), tc);
         store64(Lt_Lens + (k * 8), len);
-        store64(Lt_Recs + (k * 8), rec);
+        store64(Lt_Recs + (k * 8), rc);
         if (((Lt_Decide & (AV1ENC_DECIDE_LOOP_RESTORATION | AV1ENC_DECIDE_WIENER)) != 0) && (q != 0)) {
             if (Av1_Enc_Lr_Sse != lt_sse(rec, src)) { Lt_Bad_Sse = Lt_Bad_Sse + 1; }
             if (Av1_Enc_Lr_Sse > Av1_Enc_Lr_None) { Lt_Bad_Bound = Lt_Bad_Bound + 1; }
@@ -1580,21 +1585,33 @@ fn lt_oom_op(q): i64 {
     if (ivf == 0) { return e; }
     return DR_OK;
 }
+# an OOM sweep, unpoisoned: it witnesses the failure codes, not lifetimes, and its thousands of short-lived encoders
+# would each fill their arenas with poison at every frame start (0.8.10: av1_enc_inter's sweeps took 207 s
+# poisoned, 142 s not)
+fn lt_sweep(fp, arg, out_n): i64 {
+    var pz = Dr_Alloc_Poison;
+    dr_alloc_set_poison(0);
+    var r = dr_alloc_sweep(fp, arg, out_n);
+    dr_alloc_set_poison(pz);
+    return r;
+}
 fn test_lt_oom() {
     if (lt_seq(24, 16, 3, 1, 1, 8, 5, 2) != 0) { assert(0, "pictures"); return 0; }
     Lt_Decide = AV1ENC_DECIDE_LOOP_RESTORATION | AV1ENC_DECIDE_MOTION;
     var n = 0 - 1;
-    assert_eq(dr_alloc_sweep(&lt_oom_op, 200, &n), 0, "OOM sweep: two pictures, lossy, with restoration");
+    assert_eq(lt_sweep(&lt_oom_op, 200, &n), 0, "OOM sweep: two pictures, lossy, with restoration");
     assert(n > 40, "the sweep failed more than forty allocations");
     Lt_Decide = AV1ENC_DECIDE_LOOP_RESTORATION | AV1ENC_DECIDE_WIENER | AV1ENC_DECIDE_MOTION;
     var n2 = 0 - 1;
-    assert_eq(dr_alloc_sweep(&lt_oom_op, 200, &n2), 0, "OOM sweep: with both filters searched");
+    assert_eq(lt_sweep(&lt_oom_op, 200, &n2), 0, "OOM sweep: with both filters searched");
     assert(n2 > n, "the Wiener search's allocations among them");
     Lt_Decide = 0;
 }
 
 fn main() {
     alloc_init();
+    # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
+    dr_alloc_set_poison(1);
     if (av1_tables_init() != DR_OK) { return 1; }
     Lt_Flt = dr_alloc(200 * 200 * 8);   # a plane's filter output (the largest plane below is 150 x 140)
     Lt_Blk = dr_alloc(16 * 8);
