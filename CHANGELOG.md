@@ -47,11 +47,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     buffer's room);
   - the setters' refusals;
   - CBR and CQ through the encoder: each a replay's, CBR's buffer never dry, CQ's floor held and moved.
-- **`make conformance`:** CBRN.
+- **`make conformance`:** eight cases, five `_cbrK` (two buffers named with `_bufM`) and three `_cqK`, across 4:2:0,
+  4:2:2 10-bit, 12-bit 128x128 superblocks and monochrome. Every frame's qindex is the replay's.
+  - CBR: the buffer, kept as a decoder keeps it, never runs dry, and the rate lands within 1.1%. Natural pictures
+    through 250 ms come down to 1 ms at the lowest: the hard limit holding where it matters.
+  - CQ: no frame below its floor. Where the floor binds, the clip spends less: −17% on the pan at floor 100,
+    −3.5% in monochrome at floor 200. Where it doesn't, the stream is VBR's, byte for byte.
 - **29 mutants** of the new code, all killed, with a green canary and a red known-bad mutant. The first run left three
   survivors; each got a witness: the exact tie, the 70 empty pictures, and mode 5 asked for with a target set.
 
-**Gates:** BITE4GATES
+**Gates:**
+- `make test`: 54 suites, 37,824 assertions (+212, `av1_enc_rc`), in 456 s.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated (the copy
+  committed with bite 4 predated its controller), all five programs build, and no function name is defined twice.
+- `make conformance`: 8643 matched / 0 known-gap / 0 regressed (+390, the eight `_cbr` / `_cq` cases), in 124
+  minutes.
 
 ### Added — 0.8.10 bite 3: rate control — VBR, a target bitrate hit
 
@@ -147,7 +158,12 @@ everything-decided cases `make conformance` keeps, 24 pictures at 96x64, land at
   Review then fixed `av1_encoder_rc_trial`'s missing null check and `av1_encoder_encode_ivf` telling the length in
   every mode (only VBR counts it down); the two mutants that undo the fixes are killed.
 
-**Gates:** BITE3GATES
+**Gates:**
+- `make test`: 54 suites, 37,612 assertions (+311, `av1_enc_rc`), in 501 s.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: 8253 matched / 0 known-gap / 0 regressed (+482, the twelve `_vbr` cases), in 135 minutes.
 
 ### Added — 0.8.10 bite 2: each picture's qindex, and libaom's AOM_Q ladder (measured not to pay)
 

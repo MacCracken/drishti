@@ -116,6 +116,8 @@ GAIN_KEY = 32768            # a later key frame: half way
 GAIN1 = 32768               # the first inter frame: half way from the prior
 DELAY0, DELAY_MAX = 10, 30  # the inter follower's delay, growing a frame at a time
 STEP_MAX = 21098            # log2( 5/4 ) in Q16: rav1e's per-frame clamp on its base quantizer
+VBR, CBR, CQ = 0, 1, 2      # the modes (bite 4)
+BUFMS0, INITMS0 = 6000, 4000  # CBR's buffer until set: libaom's rc_buf_sz, rc_buf_initial_sz
 WIN_MIN, WIN_MAX = 12, 1 << 20
 BITS_MAX = 1 << 40
 TAN = [0, 358, 722, 1098, 1491, 1910, 2365, 2868, 3437, 4096, 4881, 5850, 7094, 8784, 11254, 15286, 23230, 46817]
@@ -259,8 +261,15 @@ def follower_params(delay):
     return ((b1 + (1 << 31)) >> 32, (b2 + (1 << 31)) >> 32, (a + 128) >> 8)
 
 
+def tdiv(a, b):
+    """Cyrius's /: truncated toward zero."""
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b > 0) else -q
+
+
 class Controller:
-    def __init__(self, ac, bd, w, h, bps, fps_num, fps_den, qmin=1, qmax=255, left=0):
+    def __init__(self, ac, bd, w, h, bps, fps_num, fps_den, qmin=1, qmax=255, left=0, mode=VBR, buf_ms=BUFMS0,
+                 init_ms=INITMS0, floor=0):
         self.ac, self.bd = ac, bd
         self.npix = w * h
         self.bpt = bps * fps_den // fps_num
@@ -276,6 +285,19 @@ class Controller:
         self.c = (0, 0, 0)
         self.x = [0, 0]
         self.y = [0, 0]
+        self.mode = mode
+        self.buf_ms, self.init_ms = buf_ms, init_ms
+        self.floor = floor
+        self.bps = bps
+
+    def buf_bits(self):
+        return self.bps * self.buf_ms // 1000
+
+    def init_bits(self):
+        return self.bps * self.init_ms // 1000
+
+    def fullness(self):
+        return self.init_bits() + self.off
 
     def shape(self, t, L):
         return ((MODEL_B[t] * L) >> 16) + ((MODEL_C[t] * ((L * L) >> 16)) >> 16)
@@ -289,7 +311,10 @@ class Controller:
     def window(self):
         w = self.left
         if w == 0:
-            w = max(2 * self.fpsn // self.fpsd, WIN_MIN)
+            w = 2 * self.fpsn // self.fpsd
+            if self.mode == CBR:
+                w = self.buf_bits() // self.bpt
+            w = max(w, WIN_MIN)
         return min(w, WIN_MAX)
 
     def pick(self, t):
@@ -299,6 +324,8 @@ class Controller:
         ni = w - nk
         budget = max(w * self.bpt + self.off, w * 8)
         lo, hi = self.qmin, self.qmax
+        if self.mode == CQ and self.floor > lo:
+            lo = min(self.floor, hi)
         if t == INTER and self.n[INTER] > 0:
             l0 = self.lq(self.qprev)
             while lo < hi and self.lq(lo) < l0 - STEP_MAX:
@@ -320,6 +347,11 @@ class Controller:
             under = budget - tot(q)
             if under >= 0 and tot(q - 1) - budget < under:
                 q -= 1
+        if self.mode == CBR:
+            # the hard limit: the frame predicted at most half the fullness, past the clamp to the range's top
+            cap = tdiv(self.fullness(), 2)
+            while q < self.qmax and self.bits(t, q, lnpix) > cap:
+                q += 1
         return q
 
     def measure(self, t, q, bits):
@@ -362,6 +394,8 @@ class Controller:
             self.S[INTER] = s
         self.n[t] = n + 1
         self.off += self.bpt - bits
+        if self.mode == CBR:
+            self.off = min(self.off, self.buf_bits() - self.init_bits())
         if self.left > 0:
             self.left -= 1
         self.qprev = q
@@ -439,6 +473,8 @@ def size_of(ac, kind, k, q):
         return (5000000 if kk in (0, 10) else 600000 + 9000 * (kk % 10)) // (a + 8)
     if kind == 6:      # a key frame of 8000 bits at any qindex, then dear inter frames: the first inter frame moves far
         return 8000 if kk == 0 else 1200000 // (a + 12)
+    if kind == 7:      # fifteen cheap inter frames, then dear ones: CBR's buffer fills past its size, then drains
+        return (60000 if kk == 0 else (20000 if kk < 16 else 3000000)) // (a + 8)
     # kind 5: a scene that turns 8x cheaper at picture 6 and back at 11: the clamp, both ways
     base = 2500000 if kk == 0 else (150000 if 6 <= kk < 11 else 1200000)
     return base // (a + 12)
@@ -461,12 +497,20 @@ SCENARIOS = [
      [KEY] + [INTER] * 19),
     ('G a fixed-size key frame: the first inter frame free of the step clamp', 8, 176, 144, 300000, 30, 1, 1, 255, 10,
      6, [KEY] + [INTER] * 9),
+    # bite 4
+    ('H CBR, a 150 ms buffer starting at 75: the hard limit', 8, 176, 144, 400000, 30, 1, 1, 255, 24, 1,
+     [KEY] + [INTER] * 23, dict(mode=CBR, buf_ms=150, init_ms=75)),
+    ('I CBR untold, a 500 ms buffer at 250: what overflows is lost', 8, 176, 144, 300000, 30, 1, 1, 255, 0, 7,
+     [KEY] + [INTER] * 27, dict(mode=CBR, buf_ms=500, init_ms=250)),
+    ('J CQ, the floor at 60', 8, 176, 144, 400000, 30, 1, 1, 255, 24, 1, [KEY] + [INTER] * 23,
+     dict(mode=CQ, floor=60)),
 ]
 
 
 def scenario(ac, sc):
-    name, bd, w, h, bps, fn, fd, qmin, qmax, left, kind, types = sc
-    ctl = Controller(ac, bd, w, h, bps, fn, fd, qmin, qmax, left)
+    name, bd, w, h, bps, fn, fd, qmin, qmax, left, kind, types = sc[:12]
+    extra = sc[12] if len(sc) > 12 else {}
+    ctl = Controller(ac, bd, w, h, bps, fn, fd, qmin, qmax, left, **extra)
     qs, trial = encode_like(ctl, lambda k, q: size_of(ac, kind, k, q), types)
     return qs, trial, ctl
 
@@ -489,7 +533,8 @@ def replay(ac, args):
     lines: the trial's qindex; each picture's, space-separated; the stream's bits (its temporal units')."""
     bps, fn, fd, qmin, qmax, w, h, bd, tbits = (int(v) for v in args[:9])
     sizes = ivf_sizes(args[9])
-    ctl = Controller(ac, bd, w, h, bps, fn, fd, qmin, qmax, len(sizes))
+    mode, buf_ms, init_ms, floor = (int(v) for v in args[10:14]) if len(args) >= 14 else (VBR, BUFMS0, INITMS0, 0)
+    ctl = Controller(ac, bd, w, h, bps, fn, fd, qmin, qmax, len(sizes), mode, buf_ms, init_ms, floor)
     out = []
     tq = None
     for k, b in enumerate(sizes):
@@ -504,6 +549,16 @@ def replay(ac, args):
     print(tq)
     print(' '.join(str(q) for q in out))
     print(sum(sizes))
+    # CBR: the buffer as the controller models it (and libaom's update_buffer_level): before each picture's bits are
+    # taken; an underflow when they exceed it
+    full = ctl.bps * init_ms // 1000
+    lo, under = full, 0
+    for b in sizes:
+        full -= b
+        under += full < 0
+        lo = min(lo, full)
+        full = min(full + ctl.bpt, ctl.bps * buf_ms // 1000)
+    print('%d %d' % (under, lo))
 
 
 def main():
@@ -544,6 +599,17 @@ def main():
     t100 = ctl.bits(KEY, 100, lnp) + 59 * ctl.bits(INTER, 100, lnp)
     assert t99 - (60 * ctl.bpt + ctl.off) == (60 * ctl.bpt + ctl.off) - t100
     print('tie: off 911667, window 99 -> %d, 100 -> %d, the pick %d' % (t99, t100, ctl.pick(KEY)))
+    # bite 4: CBR's hard limit at an exact tie (the fullness / 2 a key frame's prediction at 215 exactly: kept), and
+    # what VBR and CBR keep of 70 pictures of nothing (VBR every bit; CBR its buffer's room, 6 s - 4 s at 300 kb/s)
+    ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0, mode=CBR)
+    ctl.off = -1187478
+    print('cbr tie: fullness %d, a key frame at 215 %d bits, the pick %d' % (
+        ctl.fullness(), ctl.bits(KEY, 215, log2_q16(176 * 144)), ctl.pick(KEY)))
+    for mode in (VBR, CBR):
+        ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0, mode=mode)
+        for _ in range(70):
+            ctl.update(INTER, 100, 0)
+        print('70 empty pictures, mode %d: off %d' % (mode, ctl.off))
     # an absurd measurement: a key frame of 2^62 - 1 bits at qindex 255. Every prediction is held at 2^40, so the
     # window's sum (12 pictures here) never wraps, and nothing fits the budget: the range's top
     ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0)

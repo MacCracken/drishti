@@ -6,8 +6,17 @@
 
 ## Version
 
-**0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`; bite 3 landed 2026-12-04,
-uncommitted until the user commits; no version bump; outcome: a target bitrate is HIT, roadmap table).
+**0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14` (its gates
+filled in afterwards); bite 4 landed 2026-12-04, uncommitted until the user commits; no version bump; outcome: a
+target bitrate is HIT, roadmap table).
+- Bite 4, **rate control: CBR and CQ** on bite 3's plan (ADR 0004's bite 4 section): `AV1ENC_RC_CBR` keeps libaom's
+  leaky bucket (`av1_encoder_set_buffer`, 6000 / 4000 ms by default; the plan steers it back to its start, overflow
+  lost, a hard limit holds each picture's prediction to half the fullness, past the step clamp); `AV1ENC_RC_CQ` is VBR
+  with a floor at the encoder's qindex. 64 pictures: no buffer underflow at any reachable target through 6 s, 1 s or
+  250 ms; told the length within 0.9%, untold up to +8.9% (6 s) / +2.3% (250 ms), the reserve spent; CQ never below
+  its floor, spending less where it binds. Suite 829; 29 mutants all killed; conformance `_cbr` / `_cq` cases. Gates:
+  make test 54 suites 37,824 (456 s); fuzz 7,429; bench / vet / lint / fmt / version-check / distlib --check OK; dist
+  regenerated; conformance 8643/0/0/0 in 124 min.
 - Bite 3, **rate control: VBR** ([ADR 0004](../adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md);
   `src/av1_rc.cyr`'s controller, `AV1ENC_RC_VBR`): `av1_encoder_set_bitrate` / `set_q_range` / `set_frames_left`,
   `av1_encoder_rc_trial`; one pass, no lookahead, integers only. A quadratic log-rate model fitted to drishti's own
@@ -16,7 +25,9 @@ uncommitted until the user commits; no version bump; outcome: a target bitrate i
   (rav1e's follower transcribed, its BSD 2-Clause notice kept in the module). 64 pictures at 176x144: every reachable
   target 100-1600 kb/s within 0.9% on three clips; deciding everything, short clips miss by up to about 5% (the last
   frame). `scripts/refs/rc_ref.py` (the controller again, the constants refitted from the curves it embeds, `--replay`);
-  suite 617 assertions; `make conformance` `_vbr` cases held to the replay and to `VBR_TOL_BP`. Gates: BITE3STATE
+  suite 617 assertions; `make conformance` `_vbr` cases held to the replay and to `VBR_TOL_BP`. Gates: make
+  test 54 suites 37,612 (501 s); fuzz 7,429; bench / vet / lint / fmt / version-check / distlib --check OK; dist
+  regenerated; conformance 8253/0/0/0 in 135 min.
 - Bite 2, **each picture's qindex and libaom's AOM_Q ladder** (new module `src/av1_rc.cyr`, new suite
   `tests/av1_enc_rc.tcyr`): `av1_encoder_set_qindex` sets the qindex for the pictures after it, and
   `av1_encoder_set_rc` picks `AV1ENC_RC_FIXED` (every picture at it; the default, streams unchanged) or `AV1ENC_RC_Q`
@@ -2051,8 +2062,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > and the ladder~~ (done, bite 2: `av1_encoder_set_qindex` / `av1_encoder_set_rc`, `src/av1_rc.cyr`; libaom's AOM_Q
 > ladder measured NOT to pay in drishti or in libaom on these clips, so FIXED is the default and rate control starts
 > from a flat qindex), ~~VBR~~ (done, bite 3: ADR 0004, `AV1ENC_RC_VBR`, a reservoir plan over a model fitted to
-> drishti's own rate curves; every reachable target within 0.9% over 64 pictures). Next: CBR (a buffer model on the
-> same plan) and CQ (a quality floor), then GOP structure and keyframe placement. Added after 0.8.9's
+> drishti's own rate curves; every reachable target within 0.9% over 64 pictures), ~~CBR and CQ~~ (done, bite 4:
+> libaom's leaky bucket with a hard limit, no underflow through buffers down to 250 ms; CQ a floor). Next: GOP
+> structure and keyframe placement. Added after 0.8.9's
 > acceptance found them: **the encoder's screen-content tools** — palette and intra block copy decided by RD (drishti
 > decodes both but codes neither; most of the synthetic clips' gap to `aomenc --cpu-used=8`; `allow_intrabc` turns
 > the frame's in-loop filters off, so it is a per-frame choice too) — and **the inter gap on natural motion** (+5% to
