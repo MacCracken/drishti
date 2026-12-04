@@ -4,6 +4,55 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 4: rate control — CBR and CQ
+
+**The other two modes, on bite 3's plan.**
+- **`AV1ENC_RC_CBR`: a target through a buffer that never runs dry.** It keeps libaom's leaky bucket: the buffer
+  starts `initial_ms` full and holds at most `size_ms` of the target, set by `av1_encoder_set_buffer(e, size_ms,
+  initial_ms)`; until set they are 6000 and 4000 ms, libaom's defaults.
+  - Each picture takes its bits and the channel adds a picture's share. Whatever arrives past the buffer's size is
+    lost.
+  - The plan steers the buffer back to where it started. When the clip's length isn't told, the window is the
+    buffer's length in pictures.
+  - A **hard limit** comes after the plan's choice: the qindex rises, past the 5/4 step clamp if it must, until the
+    picture's prediction is at most half the buffer's fullness. A picture twice its prediction then still fits.
+- **`AV1ENC_RC_CQ`: libaom's constrained quality.** It is VBR with a floor at the encoder's qindex, which
+  `av1_encoder_set_qindex` moves between pictures. Where the floor binds, the target becomes a ceiling.
+- `enc-check` takes RC 3 and 4, and optional BUF and INIT fields after BPS.
+
+**Measured on real encodes** (176x144, 64 pictures, motion and references decided; three clips, five targets from
+100 to 1600 kb/s):
+
+| Mode and buffer | Told the clip's length | Untold, as a stream | Buffer underflows |
+|---|---|---|---|
+| CBR, 6000 ms (4000) | within 0.9% (as VBR) | +1.7% to +8.9% | none |
+| CBR, 1000 ms (500) | within 0.9% | +0.7% to +4.2% | none |
+| CBR, 250 ms (125) | within 0.9%, the hard limit acting | +0.5% to +2.3% | none |
+
+- The one underflow in every case is natural pictures at 100 kb/s, out of reach even at qindex 255, where only
+  dropping frames would help.
+- A stream spends from the reserve it starts with and repays it over its buffer's length, so a short clip can come
+  in over. libaom's own CBR does the same, up to 25% over 33 pictures.
+- **CQ** with a floor of 100: no picture below it. Targets the floor allows are hit as VBR hits them; where it
+  binds, the clip spends less: −17% at 800 kb/s on the testsrc2 pan, its every picture at 100.
+
+**Held by:**
+- **`scripts/refs/rc_ref.py`** gains the modes, the buffer and the floor, three scenarios (H, I, J) and two
+  witnesses. `--replay` takes the mode, buffer and floor, and reports the buffer's underflows and lowest fullness.
+- **`tests/av1_enc_rc.tcyr`** (+212 assertions, 829):
+  - scenario H, CBR through a 150 ms buffer where the hard limit binds;
+  - scenario I, CBR untold through 500 ms, where the surplus past the buffer is lost;
+  - scenario J, CQ with its floor binding, then released;
+  - the hard limit at an exact tie, and what VBR and CBR each keep of 70 empty pictures (all of it against the
+    buffer's room);
+  - the setters' refusals;
+  - CBR and CQ through the encoder: each a replay's, CBR's buffer never dry, CQ's floor held and moved.
+- **`make conformance`:** CBRN.
+- **29 mutants** of the new code, all killed, with a green canary and a red known-bad mutant. The first run left three
+  survivors; each got a witness: the exact tie, the 70 empty pictures, and mode 5 asked for with a target set.
+
+**Gates:** BITE4GATES
+
 ### Added — 0.8.10 bite 3: rate control — VBR, a target bitrate hit
 
 **An encoder can be given a bitrate, and it spends it.** `AV1ENC_RC_VBR` chooses every picture's qindex so the clip

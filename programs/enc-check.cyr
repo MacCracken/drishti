@@ -2,8 +2,8 @@
 # the standalone .ivf for make conformance to decode with aomdec, dav1d and drishti.
 #
 # I/O contract (fixed paths, as the other harness programs):
-#   IN   build/enc-input.cfg   ASCII "W H BITDEPTH FORMAT QINDEX BLOCK SB [DECIDE [FRAMES [RC [BPS]]]]": FORMAT 0
-#                              monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4; BLOCK the block size (3 = 8x8, 6 = 16x16,
+#   IN   build/enc-input.cfg   ASCII "W H BITDEPTH FORMAT QINDEX BLOCK SB [DECIDE [FRAMES [RC [BPS [BUF INIT]]]]]":
+#                              FORMAT 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4; BLOCK the block size (3 = 8x8, 6 = 16x16,
 #                              9 = 32x32, 12 = 64x64, 15 = 128x128); SB the superblock size, 64 or 128; DECIDE what
 #                              the encoder decides
 #                              (AV1ENC_DECIDE_* bits; on the key frame 1 the luma mode, 2 the chroma mode, 4 the luma
@@ -14,7 +14,9 @@
 #                              RC how each picture's base_q_idx follows QINDEX (av1_encoder_set_rc; 0.8.10): 0, the
 #                              default, every one at QINDEX; 1 libaom's AOM_Q ladder around it; 2 chosen by the rate
 #                              controller to spend BPS bits a second at 30 pictures a second (av1_encoder_set_bitrate;
-#                              bite 3: QINDEX is then unused)
+#                              bite 3: QINDEX is then unused); 3 the same through a buffer of BUF ms starting INIT ms
+#                              full (av1_encoder_set_buffer; 6000 and 4000 when not given; bite 4); 4 the same never
+#                              below QINDEX (bite 4)
 #   IN   build/enc-input.yuv   the pictures, each planar in the `aomdec --rawvideo` layout: Y, then U and V (none for
 #                              monochrome), each its visible rectangle, one byte per sample at 8 bits and two
 #                              little-endian at 10 / 12
@@ -36,7 +38,7 @@
 #     whose frame type is RESTORE_SWITCHABLE; and the cells of an inter block whose motion mode is OBMC, of one whose
 #     motion mode is LOCALWARP, from the decoder's grid), and "QIDX <q0> <q1> ..." (each frame's base_q_idx, as the
 #     decoder reads its header),
-#     with RC 2 "RC trial_q=<q> trial_bits=<n>" (the controller's trial: the qindex the first picture was first coded
+#     with RC 2..4 "RC trial_q=<q> trial_bits=<n>" (the controller's trial: the qindex the first picture was first coded
 #     at to calibrate it, and its bits — what no temporal unit carries, and a replay of the controller needs),
 #     "RD sse=<n> samples=<n> peak=<n> inter_sse=<n> inter_samples=<n> inter_size=<n>" (the reconstructions' squared
 #     error over every visible sample of every plane of every picture, the sample count, the largest sample value: a
@@ -424,10 +426,10 @@ fn main(): i64 {
     if (av1_tables_init() != DR_OK) { ec_puts("SUMMARY oom\n"); return 1; }
     var cbuf = alloc(256);
     var cn = file_read_all("build/enc-input.cfg", cbuf, 255);
-    var cfg = alloc(11 * 8);
+    var cfg = alloc(13 * 8);
     var nc = 0;
-    if (cn > 0) { nc = ec_parse(cbuf, cn, cfg, 11); }
-    if ((nc < 7) || (nc > 11)) { ec_puts("SUMMARY bad-cfg\n"); return 1; }
+    if (cn > 0) { nc = ec_parse(cbuf, cn, cfg, 13); }
+    if ((nc < 7) || (nc > 13) || (nc == 12)) { ec_puts("SUMMARY bad-cfg\n"); return 1; }
     var decide = 0;
     if (nc >= 8) { decide = load64(cfg + 56); }
     var nfr = 1;
@@ -435,7 +437,7 @@ fn main(): i64 {
     var rcm = 0;
     if (nc >= 10) { rcm = load64(cfg + 72); }
     var tbps = 0;   # the rate controller's target, bits a second (0: none)
-    if (nc == 11) { tbps = load64(cfg + 80); }
+    if (nc >= 11) { tbps = load64(cfg + 80); }
     var w = load64(cfg);
     var h = load64(cfg + 8);
     var bd = load64(cfg + 16);
@@ -508,6 +510,9 @@ fn main(): i64 {
     if ((tbps != 0) && (av1_encoder_set_bitrate(enc, tbps, 30, 1) != DR_OK)) {
         ec_puts("SUMMARY bad-cfg\n"); return 1;
     }
+    if ((nc == 13) && (av1_encoder_set_buffer(enc, load64(cfg + 88), load64(cfg + 96)) != DR_OK)) {
+        ec_puts("SUMMARY bad-cfg\n"); return 1;
+    }
     if (av1_encoder_set_rc(enc, rcm) != DR_OK) { ec_puts("SUMMARY bad-cfg\n"); return 1; }
     var ivf = av1_encoder_encode_ivf(enc, srcs, nfr, &ilen, recons, &e);
     if (ivf == 0) { ec_puts("SUMMARY encode-error err="); ec_putn(e); ec_puts("\n"); return 1; }
@@ -535,7 +540,7 @@ fn main(): i64 {
         if (k != nfr) { same = 0; }
     }
     if (nfr > 1) { ec_inter(ivf, ilen); }
-    if (rcm == AV1ENC_RC_VBR) {
+    if (rcm >= AV1ENC_RC_VBR) {
         # the trial the first picture was coded in to calibrate the controller: no temporal unit carries it
         var tq = 0;
         var tbits = 0;
@@ -547,7 +552,7 @@ fn main(): i64 {
         ec_puts("\n");
     }
     var exact = 0 - 1;
-    if ((q == 0) && (rcm != AV1ENC_RC_VBR)) {   # the controller chooses its own qindex: QINDEX is unused
+    if ((q == 0) && (rcm < AV1ENC_RC_VBR)) {   # the controller chooses its own qindex
         exact = 1;
         f = 0;
         while (f < nfr) {

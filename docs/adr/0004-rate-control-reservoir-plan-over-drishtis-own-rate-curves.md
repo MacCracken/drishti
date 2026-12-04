@@ -69,8 +69,27 @@ neither libaom's 1 nor one rav1e exponent.
   2.8 times their prediction. The trial costs one extra key-frame encode per clip. The model's shape is drishti's
   encoder's today: a change that bends the rate curves (palette, intra block copy) may want a refit. The step clamp
   trades the last fraction of a short clip's accuracy for steadier quality.
-- **Neutral** — the window, the follower's delays, the step and the gains are named constants. CBR's buffer and CQ's
-  quality floor are the next bites, on this plan.
+- **Neutral** — the window, the follower's delays, the step and the gains are named constants.
+
+## CBR and CQ (bite 4, 2026-12-04)
+
+The same plan, one rule each (`AV1ENC_RC_CBR`, `AV1ENC_RC_CQ`):
+- **CBR keeps libaom's leaky bucket.** The buffer starts `initial_ms` full and holds at most `size_ms`; the defaults
+  are libaom's 4000 and 6000. Each picture takes its bits and the channel adds a picture's share. The plan steers the
+  buffer back to its start, and whatever the channel brings past the size is lost. When the clip's length is not
+  told, the window is the buffer's length in pictures.
+- **CBR's hard limit** (after rav1e's): after the plan's choice, the qindex rises, past the step clamp if it must,
+  until the picture's prediction is at most half the buffer's fullness. A picture twice its prediction then still
+  fits. libaom has no such limit: it lets its worst quality climb as the buffer falls.
+- **CQ is libaom's AOM_CQ**: VBR with a floor at the encoder's qindex. Where the floor binds, the target becomes a
+  ceiling.
+
+Measured before building (libaom 3.15.3 one pass, no lookahead): libaom's CBR streams never underflow its own model
+at reachable targets, and over 33 pictures their rate is up to 25% off, spent from the 4 s it starts with. Measured
+after (drishti, 64 pictures, motion and references decided): no buffer underflowed at any reachable target, with 6 s,
+1 s and 250 ms buffers. Told the clip's length, the rate came within 0.9%. Untold, as a stream, it came within 2.3%
+through a 250 ms buffer, 4.2% through 1 s and 8.9% through 6 s: the buffer's reserve is spent and repaid over the
+buffer's own length, not the clip's.
 
 ## Alternatives considered
 
