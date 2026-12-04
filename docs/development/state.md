@@ -6,8 +6,24 @@
 
 ## Version
 
-**0.8.10 in progress** (bite 1 landed 2026-12-03, uncommitted until the user commits; no version bump; outcome: a
-target bitrate is HIT, roadmap table).
+**0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`; bite 2 landed 2026-12-03, uncommitted until the
+user commits; no version bump; outcome: a target bitrate is HIT, roadmap table).
+- Bite 2, **each picture's qindex and libaom's AOM_Q ladder** (new module `src/av1_rc.cyr`, new suite
+  `tests/av1_enc_rc.tcyr`): `av1_encoder_set_qindex` sets the qindex for the pictures after it, and
+  `av1_encoder_set_rc` picks `AV1ENC_RC_FIXED` (every picture at it; the default, streams unchanged) or `AV1ENC_RC_Q`
+  (libaom's one-pass AOM_Q ladder around it: the key frame at 1/4 of its quantizer step, picture k at
+  delta_rate[ k % 8 ] = 1/2, 1, 17/20, 1, 7/10, 1, 17/20, 1 of it — `av1_rc_ladder_qindex`, exact integers equal to
+  libaom's doubles at all 4,608 level / factor / depth cases, `scripts/refs/qladder_ref.py`). New
+  `av1_encoder_encode_ivf` (an IVF file through an encoder the caller set up; `av1_encode_ivf` is it on a new one);
+  `enc-check` takes an RC field and prints each frame's qindex. **Measured not to pay**: against the flat qindex the
+  ladder costs +5.25% / +3.33% BD-rate on 17-picture natural / testsrc2 clips and gains -12.36% on a mandelbrot pan
+  (decide 96; deciding everything over six pictures +3.91% / +6.32% / -4.74%), and libaom's own one-pass encoder the
+  same way (+3.23% / +4.10% / -3.66%); the key frame's quarter step
+  is the whole gain, the inter pattern costs +4.2% to +7.8% on every clip. So FIXED stays the default. Held by
+  `make conformance`: every encoder case's per-frame `base_q_idx` (the probe's) is Q, or with `_rcq` the port's
+  ladder; seven `_rcq` cases decode in aomdec and dav1d to the reconstruction, one's lossless key frame the source.
+  Gates: make test 54 suites 37,301 (454 s); fuzz 7,429; bench / vet / lint / fmt / version-check / distlib --check
+  OK; dist regenerated; conformance 7771/0/0/0 in 114 min.
 - Bite 1, **the encoder's memory bound** ([ADR 0003](../adr/0003-encoder-memory-the-decoders-arena-and-pool.md)): each
   `av1_encoder_encode` call is scoped to the encoder's arena and frame pool, rewound and swept at the call's start
   with the reference slots' frames rooted (`av1_encoder_frame_start`); the encoder (under `dr_persist`), its sequence
@@ -1719,7 +1735,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (50 `[lib]` modules, dependency order)
+## Source (51 `[lib]` modules, dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -1764,6 +1780,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/av1_ftx.cyr` | `av1_` | forward transform (0.8.6) — the 7.13 inverses transposed at 12-bit, bit-exact with libaom's forward transform |
 | `src/av1_fquant.cyr` | `av1_` | quantizer (0.8.6) — libaom's dead-zone rules in exact arithmetic, at the decoder's own steps and matrix weights |
 | `src/av1_rd.cyr` | `av1_` | rate and distortion (0.8.7) — libaom's key / inter frame RD multipliers, RDCOST, the SSE in libaom's distortion units |
+| `src/av1_rc.cyr` | `av1_` (`av1_rc_*`) | rate control (0.8.10) — the qindex each frame is coded at: libaom's one-pass AOM_Q ladder in exact integers (`av1_rc_qindex_scaled`, `av1_rc_ladder_qindex`) |
 | `src/av1_enc.cyr` | `av1_` (`av1_enc_*` / `av1_encoder_*`) | the encoder (0.8.6 on) — key and inter frames, every `decide` bit's search (modes, transforms, partition, motion, references, intra / compound blocks, filters, deblocking levels, CDEF) by RD, the reconstruction the decoder's own code; the symbol-log replay of the filters' tile syntax (`av1_enc_log_replay`) |
 | `src/av1_enc_lr.cyr` | `av1_` (`av1_enc_lr_*`) | the loop restoration search (0.8.9) — libaom's `av1_pick_filter_restoration`, self-guided path, through the decoder's own box filter and projection |
 | `src/h264_nal.cyr` | `h264_` | Annex-B scan, NAL hdr, EPB strip/insert, composer |
@@ -2021,9 +2038,11 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >
 > **NEXT: 0.8.10, "rate control: a target bitrate is HIT"** (roadmap table): rate control (CQ, VBR, CBR), GOP
 > structure and keyframe placement, the frame-level qindex ladder, lookahead if rate control needs it, and
-> ~~the encoder's memory bound~~ (done, bite 1: ADR 0003; a clip settles at a fixed footprint). Next: a qindex per
-> frame (today one is fixed for the encoder's life) and the frame-level ladder, which rate control then drives; then
-> rate control itself, GOP structure and keyframe placement. Added after 0.8.9's
+> ~~the encoder's memory bound~~ (done, bite 1: ADR 0003; a clip settles at a fixed footprint), ~~a qindex per frame
+> and the ladder~~ (done, bite 2: `av1_encoder_set_qindex` / `av1_encoder_set_rc`, `src/av1_rc.cyr`; libaom's AOM_Q
+> ladder measured NOT to pay in drishti or in libaom on these clips, so FIXED is the default and rate control starts
+> from a flat qindex). Next: rate control itself (CQ, VBR, CBR, driving `av1_encoder_set_qindex` from the bits each
+> frame took), then GOP structure and keyframe placement. Added after 0.8.9's
 > acceptance found them: **the encoder's screen-content tools** — palette and intra block copy decided by RD (drishti
 > decodes both but codes neither; most of the synthetic clips' gap to `aomenc --cpu-used=8`; `allow_intrabc` turns
 > the frame's in-loop filters off, so it is a per-frame choice too) — and **the inter gap on natural motion** (+5% to

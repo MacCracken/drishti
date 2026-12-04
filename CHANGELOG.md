@@ -4,6 +4,83 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 2: each picture's qindex, and libaom's AOM_Q ladder (measured not to pay)
+
+**An encoder's qindex can change between pictures, by the caller or by a ladder.** Until now an encoder coded every
+picture at the qindex it was made with. Rate control (the rest of 0.8.10) has to move it frame by frame.
+- **`av1_encoder_set_qindex(e, q)`** sets the qindex (0..255) for the pictures encoded after it.
+- **`av1_encoder_set_rc(e, mode)`** picks how each picture's `base_q_idx` follows it:
+  - `AV1ENC_RC_FIXED` (the default) codes every picture at it, so every earlier stream is unchanged;
+  - `AV1ENC_RC_Q` codes each at **libaom's one-pass, no-lookahead AOM_Q ladder** around it
+    (`av1/encoder/ratectrl.c` `rc_pick_q_and_bounds_no_stats`). The key frame gets the qindex whose AC quantizer step
+    is 1/4 of the level's. Picture k gets `delta_rate[ k % 8 ]` of it, {1/2, 1, 17/20, 1, 7/10, 1, 17/20, 1}.
+
+  Either setter refuses a bad argument with `DR_ERR_BOUNDS` and leaves the encoder as it was. A picture at
+  `base_q_idx` 0 is coded lossless among lossy ones.
+- **New module `src/av1_rc.cyr`** (`av1_rc_qindex_scaled`, `av1_rc_ladder_qindex`). libaom computes the ladder in
+  doubles, as a binary search. drishti takes the smallest i with den * ac_q( i ) >= num * ac_q( level ).
+  `scripts/refs/qladder_ref.py` transcribes libaom's arithmetic and asserts the two equal at every level, factor and
+  bit depth: 4,608 cases. It reads libaom's AC tables where drishti reads the spec's, so the known answers cross-check
+  the tables too. libaom gives a golden refresh 1/2: drishti's golden interval is 16, a multiple of 8, so its refreshes
+  get 1/2 from `delta_rate` already, and a test holds the interval to that.
+- **`av1_encoder_encode_ivf(e, srcs, count, ...)`** encodes an IVF file through an encoder the caller has set up.
+  `av1_encode_ivf` is that call on a new encoder, byte for byte. `enc-check` now goes through it, takes an optional
+  RC field, and prints each frame's `base_q_idx` as it reads the header (`QIDX`).
+
+**Measured: the ladder does not pay, in drishti or in libaom, so FIXED stays the default.** BD-rate of the ladder
+against the flat qindex, over qindex 40 to 200, 176x144, scored as `make conformance` scores (sample-weighted PSNR):
+
+| clip (motion and references, `decide` 96) | 6 pictures | 17 pictures | 33 pictures |
+|---|---|---|---|
+| natural (libaom's `av1-1-b8-02-allintra`) | -0.21% | +5.25% | +4.16% |
+| testsrc2, panned | | +3.33% | +2.11% |
+| mandelbrot, panned | | -12.36% | |
+
+With every decision on (`decide` 262143, six pictures) the same pattern holds: +3.91% natural, +6.32% testsrc2,
+-4.74% mandelbrot.
+
+libaom's own encoder shows the same signs (`aomenc --passes=1 --lag-in-frames=0 --end-usage=q`, against the same with
+`--min-q` = `--max-q`): +3.23% natural, +4.10% testsrc2, -3.66% mandelbrot over 17 pictures, +4.00% natural over 33.
+So the cost is the rule's, not drishti's coding of it. Split in drishti (17 pictures):
+- the key frame's quarter step alone: +1.08% / +0.96% / -15.90% (natural / testsrc2 / mandelbrot);
+- the inter frames' pattern alone: +7.76% / +4.22% / +6.61%, a cost on every clip;
+- refreshing GOLDEN every 8 pictures, where the boosted frames fall, does not rescue it: +6.89% / +3.37% / -12.07%.
+
+Rate control starts from a flat qindex. A key-frame boost may earn its place there by measurement, per content.
+
+**The gate:**
+- **A new suite, `tests/av1_enc_rc.tcyr`** (306 assertions, 8 s, poisoned):
+  - the port's known answers: digests over every level per (bit depth, factor); 13 of the cases where the scaled step
+    lands exactly on a table entry, at every depth, where only `>=` gives the answer (at 8 bits, level 9's key frame
+    is lossless); and whole 17-picture ladders;
+  - encoders in both modes, the qindex and mode set between pictures. Every frame's `base_q_idx`, as a decoder reads
+    its header, is the mode's, and every frame decodes to the encoder's reconstruction, deciding nothing and deciding
+    everything. A lossless frame among lossy ones decodes to its source;
+  - the refusals; FIXED set explicitly, byte for byte the default; `av1_encoder_encode_ivf` against `av1_encode_ivf`.
+- **`make conformance`**:
+  - every inter-encoder case's frames must carry `base_q_idx` Q as the vector probe reads them;
+  - seven new `_rcq` cases (every format and depth, both superblock sizes, `decide` 96 and everything) must carry the
+    port's ladder (`qladder_ref.py --seq`) and decode in aomdec and dav1d to the reconstruction;
+  - where the ladder puts the key frame at 0, aomdec's first picture must be the source's.
+- **Witnessed** by 19 mutants of the new code, each killed by the suite, with an unmutated copy passing:
+  - the comparison `>` for `>=`, the search starting at 1 or stopping at 254, `num` and `den` swapped;
+  - each of the ladder's factors, `k & 3` for `k & 7`, the intra flag taken from the frame number;
+  - the mode ignored, the inter frames off by one picture;
+  - each setter storing nothing, taking 256, refusing 0, or taking mode 2;
+  - the default mode Q;
+  - `av1_encoder_encode_ivf` taking 0 pictures.
+
+  Two encoder mutants fail the new conformance checks: the mode ignored (the probe reads 8 8 8 ... where the case
+  wants 0 8 6 ...), and fixed-mode inter frames at Q + 1. A third, the default mode Q, passes conformance, since
+  `enc-check` always sets the mode. The suite kills it.
+
+**Gates:**
+- `make test`: 54 suites, 37,301 assertions (+306, the new `av1_enc_rc`), in 454 s.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: 7771 matched / 0 known-gap / 0 regressed (+62, the seven `_rcq` cases), in 114 minutes.
+
 ### Added — 0.8.10 bite 1: the encoder's memory bound — a clip settles at a fixed footprint
 
 **An encoder's memory is bounded.** drishti's allocator never frees, and an encoder took everything it allocated from

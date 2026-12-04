@@ -1,0 +1,407 @@
+# tests/av1_enc_rc.tcyr — RATE CONTROL (src/av1_rc.cyr, and each picture's qindex in src/av1_enc.cyr; 0.8.10)
+#
+# Bite 2: THE QINDEX OF EACH PICTURE, and the frame-level ladder (libaom's one-pass AOM_Q rule).
+#   * the ladder's arithmetic against scripts/refs/qladder_ref.py's known answers, which it computes from LIBAOM's AC
+#     tables (drishti's are the spec's) and holds equal to libaom's double arithmetic: per bit depth and factor, a
+#     position-weighted digest over every level; the cases where the scaled step lands exactly on a table entry, where
+#     only >= gives the answer; and whole ladders over 17 pictures;
+#   * an encoder in either mode: every picture's base_q_idx, as a decoder reads its header, is the one the mode gives —
+#     AV1ENC_RC_FIXED's the qindex in force when it was encoded, AV1ENC_RC_Q's the ladder's around it — with
+#     av1_encoder_set_qindex and av1_encoder_set_rc between pictures, and every picture decodes to the encoder's
+#     reconstruction: a lossless picture among lossy ones too, exactly its source;
+#   * the setters' refusals (the encoder as it was), the default byte for byte, and av1_encoder_encode_ivf.
+# The encodes run poisoned, as every encoder suite: what an encoder returns dies at its next call (ADR 0003).
+include "src/main.cyr"
+
+enum RctConst {
+    RCT_MAX = 16;   # pictures a sequence holds
+}
+var Rct_Srcs = 0;   # RCT_MAX DrFrame pointers: the pictures
+var Rct_Tus = 0;    # the temporal units coded (copies)
+var Rct_Lens = 0;   # their lengths
+var Rct_Recs = 0;   # the reconstructions (copies)
+var Rct_Seed = 1;
+fn rct_rnd(): i64 {
+    Rct_Seed = ((Rct_Seed * 1103515245) + 12345) & 2147483647;
+    return Rct_Seed >> 8;
+}
+# n pictures of w x h: a gradient moved k samples right in picture k, with a 6 x 6 noise square riding on it
+fn rct_seq(w, h, np, subx, suby, bd, n): i64 {
+    var k = 0;
+    var e = 0;
+    var maxv = (1 << bd) - 1;
+    while (k < n) {
+        var f = dr_frame_new(w, h, np, subx, suby, bd, 8, &e);
+        if (f == 0) { return 1; }
+        Rct_Seed = 7;
+        var p = 0;
+        while (p < np) {
+            var sx = 0;
+            var sy = 0;
+            if (p > 0) {
+                sx = subx;
+                sy = suby;
+            }
+            var y = 0;
+            while (y < dr_frame_plane_height(f, p)) {
+                var x = 0;
+                while (x < dr_frame_plane_width(f, p)) {
+                    var gx = x - (k >> sx);
+                    var v = (((((gx * 5) + (y * 3)) + (p * 40)) % (maxv + 1)) + (maxv + 1)) % (maxv + 1);
+                    var lx = x << sx;
+                    var ly = y << sy;
+                    if ((lx >= (k + 4)) && (lx < (k + 10)) && (ly >= 4) && (ly < 10)) { v = rct_rnd() % (maxv + 1); }
+                    dr_frame_set(f, p, x, y, v);
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            p = p + 1;
+        }
+        store64(Rct_Srcs + (k * 8), f);
+        k = k + 1;
+    }
+    return 0;
+}
+# picture k through encoder e, a copy of its temporal unit and reconstruction kept (each valid only until e's next
+# call). DR_OK, or the encoder's error.
+fn rct_enc(e, k): i64 {
+    var len = 0;
+    var rec = 0;
+    var err = 0;
+    var tu = av1_encoder_encode(e, load64(Rct_Srcs + (k * 8)), &len, &rec, &err);
+    if (tu == 0) { return err; }
+    var cp = dr_alloc(len);
+    var rc = dr_frame_clone(rec, &err);
+    if ((cp == 0) || (rc == 0)) { return DR_ERR_OOM; }
+    dr_copy(cp, tu, len);
+    store64(Rct_Tus + (k * 8), cp);
+    store64(Rct_Lens + (k * 8), len);
+    store64(Rct_Recs + (k * 8), rc);
+    return DR_OK;
+}
+# 1 when frames a and b hold the same visible samples in every plane
+fn rct_same(a, b): i64 {
+    if ((a == 0) || (b == 0)) { return 0; }
+    if (dr_frame_num_planes(a) != dr_frame_num_planes(b)) { return 0; }
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        if ((dr_frame_plane_width(a, p) != dr_frame_plane_width(b, p))
+          || (dr_frame_plane_height(a, p) != dr_frame_plane_height(b, p))) {
+            return 0;
+        }
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+# The n temporal units kept, read as a decoder reads them: each frame header parsed against the reference state the
+# frames before it left, each frame decoded against the DPB and the 7.20 update run. Each frame's base_q_idx must be
+# want[ k ] (n i64), its picture the encoder's reconstruction, and where want[ k ] is 0 the source itself. 0, or -1
+# when a frame did not parse or decode.
+fn rct_check(n, want, what): i64 {
+    var refs = av1_ref_state_new();
+    var dpb = av1_dpb_new();
+    var seq = 0;
+    var k = 0;
+    while (k < n) {
+        var tu = load64(Rct_Tus + (k * 8));
+        var it = av1_obu_iter_init(tu, load64(Rct_Lens + (k * 8)));
+        var t = 0;
+        var off = 0;
+        var sz = 0;
+        var nf = 0;
+        while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+            var e = 0;
+            if (t == AV1_OBU_SEQUENCE_HEADER) { seq = av1_seq_parse(tu + off, sz, &e); }
+            if ((t == AV1_OBU_FRAME) && (seq != 0)) {
+                var fh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, tu + off, sz, &e);
+                if (fh == 0) { assert(0, what); return 0 - 1; }
+                assert_eq(av1_fh_base_q_idx(fh), load64(want + (k * 8)), what);
+                var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
+                var fr = av1_decode_frame_ref(seq, fh, dpb, refs, tu + off + hb, sz - hb, &e);
+                if (fr == 0) { assert(0, what); return 0 - 1; }
+                assert(rct_same(fr, load64(Rct_Recs + (k * 8))), "...the frame decodes to its reconstruction");
+                if (load64(want + (k * 8)) == 0) {
+                    assert(rct_same(fr, load64(Rct_Srcs + (k * 8))), "...and at base_q_idx 0 to its source");
+                }
+                av1_dpb_update(dpb, refs, seq, fh, fr);
+                nf = nf + 1;
+            }
+        }
+        assert_eq(nf, 1, "one frame a temporal unit");
+        k = k + 1;
+    }
+    return 0;
+}
+# want[ 0..n ) from the n values given (a sequence's expected base_q_idx, from qladder_ref.py --seq where a ladder)
+var Rct_Want = 0;   # RCT_MAX i64
+fn rct_want(n, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12): i64 {
+    store64(Rct_Want, a0);
+    store64(Rct_Want + 8, a1);
+    store64(Rct_Want + 16, a2);
+    store64(Rct_Want + 24, a3);
+    store64(Rct_Want + 32, a4);
+    store64(Rct_Want + 40, a5);
+    store64(Rct_Want + 48, a6);
+    store64(Rct_Want + 56, a7);
+    store64(Rct_Want + 64, a8);
+    store64(Rct_Want + 72, a9);
+    store64(Rct_Want + 80, a10);
+    store64(Rct_Want + 88, a11);
+    store64(Rct_Want + 96, a12);
+    return n;
+}
+
+# ---- the ladder's arithmetic: scripts/refs/qladder_ref.py's known answers ----
+fn rct_digest(num, den, bd): i64 {
+    var h = 0;
+    var cq = 0;
+    while (cq < 256) {
+        h = h + ((cq + 1) * av1_rc_qindex_scaled(cq, num, den, bd));
+        cq = cq + 1;
+    }
+    return h;
+}
+# (1) sum over every level cq of ( cq + 1 ) * the qindex at num / den of its step, per bit depth: position-weighted,
+# so a value off at any level, or two swapped, moves it. Factor 1 gives the level itself: sum cq ( cq + 1 ) = 5592320.
+fn test_rc_digests() {
+    assert_eq(rct_digest(1, 4, 8), 3075564, "8-bit, 1/4 of the step (an intra frame's): every level");
+    assert_eq(rct_digest(1, 2, 8), 4312696, "8-bit, 1/2");
+    assert_eq(rct_digest(7, 10, 8), 4942263, "8-bit, 7/10");
+    assert_eq(rct_digest(17, 20, 8), 5304557, "8-bit, 17/20");
+    assert_eq(rct_digest(1, 1, 8), 5592320, "8-bit, the whole step: the level itself");
+    assert_eq(rct_digest(1, 4, 10), 3176166, "10-bit, 1/4");
+    assert_eq(rct_digest(1, 2, 10), 4361202, "10-bit, 1/2");
+    assert_eq(rct_digest(7, 10, 10), 4963917, "10-bit, 7/10");
+    assert_eq(rct_digest(17, 20, 10), 5315287, "10-bit, 17/20");
+    assert_eq(rct_digest(1, 1, 10), 5592320, "10-bit, the whole step");
+    assert_eq(rct_digest(1, 4, 12), 3200495, "12-bit, 1/4");
+    assert_eq(rct_digest(1, 2, 12), 4371340, "12-bit, 1/2");
+    assert_eq(rct_digest(7, 10, 12), 4969320, "12-bit, 7/10");
+    assert_eq(rct_digest(17, 20, 12), 5317114, "12-bit, 17/20");
+    assert_eq(rct_digest(1, 1, 12), 5592320, "12-bit, the whole step");
+}
+# (2) where den * ac[ i ] == num * ac[ cq ] exactly, the answer is i: libaom's search stops at the first step that
+# REACHES the target. A strict comparison would give i + 1 — at 8 bits, level 9's intra frame lossy instead of lossless.
+fn test_rc_boundary() {
+    assert_eq(av1_rc_qindex_scaled(9, 1, 4, 8), 0, "8-bit level 9, 1/4: ac[ 0 ] is exactly a quarter of ac[ 9 ]");
+    assert_eq(av1_rc_qindex_scaled(25, 1, 4, 8), 1, "8-bit level 25, 1/4: 1");
+    assert_eq(av1_rc_qindex_scaled(1, 1, 2, 8), 0, "8-bit level 1, 1/2: 0");
+    assert_eq(av1_rc_qindex_scaled(9, 1, 2, 8), 1, "8-bit level 9, 1/2: 1");
+    assert_eq(av1_rc_qindex_scaled(13, 7, 10, 8), 7, "8-bit level 13, 7/10: 7");
+    assert_eq(av1_rc_qindex_scaled(13, 17, 20, 8), 10, "8-bit level 13, 17/20: 10");
+    assert_eq(av1_rc_qindex_scaled(4, 1, 4, 10), 0, "10-bit level 4, 1/4: 0");
+    assert_eq(av1_rc_qindex_scaled(5, 1, 2, 10), 1, "10-bit level 5, 1/2: 1");
+    assert_eq(av1_rc_qindex_scaled(9, 7, 10, 10), 6, "10-bit level 9, 7/10: 6");
+    assert_eq(av1_rc_qindex_scaled(58, 17, 20, 10), 50, "10-bit level 58, 17/20: 50 (the one 10-bit case)");
+    assert_eq(av1_rc_qindex_scaled(57, 1, 4, 12), 19, "12-bit level 57, 1/4: 19");
+    assert_eq(av1_rc_qindex_scaled(6, 1, 2, 12), 3, "12-bit level 6, 1/2: 3");
+    assert_eq(av1_rc_qindex_scaled(156, 7, 10, 12), 136, "12-bit level 156, 7/10: 136");
+    assert_eq(av1_rc_qindex_scaled(255, 1, 1, 8), 255, "the top level, the whole step: 255");
+    assert_eq(av1_rc_qindex_scaled(0, 1, 4, 12), 0, "level 0: 0");
+}
+# (3) whole ladders, pictures 0..16 (picture 0 the intra frame), as qladder_ref.py prints them
+fn rct_ladder(cq, bd, a0, a1, a2, a3, a4, a5, a6, a7, a8, what): i64 {
+    var ok = 1;
+    var k = 0;
+    while (k < 17) {
+        var want = a0;
+        var j = k;
+        if (j > 8) { j = j - 8; }   # the factors repeat every eight pictures: picture 16's is picture 8's
+        if (j == 1) { want = a1; }
+        if (j == 2) { want = a2; }
+        if (j == 3) { want = a3; }
+        if (j == 4) { want = a4; }
+        if (j == 5) { want = a5; }
+        if (j == 6) { want = a6; }
+        if (j == 7) { want = a7; }
+        if (j == 8) { want = a8; }
+        if (av1_rc_ladder_qindex(cq, bd, k == 0, k) != want) { ok = 0; }
+        k = k + 1;
+    }
+    assert(ok, what);
+    return 0;
+}
+fn test_rc_ladders() {
+    rct_ladder(0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, "8-bit level 0: lossless every picture");
+    rct_ladder(8, 8, 0, 8, 6, 8, 4, 8, 6, 8, 1, "8-bit level 8: 0 8 6 8 4 8 6 8 1 ...");
+    rct_ladder(120, 8, 31, 120, 109, 120, 98, 120, 109, 120, 69, "8-bit level 120: 31 120 109 120 98 120 109 120 69");
+    rct_ladder(255, 8, 183, 255, 247, 255, 237, 255, 247, 255, 219, "8-bit level 255: 183 255 247 ... 219");
+    rct_ladder(100, 10, 30, 100, 89, 100, 74, 100, 89, 100, 54, "10-bit level 100: 30 100 89 100 74 ... 54");
+    rct_ladder(60, 12, 20, 60, 53, 60, 45, 60, 53, 60, 34, "12-bit level 60: 20 60 53 60 45 ... 34");
+    # the intra flag, not the picture number, picks the intra factor
+    assert_eq(av1_rc_ladder_qindex(120, 8, 1, 5), 31, "an intra frame at picture 5: 1/4, as picture 0's");
+    assert_eq(av1_rc_ladder_qindex(120, 8, 0, 0), 69, "an inter frame at picture 0: delta_rate[ 0 ], 1/2");
+    assert_eq(av1_rc_ladder_qindex(120, 8, 0, 20), 98, "picture 20, past the ladder's 17: 20 mod 8 = 4, 7/10");
+}
+# libaom gives a GOLDEN refresh 1/2 of the step; drishti's every AV1ENC_GOLDEN_INTERVAL-th picture lands where
+# delta_rate gives 1/2 already, as long as the interval is a multiple of the ladder's period
+fn test_rc_golden_interval() {
+    assert_eq(AV1ENC_GOLDEN_INTERVAL % 8, 0, "the golden interval is a multiple of 8: its refreshes take 1/2");
+    assert_eq(av1_rc_ladder_qindex(120, 8, 0, AV1ENC_GOLDEN_INTERVAL), 69, "...the golden refresh at 1/2 (69)");
+}
+
+# ---- an encoder in either mode ----
+# FIXED, the qindex changed between pictures: 60, 60, then 200, then 0 (a lossless inter frame between lossy ones),
+# then 255; in 4:2:0 8-bit 32x16, deciding nothing and deciding everything
+fn rct_fixed(decide, what): i64 {
+    if (rct_seq(32, 16, 3, 1, 1, 8, 5) != 0) { assert(0, "pictures"); return 0; }
+    var err = 0;
+    var e = av1_encoder_new(60, AV1ENC_BLOCK_8X8, 0, decide, &err);
+    if (e == 0) { assert(0, what); return 0; }
+    var r = rct_enc(e, 0);
+    if (r == DR_OK) { r = rct_enc(e, 1); }
+    if (r == DR_OK) { r = av1_encoder_set_qindex(e, 200); }
+    if (r == DR_OK) { r = rct_enc(e, 2); }
+    if (r == DR_OK) { r = av1_encoder_set_qindex(e, 0); }
+    if (r == DR_OK) { r = rct_enc(e, 3); }
+    if (r == DR_OK) { r = av1_encoder_set_qindex(e, 255); }
+    if (r == DR_OK) { r = rct_enc(e, 4); }
+    assert_eq(r, DR_OK, what);
+    if (r != DR_OK) { return 0; }
+    rct_check(rct_want(5, 60, 60, 200, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0), Rct_Want, what);
+    return 0;
+}
+fn test_rc_fixed() {
+    rct_fixed(0, "FIXED, deciding nothing: base_q_idx 60 60 200 0 255, set between pictures");
+    rct_fixed(262143, "FIXED, deciding everything: 60 60 200 0 255");
+}
+# Q: the ladder around the level, every format; qladder_ref.py --seq CQ BD N gives each sequence
+fn rct_q(w, h, np, subx, suby, bd, cq, decide, n, what): i64 {
+    if (rct_seq(w, h, np, subx, suby, bd, n) != 0) { assert(0, "pictures"); return 0; }
+    var err = 0;
+    var e = av1_encoder_new(cq, AV1ENC_BLOCK_8X8, 0, decide, &err);
+    if (e == 0) { assert(0, what); return 0; }
+    var r = av1_encoder_set_rc(e, AV1ENC_RC_Q);
+    var k = 0;
+    while ((k < n) && (r == DR_OK)) {
+        r = rct_enc(e, k);
+        k = k + 1;
+    }
+    assert_eq(r, DR_OK, what);
+    if (r != DR_OK) { return 0; }
+    rct_check(n, Rct_Want, what);
+    return 0;
+}
+fn test_rc_q() {
+    rct_want(10, 31, 120, 109, 120, 98, 120, 109, 120, 69, 120, 0, 0, 0);
+    rct_q(32, 16, 3, 1, 1, 8, 120, 96, 10, "Q, 4:2:0 8-bit level 120 (motion, references): 31 120 109 ... 69 120");
+    rct_want(10, 30, 100, 89, 100, 74, 100, 89, 100, 54, 100, 0, 0, 0);
+    rct_q(24, 16, 3, 1, 0, 10, 100, 96, 10, "Q, 4:2:2 10-bit level 100: 30 100 89 100 74 100 89 100 54 100");
+    rct_want(10, 20, 60, 53, 60, 45, 60, 53, 60, 34, 60, 0, 0, 0);
+    rct_q(16, 16, 3, 0, 0, 12, 60, 96, 10, "Q, 4:4:4 12-bit level 60: 20 60 53 60 45 60 53 60 34 60");
+    rct_want(10, 0, 8, 6, 8, 4, 8, 6, 8, 1, 8, 0, 0, 0);
+    rct_q(32, 16, 1, 1, 1, 8, 8, 96, 10, "Q, monochrome level 8: a LOSSLESS key frame, 0 8 6 8 4 8 6 8 1 8");
+    rct_want(9, 0, 8, 6, 8, 4, 8, 6, 8, 1, 0, 0, 0, 0);
+    rct_q(32, 16, 3, 1, 1, 8, 8, 262143, 9, "Q deciding everything, level 8: the lossless key frame's filters off");
+    rct_want(3, 183, 255, 247, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    rct_q(32, 16, 3, 1, 1, 8, 255, 262143, 3, "Q deciding everything, level 255: 183 255 247");
+}
+# the modes switched and the level moved between pictures: FIXED 120 for pictures 0-3; Q from picture 4 (98 120 109
+# 120 69: level 120's ladder at pictures 4-8); level 200 from picture 9 (200 192 200: its ladder at 9-11); FIXED again
+# at picture 12 (200)
+fn test_rc_switch() {
+    if (rct_seq(32, 16, 3, 1, 1, 8, 13) != 0) { assert(0, "pictures"); return 0; }
+    var err = 0;
+    var e = av1_encoder_new(120, AV1ENC_BLOCK_8X8, 0, AV1ENC_DECIDE_MOTION, &err);
+    var r = DR_OK;
+    if (e == 0) { r = err; }
+    var k = 0;
+    while ((k < 13) && (r == DR_OK)) {
+        if (k == 4) { r = av1_encoder_set_rc(e, AV1ENC_RC_Q); }
+        if ((k == 9) && (r == DR_OK)) { r = av1_encoder_set_qindex(e, 200); }
+        if ((k == 12) && (r == DR_OK)) { r = av1_encoder_set_rc(e, AV1ENC_RC_FIXED); }
+        if (r == DR_OK) { r = rct_enc(e, k); }
+        k = k + 1;
+    }
+    assert_eq(r, DR_OK, "thirteen pictures, the mode and level set between them");
+    if (r != DR_OK) { return 0; }
+    rct_check(rct_want(13, 120, 120, 120, 120, 98, 120, 109, 120, 69, 200, 192, 200, 200), Rct_Want,
+      "FIXED 120 x4, then Q: 98 120 109 120 69, level 200: 200 192 200, FIXED: 200");
+    return 0;
+}
+
+# ---- the setters, the default, av1_encoder_encode_ivf ----
+fn test_rc_refusals() {
+    if (rct_seq(32, 16, 3, 1, 1, 8, 2) != 0) { assert(0, "pictures"); return 0; }
+    var err = 0;
+    var e = av1_encoder_new(90, AV1ENC_BLOCK_8X8, 0, 0, &err);
+    assert(e != 0, "an encoder");
+    assert_eq(av1_encoder_set_qindex(0, 10), DR_ERR_BOUNDS, "set_qindex: no encoder");
+    assert_eq(av1_encoder_set_qindex(e, 0 - 1), DR_ERR_BOUNDS, "set_qindex: -1");
+    assert_eq(av1_encoder_set_qindex(e, 256), DR_ERR_BOUNDS, "set_qindex: 256");
+    assert_eq(av1_encoder_set_rc(0, AV1ENC_RC_Q), DR_ERR_BOUNDS, "set_rc: no encoder");
+    assert_eq(av1_encoder_set_rc(e, 2), DR_ERR_BOUNDS, "set_rc: a mode that is neither");
+    assert_eq(av1_encoder_set_rc(e, 0 - 1), DR_ERR_BOUNDS, "set_rc: -1");
+    # every refusal left the encoder as it was: FIXED at 90
+    assert_eq(rct_enc(e, 0), DR_OK, "a picture after the refusals");
+    assert_eq(av1_encoder_set_qindex(e, 255), DR_OK, "set_qindex: 255, the top");
+    assert_eq(av1_encoder_set_qindex(e, 0), DR_OK, "set_qindex: 0, lossless");
+    assert_eq(rct_enc(e, 1), DR_OK, "a picture at it");
+    rct_check(rct_want(2, 90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), Rct_Want, "the refusals changed nothing: 90, 0");
+    return 0;
+}
+# FIXED set explicitly, at the encoder's own qindex, is the default encoder byte for byte; av1_encoder_encode_ivf on a
+# fresh encoder is av1_encode_ivf byte for byte, and refuses what av1_encode_ivf refuses
+fn test_rc_default() {
+    if (rct_seq(32, 16, 3, 1, 1, 8, 4) != 0) { assert(0, "pictures"); return 0; }
+    var err = 0;
+    var len_a = 0;
+    var a = av1_encode_ivf(Rct_Srcs, 4, 80, AV1ENC_BLOCK_8X8, 0, 96, &len_a, 0, &err);
+    var e = av1_encoder_new(80, AV1ENC_BLOCK_8X8, 0, 96, &err);
+    assert_eq(av1_encoder_set_rc(e, AV1ENC_RC_FIXED), DR_OK, "set_rc FIXED");
+    assert_eq(av1_encoder_set_qindex(e, 80), DR_OK, "set_qindex at the encoder's own");
+    var len_b = 0;
+    var b = av1_encoder_encode_ivf(e, Rct_Srcs, 4, &len_b, 0, &err);
+    assert((a != 0) && (b != 0), "two IVF files");
+    if ((a == 0) || (b == 0)) { return 0; }
+    var same = (len_a == len_b);
+    var i = 0;
+    while (same && (i < len_a)) {
+        if (load8(a + i) != load8(b + i)) { same = 0; }
+        i = i + 1;
+    }
+    assert(same, "the default's stream, byte for byte");
+    var n = 1;
+    assert_eq(av1_encoder_encode_ivf(0, Rct_Srcs, 4, &n, 0, &err), 0, "encode_ivf: no encoder");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    assert_eq(n, 0, "...length 0");
+    var e2 = av1_encoder_new(80, AV1ENC_BLOCK_8X8, 0, 0, &err);
+    assert_eq(av1_encoder_encode_ivf(e2, Rct_Srcs, 0, &n, 0, &err), 0, "encode_ivf: no pictures");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
+    dr_alloc_set_poison(1);
+    if (av1_tables_init() != DR_OK) { return 1; }
+    Rct_Srcs = dr_alloc(RCT_MAX * 8);
+    Rct_Tus = dr_alloc(RCT_MAX * 8);
+    Rct_Lens = dr_alloc(RCT_MAX * 8);
+    Rct_Recs = dr_alloc(RCT_MAX * 8);
+    Rct_Want = dr_alloc(RCT_MAX * 8);
+    test_group("the ladder (libaom's AOM_Q): scripts/refs/qladder_ref.py's known answers");
+    test_rc_digests();
+    test_rc_boundary();
+    test_rc_ladders();
+    test_rc_golden_interval();
+    test_group("each picture's qindex: FIXED and Q, set between pictures, as a decoder reads it");
+    test_rc_fixed();
+    test_rc_q();
+    test_rc_switch();
+    test_group("the setters' refusals, the default byte for byte, av1_encoder_encode_ivf");
+    test_rc_refusals();
+    test_rc_default();
+    return assert_summary();
+}

@@ -800,6 +800,15 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 # codes is_motion_mode_switchable and allow_warped_motion, and every single-reference candidate is tried again with
 # OBMC and with local warp. A lossy case must read a cell of one of them (the decoder's grid: enc-check's obmc and
 # warp); an _obmc case an OBMC cell, a _warp case a LOCALWARP one, lossless ones too.
+#
+# EACH FRAME'S QINDEX (0.8.10 bite 2): the vector probe must read base_q_idx Q in every frame header — or, in an _rcq
+# case (enc-check's RC 1: av1_encoder_set_rc AV1ENC_RC_Q), libaom's AOM_Q ladder around Q, frame by frame, as
+# scripts/refs/qladder_ref.py --seq Q BITDEPTH F prints it (libaom's arithmetic, from libaom's tables; without python3
+# the case is skipped, never passed). So a stream whose frames change qindex — the key frame at a quarter of Q's step,
+# the eighth at half, a lossless key frame below lossy ones at the smallest Q — decodes in aomdec and dav1d to the
+# encoder's reconstruction; where the ladder puts the key frame at 0 (Q 8 at 8 bits), aomdec's first picture must be
+# the source's, byte for byte, the pictures after it lossy. An _rcq case's stream is no earlier bite's, so the md5
+# anchors do not apply to it.
 PAN_VF="scroll=horizontal=0.013:vertical=0.006"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
 intmono_99x61_q100_b3_f4 int420_99x61_q30_b3_f4 int420b12_64x64_q40_b12_f3 int420_17x9_q50_b3_f5 \
@@ -863,7 +872,10 @@ int444_160x120_q90_b6_f4_pan_obmc_warp_d131168 int422b10_72x40_q80_b3_f5_pan_obm
 intmono_99x61_q100_b3_f5_pan_obmc_warp_d131168 int420_352x288_q60_b15_f4_pan_s128_obmc_warp_d131168 \
 int420b12_64x64_q40_b6_f4_pan_s128_obmc_warp_d131168 int420ll_176x144_q0_b6_f5_pan_obmc_d131168 \
 int420_176x144_q60_b6_f6_cut_obmc_warp_d131168 int420_176x144_q120_b3_f3_pan_obmc_warp_d262143 \
-int422_200x136_q120_b6_f4_pan_s128_obmc_warp_d131168 int420_99x61_q100_b3_f5_pan_obmc_warp_d132192"
+int422_200x136_q120_b6_f4_pan_s128_obmc_warp_d131168 int420_99x61_q100_b3_f5_pan_obmc_warp_d132192 \
+int420_176x144_q120_b6_f10_pan_rcq_d96 int420_64x64_q8_b6_f10_pan_rcq_d96 int422b10_72x40_q100_b3_f9_pan_rcq_d96 \
+int420b12_64x64_q60_b6_f9_pan_s128_rcq_d96 intmono_99x61_q200_b3_f9_pan_rcq_d96 int444_160x120_q255_b6_f3_pan_rcq_d96 \
+int420_176x144_q120_b3_f4_pan_rcq_d262143"
 # the vector probe's output on stdin: 1 when every inter frame k (the k-th after the key frame) points LAST_FRAME at slot
 # ( k - 1 ) mod 3, LAST2 at ( k - 2 ) mod 3, LAST3 at k mod 3 and the other four at slot 3 (GOLDEN), and refreshes slot
 # k mod 3 and, when 16 divides k, slot 3 — the encoder's reference structure (0.8.8 bite 4) — else 0
@@ -878,11 +890,12 @@ ref_ring() {
         END { print ((bad == 0 && k > 1) ? 1 : 0) }'
 }
 intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwiener|_lrswitch][_ctm][_ctd][_ii][_obmc]
-    #                    [_warp][_dD] (five tokens at most)
+    #                    [_warp][_rcq][_dD] (five tokens at most)
     local n="$1" kind geo qs bs fs t1 t2 t3 t4 t5
     IFS=_ read -r kind geo qs bs fs t1 t2 t3 t4 t5 <<< "$n"
     local w="${geo%x*}" h="${geo#*x}" q="${qs#q}" b="${bs#b}" fr="${fs#f}" sb=64 pf bd fmt out sbw=0 dec=0 tk
     local src=testsrc2 vf="" pan=0 flip=0 lrunits=0 lrwiener=0 lrswitch=0 ctm=0 ctd=0 iitok=0 obmctok=0 warptok=0
+    local rcq=0
     if [ $((w % 2)) -ne 0 ] || [ $((h % 2)) -ne 0 ]; then src=mandelbrot; fi
     for tk in "${t1:-}" "${t2:-}" "${t3:-}" "${t4:-}" "${t5:-}"; do
         case "$tk" in
@@ -899,6 +912,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             ii) iitok=1 ;;
             obmc) obmctok=1 ;;
             warp) warptok=1 ;;
+            rcq) rcq=1 ;;
             d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9][0-9])
                 dec="${tk#d}" ;;
             "") ;;
@@ -952,7 +966,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
     fi
     cp "$WORK/$n.src.yuv" build/enc-input.yuv
-    echo "$w $h $bd $fmt $q $b $sb $dec $fr" > build/enc-input.cfg
+    echo "$w $h $bd $fmt $q $b $sb $dec $fr $rcq" > build/enc-input.cfg
     out=$(timeout 600 ./build/drishti-enc-check 2>&1)
     if ! echo "$out" | grep -q '^SUMMARY ok'; then
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
@@ -1071,7 +1085,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
           "self-guided unit(s): it would prove nothing)"
         fail=$((fail+1)); return
     fi
-    if [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072))) -eq 0 ]; then
+    if [ "$rcq" = "0" ] \
+      && [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -1117,6 +1132,21 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         echo "  $n: REGRESSED (the probe does not read the reference ring and GOLDEN in every inter frame header)"
         fail=$((fail+1)); return
     fi
+    # each frame's base_q_idx as the probe reads it: Q in every frame, or with _rcq the ladder qladder_ref.py gives
+    local gotq wantq
+    gotq=$(echo "$probe" | sed -n 's/^ *base_q_idx=//p' | tr '\n' ' ' | sed 's/ $//')
+    wantq=$(yes "$q" | head -n "$fr" | tr '\n' ' ' | sed 's/ $//')
+    if [ "$rcq" = "1" ]; then
+        if ! command -v python3 >/dev/null 2>&1; then
+            skip_case "$n" "python3 not on PATH (the ladder's port)"; return
+        fi
+        wantq=$(python3 scripts/refs/qladder_ref.py --seq "$q" "$bd" "$fr") \
+            || { echo "  $n: SETUP FAILED (scripts/refs/qladder_ref.py)"; fail=$((fail+1)); return; }
+    fi
+    if [ "$gotq" != "$wantq" ]; then
+        echo "  $n: REGRESSED (the probe reads base_q_idx $gotq; the case's mode gives $wantq)"
+        fail=$((fail+1)); return
+    fi
     local lrmax
     lrmax=$(echo "$probe" | sed -n 's/^ *lr_units_y=//p' | sort -n | tail -1)
     if [ "$lrunits" = "1" ] && [ "${lrmax:-0}" -lt 2 ]; then
@@ -1132,7 +1162,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
       "(${nmask:-?} masked, ${ndist:-?} distance-weighted), ${nii:-?} inter-intra, ${nobmc:-?} OBMC, ${nwarp:-?}" \
       "local warp, ${nfilt:-?} smooth or sharp, ${nlf:-?} frame(s) deblocked, ${ncdef:-?} with CDEF, ${nlr:-?} restored (in at most" \
       "${lrmax:-0} luma units; ${nlrw:-?} Wiener / ${nlrs:-?} self-guided units, ${nlrsw:-?} switchable plane(s));" \
-      "decide $dec;" \
+      "decide $dec; base_q_idx $gotq;" \
       "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
@@ -1142,6 +1172,18 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             echo "  $n: lossless — aomdec's output is the source clip, byte for byte"; pass=$((pass+1))
         else
             echo "  $n: REGRESSED (lossless: aomdec's output is not the source clip)"; fail=$((fail+1))
+        fi
+    fi
+    if [ "$rcq" = "1" ] && [ "$q" != "0" ] && [ "${wantq%% *}" = "0" ]; then
+        # the ladder put the key frame at base_q_idx 0 (lossless) in front of lossy frames
+        local fsz=$(( $(stat -c %s "$WORK/$n.src.yuv") / fr ))
+        aomdec --rawvideo -o "$WORK/$n.ll.yuv" "$WORK/$n.ivf" >/dev/null 2>&1
+        if [ -s "$WORK/$n.ll.yuv" ] && cmp -s -n "$fsz" "$WORK/$n.ll.yuv" "$WORK/$n.src.yuv"; then
+            echo "  $n: the ladder's lossless key frame — aomdec's first picture is the source's, byte for byte"
+            pass=$((pass+1))
+        else
+            echo "  $n: REGRESSED (the key frame at base_q_idx 0: aomdec's first picture is not the source's)"
+            fail=$((fail+1))
         fi
     fi
 }

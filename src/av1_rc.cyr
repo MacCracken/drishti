@@ -1,0 +1,52 @@
+# @public — drishti AV1: RATE CONTROL (0.8.10) — the qindex each frame is coded at.
+#
+# The spec defines no encoder decision, so what is chosen here is drishti's; scripts/refs/qladder_ref.py transcribes
+# the libaom code each part follows and holds every known answer tests/av1_enc_rc.tcyr asserts.
+#
+# THE FRAME-LEVEL LADDER (bite 2) is libaom's one-pass, no-lookahead AOM_Q rule (av1/encoder/ratectrl.c
+# rc_pick_q_and_bounds_no_stats, AOM_Q: q = active_best_quality) around a constant-quality level cq: a frame's qindex
+# is av1_find_qindex( q( cq ) * f ), the first qindex whose quantizer step reaches f times cq's, where f is
+#   - 1/4 for an intra frame (frame_is_intra_only);
+#   - delta_rate[ k % 8 ] = { 1/2, 1, 17/20, 1, 7/10, 1, 17/20, 1 } for any other frame, k its frame number (libaom's
+#     current_frame->frame_number: pictures since the encoder's first, which is 0).
+# libaom gives a golden refresh 1/2 as well (an alt-ref refresh 2/5): drishti refreshes GOLDEN every
+# AV1ENC_GOLDEN_INTERVAL-th picture, a multiple of 8, where delta_rate[ 0 ] is 1/2 already — tests/av1_enc_rc.tcyr
+# holds the interval to that — and codes no alt-ref. libaom's step is av1_convert_qindex_to_q, the AC quantizer over
+# 4 / 16 / 64 at 8 / 10 / 12 bits; its search is a binary one in doubles. The table is strictly increasing, so in
+# integers the qindex is the smallest i with den * ac_q( i ) >= num * ac_q( cq ), f = num / den: never below 0 (libaom's
+# best_quality) nor, f <= 1, above cq. qladder_ref.py asserts that equal to libaom's double arithmetic at every cq,
+# factor and bit depth (4,608 cases). The products stay below 2^21 (ac_q < 2^15, num and den <= 20).
+#
+# FLAT module (no includes) — wiring in src/main.cyr, before av1_enc (the encoder that uses it): it reads the
+# decoder's quantizer table (av1_ac_q, src/av1_quant.cyr).
+
+# The smallest qindex in [ 0, 255 ] whose AC quantizer step at bit_depth is at least num / den times cq's (num / den
+# in ( 0, 1 ]): libaom's av1_find_qindex( av1_convert_qindex_to_q( cq ) * num / den ).
+fn av1_rc_qindex_scaled(cq, num, den, bit_depth): i64 {
+    var target = num * av1_ac_q(bit_depth, cq);
+    var i = 0;
+    while ((i < 255) && ((den * av1_ac_q(bit_depth, i)) < target)) { i = i + 1; }
+    return i;
+}
+
+# The ladder's qindex for frame number k (0 = the encoder's first picture) around level cq at bit_depth: an intra
+# frame's (intra 1) at 1/4 of cq's step, any other frame's at delta_rate[ k % 8 ] of it (see the header).
+fn av1_rc_ladder_qindex(cq, bit_depth, intra, k): i64 {
+    var num = 1;
+    var den = 1;
+    if (intra) {
+        den = 4;
+    } else {
+        var m = k & 7;
+        if (m == 0) { den = 2; }
+        if ((m == 2) || (m == 6)) {
+            num = 17;
+            den = 20;
+        }
+        if (m == 4) {
+            num = 7;
+            den = 10;
+        }
+    }
+    return av1_rc_qindex_scaled(cq, num, den, bit_depth);
+}
