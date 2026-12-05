@@ -1,0 +1,428 @@
+# @public — drishti AV1: THE ENCODER'S PALETTE COLOURS (0.8.10 bite 7) — which colours a block's palette holds,
+# which index each sample takes, and whether a picture is screen content.
+#
+# The spec decides none of it: 5.11.46 palette_mode_info and 5.11.49 palette_tokens code a palette (src/av1_palette.cyr
+# reads and writes them), and 7.11.4 predicts from it. drishti follows libaom's search (av1/encoder/palette.c) at its
+# good-quality speed 6 (src/av1_enc.cyr, PALETTE); the arithmetic it searches with is libaom's, transcribed by
+# scripts/refs/palette_ref.py and held there to libaom's own compiled code over random cases, and every known answer
+# tests/av1_enc_pal.tcyr pins comes from that script:
+#   - av1_epal_kmeans: av1/encoder/k_means_template.h's av1_k_means — nearest-centroid indices (the first centroid on
+#     a tie; one dimension by absolute difference, two by squared distance), centroids the rounded mean of their
+#     samples (DIVIDE_AND_ROUND), an empty one reseeded with a sample drawn by av1/encoder/random.h's lcg_rand16
+#     seeded with the first sample; two buffers, stopping when the centroids repeat or the total distance grows, then
+#     the better of the last two, at most AV1EPAL_MAX_ITR rounds;
+#   - av1_epal_count: av1/encoder/intra_mode_search.c's av1_count_colors / _highbd — the colours, and above 8 bits
+#     the 8-bit bins (each sample >> ( BitDepth - 8 )) that gate the search;
+#   - av1_epal_top: palette.c's find_top_colors — the most frequent colours, by count then by value;
+#   - av1_epal_optimize: optimize_palette_colors — a centroid within 4 << ( BitDepth - 8 ) of a cached colour (the
+#     nearest, the first on a tie) takes it; av1_epal_dedupe: remove_duplicates (sorted, distinct);
+#   - av1_epal_kstart: the starting centroids lb + ( 2i + 1 )( ub - lb ) / n / 2 of perform_k_means_palette_search and
+#     av1_rd_pick_palette_intra_sbuv; av1_epal_sort_uv: the chroma centroids sorted by U, as that sorts them;
+#   - av1_epal_vdelta: av1/encoder/bitstream.c's write_palette_colors_uv — the V colours delta-coded when that is
+#     strictly fewer bits than raw;
+#   - av1_epal_screen: av1/encoder/encoder.c's estimate_screen_content — allow_screen_content_tools when more than a
+#     tenth of the picture is 16x16 luma blocks of two to four colours (8-bit bins above 8 bits).
+# A block's samples are read from the source with the position clamped to the picture (av1_epal_gather): past its right
+# or bottom edge, where a block's onscreen area (counted in 4x4 units) can reach, libaom's source buffer repeats the
+# edge sample, and so does this.
+#
+# FLAT module — wiring in src/main.cyr after av1_rc.cyr, before av1_enc.cyr. Family av1_ (av1_epal_*). Depends on
+# frame (dr_frame_get and the plane geometry) and av1_palette (AV1_PAL_MAP_STRIDE).
+
+enum Av1EpalConst {
+    AV1EPAL_MAX_PTS = 4096;   # samples in a palette block's plane: at most 64 x 64
+    AV1EPAL_MAX_ITR = 50;     # k-means rounds (palette.c's max_itr)
+    AV1EPAL_THRESH  = 64;     # x->color_palette_thresh: a block of more 8-bit colours is not tried
+}
+
+# The k-means scratch (av1_epal_kmeans_scr): the second centroid buffer, the two index buffers, the centroid sums.
+enum Av1EpalKm {
+    AV1EPK_C1   = 0;                          # 16 i64: the second centroid buffer
+    AV1EPK_SUMS = 128;                        # 16 i64: each centroid's sums
+    AV1EPK_CNT  = 256;                        # 8 i64: each centroid's samples
+    AV1EPK_RAND = 320;                        # 1 i64: lcg_rand16's state
+    AV1EPK_I0   = 328;                        # AV1EPAL_MAX_PTS i64: the first index buffer
+    AV1EPK_I1   = 33096;                      # AV1EPAL_MAX_PTS i64: the second
+    AV1EPK_SIZE = 65864;                      # bytes
+}
+fn av1_epal_kmeans_scr(): i64 { return dr_alloc(AV1EPK_SIZE); }   # AV1EPK_SIZE bytes; 0 on OOM
+
+# libaom's lcg_rand16 on the 32-bit state at sp: state' = state * 1103515245 + 12345 (mod 2^32), then
+# ( state' / 65536 ) % 32768. The product stays below 2^63.
+fn av1_epal_rand16(sp): i64 {
+    var s = ((load64(sp) * 1103515245) + 12345) & 4294967295;
+    store64(sp, s);
+    return (s >> 16) & 32767;
+}
+
+# calc_dist: sample i of data against centroid j of cent (dim 1: the absolute difference; dim 2: the squared
+# distance of the pair)
+fn av1_epal_dist(data, i, cent, j, dim): i64 {
+    if (dim == 1) {
+        var d = load64(data + (i * 8)) - load64(cent + (j * 8));
+        if (d < 0) { d = 0 - d; }
+        return d;
+    }
+    var a = load64(data + (i * 16)) - load64(cent + (j * 16));
+    var b = load64(data + ((i * 16) + 8)) - load64(cent + ((j * 16) + 8));
+    return (a * a) + (b * b);
+}
+
+# av1_calc_indices: each of the n samples' nearest of the k centroids (the first on a tie) into idx (i64 each; 0 for
+# none wanted); returns the total distance (dim 1: the sum of the squared absolute differences; dim 2: of the squared
+# distances).
+fn av1_epal_calc_indices(data, cent, n, k, dim, idx): i64 {
+    var dist = 0;
+    var i = 0;
+    while (i < n) {
+        var m = av1_epal_dist(data, i, cent, 0, dim);
+        var best = 0;
+        var j = 1;
+        while (j < k) {
+            var t = av1_epal_dist(data, i, cent, j, dim);
+            if (t < m) { m = t; best = j; }
+            j = j + 1;
+        }
+        if (idx != 0) { store64(idx + (i * 8), best); }
+        if (dim == 1) { dist = dist + (m * m); } else { dist = dist + m; }
+        i = i + 1;
+    }
+    return dist;
+}
+
+# calc_centroids: each centroid the rounded mean of the samples idx gives it, an empty one a sample lcg_rand16 draws
+# (its state seeded with the first sample, once per call), into out (k * dim i64).
+fn av1_epal_calc_centroids(data, idx, n, k, dim, out, scr): i64 {
+    var sums = scr + AV1EPK_SUMS;
+    var cnt = scr + AV1EPK_CNT;
+    dr_fill(sums, 0, 16 * 8);
+    dr_fill(cnt, 0, 8 * 8);
+    store64(scr + AV1EPK_RAND, load64(data) & 4294967295);
+    var i = 0;
+    while (i < n) {
+        var j = load64(idx + (i * 8));
+        store64(cnt + (j * 8), load64(cnt + (j * 8)) + 1);
+        var t = 0;
+        while (t < dim) {
+            var o = ((j * dim) + t) * 8;
+            store64(sums + o, load64(sums + o) + load64(data + (((i * dim) + t) * 8)));
+            t = t + 1;
+        }
+        i = i + 1;
+    }
+    var c = 0;
+    while (c < k) {
+        var nc = load64(cnt + (c * 8));
+        var t2 = 0;
+        if (nc == 0) {
+            var s = av1_epal_rand16(scr + AV1EPK_RAND) % n;
+            while (t2 < dim) {
+                store64(out + (((c * dim) + t2) * 8), load64(data + (((s * dim) + t2) * 8)));
+                t2 = t2 + 1;
+            }
+        } else {
+            while (t2 < dim) {
+                var o2 = ((c * dim) + t2) * 8;
+                store64(out + o2, (load64(sums + o2) + (nc >> 1)) / nc);   # DIVIDE_AND_ROUND of a sum >= 0
+                t2 = t2 + 1;
+            }
+        }
+        c = c + 1;
+    }
+    return 0;
+}
+
+# av1_k_means over n samples of dim values (data, i64 each) from the k centroids in cent, which it leaves the result
+# in. scr from av1_epal_kmeans_scr; n at most AV1EPAL_MAX_PTS.
+fn av1_epal_kmeans(data, cent, n, k, dim, max_itr, scr): i64 {
+    var c1 = scr + AV1EPK_C1;
+    var i0 = scr + AV1EPK_I0;
+    var i1 = scr + AV1EPK_I1;
+    var kd = k * dim;
+    var this_dist = av1_epal_calc_indices(data, cent, n, k, dim, i0);
+    var l = 0;
+    var best_l = 0;
+    var it = 0;
+    while (it < max_itr) {
+        var prev_dist = this_dist;
+        var prev_l = l;
+        l = 1 - l;
+        var mcl = cent;
+        var mcp = cent;
+        var mil = i0;
+        var mip = i0;
+        if (l == 1) { mcl = c1; mil = i1; } else { mcp = c1; mip = i1; }
+        av1_epal_calc_centroids(data, mip, n, k, dim, mcl, scr);
+        var same = 1;
+        var q = 0;
+        while (q < kd) {
+            if (load64(mcl + (q * 8)) != load64(mcp + (q * 8))) { same = 0; }
+            q = q + 1;
+        }
+        if (same) { break; }
+        this_dist = av1_epal_calc_indices(data, mcl, n, k, dim, mil);
+        if (this_dist > prev_dist) {
+            best_l = prev_l;
+            break;
+        }
+        it = it + 1;
+    }
+    if (it == max_itr) { best_l = l; }
+    if (best_l != 0) {
+        var w = 0;
+        while (w < kd) { store64(cent + (w * 8), load64(c1 + (w * 8))); w = w + 1; }
+    }
+    return 0;
+}
+
+# The colours among n values (vals, every stride-th i64) at bit depth bd — hist (1 << bd i64) and bins (256 i64) are
+# zeroed and filled here — and their 8-bit bins at *out_bins (the colours again at 8 bits): av1_count_colors / _highbd.
+fn av1_epal_count(vals, n, stride, bd, hist, bins, out_bins): i64 {
+    dr_fill(hist, 0, (1 << bd) * 8);
+    dr_fill(bins, 0, 256 * 8);
+    var sh = bd - 8;
+    var colors = 0;
+    var nb = 0;
+    var i = 0;
+    while (i < n) {
+        var v = load64(vals + ((i * stride) * 8));
+        if (load64(hist + (v * 8)) == 0) { colors = colors + 1; }
+        store64(hist + (v * 8), load64(hist + (v * 8)) + 1);
+        var b = v >> sh;
+        if (load64(bins + (b * 8)) == 0) { nb = nb + 1; }
+        store64(bins + (b * 8), load64(bins + (b * 8)) + 1);
+        i = i + 1;
+    }
+    store64(out_bins, nb);
+    return colors;
+}
+
+# find_top_colors: the n_colors (at most 8; at most the colours hist holds) most frequent values of hist (1 << bd
+# i64), by count and then by value, into out. tc: 16 i64 of scratch (value, count pairs).
+fn av1_epal_top(hist, bd, n_colors, tc, out): i64 {
+    var nt = 0;
+    var v = 0;
+    var lim = 1 << bd;
+    while (v < lim) {
+        var cv = load64(hist + (v * 8));
+        if (cv > 0) {
+            if (nt < n_colors) {
+                store64(tc + (nt * 16), v);
+                store64(tc + ((nt * 16) + 8), cv);
+                nt = nt + 1;
+                if (nt == n_colors) {
+                    # sorted by count, larger first, then by value (color_count_comp; the values are distinct)
+                    var a = 1;
+                    while (a < nt) {
+                        var av = load64(tc + (a * 16));
+                        var ac = load64(tc + ((a * 16) + 8));
+                        var b = a - 1;
+                        while ((b >= 0) && ((load64(tc + ((b * 16) + 8)) < ac)
+                            || ((load64(tc + ((b * 16) + 8)) == ac) && (load64(tc + (b * 16)) > av)))) {
+                            store64(tc + ((b + 1) * 16), load64(tc + (b * 16)));
+                            store64(tc + (((b + 1) * 16) + 8), load64(tc + ((b * 16) + 8)));
+                            b = b - 1;
+                        }
+                        store64(tc + ((b + 1) * 16), av);
+                        store64(tc + (((b + 1) * 16) + 8), ac);
+                        a = a + 1;
+                    }
+                }
+            } else {
+                if (cv > load64(tc + (((n_colors - 1) * 16) + 8))) {
+                    var j = n_colors - 1;
+                    while ((j >= 1) && (cv > load64(tc + (((j - 1) * 16) + 8)))) { j = j - 1; }
+                    var m = n_colors - 1;
+                    while (m > j) {
+                        store64(tc + (m * 16), load64(tc + ((m - 1) * 16)));
+                        store64(tc + ((m * 16) + 8), load64(tc + (((m - 1) * 16) + 8)));
+                        m = m - 1;
+                    }
+                    store64(tc + (j * 16), v);
+                    store64(tc + ((j * 16) + 8), cv);
+                }
+            }
+        }
+        v = v + 1;
+    }
+    var i = 0;
+    while (i < nt) { store64(out + (i * 8), load64(tc + (i * 16))); i = i + 1; }
+    return nt;
+}
+
+# optimize_palette_colors: each of the n centroids at stride (in i64) within 4 << ( bd - 8 ) of the nearest of the
+# ncache cached colours (the first on a tie) takes that colour.
+fn av1_epal_optimize(cache, ncache, cent, n, stride, bd): i64 {
+    if (ncache <= 0) { return 0; }
+    var thr = 4 << (bd - 8);
+    var i = 0;
+    while (i < (n * stride)) {
+        var cv = load64(cent + (i * 8));
+        var md = cv - load64(cache);
+        if (md < 0) { md = 0 - md; }
+        var bi = 0;
+        var j = 1;
+        while (j < ncache) {
+            var d = cv - load64(cache + (j * 8));
+            if (d < 0) { d = 0 - d; }
+            if (d < md) { md = d; bi = j; }
+            j = j + 1;
+        }
+        if (md <= thr) { store64(cent + (i * 8), load64(cache + (bi * 8))); }
+        i = i + stride;
+    }
+    return 0;
+}
+
+# remove_duplicates: the n centroids sorted ascending, distinct, at the front of cent; returns how many.
+fn av1_epal_dedupe(cent, n): i64 {
+    av1_pal_sort(cent, n);
+    var u = 1;
+    var i = 1;
+    while (i < n) {
+        if (load64(cent + (i * 8)) != load64(cent + ((u - 1) * 8))) {
+            store64(cent + (u * 8), load64(cent + (i * 8)));
+            u = u + 1;
+        }
+        i = i + 1;
+    }
+    return u;
+}
+
+# the n starting centroids of a plane spanning lb..ub, at stride (in i64): lb + ( 2i + 1 )( ub - lb ) / n / 2
+fn av1_epal_kstart(lb, ub, n, out, stride): i64 {
+    var i = 0;
+    while (i < n) {
+        store64(out + ((i * stride) * 8), lb + (((((2 * i) + 1) * (ub - lb)) / n) / 2));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# the n chroma centroids (U, V pairs) sorted by U, as av1_rd_pick_palette_intra_sbuv sorts them: a selection sort
+# taking the first smallest U.
+fn av1_epal_sort_uv(cent, n): i64 {
+    var i = 0;
+    while (i < (n - 1)) {
+        var mi = i;
+        var mv = load64(cent + ((i * 2) * 8));
+        var j = i + 1;
+        while (j < n) {
+            if (load64(cent + ((j * 2) * 8)) < mv) { mv = load64(cent + ((j * 2) * 8)); mi = j; }
+            j = j + 1;
+        }
+        if (mi != i) {
+            var tu = load64(cent + ((i * 2) * 8));
+            var tv = load64(cent + (((i * 2) + 1) * 8));
+            store64(cent + ((i * 2) * 8), load64(cent + ((mi * 2) * 8)));
+            store64(cent + (((i * 2) + 1) * 8), load64(cent + (((mi * 2) + 1) * 8)));
+            store64(cent + ((mi * 2) * 8), tu);
+            store64(cent + (((mi * 2) + 1) * 8), tv);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# write_palette_colors_uv's choice: 1 when the n V colours (v, i64 each) cost strictly fewer bits delta-coded —
+# 2 + bd + ( bits + 1 )( n - 1 ) less a bit for each zero step, the steps the shorter way round 2^bd, bits at least
+# bd - 4 — than raw, bd * n.
+fn av1_epal_vdelta(v, n, bd): i64 {
+    var max_val = 1 << bd;
+    var max_d = 0;
+    var zero = 0;
+    var i = 1;
+    while (i < n) {
+        var a = load64(v + (i * 8)) - load64(v + ((i - 1) * 8));
+        if (a < 0) { a = 0 - a; }
+        var d = a;
+        if ((max_val - a) < d) { d = max_val - a; }
+        if (d > max_d) { max_d = d; }
+        if (d == 0) { zero = zero + 1; }
+        i = i + 1;
+    }
+    var bits = av1_pal_ceil_log2(max_d + 1);
+    if (bits < (bd - 4)) { bits = bd - 4; }
+    return ((((2 + bd) + ((bits + 1) * (n - 1))) - zero) < (bd * n));
+}
+
+# The cols x rows samples of plane p of frame f from (x0, y0), each position clamped to the plane, into out at stride
+# dim (i64), starting at its comp-th value; returns the smallest of them, the largest at *out_ub.
+fn av1_epal_gather(f, p, x0, y0, cols, rows, out, dim, comp, out_ub): i64 {
+    var pw = dr_frame_plane_width(f, p);
+    var ph = dr_frame_plane_height(f, p);
+    var lb = 0;
+    var ub = 0;
+    var r = 0;
+    while (r < rows) {
+        var y = av1_min(y0 + r, ph - 1);
+        var c = 0;
+        while (c < cols) {
+            var v = dr_frame_get(f, p, av1_min(x0 + c, pw - 1), y);
+            store64(out + (((((r * cols) + c) * dim) + comp) * 8), v);
+            if (((r == 0) && (c == 0)) || (v < lb)) { lb = v; }
+            if (((r == 0) && (c == 0)) || (v > ub)) { ub = v; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    store64(out_ub, ub);
+    return lb;
+}
+
+# A plane's colour index map: each of the cols x rows samples of data (dim values each, row-major) its nearest of the
+# k centroids (av1_calc_indices), into map at stride AV1_PAL_MAP_STRIDE.
+fn av1_epal_map(data, cent, cols, rows, k, dim, map): i64 {
+    var r = 0;
+    while (r < rows) {
+        av1_epal_calc_indices(data + (((r * cols) * dim) * 8), cent, cols, k, dim,
+          map + ((r * AV1_PAL_MAP_STRIDE) * 8));
+        r = r + 1;
+    }
+    return 0;
+}
+
+# estimate_screen_content's allow_screen_content_tools for the luma plane of f: 1 when the 16x16 blocks wholly inside
+# it of two to four colours (8-bit bins above 8 bits), each 256 samples, are more than a tenth of its area.
+fn av1_epal_screen(f): i64 {
+    var w = dr_frame_plane_width(f, 0);
+    var h = dr_frame_plane_height(f, 0);
+    var sh = dr_frame_bit_depth(f) - 8;
+    var counts = 0;
+    var seen0 = 0;
+    var seen1 = 0;
+    var seen2 = 0;
+    var seen3 = 0;
+    var r = 0;
+    while ((r + 16) <= h) {
+        var c = 0;
+        while ((c + 16) <= w) {
+            var n = 0;
+            var y = 0;
+            while ((y < 16) && (n <= 4)) {
+                var x = 0;
+                while ((x < 16) && (n <= 4)) {
+                    var v = dr_frame_get(f, 0, c + x, r + y) >> sh;
+                    var hit = 0;
+                    if ((n > 0) && (v == seen0)) { hit = 1; }
+                    if ((n > 1) && (v == seen1)) { hit = 1; }
+                    if ((n > 2) && (v == seen2)) { hit = 1; }
+                    if ((n > 3) && (v == seen3)) { hit = 1; }
+                    if (hit == 0) {
+                        if (n == 0) { seen0 = v; }
+                        if (n == 1) { seen1 = v; }
+                        if (n == 2) { seen2 = v; }
+                        if (n == 3) { seen3 = v; }
+                        n = n + 1;
+                    }
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            if ((n > 1) && (n <= 4)) { counts = counts + 1; }
+            c = c + 16;
+        }
+        r = r + 16;
+    }
+    return ((counts * 256) * 10) > (w * h);
+}

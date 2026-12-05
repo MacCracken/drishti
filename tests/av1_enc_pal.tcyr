@@ -1,0 +1,1127 @@
+# tests/av1_enc_pal.tcyr — PALETTE (src/av1_enc_pal.cyr, and src/av1_enc.cyr's PALETTE; 0.8.10 bite 7)
+#
+# THE COLOURS (src/av1_enc_pal.cyr), each against scripts/refs/palette_ref.py --answers (libaom's arithmetic,
+# transcribed, held there to libaom's own compiled code): k-means in one and two dimensions from the search's own
+# starting centroids, an empty cluster reseeded; the top colours of a histogram with ties at 8 and 10 bits, and the
+# colours and 8-bit bins of a 10-bit block; a luma candidate biased to a cache and deduplicated, with its indices; a
+# chroma candidate, U biased to the U cache and sorted by U, with its indices; the V colours delta-coded or raw. The
+# inputs come from an LCG both sides run alike (state' = state * 1103515245 + 12345 mod 2^32, value (state' >> 16) % m).
+# THE SCREEN CONTENT RULE (av1_epal_screen), at its edge by construction: allowed exactly when the 16x16 blocks of two
+# to four colours are more than a tenth of the picture; one colour or five do not count, nor a block crossing the
+# edge; 10-bit samples count by their 8-bit bins.
+include "src/main.cyr"
+
+# ---- inputs: the LCG palette_ref.py's lcg_list runs ----
+fn ept_lcg(seed, count, m, out): i64 {
+    var s = seed & 4294967295;
+    var i = 0;
+    while (i < count) {
+        s = ((s * 1103515245) + 12345) & 4294967295;
+        store64(out + (i * 8), (s >> 16) % m);
+        i = i + 1;
+    }
+    return 0;
+}
+fn ept_lcg1(seed, m): i64 {
+    var s = (((seed & 4294967295) * 1103515245) + 12345) & 4294967295;
+    return (s >> 16) % m;
+}
+# palette_ref.py's numbers as printed: the decimal numbers of the string s into out; returns how many
+fn ept_nums(s, out): i64 {
+    var n = 0;
+    var i = 0;
+    var v = 0;
+    var in_num = 0;
+    var ch = load8(s);
+    while (ch != 0) {
+        if ((ch >= 48) && (ch <= 57)) {
+            v = (v * 10) + (ch - 48);
+            in_num = 1;
+        } else {
+            if (in_num) { store64(out + (n * 8), v); n = n + 1; v = 0; in_num = 0; }
+        }
+        i = i + 1;
+        ch = load8(s + i);
+    }
+    if (in_num) { store64(out + (n * 8), v); n = n + 1; }
+    return n;
+}
+# got (n i64) equal to the numbers of want, element by element
+fn ept_same(got, n, want, what): i64 { return ept_same2(got, n, want, "", what); }
+# the same, the numbers of want_a then those of want_b
+fn ept_same2(got, n, want_a, want_b, what): i64 {
+    var w = dr_alloc(4096 * 8);
+    var wn = ept_nums(want_a, w);
+    wn = wn + ept_nums(want_b, w + (wn * 8));
+    assert_eq(wn, n, what);
+    var bad = 0 - 1;
+    var i = 0;
+    while (i < n) {
+        if ((bad < 0) && (load64(got + (i * 8)) != load64(w + (i * 8)))) { bad = i; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0 - 1, what);
+    if (bad >= 0) {
+        assert_eq(load64(got + (bad * 8)), load64(w + (bad * 8)), what);
+    }
+    return 0;
+}
+
+# d1: 64 samples about four levels (palette_ref.py's answers( ) d1)
+fn ept_d1(out): i64 {
+    var xs = dr_alloc(64 * 8);
+    ept_lcg(11, 64, 1000, xs);
+    var i = 0;
+    while (i < 64) {
+        var x = load64(xs + (i * 8));
+        var b = 16;
+        if ((x % 4) == 1) { b = 80; }
+        if ((x % 4) == 2) { b = 160; }
+        if ((x % 4) == 3) { b = 240; }
+        store64(out + (i * 8), (b + ept_lcg1(7 + x, 9)) - 4);
+        i = i + 1;
+    }
+    return 0;
+}
+# d2: 48 (U, V) samples about three pairs (answers( ) d2)
+fn ept_d2(out): i64 {
+    var xs = dr_alloc(48 * 8);
+    var j = dr_alloc(2 * 8);
+    ept_lcg(23, 48, 3000, xs);
+    var i = 0;
+    while (i < 48) {
+        var x = load64(xs + (i * 8));
+        var u = 40;
+        var v = 200;
+        if ((x % 3) == 1) { u = 128; v = 128; }
+        if ((x % 3) == 2) { u = 220; v = 30; }
+        ept_lcg(31 + x, 2, 5, j);
+        store64(out + ((i * 2) * 8), (u + load64(j)) - 2);
+        store64(out + (((i * 2) + 1) * 8), (v + load64(j + 8)) - 2);
+        i = i + 1;
+    }
+    return 0;
+}
+fn ept_minmax(data, n, stride, comp, out_ub): i64 {
+    var lb = load64(data + (comp * 8));
+    var ub = lb;
+    var i = 1;
+    while (i < n) {
+        var v = load64(data + (((i * stride) + comp) * 8));
+        if (v < lb) { lb = v; }
+        if (v > ub) { ub = v; }
+        i = i + 1;
+    }
+    store64(out_ub, ub);
+    return lb;
+}
+
+fn test_epal_kmeans() {
+    var scr = av1_epal_kmeans_scr();
+    var d1 = dr_alloc(64 * 8);
+    ept_d1(d1);
+    var ub = 0;
+    var lb = ept_minmax(d1, 64, 1, 0, &ub);
+    var c = dr_alloc(16 * 8);
+    var want1 = dr_alloc(8 * 8);
+    store64(want1 + (2 * 8), "49 197");
+    store64(want1 + (3 * 8), "49 160 241");
+    store64(want1 + (4 * 8), "16 80 160 241");
+    store64(want1 + (5 * 8), "16 80 243 160 239");
+    store64(want1 + (6 * 8), "16 78 243 160 83 239");
+    store64(want1 + (7 * 8), "16 77 81 243 160 83 239");
+    var n = 2;
+    while (n <= 8) {
+        av1_epal_kstart(lb, ub, n, c, 1);
+        av1_epal_kmeans(d1, c, 64, n, 1, AV1EPAL_MAX_ITR, scr);
+        if (n < 8) { ept_same(c, n, load64(want1 + (n * 8)), "k-means, one dimension, from the search's start"); }
+        n = n + 1;
+    }
+    ept_same(c, 8, "16 243 78 82 84 160 244 239", "k-means, one dimension, eight centroids");
+    # an empty cluster reseeded: two samples, five centroids
+    var d0 = dr_alloc(2 * 8);
+    store64(d0, 3);
+    store64(d0 + 8, 200);
+    ept_nums("0 50 100 150 250", c);
+    av1_epal_kmeans(d0, c, 2, 5, 1, AV1EPAL_MAX_ITR, scr);
+    ept_same(c, 5, "3 200 200 200 200", "k-means: empty clusters reseeded by lcg_rand16");
+    # its edges: a round whose distance only ties keeps going (only a growth stops it); the round limit
+    var e1 = dr_alloc(8 * 8);
+    ept_lcg(2, 8, 3, e1);
+    var eub = 0;
+    var elb = ept_minmax(e1, 8, 1, 0, &eub);
+    av1_epal_kstart(elb, eub, 2, c, 1);
+    av1_epal_kmeans(e1, c, 8, 2, 1, AV1EPAL_MAX_ITR, scr);
+    ept_same(c, 2, "1 2", "k-means: a round whose distance ties is not a growth");
+    var e2 = dr_alloc(32 * 8);
+    ept_lcg(3, 32, 10, e2);
+    var q = 0;
+    while (q < 32) { store64(e2 + (q * 8), load64(e2 + (q * 8)) * 30); q = q + 1; }
+    elb = ept_minmax(e2, 32, 1, 0, &eub);
+    av1_epal_kstart(elb, eub, 6, c, 1);
+    av1_epal_kmeans(e2, c, 32, 6, 1, 1, scr);
+    ept_same(c, 6, "10 60 100 150 193 252", "k-means: one round allowed, its centroids kept");
+    # two dimensions
+    var d2 = dr_alloc(96 * 8);
+    ept_d2(d2);
+    var ubu = 0;
+    var ubv = 0;
+    var lbu = ept_minmax(d2, 48, 2, 0, &ubu);
+    var lbv = ept_minmax(d2, 48, 2, 1, &ubv);
+    var want2 = dr_alloc(6 * 8);
+    store64(want2 + (2 * 8), "40 200 170 83");
+    store64(want2 + (3 * 8), "220 29 221 32 84 164");
+    store64(want2 + (4 * 8), "220 29 40 200 221 32 128 128");
+    store64(want2 + (5 * 8), "220 29 40 200 221 32 129 127 127 128");
+    var m = 2;
+    while (m <= 5) {
+        av1_epal_kstart(lbu, ubu, m, c, 2);
+        av1_epal_kstart(lbv, ubv, m, c + 8, 2);
+        av1_epal_kmeans(d2, c, 48, m, 2, AV1EPAL_MAX_ITR, scr);
+        ept_same(c, m * 2, load64(want2 + (m * 8)), "k-means, two dimensions, from the planes' starts");
+        m = m + 1;
+    }
+}
+
+fn test_epal_colors() {
+    var hist = dr_alloc(4096 * 8);
+    var bins = dr_alloc(256 * 8);
+    var tc = dr_alloc(16 * 8);
+    var top = dr_alloc(8 * 8);
+    var vals = dr_alloc(300 * 8);
+    var nb = 0;
+    ept_lcg(41, 256, 12, vals);
+    var i = 0;
+    while (i < 256) { store64(vals + (i * 8), load64(vals + (i * 8)) * 20); i = i + 1; }
+    var cols = av1_epal_count(vals, 256, 1, 8, hist, bins, &nb);
+    assert_eq(cols, 12, "twelve colours");
+    assert_eq(nb, 12, "8 bits: the bins are the colours");
+    assert_eq(av1_epal_top(hist, 8, 8, tc, top), 8, "eight of them");
+    ept_same(top, 8, "20 80 100 180 60 160 140 200", "the top colours at 8 bits: by count, then by value");
+    ept_lcg(43, 300, 10, vals);
+    i = 0;
+    while (i < 300) { store64(vals + (i * 8), load64(vals + (i * 8)) * 77); i = i + 1; }
+    cols = av1_epal_count(vals, 300, 1, 10, hist, bins, &nb);
+    assert_eq(cols, 10, "10 bits: the colours");
+    assert_eq(nb, 10, "10 bits: the 8-bit bins");
+    av1_epal_top(hist, 10, 8, tc, top);
+    ept_same(top, 8, "0 77 462 231 693 308 154 539", "the top colours at 10 bits");
+    # 10-bit values two apart in their low bits share a bin
+    store64(vals, 400);
+    store64(vals + 8, 401);
+    store64(vals + 16, 403);
+    store64(vals + 24, 404);
+    cols = av1_epal_count(vals, 4, 1, 10, hist, bins, &nb);
+    assert_eq(cols, 4, "four 10-bit colours");
+    assert_eq(nb, 2, "in two 8-bit bins (100 and 101)");
+}
+
+fn test_epal_candidates() {
+    var scr = av1_epal_kmeans_scr();
+    var c = dr_alloc(16 * 8);
+    var cache = dr_alloc(16 * 8);
+    var map = dr_alloc(AV1_PAL_MAP_STRIDE * AV1_PAL_MAP_STRIDE * 8);
+    # luma: palette_rd_y's palette from candidate centroids, biased to a cache, deduplicated
+    var d1 = dr_alloc(64 * 8);
+    ept_d1(d1);
+    ept_nums("14 83 158 300", cache);
+    ept_nums("15 20 81 163 242", c);
+    av1_epal_optimize(cache, 4, c, 5, 1, 8);
+    var u = av1_epal_dedupe(c, 5);
+    ept_same(c, u, "14 20 83 163 242", "a luma candidate: 15 took 14, 81 took 83; 20 and 163 stayed (6, 5 away)");
+    av1_epal_map(d1, c, 8, 8, u, 1, map);
+    var idx = dr_alloc(64 * 8);
+    var r = 0;
+    while (r < 8) {
+        var q = 0;
+        while (q < 8) {
+            store64(idx + (((r * 8) + q) * 8), load64(map + (((r * AV1_PAL_MAP_STRIDE) + q) * 8)));
+            q = q + 1;
+        }
+        r = r + 1;
+    }
+    ept_same2(idx, 64, "2 1 4 0 0 3 4 3 2 3 2 4 0 4 2 2 3 0 2 4 2 3 2 4 4 3 3 3 1 0 4 3",
+      "3 3 2 2 0 4 2 0 3 0 4 3 4 3 4 4 0 2 2 4 1 0 2 0 0 2 2 3 0 2 3 3",
+      "its map: each sample's nearest colour, as an 8x8 block at the map's stride");
+    # duplicates merge: two centroids biased to one cached colour leave one
+    ept_nums("100 103 50", c);
+    store64(cache, 101);
+    av1_epal_optimize(cache, 1, c, 3, 1, 8);
+    assert_eq(av1_epal_dedupe(c, 3), 2, "two centroids took 101: two colours remain");
+    ept_same(c, 2, "50 101", "sorted, distinct");
+    # 10 bits: the cache's reach is 4 << 2
+    ept_nums("100 117", c);
+    store64(cache, 116 - 16);
+    av1_epal_optimize(cache, 1, c, 2, 1, 10);
+    ept_same(c, 2, "100 117", "10 bits: 100 is the cached colour, 117 is 17 away (more than 16)");
+    store64(c + 8, 116);
+    av1_epal_optimize(cache, 1, c, 2, 1, 10);
+    ept_same(c, 2, "100 100", "116 is 16 away: it takes the cached colour");
+    # chroma: k-means over (U, V), U biased to the U cache, sorted by U, then the indices
+    var d2 = dr_alloc(96 * 8);
+    ept_d2(d2);
+    var ubu = 0;
+    var ubv = 0;
+    var lbu = ept_minmax(d2, 48, 2, 0, &ubu);
+    var lbv = ept_minmax(d2, 48, 2, 1, &ubv);
+    av1_epal_kstart(lbu, ubu, 3, c, 2);
+    av1_epal_kstart(lbv, ubv, 3, c + 8, 2);
+    av1_epal_kmeans(d2, c, 48, 3, 2, AV1EPAL_MAX_ITR, scr);
+    ept_nums("41 126", cache);
+    av1_epal_optimize(cache, 2, c, 3, 2, 8);
+    av1_epal_sort_uv(c, 3);
+    ept_same(c, 6, "84 164 220 29 221 32", "a chroma candidate: (U, V) pairs sorted by U");
+    av1_epal_calc_indices(d2, c, 48, 3, 2, idx);
+    ept_same2(idx, 48, "0 0 0 0 0 2 1 1 0 0 0 0 0 1 0 0 0 1 0 0 0 1 0 0",
+      "0 2 0 0 0 1 0 1 0 0 0 0 0 1 2 0 1 0 0 0 2 0 0 1", "its indices: the nearest pair by squared distance");
+    # ties: the first of two equally near cached colours; the first of two equal U colours
+    ept_nums("96 104", cache);
+    store64(c, 100);
+    av1_epal_optimize(cache, 2, c, 1, 1, 8);
+    assert_eq(load64(c), 96, "100 is 4 from 96 and from 104: it takes the first");
+    ept_nums("50 10 30 99 50 20", c);
+    av1_epal_sort_uv(c, 3);
+    ept_same(c, 6, "30 99 50 10 50 20", "two pairs of equal U keep their order");
+    # the V colours: delta-coded or raw
+    ept_nums("10 12 12 9", c);
+    assert_eq(av1_epal_vdelta(c, 4, 8), 1, "small steps, one zero: delta");
+    ept_nums("0 255", c);
+    assert_eq(av1_epal_vdelta(c, 2, 8), 1, "0 to 255 is one step the short way round: delta");
+    ept_nums("100 50 200 10 90", c);
+    assert_eq(av1_epal_vdelta(c, 5, 8), 0, "large steps: raw");
+    ept_nums("500 510 505", c);
+    assert_eq(av1_epal_vdelta(c, 3, 10), 1, "10 bits, small steps: delta");
+    ept_nums("10 30", c);
+    assert_eq(av1_epal_vdelta(c, 2, 8), 0, "16 bits either way: raw (delta only when fewer)");
+    ept_nums("10 10 60", c);
+    assert_eq(av1_epal_vdelta(c, 3, 8), 1, "a zero step saves its sign bit: 23 against 24");
+}
+
+# A w x h picture (8 bits, or 10 when bd is 10) whose luma is a ramp of a different value at every sample (no block
+# of few colours) except the 16x16 blocks given colours: at (x, y) a block of `colors` values cycling.
+fn ept_pic(w, h, bd): i64 {
+    var err = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, bd, 0, &err);
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) { dr_frame_set(f, 0, x, y, ((y * w) + x) % (1 << bd)); x = x + 1; }
+        y = y + 1;
+    }
+    return f;
+}
+fn ept_block(f, x0, y0, colors, base, step): i64 {
+    var y = 0;
+    while (y < 16) {
+        var x = 0;
+        while (x < 16) { dr_frame_set(f, 0, x0 + x, y0 + y, base + ((((y * 16) + x) % colors) * step)); x = x + 1; }
+        y = y + 1;
+    }
+    return 0;
+}
+fn test_epal_screen() {
+    # 64 x 40: area 2560; a counted block weighs 256 * 10 = 2560, so one is not more than a tenth and two are
+    var f = ept_pic(64, 40, 8);
+    assert_eq(av1_epal_screen(f), 0, "a ramp: no block of few colours");
+    ept_block(f, 0, 0, 2, 10, 50);
+    assert_eq(av1_epal_screen(f), 0, "one two-colour block: exactly a tenth, not more");
+    ept_block(f, 16, 0, 4, 10, 50);
+    assert_eq(av1_epal_screen(f), 1, "and a four-colour block: more than a tenth");
+    ept_block(f, 16, 0, 5, 10, 40);
+    assert_eq(av1_epal_screen(f), 0, "five colours do not count");
+    ept_block(f, 16, 0, 1, 10, 0);
+    assert_eq(av1_epal_screen(f), 0, "nor does one");
+    ept_block(f, 32, 16, 3, 10, 30);
+    assert_eq(av1_epal_screen(f), 1, "a three-colour block at (32, 16): two counted");
+    # the rule counts the 16x16 blocks of its grid (rows 0 and 16 of 64 x 40): a block of few colours across two of
+    # them makes neither one few-coloured
+    var g = ept_pic(64, 40, 8);
+    ept_block(g, 0, 0, 2, 10, 50);
+    ept_block(g, 16, 24, 2, 10, 50);
+    assert_eq(av1_epal_screen(g), 0, "a block off the 16-sample grid is not counted");
+    # 10 bits: two values per bin
+    var t = ept_pic(64, 40, 10);
+    ept_block(t, 0, 0, 2, 400, 1);
+    ept_block(t, 16, 0, 2, 400, 1);
+    assert_eq(av1_epal_screen(t), 0, "10 bits: 400 and 401 are one 8-bit bin, one colour");
+    ept_block(t, 0, 0, 2, 400, 4);
+    ept_block(t, 16, 0, 2, 400, 4);
+    assert_eq(av1_epal_screen(t), 1, "400 and 404 are two bins");
+}
+
+# ---- the encoder (src/av1_enc.cyr's PALETTE) ----
+enum EptConst {
+    EPT_MAX = 8;    # pictures a run holds
+}
+# a run: each picture's temporal unit, its length and its reconstruction, copied out (what an encoder returns dies at
+# its next call); then what a decoder read: each frame's allow_screen_content_tools and its 4x4 cells with a luma and
+# a chroma palette
+enum EptRun {
+    EPR_TUS  = 0;      # EPT_MAX pointers
+    EPR_LENS = 64;
+    EPR_RECS = 128;
+    EPR_SCT  = 192;    # EPT_MAX i64
+    EPR_PY   = 256;
+    EPR_PUV  = 320;
+    EPR_N    = 384;    # pictures encoded
+    EPR_SIZE = 392;
+}
+var Ept_Srcs = 0;      # EPT_MAX DrFrame pointers: the pictures a test encodes
+# a hashed bit of (x, y, salt): which of two colours a sample takes (multiplied through, so each salt is a pattern of
+# its own: XORed alone, a salt only complements one)
+fn ept_bit(x, y, salt): i64 {
+    var h = (((x * 73856093) ^ (y * 19349663)) ^ (salt * 83492791)) & 4294967295;
+    return (((h * 2654435761) & 4294967295) >> 16) & 1;
+}
+# a w x h picture of np planes (1 or 3) at subsampling (sx, sy) and depth bd, every plane flat at its middle grey
+fn ept_frame(w, h, np, sx, sy, bd): i64 {
+    var err = 0;
+    var f = dr_frame_new(w, h, np, sx, sy, bd, 8, &err);
+    var p = 0;
+    while (p < np) {
+        dr_frame_fill(f, p, 1 << (bd - 1));
+        p = p + 1;
+    }
+    return f;
+}
+# plane p of f: each sample a or b by its hashed bit (salt)
+fn ept_two(f, p, a, b, salt): i64 {
+    var y = 0;
+    while (y < dr_frame_plane_height(f, p)) {
+        var x = 0;
+        while (x < dr_frame_plane_width(f, p)) {
+            var v = a;
+            if (ept_bit(x, y, salt)) { v = b; }
+            dr_frame_set(f, p, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+# both chroma planes of f: each sample the pair (u0, v0) or (u1, v1) by its hashed bit
+fn ept_two_uv(f, u0, v0, u1, v1, salt): i64 {
+    var y = 0;
+    while (y < dr_frame_plane_height(f, 1)) {
+        var x = 0;
+        while (x < dr_frame_plane_width(f, 1)) {
+            var u = u0;
+            var v = v0;
+            if (ept_bit(x, y, salt)) { u = u1; v = v1; }
+            dr_frame_set(f, 1, x, y, u);
+            dr_frame_set(f, 2, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+# plane p of f: noise, a different value nearly everywhere (no block of few colours)
+fn ept_noise(f, p, seed): i64 {
+    var s = seed;
+    var top = 1 << dr_frame_bit_depth(f);
+    var y = 0;
+    while (y < dr_frame_plane_height(f, p)) {
+        var x = 0;
+        while (x < dr_frame_plane_width(f, p)) {
+            s = ((s * 1103515245) + 12345) & 4294967295;
+            dr_frame_set(f, p, x, y, (s >> 16) % top);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+# 1 when plane p of frames a and b are the same, sample for sample
+fn ept_same_plane(a, b, p): i64 {
+    if ((a == 0) || (b == 0)) { return 0; }
+    var y = 0;
+    while (y < dr_frame_plane_height(a, p)) {
+        var x = 0;
+        while (x < dr_frame_plane_width(a, p)) {
+            if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 1;
+}
+fn ept_same_frame(a, b): i64 {
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        if (ept_same_plane(a, b, p) == 0) { return 0; }
+        p = p + 1;
+    }
+    return 1;
+}
+# n pictures of Ept_Srcs through a fresh encoder at qindex q, blocks of bsize, deciding decide; a run
+fn ept_encode(n, q, bsize, decide): i64 {
+    var r = dr_alloc(EPR_SIZE);
+    dr_fill(r, 0, EPR_SIZE);
+    var err = 0;
+    var e = av1_encoder_new(q, bsize, 0, decide, &err);
+    assert(e != 0, "av1_encoder_new");
+    var k = 0;
+    while (k < n) {
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(e, load64(Ept_Srcs + (k * 8)), &len, &rec, &err);
+        assert_eq(err, DR_OK, "a picture encoded");
+        if (tu == 0) { return r; }
+        var cp = dr_alloc(len);
+        dr_copy(cp, tu, len);
+        store64(r + EPR_TUS + (k * 8), cp);
+        store64(r + EPR_LENS + (k * 8), len);
+        store64(r + EPR_RECS + (k * 8), dr_frame_clone(rec, &err));
+        store64(r + EPR_N, k + 1);
+        k = k + 1;
+    }
+    return r;
+}
+# r's pictures decoded by a decoder that saw nothing else, each frame's allow_screen_content_tools and palette cells
+# read off its tile into r; returns how many decode to the encoder's reconstructions
+fn ept_decode(r): i64 {
+    var n = load64(r + EPR_N);
+    var refs = av1_ref_state_new();
+    var dpb = av1_dpb_new();
+    var seq = 0;
+    var good = 0;
+    var k = 0;
+    while (k < n) {
+        var tu = load64(r + EPR_TUS + (k * 8));
+        var it = av1_obu_iter_init(tu, load64(r + EPR_LENS + (k * 8)));
+        var t = 0;
+        var off = 0;
+        var sz = 0;
+        var e = 0;
+        while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+            if (t == AV1_OBU_SEQUENCE_HEADER) { seq = av1_seq_parse(tu + off, sz, &e); }
+            if ((t == AV1_OBU_FRAME) && (seq != 0)) {
+                var fh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, tu + off, sz, &e);
+                if (fh == 0) { return good; }
+                store64(r + EPR_SCT + (k * 8), av1_fh_allow_screen_content_tools(fh));
+                var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
+                var fdc = av1_frame_dec_new(seq, fh, &e);
+                if (fdc == 0) { return good; }
+                av1_frame_dec_set_inter(fdc, dpb, refs);
+                if (av1_frame_dec_group(fdc, tu + off + hb, sz - hb, &e) < 1) { return good; }
+                var pc = av1_tile_palctx(av1_frame_dec_tile0(fdc));
+                var py = 0;
+                var puv = 0;
+                var rr = 0;
+                while (rr < av1_fh_mi_rows(fh)) {
+                    var cc = 0;
+                    while (cc < av1_fh_mi_cols(fh)) {
+                        if (av1_pal_size_at(pc, 0, rr, cc) != 0) { py = py + 1; }
+                        if (av1_pal_size_at(pc, 1, rr, cc) != 0) { puv = puv + 1; }
+                        cc = cc + 1;
+                    }
+                    rr = rr + 1;
+                }
+                store64(r + EPR_PY + (k * 8), py);
+                store64(r + EPR_PUV + (k * 8), puv);
+                var fr = av1_frame_dec_finish(fdc, &e);
+                if (fr == 0) { return good; }
+                if (ept_same_frame(fr, load64(r + EPR_RECS + (k * 8)))) { good = good + 1; }
+                if (av1_dpb_update(dpb, refs, seq, fh, fr) != DR_OK) { return good; }
+            }
+        }
+        k = k + 1;
+    }
+    return good;
+}
+# picture 0 of r decoded again, alone: the cells with a palette in plane (0 Y, 1 U) whose palette is not exactly the n
+# colours c0, c1 (ascending; n is 2); there must be some cells to check
+fn ept_key_colors(r, plane, n, c0, c1): i64 {
+    var tu = load64(r + EPR_TUS);
+    var it = av1_obu_iter_init(tu, load64(r + EPR_LENS));
+    var t = 0;
+    var off = 0;
+    var sz = 0;
+    var e = 0;
+    var seq = 0;
+    var refs = av1_ref_state_new();
+    var dpb = av1_dpb_new();
+    var bad = 0;
+    var seen = 0;
+    while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+        if (t == AV1_OBU_SEQUENCE_HEADER) { seq = av1_seq_parse(tu + off, sz, &e); }
+        if ((t == AV1_OBU_FRAME) && (seq != 0)) {
+            var fh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, tu + off, sz, &e);
+            var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
+            var fdc = av1_frame_dec_new(seq, fh, &e);
+            av1_frame_dec_set_inter(fdc, dpb, refs);
+            av1_frame_dec_group(fdc, tu + off + hb, sz - hb, &e);
+            var pc = av1_tile_palctx(av1_frame_dec_tile0(fdc));
+            var rr = 0;
+            while (rr < av1_fh_mi_rows(fh)) {
+                var cc = 0;
+                while (cc < av1_fh_mi_cols(fh)) {
+                    if (av1_pal_size_at(pc, plane, rr, cc) != 0) {
+                        seen = seen + 1;
+                        if ((av1_pal_size_at(pc, plane, rr, cc) != n)
+                          || (av1_pal_color_at(pc, plane, rr, cc, 0) != c0)
+                          || (av1_pal_color_at(pc, plane, rr, cc, 1) != c1)) {
+                            bad = bad + 1;
+                        }
+                    }
+                    cc = cc + 1;
+                }
+                rr = rr + 1;
+            }
+        }
+    }
+    assert(seen > 0, "palette cells to check");
+    return bad;
+}
+fn ept_cells(w, h): i64 { return (2 * ((w + 7) >> 3)) * (2 * ((h + 7) >> 3)); }
+
+# a key frame of two luma colours in a hashed pattern, chroma flat: every block codes a luma palette of exactly those
+# two colours (anything else leaves an error the residual cannot take back at qindex 120), so the reconstruction's
+# luma is the source's
+fn ept_key_luma(w, h, np, sx, sy, bd, decide, bsize, what): i64 {
+    var f = ept_frame(w, h, np, sx, sy, bd);
+    var lo = 30 << (bd - 8);
+    var hi = 200 << (bd - 8);
+    ept_two(f, 0, lo, hi, 1);
+    store64(Ept_Srcs, f);
+    var r = ept_encode(1, 120, bsize, decide);
+    assert_eq(ept_decode(r), 1, what);
+    assert_eq(load64(r + EPR_SCT), 1, "...a frame of two-colour blocks allows screen content tools");
+    assert_eq(load64(r + EPR_PY), ept_cells(w, h), "...every cell a luma palette");
+    assert_eq(load64(r + EPR_PUV), 0, "...flat chroma: no chroma palette (one colour is not tried)");
+    assert_eq(ept_key_colors(r, 0, 2, lo, hi), 0, "...each of exactly the two colours");
+    assert(ept_same_plane(load64(r + EPR_RECS), f, 0), "...the luma reconstructed exactly");
+    return r;
+}
+fn test_pal_key_luma() {
+    var d = 15 | AV1ENC_DECIDE_PALETTE;    # the modes and the transform, fixed 16x16 blocks
+    ept_key_luma(64, 48, 3, 1, 1, 8, d, AV1ENC_BLOCK_16X16, "4:2:0: decodes to the reconstruction");
+    ept_key_luma(99, 61, 3, 1, 1, 8, d, AV1ENC_BLOCK_16X16, "99x61 (onscreen past the picture): the same");
+    ept_key_luma(64, 48, 3, 1, 1, 10, d, AV1ENC_BLOCK_16X16, "10 bits: the same");
+    ept_key_luma(64, 48, 1, 1, 1, 8, d, AV1ENC_BLOCK_16X16, "monochrome: the same");
+    ept_key_luma(64, 48, 3, 0, 0, 8, d, AV1ENC_BLOCK_32X32, "4:4:4, 32x32 blocks: the same");
+    ept_key_luma(72, 40, 3, 1, 1, 8, d, AV1ENC_BLOCK_64X64, "64x64 blocks: the same");
+    var log = dr_alloc(64 * AV1ENC_LOG_W * 8);
+    av1_enc_set_log(log, 64);
+    ept_key_luma(64, 48, 3, 1, 0, 8, d, AV1ENC_BLOCK_16X16, "4:2:2: the same");
+    var nl = av1_enc_log_count();
+    av1_enc_set_log(0, 0);
+    assert_eq(nl, 12, "twelve blocks logged");
+    var bad = 0;
+    var i = 0;
+    while (i < nl) {
+        var e = log + ((i * AV1ENC_LOG_W) * 8);
+        if ((load64(e + 16) != AV1_DC_PRED) || (load64(e + 32) != 0) || (load64(e + 96) != 2)
+          || (load64(e + 104) != 0)) {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "the log: DC_PRED, no filter intra, a luma palette of 2, no chroma palette");
+}
+
+# chroma of two (U, V) pairs in a hashed pattern: every block a chroma palette of exactly the two pairs, U ascending
+# (with every 1; where the picture ends inside a block's chroma, two visible columns may be coded more cheaply another
+# way, so 99x61 asserts the rest); the chroma reconstructed exactly. The luma is two colours in 8-sample stripes, so
+# the picture is screen content (estimate_screen_content reads luma alone); what its blocks choose is not asserted
+fn ept_key_chroma(w, h, sx, sy, bd, every, what): i64 {
+    var f = ept_frame(w, h, 3, sx, sy, bd);
+    ept_stripes(f, 30 << (bd - 8), 200 << (bd - 8));
+    var u0 = 60 << (bd - 8);
+    var v0 = 200 << (bd - 8);
+    var u1 = 180 << (bd - 8);
+    var v1 = 40 << (bd - 8);
+    ept_two_uv(f, u1, v1, u0, v0, 2);
+    store64(Ept_Srcs, f);
+    var r = ept_encode(1, 120, AV1ENC_BLOCK_16X16, 15 | AV1ENC_DECIDE_PALETTE);
+    assert_eq(ept_decode(r), 1, what);
+    assert_eq(load64(r + EPR_SCT), 1, "...two-colour luma blocks: screen content");
+    if (every) { assert_eq(load64(r + EPR_PUV), ept_cells(w, h), "...every cell a chroma palette"); }
+    assert_eq(ept_key_colors(r, 1, 2, u0, u1), 0, "...each of exactly the two U colours, ascending");
+    assert(ept_same_plane(load64(r + EPR_RECS), f, 1), "...U reconstructed exactly");
+    assert(ept_same_plane(load64(r + EPR_RECS), f, 2), "...V reconstructed exactly: its colours paired with U's");
+    return r;
+}
+fn test_pal_key_chroma() {
+    ept_key_chroma(64, 48, 1, 1, 8, 1, "4:2:0: decodes to the reconstruction");
+    ept_key_chroma(64, 48, 0, 0, 8, 1, "4:4:4: the same");
+    ept_key_chroma(64, 48, 1, 0, 10, 1, "4:2:2, 10 bits: the same");
+    ept_key_chroma(99, 61, 1, 1, 8, 0, "99x61: the same");
+}
+
+# what palettes must leave alone: without the bit, or on a picture that is not screen content, nothing is tried, and
+# the reconstruction is the encoder's without the bit
+fn test_pal_off() {
+    var f = ept_frame(64, 48, 3, 1, 1, 8);
+    ept_two(f, 0, 30, 200, 1);
+    store64(Ept_Srcs, f);
+    var r0 = ept_encode(1, 120, AV1ENC_BLOCK_16X16, 15);
+    assert_eq(ept_decode(r0), 1, "without the bit: decodes");
+    assert_eq(load64(r0 + EPR_SCT), 0, "...no screen content tools");
+    assert_eq(load64(r0 + EPR_PY), 0, "...no palette");
+    var g = ept_frame(64, 48, 3, 1, 1, 8);
+    ept_noise(g, 0, 7);
+    ept_noise(g, 1, 8);
+    ept_noise(g, 2, 9);
+    ept_block_two(g);
+    store64(Ept_Srcs, g);
+    var a = ept_encode(1, 120, AV1ENC_BLOCK_16X16, 31 | AV1ENC_DECIDE_PALETTE);
+    var b = ept_encode(1, 120, AV1ENC_BLOCK_16X16, 31);
+    assert_eq(ept_decode(a), 1, "noise, deciding palettes: decodes");
+    assert_eq(load64(a + EPR_SCT), 0, "...one two-colour block in twelve: not screen content");
+    assert_eq(load64(a + EPR_PY) + load64(a + EPR_PUV), 0, "...no palette");
+    assert(ept_same_frame(load64(a + EPR_RECS), load64(b + EPR_RECS)), "...the reconstruction as without the bit");
+}
+# f's luma in vertical stripes 8 samples wide, a then b
+fn ept_stripes(f, a, b): i64 {
+    var y = 0;
+    while (y < dr_frame_plane_height(f, 0)) {
+        var x = 0;
+        while (x < dr_frame_plane_width(f, 0)) {
+            var v = a;
+            if ((x & 8) != 0) { v = b; }
+            dr_frame_set(f, 0, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+# one 16x16 block of two colours at (16, 16) of g's luma
+fn ept_block_two(g): i64 {
+    var y = 0;
+    while (y < 16) {
+        var x = 0;
+        while (x < 16) {
+            var v = 30;
+            if (ept_bit(x, y, 3)) { v = 200; }
+            dr_frame_set(g, 0, 16 + x, 16 + y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
+# a log entry's field f (0 kind, 1 size, 2 result, 3 cost)
+fn ept_lk(lg, i, f): i64 { return load64(lg + (((i * 4) + f) * 8)); }
+# libaom's search order replayed over a log's own outcomes (prune_palette_search_level 2): a luma search (9, maxn) is
+# the top colours, then k-means — each up from 2 while each size beats the best, then, where the climb stopped short
+# of maxn, down from maxn to just above where it stopped while each beats; k-means of two colours is one candidate,
+# the colours themselves — and a chroma search (8, maxc, from the best chroma mode's cost) every size from 2, each a
+# header then a trial, ended exactly by a header that costs the best so far (3). Returns the entries out of that
+# order, the headers that ended a search or not against that rule, and the chroma trials cheaper than their own header
+# (a trial codes the header and more); counts into st[ 0 ] the searches, [ 1 ] the descents, [ 2 ] the climbs
+# stopped, [ 3 ] the chroma searches.
+fn ept_replay(lg, n, st): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        var k = ept_lk(lg, i, 0);
+        var lim = ept_lk(lg, i, 1);
+        i = i + 1;
+        if (k == 9) {
+            store64(st, load64(st) + 1);
+            var stage = 0;
+            while (stage < 2) {
+                if ((stage == 1) && (lim == 2)) {
+                    if ((i >= n) || (ept_lk(lg, i, 0) != 1) || (ept_lk(lg, i, 1) != 2)) { return bad + 1; }
+                    i = i + 1;
+                } else {
+                    var last = lim;
+                    var m = 2;
+                    while (m <= lim) {
+                        if ((i >= n) || (ept_lk(lg, i, 0) != stage) || (ept_lk(lg, i, 1) != m)) { return bad + 1; }
+                        var b = ept_lk(lg, i, 2);
+                        i = i + 1;
+                        if (b != 1) {
+                            last = m;
+                            store64(st + 16, load64(st + 16) + 1);
+                            m = lim;
+                        }
+                        m = m + 1;
+                    }
+                    if (last < lim) {
+                        store64(st + 8, load64(st + 8) + 1);
+                        var d = lim;
+                        while (d > last) {
+                            if ((i >= n) || (ept_lk(lg, i, 0) != stage) || (ept_lk(lg, i, 1) != d)) { return bad + 1; }
+                            var bd = ept_lk(lg, i, 2);
+                            i = i + 1;
+                            if (bd != 1) { d = last; } else { d = d - 1; }
+                        }
+                    }
+                }
+                stage = stage + 1;
+            }
+        } else {
+            if (k != 8) { return bad + 1; }
+            store64(st + 24, load64(st + 24) + 1);
+            var cbest = ept_lk(lg, i - 1, 3);              # the best chroma mode's cost the search starts from
+            var c = 2;
+            while (c <= lim) {
+                if (((i + 1) >= n) || (ept_lk(lg, i, 0) != 3) || (ept_lk(lg, i, 1) != c) || (ept_lk(lg, i + 1, 0) != 2)
+                  || (ept_lk(lg, i + 1, 1) != c)) {
+                    return bad + 1;
+                }
+                var hj = ept_lk(lg, i, 3);
+                var rc = ept_lk(lg, i + 1, 2);
+                var jc = ept_lk(lg, i + 1, 3);
+                i = i + 2;
+                # a header ends the search exactly when it costs the best so far
+                if ((rc == 3) != (hj >= cbest)) { bad = bad + 1; }
+                if (rc == 3) { c = lim; } else { if (jc < hj) { bad = bad + 1; } }
+                if (rc == 1) { cbest = jc; }
+                c = c + 1;
+            }
+        }
+    }
+    return bad;
+}
+# the log's (kind, size, result) triples, costs left out, into out; returns how many numbers
+fn ept_triples(lg, n, out): i64 {
+    var i = 0;
+    while (i < n) {
+        store64(out + ((i * 3) * 8), ept_lk(lg, i, 0));
+        store64(out + (((i * 3) + 1) * 8), ept_lk(lg, i, 1));
+        store64(out + (((i * 3) + 2) * 8), ept_lk(lg, i, 2));
+        i = i + 1;
+    }
+    return n * 3;
+}
+# a picture whose 16x16 luma blocks hold 2 to 8 colours each, by a hashed choice weighted toward the first (so sizes
+# win, lose and tie as they come), and chroma of 2 to 5 pairs
+fn ept_mixed(w, h): i64 {
+    var f = ept_frame(w, h, 3, 1, 1, 8);
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var b = ((y >> 4) * 7) + (x >> 4);
+            var k = 2 + (b % 7);
+            var hsh = (((x * 73856093) ^ (y * 19349663)) >> 4) & 255;
+            var ci = (hsh * hsh) >> 13;                    # 0 .. 7, the low ones likelier
+            if (ci >= k) { ci = ci % k; }
+            dr_frame_set(f, 0, x, y, 20 + (ci * 29) + ((b * 3) % 7));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var cy = 0;
+    while (cy < dr_frame_plane_height(f, 1)) {
+        var cx = 0;
+        while (cx < dr_frame_plane_width(f, 1)) {
+            var cb = ((cy >> 3) * 5) + (cx >> 3);
+            var kc = 2 + (cb % 4);
+            var pi = ((((cx * 83492791) ^ (cy * 73856093)) >> 6) & 7) % kc;
+            dr_frame_set(f, 1, cx, cy, 40 + (pi * 45));
+            dr_frame_set(f, 2, cx, cy, (220 - (pi * 50)) + ((cb * 5) % 9));
+            cx = cx + 1;
+        }
+        cy = cy + 1;
+    }
+    return f;
+}
+# the search's order, by construction on a two-colour block: its luma search over two sizes, the top two colours
+# (beating every mode), and k-means' two, which are the colours themselves (the special case) and tie, so do not beat
+# it; its chroma search over two pairs, its header, then the one size, beating. Then on mixed pictures, deciding the
+# modes and deciding everything, every search in libaom's order for the outcomes it met, and no chroma trial cheaper
+# than its header.
+fn test_pal_search() {
+    var f = ept_frame(16, 16, 3, 1, 1, 8);
+    ept_two(f, 0, 30, 200, 1);
+    ept_two_uv(f, 60, 200, 180, 40, 2);
+    store64(Ept_Srcs, f);
+    var lg = dr_alloc(65536 * 32);
+    var tr = dr_alloc(64 * 8);
+    av1_enc_set_pal_log(lg, 65536);
+    var r = ept_encode(1, 120, AV1ENC_BLOCK_16X16, 15 | AV1ENC_DECIDE_PALETTE);
+    var n = av1_enc_pal_log_count();
+    av1_enc_set_pal_log(0, 0);
+    assert_eq(ept_decode(r), 1, "a 16x16 picture, both palettes: decodes");
+    ept_same(tr, ept_triples(lg, n, tr), "9 2 2 0 2 1 1 2 0 8 2 0 3 2 0 2 2 1",
+      "the searches: luma over 2, top colours 2 beat, k-means 2 tie; chroma over 2, header, 2 beat");
+    var st = dr_alloc(4 * 8);
+    var d = 0;
+    while (d < 2) {
+        store64(Ept_Srcs, ept_mixed(112, 64));
+        dr_fill(st, 0, 4 * 8);
+        var dd = 15 | AV1ENC_DECIDE_PALETTE;
+        if (d == 1) { dd = 31 | AV1ENC_DECIDE_PALETTE; }
+        av1_enc_set_pal_log(lg, 65536);
+        var rm = ept_encode(1, 60, AV1ENC_BLOCK_16X16, dd);
+        var nm = av1_enc_pal_log_count();
+        av1_enc_set_pal_log(0, 0);
+        assert_eq(ept_decode(rm), 1, "a mixed picture: decodes");
+        assert(nm < 65536, "...its log whole");
+        assert_eq(ept_replay(lg, nm, st), 0, "...every search in libaom's order, no chroma trial below its header");
+        assert(load64(st) > 0, "...luma searches");
+        assert(load64(st + 8) > 0, "...descents taken");
+        assert(load64(st + 16) > 0, "...climbs stopped");
+        assert(load64(st + 24) > 0, "...chroma searches");
+        d = d + 1;
+    }
+}
+
+# an inter frame's intra blocks: a key frame of two colours (screen content, which its inter frames inherit), then a
+# picture of two other colours in another pattern — nothing to find in the key frame, so its blocks are intra, and each
+# codes a luma palette of exactly those colours; the decoder agrees, and the luma is reconstructed exactly
+fn test_pal_inter() {
+    var f0 = ept_frame(64, 48, 3, 1, 1, 8);
+    ept_two(f0, 0, 30, 200, 1);
+    var f1 = ept_frame(64, 48, 3, 1, 1, 8);
+    ept_two(f1, 0, 70, 230, 5);
+    store64(Ept_Srcs, f0);
+    store64(Ept_Srcs + 8, f1);
+    var d = 15 | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_PALETTE;
+    var r = ept_encode(2, 120, AV1ENC_BLOCK_16X16, d);
+    assert_eq(ept_decode(r), 2, "two pictures: each decodes to its reconstruction");
+    assert_eq(load64(r + EPR_SCT + 8), 1, "the inter frame: the key frame's screen content tools");
+    assert_eq(load64(r + EPR_PY + 8), ept_cells(64, 48), "...every cell an intra block with a luma palette");
+    assert(ept_same_plane(load64(r + EPR_RECS + 8), f1, 0), "...the luma reconstructed exactly");
+    # the same picture after a key frame that is not screen content: the inter frame codes no palette
+    var g0 = ept_frame(64, 48, 3, 1, 1, 8);
+    ept_noise(g0, 0, 11);
+    store64(Ept_Srcs, g0);
+    var r2 = ept_encode(2, 120, AV1ENC_BLOCK_16X16, d);
+    assert_eq(ept_decode(r2), 2, "after a key frame of noise: decodes");
+    assert_eq(load64(r2 + EPR_SCT + 8), 0, "...the inter frame inherits no screen content tools");
+    assert_eq(load64(r2 + EPR_PY + 8) + load64(r2 + EPR_PUV + 8), 0, "...and codes no palette");
+}
+
+# the partition search: each candidate block decided with palettes, its plan's leaf keeping them, and every
+# superblock's plan, coded again from its leaves (the colour maps made again from the source), costing what the search
+# said; key and inter frames, at a size the picture does not fill
+fn test_pal_partition() {
+    var f0 = ept_frame(99, 61, 3, 1, 1, 8);
+    ept_two(f0, 0, 30, 200, 1);
+    ept_two_uv(f0, 180, 40, 60, 200, 2);
+    var f1 = ept_frame(99, 61, 3, 1, 1, 8);
+    ept_stripes(f1, 30, 200);
+    ept_two_uv(f1, 100, 100, 160, 60, 4);
+    store64(Ept_Srcs, f0);
+    store64(Ept_Srcs + 8, f1);
+    av1_enc_set_verify(1);
+    var r = ept_encode(2, 120, AV1ENC_BLOCK_8X8, 524287 | AV1ENC_DECIDE_PALETTE);
+    var vn = Av1_Enc_Verify_N;
+    var vb = Av1_Enc_Verify_Bad;
+    av1_enc_set_verify(0);
+    assert(vn > 0, "the search's self-check ran");
+    assert_eq(vb, 0, "every superblock's plan, palettes made again from its leaves, costs what the search said");
+    assert_eq(ept_decode(r), 2, "deciding everything with palettes: each picture decodes to its reconstruction");
+    assert(load64(r + EPR_PY) > 0, "...the key frame codes luma palettes");
+    assert(load64(r + EPR_PUV) > 0, "...and chroma palettes");
+    assert(ept_same_plane(load64(r + EPR_RECS), f0, 0), "...its luma reconstructed exactly");
+}
+
+# f panned: a new picture of f's size whose sample at (x, y) is f's at (x + dx, y + dy), clamped to f, every plane
+fn ept_pan(f, dx, dy): i64 {
+    var g = ept_frame(dr_frame_width(f), dr_frame_height(f), dr_frame_num_planes(f), dr_frame_subx(f),
+      dr_frame_suby(f), dr_frame_bit_depth(f));
+    var p = 0;
+    while (p < dr_frame_num_planes(f)) {
+        var sx = 0;
+        var sy = 0;
+        if (p > 0) { sx = dr_frame_subx(f); sy = dr_frame_suby(f); }
+        var pw = dr_frame_plane_width(f, p);
+        var ph = dr_frame_plane_height(f, p);
+        var y = 0;
+        while (y < ph) {
+            var x = 0;
+            while (x < pw) {
+                var v = dr_frame_get(f, p, av1_min(x + (dx >> sx), pw - 1), av1_min(y + (dy >> sy), ph - 1));
+                dr_frame_set(g, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return g;
+}
+# the inter frames' partition search with palettes (0.8.10 bite 7's fix): a candidate intra block with a palette
+# writes PaletteSizes over its cells, and the inter candidate that then codes them stores 0 there, as 5.11.5 stores
+# for every block — or the next block's palette context and colour cache would read a palette the stream does not
+# have. Mixed pictures panned, so intra palette candidates and inter ones compete for the same cells; every picture
+# decodes to its reconstruction, with the inter partition alone and with every decision
+# the left w / 2 columns of plane 0 of f a or b by their hashed bit (salt), each plus up to 11 more by another hash
+# (some 24 colours: more than a palette holds), the rest c or d by theirs (salt2)
+fn ept_halves(f, a, b, salt, c, d, salt2): i64 {
+    var w = dr_frame_plane_width(f, 0);
+    var y = 0;
+    while (y < dr_frame_plane_height(f, 0)) {
+        var x = 0;
+        while (x < w) {
+            var v = a;
+            if (x < (w >> 1)) {
+                if (ept_bit(x, y, salt)) { v = b; }
+                v = v + (((((x * 19349663) ^ (y * 73856093)) >> 7) & 15) % 12);
+            } else {
+                v = c;
+                if (ept_bit(x, y, salt2)) { v = d; }
+            }
+            dr_frame_set(f, 0, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+fn test_pal_inter_partition() {
+    # one 64x64 superblock: its left half kept exactly (inter, skip; some 24 colours, so no palette codes it exactly),
+    # its right half new colours (intra, a palette). The search tries the whole block first — intra, a palette, not
+    # skip — then the quarters: the left ones inter, the right ones palettes whose has_palette_y context reads the
+    # left ones' sizes
+    var k0 = ept_frame(64, 64, 3, 1, 1, 8);
+    ept_halves(k0, 30, 200, 1, 60, 180, 2);
+    var k1 = ept_frame(64, 64, 3, 1, 1, 8);
+    ept_halves(k1, 30, 200, 1, 90, 240, 3);
+    store64(Ept_Srcs, k0);
+    store64(Ept_Srcs + 8, k1);
+    var dk = 15 | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_PALETTE;
+    av1_enc_set_verify(1);
+    var rk = ept_encode(2, 120, AV1ENC_BLOCK_8X8, dk);
+    var icn = Av1_Enc_Icost_N;
+    var icb = Av1_Enc_Icost_Bad;
+    var vb = Av1_Enc_Verify_Bad;
+    av1_enc_set_verify(0);
+    assert(icn > 0, "the intra blocks' costs were checked");
+    assert_eq(icb, 0, "...each intra decision's cost its coded block's: palette tokens and all");
+    assert_eq(vb, 0, "...and every superblock's plan costs what the search said");
+    assert_eq(ept_decode(rk), 2, "half kept, half new: both pictures decode to their reconstructions");
+    assert(load64(rk + EPR_PY + 8) > 0, "...the inter frame codes palettes");
+    assert(load64(rk + EPR_PY + 8) < 256, "...beside inter blocks");
+    var f0 = ept_mixed(112, 64);
+    store64(Ept_Srcs, f0);
+    store64(Ept_Srcs + 8, ept_pan(f0, 3, 2));
+    store64(Ept_Srcs + 16, ept_pan(f0, 6, 4));
+    var d = 15 | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_PALETTE;
+    var r = ept_encode(3, 120, AV1ENC_BLOCK_8X8, d);
+    assert_eq(ept_decode(r), 3, "the inter partition with palettes: every picture decodes to its reconstruction");
+    assert(load64(r + EPR_PY + 8) + load64(r + EPR_PY + 16) > 0, "...the inter frames code luma palettes");
+    var r2 = ept_encode(3, 120, AV1ENC_BLOCK_8X8, 524287 | AV1ENC_DECIDE_PALETTE);
+    assert_eq(ept_decode(r2), 3, "every decision with palettes: the same");
+}
+
+# the gate: a block of 64 8-bit colours is searched, one of 65 is not (x->color_palette_thresh); counted by the log's
+# luma search markers, beside a two-colour block that makes the picture screen content
+fn ept_gate(ncol): i64 {
+    var f = ept_frame(32, 16, 3, 1, 1, 8);
+    var y = 0;
+    while (y < 16) {
+        var x = 0;
+        while (x < 16) {
+            var v = 30;
+            if (ept_bit(x, y, 1)) { v = 200; }
+            dr_frame_set(f, 0, x, y, v);
+            dr_frame_set(f, 0, 16 + x, y, 20 + ((((y * 16) + x) % ncol) * 3));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    store64(Ept_Srcs, f);
+    var lg = dr_alloc(4096 * 32);
+    av1_enc_set_pal_log(lg, 4096);
+    var r = ept_encode(1, 120, AV1ENC_BLOCK_16X16, 15 | AV1ENC_DECIDE_PALETTE);
+    var n = av1_enc_pal_log_count();
+    av1_enc_set_pal_log(0, 0);
+    assert_eq(ept_decode(r), 1, "the gate's picture decodes");
+    var searches = 0;
+    var i = 0;
+    while (i < n) {
+        if (ept_lk(lg, i, 0) == 9) {
+            searches = searches + 1;
+            if (ept_lk(lg, i, 2) == ncol) { searches = searches + 100; }
+        }
+        i = i + 1;
+    }
+    return searches;
+}
+# V's coding (write_palette_colors_uv): the decision log's delta flag for a block of chroma pairs
+fn ept_vcoding(v0, v1): i64 {
+    var f = ept_frame(16, 16, 3, 1, 1, 8);
+    ept_two(f, 0, 30, 200, 1);
+    ept_two_uv(f, 60, v0, 180, v1, 2);
+    store64(Ept_Srcs, f);
+    var log = dr_alloc(16 * AV1ENC_LOG_W * 8);
+    av1_enc_set_log(log, 16);
+    var r = ept_encode(1, 120, AV1ENC_BLOCK_16X16, 15 | AV1ENC_DECIDE_PALETTE);
+    var nl = av1_enc_log_count();
+    av1_enc_set_log(0, 0);
+    assert_eq(ept_decode(r), 1, "the V coding's picture decodes");
+    assert_eq(nl, 1, "...one block");
+    assert_eq(load64(log + 104), 2, "...a chroma palette of the two pairs");
+    assert(ept_same_plane(load64(r + EPR_RECS), f, 2), "...V reconstructed exactly");
+    return load64(log + 112);
+}
+fn test_pal_edges() {
+    assert_eq(ept_gate(64), 102, "64 colours: both blocks searched, the second over 64");
+    assert_eq(ept_gate(65), 1, "65 colours: the two-colour block alone");
+    assert_eq(ept_vcoding(100, 104), 1, "V 100 and 104: delta-coded (15 bits against 16)");
+    assert_eq(ept_vcoding(200, 40), 0, "V 200 and 40: raw (18 bits against 16)");
+    # two colours one apart, lossless: the top two colours beat every mode; k-means' starts both fall on the lower
+    # colour, and the special case takes the colours themselves (a tie, not beating it)
+    var f = ept_frame(16, 16, 3, 1, 1, 8);
+    ept_two(f, 0, 100, 101, 1);
+    store64(Ept_Srcs, f);
+    var lg = dr_alloc(64 * 32);
+    var tr = dr_alloc(64 * 8);
+    av1_enc_set_pal_log(lg, 64);
+    var r = ept_encode(1, 0, AV1ENC_BLOCK_16X16, 15 | AV1ENC_DECIDE_PALETTE);
+    var n = av1_enc_pal_log_count();
+    av1_enc_set_pal_log(0, 0);
+    assert_eq(ept_decode(r), 1, "100 and 101, lossless: decodes");
+    ept_same(tr, ept_triples(lg, n, tr), "9 2 2 0 2 1 1 2 0", "...top colours 2 beat; k-means' two the colours, a tie");
+    # the U cache biases U alone: V 182 beside a cached U of 180 stays 182
+    var g = ept_frame(32, 16, 3, 1, 1, 8);
+    ept_two(g, 0, 30, 200, 1);
+    var y = 0;
+    while (y < 8) {
+        var x = 0;
+        while (x < 16) {
+            var u = 60;
+            var v = 200;
+            if (ept_bit(x, y, 2)) { u = 180; v = 40; }
+            if ((x >= 8) && (u == 60)) { v = 182; }
+            dr_frame_set(g, 1, x, y, u);
+            dr_frame_set(g, 2, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    store64(Ept_Srcs, g);
+    var rg = ept_encode(1, 120, AV1ENC_BLOCK_16X16, 15 | AV1ENC_DECIDE_PALETTE);
+    assert_eq(ept_decode(rg), 1, "a V colour near a cached U colour: decodes");
+    assert_eq(load64(rg + EPR_PUV), 32, "...both blocks chroma palettes");
+    assert(ept_same_plane(load64(rg + EPR_RECS), g, 2), "...V reconstructed exactly: 182 not biased to U's 180");
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (av1_tables_init() != DR_OK) { return 1; }
+    test_group("the colours: k-means, top colours, counts, candidates, V coding (palette_ref.py's known answers)");
+    test_epal_kmeans();
+    test_epal_colors();
+    test_epal_candidates();
+    test_group("the screen content rule (estimate_screen_content), at its edge");
+    test_epal_screen();
+    Ept_Srcs = dr_alloc(EPT_MAX * 8);
+    test_group("the encoder: a key frame's luma palettes, by construction, in every format");
+    test_pal_key_luma();
+    test_group("the encoder: a key frame's chroma palettes, by construction");
+    test_pal_key_chroma();
+    test_group("the encoder: without the bit, or on pictures that are not screen content, nothing changes");
+    test_pal_off();
+    test_group("the encoder: the search's candidates, by construction");
+    test_pal_search();
+    test_group("the encoder: the colour gate's edge, V's coding, two colours one apart, the U cache on U alone");
+    test_pal_edges();
+    test_group("the encoder: an inter frame's intra blocks; the screen content tools inherited from the key frame");
+    test_pal_inter();
+    test_group("the encoder: the partition search, palettes in its plan, its self-check");
+    test_pal_partition();
+    test_group("the encoder: the inter partition search's candidates leave no palette under an inter block");
+    test_pal_inter_partition();
+    return assert_summary();
+}

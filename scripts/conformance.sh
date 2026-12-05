@@ -922,7 +922,7 @@ ref_ring() {
         END { print ((bad == 0 && k > 1) ? 1 : 0) }'
 }
 intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwiener|_lrswitch][_ctm][_ctd][_ii][_obmc]
-    #                    [_warp][_rcq|_vbrK|_cbrK|_cqK][_bufM][_nat][_dD] (five tokens at most)
+    #                    [_warp][_rcq|_vbrK|_cbrK|_cqK][_bufM][_nat][_scr][_dD] (five tokens at most)
     local n="$1" kind geo qs bs fs t1 t2 t3 t4 t5
     IFS=_ read -r kind geo qs bs fs t1 t2 t3 t4 t5 <<< "$n"
     local w="${geo%x*}" h="${geo#*x}" q="${qs#q}" b="${bs#b}" fr="${fs#f}" sb=64 pf bd fmt out sbw=0 dec=0 tk
@@ -950,8 +950,10 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             cq[0-9]*) vbrk="${tk#cq}"; rcmode=4 ;;
             buf[0-9]*) bufms="${tk#buf}"; initms=$((${tk#buf} / 2)) ;;
             nat) src=natural ;;
+            scr) src=testsrc2crop ;;
             d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9][0-9])
                 dec="${tk#d}" ;;
+            d[0-9][0-9][0-9][0-9][0-9][0-9][0-9]) dec="${tk#d}" ;;
             "") ;;
             *) echo "  $n: SETUP FAILED (unknown case token $tk)"; fail=$((fail+1)); return ;;
         esac
@@ -1010,6 +1012,12 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             if [ $((fk % 2)) -eq 0 ]; then cat "$WORK/$n.a.yuv"; else cat "$WORK/$n.b.yuv"; fi >> "$WORK/$n.src.yuv"
             fk=$((fk + 1))
         done
+    elif [ "$src" = "testsrc2crop" ]; then
+        # screen content at any size (_scr, 0.8.10 bite 7): testsrc2 at the next even size, cropped (in 4:4:4: a
+        # subsampled crop rounds an odd size down too)
+        ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=$((w + w % 2))x$((h + h % 2)):rate=30" \
+            -vf "format=yuv444p,crop=${w}:${h}:0:0${vf:+,$vf}" -frames:v "$fr" -pix_fmt "$pf" -f rawvideo \
+            "$WORK/$n.src.yuv" 2>/dev/null || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
     else
         ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" ${vf:+-vf "$vf"} -frames:v "$fr" \
             -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
@@ -1056,6 +1064,12 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     nlrsw=$(echo "$out" | sed -n 's/^INTER .* lrsw=\([0-9]*\).*/\1/p')
     nobmc=$(echo "$out" | sed -n 's/^INTER .* obmc=\([0-9]*\).*/\1/p')
     nwarp=$(echo "$out" | sed -n 's/^INTER .* warp=\([0-9]*\).*/\1/p')
+    local kpy kpuv ipy ipuv npal
+    kpy=$(echo "$out" | sed -n 's/^MODES .* paly=\([0-9]*\).*/\1/p')
+    kpuv=$(echo "$out" | sed -n 's/^MODES .* paluv=\([0-9]*\).*/\1/p')
+    ipy=$(echo "$out" | sed -n 's/^INTER .* paly=\([0-9]*\).*/\1/p')
+    ipuv=$(echo "$out" | sed -n 's/^INTER .* paluv=\([0-9]*\).*/\1/p')
+    npal=$(( ${kpy:-0} + ${kpuv:-0} + ${ipy:-0} + ${ipuv:-0} ))
     if [ "${nint:-}" != "$((fr - 1))" ] || [ -z "$cells" ] || [ "$cells" -le 0 ] \
       || { [ $((dec & 128)) -eq 0 ] && [ "${ninter:-}" != "$cells" ]; }; then
         echo "  $n: SETUP FAILED (the decoder reads ${nint:-?} INTER_FRAMEs of $((fr - 1)), ${ninter:-?} inter" \
@@ -1123,6 +1137,14 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         echo "  $n: SETUP FAILED (the motion-mode search left every block SIMPLE: it would prove nothing)"
         fail=$((fail+1)); return
     fi
+    if [ $((dec & 524288)) -ne 0 ] && [ "$npal" -le 0 ]; then
+        echo "  $n: SETUP FAILED (deciding palettes, no cell codes one: it would prove nothing)"
+        fail=$((fail+1)); return
+    fi
+    if [ $((dec & 524288)) -eq 0 ] && [ "$npal" -ne 0 ]; then
+        echo "  $n: REGRESSED ($npal cell(s) with a palette in a stream that may not code one)"
+        fail=$((fail+1)); return
+    fi
     if { [ "$obmctok" = "1" ] && [ "${nobmc:-0}" -le 0 ]; } || { [ "$warptok" = "1" ] && [ "${nwarp:-0}" -le 0 ]; }; then
         echo "  $n: SETUP FAILED (${nobmc:-?} OBMC and ${nwarp:-?} LOCALWARP cells: it would prove nothing)"
         fail=$((fail+1)); return
@@ -1142,7 +1164,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         fail=$((fail+1)); return
     fi
     if [ "$rcm" = "0" ] \
-      && [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072))) -eq 0 ]; then
+      && [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 524288))) \
+      -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -1276,6 +1299,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
       "local warp, ${nfilt:-?} smooth or sharp, ${nlf:-?} frame(s) deblocked, ${ncdef:-?} with CDEF, ${nlr:-?} restored (in at most" \
       "${lrmax:-0} luma units; ${nlrw:-?} Wiener / ${nlrs:-?} self-guided units, ${nlrsw:-?} switchable plane(s));" \
       "decide $dec; base_q_idx $gotq;${rate:+ $rate}" \
+      "palette cells: the key frame's ${kpy:-?} luma / ${kpuv:-?} chroma, the inter frames' ${ipy:-?} / ${ipuv:-?};" \
       "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
@@ -1320,6 +1344,20 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
 # And every encode of this script, not these alone, holds THE GATE to the stream: enc-check's SUMMARY ok needs each
 # inter frame's intra cells, read off the decoder's grid, to be the count the gate read for that picture (icells_eq).
 # A _kiN case with no key frame after the first, or a scene cut case with no trial, proves nothing: SETUP FAILED.
+# PALETTES (0.8.10 bite 7): with the palette bit (524288) the sequence lets each frame choose its screen content
+# tools — a key frame by libaom's rule over its picture (estimate_screen_content: testsrc2 is screen content, mandelbrot
+# is not), its inter frames as it chose — and each intra block, the inter frames' too, may code a palette. A palette
+# case must read palette cells (enc-check's MODES paly / paluv, the key frame's, and INTER paly / paluv, the inter
+# frames' intra blocks), or it would prove nothing; a case without the bit must read none, and the md5 anchors do not
+# apply to it. Every stream decodes in aomdec and dav1d to drishti's reconstruction, lossless ones to the source: the
+# colour syntax and its cache, the index maps in their wavefront order and the palette prediction, held to two decoders
+# drishti had no hand in. A _scr case is testsrc2 at any size (made at the next even size and cropped: testsrc2 rounds
+# an odd size down), so a block's onscreen area runs past the picture.
+ENCPAL_CASES="int420_176x144_q60_b6_f3_d524303 int420ll_176x144_q0_b6_f3_d524303 int444_160x120_q90_b6_f3_d524303 \
+int422b10_72x40_q80_b3_f3_d524303 intmono_64x48_q100_b3_f3_d524303 int420b12_64x64_q40_b6_f3_d524303 \
+int420_352x288_q60_b12_f3_s128_d524303 int420_99x61_q100_b3_f3_scr_d524303 int420_177x145_q120_b6_f3_scr_d524303 \
+int420_176x144_q120_b3_f4_pan_d524463 int420ll_176x144_q0_b3_f3_pan_d524463 int420_176x144_q120_b3_f4_pan_d786431 \
+int420_99x61_q100_b3_f5_pan_scr_d786431 int444_160x120_q90_b3_f3_pan_d786431"
 KEY_CASES="int420_176x144_q120_b6_f24_pan_ki8_d96 int422b10_72x40_q100_b3_f20_pan_ki6_d96 \
 intmono_99x61_q160_b3_f16_pan_ki5_d96 int420_176x144_q60_b6_f12_pan_s128_ki4_d96 \
 int420_176x144_q120_b6_f24_cut_d264447 int420_176x144_q120_b6_f39_nat_d262399 \
@@ -1550,7 +1588,9 @@ keycase() {
 # 130656), measured -6.42. On the synthetic clips with everything else on they measured -0.21 (testsrc2), +0.09
 # (mandelbrot) and +0.28 (the scene cut): the other inter tools take most of what they offer there, and OBMC's smoothing
 # of block edges, weighed before the in-loop filters, is what deblocking and CDEF then give again (the scene cut with
-# every inter tool but no in-loop filter: -0.20).
+# every inter tool but no in-loop filter: -0.20). The last two (0.8.10 bite 7) hold PALETTES (524288): on the testsrc2
+# picture, its modes decided (524303 against 15), measured -48.11; and added to every 0.8.9 decision on the testsrc2
+# clip (786431 against 262143, the partition from 8x8), measured -27.20 — its curve then the acceptance cases'.
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
 rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9 \
@@ -1567,7 +1607,8 @@ rd420mp_176x144:-1.5:32352:6:65120:6 \
 rd420p_176x144:-5:96:6:65632:6 rd420c_176x144:-3:96:6:65632:6 rd420np_176x144:-0.4:96:6:65632:6 \
 rd420p_176x144:-2:65120:6:130656:6 \
 rd420np_176x144:-4:96:6:131168:6 rd420mp_176x144:-1.5:96:6:131168:6 rd420p_176x144:-0.6:96:6:131168:6 \
-rd420np_176x144:-3:130656:6:261728:6"
+rd420np_176x144:-3:130656:6:261728:6 \
+rd420t_176x144:-40:15:6:524303:6 rd420p_176x144:-20:262143:3:786431:3"
 RD_QS="40 80 120 160 200"
 declare -A RD_MEMO=()   # rdcase: a second configuration's points, by clip and configuration, for a later case to reuse
 # ---- 0.8.9's ACCEPTANCE — "output competitive enough to compare against `aomenc --cpu-used=8`" ----
@@ -1582,9 +1623,12 @@ declare -A RD_MEMO=()   # rdcase: a second configuration's points, by clip and c
 # mandelbrot pictures), and against real-time speed 8, natural pictures -29.78% and testsrc2 -60.45% (mandelbrot
 # -37.06%, the scene cut -35.65%). Each MAX is set some way outside the measured value, for libaom to move: drishti's
 # curve is computed once per clip (RD_MEMO) and held to both. drishti takes hundreds to thousands of times the
-# good-quality usage's encode time, and thousands of times real-time speed 8's.
-ACC_CASES="rd420np_176x144:25:aomgood:-:262143:3 rd420np_176x144:-15:aomrt:-:262143:3 \
-rd420p_176x144:40:aomgood:-:262143:3 rd420p_176x144:-40:aomrt:-:262143:3"
+# good-quality usage's encode time, and thousands of times real-time speed 8's. Since 0.8.10 bite 7 drishti decides
+# palettes too (786431): testsrc2 -7.93% against the good-quality usage (aomenc's palettes and intra block copy
+# against drishti's palettes), -71.40% against real-time speed 8; the natural pictures are no screen content, so
+# nothing changes there (+14.80%, -29.78%). The testsrc2 bars are re-set to those.
+ACC_CASES="rd420np_176x144:25:aomgood:-:786431:3 rd420np_176x144:-15:aomrt:-:786431:3 \
+rd420p_176x144:5:aomgood:-:786431:3 rd420p_176x144:-55:aomrt:-:786431:3"
 # aomenc's RD point, for an rdcase whose first configuration is aomenc (DA aomgood: `aomenc --cpu-used=8`, its default
 # good-quality usage; aomrt: `aomenc --rt --cpu-used=8`): the clip's pictures at --end-usage=q --cq-level QINDEX / 4
 # (the same qindex: libaom's av1_quantizer_to_qindex), one thread. Printed as "bytes sse samples peak", scored as
@@ -3673,5 +3717,7 @@ echo "--- inter frame encoder: drishti-encoded sequences, decoded by drishti = a
 for c in $INTER_CASES; do intercase "$c"; done
 echo "--- key frames: the interval, the scene cut, a decoder starting at a key frame (0.8.10 bite 6) ---"
 for c in $KEY_CASES; do keycase "$c"; done
+echo "--- palettes: screen content tools, each block's palette by RD (0.8.10 bite 7) ---"
+for c in $ENCPAL_CASES; do intercase "$c"; done
 
 finish

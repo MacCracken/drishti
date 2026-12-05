@@ -4,6 +4,111 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 7: palettes — screen content tools, and each block's palette decided by RD
+
+drishti has decoded palette blocks since 0.8.2 and now codes them. At 0.8.9's acceptance, palette and intra block copy
+were most of drishti's gap to `aomenc --cpu-used=8` on synthetic clips (testsrc2: +27.17%, +6.32% with aomenc's turned
+off). This bite does palette; intra block copy is the next.
+
+**The frame's choice** (`AV1ENC_DECIDE_PALETTE`, 524288; "everything" is now 1048575). The sequence lets each frame
+choose its screen content tools (`seq_choose_screen_content_tools` 1; `seq_choose_integer_mv` as before, each inter
+frame coding 0). A key frame allows them by libaom's rule over its picture (`encoder.c` `estimate_screen_content`):
+more than a tenth of the picture in 16x16 luma blocks of two to four colours (8-bit bins above 8 bits). Its inter
+frames keep what it chose, as libaom decides on intra frames alone. testsrc2 is screen content by this rule in every
+format; mandelbrot and natural pictures are not.
+
+**Each block's palette** (`src/av1_enc_pal.cyr`, and `src/av1_enc.cyr`'s PALETTE). Where a frame allows them, an intra
+block of 8x8 to 64x64 — in a key frame, or an inter frame's intra block — tries palettes after its modes. The search is
+libaom's `av1_rd_pick_palette_intra_sby` / `_sbuv` at good-quality speed 6, the speed the acceptance compares against:
+- LUMA: a block of 2 to 64 colours tries its most frequent colours, 2, 3, ... of them while each size beats the best
+  so far, then from min( colours, 8 ) down while each beats it (`prune_palette_search_level` 2); then k-means
+  palettes the same way, the two colours themselves when there are two. A candidate's colours take a cached colour
+  within 4 << ( BitDepth - 8 ) (`optimize_palette_colors`) and lose their duplicates.
+- CHROMA: k-means over the block's (U, V) pairs at each size from 2, U biased to the U cache, the pairs sorted by U,
+  the V colours delta-coded where that takes fewer bits; a size whose header alone costs the best ends it
+  (`early_term_chroma_palette_size_search`).
+- Each candidate is an exact trial: its residual pass, mode info, `palette_tokens( )`, tx size and coefficients
+  against the estimator, and its reconstruction's SSE. libaom costs the palette syntax from tables. The best luma
+  palette joins the three luma candidates the transform search re-tries.
+- A block's colour map is a function of the source and its colours, so a plan's leaf keeps only the colours and the
+  map is made again wherever a palette is set. `av1_pal_install` puts the maps where the decoder's palette prediction
+  reads them before each residual pass. A block's samples are read with the position clamped to the picture, as
+  libaom's border-extended source has them.
+
+The colour arithmetic — k-means and its reseeding, the top colours, the colour counts and bins, the cache bias, the
+starting centroids, the chroma sort, the V coding, the screen content rule — is libaom's, transcribed by
+`scripts/refs/palette_ref.py` and held there to libaom's own compiled k-means, indices and colour counts
+(`palette_libaom.c`: 3,000 random cases; a rounding mutant of the port fails 72 of 500). rav1e decides no palette;
+SVT-AV1's search has libaom's k-means, cache bias and 2..64-colour gate.
+
+**Fixed on the way: an inter block now stores `PaletteSizes` 0 across its cells** (`av1_pal_clear`), as 5.11.5
+stores for every block without a palette. The decoder stored sizes for intra blocks alone, trusting the grid's
+per-frame zero. With the inter frames' partition decided (256), a candidate intra block's palette sizes stayed under
+the cells the chosen tree coded inter, and the next palette block's `has_palette_y` context read them: drishti's own
+decode left its reconstruction, and aomdec disagreed. The suite missed it; `make conformance`'s deciding-everything
+palette cases caught it, and a bisect over the decide bits named 256. Bite 6's `RefFrame[ 0 ]` was the same kind of
+bug: a grid one block kind leaves to the per-frame zero goes stale under the search.
+
+**Measured** (176x144, qindex 40 to 200, BD-rate):
+| clip | against | with palettes |
+|---|---|---|
+| testsrc2, a key frame alone, its modes decided (`524303`) | the same without (`15`) | −48.11% |
+| testsrc2, six pictures panned, deciding every 0.8.9 decision (`786431`) | the same without (`262143`) | −27.20% (inter frames alone −25.06%) |
+| the same clip, its key frame's modes alone decided (`524303`) | `15` | −3.18% (the inter frames, every block GLOBALMV, +1.29%) |
+| testsrc2, six pictures, deciding everything (`786431`) | `aomenc --cpu-used=8` (good quality) | −7.93% (+27.17% at 0.8.9) |
+| the same | `aomenc --rt --cpu-used=8` | −71.40% (−60.45%) |
+| natural pictures, the same (`786431`) | `aomenc --cpu-used=8` / `--rt` | +14.80% / −29.78% (unchanged: not screen content) |
+
+drishti now beats `aomenc --cpu-used=8` on testsrc2, aomenc's palettes and intra block copy against drishti's palettes
+alone. Deciding everything on testsrc2, palettes made the five encodes faster, 684 s against 896 s: a palette block
+often codes skip, and the partition search stops below one.
+
+**Held by:**
+- **`tests/av1_enc_pal.tcyr`** (new, 282 assertions; 30 s, a peak of 0.13 GB):
+  - the colours, against `palette_ref.py --answers`: k-means in one and two dimensions from the search's starts, an
+    empty cluster reseeded; the top colours with ties at 8 and 10 bits; the 8-bit bins; a luma candidate biased and
+    deduplicated, with its map; a chroma candidate sorted by U, with its indices; the V coding;
+  - the screen content rule at its edge, by construction: a tenth is not more than a tenth; one colour or five do not
+    count; a block off the grid does not; 10-bit samples count by their bins;
+  - key frames of two colours in a hashed pattern, in every format (4:2:0, 4:2:2, 4:4:4, monochrome, 10 bits, 99x61,
+    16x16 to 64x64 blocks): every block a palette of exactly those colours, the luma reconstructed exactly; chroma of
+    two pairs the same; without the bit, or on noise, nothing tried and the reconstruction unchanged;
+  - the search's order: a two-colour block's candidates exactly; and on mixed pictures every search replayed against
+    libaom's level-2 order from the outcomes it logged, with no chroma trial cheaper than its own header;
+  - the edges: a block of 64 colours searched and one of 65 not; V delta-coded at 15 bits against 16 and raw at 16
+    against 16; two colours one apart, where k-means' starts fall on one colour and the special case takes both; a V
+    colour beside a cached U colour left alone; k-means' tied round and round limit, the first of two equal cache
+    distances and of two equal U, all from `palette_ref.py`;
+  - an inter frame's intra blocks coding palettes, the screen content tools inherited (and not, after a key frame of
+    noise); the partition search's self-check with palettes in its leaves; the fix's witness, half a superblock kept
+    and half new (red with the old inter store); and there each intra block's cost, as its decision weighed it, equal
+    to the cost of its coded symbols (`Av1_Enc_Icost_*`, under `av1_enc_set_verify`).
+- **`make conformance`** (fourteen palette cases): every stream decodes in aomdec and dav1d to drishti's
+  reconstruction, lossless ones to the source, each case reading palette cells, and a case without the bit none.
+  A `_scr` case is testsrc2 at an odd size (cropped in 4:4:4), so blocks' onscreen areas run past the picture.
+- **`make conformance`'s gates**: palettes on the testsrc2 picture (−40 at most; measured −48.11) and added to every
+  0.8.9 decision on the testsrc2 clip (−20; −27.20), and the acceptance now deciding palettes, its testsrc2 bars
+  re-set: at most +5 against the good-quality usage, −55 against real-time speed 8.
+- **Mutants:** 52 across the colours, the search and its integration, each round with a canary and a known-red mutant;
+  16 survived their first run (the k-means edges, the ties, the V coding's edges, the colour gate's edge, two colours
+  one apart, the U cache on V, V's coding choice, the inter frames' intra cost, the inter store's chroma size, the
+  install's extension). Each got a witness but five: four are equivalent — k-means without its repeat stop (both buffers
+  hold the same centroids), its growth branch (unreachable: each round's centroids are the integer minimizers of squared
+  error, and each sample then takes its nearest, so the distance never grows), the install's extension (past `MiCols`,
+  which nothing reads) and the inter store's chroma size (the partition search decides blocks without the chroma search,
+  so no chroma palette is ever under a cell later coded inter) — and one survives: the chroma search's header rule at an
+  exact tie of RD costs, which the suite cannot build. 47 killed.
+
+**Gates:**
+- `make test`: 56 suites, 39,797 assertions (+290: the new `av1_enc_pal` 282, `av1_enc`'s TOPY test +8), in 627 s.
+  Alone, `av1_enc_pal` runs in 30 s at a peak of 0.13 GB.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: 9006 matched / 0 known-gap / 0 regressed (+104: the fourteen palette cases, 46 frames, 14
+  summaries and 2 lossless checks; the two palette RD cases, 70 frames and a summary each; less the 30 frames the
+  acceptance cases no longer encode, since `rd420p`'s curve at decide 786431 is now theirs), in 148 minutes.
+
 ### Added — 0.8.10 bite 6: key frames — the interval, a forced key frame, and scene cuts decided by RD
 
 Until now the first picture was the only key frame. Now

@@ -7,8 +7,22 @@
 ## Version
 
 **0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14`, bite
-4 as `6adc98c` and bite 5 as `6eb8572` (their gates filled in afterwards); bite 6 landed 2026-12-05, uncommitted until
-the user commits; no version bump; outcome: a target bitrate is HIT, roadmap table).
+4 as `6adc98c`, bite 5 as `6eb8572` and bite 6 as `c3f7d57` (their gates filled in afterwards); bite 7 landed
+2026-12-05, uncommitted until the user commits; no version bump; outcome: a target bitrate is HIT, roadmap table).
+- Bite 7, **palettes: screen content tools, and each block's palette decided by RD** (`AV1ENC_DECIDE_PALETTE`,
+  524288; everything is 1048575). The sequence lets each frame choose (`seq_choose_screen_content_tools`); a key frame
+  by libaom's `estimate_screen_content` over its picture, its inter frames inherit. libaom's speed-6 palette search
+  (`src/av1_enc_pal.cyr`: k-means, top colours, cache bias, the 2..64 gate, the chroma sort, the V coding —
+  `scripts/refs/palette_ref.py`, held to libaom's own compiled code), each candidate an exact trial; the best luma
+  palette joins TOPY; leaves keep colours, maps remade from the source; `av1_pal_install` before each residual pass;
+  `enc-check` reports `sct` / `paly` / `paluv`. Fixed on the way: an inter block stores `PaletteSizes` 0
+  (`av1_pal_clear`; the inter partition search had left a palette candidate's, a desync conformance caught). testsrc2:
+  −48.11% BD-rate on a key frame alone, −27.20% deciding everything; against `aomenc --cpu-used=8` testsrc2 −7.93%
+  (+27.17% at 0.8.9), natural unchanged. Suite `av1_enc_pal` 282; 52 mutants, 47 killed, 4 equivalent, 1 an exact
+  tie.
+  Gates: make test 56 suites 39,797 (627 s; `av1_enc_pal` alone 30 s, 0.13 GB); fuzz 7,429; bench / vet / lint /
+  fmt / version-check / distlib --check OK; dist regenerated; conformance 9006/0/0/0 in 148 min (+104: the fourteen
+  palette cases and the two palette RD cases, less 30 frames the acceptance cases now share with `rd420p`).
 - Bite 6, **key frames: the interval, a forced key frame, and scene cuts decided by RD**
   ([ADR 0005](../adr/0005-scene-cuts-by-the-encoders-own-rd-comparison.md)). `av1_encoder_set_key_interval` /
   `force_key` / `last_key` (libaom's one-pass rules; default none after the first, every earlier stream unchanged); a

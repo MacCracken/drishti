@@ -24,9 +24,11 @@
 #                              monochrome), each its visible rectangle, one byte per sample at 8 bits and two
 #                              little-endian at 10 / 12
 #   OUT  build/enc-out.ivf     the encoded stream: an IVF file, one temporal unit per picture
-#   stdout: "MODES y=<n> uv=<n> cfl=<cells> ymask=<bits> txsizes=<n> txtypes=<cells> bsizes=<n>" (what the decoder
-#     reads in the stream: how many distinct luma / chroma modes, the CfL cells, the luma modes as a bit mask, how many
-#     distinct luma transform sizes, the luma cells not DCT_DCT, how many distinct block sizes; of the key frame),
+#   stdout: "MODES y=<n> uv=<n> cfl=<cells> ymask=<bits> txsizes=<n> txtypes=<cells> bsizes=<n> sct=<0|1>
+#     paly=<cells> paluv=<cells>" (what the decoder reads in the stream: how many distinct luma / chroma modes, the CfL
+#     cells, the luma modes as a bit mask, how many distinct luma transform sizes, the luma cells not DCT_DCT, how many
+#     distinct block sizes, allow_screen_content_tools, the cells with a luma and with a chroma palette; of the key
+#     frame; bite 7 the last three),
 #     with FRAMES > 1 "INTER frames=<n> cells=<n> inter=<n> globalmv=<n> nearest=<n> near=<n> newmv=<n> moving=<n>
 #     subpel=<n> last=<n> last2=<n> last3=<n> golden=<n> skip=<n> bsizes=<n> comp=<n> masked=<n> distwtd=<n> ii=<n>
 #     filt=<n> lf=<n> cdef=<n> lr=<n> lrw=<n> lrs=<n> lrsw=<n> obmc=<n> warp=<n>"
@@ -39,7 +41,8 @@
 #     every frame, the key frame too, how many code a deblocking level, how many a CDEF strength and how many restore a
 #     plane; in those, the restoration units coded with the Wiener filter, with the self-guided filter, and the planes
 #     whose frame type is RESTORE_SWITCHABLE; and the cells of an inter block whose motion mode is OBMC, of one whose
-#     motion mode is LOCALWARP, from the decoder's grid; then icells_eq=<1|0>, 1 when every inter frame's intra cells
+#     motion mode is LOCALWARP, from the decoder's grid; paly=<n> paluv=<n>, the inter frames' cells with a luma and
+#     with a chroma palette (intra blocks; bite 7); then icells_eq=<1|0>, 1 when every inter frame's intra cells
 #     — RefFrame[ 0 ] INTRA_FRAME, from the decoder's grid — are the count the encoder's scene cut gate read for that
 #     picture, av1_encoder_intra_cells: the stream holds the gate to what was coded; bite 6), "QIDX <q0> <q1> ..."
 #     (each frame's base_q_idx, as the decoder reads its header) and "KEYS <k> ..." (the pictures it reads as
@@ -164,6 +167,9 @@ fn ec_modes(tu, n, w, h, has_uv): i64 {
     var txm = 0;
     var ntt = 0;
     var bsm = 0;
+    var pc = av1_tile_palctx(tile);
+    var npy = 0;
+    var npuv = 0;
     var rows = (h + 3) >> 2;
     var cols = (w + 3) >> 2;
     var r = 0;
@@ -177,6 +183,8 @@ fn ec_modes(tu, n, w, h, has_uv): i64 {
             txm = txm | (1 << av1_grid_get(tile, AV1TILE_INTERTX, r, c));
             bsm = bsm | (1 << av1_grid_get(tile, AV1TILE_MISIZES, r, c));
             if (av1_grid_get(tile, AV1TILE_TXTYPES, r, c) != AV1_DCT_DCT) { ntt = ntt + 1; }
+            if (av1_pal_size_at(pc, 0, r, c) != 0) { npy = npy + 1; }
+            if (av1_pal_size_at(pc, 1, r, c) != 0) { npuv = npuv + 1; }
             c = c + 1;
         }
         r = r + 1;
@@ -206,6 +214,12 @@ fn ec_modes(tu, n, w, h, has_uv): i64 {
     ec_putn(ntt);
     ec_puts(" bsizes=");
     ec_putn(nbs);
+    ec_puts(" sct=");
+    ec_putn(load64(pc + AV1PC_ALLOW));
+    ec_puts(" paly=");
+    ec_putn(npy);
+    ec_puts(" paluv=");
+    ec_putn(npuv);
     ec_puts("\n");
     return 0;
 }
@@ -247,6 +261,8 @@ fn ec_inter(ivf, n): i64 {
     var nlrw = 0;              # the restoration units those planes code with the Wiener filter
     var nlrs = 0;              # with the self-guided filter
     var nlrsw = 0;             # and the planes whose frame type is RESTORE_SWITCHABLE
+    var npy = 0;               # the inter frames' cells with a luma palette (bite 7)
+    var npuv = 0;              # and with a chroma palette
     var nref = alloc(8 * 8);   # cells per RefFrame[ 0 ], 0 (intra) .. 7 (ALTREF_FRAME)
     var qs = alloc(64 * 8);    # each frame's base_q_idx (64 frames at most: FRAMES' limit)
     var nq = 0;
@@ -356,6 +372,8 @@ fn ec_inter(ivf, n): i64 {
                             if (((mvr & 7) != 0) || ((mvc & 7) != 0)) { nsub = nsub + 1; }
                             if (av1_grid_get(tile, AV1TILE_SKIPS, rr, cc) != 0) { nskip = nskip + 1; }
                             bsm = bsm | (1 << av1_grid_get(tile, AV1TILE_MISIZES, rr, cc));
+                            if (av1_pal_size_at(av1_tile_palctx(tile), 0, rr, cc) != 0) { npy = npy + 1; }
+                            if (av1_pal_size_at(av1_tile_palctx(tile), 1, rr, cc) != 0) { npuv = npuv + 1; }
                             cc = cc + 1;
                         }
                         rr = rr + 1;
@@ -425,6 +443,10 @@ fn ec_inter(ivf, n): i64 {
     ec_putn(nlrsw);
     ec_puts(" obmc=");
     ec_putn(nobmc);
+    ec_puts(" paly=");
+    ec_putn(npy);
+    ec_puts(" paluv=");
+    ec_putn(npuv);
     ec_puts(" warp=");
     ec_putn(nwarp);
     ec_puts(" icells_eq=");

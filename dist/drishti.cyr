@@ -16597,6 +16597,30 @@ fn av1_pal_store(pc, mi, mi_row, mi_col, bw4, bh4): i64 {
     return 0;
 }
 
+# PaletteSizes 0 over a block's footprint, clipped to the frame, its colour pointer null: what 5.11.5 stores for a block
+# without a palette — an inter block. A decoder's grids start each frame at 0, so this is the store the decoder had
+# left out; an encoder's partition search codes its candidates into the very cells the tree it chooses then codes, and
+# a palette candidate's sizes left under an inter block showed the blocks after it a palette the stream does not have
+# (0.8.10 bite 7).
+fn av1_pal_clear(pc, mi_row, mi_col, bw4, bh4): i64 {
+    if (pc == 0) { return 0; }
+    var stride = load64(pc + AV1PC_STRIDE);
+    var rows = load64(pc + AV1PC_ROWS);
+    var y = 0;
+    while ((y < bh4) && ((mi_row + y) < rows)) {
+        var x = 0;
+        while ((x < bw4) && ((mi_col + x) < stride)) {
+            var o = (((mi_row + y) * stride) + (mi_col + x)) * 8;
+            store64(load64(pc + AV1PC_SZY) + o, 0);
+            store64(load64(pc + AV1PC_SZUV) + o, 0);
+            store64(load64(pc + AV1PC_PTR) + o, 0);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
 # get_palette_color_context( colorMap, r, c, n ) (5.11.50): writes ColorOrder[ 0..7 ] into `order`, returns
 # ctx = Palette_Color_Context[ ColorContextHash ] (hash 2 -> 0, 5 -> 4, 6 -> 3, 7 -> 2, 8 -> 1; the other hashes
 # cannot occur for a coded position).
@@ -16789,6 +16813,45 @@ fn av1_write_palette_tokens(enc, ncc, pc, mi, mi_size, mi_row, mi_col, subx, sub
         var eu = av1_pal_write_map(enc, ncc, load64(mi + AV1MI_PAL_MAPUV), load64(pc + AV1PC_MAPUV), 1, nuv,
           load64(g), load64(g + 8), load64(g + 16), load64(g + 24));
         if (eu != DR_OK) { return eu; }
+    }
+    return DR_OK;
+}
+
+# the encoder's maps (AV1MI_PAL_MAPY / MAPUV, the planes the block has a palette in) into the tile scratch, extended
+# as palette_tokens( ) extends them: what the shared palette prediction reads, for a residual pass ahead of the
+# block's palette_tokens( ) (0.8.10 bite 7; whose writer copies them again, unchanged). DR_OK, or DR_ERR_OOM.
+fn av1_pal_install(pc, mi, mi_size, mi_row, mi_col, subx, suby): i64 {
+    if (pc == 0) { return DR_OK; }
+    var scr = av1_pal_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var g = scr + AV1PS_G;
+    var s = AV1_PAL_MAP_STRIDE;
+    var uv = 0;
+    while (uv < 2) {
+        var n = load64(mi + AV1MI_PAL_NY);
+        var plan = load64(mi + AV1MI_PAL_MAPY);
+        var map = load64(pc + AV1PC_MAPY);
+        if (uv) {
+            n = load64(mi + AV1MI_PAL_NUV);
+            plan = load64(mi + AV1MI_PAL_MAPUV);
+            map = load64(pc + AV1PC_MAPUV);
+        }
+        if ((n != 0) && (plan != 0)) {
+            av1_pal_geom(pc, mi_size, mi_row, mi_col, uv, subx, suby, g);
+            var oh = load64(g + 24);
+            var ow = load64(g + 16);
+            var r = 0;
+            while (r < oh) {
+                var c = 0;
+                while (c < ow) {
+                    store64(map + (((r * s) + c) * 8), load64(plan + (((r * s) + c) * 8)));
+                    c = c + 1;
+                }
+                r = r + 1;
+            }
+            av1_pal_extend(map, load64(g), load64(g + 8), ow, oh);
+        }
+        uv = uv + 1;
     }
     return DR_OK;
 }
@@ -31467,6 +31530,9 @@ fn av1_inter_store_block(tile, r, c, sub_size, fb, tx_size, has_chroma, is_vartx
       tx_size, has_chroma, write_intertx);
     var row_end = load64(tile + AV1TILE_ROW_END);
     var col_end = load64(tile + AV1TILE_COL_END);
+    # PaletteSizes 0 across the footprint, as 5.11.5 stores for every block without a palette (av1_pal_clear: an
+    # encoder's partition search would otherwise leave a palette candidate's under it; 0.8.10 bite 7).
+    av1_pal_clear(av1_tile_palctx(tile), r, c, bw4, bh4);
     # RefFrame[0] across the footprint, for the DEBLOCKER's 7.14.5 ref/mode deltas (an intra
     # block writes INTRA_FRAME across its own: av1_intra_store_block).
     var rf0 = av1_ib_ref(ib, 0);
@@ -34051,6 +34117,437 @@ fn av1_rc_update(r, t, q, bd, npix, bits): i64 {
     return 0;
 }
 
+# --- av1_enc_pal.cyr ---
+
+# @public — drishti AV1: THE ENCODER'S PALETTE COLOURS (0.8.10 bite 7) — which colours a block's palette holds,
+# which index each sample takes, and whether a picture is screen content.
+#
+# The spec decides none of it: 5.11.46 palette_mode_info and 5.11.49 palette_tokens code a palette (src/av1_palette.cyr
+# reads and writes them), and 7.11.4 predicts from it. drishti follows libaom's search (av1/encoder/palette.c) at its
+# good-quality speed 6 (src/av1_enc.cyr, PALETTE); the arithmetic it searches with is libaom's, transcribed by
+# scripts/refs/palette_ref.py and held there to libaom's own compiled code over random cases, and every known answer
+# tests/av1_enc_pal.tcyr pins comes from that script:
+#   - av1_epal_kmeans: av1/encoder/k_means_template.h's av1_k_means — nearest-centroid indices (the first centroid on
+#     a tie; one dimension by absolute difference, two by squared distance), centroids the rounded mean of their
+#     samples (DIVIDE_AND_ROUND), an empty one reseeded with a sample drawn by av1/encoder/random.h's lcg_rand16
+#     seeded with the first sample; two buffers, stopping when the centroids repeat or the total distance grows, then
+#     the better of the last two, at most AV1EPAL_MAX_ITR rounds;
+#   - av1_epal_count: av1/encoder/intra_mode_search.c's av1_count_colors / _highbd — the colours, and above 8 bits
+#     the 8-bit bins (each sample >> ( BitDepth - 8 )) that gate the search;
+#   - av1_epal_top: palette.c's find_top_colors — the most frequent colours, by count then by value;
+#   - av1_epal_optimize: optimize_palette_colors — a centroid within 4 << ( BitDepth - 8 ) of a cached colour (the
+#     nearest, the first on a tie) takes it; av1_epal_dedupe: remove_duplicates (sorted, distinct);
+#   - av1_epal_kstart: the starting centroids lb + ( 2i + 1 )( ub - lb ) / n / 2 of perform_k_means_palette_search and
+#     av1_rd_pick_palette_intra_sbuv; av1_epal_sort_uv: the chroma centroids sorted by U, as that sorts them;
+#   - av1_epal_vdelta: av1/encoder/bitstream.c's write_palette_colors_uv — the V colours delta-coded when that is
+#     strictly fewer bits than raw;
+#   - av1_epal_screen: av1/encoder/encoder.c's estimate_screen_content — allow_screen_content_tools when more than a
+#     tenth of the picture is 16x16 luma blocks of two to four colours (8-bit bins above 8 bits).
+# A block's samples are read from the source with the position clamped to the picture (av1_epal_gather): past its right
+# or bottom edge, where a block's onscreen area (counted in 4x4 units) can reach, libaom's source buffer repeats the
+# edge sample, and so does this.
+#
+# FLAT module — wiring in src/main.cyr after av1_rc.cyr, before av1_enc.cyr. Family av1_ (av1_epal_*). Depends on
+# frame (dr_frame_get and the plane geometry) and av1_palette (AV1_PAL_MAP_STRIDE).
+
+enum Av1EpalConst {
+    AV1EPAL_MAX_PTS = 4096;   # samples in a palette block's plane: at most 64 x 64
+    AV1EPAL_MAX_ITR = 50;     # k-means rounds (palette.c's max_itr)
+    AV1EPAL_THRESH  = 64;     # x->color_palette_thresh: a block of more 8-bit colours is not tried
+}
+
+# The k-means scratch (av1_epal_kmeans_scr): the second centroid buffer, the two index buffers, the centroid sums.
+enum Av1EpalKm {
+    AV1EPK_C1   = 0;                          # 16 i64: the second centroid buffer
+    AV1EPK_SUMS = 128;                        # 16 i64: each centroid's sums
+    AV1EPK_CNT  = 256;                        # 8 i64: each centroid's samples
+    AV1EPK_RAND = 320;                        # 1 i64: lcg_rand16's state
+    AV1EPK_I0   = 328;                        # AV1EPAL_MAX_PTS i64: the first index buffer
+    AV1EPK_I1   = 33096;                      # AV1EPAL_MAX_PTS i64: the second
+    AV1EPK_SIZE = 65864;                      # bytes
+}
+fn av1_epal_kmeans_scr(): i64 { return dr_alloc(AV1EPK_SIZE); }   # AV1EPK_SIZE bytes; 0 on OOM
+
+# libaom's lcg_rand16 on the 32-bit state at sp: state' = state * 1103515245 + 12345 (mod 2^32), then
+# ( state' / 65536 ) % 32768. The product stays below 2^63.
+fn av1_epal_rand16(sp): i64 {
+    var s = ((load64(sp) * 1103515245) + 12345) & 4294967295;
+    store64(sp, s);
+    return (s >> 16) & 32767;
+}
+
+# calc_dist: sample i of data against centroid j of cent (dim 1: the absolute difference; dim 2: the squared
+# distance of the pair)
+fn av1_epal_dist(data, i, cent, j, dim): i64 {
+    if (dim == 1) {
+        var d = load64(data + (i * 8)) - load64(cent + (j * 8));
+        if (d < 0) { d = 0 - d; }
+        return d;
+    }
+    var a = load64(data + (i * 16)) - load64(cent + (j * 16));
+    var b = load64(data + ((i * 16) + 8)) - load64(cent + ((j * 16) + 8));
+    return (a * a) + (b * b);
+}
+
+# av1_calc_indices: each of the n samples' nearest of the k centroids (the first on a tie) into idx (i64 each; 0 for
+# none wanted); returns the total distance (dim 1: the sum of the squared absolute differences; dim 2: of the squared
+# distances).
+fn av1_epal_calc_indices(data, cent, n, k, dim, idx): i64 {
+    var dist = 0;
+    var i = 0;
+    while (i < n) {
+        var m = av1_epal_dist(data, i, cent, 0, dim);
+        var best = 0;
+        var j = 1;
+        while (j < k) {
+            var t = av1_epal_dist(data, i, cent, j, dim);
+            if (t < m) { m = t; best = j; }
+            j = j + 1;
+        }
+        if (idx != 0) { store64(idx + (i * 8), best); }
+        if (dim == 1) { dist = dist + (m * m); } else { dist = dist + m; }
+        i = i + 1;
+    }
+    return dist;
+}
+
+# calc_centroids: each centroid the rounded mean of the samples idx gives it, an empty one a sample lcg_rand16 draws
+# (its state seeded with the first sample, once per call), into out (k * dim i64).
+fn av1_epal_calc_centroids(data, idx, n, k, dim, out, scr): i64 {
+    var sums = scr + AV1EPK_SUMS;
+    var cnt = scr + AV1EPK_CNT;
+    dr_fill(sums, 0, 16 * 8);
+    dr_fill(cnt, 0, 8 * 8);
+    store64(scr + AV1EPK_RAND, load64(data) & 4294967295);
+    var i = 0;
+    while (i < n) {
+        var j = load64(idx + (i * 8));
+        store64(cnt + (j * 8), load64(cnt + (j * 8)) + 1);
+        var t = 0;
+        while (t < dim) {
+            var o = ((j * dim) + t) * 8;
+            store64(sums + o, load64(sums + o) + load64(data + (((i * dim) + t) * 8)));
+            t = t + 1;
+        }
+        i = i + 1;
+    }
+    var c = 0;
+    while (c < k) {
+        var nc = load64(cnt + (c * 8));
+        var t2 = 0;
+        if (nc == 0) {
+            var s = av1_epal_rand16(scr + AV1EPK_RAND) % n;
+            while (t2 < dim) {
+                store64(out + (((c * dim) + t2) * 8), load64(data + (((s * dim) + t2) * 8)));
+                t2 = t2 + 1;
+            }
+        } else {
+            while (t2 < dim) {
+                var o2 = ((c * dim) + t2) * 8;
+                store64(out + o2, (load64(sums + o2) + (nc >> 1)) / nc);   # DIVIDE_AND_ROUND of a sum >= 0
+                t2 = t2 + 1;
+            }
+        }
+        c = c + 1;
+    }
+    return 0;
+}
+
+# av1_k_means over n samples of dim values (data, i64 each) from the k centroids in cent, which it leaves the result
+# in. scr from av1_epal_kmeans_scr; n at most AV1EPAL_MAX_PTS.
+fn av1_epal_kmeans(data, cent, n, k, dim, max_itr, scr): i64 {
+    var c1 = scr + AV1EPK_C1;
+    var i0 = scr + AV1EPK_I0;
+    var i1 = scr + AV1EPK_I1;
+    var kd = k * dim;
+    var this_dist = av1_epal_calc_indices(data, cent, n, k, dim, i0);
+    var l = 0;
+    var best_l = 0;
+    var it = 0;
+    while (it < max_itr) {
+        var prev_dist = this_dist;
+        var prev_l = l;
+        l = 1 - l;
+        var mcl = cent;
+        var mcp = cent;
+        var mil = i0;
+        var mip = i0;
+        if (l == 1) { mcl = c1; mil = i1; } else { mcp = c1; mip = i1; }
+        av1_epal_calc_centroids(data, mip, n, k, dim, mcl, scr);
+        var same = 1;
+        var q = 0;
+        while (q < kd) {
+            if (load64(mcl + (q * 8)) != load64(mcp + (q * 8))) { same = 0; }
+            q = q + 1;
+        }
+        if (same) { break; }
+        this_dist = av1_epal_calc_indices(data, mcl, n, k, dim, mil);
+        if (this_dist > prev_dist) {
+            best_l = prev_l;
+            break;
+        }
+        it = it + 1;
+    }
+    if (it == max_itr) { best_l = l; }
+    if (best_l != 0) {
+        var w = 0;
+        while (w < kd) { store64(cent + (w * 8), load64(c1 + (w * 8))); w = w + 1; }
+    }
+    return 0;
+}
+
+# The colours among n values (vals, every stride-th i64) at bit depth bd — hist (1 << bd i64) and bins (256 i64) are
+# zeroed and filled here — and their 8-bit bins at *out_bins (the colours again at 8 bits): av1_count_colors / _highbd.
+fn av1_epal_count(vals, n, stride, bd, hist, bins, out_bins): i64 {
+    dr_fill(hist, 0, (1 << bd) * 8);
+    dr_fill(bins, 0, 256 * 8);
+    var sh = bd - 8;
+    var colors = 0;
+    var nb = 0;
+    var i = 0;
+    while (i < n) {
+        var v = load64(vals + ((i * stride) * 8));
+        if (load64(hist + (v * 8)) == 0) { colors = colors + 1; }
+        store64(hist + (v * 8), load64(hist + (v * 8)) + 1);
+        var b = v >> sh;
+        if (load64(bins + (b * 8)) == 0) { nb = nb + 1; }
+        store64(bins + (b * 8), load64(bins + (b * 8)) + 1);
+        i = i + 1;
+    }
+    store64(out_bins, nb);
+    return colors;
+}
+
+# find_top_colors: the n_colors (at most 8; at most the colours hist holds) most frequent values of hist (1 << bd
+# i64), by count and then by value, into out. tc: 16 i64 of scratch (value, count pairs).
+fn av1_epal_top(hist, bd, n_colors, tc, out): i64 {
+    var nt = 0;
+    var v = 0;
+    var lim = 1 << bd;
+    while (v < lim) {
+        var cv = load64(hist + (v * 8));
+        if (cv > 0) {
+            if (nt < n_colors) {
+                store64(tc + (nt * 16), v);
+                store64(tc + ((nt * 16) + 8), cv);
+                nt = nt + 1;
+                if (nt == n_colors) {
+                    # sorted by count, larger first, then by value (color_count_comp; the values are distinct)
+                    var a = 1;
+                    while (a < nt) {
+                        var av = load64(tc + (a * 16));
+                        var ac = load64(tc + ((a * 16) + 8));
+                        var b = a - 1;
+                        while ((b >= 0) && ((load64(tc + ((b * 16) + 8)) < ac)
+                            || ((load64(tc + ((b * 16) + 8)) == ac) && (load64(tc + (b * 16)) > av)))) {
+                            store64(tc + ((b + 1) * 16), load64(tc + (b * 16)));
+                            store64(tc + (((b + 1) * 16) + 8), load64(tc + ((b * 16) + 8)));
+                            b = b - 1;
+                        }
+                        store64(tc + ((b + 1) * 16), av);
+                        store64(tc + (((b + 1) * 16) + 8), ac);
+                        a = a + 1;
+                    }
+                }
+            } else {
+                if (cv > load64(tc + (((n_colors - 1) * 16) + 8))) {
+                    var j = n_colors - 1;
+                    while ((j >= 1) && (cv > load64(tc + (((j - 1) * 16) + 8)))) { j = j - 1; }
+                    var m = n_colors - 1;
+                    while (m > j) {
+                        store64(tc + (m * 16), load64(tc + ((m - 1) * 16)));
+                        store64(tc + ((m * 16) + 8), load64(tc + (((m - 1) * 16) + 8)));
+                        m = m - 1;
+                    }
+                    store64(tc + (j * 16), v);
+                    store64(tc + ((j * 16) + 8), cv);
+                }
+            }
+        }
+        v = v + 1;
+    }
+    var i = 0;
+    while (i < nt) { store64(out + (i * 8), load64(tc + (i * 16))); i = i + 1; }
+    return nt;
+}
+
+# optimize_palette_colors: each of the n centroids at stride (in i64) within 4 << ( bd - 8 ) of the nearest of the
+# ncache cached colours (the first on a tie) takes that colour.
+fn av1_epal_optimize(cache, ncache, cent, n, stride, bd): i64 {
+    if (ncache <= 0) { return 0; }
+    var thr = 4 << (bd - 8);
+    var i = 0;
+    while (i < (n * stride)) {
+        var cv = load64(cent + (i * 8));
+        var md = cv - load64(cache);
+        if (md < 0) { md = 0 - md; }
+        var bi = 0;
+        var j = 1;
+        while (j < ncache) {
+            var d = cv - load64(cache + (j * 8));
+            if (d < 0) { d = 0 - d; }
+            if (d < md) { md = d; bi = j; }
+            j = j + 1;
+        }
+        if (md <= thr) { store64(cent + (i * 8), load64(cache + (bi * 8))); }
+        i = i + stride;
+    }
+    return 0;
+}
+
+# remove_duplicates: the n centroids sorted ascending, distinct, at the front of cent; returns how many.
+fn av1_epal_dedupe(cent, n): i64 {
+    av1_pal_sort(cent, n);
+    var u = 1;
+    var i = 1;
+    while (i < n) {
+        if (load64(cent + (i * 8)) != load64(cent + ((u - 1) * 8))) {
+            store64(cent + (u * 8), load64(cent + (i * 8)));
+            u = u + 1;
+        }
+        i = i + 1;
+    }
+    return u;
+}
+
+# the n starting centroids of a plane spanning lb..ub, at stride (in i64): lb + ( 2i + 1 )( ub - lb ) / n / 2
+fn av1_epal_kstart(lb, ub, n, out, stride): i64 {
+    var i = 0;
+    while (i < n) {
+        store64(out + ((i * stride) * 8), lb + (((((2 * i) + 1) * (ub - lb)) / n) / 2));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# the n chroma centroids (U, V pairs) sorted by U, as av1_rd_pick_palette_intra_sbuv sorts them: a selection sort
+# taking the first smallest U.
+fn av1_epal_sort_uv(cent, n): i64 {
+    var i = 0;
+    while (i < (n - 1)) {
+        var mi = i;
+        var mv = load64(cent + ((i * 2) * 8));
+        var j = i + 1;
+        while (j < n) {
+            if (load64(cent + ((j * 2) * 8)) < mv) { mv = load64(cent + ((j * 2) * 8)); mi = j; }
+            j = j + 1;
+        }
+        if (mi != i) {
+            var tu = load64(cent + ((i * 2) * 8));
+            var tv = load64(cent + (((i * 2) + 1) * 8));
+            store64(cent + ((i * 2) * 8), load64(cent + ((mi * 2) * 8)));
+            store64(cent + (((i * 2) + 1) * 8), load64(cent + (((mi * 2) + 1) * 8)));
+            store64(cent + ((mi * 2) * 8), tu);
+            store64(cent + (((mi * 2) + 1) * 8), tv);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# write_palette_colors_uv's choice: 1 when the n V colours (v, i64 each) cost strictly fewer bits delta-coded —
+# 2 + bd + ( bits + 1 )( n - 1 ) less a bit for each zero step, the steps the shorter way round 2^bd, bits at least
+# bd - 4 — than raw, bd * n.
+fn av1_epal_vdelta(v, n, bd): i64 {
+    var max_val = 1 << bd;
+    var max_d = 0;
+    var zero = 0;
+    var i = 1;
+    while (i < n) {
+        var a = load64(v + (i * 8)) - load64(v + ((i - 1) * 8));
+        if (a < 0) { a = 0 - a; }
+        var d = a;
+        if ((max_val - a) < d) { d = max_val - a; }
+        if (d > max_d) { max_d = d; }
+        if (d == 0) { zero = zero + 1; }
+        i = i + 1;
+    }
+    var bits = av1_pal_ceil_log2(max_d + 1);
+    if (bits < (bd - 4)) { bits = bd - 4; }
+    return ((((2 + bd) + ((bits + 1) * (n - 1))) - zero) < (bd * n));
+}
+
+# The cols x rows samples of plane p of frame f from (x0, y0), each position clamped to the plane, into out at stride
+# dim (i64), starting at its comp-th value; returns the smallest of them, the largest at *out_ub.
+fn av1_epal_gather(f, p, x0, y0, cols, rows, out, dim, comp, out_ub): i64 {
+    var pw = dr_frame_plane_width(f, p);
+    var ph = dr_frame_plane_height(f, p);
+    var lb = 0;
+    var ub = 0;
+    var r = 0;
+    while (r < rows) {
+        var y = av1_min(y0 + r, ph - 1);
+        var c = 0;
+        while (c < cols) {
+            var v = dr_frame_get(f, p, av1_min(x0 + c, pw - 1), y);
+            store64(out + (((((r * cols) + c) * dim) + comp) * 8), v);
+            if (((r == 0) && (c == 0)) || (v < lb)) { lb = v; }
+            if (((r == 0) && (c == 0)) || (v > ub)) { ub = v; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    store64(out_ub, ub);
+    return lb;
+}
+
+# A plane's colour index map: each of the cols x rows samples of data (dim values each, row-major) its nearest of the
+# k centroids (av1_calc_indices), into map at stride AV1_PAL_MAP_STRIDE.
+fn av1_epal_map(data, cent, cols, rows, k, dim, map): i64 {
+    var r = 0;
+    while (r < rows) {
+        av1_epal_calc_indices(data + (((r * cols) * dim) * 8), cent, cols, k, dim,
+          map + ((r * AV1_PAL_MAP_STRIDE) * 8));
+        r = r + 1;
+    }
+    return 0;
+}
+
+# estimate_screen_content's allow_screen_content_tools for the luma plane of f: 1 when the 16x16 blocks wholly inside
+# it of two to four colours (8-bit bins above 8 bits), each 256 samples, are more than a tenth of its area.
+fn av1_epal_screen(f): i64 {
+    var w = dr_frame_plane_width(f, 0);
+    var h = dr_frame_plane_height(f, 0);
+    var sh = dr_frame_bit_depth(f) - 8;
+    var counts = 0;
+    var seen0 = 0;
+    var seen1 = 0;
+    var seen2 = 0;
+    var seen3 = 0;
+    var r = 0;
+    while ((r + 16) <= h) {
+        var c = 0;
+        while ((c + 16) <= w) {
+            var n = 0;
+            var y = 0;
+            while ((y < 16) && (n <= 4)) {
+                var x = 0;
+                while ((x < 16) && (n <= 4)) {
+                    var v = dr_frame_get(f, 0, c + x, r + y) >> sh;
+                    var hit = 0;
+                    if ((n > 0) && (v == seen0)) { hit = 1; }
+                    if ((n > 1) && (v == seen1)) { hit = 1; }
+                    if ((n > 2) && (v == seen2)) { hit = 1; }
+                    if ((n > 3) && (v == seen3)) { hit = 1; }
+                    if (hit == 0) {
+                        if (n == 0) { seen0 = v; }
+                        if (n == 1) { seen1 = v; }
+                        if (n == 2) { seen2 = v; }
+                        if (n == 3) { seen3 = v; }
+                        n = n + 1;
+                    }
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            if ((n > 1) && (n <= 4)) { counts = counts + 1; }
+            c = c + 16;
+        }
+        r = r + 16;
+    }
+    return ((counts * 256) * 10) > (w * h);
+}
+
 # --- av1_enc.cyr ---
 
 # @public — drishti AV1: the KEYFRAME ENCODER (0.8.6; intra mode decision 0.8.7) — a picture in, a temporal unit out.
@@ -34127,6 +34624,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_INTERINTRA = 65536; # with 32, 64 or 128: inter-intra, a single-reference block blended (0.8.9)
     AV1ENC_DECIDE_MOTION_MODE = 131072; # with 32, 64 or 128: the motion modes, OBMC and local warp (0.8.9)
     AV1ENC_DECIDE_KEYFRAME = 262144; # with 128: a scene cut coded as a key frame, by RD (0.8.10 bite 6; KEY FRAMES)
+    AV1ENC_DECIDE_PALETTE = 524288; # with 1, 2 or 128: screen content tools, each block's palette by RD (bite 7)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_RC_FIXED      = 0;    # av1_encoder_set_rc: every picture at the encoder's qindex (the default)
     AV1ENC_RC_Q          = 1;    # ...each at libaom's AOM_Q ladder around it (av1_rc_ladder_qindex; 0.8.10)
@@ -34192,7 +34690,7 @@ enum Av1EncCtx {
     AV1EC_BESTLV  = 192;  # 256 i64: the cheapest candidate's levels
     AV1EC_TXCTX   = 200;  # 64 i64: the transform block's coefficient contexts as it found them
     AV1EC_DQ      = 208;  # 3 i64: a candidate's dequantization (av1_tx_dequant)
-    AV1EC_TOPY    = 216;  # AV1ENC_TOPY x 5 i64: the cheapest luma candidates (cost, mode, delta, fi, fi mode)
+    AV1EC_TOPY    = 216;  # AV1ENC_TOPY x 6 i64: the cheapest luma candidates (cost, mode, delta, fi, fi mode, palette)
     AV1EC_CARENA  = 224;  # the candidate arena: one transform type candidate's reconstruction scratch
     AV1EC_NODES   = 232;  # AV1ENC_NODE_CAP plan nodes (Av1EncNode) for the superblock being searched
     AV1EC_NNODES  = 240;  # nodes in use
@@ -34205,7 +34703,8 @@ enum Av1EncCtx {
     AV1EC_DEC     = 296;  # its decision, a candidate in the same form
     AV1EC_FMV     = 304;  # an Av1Mv (16 bytes): the motion search's whole-sample best
     AV1EC_SMV     = 312;  # 13 i64: how many references were searched, then each one's frame and searched vector
-    AV1EC_SIZE    = 320;
+    AV1EC_PAL     = 320;  # the palette search's scratch (Av1EncPal; 0.8.10 bite 7), 0 when the encoder decides none
+    AV1EC_SIZE    = 328;
 }
 # A node of a superblock's partition plan: one square region the search decided (av1_enc_search), the plan the final
 # pass codes (av1_enc_partition).
@@ -34213,10 +34712,10 @@ enum Av1EncNode {
     AV1EN_PART  = 0;      # the partition chosen; -1 for a region outside the frame (nothing is coded there)
     AV1EN_J     = 8;      # its RD cost
     AV1EN_LEAF  = 16;     # 4 x AV1ENL_SIZE: the decisions of the chosen partition's blocks, in decode order
-    AV1EN_TMP   = 944;    # 4 x AV1ENL_SIZE: those of the candidate being tried
-    AV1EN_CHILD = 1872;   # 4 i64: SPLIT's four children (node pointers)
-    AV1EN_CANDS = 1904;   # 4 i64: the partitions tried (av1_enc_part_candidates)
-    AV1EN_SIZE  = 1936;
+    AV1EN_TMP   = 1808;   # 4 x AV1ENL_SIZE: those of the candidate being tried
+    AV1EN_CHILD = 3600;   # 4 i64: SPLIT's four children (node pointers)
+    AV1EN_CANDS = 3632;   # 4 i64: the partitions tried (av1_enc_part_candidates)
+    AV1EN_SIZE  = 3664;
 }
 # one block's decisions, what av1_enc_block codes it with when given them as a plan
 enum Av1EncLeaf {
@@ -34249,7 +34748,13 @@ enum Av1EncLeaf {
     AV1ENL_IIWEDGE  = 208;
     AV1ENL_IIWIDX   = 216;
     AV1ENL_MM       = 224;    # a single-reference block's motion mode (0.8.9)
-    AV1ENL_SIZE     = 232;
+    AV1ENL_PAL_NY   = 232;    # an intra block's palettes (0.8.10 bite 7): the luma size, 0 for none
+    AV1ENL_PAL_NUV  = 240;    # the chroma size
+    AV1ENL_PAL_Y    = 248;    # 8 i64: the luma colours
+    AV1ENL_PAL_U    = 312;    # 8 i64: the U colours
+    AV1ENL_PAL_V    = 376;    # 8 i64: the V colours
+    AV1ENL_PAL_VD   = 440;    # 1: the V colours delta-coded
+    AV1ENL_SIZE     = 448;
 }
 # one recorded transform block: everything coeffs( ) needs, in the decoder's terms
 enum Av1EncRec {
@@ -34312,13 +34817,19 @@ fn av1_enc_new(src, s, fh, decide, barena, carena): i64 {
     var blv = dr_alloc(256 * 8);
     var txc = dr_alloc(64 * 8);
     var dq = dr_alloc(3 * 8);
-    var top = dr_alloc(AV1ENC_TOPY * 5 * 8);
+    var top = dr_alloc(AV1ENC_TOPY * 6 * 8);
     if ((pred == 0) || (blv == 0) || (txc == 0) || (dq == 0) || (top == 0) || (carena == 0)) { return 0; }
     store64(ec + AV1EC_CARENA, carena);
     store64(ec + AV1EC_NODES, 0);
     store64(ec + AV1EC_NNODES, 0);
     store64(ec + AV1EC_LVCTX, 0);
     store64(ec + AV1EC_FAST, 0);
+    store64(ec + AV1EC_PAL, 0);
+    if (decide & AV1ENC_DECIDE_PALETTE) {
+        var pal = av1_enc_pal_new();
+        if (pal == 0) { return 0; }
+        store64(ec + AV1EC_PAL, pal);
+    }
     if (decide & (AV1ENC_DECIDE_PARTITION | AV1ENC_DECIDE_INTER_PARTITION)) {
         var nodes = dr_alloc(AV1ENC_NODE_CAP * AV1EN_SIZE);
         var lvc = dr_alloc(AV1ENC_LEVELS * 384 * 8);
@@ -34615,11 +35126,11 @@ fn av1_enc_tx_levels(tile, ec, plane, tx_sz, start_x, start_y, x4, y4, max_x4, m
 
 # The decisions, as a test sees them (0.8.7): while Av1_Enc_Log is set (av1_enc_set_log), each block appends its mode
 # info as decided — AV1ENC_LOG_W i64: MiRow, MiCol, YMode, AngleDeltaY, use_filter_intra, filter_intra_mode, UVMode,
-# AngleDeltaUV, CflAlphaU, CflAlphaV, the luma TxSize, and the luma transform blocks not DCT_DCT (counted by the hook
-# over the final residual pass) — until cap entries are held. What the stream codes is the decoder's to say
-# (decode == reconstruction, and aomdec); this says what the search chose, for tests that know the answer by
-# construction.
-enum Av1EncLogConst { AV1ENC_LOG_W = 12; }
+# AngleDeltaUV, CflAlphaU, CflAlphaV, the luma TxSize, the luma transform blocks not DCT_DCT (counted by the hook over
+# the final residual pass), then PaletteSizeY, PaletteSizeUV and 1 when its V colours are delta-coded (0.8.10 bite 7)
+# — until cap entries are held. What the stream codes is the decoder's to say (decode == reconstruction, and aomdec);
+# this says what the search chose, for tests that know the answer by construction.
+enum Av1EncLogConst { AV1ENC_LOG_W = 15; }
 var Av1_Enc_Log = 0;
 var Av1_Enc_Log_Cap = 0;
 var Av1_Enc_Log_N = 0;
@@ -34647,6 +35158,9 @@ fn av1_enc_log_block(r, c, mi, tx_size): i64 {
     store64(e + 72, load64(mi + AV1MI_CFL_V));
     store64(e + 80, tx_size);
     store64(e + 88, Av1_Enc_Log_Types);
+    store64(e + 96, load64(mi + AV1MI_PAL_NY));
+    store64(e + 104, load64(mi + AV1MI_PAL_NUV));
+    store64(e + 112, load64(mi + AV1MI_PAL_VDELTA));
     Av1_Enc_Log_N = Av1_Enc_Log_N + 1;
     return 0;
 }
@@ -34738,8 +35252,7 @@ fn av1_enc_ctx_copy_buf(tile, buf, r, c, bw4, bh4, num_planes, save): i64 {
 }
 
 # The block's mode info (5.11.7 intra_frame_mode_info) against enc — the coder in the symbol pass, the estimator in a
-# trial — from the block record and its neighbours. Palette is never used, so palette_tokens( ) between this and the tx
-# size codes nothing.
+# trial — from the block record and its neighbours; palette_tokens( ) follows it (av1_enc_write_pal_tokens).
 fn av1_enc_write_mode_info(tile, enc, blk, nb): i64 {
     if (load64(tile + AV1TILE_FH) != 0) { return av1_enc_write_intra_in_inter_mi(tile, enc, blk); }
     return av1_intra_frame_mode_info_encode(enc, load64(tile + AV1TILE_NCC), load64(blk + AV1BLK_MI),
@@ -34749,6 +35262,12 @@ fn av1_enc_write_mode_info(tile, enc, blk, nb): i64 {
       load64(tile + AV1TILE_LOSSLESS_MASK), load64(tile + AV1TILE_SUBX), load64(tile + AV1TILE_SUBY),
       load64(tile + AV1TILE_ENABLE_FI), av1_enc_cdef_ctx(enc, load64(tile + AV1TILE_CDEF_CTX)),
       load64(blk + AV1BLK_MI_ROW), load64(blk + AV1BLK_MI_COL), tile);
+}
+# palette_tokens( ) (5.11.49) of the block against enc: its colour maps (nothing without a palette). 0.8.10 bite 7.
+fn av1_enc_write_pal_tokens(tile, enc, blk): i64 {
+    return av1_write_palette_tokens(enc, load64(tile + AV1TILE_NCC), av1_tile_palctx(tile), load64(blk + AV1BLK_MI),
+      load64(blk + AV1BLK_MI_SIZE), load64(blk + AV1BLK_MI_ROW), load64(blk + AV1BLK_MI_COL),
+      load64(tile + AV1TILE_SUBX), load64(tile + AV1TILE_SUBY));
 }
 # read_block_tx_size's mirror for the block (tx depth from AV1BLK_TX_SIZE); on an inter frame's tile (0.8.9) its tx
 # depth context is the inter-aware one the decoder's intra fork reads it with (av1_tx_depth_ctx_inter)
@@ -34792,7 +35311,8 @@ fn av1_enc_write_coeffs(tile, ec, enc): i64 {
 }
 
 # The residual pass over the planes of mask: the block's BlockDecoded cells in them cleared, then the decoder's
-# residual( ) over those planes alone, recording each transform block (av1_enc_tx_levels). The decoder's per-transform
+# residual( ) over those planes alone, recording each transform block (av1_enc_tx_levels) — a palette's maps put first
+# where its prediction reads them (av1_pal_install; 0.8.10 bite 7). The decoder's per-transform
 # block scratch (prediction edges, the inverse transform, the reconstruction's dequantized block) is what a decoder
 # takes from its frame arena (ADR 0002); here it comes from the block arena, in scope for the block's decisions and
 # residual pass (av1_enc_block), and is dead at the next pass — so a block's seventy-odd trials take one trial's
@@ -34801,6 +35321,13 @@ fn av1_enc_residual(tile, ec, blk, mask): i64 {
     dr_arena_reset(load64(ec + AV1EC_ARENA));
     av1_enc_bd_reset(tile, load64(blk + AV1BLK_MI_ROW), load64(blk + AV1BLK_MI_COL),
       av1_num_4x4_w(load64(blk + AV1BLK_MI_SIZE)), av1_num_4x4_h(load64(blk + AV1BLK_MI_SIZE)), mask);
+    var bmi = load64(blk + AV1BLK_MI);
+    if ((load64(bmi + AV1MI_PAL_NY) != 0) || (load64(bmi + AV1MI_PAL_NUV) != 0)) {
+        # a palette's maps where the decoder's prediction reads them (palette_tokens( ) is coded after this pass)
+        var ei = av1_pal_install(av1_tile_palctx(tile), bmi, load64(blk + AV1BLK_MI_SIZE), load64(blk + AV1BLK_MI_ROW),
+          load64(blk + AV1BLK_MI_COL), load64(tile + AV1TILE_SUBX), load64(tile + AV1TILE_SUBY));
+        if (ei != DR_OK) { return ei; }
+    }
     store64(blk + AV1BLK_PLANE_SKIP, 7 ^ mask);
     store64(ec + AV1EC_N, 0);
     store64(ec + AV1EC_LV_USED, 0);
@@ -34819,7 +35346,8 @@ fn av1_enc_residual(tile, ec, blk, mask): i64 {
 }
 
 # One TRIAL of the block's mode info as it stands, over the planes of mask: the residual pass over them, the rate of
-# the mode info, tx size and their coeffs( ) against the estimator (the coefficient contexts put back after), and the
+# the mode info, palette_tokens( ), tx size and their coeffs( ) against the estimator (the coefficient contexts put
+# back after), and the
 # SSE of their reconstruction against the source. Returns the RD cost, or 0 - DR_ERR_* on an error. The planes' new
 # reconstruction stays in the frame (a chroma trial's CfL reads the luma one).
 fn av1_enc_trial(tile, ec, blk, nb, mask): i64 {
@@ -34828,6 +35356,7 @@ fn av1_enc_trial(tile, ec, blk, nb, mask): i64 {
     var est = load64(ec + AV1EC_EST);
     av1_sym_enc_set_cost(est, 0);
     e = av1_enc_write_mode_info(tile, est, blk, nb);
+    if (e == DR_OK) { e = av1_enc_write_pal_tokens(tile, est, blk); }
     if (e == DR_OK) { e = av1_enc_write_tx_size(tile, est, blk, nb); }
     if (e == DR_OK) { e = av1_enc_write_coeffs(tile, ec, est); }
     var r = load64(blk + AV1BLK_MI_ROW);
@@ -34859,30 +35388,48 @@ fn av1_enc_trial(tile, ec, blk, nb, mask): i64 {
       av1_rd_dist(sse, load64(ec + AV1EC_BD)));
 }
 
-# The cheapest AV1ENC_TOPY luma candidates so far, cheapest first (AV1EC_TOPY: cost, mode, delta, fi, fi mode): a
-# candidate goes in ahead of the first it is cheaper than, so a tie keeps the earlier.
-fn av1_enc_top_insert(ec, j, mode, delta, use_fi, fi_mode): i64 {
+# The cheapest AV1ENC_TOPY luma candidates so far, cheapest first (AV1EC_TOPY: cost, mode, delta, fi, fi mode, and
+# palette, 1 for the block's best luma palette, AV1EP_BESTY): a candidate goes in ahead of the first it is cheaper than,
+# so a tie keeps the earlier.
+fn av1_enc_top_insert(ec, j, mode, delta, use_fi, fi_mode, pal): i64 {
     var top = load64(ec + AV1EC_TOPY);
     var at = 0;
-    while ((at < AV1ENC_TOPY) && (load64(top + (at * 40)) <= j)) { at = at + 1; }
+    while ((at < AV1ENC_TOPY) && (load64(top + (at * 48)) <= j)) { at = at + 1; }
     if (at >= AV1ENC_TOPY) { return 0; }
     var k = AV1ENC_TOPY - 1;
     while (k > at) {
         var f = 0;
-        while (f < 5) { store64(top + (k * 40) + (f * 8), load64(top + ((k - 1) * 40) + (f * 8))); f = f + 1; }
+        while (f < 6) { store64(top + (k * 48) + (f * 8), load64(top + ((k - 1) * 48) + (f * 8))); f = f + 1; }
         k = k - 1;
     }
-    store64(top + (at * 40), j);
-    store64(top + (at * 40) + 8, mode);
-    store64(top + (at * 40) + 16, delta);
-    store64(top + (at * 40) + 24, use_fi);
-    store64(top + (at * 40) + 32, fi_mode);
+    store64(top + (at * 48), j);
+    store64(top + (at * 48) + 8, mode);
+    store64(top + (at * 48) + 16, delta);
+    store64(top + (at * 48) + 24, use_fi);
+    store64(top + (at * 48) + 32, fi_mode);
+    store64(top + (at * 48) + 40, pal);
     return 0;
 }
 fn av1_enc_top_reset(ec): i64 {
     var top = load64(ec + AV1EC_TOPY);
     var k = 0;
-    while (k < AV1ENC_TOPY) { dr_fill(top + (k * 40), 0, 40); store64(top + (k * 40), AV1ENC_J_MAX); k = k + 1; }
+    while (k < AV1ENC_TOPY) { dr_fill(top + (k * 48), 0, 48); store64(top + (k * 48), AV1ENC_J_MAX); k = k + 1; }
+    return 0;
+}
+# the luma candidate at TOPY entry ci into the block's mode info, its palette (the best one) or none
+fn av1_enc_top_set(tile, ec, blk, ci): i64 {
+    var mi = load64(blk + AV1BLK_MI);
+    var t = load64(ec + AV1EC_TOPY) + (ci * 48);
+    store64(mi + AV1MI_YMODE, load64(t + 8));
+    store64(mi + AV1MI_ANGLE_Y, load64(t + 16));
+    store64(mi + AV1MI_USE_FI, load64(t + 24));
+    store64(mi + AV1MI_FI_MODE, load64(t + 32));
+    store64(mi + AV1MI_PAL_NY, 0);
+    if (load64(t + 40) != 0) {
+        var by = load64(ec + AV1EC_PAL) + AV1EP_BESTY;
+        av1_enc_pal_put_y(mi, by + 8, load64(by));
+        av1_enc_pal_map_y(tile, ec, blk);
+    }
     return 0;
 }
 # a luma candidate: mode, angle delta, filter intra; its trial's cost (and its place among the cheapest)
@@ -34893,7 +35440,7 @@ fn av1_enc_try_y(tile, ec, blk, nb, mode, delta, use_fi, fi_mode): i64 {
     store64(mi + AV1MI_USE_FI, use_fi);
     store64(mi + AV1MI_FI_MODE, fi_mode);
     var j = av1_enc_trial(tile, ec, blk, nb, 1);
-    if (j >= 0) { av1_enc_top_insert(ec, j, mode, delta, use_fi, fi_mode); }
+    if (j >= 0) { av1_enc_top_insert(ec, j, mode, delta, use_fi, fi_mode, 0); }
     return j;
 }
 # the two directional modes (V_PRED .. D67_PRED) of lowest cost in AV1EC_MODEJ, into *out_a / *out_b
@@ -34921,12 +35468,404 @@ fn av1_enc_best_directional(ec, out_a, out_b): i64 {
     return 0;
 }
 
+# ================================================================
+# PALETTE (0.8.10 bite 7, AV1ENC_DECIDE_PALETTE, with the luma or chroma mode decision, or intra blocks in inter
+# frames). The sequence lets each frame choose its screen content tools (seq_choose_screen_content_tools); a key frame
+# allows them by libaom's rule over its picture (av1_epal_screen: estimate_screen_content), an inter frame as the last
+# key frame chose (libaom decides them on intra frames alone); and where a frame allows them, an intra block of 8x8 to
+# 64x64 may code a palette (5.11.46). Which colours, and which index each sample takes, is the search's: libaom's
+# av1_rd_pick_palette_intra_sby / _sbuv (av1/encoder/palette.c) at its good-quality speed 6 — what the acceptance
+# section compares drishti against — where prune_palette_search_level is 2, the luma size search is not gated by its
+# header (prune_luma_palette_size_search_level 0), and the chroma one ends where the header alone costs the best
+# (early_term_chroma_palette_size_search). Its arithmetic is src/av1_enc_pal.cyr's.
+#   - LUMA, after the luma modes (av1_enc_pal_luma): a block of more than one and at most AV1EPAL_THRESH 8-bit colours
+#     (x->color_palette_thresh) tries its most frequent colours, 2, 3, ... of them while each size beats the best so
+#     far, then from the most, min( colours, 8 ), down while each beats it; then k-means palettes from the search's
+#     starting centroids (the two colours themselves when there are two) the same way. A candidate's centroids take a
+#     cached colour within 4 << ( BitDepth - 8 ) and lose their duplicates; fewer than two left is no candidate, and
+#     does not beat the best. It is DC_PRED with its palette and no filter intra, a trial as any luma mode's.
+#   - CHROMA, after the chroma modes (av1_enc_pal_chroma): a block whose U or V has more than one and at most
+#     AV1EPAL_THRESH 8-bit colours tries k-means over its (U, V) pairs at each size from 2 to min( colours, 8 ), U
+#     biased to the U cache, the pairs sorted by U, the V colours delta-coded where that takes fewer bits; a size whose
+#     mode info and palette tokens alone cost the best so far ends it.
+# Every candidate is an exact trial — its residual pass, mode info, palette_tokens( ), tx size and coeffs( ) against
+# the estimator, its reconstruction's SSE — where libaom costs the palette syntax from tables. The best luma palette
+# joins the luma candidates the transform search re-tries (AV1EC_TOPY). A block's colour map is a function of the
+# source and its colours (av1_epal_map), so a plan's leaf keeps the colours alone (av1_enc_leaf_pal_put) and the map is
+# made again wherever a palette is set (av1_enc_pal_map_y / _uv); av1_enc_residual puts the maps where the decoder's
+# palette prediction reads them (av1_pal_install) before every residual pass. libaom tries palettes in an inter frame
+# only when its best mode so far is intra; drishti decides an inter frame's intra candidate whole, palettes included,
+# before weighing it against the inter one (av1_enc_intra_decide).
+# ================================================================
+
+# The palette searches, as a test sees them: while Av1_Enc_Pal_Log is set (av1_enc_set_pal_log), a palette search
+# outside the partition search's own passes appends entries of 4 i64 — kind, size, result, cost — until cap are held:
+# a luma search that tries anything starts with (9, min( colours, 8 ), colours, 0) and a chroma one with (8, its most
+# sizes, 0, the best chroma mode's cost it starts from); each candidate is (0 the top colours, 1 k-means, 2 chroma;
+# the size asked for; 1 when it beat the best so far, 0 when not, 2 when it was no candidate — fewer than two colours —
+# 3 when its header alone cost the best; its cost), each chroma one after its header's (3, size, 0, the RD cost of its
+# mode info and palette tokens alone). Enough to replay the search's order and its chroma ending from its outcomes, and
+# to hold a trial's cost to at least its header's.
+var Av1_Enc_Pal_Log = 0;
+var Av1_Enc_Pal_Log_Cap = 0;
+var Av1_Enc_Pal_Log_N = 0;
+fn av1_enc_set_pal_log(buf, cap): i64 {
+    Av1_Enc_Pal_Log = buf;
+    Av1_Enc_Pal_Log_Cap = cap;
+    Av1_Enc_Pal_Log_N = 0;
+    return 0;
+}
+fn av1_enc_pal_log_count(): i64 { return Av1_Enc_Pal_Log_N; }
+fn av1_enc_pal_log(kind, n, beat, cost): i64 {
+    if ((Av1_Enc_Pal_Log == 0) || (Av1_Enc_Pal_Log_N >= Av1_Enc_Pal_Log_Cap) || (Av1_Enc_Log_Off != 0)) { return 0; }
+    var e = Av1_Enc_Pal_Log + (Av1_Enc_Pal_Log_N * 32);
+    store64(e, kind);
+    store64(e + 8, n);
+    store64(e + 16, beat);
+    store64(e + 24, cost);
+    Av1_Enc_Pal_Log_N = Av1_Enc_Pal_Log_N + 1;
+    return 0;
+}
+
+# the palette search's scratch (AV1EC_PAL)
+enum Av1EncPal {
+    AV1EP_KM     = 0;      # the k-means scratch (av1_epal_kmeans_scr)
+    AV1EP_DATA   = 8;      # -> 2 * AV1EPAL_MAX_PTS i64: a block plane's samples (luma one each; chroma U, V pairs)
+    AV1EP_HIST   = 16;     # -> 4096 i64: a plane's histogram (1 << BitDepth entries)
+    AV1EP_MAPY   = 24;     # -> AV1_PAL_MAP_STRIDE^2 i64: the luma map of the block's palette (its AV1MI_PAL_MAPY)
+    AV1EP_MAPUV  = 32;     # -> the same for chroma (AV1MI_PAL_MAPUV)
+    AV1EP_BINS   = 40;     # 256 i64: the histogram's 8-bit bins
+    AV1EP_TC     = 2088;   # 16 i64: the top colours' (value, count) pairs
+    AV1EP_TOP    = 2216;   # 8 i64: the top colours
+    AV1EP_CENT   = 2280;   # 16 i64: a candidate's centroids
+    AV1EP_CACHE  = 2408;   # 16 i64: the palette cache (get_palette_cache)
+    AV1EP_G      = 2536;   # 4 i64: a plane's palette geometry (av1_pal_geom)
+    AV1EP_BESTY  = 2568;   # 9 i64: the best luma palette found: its size, its colours
+    AV1EP_BESTUV = 2640;   # 18 i64: the best chroma palette: its size, U[ 8 ], V[ 8 ], 1 when V is delta-coded
+    AV1EP_SIZE   = 2784;   # bytes
+}
+fn av1_enc_pal_new(): i64 {
+    var pal = dr_alloc(AV1EP_SIZE);                                        # AV1EP_SIZE bytes
+    var km = av1_epal_kmeans_scr();
+    var data = dr_alloc(2 * AV1EPAL_MAX_PTS * 8);                          # 2 * AV1EPAL_MAX_PTS i64
+    var hist = dr_alloc(4096 * 8);                                         # 4096 i64
+    var my = dr_alloc(AV1_PAL_MAP_STRIDE * AV1_PAL_MAP_STRIDE * 8);        # 64 x 64 i64
+    var muv = dr_alloc(AV1_PAL_MAP_STRIDE * AV1_PAL_MAP_STRIDE * 8);       # 64 x 64 i64
+    if ((pal == 0) || (km == 0) || (data == 0) || (hist == 0) || (my == 0) || (muv == 0)) { return 0; }
+    dr_fill(pal, 0, AV1EP_SIZE);
+    store64(pal + AV1EP_KM, km);
+    store64(pal + AV1EP_DATA, data);
+    store64(pal + AV1EP_HIST, hist);
+    store64(pal + AV1EP_MAPY, my);
+    store64(pal + AV1EP_MAPUV, muv);
+    return pal;
+}
+# a palette search applies: the encoder decides palettes, and the frame lets a block of this size code one
+fn av1_enc_pal_on(tile, ec, bsize): i64 {
+    if (load64(ec + AV1EC_PAL) == 0) { return 0; }
+    return av1_pal_allowed(av1_tile_palctx(tile), bsize);
+}
+# the samples of the block's luma (uv 0) or chroma (uv 1, U and V in pairs) palette area — its onscreen part
+# (av1_pal_geom, into AV1EP_G) — into AV1EP_DATA; returns how many (pairs for chroma), and each plane's smallest and
+# largest at bounds (2 i64 for luma; 4, U then V, for chroma)
+fn av1_enc_pal_gather(tile, ec, blk, uv, bounds): i64 {
+    var pal = load64(ec + AV1EC_PAL);
+    var g = pal + AV1EP_G;
+    var subx = load64(tile + AV1TILE_SUBX);
+    var suby = load64(tile + AV1TILE_SUBY);
+    var r = load64(blk + AV1BLK_MI_ROW);
+    var c = load64(blk + AV1BLK_MI_COL);
+    av1_pal_geom(av1_tile_palctx(tile), load64(blk + AV1BLK_MI_SIZE), r, c, uv, subx, suby, g);
+    var cols = load64(g + 16);
+    var rows = load64(g + 24);
+    var src = load64(ec + AV1EC_SRC);
+    var data = load64(pal + AV1EP_DATA);
+    if (uv == 0) {
+        store64(bounds, av1_epal_gather(src, 0, c * AV1_MI_SIZE, r * AV1_MI_SIZE, cols, rows, data, 1, 0, bounds + 8));
+    } else {
+        var x0 = (c >> subx) * AV1_MI_SIZE;
+        var y0 = (r >> suby) * AV1_MI_SIZE;
+        store64(bounds, av1_epal_gather(src, 1, x0, y0, cols, rows, data, 2, 0, bounds + 8));
+        store64(bounds + 16, av1_epal_gather(src, 2, x0, y0, cols, rows, data, 2, 1, bounds + 24));
+    }
+    return cols * rows;
+}
+# the block's luma palette in its mode info: DC_PRED, no angle or filter intra, n colours (ascending, distinct)
+fn av1_enc_pal_put_y(mi, colors, n): i64 {
+    store64(mi + AV1MI_YMODE, AV1_DC_PRED);
+    store64(mi + AV1MI_ANGLE_Y, 0);
+    store64(mi + AV1MI_USE_FI, 0);
+    store64(mi + AV1MI_FI_MODE, 0);
+    store64(mi + AV1MI_PAL_NY, n);
+    var i = 0;
+    while (i < AV1_PAL_MAX) {
+        var v = 0;
+        if (i < n) { v = load64(colors + (i * 8)); }
+        store64(mi + AV1MI_PAL_Y + (i * 8), v);
+        i = i + 1;
+    }
+    return 0;
+}
+# its chroma palette: UV_DC_PRED, no angle or CfL, n colours of U (ascending) and V, V delta-coded when vdelta
+fn av1_enc_pal_put_uv(mi, u, v, n, vdelta): i64 {
+    store64(mi + AV1MI_UVMODE, AV1_DC_PRED);
+    store64(mi + AV1MI_ANGLE_UV, 0);
+    store64(mi + AV1MI_CFL_U, 0);
+    store64(mi + AV1MI_CFL_V, 0);
+    store64(mi + AV1MI_PAL_NUV, n);
+    store64(mi + AV1MI_PAL_VDELTA, vdelta);
+    var i = 0;
+    while (i < AV1_PAL_MAX) {
+        var cu = 0;
+        var cv = 0;
+        if (i < n) {
+            cu = load64(u + (i * 8));
+            cv = load64(v + (i * 8));
+        }
+        store64(mi + AV1MI_PAL_U + (i * 8), cu);
+        store64(mi + AV1MI_PAL_V + (i * 8), cv);
+        i = i + 1;
+    }
+    return 0;
+}
+# the map of the luma palette in the block's mode info, from the source (AV1EP_MAPY, its AV1MI_PAL_MAPY)
+fn av1_enc_pal_map_y(tile, ec, blk): i64 {
+    var pal = load64(ec + AV1EC_PAL);
+    var mi = load64(blk + AV1BLK_MI);
+    var bounds[16];    # 16 bytes: the plane's smallest and largest sample
+    av1_enc_pal_gather(tile, ec, blk, 0, &bounds);
+    var g = pal + AV1EP_G;
+    av1_epal_map(load64(pal + AV1EP_DATA), mi + AV1MI_PAL_Y, load64(g + 16), load64(g + 24), load64(mi + AV1MI_PAL_NY),
+      1, load64(pal + AV1EP_MAPY));
+    store64(mi + AV1MI_PAL_MAPY, load64(pal + AV1EP_MAPY));
+    return 0;
+}
+# the map of its chroma palette (AV1EP_MAPUV, its AV1MI_PAL_MAPUV): each (U, V) pair's nearest colour pair
+fn av1_enc_pal_map_uv(tile, ec, blk): i64 {
+    var pal = load64(ec + AV1EC_PAL);
+    var mi = load64(blk + AV1BLK_MI);
+    var n = load64(mi + AV1MI_PAL_NUV);
+    var cent = pal + AV1EP_CENT;
+    var i = 0;
+    while (i < n) {
+        store64(cent + ((i * 2) * 8), load64(mi + AV1MI_PAL_U + (i * 8)));
+        store64(cent + (((i * 2) + 1) * 8), load64(mi + AV1MI_PAL_V + (i * 8)));
+        i = i + 1;
+    }
+    var bounds[32];    # 32 bytes: each plane's smallest and largest sample
+    av1_enc_pal_gather(tile, ec, blk, 1, &bounds);
+    var g = pal + AV1EP_G;
+    av1_epal_map(load64(pal + AV1EP_DATA), cent, load64(g + 16), load64(g + 24), n, 2, load64(pal + AV1EP_MAPUV));
+    store64(mi + AV1MI_PAL_MAPUV, load64(pal + AV1EP_MAPUV));
+    return 0;
+}
+# a candidate's cost j against the best so far, for the log: 1 beat it, 0 did not, 2 no candidate
+fn av1_enc_pal_beat(j, best): i64 {
+    if (j == AV1ENC_J_MAX) { return 2; }
+    return j < best;
+}
+# One luma palette candidate from the n centroids at AV1EP_CENT: each within reach of a cached colour takes it, the
+# duplicates go; fewer than two colours left is no candidate (AV1ENC_J_MAX). Else the block's luma palette, its map, and
+# its trial's cost (or 0 - DR_ERR_*).
+fn av1_enc_pal_try_y(tile, ec, blk, nb, n, ncache): i64 {
+    var pal = load64(ec + AV1EC_PAL);
+    var cent = pal + AV1EP_CENT;
+    av1_epal_optimize(pal + AV1EP_CACHE, ncache, cent, n, 1, load64(ec + AV1EC_BD));
+    var u = av1_epal_dedupe(cent, n);
+    if (u < 2) { return AV1ENC_J_MAX; }
+    var mi = load64(blk + AV1BLK_MI);
+    av1_enc_pal_put_y(mi, cent, u);
+    av1_enc_pal_map_y(tile, ec, blk);
+    return av1_enc_trial(tile, ec, blk, nb, 1);
+}
+# The luma palette search (PALETTE above), against best_in, the cost of the block's best luma mode. Returns the cost of
+# the best palette that beat it — that palette at AV1EP_BESTY — or AV1ENC_J_MAX for none, or 0 - DR_ERR_*. The block's
+# luma palette is left as the last candidate set it.
+fn av1_enc_pal_luma(tile, ec, blk, nb, best_in): i64 {
+    var pal = load64(ec + AV1EC_PAL);
+    var bd = load64(ec + AV1EC_BD);
+    var bounds[16];    # 16 bytes: the block's smallest and largest luma sample
+    var npts = av1_enc_pal_gather(tile, ec, blk, 0, &bounds);
+    var lb = load64(&bounds);
+    var ub = load64(&bounds + 8);
+    var data = load64(pal + AV1EP_DATA);
+    var hist = load64(pal + AV1EP_HIST);
+    var nbins = 0;
+    var colors = av1_epal_count(data, npts, 1, bd, hist, pal + AV1EP_BINS, &nbins);
+    if ((nbins <= 1) || (nbins > AV1EPAL_THRESH)) { return AV1ENC_J_MAX; }
+    var ncache = av1_pal_cache(av1_tile_palctx(tile), 0, load64(blk + AV1BLK_MI_ROW), load64(blk + AV1BLK_MI_COL),
+      load64(blk + AV1BLK_AVAIL_L), pal + AV1EP_CACHE);
+    var maxn = av1_min(colors, AV1_PAL_MAX);
+    av1_enc_pal_log(9, maxn, colors, 0);
+    var top = pal + AV1EP_TOP;
+    av1_epal_top(hist, bd, maxn, pal + AV1EP_TC, top);
+    var cent = pal + AV1EP_CENT;
+    var mi = load64(blk + AV1BLK_MI);
+    var by = pal + AV1EP_BESTY;
+    var best = best_in;
+    var bestp = AV1ENC_J_MAX;
+    var stage = 0;                                  # 0: the top colours; 1: k-means
+    while (stage < 2) {
+        if ((stage == 1) && (colors == 2)) {
+            # the two colours themselves (palette.c: "these colors automatically become the centroids")
+            store64(cent, lb);
+            store64(cent + 8, ub);
+            var j2 = av1_enc_pal_try_y(tile, ec, blk, nb, 2, ncache);
+            if (j2 < 0) { return j2; }
+            av1_enc_pal_log(1, 2, av1_enc_pal_beat(j2, best), j2);
+            if (j2 < best) {
+                best = j2;
+                bestp = j2;
+                store64(by, load64(mi + AV1MI_PAL_NY));
+                dr_copy(by + 8, mi + AV1MI_PAL_Y, AV1_PAL_MAX * 8);
+            }
+        } else {
+            var last = 2;                           # palette.c's last_n_searched
+            var dir = 0;                            # 0: up from 2; 1: down from the most to just above last
+            while (dir < 2) {
+                var n = 2;
+                var end = maxn + 1;
+                var step = 1;
+                if (dir == 1) {
+                    n = maxn;
+                    end = last;
+                    step = 0 - 1;
+                }
+                if ((dir == 1) && (last >= maxn)) { n = end; }
+                while (n != end) {
+                    if (stage == 0) {
+                        dr_copy(cent, top, n * 8);
+                    } else {
+                        av1_epal_kstart(lb, ub, n, cent, 1);
+                        av1_epal_kmeans(data, cent, npts, n, 1, AV1EPAL_MAX_ITR, load64(pal + AV1EP_KM));
+                    }
+                    var j = av1_enc_pal_try_y(tile, ec, blk, nb, n, ncache);
+                    if (j < 0) { return j; }
+                    av1_enc_pal_log(stage, n, av1_enc_pal_beat(j, best), j);
+                    if (dir == 0) { last = n; }
+                    if (j >= best) { break; }       # prune_palette_search_level 2: no better, no further
+                    best = j;
+                    bestp = j;
+                    store64(by, load64(mi + AV1MI_PAL_NY));
+                    dr_copy(by + 8, mi + AV1MI_PAL_Y, AV1_PAL_MAX * 8);
+                    n = n + step;
+                }
+                dir = dir + 1;
+            }
+        }
+        stage = stage + 1;
+    }
+    return bestp;
+}
+# the RD cost of the block's mode info and palette_tokens( ) alone, against the estimator (libaom's palette header
+# rate, the map included); or 0 - DR_ERR_*
+fn av1_enc_pal_header(tile, ec, blk, nb): i64 {
+    var est = load64(ec + AV1EC_EST);
+    av1_sym_enc_set_cost(est, 0);
+    var e = av1_enc_write_mode_info(tile, est, blk, nb);
+    if (e == DR_OK) { e = av1_enc_write_pal_tokens(tile, est, blk); }
+    if (e != DR_OK) { return 0 - e; }
+    return av1_rd_cost(load64(ec + AV1EC_RDMULT), av1_sym_enc_cost(est), 0);
+}
+# The chroma palette search (PALETTE above), against best_in, the cost of the block's best chroma mode. Returns the cost
+# of the best palette that beat it — at AV1EP_BESTUV — or AV1ENC_J_MAX for none, or 0 - DR_ERR_*. The block's chroma
+# palette is left as the last candidate set it.
+fn av1_enc_pal_chroma(tile, ec, blk, nb, best_in): i64 {
+    var pal = load64(ec + AV1EC_PAL);
+    var bd = load64(ec + AV1EC_BD);
+    var bounds[32];    # 32 bytes: U's smallest and largest sample, then V's
+    var npts = av1_enc_pal_gather(tile, ec, blk, 1, &bounds);
+    var data = load64(pal + AV1EP_DATA);
+    var hist = load64(pal + AV1EP_HIST);
+    var bu = 0;
+    var bv = 0;
+    var cu = av1_epal_count(data, npts, 2, bd, hist, pal + AV1EP_BINS, &bu);
+    var cv = av1_epal_count(data + 8, npts, 2, bd, hist, pal + AV1EP_BINS, &bv);
+    var thr = av1_max(bu, bv);
+    if ((thr <= 1) || (thr > AV1EPAL_THRESH)) { return AV1ENC_J_MAX; }
+    var ncache = av1_pal_cache(av1_tile_palctx(tile), 1, load64(blk + AV1BLK_MI_ROW), load64(blk + AV1BLK_MI_COL),
+      load64(blk + AV1BLK_AVAIL_L), pal + AV1EP_CACHE);
+    var maxc = av1_min(av1_max(cu, cv), AV1_PAL_MAX);
+    av1_enc_pal_log(8, maxc, 0, best_in);
+    var cent = pal + AV1EP_CENT;
+    var mi = load64(blk + AV1BLK_MI);
+    var bp = pal + AV1EP_BESTUV;
+    var best = best_in;
+    var bestp = AV1ENC_J_MAX;
+    var n = 2;
+    while (n <= maxc) {
+        av1_epal_kstart(load64(&bounds), load64(&bounds + 8), n, cent, 2);
+        av1_epal_kstart(load64(&bounds + 16), load64(&bounds + 24), n, cent + 8, 2);
+        av1_epal_kmeans(data, cent, npts, n, 2, AV1EPAL_MAX_ITR, load64(pal + AV1EP_KM));
+        av1_epal_optimize(pal + AV1EP_CACHE, ncache, cent, n, 2, bd);
+        av1_epal_sort_uv(cent, n);
+        var u[64];     # 64 bytes: the U colours
+        var v[64];     # 64 bytes: the V colours
+        var i = 0;
+        while (i < n) {
+            store64(&u + (i * 8), load64(cent + ((i * 2) * 8)));
+            store64(&v + (i * 8), load64(cent + (((i * 2) + 1) * 8)));
+            i = i + 1;
+        }
+        av1_enc_pal_put_uv(mi, &u, &v, n, av1_epal_vdelta(&v, n, bd));
+        av1_enc_pal_map_uv(tile, ec, blk);
+        var hj = av1_enc_pal_header(tile, ec, blk, nb);
+        if (hj < 0) { return hj; }
+        av1_enc_pal_log(3, n, 0, hj);
+        if (hj >= best) {                           # early_term_chroma_palette_size_search
+            av1_enc_pal_log(2, n, 3, hj);
+            break;
+        }
+        var j = av1_enc_trial(tile, ec, blk, nb, 6);
+        if (j < 0) { return j; }
+        av1_enc_pal_log(2, n, av1_enc_pal_beat(j, best), j);
+        if (j < best) {
+            best = j;
+            bestp = j;
+            store64(bp, n);
+            dr_copy(bp + 8, mi + AV1MI_PAL_U, AV1_PAL_MAX * 8);
+            dr_copy(bp + 72, mi + AV1MI_PAL_V, AV1_PAL_MAX * 8);
+            store64(bp + 136, load64(mi + AV1MI_PAL_VDELTA));
+        }
+        n = n + 1;
+    }
+    return bestp;
+}
+# the block's palettes into a plan leaf: their sizes, colours and V coding
+fn av1_enc_leaf_pal_put(leaf, mi): i64 {
+    store64(leaf + AV1ENL_PAL_NY, load64(mi + AV1MI_PAL_NY));
+    store64(leaf + AV1ENL_PAL_NUV, load64(mi + AV1MI_PAL_NUV));
+    dr_copy(leaf + AV1ENL_PAL_Y, mi + AV1MI_PAL_Y, AV1_PAL_MAX * 8);
+    dr_copy(leaf + AV1ENL_PAL_U, mi + AV1MI_PAL_U, AV1_PAL_MAX * 8);
+    dr_copy(leaf + AV1ENL_PAL_V, mi + AV1MI_PAL_V, AV1_PAL_MAX * 8);
+    store64(leaf + AV1ENL_PAL_VD, load64(mi + AV1MI_PAL_VDELTA));
+    return 0;
+}
+# a plan leaf's palettes into the block's mode info (whose modes the leaf has set), their maps made again from the
+# source
+fn av1_enc_leaf_pal_get(tile, ec, blk, leaf): i64 {
+    var mi = load64(blk + AV1BLK_MI);
+    store64(mi + AV1MI_PAL_NY, 0);
+    store64(mi + AV1MI_PAL_NUV, 0);
+    if (load64(ec + AV1EC_PAL) == 0) { return 0; }
+    if (load64(leaf + AV1ENL_PAL_NY) != 0) {
+        av1_enc_pal_put_y(mi, leaf + AV1ENL_PAL_Y, load64(leaf + AV1ENL_PAL_NY));
+        av1_enc_pal_map_y(tile, ec, blk);
+    }
+    if (load64(leaf + AV1ENL_PAL_NUV) != 0) {
+        av1_enc_pal_put_uv(mi, leaf + AV1ENL_PAL_U, leaf + AV1ENL_PAL_V, load64(leaf + AV1ENL_PAL_NUV),
+          load64(leaf + AV1ENL_PAL_VD));
+        av1_enc_pal_map_uv(tile, ec, blk);
+    }
+    return 0;
+}
+
 # The luma mode by RD (AV1ENC_DECIDE_YMODE): each of the 13 modes at angle delta 0, each filter intra mode where filter
 # intra is allowed (5.11.24: DC_PRED, no palette, at most 32x32), then the other six angle deltas of the two cheapest
-# directional modes (5.11.42 intra_angle_info_y: a block of at least 8x8). Luma-only trials, with the chroma mode as it
-# stands — its uv_mode symbol, coded against a CDF the luma mode selects, is part of each candidate's rate. The
-# cheapest is left in the mode info, ties keeping the earlier, and the three cheapest in AV1EC_TOPY for the transform
-# search. DR_OK, or the first trial's error.
+# directional modes (5.11.42 intra_angle_info_y: a block of at least 8x8), then with AV1ENC_DECIDE_PALETTE luma
+# palettes (av1_enc_pal_luma). Luma-only trials, with the chroma mode as it stands — its uv_mode symbol, coded against
+# a CDF the luma mode selects, is part of each candidate's rate. The cheapest is left in the mode info, ties keeping
+# the earlier, and the three cheapest in AV1EC_TOPY for the transform search. DR_OK, or the first trial's error.
 fn av1_enc_pick_y(tile, ec, blk, nb): i64 {
     var mi = load64(blk + AV1BLK_MI);
     var bsize = load64(blk + AV1BLK_MI_SIZE);
@@ -34975,6 +35914,24 @@ fn av1_enc_pick_y(tile, ec, blk, nb): i64 {
             t = t + 1;
         }
     }
+    # then a palette (PALETTE below), where the frame allows one: in the luma candidates when it beats the rest
+    var bpal = 0;
+    if (av1_enc_pal_on(tile, ec, bsize)) {
+        var jp = av1_enc_pal_luma(tile, ec, blk, nb, best);
+        if (jp < 0) { return 0 - jp; }
+        if (jp < best) {
+            best = jp;
+            bpal = 1;
+            av1_enc_top_insert(ec, jp, AV1_DC_PRED, 0, 0, 0, 1);
+        }
+    }
+    store64(mi + AV1MI_PAL_NY, 0);
+    if (bpal) {
+        var by = load64(ec + AV1EC_PAL) + AV1EP_BESTY;
+        av1_enc_pal_put_y(mi, by + 8, load64(by));
+        av1_enc_pal_map_y(tile, ec, blk);
+        return DR_OK;
+    }
     store64(mi + AV1MI_YMODE, bmode);
     store64(mi + AV1MI_ANGLE_Y, bdelta);
     store64(mi + AV1MI_USE_FI, bfi);
@@ -35004,17 +35961,14 @@ fn av1_enc_pick_tx(tile, ec, blk, nb): i64 {
     if ((decide & AV1ENC_DECIDE_YMODE) == 0) {
         av1_enc_top_reset(ec);
         av1_enc_top_insert(ec, 0, load64(mi + AV1MI_YMODE), load64(mi + AV1MI_ANGLE_Y), load64(mi + AV1MI_USE_FI),
-          load64(mi + AV1MI_FI_MODE));
+          load64(mi + AV1MI_FI_MODE), 0);
     }
     var best = AV1ENC_J_MAX;
     var bc = 0;
     var btx = av1_max_tx_size_rect(bsize);
     var ci = 0;
-    while ((ci < ncand) && (load64(top + (ci * 40)) < AV1ENC_J_MAX)) {
-        store64(mi + AV1MI_YMODE, load64(top + (ci * 40) + 8));
-        store64(mi + AV1MI_ANGLE_Y, load64(top + (ci * 40) + 16));
-        store64(mi + AV1MI_USE_FI, load64(top + (ci * 40) + 24));
-        store64(mi + AV1MI_FI_MODE, load64(top + (ci * 40) + 32));
+    while ((ci < ncand) && (load64(top + (ci * 48)) < AV1ENC_J_MAX)) {
+        av1_enc_top_set(tile, ec, blk, ci);
         var t = av1_max_tx_size_rect(bsize);
         var d = 0;
         while (d <= maxd) {
@@ -35027,10 +35981,7 @@ fn av1_enc_pick_tx(tile, ec, blk, nb): i64 {
         }
         ci = ci + 1;
     }
-    store64(mi + AV1MI_YMODE, load64(top + (bc * 40) + 8));
-    store64(mi + AV1MI_ANGLE_Y, load64(top + (bc * 40) + 16));
-    store64(mi + AV1MI_USE_FI, load64(top + (bc * 40) + 24));
-    store64(mi + AV1MI_FI_MODE, load64(top + (bc * 40) + 32));
+    av1_enc_top_set(tile, ec, blk, bc);
     store64(blk + AV1BLK_TX_SIZE, btx);
     return DR_OK;
 }
@@ -35101,8 +36052,8 @@ fn av1_enc_cfl_alpha(tile, ec, blk, nb, plane, allow_zero): i64 {
 # (CfL predicts from it), then each of the 13 modes at angle delta 0, the other six angle deltas of the two cheapest
 # directional modes, and, where CfL is allowed (CflAllowed, the uv_mode CDF selection of 9.3), UV_CFL_PRED with
 # CflAlphaU searched against CflAlphaV = 0, CflAlphaV against it, and CflAlphaU again when CflAlphaV is not 0 (the
-# joint sign never codes both zero). The trials are over both chroma planes, the alpha searches over one. The cheapest
-# is left in the mode info.
+# joint sign never codes both zero), then with AV1ENC_DECIDE_PALETTE chroma palettes (av1_enc_pal_chroma). The trials
+# are over both chroma planes, the alpha searches over one. The cheapest is left in the mode info.
 fn av1_enc_pick_uv(tile, ec, blk, nb): i64 {
     var mi = load64(blk + AV1BLK_MI);
     var bsize = load64(blk + AV1BLK_MI_SIZE);
@@ -35166,6 +36117,23 @@ fn av1_enc_pick_uv(tile, ec, blk, nb): i64 {
             bu = load64(mi + AV1MI_CFL_U);
             bv = load64(mi + AV1MI_CFL_V);
         }
+    }
+    # then a chroma palette (PALETTE below), where the frame allows one
+    var buvp = 0;
+    if (av1_enc_pal_on(tile, ec, bsize)) {
+        var jq = av1_enc_pal_chroma(tile, ec, blk, nb, best);
+        if (jq < 0) { return 0 - jq; }
+        if (jq < best) {
+            best = jq;
+            buvp = 1;
+        }
+    }
+    store64(mi + AV1MI_PAL_NUV, 0);
+    if (buvp) {
+        var bu2 = load64(ec + AV1EC_PAL) + AV1EP_BESTUV;
+        av1_enc_pal_put_uv(mi, bu2 + 8, bu2 + 72, load64(bu2), load64(bu2 + 136));
+        av1_enc_pal_map_uv(tile, ec, blk);
+        return DR_OK;
     }
     store64(mi + AV1MI_UVMODE, bmode);
     store64(mi + AV1MI_ANGLE_UV, bdelta);
@@ -35271,6 +36239,7 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
         store64(mi + AV1MI_CFL_U, load64(plan + AV1ENL_CFL_U));
         store64(mi + AV1MI_CFL_V, load64(plan + AV1ENL_CFL_V));
         store64(blk + AV1BLK_TX_SIZE, load64(plan + AV1ENL_TXSZ));
+        av1_enc_leaf_pal_get(tile, ec, blk, plan);
     }
     # ---- the decisions, then the residual pass, their scratch from the block arena ----
     var arena = load64(ec + AV1EC_ARENA);
@@ -35289,6 +36258,7 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
         store64(out_leaf + AV1ENL_CFL_U, load64(mi + AV1MI_CFL_U));
         store64(out_leaf + AV1ENL_CFL_V, load64(mi + AV1MI_CFL_V));
         store64(out_leaf + AV1ENL_TXSZ, load64(blk + AV1BLK_TX_SIZE));
+        av1_enc_leaf_pal_put(out_leaf, mi);
     }
     if (out_j != 0) { av1_sym_enc_set_cost(enc, 0); }
     var n = load64(ec + AV1EC_N);
@@ -36659,6 +37629,7 @@ fn av1_enc_intra_pass(tile, ec, blk, cost): i64 {
     var est = load64(ec + AV1EC_EST);
     av1_sym_enc_set_cost(est, 0);
     var e = av1_enc_write_mode_info(tile, est, blk, nb);
+    if (e == DR_OK) { e = av1_enc_write_pal_tokens(tile, est, blk); }
     if (e == DR_OK) { e = av1_enc_write_tx_size(tile, est, blk, nb); }
     if ((e == DR_OK) && (skip == 0)) { e = av1_enc_write_coeffs(tile, ec, est); }
     var r = load64(blk + AV1BLK_MI_ROW);
@@ -36710,9 +37681,9 @@ fn av1_enc_intra_decide(tile, ec, r, c, bsize, has_chroma): i64 {
 # The intra block decided by av1_enc_intra_decide, coded: its residual pass again (the inter trials since may have left
 # other samples in the frame), then the decoder's intra fork in order — the mode info, palette_tokens( ) and the palette
 # store, the tx size, the coefficient contexts reset when skip or each transform block's coeffs( ), and the intra
-# stores. Two of those are dormant in the frames this encoder makes, kept because the decoder takes them: palette is
-# off (allow_screen_content_tools 0), so palette_tokens( ) codes nothing; and an inter frame is TX_MODE_LARGEST, so the
-# tx size codes nothing and its inter-aware context (av1_enc_write_tx_size) is not read. enc is the tile's coder, or the
+# stores. palette_tokens( ) codes the block's palettes (0.8.10 bite 7), where its frame allows them. One is dormant in
+# the frames this encoder makes, kept because the decoder takes it: an inter frame is TX_MODE_LARGEST, so the tx size
+# codes nothing and its inter-aware context (av1_enc_write_tx_size) is not read. enc is the tile's coder, or the
 # estimator in the partition search.
 fn av1_enc_intra_final(tile, ec, r, c, bsize, has_chroma, enc): i64 {
     var blk = load64(ec + AV1EC_BLK);
@@ -36761,6 +37732,7 @@ fn av1_enc_intra_plan(tile, ec, r, c, bsize, has_chroma, plan): i64 {
     store64(mi + AV1MI_CFL_U, load64(plan + AV1ENL_CFL_U));
     store64(mi + AV1MI_CFL_V, load64(plan + AV1ENL_CFL_V));
     store64(blk + AV1BLK_TX_SIZE, load64(plan + AV1ENL_TXSZ));
+    av1_enc_leaf_pal_get(tile, ec, blk, plan);
     return 0;
 }
 
@@ -36808,6 +37780,7 @@ fn av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
     if (load64(tile + AV1TILE_CUR_LOSSLESS) != 0) { tx_size = 0; }   # TX_4X4
     var dec = load64(ec + AV1EC_DEC);
     var is_inter = 1;
+    var jint = 0 - 1;                             # the intra decision's cost, when made here
     if (plan != 0) {
         is_inter = load64(plan + AV1ENL_INTER);
         if (is_inter) {
@@ -36830,6 +37803,7 @@ fn av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
             # the intra candidate against the cheapest inter one: an intra block is coded where it costs less
             var jintra = av1_enc_intra_decide(tile, ec, r, c, bsize, has_chroma);
             if (jintra < 0) { return 0 - jintra; }
+            jint = jintra;
             if (jintra < jinter) { is_inter = 0; }
         }
     }
@@ -36851,6 +37825,7 @@ fn av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
             store64(out_leaf + AV1ENL_CFL_U, load64(mi + AV1MI_CFL_U));
             store64(out_leaf + AV1ENL_CFL_V, load64(mi + AV1MI_CFL_V));
             store64(out_leaf + AV1ENL_TXSZ, load64(load64(ec + AV1EC_BLK) + AV1BLK_TX_SIZE));
+            av1_enc_leaf_pal_put(out_leaf, mi);
         }
     } else {
         # ---- the residual pass at the decision ----
@@ -36873,12 +37848,18 @@ fn av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
         if (out_leaf != 0) {
             store64(out_leaf + AV1ENL_INTER, 1);
             dr_copy(out_leaf + AV1ENL_REF, dec, AV1ENC_CAND_W);
+            store64(out_leaf + AV1ENL_PAL_NY, 0);
+            store64(out_leaf + AV1ENL_PAL_NUV, 0);
         }
     }
     if (out_leaf != 0) { store64(out_leaf + AV1ENL_SKIP, skip); }
     if (out_j != 0) {
         store64(out_j, av1_rd_cost(load64(ec + AV1EC_RDMULT), av1_sym_enc_cost(enc),
             av1_rd_dist(av1_enc_block_sse(tile, ec, r, c, bsize, num_planes), load64(ec + AV1EC_BD))));
+        if ((Av1_Enc_Verify != 0) && (is_inter == 0) && (jint >= 0)) {
+            Av1_Enc_Icost_N = Av1_Enc_Icost_N + 1;
+            if (load64(out_j) != jint) { Av1_Enc_Icost_Bad = Av1_Enc_Icost_Bad + 1; }
+        }
     }
     return av1_sym_enc_err(enc);
 }
@@ -37239,16 +38220,23 @@ fn av1_enc_replay_j(tile, ec, node, r, c, bsize, acc): i64 {
 # A test's check of the partition search (0.8.7): while set, every superblock's plan is costed again from the
 # superblock's start (av1_enc_replay_j) and compared with the search's cost; Av1_Enc_Verify_Bad counts the
 # superblocks where they differ, Av1_Enc_Verify_N those checked, Av1_Enc_Verify_Nodes the plan nodes their searches
-# used (0.8.9: a search a skip NONE ended uses one).
+# used (0.8.9: a search a skip NONE ended uses one). And (0.8.10 bite 7) each block of an inter frame the search
+# decides intra: the cost its intra decision weighed against the inter one (av1_enc_intra_pass) must be the cost of
+# its coded symbols and reconstruction — the same symbols from the same contexts; Av1_Enc_Icost_Bad counts where not,
+# Av1_Enc_Icost_N those checked.
 var Av1_Enc_Verify = 0;
 var Av1_Enc_Verify_N = 0;
 var Av1_Enc_Verify_Bad = 0;
 var Av1_Enc_Verify_Nodes = 0;
+var Av1_Enc_Icost_N = 0;
+var Av1_Enc_Icost_Bad = 0;
 fn av1_enc_set_verify(on): i64 {
     Av1_Enc_Verify = on;
     Av1_Enc_Verify_N = 0;
     Av1_Enc_Verify_Bad = 0;
     Av1_Enc_Verify_Nodes = 0;
+    Av1_Enc_Icost_N = 0;
+    Av1_Enc_Icost_Bad = 0;
     return 0;
 }
 # A test's switch (0.8.9): while set, the partition search codes every candidate in full, the bound off, so a test can
@@ -37448,7 +38436,8 @@ enum Av1EncoderOff {
     AV1E_CUT    = 344;    # 1: the last picture was coded as a key frame too (AV1ENC_DECIDE_KEYFRAME), 0 not
     AV1E_CUTV   = 352;    # ...4 i64: the inter attempt's bits and squared error, then the key attempt's
     AV1E_CUTQ   = 384;    # ...and the qindex both were coded at
-    AV1E_SIZE   = 392;
+    AV1E_SCT    = 392;    # the last key frame's allow_screen_content_tools: the inter frames' (0.8.10 bite 7)
+    AV1E_SIZE   = 400;
 }
 
 # An encoder coding at qindex base_q_idx (0..255; 0 = lossless: every picture's base_q_idx, until
@@ -37465,7 +38454,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 524288)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 1048576)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -37514,6 +38503,7 @@ fn av1_encoder_new_in(base_q_idx, block_size, sb128, decide): i64 {
     store64(e + AV1E_CUT, 0);
     dr_fill(e + AV1E_CUTV, 0, 32);
     store64(e + AV1E_CUTQ, 0);
+    store64(e + AV1E_SCT, 0);
     return e;
 }
 # THE QINDEX OF EACH PICTURE (0.8.10). av1_encoder_set_qindex sets the encoder's qindex (0..255) for the pictures
@@ -37770,6 +38760,9 @@ fn av1_enc_seq_for(src, sb128, decide, out_err): i64 {
     }
     # the motion modes (0.8.9): local warp needs the sequence's enable_warped_motion (OBMC needs nothing here)
     if (av1_enc_mm_on(decide)) { store64(s + AV1_SEQ_ENABLE_WARPED, 1); }
+    # palettes (0.8.10 bite 7): each frame chooses its screen content tools (seq_choose_screen_content_tools 1);
+    # integer motion vectors stay each frame's choice (av1_seq_init's SELECT_INTEGER_MV), which drishti codes 0
+    if (decide & AV1ENC_DECIDE_PALETTE) { store64(s + AV1_SEQ_FORCE_SCT, AV1_SELECT_SCREEN_CONTENT_TOOLS); }
     return s;
 }
 # src's format is the sequence's: its size, depth, planes and subsampling
@@ -37804,6 +38797,13 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     var dpb = load64(e + AV1E_DPB);
     var intra = av1_fh_frame_is_intra(fh);
     var err = 0;
+    # PALETTE (bite 7): a frame's screen content tools — an intra frame's by libaom's rule over its picture
+    # (av1_epal_screen), an inter frame's the last key frame's, as libaom decides them on intra frames alone
+    if ((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_PALETTE) != 0) {
+        var sct = load64(e + AV1E_SCT);
+        if (intra) { sct = av1_epal_screen(src); }
+        store64(fh + AV1FH_ALLOW_SCT, sct);
+    }
     var fdc = av1_frame_dec_new(s, fh, &err);
     if (fdc == 0) { store64(out_err, err); return 0; }
     av1_frame_dec_set_inter(fdc, dpb, refs);
@@ -37812,8 +38812,8 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     # an inter frame decides its motion, its references, its intra blocks and its partition tree, or nothing
     var decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA
       | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_COMPOUND_TYPE
-      | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE);
-    if (intra) { decide = load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_ALL; }
+      | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE | AV1ENC_DECIDE_PALETTE);
+    if (intra) { decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_PALETTE); }
     var ec = av1_enc_new(src, s, fh, decide, load64(e + AV1E_BARENA), load64(e + AV1E_CARENA));
     var ncc = av1_ncdf_new();
     var cc = av1_ccdf_new(av1_coeff_cdf_qbucket(av1_fh_base_q_idx(fh)));
@@ -38623,7 +39623,10 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
         av1_rc_update(rcs, av1_encoder_rc_type(kt), av1_fh_base_q_idx(fh), bd, npix, load64(out_len) * 8);
         if ((k == 0) && (kt != 0)) { av1_rc_key_restart(rcs); }   # a scene cut's key frame: the interval from it
     }
-    if (k == 0) { store64(e + AV1E_KPOS, count); }
+    if (k == 0) {
+        store64(e + AV1E_KPOS, count);
+        store64(e + AV1E_SCT, av1_fh_allow_screen_content_tools(fh));
+    }
     store64(e + AV1E_ISKEY, k == 0);
     store64(e + AV1E_FORCE, 0);
     store64(e + AV1E_COUNT, count + 1);
