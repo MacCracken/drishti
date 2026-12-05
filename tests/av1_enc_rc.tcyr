@@ -26,6 +26,11 @@
 #   * through the encoder: CBR and CQ streams each base_q_idx a replay's, CBR's buffer never dry as a decoder's, CQ
 #     never below its floor and the floor moved by av1_encoder_set_qindex; the new modes' and av1_encoder_set_buffer's
 #     refusals.
+# Bite 5: THE RECODE (CBR): av1_rc_recode_q at its edges and an exact tie, and scenario K, a scene cut through a 200 ms
+#   buffer, coded again (rc_ref.py's known answers; scenario I recodes too); through the encoder, a cut coded again:
+#   every discarded attempt (av1_encoder_rc_recode) at the qindex a replay comes to, the picture kept one the
+#   controller keeps, the buffer never dry, and a FIXED encoder told each picture's qindex codes the stream byte for
+#   byte — what the discarded attempts leave behind is nothing.
 # The encodes run poisoned, as every encoder suite: what an encoder returns dies at its next call (ADR 0003).
 include "src/main.cyr"
 
@@ -36,6 +41,9 @@ var Rct_Srcs = 0;   # RCT_MAX DrFrame pointers: the pictures
 var Rct_Tus = 0;    # the temporal units coded (copies)
 var Rct_Lens = 0;   # their lengths
 var Rct_Recs = 0;   # the reconstructions (copies)
+var Rct_RecN = 0;   # RCT_MAX i64: the attempts each picture discarded (bite 5)
+var Rct_RecQ = 0;   # RCT_MAX * AV1ENC_RECODE_MAX i64: their qindices
+var Rct_RecB = 0;   # ...and bits
 var Rct_Seed = 1;
 fn rct_rnd(): i64 {
     Rct_Seed = ((Rct_Seed * 1103515245) + 12345) & 2147483647;
@@ -94,7 +102,48 @@ fn rct_enc(e, k): i64 {
     store64(Rct_Tus + (k * 8), cp);
     store64(Rct_Lens + (k * 8), len);
     store64(Rct_Recs + (k * 8), rc);
+    var nr = av1_encoder_rc_recodes(e);
+    store64(Rct_RecN + (k * 8), nr);
+    var i = 0;
+    while (i < nr) {
+        var aq = 0;
+        var ab = 0;
+        av1_encoder_rc_recode(e, i, &aq, &ab);
+        store64(Rct_RecQ + (((k * AV1ENC_RECODE_MAX) + i) * 8), aq);
+        store64(Rct_RecB + (((k * AV1ENC_RECODE_MAX) + i) * 8), ab);
+        i = i + 1;
+    }
     return DR_OK;
+}
+# pictures k0 .. n - 1 of rct_seq's sequence made one picture (seed 99 each time): noise in each plane's first 32
+# columns (all of a 64-wide 4:2:0 picture's chroma), a steep gradient right of them — a scene cut at k0, the pictures
+# after it standing still (bite 5). The gradient gives the deblocking search somewhere to go: on noise alone every
+# search walks to level 0, wherever it starts
+
+fn rct_cut(k0, n): i64 {
+    var k = k0;
+    while (k < n) {
+        var f = load64(Rct_Srcs + (k * 8));
+        var m = 1 << dr_frame_bit_depth(f);
+        Rct_Seed = 99;
+        var p = 0;
+        while (p < dr_frame_num_planes(f)) {
+            var y = 0;
+            while (y < dr_frame_plane_height(f, p)) {
+                var x = 0;
+                while (x < dr_frame_plane_width(f, p)) {
+                    var v = ((x * 3) + (y * 5)) % m;
+                    if (x < 32) { v = rct_rnd() % m; }
+                    dr_frame_set(f, p, x, y, v);
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            p = p + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
 }
 # 1 when frames a and b hold the same visible samples in every plane
 fn rct_same(a, b): i64 {
@@ -513,6 +562,12 @@ fn rct_size(kind, k, q): i64 {
         if ((kk == 0) || (kk == 10)) { b4 = 5000000; }
         return b4 / (a + 8);
     }
+    if (kind == 8) {
+        var b8 = 800000;
+        if (kk == 12) { b8 = 4800000; }
+        if (kk == 0) { b8 = 3000000; }
+        return b8 / (a + 10);
+    }
     if (kind == 7) {
         var b7 = 3000000;
         if (kk < 16) { b7 = 20000; }
@@ -526,7 +581,11 @@ fn rct_size(kind, k, q): i64 {
 }
 # the encoder's loop over n pictures, picture key2 (or 0 alone when key2 < 0) a key frame: each at the controller's
 # choice, its bits rct_size( kind, k, q ), the first key frame twice (the trial, picture -1's size). The controller,
-# in mode Rct_Mode (bite 4: with Rct_BufMs / Rct_InitMs for CBR, Rct_Floor for CQ).
+# in mode Rct_Mode (bite 4: with Rct_BufMs / Rct_InitMs for CBR, Rct_Floor for CQ). A CBR picture that would run the
+# buffer dry is coded again (bite 5), each discarded attempt's picture, qindex and bits kept in Rct_SRec (Rct_SRecN of
+# them), as the encoder codes them.
+var Rct_SRec = 0;   # 3 * 16 i64
+var Rct_SRecN = 0;
 var Rct_Mode = 0;
 var Rct_BufMs = 6000;
 var Rct_InitMs = 4000;
@@ -539,6 +598,7 @@ fn rct_run(bd, w, h, bps, fn_, fd, qmin, qmax, left, kind, key2, n): i64 {
     assert_eq(av1_rc_set_mode(r, Rct_Mode), DR_OK, "...its mode");
     assert_eq(av1_rc_set_buffer(r, Rct_BufMs, Rct_InitMs), DR_OK, "...its buffer");
     assert_eq(av1_rc_set_floor(r, Rct_Floor), DR_OK, "...its floor");
+    Rct_SRecN = 0;
     var k = 0;
     while (k < n) {
         var t = AV1RC_INTER;
@@ -548,7 +608,22 @@ fn rct_run(bd, w, h, bps, fn_, fd, qmin, qmax, left, kind, key2, n): i64 {
             av1_rc_calibrate(r, q, bd, w * h, rct_size(kind, 0 - 1, q));
             q = av1_rc_pick(r, t, bd, w * h);
         }
-        av1_rc_update(r, t, q, bd, w * h, rct_size(kind, k, q));
+        var b = rct_size(kind, k, q);
+        var nr = 0;
+        while (nr < AV1ENC_RECODE_MAX) {
+            var q2 = av1_rc_recode_q(r, t, q, b, bd);
+            if (q2 <= q) { break; }
+            if (Rct_SRecN < 16) {
+                store64(Rct_SRec + (Rct_SRecN * 24), k);
+                store64(Rct_SRec + (Rct_SRecN * 24) + 8, q);
+                store64(Rct_SRec + (Rct_SRecN * 24) + 16, b);
+            }
+            Rct_SRecN = Rct_SRecN + 1;
+            q = q2;
+            b = rct_size(kind, k, q);
+            nr = nr + 1;
+        }
+        av1_rc_update(r, t, q, bd, w * h, b);
         store64(Rct_Got + (k * 8), q);
         k = k + 1;
     }
@@ -599,51 +674,51 @@ fn test_rc_follower() {
 }
 fn test_rc_scenarios() {
     var r = rct_run(8, 176, 144, 400000, 30, 1, 1, 255, 24, 1, 0 - 1, 24);
-    rct_w10(0, 101, 110, 97, 78, 61, 48, 46, 50, 55, 58);
-    rct_w10(10, 60, 62, 63, 65, 68, 70, 72, 74, 77, 80);
-    rct_w10(20, 83, 87, 92, 99, 0, 0, 0, 0, 0, 0);
+    rct_w10(0, 100, 105, 91, 72, 57, 49, 49, 51, 55, 58);
+    rct_w10(10, 60, 62, 64, 66, 68, 70, 73, 75, 78, 81);
+    rct_w10(20, 84, 88, 93, 100, 0, 0, 0, 0, 0, 0);
     rct_cmp(24, "A: complexity rising, 8-bit 176x144, 400 kb/s, 24 pictures told: every qindex");
-    rct_state(r, 145, 11952, 77633, 27558, 0 - 448, 23, "A: the trial's qindex");
+    rct_state(r, 129, 15384, 73397, 43917, 0 - 590, 23, "A: the trial's qindex");
     r = rct_run(10, 64, 64, 20000, 30, 1, 20, 200, 12, 2, 0 - 1, 12);
     rct_w10(0, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200);
     rct_w10(10, 200, 200, 0, 0, 0, 0, 0, 0, 0, 0);
     rct_cmp(12, "B: heavy, 10-bit 64x64, 20 kb/s: pinned at the range's top, 200");
-    rct_state(r, 200, 77760, 507498, 549567, 0 - 925128, 11, "B: the trial's qindex");
+    rct_state(r, 192, 90252, 507155, 572987, 0 - 925128, 11, "B: the trial's qindex");
     r = rct_run(8, 320, 240, 1000000, 60000, 1001, 1, 255, 0, 3, 0 - 1, 40);
-    rct_w10(0, 104, 116, 102, 86, 68, 53, 41, 35, 43, 51);
-    rct_w10(10, 46, 41, 44, 48, 45, 43, 44, 46, 45, 44);
-    rct_w10(20, 44, 46, 45, 44, 45, 46, 45, 45, 45, 46);
+    rct_w10(0, 101, 112, 99, 81, 64, 50, 39, 38, 44, 50);
+    rct_w10(10, 45, 41, 44, 48, 46, 43, 44, 46, 45, 44);
+    rct_w10(20, 44, 46, 45, 45, 45, 46, 45, 45, 45, 46);
     rct_w10(30, 45, 45, 45, 46, 45, 45, 45, 46, 45, 45);
     rct_cmp(40, "C: a four-picture cycle, 320x240, 1 Mb/s at 60000/1001, length not told (a 119-picture window)");
-    rct_state(r, 189, 7547, 3296, 0 - 89383, 0 - 11331, 30, "C: the trial's qindex (the inter scale goes negative)");
+    rct_state(r, 176, 9569, 0 - 83, 0 - 75336, 0 - 14821, 30, "C: the trial's qindex (the inter scale goes negative)");
     r = rct_run(12, 128, 96, 300000, 25, 1, 1, 255, 20, 4, 10, 20);
-    rct_w10(0, 154, 145, 133, 121, 107, 95, 77, 63, 52, 44);
-    rct_w10(10, 41, 49, 59, 66, 62, 60, 60, 62, 66, 70);
+    rct_w10(0, 152, 141, 128, 115, 102, 88, 72, 59, 49, 41);
+    rct_w10(10, 45, 54, 63, 60, 57, 57, 57, 59, 62, 67);
     rct_cmp(20, "D: two key frames (0 and 10), 12-bit 128x96, 300 kb/s at 25");
-    rct_state(r, 103, 39682, 202011, 32087, 0 - 299, 18, "D: the trial's qindex");
+    rct_state(r, 82, 51546, 197203, 47310, 0 - 368, 18, "D: the trial's qindex");
     r = rct_run(8, 176, 144, 300000, 30, 1, 1, 255, 16, 5, 0 - 1, 16);
-    rct_w10(0, 109, 120, 108, 106, 102, 99, 98, 80, 63, 49);
-    rct_w10(10, 38, 29, 22, 17, 23, 30, 0, 0, 0, 0);
+    rct_w10(0, 108, 115, 107, 105, 102, 100, 99, 81, 64, 50);
+    rct_w10(10, 39, 30, 23, 17, 23, 30, 0, 0, 0, 0);
     rct_cmp(16, "E: a cheap stretch, 300 kb/s: the step held within 5/4 of the last, down and back up");
-    rct_state(r, 162, 7598, 60572, 34852, 0 - 51618, 15, "E: the trial's qindex");
+    rct_state(r, 147, 9803, 56469, 45831, 0 - 51099, 15, "E: the trial's qindex");
     r = rct_run(8, 176, 144, 60000, 5, 1, 1, 255, 0, 1, 0 - 1, 20);
-    rct_w10(0, 110, 119, 104, 89, 70, 55, 53, 58, 63, 67);
-    rct_w10(10, 69, 71, 73, 75, 77, 80, 82, 84, 86, 88);
+    rct_w10(0, 108, 114, 100, 83, 65, 56, 56, 60, 63, 67);
+    rct_w10(10, 69, 71, 74, 76, 78, 80, 82, 84, 87, 89);
     rct_cmp(20, "F: complexity rising at 5 pictures a second, length not told: the window held at 12 pictures");
-    rct_state(r, 153, 10489, 74916, 21655, 0 - 3694, 19, "F: the trial's qindex");
+    rct_state(r, 138, 13452, 71043, 38035, 0 - 4539, 19, "F: the trial's qindex");
     r = rct_run(8, 176, 144, 300000, 30, 1, 1, 255, 10, 6, 0 - 1, 10);
-    rct_w10(0, 119, 47, 60, 76, 95, 107, 121, 129, 127, 124);
+    rct_w10(0, 97, 27, 35, 45, 58, 74, 94, 107, 121, 133);
     rct_cmp(10, "G: a key frame of 8000 bits at any qindex: the first inter frame drops past 4/5 of its step (free)");
-    rct_state(r, 164, 8000, 0 - 4271, 10258, 7, 10, "G: the trial's qindex");
+    rct_state(r, 149, 8000, 0 - 31729, 30060, 0 - 35955, 10, "G: the trial's qindex");
 }
 # the model's constants and the step are rc_ref.py's (its least-squares fit of the measured curves; log2( 5/4 ))
 fn test_rc_constants() {
-    assert_eq(av1_rc_model_c(AV1RC_KEY), 0 - 5396, "the key frames' curvature C");
-    assert_eq(av1_rc_model_c(AV1RC_INTER), 0 - 6091, "the inter frames' curvature C");
-    assert_eq(av1_rc_model_b(AV1RC_KEY), 8181, "the key frames' slope B");
-    assert_eq(av1_rc_model_b(AV1RC_INTER), 7519, "the inter frames' slope B");
-    assert_eq(av1_rc_model_s0(), 126834, "a key frame's prior scale S0");
-    assert_eq(av1_rc_model_ki(), 0 - 24352, "an inter frame's scale over a key frame's, KI");
+    assert_eq(av1_rc_model_c(AV1RC_KEY), 0 - 5757, "the key frames' curvature C");
+    assert_eq(av1_rc_model_c(AV1RC_INTER), 0 - 5928, "the inter frames' curvature C");
+    assert_eq(av1_rc_model_b(AV1RC_KEY), 10870, "the key frames' slope B");
+    assert_eq(av1_rc_model_b(AV1RC_INTER), 3126, "the inter frames' slope B");
+    assert_eq(av1_rc_model_s0(), 105131, "a key frame's prior scale S0");
+    assert_eq(av1_rc_model_ki(), 0 - 7956, "an inter frame's scale over a key frame's, KI");
     assert_eq(AV1RC_STEP_MAX, 21098, "the step clamp: log2( 5/4 ) in Q16");
     assert_eq(av1_rc_log2(1518500250), 1998848, "log2( round( 2^30.5 ) ): the mantissa squares to 2^31 exactly, 30.5");
 }
@@ -653,15 +728,15 @@ fn test_rc_floor_tie() {
     av1_rc_set_target(r, 300000, 30, 1);
     av1_rc_calibrate(r, 255, 8, 176 * 144, 1);
     store64(r + AV1RC_OFF, 0 - 1000000000);
-    assert_eq(load64(r + AV1RC_S), 0 - 609739, "a key frame of one bit at 255: the key scale");
-    assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 123, "a budget below zero floored at 480 bits: qindex 123");
+    assert_eq(load64(r + AV1RC_S), 0 - 605314, "a key frame of one bit at 255: the key scale");
+    assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 124, "a budget below zero floored at 480 bits: qindex 124");
     r = av1_rc_new();
     av1_rc_set_target(r, 300000, 30, 1);
-    store64(r + AV1RC_OFF, 911667);
+    store64(r + AV1RC_OFF, 665944);
     var lnp = av1_rc_log2(176 * 144);
-    assert_eq(av1_rc_window_bits(r, 1, 59, 99, 8, lnp), 1522199, "the window at 99");
-    assert_eq(av1_rc_window_bits(r, 1, 59, 100, 8, lnp), 1501135, "...at 100: the budget, 1511667, half way");
-    assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 100, "a tie keeps the higher qindex");
+    assert_eq(av1_rc_window_bits(r, 1, 59, 95, 8, lnp), 1275723, "the window at 95");
+    assert_eq(av1_rc_window_bits(r, 1, 59, 96, 8, lnp), 1256165, "...at 96: the budget, 1265944, half way");
+    assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 96, "a tie keeps the higher qindex");
 }
 # bite 4: CBR and CQ (scripts/refs/rc_ref.py SCENARIOS H, I, J)
 fn test_rc_scenarios_b4() {
@@ -669,29 +744,32 @@ fn test_rc_scenarios_b4() {
     Rct_BufMs = 150;
     Rct_InitMs = 75;
     var r = rct_run(8, 176, 144, 400000, 30, 1, 1, 255, 24, 1, 0 - 1, 24);
-    rct_w10(0, 127, 102, 86, 68, 53, 45, 46, 50, 55, 57);
+    rct_w10(0, 129, 98, 80, 63, 53, 47, 48, 51, 54, 56);
     rct_w10(10, 59, 60, 62, 64, 67, 69, 71, 73, 76, 79);
-    rct_w10(20, 82, 85, 91, 97, 0, 0, 0, 0, 0, 0);
+    rct_w10(20, 82, 86, 91, 98, 0, 0, 0, 0, 0, 0);
     rct_cmp(24, "H: CBR through a 150 ms buffer starting at 75 ms: the hard limit raises the trial and the key frame");
-    rct_state(r, 171, 7712, 70671, 27726, 0 - 599, 23, "H: the trial's qindex (A's was 145)");
+    rct_state(r, 159, 9493, 66317, 44087, 0 - 679, 23, "H: the trial's qindex (A's was 129)");
     Rct_BufMs = 500;
     Rct_InitMs = 250;
     r = rct_run(8, 176, 144, 300000, 30, 1, 1, 255, 0, 7, 0 - 1, 28);
     rct_w10(0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1);
-    rct_w10(10, 1, 1, 1, 1, 1, 1, 1, 255, 255, 255);
-    rct_w10(20, 255, 244, 233, 222, 211, 200, 191, 187, 0, 0);
+    rct_w10(10, 1, 1, 1, 1, 1, 1, 65, 51, 40, 128);
+    rct_w10(20, 115, 128, 141, 161, 173, 182, 181, 180, 0, 0);
     rct_cmp(28, "I: CBR untold, a 500 ms buffer: the cheap stretch's surplus past the buffer is lost");
-    rct_state(r, 162, 184, 0 - 183447, 128858, 0 - 26391, 27, "I: the trial's qindex");
+    rct_state(r, 148, 235, 0 - 185775, 126873, 0 - 45059, 27, "I: the trial's qindex");
+    assert_eq(Rct_SRecN, 2, "I: two attempts discarded (bite 5), where the dear pictures begin");
+    rct_srec(0, 16, 1, 187500, "...picture 16's, at 1");
+    rct_srec(1, 19, 31, 65217, "...picture 19's, at 31");
     Rct_Mode = AV1RC_CQ;
     Rct_BufMs = 6000;
     Rct_InitMs = 4000;
     Rct_Floor = 60;
     r = rct_run(8, 176, 144, 400000, 30, 1, 1, 255, 24, 1, 0 - 1, 24);
-    rct_w10(0, 101, 110, 97, 78, 61, 60, 60, 60, 60, 60);
-    rct_w10(10, 60, 60, 60, 61, 63, 66, 68, 70, 73, 76);
-    rct_w10(20, 79, 82, 86, 96, 0, 0, 0, 0, 0, 0);
+    rct_w10(0, 100, 105, 91, 72, 60, 60, 60, 60, 60, 60);
+    rct_w10(10, 60, 60, 60, 62, 64, 67, 69, 71, 74, 77);
+    rct_w10(20, 80, 84, 88, 97, 0, 0, 0, 0, 0, 0);
     rct_cmp(24, "J: CQ with its floor at 60: held there, then released as the clip grows dearer");
-    rct_state(r, 145, 11952, 77633, 28177, 0 - 454, 23, "J: the trial's qindex");
+    rct_state(r, 129, 15384, 73397, 44277, 0 - 653, 23, "J: the trial's qindex");
     Rct_Mode = AV1RC_VBR;
     Rct_Floor = 0;
     # the setters
@@ -731,14 +809,15 @@ fn test_rc_scenarios_b4() {
     av1_rc_set_range(r, 1, 100);
     av1_rc_set_floor(r, 200);
     assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 100, "a floor of 200 in [ 1, 100 ]: the range's top");
-    # CBR's hard limit at an exact tie: the fullness / 2 is a key frame's prediction at 215, which it keeps
+    # CBR's hard limit at an exact tie: the plan alone picks 197 (rc_ref.py); the limit climbs to 201, where the
+    # fullness / 2 is a key frame's prediction exactly, and keeps it
     r = av1_rc_new();
     av1_rc_set_target(r, 300000, 30, 1);
     av1_rc_set_mode(r, AV1RC_CBR);
-    store64(r + AV1RC_OFF, 0 - 1187478);
-    assert_eq(av1_rc_fullness(r), 12522, "CBR: a fullness of 12522 bits");
-    assert_eq(av1_rc_bits(r, AV1RC_KEY, 215, 8, av1_rc_log2(176 * 144)), 6261, "...a key frame at 215: 6261, half");
-    assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 215, "...the hard limit keeps a prediction of exactly half");
+    store64(r + AV1RC_OFF, 0 - 1186590);
+    assert_eq(av1_rc_fullness(r), 13410, "CBR: a fullness of 13410 bits");
+    assert_eq(av1_rc_bits(r, AV1RC_KEY, 201, 8, av1_rc_log2(176 * 144)), 6705, "...a key frame at 201: 6705, half");
+    assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 201, "...the hard limit keeps a prediction of exactly half");
     # what VBR and CBR keep of 70 pictures of nothing at 300 kb/s: VBR every bit, CBR its buffer's room (2 s)
     r = av1_rc_new();
     av1_rc_set_target(r, 300000, 30, 1);
@@ -753,11 +832,53 @@ fn test_rc_scenarios_b4() {
     assert_eq(load64(r + AV1RC_OFF), 600000, "CBR: only its buffer's room, 600000 (6 s full of a 4 s start)");
 }
 # an absurd measurement: every prediction held at 2^40, so a window's sum never wraps (2^61 a picture would)
+# bite 5: the recode (scripts/refs/rc_ref.py's witnesses and scenario K)
+fn rct_srec(i, k, q, b, what): i64 {
+    assert_eq(load64(Rct_SRec + (i * 24)), k, what);
+    assert_eq(load64(Rct_SRec + (i * 24) + 8), q, "...its qindex");
+    assert_eq(load64(Rct_SRec + (i * 24) + 16), b, "...its bits");
+    return 0;
+}
+fn test_rc_recode() {
+    var r = av1_rc_new();
+    av1_rc_set_target(r, 300000, 30, 1);
+    av1_rc_set_mode(r, AV1RC_CBR);
+    av1_rc_set_buffer(r, 200, 100);
+    assert_eq(av1_rc_fullness(r), 30000, "a 200 ms buffer at 100 ms, 300 kb/s: 30000 bits");
+    assert_eq(av1_rc_recode_q(r, AV1RC_INTER, 60, 30000, 8), 60, "the recode: 30000 bits at 60 fit, kept");
+    assert_eq(av1_rc_recode_q(r, AV1RC_INTER, 60, 30001, 8), 123, "...one bit more: coded again at 123");
+    assert_eq(av1_rc_recode_q(r, AV1RC_INTER, 60, 90000, 8), 182, "...90000 bits: at 182");
+    assert_eq(av1_rc_recode_q(r, AV1RC_INTER, 255, 1000000000, 8), 255, "...at the range's top already: kept");
+    assert_eq(av1_rc_recode_q(r, AV1RC_INTER, 60, 31348, 8), 125, "...31348 bits: 125, half the fullness exactly");
+    av1_rc_set_range(r, 1, 150);
+    assert_eq(av1_rc_recode_q(r, AV1RC_INTER, 60, 90000, 8), 150, "...in [ 1, 150 ], 90000 bits: the range's top");
+    av1_rc_set_range(r, 1, 255);
+    store64(r + AV1RC_OFF, 0 - 29999);
+    assert_eq(av1_rc_recode_q(r, AV1RC_INTER, 60, 2, 8), 255, "...a fullness of 1, nothing fits: the range's top");
+    r = av1_rc_new();
+    av1_rc_set_target(r, 300000, 30, 1);
+    assert_eq(av1_rc_recode_q(r, AV1RC_INTER, 60, 1000000000, 8), 60, "VBR codes nothing again");
+    # scenario K: a scene cut at picture 12 through a 200 ms buffer
+    Rct_Mode = AV1RC_CBR;
+    Rct_BufMs = 200;
+    Rct_InitMs = 100;
+    r = rct_run(8, 176, 144, 300000, 30, 1, 1, 255, 24, 8, 0 - 1, 24);
+    rct_w10(0, 130, 123, 109, 96, 77, 61, 56, 57, 59, 60);
+    rct_w10(10, 61, 60, 157, 145, 132, 120, 105, 91, 72, 57);
+    rct_w10(20, 45, 35, 27, 22, 0, 0, 0, 0, 0, 0);
+    rct_cmp(24, "K: CBR, a scene cut at picture 12 through a 200 ms buffer: coded again, at 157");
+    rct_state(r, 159, 9677, 69044, 4574, 0 - 3616, 23, "K: the trial's qindex");
+    assert_eq(Rct_SRecN, 1, "K: one attempt discarded");
+    rct_srec(0, 12, 60, 62337, "...picture 12's");
+    Rct_Mode = AV1RC_VBR;
+    Rct_BufMs = 6000;
+    Rct_InitMs = 4000;
+}
 fn test_rc_absurd() {
     var r = av1_rc_new();
     av1_rc_set_target(r, 300000, 30, 1);
     av1_rc_calibrate(r, 255, 8, 176 * 144, 4611686018427387903);
-    assert_eq(load64(r + AV1RC_S), 3453492, "a key frame of 2^62 - 1 bits at qindex 255: the key scale");
+    assert_eq(load64(r + AV1RC_S), 3457917, "a key frame of 2^62 - 1 bits at qindex 255: the key scale");
     assert_eq(av1_rc_bits(r, AV1RC_KEY, 1, 8, av1_rc_log2(176 * 144)), 1099511627776, "...predicted 2^40 at 1");
     assert_eq(av1_rc_pick(r, AV1RC_KEY, 8, 176 * 144), 255, "...nothing fits the budget: the range's top");
 }
@@ -768,6 +889,15 @@ fn test_rc_absurd() {
 # picture decodes to its reconstruction. The encoder.
 # (bite 4: in the encoder mode Rct_EMode, CBR through Rct_BufMs / Rct_InitMs, CQ with its floor at Rct_Floor)
 var Rct_EMode = 2;
+var Rct_LfAt = 0 - 1;   # bite 5: before this picture, the last frame's deblocking levels (AV1E_LF) set to Rct_LfVal
+var Rct_LfVal = 0;
+fn rct_lf_poke(e, k): i64 {
+    if (k == Rct_LfAt) {
+        var i = 0;
+        while (i < 4) { store64(e + AV1E_LF + (i * 8), Rct_LfVal); i = i + 1; }
+    }
+    return 0;
+}
 fn rct_vbr(bps, qmin, qmax, decide, n, what): i64 {
     var err = 0;
     var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, decide, &err);
@@ -779,6 +909,7 @@ fn rct_vbr(bps, qmin, qmax, decide, n, what): i64 {
     assert_eq(av1_encoder_set_rc(e, Rct_EMode), DR_OK, "the mode, with a target set");
     var k = 0;
     while (k < n) {
+        rct_lf_poke(e, k);
         assert_eq(rct_enc(e, k), DR_OK, "a picture coded");
         k = k + 1;
     }
@@ -806,6 +937,21 @@ fn rct_vbr(bps, qmin, qmax, decide, n, what): i64 {
             assert_eq(q, tq, "the trial's qindex is the prior's choice");
             av1_rc_calibrate(r, q, bd, npix, tbits);
             q = av1_rc_pick(r, t, bd, npix);
+        }
+        # bite 5: each attempt the picture discarded, at the qindex the replay has come to, moves it on; the one kept
+        # is one the controller keeps
+        var nr = load64(Rct_RecN + (k * 8));
+        var i = 0;
+        while (i < nr) {
+            var ra = ((k * AV1ENC_RECODE_MAX) + i) * 8;
+            assert_eq(load64(Rct_RecQ + ra), q, "a discarded attempt at the replay's qindex");
+            var q2 = av1_rc_recode_q(r, t, q, load64(Rct_RecB + ra), bd);
+            assert(q2 > q, "...one the controller codes again");
+            q = q2;
+            i = i + 1;
+        }
+        if (nr < AV1ENC_RECODE_MAX) {
+            assert_eq(av1_rc_recode_q(r, t, q, load64(Rct_Lens + (k * 8)) * 8, bd), q, "the picture kept, kept");
         }
         store64(Rct_Want + (k * 8), q);
         av1_rc_update(r, t, q, bd, npix, load64(Rct_Lens + (k * 8)) * 8);
@@ -958,6 +1104,95 @@ fn test_rc_cbr_cq() {
     rct_want(3, 100, 100, 180, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     rct_check(3, Rct_Want, "900 kb/s is out of reach: every picture at the floor, 100, then 180");
 }
+# a FIXED encoder deciding decide, told each of the n pictures' qindex (Rct_Want), codes the temporal units in Rct_Tus
+# byte for byte (bite 5: what CBR's discarded attempts leave behind is nothing)
+fn rct_fixed_same(n, decide, what): i64 {
+    var tus = dr_alloc(n * 8);
+    var lens = dr_alloc(n * 8);
+    var qs = dr_alloc(n * 8);
+    var k = 0;
+    while (k < n) {
+        store64(tus + (k * 8), load64(Rct_Tus + (k * 8)));
+        store64(lens + (k * 8), load64(Rct_Lens + (k * 8)));
+        store64(qs + (k * 8), load64(Rct_Want + (k * 8)));
+        k = k + 1;
+    }
+    var err = 0;
+    var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, decide, &err);
+    var same = 1;
+    k = 0;
+    while (k < n) {
+        assert_eq(av1_encoder_set_qindex(e, load64(qs + (k * 8))), DR_OK, "FIXED: the picture's qindex");
+        rct_lf_poke(e, k);
+        assert_eq(rct_enc(e, k), DR_OK, "FIXED: a picture coded");
+        if (load64(Rct_Lens + (k * 8)) != load64(lens + (k * 8))) { same = 0; }
+        var i = 0;
+        while ((same == 1) && (i < load64(lens + (k * 8)))) {
+            if (load8(load64(Rct_Tus + (k * 8)) + i) != load8(load64(tus + (k * 8)) + i)) { same = 0; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    assert(same, what);
+    return 0;
+}
+# bite 5: a scene cut through CBR's buffer, coded again by the encoder
+fn test_rc_recode_enc() {
+    rct_seq(64, 48, 3, 1, 1, 8, 12);
+    rct_cut(6, 12);
+    Rct_EMode = AV1ENC_RC_CBR;
+    Rct_BufMs = 250;
+    Rct_InitMs = 125;
+    rct_vbr(100000, 1, 255, 2144, 12, "CBR, 100 kb/s, 250 ms, a cut at 6, deblocking decided: each qindex");
+    assert(load64(Rct_RecN + 48) >= 1, "...the cut, picture 6, coded again");
+    var nrec = 0;
+    var k = 0;
+    while (k < 12) {
+        nrec = nrec + load64(Rct_RecN + (k * 8));
+        k = k + 1;
+    }
+    assert(nrec <= 3, "...and few others");
+    # the buffer as a decoder's: 12500 bits to start, 3333 a picture, 25000 at most
+    var f = 12500;
+    var lowest = f;
+    k = 0;
+    while (k < 12) {
+        f = f - (load64(Rct_Lens + (k * 8)) * 8);
+        if (f < lowest) { lowest = f; }
+        f = f + 3333;
+        if (f > 25000) { f = 25000; }
+        k = k + 1;
+    }
+    assert(lowest >= 0, "...the buffer never dry");
+    rct_fixed_same(12, 2144, "...the CBR stream byte for byte: the discarded attempts leave nothing behind");
+    # 60 kb/s: the cut takes two attempts
+    rct_vbr(60000, 1, 255, 2144, 12, "CBR, 60 kb/s, 250 ms, a cut at 6, deblocking decided: each qindex");
+    assert(load64(Rct_RecN + 48) >= 2, "...the cut coded three times");
+    rct_fixed_same(12, 2144, "...the CBR stream byte for byte");
+    # every attempt's deblocking search starts where the first's did: the last frame's levels, here 63 before the cut
+    Rct_LfAt = 6;
+    Rct_LfVal = 63;
+    rct_vbr(100000, 1, 255, 2144, 12, "CBR, 100 kb/s, the levels 63 before the cut: each qindex");
+    assert(load64(Rct_RecN + 48) >= 1, "...the cut coded again");
+    rct_fixed_same(12, 2144, "...a FIXED encoder's from the same levels, byte for byte");
+    Rct_LfAt = 0 - 1;
+    assert_eq(AV1ENC_RECODE_MAX, 8, "a picture discards eight attempts at most");
+    # the accessors' edges
+    var err = 0;
+    var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    var aq = 7;
+    var ab = 7;
+    assert_eq(av1_encoder_rc_recodes(e), 0, "a new encoder: no attempts discarded");
+    assert_eq(av1_encoder_rc_recode(e, 0, &aq, &ab), DR_ERR_BOUNDS, "...no attempt 0");
+    assert_eq(aq, 0 - 1, "...-1");
+    assert_eq(ab, 0, "...and 0 bits");
+    assert_eq(av1_encoder_rc_recode(e, 0 - 1, &aq, &ab), DR_ERR_BOUNDS, "...nor attempt -1");
+    assert_eq(av1_encoder_rc_recodes(0), 0, "no encoder: none");
+    assert_eq(av1_encoder_rc_recode(0, 0, &aq, &ab), DR_ERR_BOUNDS, "...and no attempt");
+    Rct_EMode = AV1ENC_RC_VBR;
+    Rct_BufMs = 6000;
+    Rct_InitMs = 4000;
+}
 fn test_rc_vbr_refusals() {
     var err = 0;
     var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
@@ -1018,6 +1253,10 @@ fn main() {
     Rct_Lens = dr_alloc(RCT_MAX * 8);
     Rct_Recs = dr_alloc(RCT_MAX * 8);
     Rct_Want = dr_alloc(RCT_MAX * 8);
+    Rct_RecN = dr_alloc(RCT_MAX * 8);
+    Rct_RecQ = dr_alloc(RCT_MAX * AV1ENC_RECODE_MAX * 8);
+    Rct_RecB = dr_alloc(RCT_MAX * AV1ENC_RECODE_MAX * 8);
+    Rct_SRec = dr_alloc(3 * 16 * 8);
     test_group("the ladder (libaom's AOM_Q): scripts/refs/qladder_ref.py's known answers");
     test_rc_digests();
     test_rc_boundary();
@@ -1043,11 +1282,14 @@ fn main() {
     test_rc_constants();
     test_rc_scenarios_b4();
     test_rc_floor_tie();
+    test_rc_recode();
     test_group("bite 3, VBR in the encoder: each base_q_idx a replay's, the trial, the range, the length, refusals");
     test_rc_vbr();
     test_rc_vbr_range();
     test_rc_vbr_length();
     test_rc_vbr_refusals();
     test_rc_cbr_cq();
+    test_group("bite 5, the recode: a scene cut through CBR's buffer, coded again, nothing left behind");
+    test_rc_recode_enc();
     return assert_summary();
 }

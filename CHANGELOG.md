@@ -4,6 +4,113 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — 0.8.10 bite 5: rate control on natural pictures — the model refitted, and CBR's buffer held at scene cuts
+
+**What was wrong: bites 3 and 4 measured "natural pictures" on a clip that wasn't.** It was libaom's published
+`av1-1-b8-02-allintra` decoded at 352x288 and read unscaled as 176x144, so every picture was four strips of one
+frame. The conformance `_nat` cases scale their source and were never affected. The garbled clip fed:
+- three of the twelve rate curves the model's constants are fitted to (deciding nothing, 64 pictures deciding motion
+  and references, and deciding everything);
+- every natural-picture figure bites 3 and 4 published, and the natural clip in the libaom comparison;
+- ADR 0004's "four-picture complexity cycle", which was the four strips.
+
+The real source is itself a montage of short shots, with a scene cut every 3 to 6 pictures. Every natural figure in
+drishti, conformance's included, is natural pictures with frequent cuts.
+
+**The model, refitted.** The three curves were measured again on the source scaled, 64 pictures being its 39 forward
+and then back. The curves still bend: deciding nothing, the exponent runs 0.54, 0.90, 1.34 from small steps to large.
+
+| | C (key, inter) | B (key, inter) | S0 | KI | fit RMS, log2 (key / inter) |
+|---|---|---|---|---|---|
+| bite 3 | −5396, −6091 | 8181, 7519 | 126834 | −24352 | 0.188 / 0.260 |
+| bite 5 | −5757, −5928 | 10870, 3126 | 105131 | −7956 | 0.202 / 0.244 |
+
+On real encodes the refit is equal or slightly better on every clip and measure: on natural pictures the worst VBR
+miss is +2.13% (+2.29% with bite 3's constants), and q steadier (0.146 log2 a picture against 0.154).
+
+**CBR ran dry at scene cuts.** On real natural pictures a 250 ms buffer underflowed at every target from 100 to 1600
+kb/s, 1 to 4 times a clip, whether or not the controller was told the clip's length. Every underflow was at a cut: a
+cut coded as an inter frame of intra blocks cost 3.1 to 3.3 times a picture's share, past the hard limit's margin of
+twice the prediction. The 39-picture conformance case through 250 ms had passed by 1 ms; refitted, it ran dry.
+
+**The recode.** The encoder now measures each CBR picture before it keeps it:
+- one that would run the buffer dry (its bits above the fullness) is coded again at `av1_rc_recode_q`'s qindex: the
+  smallest above it whose prediction from this attempt, its size moved along the model's shape, is at most half the
+  fullness, the range's top at most;
+- up to `AV1ENC_RECODE_MAX` (8) attempts;
+- each attempt from the state the first started from: `av1_enc_frame` is now `av1_enc_frame_code` (code the picture
+  and write its temporal unit, touching no reference state) and `av1_enc_frame_commit` (the frame end and the
+  reference update, on the attempt kept), and the deblocking search's starting levels are put back;
+- a discarded attempt teaches the controller nothing;
+- `av1_encoder_rc_recodes(e)` and `av1_encoder_rc_recode(e, i, &q, &bits)` report the last picture's discarded
+  attempts, which no stream carries. `enc-check` now codes a picture at a time and prints them (`RC recode`).
+
+libaom's good-quality recode loop does the same with a frame over its size limit (`encode_with_recode_loop`); its
+real-time CBR raises the qindex of a scene change its source detector flags, before coding it.
+
+**Measured** (176x144, 64 pictures, motion and references decided; targets 100 to 1600 kb/s; refitted, recode on):
+
+| | natural | testsrc2 pan | mandelbrot pan |
+|---|---|---|---|
+| VBR; CBR told the clip's length, 6 s or 1 s | +0.31% to +2.13% | +0.21% to +0.43% | +0.04% to +0.08% |
+| CBR told, 250 ms | +0.48% to +2.29%; lowest 1 to 12 ms | +0.21% to +0.50% | −0.05% to +0.08% |
+| CBR untold, 6 s | +14% to +21% | +1.5% to +2.8% | +3.4% to +5.2% |
+| CBR untold, 1 s | +7.8% to +12.4% | +0.7% to +1.2% | +1.6% to +2.1% |
+| CBR untold, 250 ms | +2.3% to +3.6%; lowest 1 to 9 ms | +0.5% to +1.0% | +0.7% to +0.9% |
+| CQ, floor 100 | the floor held; −2.5% at 800 kb/s, where it binds | −17% at 800 | −1.2% at 800 |
+
+- No buffer runs dry at any target, through 6 s, 1 s or 250 ms. On natural pictures through 250 ms, one picture a
+  clip is coded again, always a cut, at about half its first size. Nothing else is ever coded again, so every other
+  stream is the one bite 4 coded with the same constants.
+- On natural pictures the rate comes in over: each cut costs more than predicted while cheap surprises are smaller,
+  so debt builds through the clip, and the 5/4 step clamp keeps the last pictures from repaying all of it.
+- Untold, a stream repays its buffer's reserve over the buffer's length, not the clip's, so a 64-picture clip
+  through 6 s comes in well over: +21% on natural pictures.
+- Deciding everything over short clips (measured again; bite 3's figures could not be traced to their clip): 12
+  pictures at 176x144 land within −1.4% to +4.2% (natural, testsrc2 pan); 32 pictures at 64x48, natural −2.4% to
+  −0.1%, the testsrc2 pan +1.4% at 30 kb/s but +7.5% at 60 and +11.3% at 120, where q falls to 1, the range's bottom,
+  and the model's prediction with it (bite 3's constants: +6.9% and +13.5%).
+
+**Held by:**
+- **`scripts/refs/rc_ref.py`:**
+  - the three curves replaced, the constants refitted from them and asserted;
+  - both exact-tie witnesses derived again: the budget halfway between qindices 95 and 96, and CBR's hard limit at
+    201, where the plan alone picks 197;
+  - the recode in the controller and in the encoder's loop, its edges and an exact tie;
+  - scenario K, a cut through 200 ms, recoded from 60 to 157; scenario I now recodes twice;
+  - `--replay` takes the attempts, and flags any not at the qindex the controller had come to, or a picture kept
+    that it would have coded again.
+- **`tests/av1_enc_rc.tcyr`** (+376 assertions, 1205):
+  - every pinned answer regenerated from the port, with the recode's witnesses and scenario K;
+  - through the encoder, two CBR clips with a cut, at 100 and 60 kb/s (the second needs two attempts). Every
+    attempt is replayed, the buffer never runs dry, and a FIXED encoder told each picture's qindex codes the stream
+    byte for byte, again with the deblocking levels set to 63 before the cut: the attempts leave nothing behind;
+  - the accessors' edges.
+
+  The cut is half noise, half gradient. On noise alone the deblocking search reaches level 0 from any start, which
+  hid the mutant that skips putting the levels back.
+- **`make conformance`:** every CBR case's discarded attempts go to the replay. The natural case through 250 ms,
+  which ran dry refitted, now recodes one picture and comes down to 8 ms at the lowest.
+- **Mutants:**
+  - the refit: bites 3 and 4's sets run again, nine of them ported to the new text; all killed but bite 3's P7, which
+    is equivalent;
+  - the recode: 20 mutants, with a green canary and a red known-bad mutant. The first run left seven:
+    - five got witnesses: a range below 255, a picture coded three times, the two accessors' edges, and the
+      deblocking levels put back;
+    - one showed dead code: an intra frame's deblocking search always starts at level 0, so putting the levels back
+      after the trial did nothing, and that line was removed;
+    - one is equivalent: R8, starting the search at the attempt's own qindex, since an attempt over the fullness is
+      over half of it there too.
+
+**Gates:**
+- `make test`: 54 suites, 38,200 assertions (+376, `av1_enc_rc`), in 465 s.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: 8643 matched / 0 known-gap / 0 regressed (no new cases: the twenty rate-controlled cases now
+  replay every recoded attempt, and only `int420_176x144_q120_b6_f39_nat_cbr300_buf250_d96` recodes one, its buffer
+  at lowest 8 ms, +174 bp), in 124 minutes.
+
 ### Added — 0.8.10 bite 4: rate control — CBR and CQ
 
 **The other two modes, on bite 3's plan.**
@@ -21,16 +128,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `enc-check` takes RC 3 and 4, and optional BUF and INIT fields after BPS.
 
 **Measured on real encodes** (176x144, 64 pictures, motion and references decided; three clips, five targets from
-100 to 1600 kb/s):
-
-| Mode and buffer | Told the clip's length | Untold, as a stream | Buffer underflows |
-|---|---|---|---|
-| CBR, 6000 ms (4000) | within 0.9% (as VBR) | +1.7% to +8.9% | none |
-| CBR, 1000 ms (500) | within 0.9% | +0.7% to +4.2% | none |
-| CBR, 250 ms (125) | within 0.9%, the hard limit acting | +0.5% to +2.3% | none |
-
-- The one underflow in every case is natural pictures at 100 kb/s, out of reach even at qindex 255, where only
-  dropping frames would help.
+100 to 1600 kb/s). Bite 4's figures for natural pictures came from a garbled clip, and its finding that no buffer
+ran dry did not hold: on real natural pictures a 250 ms buffer ran dry at scene cuts, at every target. Bite 5 found
+it, refitted the model and added the recode; its table has the corrected figures. What stands from bite 4:
+- On the testsrc2 and mandelbrot pans no buffer ran dry, through 6 s, 1 s or 250 ms.
 - A stream spends from the reserve it starts with and repays it over its buffer's length, so a short clip can come
   in over. libaom's own CBR does the same, up to 25% over 33 pictures.
 - **CQ** with a floor of 100: no picture below it. Targets the floor allows are hit as VBR hits them; where it
@@ -50,7 +151,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`make conformance`:** eight cases, five `_cbrK` (two buffers named with `_bufM`) and three `_cqK`, across 4:2:0,
   4:2:2 10-bit, 12-bit 128x128 superblocks and monochrome. Every frame's qindex is the replay's.
   - CBR: the buffer, kept as a decoder keeps it, never runs dry, and the rate lands within 1.1%. Natural pictures
-    through 250 ms come down to 1 ms at the lowest: the hard limit holding where it matters.
+    through 250 ms came down to 1 ms at the lowest; with bite 5's refitted model they ran dry, which bite 5's
+    recode fixed.
   - CQ: no frame below its floor. Where the floor binds, the clip spends less: −17% on the pan at floor 100,
     −3.5% in monochrome at floor 200. Where it doesn't, the stream is VBR's, byte for byte.
 - **29 mutants** of the new code, all killed, with a green canary and a red known-bad mutant. The first run left three
@@ -99,28 +201,32 @@ the design and why.
 
 **How the design was chosen (all measured).**
 - **libaom first** (3.15.3, `--passes=1 --lag-in-frames=0`, 176x144, five targets from 50 to 800 kb/s on three
-  clips): good-quality VBR missed by −62% to +152%. Real-time CBR came within ±5% on a 156-picture clip.
-- **A first controller** (one curve, a gain of 1/4, no trial) already landed within 0.6%, but:
-  - the key frame's prior was off by up to 1.3 log2, which put the key frame at q 79 and the inter frames at 150;
-  - q tracked a four-picture complexity cycle frame by frame.
-- **What fixed it:** the trial brought the key frame to the inter frames' level, and the follower halved the jitter.
+  clips): good-quality VBR missed by −62% to +70%. Real-time CBR came within about 10% at 200 to 800 kb/s on a
+  77-picture natural clip. (Both corrected in bite 5: the natural clip bite 3 measured was garbled.)
+- **A first controller** (one curve, a gain of 1/4, no trial) already landed within 0.6%, but the key frame's prior
+  was off by up to 1.3 log2, which put the key frame at q 79 and the inter frames at 150.
+- **What fixed it:** the trial brought the key frame to the inter frames' level, and the follower steadied q. Bite 3
+  credited the follower with halving the q jitter of a four-picture cycle on the natural clip; that cycle was the
+  garbled clip's four strips. On the real curves it steadies q by about a quarter, in simulation (bite 5).
 - **The step limit** traded the last fraction of a short clip's accuracy for no end-of-clip spike.
 
-**Measured on real encodes** (176x144, 64 pictures, motion and references decided, each target in kb/s):
+**Measured on real encodes** (176x144, 64 pictures, motion and references decided, each target in kb/s; bite 5's
+figures, the model refitted on the natural pictures scaled):
 
 | Clip | 100 | 200 | 400 | 800 | 1600 |
 |---|---|---|---|---|---|
-| natural | out of reach (q 255) | −0.59% | +0.08% | +0.79% | +0.89% |
-| testsrc2 pan | +0.45% | +0.40% | +0.42% | +0.39% | +0.13% |
-| mandelbrot pan | −0.03% | +0.02% | +0.08% | +0.05% | +0.07% |
+| natural | +0.41% | +0.31% | +0.74% | +1.83% | +2.13% |
+| testsrc2 pan | +0.41% | +0.32% | +0.43% | +0.35% | +0.21% |
+| mandelbrot pan | +0.04% | +0.05% | +0.04% | +0.07% | +0.08% |
 
-The key frame lands at the inter frames' qindex: at 800 kb/s on the natural clip, 145 against 146 to 166.
+The key frame lands at the inter frames' qindex: at 800 kb/s on the natural clip, 85 against the first inter frame's
+84. On natural pictures q then ranges widely, 56 to 169, as the shots change.
 
 **Where it misses: the last frame.** Nothing comes after the last frame to absorb its error. Deciding everything,
-single frames come in at 0.1 to 2.8 times their prediction. Over 12 to 32 pictures that cost up to about 5%:
-+4.6% on 12 pictures at 176x144, +5.0% on 32 at 64x48, where some frames are a bare 208-bit header. The two
-everything-decided cases `make conformance` keeps, 24 pictures at 96x64, land at −1.35% (testsrc2 pan) and −3.36%
-(natural).
+single frames come in at 0.1 to 2.8 times their prediction. Over 12 to 32 pictures (bite 5's figures) that cost up
+to 4.2% at 176x144; on a 64x48 testsrc2 pan over 32 pictures, +7.5% at 60 kb/s and +11.3% at 120, where q falls to
+1, the range's bottom, and the model's prediction with it. The two everything-decided cases `make conformance` keeps,
+24 pictures at 96x64, land at −1.21% (testsrc2 pan) and −3.34% (natural), refitted.
 
 **Held by:**
 - **`scripts/refs/rc_ref.py`** writes the controller out again from its design and agrees with the Cyrius exactly. It
@@ -145,7 +251,7 @@ everything-decided cases `make conformance` keeps, 24 pictures at 96x64, land at
   - 16 to 64 pictures.
 
   Each one's trial and every frame's `base_q_idx` must be `rc_ref.py --replay`'s over its own sizes. Its rate must be
-  within `VBR_TOL_BP` (5%) of the target: measured within 1.4% except the two everything-decided cases.
+  within `VBR_TOL_BP` (5%) of the target: measured within 1.7%, refitted, except the two everything-decided cases.
 - **63 mutants** of the new code: 61 killed, with an unmutated copy passing and a known-red mutant failing. The first
   run of 61 left 11 survivors:
   - nine got a witness: log2 of round( 2^30.5 ), whose mantissa squares to exactly 2^31; the constants pinned; the

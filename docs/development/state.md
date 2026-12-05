@@ -6,15 +6,28 @@
 
 ## Version
 
-**0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14` (its gates
-filled in afterwards); bite 4 landed 2026-12-04, uncommitted until the user commits; no version bump; outcome: a
-target bitrate is HIT, roadmap table).
+**0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14` and bite
+4 as `6adc98c` (their gates filled in afterwards); bite 5 landed 2026-12-04, uncommitted until the user commits; no
+version bump; outcome: a target bitrate is HIT, roadmap table).
+- Bite 5, **rate control on natural pictures: the model refitted, and CBR's buffer held at scene cuts** (ADR 0004's
+  bite 5 section; a fix). Bites 3 and 4 had measured "natural pictures" on `av1-1-b8-02-allintra` decoded at 352x288
+  and read unscaled as 176x144 (four strips of a frame to each picture): three of the twelve fitted curves, every
+  natural figure they published, the libaom comparison's natural clip. The conformance `_nat` cases scale their source
+  and were never affected; the real source is a montage, a cut every 3 to 6 pictures. Refitted: C (−5757, −5928), B
+  (10870, 3126), S0 105131, KI −7956. On real natural pictures a 250 ms CBR buffer then ran dry at every target, at
+  scene cuts (a cut ~3x its share); now a CBR picture that would run the buffer dry is coded again
+  (`av1_rc_recode_q`, up to `AV1ENC_RECODE_MAX` 8 attempts, `av1_enc_frame` split into code / commit,
+  `av1_encoder_rc_recodes` / `_recode`, `enc-check` prints them, `rc_ref.py --replay` replays them). 64 pictures: no
+  buffer dry anywhere; natural VBR / CBR told within 2.3%, the pans within 0.5%; untold through 6 s natural +14% to
+  +21%. Suite 1205; recode mutants all killed but one equivalent. Gates: make test 54 suites 38,200 (465 s); fuzz
+  7,429; bench / vet / lint / fmt / version-check / distlib --check OK; dist regenerated; conformance 8643/0/0/0 in
+  124 min (one natural 250 ms CBR case recodes one attempt).
 - Bite 4, **rate control: CBR and CQ** on bite 3's plan (ADR 0004's bite 4 section): `AV1ENC_RC_CBR` keeps libaom's
   leaky bucket (`av1_encoder_set_buffer`, 6000 / 4000 ms by default; the plan steers it back to its start, overflow
   lost, a hard limit holds each picture's prediction to half the fullness, past the step clamp); `AV1ENC_RC_CQ` is VBR
-  with a floor at the encoder's qindex. 64 pictures: no buffer underflow at any reachable target through 6 s, 1 s or
-  250 ms; told the length within 0.9%, untold up to +8.9% (6 s) / +2.3% (250 ms), the reserve spent; CQ never below
-  its floor, spending less where it binds. Suite 829; 29 mutants all killed; conformance `_cbr` / `_cq` cases. Gates:
+  with a floor at the encoder's qindex. On the pans no buffer underflow through 6 s, 1 s or 250 ms; CQ never below
+  its floor, spending less where it binds (bite 4's natural-picture figures were a garbled clip's, and a 250 ms
+  buffer ran dry at real scene cuts: bite 5). Suite 829; 29 mutants all killed; conformance `_cbr` / `_cq` cases. Gates:
   make test 54 suites 37,824 (456 s); fuzz 7,429; bench / vet / lint / fmt / version-check / distlib --check OK; dist
   regenerated; conformance 8643/0/0/0 in 124 min.
 - Bite 3, **rate control: VBR** ([ADR 0004](../adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md);
@@ -22,10 +35,11 @@ target bitrate is HIT, roadmap table).
   `av1_encoder_rc_trial`; one pass, no lookahead, integers only. A quadratic log-rate model fitted to drishti's own
   curves (they are not power laws), rav1e's reservoir plan over the pictures still to come (the clip's rest when told,
   `av1_encoder_encode_ivf` tells it), rav1e's trial encode of the key frame, Bessel follower and 5/4 step limit
-  (rav1e's follower transcribed, its BSD 2-Clause notice kept in the module). 64 pictures at 176x144: every reachable
-  target 100-1600 kb/s within 0.9% on three clips; deciding everything, short clips miss by up to about 5% (the last
-  frame). `scripts/refs/rc_ref.py` (the controller again, the constants refitted from the curves it embeds, `--replay`);
-  suite 617 assertions; `make conformance` `_vbr` cases held to the replay and to `VBR_TOL_BP`. Gates: make
+  (rav1e's follower transcribed, its BSD 2-Clause notice kept in the module). 64 pictures at 176x144, refitted in bite
+  5: every target 100-1600 kb/s within 2.2% on natural pictures and 0.5% on the pans; deciding everything, short clips
+  miss more (the last frame). `scripts/refs/rc_ref.py` (the controller again, the constants refitted from the curves
+  it embeds, `--replay`); suite 617 assertions; `make conformance` `_vbr` cases held to the replay and to
+  `VBR_TOL_BP`. Gates: make
   test 54 suites 37,612 (501 s); fuzz 7,429; bench / vet / lint / fmt / version-check / distlib --check OK; dist
   regenerated; conformance 8253/0/0/0 in 135 min.
 - Bite 2, **each picture's qindex and libaom's AOM_Q ladder** (new module `src/av1_rc.cyr`, new suite

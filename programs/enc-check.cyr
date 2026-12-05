@@ -10,7 +10,8 @@
 #                              transform size, 8 the luma transform types, 16 the partition — BLOCK is then the
 #                              smallest; on the inter frames 32 the motion, 64 the references; 0, the default, nothing);
 #                              FRAMES the pictures in the input, 1 (the default: one key frame)
-#                              to 64 (a key frame, then inter frames: one encoder, av1_encoder_encode_ivf; 0.8.8);
+#                              to 64 (a key frame, then inter frames: one encoder, a picture at a time as
+#                              av1_encoder_encode_ivf codes them; 0.8.8);
 #                              RC how each picture's base_q_idx follows QINDEX (av1_encoder_set_rc; 0.8.10): 0, the
 #                              default, every one at QINDEX; 1 libaom's AOM_Q ladder around it; 2 chosen by the rate
 #                              controller to spend BPS bits a second at 30 pictures a second (av1_encoder_set_bitrate;
@@ -39,7 +40,9 @@
 #     motion mode is LOCALWARP, from the decoder's grid), and "QIDX <q0> <q1> ..." (each frame's base_q_idx, as the
 #     decoder reads its header),
 #     with RC 2..4 "RC trial_q=<q> trial_bits=<n>" (the controller's trial: the qindex the first picture was first coded
-#     at to calibrate it, and its bits — what no temporal unit carries, and a replay of the controller needs),
+#     at to calibrate it, and its bits — what no temporal unit carries, and a replay of the controller needs), and
+#     before everything, as each picture is coded, "RC recode pic=<k> q=<q> bits=<n>" for each attempt picture k
+#     discarded (RC 3: it would have run the buffer dry; bite 5) — again what a replay needs and no stream carries,
 #     "RD sse=<n> samples=<n> peak=<n> inter_sse=<n> inter_samples=<n> inter_size=<n>" (the reconstructions' squared
 #     error over every visible sample of every plane of every picture, the sample count, the largest sample value: a
 #     PSNR; then the same over the pictures after the first, and the bytes of their temporal units: the inter frames'
@@ -514,8 +517,41 @@ fn main(): i64 {
         ec_puts("SUMMARY bad-cfg\n"); return 1;
     }
     if (av1_encoder_set_rc(enc, rcm) != DR_OK) { ec_puts("SUMMARY bad-cfg\n"); return 1; }
-    var ivf = av1_encoder_encode_ivf(enc, srcs, nfr, &ilen, recons, &e);
-    if (ivf == 0) { ec_puts("SUMMARY encode-error err="); ec_putn(e); ec_puts("\n"); return 1; }
+    # a picture at a time, as av1_encoder_encode_ivf codes them (a controller told the clip's length), so each one's
+    # discarded CBR attempts can be printed (bite 5)
+    if ((rcm >= AV1ENC_RC_VBR) && (av1_encoder_set_frames_left(enc, nfr) != DR_OK)) {
+        ec_puts("SUMMARY bad-cfg\n"); return 1;
+    }
+    var iw = dr_ivf_writer_init(DR_FOURCC_AV01, w, h, 30, 1);
+    if (iw == 0) { ec_puts("SUMMARY encode-error err="); ec_putn(DR_ERR_OOM); ec_puts("\n"); return 1; }
+    f = 0;
+    while (f < nfr) {
+        var tn = 0;
+        var trec = 0;
+        var tu = av1_encoder_encode(enc, load64(srcs + (f * 8)), &tn, &trec, &e);
+        if (tu == 0) { ec_puts("SUMMARY encode-error err="); ec_putn(e); ec_puts("\n"); return 1; }
+        var cp = dr_frame_clone(trec, &e);
+        if (cp == 0) { ec_puts("SUMMARY encode-error err="); ec_putn(e); ec_puts("\n"); return 1; }
+        store64(recons + (f * 8), cp);
+        var ri = 0;
+        while (ri < av1_encoder_rc_recodes(enc)) {
+            var rq = 0;
+            var rb = 0;
+            av1_encoder_rc_recode(enc, ri, &rq, &rb);
+            ec_puts("RC recode pic=");
+            ec_putn(f);
+            ec_puts(" q=");
+            ec_putn(rq);
+            ec_puts(" bits=");
+            ec_putn(rb);
+            ec_puts("\n");
+            ri = ri + 1;
+        }
+        if (dr_ivf_write_frame(iw, tu, tn, f) != DR_OK) { ec_puts("SUMMARY write-failed\n"); return 1; }
+        f = f + 1;
+    }
+    var ivf = dr_ivf_writer_finish(iw, &ilen);
+    if (ivf == 0) { ec_puts("SUMMARY encode-error err="); ec_putn(DR_ERR_OOM); ec_puts("\n"); return 1; }
     if (file_write_all("build/enc-out.ivf", ivf, ilen) < 0) { ec_puts("SUMMARY write-failed\n"); return 1; }
     # read the file back as a decoder would, and decode it a temporal unit at a time
     var same = 0;

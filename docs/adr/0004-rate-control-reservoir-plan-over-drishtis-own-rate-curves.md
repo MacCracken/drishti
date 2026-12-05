@@ -21,11 +21,12 @@ Two implementations were read in full:
   ±25% a frame, and the first frame of each type is encoded twice, a trial to calibrate the model.
 
 Measured before choosing (176x144, aomenc 3.15.3, `--passes=1 --lag-in-frames=0`): libaom's good-quality VBR missed
-its target by −62% to +152% across three clips and five targets. Its realtime CBR came within ±5% on a 156-picture
-clip at 200 to 800 kb/s, and within about 10% on 33-picture clips at middle targets.
+its target by −62% to +70% across three clips and five targets. Its realtime CBR came within about 10% at 200 to 800
+kb/s, on a 77-picture natural clip and on 33-picture clips at middle targets. (Corrected in bite 5, below: the
+natural clip first measured was garbled.)
 
-drishti's own rate curves were measured too: three sources (natural, a testsrc2 pan, a mandelbrot pan) at sixteen
-qindices, deciding nothing, motion and references, and everything. **They are not power laws.** The exponent of
+drishti's own rate curves were measured too: three sources (natural pictures, a testsrc2 pan, a mandelbrot pan) at
+sixteen qindices, deciding nothing, motion and references, and everything. **They are not power laws.** The exponent of
 bits ∝ step^−e runs from about 0.5 at small steps to 1.3 at large ones, on every clip and both frame types. That is
 neither libaom's 1 nor one rav1e exponent.
 
@@ -36,7 +37,7 @@ neither libaom's 1 nor one rav1e exponent.
 
 - **The model.** log2 bits = S[t] + log2 pixels + B[t]·L + C[t]·L², L the log2 of the quantizer step normalized to 8
   bits. B and C (curvature about −0.08 for both types) were fitted by least squares over every measured curve, with
-  one offset per clip. Only the scale S adapts. A single shape fits all three decide levels to within 0.26 log2 RMS;
+  one offset per clip. Only the scale S adapts. A single shape fits all three decide levels to within 0.25 log2 RMS;
   the clip-to-clip spread, up to 1.5 log2, is what S absorbs.
 - **The plan (rav1e).** Each frame's qindex is the one at which the model predicts the pictures still to come to cost
   their share of the target plus the bits not yet spent. When the clip's length is known (`av1_encoder_encode_ivf`
@@ -48,8 +49,9 @@ neither libaom's 1 nor one rav1e exponent.
   fixed encoder at the same qindex codes it byte for byte the same.
 - **The follower (rav1e).** After the first inter frame, which moves halfway from its prior, the inter scale goes
   through rav1e's Bessel follower, its delay growing from 10 frames to 30. A first-order update at a gain of 1/4
-  followed noise. On the natural clip q tracked a four-picture complexity cycle frame by frame. The follower halved
-  the q jitter at the same accuracy.
+  followed noise. Simulated over the measured curves, the follower steadies q by about a quarter (0.089 log2 a
+  picture against 0.116), its worst miss +1.85% against +1.25%. (Bite 3 reported it halving the jitter of a
+  four-picture cycle on the natural clip; that cycle was the garbled clip's, bite 5.)
 - **The step (rav1e).** An inter frame's quantizer step stays within 5/4 of the last frame's. Without the clamp, the
   last frames of a known clip pay off everything owed and q spikes, by up to 2.6 log2 on a 17-picture clip.
 - **One qindex for all frame types** (bite 2's measurement).
@@ -60,15 +62,19 @@ neither libaom's 1 nor one rav1e exponent.
 
 ## Consequences
 
-- **Positive** — on real encodes (176x144, 64 pictures, motion and references decided) every reachable target from
-  100 to 1600 kb/s came within 0.9% on three clips, and the key frame lands at the inter frames' qindex. A target out
+- **Positive** — on real encodes (176x144, 64 pictures, motion and references decided) every target from 100 to
+  1600 kb/s came within 2.2% on natural pictures and within 0.5% on the two pans (bite 5's figures), and the key
+  frame lands at the inter frames' qindex. A target out
   of reach pins the qindex range's bound, which is visible in the stream. The controller is deterministic and
   replayable: a stream proves its own qindices.
 - **Negative** — the last frame of a clip has no frame after it to absorb its miss. Where single frames vary a lot,
-  that miss is the clip's: up to about 5% on 12 to 32 pictures deciding everything, where frames come in at 0.1 to
-  2.8 times their prediction. The trial costs one extra key-frame encode per clip. The model's shape is drishti's
-  encoder's today: a change that bends the rate curves (palette, intra block copy) may want a refit. The step clamp
-  trades the last fraction of a short clip's accuracy for steadier quality.
+  that miss is the clip's: up to 4.2% over 12 pictures at 176x144 deciding everything, and +11.3% over 32 pictures of
+  a 64x48 pan at 120 kb/s, where q falls to the range's bottom and the model's prediction with it. On natural
+  pictures, whose scene cuts cost more than predicted while cheap surprises are smaller, debt builds through a clip
+  and the 5/4 step keeps the last pictures from repaying all of it: +2.1% over 64 pictures at 1600 kb/s. The trial
+  costs one extra key-frame encode per clip. The model's shape is drishti's encoder's today: a change that bends the
+  rate curves (palette, intra block copy) may want a refit. The step clamp trades the last fraction of a short clip's
+  accuracy for steadier quality.
 - **Neutral** — the window, the follower's delays, the step and the gains are named constants.
 
 ## CBR and CQ (bite 4, 2026-12-04)
@@ -86,10 +92,43 @@ The same plan, one rule each (`AV1ENC_RC_CBR`, `AV1ENC_RC_CQ`):
 
 Measured before building (libaom 3.15.3 one pass, no lookahead): libaom's CBR streams never underflow its own model
 at reachable targets, and over 33 pictures their rate is up to 25% off, spent from the 4 s it starts with. Measured
-after (drishti, 64 pictures, motion and references decided): no buffer underflowed at any reachable target, with 6 s,
-1 s and 250 ms buffers. Told the clip's length, the rate came within 0.9%. Untold, as a stream, it came within 2.3%
-through a 250 ms buffer, 4.2% through 1 s and 8.9% through 6 s: the buffer's reserve is spent and repaid over the
-buffer's own length, not the clip's.
+after (drishti, 64 pictures, motion and references decided) on the two pans: no buffer underflowed, through 6 s, 1 s
+or 250 ms. Untold, as a stream, the buffer's reserve is spent and repaid over the buffer's length, not the clip's.
+Bite 4's natural-picture figures, and its finding that no buffer ran dry, came from the garbled clip: on real
+natural pictures a 250 ms buffer ran dry at scene cuts (bite 5, below).
+
+## Bite 5 (2026-12-04): the natural clip, the refit, and the recode
+
+**The error.** Bites 3 and 4 measured "natural pictures" on libaom's `av1-1-b8-02-allintra` decoded at 352x288 and
+read unscaled as 176x144: every picture was four strips of one frame. Three of the twelve curves the model is fitted
+to came from it, as did every natural figure the two bites published and the natural clip of the libaom comparison.
+The conformance `_nat` cases scale their source and were never affected. The real source is itself a montage of short
+shots, a scene cut every 3 to 6 pictures.
+
+**The refit.** The three curves measured again on the source scaled; the same least-squares fit gives C (−5757,
+−5928), B (10870, 3126), S0 105131, KI −7956, at a fit within 0.25 log2 RMS. On real encodes it is equal or slightly
+better than bite 3's constants on every clip and measure.
+
+**The recode.** On real natural pictures a 250 ms CBR buffer ran dry at every target, always at a scene cut: a cut
+coded as an inter frame of intra blocks costs three times or more its prediction, past the hard limit's margin of
+twice. So the encoder measures each CBR picture before it keeps it, and codes again one that would run the buffer dry,
+at the smallest qindex whose prediction FROM THAT ATTEMPT (its size moved along the model's shape) is at most half the
+fullness (`av1_rc_recode_q`), up to eight attempts. Each attempt starts from the state the first did, nothing of a
+discarded one is kept (the reference update runs only on the attempt kept), and a discarded attempt teaches the
+controller nothing. The attempts are reported (`av1_encoder_rc_recode`), and `rc_ref.py --replay` replays them.
+
+- **Why a recode, not a wider margin.** A margin of three or four times the prediction would cost every picture of
+  every clip quality, to cover the few that are cuts; and no margin bounds a cut's cost. The recode costs a second
+  encode of the pictures that need it: on natural pictures through 250 ms, one a clip.
+- **Why not detect cuts first.** libaom's real-time CBR detects a scene change from the source and raises its
+  qindex before coding it (`av1_encodedframe_overshoot_cbr`). drishti has no source detector, and the coded size is
+  the measure the buffer cares about. libaom's good-quality recode loop is the same idea as drishti's
+  (`encode_with_recode_loop`: a frame over its size limit coded again higher).
+- **Measured:** no buffer runs dry at any target, through 6 s, 1 s or 250 ms, told or untold; on natural pictures
+  through 250 ms one picture a clip is recoded, a cut, at about half its first size, and the lowest fullness is 1 to
+  12 ms. Nothing else is recoded. Told, CBR's rate comes within 2.3% on natural pictures and 0.5% on the pans; untold
+  through 6 s a 64-picture natural clip comes in 14% to 21% over, its reserve spent over the buffer's length and its
+  cuts' debt besides.
 
 ## Alternatives considered
 

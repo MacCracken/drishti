@@ -818,15 +818,18 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 # must be the replay's (without python3 the case is skipped, never passed). Then the target must be HIT: the stream's
 # bits over the clip's length at 30 pictures a second within VBR_TOL_BP basis points of K. An _nat case codes
 # natural pictures (libaom's published av1-1-b8-02-allintra, as aomdec decodes it, scaled; skipped without the
-# corpus). Measured at bite 3: deciding motion and references, every case within 1.4% (natural pictures +139 bp the
-# most); deciding everything over 24 pictures, -135 and -336 bp — the last frames' misses, which no frame after them
-# repays (ADR 0004). The gate is 5%.
+# corpus): a montage of short shots, a scene cut every 3 to 6 pictures. Measured at bite 5 (the model refitted):
+# deciding motion and references, every case within 1.7% (natural pictures +162 bp the most); deciding everything
+# over 24 pictures, -121 and -334 bp — the last frames' misses, which no frame after them repays (ADR 0004). The gate
+# is 5%.
 # A _cbrK case (bite 4) codes with CBR (RC 3): through a buffer of 6000 ms starting at 4000 (libaom's defaults), or
 # with _bufM of M ms starting at M / 2. Its replay is the CBR controller's, its rate within VBR_TOL_BP of K, and the
 # buffer as a decoder keeps it (libaom's update_buffer_level: each picture's bits taken, then a picture's share of the
-# channel added, held at the size) must never run dry. A _cqK case codes with CQ (RC 4): K kb/s, never below
-# qindex Q; its replay is the CQ controller's, every frame's base_q_idx at least Q, and its rate at most VBR_TOL_BP
-# over K (where the floor binds, a CQ clip spends less: the target is a ceiling).
+# channel added, held at the size) must never run dry. A picture that would have run it dry is coded again (bite 5):
+# every attempt discarded, which enc-check prints (RC recode) and no stream carries, goes to the replay, and must be
+# at the qindex the replay has come to, and the picture kept one the controller keeps. A _cqK case codes with CQ
+# (RC 4): K kb/s, never below qindex Q; its replay is the CQ controller's, every frame's base_q_idx at least Q, and
+# its rate at most VBR_TOL_BP over K (where the floor binds, a CQ clip spends less: the target is a ceiling).
 VBR_TOL_BP=500
 PAN_VF="scroll=horizontal=0.013:vertical=0.006"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
@@ -1201,18 +1204,28 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         if ! command -v python3 >/dev/null 2>&1; then
             skip_case "$n" "python3 not on PATH (the controller's port)"; return
         fi
-        local tq tbits rep wanttq bits bp under lowest floor=0
+        local tq tbits rep wanttq bits bp under lowest floor=0 recs recline
         if [ "$rcm" = "4" ]; then floor="$q"; fi
         tq=$(echo "$out" | sed -n 's/^RC trial_q=\([0-9]*\) .*/\1/p')
         tbits=$(echo "$out" | sed -n 's/^RC .* trial_bits=\([0-9]*\).*/\1/p')
+        # the attempts CBR discarded (bite 5), in the order coded: k:q:bits,...
+        recs=$(echo "$out" | sed -n 's/^RC recode pic=\([0-9]*\) q=\([0-9]*\) bits=\([0-9]*\)$/\1:\2:\3/p' \
+          | paste -sd, -)
         rep=$(python3 scripts/refs/rc_ref.py --replay $((vbrk * 1000)) 30 1 1 255 "$w" "$h" "$bd" "${tbits:-0}" \
-          "$WORK/$n.ivf" $((rcm - 2)) "$bufms" "$initms" "$floor") \
+          "$WORK/$n.ivf" $((rcm - 2)) "$bufms" "$initms" "$floor" "${recs:--}") \
           || { echo "  $n: SETUP FAILED (scripts/refs/rc_ref.py)"; fail=$((fail+1)); return; }
         wanttq=$(echo "$rep" | sed -n 1p)
         wantq=$(echo "$rep" | sed -n 2p)
         bits=$(echo "$rep" | sed -n 3p)
         under=$(echo "$rep" | sed -n 4p | cut -d' ' -f1)
         lowest=$(echo "$rep" | sed -n 4p | cut -d' ' -f2)
+        recline=$(echo "$rep" | sed -n 5p)
+        case "$recline" in
+            recodes\ *MISMATCH*) echo "  $n: REGRESSED (the attempts CBR discarded: ${recline#*MISMATCH })"
+                fail=$((fail+1)); return ;;
+            recodes\ *) ;;
+            *) echo "  $n: SETUP FAILED (scripts/refs/rc_ref.py printed no recodes line)"; fail=$((fail+1)); return ;;
+        esac
         if [ -z "$tq" ] || [ "$tq" != "$wanttq" ]; then
             echo "  $n: REGRESSED (the trial at qindex ${tq:-none}; the controller's port chooses $wanttq)"
             fail=$((fail+1)); return
@@ -1225,8 +1238,9 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             fail=$((fail+1)); return
         fi
         if [ "$rcm" = "3" ]; then
-            # CBR: the buffer as a decoder keeps it never runs dry
-            rate="$rate buffer ${bufms} ms from $initms, at lowest $((lowest * 1000 / (vbrk * 1000))) ms;"
+            # CBR: the buffer as a decoder keeps it never runs dry; a picture that would have run it dry was coded again
+            rate="$rate buffer ${bufms} ms from $initms, at lowest $((lowest * 1000 / (vbrk * 1000))) ms,"
+            rate="$rate ${recline#recodes } attempt(s) recoded;"
             if [ "$under" != "0" ]; then
                 echo "  $n: REGRESSED (the buffer ran dry $under time(s), to $lowest bits)"; fail=$((fail+1)); return
             fi

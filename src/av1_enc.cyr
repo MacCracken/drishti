@@ -77,6 +77,7 @@ enum Av1EncConst {
     AV1ENC_RC_VBR        = 2;    # ...each chosen to spend av1_encoder_set_bitrate's target (av1_rc_pick; bite 3)
     AV1ENC_RC_CBR        = 3;    # ...through av1_encoder_set_buffer's buffer, which never runs dry (bite 4)
     AV1ENC_RC_CQ         = 4;    # ...never below the encoder's qindex, a quality floor (bite 4)
+    AV1ENC_RECODE_MAX    = 8;    # CBR: a picture's attempts discarded at most (av1_rc_recode_q; bite 5)
     AV1ENC_CAND_W        = 144;  # bytes a candidate takes (Av1EncCand)
     AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
     AV1ENC_ME_RANGE      = 64;   # whole samples the motion search may move from the zero vector, each direction
@@ -3377,7 +3378,10 @@ enum Av1EncoderOff {
     AV1E_CARENA = 136;    # and its candidate arena (64 KiB chunks)
     AV1E_RC     = 144;    # AV1ENC_RC_* (0.8.10): how each picture's base_q_idx is chosen
     AV1E_RCS    = 152;    # the rate controller (src/av1_rc.cyr; AV1ENC_RC_VBR's, _CBR's and _CQ's), kept
-    AV1E_SIZE   = 160;
+    AV1E_RECN   = 160;    # CBR (bite 5): the attempts the last picture discarded, 0 .. AV1ENC_RECODE_MAX
+    AV1E_RECQ   = 168;    # ...each one's qindex (AV1ENC_RECODE_MAX i64)
+    AV1E_RECB   = 232;    # ...and its bits (AV1ENC_RECODE_MAX i64)
+    AV1E_SIZE   = 296;
 }
 
 # An encoder coding at qindex base_q_idx (0..255; 0 = lossless: every picture's base_q_idx, until
@@ -3433,6 +3437,7 @@ fn av1_encoder_new_in(base_q_idx, block_size, sb128, decide): i64 {
     dr_fill(e + AV1E_LF, 0, 32);                     # no last frame: the first search starts at level 0
     store64(e + AV1E_RC, AV1ENC_RC_FIXED);
     store64(e + AV1E_RCS, rcs);
+    store64(e + AV1E_RECN, 0);
     return e;
 }
 # THE QINDEX OF EACH PICTURE (0.8.10). av1_encoder_set_qindex sets the encoder's qindex (0..255) for the pictures
@@ -3500,6 +3505,21 @@ fn av1_encoder_rc_trial(e, out_q, out_bits): i64 {
     var rcs = load64(e + AV1E_RCS);
     store64(out_q, load64(rcs + AV1RC_TQ));
     store64(out_bits, load64(rcs + AV1RC_TBITS));
+    return DR_OK;
+}
+# AV1ENC_RC_CBR's recodes (bite 5): how many attempts the last picture coded discarded (av1_rc_recode_q: each would
+# have run the buffer dry), 0 for none or no encoder; and attempt i's (0 the first) qindex at *out_q and bits at
+# *out_bits (DR_ERR_BOUNDS, -1 and 0 for no such attempt). What a stream cannot show: no temporal unit carries them.
+fn av1_encoder_rc_recodes(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_RECN);
+}
+fn av1_encoder_rc_recode(e, i, out_q, out_bits): i64 {
+    store64(out_q, 0 - 1);
+    store64(out_bits, 0);
+    if ((e == 0) || (i < 0) || (i >= load64(e + AV1E_RECN))) { return DR_ERR_BOUNDS; }
+    store64(out_q, load64(e + AV1E_RECQ + (i * 8)));
+    store64(out_bits, load64(e + AV1E_RECB + (i * 8)));
     return DR_OK;
 }
 # picture k's frame type for the controller (k 0, the first, is the key frame)
@@ -3575,7 +3595,19 @@ fn av1_enc_same_format(s, src): i64 {
 # tile coded (av1_enc_tile), the temporal unit written — temporal delimiter, the sequence header in front of the first
 # frame, the frame OBU against the encoder's reference state — and then the decoder's frame end and 7.20 reference
 # update. Returns the temporal unit (its length at *out_len, the reconstruction at *out_recon), or 0 with *out_err.
+# In two halves (bite 5): av1_enc_frame_code codes the picture and writes its temporal unit, and leaves the
+# encoder's reference state and its record as they were — save its last frame's loop filter levels (AV1E_LF), where
+# the search starts — so a picture can be coded again; av1_enc_frame_commit, on the attempt kept, runs the frame end
+# and the reference update. *out_fdc is the attempt's frame decoder, for the commit.
 fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
+    var fdc = 0;
+    var tu = av1_enc_frame_code(e, src, fh, out_len, &fdc, out_err);
+    if (tu == 0) { return 0; }
+    if (av1_enc_frame_commit(e, fh, fdc, out_recon, out_err) != DR_OK) { return 0; }
+    return tu;
+}
+fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
+    store64(out_fdc, 0);
     var s = load64(e + AV1E_SEQ);
     var refs = load64(e + AV1E_REFS);
     var dpb = load64(e + AV1E_DPB);
@@ -3686,15 +3718,21 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     if (rc != DR_OK) { store64(out_err, rc); return 0; }
     var n = dr_bw_flush(bw);
     if (dr_bw_err(bw) != DR_OK) { store64(out_err, dr_bw_err(bw)); return 0; }
-    # the decoder's frame end (its in-loop filters are all off here): the picture a decoder outputs, and the slots'
-    # saved state; then the reference update the next frame's header and prediction are read against
-    var recon = av1_frame_dec_finish(fdc, &err);
-    if (recon == 0) { store64(out_err, err); return 0; }
-    var ue = av1_dpb_update(dpb, refs, s, fh, recon);
-    if (ue != DR_OK) { store64(out_err, ue); return 0; }
     store64(out_len, n);
-    store64(out_recon, recon);
+    store64(out_fdc, fdc);
     return dr_bw_buf(bw);
+}
+# The decoder's frame end on the attempt kept (fdc, its header fh): the picture a decoder outputs (at *out_recon), and
+# the slots' saved state; then the reference update the next frame's header and prediction are read against.
+# DR_OK, or the failure (also at *out_err).
+fn av1_enc_frame_commit(e, fh, fdc, out_recon, out_err): i64 {
+    var err = 0;
+    var recon = av1_frame_dec_finish(fdc, &err);
+    if (recon == 0) { store64(out_err, err); return err; }
+    var ue = av1_dpb_update(load64(e + AV1E_DPB), load64(e + AV1E_REFS), load64(e + AV1E_SEQ), fh, recon);
+    if (ue != DR_OK) { store64(out_err, ue); return ue; }
+    store64(out_recon, recon);
+    return DR_OK;
 }
 
 # THE REFERENCE STRUCTURE with AV1ENC_DECIDE_REFS, for picture k (1 and up) and its header fh: slots 0, 1 and 2 hold
@@ -4241,11 +4279,32 @@ fn av1_encoder_frame_start(e): i64 {
     dr_arena_reset(load64(e + AV1E_CARENA));
     return 0;
 }
+# Picture count's frame header at qindex q: a shown KEY_FRAME for the first, else an INTER_FRAME at the next order
+# hint with what decide asks of it (the reference structure, compound, the filters, the motion modes). 0 with *out_err.
+fn av1_encoder_frame_header(e, s, count, q, out_err): i64 {
+    if (count == 0) { return av1_fh_init_key(s, q, out_err); }
+    var oh = count & ((1 << av1_seq_order_hint_bits(s)) - 1);
+    var fh = av1_fh_init_inter(s, load64(e + AV1E_REFS), q, oh, 0, 1, out_err);
+    if (fh == 0) { return 0; }
+    var decide = load64(e + AV1E_DECIDE);
+    if (av1_fh_tx_mode(fh) != AV1_ONLY_4X4) { store64(fh + AV1FH_TX_MODE, AV1_TX_MODE_LARGEST); }
+    if (decide & AV1ENC_DECIDE_REFS) { av1_enc_ref_structure(fh, e, count); }
+    if (decide & AV1ENC_DECIDE_COMPOUND) { av1_enc_compound_header(fh, e); }
+    if (decide & AV1ENC_DECIDE_FILTER) {
+        store64(fh + AV1FH_INTERP_FILTER, AV1_INTERP_SWITCHABLE);   # each block codes its own (5.9.10)
+    }
+    if (av1_enc_mm_on(decide)) {
+        # each block codes its motion mode (5.9.2 is_motion_mode_switchable), local warp among them
+        store64(fh + AV1FH_MOTION_MODE_SWITCHABLE, 1);
+        store64(fh + AV1FH_ALLOW_WARPED, 1);
+    }
+    return fh;
+}
 fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     var count = load64(e + AV1E_COUNT);
     var s = load64(e + AV1E_SEQ);
     var err = 0;
-    var fh = 0;
+    store64(e + AV1E_RECN, 0);
     if (count == 0) {
         s = av1_enc_seq_for(src, load64(e + AV1E_SB128), load64(e + AV1E_DECIDE), out_err);
         if (s == 0) { return 0; }
@@ -4254,32 +4313,21 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
         dr_copy(load64(e + AV1E_SEQBUF), s, AV1_SEQ_SIZE);
         s = load64(e + AV1E_SEQBUF);
         store64(e + AV1E_SEQ, s);
-        fh = av1_fh_init_key(s, av1_encoder_frame_qindex(e, s, 0), &err);
     } else {
         if (av1_enc_same_format(s, src) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
-        var oh = count & ((1 << av1_seq_order_hint_bits(s)) - 1);
-        fh = av1_fh_init_inter(s, load64(e + AV1E_REFS), av1_encoder_frame_qindex(e, s, count), oh, 0, 1, &err);
-        if ((fh != 0) && (av1_fh_tx_mode(fh) != AV1_ONLY_4X4)) { store64(fh + AV1FH_TX_MODE, AV1_TX_MODE_LARGEST); }
-        if ((fh != 0) && (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_REFS)) { av1_enc_ref_structure(fh, e, count); }
-        if ((fh != 0) && (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_COMPOUND)) { av1_enc_compound_header(fh, e); }
-        if ((fh != 0) && (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_FILTER)) {
-            store64(fh + AV1FH_INTERP_FILTER, AV1_INTERP_SWITCHABLE);   # each block codes its own (5.9.10)
-        }
-        if ((fh != 0) && av1_enc_mm_on(load64(e + AV1E_DECIDE))) {
-            # each block codes its motion mode (5.9.2 is_motion_mode_switchable), local warp among them
-            store64(fh + AV1FH_MOTION_MODE_SWITCHABLE, 1);
-            store64(fh + AV1FH_ALLOW_WARPED, 1);
-        }
     }
+    var fh = av1_encoder_frame_header(e, s, count, av1_encoder_frame_qindex(e, s, count), &err);
     if (fh == 0) { store64(out_err, err); return 0; }
-    var tu = av1_enc_frame(e, src, fh, out_len, out_recon, out_err);
+    var lf0[32];    # 32 bytes: the last frame's four loop filter levels, where an inter attempt's search starts
+    dr_copy(&lf0, e + AV1E_LF, 32);
+    var rcs = load64(e + AV1E_RCS);
+    var bd = av1_seq_bitdepth(s);
+    var npix = av1_seq_width(s) * av1_seq_height(s);
+    var fdc = 0;
+    var tu = av1_enc_frame_code(e, src, fh, out_len, &fdc, out_err);
     if ((tu != 0) && (count == 0) && av1_encoder_rc_on(e)) {
         # THE TRIAL (bite 3; rav1e's trial encode): nothing measures a clip before its first picture, so the key frame
-        # coded at the prior's choice calibrates the controller, and is coded again at the choice it then makes. A
-        # key frame refreshes every reference slot, so the second leaves nothing of the first behind.
-        var rcs = load64(e + AV1E_RCS);
-        var bd = av1_seq_bitdepth(s);
-        var npix = av1_seq_width(s) * av1_seq_height(s);
+        # coded at the prior's choice calibrates the controller, and is coded again at the choice it then makes
         av1_rc_calibrate(rcs, av1_fh_base_q_idx(fh), bd, npix, load64(out_len) * 8);
         var q2 = av1_rc_pick(rcs, AV1RC_KEY, bd, npix);
         if (q2 != av1_fh_base_q_idx(fh)) {
@@ -4288,10 +4336,32 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
                 store64(out_err, err);
                 tu = 0;
             } else {
-                tu = av1_enc_frame(e, src, fh, out_len, out_recon, out_err);
+                # (an intra frame's deblocking search starts from level 0 whatever AV1E_LF holds: nothing to put back)
+                tu = av1_enc_frame_code(e, src, fh, out_len, &fdc, out_err);
             }
         }
     }
+    # THE RECODE (CBR, bite 5): a picture that would run the buffer dry is coded again (av1_rc_recode_q), each attempt
+    # from the state the first started from; the discarded ones are kept for av1_encoder_rc_recode
+    while ((tu != 0) && (load64(e + AV1E_RECN) < AV1ENC_RECODE_MAX) && av1_encoder_rc_on(e)) {
+        var qa = av1_fh_base_q_idx(fh);
+        var ba = load64(out_len) * 8;
+        var qb = av1_rc_recode_q(rcs, av1_encoder_rc_type(count), qa, ba, bd);
+        if (qb <= qa) { break; }
+        var nr = load64(e + AV1E_RECN);
+        store64(e + AV1E_RECQ + (nr * 8), qa);
+        store64(e + AV1E_RECB + (nr * 8), ba);
+        store64(e + AV1E_RECN, nr + 1);
+        fh = av1_encoder_frame_header(e, s, count, qb, &err);
+        if (fh == 0) {
+            store64(out_err, err);
+            tu = 0;
+        } else {
+            dr_copy(e + AV1E_LF, &lf0, 32);
+            tu = av1_enc_frame_code(e, src, fh, out_len, &fdc, out_err);
+        }
+    }
+    if ((tu != 0) && (av1_enc_frame_commit(e, fh, fdc, out_recon, out_err) != DR_OK)) { tu = 0; }
     if (tu == 0) {
         if (load64(out_err) == DR_OK) { store64(out_err, DR_ERR_BOUNDS); }   # every failure has a code
         store64(e + AV1E_ERR, load64(out_err));
@@ -4301,8 +4371,7 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     }
     if (av1_encoder_rc_on(e)) {
         # the controller learns what the picture cost: its whole temporal unit
-        av1_rc_update(load64(e + AV1E_RCS), av1_encoder_rc_type(count), av1_fh_base_q_idx(fh), av1_seq_bitdepth(s),
-          av1_seq_width(s) * av1_seq_height(s), load64(out_len) * 8);
+        av1_rc_update(rcs, av1_encoder_rc_type(count), av1_fh_base_q_idx(fh), bd, npix, load64(out_len) * 8);
     }
     store64(e + AV1E_COUNT, count + 1);
     return tu;

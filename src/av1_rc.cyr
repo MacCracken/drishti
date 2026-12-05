@@ -51,6 +51,12 @@
 #     the window, when the clip's length is not told, is the buffer's pictures (at least 12). A HARD LIMIT keeps the
 #     buffer from running dry: after the plan's choice, the qindex rises — past the step clamp, to the range's top —
 #     until the picture's own prediction is at most half the fullness, so a picture twice its prediction still fits.
+#     A scene cut is coded as an inter frame of intra blocks, and on natural pictures one costs three times or more
+#     its prediction (bite 5). So the encoder measures each CBR picture before it keeps it: one that would run the
+#     buffer dry is coded again at av1_rc_recode_q's qindex — libaom's good-quality recode loop does the same with a
+#     frame over its size limit (encode_with_recode_loop, recode_loop_test); its real-time CBR instead raises the
+#     qindex of a scene change its source detector flags, before coding it (av1_encodedframe_overshoot_cbr). A
+#     discarded attempt teaches the controller nothing.
 #   - CQ (AV1RC_CQ) is VBR with a FLOOR, libaom's AOM_CQ: no qindex below it (held within the range). The target is
 #     a ceiling then: where the floor binds, the clip spends less.
 #
@@ -209,15 +215,15 @@ enum Av1RcConst {
 # curvature C and the slope B of log2( bits / pixel ) over log2( step ), per frame type; a key frame's scale before
 # any is measured; an inter frame's scale over a key frame's. Functions: an enum takes no negative literal.
 fn av1_rc_model_c(t): i64 {
-    if (t == AV1RC_KEY) { return 0 - 5396; }
-    return 0 - 6091;
+    if (t == AV1RC_KEY) { return 0 - 5757; }
+    return 0 - 5928;
 }
 fn av1_rc_model_b(t): i64 {
-    if (t == AV1RC_KEY) { return 8181; }
-    return 7519;
+    if (t == AV1RC_KEY) { return 10870; }
+    return 3126;
 }
-fn av1_rc_model_s0(): i64 { return 126834; }
-fn av1_rc_model_ki(): i64 { return 0 - 24352; }
+fn av1_rc_model_s0(): i64 { return 105131; }
+fn av1_rc_model_ki(): i64 { return 0 - 7956; }
 # the model's shape at step log L (Q16, L >= 0): B[ t ] * L + C[ t ] * L^2
 fn av1_rc_shape(t, l): i64 {
     return ((av1_rc_model_b(t) * l) >>> 16) + ((av1_rc_model_c(t) * ((l * l) >> 16)) >>> 16);
@@ -464,6 +470,27 @@ fn av1_rc_pick(r, t, bd, npix): i64 {
         while ((q < load64(r + AV1RC_QMAX)) && (av1_rc_bits(r, t, q, bd, lnpix) > cap)) { q = q + 1; }
     }
     return q;
+}
+
+# THE RECODE (CBR, bite 5): a picture of type t coded at qindex q in bits bits is kept when the buffer holds it (bits at
+# most the fullness), or when q is the range's top already; otherwise it is coded again at the smallest qindex above q
+# whose prediction FROM THIS ATTEMPT — log2( bits ) moved along the model's shape from q — is at most half the
+# fullness (the hard limit's margin), the range's top at most. Returns q to keep it, the qindex to code it again at
+# otherwise. Each attempt's qindex is higher, so a picture is coded at most qmax - q + 1 times; the encoder stops
+# sooner (AV1ENC_RECODE_MAX).
+fn av1_rc_recode_q(r, t, q, bits, bd): i64 {
+    if (load64(r + AV1RC_MODE) != AV1RC_CBR) { return q; }
+    var full = av1_rc_fullness(r);
+    if (bits <= full) { return q; }
+    var qmax = load64(r + AV1RC_QMAX);
+    if (q >= qmax) { return q; }
+    var cap = full / 2;
+    if (cap < 1) { return qmax; }   # nothing fits: the range's top
+    var lb = av1_rc_log2(bits) - av1_rc_shape(t, av1_rc_lq(q, bd));
+    var lc = av1_rc_log2(cap);
+    var q2 = q + 1;
+    while ((q2 < qmax) && ((lb + av1_rc_shape(t, av1_rc_lq(q2, bd))) > lc)) { q2 = q2 + 1; }
+    return q2;
 }
 
 # the model's scale a frame of type t measures: coded at qindex q in bits bits (fewer than one measures as one:

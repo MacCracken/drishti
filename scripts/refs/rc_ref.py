@@ -108,26 +108,32 @@ def check_fixed_point():
 KEY, INTER = 0, 1
 # the model's constants (Q16): curvature C and slope B of log2( bits / pixel ) over log2( step ) per frame type, a key
 # frame's prior scale, an inter frame's scale over a key frame's — model_fit( )'s, from CURVES (asserted in main)
-MODEL_C = (-5396, -6091)
-MODEL_B = (8181, 7519)
-MODEL_S0 = 126834
-MODEL_KI = -24352
+MODEL_C = (-5757, -5928)
+MODEL_B = (10870, 3126)
+MODEL_S0 = 105131
+MODEL_KI = -7956
 GAIN_KEY = 32768            # a later key frame: half way
 GAIN1 = 32768               # the first inter frame: half way from the prior
 DELAY0, DELAY_MAX = 10, 30  # the inter follower's delay, growing a frame at a time
 STEP_MAX = 21098            # log2( 5/4 ) in Q16: rav1e's per-frame clamp on its base quantizer
 VBR, CBR, CQ = 0, 1, 2      # the modes (bite 4)
 BUFMS0, INITMS0 = 6000, 4000  # CBR's buffer until set: libaom's rc_buf_sz, rc_buf_initial_sz
+RECODE_MAX = 8              # CBR: a picture's attempts the encoder discards at most (bite 5)
 WIN_MIN, WIN_MAX = 12, 1 << 20
 BITS_MAX = 1 << 40
 TAN = [0, 358, 722, 1098, 1491, 1910, 2365, 2868, 3437, 4096, 4881, 5850, 7094, 8784, 11254, 15286, 23230, 46817]
 
 
-# THE MEASURED RATE CURVES the model is fitted to (0.8.10 bite 3): enc-check at qindex Q, 176x144 4:2:0 8-bit,
-# blocks 16x16, the first picture's bits and the mean of the others', per (set, source): (Q, key bits, inter mean).
-# Sets: 'd96 17' motion and references decided, 17 pictures (another natural clip); 'd0' deciding nothing, 17;
-# 'd96 64' motion and references, 64; 'all 6' everything decided (262143), 6. Sources: natural pictures, a testsrc2
-# pan, a mandelbrot pan (ffmpeg, scroll=horizontal=0.013:vertical=0.006).
+# THE MEASURED RATE CURVES the model is fitted to (0.8.10 bite 3; three natural curves re-measured in bite 5):
+# enc-check at qindex Q, 176x144 4:2:0 8-bit, blocks 16x16, the first picture's bits and the mean of the others', per
+# (set, source): (Q, key bits, inter mean). Sets: 'd96 17' motion and references decided, 17 pictures; 'd0' deciding
+# nothing, 17; 'd96 64' motion and references, 64; 'all 6' everything decided (262143), 6. Sources: natural pictures
+# (libaom's published av1-1-b8-02-allintra as aomdec decodes it, scaled to 176x144: a montage of short shots, a cut
+# every 3 to 6 pictures; for 64 pictures its 39 forward, then back from the 38th), a testsrc2 pan, a mandelbrot pan
+# (ffmpeg, scroll=horizontal=0.013:vertical=0.006). Bite 3 measured the natural curves of 'd0', 'd96 64' and 'all 6'
+# on that decode UNSCALED — 352x288 pictures read as 176x144, four strips of one to each picture — and fitted the
+# model to them; bite 5 measured them again. Every set's key frame at Q is then the same picture coded the same way,
+# and its bits agree across the sets that decide the same for it ('d96 17', 'd0', 'd96 64').
 CURVES = [
     ('d96 17', 'nat', [
         (16, 89328, 77360.5), (32, 69680, 55912.0), (48, 58360, 44814.0), (64, 50328, 37300.0), (80, 44248, 32134.5),
@@ -148,10 +154,10 @@ CURVES = [
         1632, 601.5)
     ]),
     ('d0', 'nat', [
-        (16, 177184, 184910.0), (32, 143128, 150729.0), (48, 121760, 129104.0), (64, 105840, 113120.5), (80, 94216,
-        100785.0), (96, 84352, 90416.5), (112, 70416, 75332.0), (128, 57496, 61967.5), (144, 47216, 50705.5), (160,
-        36864, 39767.0), (176, 28080, 30290.0), (192, 20936, 22445.5), (208, 15184, 16274.0), (224, 11600, 11716.5),
-        (240, 8360, 8230.0), (255, 5896, 5884.0)
+        (16, 89328, 103712.0), (32, 69680, 77750.0), (48, 58360, 63790.5), (64, 50328, 54246.0), (80, 44248, 47361.5),
+        (96, 39352, 41729.0), (112, 32432, 33963.0), (128, 26320, 27259.5), (144, 20936, 21817.0), (160, 15968,
+        16566.5), (176, 11432, 12070.5), (192, 7944, 8410.5), (208, 5368, 5682.0), (224, 3424, 3802.5), (240, 2280,
+        2463.5), (255, 1576, 1656.5)
     ]),
     ('d0', 'pan', [
         (16, 78560, 106979.5), (32, 63064, 85298.5), (48, 53760, 72568.0), (64, 47216, 63665.5), (80, 42352, 57026.5),
@@ -166,10 +172,10 @@ CURVES = [
         1534.5), (255, 1632, 1039.0)
     ]),
     ('d96 64', 'nat', [
-        (16, 177184, 121894.9), (32, 143128, 93719.7), (48, 121760, 77785.4), (64, 105840, 66654.0), (80, 94216,
-        58628.8), (96, 84352, 52066.9), (112, 70416, 42914.8), (128, 57496, 35133.3), (144, 47216, 28855.0), (160,
-        36864, 22687.9), (176, 28080, 17296.6), (192, 20936, 13006.1), (208, 15184, 9555.2), (224, 11600, 7009.5), (240,
-        8360, 5011.3), (255, 5896, 3438.0)
+        (16, 89328, 81315.3), (32, 69680, 58249.4), (48, 58360, 46400.5), (64, 50328, 38295.9), (80, 44248, 32895.0),
+        (96, 39352, 28436.1), (112, 32432, 22237.7), (128, 26320, 17471.6), (144, 20936, 13835.3), (160, 15968,
+        10320.3), (176, 11432, 7455.5), (192, 7944, 5314.3), (208, 5368, 3754.9), (224, 3424, 2675.0), (240, 2280,
+        1851.7), (255, 1576, 1262.9)
     ]),
     ('d96 64', 'pan', [
         (16, 78560, 50410.9), (32, 63064, 39291.4), (48, 53760, 33218.5), (64, 47216, 28689.0), (80, 42352, 25504.1),
@@ -184,10 +190,10 @@ CURVES = [
         1632, 595.7)
     ]),
     ('all 6', 'nat', [
-        (16, 148048, 133683.2), (32, 117632, 103550.4), (48, 102192, 85824.0), (64, 88816, 73305.6), (80, 81016,
-        64200.0), (96, 72384, 56793.6), (112, 60920, 46260.8), (128, 49192, 37492.8), (144, 40432, 29873.6), (160,
-        30480, 22779.2), (176, 21888, 16825.6), (192, 15576, 11760.0), (208, 10224, 7993.6), (224, 6704, 4988.8), (240,
-        4576, 3038.4), (255, 2824, 1712.0)
+        (16, 77944, 54905.6), (32, 59488, 38539.2), (48, 50136, 29777.6), (64, 43032, 24035.2), (80, 38592, 20342.4),
+        (96, 34408, 17353.6), (112, 28944, 12960.0), (128, 24208, 9566.4), (144, 20000, 7177.6), (160, 15840, 4921.6),
+        (176, 12440, 3484.8), (192, 8976, 2179.2), (208, 6032, 1481.6), (224, 4008, 1014.4), (240, 2336, 665.6), (255,
+        1312, 452.8)
     ]),
     ('all 6', 'pan', [
         (16, 35824, 44372.8), (32, 30280, 33804.8), (48, 26432, 28209.6), (64, 23584, 24033.6), (80, 21720, 21318.4),
@@ -354,6 +360,25 @@ class Controller:
                 q += 1
         return q
 
+    def recode_q(self, t, q, bits):
+        """THE RECODE (CBR, bite 5): q to keep an attempt of bits bits at q (the buffer holds it, or q is the range's
+        top), else the smallest qindex above q whose prediction from the attempt — log2( bits ) moved along the model's
+        shape — is at most half the fullness, the range's top at most."""
+        if self.mode != CBR:
+            return q
+        full = self.fullness()
+        if bits <= full or q >= self.qmax:
+            return q
+        cap = tdiv(full, 2)
+        if cap < 1:
+            return self.qmax
+        lb = log2_q16(bits) - self.shape(t, self.lq(q))
+        lc = log2_q16(cap)
+        q2 = q + 1
+        while q2 < self.qmax and lb + self.shape(t, self.lq(q2)) > lc:
+            q2 += 1
+        return q2
+
     def measure(self, t, q, bits):
         return log2_q16(bits) - log2_q16(self.npix) - self.shape(t, self.lq(q))
 
@@ -403,9 +428,11 @@ class Controller:
 
 def encode_like(ctl, sizes_of, types):
     """the encoder's loop: picture k of type types[k] at the controller's choice, its bits sizes_of(k, q); the first
-    key frame twice (the trial). Returns each picture's qindex, and the trial (q, bits)."""
+    key frame twice (the trial); a CBR picture that would run the buffer dry coded again (recode_q), each discarded
+    attempt (k, q, bits) kept in ctl.recodes. Returns each picture's qindex, and the trial (q, bits)."""
     qs = []
     trial = None
+    ctl.recodes = []
     for k, t in enumerate(types):
         q = ctl.pick(t)
         if k == 0 and t == KEY:
@@ -414,6 +441,13 @@ def encode_like(ctl, sizes_of, types):
             ctl.calibrate(q, tb)
             q = ctl.pick(t)
         b = sizes_of(k, q)
+        n = 0
+        while n < RECODE_MAX:
+            q2 = ctl.recode_q(t, q, b)
+            if q2 <= q:
+                break
+            ctl.recodes.append((k, q, b))
+            q, b, n = q2, sizes_of(k, q2), n + 1
         ctl.update(t, q, b)
         qs.append(q)
     return qs, trial
@@ -475,6 +509,8 @@ def size_of(ac, kind, k, q):
         return 8000 if kk == 0 else 1200000 // (a + 12)
     if kind == 7:      # fifteen cheap inter frames, then dear ones: CBR's buffer fills past its size, then drains
         return (60000 if kk == 0 else (20000 if kk < 16 else 3000000)) // (a + 8)
+    if kind == 8:      # a scene cut at picture 12: that one picture six times dearer (bite 5)
+        return (3000000 if kk == 0 else (4800000 if kk == 12 else 800000)) // (a + 10)
     # kind 5: a scene that turns 8x cheaper at picture 6 and back at 11: the clamp, both ways
     base = 2500000 if kk == 0 else (150000 if 6 <= kk < 11 else 1200000)
     return base // (a + 12)
@@ -504,6 +540,9 @@ SCENARIOS = [
      [KEY] + [INTER] * 27, dict(mode=CBR, buf_ms=500, init_ms=250)),
     ('J CQ, the floor at 60', 8, 176, 144, 400000, 30, 1, 1, 255, 24, 1, [KEY] + [INTER] * 23,
      dict(mode=CQ, floor=60)),
+    # bite 5
+    ('K CBR, a scene cut at picture 12 through a 200 ms buffer: coded again', 8, 176, 144, 300000, 30, 1, 1, 255, 24,
+     8, [KEY] + [INTER] * 23, dict(mode=CBR, buf_ms=200, init_ms=100)),
 ]
 
 
@@ -528,15 +567,27 @@ def ivf_sizes(path):
 
 
 def replay(ac, args):
-    """--replay BPS FPSN FPSD QMIN QMAX W H BD TRIAL_BITS IVF: the controller over a stream's own sizes (its temporal
-    units, the clip's length told as av1_encoder_encode_ivf tells it), the trial's bits from enc-check. Prints three
-    lines: the trial's qindex; each picture's, space-separated; the stream's bits (its temporal units')."""
+    """--replay BPS FPSN FPSD QMIN QMAX W H BD TRIAL_BITS IVF [MODE BUFMS INITMS FLOOR [RECODES]]: the controller over a
+    stream's own sizes (its temporal units, the clip's length told as av1_encoder_encode_ivf tells it), the trial's
+    bits from enc-check, and (bite 5) the attempts CBR discarded, from enc-check's RC recode lines: RECODES is
+    'k:q:bits,...' in the order coded, or '-' for none. Prints five lines: the trial's qindex; each picture's,
+    space-separated; the stream's bits (its temporal units'); the buffer's underflows and its lowest fullness; and
+    'recodes N' — with ' MISMATCH ...' when an attempt is not at the qindex the controller had come to, or a picture
+    was kept that the controller would have coded again."""
     bps, fn, fd, qmin, qmax, w, h, bd, tbits = (int(v) for v in args[:9])
     sizes = ivf_sizes(args[9])
     mode, buf_ms, init_ms, floor = (int(v) for v in args[10:14]) if len(args) >= 14 else (VBR, BUFMS0, INITMS0, 0)
+    recs = {}
+    nrec = 0
+    if len(args) >= 15 and args[14] != '-':
+        for item in args[14].split(','):
+            k, q, b = (int(v) for v in item.split(':'))
+            recs.setdefault(k, []).append((q, b))
+            nrec += 1
     ctl = Controller(ac, bd, w, h, bps, fn, fd, qmin, qmax, len(sizes), mode, buf_ms, init_ms, floor)
     out = []
     tq = None
+    bad = ''
     for k, b in enumerate(sizes):
         t = KEY if k == 0 else INTER
         q = ctl.pick(t)
@@ -544,8 +595,18 @@ def replay(ac, args):
             tq = q
             ctl.calibrate(q, tbits)
             q = ctl.pick(t)
+        att = recs.get(k, [])
+        for i, (aq, ab) in enumerate(att):
+            q2 = ctl.recode_q(t, q, ab)
+            if not bad and (aq != q or q2 <= q):
+                bad = ' MISMATCH picture %d attempt %d at %d (the controller at %d, then %d)' % (k, i, aq, q, q2)
+            q = q2
+        if not bad and len(att) < RECODE_MAX and ctl.recode_q(t, q, b) != q:
+            bad = ' MISMATCH picture %d kept at %d (%d bits): it would be coded again' % (k, q, b)
         ctl.update(t, q, b)
         out.append(q)
+    if not bad and set(recs) - set(range(len(sizes))):
+        bad = ' MISMATCH attempts for a picture the stream does not have'
     print(tq)
     print(' '.join(str(q) for q in out))
     print(sum(sizes))
@@ -559,6 +620,7 @@ def replay(ac, args):
         lo = min(lo, full)
         full = min(full + ctl.bpt, ctl.bps * buf_ms // 1000)
     print('%d %d' % (under, lo))
+    print('recodes %d%s' % (nrec, bad))
 
 
 def main():
@@ -593,23 +655,42 @@ def main():
     print('floor: key scale %d, inter %d, the pick %d' % (ctl.S[0], ctl.S[1], ctl.pick(KEY)))
     # a tie: the budget exactly half way between two qindices' window predictions keeps the higher (cheaper)
     ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0)
-    ctl.off = 911667
+    ctl.off = 665944
     lnp = log2_q16(176 * 144)
-    t99 = ctl.bits(KEY, 99, lnp) + 59 * ctl.bits(INTER, 99, lnp)
-    t100 = ctl.bits(KEY, 100, lnp) + 59 * ctl.bits(INTER, 100, lnp)
-    assert t99 - (60 * ctl.bpt + ctl.off) == (60 * ctl.bpt + ctl.off) - t100
-    print('tie: off 911667, window 99 -> %d, 100 -> %d, the pick %d' % (t99, t100, ctl.pick(KEY)))
-    # bite 4: CBR's hard limit at an exact tie (the fullness / 2 a key frame's prediction at 215 exactly: kept), and
+    t95 = ctl.bits(KEY, 95, lnp) + 59 * ctl.bits(INTER, 95, lnp)
+    t96 = ctl.bits(KEY, 96, lnp) + 59 * ctl.bits(INTER, 96, lnp)
+    assert t95 - (60 * ctl.bpt + ctl.off) == (60 * ctl.bpt + ctl.off) - t96
+    print('tie: off 665944, window 95 -> %d, 96 -> %d, the pick %d' % (t95, t96, ctl.pick(KEY)))
+    # bite 4: CBR's hard limit at an exact tie (the plan alone picks 197; the limit climbs to 201, where the fullness
+    # / 2 is a key frame's prediction exactly: kept), and
     # what VBR and CBR keep of 70 pictures of nothing (VBR every bit; CBR its buffer's room, 6 s - 4 s at 300 kb/s)
     ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0, mode=CBR)
-    ctl.off = -1187478
-    print('cbr tie: fullness %d, a key frame at 215 %d bits, the pick %d' % (
-        ctl.fullness(), ctl.bits(KEY, 215, log2_q16(176 * 144)), ctl.pick(KEY)))
+    ctl.off = -1186590
+    print('cbr tie: fullness %d, a key frame at 201 %d bits, the pick %d' % (
+        ctl.fullness(), ctl.bits(KEY, 201, log2_q16(176 * 144)), ctl.pick(KEY)))
     for mode in (VBR, CBR):
         ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0, mode=mode)
         for _ in range(70):
             ctl.update(INTER, 100, 0)
         print('70 empty pictures, mode %d: off %d' % (mode, ctl.off))
+    # bite 5: the recode at its edges. A 200 ms buffer at 100 holds 30000 bits: a picture of exactly that is kept, one
+    # bit more is coded again; at the range's top it is kept, VBR keeps everything, and with nothing left (a fullness
+    # of 1, half of it 0) the range's top. 31348 bits at 60 move to 125 at exactly the log of half the fullness: kept
+    ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0, mode=CBR, buf_ms=200, init_ms=100)
+    print('recode: fullness %d; at 60, 30000 bits -> %d, 30001 -> %d, 90000 -> %d; 10^9 at 255 -> %d' % (
+        ctl.fullness(), ctl.recode_q(INTER, 60, 30000), ctl.recode_q(INTER, 60, 30001), ctl.recode_q(INTER, 60, 90000),
+        ctl.recode_q(INTER, 255, 10 ** 9)))
+    lb = log2_q16(31348) - ctl.shape(INTER, ctl.lq(60))
+    assert lb + ctl.shape(INTER, ctl.lq(125)) == log2_q16(tdiv(ctl.fullness(), 2))
+    assert ctl.recode_q(INTER, 60, 31348) == 125
+    print('recode tie: 31348 bits at 60 -> %d (log2 of half the fullness exactly)' % ctl.recode_q(INTER, 60, 31348))
+    ctl.qmax = 150
+    print('recode, the range [ 1, 150 ]: 90000 bits at 60 -> %d (its top)' % ctl.recode_q(INTER, 60, 90000))
+    ctl.qmax = 255
+    ctl.off = -29999
+    print('recode: fullness %d, 2 bits at 60 -> %d; VBR, 10^9 bits at 60 -> %d' % (
+        ctl.fullness(), ctl.recode_q(INTER, 60, 2), Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0).recode_q(
+            INTER, 60, 10 ** 9)))
     # an absurd measurement: a key frame of 2^62 - 1 bits at qindex 255. Every prediction is held at 2^40, so the
     # window's sum (12 pictures here) never wraps, and nothing fits the budget: the range's top
     ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0)
@@ -622,6 +703,8 @@ def main():
         print('  trial q %d bits %d' % trial)
         print('  q  %s' % ' '.join(str(q) for q in qs))
         print('  after: scales %d %d, off %d, delay %d' % (ctl.S[0], ctl.S[1], ctl.off, ctl.delay))
+        if ctl.recodes:
+            print('  recodes: %s' % ' '.join('%d:%d:%d' % r for r in ctl.recodes))
 
 
 if __name__ == '__main__':
