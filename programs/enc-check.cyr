@@ -2,7 +2,8 @@
 # the standalone .ivf for make conformance to decode with aomdec, dav1d and drishti.
 #
 # I/O contract (fixed paths, as the other harness programs):
-#   IN   build/enc-input.cfg   ASCII "W H BITDEPTH FORMAT QINDEX BLOCK SB [DECIDE [FRAMES [RC [BPS [BUF INIT]]]]]":
+#   IN   build/enc-input.cfg   ASCII "W H BITDEPTH FORMAT QINDEX BLOCK SB [DECIDE [FRAMES [RC [BPS [BUF INIT
+#                              [KEYINT]]]]]]":
 #                              FORMAT 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4; BLOCK the block size (3 = 8x8, 6 = 16x16,
 #                              9 = 32x32, 12 = 64x64, 15 = 128x128); SB the superblock size, 64 or 128; DECIDE what
 #                              the encoder decides
@@ -17,7 +18,8 @@
 #                              controller to spend BPS bits a second at 30 pictures a second (av1_encoder_set_bitrate;
 #                              bite 3: QINDEX is then unused); 3 the same through a buffer of BUF ms starting INIT ms
 #                              full (av1_encoder_set_buffer; 6000 and 4000 when not given; bite 4); 4 the same never
-#                              below QINDEX (bite 4)
+#                              below QINDEX (bite 4); KEYINT a key frame every KEYINT pictures
+#                              (av1_encoder_set_key_interval; 0, the default, none after the first; bite 6)
 #   IN   build/enc-input.yuv   the pictures, each planar in the `aomdec --rawvideo` layout: Y, then U and V (none for
 #                              monochrome), each its visible rectangle, one byte per sample at 8 bits and two
 #                              little-endian at 10 / 12
@@ -37,12 +39,18 @@
 #     every frame, the key frame too, how many code a deblocking level, how many a CDEF strength and how many restore a
 #     plane; in those, the restoration units coded with the Wiener filter, with the self-guided filter, and the planes
 #     whose frame type is RESTORE_SWITCHABLE; and the cells of an inter block whose motion mode is OBMC, of one whose
-#     motion mode is LOCALWARP, from the decoder's grid), and "QIDX <q0> <q1> ..." (each frame's base_q_idx, as the
-#     decoder reads its header),
+#     motion mode is LOCALWARP, from the decoder's grid; then icells_eq=<1|0>, 1 when every inter frame's intra cells
+#     — RefFrame[ 0 ] INTRA_FRAME, from the decoder's grid — are the count the encoder's scene cut gate read for that
+#     picture, av1_encoder_intra_cells: the stream holds the gate to what was coded; bite 6), "QIDX <q0> <q1> ..."
+#     (each frame's base_q_idx, as the decoder reads its header) and "KEYS <k> ..." (the pictures it reads as
+#     KEY_FRAMEs; bite 6),
 #     with RC 2..4 "RC trial_q=<q> trial_bits=<n>" (the controller's trial: the qindex the first picture was first coded
 #     at to calibrate it, and its bits — what no temporal unit carries, and a replay of the controller needs), and
 #     before everything, as each picture is coded, "RC recode pic=<k> q=<q> bits=<n>" for each attempt picture k
 #     discarded (RC 3: it would have run the buffer dry; bite 5) — again what a replay needs and no stream carries,
+#     and "KEY trial pic=<k> q=<q> inter_bits=<n> inter_sse=<n> key_bits=<n> key_sse=<n> kept=<1|0>" for each picture
+#     coded as a key frame too (DECIDE 262144, a scene cut; bite 6): the qindex both attempts were coded at (before any
+#     CBR recode), their bits and squared errors, and 1 when the key frame was kept,
 #     "RD sse=<n> samples=<n> peak=<n> inter_sse=<n> inter_samples=<n> inter_size=<n>" (the reconstructions' squared
 #     error over every visible sample of every plane of every picture, the sample count, the largest sample value: a
 #     PSNR; then the same over the pictures after the first, and the bytes of their temporal units: the inter frames'
@@ -52,7 +60,7 @@
 #       through the streaming decoder), outputs exactly the reconstruction the encoder returned for every picture —
 #       the script then holds that output to aomdec's and dav1d's.
 #     lossless_exact (QINDEX 0, RC 0 or 1 only): every reconstruction is its input picture, sample for sample.
-# Exit 0 when the stream was written and every check printed holds.
+# Exit 0 when the stream was written and every check printed holds (icells_eq too: SUMMARY ok needs it).
 #
 # Build: cyrius build programs/enc-check.cyr build/drishti-enc-check
 
@@ -205,6 +213,8 @@ fn ec_modes(tu, n, w, h, has_uv): i64 {
 # temporal unit decoded by the decoder's own pieces against the reference state the frames before it left
 # (av1_frame_parse_uncompressed_header, av1_frame_dec_new / _set_inter / _group, the grids of its tile, the frame end
 # and av1_dpb_update), its RefFrame[0], YModes, Skips and motion vector grids counted over the frame's MI cells.
+var Ec_ICells = 0;     # 64 i64: each picture's av1_encoder_intra_cells after it was coded (FRAMES' limit)
+var Ec_ICellsEq = 1;   # 0 once a decoded inter frame's intra cells are not that count (ec_inter)
 fn ec_inter(ivf, n): i64 {
     var e = 0;
     var r = dr_ivf_reader_init(ivf, n, &e);
@@ -240,6 +250,8 @@ fn ec_inter(ivf, n): i64 {
     var nref = alloc(8 * 8);   # cells per RefFrame[ 0 ], 0 (intra) .. 7 (ALTREF_FRAME)
     var qs = alloc(64 * 8);    # each frame's base_q_idx (64 frames at most: FRAMES' limit)
     var nq = 0;
+    var keys = alloc(64 * 8);  # the pictures coded as KEY_FRAMEs (bite 6)
+    var nkeys = 0;
     var ri = 0;
     while (ri < 8) { store64(nref + (ri * 8), 0); ri = ri + 1; }
     var pp = 0;
@@ -258,6 +270,10 @@ fn ec_inter(ivf, n): i64 {
                 if (nq < 64) {
                     store64(qs + (nq * 8), av1_fh_base_q_idx(fh));
                     nq = nq + 1;
+                }
+                if ((av1_fh_frame_type(fh) == AV1_KEY_FRAME) && (nkeys < 64)) {
+                    store64(keys + (nkeys * 8), k);
+                    nkeys = nkeys + 1;
                 }
                 var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
                 var fdc = av1_frame_dec_new(seq, fh, &e);
@@ -302,13 +318,14 @@ fn ec_inter(ivf, n): i64 {
                 }
                 if ((k > 0) && (av1_fh_frame_type(fh) == AV1_INTER_FRAME)) {
                     nint = nint + 1;
+                    var nin = 0;
                     var rr = 0;
                     while (rr < av1_fh_mi_rows(fh)) {
                         var cc = 0;
                         while (cc < av1_fh_mi_cols(fh)) {
                             cells = cells + 1;
                             var rf = av1_grid_get(tile, AV1TILE_REF0S, rr, cc);
-                            if (rf > AV1_INTRA_FRAME) { ninter = ninter + 1; }
+                            if (rf > AV1_INTRA_FRAME) { ninter = ninter + 1; } else { nin = nin + 1; }
                             if ((rf >= 0) && (rf < 8)) { store64(nref + (rf * 8), load64(nref + (rf * 8)) + 1); }
                             var ym = av1_grid_get(tile, AV1TILE_YMODES, rr, cc);
                             if (ym == AV1_GLOBALMV) { ngm = ngm + 1; }
@@ -343,6 +360,7 @@ fn ec_inter(ivf, n): i64 {
                         }
                         rr = rr + 1;
                     }
+                    if ((k < 64) && (nin != load64(Ec_ICells + (k * 8)))) { Ec_ICellsEq = 0; }
                 }
                 var frame = av1_frame_dec_finish(fdc, &e);
                 if (frame == 0) { ec_puts("INTER unreadable\n"); return 0; }
@@ -409,12 +427,22 @@ fn ec_inter(ivf, n): i64 {
     ec_putn(nobmc);
     ec_puts(" warp=");
     ec_putn(nwarp);
+    ec_puts(" icells_eq=");
+    ec_putn(Ec_ICellsEq);
     ec_puts("\n");
     ec_puts("QIDX");
     var qi = 0;
     while (qi < nq) {
         ec_puts(" ");
         ec_putn(load64(qs + (qi * 8)));
+        qi = qi + 1;
+    }
+    ec_puts("\n");
+    ec_puts("KEYS");
+    qi = 0;
+    while (qi < nkeys) {
+        ec_puts(" ");
+        ec_putn(load64(keys + (qi * 8)));
         qi = qi + 1;
     }
     ec_puts("\n");
@@ -429,10 +457,10 @@ fn main(): i64 {
     if (av1_tables_init() != DR_OK) { ec_puts("SUMMARY oom\n"); return 1; }
     var cbuf = alloc(256);
     var cn = file_read_all("build/enc-input.cfg", cbuf, 255);
-    var cfg = alloc(13 * 8);
+    var cfg = alloc(14 * 8);
     var nc = 0;
-    if (cn > 0) { nc = ec_parse(cbuf, cn, cfg, 13); }
-    if ((nc < 7) || (nc > 13) || (nc == 12)) { ec_puts("SUMMARY bad-cfg\n"); return 1; }
+    if (cn > 0) { nc = ec_parse(cbuf, cn, cfg, 14); }
+    if ((nc < 7) || (nc > 14) || (nc == 12)) { ec_puts("SUMMARY bad-cfg\n"); return 1; }
     var decide = 0;
     if (nc >= 8) { decide = load64(cfg + 56); }
     var nfr = 1;
@@ -462,6 +490,7 @@ fn main(): i64 {
     }
     var e = 0;
     var srcs = alloc(nfr * 8);
+    Ec_ICells = alloc(64 * 8);
     var f = 0;
     while (f < nfr) {
         var sf = dr_frame_new(w, h, np, subx, suby, bd, 8, &e);
@@ -513,7 +542,10 @@ fn main(): i64 {
     if ((tbps != 0) && (av1_encoder_set_bitrate(enc, tbps, 30, 1) != DR_OK)) {
         ec_puts("SUMMARY bad-cfg\n"); return 1;
     }
-    if ((nc == 13) && (av1_encoder_set_buffer(enc, load64(cfg + 88), load64(cfg + 96)) != DR_OK)) {
+    if ((nc >= 13) && (av1_encoder_set_buffer(enc, load64(cfg + 88), load64(cfg + 96)) != DR_OK)) {
+        ec_puts("SUMMARY bad-cfg\n"); return 1;
+    }
+    if ((nc == 14) && (av1_encoder_set_key_interval(enc, load64(cfg + 104)) != DR_OK)) {
         ec_puts("SUMMARY bad-cfg\n"); return 1;
     }
     if (av1_encoder_set_rc(enc, rcm) != DR_OK) { ec_puts("SUMMARY bad-cfg\n"); return 1; }
@@ -546,6 +578,30 @@ fn main(): i64 {
             ec_putn(rb);
             ec_puts("\n");
             ri = ri + 1;
+        }
+        var kq = 0;
+        var kib = 0;
+        var kis = 0;
+        var kkb = 0;
+        var kks = 0;
+        var icn = 0;
+        store64(Ec_ICells + (f * 8), av1_encoder_intra_cells(enc, &icn));   # what the gate read (FRAMES <= 64)
+        if (av1_encoder_cut_trial(enc, &kq, &kib, &kis, &kkb, &kks)) {
+            ec_puts("KEY trial pic=");
+            ec_putn(f);
+            ec_puts(" q=");
+            ec_putn(kq);
+            ec_puts(" inter_bits=");
+            ec_putn(kib);
+            ec_puts(" inter_sse=");
+            ec_putn(kis);
+            ec_puts(" key_bits=");
+            ec_putn(kkb);
+            ec_puts(" key_sse=");
+            ec_putn(kks);
+            ec_puts(" kept=");
+            ec_putn(av1_encoder_last_key(enc));
+            ec_puts("\n");
         }
         if (dr_ivf_write_frame(iw, tu, tn, f) != DR_OK) { ec_puts("SUMMARY write-failed\n"); return 1; }
         f = f + 1;
@@ -640,7 +696,7 @@ fn main(): i64 {
     ec_puts(" lossless_exact=");
     if (exact < 0) { ec_puts("-"); } else { ec_putn(exact); }
     ec_puts("\n");
-    if ((same == 1) && (exact != 0)) { ec_puts("SUMMARY ok\n"); return 0; }
+    if ((same == 1) && (exact != 0) && (Ec_ICellsEq == 1)) { ec_puts("SUMMARY ok\n"); return 0; }
     ec_puts("SUMMARY check-failed\n");
     return 1;
 }

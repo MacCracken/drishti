@@ -275,7 +275,7 @@ def tdiv(a, b):
 
 class Controller:
     def __init__(self, ac, bd, w, h, bps, fps_num, fps_den, qmin=1, qmax=255, left=0, mode=VBR, buf_ms=BUFMS0,
-                 init_ms=INITMS0, floor=0):
+                 init_ms=INITMS0, floor=0, keyint=0):
         self.ac, self.bd = ac, bd
         self.npix = w * h
         self.bpt = bps * fps_den // fps_num
@@ -295,6 +295,8 @@ class Controller:
         self.buf_ms, self.init_ms = buf_ms, init_ms
         self.floor = floor
         self.bps = bps
+        self.keyint = keyint    # bite 6: a key frame every keyint pictures (0: none), which the plan counts
+        self.since = 0          # ...and the next picture's distance from the last key frame
 
     def buf_bits(self):
         return self.bps * self.buf_ms // 1000
@@ -323,10 +325,19 @@ class Controller:
             w = max(w, WIN_MIN)
         return min(w, WIN_MAX)
 
+    def window_keys(self, t, w):
+        """the window's key frames (bite 6): this one when it is, and the interval's ahead — the pictures j = 1 .. w - 1
+        after it whose distance d0 + j from the last key frame is a multiple of the interval"""
+        nk = 1 if t == KEY else 0
+        d0 = 0 if t == KEY else self.since
+        if self.keyint > 0:
+            nk += (d0 + w - 1) // self.keyint - d0 // self.keyint
+        return nk
+
     def pick(self, t):
         lnpix = log2_q16(self.npix)
         w = self.window()
-        nk = 1 if t == KEY else 0
+        nk = self.window_keys(t, w)
         ni = w - nk
         budget = max(w * self.bpt + self.off, w * 8)
         lo, hi = self.qmin, self.qmax
@@ -424,6 +435,7 @@ class Controller:
         if self.left > 0:
             self.left -= 1
         self.qprev = q
+        self.since = 1 if t == KEY else self.since + 1
 
 
 def encode_like(ctl, sizes_of, types):
@@ -511,6 +523,10 @@ def size_of(ac, kind, k, q):
         return (60000 if kk == 0 else (20000 if kk < 16 else 3000000)) // (a + 8)
     if kind == 8:      # a scene cut at picture 12: that one picture six times dearer (bite 5)
         return (3000000 if kk == 0 else (4800000 if kk == 12 else 800000)) // (a + 10)
+    if kind == 9:      # a key frame every 10 pictures, five times an inter frame (bite 6)
+        return (5000000 if kk % 10 == 0 else 1000000 + 9000 * (kk % 10)) // (a + 8)
+    if kind == 10:     # a key frame every 8 pictures (bite 6)
+        return (4000000 if kk % 8 == 0 else 700000) // (a + 10)
     # kind 5: a scene that turns 8x cheaper at picture 6 and back at 11: the clamp, both ways
     base = 2500000 if kk == 0 else (150000 if 6 <= kk < 11 else 1200000)
     return base // (a + 12)
@@ -543,7 +559,17 @@ SCENARIOS = [
     # bite 5
     ('K CBR, a scene cut at picture 12 through a 200 ms buffer: coded again', 8, 176, 144, 300000, 30, 1, 1, 255, 24,
      8, [KEY] + [INTER] * 23, dict(mode=CBR, buf_ms=200, init_ms=100)),
+    # bite 6
+    ('L a key frame every 10, 30 pictures told: the plan counts them', 8, 176, 144, 400000, 30, 1, 1, 255, 30, 9,
+     [KEY if k % 10 == 0 else INTER for k in range(30)], dict(keyint=10)),
+    ('M CBR untold, a key frame every 8 through a 500 ms buffer at 250', 8, 176, 144, 300000, 30, 1, 1, 255, 0, 10,
+     [KEY if k % 8 == 0 else INTER for k in range(28)], dict(mode=CBR, buf_ms=500, init_ms=250, keyint=8)),
 ]
+# bite 6: the window's key frames at their edges — (the interval, the distance since the last key frame, the type,
+# the window)
+WK_CASES = [(10, 0, KEY, 30), (10, 0, KEY, 31), (10, 0, KEY, 10), (10, 0, KEY, 11), (10, 9, INTER, 1),
+            (10, 9, INTER, 2), (10, 1, INTER, 9), (10, 1, INTER, 10), (10, 11, INTER, 9), (10, 11, INTER, 10),
+            (1, 0, KEY, 12), (1, 5, INTER, 12), (0, 3, INTER, 60), (240, 1, INTER, 1048576), (10, 7, KEY, 30)]
 
 
 def scenario(ac, sc):
@@ -554,28 +580,60 @@ def scenario(ac, sc):
     return qs, trial, ctl
 
 
-def ivf_sizes(path):
+def ivf_tus(path):
     import struct
     b = open(path, 'rb').read()
     p = struct.unpack('<H', b[6:8])[0]
     out = []
     while p + 12 <= len(b):
         n = struct.unpack('<I', b[p:p + 4])[0]
-        out.append(n * 8)
+        out.append(b[p + 12:p + 12 + n])
         p += 12 + n
     return out
 
 
+def tu_type(tu):
+    """the controller's frame type of a temporal unit (bite 6): its frame OBU's frame_type (5.3.1 obu_header, 5.9.2:
+    show_existing_frame, then frame_type, the payload's first bits when reduced_still_picture_header is 0, as drishti's
+    always is), KEY for a KEY_FRAME and INTER otherwise; None for no frame"""
+    p = 0
+    while p < len(tu):
+        h = tu[p]
+        t, ext, has_size = (h >> 3) & 15, (h >> 2) & 1, (h >> 1) & 1
+        p += 1 + ext
+        sz = len(tu) - p
+        if has_size:
+            sz, sh = 0, 0
+            while True:
+                v = tu[p]
+                p += 1
+                sz |= (v & 127) << sh
+                sh += 7
+                if v < 128:
+                    break
+        if t in (3, 6):           # OBU_FRAME_HEADER, OBU_FRAME
+            if tu[p] >> 7:
+                return None       # show_existing_frame: no frame coded
+            return KEY if ((tu[p] >> 5) & 3) == 0 else INTER
+        p += sz
+    return None
+
+
 def replay(ac, args):
-    """--replay BPS FPSN FPSD QMIN QMAX W H BD TRIAL_BITS IVF [MODE BUFMS INITMS FLOOR [RECODES]]: the controller over a
-    stream's own sizes (its temporal units, the clip's length told as av1_encoder_encode_ivf tells it), the trial's
-    bits from enc-check, and (bite 5) the attempts CBR discarded, from enc-check's RC recode lines: RECODES is
-    'k:q:bits,...' in the order coded, or '-' for none. Prints five lines: the trial's qindex; each picture's,
+    """--replay BPS FPSN FPSD QMIN QMAX W H BD TRIAL_BITS IVF [MODE BUFMS INITMS FLOOR [RECODES [KEYINT]]]: the
+    controller over a stream's own sizes and frame types (its temporal units, the clip's length told as
+    av1_encoder_encode_ivf tells it), the trial's bits from enc-check, (bite 5) the attempts CBR discarded, from
+    enc-check's RC recode lines: RECODES is 'k:q:bits,...' in the order coded, or '-' for none, and (bite 6) the key
+    frame interval the plan counts on (0, none, when not given). Prints five lines: the trial's qindex; each picture's,
     space-separated; the stream's bits (its temporal units'); the buffer's underflows and its lowest fullness; and
     'recodes N' — with ' MISMATCH ...' when an attempt is not at the qindex the controller had come to, or a picture
     was kept that the controller would have coded again."""
     bps, fn, fd, qmin, qmax, w, h, bd, tbits = (int(v) for v in args[:9])
-    sizes = ivf_sizes(args[9])
+    tus = ivf_tus(args[9])
+    sizes = [len(tu) * 8 for tu in tus]
+    types = [tu_type(tu) for tu in tus]
+    assert types and types[0] == KEY and None not in types, types
+    keyint = int(args[15]) if len(args) >= 16 else 0
     mode, buf_ms, init_ms, floor = (int(v) for v in args[10:14]) if len(args) >= 14 else (VBR, BUFMS0, INITMS0, 0)
     recs = {}
     nrec = 0
@@ -584,12 +642,22 @@ def replay(ac, args):
             k, q, b = (int(v) for v in item.split(':'))
             recs.setdefault(k, []).append((q, b))
             nrec += 1
-    ctl = Controller(ac, bd, w, h, bps, fn, fd, qmin, qmax, len(sizes), mode, buf_ms, init_ms, floor)
+    ctl = Controller(ac, bd, w, h, bps, fn, fd, qmin, qmax, len(sizes), mode, buf_ms, init_ms, floor, keyint)
     out = []
     tq = None
     bad = ''
+    last_key = 0
     for k, b in enumerate(sizes):
-        t = KEY if k == 0 else INTER
+        t = types[k]
+        # bite 6: a key frame nothing scheduled (not the first, not the interval's) is a scene cut the encoder coded as
+        # an inter frame first: to the controller the inter frame it chose for — picked, recoded and learned as one —
+        # with the interval counted from it (av1_rc_key_restart)
+        scheduled = k == 0 or (keyint > 0 and k - last_key >= keyint)
+        cut = t == KEY and not scheduled
+        if t == KEY:
+            last_key = k
+        if cut:
+            t = INTER
         q = ctl.pick(t)
         if k == 0:
             tq = q
@@ -604,6 +672,8 @@ def replay(ac, args):
         if not bad and len(att) < RECODE_MAX and ctl.recode_q(t, q, b) != q:
             bad = ' MISMATCH picture %d kept at %d (%d bits): it would be coded again' % (k, q, b)
         ctl.update(t, q, b)
+        if cut:
+            ctl.since = 1
         out.append(q)
     if not bad and set(recs) - set(range(len(sizes))):
         bad = ' MISMATCH attempts for a picture the stream does not have'
@@ -697,6 +767,12 @@ def main():
     ctl.calibrate(255, (1 << 62) - 1)
     print('absurd: the key scale %d, the pick %d, a key frame predicted %d bits at qindex 1' % (
         ctl.S[0], ctl.pick(KEY), ctl.bits(KEY, 1, log2_q16(176 * 144))))
+    ctl = Controller(ac, 8, 176, 144, 300000, 30, 1, 1, 255, 0)
+    rows = []
+    for ki, since, t, w in WK_CASES:
+        ctl.keyint, ctl.since = ki, since
+        rows.append('%d/%d/%s/%d->%d' % (ki, since, 'K' if t == KEY else 'I', w, ctl.window_keys(t, w)))
+    print('window keys (interval/since/type/window): %s' % ' '.join(rows))
     for sc in SCENARIOS:
         qs, trial, ctl = scenario(ac, sc)
         print('scenario %s' % sc[0])

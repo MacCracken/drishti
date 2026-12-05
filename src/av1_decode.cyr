@@ -600,7 +600,17 @@ fn av1_frame_dec_tile(fdc, tn, buf, sz, disable_cdf, out_err): i64 {
 # av1_frame_dec_finish — the frame is fully decoded: run the in-loop filters over the
 # WHOLE frame (they cross tile boundaries by design) by reusing TILE0 (the shared-grid
 # owner) with its window reset to the full frame, and return the filtered frame.
+# In two halves (0.8.10 bite 6, for the encoder, which compares two attempts at a picture before it keeps one):
+# av1_frame_dec_filter, the filters, which change nothing outside the frame decoder, and av1_frame_dec_save, the
+# 7.20 saves into the reference slots the frame refreshes. A decoder runs both, in that order.
 fn av1_frame_dec_finish(fdc, out_err): i64 {
+    var result = av1_frame_dec_filter(fdc, out_err);
+    if (result == 0) { return 0; }
+    if (av1_frame_dec_save(fdc, out_err) != DR_OK) { return 0; }
+    return result;
+}
+# the in-loop filters over the whole frame: the filtered frame, or 0 with *out_err
+fn av1_frame_dec_filter(fdc, out_err): i64 {
     store64(out_err, DR_OK);
     var tile0 = load64(fdc + AV1FDEC_TILE0);
     if (tile0 == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }   # no tiles decoded
@@ -610,6 +620,16 @@ fn av1_frame_dec_finish(fdc, out_err): i64 {
     var ferr = 0;
     var result = av1_apply_loop_filters(tile0, fh, seq, load64(fdc + AV1FDEC_LR_PARAMS), &ferr);
     if (ferr != DR_OK) { store64(out_err, ferr); return 0; }
+    return result;
+}
+# the 7.20 saves into the slots the frame refreshes — its motion field, segment map and CDF context: DR_OK, or the
+# failure (also at *out_err)
+fn av1_frame_dec_save(fdc, out_err): i64 {
+    store64(out_err, DR_OK);
+    var tile0 = load64(fdc + AV1FDEC_TILE0);
+    if (tile0 == 0) { store64(out_err, DR_ERR_BAD_HEADER); return DR_ERR_BAD_HEADER; }
+    var seq = load64(fdc + AV1FDEC_SEQ);
+    var fh = load64(fdc + AV1FDEC_FH);
     # TEMPORAL-MV PRODUCER (0.7.102, spec 7.19/7.20): save this inter frame's per-8x8 motion field into the
     # DPB slots it refreshes, so a FUTURE frame's motion_field_estimation (7.9) can read it. Intra/key frames
     # save none. The field is reduced into a frame buffer, then COPIED into each refreshed slot's own buffer
@@ -625,14 +645,14 @@ fn av1_frame_dec_finish(fdc, out_err): i64 {
             var buf = dr_alloc(mf_bytes);
             # an OOM here must fail the frame: skipping the save left the slots' previous fields in place, and
             # a later frame's motion-field estimation then projected a STALE field (silent mis-decode, 0.8.5).
-            if (buf == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+            if (buf == 0) { store64(out_err, DR_ERR_OOM); return DR_ERR_OOM; }
             av1_mv_save_field(grid, fmi_cols, fmi_rows, seq, fh, buf);
             var rff = av1_fh_refresh_frame_flags(fh);
             var i = 0;
             while (i < 8) {
                 if (((rff >> i) & 1) != 0) {
                     var me = av1_ref_set_saved_mf(refs, i, buf, mf_bytes);
-                    if (me != DR_OK) { store64(out_err, me); return 0; }
+                    if (me != DR_OK) { store64(out_err, me); return me; }
                 }
                 i = i + 1;
             }
@@ -655,7 +675,7 @@ fn av1_frame_dec_finish(fdc, out_err): i64 {
         while (si < 8) {
             if (((srff >> si) & 1) != 0) {
                 var sse = av1_ref_set_saved_segids(refs, si, save_ids, av1_fh_mi_rows(fh) * av1_fh_mi_cols(fh) * 8);
-                if (sse != DR_OK) { store64(out_err, sse); return 0; }
+                if (sse != DR_OK) { store64(out_err, sse); return sse; }
             }
             si = si + 1;
         }
@@ -676,7 +696,7 @@ fn av1_frame_dec_finish(fdc, out_err): i64 {
             if (cdfb == 0) { serr = DR_ERR_BAD_HEADER; }   # the context tile never decoded (unreachable when complete)
         } else {
             cdfb = av1_cdf_bundle_new();
-            if (cdfb == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+            if (cdfb == 0) { store64(out_err, DR_ERR_OOM); return DR_ERR_OOM; }
             var pr = av1_fh_primary_ref_frame(fh);
             if (pr == AV1_PRIMARY_REF_NONE) {
                 serr = av1_cdf_bundle_defaults(cdfb, av1_coeff_cdf_qbucket(load64(tile0 + AV1TILE_BASE_Q)));
@@ -685,18 +705,18 @@ fn av1_frame_dec_finish(fdc, out_err): i64 {
                 if (src == 0) { serr = DR_ERR_UNSUPPORTED; } else { av1_cdf_copy_words(cdfb, src, AV1CB_N); }
             }
         }
-        if (serr != DR_OK) { store64(out_err, serr); return 0; }
+        if (serr != DR_OK) { store64(out_err, serr); return serr; }
         var crff = av1_fh_refresh_frame_flags(fh);
         var ci = 0;
         while (ci < 8) {
             if (((crff >> ci) & 1) != 0) {
                 var cse = av1_ref_set_saved_cdf(refs, ci, cdfb);
-                if (cse != DR_OK) { store64(out_err, cse); return 0; }
+                if (cse != DR_OK) { store64(out_err, cse); return cse; }
             }
             ci = ci + 1;
         }
     }
-    return result;
+    return DR_OK;
 }
 
 # ================================================================

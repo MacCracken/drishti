@@ -4,6 +4,128 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 6: key frames — the interval, a forced key frame, and scene cuts decided by RD
+
+Until now the first picture was the only key frame. Now
+([ADR 0005](docs/adr/0005-scene-cuts-by-the-encoders-own-rd-comparison.md)):
+
+**Key frames after the first** (libaom's one-pass rules, `ratectrl.c` `set_key_frame`):
+- `av1_encoder_set_key_interval(e, n)`: a key frame n pictures after the last key frame of either kind. The default
+  is 0, none after the first, so every earlier stream is unchanged (libaom's `kf_max_dist` defaults to 9999, rav1e's
+  maximum interval to 240);
+- `av1_encoder_force_key(e)`: the next picture is a key frame (libaom's `FRAMEFLAGS_KEY`); a refused picture leaves
+  it pending;
+- `av1_encoder_last_key(e)`: whether the last picture was one, a container's sync sample.
+
+A key frame starts a group, and what the encoder counts by picture restarts with it, as libaom's `frame_number` does:
+the order hint, the reference ring and GOLDEN's interval, the AOM_Q ladder's `delta_rate`. Its sequence header goes in
+front of it, as libaom writes it, so a decoder may start there. So from a key frame on, a stream is byte for byte what
+a fresh encoder makes of the same pictures.
+
+**The scene cut, decided by the encoder** (`AV1ENC_DECIDE_KEYFRAME`, 262144; "everything" is now 524287). With intra
+blocks decided (128), an inter frame of which at least half the area its search coded intra is coded again as a key
+frame at the same qindex. Both attempts' pictures are filtered, and the key frame is kept when its RD cost — libaom's
+`RDCOST` over the whole picture at the inter frames' multiplier — is strictly lower. The half says when to try; the RD
+cost decides.
+- The decoder's frame end is split, `av1_frame_dec_filter` then `av1_frame_dec_save`, so two attempts can be compared
+  before one saves into the reference slots; `av1_enc_frame_commit` takes the kept attempt's picture.
+- `av1_encoder_cut_trial(e, &q, &ib, &is, &kb, &ks)` reports the last picture's two attempts and
+  `av1_encoder_intra_cells(e, &cells)` its inter attempt's intra share: what no stream carries. `enc-check` prints them
+  (`KEY trial`), and the pictures coded as key frames (`KEYS`); its configuration takes a fourteenth field, KEYINT.
+
+**Rate control.** The plan counts the interval's key frames in its window (`av1_rc_window_keys`; rav1e's
+`guess_frame_subtypes`, which also ends its window at the last of them — drishti keeps it whole). A cut kept as a key
+frame is, to the controller, the inter frame it chose a qindex for: coded again (CBR), learned and counted as one,
+with the interval counted from it (`av1_rc_key_restart`). Learning those as key frames, the first version, took the
+cost of cuts out of the inter scale bite 5 measured carries it: the montage through CBR missed by 5.35%, now 2.50%.
+
+**Fixed on the way: an intra block in an inter frame now writes its cells' `RefFrame[ 0 ]`.** Measuring the decision
+deciding everything, Big Buck Bunny's second cut was never tried: 71% of the stream's inter frame there is intra, and
+the encoder counted 17%. `av1_intra_store_block` wrote no `RefFrame[ 0 ]`, trusting the grid's per-frame zero
+(`INTRA_FRAME`). But with the inter frames' partition decided (256) the search codes its candidates into the very
+cells the chosen tree then codes, so an inter candidate's reference stayed under the intra block coded there. The
+store now writes `INTRA_FRAME` across the block. The deblocker reads the same grid (`isIntra`, the reference deltas),
+but no stream measured changed: drishti codes the deltas off, and an inter frame's intra block below 128x128 is one
+transform. With the decision off, every stream at 511 and deciding everything, 64 and 128 superblocks, is byte for
+byte the same. The count is now held to the stream twice:
+- `test_cut_count` in the suite (red at the cut with the old store);
+- `enc-check`'s `icells_eq` (each decoded inter frame's intra cells against the count; `SUMMARY ok` needs it, so every
+  encode in `make conformance` checks it; the old store fails it).
+
+The suite's earlier check, "tried exactly when half intra", compared the gate with the encoder's own count, so it was
+circular. Its cut runs now also compare each inter frame's count, and each discarded inter attempt's, with the
+decoded stream.
+
+**Measured** (176x144, qindex 60 to 220, BD-rate):
+
+| | decide 255 | deciding everything |
+|---|---|---|
+| key frames at the true cuts (split at each), natural montage, 11 cuts / 39 pictures | −5.78% | −3.59% |
+| ...Big Buck Bunny, one cut in 60 pictures | −3.83% | −1.64% |
+| ...Big Buck Bunny, one cut in 40 pictures | −2.79% | −1.27% |
+| the scene cut decided, natural montage | −5.90% | −3.68% |
+| ...Big Buck Bunny, 60 pictures | −3.83% (the cut kept, nothing else tried: the split's streams) | −1.91% (at qindex 220 the inter frame kept) |
+| ...Big Buck Bunny, 40 pictures | −2.79% (the same) | −1.27% (the split's streams) |
+| ...Butterfly, 64 pictures of continuous motion | nothing tried, byte for byte | nothing tried |
+| a key frame every 16 pictures, Butterfly | +0.65% | +3.18% |
+| ...every 32 | −0.33% | +0.64% |
+
+- At a cut, a key frame codes the picture itself at about the same rate, often fewer bytes, with 10 to 15% less
+  squared error than an inter frame of intra blocks (decide 255), and every picture after it refers to the new scene
+  alone. Deciding everything, the inter frames' own tools close part of that gap, and an interval costs more.
+- An inter frame's intra share, read off the decoded streams, separates cuts: 0.71 to 1.00 at every cut, at decide
+  255, 511 and 767; at most 0.42 on continuous motion; up to 0.92 on the montage's fastest motion inside a shot, where
+  the RD cost then decides (keys kept at 13, 14, 16, 17 and 23 there, at decide 255).
+- On the montage the decision keeps 14 to 16 key frames after the first in 39 pictures at decide 255 (11 to 14
+  deciding everything), each a place a decoder may start.
+- The montage is temporally sparse and cut every 3 pictures; Big Buck Bunny (the 320x240 excerpt in Flutter's
+  `webview_flutter` example assets, scaled) and Butterfly (Flutter's `video_player` example asset, 1280x720 scaled)
+  are ordinary video. Neither is in the repository: the measurements are local, the conformance cases use the
+  montage and synthetic cuts.
+
+**Held by:**
+- **`tests/av1_enc_key.tcyr`** (new, 734 assertions):
+  - a forced key frame: from it the stream is byte for byte a fresh encoder's over the same pictures — deciding
+    nothing, deciding motion and references with GOLDEN's interval counted from the key frame, and through the AOM_Q
+    ladder — and before it an unforced encoder's; a sequence header in front of the key frames alone; the whole
+    stream, and the stream from the key frame alone, decode to the reconstructions; the encoder's slots save what a
+    decoder's do;
+  - the interval: each group byte for byte a fresh encoder's; interval 1, every picture `av1_encode_keyframe`'s; set
+    between pictures; refusals; a forced key frame pending through a refused picture;
+  - the scene cut: its gate at the exact half; the cost pinned to `scripts/refs/cut_ref.py`'s known answers (libaom's
+    arithmetic and tables) and an exact tie kept inter; on a clip with a cut and a picture half new, deciding the key
+    frame (the cut kept a key frame) and not (the cut and the half picture kept inter frames): tried exactly when half
+    intra, the count the stream's own, the lower cost kept, the kept attempt's bits its temporal unit's and its squared
+    error measured on its reconstruction, the discarded one's an encoder's that made the other choice, the stream byte
+    for byte an encoder's without the decision forced where it kept a key frame, the slots a decoder's; without the
+    bit or without intra blocks, nothing tried; deciding the inter partition, and everything, the count the stream's;
+  - an allocation-failure sweep through a cut's trial, every failure `DR_ERR_OOM`.
+- **`tests/av1_enc_rc.tcyr`** (+573 assertions, 1,778): the window's key frames at their edges and scenarios L and M
+  (`rc_ref.py`'s); through the encoder, VBR with a key frame every 5 and CBR every 4, each qindex a replay's; CBR with
+  the scene cut and an interval of 5 — the cut kept a key frame, recoded, the next key frame at 11, not 10, and the
+  stream a FIXED encoder's forced at the key frames; the controller after a cut's key frame: learned and counted as an
+  inter frame, the interval restarted. Every decoded frame's type is now checked.
+- **`make conformance`** (nine KEY_CASES): with `scripts/refs/cut_ref.py`, the key frames where the interval and the
+  kept trials put them, a sequence header in front of each, aomdec started at the last key frame decoding what the
+  whole stream decodes there, each trial's choice the lower cost in libaom's arithmetic and its kept attempt's bits
+  and squared error the stream's and aomdec's; VBR and CBR replays told the interval; every frame aomdec = dav1d =
+  drishti; and every encode's count held to its stream (`icells_eq`).
+- **Mutants:** 41 across the gate, the cost, the trial, the frame end's split, the interval, the window and the
+  controller's treatment of a cut, in two rounds, each round with a canary and a known-red mutant. 7 survived their
+  first run: an exact tie; the saved state (the kept key attempt's, and the save at commit); a null accessor; the
+  window's distance not reset at a key frame; the controller's restart after a cut (two). Each got a witness, and all
+  41 are killed, none equivalent. The intra store's fix was checked the same way: the old store, restored, fails
+  `test_cut_count` and `icells_eq`.
+
+**Gates:**
+- `make test`: 55 suites, 39,507 assertions (+1,307: the new `av1_enc_key` 734, `av1_enc_rc` +573), in 563 s. Alone,
+  `av1_enc_key` runs in 110 s at a peak of 0.26 GB.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: 8902 matched / 0 known-gap / 0 regressed (+259: the nine key frame cases, 250 frames and a
+  summary each; every earlier encode now also holds `icells_eq`), in 129 minutes.
+
 ### Fixed — 0.8.10 bite 5: rate control on natural pictures — the model refitted, and CBR's buffer held at scene cuts
 
 **What was wrong: bites 3 and 4 measured "natural pictures" on a clip that wasn't.** It was libaom's published

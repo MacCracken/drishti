@@ -62,6 +62,13 @@ streaming decoder does, and what it returns is valid until its next call.**
   level storage, partition nodes). Holding that scratch in the encoder instead would shrink both the mark and the
   zeroing.
 
+## Bite 6 (2026-12-05): two attempts in one call
+
+A picture tried as a scene cut ([ADR 0005](0005-scene-cuts-by-the-encoders-own-rd-comparison.md)) is coded twice in
+one call, as an inter frame and as a key frame, and both attempts' frames and scratch stay in the call's arena until
+the next call rewinds it; a CBR recode after it adds its own. The bound still holds per call. The allocation-failure
+sweep in `tests/av1_enc_key.tcyr` runs through a trial, and every failure is `DR_ERR_OOM`.
+
 ## Alternatives considered
 
 - **Copy every output into fresh memory** (keep the old contract). That costs a frame copy and a temporal-unit copy

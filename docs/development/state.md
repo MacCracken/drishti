@@ -6,9 +6,24 @@
 
 ## Version
 
-**0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14` and bite
-4 as `6adc98c` (their gates filled in afterwards); bite 5 landed 2026-12-04, uncommitted until the user commits; no
-version bump; outcome: a target bitrate is HIT, roadmap table).
+**0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14`, bite
+4 as `6adc98c` and bite 5 as `6eb8572` (their gates filled in afterwards); bite 6 landed 2026-12-05, uncommitted until
+the user commits; no version bump; outcome: a target bitrate is HIT, roadmap table).
+- Bite 6, **key frames: the interval, a forced key frame, and scene cuts decided by RD**
+  ([ADR 0005](../adr/0005-scene-cuts-by-the-encoders-own-rd-comparison.md)). `av1_encoder_set_key_interval` /
+  `force_key` / `last_key` (libaom's one-pass rules; default none after the first, every earlier stream unchanged); a
+  key frame restarts the order hint, the ring and GOLDEN's interval and the AOM_Q ladder, with a sequence header in
+  front, so from it a stream is a fresh encoder's. `AV1ENC_DECIDE_KEYFRAME` (262144; everything is 524287): an inter
+  frame at least half intra is coded again as a key frame at its qindex and the lower RD cost (libaom's RDCOST at the
+  inter multiplier) kept; the frame end split (`av1_frame_dec_filter` / `_save`); `av1_encoder_cut_trial` /
+  `intra_cells`; the window counts the interval's key frames, a cut's key frame is an inter frame to the controller
+  (`av1_rc_key_restart`). Fixed on the way: `av1_intra_store_block` writes `RefFrame[ 0 ]` (the inter partition
+  search left inter references under intra blocks, so the gate under-counted cuts; no stream changed with the
+  decision off), held to the stream by `test_cut_count` and `enc-check`'s `icells_eq`. Montage BD −5.90% at decide
+  255, −3.68% deciding everything; Butterfly nothing tried. Suite `av1_enc_key` 734; 41 mutants, all killed.
+  Gates: make test 55 suites 39,507 (563 s; `av1_enc_key` alone 110 s, 0.26 GB); fuzz 7,429; bench / vet / lint /
+  fmt / version-check / distlib --check OK; dist regenerated; conformance 8902/0/0/0 in 129 min (+259, the nine key
+  frame cases).
 - Bite 5, **rate control on natural pictures: the model refitted, and CBR's buffer held at scene cuts** (ADR 0004's
   bite 5 section; a fix). Bites 3 and 4 had measured "natural pictures" on `av1-1-b8-02-allintra` decoded at 352x288
   and read unscaled as 176x144 (four strips of a frame to each picture): three of the twelve fitted curves, every

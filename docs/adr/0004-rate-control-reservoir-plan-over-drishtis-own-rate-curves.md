@@ -130,6 +130,16 @@ controller nothing. The attempts are reported (`av1_encoder_rc_recode`), and `rc
   through 6 s a 64-picture natural clip comes in 14% to 21% over, its reserve spent over the buffer's length and its
   cuts' debt besides.
 
+## Key frames (bite 6, 2026-12-05)
+
+Key frames after the first ([ADR 0005](0005-scene-cuts-by-the-encoders-own-rd-comparison.md)) reach the plan two
+ways. The interval's are foreseen: the window counts them (`av1_rc_window_keys`, as rav1e's `guess_frame_subtypes`
+does; rav1e also ends its window at the last of them, drishti keeps it whole). A scene cut's is not: the controller
+chose an inter frame's qindex for it, so it stays an inter frame to the controller (coded again by CBR, learned and
+counted as one), and only the interval is counted from it (`av1_rc_key_restart`). Learning those as key frames took
+the cost of cuts out of the inter scale, which bite 5 measured carries it: the montage through CBR missed its target
+by 5.35%, now 2.50%. `rc_ref.py --replay` replays both.
+
 ## Alternatives considered
 
 - **libaom's one-pass controller.** In VBR it never repays what it overspends without first-pass statistics, which

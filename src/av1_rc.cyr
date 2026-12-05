@@ -32,6 +32,9 @@
 #     least 12 — to cost the budget: the window's share of the target, plus the bits left unspent (negative when
 #     overspent). A binary search over [ qmin, qmax ], then the nearer of the two qindices around the budget (libaom's
 #     find_closest_qindex_by_rate). One qindex for key and inter frames alike: bite 2 measured the ladder not to pay.
+#     With the encoder's key frame interval (bite 6, av1_rc_set_keyint), the window counts the key frames it holds,
+#     as rav1e's guess_frame_subtypes does (rav1e then ends its window at the last of them; drishti keeps it whole).
+#     A key frame nothing schedules — forced, or at a scene cut — is not foreseen.
 #   - THE STEP of an inter frame after the first stays within 5/4 of the last frame's, either way (rav1e's clamp on
 #     its base quantizer).
 #   - THE TRIAL (rav1e's trial encode). Nothing measures a clip before its first picture: the encoder codes the key
@@ -189,7 +192,9 @@ enum Av1RcOff {
     AV1RC_BUFMS  = 192;  # CBR's buffer: its size, in milliseconds of the target
     AV1RC_INITMS = 200;  # ...and its fullness at the start, where the plan steers it back to
     AV1RC_FLOOR  = 208;  # CQ's floor: no qindex below it
-    AV1RC_SIZE   = 216;
+    AV1RC_KEYINT = 216;  # the encoder's key frame interval (bite 6): a key frame every KEYINT pictures (0: none)
+    AV1RC_SINCE  = 224;  # ...and the next picture's distance from the last key frame (0 before any)
+    AV1RC_SIZE   = 232;
 }
 enum Av1RcConst {
     AV1RC_KEY       = 0;         # frame types: a key frame
@@ -397,6 +402,20 @@ fn av1_rc_set_floor(r, q): i64 {
     store64(r + AV1RC_FLOOR, q);
     return DR_OK;
 }
+# A key frame the controller was not told of as one (bite 6): a scene cut the encoder kept as a key frame is, to the
+# controller, the inter frame it chose a qindex for — it learns it as one (av1_rc_update), as its inter scale always
+# carried a cut's cost — but the interval counts from it, as the encoder's does: the next picture is 1 after it.
+fn av1_rc_key_restart(r): i64 {
+    store64(r + AV1RC_SINCE, 1);
+    return 0;
+}
+# The key frame interval the plan counts on (bite 6): a key frame every n pictures, n >= 0, 0 for none
+# (DR_ERR_BOUNDS for n < 0, the controller as it was)
+fn av1_rc_set_keyint(r, n): i64 {
+    if ((r == 0) || (n < 0)) { return DR_ERR_BOUNDS; }
+    store64(r + AV1RC_KEYINT, n);
+    return DR_OK;
+}
 # the buffer's size and its starting fullness, in bits
 fn av1_rc_buf_bits(r): i64 { return (load64(r + AV1RC_BPS) * load64(r + AV1RC_BUFMS)) / 1000; }
 fn av1_rc_init_bits(r): i64 { return (load64(r + AV1RC_BPS) * load64(r + AV1RC_INITMS)) / 1000; }
@@ -426,12 +445,26 @@ fn av1_rc_window(r): i64 {
     return w;
 }
 
+# The key frames a window of w pictures from the next frame, of type t, holds (bite 6): that frame when it is one, and
+# the interval's ahead of it (rav1e's guess_frame_subtypes counts them so) — the pictures j = 1 .. w - 1 after it
+# whose distance d0 + j from the last key frame is a multiple of the interval (d0 0 for a key frame).
+fn av1_rc_window_keys(r, t, w): i64 {
+    var nk = 0;
+    var d0 = load64(r + AV1RC_SINCE);
+    if (t == AV1RC_KEY) {
+        nk = 1;
+        d0 = 0;
+    }
+    var kint = load64(r + AV1RC_KEYINT);
+    if (kint > 0) { nk = nk + ((((d0 + w) - 1) / kint) - (d0 / kint)); }
+    return nk;
+}
+
 # THE CHOICE: the qindex for the next frame, of type t, at bit depth bd, npix pixels (luma).
 fn av1_rc_pick(r, t, bd, npix): i64 {
     var lnpix = av1_rc_log2(npix);
     var w = av1_rc_window(r);
-    var nk = 0;
-    if (t == AV1RC_KEY) { nk = 1; }
+    var nk = av1_rc_window_keys(r, t, w);
     var ni = w - nk;
     var budget = (w * load64(r + AV1RC_BPT)) + load64(r + AV1RC_OFF);
     if (budget < (w * 8)) { budget = w * 8; }
@@ -542,5 +575,6 @@ fn av1_rc_update(r, t, q, bd, npix, bits): i64 {
     }
     if (load64(r + AV1RC_LEFT) > 0) { store64(r + AV1RC_LEFT, load64(r + AV1RC_LEFT) - 1); }
     store64(r + AV1RC_QPREV, q);
+    if (t == AV1RC_KEY) { store64(r + AV1RC_SINCE, 1); } else { store64(r + AV1RC_SINCE, load64(r + AV1RC_SINCE) + 1); }
     return 0;
 }

@@ -25,3 +25,4 @@ Decisions about drishti — what we chose, the context, and the consequences we 
 | [0002](0002-decoder-memory-frame-arena-and-pool.md) | Decoder memory: a frame arena and a frame pool, not per-object freeing | Accepted |
 | [0003](0003-encoder-memory-the-decoders-arena-and-pool.md) | Encoder memory: the decoder's arena and pool, and output valid until the next call | Accepted |
 | [0004](0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md) | Rate control: a reservoir plan over drishti's own rate curves, integer only | Accepted |
+| [0005](0005-scene-cuts-by-the-encoders-own-rd-comparison.md) | Scene cuts: the encoder's own RD comparison, not a source detector | Accepted |

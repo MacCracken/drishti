@@ -1300,6 +1300,205 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         fi
     fi
 }
+# ---- KEY FRAMES (0.8.10 bite 6) ----
+# A KEY_CASES case — intKIND_WxH_qQ_bB_fF[_pan|_nat|_cut][_s128][_vbrK|_cbrK][_bufM][_kiN][_dD], five tokens at most,
+# the sources as an inter case's — codes with a key frame every N pictures (enc-check's KEYINT:
+# av1_encoder_set_key_interval) and / or the scene cut decided (DECIDE with 262144: AV1ENC_DECIDE_KEYFRAME). Beyond
+# every frame decoding in aomdec and dav1d to drishti's decode, which is the encoder's reconstruction (vs_judge), it
+# holds, with scripts/refs/cut_ref.py (nothing of drishti's: libaom's arithmetic and tables, aomdec's pictures):
+#   - THE KEY FRAMES: the pictures the decoder reads as KEY_FRAMEs (enc-check's KEYS) are exactly those the interval
+#     schedules, counted from the last key frame of either kind, and the scene cuts whose key frame was kept; the
+#     probe reads a sequence header in front of each;
+#   - A DECODER STARTING AT A KEY FRAME: aomdec, given the temporal units from the last key frame on alone, decodes
+#     exactly the pictures the whole stream decodes there;
+#   - EACH SCENE CUT TRIAL (enc-check's KEY trial lines, which no stream carries): the attempt kept the one whose RD
+#     cost is lower, in libaom's arithmetic, and the kept attempt's bits its temporal unit's and its squared error
+#     aomdec's picture against the source's (a picture CBR coded again after the trial excepted);
+#   - with _vbrK / _cbrK, the controller's replay told the interval (rc_ref.py --replay's KEYINT), each frame's
+#     base_q_idx the replay's, the target within VBR_TOL_BP, CBR's buffer never dry, every discarded attempt the
+#     replay's — a key frame kept at a cut chosen for as an inter frame (the controller does not foresee it).
+# And every encode of this script, not these alone, holds THE GATE to the stream: enc-check's SUMMARY ok needs each
+# inter frame's intra cells, read off the decoder's grid, to be the count the gate read for that picture (icells_eq).
+# A _kiN case with no key frame after the first, or a scene cut case with no trial, proves nothing: SETUP FAILED.
+KEY_CASES="int420_176x144_q120_b6_f24_pan_ki8_d96 int422b10_72x40_q100_b3_f20_pan_ki6_d96 \
+intmono_99x61_q160_b3_f16_pan_ki5_d96 int420_176x144_q60_b6_f12_pan_s128_ki4_d96 \
+int420_176x144_q120_b6_f24_cut_d264447 int420_176x144_q120_b6_f39_nat_d262399 \
+int420_176x144_q120_b6_f64_pan_vbr400_ki16_d96 int420_176x144_q120_b6_f39_nat_cbr300_buf1000_ki16_d262399 \
+int420_96x64_q120_b3_f12_cut_d524287"
+keycase() {
+    local n="$1" kind geo qs bs fs t1 t2 t3 t4 t5
+    IFS=_ read -r kind geo qs bs fs t1 t2 t3 t4 t5 <<< "$n"
+    local w="${geo%x*}" h="${geo#*x}" q="${qs#q}" b="${bs#b}" fr="${fs#f}" sb=64 pf bd fmt out dec=0 tk
+    local src=testsrc2 vf="" cut=0 vbrk=0 rcm=0 rcmode=2 bufms=6000 initms=4000 ki=0
+    if [ $((w % 2)) -ne 0 ] || [ $((h % 2)) -ne 0 ]; then src=mandelbrot; fi
+    for tk in "${t1:-}" "${t2:-}" "${t3:-}" "${t4:-}" "${t5:-}"; do
+        case "$tk" in
+            pan) vf="$PAN_VF" ;;
+            nat) src=natural ;;
+            cut) cut=1 ;;
+            s128) sb=128 ;;
+            vbr[0-9]*) vbrk="${tk#vbr}" ;;
+            cbr[0-9]*) vbrk="${tk#cbr}"; rcmode=3 ;;
+            buf[0-9]*) bufms="${tk#buf}"; initms=$((${tk#buf} / 2)) ;;
+            ki[0-9]*) ki="${tk#ki}" ;;
+            d[0-9]*) dec="${tk#d}" ;;
+            "") ;;
+            *) echo "  $n: SETUP FAILED (unknown case token $tk)"; fail=$((fail+1)); return ;;
+        esac
+    done
+    case "$kind" in
+        int420)    pf=yuv420p;     bd=8;  fmt=1 ;;
+        int422b10) pf=yuv422p10le; bd=10; fmt=2 ;;
+        intmono)   pf=gray;        bd=8;  fmt=0 ;;
+        *) echo "  $n: SETUP FAILED (unknown case kind)"; fail=$((fail+1)); return ;;
+    esac
+    case "$vbrk$bufms$ki$dec" in *[!0-9]*) echo "  $n: SETUP FAILED (a bad token)"; fail=$((fail+1)); return ;; esac
+    if [ "$vbrk" != "0" ]; then rcm=$rcmode; fi
+    if ! command -v python3 >/dev/null 2>&1; then skip_case "$n" "python3 not on PATH (cut_ref.py)"; return; fi
+    rm -f "${WORK:?}/$n.ivf" "${WORK:?}/$n.src.yuv" "${WORK:?}/$n.dec.yuv" "${WORK:?}/$n.ra.ivf" \
+      "${WORK:?}/$n.ra.yuv" build/enc-input.yuv build/enc-input.cfg build/enc-out.ivf
+    if [ "$src" = "natural" ]; then
+        if [ ! -s "$VDIR/av1-1-b8-02-allintra.ivf" ]; then
+            skip_case "$n" "no $VDIR/av1-1-b8-02-allintra.ivf (the published corpus)"; return
+        fi
+        aomdec --rawvideo -o "$WORK/$n.nat.yuv" "$VDIR/av1-1-b8-02-allintra.ivf" >/dev/null 2>&1 \
+            && ffmpeg -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 352x288 -i "$WORK/$n.nat.yuv" \
+              -vf "scale=${w}:${h}" -frames:v "$fr" -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+            || { echo "  $n: SETUP FAILED (aomdec / ffmpeg)"; fail=$((fail+1)); return; }
+    elif [ "$cut" = "1" ]; then
+        # a scene cut: testsrc2 for half the pictures, then mandelbrot
+        local half=$((fr / 2))
+        ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=${w}x${h}:rate=30" -frames:v "$half" -pix_fmt "$pf" \
+            -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+            && ffmpeg -loglevel error -y -f lavfi -i "mandelbrot=size=${w}x${h}:rate=30" -frames:v $((fr - half)) \
+              -pix_fmt "$pf" -f rawvideo "$WORK/$n.b.yuv" 2>/dev/null \
+            || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+        cat "$WORK/$n.b.yuv" >> "$WORK/$n.src.yuv"
+    else
+        ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" ${vf:+-vf "$vf"} -frames:v "$fr" \
+            -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+            || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+    fi
+    cp "$WORK/$n.src.yuv" build/enc-input.yuv
+    echo "$w $h $bd $fmt $q $b $sb $dec $fr $rcm $((vbrk * 1000)) $bufms $initms $ki" > build/enc-input.cfg
+    out=$(timeout 1800 ./build/drishti-enc-check 2>&1)
+    if ! echo "$out" | grep -q '^SUMMARY ok'; then
+        echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tail -3 | tr '\n' ' '))"
+        fail=$((fail+1)); return
+    fi
+    cp build/enc-out.ivf "$WORK/$n.ivf"
+    local keys trials ktr recoded kres nkeys lastkey ntr nkept
+    keys=$(echo "$out" | sed -n 's/^KEYS//p' | sed 's/^ //')
+    # each trial as k:q:inter_bits:inter_sse:key_bits:key_sse:kept, in the order coded
+    trials=$(echo "$out" | awk '/^KEY trial pic=/ { s = ""; for (i = 3; i <= 9; i++) { split($i, a, "=")
+        s = s (i > 3 ? ":" : "") a[2] }; print s }' | paste -sd, -)
+    ktr=$(echo "$trials" | tr ',' '\n' | awk -F: 'NF == 7 { print $1 ":" $7 }' | paste -sd, -)
+    recoded=$(echo "$out" | sed -n 's/^RC recode pic=\([0-9]*\) .*/\1/p' | sort -un | paste -sd, -)
+    ntr=0; nkept=0
+    if [ -n "$trials" ]; then
+        ntr=$(echo "$trials" | tr ',' '\n' | wc -l)
+        nkept=$(echo "$ktr" | tr ',' '\n' | grep -c ':1$')
+    fi
+    nkeys=$(echo "$keys" | wc -w)
+    lastkey=$(echo "$keys" | tr ' ' '\n' | tail -1)
+    if [ "$ki" != "0" ] && [ "$nkeys" -le 1 ]; then
+        echo "  $n: SETUP FAILED (no key frame after the first: it would prove nothing)"; fail=$((fail+1)); return
+    fi
+    if [ $((dec & 262144)) -ne 0 ] && [ "$ntr" -le 0 ]; then
+        echo "  $n: SETUP FAILED (no picture tried as a scene cut: it would prove nothing)"; fail=$((fail+1)); return
+    fi
+    kres=$(python3 scripts/refs/cut_ref.py --keys "$fr" "$ki" "$keys" "${ktr:--}") \
+        || { echo "  $n: SETUP FAILED (scripts/refs/cut_ref.py)"; fail=$((fail+1)); return; }
+    case "$kres" in
+        keys\ ok\ *) ;;
+        *) echo "  $n: REGRESSED (the key frames ${keys}: ${kres#keys })"; fail=$((fail+1)); return ;;
+    esac
+    # a sequence header in front of every key frame, as the probe reads the stream
+    rm -f build/conformance-input.ivf
+    cp "$WORK/$n.ivf" build/conformance-input.ivf
+    local probe nseq gotq
+    probe=$(./build/drishti-vector-probe 2>/dev/null)
+    nseq=$(echo "$probe" | grep -c '^ *enable_order_hint=')
+    if [ "$nseq" != "$nkeys" ]; then
+        echo "  $n: REGRESSED (the probe reads $nseq sequence header(s) for $nkeys key frame(s))"
+        fail=$((fail+1)); return
+    fi
+    gotq=$(echo "$probe" | sed -n 's/^ *base_q_idx=//p' | tr '\n' ' ' | sed 's/ $//')
+    aomdec --rawvideo -o "$WORK/$n.dec.yuv" "$WORK/$n.ivf" >/dev/null 2>&1 \
+        || { echo "  $n: SETUP FAILED (aomdec)"; fail=$((fail+1)); return; }
+    local tres="no trials"
+    if [ -n "$trials" ]; then
+        tres=$(python3 scripts/refs/cut_ref.py --trials "$w" "$h" "$bd" "$fmt" "$WORK/$n.src.yuv" "$WORK/$n.dec.yuv" \
+          "$WORK/$n.ivf" "$trials" "${recoded:--}") \
+            || { echo "  $n: SETUP FAILED (scripts/refs/cut_ref.py)"; fail=$((fail+1)); return; }
+        case "$tres" in
+            trials\ ok\ *) ;;
+            *) echo "  $n: REGRESSED (the scene cut: ${tres#trials })"; fail=$((fail+1)); return ;;
+        esac
+    fi
+    # a decoder starting at the last key frame decodes the pictures the whole stream decodes there
+    local ra="no key frame after the first"
+    if [ "${lastkey:-0}" -gt 0 ]; then
+        local pbytes=$(( $(stat -c %s "$WORK/$n.dec.yuv") / fr ))
+        python3 scripts/refs/cut_ref.py --slice "$WORK/$n.ivf" "$lastkey" "$WORK/$n.ra.ivf" >/dev/null \
+            && aomdec --rawvideo -o "$WORK/$n.ra.yuv" "$WORK/$n.ra.ivf" >/dev/null 2>&1 \
+            || { echo "  $n: SETUP FAILED (cut_ref.py --slice / aomdec)"; fail=$((fail+1)); return; }
+        if ! tail -c +$((lastkey * pbytes + 1)) "$WORK/$n.dec.yuv" | cmp -s - "$WORK/$n.ra.yuv"; then
+            echo "  $n: REGRESSED (aomdec starting at the key frame at $lastkey decodes other pictures)"
+            fail=$((fail+1)); return
+        fi
+        ra="aomdec from $lastkey alone the same"
+    fi
+    local rate=""
+    if [ "$rcm" -ge 2 ]; then
+        local tq tbits rep wanttq wantq bits bp under lowest recs recline
+        tq=$(echo "$out" | sed -n 's/^RC trial_q=\([0-9]*\) .*/\1/p')
+        tbits=$(echo "$out" | sed -n 's/^RC .* trial_bits=\([0-9]*\).*/\1/p')
+        recs=$(echo "$out" | sed -n 's/^RC recode pic=\([0-9]*\) q=\([0-9]*\) bits=\([0-9]*\)$/\1:\2:\3/p' \
+          | paste -sd, -)
+        rep=$(python3 scripts/refs/rc_ref.py --replay $((vbrk * 1000)) 30 1 1 255 "$w" "$h" "$bd" "${tbits:-0}" \
+          "$WORK/$n.ivf" $((rcm - 2)) "$bufms" "$initms" 0 "${recs:--}" "$ki") \
+          || { echo "  $n: SETUP FAILED (scripts/refs/rc_ref.py)"; fail=$((fail+1)); return; }
+        wanttq=$(echo "$rep" | sed -n 1p)
+        wantq=$(echo "$rep" | sed -n 2p)
+        bits=$(echo "$rep" | sed -n 3p)
+        under=$(echo "$rep" | sed -n 4p | cut -d' ' -f1)
+        lowest=$(echo "$rep" | sed -n 4p | cut -d' ' -f2)
+        recline=$(echo "$rep" | sed -n 5p)
+        case "$recline" in
+            recodes\ *MISMATCH*) echo "  $n: REGRESSED (the attempts CBR discarded: ${recline#*MISMATCH })"
+                fail=$((fail+1)); return ;;
+            recodes\ *) ;;
+            *) echo "  $n: SETUP FAILED (scripts/refs/rc_ref.py printed no recodes line)"; fail=$((fail+1)); return ;;
+        esac
+        if [ -z "$tq" ] || [ "$tq" != "$wanttq" ]; then
+            echo "  $n: REGRESSED (the trial at qindex ${tq:-none}; the controller's port chooses $wanttq)"
+            fail=$((fail+1)); return
+        fi
+        if [ "$gotq" != "$wantq" ]; then
+            echo "  $n: REGRESSED (the probe reads base_q_idx $gotq; the replay gives $wantq)"; fail=$((fail+1)); return
+        fi
+        bp=$(( (bits * 30 * 10000) / (fr * vbrk * 1000) - 10000 ))
+        rate=" $((bits * 30 / fr / 1000)) kb/s against $vbrk ($bp bp);"
+        if [ "$bp" -gt "$VBR_TOL_BP" ] || [ "$bp" -lt $((0 - VBR_TOL_BP)) ]; then
+            echo "  $n: REGRESSED (the target missed: $((bits * 30 / fr)) b/s against ${vbrk}000, $bp basis points)"
+            fail=$((fail+1)); return
+        fi
+        if [ "$rcm" = "3" ]; then
+            rate="$rate buffer at lowest $((lowest * 1000 / (vbrk * 1000))) ms, ${recline#recodes } attempt(s) recoded;"
+            if [ "$under" != "0" ]; then
+                echo "  $n: REGRESSED (the buffer ran dry $under time(s), to $lowest bits)"; fail=$((fail+1)); return
+            fi
+        fi
+    elif [ "$gotq" != "$(yes "$q" | head -n "$fr" | tr '\n' ' ' | sed 's/ $//')" ]; then
+        echo "  $n: REGRESSED (the probe reads base_q_idx $gotq, not $q in every frame)"; fail=$((fail+1)); return
+    fi
+    echo "  $n ($(echo "$out" | grep -o 'bytes=[0-9]*'); key frames ${keys} (${kres#keys ok } in all, a sequence" \
+      "header in front of each); $ntr scene cut trial(s), $nkept kept a key frame (${tres});$rate $ra;" \
+      "decide $dec)"
+    pass=$((pass+1))
+    vs_judge "$n" "$fr"
+}
 # ---- MODE DECISION PAYS (0.8.7's acceptance) — the keyframe encoder deciding against deciding less ----
 # rdKIND_WxH:MAX:DA:BA:DB:BB — an ffmpeg picture (KIND 420: mandelbrot 4:2:0; 420t: testsrc2 4:2:0; 444b10:
 # mandelbrot 4:4:4 10-bit), or a clip (420p / 420mp, below), encoded at qindex 40, 80, 120, 160 and 200 twice: deciding DA in blocks of BA, and deciding
@@ -3472,5 +3671,7 @@ echo "--- 0.8.9's acceptance: drishti deciding everything against aomenc --cpu-u
 for c in $ACC_CASES; do rdcase "$c"; done
 echo "--- inter frame encoder: drishti-encoded sequences, decoded by drishti = aomdec = dav1d, every frame ---"
 for c in $INTER_CASES; do intercase "$c"; done
+echo "--- key frames: the interval, the scene cut, a decoder starting at a key frame (0.8.10 bite 6) ---"
+for c in $KEY_CASES; do keycase "$c"; done
 
 finish

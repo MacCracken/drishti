@@ -30022,7 +30022,17 @@ fn av1_frame_dec_tile(fdc, tn, buf, sz, disable_cdf, out_err): i64 {
 # av1_frame_dec_finish — the frame is fully decoded: run the in-loop filters over the
 # WHOLE frame (they cross tile boundaries by design) by reusing TILE0 (the shared-grid
 # owner) with its window reset to the full frame, and return the filtered frame.
+# In two halves (0.8.10 bite 6, for the encoder, which compares two attempts at a picture before it keeps one):
+# av1_frame_dec_filter, the filters, which change nothing outside the frame decoder, and av1_frame_dec_save, the
+# 7.20 saves into the reference slots the frame refreshes. A decoder runs both, in that order.
 fn av1_frame_dec_finish(fdc, out_err): i64 {
+    var result = av1_frame_dec_filter(fdc, out_err);
+    if (result == 0) { return 0; }
+    if (av1_frame_dec_save(fdc, out_err) != DR_OK) { return 0; }
+    return result;
+}
+# the in-loop filters over the whole frame: the filtered frame, or 0 with *out_err
+fn av1_frame_dec_filter(fdc, out_err): i64 {
     store64(out_err, DR_OK);
     var tile0 = load64(fdc + AV1FDEC_TILE0);
     if (tile0 == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }   # no tiles decoded
@@ -30032,6 +30042,16 @@ fn av1_frame_dec_finish(fdc, out_err): i64 {
     var ferr = 0;
     var result = av1_apply_loop_filters(tile0, fh, seq, load64(fdc + AV1FDEC_LR_PARAMS), &ferr);
     if (ferr != DR_OK) { store64(out_err, ferr); return 0; }
+    return result;
+}
+# the 7.20 saves into the slots the frame refreshes — its motion field, segment map and CDF context: DR_OK, or the
+# failure (also at *out_err)
+fn av1_frame_dec_save(fdc, out_err): i64 {
+    store64(out_err, DR_OK);
+    var tile0 = load64(fdc + AV1FDEC_TILE0);
+    if (tile0 == 0) { store64(out_err, DR_ERR_BAD_HEADER); return DR_ERR_BAD_HEADER; }
+    var seq = load64(fdc + AV1FDEC_SEQ);
+    var fh = load64(fdc + AV1FDEC_FH);
     # TEMPORAL-MV PRODUCER (0.7.102, spec 7.19/7.20): save this inter frame's per-8x8 motion field into the
     # DPB slots it refreshes, so a FUTURE frame's motion_field_estimation (7.9) can read it. Intra/key frames
     # save none. The field is reduced into a frame buffer, then COPIED into each refreshed slot's own buffer
@@ -30047,14 +30067,14 @@ fn av1_frame_dec_finish(fdc, out_err): i64 {
             var buf = dr_alloc(mf_bytes);
             # an OOM here must fail the frame: skipping the save left the slots' previous fields in place, and
             # a later frame's motion-field estimation then projected a STALE field (silent mis-decode, 0.8.5).
-            if (buf == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+            if (buf == 0) { store64(out_err, DR_ERR_OOM); return DR_ERR_OOM; }
             av1_mv_save_field(grid, fmi_cols, fmi_rows, seq, fh, buf);
             var rff = av1_fh_refresh_frame_flags(fh);
             var i = 0;
             while (i < 8) {
                 if (((rff >> i) & 1) != 0) {
                     var me = av1_ref_set_saved_mf(refs, i, buf, mf_bytes);
-                    if (me != DR_OK) { store64(out_err, me); return 0; }
+                    if (me != DR_OK) { store64(out_err, me); return me; }
                 }
                 i = i + 1;
             }
@@ -30077,7 +30097,7 @@ fn av1_frame_dec_finish(fdc, out_err): i64 {
         while (si < 8) {
             if (((srff >> si) & 1) != 0) {
                 var sse = av1_ref_set_saved_segids(refs, si, save_ids, av1_fh_mi_rows(fh) * av1_fh_mi_cols(fh) * 8);
-                if (sse != DR_OK) { store64(out_err, sse); return 0; }
+                if (sse != DR_OK) { store64(out_err, sse); return sse; }
             }
             si = si + 1;
         }
@@ -30098,7 +30118,7 @@ fn av1_frame_dec_finish(fdc, out_err): i64 {
             if (cdfb == 0) { serr = DR_ERR_BAD_HEADER; }   # the context tile never decoded (unreachable when complete)
         } else {
             cdfb = av1_cdf_bundle_new();
-            if (cdfb == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+            if (cdfb == 0) { store64(out_err, DR_ERR_OOM); return DR_ERR_OOM; }
             var pr = av1_fh_primary_ref_frame(fh);
             if (pr == AV1_PRIMARY_REF_NONE) {
                 serr = av1_cdf_bundle_defaults(cdfb, av1_coeff_cdf_qbucket(load64(tile0 + AV1TILE_BASE_Q)));
@@ -30107,18 +30127,18 @@ fn av1_frame_dec_finish(fdc, out_err): i64 {
                 if (src == 0) { serr = DR_ERR_UNSUPPORTED; } else { av1_cdf_copy_words(cdfb, src, AV1CB_N); }
             }
         }
-        if (serr != DR_OK) { store64(out_err, serr); return 0; }
+        if (serr != DR_OK) { store64(out_err, serr); return serr; }
         var crff = av1_fh_refresh_frame_flags(fh);
         var ci = 0;
         while (ci < 8) {
             if (((crff >> ci) & 1) != 0) {
                 var cse = av1_ref_set_saved_cdf(refs, ci, cdfb);
-                if (cse != DR_OK) { store64(out_err, cse); return 0; }
+                if (cse != DR_OK) { store64(out_err, cse); return cse; }
             }
             ci = ci + 1;
         }
     }
-    return result;
+    return DR_OK;
 }
 
 # ================================================================
@@ -31447,9 +31467,8 @@ fn av1_inter_store_block(tile, r, c, sub_size, fb, tx_size, has_chroma, is_vartx
       tx_size, has_chroma, write_intertx);
     var row_end = load64(tile + AV1TILE_ROW_END);
     var col_end = load64(tile + AV1TILE_COL_END);
-    # RefFrame[0] across the footprint, for the DEBLOCKER's 7.14.5 ref/mode deltas. Written
-    # only here: INTRA_FRAME is 0 and the grid is zero-initialised per frame, so an intra
-    # block (and the intra fork inside an inter frame) is already correct.
+    # RefFrame[0] across the footprint, for the DEBLOCKER's 7.14.5 ref/mode deltas (an intra
+    # block writes INTRA_FRAME across its own: av1_intra_store_block).
     var rf0 = av1_ib_ref(ib, 0);
     var ry = 0;
     while ((ry < bh4) && ((r + ry) < row_end)) {
@@ -32361,12 +32380,30 @@ fn av1_intra_store_mode(tile, r, c, sub_size, mi): i64 {
       load64(tile + AV1TILE_FMI_ROWS), r, c, sub_size, AV1_MM_SIMPLE);
     return DR_OK;
 }
-# storage loop 2 (is_inter=0) + the intra YModes/UVModes/MiSizes/Skips grids.
+# storage loop 2 (is_inter=0) + the intra YModes/UVModes/MiSizes/Skips grids, and RefFrame[ 0 ] INTRA_FRAME across
+# the footprint. A decoder's grid starts each frame at 0, INTRA_FRAME, but an encoder's partition search codes its
+# candidates into the very cells the tree it chooses then codes: an inter candidate's RefFrame[ 0 ] left under an intra
+# block made the deblocker's isIntra and the scene cut's intra share (src/av1_enc.cyr, THE SCENE CUT) read inter
+# (0.8.10 bite 6). SkipModes is zero-initialised alike, and safe so: the encoder codes skip_mode_present 0, so every
+# candidate writes 0 there.
 fn av1_intra_store_block(tile, r, c, sub_size, mi, tx_size, has_chroma, skip): i64 {
     av1_mi_store_final(load64(tile + AV1TILE_MVGRID), load64(tile + AV1TILE_FMI_COLS),
       load64(tile + AV1TILE_FMI_ROWS), r, c, sub_size, 0);
-    av1_block_write_grids(tile, r, c, av1_num_4x4_w(sub_size), av1_num_4x4_h(sub_size), sub_size,
+    var bw4 = av1_num_4x4_w(sub_size);
+    var bh4 = av1_num_4x4_h(sub_size);
+    av1_block_write_grids(tile, r, c, bw4, bh4, sub_size,
       load64(mi + AV1MI_YMODE), load64(mi + AV1MI_UVMODE), skip, tx_size, has_chroma, 1);
+    var row_end = load64(tile + AV1TILE_ROW_END);
+    var col_end = load64(tile + AV1TILE_COL_END);
+    var ry = 0;
+    while ((ry < bh4) && ((r + ry) < row_end)) {
+        var rx = 0;
+        while ((rx < bw4) && ((c + rx) < col_end)) {
+            av1_grid_set(tile, AV1TILE_REF0S, r + ry, c + rx, AV1_INTRA_FRAME);
+            rx = rx + 1;
+        }
+        ry = ry + 1;
+    }
     return DR_OK;
 }
 # encode an intra block's residual coeffs from the plan — the IS_INTER=0 analogue of
@@ -33467,6 +33504,9 @@ fn av1_rd_sse(a, b, p, x0, y0, w, h): i64 {
 #     least 12 — to cost the budget: the window's share of the target, plus the bits left unspent (negative when
 #     overspent). A binary search over [ qmin, qmax ], then the nearer of the two qindices around the budget (libaom's
 #     find_closest_qindex_by_rate). One qindex for key and inter frames alike: bite 2 measured the ladder not to pay.
+#     With the encoder's key frame interval (bite 6, av1_rc_set_keyint), the window counts the key frames it holds,
+#     as rav1e's guess_frame_subtypes does (rav1e then ends its window at the last of them; drishti keeps it whole).
+#     A key frame nothing schedules — forced, or at a scene cut — is not foreseen.
 #   - THE STEP of an inter frame after the first stays within 5/4 of the last frame's, either way (rav1e's clamp on
 #     its base quantizer).
 #   - THE TRIAL (rav1e's trial encode). Nothing measures a clip before its first picture: the encoder codes the key
@@ -33624,7 +33664,9 @@ enum Av1RcOff {
     AV1RC_BUFMS  = 192;  # CBR's buffer: its size, in milliseconds of the target
     AV1RC_INITMS = 200;  # ...and its fullness at the start, where the plan steers it back to
     AV1RC_FLOOR  = 208;  # CQ's floor: no qindex below it
-    AV1RC_SIZE   = 216;
+    AV1RC_KEYINT = 216;  # the encoder's key frame interval (bite 6): a key frame every KEYINT pictures (0: none)
+    AV1RC_SINCE  = 224;  # ...and the next picture's distance from the last key frame (0 before any)
+    AV1RC_SIZE   = 232;
 }
 enum Av1RcConst {
     AV1RC_KEY       = 0;         # frame types: a key frame
@@ -33832,6 +33874,20 @@ fn av1_rc_set_floor(r, q): i64 {
     store64(r + AV1RC_FLOOR, q);
     return DR_OK;
 }
+# A key frame the controller was not told of as one (bite 6): a scene cut the encoder kept as a key frame is, to the
+# controller, the inter frame it chose a qindex for — it learns it as one (av1_rc_update), as its inter scale always
+# carried a cut's cost — but the interval counts from it, as the encoder's does: the next picture is 1 after it.
+fn av1_rc_key_restart(r): i64 {
+    store64(r + AV1RC_SINCE, 1);
+    return 0;
+}
+# The key frame interval the plan counts on (bite 6): a key frame every n pictures, n >= 0, 0 for none
+# (DR_ERR_BOUNDS for n < 0, the controller as it was)
+fn av1_rc_set_keyint(r, n): i64 {
+    if ((r == 0) || (n < 0)) { return DR_ERR_BOUNDS; }
+    store64(r + AV1RC_KEYINT, n);
+    return DR_OK;
+}
 # the buffer's size and its starting fullness, in bits
 fn av1_rc_buf_bits(r): i64 { return (load64(r + AV1RC_BPS) * load64(r + AV1RC_BUFMS)) / 1000; }
 fn av1_rc_init_bits(r): i64 { return (load64(r + AV1RC_BPS) * load64(r + AV1RC_INITMS)) / 1000; }
@@ -33861,12 +33917,26 @@ fn av1_rc_window(r): i64 {
     return w;
 }
 
+# The key frames a window of w pictures from the next frame, of type t, holds (bite 6): that frame when it is one, and
+# the interval's ahead of it (rav1e's guess_frame_subtypes counts them so) — the pictures j = 1 .. w - 1 after it
+# whose distance d0 + j from the last key frame is a multiple of the interval (d0 0 for a key frame).
+fn av1_rc_window_keys(r, t, w): i64 {
+    var nk = 0;
+    var d0 = load64(r + AV1RC_SINCE);
+    if (t == AV1RC_KEY) {
+        nk = 1;
+        d0 = 0;
+    }
+    var kint = load64(r + AV1RC_KEYINT);
+    if (kint > 0) { nk = nk + ((((d0 + w) - 1) / kint) - (d0 / kint)); }
+    return nk;
+}
+
 # THE CHOICE: the qindex for the next frame, of type t, at bit depth bd, npix pixels (luma).
 fn av1_rc_pick(r, t, bd, npix): i64 {
     var lnpix = av1_rc_log2(npix);
     var w = av1_rc_window(r);
-    var nk = 0;
-    if (t == AV1RC_KEY) { nk = 1; }
+    var nk = av1_rc_window_keys(r, t, w);
     var ni = w - nk;
     var budget = (w * load64(r + AV1RC_BPT)) + load64(r + AV1RC_OFF);
     if (budget < (w * 8)) { budget = w * 8; }
@@ -33977,6 +34047,7 @@ fn av1_rc_update(r, t, q, bd, npix, bits): i64 {
     }
     if (load64(r + AV1RC_LEFT) > 0) { store64(r + AV1RC_LEFT, load64(r + AV1RC_LEFT) - 1); }
     store64(r + AV1RC_QPREV, q);
+    if (t == AV1RC_KEY) { store64(r + AV1RC_SINCE, 1); } else { store64(r + AV1RC_SINCE, load64(r + AV1RC_SINCE) + 1); }
     return 0;
 }
 
@@ -34055,6 +34126,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_COMPOUND_TYPE = 32768; # with 512: the compound type — distance-weighted, wedge, diff-weighted (0.8.9)
     AV1ENC_DECIDE_INTERINTRA = 65536; # with 32, 64 or 128: inter-intra, a single-reference block blended (0.8.9)
     AV1ENC_DECIDE_MOTION_MODE = 131072; # with 32, 64 or 128: the motion modes, OBMC and local warp (0.8.9)
+    AV1ENC_DECIDE_KEYFRAME = 262144; # with 128: a scene cut coded as a key frame, by RD (0.8.10 bite 6; KEY FRAMES)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_RC_FIXED      = 0;    # av1_encoder_set_rc: every picture at the encoder's qindex (the default)
     AV1ENC_RC_Q          = 1;    # ...each at libaom's AOM_Q ladder around it (av1_rc_ladder_qindex; 0.8.10)
@@ -37312,14 +37384,15 @@ fn av1_enc_tile(tile, ec, target): i64 {
 
 # ================================================================
 # THE ENCODER (0.8.8) — pictures in, one temporal unit out for each. The first picture is a shown KEY_FRAME, coded as
-# av1_encode_keyframe codes it (its blocks, its decisions, its sequence header in front); every picture after it is a
-# shown INTER_FRAME at the next order hint, its blocks of block_size each coded by av1_enc_block_inter, the residual
-# coded and the block skip when the residual quantizes to nothing. Its references are all seven in slot 0 (LAST_FRAME
-# the picture before it), refreshing slot 0 — or, with AV1ENC_DECIDE_REFS, the ring of three and GOLDEN of
-# av1_enc_ref_structure. An inter frame's header is av1_fh_init_inter's with TX_MODE_LARGEST (the encoder codes no inter
-# transform split): no primary reference frame, so each starts from the default CDFs. decide's bits 1-16 apply to the
-# key frame; 32 (the motion), 64 (the references), 128 (intra blocks) and 256 (the partition tree, searched as the key
-# frame's 16 searches it, from block_size up) to the inter frames.
+# av1_encode_keyframe codes it (its blocks, its decisions, its sequence header in front), and so is any picture KEY
+# FRAMES below makes one (bite 6); every other picture is a shown INTER_FRAME at the next order hint, its blocks of
+# block_size each coded by av1_enc_block_inter, the residual coded and the block skip when the residual quantizes to
+# nothing. Its references are all seven in slot 0 (LAST_FRAME the picture before it), refreshing slot 0 — or, with
+# AV1ENC_DECIDE_REFS, the ring of three and GOLDEN of av1_enc_ref_structure. An inter frame's header is
+# av1_fh_init_inter's with TX_MODE_LARGEST (the encoder codes no inter transform split): no primary reference frame, so
+# each starts from the default CDFs. decide's bits 1-16 apply to the key frames; 32 (the motion), 64 (the
+# references), 128 (intra blocks) and 256 (the partition tree, searched as the key frame's 16 searches it, from
+# block_size up) to the inter frames.
 #
 # The encoder keeps a decoder's reference state, updated as a decoder updates it: each frame's reconstruction is the
 # decoder's frame end (av1_frame_dec_finish: the saved motion field, segment map and CDF context into the slots it
@@ -37365,7 +37438,17 @@ enum Av1EncoderOff {
     AV1E_RECN   = 160;    # CBR (bite 5): the attempts the last picture discarded, 0 .. AV1ENC_RECODE_MAX
     AV1E_RECQ   = 168;    # ...each one's qindex (AV1ENC_RECODE_MAX i64)
     AV1E_RECB   = 232;    # ...and its bits (AV1ENC_RECODE_MAX i64)
-    AV1E_SIZE   = 296;
+    # key frames (bite 6) — see "KEY FRAMES" below
+    AV1E_KEYINT = 296;    # a key frame at least every KEYINT pictures (0: none after the first)
+    AV1E_FORCE  = 304;    # 1: the next picture is coded as a key frame (av1_encoder_force_key)
+    AV1E_KPOS   = 312;    # the last key frame's picture number (AV1E_COUNT as it was coded)
+    AV1E_ISKEY  = 320;    # 1: the last picture coded was a key frame
+    AV1E_ICELLS = 328;    # the last inter frame coded: its 4x4 cells its search coded intra
+    AV1E_CELLS  = 336;    # ...and its cells
+    AV1E_CUT    = 344;    # 1: the last picture was coded as a key frame too (AV1ENC_DECIDE_KEYFRAME), 0 not
+    AV1E_CUTV   = 352;    # ...4 i64: the inter attempt's bits and squared error, then the key attempt's
+    AV1E_CUTQ   = 384;    # ...and the qindex both were coded at
+    AV1E_SIZE   = 392;
 }
 
 # An encoder coding at qindex base_q_idx (0..255; 0 = lossless: every picture's base_q_idx, until
@@ -37382,7 +37465,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 262144)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 524288)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -37422,6 +37505,15 @@ fn av1_encoder_new_in(base_q_idx, block_size, sb128, decide): i64 {
     store64(e + AV1E_RC, AV1ENC_RC_FIXED);
     store64(e + AV1E_RCS, rcs);
     store64(e + AV1E_RECN, 0);
+    store64(e + AV1E_KEYINT, 0);
+    store64(e + AV1E_FORCE, 0);
+    store64(e + AV1E_KPOS, 0);
+    store64(e + AV1E_ISKEY, 0);
+    store64(e + AV1E_ICELLS, 0);
+    store64(e + AV1E_CELLS, 0);
+    store64(e + AV1E_CUT, 0);
+    dr_fill(e + AV1E_CUTV, 0, 32);
+    store64(e + AV1E_CUTQ, 0);
     return e;
 }
 # THE QINDEX OF EACH PICTURE (0.8.10). av1_encoder_set_qindex sets the encoder's qindex (0..255) for the pictures
@@ -37506,12 +37598,127 @@ fn av1_encoder_rc_recode(e, i, out_q, out_bits): i64 {
     store64(out_bits, load64(e + AV1E_RECB + (i * 8)));
     return DR_OK;
 }
-# picture k's frame type for the controller (k 0, the first, is the key frame)
+# KEY FRAMES (bite 6). A key frame starts a GROUP, the pictures from it to the next key frame. The first picture is
+# one; so is a picture av1_encoder_force_key asks for, and, with av1_encoder_set_key_interval n (0, the default: none),
+# the picture n after the last key frame — libaom's one-pass key frames (ratectrl.c set_key_frame: the first frame,
+# one forced by FRAMEFLAGS_KEY, kf_max_dist's), whose kf_max_dist is 9999 by default; rav1e's max_key_frame_interval
+# is 240. A shown key frame refreshes every slot (5.9.2), its sequence header goes in front of it, where a decoder may
+# start, and what the encoder counts by picture restarts with it, as libaom's frame_number does (encoder.c
+# av1_encode): the order hint, the reference ring and GOLDEN's interval, the AOM_Q ladder's delta_rate. So picture k
+# of a group is coded as picture k of a clip starting at its key frame would be, the encoder's state aside (the rate
+# controller; the deblocking search's start, though a key frame's starts at 0 anyway). av1_encoder_last_key says
+# whether the last picture was a key frame: a container's sync sample.
+# av1_encoder_set_key_interval and av1_encoder_force_key return DR_OK, or DR_ERR_BOUNDS (no encoder, n below 0)
+# leaving the encoder as it was; a forced key frame is the next picture coded (one refused leaves it pending).
+fn av1_encoder_set_key_interval(e, n): i64 {
+    if ((e == 0) || (n < 0)) { return DR_ERR_BOUNDS; }
+    store64(e + AV1E_KEYINT, n);
+    av1_rc_set_keyint(load64(e + AV1E_RCS), n);   # the rate controller's plan counts them
+    return DR_OK;
+}
+fn av1_encoder_force_key(e): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    store64(e + AV1E_FORCE, 1);
+    return DR_OK;
+}
+# 1 when the last picture coded was a key frame (0 before any, or for no encoder)
+fn av1_encoder_last_key(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_ISKEY);
+}
+# 1 when picture count (the next) is due to be a key frame: the first, a forced one, or the interval's
+fn av1_encoder_key_due(e, count): i64 {
+    if ((count == 0) || (load64(e + AV1E_FORCE) != 0)) { return 1; }
+    var n = load64(e + AV1E_KEYINT);
+    return (n > 0) && ((count - load64(e + AV1E_KPOS)) >= n);
+}
+# THE SCENE CUT (AV1ENC_DECIDE_KEYFRAME; with AV1ENC_DECIDE_INTRA, without which an inter frame has no intra blocks).
+# The encoder's own decision, by RD: a picture coded as an inter frame of which at least half the area its search
+# coded intra (av1_enc_cut_due) is coded again as a key frame at the same qindex, each attempt's picture filtered,
+# and the key frame kept when its RD cost — libaom's RDCOST over the whole picture, at the inter frames' multiplier
+# (av1_enc_cut_cost) — is strictly lower. The half only says when to try; the RD cost decides. Measured (CHANGELOG
+# 0.8.10 bite 6): at a cut the key frame codes the picture at about the same rate and 10-15% less squared error than
+# an inter frame of intra blocks, and every picture after it refers to the new scene alone. libaom's one-pass
+# encoders place no key frame at a cut (its real-time one flags a scene change for rate control alone,
+# av1_rc_scene_detection_onepass_rt); its two-pass and lookahead ones find cuts in first-pass statistics
+# (test_candidate_kf), and rav1e in a lookahead's frame costs — drishti has no lookahead. To the rate controller a
+# cut kept as a key frame is the inter frame it chose a qindex for: coded again (CBR), learned and counted as one, as
+# its inter scale always carried a cut's cost; only the interval restarts there (av1_rc_key_restart).
+# av1_encoder_cut_trial reports the last picture's two attempts: what no stream carries.
+fn av1_enc_cut_due(e): i64 {
+    if ((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_KEYFRAME) == 0) { return 0; }
+    var cells = load64(e + AV1E_CELLS);
+    return (cells > 0) && ((load64(e + AV1E_ICELLS) * 2) >= cells);
+}
+# an inter frame's 4x4 cells its search coded intra (RefFrame[ 0 ] INTRA_FRAME) into AV1E_ICELLS, its cells into
+# AV1E_CELLS
+fn av1_enc_count_intra(e, tile, fh): i64 {
+    var n = 0;
+    var r = 0;
+    while (r < av1_fh_mi_rows(fh)) {
+        var c = 0;
+        while (c < av1_fh_mi_cols(fh)) {
+            if (av1_grid_get(tile, AV1TILE_REF0S, r, c) <= AV1_INTRA_FRAME) { n = n + 1; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    store64(e + AV1E_ICELLS, n);
+    store64(e + AV1E_CELLS, av1_fh_mi_rows(fh) * av1_fh_mi_cols(fh));
+    return 0;
+}
+# the squared error of picture rec against its source src over every visible sample of every plane
+fn av1_enc_frame_sse(src, rec): i64 {
+    var s = 0;
+    var p = 0;
+    while (p < dr_frame_num_planes(src)) {
+        s = s + av1_rd_sse(src, rec, p, 0, 0, dr_frame_plane_width(src, p), dr_frame_plane_height(src, p));
+        p = p + 1;
+    }
+    return s;
+}
+# a picture's RD cost, coded in bits bits with squared error sse at qindex q, bit depth bd: libaom's RDCOST at its
+# inter frame multiplier
+fn av1_enc_cut_cost(bd, q, bits, sse): i64 {
+    return av1_rd_cost(av1_rd_mult_inter(bd, q), bits << AV1_COST_SHIFT, av1_rd_dist(sse, bd));
+}
+# 1 when the scene cut keeps the key frame: its RD cost (kb bits, squared error ks) strictly below the inter frame's
+# (ib, is), both at qindex q
+fn av1_enc_cut_keep(bd, q, ib, is, kb, ks): i64 {
+    return av1_enc_cut_cost(bd, q, kb, ks) < av1_enc_cut_cost(bd, q, ib, is);
+}
+# The last picture's scene cut trial: 1 when it was coded as a key frame too, with the qindex both attempts were coded
+# at (*out_q: the picture's own, before any CBR recode), the inter attempt's bits and squared error at *out_ib /
+# *out_is and the key attempt's at *out_kb / *out_ks; 0 (and zeros) when not, or for no encoder. And the last inter
+# frame coded's cells its search coded intra, and its cells (0 and 0 before one).
+fn av1_encoder_cut_trial(e, out_q, out_ib, out_is, out_kb, out_ks): i64 {
+    store64(out_q, 0);
+    store64(out_ib, 0);
+    store64(out_is, 0);
+    store64(out_kb, 0);
+    store64(out_ks, 0);
+    if ((e == 0) || (load64(e + AV1E_CUT) == 0)) { return 0; }
+    store64(out_q, load64(e + AV1E_CUTQ));
+    store64(out_ib, load64(e + AV1E_CUTV));
+    store64(out_is, load64(e + AV1E_CUTV + 8));
+    store64(out_kb, load64(e + AV1E_CUTV + 16));
+    store64(out_ks, load64(e + AV1E_CUTV + 24));
+    return 1;
+}
+fn av1_encoder_intra_cells(e, out_cells): i64 {
+    store64(out_cells, 0);
+    if (e == 0) { return 0; }
+    store64(out_cells, load64(e + AV1E_CELLS));
+    return load64(e + AV1E_ICELLS);
+}
+# The frame type for the controller of picture k of its group — the pictures from a key frame to the next (k 0, the
+# group's key frame; KEY FRAMES above)
 fn av1_encoder_rc_type(k): i64 {
     if (k == 0) { return AV1RC_KEY; }
     return AV1RC_INTER;
 }
-# picture k's base_q_idx at the sequence's bit depth (k 0, the first, is the key frame)
+# picture k of its group's base_q_idx at the sequence's bit depth (k 0, the key frame: libaom's frame_number, which
+# its encoder resets at a key frame, encoder.c av1_encode)
 fn av1_encoder_frame_qindex(e, s, k): i64 {
     var q = load64(e + AV1E_QIDX);
     var mode = load64(e + AV1E_RC);
@@ -37576,7 +37783,7 @@ fn av1_enc_same_format(s, src): i64 {
 }
 
 # One frame, under header fh, of src: the decoder's frame and tile (the inter lane's context on an inter frame), the
-# tile coded (av1_enc_tile), the temporal unit written — temporal delimiter, the sequence header in front of the first
+# tile coded (av1_enc_tile), the temporal unit written — temporal delimiter, the sequence header in front of a key
 # frame, the frame OBU against the encoder's reference state — and then the decoder's frame end and 7.20 reference
 # update. Returns the temporal unit (its length at *out_len, the reconstruction at *out_recon), or 0 with *out_err.
 # In two halves (bite 5): av1_enc_frame_code codes the picture and writes its temporal unit, and leaves the
@@ -37587,7 +37794,7 @@ fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
     var fdc = 0;
     var tu = av1_enc_frame_code(e, src, fh, out_len, &fdc, out_err);
     if (tu == 0) { return 0; }
-    if (av1_enc_frame_commit(e, fh, fdc, out_recon, out_err) != DR_OK) { return 0; }
+    if (av1_enc_frame_commit(e, fh, fdc, 0, out_recon, out_err) != DR_OK) { return 0; }
     return tu;
 }
 fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
@@ -37661,6 +37868,7 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     store64(tile + AV1TILE_EKEY, ec);
     av1_enc_tile(tile, ec, load64(e + AV1E_BSIZE));
     store64(tile + AV1TILE_EKEY, 0);
+    if (intra == 0) { av1_enc_count_intra(e, tile, fh); }   # what THE SCENE CUT reads (KEY FRAMES)
     if (load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_LOOP_FILTER) {
         var lfe = av1_enc_lf_pick(e, tile, fh, src);
         if (lfe != DR_OK) { store64(out_err, lfe); return 0; }
@@ -37697,7 +37905,9 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     store64(tiles, tbytes);
     store64(sizes, tlen);
     var rc = av1_td_write_obu(bw);
-    if ((rc == DR_OK) && (load64(e + AV1E_COUNT) == 0)) { rc = av1_seq_write_obu(bw, s); }
+    # the sequence header in front of every key frame (bite 6; libaom's av1_pack_bitstream writes it so), where a
+    # decoder may start
+    if ((rc == DR_OK) && (av1_fh_frame_type(fh) == AV1_KEY_FRAME)) { rc = av1_seq_write_obu(bw, s); }
     if (rc == DR_OK) { rc = av1_frame_write_obu(bw, s, refs, fh, 0, 0, 0, tiles, sizes); }
     if (rc != DR_OK) { store64(out_err, rc); return 0; }
     var n = dr_bw_flush(bw);
@@ -37706,20 +37916,26 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     store64(out_fdc, fdc);
     return dr_bw_buf(bw);
 }
-# The decoder's frame end on the attempt kept (fdc, its header fh): the picture a decoder outputs (at *out_recon), and
-# the slots' saved state; then the reference update the next frame's header and prediction are read against.
-# DR_OK, or the failure (also at *out_err).
-fn av1_enc_frame_commit(e, fh, fdc, out_recon, out_err): i64 {
+# The decoder's frame end on the attempt kept (fdc, its header fh): the picture a decoder outputs (at *out_recon) —
+# recon when the attempt's filters ran already (av1_frame_dec_filter: THE SCENE CUT compares two attempts' pictures),
+# else 0 to run them here — and the slots' saved state (av1_frame_dec_save); then the reference update the next
+# frame's header and prediction are read against. DR_OK, or the failure (also at *out_err).
+fn av1_enc_frame_commit(e, fh, fdc, recon, out_recon, out_err): i64 {
     var err = 0;
-    var recon = av1_frame_dec_finish(fdc, &err);
-    if (recon == 0) { store64(out_err, err); return err; }
+    if (recon == 0) {
+        recon = av1_frame_dec_filter(fdc, &err);
+        if (recon == 0) { store64(out_err, err); return err; }
+    }
+    var se = av1_frame_dec_save(fdc, &err);
+    if (se != DR_OK) { store64(out_err, se); return se; }
     var ue = av1_dpb_update(load64(e + AV1E_DPB), load64(e + AV1E_REFS), load64(e + AV1E_SEQ), fh, recon);
     if (ue != DR_OK) { store64(out_err, ue); return ue; }
     store64(out_recon, recon);
     return DR_OK;
 }
 
-# THE REFERENCE STRUCTURE with AV1ENC_DECIDE_REFS, for picture k (1 and up) and its header fh: slots 0, 1 and 2 hold
+# THE REFERENCE STRUCTURE with AV1ENC_DECIDE_REFS, for picture k of its group (1 and up: the pictures since the last
+# key frame, KEY FRAMES above) and its header fh: slots 0, 1 and 2 hold
 # the three pictures before it in a ring and slot 3 a GOLDEN picture. LAST_FRAME is slot ( k - 1 ) mod 3, LAST2_FRAME
 # ( k - 2 ) mod 3, LAST3_FRAME k mod 3 — the slot it refreshes; GOLDEN_FRAME is slot 3, and so are BWDREF_FRAME,
 # ALTREF2_FRAME and ALTREF_FRAME (every picture is coded in display order, so nothing lies ahead of it: GOLDEN is the
@@ -38226,7 +38442,7 @@ fn av1_enc_ref_structure(fh, e, k): i64 {
 
 # Encode src, the encoder's next picture (a DrFrame of any format drishti decodes: 1 or 3 planes, 8 / 10 / 12 bits,
 # 4:2:0 / 4:2:2 / 4:4:4, at most 4096 samples wide in one tile; every picture after the first in the first's format).
-# Returns its temporal unit — temporal delimiter, the sequence header OBU (the first picture only), the frame OBU —
+# Returns its temporal unit — temporal delimiter, the sequence header OBU (a key frame's only), the frame OBU —
 # with its byte length at *out_len, and at *out_recon the frame any conforming decoder outputs for it (cropped to src's
 # size). 0 on error, DR_ERR_* at *out_err: BOUNDS for a bad argument or a picture not in the first one's format,
 # UNSUPPORTED for a frame needing more than one tile, OOM. A refused picture — a bad argument, a picture out of the
@@ -38263,16 +38479,17 @@ fn av1_encoder_frame_start(e): i64 {
     dr_arena_reset(load64(e + AV1E_CARENA));
     return 0;
 }
-# Picture count's frame header at qindex q: a shown KEY_FRAME for the first, else an INTER_FRAME at the next order
-# hint with what decide asks of it (the reference structure, compound, the filters, the motion modes). 0 with *out_err.
-fn av1_encoder_frame_header(e, s, count, q, out_err): i64 {
-    if (count == 0) { return av1_fh_init_key(s, q, out_err); }
-    var oh = count & ((1 << av1_seq_order_hint_bits(s)) - 1);
+# The frame header of picture k of its group at qindex q: a shown KEY_FRAME for k 0 (order hint 0), else an
+# INTER_FRAME at order hint k with what decide asks of it (the reference structure, compound, the filters, the motion
+# modes). 0 with *out_err.
+fn av1_encoder_frame_header(e, s, k, q, out_err): i64 {
+    if (k == 0) { return av1_fh_init_key(s, q, out_err); }
+    var oh = k & ((1 << av1_seq_order_hint_bits(s)) - 1);
     var fh = av1_fh_init_inter(s, load64(e + AV1E_REFS), q, oh, 0, 1, out_err);
     if (fh == 0) { return 0; }
     var decide = load64(e + AV1E_DECIDE);
     if (av1_fh_tx_mode(fh) != AV1_ONLY_4X4) { store64(fh + AV1FH_TX_MODE, AV1_TX_MODE_LARGEST); }
-    if (decide & AV1ENC_DECIDE_REFS) { av1_enc_ref_structure(fh, e, count); }
+    if (decide & AV1ENC_DECIDE_REFS) { av1_enc_ref_structure(fh, e, k); }
     if (decide & AV1ENC_DECIDE_COMPOUND) { av1_enc_compound_header(fh, e); }
     if (decide & AV1ENC_DECIDE_FILTER) {
         store64(fh + AV1FH_INTERP_FILTER, AV1_INTERP_SWITCHABLE);   # each block codes its own (5.9.10)
@@ -38300,9 +38517,14 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     } else {
         if (av1_enc_same_format(s, src) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     }
-    var fh = av1_encoder_frame_header(e, s, count, av1_encoder_frame_qindex(e, s, count), &err);
+    # the picture's place in its group (KEY FRAMES above): 0, a key frame, when one is due
+    var k = count - load64(e + AV1E_KPOS);
+    if (av1_encoder_key_due(e, count)) { k = 0; }
+    var kt = k;    # its place for the rate controller: a scene cut kept as a key frame stays the inter frame it chose
+    var fh = av1_encoder_frame_header(e, s, k, av1_encoder_frame_qindex(e, s, k), &err);
     if (fh == 0) { store64(out_err, err); return 0; }
     var lf0[32];    # 32 bytes: the last frame's four loop filter levels, where an inter attempt's search starts
+    var lfi[32];    # 32 bytes: the inter attempt's, where the next picture's search starts if it is kept (bite 6)
     dr_copy(&lf0, e + AV1E_LF, 32);
     var rcs = load64(e + AV1E_RCS);
     var bd = av1_seq_bitdepth(s);
@@ -38325,27 +38547,70 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
             }
         }
     }
+    # THE SCENE CUT (bite 6, AV1ENC_DECIDE_KEYFRAME; KEY FRAMES above): an inter frame mostly intra is coded again as
+    # a key frame at its qindex, and the attempt whose RD cost is lower kept — the key frame only when strictly lower
+    var recon = 0;    # the kept attempt's filtered picture, when the comparison made it
+    store64(e + AV1E_CUT, 0);
+    if ((tu != 0) && (k != 0) && av1_enc_cut_due(e)) {
+        dr_copy(&lfi, e + AV1E_LF, 32);
+        var qc = av1_fh_base_q_idx(fh);
+        var ri = av1_frame_dec_filter(fdc, out_err);
+        var fk = 0;
+        if (ri != 0) { fk = av1_fh_init_key(s, qc, out_err); }
+        var lenk = 0;
+        var fdck = 0;
+        var tuk = 0;
+        if (fk != 0) { tuk = av1_enc_frame_code(e, src, fk, &lenk, &fdck, out_err); }
+        var rk = 0;
+        if (tuk != 0) { rk = av1_frame_dec_filter(fdck, out_err); }
+        if (rk == 0) {
+            tu = 0;
+        } else {
+            var bi = load64(out_len) * 8;
+            var si = av1_enc_frame_sse(src, ri);
+            var bk = lenk * 8;
+            var sk = av1_enc_frame_sse(src, rk);
+            store64(e + AV1E_CUT, 1);
+            store64(e + AV1E_CUTV, bi);
+            store64(e + AV1E_CUTV + 8, si);
+            store64(e + AV1E_CUTV + 16, bk);
+            store64(e + AV1E_CUTV + 24, sk);
+            store64(e + AV1E_CUTQ, qc);
+            if (av1_enc_cut_keep(bd, qc, bi, si, bk, sk)) {
+                k = 0;
+                fh = fk;
+                tu = tuk;
+                fdc = fdck;
+                recon = rk;
+                store64(out_len, lenk);
+            } else {
+                dr_copy(e + AV1E_LF, &lfi, 32);   # the key attempt's search moved it
+                recon = ri;
+            }
+        }
+    }
     # THE RECODE (CBR, bite 5): a picture that would run the buffer dry is coded again (av1_rc_recode_q), each attempt
     # from the state the first started from; the discarded ones are kept for av1_encoder_rc_recode
     while ((tu != 0) && (load64(e + AV1E_RECN) < AV1ENC_RECODE_MAX) && av1_encoder_rc_on(e)) {
         var qa = av1_fh_base_q_idx(fh);
         var ba = load64(out_len) * 8;
-        var qb = av1_rc_recode_q(rcs, av1_encoder_rc_type(count), qa, ba, bd);
+        var qb = av1_rc_recode_q(rcs, av1_encoder_rc_type(kt), qa, ba, bd);
         if (qb <= qa) { break; }
         var nr = load64(e + AV1E_RECN);
         store64(e + AV1E_RECQ + (nr * 8), qa);
         store64(e + AV1E_RECB + (nr * 8), ba);
         store64(e + AV1E_RECN, nr + 1);
-        fh = av1_encoder_frame_header(e, s, count, qb, &err);
+        fh = av1_encoder_frame_header(e, s, k, qb, &err);
         if (fh == 0) {
             store64(out_err, err);
             tu = 0;
         } else {
             dr_copy(e + AV1E_LF, &lf0, 32);
+            recon = 0;
             tu = av1_enc_frame_code(e, src, fh, out_len, &fdc, out_err);
         }
     }
-    if ((tu != 0) && (av1_enc_frame_commit(e, fh, fdc, out_recon, out_err) != DR_OK)) { tu = 0; }
+    if ((tu != 0) && (av1_enc_frame_commit(e, fh, fdc, recon, out_recon, out_err) != DR_OK)) { tu = 0; }
     if (tu == 0) {
         if (load64(out_err) == DR_OK) { store64(out_err, DR_ERR_BOUNDS); }   # every failure has a code
         store64(e + AV1E_ERR, load64(out_err));
@@ -38355,8 +38620,12 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     }
     if (av1_encoder_rc_on(e)) {
         # the controller learns what the picture cost: its whole temporal unit
-        av1_rc_update(rcs, av1_encoder_rc_type(count), av1_fh_base_q_idx(fh), bd, npix, load64(out_len) * 8);
+        av1_rc_update(rcs, av1_encoder_rc_type(kt), av1_fh_base_q_idx(fh), bd, npix, load64(out_len) * 8);
+        if ((k == 0) && (kt != 0)) { av1_rc_key_restart(rcs); }   # a scene cut's key frame: the interval from it
     }
+    if (k == 0) { store64(e + AV1E_KPOS, count); }
+    store64(e + AV1E_ISKEY, k == 0);
+    store64(e + AV1E_FORCE, 0);
     store64(e + AV1E_COUNT, count + 1);
     return tu;
 }
@@ -38387,8 +38656,8 @@ fn av1_encode_ivf(srcs, count, base_q_idx, block_size, sb128, decide, out_len, o
     return av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err);
 }
 # av1_encode_ivf through an encoder the caller made and set up (av1_encoder_set_qindex, av1_encoder_set_rc): its next
-# count pictures, which should be its first (the file's header takes the first's size, and a decoder needs the
-# sequence header only the first carries).
+# count pictures, which should be its first (the file's header takes the first's size, and a decoder starts at a key
+# frame, which the first is).
 fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
     store64(out_len, 0);
     store64(out_err, DR_OK);

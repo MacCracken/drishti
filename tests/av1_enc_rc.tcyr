@@ -44,6 +44,7 @@ var Rct_Recs = 0;   # the reconstructions (copies)
 var Rct_RecN = 0;   # RCT_MAX i64: the attempts each picture discarded (bite 5)
 var Rct_RecQ = 0;   # RCT_MAX * AV1ENC_RECODE_MAX i64: their qindices
 var Rct_RecB = 0;   # ...and bits
+var Rct_Keys = 0;   # RCT_MAX i64: av1_encoder_last_key after each picture (bite 6)
 var Rct_Seed = 1;
 fn rct_rnd(): i64 {
     Rct_Seed = ((Rct_Seed * 1103515245) + 12345) & 2147483647;
@@ -102,6 +103,7 @@ fn rct_enc(e, k): i64 {
     store64(Rct_Tus + (k * 8), cp);
     store64(Rct_Lens + (k * 8), len);
     store64(Rct_Recs + (k * 8), rc);
+    store64(Rct_Keys + (k * 8), av1_encoder_last_key(e));
     var nr = av1_encoder_rc_recodes(e);
     store64(Rct_RecN + (k * 8), nr);
     var i = 0;
@@ -170,8 +172,19 @@ fn rct_same(a, b): i64 {
 }
 # The n temporal units kept, read as a decoder reads them: each frame header parsed against the reference state the
 # frames before it left, each frame decoded against the DPB and the 7.20 update run. Each frame's base_q_idx must be
-# want[ k ] (n i64), its picture the encoder's reconstruction, and where want[ k ] is 0 the source itself. 0, or -1
-# when a frame did not parse or decode.
+# want[ k ] (n i64), its picture the encoder's reconstruction, and where want[ k ] is 0 the source itself; a key frame
+# exactly where rct_is_key puts one (bite 6). 0, or -1 when a frame did not parse or decode.
+var Rct_EKeyInt = 0;   # bite 6: the encoder's key frame interval (0: none)
+var Rct_CutOK = 0;     # bite 6: 1 when the encoder decides scene cuts, so a key frame may come where none is due
+# 1 when picture k's key frame is DUE: the first, or Rct_EKeyInt after the last key frame the encoder coded before it
+# (Rct_Keys: a scene cut's key frame restarts the interval, as the encoder's)
+fn rct_is_key(k): i64 {
+    if (k == 0) { return 1; }
+    if (Rct_EKeyInt <= 0) { return 0; }
+    var j = k - 1;
+    while ((j > 0) && (load64(Rct_Keys + (j * 8)) == 0)) { j = j - 1; }
+    return (k - j) >= Rct_EKeyInt;
+}
 fn rct_check(n, want, what): i64 {
     var refs = av1_ref_state_new();
     var dpb = av1_dpb_new();
@@ -191,6 +204,13 @@ fn rct_check(n, want, what): i64 {
                 var fh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, tu + off, sz, &e);
                 if (fh == 0) { assert(0, what); return 0 - 1; }
                 assert_eq(av1_fh_base_q_idx(fh), load64(want + (k * 8)), what);
+                if (Rct_CutOK) {
+                    assert_eq(av1_fh_frame_type(fh) == AV1_KEY_FRAME, load64(Rct_Keys + (k * 8)),
+                      "...a key frame where the encoder says it coded one");
+                    if (rct_is_key(k)) { assert(av1_fh_frame_type(fh) == AV1_KEY_FRAME, "...and where one is due"); }
+                } else {
+                    assert_eq(av1_fh_frame_type(fh) == AV1_KEY_FRAME, rct_is_key(k), "...a key frame where one is due");
+                }
                 var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
                 var fr = av1_decode_frame_ref(seq, fh, dpb, refs, tu + off + hb, sz - hb, &e);
                 if (fr == 0) { assert(0, what); return 0 - 1; }
@@ -568,6 +588,16 @@ fn rct_size(kind, k, q): i64 {
         if (kk == 0) { b8 = 3000000; }
         return b8 / (a + 10);
     }
+    if (kind == 9) {
+        var b9 = 1000000 + (9000 * (kk % 10));
+        if ((kk % 10) == 0) { b9 = 5000000; }
+        return b9 / (a + 8);
+    }
+    if (kind == 10) {
+        var b10 = 700000;
+        if ((kk % 8) == 0) { b10 = 4000000; }
+        return b10 / (a + 10);
+    }
     if (kind == 7) {
         var b7 = 3000000;
         if (kk < 16) { b7 = 20000; }
@@ -583,13 +613,15 @@ fn rct_size(kind, k, q): i64 {
 # choice, its bits rct_size( kind, k, q ), the first key frame twice (the trial, picture -1's size). The controller,
 # in mode Rct_Mode (bite 4: with Rct_BufMs / Rct_InitMs for CBR, Rct_Floor for CQ). A CBR picture that would run the
 # buffer dry is coded again (bite 5), each discarded attempt's picture, qindex and bits kept in Rct_SRec (Rct_SRecN of
-# them), as the encoder codes them.
+# them), as the encoder codes them. With Rct_KeyInt (bite 6) the controller is told that interval, and every picture a
+# multiple of it is a key frame too.
 var Rct_SRec = 0;   # 3 * 16 i64
 var Rct_SRecN = 0;
 var Rct_Mode = 0;
 var Rct_BufMs = 6000;
 var Rct_InitMs = 4000;
 var Rct_Floor = 0;
+var Rct_KeyInt = 0;
 fn rct_run(bd, w, h, bps, fn_, fd, qmin, qmax, left, kind, key2, n): i64 {
     var r = av1_rc_new();
     assert_eq(av1_rc_set_target(r, bps, fn_, fd), DR_OK, "the scenario's target");
@@ -598,11 +630,12 @@ fn rct_run(bd, w, h, bps, fn_, fd, qmin, qmax, left, kind, key2, n): i64 {
     assert_eq(av1_rc_set_mode(r, Rct_Mode), DR_OK, "...its mode");
     assert_eq(av1_rc_set_buffer(r, Rct_BufMs, Rct_InitMs), DR_OK, "...its buffer");
     assert_eq(av1_rc_set_floor(r, Rct_Floor), DR_OK, "...its floor");
+    assert_eq(av1_rc_set_keyint(r, Rct_KeyInt), DR_OK, "...its key frame interval");
     Rct_SRecN = 0;
     var k = 0;
     while (k < n) {
         var t = AV1RC_INTER;
-        if ((k == 0) || (k == key2)) { t = AV1RC_KEY; }
+        if ((k == 0) || (k == key2) || ((Rct_KeyInt > 0) && ((k % Rct_KeyInt) == 0))) { t = AV1RC_KEY; }
         var q = av1_rc_pick(r, t, bd, w * h);
         if (k == 0) {
             av1_rc_calibrate(r, q, bd, w * h, rct_size(kind, 0 - 1, q));
@@ -874,6 +907,68 @@ fn test_rc_recode() {
     Rct_BufMs = 6000;
     Rct_InitMs = 4000;
 }
+# bite 6: the plan counts the key frame interval's key frames (scripts/refs/rc_ref.py WK_CASES and scenarios L, M)
+fn rct_wk(kint, since, t, w, want, what): i64 {
+    var r = av1_rc_new();
+    av1_rc_set_keyint(r, kint);
+    store64(r + AV1RC_SINCE, since);
+    assert_eq(av1_rc_window_keys(r, t, w), want, what);
+    return 0;
+}
+fn test_rc_keyint() {
+    rct_wk(10, 0, AV1RC_KEY, 30, 3, "window keys: interval 10, a key frame, 30 pictures: it, 10 and 20");
+    rct_wk(10, 0, AV1RC_KEY, 31, 4, "...31 pictures: 30 too");
+    rct_wk(10, 0, AV1RC_KEY, 10, 1, "...10 pictures: it alone");
+    rct_wk(10, 0, AV1RC_KEY, 11, 2, "...11: 10 too");
+    rct_wk(10, 9, AV1RC_INTER, 1, 0, "...an inter frame 9 after a key, a window of 1: none");
+    rct_wk(10, 9, AV1RC_INTER, 2, 1, "...of 2: the next");
+    rct_wk(10, 1, AV1RC_INTER, 9, 0, "...1 after, 9 pictures: none (to 9)");
+    rct_wk(10, 1, AV1RC_INTER, 10, 1, "...10 pictures: 10");
+    rct_wk(10, 11, AV1RC_INTER, 9, 0, "...11 after (an interval set late), 9 pictures: none (to 19)");
+    rct_wk(10, 11, AV1RC_INTER, 10, 1, "...10 pictures: 20");
+    rct_wk(10, 7, AV1RC_KEY, 30, 3, "...a key frame off the grid (forced, 7 after the last): from it, 10 and 20");
+    rct_wk(1, 0, AV1RC_KEY, 12, 12, "interval 1: every picture of 12");
+    rct_wk(1, 5, AV1RC_INTER, 12, 11, "...after this inter frame, the 11 others");
+    rct_wk(0, 3, AV1RC_INTER, 60, 0, "no interval: none");
+    rct_wk(240, 1, AV1RC_INTER, 1048576, 4369, "interval 240, the largest window: 4369");
+    assert_eq(av1_rc_set_keyint(av1_rc_new(), 0 - 1), DR_ERR_BOUNDS, "an interval below 0 is refused");
+    assert_eq(av1_rc_set_keyint(0, 8), DR_ERR_BOUNDS, "...as is no controller");
+    # the distance from the last key frame, as the updates tell it
+    var r = av1_rc_new();
+    av1_rc_set_target(r, 300000, 30, 1);
+    assert_eq(load64(r + AV1RC_SINCE), 0, "a new controller: 0");
+    av1_rc_update(r, AV1RC_KEY, 100, 8, 176 * 144, 20000);
+    assert_eq(load64(r + AV1RC_SINCE), 1, "after a key frame: 1");
+    av1_rc_update(r, AV1RC_INTER, 100, 8, 176 * 144, 5000);
+    av1_rc_update(r, AV1RC_INTER, 100, 8, 176 * 144, 5000);
+    assert_eq(load64(r + AV1RC_SINCE), 3, "...two inter frames: 3");
+    av1_rc_update(r, AV1RC_KEY, 100, 8, 176 * 144, 20000);
+    assert_eq(load64(r + AV1RC_SINCE), 1, "...a key frame again: 1");
+    # scenario L: a key frame every 10, 30 pictures told
+    Rct_KeyInt = 10;
+    r = rct_run(8, 176, 144, 400000, 30, 1, 1, 255, 30, 9, 0 - 1, 30);
+    rct_w10(0, 140, 139, 126, 112, 99, 81, 72, 74, 76, 78);
+    rct_w10(10, 79, 86, 85, 82, 80, 80, 81, 81, 82, 83);
+    rct_w10(20, 84, 89, 89, 87, 85, 84, 83, 84, 86, 91);
+    rct_cmp(30, "L: a key frame every 10, 30 pictures told: the plan counts them");
+    rct_state(r, 132, 25510, 129319, 23618, 0 - 277, 27, "L: the trial's qindex");
+    # scenario M: CBR untold, a key frame every 8 through a 500 ms buffer at 250
+    Rct_KeyInt = 8;
+    Rct_Mode = AV1RC_CBR;
+    Rct_BufMs = 500;
+    Rct_InitMs = 250;
+    r = rct_run(8, 176, 144, 300000, 30, 1, 1, 255, 0, 10, 0 - 1, 28);
+    rct_w10(0, 143, 143, 130, 117, 103, 88, 73, 71, 71, 80);
+    rct_w10(10, 98, 98, 96, 92, 89, 86, 84, 84, 100, 101);
+    rct_w10(20, 98, 96, 94, 90, 88, 85, 101, 101, 0, 0);
+    rct_cmp(28, "M: CBR untold, a key frame every 8 through a 500 ms buffer at 250");
+    rct_state(r, 151, 14814, 108094, 0 - 17525, 0 - 5404, 24, "M: the trial's qindex");
+    assert_eq(Rct_SRecN, 0, "M: nothing coded again");
+    Rct_KeyInt = 0;
+    Rct_Mode = AV1RC_VBR;
+    Rct_BufMs = 6000;
+    Rct_InitMs = 4000;
+}
 fn test_rc_absurd() {
     var r = av1_rc_new();
     av1_rc_set_target(r, 300000, 30, 1);
@@ -887,7 +982,8 @@ fn test_rc_absurd() {
 # A VBR encoder (target bps at 30 / 1, the range [ qmin, qmax ]) over pictures 0..n of the sequence (told its length);
 # every picture's base_q_idx must be a fresh controller's over the same sizes — its trial the encoder's — and every
 # picture decodes to its reconstruction. The encoder.
-# (bite 4: in the encoder mode Rct_EMode, CBR through Rct_BufMs / Rct_InitMs, CQ with its floor at Rct_Floor)
+# (bite 4: in the encoder mode Rct_EMode, CBR through Rct_BufMs / Rct_InitMs, CQ with its floor at Rct_Floor;
+# bite 6: with the key frame interval Rct_EKeyInt, which the replay's controller is told too)
 var Rct_EMode = 2;
 var Rct_LfAt = 0 - 1;   # bite 5: before this picture, the last frame's deblocking levels (AV1E_LF) set to Rct_LfVal
 var Rct_LfVal = 0;
@@ -907,6 +1003,7 @@ fn rct_vbr(bps, qmin, qmax, decide, n, what): i64 {
     assert_eq(av1_encoder_set_buffer(e, Rct_BufMs, Rct_InitMs), DR_OK, "the buffer");
     if (Rct_EMode == AV1ENC_RC_CQ) { assert_eq(av1_encoder_set_qindex(e, Rct_Floor), DR_OK, "CQ's floor"); }
     assert_eq(av1_encoder_set_rc(e, Rct_EMode), DR_OK, "the mode, with a target set");
+    assert_eq(av1_encoder_set_key_interval(e, Rct_EKeyInt), DR_OK, "the key frame interval");
     var k = 0;
     while (k < n) {
         rct_lf_poke(e, k);
@@ -928,11 +1025,14 @@ fn rct_vbr(bps, qmin, qmax, decide, n, what): i64 {
     av1_rc_set_mode(r, Rct_EMode - AV1ENC_RC_VBR);
     av1_rc_set_buffer(r, Rct_BufMs, Rct_InitMs);
     if (Rct_EMode == AV1ENC_RC_CQ) { av1_rc_set_floor(r, Rct_Floor); }
+    av1_rc_set_keyint(r, Rct_EKeyInt);
     k = 0;
     while (k < n) {
         var t = AV1RC_INTER;
-        if (k == 0) { t = AV1RC_KEY; }
+        if (rct_is_key(k)) { t = AV1RC_KEY; }
         var q = av1_rc_pick(r, t, bd, npix);
+        # bite 6: a scene cut kept as a key frame is the inter frame the controller chose for — coded again and
+        # learned as one — with the interval counted from it
         if (k == 0) {
             assert_eq(q, tq, "the trial's qindex is the prior's choice");
             av1_rc_calibrate(r, q, bd, npix, tbits);
@@ -955,6 +1055,7 @@ fn rct_vbr(bps, qmin, qmax, decide, n, what): i64 {
         }
         store64(Rct_Want + (k * 8), q);
         av1_rc_update(r, t, q, bd, npix, load64(Rct_Lens + (k * 8)) * 8);
+        if (load64(Rct_Keys + (k * 8)) && (rct_is_key(k) == 0)) { av1_rc_key_restart(r); }
         k = k + 1;
     }
     rct_check(n, Rct_Want, what);
@@ -1118,11 +1219,15 @@ fn rct_fixed_same(n, decide, what): i64 {
         k = k + 1;
     }
     var err = 0;
+    var keys = dr_alloc(n * 8);
+    dr_copy(keys, Rct_Keys, n * 8);
     var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, decide, &err);
     var same = 1;
     k = 0;
     while (k < n) {
         assert_eq(av1_encoder_set_qindex(e, load64(qs + (k * 8))), DR_OK, "FIXED: the picture's qindex");
+        # bite 6: forced where the stream has a key frame (the FIXED encoder decides no scene cut)
+        if ((k > 0) && load64(keys + (k * 8))) { av1_encoder_force_key(e); }
         rct_lf_poke(e, k);
         assert_eq(rct_enc(e, k), DR_OK, "FIXED: a picture coded");
         if (load64(Rct_Lens + (k * 8)) != load64(lens + (k * 8))) { same = 0; }
@@ -1137,6 +1242,65 @@ fn rct_fixed_same(n, decide, what): i64 {
     return 0;
 }
 # bite 5: a scene cut through CBR's buffer, coded again by the encoder
+# bite 6: the encoder tells its controller the key frame interval — every base_q_idx a replay's that counts the key
+# frames, which land where the interval puts them
+fn test_rc_keyint_enc() {
+    rct_seq(64, 48, 3, 1, 1, 8, 16);
+    Rct_EKeyInt = 5;
+    rct_vbr(60000, 1, 255, 96, 16, "VBR, a key frame every 5 over 16 pictures: each base_q_idx a replay's");
+    Rct_EMode = AV1ENC_RC_CBR;
+    Rct_BufMs = 500;
+    Rct_InitMs = 250;
+    Rct_EKeyInt = 4;
+    rct_vbr(60000, 1, 255, 96, 16, "CBR through 500 ms, a key frame every 4: each base_q_idx a replay's");
+    # a cut through CBR with the scene cut decided and a key frame every 5: the cut kept a key frame, coded again, the
+    # interval restarting there (11, not 10), and the stream a FIXED encoder's told each qindex and forced at the key
+    # frames — nothing the discarded attempts made left behind
+    rct_seq(64, 48, 3, 1, 1, 8, 12);
+    rct_cut(6, 12);
+    Rct_EKeyInt = 5;
+    Rct_CutOK = 1;
+    Rct_BufMs = 250;
+    Rct_InitMs = 125;
+    var d = 2144 | AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_INTRA;
+    rct_vbr(100000, 1, 255, d | AV1ENC_DECIDE_KEYFRAME, 12,
+      "CBR, 100 kb/s, 250 ms, a cut at 6, the scene cut decided: each qindex a replay's");
+    assert_eq(load64(Rct_Keys + 48), 1, "...the cut kept a key frame");
+    assert(load64(Rct_RecN + 48) >= 1, "...and coded again");
+    assert_eq(load64(Rct_Keys + 40), 1, "...the interval's key frame at 5");
+    assert_eq(load64(Rct_Keys + 80), 0, "...none at 10");
+    assert_eq(load64(Rct_Keys + 88), 1, "...the next at 11, 5 after the cut's");
+    rct_fixed_same(12, d, "...the stream a FIXED encoder's forced at the cut, byte for byte");
+    Rct_CutOK = 0;
+    Rct_EKeyInt = 0;
+    Rct_EMode = AV1ENC_RC_VBR;
+    Rct_BufMs = 6000;
+    Rct_InitMs = 4000;
+}
+# the controller's view of a cut kept as a key frame, read where it happens: CBR, a key frame every 5, the cut at 6
+# (the test above's encode, picture by picture). After picture 6 the controller has learned two key frames (0, 5) and
+# the cut as an inter frame, and counts the interval from the cut: the next picture 1 after it.
+fn test_rc_cut_controller() {
+    rct_seq(64, 48, 3, 1, 1, 8, 12);
+    rct_cut(6, 12);
+    var err = 0;
+    var d = 2144 | AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_INTRA | AV1ENC_DECIDE_KEYFRAME;
+    var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, d, &err);
+    assert_eq(av1_encoder_set_bitrate(e, 100000, 30, 1), DR_OK, "the target");
+    assert_eq(av1_encoder_set_frames_left(e, 12), DR_OK, "the clip's length");
+    assert_eq(av1_encoder_set_buffer(e, 250, 125), DR_OK, "the buffer");
+    assert_eq(av1_encoder_set_rc(e, AV1ENC_RC_CBR), DR_OK, "CBR");
+    assert_eq(av1_encoder_set_key_interval(e, 5), DR_OK, "a key frame every 5");
+    var k = 0;
+    while (k < 6) { assert_eq(rct_enc(e, k), DR_OK, "a picture coded"); k = k + 1; }
+    var r = load64(e + AV1E_RCS);
+    assert_eq(load64(r + AV1RC_SINCE), 1, "after the interval's key frame at 5: the next picture 1 after it");
+    assert_eq(rct_enc(e, 6), DR_OK, "the cut coded");
+    assert_eq(av1_encoder_last_key(e), 1, "...as a key frame");
+    assert_eq(load64(r + AV1RC_N), 2, "...the controller has learned two key frames, 0 and 5");
+    assert_eq(load64(r + AV1RC_N + 8), 5, "...and five inter frames, the cut among them");
+    assert_eq(load64(r + AV1RC_SINCE), 1, "...and counts the interval from the cut: the next picture 1 after it");
+}
 fn test_rc_recode_enc() {
     rct_seq(64, 48, 3, 1, 1, 8, 12);
     rct_cut(6, 12);
@@ -1256,6 +1420,7 @@ fn main() {
     Rct_RecN = dr_alloc(RCT_MAX * 8);
     Rct_RecQ = dr_alloc(RCT_MAX * AV1ENC_RECODE_MAX * 8);
     Rct_RecB = dr_alloc(RCT_MAX * AV1ENC_RECODE_MAX * 8);
+    Rct_Keys = dr_alloc(RCT_MAX * 8);
     Rct_SRec = dr_alloc(3 * 16 * 8);
     test_group("the ladder (libaom's AOM_Q): scripts/refs/qladder_ref.py's known answers");
     test_rc_digests();
@@ -1283,6 +1448,7 @@ fn main() {
     test_rc_scenarios_b4();
     test_rc_floor_tie();
     test_rc_recode();
+    test_rc_keyint();
     test_group("bite 3, VBR in the encoder: each base_q_idx a replay's, the trial, the range, the length, refusals");
     test_rc_vbr();
     test_rc_vbr_range();
@@ -1291,5 +1457,8 @@ fn main() {
     test_rc_cbr_cq();
     test_group("bite 5, the recode: a scene cut through CBR's buffer, coded again, nothing left behind");
     test_rc_recode_enc();
+    test_group("bite 6, the key frame interval: the controller counts its key frames, through the encoder");
+    test_rc_keyint_enc();
+    test_rc_cut_controller();
     return assert_summary();
 }
