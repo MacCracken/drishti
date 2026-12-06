@@ -75,6 +75,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_PALETTE = 524288; # with 1, 2 or 128: screen content tools, each block's palette by RD (bite 7)
     AV1ENC_DECIDE_INTRABC = 1048576; # intra block copy: a key frame coded with it too, kept by RD (bite 8)
     AV1ENC_DECIDE_HP = 2097152;  # with 32: eighth-sample vectors on an inter frame below AV1ENC_HP_QTHRESH (bite 9)
+    AV1ENC_DECIDE_TRELLIS = 4194304; # every transform block's levels by RD: the trellis (av1_enc_trellis.cyr; bite 10)
     AV1ENC_HP_QTHRESH = 128;     # libaom's HIGH_PRECISION_MV_QTHRESH (av1/encoder/mv_prec.h)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_RC_FIXED      = 0;    # av1_encoder_set_rc: every picture at the encoder's qindex (the default)
@@ -156,7 +157,8 @@ enum Av1EncCtx {
     AV1EC_SMV     = 312;  # 13 i64: how many references were searched, then each one's frame and searched vector
     AV1EC_PAL     = 320;  # the palette search's scratch (Av1EncPal; 0.8.10 bite 7), 0 when the encoder decides none
     AV1EC_IBC     = 328;  # intra block copy's (Av1EncIbc; 0.8.10 bite 8), 0 unless the frame allows it
-    AV1EC_SIZE    = 336;
+    AV1EC_TRS     = 336;  # the trellis's context overlay (Av1EncTrShadow; 0.8.10 bite 10), 0 without the trellis
+    AV1EC_SIZE    = 344;
 }
 # A node of a superblock's partition plan: one square region the search decided (av1_enc_search), the plan the final
 # pass codes (av1_enc_partition).
@@ -221,7 +223,8 @@ enum Av1EncRec {
     AV1ER_BH     = 64;
     AV1ER_EOB    = 72;
     AV1ER_LEVELS = 80;    # Quant[], min(32, w) x min(32, h), stride min(32, w)
-    AV1ER_SIZE   = 88;
+    AV1ER_TRCTX  = 88;    # the all_zero and dc_sign contexts the trellis used, skip | dc_sign << 8; -1 without it
+    AV1ER_SIZE   = 96;
 }
 
 # The context for coding src under sequence s / frame header fh, deciding what decide says: a quantizer per plane at
@@ -283,6 +286,12 @@ fn av1_enc_new(src, s, fh, decide, barena, carena): i64 {
         store64(ec + AV1EC_PAL, pal);
     }
     store64(ec + AV1EC_IBC, 0);
+    store64(ec + AV1EC_TRS, 0);
+    if (decide & AV1ENC_DECIDE_TRELLIS) {
+        var trs = av1_enc_trs_new(av1_fh_mi_cols(fh) + 32, av1_fh_mi_rows(fh) + 32);
+        if (trs == 0) { return 0; }
+        store64(ec + AV1EC_TRS, trs);
+    }
     if (((decide & AV1ENC_DECIDE_INTRABC) != 0) && (av1_fh_allow_intrabc(fh) != 0)) {
         var ibc = av1_enc_ibc_new(src);
         if (ibc == 0) { return 0; }
@@ -313,6 +322,8 @@ fn av1_enc_new(src, s, fh, decide, barena, carena): i64 {
         if (p == 0) { return 0; }
         if (av1_fquant_set(p, bd, av1_fh_base_q_idx(fh), av1_plane_dc_delta(fh, plane),
             av1_plane_ac_delta(fh, plane)) != DR_OK) { return 0; }
+        # the trellis starts from libaom's FP quantizer: the nearest level (dead zone and rounding half a step)
+        if (decide & AV1ENC_DECIDE_TRELLIS) { av1_fquant_set_factors(p, 64, 64); }
         store64(ec + AV1EC_FQ + (plane * 8), p);
         plane = plane + 1;
     }
@@ -337,10 +348,187 @@ fn av1_enc_new(src, s, fh, decide, barena, carena): i64 {
     return ec;
 }
 
+# THE TRELLIS'S CONTEXTS (0.8.10 bite 10). The trellis weighs all_zero and dc_sign at the contexts the decoder will use,
+# which come from the transform blocks coded before — in the same block too. A residual pass quantizes every transform
+# block of a block before its symbol pass codes any, so the tile's context arrays still hold what the block found
+# (the luma type search, AV1EC_TXSEARCH, alone moves them, and puts them back). Rather than move them and depend on
+# every pass to put them back — a context left moved is a stream the decoder reads wrong — the trellis reads them
+# through an overlay: each transform block's AboveLevelContext / AboveDcContext / Left* entries, as coeffs( ) will set
+# them, noted in arrays of its own stamped with the pass. A pass starts where its first transform block is recorded (the
+# passes zero AV1EC_N), and bumps the stamp. An overlay that missed a pass would cost only rate; the stream is the
+# symbol pass's, which reads the tile's own arrays.
+enum Av1EncTrShadow {
+    AV1TSH_PASS = 0;     # the pass the stamps name
+    AV1TSH_NCOL = 8;     # entries in each above array, each left array
+    AV1TSH_NROW = 16;
+    AV1TSH_ARR  = 24;    # [3][6] i64 arrays, per plane: above level, above dc, above stamp, left level, left dc, stamp
+    AV1TSH_WIN  = 168;   # 4 i64 windows of 16: what av1_txb_skip_ctx / av1_dc_sign_ctx read (above / left level, dc)
+    AV1TSH_LAST = 200;   # the contexts the last trellis call used, skip | dc_sign << 8 (-1: none this transform block)
+    AV1TSH_SIZE = 208;
+}
+fn av1_enc_trs_new(ncol, nrow): i64 {
+    var t = dr_alloc(AV1TSH_SIZE);
+    if (t == 0) { return 0; }
+    store64(t + AV1TSH_PASS, 0);
+    store64(t + AV1TSH_NCOL, ncol);
+    store64(t + AV1TSH_NROW, nrow);
+    var k = 0;
+    while (k < 18) {
+        var n = ncol;
+        if ((k % 6) >= 3) { n = nrow; }
+        var a = dr_alloc(n * 8);
+        if (a == 0) { return 0; }
+        memset(a, 0, n * 8);
+        store64(t + AV1TSH_ARR + (k * 8), a);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 4) {
+        var w = dr_alloc(16 * 8);
+        if (w == 0) { return 0; }
+        store64(t + AV1TSH_WIN + (k * 8), w);
+        k = k + 1;
+    }
+    return t;
+}
+fn av1_enc_trs_arr(t, plane, k): i64 { return load64(t + AV1TSH_ARR + (((plane * 6) + k) * 8)); }
+fn av1_enc_trs_win(t, k): i64 { return load64(t + AV1TSH_WIN + (k * 8)); }
+# the windows over a transform block's w4 columns from x4 and h4 rows from y4: the tile's entries, or the pass's where
+# a transform block before it in the pass set them
+fn av1_enc_trs_fill(tile, t, plane, x4, y4, w4, h4): i64 {
+    var pass = load64(t + AV1TSH_PASS);
+    var k = 0;
+    while (k < w4) {
+        var i = x4 + k;
+        var lv = load64(load64(tile + AV1TILE_ALVL + (plane * 8)) + (i * 8));
+        var dc = load64(load64(tile + AV1TILE_ADC + (plane * 8)) + (i * 8));
+        if ((i < load64(t + AV1TSH_NCOL)) && (load64(av1_enc_trs_arr(t, plane, 2) + (i * 8)) == pass)) {
+            lv = load64(av1_enc_trs_arr(t, plane, 0) + (i * 8));
+            dc = load64(av1_enc_trs_arr(t, plane, 1) + (i * 8));
+        }
+        store64(av1_enc_trs_win(t, 0) + (k * 8), lv);
+        store64(av1_enc_trs_win(t, 2) + (k * 8), dc);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < h4) {
+        var j = y4 + k;
+        var lv2 = load64(load64(tile + AV1TILE_LLVL + (plane * 8)) + (j * 8));
+        var dc2 = load64(load64(tile + AV1TILE_LDC + (plane * 8)) + (j * 8));
+        if ((j < load64(t + AV1TSH_NROW)) && (load64(av1_enc_trs_arr(t, plane, 5) + (j * 8)) == pass)) {
+            lv2 = load64(av1_enc_trs_arr(t, plane, 3) + (j * 8));
+            dc2 = load64(av1_enc_trs_arr(t, plane, 4) + (j * 8));
+        }
+        store64(av1_enc_trs_win(t, 1) + (k * 8), lv2);
+        store64(av1_enc_trs_win(t, 3) + (k * 8), dc2);
+        k = k + 1;
+    }
+    return 0;
+}
+# a coded transform block's contexts as coeffs( ) leaves them: cul_level ( Min( 63, the sum of its levels ) ) and its
+# dc_category (0 none, 1 negative, 2 positive) over its columns and rows, stamped with the pass
+fn av1_enc_trs_note(t, plane, x4, y4, w4, h4, quant, scan, eob): i64 {
+    var cul = 0;
+    var dcc = 0;
+    var c = 0;
+    while (c < eob) {
+        var pos = load64(scan + (c * 8));
+        var v = load64(quant + (pos * 8));
+        var a = v;
+        if (a < 0) { a = 0 - a; }
+        cul = cul + (a & 1048575);
+        if ((pos == 0) && (v != 0)) {
+            dcc = 2;
+            if (v < 0) { dcc = 1; }
+        }
+        c = c + 1;
+    }
+    cul = av1_min(63, cul);
+    var pass = load64(t + AV1TSH_PASS);
+    var k = 0;
+    while (k < w4) {
+        var i = x4 + k;
+        if (i < load64(t + AV1TSH_NCOL)) {
+            store64(av1_enc_trs_arr(t, plane, 0) + (i * 8), cul);
+            store64(av1_enc_trs_arr(t, plane, 1) + (i * 8), dcc);
+            store64(av1_enc_trs_arr(t, plane, 2) + (i * 8), pass);
+        }
+        k = k + 1;
+    }
+    k = 0;
+    while (k < h4) {
+        var j = y4 + k;
+        if (j < load64(t + AV1TSH_NROW)) {
+            store64(av1_enc_trs_arr(t, plane, 3) + (j * 8), cul);
+            store64(av1_enc_trs_arr(t, plane, 4) + (j * 8), dcc);
+            store64(av1_enc_trs_arr(t, plane, 5) + (j * 8), pass);
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# THE OVERLAY CHECKED AGAINST THE STREAM. While Av1_Enc_Trs_Verify is set, the symbol writer (av1_enc_write_coeffs), as
+# it codes each transform block the trellis optimized, computes the all_zero and dc_sign contexts from the tile's own
+# arrays — what it codes with, what the decoder will see — and counts each that differs from the ones the trellis used.
+var Av1_Enc_Trs_Verify = 0;
+var Av1_Enc_Trs_Checked = 0;
+var Av1_Enc_Trs_Bad = 0;
+fn av1_enc_trs_verify(tile, rec): i64 {
+    var p = load64(rec + AV1ER_PLANE);
+    var tx = load64(rec + AV1ER_TXSZ);
+    var w = av1_tx_width(tx);
+    var h = av1_tx_height(tx);
+    var x4 = load64(rec + AV1ER_X4);
+    var y4 = load64(rec + AV1ER_Y4);
+    var mx = load64(rec + AV1ER_MAXX4);
+    var my = load64(rec + AV1ER_MAXY4);
+    var al = load64(tile + AV1TILE_ALVL + (p * 8));
+    var ll = load64(tile + AV1TILE_LLVL + (p * 8));
+    var ad = load64(tile + AV1TILE_ADC + (p * 8));
+    var ld = load64(tile + AV1TILE_LDC + (p * 8));
+    var sk = av1_txb_skip_ctx(p, x4, y4, w >> 2, h >> 2, w, h, mx, my, load64(rec + AV1ER_BW), load64(rec + AV1ER_BH),
+      al, ll, ad, ld);
+    var ds = av1_dc_sign_ctx(x4, y4, w >> 2, h >> 2, mx, my, ad, ld);
+    Av1_Enc_Trs_Checked = Av1_Enc_Trs_Checked + 1;
+    if ((sk | (ds << 8)) != load64(rec + AV1ER_TRCTX)) { Av1_Enc_Trs_Bad = Av1_Enc_Trs_Bad + 1; }
+    return 0;
+}
+
+# The trellis over the transform block just quantized into the tile's Quant[] (av1_etr_optimize), at the all_zero and
+# dc_sign contexts the decoder will use — the overlay's windows, positioned at 0 with the extents moved to match.
+# Returns the new eob, or 0 - DR_ERR_*.
+# the all_zero and dc_sign contexts of a w x h transform block of plane at (x4, y4) as the overlay sees them —
+# av1_txb_skip_ctx and av1_dc_sign_ctx over its windows, positioned at 0 with the plane's extents moved to match: skip
+# | dc_sign << 8, also left at AV1TSH_LAST
+fn av1_enc_trs_ctx(tile, t, plane, x4, y4, w, h, max_x4, max_y4, bw, bh): i64 {
+    av1_enc_trs_fill(tile, t, plane, x4, y4, w >> 2, h >> 2);
+    var skip_ctx = av1_txb_skip_ctx(plane, 0, 0, w >> 2, h >> 2, w, h, max_x4 - x4, max_y4 - y4, bw, bh,
+      av1_enc_trs_win(t, 0), av1_enc_trs_win(t, 1), av1_enc_trs_win(t, 2), av1_enc_trs_win(t, 3));
+    var dsc = av1_dc_sign_ctx(0, 0, w >> 2, h >> 2, max_x4 - x4, max_y4 - y4, av1_enc_trs_win(t, 2),
+      av1_enc_trs_win(t, 3));
+    store64(t + AV1TSH_LAST, skip_ctx | (dsc << 8));
+    return skip_ctx | (dsc << 8);
+}
+fn av1_enc_trellis_tx(tile, ec, plane, tx_sz, tx_type, x4, y4, max_x4, max_y4, bw, bh, eob): i64 {
+    var t = load64(ec + AV1EC_TRS);
+    var w = av1_tx_width(tx_sz);
+    var h = av1_tx_height(tx_sz);
+    var cx = av1_enc_trs_ctx(tile, t, plane, x4, y4, w, h, max_x4, max_y4, bw, bh);
+    var skip_ctx = cx & 255;
+    var dsc = cx >> 8;
+    var fq = load64(ec + AV1EC_FQ + (plane * 8));
+    return av1_etr_optimize(load64(tile + AV1TILE_CC), load64(tile + AV1TILE_QUANT), load64(ec + AV1EC_COEFF), w,
+      tx_sz, tx_type, plane, load64(load64(tile + AV1TILE_TTX) + AV1TTC_IS_INTER), load64(ec + AV1EC_BD),
+      load64(ec + AV1EC_RDMULT), av1_fquant_dc_q(fq), av1_fquant_ac_q(fq), skip_ctx, dsc, eob, 0);
+}
+
 # The forward transform of the residual (AV1EC_RESID) at tx_type and its levels into the tile's Quant[] (what the
-# reconstruction that follows dequantizes). Returns the eob — one past the last nonzero level in the decoder's scan for
-# this (TxSz, type), segEob long (5.11.39), 0 for none — or 0 - DR_ERR_*.
-fn av1_enc_quantize_tx(tile, ec, plane, tx_sz, tx_type, lossless): i64 {
+# reconstruction that follows dequantizes) — with AV1ENC_DECIDE_TRELLIS and a block not lossless, the trellis's
+# (av1_enc_trellis_tx, at the block's coefficient contexts: x4 / y4, the plane's extents, the residual block's size).
+# Returns the eob — one past the last nonzero level in the decoder's scan for this (TxSz, type), segEob long (5.11.39),
+# 0 for none — or 0 - DR_ERR_*.
+fn av1_enc_quantize_tx(tile, ec, plane, tx_sz, tx_type, lossless, x4, y4, max_x4, max_y4, bw, bh): i64 {
     var coeff = load64(ec + AV1EC_COEFF);
     var rc = av1_forward_transform_2d(load64(ec + AV1EC_RESID), coeff, tx_sz, tx_type, lossless);
     if (rc != DR_OK) { return 0 - rc; }
@@ -356,6 +544,9 @@ fn av1_enc_quantize_tx(tile, ec, plane, tx_sz, tx_type, lossless): i64 {
     while ((c >= 0) && (eob == 0)) {
         if (load64(quant + (load64(scan + (c * 8)) * 8)) != 0) { eob = c + 1; }
         c = c - 1;
+    }
+    if ((eob > 0) && (lossless == 0) && ((load64(ec + AV1EC_DECIDE) & AV1ENC_DECIDE_TRELLIS) != 0)) {
+        eob = av1_enc_trellis_tx(tile, ec, plane, tx_sz, tx_type, x4, y4, max_x4, max_y4, bw, bh, eob);
     }
     return eob;
 }
@@ -455,9 +646,10 @@ fn av1_enc_tx_type_search(tile, ec, tx_sz, start_x, start_y, x4, y4, max_x4, max
     while (k < n) {
         var t = av1_enc_tx_cand(set, k);
         if (t >= 0) {
-            var eob = av1_enc_quantize_tx(tile, ec, 0, tx_sz, t, 0);
-            if (eob < 0) { return eob; }
+            # the contexts as the transform block found them, before the candidate is quantized (the trellis reads them)
             av1_enc_txctx_copy(tile, ec, x4, y4, w >> 2, h >> 2, 0);
+            var eob = av1_enc_quantize_tx(tile, ec, 0, tx_sz, t, 0, x4, y4, max_x4, max_y4, bw, bh);
+            if (eob < 0) { return eob; }
             av1_sym_enc_set_cost(est, 0);
             var ce = av1_coeffs_encode(est, cc, ncc, 0, tx_sz, ttx, t, x4, y4, max_x4, max_y4, bw, bh,
               alvl, llvl, adc, ldc, quant, eob);
@@ -548,8 +740,11 @@ fn av1_enc_tx_levels(tile, ec, plane, tx_sz, start_x, start_y, x4, y4, max_x4, m
         set = av1_get_tx_set(tx_sz, 0, load64(ttx + AV1TTC_REDUCED_TX));
     }
     var eob = 0;
+    var trs = load64(ec + AV1EC_TRS);
+    if ((trs != 0) && (load64(ec + AV1EC_N) == 0)) { store64(trs + AV1TSH_PASS, load64(trs + AV1TSH_PASS) + 1); }
+    if (trs != 0) { store64(trs + AV1TSH_LAST, 0 - 1); }
     if (set == AV1_TX_SET_DCTONLY) {
-        eob = av1_enc_quantize_tx(tile, ec, plane, tx_sz, tx_type, lossless);
+        eob = av1_enc_quantize_tx(tile, ec, plane, tx_sz, tx_type, lossless, x4, y4, max_x4, max_y4, bw, bh);
     } else {
         eob = av1_enc_tx_type_search(tile, ec, tx_sz, start_x, start_y, x4, y4, max_x4, max_y4, bw, bh, set, &tx_type);
     }
@@ -557,6 +752,7 @@ fn av1_enc_tx_levels(tile, ec, plane, tx_sz, start_x, start_y, x4, y4, max_x4, m
     store64(load64(tile + AV1TILE_OTT), tx_type);
     if ((plane == 0) && (tx_type != AV1_DCT_DCT)) { Av1_Enc_Log_Types = Av1_Enc_Log_Types + 1; }
     var quant = load64(tile + AV1TILE_QUANT);
+    if (trs != 0) { av1_enc_trs_note(trs, plane, x4, y4, w >> 2, h >> 2, quant, av1_get_scan(tx_sz, tx_type), eob); }
     # the record, with a copy of Quant[]
     var n = load64(ec + AV1EC_N);
     var nlv = av1_min(w, 32) * av1_min(h, 32);
@@ -577,6 +773,8 @@ fn av1_enc_tx_levels(tile, ec, plane, tx_sz, start_x, start_y, x4, y4, max_x4, m
     store64(rec + AV1ER_BH, bh);
     store64(rec + AV1ER_EOB, eob);
     store64(rec + AV1ER_LEVELS, lv);
+    store64(rec + AV1ER_TRCTX, 0 - 1);
+    if (trs != 0) { store64(rec + AV1ER_TRCTX, load64(trs + AV1TSH_LAST)); }
     store64(ec + AV1EC_N, n + 1);
     store64(ec + AV1EC_LV_USED, used + nlv);
     return eob;
@@ -780,6 +978,7 @@ fn av1_enc_write_coeffs(tile, ec, enc): i64 {
     while (k < n) {
         var rec = recs + (k * AV1ER_SIZE);
         var p = load64(rec + AV1ER_PLANE);
+        if (Av1_Enc_Trs_Verify && (load64(rec + AV1ER_TRCTX) >= 0)) { av1_enc_trs_verify(tile, rec); }
         var ce = av1_coeffs_encode(enc, cc, ncc, p, load64(rec + AV1ER_TXSZ), ttx, load64(rec + AV1ER_TXTYPE),
           load64(rec + AV1ER_X4), load64(rec + AV1ER_Y4), load64(rec + AV1ER_MAXX4), load64(rec + AV1ER_MAXY4),
           load64(rec + AV1ER_BW), load64(rec + AV1ER_BH),
@@ -4291,7 +4490,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 4194304)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 8388608)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -4699,12 +4898,14 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     av1_frame_dec_set_inter(fdc, dpb, refs);
     var tile = av1_frame_tile_setup(fdc, 0, &err);
     if (tile == 0) { store64(out_err, err); return 0; }
-    # an inter frame decides its motion, its references, its intra blocks and its partition tree, or nothing
+    # an inter frame decides its motion, its references, its intra blocks and its partition tree, or nothing; the
+    # trellis (bite 10) every frame
     var decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA
       | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_COMPOUND_TYPE
-      | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE | AV1ENC_DECIDE_PALETTE);
+      | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE | AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_TRELLIS);
     if (intra) {
-        decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_INTRABC);
+        decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_INTRABC
+          | AV1ENC_DECIDE_TRELLIS);
     }
     var ec = av1_enc_new(src, s, fh, decide, load64(e + AV1E_BARENA), load64(e + AV1E_CARENA));
     var ncc = av1_ncdf_new();

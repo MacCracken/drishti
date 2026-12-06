@@ -1083,6 +1083,11 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     nobmc=$(echo "$out" | sed -n 's/^INTER .* obmc=\([0-9]*\).*/\1/p')
     nwarp=$(echo "$out" | sed -n 's/^INTER .* warp=\([0-9]*\).*/\1/p')
     n8=$(echo "$out" | sed -n 's/^INTER .* eighth=\([0-9]*\).*/\1/p')
+    local trc trl trk trb
+    trc=$(echo "$out" | sed -n 's/^TRELLIS calls=\([0-9]*\).*/\1/p')
+    trl=$(echo "$out" | sed -n 's/^TRELLIS .* lowered=\([0-9]*\).*/\1/p')
+    trk=$(echo "$out" | sed -n 's/^TRELLIS .* ctx_checked=\([0-9]*\).*/\1/p')
+    trb=$(echo "$out" | sed -n 's/^TRELLIS .* ctx_bad=\([0-9]*\).*/\1/p')
     local kpy kpuv ipy ipuv npal
     kpy=$(echo "$out" | sed -n 's/^MODES .* paly=\([0-9]*\).*/\1/p')
     kpuv=$(echo "$out" | sed -n 's/^MODES .* paluv=\([0-9]*\).*/\1/p')
@@ -1218,7 +1223,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     fi
     if [ "$rcm" = "0" ] \
       && [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 524288
-        | 1048576 | 2097152))) -eq 0 ]; then
+        | 1048576 | 2097152 | 4194304))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -1363,6 +1368,25 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         echo "  $n: SETUP FAILED ($hpn frame(s) allow eighth samples and no cell codes one: it would prove nothing)"
         fail=$((fail+1)); return
     fi
+    # THE TRELLIS (0.8.10 bite 10): it runs only with its bit (4194304) and never on a lossless stream; with the bit on
+    # a lossy one it must have run and lowered levels, and every transform block it optimized is coded at the all_zero
+    # and dc_sign contexts it assumed (enc-check's TRELLIS: ctx_bad, the symbol writer's count of those that are not)
+    if [ -z "$trc" ] || [ -z "$trb" ]; then
+        echo "  $n: SETUP FAILED (enc-check printed no TRELLIS line)"; fail=$((fail+1)); return
+    fi
+    if [ "$trb" != "0" ]; then
+        echo "  $n: REGRESSED ($trb transform block(s) coded at an all_zero or dc_sign context the trellis did not" \
+          "assume)"; fail=$((fail+1)); return
+    fi
+    if [ $((dec & 4194304)) -eq 0 ] || { [ "$q" = "0" ] && [ "$rcm" = "0" ]; }; then
+        if [ "$trc" != "0" ]; then
+            echo "  $n: REGRESSED (the trellis ran on $trc transform block(s) without its bit or lossless)"
+            fail=$((fail+1)); return
+        fi
+    elif [ "$trc" -le 0 ] || [ "${trl:-0}" -le 0 ] || [ "${trk:-0}" -le 0 ]; then
+        echo "  $n: SETUP FAILED (the trellis ran on $trc block(s), lowered ${trl:-?} level(s), ${trk:-?} checked:" \
+          "it would prove nothing)"; fail=$((fail+1)); return
+    fi
     local lrmax
     lrmax=$(echo "$probe" | sed -n 's/^ *lr_units_y=//p' | sort -n | tail -1)
     if [ "$lrunits" = "1" ] && [ "${lrmax:-0}" -lt 2 ]; then
@@ -1382,6 +1406,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
       "palette cells: the key frame's ${kpy:-?} luma / ${kpuv:-?} chroma, the inter frames' ${ipy:-?} / ${ipuv:-?};" \
       "intra block copy: allow_intrabc ${kibc:-?}, ${kibcells:-?} cells;" \
       "eighth-sample vectors: allow_high_precision_mv in ${hpn:-?} frame(s), ${n8:-?} cells;" \
+      "trellis: ${trc:-?} transform block(s), ${trl:-?} level(s) lowered, ${trk:-?} coded at its contexts;" \
       "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
@@ -1469,6 +1494,19 @@ int444_160x120_q90_b6_f4_pan_d2097248 int422b10_72x40_q80_b3_f5_nat_d2097248 int
 int420b12_64x64_q40_b6_f4_pan_s128_d2097248 int420ll_176x144_q0_b6_f3_pan_d2097248 \
 int420_176x144_q160_b6_f3_pan_d2097248 int420_352x288_q120_b3_f4_pan_icons_d4194303 \
 int420_96x64_q120_b3_f24_nat_vbr150_d2359295"
+# THE TRELLIS (0.8.10 bite 10): with its bit (4194304) every transform block of every frame but a lossless one is
+# quantized to the nearest level and its levels then optimized by libaom's av1_optimize_txb (src/av1_enc_trellis.cyr,
+# held to libaom's own compiled function by scripts/refs/trellis_ref.py). A case with the bit must have run it and
+# lowered levels (enc-check's TRELLIS calls / lowered) or it would prove nothing; one without it, or lossless, must not
+# have run it; and every block it optimized is coded at the all_zero and dc_sign contexts it assumed (ctx_bad 0: the
+# symbol writer computes its own and compares). Every stream decodes in aomdec and dav1d to drishti's reconstruction
+# (lossless: the source): the trellis alone, with motion and references, with the decisions that move the contexts
+# within a block (the luma type search, both partition searches), everything, and VBR, whose qindex crosses the range.
+ENCTR_CASES="int420_176x144_q100_b6_f4_nat_d4194304 int420_176x144_q60_b3_f4_pan_d4194400 \
+int444_160x120_q90_b6_f4_pan_d4194400 int422b10_72x40_q80_b3_f5_nat_d4194400 intmono_99x61_q100_b3_f5_pan_d4194400 \
+int420b12_64x64_q40_b6_f4_pan_s128_d4194400 int420ll_176x144_q0_b6_f3_pan_d4194400 \
+int420_176x144_q160_b6_f3_pan_d4194400 int420_176x144_q120_b3_f4_pan_d4194687 \
+int420_352x288_q120_b3_f4_pan_icons_d8388607 int420_96x64_q120_b3_f24_nat_vbr150_d6553599"
 KEY_CASES="int420_176x144_q120_b6_f24_pan_ki8_d96 int422b10_72x40_q100_b3_f20_pan_ki6_d96 \
 intmono_99x61_q160_b3_f16_pan_ki5_d96 int420_176x144_q60_b6_f12_pan_s128_ki4_d96 \
 int420_176x144_q120_b6_f24_cut_d264447 int420_176x144_q120_b6_f39_nat_d262399 \
@@ -3871,5 +3909,7 @@ echo "--- intra block copy: a key frame coded with it too, kept by RD, each bloc
 for c in $ENCIBC_CASES; do intercase "$c"; done
 echo "--- eighth-sample vectors: allow_high_precision_mv below qindex 128, searched to eighth samples (bite 9) ---"
 for c in $ENCHP_CASES; do intercase "$c"; done
+echo "--- the trellis: each transform block's levels optimized by RD, libaom's av1_optimize_txb (bite 10) ---"
+for c in $ENCTR_CASES; do intercase "$c"; done
 
 finish

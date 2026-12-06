@@ -1,0 +1,508 @@
+# @public — drishti AV1: THE TRELLIS (0.8.10 bite 10) — each transform block's levels optimized for rate and
+# distortion after quantization, libaom's coefficient optimization.
+#
+# The spec decides no level: coeffs( ) (5.11.39) codes whatever Quant[] the encoder picks, and 7.12.3 dequantizes it.
+# drishti's quantizer (src/av1_fquant.cyr) picks each level from its coefficient alone. libaom at good quality quantizes
+# to the nearest level instead (its "FP" quantizer: av1/encoder/av1_quantize.c, round and dead zone both half a step)
+# and then lowers levels where the bits saved outweigh the distortion added: av1/encoder/txb_rdopt.c av1_optimize_txb,
+# called from av1/encoder/encodemb.c av1_optimize_b on every transform block it codes (FULL_TRELLIS_OPT, the default
+# whenever the stream is not lossless). That is what this module is, transcribed at libaom's good-quality settings —
+# sharpness 0, no quantizer matrix, PSNR tuning — and held to libaom's own compiled av1_optimize_txb over random blocks
+# by scripts/refs/trellis_ref.py (--libaom), which generates every known answer tests/av1_enc_trellis.tcyr pins.
+#
+# THE PASS (av1_etr_optimize). Backwards through the scan from the last nonzero level, with the block's rate and
+# distortion so far accumulated (distortion as the change from coding nothing, in the transform domain):
+#   - the last level: kept, or lowered by one when that is cheaper (update_coeff_general), a level of 1 kept;
+#   - while at most two nonzero levels lie at or past the current position: each level kept, lowered by one, or made the
+#     new last level — every nonzero level after it zeroed, the eob moved there — whichever is cheapest
+#     (update_coeff_eob);
+#   - then, if the whole block was walked, the block coded as all_zero when that is cheaper (update_skip);
+#   - the remaining levels above DC each kept or lowered by one, but only where the dequantized level is at least the
+#     coefficient (update_coeff_simple); DC last (update_coeff_general).
+# Each choice is libaom's RDCOST at its trellis multiplier, Round2( rdmult * 8 * M, 5 ) for M = plane_rd_mult <<
+# 2 ( BitDepth - 8 ): plane_rd_mult 17 / 16 for an intra / inter luma block, 20 for chroma (av1/encoder/encodetxb.h;
+# good quality uses these, not the chroma table all-intra and real-time do); distortion ( ( c - dq ) << shift )^2,
+# shift log2 dqDenom, the change from coding 0 taken as dq ( dq - 2c ) << 2 shift, exactly as libaom.
+#
+# THE RATES are libaom's (av1/encoder/txb_rdopt_utils.h): coeff_base / coeff_base_eob for Min( level, 3 ), the sign (a
+# literal bit, dc_sign at DC), coeff_br for Min( level - 3, 12 ) in symbols of 3 and the rest, the Exp-Golomb bits of
+# level - 14 from 15 up, the eob as eob_pt, eob_extra and its literal bits, all_zero for the whole block — each symbol
+# costed against the tile's CDFs as they stand by drishti's estimator (av1_sym_cost), not libaom's cost tables: the same
+# rates the RD search weighs. Contexts are the decoder's (get_coeff_base_ctx, get_br_ctx), over the levels as the pass
+# leaves them: every neighbour a context reads lies later in the scan, already final. A candidate last level's coeff_br
+# context is libaom's get_br_ctx_eob — as the decoder sees it, nothing after it — and its coeff_base_eob context the
+# decoder's. libaom's "level lowered" rates are differences of tables (base_cost[ 4..7 ], the lps and Golomb diffs);
+# those are exactly the lowered level's rate, which is what this computes. The block's rate as the pass counts it
+# (*out_rate, all_zero included, the transform type not) equals the estimator's for coeffs( ) of the levels it leaves,
+# less the transform type symbol: tests/av1_enc_trellis.tcyr holds that on every case.
+#
+# FLAT module — wiring in src/main.cyr after av1_rd.cyr, before the encoder modules. Family av1_ (av1_etr_*). Depends on
+# av1_symbol (av1_sym_cost), av1_coeffs (the coefficient CDF accessors), av1_coeff (the contexts), av1_scan, av1_itx
+# and av1_txsize (the size tables), av1_recon (av1_dq_denom), av1_fquant (av1_fquant_log2d) and av1_rd (av1_rd_cost).
+
+enum Av1EtrConst {
+    AV1ETR_LITERAL = 512;   # av1_cost_literal( 1 ): one literal bit, 1/512 bits (the estimator's bool, both values)
+    AV1ETR_MAX_NZ  = 2;     # libaom's max_nz_num: the eob may move while at most this many nonzero levels follow
+}
+
+# The pass's state (heap, AV1ETS_SIZE bytes; one, kept).
+enum Av1EtrState {
+    AV1ETS_CC     = 0;     # the tile's coefficient CDFs (av1_ccdf_new)
+    AV1ETS_QUANT  = 8;     # Quant[]: tw x th signed levels, stride tw (5.11.39's layout); updated in place
+    AV1ETS_COEFF  = 16;    # the forward transform: signed coefficients, stride AV1ETS_CSTRIDE
+    AV1ETS_CSTR   = 24;    # its stride (the transform's full width)
+    AV1ETS_TXSZ   = 32;
+    AV1ETS_TXTYPE = 40;
+    AV1ETS_TSC    = 48;    # txSzCtx (av1_tx_size_ctx)
+    AV1ETS_PT     = 56;    # ptype: 0 luma, 1 chroma
+    AV1ETS_BWL    = 64;    # log2 tw (the coded width: Min( 32, w ))
+    AV1ETS_SHIFT  = 72;    # log2 dqDenom
+    AV1ETS_SDC    = 80;    # the DC step and the AC step (7.12.3's q2 at DC and elsewhere)
+    AV1ETS_SAC    = 88;
+    AV1ETS_DSC    = 96;    # the dc_sign context
+    AV1ETS_RDM    = 104;   # the trellis multiplier (av1_etr_rdmult)
+    AV1ETS_SCAN   = 112;
+    AV1ETS_ABSL   = 120;   # tw x th i64: |level|, what the contexts read
+    AV1ETS_RATE   = 128;   # accu_rate, 1/512 bits
+    AV1ETS_DIST   = 136;   # accu_dist, the transform domain change from coding 0
+    AV1ETS_EOB    = 144;
+    AV1ETS_NZN    = 152;   # nz_num: nonzero levels at or past the current position (while the eob may move)
+    AV1ETS_NZ     = 160;   # 3 i64: their positions (nz_ci)
+    AV1ETS_EOBMS  = 184;   # eobMultisize (5.11.39)
+    AV1ETS_SIZE   = 192;
+}
+var Av1_Etr_State = 0;
+var Av1_Etr_Absl = 0;    # 1024 i64
+# what the trellis did, for a check to read: the blocks it ran on, and the levels it lowered (each by one, or to 0 by
+# a moved eob or all_zero)
+var Av1_Etr_Calls = 0;
+var Av1_Etr_Lowered = 0;
+var Av1_Etr_Inter = 0;   # the calls for an inter block (its multiplier the inter one)
+fn av1_etr_scratch(): i64 {
+    if (Av1_Etr_State == 0) {
+        Av1_Etr_State = dr_alloc_keep(AV1ETS_SIZE);
+        Av1_Etr_Absl = dr_alloc_keep(1024 * 8);
+        if ((Av1_Etr_State == 0) || (Av1_Etr_Absl == 0)) {
+            Av1_Etr_State = 0;
+            return 0;
+        }
+    }
+    return Av1_Etr_State;
+}
+
+# libaom's plane_rd_mult[ is_inter ][ plane_type ] (av1/encoder/encodetxb.h), and the trellis multiplier it makes of the
+# block's RD multiplier (an 8-bit-unit rdmult, av1_rd_mult / av1_rd_mult_inter): av1_optimize_txb's rdmult at
+# sharpness 0 and PSNR tuning (rshift 5).
+fn av1_etr_plane_mult(is_inter, ptype): i64 {
+    if (ptype != 0) { return 20; }
+    if (is_inter != 0) { return 16; }
+    return 17;
+}
+fn av1_etr_rdmult(rdmult, is_inter, ptype, bd): i64 {
+    return ((rdmult * 8 * (av1_etr_plane_mult(is_inter, ptype) << (2 * (bd - 8)))) + 16) >> 5;
+}
+
+# ---- rates (1/512 bits), each symbol against the CDFs as they stand ----
+fn av1_etr_base(st, ctx, k): i64 {
+    return av1_sym_cost(av1_ccdf_coeff_base(load64(st + AV1ETS_CC), load64(st + AV1ETS_TSC), load64(st + AV1ETS_PT),
+        ctx), 4, k);
+}
+fn av1_etr_base_eob(st, ctx, k): i64 {
+    return av1_sym_cost(av1_ccdf_coeff_base_eob(load64(st + AV1ETS_CC), load64(st + AV1ETS_TSC),
+        load64(st + AV1ETS_PT), ctx), 3, k);
+}
+# get_br_cost: a level above 2 — coeff_br for Min( level - 3, 12 ), three per symbol until a symbol below 3 (libaom's
+# lps_cost: ( r / 3 ) * cost( 3 ) + cost( r % 3 ), four times cost( 3 ) at 12) — then from 15 the Exp-Golomb bits of
+# level - 14: 2 * length - 1 literal bits.
+fn av1_etr_br(st, ctx, level): i64 {
+    var cdf = av1_ccdf_coeff_br(load64(st + AV1ETS_CC), av1_min(load64(st + AV1ETS_TSC), 3), load64(st + AV1ETS_PT),
+      ctx);
+    var r = av1_min(level - 3, 12);
+    var cost = (r / 3) * av1_sym_cost(cdf, 4, 3);
+    if (r < 12) { cost = cost + av1_sym_cost(cdf, 4, r % 3); }
+    if (level >= 15) {
+        var len = dr_floor_log2(level - 14) + 1;
+        cost = cost + (((2 * len) - 1) * AV1ETR_LITERAL);
+    }
+    return cost;
+}
+# get_eob_cost: eob_pt, then eob_extra (the top extra bit) and the rest as literal bits
+fn av1_etr_eob_pt(st, eob_pt): i64 {
+    var cc = load64(st + AV1ETS_CC);
+    var pt = load64(st + AV1ETS_PT);
+    var pctx = av1_eob_pt_ctx(load64(st + AV1ETS_TXTYPE));
+    var em = load64(st + AV1ETS_EOBMS);
+    var s = eob_pt - 1;
+    if (em == 0) { return av1_sym_cost(av1_ccdf_eob_pt16(cc, pt, pctx), 5, s); }
+    if (em == 1) { return av1_sym_cost(av1_ccdf_eob_pt32(cc, pt, pctx), 6, s); }
+    if (em == 2) { return av1_sym_cost(av1_ccdf_eob_pt64(cc, pt, pctx), 7, s); }
+    if (em == 3) { return av1_sym_cost(av1_ccdf_eob_pt128(cc, pt, pctx), 8, s); }
+    if (em == 4) { return av1_sym_cost(av1_ccdf_eob_pt256(cc, pt, pctx), 9, s); }
+    if (em == 5) { return av1_sym_cost(av1_ccdf_eob_pt512(cc, pt), 10, s); }
+    return av1_sym_cost(av1_ccdf_eob_pt1024(cc, pt), 11, s);
+}
+fn av1_etr_eob_cost(st, eob): i64 {
+    var eob_pt = eob;
+    if (eob > 2) { eob_pt = dr_floor_log2(eob - 1) + 2; }
+    var cost = av1_etr_eob_pt(st, eob_pt);
+    if (eob_pt >= 3) {
+        var nb = eob_pt - 2;
+        var extra = eob - ((1 << nb) + 1);
+        cost = cost + av1_sym_cost(av1_ccdf_eob_extra(load64(st + AV1ETS_CC), load64(st + AV1ETS_TSC),
+            load64(st + AV1ETS_PT), eob_pt - 3), 2, (extra >> (nb - 1)) & 1);
+        cost = cost + ((nb - 1) * AV1ETR_LITERAL);
+    }
+    return cost;
+}
+
+# ---- contexts ----
+# coeff_base's (get_lower_levels_ctx) at scan index si, position pos, over the levels as they stand
+fn av1_etr_ctx(st, pos, si): i64 {
+    return av1_get_coeff_base_ctx(load64(st + AV1ETS_TXSZ), load64(st + AV1ETS_TXTYPE), pos, si, 0,
+      load64(st + AV1ETS_ABSL));
+}
+# coeff_base_eob's (get_lower_levels_ctx_eob), 0..3, for the last level at scan index si
+fn av1_etr_ctx_eob(st, si): i64 {
+    return av1_get_coeff_base_ctx(load64(st + AV1ETS_TXSZ), load64(st + AV1ETS_TXTYPE), 0, si, 1,
+      load64(st + AV1ETS_ABSL)) - (AV1_SIG_COEF_CONTEXTS - 4);
+}
+# coeff_br's: get_br_ctx over the levels, or for a last level libaom's get_br_ctx_eob — nothing after it, so only the
+# position's offset: 0 at DC, 7 near it (2D: row and column below 2; HORIZ: column 0; VERT: row 0), else 14
+fn av1_etr_brc(st, pos, is_last): i64 {
+    if (is_last == 0) {
+        return av1_get_br_ctx(load64(st + AV1ETS_TXSZ), load64(st + AV1ETS_TXTYPE), pos, load64(st + AV1ETS_ABSL));
+    }
+    if (pos == 0) { return 0; }
+    var bwl = load64(st + AV1ETS_BWL);
+    var row = pos >> bwl;
+    var col = pos - (row << bwl);
+    var cls = av1_get_tx_class(load64(st + AV1ETS_TXTYPE));
+    if (cls == AV1_TX_CLASS_2D) {
+        if ((row < 2) && (col < 2)) { return 7; }
+        return 14;
+    }
+    if (cls == AV1_TX_CLASS_HORIZ) {
+        if (col == 0) { return 7; }
+        return 14;
+    }
+    if (row == 0) { return 7; }
+    return 14;
+}
+# get_coeff_cost_general (and get_coeff_cost_eob, is_last 1): a level's coeff_base or coeff_base_eob at ctx, its sign,
+# its coeff_br and Golomb bits
+fn av1_etr_cost(st, is_last, pos, a, sign, ctx): i64 {
+    var cost = 0;
+    if (is_last) { cost = av1_etr_base_eob(st, ctx, av1_min(a, 3) - 1); }
+    else { cost = av1_etr_base(st, ctx, av1_min(a, 3)); }
+    if (a != 0) {
+        if (pos == 0) {
+            cost = cost + av1_sym_cost(av1_ccdf_dc_sign(load64(st + AV1ETS_CC), load64(st + AV1ETS_PT),
+                load64(st + AV1ETS_DSC)), 2, sign);
+        } else {
+            cost = cost + AV1ETR_LITERAL;
+        }
+        if (a > AV1_NUM_BASE_LEVELS) { cost = cost + av1_etr_br(st, av1_etr_brc(st, pos, is_last), a); }
+    }
+    return cost;
+}
+
+# ---- levels and distortion ----
+fn av1_etr_tqc(st, pos): i64 {
+    var bwl = load64(st + AV1ETS_BWL);
+    var row = pos >> bwl;
+    var col = pos - (row << bwl);
+    return load64(load64(st + AV1ETS_COEFF) + (((row * load64(st + AV1ETS_CSTR)) + col) * 8));
+}
+# a level's dequantized magnitude: ( |level| * q2 ) >> log2 dqDenom (7.12.3, never masked: levels stay below the cap)
+fn av1_etr_dq(st, pos, a): i64 {
+    var s = load64(st + AV1ETS_SAC);
+    if (pos == 0) { s = load64(st + AV1ETS_SDC); }
+    return (a * s) >> load64(st + AV1ETS_SHIFT);
+}
+fn av1_etr_signed(v, sign): i64 {
+    if (sign) { return 0 - v; }
+    return v;
+}
+# the distortion of coding dq for c, less coding 0: dq ( dq - 2c ) << 2 shift (signed c and dq, or both magnitudes)
+fn av1_etr_ddiff(st, c, dq): i64 {
+    return (dq * (dq - (2 * c))) * (1 << (2 * load64(st + AV1ETS_SHIFT)));
+}
+fn av1_etr_set(st, pos, v): i64 {
+    var q = load64(st + AV1ETS_QUANT) + (pos * 8);
+    if (load64(q) != v) { Av1_Etr_Lowered = Av1_Etr_Lowered + 1; }
+    store64(q, v);
+    var a = v;
+    if (a < 0) { a = 0 - a; }
+    store64(load64(st + AV1ETS_ABSL) + (pos * 8), a);
+    return 0;
+}
+fn av1_etr_rd(st, rate, dist): i64 { return av1_rd_cost(load64(st + AV1ETS_RDM), rate, dist); }
+
+# update_coeff_general: the level at scan index si (the last, is_last 1, or DC) kept or lowered by one
+fn av1_etr_general(st, si, is_last): i64 {
+    var pos = load64(load64(st + AV1ETS_SCAN) + (si * 8));
+    var qc = load64(load64(st + AV1ETS_QUANT) + (pos * 8));
+    var ctx = 0;
+    if (is_last) { ctx = av1_etr_ctx_eob(st, si); } else { ctx = av1_etr_ctx(st, pos, si); }
+    if (qc == 0) {
+        store64(st + AV1ETS_RATE, load64(st + AV1ETS_RATE) + av1_etr_base(st, ctx, 0));
+        return 0;
+    }
+    var sign = 0;
+    if (qc < 0) { sign = 1; }
+    var a = qc;
+    if (a < 0) { a = 0 - a; }
+    var tqc = av1_etr_tqc(st, pos);
+    var dqc = av1_etr_signed(av1_etr_dq(st, pos, a), sign);
+    var rate = av1_etr_cost(st, is_last, pos, a, sign, ctx);
+    var rate_low = 0;
+    var qc_low = 0;
+    var dqc_low = 0;
+    if (a == 1) {
+        rate_low = av1_etr_base(st, ctx, 0);
+    } else {
+        qc_low = av1_etr_signed(a - 1, sign);
+        dqc_low = av1_etr_signed(av1_etr_dq(st, pos, a - 1), sign);
+        rate_low = av1_etr_cost(st, is_last, pos, a - 1, sign, ctx);
+    }
+    var d0 = av1_etr_ddiff(st, tqc, dqc);
+    var dl = 0;
+    if (a != 1) { dl = av1_etr_ddiff(st, tqc, dqc_low); }
+    if (av1_etr_rd(st, rate_low, dl) < av1_etr_rd(st, rate, d0)) {
+        av1_etr_set(st, pos, qc_low);
+        store64(st + AV1ETS_RATE, load64(st + AV1ETS_RATE) + rate_low);
+        store64(st + AV1ETS_DIST, load64(st + AV1ETS_DIST) + dl);
+    } else {
+        store64(st + AV1ETS_RATE, load64(st + AV1ETS_RATE) + rate);
+        store64(st + AV1ETS_DIST, load64(st + AV1ETS_DIST) + d0);
+    }
+    return 0;
+}
+
+# update_coeff_eob: the level at scan index si kept, lowered by one, or made the new last level
+fn av1_etr_eob_step(st, si): i64 {
+    var pos = load64(load64(st + AV1ETS_SCAN) + (si * 8));
+    var qc = load64(load64(st + AV1ETS_QUANT) + (pos * 8));
+    var ctx = av1_etr_ctx(st, pos, si);
+    if (qc == 0) {
+        store64(st + AV1ETS_RATE, load64(st + AV1ETS_RATE) + av1_etr_base(st, ctx, 0));
+        return 0;
+    }
+    var sign = 0;
+    if (qc < 0) { sign = 1; }
+    var a = qc;
+    if (a < 0) { a = 0 - a; }
+    var tqc = av1_etr_tqc(st, pos);
+    var dqc = av1_etr_signed(av1_etr_dq(st, pos, a), sign);
+    var a_low = 0;
+    var qc_low = 0;
+    var dqc_low = 0;
+    var rate_low = 0;
+    if (a == 1) {
+        rate_low = av1_etr_base(st, ctx, 0);
+    } else {
+        a_low = a - 1;
+        qc_low = av1_etr_signed(a_low, sign);
+        dqc_low = av1_etr_signed(av1_etr_dq(st, pos, a_low), sign);
+        rate_low = av1_etr_cost(st, 0, pos, a_low, sign, ctx);
+    }
+    var dist = av1_etr_ddiff(st, tqc, dqc);
+    var dist_low = 0;
+    if (a != 1) { dist_low = av1_etr_ddiff(st, tqc, dqc_low); }
+    var rate = av1_etr_cost(st, 0, pos, a, sign, ctx);
+    var acc_r = load64(st + AV1ETS_RATE);
+    var acc_d = load64(st + AV1ETS_DIST);
+    var rd = av1_etr_rd(st, acc_r + rate, acc_d + dist);
+    var rd_low = av1_etr_rd(st, acc_r + rate_low, acc_d + dist_low);
+    # this level as the new last one
+    var low_ne = 0;
+    var ctx_ne = av1_etr_ctx_eob(st, si);
+    var ne_cost = av1_etr_eob_cost(st, si + 1);
+    var rate_ne = ne_cost + av1_etr_cost(st, 1, pos, a, sign, ctx_ne);
+    var dist_ne = dist;
+    var rd_ne = av1_etr_rd(st, rate_ne, dist_ne);
+    if (a_low > 0) {
+        var rate_nel = ne_cost + av1_etr_cost(st, 1, pos, a_low, sign, ctx_ne);
+        var rd_nel = av1_etr_rd(st, rate_nel, dist_low);
+        if (rd_nel < rd_ne) {
+            low_ne = 1;
+            rd_ne = rd_nel;
+            rate_ne = rate_nel;
+            dist_ne = dist_low;
+        }
+    }
+    var lower = 0;
+    if (rd_low < rd) {
+        lower = 1;
+        rd = rd_low;
+        rate = rate_low;
+        dist = dist_low;
+    }
+    if (rd_ne < rd) {
+        var ni = 0;
+        var nzn = load64(st + AV1ETS_NZN);
+        while (ni < nzn) {
+            av1_etr_set(st, load64(st + AV1ETS_NZ + (ni * 8)), 0);
+            ni = ni + 1;
+        }
+        store64(st + AV1ETS_EOB, si + 1);
+        store64(st + AV1ETS_NZN, 0);
+        store64(st + AV1ETS_RATE, rate_ne);
+        store64(st + AV1ETS_DIST, dist_ne);
+        lower = low_ne;
+    } else {
+        store64(st + AV1ETS_RATE, acc_r + rate);
+        store64(st + AV1ETS_DIST, acc_d + dist);
+    }
+    if (lower) { av1_etr_set(st, pos, qc_low); }
+    if (load64(load64(st + AV1ETS_QUANT) + (pos * 8)) != 0) {
+        var n = load64(st + AV1ETS_NZN);
+        store64(st + AV1ETS_NZ + (n * 8), pos);
+        store64(st + AV1ETS_NZN, n + 1);
+    }
+    return 0;
+}
+
+# update_coeff_simple: a level above DC, not the last, kept or lowered by one — only where its dequantized value is at
+# least the coefficient (below it, lowering adds distortion: libaom keeps it without asking)
+fn av1_etr_simple(st, si): i64 {
+    var pos = load64(load64(st + AV1ETS_SCAN) + (si * 8));
+    var qc = load64(load64(st + AV1ETS_QUANT) + (pos * 8));
+    var ctx = av1_etr_ctx(st, pos, si);
+    if (qc == 0) {
+        store64(st + AV1ETS_RATE, load64(st + AV1ETS_RATE) + av1_etr_base(st, ctx, 0));
+        return 0;
+    }
+    var sign = 0;
+    if (qc < 0) { sign = 1; }
+    var a = qc;
+    if (a < 0) { a = 0 - a; }
+    var at = av1_etr_tqc(st, pos);
+    if (at < 0) { at = 0 - at; }
+    var ad = av1_etr_dq(st, pos, a);
+    var rate = 0;
+    var rate_low = 0;
+    var d0 = 0;
+    var dl = 0;
+    if (a == 1) {
+        rate = av1_etr_base(st, ctx, 1) + AV1ETR_LITERAL;
+        rate_low = av1_etr_base(st, ctx, 0);
+    } else {
+        rate = av1_etr_cost(st, 0, pos, a, sign, ctx);
+        rate_low = av1_etr_cost(st, 0, pos, a - 1, sign, ctx);
+    }
+    if (ad < at) {
+        store64(st + AV1ETS_RATE, load64(st + AV1ETS_RATE) + rate);
+        return 0;
+    }
+    d0 = av1_etr_ddiff(st, at, ad);
+    if (a != 1) { dl = av1_etr_ddiff(st, at, av1_etr_dq(st, pos, a - 1)); }
+    if (av1_etr_rd(st, rate_low, dl) < av1_etr_rd(st, rate, d0)) {
+        av1_etr_set(st, pos, av1_etr_signed(a - 1, sign));
+        store64(st + AV1ETS_RATE, load64(st + AV1ETS_RATE) + rate_low);
+        return 0;
+    }
+    store64(st + AV1ETS_RATE, load64(st + AV1ETS_RATE) + rate);
+    return 0;
+}
+
+# The trellis over one transform block: Quant[] (quant, tw x th, stride tw = Min( 32, w )) as the quantizer left it for
+# the coefficients coeff (the forward transform, stride cstride = w), eob its eob in the decoder's scan for (tx_size,
+# tx_type), plane / is_inter the block's, bd the bit depth, rdmult its 8-bit-unit RD multiplier, s_dc / s_ac the steps
+# 7.12.3 dequantizes with, skip_ctx / dc_sign_ctx the all_zero and dc_sign contexts the decoder will use, cc the tile's
+# coefficient CDFs. Rewrites quant in place and returns the new eob (0: all_zero), or 0 - DR_ERR_OOM; *out_rate (when
+# out_rate != 0) receives the block's rate as the pass counts it: all_zero, eob and levels, the transform type not.
+fn av1_etr_optimize(cc, quant, coeff, cstride, tx_size, tx_type, plane, is_inter, bd, rdmult, s_dc, s_ac, skip_ctx,
+  dc_sign_ctx, eob, out_rate): i64 {
+    if (eob <= 0) { return eob; }
+    var st = av1_etr_scratch();
+    if (st == 0) { return 0 - DR_ERR_OOM; }
+    Av1_Etr_Calls = Av1_Etr_Calls + 1;
+    if (is_inter != 0) { Av1_Etr_Inter = Av1_Etr_Inter + 1; }
+    var adj = av1_adjusted_tx_size(tx_size);
+    var bwl = av1_tx_width_log2(adj);
+    var n = (1 << bwl) << av1_tx_height_log2(adj);
+    var log2w = av1_tx_width_log2(tx_size);
+    var log2h = av1_tx_height_log2(tx_size);
+    var pt = 0;
+    if (plane > 0) { pt = 1; }
+    store64(st + AV1ETS_CC, cc);
+    store64(st + AV1ETS_QUANT, quant);
+    store64(st + AV1ETS_COEFF, coeff);
+    store64(st + AV1ETS_CSTR, cstride);
+    store64(st + AV1ETS_TXSZ, tx_size);
+    store64(st + AV1ETS_TXTYPE, tx_type);
+    store64(st + AV1ETS_TSC, av1_tx_size_ctx(tx_size));
+    store64(st + AV1ETS_PT, pt);
+    store64(st + AV1ETS_BWL, bwl);
+    store64(st + AV1ETS_SHIFT, av1_fquant_log2d(av1_dq_denom(log2w, log2h)));
+    store64(st + AV1ETS_SDC, s_dc);
+    store64(st + AV1ETS_SAC, s_ac);
+    store64(st + AV1ETS_DSC, dc_sign_ctx);
+    store64(st + AV1ETS_RDM, av1_etr_rdmult(rdmult, is_inter, pt, bd));
+    store64(st + AV1ETS_SCAN, av1_get_scan(tx_size, tx_type));
+    store64(st + AV1ETS_ABSL, Av1_Etr_Absl);
+    store64(st + AV1ETS_EOBMS, av1_min(log2w, 5) + av1_min(log2h, 5) - 4);
+    var i = 0;
+    while (i < n) {
+        var v = load64(quant + (i * 8));
+        if (v < 0) { v = 0 - v; }
+        store64(Av1_Etr_Absl + (i * 8), v);
+        i = i + 1;
+    }
+    var skip_cdf = av1_ccdf_txb_skip(cc, av1_tx_size_ctx(tx_size), skip_ctx);
+    var non_skip_cost = av1_sym_cost(skip_cdf, 2, 0);
+    var skip_cost = av1_sym_cost(skip_cdf, 2, 1);
+    store64(st + AV1ETS_RATE, av1_etr_eob_cost(st, eob));
+    store64(st + AV1ETS_DIST, 0);
+    store64(st + AV1ETS_EOB, eob);
+    var si = eob - 1;
+    var pos = load64(load64(st + AV1ETS_SCAN) + (si * 8));
+    var qc = load64(quant + (pos * 8));
+    var a = qc;
+    if (a < 0) { a = 0 - a; }
+    store64(st + AV1ETS_NZN, 1);
+    store64(st + AV1ETS_NZ, pos);
+    if (a >= 2) {
+        av1_etr_general(st, si, 1);
+    } else {
+        var sign = 0;
+        if (qc < 0) { sign = 1; }
+        var ce = av1_etr_cost(st, 1, pos, 1, sign, av1_etr_ctx_eob(st, si));
+        store64(st + AV1ETS_RATE, load64(st + AV1ETS_RATE) + ce);
+        var tqc = av1_etr_tqc(st, pos);
+        store64(st + AV1ETS_DIST, load64(st + AV1ETS_DIST)
+          + av1_etr_ddiff(st, tqc, av1_etr_signed(av1_etr_dq(st, pos, 1), sign)));
+    }
+    si = si - 1;
+    while ((si >= 0) && (load64(st + AV1ETS_NZN) <= AV1ETR_MAX_NZ)) {
+        av1_etr_eob_step(st, si);
+        si = si - 1;
+    }
+    if ((si == (0 - 1)) && (load64(st + AV1ETS_NZN) <= AV1ETR_MAX_NZ)) {
+        # update_skip: the whole block as all_zero
+        var rd = av1_etr_rd(st, load64(st + AV1ETS_RATE) + non_skip_cost, load64(st + AV1ETS_DIST));
+        if (av1_etr_rd(st, skip_cost, 0) < rd) {
+            var ni = 0;
+            var nzn = load64(st + AV1ETS_NZN);
+            while (ni < nzn) {
+                av1_etr_set(st, load64(st + AV1ETS_NZ + (ni * 8)), 0);
+                ni = ni + 1;
+            }
+            store64(st + AV1ETS_RATE, 0);
+            store64(st + AV1ETS_EOB, 0);
+        }
+    }
+    while (si >= 1) {
+        av1_etr_simple(st, si);
+        si = si - 1;
+    }
+    if (si == 0) { av1_etr_general(st, 0, 0); }
+    var out_eob = load64(st + AV1ETS_EOB);
+    if (out_rate != 0) {
+        var r = load64(st + AV1ETS_RATE);
+        if (out_eob == 0) { r = r + skip_cost; } else { r = r + non_skip_cost; }
+        store64(out_rate, r);
+    }
+    return out_eob;
+}

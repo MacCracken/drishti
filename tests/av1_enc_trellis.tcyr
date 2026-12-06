@@ -1,0 +1,602 @@
+# tests/av1_enc_trellis.tcyr — THE TRELLIS (AV1ENC_DECIDE_TRELLIS, src/av1_enc_trellis.cyr and src/av1_enc.cyr; 0.8.10
+# bite 10): each transform block's levels optimized after quantization, libaom's av1_optimize_txb.
+#
+# THE PASS, held to libaom: scripts/refs/trellis_ref.py draws 400 blocks — every transform size, every type a size
+# codes, both plane types, intra and inter, 8 / 10 / 12 bits, qindex 1..255, random CDFs and coefficients, quantized
+# to the nearest level — transcribes av1_optimize_txb over the spec's scans and contexts, and holds that transcription
+# to libaom's own compiled function (--libaom: levels, eob and rate, equal on 3000 blocks). This suite draws the same
+# blocks with the same generator (the script's header lists every draw) and pins what the script prints: the totals,
+# and the first 24 blocks one by one. THE RATE: the rate the pass returns is the exact rate of the levels it leaves —
+# the symbol writer's coeffs( ) against the estimator, on every block. THE ENCODER: the bit runs the trellis on every
+# transform block of every frame but a lossless one, and nothing without it; the contexts the trellis assumed for
+# all_zero and dc_sign are the ones the stream codes with (av1_enc_trs_verify), in every format, depth, superblock
+# size and decision set; every stream decodes to its reconstruction.
+include "src/main.cyr"
+
+# ---- trellis_ref.py's generator ----
+var Tr_X = 0;
+fn tr_next(): i64 {
+    Tr_X = ((Tr_X * 1103515245) + 12345) & 0x7FFFFFFF;
+    return Tr_X >> 8;
+}
+# a CDF of n symbols: n draws w_i = 1 + % 1000, cdf[ i ] = 32768 ( w_0 + .. + w_i ) / W, the last 32768
+fn tr_cdf(cdf, n): i64 {
+    var w[96];                                    # 96 bytes: at most 11 weights (i64)
+    var tot = 0;
+    var i = 0;
+    while (i < n) {
+        store64(&w + (i * 8), 1 + (tr_next() % 1000));
+        tot = tot + load64(&w + (i * 8));
+        i = i + 1;
+    }
+    var acc = 0;
+    i = 0;
+    while (i < n) {
+        acc = acc + load64(&w + (i * 8));
+        store64(cdf + (i * 8), (32768 * acc) / tot);
+        i = i + 1;
+    }
+    store64(cdf + ((n - 1) * 8), 32768);
+    return 0;
+}
+
+# the case being run
+var Tr_Cc = 0;        # a coefficient-CDF context the case's CDFs are drawn into
+var Tr_Coeff = 0;     # 64 x 32 i64: the coefficients, stride the transform's width
+var Tr_Q = 0;         # 1024 i64: Quant[]
+var Tr_Q0 = 0;        # 1024 i64: Quant[] before the trellis
+var Tr_S = 0;
+var Tr_T = 0;
+var Tr_Plane = 0;
+var Tr_Inter = 0;
+var Tr_Bd = 0;
+var Tr_Qi = 0;
+var Tr_Qdc = 0;
+var Tr_Qac = 0;
+var Tr_Rdm = 0;
+var Tr_Skip = 0;
+var Tr_Dcs = 0;
+var Tr_Mode = 0;      # 0 / 1 a decaying spectrum, 2 a flat one, 3 coefficients coded exactly
+var Tr_N = 0;         # tw * th
+var Tr_W = 0;         # the transform's width (the coefficients' stride)
+var Tr_Eob = 0;       # the eob before the trellis
+
+fn tr_eob_pt_cdf(em, pt, c): i64 {
+    if (em == 0) { return av1_ccdf_eob_pt16(Tr_Cc, pt, c); }
+    if (em == 1) { return av1_ccdf_eob_pt32(Tr_Cc, pt, c); }
+    if (em == 2) { return av1_ccdf_eob_pt64(Tr_Cc, pt, c); }
+    if (em == 3) { return av1_ccdf_eob_pt128(Tr_Cc, pt, c); }
+    if (em == 4) { return av1_ccdf_eob_pt256(Tr_Cc, pt, c); }
+    if (em == 5) { return av1_ccdf_eob_pt512(Tr_Cc, pt); }
+    return av1_ccdf_eob_pt1024(Tr_Cc, pt);
+}
+
+# draw case k (trellis_ref.py make_case): its parameters, CDFs, coefficients and their levels; Tr_Eob its eob
+fn tr_case(k): i64 {
+    Tr_X = 1000 + k;
+    Tr_S = tr_next() % 19;
+    Tr_T = AV1_DCT_DCT;
+    if (av1_tx_size_sqr_up(Tr_S) == 4) {
+        Tr_T = AV1_DCT_DCT;
+    } else {
+        if (av1_tx_size_sqr_up(Tr_S) == 3) {
+            if ((tr_next() % 2) == 1) { Tr_T = AV1_IDTX; }
+        } else {
+            Tr_T = tr_next() % 16;
+        }
+    }
+    Tr_Plane = tr_next() % 3;
+    Tr_Inter = tr_next() % 2;
+    Tr_Bd = 8 + (2 * (tr_next() % 3));
+    Tr_Qi = 1 + (tr_next() % 255);
+    Tr_Qdc = av1_get_dc_quant(Tr_Bd, Tr_Qi, 0);
+    Tr_Qac = av1_get_ac_quant(Tr_Bd, Tr_Qi, 0);
+    Tr_Rdm = av1_rd_mult(Tr_Bd, Tr_Qi);
+    if (Tr_Inter) { Tr_Rdm = av1_rd_mult_inter(Tr_Bd, Tr_Qi); }
+    if (Tr_Plane == 0) { Tr_Skip = tr_next() % 7; } else { Tr_Skip = 7 + (tr_next() % 6); }
+    Tr_Dcs = tr_next() % 3;
+    Tr_Mode = tr_next() % 4;
+    var tsc = av1_tx_size_ctx(Tr_S);
+    var log2w = av1_tx_width_log2(Tr_S);
+    var log2h = av1_tx_height_log2(Tr_S);
+    var em = av1_min(log2w, 5) + av1_min(log2h, 5) - 4;
+    var pt = 0;
+    if (Tr_Plane > 0) { pt = 1; }
+    var c = 0;
+    while (c < 13) { tr_cdf(av1_ccdf_txb_skip(Tr_Cc, tsc, c), 2); c = c + 1; }
+    if (em <= 4) {
+        tr_cdf(tr_eob_pt_cdf(em, pt, 0), em + 5);
+        tr_cdf(tr_eob_pt_cdf(em, pt, 1), em + 5);
+    } else {
+        tr_cdf(tr_eob_pt_cdf(em, pt, 0), em + 5);
+    }
+    c = 0;
+    while (c < 9) { tr_cdf(av1_ccdf_eob_extra(Tr_Cc, tsc, pt, c), 2); c = c + 1; }
+    c = 0;
+    while (c < 3) { tr_cdf(av1_ccdf_dc_sign(Tr_Cc, pt, c), 2); c = c + 1; }
+    c = 0;
+    while (c < 4) { tr_cdf(av1_ccdf_coeff_base_eob(Tr_Cc, tsc, pt, c), 3); c = c + 1; }
+    c = 0;
+    while (c < 42) { tr_cdf(av1_ccdf_coeff_base(Tr_Cc, tsc, pt, c), 4); c = c + 1; }
+    c = 0;
+    while (c < 21) { tr_cdf(av1_ccdf_coeff_br(Tr_Cc, av1_min(tsc, 3), pt, c), 4); c = c + 1; }
+    var adj = av1_adjusted_tx_size(Tr_S);
+    var tw = av1_tx_width(adj);
+    var th = av1_tx_height(adj);
+    Tr_W = av1_tx_width(Tr_S);
+    Tr_N = tw * th;
+    var dd = av1_dq_denom(log2w, log2h);
+    var row = 0;
+    while (row < th) {
+        var col = 0;
+        while (col < tw) {
+            var step = Tr_Qac;
+            if ((row == 0) && (col == 0)) { step = Tr_Qdc * (1 + (tr_next() % 40)); }
+            var amp = step * (1 + (tr_next() % 8));
+            if (Tr_Mode != 2) { amp = amp / (1 + row + col); }
+            var v = 0;
+            if ((tr_next() % 4) != 0) { v = (tr_next() % ((2 * amp) + 1)) - amp; }
+            var s = Tr_Qac;
+            if ((row == 0) && (col == 0)) { s = Tr_Qdc; }
+            var lev = av1_quantize_coeff(v, s, dd, Tr_Bd, 64, 64);
+            if (Tr_Mode == 3) {
+                # the coefficient its level dequantizes to, exactly
+                var a = lev;
+                if (a < 0) { a = 0 - a; }
+                v = (a * s) >> av1_fquant_log2d(dd);
+                if (lev < 0) { v = 0 - v; }
+                lev = av1_quantize_coeff(v, s, dd, Tr_Bd, 64, 64);
+            }
+            store64(Tr_Coeff + (((row * Tr_W) + col) * 8), v);
+            store64(Tr_Q + (((row * tw) + col) * 8), lev);
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    var scan = av1_get_scan(Tr_S, Tr_T);
+    Tr_Eob = 0;
+    var i = 0;
+    while (i < Tr_N) {
+        if (load64(Tr_Q + (load64(scan + (i * 8)) * 8)) != 0) { Tr_Eob = i + 1; }
+        store64(Tr_Q0 + (i * 8), load64(Tr_Q + (i * 8)));
+        i = i + 1;
+    }
+    return 0;
+}
+# the trellis on the case at (skip_ctx, dc_sign_ctx); its eob, the rate at *out_rate
+fn tr_run(skip_ctx, dcs, out_rate): i64 {
+    if (Tr_Eob == 0) {
+        store64(out_rate, av1_sym_cost(av1_ccdf_txb_skip(Tr_Cc, av1_tx_size_ctx(Tr_S), skip_ctx), 2, 1));
+        return 0;
+    }
+    return av1_etr_optimize(Tr_Cc, Tr_Q, Tr_Coeff, Tr_W, Tr_S, Tr_T, Tr_Plane, Tr_Inter, Tr_Bd, Tr_Rdm, Tr_Qdc, Tr_Qac,
+      skip_ctx, dcs, Tr_Eob, out_rate);
+}
+# trellis_ref.py digest( ): over Quant[] in raster order, d = ( 31 d + ( level & 0xFFFF ) + i ) mod 2^32
+fn tr_digest(): i64 {
+    var d = 0;
+    var i = 0;
+    while (i < Tr_N) {
+        d = ((d * 31) + (load64(Tr_Q + (i * 8)) & 0xFFFF) + i) & 0xFFFFFFFF;
+        i = i + 1;
+    }
+    return d;
+}
+
+# ================================================================
+# the pass, held to libaom: trellis_ref.py --emit
+# ================================================================
+fn tr_row(k, params, eob_in, eob_out, rate, dg): i64 {
+    tr_case(k);
+    var got = Tr_S + (32 * Tr_T) + (1024 * Tr_Plane) + (4096 * Tr_Inter) + (8192 * Tr_Bd) + (Tr_Qi << 20)
+    + (Tr_Mode << 28);
+    assert_eq(got, params, "the generator draws the block trellis_ref.py does");
+    assert_eq(Tr_Eob, eob_in, "the eob it quantizes to");
+    var r = 0;
+    var eo = tr_run(Tr_Skip, Tr_Dcs, &r);
+    assert_eq(eo, eob_out, "the eob the trellis leaves");
+    assert_eq(r, rate, "the rate it counts");
+    assert_eq(tr_digest(), dg, "its levels");
+    return 0;
+}
+fn test_tr_libaom() {
+    var tot_rate = 0;
+    var tot_dig = 0;
+    var moved = 0;
+    var skipped = 0;
+    var changed = 0;
+    var nz_in = 0;
+    var nz_out = 0;
+    var k = 0;
+    while (k < 400) {
+        tr_case(k);
+        var r = 0;
+        var eo = tr_run(Tr_Skip, Tr_Dcs, &r);
+        tot_rate = tot_rate + r;
+        tot_dig = ((tot_dig * 1000003) + tr_digest() + eo) & 0xFFFFFFFF;
+        if (eo != Tr_Eob) { moved = moved + 1; }
+        if ((eo == 0) && (Tr_Eob > 0)) { skipped = skipped + 1; }
+        var ch = 0;
+        var i = 0;
+        while (i < Tr_N) {
+            var a = load64(Tr_Q0 + (i * 8));
+            var b = load64(Tr_Q + (i * 8));
+            if (a != 0) { nz_in = nz_in + 1; }
+            if (b != 0) { nz_out = nz_out + 1; }
+            if (a < 0) { a = 0 - a; }
+            if (b < 0) { b = 0 - b; }
+            if (a != b) { ch = 1; }
+            i = i + 1;
+        }
+        changed = changed + ch;
+        k = k + 1;
+    }
+    assert_eq(tot_rate, 158563241, "400 blocks: the rate sum libaom's av1_optimize_txb returns");
+    assert_eq(tot_dig, 1134913164, "400 blocks: the levels and eobs it leaves (digest)");
+    assert_eq(moved, 287, "the eob moved in 287");
+    assert_eq(skipped, 3, "all_zero chosen in 3");
+    assert_eq(changed, 376, "levels changed in 376");
+    assert_eq(nz_in, 39553, "39553 nonzero levels quantized");
+    assert_eq(nz_out, 34395, "34395 left");
+    # the first 24 one by one (the script's table)
+    tr_row(0, 249643026, 301, 129, 201898, 3558667372);   # txSz 18, type 0, plane 0, inter 0, 10-bit, q 238, mode 0
+    tr_row(1, 1064408421, 26, 0, 563, 131194896);   # txSz 5, type 11, plane 1, inter 1, 12-bit, q 247, mode 3
+    tr_row(2, 671170725, 31, 31, 92030, 2009952309);   # txSz 5, type 5, plane 0, inter 0, 10-bit, q 128, mode 2
+    tr_row(3, 382801932, 993, 645, 954502, 725172158);   # txSz 12, type 0, plane 2, inter 1, 8-bit, q 109, mode 1
+    tr_row(4, 70342668, 978, 241, 379978, 3583878346);   # txSz 12, type 0, plane 2, inter 1, 10-bit, q 67, mode 0
+    tr_row(5, 831625344, 16, 6, 18561, 3346622303);   # txSz 0, type 4, plane 2, inter 1, 12-bit, q 25, mode 3
+    tr_row(6, 571557344, 15, 15, 45109, 1889157511);   # txSz 0, type 15, plane 1, inter 0, 10-bit, q 33, mode 2
+    tr_row(7, 311527718, 32, 10, 25845, 982279047);   # txSz 6, type 9, plane 2, inter 0, 12-bit, q 41, mode 1
+    tr_row(8, 184652903, 66, 1, 5867, 1458852036);   # txSz 7, type 3, plane 1, inter 1, 12-bit, q 176, mode 0
+    tr_row(9, 998326733, 37, 19, 49552, 4087826253);   # txSz 13, type 14, plane 0, inter 0, 10-bit, q 184, mode 3
+    tr_row(10, 738268417, 64, 64, 131859, 1232039219);   # txSz 1, type 8, plane 1, inter 1, 8-bit, q 192, mode 2
+    tr_row(11, 345079905, 50, 8, 22786, 2164477446);   # txSz 1, type 3, plane 0, inter 0, 12-bit, q 73, mode 1
+    tr_row(12, 85039528, 66, 9, 26235, 1224499820);   # txSz 8, type 13, plane 2, inter 1, 12-bit, q 81, mode 0
+    tr_row(13, 898696424, 67, 8, 12601, 4000572449);   # txSz 8, type 7, plane 1, inter 0, 8-bit, q 89, mode 3
+    tr_row(14, 772905038, 63, 63, 114258, 4060264084);   # txSz 14, type 2, plane 2, inter 1, 12-bit, q 225, mode 2
+    tr_row(15, 512836623, 70, 14, 25396, 1022527327);   # txSz 15, type 0, plane 1, inter 0, 10-bit, q 233, mode 1
+    tr_row(16, 521228514, 81, 15, 32304, 4194816727);   # txSz 2, type 7, plane 0, inter 1, 10-bit, q 241, mode 1
+    tr_row(17, 127993123, 359, 67, 88659, 943805898);   # txSz 3, type 9, plane 1, inter 0, 8-bit, q 122, mode 0
+    tr_row(18, 941723657, 276, 98, 145656, 3974528562);   # txSz 9, type 0, plane 0, inter 1, 12-bit, q 130, mode 3
+    tr_row(19, 681641994, 512, 512, 1351667, 853266255);   # txSz 10, type 0, plane 2, inter 0, 8-bit, q 138, mode 2
+    tr_row(20, 288429072, 77, 0, 397, 452919424);   # txSz 16, type 0, plane 1, inter 1, 8-bit, q 19, mode 1
+    tr_row(21, 28412208, 67, 9, 25368, 758502338);   # txSz 16, type 9, plane 2, inter 0, 12-bit, q 27, mode 0
+    tr_row(22, 200359940, 984, 498, 664250, 2381495230);   # txSz 4, type 0, plane 0, inter 0, 10-bit, q 191, mode 0
+    tr_row(23, 960598020, 1004, 583, 703782, 3828442376);   # txSz 4, type 0, plane 0, inter 1, 12-bit, q 148, mode 3
+}
+
+# ================================================================
+# the rate the pass counts is the exact rate of the levels it leaves: coeffs( ) against the estimator (the transform
+# type not coded: the context's qindex 0), at the all_zero and dc_sign contexts the writer derives (empty neighbours,
+# the residual block the transform's size, or twice its width)
+# ================================================================
+fn test_tr_rate() {
+    var est = av1_sym_enc_est_new();
+    var ncc = av1_ncdf_new();
+    var ttx = av1_txtypectx_new();
+    var al = dr_alloc(64 * 8);
+    var ll = dr_alloc(64 * 8);
+    var ad = dr_alloc(64 * 8);
+    var ld = dr_alloc(64 * 8);
+    var bad = 0;
+    var ran = 0;
+    var k = 0;
+    while (k < 400) {
+        tr_case(k);
+        memset(al, 0, 64 * 8);
+        memset(ll, 0, 64 * 8);
+        memset(ad, 0, 64 * 8);
+        memset(ld, 0, 64 * 8);
+        var w = av1_tx_width(Tr_S);
+        var h = av1_tx_height(Tr_S);
+        var bw = w;
+        if (k & 1) { bw = 2 * w; }
+        var sk = av1_txb_skip_ctx(Tr_Plane, 0, 0, w >> 2, h >> 2, w, h, 64, 64, bw, h, al, ll, ad, ld);
+        var ds = av1_dc_sign_ctx(0, 0, w >> 2, h >> 2, 64, 64, ad, ld);
+        var r = 0;
+        var eo = tr_run(sk, ds, &r);
+        av1_sym_enc_set_cost(est, 0);
+        var e = av1_coeffs_encode(est, Tr_Cc, ncc, Tr_Plane, Tr_S, ttx, Tr_T, 0, 0, 64, 64, bw, h, al, ll, ad, ld, Tr_Q,
+          eo);
+        if ((e != DR_OK) || (av1_sym_enc_cost(est) != r)) { bad = bad + 1; }
+        if (eo > 0) { ran = ran + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "on 400 blocks the trellis's rate is the writer's, symbol for symbol");
+    assert(ran > 300, "...most of them coded (not all_zero)");
+}
+
+# ================================================================
+# the encoder
+# ================================================================
+var Tr_Sb = 0;
+fn tr_tex(p, X, Y, bd): i64 {
+    var v = 40 + ((((X - 30) * (X - 30)) + (2 * (Y - 20) * (Y - 20)) + (X * Y)) >> 5);
+    if (p > 0) { v = 80 + (p * 20) + ((((X - 20) * (X - 20)) + ((Y - 10) * (Y - 10))) >> 5); }
+    var hsh = (((X * 73856093) ^ (Y * 19349663) ^ (p * 83492791)) >> 7) & 1023;
+    v = v + ((hsh % 9) - 4);
+    if (v > 255) { v = 255; }
+    if (v < 0) { v = 0; }
+    return v << (bd - 8);
+}
+# a w x h picture of the texture moved (dx, dy) samples
+fn tr_pic(w, h, np, subx, suby, bd, dx, dy): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, np, subx, suby, bd, 8, &e);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < np) {
+        var sx = 0;
+        var sy = 0;
+        if (p > 0) { sx = subx; sy = suby; }
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                dr_frame_set(f, p, x, y, tr_tex(p, (x << sx) + dx, (y << sy) + dy, bd));
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+fn tr_same(a, b): i64 {
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+# three pictures (a key frame, then the texture moving) at q deciding decide in blocks from bs, each decoded by a
+# streaming decoder as it is coded: 0 when every output is the encoder's reconstruction (and, at qindex 0, the
+# source), else the picture that is not, plus 1, or 10 + the step that failed. Tr_Bytes: the stream's length; Tr_Kc:
+# the trellis's calls when the key frame was coded.
+var Tr_Bytes = 0;
+var Tr_Kc = 0;
+var Tr_Ki = 0;        # the trellis's calls for an inter block when the key frame was coded
+fn tr_seq(w, h, np, subx, suby, bd, q, bs, decide): i64 {
+    var e = 0;
+    var enc = av1_encoder_new(q, bs, Tr_Sb, decide, &e);
+    var dec = av1_decoder_new(0);
+    if ((enc == 0) || (dec == 0)) { return 10; }
+    Tr_Bytes = 0;
+    var k = 0;
+    while (k < 3) {
+        var src = tr_pic(w, h, np, subx, suby, bd, 3 * k, k);
+        if (src == 0) { return 11; }
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(enc, src, &len, &rec, &e);
+        if (tu == 0) { return 12; }
+        Tr_Bytes = Tr_Bytes + len;
+        if (k == 0) {
+            Tr_Kc = Av1_Etr_Calls;
+            Tr_Ki = Av1_Etr_Inter;
+        }
+        var de = 0;
+        var out = av1_decoder_decode(dec, tu, len, &de);
+        if ((out == 0) || (de != DR_OK) || (tr_same(out, rec) == 0)) { return k + 1; }
+        if ((q == 0) && (tr_same(rec, src) == 0)) { return k + 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+# one sequence with the trellis: decodes to its reconstruction, the trellis ran and lowered levels, and every context it
+# assumed is the stream's. 0, or what failed
+fn tr_enc_case(w, h, np, subx, suby, bd, q, bs, decide): i64 {
+    var c0 = Av1_Etr_Calls;
+    var i0 = Av1_Etr_Inter;
+    var l0 = Av1_Etr_Lowered;
+    Av1_Enc_Trs_Checked = 0;
+    Av1_Enc_Trs_Bad = 0;
+    var r = tr_seq(w, h, np, subx, suby, bd, q, bs, decide | AV1ENC_DECIDE_TRELLIS);
+    if (r != 0) { return r; }
+    if ((Tr_Kc - c0) < 3) { return 20; }               # on the key frame
+    if ((Av1_Etr_Calls - Tr_Kc) < 3) { return 24; }    # and on the inter frames
+    if (Tr_Ki != i0) { return 25; }                    # no key frame block optimized as an inter block
+    if ((Av1_Etr_Inter - Tr_Ki) < 3) { return 26; }    # the inter frames' inter blocks as inter ones
+    if ((Av1_Etr_Lowered - l0) < 10) { return 21; }
+    if (Av1_Enc_Trs_Checked < 10) { return 22; }
+    if (Av1_Enc_Trs_Bad != 0) { return 23; }
+    return 0;
+}
+
+# ================================================================
+# the overlay: the all_zero and dc_sign contexts the trellis reads (av1_enc_trs_ctx) are the writer's own
+# (av1_txb_skip_ctx / av1_dc_sign_ctx) over the tile's arrays as coeffs( ) would have left them after the transform
+# blocks noted in the pass — at random positions, sizes, extents (a block past the plane's edge too, with entries out
+# there that must not count) and neighbours; a new pass forgets what the last one noted
+# ================================================================
+fn test_tr_overlay() {
+    var tile = dr_alloc(AV1TILE_SIZE);
+    var t = av1_enc_trs_new(96, 96);
+    var q = dr_alloc(16 * 8);
+    if ((tile == 0) || (t == 0) || (q == 0)) { assert(0, "allocations"); return 0; }
+    memset(tile, 0, AV1TILE_SIZE);
+    var exp = dr_alloc(3 * 4 * 96 * 8);        # [plane][above lvl, left lvl, above dc, left dc][96] i64
+    var p = 0;
+    while (p < 3) {
+        var k = 0;
+        while (k < 4) {
+            var a = dr_alloc(96 * 8);
+            if (k == 0) { store64(tile + AV1TILE_ALVL + (p * 8), a); }
+            if (k == 1) { store64(tile + AV1TILE_LLVL + (p * 8), a); }
+            if (k == 2) { store64(tile + AV1TILE_ADC + (p * 8), a); }
+            if (k == 3) { store64(tile + AV1TILE_LDC + (p * 8), a); }
+            k = k + 1;
+        }
+        p = p + 1;
+    }
+    var scan = av1_get_scan(0, AV1_DCT_DCT);
+    Tr_X = 77;
+    var bad = 0;
+    var edge = 0;
+    var noted = 0;
+    var trial = 0;
+    while (trial < 2000) {
+        var plane = tr_next() % 3;
+        # the tile's arrays: random levels (half zero) and dc categories, past the edge too
+        var i = 0;
+        while (i < 96) {
+            var lv = tr_next() % 6;
+            if ((tr_next() % 2) == 0) { lv = 0; }
+            store64(load64(tile + AV1TILE_ALVL + (plane * 8)) + (i * 8), lv);
+            store64(load64(tile + AV1TILE_LLVL + (plane * 8)) + (i * 8), (tr_next() % 3) * lv);
+            store64(load64(tile + AV1TILE_ADC + (plane * 8)) + (i * 8), tr_next() % 3);
+            store64(load64(tile + AV1TILE_LDC + (plane * 8)) + (i * 8), tr_next() % 3);
+            i = i + 1;
+        }
+        var k2 = 0;
+        while (k2 < 4) {
+            var src = load64(tile + AV1TILE_ALVL + (plane * 8));
+            if (k2 == 1) { src = load64(tile + AV1TILE_LLVL + (plane * 8)); }
+            if (k2 == 2) { src = load64(tile + AV1TILE_ADC + (plane * 8)); }
+            if (k2 == 3) { src = load64(tile + AV1TILE_LDC + (plane * 8)); }
+            memcpy(exp + ((((plane * 4) + k2) * 96) * 8), src, 96 * 8);
+            k2 = k2 + 1;
+        }
+        # a new pass, then 0..3 transform blocks noted, each applied to the expectation as coeffs( ) leaves them
+        store64(t + AV1TSH_PASS, load64(t + AV1TSH_PASS) + 1);
+        var nn = tr_next() % 4;
+        var j = 0;
+        while (j < nn) {
+            var nx = tr_next() % 40;
+            var ny = tr_next() % 40;
+            var nw = 1 << (tr_next() % 5);
+            var nh = 1 << (tr_next() % 5);
+            var eob = tr_next() % 17;
+            var cul = 0;
+            var dcc = 0;
+            i = 0;
+            while (i < 16) {
+                var v = (tr_next() % 41) - 20;
+                store64(q + (i * 8), v);
+                i = i + 1;
+            }
+            i = 0;
+            while (i < eob) {
+                var pos = load64(scan + (i * 8));
+                var vv = load64(q + (pos * 8));
+                if (vv < 0) { cul = cul - vv; } else { cul = cul + vv; }
+                if ((pos == 0) && (vv != 0)) {
+                    dcc = 2;
+                    if (vv < 0) { dcc = 1; }
+                }
+                i = i + 1;
+            }
+            cul = av1_min(63, cul);
+            av1_enc_trs_note(t, plane, nx, ny, nw, nh, q, scan, eob);
+            i = 0;
+            while (i < nw) {
+                store64(exp + ((((plane * 4) + 0) * 96) + nx + i) * 8, cul);
+                store64(exp + ((((plane * 4) + 2) * 96) + nx + i) * 8, dcc);
+                i = i + 1;
+            }
+            i = 0;
+            while (i < nh) {
+                store64(exp + ((((plane * 4) + 1) * 96) + ny + i) * 8, cul);
+                store64(exp + ((((plane * 4) + 3) * 96) + ny + i) * 8, dcc);
+                i = i + 1;
+            }
+            noted = noted + 1;
+            j = j + 1;
+        }
+        # a transform block at random, its extents sometimes inside it (past the plane's edge)
+        var tx = tr_next() % 19;
+        var w = av1_tx_width(tx);
+        var h = av1_tx_height(tx);
+        var x4 = tr_next() % 48;
+        var y4 = tr_next() % 48;
+        var mx = x4 + 1 + (tr_next() % ((w >> 2) + 2));
+        var my = y4 + 1 + (tr_next() % ((h >> 2) + 2));
+        if ((mx < (x4 + (w >> 2))) || (my < (y4 + (h >> 2)))) { edge = edge + 1; }
+        var bw = w << (tr_next() % 2);
+        var bh = h << (tr_next() % 2);
+        var al = exp + ((((plane * 4) + 0) * 96) * 8);
+        var ll = exp + ((((plane * 4) + 1) * 96) * 8);
+        var ad = exp + ((((plane * 4) + 2) * 96) * 8);
+        var ld = exp + ((((plane * 4) + 3) * 96) * 8);
+        var want = av1_txb_skip_ctx(plane, x4, y4, w >> 2, h >> 2, w, h, mx, my, bw, bh, al, ll, ad, ld)
+        | (av1_dc_sign_ctx(x4, y4, w >> 2, h >> 2, mx, my, ad, ld) << 8);
+        if (av1_enc_trs_ctx(tile, t, plane, x4, y4, w, h, mx, my, bw, bh) != want) { bad = bad + 1; }
+        trial = trial + 1;
+    }
+    assert_eq(bad, 0, "2000 transform blocks: the overlay's contexts are the writer's");
+    assert(edge > 500, "...many of them past the plane's edge");
+    assert(noted > 2000, "...after many noted transform blocks");
+}
+
+fn test_tr_bit() {
+    var e = 0;
+    assert(av1_encoder_new(40, 6, 0, AV1ENC_DECIDE_TRELLIS, &e) != 0, "decide 4194304 (the trellis) accepted");
+    assert_eq(av1_encoder_new(40, 6, 0, 8388608, &e), 0, "decide 8388608 (no such decision) refused");
+    assert_eq(e, DR_ERR_BOUNDS, "...BOUNDS");
+    # without the bit it never runs; with it, on key and inter frames
+    var c0 = Av1_Etr_Calls;
+    assert_eq(tr_seq(64, 48, 3, 1, 1, 8, 120, 6, 2883583), 0, "deciding everything without the trellis decodes");
+    assert_eq(Av1_Etr_Calls, c0, "...and the trellis never ran");
+    var b0 = Tr_Bytes;
+    assert_eq(tr_enc_case(64, 48, 3, 1, 1, 8, 120, 6, 2883583), 0, "with it: decodes, the trellis ran, contexts exact");
+    assert(Tr_Bytes < b0, "...and the stream is smaller");
+    # lossless: the trellis never runs, and the reconstruction is the source
+    c0 = Av1_Etr_Calls;
+    assert_eq(tr_seq(64, 48, 3, 1, 1, 8, 0, 6, AV1ENC_DECIDE_TRELLIS | 2883583), 0, "lossless with the bit: exact");
+    assert_eq(Av1_Etr_Calls, c0, "...and the trellis never ran");
+}
+
+fn test_tr_contexts() {
+    # the decisions that move the contexts within a block: the luma type search (8), the partition search (16), the
+    # inter frames' (32 | 64 | 256), everything
+    assert_eq(tr_enc_case(64, 48, 3, 1, 1, 8, 100, 3, 0), 0, "deciding nothing else, 8x8 blocks");
+    assert_eq(tr_enc_case(192, 128, 3, 1, 1, 8, 100, 12, 0), 0, "deciding nothing else, 64x64 blocks");
+    assert_eq(tr_enc_case(64, 48, 3, 1, 1, 8, 100, 3, 15), 0, "the key frame's decisions, the type search");
+    assert_eq(tr_enc_case(64, 48, 3, 1, 1, 8, 100, 3, 31), 0, "with the partition search");
+    assert_eq(tr_enc_case(64, 48, 3, 1, 1, 8, 100, 3, 352), 0, "the inter frames' motion, references, partition");
+    assert_eq(tr_enc_case(72, 40, 3, 1, 1, 8, 60, 3, 2883583), 0, "everything, 72x40");
+}
+
+fn test_tr_formats() {
+    assert_eq(tr_enc_case(64, 48, 3, 0, 0, 8, 90, 6, 2883583), 0, "4:4:4 8-bit");
+    assert_eq(tr_enc_case(72, 40, 3, 1, 0, 10, 80, 3, 2883583), 0, "4:2:2 10-bit 72x40");
+    assert_eq(tr_enc_case(99, 61, 1, 1, 1, 8, 100, 3, 2883583), 0, "monochrome 99x61");
+    assert_eq(tr_enc_case(64, 64, 3, 1, 1, 12, 40, 6, 2883583), 0, "4:2:0 12-bit");
+    Tr_Sb = 1;
+    assert_eq(tr_enc_case(72, 40, 3, 1, 1, 8, 120, 3, 2883583), 0, "4:2:0 8-bit 72x40 in 128x128 superblocks");
+    assert_eq(tr_enc_case(192, 128, 3, 1, 1, 8, 160, 15, 0), 0, "128x128 blocks: 64-point transforms");
+    Tr_Sb = 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (av1_tables_init() != DR_OK) { return 1; }
+    Tr_Cc = av1_ccdf_new(0);
+    Tr_Coeff = dr_alloc(64 * 32 * 8);
+    Tr_Q = dr_alloc(1024 * 8);
+    Tr_Q0 = dr_alloc(1024 * 8);
+    if ((Tr_Cc == 0) || (Tr_Coeff == 0) || (Tr_Q == 0) || (Tr_Q0 == 0) || (av1_sym_cost_table() == 0)) { return 1; }
+    Av1_Enc_Trs_Verify = 1;
+    test_group("the pass, held to libaom's av1_optimize_txb (scripts/refs/trellis_ref.py)");
+    test_tr_libaom();
+    test_group("the rate it counts is the writer's, symbol for symbol");
+    test_tr_rate();
+    test_group("the overlay's contexts are the writer's, over what the pass has noted");
+    test_tr_overlay();
+    test_group("the bit: the trellis on every frame but a lossless one, and only with it");
+    test_tr_bit();
+    test_group("the contexts it assumes are the stream's, whatever moves them");
+    test_tr_contexts();
+    test_group("every format, depth and superblock size");
+    test_tr_formats();
+    return assert_summary();
+}
