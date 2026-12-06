@@ -1750,7 +1750,11 @@ keycase() {
 # against 786431, the acceptance cases' curves, so they cost no encode those do not): on the natural pictures,
 # measured -1.85, and on the panned testsrc2 clip, measured -0.10 (bar 0: they may not cost). The natural bar refuses
 # the search's extra NEWMV trials taken away: without the half-sample best -0.87, without the quarter-sample best
-# -1.04, without both -0.12.
+# -1.04, without both -0.12. The last two (0.8.10 bite 10) hold THE TRELLIS (4194304) against every decision without
+# it (7077887 against 2883583; the acceptance cases' curves): on the natural pictures, measured -3.73 (bar -3: it
+# refuses the trellis started from the dead-zone quantizer, -2.79, and run on each block's final pass only, as libaom's
+# speed 6 arranges it, -1.54); on the panned testsrc2 clip it COSTS, measured +1.31 (bar +2: libaom's own trellis gains
+# -0.27 there, -0.76 in drishti's frame structure; chroma takes most of the loss — not yet explained).
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
 rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9 \
@@ -1770,7 +1774,8 @@ rd420np_176x144:-4:96:6:131168:6 rd420mp_176x144:-1.5:96:6:131168:6 rd420p_176x1
 rd420np_176x144:-3:130656:6:261728:6 \
 rd420t_176x144:-40:15:6:524303:6 rd420p_176x144:-20:262143:3:786431:3 \
 rd420i_352x288:-20:524319:3:1572895:3 rd420t_352x288:-2:524319:3:1572895:3 \
-rd420np_176x144:-1.5:786431:3:2883583:3 rd420p_176x144:0:786431:3:2883583:3"
+rd420np_176x144:-1.5:786431:3:2883583:3 rd420p_176x144:0:786431:3:2883583:3 \
+rd420np_176x144:-3:2883583:3:7077887:3 rd420p_176x144:2:2883583:3:7077887:3"
 RD_QS="40 80 120 160 200"
 declare -A RD_MEMO=()   # rdcase: drishti's points, by clip and configuration, for a later case to reuse
 # ---- 0.8.9's ACCEPTANCE — "output competitive enough to compare against `aomenc --cpu-used=8`" ----
@@ -1796,9 +1801,10 @@ declare -A RD_MEMO=()   # rdcase: drishti's points, by clip and configuration, f
 # block copy, which changes neither stream), measured natural pictures +12.53% / -31.35%, testsrc2 -8.01% / -71.40%;
 # the bars stand. scripts/departures.py measures the rest of the natural pictures' gap on libaom: with all of drishti's
 # departures from its speed 6 at once, libaom codes this clip +12.22%, drishti now +0.77% from it (trellis and a local
-# warp's NEWMV searched again are worth 2.7% and 3.3% of it given back one at a time).
-ACC_CASES="rd420np_176x144:25:aomgood:-:2883583:3 rd420np_176x144:-15:aomrt:-:2883583:3 \
-rd420p_176x144:5:aomgood:-:2883583:3 rd420p_176x144:-55:aomrt:-:2883583:3"
+# warp's NEWMV searched again are worth 2.7% and 3.3% of it given back one at a time). The trellis (0.8.10 bite 10)
+# changes both again: deciding everything is 7077887 (everything, 8388607, less intra block copy); the bars stand.
+ACC_CASES="rd420np_176x144:25:aomgood:-:7077887:3 rd420np_176x144:-15:aomrt:-:7077887:3 \
+rd420p_176x144:5:aomgood:-:7077887:3 rd420p_176x144:-55:aomrt:-:7077887:3"
 # aomenc's RD point, for an rdcase whose first configuration is aomenc (DA aomgood: `aomenc --cpu-used=8`, its default
 # good-quality usage; aomrt: `aomenc --rt --cpu-used=8`): the clip's pictures at --end-usage=q --cq-level QINDEX / 4
 # (the same qindex: libaom's av1_quantizer_to_qindex), one thread. Printed as "bytes sse samples peak", scored as

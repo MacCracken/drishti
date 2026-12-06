@@ -4,6 +4,100 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 10: the trellis — each transform block's levels optimized by RD, libaom's av1_optimize_txb
+
+Bite 9 measured the trellis first on the list of what drishti's inter frames of natural pictures lack: given back to a
+libaom that departs as drishti does, −2.86% BD-rate on average over six natural clips, −2.70% on the acceptance clip.
+
+**The trellis** (`AV1ENC_DECIDE_TRELLIS`, 4194304; "everything" is now 8388607; new module
+`src/av1_enc_trellis.cyr`). The spec decides no level. With the bit, every transform block of every frame but a
+lossless one is quantized as libaom's good quality does it: to the nearest level (its FP quantizer, dead zone and
+rounding half a step; drishti's quantizer at factors 64 / 64), then each level optimized by `av1_optimize_txb`
+(`av1/encoder/txb_rdopt.c`). Backwards through the scan, each level is kept, lowered by one, or (while at most two
+nonzero levels follow) made the new last level; a block left with at most two may become all_zero. Each choice is
+libaom's RD at its trellis multiplier (good quality's `plane_rd_mult`, sharpness 0, no quantizer matrix). Every symbol
+is costed by drishti's estimator against the tile's CDFs as they stand, at the decoder's contexts.
+- **Where it runs**: in every RD trial and in the final coding, so the search weighs the levels the trellis leaves.
+  libaom's speed 6 runs it only on each block's winning mode and final coding (its mode evaluation skips it). Measured
+  in drishti, that arrangement is worse: −1.54% on the acceptance clip against −3.73%.
+- **The contexts**: the trellis weighs all_zero and dc_sign at the contexts the decoder will use, which depend on the
+  transform blocks coded before, in the same block too. A residual pass quantizes all of a block's transform blocks
+  before its symbol pass codes any, so the trellis reads the tile's context arrays through an overlay of what the pass
+  has quantized so far. The overlay never writes the tile's arrays, so a mistake in it can cost rate but cannot make
+  the stream misread. The symbol writer checks it: as it codes each block the trellis optimized, it computes the
+  contexts itself and counts any that differ (`enc-check`'s new `TRELLIS ... ctx_bad=`; 0 in every encode). The luma
+  type search now puts the contexts back before quantizing each candidate, not after (the same stream without the
+  trellis).
+
+**Held to libaom.** `scripts/refs/trellis_ref.py` transcribes `av1_optimize_txb` operation for operation, libaom's
+lowered-level difference tables included, over the spec's scans and context tables parsed from `build/spec-dl`.
+`--libaom` holds that transcription to libaom's own compiled function (`scripts/refs/trellis_libaom.c`, linked against
+`ref/aom-build/libaom.a`): on 3000 random blocks, levels, eob and rate are all equal. Those blocks cover every size,
+every type a size codes, both plane types, intra and inter, 8 / 10 / 12 bits, random CDFs, and decaying, flat and
+exactly-coded spectra. The rate also equals libaom's own `av1_cost_coeffs_txb` of the levels left, and every scan drawn
+equals `get_scan`'s. The check first caught a fault in the script: `Coeff_Base_Pos_Ctx_Offset` is written with
+`SIG_COEF_CONTEXTS_2D`, and a digits-only parse read it as 2, 2, 5, 2, 10. Every 2D block agreed with libaom and nearly
+every 1D one did not. A deliberate change to the multiplier, or to how many levels the eob may move past, turns the
+check red.
+
+**Measured** (deciding everything, 7077887 against 2883583, qindex 40 to 200):
+
+| clip | with the trellis | libaom's trellis on the clip |
+|---|---|---|
+| trees, 176x144, six pictures (the acceptance clip) | −3.73% | −3.16% (−2.45% in drishti's frame structure) |
+| bus, 352x288, four pictures | −3.25% | −3.05% (given back, bite 9) |
+| soccer, 352x288, two pictures | −4.11% | −3.33% (given back, bite 9) |
+| testsrc2 panned, 176x144, six pictures | **+1.31%** | −0.27% (−0.76% in drishti's frame structure) |
+
+Encode time is up 0% to 7%. On the acceptance clip, the parts measured apart: the trellis started from the dead-zone
+quantizer −2.79%, the nearest-level quantizer alone +7.28%.
+
+**The testsrc2 pan costs, and that is not explained.** On natural pictures drishti gains more than libaom does; on the
+synthetic pan libaom's trellis gains and drishti's loses. The function is libaom's, block for block, so the difference
+lies in how drishti's encoder meets that content. Most of the loss is chroma: at qindex 120 the stream is the same size
+and U and V each lose 0.45 dB, Y 0.14 dB. Neither libaom's speed-6 arrangement (+0.66%) nor the dead-zone start
+(+2.41%) recovers it, and libaom treats screen content no differently in its trellis. Against
+`aomenc --cpu-used=8`, testsrc2 stays far inside its bar (the acceptance cases' values come with the next full
+`make conformance`; see Gates).
+
+**Conformance.**
+- Eleven trellis cases: the trellis alone, with motion and references, in every format and depth, an odd size,
+  128-sample superblocks, lossless, qindex 160, the decisions that move the contexts within a block (the luma type
+  search, both partition searches), everything (8388607, on the icons pan), and VBR on natural pictures. A case with
+  the bit must have run the trellis and lowered levels, or it would prove nothing. A case without the bit, or a
+  lossless one, must not have run it. Every block it optimized must be coded at the contexts it assumed.
+- Two RD cases hold the trellis against everything without it. Natural pictures have a bar of −3% (measured −3.73%),
+  which refuses the dead-zone start and the final-pass-only arrangement. The testsrc2 pan has a cost bound of +2%
+  (measured +1.31%). The acceptance cases decide everything with the trellis (7077887).
+- Every case was run alone before the full run (bite 9's lesson). That also showed the scratch case runner needs the
+  script's `VBR_TOL_BP`.
+
+**Tests.** `tests/av1_enc_trellis.tcyr` (153 assertions):
+- 400 blocks drawn by the reference's generator, held to libaom's answers: the totals, and the first 24 one by one.
+- The exact rate on every block: the trellis's count equals the symbol writer's.
+- The overlay against the writer's own context functions over 2000 random blocks, many past the plane's edge.
+- The bit: on key and inter frames, never without it, never lossless; the inter frames' inter blocks at the inter
+  multiplier.
+- The contexts exact under every decision set, format, depth and superblock size.
+
+The six suites that pinned the decide bound now pin 8388608. 42 mutants: the first run killed 36. Two survivors showed
+gaps in the generator (a last level of 2 was never drawn, nor a coefficient coded exactly); two more showed gaps in the
+encoder checks (the all_zero context at the plane's edge; inter blocks at the intra multiplier). After the generator's
+flat and exact modes, a direct test of the overlay, and inter-call counts, 40 are killed. One is equivalent (the
+overlay's level sum capped at 15: the contexts only ask whether it is 0, at most 3, or more). One is held by
+`make conformance`: the dead-zone quantizer under the trellis, −2.79% against the natural bar of −3.
+
+**Gates:**
+- `make test`: 59 suites, 40,130 assertions (+153: the new `av1_enc_trellis`), in 707 s. Alone, `av1_enc_trellis`
+  runs in 45 s at a peak of 0.15 GB.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: **not run in full this bite** (stopped to hand off; about four hours). The eleven trellis cases
+  each ran alone and pass, every frame equal to aomdec's and dav1d's. The two trellis RD cases were measured outside
+  it with the same encoder and clips: −3.73% against the −3 bar, +1.31% against the +2 bound. The full run, with the
+  acceptance values, is the next session's first job.
+
 ### Added — 0.8.10 bite 9: the natural-motion gap measured on libaom, and eighth-sample motion vectors
 
 At 0.8.9's acceptance drishti's inter frames of natural pictures trailed `aomenc --cpu-used=8` by +5% to +18% BD-rate,

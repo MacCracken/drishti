@@ -7,9 +7,22 @@
 ## Version
 
 **0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14`, bite
-4 as `6adc98c`, bite 5 as `6eb8572`, bite 6 as `c3f7d57`, bite 7 as `ee1f2ff` and bite 8 as `21b2c14` (their gates
-filled in afterwards); bite 9 landed 2026-12-05, uncommitted until the user commits; no version bump; outcome: a
-target bitrate is HIT, roadmap table).
+4 as `6adc98c`, bite 5 as `6eb8572`, bite 6 as `c3f7d57`, bite 7 as `ee1f2ff`, bite 8 as `21b2c14` and bite 9 as
+`5a1dce2` (their gates filled in afterwards); bite 10 landed 2026-12-06, uncommitted until the user commits; no version
+bump; outcome: a target bitrate is HIT, roadmap table).
+- Bite 10, **the trellis** (`AV1ENC_DECIDE_TRELLIS`, 4194304; everything is 8388607; new module
+  `src/av1_enc_trellis.cyr`): libaom's FP quantizer (the nearest level) and `av1_optimize_txb` on every transform block
+  of every frame but a lossless one, in every RD trial, at libaom's good-quality settings, each symbol costed by the
+  estimator; all_zero and dc_sign at the decoder's contexts through an overlay of the pass's earlier transform blocks,
+  checked against the stream by the symbol writer (`enc-check` TRELLIS `ctx_bad`, 0 everywhere). `scripts/refs/
+  trellis_ref.py` transcribes it over the spec's scans and contexts and holds it to libaom's own compiled
+  `av1_optimize_txb` (`trellis_libaom.c`): 3000 random blocks equal. −3.73% on the acceptance clip, −3.25% bus, −4.11%
+  soccer (libaom's own −3.16% / −3.05% / −3.33%); +1.31% on the testsrc2 pan, where libaom's gains −0.27% — chroma,
+  cause open. libaom's speed-6 arrangement (final pass only) −1.54% / +0.66%. Suite `av1_enc_trellis` 153; 42 mutants,
+  40 killed, 1 equivalent, 1 held by conformance (the natural RD bar). Next: "WORK TO BE DONE" under In-flight / next.
+  Gates: make test 59 suites 40,130 (707 s; `av1_enc_trellis` alone 45 s, 0.15 GB); fuzz 7,429; bench / vet / lint /
+  fmt / version-check / distlib --check OK; dist regenerated; conformance NOT RUN in full (handed off: the eleven
+  trellis cases ran alone and pass; the RD cases measured outside it, −3.73 / +1.31 against −3 / +2).
 - Bite 9, **the natural-motion gap measured on libaom, and eighth-sample motion vectors** (`AV1ENC_DECIDE_HP`, 2097152;
   everything is 4194303). `scripts/departures.py` (+ `departures-libaom.patch`, switches on a copy of ref/aom) puts
   libaom's good-quality speed 6 through drishti's departures one at a time on six natural clips: with all of them libaom
@@ -1834,7 +1847,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (51 `[lib]` modules, dependency order)
+## Source (52 `[lib]` modules, dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -1879,6 +1892,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/av1_ftx.cyr` | `av1_` | forward transform (0.8.6) — the 7.13 inverses transposed at 12-bit, bit-exact with libaom's forward transform |
 | `src/av1_fquant.cyr` | `av1_` | quantizer (0.8.6) — libaom's dead-zone rules in exact arithmetic, at the decoder's own steps and matrix weights |
 | `src/av1_rd.cyr` | `av1_` | rate and distortion (0.8.7) — libaom's key / inter frame RD multipliers, RDCOST, the SSE in libaom's distortion units |
+| `src/av1_enc_trellis.cyr` | `av1_` (`av1_etr_*`) | the trellis (0.8.10 bite 10) — libaom's `av1_optimize_txb` at good quality over one transform block's levels, each symbol costed by the estimator against the tile's CDFs; held to libaom's compiled function by `scripts/refs/trellis_ref.py` |
 | `src/av1_rc.cyr` | `av1_` (`av1_rc_*`) | rate control (0.8.10) — the qindex each frame is coded at: libaom's one-pass AOM_Q ladder in exact integers (`av1_rc_qindex_scaled`, `av1_rc_ladder_qindex`); the VBR controller (bite 3, ADR 0004): Q16 `av1_rc_log2` / `av1_rc_exp2`, the fitted rate model, the reservoir plan `av1_rc_pick`, `av1_rc_calibrate` (the trial), `av1_rc_update` with rav1e's Bessel follower |
 | `src/av1_enc.cyr` | `av1_` (`av1_enc_*` / `av1_encoder_*`) | the encoder (0.8.6 on) — key and inter frames, every `decide` bit's search (modes, transforms, partition, motion, references, intra / compound blocks, filters, deblocking levels, CDEF) by RD, the reconstruction the decoder's own code; the symbol-log replay of the filters' tile syntax (`av1_enc_log_replay`) |
 | `src/av1_enc_lr.cyr` | `av1_` (`av1_enc_lr_*`) | the loop restoration search (0.8.9) — libaom's `av1_pick_filter_restoration`, self-guided path, through the decoder's own box filter and projection |
@@ -2149,8 +2163,45 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > frame structure ruled out, so rate control alone will not close it): ~~measured first, one departure from libaom at a
 > time~~ (done, bite 9: `scripts/departures.py`; given back one at a time to libaom with all of drishti's departures,
 > trellis −2.86% mean over six natural clips, eighth-sample vectors −2.28%, a local warp's NEWMV searched again −1.41%,
-> global motion −1.16%), then closed where the measurement points: ~~eighth-sample vectors~~ (done, bite 9). Next:
-> trellis, then the warp's NEWMV and global motion, then the acceptance bar re-set.
+> global motion −1.16%), then closed where the measurement points: ~~eighth-sample vectors~~ (done, bite 9),
+> ~~the trellis~~ (done, bite 10: −3.25% to −4.11% on natural clips; +1.31% on the testsrc2 pan, where libaom's own
+> trellis gains — chroma loses 0.45 dB at equal bytes, cause open).
+>
+> **WORK TO BE DONE — the handoff after 0.8.10 bite 10 (2026-12-06).** Bite 10's code is committed (`9166962`); its RD
+> and acceptance cases, docs and `dist` were left uncommitted in the working tree for the user to commit. In order:
+>
+> 1. **Make `scripts/conformance.sh` filterable and parallel** (the user asked for this: a bite's gate takes 3-4 h).
+>    It runs one case at a time on one core, and cases cannot run side by side because every one writes the same
+>    fixed paths (`build/enc-input.yuv`, `build/enc-input.cfg`, `build/enc-out.ivf`, `build/conformance-out-*.yuv`,
+>    the harness programs' I/O contract). (a) A case / section filter, e.g. `CONFORMANCE_ONLY=<regex>`, plus a mode
+>    listing every case name, with `finish` and the matched / regressed summary still correct for a filtered run.
+>    (b) Each case in a work directory of its own (the programs read and write relative `build/` paths, so a cwd per
+>    case with its own `build/` and the binaries), cases through a bounded job pool (`CONFORMANCE_JOBS`, default the
+>    core count, 16 here), each case's output and counts merged back in the original order. `rdcase`'s curve memo
+>    (`RD_MEMO`) must stay correct: a case reusing another's curve waits for it, or the memo moves to files. Done = an
+>    unfiltered parallel run gives exactly a serial run's matched / known-gap / regressed / skipped counts and the same
+>    per-case lines (the two runs one after the other, never beside `make test`), the wall time measured, Gates below
+>    and the CHANGELOG updated, `make lint` / `fmt-check` green. Until then the memory "run single conformance cases"
+>    describes a scratch runner for chosen cases.
+> 2. **Bite 10's full `make conformance`** (not yet run: stopped to hand off). Launch it as a tracked background task,
+>    stdin closed and an outer `timeout`, never beside `make test`. Expect 0 regressed. New since bite 9's 8639 matched:
+>    the eleven `ENCTR_CASES`; two RD cases, `rd420np_176x144:-3:2883583:3:7077887:3` and
+>    `rd420p_176x144:2:2883583:3:7077887:3` (measured outside it: −3.73% and +1.31%); and the acceptance cases moved to
+>    7077887 (they reuse those curves). Then replace bite 10's "make conformance: not run in full" gate lines here and
+>    in the CHANGELOG with the matched count (explain the change from 8639 as bite 9's entry does), the time, and the
+>    acceptance values (natural pictures and testsrc2 against `aomenc --cpu-used=8` and `--rt --cpu-used=8`).
+> 3. **A local warp's NEWMV searched again** (libaom `av1_refine_warped_mv`; bite 9's `scripts/departures.py`
+>    measured −1.41% mean, −3.32% on the acceptance clip), as bites 9 and 10 were done (`docs/guides/verification.md`):
+>    derived from the spec and libaom, known answers from a `scripts/refs` reference held to libaom's compiled code
+>    where possible, mutation-verified with a canary, each new conformance case run alone before any full run, BD
+>    measured deciding everything on the acceptance clip, bus, soccer and the testsrc2 pan.
+> 4. **Global motion** (−1.16% mean on libaom, −3.66% on a bus pan).
+> 5. **The acceptance section's natural-picture bar re-set** to what drishti then measures against `aomenc
+>    --cpu-used=8` (the roadmap's last 0.8.10 item; AV1 closes by 0.8.11).
+> 6. **Open question, measure before fixing:** why the trellis costs +1.31% on the testsrc2 pan where libaom's own
+>    trellis gains −0.27% (−0.76% in drishti's frame structure). The function is libaom's, block for block; chroma
+>    takes most of the loss (U and V −0.45 dB at equal bytes, q120). Not the cause: libaom's speed-6 arrangement
+>    (final pass only, +0.66%), the dead-zone start (+2.41%), libaom treating screen content differently (it does not).
 > 0.8.9's encoder is the base: every decision is a `decide` bit, the inter block's RD trials (`av1_enc_inter_decide`,
 > one trial per candidate through the decoder's own prediction and residual), and the frame-level searches
 > (`av1_enc_lf_pick`, `av1_enc_cdef_pick`, `av1_enc_lr_pick`) run on the decoder's own filters. Also open: drishti's
