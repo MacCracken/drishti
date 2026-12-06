@@ -73,6 +73,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_MOTION_MODE = 131072; # with 32, 64 or 128: the motion modes, OBMC and local warp (0.8.9)
     AV1ENC_DECIDE_KEYFRAME = 262144; # with 128: a scene cut coded as a key frame, by RD (0.8.10 bite 6; KEY FRAMES)
     AV1ENC_DECIDE_PALETTE = 524288; # with 1, 2 or 128: screen content tools, each block's palette by RD (bite 7)
+    AV1ENC_DECIDE_INTRABC = 1048576; # intra block copy: a key frame coded with it too, kept by RD (bite 8)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_RC_FIXED      = 0;    # av1_encoder_set_rc: every picture at the encoder's qindex (the default)
     AV1ENC_RC_Q          = 1;    # ...each at libaom's AOM_Q ladder around it (av1_rc_ladder_qindex; 0.8.10)
@@ -152,7 +153,8 @@ enum Av1EncCtx {
     AV1EC_FMV     = 304;  # an Av1Mv (16 bytes): the motion search's whole-sample best
     AV1EC_SMV     = 312;  # 13 i64: how many references were searched, then each one's frame and searched vector
     AV1EC_PAL     = 320;  # the palette search's scratch (Av1EncPal; 0.8.10 bite 7), 0 when the encoder decides none
-    AV1EC_SIZE    = 328;
+    AV1EC_IBC     = 328;  # intra block copy's (Av1EncIbc; 0.8.10 bite 8), 0 unless the frame allows it
+    AV1EC_SIZE    = 336;
 }
 # A node of a superblock's partition plan: one square region the search decided (av1_enc_search), the plan the final
 # pass codes (av1_enc_partition).
@@ -277,6 +279,12 @@ fn av1_enc_new(src, s, fh, decide, barena, carena): i64 {
         var pal = av1_enc_pal_new();
         if (pal == 0) { return 0; }
         store64(ec + AV1EC_PAL, pal);
+    }
+    store64(ec + AV1EC_IBC, 0);
+    if (((decide & AV1ENC_DECIDE_INTRABC) != 0) && (av1_fh_allow_intrabc(fh) != 0)) {
+        var ibc = av1_enc_ibc_new(src);
+        if (ibc == 0) { return 0; }
+        store64(ec + AV1EC_IBC, ibc);
     }
     if (decide & (AV1ENC_DECIDE_PARTITION | AV1ENC_DECIDE_INTER_PARTITION)) {
         var nodes = dr_alloc(AV1ENC_NODE_CAP * AV1EN_SIZE);
@@ -575,10 +583,11 @@ fn av1_enc_tx_levels(tile, ec, plane, tx_sz, start_x, start_y, x4, y4, max_x4, m
 # The decisions, as a test sees them (0.8.7): while Av1_Enc_Log is set (av1_enc_set_log), each block appends its mode
 # info as decided — AV1ENC_LOG_W i64: MiRow, MiCol, YMode, AngleDeltaY, use_filter_intra, filter_intra_mode, UVMode,
 # AngleDeltaUV, CflAlphaU, CflAlphaV, the luma TxSize, the luma transform blocks not DCT_DCT (counted by the hook over
-# the final residual pass), then PaletteSizeY, PaletteSizeUV and 1 when its V colours are delta-coded (0.8.10 bite 7)
-# — until cap entries are held. What the stream codes is the decoder's to say (decode == reconstruction, and aomdec);
-# this says what the search chose, for tests that know the answer by construction.
-enum Av1EncLogConst { AV1ENC_LOG_W = 15; }
+# the final residual pass), then PaletteSizeY, PaletteSizeUV and 1 when its V colours are delta-coded (0.8.10 bite 7),
+# then use_intrabc and its displacement vector's row and column (0.8.10 bite 8) — until cap entries are held. What
+# the stream codes is the decoder's to say (decode == reconstruction, and aomdec); this says what the search chose,
+# for tests that know the answer by construction.
+enum Av1EncLogConst { AV1ENC_LOG_W = 18; }
 var Av1_Enc_Log = 0;
 var Av1_Enc_Log_Cap = 0;
 var Av1_Enc_Log_N = 0;
@@ -609,7 +618,22 @@ fn av1_enc_log_block(r, c, mi, tx_size): i64 {
     store64(e + 96, load64(mi + AV1MI_PAL_NY));
     store64(e + 104, load64(mi + AV1MI_PAL_NUV));
     store64(e + 112, load64(mi + AV1MI_PAL_VDELTA));
+    store64(e + 120, 0);
+    store64(e + 128, 0);
+    store64(e + 136, 0);
     Av1_Enc_Log_N = Av1_Enc_Log_N + 1;
+    return 0;
+}
+# an intra block copy (0.8.10 bite 8): a block logged as av1_enc_log_block logs it — DC_PRED, no palette, its
+# transform size — then use_intrabc 1 and its displacement vector
+fn av1_enc_log_ibc(r, c, mi, tx_size, dvr, dvc): i64 {
+    if ((Av1_Enc_Log == 0) || (Av1_Enc_Log_N >= Av1_Enc_Log_Cap) || (Av1_Enc_Log_Off != 0)) { return 0; }
+    Av1_Enc_Log_Types = 0;
+    av1_enc_log_block(r, c, mi, tx_size);
+    var e = Av1_Enc_Log + ((Av1_Enc_Log_N - 1) * AV1ENC_LOG_W * 8);
+    store64(e + 120, 1);
+    store64(e + 128, dvr);
+    store64(e + 136, dvc);
     return 0;
 }
 
@@ -699,10 +723,18 @@ fn av1_enc_ctx_copy_buf(tile, buf, r, c, bw4, bh4, num_planes, save): i64 {
     return 0;
 }
 
+# 1 when the tile is an inter frame's (av1_tile_set_inter_ctx gave it AV1TILE_FH, and its frame is not intra). A key
+# frame with intra block copy runs on the inter lane too, as the decoder runs it (0.8.10 bite 8), but its intra blocks
+# are a key frame's.
+fn av1_enc_tile_inter(tile): i64 {
+    var fh = load64(tile + AV1TILE_FH);
+    if (fh == 0) { return 0; }
+    return av1_fh_frame_is_intra(fh) == 0;
+}
 # The block's mode info (5.11.7 intra_frame_mode_info) against enc — the coder in the symbol pass, the estimator in a
 # trial — from the block record and its neighbours; palette_tokens( ) follows it (av1_enc_write_pal_tokens).
 fn av1_enc_write_mode_info(tile, enc, blk, nb): i64 {
-    if (load64(tile + AV1TILE_FH) != 0) { return av1_enc_write_intra_in_inter_mi(tile, enc, blk); }
+    if (av1_enc_tile_inter(tile)) { return av1_enc_write_intra_in_inter_mi(tile, enc, blk); }
     return av1_intra_frame_mode_info_encode(enc, load64(tile + AV1TILE_NCC), load64(blk + AV1BLK_MI),
       load64(blk + AV1BLK_MI_SIZE), load64(blk + AV1BLK_HAS_CHROMA),
       load64(blk + AV1BLK_AVAIL_U), load64(nb + 0), load64(blk + AV1BLK_AVAIL_L), load64(nb + 8),
@@ -1658,6 +1690,9 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
     var blk = load64(ec + AV1EC_BLK);
     av1_enc_mi_reset(mi);                         # DC_PRED / DC_PRED, segment 0, no palette, no filter intra
     av1_block_neighbours(tile, r, c, avail_u, avail_l, nb);
+    # a key frame with intra block copy runs on the inter lane (0.8.10 bite 8): the block's av1_inter_block_setup
+    # record, which its tx size context reads there (av1_enc_write_tx_size)
+    if (load64(tile + AV1TILE_FH) != 0) { av1_inter_block_setup(tile, r, c, bsize, load64(ec + AV1EC_ST)); }
     av1_tile_block_setup(tile, load64(tile + AV1TILE_SEG_FH), 0);
     var lossless = load64(tile + AV1TILE_CUR_LOSSLESS);
     var tx_size = 0;                              # TX_4X4 when lossless (read_block_tx_size codes nothing)
@@ -1697,6 +1732,9 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
     dr_arena_reset(arena);
     if (rerr != DR_OK) { return rerr; }
     if (out_leaf != 0) {
+        # an intra block: said so, where a partition search's slot may hold a block copy an earlier candidate coded
+        # there (0.8.10 bite 8: its AV1ENL_INTER 1 and vector would make the plan code it)
+        store64(out_leaf + AV1ENL_INTER, 0);
         store64(out_leaf + AV1ENL_YMODE, load64(mi + AV1MI_YMODE));
         store64(out_leaf + AV1ENL_ANGLE_Y, load64(mi + AV1MI_ANGLE_Y));
         store64(out_leaf + AV1ENL_USE_FI, load64(mi + AV1MI_USE_FI));
@@ -1735,8 +1773,15 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
         var ecf = av1_enc_write_coeffs(tile, ec, enc);
         if (ecf != DR_OK) { return ecf; }
     }
-    av1_block_write_grids(tile, r, c, bw4, bh4, bsize, load64(mi + AV1MI_YMODE), load64(mi + AV1MI_UVMODE), skip,
-      load64(blk + AV1BLK_TX_SIZE), has_chroma, 1);
+    if (load64(tile + AV1TILE_FH) != 0) {
+        # the inter lane's intra stores, as the decoder's intra fork makes them: the MV grid's is_inter 0 and
+        # RefFrame[ 0 ] INTRA_FRAME too, which a later block copy's MV stack and tx context read (0.8.10 bite 8)
+        av1_intra_store_mode(tile, r, c, bsize, mi);
+        av1_intra_store_block(tile, r, c, bsize, mi, load64(blk + AV1BLK_TX_SIZE), has_chroma, skip);
+    } else {
+        av1_block_write_grids(tile, r, c, bw4, bh4, bsize, load64(mi + AV1MI_YMODE), load64(mi + AV1MI_UVMODE),
+          skip, load64(blk + AV1BLK_TX_SIZE), has_chroma, 1);
+    }
     if (out_j != 0) {
         var src = load64(ec + AV1EC_SRC);
         var sse = 0;
@@ -3313,12 +3358,305 @@ fn av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
 }
 
 # One block of the frame at (r, c) of size bsize as its frame codes it: av1_enc_block on a key frame's tile,
-# av1_enc_block_inter on an inter frame's (av1_tile_set_inter_ctx gave it AV1TILE_FH). av1_enc_block's arguments.
+# av1_enc_block_inter on an inter frame's (av1_tile_set_inter_ctx gave it AV1TILE_FH), av1_enc_block_ibc on a key
+# frame's with intra block copy (on the inter lane too, its frame intra). av1_enc_block's arguments.
 fn av1_enc_block_any(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
-    if (load64(tile + AV1TILE_FH) != 0) {
-        return av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j);
-    }
+    if (av1_enc_tile_inter(tile)) { return av1_enc_block_inter(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j); }
+    if (load64(tile + AV1TILE_FH) != 0) { return av1_enc_block_ibc(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j); }
     return av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j);
+}
+
+# ================================================================
+# INTRA BLOCK COPY (0.8.10 bite 8, AV1ENC_DECIDE_INTRABC). A key frame that allows intra block copy (allow_intrabc,
+# THE FRAME below) is coded on the inter lane, as the decoder decodes it: a block copy is an INTER block whose reference
+# is the frame being coded (7.11.3.1, refIdx -1: read before any in-loop filter, which allow_intrabc turns off), and its
+# intra blocks are a key frame's — intra_frame_mode_info with use_intrabc 0, the inter-aware tx size context, the inter
+# lane's intra stores (av1_enc_block). Each block is decided as a key frame's block is (av1_enc_block's searches, its
+# exact cost against the estimator), then each displacement vector of the search (src/av1_enc_ibc.cyr: the reference
+# DV, the source's cheapest exact match, a pattern search in each of libaom's two regions) is a TRIAL: the decoder's
+# own prediction (av1_inter_predict, which copies from the frame at the DV) and residual( ) (av1_residual_inter), its
+# levels from the source quantized against that prediction; its symbols — intra_frame_mode_info's head with use_intrabc
+# 1 and the DV against the reference (av1_intra_frame_mode_info_ibc_write), the transform tree, coeffs( ) — costed
+# against the estimator; its reconstruction's SSE; libaom's RDCOST at the key frame multiplier. The cheapest is coded,
+# a block copy only where strictly cheaper than the intra block; an intra block is coded again from its decisions (a
+# plan leaf), since the trials since have overwritten its samples. libaom (rd_pick_intrabc_mode_sb) weighs each DV's
+# full transform search; a block copy here is coded without a transform split — TX_MODE_SELECT codes txfm_split 0 at
+# each largest transform (av1_enc_write_vartx_none) — and with DCT_DCT, as the encoder's inter blocks are.
+# ================================================================
+enum Av1EncIbc {
+    AV1EI_TAB   = 0;      # the source's 8x8 window table (av1_eibc_tab_new)
+    AV1EI_GEO   = 8;      # an Av1EibcGeo, the current block's
+    AV1EI_CANDS = 16;     # AV1EIBC_NCAND candidates (av1_eibc_search)
+    AV1EI_LEAF  = 24;     # an Av1EncLeaf: the block's intra decision, coded again from it when it wins
+    AV1EI_CTX   = 32;     # 384 i64: the block's coefficient contexts as it found them
+    AV1EI_SIZE  = 40;
+}
+# The block copy scratch of an encoder context coding src: 0 on OOM
+fn av1_enc_ibc_new(src): i64 {
+    var ibc = dr_alloc(AV1EI_SIZE);
+    if (ibc == 0) { return 0; }
+    var tab = av1_eibc_tab_new(src);
+    var geo = dr_alloc(AV1EIBCG_SIZE);
+    var cands = dr_alloc(AV1EIBC_NCAND * AV1EIBC_CAND_W);
+    var leaf = dr_alloc(AV1ENL_SIZE);
+    var ctx = dr_alloc(384 * 8);
+    if ((tab == 0) || (geo == 0) || (cands == 0) || (leaf == 0) || (ctx == 0)) { return 0; }
+    store64(ibc + AV1EI_TAB, tab);
+    store64(ibc + AV1EI_GEO, geo);
+    store64(ibc + AV1EI_CANDS, cands);
+    store64(ibc + AV1EI_LEAF, leaf);
+    store64(ibc + AV1EI_CTX, ctx);
+    return ibc;
+}
+# 1 when a block copy of size bsize on the tile codes a transform tree (read_block_tx_size's var-tx branch, 5.11.16)
+# where it is not skip: TX_MODE_SELECT, larger than 4x4, not lossless
+fn av1_enc_ibc_vartx(tile, bsize): i64 {
+    return (load64(tile + AV1TILE_TX_MODE) == AV1_TX_MODE_SELECT) && (bsize > AV1_BLOCK_4X4)
+    && (load64(tile + AV1TILE_CUR_LOSSLESS) == 0);
+}
+# InterTxSizes over the block's footprint inside the tile at its largest transform: what read_var_tx_size fills for a
+# tree without a split, and what residual( ) then reads
+fn av1_enc_ibc_intertx(tile, r, c, bsize): i64 {
+    var tx = av1_max_tx_size_rect(bsize);
+    var re = load64(tile + AV1TILE_ROW_END);
+    var ce = load64(tile + AV1TILE_COL_END);
+    var y = 0;
+    while ((y < av1_num_4x4_h(bsize)) && ((r + y) < re)) {
+        var x = 0;
+        while ((x < av1_num_4x4_w(bsize)) && ((c + x) < ce)) {
+            av1_grid_set(tile, AV1TILE_INTERTX, r + y, c + x, tx);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+# read_var_tx_size's mirror for a tree without a split, against enc: txfm_split 0 at each largest transform inside the
+# tile (none at TX_4X4), in the reader's order, with its context (av1_txfm_split_ctx), each filling its InterTxSizes
+# as the reader does. st is the block's av1_inter_block_setup record.
+fn av1_enc_write_vartx_none(tile, enc, r, c, bsize, st): i64 {
+    var mtx = av1_max_tx_size_rect(bsize);
+    var txw4 = av1_tx_width(mtx) >> 2;
+    var txh4 = av1_tx_height(mtx) >> 2;
+    var ncc = load64(tile + AV1TILE_NCC);
+    var re = load64(tile + AV1TILE_ROW_END);
+    var ce = load64(tile + AV1TILE_COL_END);
+    var vr = 0;
+    while (vr < av1_num_4x4_h(bsize)) {
+        var vc = 0;
+        while (vc < av1_num_4x4_w(bsize)) {
+            if (((r + vr) < re) && ((c + vc) < ce)) {
+                if (mtx != AV1_TX_4X4) {
+                    var ctx = av1_txfm_split_ctx(tile, r + vr, c + vc, mtx, bsize, r, c, load64(st + 0),
+                      load64(st + 8));
+                    av1_sym_encode_symbol(enc, av1_ncdf_txfm_partition(ncc, ctx), 2, 0);
+                }
+                var i = 0;
+                while ((i < txh4) && ((r + vr + i) < re)) {
+                    var j = 0;
+                    while ((j < txw4) && ((c + vc + j) < ce)) {
+                        av1_grid_set(tile, AV1TILE_INTERTX, r + vr + i, c + vc + j, mtx);
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+            }
+            vc = vc + txw4;
+        }
+        vr = vr + txh4;
+    }
+    return av1_sym_enc_err(enc);
+}
+# The residual pass of the block at (r, c) of size bsize as a block copy at the displacement vector (dvr, dvc): its
+# record in AV1EC_FB as the decoder's reader leaves it (mode info DC_PRED with use_intrabc 1, av1_fb_set_ibc_fields),
+# the InterTxSizes a tree without a split fills, then the decoder's prediction and residual( ), their scratch from the
+# block arena, recording each transform block; the record's skip set from the levels. DR_OK or the error.
+fn av1_enc_ibc_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, dvr, dvc): i64 {
+    var fb = load64(ec + AV1EC_FB);
+    dr_fill(fb, 0, AV1FB_SIZE);
+    var mi = fb + AV1FB_MI;
+    av1_enc_mi_reset(mi);
+    store64(mi + AV1MI_USE_IBC, 1);
+    var ib = fb + AV1FB_IB;
+    store64(ib + AV1IB_REF0, AV1_INTRA_FRAME);
+    store64(ib + AV1IB_REF1, AV1_REF_NONE);
+    av1_fb_set_ibc_fields(fb);
+    store64(ib + AV1IB_MV0 + AV1MV_ROW, dvr);
+    store64(ib + AV1IB_MV0 + AV1MV_COL, dvc);
+    var vt = av1_enc_ibc_vartx(tile, bsize);
+    if (vt) { av1_enc_ibc_intertx(tile, r, c, bsize); }
+    # DCT_DCT, as the inter blocks: the hook's type search, which the intra decision may have left on, searches the
+    # INTRA set (av1_enc_tx_levels)
+    store64(ec + AV1EC_TXSEARCH, 0);
+    store64(ec + AV1EC_N, 0);
+    store64(ec + AV1EC_LV_USED, 0);
+    var arena = load64(ec + AV1EC_ARENA);
+    var prev = dr_alloc_scope(arena);
+    var er = av1_inter_predict(tile, r, c, bsize, fb, st, has_chroma);
+    if (er == DR_OK) { er = av1_residual_inter(tile, r, c, bsize, has_chroma, tx_size, vt); }
+    dr_alloc_scope(prev);
+    dr_arena_reset(arena);
+    if (er != DR_OK) { return er; }
+    var n = load64(ec + AV1EC_N);
+    var recs = load64(ec + AV1EC_RECS);
+    var skip = 1;
+    var k = 0;
+    while (k < n) {
+        if (load64(recs + (k * AV1ER_SIZE) + AV1ER_EOB) != 0) { skip = 0; }
+        k = k + 1;
+    }
+    store64(fb + AV1FB_SKIP, skip);
+    store64(mi + AV1MI_SKIP, skip);
+    return DR_OK;
+}
+# The block copy's symbols against enc, after its pass: the mode info and DV, then — not skip — the transform tree and
+# each transform block's coeffs( )
+fn av1_enc_ibc_write(tile, ec, enc, r, c, bsize, st, has_chroma): i64 {
+    var fb = load64(ec + AV1EC_FB);
+    var e = av1_intra_frame_mode_info_ibc_write(tile, enc, fb, r, c, bsize, st, has_chroma);
+    if ((e == DR_OK) && (av1_fb_skip(fb) == 0)) {
+        if (av1_enc_ibc_vartx(tile, bsize)) { e = av1_enc_write_vartx_none(tile, enc, r, c, bsize, st); }
+        if (e == DR_OK) { e = av1_enc_write_coeffs(tile, ec, enc); }
+    }
+    return e;
+}
+# One TRIAL of the block copy at (dvr, dvc): its pass, the rate of its symbols against the estimator (the coefficient
+# contexts put back after, from AV1EC_CTX), the SSE of its reconstruction. The RD cost, or 0 - DR_ERR_*.
+fn av1_enc_ibc_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, dvr, dvc): i64 {
+    var e = av1_enc_ibc_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, dvr, dvc);
+    if (e != DR_OK) { return 0 - e; }
+    var est = load64(ec + AV1EC_EST);
+    av1_sym_enc_set_cost(est, 0);
+    e = av1_enc_ibc_write(tile, ec, est, r, c, bsize, st, has_chroma);
+    var num_planes = 1;
+    if (has_chroma) { num_planes = 3; }
+    av1_enc_ctx_copy(tile, ec, r, c, av1_num_4x4_w(bsize), av1_num_4x4_h(bsize), num_planes, 0);
+    if (e != DR_OK) { return 0 - e; }
+    return av1_rd_cost(load64(ec + AV1EC_RDMULT), av1_sym_enc_cost(est),
+      av1_rd_dist(av1_enc_block_sse(tile, ec, r, c, bsize, num_planes), load64(ec + AV1EC_BD)));
+}
+# The block copy at (dvr, dvc) coded against enc — the tile's coder, or the estimator in the partition search — as the
+# decoder decodes it: its pass, its symbols, the coefficient contexts reset when skip, the inter stores (storage loop 2,
+# the grids, InterTxSizes as the tree left them) and BlockDecoded. The decision to out_leaf, the RD cost to *out_j.
+fn av1_enc_ibc_final(tile, ec, r, c, bsize, st, has_chroma, enc, dvr, dvc, out_leaf, out_j): i64 {
+    var tx_size = av1_max_tx_size_rect(bsize);
+    if (load64(tile + AV1TILE_CUR_LOSSLESS) != 0) { tx_size = AV1_TX_4X4; }
+    var e = av1_enc_ibc_pass(tile, ec, r, c, bsize, st, has_chroma, tx_size, dvr, dvc);
+    if (e != DR_OK) { return e; }
+    if (out_j != 0) { av1_sym_enc_set_cost(enc, 0); }
+    e = av1_enc_ibc_write(tile, ec, enc, r, c, bsize, st, has_chroma);
+    if (e != DR_OK) { return e; }
+    var fb = load64(ec + AV1EC_FB);
+    var skip = av1_fb_skip(fb);
+    var bw4 = av1_num_4x4_w(bsize);
+    var bh4 = av1_num_4x4_h(bsize);
+    if (skip) { av1_reset_block_context(tile, c, r, bw4, bh4, has_chroma); }
+    var num_planes = 1;
+    if (has_chroma) { num_planes = 3; }
+    av1_inter_store_block(tile, r, c, bsize, fb, tx_size, has_chroma, (skip == 0) && av1_enc_ibc_vartx(tile, bsize));
+    av1_bd_mark_block(tile, r, c, bsize, num_planes);
+    av1_enc_log_ibc(r, c, fb + AV1FB_MI, tx_size, dvr, dvc);
+    if (out_leaf != 0) {
+        store64(out_leaf + AV1ENL_INTER, 1);
+        store64(out_leaf + AV1ENL_REF, AV1_INTRA_FRAME);
+        store64(out_leaf + AV1ENL_MVR, dvr);
+        store64(out_leaf + AV1ENL_MVC, dvc);
+        store64(out_leaf + AV1ENL_PAL_NY, 0);
+        store64(out_leaf + AV1ENL_PAL_NUV, 0);
+        store64(out_leaf + AV1ENL_SKIP, skip);
+    }
+    if (out_j != 0) {
+        store64(out_j, av1_rd_cost(load64(ec + AV1EC_RDMULT), av1_sym_enc_cost(enc),
+            av1_rd_dist(av1_enc_block_sse(tile, ec, r, c, bsize, num_planes), load64(ec + AV1EC_BD))));
+    }
+    return av1_sym_enc_err(enc);
+}
+var Av1_Enc_Ibc_N = 0;      # Av1_Enc_Verify: blocks whose decided cost was checked against the coded cost
+var Av1_Enc_Ibc_Bad = 0;    # ...and those where they differed
+var Av1_Enc_Ibc_Tried = 0;  # block copy trials (counted always: what tests read to see the search ran)
+# One block of a key frame with intra block copy: decided as THE INTRA BLOCK COPY above says, or coded from plan (a leaf
+# with AV1ENL_INTER 1 a block copy at its vector, else an intra block's decisions). av1_enc_block's arguments.
+fn av1_enc_block_ibc(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
+    var frame = load64(tile + AV1TILE_FRAME);
+    var st = load64(ec + AV1EC_ST);
+    var bw4 = av1_num_4x4_w(bsize);
+    var bh4 = av1_num_4x4_h(bsize);
+    var has_chroma = av1_has_chroma(frame, r, c, bw4, bh4, load64(tile + AV1TILE_SUBX), load64(tile + AV1TILE_SUBY));
+    var num_planes = 1;
+    if (has_chroma) { num_planes = 3; }
+    av1_inter_block_setup(tile, r, c, bsize, st);
+    av1_tile_block_setup(tile, load64(tile + AV1TILE_FH), 0);
+    if (plan != 0) {
+        if (load64(plan + AV1ENL_INTER) != 0) {
+            return av1_enc_ibc_final(tile, ec, r, c, bsize, st, has_chroma, enc, load64(plan + AV1ENL_MVR),
+              load64(plan + AV1ENL_MVC), out_leaf, out_j);
+        }
+        return av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j);
+    }
+    var ibc = load64(ec + AV1EC_IBC);
+    if ((ibc == 0) || ((load64(ec + AV1EC_DECIDE) & AV1ENC_DECIDE_INTRABC) == 0)) {
+        return av1_enc_block(tile, ec, r, c, bsize, enc, 0, out_leaf, out_j);
+    }
+    # the intra decision, coded against the estimator: its leaf and its exact cost; the contexts put back
+    var ictx = load64(ibc + AV1EI_CTX);
+    av1_enc_ctx_copy_buf(tile, ictx, r, c, bw4, bh4, num_planes, 1);
+    var leaf = load64(ibc + AV1EI_LEAF);
+    var est = load64(ec + AV1EC_EST);
+    var jintra = 0;
+    var off = Av1_Enc_Log_Off;
+    Av1_Enc_Log_Off = 1;
+    var e = av1_enc_block(tile, ec, r, c, bsize, est, 0, leaf, &jintra);
+    Av1_Enc_Log_Off = off;
+    if (e != DR_OK) { return e; }
+    av1_enc_ctx_copy_buf(tile, ictx, r, c, bw4, bh4, num_planes, 0);
+    av1_enc_ctx_copy(tile, ec, r, c, bw4, bh4, num_planes, 1);    # where each trial puts them back from
+    # the displacement vectors the search gives, each a trial
+    av1_inter_block_setup(tile, r, c, bsize, st);
+    var pdv = av1_intrabc_ref_dv(tile, r);
+    if (pdv == 0) { return DR_ERR_OOM; }
+    var geo = load64(ibc + AV1EI_GEO);
+    store64(geo + AV1EIBCG_RS, load64(tile + AV1TILE_ROW_START));
+    store64(geo + AV1EIBCG_RE, load64(tile + AV1TILE_ROW_END));
+    store64(geo + AV1EIBCG_CS, load64(tile + AV1TILE_COL_START));
+    store64(geo + AV1EIBCG_CE, load64(tile + AV1TILE_COL_END));
+    store64(geo + AV1EIBCG_SB128, load64(tile + AV1TILE_SB128));
+    store64(geo + AV1EIBCG_SUBX, load64(tile + AV1TILE_SUBX));
+    store64(geo + AV1EIBCG_SUBY, load64(tile + AV1TILE_SUBY));
+    store64(geo + AV1EIBCG_HC, has_chroma);
+    var cands = load64(ibc + AV1EI_CANDS);
+    var fh = load64(tile + AV1TILE_FH);
+    var n = av1_eibc_search(load64(ibc + AV1EI_TAB), frame, geo, r, c, bsize, av1_mv_row(pdv), av1_mv_col(pdv),
+      av1_enc_sad_per_bit(load64(ec + AV1EC_BD), av1_fh_base_q_idx(fh)), cands);
+    var tx_size = av1_max_tx_size_rect(bsize);
+    if (load64(tile + AV1TILE_CUR_LOSSLESS) != 0) { tx_size = AV1_TX_4X4; }
+    var best = 0 - 1;
+    var bj = jintra;
+    var k = 0;
+    while (k < n) {
+        var cd = cands + (k * AV1EIBC_CAND_W);
+        var j = av1_enc_ibc_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, load64(cd + 8) * 8,
+          load64(cd + 16) * 8);
+        if (j < 0) { return 0 - j; }
+        Av1_Enc_Ibc_Tried = Av1_Enc_Ibc_Tried + 1;
+        if (j < bj) {
+            best = k;
+            bj = j;
+        }
+        k = k + 1;
+    }
+    # the decision coded: the block copy, or the intra block again from its leaf
+    if (best >= 0) {
+        var cb = cands + (best * AV1EIBC_CAND_W);
+        e = av1_enc_ibc_final(tile, ec, r, c, bsize, st, has_chroma, enc, load64(cb + 8) * 8, load64(cb + 16) * 8,
+          out_leaf, out_j);
+    } else {
+        e = av1_enc_block(tile, ec, r, c, bsize, enc, leaf, out_leaf, out_j);
+    }
+    if ((e == DR_OK) && (out_j != 0) && (Av1_Enc_Verify != 0)) {
+        Av1_Enc_Ibc_N = Av1_Enc_Ibc_N + 1;
+        if (load64(out_j) != bj) { Av1_Enc_Ibc_Bad = Av1_Enc_Ibc_Bad + 1; }
+    }
+    return e;
 }
 
 # The MV grid's "decoded this frame" flags (AV1MIR_AVAIL) back to 0 over the region at (r, c) of bw4 x bh4 4x4 units
@@ -3685,6 +4023,8 @@ fn av1_enc_set_verify(on): i64 {
     Av1_Enc_Verify_Nodes = 0;
     Av1_Enc_Icost_N = 0;
     Av1_Enc_Icost_Bad = 0;
+    Av1_Enc_Ibc_N = 0;
+    Av1_Enc_Ibc_Bad = 0;
     return 0;
 }
 # A test's switch (0.8.9): while set, the partition search codes every candidate in full, the bound off, so a test can
@@ -3885,7 +4225,12 @@ enum Av1EncoderOff {
     AV1E_CUTV   = 352;    # ...4 i64: the inter attempt's bits and squared error, then the key attempt's
     AV1E_CUTQ   = 384;    # ...and the qindex both were coded at
     AV1E_SCT    = 392;    # the last key frame's allow_screen_content_tools: the inter frames' (0.8.10 bite 7)
-    AV1E_SIZE   = 400;
+    # intra block copy (bite 8) — see "INTRA BLOCK COPY, THE FRAME" below
+    AV1E_IBC    = 400;    # 1: the picture being coded is a key frame with allow_intrabc (its recodes keep it)
+    AV1E_IBCT   = 408;    # 1: the last picture was a key frame coded with intra block copy too, 0 not
+    AV1E_IBCV   = 416;    # ...4 i64: the attempt without its bits and squared error, then the attempt with
+    AV1E_IBCQ   = 448;    # ...and the qindex both were coded at
+    AV1E_SIZE   = 456;
 }
 
 # An encoder coding at qindex base_q_idx (0..255; 0 = lossless: every picture's base_q_idx, until
@@ -3902,7 +4247,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 1048576)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 2097152)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -4143,6 +4488,52 @@ fn av1_encoder_cut_trial(e, out_q, out_ib, out_is, out_kb, out_ks): i64 {
     store64(out_ks, load64(e + AV1E_CUTV + 24));
     return 1;
 }
+# INTRA BLOCK COPY, THE FRAME (AV1ENC_DECIDE_INTRABC; 0.8.10 bite 8). allow_intrabc turns the frame's deblocking,
+# CDEF and loop restoration off (5.9.11, 5.9.19, 5.9.20) and makes its vectors and use_intrabc symbols cost, so it is
+# a choice for the whole frame: a key frame on which libaom's estimate_screen_content allows it (av1_epal_screen_ibc:
+# screen content, and the blocks of two to four colours whose per-pixel variance is above 0 more than a twelfth of the
+# picture) is coded twice — as it would be, then with allow_intrabc, each block choosing a block copy where cheaper
+# (INTRA BLOCK COPY above) — each attempt's picture filtered as the frame end filters it, and the attempt with intra
+# block copy kept when its RD cost over the whole picture, at the key frame multiplier, is strictly lower. libaom sets
+# allow_intrabc by that rule and clears it after its search when no block chose a block copy
+# (av1/encoder/encodeframe.c), filters off either way; drishti weighs the filters' loss. libaom's good-quality encoder
+# searches no block copy from speed 3 on (speed_features.c: use_intrabc 0), its all-intra one at every speed.
+fn av1_enc_ibc_due(e, src): i64 {
+    if ((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_INTRABC) == 0) { return 0; }
+    return av1_epal_screen_ibc(src);
+}
+# a key frame's RD cost, coded in bits bits with squared error sse at qindex q, bit depth bd: libaom's RDCOST at its
+# key frame multiplier (the one each block decided under)
+fn av1_enc_key_cost(bd, q, bits, sse): i64 {
+    return av1_rd_cost(av1_rd_mult(bd, q), bits << AV1_COST_SHIFT, av1_rd_dist(sse, bd));
+}
+# 1 when the key frame with intra block copy (ib bits, squared error is) is kept over the one without (nb, ns), both
+# at qindex q: its RD cost strictly lower
+fn av1_enc_ibc_keep(bd, q, nb, ns, ib, is): i64 {
+    return av1_enc_key_cost(bd, q, ib, is) < av1_enc_key_cost(bd, q, nb, ns);
+}
+# The last picture's intra block copy trial: 1 when it was a key frame coded with it too, with the qindex both attempts
+# were coded at (*out_q), the attempt without's bits and squared error at *out_nb / *out_ns and the attempt with's at
+# *out_ib / *out_is; 0 (and zeros) when not, or for no encoder. Whether it was kept: the stream's allow_intrabc.
+fn av1_encoder_ibc_trial(e, out_q, out_nb, out_ns, out_ib, out_is): i64 {
+    store64(out_q, 0);
+    store64(out_nb, 0);
+    store64(out_ns, 0);
+    store64(out_ib, 0);
+    store64(out_is, 0);
+    if ((e == 0) || (load64(e + AV1E_IBCT) == 0)) { return 0; }
+    store64(out_q, load64(e + AV1E_IBCQ));
+    store64(out_nb, load64(e + AV1E_IBCV));
+    store64(out_ns, load64(e + AV1E_IBCV + 8));
+    store64(out_ib, load64(e + AV1E_IBCV + 16));
+    store64(out_is, load64(e + AV1E_IBCV + 24));
+    return 1;
+}
+# 1 when the last picture coded was a key frame with intra block copy (0 before any, or for no encoder)
+fn av1_encoder_last_ibc(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_IBC);
+}
 fn av1_encoder_intra_cells(e, out_cells): i64 {
     store64(out_cells, 0);
     if (e == 0) { return 0; }
@@ -4210,7 +4601,10 @@ fn av1_enc_seq_for(src, sb128, decide, out_err): i64 {
     if (av1_enc_mm_on(decide)) { store64(s + AV1_SEQ_ENABLE_WARPED, 1); }
     # palettes (0.8.10 bite 7): each frame chooses its screen content tools (seq_choose_screen_content_tools 1);
     # integer motion vectors stay each frame's choice (av1_seq_init's SELECT_INTEGER_MV), which drishti codes 0
-    if (decide & AV1ENC_DECIDE_PALETTE) { store64(s + AV1_SEQ_FORCE_SCT, AV1_SELECT_SCREEN_CONTENT_TOOLS); }
+    # intra block copy (bite 8) needs them too: allow_intrabc is coded only where allow_screen_content_tools is 1
+    if (decide & (AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_INTRABC)) {
+        store64(s + AV1_SEQ_FORCE_SCT, AV1_SELECT_SCREEN_CONTENT_TOOLS);
+    }
     return s;
 }
 # src's format is the sequence's: its size, depth, planes and subsampling
@@ -4247,10 +4641,14 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     var err = 0;
     # PALETTE (bite 7): a frame's screen content tools — an intra frame's by libaom's rule over its picture
     # (av1_epal_screen), an inter frame's the last key frame's, as libaom decides them on intra frames alone
-    if ((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_PALETTE) != 0) {
+    if ((load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_INTRABC)) != 0) {
         var sct = load64(e + AV1E_SCT);
         if (intra) { sct = av1_epal_screen(src); }
         store64(fh + AV1FH_ALLOW_SCT, sct);
+    }
+    # intra block copy (bite 8): the caller's choice (THE FRAME below), coded only on screen content, on an intra frame
+    if ((av1_fh_allow_intrabc(fh) != 0) && ((av1_fh_allow_screen_content_tools(fh) == 0) || (intra == 0))) {
+        av1_fh_set_allow_intrabc(fh, 0);
     }
     var fdc = av1_frame_dec_new(s, fh, &err);
     if (fdc == 0) { store64(out_err, err); return 0; }
@@ -4261,7 +4659,9 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     var decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA
       | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_COMPOUND_TYPE
       | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE | AV1ENC_DECIDE_PALETTE);
-    if (intra) { decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_PALETTE); }
+    if (intra) {
+        decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_INTRABC);
+    }
     var ec = av1_enc_new(src, s, fh, decide, load64(e + AV1E_BARENA), load64(e + AV1E_CARENA));
     var ncc = av1_ncdf_new();
     var cc = av1_ccdf_new(av1_coeff_cdf_qbucket(av1_fh_base_q_idx(fh)));
@@ -4312,6 +4712,21 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
         store64(tile + AV1TILE_CCMV, cmv);
         var inh = av1_tile_inherit_cdfs(tile);
         if (inh != DR_OK) { store64(out_err, inh); return 0; }
+    }
+    if (intra && (av1_fh_allow_intrabc(fh) != 0)) {
+        # a key frame with intra block copy runs on the inter lane, as av1_frame_dec_tile runs it, with the MV CDFs its
+        # vectors are coded with (MV_INTRABC_CONTEXT); a key frame inherits no CDFs
+        var bir = av1_tile_set_inter_ctx(tile, fh, refs, s, dpb);
+        if (bir != DR_OK) { store64(out_err, bir); return 0; }
+        var bcr = av1_refcdf_new();
+        var bim = av1_imcdf_new();
+        var bii = av1_iicdf_new();
+        var bmv = av1_mvcdf_new();
+        if ((bcr == 0) || (bim == 0) || (bii == 0) || (bmv == 0)) { store64(out_err, DR_ERR_OOM); return 0; }
+        store64(tile + AV1TILE_CCREF, bcr);
+        store64(tile + AV1TILE_CCIM, bim);
+        store64(tile + AV1TILE_CCII, bii);
+        store64(tile + AV1TILE_CCMV, bmv);
     }
     store64(tile + AV1TILE_EKEY, ec);
     av1_enc_tile(tile, ec, load64(e + AV1E_BSIZE));
@@ -4931,7 +5346,11 @@ fn av1_encoder_frame_start(e): i64 {
 # INTER_FRAME at order hint k with what decide asks of it (the reference structure, compound, the filters, the motion
 # modes). 0 with *out_err.
 fn av1_encoder_frame_header(e, s, k, q, out_err): i64 {
-    if (k == 0) { return av1_fh_init_key(s, q, out_err); }
+    if (k == 0) {
+        var fk = av1_fh_init_key(s, q, out_err);
+        if (fk != 0) { av1_fh_set_allow_intrabc(fk, load64(e + AV1E_IBC)); }
+        return fk;
+    }
     var oh = k & ((1 << av1_seq_order_hint_bits(s)) - 1);
     var fh = av1_fh_init_inter(s, load64(e + AV1E_REFS), q, oh, 0, 1, out_err);
     if (fh == 0) { return 0; }
@@ -4954,6 +5373,8 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     var s = load64(e + AV1E_SEQ);
     var err = 0;
     store64(e + AV1E_RECN, 0);
+    store64(e + AV1E_IBC, 0);
+    store64(e + AV1E_IBCT, 0);
     if (count == 0) {
         s = av1_enc_seq_for(src, load64(e + AV1E_SB128), load64(e + AV1E_DECIDE), out_err);
         if (s == 0) { return 0; }
@@ -5034,6 +5455,46 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
             } else {
                 dr_copy(e + AV1E_LF, &lfi, 32);   # the key attempt's search moved it
                 recon = ri;
+            }
+        }
+    }
+    # INTRA BLOCK COPY, THE FRAME (bite 8): a key frame libaom's rule allows it on is coded again with allow_intrabc,
+    # each attempt's picture filtered, and the attempt with it kept when its RD cost is strictly lower
+    if ((tu != 0) && (k == 0) && av1_enc_ibc_due(e, src)) {
+        var qb = av1_fh_base_q_idx(fh);
+        var rn = recon;
+        if (rn == 0) { rn = av1_frame_dec_filter(fdc, out_err); }
+        store64(e + AV1E_IBC, 1);
+        var fb = 0;
+        if (rn != 0) { fb = av1_encoder_frame_header(e, s, 0, qb, out_err); }
+        var lenb = 0;
+        var fdcb = 0;
+        var tub = 0;
+        if (fb != 0) { tub = av1_enc_frame_code(e, src, fb, &lenb, &fdcb, out_err); }
+        var rb = 0;
+        if (tub != 0) { rb = av1_frame_dec_filter(fdcb, out_err); }
+        if (rb == 0) {
+            tu = 0;
+        } else {
+            var bn = load64(out_len) * 8;
+            var sn = av1_enc_frame_sse(src, rn);
+            var bb = lenb * 8;
+            var sb = av1_enc_frame_sse(src, rb);
+            store64(e + AV1E_IBCT, 1);
+            store64(e + AV1E_IBCV, bn);
+            store64(e + AV1E_IBCV + 8, sn);
+            store64(e + AV1E_IBCV + 16, bb);
+            store64(e + AV1E_IBCV + 24, sb);
+            store64(e + AV1E_IBCQ, qb);
+            if (av1_enc_ibc_keep(bd, qb, bn, sn, bb, sb)) {
+                fh = fb;
+                tu = tub;
+                fdc = fdcb;
+                recon = rb;
+                store64(out_len, lenb);
+            } else {
+                store64(e + AV1E_IBC, 0);
+                recon = rn;
             }
         }
     }

@@ -18,6 +18,9 @@ libaom's pixel units, a sum of squares scaled to 8 bits and times 16), libaom's 
       key frame only when strictly lower; and, for a picture not coded again, the kept attempt's bits are its temporal
       unit's and its squared error DEC's picture k against SRC's (raw clips: FMT 0 monochrome, 1 4:2:0, 2 4:2:2, 3
       4:4:4; one byte a sample at BD 8, two little-endian above). Prints 'trials ok N' or 'trials MISMATCH ...'.
+  --ibc-trials ...: --trials' arguments for INTRA BLOCK COPY's trials (0.8.10 bite 8), 'k:q:nb:ns:ib:is:kept' — the
+      key frame coded without, then with allow_intrabc — held the same way at libaom's KEY frame multiplier
+      (def_kf_rd_multiplier, 3.3 + 0.0015 q): the attempt with it kept only when its RD cost is strictly lower.
   --slice IVF K OUT: OUT, the IVF of IVF's temporal units from picture K on — what a decoder starting there reads.
 """
 import os
@@ -39,11 +42,12 @@ def load_dc(path):
     return {8: table('dc_qlookup_QTX'), 10: table('dc_qlookup_10_QTX'), 12: table('dc_qlookup_12_QTX')}
 
 
-def rd_mult_inter(dc, bd, qindex):
-    """libaom av1_compute_rd_mult_based_on_qindex for an inter frame (neither key, golden nor alt-ref), then
-    av1_compute_rd_mult's scaling to the bit depth; at least 1"""
+def rd_mult_inter(dc, bd, qindex, kf=False):
+    """libaom av1_compute_rd_mult_based_on_qindex for an inter frame (neither key, golden nor alt-ref) — or, with kf,
+    a key frame (def_kf_rd_multiplier, 3.3 for 3.2; 0.8.10 bite 8) — then av1_compute_rd_mult's scaling to the bit
+    depth; at least 1"""
     q = dc[bd][qindex]
-    rdmult = int(float(q * q) * (3.2 + (0.0015 * float(q))))
+    rdmult = int(float(q * q) * ((3.3 if kf else 3.2) + (0.0015 * float(q))))
     if bd == 10:
         rdmult = (rdmult + 8) >> 4
     elif bd == 12:
@@ -51,14 +55,14 @@ def rd_mult_inter(dc, bd, qindex):
     return max(rdmult, 1)
 
 
-def rd_cost(dc, bd, qindex, bits, sse):
+def rd_cost(dc, bd, qindex, bits, sse, kf=False):
     """RDCOST( rdmult, rate, dist ): rate in 1/512 bits (AV1_PROB_COST_SHIFT 9), dist the sum of squares rounded to
     8 bits and times 16 (libaom's pixel distortion), times 2^RDDIV_BITS (7)"""
     rate = bits << 9
     sh = 2 * (bd - 8)
     dist = sse if sh == 0 else ((sse + (1 << (sh - 1))) >> sh)
     dist <<= 4
-    return ((rate * rd_mult_inter(dc, bd, qindex) + 256) >> 9) + (dist << 7)
+    return ((rate * rd_mult_inter(dc, bd, qindex, kf) + 256) >> 9) + (dist << 7)
 
 
 def ivf_tus(path):
@@ -111,7 +115,7 @@ def keys(args):
     return 'keys ok %d' % len(ks)
 
 
-def trials(dc, args):
+def trials(dc, args, kf=False):
     w, h, bd, fmt = (int(v) for v in args[:4])
     src, dec, ivf, spec = args[4], args[5], args[6], args[7]
     recoded = set() if len(args) < 9 or args[8] == '-' else set(int(k) for k in args[8].split(','))
@@ -122,10 +126,11 @@ def trials(dc, args):
     n = 0
     for item in spec.split(','):
         k, q, ib, i_s, kb, ks, kept = (int(v) for v in item.split(':'))
-        want = 1 if rd_cost(dc, bd, q, kb, ks) < rd_cost(dc, bd, q, ib, i_s) else 0
+        want = 1 if rd_cost(dc, bd, q, kb, ks, kf) < rd_cost(dc, bd, q, ib, i_s, kf) else 0
         if kept != want:
-            return 'trials MISMATCH picture %d: kept %s, the lower RD cost is the %s attempt\'s' % (
-                k, 'the key frame' if kept else 'the inter frame', 'key' if want else 'inter')
+            a, b = ('with intra block copy', 'without') if kf else ('key frame', 'inter frame')
+            return 'trials MISMATCH picture %d: kept the attempt %s, the lower RD cost is the %s one\'s' % (
+                k, a if kept else b, a if want else b)
         if k not in recoded:
             bits = len(tus[k][1]) * 8
             if (kb if kept else ib) != bits:
@@ -161,6 +166,8 @@ def main():
         print(keys(sys.argv[2:]))
     elif op == '--trials':
         print(trials(load_dc(src), sys.argv[2:]))
+    elif op == '--ibc-trials':
+        print(trials(load_dc(src), sys.argv[2:], True))
     elif op == '--slice':
         print(slice_ivf(sys.argv[2:]))
     else:

@@ -385,9 +385,59 @@ fn av1_epal_map(data, cent, cols, rows, k, dim, map): i64 {
 # estimate_screen_content's allow_screen_content_tools for the luma plane of f: 1 when the 16x16 blocks wholly inside
 # it of two to four colours (8-bit bins above 8 bits), each 256 samples, are more than a tenth of its area.
 fn av1_epal_screen(f): i64 {
+    var c2 = 0;
+    var c1 = av1_epal_screen_counts(f, &c2);
+    return ((c1 * 256) * 10) > (dr_frame_plane_width(f, 0) * dr_frame_plane_height(f, 0));
+}
+# ...and its allow_intrabc (0.8.10 bite 8): screen content, and the blocks of two to four colours whose per-pixel
+# variance is above 0 (av1_epal_var16: the stricter rule, "IntraBC would force loop filters off") more than a twelfth.
+fn av1_epal_screen_ibc(f): i64 {
+    var c2 = 0;
+    var c1 = av1_epal_screen_counts(f, &c2);
+    var area = dr_frame_plane_width(f, 0) * dr_frame_plane_height(f, 0);
+    return (((c1 * 256) * 10) > area) && (((c2 * 256) * 12) > area);
+}
+# libaom's av1_get_perpixel_variance of the 16x16 luma block of f at (x0, y0): its variance (av1_epal_variance16) per
+# sample, Round2( var, 8 ). scripts/refs/intrabc_enc_ref.py holds both to libaom's compiled code.
+fn av1_epal_var16(f, x0, y0): i64 { return (av1_epal_variance16(f, x0, y0) + 128) >> 8; }
+# the 16x16 luma block of f at (x0, y0): its variance against the flat AV1_VAR_OFFS (128 at the frame's depth), as
+# aom_variance16x16 / aom_highbd_{8,10,12}_variance16x16 return it — above 8 bits the sum of squares and the sum
+# rounded first (by 4 and 2 bits at 10, 8 and 4 at 12), the variance floored at 0
+fn av1_epal_variance16(f, x0, y0): i64 {
+    var bd = dr_frame_bit_depth(f);
+    var off = 128 << (bd - 8);
+    var sse = 0;
+    var sum = 0;
+    var y = 0;
+    while (y < 16) {
+        var x = 0;
+        while (x < 16) {
+            var d = dr_frame_get(f, 0, x0 + x, y0 + y) - off;
+            sum = sum + d;
+            sse = sse + (d * d);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    if (bd == 10) {
+        sse = (sse + 8) >> 4;
+        sum = (sum + 2) >>> 2;
+    }
+    if (bd == 12) {
+        sse = (sse + 128) >> 8;
+        sum = (sum + 8) >>> 4;
+    }
+    var v = sse - ((sum * sum) / 256);
+    if (v < 0) { v = 0; }
+    return v;
+}
+# estimate_screen_content's counts over f's luma: the 16x16 blocks wholly inside it of two to four colours (the
+# return; counts_1), and those of them whose per-pixel variance is above 0 (*out_c2; counts_2, kVarThresh 0).
+fn av1_epal_screen_counts(f, out_c2): i64 {
     var w = dr_frame_plane_width(f, 0);
     var h = dr_frame_plane_height(f, 0);
     var sh = dr_frame_bit_depth(f) - 8;
+    var c2 = 0;
     var counts = 0;
     var seen0 = 0;
     var seen1 = 0;
@@ -419,10 +469,14 @@ fn av1_epal_screen(f): i64 {
                 }
                 y = y + 1;
             }
-            if ((n > 1) && (n <= 4)) { counts = counts + 1; }
+            if ((n > 1) && (n <= 4)) {
+                counts = counts + 1;
+                if (av1_epal_var16(f, c, r) > 0) { c2 = c2 + 1; }
+            }
             c = c + 16;
         }
         r = r + 16;
     }
-    return ((counts * 256) * 10) > (w * h);
+    store64(out_c2, c2);
+    return counts;
 }

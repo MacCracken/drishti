@@ -1,0 +1,464 @@
+# src/av1_enc_ibc.cyr — the encoder's INTRA BLOCK COPY search (0.8.10 bite 8): the displacement vectors (DVs) a block
+# of a key frame that allows intra block copy tries, each then a trial in src/av1_enc.cyr (INTRA BLOCK COPY there).
+#
+# The spec decides no DV. libaom's (av1/encoder/rdopt.c rd_pick_intrabc_mode_sb) searches two regions of the frame —
+# ABOVE the block's superblock row, and LEFT of its superblock down to the row's end — each by a hash search for an
+# exact match of the source, then a full-sample motion search from the reference DV, and keeps what av1_is_dv_valid
+# accepts. drishti searches the same two regions and keeps the same kinds of candidate, its own way (each departure
+# here is libaom's speed knob or a simplification, none a measured gain):
+#   REF    the reference DV itself (assign_mv( 0 )'s, av1_intrabc_ref_dv) — the cheapest to code;
+#   HASH   the cheapest exact match in the SOURCE: the block's anchor is its first 8x8 window (offsets multiples of 8
+#          inside its visible part, raster order) whose samples are not all one value — a flat block has no candidate,
+#          intra prediction codes it — and every 8x8 window of the source equal to it, in raster order, at most
+#          AV1EIBC_HASH_CAP of them, places the block, which must lie inside the visible plane and equal the block
+#          sample for sample over its visible part. libaom hashes every square size up to the superblock (one table
+#          a size, its candidates in a hierarchical order, 256 kept a hash) and costs a match by its variance; one table
+#          of 8x8 windows serves every size here, rectangles too, a match costed as below;
+#   ABOVE, LEFT   in each region, a pattern search from the reference DV clamped into it: at steps 8, 4, 2 and 1 the
+#          eight neighbours of the centre, the centre moving to the cheapest strictly cheaper one until none is; then
+#          every position within AV1EIBC_FINE of it — the motion search's shape (src/av1_enc.cyr
+#          av1_enc_motion_search), whole samples only, as a DV is. libaom runs av1_full_pixel_search from the reference.
+# A position is costed only where is_mv_valid (6.10.25, av1_intrabc_dv_valid_geo: whole samples, inside the tile, the
+# superblock delay and wavefront) accepts it and it lies in a region; its cost is the luma SAD of the source's block
+# (its samples inside the visible plane) against the reconstruction at the displacement, plus spb (libaom's SAD per
+# bit) times the estimated bits of the DV's difference from the reference DV (av1_enc_mv_bits). Ties keep the first.
+# A candidate equal to an earlier one is dropped. scripts/refs/intrabc_enc_ref.py transcribes this from the text above
+# and gives tests/av1_enc_ibc.tcyr its known answers.
+#
+# FLAT module — wiring in src/main.cyr after av1_enc_pal.cyr, before av1_enc.cyr (whose av1_enc_mv_bits it calls).
+
+enum Av1EibcConst {
+    AV1EIBC_HASH_CAP = 1024;   # exactly equal 8x8 windows the HASH search examines for one block, raster order
+    AV1EIBC_FINE     = 3;      # the pattern search's last window: every position within 3 whole samples
+    AV1EIBC_NCAND    = 4;      # candidates at most: REF, HASH, ABOVE, LEFT
+    AV1EIBC_REF      = 0;      # each candidate's kind
+    AV1EIBC_HASH     = 1;
+    AV1EIBC_ABOVE    = 2;
+    AV1EIBC_LEFT     = 3;
+    AV1EIBC_CAND_W   = 32;     # bytes a candidate takes: kind, dy, dx (whole samples), cost
+}
+# the table of a source's 8x8 luma windows (av1_eibc_tab_new)
+enum Av1EibcTab {
+    AV1EIBCT_SRC  = 0;    # the source DrFrame
+    AV1EIBCT_PW   = 8;    # window positions in a row: the luma width - 7 (0 when narrower than 8)
+    AV1EIBCT_PH   = 16;   # rows of positions: the luma height - 7 (0 when lower than 8)
+    AV1EIBCT_MASK = 24;   # buckets - 1 (buckets a power of two, at least the positions)
+    AV1EIBCT_HEAD = 32;   # buckets i64: each bucket's first position (py * PW + px), raster order; -1 for none
+    AV1EIBCT_NEXT = 40;   # PW * PH i64: the next position in the same bucket, raster order; -1 for none
+    AV1EIBCT_HV   = 48;   # PW * PH i64: each window's hash (av1_eibc_win_hash)
+    AV1EIBCT_SIZE = 56;
+}
+# the search's geometry: the tile window's MI bounds, the superblock size, the subsampling, the block's chroma
+enum Av1EibcGeo {
+    AV1EIBCG_RS    = 0;
+    AV1EIBCG_RE    = 8;
+    AV1EIBCG_CS    = 16;
+    AV1EIBCG_CE    = 24;
+    AV1EIBCG_SB128 = 32;
+    AV1EIBCG_SUBX  = 40;
+    AV1EIBCG_SUBY  = 48;
+    AV1EIBCG_HC    = 56;
+    AV1EIBCG_SIZE  = 64;
+}
+
+# one row's 8 luma samples of f from (x, y), folded into a 32-bit hash; and a window's 8 row hashes from (x, y) down
+fn av1_eibc_fold(h, v): i64 { return ((h * 16777619) ^ (v & 4294967295)) & 4294967295; }
+fn av1_eibc_row_hash(f, x, y): i64 {
+    var h = 2166136261;
+    var i = 0;
+    while (i < 8) {
+        h = av1_eibc_fold(h, dr_frame_get(f, 0, x + i, y));
+        i = i + 1;
+    }
+    return h;
+}
+fn av1_eibc_win_hash(f, x, y): i64 {
+    var h = 2166136261;
+    var j = 0;
+    while (j < 8) {
+        h = av1_eibc_fold(h, av1_eibc_row_hash(f, x, y + j));
+        j = j + 1;
+    }
+    return h;
+}
+fn av1_eibc_bucket(h, mask): i64 { return (h ^ (h >> 13)) & mask; }
+
+# The table of src's 8x8 luma windows: every window wholly inside the visible plane hashed and chained into its bucket
+# in raster order. Returns it (with no positions for a plane narrower or lower than 8), or 0 on OOM.
+fn av1_eibc_tab_new(src): i64 {
+    var t = dr_alloc(AV1EIBCT_SIZE);
+    if (t == 0) { return 0; }
+    var w = dr_frame_plane_width(src, 0);
+    var h = dr_frame_plane_height(src, 0);
+    var pw = w - 7;
+    var ph = h - 7;
+    if ((pw < 1) || (ph < 1)) {
+        pw = 0;
+        ph = 0;
+    }
+    var n = pw * ph;
+    var nb = 1;
+    while (nb < n) { nb = nb << 1; }
+    store64(t + AV1EIBCT_SRC, src);
+    store64(t + AV1EIBCT_PW, pw);
+    store64(t + AV1EIBCT_PH, ph);
+    store64(t + AV1EIBCT_MASK, nb - 1);
+    var head = dr_alloc(nb * 8);
+    var next = dr_alloc((n + 1) * 8);
+    var hv = dr_alloc((n + 1) * 8);
+    var rows = dr_alloc(((pw * h) + 1) * 8);   # each row's 8-sample hash at every position
+    if ((head == 0) || (next == 0) || (hv == 0) || (rows == 0)) { return 0; }
+    dr_fill(head, 0 - 1, nb * 8);
+    store64(t + AV1EIBCT_HEAD, head);
+    store64(t + AV1EIBCT_NEXT, next);
+    store64(t + AV1EIBCT_HV, hv);
+    var y = 0;
+    while ((y < h) && (pw > 0)) {
+        var x = 0;
+        while (x < pw) {
+            store64(rows + (((y * pw) + x) * 8), av1_eibc_row_hash(src, x, y));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    # last to first, each pushed on its bucket's front: every chain runs in raster order
+    var p = n - 1;
+    while (p >= 0) {
+        var px = p % pw;
+        var py = p / pw;
+        var wh = 2166136261;
+        var j = 0;
+        while (j < 8) {
+            wh = av1_eibc_fold(wh, load64(rows + ((((py + j) * pw) + px) * 8)));
+            j = j + 1;
+        }
+        store64(hv + (p * 8), wh);
+        var b = av1_eibc_bucket(wh, nb - 1);
+        store64(next + (p * 8), load64(head + (b * 8)));
+        store64(head + (b * 8), p);
+        p = p - 1;
+    }
+    return t;
+}
+
+# 1 when the 8x8 luma window of f at (x, y) is not all one value
+fn av1_eibc_not_flat(f, x, y): i64 {
+    var v0 = dr_frame_get(f, 0, x, y);
+    var j = 0;
+    while (j < 8) {
+        var i = 0;
+        while (i < 8) {
+            if (dr_frame_get(f, 0, x + i, y + j) != v0) { return 1; }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+# 1 when f's w x h luma samples at (ax, ay) equal those at (bx, by)
+fn av1_eibc_same(f, ax, ay, bx, by, w, h): i64 {
+    var j = 0;
+    while (j < h) {
+        var i = 0;
+        while (i < w) {
+            if (dr_frame_get(f, 0, ax + i, ay + j) != dr_frame_get(f, 0, bx + i, by + j)) { return 0; }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    return 1;
+}
+
+# libaom's two regions for the block at (mi_row, mi_col) of size bsize, as whole-sample displacement bounds into reg
+# (8 i64): ABOVE's dx min, dx max, dy min, dy max, then LEFT's (rd_pick_intrabc_mode_sb's mv_limits).
+fn av1_eibc_regions(geo, mi_row, mi_col, bsize, reg): i64 {
+    var sb = 64;
+    if (load64(geo + AV1EIBCG_SB128) != 0) { sb = 128; }
+    var mib = sb / 4;
+    var x = mi_col * 4;
+    var y = mi_row * 4;
+    var bw = av1_block_width(bsize);
+    var bh = av1_block_height(bsize);
+    var sb_row = mi_row / mib;
+    var sb_col = mi_col / mib;
+    var cs = load64(geo + AV1EIBCG_CS) * 4;
+    var rs = load64(geo + AV1EIBCG_RS) * 4;
+    store64(reg + 0, cs - x);
+    store64(reg + 8, ((load64(geo + AV1EIBCG_CE) * 4) - x) - bw);
+    store64(reg + 16, rs - y);
+    store64(reg + 24, ((sb_row * sb) - y) - bh);
+    store64(reg + 32, cs - x);
+    store64(reg + 40, ((sb_col * sb) - x) - bw);
+    store64(reg + 48, rs - y);
+    store64(reg + 56, (av1_min((sb_row + 1) * sb, load64(geo + AV1EIBCG_RE) * 4) - y) - bh);
+    return 0;
+}
+# the displacement (dy, dx) inside the region at reg (4 i64: dx min, dx max, dy min, dy max)
+fn av1_eibc_in(reg, dy, dx): i64 {
+    return (dx >= load64(reg + 0)) && (dx <= load64(reg + 8)) && (dy >= load64(reg + 16)) && (dy <= load64(reg + 24));
+}
+# is_mv_valid for the DV of the whole-sample displacement (dy, dx)
+fn av1_eibc_valid(geo, mi_row, mi_col, bsize, dy, dx): i64 {
+    return av1_intrabc_dv_valid_geo(load64(geo + AV1EIBCG_RS), load64(geo + AV1EIBCG_RE), load64(geo + AV1EIBCG_CS),
+      load64(geo + AV1EIBCG_CE), load64(geo + AV1EIBCG_SB128), load64(geo + AV1EIBCG_SUBX),
+      load64(geo + AV1EIBCG_SUBY), mi_row, mi_col, bsize, load64(geo + AV1EIBCG_HC), dy * 8, dx * 8);
+}
+
+# The search of one block — its source, reconstruction and geometry, and the reference DV it is costed against
+enum Av1EibcBlk {
+    AV1EIBCB_SRC  = 0;
+    AV1EIBCB_REC  = 8;
+    AV1EIBCB_GEO  = 16;
+    AV1EIBCB_ROW  = 24;   # MiRow, MiCol, MiSize
+    AV1EIBCB_COL  = 32;
+    AV1EIBCB_SIZE = 40;
+    AV1EIBCB_X    = 48;   # its luma position and visible extent
+    AV1EIBCB_Y    = 56;
+    AV1EIBCB_VW   = 64;
+    AV1EIBCB_VH   = 72;
+    AV1EIBCB_DVR  = 80;   # the reference DV (1/8 samples)
+    AV1EIBCB_DVC  = 88;
+    AV1EIBCB_SPB  = 96;   # SAD per estimated bit
+    AV1EIBCB_REG  = 104;  # 8 i64: av1_eibc_regions
+    AV1EIBCB_W    = 168;
+}
+# the cost of the displacement (dy, dx): the SAD of the block's visible samples against the reconstruction there, and
+# spb times the estimated bits of the DV's difference from the reference
+fn av1_eibc_cost(sb, dy, dx): i64 {
+    var src = load64(sb + AV1EIBCB_SRC);
+    var rec = load64(sb + AV1EIBCB_REC);
+    var x = load64(sb + AV1EIBCB_X);
+    var y = load64(sb + AV1EIBCB_Y);
+    var vw = load64(sb + AV1EIBCB_VW);
+    var vh = load64(sb + AV1EIBCB_VH);
+    var sad = 0;
+    var j = 0;
+    while (j < vh) {
+        var i = 0;
+        while (i < vw) {
+            var d = dr_frame_get(src, 0, x + i, y + j) - dr_frame_get(rec, 0, (x + dx) + i, (y + dy) + j);
+            if (d < 0) { d = 0 - d; }
+            sad = sad + d;
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    var bits = av1_enc_mv_bits((dy * 8) - load64(sb + AV1EIBCB_DVR))
+    + av1_enc_mv_bits((dx * 8) - load64(sb + AV1EIBCB_DVC));
+    return sad + (load64(sb + AV1EIBCB_SPB) * bits);
+}
+# 1 when (dy, dx) may be costed for region kind: in that region (AV1EIBC_ABOVE / _LEFT), or in either (any other), and
+# valid
+fn av1_eibc_ok(sb, kind, dy, dx): i64 {
+    var reg = sb + AV1EIBCB_REG;
+    var inr = 0;
+    if (kind == AV1EIBC_ABOVE) { inr = av1_eibc_in(reg, dy, dx); }
+    else {
+        if (kind == AV1EIBC_LEFT) { inr = av1_eibc_in(reg + 32, dy, dx); }
+        else { inr = av1_eibc_in(reg, dy, dx) || av1_eibc_in(reg + 32, dy, dx); }
+    }
+    if (inr == 0) { return 0; }
+    return av1_eibc_valid(load64(sb + AV1EIBCB_GEO), load64(sb + AV1EIBCB_ROW), load64(sb + AV1EIBCB_COL),
+      load64(sb + AV1EIBCB_SIZE), dy, dx);
+}
+# a candidate onto out (n so far), unless an earlier one is the same displacement; returns the new count
+fn av1_eibc_add(out, n, kind, dy, dx, cost): i64 {
+    var k = 0;
+    while (k < n) {
+        var e = out + (k * AV1EIBC_CAND_W);
+        if ((load64(e + 8) == dy) && (load64(e + 16) == dx)) { return n; }
+        k = k + 1;
+    }
+    var o = out + (n * AV1EIBC_CAND_W);
+    store64(o + 0, kind);
+    store64(o + 8, dy);
+    store64(o + 16, dx);
+    store64(o + 24, cost);
+    return n + 1;
+}
+
+# HASH: the cheapest exact match of the block in the source (see the head of the module) into best (dy, dx, cost);
+# 1 when there is one
+fn av1_eibc_hash_best(tab, sb, best): i64 {
+    var src = load64(tab + AV1EIBCT_SRC);
+    var pw = load64(tab + AV1EIBCT_PW);
+    if (pw == 0) { return 0; }
+    var x = load64(sb + AV1EIBCB_X);
+    var y = load64(sb + AV1EIBCB_Y);
+    var vw = load64(sb + AV1EIBCB_VW);
+    var vh = load64(sb + AV1EIBCB_VH);
+    var w = dr_frame_plane_width(src, 0);
+    var h = dr_frame_plane_height(src, 0);
+    var ox = 0 - 1;
+    var oy = 0;
+    while (((oy + 8) <= vh) && (ox < 0)) {
+        var tx = 0;
+        while (((tx + 8) <= vw) && (ox < 0)) {
+            if (av1_eibc_not_flat(src, x + tx, y + oy)) { ox = tx; }
+            tx = tx + 8;
+        }
+        if (ox < 0) { oy = oy + 8; }
+    }
+    if (ox < 0) { return 0; }
+    var ax = x + ox;
+    var ay = y + oy;
+    var wh = av1_eibc_win_hash(src, ax, ay);
+    var hv = load64(tab + AV1EIBCT_HV);
+    var next = load64(tab + AV1EIBCT_NEXT);
+    var p = load64(load64(tab + AV1EIBCT_HEAD) + (av1_eibc_bucket(wh, load64(tab + AV1EIBCT_MASK)) * 8));
+    var seen = 0;
+    var found = 0;
+    while ((p >= 0) && (seen < AV1EIBC_HASH_CAP)) {
+        if (load64(hv + (p * 8)) == wh) {
+            var px = p % pw;
+            var py = p / pw;
+            if (av1_eibc_same(src, px, py, ax, ay, 8, 8)) {
+                seen = seen + 1;
+                var qx = px - ox;
+                var qy = py - oy;
+                if ((qx >= 0) && (qy >= 0) && ((qx + vw) <= w) && ((qy + vh) <= h)) {
+                    var dy = qy - y;
+                    var dx = qx - x;
+                    if (av1_eibc_same(src, qx, qy, x, y, vw, vh) && av1_eibc_ok(sb, AV1EIBC_HASH, dy, dx)) {
+                        var c = av1_eibc_cost(sb, dy, dx);
+                        if ((found == 0) || (c < load64(best + 16))) {
+                            store64(best + 0, dy);
+                            store64(best + 8, dx);
+                            store64(best + 16, c);
+                            found = 1;
+                        }
+                    }
+                }
+            }
+        }
+        p = load64(next + (p * 8));
+    }
+    return found;
+}
+
+# the k-th of the eight pattern neighbours (-1,-1) (-1,0) (-1,1) (0,-1) (0,1) (1,-1) (1,0) (1,1): its row step, then
+# its column step
+fn av1_eibc_dir_y(k): i64 {
+    if (k < 3) { return 0 - 1; }
+    if (k < 5) { return 0; }
+    return 1;
+}
+fn av1_eibc_dir_x(k): i64 {
+    if ((k == 0) || (k == 3) || (k == 5)) { return 0 - 1; }
+    if ((k == 1) || (k == 6)) { return 0; }
+    return 1;
+}
+# ABOVE / LEFT (kind): the pattern search in that region (see the head of the module) into best (dy, dx, cost); 1
+# when it found a valid position
+fn av1_eibc_pattern(sb, kind, best): i64 {
+    var reg = sb + AV1EIBCB_REG;
+    if (kind == AV1EIBC_LEFT) { reg = reg + 32; }
+    if ((load64(reg + 8) < load64(reg + 0)) || (load64(reg + 24) < load64(reg + 16))) { return 0; }
+    var cy = av1_clip3(load64(reg + 16), load64(reg + 24), load64(sb + AV1EIBCB_DVR) >>> 3);
+    var cx = av1_clip3(load64(reg + 0), load64(reg + 8), load64(sb + AV1EIBCB_DVC) >>> 3);
+    var has = 0;
+    var bc = 0;
+    if (av1_eibc_ok(sb, kind, cy, cx)) {
+        has = 1;
+        bc = av1_eibc_cost(sb, cy, cx);
+    }
+    var s = 8;
+    while (s >= 1) {
+        var moved = 1;
+        while (moved) {
+            moved = 0;
+            var nh = 0;
+            var ny = 0;
+            var nx = 0;
+            var nc = 0;
+            var k = 0;
+            while (k < 8) {
+                var ty = cy + (av1_eibc_dir_y(k) * s);
+                var tx = cx + (av1_eibc_dir_x(k) * s);
+                if (av1_eibc_ok(sb, kind, ty, tx)) {
+                    var c = av1_eibc_cost(sb, ty, tx);
+                    if (((has == 0) || (c < bc)) && ((nh == 0) || (c < nc))) {
+                        nh = 1;
+                        ny = ty;
+                        nx = tx;
+                        nc = c;
+                    }
+                }
+                k = k + 1;
+            }
+            if (nh) {
+                cy = ny;
+                cx = nx;
+                bc = nc;
+                has = 1;
+                moved = 1;
+            }
+        }
+        s = s >> 1;
+    }
+    if (has == 0) { return 0; }
+    var fy = cy;
+    var fx = cx;
+    var fc = bc;
+    var dy = 0 - AV1EIBC_FINE;
+    while (dy <= AV1EIBC_FINE) {
+        var dx = 0 - AV1EIBC_FINE;
+        while (dx <= AV1EIBC_FINE) {
+            if (av1_eibc_ok(sb, kind, cy + dy, cx + dx)) {
+                var c2 = av1_eibc_cost(sb, cy + dy, cx + dx);
+                if (c2 < fc) {
+                    fy = cy + dy;
+                    fx = cx + dx;
+                    fc = c2;
+                }
+            }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    store64(best + 0, fy);
+    store64(best + 8, fx);
+    store64(best + 16, fc);
+    return 1;
+}
+
+# The candidates of the block at (mi_row, mi_col) of size bsize — tab the source's window table, rec the reconstruction
+# so far, geo its geometry, (dvr, dvc) the reference DV, spb the SAD per bit — into out (AV1EIBC_NCAND x
+# AV1EIBC_CAND_W bytes: kind, dy, dx, cost), REF, HASH, ABOVE, LEFT in that order where each has one. Returns how many.
+fn av1_eibc_search(tab, rec, geo, mi_row, mi_col, bsize, dvr, dvc, spb, out): i64 {
+    var sb[168];    # 168 bytes: an Av1EibcBlk
+    var best[24];   # 24 bytes: dy, dx, cost
+    var src = load64(tab + AV1EIBCT_SRC);
+    var x = mi_col * 4;
+    var y = mi_row * 4;
+    store64(&sb + AV1EIBCB_SRC, src);
+    store64(&sb + AV1EIBCB_REC, rec);
+    store64(&sb + AV1EIBCB_GEO, geo);
+    store64(&sb + AV1EIBCB_ROW, mi_row);
+    store64(&sb + AV1EIBCB_COL, mi_col);
+    store64(&sb + AV1EIBCB_SIZE, bsize);
+    store64(&sb + AV1EIBCB_X, x);
+    store64(&sb + AV1EIBCB_Y, y);
+    store64(&sb + AV1EIBCB_VW, av1_min(av1_block_width(bsize), dr_frame_plane_width(src, 0) - x));
+    store64(&sb + AV1EIBCB_VH, av1_min(av1_block_height(bsize), dr_frame_plane_height(src, 0) - y));
+    store64(&sb + AV1EIBCB_DVR, dvr);
+    store64(&sb + AV1EIBCB_DVC, dvc);
+    store64(&sb + AV1EIBCB_SPB, spb);
+    av1_eibc_regions(geo, mi_row, mi_col, bsize, &sb + AV1EIBCB_REG);
+    var n = 0;
+    var ry = dvr >>> 3;
+    var rx = dvc >>> 3;
+    if (av1_eibc_ok(&sb, AV1EIBC_REF, ry, rx)) {
+        n = av1_eibc_add(out, n, AV1EIBC_REF, ry, rx, av1_eibc_cost(&sb, ry, rx));
+    }
+    if (av1_eibc_hash_best(tab, &sb, &best)) {
+        n = av1_eibc_add(out, n, AV1EIBC_HASH, load64(&best + 0), load64(&best + 8), load64(&best + 16));
+    }
+    if (av1_eibc_pattern(&sb, AV1EIBC_ABOVE, &best)) {
+        n = av1_eibc_add(out, n, AV1EIBC_ABOVE, load64(&best + 0), load64(&best + 8), load64(&best + 16));
+    }
+    if (av1_eibc_pattern(&sb, AV1EIBC_LEFT, &best)) {
+        n = av1_eibc_add(out, n, AV1EIBC_LEFT, load64(&best + 0), load64(&best + 8), load64(&best + 16));
+    }
+    return n;
+}

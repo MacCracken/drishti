@@ -7,8 +7,27 @@
 ## Version
 
 **0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14`, bite
-4 as `6adc98c`, bite 5 as `6eb8572` and bite 6 as `c3f7d57` (their gates filled in afterwards); bite 7 landed
-2026-12-05, uncommitted until the user commits; no version bump; outcome: a target bitrate is HIT, roadmap table).
+4 as `6adc98c`, bite 5 as `6eb8572`, bite 6 as `c3f7d57` and bite 7 as `ee1f2ff` (their gates filled in
+afterwards); bite 8 landed 2026-12-05, uncommitted until the user commits; no version bump; outcome: a target bitrate is
+HIT, roadmap table).
+- Bite 8, **intra block copy: a key frame coded with it too and kept by RD, each block's vector by RD**
+  (`AV1ENC_DECIDE_INTRABC`, 1048576; everything is 2097151). A key frame libaom's `estimate_screen_content` allows it
+  on is coded again with `allow_intrabc` (filters off) and kept when its whole-picture RD cost at the key frame
+  multiplier is strictly lower (`av1_encoder_ibc_trial`). Such a frame runs on the inter lane; each block is decided as
+  a key frame's, then tries the vectors of `src/av1_enc_ibc.cyr` (the reference, the source's cheapest exact match
+  from one 8x8 window table, a pattern search in each of libaom's two regions, every one `is_mv_valid`), each an exact
+  trial: no transform split, DCT_DCT. `scripts/refs/intrabc_enc_ref.py` (the gate held to libaom's compiled variance;
+  the search's known answers); `cut_ref.py --ibc-trials` holds each trial in conformance; `enc-check` reports `ibc` /
+  `ibcells` and an IBC trial line. Found before landing: the type search flag left on for a block copy, and a key
+  frame leaf that never said intra (a stale block copy coded from a reused partition slot; the self-check found it on
+  real clips). A correction: `aomenc --cpu-used=8` searches no intra block copy (libaom's speed 3 and up), so 0.8.9's
+  synthetic gap was palettes alone. Key frames: icons over testsrc2 −30.30%, testsrc2 352x288 −3.19%, 176x144
+  −0.36%; the panned 176x144 testsrc2 clip deciding everything 0.00% (the trial keeps the frame without: the same
+  stream), so the acceptance is unchanged (good −7.93%, rt −71.40%). Suite
+  `av1_enc_ibc` 119; 55 mutants, 43 killed, 9 equivalent, 3 ties.
+  Gates: make test 57 suites 39,916 (683 s; `av1_enc_ibc` alone 58 s, 0.14 GB); fuzz 7,429; bench / vet / lint /
+  fmt / version-check / distlib --check OK; dist regenerated; conformance 9066/0/0/0 in 155 min (+60: the nine intra
+  block copy cases and the two intra block copy RD cases).
 - Bite 7, **palettes: screen content tools, and each block's palette decided by RD** (`AV1ENC_DECIDE_PALETTE`,
   524288; everything is 1048575). The sequence lets each frame choose (`seq_choose_screen_content_tools`); a key frame
   by libaom's `estimate_screen_content` over its picture, its inter frames inherit. libaom's speed-6 palette search
@@ -112,8 +131,9 @@ CDEF-filtered and restored at searched strengths, each restoration unit with the
   good-quality usage, where speeds 6 to 9 code identically, so speed 6 — −3.19% (mandelbrot) to +31.23% (scene cut);
   natural pictures +14.79% (176x144), +18.33% (CIF), +4.93% (thirty pictures). Against real-time speed 8
   (`--rt --cpu-used=8`) −24.20% to −60.45% on every clip. Key frames alone are at parity with aomenc's (within 2% on
-  natural and mandelbrot pictures); the gap on synthetic clips is mostly palette and intra block copy, which drishti
-  never codes (testsrc2 +27.17% → +6.32% without them); drishti's frame structure is not the gap (aomenc in it is
+  natural and mandelbrot pictures); the gap on synthetic clips is mostly palettes, which drishti did not code then
+  (testsrc2 +27.17% → +6.32% without aomenc's; aomenc at that speed searches no intra block copy, which turning it
+  off could not change — found 0.8.10 bite 8); drishti's frame structure is not the gap (aomenc in it is
   ahead by much the same). What remains is inter coding of natural motion, cause not yet measured. drishti takes
   hundreds to thousands of times aomenc's encode time. Gated: a `make conformance` section holds the natural pictures
   and testsrc2 against both (at most +25% / −15% and +40% / −40%).

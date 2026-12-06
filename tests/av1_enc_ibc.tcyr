@@ -1,0 +1,683 @@
+# tests/av1_enc_ibc.tcyr — INTRA BLOCK COPY in the encoder (src/av1_enc_ibc.cyr and src/av1_enc.cyr; 0.8.10 bite 8)
+#
+# THE GATE (av1_epal_screen_ibc, av1_epal_var16 in src/av1_enc_pal.cyr): libaom's per-pixel variance of a 16x16 block
+# at 8, 10 and 12 bits against scripts/refs/intrabc_enc_ref.py's known answers (libaom's arithmetic transcribed, held
+# there to libaom's own compiled code), and the rule at its edge by construction: allowed exactly when the blocks of
+# two to four colours whose per-pixel variance is above 0 are more than a twelfth of the picture, on screen content.
+include "src/main.cyr"
+
+# ---- inputs: the LCG intrabc_enc_ref.py's lcg_list runs ----
+fn eit_lcg(seed, count, m, out): i64 {
+    var s = seed & 4294967295;
+    var i = 0;
+    while (i < count) {
+        s = ((s * 1103515245) + 12345) & 4294967295;
+        store64(out + (i * 8), (s >> 16) % m);
+        i = i + 1;
+    }
+    return 0;
+}
+# a w x h luma-only picture (4:2:0 planes present, flat) at bit depth bd, luma a ramp that is no screen content
+fn eit_pic(w, h, bd): i64 {
+    var err = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, bd, 8, &err);
+    dr_frame_fill(f, 1, 1 << (bd - 1));
+    dr_frame_fill(f, 2, 1 << (bd - 1));
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            dr_frame_set(f, 0, x, y, ((x * 7) + (y * 13)) & ((1 << bd) - 1));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return f;
+}
+# the 16x16 block at (x0, y0): intrabc_enc_ref.py's answers' block — four values lcg_list( seed, 4, 1 << bd ), each
+# sample the one lcg_list( seed + 100, 256, m ) picks
+fn eit_lcg_block(f, x0, y0, bd, seed, m): i64 {
+    var vals = dr_alloc(4 * 8);
+    var pick = dr_alloc(256 * 8);
+    eit_lcg(seed, 4, 1 << bd, vals);
+    eit_lcg(seed + 100, 256, m, pick);
+    var i = 0;
+    while (i < 256) {
+        dr_frame_set(f, 0, x0 + (i % 16), y0 + (i / 16), load64(vals + (load64(pick + (i * 8)) * 8)));
+        i = i + 1;
+    }
+    return 0;
+}
+# the 16x16 block at (x0, y0): flat at v, its first sample v + d
+fn eit_flat_block(f, x0, y0, v, d): i64 {
+    var y = 0;
+    while (y < 16) {
+        var x = 0;
+        while (x < 16) {
+            dr_frame_set(f, 0, x0 + x, y0 + y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    dr_frame_set(f, 0, x0, y0, v + d);
+    return 0;
+}
+
+fn test_eibc_var16() {
+    # intrabc_enc_ref.py: "var16 bd8 seed3 m4: bins 4 var 429772 pp 1679" ... per-pixel variances
+    var f = eit_pic(16, 16, 8);
+    eit_lcg_block(f, 0, 0, 8, 3, 4);
+    assert_eq(av1_epal_var16(f, 0, 0), 1679, "8 bits, four colours: per-pixel variance 1679");
+    eit_lcg_block(f, 0, 0, 8, 5, 2);
+    assert_eq(av1_epal_var16(f, 0, 0), 11446, "8 bits, two colours: 11446");
+    var t = eit_pic(16, 16, 10);
+    eit_lcg_block(t, 0, 0, 10, 7, 3);
+    assert_eq(av1_epal_var16(t, 0, 0), 3322, "10 bits: the sums rounded first, 3322");
+    eit_lcg_block(t, 0, 0, 10, 11, 2);
+    assert_eq(av1_epal_var16(t, 0, 0), 7320, "10 bits, two colours: 7320");
+    var u = eit_pic(16, 16, 12);
+    eit_lcg_block(u, 0, 0, 12, 9, 4);
+    assert_eq(av1_epal_var16(u, 0, 0), 4182, "12 bits: 4182");
+    # the variance itself, as aom_*variance16x16 returns it
+    eit_lcg_block(f, 0, 0, 8, 3, 4);
+    assert_eq(av1_epal_variance16(f, 0, 0), 429772, "8 bits, four colours: variance 429772");
+    eit_lcg_block(t, 0, 0, 10, 7, 3);
+    assert_eq(av1_epal_variance16(t, 0, 0), 850456, "10 bits: variance 850456");
+    eit_lcg_block(u, 0, 0, 12, 9, 4);
+    assert_eq(av1_epal_variance16(u, 0, 0), 1070719, "12 bits: variance 1070719");
+    # the rounding's edges, a flat 0 with its first sample d: the offset (10 bits d 2: 128, 12 bits d 11: 80), the
+    # rounded sum of squares (10 bits d 3: 65), the rounded sum (12 bits d 8: 128) and the floor (10 bits d 1: 0)
+    eit_flat_block(t, 0, 0, 0, 2);
+    assert_eq(av1_epal_variance16(t, 0, 0), 128, "10 bits, flat 0 and one 2: 128");
+    eit_flat_block(t, 0, 0, 0, 3);
+    assert_eq(av1_epal_variance16(t, 0, 0), 65, "10 bits, one 3: 65 (the sum of squares rounded)");
+    eit_flat_block(t, 0, 0, 0, 1);
+    assert_eq(av1_epal_variance16(t, 0, 0), 0, "10 bits, one 1: the rounded sums give -64, floored at 0");
+    eit_flat_block(u, 0, 0, 0, 11);
+    assert_eq(av1_epal_variance16(u, 0, 0), 80, "12 bits, one 11: 80");
+    eit_flat_block(u, 0, 0, 0, 8);
+    assert_eq(av1_epal_variance16(u, 0, 0), 128, "12 bits, one 8: 128 (the sum rounded)");
+    # kVarThresh's edge: one sample 11 above a flat block is a variance of 121, rounded to 0 per pixel; 12 is 144, 1
+    eit_flat_block(f, 0, 0, 100, 11);
+    assert_eq(av1_epal_var16(f, 0, 0), 0, "one sample +11: per-pixel variance 0");
+    eit_flat_block(f, 0, 0, 100, 12);
+    assert_eq(av1_epal_var16(f, 0, 0), 1, "one sample +12: per-pixel variance 1");
+}
+
+fn test_eibc_screen() {
+    # 64 x 48: area 3072. A block of few colours weighs 2560 toward screen content (more than a tenth: two blocks)
+    # and 3072 toward intra block copy (more than a twelfth: two blocks of variance above 0)
+    var f = eit_pic(64, 48, 8);
+    assert_eq(av1_epal_screen_ibc(f), 0, "a ramp: nothing");
+    eit_lcg_block(f, 0, 0, 8, 5, 2);
+    assert_eq(av1_epal_screen(f), 0, "one two-colour block: not screen content");
+    assert_eq(av1_epal_screen_ibc(f), 0, "...nor intra block copy");
+    eit_flat_block(f, 16, 16, 100, 11);
+    assert_eq(av1_epal_screen(f), 1, "and a near-flat two-colour block: screen content");
+    assert_eq(av1_epal_screen_ibc(f), 0, "...but its per-pixel variance is 0: one counted block, exactly a twelfth");
+    eit_flat_block(f, 16, 16, 100, 12);
+    assert_eq(av1_epal_screen_ibc(f), 1, "one sample further: per-pixel variance 1, two counted: intra block copy");
+    eit_flat_block(f, 16, 16, 100, 0);
+    assert_eq(av1_epal_screen_ibc(f), 0, "flat: one colour counts toward neither");
+    # a twelfth, not a tenth: 48 x 56 (area 2688), one counted block (3072 > 2688, where a tenth's 2560 is not) and a
+    # near-flat one that makes it screen content (two blocks of few colours: 5120 > 2688)
+    var e = eit_pic(48, 56, 8);
+    eit_lcg_block(e, 0, 0, 8, 5, 2);
+    eit_flat_block(e, 16, 16, 100, 11);
+    assert_eq(av1_epal_screen_ibc(e), 1, "48 x 56: one counted block is more than a twelfth (not a tenth)");
+    # the twelfth on its own needs screen content: 96 x 48 (area 4608): two counted blocks are 6144 > 4608 for intra
+    # block copy but 5120 > 4608 for screen content too; at 112 x 48 (5376) two blocks are not screen content (5120)
+    var g = eit_pic(112, 48, 8);
+    eit_lcg_block(g, 0, 0, 8, 5, 2);
+    eit_lcg_block(g, 32, 16, 8, 3, 4);
+    assert_eq(av1_epal_screen(g), 0, "112 x 48, two blocks: 5120 is not more than 5376");
+    assert_eq(av1_epal_screen_ibc(g), 0, "...so no intra block copy, though 6144 is more");
+    # 10 bits: the variance at 10 bits, the colours by their 8-bit bins
+    var t = eit_pic(64, 48, 10);
+    eit_lcg_block(t, 0, 0, 10, 11, 2);
+    eit_flat_block(t, 16, 16, 400, 44);
+    assert_eq(av1_epal_screen_ibc(t), 0, "10 bits, +44: 400 and 444 two bins, per-pixel variance 0 at 10 bits");
+    eit_flat_block(t, 16, 16, 400, 48);
+    assert_eq(av1_epal_screen_ibc(t), 1, "10 bits, +48: per-pixel variance 1");
+}
+
+# ---- the search's pictures, as intrabc_enc_ref.py's text_pic / noisy / period8_pic build them ----
+# the luma of f (its plane's w x h) from the text page of aw x ah: 7 x 11 cells, each blank or one of the glyphs
+# 1..m-1 (lcg_list( seed, cells, m )), a glyph 6 x 9 samples of 250, 30 and 140 (lcg_list( seed + 1, 216, 3 )); then,
+# with nseed, every sample of the page moved by lcg_list( nseed, aw * ah, 5 ) - 2, clipped
+fn eit_text(f, aw, ah, seed, m, nseed): i64 {
+    var ncol = (aw + 6) / 7;
+    var nrow = (ah + 10) / 11;
+    var chars = dr_alloc(((ncol * nrow) + 1) * 8);
+    var glyph = dr_alloc(216 * 8);
+    eit_lcg(seed, ncol * nrow, m, chars);
+    eit_lcg(seed + 1, 216, 3, glyph);
+    var nz = 0;
+    if (nseed != 0) {
+        nz = dr_alloc((aw * ah) * 8);
+        eit_lcg(nseed, aw * ah, 5, nz);
+    }
+    var w = dr_frame_plane_width(f, 0);
+    var h = dr_frame_plane_height(f, 0);
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var k = load64(chars + ((((y / 11) * ncol) + (x / 7)) * 8));
+            var gy = y % 11;
+            var gx = x % 7;
+            var v = 250;
+            if ((k != 0) && (gy < 9) && (gx < 6)) {
+                var gi = load64(glyph + ((((((k - 1) * 9) + gy) * 6) + gx) * 8));
+                if (gi == 1) { v = 30; }
+                if (gi == 2) { v = 140; }
+            }
+            if (nseed != 0) { v = av1_clip3(0, 255, (v + load64(nz + (((y * aw) + x) * 8))) - 2); }
+            dr_frame_set(f, 0, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+# the luma of f: an 8 x 8 tile of 40 and 200 (lcg_list( seed, 64, 2 )) repeated
+fn eit_period8(f, seed): i64 {
+    var t = dr_alloc(64 * 8);
+    eit_lcg(seed, 64, 2, t);
+    var y = 0;
+    while (y < dr_frame_plane_height(f, 0)) {
+        var x = 0;
+        while (x < dr_frame_plane_width(f, 0)) {
+            var v = 40;
+            if (load64(t + ((((y % 8) * 8) + (x % 8)) * 8)) != 0) { v = 200; }
+            dr_frame_set(f, 0, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+# the signed decimal numbers of s into out; returns how many
+fn eit_nums(s, out): i64 {
+    var n = 0;
+    var i = 0;
+    var v = 0;
+    var neg = 0;
+    var in_num = 0;
+    var ch = load8(s);
+    while (ch != 0) {
+        if ((ch >= 48) && (ch <= 57)) {
+            v = (v * 10) + (ch - 48);
+            in_num = 1;
+        } else {
+            if (in_num) {
+                if (neg) { v = 0 - v; }
+                store64(out + (n * 8), v);
+                n = n + 1;
+            }
+            v = 0;
+            in_num = 0;
+            neg = 0;
+            if (ch == 45) { neg = 1; }
+        }
+        i = i + 1;
+        ch = load8(s + i);
+    }
+    if (in_num) {
+        if (neg) { v = 0 - v; }
+        store64(out + (n * 8), v);
+        n = n + 1;
+    }
+    return n;
+}
+# kind 0 text (5 glyph kinds), 1 text3 (3), 2 period 8: the search of the case against want (intrabc_enc_ref.py's
+# "search ..." line: kind, dy, dx, cost per candidate)
+fn eit_search_case(kind, w, h, seed, nseed, sb128, mr, mc, ms, dvr, dvc, spb, want, what) {
+    var mi_cols = 2 * ((w + 7) >> 3);
+    var mi_rows = 2 * ((h + 7) >> 3);
+    var aw = mi_cols * 4;
+    var ah = mi_rows * 4;
+    var err = 0;
+    var src = dr_frame_new(w, h, 3, 1, 1, 8, 8, &err);
+    var rec = dr_frame_new(aw, ah, 3, 1, 1, 8, 8, &err);
+    if (kind == 2) {
+        eit_period8(src, seed);
+        eit_period8(rec, seed);
+    } else {
+        var m = 5;
+        if (kind == 1) { m = 3; }
+        eit_text(src, aw, ah, seed, m, 0);
+        eit_text(rec, aw, ah, seed, m, nseed);
+    }
+    var tab = av1_eibc_tab_new(src);
+    assert(tab != 0, "the window table");
+    var geo = dr_alloc(AV1EIBCG_SIZE);
+    store64(geo + AV1EIBCG_RS, 0);
+    store64(geo + AV1EIBCG_RE, mi_rows);
+    store64(geo + AV1EIBCG_CS, 0);
+    store64(geo + AV1EIBCG_CE, mi_cols);
+    store64(geo + AV1EIBCG_SB128, sb128);
+    store64(geo + AV1EIBCG_SUBX, 1);
+    store64(geo + AV1EIBCG_SUBY, 1);
+    store64(geo + AV1EIBCG_HC, 1);
+    var out = dr_alloc(AV1EIBC_NCAND * AV1EIBC_CAND_W);
+    var n = av1_eibc_search(tab, rec, geo, mr, mc, ms, dvr, dvc, spb, out);
+    var wv = dr_alloc(64 * 8);
+    var wn = eit_nums(want, wv);
+    assert_eq(n * 4, wn, what);
+    var bad = 0;
+    var i = 0;
+    while ((i < (n * 4)) && (i < wn)) {
+        if (load64(out + (i * 8)) != load64(wv + (i * 8))) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, what);
+}
+
+fn test_eibc_search() {
+    # intrabc_enc_ref.py's "search" lines, in its order (kind 0 REF, 1 HASH, 2 ABOVE, 3 LEFT; dy, dx; cost)
+    eit_search_case(0, 256, 192, 5, 0, 0, 20, 24, 3, 0 - 512, 0, 4, "3 -60 -48 68",
+      "8x8 in SB row 1: the reference DV inside the delay, ABOVE never valid, LEFT from the reference clamped");
+    eit_search_case(0, 256, 192, 5, 0, 0, 32, 40, 6, 0 - 512, 0, 4, "3 -55 -56 9092", "16x16: LEFT");
+    eit_search_case(0, 256, 192, 5, 9, 0, 32, 40, 6, 0 - 512, 0, 4, "3 -55 -56 9317",
+      "the same over a noisy reconstruction: costed against the reconstruction, not the source");
+    eit_search_case(0, 256, 192, 5, 0, 0, 32, 40, 6, 0, 0 - 512, 4, "2 -32 -56 13822",
+      "the reference DV's row in no region (0): ABOVE from it clamped to its rows");
+    eit_search_case(0, 512, 192, 5, 0, 0, 20, 80, 3, 0, 0 - 2560, 4,
+      "0 0 -320 4958 1 -66 -315 72 2 -24 -320 5540 3 0 -308 4436",
+      "512x192: the reference DV in its own superblock row, four superblocks back — in LEFT alone; all four kinds");
+    eit_search_case(0, 512, 192, 5, 0, 0, 18, 80, 3, 0, 0 - 2560, 4,
+      "0 0 -320 4848 1 -22 -63 88 2 -44 -315 2488 3 0 -316 3772",
+      "512x192, row 18: ABOVE from the reference clamped to the rows above the superblock row, no lower");
+    eit_search_case(1, 512, 192, 21, 0, 0, 46, 84, 3, 0, 0 - 2560, 4,
+      "0 0 -320 3968 1 0 -308 36 2 -66 -308 1176 3 -1 -322 3674",
+      "512x192, the bottom row: an exact match whose window is the picture's last 8 rows (in the table)");
+    eit_search_case(0, 256, 192, 7, 0, 0, 36, 8, 5, 0 - 256, 0 - 512, 6, "1 -121 161 138",
+      "16x8, the reference far left: a rectangle's exact match (HASH)");
+    eit_search_case(0, 512, 256, 11, 0, 1, 40, 8, 6, 0 - 1024, 0, 4, "0 -128 0 22118 2 -121 7 7316",
+      "128x128 superblocks: the reference, then ABOVE");
+    eit_search_case(0, 250, 190, 13, 0, 0, 44, 60, 6, 0 - 512, 0, 4, "1 -132 -63 84 3 -70 -77 8762",
+      "250x190, the bottom-right edge block: its visible 10 x 14 matched and costed");
+    eit_search_case(0, 512, 192, 5, 0, 0, 16, 100, 6, 0 - 512, 0, 4, "0 -64 0 22008 2 -55 -28 14148 3 -55 -34 14042",
+      "512x192: ABOVE settles 3 from where its pattern stopped (the last window's reach)");
+    eit_search_case(1, 256, 192, 21, 0, 0, 20, 44, 6, 0 - 512, 0, 4, "1 -44 -133 84 3 -66 -91 9418",
+      "its first 8x8 window flat: the anchor is the next");
+    eit_search_case(1, 256, 192, 21, 0, 0, 28, 48, 6, 0 - 512, 0, 4, "1 -88 -77 80 3 -66 -28 13480",
+      "an exact 16x16 match");
+    eit_search_case(2, 512, 320, 17, 0, 0, 48, 64, 3, 0 - 512, 0, 4, "0 -64 0 8 1 -72 0 36 3 -64 -8 36",
+      "more than HASH_CAP matches: the first 1024 in raster order (uncapped, HASH would be the reference)");
+}
+
+# ---- the encoder, by construction ----
+enum EitConst {
+    EIT_MAX = 8;    # pictures a run holds
+    EIT_LOG = 4096; # decision log entries
+}
+enum EitRun {
+    EIR_TUS  = 0;      # EIT_MAX pointers
+    EIR_LENS = 64;
+    EIR_RECS = 128;
+    EIR_TRY  = 192;    # EIT_MAX i64: 1 when the picture's intra block copy trial ran (av1_encoder_ibc_trial)
+    EIR_KEPT = 256;    # EIT_MAX i64: av1_encoder_last_ibc after it
+    EIR_V    = 320;    # 5 i64: picture 0's trial — q, the attempt without's bits and SSE, the attempt with's
+    EIR_IBC  = 360;    # EIT_MAX i64: allow_intrabc, as the decoder read it
+    EIR_CELL = 424;    # EIT_MAX i64: the cells a block copy codes (an intra frame's inter cells), from its grid
+    EIR_N    = 488;    # pictures encoded
+    EIR_SIZE = 496;
+}
+var Eit_Srcs = 0;      # EIT_MAX DrFrame pointers: the pictures a test encodes
+var Eit_Log = 0;       # EIT_LOG decision log entries (AV1ENC_LOG_W i64 each)
+var Eit_LogN = 0;      # the entries the last logged run left
+fn eit_hash_bit(x, y, salt): i64 {
+    var h = (((x * 73856093) ^ (y * 19349663)) ^ (salt * 83492791)) & 4294967295;
+    return (((h * 2654435761) & 4294967295) >> 16) & 1;
+}
+# a w x h 4:2:0 picture at 8 bits: chroma flat at 128; luma screen content, each sample 40 or 210 by its hashed bit
+# (no two 8x8 windows alike: no exact repeat)
+fn eit_screen(w, h, salt): i64 {
+    var err = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 8, &err);
+    dr_frame_fill(f, 1, 128);
+    dr_frame_fill(f, 2, 128);
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var v = 40;
+            if (eit_hash_bit(x, y, salt)) { v = 210; }
+            dr_frame_set(f, 0, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return f;
+}
+# f's luma at (x0, y0), w x h: noise of every value (lcg_list( seed, w * h, 256 ))
+fn eit_noise(f, x0, y0, w, h, seed): i64 {
+    var v = dr_alloc((w * h) * 8);
+    eit_lcg(seed, w * h, 256, v);
+    var i = 0;
+    while (i < (w * h)) {
+        dr_frame_set(f, 0, x0 + (i % w), y0 + (i / w), load64(v + (i * 8)));
+        i = i + 1;
+    }
+    return 0;
+}
+# f's luma w x h at (sx, sy) copied to (dx, dy)
+fn eit_copy(f, sx, sy, dx, dy, w, h): i64 {
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            dr_frame_set(f, 0, dx + x, dy + y, dr_frame_get(f, 0, sx + x, sy + y));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+fn eit_same_frame(a, b): i64 {
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+# Eit_Srcs[0..n) coded by one encoder (qindex q, blocks of bsize, sb128, decide), each picture's trial kept in the run
+fn eit_encode(n, q, bsize, sb128, decide): i64 {
+    var r = dr_alloc(EIR_SIZE);
+    dr_fill(r, 0, EIR_SIZE);
+    var err = 0;
+    var e = av1_encoder_new(q, bsize, sb128, decide, &err);
+    assert(e != 0, "av1_encoder_new");
+    var k = 0;
+    while (k < n) {
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(e, load64(Eit_Srcs + (k * 8)), &len, &rec, &err);
+        assert_eq(err, DR_OK, "a picture encoded");
+        if (tu == 0) { return r; }
+        var cp = dr_alloc(len);
+        dr_copy(cp, tu, len);
+        store64(r + EIR_TUS + (k * 8), cp);
+        store64(r + EIR_LENS + (k * 8), len);
+        store64(r + EIR_RECS + (k * 8), dr_frame_clone(rec, &err));
+        var v = r + EIR_V;
+        if (k > 0) { v = dr_alloc(40); }
+        store64(r + EIR_TRY + (k * 8), av1_encoder_ibc_trial(e, v, v + 8, v + 16, v + 24, v + 32));
+        store64(r + EIR_KEPT + (k * 8), av1_encoder_last_ibc(e));
+        store64(r + EIR_N, k + 1);
+        k = k + 1;
+    }
+    return r;
+}
+# r's pictures decoded by a decoder that saw nothing else, each frame's allow_intrabc and block copy cells read off its
+# tile into r; returns how many decode to the encoder's reconstructions
+fn eit_decode(r): i64 {
+    var n = load64(r + EIR_N);
+    var refs = av1_ref_state_new();
+    var dpb = av1_dpb_new();
+    var seq = 0;
+    var good = 0;
+    var k = 0;
+    while (k < n) {
+        var tu = load64(r + EIR_TUS + (k * 8));
+        var it = av1_obu_iter_init(tu, load64(r + EIR_LENS + (k * 8)));
+        var t = 0;
+        var off = 0;
+        var sz = 0;
+        var e = 0;
+        while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+            if (t == AV1_OBU_SEQUENCE_HEADER) { seq = av1_seq_parse(tu + off, sz, &e); }
+            if ((t == AV1_OBU_FRAME) && (seq != 0)) {
+                var fh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, tu + off, sz, &e);
+                if (fh == 0) { return good; }
+                store64(r + EIR_IBC + (k * 8), av1_fh_allow_intrabc(fh));
+                var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
+                var fdc = av1_frame_dec_new(seq, fh, &e);
+                if (fdc == 0) { return good; }
+                av1_frame_dec_set_inter(fdc, dpb, refs);
+                if (av1_frame_dec_group(fdc, tu + off + hb, sz - hb, &e) < 1) { return good; }
+                var tile = av1_frame_dec_tile0(fdc);
+                var grid = load64(tile + AV1TILE_MVGRID);
+                var cells = 0;
+                if ((grid != 0) && (av1_fh_frame_is_intra(fh) != 0)) {
+                    var rr = 0;
+                    while (rr < av1_fh_mi_rows(fh)) {
+                        var cc = 0;
+                        while (cc < av1_fh_mi_cols(fh)) {
+                            if (load64(av1_mv_grid_cell(grid, av1_fh_mi_cols(fh), rr, cc) + AV1MIR_ISINTER) != 0) {
+                                cells = cells + 1;
+                            }
+                            cc = cc + 1;
+                        }
+                        rr = rr + 1;
+                    }
+                }
+                store64(r + EIR_CELL + (k * 8), cells);
+                var fr = av1_frame_dec_finish(fdc, &e);
+                if (fr == 0) { return good; }
+                if (eit_same_frame(fr, load64(r + EIR_RECS + (k * 8)))) { good = good + 1; }
+                if (av1_dpb_update(dpb, refs, seq, fh, fr) != DR_OK) { return good; }
+            }
+        }
+        k = k + 1;
+    }
+    return good;
+}
+# the decision log's LAST entry for the block at (r, c) — a trial's second attempt, the one with intra block copy,
+# logs after the first — or 0
+fn eit_log_at(r, c): i64 {
+    var found = 0;
+    var i = 0;
+    while (i < Eit_LogN) {
+        var e = Eit_Log + ((i * AV1ENC_LOG_W) * 8);
+        if ((load64(e) == r) && (load64(e + 8) == c)) { found = e; }
+        i = i + 1;
+    }
+    return found;
+}
+# 256 x 192 screen content with a 64 x 64 noise patch at (64, 0) — superblock row 0 — and its copy at (64, 128): two
+# superblock rows below, inside the DV's wavefront (6.10.25)
+fn eit_copy_pic(salt): i64 {
+    var f = eit_screen(256, 192, salt);
+    eit_noise(f, 64, 0, 64, 64, salt + 1);
+    eit_copy(f, 64, 0, 64, 128, 64, 64);
+    return f;
+}
+
+fn test_ibc_copy() {
+    # lossless, deciding intra block copy alone, 8x8 blocks: every block of the copy has its exact match 128 rows up and
+    # nothing else can code noise for nothing — so each is a block copy at (-128, 0) whole samples; the patch itself
+    # has no vector at all (superblock row 0: nothing above, nothing 4 superblocks to the left), so it stays intra. The
+    # two-colour background, DC_PRED its only intra mode, is copied too where a copy is cheaper: no claim on it.
+    store64(Eit_Srcs, eit_copy_pic(3));
+    av1_enc_set_log(Eit_Log, EIT_LOG);
+    var r = eit_encode(1, 0, 3, 0, AV1ENC_DECIDE_INTRABC);
+    Eit_LogN = av1_enc_log_count();
+    av1_enc_set_log(0, 0);
+    assert_eq(Eit_LogN, 1536, "the log: both attempts' 768 8x8 blocks");
+    assert_eq(eit_decode(r), 1, "decodes to the reconstruction");
+    assert(eit_same_frame(load64(r + EIR_RECS), load64(Eit_Srcs)), "lossless: the reconstruction is the source");
+    assert_eq(load64(r + EIR_TRY), 1, "screen content: the trial ran");
+    assert_eq(load64(r + EIR_KEPT), 1, "...and kept the attempt with intra block copy");
+    assert_eq(load64(r + EIR_IBC), 1, "the stream codes allow_intrabc");
+    assert(load64(r + EIR_CELL) >= 256, "the decoder's grid: the copy's 256 cells at least are block copies");
+    var bad = 0;
+    var inside = 0;
+    var patch = 0;
+    var mr = 0;
+    while (mr < 48) {
+        var mc = 0;
+        while (mc < 64) {
+            var le = eit_log_at(mr, mc);
+            if (le != 0) {
+                if ((mc >= 16) && (mc < 32)) {
+                    if (mr >= 32) {
+                        inside = inside + 1;
+                        if ((load64(le + 120) != 1) || (load64(le + 128) != (0 - 1024)) || (load64(le + 136) != 0)) {
+                            bad = bad + 1;
+                        }
+                    }
+                    if (mr < 16) {
+                        patch = patch + 1;
+                        if (load64(le + 120) != 0) { bad = bad + 1; }
+                    }
+                }
+            }
+            mc = mc + 2;
+        }
+        mr = mr + 2;
+    }
+    assert_eq(inside, 64, "the log holds the copy's 64 8x8 blocks");
+    assert_eq(patch, 64, "...and the patch's 64");
+    assert_eq(bad, 0, "the copy's each a block copy at DV (-1024, 0), the patch's each intra");
+}
+
+fn test_ibc_not_kept() {
+    # lossless with palettes, a picture of two-colour noise and no repeat: each block's palette codes it exactly, no
+    # vector copies it, and neither attempt codes a loop filter (CodedLossless) — the attempt with intra block copy only
+    # adds use_intrabc symbols, and here no whole byte: a tie, which keeps the frame without
+    store64(Eit_Srcs, eit_screen(128, 96, 7));
+    var r = eit_encode(1, 0, 3, 0, AV1ENC_DECIDE_INTRABC | AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_YMODE);
+    assert_eq(eit_decode(r), 1, "decodes to the reconstruction");
+    assert_eq(load64(r + EIR_TRY), 1, "the trial ran");
+    assert_eq(load64(r + EIR_KEPT), 0, "...and kept the attempt without");
+    assert_eq(load64(r + EIR_IBC), 0, "the stream codes no allow_intrabc");
+    var v = r + EIR_V;
+    assert(load64(v + 24) >= load64(v + 8), "the attempt with intra block copy took no fewer bits");
+    assert_eq(load64(v + 32), load64(v + 16), "...at the same (zero) error");
+    assert_eq(av1_enc_ibc_keep(8, load64(v), load64(v + 8), load64(v + 16), load64(v + 24), load64(v + 32)), 0,
+      "the rule: not strictly cheaper");
+    # the rule at a tie keeps the frame without: strictly cheaper only
+    assert_eq(av1_enc_ibc_keep(8, 60, 1000, 5000, 1000, 5000), 0, "a tie keeps the frame without");
+    assert_eq(av1_enc_ibc_keep(8, 60, 1000, 5000, 999, 5000), 1, "a bit fewer at the same error: kept");
+    # the copy picture's trial, kept: its values obey the rule
+    store64(Eit_Srcs, eit_copy_pic(3));
+    var k = eit_encode(1, 0, 3, 0, AV1ENC_DECIDE_INTRABC);
+    var w = k + EIR_V;
+    assert_eq(av1_enc_ibc_keep(8, load64(w), load64(w + 8), load64(w + 16), load64(w + 24), load64(w + 32)), 1,
+      "the copy picture's trial: the rule keeps it");
+}
+
+fn test_ibc_off() {
+    # without the bit nothing changes; with it, a picture that is not screen content is coded as without (no trial)
+    var f = eit_pic(128, 96, 8);
+    eit_noise(f, 0, 0, 64, 64, 11);
+    store64(Eit_Srcs, f);
+    var a = eit_encode(1, 60, 3, 0, 15);
+    var b = eit_encode(1, 60, 3, 0, 15 | AV1ENC_DECIDE_INTRABC);
+    assert_eq(load64(b + EIR_TRY), 0, "not screen content: no trial");
+    # the sequence chooses screen content tools per frame with the bit (seq_choose_screen_content_tools), and the frame
+    # codes allow_screen_content_tools 0: a header bit or two, the picture the same
+    assert(eit_same_frame(load64(a + EIR_RECS), load64(b + EIR_RECS)), "...the same reconstruction");
+    assert_eq(eit_decode(b), 1, "...which the stream decodes to");
+}
+
+# w x h: eight vertical bars of flat luma (testsrc2's levels), the chroma by column; a 40x40 noise icon at the icons
+# clip's first position, copied to its other four (conformance.sh icons_src's layout)
+fn eit_bars_icons(w, h, seed): i64 {
+    var err = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 8, &err);
+    var lv = dr_alloc(8 * 8);
+    store64(lv, 235);
+    store64(lv + 8, 210);
+    store64(lv + 16, 170);
+    store64(lv + 24, 145);
+    store64(lv + 32, 106);
+    store64(lv + 40, 81);
+    store64(lv + 48, 41);
+    store64(lv + 56, 16);
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            dr_frame_set(f, 0, x, y, load64(lv + (((x * 8) / w) * 8)));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    y = 0;
+    while (y < (h / 2)) {
+        var x2 = 0;
+        while (x2 < (w / 2)) {
+            dr_frame_set(f, 1, x2, y, 64 + (((x2 * 16) / w) * 16));
+            dr_frame_set(f, 2, x2, y, 200 - (((x2 * 16) / w) * 16));
+            x2 = x2 + 1;
+        }
+        y = y + 1;
+    }
+    var ix = (w * 24) / 352;
+    eit_noise(f, ix, 12, 40, 40, seed);
+    eit_copy(f, ix, 12, (w * 104) / 352, (h * 140) / 288, 40, 40);
+    eit_copy(f, ix, 12, (w * 200) / 352, (h * 140) / 288, 40, 40);
+    eit_copy(f, ix, 12, (w * 40) / 352, (h * 212) / 288, 40, 40);
+    eit_copy(f, ix, 12, (w * 280) / 352, (h * 220) / 288, 40, 40);
+    return f;
+}
+
+fn test_ibc_leaf() {
+    # The partition search reuses a node's leaf slots from candidate to candidate: a block copy NONE coded there left
+    # AV1ENL_INTER 1 and its vector, and an intra block HORZ or VERT then coded in the same slot must say it is intra
+    # (av1_enc_block). Without that the plan coded the stale block copy: on the first picture its superblocks' replay
+    # cost differed from the search's (the self-check), on the second its stale vector was invalid for the block and
+    # the encode failed. Witnessed by mutation (tests' fix removed: both red).
+    store64(Eit_Srcs, eit_bars_icons(352, 288, 3));
+    av1_enc_set_verify(1);
+    var r = eit_encode(1, 160, 3, 0, AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_INTRABC);
+    assert_eq(Av1_Enc_Verify_Bad, 0, "352x288: every superblock's replay costs what its search did");
+    assert_eq(Av1_Enc_Ibc_Bad, 0, "...and every block what it was decided at");
+    assert_eq(eit_decode(r), 1, "decodes to the reconstruction");
+    store64(Eit_Srcs, eit_bars_icons(320, 192, 7));
+    var r2 = eit_encode(1, 100, 3, 0, AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_INTRABC);
+    assert_eq(Av1_Enc_Verify_Bad, 0, "320x192: the same");
+    assert_eq(eit_decode(r2), 1, "...and decodes");
+    av1_enc_set_verify(0);
+}
+
+fn test_ibc_partition() {
+    # lossy, every key frame decision with the partition search and its self-check: the copy coded by block copies,
+    # each block's decided cost the cost it is coded at
+    store64(Eit_Srcs, eit_copy_pic(5));
+    av1_enc_set_verify(1);
+    var r = eit_encode(1, 60, 3, 0, AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_INTRABC);
+    assert_eq(eit_decode(r), 1, "decodes to the reconstruction");
+    assert_eq(load64(r + EIR_IBC), 1, "kept");
+    assert(load64(r + EIR_CELL) >= 128, "most of the copy (256 cells) a block copy");
+    assert(Av1_Enc_Ibc_N > 0, "the self-check ran");
+    assert_eq(Av1_Enc_Ibc_Bad, 0, "every block's decided cost is its coded cost");
+    assert_eq(Av1_Enc_Verify_Bad, 0, "and the partition search's replay its search");
+    av1_enc_set_verify(0);
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (av1_tables_init() != DR_OK) { return 1; }
+    test_group("the gate: libaom's per-pixel variance and its intra block copy rule, at its edge");
+    test_eibc_var16();
+    test_eibc_screen();
+    test_group("the search: REF, HASH, ABOVE and LEFT against intrabc_enc_ref.py's known answers");
+    test_eibc_search();
+    Eit_Srcs = dr_alloc(EIT_MAX * 8);
+    Eit_Log = dr_alloc(EIT_LOG * AV1ENC_LOG_W * 8);
+    test_group("the encoder: a copy coded by block copies, by construction (lossless)");
+    test_ibc_copy();
+    test_group("the encoder: the frame's rule — the attempt with intra block copy kept only when strictly cheaper");
+    test_ibc_not_kept();
+    test_group("the encoder: without the bit, or off screen content, nothing changes");
+    test_ibc_off();
+    test_group("the encoder: the partition search, block copies in its plan, its self-check");
+    test_ibc_partition();
+    test_group("the encoder: a leaf slot a block copy left says intra when an intra block is coded in it");
+    test_ibc_leaf();
+    return assert_summary();
+}

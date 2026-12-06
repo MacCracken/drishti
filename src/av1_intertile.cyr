@@ -317,6 +317,14 @@ fn av1_inter_store_block(tile, r, c, sub_size, fb, tx_size, has_chroma, is_vartx
 # wavefront the gradient describes — so a pipelined decoder never reads a sample it has not written. A bitstream
 # conformance requirement; drishti refuses an invalid vector (libaom does too) rather than read the undecoded area.
 fn av1_intrabc_dv_valid(tile, r, c, sub_size, has_chroma, mv_row, mv_col): i64 {
+    return av1_intrabc_dv_valid_geo(load64(tile + AV1TILE_ROW_START), load64(tile + AV1TILE_ROW_END),
+      load64(tile + AV1TILE_COL_START), load64(tile + AV1TILE_COL_END), load64(tile + AV1TILE_SB128),
+      load64(tile + AV1TILE_SUBX), load64(tile + AV1TILE_SUBY), r, c, sub_size, has_chroma, mv_row, mv_col);
+}
+# the same over the tile window's MI bounds, the superblock size and the subsampling given (0.8.10 bite 8: the
+# encoder's intra block copy search weighs only the vectors this accepts, src/av1_enc_ibc.cyr)
+fn av1_intrabc_dv_valid_geo(row_start, row_end, col_start, col_end, sb128, subx, suby, r, c, sub_size, has_chroma,
+  mv_row, mv_col): i64 {
     if ((av1_itx_abs(mv_row) >= 16384) || (av1_itx_abs(mv_col) >= 16384)) { return 0; }
     if (((mv_row & 7) != 0) || ((mv_col & 7) != 0)) { return 0; }
     var bw = av1_block_width(sub_size);
@@ -326,18 +334,13 @@ fn av1_intrabc_dv_valid(tile, r, c, sub_size, has_chroma, mv_row, mv_col): i64 {
     var bottom = top + bh;
     var right = left + bw;
     if (has_chroma != 0) {
-        if ((bw < 8) && (load64(tile + AV1TILE_SUBX) != 0)) { left = left - 4; }
-        if ((bh < 8) && (load64(tile + AV1TILE_SUBY) != 0)) { top = top - 4; }
+        if ((bw < 8) && (subx != 0)) { left = left - 4; }
+        if ((bh < 8) && (suby != 0)) { top = top - 4; }
     }
-    var row_start = load64(tile + AV1TILE_ROW_START);
-    var col_start = load64(tile + AV1TILE_COL_START);
-    var row_end = load64(tile + AV1TILE_ROW_END);
-    var col_end = load64(tile + AV1TILE_COL_END);
     if ((top < (row_start * AV1_MI_SIZE)) || (left < (col_start * AV1_MI_SIZE))
       || (bottom > (row_end * AV1_MI_SIZE)) || (right > (col_end * AV1_MI_SIZE))) {
         return 0;
     }
-    var sb128 = load64(tile + AV1TILE_SB128);
     var sbh = 64;
     if (sb128 != 0) { sbh = 128; }
     var active_sb_row = (r * AV1_MI_SIZE) / sbh;
@@ -412,13 +415,69 @@ fn av1_intra_frame_mode_info_ibc(tile, sd, fb, r, c, sub_size, st, has_chroma): 
     store64(ib + AV1IB_REF0, AV1_INTRA_FRAME);
     store64(ib + AV1IB_REF1, AV1_REF_NONE);
     if (load64(mi + AV1MI_USE_IBC) == 0) { return DR_OK; }   # is_inter 0: the intra fork
+    av1_fb_set_ibc_fields(fb);
+    var pdv = av1_intrabc_ref_dv(tile, r);
+    if (pdv == 0) { return DR_ERR_OOM; }
+    av1_intrabc_read_dv(sd, load64(tile + AV1TILE_CCMV), load64(tile + AV1TILE_FH), av1_mv_row(pdv), av1_mv_col(pdv),
+      ib + AV1IB_MV0);
+    if (av1_intrabc_dv_valid(tile, r, c, sub_size, has_chroma, load64(ib + AV1IB_MV0 + AV1MV_ROW),
+        load64(ib + AV1IB_MV0 + AV1MV_COL)) == 0) {
+        return DR_ERR_BOUNDS;
+    }
+    return av1_sym_dec_err(sd);
+}
+# The writer's mirror of av1_intra_frame_mode_info_ibc for a use_intrabc block (0.8.10 bite 8: the encoder's intra
+# block copy, src/av1_enc.cyr): intra_frame_mode_info's head from fb's embedded mode info (its segment id, skip and
+# use_intrabc 1), then the displacement vector Mv[ 0 ] against the reference av1_intrabc_ref_dv derives, with
+# MV_INTRABC_CONTEXT under the frame's force_integer_mv — the reader's own, inverted. st is the block's
+# av1_inter_block_setup record. An invalid vector is refused (DR_ERR_BOUNDS) before a symbol is written: the reader
+# would refuse it.
+fn av1_intra_frame_mode_info_ibc_write(tile, enc, fb, r, c, sub_size, st, has_chroma): i64 {
+    var mi = fb + AV1FB_MI;
+    var ib = fb + AV1FB_IB;
+    if (load64(mi + AV1MI_USE_IBC) == 0) { return DR_ERR_BOUNDS; }
+    var dvr = load64(ib + AV1IB_MV0 + AV1MV_ROW);
+    var dvc = load64(ib + AV1IB_MV0 + AV1MV_COL);
+    if (av1_intrabc_dv_valid(tile, r, c, sub_size, has_chroma, dvr, dvc) == 0) { return DR_ERR_BOUNDS; }
+    var avail_u = load64(st + 0);
+    var avail_l = load64(st + 8);
+    var nb[48];    # 48 bytes: 6 i64, av1_block_neighbours
+    av1_block_neighbours(tile, r, c, avail_u, avail_l, &nb);
+    var e = av1_intra_frame_mode_info_encode_head(enc, load64(tile + AV1TILE_NCC), mi, sub_size, avail_u, avail_l,
+      load64(&nb + 16), load64(&nb + 24), load64(tile + AV1TILE_CDEF_CTX), r, c, tile);
+    if (e != DR_OK) { return e; }
+    var pdv = av1_intrabc_ref_dv(tile, r);
+    if (pdv == 0) { return DR_ERR_OOM; }
+    var fh = load64(tile + AV1TILE_FH);
+    av1_write_mv(enc, load64(tile + AV1TILE_CCMV), AV1_MV_INTRABC_CTX, av1_fh_allow_high_precision_mv(fh),
+      av1_fh_force_integer_mv(fh), dvr - av1_mv_row(pdv), dvc - av1_mv_col(pdv));
+    return av1_sym_enc_err(enc);
+}
+# What a use_intrabc block is beyond its mode info (5.11.7): an INTER block — RefFrame { INTRA_FRAME, NONE }, YMode
+# DC_PRED, SIMPLE motion, BILINEAR filters — in fb, whose RefFrame[ ] and embedded mode info the caller has set. The
+# decoder's reader and the encoder's block copy (src/av1_enc.cyr) both build the record with it (0.8.10 bite 8).
+fn av1_fb_set_ibc_fields(fb): i64 {
+    var ib = fb + AV1FB_IB;
     store64(fb + AV1FB_ISINTER, 1);
     store64(ib + AV1IB_YMODE, AV1_DC_PRED);
     store64(ib + AV1IB_MOTIONMODE, AV1_MM_SIMPLE);
     store64(ib + AV1IB_INTERP + 0, AV1_BILINEAR);
     store64(ib + AV1IB_INTERP + 8, AV1_BILINEAR);
-    # find_mv_stack( 0 ) for RefFrame[ 0 ] = INTRA_FRAME: only earlier intrabc blocks (inter, INTRA_FRAME) match;
-    # setup_global_mv gives INTRA_FRAME the zero vector, and no temporal scan runs in an intra frame.
+    return 0;
+}
+# The reference displacement vector of the block at row r whose av1_inter_block_setup has run (5.11.26 assign_mv( 0 )
+# for use_intrabc): find_mv_stack( 0 ) for RefFrame[ 0 ] = INTRA_FRAME — only earlier intrabc blocks (inter,
+# INTRA_FRAME) match; setup_global_mv gives INTRA_FRAME the zero vector, and no temporal scan runs in an intra frame —
+# then RefStackMv[ 0 ], else [ 1 ], else the fallback (av1_intrabc_default_pred). Returns an Av1Mv (the module's
+# scratch when it is the fallback, the stack's own otherwise: overwritten by the next call), or 0 on OOM. The decoder
+# reads the vector against it, the encoder codes against it and searches from it (0.8.10 bite 8).
+var Av1_IbcRef = 0;
+fn av1_ibc_ref_scratch(): i64 {   # one Av1Mv (0 on OOM; av1_tables_init builds it up front)
+    if (Av1_IbcRef == 0) { Av1_IbcRef = dr_alloc_keep(16); }
+    return Av1_IbcRef;
+}
+fn av1_intrabc_ref_dv(tile, r): i64 {
+    if (av1_ibc_ref_scratch() == 0) { return 0; }
     var ctx = load64(tile + AV1TILE_MVCTX);
     av1_mvctx_set_refs(ctx, AV1_INTRA_FRAME, AV1_REF_NONE);
     av1_mvctx_set_global(ctx, 0, 0, 0, 0, AV1_GM_IDENTITY, AV1_GM_IDENTITY);
@@ -432,16 +491,13 @@ fn av1_intra_frame_mode_info_ibc(tile, sd, fb, r, c, sub_size, st, has_chroma): 
     }
     if ((pr == 0) && (pc == 0)) {
         var dp = av1_intrabc_default_pred(r, load64(tile + AV1TILE_ROW_START), load64(tile + AV1TILE_SB128));
-        if (dp == 0) { return DR_ERR_OOM; }
+        if (dp == 0) { return 0; }
         pr = av1_mv_row(dp);
         pc = av1_mv_col(dp);
     }
-    av1_intrabc_read_dv(sd, load64(tile + AV1TILE_CCMV), load64(tile + AV1TILE_FH), pr, pc, ib + AV1IB_MV0);
-    if (av1_intrabc_dv_valid(tile, r, c, sub_size, has_chroma, load64(ib + AV1IB_MV0 + AV1MV_ROW),
-        load64(ib + AV1IB_MV0 + AV1MV_COL)) == 0) {
-        return DR_ERR_BOUNDS;
-    }
-    return av1_sym_dec_err(sd);
+    store64(Av1_IbcRef + AV1MV_ROW, pr);
+    store64(Av1_IbcRef + AV1MV_COL, pc);
+    return Av1_IbcRef;
 }
 
 # decode_block, the INTER path (5.11.4/5.11.15 + 7.11.3 compute_prediction, skip-path
@@ -2133,7 +2189,8 @@ fn av1_tables_init(): i64 {
     # the lazies in other shapes: Dr_Intra_Derivative[3] = 1023, Qm_Offset[18] = 2192, the three scratch buffers,
     # and motion compensation's driver scratch
     if ((av1_dr_intra_derivative(3) != 1023) || (av1_qm_offset(18) != 2192) || (av1_tpl_scratch() == 0)
-      || (av1_mvproj_scratch() == 0) || (av1_ibc_pred_scratch() == 0) || (av1_mc_drv_scratch() != DR_OK)) {
+      || (av1_mvproj_scratch() == 0) || (av1_ibc_pred_scratch() == 0) || (av1_ibc_ref_scratch() == 0)
+      || (av1_mc_drv_scratch() != DR_OK)) {
         return DR_ERR_OOM;
     }
     # the persistent per-call scratches (0.8.5) — each replaced a per-block / per-sample allocation

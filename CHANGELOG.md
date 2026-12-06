@@ -4,6 +4,96 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 8: intra block copy — a key frame coded with it too and kept by RD, each block's vector by RD
+
+drishti has decoded intra block copy since 0.8.4 and now codes it. A key frame on screen content may copy blocks from
+the part of itself already coded, at a whole-sample displacement vector (DV); `allow_intrabc` then turns the frame's
+deblocking, CDEF and loop restoration off, so whether a frame uses it is a choice for the whole frame.
+
+**The frame's choice** (`AV1ENC_DECIDE_INTRABC`, 1048576; "everything" is now 2097151). The sequence lets each frame
+choose its screen content tools, as with palettes. A key frame is tried with intra block copy where libaom's rule
+allows it (`encoder.c` `estimate_screen_content`): screen content, and more than a twelfth of the picture in 16x16
+luma blocks of two to four colours whose per-pixel variance (`av1_get_perpixel_variance`) is above 0. Such a key frame
+is coded twice, as it would be and with `allow_intrabc`, each attempt's picture filtered as the frame end filters it,
+and the attempt with intra block copy is kept when its RD cost over the whole picture, at libaom's key frame
+multiplier, is strictly lower. libaom instead sets `allow_intrabc` by that rule and clears it when no block chose a
+block copy, with the filters off either way; drishti weighs what the filters would have given. A CBR recode of the
+picture keeps the choice. `av1_encoder_ibc_trial` reports a picture's two attempts.
+
+**Each block's vector** (`src/av1_enc_ibc.cyr`, and `src/av1_enc.cyr`'s INTRA BLOCK COPY). Such a key frame is coded on
+the inter lane, as the decoder decodes it: a block copy is an inter block whose reference is the frame being coded,
+and the intra blocks are a key frame's (`use_intrabc` 0, the inter-aware tx size context, the inter lane's stores).
+Each block is first decided as a key frame's block (its exact cost against the estimator), then tries the vectors of
+the search, each an exact trial, the cheapest coded, a block copy only where strictly cheaper. The search follows
+libaom's `rd_pick_intrabc_mode_sb` in its two regions (above the superblock row; left of the superblock to the row's
+end) and its kinds of candidate, done drishti's way:
+- REF, the reference DV (`find_mv_stack( 0 )`'s, else `assign_mv`'s fallback), the cheapest to code;
+- HASH, the cheapest exact match in the source: one table of 8x8 windows anchors every block size, rectangles too
+  (libaom hashes each square size), at most 1,024 matches examined a block;
+- ABOVE and LEFT, a pattern search in each region from the reference clamped into it: steps 8, 4, 2, 1 at the eight
+  neighbours, then every position within 3.
+Every position weighed is one `is_mv_valid` accepts (whole samples, inside the tile, four 64-wide superblocks behind
+along the wavefront), costed by the SAD against the reconstruction and the estimated DV bits. A block copy is coded
+without a transform split (`txfm_split` 0 at each largest transform) and with DCT_DCT, as the encoder's inter blocks
+are; libaom searches its transform. Blocks are 8x8 and up; libaom also copies 4x4 blocks. The gate's arithmetic is
+libaom's, transcribed by `scripts/refs/intrabc_enc_ref.py` and held there to libaom's own compiled variance and colour
+counts (`intrabc_libaom.c`: 3,000 random blocks; a rounding mutant of the port fails 406 of them). The search is
+transcribed by the same port from its description, and pins fourteen of its answers.
+
+**Found on the way, before landing:**
+- The decision's transform type search flag, left on by a key frame block's intra decision, made a block copy's
+  residual pass search the INTRA set for its luma; a bisect over the decide bits named the type search (8).
+- A key frame block's leaf never said it was intra. A block copy coded in a partition candidate's leaf slot left
+  `AV1ENL_INTER` 1 and its vector there, an intra block coded in the slot afterwards kept them, and the plan then coded
+  a stale block copy. The streams still decoded, since the encoder coded its stale tree consistently. The encoder's
+  self-check found it on real clips: replay costs differed on testsrc2 and the icons clip, and one picture failed to
+  encode, the stale vector invalid for its new block. The suite had passed. Bite 6's `RefFrame[ 0 ]` and bite 7's
+  `PaletteSizes` were the same kind of bug, here in the encoder's own records.
+
+**A correction.** At 0.8.9's acceptance, and in bite 7's entry above, aomenc's lead on synthetic clips was put down to
+its palettes and intra block copy. libaom's good-quality encoder searches no block copy from speed 3
+(`speed_features.c`: `use_intrabc` 0), so `aomenc --cpu-used=8` never codes one: that gap was palettes alone.
+
+**Measured** (qindex 40 to 200, BD-rate against the same decisions without intra block copy; the first two by `make
+conformance`'s own scoring, which gates them):
+| clip | with intra block copy |
+|---|---|
+| testsrc2 with five copies of a mandelbrot icon, 352x288 key frame (`1572895` against `524319`) | −30.30% |
+| testsrc2, 352x288 key frame | −3.19% |
+| testsrc2, 176x144 key frame | −0.36% (a three-superblock-wide picture: the delay leaves almost nothing to copy) |
+| code text, top antialiased and bottom bi-level, 352x288 key frame | −0.70% (−4.5% in fixed 8x8 blocks; the partition search prefers larger intra blocks to sparse 8x8 copies) |
+| a cellular automaton, 352x288, lossless at every qindex | −4.6% bytes |
+| testsrc2, six pictures panned at 176x144, deciding everything (`1835007` against `786431`) | 0.00%: the key frame's trial kept the frame without at every qindex, its filters giving more than the copies (at qindex 120 the stream is `786431`'s byte for byte) |
+| the same clip against `aomenc --cpu-used=8` / `--rt` | −7.93% / −71.40%, unchanged: the same streams |
+| natural pictures | unchanged: not screen content, byte for byte the same stream |
+
+The encode time of a key frame the gate allows roughly doubles: two attempts, and the search on the second. For
+reference, libaom on the text clip gains −4.65% from intra block copy at all-intra speed 6 and about −12% at
+good-quality speed 1 (−4.06% and −6.85% with its blocks kept at 8x8 and up).
+
+**Held by:**
+- `tests/av1_enc_ibc.tcyr` (new). The gate: the variance at 8, 10 and 12 bits and its rounding's edges, the rule at
+  its edges. The search: fourteen known answers from the port. The encoder, by construction: a copy of a noise patch
+  coded as block copies at exactly (−128, 0) and the patch itself intra (lossless); the rule, kept only when strictly
+  cheaper (a tie keeps the frame without); off screen content, no trial; the partition search's self-check, every
+  block's decided cost its coded cost; the leaf witness, two pictures that failed without its fix.
+- `make conformance`. Nine `_icons` cases in every format, lossless, 128-sample superblocks, an odd size, and
+  deciding everything on a panned clip: each decodes in aomdec and dav1d to drishti's reconstruction, its inter frames
+  too. Each case's trial is held by `cut_ref.py --ibc-trials`: the attempt kept is the one whose RD cost is lower, its
+  bits are the temporal unit's and its error is aomdec's picture's. Two RD cases gate the gain (the icons, bar −20;
+  testsrc2 at 352x288, bar −2). The acceptance cases are unchanged: on their clips intra block copy changes no
+  stream.
+- 55 mutants: 43 killed, 9 equivalent, 3 at exact or near ties the suite cannot build.
+
+**Gates:**
+- `make test`: 57 suites, 39,916 assertions (+119: the new `av1_enc_ibc`), in 683 s. Alone, `av1_enc_ibc` runs in
+  58 s at a peak of 0.14 GB.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: 9066 matched / 0 known-gap / 0 regressed (+60: the nine intra block copy cases, 28 frames, 9
+  summaries and a lossless check; the two RD cases, 20 frames and a summary each), in 155 minutes.
+
 ### Added — 0.8.10 bite 7: palettes — screen content tools, and each block's palette decided by RD
 
 drishti has decoded palette blocks since 0.8.2 and now codes them. At 0.8.9's acceptance, palette and intra block copy
@@ -59,9 +149,10 @@ bug: a grid one block kind leaves to the per-frame zero goes stale under the sea
 | the same | `aomenc --rt --cpu-used=8` | −71.40% (−60.45%) |
 | natural pictures, the same (`786431`) | `aomenc --cpu-used=8` / `--rt` | +14.80% / −29.78% (unchanged: not screen content) |
 
-drishti now beats `aomenc --cpu-used=8` on testsrc2, aomenc's palettes and intra block copy against drishti's palettes
-alone. Deciding everything on testsrc2, palettes made the five encodes faster, 684 s against 896 s: a palette block
-often codes skip, and the partition search stops below one.
+drishti now beats `aomenc --cpu-used=8` on testsrc2, palettes against palettes (aomenc at that speed searches no intra
+block copy — bite 8 found it: libaom turns it off from good-quality speed 3). Deciding everything on testsrc2, palettes
+made the five encodes faster, 684 s against 896 s: a palette block often codes skip, and the partition search stops
+below one.
 
 **Held by:**
 - **`tests/av1_enc_pal.tcyr`** (new, 282 assertions; 30 s, a peak of 0.13 GB):

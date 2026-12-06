@@ -25,10 +25,11 @@
 #                              little-endian at 10 / 12
 #   OUT  build/enc-out.ivf     the encoded stream: an IVF file, one temporal unit per picture
 #   stdout: "MODES y=<n> uv=<n> cfl=<cells> ymask=<bits> txsizes=<n> txtypes=<cells> bsizes=<n> sct=<0|1>
-#     paly=<cells> paluv=<cells>" (what the decoder reads in the stream: how many distinct luma / chroma modes, the CfL
-#     cells, the luma modes as a bit mask, how many distinct luma transform sizes, the luma cells not DCT_DCT, how many
-#     distinct block sizes, allow_screen_content_tools, the cells with a luma and with a chroma palette; of the key
-#     frame; bite 7 the last three),
+#     paly=<cells> paluv=<cells> ibc=<0|1> ibcells=<cells>" (what the decoder reads in the stream: how many distinct
+#     luma / chroma modes, the CfL cells, the luma modes as a bit mask, how many distinct luma transform sizes, the luma
+#     cells not DCT_DCT, how many distinct block sizes, allow_screen_content_tools, the cells with a luma and with a
+#     chroma palette, allow_intrabc and the cells of an intra block copy; of the key frame; bite 7 sct, paly and paluv,
+#     bite 8 the last two),
 #     with FRAMES > 1 "INTER frames=<n> cells=<n> inter=<n> globalmv=<n> nearest=<n> near=<n> newmv=<n> moving=<n>
 #     subpel=<n> last=<n> last2=<n> last3=<n> golden=<n> skip=<n> bsizes=<n> comp=<n> masked=<n> distwtd=<n> ii=<n>
 #     filt=<n> lf=<n> cdef=<n> lr=<n> lrw=<n> lrs=<n> lrsw=<n> obmc=<n> warp=<n>"
@@ -53,7 +54,9 @@
 #     discarded (RC 3: it would have run the buffer dry; bite 5) — again what a replay needs and no stream carries,
 #     and "KEY trial pic=<k> q=<q> inter_bits=<n> inter_sse=<n> key_bits=<n> key_sse=<n> kept=<1|0>" for each picture
 #     coded as a key frame too (DECIDE 262144, a scene cut; bite 6): the qindex both attempts were coded at (before any
-#     CBR recode), their bits and squared errors, and 1 when the key frame was kept,
+#     CBR recode), their bits and squared errors, and 1 when the key frame was kept, and "IBC trial pic=<k> q=<q>
+#     no_bits=<n> no_sse=<n> ibc_bits=<n> ibc_sse=<n> kept=<1|0>" for each key frame coded with intra block copy too
+#     (DECIDE 1048576; bite 8): the same for the attempts without and with it, 1 when the one with it was kept,
 #     "RD sse=<n> samples=<n> peak=<n> inter_sse=<n> inter_samples=<n> inter_size=<n>" (the reconstructions' squared
 #     error over every visible sample of every plane of every picture, the sample count, the largest sample value: a
 #     PSNR; then the same over the pictures after the first, and the bytes of their temporal units: the inter frames'
@@ -170,6 +173,8 @@ fn ec_modes(tu, n, w, h, has_uv): i64 {
     var pc = av1_tile_palctx(tile);
     var npy = 0;
     var npuv = 0;
+    var nibc = 0;
+    var grid = load64(tile + AV1TILE_MVGRID);   # an intrabc key frame's (the inter lane's); 0 on the intra lane
     var rows = (h + 3) >> 2;
     var cols = (w + 3) >> 2;
     var r = 0;
@@ -185,6 +190,11 @@ fn ec_modes(tu, n, w, h, has_uv): i64 {
             if (av1_grid_get(tile, AV1TILE_TXTYPES, r, c) != AV1_DCT_DCT) { ntt = ntt + 1; }
             if (av1_pal_size_at(pc, 0, r, c) != 0) { npy = npy + 1; }
             if (av1_pal_size_at(pc, 1, r, c) != 0) { npuv = npuv + 1; }
+            if (grid != 0) {
+                if (load64(av1_mv_grid_cell(grid, load64(tile + AV1TILE_FMI_COLS), r, c) + AV1MIR_ISINTER) != 0) {
+                    nibc = nibc + 1;
+                }
+            }
             c = c + 1;
         }
         r = r + 1;
@@ -220,6 +230,10 @@ fn ec_modes(tu, n, w, h, has_uv): i64 {
     ec_putn(npy);
     ec_puts(" paluv=");
     ec_putn(npuv);
+    ec_puts(" ibc=");
+    ec_putn(av1_tile_allow_intrabc(tile));
+    ec_puts(" ibcells=");
+    ec_putn(nibc);
     ec_puts("\n");
     return 0;
 }
@@ -623,6 +637,23 @@ fn main(): i64 {
             ec_putn(kks);
             ec_puts(" kept=");
             ec_putn(av1_encoder_last_key(enc));
+            ec_puts("\n");
+        }
+        if (av1_encoder_ibc_trial(enc, &kq, &kib, &kis, &kkb, &kks)) {
+            ec_puts("IBC trial pic=");
+            ec_putn(f);
+            ec_puts(" q=");
+            ec_putn(kq);
+            ec_puts(" no_bits=");
+            ec_putn(kib);
+            ec_puts(" no_sse=");
+            ec_putn(kis);
+            ec_puts(" ibc_bits=");
+            ec_putn(kkb);
+            ec_puts(" ibc_sse=");
+            ec_putn(kks);
+            ec_puts(" kept=");
+            ec_putn(av1_encoder_last_ibc(enc));
             ec_puts("\n");
         }
         if (dr_ivf_write_frame(iw, tu, tn, f) != DR_OK) { ec_puts("SUMMARY write-failed\n"); return 1; }
