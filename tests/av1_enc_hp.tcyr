@@ -1,0 +1,449 @@
+# tests/av1_enc_hp.tcyr — EIGHTH-SAMPLE motion vectors in the encoder (AV1ENC_DECIDE_HP, src/av1_enc.cyr; 0.8.10
+# bite 9): an inter frame below qindex 128 codes allow_high_precision_mv (libaom's HIGH_PRECISION_MV_QTHRESH rule,
+# av1/encoder/mv_prec.c), and the motion search refines its vectors to eighth samples there.
+#
+# THE RULE, at its edge: qindex 127 codes it and 128 does not; without the bit nothing does; the key frame never; a
+# qindex moved between pictures moves it. Where the rule says no, the stream is the encoder's without the bit, byte for
+# byte. THE SEARCH, by construction: a picture that IS the decoder's own prediction off its reference's reconstruction
+# at an eighth-sample vector has that vector's prediction exactly (as tests/av1_enc_inter.tcyr builds its quarter-sample
+# answers), so every block must find it and skip — and without the bit no block can code it. THE RATE ESTIMATE by hand
+# from 5.11.32 read_mv_component. Every stream decodes to the encoder's reconstruction (aomdec and dav1d agree in make
+# conformance), in every format, depth and superblock size.
+include "src/main.cyr"
+
+var Hp_Sb = 0;        # the superblock size of every encode below: 0 = 64x64, 1 = 128x128
+enum HpConst { HP_MAX = 8; }
+var Hp_Tus = 0;       # HP_MAX temporal unit pointers of the last hp_run (copies)
+var Hp_Lens = 0;      # their lengths
+var Hp_Recs = 0;      # their reconstructions (copies)
+
+# ---- pictures ----
+# the texture at luma position (X, Y) of plane p at bit depth bd: tests/av1_enc_inter.tcyr's smooth bowl with a cross
+# term, which a SAD descends, plus a fixed small noise per position (-2..2), so that only the true vector predicts a
+# block exactly; scaled to bd
+fn hp_tex(p, X, Y, bd): i64 {
+    var v = 40 + ((((X - 30) * (X - 30)) + (2 * (Y - 20) * (Y - 20)) + (X * Y)) >> 5);
+    if (p > 0) { v = 80 + (p * 20) + ((((X - 20) * (X - 20)) + ((Y - 10) * (Y - 10))) >> 5); }
+    var hsh = (((X * 73856093) ^ (Y * 19349663) ^ (p * 83492791)) >> 7) & 1023;
+    v = v + ((hsh % 5) - 2);
+    if (v > 255) { v = 255; }
+    if (v < 0) { v = 0; }
+    return v << (bd - 8);
+}
+# a w x h picture of the texture (np planes, subsampling subx / suby, depth bd)
+fn hp_pic(w, h, np, subx, suby, bd): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, np, subx, suby, bd, 8, &e);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < np) {
+        var sx = 0;
+        var sy = 0;
+        if (p > 0) { sx = subx; sy = suby; }
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                dr_frame_set(f, p, x, y, hp_tex(p, x << sx, y << sy, bd));
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# the decoder's own prediction (av1_mc_pred_block, the regular filter) of every visible sample of ref at the 1/8-sample
+# vector (mvr, mvc), as a new picture of ref's format
+fn hp_mc_picture(ref, mvr, mvc): i64 {
+    var e = 0;
+    var f = dr_frame_new(dr_frame_width(ref), dr_frame_height(ref), dr_frame_num_planes(ref), dr_frame_subx(ref),
+      dr_frame_suby(ref), dr_frame_bit_depth(ref), 8, &e);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < dr_frame_num_planes(f)) {
+        var pw = dr_frame_plane_width(f, p);
+        var ph = dr_frame_plane_height(f, p);
+        var y = 0;
+        while (y < ph) {
+            var x = 0;
+            while (x < pw) {
+                if (av1_mc_pred_block(f, ref, p, x, y, av1_min(16, pw - x), av1_min(16, ph - y), mvr, mvc,
+                    AV1_EIGHTTAP, AV1_EIGHTTAP) != DR_OK) { return 0; }
+                x = x + 16;
+            }
+            y = y + 16;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# every visible sample of a and b equal (same format): 1, else 0
+fn hp_same(a, b): i64 {
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+
+# ---- encoding and decoding ----
+# keep picture k's temporal unit and reconstruction (the encoder's are valid until its next call: 0.8.10)
+fn hp_keep(k, tu, len, rec): i64 {
+    var e = 0;
+    var tc = dr_alloc(len);
+    var rc = dr_frame_clone(rec, &e);
+    if ((tc == 0) || (rc == 0)) { return 0 - 1; }
+    dr_copy(tc, tu, len);
+    store64(Hp_Tus + (k * 8), tc);
+    store64(Hp_Lens + (k * 8), len);
+    store64(Hp_Recs + (k * 8), rc);
+    return 0;
+}
+# one encoder at q deciding decide in blocks from bs: picture a, then the decoder's prediction off a's
+# RECONSTRUCTION at (mvr, mvc) (exact by construction) — or, with mvr = mvc = 0 - 1000, srcb as given. 0, or the step
+# that failed
+fn hp_pair(a, srcb, mvr, mvc, q, bs, decide): i64 {
+    var e = 0;
+    var enc = av1_encoder_new(q, bs, Hp_Sb, decide, &e);
+    if (enc == 0) { return 1; }
+    var len = 0;
+    var rec = 0;
+    var tu = av1_encoder_encode(enc, a, &len, &rec, &e);
+    if ((tu == 0) || (hp_keep(0, tu, len, rec) != 0)) { return 2; }
+    var b = srcb;
+    if ((mvr != (0 - 1000)) || (mvc != (0 - 1000))) { b = hp_mc_picture(load64(Hp_Recs), mvr, mvc); }
+    if (b == 0) { return 3; }
+    tu = av1_encoder_encode(enc, b, &len, &rec, &e);
+    if ((tu == 0) || (hp_keep(1, tu, len, rec) != 0)) { return 4; }
+    return 0;
+}
+# the n kept temporal units decoded one at a time by a streaming decoder: 0 when every output IS the encoder's
+# reconstruction, else the picture that is not, plus 1
+fn hp_decode(n): i64 {
+    var dec = av1_decoder_new(0);
+    if (dec == 0) { return 99; }
+    var k = 0;
+    while (k < n) {
+        var de = 0;
+        var out = av1_decoder_decode(dec, load64(Hp_Tus + (k * 8)), load64(Hp_Lens + (k * 8)), &de);
+        if ((out == 0) || (de != DR_OK) || (hp_same(out, load64(Hp_Recs + (k * 8))) == 0)) { return k + 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# what the decoder reads in kept picture k (pictures 0..k parsed in order): its allow_high_precision_mv, and of its
+# MI cells how many, how many skip, how many an inter block whose Mv[ 0 ] is (Hp_Want_R, Hp_Want_C), and how many an
+# inter block with an odd (eighth-sample) component in either vector
+var Hp_Hp = 0;
+var Hp_Cells = 0;
+var Hp_Skip = 0;
+var Hp_Hit = 0;
+var Hp_Eighth = 0;
+var Hp_Want_R = 0;
+var Hp_Want_C = 0;
+fn hp_read(k): i64 {
+    var refs = av1_ref_state_new();
+    var dpb = av1_dpb_new();
+    var seq = 0;
+    var j = 0;
+    while (j <= k) {
+        var tu = load64(Hp_Tus + (j * 8));
+        var it = av1_obu_iter_init(tu, load64(Hp_Lens + (j * 8)));
+        var t = 0;
+        var off = 0;
+        var sz = 0;
+        while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+            var e = 0;
+            if (t == AV1_OBU_SEQUENCE_HEADER) { seq = av1_seq_parse(tu + off, sz, &e); }
+            if (t == AV1_OBU_FRAME) {
+                var fh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, tu + off, sz, &e);
+                if (fh == 0) { return 0 - 1; }
+                var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
+                var fdc = av1_frame_dec_new(seq, fh, &e);
+                if (fdc == 0) { return 0 - 1; }
+                av1_frame_dec_set_inter(fdc, dpb, refs);
+                if (av1_frame_dec_group(fdc, tu + off + hb, sz - hb, &e) < 1) { return 0 - 1; }
+                if (j == k) {
+                    var tile = av1_frame_dec_tile0(fdc);
+                    Hp_Hp = av1_fh_allow_high_precision_mv(fh);
+                    Hp_Cells = 0;
+                    Hp_Skip = 0;
+                    Hp_Hit = 0;
+                    Hp_Eighth = 0;
+                    var grid = load64(tile + AV1TILE_MVGRID);   # 0 on a key frame's (intra) tile
+                    var r = 0;
+                    while (r < av1_fh_mi_rows(fh)) {
+                        var c = 0;
+                        while (c < av1_fh_mi_cols(fh)) {
+                            Hp_Cells = Hp_Cells + 1;
+                            Hp_Skip = Hp_Skip + av1_grid_get(tile, AV1TILE_SKIPS, r, c);
+                            if ((grid != 0) && (av1_grid_get(tile, AV1TILE_REF0S, r, c) > AV1_INTRA_FRAME)) {
+                                var cell = av1_mv_grid_cell(grid, av1_fh_mi_cols(fh), r, c);
+                                var mr = load64(cell + AV1MIR_MV0ROW);
+                                var mc = load64(cell + AV1MIR_MV0COL);
+                                if ((mr == Hp_Want_R) && (mc == Hp_Want_C)) { Hp_Hit = Hp_Hit + 1; }
+                                var odd = (mr | mc) & 1;
+                                if (load64(cell + AV1MIR_REF1) >= AV1_LAST_FRAME) {
+                                    odd = odd | ((load64(cell + AV1MIR_MV1ROW) | load64(cell + AV1MIR_MV1COL)) & 1);
+                                }
+                                Hp_Eighth = Hp_Eighth + odd;
+                            }
+                            c = c + 1;
+                        }
+                        r = r + 1;
+                    }
+                }
+                var fr = av1_frame_dec_finish(fdc, &e);
+                if (fr == 0) { return 0 - 1; }
+                av1_dpb_update(dpb, refs, seq, fh, fr);
+            }
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# the rate estimate, by hand from 5.11.32 read_mv_component: a non-zero component spends its sign, its class, the
+# class's offset bits (one per doubling past the first) and the fraction's two bits — and with high precision the
+# eighth bit too. 3 + floor( log2( |d| / 2 ) ) without it (av1_enc_mv_bits), 4 + floor( log2( Max( 1, |d| / 2 ) ) )
+# with: an odd |d| below 2 costs what 2 does.
+# ================================================================
+fn test_hp_bits() {
+    assert_eq(av1_enc_mv_bits_hp(0, 1), 1, "0 with high precision: 1");
+    assert_eq(av1_enc_mv_bits_hp(1, 1), 4, "1 (an eighth sample): 4");
+    assert_eq(av1_enc_mv_bits_hp(0 - 1, 1), 4, "-1: 4 (the sign is a bit either way)");
+    assert_eq(av1_enc_mv_bits_hp(2, 1), 4, "2: 4");
+    assert_eq(av1_enc_mv_bits_hp(3, 1), 4, "3: 4");
+    assert_eq(av1_enc_mv_bits_hp(4, 1), 5, "4: 5 (|d| / 2 = 2: log2 1)");
+    assert_eq(av1_enc_mv_bits_hp(5, 1), 5, "5: 5");
+    assert_eq(av1_enc_mv_bits_hp(16, 1), 7, "16: 7 (8: log2 3)");
+    assert_eq(av1_enc_mv_bits_hp(0 - 33, 1), 8, "-33: 8 (16: log2 4)");
+    # without high precision, av1_enc_mv_bits's estimate exactly
+    assert_eq(av1_enc_mv_bits_hp(0, 0), 1, "0 without: 1");
+    assert_eq(av1_enc_mv_bits_hp(2, 0), 3, "2 without: 3");
+    assert_eq(av1_enc_mv_bits_hp(0 - 6, 0), 4, "-6 without: 4");
+    assert_eq(av1_enc_mv_bits_hp(32, 0), 7, "32 without: 7");
+    # the search's cost: the SAD and spb per estimated bit of each component's difference
+    assert_eq(av1_enc_me_cost(100, 5, 0 - 3, 4, 0 - 3, 7, 1), 100 + (7 * (4 + 1)), "(5, -3) against (4, -3), hp");
+    assert_eq(av1_enc_me_cost(100, 6, 0 - 2, 4, 0 - 2, 7, 0), 100 + (7 * (3 + 1)), "(6, -2) against (4, -2), no hp");
+}
+
+# ================================================================
+# the frame's rule: allow_high_precision_mv on an inter frame whose base_q_idx is below AV1ENC_HP_QTHRESH (128), with
+# AV1ENC_DECIDE_HP; never on a key frame (the syntax has no such bit there)
+# ================================================================
+fn hp_rule_case(q, decide): i64 {
+    var a = hp_pic(64, 48, 3, 1, 1, 8);
+    if (hp_pair(a, 0, 6, 0 - 10, q, 6, decide) != 0) { return 0 - 1; }
+    if (hp_decode(2) != 0) { return 0 - 2; }
+    if (hp_read(0) != 0) { return 0 - 3; }
+    if (Hp_Hp != 0) { return 0 - 4; }      # the key frame: never
+    if (hp_read(1) != 0) { return 0 - 3; }
+    return Hp_Hp;
+}
+fn test_hp_rule() {
+    var md = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_HP;
+    assert_eq(hp_rule_case(127, md), 1, "qindex 127 with the bit: the inter frame allows high precision");
+    assert_eq(hp_rule_case(128, md), 0, "qindex 128: it does not (libaom's HIGH_PRECISION_MV_QTHRESH)");
+    assert_eq(hp_rule_case(40, AV1ENC_DECIDE_MOTION), 0, "qindex 40 without the bit: it does not");
+    assert_eq(hp_rule_case(1, AV1ENC_DECIDE_HP), 1, "the bit without the motion search: the frame still allows it");
+    # a qindex moved between pictures moves it: 120, 130, 127, 128 after the key frame at 120
+    var e = 0;
+    var enc = av1_encoder_new(120, 6, Hp_Sb, md, &e);
+    var a = hp_pic(64, 48, 3, 1, 1, 8);
+    var qs[40];   # 40 bytes: five qindexes
+    store64(&qs, 120);
+    store64(&qs + 8, 120);
+    store64(&qs + 16, 130);
+    store64(&qs + 24, 127);
+    store64(&qs + 32, 128);
+    var k = 0;
+    var ok = 1;
+    while (k < 5) {
+        av1_encoder_set_qindex(enc, load64(&qs + (k * 8)));
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(enc, a, &len, &rec, &e);
+        if ((tu == 0) || (hp_keep(k, tu, len, rec) != 0)) { ok = 0; }
+        k = k + 1;
+    }
+    assert_eq(ok, 1, "five pictures encoded at qindex 120, 120, 130, 127, 128");
+    assert_eq(hp_decode(5), 0, "and decode to the reconstructions");
+    assert_eq(hp_read(1), 0, "picture 1 reads");
+    assert_eq(Hp_Hp, 1, "picture 1 at 120: high precision");
+    assert_eq(hp_read(2), 0, "picture 2 reads");
+    assert_eq(Hp_Hp, 0, "picture 2 at 130: none");
+    assert_eq(hp_read(3), 0, "picture 3 reads");
+    assert_eq(Hp_Hp, 1, "picture 3 at 127: high precision");
+    assert_eq(hp_read(4), 0, "picture 4 reads");
+    assert_eq(Hp_Hp, 0, "picture 4 at 128: none");
+}
+
+# where the rule says no, the stream is the encoder's without the bit, byte for byte: at qindex 128 and 200, three
+# pictures moving by eighth samples, deciding the motion, the references and the motion modes
+fn hp_stream(q, decide): i64 {
+    var e = 0;
+    var enc = av1_encoder_new(q, 6, Hp_Sb, decide, &e);
+    if (enc == 0) { return 0 - 1; }
+    var a = hp_pic(64, 48, 3, 1, 1, 8);
+    var k = 0;
+    while (k < 3) {
+        var src = a;
+        if (k > 0) { src = hp_mc_picture(a, 0 - (3 * k), 5 * k); }
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(enc, src, &len, &rec, &e);
+        if ((tu == 0) || (hp_keep(k, tu, len, rec) != 0)) { return 0 - 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+fn hp_streams_eq(q, d0, d1): i64 {
+    if (hp_stream(q, d0) != 0) { return 0 - 1; }
+    var t0 = dr_alloc(HP_MAX * 8);
+    var l0 = dr_alloc(HP_MAX * 8);
+    var k = 0;
+    while (k < 3) {
+        store64(t0 + (k * 8), load64(Hp_Tus + (k * 8)));
+        store64(l0 + (k * 8), load64(Hp_Lens + (k * 8)));
+        k = k + 1;
+    }
+    if (hp_stream(q, d1) != 0) { return 0 - 1; }
+    k = 0;
+    while (k < 3) {
+        var n = load64(l0 + (k * 8));
+        if (n != load64(Hp_Lens + (k * 8))) { return 0; }
+        var i = 0;
+        while (i < n) {
+            if (load8(load64(t0 + (k * 8)) + i) != load8(load64(Hp_Tus + (k * 8)) + i)) { return 0; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return 1;
+}
+fn test_hp_same() {
+    var d = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_MOTION_MODE;
+    assert_eq(hp_streams_eq(128, d, d | AV1ENC_DECIDE_HP), 1, "qindex 128: with the bit, the stream without, exactly");
+    assert_eq(hp_streams_eq(200, d, d | AV1ENC_DECIDE_HP), 1, "qindex 200: the same");
+    assert_eq(hp_streams_eq(100, d, d | AV1ENC_DECIDE_HP), 0, "qindex 100: the bit changes the stream");
+}
+
+# ================================================================
+# the search, by construction: picture 1 IS the decoder's prediction off picture 0's reconstruction at an eighth-sample
+# vector, at qindex 100 (high precision); every block must find it and skip, and the inter frame reconstruct it exactly
+# ================================================================
+fn hp_known_case(mvr, mvc, decide): i64 {
+    var a = hp_pic(64, 48, 3, 1, 1, 8);
+    if (hp_pair(a, 0, mvr, mvc, 100, 6, decide) != 0) { return 1; }
+    if (hp_decode(2) != 0) { return 2; }
+    Hp_Want_R = mvr;
+    Hp_Want_C = mvc;
+    if (hp_read(1) != 0) { return 3; }
+    return 0;
+}
+fn test_hp_known() {
+    var md = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_HP;
+    # (5, -11): an eighth from each of the quarter-sample points around it, three eighths from the whole sample (8, -8)
+    assert_eq(hp_known_case(5, 0 - 11, md), 0, "(5, -11) at q100 with the bit: encodes, decodes, reads");
+    assert_eq(Hp_Hp, 1, "...the frame allows high precision");
+    assert_eq(Hp_Cells, 192, "64x48: 16 x 12 MI cells");
+    assert_eq(Hp_Hit, 192, "...every cell's vector is (5, -11)");
+    assert_eq(Hp_Eighth, 192, "...every cell an eighth-sample vector");
+    assert_eq(Hp_Skip, 192, "...every block skip: the prediction is the picture");
+    assert_eq(hp_same(load64(Hp_Recs + 8), hp_mc_picture(load64(Hp_Recs), 5, 0 - 11)), 1,
+      "...and the inter frame reconstructs the picture exactly");
+    # without the bit no block can code it: the same pictures, quarter samples only
+    assert_eq(hp_known_case(5, 0 - 11, AV1ENC_DECIDE_MOTION), 0, "(5, -11) without the bit: encodes, decodes, reads");
+    assert_eq(Hp_Hp, 0, "...no high precision");
+    assert_eq(Hp_Hit, 0, "...no cell's vector is (5, -11)");
+    assert_eq(Hp_Eighth, 0, "...nor any eighth-sample vector");
+    assert_eq(hp_same(load64(Hp_Recs + 8), hp_mc_picture(load64(Hp_Recs), 5, 0 - 11)), 0,
+      "...and the inter frame does not reconstruct the picture exactly (at q100 its error may still skip)");
+    # an odd row with an even column, negative rows, and a vector past a whole sample on both axes
+    assert_eq(hp_known_case(0 - 3, 6, md), 0, "(-3, 6): encodes, decodes, reads");
+    assert_eq(Hp_Hit, 192, "...every cell's vector is (-3, 6)");
+    assert_eq(Hp_Skip, 192, "...every block skip");
+    assert_eq(hp_known_case(13, 0 - 1, md), 0, "(13, -1): encodes, decodes, reads");
+    assert_eq(Hp_Hit, 192, "...every cell's vector is (13, -1)");
+    assert_eq(Hp_Skip, 192, "...every block skip");
+    # and in 128x128 superblocks
+    Hp_Sb = 1;
+    assert_eq(hp_known_case(5, 0 - 11, md), 0, "(5, -11) in 128x128 superblocks: encodes, decodes, reads");
+    assert_eq(Hp_Hit, 192, "...every cell's vector is (5, -11)");
+    Hp_Sb = 0;
+}
+
+# ================================================================
+# every format, depth and superblock size, deciding the motion, the references, compound, the motion modes and the
+# partition from 8x8 with the bit at qindex 60: the texture, then the decoder's prediction at (5, -11) off its
+# reconstruction — every picture decodes to its reconstruction, and the inter frame allows high precision and codes
+# (5, -11) in every cell, whatever block sizes the search took (off the SOURCE instead the answer is not exact at q60,
+# and the partition search rightly takes one 64x64 block at a quarter-sample vector). Not that it reconstructs the
+# picture exactly: where a block reaches past the picture's edge, the residual of its samples outside, which the
+# prediction does not match, is coded too and reaches the samples inside
+# ================================================================
+fn hp_seq_case(w, h, np, subx, suby, bd, sb128): i64 {
+    Hp_Sb = sb128;
+    var a = hp_pic(w, h, np, subx, suby, bd);
+    var d = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_MOTION_MODE
+    | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_HP;
+    var r = hp_pair(a, 0, 5, 0 - 11, 60, 3, d);
+    Hp_Sb = 0;
+    if (r != 0) { return r; }
+    if (hp_decode(2) != 0) { return 10; }
+    Hp_Want_R = 5;
+    Hp_Want_C = 0 - 11;
+    if (hp_read(1) != 0) { return 11; }
+    if (Hp_Hp != 1) { return 12; }
+    if ((Hp_Hit != Hp_Cells) || (Hp_Eighth != Hp_Cells)) { return 13; }
+    return 0;
+}
+fn test_hp_sequences() {
+    assert_eq(hp_seq_case(64, 48, 3, 1, 1, 8, 0), 0, "4:2:0 8-bit 64x48");
+    assert_eq(hp_seq_case(61, 37, 3, 1, 1, 8, 0), 0, "4:2:0 8-bit 61x37 (a multiple of nothing)");
+    assert_eq(hp_seq_case(48, 40, 3, 0, 0, 10, 0), 0, "4:4:4 10-bit 48x40");
+    assert_eq(hp_seq_case(48, 40, 3, 1, 0, 12, 0), 0, "4:2:2 12-bit 48x40");
+    assert_eq(hp_seq_case(48, 40, 1, 1, 1, 8, 0), 0, "monochrome 8-bit 48x40");
+    assert_eq(hp_seq_case(72, 40, 3, 1, 1, 8, 1), 0, "4:2:0 8-bit 72x40 in 128x128 superblocks");
+}
+
+fn test_hp_refusal() {
+    var e = 0;
+    assert(av1_encoder_new(40, 6, 0, AV1ENC_DECIDE_HP, &e) != 0, "decide 2097152 (eighth-sample vectors) accepted");
+    assert_eq(av1_encoder_new(40, 6, 0, 4194304, &e), 0, "decide 4194304 (no such decision) refused");
+    assert_eq(e, DR_ERR_BOUNDS, "...BOUNDS");
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (av1_tables_init() != DR_OK) { return 1; }
+    Hp_Tus = dr_alloc(HP_MAX * 8);
+    Hp_Lens = dr_alloc(HP_MAX * 8);
+    Hp_Recs = dr_alloc(HP_MAX * 8);
+    test_group("the search's rate estimate with high precision, by hand from 5.11.32");
+    test_hp_bits();
+    test_group("the frame's rule: below qindex 128 with the bit, never a key frame, following the qindex");
+    test_hp_rule();
+    test_group("where the rule says no, the stream without the bit, byte for byte");
+    test_hp_same();
+    test_group("the search: eighth-sample answers by construction, found by every block; without the bit none");
+    test_hp_known();
+    test_group("every format, depth and superblock size decodes to its reconstruction");
+    test_hp_sequences();
+    test_group("the refusals");
+    test_hp_refusal();
+    return assert_summary();
+}

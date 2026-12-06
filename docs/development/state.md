@@ -7,9 +7,25 @@
 ## Version
 
 **0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14`, bite
-4 as `6adc98c`, bite 5 as `6eb8572`, bite 6 as `c3f7d57` and bite 7 as `ee1f2ff` (their gates filled in
-afterwards); bite 8 landed 2026-12-05, uncommitted until the user commits; no version bump; outcome: a target bitrate is
-HIT, roadmap table).
+4 as `6adc98c`, bite 5 as `6eb8572`, bite 6 as `c3f7d57`, bite 7 as `ee1f2ff` and bite 8 as `21b2c14` (their gates
+filled in afterwards); bite 9 landed 2026-12-05, uncommitted until the user commits; no version bump; outcome: a
+target bitrate is HIT, roadmap table).
+- Bite 9, **the natural-motion gap measured on libaom, and eighth-sample motion vectors** (`AV1ENC_DECIDE_HP`, 2097152;
+  everything is 4194303). `scripts/departures.py` (+ `departures-libaom.patch`, switches on a copy of ref/aom) puts
+  libaom's good-quality speed 6 through drishti's departures one at a time on six natural clips: with all of them libaom
+  codes the acceptance clip +12.22% (drishti +14.80%); given back one at a time, trellis −2.86% mean, eighth-sample
+  vectors −2.28%, a local warp's NEWMV searched again −1.41% (−3.32% on the acceptance clip), global motion −1.16%;
+  extended partitions, 4x4 blocks and the dual filter 0. Eighth-sample vectors closed: libaom's rule (an inter frame
+  below qindex 128), an eighth-sample step in the search, its rate estimate, and the half- and quarter-sample bests
+  NEWMV trials too (with the eighth-sample vector alone they gained nothing deciding everything: the filter search had
+  bought most of what they give). −1.85% on the acceptance clip, −1.53% soccer, −1.53% bus, −0.10% the testsrc2 pan;
+  acceptance natural +12.53% / −31.35%, testsrc2 −8.01% / −71.40%. `enc-check` reports `hp` / `eighth`, the vector probe
+  each frame's `allow_high_precision_mv`; `rdcase` reuses a curve for either configuration. Suite `av1_enc_hp` 61; 19
+  mutants, 12 killed, 3 equivalent, 4 held by conformance (checked). Next: trellis.
+  Gates: make test 58 suites 39,977 (658 s; `av1_enc_hp` alone 2 s, 0.13 GB); fuzz 7,429; bench / vet / lint /
+  fmt / version-check / distlib --check OK; dist regenerated; conformance 8639/0/0/0 in 184 min (−427: +71 the ten
+  eighth-sample cases, +92 the two RD cases, −30 the acceptance reusing their curves, −560 the 22 curves no longer
+  encoded twice; two cases the full run refused as vacuous, replaced, and the replacements run alone).
 - Bite 8, **intra block copy: a key frame coded with it too and kept by RD, each block's vector by RD**
   (`AV1ENC_DECIDE_INTRABC`, 1048576; everything is 2097151). A key frame libaom's `estimate_screen_content` allows it
   on is coded again with `allow_intrabc` (filters off) and kept when its whole-picture RD cost at the key frame
@@ -2126,13 +2142,15 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > ladder measured NOT to pay in drishti or in libaom on these clips, so FIXED is the default and rate control starts
 > from a flat qindex), ~~VBR~~ (done, bite 3: ADR 0004, `AV1ENC_RC_VBR`, a reservoir plan over a model fitted to
 > drishti's own rate curves; every reachable target within 0.9% over 64 pictures), ~~CBR and CQ~~ (done, bite 4:
-> libaom's leaky bucket with a hard limit, no underflow through buffers down to 250 ms; CQ a floor). Next: GOP
-> structure and keyframe placement. Added after 0.8.9's
-> acceptance found them: **the encoder's screen-content tools** — palette and intra block copy decided by RD (drishti
-> decodes both but codes neither; most of the synthetic clips' gap to `aomenc --cpu-used=8`; `allow_intrabc` turns
-> the frame's in-loop filters off, so it is a per-frame choice too) — and **the inter gap on natural motion** (+5% to
-> +18% against `aomenc --cpu-used=8`, key frames at parity, the frame structure ruled out, so rate control alone will
-> not close it): measured first, one departure from libaom at a time, then closed where the measurement points.
+> libaom's leaky bucket with a hard limit, no underflow through buffers down to 250 ms; CQ a floor), ~~GOP structure and
+> keyframe placement~~ (done, bite 6: ADR 0005, the interval, a forced key frame and scene cuts by RD). Added after
+> 0.8.9's acceptance found them: ~~**the encoder's screen-content tools**~~ (done: palettes, bite 7; intra block copy,
+> bite 8) and **the inter gap on natural motion** (+5% to +18% against `aomenc --cpu-used=8`, key frames at parity, the
+> frame structure ruled out, so rate control alone will not close it): ~~measured first, one departure from libaom at a
+> time~~ (done, bite 9: `scripts/departures.py`; given back one at a time to libaom with all of drishti's departures,
+> trellis −2.86% mean over six natural clips, eighth-sample vectors −2.28%, a local warp's NEWMV searched again −1.41%,
+> global motion −1.16%), then closed where the measurement points: ~~eighth-sample vectors~~ (done, bite 9). Next:
+> trellis, then the warp's NEWMV and global motion, then the acceptance bar re-set.
 > 0.8.9's encoder is the base: every decision is a `decide` bit, the inter block's RD trials (`av1_enc_inter_decide`,
 > one trial per candidate through the decoder's own prediction and residual), and the frame-level searches
 > (`av1_enc_lf_pick`, `av1_enc_cdef_pick`, `av1_enc_lr_pick`) run on the decoder's own filters. Also open: drishti's

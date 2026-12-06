@@ -74,6 +74,8 @@ enum Av1EncConst {
     AV1ENC_DECIDE_KEYFRAME = 262144; # with 128: a scene cut coded as a key frame, by RD (0.8.10 bite 6; KEY FRAMES)
     AV1ENC_DECIDE_PALETTE = 524288; # with 1, 2 or 128: screen content tools, each block's palette by RD (bite 7)
     AV1ENC_DECIDE_INTRABC = 1048576; # intra block copy: a key frame coded with it too, kept by RD (bite 8)
+    AV1ENC_DECIDE_HP = 2097152;  # with 32: eighth-sample vectors on an inter frame below AV1ENC_HP_QTHRESH (bite 9)
+    AV1ENC_HP_QTHRESH = 128;     # libaom's HIGH_PRECISION_MV_QTHRESH (av1/encoder/mv_prec.h)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_RC_FIXED      = 0;    # av1_encoder_set_rc: every picture at the encoder's qindex (the default)
     AV1ENC_RC_Q          = 1;    # ...each at libaom's AOM_Q ladder around it (av1_rc_ladder_qindex; 0.8.10)
@@ -82,7 +84,7 @@ enum Av1EncConst {
     AV1ENC_RC_CQ         = 4;    # ...never below the encoder's qindex, a quality floor (bite 4)
     AV1ENC_RECODE_MAX    = 8;    # CBR: a picture's attempts discarded at most (av1_rc_recode_q; bite 5)
     AV1ENC_CAND_W        = 144;  # bytes a candidate takes (Av1EncCand)
-    AV1ENC_CAND_MAX      = 56;   # candidates a block tries: 5 for each of 4 references, 6 for each of 5 pairs
+    AV1ENC_CAND_MAX      = 60;   # candidates a block tries: 7 for each of 4 references, 6 for each of 5 pairs
     AV1ENC_ME_RANGE      = 64;   # whole samples the motion search may move from the zero vector, each direction
     AV1ENC_ME_FINE       = 3;    # the exhaustive window around the diamond's best: +-3 whole samples (7 x 7)
     AV1ENC_NODE_CAP      = 400;  # plan nodes one superblock's search can use (341 for 128x128 down to 8x8)
@@ -150,7 +152,7 @@ enum Av1EncCtx {
     AV1EC_GMV     = 280;  # an Av1Mv (16 bytes): the block's global motion vector, then the searched one
     AV1EC_CAND    = 288;  # AV1ENC_CAND_MAX candidates of AV1ENC_CAND_W bytes: an inter block's candidates
     AV1EC_DEC     = 296;  # its decision, a candidate in the same form
-    AV1EC_FMV     = 304;  # an Av1Mv (16 bytes): the motion search's whole-sample best
+    AV1EC_FMV     = 304;  # 3 Av1Mv (48 bytes): the motion search's whole-, quarter- and half-sample bests
     AV1EC_SMV     = 312;  # 13 i64: how many references were searched, then each one's frame and searched vector
     AV1EC_PAL     = 320;  # the palette search's scratch (Av1EncPal; 0.8.10 bite 7), 0 when the encoder decides none
     AV1EC_IBC     = 328;  # intra block copy's (Av1EncIbc; 0.8.10 bite 8), 0 unless the frame allows it
@@ -252,7 +254,7 @@ fn av1_enc_new(src, s, fh, decide, barena, carena): i64 {
     if ((fb == 0) || (st == 0) || (gmv == 0)) { return 0; }
     var cand = dr_alloc(AV1ENC_CAND_MAX * AV1ENC_CAND_W);
     var dec = dr_alloc(AV1ENC_CAND_W);
-    var fmv = dr_alloc(16);
+    var fmv = dr_alloc(48);
     var smvs = dr_alloc(13 * 8);
     if ((cand == 0) || (dec == 0) || (fmv == 0) || (smvs == 0)) { return 0; }
     store64(smvs, 0);
@@ -1820,8 +1822,9 @@ fn av1_enc_block(tile, ec, r, c, bsize, enc, plan, out_leaf, out_j): i64 {
 # av1_enc_inter_refs) gives GLOBALMV, NEARESTMV and NEARMV (RefMvIdx 1) at the vectors the decoder assigns them (5.11.26
 # assign_mv: GlobalMvs, RefStackMv[ 0 ], RefStackMv[ 1 ] from the decoder's own MV stack for that reference,
 # av1_enc_mv_stack), and with AV1ENC_DECIDE_MOTION a motion search off that reference (av1_enc_motion_search) gives
-# NEWMV at its vector, and at its whole-sample best where its sub-sample refinement moved off it. Each is a TRIAL: the
-# residual pass at its reference and vector, its mode info and coeffs( ) costed against the estimator, its
+# NEWMV at its vector, and at its whole-sample best where its sub-sample refinement moved off it (with high precision
+# at its quarter- and half-sample bests too: av1_enc_inter_decide). Each is a TRIAL:
+# the residual pass at its reference and vector, its mode info and coeffs( ) costed against the estimator, its
 # reconstruction's SSE against the source, libaom's RDCOST at the inter-frame multiplier. The coefficient contexts are
 # put back after each, and each trial's prediction, MI cells and reconstruction are overwritten by the next and by the
 # final pass, so every trial starts where the decoder will be. The cheapest is coded; a tie keeps the earlier.
@@ -2095,10 +2098,19 @@ fn av1_enc_mv_bits(d): i64 {
     if (q == 0) { return 1; }
     return 3 + dr_floor_log2(q);
 }
-# The search's cost of the vector (mvr, mvc) with SAD sad against the NEWMV predictor (pr, pc): the SAD and spb per
-# estimated bit of the difference.
-fn av1_enc_me_cost(sad, mvr, mvc, pr, pc, spb): i64 {
-    return sad + (spb * (av1_enc_mv_bits(mvr - pr) + av1_enc_mv_bits(mvc - pc)));
+# The same estimate under allow_high_precision_mv hp (0.8.10 bite 9): with hp a difference may be odd, and every
+# non-zero one also spends the fraction's eighth bit (5.11.32 mv_class0_hp / mv_hp) — 4 + floor( log2( Max( 1, |d| / 2
+# ) ) ), so an eighth sample costs what a quarter does and one bit more.
+fn av1_enc_mv_bits_hp(d, hp): i64 {
+    if ((hp == 0) || (d == 0)) { return av1_enc_mv_bits(d); }
+    var q = d;
+    if (q < 0) { q = 0 - q; }
+    return 4 + dr_floor_log2(av1_max(1, q >> 1));
+}
+# The search's cost of the vector (mvr, mvc) with SAD sad against the NEWMV predictor (pr, pc) under
+# allow_high_precision_mv hp: the SAD and spb per estimated bit of the difference.
+fn av1_enc_me_cost(sad, mvr, mvc, pr, pc, spb, hp): i64 {
+    return sad + (spb * (av1_enc_mv_bits_hp(mvr - pr, hp) + av1_enc_mv_bits_hp(mvc - pc, hp)));
 }
 # A 1/8-sample vector component to the nearest whole sample, halves away from zero (>> is logical: the sign by hand).
 fn av1_enc_round_full(v): i64 {
@@ -2121,11 +2133,14 @@ fn av1_enc_sad_per_bit(bit_depth, qindex): i64 {
 # four-point diamond stalls in a diagonal valley) until none is cheaper — and every whole sample within AV1ENC_ME_FINE
 # of its best, within AV1ENC_ME_RANGE samples, by SAD
 # (av1_enc_sad_full) and the estimated rate; then SUB-SAMPLE
-# refinement around the best, the eight half-sample and then the eight quarter-sample neighbours, by the SAD of the
-# decoder's own MC prediction (av1_enc_sad_sub). The vector, in 1/8 samples and even (quarter-sample precision:
-# allow_high_precision_mv is 0), into out_mv (an Av1Mv), and the whole-sample best before the refinement into out_full:
-# the refinement weighs SAD against estimated bits, the trials weigh the real cost, so both go to them. Returns DR_OK,
-# DR_ERR_BOUNDS for a reference the DPB does not hold, or DR_ERR_OOM from the MC scratch.
+# refinement around the best, the eight half-sample and then the eight quarter-sample neighbours — and, on a frame that
+# allows high precision (allow_high_precision_mv: AV1ENC_DECIDE_HP below AV1ENC_HP_QTHRESH, libaom's rule; 0.8.10 bite
+# 9), the eight eighth-sample neighbours — by the SAD of the decoder's own MC prediction (av1_enc_sad_sub), each rate
+# term av1_enc_mv_bits_hp's. The vector, in 1/8 samples (even without high precision), into out_mv (an Av1Mv), and
+# the whole-sample best before the refinement into out_full (3 Av1Mv), the quarter-sample best before any eighth-sample
+# step after it (out_full + 16; the vector itself without high precision) and the half-sample best after that (out_full
+# + 32): the refinement weighs SAD against estimated bits, the trials weigh the real cost, so they all go to them.
+# Returns DR_OK, DR_ERR_BOUNDS for a reference the DPB does not hold, or DR_ERR_OOM from the MC scratch.
 fn av1_enc_motion_search(tile, ec, r, c, bsize, ref_frame, pr, pc, out_mv, out_full): i64 {
     var src = load64(ec + AV1EC_SRC);
     var frame = load64(tile + AV1TILE_FRAME);
@@ -2135,6 +2150,7 @@ fn av1_enc_motion_search(tile, ec, r, c, bsize, ref_frame, pr, pc, out_mv, out_f
     var filt = av1_fh_interpolation_filter(fh);
     if (filt == AV1_INTERP_SWITCHABLE) { filt = AV1_EIGHTTAP; }   # vectors weighed through the regular filter
     var spb = av1_enc_sad_per_bit(load64(ec + AV1EC_BD), av1_fh_base_q_idx(fh));
+    var hp = av1_fh_allow_high_precision_mv(fh);   # 1: the refinement goes on to eighth samples
     var x0 = c * AV1_MI_SIZE;
     var y0 = r * AV1_MI_SIZE;
     var w = av1_block_width(bsize);
@@ -2153,7 +2169,7 @@ fn av1_enc_motion_search(tile, ec, r, c, bsize, ref_frame, pr, pc, out_mv, out_f
             cy = av1_max(0 - rg, av1_min(rg, av1_enc_round_full(pr)));
         }
         if ((st == 0) || (cx != 0) || (cy != 0)) {
-            var cj = av1_enc_me_cost(av1_enc_sad_full(src, ref, x0, y0, w, h, cx, cy), cy * 8, cx * 8, pr, pc, spb);
+            var cj = av1_enc_me_cost(av1_enc_sad_full(src, ref, x0, y0, w, h, cx, cy), cy * 8, cx * 8, pr, pc, spb, hp);
             var step = 8;
             while (step >= 1) {
                 var moved = 0;
@@ -2171,7 +2187,7 @@ fn av1_enc_motion_search(tile, ec, r, c, bsize, ref_frame, pr, pc, out_mv, out_f
                     if ((k == 3) || (k == 6) || (k == 7)) { ty = cy + step; }
                     if ((tx >= (0 - rg)) && (tx <= rg) && (ty >= (0 - rg)) && (ty <= rg)) {
                         var tj = av1_enc_me_cost(av1_enc_sad_full(src, ref, x0, y0, w, h, tx, ty), ty * 8, tx * 8,
-                          pr, pc, spb);
+                          pr, pc, spb, hp);
                         if (tj < nj) { nj = tj; nx = tx; ny = ty; moved = 1; }
                     }
                     k = k + 1;
@@ -2197,23 +2213,24 @@ fn av1_enc_motion_search(tile, ec, r, c, bsize, ref_frame, pr, pc, out_mv, out_f
         var wx = fx - AV1ENC_ME_FINE;
         while (wx <= (fx + AV1ENC_ME_FINE)) {
             if ((wx >= (0 - rg)) && (wx <= rg) && (wy >= (0 - rg)) && (wy <= rg) && ((wx != fx) || (wy != fy))) {
-                var wj = av1_enc_me_cost(av1_enc_sad_full(src, ref, x0, y0, w, h, wx, wy), wy * 8, wx * 8, pr, pc, spb);
+                var wj = av1_enc_me_cost(av1_enc_sad_full(src, ref, x0, y0, w, h, wx, wy), wy * 8, wx * 8, pr, pc, spb,
+                  hp);
                 if (wj < best_j) { best_j = wj; best_x = wx; best_y = wy; }
             }
             wx = wx + 1;
         }
         wy = wy + 1;
     }
-    # ---- half, then quarter samples, by the decoder's prediction ----
+    # ---- half, then quarter samples (and with hp eighth samples), by the decoder's prediction ----
     var mr = best_y * 8;
     var mc = best_x * 8;
     store64(out_full + AV1MV_ROW, mr);
     store64(out_full + AV1MV_COL, mc);
     var s0 = av1_enc_sad_sub(frame, src, ref, x0, y0, w, h, mr, mc, filt);
     if (s0 < 0) { return DR_ERR_OOM; }
-    var mj = av1_enc_me_cost(s0, mr, mc, pr, pc, spb);
+    var mj = av1_enc_me_cost(s0, mr, mc, pr, pc, spb, hp);
     var sub = 4;
-    while (sub >= 2) {
+    while (sub >= (2 - hp)) {
         var br = mr;
         var bc = mc;
         var i = 0;
@@ -2223,13 +2240,21 @@ fn av1_enc_motion_search(tile, ec, r, c, bsize, ref_frame, pr, pc, out_mv, out_f
             if (i != 4) {
                 var ts = av1_enc_sad_sub(frame, src, ref, x0, y0, w, h, tr, tc, filt);
                 if (ts < 0) { return DR_ERR_OOM; }
-                var tj2 = av1_enc_me_cost(ts, tr, tc, pr, pc, spb);
+                var tj2 = av1_enc_me_cost(ts, tr, tc, pr, pc, spb, hp);
                 if (tj2 < mj) { mj = tj2; br = tr; bc = tc; }
             }
             i = i + 1;
         }
         mr = br;
         mc = bc;
+        if (sub == 4) {
+            store64(out_full + 32 + AV1MV_ROW, mr);   # the half-sample best
+            store64(out_full + 32 + AV1MV_COL, mc);
+        }
+        if (sub == 2) {
+            store64(out_full + 16 + AV1MV_ROW, mr);   # the quarter-sample best, before any eighth-sample step
+            store64(out_full + 16 + AV1MV_COL, mc);
+        }
         sub = sub >> 1;
     }
     store64(out_mv + AV1MV_ROW, mr);
@@ -2526,7 +2551,12 @@ fn av1_enc_mm(tile, ec, r, c, bsize, st, has_chroma, tx_size, cb, out, bj): i64 
 # (RefStackMv[ 0 ]), NEARMV at RefMvIdx 1 (RefStackMv[ 1 ]) from the decoder's MV stack for that reference, and with
 # AV1ENC_DECIDE_MOTION NEWMV at RefMvIdx 0 (its predictor RefStackMv[ 0 ]: 5.11.26 takes position 0 for RefMvIdx 0
 # whatever NumMvFound is) at the searched vector, and at the search's whole-sample best where the refinement moved off
-# it.
+# it — and on a frame with allow_high_precision_mv (0.8.10 bite 9) at its quarter- and half-sample bests too, each
+# where it is none of the vectors before it: the search weighs SAD against estimated bits, and a finer vector a little
+# cheaper there is often dearer in the trial, and is the vector OBMC and local warp take too. Measured deciding
+# everything on natural pictures: the eighth-sample vector alone gained nothing (the switchable filters' search had
+# bought most of the sub-sample sharpening it gives); with the quarter-sample best -0.87% on the acceptance clip, with
+# the half-sample best -1.04%, with both -1.85%.
 fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out_j): i64 {
     var decide = load64(ec + AV1EC_DECIDE);
     var cand = load64(ec + AV1EC_CAND);
@@ -2566,6 +2596,20 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
               || (load64(fmv + AV1MV_COL) != load64(smv + AV1MV_COL))) {
                 ncand = av1_enc_cand_put(cand, ncand, ref, AV1_NEWMV, 0, load64(fmv + AV1MV_ROW),
                   load64(fmv + AV1MV_COL));
+            }
+            # with high precision, the quarter- and half-sample bests too, each where it is none of those before it
+            var qr = load64(fmv + 16 + AV1MV_ROW);
+            var qc = load64(fmv + 16 + AV1MV_COL);
+            var hp = av1_fh_allow_high_precision_mv(load64(tile + AV1TILE_FH));
+            if ((hp != 0) && ((qr != load64(smv + AV1MV_ROW)) || (qc != load64(smv + AV1MV_COL)))
+              && ((qr != load64(fmv + AV1MV_ROW)) || (qc != load64(fmv + AV1MV_COL)))) {
+                ncand = av1_enc_cand_put(cand, ncand, ref, AV1_NEWMV, 0, qr, qc);
+            }
+            var hr = load64(fmv + 32 + AV1MV_ROW);
+            var hc = load64(fmv + 32 + AV1MV_COL);
+            if ((hp != 0) && ((hr != load64(smv + AV1MV_ROW)) || (hc != load64(smv + AV1MV_COL)))
+              && ((hr != load64(fmv + AV1MV_ROW)) || (hc != load64(fmv + AV1MV_COL))) && ((hr != qr) || (hc != qc))) {
+                ncand = av1_enc_cand_put(cand, ncand, ref, AV1_NEWMV, 0, hr, hc);
             }
         }
         ri = ri + 1;
@@ -4247,7 +4291,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 2097152)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 4194304)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -5356,6 +5400,9 @@ fn av1_encoder_frame_header(e, s, k, q, out_err): i64 {
     if (fh == 0) { return 0; }
     var decide = load64(e + AV1E_DECIDE);
     if (av1_fh_tx_mode(fh) != AV1_ONLY_4X4) { store64(fh + AV1FH_TX_MODE, AV1_TX_MODE_LARGEST); }
+    if (((decide & AV1ENC_DECIDE_HP) != 0) && (q < AV1ENC_HP_QTHRESH) && (av1_fh_force_integer_mv(fh) == 0)) {
+        store64(fh + AV1FH_ALLOW_HIGH_PREC_MV, 1);   # EIGHTH-SAMPLE VECTORS (bite 9), above av1_enc_motion_search
+    }
     if (decide & AV1ENC_DECIDE_REFS) { av1_enc_ref_structure(fh, e, k); }
     if (decide & AV1ENC_DECIDE_COMPOUND) { av1_enc_compound_header(fh, e); }
     if (decide & AV1ENC_DECIDE_FILTER) {

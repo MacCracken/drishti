@@ -4,6 +4,109 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 9: the natural-motion gap measured on libaom, and eighth-sample motion vectors
+
+At 0.8.9's acceptance drishti's inter frames of natural pictures trailed `aomenc --cpu-used=8` by +5% to +18% BD-rate,
+with key frames at parity and the frame structure ruled out. The roadmap asked for the gap to be measured before
+anything was closed: libaom put through drishti's departures one at a time.
+
+**The measurement** (`scripts/departures.py`, with `scripts/departures-libaom.patch`). libaom's good-quality speed 6
+(what `--cpu-used=8` codes) is run with each departure from it that drishti has. Six departures are aomenc flags: no
+global motion, no temporal MVs, no extended partitions, no 4x4 blocks, no dual filter, no trellis. Three are switches
+the patch adds to a copy of ref/aom: quarter-sample vectors only, `TX_MODE_LARGEST` on inter frames, and a local
+warp's NEWMV not searched again. Each is scored as `make conformance` scores, on six natural clips from the published
+corpus (the acceptance clip, trees at 352x288 and over 30 pictures, a bus pan, a still hallway, soccer). The patched
+build codes within 0.11% of the system's aomenc 3.15.3.
+- **The departures are most of the gap.** With all of them at once, and drishti's frame structure, libaom codes the
+  acceptance clip +12.22%; drishti is +14.80%, so +2.66% is left between drishti and that libaom. The frame structure
+  alone is −0.13% there, as 0.8.9 found, but +38% on the still hallway, where an alt-ref frame pays.
+- **What closing each would be worth.** This is the encoder with every departure, given one tool back (BD-rate; mean
+  over the six clips):
+
+| given back | the acceptance clip | trees 352x288 | trees, 30 pictures | bus | hallway | soccer | mean |
+|---|---|---|---|---|---|---|---|
+| trellis (coefficient optimization) | −2.70% | −2.52% | −1.57% | −3.05% | −3.98% | −3.33% | −2.86% |
+| eighth-sample vectors | −2.58% | −2.51% | −0.70% | −2.72% | −3.14% | −2.07% | −2.28% |
+| a local warp's NEWMV searched again | −3.32% | −3.53% | −1.31% | −0.33% | +0.24% | −0.22% | −1.41% |
+| global motion | −1.09% | +0.16% | −0.69% | −3.66% | −1.69% | 0.00% | −1.16% |
+| inter blocks' transform size | −0.33% | +0.71% | −1.46% | −0.25% | −0.37% | +0.10% | −0.27% |
+| temporal MVs | −0.84% | −0.18% | −0.12% | −0.58% | +0.21% | +0.03% | −0.25% |
+| extended partitions, 4x4 blocks, the dual filter | 0.00% | 0.00% | 0.00% | 0.00% | 0.00% | 0.00% | 0.00% |
+
+  The last three are worth exactly nothing here: libaom's speed 6 never uses them on these clips. Nor does it search
+  OBMC or wedges, so a NEWMV not searched again for them is no departure from it. drishti's two-start pattern search
+  is not separable on libaom: libaom's speed 6 already searches whole samples with an eight-point pattern
+  (`DIAMOND`). What differs is detail no switch isolates, namely the start points, drishti's ±3 window, and SAD of the
+  8-tap prediction against libaom's variance of a 4-tap one. It is inside the +2.66%.
+
+**Eighth-sample vectors** (`AV1ENC_DECIDE_HP`, 2097152; "everything" is now 4194303), the second on the list and the
+smallest to close:
+- **The frame's rule** is libaom's: an inter frame codes `allow_high_precision_mv` when its `base_q_idx` is below 128
+  (`mv_prec.c`, `HIGH_PRECISION_MV_QTHRESH`), frame by frame under rate control too. At good quality libaom replaces
+  the rule with a learned one over the last frame's vectors (`get_smart_mv_prec`), which chose exactly what the
+  qindex rule chooses on all six clips.
+- **The motion search** takes an eighth-sample step after the quarter-sample one, and its rate estimate counts the
+  eighth bit of each non-zero component.
+- **The half- and quarter-sample bests are NEWMV trials of their own**, each where it is none of the vectors before
+  it. With the eighth-sample vector alone, eighth-sample vectors gained nothing deciding everything: −0.12% on the
+  acceptance clip, the inter frames' bytes at q80 +0.2%. A bisect over the decide bits named the filter search, which
+  chooses each block's filter (regular, smooth or sharp) by RD: without it, eighth-sample vectors cut the inter
+  frames' bytes at q80 7.8% (at +1.1% error); with it, nothing. The search weighs SAD against estimated bits, so a
+  finer vector a little cheaper there is often dearer in the trial, and OBMC and local warp take the same vector. On
+  the acceptance clip the quarter-sample best as a trial gave −0.87%, the half-sample best −1.04%, both −1.85%.
+
+**Measured on drishti** (deciding everything, 2883583 against 786431, qindex 40 to 200):
+
+| clip | with eighth-sample vectors | on libaom (given back, above) |
+|---|---|---|
+| the acceptance clip (trees, 176x144, six pictures) | −1.85% | −2.58% |
+| soccer, 352x288, two pictures | −1.53% | −2.07% |
+| bus, 352x288, four pictures | −1.53% | −2.72% |
+| testsrc2 panned, 176x144, six pictures | −0.10% | — |
+
+drishti gains less than libaom: its filter search still buys some of what eighth samples give, where libaom's speed 6
+skips the filter search on most frames. Against `aomenc --cpu-used=8` the acceptance moves to natural +12.53% (from
++14.80%), against real-time speed 8 −31.35%, testsrc2 −8.01% and −71.40%. The bars stand. Against libaom with every
+departure, drishti is now +0.77% on the acceptance clip (from +2.66%).
+
+**Conformance.**
+- Ten eighth-sample cases, in every format, lossless, 128-sample superblocks, an odd size, a qindex of 160, deciding
+  everything (on the icons pan, whose key frame codes block copies), and VBR on natural pictures, whose qindex runs
+  from 70 to 171. Each frame's `allow_high_precision_mv` is held to the rule as the vector probe reads it (a new
+  `allow_high_precision_mv` line). A case that allows eighth samples must code some (`enc-check`'s new `hp` /
+  `eighth`), and one that allows none reads none.
+- Two RD cases hold eighth-sample vectors against every decision without them: natural pictures at −1.5% (measured
+  −1.85%; without the half-sample trial −0.87%, without the quarter-sample trial −1.04%, without both −0.12%, each
+  refused) and the testsrc2 pan at 0 (measured −0.10%). The acceptance cases decide everything with them (2883583).
+- `rdcase` now reuses drishti's curve for either of its configurations when an earlier case of the run encoded it,
+  not only for the second. Twenty-two curves (560 frames) an earlier case had already encoded were encoded again; the
+  run now judges each once, so its matched count falls by those streams.
+
+**Tests.** `tests/av1_enc_hp.tcyr` (61): the rate estimate by hand from 5.11.32; the rule at its edge (127 and 128,
+without the bit, the key frame, a qindex moved between pictures); at 128 and above the stream without the bit byte for
+byte; eighth-sample answers by construction, found by every block, and none without the bit; every format, depth and
+superblock size. The five suites that pinned the decide bound now pin 4194304. 19 mutants: 12 killed; 3 equivalent
+(the `force_integer_mv` guard, which no inter frame here sets; the quarter-sample trial's high-precision check,
+without which the quarter-sample best is the vector; the half-sample trial's dedupe, a tie keeping the earlier); 4
+held by `make conformance` and checked there — no quarter-sample trial, no half-sample trial and the half-sample best
+taken from the quarter step by the natural RD case's bar (variants measured −1.04%, −0.87% and −0.87%), and the
+half-sample trial without its high-precision check by bite 3's motion-only md5 anchor (its stream differs).
+
+**Gates:**
+- `make test`: 58 suites, 39,977 assertions (+61: the new `av1_enc_hp`), in 658 s. Alone, `av1_enc_hp` runs in 2 s
+  at a peak of 0.13 GB.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: 8639 matched / 0 known-gap / 0 regressed, in 184 minutes. Against bite 8's 9066: +71 for the ten
+  eighth-sample cases (60 frames, 10 summaries and a lossless check); +92 for the two RD cases (3 new curves, 90
+  frames, and 2 summaries); −30 because the acceptance cases now reuse those curves; −560 for the 22 curves no longer
+  encoded twice. The full run refused two of the cases as vacuous, and the gate was right both times. The 72x40 pan
+  moves whole samples and coded no eighth-sample cell even at qindex 60, so that case is now natural pictures (412
+  eighth-sample cells). The case deciding everything coded no block copy on the testsrc2 pan, so it is now the icons
+  pan (2468 copy cells, 84 eighth-sample cells). Both replacements then ran alone, every frame equal to aomdec's and
+  dav1d's. Nothing runs after their section, so the 8639 is the full run's 8628 plus their 11.
+
 ### Added — 0.8.10 bite 8: intra block copy — a key frame coded with it too and kept by RD, each block's vector by RD
 
 drishti has decoded intra block copy since 0.8.4 and now codes it. A key frame on screen content may copy blocks from

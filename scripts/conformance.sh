@@ -1055,7 +1055,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     fi
     cp build/enc-out.ivf "$WORK/$n.ivf"
     local nint cells ninter ngm nskip nnew nmov nsub nl nl2 nl3 ngd nbsz ncomp nfilt nlf ncdef nlr nlrw nlrs nlrsw
-    local nmask ndist nii nobmc nwarp
+    local nmask ndist nii nobmc nwarp n8
     nint=$(echo "$out" | sed -n 's/^INTER frames=\([0-9]*\) .*/\1/p')
     nl=$(echo "$out" | sed -n 's/^INTER .* last=\([0-9]*\) .*/\1/p')
     nl2=$(echo "$out" | sed -n 's/^INTER .* last2=\([0-9]*\) .*/\1/p')
@@ -1082,6 +1082,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     nlrsw=$(echo "$out" | sed -n 's/^INTER .* lrsw=\([0-9]*\).*/\1/p')
     nobmc=$(echo "$out" | sed -n 's/^INTER .* obmc=\([0-9]*\).*/\1/p')
     nwarp=$(echo "$out" | sed -n 's/^INTER .* warp=\([0-9]*\).*/\1/p')
+    n8=$(echo "$out" | sed -n 's/^INTER .* eighth=\([0-9]*\).*/\1/p')
     local kpy kpuv ipy ipuv npal
     kpy=$(echo "$out" | sed -n 's/^MODES .* paly=\([0-9]*\).*/\1/p')
     kpuv=$(echo "$out" | sed -n 's/^MODES .* paluv=\([0-9]*\).*/\1/p')
@@ -1217,7 +1218,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     fi
     if [ "$rcm" = "0" ] \
       && [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 524288
-        | 1048576))) -eq 0 ]; then
+        | 1048576 | 2097152))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -1335,6 +1336,33 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         echo "  $n: REGRESSED (the probe reads base_q_idx $gotq; the case's mode gives $wantq)"
         fail=$((fail+1)); return
     fi
+    # EIGHTH-SAMPLE VECTORS (0.8.10 bite 9): each frame's allow_high_precision_mv, as the probe reads it, is libaom's
+    # rule (HIGH_PRECISION_MV_QTHRESH) — 1 on an inter frame whose base_q_idx is below 128 with the bit (2097152), else
+    # 0 — and the decoder reads no eighth-sample vector (enc-check's eighth) in a stream that allows none
+    local hpchk hpbad hpn hpseen
+    hpchk=$(echo "$probe" | awk -v want=$(( (dec & 2097152) != 0 )) '
+        /^ *frame_type=/ { split($0, a, "="); ft = a[2] + 0 }
+        /^ *base_q_idx=/ { split($0, a, "="); bq = a[2] + 0 }
+        /^ *allow_high_precision_mv=/ { split($0, a, "="); hv = a[2] + 0; ex = (want && ft == 1 && bq < 128) ? 1 : 0
+            if (hv != ex) bad++
+            n += hv; seen++ }
+        END { print (bad + 0) " " (n + 0) " " (seen + 0) }')
+    read -r hpbad hpn hpseen <<< "$hpchk"
+    if [ "${hpseen:-0}" != "$fr" ]; then
+        echo "  $n: SETUP FAILED (the probe printed allow_high_precision_mv for ${hpseen:-0} of $fr frames)"
+        fail=$((fail+1)); return
+    fi
+    if [ "$hpbad" != "0" ]; then
+        echo "  $n: REGRESSED (allow_high_precision_mv is not libaom's qindex rule in $hpbad frame(s))"
+        fail=$((fail+1)); return
+    fi
+    if [ "$hpn" = "0" ] && [ "${n8:-0}" != "0" ]; then
+        echo "  $n: REGRESSED ($n8 eighth-sample cell(s) in a stream that allows none)"; fail=$((fail+1)); return
+    fi
+    if [ $((dec & 2097152)) -ne 0 ] && [ $((dec & 32)) -ne 0 ] && [ "$hpn" != "0" ] && [ "${n8:-0}" -le 0 ]; then
+        echo "  $n: SETUP FAILED ($hpn frame(s) allow eighth samples and no cell codes one: it would prove nothing)"
+        fail=$((fail+1)); return
+    fi
     local lrmax
     lrmax=$(echo "$probe" | sed -n 's/^ *lr_units_y=//p' | sort -n | tail -1)
     if [ "$lrunits" = "1" ] && [ "${lrmax:-0}" -lt 2 ]; then
@@ -1353,6 +1381,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
       "decide $dec; base_q_idx $gotq;${rate:+ $rate}" \
       "palette cells: the key frame's ${kpy:-?} luma / ${kpuv:-?} chroma, the inter frames' ${ipy:-?} / ${ipuv:-?};" \
       "intra block copy: allow_intrabc ${kibc:-?}, ${kibcells:-?} cells;" \
+      "eighth-sample vectors: allow_high_precision_mv in ${hpn:-?} frame(s), ${n8:-?} cells;" \
       "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
@@ -1426,6 +1455,20 @@ int444_352x288_q90_b6_f3_icons_d1572895 int422b10_352x288_q80_b6_f3_icons_d10486
 intmono_352x288_q100_b6_f3_icons_d1048607 int420b12_352x288_q40_b6_f3_icons_d1048607 \
 int420_512x288_q60_b12_f3_s128_icons_d1048607 int420_349x285_q100_b3_f3_icons_d1048607 \
 int420_352x288_q120_b3_f4_pan_icons_d1835007"
+# EIGHTH-SAMPLE VECTORS (0.8.10 bite 9): with its bit (2097152) an inter frame whose base_q_idx is below 128 codes
+# allow_high_precision_mv (libaom's HIGH_PRECISION_MV_QTHRESH rule, which its learned rule matched on every natural
+# clip scripts/departures.py measures) and the motion search refines to eighth samples there, the half- and
+# quarter-sample bests NEWMV trials too. Each frame's bit is held to the rule as the probe reads it (a key frame, a
+# frame at 128 or above, and a case without the bit: 0) — through VBR too, whose qindex crosses 128 (the _vbr150 case
+# runs 70..171) — a case that allows them must code eighth-sample cells (enc-check's eighth) or it would prove
+# nothing, and a stream that allows none reads none. Every stream decodes in aomdec and dav1d to drishti's
+# reconstruction (lossless: the source). The 72x40 case is natural pictures: the pan moves whole samples at that size
+# and codes none. Deciding everything (4194303) is the icons pan, as the intra block copy bit needs copies to prove.
+ENCHP_CASES="int420_176x144_q100_b6_f4_nat_d2097248 int420_176x144_q60_b3_f4_pan_d2097504 \
+int444_160x120_q90_b6_f4_pan_d2097248 int422b10_72x40_q80_b3_f5_nat_d2097248 intmono_99x61_q100_b3_f5_pan_d2097248 \
+int420b12_64x64_q40_b6_f4_pan_s128_d2097248 int420ll_176x144_q0_b6_f3_pan_d2097248 \
+int420_176x144_q160_b6_f3_pan_d2097248 int420_352x288_q120_b3_f4_pan_icons_d4194303 \
+int420_96x64_q120_b3_f24_nat_vbr150_d2359295"
 KEY_CASES="int420_176x144_q120_b6_f24_pan_ki8_d96 int422b10_72x40_q100_b3_f20_pan_ki6_d96 \
 intmono_99x61_q160_b3_f16_pan_ki5_d96 int420_176x144_q60_b6_f12_pan_s128_ki4_d96 \
 int420_176x144_q120_b6_f24_cut_d264447 int420_176x144_q120_b6_f39_nat_d262399 \
@@ -1665,6 +1708,11 @@ keycase() {
 # testsrc2 a key frame gains -0.36: is_mv_valid's delay of four 64-wide superblocks leaves a three-superblock-wide
 # picture almost nothing to copy; deciding everything on the testsrc2 clip (1835007) the key frame's trial runs and
 # keeps the frame without, its filters giving more than the copies, so the clip's stream is 786431's byte for byte.
+# The two after them (0.8.10 bite 9) hold EIGHTH-SAMPLE VECTORS (2097152) against every decision without them (2883583
+# against 786431, the acceptance cases' curves, so they cost no encode those do not): on the natural pictures,
+# measured -1.85, and on the panned testsrc2 clip, measured -0.10 (bar 0: they may not cost). The natural bar refuses
+# the search's extra NEWMV trials taken away: without the half-sample best -0.87, without the quarter-sample best
+# -1.04, without both -0.12.
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
 rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9 \
@@ -1683,9 +1731,10 @@ rd420p_176x144:-2:65120:6:130656:6 \
 rd420np_176x144:-4:96:6:131168:6 rd420mp_176x144:-1.5:96:6:131168:6 rd420p_176x144:-0.6:96:6:131168:6 \
 rd420np_176x144:-3:130656:6:261728:6 \
 rd420t_176x144:-40:15:6:524303:6 rd420p_176x144:-20:262143:3:786431:3 \
-rd420i_352x288:-20:524319:3:1572895:3 rd420t_352x288:-2:524319:3:1572895:3"
+rd420i_352x288:-20:524319:3:1572895:3 rd420t_352x288:-2:524319:3:1572895:3 \
+rd420np_176x144:-1.5:786431:3:2883583:3 rd420p_176x144:0:786431:3:2883583:3"
 RD_QS="40 80 120 160 200"
-declare -A RD_MEMO=()   # rdcase: a second configuration's points, by clip and configuration, for a later case to reuse
+declare -A RD_MEMO=()   # rdcase: drishti's points, by clip and configuration, for a later case to reuse
 # ---- 0.8.9's ACCEPTANCE — "output competitive enough to compare against `aomenc --cpu-used=8`" ----
 # rdKIND_WxH:MAX:aomgood|aomrt:-:DB:BB — rdcase with aomenc as the first configuration (aompt): drishti deciding
 # everything (262143, the partition from 8x8) against `aomenc --cpu-used=8` as the roadmap names it — aomenc's default
@@ -1705,8 +1754,13 @@ declare -A RD_MEMO=()   # rdcase: a second configuration's points, by clip and c
 # nothing changes there (+14.80%, -29.78%). The testsrc2 bars are re-set to those. Intra block copy (0.8.10 bite 8)
 # changes neither stream: the natural pictures are no screen content, and on testsrc2 at 176x144 the key frame's trial
 # keeps the frame without (the RD cases above), so "everything" (2097151) is 786431's stream on both clips.
-ACC_CASES="rd420np_176x144:25:aomgood:-:786431:3 rd420np_176x144:-15:aomrt:-:786431:3 \
-rd420p_176x144:5:aomgood:-:786431:3 rd420p_176x144:-55:aomrt:-:786431:3"
+# Eighth-sample vectors (0.8.10 bite 9) change both: deciding everything is 2883583 (everything, 4194303, less intra
+# block copy, which changes neither stream), measured natural pictures +12.53% / -31.35%, testsrc2 -8.01% / -71.40%;
+# the bars stand. scripts/departures.py measures the rest of the natural pictures' gap on libaom: with all of drishti's
+# departures from its speed 6 at once, libaom codes this clip +12.22%, drishti now +0.77% from it (trellis and a local
+# warp's NEWMV searched again are worth 2.7% and 3.3% of it given back one at a time).
+ACC_CASES="rd420np_176x144:25:aomgood:-:2883583:3 rd420np_176x144:-15:aomrt:-:2883583:3 \
+rd420p_176x144:5:aomgood:-:2883583:3 rd420p_176x144:-55:aomrt:-:2883583:3"
 # aomenc's RD point, for an rdcase whose first configuration is aomenc (DA aomgood: `aomenc --cpu-used=8`, its default
 # good-quality usage; aomrt: `aomenc --rt --cpu-used=8`): the clip's pictures at --end-usage=q --cq-level QINDEX / 4
 # (the same qindex: libaom's av1_quantizer_to_qindex), one thread. Printed as "bytes sse samples peak", scored as
@@ -1770,12 +1824,19 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
             -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
             || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
     fi
-    local which=0 memo="$base:$db:$bbb" before
+    local which=0 memo before
     for dd in "$da:$ba" "$db:$bbb"; do
         local d="${dd%%:*}" b="${dd##*:}"
-        # the second configuration's curve on this clip, encoded and judged by an earlier case of this run: the same
-        # encoder on the same input, so the same points (the acceptance cases hold one curve to two anchors)
-        if [ "$which" = 1 ] && [ -n "${RD_MEMO[$memo]:-}" ]; then pts="$pts ${RD_MEMO[$memo]}"; break; fi
+        memo="$base:$d:$b"
+        # drishti's curve at this configuration on this clip, encoded and judged by an earlier case of this run, as
+        # either of its configurations: the same encoder on the same input, so the same points (the acceptance cases
+        # hold one curve to two anchors; a case whose first configuration an earlier case's second was reuses it)
+        if { [ "$which" = 1 ] || [ -z "$aom" ]; } && [ -n "${RD_MEMO[$memo]:-}" ]; then
+            pts="$pts $(echo "${RD_MEMO[$memo]}" | awk -v w="$which" '
+                { for (i = 1; i + 3 <= NF; i += 4) printf "%s%s %s %s %s %s", (i > 1) ? " " : "", w, $i, $(i + 1),
+                    $(i + 2), $(i + 3) }')"
+            which=1; continue
+        fi
         before="$pts"
         for q in $RD_QS; do
             if [ "$which" = 0 ] && [ -n "$aom" ]; then
@@ -1797,7 +1858,12 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
             pts="$pts $which $(echo "$out" | sed -n 's/^ENC bytes=\([0-9]*\) .*/\1/p') $(echo "$out" \
               | sed -n 's/^RD sse=\([0-9]*\) samples=\([0-9]*\) peak=\([0-9]*\).*/\1 \2 \3/p')"
         done
-        if [ "$which" = 1 ]; then RD_MEMO[$memo]="${pts#"$before" }"; fi
+        if [ "$which" = 1 ] || [ -z "$aom" ]; then
+            # kept without the configuration's position: bytes sse samples peak, five times
+            RD_MEMO[$memo]=$(echo "${pts#"$before" }" | awk '
+                { for (i = 1; i + 4 <= NF; i += 5) printf "%s%s %s %s %s", (i > 1) ? " " : "", $(i + 1), $(i + 2),
+                    $(i + 3), $(i + 4) }')
+        fi
         which=1
     done
     # pts: which bytes sse samples peak, ten times; the BD-rate of the second configuration against the first
@@ -3803,5 +3869,7 @@ echo "--- palettes: screen content tools, each block's palette by RD (0.8.10 bit
 for c in $ENCPAL_CASES; do intercase "$c"; done
 echo "--- intra block copy: a key frame coded with it too, kept by RD, each block's vector (0.8.10 bite 8) ---"
 for c in $ENCIBC_CASES; do intercase "$c"; done
+echo "--- eighth-sample vectors: allow_high_precision_mv below qindex 128, searched to eighth samples (bite 9) ---"
+for c in $ENCHP_CASES; do intercase "$c"; done
 
 finish
