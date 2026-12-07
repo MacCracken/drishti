@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # scripts/refs/var_tx_ref.py — spec-literal reference for the AV1 var-tx (inter
-# transform-split) machinery: the txfm_split CONTEXT (spec 9.3) and the
-# read_var_tx_size recursion shape (spec 5.11.37). The txfm_split CDF *values* are
+# transform-split) machinery: the txfm_split CONTEXT (spec 8.3.2) and the
+# read_var_tx_size recursion shape (spec 5.11.17). The txfm_split CDF *values* are
 # pinned separately (3-source verified). This port produces EXTERNAL known answers
 # for the ctx formula — the #1 risk of the var-tx bite — and the leaf layout a
-# split pattern produces. Transcribed from the AV1 spec §5.11.36/37 + §9.3,
+# split pattern produces. Transcribed from the AV1 spec §5.11.17 / §5.11.36 + §8.3.2,
 # cross-checked against libaom txfm_partition_context / read_tx_size_vartx. NEVER
 # derived from the Cyrius.
 
@@ -23,7 +23,7 @@ def find_tx_size(w, h):
             return t
     return TX_4X4
 
-# ---- txfm_split ctx (spec 9.3) ----
+# ---- txfm_split ctx (spec 8.3.2) ----
 def txfm_split_ctx(tx_sz, block_w, block_h, above_txw, left_txh):
     above = 1 if above_txw < TX_W[tx_sz] else 0
     left = 1 if left_txh < TX_H[tx_sz] else 0
@@ -32,7 +32,7 @@ def txfm_split_ctx(tx_sz, block_w, block_h, above_txw, left_txh):
     c = 3 if TX_SQR_UP[tx_sz] != max_tx else 0
     return c + (TX_SIZES - 1 - max_tx) * 6 + above + left
 
-# ---- read_var_tx_size leaf layout (spec 5.11.37) ----
+# ---- read_var_tx_size leaf layout (spec 5.11.17) ----
 # Given a split-decision oracle f(tx_sz, depth)->0/1, return the list of
 # (row, col, tx_sz) leaves that InterTxSizes gets filled with, over a maxTx unit
 # starting at (0,0). Positions are in 4x4 (MI) units.

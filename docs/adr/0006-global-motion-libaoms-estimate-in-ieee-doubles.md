@@ -56,8 +56,8 @@ order of operations, and keeps a model as libaom does.**
 
 ### What was measured
 
-Deciding everything (32243711) against everything without global motion (15466495), qindex 40 to 200, BD-rate
-(`rdcase`'s arithmetic):
+Deciding what the acceptance gate decides (32243711: everything but intra block copy and scene cuts) against the
+same without global motion (15466495), qindex 40 to 200, BD-rate (`rdcase`'s arithmetic):
 
 | clip | drishti's global motion | libaom's, given back to it (bite 9) |
 |---|---|---|

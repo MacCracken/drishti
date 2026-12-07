@@ -6,4 +6,4 @@ Not decisions (those live in [`../adr/`](../adr/)) and not guides (those live in
 
 ## Items
 
-- [001](001-allocation-lifetimes.md) — Inside a decoder, `dr_alloc` memory dies at the next frame start (0.8.5)
+- [001](001-allocation-lifetimes.md) — Inside a decoder or an encoder, `dr_alloc` memory dies at the next frame start (0.8.5; the encoder 0.8.10)

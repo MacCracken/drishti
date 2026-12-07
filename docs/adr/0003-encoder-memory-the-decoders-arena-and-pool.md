@@ -48,16 +48,16 @@ streaming decoder does, and what it returns is valid until its next call.**
   deciding everything. After that, frames take nothing from the global allocator. Streams are byte-identical:
   the md5 anchors hold, and so does every encoder case of `make conformance`. A test section holds the bound for
   three configurations.
-- **Negative** — every allocation is zeroed by the arena. Bump memory came back zero for free, and large scratch
-  buffers that a small picture barely touches used to stay virtual. A real encode does not pay for it. Deciding
-  everything at 176x144 over three pictures takes 36.2 s against 0.8.9's 37.8 s, because the arena reuses memory the
-  leaking allocator kept taking fresh. The test suites do pay: their OOM sweeps create thousands of short-lived
-  encoders, and `av1_enc`'s sweeps peaked at 11 GB until each run was forked. A missed escape is a silent wrong
-  stream, not a crash. So the encoder suites run poisoned (0xA5 at every reset), and so does `enc-check` in
-  `make conformance`. A poisoned reset first filled its arena's whole chain. The search rewinds its arenas at every
-  trial, so that made a poisoned encode a third slower (47.5 s). Now a reset fills only what was handed out since the
-  last one (35.8 s). The OOM sweeps run unpoisoned: they witness failure codes, not lifetimes. Callers that kept
-  output across calls had to change: the suites' run helpers now copy what they keep.
+- **Negative** — every allocation is zeroed by the arena. Bump memory came back zero for free, and large scratch buffers
+  that a small picture barely touches used to stay virtual. A real encode does not pay for it. Deciding everything at
+  176x144 over three pictures takes 36.2 s against 0.8.9's 37.8 s, because the arena reuses memory the leaking allocator
+  kept taking fresh. The test suites do pay: their OOM sweeps create thousands of short-lived encoders, and `av1_enc`'s
+  sweeps peaked at 11 GB until each run was forked. A missed escape is a silent wrong stream, not a crash. So seven of the
+  encoder suites run poisoned (0xA5 at every reset; `av1_enc`, `_key`, `_inter`, `_lr`, `_comp`, `_mm`, `_rc`), and so do
+  `enc-check` in `make conformance` and the encoder fuzz harness. A poisoned reset first filled its arena's whole chain.
+  The search rewinds its arenas at every trial, so that made a poisoned encode a third slower (47.5 s). Now a reset fills
+  only what was handed out since the last one (35.8 s). The OOM sweeps run unpoisoned: they witness failure codes, not
+  lifetimes. Callers that kept output across calls had to change: the suites' run helpers now copy what they keep.
 - **Neutral** — the frame arena's high-water mark includes per-frame scratch sized for the worst case (block records,
   level storage, partition nodes). Holding that scratch in the encoder instead would shrink both the mark and the
   zeroing.

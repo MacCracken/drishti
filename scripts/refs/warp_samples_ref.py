@@ -74,7 +74,7 @@ INTRA_FRAME = 0
 NONE = -1
 LEAST_SQUARES_SAMPLES_MAX = 8
 
-# Num_4x4_Blocks_Wide / High (spec 10), indexed by MiSize.
+# Num_4x4_Blocks_Wide / High (spec 9.3), indexed by MiSize.
 NUM_4X4_W = [1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 1, 4, 2, 8, 4, 16]
 NUM_4X4_H = [1, 2, 1, 2, 4, 2, 4, 8, 4, 8, 16, 8, 16, 32, 16, 32, 4, 1, 8, 2, 16, 4]
 
@@ -103,7 +103,7 @@ class Grid:
 
     def put_block(self, r, c, sz, ref0, ref1, mvr, mvc):
         """Lay a real block down: every cell of its bw4 x bh4 footprint carries its
-        values, exactly as spec 5.11.4's storage loop (drishti av1_mi_store_mode) does.
+        values, exactly as spec 5.11.5's storage loop (drishti av1_mi_store_mode) does.
         This MATTERS — add_sample reads Mvs at the candidate BLOCK's top-left
         (candRow/candCol), which is only populated if the whole footprint was written."""
         for y in range(NUM_4X4_H[sz]):

@@ -2165,7 +2165,7 @@ RD_QS="40 80 120 160 200"
 # and the scene cut), measured natural pictures +3.77% / -36.25%, testsrc2 -7.25% / -70.84%. With global motion the
 # roadmap's tools for 0.8.10 are all in, and THE BARS ARE RE-SET to those values, each rounded outward to a multiple of
 # 5: natural pictures 5 (from 25) and -35 (from -15), testsrc2 -5 (from 5) and -70 (from -55). The margin is no longer
-# the 10 to 16 points left for libaom to move: the aomenc held to is libaom 3.15.3, and an upgrade re-measures them. A
+# the 10 to 21 points left for libaom to move: the aomenc held to is libaom 3.15.3, and an upgrade re-measures them. A
 # change to drishti that costs more than a point or two against aomenc now fails here.
 ACC_CASES="rd420np_176x144:5:aomgood:-:32243711:3 rd420np_176x144:-35:aomrt:-:32243711:3 \
 rd420p_176x144:-5:aomgood:-:32243711:3 rd420p_176x144:-70:aomrt:-:32243711:3"

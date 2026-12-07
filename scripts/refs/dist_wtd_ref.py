@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # dist_wtd_ref.py — spec-literal reference for AV1 distance-weighted (jnt) compound.
 #
-# Ports get_relative_dist (spec 5.9.4) and the Distance weights process (spec 7.11.3.15)
+# Ports get_relative_dist (spec 5.9.3) and the Distance weights process (spec 7.11.3.15)
 # VERBATIM from the AV1 Bitstream & Decoding Process Specification, sharing NO code with
 # src/av1_mc.cyr / src/av1_frame.cyr. Emits known-answer FwdWeight vectors that the Cyrius
 # av1_dist_wtd_fwd is pinned against (never derive the Cyrius's expectation from itself).
@@ -17,7 +17,7 @@ Quant_Dist_Lookup = [[9, 7], [11, 5], [12, 4], [13, 3]]
 
 
 def get_relative_dist(a, b, enable_order_hint, order_hint_bits):
-    # spec 5.9.4
+    # spec 5.9.3
     if not enable_order_hint:
         return 0
     diff = a - b

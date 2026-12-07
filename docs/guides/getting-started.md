@@ -17,7 +17,7 @@ Consumers pull the single-file bundle from a tag:
 ```toml
 [deps.drishti]
 git = "https://github.com/MacCracken/drishti.git"
-tag = "0.7.59"   # track the latest release tag
+tag = "0.8.11"   # track the latest release tag
 modules = ["dist/drishti.cyr"]
 ```
 
@@ -36,7 +36,7 @@ var r = dr_ivf_reader_init(buf, len, &e);      # 32-byte DKIF header
 if (r == 0) { return e; }                       # DR_ERR_* on lies/truncation
 var hdr = dr_ivf_reader_hdr(r);
 # dr_ivf_hdr_* accessors give fourcc/width/height/frames;
-# dr_ivf_reader_next(r, ...) walks the 12-byte-header frames.
+# dr_ivf_next_frame(r, &payload, &size, &pts) walks the 12-byte-header frames.
 ```
 
 ## Walkthrough: parse an H.264 SPS to display dimensions

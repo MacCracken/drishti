@@ -688,7 +688,7 @@ fn test_frame_decode_multigroup() {
     var fdc2 = av1_frame_dec_new(seq, frame_mk_fh_2tile(), oe);
     var dbad = av1_frame_dec_group(fdc2, g1, 1 + tlen, oe);   # g1 starts at tile 1
     assert_eq(dbad, 0 - 1, "out-of-order first group -> -1");
-    assert_eq(load64(oe), DR_ERR_UNSUPPORTED, "out-of-order group -> UNSUPPORTED");
+    assert_eq(load64(oe), DR_ERR_BAD_HEADER, "out-of-order group -> BAD_HEADER (6.10.1; libaom: corrupt frame)");
     return 0;
 }
 # use_superres reconstructs at FrameWidth (downscaled) then upscales to UpscaledWidth
@@ -1553,7 +1553,7 @@ fn dec_reject(mutate_field, value, tag): i64 {
     store64(fh + mutate_field, value);
     var frame = av1_decode_frame(frame_mk_seq(0), fh, out, olen, oe);
     assert_eq(frame, 0, tag);
-    assert_eq(load64(oe), DR_ERR_UNSUPPORTED, tag);
+    assert_eq(load64(oe), AV1_ERR_BAD_FRAME, tag);
     return 0;
 }
 
@@ -1661,7 +1661,7 @@ fn test_cdf_save_populates_slots() {
     assert_eq(cceq, 1, "CDF save: disable_frame_end_update_cdf=1 saves the INITIAL (default) coeff CDFs");
     return 0;
 }
-# The CONTEXT TILE (9.2.4 exit_symbol, 0.8.2): an adapting frame (disable_frame_end_update_cdf 0) saves the final
+# The CONTEXT TILE (8.2.4 exit_symbol, 0.8.2): an adapting frame (disable_frame_end_update_cdf 0) saves the final
 # CDFs of tile context_update_tile_id — whichever tile that is. (Until 0.8.2 only tile0 was kept, and any other id
 # rejected.) Two ADAPTING keyframe tiles with different partition plans adapt differently: A = SB0 SPLIT into
 # four 32x32 + SB1 64x64; B = two 64x64. Each is 32x16 MI, so a 256x64 frame holds two.
@@ -1784,25 +1784,48 @@ fn test_silent_misdecode_rejects() {
     store64(fqm + AV1FH_QM_U, 15);
     store64(fqm + AV1FH_QM_V, 15);
     assert_eq(av1_decode_frame(frame_mk_seq(0), fqm, out, olen, oe) != 0, 1, "level 15 (flat) still decodes");
-    dec_reject(AV1FH_ALLOW_INTRABC, 1, "allow_intrabc rejected (5.11.6 unimplemented)");
+    # allow_intrabc decodes as of 0.8.4 (5.11.7; tests/av1_intrabc.tcyr). What refuses THIS header is the fixture:
+    # frame_mk_fh zero-fills primary_ref_frame to 0 where the parser forces PRIMARY_REF_NONE on an intra frame. An
+    # allow_intrabc frame runs on the inter lane, whose CDF inherit (av1_tile_inherit_cdfs) finds no saved CDFs in
+    # the empty slot ref_frame_idx[ 0 ] names and refuses AV1_ERR_BAD_FRAME before any block is read.
+    dec_reject(AV1FH_ALLOW_INTRABC, 1, "allow_intrabc header (primary_ref_frame 0): inter-lane CDF inherit finds none");
     # primary_ref_frame only binds on a NON-intra frame; the spec forces PRIMARY_REF_NONE on
     # key frames, so a keyframe fixture must NOT be rejected for it.
     var fh = frame_mk_fh(1, 1, 0, 0);
     store64(fh + AV1FH_PRIMARY_REF_FRAME, 0);
     assert_eq(av1_decode_frame(frame_mk_seq(0), fh, out, olen, oe) != 0, 1,
       "primary_ref_frame is ignored on a KEY frame (spec forces PRIMARY_REF_NONE)");
-    # CDF inheritance (C1) is now IMPLEMENTED, but an inter frame whose primary_ref_frame selects a
-    # DPB slot that was NEVER a decoded frame (no saved CDFs) is malformed — the tile inherit rejects
-    # it rather than silently start from defaults. Here nothing was decoded into any slot, so the
-    # inheriting inter frame still rejects DR_ERR_UNSUPPORTED (the load-bearing WITH a valid bundle is
-    # test_cdf_inheritance / test_cdf_save_populates_slots).
+    # An inter frame through the single-frame entry: av1_decode_frame passes no DPB and no reference state, so
+    # av1_frame_dec_tile refuses it DR_ERR_UNSUPPORTED before any tile is set up (av1_decode_frame_ref is the entry
+    # that threads them). This assertion expected UNSUPPORTED from 0.7.116 to 0.8.10 and was read as the CDF
+    # inherit's refusal; it never reached the inherit (0.8.11 arc-end audit).
     var fh2 = frame_mk_fh(1, 1, 0, 0);
     store64(fh2 + AV1FH_FRAME_IS_INTRA, 0);
     store64(fh2 + AV1FH_PRIMARY_REF_FRAME, 0);
     assert_eq(av1_decode_frame(frame_mk_seq(0), fh2, out, olen, oe), 0,
+      "an INTER frame through av1_decode_frame (no DPB, no reference state) is refused");
+    assert_eq(load64(oe), DR_ERR_UNSUPPORTED, "...with DR_ERR_UNSUPPORTED: the single-frame entry decodes intra only");
+    # CDF inheritance (C1, 7.21) is IMPLEMENTED, but an inter frame whose primary_ref_frame selects a DPB slot that was
+    # NEVER a decoded frame (no saved CDFs) is malformed: the tile inherit refuses it rather than silently start from
+    # defaults. Here the DPB and the reference state exist but nothing was decoded into any slot, so the inherit is
+    # reached and refuses AV1_ERR_BAD_FRAME, a frame-header conformance violation (libaom: AOM_CODEC_CORRUPT_FRAME).
+    # The load-bearing case WITH a valid bundle is test_cdf_inheritance / test_cdf_save_populates_slots.
+    var fdpb = av1_dpb_new();
+    var frefs = av1_ref_state_new();
+    assert_eq(av1_decode_frame_ref(frame_mk_seq(0), fh2, fdpb, frefs, out, olen, oe), 0,
       "an INTER frame inheriting from a slot with NO saved CDFs is rejected, not mis-decoded");
-    assert_eq(load64(oe), DR_ERR_UNSUPPORTED,
-      "...with DR_ERR_UNSUPPORTED, not a mis-decode returning DR_OK");
+    assert_eq(load64(oe), AV1_ERR_BAD_FRAME,
+      "...with AV1_ERR_BAD_FRAME (a frame-header conformance violation), not a mis-decode returning DR_OK");
+    # The same missing slot at the frame-end SAVE (7.20): with disable_frame_end_update_cdf = 1 the context a frame
+    # saves is the one it started from, which for primary_ref_frame != NONE is the named slot's saved CDFs. A parsed
+    # stream cannot reach this (5.9.2 forces PRIMARY_REF_NONE on an intra frame, and the inherit refuses an inter
+    # frame first), so the fixture is a hand-built KEY frame left at primary_ref_frame 0: the intra lane never
+    # inherits, and the save is where the empty slot is found. It refuses AV1_ERR_BAD_FRAME too (0.8.11 audit).
+    var fh3 = frame_mk_fh(1, 1, 0, 0);
+    store64(fh3 + AV1FH_DISABLE_FE_UPDATE_CDF, 1);
+    assert_eq(av1_decode_frame_ref(frame_mk_seq(0), fh3, av1_dpb_new(), av1_ref_state_new(), out, olen, oe), 0,
+      "a frame-end save naming a slot with NO saved CDFs is rejected");
+    assert_eq(load64(oe), AV1_ERR_BAD_FRAME, "...with AV1_ERR_BAD_FRAME, as at the tile inherit");
     return 0;
 }
 

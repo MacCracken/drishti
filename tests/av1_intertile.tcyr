@@ -147,12 +147,12 @@ fn test_inter_tile_e2e() {
     assert_eq(load64(cell + AV1MIR_REF0), AV1_LAST_FRAME, "MI grid: ref stored");
     assert_eq(load64(cell + AV1MIR_MV0ROW), 16, "MI grid: mv row stored");
     assert_eq(load64(cell + AV1MIR_AVAIL), 1, "MI grid: avail marked");
-    # the SkipModes grid too (the 5.11.11 ctx source for later blocks) — SENTINEL:
+    # the SkipModes grid too (the 5.11.10 ctx source for later blocks) — SENTINEL:
     # sm = 0 is also the unwritten default, so plant 7 pre-decode; the store must
-    # overwrite it (the grid is unread within the 0.7.84 scope; roadmap.md).
+    # overwrite it (the skip_mode ctx reads the grid, av1_inter_block_setup).
     assert_eq(av1_grid_get(dt, AV1TILE_SKIPMODES, 4, 4), 0, "SkipModes stored (0)");
     assert_eq(av1_grid_get(dt, AV1TILE_SKIPS, 4, 4), 1, "Skips stored (1)");
-    # the LoopfilterTxSizes fill (the future inter deblock's tx source): max-rect.
+    # the LoopfilterTxSizes fill (the deblocker's tx source): max-rect.
     assert_eq(av1_lftx_get(dt, 0, 4, 4), av1_max_tx_size_rect(12), "LFTX stored (max rect)");
     return 0;
 }
@@ -402,8 +402,8 @@ fn test_inter_frame_two_tiles() {
 # frame, every field's bit packing commented, through av1_decode_stream. The intra
 # encode lane is skip-only, so the in-stream keyframe is flat 128 — this layer
 # therefore pins the HEADER PARSE -> refs/DPB threading -> routing (the MV-pixel
-# strength lives in the gradient record-level tests above); a content-bearing
-# stream E2E arrives with the non-skip encode lane (roadmap.md).
+# strength lives in the gradient record-level tests above); content-bearing
+# streams are the encoder suites' (tests/av1_enc*.tcyr) and make conformance's.
 # ================================================================
 fn its_append(bw, src, n): i64 {
     var i = 0;
@@ -1358,8 +1358,8 @@ fn test_inter_stream_e2e() {
 # directions (SB4 reads SB2 above and SB3 left). KNOWN RESIDUAL: the skip-ctx
 # THREADING itself (above/left_skip -> av1_skip_ctx) is mutation-resistant here —
 # in an all-skip tile every candidate CDF row favors skip = 1, so a one-sided
-# zeroing survives by value-luck; it becomes load-bearing (and killable) with
-# mixed skip patterns when the non-skip inter residual lands (roadmap.md).
+# zeroing survives by value-luck; it becomes load-bearing (and killable) only with
+# mixed skip patterns, which the non-skip inter residual allows and this all-skip tile lacks.
 fn test_inter_tile_two_sb() {
     var oe = alloc(8);
     var ref = dr_frame_new(128, 128, 1, 0, 0, 8, 8, oe);
@@ -3097,7 +3097,7 @@ fn test_inter_tile_chroma_e2e() {
     av1_tile_set_inter_ctx(dt, fh, refs, seq, dpb);
     assert_eq(av1_decode_inter_tile(dt, tb, tlen, 1), DR_OK, "4:2:0 inter tile decodes");
     # the oracle, per plane per block: the MV stays in 1/8 LUMA pel; the driver
-    # derives the chroma subsampling split (compute_prediction, 7.11.3). SB2's
+    # derives the chroma subsampling split (compute_prediction 5.11.33, 7.11.3). SB2's
     # chroma sits at plane col 32 = (16 mi * 4) >> 1.
     var xf = dr_frame_new(128, 64, 3, 1, 1, 8, 8, oe);
     av1_mc_pred_block(xf, ref, 0, 0, 0, 64, 64, 16, 8, AV1_EIGHTTAP, AV1_EIGHTTAP);
@@ -3127,13 +3127,11 @@ fn test_inter_tile_chroma_e2e() {
     }
     return 0;
 }
-# the SIBLING-SPAN CHROMA GATE: a sub-8x8 block whose chroma unit spans siblings
-# (spec compute_prediction predicts the full unit from the MI grid's sibling MVs —
-# its own bite, roadmap.md) is REJECTED on both lanes, never silent garbage. The
-# decode payload is LEAF-BUILT: partition VERT at 8x8 + block (0,0)'s symbols;
-# block (0,1) has chroma (odd MiCol) and must gate BEFORE reading any symbol.
+# the SIBLING-SPAN CHROMA GATE (history): until 0.7.113 a sub-8x8 block whose chroma
+# unit spans siblings was REJECTED on both lanes, never silent garbage, before any of
+# its symbols was read. The sibling-MV prediction below replaced the gate and its test.
 # ================================================================
-# SUB-8x8 CHROMA SIBLING-MV PREDICTION (0.7.113) — spec 5.11.5 compute_prediction.
+# SUB-8x8 CHROMA SIBLING-MV PREDICTION (0.7.113) — spec 5.11.33 compute_prediction.
 #
 # At 4:2:0 four BLOCK_4X4 luma blocks share ONE 4x4 chroma unit. The spec does not predict
 # that unit with a single motion vector: it emits FOUR 2x2 quadrants, each borrowing the MV
@@ -3192,14 +3190,12 @@ fn itw_ref420_hc(w, h, mic, mir, fh, refs, seq, dpb): i64 {
 # 2x2, so BOTH w <= 4 and h <= 4 and the spec's narrow-block remap collapses EIGHTTAP and
 # EIGHTTAP_SHARP onto the same 4-tap set. Only {EIGHTTAP, SHARP} / {SMOOTH} / {BILINEAR} are
 # distinguishable, so the pairs below mix EIGHTTAP with EIGHTTAP_SMOOTH.
-# someUseIntra (spec 5.11.5) at LEAF level. The driver's use of it has NO stream witness and
-# this test does not pretend otherwise: drishti's inter tile decode has no is_inter == 0 path,
-# so no sibling can carry an INTRA reference in a well-formed stream, and deleting the
-# driver's call leaves the whole suite green. It is nonetheless transcribed (the spec has it,
-# and a future intra-in-inter bite makes it live) and its ONE reachable effect today is the
-# one D9 exposed: without the 0.7.112 storage hoist, a block's own unwritten cell reads as
-# INTRA_FRAME and this scan is what turns that into a collapsed prediction rather than a
-# borrow of garbage. So the leaf is pinned directly.
+# someUseIntra (spec 5.11.33) at LEAF level. It was transcribed (the spec has it) while drishti's
+# inter tile decode had no is_inter == 0 path — the intra fork came in 0.7.122 — so no sibling
+# could carry an INTRA reference in a well-formed stream, and deleting the driver's call left
+# the whole suite green. Its other effect is the one D9 exposed: without the 0.7.112 storage
+# hoist, a block's own unwritten cell reads as INTRA_FRAME and this scan is what turns that
+# into a collapsed prediction rather than a borrow of garbage. So the leaf is pinned directly.
 fn test_some_use_intra_leaf() {
     var g = av1_mv_grid_new(8, 8);
     # a 2x2 luma footprint at (6,6) — the sub-8x8 chroma carrier's scan range — all INTER.
@@ -5293,7 +5289,7 @@ fn test_ir_rect_txset() {
 }
 
 # ================================================================
-# VAR-TX (0.7.86) foundations: the txfm_split ctx (spec 9.3) vs
+# VAR-TX (0.7.86) foundations: the txfm_split ctx (spec 8.3.2) vs
 # scripts/refs/var_tx_ref.py, and the txfm_partition CDF absolute-offset
 # pins (21 ctx, 3-source verified) — closing the round-trip-circularity gap
 # ([[cdf-blob-tests-must-pin-absolute-offsets]]) before the recursion is wired.
@@ -5315,7 +5311,7 @@ fn vt_tile(): i64 {
 }
 fn test_vt_ctx() {
     var t = vt_tile();
-    # against scripts/refs/var_tx_ref.py (spec 9.3). TxSize enum: TX_8X8=1, TX_16X16=2,
+    # against scripts/refs/var_tx_ref.py (spec 8.3.2). TxSize enum: TX_8X8=1, TX_16X16=2,
     # TX_32X32=3, TX_64X64=4. BLOCK_8X8=3, 16X16=6, 32X32=9, 64X64=12.
     assert_eq(vt_ctx(t, 2, 6, 2, 2), 12, "ctx: 16x16 tx, 16 block, eq neighbours");
     assert_eq(vt_ctx(t, 2, 6, 1, 2), 13, "ctx: above smaller (+1)");
@@ -5337,7 +5333,7 @@ fn test_vt_ctx_edge() {
     assert_eq(av1_txfm_split_ctx(t, 0, 0, 2, 6, 0, 0, 0, 0), 12, "edge: unavail neighbours -> above/left 0");
     return 0;
 }
-# the block-EDGE skip-inter neighbour branch of get_above/left (spec 9.3): a SKIPPED
+# the block-EDGE skip-inter neighbour branch of get_above/left (spec 8.3.2): a SKIPPED
 # inter neighbour reports its BLOCK dim (width above / height left). Uses NON-SQUARE
 # neighbour blocks so Block_Width != Block_Height — pins that get_above uses the WIDTH
 # and get_left the HEIGHT (review: this branch was dead / block_width<->height survived).
@@ -6024,7 +6020,7 @@ fn it_ii_edge(fw, fhh, ii_mode, is_wedge, wedge_idx, tag): i64 {
         y = y + 1;
     }
     assert_eq(differs > 0, 1, tag);
-    # (2) the OVERHANG band IS written — over the block's NOMINAL extent, as spec 5.11.5
+    # (2) the OVERHANG band IS written — over the block's NOMINAL extent, as spec 5.11.33
     # compute_prediction requires and as dav1d and libaom both do. Rows 28..31 exist only in
     # the MI-grid padding, and deblocking and CDEF read them back into visible output, so
     # leaving them stale is a real divergence. All 64 samples must be blended, and they must
@@ -6211,7 +6207,7 @@ fn test_seg_lossless_block_inter() {
     return 0;
 }
 
-# tx_depth's cdf context on the inter lane (9.3), the 0.8.2 fix. KATs from the spec text, with the
+# tx_depth's cdf context on the inter lane (8.3.2), the 0.8.2 fix. KATs from the spec text, with the
 # neighbour placed where the KEYFRAME form and the spec disagree: an INTER 32x32 neighbour whose own
 # transform is TX_8X8. For a 32x32 block (maxRectTxSize TX_32X32) the spec takes the neighbour's BLOCK
 # width (32 >= 32 -> counts); the keyframe form took its TX width (8 < 32 -> did not). Above and left

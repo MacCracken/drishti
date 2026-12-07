@@ -143,7 +143,7 @@ by 5.35%, now 2.50%. `rc_ref.py --replay` replays both.
 ## Alternatives considered
 
 - **libaom's one-pass controller.** In VBR it never repays what it overspends without first-pass statistics, which
-  is the −62% to +152% measured above. Its CBR is a buffer heuristic built around realtime speed features and doubles.
+  is the −62% to +70% measured above. Its CBR is a buffer heuristic built around realtime speed features and doubles.
 - **rav1e's model as it is.** A power law per type, with exponents chosen by bits-per-pixel class from rav1e's
   regression. drishti's curves bend: one exponent mispredicts at both ends of the range.
 - **A second adaptive parameter (the slope).** Too noisy to track from one measurement a frame.

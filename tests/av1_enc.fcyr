@@ -4,8 +4,9 @@
 #
 # THE CONTRACT UNDER FUZZ. For any configuration the encoder accepts — a size from 1x1, every format and bit depth,
 # both superblock sizes, any block size, any qindex, any set of decisions, any rate control, key frames at any
-# interval and forced at any picture — and any picture content (noise, flat, ramps, the extremes, checkers):
-#   - every call comes back: no crash, no out-of-bounds access (memory poisoned: a stale pointer reads 0xA5), no hang;
+# interval and forced at any picture — and any picture content (noise, flat, ramps, the extremes, a checker, texture):
+#   - every call comes back: no crash, no hang, and no stray access that crashes a child or changes a compared
+#     sample (memory poisoned: a stale pointer reads 0xA5);
 #   - every temporal unit decodes in drishti's own streaming decoder to exactly the reconstruction the encoder
 #     returned, and a picture coded at qindex 0 with a fixed qindex decodes to the source itself;
 #   - every argument and picture it must refuse is refused with DR_ERR_BOUNDS, and the encoder is left as it was: the
@@ -24,7 +25,7 @@ enum FzConst {
     FZ_BATCH = 8;       # configurations a child runs
     FZ_ALARM = 120;     # seconds a child may take
 }
-var FZ_ONLY = 0 - 1;    # >= 0: only that configuration (to reproduce a failure)
+var FZ_ONLY = 0 - 1;    # >= 0 (set here): only that configuration, to reproduce a failure
 
 var Fz_X = 1;
 fn fz_seed(s): i64 { Fz_X = (s * 2654435761) & 0x7FFFFFFF; if (Fz_X == 0) { Fz_X = 1; } return 0; }
@@ -121,7 +122,7 @@ fn fz_decide(area): i64 {
     if (fz_below(6) == 0) { d = 33554431; }                    # everything
     if (fz_below(8) == 0) { d = 0; }                           # nothing
     if (area > 1024) {
-        # past 32x32 the costly searches only one at a time, so a configuration stays quick
+        # past 32x32 (area > 1024) all six costly searches are masked off, so a configuration stays quick
         d = d & (0 - 1 - (AV1ENC_DECIDE_COMPOUND_TYPE | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE
             | AV1ENC_DECIDE_WIENER | AV1ENC_DECIDE_TRELLIS | AV1ENC_DECIDE_GM));
     }
@@ -231,6 +232,7 @@ fn fz_refusals(): i64 {
     fz_check(9011, av1_encoder_set_q_range(enc, 5, 3) == DR_ERR_BOUNDS, FZ_W_REFUSE);
     fz_check(9012, av1_encoder_set_buffer(enc, 0, 0) == DR_ERR_BOUNDS, FZ_W_REFUSE);
     fz_check(9013, av1_encoder_set_key_interval(enc, 0 - 1) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    fz_check(9017, av1_encoder_set_frames_left(enc, 0 - 1) == DR_ERR_BOUNDS, FZ_W_REFUSE);   # 0.8.11 arc-end audit
     var len = 0;
     var rec = 0;
     fz_check(9014, (av1_encoder_encode(enc, 0, &len, &rec, &e) == 0) && (e == DR_ERR_BOUNDS), FZ_W_REFUSE);
@@ -313,7 +315,9 @@ fn main(): i64 {
     print_num(load64(Fz_Page + 8));
     println(" checks made");
     assert_eq(load64(Fz_Page + 16), 0, "every check held");
-    assert(load64(Fz_Page) == FZ_CONFIGS, "every configuration ran to its end");
-    assert(load64(Fz_Page + 8) > (FZ_CONFIGS * 4), "the configurations made their checks");
+    var want = FZ_CONFIGS;   # configurations to run: all, or the one FZ_ONLY names
+    if (FZ_ONLY >= 0) { want = 1; }
+    assert(load64(Fz_Page) == want, "every configuration ran to its end");
+    assert(load64(Fz_Page + 8) > (want * 4), "the configurations made their checks");
     return assert_summary();
 }

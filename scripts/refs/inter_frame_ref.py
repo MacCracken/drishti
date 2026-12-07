@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Spec-literal reference port: the inter_frame_mode_info (5.11.15) OUTER DISPATCH.
+"""Spec-literal reference port: the inter_frame_mode_info (5.11.18) OUTER DISPATCH.
 
-Transcribed from 06.bitstream.syntax.md — the 5.11.15 driver plus its two decision
+Transcribed from 06.bitstream.syntax.md — the 5.11.18 driver plus its two decision
 leaves under drishti's 0.7.83 scope (segmentation reads, delta-q/lf reads and the
 intra fork are hard-gated DR_ERR_UNSUPPORTED until their bites land; roadmap.md):
 
-  read_skip_mode (5.11.11):
+  read_skip_mode (5.11.10):
       seg SKIP || seg REF_FRAME || seg GLOBALMV || !skip_mode_present ||
       Block_Width < 8 || Block_Height < 8   -> skip_mode = 0, NO symbol
       else                                  -> @@skip_mode
-  skip (5.11.15):  skip_mode -> skip = 1, NO symbol ; else @@skip
-  read_is_inter (5.11.15):
+  skip (5.11.11):  skip_mode -> skip = 1, NO symbol ; else @@skip
+  read_is_inter (5.11.20):
       skip_mode                 -> is_inter = 1, NO symbol
       seg REF_FRAME active      -> is_inter = FeatureData != INTRA_FRAME, NO symbol
       seg GLOBALMV active       -> is_inter = 1, NO symbol

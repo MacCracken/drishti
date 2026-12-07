@@ -4,13 +4,112 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.11] - 2026-12-07
+
+**AV1 closes: both lanes round-trip clean, documented, benchmarked and audited.** The last of the dozen releases
+the AV1 line was given (0.8.0–0.8.11). The decoder is bit-exact against libaom on every gated frame; every picture
+and clip the encoder codes decodes in `aomdec` and dav1d to exactly drishti's reconstruction. Five bites, listed
+below newest first:
+- **The line reconciled, and the arc-end audit (bite 5):** every doc says what the code and the gates do at the
+  close. The audit found overstated claims across the docs, stale notes and about 150 wrong spec citations in the
+  source comments, and three malformed streams refused with the wrong error code, one of them under a test that
+  had never reached it.
+- **Benchmarks (bite 4):** `docs/benchmarks.md`, `make bench-codecs`. Decode on one thread takes 240 to 302 times
+  dav1d's CPU time. Deciding what the acceptance gate decides, the encoder's BD-rate on natural pictures and the
+  testsrc2 pan is −17.29% and −45.18% against rav1e at its default speed, and +3.77% and −7.25% against `aomenc
+  --good --cpu-used=8`, at about a thousand to 2,600 times aomenc's CPU time.
+- **`NOTICE.md`:** the code drishti adapts from libaom, rav1e and dav1d, with their licences. The user's decision:
+  attribution only, and drishti stays GPL-3.0-only.
+- **`docs/api.md` (bite 3):** the AV1 surface a consumer calls, each contract checked against its source.
+- **Encode-side fuzzing (bite 2):** `tests/av1_enc.fcyr`, 192 random configurations, every unit decoded to the
+  encoder's reconstruction. It found nothing.
+- **The encoder at every size and format (bite 1):** the decode lane's sixteen-size sweep from 1x1 at both
+  superblock sizes, and the three formats no encoder case coded, every stream checked in aomdec and dav1d. It found
+  nothing.
+
+**What AV1 does not do at the close** (the roadmap's HONEST STATUS has each with its figures):
+- nothing is optimized: no threads, no SIMD;
+- the encoder codes in display order, with no hierarchical GOP and no lookahead. CBR on a stream whose length it is
+  not told runs up to 21% over its target;
+- no primary reference frame, no temporal motion vectors, no skip mode;
+- inter frames code every block at the largest transform with DCT_DCT;
+- one tile, so a picture wider than 4096 samples or larger than the spec's MAX_TILE_AREA is refused;
+- segmentation, delta-q / delta-lf, quantizer matrices, superres and film grain are decoded but never coded;
+- no extended partitions and no block under 8x8 in the encoder;
+- the trellis costs +1.31% on the testsrc2 pan where libaom's gains, cause open.
+
+The AV1 arc is closed. Next is 0.9.x, H.264/AVC decode and encode, its batches planned before any code.
+
+**Gates at the cut:**
+@@GATESCUT@@
+
+### Changed — 0.8.11 bite 5: the line reconciled, and the arc-end audit
+
+The roadmap's last two items for the AV1 line.
+
+**Reconciled:** the CHANGELOG, `docs/development/state.md`, the roadmap's HONEST STATUS, the README, `docs/api.md`,
+`docs/benchmarks.md`, `NOTICE.md`, the ADRs, the guides and `docs/sources.md` now say what the code and the gates do
+at the close. state.md's source section is a table of the 55 modules. Its handoff says AV1 is closed and that 0.9.x,
+H.264, is next, its batches to be planned before any code. The README's family table and status are rewritten for
+the close. HONEST STATUS lists every limit the encoder has.
+
+**The audit**, run once against the closed line. Four read-only agents each took one part of the claims and checked
+it against the code and the gates:
+- the public docs (the README, `docs/api.md`, `docs/benchmarks.md`, `NOTICE.md`, the guides, the ADRs);
+- the plan and state docs (the roadmap, state.md, `docs/sources.md`);
+- the release notes (0.8.x's CHANGELOG);
+- the source comments with their spec citations.
+
+Two more agents fixed the source comments and `docs/sources.md`'s citations; the doc findings were fixed by hand.
+
+**Found in the docs:** 17 claims in the public docs, 13 in the release notes and about 11 groups in the plan and state
+docs said more than the code does, or something no longer true. Among them:
+- "every setter" refused in the fuzz harness, which threw no negative `av1_encoder_set_frames_left` (now check 9017);
+- "deciding everything" for decide 32243711, which leaves out intra block copy and scene cuts;
+- CBR's accuracy without its qualifier: within 2.3% told the clip's length, up to +21% over when not;
+- HONEST STATUS without the encoder's limits: inter frames' transforms, no primary reference frame, one tile, the
+  tools never coded, the deblocking chosen by SSE;
+- "every allocation the decode lane reaches fails cleanly" (the OOM sweep reaches 167 of its 315 sites);
+- `docs/benchmarks.md`'s "encode time measured inside the program" (`scripts/bench.py` takes each process's CPU
+  time), and its "five times each" for the corpus, which ran once per vector;
+- `NOTICE.md` missing modules (its entry below lists them);
+- a dead link in `docs/guides/verification.md`, and 0.8.10's lookahead item unstruck with no disposition.
+
+**Found in the source comments:** stale notes in about 30 modules (a gate, a reject or a limit described long after
+it was lifted), and about 150 wrong spec citations. 91 of them numbered a chapter by the spec's file name, one higher
+than the chapter (CDF selection is 8.3, cited as 9.3). Fixed in 49 files, comment only: each changed file, stripped of
+comments and strings, has the same code as the last commit.
+
+**Found in the code:** three malformed streams were refused with `DR_ERR_UNSUPPORTED`, the code `docs/api.md` gives a
+valid stream outside drishti's scope. Each is a conformance violation, and libaom calls each a corrupt frame:
+- a tile group that does not start at the next tile (6.10.1) is now `DR_ERR_BAD_HEADER`;
+- an inter frame whose `primary_ref_frame` names a slot with no saved CDFs, refused at the tile's CDF inherit (7.21),
+  is now `AV1_ERR_BAD_FRAME`;
+- the same empty slot found at the frame-end save (7.20), with `disable_frame_end_update_cdf` set, is now
+  `AV1_ERR_BAD_FRAME`.
+
+No valid stream decodes differently. Each code site is held by an assertion that goes red when the site is reverted.
+
+**A test that never reached what it claimed:** `tests/av1_decode.tcyr`'s "inter frame inheriting from a slot with no
+saved CDFs" passed from 0.7.116 to 0.8.10 on the wrong refusal. `av1_decode_frame` refuses every inter frame before a
+tile is set up, because it passes no DPB. Changing the inherit's code turned the assertion red and showed it. It now
+asserts that refusal under its own name, and reaches the inherit through `av1_decode_frame_ref` with an empty DPB.
+The save is reached by a hand-built key frame, which a parsed stream cannot be (5.9.2 forces `PRIMARY_REF_NONE` on an
+intra frame). The intra-block-copy reject beside it was labeled as unimplemented intra block copy. It rejects because
+the fixture leaves `primary_ref_frame` at 0, and its label says so.
+
+**The fuzz harness:** check 9017, and `FZ_ONLY`, which runs one configuration, no longer fails the harness's own
+count of configurations run.
+
+**Gates:** the cut's, in the summary above.
+
 ### Added — 0.8.11 bite 4: benchmarks — decode against dav1d and aomdec, encode against aomenc and rav1e
 
 drishti had never been timed against the codecs it replaces. **`docs/benchmarks.md`** has the figures and the
 method. **`scripts/bench.py`** (`make bench-codecs`, 22 minutes on 16 threads) reproduces them. Two programs serve
-it: **`programs/bench-decode.cyr`** decodes a stream and writes nothing, and **`programs/bench-encode.cyr`** times
-`av1_encoder_new` and the `av1_encoder_encode` calls alone, without enc-check's poisoning, trellis verification or
-self-decode.
+it: **`programs/bench-decode.cyr`** decodes a stream and writes nothing, and **`programs/bench-encode.cyr`** encodes
+without enc-check's poisoning, trellis verification or self-decode (it prints its time inside the encoder too, which
+the script does not use).
 
 **Decode, one thread, CPU seconds, nothing written:**
 - three natural 352x288 streams of 39 pictures (from aomenc, rav1e and SVT-AV1): drishti takes **240 to 302 times
@@ -27,31 +126,36 @@ what the gate decides (32243711) against
 - **`rav1e --speed 6 --tune Psnr`** (its default speed): **−17.29% and −45.18%**, at 1,260 and 686 times its CPU time;
 - `rav1e --speed 10`: −47.78% and −77.14%.
 - Deciding nothing, drishti codes about 20 pictures a second, within a factor of two of aomenc's good-quality speed;
-  deciding everything needs 69.75% and 81.09% fewer bytes.
+  deciding what the gate decides needs 69.75% and 81.09% fewer bytes.
 - Every stream decodes identically in aomdec and dav1d.
 
 **The cross-check:** the four figures against aomenc are the acceptance gate's to the hundredth, so the script's
 encodes, scoring and BD-rate agree with `make conformance`'s.
 
-**Time** is each process's CPU time from `wait4`, because the machine was running other work (load 10 to 22). The
-fast measurements ran alone, five times each, keeping the least.
+**Time** is each process's CPU time from `wait4`, drishti's included (so its table setup and file reads count, a
+fraction of a second against minutes), because the machine was running other work (load 10 to 22). The decodes of
+the three natural streams and the fast encodes ran alone, five times each, keeping the least; the corpus ran once
+per vector; drishti's encodes ran once, ten side by side.
 
 **Docs:** `docs/api.md` and the README state both speeds and the comparison with rav1e. The README's "hundreds to
 thousands of times aomenc's encode time" is now measured: about a thousand to 2,600 times `aomenc --good`.
 
 ### Added — `NOTICE.md`: the code drishti adapts from libaom, rav1e and dav1d, with those projects' licences
 
-Since 0.8.9 the encoder has adapted parts of libaom into Cyrius: the trellis, global motion, the palette search's
-arithmetic, the loop restoration search, the warp refinement and the AOM_Q ladder. The modules said so, but none
-carried libaom's notice. The user decided (2026-12-07): note libaom's use with its licence, and apply no BSD-2 terms
-to drishti, which stays GPL-3.0-only, the Cyrius adaptation included.
+Since 0.8.6 the encoder has adapted parts of libaom into Cyrius: the quantizer's rule, the RD cost and multipliers,
+the trellis, global motion, the palette search's arithmetic, the loop restoration, deblocking and CDEF searches, the
+motion search's costs, the warp refinement and the AOM_Q ladder; and the decoder's motion compensation and superres
+take dav1d's filter tables and forms. The modules said so, but none carried libaom's or dav1d's notice. The user
+decided (2026-12-07): note libaom's use with its licence, and apply no BSD-2 terms to drishti, which stays
+GPL-3.0-only, the Cyrius adaptation included.
 
-**`NOTICE.md`** lists every adapted module and the libaom functions it follows, the test references under
-`scripts/refs/` that transcribe libaom or compile it, and `scripts/departures-libaom.patch`, with libaom's copyright
-and BSD 2-Clause text. It also covers rav1e (the Bessel follower in `src/av1_rc.cyr`), libaom's `third_party/fastfeat`
-(FAST-9 in `src/av1_enc_gm.cyr`), both of whose notices stay in those files, and dav1d, adapted only by test
-references. It says plainly that the notices are attribution and relicense nothing. The README's licence section and
-`docs/sources.md` point to it. No source file changed.
+**`NOTICE.md`** lists the adapted modules and the libaom functions each follows (completed by the arc-end audit, which
+found the first version missing the quantizer, the RD module, three of `src/av1_enc.cyr`'s searches and dav1d's tables
+in `src/av1_mc.cyr` and `src/av1_superres.cyr`), the test references under `scripts/refs/` that transcribe libaom or
+compile it, and `scripts/departures-libaom.patch`, with libaom's copyright and BSD 2-Clause text. It also covers rav1e
+(the Bessel follower in `src/av1_rc.cyr`), libaom's `third_party/fastfeat` (FAST-9 in `src/av1_enc_gm.cyr`), both of
+whose notices stay in those files, and dav1d. It says plainly that the notices are attribution and relicense nothing.
+The README's licence section and `docs/sources.md` point to it. No source file changed.
 
 ### Added — 0.8.11 bite 3: `docs/api.md`, the AV1 surface a consumer calls
 
@@ -90,20 +194,22 @@ configuration alone).
 - one to four pictures of six kinds: noise, flat, ramps, the extremes, a checker, texture;
 - fixed qindex, the AOM_Q ladder, VBR, CBR with a buffer, or CQ;
 - key frames at an interval of 1 to 3, or forced at any picture;
-- one time in four, a picture out of the stream's format (one wider, or at another bit depth) and `set_qindex(256)`
-  thrown at the encoder mid-stream.
+- a picture out of the stream's format (one wider, or at another bit depth) and `set_qindex(256)` thrown at the
+  encoder mid-stream: drawn one time in four, and never at the first picture, so thrown in 17 of the 192.
 
 **What every configuration must hold:**
-- every call comes back: no crash, no hang, no out-of-bounds access. Memory is poisoned, so a stale pointer reads
-  0xA5.
+- every call comes back: no crash and no hang. Memory is poisoned, so a stale pointer reads 0xA5; a stray access
+  shows only if it crashes a child or changes a compared sample (the harness has no bounds checker).
 - every temporal unit decodes in drishti's streaming decoder to exactly the reconstruction the encoder returned;
 - at qindex 0 with a fixed qindex, every unit decodes to the source itself;
-- every refusal is `DR_ERR_BOUNDS`, and the next valid picture codes and decodes as if the refusal never happened.
+- every refusal is `DR_ERR_BOUNDS`, and the next valid picture still codes and decodes to its reconstruction. Only
+  the fixed refusal set below is compared byte for byte with a fresh encoder.
 
 **Refusals:** seventeen more refusal checks, with fixed numbers:
 - `av1_encoder_new` with a qindex out of range, a block size out of range, a superblock flag out of range, or a
   decide word at or past 33554432, or negative;
-- every setter with an argument out of range, and VBR before a target;
+- every setter with an argument out of range (all but a negative `av1_encoder_set_frames_left`, which bite 5
+  added), and VBR before a target;
 - `encode` with a null picture or a null encoder;
 - after all of them, the encoder codes a picture byte for byte as a fresh encoder does.
 
@@ -122,8 +228,8 @@ batch instead of ending the harness.
 
 **Found:** nothing. Every configuration held on the first run.
 
-**Gates:** the harness, 192 configurations and 2,068 checks in 47 s (no process past 73 MB), 5 assertions. `make fuzz` 5 harnesses, 7,434
-assertions (7,429 before). The suites are unchanged.
+**Gates:** the harness, 192 configurations and 2,068 checks in 47 s (no process past 73 MB), 5 assertions. `make fuzz`
+5 harnesses, 7,434 assertions (7,429 before). The suites are unchanged.
 
 ### Added — 0.8.11 bite 1: the encoder at every size and in every format the decode lane covers
 
@@ -146,7 +252,8 @@ aomdec and dav1d to drishti's reconstruction. The encoder now covers every forma
 **Found:** nothing. Before writing the cases, every size was encoded both ways through `enc-check`, and every one
 decoded to its reconstruction.
 
-**Gates:** the new cases, run alone: 35 cases, 210 frames, 0 regressed. Only `scripts/conformance.sh` changed, so no
+**Gates:** the new cases, run alone: 35 cases, 207 frames (210 matched with the three format cases' summary
+checks), 0 regressed. Only `scripts/conformance.sh` changed, so no
 suite or fuzz count moved.
 
 ## [0.8.10] - 2026-12-06
@@ -158,7 +265,8 @@ palettes and intra block copy, and natural motion gets what bite 9 measured liba
 vectors, the trellis, a local warp's NEWMV searched again, and global motion. Every stream still decodes in `aomdec`
 and dav1d to exactly drishti's reconstruction, frame for frame.
 
-Against libaom 3.15.3, deciding everything, BD-rate over qindex 40 to 200:
+Against libaom 3.15.3, deciding what the acceptance gate decides (32243711: everything but intra block copy and
+scene cuts), BD-rate over qindex 40 to 200:
 
 | clip | against `aomenc --cpu-used=8` | | against `aomenc --rt --cpu-used=8` | |
 |---|---|---|---|---|
@@ -184,18 +292,19 @@ newest first; each figure is BD-rate against the encoder without that bit unless
 - **Key frames (bite 6):** an interval, a forced key frame, and `AV1ENC_DECIDE_KEYFRAME` (262144), a scene cut
   decided by the encoder's own RD comparison (ADR 0005); −5.90% on a natural montage.
 - **Rate control (bites 3 to 5):** VBR (ADR 0004: rav1e's reservoir plan over drishti's own fitted rate curves), CBR
-  (libaom's leaky bucket, a picture that would run the buffer dry coded again) and CQ (a floor). Over 64 pictures
-  every target is within 2.3% on natural pictures and 0.5% on synthetic pans, and no buffer runs dry at 6 s, 1 s or
-  250 ms.
+  (libaom's leaky bucket, a picture that would run the buffer dry coded again) and CQ (a floor). Over 64 pictures,
+  VBR and CBR told the clip's length land within 2.3% of the target on natural pictures and 0.5% on synthetic pans,
+  and no buffer runs dry at 6 s, 1 s or 250 ms; CBR not told the length runs over, up to +21% on natural pictures at
+  a 6 s buffer (bite 5's table).
 - **Each picture's qindex (bite 2):** `av1_encoder_set_qindex` and libaom's AOM_Q ladder, measured not to pay:
   `AV1ENC_RC_FIXED` stays the default.
 - **The encoder's memory bound (bite 1):** ADR 0003. An encoder grew 1.5 to 28 MB a picture; a clip now settles at a
   fixed footprint by its sixth to eighth picture.
 
-Also in the batch: `make conformance` runs its cases side by side and runs chosen ones alone (63 minutes 16 at a time
-where the serial run took 241, every line the same); CI, silently red from 0.8.9 bite 3, passes again (the encoder
-suites' OOM sweeps run each encode in a child process), though its Test step failed on two pushes of 2026-12-06
-(`5a1dce2`, `85509f7`) between passing ones, for a reason the public API does not show; and the roadmap added
+Also in the batch: `make conformance` runs its cases side by side and runs chosen ones alone (63 minutes 16 at a
+time where the serial run took 241, every line the same, though that ratio overstates the gain: the runner's entry
+says why); CI, silently red from 0.8.9 bite 3, passes again (the encoder suites' OOM sweeps run each encode in a child
+process; its later failures and their fix are the CI entry below, and the tag is on `bf42a15`); and the roadmap added
 palettes, intra block copy and the natural-motion gap to this batch.
 
 **Found on the way:**
@@ -257,9 +366,11 @@ else; its job log would tell what.
 
 ### Changed — the acceptance bars re-set to what drishti now measures against aomenc
 
-0.8.9's acceptance holds drishti deciding everything against libaom 3.15.3's `aomenc --cpu-used=8` and `aomenc --rt
+0.8.9's acceptance holds drishti deciding what it decides (now 32243711: everything but intra block copy and scene
+cuts) against libaom 3.15.3's `aomenc --cpu-used=8` and `aomenc --rt
 --cpu-used=8`, by BD-rate over qindex 40 to 200, on six natural pictures and six of a panned testsrc2. Its bars were
-set some way outside what 0.8.9 measured, 10 to 16 points, "for libaom to move". Since then bites 7 to 12 closed
+set some way outside what was measured, 10 to 21 points, "for libaom to move" (the testsrc2 bars replaced here were
+bite 7's). Since then bites 7 to 12 closed
 what the roadmap's 0.8.10 named, and the bars stopped guarding anything: natural pictures were allowed +25% and
 measure +3.77%.
 
@@ -338,7 +449,7 @@ Deliberate faults in the transcription each turn it red: the filter, the suppres
 non-strict), the kernel, the step threshold, the trial and refit counts, the thresholds, the cost, the LCG, the wrap
 and the cap.
 
-**Measured** (deciding everything, 32243711 against 15466495, qindex 40 to 200, BD-rate):
+**Measured** (deciding what the acceptance gate decides, 32243711 against 15466495, qindex 40 to 200, BD-rate):
 
 | clip | global motion | libaom's global motion (bite 9, given back) |
 |---|---|---|

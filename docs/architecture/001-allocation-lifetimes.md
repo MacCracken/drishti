@@ -53,7 +53,8 @@ reproducer four times through one decoder. A pointer into reclaimed memory reads
 missed escape is a wrong picture, not a crash, so run `make conformance` after touching anything a decoder
 allocates.
 
-The same holds for the encoder: its suites (`tests/av1_enc*.tcyr`) and `enc-check` run poisoned, so a pointer an
-encoder kept past its next call reads 0xA5. Their streams must then still match the md5 anchors, and must still
-decode, in drishti, `aomdec` and dav1d, to the encoder's reconstruction. Run the encoder suites and
-`make conformance` after touching anything an encoder allocates.
+The same holds for the encoder: seven of its thirteen suites (`av1_enc`, `av1_enc_key`, `av1_enc_inter`, `av1_enc_lr`,
+`av1_enc_comp`, `av1_enc_mm`, `av1_enc_rc`), `enc-check` and the encoder fuzz harness run poisoned, so a pointer an
+encoder kept past its next call reads 0xA5. Their streams must then still match the md5 anchors, and must still decode,
+in drishti, `aomdec` and dav1d, to the encoder's reconstruction. Run the encoder suites and `make conformance` after
+touching anything an encoder allocates.

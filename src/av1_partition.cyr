@@ -9,7 +9,7 @@
 #
 # The partition symbol is read via the 0.7.19 CDFs (av1_ncdf_partition_w8/16/32/64);
 # split_or_horz / split_or_vert use a binary CDF SYNTHESIZED from the partition
-# CDF (spec 9.3). MI grids live in the Av1Tile context (av1_residual).
+# CDF (spec 8.3.2). MI grids live in the Av1Tile context (av1_residual).
 #
 # SCOPE: the partition walk serves BOTH lanes — av1_decode_block hands an inter-lane tile (AV1TILE_FH set) to
 # av1_decode_block_inter (av1_intertile.cyr) and decodes an intra frame's block itself. Both superblock sizes
@@ -17,9 +17,9 @@
 # av1_tile loop began driving BLOCK_128X128. Palette (0.8.2, av1_palette) and segmentation run per block. (The
 # intra edge-filter type get_filter_type, 7.11.2.8, is derived in transform_block as of 0.7.26.) Lossless is
 # LosslessArray[ segment_id ] and the dequant qindex is per segment (av1_tile_block_setup). The encode lane covers the
-# block-orchestration entropy (mode_info + tx_size); the per-tx coeffs-encode in
-# residual order is grown with the tile-loop bite (roadmap.md) — the round-trip
-# test drives skip blocks (no coeffs) + hand-builds the single non-skip stream.
+# block-orchestration entropy (mode_info + tx_size) and writes no coefficients: it is the
+# round-trip harness (skip blocks, plus one hand-built non-skip stream). The encoder
+# (src/av1_enc.cyr) codes residuals through its own writers.
 #
 # FLAT module — wiring in src/main.cyr after av1_residual.cyr. Family av1_.
 # Depends on: av1_residual (Av1Tile + grids + av1_residual + Av1Block),
@@ -72,7 +72,7 @@ fn av1_partition_subsize(partition, bsize): i64 {
     return load64(av1_partsub_tables() + (((partition * 22) + bsize) * 8));
 }
 
-# is_inside (5.11.4): MiColStart <= c < MiColEnd, MiRowStart <= r < MiRowEnd — the
+# is_inside (5.11.51): MiColStart <= c < MiColEnd, MiRowStart <= r < MiRowEnd — the
 # tile WINDOW (absolute MI coords), so a neighbor across a tile edge is unavailable.
 fn av1_is_inside(tile, r, c): i64 {
     if ((c < load64(tile + AV1TILE_COL_START)) || (c >= load64(tile + AV1TILE_COL_END))) { return 0; }
@@ -80,7 +80,7 @@ fn av1_is_inside(tile, r, c): i64 {
     return 1;
 }
 
-# partition ctx (9.3): ctx = left*2 + above, above/left from whether the
+# partition ctx (8.3.2): ctx = left*2 + above, above/left from whether the
 # neighbour's Mi_{Width,Height}_Log2 is smaller than bsl = Mi_Width_Log2[bSize].
 fn av1_partition_ctx(tile, r, c, bsize, avail_u, avail_l): i64 {
     var bsl = av1_mi_width_log2(bsize);
@@ -123,7 +123,7 @@ fn av1_part_prob(pcdf, x): i64 {
     if (x > 0) { lo = load64(pcdf + ((x - 1) * 8)); }
     return load64(pcdf + (x * 8)) - lo;
 }
-# split_or_{horz,vert} synthesized binary cdf (9.3): the not-split probability is
+# split_or_{horz,vert} synthesized binary cdf (8.3.2): the not-split probability is
 # 1<<15 minus the summed probabilities of the vertical- / horizontal-splitting
 # partition types. cdf[0]=1<<15-psum, cdf[1]=1<<15, cdf[2]=0 (never adapted).
 # bsl 5 (BLOCK_128X128) has NO HORZ_4/VERT_4 in its alphabet, so those terms must be
@@ -333,7 +333,7 @@ fn av1_tile_block_qindex(tile, fh, segment_id): i64 {
 # The three per-block values a block's mode info determines, set right after it on all four paths
 # (intra / inter x decode / encode), for everything downstream to read off the tile:
 #   CUR_QINDEX   — get_qindex( 0, segment_id ), the dequant qindex (7.12.2);
-#   CUR_LOSSLESS — Lossless = LosslessArray[ segment_id ] (5.11.9 / 5.11.18), from the frame's mask;
+#   CUR_LOSSLESS — Lossless = LosslessArray[ segment_id ] (5.11.8 / 5.11.18), from the frame's mask;
 #   CUR_TXQ      — transform_type's read gate (5.11.47): segmentation_enabled ? get_qindex( 1, segment_id )
 #                  : base_q_idx. Not the same as Lossless: a segment can have qindex 0 with a non-zero
 #                  DeltaQ* (lossy, yet no tx_type is read), and Lossless needs both.
@@ -356,7 +356,7 @@ fn av1_has_chroma(frame, r, c, bw4, bh4, subx, suby): i64 {
 }
 
 # ================================================================
-# intra segment-id (5.11.9) — the keyframe-path wrappers over the shared av1_read/write_segment_id
+# intra segment-id (5.11.8) — the keyframe-path wrappers over the shared av1_read/write_segment_id
 # leaves. The keyframe tile carries its fh in AV1TILE_SEG_FH (NOT AV1TILE_FH, which stays 0 to keep the
 # encode-lane dispatch intact); these read it there. A tile with no SEG_FH / segmentation disabled is a
 # no-op returning segment_id 0 — so the widely-called mode-info functions keep working with tile = 0.
@@ -400,7 +400,7 @@ fn av1_write_intra_segment_id(enc, tile, ncc, mi_row, mi_col, avail_u, avail_l, 
 # mode_info → read_block_tx_size → residual, then the MI-grid writes.
 # ================================================================
 fn av1_decode_block(tile, r, c, sub_size): i64 {
-    # an inter tile (FH wired by av1_tile_set_inter_ctx) takes the 5.11.15 path in
+    # an inter tile (FH wired by av1_tile_set_inter_ctx) takes the 5.11.18 path in
     # av1_intertile.cyr — a LATER module (forward fn reference; the 0.7.74 rule).
     if (load64(tile + AV1TILE_FH) != 0) { return av1_decode_block_inter(tile, r, c, sub_size); }
     var frame = load64(tile + AV1TILE_FRAME);
@@ -481,8 +481,9 @@ fn av1_decode_block(tile, r, c, sub_size): i64 {
 }
 
 # encode_block — the paired entropy encode (mode_info + tx_size + grids). mi
-# carries the block's mode; tx_size is the chosen luma TxSize. (Skip blocks only:
-# the non-skip coeffs-encode in residual order is deferred, roadmap.md.)
+# carries the block's mode; tx_size is the chosen luma TxSize. It writes no
+# coefficients: this plan lane is the round-trip harness, which drives skip blocks;
+# the encoder (src/av1_enc.cyr) codes residuals through its own writers.
 fn av1_encode_block(tile, r, c, sub_size, mi, tx_size): i64 {
     # the inter encode lane: the plan's mi slot carries an Av1BlockInfo (tx unused).
     if (load64(tile + AV1TILE_FH) != 0) { return av1_encode_block_inter(tile, r, c, sub_size, mi); }

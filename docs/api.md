@@ -21,6 +21,10 @@ H.264, H.265, VP8 and VP9 are later arcs (0.9.x to 0.11.x). Their parsers exist,
   | `DR_OK` | 0 | |
   | `DR_ERR_TRUNCATED` | 1 | the input ends before a field or payload completes |
   | `DR_ERR_BOUNDS` | 2 | a bad argument, or a field outside its range |
+  | `DR_ERR_FORBIDDEN_BIT` | 3 | a forbidden or reserved bit set (an OBU header's `obu_forbidden_bit`) |
+  | `DR_ERR_BAD_LEB128` | 4 | a leb128 longer than 8 bytes or past 32 bits (4.10.5) |
+  | `DR_ERR_BAD_VLC` | 5 | a malformed variable-length code (a uvlc overflow) |
+  | `DR_ERR_BAD_HEADER` | 6 | a malformed container or OBU header: magic, sizes, ordering |
   | `DR_ERR_UNSUPPORTED` | 7 | a valid stream using something outside drishti's scope |
   | `DR_ERR_OVERSIZE` | 8 | a size past a sanity cap (a decompression bomb) |
   | `DR_ERR_OOM` | 9 | an allocation failed |
@@ -30,7 +34,8 @@ H.264, H.265, VP8 and VP9 are later arcs (0.9.x to 0.11.x). Their parsers exist,
   in `src/drishti.cyr`.
 - **Hostile input.** Every byte of a stream is checked before it is used. A stream that lies about a size, is
   truncated, or declares a huge frame is refused with an error, and never read out of bounds, crashed on or looped
-  on. `make conformance` refuses libaom's whole invalid-stream corpus the way libaom does, and `make fuzz` mutates
+  on. `make conformance` decodes libaom's invalid-stream corpus unit for unit as libaom does (one stream, where libaom
+  and dav1d disagree, as dav1d does), and `make fuzz` mutates
   real streams.
 - **Threads.** None, and not thread-safe: besides its tables, drishti keeps process-wide state (the arena and frame
   pool the current call allocates from, the encoder's trace counters), so every call into drishti comes from one
@@ -97,11 +102,11 @@ while (dr_ivf_next_frame(r, &tu, &tu_len, &pts) == DR_OK) {
 | `av1_decoder_set_operating_point(dec, op)` | a scalable stream's operating point 0..31, from the next sequence header; only its layers are decoded |
 | `av1_decoder_set_frame_size_limit(dec, max_pixels)` | refuse any frame larger than this with `DR_ERR_OVERSIZE` (0, the default, is `DR_FRAME_MAX_DIM` per side) |
 | `av1_decoder_error(dec)`, `av1_decoder_count(dec)`, `av1_decoder_shown_count(dec)`, `av1_decoder_seq(dec)`, `av1_decoder_last_decoded(dec)` | its state |
-| `av1_decoder_set_large_scale_tile(dec, on)`, `av1_decoder_set_anchor(dec, idx, frame)`, `av1_decoder_tile_list_count(dec)`, `av1_decode_tile_list(...)` | large-scale tile mode (7.3): tile list OBUs against the application's anchor frames |
+| `av1_decoder_set_large_scale_tile(dec, on)`, `av1_decoder_set_anchor(dec, idx, frame)`, `av1_decoder_tile_list_count(dec)` | large-scale tile mode (7.3): with it on, `av1_decoder_decode` decodes tile list OBUs against the application's anchor frames (outside the mode a tile list is `DR_ERR_UNSUPPORTED`) |
 
 What the decoder covers: every profile, bit depth (8, 10, 12) and chroma format; every coding tool, film grain,
 superres, scaled references, scalable streams at every operating point, and large-scale tile; every frame of all 242
-published libaom vectors, bit-exact against `aomdec` (`make conformance`). It is slow: on one thread it takes 240 to 300
+published libaom vectors, bit-exact against `aomdec` (`make conformance`). It is slow: on one thread it takes 240 to 302
 times dav1d's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
 
 ## Encoding (`src/av1_enc.cyr`)
@@ -149,12 +154,13 @@ while (k < count) {
 
 `av1_encoder_encode(enc, src, &len, &recon, &err)` codes the next picture. It returns its temporal unit (a temporal
 delimiter, a sequence header before a key frame, and the frame) with its length at `*len`. Every picture must have the
-first one's format, and a picture at most 4096 samples wide is coded in one tile. `*recon` is the picture any
+first one's format. Every frame is coded as one tile, so a picture wider than 4096 samples or larger than 4096 x 2304
+(the spec's MAX_TILE_AREA) is refused with `DR_ERR_UNSUPPORTED`. `*recon` is the picture any
 conforming decoder outputs for it.
 
 | function | |
 |---|---|
-| `av1_encoder_set_qindex(enc, q)`, `av1_encoder_set_rc(enc, mode)` | the qindex between pictures; the mode: `AV1ENC_RC_FIXED` (the default), `_Q` (libaom's AOM_Q ladder), `_VBR`, `_CBR`, `_CQ` |
+| `av1_encoder_set_qindex(enc, q)`, `av1_encoder_set_rc(enc, mode)` | the qindex between pictures; the mode: `AV1ENC_RC_FIXED` (the default), `_Q` (libaom's AOM_Q ladder), `_VBR`, `_CBR`, `_CQ` (these three only once `av1_encoder_set_bitrate` has set a target: before, `DR_ERR_BOUNDS`) |
 | `av1_encoder_set_bitrate(enc, bps, fps_num, fps_den)`, `av1_encoder_set_q_range(enc, qmin, qmax)`, `av1_encoder_set_frames_left(enc, n)` | the rate controller's target, its qindex range, and the pictures to come |
 | `av1_encoder_set_buffer(enc, size_ms, initial_ms)` | CBR's buffer (6000 and 4000 until set) |
 | `av1_encoder_set_key_interval(enc, n)`, `av1_encoder_force_key(enc)`, `av1_encoder_last_key(enc)` | key frames: an interval (0, none after the first), one forced, and whether the last picture was one (a container's sync sample) |
@@ -165,12 +171,12 @@ conforming decoder outputs for it.
 A refused call (a bad argument, a picture out of format) leaves the encoder as it was. A failure while coding a
 picture is sticky: that call and every later one return it.
 
-What the encoder covers: every format and bit depth drishti decodes, frame sizes from 1x1 up at both superblock sizes,
-lossless and lossy, rate control to a target, and every decision above. Every stream it codes decodes in `aomdec` and
+What the encoder covers: every format and bit depth drishti decodes, frame sizes from 1x1 to the one-tile limit at
+both superblock sizes, lossless and lossy, rate control to a target, and every decision above. Every stream it codes decodes in `aomdec` and
 dav1d to exactly its reconstruction, frame for frame (`make conformance`). It codes in display order (no hierarchical
-GOP, no lookahead). Deciding everything, it needs fewer bytes than rav1e at its default speed and is within a few
-percent of `aomenc --good`, at about a thousand to 2,600 times aomenc's CPU time
-([`docs/benchmarks.md`](benchmarks.md)).
+GOP, no lookahead). Deciding everything but intra block copy and scene cuts (32243711), it needs fewer bytes than
+rav1e at its default speed and is within a few percent of `aomenc --good`, at about a thousand to 2,600 times
+aomenc's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
 
 ## Where the contracts live
 

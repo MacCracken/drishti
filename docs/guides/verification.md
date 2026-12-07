@@ -183,9 +183,9 @@ ordinary `aomenc` geometries found 20 of them decoding with wrong chroma (the Cf
 edge-chroma bug), a defect
 present the whole time in a code path the corpus structurally could not reach.
 
-This is [[fixture-alignment-monoculture]] again, one level out: the habit of assuming an
-*external* corpus is unbiased. libaom's vectors were chosen to exercise *features*, not
-geometries.
+This is the fixture-alignment monoculture again (every fixture a multiple of 64 hid a heap
+overflow), one level out: the habit of assuming an *external* corpus is unbiased. libaom's
+vectors were chosen to exercise *features*, not geometries.
 
 > **Do:** when a gate goes all-green, ask what its inputs have in COMMON rather than what
 > they cover. Vary the axis nobody chose deliberately — dimensions, alignment, subsampling,
@@ -301,11 +301,12 @@ Spawn a `Workflow` whose slices attack different dimensions (spec fidelity / mem
 safety / test adequacy), each finding checked by a **refute-by-default** verifier. Two
 hard-won rules:
 
-- **A worktree does not see uncommitted work.** The user handles all git, so a bite is
-  always uncommitted when reviewed. At 0.7.76 the worktrees came up at the previous
-  release and two slices reported the code "does not exist" — a review of the wrong
-  version that reads exactly like a clean pass. Either copy the working-tree files into
-  the worktree **and verify they landed**, or skip isolation and snapshot instead.
+- **A worktree does not see uncommitted work.** Through 0.8.10 the user handled all git, so
+  a bite was always uncommitted when reviewed (since 0.8.11 each bite is committed as it
+  lands). At 0.7.76 the worktrees came up at the previous release and two slices reported the
+  code "does not exist" — a review of the wrong version that reads exactly like a clean pass.
+  Either copy the working-tree files into the worktree **and verify they landed**, or skip
+  isolation and snapshot instead.
 - **Without isolation, agents mutation-test in your live tree.** At 0.7.73/0.7.74 this
   produced phantom gate failures that were not reproducible. Snapshot
   (`md5sum src/*.cyr tests/*.tcyr > pre.md5`) and never take a gate reading while a

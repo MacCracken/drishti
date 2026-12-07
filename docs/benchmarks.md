@@ -15,8 +15,8 @@ and SVT-AV1 4.3.0 (for its streams only); the run took 22 minutes.
 
 ## Decode
 
-drishti takes **240 to 300 times dav1d's CPU time** on the natural streams, and 140 to 160 times aomdec's, at about
-two pictures a second at 352x288. Over the published corpus, where most streams are a few pictures and tiny, it takes
+drishti takes **240 to 302 times dav1d's CPU time** on the natural streams, and 139 to 161 times aomdec's, at 1.9
+to 2.9 pictures a second at 352x288. Over the published corpus, where most streams are a few pictures and tiny, it takes
 177 and 85 times.
 
 | stream | bytes | drishti | dav1d | aomdec | drishti / dav1d | drishti / aomdec |
@@ -31,12 +31,13 @@ all 242 vectors.
 
 ## Encode
 
-Deciding everything, drishti **compresses better than rav1e** at its default speed (−17.29% BD-rate on natural
+Deciding what the acceptance gate decides (32243711: every decision but intra block copy and scene cuts), drishti
+**compresses better than rav1e** at its default speed (−17.29% BD-rate on natural
 pictures, −45.18% on the synthetic pan) and better than `aomenc --rt`. It is **within +3.77% and −7.25% of
 `aomenc --good`**. It takes **1,000 to 2,600 times aomenc --good's CPU time**, 700 to 1,300 times rav1e's at its
 default speed, and 0.014 to 0.018 pictures a second at 176x144. Deciding nothing, drishti codes about 20 pictures a
 second, within a factor of two of aomenc's good-quality speed. For the same PSNR its streams are then three to five
-times the size (deciding everything needs 69.75% and 81.09% fewer bytes).
+times the size (deciding what the gate decides needs 69.75% and 81.09% fewer bytes).
 
 The two clips, at qindex 40, 80, 120, 160 and 200 (30 pictures each, CPU seconds over all five):
 
@@ -90,14 +91,17 @@ it yet; 0.13.x captures these benchmarks for every family.
 
 - **Time** is the CPU seconds (user + system) of each process, from `wait4`. Other work was running on the machine
   while these figures were taken; a process's CPU time moves far less than its wall time under that load, though
-  sharing a core's caches still inflates it somewhat. The fast decodes and encodes ran five times each, keeping the
-  least; drishti's encodes ran once, ten side by side, after every other process had run alone.
+  sharing a core's caches still inflates it somewhat. The decodes of the three natural streams and the fast encodes ran
+  five times each, keeping the least; the corpus ran once per vector; drishti's encodes ran once, ten side by side,
+  after every other process had run alone.
 - **One thread everywhere.** drishti has no threads. dav1d runs with `--threads 1`, aomdec with `--threads=1`,
   aomenc with `--threads=1 --row-mt=0`, rav1e with `--threads 1`. dav1d and libaom both thread well, so on a
   multi-core machine the gap in wall time is wider than the figures here.
 - **No output.** The decoders write nothing: dav1d `--muxer null`, aomdec `--noblit`, drishti's benchmark program
   decodes and counts. Its time includes building the decoder's tables and reading the file (a few milliseconds).
-  drishti's encode time is `av1_encoder_new` and the `av1_encoder_encode` calls, measured inside the program.
+  drishti's encode time is its process's CPU time too, so it includes building the tables and reading the pictures,
+  a fraction of a second against minutes. (The program also prints the time inside the encoder, `encode_ns`, which
+  the script does not use.)
 - **Every output checked.** The three natural streams decode in drishti (through `programs/conformance.cyr`) to
   dav1d's frames, byte for byte, and every encoded stream decodes identically in aomdec and dav1d; any mismatch
   fails the run. A fast decoder that decodes wrongly measures nothing.

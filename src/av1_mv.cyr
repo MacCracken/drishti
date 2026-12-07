@@ -18,15 +18,16 @@
 #   * (0.7.65) THE find_mv_stack DRIVER — the 7.10.2 scan sequence + extra_search
 #     (7.10.2.12/13) + context_and_clamping (7.10.2.14) + clamp_mv_row/col.
 #   * (0.7.74) THE MI-GRID POPULATION — av1_mi_store_mode / av1_mi_store_final, the
-#     spec 5.11.4 decode_block storage loops. This closes the producer->consumer
+#     spec 5.11.5 decode_block storage loops. This closes the producer->consumer
 #     loop: until now the grid the scans read was caller/test-built.
 #   * (0.7.79) THE WARP-SAMPLE LEAVES — find_warp_samples / add_sample (7.10.4) +
 #     has_overlappable_candidates, what read_motion_mode's OBMC / LOCALWARP gating
 #     consumes.
-# Still ahead here: the TEMPORAL scan (7.10.2.5/6) — the sole find_mv_stack deferral,
-# and it needs the DPB to save MVs (it is a pixel-only ring today) — and warp_estimation
-# (7.11.3.8), which turns CandList into a model (roadmap.md). The neighbour-derived
-# entropy contexts landed in av1_intermode.cyr (0.7.75-0.7.77), fed by the grid below.
+#   * (0.7.93) warp_estimation (7.11.3.8), which turns CandList into a model.
+#   * (0.7.102-0.7.104) THE TEMPORAL half — each frame's saved MV field (av1_mv_save_field),
+#     motion-field estimation (7.9) and the TEMPORAL scan (7.10.2.5/6) that reads it.
+# The neighbour-derived entropy contexts landed in av1_intermode.cyr (0.7.75-0.7.77), fed by
+# the grid below.
 #
 # The 0.7.62 foundation, composed by the rest of the process:
 #
@@ -57,7 +58,7 @@
 # precision) + §4 (Round2Signed) + §7.10.2.8/9 (search stack) + §7.10.2.11
 # (sorting) + §7.10.2.2/3/4 (spatial scans) + §7.10.2.7 (add ref MV) + §7.10.4 (warp
 # samples). The MI grid the scans read is populated by av1_mi_store_mode / _final below
-# (0.7.74). The TEMPORAL scan (7.10.2.5/6) remains the one deferral (roadmap.md).
+# (0.7.74). The TEMPORAL scan (7.10.2.5/6) reads the motion field 7.9 builds (0.7.103/0.7.104).
 
 # ================================================================
 # Av1Mv — a motion vector: two i64 components, mv[0] = row (vertical) then
@@ -381,7 +382,7 @@ fn av1_mv_stack_sort(mvs, start, end, is_compound): i64 {
 # YModes / RefFrames / Mvs / IsInters — that inter mode-info populates as each
 # block decodes; here that grid + the block/tile context is bundled in an
 # Av1MvCtx so the scans are self-contained and driven from a caller-built context
-# (tests today; the find_mv_stack driver + inter mode-info next). The `find`
+# (the find_mv_stack driver's, as inter mode-info runs it; tests build their own). The `find`
 # match-tracking (FoundMatch) is exposed for the driver.
 #
 # `mvs` = the candidate stack handle (`stack` is reserved); `ctx` = the scan
@@ -402,7 +403,7 @@ enum Av1MiRecOff {
     AV1MIR_MV0COL  = 56;    # Mvs[r][c][0] col
     AV1MIR_MV1ROW  = 64;    # Mvs[r][c][1] row
     AV1MIR_MV1COL  = 72;    # Mvs[r][c][1] col
-    # (0.7.77) the inter-only fields spec 5.11.4 loop 1 writes alongside the above. The
+    # (0.7.77) the inter-only fields spec 5.11.5 loop 1 writes alongside the above. The
     # neighbour CDF contexts read these: comp_group_idx / compound_idx consult the
     # matching grid, interp_filter consults InterpFilters[..][dir].
     AV1MIR_COMPGRP = 80;    # CompGroupIdxs[r][c]
@@ -452,7 +453,7 @@ fn av1_mv_grid_set(grid, fmi_cols, r, c, avail, is_inter, mi_size, ymode, ref0, 
 }
 
 # ================================================================
-# THE MI-GRID POPULATION (spec 5.11.4 decode_block storage loops)
+# THE MI-GRID POPULATION (spec 5.11.5 decode_block storage loops)
 # ----------------------------------------------------------------
 # This CLOSES THE LOOP. The scans above read the Av1MiRec grid; until now that grid was
 # caller/test-built. These write a DECODED block's mode info across its bw4 x bh4
@@ -460,15 +461,14 @@ fn av1_mv_grid_set(grid, fmi_cols, r, c, avail, is_inter, mi_size, ymode, ref0, 
 # is the whole premise of spatial MV prediction.
 #
 # decode_block stores in TWO passes, around compute_prediction() / residual():
-#   loop 1 (post mode_info): YModes / RefFrames / Mvs   [the spec also stores UVModes /
-#           CompGroupIdxs / CompoundIdxs / InterpFilters — fields the grid does not
-#           carry yet; they feed the neighbour CDF contexts, a later bite (roadmap.md)]
+#   loop 1 (post mode_info): YModes / RefFrames / Mvs, and (0.7.77) CompGroupIdxs /
+#           CompoundIdxs / InterpFilters, which feed the neighbour CDF contexts
+#           [the spec also stores UVModes — not carried in this grid]
 #   loop 2 (post residual):  IsInters / MiSizes         [the spec also stores Skips /
-#           SkipModes / TxSizes / SegmentIds / Palette* / DeltaLFs — not carried]
+#           SkipModes / TxSizes / SegmentIds / Palette* / DeltaLFs — not carried in this grid]
 # The split is transcribed faithfully rather than merged. The grid's fields happen to be
-# disjoint across the two loops, so merging would be equivalent TODAY, but keeping them
-# apart lets the inter tile decode place each exactly where the spec does once
-# compute_prediction / OBMC lands between them.
+# disjoint across the two loops, but keeping them apart lets the inter tile decode place
+# each exactly where the spec does, with compute_prediction (OBMC included) between them.
 #
 # Writes are CLIPPED to the grid (fmi_rows x fmi_cols): an AV1 block may legitimately
 # extend past the frame edge (the frame is padded to superblock multiples) and the spec's
@@ -476,7 +476,7 @@ fn av1_mv_grid_set(grid, fmi_cols, r, c, avail, is_inter, mi_size, ymode, ref0, 
 # never read back, since is_inside gates every scan read to the tile. The clip (plus the
 # MiSize table-index guard) is what keeps a hostile MiSize/MiRow from writing OOB.
 
-# av1_mi_store_mode — spec 5.11.4 storage loop 1: YModes / RefFrames / Mvs, plus (0.7.77)
+# av1_mi_store_mode — spec 5.11.5 storage loop 1: YModes / RefFrames / Mvs, plus (0.7.77)
 # the inter-only CompGroupIdxs / CompoundIdxs / InterpFilters the neighbour CDF contexts
 # read. Mvs are stored only for an inter block, and Mvs[..][1] only when compound (the
 # spec's `refList < 1 + isCompound`, isCompound = RefFrame[1] > INTRA_FRAME).
@@ -557,7 +557,7 @@ fn av1_mi_store_motion_mode(grid, fmi_cols, fmi_rows, r, c, mi_size, motion_mode
     return DR_OK;
 }
 
-# av1_mi_store_final — spec 5.11.4 storage loop 2 (the scan-carried subset): IsInters /
+# av1_mi_store_final — spec 5.11.5 storage loop 2 (the scan-carried subset): IsInters /
 # MiSizes. Also raises drishti's own `avail` marker — the per-cell "decoded this frame"
 # flag the scan-point RefFrames-written check reads — which is only true once the block
 # is fully decoded, i.e. here rather than in loop 1.
@@ -722,9 +722,10 @@ fn av1_get_block_position(x8, y8, dstSign, proj_row, proj_col, mi_rows, mi_cols,
 
 # ================================================================
 # MOTION-FIELD ESTIMATION (0.7.103, spec 7.9.1 driver + 7.9.2 per-ref projection) — build MotionFieldMvs, the
-# per-8x8 pre-scaled temporal-MV field the temporal scan (7.10.2.5/6, the next bite) will read. Wires the
-# 7.9.3/4 leaves above. OUTPUT-NEUTRAL: nothing reads MotionFieldMvs yet, so the full suite staying green IS
-# the no-regression proof. 3-source reconciled (spec 7.9 PDF re-fetched + dav1d refmvs.c + libaom).
+# per-8x8 pre-scaled temporal-MV field the temporal scan (7.10.2.5/6, av1_temporal_scan) reads. Wires the
+# 7.9.3/4 leaves above. It landed OUTPUT-NEUTRAL in 0.7.103, before the scan read MotionFieldMvs, so the full
+# suite staying green was its no-regression proof. 3-source reconciled (spec 7.9 PDF re-fetched + dav1d refmvs.c
+# + libaom).
 # ================================================================
 # MotionFieldMvs scratch — [8 planes][h8][w8][2] i64, plane indexed by the DESTINATION ref frame value
 # (LAST..ALTREF = 1..7; plane 0 is unused so the scan indexes MotionFieldMvs[RefFrame] with no -1 adjust).
@@ -744,7 +745,7 @@ enum Av1MotionFieldOff {
     AV1MF_FIELD = 16;          # [8][h8][w8][2] i64 payload
 }
 # Sentinel written to every cell before projection — the spec's "-1 << 15" no-candidate marker; the scan
-# (next bite) treats a cell whose row == this as absent. Kept OUT of the valid MV range (|proj| <= 16383).
+# (av1_temporal_scan) treats a cell whose row == this as absent. Kept OUT of the valid MV range (|proj| <= 16383).
 fn av1_motionfield_sentinel(): i64 { return 0 - 32768; }
 # Allocate/resize the scratch for the current h8/w8 and stamp the header. Returns the buffer, or 0 on OOM.
 fn av1_motionfield_alloc(h8, w8): i64 {
@@ -766,7 +767,7 @@ fn av1_motionfield_slot(mf, dst, y8, x8): i64 {
     var w8 = load64(mf + AV1MF_W8);
     return AV1MF_FIELD + ((((((dst * h8) + y8) * w8) + x8) * 2) * 8);
 }
-# Read component comp (0=row, 1=col) of MotionFieldMvs[dst][y8][x8] — for the scan (next bite) + the KATs.
+# Read component comp (0=row, 1=col) of MotionFieldMvs[dst][y8][x8] — for the temporal scan + the KATs.
 fn av1_motionfield_get(mf, dst, y8, x8, comp): i64 {
     return load64(mf + av1_motionfield_slot(mf, dst, y8, x8) + (comp * 8));
 }
@@ -1012,7 +1013,7 @@ fn av1_mvctx_cell(ctx, r, c): i64 {
     return av1_mv_grid_cell(load64(ctx + AV1MVC_GRID), load64(ctx + AV1MVC_FMI_COLS), r, c);
 }
 
-# is_inside (5.11.4, tile window): MiColStart <= c < MiColEnd, MiRowStart <= r < MiRowEnd.
+# is_inside (5.11.51, tile window): MiColStart <= c < MiColEnd, MiRowStart <= r < MiRowEnd.
 fn av1_mvctx_is_inside(ctx, r, c): i64 {
     if ((c < load64(ctx + AV1MVC_COL_START)) || (c >= load64(ctx + AV1MVC_COL_END))) { return 0; }
     if ((r < load64(ctx + AV1MVC_ROW_START)) || (r >= load64(ctx + AV1MVC_ROW_END))) { return 0; }
@@ -1181,7 +1182,7 @@ fn av1_mv_scan_point(ctx, delta_row, delta_col, is_compound): i64 {
 # ================================================================
 # THE find_mv_stack DRIVER (spec 7.10.2) + its remaining sub-processes: extra
 # search (7.10.2.12), add extra MV candidate (7.10.2.13), context and clamping
-# (7.10.2.14), and clamp_mv_row/col (spec 6). This orchestrates the pieces built
+# (7.10.2.14), and clamp_mv_row/col (spec 5.11.53 / 5.11.54). This orchestrates the pieces built
 # above — setup_global_mv (the caller pre-sets GlobalMvs), the spatial scans, the
 # stack sort — into the full candidate list + the entropy contexts (NewMv / RefMv
 # / Zero / DRL) the inter mode reader consults, with the MVs clamped to the frame.
@@ -1189,7 +1190,7 @@ fn av1_mv_scan_point(ctx, delta_row, delta_col, is_compound): i64 {
 # driver runs when use_ref_frame_mvs == 1 (wired from the frame header in 0.7.129).
 # ================================================================
 
-# clamp_mv_row / clamp_mv_col (spec 6) — clamp an MV component so the referenced
+# clamp_mv_row / clamp_mv_col (spec 5.11.53 / 5.11.54) — clamp an MV component so the referenced
 # block stays within `border` of the frame edge. MiRows/MiCols = the frame dims
 # (fmi_rows/fmi_cols); MiRow/MiCol/MiSize = the current block.
 fn av1_clamp_mv_row(ctx, mvec, border): i64 {
@@ -1455,8 +1456,8 @@ fn av1_mv_context_and_clamping(ctx, is_compound, num_new): i64 {
 }
 
 # ================================================================
-# THE TEMPORAL SCAN (0.7.104, spec 7.10.2.5 temporal_scan + 7.10.2.6 add_tpl_ref_mv) — the LAST find_mv_stack
-# deferral. NOTE it did not actually RUN until 0.7.129: av1_mvctx_set_use_ref_frame_mvs had zero callers, so
+# THE TEMPORAL SCAN (0.7.104, spec 7.10.2.5 temporal_scan + 7.10.2.6 add_tpl_ref_mv) — the last find_mv_stack
+# piece to land. NOTE it did not actually RUN until 0.7.129: av1_mvctx_set_use_ref_frame_mvs had zero callers, so
 # AV1MVC_USE_RFMV was always 0 and this was dead code on every decoded frame for 25 releases. Reads
 # MotionFieldMvs (the per-8x8 pre-scaled field built by av1_motion_field_estimation, 0.7.103) at sampled
 # positions and folds the projected MVs into the candidate stack, plus derives ZeroMvContext. Gated on
@@ -1706,7 +1707,7 @@ fn av1_find_mv_stack(ctx, is_compound): i64 {
 
 # ================================================================
 # THE WARP-SAMPLE LEAVES (spec 7.10.4 find_warp_samples + 7.10.4.2 add_sample, and the
-# 7.11.3.9-adjacent has_overlappable_candidates). read_motion_mode (5.11.27) gates on
+# 7.10.3 has_overlappable_candidates). read_motion_mode (5.11.27) gates on
 # both: OBMC needs an overlappable neighbour, LOCALWARP needs NumSamples > 0.
 # ================================================================
 enum Av1WarpConst {
@@ -1730,7 +1731,7 @@ fn av1_warp_num(ws): i64 { return load64(ws + AV1WS_NUM); }
 fn av1_warp_scanned(ws): i64 { return load64(ws + AV1WS_SCANNED); }
 fn av1_warp_cand(ws, i, j): i64 { return load64(ws + AV1WS_CAND + ((((i * 4) + j) * 8)) ); }
 
-# has_overlappable_candidates (spec 7.10.4-adjacent) — is there an INTER block above or
+# has_overlappable_candidates (spec 7.10.3) — is there an INTER block above or
 # left? Checked at 8x8 granularity (the `+= 2` step and the `| 1` odd-index probe), and
 # clipped to the FRAME (MiCols/MiRows), not the tile.
 fn av1_has_overlappable_candidates(ctx): i64 {

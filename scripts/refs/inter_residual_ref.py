@@ -7,7 +7,7 @@
 # already reference-verified in prior bites (mc_driver_ref.py + the itx/recon
 # reviews) and is composed from those verified leaves in the Cyrius test; what is
 # NEW here — and what this port pins with EXTERNAL known answers — is the tx-type
-# derivation for inter blocks. Values transcribed from the AV1 spec §5 / §10 and
+# derivation for inter blocks. Values transcribed from the AV1 spec §5 / §9.4 and
 # cross-checked against libaom (av1_ext_tx_inv / av1_ext_tx_used / get_ext_tx_set)
 # and dav1d (dav1d_tx_types_per_set). NEVER derived from the Cyrius.
 #
@@ -34,7 +34,7 @@ def get_tx_set_inter(sqr, sqr_up, reduced_tx_set):
         return TX_SET_INTER_2
     return TX_SET_INTER_1
 
-# ---- inter tx-type inverse maps (symbol -> TxType), spec §10 / libaom / dav1d ----
+# ---- inter tx-type inverse maps (symbol -> TxType), spec §5.11.47 / libaom / dav1d ----
 INV_SET1 = [IDTX, V_DCT, H_DCT, V_ADST, H_ADST, V_FLIPADST, H_FLIPADST,
             DCT_DCT, ADST_DCT, DCT_ADST, FLIPADST_DCT, DCT_FLIPADST, ADST_ADST,
             FLIPADST_FLIPADST, ADST_FLIPADST, FLIPADST_ADST]
@@ -42,7 +42,7 @@ INV_SET2 = [IDTX, V_DCT, H_DCT, DCT_DCT, ADST_DCT, DCT_ADST, FLIPADST_DCT,
             DCT_FLIPADST, ADST_ADST, FLIPADST_FLIPADST, ADST_FLIPADST, FLIPADST_ADST]
 INV_SET3 = [IDTX, DCT_DCT]
 
-# ---- Tx_Type_In_Set_Inter[set][txType] membership, spec §10 ----
+# ---- Tx_Type_In_Set_Inter[set][txType] membership, spec §5.11.40 ----
 IN_SET = {
     TX_SET_DCTONLY: [1] + [0] * 15,
     TX_SET_INTER_1: [1] * 16,
@@ -62,7 +62,7 @@ def compute_tx_type_inter_chroma(chroma_sqr, chroma_sqr_up, reduced_tx_set, luma
         return DCT_DCT
     return luma_tx_type
 
-# ---- Default_Inter_Tx_Type CDFs (spec §10, forward-cumulative; 3-source verified
+# ---- Default_Inter_Tx_Type CDFs (spec §9.4, forward-cumulative; 3-source verified
 # vs libaom default_inter_ext_tx_cdf + dav1d). Each row is stored as its cumulative
 # freqs + {32768, 0} (the terminator + adaptation count). ----
 INTER_CDF_SET1 = [

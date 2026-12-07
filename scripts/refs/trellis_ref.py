@@ -8,7 +8,7 @@ transform block it codes. This script transcribes that function at libaom's good
 quantizer matrix, PSNR tuning) operation for operation — including the tables libaom prices a lowered level with
 (base_cost[ ][ 4..7 ], the lps differences, golomb_bits_cost / golomb_cost_diff, av1/encoder/txb_rdopt_utils.h) — over
 the SPEC's scans and contexts, parsed from build/spec-dl (10.additional.tables.md's scan tables and size tables,
-5.11.41's get_scan, 9.3's get_coeff_base_ctx and coeff_br's context with their offset tables). Every symbol is costed
+5.11.41's get_scan, 8.3.2's get_coeff_base_ctx and coeff_br's context with their offset tables). Every symbol is costed
 by drishti's estimator (rd_ref.py's sym_cost, av1_sym_cost) against CDFs this script draws.
 
   --libaom [N]  compiles scripts/refs/trellis_libaom.c against ref/aom-build/libaom.a (ref/README.md) and holds the
@@ -150,7 +150,7 @@ def get_scan(s, t):
 
 
 def coeff_base_ctx(s, t, pos, c, is_eob, quant):
-    """9.3 get_coeff_base_ctx (coeff_base / coeff_base_eob); quant the levels as they stand (abs taken)"""
+    """8.3.2 get_coeff_base_ctx (coeff_base / coeff_base_eob); quant the levels as they stand (abs taken)"""
     adj = ADJ[s]
     bwl, width, height = TX_WL[adj], TX_W[adj], TX_H[adj]
     if is_eob:
@@ -180,7 +180,7 @@ def coeff_base_ctx(s, t, pos, c, is_eob, quant):
 
 
 def br_ctx(s, t, pos, quant):
-    """9.3 coeff_br's context; quant the levels as they stand"""
+    """8.3.2 coeff_br's context; quant the levels as they stand"""
     adj = ADJ[s]
     bwl, txw, txh = TX_WL[adj], TX_W[adj], TX_H[adj]
     row = pos >> bwl

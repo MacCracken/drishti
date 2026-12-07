@@ -6,6 +6,26 @@
 
 ## Version
 
+**0.8.11** — cut 2026-12-07. **AV1 CLOSES**: the last of the dozen releases the AV1 line was given (0.8.0–0.8.11),
+round-trip clean on both lanes, documented, benchmarked and audited. The user lets each bite be committed as it lands
+and tags the release. Bites, in the CHANGELOG newest first: 1 the encoder at every size and in every format the
+decode lane covers (`f8c53df`); 2 encode-side fuzzing, `tests/av1_enc.fcyr` (`c1faae2`); 3 `docs/api.md`
+(`67da69f`); `NOTICE.md`, the code adapted from libaom, rav1e and dav1d with their licences (`15e25de`, the user's
+decision: attribution, no BSD terms on drishti); 4 benchmarks against dav1d, aomdec, aomenc and rav1e,
+`docs/benchmarks.md` (`d6fe2a9`); 5 the reconciliation and the arc-end audit (the cut).
+- **Gates at the cut:** @@GATES@@
+- **The arc-end audit** (four read-only agents: the public docs, the plan and state docs, the release notes, the source
+  comments with their spec citations; then two fixing agents): overstated or stale claims in every doc (17 in the public
+  docs, 13 in the release notes, about 11 groups in the plan and state docs), each fixed by hand; stale notes in about
+  30 modules and about 150 wrong spec citations (91 a chapter numbered by the spec's file name, one too high), fixed in
+  49 files and checked comment-only by stripping comments and strings and comparing the code with the last commit; three
+  malformed streams refused `DR_ERR_UNSUPPORTED` (a valid stream outside drishti's scope), now the corrupt-frame codes
+  libaom gives them — a tile group that does not start at the next tile `DR_ERR_BAD_HEADER`, a `primary_ref_frame` slot
+  with no saved CDFs `AV1_ERR_BAD_FRAME` at the tile inherit and at the frame-end save — each site mutation-verified; a
+  test (`tests/av1_decode.tcyr`) that from 0.7.116 passed on `av1_decode_frame`'s no-DPB refusal and never reached the
+  inherit it named, now split into both; fuzz check 9017 (`av1_encoder_set_frames_left` negative) and `FZ_ONLY`'s count
+  fixed. Not edited: CLAUDE.md (the user's).
+
 **0.8.10** — cut 2026-12-06 (the user's git). The fifth encode batch: a target bitrate is HIT (VBR, CBR, CQ), and
 the tools libaom's good quality speed 6 had that drishti lacked — key frames at an interval and at scene cuts,
 palettes, intra block copy, eighth-sample vectors, the trellis, a local warp's refined vector, global motion — with
@@ -1898,55 +1918,58 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (52 `[lib]` modules, dependency order)
+## Source (55 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
-| `src/drishti.cyr` | core `dr_` | error record + code bands, `drishti_version()` → 8000 (`MAJOR*1000000 + MINOR*1000 + PATCH`), format sniff |
-| `src/bits.cyr` | core `dr_` | MSB-first bitreader/bitwriter, leb128/uvlc/ue/se + su/ns read + write, FloorLog2, bit-skip, sticky-latch seam |
-| `src/ivf.cyr` | core `dr_ivf_` | IVF read/write (AV01/VP80/VP90) |
-| `src/frame.cyr` | core `dr_frame_` | shared YUV planar-frame buffer (DrFrame): 1/3 planes, 16-bit samples, subsampling, border, dr_clip1 |
-| `src/av1_obu.cyr` | `av1_` | OBU parse/walk/write |
-| `src/av1_seq.cyr` | `av1_` | sequence_header_obu → full-fidelity Av1Seq |
-| `src/av1_frame.cyr` | `av1_` | uncompressed frame header (5.9.2, all frame types) + ref-frame state machine (Av1FrameHeader / Av1RefState) + av1_is_scaled (5.11.27 — 14-bit rounded ref-vs-frame dim ratios, hostile-guarded) + av1_seg_feature_active (5.11.14, all eight SEG_LVL constants) |
-| `src/av1_symbol.cyr` | `av1_` | multi-symbol adaptive-CDF arithmetic coder (spec 8.2) — decoder + encoder (Av1SymDec / Av1SymEnc) + subexp-bool primitives (NS / decode_subexp_bool / signed-with-ref, for read_lr) |
-| `src/av1_itx.cyr` | `av1_` | inverse transform block (spec 7.13) — DCT 4-64 / ADST 4-16 / identity / WHT + 2D driver |
-| `src/av1_intra.cyr` | `av1_` | intra prediction (spec 7.11.2 + 7.11.5) — predict_intra + DC/PAETH/SMOOTH×3 + full directional (edge filter/upsample) + recursive filter-intra (7.11.2.3) + chroma-from-luma (7.11.5) |
-| `src/av1_quant.cyr` | `av1_` | dequantization (spec 7.12.2) — Dc/Ac Qlookup tables (8/10/12-bit) + dc_q/ac_q/get_qindex/get_dc_quant/get_ac_quant + av1_plane_dc_delta/av1_plane_ac_delta (per-plane DeltaQ*Dc/Ac selection: DC = Y/U/V Dc by plane, AC = 0 luma / U/V Ac chroma; fh==0 → 0) |
-| `src/av1_qm.cyr` | `av1_` (`av1_qm_*`) | quantizer matrices (0.8.4; 7.12.3 step 1b) — each level's packed fundamental matrices, expanded once by the 9.5.2 subsampling; `av1_qm_matrix` picks a transform block's matrix |
-| `src/av1_recon.cyr` | `av1_` | reconstruct process (spec 7.12.3) — dequant + dqDenom + FLIPADST flip + residual-add glue (av1_reconstruct) |
-| `src/av1_scan.cyr` | `av1_` | coefficient scan orders (spec 5.11.41) — 32 Default/Mrow/Mcol scan tables + get_scan + scan_size |
-| `src/av1_coeff.cyr` | `av1_` | coefficient level contexts (spec 8.3.2) — get_tx_class / get_coeff_base_ctx / get_br_ctx + offset tables |
-| `src/av1_coeffcdf.cyr` | `av1_` | default coefficient CDF tables (8.3.2) — all 7 families: txb_skip / eob_pt / eob_extra / dc_sign / coeff_base_eob / coeff_base / coeff_br + accessors |
-| `src/av1_noncoeffcdf.cyr` | `av1_` | default non-coeff CDF tables (intra keyframe) — partition/skip/y-mode/uv-mode/cfl/angle/filter-intra/tx-size/tx-type + loop-restoration type (use_wiener/use_sgrproj/restoration_type) (1,634) + accessors + av1_ncdf_new |
-| `src/av1_modeinfo.cyr` | `av1_` | intra `intra_frame_mode_info` reads (5.11.16) — skip/y-mode/angle/uv-mode/CfL/filter-intra decode + inverse encode + orchestrator (Av1ModeInfo); block-size conversion tables (Mi/Block/Size_Group/Intra_Mode_Context/Subsampled_Size); CDEF-index syntax (5.11.56 av1_read_cdef / av1_write_cdef / av1_clear_cdef — cdef_idx, spliced into intra_frame_mode_info + decode_tile SB loop in 0.7.32, guarded by the tile CDEF context) |
-| `src/av1_palette.cyr` | `av1_` (`av1_pal_*`) | PALETTE mode (0.8.2): `palette_mode_info` (5.11.46) with `get_palette_cache`, `palette_tokens` (5.11.49) with `get_palette_color_context` (5.11.50), the palette prediction (7.11.4); decode + plan-driven encode; the per-tile `Av1PalCtx` (three frame grids + the colour-map scratch) |
-| `src/av1_txsize.cyr` | `av1_` | intra `read_tx_size` (5.11.15) — tx_depth decode + inverse encode + its ctx + tx-size CDF dispatch; Max_Tx_Size_Rect / Max_Tx_Depth / Split_Tx_Size + Tx_Size_Sqr/_Up/txSzCtx tables + av1_tx_width/height |
-| `src/av1_txtype.cyr` | `av1_` | transform-type derivation (5.11.48/5.11.40) — get_tx_set + transform_type (intra_tx_type) decode/inverse-encode + compute_tx_type; Mode_To_Txfm / Tx_Type_Intra_Inv_Set1/2 / Tx_Type_In_Set_Intra / Filter_Intra_Mode_To_Intra_Dir tables + Av1TxTypeCtx |
-| `src/av1_coeffs.cyr` | `av1_` | coeffs() reading loop (5.11.39) — decode + inverse encode; computes PlaneTxType via the av1_txtype seam (retires the caller input); txb_skip/dc_sign contexts + the adaptive per-tile CDF context (av1_ccdf_*); both CDF modes |
-| `src/av1_residual.cyr` | `av1_` | residual driver (5.11.34/36) — residual()/transform_block(): predict_intra → coeffs() → reconstruct() per tx block into a DrFrame (+ CfL, BlockDecoded grid, MaxLumaW/H, get_filter_type 7.11.2.8); get_tx_size; Av1Tile (+ **frame-addressed** MI grids stride FMI_COLS + LoopfilterTxSizes + CdefIdx + CDEF read context via av1_tile_set_cdef_ctx; av1_tile_set_frame_mi for multi-tile) + Av1Block decode contexts |
-| `src/av1_partition.cyr` | `av1_` | partition tree (5.11.4/5) — decode_partition (all 10 types + split_or_horz/vert synthesized CDF) / decode_block (mode-info→tx-size→residual + MI-grid writes) + paired encode lane; Partition_Subsize / is_inside / partition ctx / reset_block_context |
-| `src/av1_tile.cyr` | `av1_` | tile/frame loop (5.11.2) — decode_tile (clear_above/left + SB loop: clear_cdef + clear_block_decoded_flags + read_lr + decode_partition) + av1_decode_intra_tile driver (CDF-context + init_symbol wiring, qbucket) + paired encode driver — **the first fully decoded keyframe** |
-| `src/av1_deblock.cyr` | `av1_` | deblocking loop filter (7.14) — kernels (filter-size / strength / limits + mask + narrow/wide sample filters) + the edge loop (av1_lf_edge) + main driver (av1_deblock: 7.14.1 frame-level gate + all vertical then horizontal boundaries, in place) |
-| `src/av1_decode.cyr` | `av1_` | AV1 decode spine (raw bytes → pixels) — **av1_decode_obus**: OBU-stream walk (av1_obu_next dispatch: SEQUENCE_HEADER→av1_seq_parse, FRAME_HEADER→uncompressed_header, FRAME OBU type 6→parse fh + byte-split tile group 5.10, TILE_GROUP→accumulate into a frame-decode context). **Av1FrameDec** frame-decode context (av1_frame_dec_new/group/finish): begins a frame, decodes each tile group's tiles into the SHARED frame grids (in-order/contiguous guard; dim-bomb → error), filters once when complete — supports **multi-tile + multi-tile-group + superres** frames at 8/10/12-bit. **av1_decode_frame**: thin single-group wrapper (new→group→finish; partial group → DR_ERR_UNSUPPORTED), used by the FRAME OBU path. av1_apply_loop_filters: in-loop pipeline (deblock 7.14 → CDEF 7.15 → **superres 7.16** → LR 7.17; superres upscales FrameWidth→UpscaledWidth, LR at the upscaled width); **filter activation** (av1_lr_params_from_fh 5.9.20/7.17 + av1_activate_intra_filters); **tile-group parse** (av1_tile_group_parse 5.11.1 + av1_read_le 4.10.4) |
-| `src/av1_mv.cyr` | `av1_` | motion-vector prediction (spec 7.10.2) — **foundation** (0.7.62): **Av1Mv** (row,col) MV representation (1/8-luma-sample units; av1_mv_new/row/col/set); **av1_lower_mv_precision** + **av1_lower_mv_comp** (7.10.2.10); **av1_setup_global_mv** (7.10.2.1 — the global-motion MV candidate: 2×3 affine projection of the block center through gm_type/gm_params, rounded with the symmetric av1_round2_signed). **candidate stack** (0.7.63): **Av1MvStack** (RefStackMv[8][2][2] + WeightStack[8] + NumMvFound/NewMvCount; av1_mv_stack_new/reset/num/newmv_count/weight/row/col); **av1_mv_stack_add** (dedup-or-append core of search stack 7.10.2.8/9 — lower + weight-accumulate-or-append capped at 8 + NewMvCount); **av1_mv_stack_sort** + **_swap** (stable descending sort 7.10.2.11); **av1_has_newmv**. **spatial scans** (0.7.64): **Av1MiRec** per-4×4 MI grid (av1_mv_grid_new/cell/set) + **Av1MvCtx** scan context (av1_mvctx_* + is_inside); **av1_mv_scan_row**/**_scan_col** (7.10.2.2/3 — end4/parity/len-step/useStep16/is_inside break); **av1_mv_scan_point** (7.10.2.4 — corner probe gated on is_inside+avail); **av1_add_ref_mv_candidate** (7.10.2.7) + **av1_mv_search_stack**/**_compound_search_stack** (7.10.2.8/9 — is_inter + single/compound ref-match dispatch + GLOBALMV substitution). **find_mv_stack** (0.7.65): **av1_find_mv_stack** (7.10.2 driver — scan sequence + REF_CAT_LEVEL bonus + Close/TotalMatches + two-region sort); **av1_mv_extra_search**/**_add_extra_mv_candidate**/**_store_combined** (7.10.2.12/13 — fill-to-2 + sign-bias + global fill + compound combine); **av1_mv_context_and_clamping** (7.10.2.14 — DrlCtxStack/New/Ref/ZeroMvContext); **av1_clamp_mv_row**/**_col** (spec 6). The MI grid is populated by inter mode-info; the temporal-MV arc is COMPLETE (av1_mv.cyr also holds av1_mv_save_field 0.7.102, Div_Mult/av1_get_mv_projection/av1_motion_field_estimation 0.7.103, av1_temporal_scan/av1_add_tpl_ref_mv 0.7.104, + the warp models av1_warp_estimation/av1_setup_shear/av1_warp_model_from_global) — no find_mv_stack deferral remains  **MI-GRID POPULATION** (0.7.74): **av1_mi_store_mode** (5.11.4 storage loop 1 — YModes/RefFrames/Mvs across the block's bw4 x bh4 footprint; Mvs only when inter, Mvs[1] only when compound) + **av1_mi_store_final** (loop 2 — IsInters/MiSizes + the `avail` marker); writes CLIPPED to the grid (blocks may overhang the frame edge) + a MiSize guard before the Num_4x4_Blocks_* table load. This CLOSES the producer->consumer loop: the scans above now read what the decoder stored  (0.7.77) Av1MiRec grew 80→112 with the inter-only CompGroupIdxs / CompoundIdxs / InterpFilters[0..1] the neighbour CDF contexts read, written by av1_mi_store_mode exactly where spec 5.11.4 loop 1 does (CompGroupIdxs/CompoundIdxs gated on !use_intrabc; InterpFilters not)  **WARP SAMPLES** (0.7.79): **av1_has_overlappable_candidates** (8x8-granularity x4|1 probe, frame-clipped) + **av1_warp_add_sample** (7.10.4.2 — block-top-left snap, the Clip3(16,112,..) MV-delta threshold, the keep-the-first-large special case) + **av1_find_warp_samples** (7.10.4.1) + the Av1WarpSamples record — the leaves read_motion_mode's OBMC/LOCALWARP gating needs |
-| `src/av1_intermode.cyr` | `av1_` | inter mode-info (spec 5.11.23+), bitstream-read layer — **MV component decode** (0.7.66): the nine MV CDF tables (mv_joint/sign/class/class0_bit/class0_fr/class0_hp/fr/hp/bit, §10 defaults in a 286-entry [MvCtx][comp] context; av1_mvcdf_new/blob + accessors); **av1_read_mv**/**_read_mv_component** (5.11.32 — mv_joint dispatch → per-component sign/class/magnitude split, force_int/allow_hp defaults, PredMv add) + paired encoder. **single-prediction mode reads** (0.7.67): the New_Mv/Zero_Mv/Ref_Mv/Drl_Mode CDFs (§10, 51-entry blob av1_imcdf_new/blob); **av1_read_inter_mode** (new_mv/zero_mv/ref_mv → NEWMV/GLOBALMV/NEARESTMV/NEARMV via the find_mv_stack contexts); **av1_read_drl_idx** (RefMvIdx via drl_mode + DrlCtxStack + NumMvFound); **av1_assign_mv_single** (PredMv from RefStackMv[pos]/GlobalMvs + read_mv for NEWMV → the block's Mv) + paired encoders — composes find_mv_stack (0.7.65) + read_mv (0.7.66). **reference-selection reads** (0.7.68): the Is_Inter[4]/Single_Ref[3][6] CDFs (§10, 66-entry blob av1_refcdf_new/blob); **av1_read_is_inter** (the @@is_inter symbol 5.11.30) + **av1_read_single_ref** (the single_ref_p1..p6 tree → RefFrame[0]∈LAST..ALTREF 5.11.25, RefFrame[1]=NONE) + paired encoders; the neighbour-count CDF contexts (8.3) are caller inputs. **compound references** (0.7.69): the Comp_Mode[5]/Comp_Ref_Type[5]/Comp_Ref[3][3]/Comp_Bwd_Ref[3][2]/Uni_Comp_Ref[3][3] CDFs (§10, blob 66→168); **av1_read_comp_mode** (single vs compound) + **av1_read_compound_ref** (comp_ref_type → unidir 4 same-direction pairs / bidir fwd RefFrame[0] + bwd RefFrame[1], all 16 pairs 5.11.25) + paired encoders. **compound mode path** (0.7.70): the 8-symbol **Compound_Mode** CDF (§10, blob 51→123) + Compound_Mode_Ctx_Map; **av1_read_compound_mode** (compound_mode → YMode); **av1_get_mode** (per-list mode split); **av1_assign_mv_compound** (two-list assign via per-list av1_assign_mv_list) + read_drl_idx extended to compound. **interp filter + motion mode** (0.7.71): the 3-symbol **Interp_Filter[16][4]** CDF (§10, blob 123→341) + **av1_read_interp_filter**; the MiSize-indexed motion-mode reads **av1_read_motion_mode** (SIMPLE/OBMC/LOCALWARP, Motion_Mode[22][4]) + **av1_read_use_obmc** (binary, Use_Obmc[22][3]) + paired writers (av1_imcdf_interp/motionmode/useobmc accessors + av1_imcdf_put3). **inter-intra reads** (0.7.72): a NEW **av1_iicdf** blob (464 i64) tiling the Inter_Intra[3]/Inter_Intra_Mode[3]/Wedge_Inter_Intra[22]/Wedge_Index[22][16] CDFs (§10); **av1_read_interintra** (binary) + **av1_read_interintra_mode** (4-sym II_DC/V/H/SMOOTH), both ctx=Size_Group[MiSize]-1 (reusing av1_size_group); **av1_read_wedge_interintra** (binary) + **av1_read_wedge_index** (16-sym, MiSize-indexed, shared with compound_type) + paired writers (av1_iicdf_put16 + av1_iicdf_wedge_unif). **read_compound_type** (0.7.73): the full 5.11.29 DRIVER — **av1_read_comp_group_idx**/**av1_read_compound_idx** (binary, 6 ctx) + **av1_read_compound_type_sym** (binary, COMPOUND_TYPES=2, symbol IS the enum) + **av1_read_compound_type** composing them with the shared wedge_index + wedge_sign/mask_type L(1) literals (Wedge_Bits[MiSize]==0 forces DIFFWTD; the non-compound path reads NO symbol — compound_type falls out of interintra/wedge_interintra); Wedge_Bits[22] + the av1_comptype_* record; blob 464→566; paired encoder-inverse. EVERY 5.11.23 INTER SYMBOL READ IS IN — but the 5.11.15 OUTER DISPATCH still rejects segmentation / delta-q / delta-lf / the intra fork (av1_intermode.cyr), so an inter FRAME does not decode  **NEIGHBOUR CDF CONTEXTS** (0.7.75): **av1_nbctx_setup** (5.11.15 — the eight Above/Left RefFrame/Intra/Single values from the MI grid; unavailable defaults are ASYMMETRIC: RefFrame[0]→INTRA_FRAME, RefFrame[1]→NONE) + **av1_check_backward** / **av1_count_refs** / **av1_ref_count_ctx** (§9 leaves) + **av1_is_inter_ctx** and **av1_comp_mode_ctx** — the FIRST un-deferral: these now feed av1_read_is_inter (0.7.68) / av1_read_comp_mode (0.7.69) for real. The single_ref/comp_ref family + the contexts needing CompGroupIdxs/CompoundIdxs/InterpFilters are later bites  **REFERENCE-CONTEXT FAMILY** (0.7.76): the seven ref_count_ctx derivations (**av1_comp_ref_ctx** / **_p1** / **_p2**, **av1_comp_bwdref_ctx** / **_p1**, **av1_single_ref_p1_ctx**, **av1_uni_comp_ref_p1_ctx**) + **av1_is_samedir_ref_pair** + **av1_comp_ref_type_ctx** (the only non-count one) + the fillers **av1_single_ref_ctxs** / **av1_comp_ref_ctxs**, which populate the refctx[6] / Av1CompCtxIdx records av1_read_single_ref (0.7.68) / av1_read_compound_ref (0.7.69) take — the reference reads' contexts are no longer caller inputs. single_ref_p2..p6 / uni_comp_ref / uni_comp_ref_p2 are the spec's ALIASES, expressed by CALLING the aliased fn so they cannot drift  **THE LAST CDF CONTEXTS** (0.7.77): Av1NbCtx grew 80→144 caching the neighbour CompGroupIdxs/CompoundIdxs/InterpFilters; **av1_comp_group_idx_ctx** (clamped to 5), **av1_compound_idx_ctx** (ALTREF bump 1 not 3, NO clamp; fwd_eq_bck is caller frame-state) and **av1_interp_filter_ctx** (4-wide bank by (dir, is-compound) + the neighbours' agreed filter type). **EVERY inter CDF context is now derived** — the caller supplies only AvailU/AvailL + the order-hint distances, as the spec does  **THE GATING ORCHESTRATORS** (0.7.78): **av1_read_interintra_mode** (the full 5.11.28 gate + the Av1InterIntraRec side-effects; leaf renamed av1_read_interintra_mode_sym to break a SILENT duplicate-name shadow) + **av1_needs_interp_filter** + **av1_read_interp_filters** (the 5.11.23 tail: SWITCHABLE / dual-filter / mirror / EIGHTTAP) + paired inverses — the gating 0.7.71/0.7.72 left to 'the caller'  **READ_MOTION_MODE DRIVER** (0.7.80): **av1_read_motion_mode** (the full 5.11.27 gate over the 0.7.71 _sym leaves + the 0.7.79 warp-sample leaves + av1_is_scaled; early SIMPLE consumes NO symbol; find_warp_samples always runs before the @@use_obmc-vs-@@motion_mode split) + **av1_write_motion_mode** (gate-replaying inverse); the 0.7.71 leaves renamed av1_read/write_motion_mode_sym  **READ_REF_FRAMES DISPATCHER** (0.7.81): **av1_read_ref_frames** (5.11.25 — skip_mode/SkipModeFrame + the two segmentation fixed paths + the reference_select && min(bw4,bh4)>=2 comp_mode gate into the 0.7.68/0.7.69 trees with derived contexts; persistent ctx scratch av1_rrf_scratch) + **av1_write_ref_frames** (gate-replaying inverse)  **INTER_BLOCK_MODE_INFO** (0.7.82): **av1_inter_block_mode_info** (5.11.23, THE ORCHESTRATOR — composes read_ref_frames → find_mv_stack (refs + global-MV candidates installed here) → YMode → DRL → assign_mv → interintra (side-effect applied between stages) → motion_mode (post-ii ref1) → compound_type → the interp tail; Av1InterBlock output record) + **av1_write_inter_block_mode_info** + the av1_write_assign_mv_* family  **INTER_FRAME_MODE_INFO** (0.7.83): the Skip_Mode CDF + **av1_read_skip_mode(_sym)** (5.11.11 full gate) + **av1_read_is_inter** (5.11.15 selection; leaf renamed _sym) + **Av1BlockInfo** + **av1_inter_frame_mode_info** (the outer dispatch: nbctx preamble → skip_mode → skip → cdef splice → is_inter → the 5.11.23 fork; segmentation/delta/intra-fork gate UNSUPPORTED consuming nothing, roadmap.md) + inverse |
-| `src/av1_dpb.cyr` | `av1_` | decoded-picture buffer / ref-frame ring (spec 7.20 + 7.21) — **Av1Dpb** 8-slot pixel FrameStore (av1_dpb_new/frame/valid/count); **reference frame update** (7.20): av1_dpb_store (pixel half — stores a decoded frame into every refresh_frame_flags slot) + av1_dpb_update (full process: pixel store + the metadata half av1_frame_update_refs); **reference frame loading** (7.21): av1_dpb_load (serves show_existing_frame from FrameStore[frame_to_show_map_idx]); **av1_dpb_ref_frame** (the inter/MC hook: LAST..ALTREF → ref_frame_idx → the stored DrFrame av1_mc_pred_block reads); **av1_decode_stream** (multi-frame OBU walk — decodes every coded frame into the DPB, serves show_existing, returns the last shown frame; av1_decode_obus stays the single-frame entry). PIXEL ring only; the saved-MV half is IN (AV1REF_SAVED_MF in av1_frame.cyr + the av1_frame_dec_finish save hook, 0.7.102); saved-CDF/segment-id + full 7.21 metadata reload remain later bites |
-| `src/av1_lst.cyr` | `av1_` (`av1_tile_list_*` / `av1_lst_*`) | large scale tile (0.8.4; 7.3) — `tile_list_obu` parse, `av1_decode_tile_list` against application-supplied anchors (scratch DPB + reference slot), the decoder's large-scale tile mode and anchor API |
-| `src/av1_cdef.cyr` | `av1_` | CDEF (7.15) — kernels (direction/variance + constrain + tap filter + tables) **and the driver**: av1_cdef_process (outer loop) / av1_cdef_block (7.15.1 copy + idx/skip gates + var-scaled luma + chroma) + av1_cdef_frame_new + av1_cdef_coverage_ok (MI-grid guard: rejects, never OOBs). Consumes the CdefIdx grid + Skips + fh strengths |
-| `src/av1_superres.cyr` | `av1_` | superres upscaling (7.16) — Upscale_Filter[64][8] (dav1d resize filter negated to spec form; row-sum/integer-pel/mirror + per-phase position-checksum verified) + av1_superres_filter_pixel (one sample: phase/base/edge-clamp + Round2(sum,7) + Clip1) + av1_superres_upscale_row (the row loop, == dav1d resize_c) + av1_superres_step / av1_superres_x0 (dx/mx0 geometry, == dav1d scale_fac + get_upscale_x0) + av1_superres_upscale_frame (per-plane/row upscale into a new frame) + av1_superres_upscale_new (used by the in-loop pipeline to lift a downscaled frame to UpscaledWidth between CDEF and LR) — all reference-confirmed against dav1d; superres decodes end-to-end |
-| `src/av1_grain.cyr` | `av1_` (`av1_grain_*`) | film grain synthesis (0.8.4; 7.18.3) — the LFSR, generate-grain AR filter, scaling lookup and add-noise process, stripe by stripe onto the output copy |
-| `src/av1_mc.cyr` | `av1_` | inter prediction (motion comp) — Subpel_Filters[6][15][8] (dav1d_mc_subpel_filters: REGULAR/SMOOTH/SHARP + 2 w≤4 variants + scaled-bilinear; dav1d convention, rows sum 64; verified by row-sum/mirror-symmetry/independent position-checksum) + av1_subpel_filter accessor + **av1_mc_put_8tap** (2-pass 8-tap MC kernel == dav1d put_8tap_c: integer/H/V/H+V, dav1d intermediate precision, persistent mid scratch, reference-tested) + **av1_mc_emu_edge** (frame-boundary block fetch == dav1d emu_edge_c: out-of-frame reads clamp to the edge, reference-tested) + **av1_mc_pred_block** (the MC driver, spec 7.11.3.1 steps 10+13: unscaled 1/16-pel MV split av1_mc_pos16 → emu_edge gather → put_8tap → Clip1 into a DrFrame; single-ref/translation-only/non-compound/unscaled base case, scaled/BILINEAR MC rejected (compound + warp now in); spec-literal-reference-tested; 5-slice review → 3 defects fixed) + persistent scratch (av1_mc_drv_scratch / av1_mc_mid_scratch). now also ALL compound (AVERAGE/DISTANCE/DIFFWTD/WEDGE) + inter-intra + all four warp forms (av1_warp_affine_8x8/av1_warp_pred_block/_gen + warp-filter table) + OBMC + av1_mc_pred_compound; every MC geometry, motion mode, compound/masked form, interpolation filter and reference geometry is in (scaled-reference MC wired 0.7.110, BILINEAR 0.7.108); inter FRAMES decode end-to-end as of 0.7.119-0.7.125 (intra fork 0.7.122/123, segmentation 0.7.125); they still DIVERGE from an external reference (recon rounding E2b + entropy desync E2c) and delta-q/delta-lf reject |
-| `src/av1_intertile.cyr` | `av1_` | INTER tile decode (0.7.84+) — **av1_decode_block_inter** (the per-block inter prediction driver: sets up the MV context + inter mode-info, then per plane dispatches translation MC / compound (av1_mc_pred_compound) / inter-intra (av1_mc_pred_interintra_w) / warp — LOCALWARP + GLOBALWARP + inter-intra warp-blend + compound-global warp; the per-plane useWarp gate, the warp-model build LOCALWARP-via-warp_estimation / GLOBALWARP+compound-via-warp_model_from_global) + **av1_residual_inter_encode** (non-skip + var-tx inter residual, given-residual encoder) + **av1_decode_inter_tile** / **av1_encode_inter_tile** (the tile drivers) + **av1_tile_set_inter_ctx** (frame-start setup incl. the use_ref_frame_mvs-gated motion_field_estimation hook, 0.7.103). Only scaled-reference/BILINEAR MC remains for inter frames to decode end-to-end |
-| `src/av1_lr.cyr` | `av1_` | loop restoration (7.17) — filter kernels (Wiener 7.17.5/6/7 + self-guided/SGR 7.17.2/3) **and the driver**: av1_lr_process (7.17.1 copy + stripe loop) / av1_lr_restore_block (7.17.2 stripe geometry + Wiener/SGR dispatch) + count_units + Av1LrParams (per-unit LrType/LrWiener/LrSgrSet/LrSgrXqd) **and the bitstream read** (5.11.57): read_lr_unit (type CDFs + Wiener-coeff / SGR-set-xqd subexp + RefLrWiener/RefSgrXqd predictor) + read_lr (per-SB unit-range geometry) + the decode_tile wiring (AV1TILE_LRPARAMS, 0.7.39). Inert until a frame-level driver attaches the params |
-| `src/av1_hdrw.cyr` | `av1_` (`av1_hdrw_*`) | the header writers (0.8.6; inter frame headers 0.8.8) — sequence header, every frame header type, OBU / tile group framing; a record they accept is its parse, word for word |
-| `src/av1_ftx.cyr` | `av1_` | forward transform (0.8.6) — the 7.13 inverses transposed at 12-bit, bit-exact with libaom's forward transform |
-| `src/av1_fquant.cyr` | `av1_` | quantizer (0.8.6) — libaom's dead-zone rules in exact arithmetic, at the decoder's own steps and matrix weights |
-| `src/av1_rd.cyr` | `av1_` | rate and distortion (0.8.7) — libaom's key / inter frame RD multipliers, RDCOST, the SSE in libaom's distortion units |
-| `src/av1_enc_trellis.cyr` | `av1_` (`av1_etr_*`) | the trellis (0.8.10 bite 10) — libaom's `av1_optimize_txb` at good quality over one transform block's levels, each symbol costed by the estimator against the tile's CDFs; held to libaom's compiled function by `scripts/refs/trellis_ref.py` |
-| `src/av1_rc.cyr` | `av1_` (`av1_rc_*`) | rate control (0.8.10) — the qindex each frame is coded at: libaom's one-pass AOM_Q ladder in exact integers (`av1_rc_qindex_scaled`, `av1_rc_ladder_qindex`); the VBR controller (bite 3, ADR 0004): Q16 `av1_rc_log2` / `av1_rc_exp2`, the fitted rate model, the reservoir plan `av1_rc_pick`, `av1_rc_calibrate` (the trial), `av1_rc_update` with rav1e's Bessel follower |
-| `src/av1_enc.cyr` | `av1_` (`av1_enc_*` / `av1_encoder_*`) | the encoder (0.8.6 on) — key and inter frames, every `decide` bit's search (modes, transforms, partition, motion, references, intra / compound blocks, filters, deblocking levels, CDEF) by RD, the reconstruction the decoder's own code; the symbol-log replay of the filters' tile syntax (`av1_enc_log_replay`) |
-| `src/av1_enc_lr.cyr` | `av1_` (`av1_enc_lr_*`) | the loop restoration search (0.8.9) — libaom's `av1_pick_filter_restoration`, self-guided path, through the decoder's own box filter and projection |
+| `src/drishti.cyr` | core `dr_` | error record + reserved code bands, `drishti_version()` → 8011 (`MAJOR*1000000 + MINOR*1000 + PATCH`), format sniff (`dr_sniff`) |
+| `src/bits.cyr` | core `dr_` | MSB-first bitreader / bitwriter with sticky errors; leb128 / uvlc / ue / se / su / ns read + write, FloorLog2, LE / BE byte helpers |
+| `src/ivf.cyr` | core `dr_ivf_` | IVF read / write (AV01 / VP80 / VP90) |
+| `src/frame.cyr` | core `dr_frame_` | shared YUV planar frame (DrFrame): 1 or 3 planes of 16-bit samples, subsampling, border, `dr_clip1`, `dr_frame_block_inside`; the frame pool the decoder's memory bound draws on |
+| `src/av1_obu.cyr` | `av1_` | OBU header parse, iterator walk and header write (5.3.1–5.3.3); trailing-bits / byte-alignment checks (5.3.4 / 5.3.5); the `drop_obu` operating-point test |
+| `src/av1_seq.cyr` | `av1_` | `sequence_header_obu` (5.5.1–5.5.5) → Av1Seq, every field; `choose_operating_point` |
+| `src/av1_frame.cyr` | `av1_` | uncompressed frame header (5.9.2–5.9.31) for every frame type → Av1FrameHeader; the eight-slot reference state (7.8 `set_frame_refs`, the 7.20 metadata save, the 7.21 loads); `av1_is_scaled` (5.11.27), `av1_seg_feature_active` (5.11.14) |
+| `src/av1_hdrw.cyr` | `av1_` (`av1_hdrw_*`) | header writers: sequence header, every frame header type, OBU / tile-group framing; each the exact inverse of its parser, record for record |
+| `src/av1_symbol.cyr` | `av1_` | symbol decoder (8.2) + its exact-inverse encoder, the rate estimator, the symbol log / replay the filter searches code through, and the `_bool` subexp family (5.11.58) |
+| `src/av1_itx.cyr` | `av1_` | inverse transforms (7.13): DCT 4–64, ADST 4–16, identity, WHT, and the 2D driver |
+| `src/av1_intra.cyr` | `av1_` | intra prediction (7.11.2): DC / PAETH / SMOOTH ×3, directional with the edge filter and upsample, recursive filter-intra; chroma-from-luma (7.11.5) |
+| `src/av1_quant.cyr` | `av1_` | dequantization (7.12.2): Dc / Ac_Qlookup (8 / 10 / 12-bit), `get_qindex`, `get_dc_quant` / `get_ac_quant`, the per-plane delta selection |
+| `src/av1_qm.cyr` | `av1_` (`av1_qm_*`) | quantizer matrices (7.12.3 step 1b, 9.5): packed fundamental matrices expanded by 9.5.2; `av1_qm_matrix` picks a transform block's |
+| `src/av1_recon.cyr` | `av1_` | reconstruct (7.12.3): dequantization with the QM path, `dqDenom`, the 2D inverse transform, FLIPADST flips, the `Clip1` add behind the block-write guard |
+| `src/av1_ftx.cyr` | `av1_` (`av1_ftx_*`) | forward transform (encoder): the 7.13 inverses transposed at 12-bit, bit-exact with libaom's |
+| `src/av1_fquant.cyr` | `av1_` (`av1_fquant_*`) | quantizer (encoder): libaom's dead-zone rules in exact integers, at the decoder's own steps and matrix weights |
+| `src/av1_scan.cyr` | `av1_` | coefficient scans: `get_scan` (5.11.41) + the 32 Default / Mrow / Mcol tables (9.2) |
+| `src/av1_coeff.cyr` | `av1_` | coefficient level contexts (8.3.2): `get_tx_class`, `get_coeff_base_ctx`, `get_br_ctx`, the eob_pt context, their offset tables |
+| `src/av1_coeffcdf.cyr` | `av1_` | default coefficient CDFs (9.4): all seven families × 4 quantizer buckets |
+| `src/av1_noncoeffcdf.cyr` | `av1_` | default non-coefficient CDFs (9.4) other than the inter-mode families: partition (W8–W128), skip, intra modes, CfL, angle, filter-intra, tx size / type / partition, restoration type, segment id, delta q / lf, palette, intrabc; `av1_ncdf_new` |
+| `src/av1_modeinfo.cyr` | `av1_` | `intra_frame_mode_info` (5.11.7) decode + inverse encode: segment id (5.11.9 / 5.11.19), skip (5.11.11), delta q / lf (5.11.12 / 5.11.13), intra modes, angles, CfL, filter-intra, `read_cdef` / `clear_cdef` (5.11.55 / 5.11.56); the block-size conversion tables (9.3) and `get_plane_residual_size` (5.11.38) |
+| `src/av1_palette.cyr` | `av1_` (`av1_pal_*`) | palette: `palette_mode_info` (5.11.46) with `get_palette_cache`, `palette_tokens` (5.11.49) with `get_palette_color_context` (5.11.50), the 7.11.4 prediction; decode + plan-driven encode |
+| `src/av1_txsize.cyr` | `av1_` | `read_tx_size` (5.11.15, the intra branch of 5.11.16) + inverse, its `tx_depth` context; Max_Tx_Size_Rect / Max_Tx_Depth / Split_Tx_Size / Tx_Size_Sqr tables |
+| `src/av1_txtype.cyr` | `av1_` | `transform_type` (5.11.47), `get_tx_set` (5.11.48), `compute_tx_type` (5.11.40), intra and inter sets; decode + inverse |
+| `src/av1_coeffs.cyr` | `av1_` | `coeffs()` (5.11.39) decode + exact-inverse encode; the txb_skip / dc_sign contexts (8.3.2) and the per-tile adaptive coefficient CDFs |
+| `src/av1_residual.cyr` | `av1_` | `residual()` (5.11.34) with 64x64 chunking, `transform_block` (5.11.35: intra / CfL / palette prediction → coeffs → reconstruct), `get_tx_size` (5.11.37), `get_filter_type` (7.11.2.8); the Av1Tile record and its frame-addressed MI grids |
+| `src/av1_partition.cyr` | `av1_` | `decode_partition` (5.11.4) / `decode_block` (5.11.5) at both superblock sizes, `intra_segment_id` (5.11.8), the per-block setup; hands inter-lane blocks to `av1_decode_block_inter`; paired encode walk |
+| `src/av1_lr.cyr` | `av1_` | loop restoration (7.17): the frame process and 7.17.1 `loop_restore_block`, self-guided (7.17.2 / 7.17.3) and Wiener (7.17.4–7.17.6) filters; `read_lr` / `read_lr_unit` (5.11.57 / 5.11.58) + writers |
+| `src/av1_tile.cyr` | `av1_` | `decode_tile` (5.11.2): context clears (6.10.2), the superblock loop (clear_cdef, read_lr, delta reset, decode_partition), the per-tile CDF / symbol-coder setup; intra-lane tile drivers, decode and encode |
+| `src/av1_deblock.cyr` | `av1_` | deblocking (7.14): filter size / strength / limits with the delta-lf and segment levels, the sample filters, the edge loop, `av1_deblock` / `av1_deblock_pass` |
+| `src/av1_cdef.cyr` | `av1_` | CDEF (7.15): direction search, `constrain`, tap filter, block process and frame driver, with the MI-grid coverage guard |
+| `src/av1_superres.cyr` | `av1_` | superres upscaling (7.16): Upscale_Filter, the row filter, step / x0 geometry, per-plane frame upscale |
+| `src/av1_grain.cyr` | `av1_` (`av1_grain_*`) | film grain synthesis (7.18.3), stripe by stripe onto the output copy |
+| `src/av1_mc.cyr` | `av1_` | inter prediction kernels (7.11.3): Subpel_Filters, unscaled and scaled 8-tap MC, edge emulation, block warp and Warped_Filters, wedge / difference-weight / inter-intra / distance-weight masks, mask blend, OBMC masks, compound and intrabc prediction |
+| `src/av1_mv.cyr` | `av1_` | MV prediction: `find_mv_stack` (7.10.2, temporal scan included), motion-field estimation (7.9) and MV storage (7.19), `has_overlappable_candidates` / `find_warp_samples` (7.10.3 / 7.10.4), warp estimation and `setupShear` (7.11.3.6–7.11.3.8); the MI-grid storage loops of 5.11.5 |
+| `src/av1_intermode.cyr` | `av1_` | inter mode info: `read_skip_mode` (5.11.10), `inter_frame_mode_info` (5.11.18), `is_inter` (5.11.20), `inter_block_mode_info` (5.11.23), 5.11.25–5.11.32 (references, `assign_mv`, motion mode, inter-intra, compound type, `read_mv`); their 8.3.2 contexts and 9.4 CDFs; every read's inverse writer and the encoder's record setters |
+| `src/av1_decode.cyr` | `av1_` | decode spine: `av1_decode_obus` (single-frame OBU walk, FRAME-OBU split 5.10), tile-group parse (5.11.1), header-end checks, Av1FrameDec (multi-tile, multi-group frames), the 7.4 filter pipeline (deblock → CDEF → superres → LR) |
+| `src/av1_dpb.cyr` | `av1_` (`av1_dpb_*` / `av1_decoder_*`) | DPB pixel ring (7.20 / 7.21); the streaming decoder Av1Decoder (operating point, frame-size limit, memory bound, film-grain output); `av1_decode_stream` |
+| `src/av1_lst.cyr` | `av1_` (`av1_lst_*` / `av1_tile_list_*`) | large scale tile (7.3, 5.12): `tile_list_obu` parse, `av1_decode_tile_list` against application-supplied anchors |
+| `src/av1_intertile.cyr` | `av1_` | inter-lane tile decode + encode: `decode_block`'s inter branch, `compute_prediction` (5.11.33), OBMC (7.11.3.9 / 7.11.3.10), `read_var_tx_size` (5.11.17) and `transform_tree` (5.11.36), intrabc (5.11.7, `is_mv_valid` 6.10.25), the cross-frame CDF bundle (7.20 save / 7.21 load) |
+| `src/av1_rd.cyr` | `av1_` (`av1_rd_*`) | rate and distortion: SSE in libaom's units, RDCOST, libaom's key and inter frame multipliers |
+| `src/av1_enc_trellis.cyr` | `av1_` (`av1_etr_*`) | the trellis: libaom's `av1_optimize_txb` at good quality, each symbol costed by the estimator |
+| `src/av1_enc_gm.cyr` | `av1_` (`av1_egm_*`) | global motion estimation: libaom's at good-quality speed 6 (pyramid, FAST-9 corners, DIS flow, RANSAC ROTZOOM, refinement) in IEEE doubles (ADR 0006) |
+| `src/av1_rc.cyr` | `av1_` (`av1_rc_*`) | rate control: libaom's AOM_Q ladder, the VBR reservoir plan over fitted rate curves (ADR 0004), the CBR buffer, the CQ floor, the recode |
+| `src/av1_enc_pal.cyr` | `av1_` (`av1_epal_*`) | palette colour search (libaom's k-means, colour counts, top colours, optimise, dedupe) and the screen-content detector |
+| `src/av1_enc_ibc.cyr` | `av1_` (`av1_eibc_*`) | intra block copy vector search: the reference DV, an 8x8-window hash search, pattern searches in the above and left regions |
+| `src/av1_enc.cyr` | `av1_` (`av1_enc_*` / `av1_encoder_*`) | the encoder: key and inter frames, each `AV1ENC_DECIDE_*` decision by RD through the decoder's own reconstruction (the deblocking levels by SSE, global motion by libaom's error-advantage test), the reference ring, key frames and scene cuts, the rate-control modes, the filters' symbol-log replay, IVF output |
+| `src/av1_enc_lr.cyr` | `av1_` (`av1_enc_lr_*`) | loop restoration search: libaom's `av1_pick_filter_restoration` at speed 0 (self-guided, Wiener, switchable) through the decoder's own filters |
 | `src/h264_nal.cyr` | `h264_` | Annex-B scan, NAL hdr, EPB strip/insert, composer |
 | `src/h264_ps.cyr` | `h264_` | SPS (full, incl. High branch + crop) / PPS (minimal) |
 | `src/h265_nal.cyr` | `h265_` | strict Annex-B scan, 2-byte NAL hdr, RBSP extract |
@@ -1955,7 +1978,8 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 
-`src/main.cyr` is the include-wiring root (no code).
+`src/main.cyr` is the include wiring point (no code): it includes these 55 modules in this order, mirroring
+`cyrius.cyml [lib].modules`.
 
 ## Gates
 
@@ -1964,15 +1988,17 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,429 assertions**, no crash/hang, all exits known codes
+- `make fuzz` — **7,434 assertions** over five harnesses (the container/VLC layer, the AV1 decode path, mutated
+  real streams, the header writers, the encoder), no crash/hang, all exits known codes
 - `make bench` — bitreader/VLC numbers in CHANGELOG
-- `make fmt-check` — exit 0; `make lint` — exit 0, clean for **every** module
-  (80/80 targets report 0 untracked deferrals + 0 warnings), not just the AV1
-  ones. No tracked lint deferrals are outstanding and no line in the tree
-  exceeds 120 chars. (An earlier note here named three "pre-existing deferrals"
-  at `h264_ps.cyr:59` / `vpx_bool.cyr:104` / `tests/av1_frame.tcyr:55` — none is
-  a deferral or a length violation. The note was wrong; removed by the 0.7.79
-  doc-claim audit.)
+- `make bench-codecs` — drishti against dav1d, aomdec, aomenc and rav1e: speed and compression
+  ([`docs/benchmarks.md`](../benchmarks.md), 0.8.11)
+- `make fmt-check` — exit 0; `make lint` — exit 0, clean for **every** module (all 124
+  targets — `src/*.cyr`, `programs/*.cyr`, `tests/*.tcyr` — report 0 untracked deferrals + 0
+  warnings), not just the AV1 ones. No tracked lint deferrals are outstanding and no line in
+  the tree exceeds 120 chars. (An earlier note here named three "pre-existing deferrals" at
+  `h264_ps.cyr:59` / `vpx_bool.cyr:104` / `tests/av1_frame.tcyr:55` — none is a deferral or a
+  length violation. The note was wrong; removed by the 0.7.79 doc-claim audit.)
 - `cyrius distlib` — `dist/drishti.cyr` verified compile-clean via a
   consumer-style build
 - **adversarial spec reviews** — field-by-field cross-checks against the
@@ -2181,69 +2207,40 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 
 > ### Picking this up cold — the next task, concretely
 >
-> **Where we are (0.8.10, the fifth encode batch, cut 2026-12-06).** Decode closed at 0.8.5; since 0.8.6 drishti
-> encodes a key frame, since 0.8.7 it decides its partitions, intra modes and luma transforms by RD, since 0.8.8 it
-> encodes inter frames — motion searched, each block's mode and reference chosen by RD — since 0.8.9 it decides every
-> coding tool by RD, and since 0.8.10 it hits a target bitrate (VBR, CBR, CQ), places key frames at an interval and
-> at scene cuts, codes palettes and intra block copy, and closes the natural-motion gap bite 9 measured (eighth-sample
-> vectors, the trellis, a local warp's refined vector, global motion): +3.77% against `aomenc --cpu-used=8` on natural
-> pictures, −7.25% on testsrc2. **`make conformance` is 9101 matched / 0 KNOWN-GAP / 0 regressed / 0 skipped.** Every
-> hard decode case is BIT-EXACT against libaom on EVERY frame, with dav1d as a tiebreak, and every picture and clip
-> drishti encodes decodes in `aomdec` and dav1d to drishti's reconstruction, frame for frame.
-> The decode side covers:
-> - every profile, bit depth (8/10/12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome);
-> - GOPs to 90 frames: hidden frames, `show_existing_frame`, every refresh slot, SWITCH frames, error resilience;
-> - frame sizes from 1x1 up at both superblock sizes, superres, and scaled references;
-> - every coding tool: quantizer matrices, film grain, intra block copy, palette, delta-q / delta-lf,
->   segmentation, multi-tile, large-scale tile (vs libaom's lightfield tools), and scalable streams at every
->   operating point;
-> - ALL 242 published libaom vectors (0.8.5 bite 1), every frame and no frame more (`sizeup` / `sizedown`
->   remuxed from .mkv; the svc vectors at every operating point);
-> - streams from libaom, rav1e and SVT-AV1, and committed reproducers under `tests/repro/` that run without libaom.
+> **Where we are (0.8.11, cut 2026-12-07): the AV1 arc is CLOSED.** drishti decodes AV1 conformance-clean against
+> libaom (every frame of the 242 published vectors, every profile, depth, format and tool; `make conformance`
+> 9311 matched / 0 KNOWN-GAP / 0 regressed / 0 skipped) and encodes it round-trip clean: every picture and clip
+> it codes decodes in `aomdec`, dav1d and drishti to exactly its reconstruction, at every size and in every format.
+> The encoder decides every tool by RD (deblocking by SSE, global motion by libaom's estimate), hits a target
+> bitrate, and on the acceptance clips is +3.77% / −7.25% BD-rate against `aomenc --good --cpu-used=8` and
+> −17.29% / −45.18% against rav1e at its default speed. It is slow: 240–302 times dav1d's CPU time to decode, about
+> a thousand to 2,600 times aomenc's to encode (`docs/benchmarks.md`). What is NOT done or measured is listed under
+> HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NEXT: 0.8.11, "AV1 closes: round-trip clean on both lanes, documented, benchmarked, audited"** (roadmap table):
-> drishti encode → drishti decode and drishti encode → `aomdec` bit-exact across the full geometry and format matrix;
-> the encode-lane conformance gate, encode-side fuzzing, every geometry from 0.8.3 driven through the encoder;
-> `docs/api.md` for the AV1 surface; benchmarks (decode vs dav1d, encode vs rav1e / aomenc); CHANGELOG and state.md
-> reconciled; the arc-end audit run once against the closed line. 0.8.10's history — rate control, key frames, the
-> screen-content tools and the natural-motion gap, bite by bite — is in the CHANGELOG and the version block above.
+> **NEXT: 0.9.x, H.264/AVC — decode + encode, replacing openh264** (roadmap § 0.9.x). The baseline (0.7.0) is the
+> NAL layer and the parameter sets. The roadmap lists the work (slice + CAVLC, the intra I-frame decode milestone,
+> P slices with MC and deblocking, CABAC + High, conformance against the ITU / JM vectors, the encode lane) but no
+> batches yet. **The first task is to plan 0.9.x's batches**, each with ONE stated outcome that a gate can
+> demonstrate (roadmap § How releases are cut), conformance tooling first, as AV1's 0.8.2 hardened its gate before
+> widening decode. No release count is set for the arc (the dozen was AV1's alone).
 >
-> **WORK TO BE DONE — after the 0.8.10 cut (2026-12-06).** 0.8.10 is cut: global motion (bite 12, `e945b4e`), the
-> acceptance bars (`4bb4b63`) and the cut itself (uncommitted until the user commits). Two of the roadmap's 0.8.10
-> lines stay open: a `--lag-in-frames`-style lookahead "if RC needs it" (nothing has shown it does) and why the trellis
-> costs on the testsrc2 pan (item 3). In order:
+> **WORK TO BE DONE — after the 0.8.11 cut (2026-12-07).** In order:
 >
-> 1. **0.8.11, AV1 closes** (the roadmap's last AV1 batch; see NEXT above), IN PROGRESS from 2026-12-07; the user
->    lets each bite be committed as it lands and tags the release. Bite 1 done: the encoder at every decode-sweep size
->    (1x1 up, both superblock sizes, deciding nothing and everything) and in every format at every depth, gated by
->    aomdec and dav1d. Bite 2 done: encode-side fuzzing (`tests/av1_enc.fcyr`, 192 random configurations,
->    2,068 checks; `make fuzz` 7,434). Bite 3 done: `docs/api.md`. Bite 4 done: `docs/benchmarks.md`
->    (`make bench-codecs`). Left: the arc-end audit, and the CHANGELOG, state.md, roadmap
->    and README reconciled. **CI** passes on the 0.8.10 tag (`bf42a15`, Test step 916 s) after the `av1_enc` sweep fix;
->    `4bb4b63`'s earlier failure (913 s) was something else, so ask for its job log if CI fails again.
-> 2. **The licence question, DECIDED 2026-12-07 by the user:** note libaom's use with its licence, but apply no BSD-2
->    terms: drishti stays GPL-3.0-only as a whole, the Cyrius adaptation included. `NOTICE.md` lists every module and
->    script adapted from libaom (and rav1e, fastfeat, dav1d) with that project's licence text, as attribution; no
->    drishti file carries a BSD header of its own. The fastfeat and rav1e notices stay where they were kept, in
->    `src/av1_enc_gm.cyr` and `src/av1_rc.cyr`.
-> 3. **Open question, measure before fixing:** why the trellis costs +1.31% on the testsrc2 pan where libaom's own
->    trellis gains −0.27% (−0.76% in drishti's frame structure). The function is libaom's, block for block; chroma
->    takes most of the loss (U and V −0.45 dB at equal bytes, q120). Not the cause: libaom's speed-6 arrangement
->    (final pass only, +0.66%), the dead-zone start (+2.41%), libaom treating screen content differently (it does not).
+> 1. **0.9.x: plan the batches, then the first one** (see NEXT above).
+> 2. **CI:** check it after the user pushes (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`; job
+>    logs need the user). It passed on the 0.8.10 tag (`bf42a15`, Test step 916 s of the runner's budget; each
+>    suite has 300 s). The fuzz harnesses do not run in CI.
+> 3. **Open question, measure before fixing (not charter work):** why the trellis costs +1.31% on the testsrc2 pan
+>    where libaom's own trellis gains −0.27% (−0.76% in drishti's frame structure). The function is libaom's, block
+>    for block; chroma takes most of the loss (U and V −0.45 dB at equal bytes, q120). Not the cause: libaom's
+>    speed-6 arrangement (final pass only, +0.66%), the dead-zone start (+2.41%), libaom treating screen content
+>    differently (it does not).
 > 4. **Runner niceties, if wanted:** section headers print even when a filter selects none of their cases; `rdcase`
->    computes a curve's five points one after another inside one case, so the RD chains (a case waits for the case
->    whose curve it reuses) are the parallel run's critical path — measured on the comparison run, one chain is all of
->    its 63 minutes: the natural pictures' bite-9 curve 42 minutes from minute 4, bite 10's beside it 17, then the
->    acceptance. Splitting a curve's points into cases would shorten it.
-> 0.8.9's encoder is the base: every decision is a `decide` bit, the inter block's RD trials (`av1_enc_inter_decide`,
-> one trial per candidate through the decoder's own prediction and residual), and the frame-level searches
-> (`av1_enc_lf_pick`, `av1_enc_cdef_pick`, `av1_enc_lr_pick`) run on the decoder's own filters. Also open: drishti's
-> comments cite `inter_frame_mode_info` as 5.11.15 (it is 5.11.18).
-> **CI** was red from 0.8.9 bite 3 to the cut, unnoticed: `av1_enc_inter`'s OOM sweeps held 40 GB and GitHub's runner
-> was shut down mid-suite. Fixed after the cut (CHANGELOG [Unreleased]): the encoder suites' sweeps run each encode in
-> a forked child. Since 0.8.10 bite 1 `av1_enc_inter`'s seven sweeps run in background children while the rest of
-> the suite runs (135 s of the 300 s per-suite limit `cyrius test` applies in CI). Check CI after every push (`curl`
-> the Actions API: `/repos/MacCracken/drishti/actions/runs`).
+>    computes a curve's five points one after another inside one case, so the RD chains are the parallel run's
+>    critical path (one chain was all of a 63-minute run). Splitting a curve's points into cases would shorten it.
+> 5. **The AV1 encoder's limits** (HONEST STATUS): speed, display order with no lookahead (CBR not told a clip's
+>    length overshoots up to +21%), one tile, no primary reference frame, inter frames at the largest transform, no
+>    block under 8x8. None is in the 0.8.x charter; whether any is taken up later is the user's call.
 >
 > **0.8.9 (cut 2026-12-03), bite by bite:** bite 1 = **intra blocks in inter frames** (128). Bite 2 = **the inter
 > partition search** (256). Bite 3 = **compound prediction** (512). Bite 4 = **the interpolation filter** (1024).

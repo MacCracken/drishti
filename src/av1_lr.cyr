@@ -1,16 +1,16 @@
 # src/av1_lr.cyr — AV1 loop restoration (spec 7.17), the third and final in-loop
-# filter (runs after CDEF). This bite is the WIENER path: the separable 7-tap
-# Wiener filter (7.17.5), the symmetric-coefficient expansion (7.17.6), and the
-# stripe-aware source fetch (7.17.7). The self-guided / SGR box filter (7.17.3)
-# and the loop-restore driver (7.17.1/2 stripe loop + LrFrame + read_lr wiring)
-# are later bites (roadmap.md).
+# filter (runs after CDEF). It began as the WIENER path: the separable 7-tap
+# Wiener filter (7.17.4), the symmetric-coefficient expansion (7.17.5), and the
+# stripe-aware source fetch (7.17.6). The self-guided / SGR box filter (7.17.2 /
+# 7.17.3), the loop-restore driver (7.17 stripe loop + 7.17.1 + LrFrame) and the
+# read_lr / read_lr_unit syntax (5.11.57 / 5.11.58) are here too.
 #
 # FLAT module — wiring in src/main.cyr after av1_cdef.cyr. Family av1_.
 # Depends on: frame (DrFrame get/set/bit_depth, dr_clip1), av1_frame (av1_min/
 # max/clip3), av1_itx (av1_round2), drishti. FILTER_BITS = 7.
 
 # ================================================================
-# Wiener coefficient process (7.17.6): the Wiener filter is symmetric with unit
+# Wiener coefficient process (7.17.5): the Wiener filter is symmetric with unit
 # DC gain, so only 3 of the 7 taps are coded. Expand coeff[3] -> filter[7]:
 #   filter[3] = 128; filter[i] = filter[6-i] = coeff[i]; filter[3] -= 2*coeff[i].
 # (Chroma sends coeff[0] == 0, so it degenerates to a 5-tap filter.)
@@ -35,7 +35,7 @@ fn av1_lr_inter_round0(bd): i64 { if (bd == 12) { return 5; } return 3; }
 fn av1_lr_inter_round1(bd): i64 { if (bd == 12) { return 9; } return 11; }
 
 # ================================================================
-# Get source sample process (7.17.7): fetch a sample for Wiener filtering, clamped
+# Get source sample process (7.17.6): fetch a sample for Wiener filtering, clamped
 # to the plane extent [0,PlaneEndX/Y] and routed by the stripe boundary — within
 # the stripe from `cdef` (UpscaledCdefFrame, post-CDEF), outside from `curr`
 # (UpscaledCurrFrame, pre-CDEF). The 3rd line above/below is cropped to the 2nd.
@@ -55,7 +55,7 @@ fn av1_lr_get_source_sample(curr, cdef, plane, x, y, pex, pey, ssy, sey): i64 {
 }
 
 # ================================================================
-# Wiener filter process (7.17.5): filter the w x h block at plane-sample (x, y) via
+# Wiener filter process (7.17.4): filter the w x h block at plane-sample (x, y) via
 # two 1-D convolutions — a horizontal 7-tap pass into `intermediate[(h+6) x w]`,
 # then a vertical 7-tap pass into `lr` (LrFrame). Reads via get_source_sample
 # (curr/cdef + stripe bounds); rounding per bit depth (isCompound = 0).
@@ -289,10 +289,10 @@ fn av1_lr_self_guided(curr, cdef, lr, plane, x, y, w, h, set, xqd0, xqd1, pex, p
 }
 
 # ================================================================
-# Loop restoration DRIVER (spec 7.17.1 process + 7.17.2 loop_restore_block).
+# Loop restoration DRIVER (spec 7.17 process + 7.17.1 loop_restore_block).
 # Av1LrParams bundles the frame geometry + per-plane restoration params + the
 # per-restoration-unit grids (LrType / LrWiener / LrSgrSet / LrSgrXqd) that the
-# read_lr_unit syntax (5.11.57) populates. The process copies
+# read_lr_unit syntax (5.11.58) populates. The process copies
 # UpscaledCdefFrame -> LrFrame, then per 4x4 block dispatches the Wiener or SGR
 # kernel by unit type. All sample fetches clamp to the plane extent (via
 # get_source_sample / clamped w,h), so the driver is OOB-safe without a border.
@@ -440,7 +440,7 @@ fn av1_lr_sgrxqd_ptr(params, plane, ur, uc): i64 {
     return load64(params + AV1LRP_SXQD + (plane * 8)) + (idx * 8);
 }
 
-# loop_restore_block (7.17.2): derive the stripe bounds + unit indices for the 4x4
+# loop_restore_block (7.17.1): derive the stripe bounds + unit indices for the 4x4
 # block at MI (row, col) in `plane`, then dispatch the Wiener or SGR kernel.
 fn av1_lr_restore_block(curr, cdef, lr, params, plane, row, col): i64 {
     var subx = 0;
@@ -479,7 +479,7 @@ fn av1_lr_restore_block(curr, cdef, lr, params, plane, row, col): i64 {
     }
     return 0;
 }
-# copy every plane of UpscaledCdefFrame into LrFrame (the 7.17.1 initial copy).
+# copy every plane of UpscaledCdefFrame into LrFrame (the 7.17 initial copy).
 fn av1_lr_copy_frame(cdef, lr): i64 {
     var np = dr_frame_num_planes(cdef);
     var p = 0;
@@ -496,7 +496,7 @@ fn av1_lr_copy_frame(cdef, lr): i64 {
     }
     return 0;
 }
-# Loop restoration process (7.17.1): LrFrame = copy(UpscaledCdefFrame); if UsesLr
+# Loop restoration process (7.17): LrFrame = copy(UpscaledCdefFrame); if UsesLr
 # is 0 return; else per 4x4 block, per plane whose FrameRestorationType != NONE,
 # invoke loop_restore_block. curr = UpscaledCurrFrame (pre-CDEF), cdef = post-CDEF.
 fn av1_lr_process(curr, cdef, lr, params): i64 {
@@ -525,14 +525,14 @@ fn av1_lr_process(curr, cdef, lr, params): i64 {
 }
 
 # ================================================================
-# read_lr_unit (spec 5.11.57): the per-restoration-unit bitstream read of the
+# read_lr_unit (spec 5.11.58): the per-restoration-unit bitstream read of the
 # restoration type + Wiener coeffs / SGR set+xqd, into Av1LrParams, plus the paired
 # write. Uses the LR type CDFs (av1_noncoeffcdf) + the subexp-bool primitives
 # (av1_symbol) + the RefLrWiener/RefSgrXqd predictor state (reset per tile). The
-# read_lr per-superblock geometry + decode_tile wiring are the next bite (roadmap).
+# per-superblock geometry is read_lr (below), which decode_tile calls (src/av1_tile.cyr).
 # ================================================================
-# Wiener/SGR tap tables (5.11.57): Min/Max/K/Mid for the 3 Wiener taps + Min/Max/Mid
-# for the 2 SGR xqd weights. Blob: WMin@0 WMax@3 WK@6 WMid@9 XMin@12 XMax@14 XMid@16.
+# Wiener/SGR tap tables (5.11.58; the Mid tables are 5.11.2's): Min/Max/K/Mid for the 3 Wiener taps +
+# Min/Max/Mid for the 2 SGR xqd weights. Blob: WMin@0 WMax@3 WK@6 WMid@9 XMin@12 XMax@14 XMid@16.
 var Av1_LrTaps = 0;
 fn av1_lr_taps(): i64 {
     if (Av1_LrTaps != 0) { return Av1_LrTaps; }
@@ -571,7 +571,7 @@ fn av1_lr_refx_set(params, plane, i, v): i64 {
     store64(params + AV1LRP_REFX + (((plane * 2) + i) * 8), v);
     return 0;
 }
-# reset the predictor state to the Mid tables (decode_tile, per tile, 5.11.57).
+# reset the predictor state to the Mid tables (decode_tile, per tile, 5.11.2).
 fn av1_lr_ref_reset(params): i64 {
     var plane = 0;
     while (plane < 3) {
@@ -602,7 +602,7 @@ fn av1_lr_sgrxqd_get_one(params, plane, ur, uc, i): i64 {
     return load64(av1_lr_sgrxqd_ptr(params, plane, ur, uc) + (i * 8));
 }
 
-# read_lr_unit (5.11.57): read the restoration type (via the frame-type-gated CDF),
+# read_lr_unit (5.11.58): read the restoration type (via the frame-type-gated CDF),
 # then the Wiener coeffs (per pass, per tap, subexp with the Ref predictor) or the
 # SGR set + xqd weights, into the unit's Av1LrParams grids; updates the Ref state.
 fn av1_read_lr_unit(sd, ncc, params, plane, unit_row, unit_col): i64 {
@@ -721,8 +721,8 @@ fn av1_write_lr_unit(enc, ncc, params, plane, unit_row, unit_col): i64 {
 # read_lr (5.11.57): per superblock (at MI (r, c), size bSize), read every
 # restoration unit the superblock overlaps (per plane with FrameRestorationType !=
 # NONE), dispatching read_lr_unit. `use_superres` scales the horizontal unit range
-# by SuperresDenom / SUPERRES_NUM. Called from decode_tile (the wiring is the next
-# bite, roadmap.md); the paired av1_write_lr mirrors it for round-trip testing.
+# by SuperresDenom / SUPERRES_NUM. Called from decode_tile (src/av1_tile.cyr); the
+# paired av1_write_lr mirrors it for the encode lanes.
 # ================================================================
 # The restoration units of `plane` a superblock at MI (r, c) of size bSize codes (5.11.57): units [ *out, out[ 1 ] )
 # of rows by [ out[ 2 ], out[ 3 ] ) of columns, empty when either is. read_lr, write_lr and the encoder's search

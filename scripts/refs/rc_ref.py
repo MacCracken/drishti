@@ -593,7 +593,7 @@ def ivf_tus(path):
 
 
 def tu_type(tu):
-    """the controller's frame type of a temporal unit (bite 6): its frame OBU's frame_type (5.3.1 obu_header, 5.9.2:
+    """the controller's frame type of a temporal unit (bite 6): its frame OBU's frame_type (5.3.2 obu_header, 5.9.2:
     show_existing_frame, then frame_type, the payload's first bits when reduced_still_picture_header is 0, as drishti's
     always is), KEY for a KEY_FRAME and INTER otherwise; None for no frame"""
     p = 0

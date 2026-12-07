@@ -96,7 +96,7 @@ FWD_SHIFT = [(2, 0, 0), (2, -1, 0), (2, -2, 0), (2, -4, 0), (0, -2, -2), (2, -1,
 TX_NAMES = ["4x4", "8x8", "16x16", "32x32", "64x64", "4x8", "8x4", "8x16", "16x8", "16x32", "32x16", "32x64",
             "64x32", "4x16", "16x4", "8x32", "32x8", "16x64", "64x16"]
 
-# PlaneTxType (6.10.35 order) and the 1D kind of its rows / columns (7.13.3); flips (7.12.3)
+# PlaneTxType (6.10.19 order) and the 1D kind of its rows / columns (7.13.3); flips (7.12.3)
 DCT, ADST, IDTX = 0, 1, 2
 ROW_KIND = [DCT, DCT, ADST, ADST, DCT, ADST, ADST, ADST, ADST, IDTX, IDTX, DCT, IDTX, ADST, IDTX, ADST]
 COL_KIND = [DCT, ADST, DCT, ADST, ADST, DCT, ADST, ADST, ADST, IDTX, DCT, IDTX, ADST, IDTX, ADST, IDTX]
