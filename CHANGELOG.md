@@ -4,6 +4,81 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.10] - 2026-12-06
+
+**A target bitrate is hit, and drishti codes the tools libaom's good quality speed 6 has that it lacked.** The fifth
+encode batch. Rate control holds a clip to a target in three modes (VBR, CBR through a buffer, CQ with a floor), with
+key frames at an interval and at scene cuts decided by RD. The encoder's memory is bounded. Screen content gets
+palettes and intra block copy, and natural motion gets what bite 9 measured libaom gaining over drishti: eighth-sample
+vectors, the trellis, a local warp's NEWMV searched again, and global motion. Every stream still decodes in `aomdec`
+and dav1d to exactly drishti's reconstruction, frame for frame.
+
+Against libaom 3.15.3, deciding everything, BD-rate over qindex 40 to 200:
+
+| clip | against `aomenc --cpu-used=8` | | against `aomenc --rt --cpu-used=8` | |
+|---|---|---|---|---|
+| | 0.8.9 | 0.8.10 | 0.8.9 | 0.8.10 |
+| natural pictures, 176x144 | +14.79% | **+3.77%** | −29.78% | **−36.25%** |
+| testsrc2 panned, 176x144 | +27.17% | **−7.25%** | −60.45% | **−70.84%** |
+
+The acceptance bars that gate these are re-set to the new values (+5 / −35 and −5 / −70). Twelve bites, listed below
+newest first; each figure is BD-rate against the encoder without that bit unless it says otherwise:
+- **Global motion (bite 12):** `AV1ENC_DECIDE_GM` (16777216). libaom's speed-6 estimate (DIS optical flow, FAST
+  corners, RANSAC ROTZOOM), in IEEE doubles held bit for bit to libaom's compiled code (ADR 0006). −1.20% on natural
+  pictures, −2.78% on a bus pan, −14.69% on a turned and zoomed picture.
+- **A local warp's NEWMV refined (bite 11):** `AV1ENC_DECIDE_WARP_REFINE` (8388608). libaom's
+  `av1_refine_warped_mv`; −3.42% on natural pictures.
+- **The trellis (bite 10):** `AV1ENC_DECIDE_TRELLIS` (4194304). libaom's FP quantizer and `av1_optimize_txb` held
+  to its compiled function; −3.73% on natural pictures, −4.11% on soccer, +1.31% on the testsrc2 pan (open).
+- **The natural-motion gap measured, and eighth-sample vectors (bite 9):** `scripts/departures.py` gives libaom
+  drishti's departures one at a time; `AV1ENC_DECIDE_HP` (2097152), libaom's rule below qindex 128, −1.85%.
+- **Intra block copy (bite 8):** `AV1ENC_DECIDE_INTRABC` (1048576). A key frame coded with it too and kept by RD;
+  −30.30% on a key frame of repeated icons.
+- **Palettes (bite 7):** `AV1ENC_DECIDE_PALETTE` (524288). libaom's screen-content rule and palette search; −27.20% on
+  testsrc2 deciding everything.
+- **Key frames (bite 6):** an interval, a forced key frame, and `AV1ENC_DECIDE_KEYFRAME` (262144), a scene cut
+  decided by the encoder's own RD comparison (ADR 0005); −5.90% on a natural montage.
+- **Rate control (bites 3 to 5):** VBR (ADR 0004: rav1e's reservoir plan over drishti's own fitted rate curves), CBR
+  (libaom's leaky bucket, a picture that would run the buffer dry coded again) and CQ (a floor). Over 64 pictures
+  every target is within 2.3% on natural pictures and 0.5% on synthetic pans, and no buffer runs dry at 6 s, 1 s or
+  250 ms.
+- **Each picture's qindex (bite 2):** `av1_encoder_set_qindex` and libaom's AOM_Q ladder, measured not to pay:
+  `AV1ENC_RC_FIXED` stays the default.
+- **The encoder's memory bound (bite 1):** ADR 0003. An encoder grew 1.5 to 28 MB a picture; a clip now settles at a
+  fixed footprint by its sixth to eighth picture.
+
+Also in the batch: `make conformance` runs its cases side by side and runs chosen ones alone (63 minutes 16 at a time
+where the serial run took 241, every line the same); CI, silently red from 0.8.9 bite 3, passes again (the encoder
+suites' OOM sweeps run each encode in a child process), though its Test step failed on two pushes of 2026-12-06
+(`5a1dce2`, `85509f7`) between passing ones, for a reason the public API does not show; and the roadmap added
+palettes, intra block copy and the natural-motion gap to this batch.
+
+**Found on the way:**
+- Bites 3 and 4 measured "natural pictures" on a garbled clip; bite 5 refitted the rate model on the real ones, and
+  found CBR's buffer ran dry at real scene cuts.
+- A bug shared by encoder and decoder passes every in-process check: the scene cut's gate under-counted intra cells
+  (bite 6), and an inter block kept a palette size (bite 7). Only the stream, read back, showed either.
+- `aomenc --cpu-used=8` searches no intra block copy, so 0.8.9's synthetic gap was palettes alone (bite 8).
+- Eighth-sample vectors gained nothing until each sub-sample stage's best was an RD trial too: drishti's filter
+  search had already bought most of what they give (bite 9).
+- Self-checks that share the code they check pass the faults they should catch: a refinement check that shared the
+  keep (bite 11). Mutation survivors were mostly boundaries no generator reached and decisions an earlier step masks
+  (bite 12).
+
+The batch's limits, from the roadmap: no hierarchical GOP and no lookahead; no extended partitions and no block under
+8x8; global motion of ROTZOOM models only; the trellis costs +1.31% on the testsrc2 pan, cause open. With every
+decision on, drishti takes hundreds to thousands of times aomenc's encode time. 0.8.11 closes the AV1 arc.
+
+**Gates at the cut:**
+- `make test`: 61 suites, **40,642** assertions (+3,669 since 0.8.9's 36,973; eight new suites: `av1_enc_rc`,
+  `av1_enc_key`, `av1_enc_pal`, `av1_enc_ibc`, `av1_enc_hp`, `av1_enc_trellis`, `av1_enc_wr` and `av1_enc_gm`), in
+  780 s.
+- `make fuzz`: **7,429** assertions.
+- bench, `vet`, `lint`, `fmt-check`, `version-check` and `distlib --check` all green; `dist/drishti.cyr` regenerated
+  (stamped 0.8.10); all five programs build; no function name is defined twice.
+- `make conformance`: **9101 matched / 0 known-gap / 0 regressed / 0 skipped** on the cut tree, in 99 minutes, 16 cases
+  at a time (7709 at 0.8.9).
+
 ### Changed — the acceptance bars re-set to what drishti now measures against aomenc
 
 0.8.9's acceptance holds drishti deciding everything against libaom 3.15.3's `aomenc --cpu-used=8` and `aomenc --rt

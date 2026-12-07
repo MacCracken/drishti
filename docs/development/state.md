@@ -6,11 +6,17 @@
 
 ## Version
 
-**0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14`, bite
-4 as `6adc98c`, bite 5 as `6eb8572`, bite 6 as `c3f7d57`, bite 7 as `ee1f2ff`, bite 8 as `21b2c14` and bite 9 as
-`5a1dce2` (their gates filled in afterwards); bite 10 as `9166962` + `85509f7`; the conformance runner and bite 11
-as `b415c55`, bite 12 as `e945b4e`; the acceptance bars' re-set uncommitted until the user commits; no version bump;
-outcome: a target bitrate is HIT, roadmap table).
+**0.8.10** — cut 2026-12-06 (the user's git). The fifth encode batch: a target bitrate is HIT (VBR, CBR, CQ), and
+the tools libaom's good quality speed 6 had that drishti lacked — key frames at an interval and at scene cuts,
+palettes, intra block copy, eighth-sample vectors, the trellis, a local warp's refined vector, global motion — with
+the encoder's memory bounded and `make conformance` run side by side. Twelve bites, listed in the CHANGELOG newest
+first; committed as `c1d2538`, `dd9f5cf`, `9e7fc14`, `6adc98c`, `6eb8572`, `c3f7d57`, `ee1f2ff`, `21b2c14`, `5a1dce2`,
+`9166962` + `85509f7`, `b415c55` (the runner and bite 11), `e945b4e` (bite 12) and `4bb4b63` (the acceptance bars).
+Against libaom 3.15.3 deciding everything: natural pictures +3.77% against `aomenc --cpu-used=8` (+14.79% at 0.8.9)
+and −36.25% against `--rt`; testsrc2 −7.25% and −70.84%.
+- **Gates at the cut:** make test 61 suites, 40,642 assertions (+3,669 since 0.8.9; eight new suites), 780 s; fuzz
+  7,429; bench / vet / lint / fmt / version-check / distlib --check OK; dist regenerated (stamped 0.8.10); all five
+  programs build; no duplicate function names; `make conformance` 9101/0/0/0 on the cut tree in 99 min, 16 at a time.
 - **The conformance runner** (`scripts/conformance.sh`): `CONFORMANCE_JOBS=N` cases at a time (default the core
   count), each in a directory of its own (`build/conformance/par/cK`), printed in the script's order with its counts
   added as the cases before it finish — a parallel run prints a serial run's lines; `CONFORMANCE_ONLY=<ERE>` runs only
@@ -1958,7 +1964,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,410 assertions**, no crash/hang, all exits known codes
+- `make fuzz` — **7,429 assertions**, no crash/hang, all exits known codes
 - `make bench` — bitreader/VLC numbers in CHANGELOG
 - `make fmt-check` — exit 0; `make lint` — exit 0, clean for **every** module
   (80/80 targets report 0 untracked deferrals + 0 warnings), not just the AV1
@@ -2175,14 +2181,15 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 
 > ### Picking this up cold — the next task, concretely
 >
-> **Where we are (0.8.9, the fourth encode batch, cut 2026-12-03).** Decode closed at 0.8.5; since 0.8.6 drishti encodes
-> a key frame, since 0.8.7 it decides its partitions, intra modes and luma transforms by RD, since 0.8.8 it encodes
-> inter frames — motion searched, each block's mode and reference chosen by RD — and since 0.8.9 it decides every
-> coding tool by RD: intra blocks in inter frames, compound and its types, inter-intra, OBMC and local warp, the
-> interpolation filter, the inter partition tree, and every frame's deblocking, CDEF and loop restoration.
-> **`make conformance` is 7709 matched / 0 KNOWN-GAP / 0 regressed / 0 skipped.** Every hard decode case is
-> BIT-EXACT against libaom on EVERY frame, with dav1d as a tiebreak, and every picture and clip drishti encodes decodes
-> in `aomdec` and dav1d to drishti's reconstruction, frame for frame.
+> **Where we are (0.8.10, the fifth encode batch, cut 2026-12-06).** Decode closed at 0.8.5; since 0.8.6 drishti
+> encodes a key frame, since 0.8.7 it decides its partitions, intra modes and luma transforms by RD, since 0.8.8 it
+> encodes inter frames — motion searched, each block's mode and reference chosen by RD — since 0.8.9 it decides every
+> coding tool by RD, and since 0.8.10 it hits a target bitrate (VBR, CBR, CQ), places key frames at an interval and
+> at scene cuts, codes palettes and intra block copy, and closes the natural-motion gap bite 9 measured (eighth-sample
+> vectors, the trellis, a local warp's refined vector, global motion): +3.77% against `aomenc --cpu-used=8` on natural
+> pictures, −7.25% on testsrc2. **`make conformance` is 9101 matched / 0 KNOWN-GAP / 0 regressed / 0 skipped.** Every
+> hard decode case is BIT-EXACT against libaom on EVERY frame, with dav1d as a tiebreak, and every picture and clip
+> drishti encodes decodes in `aomdec` and dav1d to drishti's reconstruction, frame for frame.
 > The decode side covers:
 > - every profile, bit depth (8/10/12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome);
 > - GOPs to 90 frames: hidden frames, `show_existing_frame`, every refresh slot, SWITCH frames, error resilience;
@@ -2194,36 +2201,23 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >   remuxed from .mkv; the svc vectors at every operating point);
 > - streams from libaom, rav1e and SVT-AV1, and committed reproducers under `tests/repro/` that run without libaom.
 >
-> **NEXT: 0.8.10, "rate control: a target bitrate is HIT"** (roadmap table): rate control (CQ, VBR, CBR), GOP
-> structure and keyframe placement, the frame-level qindex ladder, lookahead if rate control needs it, and
-> ~~the encoder's memory bound~~ (done, bite 1: ADR 0003; a clip settles at a fixed footprint), ~~a qindex per frame
-> and the ladder~~ (done, bite 2: `av1_encoder_set_qindex` / `av1_encoder_set_rc`, `src/av1_rc.cyr`; libaom's AOM_Q
-> ladder measured NOT to pay in drishti or in libaom on these clips, so FIXED is the default and rate control starts
-> from a flat qindex), ~~VBR~~ (done, bite 3: ADR 0004, `AV1ENC_RC_VBR`, a reservoir plan over a model fitted to
-> drishti's own rate curves; every reachable target within 0.9% over 64 pictures), ~~CBR and CQ~~ (done, bite 4:
-> libaom's leaky bucket with a hard limit, no underflow through buffers down to 250 ms; CQ a floor), ~~GOP structure and
-> keyframe placement~~ (done, bite 6: ADR 0005, the interval, a forced key frame and scene cuts by RD). Added after
-> 0.8.9's acceptance found them: ~~**the encoder's screen-content tools**~~ (done: palettes, bite 7; intra block copy,
-> bite 8) and **the inter gap on natural motion** (+5% to +18% against `aomenc --cpu-used=8`, key frames at parity, the
-> frame structure ruled out, so rate control alone will not close it): ~~measured first, one departure from libaom at a
-> time~~ (done, bite 9: `scripts/departures.py`; given back one at a time to libaom with all of drishti's departures,
-> trellis −2.86% mean over six natural clips, eighth-sample vectors −2.28%, a local warp's NEWMV searched again −1.41%,
-> global motion −1.16%), then closed where the measurement points: ~~eighth-sample vectors~~ (done, bite 9),
-> ~~the trellis~~ (done, bite 10: −3.25% to −4.11% on natural clips; +1.31% on the testsrc2 pan, where libaom's own
-> trellis gains — chroma loses 0.45 dB at equal bytes, cause open), ~~a local warp's NEWMV searched again~~ (done,
-> bite 11: libaom's `av1_refine_warped_mv`, −3.42% on the acceptance clip, −0.32% bus, −0.42% soccer, −0.11% the
-> testsrc2 pan — what libaom's own refinement gives on each).
+> **NEXT: 0.8.11, "AV1 closes: round-trip clean on both lanes, documented, benchmarked, audited"** (roadmap table):
+> drishti encode → drishti decode and drishti encode → `aomdec` bit-exact across the full geometry and format matrix;
+> the encode-lane conformance gate, encode-side fuzzing, every geometry from 0.8.3 driven through the encoder;
+> `docs/api.md` for the AV1 surface; benchmarks (decode vs dav1d, encode vs rav1e / aomenc); CHANGELOG and state.md
+> reconciled; the arc-end audit run once against the closed line. 0.8.10's history — rate control, key frames, the
+> screen-content tools and the natural-motion gap, bite by bite — is in the CHANGELOG and the version block above.
 >
-> **WORK TO BE DONE — after 0.8.10 bite 12 and the acceptance bars (2026-12-06).** Bite 11's list is done through
-> its item 2: global motion (bite 12, `e945b4e`; its full `make conformance`: 9101/0/0/0 in 106 min) and the
-> acceptance bars re-set (uncommitted). Bite 10's handoff list was done before it: the runner, bite 10's full gate
-> (8777/0/0/0) and bite 11 (`b415c55`). In order:
+> **WORK TO BE DONE — after the 0.8.10 cut (2026-12-06).** 0.8.10 is cut: global motion (bite 12, `e945b4e`), the
+> acceptance bars (`4bb4b63`) and the cut itself (uncommitted until the user commits). Two of the roadmap's 0.8.10
+> lines stay open: a `--lag-in-frames`-style lookahead "if RC needs it" (nothing has shown it does) and why the trellis
+> costs on the testsrc2 pan (item 3). In order:
 >
-> 1. **The 0.8.10 cut**, the user's call. The roadmap's 0.8.10 tools are done, the acceptance bars re-set last (+5 /
->    −35 natural, −5 / −70 testsrc2). Two of its lines stay open: a `--lag-in-frames`-style lookahead "if RC needs it"
->    (nothing has shown it does) and why the trellis costs on the testsrc2 pan (item 3). The cut: the version sync
->    (`make version-check` lists the files), the CHANGELOG header, README's status (still 0.8.9's), and a full
->    `make conformance` on the cut tree. AV1 closes by 0.8.11.
+> 1. **0.8.11, AV1 closes** (the roadmap's last AV1 batch; see NEXT above): round-trip clean on both lanes across the
+>    geometry and format matrix, the encode-lane conformance gate and fuzzing, `docs/api.md`, benchmarks, the arc-end
+>    audit. Also: **CI's Test step failed on two pushes of 2026-12-06** (`5a1dce2`, `85509f7`, between passing
+>    ones). The job logs need the user's access; `av1_enc_inter` runs near `cyrius test`'s 300 s limit (about 230 s
+>    at 0.8.9), the likeliest cause. Ask for the log before changing anything.
 > 2. **A licence question for the user** (asked 2026-12-06, not decided): the modules transcribed from libaom (the
 >    trellis, the warp refinement, global motion) carry no libaom BSD-2 notice. Global motion keeps the BSD notice of
 >    libaom's `third_party/fastfeat` (Rosten), as the rate controller keeps rav1e's.
