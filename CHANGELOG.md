@@ -4,6 +4,138 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 12: global motion — libaom's estimate, coded, and every GLOBALMV block warped by it
+
+Bite 9 measured this last of the departures it named. Given back to a libaom that departs as drishti does, global
+motion is worth −1.16% BD-rate on average over six natural clips, and −3.66% on a bus pan. drishti has decoded
+global motion since 0.7, and its header writer codes every model type, but its encoder coded the identity.
+
+**The estimate** (`AV1ENC_DECIDE_GM`, 16777216; "everything" is now 33554431; new module `src/av1_enc_gm.cyr`,
+`av1_egm_*`). The spec decides no global motion: a frame header codes a model for each reference (5.9.24), and every
+GLOBALMV block of 8x8 or more off a reference whose model is ROTZOOM or AFFINE warps by it (7.11.3.1). With the bit,
+each inter picture's models are libaom's good quality speed 6 estimate, by DIS optical flow (its default method):
+- **The pyramid** (`aom_dsp/pyramid.c`): the luma at 8 bits, each level half the last by `down2_symeven`.
+- **The corners** (`corner_detect.c`, `third_party/fastfeat`): FAST-9 on level 2 at barrier 18, with non-maximum
+  suppression, at most 4096 kept by score.
+- **The flow** (`disflow.c`): a field of one vector per 8x8 patch, refined from the coarsest level down to level 1
+  (Sobel gradients, a 2x2 solve, at most 4 steps), upscaled level to level; then each corner's vector, interpolated
+  from the field and refined on level 0, gives its correspondence.
+- **The model** (`ransac.c`): ROTZOOM by RANSAC over the correspondences: 20 trials of two points, an inlier within
+  1.25 samples, the best refitted on its inliers up to 5 times.
+- **The test** (`global_motion.c`, `global_motion_facade.c`): the fit rounded to the coded precision, kept only where
+  it warps and is more than a translation, and where the warp's SAD over the 32x32 blocks holding its inliers is
+  under 0.65 of the identity's, with that ratio times the parameters' rate under 20000.
+- **The references**: the inter decision's references (each frame once), nearest first, at most two, stopping after
+  one that keeps no model, as libaom does for a frame no ARF boosts. A kept model is coded on that reference. Its rate
+  is counted against the identity, the `PrevGmParams` of drishti's inter frames, which code no primary reference
+  frame.
+- **Once a picture**: estimated on the first header built for an inter picture, and set on every header built for it
+  after that (the rate controller's recodes). Nothing is kept by RD: libaom keeps a model on its error advantage, and
+  each block chooses GLOBALMV, warped by it, or not, by RD as it chooses every mode.
+
+**The arithmetic** ([ADR 0006](docs/adr/0006-global-motion-libaoms-estimate-in-ieee-doubles.md)). libaom
+computes the flow, the fits and the ratio in IEEE doubles, and so does drishti now, for the first time, in libaom's
+order of operations with Cyrius's f64 builtins. These are IEEE's correctly rounded operations, probed: `f64_round` is
+`rint` (half to even), `f64_floor` is `floor` on infinities, NaN and −0 too, and `f64_to` truncates. libaom's
+`-std=c11` build contracts no multiply-add. Outside int32's range, which no real fit reaches, libaom's x86 build makes
+a double INT32_MIN and wraps its int32 subtraction; drishti does the same, explicitly. No operation used depends on
+the platform, so a stream drishti encodes is the same on any machine.
+
+**Held to libaom.** `scripts/refs/gm_ref.py` transcribes every stage, and `--libaom` holds each to libaom's own
+compiled code (`scripts/refs/gm_libaom.c`, run with `AOM_SIMD_CAPS_MASK=0` so every dispatched function is its C
+version):
+- `disflow.c` is included to reach its static steps;
+- `gm_get_params_cost`'s text is extracted from the facade and compiled;
+- the rest is called in `libaom.a`.
+
+All of it is equal, every double to the bit:
+- 13 pyramids, stripes among them, whose filter sums fall below 0;
+- 12 FAST images (2,691 corners, plateaus with equal scores among them);
+- 31 whole estimates (1,756 correspondences): 8 on consecutive pictures of natural clips, 4 translations of up to 62
+  samples that reach the flow's clamps, and 2 turns whose fits do not warp;
+- 5 capped corner lists, two crafted from isolated blocks so the cap falls exactly at a score bucket;
+- 9 segment maps, among them a block of exactly 256 inliers, where libaom's byte count wraps to 0;
+- 265 RANSAC runs: 40 with residuals packed about the inlier radius, 5 exactly on it, pure noise, and three-quarters
+  outliers;
+- 300 conversions: NaN, the infinities and int32's bounds exactly among them.
+
+Deliberate faults in the transcription each turn it red: the filter, the suppression, the inlier test (both ways and
+non-strict), the kernel, the step threshold, the trial and refit counts, the thresholds, the cost, the LCG, the wrap
+and the cap.
+
+**Measured** (deciding everything, 32243711 against 15466495, qindex 40 to 200, BD-rate):
+
+| clip | global motion | libaom's global motion (bite 9, given back) |
+|---|---|---|
+| trees, 176x144, six pictures (the acceptance clip) | −1.20% | −1.09% |
+| bus, 352x288, four pictures | −2.78% | −3.66% |
+| soccer, 352x288, two pictures | 0.00% (no model kept: the streams are the same) | 0.00% |
+| testsrc2 panned, 176x144, six pictures | −0.55% | — |
+| the acceptance clip's first picture turned and zoomed more each picture, six pictures | −14.69% | — |
+
+On the bus at qindex 120 the inter frames take 4.6% fewer bytes (11,139 against 11,671) at 0.6% less squared error.
+Five models are kept for the three inter frames, and 6,032 cells are warped by them.
+
+**Conformance.**
+- **A new clip, `_zoom`**: the natural picture again and again, each copy turned 0.006 radians more and zoomed 1.2%
+  more (ffmpeg `loop`, `rotate`, `zoompan`): a camera's global motion.
+- **Eleven cases on it**: the bit alone (every block GLOBALMV, warped by the model); with the motion search,
+  references and partitions; every format and depth; an odd size; 128-sample superblocks; lossless; eighth-sample
+  vectors; everything a natural picture takes (31719423) at 176x144 and 352x288; and VBR, whose recodes keep the
+  picture's models.
+- **What a case must show**: with the bit, models kept, coded and read back. enc-check counts the frames that code a
+  model and the GLOBALMV cells they warp from the decoder's reading of the stream, and no more frames may code one
+  than models were kept. Without the bit, nothing may be estimated. Every stream decodes in aomdec and dav1d to
+  drishti's reconstruction.
+- **Three RD cases** hold global motion against everything without it: natural pictures, bar −1 (measured −1.20); the
+  testsrc2 pan, which may not cost (bar 0, measured −0.55); and a new `rdcase` KIND, 420nz, the turned and zoomed
+  natural picture (bar −10, measured −14.69).
+- **The acceptance cases** decide everything with it (32243711).
+- **A filter rule**: a case at qindex 120 deciding everything was refused by bite 4's filter rule. On the zoom no
+  block takes a smooth or sharp filter from qindex 100 up, so the case is at qindex 80.
+
+**Tests.** `tests/av1_enc_gm.tcyr` (430 assertions):
+- **Known answers**: the script prints every stage's known answer over inputs the suite generates the same way (the
+  texture, noise, stripes, the crafted corner pictures, the RANSAC, conversion and segment-map cases), and the suite
+  holds the Cyrius to each, every double's bits included.
+- **Decisions tested directly**: the warp error's strict early-out, the selection threshold's rounding, forcing
+  ROTZOOM and the keep test.
+- **The encoder**, on a zooming, turning clip:
+  - models are estimated against libaom's references (1, then 2: 3 estimates), each kept;
+  - picture 1's model is coded on LAST_FRAME and nowhere else;
+  - the stream codes exactly the models kept;
+  - a repeated picture stops at its nearest reference;
+  - a header built again for a picture carries its models;
+  - every format, depth and superblock size decodes to its reconstruction;
+  - without the bit, nothing is estimated.
+
+The eight suites that pinned the decide bound now pin 33554432.
+
+**Mutation.** 95 mutants, each built in a copy of the tree of its own (the runner never touches the live tree), and
+93 killed. The first run killed 67. Its survivors were test gaps of two kinds:
+- **Boundaries the generators never reached**: the downsampler's negative sums, the flow's clamps, RANSAC's trial
+  count, refits, ties and minimum, NaN and int32's exact bounds, the uint8 wrap, an unwarpable fit, and the
+  references libaom's rule tries.
+- **Decisions an earlier one masks**: the warp error's early-out makes the advantage test nearly redundant, and
+  forcing ROTZOOM only matters at a x.5 parameter. Each is now a function of its own, tested at its boundary.
+
+Two survive and are equivalent: the recentring test `2r <= sn` against `<`, where `sn` is odd; and the zero-error
+check, whose division by zero gives an infinite or NaN ratio that fails the test anyway.
+
+**Gates:**
+- `make test`: 61 suites, 40,642 assertions (+430: the new `av1_enc_gm`), in 775 s. Alone, `av1_enc_gm` runs in 32 s
+  at a peak of 0.13 GB.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: 9101 matched / 0 known-gap / 0 regressed / 0 skipped, in 106 minutes, 16 cases at a time.
+  Against bite 11's 8915: +63 for the eleven global motion cases (51 frames, 11 summaries and a lossless check) and
+  +123 for the three RD cases (4 new curves, 120 frames, and 3 summaries). The acceptance cases reuse those curves.
+  Every global motion case kept models, coded them, and warped GLOBALMV blocks by them: from 3 models in 2 frames
+  (lossless) to 21 in 11 (VBR).
+- **Encode time**: the acceptance clip (6 pictures, qindex 120, deciding everything) takes 234.5 s with global motion
+  and 235.6 s without. The estimate's cost is lost in the RD search's, and 8 of its 9 estimates keep a model.
+
 ### Added — 0.8.10 bite 11: a local warp's NEWMV refined — libaom's av1_refine_warped_mv
 
 Bite 9 measured this third on the list of what drishti's inter frames of natural pictures lack: given back to a

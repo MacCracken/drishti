@@ -446,7 +446,8 @@ skip_external() { # reason
     for c in $RD_CASES; do skip_ext "${c%%:*}:$(echo "$c" | cut -d: -f3-)" "$1"; done
     for c in $ACC_CASES; do skip_ext "${c%%:*}:$(echo "$c" | cut -d: -f3-)" "$1"; done
     # the inter frame encoder's sections (0.8.8 on), which vs_judge judges against aomdec
-    for c in $INTER_CASES $KEY_CASES $ENCPAL_CASES $ENCIBC_CASES $ENCHP_CASES $ENCTR_CASES $ENCWR_CASES; do
+    for c in $INTER_CASES $KEY_CASES $ENCPAL_CASES $ENCIBC_CASES $ENCHP_CASES $ENCTR_CASES $ENCWR_CASES \
+      $ENCGM_CASES; do
         skip_ext "$c" "$1"
     done
 }
@@ -1046,6 +1047,8 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
 # its rate at most VBR_TOL_BP over K (where the floor binds, a CQ clip spends less: the target is a ceiling).
 VBR_TOL_BP=500
 PAN_VF="scroll=horizontal=0.013:vertical=0.006"
+# _zoom's turn and zoom about the centre (bite 12: a camera's global motion, which libaom's estimate models)
+ZOOM_VF="rotate=a='0.006*n':c=black,zoompan=z='1.12+0.012*in':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1"
 INTER_CASES="int420_176x144_q60_b9_f6 int420ll_176x144_q0_b9_f4 int444_160x120_q90_b6_f4 int422b10_72x40_q80_b3_f4 \
 intmono_99x61_q100_b3_f4 int420_99x61_q30_b3_f4 int420b12_64x64_q40_b12_f3 int420_17x9_q50_b3_f5 \
 int420_352x288_q60_b15_f4_s128 int444b10ll_96x64_q0_b9_f3_s128 int422_200x136_q120_b12_f3_s128 \
@@ -1155,7 +1158,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     IFS=_ read -r kind geo qs bs fs t1 t2 t3 t4 t5 <<< "$n"
     local w="${geo%x*}" h="${geo#*x}" q="${qs#q}" b="${bs#b}" fr="${fs#f}" sb=64 pf bd fmt out sbw=0 dec=0 tk
     local src=testsrc2 vf="" pan=0 flip=0 lrunits=0 lrwiener=0 lrswitch=0 ctm=0 ctd=0 iitok=0 obmctok=0 warptok=0
-    local rcq=0 vbrk=0 rcm=0 rcmode=2 bufms=6000 initms=4000
+    local rcq=0 vbrk=0 rcm=0 rcmode=2 bufms=6000 initms=4000 zoom=0
     if [ $((w % 2)) -ne 0 ] || [ $((h % 2)) -ne 0 ]; then src=mandelbrot; fi
     for tk in "${t1:-}" "${t2:-}" "${t3:-}" "${t4:-}" "${t5:-}"; do
         case "$tk" in
@@ -1178,6 +1181,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             cq[0-9]*) vbrk="${tk#cq}"; rcmode=4 ;;
             buf[0-9]*) bufms="${tk#buf}"; initms=$((${tk#buf} / 2)) ;;
             nat) src=natural ;;
+            zoom) zoom=1 ;;
             scr) src=testsrc2crop ;;
             icons) src=icons ;;
             d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9][0-9])
@@ -1208,9 +1212,12 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         if [ ! -s "$VDIR/av1-1-b8-02-allintra.ivf" ]; then
             skip_case "$n" "no $VDIR/av1-1-b8-02-allintra.ivf (the published corpus)"; return
         fi
+        # _zoom (bite 12): the first picture again and again, each turned 0.006 radians more and zoomed 1.2% more
+        local natvf="scale=${w}:${h}"
+        if [ "$zoom" = "1" ]; then natvf="loop=loop=-1:size=1,$ZOOM_VF:s=${w}x${h}:fps=30"; fi
         aomdec --rawvideo -o "$WORK/$n.nat.yuv" "$VDIR/av1-1-b8-02-allintra.ivf" >/dev/null 2>&1 \
             && ffmpeg -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 352x288 -i "$WORK/$n.nat.yuv" \
-              -vf "scale=${w}:${h}" -frames:v "$fr" -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+              -vf "$natvf" -frames:v "$fr" -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
             || { echo "  $n: SETUP FAILED (aomdec / ffmpeg)"; fail=$((fail+1)); return; }
     elif [ "$flip" = "2" ] || [ "$flip" = "3" ]; then
         # a scene cut: testsrc2 for half the pictures, then mandelbrot (cut) — or one testsrc2 picture, then pictures of
@@ -1302,6 +1309,11 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     trl=$(echo "$out" | sed -n 's/^TRELLIS .* lowered=\([0-9]*\).*/\1/p')
     trk=$(echo "$out" | sed -n 's/^TRELLIS .* ctx_checked=\([0-9]*\).*/\1/p')
     trb=$(echo "$out" | sed -n 's/^TRELLIS .* ctx_bad=\([0-9]*\).*/\1/p')
+    local gmc gmk gmf gmx
+    gmc=$(echo "$out" | sed -n 's/^GM calls=\([0-9]*\).*/\1/p')
+    gmk=$(echo "$out" | sed -n 's/^GM .* kept=\([0-9]*\).*/\1/p')
+    gmf=$(echo "$out" | sed -n 's/^INTER .* gmframes=\([0-9]*\).*/\1/p')
+    gmx=$(echo "$out" | sed -n 's/^INTER .* gmcells=\([0-9]*\).*/\1/p')
     local wrc wrm wrt wrw wru
     wrc=$(echo "$out" | sed -n 's/^WARPREF calls=\([0-9]*\).*/\1/p')
     wru=$(echo "$out" | sed -n 's/^WARPREF .* unfit=\([0-9]*\).*/\1/p')
@@ -1443,7 +1455,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     fi
     if [ "$rcm" = "0" ] \
       && [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 524288
-        | 1048576 | 2097152 | 4194304 | 8388608))) -eq 0 ]; then
+        | 1048576 | 2097152 | 4194304 | 8388608 | 16777216))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -1625,6 +1637,23 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         echo "  $n: SETUP FAILED (the warp refinement ran $wrc time(s), moved ${wrm:-?}, trialled ${wrt:-?}, won" \
           "$wrw decision(s): it would prove nothing)"; fail=$((fail+1)); return
     fi
+    # GLOBAL MOTION (0.8.10 bite 12): estimated only with its bit (16777216); with it, models must have been kept, the
+    # stream's frame headers must code them, and GLOBALMV blocks must warp by them — the count from the decoder's
+    # reading of the stream (enc-check's INTER gmframes / gmcells) — and no more frames code one than models were kept
+    if [ -z "$gmc" ] || [ -z "$gmk" ] || [ -z "$gmf" ] || [ -z "$gmx" ]; then
+        echo "  $n: SETUP FAILED (enc-check printed no GM line or no gmframes / gmcells)"; fail=$((fail+1)); return
+    fi
+    if [ $((dec & 16777216)) -eq 0 ]; then
+        if [ "$gmc" != "0" ] || [ "$gmf" != "0" ]; then
+            echo "  $n: REGRESSED (global motion estimated $gmc time(s), $gmf frame(s) code a model, without its bit)"
+            fail=$((fail+1)); return
+        fi
+    elif [ "$gmk" -le 0 ] || [ "$gmf" -le 0 ] || [ "$gmx" -le 0 ]; then
+        echo "  $n: SETUP FAILED (global motion kept $gmk model(s), $gmf frame(s) code one, $gmx GLOBALMV cell(s) warp" \
+          "by one: it would prove nothing)"; fail=$((fail+1)); return
+    elif [ "$gmf" -gt "$gmk" ]; then
+        echo "  $n: REGRESSED ($gmf frame(s) code a model where the encoder kept $gmk)"; fail=$((fail+1)); return
+    fi
     local lrmax
     lrmax=$(echo "$probe" | sed -n 's/^ *lr_units_y=//p' | sort -n | tail -1)
     if [ "$lrunits" = "1" ] && [ "${lrmax:-0}" -lt 2 ]; then
@@ -1646,6 +1675,8 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
       "eighth-sample vectors: allow_high_precision_mv in ${hpn:-?} frame(s), ${n8:-?} cells;" \
       "trellis: ${trc:-?} transform block(s), ${trl:-?} level(s) lowered, ${trk:-?} coded at its contexts;" \
       "warp refinement: ${wrc:-?} run, ${wrm:-?} moved, ${wrt:-?} trialled, ${wrw:-?} decision(s) taken;" \
+      "global motion: ${gmc:-?} estimated, ${gmk:-?} kept, ${gmf:-?} frame(s) code a model, ${gmx:-?} GLOBALMV cells" \
+      "warp by one;" \
       "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
@@ -1762,6 +1793,24 @@ int444_160x120_q90_b6_f4_nat_d8519776 int422b10_72x40_q80_b3_f5_nat_d8519776 int
 int420b12_64x64_q40_b6_f4_nat_s128_d8519776 int420ll_176x144_q0_b6_f3_nat_d8519776 \
 int420_176x144_q160_b6_f3_nat_d8519776 int420_176x144_q120_b3_f4_nat_d14942207 \
 int420_352x288_q120_b3_f4_pan_icons_d16777215 int420_96x64_q120_b3_f24_nat_vbr150_d14942207"
+# GLOBAL MOTION (0.8.10 bite 12): with its bit (16777216), each inter frame's global motion is estimated as libaom's
+# good quality speed 6 estimates it (DIS optical flow on a luma pyramid, FAST corners, RANSAC ROTZOOM, the error
+# advantage test; held to libaom's own code by scripts/refs/gm_ref.py) against its nearest one or two references, and
+# a kept model is coded in the frame header and warps every GLOBALMV block of 8x8 or more off that reference. On _zoom
+# (the natural picture turned and zoomed more each picture: a camera's global motion) a case with the bit must have
+# kept models, coded them, and warped GLOBALMV blocks by them, counted from the decoder's reading of the stream; every
+# other case must estimate nothing. Every stream decodes in aomdec and dav1d to drishti's reconstruction (lossless: the
+# source): the bit alone (every block GLOBALMV, warped), with the motion search, references and partitions
+# (16777568), in every format and depth, an odd size, 128-sample superblocks, lossless, with eighth-sample vectors,
+# everything a natural picture takes (31719423) at 176x144 (at qindex 80: from 100 up no block of the zoom takes a
+# smooth or sharp filter, which the filter gate requires) and 352x288, and VBR, whose recodes keep the picture's
+# models.
+ENCGM_CASES="int420_176x144_q100_b6_f4_nat_zoom_d16777216 int420_176x144_q100_b6_f4_nat_zoom_d16777568 \
+int444_160x120_q90_b6_f4_nat_zoom_d16777568 int422b10_128x96_q80_b3_f4_nat_zoom_d16777568 \
+intmono_131x99_q100_b3_f4_nat_zoom_d16777568 int420b12_128x128_q40_b6_f4_nat_zoom_s128_d16777568 \
+int420ll_176x144_q0_b6_f3_nat_zoom_d16777568 int420_176x144_q60_b3_f4_nat_zoom_d18874720 \
+int420_176x144_q80_b3_f4_nat_zoom_d31719423 int420_352x288_q120_b3_f4_nat_zoom_d31719423 \
+int420_160x120_q120_b3_f12_nat_zoom_vbr150_d31719423"
 KEY_CASES="int420_176x144_q120_b6_f24_pan_ki8_d96 int422b10_72x40_q100_b3_f20_pan_ki6_d96 \
 intmono_99x61_q160_b3_f16_pan_ki5_d96 int420_176x144_q60_b6_f12_pan_s128_ki4_d96 \
 int420_176x144_q120_b6_f24_cut_d264447 int420_176x144_q120_b6_f39_nat_d262399 \
@@ -2013,7 +2062,11 @@ keycase() {
 # (0.8.10 bite 11) hold A LOCAL WARP'S NEWMV REFINED (8388608) against every decision without it (15466495 against
 # 7077887; the acceptance cases' curves): on the natural pictures, measured -3.42 (bar -2.5; libaom's own refinement
 # gives -3.32 on this clip, bite 9's scripts/departures.py), and on the panned testsrc2 clip, measured -0.11 (bar 0: it
-# may not cost).
+# may not cost). The last three (0.8.10 bite 12) hold GLOBAL MOTION (16777216) against every decision without it
+# (32243711 against 15466495; the acceptance cases' curves): on the natural pictures, measured -1.20 (bar -1; libaom's
+# own global motion gives -1.09 on this clip, bite 9), on the panned testsrc2 clip, measured -0.55 (bar 0: it may not
+# cost), and on KIND 420nz, the natural picture turned and zoomed more each picture (intercase's _zoom: a camera's
+# global motion), measured -14.69 (bar -10).
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
 rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9 \
@@ -2035,7 +2088,9 @@ rd420t_176x144:-40:15:6:524303:6 rd420p_176x144:-20:262143:3:786431:3 \
 rd420i_352x288:-20:524319:3:1572895:3 rd420t_352x288:-2:524319:3:1572895:3 \
 rd420np_176x144:-1.5:786431:3:2883583:3 rd420p_176x144:0:786431:3:2883583:3 \
 rd420np_176x144:-3:2883583:3:7077887:3 rd420p_176x144:2:2883583:3:7077887:3 \
-rd420np_176x144:-2.5:7077887:3:15466495:3 rd420p_176x144:0:7077887:3:15466495:3"
+rd420np_176x144:-2.5:7077887:3:15466495:3 rd420p_176x144:0:7077887:3:15466495:3 \
+rd420np_176x144:-1:15466495:3:32243711:3 rd420p_176x144:0:15466495:3:32243711:3 \
+rd420nz_176x144:-10:15466495:3:32243711:3"
 RD_QS="40 80 120 160 200"
 # rdcase: drishti's points, by clip and configuration, for a later case to reuse: $CONF_MEMO/<clip:configuration>
 # ---- 0.8.9's ACCEPTANCE — "output competitive enough to compare against `aomenc --cpu-used=8`" ----
@@ -2064,9 +2119,11 @@ RD_QS="40 80 120 160 200"
 # warp's NEWMV searched again are worth 2.7% and 3.3% of it given back one at a time). The trellis (0.8.10 bite 10)
 # changes both again: deciding everything is 7077887 (everything, 8388607, less intra block copy); the bars stand. A
 # local warp's NEWMV refined (0.8.10 bite 11) changes both again: deciding everything is 15466495 (everything, 16777215,
-# less intra block copy and the scene cut, neither of which these clips' streams take); the bars stand.
-ACC_CASES="rd420np_176x144:25:aomgood:-:15466495:3 rd420np_176x144:-15:aomrt:-:15466495:3 \
-rd420p_176x144:5:aomgood:-:15466495:3 rd420p_176x144:-55:aomrt:-:15466495:3"
+# less intra block copy and the scene cut, neither of which these clips' streams take); the bars stand. Global motion
+# (0.8.10 bite 12) changes both again: deciding everything is 32243711 (everything, 33554431, less intra block copy
+# and the scene cut), measured natural pictures +3.77% / -36.25%, testsrc2 -7.25% / -70.84%; the bars stand.
+ACC_CASES="rd420np_176x144:25:aomgood:-:32243711:3 rd420np_176x144:-15:aomrt:-:32243711:3 \
+rd420p_176x144:5:aomgood:-:32243711:3 rd420p_176x144:-55:aomrt:-:32243711:3"
 # aomenc's RD point, for an rdcase whose first configuration is aomenc (DA aomgood: `aomenc --cpu-used=8`, its default
 # good-quality usage; aomrt: `aomenc --rt --cpu-used=8`): the clip's pictures at --end-usage=q --cq-level QINDEX / 4
 # (the same qindex: libaom's av1_quantizer_to_qindex), one thread. Printed as "bytes sse samples peak", scored as
@@ -2102,6 +2159,7 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
         rd420c)   pf=yuv420p;     bd=8;  fmt=1; src=cut; fr=6 ;;
         rd420n)   pf=yuv420p;     bd=8;  fmt=1; src=natural ;;
         rd420np)  pf=yuv420p;     bd=8;  fmt=1; src=natural; fr=6 ;;
+        rd420nz)  pf=yuv420p;     bd=8;  fmt=1; src=natural; fr=6; vf="zoom" ;;
         *) echo "  $n: SETUP FAILED (unknown case kind)"; fail=$((fail+1)); return ;;
     esac
     rm -f "${WORK:?}/$n.src.yuv"
@@ -2121,9 +2179,12 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
         if [ ! -s "$VDIR/av1-1-b8-02-allintra.ivf" ]; then
             skip_case "$n" "no $VDIR/av1-1-b8-02-allintra.ivf (the published corpus)"; return
         fi
+        # KIND 420nz (bite 12): the first picture again and again, turned and zoomed more each picture (ZOOM_VF)
+        local natvf="scale=${w}:${h}"
+        if [ "$vf" = "zoom" ]; then natvf="loop=loop=-1:size=1,$ZOOM_VF:s=${w}x${h}:fps=30"; fi
         aomdec --rawvideo -o "$WORK/$n.nat.yuv" "$VDIR/av1-1-b8-02-allintra.ivf" >/dev/null 2>&1 \
             && ffmpeg -loglevel error -y -f rawvideo -pix_fmt yuv420p -s 352x288 -i "$WORK/$n.nat.yuv" \
-              -vf "scale=${w}:${h}" -frames:v "$fr" -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
+              -vf "$natvf" -frames:v "$fr" -pix_fmt "$pf" -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null \
             || { echo "  $n: SETUP FAILED (aomdec / ffmpeg)"; fail=$((fail+1)); return; }
     else
         ffmpeg -loglevel error -y -f lavfi -i "${src}=size=${w}x${h}:rate=30" ${vf:+-vf "$vf"} -frames:v "$fr" \
@@ -4200,5 +4261,7 @@ echo "--- the trellis: each transform block's levels optimized by RD, libaom's a
 for c in $ENCTR_CASES; do C intercase "$c"; done
 echo "--- a local warp's NEWMV refined: libaom's av1_refine_warped_mv before the warp is tried (bite 11) ---"
 for c in $ENCWR_CASES; do C intercase "$c"; done
+echo "--- global motion: libaom's estimate (DIS flow, RANSAC) coded, every GLOBALMV block warped by it (bite 12) ---"
+for c in $ENCGM_CASES; do C intercase "$c"; done
 
 finish

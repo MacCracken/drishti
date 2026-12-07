@@ -77,6 +77,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_HP = 2097152;  # with 32: eighth-sample vectors on an inter frame below AV1ENC_HP_QTHRESH (bite 9)
     AV1ENC_DECIDE_TRELLIS = 4194304; # every transform block's levels by RD: the trellis (av1_enc_trellis.cyr; bite 10)
     AV1ENC_DECIDE_WARP_REFINE = 8388608; # with 131072: a local warp's NEWMV refined (av1_refine_warped_mv; bite 11)
+    AV1ENC_DECIDE_GM = 16777216; # each inter frame's global motion, libaom's estimate (av1_enc_gm.cyr; bite 12)
     AV1ENC_HP_QTHRESH = 128;     # libaom's HIGH_PRECISION_MV_QTHRESH (av1/encoder/mv_prec.h)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_RC_FIXED      = 0;    # av1_encoder_set_rc: every picture at the encoder's qindex (the default)
@@ -2489,9 +2490,11 @@ fn av1_enc_motion_search(tile, ec, r, c, bsize, ref_frame, pr, pc, out_mv, out_f
 # again at a dearer rate). Without AV1ENC_DECIDE_REFS every reference is slot 0, so LAST_FRAME alone is tried.
 # Returns how many.
 fn av1_enc_inter_refs(tile, out): i64 {
+    return av1_enc_refs_of(load64(tile + AV1TILE_DPB), load64(tile + AV1TILE_FH), out);
+}
+# the same for frame header fh over the decoder state dpb
+fn av1_enc_refs_of(dpb, fh, out): i64 {
     store64(out, AV1_LAST_FRAME);
-    var fh = load64(tile + AV1TILE_FH);
-    var dpb = load64(tile + AV1TILE_DPB);
     var n = 1;
     var ref = AV1_LAST2_FRAME;
     while (ref <= AV1_GOLDEN_FRAME) {
@@ -4854,7 +4857,10 @@ enum Av1EncoderOff {
     AV1E_IBCT   = 408;    # 1: the last picture was a key frame coded with intra block copy too, 0 not
     AV1E_IBCV   = 416;    # ...4 i64: the attempt without its bits and squared error, then the attempt with
     AV1E_IBCQ   = 448;    # ...and the qindex both were coded at
-    AV1E_SIZE   = 456;
+    AV1E_GMV    = 456;    # 1: AV1E_GMT / AV1E_GMP hold the picture being coded's global motion (bite 12), 0 not
+    AV1E_GMT    = 464;    # ...7 i64: each reference's GmType (LAST_FRAME first)
+    AV1E_GMP    = 520;    # ...42 i64: each reference's gm_params[ 0..5 ]
+    AV1E_SIZE   = 856;
 }
 
 # An encoder coding at qindex base_q_idx (0..255; 0 = lossless: every picture's base_q_idx, until
@@ -4871,7 +4877,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 16777216)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 33554432)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -5996,7 +6002,73 @@ fn av1_encoder_frame_header(e, s, k, q, out_err): i64 {
         store64(fh + AV1FH_MOTION_MODE_SWITCHABLE, 1);
         store64(fh + AV1FH_ALLOW_WARPED, 1);
     }
+    av1_enc_gm_apply(e, fh);    # the picture's global motion, once av1_enc_gm_search has found it (bite 12)
     return fh;
+}
+# GLOBAL MOTION (0.8.10 bite 12, AV1ENC_DECIDE_GM): an inter picture's models, estimated once, on the first header
+# built for it (its references are the header's), and set on that header and every one built for the picture after it
+# (the rate controller's recodes). The estimate is libaom's at good quality speed 6 (src/av1_enc_gm.cyr). Its
+# references are global_motion_facade.c's for a frame no ARF boosts: those the inter decision tries
+# (av1_enc_refs_of — each frame once), nearest first by get_relative_dist from the picture's order hint, at most two,
+# stopping after one that keeps no model (prune_ref_frame_for_gm_search). A kept model is ROTZOOM, set on the
+# reference name the decision tries; every other reference keeps the identity av1_fh_init_inter left. Nothing is kept
+# by RD: libaom keeps a model on its error advantage alone, and every block chooses GLOBALMV, warped by it, or not.
+# DR_OK, or DR_ERR_OOM.
+fn av1_enc_gm_search(e, fh, src): i64 {
+    var i = 0;
+    while (i < AV1_REFS_PER_FRAME) {
+        store64(e + AV1E_GMT + (i * 8), AV1_GM_IDENTITY);
+        var j = 0;
+        while (j < 6) {
+            var def = 0;
+            if ((j % 3) == 2) { def = 1 << AV1_WARPEDMODEL_PREC_BITS; }
+            store64(e + AV1E_GMP + ((((i * 6) + j)) * 8), def);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    store64(e + AV1E_GMV, 1);
+    var dpb = load64(e + AV1E_DPB);
+    var s = load64(e + AV1E_SEQ);
+    var refs[32];    # 32 bytes: at most four references
+    var n = av1_enc_refs_of(dpb, fh, &refs);
+    # nearest first (a stable insertion sort: distinct frames lie at distinct distances)
+    var oh = av1_fh_order_hint(fh);
+    var a = 1;
+    while (a < n) {
+        var b = a;
+        while ((b > 0) && (av1_get_relative_dist(s, oh, av1_fh_order_hint_ref(fh, load64(&refs + ((b - 1) * 8))))
+            > av1_get_relative_dist(s, oh, av1_fh_order_hint_ref(fh, load64(&refs + (b * 8)))))) {
+            var t = load64(&refs + (b * 8));
+            store64(&refs + (b * 8), load64(&refs + ((b - 1) * 8)));
+            store64(&refs + ((b - 1) * 8), t);
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    var src_half = av1_egm_source(src);
+    if (src_half == 0) { return DR_ERR_OOM; }
+    var m[48];         # 48 bytes: the model
+    var params[48];    # 48 bytes: RANSAC's doubles
+    var k = 0;
+    while (k < av1_min(n, 2)) {
+        var ref = load64(&refs + (k * 8));
+        var r = av1_egm_estimate(src_half, src, av1_dpb_ref_frame(dpb, fh, ref), &m, &params);
+        if (r < 0) { return 0 - r; }
+        if (r == 0) { break; }
+        store64(e + AV1E_GMT + ((ref - AV1_LAST_FRAME) * 8), AV1_GM_ROTZOOM);
+        dr_copy(e + AV1E_GMP + (((ref - AV1_LAST_FRAME) * 6) * 8), &m, 48);
+        k = k + 1;
+    }
+    av1_enc_gm_apply(e, fh);
+    return DR_OK;
+}
+# the picture's global motion onto its header fh, when av1_enc_gm_search has found it
+fn av1_enc_gm_apply(e, fh): i64 {
+    if (load64(e + AV1E_GMV) == 0) { return 0; }
+    dr_copy(fh + AV1FH_GM_TYPE, e + AV1E_GMT, AV1_REFS_PER_FRAME * 8);
+    dr_copy(fh + AV1FH_GM_PARAMS, e + AV1E_GMP, AV1_REFS_PER_FRAME * 6 * 8);
+    return 0;
 }
 fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     var count = load64(e + AV1E_COUNT);
@@ -6005,6 +6077,7 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     store64(e + AV1E_RECN, 0);
     store64(e + AV1E_IBC, 0);
     store64(e + AV1E_IBCT, 0);
+    store64(e + AV1E_GMV, 0);
     if (count == 0) {
         s = av1_enc_seq_for(src, load64(e + AV1E_SB128), load64(e + AV1E_DECIDE), out_err);
         if (s == 0) { return 0; }
@@ -6022,6 +6095,10 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     var kt = k;    # its place for the rate controller: a scene cut kept as a key frame stays the inter frame it chose
     var fh = av1_encoder_frame_header(e, s, k, av1_encoder_frame_qindex(e, s, k), &err);
     if (fh == 0) { store64(out_err, err); return 0; }
+    if ((k != 0) && ((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_GM) != 0)) {
+        err = av1_enc_gm_search(e, fh, src);
+        if (err != DR_OK) { store64(out_err, err); return 0; }
+    }
     var lf0[32];    # 32 bytes: the last frame's four loop filter levels, where an inter attempt's search starts
     var lfi[32];    # 32 bytes: the inter attempt's, where the next picture's search starts if it is kept (bite 6)
     dr_copy(&lf0, e + AV1E_LF, 32);

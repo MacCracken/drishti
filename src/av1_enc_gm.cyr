@@ -1,0 +1,1350 @@
+# @public — drishti AV1: GLOBAL MOTION (0.8.10 bite 12) — each inter frame's global motion estimated as libaom's
+# good-quality encoder estimates it, at speed 6.
+#
+# The spec decides no global motion: a frame header codes gm_params[ ref ] for each reference (5.9.24), and every
+# GLOBALMV block of 8x8 or more off a reference whose model is ROTZOOM or AFFINE is warped with it (7.11.3.1,
+# globalValid). What an encoder codes there is its estimate. This module is libaom's, transcribed from ref/aom
+# (95f2f18) at good quality speed 6 — the DIS optical flow method, libaom's default — and held, stage by stage, to
+# scripts/refs/gm_ref.py, which --libaom holds to libaom's own compiled code (AOM_SIMD_CAPS_MASK=0: its C paths):
+#
+#   THE PYRAMID (aom_dsp/pyramid.c): the luma at 8 bits (a sample >> ( BitDepth - 8 )), then each level half the last,
+#     (w >> L) x (h >> L) from the last's top-left 2 (w >> L) x 2 (h >> L), by av1/common/resize.c down2_symeven
+#     ({56, 12, -3, -1} / 128, rows then columns); min(12, max(msb(min(w, h)) - 3, 1)) levels. A layer's border is its
+#     edge replicated, 16 samples (PYRAMID_PADDING).
+#   THE CORNERS (aom_dsp/flow_estimation/corner_detect.c, third_party/fastfeat): FAST-9 on level 2 (speed 6's
+#     downsample_level, fewer levels on a small picture) at barrier 18 — a sample is a corner where 9 contiguous
+#     samples of the 16 on its radius-3 circle are all brighter than it by more than the barrier, or all darker — its
+#     score the largest barrier it stays a corner at (fast9_corner_score's binary search), then nonmax.c's suppression
+#     (a corner goes where a neighbour's score is at least its own); at most 4096, the highest scores, kept.
+#   THE FLOW (aom_dsp/flow_estimation/disflow.c): a field of one vector per 8x8 patch, from the coarsest level down to
+#     level 1 — each vector refined from the coarser level's (Sobel gradients, a 2x2 solve, at most 4 steps of at most
+#     2 samples, bicubic sampling of the reference), the field's border filled and the field upscaled by 2 — then each
+#     corner's vector, interpolated from the field (bicubic) and refined on level 0: the corner's correspondence.
+#   THE MODEL (aom_dsp/flow_estimation/ransac.c): ROTZOOM by RANSAC over the correspondences (at least 10): 20 trials
+#     of two points drawn by av1/encoder/random.h's LCG seeded with the count, a fit within 1.25 samples an inlier, the
+#     best refitted on its inliers up to 5 times (least squares, mathutils.h linsolve).
+#   THE TEST (av1/encoder/global_motion.c, global_motion_facade.c): the fit rounded to the coded precision
+#     (av1_convert_model_to_params) and kept only where it warps (setupShear's warpValid) and is more than a
+#     translation; the 32x32 blocks with at least 3 inliers (all of them, when fewer than 48 blocks have them); the
+#     identity's SAD and the warp's over those blocks (the warp the decoder's, 7.11.3.5, and no refinement steps at
+#     speed 6); kept where the warp's is under 0.65 of the identity's and that ratio times the parameters' rate (bits
+#     x 512, against the identity: drishti codes no primary reference frame) is under 20000.
+#
+# THE ARITHMETIC. libaom computes the flow, the fits and the ratio in IEEE doubles, and so does this, in the same order,
+# with Cyrius's f64 builtins on the same bit patterns: + - * / are IEEE's (correctly rounded, no multiply-add: libaom's
+# -std=c11 build contracts none either), f64_floor is floor, f64_round is rint (half to even), f64_to truncates. Out of
+# int32 range — never on a real fit — (int32_t) is x86's INT32_MIN and the parameter's int32 subtraction wraps, as
+# libaom's build does; av1_egm_to_int32 and av1_egm_wrap32 do that.
+#
+# THE REFERENCES (global_motion_facade.c, speed 6 for a frame no ARF boosts): the references the inter decision tries
+# (av1_enc_inter_refs: each frame once), nearest first, at most two, stopping after one that keeps no model. A model is
+# set on the reference name the decision tries; the others naming the same frame keep the identity.
+#
+# FLAT module — wiring in src/main.cyr after av1_enc_trellis.cyr, before the encoder. Family av1_ (av1_egm_*).
+# Depends on frame (DrFrame samples), av1_mv (av1_setup_shear, the warp model record), av1_mc (av1_warp_pred_gen),
+# drishti (dr_alloc, dr_fill, dr_copy). Every buffer comes from dr_alloc: the encoder's arena, dead at its next call.
+
+var AV1EGM_F_HALF = 0x3FE0000000000000;       # 0.5
+var AV1EGM_F_NHALF = 0xBFE0000000000000;      # -0.5
+var AV1EGM_F_ONE = 0x3FF0000000000000;        # 1.0
+var AV1EGM_F_TWO = 0x4000000000000000;        # 2.0
+var AV1EGM_F_NTWO = 0xC000000000000000;       # -2.0
+var AV1EGM_F_ONEHALF = 0x3FF8000000000000;    # 1.5
+var AV1EGM_F_NONEHALF = 0xBFF8000000000000;   # -1.5
+var AV1EGM_F_TWOHALF = 0x4004000000000000;    # 2.5
+var AV1EGM_F_EIGHTH = 0x3FC0000000000000;     # 0.125: DISFLOW_STEP_SIZE_THRESOLD
+var AV1EGM_F_EIGHT = 0x4020000000000000;      # 8.0: DOWNSAMPLE_FACTOR
+var AV1EGM_F_TENTH = 0x3FB999999999999A;      # 0.1: MIN_INLIER_PROB
+var AV1EGM_F_INL2 = 0x3FF9000000000000;       # 1.5625: INLIER_THRESHOLD_SQUARED (1.25 * 1.25)
+var AV1EGM_F_TINY = 0x3C9CD2B297D889BC;       # 1e-16: TINY_NEAR_ZERO
+var AV1EGM_F_ADV = 0x3FE4CCCCCCCCCCCD;        # 0.65: erroradv_tr[ 0 ]
+var AV1EGM_F_PROD = 0x40D3880000000000;       # 20000.0: erroradv_prod_tr
+var AV1EGM_F_I14 = 0x40D0000000000000;        # 16384.0: 1 << DISFLOW_INTERP_BITS
+var AV1EGM_F_S64 = 0x4050000000000000;        # 64.0: 1 << GM_TRANS_PREC_BITS
+var AV1EGM_F_S32768 = 0x40E0000000000000;     # 32768.0: 1 << GM_ALPHA_PREC_BITS
+var AV1EGM_F_I32HI = 0x41E0000000000000;      # 2147483648.0
+var AV1EGM_F_I32LO = 0xC1E0000000200000;      # -2147483649.0
+var AV1EGM_F_U0 = 0xBF98000000000000;         # -3 / 128: flow_upscale_filter
+var AV1EGM_F_U1 = 0x3FCD000000000000;         # 29 / 128
+var AV1EGM_F_U2 = 0x3FEBC00000000000;         # 111 / 128
+var AV1EGM_F_U3 = 0xBFB2000000000000;         # -9 / 128
+
+enum Av1EgmConst {
+    AV1EGM_PAD = 16;             # PYRAMID_PADDING
+    AV1EGM_MAX_LEVELS = 12;      # DISFLOW_PYRAMID_LEVELS
+    AV1EGM_DS_LEVEL = 2;         # gm_sf.downsample_level at speed 6
+    AV1EGM_BARRIER = 18;         # FAST_BARRIER
+    AV1EGM_MAX_CORNERS = 4096;   # MAX_CORNERS
+    AV1EGM_PATCH = 8;            # DISFLOW_PATCH_SIZE
+    AV1EGM_FB = 2;               # FLOW_BORDER_OUTER (FLOW_BORDER_INNER is 0)
+    AV1EGM_TRIALS = 20;          # NUM_TRIALS
+    AV1EGM_REFINES = 5;          # NUM_REFINES
+    AV1EGM_EB_LOG = 5;           # WARP_ERROR_BLOCK_LOG
+    AV1EGM_EB = 32;              # WARP_ERROR_BLOCK
+    AV1EGM_FEAT_TR = 3;          # FEAT_COUNT_TR
+    AV1EGM_SEG_TR = 48;          # SEG_COUNT_TR
+    AV1EGM_PYR_SIZE = 392;       # the pyramid record: its level count, then 12 levels of { org, w, h, stride }
+    AV1EGM_FLOW_SIZE = 48;       # the flow record: width, height, stride, u, v (origins), the field's size
+}
+var AV1EGM_I64_MAX = 0x7FFFFFFFFFFFFFFF;
+
+# what the encoder's estimates found (enc-check's GM line): references estimated, corners, correspondences, models
+# RANSAC fitted, models kept
+var Av1_Egm_Calls = 0;
+var Av1_Egm_Corners = 0;
+var Av1_Egm_Points = 0;
+var Av1_Egm_Fits = 0;
+var Av1_Egm_Kept = 0;
+
+fn av1_egm_wrap32(v): i64 { return ((v + 2147483648) & 0xFFFFFFFF) - 2147483648; }
+# (int32_t)x on x86-64: truncation, and INT32_MIN where x is outside int32 or NaN
+fn av1_egm_to_int32(x): i64 {
+    if (f64_eq(x, x) == 0) { return 0 - 2147483648; }
+    if ((f64_ge(x, AV1EGM_F_I32HI) == 1) || (f64_le(x, AV1EGM_F_I32LO) == 1)) { return 0 - 2147483648; }
+    return f64_to(x);
+}
+fn av1_egm_fclamp(v, lo, hi): i64 {
+    if (f64_lt(v, lo) == 1) { return lo; }
+    if (f64_gt(v, hi) == 1) { return hi; }
+    return v;
+}
+
+# ---- THE PYRAMID ----
+fn av1_egm_levels(w, h): i64 {
+    var m = av1_min(w, h);
+    var msb = 0;
+    while ((m >> (msb + 1)) != 0) { msb = msb + 1; }
+    return av1_min(AV1EGM_MAX_LEVELS, av1_max(msb - 3, 1));
+}
+fn av1_egm_pyr_n(p): i64 { return load64(p); }
+fn av1_egm_pyr_org(p, lv): i64 { return load64(p + 8 + (lv * 32)); }
+fn av1_egm_pyr_w(p, lv): i64 { return load64(p + 16 + (lv * 32)); }
+fn av1_egm_pyr_h(p, lv): i64 { return load64(p + 24 + (lv * 32)); }
+fn av1_egm_pyr_stride(p, lv): i64 { return load64(p + 32 + (lv * 32)); }
+# a w x h layer of bytes with its PAD border: its origin, 0 on failure
+fn av1_egm_layer(p, lv, w, h): i64 {
+    var stride = w + (2 * AV1EGM_PAD);
+    var buf = dr_alloc(stride * (h + (2 * AV1EGM_PAD)));
+    if (buf == 0) { return 0; }
+    var org = buf + (AV1EGM_PAD * stride) + AV1EGM_PAD;
+    store64(p + 8 + (lv * 32), org);
+    store64(p + 16 + (lv * 32), w);
+    store64(p + 24 + (lv * 32), h);
+    store64(p + 32 + (lv * 32), stride);
+    return org;
+}
+# pyramid.c fill_border: each row's ends replicated PAD out, then the first and last rows PAD up and down
+fn av1_egm_fill_border(org, w, h, stride): i64 {
+    var r = 0;
+    while (r < h) {
+        var row = org + (r * stride);
+        dr_fill(row - AV1EGM_PAD, load8(row), AV1EGM_PAD);
+        dr_fill(row + w, load8(row + w - 1), AV1EGM_PAD);
+        r = r + 1;
+    }
+    r = 0 - AV1EGM_PAD;
+    while (r < 0) {
+        dr_copy(org + (r * stride) - AV1EGM_PAD, org - AV1EGM_PAD, w + (2 * AV1EGM_PAD));
+        r = r + 1;
+    }
+    r = h;
+    while (r < (h + AV1EGM_PAD)) {
+        dr_copy(org + (r * stride) - AV1EGM_PAD, org + ((h - 1) * stride) - AV1EGM_PAD, w + (2 * AV1EGM_PAD));
+        r = r + 1;
+    }
+    return 0;
+}
+fn av1_egm_down2_tap(j): i64 {
+    if (j == 0) { return 56; }
+    if (j == 1) { return 12; }
+    if (j == 2) { return 0 - 3; }
+    return 0 - 1;
+}
+# resize.c down2_symeven (start_offset 0): length samples at src, sstep bytes apart, to (length + 1) / 2 at dst, dstep
+# apart. Its three parts read exactly what this clamped form reads.
+fn av1_egm_down2(src, sstep, length, dst, dstep): i64 {
+    var i = 0;
+    var o = 0;
+    while (i < length) {
+        var s = 64;
+        var j = 0;
+        while (j < 4) {
+            var a = av1_max(i - j, 0);
+            var b = av1_min(i + 1 + j, length - 1);
+            s = s + ((load8(src + (a * sstep)) + load8(src + (b * sstep))) * av1_egm_down2_tap(j));
+            j = j + 1;
+        }
+        store8(dst + (o * dstep), av1_clip3(0, 255, s >>> 7));
+        o = o + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+# The pyramid of f's luma, n levels: the record, 0 on failure.
+fn av1_egm_pyramid(f, n): i64 {
+    var w = dr_frame_plane_width(f, 0);
+    var h = dr_frame_plane_height(f, 0);
+    var sh = dr_frame_bit_depth(f) - 8;
+    var p = dr_alloc(AV1EGM_PYR_SIZE);
+    if (p == 0) { return 0; }
+    store64(p, n);
+    var org = av1_egm_layer(p, 0, w, h);
+    if (org == 0) { return 0; }
+    var stride = av1_egm_pyr_stride(p, 0);
+    var sp = dr_frame_plane_ptr(f, 0);
+    var ss = dr_frame_plane_stride(f, 0) * 2;      # bytes a row: samples are u16
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            store8(org + (y * stride) + x, load16(sp + (y * ss) + (x * 2)) >> sh);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    av1_egm_fill_border(org, w, h, stride);
+    var lv = 1;
+    while (lv < n) {
+        var tw = w >> lv;
+        var th = h >> lv;
+        var porg = av1_egm_pyr_org(p, lv - 1);
+        var pst = av1_egm_pyr_stride(p, lv - 1);
+        var t = av1_egm_layer(p, lv, tw, th);
+        var ib = dr_alloc(tw * 2 * th);
+        if ((t == 0) || (ib == 0)) { return 0; }
+        var ts = av1_egm_pyr_stride(p, lv);
+        var r = 0;
+        while (r < (2 * th)) {
+            av1_egm_down2(porg + (r * pst), 1, 2 * tw, ib + (r * tw), 1);
+            r = r + 1;
+        }
+        var c = 0;
+        while (c < tw) {
+            av1_egm_down2(ib + c, tw, 2 * th, t + c, ts);
+            c = c + 1;
+        }
+        av1_egm_fill_border(t, tw, th, ts);
+        lv = lv + 1;
+    }
+    return p;
+}
+
+# ---- THE CORNERS (FAST-9) ----
+# The segment test is Rosten and Drummond's published FAST-9 (each corner decided from its definition here, where
+# fast_9.c decides it with a generated tree; the two agree on every image gm_ref.py --libaom gives them). The score's
+# binary search (fast_9.c fast9_corner_score) and the suppression (nonmax.c) are transcribed from libaom's
+# third_party/fastfeat, under its license:
+#
+#   Copyright (c) 2006, 2008 Edward Rosten
+#   All rights reserved.
+#
+#   Redistribution and use in source and binary forms, with or without
+#   modification, are permitted provided that the following conditions
+#   are met:
+#
+#   *Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+#
+#   *Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer in the
+#    documentation and/or other materials provided with the distribution.
+#
+#   *Neither the name of the University of Cambridge nor the names of
+#    its contributors may be used to endorse or promote products derived
+#    from this software without specific prior written permission.
+#
+#   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+#   "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+#   LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+#   A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+#   CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+#   EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+#   PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+#   PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+#   LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+#   NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+#   SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+# make_offsets: the circle's 16 samples, (dx, dy) each, as byte offsets at a layer's stride, into off[ 16 ] (i64)
+fn av1_egm_circle(off, stride): i64 {
+    var k = 0;
+    while (k < 16) {
+        var x = 0;
+        var y = 0;
+        if (k == 0) { x = 0; y = 3; }
+        if (k == 1) { x = 1; y = 3; }
+        if (k == 2) { x = 2; y = 2; }
+        if (k == 3) { x = 3; y = 1; }
+        if (k == 4) { x = 3; y = 0; }
+        if (k == 5) { x = 3; y = 0 - 1; }
+        if (k == 6) { x = 2; y = 0 - 2; }
+        if (k == 7) { x = 1; y = 0 - 3; }
+        if (k == 8) { x = 0; y = 0 - 3; }
+        if (k == 9) { x = 0 - 1; y = 0 - 3; }
+        if (k == 10) { x = 0 - 2; y = 0 - 2; }
+        if (k == 11) { x = 0 - 3; y = 0 - 1; }
+        if (k == 12) { x = 0 - 3; y = 0; }
+        if (k == 13) { x = 0 - 3; y = 1; }
+        if (k == 14) { x = 0 - 2; y = 2; }
+        if (k == 15) { x = 0 - 1; y = 3; }
+        store64(off + (k * 8), x + (y * stride));
+        k = k + 1;
+    }
+    return 0;
+}
+# the segment test at barrier b: 9 contiguous circle samples all > p + b, or all < p - b
+fn av1_egm_fast_is(p, off, b): i64 {
+    var c = load8(p);
+    var cb = c + b;
+    var c_b = c - b;
+    var run = 0;
+    var k = 0;
+    while (k < 32) {
+        if (load8(p + load64(off + ((k & 15) * 8))) > cb) {
+            run = run + 1;
+            if (run >= 9) { return 1; }
+        } else {
+            run = 0;
+        }
+        k = k + 1;
+    }
+    run = 0;
+    k = 0;
+    while (k < 32) {
+        if (load8(p + load64(off + ((k & 15) * 8))) < c_b) {
+            run = run + 1;
+            if (run >= 9) { return 1; }
+        } else {
+            run = 0;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+# fast9_corner_score: the largest barrier in [ bstart, 255 ) the sample stays a corner at, by binary search
+fn av1_egm_fast_score(p, off, bstart): i64 {
+    var bmin = bstart;
+    var bmax = 255;
+    var b = (bmax + bmin) / 2;
+    while (1) {
+        if (av1_egm_fast_is(p, off, b)) { bmin = b; } else { bmax = b; }
+        if ((bmin == (bmax - 1)) || (bmin == bmax)) { return bmin; }
+        b = (bmin + bmax) / 2;
+    }
+    return bmin;
+}
+# aom_fast9_detect_nonmax on the w x h bytes at org (stride), barrier b: the corners in raster order, x, y and score
+# (i64 each) into ox, oy, os, room for max((w - 6) (h - 6), 1). Their count, or -1 on an allocation failure.
+fn av1_egm_fast(org, w, h, stride, b, ox, oy, os): i64 {
+    var off[128];    # 128 bytes: the circle's 16 offsets
+    av1_egm_circle(&off, stride);
+    var cap = av1_max((w - 6) * (h - 6), 1);
+    var xs = dr_alloc(cap * 8);
+    var ys = dr_alloc(cap * 8);
+    var sc = dr_alloc(cap * 8);
+    if ((xs == 0) || (ys == 0) || (sc == 0)) { return 0 - 1; }
+    var n = 0;
+    var y = 3;
+    while (y < (h - 3)) {
+        var x = 3;
+        while (x < (w - 3)) {
+            if (av1_egm_fast_is(org + (y * stride) + x, &off, b)) {
+                store64(xs + (n * 8), x);
+                store64(ys + (n * 8), y);
+                n = n + 1;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var i = 0;
+    while (i < n) {
+        store64(sc + (i * 8), av1_egm_fast_score(org + (load64(ys + (i * 8)) * stride) + load64(xs + (i * 8)), &off,
+            b));
+        i = i + 1;
+    }
+    return av1_egm_nonmax(xs, ys, sc, n, ox, oy, os);
+}
+# The corners of level lv of the pyramid (aom_fast9_detect_nonmax at FAST_BARRIER, then the cap), in level-0 samples:
+# into cl, a record of its count then x, y pairs (i64), room for AV1EGM_MAX_CORNERS. DR_OK or DR_ERR_OOM.
+fn av1_egm_corners(p, lv, cl): i64 {
+    var w = av1_egm_pyr_w(p, lv);
+    var h = av1_egm_pyr_h(p, lv);
+    store64(cl, 0);
+    var cap = av1_max((w - 6) * (h - 6), 1);
+    var nx = dr_alloc(cap * 8);
+    var ny = dr_alloc(cap * 8);
+    var ns = dr_alloc(cap * 8);
+    if ((nx == 0) || (ny == 0) || (ns == 0)) { return DR_ERR_OOM; }
+    var m = av1_egm_fast(av1_egm_pyr_org(p, lv), w, h, av1_egm_pyr_stride(p, lv), AV1EGM_BARRIER, nx, ny, ns);
+    if (m < 0) { return DR_ERR_OOM; }
+    var i = 0;
+    if (m <= AV1EGM_MAX_CORNERS) {
+        while (i < m) {
+            store64(cl + 8 + (i * 16), load64(nx + (i * 8)) << lv);
+            store64(cl + 16 + (i * 16), load64(ny + (i * 8)) << lv);
+            i = i + 1;
+        }
+        store64(cl, m);
+        return DR_OK;
+    }
+    # more than MAX_CORNERS: the threshold the histogram of scores puts the cap at, the corners above it kept
+    var hist[2048];    # 2048 bytes: 256 counts
+    dr_fill(&hist, 0, 2048);
+    i = 0;
+    while (i < m) {
+        var s = load64(ns + (i * 8));
+        store64(&hist + (s * 8), load64(&hist + (s * 8)) + 1);
+        i = i + 1;
+    }
+    var threshold = 0 - 1;
+    var found = 0;
+    var bucket = 255;
+    while (bucket >= 0) {
+        var hb = load64(&hist + (bucket * 8));
+        if ((found + hb) > AV1EGM_MAX_CORNERS) {
+            threshold = bucket;
+            break;
+        }
+        found = found + hb;
+        bucket = bucket - 1;
+    }
+    var k = 0;
+    i = 0;
+    while (i < m) {
+        if (load64(ns + (i * 8)) > threshold) {
+            store64(cl + 8 + (k * 16), load64(nx + (i * 8)) << lv);
+            store64(cl + 16 + (k * 16), load64(ny + (i * 8)) << lv);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    store64(cl, k);
+    return DR_OK;
+}
+# nonmax.c aom_nonmax_suppression over n corners in raster order (xs, ys, scores): the survivors into ox, oy, os.
+# Returns their count, or -1 when its row table cannot be allocated.
+fn av1_egm_nonmax(xs, ys, sc, n, ox, oy, os): i64 {
+    if (n < 1) { return 0; }
+    var last_row = load64(ys + ((n - 1) * 8));
+    var rs = dr_alloc((last_row + 1) * 8);
+    if (rs == 0) { return 0 - 1; }
+    var i = 0;
+    while (i <= last_row) { store64(rs + (i * 8), 0 - 1); i = i + 1; }
+    var prev_row = 0 - 1;
+    i = 0;
+    while (i < n) {
+        if (load64(ys + (i * 8)) != prev_row) {
+            store64(rs + (load64(ys + (i * 8)) * 8), i);
+            prev_row = load64(ys + (i * 8));
+        }
+        i = i + 1;
+    }
+    var m = 0;
+    var above = 0;
+    var below = 0;
+    i = 0;
+    while (i < n) {
+        var score = load64(sc + (i * 8));
+        var px = load64(xs + (i * 8));
+        var py = load64(ys + (i * 8));
+        var sup = 0;
+        # left and right
+        if ((i > 0) && (load64(xs + ((i - 1) * 8)) == (px - 1)) && (load64(ys + ((i - 1) * 8)) == py)
+          && (load64(sc + ((i - 1) * 8)) >= score)) {
+            sup = 1;
+        }
+        if ((sup == 0) && (i < (n - 1)) && (load64(xs + ((i + 1) * 8)) == (px + 1))
+          && (load64(ys + ((i + 1) * 8)) == py) && (load64(sc + ((i + 1) * 8)) >= score)) {
+            sup = 1;
+        }
+        # above (a row above with corners)
+        if ((sup == 0) && (py > 0) && (load64(rs + ((py - 1) * 8)) != (0 - 1))) {
+            if (load64(ys + (above * 8)) < (py - 1)) { above = load64(rs + ((py - 1) * 8)); }
+            while ((load64(ys + (above * 8)) < py) && (load64(xs + (above * 8)) < (px - 1))) { above = above + 1; }
+            var j = above;
+            while ((sup == 0) && (load64(ys + (j * 8)) < py) && (load64(xs + (j * 8)) <= (px + 1))) {
+                var x = load64(xs + (j * 8));
+                if (((x == (px - 1)) || (x == px) || (x == (px + 1))) && (load64(sc + (j * 8)) >= score)) { sup = 1; }
+                j = j + 1;
+            }
+        }
+        # below (a row below with corners)
+        if ((sup == 0) && ((py + 1) < (last_row + 1)) && (load64(rs + ((py + 1) * 8)) != (0 - 1)) && (below < n)) {
+            if (load64(ys + (below * 8)) < (py + 1)) { below = load64(rs + ((py + 1) * 8)); }
+            while ((below < n) && (load64(ys + (below * 8)) == (py + 1)) && (load64(xs + (below * 8)) < (px - 1))) {
+                below = below + 1;
+            }
+            var j2 = below;
+            while ((sup == 0) && (j2 < n) && (load64(ys + (j2 * 8)) == (py + 1))
+              && (load64(xs + (j2 * 8)) <= (px + 1))) {
+                var x2 = load64(xs + (j2 * 8));
+                if (((x2 == (px - 1)) || (x2 == px) || (x2 == (px + 1))) && (load64(sc + (j2 * 8)) >= score)) {
+                    sup = 1;
+                }
+                j2 = j2 + 1;
+            }
+        }
+        if (sup == 0) {
+            store64(ox + (m * 8), px);
+            store64(oy + (m * 8), py);
+            store64(os + (m * 8), score);
+            m = m + 1;
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+# ---- THE FLOW (DIS) ----
+# get_cubic_kernel_dbl into k[ 4 ] (doubles)
+fn av1_egm_cubic(x, k): i64 {
+    var x2 = f64_mul(x, x);
+    var x3 = f64_mul(x2, x);
+    store64(k, f64_sub(f64_add(f64_mul(AV1EGM_F_NHALF, x), x2), f64_mul(AV1EGM_F_HALF, x3)));
+    store64(k + 8, f64_add(f64_sub(AV1EGM_F_ONE, f64_mul(AV1EGM_F_TWOHALF, x2)), f64_mul(AV1EGM_F_ONEHALF, x3)));
+    store64(k + 16, f64_sub(f64_add(f64_mul(AV1EGM_F_HALF, x), f64_mul(AV1EGM_F_TWO, x2)),
+        f64_mul(AV1EGM_F_ONEHALF, x3)));
+    store64(k + 24, f64_add(f64_mul(AV1EGM_F_NHALF, x2), f64_mul(AV1EGM_F_HALF, x3)));
+    return 0;
+}
+# get_cubic_kernel_int into k[ 4 ] (ints)
+fn av1_egm_cubic_int(x, k): i64 {
+    var kd[32];    # 32 bytes: the four doubles
+    av1_egm_cubic(x, &kd);
+    var i = 0;
+    while (i < 4) {
+        store64(k + (i * 8), f64_to(f64_round(f64_mul(load64(&kd + (i * 8)), AV1EGM_F_I14))));
+        i = i + 1;
+    }
+    return 0;
+}
+# get_cubic_value_dbl of p[ 0..3 ] (doubles, step pstep bytes) by k
+fn av1_egm_cubic_dbl(p, pstep, k): i64 {
+    return f64_add(f64_add(f64_add(f64_mul(load64(k), load64(p)), f64_mul(load64(k + 8), load64(p + pstep))),
+        f64_mul(load64(k + 16), load64(p + (2 * pstep)))), f64_mul(load64(k + 24), load64(p + (3 * pstep))));
+}
+# floor( u ) as an int, for the doubles the flow reaches
+fn av1_egm_ifloor(u): i64 { return f64_to(f64_floor(u)); }
+# sobel_filter on the 8x8 patch at sp (a layer's byte at its top-left): dir 1 d/dx, 0 d/dy, into out[ 64 ] (i64)
+fn av1_egm_sobel(sp, stride, dir, out): i64 {
+    var tmp[640];    # 640 bytes: 10 rows of 8 i64, rows -1..8
+    var y = 0 - 1;
+    while (y < (AV1EGM_PATCH + 1)) {
+        var x = 0;
+        while (x < AV1EGM_PATCH) {
+            var a = load8(sp + (y * stride) + x - 1);
+            var b = load8(sp + (y * stride) + x);
+            var c = load8(sp + (y * stride) + x + 1);
+            var s = 0;
+            if (dir) { s = a - c; } else { s = a + (2 * b) + c; }
+            store64(&tmp + (((y + 1) * AV1EGM_PATCH) + x) * 8, s);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    y = 0;
+    while (y < AV1EGM_PATCH) {
+        var x2 = 0;
+        while (x2 < AV1EGM_PATCH) {
+            var t0 = load64(&tmp + ((y * AV1EGM_PATCH) + x2) * 8);
+            var t1 = load64(&tmp + (((y + 1) * AV1EGM_PATCH) + x2) * 8);
+            var t2 = load64(&tmp + (((y + 2) * AV1EGM_PATCH) + x2) * 8);
+            var s2 = 0;
+            if (dir) { s2 = t0 + (2 * t1) + t2; } else { s2 = t0 - t2; }
+            store64(out + (((y * AV1EGM_PATCH) + x2) * 8), s2);
+            x2 = x2 + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+# compute_flow_vector: b[ 0..1 ] (ints) for the patch at (x, y) of src against ref displaced by (u, v)
+fn av1_egm_flow_vector(src, ref, w, h, stride, x, y, u, v, dx, dy, b): i64 {
+    var fu = f64_floor(u);
+    var fv = f64_floor(v);
+    var hk[32];    # 32 bytes: 4 ints
+    var vk[32];    # 32 bytes: 4 ints
+    av1_egm_cubic_int(f64_sub(u, fu), &hk);
+    av1_egm_cubic_int(f64_sub(v, fv), &vk);
+    var x0 = av1_clip3(0 - 9, w, x + f64_to(fu));
+    var y0 = av1_clip3(0 - 9, h, y + f64_to(fv));
+    var tmp[704];    # 704 bytes: 11 rows of 8 ints, rows -1..9
+    var i = 0 - 1;
+    while (i < (AV1EGM_PATCH + 2)) {
+        var row = ref + ((y0 + i) * stride);
+        var j = 0;
+        while (j < AV1EGM_PATCH) {
+            var xw = x0 + j;
+            var s = (load64(&hk) * load8(row + xw - 1)) + (load64(&hk + 8) * load8(row + xw))
+            + (load64(&hk + 16) * load8(row + xw + 1)) + (load64(&hk + 24) * load8(row + xw + 2));
+            store64(&tmp + ((((i + 1) * AV1EGM_PATCH) + j) * 8), (s + 128) >>> 8);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var b0 = 0;
+    var b1 = 0;
+    i = 0;
+    while (i < AV1EGM_PATCH) {
+        var j2 = 0;
+        while (j2 < AV1EGM_PATCH) {
+            var t = &tmp + ((((i + 1) * AV1EGM_PATCH) + j2) * 8);
+            var r = (load64(&vk) * load64(t - 64)) + (load64(&vk + 8) * load64(t)) + (load64(&vk + 16) * load64(t + 64))
+            + (load64(&vk + 24) * load64(t + 128));
+            var warped = (r + 65536) >>> 17;
+            var dt = warped - (load8(src + ((y + i) * stride) + x + j2) << 3);
+            var k = ((i * AV1EGM_PATCH) + j2) * 8;
+            b0 = b0 + (load64(dx + k) * dt);
+            b1 = b1 + (load64(dy + k) * dt);
+            j2 = j2 + 1;
+        }
+        i = i + 1;
+    }
+    store64(b, b0);
+    store64(b + 8, b1);
+    return 0;
+}
+# aom_compute_flow_at_point_c: refine the vector at pu, pv (doubles, in place) for the 8x8 patch at (x, y)
+fn av1_egm_flow_at(src, ref, x, y, w, h, stride, pu, pv): i64 {
+    var dx[512];    # 512 bytes: 64 ints
+    var dy[512];    # 512 bytes: 64 ints
+    av1_egm_sobel(src + (y * stride) + x, stride, 1, &dx);
+    av1_egm_sobel(src + (y * stride) + x, stride, 0, &dy);
+    var t0 = 0;
+    var t1 = 0;
+    var t3 = 0;
+    var k = 0;
+    while (k < 64) {
+        var a = load64(&dx + (k * 8));
+        var c = load64(&dy + (k * 8));
+        t0 = t0 + (a * a);
+        t1 = t1 + (a * c);
+        t3 = t3 + (c * c);
+        k = k + 1;
+    }
+    var m0 = f64_from(t0 + 1);
+    var m1 = f64_from(t1);
+    var m2 = f64_from(t1);
+    var m3 = f64_from(t3 + 1);
+    var det = f64_sub(f64_mul(m0, m3), f64_mul(m1, m2));
+    var det_inv = f64_div(AV1EGM_F_ONE, det);
+    var i0 = f64_mul(m3, det_inv);
+    var i1 = f64_mul(f64_neg(m1), det_inv);
+    var i2 = f64_mul(f64_neg(m2), det_inv);
+    var i3 = f64_mul(m0, det_inv);
+    var b[16];    # 16 bytes: b[ 0..1 ]
+    var itr = 0;
+    while (itr < 4) {
+        av1_egm_flow_vector(src, ref, w, h, stride, x, y, load64(pu), load64(pv), &dx, &dy, &b);
+        var b0 = f64_from(load64(&b));
+        var b1 = f64_from(load64(&b + 8));
+        var su = f64_add(f64_mul(i0, b0), f64_mul(i1, b1));
+        var sv = f64_add(f64_mul(i2, b0), f64_mul(i3, b1));
+        store64(pu, f64_add(load64(pu), av1_egm_fclamp(f64_mul(su, AV1EGM_F_ONE), AV1EGM_F_NTWO, AV1EGM_F_TWO)));
+        store64(pv, f64_add(load64(pv), av1_egm_fclamp(f64_mul(sv, AV1EGM_F_ONE), AV1EGM_F_NTWO, AV1EGM_F_TWO)));
+        if (f64_lt(f64_add(f64_abs(su), f64_abs(sv)), AV1EGM_F_EIGHTH) == 1) { break; }
+        itr = itr + 1;
+    }
+    return 0;
+}
+# the flow record: alloc_flow_field for a w x h level 0 (zeroed: calloc)
+fn av1_egm_flow_new(w, h): i64 {
+    var f = dr_alloc(AV1EGM_FLOW_SIZE);
+    if (f == 0) { return 0; }
+    var fw = w >> 3;
+    var fh = h >> 3;
+    var stride = fw + (2 * AV1EGM_FB);
+    var size = stride * (fh + (2 * AV1EGM_FB));
+    var u = dr_alloc(size * 8);
+    var v = dr_alloc(size * 8);
+    if ((u == 0) || (v == 0)) { return 0; }
+    dr_fill(u, 0, size * 8);
+    dr_fill(v, 0, size * 8);
+    var org = ((AV1EGM_FB * stride) + AV1EGM_FB) * 8;
+    store64(f, fw);
+    store64(f + 8, fh);
+    store64(f + 16, stride);
+    store64(f + 24, u + org);
+    store64(f + 32, v + org);
+    store64(f + 40, size);
+    return f;
+}
+# fill_flow_field_borders for a width x height field at fo (doubles, stride in doubles)
+fn av1_egm_flow_borders(fo, width, height, stride): i64 {
+    var rb = stride * 8;
+    var i = 0;
+    while (i < height) {
+        var row = fo + (i * rb);
+        var left = load64(row);
+        var right = load64(row + ((width - 1) * 8));
+        var j = 0 - AV1EGM_FB;
+        while (j < 0) { store64(row + (j * 8), left); j = j + 1; }
+        j = width;
+        while (j < (width + AV1EGM_FB)) { store64(row + (j * 8), right); j = j + 1; }
+        i = i + 1;
+    }
+    var n = (width + (2 * AV1EGM_FB)) * 8;
+    i = 0 - AV1EGM_FB;
+    while (i < 0) { dr_copy(fo + (i * rb) - (AV1EGM_FB * 8), fo - (AV1EGM_FB * 8), n); i = i + 1; }
+    i = height;
+    while (i < (height + AV1EGM_FB)) {
+        dr_copy(fo + (i * rb) - (AV1EGM_FB * 8), fo + ((height - 1) * rb) - (AV1EGM_FB * 8), n);
+        i = i + 1;
+    }
+    return 0;
+}
+fn av1_egm_up_tap(phase, k): i64 {
+    if (phase == 0) {
+        if (k == 0) { return AV1EGM_F_U0; }
+        if (k == 1) { return AV1EGM_F_U1; }
+        if (k == 2) { return AV1EGM_F_U2; }
+        return AV1EGM_F_U3;
+    }
+    if (k == 0) { return AV1EGM_F_U3; }
+    if (k == 1) { return AV1EGM_F_U2; }
+    if (k == 2) { return AV1EGM_F_U1; }
+    return AV1EGM_F_U0;
+}
+# upscale_flow_component: the cw x ch field at fo doubled in both directions through tmp (tmpbuf's origin)
+fn av1_egm_flow_upscale(fo, cw, ch, stride, tmp): i64 {
+    var rb = stride * 8;
+    var i = 0;
+    while (i < ch) {
+        var j = 0;
+        while (j < cw) {
+            var left = 0;
+            var k = 0 - 2;
+            while (k < 2) {
+                left = f64_add(left, f64_mul(load64(fo + (i * rb) + ((j + k) * 8)), av1_egm_up_tap(0, k + 2)));
+                k = k + 1;
+            }
+            store64(tmp + (i * rb) + ((2 * j) * 8), f64_mul(AV1EGM_F_TWO, left));
+            var right = 0;
+            k = 0 - 1;
+            while (k < 3) {
+                right = f64_add(right, f64_mul(load64(fo + (i * rb) + ((j + k) * 8)), av1_egm_up_tap(1, k + 1)));
+                k = k + 1;
+            }
+            store64(tmp + (i * rb) + (((2 * j) + 1) * 8), f64_mul(AV1EGM_F_TWO, right));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0 - AV1EGM_FB;
+    while (i < 0) { dr_copy(tmp + (i * rb), tmp, 2 * cw * 8); i = i + 1; }
+    i = ch;
+    while (i < (ch + AV1EGM_FB)) { dr_copy(tmp + (i * rb), tmp + ((ch - 1) * rb), 2 * cw * 8); i = i + 1; }
+    i = 0;
+    while (i < ch) {
+        var j2 = 0;
+        while (j2 < (2 * cw)) {
+            var top = 0;
+            var k2 = 0 - 2;
+            while (k2 < 2) {
+                top = f64_add(top, f64_mul(load64(tmp + ((i + k2) * rb) + (j2 * 8)), av1_egm_up_tap(0, k2 + 2)));
+                k2 = k2 + 1;
+            }
+            store64(fo + ((2 * i) * rb) + (j2 * 8), top);
+            var bot = 0;
+            k2 = 0 - 1;
+            while (k2 < 3) {
+                bot = f64_add(bot, f64_mul(load64(tmp + ((i + k2) * rb) + (j2 * 8)), av1_egm_up_tap(1, k2 + 1)));
+                k2 = k2 + 1;
+            }
+            store64(fo + (((2 * i) + 1) * rb) + (j2 * 8), bot);
+            j2 = j2 + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+# compute_flow_field over pyramids sp and rp (n levels) into the flow record. DR_OK or DR_ERR_OOM.
+fn av1_egm_flow_field(sp, rp, n, flow): i64 {
+    var stride = load64(flow + 16);
+    var rb = stride * 8;
+    var fu = load64(flow + 24);
+    var fv = load64(flow + 32);
+    var tmp = 0;
+    if (n >= 2) {
+        var l1h = av1_egm_pyr_h(sp, 1) >> 3;
+        var tb = dr_alloc((l1h + (2 * AV1EGM_FB)) * rb);
+        if (tb == 0) { return DR_ERR_OOM; }
+        tmp = tb + (AV1EGM_FB * rb);
+    }
+    var lv = n - 1;
+    while (lv >= 1) {
+        var cw = av1_egm_pyr_w(sp, lv);
+        var ch = av1_egm_pyr_h(sp, lv);
+        var cs = av1_egm_pyr_stride(sp, lv);
+        var so = av1_egm_pyr_org(sp, lv);
+        var ro = av1_egm_pyr_org(rp, lv);
+        var fw = cw >> 3;
+        var fh = ch >> 3;
+        var i = 0;
+        while (i < fh) {
+            var j = 0;
+            while (j < fw) {
+                av1_egm_flow_at(so, ro, j << 3, i << 3, cw, ch, cs, fu + (i * rb) + (j * 8), fv + (i * rb) + (j * 8));
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        av1_egm_flow_borders(fu, fw, fh, stride);
+        av1_egm_flow_borders(fv, fw, fh, stride);
+        av1_egm_flow_upscale(fu, fw, fh, stride, tmp);
+        av1_egm_flow_upscale(fv, fw, fh, stride, tmp);
+        var uw = fw << 1;
+        var uh = fh << 1;
+        var nw = av1_egm_pyr_w(sp, lv - 1) >> 3;
+        var nh = av1_egm_pyr_h(sp, lv - 1) >> 3;
+        if (nw > uw) {
+            i = 0;
+            while (i < uh) {
+                var ix = (i * rb) + (uw * 8);
+                store64(fu + ix, load64(fu + ix - 8));
+                store64(fv + ix, load64(fv + ix - 8));
+                i = i + 1;
+            }
+        }
+        if (nh > uh) {
+            var j2 = 0;
+            while (j2 < nw) {
+                var ix2 = (uh * rb) + (j2 * 8);
+                store64(fu + ix2, load64(fu + ix2 - rb));
+                store64(fv + ix2, load64(fv + ix2 - rb));
+                j2 = j2 + 1;
+            }
+        }
+        lv = lv - 1;
+    }
+    return DR_OK;
+}
+fn av1_egm_bicubic(fo, rb, hk, vk): i64 {
+    var t[32];    # 32 bytes: 4 doubles
+    var i = 0 - 1;
+    while (i < 3) {
+        store64(&t + ((i + 1) * 8), av1_egm_cubic_dbl(fo + (i * rb) - 8, 8, hk));
+        i = i + 1;
+    }
+    return av1_egm_cubic_dbl(&t, 8, vk);
+}
+# determine_disflow_correspondence: for each corner of cl, its point in the reference, into pts (4 doubles each: x, y,
+# rx, ry). Returns how many.
+fn av1_egm_points(sp, rp, cl, flow, pts): i64 {
+    var fw = load64(flow);
+    var fh = load64(flow + 8);
+    var rb = load64(flow + 16) * 8;
+    var w = av1_egm_pyr_w(sp, 0);
+    var h = av1_egm_pyr_h(sp, 0);
+    var cs = av1_egm_pyr_stride(sp, 0);
+    var hk[32];    # 32 bytes: 4 doubles
+    var vk[32];    # 32 bytes: 4 doubles
+    var u[8];      # 8 bytes: a double
+    var v[8];      # 8 bytes: a double
+    var n = 0;
+    var i = 0;
+    while (i < load64(cl)) {
+        var x0 = load64(cl + 8 + (i * 16));
+        var y0 = load64(cl + 16 + (i * 16));
+        var x = x0 - 3;
+        var y = y0 - 3;
+        var fx = x >>> 3;
+        var fy = y >>> 3;
+        if ((fx >= 1) && ((fx + 2) < fw) && (fy >= 1) && ((fy + 2) < fh)) {
+            av1_egm_cubic(f64_div(f64_from(x & 7), AV1EGM_F_EIGHT), &hk);
+            av1_egm_cubic(f64_div(f64_from(y & 7), AV1EGM_F_EIGHT), &vk);
+            var off = (fy * rb) + (fx * 8);
+            store64(&u, av1_egm_bicubic(load64(flow + 24) + off, rb, &hk, &vk));
+            store64(&v, av1_egm_bicubic(load64(flow + 32) + off, rb, &hk, &vk));
+            av1_egm_flow_at(av1_egm_pyr_org(sp, 0), av1_egm_pyr_org(rp, 0), x0 - 3, y0 - 3, w, h, cs, &u, &v);
+            var p = pts + (n * 32);
+            store64(p, f64_from(x0));
+            store64(p + 8, f64_from(y0));
+            store64(p + 16, f64_add(f64_from(x0), load64(&u)));
+            store64(p + 24, f64_add(f64_from(y0), load64(&v)));
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+# ---- THE MODEL (RANSAC, ROTZOOM) ----
+# lcg_randint: (lcg_next( state ) * n) >> 32 on the uint32 state at st
+fn av1_egm_randint(st, n): i64 {
+    var s = ((load64(st) * 1103515245) + 12345) & 0xFFFFFFFF;
+    store64(st, s);
+    return (s * n) >> 32;
+}
+# mathutils.h linsolve for the 4x4 system A x = b (A, b in place, x out; doubles). 1, or 0 where a pivot is tiny.
+fn av1_egm_linsolve(a, b, x): i64 {
+    var n = 4;
+    var k = 0;
+    while (k < (n - 1)) {
+        var i = n - 1;
+        while (i > k) {
+            if (f64_lt(f64_abs(load64(a + ((((i - 1) * n) + k) * 8))), f64_abs(load64(a + (((i * n) + k) * 8)))) == 1) {
+                var j = 0;
+                while (j < n) {
+                    var c = load64(a + (((i * n) + j) * 8));
+                    store64(a + (((i * n) + j) * 8), load64(a + ((((i - 1) * n) + j) * 8)));
+                    store64(a + ((((i - 1) * n) + j) * 8), c);
+                    j = j + 1;
+                }
+                var cb = load64(b + (i * 8));
+                store64(b + (i * 8), load64(b + ((i - 1) * 8)));
+                store64(b + ((i - 1) * 8), cb);
+            }
+            i = i - 1;
+        }
+        i = k;
+        while (i < (n - 1)) {
+            var akk = load64(a + (((k * n) + k) * 8));
+            if (f64_lt(f64_abs(akk), AV1EGM_F_TINY) == 1) { return 0; }
+            var c2 = f64_div(load64(a + ((((i + 1) * n) + k) * 8)), akk);
+            var j2 = 0;
+            while (j2 < n) {
+                var p = a + ((((i + 1) * n) + j2) * 8);
+                store64(p, f64_sub(load64(p), f64_mul(c2, load64(a + (((k * n) + j2) * 8)))));
+                j2 = j2 + 1;
+            }
+            store64(b + ((i + 1) * 8), f64_sub(load64(b + ((i + 1) * 8)), f64_mul(c2, load64(b + (k * 8)))));
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    var r = n - 1;
+    while (r >= 0) {
+        var arr = load64(a + (((r * n) + r) * 8));
+        if (f64_lt(f64_abs(arr), AV1EGM_F_TINY) == 1) { return 0; }
+        var s = 0;
+        var j3 = r + 1;
+        while (j3 < n) {
+            s = f64_add(s, f64_mul(load64(a + (((r * n) + j3) * 8)), load64(x + (j3 * 8))));
+            j3 = j3 + 1;
+        }
+        store64(x + (r * 8), f64_div(f64_sub(load64(b + (r * 8)), s), arr));
+        r = r - 1;
+    }
+    return 1;
+}
+# least_squares_accumulate for one row a[ 0..3 ] (doubles) with b
+fn av1_egm_ls_acc(mat, y, a, b): i64 {
+    var i = 0;
+    while (i < 4) {
+        var j = 0;
+        while (j < 4) {
+            var p = mat + (((i * 4) + j) * 8);
+            store64(p, f64_add(load64(p), f64_mul(load64(a + (i * 8)), load64(a + (j * 8)))));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        store64(y + (i * 8), f64_add(load64(y + (i * 8)), f64_mul(load64(a + (i * 8)), b)));
+        i = i + 1;
+    }
+    return 0;
+}
+# find_rotzoom over the points pts[ idx[ 0..n-1 ] ]: params[ 0..5 ] (doubles); 1, or 0 where the system is singular
+fn av1_egm_rotzoom(pts, idx, n, params): i64 {
+    var mat[128];    # 128 bytes: 16 doubles
+    var y[32];       # 32 bytes: 4 doubles
+    var a[32];       # 32 bytes: a row
+    var x[32];       # 32 bytes: the solution
+    dr_fill(&mat, 0, 128);
+    dr_fill(&y, 0, 32);
+    var i = 0;
+    while (i < n) {
+        var p = pts + (load64(idx + (i * 8)) * 32);
+        var sx = load64(p);
+        var sy = load64(p + 8);
+        store64(&a, AV1EGM_F_ONE);
+        store64(&a + 8, 0);
+        store64(&a + 16, sx);
+        store64(&a + 24, sy);
+        av1_egm_ls_acc(&mat, &y, &a, load64(p + 16));
+        store64(&a, 0);
+        store64(&a + 8, AV1EGM_F_ONE);
+        store64(&a + 16, sy);
+        store64(&a + 24, f64_neg(sx));
+        av1_egm_ls_acc(&mat, &y, &a, load64(p + 24));
+        i = i + 1;
+    }
+    if (av1_egm_linsolve(&mat, &y, &x) == 0) { return 0; }
+    store64(params, load64(&x));
+    store64(params + 8, load64(&x + 8));
+    store64(params + 16, load64(&x + 16));
+    store64(params + 24, load64(&x + 24));
+    store64(params + 32, f64_neg(load64(&x + 24)));
+    store64(params + 40, load64(&x + 16));
+    return 1;
+}
+# score_affine: the inliers' indices into inl (ascending), their count returned, their squared errors' sum at *sse
+fn av1_egm_score(params, pts, n, inl, sse): i64 {
+    var m = 0;
+    var s = 0;
+    var i = 0;
+    while (i < n) {
+        var p = pts + (i * 32);
+        var x1 = load64(p);
+        var y1 = load64(p + 8);
+        var px = f64_add(f64_add(f64_mul(load64(params + 16), x1), f64_mul(load64(params + 24), y1)), load64(params));
+        var py = f64_add(f64_add(f64_mul(load64(params + 32), x1), f64_mul(load64(params + 40), y1)),
+          load64(params + 8));
+        var ddx = f64_sub(px, load64(p + 16));
+        var ddy = f64_sub(py, load64(p + 24));
+        var e = f64_add(f64_mul(ddx, ddx), f64_mul(ddy, ddy));
+        if (f64_lt(e, AV1EGM_F_INL2) == 1) {
+            store64(inl + (m * 8), i);
+            m = m + 1;
+            s = f64_add(s, e);
+        }
+        i = i + 1;
+    }
+    store64(sse, s);
+    return m;
+}
+# compare_motions < 0: more inliers, or as many with a smaller squared error
+fn av1_egm_better(na, sa, nb, sb): i64 {
+    if (na > nb) { return 1; }
+    if (na < nb) { return 0; }
+    return f64_lt(sa, sb);
+}
+# ransac_internal for one ROTZOOM motion over n points: params[ 0..5 ] (doubles) and the inliers' rounded points into
+# inl_xy (x, y pairs), their count returned; 0 where there is no model (too few points, no fit, a singular refit).
+# -1 on an allocation failure.
+fn av1_egm_ransac(pts, n, params, inl_xy): i64 {
+    if ((n < 10) || (n == 0)) { return 0; }
+    var min_inliers = av1_max(f64_to(f64_mul(AV1EGM_F_TENTH, f64_from(n))), 2);
+    var st[8];      # 8 bytes: the LCG state
+    store64(&st, n & 0xFFFFFFFF);
+    var idx[16];    # 16 bytes: the two drawn points
+    var best = dr_alloc(n * 8);
+    var cur = dr_alloc(n * 8);
+    if ((best == 0) || (cur == 0)) { return 0 - 1; }
+    var best_n = 0;
+    var best_sse = 0;
+    var sse[8];     # 8 bytes: a double
+    var t = 0;
+    while (t < AV1EGM_TRIALS) {
+        # lcg_pick( n, 2 ): two distinct indices
+        store64(&idx, av1_egm_randint(&st, n));
+        var v = av1_egm_randint(&st, n);
+        while (v == load64(&idx)) { v = av1_egm_randint(&st, n); }
+        store64(&idx + 8, v);
+        if (av1_egm_rotzoom(pts, &idx, 2, params)) {
+            var m = av1_egm_score(params, pts, n, cur, &sse);
+            if ((m >= min_inliers) && av1_egm_better(m, load64(&sse), best_n, best_sse)) {
+                best_n = m;
+                best_sse = load64(&sse);
+                var sw = best;
+                best = cur;
+                cur = sw;
+            }
+        }
+        t = t + 1;
+    }
+    if (best_n <= 0) { return 0; }
+    Av1_Egm_Fits = Av1_Egm_Fits + 1;
+    var r = 0;
+    while (r < AV1EGM_REFINES) {
+        if (av1_egm_rotzoom(pts, best, best_n, params) == 0) { return 0; }
+        var m2 = av1_egm_score(params, pts, n, cur, &sse);
+        if (m2 > best_n) {
+            best_n = m2;
+            best_sse = load64(&sse);
+            var sw2 = best;
+            best = cur;
+            cur = sw2;
+        } else {
+            break;
+        }
+        r = r + 1;
+    }
+    var i = 0;
+    while (i < best_n) {
+        var p = pts + (load64(best + (i * 8)) * 32);
+        store64(inl_xy + (i * 16), f64_to(f64_round(load64(p))));
+        store64(inl_xy + (i * 16) + 8, f64_to(f64_round(load64(p + 8))));
+        i = i + 1;
+    }
+    return best_n;
+}
+
+# ---- THE TEST ----
+# av1_convert_model_to_params: the doubles params[ 0..5 ] to wmmat m[ 0..5 ]
+fn av1_egm_convert(params, m): i64 {
+    var i = 0;
+    while (i < 2) {
+        var t = av1_egm_to_int32(f64_floor(f64_add(f64_mul(load64(params + (i * 8)), AV1EGM_F_S64), AV1EGM_F_HALF)));
+        store64(m + (i * 8), av1_clip3(0 - 4096, 4096, t) * 1024);       # GM_TRANS_MAX, GM_TRANS_DECODE_FACTOR
+        i = i + 1;
+    }
+    while (i < 6) {
+        var diag = 0;
+        if ((i == 2) || (i == 5)) { diag = 32768; }                       # 1 << GM_ALPHA_PREC_BITS
+        var a = av1_egm_to_int32(f64_floor(f64_add(f64_mul(load64(params + (i * 8)), AV1EGM_F_S32768), AV1EGM_F_HALF)));
+        a = av1_clip3(0 - 4096, 4096, av1_egm_wrap32(a - diag));           # GM_ALPHA_MAX; int32 arithmetic
+        store64(m + (i * 8), (a + diag) * 2);                              # GM_ALPHA_DECODE_FACTOR
+        i = i + 1;
+    }
+    return 0;
+}
+# get_wmtype of wmmat m
+fn av1_egm_wmtype(m): i64 {
+    var one = 1 << AV1_WARPEDMODEL_PREC_BITS;
+    if ((load64(m + 40) == one) && (load64(m + 32) == 0) && (load64(m + 16) == one) && (load64(m + 24) == 0)) {
+        if ((load64(m + 8) == 0) && (load64(m) == 0)) { return AV1_GM_IDENTITY; }
+        return AV1_GM_TRANSLATION;
+    }
+    if ((load64(m + 16) == load64(m + 40)) && (load64(m + 24) == (0 - load64(m + 32)))) { return AV1_GM_ROTZOOM; }
+    return AV1_GM_AFFINE;
+}
+# av1_get_shear_params: wmmat[ 2 ] > 0 and setupShear's warpValid; leaves the shears in the model record wm
+fn av1_egm_shear(m, wm): i64 {
+    if (load64(m + 16) <= 0) { return 0; }
+    var j = 0;
+    while (j < 6) { store64(wm + AV1WM_MAT + (j * 8), load64(m + (j * 8))); j = j + 1; }
+    if (av1_setup_shear(wm) != DR_OK) { return 0; }
+    return av1_warp_model_shear_valid(wm);
+}
+# av1_compute_feature_segmentation_map into seg (sw x sh bytes) from the inliers (x, y pairs)
+fn av1_egm_segmap(seg, sw, sh, inl, n): i64 {
+    dr_fill(seg, 0, sw * sh);
+    var i = 0;
+    while (i < n) {
+        var k = ((load64(inl + (i * 16) + 8) >> AV1EGM_EB_LOG) * sw) + (load64(inl + (i * 16)) >> AV1EGM_EB_LOG);
+        store8(seg + k, (load8(seg + k) + 1) & 255);
+        i = i + 1;
+    }
+    var cnt = 0;
+    i = 0;
+    while (i < (sw * sh)) {
+        var on = 0;
+        if (load8(seg + i) >= AV1EGM_FEAT_TR) { on = 1; }
+        store8(seg + i, on);
+        cnt = cnt + on;
+        i = i + 1;
+    }
+    if (cnt < AV1EGM_SEG_TR) { dr_fill(seg, 1, sw * sh); }
+    return 0;
+}
+# av1_segmented_frame_error: the identity's SAD of the reference against the source over the map's blocks
+fn av1_egm_seg_error(rf, sf, seg, sw): i64 {
+    var w = dr_frame_plane_width(sf, 0);
+    var h = dr_frame_plane_height(sf, 0);
+    var tot = 0;
+    var i = 0;
+    while (i < h) {
+        var j = 0;
+        while (j < w) {
+            if (load8(seg + ((i >> AV1EGM_EB_LOG) * sw) + (j >> AV1EGM_EB_LOG))) {
+                var ph = av1_min(AV1EGM_EB, h - i);
+                var pw = av1_min(AV1EGM_EB, w - j);
+                var r = 0;
+                while (r < ph) {
+                    var c = 0;
+                    while (c < pw) {
+                        var d = dr_frame_get(sf, 0, j + c, i + r) - dr_frame_get(rf, 0, j + c, i + r);
+                        if (d < 0) { d = 0 - d; }
+                        tot = tot + d;
+                        c = c + 1;
+                    }
+                    r = r + 1;
+                }
+            }
+            j = j + AV1EGM_EB;
+        }
+        i = i + AV1EGM_EB;
+    }
+    return tot;
+}
+# force_wmtype( ROTZOOM ): wmmat[ 4 ] = -wmmat[ 3 ], wmmat[ 5 ] = wmmat[ 2 ] (the fit's rounding can leave them apart
+# by one where a parameter lands on x.5)
+fn av1_egm_force(m): i64 {
+    store64(m + 32, 0 - load64(m + 24));
+    store64(m + 40, load64(m + 16));
+    return 0;
+}
+# the facade's test of a model: its error advantage (the warp's error over the identity's) under 0.65, and that times
+# the parameters' cost (1/512 bits) under 20000 (av1_is_enough_erroradvantage; erroradv_tr[ 0 ], erroradv_prod_tr)
+fn av1_egm_keep(we, rfe, cost): i64 {
+    var adv = f64_div(f64_from(we), f64_from(rfe));
+    if (f64_lt(adv, AV1EGM_F_ADV) == 0) { return 0; }
+    return f64_lt(f64_mul(adv, f64_from(cost)), AV1EGM_F_PROD);
+}
+# av1_refine_integerized_param's selection_threshold at no refinement steps: lrint( ref_frame_error * 0.65 )
+fn av1_egm_threshold(rfe): i64 { return f64_to(f64_round(f64_mul(f64_from(rfe), AV1EGM_F_ADV))); }
+# warp_error at no refinement steps: the warp's SAD over the map's blocks in raster order, AV1EGM_I64_MAX once it
+# passes best (and where the model does not warp). wm is a model record av1_egm_shear has set up for m.
+fn av1_egm_warp_error(rf, sf, wm, seg, sw, best, pred): i64 {
+    var w = dr_frame_plane_width(sf, 0);
+    var h = dr_frame_plane_height(sf, 0);
+    var tot = 0;
+    var i = 0;
+    while (i < h) {
+        var j = 0;
+        while (j < w) {
+            if (load8(seg + ((i >> AV1EGM_EB_LOG) * sw) + (j >> AV1EGM_EB_LOG))) {
+                var ww = av1_min(AV1EGM_EB, w - j);
+                var wh = av1_min(AV1EGM_EB, h - i);
+                if (av1_warp_pred_gen(rf, rf, 0, j, i, ww, wh, wm, pred, AV1EGM_EB, 0) != DR_OK) {
+                    return AV1EGM_I64_MAX;
+                }
+                var r = 0;
+                while (r < wh) {
+                    var c = 0;
+                    while (c < ww) {
+                        var d = dr_frame_get(sf, 0, j + c, i + r) - load64(pred + (((r * AV1EGM_EB) + c) * 8));
+                        if (d < 0) { d = 0 - d; }
+                        tot = tot + d;
+                        c = c + 1;
+                    }
+                    r = r + 1;
+                }
+                if (tot > best) { return AV1EGM_I64_MAX; }
+            }
+            j = j + AV1EGM_EB;
+        }
+        i = i + AV1EGM_EB;
+    }
+    return tot;
+}
+# aom_dsp/binary_codes_writer.c's counts: the bits aom_write_signed_primitive_refsubexpfin spends
+fn av1_egm_recenter(r, v): i64 {
+    if (v > (r << 1)) { return v; }
+    if (v >= r) { return (v - r) << 1; }
+    return ((r - v) << 1) - 1;
+}
+fn av1_egm_count_quniform(n, v): i64 {
+    if (n <= 1) { return 0; }
+    var l = 0;
+    while ((n >> (l + 1)) != 0) { l = l + 1; }
+    l = l + 1;
+    var m = (1 << l) - n;
+    if (v < m) { return l - 1; }
+    return l;
+}
+fn av1_egm_count_subexpfin(n, k, v): i64 {
+    var count = 0;
+    var i = 0;
+    var mk = 0;
+    while (1) {
+        var b = k;
+        if (i != 0) { b = k + i - 1; }
+        var a = 1 << b;
+        if (n <= (mk + (3 * a))) { return count + av1_egm_count_quniform(n - mk, v - mk); }
+        count = count + 1;
+        if (v >= (mk + a)) {
+            i = i + 1;
+            mk = mk + a;
+        } else {
+            return count + b;
+        }
+    }
+    return count;
+}
+fn av1_egm_count_ref(n, k, ref, v): i64 {
+    var r = ref + n - 1;
+    var w = v + n - 1;
+    var sn = (n << 1) - 1;
+    var rc = 0;
+    if ((r << 1) <= sn) { rc = av1_egm_recenter(r, w); } else { rc = av1_egm_recenter(sn - 1 - r, sn - 1 - w); }
+    return av1_egm_count_subexpfin(sn, k, rc);
+}
+# gm_get_params_cost for the ROTZOOM model m against the identity, in 1/512 bits
+fn av1_egm_cost(m): i64 {
+    var c = av1_egm_count_ref(4097, 3, 0, (load64(m + 16) >>> 1) - 32768);
+    c = c + av1_egm_count_ref(4097, 3, 0, load64(m + 24) >>> 1);
+    c = c + av1_egm_count_ref(4097, 3, 0, load64(m) >>> 10);
+    c = c + av1_egm_count_ref(4097, 3, 0, load64(m + 8) >>> 10);
+    return c << 9;
+}
+
+# ---- AN ESTIMATE ----
+# The source's half of an estimate, shared by its references: its pyramid and corners. 0 on failure, else a record
+# { pyramid, corner list }.
+fn av1_egm_source(sf): i64 {
+    var w = dr_frame_plane_width(sf, 0);
+    var h = dr_frame_plane_height(sf, 0);
+    var n = av1_egm_levels(w, h);
+    var p = av1_egm_pyramid(sf, n);
+    var cl = dr_alloc(8 + (AV1EGM_MAX_CORNERS * 16));
+    var s = dr_alloc(16);
+    if ((p == 0) || (cl == 0) || (s == 0)) { return 0; }
+    if (av1_egm_corners(p, av1_min(AV1EGM_DS_LEVEL + 1, n) - 1, cl) != DR_OK) { return 0; }
+    Av1_Egm_Corners = Av1_Egm_Corners + load64(cl);
+    store64(s, p);
+    store64(s + 8, cl);
+    return s;
+}
+# av1_compute_global_motion_disflow up to RANSAC: the correspondences of the source's corners (src from
+# av1_egm_source) in the reference rf, into pts (4 doubles each; room for the corner count). Their count, or negative
+# DR_ERR_* on an allocation failure.
+fn av1_egm_match(src, rf, pts): i64 {
+    var sp = load64(src);
+    var n = av1_egm_pyr_n(sp);
+    var rp = av1_egm_pyramid(rf, n);
+    var flow = av1_egm_flow_new(av1_egm_pyr_w(sp, 0), av1_egm_pyr_h(sp, 0));
+    if ((rp == 0) || (flow == 0)) { return 0 - DR_ERR_OOM; }
+    if (av1_egm_flow_field(sp, rp, n, flow) != DR_OK) { return 0 - DR_ERR_OOM; }
+    return av1_egm_points(sp, rp, load64(src + 8), flow, pts);
+}
+# what the last estimate found, for the suite: correspondences, inliers, the identity's and the warp's errors (-1
+# where it stopped before them), the parameters' cost
+var Av1_Egm_Last_Np = 0;
+var Av1_Egm_Last_Ni = 0;
+var Av1_Egm_Last_Rfe = 0;
+var Av1_Egm_Last_We = 0;
+var Av1_Egm_Last_Cost = 0;
+# compute_global_motion_for_ref_frame for ROTZOOM: the source sf (its half src from av1_egm_source) against the
+# reference rf (the same size and format). 1 with the model kept at m[ 0..5 ] (wmmat), 0 for none, negative
+# DR_ERR_* on an allocation failure. RANSAC's parameters are left at params[ 0..5 ] (doubles) when it fits.
+fn av1_egm_estimate(src, sf, rf, m, params): i64 {
+    Av1_Egm_Calls = Av1_Egm_Calls + 1;
+    Av1_Egm_Last_Np = 0;
+    Av1_Egm_Last_Ni = 0;
+    Av1_Egm_Last_Rfe = 0 - 1;
+    Av1_Egm_Last_We = 0 - 1;
+    Av1_Egm_Last_Cost = 0 - 1;
+    var w = dr_frame_plane_width(sf, 0);
+    var h = dr_frame_plane_height(sf, 0);
+    var nc = load64(load64(src + 8));
+    var pts = dr_alloc((nc + 1) * 32);
+    var inl = dr_alloc((nc + 1) * 16);
+    var wm = av1_warp_model_new();
+    if ((pts == 0) || (inl == 0) || (wm == 0)) { return 0 - DR_ERR_OOM; }
+    var np = av1_egm_match(src, rf, pts);
+    if (np < 0) { return np; }
+    Av1_Egm_Last_Np = np;
+    Av1_Egm_Points = Av1_Egm_Points + np;
+    var ni = av1_egm_ransac(pts, np, params, inl);
+    if (ni < 0) { return 0 - DR_ERR_OOM; }
+    Av1_Egm_Last_Ni = ni;
+    if (ni == 0) { return 0; }
+    av1_egm_convert(params, m);
+    if ((av1_egm_shear(m, wm) == 0) || (av1_egm_wmtype(m) <= AV1_GM_TRANSLATION)) { return 0; }
+    var sw = (w + AV1EGM_EB - 1) >> AV1EGM_EB_LOG;
+    var sh = (h + AV1EGM_EB - 1) >> AV1EGM_EB_LOG;
+    var seg = dr_alloc(sw * sh);
+    var pred = dr_alloc(AV1EGM_EB * AV1EGM_EB * 8);
+    if ((seg == 0) || (pred == 0)) { return 0 - DR_ERR_OOM; }
+    av1_egm_segmap(seg, sw, sh, inl, ni);
+    var rfe = av1_egm_seg_error(rf, sf, seg, sw);
+    Av1_Egm_Last_Rfe = rfe;
+    if (rfe == 0) { return 0; }
+    av1_egm_force(m);
+    var we = AV1EGM_I64_MAX;
+    if (av1_egm_shear(m, wm)) {
+        we = av1_egm_warp_error(rf, sf, wm, seg, sw, av1_egm_threshold(rfe), pred);
+    }
+    Av1_Egm_Last_We = we;
+    if (av1_egm_wmtype(m) <= AV1_GM_TRANSLATION) { return 0; }
+    var cost = av1_egm_cost(m);
+    Av1_Egm_Last_Cost = cost;
+    if (av1_egm_keep(we, rfe, cost) == 0) { return 0; }
+    Av1_Egm_Kept = Av1_Egm_Kept + 1;
+    return 1;
+}

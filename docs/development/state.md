@@ -8,9 +8,9 @@
 
 **0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14`, bite
 4 as `6adc98c`, bite 5 as `6eb8572`, bite 6 as `c3f7d57`, bite 7 as `ee1f2ff`, bite 8 as `21b2c14` and bite 9 as
-`5a1dce2` (their gates filled in afterwards); bite 10 as `9166962` + `85509f7`; the conformance runner and bite 11
-landed 2026-12-06, uncommitted until the user commits; no version bump; outcome: a target bitrate is HIT, roadmap
-table).
+`5a1dce2` (their gates filled in afterwards); bite 10 as `9166962` + `85509f7`; the conformance runner, bite 11
+and bite 12 landed 2026-12-06, uncommitted until the user commits; no version bump; outcome: a target bitrate is HIT,
+roadmap table).
 - **The conformance runner** (`scripts/conformance.sh`): `CONFORMANCE_JOBS=N` cases at a time (default the core
   count), each in a directory of its own (`build/conformance/par/cK`), printed in the script's order with its counts
   added as the cases before it finish — a parallel run prints a serial run's lines; `CONFORMANCE_ONLY=<ERE>` runs only
@@ -20,6 +20,23 @@ table).
   for every case before it (`B`). A case that does not finish is REGRESSED; timeouts are three times longer at N > 1.
   895 steps. On an export of `85509f7` an unfiltered run 16 at a time printed exactly the serial run's 1,820 lines
   (8777/0/0/0) in 63 min, against 241 serially (that run shared the machine with bite 11's tests for part of it).
+- Bite 12, **global motion** (`AV1ENC_DECIDE_GM`, 16777216; everything is 33554431; new module `src/av1_enc_gm.cyr`,
+  `av1_egm_*`; [ADR 0006](../adr/0006-global-motion-libaoms-estimate-in-ieee-doubles.md)): each inter picture's
+  models are libaom's good quality speed 6 estimate — DIS optical flow on an 8-bit luma pyramid, FAST-9 corners on
+  level 2, each corner's correspondence, RANSAC ROTZOOM, and the error advantage test over the inliers' 32x32 blocks —
+  against the inter decision's nearest one or two references, kept models coded and every GLOBALMV block of 8x8 or
+  more warped by them. Computed in IEEE doubles in libaom's order (drishti's first floating point; Cyrius's f64
+  builtins are IEEE's, probed), estimated once a picture and set on every header built for it. `scripts/refs/
+  gm_ref.py` holds every stage to libaom's compiled code (`gm_libaom.c`, `AOM_SIMD_CAPS_MASK=0`): 13 pyramids, 12 FAST
+  images, 31 estimates, 5 capped corner lists, 9 segment maps, 265 RANSACs and 300 conversions equal, every double to
+  the bit. −1.20% on the acceptance clip, −2.78% bus, 0 soccer, −0.55% the testsrc2 pan, −14.69% a turned and zoomed
+  natural picture (libaom's own −1.09% / −3.66% / 0). Suite `av1_enc_gm` 430; 95 mutants, 93 killed, 2 equivalent.
+  enc-check `GM` and INTER `gmframes` / `gmcells`; conformance `_zoom` and `rdcase` KIND 420nz.
+  Gates: make test 61 suites 40,642 (775 s; `av1_enc_gm` alone 32 s, 0.13 GB); fuzz 7,429; bench / vet / lint /
+  fmt / version-check / distlib --check OK; dist regenerated; conformance 9101/0/0/0 in 106 min, 16 at a time (+186:
+  +63 the eleven global motion cases, +123 the three RD cases); RD −1.20 / −0.55 / −14.69 against −1 / 0 / −10;
+  acceptance natural +3.77% / −36.25%, testsrc2 −7.25% / −70.84%; encode time unchanged (the acceptance clip at
+  q120: 234.5 s against 235.6 s).
 - Bite 11, **a local warp's NEWMV refined** (`AV1ENC_DECIDE_WARP_REFINE`, 8388608, with the motion modes; everything
   is 16777215; in `src/av1_enc.cyr`, `av1_enc_wr*`): libaom's `av1_refine_warped_mv` (a diamond of eighth samples, a
   quarter without high precision, at most 8 steps; each vector weighed by its warp's luma variance plus `mv_err_cost`,
@@ -2192,21 +2209,17 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > bite 11: libaom's `av1_refine_warped_mv`, −3.42% on the acceptance clip, −0.32% bus, −0.42% soccer, −0.11% the
 > testsrc2 pan — what libaom's own refinement gives on each).
 >
-> **WORK TO BE DONE — after the conformance runner and 0.8.10 bite 11 (2026-12-06).** Bite 10's handoff list is done
-> through its item 3: the runner (`CONFORMANCE_JOBS` / `CONFORMANCE_ONLY` / `CONFORMANCE_LIST`), bite 10's full
-> `make conformance` (serial, on an export of `85509f7`: 8777/0/0/0), and bite 11 (a local warp's NEWMV refined).
-> The runner is confirmed: on the same export, 16 at a time printed exactly the serial run's 1,820 lines, in 63 min
-> against 241. Bite 11's full gate is 8915/0/0/0 in 81 min. All uncommitted until the user commits. In order:
+> **WORK TO BE DONE — after 0.8.10 bite 12 (2026-12-06).** Bite 11's list is done through its item 1: global motion
+> (bite 12; its full `make conformance`: 9101/0/0/0 in 106 min). Bite 10's handoff list was done before it: the runner, bite 10's
+> full gate (8777/0/0/0) and bite 11. All uncommitted until the user commits. In order:
 >
-> 1. **Global motion** (bite 9 measured −1.16% mean on libaom, −3.66% on a bus pan) — the next bite, done as bites 9-11
->    were (`docs/guides/verification.md`): derived from the spec and libaom (`av1/encoder/global_motion*.c`; the header
->    writer already codes every GM type, `HDR_CENSUS_UNREACHED` lists gm_translation / gm_affine as unreached), known
->    answers from a `scripts/refs` reference held to libaom's compiled code where possible, mutation-verified with a
->    canary, each new conformance case run alone first (`CONFORMANCE_ONLY`), BD measured deciding everything on the
->    acceptance clip, bus, soccer and the testsrc2 pan. Its bit is 16777216 (everything becomes 33554431; the seven
->    suites' refusal bound moves to 33554432; intercase's `_d` token takes up to 8 digits).
-> 2. **The acceptance section's natural-picture bar re-set** to what drishti then measures against `aomenc
->    --cpu-used=8` (bite 11's full run: +5.10%, bar 25; the roadmap's last 0.8.10 item; AV1 closes by 0.8.11).
+> 1. **The acceptance section's natural-picture bar re-set** to what drishti now measures against `aomenc
+>    --cpu-used=8`: +3.77% on natural pictures (bar 25, set at 0.8.9 when drishti was +18%), and −7.25% on testsrc2
+>    (bar 5), −36.25% / −70.84% against `--rt` (bars −15 / −55). This is the roadmap's last 0.8.10 item, then the 0.8.10
+>    cut (version sync, the CHANGELOG header, README's status; AV1 closes by 0.8.11).
+> 2. **A licence question for the user** (asked 2026-12-06, not decided): the modules transcribed from libaom (the
+>    trellis, the warp refinement, global motion) carry no libaom BSD-2 notice. Global motion keeps the BSD notice of
+>    libaom's `third_party/fastfeat` (Rosten), as the rate controller keeps rav1e's.
 > 3. **Open question, measure before fixing:** why the trellis costs +1.31% on the testsrc2 pan where libaom's own
 >    trellis gains −0.27% (−0.76% in drishti's frame structure). The function is libaom's, block for block; chroma
 >    takes most of the loss (U and V −0.45 dB at equal bytes, q120). Not the cause: libaom's speed-6 arrangement
