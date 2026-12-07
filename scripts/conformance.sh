@@ -2121,9 +2121,13 @@ RD_QS="40 80 120 160 200"
 # local warp's NEWMV refined (0.8.10 bite 11) changes both again: deciding everything is 15466495 (everything, 16777215,
 # less intra block copy and the scene cut, neither of which these clips' streams take); the bars stand. Global motion
 # (0.8.10 bite 12) changes both again: deciding everything is 32243711 (everything, 33554431, less intra block copy
-# and the scene cut), measured natural pictures +3.77% / -36.25%, testsrc2 -7.25% / -70.84%; the bars stand.
-ACC_CASES="rd420np_176x144:25:aomgood:-:32243711:3 rd420np_176x144:-15:aomrt:-:32243711:3 \
-rd420p_176x144:5:aomgood:-:32243711:3 rd420p_176x144:-55:aomrt:-:32243711:3"
+# and the scene cut), measured natural pictures +3.77% / -36.25%, testsrc2 -7.25% / -70.84%. With global motion the
+# roadmap's tools for 0.8.10 are all in, and THE BARS ARE RE-SET to those values, each rounded outward to a multiple of
+# 5: natural pictures 5 (from 25) and -35 (from -15), testsrc2 -5 (from 5) and -70 (from -55). The margin is no longer
+# the 10 to 16 points left for libaom to move: the aomenc held to is libaom 3.15.3, and an upgrade re-measures them. A
+# change to drishti that costs more than a point or two against aomenc now fails here.
+ACC_CASES="rd420np_176x144:5:aomgood:-:32243711:3 rd420np_176x144:-35:aomrt:-:32243711:3 \
+rd420p_176x144:-5:aomgood:-:32243711:3 rd420p_176x144:-70:aomrt:-:32243711:3"
 # aomenc's RD point, for an rdcase whose first configuration is aomenc (DA aomgood: `aomenc --cpu-used=8`, its default
 # good-quality usage; aomrt: `aomenc --rt --cpu-used=8`): the clip's pictures at --end-usage=q --cq-level QINDEX / 4
 # (the same qindex: libaom's av1_quantizer_to_qindex), one thread. Printed as "bytes sse samples peak", scored as

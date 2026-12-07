@@ -8,9 +8,9 @@
 
 **0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14`, bite
 4 as `6adc98c`, bite 5 as `6eb8572`, bite 6 as `c3f7d57`, bite 7 as `ee1f2ff`, bite 8 as `21b2c14` and bite 9 as
-`5a1dce2` (their gates filled in afterwards); bite 10 as `9166962` + `85509f7`; the conformance runner, bite 11
-and bite 12 landed 2026-12-06, uncommitted until the user commits; no version bump; outcome: a target bitrate is HIT,
-roadmap table).
+`5a1dce2` (their gates filled in afterwards); bite 10 as `9166962` + `85509f7`; the conformance runner and bite 11
+as `b415c55`, bite 12 as `e945b4e`; the acceptance bars' re-set uncommitted until the user commits; no version bump;
+outcome: a target bitrate is HIT, roadmap table).
 - **The conformance runner** (`scripts/conformance.sh`): `CONFORMANCE_JOBS=N` cases at a time (default the core
   count), each in a directory of its own (`build/conformance/par/cK`), printed in the script's order with its counts
   added as the cases before it finish — a parallel run prints a serial run's lines; `CONFORMANCE_ONLY=<ERE>` runs only
@@ -20,6 +20,11 @@ roadmap table).
   for every case before it (`B`). A case that does not finish is REGRESSED; timeouts are three times longer at N > 1.
   895 steps. On an export of `85509f7` an unfiltered run 16 at a time printed exactly the serial run's 1,820 lines
   (8777/0/0/0) in 63 min, against 241 serially (that run shared the machine with bite 11's tests for part of it).
+- **The acceptance bars re-set** (after bite 12; `scripts/conformance.sh` ACC_CASES): each the measured value
+  rounded outward to a multiple of 5 — natural pictures +5% against `aomenc --cpu-used=8` (was +25%; measured
+  +3.77%) and −35% against `--rt` (was −15%; −36.25%), testsrc2 −5% (was +5%; −7.25%) and −70% (was −55%; −70.84%).
+  The aomenc is libaom 3.15.3; an upgrade re-measures them. The four cases pass alone, and a canary bar at −71 fails:
+  "REGRESSED (BD-rate -70.84%, not at most -71%)".
 - Bite 12, **global motion** (`AV1ENC_DECIDE_GM`, 16777216; everything is 33554431; new module `src/av1_enc_gm.cyr`,
   `av1_egm_*`; [ADR 0006](../adr/0006-global-motion-libaoms-estimate-in-ieee-doubles.md)): each inter picture's
   models are libaom's good quality speed 6 estimate — DIS optical flow on an 8-bit luma pyramid, FAST-9 corners on
@@ -2209,14 +2214,16 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > bite 11: libaom's `av1_refine_warped_mv`, −3.42% on the acceptance clip, −0.32% bus, −0.42% soccer, −0.11% the
 > testsrc2 pan — what libaom's own refinement gives on each).
 >
-> **WORK TO BE DONE — after 0.8.10 bite 12 (2026-12-06).** Bite 11's list is done through its item 1: global motion
-> (bite 12; its full `make conformance`: 9101/0/0/0 in 106 min). Bite 10's handoff list was done before it: the runner, bite 10's
-> full gate (8777/0/0/0) and bite 11. All uncommitted until the user commits. In order:
+> **WORK TO BE DONE — after 0.8.10 bite 12 and the acceptance bars (2026-12-06).** Bite 11's list is done through
+> its item 2: global motion (bite 12, `e945b4e`; its full `make conformance`: 9101/0/0/0 in 106 min) and the
+> acceptance bars re-set (uncommitted). Bite 10's handoff list was done before it: the runner, bite 10's full gate
+> (8777/0/0/0) and bite 11 (`b415c55`). In order:
 >
-> 1. **The acceptance section's natural-picture bar re-set** to what drishti now measures against `aomenc
->    --cpu-used=8`: +3.77% on natural pictures (bar 25, set at 0.8.9 when drishti was +18%), and −7.25% on testsrc2
->    (bar 5), −36.25% / −70.84% against `--rt` (bars −15 / −55). This is the roadmap's last 0.8.10 item, then the 0.8.10
->    cut (version sync, the CHANGELOG header, README's status; AV1 closes by 0.8.11).
+> 1. **The 0.8.10 cut**, the user's call. The roadmap's 0.8.10 tools are done, the acceptance bars re-set last (+5 /
+>    −35 natural, −5 / −70 testsrc2). Two of its lines stay open: a `--lag-in-frames`-style lookahead "if RC needs it"
+>    (nothing has shown it does) and why the trellis costs on the testsrc2 pan (item 3). The cut: the version sync
+>    (`make version-check` lists the files), the CHANGELOG header, README's status (still 0.8.9's), and a full
+>    `make conformance` on the cut tree. AV1 closes by 0.8.11.
 > 2. **A licence question for the user** (asked 2026-12-06, not decided): the modules transcribed from libaom (the
 >    trellis, the warp refinement, global motion) carry no libaom BSD-2 notice. Global motion keeps the BSD notice of
 >    libaom's `third_party/fastfeat` (Rosten), as the rate controller keeps rav1e's.

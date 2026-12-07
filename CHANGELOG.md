@@ -4,6 +4,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — the acceptance bars re-set to what drishti now measures against aomenc
+
+0.8.9's acceptance holds drishti deciding everything against libaom 3.15.3's `aomenc --cpu-used=8` and `aomenc --rt
+--cpu-used=8`, by BD-rate over qindex 40 to 200, on six natural pictures and six of a panned testsrc2. Its bars were
+set some way outside what 0.8.9 measured, 10 to 16 points, "for libaom to move". Since then bites 7 to 12 closed
+what the roadmap's 0.8.10 named, and the bars stopped guarding anything: natural pictures were allowed +25% and
+measure +3.77%.
+
+They are now the measured values rounded outward to a multiple of 5:
+
+| clip | against | 0.8.9 | bite 12 | bar was | bar is |
+|---|---|---|---|---|---|
+| natural pictures | `--cpu-used=8` | +14.79% | +3.77% | +25% | **+5%** |
+| natural pictures | `--rt --cpu-used=8` | −29.78% | −36.25% | −15% | **−35%** |
+| testsrc2, panned | `--cpu-used=8` | +27.17% | −7.25% | +5% | **−5%** |
+| testsrc2, panned | `--rt --cpu-used=8` | −60.45% | −70.84% | −55% | **−70%** |
+
+The aomenc held to is a fixed libaom, so the margin only has to cover drishti, and a libaom upgrade re-measures the
+bars. A change to drishti that costs it a point or two against aomenc now fails `make conformance`. This was the
+roadmap's last 0.8.10 item.
+
+**Checked:** the four cases pass, run alone. A copy of the script with one bar set past its measurement (testsrc2
+against `--rt` at −71, measured −70.84) fails it: "REGRESSED (BD-rate -70.84%, not at most -71%)".
+
 ### Added — 0.8.10 bite 12: global motion — libaom's estimate, coded, and every GLOBALMV block warped by it
 
 Bite 9 measured this last of the departures it named. Given back to a libaom that departs as drishti does, global
