@@ -35740,6 +35740,7 @@ enum Av1EncConst {
     AV1ENC_DECIDE_INTRABC = 1048576; # intra block copy: a key frame coded with it too, kept by RD (bite 8)
     AV1ENC_DECIDE_HP = 2097152;  # with 32: eighth-sample vectors on an inter frame below AV1ENC_HP_QTHRESH (bite 9)
     AV1ENC_DECIDE_TRELLIS = 4194304; # every transform block's levels by RD: the trellis (av1_enc_trellis.cyr; bite 10)
+    AV1ENC_DECIDE_WARP_REFINE = 8388608; # with 131072: a local warp's NEWMV refined (av1_refine_warped_mv; bite 11)
     AV1ENC_HP_QTHRESH = 128;     # libaom's HIGH_PRECISION_MV_QTHRESH (av1/encoder/mv_prec.h)
     AV1ENC_GOLDEN_INTERVAL = 16; # with AV1ENC_DECIDE_REFS, every 16th picture also refreshes the GOLDEN slot
     AV1ENC_RC_FIXED      = 0;    # av1_encoder_set_rc: every picture at the encoder's qindex (the default)
@@ -35755,6 +35756,7 @@ enum Av1EncConst {
     AV1ENC_NODE_CAP      = 400;  # plan nodes one superblock's search can use (341 for 128x128 down to 8x8)
     AV1ENC_LEVELS        = 6;    # region context snapshots, one per depth (128 -> 8: five)
     AV1ENC_TOPY          = 3;    # luma candidates the transform search re-tries
+    AV1ENC_WR_ITERS      = 8;    # a local warp's refinement: steps at most (libaom's warp_search_iters; bite 11)
     AV1ENC_J_MAX         = 4611686018427387904;   # 2^62: no candidate yet
 }
 
@@ -35822,7 +35824,15 @@ enum Av1EncCtx {
     AV1EC_PAL     = 320;  # the palette search's scratch (Av1EncPal; 0.8.10 bite 7), 0 when the encoder decides none
     AV1EC_IBC     = 328;  # intra block copy's (Av1EncIbc; 0.8.10 bite 8), 0 unless the frame allows it
     AV1EC_TRS     = 336;  # the trellis's context overlay (Av1EncTrShadow; 0.8.10 bite 10), 0 without the trellis
-    AV1EC_SIZE    = 344;
+    AV1EC_WR      = 344;  # a local warp's refinement scratch (Av1EncWr; 0.8.10 bite 11), 0 without the refinement
+    AV1EC_SIZE    = 352;
+}
+# the refinement's scratch (A LOCAL WARP'S NEWMV REFINED, below)
+enum Av1EncWr {
+    AV1EWR_WS   = 0;      # warp samples (av1_warp_new): the refinement's own, the tile's stay the block's
+    AV1EWR_WM   = 8;      # a warp model (av1_warp_model_new)
+    AV1EWR_PRED = 16;     # 128 x 128 i64: the block's luma warped by it
+    AV1EWR_SIZE = 24;
 }
 # A node of a superblock's partition plan: one square region the search decided (av1_enc_search), the plan the final
 # pass codes (av1_enc_partition).
@@ -35951,6 +35961,19 @@ fn av1_enc_new(src, s, fh, decide, barena, carena): i64 {
     }
     store64(ec + AV1EC_IBC, 0);
     store64(ec + AV1EC_TRS, 0);
+    store64(ec + AV1EC_WR, 0);
+    if (decide & AV1ENC_DECIDE_WARP_REFINE) {
+        var wr = dr_alloc(AV1EWR_SIZE);
+        if (wr == 0) { return 0; }
+        var wws = av1_warp_new();
+        var wwm = av1_warp_model_new();
+        var wpred = dr_alloc(128 * 128 * 8);
+        if ((wws == 0) || (wwm == 0) || (wpred == 0)) { return 0; }
+        store64(wr + AV1EWR_WS, wws);
+        store64(wr + AV1EWR_WM, wwm);
+        store64(wr + AV1EWR_PRED, wpred);
+        store64(ec + AV1EC_WR, wr);
+    }
     if (decide & AV1ENC_DECIDE_TRELLIS) {
         var trs = av1_enc_trs_new(av1_fh_mi_cols(fh) + 32, av1_fh_mi_rows(fh) + 32);
         if (trs == 0) { return 0; }
@@ -38349,7 +38372,8 @@ fn av1_enc_mm_verify(tile, ec, r, c, bsize, cand, allowed): i64 {
 }
 # The decision's invariants (Av1_Enc_Mm_Verify): out, at cost best_j, the block's decision among the ncand candidates
 # at cand — out trialled again costs best_j, and no single-reference candidate in a motion mode its gate allows costs
-# less. Each trial starts where the decoder will be, as the decision's, and the final pass overwrites what it leaves.
+# less, nor (with AV1ENC_DECIDE_WARP_REFINE) a NEWMV's local warp at the vector the refinement moves it to. Each trial
+# starts where the decoder will be, as the decision's, and the final pass overwrites what it leaves.
 fn av1_enc_mm_check(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand, ncand, out, best_j): i64 {
     if (best_j >= AV1ENC_J_MAX) { return DR_OK; }
     Av1_Enc_Mm_Dec = Av1_Enc_Mm_Dec + 1;
@@ -38373,6 +38397,26 @@ fn av1_enc_mm_check(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand, ncand,
                     if (j < best_j) { Av1_Enc_Mm_Bad = Av1_Enc_Mm_Bad + 1; }
                 }
                 m = m + 1;
+            }
+            # and at the vector the refinement moves a NEWMV to (A LOCAL WARP'S NEWMV REFINED below), its counts kept
+            if ((load64(ec + AV1EC_DECIDE) & AV1ENC_DECIDE_WARP_REFINE) != 0) {
+                var wc[32];   # 32 bytes: the refinement's four counts, put back after
+                store64(&wc, Av1_Enc_Wr_Calls);
+                store64(&wc + 8, Av1_Enc_Wr_Evals);
+                store64(&wc + 16, Av1_Enc_Wr_Moved);
+                store64(&wc + 24, Av1_Enc_Wr_Trials);
+                # the refined candidate trialled here, not through av1_enc_wr: the check must not share the keep
+                var kw = av1_enc_wr_cand(tile, ec, r, c, bsize, p, cand, ncand, &tc);
+                if (kw < 0) { return 0 - kw; }
+                if (kw == 1) {
+                    var jw = av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, &tc);
+                    if (jw < 0) { return 0 - jw; }
+                    if (jw < best_j) { Av1_Enc_Mm_Bad = Av1_Enc_Mm_Bad + 1; }
+                }
+                Av1_Enc_Wr_Calls = load64(&wc);
+                Av1_Enc_Wr_Evals = load64(&wc + 8);
+                Av1_Enc_Wr_Moved = load64(&wc + 16);
+                Av1_Enc_Wr_Trials = load64(&wc + 24);
             }
         }
         k = k + 1;
@@ -38406,6 +38450,336 @@ fn av1_enc_mm(tile, ec, r, c, bsize, st, has_chroma, tx_size, cb, out, bj): i64 
         m = m + 1;
     }
     return DR_OK;
+}
+
+# ---- A LOCAL WARP'S NEWMV REFINED (0.8.10 bite 11): libaom's av1_refine_warped_mv ----
+# With AV1ENC_DECIDE_WARP_REFINE (within the motion modes, 131072), a NEWMV candidate the frame lets take a local warp
+# is tried warped at its own vector (av1_enc_mm) and again at the vector libaom's av1_refine_warped_mv
+# (av1/encoder/mcomp.c) moves it to. The search: from the candidate's vector, each step goes to the cheapest of the
+# four diamond neighbours one eighth sample away (a quarter without allow_high_precision_mv) that is cheaper than where
+# the search stands, a neighbour the last step already weighed skipped (warp_search_info's neighbor_mask), at most
+# AV1ENC_WR_ITERS steps, until none is cheaper — libaom good quality's WARP_SEARCH_DIAMOND and warp_search_iters 8
+# (av1/encoder/speed_features.c, speed 5 and up). A neighbour is weighed only inside libaom's subpel vector limits
+# (av1_enc_wr_limits), and only where the warp model the block's samples fit at it is one the decoder warps with
+# (av1_find_projection succeeding), by av1_enc_wr_metric (libaom's compute_motion_cost). libaom keeps the refined
+# vector wherever the search moved; drishti trials it beside the candidate's own (av1_enc_inter_trial) and keeps the
+# cheaper, as it keeps every candidate. Bite 9 measured the refinement on libaom: given back to a libaom that departs
+# as drishti does, -1.41% on six natural clips and -3.32% on the acceptance clip.
+#
+# A test's switch: while Av1_Enc_Wr_Tbl is set, the search weighs each vector by the table instead — (2 rad + 1)^2
+# i64, rad = Av1_Enc_Wr_Rad, row-major, the vector (Av1_Enc_Wr_R0 + dy, Av1_Enc_Wr_C0 + dx) at index ((dy + rad)
+# (2 rad + 1)) + (dx + rad) (eighth samples); AV1ENC_J_MAX for no model, and a vector off the table has none.
+var Av1_Enc_Wr_Tbl = 0;
+var Av1_Enc_Wr_Rad = 0;
+var Av1_Enc_Wr_R0 = 0;
+var Av1_Enc_Wr_C0 = 0;
+var Av1_Enc_Wr_Calls = 0;    # refinements run
+var Av1_Enc_Wr_Evals = 0;    # vectors weighed (each start included)
+var Av1_Enc_Wr_Moved = 0;    # refinements that moved off the candidate's vector
+var Av1_Enc_Wr_Trials = 0;   # refined candidates trialled
+var Av1_Enc_Wr_Won = 0;      # decisions whose winner is a refined vector (av1_enc_wr_won)
+# refinements that started at a vector whose warp does not fit, or ended at one the motion mode gate refuses
+# LOCALWARP: the search weighs only fitting models, so 0
+var Av1_Enc_Wr_Unfit = 0;
+var Av1_Enc_Wr_Start = 0;    # the last search's weight at its start
+# the last av1_enc_wr_metric's variance, the vector difference's rate (1/512 bits) and the RD multiplier it weighed it
+# at (Av1_Enc_Mm_Verify checks the weight is the variance plus the rate's cost)
+var Av1_Enc_Wr_Last_V = 0;
+var Av1_Enc_Wr_Last_Bits = 0;
+var Av1_Enc_Wr_Last_Rdm = 0;
+# libaom's subpel vector limits for the block at (r, c) of size bsize against the NEWMV predictor (pr, pc), into lim
+# (4 i64: row_min, row_max, col_min, col_max, eighth samples), in a frame of mi_rows x mi_cols 4x4 units at superblock
+# size 128 when sb128: av1_set_mv_limits at the encoder's border (av1_get_enc_border_size: the superblock width + 32),
+# whole samples, the block at most border - 8 samples past the frame's MI grid and at least 8 inside it, then
+# av1_set_subpel_mv_search_range — eighth samples, within MAX_FULL_PEL_VAL (1023) samples of the predictor, inside
+# MV_LOW + 1 .. MV_UPP - 1, a maximum below its minimum raised to it.
+fn av1_enc_wr_limits_at(mi_rows, mi_cols, sb128, r, c, bsize, pr, pc, lim): i64 {
+    var border = 64 + 32;
+    if (sb128 != 0) { border = 128 + 32; }
+    var bh4 = av1_num_4x4_h(bsize);
+    var bw4 = av1_num_4x4_w(bsize);
+    var rmin = av1_max(0 - (((r * 4) + border) - 8), 0 - (((r + bh4) * 4) + 8));
+    var rmax = av1_min((((mi_rows - r) - bh4) * 4) + (border - 8), ((mi_rows - r) * 4) + 8);
+    var cmin = av1_max(0 - (((c * 4) + border) - 8), 0 - (((c + bw4) * 4) + 8));
+    var cmax = av1_min((((mi_cols - c) - bw4) * 4) + (border - 8), ((mi_cols - c) * 4) + 8);
+    var minc = av1_max(cmin * 8, pc - 8184);
+    var maxc = av1_min(cmax * 8, pc + 8184);
+    var minr = av1_max(rmin * 8, pr - 8184);
+    var maxr = av1_min(rmax * 8, pr + 8184);
+    maxc = av1_max(minc, maxc);
+    maxr = av1_max(minr, maxr);
+    store64(lim, av1_max(0 - 16383, minr));
+    store64(lim + 8, av1_min(16383, maxr));
+    store64(lim + 16, av1_max(0 - 16383, minc));
+    store64(lim + 24, av1_min(16383, maxc));
+    return 0;
+}
+# the same for the tile's frame and sequence
+fn av1_enc_wr_limits(tile, r, c, bsize, pr, pc, lim): i64 {
+    var fh = load64(tile + AV1TILE_FH);
+    return av1_enc_wr_limits_at(av1_fh_mi_rows(fh), av1_fh_mi_cols(fh), av1_seq_use_128x128(load64(tile + AV1TILE_SEQ)),
+      r, c, bsize, pr, pc, lim);
+}
+# libaom's variance of a w x h block (aom_variance<w>x<h>_c; aom_highbd_<bd>_variance<w>x<h>_c above 8 bits) between
+# the prediction pred (w-stride i64) and the source's luma at (x0, y0), over the samples of it inside the source's
+# visible plane (n of them; libaom's source is the frame's, extended past its edges): the sum of squared differences
+# and the sum of differences — Round2 by 4 and 2 at 10 bits, by 8 and 4 at 12 — and sse - sum^2 / n, at least 0.
+fn av1_enc_wr_variance(src, pred, x0, y0, w, h, bd): i64 {
+    var x1 = av1_min(w, dr_frame_plane_width(src, 0) - x0);
+    var y1 = av1_min(h, dr_frame_plane_height(src, 0) - y0);
+    if ((x1 <= 0) || (y1 <= 0)) { return 0; }
+    var sp = dr_frame_plane_ptr(src, 0);
+    var ss = dr_frame_plane_stride(src, 0) * 2;     # bytes a row: samples are u16
+    var sse = 0;
+    var sum = 0;
+    var y = 0;
+    while (y < y1) {
+        var srow = sp + ((y0 + y) * ss) + (x0 * 2);
+        var prow = pred + ((y * w) * 8);
+        var x = 0;
+        while (x < x1) {
+            var d = load64(prow + (x * 8)) - load16(srow + (x * 2));
+            sse = sse + (d * d);
+            sum = sum + d;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    if (bd == 10) {
+        sse = (sse + 8) >> 4;
+        sum = (sum + 2) >>> 2;
+    }
+    if (bd == 12) {
+        sse = (sse + 128) >> 8;
+        sum = (sum + 8) >>> 4;
+    }
+    var v = sse - ((sum * sum) / (x1 * y1));
+    if (v < 0) { v = 0; }
+    return v;
+}
+# libaom's compute_motion_cost for a local warp at the vector (mvr, mvc) off reference ref, the block at (r, c) of size
+# bsize, against the NEWMV predictor (pr, pc): the samples find_warp_samples selects at that vector (7.10.4: they
+# depend on it), the model warpEstimation fits them (7.11.3.8) — AV1ENC_J_MAX unless it is one the decoder warps with
+# (LocalValid and setupShear's warpValid, 7.11.3.6: libaom's av1_find_projection) — then the variance
+# (av1_enc_wr_variance) of the block's luma warped by it (the decoder's warp, 7.11.3.5) against the source, plus
+# libaom's mv_err_cost: the vector difference's rate (the symbols av1_write_mv codes, from the estimator under the
+# tile's MV CDFs as they stand, 1/512 bits) times error_per_bit ( Max( rdmult >> 6, 1 ): RD_EPB_SHIFT ), Round2 by 14
+# (RDDIV_BITS + AV1_PROB_COST_SHIFT - RD_EPB_SHIFT + PIXEL_TRANSFORM_ERROR_SCALE). The tile's MV context must be set
+# for the block and ref (av1_enc_mm_allowed sets it). 0 - DR_ERR_* on an error.
+fn av1_enc_wr_metric(tile, ec, r, c, bsize, ref, mvr, mvc, pr, pc): i64 {
+    var wr = load64(ec + AV1EC_WR);
+    if (wr == 0) { return 0 - DR_ERR_BOUNDS; }
+    var ws = load64(wr + AV1EWR_WS);
+    var wm = load64(wr + AV1EWR_WM);
+    var e = av1_find_warp_samples(load64(tile + AV1TILE_MVCTX), ws, mvr, mvc);
+    if (e != DR_OK) { return 0 - e; }
+    if (av1_warp_num(ws) == 0) { return AV1ENC_J_MAX; }
+    e = av1_warp_estimation(ws, r, c, bsize, mvr, mvc, wm);
+    if (e != DR_OK) { return 0 - e; }
+    if (av1_warp_model_valid(wm) == 0) { return AV1ENC_J_MAX; }
+    e = av1_setup_shear(wm);
+    if (e != DR_OK) { return 0 - e; }
+    if (av1_warp_model_shear_valid(wm) == 0) { return AV1ENC_J_MAX; }
+    var fh = load64(tile + AV1TILE_FH);
+    var frame = load64(tile + AV1TILE_FRAME);
+    var reff = av1_dpb_ref_frame(load64(tile + AV1TILE_DPB), fh, ref);
+    if (reff == 0) { return 0 - DR_ERR_BOUNDS; }
+    var w = av1_block_width(bsize);
+    var h = av1_block_height(bsize);
+    var pred = load64(wr + AV1EWR_PRED);
+    e = av1_warp_pred_gen(frame, reff, 0, c * AV1_MI_SIZE, r * AV1_MI_SIZE, w, h, wm, pred, w, 0);
+    if (e != DR_OK) { return 0 - e; }
+    var bd = load64(ec + AV1EC_BD);
+    var v = av1_enc_wr_variance(load64(ec + AV1EC_SRC), pred, c * AV1_MI_SIZE, r * AV1_MI_SIZE, w, h, bd);
+    var est = load64(ec + AV1EC_EST);
+    var c0 = av1_sym_enc_cost(est);
+    av1_sym_enc_set_cost(est, 0);
+    av1_write_mv(est, load64(tile + AV1TILE_CCMV), 0, av1_fh_allow_high_precision_mv(fh), 0, mvr - pr, mvc - pc);
+    var bits = av1_sym_enc_cost(est);
+    av1_sym_enc_set_cost(est, c0);
+    Av1_Enc_Wr_Last_V = v;
+    Av1_Enc_Wr_Last_Bits = bits;
+    Av1_Enc_Wr_Last_Rdm = load64(ec + AV1EC_RDMULT);
+    return v + av1_enc_wr_mv_cost(bits, load64(ec + AV1EC_RDMULT));
+}
+# libaom's mv_err_cost (MV_COST_ENTROPY) of a vector difference whose rate is bits (1/512 bits) at the RD multiplier
+# rdmult: Round2( bits error_per_bit, 14 ), error_per_bit = Max( rdmult >> 6, 1 ) (rd.h av1_set_error_per_bit,
+# RD_EPB_SHIFT) and 14 = RDDIV_BITS + AV1_PROB_COST_SHIFT - RD_EPB_SHIFT + PIXEL_TRANSFORM_ERROR_SCALE (7 + 9 - 6 + 4)
+fn av1_enc_wr_mv_cost(bits, rdmult): i64 {
+    return ((bits * av1_max(rdmult >> 6, 1)) + 8192) >> 14;
+}
+# a vector's weight in the search: the test's table (Av1_Enc_Wr_Tbl) or av1_enc_wr_metric
+fn av1_enc_wr_weigh(tile, ec, r, c, bsize, ref, mvr, mvc, pr, pc): i64 {
+    Av1_Enc_Wr_Evals = Av1_Enc_Wr_Evals + 1;
+    if (Av1_Enc_Wr_Tbl != 0) {
+        var n = (2 * Av1_Enc_Wr_Rad) + 1;
+        var dy = (mvr - Av1_Enc_Wr_R0) + Av1_Enc_Wr_Rad;
+        var dx = (mvc - Av1_Enc_Wr_C0) + Av1_Enc_Wr_Rad;
+        if ((dy < 0) || (dy >= n) || (dx < 0) || (dx >= n)) { return AV1ENC_J_MAX; }
+        return load64(Av1_Enc_Wr_Tbl + (((dy * n) + dx) * 8));
+    }
+    var j = av1_enc_wr_metric(tile, ec, r, c, bsize, ref, mvr, mvc, pr, pc);
+    # the weight is the variance plus the rate's cost (Av1_Enc_Mm_Verify)
+    if (Av1_Enc_Mm_Verify && (j >= 0) && (j < AV1ENC_J_MAX)
+      && (j != (Av1_Enc_Wr_Last_V + av1_enc_wr_mv_cost(Av1_Enc_Wr_Last_Bits, Av1_Enc_Wr_Last_Rdm)))) {
+        Av1_Enc_Mm_Bad = Av1_Enc_Mm_Bad + 1;
+    }
+    return j;
+}
+# warp_search_info[ WARP_SEARCH_DIAMOND ]: neighbour k's row and column step (MV order: row, col), and the neighbours
+# worth weighing after a step to k (neighbor_mask: all but the one stepped from)
+fn av1_enc_wr_drow(k): i64 {
+    if (k == 1) { return 1; }
+    if (k == 3) { return 0 - 1; }
+    return 0;
+}
+fn av1_enc_wr_dcol(k): i64 {
+    if (k == 0) { return 0 - 1; }
+    if (k == 2) { return 1; }
+    return 0;
+}
+fn av1_enc_wr_mask(k): i64 {
+    if (k == 0) { return 11; }   # stepped left: left, down, up
+    if (k == 1) { return 7; }    # down: left, down, right
+    if (k == 2) { return 14; }   # right: down, right, up
+    return 13;                   # up: left, right, up
+}
+# The search (av1_refine_warped_mv's loop) from (mvr0, mvc0) inside lim (av1_enc_wr_limits), the step 1 eighth sample
+# with hp (allow_high_precision_mv) else 2: the vector it ends at into out (an Av1Mv), its weight returned (AV1ENC_J_MAX
+# where not even the start warps), 0 - DR_ERR_* on an error. A tie stays where it is: a neighbour moves the search only
+# when strictly cheaper, the first of equals winning.
+fn av1_enc_wr_search(tile, ec, r, c, bsize, ref, pr, pc, mvr0, mvc0, hp, lim, out): i64 {
+    var step = 2;
+    if (hp != 0) { step = 1; }
+    var br = mvr0;
+    var bc = mvc0;
+    var bj = av1_enc_wr_weigh(tile, ec, r, c, bsize, ref, br, bc, pr, pc);
+    if (bj < 0) { return bj; }
+    Av1_Enc_Wr_Start = bj;
+    var valid = 15;
+    var it = 0;
+    while (it < AV1ENC_WR_ITERS) {
+        var bk = 0 - 1;
+        var k = 0;
+        while (k < 4) {
+            if ((valid & (1 << k)) != 0) {
+                var tr = br + (av1_enc_wr_drow(k) * step);
+                var tc = bc + (av1_enc_wr_dcol(k) * step);
+                if ((tr >= load64(lim)) && (tr <= load64(lim + 8)) && (tc >= load64(lim + 16))
+                  && (tc <= load64(lim + 24))) {
+                    var j = av1_enc_wr_weigh(tile, ec, r, c, bsize, ref, tr, tc, pr, pc);
+                    if (j < 0) { return j; }
+                    if (j < bj) {
+                        bj = j;
+                        bk = k;
+                    }
+                }
+            }
+            k = k + 1;
+        }
+        if (bk < 0) { break; }
+        br = br + (av1_enc_wr_drow(bk) * step);
+        bc = bc + (av1_enc_wr_dcol(bk) * step);
+        valid = av1_enc_wr_mask(bk);
+        it = it + 1;
+    }
+    store64(out + AV1MV_ROW, br);
+    store64(out + AV1MV_COL, bc);
+    return bj;
+}
+# The refined candidate of the NEWMV candidate cb of the block at (r, c) of size bsize, into tc: where libaom would
+# refine cb (its own local warp fits) and the search moves its vector to one no NEWMV candidate of its reference among
+# the block's ncand candidates at cand already has (each of those is tried warped itself), and that is not the NEWMV
+# predictor (a NEWMV that codes no difference is NEARESTMV's warp at a dearer rate: libaom skips it too,
+# av1_check_newmv_joint_nonzero), cb at that vector, LOCALWARP. Returns 1 with tc set, 0 for none, 0 - DR_ERR_* on an
+# error. The MV context is left at cb's reference.
+fn av1_enc_wr_cand(tile, ec, r, c, bsize, cb, cand, ncand, tc): i64 {
+    if ((load64(cb + AV1ENCC_MODE) != AV1_NEWMV) || (load64(cb + AV1ENCC_REF1) != AV1_REF_NONE)) { return 0; }
+    # libaom refines only a NEWMV whose own warp it tries (av1_find_projection succeeding at its vector)
+    var allowed0 = av1_enc_mm_allowed(tile, r, c, bsize, cb);
+    if (allowed0 < 0) { return allowed0; }
+    if ((allowed0 & AV1_MM_LOCALWARP) == 0) { return 0; }
+    var ref = load64(cb + AV1ENCC_REF);
+    var mvs = av1_enc_mv_stack(tile, r, c, bsize, ref);
+    if (mvs == 0) { return 0 - DR_ERR_OOM; }
+    var pr = av1_mv_stack_row(mvs, 0, 0);
+    var pc = av1_mv_stack_col(mvs, 0, 0);
+    if (Av1_Enc_Mm_Verify) {
+        # the predictor the symbol writer codes the difference against (av1_write_assign_mv_list: RefStackMv at the
+        # candidate's RefMvIdx, position 0 where the stack holds at most one)
+        var pos = load64(cb + AV1ENCC_RMI);
+        if (av1_mv_stack_num(mvs) <= 1) { pos = 0; }
+        if ((av1_mv_stack_row(mvs, pos, 0) != pr) || (av1_mv_stack_col(mvs, pos, 0) != pc)) {
+            Av1_Enc_Mm_Bad = Av1_Enc_Mm_Bad + 1;
+        }
+    }
+    var lim[32];   # 32 bytes: 4 i64, the vector limits
+    av1_enc_wr_limits(tile, r, c, bsize, pr, pc, &lim);
+    var hp = av1_fh_allow_high_precision_mv(load64(tile + AV1TILE_FH));
+    var mv[16];    # 16 bytes: an Av1Mv, the refined vector
+    Av1_Enc_Wr_Calls = Av1_Enc_Wr_Calls + 1;
+    var j = av1_enc_wr_search(tile, ec, r, c, bsize, ref, pr, pc, load64(cb + AV1ENCC_MVR), load64(cb + AV1ENCC_MVC),
+      hp, &lim, &mv);
+    if (j < 0) { return j; }
+    if (Av1_Enc_Wr_Start >= AV1ENC_J_MAX) { Av1_Enc_Wr_Unfit = Av1_Enc_Wr_Unfit + 1; }
+    var mr = load64(&mv + AV1MV_ROW);
+    var mc = load64(&mv + AV1MV_COL);
+    if ((mr == load64(cb + AV1ENCC_MVR)) && (mc == load64(cb + AV1ENCC_MVC))) { return 0; }
+    Av1_Enc_Wr_Moved = Av1_Enc_Wr_Moved + 1;
+    if ((mr == pr) && (mc == pc)) { return 0; }
+    if (av1_enc_wr_known(cand, ncand, ref, mr, mc)) { return 0; }
+    dr_copy(tc, cb, AV1ENC_CAND_W);
+    store64(tc + AV1ENCC_MVR, mr);
+    store64(tc + AV1ENCC_MVC, mc);
+    store64(tc + AV1ENCC_MM, AV1_MM_LOCALWARP);
+    # the gate at the refined vector (the search weighed only vectors whose model warps, so it allows LOCALWARP)
+    var allowed = av1_enc_mm_allowed(tile, r, c, bsize, tc);
+    if (allowed < 0) { return allowed; }
+    if ((allowed & AV1_MM_LOCALWARP) == 0) {
+        Av1_Enc_Wr_Unfit = Av1_Enc_Wr_Unfit + 1;
+        return 0;
+    }
+    return 1;
+}
+# The refinement of the NEWMV candidate cb, which av1_enc_mm has just tried warped (av1_enc_wr_cand): its refined
+# candidate a trial, kept only where it costs less than *bj (then in out, its cost at *bj). DR_OK or the error.
+fn av1_enc_wr(tile, ec, r, c, bsize, st, has_chroma, tx_size, cb, cand, ncand, out, bj): i64 {
+    var tc[144];   # 144 bytes: a candidate (AV1ENC_CAND_W)
+    var k = av1_enc_wr_cand(tile, ec, r, c, bsize, cb, cand, ncand, &tc);
+    if (k < 0) { return 0 - k; }
+    if (k == 0) { return DR_OK; }
+    Av1_Enc_Wr_Trials = Av1_Enc_Wr_Trials + 1;
+    var jt = av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, &tc);
+    if (jt < 0) { return 0 - jt; }
+    if (jt < load64(bj)) {
+        store64(bj, jt);
+        dr_copy(out, &tc, AV1ENC_CAND_W);
+    }
+    return DR_OK;
+}
+# 1 when one of the ncand candidates at cand is a single-reference NEWMV off ref at the vector (mvr, mvc)
+fn av1_enc_wr_known(cand, ncand, ref, mvr, mvc): i64 {
+    var k = 0;
+    while (k < ncand) {
+        var p = cand + (k * AV1ENC_CAND_W);
+        if ((load64(p + AV1ENCC_REF) == ref) && (load64(p + AV1ENCC_REF1) == AV1_REF_NONE)
+          && (load64(p + AV1ENCC_MODE) == AV1_NEWMV) && (load64(p + AV1ENCC_MVR) == mvr)
+          && (load64(p + AV1ENCC_MVC) == mvc)) {
+            return 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+# 1 when the decision out came from a refinement: a single-reference NEWMV local warp at a vector none of the block's
+# ncand candidates at cand has (the refinement trials only such vectors; the filter search keeps out's vector)
+fn av1_enc_wr_won(cand, ncand, out): i64 {
+    if ((load64(out + AV1ENCC_REF1) != AV1_REF_NONE) || (load64(out + AV1ENCC_MODE) != AV1_NEWMV)
+      || (load64(out + AV1ENCC_MM) != AV1_MM_LOCALWARP)) {
+        return 0;
+    }
+    return av1_enc_wr_known(cand, ncand, load64(out + AV1ENCC_REF), load64(out + AV1ENCC_MVR),
+      load64(out + AV1ENCC_MVC)) == 0;
 }
 
 # The decision for the block (THE DECISION above), into out: a candidate — reference, y_mode, RefMvIdx, the motion
@@ -38505,6 +38879,11 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
         if (((decide & AV1ENC_DECIDE_MOTION_MODE) != 0) && (load64(p + AV1ENCC_REF1) < AV1_LAST_FRAME)) {
             var emm = av1_enc_mm(tile, ec, r, c, bsize, st, has_chroma, tx_size, p, out, &best_j);
             if (emm != DR_OK) { return emm; }
+            # a NEWMV's local warp at the vector libaom's refinement moves it to (A LOCAL WARP'S NEWMV REFINED above)
+            if ((decide & AV1ENC_DECIDE_WARP_REFINE) != 0) {
+                var ewr = av1_enc_wr(tile, ec, r, c, bsize, st, has_chroma, tx_size, p, cand, ncand, out, &best_j);
+                if (ewr != DR_OK) { return ewr; }
+            }
         }
         # inter-intra (INTER-INTRA above): a single-reference candidate again blended with an intra prediction
         if (((decide & AV1ENC_DECIDE_INTERINTRA) != 0) && (load64(p + AV1ENCC_REF1) < AV1_LAST_FRAME)
@@ -38539,6 +38918,9 @@ fn av1_enc_inter_decide(tile, ec, r, c, bsize, st, has_chroma, tx_size, out, out
     if (Av1_Enc_Mm_Verify && ((decide & AV1ENC_DECIDE_MOTION_MODE) != 0)) {
         var ek = av1_enc_mm_check(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand, ncand, out, best_j);
         if (ek != DR_OK) { return ek; }
+    }
+    if (((decide & AV1ENC_DECIDE_WARP_REFINE) != 0) && (best_j < AV1ENC_J_MAX) && av1_enc_wr_won(cand, ncand, out)) {
+        Av1_Enc_Wr_Won = Av1_Enc_Wr_Won + 1;
     }
     store64(out_j, best_j);
     return DR_OK;
@@ -40153,7 +40535,7 @@ fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
         bs_ok = 1;
     }
     if ((block_size == AV1ENC_BLOCK_128X128) && (sb128 == 1)) { bs_ok = 1; }
-    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 8388608)) != 0) || (base_q_idx < 0)
+    if ((bs_ok == 0) || ((sb128 != 0) && (sb128 != 1)) || ((decide & (0 - 16777216)) != 0) || (base_q_idx < 0)
       || (base_q_idx > 255)) {
         store64(out_err, DR_ERR_BOUNDS); return 0;
     }
@@ -40562,10 +40944,11 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     var tile = av1_frame_tile_setup(fdc, 0, &err);
     if (tile == 0) { store64(out_err, err); return 0; }
     # an inter frame decides its motion, its references, its intra blocks and its partition tree, or nothing; the
-    # trellis (bite 10) every frame
+    # trellis (bite 10) every frame; a local warp's refinement (bite 11) the inter frames
     var decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_INTRA
       | AV1ENC_DECIDE_INTER_PARTITION | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_COMPOUND_TYPE
-      | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE | AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_TRELLIS);
+      | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE | AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_TRELLIS
+      | AV1ENC_DECIDE_WARP_REFINE);
     if (intra) {
         decide = load64(e + AV1E_DECIDE) & (AV1ENC_DECIDE_ALL | AV1ENC_DECIDE_PALETTE | AV1ENC_DECIDE_INTRABC
           | AV1ENC_DECIDE_TRELLIS);

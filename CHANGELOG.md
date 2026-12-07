@@ -4,6 +4,158 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.10 bite 11: a local warp's NEWMV refined — libaom's av1_refine_warped_mv
+
+Bite 9 measured this third on the list of what drishti's inter frames of natural pictures lack: given back to a
+libaom that departs as drishti does, −1.41% BD-rate on average over six natural clips, −3.32% on the acceptance clip.
+
+**The refinement** (`AV1ENC_DECIDE_WARP_REFINE`, 8388608, with the motion modes; "everything" is now 16777215). The
+spec decides no vector: a NEWMV block's `Mv[ 0 ]` is whatever the encoder codes, and a LOCALWARP block's decoder fits
+its model to the block's samples at that vector (7.10.4: which samples it keeps depends on the vector; 7.11.3.8). With
+the bit, a NEWMV candidate whose own local warp fits is tried warped at its own vector, as before, and again at the
+vector libaom's good quality moves it to (`av1/encoder/mcomp.c` `av1_refine_warped_mv`, called by `rdopt.c`
+`motion_mode_rd` before it builds the warped prediction):
+- **The search**: from the candidate's vector, each step goes to the cheapest of the diamond's four neighbours that is
+  strictly cheaper than where the search stands, one eighth sample away (a quarter without
+  `allow_high_precision_mv`), skipping the neighbour the last step came from, for at most 8 steps
+  (`WARP_SEARCH_DIAMOND` and `warp_search_iters` 8, libaom's from speed 5).
+- **The weight**: libaom's `compute_motion_cost`. For each vector the block's samples are selected and the model fitted
+  as the decoder would; a vector whose model the decoder would not warp with is never weighed. Its weight is the
+  variance of the block's luma, warped by the decoder's own code, against the source (libaom's
+  `aom_[highbd_]variance`), plus libaom's `mv_err_cost`: the vector difference's rate times `error_per_bit` (Max(
+  rdmult >> 6, 1)), Round2 by 14. The rate is the estimator's cost of the symbols `av1_write_mv` codes, under the tile's
+  CDFs as they stand (libaom uses its frame-start tables).
+- **The limits**: libaom's subpel vector limits (`av1_set_mv_limits` at the encoder's border, the superblock width +
+  32, then `av1_set_subpel_mv_search_range`).
+- **Kept by RD**: libaom keeps the refined vector wherever the search moved. drishti trials it beside the unrefined
+  one and keeps whichever costs less, as it does every candidate. A refined vector a NEWMV candidate already has, or the
+  predictor itself (a NEWMV that codes no difference: libaom skips it too), is not tried again.
+- The variance counts only the block's samples inside the visible picture; libaom's source is extended past its edges.
+
+**Held to libaom.** `scripts/refs/warp_refine_ref.py` transcribes the loop, the variance, the limits and
+`mv_err_cost`, and `--libaom` holds each to libaom's own code (`scripts/refs/warp_refine_libaom.c`):
+- the loop's text and `mv_err_cost`'s, extracted from `ref/aom/av1/encoder/mcomp.c` and compiled, with only the
+  cost and `av1_find_projection` reading the case's table;
+- the variance functions from `ref/aom-build/libaom.a`, the limits from `mcomp.h`.
+
+3000 searches (random weight tables with unfit models, binding limits and ties, with and without high precision), 601
+variances (every block size a local warp takes, 8 / 10 / 12 bits, and one whose rounding libaom clamps from −1 to
+0), 2500 limits (500 on frames to 6000 samples, where `MV_UPP − 1` binds) and 2000 rates' costs: all 8101 equal.
+Deliberate faults in the transcription (the 10-bit rounding, the border, a non-strict comparison, the rate's shift,
+the clamps) each turn it red. A wrong neighbour mask does not: the mask only skips the vector the search just left,
+which cannot be cheaper, so it changes only how many vectors are weighed, which the suite pins.
+
+**Measured** (deciding everything, 15466495 against 7077887, qindex 40 to 200):
+
+| clip | with the refinement | libaom's refinement (bite 9, given back) |
+|---|---|---|
+| trees, 176x144, six pictures (the acceptance clip) | **−3.42%** | −3.32% |
+| bus, 352x288, four pictures | −0.32% | −0.33% |
+| soccer, 352x288, two pictures | −0.42% | −0.22% |
+| testsrc2 panned, 176x144, six pictures | −0.11% | — |
+
+drishti gains what libaom gains on every clip measured. At qindex 120 on the acceptance clip the inter frames take
+7.9% fewer bytes (5,174 against 5,620) at 0.6% more squared error, and the encode takes 5% longer. 9,205 refinements
+ran there, 7,799 moved, 4,954 refined candidates were trialled and 744 decisions took one.
+
+**Conformance.**
+- Eleven cases: the refinement on natural pictures alone, with eighth samples (q60), in every format and depth, an odd
+  size, 128-sample superblocks, lossless, without high precision (q160), everything a natural picture takes
+  (14942207: it codes no palettes, intra block copy or scene cut, and a case deciding palettes must code one),
+  everything (on the icons pan), and VBR. A case with the bit must have refined vectors that moved, trialled
+  them and had decisions take them, or it would prove nothing. A case without it must not have refined. No case may
+  start or end a refinement at a vector whose warp the decoder would not take (enc-check's new `WARPREF ... unfit=`,
+  0 everywhere). Every stream decodes in aomdec and dav1d to drishti's reconstruction.
+- Two RD cases hold the refinement against everything without it: natural pictures have a bar of −2.5% (measured
+  −3.42%), and the testsrc2 pan may not cost (bar 0, measured −0.11%). The acceptance cases decide everything with
+  it (15466495).
+
+**Tests.** `tests/av1_enc_wr.tcyr` (82 assertions):
+- The script's searches, variances, limits and rates, drawn by the same generator, held to its totals and first cases.
+- `av1_enc_wr_won`, which tells a refined decision from the rest, on built records.
+- Encodes of a texture zoomed and turned, at q60 (eighth samples) and q160 (quarters), under the decision checks
+  (`Av1_Enc_Mm_Verify`). No candidate, refined or not, may cost less than the decision. Each weight must be its
+  variance plus its rate's cost. The rate must be weighed against the predictor the writer codes the difference
+  against. The refined candidate is trialled by the check itself, not through the code that keeps it: the first form of
+  the check shared it, and a fault that never kept a refined candidate passed. In every format, depth and both
+  superblock sizes the refinement trials candidates and the streams decode to their reconstruction. Without the bit, or
+  without the motion modes, nothing is refined.
+
+The seven suites that pinned the decide bound now pin 16777216. 44 mutants, 36 killed. The first run killed 24. Its
+survivors showed tests that could not see the clamps (no frame tall enough for `MV_UPP`, no variance the rounding
+takes below 0), the rate term's arithmetic, a gate the search should never meet, which reference a known vector
+belongs to, and the self-check sharing the keep. The rate is now its own function held to libaom, and the
+unfit count is new. Eight survive: four are equivalent (the 128-sample superblock's border never binds; an empty
+sample set cannot follow a start that had samples; the estimator's cost needs no restoring, every trial resets it; a
+known vector tried again is an identical trial), one changes only a tie no encode meets, one is libaom's skip of a
+zero-difference NEWMV (an RD-only choice), one is a model that stops fitting one eighth sample from a fitting one
+(never met by the suite's encodes; the conformance gate's unfit count would refuse it), and one is the self-check line
+itself, which a separate fault shows firing (71 and 12 failed checks).
+
+**Gates:**
+- `make test`: 60 suites, 40,212 assertions (+82: the new `av1_enc_wr`), in 750 s. Alone, `av1_enc_wr` runs in 12 s
+  at a peak of 0.06 GB.
+- Fuzz: 7,429.
+- Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
+  programs build, and no function name is defined twice.
+- `make conformance`: 8915 matched / 0 known-gap / 0 regressed / 0 skipped, in 81 minutes, 16 cases at a time. Against
+  bite 10's 8777: +76 for the eleven refinement cases (64 frames, 11 summaries and a lossless check) and +62 for the
+  two RD cases (2 new curves, 60 frames, and 2 summaries). The acceptance cases reuse those curves. Every refinement
+  case refined, moved, trialled and took refined vectors: at least 3 decisions (12 bits, 128-sample superblocks), at
+  most 267 (VBR). The RD cases: −3.42% against the −2.5 bar, −0.11% against 0. The acceptance: natural pictures +5.10%
+  against `aomenc --cpu-used=8` (bite 10 +8.55%) and −35.44% against `--rt` (−33.49%); testsrc2 −6.72% (−6.68%) and
+  −70.59% (−70.76%).
+
+### Changed — `make conformance` runs its cases side by side, and runs chosen ones alone
+
+A bite's full gate took three to four hours, because `scripts/conformance.sh` ran 882 steps one after another on one
+core. Cases could not run side by side: every case writes the same fixed paths (`build/conformance-input.ivf`,
+`build/enc-input.yuv`, `build/enc-out.ivf`, ...), which the harness programs read and write relative to their
+working directory. Now:
+- **`CONFORMANCE_JOBS=N`** runs N cases at a time; the default is the core count. Case K runs in a directory of its
+  own, `build/conformance/par/cK`: its own `build/` with the harness programs and the vector cache linked in, its own
+  `$WORK`, and the repository's other top-level entries linked. `CONFORMANCE_JOBS=1` runs every case in the script's
+  own shell, in order, as before.
+- **The output is a serial run's.** Each case writes to a file of its own; the files are printed in the script's
+  order as the cases before them finish, and each case's counts are added then. A token pipe holds the number of
+  cases running to N.
+- **What the cases share is handled explicitly.** `rdcase` reuses an earlier case's RD curve. The curves are now files
+  (`build/conformance/rd-memo`, emptied every run) instead of a shell array, and a case waits for the case that
+  computes a curve it reuses. The OOM section, the generated corpus and the committed reproducers' header group run
+  in the script's shell, in order (`M`), because they carry state from step to step. The header writers' "generated
+  this run" group and census wait for every case before them (`B`), and read the streams those cases wrote in their
+  own directories (one per name, the latest case's, as a serial run's later case overwrites an earlier one's).
+- **`CONFORMANCE_ONLY=<ERE>`** runs only the cases whose name matches; the summary counts only those. A case's name is
+  its function and arguments, as **`CONFORMANCE_LIST=1`** prints them (under the section lines, running nothing). A
+  filter that matches nothing fails, and a filter that is no valid extended regex is refused. This replaces the
+  scratch runner that ran chosen cases alone.
+- **A case that does not finish fails.** A case whose shell exits part way (an unbound variable stops a serial run
+  there) is REGRESSED, and so is one whose process dies without its exit trap; neither keeps the counts it had.
+- **Timeouts are hang guards, not speed bars.** With N cases at a time each case runs slower, so in a parallel run every
+  timeout is three times longer.
+- Ctrl-C stops every case, not only the script's own shell.
+- **Fixed: without libaom, the inter frame encoder's sections vanished from the count.** The skip path lists every case
+  that needs libaom, so that a machine without it reports them skipped. Seven lists added since 0.8.8 (inter frames,
+  key frames, palettes, intra block copy, eighth-sample vectors, the trellis, the warp refinement) were missing from
+  it. A run with aomenc and aomdec hidden from PATH now reports them skipped and exits 2.
+
+Checked before the full runs: on filtered subsets (the committed reproducers, refused streams, memory bound and header
+group; two RD cases sharing a curve; the generated corpus, two dimension cases, the writer streams and the header
+tail) a run 16 at a time printed exactly what a serial run printed. Canaries in a copy of the script were caught: a
+wrong md5 (REGRESSED in both modes), a case dying on an unbound variable (the serial run stops; the parallel case is
+REGRESSED and its counts dropped), a case killed outright, a filter matching nothing, an invalid regex and a bad job
+count.
+
+**The full comparison**, on an export of bite 10's commit (`85509f7`), the two runs one after the other: the old
+script, serially, then the new one, 16 cases at a time. The two logs are identical but for the last line, the wall
+time: 1,820 lines, 8777 matched / 0 known-gap / 0 regressed / 0 skipped. The serial run took 241 minutes and the
+parallel one 63. The ratio overstates the gain, because the serial run shared the machine with bite 11's tests for
+part of the time. Bite 9's serial run of fewer cases, on a quiet machine, took 184. The 63 minutes are one chain of
+RD cases, timed from the case directories. It starts at minute 4, where the curve deciding everything as bite 9 did
+on natural pictures takes 42 minutes, its five points coded one after another. Bite 10's curve beside it then takes
+17 minutes, and the acceptance cases reuse that curve. `rdcase` computing a curve's points as cases of their own would
+shorten it.
+
 ### Added — 0.8.10 bite 10: the trellis — each transform block's levels optimized by RD, libaom's av1_optimize_txb
 
 Bite 9 measured the trellis first on the list of what drishti's inter frames of natural pictures lack: given back to a
@@ -93,10 +245,13 @@ overlay's level sum capped at 15: the contexts only ask whether it is 0, at most
 - Fuzz: 7,429.
 - Bench, vet, lint, fmt, version-check and `distlib --check`: OK. `dist/drishti.cyr` is regenerated, all five
   programs build, and no function name is defined twice.
-- `make conformance`: **not run in full this bite** (stopped to hand off; about four hours). The eleven trellis cases
-  each ran alone and pass, every frame equal to aomdec's and dav1d's. The two trellis RD cases were measured outside
-  it with the same encoder and clips: −3.73% against the −3 bar, +1.31% against the +2 bound. The full run, with the
-  acceptance values, is the next session's first job.
+- `make conformance` (run in full the session after, on an export of this commit): 8777 matched / 0 known-gap /
+  0 regressed / 0 skipped, in 241 minutes (on a machine also running bite 11's tests and mutation runs for part of
+  it, so the time overstates). Against bite 9's 8639: +76 for the eleven trellis cases (64 frames, 11 summaries and a
+  lossless check); +62 for the two RD cases (2 new curves, 60 frames, and 2 summaries); the acceptance cases reuse
+  those curves. The trellis RD cases: −3.73% against the −3 bar, +1.31% against the +2 bound. The acceptance:
+  natural pictures +8.55% against `aomenc --cpu-used=8` (bite 9 +12.53%) and −33.49% against `--rt` (−31.35%);
+  testsrc2 −6.68% (−8.01%) and −70.76% (−71.40%).
 
 ### Added — 0.8.10 bite 9: the natural-motion gap measured on libaom, and eighth-sample motion vectors
 

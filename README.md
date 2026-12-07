@@ -161,7 +161,15 @@ make test                                            # every tests/*.tcyr suite
 make fuzz                                            # fuzz harness (tests/*.fcyr)
 make bench                                           # benchmarks (tests/*.bcyr)
 make dist                                            # regenerate dist/drishti.cyr
+make conformance                                     # the external gate (needs aomenc/aomdec/ffmpeg/dav1d)
+CONFORMANCE_LIST=1 scripts/conformance.sh            # list every case's name, running nothing
+CONFORMANCE_ONLY='intercase .*_nat_' make conformance  # only the cases whose name matches (an extended regex)
+CONFORMANCE_JOBS=1 make conformance                  # one case at a time (default: one per core)
 ```
+
+`make conformance` runs its cases side by side, each in a directory of its own,
+and prints them in order, exactly as a serial run does. Never run it beside
+`make test`.
 
 Consumers (tarang, tazama, jalwa, aethersafta) pull `dist/drishti.cyr`
 via a `[deps.drishti]` entry pointing at a git tag.

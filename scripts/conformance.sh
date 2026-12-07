@@ -217,52 +217,258 @@ PUBLISHED_MKV="av1-1-b8-03-sizeup av1-1-b8-03-sizedown"
 
 pass=0; fail=0; xfail=0; skip=0; skipped_names=""
 
+# ---- THE CASE RUNNER (0.8.10): a filter, a listing, and N cases at a time ----
+# Every case is started through C (a case: its own process, beside the others), M (a step this shell runs, in order:
+# it carries state from step to step, as the OOM sweep's site count does) or B (a case that waits for every case
+# before it: the header writers' "generated this run" group reads their streams). A case's NAME is its function
+# and arguments, as CONFORMANCE_LIST=1 prints them (one per line, under the section lines, running nothing; with
+# CONFORMANCE_ONLY, the ones it would run).
+#   CONFORMANCE_ONLY=<ERE>  only the cases whose name matches run, and the summary counts only them;
+#   CONFORMANCE_JOBS=N      N cases at a time (default: the core count); 1 runs every case in this shell, in order,
+#                           as the gate always did.
+# Cases run side by side in directories of their own: every case reads and writes the harness programs' fixed paths
+# (build/conformance-input.ivf, build/enc-input.yuv, build/enc-out.ivf, ...) relative to its working directory, so
+# case K runs in $WORK/par/cK: its own build/ (the harness programs and the vector cache linked in) and its own
+# $WORK (build/conformance there), the repository's other top-level entries linked. A case's output goes to a file of
+# its own and is printed in the script's order as the cases before it finish, its counts added then: a parallel run
+# prints what a serial run prints. Cases share one thing: rdcase reuses an earlier case's RD curve (files in
+# $CONF_MEMO), so a case waits for the case computing a curve it reuses (conf_rd_deps). A timeout is a hang guard,
+# not a speed bar, and N cases at a time run each one slower: in a parallel run every timeout is CONF_TMUL times longer.
+CONF_ONLY="${CONFORMANCE_ONLY:-}"
+CONF_LIST="${CONFORMANCE_LIST:-0}"
+CONF_JOBS="${CONFORMANCE_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+case "$CONF_JOBS" in '' | *[!0-9]* | 0) echo "conformance: CONFORMANCE_JOBS must be a positive integer"; exit 1 ;; esac
+[[ x =~ $CONF_ONLY ]] 2>/dev/null; [ $? -eq 2 ] && { echo "conformance: CONFORMANCE_ONLY is not an extended regex"; exit 1; }
+[ "$CONF_LIST" = 1 ] && CONF_JOBS=1
+CONF_TMUL=1; [ "$CONF_JOBS" -gt 1 ] && CONF_TMUL=3
+CONF_WINDOW=$((CONF_JOBS * 8))   # cases started and not finished, most of them waiting for a curve or a token
+CONF_SEQ=0; CONF_FLUSHED=0; CONF_DEPS=""; CONF_NRUN=0; CONF_KIND=job
+declare -A CONF_PIDS=() CONF_RD_OWNER=() CONF_NAMES=()
+conf_match() { [ -z "$CONF_ONLY" ] || [[ "$*" =~ $CONF_ONLY ]]; }
+C() { conf_step job "$@"; }
+M() { conf_step main "$@"; }
+B() { conf_step barrier "$@"; }
+conf_step() { # kind fn args...
+    local kind="$1"; shift
+    conf_match "$*" || return 0
+    if [ "$CONF_LIST" = 1 ]; then echo "$*"; return 0; fi
+    CONF_NRUN=$((CONF_NRUN + 1))
+    if [ "$CONF_JOBS" -eq 1 ]; then "$@"; return 0; fi
+    case "$kind" in
+        job | barrier) CONF_KIND=$kind; conf_spawn "$@" ;;
+        *) "$@" ;;
+    esac
+    return 0
+}
+# The parallel run's plumbing, set up once the harness programs are built: this shell's own output goes to numbered
+# files too (segment 0, then one after each case), fd 3 / 4 keep the real stdout / stderr, fd 9 holds the tokens.
+conf_parallel_start() {
+    CONF_PAR="$(cd "$WORK" && pwd)/par"
+    CONF_OUT="$CONF_PAR/out"
+    rm -rf "${CONF_PAR:?}"; mkdir -p "$CONF_OUT" || { echo "conformance: $CONF_OUT could not be made"; exit 1; }
+    mkfifo "$CONF_PAR/tokens" && exec 9<>"$CONF_PAR/tokens" && rm -f "$CONF_PAR/tokens" \
+        || { echo "conformance: the token pipe could not be made"; exit 1; }
+    local i; for ((i = 0; i < CONF_JOBS; i++)); do echo >&9; done
+    trap conf_abort INT TERM
+    exec 3>&1 4>&2
+    exec > "$CONF_OUT/0" 2>&1
+}
+conf_abort() { trap '' INT TERM; kill -TERM 0 2>/dev/null; exit 130; }
+# the cases computing a curve rdcase spec $1 (case $2) reuses -> CONF_DEPS; the curves it computes are claimed for it.
+# Mirrors rdcase: drishti's curve at each configuration is reused when an earlier case computed it, except an aomenc
+# first configuration (aompt, never kept).
+conf_rd_deps() { # spec k
+    local base mx da ba db bb key keys
+    IFS=: read -r base mx da ba db bb <<< "$1"
+    CONF_DEPS=""; keys="$base:$db:$bb"
+    case "$da" in aomgood | aomrt) ;; *) keys="$base:$da:$ba $keys" ;; esac
+    for key in $keys; do
+        if [ -z "${CONF_RD_OWNER[$key]:-}" ]; then CONF_RD_OWNER[$key]=$2
+        elif [ "${CONF_RD_OWNER[$key]}" != "$2" ]; then CONF_DEPS="$CONF_DEPS ${CONF_RD_OWNER[$key]}"; fi
+    done
+}
+conf_spawn() { # fn args... (CONF_KIND barrier: after every case before it)
+    local k=$((CONF_SEQ + 1)) j
+    CONF_DEPS=""; [ "$1" = rdcase ] && conf_rd_deps "$2" "$k"
+    if [ "$CONF_KIND" = barrier ]; then for ((j = 1; j < k; j += 2)); do CONF_DEPS="$CONF_DEPS $j"; done; fi
+    conf_throttle
+    CONF_NAMES[$k]="$*"
+    : > "$CONF_OUT/$CONF_SEQ.done"   # this shell's output since the last case is complete
+    ( conf_job "$k" "$CONF_PAR/c$k" "$CONF_DEPS" "$@" ) > "$CONF_OUT/$k" 2>&1 < /dev/null &
+    CONF_PIDS[$!]=$k
+    CONF_SEQ=$((k + 1))
+    exec > "$CONF_OUT/$CONF_SEQ" 2>&1
+    conf_flush
+}
+conf_throttle() { # until fewer than CONF_WINDOW cases are started and not finished
+    local p n
+    while :; do
+        n=0
+        for p in "${!CONF_PIDS[@]}"; do
+            if [ -e "$CONF_OUT/${CONF_PIDS[$p]}.done" ] || ! kill -0 "$p" 2>/dev/null; then unset 'CONF_PIDS[$p]'
+            else n=$((n + 1)); fi
+        done
+        [ "$n" -lt "$CONF_WINDOW" ] && return 0
+        wait -n 2>/dev/null; conf_flush
+    done
+}
+# one case, in a subshell: its own counts from 0, the curves it reuses, a token, its directory, then the case. The
+# EXIT trap leaves its counts and "done" whatever way it ends (a case that exits, a failed setup).
+# CONF_K / CONF_D are the subshell's globals, not locals: the trap runs after the case's functions have returned.
+conf_job() { # k dir deps fn args...
+    local deps="$3" dep tok
+    CONF_K="$1"; CONF_D="$2"; shift 3; CONF_NAME="$*"
+    pass=0; fail=0; xfail=0; skip=0; skipped_names=""; CONF_TOKEN=0; CONF_ENDED=0
+    trap conf_job_end EXIT
+    for dep in $deps; do while [ ! -e "$CONF_OUT/$dep.done" ]; do sleep 1; done; done
+    read -r -u 9 tok && CONF_TOKEN=1
+    if ! conf_case_dir "$CONF_D" || ! cd "$CONF_D"; then
+        echo "  $*: SETUP FAILED (its case directory $CONF_D)"; fail=$((fail+1)); CONF_ENDED=1; exit 0
+    fi
+    WORK=build/conformance
+    "$@"
+    CONF_ENDED=1
+}
+conf_job_end() {
+    set +u
+    [ "$CONF_TOKEN" = 1 ] && echo >&9
+    # a case whose shell exited part way (an unbound variable stops a serial run there): it did not finish, so it fails
+    if [ "$CONF_ENDED" != 1 ]; then echo "  $CONF_NAME: REGRESSED (its shell exited before the case finished)"; fail=$((fail + 1)); fi
+    echo "${pass:-0} ${fail:-1} ${xfail:-0} ${skip:-0}" > "$CONF_OUT/$CONF_K.cnt"
+    printf '%s' "$skipped_names" > "$CONF_OUT/$CONF_K.skn"
+    # the harness programs' fixed inputs and outputs, which a serial run overwrites case after case (the case's
+    # $WORK stays, as a serial run's does)
+    if [ "$PWD" = "$CONF_D" ] && [ "${CONFORMANCE_KEEP:-0}" != "1" ]; then
+        rm -f build/conformance-input.* build/conformance-out-*.yuv build/enc-input.* build/enc-out.ivf \
+          build/hdr-rewrite-input.ivf build/hdr-rewrite.emit build/writer-*.ivf
+    fi
+    : > "$CONF_OUT/$CONF_K.done"
+}
+# a case's working directory: build/ with the harness programs and the vector cache linked, its own $WORK, and the
+# repository's top-level entries linked (tests/repro, scripts, ref/aom-build, ...)
+CONF_BUILD_LINKS="drishti-conformance drishti-vector-probe drishti-hdr-rewrite drishti-enc-check oom"
+conf_case_dir() { # dir
+    local d="$1" e
+    mkdir -p "$d/build/conformance" || return 1
+    for e in "$ROOT"/*; do
+        [ "${e##*/}" = build ] && continue
+        ln -s "$e" "$d/${e##*/}" || return 1
+    done
+    for e in $CONF_BUILD_LINKS; do
+        if [ -e "$ROOT/build/$e" ]; then ln -s "$ROOT/build/$e" "$d/build/$e" || return 1; fi
+    done
+    case "${VDIR:-}" in   # (set further down: the cases before it read no vector)
+        '' | /*) ;;
+        build/*) mkdir -p "$d/$(dirname "$VDIR")" && ln -s "$ROOT/$VDIR" "$d/$VDIR" || return 1 ;;
+    esac
+    return 0
+}
+# print every finished segment, in order, adding each case's counts
+conf_flush() {
+    local s a b c e
+    while [ "$CONF_FLUSHED" -le "$CONF_SEQ" ] && [ -e "$CONF_OUT/$CONF_FLUSHED.done" ]; do
+        s="$CONF_OUT/$CONF_FLUSHED"
+        cat "$s" >&3
+        if [ -f "$s.cnt" ]; then
+            read -r a b c e < "$s.cnt"
+            pass=$((pass + a)); fail=$((fail + b)); xfail=$((xfail + c)); skip=$((skip + e))
+            skipped_names="$skipped_names$(cat "$s.skn")"
+        fi
+        CONF_FLUSHED=$((CONF_FLUSHED + 1))
+    done
+}
+# every case started so far finished and printed (a case whose process died without its trap is REGRESSED)
+conf_wait_all() {
+    local k
+    wait
+    for ((k = CONF_FLUSHED; k < CONF_SEQ; k++)); do
+        if [ ! -e "$CONF_OUT/$k.done" ] && [ $((k % 2)) = 1 ]; then
+            echo "  ${CONF_NAMES[$k]:-case $k}: REGRESSED (its process died before it finished)" >> "$CONF_OUT/$k"
+            echo "0 1 0 0" > "$CONF_OUT/$k.cnt"; : > "$CONF_OUT/$k.skn"; : > "$CONF_OUT/$k.done"
+        fi
+    done
+    conf_flush
+}
+# this run's generated streams for the header writers: $WORK's, and in a parallel run (from case CONF_K, run after
+# every case before it) the case directories' of the cases before it, one per name, the latest case's (as a serial
+# run's later case overwrites an earlier one's), ordered by name
+conf_generated() {
+    if [ "$CONF_JOBS" -eq 1 ]; then find "$WORK" -maxdepth 1 -name '*.ivf' -newer "$HDR_STAMP" | sort; return; fi
+    { find "$CONF_MWORK" -maxdepth 1 -name '*.ivf' -newer "$HDR_STAMP" | awk '{ print 0, $0 }'
+      find "$CONF_PAR" -mindepth 4 -maxdepth 4 -path '*/build/conformance/*.ivf' -newer "$HDR_STAMP" \
+        | awk '{ k = $0; sub(/\/build\/conformance\/[^\/]*$/, "", k); sub(/.*\/c/, "", k); print k, $0 }'
+    } | awk -v before="$CONF_K" '{ p = substr($0, length($1) + 2); n = p; sub(/.*\//, "", n)
+               if ($1 + 0 < before + 0 && (!(n in r) || $1 + 0 > r[n])) { r[n] = $1 + 0; f[n] = p } }
+             END { for (n in f) print n "\t" f[n] }' | sort | cut -f2-
+}
+
 skip_case() { # name reason
     skip=$((skip+1)); skipped_names="$skipped_names $1"
     echo "  $1: SKIPPED ($2)"
 }
-# Every libaom-dependent case, marked skipped with one reason. Used when the tools are absent.
+# Every libaom-dependent case, marked skipped with one reason. Used when the tools are absent. A filtered run
+# (CONFORMANCE_ONLY) marks only the names its filter matches.
+skip_ext() { conf_match "$1" && { CONF_NRUN=$((CONF_NRUN + 1)); skip_case "$@"; }; return 0; }
 skip_external() { # reason
     local c
-    for c in $GEN_CASES; do skip_case "$c" "$1"; done
-    for c in $ODDMI_CASES; do skip_case "oddmi_${c%%:*}_sb${c##*:}" "$1"; done
-    for c in $ODDMII_CASES; do skip_case "$c" "$1"; done
-    for c in $SB_CASES; do skip_case "sbrepro_sb$c" "$1"; done
-    for c in $DELTA_CASES; do skip_case "$c" "$1"; done
-    for c in $LL_CASES; do skip_case "$c" "$1"; done
-    for c in $SEGI_CASES; do skip_case "$c" "$1"; done
-    for c in $TSEG_CASES; do skip_case "$c" "$1"; done
-    for c in $QM_CASES; do skip_case "$c" "$1"; done
-    for c in $FG_CASES; do skip_case "$c" "$1"; done
-    for c in $IBC_CASES; do skip_case "$c" "$1"; done
-    for c in $LST_CASES; do skip_case "$c" "$1"; done
-    for c in $SVC_CASES; do skip_case "$c" "$1"; done
-    for c in $SVC_PUBLISHED_OPS; do skip_case "${c%%:*}-ops" "$1"; done
-    for c in $INVALID_CASES; do skip_case "${c%%:*}" "$1"; done
-    for c in $CDF_CASES; do skip_case "$c" "$1"; done
-    for c in $PAL_CASES; do skip_case "$c" "$1"; done
-    for c in $RAV1E_CASES; do skip_case "$c" "$1"; done
-    for c in $SVT_CASES; do skip_case "$c" "$1"; done
-    for c in $SVTOPEN_CASES; do skip_case "$c" "$1"; done
-    for c in $GOP_CASES; do skip_case "$c" "$1"; done
-    for c in $SR_CASES; do skip_case "$c" "$1"; done
-    for c in $SRMIN_CASES; do skip_case "$c" "$1"; done
-    for c in $FMT_CASES; do skip_case "$c" "$1"; done
-    for c in $DIM_CASES; do skip_case "$c" "$1"; done
-    for c in $RS_CASES; do skip_case "$c" "$1"; done
-    for c in $PUBLISHED_MKV; do skip_case "$c" "$1"; done
-    for c in $BD_CASES; do skip_case "$c" "$1"; done
-    for c in $PUBLISHED; do skip_case "$c" "$1"; done
-    for c in $WRITER_CASES; do skip_case "$c" "$1"; done
-    skip_case "rewrite-published+generated" "$1"
-    for c in $ENC_CASES; do skip_case "$c" "$1"; done
-    for c in $RD_CASES; do skip_case "${c%%:*}:$(echo "$c" | cut -d: -f3-)" "$1"; done
-    for c in $ACC_CASES; do skip_case "${c%%:*}:$(echo "$c" | cut -d: -f3-)" "$1"; done
+    for c in $GEN_CASES; do skip_ext "$c" "$1"; done
+    for c in $ODDMI_CASES; do skip_ext "oddmi_${c%%:*}_sb${c##*:}" "$1"; done
+    for c in $ODDMII_CASES; do skip_ext "$c" "$1"; done
+    for c in $SB_CASES; do skip_ext "sbrepro_sb$c" "$1"; done
+    for c in $DELTA_CASES; do skip_ext "$c" "$1"; done
+    for c in $LL_CASES; do skip_ext "$c" "$1"; done
+    for c in $SEGI_CASES; do skip_ext "$c" "$1"; done
+    for c in $TSEG_CASES; do skip_ext "$c" "$1"; done
+    for c in $QM_CASES; do skip_ext "$c" "$1"; done
+    for c in $FG_CASES; do skip_ext "$c" "$1"; done
+    for c in $IBC_CASES; do skip_ext "$c" "$1"; done
+    for c in $LST_CASES; do skip_ext "$c" "$1"; done
+    for c in $SVC_CASES; do skip_ext "$c" "$1"; done
+    for c in $SVC_PUBLISHED_OPS; do skip_ext "${c%%:*}-ops" "$1"; done
+    for c in $INVALID_CASES; do skip_ext "${c%%:*}" "$1"; done
+    for c in $CDF_CASES; do skip_ext "$c" "$1"; done
+    for c in $PAL_CASES; do skip_ext "$c" "$1"; done
+    for c in $RAV1E_CASES; do skip_ext "$c" "$1"; done
+    for c in $SVT_CASES; do skip_ext "$c" "$1"; done
+    for c in $SVTOPEN_CASES; do skip_ext "$c" "$1"; done
+    for c in $GOP_CASES; do skip_ext "$c" "$1"; done
+    for c in $SR_CASES; do skip_ext "$c" "$1"; done
+    for c in $SRMIN_CASES; do skip_ext "$c" "$1"; done
+    for c in $FMT_CASES; do skip_ext "$c" "$1"; done
+    for c in $DIM_CASES; do skip_ext "$c" "$1"; done
+    for c in $RS_CASES; do skip_ext "$c" "$1"; done
+    for c in $PUBLISHED_MKV; do skip_ext "$c" "$1"; done
+    for c in $BD_CASES; do skip_ext "$c" "$1"; done
+    for c in $PUBLISHED; do skip_ext "$c" "$1"; done
+    for c in $WRITER_CASES; do skip_ext "$c" "$1"; done
+    skip_ext "rewrite-published+generated" "$1"
+    for c in $ENC_CASES; do skip_ext "$c" "$1"; done
+    for c in $RD_CASES; do skip_ext "${c%%:*}:$(echo "$c" | cut -d: -f3-)" "$1"; done
+    for c in $ACC_CASES; do skip_ext "${c%%:*}:$(echo "$c" | cut -d: -f3-)" "$1"; done
+    # the inter frame encoder's sections (0.8.8 on), which vs_judge judges against aomdec
+    for c in $INTER_CASES $KEY_CASES $ENCPAL_CASES $ENCIBC_CASES $ENCHP_CASES $ENCTR_CASES $ENCWR_CASES; do
+        skip_ext "$c" "$1"
+    done
 }
 # The verdict. Exit 0 ONLY when every case ran and matched.
 finish() {
+    [ "$CONF_LIST" = 1 ] && exit 0
+    if [ "$CONF_JOBS" -gt 1 ]; then
+        conf_wait_all
+        : > "$CONF_OUT/$CONF_SEQ.done"; conf_flush
+        exec 1>&3 2>&4 3>&- 4>&- 9>&-
+        trap - INT TERM
+    fi
     echo "=== matched=$pass  known-gap=$xfail  REGRESSED=$fail  skipped=$skip ==="
+    if [ -n "$CONF_ONLY" ] && [ "$CONF_NRUN" -eq 0 ]; then
+        echo "conformance: FAIL — CONFORMANCE_ONLY=$CONF_ONLY matches no case (CONFORMANCE_LIST=1 lists them)"
+        exit 1
+    fi
     [ "${CONFORMANCE_KEEP:-0}" = "1" ] || rm -f "$WORK"/*.f[0-9] "$WORK"/*.ref
+    if [ "$CONF_JOBS" -gt 1 ] && [ "${CONFORMANCE_KEEP:-0}" != "1" ]; then
+        find "$CONF_PAR" -mindepth 4 -maxdepth 4 -path '*/build/conformance/*' \( -name '*.f[0-9]' -o -name '*.ref' \) \
+          -delete 2>/dev/null
+    fi
     if [ "$fail" -gt 0 ]; then
         echo "conformance: FAIL — a case regressed or could not be judged"
         exit 1
@@ -339,6 +545,7 @@ repro_case() { # name expect(match|xfail)
     fi
 }
 
+if [ "$CONF_LIST" != 1 ]; then
 cyrius build programs/conformance.cyr build/drishti-conformance >/dev/null 2>&1 || {
     echo "conformance: harness build FAILED"; exit 1; }
 # the header probe proves a delta case's stream really carries deltas before it is scored.
@@ -353,8 +560,15 @@ cyrius build programs/enc-check.cyr build/drishti-enc-check >/dev/null 2>&1 || {
 # the streams this run generates are the ones newer than this stamp (the header-writer rewrite reads only those: an
 # .ivf a previous run left in $WORK is never scored)
 mkdir -p "$WORK"
-HDR_STAMP="$WORK/.run-stamp"
+HDR_STAMP="$(cd "$WORK" && pwd)/.run-stamp"   # absolute: a parallel run's cases read it from their own directories
+CONF_MWORK="$(cd "$WORK" && pwd)"            # this shell's $WORK, absolute, as those cases see it
 : > "$HDR_STAMP"
+# rdcase's curves for a later case to reuse, one file per clip and configuration (RD_MEMO before the parallel runner),
+# emptied for every run: nothing is reused from a previous run
+CONF_MEMO="$(cd "$WORK" && pwd)/rd-memo"
+rm -rf "${CONF_MEMO:?}"; mkdir -p "$CONF_MEMO"
+if [ "$CONF_JOBS" -gt 1 ]; then conf_parallel_start; fi
+fi
 echo "=== drishti conformance ==="
 # A committed MULTI-FRAME reproducer: 6 frames with their per-frame aomdec MD5s, one per
 # line. Runs anywhere. hard_n = how many leading frames are HARD gates; the rest are xfail.
@@ -388,17 +602,17 @@ repro_seq() { # name hard_n total_n
     echo "$line"
 }
 echo "--- committed reproducers (no libaom required) ---"
-repro_case e2d-160x160 match
-repro_case e2d-192x160 match   # the CDEF-grid heap overflow: was xfail until av1_clear_cdef was bounded
-repro_seq  inter-6frame 6 6   # ALL SIX frames bit-exact vs aomdec (hard)
+C repro_case e2d-160x160 match
+C repro_case e2d-192x160 match   # the CDEF-grid heap overflow: was xfail until av1_clear_cdef was bounded
+C repro_seq  inter-6frame 6 6   # ALL SIX frames bit-exact vs aomdec (hard)
 # SEG_LVL_SKIP + SEG_LVL_ALT_LF (0.8.2): libaom's REALTIME ROI map (AOME_SET_ROI_MAP, speed 8, skip[1] = 1 on
 # a middle square) enables SEG_LVL_SKIP plus all four ALT_LF features (data -63) on segment 1 of every inter
 # frame. No aomenc flag reaches that encoder path — it is API-only — so these were made once with a scratch
 # libaom program and committed with their aomdec MD5s (dav1d agreed on every frame). Geometries 96x64,
 # 176x144 and 160x136 (MiRows % 4 == 2), 8 frames each, every frame hard.
-repro_seq  roi-skip-96x64 8 8
-repro_seq  roi-skip-176x144 8 8
-repro_seq  roi-skip-160x136 8 8
+C repro_seq  roi-skip-96x64 8 8
+C repro_seq  roi-skip-176x144 8 8
+C repro_seq  roi-skip-160x136 8 8
 # ODD-MI INTER FRAMES (0.8.3): libaom streams whose MI extent is not a multiple of 16 luma samples on ONE axis
 # (160x136: MiRows % 4 == 2; 136x96: MiCols % 4 == 2). Their bottom / right-edge inter blocks overhang the MI grid,
 # and drishti trimmed their MC to the MI-grid allocation, so 4 chroma rows (or columns) selected the 4-tap filter
@@ -406,8 +620,8 @@ repro_seq  roi-skip-160x136 8 8
 # allocating the decode frame to the SUPERBLOCK grid. libaom 3.15.3 `--cpu-used=8 --end-usage=q --cq-level=40
 # (36 for 136x96) --lag-in-frames=0 --enable-palette=0` on a noisy mandelbrot, 8 frames each, every frame hard; dav1d
 # agrees with aomdec on every frame.
-repro_seq  oddmi-inter-160x136 8 8
-repro_seq  oddmi-inter-136x96 8 8
+C repro_seq  oddmi-inter-160x136 8 8
+C repro_seq  oddmi-inter-136x96 8 8
 # CHROMA FORMATS (0.8.3): monochrome, 4:4:4 (profile 1) and 4:2:2 (profile 2), so a machine without libaom still
 # decodes every format. 72x56 (MiCols and MiRows % 4 == 2), 8 frames each with inter frames and loop restoration
 # enabled; libaom 3.15.3 `--cpu-used=6 --end-usage=q --cq-level=40 --lag-in-frames=0`. Their md5s are the
@@ -416,56 +630,56 @@ repro_seq  oddmi-inter-136x96 8 8
 # 96x64, 10 frames. Its compound blocks with equidistant references read compound_idx from context row 3+; drishti
 # threaded that order-hint term in as a constant 0, read row 0, and desynced at frame 6 (AV1_ERR_BAD_FRAME, the
 # SymbolMaxBits exit bound) — the same defect as the published av1-1-b8-05-mv. dav1d agrees with aomdec.
-repro_seq  jnt-ctx-96x64 10 10
+C repro_seq  jnt-ctx-96x64 10 10
 # OBMC AT THE FRAME EDGE (0.8.3): libaom 3.15.3 `--cpu-used=2 --resize-mode=2 --end-usage=q --cq-level=40`, 96x80,
 # 12 frames at six random sizes (51x43 .. 96x80). av1_obmc_overlap trimmed a neighbour's overlap to the VISIBLE
 # plane, so an edge OBMC block's overlap cut to <= 4 chroma rows/columns took the 4-tap filter (and the band past
 # the picture went unblended); frames 5-12 differed. dav1d agrees with aomdec.
-repro_seq  obmc-edge-96x80 12 12
-repro_seq  fmt-mono-72x56 8 8
-repro_seq  fmt-444-72x56 8 8
-repro_seq  fmt-422-72x56 8 8
+C repro_seq  obmc-edge-96x80 12 12
+C repro_seq  fmt-mono-72x56 8 8
+C repro_seq  fmt-444-72x56 8 8
+C repro_seq  fmt-422-72x56 8 8
 # HIGH BIT DEPTH (0.8.3): 10-bit 4:2:0 and 12-bit monochrome from libaom 3.15.3 (`--cpu-used=6 --end-usage=q
 # --cq-level=40 --lag-in-frames=0`, profile 2 for 12-bit), and 12-bit 4:4:4 from rav1e (`--speed 6 --quantizer 120`:
 # libaom's aomenc refuses 12-bit 4:4:4 / 4:2:2). 72x56, 8 frames each; md5s over the aomdec --rawvideo layout, two
 # bytes per sample. dav1d agrees with aomdec on every frame.
-repro_seq  fmt-b10-420-72x56 8 8
-repro_seq  fmt-b12-mono-72x56 8 8
-repro_seq  fmt-b12-444-72x56 8 8
+C repro_seq  fmt-b10-420-72x56 8 8
+C repro_seq  fmt-b12-mono-72x56 8 8
+C repro_seq  fmt-b12-444-72x56 8 8
 # QUANTIZER MATRICES (0.8.4), libaom 3.15.3, 8-bit 4:2:0 (mandelbrot + noise=alls=6:allf=t). qm-iq-128x96 is
 # `--cpu-used=6 --tune=iq`, 8 frames at qm levels 9 / 10 with chroma one level above luma on four of them.
 # qm-ll-96x64 is `--cpu-used=8 --end-usage=q --cq-level=0 --aq-mode=1 --deltaq-mode=0 --enable-qm=1 --qm-min=0
 # --qm-max=4` (lag 0; restoration, palette, intrabc off), 3 frames: a keyframe with lossless AND lossy segments
 # (LosslessArray 15) at qm level 0, so its lossless blocks must stay flat (SegQMLevel 15). dav1d agrees with
 # aomdec on every frame; both REJECTED on the 0.8.3 decoder.
-repro_seq  qm-iq-128x96 8 8
-repro_seq  qm-ll-96x64 3 3
+C repro_seq  qm-iq-128x96 8 8
+C repro_seq  qm-ll-96x64 3 3
 # FILM GRAIN (0.8.4), libaom 3.15.3, mandelbrot + noise=alls=6:allf=t, md5s over aomdec's DEFAULT (grained) output.
 # fg-reload-96x64: `--cpu-used=6 --film-grain-test=5 --lag-in-frames=0`, 4 frames, three of them update_grain 0 (a
 # reference's parameters, this frame's seed). fg-lag-96x64: `--cpu-used=6 --film-grain-test=10`, 10 frames, three
 # shown through show_existing_frame with their saved grain. fg-b10-422-72x40: profile 2, 10-bit 4:2:2,
 # `--film-grain-test=9 --lag-in-frames=0`, 3 frames. dav1d agrees with aomdec on every frame; the 0.8.4-bite-1 decoder
 # (no grain synthesis) matched none of the grained frames.
-repro_seq  fg-reload-96x64 4 4
-repro_seq  fg-lag-96x64 10 10
-repro_seq  fg-b10-422-72x40 3 3
+C repro_seq  fg-reload-96x64 4 4
+C repro_seq  fg-lag-96x64 10 10
+C repro_seq  fg-b10-422-72x40 3 3
 # INTRA BLOCK COPY (0.8.4), libaom 3.15.3 `--tune-content=screen --enable-intrabc=1 --kf-max-dist=0` on testsrc2,
 # 2 keyframes each; intrabc MI cells per frame counted with libaom's inspect: ibc-352x288 (`--cpu-used=2`) 1,286 / 320;
 # ibc-sb128-352x288 (`--cpu-used=1 --sb-size=128`) 224 / 238; ibc-odd-349x197 (`--cpu-used=1`) 254 / 202;
 # ibc-b10-352x288 (10-bit, `--cpu-used=1`) 352 / 280. dav1d agrees with aomdec on every frame; all four were REJECTED
 # (allow_intrabc) by the 0.8.4-bite-2 decoder.
-repro_seq  ibc-352x288 2 2
-repro_seq  ibc-sb128-352x288 2 2
-repro_seq  ibc-odd-349x197 2 2
-repro_seq  ibc-b10-352x288 2 2
+C repro_seq  ibc-352x288 2 2
+C repro_seq  ibc-sb128-352x288 2 2
+C repro_seq  ibc-odd-349x197 2 2
+C repro_seq  ibc-b10-352x288 2 2
 # SUPERRES AT SMALL WIDTHS (0.8.5), libaom 3.15.3 `--superres-mode=1 --superres-denominator=16
 # --superres-kf-denominator=16 --lag-in-frames=0`, 8 frames of mandelbrot; md5s from aomdec, dav1d agreeing. In
 # srmin-24x24 the bare 5.9.8 formula gives FrameWidth 12, libaom / dav1d / drishti 16 (the Min(16, UpscaledWidth)
 # floor); in srmin-16x16 the floor makes FrameWidth = UpscaledWidth = 16, so nothing is upscaled. On the
 # 0.8.5-bite-2 decoder the first matched only its keyframe and the second refused its superres frames. dav1d 1.5.4
 # decodes nothing of srmin-16x16 ("Cannot allocate memory"), so its md5s are aomdec's alone.
-repro_seq  srmin-24x24 8 8
-repro_seq  srmin-16x16 8 8
+C repro_seq  srmin-24x24 8 8
+C repro_seq  srmin-16x16 8 8
 # LARGE SCALE TILE (0.8.4): libaom's lightfield pipeline (examples/lightfield_encoder -> lightfield_bitstream_parsing,
 # 8-bit 4:2:0, 64x64 tiles) on mandelbrot views: N anchor temporal units, the camera frame header, then tile list
 # OBUs. Each .md5 line is one temporal unit: an anchor (libaom's own anchor output), "-" for the camera header (no
@@ -492,8 +706,8 @@ repro_lst() { # name
     done < "$md5f"
     echo "$line"
 }
-repro_lst lst-256x256
-repro_lst lst-384x256
+C repro_lst lst-256x256
+C repro_lst lst-384x256
 # SCALABILITY reproducers (0.8.4), libaom 3.15.3 examples/svc_encoder_rtc, layering mode 7 (2 spatial x 3 temporal
 # layers, six operating points: 0x307 0x303 0x301 0x107 0x103 0x101), 8 frames of mandelbrot, decoded at EVERY
 # operating point. The .md5 holds "op unit md5" for each frame aomdec --oppoint op outputs (dav1d --oppoint agreed on
@@ -530,8 +744,8 @@ repro_svc() { # name
     done
     echo "$line"
 }
-repro_svc svc-l2t3-128x96
-repro_svc svc-l2t3-layers-96x64
+C repro_svc svc-l2t3-128x96
+C repro_svc svc-l2t3-layers-96x64
 
 # ---- REFUSED STREAMS (0.8.6): real encoder output that libaom AND dav1d refuse (no libaom needed) ----
 # Each tests/repro/refused/<name>.ivf has a <name>.expect with one line per unit: a 32-hex md5 (the unit shows that
@@ -587,7 +801,7 @@ refused_case() { # name
     echo "$line"
 }
 echo "--- refused streams: what libaom and dav1d refuse, refused for the same reason (no libaom needed) ---"
-for c in $REFUSED_CASES; do refused_case "$c"; done
+for c in $REFUSED_CASES; do C refused_case "$c"; done
 
 # ---- HEADER WRITERS (0.8.6) — src/av1_hdrw.cyr through programs/hdr-rewrite.cyr ----
 # REWRITE: every sequence header and every frame header of a stream, parsed and written back, must be exactly the
@@ -663,7 +877,7 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
         -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null || { echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
     cp "$WORK/$n.src.yuv" build/enc-input.yuv
     echo "$w $h $bd $fmt $q $b $sb $dec" > build/enc-input.cfg
-    out=$(timeout 120 ./build/drishti-enc-check 2>&1)
+    out=$(timeout $((120 * CONF_TMUL)) ./build/drishti-enc-check 2>&1)
     if ! echo "$out" | grep -q '^SUMMARY ok'; then
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
     fi
@@ -968,7 +1182,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
             icons) src=icons ;;
             d[0-9]|d[0-9][0-9]|d[0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9][0-9])
                 dec="${tk#d}" ;;
-            d[0-9][0-9][0-9][0-9][0-9][0-9][0-9]) dec="${tk#d}" ;;
+            d[0-9][0-9][0-9][0-9][0-9][0-9][0-9] | d[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) dec="${tk#d}" ;;
             "") ;;
             *) echo "  $n: SETUP FAILED (unknown case token $tk)"; fail=$((fail+1)); return ;;
         esac
@@ -1049,7 +1263,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     else
         echo "$w $h $bd $fmt $q $b $sb $dec $fr $rcm" > build/enc-input.cfg
     fi
-    out=$(timeout 600 ./build/drishti-enc-check 2>&1)
+    out=$(timeout $((600 * CONF_TMUL)) ./build/drishti-enc-check 2>&1)
     if ! echo "$out" | grep -q '^SUMMARY ok'; then
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
     fi
@@ -1088,6 +1302,12 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     trl=$(echo "$out" | sed -n 's/^TRELLIS .* lowered=\([0-9]*\).*/\1/p')
     trk=$(echo "$out" | sed -n 's/^TRELLIS .* ctx_checked=\([0-9]*\).*/\1/p')
     trb=$(echo "$out" | sed -n 's/^TRELLIS .* ctx_bad=\([0-9]*\).*/\1/p')
+    local wrc wrm wrt wrw wru
+    wrc=$(echo "$out" | sed -n 's/^WARPREF calls=\([0-9]*\).*/\1/p')
+    wru=$(echo "$out" | sed -n 's/^WARPREF .* unfit=\([0-9]*\).*/\1/p')
+    wrm=$(echo "$out" | sed -n 's/^WARPREF .* moved=\([0-9]*\).*/\1/p')
+    wrt=$(echo "$out" | sed -n 's/^WARPREF .* trials=\([0-9]*\).*/\1/p')
+    wrw=$(echo "$out" | sed -n 's/^WARPREF .* won=\([0-9]*\).*/\1/p')
     local kpy kpuv ipy ipuv npal
     kpy=$(echo "$out" | sed -n 's/^MODES .* paly=\([0-9]*\).*/\1/p')
     kpuv=$(echo "$out" | sed -n 's/^MODES .* paluv=\([0-9]*\).*/\1/p')
@@ -1223,7 +1443,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
     fi
     if [ "$rcm" = "0" ] \
       && [ $((dec & (64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 524288
-        | 1048576 | 2097152 | 4194304))) -eq 0 ]; then
+        | 1048576 | 2097152 | 4194304 | 8388608))) -eq 0 ]; then
         # without the references, an earlier bite's stream byte for byte: bite 2's (no motion), bite 3's (motion)
         local want got anchor=tests/repro/enc-inter-d0.md5 what="bite 2's"
         if [ $((dec & 32)) -ne 0 ]; then anchor=tests/repro/enc-inter-motion.md5; what="bite 3's"; fi
@@ -1387,6 +1607,24 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         echo "  $n: SETUP FAILED (the trellis ran on $trc block(s), lowered ${trl:-?} level(s), ${trk:-?} checked:" \
           "it would prove nothing)"; fail=$((fail+1)); return
     fi
+    # A LOCAL WARP'S NEWMV REFINED (0.8.10 bite 11): it runs only with its bit (8388608) and the motion modes (131072);
+    # with both, refinements must have moved vectors, trialled them, and decisions taken them (enc-check's WARPREF)
+    if [ -z "$wrc" ] || [ -z "$wrw" ] || [ -z "$wru" ]; then
+        echo "  $n: SETUP FAILED (enc-check printed no WARPREF line)"; fail=$((fail+1)); return
+    fi
+    if [ "$wru" != "0" ]; then
+        echo "  $n: REGRESSED ($wru refinement(s) started or ended at a vector whose warp the decoder would not take)"
+        fail=$((fail+1)); return
+    fi
+    if [ $((dec & 8388608)) -eq 0 ] || [ $((dec & 131072)) -eq 0 ]; then
+        if [ "$wrc" != "0" ] || [ "$wrw" != "0" ]; then
+            echo "  $n: REGRESSED (the warp refinement ran $wrc time(s) without its bit and the motion modes)"
+            fail=$((fail+1)); return
+        fi
+    elif [ "$wrc" -le 0 ] || [ "${wrm:-0}" -le 0 ] || [ "${wrt:-0}" -le 0 ] || [ "$wrw" -le 0 ]; then
+        echo "  $n: SETUP FAILED (the warp refinement ran $wrc time(s), moved ${wrm:-?}, trialled ${wrt:-?}, won" \
+          "$wrw decision(s): it would prove nothing)"; fail=$((fail+1)); return
+    fi
     local lrmax
     lrmax=$(echo "$probe" | sed -n 's/^ *lr_units_y=//p' | sort -n | tail -1)
     if [ "$lrunits" = "1" ] && [ "${lrmax:-0}" -lt 2 ]; then
@@ -1407,6 +1645,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
       "intra block copy: allow_intrabc ${kibc:-?}, ${kibcells:-?} cells;" \
       "eighth-sample vectors: allow_high_precision_mv in ${hpn:-?} frame(s), ${n8:-?} cells;" \
       "trellis: ${trc:-?} transform block(s), ${trl:-?} level(s) lowered, ${trk:-?} coded at its contexts;" \
+      "warp refinement: ${wrc:-?} run, ${wrm:-?} moved, ${wrt:-?} trialled, ${wrw:-?} decision(s) taken;" \
       "reconstruction = drishti's decode)"
     pass=$((pass+1))
     vs_judge "$n" "$fr"
@@ -1507,6 +1746,22 @@ int444_160x120_q90_b6_f4_pan_d4194400 int422b10_72x40_q80_b3_f5_nat_d4194400 int
 int420b12_64x64_q40_b6_f4_pan_s128_d4194400 int420ll_176x144_q0_b6_f3_pan_d4194400 \
 int420_176x144_q160_b6_f3_pan_d4194400 int420_176x144_q120_b3_f4_pan_d4194687 \
 int420_352x288_q120_b3_f4_pan_icons_d8388607 int420_96x64_q120_b3_f24_nat_vbr150_d6553599"
+# A LOCAL WARP'S NEWMV REFINED (0.8.10 bite 11): with its bit (8388608) and the motion modes (131072), a NEWMV
+# candidate whose local warp the frame allows is tried warped again at the vector libaom's av1_refine_warped_mv moves
+# it to (a diamond of eighth samples, a quarter without allow_high_precision_mv; each vector weighed by its warp's luma
+# variance and its rate; held to libaom's own code by scripts/refs/warp_refine_ref.py). A case with the bit must have
+# refined vectors that moved, trialled them, and had decisions take them (enc-check's WARPREF moved / trials / won) or
+# it would prove nothing; a case without it must not have refined; and no refinement starts or ends at a vector whose
+# warp the decoder would not take (unfit 0: the search weighs only models that fit). Every stream decodes in aomdec and dav1d to
+# drishti's reconstruction (lossless: the source): the refinement alone on natural pictures, with eighth samples
+# (q60), in every format and depth, an odd size, 128-sample superblocks, lossless, without high precision (q160),
+# everything a natural picture takes (14942207: no palettes, intra block copy or scene cut, which it codes none of),
+# everything (on the icons pan), and VBR, whose qindex crosses 128.
+ENCWR_CASES="int420_176x144_q100_b6_f4_nat_d8519776 int420_176x144_q60_b3_f4_nat_d10616928 \
+int444_160x120_q90_b6_f4_nat_d8519776 int422b10_72x40_q80_b3_f5_nat_d8519776 intmono_99x61_q100_b3_f5_nat_d8519776 \
+int420b12_64x64_q40_b6_f4_nat_s128_d8519776 int420ll_176x144_q0_b6_f3_nat_d8519776 \
+int420_176x144_q160_b6_f3_nat_d8519776 int420_176x144_q120_b3_f4_nat_d14942207 \
+int420_352x288_q120_b3_f4_pan_icons_d16777215 int420_96x64_q120_b3_f24_nat_vbr150_d14942207"
 KEY_CASES="int420_176x144_q120_b6_f24_pan_ki8_d96 int422b10_72x40_q100_b3_f20_pan_ki6_d96 \
 intmono_99x61_q160_b3_f16_pan_ki5_d96 int420_176x144_q60_b6_f12_pan_s128_ki4_d96 \
 int420_176x144_q120_b6_f24_cut_d264447 int420_176x144_q120_b6_f39_nat_d262399 \
@@ -1568,7 +1823,7 @@ keycase() {
     fi
     cp "$WORK/$n.src.yuv" build/enc-input.yuv
     echo "$w $h $bd $fmt $q $b $sb $dec $fr $rcm $((vbrk * 1000)) $bufms $initms $ki" > build/enc-input.cfg
-    out=$(timeout 1800 ./build/drishti-enc-check 2>&1)
+    out=$(timeout $((1800 * CONF_TMUL)) ./build/drishti-enc-check 2>&1)
     if ! echo "$out" | grep -q '^SUMMARY ok'; then
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tail -3 | tr '\n' ' '))"
         fail=$((fail+1)); return
@@ -1754,7 +2009,11 @@ keycase() {
 # it (7077887 against 2883583; the acceptance cases' curves): on the natural pictures, measured -3.73 (bar -3: it
 # refuses the trellis started from the dead-zone quantizer, -2.79, and run on each block's final pass only, as libaom's
 # speed 6 arranges it, -1.54); on the panned testsrc2 clip it COSTS, measured +1.31 (bar +2: libaom's own trellis gains
-# -0.27 there, -0.76 in drishti's frame structure; chroma takes most of the loss — not yet explained).
+# -0.27 there, -0.76 in drishti's frame structure; chroma takes most of the loss — not yet explained). The last two
+# (0.8.10 bite 11) hold A LOCAL WARP'S NEWMV REFINED (8388608) against every decision without it (15466495 against
+# 7077887; the acceptance cases' curves): on the natural pictures, measured -3.42 (bar -2.5; libaom's own refinement
+# gives -3.32 on this clip, bite 9's scripts/departures.py), and on the panned testsrc2 clip, measured -0.11 (bar 0: it
+# may not cost).
 RD_CASES="rd420_352x288:-10:0:3:15:3 rd420t_176x144:-40:0:6:15:6 rd444b10_160x120:-15:0:9:15:9 \
 rd420_352x288:-30:0:12:15:12 rd420_176x144:-5:15:3:31:3 rd420t_176x144:-1.5:15:3:31:3 \
 rd420p_176x144:-30:0:6:32:6 rd420mp_352x288:-35:0:9:32:9 rd420p_176x144:-2:32:6:96:6 rd420mp_352x288:-3.5:32:9:96:9 \
@@ -1775,9 +2034,10 @@ rd420np_176x144:-3:130656:6:261728:6 \
 rd420t_176x144:-40:15:6:524303:6 rd420p_176x144:-20:262143:3:786431:3 \
 rd420i_352x288:-20:524319:3:1572895:3 rd420t_352x288:-2:524319:3:1572895:3 \
 rd420np_176x144:-1.5:786431:3:2883583:3 rd420p_176x144:0:786431:3:2883583:3 \
-rd420np_176x144:-3:2883583:3:7077887:3 rd420p_176x144:2:2883583:3:7077887:3"
+rd420np_176x144:-3:2883583:3:7077887:3 rd420p_176x144:2:2883583:3:7077887:3 \
+rd420np_176x144:-2.5:7077887:3:15466495:3 rd420p_176x144:0:7077887:3:15466495:3"
 RD_QS="40 80 120 160 200"
-declare -A RD_MEMO=()   # rdcase: drishti's points, by clip and configuration, for a later case to reuse
+# rdcase: drishti's points, by clip and configuration, for a later case to reuse: $CONF_MEMO/<clip:configuration>
 # ---- 0.8.9's ACCEPTANCE — "output competitive enough to compare against `aomenc --cpu-used=8`" ----
 # rdKIND_WxH:MAX:aomgood|aomrt:-:DB:BB — rdcase with aomenc as the first configuration (aompt): drishti deciding
 # everything (262143, the partition from 8x8) against `aomenc --cpu-used=8` as the roadmap names it — aomenc's default
@@ -1790,7 +2050,7 @@ declare -A RD_MEMO=()   # rdcase: drishti's points, by clip and configuration, f
 # good-quality speed features, use_intrabc 0 from speed 3) — and key frames alone are within 2% of aomenc's on natural
 # and mandelbrot pictures), and against real-time speed 8, natural pictures -29.78% and testsrc2 -60.45% (mandelbrot
 # -37.06%, the scene cut -35.65%). Each MAX is set some way outside the measured value, for libaom to move: drishti's
-# curve is computed once per clip (RD_MEMO) and held to both. drishti takes hundreds to thousands of times the
+# curve is computed once per clip ($CONF_MEMO) and held to both. drishti takes hundreds to thousands of times the
 # good-quality usage's encode time, and thousands of times real-time speed 8's. Since 0.8.10 bite 7 drishti decides
 # palettes too (786431): testsrc2 -7.93% against the good-quality usage (palettes against palettes), -71.40% against
 # real-time speed 8; the natural pictures are no screen content, so
@@ -1802,9 +2062,11 @@ declare -A RD_MEMO=()   # rdcase: drishti's points, by clip and configuration, f
 # the bars stand. scripts/departures.py measures the rest of the natural pictures' gap on libaom: with all of drishti's
 # departures from its speed 6 at once, libaom codes this clip +12.22%, drishti now +0.77% from it (trellis and a local
 # warp's NEWMV searched again are worth 2.7% and 3.3% of it given back one at a time). The trellis (0.8.10 bite 10)
-# changes both again: deciding everything is 7077887 (everything, 8388607, less intra block copy); the bars stand.
-ACC_CASES="rd420np_176x144:25:aomgood:-:7077887:3 rd420np_176x144:-15:aomrt:-:7077887:3 \
-rd420p_176x144:5:aomgood:-:7077887:3 rd420p_176x144:-55:aomrt:-:7077887:3"
+# changes both again: deciding everything is 7077887 (everything, 8388607, less intra block copy); the bars stand. A
+# local warp's NEWMV refined (0.8.10 bite 11) changes both again: deciding everything is 15466495 (everything, 16777215,
+# less intra block copy and the scene cut, neither of which these clips' streams take); the bars stand.
+ACC_CASES="rd420np_176x144:25:aomgood:-:15466495:3 rd420np_176x144:-15:aomrt:-:15466495:3 \
+rd420p_176x144:5:aomgood:-:15466495:3 rd420p_176x144:-55:aomrt:-:15466495:3"
 # aomenc's RD point, for an rdcase whose first configuration is aomenc (DA aomgood: `aomenc --cpu-used=8`, its default
 # good-quality usage; aomrt: `aomenc --rt --cpu-used=8`): the clip's pictures at --end-usage=q --cq-level QINDEX / 4
 # (the same qindex: libaom's av1_quantizer_to_qindex), one thread. Printed as "bytes sse samples peak", scored as
@@ -1875,10 +2137,10 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
         # drishti's curve at this configuration on this clip, encoded and judged by an earlier case of this run, as
         # either of its configurations: the same encoder on the same input, so the same points (the acceptance cases
         # hold one curve to two anchors; a case whose first configuration an earlier case's second was reuses it)
-        if { [ "$which" = 1 ] || [ -z "$aom" ]; } && [ -n "${RD_MEMO[$memo]:-}" ]; then
-            pts="$pts $(echo "${RD_MEMO[$memo]}" | awk -v w="$which" '
+        if { [ "$which" = 1 ] || [ -z "$aom" ]; } && [ -s "$CONF_MEMO/$memo" ]; then
+            pts="$pts $(awk -v w="$which" '
                 { for (i = 1; i + 3 <= NF; i += 4) printf "%s%s %s %s %s %s", (i > 1) ? " " : "", w, $i, $(i + 1),
-                    $(i + 2), $(i + 3) }')"
+                    $(i + 2), $(i + 3) }' "$CONF_MEMO/$memo")"
             which=1; continue
         fi
         before="$pts"
@@ -1893,7 +2155,7 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
             rm -f build/enc-input.yuv build/enc-input.cfg build/enc-out.ivf "${WORK:?}/${n}_q${q}_$which.ivf"
             cp "$WORK/$n.src.yuv" build/enc-input.yuv
             echo "$w $h $bd $fmt $q $b 64 $d $fr" > build/enc-input.cfg
-            out=$(timeout 1200 ./build/drishti-enc-check 2>&1)
+            out=$(timeout $((1200 * CONF_TMUL)) ./build/drishti-enc-check 2>&1)
             if ! echo "$out" | grep -q '^SUMMARY ok'; then
                 echo "  ${n}_q${q}_$which: REGRESSED (the encoder's own check)"; fail=$((fail+1)); return
             fi
@@ -1904,9 +2166,9 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
         done
         if [ "$which" = 1 ] || [ -z "$aom" ]; then
             # kept without the configuration's position: bytes sse samples peak, five times
-            RD_MEMO[$memo]=$(echo "${pts#"$before" }" | awk '
+            echo "${pts#"$before" }" | awk '
                 { for (i = 1; i + 4 <= NF; i += 5) printf "%s%s %s %s %s", (i > 1) ? " " : "", $(i + 1), $(i + 2),
-                    $(i + 3), $(i + 4) }')
+                    $(i + 3), $(i + 4) }' > "$CONF_MEMO/$memo.part" && mv -f "$CONF_MEMO/$memo.part" "$CONF_MEMO/$memo"
         fi
         which=1
     done
@@ -1961,7 +2223,7 @@ hdr_rewrite_case() { # ivf
     n=$(basename "$f" .ivf)
     rm -f build/hdr-rewrite-input.ivf build/hdr-rewrite.emit
     cp "$f" build/hdr-rewrite-input.ivf 2>/dev/null || { echo "  rewrite $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
-    out=$(timeout 60 ./build/drishti-hdr-rewrite 2>&1); rc=$?
+    out=$(timeout $((60 * CONF_TMUL)) ./build/drishti-hdr-rewrite 2>&1); rc=$?
     sum=$(echo "$out" | grep '^SUMMARY seq=')
     if [ "$rc" -ne 0 ] || [ -z "$sum" ]; then
         echo "  rewrite $n: REGRESSED (exit $rc: a crash, timeout or unreadable stream)"; fail=$((fail+1)); return
@@ -2019,7 +2281,7 @@ hdr_census() {
 writer_streams() {
     rm -f build/writer-*.ivf
     : > build/hdr-rewrite.emit
-    timeout 60 ./build/drishti-hdr-rewrite > "$WORK/writer-emit.log" 2>&1
+    timeout $((60 * CONF_TMUL)) ./build/drishti-hdr-rewrite > "$WORK/writer-emit.log" 2>&1
     rm -f build/hdr-rewrite.emit
     local c
     for c in $WRITER_CASES; do
@@ -2030,7 +2292,8 @@ writer_streams() {
     done
 }
 echo "--- header writers: every sequence and frame header rewritten bit-exact (committed reproducers) ---"
-hdr_group "committed reproducers" tests/repro/*.ivf tests/repro/refused/*.ivf
+hdr_committed() { hdr_group "committed reproducers" tests/repro/*.ivf tests/repro/refused/*.ivf; }
+M hdr_committed
 
 # ---- OOM FAULT INJECTION (0.8.5) — scripts/oom-sweep.sh, over the committed reproducers (no libaom needed) ----
 # Every allocation in src/ goes through dr_alloc, and the harness's build/conformance-input.oom = k makes the k-th one
@@ -2058,16 +2321,22 @@ oomcase() { # name:mode
     fi
 }
 echo "--- OOM fault injection: every failed allocation must stop the decode with DR_ERR_OOM ---"
-mkdir -p "$WORK"
-if ! command -v python3 >/dev/null 2>&1; then
-    for c in $OOM_CASES; do skip_case "oom_${c%%:*}" "python3 not on PATH (the site tagging)"; done
-elif ! scripts/oom-sweep.sh sites > "$WORK/oom-sites.log" 2>&1; then
-    echo "  oom: the site-tagged harness did not build (see $WORK/oom-sites.log): REGRESSED"; fail=$((fail+1))
-else
-    : > "$WORK/oom-sites.acc"
-    for c in $OOM_CASES; do oomcase "$c"; done
-    echo "  oom: $(sort -u "$WORK/oom-sites.acc" | wc -l) of $(wc -l < build/oom/sites.txt) allocation sites reached"
-fi
+# one step in this shell, whatever CONFORMANCE_JOBS says: the sites are counted over every case, and oom-sweep.sh runs
+# each case's failure points in parallel itself, from the repository's build/oom
+oom_section() {
+    local c
+    mkdir -p "$WORK"
+    if ! command -v python3 >/dev/null 2>&1; then
+        for c in $OOM_CASES; do skip_case "oom_${c%%:*}" "python3 not on PATH (the site tagging)"; done
+    elif ! scripts/oom-sweep.sh sites > "$WORK/oom-sites.log" 2>&1; then
+        echo "  oom: the site-tagged harness did not build (see $WORK/oom-sites.log): REGRESSED"; fail=$((fail+1))
+    else
+        : > "$WORK/oom-sites.acc"
+        for c in $OOM_CASES; do oomcase "$c"; done
+        echo "  oom: $(sort -u "$WORK/oom-sites.acc" | wc -l) of $(wc -l < build/oom/sites.txt) allocation sites reached"
+    fi
+}
+M oom_section
 
 # ---- THE MEMORY BOUND (0.8.5) — every committed reproducer, fed MEM_PASSES times through ONE decoder ----
 # drishti's allocator never frees; a streaming decoder now serves each frame from an arena it rewinds at the next
@@ -2121,9 +2390,9 @@ memcase() { # name
 }
 echo "--- the memory bound: each reproducer $MEM_PASSES times through one decoder, settling at a fixed footprint ---"
 mkdir -p "$WORK"
-for f in tests/repro/*.ivf; do memcase "$(basename "$f" .ivf)"; done
+for f in tests/repro/*.ivf; do C memcase "$(basename "$f" .ivf)"; done
 
-if ! command -v aomenc >/dev/null 2>&1 || ! command -v aomdec >/dev/null 2>&1; then
+if [ "$CONF_LIST" != 1 ] && { ! command -v aomenc >/dev/null 2>&1 || ! command -v aomdec >/dev/null 2>&1; }; then
     echo "--- generated + published corpus ---"
     skip_external "libaom aomenc/aomdec not on PATH"
     finish
@@ -2136,7 +2405,7 @@ mkdir -p "$WORK"
 # is written to a temporary name and moved into place only when complete: an interrupted
 # ffmpeg must not leave a short source behind for every later run to encode from.
 SRC_BYTES=$(( FRAME_LIMIT * CORPUS_FRAME ))
-if [ "$(stat -c %s "$WORK/src.yuv" 2>/dev/null || echo 0)" -ne "$SRC_BYTES" ]; then
+if [ "$CONF_LIST" != 1 ] && [ "$(stat -c %s "$WORK/src.yuv" 2>/dev/null || echo 0)" -ne "$SRC_BYTES" ]; then
     # This bail must mirror the aomenc/aomdec one above: the committed reproducers already
     # ran and are HARD cases, so their result is kept, and every libaom case is counted as
     # skipped rather than vanishing. It fires on any ffmpeg failure, not just a missing
@@ -2241,6 +2510,8 @@ check() { # name expect(all|keyframe) frames_expected
 }
 
 echo "--- generated corpus (libaom-encoded, libaom reference pixels) ---"
+# one step in this shell: its streams are encoded from $WORK/src.yuv, and the header writers read them from $WORK
+gen_corpus() {
 enc kf_only     1
 enc seq_filters 0
 enc seq_nofilt  0 --enable-cdef=0 --loopfilter-control=0
@@ -2260,6 +2531,8 @@ check seq_nofilt  all $FRAME_LIMIT
 [ "$gen_seen" = " $GEN_CASES" ] || {
     echo "  harness: GEN_CASES ($GEN_CASES) is out of step with the check calls ($gen_seen)"
     fail=$((fail+1)); }
+}
+M gen_corpus
 
 # ---- PUBLISHED conformance vectors (libaom's own corpus + its own reference MD5s) ----
 # These are the real thing: streams drishti never touched, with checksums published by
@@ -2432,10 +2705,10 @@ oddmi() { # w h sbsize
     fi
 }
 echo "--- odd-MI geometry (the CfL edge-chroma bug — CfL bottom-edge overhang) ---"
-for c in $ODDMI_CASES; do d="${c%%:*}"; oddmi "${d%%x*}" "${d##*x}" "${c##*:}"; done
+for c in $ODDMI_CASES; do d="${c%%:*}"; C oddmi "${d%%x*}" "${d##*x}" "${c##*:}"; done
 
 echo "--- 128-SB reproducer (same source, only --sb-size differs) ---"
-for sb in $SB_CASES; do sbrepro "$sb" match; done   # 128 is the CDEF-grid heap overflow: was xfail until av1_clear_cdef was bounded
+for sb in $SB_CASES; do C sbrepro "$sb" match; done   # 128 is the CDEF-grid heap overflow: was xfail until av1_clear_cdef was bounded
 
 # ---- PER-SUPERBLOCK DELTAS (0.8.2): delta_q / delta_lf decode bit-exact, keyframes AND inter frames ----
 # libaom emits deltas only from its delta-q modes, and --deltaq-mode=2 needs lookahead (deltaq-mode=1 rides
@@ -2490,7 +2763,7 @@ deltacase() { # name = kind_WxH_sbN
     echo "$line"
 }
 echo "--- per-superblock deltas (delta_q / delta_lf; every frame hard) ---"
-for c in $DELTA_CASES; do deltacase "$c"; done
+for c in $DELTA_CASES; do C deltacase "$c"; done
 
 # ---- MIXED LOSSLESS SEGMENTS (0.8.2): Lossless = LosslessArray[ segment_id ] per block ----
 # libaom's variance AQ at cq-level 0 writes base_q_idx 0 with per-segment ALT_Q, so its keyframe has SOME
@@ -2549,7 +2822,7 @@ llcase() { # name = ll_WxH_sbN
     echo "$line"
 }
 echo "--- mixed lossless segments (LosslessArray[ segment_id ]; every frame hard) ---"
-for c in $LL_CASES; do llcase "$c"; done
+for c in $LL_CASES; do C llcase "$c"; done
 
 # ---- SEGMENTATION ON INTER FRAMES (0.8.2) — libaom variance AQ (1/2) and cyclic refresh (3) ----
 # The generated corpus encodes --aq-mode=0, so until 0.8.2 no external stream had ever exercised
@@ -3119,9 +3392,9 @@ oddmiicase() { # name = oddmii_WxH_sbS_lagL_cC
     seg_judge "$n" "$w" "$h" "$fr"
 }
 echo "--- segmentation on inter frames (libaom AQ; copied map + inherited data; every frame hard) ---"
-for c in $SEGI_CASES; do segicase "$c"; done
+for c in $SEGI_CASES; do C segicase "$c"; done
 echo "--- temporal segmentation (libaom realtime cyclic refresh; seg_id_predicted; every frame hard) ---"
-for c in $TSEG_CASES; do tsegcase "$c"; done
+for c in $TSEG_CASES; do C tsegcase "$c"; done
 # Does the probe show what a QM case exists for? want: flat (matrices signalled, none can apply), applies (some
 # frame applies one), level0 (every applying frame at level 0), levels3 (applying frames at >= 3 distinct luma
 # levels), mixedll (a frame that applies a matrix AND has lossless and lossy segments: 0 < LosslessArray < 255),
@@ -3225,7 +3498,7 @@ qmcase() { # name = KIND_WxH (every frame hard)
     vs_judge "$n" "$fr"
 }
 echo "--- quantizer matrices (7.12.3 step 1b; every frame hard) ---"
-for c in $QM_CASES; do qmcase "$c"; done
+for c in $QM_CASES; do C qmcase "$c"; done
 # Does the probe show what a FILM GRAIN case exists for? Per OUTPUT frame (show_frame or show_existing_frame) it reads
 # the grain the output process applies (after load_grain_params). want: applies (some output frame applies grain),
 # lagged (a show_existing_frame applies its saved grain), reload (a grain frame re-used a reference's parameters:
@@ -3331,7 +3604,7 @@ fgcase() { # name = KIND_WxH (every frame hard)
     vs_judge "$n" "$fr"
 }
 echo "--- film grain (7.18.3, the output process; every frame hard) ---"
-for c in $FG_CASES; do fgcase "$c"; done
+for c in $FG_CASES; do C fgcase "$c"; done
 # Does the probe show what an INTRA BLOCK COPY case exists for? want: base (some frame allows intrabc), lossless (an
 # allow_intrabc frame is coded lossless), aq (... has segmentation on), tiles (... has >= 2 tiles), sb128 (128x128
 # superblocks), gop (>= 2 allow_intrabc frames AND >= 1 inter frame). bd / fmt as bd_property.
@@ -3417,7 +3690,7 @@ ibccase() { # name = KIND_WxH (every frame hard)
     vs_judge "$n" "${nref:-$fr}"
 }
 echo "--- intra block copy (5.11.7 use_intrabc, 7.11.3 from the current frame; every frame hard) ---"
-for c in $IBC_CASES; do ibccase "$c"; done
+for c in $IBC_CASES; do C ibccase "$c"; done
 LST_TOOLS="ref/aom-build/examples"
 lstcase() { # name = lst_WxH_LFWxLFH_bsB ; seed = position in LST_CASES
     local n="$1" seed="$2" geo lfx bsx
@@ -3470,7 +3743,7 @@ lstcase() { # name = lst_WxH_LFWxLFH_bsB ; seed = position in LST_CASES
 }
 echo "--- large scale tile (7.3: anchors, the camera header, tile list OBUs; every anchor and list hard) ---"
 lst_seed=1
-for c in $LST_CASES; do lstcase "$c" "$lst_seed"; lst_seed=$((lst_seed + 1)); done
+for c in $LST_CASES; do C lstcase "$c" "$lst_seed"; lst_seed=$((lst_seed + 1)); done
 SVC_ENC="ref/aom-build/examples/svc_encoder_rtc"
 # drishti at operating point op vs aomdec --oppoint (one file per output frame, named by the unit it came from), dav1d
 # --oppoint --alllayers all agreeing with aomdec. Appends "opN:" and one oK=OK per frame to svc_line.
@@ -3599,17 +3872,19 @@ svccase() { # name = svcLM[bD]_WxH
     echo "$svc_line"
 }
 echo "--- scalability (5.3.1 drop_obu at every operating point; merged units and layer packets; every frame hard) ---"
-for c in $SVC_CASES; do svccase "$c"; done
-for c in $SVC_PUBLISHED_OPS; do
+for c in $SVC_CASES; do C svccase "$c"; done
+svc_ops_case() { # vector:last-operating-point
+    local c="$1" v last prop op
     v="${c%%:*}" last="${c##*:}"
-    if ! fetch_vec "$v"; then skip_case "$v-ops" "vector fetch failed"; continue; fi
+    if ! fetch_vec "$v"; then skip_case "$v-ops" "vector fetch failed"; return; fi
     cp "$VDIR/$v.ivf" build/conformance-input.ivf
     prop=$(svc_property 0 0 0)
-    case "$prop" in *" ok") ;; *) echo "  $v-ops: SETUP FAILED (property: $prop)"; fail=$((fail+1)); continue ;; esac
+    case "$prop" in *" ok") ;; *) echo "  $v-ops: SETUP FAILED (property: $prop)"; fail=$((fail+1)); return ;; esac
     svc_line="  $v-ops ($prop):"
     op=1; while [ "$op" -le "$last" ]; do svc_judge "$VDIR/$v.ivf" "$op" 0 "$v.ops"; op=$((op+1)); done
     echo "$svc_line"
-done
+}
+for c in $SVC_PUBLISHED_OPS; do C svc_ops_case "$c"; done
 # does the probe show `want` — "ctxtile" (an adapting frame saving a tile other than 0) or "fp" (an adapting frame
 # with disable_frame_end_update_cdf 1) — AND a later frame inheriting CDFs (primary_ref_frame != 7)?
 cdf_property() { # want
@@ -3664,7 +3939,7 @@ cdfcase() { # name = KIND_WxH
     seg_judge "$n" "$w" "$h" "$fr"
 }
 echo "--- cross-frame CDF save: the context tile, and the initial context (frame-parallel); every frame hard ---"
-for c in $CDF_CASES; do cdfcase "$c"; done
+for c in $CDF_CASES; do C cdfcase "$c"; done
 palcase() { # name = KIND_WxH (6 frames)
     local n="$1" kind geo
     IFS=_ read -r kind geo <<< "$n"
@@ -3696,10 +3971,10 @@ palcase() { # name = KIND_WxH (6 frames)
     seg_judge "$n" "$w" "$h" "$fr"
 }
 echo "--- palette (allow_screen_content_tools; the stock default encode first); every frame hard ---"
-for c in $PAL_CASES; do palcase "$c"; done
+for c in $PAL_CASES; do C palcase "$c"; done
 echo "--- other encoders: rav1e (inherited features) and SVT-AV1 (variance AQ); every frame hard ---"
-for c in $RAV1E_CASES; do rav1ecase "$c"; done
-for c in $SVT_CASES; do svtcase "$c"; done
+for c in $RAV1E_CASES; do C rav1ecase "$c"; done
+for c in $SVT_CASES; do C svtcase "$c"; done
 # open GOP: the stream must code >= 2 INTRA_ONLY frames and show >= 1 of them through show_existing_frame.
 svtopencase() { # name = svtopen_WxH (60 frames, keyint 16)
     local n="$1" geo
@@ -3726,13 +4001,13 @@ svtopencase() { # name = svtopen_WxH (60 frames, keyint 16)
     echo "  $n ($prop)"
     vs_judge "$n" "$fr"
 }
-for c in $SVTOPEN_CASES; do svtopencase "$c"; done
+for c in $SVTOPEN_CASES; do C svtopencase "$c"; done
 
 echo "--- odd-MI inter frames (edge blocks past the MI grid; superblock-grid allocation); every frame hard ---"
-for c in $ODDMII_CASES; do oddmiicase "$c"; done
+for c in $ODDMII_CASES; do C oddmiicase "$c"; done
 
 echo "--- superres (7.16 upscaling with overhang columns; tiles, 128-SB, LR, resize); every frame hard ---"
-for c in $SR_CASES; do srcase "$c"; done
+for c in $SR_CASES; do C srcase "$c"; done
 # superres frames whose width the floor decides: "floored=N" counts superres frames whose FrameWidth exceeds the bare
 # 5.9.8 formula, "equal=N" those whose FrameWidth equals UpscaledWidth. Prints both; fails (exit 1) unless floored
 # reaches min_floored and, with want "eq", equal reaches 2 — or, without it, no frame is equal (they are scaled).
@@ -3782,31 +4057,32 @@ srmincase() { # name = srmin_WxH[_dD][_b10][_eq|_rand]
     if [ "$want" = "eq" ]; then vs_judge "$n" "$fr" nodav1d; else vs_judge "$n" "$fr"; fi
 }
 echo "--- superres at small widths (5.9.8 + Annex A: FrameWidth >= Min(16, UpscaledWidth); every frame hard) ---"
-for c in $SRMIN_CASES; do srmincase "$c"; done
+for c in $SRMIN_CASES; do C srmincase "$c"; done
 
 echo "--- chroma formats: monochrome, 4:4:4, 4:2:2 (palettes, LR, superres, 128-SB, odd MI); every frame hard ---"
-for c in $FMT_CASES; do fmtcase "$c"; done
+for c in $FMT_CASES; do C fmtcase "$c"; done
 
 echo "--- dimension sweep: 1x1 .. 257x31, both superblock sizes; every frame hard ---"
-for c in $DIM_CASES; do dimcase "$c"; done
+for c in $DIM_CASES; do C dimcase "$c"; done
 echo "--- scaled references (resize): every denominator class, 2x both ways, random sizes; every frame hard ---"
-for c in $RS_CASES; do rscase "$c"; done
+for c in $RS_CASES; do C rscase "$c"; done
 
 echo "--- high bit depth: 10-bit and 12-bit, every format and the format-sensitive tools; every frame hard ---"
-for c in $BD_CASES; do bdcase "$c"; done
+for c in $BD_CASES; do C bdcase "$c"; done
 
 echo "--- long GOPs: hidden frames, show_existing, every refresh slot, switch frames; every frame hard ---"
-for c in $GOP_CASES; do gopcase "$c"; done
+for c in $GOP_CASES; do C gopcase "$c"; done
 
 echo "--- published libaom vectors: the full test_vectors.cc corpus (every frame, and no frame more) ---"
 npub=$(printf '%s\n' $PUBLISHED | grep -c .)
 if [ "$npub" -ne "$PUBLISHED_COUNT" ]; then
     echo "  harness: PUBLISHED lists $npub vectors, not $PUBLISHED_COUNT"; fail=$((fail+1))
 fi
-for v in $PUBLISHED; do check_published "$v"; done
-for v in $PUBLISHED_MKV; do
-    if fetch_mkv "$v"; then check_published "$v"; else skip_case "$v" "vector fetch/remux failed"; fi
-done
+for v in $PUBLISHED; do C check_published "$v"; done
+mkv_case() { # name
+    if fetch_mkv "$1"; then check_published "$1"; else skip_case "$1" "vector fetch/remux failed"; fi
+}
+for v in $PUBLISHED_MKV; do C mkv_case "$v"; done
 
 # A libaom test-data file into $VDIR/invalid (via a .part name, as fetch_vec) -> 0 if available.
 fetch_invalid() { # file
@@ -3837,12 +4113,12 @@ invcase() { # name[:res-suffix]
     rm -f build/conformance-input.ivf build/conformance-input.lst build/conformance-input.op build/conformance-input.loops \
       build/conformance-out-*.yuv
     cp "$w/in.ivf" build/conformance-input.ivf
-    timeout 60 ./build/drishti-conformance > "$w/drishti.log" 2>&1
+    timeout $((60 * CONF_TMUL)) ./build/drishti-conformance > "$w/drishti.log" 2>&1
     rc=$?
     if [ "$rc" -gt 1 ]; then
         echo "  $n: REGRESSED (drishti-conformance exit $rc: a crash, signal or timeout)"; fail=$((fail+1)); return
     fi
-    timeout 60 aomdec --rawvideo --keep-going -o "$w/ref-%6.yuv" "$w/in.ivf" > /dev/null 2>&1
+    timeout $((60 * CONF_TMUL)) aomdec --rawvideo --keep-going -o "$w/ref-%6.yuv" "$w/in.ivf" > /dev/null 2>&1
     local res=(); mapfile -t res < <(tr -s ' \n' '\n' < "$d/$n.ivf.$rs" | grep .)
     nu=$(grep -c '^frame [0-9]' "$w/drishti.log")
     if [ "$nu" -ne "${#res[@]}" ]; then
@@ -3886,36 +4162,43 @@ invcase() { # name[:res-suffix]
     echo "$line"
 }
 echo "--- invalid streams: libaom's fuzz/crash corpus, decoded as its test does (no crash; per unit = libaom) ---"
-for c in $INVALID_CASES; do invcase "$c"; done
+for c in $INVALID_CASES; do C invcase "$c"; done
 
 echo "--- header writers: the published vectors' and this run's generated streams' headers rewritten bit-exact ---"
-pubivf=()
-for v in $PUBLISHED $PUBLISHED_MKV; do [ -f "$VDIR/$v.ivf" ] && pubivf+=("$VDIR/$v.ivf"); done
-hdr_group "published vectors" "${pubivf[@]}"
-mapfile -t genivf < <(find "$WORK" -maxdepth 1 -name '*.ivf' -newer "$HDR_STAMP" | sort)
-hdr_group "generated this run" "${genivf[@]}"
-if [ "${#pubivf[@]}" -gt 0 ]; then hdr_census
-else skip_case "rewrite_census" "no published vectors (the census needs the whole corpus)"; fi
+# after every case before it (B): the generated group reads the streams they wrote, and the census sums every group
+# (the committed reproducers' group ran in this shell first: a parallel case starts with its counts)
+hdr_tail() {
+    local pubivf=() genivf=() v
+    for v in $PUBLISHED $PUBLISHED_MKV; do [ -f "$VDIR/$v.ivf" ] && pubivf+=("$VDIR/$v.ivf"); done
+    hdr_group "published vectors" "${pubivf[@]}"
+    mapfile -t genivf < <(conf_generated)
+    hdr_group "generated this run" "${genivf[@]}"
+    if [ "${#pubivf[@]}" -gt 0 ]; then hdr_census
+    else skip_case "rewrite_census" "no published vectors (the census needs the whole corpus)"; fi
+}
+B hdr_tail
 echo "--- header writers: streams the writers alone build, decoded by drishti = aomdec = dav1d ---"
-writer_streams
+C writer_streams
 
 echo "--- keyframe encoder: real pictures encoded by drishti, decoded by drishti = aomdec = dav1d ---"
-for c in $ENC_CASES; do enccase "$c"; done
+for c in $ENC_CASES; do C enccase "$c"; done
 echo "--- keyframe encoder: decisions against fewer decisions, BD-rate at equal PSNR (0.8.7's acceptance) ---"
-for c in $RD_CASES; do rdcase "$c"; done
+for c in $RD_CASES; do C rdcase "$c"; done
 echo "--- 0.8.9's acceptance: drishti deciding everything against aomenc --cpu-used=8, BD-rate at equal PSNR ---"
-for c in $ACC_CASES; do rdcase "$c"; done
+for c in $ACC_CASES; do C rdcase "$c"; done
 echo "--- inter frame encoder: drishti-encoded sequences, decoded by drishti = aomdec = dav1d, every frame ---"
-for c in $INTER_CASES; do intercase "$c"; done
+for c in $INTER_CASES; do C intercase "$c"; done
 echo "--- key frames: the interval, the scene cut, a decoder starting at a key frame (0.8.10 bite 6) ---"
-for c in $KEY_CASES; do keycase "$c"; done
+for c in $KEY_CASES; do C keycase "$c"; done
 echo "--- palettes: screen content tools, each block's palette by RD (0.8.10 bite 7) ---"
-for c in $ENCPAL_CASES; do intercase "$c"; done
+for c in $ENCPAL_CASES; do C intercase "$c"; done
 echo "--- intra block copy: a key frame coded with it too, kept by RD, each block's vector (0.8.10 bite 8) ---"
-for c in $ENCIBC_CASES; do intercase "$c"; done
+for c in $ENCIBC_CASES; do C intercase "$c"; done
 echo "--- eighth-sample vectors: allow_high_precision_mv below qindex 128, searched to eighth samples (bite 9) ---"
-for c in $ENCHP_CASES; do intercase "$c"; done
+for c in $ENCHP_CASES; do C intercase "$c"; done
 echo "--- the trellis: each transform block's levels optimized by RD, libaom's av1_optimize_txb (bite 10) ---"
-for c in $ENCTR_CASES; do intercase "$c"; done
+for c in $ENCTR_CASES; do C intercase "$c"; done
+echo "--- a local warp's NEWMV refined: libaom's av1_refine_warped_mv before the warp is tried (bite 11) ---"
+for c in $ENCWR_CASES; do C intercase "$c"; done
 
 finish

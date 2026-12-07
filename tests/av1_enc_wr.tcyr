@@ -1,0 +1,625 @@
+# tests/av1_enc_wr.tcyr — A LOCAL WARP'S NEWMV REFINED (AV1ENC_DECIDE_WARP_REFINE, src/av1_enc.cyr; 0.8.10 bite 11):
+# libaom's av1_refine_warped_mv, a NEWMV candidate's vector moved before its local warp is tried.
+#
+# HELD TO LIBAOM, part by part: scripts/refs/warp_refine_ref.py draws 3000 searches over random weight tables (with
+# vectors whose warp model does not fit, limits that bind, ties, with and without allow_high_precision_mv), 600
+# variances over every block size a local warp takes at 8 / 10 / 12 bits (and one its rounding takes below 0), 2500
+# vector limits (500 on frames to 6000 samples, where MV_UPP binds) and 2000 rates' costs; it transcribes
+# av1_refine_warped_mv's loop, aom_[highbd_]variance, av1_set_mv_limits + av1_set_subpel_mv_search_range and
+# mv_err_cost, and holds the transcription to libaom's own code (--libaom: the loop's and mv_err_cost's TEXT compiled
+# from ref/aom/av1/encoder/mcomp.c, the variance functions from libaom.a, the limits from mcomp.h; all 8101 equal).
+# This suite draws the same cases with the same generator and pins what the script prints: the totals (the search's
+# vectors weighed too, which only the neighbour masks decide), and the first ones one by one. THE ENCODER: with the
+# bit and the motion modes every inter frame refines its NEWMV candidates' local warps, trials the vectors the
+# refinement moves to, and decisions take them;
+# the decision invariants (Av1_Enc_Mm_Verify: no candidate, refined or not, costs less than the decision; each weight
+# is its variance plus its rate's cost; the predictor the rate is weighed against is the one the writer codes) hold,
+# and no refinement starts or ends at a vector whose warp does not fit; a
+# frame without allow_high_precision_mv refines in quarter samples; nothing runs without the bit; every stream decodes
+# to the encoder's reconstruction.
+include "src/main.cyr"
+
+# ---- warp_refine_ref.py's generator ----
+var Wr_X = 0;
+fn wr_d(): i64 {
+    Wr_X = ((Wr_X * 1103515245) + 12345) & 0x7FFFFFFF;
+    return Wr_X >> 8;
+}
+# WR_SIZES / WR_BSIZES: the block sizes a local warp takes, k = 0..16
+fn wr_w(k): i64 {
+    if ((k == 0) || (k == 1) || (k == 13)) { return 8; }
+    if ((k == 2) || (k == 3) || (k == 4) || (k == 15)) { return 16; }
+    if ((k == 5) || (k == 6) || (k == 7) || (k == 14)) { return 32; }
+    if ((k == 8) || (k == 9) || (k == 10) || (k == 16)) { return 64; }
+    return 128;
+}
+fn wr_h(k): i64 {
+    if ((k == 0) || (k == 2) || (k == 14)) { return 8; }
+    if ((k == 1) || (k == 3) || (k == 5) || (k == 16)) { return 16; }
+    if ((k == 4) || (k == 6) || (k == 8) || (k == 13)) { return 32; }
+    if ((k == 7) || (k == 9) || (k == 11) || (k == 15)) { return 64; }
+    return 128;
+}
+fn wr_bsize(k): i64 {
+    if (k < 13) { return k + 3; }   # BLOCK_8X8 .. BLOCK_128X128
+    return k + 5;                    # BLOCK_8X32 18, BLOCK_32X8 19, BLOCK_16X64 20, BLOCK_64X16 21
+}
+
+fn wr_abs(v): i64 {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+# ---- the search, on the script's 3000 tables ----
+var Wr_Tbl = 0;       # 441 i64
+fn test_wr_search() {
+    Wr_X = 11;
+    Wr_Tbl = dr_alloc(441 * 8);
+    Av1_Enc_Wr_Tbl = Wr_Tbl;
+    Av1_Enc_Wr_Rad = 10;
+    var lim[32];   # 32 bytes: 4 i64
+    var mv[16];    # 16 bytes: an Av1Mv
+    var moved = 0;
+    var sdr = 0;
+    var sdc = 0;
+    var sad = 0;
+    var sw = 0;
+    var ev0 = Av1_Enc_Wr_Evals;
+    var bad_shape = 0;
+    var first[128];  # 128 bytes: 16 i64, the first cases' (row, col, weight, weighed) checks, 1 = equal
+    var i = 0;
+    while (i < 3000) {
+        var hp = wr_d() % 2;
+        var kind = wr_d() % 4;
+        var inv = 3;
+        if (kind == 3) { inv = 15; }
+        var r0 = (wr_d() % 2000) - 1000;
+        var c0 = (wr_d() % 2000) - 1000;
+        if (hp == 0) {
+            r0 = r0 - (r0 & 1);
+            c0 = c0 - (c0 & 1);
+        }
+        var tight = wr_d() % 2;
+        if (tight) {
+            store64(&lim, r0 - (wr_d() % 12));
+            store64(&lim + 8, r0 + (wr_d() % 12));
+            store64(&lim + 16, c0 - (wr_d() % 12));
+            store64(&lim + 24, c0 + (wr_d() % 12));
+        } else {
+            store64(&lim, r0 - 1000);
+            store64(&lim + 8, r0 + 1000);
+            store64(&lim + 16, c0 - 1000);
+            store64(&lim + 24, c0 + 1000);
+        }
+        var by = 0;
+        var bx = 0;
+        if ((kind == 1) || (kind == 3)) {
+            by = (wr_d() % 17) - 8;
+            bx = (wr_d() % 17) - 8;
+        }
+        var dy = 0 - 10;
+        while (dy <= 10) {
+            var dx = 0 - 10;
+            while (dx <= 10) {
+                var bad = (wr_d() % 100) < inv;
+                var v = 0;
+                if (kind == 0) { v = wr_d() % 4096; }
+                if (kind == 2) { v = (wr_d() % 4) * 100; }
+                if ((kind == 1) || (kind == 3)) {
+                    v = (40 * (((dy - by) * (dy - by)) + ((dx - bx) * (dx - bx)))) + (wr_d() % 64);
+                }
+                if (bad && ((dy != 0) || (dx != 0))) { v = AV1ENC_J_MAX; }
+                store64(Wr_Tbl + ((((dy + 10) * 21) + (dx + 10)) * 8), v);
+                dx = dx + 1;
+            }
+            dy = dy + 1;
+        }
+        Av1_Enc_Wr_R0 = r0;
+        Av1_Enc_Wr_C0 = c0;
+        var e0 = Av1_Enc_Wr_Evals;
+        var j = av1_enc_wr_search(0, 0, 0, 0, 0, 0, 0, 0, r0, c0, hp, &lim, &mv);
+        var er = load64(&mv + AV1MV_ROW) - r0;
+        var ec = load64(&mv + AV1MV_COL) - c0;
+        if ((er != 0) || (ec != 0)) { moved = moved + 1; }
+        # a step without high precision is two eighth samples: an even start ends even
+        if ((hp == 0) && (((er & 1) != 0) || ((ec & 1) != 0))) { bad_shape = bad_shape + 1; }
+        sdr = sdr + er;
+        sdc = sdc + ec;
+        sad = sad + wr_abs(er) + wr_abs(ec);
+        sw = sw + j;
+        if (i < 16) {
+            var w4[32];   # 32 bytes: 4 i64, the script's first searches
+            wr_first_search(i, &w4);
+            store64(&first + (i * 8), ((er == load64(&w4)) && (ec == load64(&w4 + 8)) && (j == load64(&w4 + 16))
+                && ((Av1_Enc_Wr_Evals - e0) == load64(&w4 + 24))));
+        }
+        i = i + 1;
+    }
+    Av1_Enc_Wr_Tbl = 0;
+    assert_eq(moved, 2446, "3000 searches: 2446 moved off the start (the script's count)");
+    assert_eq(sdr, 69, "...the rows moved, summed");
+    assert_eq(sdc, 0 - 405, "...the columns moved, summed");
+    assert_eq(sad, 10770, "...|rows| + |columns| moved, summed");
+    assert_eq(sw, 1058371, "...the weights they end at, summed");
+    assert_eq(Av1_Enc_Wr_Evals - ev0, 35445, "...the vectors they weigh, summed (the neighbour masks)");
+    assert_eq(bad_shape, 0, "without high precision every search stays in quarter samples");
+    var k = 0;
+    while (k < 16) {
+        assert(load64(&first + (k * 8)) == 1, "the script's first searches, one by one (row, column, weight, weighed)");
+        k = k + 1;
+    }
+}
+# warp_refine_ref.py's first 16 searches: end row - r0, end col - c0, weight, vectors weighed
+fn wr_first_search(i, out): i64 {
+    var t[512];   # 512 bytes: 16 x 4 i64
+    var v = &t;
+    store64(v + 0, 0 - 6); store64(v + 8, 8); store64(v + 16, 58); store64(v + 24, 26);
+    store64(v + 32, 2); store64(v + 40, 0 - 2); store64(v + 48, 0); store64(v + 56, 7);
+    store64(v + 64, 0); store64(v + 72, 2); store64(v + 80, 0); store64(v + 88, 6);
+    store64(v + 96, 2); store64(v + 104, 2); store64(v + 112, 100); store64(v + 120, 11);
+    store64(v + 128, 0); store64(v + 136, 0); store64(v + 144, 354); store64(v + 152, 5);
+    store64(v + 160, 0 - 2); store64(v + 168, 0 - 4); store64(v + 176, 54); store64(v + 184, 23);
+    store64(v + 192, 0); store64(v + 200, 3); store64(v + 208, 52); store64(v + 216, 13);
+    store64(v + 224, 0); store64(v + 232, 1); store64(v + 240, 453); store64(v + 248, 8);
+    store64(v + 256, 0 - 5); store64(v + 264, 0 - 3); store64(v + 272, 783); store64(v + 280, 22);
+    store64(v + 288, 0 - 1); store64(v + 296, 5); store64(v + 304, 51); store64(v + 312, 23);
+    store64(v + 320, 0 - 1); store64(v + 328, 2); store64(v + 336, 54); store64(v + 344, 14);
+    store64(v + 352, 0); store64(v + 360, 0); store64(v + 368, 1001); store64(v + 376, 5);
+    store64(v + 384, 4); store64(v + 392, 2); store64(v + 400, 61); store64(v + 408, 14);
+    store64(v + 416, 0); store64(v + 424, 0); store64(v + 432, 733); store64(v + 440, 5);
+    store64(v + 448, 0 - 1); store64(v + 456, 0); store64(v + 464, 0); store64(v + 472, 8);
+    store64(v + 480, 7); store64(v + 488, 0 - 1); store64(v + 496, 55); store64(v + 504, 26);
+    dr_copy(out, v + (i * 32), 32);
+    return 0;
+}
+
+# ---- the variance, on the script's 600 blocks ----
+fn wr_first_var(i): i64 {
+    if (i == 0) { return 685; }
+    if (i == 1) { return 5809; }
+    if (i == 2) { return 11; }
+    if (i == 3) { return 5436258; }
+    if (i == 4) { return 2816; }
+    if (i == 5) { return 44659834; }
+    if (i == 6) { return 674; }
+    if (i == 7) { return 23695804; }
+    if (i == 8) { return 43; }
+    if (i == 9) { return 5368775; }
+    if (i == 10) { return 21; }
+    if (i == 11) { return 22; }
+    if (i == 12) { return 1; }
+    if (i == 13) { return 368; }
+    if (i == 14) { return 3; }
+    return 1;
+}
+fn test_wr_variance() {
+    Wr_X = 23;
+    var e = 0;
+    var f8 = dr_frame_new(128, 128, 1, 1, 1, 8, 8, &e);
+    var f10 = dr_frame_new(128, 128, 1, 1, 1, 10, 8, &e);
+    var f12 = dr_frame_new(128, 128, 1, 1, 1, 12, 8, &e);
+    var pred = dr_alloc(128 * 128 * 8);
+    assert((f8 != 0) && (f10 != 0) && (f12 != 0) && (pred != 0), "frames");
+    var sum = 0;
+    var wsum = 0;
+    var first_ok = 1;
+    var i = 0;
+    while (i < 600) {
+        var k = wr_d() % 17;
+        var w = wr_w(k);
+        var h = wr_h(k);
+        var bd = 8 + (2 * (wr_d() % 3));
+        var kind = wr_d() % 3;
+        var f = f8;
+        if (bd == 10) { f = f10; }
+        if (bd == 12) { f = f12; }
+        var top = (1 << bd) - 1;
+        var y = 0;
+        while (y < h) {
+            var x = 0;
+            while (x < w) {
+                var sv = wr_d() % (1 << bd);
+                var pv = 0;
+                if (kind == 0) { pv = wr_d() % (1 << bd); }
+                if (kind == 1) { pv = av1_clip3(0, top, (sv + (wr_d() % 33)) - 16); }
+                if (kind == 2) { pv = av1_clip3(0, top, (sv + (wr_d() % 3)) - 1); }
+                dr_frame_set(f, 0, x, y, sv);
+                store64(pred + (((y * w) + x) * 8), pv);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        var v = av1_enc_wr_variance(f, pred, 0, 0, w, h, bd);
+        sum = sum + v;
+        wsum = wsum + ((i + 1) * v);
+        if ((i < 16) && (v != wr_first_var(i))) { first_ok = 0; }
+        i = i + 1;
+    }
+    assert_eq(sum, 6469316743, "600 blocks: the variances libaom's aom_[highbd_]variance returns, summed");
+    assert_eq(wsum, 1940425426017, "...weighted by position");
+    assert(first_ok == 1, "...the first 16 one by one");
+    # the visible part only: a 16x16 block whose last 4 columns and rows lie past a 12x12 plane is the 12x12 block's
+    var g = dr_frame_new(12, 12, 1, 1, 1, 8, 8, &e);
+    var p16 = dr_alloc(16 * 16 * 8);
+    var p12 = dr_alloc(12 * 12 * 8);
+    var y2 = 0;
+    while (y2 < 16) {
+        var x2 = 0;
+        while (x2 < 16) {
+            var sv2 = (x2 * 13) + (y2 * 7);
+            var pv2 = sv2 + ((x2 * y2) % 5);
+            if ((x2 < 12) && (y2 < 12)) {
+                dr_frame_set(g, 0, x2, y2, sv2);
+                store64(p12 + (((y2 * 12) + x2) * 8), pv2);
+            }
+            store64(p16 + (((y2 * 16) + x2) * 8), pv2 + 50);   # past the plane: must not count
+            if ((x2 < 12) && (y2 < 12)) { store64(p16 + (((y2 * 16) + x2) * 8), pv2); }
+            x2 = x2 + 1;
+        }
+        y2 = y2 + 1;
+    }
+    assert_eq(av1_enc_wr_variance(g, p16, 0, 0, 16, 16, 8), av1_enc_wr_variance(g, p12, 0, 0, 12, 12, 8),
+      "a block past the plane's edge: the variance of its visible samples");
+    assert(av1_enc_wr_variance(g, p12, 0, 0, 12, 12, 8) > 0, "...which is not 0 here");
+    # the clamp (libaom: 0): 12 bits, the prediction 20 below the source on 25 samples and 19 below on 39 — sse rounds
+    # to 94 and the sum to -78, and 94 - 78^2 / 64 is -1
+    var y3 = 0;
+    while (y3 < 8) {
+        var x3 = 0;
+        while (x3 < 8) {
+            dr_frame_set(f12, 0, x3, y3, 2048);
+            var dd = 19;
+            if (((y3 * 8) + x3) < 25) { dd = 20; }
+            store64(pred + (((y3 * 8) + x3) * 8), 2048 - dd);
+            x3 = x3 + 1;
+        }
+        y3 = y3 + 1;
+    }
+    assert_eq(av1_enc_wr_variance(f12, pred, 0, 0, 8, 8, 12), 0, "a variance libaom's rounding takes below 0: 0");
+}
+
+# ---- the limits, on the script's 2000 blocks ----
+fn test_wr_limits() {
+    Wr_X = 37;
+    var lim[32];   # 32 bytes: 4 i64
+    var s0 = 0;
+    var s1 = 0;
+    var s2 = 0;
+    var s3 = 0;
+    var ws = 0;
+    var firsts = 0;
+    var i = 0;
+    while (i < 2000) {
+        var mi_rows = 2 + (2 * (wr_d() % 100));
+        var mi_cols = 2 + (2 * (wr_d() % 100));
+        var sb128 = wr_d() % 2;
+        var k = wr_d() % 17;
+        var r = wr_d() % mi_rows;
+        var c = wr_d() % mi_cols;
+        var pr = (wr_d() % 40000) - 20000;
+        var pc = (wr_d() % 40000) - 20000;
+        av1_enc_wr_limits_at(mi_rows, mi_cols, sb128, r, c, wr_bsize(k), pr, pc, &lim);
+        s0 = s0 + load64(&lim);
+        s1 = s1 + load64(&lim + 8);
+        s2 = s2 + load64(&lim + 16);
+        s3 = s3 + load64(&lim + 24);
+        var wl = load64(&lim) + (3 * load64(&lim + 8)) + (5 * load64(&lim + 16)) + (7 * load64(&lim + 24));
+        ws = ws + ((i + 1) * wl);
+        if (i == 0) { firsts = firsts + ((load64(&lim) == (0 - 2720)) && (load64(&lim + 8) == (0 - 160))
+              && (load64(&lim + 16) == (0 - 1568)) && (load64(&lim + 24) == 3168)); }
+        if (i == 1) { firsts = firsts + ((load64(&lim) == (0 - 544)) && (load64(&lim + 8) == (0 - 544))
+              && (load64(&lim + 16) == (0 - 2624)) && (load64(&lim + 24) == (0 - 2624))); }
+        if (i == 2) { firsts = firsts + ((load64(&lim) == (0 - 1664)) && (load64(&lim + 8) == 1464)
+              && (load64(&lim + 16) == 1937) && (load64(&lim + 24) == 1937)); }
+        if (i == 3) { firsts = firsts + ((load64(&lim) == 9552) && (load64(&lim + 8) == 9552)
+              && (load64(&lim + 16) == 11741) && (load64(&lim + 24) == 11741)); }
+        i = i + 1;
+    }
+    assert_eq(s0, 637202, "2000 blocks: row_min summed (libaom's av1_set_mv_limits + av1_set_subpel_mv_search_range)");
+    assert_eq(s1, 3675556, "...row_max");
+    assert_eq(s2, 976576, "...col_min");
+    assert_eq(s3, 3798188, "...col_max");
+    assert_eq(ws, 43020144712, "...weighted by position");
+    assert_eq(firsts, 4, "...the first 4 one by one");
+    # frames to 6000 samples, where MV_UPP - 1 binds
+    Wr_X = 43;
+    s0 = 0;
+    s1 = 0;
+    s2 = 0;
+    s3 = 0;
+    ws = 0;
+    var at_upp = 0;
+    i = 0;
+    while (i < 500) {
+        var mr2 = 2 + (2 * (wr_d() % 1500));
+        var mc2 = 2 + (2 * (wr_d() % 1500));
+        var sb2 = wr_d() % 2;
+        var k2 = wr_d() % 17;
+        var r2 = wr_d() % mr2;
+        var c2 = wr_d() % mc2;
+        var pr2 = (wr_d() % 40000) - 20000;
+        var pc2 = (wr_d() % 40000) - 20000;
+        av1_enc_wr_limits_at(mr2, mc2, sb2, r2, c2, wr_bsize(k2), pr2, pc2, &lim);
+        s0 = s0 + load64(&lim);
+        s1 = s1 + load64(&lim + 8);
+        s2 = s2 + load64(&lim + 16);
+        s3 = s3 + load64(&lim + 24);
+        var wl = load64(&lim) + (3 * load64(&lim + 8)) + (5 * load64(&lim + 16)) + (7 * load64(&lim + 24));
+        ws = ws + ((i + 1) * wl);
+        if ((load64(&lim + 8) == 16383) || (load64(&lim + 24) == 16383)) { at_upp = at_upp + 1; }
+        i = i + 1;
+    }
+    assert_eq(s0, 0 - 2599161, "500 frames to 6000 samples: row_min summed");
+    assert_eq(s1, 2092075, "...row_max");
+    assert_eq(s2, 0 - 2186835, "...col_min");
+    assert_eq(s3, 2358250, "...col_max");
+    assert_eq(ws, 1793897717, "...weighted by position");
+    assert_eq(at_upp, 150, "...150 of them at MV_UPP - 1");
+    # the tile's form takes the frame's MI grid and the sequence's superblock size: a 64x128 block at the top of a
+    # 128x128-superblock frame, where the 64-superblock border (96) would bind and 160 does not
+    var e = 0;
+    var lw[32];   # 32 bytes: 4 i64
+    var la[32];   # 32 bytes: 4 i64
+    var sb = 0;
+    while (sb < 2) {
+        var sq = av1_seq_init(256, 192, 8, 0, 1, 1, &e);
+        store64(sq + AV1_SEQ_SB128, sb);
+        var fh = av1_fh_init_key(sq, 60, &e);
+        var tile = dr_alloc(AV1TILE_SIZE);
+        store64(tile + AV1TILE_FH, fh);
+        store64(tile + AV1TILE_SEQ, sq);
+        av1_enc_wr_limits(tile, 0, 16, 13, 40, 0 - 24, &lw);
+        av1_enc_wr_limits_at(av1_fh_mi_rows(fh), av1_fh_mi_cols(fh), sb, 0, 16, 13, 40, 0 - 24, &la);
+        assert((load64(&lw) == load64(&la)) && (load64(&lw + 8) == load64(&la + 8))
+          && (load64(&lw + 16) == load64(&la + 16)) && (load64(&lw + 24) == load64(&la + 24)),
+          "the tile's limits: its frame's MI grid and its sequence's superblock size");
+        sb = sb + 1;
+    }
+    av1_enc_wr_limits_at(48, 64, 0, 0, 16, 13, 40, 0 - 24, &lw);
+    av1_enc_wr_limits_at(48, 64, 1, 0, 16, 13, 40, 0 - 24, &la);
+    assert(load64(&lw) != load64(&la), "...where the superblock size moves row_min (the case can see it)");
+}
+
+# ---- the rate's cost, on the script's 2000 cases ----
+fn wr_first_rate(i): i64 {
+    if (i == 0) { return 81931; }
+    if (i == 1) { return 6705; }
+    if (i == 2) { return 116860; }
+    if (i == 3) { return 31557; }
+    if (i == 4) { return 77633; }
+    if (i == 5) { return 101237; }
+    if (i == 6) { return 29740; }
+    return 44596;
+}
+fn test_wr_rate() {
+    Wr_X = 41;
+    var sum = 0;
+    var wsum = 0;
+    var first_ok = 1;
+    var i = 0;
+    while (i < 2000) {
+        var small = (wr_d() % 8) == 0;
+        var bits = wr_d() % 40000;
+        var rdm = 0;
+        if (small) { rdm = 1 + (wr_d() % 200); } else { rdm = 1 + (wr_d() % 8000000); }
+        var v = av1_enc_wr_mv_cost(bits, rdm);
+        sum = sum + v;
+        wsum = wsum + ((i + 1) * v);
+        if ((i < 8) && (v != wr_first_rate(i))) { first_ok = 0; }
+        i = i + 1;
+    }
+    assert_eq(sum, 130836649, "2000 rates: libaom's mv_err_cost, summed");
+    assert_eq(wsum, 134976424632, "...weighted by position");
+    assert(first_ok == 1, "...the first 8 one by one");
+}
+
+# ---- the encoder ----
+# a triangle wave of period 2 p at t (t >= 0), 0..p
+fn wr_tri(t, p): i64 {
+    var m = t % (2 * p);
+    if (m > p) { return (2 * p) - m; }
+    return m;
+}
+# the texture at (X, Y) in 1/16 samples (offset to stay positive), plane p, depth bd: two triangle waves and a slow
+# bowl, smooth enough that a warp of it predicts a warp of it
+fn wr_tex(p, X, Y, bd): i64 {
+    var x = X + 8192;
+    var y = Y + 8192;
+    var v = 50 + ((wr_tri(x, 23 * 16) * 70) / (23 * 16)) + ((wr_tri(y + (x / 3), 17 * 16) * 60) / (17 * 16));
+    if (p > 0) { v = 70 + (p * 30) + ((wr_tri(x + y, 29 * 16) * 50) / (29 * 16)); }
+    return av1_clip3(0, 255, v) << (bd - 8);
+}
+# a w x h picture of the texture, zoomed by z / 1024 and turned by a / 1024 (radians, near enough) about (0, 0) and
+# moved by (tx, ty) sixteenth samples: sample (x, y) is the texture at ( z x - a y, a x + z y ) / 1024 + t
+fn wr_pic(w, h, np, subx, suby, bd, z, a, tx, ty): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, np, subx, suby, bd, 8, &e);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < np) {
+        var sx = 0;
+        var sy = 0;
+        if (p > 0) {
+            sx = subx;
+            sy = suby;
+        }
+        var pw = dr_frame_plane_width(f, p);
+        var ph = dr_frame_plane_height(f, p);
+        var y = 0;
+        while (y < ph) {
+            var x = 0;
+            while (x < pw) {
+                var lx = (x << sx) * 16;
+                var ly = (y << sy) * 16;
+                var X = (((z * lx) - (a * ly)) / 1024) + tx;
+                var Y = (((a * lx) + (z * ly)) / 1024) + ty;
+                dr_frame_set(f, p, x, y, wr_tex(p, X, Y, bd));
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+fn wr_same(a, b): i64 {
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+# two pictures — the texture, then it zoomed, turned and moved — through one encoder at q deciding decide in blocks
+# from 8x8, decoded by a streaming decoder: 0 when both decode to the encoder's reconstructions, else the step that
+# failed. The refinement's counts are left in Av1_Enc_Wr_*.
+fn wr_run(w, h, np, subx, suby, bd, sb128, q, decide): i64 {
+    Av1_Enc_Wr_Calls = 0;
+    Av1_Enc_Wr_Evals = 0;
+    Av1_Enc_Wr_Moved = 0;
+    Av1_Enc_Wr_Trials = 0;
+    Av1_Enc_Wr_Won = 0;
+    Av1_Enc_Wr_Unfit = 0;
+    var e = 0;
+    var enc = av1_encoder_new(q, 3, sb128, decide, &e);
+    if (enc == 0) { return 1; }
+    var dec = av1_decoder_new(0);
+    if (dec == 0) { return 2; }
+    var k = 0;
+    while (k < 2) {
+        var src = wr_pic(w, h, np, subx, suby, bd, 1024, 0, 0, 0);
+        if (k == 1) { src = wr_pic(w, h, np, subx, suby, bd, 1046, 41, 21, 0 - 13); }
+        if (src == 0) { return 3; }
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(enc, src, &len, &rec, &e);
+        if (tu == 0) { return 4; }
+        var de = 0;
+        var out = av1_decoder_decode(dec, tu, len, &de);
+        if ((out == 0) || (de != DR_OK)) { return 5; }
+        if (wr_same(out, rec) == 0) { return 6; }
+        k = k + 1;
+    }
+    return 0;
+}
+# av1_enc_wr_won on built records: a decision is a refined one exactly when it is a single-reference NEWMV local warp
+# at a vector no NEWMV candidate of its reference has
+fn wr_cand(p, ref, mode, mvr, mvc, mm): i64 {
+    memset(p, 0, AV1ENC_CAND_W);
+    store64(p + AV1ENCC_REF, ref);
+    store64(p + AV1ENCC_MODE, mode);
+    store64(p + AV1ENCC_MVR, mvr);
+    store64(p + AV1ENCC_MVC, mvc);
+    store64(p + AV1ENCC_REF1, AV1_REF_NONE);
+    store64(p + AV1ENCC_MM, mm);
+    return 0;
+}
+fn test_wr_won() {
+    var cand = dr_alloc(4 * AV1ENC_CAND_W);
+    var out = dr_alloc(AV1ENC_CAND_W);
+    wr_cand(cand, AV1_LAST_FRAME, AV1_NEWMV, 10, 20, AV1_MM_SIMPLE);
+    wr_cand(cand + AV1ENC_CAND_W, AV1_LAST_FRAME, AV1_NEARESTMV, 12, 20, AV1_MM_SIMPLE);
+    wr_cand(cand + (2 * AV1ENC_CAND_W), AV1_GOLDEN_FRAME, AV1_NEWMV, 11, 20, AV1_MM_SIMPLE);
+    wr_cand(out, AV1_LAST_FRAME, AV1_NEWMV, 11, 20, AV1_MM_LOCALWARP);
+    assert_eq(av1_enc_wr_won(cand, 3, out), 1, "a NEWMV local warp at a vector no NEWMV of its reference has: refined");
+    wr_cand(out, AV1_LAST_FRAME, AV1_NEWMV, 10, 20, AV1_MM_LOCALWARP);
+    assert_eq(av1_enc_wr_won(cand, 3, out), 0, "...at a NEWMV candidate's vector: not");
+    wr_cand(out, AV1_GOLDEN_FRAME, AV1_NEWMV, 11, 20, AV1_MM_LOCALWARP);
+    assert_eq(av1_enc_wr_won(cand, 3, out), 0, "...at another reference's NEWMV vector, off that reference: not");
+    wr_cand(out, AV1_LAST_FRAME, AV1_NEWMV, 12, 20, AV1_MM_LOCALWARP);
+    assert_eq(av1_enc_wr_won(cand, 3, out), 1, "...at a NEARESTMV candidate's vector: refined (only NEWMVs count)");
+    wr_cand(out, AV1_LAST_FRAME, AV1_NEARESTMV, 13, 20, AV1_MM_LOCALWARP);
+    assert_eq(av1_enc_wr_won(cand, 3, out), 0, "a NEARESTMV local warp: not");
+    wr_cand(out, AV1_LAST_FRAME, AV1_NEWMV, 13, 20, AV1_MM_SIMPLE);
+    assert_eq(av1_enc_wr_won(cand, 3, out), 0, "a NEWMV without the warp: not");
+    wr_cand(out, AV1_LAST_FRAME, AV1_NEWMV, 13, 20, AV1_MM_OBMC);
+    assert_eq(av1_enc_wr_won(cand, 3, out), 0, "a NEWMV with OBMC: not");
+    wr_cand(out, AV1_LAST_FRAME, AV1_NEWMV, 13, 20, AV1_MM_LOCALWARP);
+    store64(out + AV1ENCC_REF1, AV1_GOLDEN_FRAME);
+    assert_eq(av1_enc_wr_won(cand, 3, out), 0, "a compound decision: not");
+}
+
+var Wr_Base = 0;   # MOTION | REFS | MOTION_MODE | INTER_PARTITION | HP
+fn test_wr_encoder() {
+    Wr_Base = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_MOTION_MODE | AV1ENC_DECIDE_INTER_PARTITION
+    | AV1ENC_DECIDE_HP;
+    var d = Wr_Base | AV1ENC_DECIDE_WARP_REFINE;
+    Av1_Enc_Mm_Verify = 1;
+    Av1_Enc_Mm_Bad = 0;
+    Av1_Enc_Mm_Dec = 0;
+    assert_eq(wr_run(96, 80, 3, 1, 1, 8, 0, 60, d), 0, "q60 (eighth samples), 4:2:0: both decode to the recon");
+    assert(Av1_Enc_Wr_Calls > 0, "...the refinement ran");
+    assert(Av1_Enc_Wr_Moved > 0, "...moved vectors");
+    assert(Av1_Enc_Wr_Trials > 0, "...trialled them");
+    assert(Av1_Enc_Wr_Won > 0, "...and decisions took them");
+    assert(Av1_Enc_Wr_Evals > Av1_Enc_Wr_Calls, "...weighing more than each start");
+    assert(Av1_Enc_Mm_Dec > 0, "...the decisions were checked");
+    assert_eq(Av1_Enc_Mm_Bad, 0, "...the checks: no candidate costs less, each weight its parts, the coded predictor");
+    assert_eq(Av1_Enc_Wr_Unfit, 0, "...and no refinement starts or ends at a vector whose warp does not fit");
+    var won60 = Av1_Enc_Wr_Won;
+    # without allow_high_precision_mv (qindex 128 and up): quarter-sample steps; an odd vector would not decode
+    Av1_Enc_Mm_Bad = 0;
+    assert_eq(wr_run(96, 80, 3, 1, 1, 8, 0, 160, d), 0, "q160 (no high precision): both decode to the reconstruction");
+    assert((Av1_Enc_Wr_Moved > 0) && (Av1_Enc_Wr_Won > 0), "...the refinement moved vectors and decisions took them");
+    assert_eq(Av1_Enc_Mm_Bad, 0, "...the checks hold");
+    assert_eq(Av1_Enc_Wr_Unfit, 0, "...no unfit vector");
+    # the bit alone, or without the motion modes, refines nothing
+    assert_eq(wr_run(96, 80, 3, 1, 1, 8, 0, 60, Wr_Base), 0, "without the bit: decodes");
+    assert_eq(Av1_Enc_Wr_Calls + Av1_Enc_Wr_Won, 0, "...and refines nothing");
+    assert_eq(wr_run(96, 80, 3, 1, 1, 8, 0, 60, d & (0 - 1 - AV1ENC_DECIDE_MOTION_MODE)), 0,
+      "the bit without the motion modes: decodes");
+    assert_eq(Av1_Enc_Wr_Calls, 0, "...and refines nothing (no local warp is tried)");
+    Av1_Enc_Mm_Verify = 0;
+    assert(won60 > 0, "the q60 encode's refined decisions");
+}
+fn wr_fmt_case(w, h, np, subx, suby, bd, sb128): i64 {
+    var r = wr_run(w, h, np, subx, suby, bd, sb128, 60, Wr_Base | AV1ENC_DECIDE_WARP_REFINE);
+    if (r != 0) { return r; }
+    if (Av1_Enc_Wr_Trials == 0) { return 20; }
+    if (Av1_Enc_Wr_Unfit != 0) { return 21; }
+    return 0;
+}
+fn test_wr_formats() {
+    assert_eq(wr_fmt_case(64, 64, 3, 0, 0, 10, 0), 0, "4:4:4 10-bit: refined trials, decodes to the reconstruction");
+    assert_eq(wr_fmt_case(64, 48, 3, 1, 0, 12, 0), 0, "4:2:2 12-bit");
+    assert_eq(wr_fmt_case(64, 48, 1, 1, 1, 8, 0), 0, "monochrome");
+    assert_eq(wr_fmt_case(91, 59, 3, 1, 1, 8, 0), 0, "4:2:0 91x59 (blocks past the edge)");
+    assert_eq(wr_fmt_case(80, 64, 3, 1, 1, 8, 1), 0, "4:2:0 in 128x128 superblocks");
+}
+
+fn test_wr_refusal() {
+    var e = 0;
+    assert(av1_encoder_new(40, 6, 0, AV1ENC_DECIDE_WARP_REFINE, &e) != 0, "decide 8388608 (the refinement) accepted");
+    assert_eq(av1_encoder_new(40, 6, 0, 16777216, &e), 0, "decide 16777216 (no such decision) refused");
+    assert_eq(e, DR_ERR_BOUNDS, "...BOUNDS");
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (av1_tables_init() != DR_OK) { return 1; }
+    test_group("the search, held to libaom's av1_refine_warped_mv (scripts/refs/warp_refine_ref.py)");
+    test_wr_search();
+    test_group("the variance, held to libaom's aom_[highbd_]variance");
+    test_wr_variance();
+    test_group("the vector limits, held to libaom's av1_set_mv_limits + av1_set_subpel_mv_search_range");
+    test_wr_limits();
+    test_group("the rate's cost, held to libaom's mv_err_cost");
+    test_wr_rate();
+    test_group("a refined decision, on built records");
+    test_wr_won();
+    test_group("the encoder: refined local warps tried and taken, the invariants, nothing without the bit");
+    test_wr_encoder();
+    test_group("every format, depth and superblock size decodes to its reconstruction");
+    test_wr_formats();
+    test_group("the refusals");
+    test_wr_refusal();
+    return assert_summary();
+}

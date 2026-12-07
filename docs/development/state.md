@@ -8,8 +8,30 @@
 
 **0.8.10 in progress** (bite 1 committed 2026-12-03 as `c1d2538`, bite 2 as `dd9f5cf`, bite 3 as `9e7fc14`, bite
 4 as `6adc98c`, bite 5 as `6eb8572`, bite 6 as `c3f7d57`, bite 7 as `ee1f2ff`, bite 8 as `21b2c14` and bite 9 as
-`5a1dce2` (their gates filled in afterwards); bite 10 landed 2026-12-06, uncommitted until the user commits; no version
-bump; outcome: a target bitrate is HIT, roadmap table).
+`5a1dce2` (their gates filled in afterwards); bite 10 as `9166962` + `85509f7`; the conformance runner and bite 11
+landed 2026-12-06, uncommitted until the user commits; no version bump; outcome: a target bitrate is HIT, roadmap
+table).
+- **The conformance runner** (`scripts/conformance.sh`): `CONFORMANCE_JOBS=N` cases at a time (default the core
+  count), each in a directory of its own (`build/conformance/par/cK`), printed in the script's order with its counts
+  added as the cases before it finish — a parallel run prints a serial run's lines; `CONFORMANCE_ONLY=<ERE>` runs only
+  the cases whose name (function and arguments) matches; `CONFORMANCE_LIST=1` lists the names (with a filter, the ones
+  it would run). `rdcase`'s curve reuse moved to files and waits for the case computing the curve; the OOM section, the
+  generated corpus and the committed reproducers' header group run in the script's shell (`M`); the header tail waits
+  for every case before it (`B`). A case that does not finish is REGRESSED; timeouts are three times longer at N > 1.
+  895 steps. On an export of `85509f7` an unfiltered run 16 at a time printed exactly the serial run's 1,820 lines
+  (8777/0/0/0) in 63 min, against 241 serially (that run shared the machine with bite 11's tests for part of it).
+- Bite 11, **a local warp's NEWMV refined** (`AV1ENC_DECIDE_WARP_REFINE`, 8388608, with the motion modes; everything
+  is 16777215; in `src/av1_enc.cyr`, `av1_enc_wr*`): libaom's `av1_refine_warped_mv` (a diamond of eighth samples, a
+  quarter without high precision, at most 8 steps; each vector weighed by its warp's luma variance plus `mv_err_cost`,
+  inside libaom's subpel limits) before a NEWMV's local warp is tried; the refined vector trialled beside the unrefined
+  and kept by RD. `scripts/refs/warp_refine_ref.py` holds the loop (its text extracted from libaom's `mcomp.c`), the
+  variance, the limits and `mv_err_cost` to libaom's own code: 8101 cases equal. −3.42% on the acceptance clip, −0.32%
+  bus, −0.42% soccer, −0.11% the testsrc2 pan (libaom's own −3.32% / −0.33% / −0.22%). Suite `av1_enc_wr` 82; 44
+  mutants, 36 killed, 8 survivors classified (CHANGELOG). enc-check `WARPREF ... unfit=` (0 the only right answer).
+  Gates: make test 60 suites 40,212 (750 s; `av1_enc_wr` alone 12 s, 0.06 GB); fuzz 7,429; bench / vet / lint /
+  fmt / version-check / distlib --check OK; dist regenerated; conformance 8915/0/0/0 in 81 min, 16 at a time (+138:
+  +76 the eleven refinement cases, +62 the two RD cases); RD −3.42 / −0.11 against −2.5 / 0; acceptance natural
+  +5.10% / −35.44%, testsrc2 −6.72% / −70.59%.
 - Bite 10, **the trellis** (`AV1ENC_DECIDE_TRELLIS`, 4194304; everything is 8388607; new module
   `src/av1_enc_trellis.cyr`): libaom's FP quantizer (the nearest level) and `av1_optimize_txb` on every transform block
   of every frame but a lossless one, in every RD trial, at libaom's good-quality settings, each symbol costed by the
@@ -21,8 +43,9 @@ bump; outcome: a target bitrate is HIT, roadmap table).
   cause open. libaom's speed-6 arrangement (final pass only) −1.54% / +0.66%. Suite `av1_enc_trellis` 153; 42 mutants,
   40 killed, 1 equivalent, 1 held by conformance (the natural RD bar). Next: "WORK TO BE DONE" under In-flight / next.
   Gates: make test 59 suites 40,130 (707 s; `av1_enc_trellis` alone 45 s, 0.15 GB); fuzz 7,429; bench / vet / lint /
-  fmt / version-check / distlib --check OK; dist regenerated; conformance NOT RUN in full (handed off: the eleven
-  trellis cases ran alone and pass; the RD cases measured outside it, −3.73 / +1.31 against −3 / +2).
+  fmt / version-check / distlib --check OK; dist regenerated; conformance 8777/0/0/0 in 241 min, run the session
+  after (+138: +76 the eleven trellis cases, +62 the two RD cases; part of it beside bite 11's tests, so the time
+  overstates); RD −3.73 / +1.31 against −3 / +2; acceptance natural +8.55% / −33.49%, testsrc2 −6.68% / −70.76%.
 - Bite 9, **the natural-motion gap measured on libaom, and eighth-sample motion vectors** (`AV1ENC_DECIDE_HP`, 2097152;
   everything is 4194303). `scripts/departures.py` (+ `departures-libaom.patch`, switches on a copy of ref/aom) puts
   libaom's good-quality speed 6 through drishti's departures one at a time on six natural clips: with all of them libaom
@@ -2165,43 +2188,34 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > trellis −2.86% mean over six natural clips, eighth-sample vectors −2.28%, a local warp's NEWMV searched again −1.41%,
 > global motion −1.16%), then closed where the measurement points: ~~eighth-sample vectors~~ (done, bite 9),
 > ~~the trellis~~ (done, bite 10: −3.25% to −4.11% on natural clips; +1.31% on the testsrc2 pan, where libaom's own
-> trellis gains — chroma loses 0.45 dB at equal bytes, cause open).
+> trellis gains — chroma loses 0.45 dB at equal bytes, cause open), ~~a local warp's NEWMV searched again~~ (done,
+> bite 11: libaom's `av1_refine_warped_mv`, −3.42% on the acceptance clip, −0.32% bus, −0.42% soccer, −0.11% the
+> testsrc2 pan — what libaom's own refinement gives on each).
 >
-> **WORK TO BE DONE — the handoff after 0.8.10 bite 10 (2026-12-06).** Bite 10's code is committed (`9166962`); its RD
-> and acceptance cases, docs and `dist` were left uncommitted in the working tree for the user to commit. In order:
+> **WORK TO BE DONE — after the conformance runner and 0.8.10 bite 11 (2026-12-06).** Bite 10's handoff list is done
+> through its item 3: the runner (`CONFORMANCE_JOBS` / `CONFORMANCE_ONLY` / `CONFORMANCE_LIST`), bite 10's full
+> `make conformance` (serial, on an export of `85509f7`: 8777/0/0/0), and bite 11 (a local warp's NEWMV refined).
+> The runner is confirmed: on the same export, 16 at a time printed exactly the serial run's 1,820 lines, in 63 min
+> against 241. Bite 11's full gate is 8915/0/0/0 in 81 min. All uncommitted until the user commits. In order:
 >
-> 1. **Make `scripts/conformance.sh` filterable and parallel** (the user asked for this: a bite's gate takes 3-4 h).
->    It runs one case at a time on one core, and cases cannot run side by side because every one writes the same
->    fixed paths (`build/enc-input.yuv`, `build/enc-input.cfg`, `build/enc-out.ivf`, `build/conformance-out-*.yuv`,
->    the harness programs' I/O contract). (a) A case / section filter, e.g. `CONFORMANCE_ONLY=<regex>`, plus a mode
->    listing every case name, with `finish` and the matched / regressed summary still correct for a filtered run.
->    (b) Each case in a work directory of its own (the programs read and write relative `build/` paths, so a cwd per
->    case with its own `build/` and the binaries), cases through a bounded job pool (`CONFORMANCE_JOBS`, default the
->    core count, 16 here), each case's output and counts merged back in the original order. `rdcase`'s curve memo
->    (`RD_MEMO`) must stay correct: a case reusing another's curve waits for it, or the memo moves to files. Done = an
->    unfiltered parallel run gives exactly a serial run's matched / known-gap / regressed / skipped counts and the same
->    per-case lines (the two runs one after the other, never beside `make test`), the wall time measured, Gates below
->    and the CHANGELOG updated, `make lint` / `fmt-check` green. Until then the memory "run single conformance cases"
->    describes a scratch runner for chosen cases.
-> 2. **Bite 10's full `make conformance`** (not yet run: stopped to hand off). Launch it as a tracked background task,
->    stdin closed and an outer `timeout`, never beside `make test`. Expect 0 regressed. New since bite 9's 8639 matched:
->    the eleven `ENCTR_CASES`; two RD cases, `rd420np_176x144:-3:2883583:3:7077887:3` and
->    `rd420p_176x144:2:2883583:3:7077887:3` (measured outside it: −3.73% and +1.31%); and the acceptance cases moved to
->    7077887 (they reuse those curves). Then replace bite 10's "make conformance: not run in full" gate lines here and
->    in the CHANGELOG with the matched count (explain the change from 8639 as bite 9's entry does), the time, and the
->    acceptance values (natural pictures and testsrc2 against `aomenc --cpu-used=8` and `--rt --cpu-used=8`).
-> 3. **A local warp's NEWMV searched again** (libaom `av1_refine_warped_mv`; bite 9's `scripts/departures.py`
->    measured −1.41% mean, −3.32% on the acceptance clip), as bites 9 and 10 were done (`docs/guides/verification.md`):
->    derived from the spec and libaom, known answers from a `scripts/refs` reference held to libaom's compiled code
->    where possible, mutation-verified with a canary, each new conformance case run alone before any full run, BD
->    measured deciding everything on the acceptance clip, bus, soccer and the testsrc2 pan.
-> 4. **Global motion** (−1.16% mean on libaom, −3.66% on a bus pan).
-> 5. **The acceptance section's natural-picture bar re-set** to what drishti then measures against `aomenc
->    --cpu-used=8` (the roadmap's last 0.8.10 item; AV1 closes by 0.8.11).
-> 6. **Open question, measure before fixing:** why the trellis costs +1.31% on the testsrc2 pan where libaom's own
+> 1. **Global motion** (bite 9 measured −1.16% mean on libaom, −3.66% on a bus pan) — the next bite, done as bites 9-11
+>    were (`docs/guides/verification.md`): derived from the spec and libaom (`av1/encoder/global_motion*.c`; the header
+>    writer already codes every GM type, `HDR_CENSUS_UNREACHED` lists gm_translation / gm_affine as unreached), known
+>    answers from a `scripts/refs` reference held to libaom's compiled code where possible, mutation-verified with a
+>    canary, each new conformance case run alone first (`CONFORMANCE_ONLY`), BD measured deciding everything on the
+>    acceptance clip, bus, soccer and the testsrc2 pan. Its bit is 16777216 (everything becomes 33554431; the seven
+>    suites' refusal bound moves to 33554432; intercase's `_d` token takes up to 8 digits).
+> 2. **The acceptance section's natural-picture bar re-set** to what drishti then measures against `aomenc
+>    --cpu-used=8` (bite 11's full run: +5.10%, bar 25; the roadmap's last 0.8.10 item; AV1 closes by 0.8.11).
+> 3. **Open question, measure before fixing:** why the trellis costs +1.31% on the testsrc2 pan where libaom's own
 >    trellis gains −0.27% (−0.76% in drishti's frame structure). The function is libaom's, block for block; chroma
 >    takes most of the loss (U and V −0.45 dB at equal bytes, q120). Not the cause: libaom's speed-6 arrangement
 >    (final pass only, +0.66%), the dead-zone start (+2.41%), libaom treating screen content differently (it does not).
+> 4. **Runner niceties, if wanted:** section headers print even when a filter selects none of their cases; `rdcase`
+>    computes a curve's five points one after another inside one case, so the RD chains (a case waits for the case
+>    whose curve it reuses) are the parallel run's critical path — measured on the comparison run, one chain is all of
+>    its 63 minutes: the natural pictures' bite-9 curve 42 minutes from minute 4, bite 10's beside it 17, then the
+>    acceptance. Splitting a curve's points into cases would shorten it.
 > 0.8.9's encoder is the base: every decision is a `decide` bit, the inter block's RD trials (`av1_enc_inter_decide`,
 > one trial per candidate through the decoder's own prediction and residual), and the frame-level searches
 > (`av1_enc_lf_pick`, `av1_enc_cdef_pick`, `av1_enc_lr_pick`) run on the decoder's own filters. Also open: drishti's
