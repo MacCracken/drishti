@@ -196,4 +196,5 @@ via a `[deps.drishti]` entry pointing at a git tag.
 
 ## License
 
-GPL-3.0-only
+GPL-3.0-only. The code drishti adapts from libaom, rav1e and dav1d, and those projects' licences, are
+listed in [`NOTICE.md`](NOTICE.md).

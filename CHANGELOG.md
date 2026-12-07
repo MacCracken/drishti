@@ -4,6 +4,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — `NOTICE.md`: the code drishti adapts from libaom, rav1e and dav1d, with those projects' licences
+
+Since 0.8.9 the encoder has adapted parts of libaom into Cyrius: the trellis, global motion, the palette search's
+arithmetic, the loop restoration search, the warp refinement and the AOM_Q ladder. The modules said so, but none
+carried libaom's notice. The user decided (2026-12-07): note libaom's use with its licence, and apply no BSD-2 terms
+to drishti, which stays GPL-3.0-only, the Cyrius adaptation included.
+
+**`NOTICE.md`** lists every adapted module and the libaom functions it follows, the test references under
+`scripts/refs/` that transcribe libaom or compile it, and `scripts/departures-libaom.patch`, with libaom's copyright
+and BSD 2-Clause text. It also covers rav1e (the Bessel follower in `src/av1_rc.cyr`), libaom's `third_party/fastfeat`
+(FAST-9 in `src/av1_enc_gm.cyr`), both of whose notices stay in those files, and dav1d, adapted only by test
+references. It says plainly that the notices are attribution and relicense nothing. The README's licence section and
+`docs/sources.md` point to it. No source file changed.
+
 ### Added — 0.8.11 bite 3: `docs/api.md`, the AV1 surface a consumer calls
 
 drishti had no API page. A consumer (tarang, tazama, jalwa, aethersafta) had to read the source comments to learn

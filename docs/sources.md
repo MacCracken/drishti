@@ -8,7 +8,8 @@ is traceable to a spec or primary reference, and so a future maintainer
 can re-derive (or audit) any of it. Entries are grouped by module
 family. Discipline: the SPEC is the derivation; implementations are
 cross-checks — multiple of them, never a single source
-(redesign-don't-reinvent).
+(redesign-don't-reinvent). Where drishti ADAPTS an implementation's code rather than
+checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's licence.
 
 ## Core (`src/drishti.cyr`, `src/bits.cyr`, `src/ivf.cyr`)
 

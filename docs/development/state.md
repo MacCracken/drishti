@@ -2221,9 +2221,11 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >    (decode against dav1d, encode against aomenc and rav1e), the arc-end audit, and the CHANGELOG, state.md, roadmap
 >    and README reconciled. **CI** passes on the 0.8.10 tag (`bf42a15`, Test step 916 s) after the `av1_enc` sweep fix;
 >    `4bb4b63`'s earlier failure (913 s) was something else, so ask for its job log if CI fails again.
-> 2. **A licence question for the user** (asked 2026-12-06, not decided): the modules transcribed from libaom (the
->    trellis, the warp refinement, global motion) carry no libaom BSD-2 notice. Global motion keeps the BSD notice of
->    libaom's `third_party/fastfeat` (Rosten), as the rate controller keeps rav1e's.
+> 2. **The licence question, DECIDED 2026-12-07 by the user:** note libaom's use with its licence, but apply no BSD-2
+>    terms: drishti stays GPL-3.0-only as a whole, the Cyrius adaptation included. `NOTICE.md` lists every module and
+>    script adapted from libaom (and rav1e, fastfeat, dav1d) with that project's licence text, as attribution; no
+>    drishti file carries a BSD header of its own. The fastfeat and rav1e notices stay where they were kept, in
+>    `src/av1_enc_gm.cyr` and `src/av1_rc.cyr`.
 > 3. **Open question, measure before fixing:** why the trellis costs +1.31% on the testsrc2 pan where libaom's own
 >    trellis gains −0.27% (−0.76% in drishti's frame structure). The function is libaom's, block for block; chroma
 >    takes most of the loss (U and V −0.45 dB at equal bytes, q120). Not the cause: libaom's speed-6 arrangement
