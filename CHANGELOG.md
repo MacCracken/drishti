@@ -4,6 +4,58 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.11 bite 2: encode-side fuzzing — random configurations, every unit decoded and compared
+
+The decode lane has been fuzzed since 0.7.118: mutated OBU streams, then mutated real streams through the streaming
+decoder. The encode lane had only its suites, and every suite chooses its own configurations. **`tests/av1_enc.fcyr`**
+(run by `make fuzz`) chooses them at random from a fixed seed, so any failure reproduces (`FZ_ONLY` runs one
+configuration alone).
+
+**What a configuration is:**
+- a size from 1x1 to 48x48, with one side under 5 one time in ten;
+- every format (monochrome, 4:2:0, 4:2:2, 4:4:4) at 8, 10 and 12 bits;
+- either superblock size, and any block size up to 128x128;
+- any qindex, with 0 one time in eight;
+- any subset of the 25 decision bits, with everything and nothing over-weighted (above 32x32 the six costly
+  searches are masked out so a configuration stays quick);
+- one to four pictures of six kinds: noise, flat, ramps, the extremes, a checker, texture;
+- fixed qindex, the AOM_Q ladder, VBR, CBR with a buffer, or CQ;
+- key frames at an interval of 1 to 3, or forced at any picture;
+- one time in four, a picture out of the stream's format (one wider, or at another bit depth) and `set_qindex(256)`
+  thrown at the encoder mid-stream.
+
+**What every configuration must hold:**
+- every call comes back: no crash, no hang, no out-of-bounds access. Memory is poisoned, so a stale pointer reads
+  0xA5.
+- every temporal unit decodes in drishti's streaming decoder to exactly the reconstruction the encoder returned;
+- at qindex 0 with a fixed qindex, every unit decodes to the source itself;
+- every refusal is `DR_ERR_BOUNDS`, and the next valid picture codes and decodes as if the refusal never happened.
+
+**Refusals:** seventeen more refusal checks, with fixed numbers:
+- `av1_encoder_new` with a qindex out of range, a block size out of range, a superblock flag out of range, or a
+  decide word at or past 33554432, or negative;
+- every setter with an argument out of range, and VBR before a target;
+- `encode` with a null picture or a null encoder;
+- after all of them, the encoder codes a picture byte for byte as a fresh encoder does.
+
+**Design:** configurations run in forked children, eight to a child, each under a 120-second alarm. A child reports
+through a shared page: configurations run, checks made, checks failed, and the first failure with its kind. Two
+reasons for the forks. An encoder and its decoder live until their process ends, because nothing is freed one object
+at a time, so 192 configurations in one process would grow without bound. And a crash or a hang is reported with its
+batch instead of ending the harness.
+
+**Canaries:** each of these turns the harness red:
+- the decoded picture compared with the source instead of the reconstruction: 435 checks fail, the first at
+  configuration 0 (kind 5, RECON);
+- a crash planted at configuration 13: "a child died or hung in the batch from configuration 8", and 189
+  configurations run;
+- a hang planted at configuration 21, with the alarm cut to 5 s: the same report for batch 16, and 186 run.
+
+**Found:** nothing. Every configuration held on the first run.
+
+**Gates:** the harness, 192 configurations and 2,068 checks in 47 s (no process past 73 MB), 5 assertions. `make fuzz` 5 harnesses, 7,434
+assertions (7,429 before). The suites are unchanged.
+
 ### Added — 0.8.11 bite 1: the encoder at every size and in every format the decode lane covers
 
 0.8.11 is the AV1 arc's last batch: round-trip clean on both lanes. The decode lane's geometry has been gated since

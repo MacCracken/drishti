@@ -1,0 +1,319 @@
+# tests/av1_enc.fcyr — AV1 ENCODE-PATH fuzz harness (0.8.11). The decode lane has been fuzzed since 0.7.118 (mutated
+# OBU streams, then mutated real streams through the streaming decoder); the encode lane had only its suites, every
+# one of which chooses its configurations. This harness chooses them at random.
+#
+# THE CONTRACT UNDER FUZZ. For any configuration the encoder accepts — a size from 1x1, every format and bit depth,
+# both superblock sizes, any block size, any qindex, any set of decisions, any rate control, key frames at any
+# interval and forced at any picture — and any picture content (noise, flat, ramps, the extremes, checkers):
+#   - every call comes back: no crash, no out-of-bounds access (memory poisoned: a stale pointer reads 0xA5), no hang;
+#   - every temporal unit decodes in drishti's own streaming decoder to exactly the reconstruction the encoder
+#     returned, and a picture coded at qindex 0 with a fixed qindex decodes to the source itself;
+#   - every argument and picture it must refuse is refused with DR_ERR_BOUNDS, and the encoder is left as it was: the
+#     next valid picture codes and decodes as if the refusal never happened.
+# The external decoders' half (aomdec and dav1d decode drishti's streams to its reconstruction) is `make
+# conformance`'s; here every outcome is drishti's own.
+#
+# Configurations run in forked children, FZ_BATCH to a child: each configuration's encoder and decoder live for the
+# rest of their process (nothing is freed one object at a time), so a run of them in one process grows without
+# bound, and a crash in a child is reported with its configuration instead of ending the harness. Deterministic: the
+# configurations come from a fixed seed, so any failure reproduces (FZ_ONLY = its number runs it alone).
+include "src/main.cyr"
+
+enum FzConst {
+    FZ_CONFIGS = 192;   # random configurations
+    FZ_BATCH = 8;       # configurations a child runs
+    FZ_ALARM = 120;     # seconds a child may take
+}
+var FZ_ONLY = 0 - 1;    # >= 0: only that configuration (to reproduce a failure)
+
+var Fz_X = 1;
+fn fz_seed(s): i64 { Fz_X = (s * 2654435761) & 0x7FFFFFFF; if (Fz_X == 0) { Fz_X = 1; } return 0; }
+fn fz_rand(): i64 {
+    Fz_X = ((Fz_X * 1103515245) + 12345) & 0x7FFFFFFF;
+    return Fz_X >> 8;
+}
+fn fz_below(n): i64 { return fz_rand() % n; }
+
+# the shared page a child reports through: [0] configurations run, [8] checks made, [16] checks failed, [24] the first
+# failing configuration (-1 none), [32] what failed there (FZ_W_*), [40] 1 once the child finished
+var Fz_Page = 0;
+enum FzWhat {
+    FZ_W_NEW = 1;        # av1_encoder_new refused a valid configuration
+    FZ_W_SET = 2;        # a valid setter refused
+    FZ_W_ENCODE = 3;     # a valid picture refused or failed
+    FZ_W_DECODE = 4;     # drishti's decoder refused a temporal unit
+    FZ_W_RECON = 5;      # the decoded picture is not the reconstruction
+    FZ_W_LOSSLESS = 6;   # a lossless picture did not decode to its source
+    FZ_W_REFUSE = 7;     # an invalid argument or picture accepted, or refused with another code
+    FZ_W_AFTER = 8;      # after a refusal, the next valid picture failed
+}
+fn fz_check(cfg, ok, what): i64 {
+    store64(Fz_Page + 8, load64(Fz_Page + 8) + 1);
+    if (ok == 0) {
+        store64(Fz_Page + 16, load64(Fz_Page + 16) + 1);
+        if (load64(Fz_Page + 24) < 0) {
+            store64(Fz_Page + 24, cfg);
+            store64(Fz_Page + 32, what);
+        }
+    }
+    return ok;
+}
+
+# a picture of the configuration's format, its content one of six kinds
+fn fz_pic(w, h, np, subx, suby, bd, kind, salt): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, np, subx, suby, bd, 0, &e);
+    if (f == 0) { return 0; }
+    var mx = (1 << bd) - 1;
+    var p = 0;
+    while (p < np) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var v = 0;
+                if (kind == 0) { v = fz_rand() & mx; }                                       # noise
+                if (kind == 1) { v = ((salt * 37) + (p * 50)) & mx; }                         # flat
+                if (kind == 2) { v = (((x * 9) + (y * 5) + (salt * 3)) << (bd - 8)) & mx; }   # ramps
+                if (kind == 3) { if (((x + y + salt) & 1) == 0) { v = mx; } }                  # the extremes
+                if (kind == 4) { if ((((x >> 2) + (y >> 2) + salt) & 1) == 0) { v = mx; } }    # a checker
+                if (kind == 5) { v = ((((x + salt) * 7) ^ (y * 13)) << (bd - 8)) & mx; }       # texture
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+fn fz_same(a, b): i64 {
+    if ((a == 0) || (b == 0)) { return 0; }
+    if (dr_frame_num_planes(a) != dr_frame_num_planes(b)) { return 0; }
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        if ((dr_frame_plane_width(a, p) != dr_frame_plane_width(b, p))
+          || (dr_frame_plane_height(a, p) != dr_frame_plane_height(b, p))) {
+            return 0;
+        }
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+
+# the decisions a configuration takes: any subset of the 25 bits, the expensive ones only on small pictures
+fn fz_decide(area): i64 {
+    var d = 0;
+    var k = 0;
+    while (k < 25) {
+        if (fz_below(3) == 0) { d = d | (1 << k); }
+        k = k + 1;
+    }
+    if (fz_below(6) == 0) { d = 33554431; }                    # everything
+    if (fz_below(8) == 0) { d = 0; }                           # nothing
+    if (area > 1024) {
+        # past 32x32 the costly searches only one at a time, so a configuration stays quick
+        d = d & (0 - 1 - (AV1ENC_DECIDE_COMPOUND_TYPE | AV1ENC_DECIDE_INTERINTRA | AV1ENC_DECIDE_MOTION_MODE
+            | AV1ENC_DECIDE_WIENER | AV1ENC_DECIDE_TRELLIS | AV1ENC_DECIDE_GM));
+    }
+    return d;
+}
+
+# one configuration: its encoder, pictures, decoder and checks
+fn fz_config(cfg): i64 {
+    fz_seed(1000 + cfg);
+    var w = 1 + fz_below(48);
+    var h = 1 + fz_below(48);
+    if (fz_below(10) == 0) { w = 1 + fz_below(4); }
+    if (fz_below(10) == 0) { h = 1 + fz_below(4); }
+    var fmt = fz_below(4);                 # 0 mono, 1 4:2:0, 2 4:2:2, 3 4:4:4
+    var np = 3;
+    var subx = 1;
+    var suby = 1;
+    if (fmt == 0) { np = 1; }
+    if (fmt == 2) { suby = 0; }
+    if (fmt == 3) { subx = 0; suby = 0; }
+    var bd = 8;
+    if (fz_below(3) == 1) { bd = 10; }
+    if (fz_below(4) == 2) { bd = 12; }
+    var sb128 = fz_below(2);
+    var bs = AV1ENC_BLOCK_8X8 + (3 * fz_below(4));
+    if ((sb128 == 1) && (fz_below(5) == 0)) { bs = AV1ENC_BLOCK_128X128; }
+    var q = fz_below(256);
+    if (fz_below(8) == 0) { q = 0; }
+    var d = fz_decide(w * h);
+    var frames = 1 + fz_below(4);
+    var e = 0;
+    var enc = av1_encoder_new(q, bs, sb128, d, &e);
+    if (fz_check(cfg, (enc != 0) && (e == DR_OK), FZ_W_NEW) == 0) { return 0; }
+    # rate control: fixed (the default), the AOM_Q ladder, or a controller with a target
+    var rc = fz_below(6);
+    var fixed = 1;
+    if (rc == 1) { fz_check(cfg, av1_encoder_set_rc(enc, AV1ENC_RC_Q) == DR_OK, FZ_W_SET); fixed = 0; }
+    if (rc >= 2) {
+        if (rc <= 4) {
+            fz_check(cfg, av1_encoder_set_bitrate(enc, 2000 + (fz_below(200) * 1000), 30, 1) == DR_OK, FZ_W_SET);
+            if (rc == 3) { fz_check(cfg, av1_encoder_set_buffer(enc, 100 + fz_below(6000), 50) == DR_OK, FZ_W_SET); }
+            fz_check(cfg, av1_encoder_set_rc(enc, rc) == DR_OK, FZ_W_SET);
+            fixed = 0;
+        }
+    }
+    if (fz_below(3) == 0) { fz_check(cfg, av1_encoder_set_key_interval(enc, 1 + fz_below(3)) == DR_OK, FZ_W_SET); }
+    var force_at = 0 - 1;
+    if (fz_below(4) == 0) { force_at = fz_below(frames); }
+    var refuse_at = 0 - 1;
+    if (fz_below(4) == 0) { refuse_at = fz_below(frames); }
+    var dec = av1_decoder_new(0);
+    if (dec == 0) { return 0; }
+    var k = 0;
+    while (k < frames) {
+        if (k == force_at) { fz_check(cfg, av1_encoder_force_key(enc) == DR_OK, FZ_W_SET); }
+        if (k == refuse_at) {
+            # a picture out of the first one's format: refused, the encoder as it was
+            var bad = fz_pic(w + 1, h, np, subx, suby, bd, 1, k);
+            if (fz_below(2) == 0) {
+                var bd2 = 10;
+                if (bd == 10) { bd2 = 12; }
+                bad = fz_pic(w, h, np, subx, suby, bd2, 1, k);
+            }
+            var bl = 0;
+            var br = 0;
+            var be = 0;
+            var bt = 0;
+            if ((k > 0) && (bad != 0)) { bt = av1_encoder_encode(enc, bad, &bl, &br, &be); }
+            if (k > 0) { fz_check(cfg, (bt == 0) && (be == DR_ERR_BOUNDS), FZ_W_REFUSE); }
+            if (k > 0) { fz_check(cfg, av1_encoder_set_qindex(enc, 256) == DR_ERR_BOUNDS, FZ_W_REFUSE); }
+        }
+        var src = fz_pic(w, h, np, subx, suby, bd, fz_below(6), k);
+        if (src == 0) { return 0; }
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(enc, src, &len, &rec, &e);
+        var what = FZ_W_ENCODE;
+        if (k == (refuse_at + 1)) { what = FZ_W_AFTER; }
+        if (fz_check(cfg, (tu != 0) && (e == DR_OK) && (rec != 0), what) == 0) { return 0; }
+        var de = 0;
+        var out = av1_decoder_decode(dec, tu, len, &de);
+        if (fz_check(cfg, (out != 0) && (de == DR_OK), FZ_W_DECODE) == 0) { return 0; }
+        fz_check(cfg, fz_same(out, rec), FZ_W_RECON);
+        if ((q == 0) && (fixed == 1)) { fz_check(cfg, fz_same(out, src), FZ_W_LOSSLESS); }
+        k = k + 1;
+    }
+    store64(Fz_Page, load64(Fz_Page) + 1);
+    return 0;
+}
+
+# arguments every encoder must refuse with DR_ERR_BOUNDS, and setters that must leave it as it was
+fn fz_refusals(): i64 {
+    var e = 0;
+    fz_check(9000, (av1_encoder_new(0 - 1, 3, 0, 0, &e) == 0) && (e == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9001, (av1_encoder_new(256, 3, 0, 0, &e) == 0) && (e == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9002, (av1_encoder_new(60, 4, 0, 0, &e) == 0) && (e == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9003, (av1_encoder_new(60, 15, 0, 0, &e) == 0) && (e == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9004, (av1_encoder_new(60, 3, 2, 0, &e) == 0) && (e == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9005, (av1_encoder_new(60, 3, 0, 33554432, &e) == 0) && (e == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9006, (av1_encoder_new(60, 3, 0, 0 - 1, &e) == 0) && (e == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    var enc = av1_encoder_new(60, 3, 0, 33554431, &e);
+    if (enc == 0) { return 0; }
+    fz_check(9007, av1_encoder_set_qindex(enc, 0 - 1) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    fz_check(9008, av1_encoder_set_rc(enc, 5) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    fz_check(9009, av1_encoder_set_rc(enc, AV1ENC_RC_VBR) == DR_ERR_BOUNDS, FZ_W_REFUSE);   # no target yet
+    fz_check(9010, av1_encoder_set_bitrate(enc, 0, 30, 1) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    fz_check(9011, av1_encoder_set_q_range(enc, 5, 3) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    fz_check(9012, av1_encoder_set_buffer(enc, 0, 0) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    fz_check(9013, av1_encoder_set_key_interval(enc, 0 - 1) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    var len = 0;
+    var rec = 0;
+    fz_check(9014, (av1_encoder_encode(enc, 0, &len, &rec, &e) == 0) && (e == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9015, (av1_encoder_encode(0, 0, &len, &rec, &e) == 0) && (e == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    # after all of that, the encoder codes as one that saw none of it: the same stream, byte for byte
+    var pic = fz_pic(24, 16, 3, 1, 1, 8, 5, 1);
+    var tu = av1_encoder_encode(enc, pic, &len, &rec, &e);
+    var fresh = av1_encoder_new(60, 3, 0, 33554431, &e);
+    var len2 = 0;
+    var rec2 = 0;
+    var tu2 = 0;
+    if (fresh != 0) { tu2 = av1_encoder_encode(fresh, pic, &len2, &rec2, &e); }
+    var same = (tu != 0) && (tu2 != 0) && (len == len2);
+    var i = 0;
+    while (same && (i < len)) {
+        if (load8(tu + i) != load8(tu2 + i)) { same = 0; }
+        i = i + 1;
+    }
+    fz_check(9016, same, FZ_W_AFTER);
+    return 0;
+}
+
+fn fz_child(c0, c1): i64 {
+    var page = Fz_Page;
+    store64(page + 40, 0);
+    var pid = sys_fork();
+    if (pid < 0) { return 0 - 1; }
+    if (pid == 0) {
+        syscall(37, FZ_ALARM);   # alarm( ): SIGALRM ends a stuck child, and the parent reports it
+        var c = c0;
+        while (c < c1) {
+            if ((FZ_ONLY < 0) || (FZ_ONLY == c)) { fz_config(c); }
+            c = c + 1;
+        }
+        if (c0 == 0) { fz_refusals(); }
+        store64(page + 40, 1);
+        syscall(60, 0);
+    }
+    var st = 0;
+    if (sys_waitpid(pid, &st, 0) != pid) { return 0 - 1; }
+    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0) || (load64(page + 40) != 1)) { return 0 - 1; }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_poison(1);
+    if (av1_tables_init() != DR_OK) { return 1; }
+    var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
+    assert(pg > 0, "a shared page");
+    if (pg <= 0) { return assert_summary(); }
+    Fz_Page = pg;
+    store64(Fz_Page + 24, 0 - 1);
+    test_group("random configurations: every unit decodes to its reconstruction, refusals leave the encoder as it was");
+    var died = 0 - 1;
+    var c = 0;
+    while (c < FZ_CONFIGS) {
+        if (fz_child(c, av1_min(c + FZ_BATCH, FZ_CONFIGS)) != 0) {
+            if (died < 0) { died = c; }
+        }
+        c = c + FZ_BATCH;
+    }
+    if (died >= 0) {
+        print("  a child died or hung in the batch from configuration ", 55);
+        print_num(died);
+        println(" (FZ_ONLY reproduces one)");
+    }
+    assert_eq(died, 0 - 1, "every batch of configurations came back (no crash, no hang)");
+    var first = load64(Fz_Page + 24);
+    if (first >= 0) {
+        print("  first failure: configuration ", 31);
+        print_num(first);
+        print(", check kind ", 13);
+        print_num(load64(Fz_Page + 32));
+        println("");
+    }
+    print("  ", 2);
+    print_num(load64(Fz_Page));
+    print(" configurations run, ", 21);
+    print_num(load64(Fz_Page + 8));
+    println(" checks made");
+    assert_eq(load64(Fz_Page + 16), 0, "every check held");
+    assert(load64(Fz_Page) == FZ_CONFIGS, "every configuration ran to its end");
+    assert(load64(Fz_Page + 8) > (FZ_CONFIGS * 4), "the configurations made their checks");
+    return assert_summary();
+}
