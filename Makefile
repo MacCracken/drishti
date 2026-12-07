@@ -8,6 +8,7 @@
 #   make test           — CPU-only tests (globs ALL tests/*.tcyr suites)
 #   make build          — link-check the library (programs/smoke.cyr)
 #   make bench          — run tests/*.bcyr benchmarks
+#   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
 #   make lint / fmt-check / vet  — quality gates
@@ -58,6 +59,13 @@ test: check-lib-wiring
 .PHONY: bench
 bench: check-lib-wiring
 	@for f in tests/*.bcyr; do $(CYRIUS) bench "$$f" || exit 1; done
+
+.PHONY: bench-codecs
+# drishti against dav1d and aomdec (decode) and aomenc and rav1e (encode), speed and compression: the figures in
+# docs/benchmarks.md. About 22 minutes on 16 threads; needs those tools, SvtAv1EncApp, ffmpeg and the published
+# vectors in build/vectors (make conformance fetches them).
+bench-codecs:
+	@scripts/bench.py
 
 .PHONY: fuzz
 # .fcyr harnesses are plain exit-0 programs — run them through

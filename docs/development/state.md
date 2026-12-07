@@ -2217,8 +2217,8 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >    lets each bite be committed as it lands and tags the release. Bite 1 done: the encoder at every decode-sweep size
 >    (1x1 up, both superblock sizes, deciding nothing and everything) and in every format at every depth, gated by
 >    aomdec and dav1d. Bite 2 done: encode-side fuzzing (`tests/av1_enc.fcyr`, 192 random configurations,
->    2,068 checks; `make fuzz` 7,434). Bite 3 done: `docs/api.md`. Left: benchmarks
->    (decode against dav1d, encode against aomenc and rav1e), the arc-end audit, and the CHANGELOG, state.md, roadmap
+>    2,068 checks; `make fuzz` 7,434). Bite 3 done: `docs/api.md`. Bite 4 done: `docs/benchmarks.md`
+>    (`make bench-codecs`). Left: the arc-end audit, and the CHANGELOG, state.md, roadmap
 >    and README reconciled. **CI** passes on the 0.8.10 tag (`bf42a15`, Test step 916 s) after the `av1_enc` sweep fix;
 >    `4bb4b63`'s earlier failure (913 s) was something else, so ask for its job log if CI fails again.
 > 2. **The licence question, DECIDED 2026-12-07 by the user:** note libaom's use with its licence, but apply no BSD-2

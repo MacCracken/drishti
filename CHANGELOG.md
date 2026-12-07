@@ -4,6 +4,41 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.11 bite 4: benchmarks — decode against dav1d and aomdec, encode against aomenc and rav1e
+
+drishti had never been timed against the codecs it replaces. **`docs/benchmarks.md`** has the figures and the
+method. **`scripts/bench.py`** (`make bench-codecs`, 22 minutes on 16 threads) reproduces them. Two programs serve
+it: **`programs/bench-decode.cyr`** decodes a stream and writes nothing, and **`programs/bench-encode.cyr`** times
+`av1_encoder_new` and the `av1_encoder_encode` calls alone, without enc-check's poisoning, trellis verification or
+self-decode.
+
+**Decode, one thread, CPU seconds, nothing written:**
+- three natural 352x288 streams of 39 pictures (from aomenc, rav1e and SVT-AV1): drishti takes **240 to 302 times
+  dav1d's** time and 139 to 161 times aomdec's, at 1.9 to 2.9 pictures a second;
+- all 242 published libaom vectors (611 pictures, one process each): 177 times dav1d's and 85 times aomdec's.
+- Each natural stream is also decoded through `programs/conformance.cyr` and must match dav1d's frames byte for byte,
+  or the run fails.
+
+**Encode, on the acceptance gate's two clips** (176x144, six pictures, qindex 40 to 200, one thread): drishti deciding
+what the gate decides (32243711) against
+- `aomenc --good --cpu-used=8`: +3.77% BD-rate on natural pictures and −7.25% on the testsrc2 pan, at 2,601 and 987
+  times its CPU time;
+- `aomenc --rt --cpu-used=8`: −36.25% and −70.84%;
+- **`rav1e --speed 6 --tune Psnr`** (its default speed): **−17.29% and −45.18%**, at 1,260 and 686 times its CPU time;
+- `rav1e --speed 10`: −47.78% and −77.14%.
+- Deciding nothing, drishti codes about 20 pictures a second, within a factor of two of aomenc's good-quality speed;
+  deciding everything needs 69.75% and 81.09% fewer bytes.
+- Every stream decodes identically in aomdec and dav1d.
+
+**The cross-check:** the four figures against aomenc are the acceptance gate's to the hundredth, so the script's
+encodes, scoring and BD-rate agree with `make conformance`'s.
+
+**Time** is each process's CPU time from `wait4`, because the machine was running other work (load 10 to 22). The
+fast measurements ran alone, five times each, keeping the least.
+
+**Docs:** `docs/api.md` and the README state both speeds and the comparison with rav1e. The README's "hundreds to
+thousands of times aomenc's encode time" is now measured: about a thousand to 2,600 times `aomenc --good`.
+
 ### Added — `NOTICE.md`: the code drishti adapts from libaom, rav1e and dav1d, with those projects' licences
 
 Since 0.8.9 the encoder has adapted parts of libaom into Cyrius: the trellis, global motion, the palette search's

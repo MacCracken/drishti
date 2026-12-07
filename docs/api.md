@@ -101,7 +101,8 @@ while (dr_ivf_next_frame(r, &tu, &tu_len, &pts) == DR_OK) {
 
 What the decoder covers: every profile, bit depth (8, 10, 12) and chroma format; every coding tool, film grain,
 superres, scaled references, scalable streams at every operating point, and large-scale tile; every frame of all 242
-published libaom vectors, bit-exact against `aomdec` (`make conformance`).
+published libaom vectors, bit-exact against `aomdec` (`make conformance`). It is slow: on one thread it takes 240 to 300
+times dav1d's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
 
 ## Encoding (`src/av1_enc.cyr`)
 
@@ -167,7 +168,9 @@ picture is sticky: that call and every later one return it.
 What the encoder covers: every format and bit depth drishti decodes, frame sizes from 1x1 up at both superblock sizes,
 lossless and lossy, rate control to a target, and every decision above. Every stream it codes decodes in `aomdec` and
 dav1d to exactly its reconstruction, frame for frame (`make conformance`). It codes in display order (no hierarchical
-GOP, no lookahead).
+GOP, no lookahead). Deciding everything, it needs fewer bytes than rav1e at its default speed and is within a few
+percent of `aomenc --good`, at about a thousand to 2,600 times aomenc's CPU time
+([`docs/benchmarks.md`](benchmarks.md)).
 
 ## Where the contracts live
 

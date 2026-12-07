@@ -1,0 +1,173 @@
+# drishti encode benchmark (0.8.11) — encode raw pictures with one av1_encoder and time the encoder alone, so
+# scripts/bench.sh can time drishti against aomenc and rav1e. Unlike programs/enc-check.cyr it checks nothing: no
+# poisoned arena, no trellis verification, no decode of its own stream. scripts/bench.sh decodes the stream with
+# aomdec and dav1d, requires the two to agree, and scores the output against the source.
+#
+# I/O contract (fixed paths, relative to the working directory, as the other harness programs):
+#   IN   build/bench-input.cfg   ASCII "W H BITDEPTH FORMAT QINDEX BLOCK SB DECIDE FRAMES", as enc-check's first nine
+#                                fields: FORMAT 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4; BLOCK 3 / 6 / 9 / 12 / 15;
+#                                SB 64 or 128; DECIDE the AV1ENC_DECIDE_* bits; FRAMES 1 to 1024
+#   IN   build/bench-input.yuv   the pictures in the `aomdec --rawvideo` layout
+#   OUT  build/bench-out.ivf     the stream, one temporal unit per picture
+#   stdout: "ENCODE frames=<n> bytes=<file bytes> encode_ns=<t>", then "SUMMARY ok" or "SUMMARY <why>". encode_ns is
+#     av1_encoder_new and the av1_encoder_encode calls alone, not reading the pictures or writing the file.
+#
+# Build: cyrius build programs/bench-encode.cyr build/drishti-bench-encode
+
+include "src/main.cyr"
+
+enum BenchEncConst {
+    BENC_MAX_INPUT = 268435456;   # 256 MiB of raw samples
+    BENC_MAX_FRAMES = 1024;
+}
+
+fn benc_puts(s): i64 { return print(s, strlen(s)); }
+fn benc_putn(n): i64 {
+    if (n == 0) { return benc_puts("0"); }
+    var d = alloc(24);   # bytes
+    var i = 0;
+    var v = n;
+    if (v < 0) { benc_puts("-"); v = 0 - v; }
+    while (v > 0) {
+        store8(d + i, 48 + (v % 10));
+        v = v / 10;
+        i = i + 1;
+    }
+    var o = alloc(24);   # bytes
+    var j = 0;
+    while (j < i) { store8(o + j, load8((d + i - 1) - j)); j = j + 1; }
+    return print(o, i);
+}
+# CLOCK_MONOTONIC in nanoseconds (clock_gettime, Linux syscall 228)
+fn benc_now(): i64 {
+    var ts[16];   # 16 bytes: a timespec
+    syscall(228, 1, &ts);
+    return (load64(&ts) * 1000000000) + load64(&ts + 8);
+}
+# the first `count` whitespace-separated non-negative decimal integers of buf[0..n) into out[]; how many were read
+fn benc_parse(buf, n, out, count): i64 {
+    var k = 0;
+    var i = 0;
+    while ((i < n) && (k < count)) {
+        var ch = load8(buf + i);
+        if ((ch >= 48) && (ch <= 57)) {
+            var v = 0;
+            while ((i < n) && (load8(buf + i) >= 48) && (load8(buf + i) <= 57) && (v < 100000000)) {
+                v = (v * 10) + (load8(buf + i) - 48);
+                i = i + 1;
+            }
+            store64(out + (k * 8), v);
+            k = k + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    return k;
+}
+
+fn main(): i64 {
+    alloc_init();
+    if (av1_tables_init() != DR_OK) { benc_puts("SUMMARY oom\n"); return 1; }
+    var cbuf = alloc(256);   # bytes
+    var cn = file_read_all("build/bench-input.cfg", cbuf, 255);
+    var cfg = alloc(9 * 8);   # 9 i64
+    if ((cn <= 0) || (benc_parse(cbuf, cn, cfg, 9) != 9)) { benc_puts("SUMMARY bad-cfg\n"); return 1; }
+    var w = load64(cfg);
+    var h = load64(cfg + 8);
+    var bd = load64(cfg + 16);
+    var fmt = load64(cfg + 24);
+    var q = load64(cfg + 32);
+    var bs = load64(cfg + 40);
+    var sbpx = load64(cfg + 48);
+    var decide = load64(cfg + 56);
+    var nfr = load64(cfg + 64);
+    if ((sbpx != 64) && (sbpx != 128)) { benc_puts("SUMMARY bad-cfg\n"); return 1; }
+    if ((fmt > 3) || (w < 1) || (h < 1) || (w > 16384) || (h > 16384) || (nfr < 1) || (nfr > BENC_MAX_FRAMES)) {
+        benc_puts("SUMMARY bad-cfg\n"); return 1;
+    }
+    var sb128 = 0;
+    if (sbpx == 128) { sb128 = 1; }
+    var np = 3;
+    var subx = 1;
+    var suby = 1;
+    if (fmt == 0) { np = 1; }
+    if (fmt == 2) { suby = 0; }
+    if (fmt == 3) { subx = 0; suby = 0; }
+    var e = 0;
+    var srcs = alloc(nfr * 8);   # nfr i64
+    var f = 0;
+    while (f < nfr) {
+        var sf = dr_frame_new(w, h, np, subx, suby, bd, 8, &e);
+        if (sf == 0) { benc_puts("SUMMARY bad-format\n"); return 1; }
+        store64(srcs + (f * 8), sf);
+        f = f + 1;
+    }
+    var src = load64(srcs);
+    var bps = 1;
+    if (bd > 8) { bps = 2; }
+    var buf = alloc(BENC_MAX_INPUT);
+    if (buf == 0) { benc_puts("SUMMARY oom\n"); return 1; }
+    var n = file_read_all("build/bench-input.yuv", buf, BENC_MAX_INPUT);
+    var per = 0;
+    var p = 0;
+    while (p < np) {
+        per = per + (dr_frame_plane_width(src, p) * dr_frame_plane_height(src, p) * bps);
+        p = p + 1;
+    }
+    if (n != (per * nfr)) { benc_puts("SUMMARY bad-input-size\n"); return 1; }
+    var off = 0;
+    var maxv = (1 << bd) - 1;
+    f = 0;
+    while (f < nfr) {
+        var sf2 = load64(srcs + (f * 8));
+        p = 0;
+        while (p < np) {
+            var y = 0;
+            while (y < dr_frame_plane_height(sf2, p)) {
+                var x = 0;
+                while (x < dr_frame_plane_width(sf2, p)) {
+                    var v = load8(buf + off);
+                    if (bps == 2) { v = v | (load8(buf + off + 1) << 8); }
+                    if (v > maxv) { benc_puts("SUMMARY sample-out-of-range\n"); return 1; }
+                    dr_frame_set(sf2, p, x, y, v);
+                    off = off + bps;
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            p = p + 1;
+        }
+        f = f + 1;
+    }
+    var iw = dr_ivf_writer_init(DR_FOURCC_AV01, w, h, 30, 1);
+    if (iw == 0) { benc_puts("SUMMARY oom\n"); return 1; }
+    var t0 = benc_now();
+    var enc = av1_encoder_new(q, bs, sb128, decide, &e);
+    var spent = benc_now() - t0;   # ns inside the encoder: av1_encoder_new and every av1_encoder_encode call
+    if (enc == 0) { benc_puts("SUMMARY encode-error err="); benc_putn(e); benc_puts("\n"); return 1; }
+    f = 0;
+    while (f < nfr) {
+        var tn = 0;
+        var trec = 0;
+        var ta = benc_now();
+        var tu = av1_encoder_encode(enc, load64(srcs + (f * 8)), &tn, &trec, &e);
+        spent = spent + (benc_now() - ta);
+        if (tu == 0) { benc_puts("SUMMARY encode-error err="); benc_putn(e); benc_puts("\n"); return 1; }
+        # the unit is valid until the next call: the writer copies it, outside the time
+        if (dr_ivf_write_frame(iw, tu, tn, f) != DR_OK) { benc_puts("SUMMARY write-failed\n"); return 1; }
+        f = f + 1;
+    }
+    var ilen = 0;
+    var ivf = dr_ivf_writer_finish(iw, &ilen);
+    if (ivf == 0) { benc_puts("SUMMARY oom\n"); return 1; }
+    if (file_write_all("build/bench-out.ivf", ivf, ilen) < 0) { benc_puts("SUMMARY write-failed\n"); return 1; }
+    benc_puts("ENCODE frames=");
+    benc_putn(nfr);
+    benc_puts(" bytes=");
+    benc_putn(ilen);
+    benc_puts(" encode_ns=");
+    benc_putn(spent);
+    benc_puts("\n");
+    benc_puts("SUMMARY ok\n");
+    return 0;
+}

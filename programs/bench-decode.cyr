@@ -1,0 +1,84 @@
+# drishti decode benchmark (0.8.11) — decode an AV1 stream as fast as drishti can, writing nothing, so
+# scripts/bench.sh can time drishti against dav1d (`--muxer null`) and aomdec (`--noblit`), which likewise decode
+# without writing. Whether drishti decodes the stream correctly is not this program's question:
+# scripts/bench.sh decodes every stream it times once more through programs/conformance.cyr and compares the frames
+# with dav1d's.
+#
+# I/O contract (fixed paths, relative to the working directory, as the other harness programs):
+#   IN   build/bench-input.ivf
+#   stdout: "DECODE units=<n> frames=<shown> setup_ns=<t> decode_ns=<t>", then "SUMMARY ok" or "SUMMARY <why>".
+#     setup_ns is the tables, the file read and the decoder; decode_ns is the av1_decoder_decode calls alone.
+#
+# Build: cyrius build programs/bench-decode.cyr build/drishti-bench-decode
+
+include "src/main.cyr"
+
+enum BenchDecConst {
+    BDEC_MAX_INPUT = 67108864;   # 64 MiB
+}
+
+fn bdec_puts(s): i64 { return print(s, strlen(s)); }
+fn bdec_putn(n): i64 {
+    if (n == 0) { return bdec_puts("0"); }
+    var d = alloc(24);   # bytes
+    var i = 0;
+    var v = n;
+    if (v < 0) { bdec_puts("-"); v = 0 - v; }
+    while (v > 0) {
+        store8(d + i, 48 + (v % 10));
+        v = v / 10;
+        i = i + 1;
+    }
+    var o = alloc(24);   # bytes
+    var j = 0;
+    while (j < i) { store8(o + j, load8((d + i - 1) - j)); j = j + 1; }
+    return print(o, i);
+}
+# CLOCK_MONOTONIC in nanoseconds (clock_gettime, Linux syscall 228)
+fn bdec_now(): i64 {
+    var ts[16];   # 16 bytes: a timespec
+    syscall(228, 1, &ts);
+    return (load64(&ts) * 1000000000) + load64(&ts + 8);
+}
+
+fn main(): i64 {
+    alloc_init();
+    var t0 = bdec_now();
+    if (av1_tables_init() != DR_OK) { bdec_puts("SUMMARY oom\n"); return 1; }
+    var buf = alloc(BDEC_MAX_INPUT);
+    if (buf == 0) { bdec_puts("SUMMARY oom\n"); return 1; }
+    var n = file_read_all("build/bench-input.ivf", buf, BDEC_MAX_INPUT);
+    if (n <= 0) { bdec_puts("SUMMARY cannot-read-input\n"); return 1; }
+    if (n >= BDEC_MAX_INPUT) { bdec_puts("SUMMARY input-too-large\n"); return 1; }
+    var e = 0;
+    var r = dr_ivf_reader_init(buf, n, &e);
+    if ((r == 0) || (e != DR_OK)) { bdec_puts("SUMMARY not-an-ivf\n"); return 1; }
+    var dec = av1_decoder_new(0);
+    if (dec == 0) { bdec_puts("SUMMARY oom\n"); return 1; }
+    var t1 = bdec_now();
+    var units = 0;
+    var shown = 0;
+    var p = 0;
+    var sz = 0;
+    var pts = 0;
+    var de = DR_OK;
+    while ((de == DR_OK) && (dr_ivf_next_frame(r, &p, &sz, &pts) == DR_OK)) {
+        var pic = av1_decoder_decode(dec, p, sz, &de);
+        if (pic != 0) { shown = shown + 1; }
+        units = units + 1;
+    }
+    var t2 = bdec_now();
+    bdec_puts("DECODE units=");
+    bdec_putn(units);
+    bdec_puts(" frames=");
+    bdec_putn(shown);
+    bdec_puts(" setup_ns=");
+    bdec_putn(t1 - t0);
+    bdec_puts(" decode_ns=");
+    bdec_putn(t2 - t1);
+    bdec_puts("\n");
+    if (de != DR_OK) { bdec_puts("SUMMARY decode-error err="); bdec_putn(de); bdec_puts("\n"); return 1; }
+    if (dr_ivf_reader_err(r) != DR_OK) { bdec_puts("SUMMARY ivf-error\n"); return 1; }
+    bdec_puts("SUMMARY ok\n");
+    return 0;
+}
