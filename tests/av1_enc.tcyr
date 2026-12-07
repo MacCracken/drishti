@@ -453,47 +453,81 @@ fn ec_oom_op(q): i64 {
     if (ivf == 0) { return e; }
     return DR_OK;
 }
-# EACH SWEEP RUN IN A CHILD PROCESS, as tests/av1_enc_inter.tcyr's (ie_forked) and for the same reason: the arena
-# zeroes every allocation (0.8.10), so each run's whole scratch is resident, and its runs, every one a new encoder,
-# held this process at 11 GB. Each run is made in a forked child, whose memory goes back when it exits; the op's
-# result, Dr_Alloc_Calls and Dr_Alloc_Fail_Left come back through a shared page, a child that does not exit normally
-# reports EC_FORK_DIED (no op returns it), and the lazily-built state is built by a fault-free run here first, so the
-# sweep fails the same allocations as before.
-enum EcFork { EC_FORK_DIED = 9999; }   # not a DrErrCode (those end at 99)
+# THE SWEEPS IN CHILD PROCESSES, A BATCH OF RUNS TO EACH. The arena zeroes every allocation (0.8.10), so each run's
+# whole scratch is resident, and a sweep's runs, every one a new encoder, held this process at 11 GB: they run in
+# forked children, whose memory goes back when they exit. One child per run (as tests/av1_enc_inter.tcyr's ie_forked)
+# made about 7,000 forks here, and at 0.8.10's cut CI's Test step was killed in this suite at cyrius test's 300 s on
+# some runs and not others (about 80 s on the rest; here, 60 s). So each child makes EC_BATCH consecutive runs (a
+# child holds EC_BATCH runs' memory, a few hundred MB), about 115 forks in all; and each child then makes one
+# fault-free run, which must succeed: dr_alloc_sweep's last check (no failed run left state behind), now over the
+# state the batch's failed runs left in that child. A child stuck past EC_ALARM seconds is killed (alarm), and the
+# sweep reports it instead of hanging. The lazily-built state is built here first, so the sweep fails the same
+# allocations as a sweep in this process would.
+enum EcFork {
+    EC_FORK_DIED = 9999;   # not a DrErrCode (those end at 99): a child that did not finish its batch
+    EC_BATCH = 64;         # runs a child makes
+    EC_ALARM = 120;        # seconds a child may take
+}
 var Ec_Fork_Op = 0;     # the op a child runs
-var Ec_Fork_Page = 0;   # one shared page: [ 0 ] the op's result, [ 8 ] Dr_Alloc_Calls, [ 16 ] Dr_Alloc_Fail_Left
-fn ec_forked(arg): i64 {
+var Ec_Fork_Page = 0;   # one shared page: [ 0 ] the result (0, or the first k that broke), [ 8 ] 1 once finished
+var Ec_Forks = 0;       # children made
+# runs k0..k1 of the sweep (the k-th allocation failing in each) and then a fault-free run, in a child: 0, the first
+# k whose run did not return DR_ERR_OOM, -1 when the fault-free run failed, or EC_FORK_DIED
+fn ec_batch(arg, k0, k1): i64 {
     store64(Ec_Fork_Page, EC_FORK_DIED);
+    store64(Ec_Fork_Page + 8, 0);
+    Ec_Forks = Ec_Forks + 1;
     var pid = sys_fork();
     if (pid < 0) { return EC_FORK_DIED; }
     if (pid == 0) {
-        var rc = callptr(Ec_Fork_Op, arg);
-        store64(Ec_Fork_Page + 8, Dr_Alloc_Calls);
-        store64(Ec_Fork_Page + 16, Dr_Alloc_Fail_Left);
-        store64(Ec_Fork_Page, rc);
+        syscall(37, EC_ALARM);   # alarm( ): SIGALRM ends a stuck child
+        var r = 0;
+        var k = k0;
+        while ((k <= k1) && (r == 0)) {
+            dr_alloc_fail_at(k);
+            var rc = callptr(Ec_Fork_Op, arg);
+            dr_alloc_fail_at(0);
+            if (rc != DR_ERR_OOM) { r = k; }
+            k = k + 1;
+        }
+        if ((r == 0) && (callptr(Ec_Fork_Op, arg) != DR_OK)) { r = 0 - 1; }
+        store64(Ec_Fork_Page, r);
+        store64(Ec_Fork_Page + 8, 1);
         syscall(60, 0);
     }
     var st = 0;
     if (sys_waitpid(pid, &st, 0) != pid) { return EC_FORK_DIED; }
-    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0)) { return EC_FORK_DIED; }
-    Dr_Alloc_Calls = load64(Ec_Fork_Page + 8);
-    Dr_Alloc_Fail_Left = load64(Ec_Fork_Page + 16);
+    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0) || (load64(Ec_Fork_Page + 8) != 1)) { return EC_FORK_DIED; }
     return load64(Ec_Fork_Page);
 }
-# dr_alloc_sweep over fp(arg), each run in a child, after one fault-free run here builds the lazily-built state;
-# unpoisoned: it witnesses the failure codes, not lifetimes (each run's memory dies with its child)
+# dr_alloc_sweep's contract over fp(arg) (src/drishti.cyr): a run here builds the lazily-built state, a second counts
+# the allocations N (*out_n); then the k-th allocation fails in a run for each k = 1..N, EC_BATCH runs to a child, each
+# returning DR_ERR_OOM; and a fault-free run in each child, and here, succeeds. Returns 0, the first k that broke it,
+# -1 when a fault-free run failed, or EC_FORK_DIED. Unpoisoned: it witnesses the failure codes, not lifetimes.
 fn ec_sweep(fp, arg, out_n): i64 {
+    store64(out_n, 0);
     if (Ec_Fork_Page == 0) {
         var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
         if (pg <= 0) { return 0 - 2; }
         Ec_Fork_Page = pg;
     }
-    dr_alloc_fail_at(0);
-    if (callptr(fp, arg) != DR_OK) { return 0 - 1; }
-    Ec_Fork_Op = fp;
     var pz = Dr_Alloc_Poison;
     dr_alloc_set_poison(0);
-    var r = dr_alloc_sweep(&ec_forked, arg, out_n);
+    var r = 0;
+    dr_alloc_fail_at(0);
+    if (callptr(fp, arg) != DR_OK) { r = 0 - 1; }
+    dr_alloc_fail_at(0);
+    if ((r == 0) && (callptr(fp, arg) != DR_OK)) { r = 0 - 1; }
+    var n = dr_alloc_count();
+    store64(out_n, n);
+    Ec_Fork_Op = fp;
+    var k = 1;
+    while ((r == 0) && (k <= n)) {
+        r = ec_batch(arg, k, av1_min(k + EC_BATCH - 1, n));
+        k = k + EC_BATCH;
+    }
+    dr_alloc_fail_at(0);
+    if ((r == 0) && (callptr(fp, arg) != DR_OK)) { r = 0 - 1; }
     dr_alloc_set_poison(pz);
     return r;
 }
@@ -1203,6 +1237,17 @@ fn main() {
     # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
     dr_alloc_set_poison(1);
     if (av1_tables_init() != DR_OK) { return 1; }
+    # THE OOM SWEEPS FIRST: each sweep forks this process once per allocation (about 7,000 forks in all), and a fork
+    # costs with the process's size. Run last, after the encodes above had grown it toward 1.4 GB, they took half the
+    # suite's minute here, and on CI's virtual machines pushed it past cyrius test's 300 s on some runs (0.8.10's cut)
+    test_group("keyframe encoder: OOM (the sweeps run first, while this process is small)");
+    test_ec_oom();
+    Ec_Sb = 1;
+    test_ec_oom();
+    Ec_Sb = 0;
+    test_group("mode decision and partition search: OOM through the decisions");
+    test_ec_decide_oom();
+    test_ec_partition_oom();
     test_group("keyframe encoder: lossless gives the source back — formats and bit depths");
     test_ec_lossless_formats();
     test_group("keyframe encoder: lossless gives the source back — sizes");
@@ -1226,11 +1271,6 @@ fn main() {
     test_ec_ivf();
     test_group("keyframe encoder: refusals");
     test_ec_refusals();
-    test_group("keyframe encoder: OOM");
-    test_ec_oom();
-    Ec_Sb = 1;
-    test_ec_oom();
-    Ec_Sb = 0;
     test_group("mode decision (0.8.7): decided encodes decode to their reconstruction, lossless to the source");
     test_ec_decided_cases();
     test_group("mode decision: answers known by construction");
@@ -1247,12 +1287,10 @@ fn main() {
     test_ec_partition_cases();
     test_group("partition search: answers known by construction");
     test_ec_partition_known();
-    test_ec_partition_oom();
-    test_group("mode decision: refusals and OOM");
+    test_group("mode decision: refusals, poison, memory");
     test_ec_decide_refusals();
     test_ec_decide_poison();
     test_ec_decide_memory();
-    test_ec_decide_oom();
     return assert_summary();
 }
 

@@ -4,6 +4,36 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — CI: `av1_enc` killed at `cyrius test`'s 300 s, its OOM sweeps forking about 7,000 times
+
+CI's Test step failed on 0.8.10's cut (`4b223c2`): `tests/av1_enc.tcyr` was killed at `cyrius test`'s 300-second
+limit. Locally it takes 61 s. The Test step's durations across recent runs put it near 80 to 115 s on passing runs, so
+it is not slow on every run: it stalls on some.
+
+**Why this suite**: its OOM sweeps (`dr_alloc_sweep`, every allocation failed in turn) made each run in a forked child,
+about 7,000 children, and the two largest sweeps (3,401 and 1,660 runs, an 8x8 block deciding every mode and a 16x8
+deciding its partition) ran last, after the suite's encodes had grown the process toward 1.4 GB. A fork costs more
+the larger the process, and much more on a virtual machine than here. 24 runs here (8 at a time) did not reproduce the
+stall, so this is the most likely cause, not a proven one.
+
+**The fix** (`tests/av1_enc.tcyr` only):
+- **The sweeps run first**, while the process is small.
+- **Each child makes 64 runs** (`EC_BATCH`): about 115 forks in all, and 26 thousand page faults where there were 868
+  thousand. A child holds its 64 runs' memory, a few hundred MB.
+- **Each child then makes one fault-free run**, which must succeed. This is `dr_alloc_sweep`'s last check (no failed
+  run leaves state behind). With one child per run it had become vacuous; now it covers the state each batch's failed
+  runs leave in their child.
+- **A child stuck past 120 s is killed** (`alarm`), and the sweep reports it instead of hanging until the suite's
+  limit.
+
+**Checked:** the suite passes, 457 assertions, in 55 s here. Two canaries on copies of it each fail all seven sweeps:
+an op that swallows its allocation failure, and an op that hangs at one allocation, its child killed after 5 s with
+the suite still finishing (69 s). CI itself is not verified until this is pushed.
+
+**Not changed:** `av1_enc_comp`, `av1_enc_key` and `av1_enc_inter` still fork once per run; they pass on CI (224,
+179 and 154 s in the failing run). The failure on `4bb4b63` (913 s, shorter than a passing run) was something
+else; its job log would tell what.
+
 ## [0.8.10] - 2026-12-06
 
 **A target bitrate is hit, and drishti codes the tools libaom's good quality speed 6 has that it lacked.** The fifth

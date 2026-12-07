@@ -2215,9 +2215,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >
 > 1. **0.8.11, AV1 closes** (the roadmap's last AV1 batch; see NEXT above): round-trip clean on both lanes across the
 >    geometry and format matrix, the encode-lane conformance gate and fuzzing, `docs/api.md`, benchmarks, the arc-end
->    audit. Also: **CI's Test step failed on two pushes of 2026-12-06** (`5a1dce2`, `85509f7`, between passing
->    ones). The job logs need the user's access; `av1_enc_inter` runs near `cyrius test`'s 300 s limit (about 230 s
->    at 0.8.9), the likeliest cause. Ask for the log before changing anything.
+>    audit. Also **CI**: half of the 14 runs to the cut failed in the Test step. The cut's log (the user's, 2026-12-07)
+>    showed `tests/av1_enc.tcyr` killed at `cyrius test`'s 300 s, which the sweep fix under [Unreleased] addresses
+>    (uncommitted; the sweeps run first, 64 runs to a forked child). Verify on CI after the push. `4bb4b63`'s failure
+>    (913 s) was something else; ask for its job log if CI fails again.
 > 2. **A licence question for the user** (asked 2026-12-06, not decided): the modules transcribed from libaom (the
 >    trellis, the warp refinement, global motion) carry no libaom BSD-2 notice. Global motion keeps the BSD notice of
 >    libaom's `third_party/fastfeat` (Rosten), as the rate controller keeps rav1e's.
