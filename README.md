@@ -13,6 +13,8 @@ repo, codec families as flat modules behind a single distlib bundle.
 | **H.265/HEVC** | decode only | libde265 | `src/h265_nal.cyr`, `src/h265_ps.cyr` — bitstream/header layer |
 | **VP8/VP9** | decode + encode | libvpx | `src/vpx_bool.cyr`, `src/vp8.cyr`, `src/vp9.cyr` — bitstream/header layer |
 
+The AV1 API a consumer calls, decode and encode: [`docs/api.md`](docs/api.md).
+
 Per-module surface: [`docs/development/state.md`](docs/development/state.md). Only AV1 has
 gone past the header layer so far — the other three are at their 0.7.0 baseline, awaiting
 their arcs (0.9.x–0.11.x).

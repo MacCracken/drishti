@@ -4,6 +4,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — 0.8.11 bite 3: `docs/api.md`, the AV1 surface a consumer calls
+
+drishti had no API page. A consumer (tarang, tazama, jalwa, aethersafta) had to read the source comments to learn
+what to call. **`docs/api.md`** collects the AV1 surface and points at the source comment that is each function's
+full contract:
+- the conventions: linking and `alloc_init`, return values and handles, the error codes and their values, hostile
+  input, threads, memory and what a returned frame or unit's lifetime is, `drishti_version`;
+- frames (`DrFrame`: planes, subsampling, 16-bit samples);
+- the IVF reader and writer;
+- the streaming decoder, with an example loop;
+- the encoder, with an example: `av1_encoder_new`'s parameters, the 25 decision bits, the setters (qindex, rate
+  control, bitrate, buffer, key frames) and the one-shot functions;
+- a table of where each contract lives.
+
+**Checked against the source:** every function the page names exists with the argument count it gives, and every
+constant it quotes (the error codes, `DR_IVF_END`, `DR_FRAME_MAX_DIM`, the block sizes, the decision bits, the rate
+control modes) has the value it gives. One claim was wrong in the draft and is fixed. Separate instances on separate
+threads are not safe: the arena and frame pool a call allocates from are process-wide, swapped in and restored by
+each call. The README links the page.
+
 ### Added — 0.8.11 bite 2: encode-side fuzzing — random configurations, every unit decoded and compared
 
 The decode lane has been fuzzed since 0.7.118: mutated OBU streams, then mutated real streams through the streaming
