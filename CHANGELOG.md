@@ -41,7 +41,16 @@ below newest first:
 The AV1 arc is closed. Next is 0.9.x, H.264/AVC decode and encode, its batches planned before any code.
 
 **Gates at the cut:**
-@@GATESCUT@@
+- `make test`: 61 suites, **40,646** assertions (+4 since 0.8.10's 40,642: bite 5's split of the no-saved-CDFs test),
+  in 789 s.
+- `make fuzz`: **7,434** assertions over five harnesses (+5: bite 2's `tests/av1_enc.fcyr`).
+- bench, `vet`, `lint` (all 124 targets), `fmt-check`, `version-check` and `distlib --check` all green;
+  `dist/drishti.cyr` regenerated (stamped 0.8.11; the copy committed with bite 5 predated the audit's comment fixes
+  and one of its error codes, and `distlib --check` refused it); all seven programs build; no function name is
+  defined twice.
+- `make conformance`: **9311 matched / 0 known-gap / 0 regressed / 0 skipped** on the cut tree, in 126 minutes, 16
+  cases at a time (9101 at 0.8.10; +210, bite 1's cases). The acceptance: +3.77% and −36.25% on natural pictures,
+  −7.25% and −70.84% on testsrc2, against `aomenc --cpu-used=8` and `--rt`.
 
 ### Changed — 0.8.11 bite 5: the line reconciled, and the arc-end audit
 

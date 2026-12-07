@@ -47,7 +47,7 @@ other limits (display order with no lookahead, one tile, no primary reference fr
 transform, no block under 8x8), and everything else not done or not measured, are listed under **HONEST STATUS** in
 [`docs/development/roadmap.md`](docs/development/roadmap.md), which also says why no "% done" is printed.
 
-**Gates at 0.8.11:** `make test` @@TEST@@; `make fuzz` 7,434 assertions over five harnesses; `make conformance`
+**Gates at 0.8.11:** `make test` 61 suites, 40,646 assertions; `make fuzz` 7,434 assertions over five harnesses; `make conformance`
 9311 matched / 0 known-gap / 0 regressed / 0 skipped.
 
 The other three families are at their 0.7.0 baseline, the bitstream and header layer:

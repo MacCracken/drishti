@@ -13,7 +13,11 @@ decode lane covers (`f8c53df`); 2 encode-side fuzzing, `tests/av1_enc.fcyr` (`c1
 (`67da69f`); `NOTICE.md`, the code adapted from libaom, rav1e and dav1d with their licences (`15e25de`, the user's
 decision: attribution, no BSD terms on drishti); 4 benchmarks against dav1d, aomdec, aomenc and rav1e,
 `docs/benchmarks.md` (`d6fe2a9`); 5 the reconciliation and the arc-end audit (the cut).
-- **Gates at the cut:** @@GATES@@
+- **Gates at the cut:** make test 61 suites, 40,646 assertions (+4 since 0.8.10), 789 s; fuzz 7,434 (+5); bench /
+  vet / lint / fmt / version-check / distlib --check OK; dist regenerated (stamped 0.8.11; the copy committed with bite
+  5 was stale, refused by `distlib --check`); all seven programs build; no duplicate function names; `make conformance`
+  9311/0/0/0 on the cut tree in 126 min, 16 at a time (+210, bite 1's cases); acceptance natural +3.77% / −36.25%,
+  testsrc2 −7.25% / −70.84%.
 - **The arc-end audit** (four read-only agents: the public docs, the plan and state docs, the release notes, the source
   comments with their spec citations; then two fixing agents): overstated or stale claims in every doc (17 in the public
   docs, 13 in the release notes, about 11 groups in the plan and state docs), each fixed by hand; stale notes in about
