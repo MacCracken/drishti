@@ -4,35 +4,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Fixed — CI: `av1_enc` killed at `cyrius test`'s 300 s, its OOM sweeps forking about 7,000 times
+### Added — 0.8.11 bite 1: the encoder at every size and in every format the decode lane covers
 
-CI's Test step failed on 0.8.10's cut (`4b223c2`): `tests/av1_enc.tcyr` was killed at `cyrius test`'s 300-second
-limit. Locally it takes 61 s. The Test step's durations across recent runs put it near 80 to 115 s on passing runs, so
-it is not slow on every run: it stalls on some.
+0.8.11 is the AV1 arc's last batch: round-trip clean on both lanes. The decode lane's geometry has been gated since
+0.8.3: a dimension sweep from 1x1 at both superblock sizes, and every chroma format at every bit depth. The encode
+lane's `make conformance` cases (since 0.8.6) stopped at 17x9, and no encoder case coded 4:2:2 at 12 bits or
+monochrome at 10 or 12.
 
-**Why this suite**: its OOM sweeps (`dr_alloc_sweep`, every allocation failed in turn) made each run in a forked child,
-about 7,000 children, and the two largest sweeps (3,401 and 1,660 runs, an 8x8 block deciding every mode and a 16x8
-deciding its partition) ran last, after the suite's encodes had grown the process toward 1.4 GB. A fork costs more
-the larger the process, and much more on a virtual machine than here. 24 runs here (8 at a time) did not reproduce the
-stall, so this is the most likely cause, not a proven one.
+**The encoder's dimension sweep** (`encdimcase`, 32 cases): the decode sweep's sixteen sizes (1x1, 2x2, 3x5, 1x64,
+64x1, 8x8, 9x9, 33x17, 65x47, 127x129, 175x143 and 257x31 at 64x64 superblocks; 3x5, 129x127, 199x113 and 31x257 at
+128x128), each six pictures of a noisy mandelbrot coded by drishti deciding nothing and deciding everything (33554431).
+Every stream decodes in drishti to the encoder's reconstruction, codes exactly W x H in every frame, and decodes in
+aomdec and dav1d to drishti's output, frame for frame: 192 frames. No case is refused as vacuous: at 1x1 no coding
+tool can show, and the claim is that deciding them all codes a stream every decoder reads alike.
 
-**The fix** (`tests/av1_enc.tcyr` only):
-- **The sweeps run first**, while the process is small.
-- **Each child makes 64 runs** (`EC_BATCH`): about 115 forks in all, and 26 thousand page faults where there were 868
-  thousand. A child holds its 64 runs' memory, a few hundred MB.
-- **Each child then makes one fault-free run**, which must succeed. This is `dr_alloc_sweep`'s last check (no failed
-  run leaves state behind). With one child per run it had become vacuous; now it covers the state each batch's failed
-  runs leave in their child.
-- **A child stuck past 120 s is killed** (`alarm`), and the sweep reports it instead of hanging until the suite's
-  limit.
+**The three formats no encoder case coded** (`intercase` kinds `int422b12`, `intmonob10`, `intmonob12`): 4:2:2 at 12
+bits and monochrome at 10 and 12, each five pictures panned, deciding the motion and the references. Each decodes in
+aomdec and dav1d to drishti's reconstruction. The encoder now covers every format at every depth, as the decoder does.
 
-**Checked:** the suite passes, 457 assertions, in 55 s here. Two canaries on copies of it each fail all seven sweeps:
-an op that swallows its allocation failure, and an op that hangs at one allocation, its child killed after 5 s with
-the suite still finishing (69 s). CI itself is not verified until this is pushed.
+**Found:** nothing. Before writing the cases, every size was encoded both ways through `enc-check`, and every one
+decoded to its reconstruction.
 
-**Not changed:** `av1_enc_comp`, `av1_enc_key` and `av1_enc_inter` still fork once per run; they pass on CI (224,
-179 and 154 s in the failing run). The failure on `4bb4b63` (913 s, shorter than a passing run) was something
-else; its job log would tell what.
+**Gates:** the new cases, run alone: 35 cases, 210 frames, 0 regressed. Only `scripts/conformance.sh` changed, so no
+suite or fuzz count moved.
 
 ## [0.8.10] - 2026-12-06
 
@@ -108,6 +102,37 @@ decision on, drishti takes hundreds to thousands of times aomenc's encode time. 
   (stamped 0.8.10); all five programs build; no function name is defined twice.
 - `make conformance`: **9101 matched / 0 known-gap / 0 regressed / 0 skipped** on the cut tree, in 99 minutes, 16 cases
   at a time (7709 at 0.8.9).
+
+### Fixed — CI (after the cut, in the tagged release): `av1_enc` killed at 300 s, its OOM sweeps forking 7,000 times
+
+CI's Test step failed on 0.8.10's cut (`4b223c2`): `tests/av1_enc.tcyr` was killed at `cyrius test`'s 300-second
+limit. Locally it takes 61 s. The Test step's durations across recent runs put it near 80 to 115 s on passing runs, so
+it is not slow on every run: it stalls on some.
+
+**Why this suite**: its OOM sweeps (`dr_alloc_sweep`, every allocation failed in turn) made each run in a forked child,
+about 7,000 children, and the two largest sweeps (3,401 and 1,660 runs, an 8x8 block deciding every mode and a 16x8
+deciding its partition) ran last, after the suite's encodes had grown the process toward 1.4 GB. A fork costs more
+the larger the process, and much more on a virtual machine than here. 24 runs here (8 at a time) did not reproduce the
+stall, so this is the most likely cause, not a proven one.
+
+**The fix** (`tests/av1_enc.tcyr` only):
+- **The sweeps run first**, while the process is small.
+- **Each child makes 64 runs** (`EC_BATCH`): about 115 forks in all, and 26 thousand page faults where there were 868
+  thousand. A child holds its 64 runs' memory, a few hundred MB.
+- **Each child then makes one fault-free run**, which must succeed. This is `dr_alloc_sweep`'s last check (no failed
+  run leaves state behind). With one child per run it had become vacuous; now it covers the state each batch's failed
+  runs leave in their child.
+- **A child stuck past 120 s is killed** (`alarm`), and the sweep reports it instead of hanging until the suite's
+  limit.
+
+**Checked:** the suite passes, 457 assertions, in 55 s here. Two canaries on copies of it each fail all seven sweeps:
+an op that swallows its allocation failure, and an op that hangs at one allocation, its child killed after 5 s with
+the suite still finishing (69 s). CI passed on the tagged commit (`bf42a15`), its Test step in 916 s where passing runs
+had taken about 1,100.
+
+**Not changed:** `av1_enc_comp`, `av1_enc_key` and `av1_enc_inter` still fork once per run; they pass on CI (224,
+179 and 154 s in the failing run). The failure on `4bb4b63` (913 s, shorter than a passing run) was something
+else; its job log would tell what.
 
 ### Changed — the acceptance bars re-set to what drishti now measures against aomenc
 

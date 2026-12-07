@@ -2213,12 +2213,13 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > lines stay open: a `--lag-in-frames`-style lookahead "if RC needs it" (nothing has shown it does) and why the trellis
 > costs on the testsrc2 pan (item 3). In order:
 >
-> 1. **0.8.11, AV1 closes** (the roadmap's last AV1 batch; see NEXT above): round-trip clean on both lanes across the
->    geometry and format matrix, the encode-lane conformance gate and fuzzing, `docs/api.md`, benchmarks, the arc-end
->    audit. Also **CI**: half of the 14 runs to the cut failed in the Test step. The cut's log (the user's, 2026-12-07)
->    showed `tests/av1_enc.tcyr` killed at `cyrius test`'s 300 s, which the sweep fix under [Unreleased] addresses
->    (uncommitted; the sweeps run first, 64 runs to a forked child). Verify on CI after the push. `4bb4b63`'s failure
->    (913 s) was something else; ask for its job log if CI fails again.
+> 1. **0.8.11, AV1 closes** (the roadmap's last AV1 batch; see NEXT above), IN PROGRESS from 2026-12-07; the user
+>    lets each bite be committed as it lands and tags the release. Bite 1 done: the encoder at every decode-sweep size
+>    (1x1 up, both superblock sizes, deciding nothing and everything) and in every format at every depth, gated by
+>    aomdec and dav1d. Left: encode-side fuzzing (`tests/av1_enc.fcyr`, written), `docs/api.md` (written), benchmarks
+>    (decode against dav1d, encode against aomenc and rav1e), the arc-end audit, and the CHANGELOG, state.md, roadmap
+>    and README reconciled. **CI** passes on the 0.8.10 tag (`bf42a15`, Test step 916 s) after the `av1_enc` sweep fix;
+>    `4bb4b63`'s earlier failure (913 s) was something else, so ask for its job log if CI fails again.
 > 2. **A licence question for the user** (asked 2026-12-06, not decided): the modules transcribed from libaom (the
 >    trellis, the warp refinement, global motion) carry no libaom BSD-2 notice. Global motion keeps the BSD notice of
 >    libaom's `third_party/fastfeat` (Rosten), as the rate controller keeps rav1e's.

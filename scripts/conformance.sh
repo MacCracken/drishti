@@ -447,7 +447,7 @@ skip_external() { # reason
     for c in $ACC_CASES; do skip_ext "${c%%:*}:$(echo "$c" | cut -d: -f3-)" "$1"; done
     # the inter frame encoder's sections (0.8.8 on), which vs_judge judges against aomdec
     for c in $INTER_CASES $KEY_CASES $ENCPAL_CASES $ENCIBC_CASES $ENCHP_CASES $ENCTR_CASES $ENCWR_CASES \
-      $ENCGM_CASES; do
+      $ENCGM_CASES $ENCDIM_CASES $ENCFMT_CASES; do
         skip_ext "$c" "$1"
     done
 }
@@ -1198,7 +1198,10 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         int422b10)       pf=yuv422p10le; bd=10; fmt=2 ;;
         int444)          pf=yuv444p;     bd=8;  fmt=3 ;;
         int444b10ll)     pf=yuv444p10le; bd=10; fmt=3 ;;
+        int422b12)       pf=yuv422p12le; bd=12; fmt=2 ;;
         intmono)         pf=gray;        bd=8;  fmt=0 ;;
+        intmonob10)      pf=gray10le;    bd=10; fmt=0 ;;
+        intmonob12)      pf=gray12le;    bd=12; fmt=0 ;;
         *) echo "  $n: SETUP FAILED (unknown case kind)"; fail=$((fail+1)); return ;;
     esac
     if [ "$rcq" = "1" ]; then rcm=1; fi
@@ -1811,6 +1814,44 @@ intmono_131x99_q100_b3_f4_nat_zoom_d16777568 int420b12_128x128_q40_b6_f4_nat_zoo
 int420ll_176x144_q0_b6_f3_nat_zoom_d16777568 int420_176x144_q60_b3_f4_nat_zoom_d18874720 \
 int420_176x144_q80_b3_f4_nat_zoom_d31719423 int420_352x288_q120_b3_f4_nat_zoom_d31719423 \
 int420_160x120_q120_b3_f12_nat_zoom_vbr150_d31719423"
+# THE ENCODER'S DIMENSION SWEEP (0.8.11): the decode lane's dimension sweep (DIM_CASES: 1x1 up, at both superblock
+# sizes), encoded by drishti — six pictures of a noisy mandelbrot (a key frame, then inter frames) at qindex 100 in
+# blocks from 8x8, deciding nothing (d0) and deciding everything (d33554431). Every stream must decode in drishti to
+# the encoder's reconstruction (enc-check), code exactly W x H in every frame (the probe), and decode in aomdec and
+# dav1d to drishti's output, frame for frame. No case is refused as vacuous: at 1x1 no coding tool can show, and the
+# claim is that deciding them all, at every size, codes a stream every decoder reads alike.
+ENCDIM_SIZES="1x1_sb64 2x2_sb64 3x5_sb64 1x64_sb64 64x1_sb64 8x8_sb64 9x9_sb64 33x17_sb64 65x47_sb64 127x129_sb64 \
+175x143_sb64 257x31_sb64 3x5_sb128 129x127_sb128 199x113_sb128 31x257_sb128"
+ENCDIM_CASES=""
+for g in $ENCDIM_SIZES; do ENCDIM_CASES="$ENCDIM_CASES edim_${g}_d0 edim_${g}_d33554431"; done
+# ...and the three formats and depths no encoder case coded before (0.8.11): 4:2:2 at 12 bits, monochrome at 10 and
+# 12 — every format at every depth now, as the decode lane's chroma formats and high bit depth sections cover them
+ENCFMT_CASES="int422b12_72x40_q80_b3_f5_pan_d96 intmonob10_99x61_q100_b3_f5_pan_d96 intmonob12_99x61_q100_b3_f5_pan_d96"
+encdimcase() { # name = edim_WxH_sbS_dD
+    local n="$1" geo sbx dx
+    IFS=_ read -r _ geo sbx dx <<< "$n"
+    local w="${geo%x*}" h="${geo#*x}" sb="${sbx#sb}" dec="${dx#d}" fr=6 out
+    rm -f "${WORK:?}/$n.ivf" "${WORK:?}/$n.src.yuv" build/enc-input.yuv build/enc-input.cfg build/enc-out.ivf
+    ffmpeg -loglevel error -y -f lavfi -i "mandelbrot=size=${w}x${h}:rate=30,noise=alls=6:allf=t" -frames:v "$fr" \
+        -pix_fmt yuv420p -f rawvideo "$WORK/$n.src.yuv" 2>/dev/null || {
+        echo "  $n: SETUP FAILED (ffmpeg)"; fail=$((fail+1)); return; }
+    cp "$WORK/$n.src.yuv" build/enc-input.yuv
+    echo "$w $h 8 1 100 3 $sb $dec $fr" > build/enc-input.cfg
+    out=$(timeout $((1800 * CONF_TMUL)) ./build/drishti-enc-check 2>&1)
+    if ! echo "$out" | grep -q '^SUMMARY ok'; then
+        echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' ' | cut -c1-300))"
+        fail=$((fail+1)); return
+    fi
+    cp build/enc-out.ivf "$WORK/$n.ivf"
+    rm -f build/conformance-input.ivf
+    cp "$WORK/$n.ivf" build/conformance-input.ivf || { echo "  $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+    local prop
+    if ! prop=$(dim_property exact "$w" "$h"); then
+        echo "  $n: REGRESSED (not every frame is ${w}x${h}: $prop)"; fail=$((fail+1)); return
+    fi
+    echo "  $n ($(echo "$out" | grep -o 'bytes=[0-9]*'); ${sb}x${sb} superblocks; decide $dec)"
+    vs_judge "$n" "$fr"
+}
 KEY_CASES="int420_176x144_q120_b6_f24_pan_ki8_d96 int422b10_72x40_q100_b3_f20_pan_ki6_d96 \
 intmono_99x61_q160_b3_f16_pan_ki5_d96 int420_176x144_q60_b6_f12_pan_s128_ki4_d96 \
 int420_176x144_q120_b6_f24_cut_d264447 int420_176x144_q120_b6_f39_nat_d262399 \
@@ -4267,5 +4308,8 @@ echo "--- a local warp's NEWMV refined: libaom's av1_refine_warped_mv before the
 for c in $ENCWR_CASES; do C intercase "$c"; done
 echo "--- global motion: libaom's estimate (DIS flow, RANSAC) coded, every GLOBALMV block warped by it (bite 12) ---"
 for c in $ENCGM_CASES; do C intercase "$c"; done
+echo "--- the encoder's dimension sweep: 1x1 .. 257x31, both superblock sizes, deciding nothing and all (0.8.11) ---"
+for c in $ENCDIM_CASES; do C encdimcase "$c"; done
+for c in $ENCFMT_CASES; do C intercase "$c"; done
 
 finish
