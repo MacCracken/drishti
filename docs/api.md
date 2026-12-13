@@ -44,7 +44,8 @@ H.264, H.265, VP8 and VP9 are later arcs (0.9.x to 0.11.x). Their parsers exist,
 - **Memory.** Decoders and encoders allocate from arenas and frame pools of their own, sized by what they decode or
   code and reused from frame to frame ([ADR 0002](adr/0002-decoder-memory-frame-arena-and-pool.md),
   [ADR 0003](adr/0003-encoder-memory-the-decoders-arena-and-pool.md)). Nothing is freed one object at a time: an
-  instance settles at a fixed footprint after its first few pictures. **What a call returns is valid until the next
+  instance settles at a fixed footprint after its first few pictures: what its largest pictures need (under twice that
+  while picture sizes keep growing), however many OBUs, tiles or tile groups they carry. **What a call returns is valid until the next
   call on the same instance**; copy it with `dr_frame_clone` to keep it. Nothing drishti hands out is freed by the
   caller.
 - **Version.** `drishti_version()` returns `MAJOR * 1000000 + MINOR * 1000 + PATCH` (0.8.11 is 8011).
@@ -57,7 +58,7 @@ suby = 0`, 4:4:4 is both 0.
 
 | function | |
 |---|---|
-| `dr_frame_new(w, h, num_planes, subx, suby, bit_depth, border, &err)` | a new frame; `border` pads every plane edge (0 is fine for a caller's picture) |
+| `dr_frame_new(w, h, num_planes, subx, suby, bit_depth, border, &err)` | a new frame; `border` (0 to `DR_FRAME_MAX_BORDER`, 256) pads every plane edge (0 is fine for a caller's picture) |
 | `dr_frame_width(f)`, `dr_frame_height(f)`, `dr_frame_num_planes(f)`, `dr_frame_bit_depth(f)`, `dr_frame_subx(f)`, `dr_frame_suby(f)` | its shape |
 | `dr_frame_plane_width(f, p)`, `dr_frame_plane_height(f, p)`, `dr_frame_plane_stride(f, p)`, `dr_frame_plane_ptr(f, p)` | plane `p`'s visible size, its stride in samples, and the address of its sample (0, 0) |
 | `dr_frame_get(f, p, x, y)`, `dr_frame_set(f, p, x, y, v)` | one sample (no bounds check: stay inside the plane) |
@@ -65,7 +66,7 @@ suby = 0`, 4:4:4 is both 0.
 | `dr_frame_clone(f, &err)` | a copy of the visible samples, the caller's for good |
 
 Samples are stored as little-endian `u16`: `load16(dr_frame_plane_ptr(f, p) + ((y * stride) + x) * 2)`. A frame
-side past `DR_FRAME_MAX_DIM` (16384) is `DR_ERR_OVERSIZE`.
+side past `DR_FRAME_MAX_DIM` (16384) is `DR_ERR_OVERSIZE`; a border past `DR_FRAME_MAX_BORDER` (256) is `DR_ERR_BOUNDS`.
 
 ## IVF (`src/ivf.cyr`)
 
@@ -103,6 +104,10 @@ while (dr_ivf_next_frame(r, &tu, &tu_len, &pts) == DR_OK) {
 | `av1_decoder_set_frame_size_limit(dec, max_pixels)` | refuse any frame larger than this with `DR_ERR_OVERSIZE` (0, the default, is `DR_FRAME_MAX_DIM` per side) |
 | `av1_decoder_error(dec)`, `av1_decoder_count(dec)`, `av1_decoder_shown_count(dec)`, `av1_decoder_seq(dec)`, `av1_decoder_last_decoded(dec)` | its state |
 | `av1_decoder_set_large_scale_tile(dec, on)`, `av1_decoder_set_anchor(dec, idx, frame)`, `av1_decoder_tile_list_count(dec)` | large-scale tile mode (7.3): with it on, `av1_decoder_decode` decodes tile list OBUs against the application's anchor frames (outside the mode a tile list is `DR_ERR_UNSUPPORTED`) |
+
+A sequence header that changes starts a new coded video sequence (7.5): its first frame must be a shown key frame,
+and anything else is `AV1_ERR_BAD_FRAME`; a change while a frame still waits for its tile groups is
+`AV1_ERR_BAD_SEQ`. A frame OBU whose header sets `show_existing_frame` is `AV1_ERR_BAD_FRAME` (5.10).
 
 What the decoder covers: every profile, bit depth (8, 10, 12) and chroma format; every coding tool, film grain,
 superres, scaled references, scalable streams at every operating point, and large-scale tile; every frame of all 242

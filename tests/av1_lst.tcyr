@@ -457,6 +457,155 @@ fn test_lst_frame_size_limit() {
     return 0;
 }
 
+# A tile list's output samples outside its tiles are 0 (7.3.1 leaves them undefined; drishti writes 0). That rests on
+# dr_frame_new handing out ZEROED planes — a fresh frame and a reused pooled one alike — and av1_decode_tile_list no
+# longer zero-fills the output a second time (0.8.12, PARSE-15: up to 512 MiB of redundant stores a tile list). The
+# witness: the reproducer's first tile list (all 64 tiles of its 8 x 8 output), then the same list cut to its FIRST
+# entry (tile_count_minus_1 0, f(16) at payload bytes 2-3). The second output is the first's pooled frame, reused:
+# every sample the first list wrote outside tile 0 must read 0 again.
+fn test_lst_untouched_zero() {
+    var buf = alloc(32768);   # bytes; the reproducer is 16115
+    var n = file_read_all("tests/repro/lst-256x256.ivf", buf, 32768);
+    var e = 0;
+    var r = dr_ivf_reader_init(buf, n, &e);
+    var dec = av1_decoder_new(0);
+    var out1 = 0;
+    var tl = 0 - 1;   # the first tile list OBU's payload, in unit 6
+    var tls = 0;
+    var k = 0;
+    while (k < 6) {   # 4 anchors, the camera header, the first tile list
+        var pp = 0;
+        var ps = 0;
+        var pt = 0;
+        dr_ivf_next_frame(r, &pp, &ps, &pt);
+        k = k + 1;
+        var derr = 0;
+        out1 = av1_decoder_decode(dec, pp, ps, &derr);
+        if (k <= 4) { av1_decoder_set_anchor(dec, k - 1, av1_decoder_last_decoded(dec)); }
+        if (k == 4) { av1_decoder_set_large_scale_tile(dec, 1); }
+        if (k == 6) {
+            var it = av1_obu_iter_init(pp, ps);
+            var ot = 0;
+            var oo = 0;
+            var os = 0;
+            while (av1_obu_next(it, &ot, &oo, &os) == DR_OK) {
+                if (ot == AV1_OBU_TILE_LIST) { tl = pp + oo; tls = os; }
+            }
+        }
+    }
+    assert_neq(out1, 0, "the first tile list decodes");
+    assert(tl != (0 - 1), "...from a TILE_LIST OBU");
+    if ((out1 == 0) || (tl == (0 - 1))) { return 0; }
+    var t0w = dr_frame_width(out1) / 8;   # 64: the 8 x 8 output's tile size
+    var nz = 0;
+    var y = 0;
+    while (y < dr_frame_height(out1)) {
+        var x = t0w;
+        while (x < dr_frame_width(out1)) { if (dr_frame_get(out1, 0, x, y) != 0) { nz = nz + 1; } x = x + 1; }
+        y = y + 1;
+    }
+    assert_gt(nz, 0, "...writing non-zero samples outside tile 0 (the region the next list leaves alone)");
+    # the cut list: the 4-byte header with tile_count_minus_1 0, then the first entry (5 bytes + its data)
+    var dsz = ((load8(tl + 7) << 8) | load8(tl + 8)) + 1;
+    var plen = 4 + 5 + dsz;
+    var pay = alloc(plen);
+    memcpy(pay, tl, plen);
+    store8(pay + 2, 0);
+    store8(pay + 3, 0);
+    var bw = dr_bw_init(plen + 16);
+    av1_obu_write_header(bw, AV1_OBU_TILE_LIST, 0, 0, 0, 1, plen);
+    var i = 0;
+    while (i < plen) { dr_bw_put_bits(bw, load8(pay + i), 8); i = i + 1; }
+    var un = dr_bw_flush(bw);
+    var derr2 = 0;
+    var out2 = av1_decoder_decode(dec, dr_bw_buf(bw), un, &derr2);
+    assert_eq(derr2, DR_OK, "the one-entry list decodes");
+    assert_eq(out2, out1, "...into the first list's output frame, reused from the pool");
+    if (out2 == 0) { return 0; }
+    var stale = 0;
+    var p = 0;
+    while (p < dr_frame_num_planes(out2)) {
+        var sx = 0;
+        var sy = 0;
+        if (p > 0) { sx = dr_frame_subx(out2); sy = dr_frame_suby(out2); }
+        var yy = 0;
+        while (yy < (dr_frame_height(out2) >> sy)) {
+            var xx = 0;
+            while (xx < (dr_frame_width(out2) >> sx)) {
+                var in_t0 = (xx < (t0w >> sx)) && (yy < (t0w >> sy));
+                if ((in_t0 == 0) && (dr_frame_get(out2, p, xx, yy) != 0)) { stale = stale + 1; }
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+        p = p + 1;
+    }
+    assert_eq(stale, 0, "...and every sample outside its one tile reads 0, in every plane");
+    return 0;
+}
+
+# A tile list's entries decode one at a time, and an entry's tile state is dead once its tile is copied out: every
+# entry after the first (which owns the frame's grids) is released (0.8.12, PARSE-8). Before, a 512-entry list kept
+# 512 tiles' CDF families and scratch (~160 KB each here) in the arena. The witness: the reproducer's first list cut
+# to its first entry, against the same entry repeated 64 times (the 8 x 8 output's limit, 7.3.1), each through a
+# fresh decoder (the 4 anchors, the camera header, the list): 64 entries must need no more arena than one.
+fn lst_list_arena(copies): i64 {
+    var buf = alloc(32768);   # bytes; the reproducer is 16115
+    var n = file_read_all("tests/repro/lst-256x256.ivf", buf, 32768);
+    var e = 0;
+    var r = dr_ivf_reader_init(buf, n, &e);
+    var dec = av1_decoder_new(0);
+    var k = 0;
+    while (k < 6) {
+        var pp = 0;
+        var ps = 0;
+        var pt = 0;
+        dr_ivf_next_frame(r, &pp, &ps, &pt);
+        k = k + 1;
+        var unit = pp;
+        var ulen = ps;
+        if (k == 6) {
+            var it = av1_obu_iter_init(pp, ps);
+            var ot = 0;
+            var oo = 0;
+            var os = 0;
+            var tl = 0;
+            while (av1_obu_next(it, &ot, &oo, &os) == DR_OK) { if (ot == AV1_OBU_TILE_LIST) { tl = pp + oo; } }
+            if (tl == 0) { return 0 - 1; }
+            var esz = 5 + ((load8(tl + 7) << 8) | load8(tl + 8)) + 1;   # the first entry: 5 header bytes + its data
+            var plen = 4 + (copies * esz);
+            var bw = dr_bw_init(plen + 16);
+            av1_obu_write_header(bw, AV1_OBU_TILE_LIST, 0, 0, 0, 1, plen);
+            dr_bw_put_bits(bw, load8(tl), 8);       # output_frame_width_in_tiles_minus_1
+            dr_bw_put_bits(bw, load8(tl + 1), 8);   # output_frame_height_in_tiles_minus_1
+            dr_bw_put_bits(bw, copies - 1, 16);     # tile_count_minus_1
+            var c = 0;
+            while (c < copies) {
+                var i = 0;
+                while (i < esz) { dr_bw_put_bits(bw, load8(tl + 4 + i), 8); i = i + 1; }
+                c = c + 1;
+            }
+            ulen = dr_bw_flush(bw);
+            unit = dr_bw_buf(bw);
+        }
+        var derr = 0;
+        var out = av1_decoder_decode(dec, unit, ulen, &derr);
+        if (derr != DR_OK) { return 0 - 1; }
+        if ((k == 6) && (out == 0)) { return 0 - 1; }
+        if (k <= 4) { av1_decoder_set_anchor(dec, k - 1, av1_decoder_last_decoded(dec)); }
+        if (k == 4) { av1_decoder_set_large_scale_tile(dec, 1); }
+    }
+    return av1_decoder_arena_bytes(dec);
+}
+fn test_lst_tile_memory() {
+    var one = lst_list_arena(1);
+    var many = lst_list_arena(64);
+    assert_gt(one, 0, "the first entry alone decodes");
+    assert_gt(many, 0, "...and repeated 64 times");
+    assert_lte(many, one, "64 entries need no more arena than one (was 63 tiles' state more)");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("tile_list_obu (5.12) and its limits");
@@ -470,6 +619,9 @@ fn main() {
     test_lst_refusals();
     test_lst_frame_size_limit();
     test_lst_dispatch();
+    test_group("the output outside the tiles (7.3.1)");
+    test_lst_untouched_zero();
+    test_lst_tile_memory();
     test_group("the scratch reference slot (7.3.1)");
     test_lst_scratch_slot();
     test_lst_camera_alignment();

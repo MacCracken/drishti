@@ -171,6 +171,25 @@ fn test_frame_reject() {
     assert_eq(e, DR_ERR_BOUNDS, "bad subx -> bounds");
     assert_eq(dr_frame_new(16, 16, 3, 1, 1, 8, 0 - 1, &e), 0, "negative border rejected");
     assert_eq(e, DR_ERR_BOUNDS, "negative border -> bounds");
+    # The border cap (0.8.12): border was checked only for < 0, and (alloc + 2 * border) squared wraps. At 2^62 a 1x8
+    # frame's planes "needed" 16 bytes: the call returned DR_OK, its stride 2^63 + 1, and a dr_frame_set inside the
+    # documented [-border, h + border) range wrote past the 16-byte buffer into the next allocation.
+    assert_eq(dr_frame_new(1, 8, 1, 0, 0, 8, 4611686018427387904, &e), 0, "border 2^62 rejected");
+    assert_eq(e, DR_ERR_BOUNDS, "border 2^62 -> bounds");
+    assert_eq(dr_frame_new(2, 1, 1, 0, 0, 8, 4611686018427387904, &e), 0, "border 2^62 (2x1) rejected");
+    assert_eq(e, DR_ERR_BOUNDS, "...-> bounds");
+    assert_eq(dr_frame_new(16, 16, 3, 1, 1, 8, 2147483648, &e), 0, "border 2^31 rejected");
+    assert_eq(e, DR_ERR_BOUNDS, "border 2^31 -> bounds, not an attempted multi-TB allocation");
+    assert_eq(dr_frame_new_ext(16, 16, 32, 32, 1, 0, 0, 8, DR_FRAME_MAX_BORDER + 1, &e), 0,
+      "dr_frame_new_ext: one past the cap rejected");
+    assert_eq(e, DR_ERR_BOUNDS, "...-> bounds");
+    var fb = dr_frame_new(2, 1, 1, 0, 0, 8, DR_FRAME_MAX_BORDER, &e);
+    assert_neq(fb, 0, "a border of exactly DR_FRAME_MAX_BORDER is accepted");
+    assert_eq(e, DR_OK, "...-> ok");
+    if (fb != 0) {
+        assert_eq(dr_frame_plane_stride(fb, 0), 2 + (2 * DR_FRAME_MAX_BORDER), "...laid out at its border");
+    }
+    assert_eq(DR_FRAME_MAX_BORDER, 256, "the cap is 256 samples (the decoder pads 32)");
     # Dimension bomb.
     assert_eq(dr_frame_new(16385, 16, 3, 1, 1, 8, 0, &e), 0, "oversize width rejected");
     assert_eq(e, DR_ERR_OVERSIZE, "oversize width -> oversize");
@@ -266,6 +285,13 @@ fn test_alloc_invariant() {
     assert_eq(load64(oe), DR_ERR_BOUNDS, "invariant: alloc < visible rejected");
     dr_frame_new_ext(20000, 40, 8, 8, 1, 0, 0, 8, 8, oe);
     assert_eq(load64(oe), DR_ERR_OVERSIZE, "invariant: oversize visible dim reports OVERSIZE");
+    # the documented layout (frame.cyr's header and dr_frame_get / set): stride = ALLOCATED width + 2 * border, and
+    # the valid range [-border, alloc_w + border) x [-border, alloc_h + border) — not the visible width's (20 + 64)
+    var x = dr_frame_new_ext(20, 18, 64, 64, 1, 0, 0, 8, 32, oe);
+    assert_eq(dr_frame_plane_stride(x, 0), 64 + (2 * 32), "layout: stride = alloc_w + 2 * border");
+    var base = dr_frame_plane_ptr(x, 0) - (((32 * 128) + 32) * 2);   # the buffer: (64 + 64) x (64 + 64) u16
+    var last = dr_frame_plane_ptr(x, 0) + ((((64 + 31) * 128) + (64 + 31)) * 2);
+    assert_eq(last, base + (((128 * 128) - 1) * 2), "layout: (alloc + border - 1) on both axes is the last sample");
     return 0;
 }
 
@@ -400,11 +426,13 @@ fn test_frame_pool() {
     var mono = dr_frame_new(30, 20, 1, 0, 0, 8, 4, &e);
     assert_eq(dr_frame_num_planes(mono), 1, "a mono frame");
     assert_eq(dr_frame_pool_count(pool), 4, "...is a new entry: no 3-plane frame is reused for it");
-    # a LARGER frame than any free one is made new
+    # a LARGER frame than any free one REGROWS an idle free entry with its plane count (0.8.12; it used to be a new
+    # entry, so a stream of growing frames kept every size it had seen): a, b and d were last taken or held two sweeps
+    # ago (the idle rule itself is pinned in test_frame_pool_regrow)
     dr_frame_pool_sweep(pool);
     var lg = dr_frame_new(200, 100, 3, 1, 1, 8, 8, &e);
     assert_eq(dr_frame_width(lg), 200, "a larger frame");
-    assert_eq(dr_frame_pool_count(pool), 5, "...nothing free is big enough: a new entry");
+    assert_eq(dr_frame_pool_count(pool), 4, "...nothing free is big enough: an idle entry is regrown, not a new one");
     # the best fit: a small request takes the smallest free frame that holds it, not the first that does — in a
     # fresh pool whose FIRST entry is the large frame
     var bp = dr_frame_pool_new();
@@ -419,7 +447,7 @@ fn test_frame_pool() {
     assert_eq(dr_frame_pool_use(prev), pool, "closing returns the pool");
     var g0 = dr_alloc_global_bytes();
     var out = dr_frame_new(16, 16, 1, 0, 0, 8, 0, &e);
-    assert_eq(dr_frame_pool_count(pool), 5, "no pool active: dr_frame_new allocates as before");
+    assert_eq(dr_frame_pool_count(pool), 4, "no pool active: dr_frame_new allocates as before");
     assert_eq(dr_alloc_global_bytes(), g0 + 200 + 512, "...the record and its one plane, from the allocator");
     assert_neq(out, 0, "...a frame");
     assert_eq(dr_frame_pool_root(pool, 12345), 0, "rooting a frame the pool does not own is ignored");
@@ -447,22 +475,154 @@ fn test_frame_pool_poison() {
     dr_frame_pool_use(prev);
     return 0;
 }
-# every allocation of a pooled take failing -> 0 with DR_ERR_OOM, and no half-built entry is left behind
-var Fp_Oom_Pool = 0;
+# every allocation of a pooled take failing -> 0 with DR_ERR_OOM: a fresh pool (its record and entry array), a new
+# entry (the frame record and three planes), and — two sweeps later, idle — that entry regrown for a larger frame
+# (three planes)
 fn frame_pool_oom_op(a): i64 {
-    var prev = dr_frame_pool_use(Fp_Oom_Pool);
-    dr_frame_pool_sweep(Fp_Oom_Pool);
+    var pool = dr_frame_pool_new();
+    if (pool == 0) { return DR_ERR_OOM; }
+    var prev = dr_frame_pool_use(pool);
     var e = 0;
-    var f = dr_frame_new(48 + (dr_frame_pool_count(Fp_Oom_Pool) * 16), 32, 3, 1, 1, 8, 4, &e);
+    var f = dr_frame_new(48, 32, 3, 1, 1, 8, 4, &e);
+    if (f != 0) {
+        dr_frame_pool_sweep(pool);
+        dr_frame_pool_sweep(pool);
+        f = dr_frame_new(96, 32, 3, 1, 1, 8, 4, &e);
+    }
     dr_frame_pool_use(prev);
     if (f == 0) { return e; }
     return DR_OK;
 }
 fn test_frame_pool_oom() {
-    Fp_Oom_Pool = dr_frame_pool_new();
     var n = 0;
     assert_eq(dr_alloc_sweep(&frame_pool_oom_op, 0, &n), 0, "a pooled frame take: every failure -> OOM");
-    assert_eq(n, 4, "...the record and three planes (each take is larger than any free frame)");
+    assert_eq(n, 2 + 4 + 3, "...the pool (2), a new entry (record + 3 planes), the regrowth (3 planes)");
+    # a regrowth that fails part-way leaves the entry as it was: its planes are replaced only once all three new ones
+    # are allocated (a half-regrown entry made the next take allocate fewer buffers, and the sweep above flaky)
+    var pool = dr_frame_pool_new();
+    var prev = dr_frame_pool_use(pool);
+    var e = 0;
+    var f = dr_frame_new(48, 32, 3, 1, 1, 8, 4, &e);
+    dr_frame_pool_sweep(pool);
+    dr_frame_pool_sweep(pool);   # idle
+    dr_alloc_fail_at(2);   # the regrowth's second plane
+    assert_eq(dr_frame_new(96, 32, 3, 1, 1, 8, 4, &e), 0, "a regrowth whose second plane fails -> 0");
+    assert_eq(e, DR_ERR_OOM, "...-> OOM");
+    dr_alloc_fail_at(0);
+    assert_eq(dr_frame_new(48, 32, 3, 1, 1, 8, 4, &e), f, "...the entry still holds the old size");
+    assert_eq(dr_alloc_count(), 0, "...without allocating");
+    dr_frame_pool_sweep(pool);
+    dr_frame_pool_sweep(pool);   # idle again
+    dr_alloc_fail_at(0);
+    assert_eq(dr_frame_new(96, 32, 3, 1, 1, 8, 4, &e), f, "a fault-free regrowth reuses the entry's frame record");
+    assert_eq(dr_alloc_count(), 3, "...and replaces all three planes (none was half-replaced)");
+    dr_frame_pool_use(prev);
+    return 0;
+}
+# A free entry too small for a request is REGROWN (0.8.12) once IDLE — neither taken nor held (rooted) for
+# DR_FPOOL_IDLE = 2 sweeps — geometrically: each plane buffer that is too small is replaced by one of at least twice its
+# capacity. Before, a new entry was registered and the small one stayed free for ever, so a stream of growing frames
+# held the SUM of every size it had seen (RECON-1 / PARSE-7: 32 growing key frames ended with 32 pooled frames for a
+# live set of two). An entry the last sweep's frames used is not regrown: a larger request then takes a new entry, so a
+# stream that mixes sizes settles as fast as before (regrowing busy entries took the committed reproducers up to six
+# passes through one decoder to settle).
+fn test_frame_pool_regrow() {
+    var pool = dr_frame_pool_new();
+    var prev = dr_frame_pool_use(pool);
+    var e = 0;
+    # a decoder's pattern: the frame it holds (a reference) and the next, larger one
+    var held = dr_frame_new(64, 64, 3, 1, 1, 8, 32, &e);
+    var g16 = 0;
+    var k = 2;
+    while (k <= 32) {
+        if (k == 17) { g16 = dr_alloc_global_bytes(); }
+        dr_frame_pool_sweep(pool);
+        dr_frame_pool_root(pool, held);
+        var f = dr_frame_new(64 * k, 64, 3, 1, 1, 8, 32, &e);
+        assert_neq(f, 0, "a growing frame is served");
+        held = f;
+        k = k + 1;
+    }
+    # the held frame, the one held a sweep ago (not idle yet), and the one before it, recycled: three (was 32)
+    assert_eq(dr_frame_pool_count(pool), 3, "32 growing frames, two at a time: three entries (was 32)");
+    # the last frame: (2048 + 64) x (64 + 64) luma + 2 x (1024 + 64) x (32 + 64) chroma, u16
+    var last = (((2048 + 64) * (64 + 64)) + (2 * (1024 + 64) * (32 + 64))) * 2;
+    # each of the three regrows about once over frames 17..32 (their size grows 1.9-fold), to at most twice the last:
+    # 4.8 x last measured, against 12.4 x last before (a new frame each)
+    assert_lt(dr_alloc_global_bytes() - g16, 6 * last, "frames 17..32 took under six of the last frame (was ~12)");
+    # idleness, pinned at both values: a free entry taken a sweep ago is not regrown — a new entry is made; two sweeps
+    # ago, it is regrown in place
+    var ip = dr_frame_pool_new();
+    dr_frame_pool_use(ip);
+    var i1 = dr_frame_new(100, 10, 1, 0, 0, 8, 0, &e);
+    dr_frame_pool_sweep(ip);
+    var i2 = dr_frame_new(101, 10, 1, 0, 0, 8, 0, &e);
+    assert_neq(i2, i1, "one sweep after it was taken, a free frame is not regrown for a larger request");
+    assert_eq(dr_frame_pool_count(ip), 2, "...a new entry is made");
+    dr_frame_pool_sweep(ip);
+    dr_frame_pool_root(ip, i2);
+    assert_eq(dr_frame_new(102, 10, 1, 0, 0, 8, 0, &e), i1, "two sweeps after, it is: regrown in place");
+    assert_eq(dr_frame_pool_count(ip), 2, "...no new entry");
+    # a frame made at a later generation is as young: made after two sweeps, it is not regrown at the third
+    var np2 = dr_frame_pool_new();
+    dr_frame_pool_use(np2);
+    dr_frame_pool_sweep(np2);
+    dr_frame_pool_sweep(np2);
+    var n1 = dr_frame_new(100, 10, 1, 0, 0, 8, 0, &e);
+    dr_frame_pool_sweep(np2);
+    assert_neq(dr_frame_new(101, 10, 1, 0, 0, 8, 0, &e), n1, "a frame made a sweep ago is not regrown");
+    # so does being taken again (reused): a frame reused since the last sweep but one is not idle
+    var rp = dr_frame_pool_new();
+    dr_frame_pool_use(rp);
+    var r1 = dr_frame_new(100, 10, 1, 0, 0, 8, 0, &e);
+    dr_frame_pool_sweep(rp);
+    assert_eq(dr_frame_new(100, 10, 1, 0, 0, 8, 0, &e), r1, "a frame reused a sweep later");
+    dr_frame_pool_sweep(rp);
+    assert_neq(dr_frame_new(101, 10, 1, 0, 0, 8, 0, &e), r1, "...is not regrown at the next sweep");
+    # holding counts as use: a frame rooted at the last sweep is not idle either
+    var hp = dr_frame_pool_new();
+    dr_frame_pool_use(hp);
+    var h1 = dr_frame_new(100, 10, 1, 0, 0, 8, 0, &e);
+    dr_frame_pool_sweep(hp);
+    dr_frame_pool_root(hp, h1);
+    dr_frame_pool_sweep(hp);
+    assert_neq(dr_frame_new(101, 10, 1, 0, 0, 8, 0, &e), h1, "a frame held at the last sweep is not regrown");
+    # the doubling, pinned exactly on one plane: mono, border 0, 100x10 = 2000 bytes
+    var dp = dr_frame_pool_new();
+    dr_frame_pool_use(dp);
+    var a = dr_frame_new(100, 10, 1, 0, 0, 8, 0, &e);
+    dr_frame_pool_sweep(dp);
+    dr_frame_pool_sweep(dp);
+    dr_alloc_fail_at(0);
+    assert_eq(dr_frame_new(101, 10, 1, 0, 0, 8, 0, &e), a, "101x10 regrows the idle 100x10 entry in place");
+    assert_eq(dr_alloc_count(), 1, "...one new plane buffer, of max(2020, 2 x 2000) = 4000 bytes");
+    dr_frame_pool_sweep(dp);
+    dr_alloc_fail_at(0);
+    assert_eq(dr_frame_new(200, 10, 1, 0, 0, 8, 0, &e), a, "200x10 (4000 bytes) then fits the doubled buffer");
+    assert_eq(dr_alloc_count(), 0, "...without allocating");
+    dr_frame_pool_sweep(dp);
+    dr_frame_pool_sweep(dp);
+    dr_alloc_fail_at(0);
+    assert_eq(dr_frame_new(201, 10, 1, 0, 0, 8, 0, &e), a, "201x10 (4020 bytes) does not: regrown again");
+    assert_eq(dr_alloc_count(), 1, "...one buffer");
+    assert_eq(dr_frame_get(a, 0, 200, 9), 0, "...laid out and zeroed at the new size");
+    # the regrown entry is the LARGEST idle one with the plane count: the closest to fitting
+    var bp = dr_frame_pool_new();
+    dr_frame_pool_use(bp);
+    var s1 = dr_frame_new(40, 10, 1, 0, 0, 8, 0, &e);
+    var s2 = dr_frame_new(80, 10, 1, 0, 0, 8, 0, &e);
+    var s3 = dr_frame_new(60, 10, 1, 0, 0, 8, 0, &e);
+    dr_frame_pool_sweep(bp);
+    dr_frame_pool_sweep(bp);
+    assert_eq(dr_frame_new(90, 10, 1, 0, 0, 8, 0, &e), s2, "a 90x10 request regrows the 80x10 entry, the largest");
+    assert_neq(s1, s3, "...of three idle ones");
+    # a free entry with another plane count is never regrown for it: a new entry is made
+    dr_frame_pool_sweep(bp);
+    dr_frame_pool_sweep(bp);
+    var c3 = dr_frame_new(500, 10, 3, 1, 1, 8, 0, &e);
+    assert_eq(dr_frame_num_planes(c3), 3, "a 3-plane frame");
+    assert_eq(dr_frame_pool_count(bp), 4, "...with no idle 3-plane entry (three idle mono ones): a new one");
+    dr_frame_pool_use(prev);
     return 0;
 }
 
@@ -494,6 +654,7 @@ fn main() {
     test_group("frame pool");
     test_frame_pool();
     test_frame_pool_oom();
+    test_frame_pool_regrow();
     test_frame_pool_poison();
     return assert_summary();
 }

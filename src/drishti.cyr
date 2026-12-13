@@ -19,7 +19,7 @@
 #   10-29  AV1     (src/av1_*.cyr)
 #   30-49  H.264   (src/h264_*.cyr)
 #   50-69  H.265   (src/h265_*.cyr)
-#   70-89  VP8/VP9 (src/vp8_*.cyr / src/vp9_*.cyr / src/vpx_*.cyr)
+#   70-89  VP8/VP9 (src/vp8.cyr / src/vp9.cyr / src/vpx_bool.cyr)
 #   90-98  reserved (future families)
 # Families REUSE the core codes for the generic conditions (truncation,
 # bounds, oversize, ...) and mint band codes only for codec-specific
@@ -93,6 +93,12 @@ fn drishti_version(): i64 {
 # dr_alloc_keep, or inside dr_persist_begin / dr_persist_end: the lazily-built tables and persistent scratch, the
 # reference slots' saved state, the decoder's own records and its pooled frames (src/frame.cyr).
 # ================================================================
+# The largest single allocation drishti asks for: the stdlib allocator's ALLOC_MAX (2 GiB), which the global path
+# enforces itself. The arena enforces the same cap (0.8.12): (size + 7) & -8 wraps for sizes within 7 of 2^63, and the
+# arena then handed out its bump pointer as a ~2^63-byte block where the global path returned 0.
+enum DrAllocLimits {
+    DR_ALLOC_MAX = 2147483648;   # 1 << 31 bytes
+}
 var Dr_Alloc_Fail_Left = 0;   # 0 = off; else the countdown to the failing call
 var Dr_Alloc_Calls = 0;       # dr_alloc / dr_alloc_keep calls since the last dr_alloc_fail_at
 var Dr_Alloc_Arena = 0;       # the scope's DrArena (0 = no scope: the global allocator)
@@ -170,6 +176,10 @@ fn dr_alloc_global_bytes(): i64 { return Dr_Alloc_Global; }
 # chunk and KEEPS the chain, so a loop that resets once per frame settles at its high-water mark and then takes no
 # more memory. Allocations are ZEROED: fresh bump memory always was, and code written against it must see no
 # difference. Chunk: { next, cap, data[ cap ] }. A request larger than the chunk size gets a chunk of its own.
+# A chunk too small for the request that reaches it is REPLACED by one at least twice its size (0.8.12): a loop whose
+# need grows cycle by cycle (a stream of growing frames) then abandons a doubling series per chain position, under
+# twice what it finally holds, where linking the new chunk in front of the old one kept the sum of every size seen.
+# dr_arena_mark / dr_arena_release rewind to a point inside a cycle: what was allocated since the mark is dead.
 # ================================================================
 enum DrArenaOff {
     DR_ARENA_FIRST = 0;    # the first chunk (0 until the first allocation)
@@ -190,7 +200,9 @@ fn dr_arena_new(chunk_size): i64 {
     return a;
 }
 # make the arena's current chunk one with room for need bytes: the next chunk of the chain if it fits, else a new
-# one linked in after the current. 1, or 0 when the global allocator fails.
+# one linked in after the current — in place of the next chunk when there is one (it is too small: the new chunk is
+# at least twice its size, and the old one is abandoned), at the end of the chain otherwise. 1, or 0 when the global
+# allocator fails (the chain is then unchanged).
 fn dr_arena_grow(a, need): i64 {
     var cur = load64(a + DR_ARENA_CUR);
     var nxt = load64(a + DR_ARENA_FIRST);
@@ -202,10 +214,17 @@ fn dr_arena_grow(a, need): i64 {
         return 1;
     }
     var cap = load64(a + DR_ARENA_CHUNK);
+    var after = nxt;   # what the new chunk links to
+    if (nxt != 0) {
+        # geometric regrowth; a doubling past the size cap falls back to the request itself
+        var dbl = 2 * load64(nxt + 8);
+        if ((dbl > cap) && (dbl <= DR_ALLOC_MAX)) { cap = dbl; }
+        after = load64(nxt);
+    }
     if (need > cap) { cap = need; }
     var ch = dr_alloc_global(cap + 16);
     if (ch == 0) { return 0; }
-    store64(ch, nxt);
+    store64(ch, after);
     store64(ch + 8, cap);
     if (cur == 0) { store64(a + DR_ARENA_FIRST, ch); } else { store64(cur, ch); }
     store64(a + DR_ARENA_CUR, ch);
@@ -214,7 +233,7 @@ fn dr_arena_grow(a, need): i64 {
     return 1;
 }
 fn dr_arena_alloc(a, size): i64 {
-    if (size <= 0) { return 0; }
+    if ((size <= 0) || (size > DR_ALLOC_MAX)) { return 0; }   # refused before the rounding below can wrap
     var sz = (size + 7) & (0 - 8);
     var p = load64(a + DR_ARENA_PTR);
     if ((p == 0) || (sz > (load64(a + DR_ARENA_END) - p))) {
@@ -251,6 +270,61 @@ fn dr_arena_reset(a): i64 {
     store64(a + DR_ARENA_PTR, 0);
     store64(a + DR_ARENA_END, 0);
     return 0;
+}
+# A MARK is the bump position: dr_arena_mark(a) now, 0 when nothing has been allocated since the last reset (and for a
+# null arena). dr_arena_release(a, m) makes everything allocated since mark m dead again, as a reset does for the whole
+# cycle: the bump pointer goes back to m — into an earlier chunk if the allocations since moved on — and the chain is
+# kept, so the chunks past it are reused. With poisoning on, exactly what it frees is filled with 0xA5 first (what was
+# handed out past m: the rest of m's chunk up to the bump pointer, or to its end and through every chunk after it to
+# the current one), which keeps a reset's invariant: past the bump pointer, the chain reads 0xA5 since the last
+# poisoned reset. A release with poisoning off clears that guarantee (DR_ARENA_CLEAN), so the next poisoned reset fills
+# the whole chain. A mark not on the chain before the bump pointer (a stale one, from before a reset) is ignored.
+# Releases nest: marks taken in order are released in reverse order.
+fn dr_arena_mark(a): i64 {
+    if (a == 0) { return 0; }
+    return load64(a + DR_ARENA_PTR);
+}
+fn dr_arena_release(a, m): i64 {
+    if (a == 0) { return 0; }
+    if (m == 0) { return dr_arena_reset(a); }
+    var cur = load64(a + DR_ARENA_CUR);
+    var ptr = load64(a + DR_ARENA_PTR);
+    if ((cur == 0) || (m == ptr)) { return 0; }   # nothing allocated since: nothing to free
+    # the chunk holding m, at or before the current one
+    var c = load64(a + DR_ARENA_FIRST);
+    var found = 0;
+    while ((c != 0) && (found == 0)) {
+        if ((m >= (c + 16)) && (m <= (c + 16 + load64(c + 8)))) {
+            if ((c != cur) || (m <= ptr)) { found = 1; }
+        }
+        if (found == 0) {
+            if (c == cur) { return 0; }   # m lies past the bump pointer: not a live mark
+            c = load64(c);
+        }
+    }
+    if (found == 0) { return 0; }
+    if (Dr_Alloc_Poison != 0) {
+        if (c == cur) {
+            dr_fill(m, 0xA5, ptr - m);
+        } else {
+            dr_fill(m, 0xA5, (c + 16 + load64(c + 8)) - m);
+            var k = load64(c);
+            while (k != cur) { dr_fill(k + 16, 0xA5, load64(k + 8)); k = load64(k); }
+            dr_fill(cur + 16, 0xA5, ptr - (cur + 16));
+        }
+    } else {
+        store64(a + DR_ARENA_CLEAN, 0);
+    }
+    store64(a + DR_ARENA_CUR, c);
+    store64(a + DR_ARENA_PTR, m);
+    store64(a + DR_ARENA_END, c + 16 + load64(c + 8));
+    return 0;
+}
+# the arena dr_alloc serves from now: the scope's, or 0 when dr_alloc is the global allocator (no scope, or inside
+# dr_persist_begin / end) — what a caller marks and releases to bound its own scratch
+fn dr_alloc_arena(): i64 {
+    if (Dr_Alloc_Persist != 0) { return 0; }
+    return Dr_Alloc_Arena;
 }
 # the bytes the arena holds (every chunk's capacity) — its high-water mark once a loop has settled
 fn dr_arena_capacity(a): i64 {

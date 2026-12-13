@@ -286,6 +286,123 @@ fn test_dr_arena_poison_span() {
     dr_alloc_set_poison(pz);
     return 0;
 }
+# The size cap (0.8.12): the arena refuses what the global allocator refuses. (size + 7) & -8 wraps to -2^63 for
+# sizes 2^63-7 .. 2^63-1, and the room test then passed: the arena handed out its bump pointer as ~2^63 bytes and
+# moved the pointer BACKWARDS, where the global path returned 0.
+fn test_dr_arena_cap() {
+    var a = dr_arena_new(4096);
+    var p1 = dr_arena_alloc(a, 16);
+    assert_eq(dr_arena_alloc(a, 9223372036854775807), 0, "2^63-1 bytes: refused, as the global allocator does");
+    assert_eq(dr_arena_alloc(a, 9223372036854775801), 0, "2^63-7, the first size whose rounding wraps: refused");
+    assert_eq(dr_arena_alloc(a, 9223372036854775800), 0, "2^63-8, the last that does not: refused");
+    assert_eq(dr_arena_alloc(a, DR_ALLOC_MAX + 1), 0, "one past DR_ALLOC_MAX: refused");
+    assert_eq(dr_arena_alloc(a, 8), p1 + 16, "...and the bump pointer never moved");
+    assert_eq(dr_alloc_global(9223372036854775807), 0, "the global path refuses the same size");
+    var prev = dr_alloc_scope(a);
+    assert_eq(dr_alloc(9223372036854775807), 0, "dr_alloc inside a scope refuses it too");
+    assert_eq(dr_alloc(DR_ALLOC_MAX + 1), 0, "...and one past DR_ALLOC_MAX");
+    dr_alloc_scope(prev);
+    assert_eq(DR_ALLOC_MAX, 2147483648, "DR_ALLOC_MAX is the stdlib's ALLOC_MAX, 2 GiB");
+    return 0;
+}
+# A chunk too small for the next request is REPLACED by one at least twice its size (0.8.12), not kept behind a new
+# one. A loop whose per-cycle need grows (a stream of growing frames) held the sum of every size it had seen: each
+# cycle linked a new chunk in front of the old one, which stayed in the chain. 40 cycles of a request 4096 * k bytes
+# (k = 1..40, a chunk of its own each time) between two small ones, with a reset between cycles.
+fn test_dr_arena_regrow() {
+    var a = dr_arena_new(4096);
+    var g0 = dr_alloc_global_bytes();
+    var k = 1;
+    while (k <= 40) {
+        dr_arena_reset(a);
+        dr_arena_alloc(a, 1000);
+        var big = dr_arena_alloc(a, 4096 * k);
+        assert_neq(big, 0, "the growing request is served");
+        dr_arena_alloc(a, 1000);
+        k = k + 1;
+    }
+    var last = 4096 * 40;   # 163840: the largest request
+    # the chain: the first chunk, ONE regrown big chunk (a doubling series 8192, 16384, ... reaches 262144) and the
+    # 4096-byte chunk cycle 1's last request took, which every later cycle's last request still fits
+    assert_eq(dr_arena_capacity(a), 4096 + 262144 + 4096, "the chain holds three chunks, one of them regrown");
+    assert_lt(dr_arena_capacity(a), (2 * last) + (2 * 4096), "...under twice the largest request (was the sum)");
+    # what was abandoned: one chunk per doubling, a series that sums to under twice its last term
+    assert_lt(dr_alloc_global_bytes() - g0, (4 * last) + (4 * 4096), "the arena took O(largest), not O(sum)");
+    return 0;
+}
+# dr_arena_mark / dr_arena_release (0.8.12): a rewind to a point inside a cycle. What was allocated since the mark is
+# handed out again (zeroed), across chunk boundaries; a poisoned release fills exactly what it frees; a release to a
+# mark taken before anything was allocated is a reset. Chain here: a 4096-byte chunk, then one of 5000 bytes.
+fn test_dr_arena_mark_release() {
+    var pz = Dr_Alloc_Poison;
+    var a5 = 0xA5A5A5A5A5A5A5A5;
+    dr_alloc_set_poison(0);
+    var a = dr_arena_new(4096);
+    var m0 = dr_arena_mark(a);
+    assert_eq(m0, 0, "a mark before the first allocation is 0");
+    var p1 = dr_arena_alloc(a, 1000);
+    var m1 = dr_arena_mark(a);
+    var p2 = dr_arena_alloc(a, 2000);
+    store64(p2, 9);
+    dr_arena_release(a, m1);
+    var q2 = dr_arena_alloc(a, 2000);
+    assert_eq(q2, p2, "release in the same chunk: the next allocation is the freed one");
+    assert_eq(load64(q2), 0, "...zeroed again");
+    var p3 = dr_arena_alloc(a, 5000);   # past the first chunk: a chunk of its own
+    store64(p3 + 4992, 7);
+    dr_arena_release(a, m1);
+    assert_eq(dr_arena_alloc(a, 8), p2, "release across a chunk boundary: back in the first chunk, at the mark");
+    assert_eq(dr_arena_alloc(a, 4000), p3, "...the chunk after it is kept and reused, not re-taken");
+    assert_eq(dr_arena_capacity(a), 4096 + 5000, "...the chain is unchanged");
+    # poisoned: exactly what was handed out since the mark is filled, in both chunks
+    dr_arena_release(a, m1);
+    var r2 = dr_arena_alloc(a, 2000);
+    var r3 = dr_arena_alloc(a, 5000);
+    store64(p1 + 992, 11);    # before the mark: must survive
+    store64(r2 + 1992, 12);   # after it, in the first chunk
+    store64(r3 + 4992, 13);   # after it, in the second chunk
+    dr_alloc_set_poison(1);
+    dr_arena_release(a, m1);
+    assert_eq(load64(p1 + 992), 11, "poisoned release: what lies before the mark is untouched");
+    assert_eq(load64(r2 + 1992), a5, "...what it freed in the mark's chunk reads 0xA5");
+    assert_eq(load64(r3 + 4992), a5, "...and in the chunk after it");
+    # a mark of 0 (nothing allocated yet) releases everything, as a reset does
+    dr_arena_release(a, m0);
+    assert_eq(load64(p1 + 992), a5, "release to the empty mark frees (and poisons) everything");
+    assert_eq(dr_arena_alloc(a, 16), p1, "...and the next allocation is the arena's first");
+    # poisoned, within one chunk
+    var ms = dr_arena_mark(a);
+    var s2 = dr_arena_alloc(a, 100);
+    store64(s2 + 8, 21);
+    dr_arena_release(a, ms);
+    assert_eq(load64(s2 + 8), a5, "poisoned release within the mark's chunk fills what it freed");
+    assert_eq(load64(p1 + 8), 0, "...and nothing before the mark");
+    # a release with poisoning off leaves what it freed as it was, so the next poisoned reset must fill everything
+    dr_arena_reset(a);   # poisoned: the chain reads 0xA5
+    dr_alloc_set_poison(0);
+    dr_arena_alloc(a, 16);
+    var mt = dr_arena_mark(a);
+    var t2 = dr_arena_alloc(a, 100);
+    store64(t2 + 8, 31);
+    dr_arena_release(a, mt);
+    assert_eq(load64(t2 + 8), 31, "unpoisoned release: the freed memory is left as it was");
+    dr_alloc_set_poison(1);
+    dr_arena_reset(a);
+    assert_eq(load64(t2 + 8), a5, "...and the next poisoned reset fills it, though it lies past the bump pointer");
+    # null-safe: a decoder without an arena marks and releases nothing
+    assert_eq(dr_arena_mark(0), 0, "no arena: mark 0");
+    dr_arena_release(0, 0);
+    # the scope's arena: the one dr_alloc serves from, 0 when it serves from the global allocator
+    assert_eq(dr_alloc_arena(), 0, "no scope: no arena");
+    var prev = dr_alloc_scope(a);
+    assert_eq(dr_alloc_arena(), a, "in a scope: its arena");
+    dr_persist_begin();
+    assert_eq(dr_alloc_arena(), 0, "...but not while persisting: dr_alloc is the global allocator then");
+    dr_persist_end();
+    dr_alloc_scope(prev);
+    dr_alloc_set_poison(pz);
+    return 0;
+}
 fn test_dr_alloc_scope() {
     var a = dr_arena_new(65536);
     var g0 = dr_alloc_global_bytes();
@@ -342,6 +459,9 @@ fn main() {
     test_group("frame arena and allocation scope");
     test_dr_arena();
     test_dr_arena_poison_span();
+    test_dr_arena_cap();
+    test_dr_arena_regrow();
+    test_dr_arena_mark_release();
     test_dr_alloc_scope();
     return assert_summary();
 }

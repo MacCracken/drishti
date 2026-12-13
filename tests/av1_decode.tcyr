@@ -1371,6 +1371,72 @@ fn test_obus_metadata_padding_skipped() {
     return 0;
 }
 
+# av1_decode_obus IS the streaming decoder's walk (0.8.12): it had an OBU dispatch of its own that no consumer ran,
+# without the decoder's checks. Two streams it accepted, or refused with the wrong code, and the decoder does not:
+#   * a frame OBU whose header has show_existing_frame 1 (5.10 requires 0): the old walk decoded it and failed late,
+#     in the tile-group parse, with DR_ERR_BOUNDS. Payload 0x80 0x00: show_existing_frame 1, frame_to_show_map_idx 0,
+#     byte_alignment zeros, one byte. Its sequence: the writers' 64x64 4:2:0 header (not reduced, so the bit is read).
+#   * a sequence header that CHANGES while the frame header waits for its tile group (7.5): the old walk replaced the
+#     sequence and decoded the tile against it. The 128x64 mono header with max_frame_width_minus_1 127 -> 63 (bit 27:
+#     bits 0-17 are profile 3, still 1, reduced 1, level 5, the two bit counts 4 + 4; the width's 16 bits follow,
+#     MSB first, so value bit 6 is bit 18 + 9).
+# Each must give the decoder's answer through av1_decode_obus.
+fn obus_dec_err(buf, n): i64 {   # av1_decoder_decode's error for the stream, through a fresh decoder
+    var dec = av1_decoder_new(0);
+    var e = 0;
+    av1_decoder_decode(dec, buf, n, &e);
+    return e;
+}
+fn test_obus_is_the_decoders_walk() {
+    var e = 0;
+    var s = av1_seq_init(64, 64, 8, 0, 1, 1, &e);
+    var pay = alloc(2);
+    store8(pay, 0x80);
+    store8(pay + 1, 0x00);
+    var bw = dr_bw_init(64);
+    av1_td_write_obu(bw);
+    av1_seq_write_obu(bw, s);
+    obus_wrap(bw, AV1_OBU_FRAME, pay, 2);
+    var n = dr_bw_flush(bw);
+    var oe = alloc(8);
+    assert_eq(av1_decode_obus(dr_bw_buf(bw), n, oe), 0, "a frame OBU with show_existing_frame 1: no frame");
+    assert_eq(load64(oe), AV1_ERR_BAD_FRAME, "...AV1_ERR_BAD_FRAME (the old walk: DR_ERR_BOUNDS, a bad argument)");
+    assert_eq(obus_dec_err(dr_bw_buf(bw), n), AV1_ERR_BAD_FRAME, "...the streaming decoder's answer");
+    var slen = 0;
+    var seq = frame_build_seq(&slen);
+    var seq64 = obus_bit(seq, slen, 27, 0);
+    var flen = 0;
+    var fh = frame_build_fh(&flen);
+    var tlen = 0;
+    var tile = frame_enc_keyframe(&tlen);
+    var bw2 = dr_bw_init(256);
+    obus_wrap(bw2, AV1_OBU_TEMPORAL_DELIMITER, 0, 0);
+    obus_wrap(bw2, AV1_OBU_SEQUENCE_HEADER, seq, slen);
+    obus_wrap(bw2, AV1_OBU_FRAME_HEADER, fh, flen);
+    obus_wrap(bw2, AV1_OBU_SEQUENCE_HEADER, seq64, slen);
+    obus_wrap(bw2, AV1_OBU_TILE_GROUP, tile, tlen);
+    var n2 = dr_bw_flush(bw2);
+    assert_eq(av1_decode_obus(dr_bw_buf(bw2), n2, oe), 0, "a sequence header changed under a pending frame: none");
+    assert_eq(load64(oe), AV1_ERR_BAD_SEQ, "...AV1_ERR_BAD_SEQ (the old walk decoded the tile against it)");
+    assert_eq(obus_dec_err(dr_bw_buf(bw2), n2), AV1_ERR_BAD_SEQ, "...the streaming decoder's answer");
+    # and the frame it returns is the decoder's reconstruction, the caller's for good (no arena, no pool)
+    var bw3 = dr_bw_init(256);
+    obus_wrap(bw3, AV1_OBU_TEMPORAL_DELIMITER, 0, 0);
+    obus_wrap(bw3, AV1_OBU_SEQUENCE_HEADER, seq, slen);
+    obus_wrap(bw3, AV1_OBU_FRAME_HEADER, fh, flen);
+    obus_wrap(bw3, AV1_OBU_TILE_GROUP, tile, tlen);
+    var n3 = dr_bw_flush(bw3);
+    var f1 = av1_decode_obus(dr_bw_buf(bw3), n3, oe);
+    assert_neq(f1, 0, "a key frame decodes");
+    var f2 = av1_decode_obus(dr_bw_buf(bw3), n3, oe);
+    assert_neq(f2, f1, "...each call's frame its own");
+    if ((f1 != 0) && (f2 != 0)) {
+        dr_frame_set(f2, 0, 40, 30, 7);
+        assert_eq(dr_frame_get(f1, 0, 40, 30), 128, "...so a later call never touches an earlier frame");
+    }
+    return 0;
+}
+
 # ================================================================
 # REGRESSION (0.7.114, superblock grid 0.8.3): the decode frame allocation must cover a block's
 # NOMINAL write extent. 0.7.114 sized it to the MI grid plus a 32-sample border, which covered a
@@ -2150,6 +2216,188 @@ fn test_decoder_memory_bound() {
     return 0;
 }
 
+# ---- per-tile working memory (0.8.12, PARSE-8) ----
+# Every tile allocated its own CDF families, symbol decoder, transform-type context, quantizer table, BlockDecoded
+# grids and strips from the frame arena (~160-300 KB a tile), dead once the tile was decoded, and every tile group OBU
+# an O(NumTiles) offset table: the arena kept the high-water mark, so a 4096-tile frame needed a 1.95 GB arena. Now a
+# tile after the frame's first is released once decoded (the first owns the frame's grids), and the group table is
+# allocated once a frame. The witness: one 512x512 all-skip DC key frame coded three ways — one tile; 8 x 8 = 64
+# uniform 64x64 tiles in one tile group; the same 64 tiles in 64 groups — each through a fresh decoder.
+fn mt_tile(w, h, s, fh, out_len): i64 {   # a w x h tile's bytes: every 64x64 superblock one skip DC_PRED block
+    var e = 0;
+    var frame = dr_frame_new(w, h, 3, 1, 1, 8, 8, &e);
+    var mc = w / 4;
+    var mr = h / 4;
+    var tile = av1_tile_new(frame, mc, mr, av1_fh_base_q_idx(fh), load64(s + AV1_SEQ_ENABLE_INTRA_EDGE),
+      av1_fh_reduced_tx_set(fh), 3);
+    av1_tile_grids_new(tile);
+    var mi = av1_modeinfo_new();
+    store64(mi + AV1MI_SKIP, 1);
+    store64(mi + AV1MI_YMODE, AV1_DC_PRED);
+    store64(mi + AV1MI_UVMODE, AV1_DC_PRED);
+    var nsb = (w / 64) * (h / 64);
+    var pp = alloc(nsb * 8);    # nsb i64: partitions
+    var pm = alloc(nsb * 8);    # ...mode infos
+    var ptx = alloc(nsb * 8);   # ...transform sizes
+    var k = 0;
+    while (k < nsb) {
+        store64(pp + (k * 8), AV1_PARTITION_NONE);
+        store64(pm + (k * 8), mi);
+        store64(ptx + (k * 8), AV1_TX_64X64);
+        k = k + 1;
+    }
+    return av1_encode_intra_tile(tile, pp, pm, ptx, av1_fh_disable_cdf_update(fh), out_len);
+}
+# the 512x512 frame: ntl2 = 0 (one tile) or 3 (8 x 8 tiles); groups 1 (a FRAME OBU) or 64 (a FRAME_HEADER OBU and one
+# TILE_GROUP OBU per tile, tile_start_and_end_present_flag 1). {buf, len}.
+fn mt_stream(ntl2, groups): i64 {
+    var e = 0;
+    var s = av1_seq_init(512, 512, 8, 0, 1, 1, &e);
+    var fh = av1_fh_init_key(s, 40, &e);
+    av1_fh_set_tiles_uniform(s, fh, ntl2, ntl2);
+    var nt = av1_fh_tile_cols(fh) * av1_fh_tile_rows(fh);
+    var tw = 512 >> ntl2;
+    var tlen = 0;
+    var tb = mt_tile(tw, tw, s, fh, &tlen);
+    var tiles = alloc(nt * 8);   # nt i64: every tile the same bytes
+    var sizes = alloc(nt * 8);
+    var k = 0;
+    while (k < nt) { store64(tiles + (k * 8), tb); store64(sizes + (k * 8), tlen); k = k + 1; }
+    var bw = dr_bw_init(4096);
+    av1_td_write_obu(bw);
+    av1_seq_write_obu(bw, s);
+    if (groups == 1) {
+        av1_frame_write_obu(bw, s, 0, fh, 0, 0, 0, tiles, sizes);
+    } else {
+        av1_frame_header_write_obu(bw, s, 0, fh, 0, 0, 0);
+        k = 0;
+        while (k < nt) {
+            var gw = dr_bw_init(256);
+            av1_tile_group_write(gw, fh, k, k, tiles + (k * 8), sizes + (k * 8));
+            var gn = dr_bw_flush(gw);
+            av1_obu_write(bw, AV1_OBU_TILE_GROUP, 0, 0, 0, dr_bw_buf(gw), gn);
+            k = k + 1;
+        }
+    }
+    var u = alloc(16);
+    store64(u + 8, dr_bw_flush(bw));
+    store64(u, dr_bw_buf(bw));
+    if (dr_bw_err(bw) != DR_OK) { store64(u, 0); }
+    return u;
+}
+# a fresh decoder's arena after decoding u; *out_ok = 1 when it showed a 512x512 frame of flat 128
+fn mt_arena(u, out_ok): i64 {
+    store64(out_ok, 0);
+    var dec = av1_decoder_new(0);
+    var e = 0;
+    var f = av1_decoder_decode(dec, load64(u), load64(u + 8), &e);
+    if ((f != 0) && (e == DR_OK) && (dr_frame_width(f) == 512)) {
+        var ok = 1;
+        var y = 0;
+        while (y < 512) {
+            if ((dr_frame_get(f, 0, (y * 7) & 511, y) != 128) || (dr_frame_get(f, 1, (y * 3) & 255, y >> 1) != 128)) {
+                ok = 0;
+            }
+            y = y + 1;
+        }
+        store64(out_ok, ok);
+    }
+    return av1_decoder_arena_bytes(dec);
+}
+fn test_decoder_tile_memory() {
+    var u1 = mt_stream(0, 1);
+    var u64 = mt_stream(3, 1);
+    var u64g = mt_stream(3, 64);
+    assert_neq(load64(u1), 0, "the one-tile coding is written");
+    assert_neq(load64(u64), 0, "the 64-tile coding is written");
+    assert_neq(load64(u64g), 0, "the 64-group coding is written");
+    var ok = 0;
+    var a1 = mt_arena(u1, &ok);
+    assert_eq(ok, 1, "one tile: decodes to flat 128");
+    var a64 = mt_arena(u64, &ok);
+    assert_eq(ok, 1, "64 tiles in one group: the same picture");
+    var a64g = mt_arena(u64g, &ok);
+    assert_eq(ok, 1, "64 tiles in 64 groups: the same picture");
+    assert_lt(a64 - a1, 2 * 1048576, "64 tiles need under 2 MiB more arena than one (was ~160-300 KB a tile)");
+    assert_lt(a64g - a1, 2 * 1048576, "...in 64 tile groups too (each group took an O(NumTiles) table)");
+    # exactly, through the bump pointer: the 64-group coding fed one OBU a call — TD + SEQ + FRAME_HEADER, then each
+    # TILE_GROUP alone, the frame pending in between (nothing rewinds the arena then). Group 0's tile becomes TILE0
+    # and keeps its memory; from group 1 on, every group must leave the bump pointer where it found it: its tile is
+    # released, and no group allocates its own table (an O(NumTiles) table each was 1 KB a group here).
+    var it = av1_obu_iter_init(load64(u64g), load64(u64g + 8));
+    var t = 0;
+    var off = 0;
+    var sz = 0;
+    var k = 0;
+    while (k < 3) { av1_obu_next(it, &t, &off, &sz); k = k + 1; }   # TD, SEQ, FRAME_HEADER
+    var dec = av1_decoder_new(0);
+    var e = 0;
+    av1_decoder_decode(dec, load64(u64g), off + sz, &e);
+    assert_eq(e, DR_OK, "one OBU a call: the frame header");
+    var moved = 0;
+    var shown = 0;
+    var pos = off + sz;
+    var arena = load64(dec + AV1DEC_ARENA);
+    var m1 = 0;
+    k = 0;
+    while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+        var f = av1_decoder_decode(dec, load64(u64g) + pos, (off + sz) - pos, &e);
+        if (e != DR_OK) { moved = moved + 1000; }
+        if (f != 0) { shown = shown + 1; }
+        if (k == 1) { m1 = dr_arena_mark(arena); }
+        if ((k > 1) && (k < 63) && (dr_arena_mark(arena) != m1)) { moved = moved + 1; }
+        pos = off + sz;
+        k = k + 1;
+    }
+    assert_eq(k, 64, "...then 64 tile groups, one a call");
+    assert_eq(shown, 1, "...the last shows the frame");
+    assert_eq(moved, 0, "groups 2..62 leave the arena's bump pointer exactly where group 1 left it");
+    return 0;
+}
+
+# The frame's saved CDF context (exit_symbol, 8.2.4) is tile context_update_tile_id's final CDFs, snapshotted as that
+# tile finishes: the snapshot must survive the tile's release. A 128x128 key frame of 2 x 2 tiles whose context tile is
+# tile 1 (not TILE0, so it is released), decoded with the arena poisoned (a release fills what it frees with 0xA5);
+# the context every slot saves must equal an unbounded decoder's (no arena, so nothing released), word for word.
+fn test_decoder_tile_context_survives() {
+    var e = 0;
+    var s = av1_seq_init(128, 128, 8, 0, 1, 1, &e);
+    var fh = av1_fh_init_key(s, 40, &e);
+    av1_fh_set_tiles_uniform(s, fh, 1, 1);
+    store64(fh + AV1FH_CONTEXT_UPDATE_TILE_ID, 1);
+    assert_eq(av1_fh_disable_frame_end_update_cdf(fh), 0, "(the frame adapts: its context is a tile's final CDFs)");
+    var tlen = 0;
+    var tb = mt_tile(64, 64, s, fh, &tlen);
+    var tiles = alloc(4 * 8);   # 4 i64: the same bytes for every tile
+    var sizes = alloc(4 * 8);
+    var k = 0;
+    while (k < 4) { store64(tiles + (k * 8), tb); store64(sizes + (k * 8), tlen); k = k + 1; }
+    var bw = dr_bw_init(1024);
+    av1_td_write_obu(bw);
+    av1_seq_write_obu(bw, s);
+    av1_frame_write_obu(bw, s, 0, fh, 0, 0, 0, tiles, sizes);
+    var n = dr_bw_flush(bw);
+    assert_eq(dr_bw_err(bw), DR_OK, "the 2 x 2-tile frame is written");
+    var ref = av1_decoder_new_unbounded(0);
+    assert_neq(av1_decoder_decode(ref, dr_bw_buf(bw), n, &e), 0, "an unbounded decoder decodes it");
+    var dec = av1_decoder_new(0);
+    dr_alloc_set_poison(1);
+    var f = av1_decoder_decode(dec, dr_bw_buf(bw), n, &e);
+    dr_alloc_set_poison(0);
+    assert_neq(f, 0, "...and so does a bounded one, poisoned");
+    var a = av1_ref_saved_cdf(av1_decoder_refs(ref), 0);
+    var b = av1_ref_saved_cdf(av1_decoder_refs(dec), 0);
+    assert_neq(b, 0, "...which saves a context");
+    var diff = 0;
+    var i = 0;
+    while ((a != 0) && (b != 0) && (i < AV1CB_N)) {
+        if (load64(a + (i * 8)) != load64(b + (i * 8))) { diff = diff + 1; }
+        i = i + 1;
+    }
+    assert_eq(diff, 0, "the saved context (tile 1's, released after it) = the unbounded decoder's, every word");
+    return 0;
+}
+
 # ---- av1_decoder_set_frame_size_limit / av1_decoder_reset (0.8.5) ----
 fn test_decoder_frame_size_limit() {
     var buf = alloc(65536);   # bytes
@@ -2282,12 +2530,15 @@ fn main() {
     test_obus_forbidden_bit();
     test_obus_bad_seq_payload();
     test_obus_metadata_padding_skipped();
+    test_obus_is_the_decoders_walk();
     test_group("block-level conformance: a block without a chroma shape (5.11.4)");
     test_decode_refuses_chromaless_block();
     test_group("OOM fault injection");
     test_decoder_oom();
     test_group("the memory bound");
     test_decoder_memory_bound();
+    test_decoder_tile_memory();
+    test_decoder_tile_context_survives();
     test_group("frame size limit and decoder reset");
     test_decoder_frame_size_limit();
     test_decoder_reset();

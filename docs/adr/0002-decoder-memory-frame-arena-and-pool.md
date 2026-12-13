@@ -52,8 +52,8 @@ The returned frame is valid until the next `av1_decoder_decode` call on the same
   segmentation map.
 - **Neutral** — the arena's high-water mark includes per-block scratch that could be persistent (as CDEF, deblocking
   and loop restoration's became in bite 7); hoisting the rest would shrink it. The one-shot entry points
-  (`av1_decode_frame`, `av1_decode_obus`) are not scoped and still take from the global allocator; the streaming
-  decoder is the bounded API.
+  are not bounded: `av1_decode_frame` and `av1_decode_obus` take from the global allocator, and `av1_decode_stream`
+  builds and abandons a decoder per call (see the amendment); the streaming decoder is the bounded API.
 
 ## Alternatives considered
 
@@ -70,3 +70,16 @@ The returned frame is valid until the next `av1_decoder_decode` call on the same
   keyframe), where the pool costs nothing beyond its sweep.
 - **Persistent per-block scratch alone** (bite 7's approach). It bounds only the per-block allocations. The
   frame-sized ones (frames, grids, CDF contexts) dominate, and they are per frame by nature.
+
+## Amendment (0.8.12): what the bound covers
+
+The 0.8.12 audit found four ways a stream could still grow a decoder for ever. Each is closed inside the model above: reuse, geometric regrowth, and scratch rewound sooner.
+
+- **Growing frame sizes.** The pool reused a free frame only when every plane buffer already fit, else it registered a new one; the arena linked a new chunk in front of one too small. A stream whose frame size grows (each coded video sequence may pick one) kept the sum of every size it had seen. Now a free pooled frame that is IDLE (neither taken nor held for `DR_FPOOL_IDLE`, 2, sweeps) is regrown for a larger request with its plane count: each plane buffer too small is replaced by one of at least twice its capacity. A too-small arena chunk is replaced by one at least twice its size. What growth abandons is a doubling series per pooled frame and per chain position, under twice the final size. Only idle frames are regrown: regrowing a frame the last frames used left a smaller request without one, and streams that mix frame sizes then took up to six passes through one decoder to settle (the memory-bound gate requires two). The film grain context's stripe buffers grow geometrically too, and only for the planes a frame has.
+- **OBUs while a frame header waits.** Nothing rewinds the arena while a FRAME_HEADER waits for its tile groups. The OBU walk allocated a record and a bit reader per OBU, and every sequence header and large-scale-tile camera header allocated its parse, so padding or repeated headers grew the arena without bound. The walk now allocates nothing: the record is the iterator's own. The header parses are released as soon as the decoder holds its own copy.
+- **Per-tile state.** A tile's CDF families, symbol decoder and scratch (~160-300 KB) are dead once it is decoded, but the arena kept every tile's until the frame ended: a 4096-tile frame needed a 1.95 GB arena. Every tile after the frame's first (the first owns the frame's shared grids) is now released once decoded, in a tile group and in a tile list. The tile-group table is made once a frame, and each group's own parse is released.
+- These releases are a scoped rewind of the arena, `dr_arena_mark` / `dr_arena_release`: everything allocated since the mark is dead after the release, and it is poisoned when poisoning is on, as at a reset. It is the frame start's rewind applied to a shorter span, not new ownership. Whatever must outlive the span is either allocated before the mark (the frame's saved CDF context is allocated before the tile it snapshots) or copied out (the headers).
+
+The decision stands. "A long stream settles at a fixed footprint" now means: the footprint its largest frames need (under twice that while sizes keep growing), whatever number of OBUs, tiles or tile groups its frames carry.
+
+The one-shot entry points: `av1_decode_frame` and `av1_decode_obus` take from the global allocator. `av1_decode_obus` is the streaming decoder's walk over `av1_decoder_new_unbounded`, a decoder with no arena or pool. `av1_decode_stream` builds a whole (bounded) decoder per call and abandons it. Each keeps everything it took, for good: they are for tests and one-off decodes.

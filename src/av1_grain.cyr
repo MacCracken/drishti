@@ -49,12 +49,13 @@ enum Av1GrainCtxOff {
     AV1GC_CB      = 16;    # CbGrain[chromaH][chromaW], i64, stride 82
     AV1GC_CR      = 24;    # CrGrain, as CbGrain
     AV1GC_LUT     = 32;    # ScalingLut[3][256], i64
-    AV1GC_STRIPE  = 40;    # [2 buffers][3 planes] i64 pointers -> 88: rows x AV1GC_SW i64 each
+    AV1GC_STRIPE  = 40;    # [2 buffers][3 planes] i64 pointers -> 88: rows x AV1GC_SW i64 each (0 past AV1GC_SNP)
     AV1GC_SW      = 88;    # stripe width capacity, in samples (0 = no stripes yet)
     AV1GC_OUT     = 96;    # the reused output DrFrame (0 = none yet)
     AV1GC_GMIN    = 104;   # GrainMin
     AV1GC_GMAX    = 112;   # GrainMax
-    AV1GC_SIZE    = 120;
+    AV1GC_SNP     = 120;   # the planes the stripe buffers exist for (0, 1 or 3)
+    AV1GC_SIZE    = 128;
 }
 
 fn av1_grain_ctx_new(): i64 {
@@ -389,17 +390,41 @@ fn av1_grain_apply(gc, g, mc, src, out_err): i64 {
         if (out == 0) { store64(out_err, ferr); return 0; }
         store64(gc + AV1GC_OUT, out);
     }
-    # the stripe buffers: cols up to 2 * (last block x) + 33 <= w + 32 are written; rows 34 (luma)
+    # the stripe buffers: cols up to 2 * (last block x) + 33 <= w + 32 are written; rows 34 (luma). Kept (the context
+    # outlives every frame), so they are sized GEOMETRICALLY (0.8.12): a frame wider than their capacity re-makes them
+    # at least twice as wide, and only for the planes the frame has (2 buffers for mono, 6 otherwise). They used to be
+    # re-made at every width increase, all six, so frames of growing width held 1632 x sum(w + 64) bytes. Nothing
+    # reads a stripe buffer before this frame writes it, so a re-made (or wider) buffer changes no output.
     var sw = w + 64;
-    if (load64(gc + AV1GC_SW) < sw) {
+    var ocap = load64(gc + AV1GC_SW);
+    var onp = load64(gc + AV1GC_SNP);
+    if ((ocap < sw) || (onp < np)) {
+        var cap = ocap;
+        if (cap < sw) {
+            cap = 2 * ocap;   # w <= DR_FRAME_MAX_DIM, so 34 x 2 x (w + 64) i64 stays far below the allocation cap
+            if (cap < sw) { cap = sw; }
+        }
+        # every buffer first, committed only once all are allocated: a failed allocation leaves the context as it was
+        var nbuf[48];   # 48 bytes: [2 buffers][3 planes] pointers
         var b = 0;
         while (b < 6) {
-            var sb = dr_alloc_keep(34 * sw * 8);   # 34 rows * sw i64; kept: the context outlives every frame
-            if (sb == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-            store64(gc + AV1GC_STRIPE + (b * 8), sb);
+            var bp = b % 3;   # the plane: buffer b / 3, plane b % 3
+            var sb = 0;
+            if (bp < np) {
+                if ((cap == ocap) && (bp < onp)) {
+                    sb = load64(gc + AV1GC_STRIPE + (b * 8));   # the capacity holds: the plane keeps its buffer
+                } else {
+                    sb = dr_alloc_keep(34 * cap * 8);   # 34 rows * cap i64
+                    if (sb == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+                }
+            }
+            store64(&nbuf + (b * 8), sb);
             b = b + 1;
         }
-        store64(gc + AV1GC_SW, sw);
+        b = 0;
+        while (b < 6) { store64(gc + AV1GC_STRIPE + (b * 8), load64(&nbuf + (b * 8))); b = b + 1; }
+        store64(gc + AV1GC_SW, cap);
+        store64(gc + AV1GC_SNP, np);
     }
     sw = load64(gc + AV1GC_SW);
     var cw = (w + subx) >> subx;

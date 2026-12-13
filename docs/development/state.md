@@ -12,6 +12,12 @@ The audit: seven auditors in worktrees of their own (stream parse and the decode
 and post-filters, the encoder and its API, the shared core and the other families' parsers, refactor and test quality,
 measured optimization), then two refuting verifiers: 88 findings, all confirmed (1 critical, 5 high, 20 medium, 62
 low), repaired in bites, each regression test failing on the unrepaired code first. Bites, newest first:
+- Bite 3, **the decoder's memory bound made true** (ADR 0002 amended): the pool regrows an idle frame and the arena
+  replaces a small chunk, geometrically; the OBU walk allocates nothing; header parses and every tile after a frame's
+  first released (`dr_arena_mark` / `dr_arena_release`); film grain stripes grow geometrically; `dr_frame_new`'s
+  border capped (`DR_FRAME_MAX_BORDER`, 256) and the arena's rounding wrap closed (`DR_ALLOC_MAX`); a changed sequence
+  header must start at a shown key frame; `av1_decode_obus` is the decoder's own walk. Gates: make test 61 suites
+  41,719; fuzz 7,439; the memory / invalid / LST / SVC / reproducer / OOM conformance subset 1,251/0/0/0.
 - Bite 2, **the H.264, H.265, VP8 and VP9 parsers hardened, and fuzzed**: the bool decoder's end of buffer at VP9
   9.2's BoolMaxBits (a tight partition was refused); one dimension cap, `DR_FRAME_MAX_DIM`, for every family; the
   H.264 final emulation-prevention byte; VP9 / VP8 / H.265 header refusals libvpx and the H.265 spec make; new fuzz

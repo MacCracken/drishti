@@ -15,9 +15,9 @@
 # This is the piece the inter layer needs: av1_dpb_ref_frame maps a frame's
 # LAST..ALTREF reference through ref_frame_idx to the stored DrFrame that the MC
 # driver (av1_mc_pred_block, 0.7.60) reads. It also unlocks MULTI-FRAME decode:
-# av1_decode_stream walks a whole OBU stream, decodes each frame into the DPB,
-# and serves show_existing_frame from it (av1_decode_obus stays the single-frame
-# entry; this is its multi-frame superset).
+# the streaming decoder (av1_decoder_decode) walks an OBU stream, decodes each
+# frame into the DPB, and serves show_existing_frame from it. It holds the one OBU
+# walk: av1_decode_stream and av1_decode_obus are one-shots over it.
 #
 # FLAT module — wired LAST in the AV1 chain (after src/av1_decode.cyr) so it can
 # call the frame-decode driver + OBU walk. Family av1_. Depends on: av1_decode
@@ -199,7 +199,8 @@ enum Av1DecOff {
     AV1DEC_SEQBUF = 200;  # the decoder's own copy of the active sequence header (AV1DEC_SEQ points here)
     AV1DEC_CAMBUF = 208;  # its own copy of the camera frame header (AV1DEC_CAMFH points here)
     AV1DEC_MAXPIX = 216;  # the frame size limit in luma samples (0 = none): av1_decoder_set_frame_size_limit
-    AV1DEC_SIZE   = 224;
+    AV1DEC_SEQCHG = 224;  # 1: the sequence changed (7.5): the next frame header must be a shown key frame (0.8.12)
+    AV1DEC_SIZE   = 232;
 }
 # MEMORY (0.8.5). drishti's allocator never frees, and a decoder that took everything from it grew by ~35-60 bytes per
 # pixel per frame, for ever. Now a decoder owns its memory, and a long stream settles at a fixed footprint:
@@ -255,11 +256,22 @@ fn av1_decoder_own_copy(dec, own_off, src, n): i64 {
 # one). Returns the handle, or 0 on OOM.
 fn av1_decoder_new(dpb): i64 {
     dr_persist_begin();   # the decoder and everything it owns outlive every frame (and any enclosing scope)
-    var d = av1_decoder_new_in(dpb);
+    var d = av1_decoder_new_in(dpb, 1);
     dr_persist_end();
     return d;
 }
-fn av1_decoder_new_in(dpb): i64 {
+# av1_decoder_new_unbounded — a decoder WITHOUT an arena or a frame pool: every allocation comes from the global
+# allocator and nothing is reused, the memory model before 0.8.5. It decodes exactly as a bounded one (the same walk;
+# every frame start, release and sweep is a no-op without the memory), but nothing it returns is ever reclaimed: each
+# frame is the caller's for good, and the decoder's footprint grows with every frame. For one-shot decodes whose
+# results outlive the decoder (av1_decode_obus) and as a test oracle; a stream goes through av1_decoder_new.
+fn av1_decoder_new_unbounded(dpb): i64 {
+    dr_persist_begin();
+    var d = av1_decoder_new_in(dpb, 0);
+    dr_persist_end();
+    return d;
+}
+fn av1_decoder_new_in(dpb, bounded): i64 {
     var d = dr_alloc(AV1DEC_SIZE);   # AV1DEC_SIZE bytes
     if (d == 0) { return 0; }
     memset(d, 0, AV1DEC_SIZE);
@@ -267,10 +279,15 @@ fn av1_decoder_new_in(dpb): i64 {
     if (ring == 0) { ring = av1_dpb_new(); }
     var refs = av1_ref_state_new();
     if ((ring == 0) || (refs == 0)) { return 0; }
-    var arena = dr_arena_new(1 << 20);   # 1 MiB chunks
-    var pool = dr_frame_pool_new();
+    var arena = 0;
+    var pool = 0;
+    if (bounded != 0) {
+        arena = dr_arena_new(1 << 20);   # 1 MiB chunks
+        pool = dr_frame_pool_new();
+        if ((arena == 0) || (pool == 0)) { return 0; }
+    }
     var it = av1_obu_iter_init(d, 0);    # re-pointed at each call's buffer
-    if ((arena == 0) || (pool == 0) || (it == 0)) { return 0; }
+    if (it == 0) { return 0; }
     store64(d + AV1DEC_DPB, ring);
     store64(d + AV1DEC_REFS, refs);
     store64(d + AV1DEC_ERR, DR_OK);
@@ -327,6 +344,7 @@ fn av1_decoder_reset(dec): i64 {
     store64(dec + AV1DEC_TL_OW, 0);
     store64(dec + AV1DEC_OPSEL, 0);
     store64(dec + AV1DEC_OPIDC, 0);
+    store64(dec + AV1DEC_SEQCHG, 0);
     av1_decoder_frame_start(dec);   # nothing is rooted now but the grain output: every pooled frame is free
     return DR_OK;
 }
@@ -357,6 +375,19 @@ fn av1_decoder_operating_point_idc(dec): i64 { return load64(dec + AV1DEC_OPIDC)
 # large-scale-tile application as an anchor.
 fn av1_decoder_last_decoded(dec): i64 { return load64(dec + AV1DEC_LAST); }
 
+# 0 when the frame header fh may not come next: the sequence header changed (AV1DEC_SEQCHG) and fh is not the shown
+# key frame a new coded video sequence starts with (7.5: frame_type KEY_FRAME, show_frame 1, show_existing_frame 0).
+# libaom refuses the same ("Sequence header has changed without a keyframe.", "New sequence header starts with a show
+# existing frame"). 1 otherwise, clearing the flag when fh starts the new sequence.
+fn av1_decoder_new_cvs_ok(dec, fh): i64 {
+    if (load64(dec + AV1DEC_SEQCHG) == 0) { return 1; }
+    if ((av1_fh_show_existing_frame(fh) != 0) || (av1_fh_frame_type(fh) != AV1_KEY_FRAME)
+      || (av1_fh_show_frame(fh) == 0)) {
+        return 0;
+    }
+    store64(dec + AV1DEC_SEQCHG, 0);
+    return 1;
+}
 # latch a decoder failure: the error becomes sticky and the call returns 0.
 fn av1_decoder_fail(dec, err, out_err): i64 {
     store64(dec + AV1DEC_ERR, err);
@@ -468,12 +499,25 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             otype = 0 - 1;   # drop_obu( ) (5.3.1): not in the operating point, so none of the branches below sees it
         }
         if (otype == AV1_OBU_SEQUENCE_HEADER) {
+            # the parse is scratch: once the decoder holds its own copy it is released (0.8.12), as a sequence header
+            # may come while a frame waits for its tile groups, when nothing else rewinds the arena
+            var smark = dr_arena_mark(load64(dec + AV1DEC_ARENA));
             var serr = 0;
             var nseq = av1_seq_parse(buf + ooff, osize, &serr);
             if (serr != DR_OK) { return av1_decoder_fail(dec, serr, out_err); }
             if (nseq == 0) { return av1_decoder_fail(dec, DR_ERR_BAD_HEADER, out_err); }
             var send = av1_seq_header_end(nseq, buf + ooff, osize);   # trailing_bits( ) (5.3.1)
             if (send != DR_OK) { return av1_decoder_fail(dec, send, out_err); }
+            # a CHANGED header starts a new coded video sequence (7.5): never under a frame still waiting for its tile
+            # groups (AV1_ERR_BAD_SEQ), and its first frame must be a shown key frame (checked at that frame header).
+            # It used to be copied over the active one: an inter frame then decoded against the old sequence's
+            # references, and a header between two tile groups changed the sequence under the half-decoded frame.
+            if ((seq != 0) && (av1_seq_same_sequence(seq, nseq) == 0)) {
+                if ((load64(dec + AV1DEC_FH) != 0) || (load64(dec + AV1DEC_FDC) != 0)) {
+                    return av1_decoder_fail(dec, AV1_ERR_BAD_SEQ, out_err);
+                }
+                store64(dec + AV1DEC_SEQCHG, 1);
+            }
             # the decoder's own copy: the parse is arena memory, and the sequence outlives every frame
             nseq = av1_decoder_own_copy(dec, AV1DEC_SEQBUF, nseq, AV1_SEQ_SIZE);
             if (nseq == 0) { return av1_decoder_fail(dec, DR_ERR_OOM, out_err); }
@@ -482,6 +526,7 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             var op = av1_seq_choose_operating_point(nseq, load64(dec + AV1DEC_OPREQ));
             store64(dec + AV1DEC_OPSEL, op);
             store64(dec + AV1DEC_OPIDC, av1_seq_op_idc(nseq, op));
+            dr_arena_release(load64(dec + AV1DEC_ARENA), smark);
         }
         if ((load64(dec + AV1DEC_LST) != 0)
           && ((otype == AV1_OBU_FRAME_HEADER) || (otype == AV1_OBU_FRAME))) {
@@ -489,6 +534,7 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             # against — no tile group of its own is decoded (an OBU_FRAME's tile data, if any, is skipped, as
             # libaom does: its lightfield files carry a header-only OBU_FRAME), no reference update, no output.
             if (seq == 0) { return av1_decoder_fail(dec, DR_ERR_BAD_HEADER, out_err); }
+            var cmark = dr_arena_mark(load64(dec + AV1DEC_ARENA));   # the parse is scratch, as a sequence header's
             var cerr = 0;
             var cfh = av1_frame_parse_uncompressed_header(seq, refs, otid, osid, buf + ooff, osize, &cerr);
             if (cerr != DR_OK) { return av1_decoder_fail(dec, cerr, out_err); }
@@ -500,6 +546,7 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             cfh = av1_decoder_own_copy(dec, AV1DEC_CAMBUF, cfh, AV1FH_SIZE);
             if (cfh == 0) { return av1_decoder_fail(dec, DR_ERR_OOM, out_err); }
             store64(dec + AV1DEC_CAMFH, cfh);
+            dr_arena_release(load64(dec + AV1DEC_ARENA), cmark);
             otype = 0 - 1;   # handled: none of the branches below may see it
         }
         if (otype == AV1_OBU_TILE_LIST) {
@@ -526,6 +573,7 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             if (nfh == 0) { return av1_decoder_fail(dec, DR_ERR_BAD_HEADER, out_err); }
             var fend = av1_frame_header_end(otype, nfh, buf + ooff, osize);   # trailing_bits( ) (5.3.1)
             if (fend != DR_OK) { return av1_decoder_fail(dec, fend, out_err); }
+            if (av1_decoder_new_cvs_ok(dec, nfh) == 0) { return av1_decoder_fail(dec, AV1_ERR_BAD_FRAME, out_err); }
             if (av1_decoder_over_limit(dec, nfh) != 0) { return av1_decoder_fail(dec, DR_ERR_OVERSIZE, out_err); }
             store64(dec + AV1DEC_FH, nfh);
             store64(dec + AV1DEC_FDC, 0);   # a new frame begins; any prior context is retired
@@ -548,8 +596,13 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             var ffh = av1_frame_parse_uncompressed_header(seq, refs, otid, osid, buf + ooff, osize, &frr);
             if (frr != DR_OK) { return av1_decoder_fail(dec, frr, out_err); }
             if (ffh == 0) { return av1_decoder_fail(dec, DR_ERR_BAD_HEADER, out_err); }
+            # 5.10: "It is a requirement of bitstream conformance that ... show_existing_frame is equal to 0" in a
+            # frame OBU. Refused here, before anything is allocated for it: it used to fail late, in the tile-group
+            # parse, as DR_ERR_BOUNDS (a bad argument) — libaom: "Buffer does not contain a showable frame".
+            if (av1_fh_show_existing_frame(ffh) != 0) { return av1_decoder_fail(dec, AV1_ERR_BAD_FRAME, out_err); }
             var ffend = av1_frame_header_end(otype, ffh, buf + ooff, osize);   # byte_alignment( ) (5.10)
             if (ffend != DR_OK) { return av1_decoder_fail(dec, ffend, out_err); }
+            if (av1_decoder_new_cvs_ok(dec, ffh) == 0) { return av1_decoder_fail(dec, AV1_ERR_BAD_FRAME, out_err); }
             if (av1_decoder_over_limit(dec, ffh) != 0) { return av1_decoder_fail(dec, DR_ERR_OVERSIZE, out_err); }
             var hbytes = (av1_fh_bits_consumed(ffh) + 7) >> 3;
             if (hbytes > osize) { return av1_decoder_fail(dec, DR_ERR_TRUNCATED, out_err); }
@@ -608,11 +661,17 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
 # av1_decode_stream — the WHOLE-BUFFER form of the streaming decoder: walk
 # buf[0..sz), decode EVERY coded frame into `dpb`, serve show_existing_frame from
 # it, and return the last OUTPUT (shown) frame (writes *out_err; *out_count, if
-# non-null, gets the number of frames processed). This is av1_decode_obus's
-# multi-frame superset — where that returns the first frame and stops, this keeps
-# walking, running the reference frame update after each frame so a later frame
-# can reference an earlier one through the DPB. It is one av1_decoder_decode call
-# over a fresh decoder (0.8.3); the walk itself lives there.
+# non-null, gets the number of frames processed), running the reference frame
+# update after each frame so a later frame can reference an earlier one through the
+# DPB. It is one av1_decoder_decode call over a fresh decoder (0.8.3); the walk
+# itself lives there.
+#
+# A ONE-SHOT: each call builds a whole decoder — its arena (a 1 MiB chunk at least),
+# frame pool, frames and reference state — and abandons it, and the allocator cannot
+# free it, so every call keeps that memory for good. Its frames are therefore valid
+# for ever. For tests and one-off decodes; a
+# caller that decodes repeatedly makes one decoder (av1_decoder_new) and resets it
+# (av1_decoder_reset) between streams.
 #
 # Returns 0 with *out_err on any parse/decode fault. A stream with no coded frame
 # at all -> 0 + DR_ERR_BAD_HEADER (as av1_decode_obus). A stream whose frames are
@@ -630,4 +689,34 @@ fn av1_decode_stream(dpb, buf, sz, out_count, out_err): i64 {
     if (count == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
     if (out_count != 0) { store64(out_count, count); }
     return output;
+}
+
+# ================================================================
+# av1_decode_obus — decode the frame an AV1 OBU stream buf[0..sz) codes, to pixels (writes *out_err). A thin
+# one-shot over the streaming decoder's walk (0.8.12): one av1_decoder_decode call over a fresh decoder WITHOUT an
+# arena or a frame pool (av1_decoder_new_unbounded), so it takes everything from the global allocator and the frame
+# it returns is the caller's for good, as it always was. It used to be an OBU walk of its own, which only tests called:
+# without the decoder's checks (a frame OBU's show_existing_frame, a sequence header changing under a pending frame,
+# the frame size limit), and its fixes made twice.
+#
+# It returns the RECONSTRUCTED frame (av1_decoder_last_decoded: shown or not, before the film grain output process,
+# 7.18.3 — av1_decoder_decode / av1_decode_stream return the output) of the LAST frame the buffer codes; it is meant
+# for a buffer that codes one (a sequence header, a frame header and its tile groups, or a frame OBU), where that is
+# the frame. Every OBU is walked: a fault anywhere in the buffer fails the call. A tile list is DR_ERR_UNSUPPORTED (it
+# only decodes in large-scale tile mode, against anchors the application supplies: av1_decoder_decode). Operating
+# point 0, the stream's preferred, is decoded (5.3.1 drop_obu for the rest).
+#
+# Returns 0 with *out_err: DR_ERR_BOUNDS for a null buffer or a negative size, DR_ERR_OOM, any parse / decode fault,
+# or DR_ERR_BAD_HEADER when the buffer completes no frame (no tile group, or not all of a frame's).
+# ================================================================
+fn av1_decode_obus(buf, sz, out_err): i64 {
+    store64(out_err, DR_OK);
+    if ((buf == 0) || (sz < 0)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
+    var dec = av1_decoder_new_unbounded(0);
+    if (dec == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+    av1_decoder_decode(dec, buf, sz, out_err);
+    if (load64(out_err) != DR_OK) { return 0; }
+    var f = av1_decoder_last_decoded(dec);
+    if (f == 0) { store64(out_err, DR_ERR_BAD_HEADER); }
+    return f;
 }

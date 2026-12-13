@@ -203,6 +203,18 @@ fn test_av1_obu_parse_reject() {
     store8(b + 2, 0xAA);
     assert_eq(av1_obu_parse_header(b, 3, &e), 0, "lying size rejected");
     assert_eq(e, DR_ERR_TRUNCATED, "lying size -> truncated");
+    # The lie at its boundary (0.8.12), both values: 0A 02 AA claims 2 payload bytes with 1 held — one byte past the
+    # buffer, which an off-by-one in the check would hand out; 0A 01 AA claims exactly the 1 held.
+    store8(b, 0x0A);
+    store8(b + 1, 0x02);
+    store8(b + 2, 0xAA);
+    assert_eq(av1_obu_parse_header(b, 3, &e), 0, "size one past the buffer rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "...-> truncated");
+    store8(b + 1, 0x01);
+    var fit = av1_obu_parse_header(b, 3, &e);
+    assert_neq(fit, 0, "size exactly the buffer's payload parses");
+    assert_eq(e, DR_OK, "...-> ok");
+    if (fit != 0) { assert_eq(av1_obu_size(fit), 1, "...size 1"); }
     return 0;
 }
 
@@ -247,6 +259,43 @@ fn test_av1_obu_walk() {
     return 0;
 }
 
+# The walk allocates NOTHING (0.8.12): the record av1_obu_iter_obu returns is the iterator's own, refilled by each
+# av1_obu_next. It used to allocate a bit reader (32 bytes) and a record (56) per OBU, and inside a decoder that came
+# from an arena nothing rewound while a frame header waited for its tile groups — so padding OBUs alone grew a
+# decoder without bound (PARSE-1). 1000 padding OBUs: 0x7A = 0 1111 0 1 0 (type 15 PADDING, has_size), 0x00 = size 0.
+fn test_av1_obu_walk_allocates_nothing() {
+    var b = alloc(2000);   # 2000 bytes: 1000 two-byte OBUs
+    var i = 0;
+    while (i < 1000) { store8(b + (i * 2), 0x7A); store8(b + (i * 2) + 1, 0x00); i = i + 1; }
+    var it = av1_obu_iter_init(b, 2000);
+    var t = 0; var off = 0; var sz = 0;
+    assert_eq(av1_obu_next(it, &t, &off, &sz), DR_OK, "the first padding OBU yields");
+    var o1 = av1_obu_iter_obu(it);
+    assert_eq(av1_obu_type(o1), AV1_OBU_PADDING, "...its record says PADDING");
+    dr_alloc_fail_at(0);   # zero the allocation count
+    var n = 1;
+    while (av1_obu_next(it, &t, &off, &sz) == DR_OK) { n = n + 1; }
+    assert_eq(n, 1000, "1000 OBUs walked");
+    assert_eq(dr_alloc_count(), 0, "...without one allocation");
+    assert_eq(av1_obu_iter_obu(it), o1, "the record is the iterator's own, refilled in place");
+    # refilled, not stale: a TD then an extension-header tile group (0x26 0x48 0x00: tid 2, sid 1, size 0)
+    var c = alloc(5);
+    store8(c, 0x12); store8(c + 1, 0x00);
+    store8(c + 2, 0x26); store8(c + 3, 0x48); store8(c + 4, 0x00);
+    av1_obu_iter_reset(it, c, 5);
+    assert_eq(av1_obu_iter_obu(it), 0, "a reset iterator has yielded nothing");
+    av1_obu_next(it, &t, &off, &sz);
+    assert_eq(av1_obu_ext(av1_obu_iter_obu(it)), 0, "TD: no extension");
+    av1_obu_next(it, &t, &off, &sz);
+    var o2 = av1_obu_iter_obu(it);
+    assert_eq(av1_obu_type(o2), AV1_OBU_TILE_GROUP, "the next OBU's type, in the same record");
+    assert_eq(av1_obu_ext(o2), 1, "...its extension flag");
+    assert_eq(av1_obu_tid(o2), 2, "...temporal_id 2");
+    assert_eq(av1_obu_sid(o2), 1, "...spatial_id 1");
+    assert_eq(av1_obu_hdr_size(o2), 3, "...3 header bytes");
+    return 0;
+}
+
 fn test_av1_obu_walk_nosize() {
     # TD then a FRAME OBU without a size field — it consumes the rest
     # of the buffer and is the final yield.
@@ -279,6 +328,17 @@ fn test_av1_obu_walk_reject() {
     assert_eq(av1_obu_iter_err(it), DR_ERR_TRUNCATED, "iterator fault sticky");
     assert_eq(av1_obu_next(it, &t, &off, &sz), DR_ERR_TRUNCATED,
       "sticky on repeat");
+    # ...and at the boundary: the last OBU claims one byte more than remains, then exactly what remains
+    store8(b + 3, 0x02);   # SEQ_HDR claims 2 bytes, 1 (0xAA) remains
+    it = av1_obu_iter_init(b, 5);
+    assert_eq(av1_obu_next(it, &t, &off, &sz), DR_OK, "TD yields");
+    assert_eq(av1_obu_next(it, &t, &off, &sz), DR_ERR_TRUNCATED, "a size one past the buffer -> truncated");
+    store8(b + 3, 0x01);   # claims exactly the 1 byte
+    it = av1_obu_iter_init(b, 5);
+    assert_eq(av1_obu_next(it, &t, &off, &sz), DR_OK, "TD yields");
+    assert_eq(av1_obu_next(it, &t, &off, &sz), DR_OK, "a size of exactly what remains yields");
+    assert_eq(sz, 1, "...its 1 byte");
+    assert_eq(av1_obu_next(it, &t, &off, &sz), AV1_OBU_END, "...and the walk ends cleanly at the buffer's end");
     # Forbidden bit mid-stream.
     var b2 = alloc(4);
     store8(b2, 0x12); store8(b2 + 1, 0x00);
@@ -940,6 +1000,7 @@ fn main() {
     test_group("av1 obu walk");
     test_av1_obu_walk();
     test_av1_obu_walk_nosize();
+    test_av1_obu_walk_allocates_nothing();
     test_av1_obu_walk_reject();
     test_group("av1 obu write");
     test_av1_obu_write_exact_bytes();

@@ -4,6 +4,69 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — 0.8.12 bite 3: the decoder's memory bound made true, and its stream state checked
+
+ADR 0002 promised that a decoder "settles at a fixed footprint". The audit found four ways a stream could still grow
+one for ever (PARSE-1, PARSE-7 / RECON-1, PARSE-8, RECON-2), each reproduced with a probe; each is closed inside the
+ADR's model (reuse, geometric regrowth, scratch rewound sooner), and the ADR carries an amendment saying what the
+bound now covers. Each fix's test failed on the unfixed code first.
+- **Growing frame sizes** (PARSE-7, RECON-1: high). The frame pool reused a free frame only when every plane buffer
+  already fit, else registered a new one; the arena linked a new chunk in front of one too small. A stream whose
+  frame size grows (each coded video sequence may pick one) kept the sum of every size it had seen. Now a free pooled
+  frame IDLE for `DR_FPOOL_IDLE` (2) sweeps is regrown for a larger request, each plane buffer too small replaced by
+  one at least twice its capacity (allocated before any is committed, so a failed regrowth leaves it whole), and a
+  too-small arena chunk is replaced by one at least twice its size. 32 growing key frames through one decoder now
+  hold 3 pool entries under six times the last frame.
+- **OBUs while a frame header waits** (PARSE-1: high). Nothing rewinds the arena while a FRAME_HEADER waits for its
+  tile groups, and the OBU walk allocated a record and a bit reader per OBU, every sequence header and large-scale
+  tile camera header its parse: 1 MB of 2-byte padding OBUs grew a decoder by 44 MB, for good. The walk now allocates
+  nothing (`av1_obu_header_read` parses the header bytes and leb128 in place into the iterator's own record), and
+  the header parses are released as soon as the decoder holds its copy.
+- **Per-tile state** (PARSE-8). A tile's CDF families, symbol decoder and scratch (about 160-300 KB) are dead once
+  it is decoded, but the arena kept every tile's until the frame ended: a 4096-tile frame needed a 1.95 GB arena.
+  Every tile after a frame's first is released once decoded, in a tile group and in a tile list; the tile-group table
+  is made once a frame. A 512x512 frame of 64 tiles needs a 3 MiB arena (17 MiB before).
+- These releases are a scoped rewind, `dr_arena_mark` / `dr_arena_release` (new): what was allocated since the mark
+  is dead, and poisoned when poisoning is on, as at a reset. `docs/architecture/001-allocation-lifetimes.md` gives
+  the rule a tile's state must follow.
+- **Film grain's stripe buffers** (RECON-2: high) were reallocated, the old ones kept, at every width increase: mono
+  frames of widths 1..256 took 80 MB. They grow geometrically now, and only for the planes a frame has.
+- **Allocation arithmetic** (CORE-1: high, RECON-3, CORE-8). `dr_frame_new` checked the border only for `< 0`, and a
+  border near 2^62 wrapped the plane-size arithmetic into a "successful" frame of a few bytes whose documented
+  sample range ran into other allocations; the border is capped at `DR_FRAME_MAX_BORDER` (256; the AV1 decoder pads
+  32), `DR_ERR_BOUNDS` past it. `dr_arena_alloc`'s 8-byte rounding wrapped for sizes within 7 of 2^63 and handed out
+  its bump pointer as a ~2^63-byte block; it refuses requests past `DR_ALLOC_MAX` (2^31, the stdlib allocator's own
+  cap) first.
+- **Stream state** (PARSE-3, PARSE-11). A sequence header that changed mid-stream was adopted in place with no key
+  frame required. A changed header (compared outside its operating parameters, as 7.5 and dav1d compare) now starts
+  a new coded video sequence whose first frame must be a shown key frame, else `AV1_ERR_BAD_FRAME`; a change while a
+  frame waits for its tile groups is `AV1_ERR_BAD_SEQ`. A frame OBU whose header sets `show_existing_frame` is
+  `AV1_ERR_BAD_FRAME` (5.10), refused before anything is allocated, not the late `DR_ERR_BOUNDS` ("a bad argument").
+- **One OBU walker** (QUAL-12). `av1_decode_obus`, the one-shot 29 test call sites use, had its own OBU dispatch that
+  no consumer ran. It is now the streaming decoder's walk over `av1_decoder_new_unbounded` (a decoder with no arena or
+  pool, so what it returns is the caller's for good, as before); a test shows the old walker giving the wrong error
+  for two malformed streams.
+- A tile list zero-filled its output twice (PARSE-15); the IVF frame-size cap and the OBU lying-size check are
+  pinned at their last valid and first invalid values (QUAL-7, QUAL-8); `frame.cyr`'s layout comments describe the
+  allocated extent (RECON-13).
+
+**Declined, the user's decisions** (in the audit report): `av1_decode_stream` builds and abandons a whole decoder per
+call (PARSE-12); bounding it changes what its callers may keep, an API contract, so it is documented as a one-shot
+instead. And 5.6's rule that a temporal delimiter forgets a pending frame header would refuse streams whose tile
+groups follow a temporal delimiter; the memory bound no longer needs it, and whether to follow libaom and dav1d there
+is open.
+
+Measured footprints (the memory gate's four passes, each settling by the third): the 256x256 large-scale tile
+reproducer takes a 6 MiB arena where it took 14 MiB, the 384x256 one 8 MiB, the OBMC edge reproducer 1 MiB and 11
+pooled frames (12 before).
+
+Gates: `make test` 61 suites, 41,719 assertions (+268), 1,213 s on a machine loaded by three repair agents; `make fuzz`
+7,439; lint, fmt-check, vet, version-check, `distlib --check` OK; `dist/drishti.cyr` regenerated; all seven programs
+build; no function name defined twice; the 242 published vectors and 49 more streams bit-exact; `make conformance`
+over the memory gate, libaom's invalid streams, large-scale tile, scalability, the reproducers and the OOM injection
+(`CONFORMANCE_ONLY='memcase|invcase|lstcase|svc|repro|oom'`): 1,251 matched / 0 known-gap / 0 regressed / 0 skipped.
+
+
 ### Fixed — 0.8.12 bite 2: the H.264, H.265, VP8 and VP9 parsers' floor hardened, and fuzzed
 
 These parsers are where the 0.9.x (H.264), 0.10.x (H.265) and 0.11.x (VP8/VP9) arcs start, so the audit's

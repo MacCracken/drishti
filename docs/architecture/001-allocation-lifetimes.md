@@ -20,9 +20,16 @@ So a new allocation that must outlive its frame has to say so:
 
 Three more things follow from this and are easy to break:
 
-- **Read an OBU's header fields before any frame start.** `av1_obu_next` allocates the OBU record in the arena,
-  so a frame start in the same loop iteration reclaims it. `av1_decoder_decode_in` copies `ext`, `tid` and `sid`
-  into locals for that reason.
+- **Read an OBU's header fields before the next `av1_obu_next`.** The record `av1_obu_iter_obu` returns is the
+  iterator's own (0.8.12), refilled by every yield. `av1_decoder_decode_in` copies `ext`, `tid` and `sid` into locals
+  at the top of each iteration.
+- **Some scratch dies before its frame does** (0.8.12). The decoder releases what it no longer needs inside a frame
+  with `dr_arena_mark` / `dr_arena_release`: a sequence header's and a camera header's parse (once copied into
+  `AV1DEC_SEQBUF` / `AV1DEC_CAMBUF`), a tile group's own parse, and every tile after the frame's first (in
+  `av1_frame_dec_group` and in a tile list). So a tile must leave what a later tile, the loop filters or the frame
+  end reads only in the shared grids (TILE0's), in the frame-decode context, or in an object allocated before its
+  mark, as the frame's saved CDF context is. `make conformance` poisons what a release frees, so a missed escape is
+  an md5 mismatch, as for a reset.
 - **The returned frame is valid until the next call** on the same decoder. A frame no root holds is reused by a
   later frame.
 - **A pooled frame is rooted only if `av1_decoder_frame_start` says so.** A new kind of frame the decoder keeps
@@ -44,7 +51,8 @@ What an encoder keeps:
 | what a reference slot keeps | the slot setters, as in a decoder |
 
 Outside those calls nothing changes: `dr_alloc` is the stdlib allocator, as it always was, and so are the one-shot
-entry points (`av1_decode_frame`, `av1_decode_obus`).
+entry points (`av1_decode_frame`, `av1_decode_obus`) — `av1_decode_obus` runs the decoder's walk over a decoder with no
+arena or pool (`av1_decoder_new_unbounded`, 0.8.12).
 
 **How a mistake shows up.** `make conformance` poisons the arena at every reset: after it the whole arena reads 0xA5
 (the reset fills what was handed out since the last one; the rest still reads 0xA5 from that one). It then

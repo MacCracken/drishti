@@ -617,6 +617,434 @@ fn test_decoder_frame_start_roots() {
     return 0;
 }
 
+# ---- the OBU walk while a frame waits for its tile groups (0.8.12, PARSE-1) ----
+# Nothing rewinds the arena while a FRAME_HEADER awaits its tile groups, and every OBU used to allocate in it: the
+# walk a bit reader and a record per OBU, a sequence header its 2720-byte parse, a large-scale-tile camera header its
+# 5584-byte one. A stream that sent a frame header, then any number of units of padding or repeated sequence headers,
+# grew the decoder without bound — and kept the inflated arena for good. Each unit here must leave the footprint as
+# it found it, and the frame must still decode once its tile group comes.
+fn dpb_bulk_unit(obu, olen, total): i64 {   # {buf, len}: the OBU bytes obu[0..olen) repeated to ~total bytes
+    var n = total / olen;
+    var b = alloc(n * olen);
+    var i = 0;
+    while (i < n) { memcpy(b + (i * olen), obu, olen); i = i + 1; }
+    var u = alloc(16);
+    store64(u, b);
+    store64(u + 8, n * olen);
+    return u;
+}
+fn test_decoder_pending_header_bounded() {
+    var slen = 0;
+    var seq = dpb_build_seq(&slen);
+    var flen = 0;
+    var fhb = dpb_build_fh(&flen);
+    var tlen = 0;
+    var tile = dpb_enc_keyframe(&tlen);
+    var oe = alloc(8);
+    var dec = av1_decoder_new(0);
+    var u1 = dec_unit(seq, slen, fhb, flen, tile, tlen, 1, 1, 1);
+    assert_neq(av1_decoder_decode(dec, load64(u1), load64(u1 + 8), oe), 0, "a keyframe unit decodes");
+    var u2 = dec_unit(seq, slen, fhb, flen, tile, tlen, 0, 1, 0);
+    assert_eq(av1_decoder_decode(dec, load64(u2), load64(u2 + 8), oe), 0, "TD + FRAME_HEADER: the frame is pending");
+    assert_eq(load64(oe), DR_OK, "...DR_OK");
+    # 100,000 bytes of padding OBUs a unit: 0x7A = 0 1111 0 1 0 (type 15 PADDING, has_size), 0x00 = obu_size 0
+    var pad = alloc(2);
+    store8(pad, 0x7A);
+    store8(pad + 1, 0x00);
+    var up = dpb_bulk_unit(pad, 2, 100000);
+    # repeated (identical) sequence header OBUs, 100,000 bytes a unit
+    var sbw = dr_bw_init(64);
+    dpb_obus_wrap(sbw, AV1_OBU_SEQUENCE_HEADER, seq, slen);
+    var sn = dr_bw_flush(sbw);
+    var us = dpb_bulk_unit(dr_bw_buf(sbw), sn, 100000);
+    var a = av1_decoder_arena_bytes(dec);
+    var g = dr_alloc_global_bytes();   # measured once every unit is built: the test's own buffers are not counted
+    var bad = 0;
+    var k = 0;
+    while (k < 8) {
+        if (av1_decoder_decode(dec, load64(up), load64(up + 8), oe) != 0) { bad = bad + 1; }
+        if (load64(oe) != DR_OK) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "8 units of 50,000 padding OBUs each: nothing shown, no error");
+    assert_eq(av1_decoder_arena_bytes(dec), a, "...and the arena did not grow (was +4.4 MB a unit)");
+    k = 0;
+    while (k < 3) {
+        if (av1_decoder_decode(dec, load64(us), load64(us + 8), oe) != 0) { bad = bad + 1; }
+        if (load64(oe) != DR_OK) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "3 units of repeated sequence headers: nothing shown, no error");
+    assert_eq(av1_decoder_arena_bytes(dec), a, "...and the arena did not grow (was +2720 bytes and more an OBU)");
+    assert_eq(dr_alloc_global_bytes(), g, "...nor did anything else the decoder holds");
+    # the pending frame still decodes
+    var bw = dr_bw_init(256);
+    dpb_obus_wrap(bw, AV1_OBU_TILE_GROUP, tile, tlen);
+    var n = dr_bw_flush(bw);
+    var f = av1_decoder_decode(dec, dr_bw_buf(bw), n, oe);
+    assert_eq(load64(oe), DR_OK, "its tile group then decodes the pending frame");
+    assert_neq(f, 0, "...and shows it");
+    if (f != 0) { assert_eq(dr_frame_get(f, 0, 40, 30), 128, "...the flat-DC 128 keyframe"); }
+    # large-scale tile mode: every FRAME_HEADER is a camera frame header, parsed and kept — 100,000 bytes of them in
+    # one call took ~30 MB of arena
+    var ldec = av1_decoder_new(0);
+    av1_decoder_set_large_scale_tile(ldec, 1);
+    var u3 = dec_unit(seq, slen, fhb, flen, tile, tlen, 1, 1, 0);
+    av1_decoder_decode(ldec, load64(u3), load64(u3 + 8), oe);
+    assert_eq(load64(oe), DR_OK, "large-scale tile mode: a sequence and a camera header");
+    var la = av1_decoder_arena_bytes(ldec);
+    var fbw = dr_bw_init(64);
+    dpb_obus_wrap(fbw, AV1_OBU_FRAME_HEADER, fhb, flen);
+    var fnb = dr_bw_flush(fbw);
+    var uc = dpb_bulk_unit(dr_bw_buf(fbw), fnb, 100000);
+    av1_decoder_decode(ldec, load64(uc), load64(uc + 8), oe);
+    assert_eq(load64(oe), DR_OK, "...then 100,000 bytes of camera headers in one call");
+    assert_eq(av1_decoder_arena_bytes(ldec), la, "...and the arena did not grow");
+    return 0;
+}
+
+# ---- a sequence header that changes (0.8.12, PARSE-3) ----
+# 7.5: "the contents of sequence_header_obu must be bit-identical each time the sequence header appears except for the
+# contents of operating_parameters_info. A new coded video sequence is required if the sequence header parameters
+# change", and a coded video sequence starts at a KEY_FRAME with show_frame 1 (not show_existing_frame). drishti copied
+# every new header over the active one: an inter frame then decoded against the old sequence's references, at another
+# size, and a header between two tile groups changed the sequence under the half-decoded frame. libaom refuses both
+# ("Sequence header has changed without a keyframe."), dav1d drops its references.
+fn dpb_pic(w, h, seed): i64 {   # a 4:2:0 8-bit picture with a gradient
+    var e = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 0, &e);
+    var p = 0;
+    while (p < 3) {
+        var pw = w;
+        var ph = h;
+        if (p > 0) { pw = w / 2; ph = h / 2; }
+        var y = 0;
+        while (y < ph) {
+            var x = 0;
+            while (x < pw) { dr_frame_set(f, p, x, y, ((x * 3) + (y * 5) + seed + (p * 40)) & 255); x = x + 1; }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+fn dpb_enc2(w, h, out_len): i64 {   # two pictures through the encoder: TU 1 = TD SEQ FRAME(key), TU 2 = TD FRAME(inter)
+    var srcs = alloc(16);   # 2 DrFrame pointers
+    store64(srcs, dpb_pic(w, h, 0));
+    store64(srcs + 8, dpb_pic(w, h, 7));
+    var e = 0;
+    return av1_encode_ivf(srcs, 2, 60, 3, 0, 0, out_len, 0, &e);
+}
+fn dpb_tu(ivf, n, k, out_len): i64 {   # temporal unit k (0-based) of an IVF
+    var e = 0;
+    var r = dr_ivf_reader_init(ivf, n, &e);
+    var pp = 0;
+    var ps = 0;
+    var pt = 0;
+    var i = 0;
+    while (i <= k) { dr_ivf_next_frame(r, &pp, &ps, &pt); i = i + 1; }
+    store64(out_len, ps);
+    return pp;
+}
+fn dpb_seq_obu(tu, tlen, out_len): i64 {   # the whole sequence header OBU (header + payload) of a unit
+    var it = av1_obu_iter_init(tu, tlen);
+    var t = 0;
+    var o = 0;
+    var sz = 0;
+    while (av1_obu_next(it, &t, &o, &sz) == DR_OK) {
+        if (t == AV1_OBU_SEQUENCE_HEADER) {
+            var h = av1_obu_hdr_size(av1_obu_iter_obu(it));
+            store64(out_len, h + sz);
+            return tu + o - h;
+        }
+    }
+    return 0;
+}
+fn dpb_cat(a, an, b, bn, out_len): i64 {
+    var c = alloc(an + bn);
+    memcpy(c, a, an);
+    memcpy(c + an, b, bn);
+    store64(out_len, an + bn);
+    return c;
+}
+fn test_decoder_sequence_change() {
+    var na = 0;
+    var ivfa = dpb_enc2(128, 64, &na);
+    var nb = 0;
+    var ivfb = dpb_enc2(64, 64, &nb);
+    var la1 = 0;
+    var ta1 = dpb_tu(ivfa, na, 0, &la1);
+    var la2 = 0;
+    var ta2 = dpb_tu(ivfa, na, 1, &la2);
+    var lb1 = 0;
+    var tb1 = dpb_tu(ivfb, nb, 0, &lb1);
+    var lb2 = 0;
+    var tb2 = dpb_tu(ivfb, nb, 1, &lb2);
+    var lsa = 0;
+    var sqa = dpb_seq_obu(ta1, la1, &lsa);
+    var lsb = 0;
+    var sqb = dpb_seq_obu(tb1, lb1, &lsb);
+    var oe = alloc(8);
+    # control: the same sequence header again before the inter frame is no change
+    var dec = av1_decoder_new(0);
+    assert_neq(av1_decoder_decode(dec, ta1, la1, oe), 0, "128x64 key frame decodes");
+    var lu = 0;
+    var u = dpb_cat(sqa, lsa, ta2, la2, &lu);
+    var f = av1_decoder_decode(dec, u, lu, oe);
+    assert_eq(load64(oe), DR_OK, "the same sequence header repeated, then its inter frame: decodes");
+    assert_neq(f, 0, "...and shows it");
+    # a CHANGED sequence header, then the other stream's inter frame: refused
+    var d2 = av1_decoder_new(0);
+    av1_decoder_decode(d2, ta1, la1, oe);
+    u = dpb_cat(sqb, lsb, tb2, lb2, &lu);
+    assert_eq(av1_decoder_decode(d2, u, lu, oe), 0, "a 64x64 sequence header, then an inter frame: no frame");
+    assert_eq(load64(oe), AV1_ERR_BAD_FRAME, "...AV1_ERR_BAD_FRAME: a new sequence must start at a shown key frame");
+    # a changed sequence header, then a show_existing_frame: refused too (libaom: "New sequence header starts with a
+    # show existing frame"). FRAME_HEADER payload 0x88 = 1 000 1 000: show_existing_frame 1, frame_to_show_map_idx 0,
+    # trailing_one_bit, trailing zero bits — the encoder's headers carry no decoder model and no frame ids.
+    var pse = 0;
+    var psb = av1_seq_parse(sqb + 2, lsb - 2, &pse);
+    assert_eq(av1_seq_frame_id_present(psb) + av1_seq_decoder_model_present(psb), 0,
+      "(the 64x64 sequence has no frame ids or decoder model: show_existing_frame is 4 bits)");
+    var d3 = av1_decoder_new(0);
+    assert_neq(av1_decoder_decode(d3, ta1, la1, oe), 0, "128x64 key frame decodes");
+    var se = alloc(1);
+    store8(se, 0x88);
+    var sbw = dr_bw_init(64);
+    dpb_obus_append(sbw, sqb, lsb);
+    dpb_obus_wrap(sbw, AV1_OBU_FRAME_HEADER, se, 1);
+    var sn = dr_bw_flush(sbw);
+    assert_eq(av1_decoder_decode(d3, dr_bw_buf(sbw), sn, oe), 0, "a changed sequence, then show_existing_frame: none");
+    assert_eq(load64(oe), AV1_ERR_BAD_FRAME, "...AV1_ERR_BAD_FRAME");
+    var d3b = av1_decoder_new(0);
+    av1_decoder_decode(d3b, ta1, la1, oe);
+    var sbw2 = dr_bw_init(64);
+    dpb_obus_append(sbw2, sqa, lsa);
+    dpb_obus_wrap(sbw2, AV1_OBU_FRAME_HEADER, se, 1);
+    var sn2 = dr_bw_flush(sbw2);
+    assert_neq(av1_decoder_decode(d3b, dr_bw_buf(sbw2), sn2, oe), 0, "control: the same sequence, show_existing shows");
+    assert_eq(load64(oe), DR_OK, "...DR_OK");
+    # a new sequence that starts properly: the other stream's key frame (with its header), then its inter frame
+    var d4 = av1_decoder_new(0);
+    av1_decoder_decode(d4, ta1, la1, oe);
+    assert_neq(av1_decoder_decode(d4, tb1, lb1, oe), 0, "a new sequence at a shown key frame decodes");
+    assert_eq(load64(oe), DR_OK, "...DR_OK");
+    var g = av1_decoder_decode(d4, tb2, lb2, oe);
+    assert_eq(load64(oe), DR_OK, "...and its inter frame after it");
+    if (g != 0) { assert_eq(dr_frame_width(g), 64, "...at the new sequence's 64x64"); }
+    # a changed sequence header while a frame waits for its tile groups: AV1_ERR_BAD_SEQ (dav1d drops the frame
+    # header, libaom: "Corrupt frame"). The reduced-still 128x64 header with max_frame_width_minus_1 127 -> 63: bit 27
+    # (bits 0-17: profile 3, still 1, reduced 1, level 5, the two bit counts 4 + 4; then the width's 16 bits, MSB
+    # first, so value bit 6 (64) is bit 18 + 9).
+    var slen = 0;
+    var rseq = dpb_build_seq(&slen);
+    var rseq64 = dpb_bit(rseq, slen, 27, 0);
+    var flen = 0;
+    var fhb = dpb_build_fh(&flen);
+    var tlen = 0;
+    var tile = dpb_enc_keyframe(&tlen);
+    var d5 = av1_decoder_new(0);
+    var u5 = dec_unit(rseq, slen, fhb, flen, tile, tlen, 1, 1, 0);
+    av1_decoder_decode(d5, load64(u5), load64(u5 + 8), oe);
+    assert_eq(load64(oe), DR_OK, "a frame header waits for its tile group");
+    var cbw = dr_bw_init(64);
+    dpb_obus_wrap(cbw, AV1_OBU_SEQUENCE_HEADER, rseq64, slen);
+    var cn = dr_bw_flush(cbw);
+    assert_eq(av1_decoder_decode(d5, dr_bw_buf(cbw), cn, oe), 0, "...then a changed sequence header: no frame");
+    assert_eq(load64(oe), AV1_ERR_BAD_SEQ, "...AV1_ERR_BAD_SEQ: the sequence cannot change under a pending frame");
+    var ps64 = av1_seq_parse(rseq64, slen, &pse);
+    assert_eq(av1_seq_width(ps64), 64, "(the changed header is the 64-wide one)");
+    return 0;
+}
+# A key frame unit built by the header writers: TD + SEQ (a w x h 4:2:0 8-bit sequence, w and h multiples of 64) +
+# FRAME, every 64x64 superblock one skip DC_PRED block (as tests/av1_hdrw.tcyr's hw_dc_tile: each sample decodes to
+# 128). show 0 makes it a hidden key frame (show_frame 0, showable_frame 1, refresh_frame_flags 255). Length at
+# *out_len; 0 when a writer refuses.
+fn dpb_key_unit(w, h, show, out_len): i64 {
+    var e = 0;
+    var s = av1_seq_init(w, h, 8, 0, 1, 1, &e);
+    var fh = av1_fh_init_key(s, 40, &e);
+    if (show == 0) {
+        store64(fh + AV1FH_SHOW_FRAME, 0);
+        store64(fh + AV1FH_SHOWABLE_FRAME, 1);
+        store64(fh + AV1FH_REFRESH_FRAME_FLAGS, 255);
+    }
+    var frame = dr_frame_new(w, h, 3, 1, 1, 8, 8, &e);
+    var tile = av1_tile_new(frame, av1_fh_mi_cols(fh), av1_fh_mi_rows(fh), av1_fh_base_q_idx(fh),
+      load64(s + AV1_SEQ_ENABLE_INTRA_EDGE), av1_fh_reduced_tx_set(fh), 3);
+    av1_tile_grids_new(tile);
+    var mi = av1_modeinfo_new();
+    store64(mi + AV1MI_SKIP, 1);
+    store64(mi + AV1MI_YMODE, AV1_DC_PRED);
+    store64(mi + AV1MI_UVMODE, AV1_DC_PRED);
+    var nsb = (w / 64) * (h / 64);
+    var pp = alloc(nsb * 8);    # nsb i64: one partition per superblock
+    var pm = alloc(nsb * 8);    # ...its mode info
+    var ptx = alloc(nsb * 8);   # ...its transform size
+    var k = 0;
+    while (k < nsb) {
+        store64(pp + (k * 8), AV1_PARTITION_NONE);
+        store64(pm + (k * 8), mi);
+        store64(ptx + (k * 8), AV1_TX_64X64);
+        k = k + 1;
+    }
+    var tlen = 0;
+    var tb = av1_encode_intra_tile(tile, pp, pm, ptx, av1_fh_disable_cdf_update(fh), &tlen);
+    var tiles = alloc(8);
+    var sizes = alloc(8);
+    store64(tiles, tb);
+    store64(sizes, tlen);
+    var bw = dr_bw_init(256);
+    av1_td_write_obu(bw);
+    av1_seq_write_obu(bw, s);
+    av1_frame_write_obu(bw, s, 0, fh, 0, 0, 0, tiles, sizes);
+    if (dr_bw_err(bw) != DR_OK) { return 0; }
+    store64(out_len, dr_bw_flush(bw));
+    return dr_bw_buf(bw);
+}
+# A hidden key frame (show_frame 0) cannot start a new sequence either: a 64x64 one.
+fn dpb_hidden_key(out_len): i64 { return dpb_key_unit(64, 64, 0, out_len); }
+fn test_decoder_sequence_change_hidden_key() {
+    var hn = 0;
+    var hk = dpb_hidden_key(&hn);
+    assert_neq(hk, 0, "the writers build a hidden key frame");
+    var oe = alloc(8);
+    var d0 = av1_decoder_new(0);
+    assert_eq(av1_decoder_decode(d0, hk, hn, oe), 0, "control: a fresh decoder decodes it, showing nothing");
+    assert_eq(load64(oe), DR_OK, "...DR_OK");
+    assert_eq(av1_decoder_count(d0), 1, "...one frame decoded");
+    var na = 0;
+    var ivfa = dpb_enc2(128, 64, &na);
+    var la1 = 0;
+    var ta1 = dpb_tu(ivfa, na, 0, &la1);
+    var d1 = av1_decoder_new(0);
+    assert_neq(av1_decoder_decode(d1, ta1, la1, oe), 0, "a 128x64 key frame decodes");
+    assert_eq(av1_decoder_decode(d1, hk, hn, oe), 0, "a changed sequence, then a HIDDEN key frame: no frame");
+    assert_eq(load64(oe), AV1_ERR_BAD_FRAME, "...AV1_ERR_BAD_FRAME: show_frame must be 1");
+    return 0;
+}
+# ---- frames of growing size (0.8.12, PARSE-7 / RECON-1) ----
+# Each coded video sequence may pick a new size. The frame pool reused a free frame only when every plane buffer was
+# already large enough, else it registered a new one, and the arena linked a new chunk in front of one too small: so
+# one decoder fed 32 key frames 64k x 64 (k = 1..32, each its own sequence) ended with 32 pooled frames and took a new
+# frame's memory at every unit, for a live set of about two. Now the pool regrows an idle frame and the arena a chunk,
+# geometrically: the entry count stays near the live set and what growth abandons is bounded by twice the final size.
+fn test_decoder_growing_frames() {
+    var units = alloc(33 * 16);   # 33 x {buf, len}: the units, built before anything is measured
+    var k = 1;
+    while (k <= 32) {
+        var n = 0;
+        var b = dpb_key_unit(64 * k, 64, 1, &n);
+        store64(units + (k * 16), b);
+        store64(units + (k * 16) + 8, n);
+        k = k + 1;
+    }
+    var oe = alloc(8);
+    var dec = av1_decoder_new(0);
+    var bad = 0;
+    var g16 = 0;
+    var a16 = 0;
+    k = 1;
+    while (k <= 32) {
+        if (k == 17) { g16 = dr_alloc_global_bytes(); a16 = av1_decoder_arena_bytes(dec); }
+        var f = av1_decoder_decode(dec, load64(units + (k * 16)), load64(units + (k * 16) + 8), oe);
+        if ((f == 0) || (load64(oe) != DR_OK)) { bad = bad + 1; }
+        if (f != 0) {
+            if ((dr_frame_width(f) != (64 * k)) || (dr_frame_get(f, 0, (64 * k) - 1, 63) != 128)
+              || (dr_frame_get(f, 2, (32 * k) - 1, 31) != 128)) {
+                bad = bad + 1;
+            }
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "32 key frames of growing width decode, each to flat 128 at its own size");
+    # the reference, the frame it replaced (free, but held a frame ago: not idle yet) and one recycled
+    assert_eq(av1_decoder_pool_frames(dec), 3, "...from three pooled frames (was 32: one per size)");
+    # the last frame's planes: (2048 + 64) x (64 + 64) luma + 2 x (1024 + 64) x (32 + 64) chroma, u16 (border 32)
+    var last = (((2048 + 64) * (64 + 64)) + (2 * (1024 + 64) * (32 + 64))) * 2;
+    # what units 17..32 took beyond the arena's own growth (a frame's working memory grows with it: the arena's
+    # chunks) is the pool's: three entries regrowing geometrically, each about once over a 1.9-fold growth (4.8 x last
+    # measured), against a new frame per unit before (12.4 x last)
+    var pooled = (dr_alloc_global_bytes() - g16) - (av1_decoder_arena_bytes(dec) - a16);
+    assert_lt(pooled, 6 * last, "units 17..32 took under six of the last frame for frames (was one per unit)");
+    # the arena settles at the largest frame's need: what a fresh decoder takes for the last unit alone
+    var fresh = av1_decoder_new(0);
+    av1_decoder_decode(fresh, load64(units + (32 * 16)), load64(units + (32 * 16) + 8), oe);
+    assert_lte(av1_decoder_arena_bytes(dec), av1_decoder_arena_bytes(fresh) + (1 << 20),
+      "...and the arena holds what the largest frame needs, within one chunk");
+    return 0;
+}
+
+# frame_obu (5.10) carries a frame header with show_existing_frame 0: "It is a requirement of bitstream conformance
+# that a frame_obu ... has show_existing_frame equal to 0". An OBU_FRAME with show_existing_frame 1 went on to allocate
+# a frame and failed late, in the tile-group parse, with DR_ERR_BOUNDS — the code for a bad argument (PARSE-11).
+# Payload 0x80 0x00 = 1 000 0000: show_existing_frame 1, frame_to_show_map_idx 0, byte_alignment( ) zeros, then one
+# byte of "tile data".
+fn test_decoder_frame_obu_show_existing() {
+    var na = 0;
+    var ivfa = dpb_enc2(128, 64, &na);
+    var la1 = 0;
+    var ta1 = dpb_tu(ivfa, na, 0, &la1);
+    var oe = alloc(8);
+    var dec = av1_decoder_new(0);
+    assert_neq(av1_decoder_decode(dec, ta1, la1, oe), 0, "a key frame decodes");
+    var pay = alloc(2);
+    store8(pay, 0x80);
+    store8(pay + 1, 0x00);
+    var bw = dr_bw_init(16);
+    dpb_obus_wrap(bw, AV1_OBU_TEMPORAL_DELIMITER, 0, 0);
+    dpb_obus_wrap(bw, AV1_OBU_FRAME, pay, 2);
+    var n = dr_bw_flush(bw);
+    var c0 = av1_decoder_pool_frames(dec);
+    assert_eq(av1_decoder_decode(dec, dr_bw_buf(bw), n, oe), 0, "OBU_FRAME with show_existing_frame 1: no frame");
+    assert_eq(load64(oe), AV1_ERR_BAD_FRAME, "...AV1_ERR_BAD_FRAME, a malformed stream (was DR_ERR_BOUNDS)");
+    assert_eq(av1_decoder_pool_frames(dec), c0, "...refused before a frame was allocated for it");
+    # the same header in a FRAME_HEADER OBU is legal: it shows slot 0 (0x88: trailing bits after the 4 header bits)
+    var d2 = av1_decoder_new(0);
+    av1_decoder_decode(d2, ta1, la1, oe);
+    var se = alloc(1);
+    store8(se, 0x88);
+    var bw2 = dr_bw_init(16);
+    dpb_obus_wrap(bw2, AV1_OBU_TEMPORAL_DELIMITER, 0, 0);
+    dpb_obus_wrap(bw2, AV1_OBU_FRAME_HEADER, se, 1);
+    var n2 = dr_bw_flush(bw2);
+    assert_neq(av1_decoder_decode(d2, dr_bw_buf(bw2), n2, oe), 0, "control: as a FRAME_HEADER OBU it shows a frame");
+    assert_eq(load64(oe), DR_OK, "...DR_OK");
+    return 0;
+}
+# av1_seq_same_sequence: the record compared outside operating_parameters_info (decoder_buffer_delay[ ],
+# encoder_buffer_delay[ ], low_delay_mode_flag[ ]: AV1_SEQ_OP_DEC_DELAY .. AV1_SEQ_UNITS_IN_DEC_TICK), every word else.
+# Absolute offsets, so a stride or range error in the comparison cannot hide behind the accessors.
+fn test_seq_same_sequence() {
+    var slen = 0;
+    var sb = dpb_build_seq(&slen);
+    var e = 0;
+    var a = av1_seq_parse(sb, slen, &e);
+    var b = alloc(AV1_SEQ_SIZE);
+    assert_eq(AV1_SEQ_OP_DEC_DELAY, 1920, "operating_parameters_info starts at 1920");
+    assert_eq(AV1_SEQ_UNITS_IN_DEC_TICK, 2688, "...and ends at 2688");
+    assert_eq(AV1_SEQ_SIZE, 2720, "the record is 2720 bytes");
+    memcpy(b, a, AV1_SEQ_SIZE);
+    assert_eq(av1_seq_same_sequence(a, b), 1, "a copy is the same sequence");
+    var off = 0;
+    var same_out = 0;
+    var diff_in = 0;
+    while (off < AV1_SEQ_SIZE) {
+        memcpy(b, a, AV1_SEQ_SIZE);
+        store64(b + off, load64(a + off) + 1);
+        var same = av1_seq_same_sequence(a, b);
+        if ((off >= 1920) && (off < 2688)) {
+            if (same != 1) { diff_in = diff_in + 1; }
+        } else {
+            if (same != 0) { same_out = same_out + 1; }
+        }
+        off = off + 8;
+    }
+    assert_eq(same_out, 0, "every word outside operating_parameters_info is compared (0 .. 1912, 2688 .. 2712)");
+    assert_eq(diff_in, 0, "...and no word inside it (1920 .. 2680)");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("DPB reference frame update (7.20 pixel store)");
@@ -641,6 +1069,15 @@ fn main() {
     test_decoder_sticky();
     test_group("the frame start (0.8.5 memory bound)");
     test_decoder_frame_start_roots();
+    test_decoder_pending_header_bounded();
+    test_group("a changed sequence header (7.5)");
+    test_decoder_sequence_change();
+    test_decoder_sequence_change_hidden_key();
+    test_seq_same_sequence();
+    test_group("frames of growing size (the pool and the arena regrow)");
+    test_decoder_growing_frames();
+    test_group("frame_obu (5.10): show_existing_frame 0");
+    test_decoder_frame_obu_show_existing();
     return assert_summary();
 }
 

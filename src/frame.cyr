@@ -13,19 +13,35 @@
 # lands with the first decoder to emit pixels); VP8/H.264/H.265 reuse it.
 #
 # Sample storage: u16 little-endian (store16/load16). A plane's samples
-# live in a buffer of (stride * (h + 2*border)) u16 words, stride =
-# w + 2*border; the stored plane pointer is the ORIGIN — sample (0,0) —
-# so coordinates in [-border, w+border) x [-border, h+border) index
-# directly (negative offsets land in the padding).
+# live in a buffer of (stride * (alloc_h + 2*border)) u16 words, stride =
+# alloc_w + 2*border, where alloc_w x alloc_h is the plane's ALLOCATED
+# extent (dr_frame_plane_alloc_w / _h: the visible w x h for dr_frame_new,
+# the caller's larger extent for dr_frame_new_ext); the stored plane
+# pointer is the ORIGIN — sample (0,0) — so coordinates in
+# [-border, alloc_w+border) x [-border, alloc_h+border) index directly
+# (negative offsets land in the padding).
 #
 # DrFrame record — heap, DR_FRAME_SIZE bytes; per-plane {ptr,w,h,stride}
 # arrays indexed 0..2 (Y,U,V).
 
-# Dimension-bomb guard: reject luma dimensions beyond this (a lying
-# header must not drive an unbounded allocation). 16384 is well above any
-# AV1/H.26x level's MaxPicSize while keeping width*height*2 in range.
+# Dimension-bomb guard: reject luma dimensions beyond this (a lying header
+# must not drive an unbounded allocation). 16384 per side is AV1's level
+# maximum (Annex A.3, MaxHSize at levels 6.x) and keeps width*height*2 in
+# range. It is BELOW the level-6 extremes of the other families: H.264
+# A.3.1 admits Sqrt(MaxFS * 8) = 1055 MBs (16880 samples) per side, H.265
+# A.4.2 Sqrt(MaxLumaPs * 8) = 16888, VP9 (libvpx vp9_level_defs) 16832.
+# drishti refuses those by design: the H.264, H.265 and VP9 parameter
+# parsers return DR_ERR_OVERSIZE above this cap (0.8.12), so a header
+# parses only if a DrFrame can hold its picture.
+# The border is capped too (0.8.12): it was checked only for < 0, and
+# (alloc + 2*border)^2 * 2 wraps for a border near 2^62 — a "successful"
+# frame of a few bytes whose documented range ran into other allocations.
+# With both caps a plane needs at most (16384 + 512)^2 * 2 bytes (~545 MiB),
+# so no size below wraps, and twice it (a pool regrowth) stays below 2 GiB.
+# The AV1 decoder pads 32; nothing in drishti uses more.
 enum DrFrameLimits {
     DR_FRAME_MAX_DIM = 16384;
+    DR_FRAME_MAX_BORDER = 256;
 }
 
 enum DrFrameOff {
@@ -56,10 +72,11 @@ fn dr_clip1(x, bit_depth): i64 {
 
 # Allocate a planar frame. width/height are luma dimensions (> 0);
 # num_planes is 1 (mono) or 3; subx/suby are 0/1 chroma subsampling
-# (ignored when mono); bit_depth is 8/10/12; border >= 0 pads every plane
-# edge. Returns the DrFrame handle, or 0 with *out_err set:
+# (ignored when mono); bit_depth is 8/10/12; border in
+# [0, DR_FRAME_MAX_BORDER] pads every plane edge. Returns the DrFrame
+# handle, or 0 with *out_err set:
 #   DR_ERR_BOUNDS   — bad argument (dims <= 0, bad num_planes/bit_depth/
-#                     subsampling/border)
+#                     subsampling, border < 0 or > DR_FRAME_MAX_BORDER)
 #   DR_ERR_OVERSIZE — width or height exceeds DR_FRAME_MAX_DIM
 #   DR_ERR_OOM      — allocation failure
 fn dr_frame_new(width, height, num_planes, subx, suby, bit_depth, border, out_err): i64 {
@@ -89,7 +106,7 @@ fn dr_frame_new(width, height, num_planes, subx, suby, bit_depth, border, out_er
 fn dr_frame_new_ext(width, height, alloc_w, alloc_h, num_planes, subx, suby, bit_depth,
   border, out_err): i64 {
     store64(out_err, DR_OK);
-    if ((width <= 0) || (height <= 0) || (border < 0)) {
+    if ((width <= 0) || (height <= 0) || (border < 0) || (border > DR_FRAME_MAX_BORDER)) {
         store64(out_err, DR_ERR_BOUNDS);
         return 0;
     }
@@ -185,21 +202,34 @@ fn dr_frame_lay_plane(f, p, buf, width, height, alloc_w, alloc_h, subx, suby, bo
 # allocator cannot free, so a decoder that took a fresh frame (and a CDEF, a loop-restoration and an upscaled one)
 # for every coded frame grew memory by the frame size each time. While a pool is ACTIVE (dr_frame_pool_use),
 # dr_frame_new / dr_frame_new_ext take from it: a frame no root holds whose plane buffers are large enough is laid
-# out again and zeroed (exactly what a fresh one would hold), else a new one is kept (dr_alloc_keep) and
-# registered. The owner decides what is live: dr_frame_pool_sweep frees every frame, then dr_frame_pool_root marks
-# each frame still held (a decoder: its reference slots, its output, its anchors) before the next one is taken.
-# Entry: { frame, in_use, buf[ 3 ], cap[ 3 ] } (8 u64): the plane buffers and their capacities in bytes.
+# out again and zeroed (exactly what a fresh one would hold). When no free frame is large enough, an IDLE one with the
+# same plane count — neither taken nor held since DR_FPOOL_IDLE sweeps ago — is REGROWN if there is one (0.8.12; the
+# largest such): each plane buffer too small for the request is replaced by one of at least twice its capacity (the
+# old one is abandoned: the allocator cannot free it). Otherwise a new frame is kept (dr_alloc_keep) and registered.
+# Before 0.8.12 there was no regrowth: a stream of growing frames left every smaller frame free for ever and the pool
+# held the SUM of every size it had seen. Now a frame that has fallen out of use is recycled, so the entry count stays
+# near the most frames held at once and what growth abandons is a doubling series per entry, under twice the entry's
+# final size. Only idle frames are recycled because a free frame the last frames used will be wanted again: regrowing
+# it for a larger request leaves a smaller request without one, the next request regrows another, and a stream that
+# mixes sizes took passes to settle where registering a new frame settles in one. The owner decides what is live:
+# dr_frame_pool_sweep frees every frame (and counts a generation), then dr_frame_pool_root marks each frame still held
+# (a decoder: its reference slots, its output, its anchors) before the next one is taken.
+# Entry: { frame, in_use, buf[ 3 ], cap[ 3 ], last } (9 u64): the plane buffers, their capacities in bytes, and the
+# generation the frame was last taken or held in.
 # ================================================================
 enum DrFramePoolOff {
     DR_FPOOL_N     = 0;    # entries in use of the array
     DR_FPOOL_CAP   = 8;    # the entry array's capacity
-    DR_FPOOL_ENT   = 16;   # the entry array (DR_FPOOL_CAP * 64 bytes)
-    DR_FPOOL_SIZE  = 24;   # bytes
+    DR_FPOOL_ENT   = 16;   # the entry array (DR_FPOOL_CAP * DR_FPENT_SIZE bytes)
+    DR_FPOOL_GEN   = 24;   # the generation: sweeps since the pool was made
+    DR_FPOOL_SIZE  = 32;   # bytes
     DR_FPENT_FRAME = 0;
     DR_FPENT_INUSE = 8;
     DR_FPENT_BUF   = 16;   # [3]
     DR_FPENT_BCAP  = 40;   # [3]
-    DR_FPENT_SIZE  = 64;
+    DR_FPENT_LAST  = 64;   # the generation it was last taken or held (rooted) in
+    DR_FPENT_SIZE  = 72;
+    DR_FPOOL_IDLE  = 2;    # sweeps a free frame must go untaken and unheld before a larger request may regrow it
 }
 var Dr_Frame_Pool = 0;   # the active pool (0 = none: dr_frame_new allocates as it always did)
 fn dr_frame_pool_new(): i64 {
@@ -209,6 +239,7 @@ fn dr_frame_pool_new(): i64 {
     store64(pool + DR_FPOOL_N, 0);
     store64(pool + DR_FPOOL_CAP, 16);
     store64(pool + DR_FPOOL_ENT, ent);
+    store64(pool + DR_FPOOL_GEN, 0);
     return pool;
 }
 # make pool the active one (0: none); returns the previously active pool, to restore it
@@ -227,13 +258,14 @@ fn dr_frame_pool_in_use(pool): i64 {
     }
     return n;
 }
-# every frame free: the owner roots what it still holds before the next frame is taken
+# every frame free: the owner roots what it still holds before the next frame is taken. A sweep is a generation.
 fn dr_frame_pool_sweep(pool): i64 {
     var i = 0;
     while (i < load64(pool + DR_FPOOL_N)) {
         store64(load64(pool + DR_FPOOL_ENT) + (i * DR_FPENT_SIZE) + DR_FPENT_INUSE, 0);
         i = i + 1;
     }
+    store64(pool + DR_FPOOL_GEN, load64(pool + DR_FPOOL_GEN) + 1);
     return 0;
 }
 # with poisoning on (dr_alloc_set_poison), fill every FREE frame's planes with 0xA5: a stale pointer to a frame the
@@ -262,7 +294,10 @@ fn dr_frame_pool_root(pool, f): i64 {
     var i = 0;
     while (i < load64(pool + DR_FPOOL_N)) {
         var e = load64(pool + DR_FPOOL_ENT) + (i * DR_FPENT_SIZE);
-        if (load64(e + DR_FPENT_FRAME) == f) { store64(e + DR_FPENT_INUSE, 1); }
+        if (load64(e + DR_FPENT_FRAME) == f) {
+            store64(e + DR_FPENT_INUSE, 1);
+            store64(e + DR_FPENT_LAST, load64(pool + DR_FPOOL_GEN));
+        }
         i = i + 1;
     }
     return 0;
@@ -291,6 +326,54 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
         }
         i = i + 1;
     }
+    var gen = load64(pool + DR_FPOOL_GEN);
+    if (best == 0) {
+        # none fits: regrow the LARGEST idle entry with the plane count (the closest to fitting), if there is one
+        var gcap = 0 - 1;
+        var j = 0;
+        while (j < load64(pool + DR_FPOOL_N)) {
+            var ge = load64(pool + DR_FPOOL_ENT) + (j * DR_FPENT_SIZE);
+            var gf = load64(ge + DR_FPENT_FRAME);
+            var idle = (gen - load64(ge + DR_FPENT_LAST)) >= DR_FPOOL_IDLE;
+            if ((load64(ge + DR_FPENT_INUSE) == 0) && idle && (dr_frame_num_planes(gf) == num_planes)) {
+                var gt = 0;
+                var gp = 0;
+                while (gp < num_planes) { gt = gt + load64(ge + DR_FPENT_BCAP + (gp * 8)); gp = gp + 1; }
+                if (gt > gcap) { best = ge; gcap = gt; }
+            }
+            j = j + 1;
+        }
+        if (best != 0) {
+            # every new buffer first, committed only once all are allocated: a failed regrowth leaves the entry whole
+            var nb[24];    # 24 bytes: the new plane buffers (0 = the plane keeps its own)
+            var ncap[24];  # 24 bytes: their capacities
+            var rp = 0;
+            while (rp < 3) { store64(&nb + (rp * 8), 0); rp = rp + 1; }
+            rp = 0;
+            while (rp < num_planes) {
+                var need2 = dr_frame_plane_bytes(rp, alloc_w, alloc_h, subx, suby, border);
+                var old = load64(best + DR_FPENT_BCAP + (rp * 8));
+                if (old < need2) {
+                    # at least twice the old capacity; under the DrFrameLimits caps that is below 2 GiB
+                    var nc = 2 * old;
+                    if (nc < need2) { nc = need2; }
+                    var nbuf = dr_alloc_keep(nc);   # u16 samples
+                    if (nbuf == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+                    store64(&nb + (rp * 8), nbuf);
+                    store64(&ncap + (rp * 8), nc);
+                }
+                rp = rp + 1;
+            }
+            rp = 0;
+            while (rp < num_planes) {
+                if (load64(&nb + (rp * 8)) != 0) {
+                    store64(best + DR_FPENT_BUF + (rp * 8), load64(&nb + (rp * 8)));
+                    store64(best + DR_FPENT_BCAP + (rp * 8), load64(&ncap + (rp * 8)));
+                }
+                rp = rp + 1;
+            }
+        }
+    }
     if (best != 0) {
         var bf = load64(best + DR_FPENT_FRAME);
         var bp = 0;
@@ -301,9 +384,10 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
         }
         dr_frame_lay_header(bf, width, height, num_planes, subx, suby, bit_depth, border);
         store64(best + DR_FPENT_INUSE, 1);
+        store64(best + DR_FPENT_LAST, gen);
         return bf;
     }
-    # a new frame, kept: the pool reuses it for the decoder's life
+    # no free frame fits and none is idle: a new frame, kept: the pool reuses it for the decoder's life
     if (load64(pool + DR_FPOOL_N) == load64(pool + DR_FPOOL_CAP)) {
         var ncap = load64(pool + DR_FPOOL_CAP) * 2;
         var nent = dr_alloc_keep(ncap * DR_FPENT_SIZE);
@@ -330,6 +414,7 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
     # registered only once whole, so a failed take leaves no half-built entry behind
     store64(ne + DR_FPENT_FRAME, f);
     store64(ne + DR_FPENT_INUSE, 1);
+    store64(ne + DR_FPENT_LAST, gen);
     store64(pool + DR_FPOOL_N, load64(pool + DR_FPOOL_N) + 1);
     return f;
 }
@@ -391,9 +476,11 @@ fn dr_frame_block_inside(f, p, x, y, w, h): i64 {
 }
 
 # Sample get/set. x/y are plane-local coordinates; the valid range is
-# [-border, plane_w+border) x [-border, plane_h+border). No per-call
-# bounds check (hot path; the decoder guarantees the range via plane
-# dims + border) — callers stay inside the allocated plane.
+# [-border, alloc_w+border) x [-border, alloc_h+border), alloc_w x alloc_h
+# the plane's ALLOCATED extent (dr_frame_plane_alloc_w / _h; the visible
+# plane dims for a dr_frame_new frame). No per-call bounds check (hot path;
+# the decoder guarantees the range via the allocated extent + border) —
+# callers stay inside the allocated plane.
 fn dr_frame_get(f, p, x, y): i64 {
     var stride = load64(f + DR_FRAME_PLANE_STRIDE + (p * 8));
     return load16(load64(f + DR_FRAME_PLANE_PTR + (p * 8)) + (((y * stride) + x) * 2));

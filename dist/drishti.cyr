@@ -30,7 +30,7 @@ include "lib/string.cyr"
 #   10-29  AV1     (src/av1_*.cyr)
 #   30-49  H.264   (src/h264_*.cyr)
 #   50-69  H.265   (src/h265_*.cyr)
-#   70-89  VP8/VP9 (src/vp8_*.cyr / src/vp9_*.cyr / src/vpx_*.cyr)
+#   70-89  VP8/VP9 (src/vp8.cyr / src/vp9.cyr / src/vpx_bool.cyr)
 #   90-98  reserved (future families)
 # Families REUSE the core codes for the generic conditions (truncation,
 # bounds, oversize, ...) and mint band codes only for codec-specific
@@ -104,6 +104,12 @@ fn drishti_version(): i64 {
 # dr_alloc_keep, or inside dr_persist_begin / dr_persist_end: the lazily-built tables and persistent scratch, the
 # reference slots' saved state, the decoder's own records and its pooled frames (src/frame.cyr).
 # ================================================================
+# The largest single allocation drishti asks for: the stdlib allocator's ALLOC_MAX (2 GiB), which the global path
+# enforces itself. The arena enforces the same cap (0.8.12): (size + 7) & -8 wraps for sizes within 7 of 2^63, and the
+# arena then handed out its bump pointer as a ~2^63-byte block where the global path returned 0.
+enum DrAllocLimits {
+    DR_ALLOC_MAX = 2147483648;   # 1 << 31 bytes
+}
 var Dr_Alloc_Fail_Left = 0;   # 0 = off; else the countdown to the failing call
 var Dr_Alloc_Calls = 0;       # dr_alloc / dr_alloc_keep calls since the last dr_alloc_fail_at
 var Dr_Alloc_Arena = 0;       # the scope's DrArena (0 = no scope: the global allocator)
@@ -181,6 +187,10 @@ fn dr_alloc_global_bytes(): i64 { return Dr_Alloc_Global; }
 # chunk and KEEPS the chain, so a loop that resets once per frame settles at its high-water mark and then takes no
 # more memory. Allocations are ZEROED: fresh bump memory always was, and code written against it must see no
 # difference. Chunk: { next, cap, data[ cap ] }. A request larger than the chunk size gets a chunk of its own.
+# A chunk too small for the request that reaches it is REPLACED by one at least twice its size (0.8.12): a loop whose
+# need grows cycle by cycle (a stream of growing frames) then abandons a doubling series per chain position, under
+# twice what it finally holds, where linking the new chunk in front of the old one kept the sum of every size seen.
+# dr_arena_mark / dr_arena_release rewind to a point inside a cycle: what was allocated since the mark is dead.
 # ================================================================
 enum DrArenaOff {
     DR_ARENA_FIRST = 0;    # the first chunk (0 until the first allocation)
@@ -201,7 +211,9 @@ fn dr_arena_new(chunk_size): i64 {
     return a;
 }
 # make the arena's current chunk one with room for need bytes: the next chunk of the chain if it fits, else a new
-# one linked in after the current. 1, or 0 when the global allocator fails.
+# one linked in after the current — in place of the next chunk when there is one (it is too small: the new chunk is
+# at least twice its size, and the old one is abandoned), at the end of the chain otherwise. 1, or 0 when the global
+# allocator fails (the chain is then unchanged).
 fn dr_arena_grow(a, need): i64 {
     var cur = load64(a + DR_ARENA_CUR);
     var nxt = load64(a + DR_ARENA_FIRST);
@@ -213,10 +225,17 @@ fn dr_arena_grow(a, need): i64 {
         return 1;
     }
     var cap = load64(a + DR_ARENA_CHUNK);
+    var after = nxt;   # what the new chunk links to
+    if (nxt != 0) {
+        # geometric regrowth; a doubling past the size cap falls back to the request itself
+        var dbl = 2 * load64(nxt + 8);
+        if ((dbl > cap) && (dbl <= DR_ALLOC_MAX)) { cap = dbl; }
+        after = load64(nxt);
+    }
     if (need > cap) { cap = need; }
     var ch = dr_alloc_global(cap + 16);
     if (ch == 0) { return 0; }
-    store64(ch, nxt);
+    store64(ch, after);
     store64(ch + 8, cap);
     if (cur == 0) { store64(a + DR_ARENA_FIRST, ch); } else { store64(cur, ch); }
     store64(a + DR_ARENA_CUR, ch);
@@ -225,7 +244,7 @@ fn dr_arena_grow(a, need): i64 {
     return 1;
 }
 fn dr_arena_alloc(a, size): i64 {
-    if (size <= 0) { return 0; }
+    if ((size <= 0) || (size > DR_ALLOC_MAX)) { return 0; }   # refused before the rounding below can wrap
     var sz = (size + 7) & (0 - 8);
     var p = load64(a + DR_ARENA_PTR);
     if ((p == 0) || (sz > (load64(a + DR_ARENA_END) - p))) {
@@ -262,6 +281,61 @@ fn dr_arena_reset(a): i64 {
     store64(a + DR_ARENA_PTR, 0);
     store64(a + DR_ARENA_END, 0);
     return 0;
+}
+# A MARK is the bump position: dr_arena_mark(a) now, 0 when nothing has been allocated since the last reset (and for a
+# null arena). dr_arena_release(a, m) makes everything allocated since mark m dead again, as a reset does for the whole
+# cycle: the bump pointer goes back to m — into an earlier chunk if the allocations since moved on — and the chain is
+# kept, so the chunks past it are reused. With poisoning on, exactly what it frees is filled with 0xA5 first (what was
+# handed out past m: the rest of m's chunk up to the bump pointer, or to its end and through every chunk after it to
+# the current one), which keeps a reset's invariant: past the bump pointer, the chain reads 0xA5 since the last
+# poisoned reset. A release with poisoning off clears that guarantee (DR_ARENA_CLEAN), so the next poisoned reset fills
+# the whole chain. A mark not on the chain before the bump pointer (a stale one, from before a reset) is ignored.
+# Releases nest: marks taken in order are released in reverse order.
+fn dr_arena_mark(a): i64 {
+    if (a == 0) { return 0; }
+    return load64(a + DR_ARENA_PTR);
+}
+fn dr_arena_release(a, m): i64 {
+    if (a == 0) { return 0; }
+    if (m == 0) { return dr_arena_reset(a); }
+    var cur = load64(a + DR_ARENA_CUR);
+    var ptr = load64(a + DR_ARENA_PTR);
+    if ((cur == 0) || (m == ptr)) { return 0; }   # nothing allocated since: nothing to free
+    # the chunk holding m, at or before the current one
+    var c = load64(a + DR_ARENA_FIRST);
+    var found = 0;
+    while ((c != 0) && (found == 0)) {
+        if ((m >= (c + 16)) && (m <= (c + 16 + load64(c + 8)))) {
+            if ((c != cur) || (m <= ptr)) { found = 1; }
+        }
+        if (found == 0) {
+            if (c == cur) { return 0; }   # m lies past the bump pointer: not a live mark
+            c = load64(c);
+        }
+    }
+    if (found == 0) { return 0; }
+    if (Dr_Alloc_Poison != 0) {
+        if (c == cur) {
+            dr_fill(m, 0xA5, ptr - m);
+        } else {
+            dr_fill(m, 0xA5, (c + 16 + load64(c + 8)) - m);
+            var k = load64(c);
+            while (k != cur) { dr_fill(k + 16, 0xA5, load64(k + 8)); k = load64(k); }
+            dr_fill(cur + 16, 0xA5, ptr - (cur + 16));
+        }
+    } else {
+        store64(a + DR_ARENA_CLEAN, 0);
+    }
+    store64(a + DR_ARENA_CUR, c);
+    store64(a + DR_ARENA_PTR, m);
+    store64(a + DR_ARENA_END, c + 16 + load64(c + 8));
+    return 0;
+}
+# the arena dr_alloc serves from now: the scope's, or 0 when dr_alloc is the global allocator (no scope, or inside
+# dr_persist_begin / end) — what a caller marks and releases to bound its own scratch
+fn dr_alloc_arena(): i64 {
+    if (Dr_Alloc_Persist != 0) { return 0; }
+    return Dr_Alloc_Arena;
 }
 # the bytes the arena holds (every chunk's capacity) — its high-water mark once a loop has settled
 fn dr_arena_capacity(a): i64 {
@@ -1423,19 +1497,35 @@ fn dr_ivf_writer_finish(w, out_len): i64 {
 # lands with the first decoder to emit pixels); VP8/H.264/H.265 reuse it.
 #
 # Sample storage: u16 little-endian (store16/load16). A plane's samples
-# live in a buffer of (stride * (h + 2*border)) u16 words, stride =
-# w + 2*border; the stored plane pointer is the ORIGIN — sample (0,0) —
-# so coordinates in [-border, w+border) x [-border, h+border) index
-# directly (negative offsets land in the padding).
+# live in a buffer of (stride * (alloc_h + 2*border)) u16 words, stride =
+# alloc_w + 2*border, where alloc_w x alloc_h is the plane's ALLOCATED
+# extent (dr_frame_plane_alloc_w / _h: the visible w x h for dr_frame_new,
+# the caller's larger extent for dr_frame_new_ext); the stored plane
+# pointer is the ORIGIN — sample (0,0) — so coordinates in
+# [-border, alloc_w+border) x [-border, alloc_h+border) index directly
+# (negative offsets land in the padding).
 #
 # DrFrame record — heap, DR_FRAME_SIZE bytes; per-plane {ptr,w,h,stride}
 # arrays indexed 0..2 (Y,U,V).
 
-# Dimension-bomb guard: reject luma dimensions beyond this (a lying
-# header must not drive an unbounded allocation). 16384 is well above any
-# AV1/H.26x level's MaxPicSize while keeping width*height*2 in range.
+# Dimension-bomb guard: reject luma dimensions beyond this (a lying header
+# must not drive an unbounded allocation). 16384 per side is AV1's level
+# maximum (Annex A.3, MaxHSize at levels 6.x) and keeps width*height*2 in
+# range. It is BELOW the level-6 extremes of the other families: H.264
+# A.3.1 admits Sqrt(MaxFS * 8) = 1055 MBs (16880 samples) per side, H.265
+# A.4.2 Sqrt(MaxLumaPs * 8) = 16888, VP9 (libvpx vp9_level_defs) 16832.
+# drishti refuses those by design: the H.264, H.265 and VP9 parameter
+# parsers return DR_ERR_OVERSIZE above this cap (0.8.12), so a header
+# parses only if a DrFrame can hold its picture.
+# The border is capped too (0.8.12): it was checked only for < 0, and
+# (alloc + 2*border)^2 * 2 wraps for a border near 2^62 — a "successful"
+# frame of a few bytes whose documented range ran into other allocations.
+# With both caps a plane needs at most (16384 + 512)^2 * 2 bytes (~545 MiB),
+# so no size below wraps, and twice it (a pool regrowth) stays below 2 GiB.
+# The AV1 decoder pads 32; nothing in drishti uses more.
 enum DrFrameLimits {
     DR_FRAME_MAX_DIM = 16384;
+    DR_FRAME_MAX_BORDER = 256;
 }
 
 enum DrFrameOff {
@@ -1466,10 +1556,11 @@ fn dr_clip1(x, bit_depth): i64 {
 
 # Allocate a planar frame. width/height are luma dimensions (> 0);
 # num_planes is 1 (mono) or 3; subx/suby are 0/1 chroma subsampling
-# (ignored when mono); bit_depth is 8/10/12; border >= 0 pads every plane
-# edge. Returns the DrFrame handle, or 0 with *out_err set:
+# (ignored when mono); bit_depth is 8/10/12; border in
+# [0, DR_FRAME_MAX_BORDER] pads every plane edge. Returns the DrFrame
+# handle, or 0 with *out_err set:
 #   DR_ERR_BOUNDS   — bad argument (dims <= 0, bad num_planes/bit_depth/
-#                     subsampling/border)
+#                     subsampling, border < 0 or > DR_FRAME_MAX_BORDER)
 #   DR_ERR_OVERSIZE — width or height exceeds DR_FRAME_MAX_DIM
 #   DR_ERR_OOM      — allocation failure
 fn dr_frame_new(width, height, num_planes, subx, suby, bit_depth, border, out_err): i64 {
@@ -1499,7 +1590,7 @@ fn dr_frame_new(width, height, num_planes, subx, suby, bit_depth, border, out_er
 fn dr_frame_new_ext(width, height, alloc_w, alloc_h, num_planes, subx, suby, bit_depth,
   border, out_err): i64 {
     store64(out_err, DR_OK);
-    if ((width <= 0) || (height <= 0) || (border < 0)) {
+    if ((width <= 0) || (height <= 0) || (border < 0) || (border > DR_FRAME_MAX_BORDER)) {
         store64(out_err, DR_ERR_BOUNDS);
         return 0;
     }
@@ -1595,21 +1686,34 @@ fn dr_frame_lay_plane(f, p, buf, width, height, alloc_w, alloc_h, subx, suby, bo
 # allocator cannot free, so a decoder that took a fresh frame (and a CDEF, a loop-restoration and an upscaled one)
 # for every coded frame grew memory by the frame size each time. While a pool is ACTIVE (dr_frame_pool_use),
 # dr_frame_new / dr_frame_new_ext take from it: a frame no root holds whose plane buffers are large enough is laid
-# out again and zeroed (exactly what a fresh one would hold), else a new one is kept (dr_alloc_keep) and
-# registered. The owner decides what is live: dr_frame_pool_sweep frees every frame, then dr_frame_pool_root marks
-# each frame still held (a decoder: its reference slots, its output, its anchors) before the next one is taken.
-# Entry: { frame, in_use, buf[ 3 ], cap[ 3 ] } (8 u64): the plane buffers and their capacities in bytes.
+# out again and zeroed (exactly what a fresh one would hold). When no free frame is large enough, an IDLE one with the
+# same plane count — neither taken nor held since DR_FPOOL_IDLE sweeps ago — is REGROWN if there is one (0.8.12; the
+# largest such): each plane buffer too small for the request is replaced by one of at least twice its capacity (the
+# old one is abandoned: the allocator cannot free it). Otherwise a new frame is kept (dr_alloc_keep) and registered.
+# Before 0.8.12 there was no regrowth: a stream of growing frames left every smaller frame free for ever and the pool
+# held the SUM of every size it had seen. Now a frame that has fallen out of use is recycled, so the entry count stays
+# near the most frames held at once and what growth abandons is a doubling series per entry, under twice the entry's
+# final size. Only idle frames are recycled because a free frame the last frames used will be wanted again: regrowing
+# it for a larger request leaves a smaller request without one, the next request regrows another, and a stream that
+# mixes sizes took passes to settle where registering a new frame settles in one. The owner decides what is live:
+# dr_frame_pool_sweep frees every frame (and counts a generation), then dr_frame_pool_root marks each frame still held
+# (a decoder: its reference slots, its output, its anchors) before the next one is taken.
+# Entry: { frame, in_use, buf[ 3 ], cap[ 3 ], last } (9 u64): the plane buffers, their capacities in bytes, and the
+# generation the frame was last taken or held in.
 # ================================================================
 enum DrFramePoolOff {
     DR_FPOOL_N     = 0;    # entries in use of the array
     DR_FPOOL_CAP   = 8;    # the entry array's capacity
-    DR_FPOOL_ENT   = 16;   # the entry array (DR_FPOOL_CAP * 64 bytes)
-    DR_FPOOL_SIZE  = 24;   # bytes
+    DR_FPOOL_ENT   = 16;   # the entry array (DR_FPOOL_CAP * DR_FPENT_SIZE bytes)
+    DR_FPOOL_GEN   = 24;   # the generation: sweeps since the pool was made
+    DR_FPOOL_SIZE  = 32;   # bytes
     DR_FPENT_FRAME = 0;
     DR_FPENT_INUSE = 8;
     DR_FPENT_BUF   = 16;   # [3]
     DR_FPENT_BCAP  = 40;   # [3]
-    DR_FPENT_SIZE  = 64;
+    DR_FPENT_LAST  = 64;   # the generation it was last taken or held (rooted) in
+    DR_FPENT_SIZE  = 72;
+    DR_FPOOL_IDLE  = 2;    # sweeps a free frame must go untaken and unheld before a larger request may regrow it
 }
 var Dr_Frame_Pool = 0;   # the active pool (0 = none: dr_frame_new allocates as it always did)
 fn dr_frame_pool_new(): i64 {
@@ -1619,6 +1723,7 @@ fn dr_frame_pool_new(): i64 {
     store64(pool + DR_FPOOL_N, 0);
     store64(pool + DR_FPOOL_CAP, 16);
     store64(pool + DR_FPOOL_ENT, ent);
+    store64(pool + DR_FPOOL_GEN, 0);
     return pool;
 }
 # make pool the active one (0: none); returns the previously active pool, to restore it
@@ -1637,13 +1742,14 @@ fn dr_frame_pool_in_use(pool): i64 {
     }
     return n;
 }
-# every frame free: the owner roots what it still holds before the next frame is taken
+# every frame free: the owner roots what it still holds before the next frame is taken. A sweep is a generation.
 fn dr_frame_pool_sweep(pool): i64 {
     var i = 0;
     while (i < load64(pool + DR_FPOOL_N)) {
         store64(load64(pool + DR_FPOOL_ENT) + (i * DR_FPENT_SIZE) + DR_FPENT_INUSE, 0);
         i = i + 1;
     }
+    store64(pool + DR_FPOOL_GEN, load64(pool + DR_FPOOL_GEN) + 1);
     return 0;
 }
 # with poisoning on (dr_alloc_set_poison), fill every FREE frame's planes with 0xA5: a stale pointer to a frame the
@@ -1672,7 +1778,10 @@ fn dr_frame_pool_root(pool, f): i64 {
     var i = 0;
     while (i < load64(pool + DR_FPOOL_N)) {
         var e = load64(pool + DR_FPOOL_ENT) + (i * DR_FPENT_SIZE);
-        if (load64(e + DR_FPENT_FRAME) == f) { store64(e + DR_FPENT_INUSE, 1); }
+        if (load64(e + DR_FPENT_FRAME) == f) {
+            store64(e + DR_FPENT_INUSE, 1);
+            store64(e + DR_FPENT_LAST, load64(pool + DR_FPOOL_GEN));
+        }
         i = i + 1;
     }
     return 0;
@@ -1701,6 +1810,54 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
         }
         i = i + 1;
     }
+    var gen = load64(pool + DR_FPOOL_GEN);
+    if (best == 0) {
+        # none fits: regrow the LARGEST idle entry with the plane count (the closest to fitting), if there is one
+        var gcap = 0 - 1;
+        var j = 0;
+        while (j < load64(pool + DR_FPOOL_N)) {
+            var ge = load64(pool + DR_FPOOL_ENT) + (j * DR_FPENT_SIZE);
+            var gf = load64(ge + DR_FPENT_FRAME);
+            var idle = (gen - load64(ge + DR_FPENT_LAST)) >= DR_FPOOL_IDLE;
+            if ((load64(ge + DR_FPENT_INUSE) == 0) && idle && (dr_frame_num_planes(gf) == num_planes)) {
+                var gt = 0;
+                var gp = 0;
+                while (gp < num_planes) { gt = gt + load64(ge + DR_FPENT_BCAP + (gp * 8)); gp = gp + 1; }
+                if (gt > gcap) { best = ge; gcap = gt; }
+            }
+            j = j + 1;
+        }
+        if (best != 0) {
+            # every new buffer first, committed only once all are allocated: a failed regrowth leaves the entry whole
+            var nb[24];    # 24 bytes: the new plane buffers (0 = the plane keeps its own)
+            var ncap[24];  # 24 bytes: their capacities
+            var rp = 0;
+            while (rp < 3) { store64(&nb + (rp * 8), 0); rp = rp + 1; }
+            rp = 0;
+            while (rp < num_planes) {
+                var need2 = dr_frame_plane_bytes(rp, alloc_w, alloc_h, subx, suby, border);
+                var old = load64(best + DR_FPENT_BCAP + (rp * 8));
+                if (old < need2) {
+                    # at least twice the old capacity; under the DrFrameLimits caps that is below 2 GiB
+                    var nc = 2 * old;
+                    if (nc < need2) { nc = need2; }
+                    var nbuf = dr_alloc_keep(nc);   # u16 samples
+                    if (nbuf == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+                    store64(&nb + (rp * 8), nbuf);
+                    store64(&ncap + (rp * 8), nc);
+                }
+                rp = rp + 1;
+            }
+            rp = 0;
+            while (rp < num_planes) {
+                if (load64(&nb + (rp * 8)) != 0) {
+                    store64(best + DR_FPENT_BUF + (rp * 8), load64(&nb + (rp * 8)));
+                    store64(best + DR_FPENT_BCAP + (rp * 8), load64(&ncap + (rp * 8)));
+                }
+                rp = rp + 1;
+            }
+        }
+    }
     if (best != 0) {
         var bf = load64(best + DR_FPENT_FRAME);
         var bp = 0;
@@ -1711,9 +1868,10 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
         }
         dr_frame_lay_header(bf, width, height, num_planes, subx, suby, bit_depth, border);
         store64(best + DR_FPENT_INUSE, 1);
+        store64(best + DR_FPENT_LAST, gen);
         return bf;
     }
-    # a new frame, kept: the pool reuses it for the decoder's life
+    # no free frame fits and none is idle: a new frame, kept: the pool reuses it for the decoder's life
     if (load64(pool + DR_FPOOL_N) == load64(pool + DR_FPOOL_CAP)) {
         var ncap = load64(pool + DR_FPOOL_CAP) * 2;
         var nent = dr_alloc_keep(ncap * DR_FPENT_SIZE);
@@ -1740,6 +1898,7 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
     # registered only once whole, so a failed take leaves no half-built entry behind
     store64(ne + DR_FPENT_FRAME, f);
     store64(ne + DR_FPENT_INUSE, 1);
+    store64(ne + DR_FPENT_LAST, gen);
     store64(pool + DR_FPOOL_N, load64(pool + DR_FPOOL_N) + 1);
     return f;
 }
@@ -1801,9 +1960,11 @@ fn dr_frame_block_inside(f, p, x, y, w, h): i64 {
 }
 
 # Sample get/set. x/y are plane-local coordinates; the valid range is
-# [-border, plane_w+border) x [-border, plane_h+border). No per-call
-# bounds check (hot path; the decoder guarantees the range via plane
-# dims + border) — callers stay inside the allocated plane.
+# [-border, alloc_w+border) x [-border, alloc_h+border), alloc_w x alloc_h
+# the plane's ALLOCATED extent (dr_frame_plane_alloc_w / _h; the visible
+# plane dims for a dr_frame_new frame). No per-call bounds check (hot path;
+# the decoder guarantees the range via the allocated extent + border) —
+# callers stay inside the allocated plane.
 fn dr_frame_get(f, p, x, y): i64 {
     var stride = load64(f + DR_FRAME_PLANE_STRIDE + (p * 8));
     return load16(load64(f + DR_FRAME_PLANE_PTR + (p * 8)) + (((y * stride) + x) * 2));
@@ -1841,7 +2002,8 @@ fn dr_frame_fill(f, p, val): i64 {
 # FLAT module (no includes) — wired in src/main.cyr and cyrius.cyml [lib];
 # the suite tests/av1.tcyr still includes it explicitly after the lib root
 # (a no-op dedupe now). Depends on src/drishti.cyr (DR_ERR_*)
-# and src/bits.cyr (DrBr/DrBw bit I/O, leb128 read/write).
+# and src/bits.cyr (the DrBw bit writer, leb128 write; the header parse
+# reads its whole bytes straight from the buffer since 0.8.12).
 #
 # Derived from the "AV1 Bitstream & Decoding Process Specification"
 # v1.0.0 with Errata 1 (AOMedia) — section numbers cited inline:
@@ -1872,12 +2034,18 @@ fn dr_frame_fill(f, p, val): i64 {
 #   +48: hdr_size — header bytes consumed (1..2 fixed + 0..8 leb128);
 #                   the payload starts at buf + hdr_size
 #
-# Av1ObuIter layout (40 bytes, heap):
+# Av1ObuIter layout (96 bytes, heap):
 #   +0:  buf — whole-stream buffer (BORROWED — caller keeps it alive)
 #   +8:  len — buffer length in bytes
 #   +16: pos — byte cursor (start of the next unparsed OBU)
 #   +24: err — sticky error code (DR_OK until first fault)
-#   +32: obu — Av1Obu record of the last OBU yielded (0 before first)
+#   +32: obu — Av1Obu record of the last OBU yielded (0 before first):
+#              the iterator's own record at +40, refilled by each yield
+#   +40: the embedded Av1Obu record (56 bytes)
+# The walk allocates nothing per OBU (0.8.12). It used to allocate a bit
+# reader and a record for every OBU it yielded, and inside a streaming
+# decoder those came from an arena nothing rewinds while a frame header
+# waits for its tile groups: padding OBUs alone grew a decoder for ever.
 
 # obu_type constants — AV1 spec 6.2.2 obu_type table. Values 0 and
 # 9..14 are reserved (a decoder "must ignore" reserved-type OBUs; the
@@ -1904,6 +2072,64 @@ var AV1_OBU_END = -1;
 # OBU header parse
 # ================================================================
 
+# Parse one OBU header at buf[0..len) into the 56-byte Av1Obu record o,
+# allocating nothing: the 1-2 header bytes and the leb128 obu_size are
+# whole bytes (5.3.2 / 5.3.3 are 8 bits each, and 5.3.1 reads leb128 at a
+# byte boundary), so they are read straight from the buffer. Returns DR_OK
+# or one of av1_obu_parse_header's error codes (o is then unspecified).
+fn av1_obu_header_read(buf, len, o): i64 {
+    if (len < 0) { return DR_ERR_BOUNDS; }
+    if (len < 1) { return DR_ERR_TRUNCATED; }
+    # 5.3.2 obu_header() — fixed first byte, MSB first.
+    var h = load8(buf);
+    var forbidden = (h >> 7) & 1;          # obu_forbidden_bit  f(1)
+    var type = (h >> 3) & 15;              # obu_type           f(4)
+    var ext = (h >> 2) & 1;                # obu_extension_flag f(1)
+    var has_size = (h >> 1) & 1;           # obu_has_size_field f(1); bit 0, obu_reserved_1bit, 6.2.2: ignored
+    if (forbidden != 0) { return DR_ERR_FORBIDDEN_BIT; }
+    var pos = 1;
+    var tid = 0;
+    var sid = 0;
+    if (ext) {
+        # 5.3.3 obu_extension_header() — one more byte.
+        if (len < 2) { return DR_ERR_TRUNCATED; }
+        var x = load8(buf + 1);
+        tid = (x >> 5) & 7;                # temporal_id f(3)
+        sid = (x >> 3) & 3;                # spatial_id  f(2); bits 2-0, the reserved 3 bits, 6.2.3: ignored
+        pos = 2;
+    }
+    var size = 0;
+    if (has_size) {
+        # 5.3.1: obu_size leb128() (4.10.5): up to 8 bytes, 7 value bits each, low group first; the value must fit
+        # 32 bits (DR_ERR_BAD_LEB128, as dr_leb128_read), and a byte past the buffer is DR_ERR_TRUNCATED.
+        var i = 0;
+        var done = 0;
+        while ((i < 8) && (done == 0)) {
+            if (pos >= len) { return DR_ERR_TRUNCATED; }
+            var lb = load8(buf + pos);     # leb128_byte f(8)
+            pos = pos + 1;
+            size = size + ((lb & 0x7F) << (i * 7));
+            if ((lb & 0x80) == 0) { done = 1; }
+            i = i + 1;
+        }
+        if (done == 0) { return DR_ERR_BAD_LEB128; }   # 8 bytes, the last still continued
+        if (size > 0xFFFFFFFF) { return DR_ERR_BAD_LEB128; }
+        # Lying size: the payload must lie inside the supplied buffer.
+        if (size > (len - pos)) { return DR_ERR_TRUNCATED; }
+    } else {
+        # 5.3.1: obu_size = sz - 1 - obu_extension_flag, sz = len.
+        size = len - pos;
+    }
+    store64(o, type);
+    store64(o + 8, ext);
+    store64(o + 16, tid);
+    store64(o + 24, sid);
+    store64(o + 32, has_size);
+    store64(o + 40, size);
+    store64(o + 48, pos);
+    return DR_OK;
+}
+
 # Parse one OBU header at buf[0..len). Returns an Av1Obu record, or 0
 # with the error code stored at *out_err:
 #   DR_ERR_BOUNDS        — len < 0
@@ -1920,74 +2146,18 @@ var AV1_OBU_END = -1;
 # sz taken to be len.
 fn av1_obu_parse_header(buf, len, out_err): i64 {
     store64(out_err, DR_OK);
-    if (len < 0) {
-        store64(out_err, DR_ERR_BOUNDS);
+    var tmp[56];   # 56 bytes: the record, parsed before anything is allocated
+    var rc = av1_obu_header_read(buf, len, &tmp);
+    if (rc != DR_OK) {
+        store64(out_err, rc);
         return 0;
     }
-    var br = dr_br_init(buf, len);
-    if (br == 0) {
-        store64(out_err, DR_ERR_OOM);
-        return 0;
-    }
-    # 5.3.2 obu_header() — fixed first byte.
-    var forbidden = dr_br_read_bit(br);    # obu_forbidden_bit  f(1)
-    var type = dr_br_read_bits(br, 4);     # obu_type           f(4)
-    var ext = dr_br_read_bit(br);          # obu_extension_flag f(1)
-    var has_size = dr_br_read_bit(br);     # obu_has_size_field f(1)
-    dr_br_read_bit(br);                    # obu_reserved_1bit  f(1) — 6.2.2: ignored
-    if (dr_br_err(br) != DR_OK) {
-        store64(out_err, dr_br_err(br));
-        return 0;
-    }
-    if (forbidden != 0) {
-        store64(out_err, DR_ERR_FORBIDDEN_BIT);
-        return 0;
-    }
-    var tid = 0;
-    var sid = 0;
-    if (ext) {
-        # 5.3.3 obu_extension_header() — one more byte.
-        tid = dr_br_read_bits(br, 3);      # temporal_id f(3)
-        sid = dr_br_read_bits(br, 2);      # spatial_id  f(2)
-        dr_br_read_bits(br, 3);            # extension_header_reserved_3bits — 6.2.3: ignored
-        if (dr_br_err(br) != DR_OK) {
-            store64(out_err, dr_br_err(br));
-            return 0;
-        }
-    }
-    var size = 0;
-    if (has_size) {
-        # 5.3.1: obu_size leb128() — reader is byte-aligned here
-        # (8 or 16 bits consumed).
-        var rc = dr_leb128_read(br, &size);
-        if (rc != DR_OK) {
-            store64(out_err, rc);
-            return 0;
-        }
-    }
-    var hdr_size = dr_br_byte_pos(br);
-    if (has_size) {
-        # Lying size: the payload must lie inside the supplied buffer.
-        if (size > (len - hdr_size)) {
-            store64(out_err, DR_ERR_TRUNCATED);
-            return 0;
-        }
-    } else {
-        # 5.3.1: obu_size = sz - 1 - obu_extension_flag, sz = len.
-        size = len - hdr_size;
-    }
-    var o = dr_alloc(56);
+    var o = dr_alloc(56);   # 56 bytes: an Av1Obu record
     if (o == 0) {
         store64(out_err, DR_ERR_OOM);
         return 0;
     }
-    store64(o, type);
-    store64(o + 8, ext);
-    store64(o + 16, tid);
-    store64(o + 24, sid);
-    store64(o + 32, has_size);
-    store64(o + 40, size);
-    store64(o + 48, hdr_size);
+    dr_copy(o, &tmp, 56);
     return o;
 }
 
@@ -2091,7 +2261,7 @@ fn av1_obu_type_name(type): i64 {
 # or 0 on negative len / allocation failure.
 fn av1_obu_iter_init(buf, len): i64 {
     if (len < 0) { return 0; }
-    var it = dr_alloc(40);
+    var it = dr_alloc(96);   # 96 bytes: the Av1ObuIter, its Av1Obu record embedded
     if (it == 0) { return 0; }
     store64(it, buf);
     store64(it + 8, len);
@@ -2121,7 +2291,8 @@ fn av1_obu_iter_pos(it): i64 { return load64(it + 16); }
 
 # Av1Obu record of the last OBU yielded (0 before the first yield) —
 # for temporal_id / spatial_id / has_size beyond the three outs of
-# av1_obu_next.
+# av1_obu_next. It is the iterator's own record, refilled by the next
+# yield: read it before calling av1_obu_next again.
 fn av1_obu_iter_obu(it): i64 { return load64(it + 32); }
 
 # Advance to the next OBU. On success stores:
@@ -2141,9 +2312,9 @@ fn av1_obu_next(it, out_type, out_off, out_size): i64 {
     var pos = load64(it + 16);
     if (pos == len) { return AV1_OBU_END; }
     var buf = load64(it);
-    var perr = 0;
-    var o = av1_obu_parse_header(buf + pos, len - pos, &perr);
-    if (o == 0) {
+    var o = it + 40;   # the embedded record: the walk allocates nothing
+    var perr = av1_obu_header_read(buf + pos, len - pos, o);
+    if (perr != DR_OK) {
         store64(it + 24, perr);
         return perr;
     }
@@ -2742,6 +2913,27 @@ fn av1_seq_timing_present(s): i64 { return load64(s + AV1_SEQ_TIMING_PRESENT); }
 # range; the array holds 32 slots).
 fn av1_seq_op_idc(s, i): i64 { return load64(s + AV1_SEQ_OP_IDC + (i * 8)); }
 fn av1_seq_op_dm_present(s, i): i64 { return load64(s + AV1_SEQ_OP_DM + (i * 8)); }
+
+# 1 when the sequence header records a and b belong to one coded video sequence, 0 when b starts a new one. 7.5:
+# "Within a particular coded video sequence, the contents of sequence_header_obu must be bit-identical each time the
+# sequence header appears except for the contents of operating_parameters_info. A new coded video sequence is required
+# if the sequence header parameters change." The record holds every coded field (0.8.6) and nothing that is not a
+# function of them, so comparing the records word for word outside operating_parameters_info( ) (5.5.5: its
+# decoder_buffer_delay, encoder_buffer_delay and low_delay_mode_flag arrays, AV1_SEQ_OP_DEC_DELAY up to
+# AV1_SEQ_UNITS_IN_DEC_TICK) compares the headers. dav1d (src/obu.c) memcmps its record up to operating_parameter_info
+# the same way; libaom's are_seq_headers_consistent stops at op_params, which also holds the per-point
+# decoder_model_present_for_this_op and initial_display_delay fields — part of sequence_header_obu( ) itself, so they
+# are compared here, with the spec and dav1d.
+fn av1_seq_same_sequence(a, b): i64 {
+    var off = 0;
+    while (off < AV1_SEQ_SIZE) {
+        if ((off < AV1_SEQ_OP_DEC_DELAY) || (off >= AV1_SEQ_UNITS_IN_DEC_TICK)) {
+            if (load64(a + off) != load64(b + off)) { return 0; }
+        }
+        off = off + 8;
+    }
+    return 1;
+}
 
 # choose_operating_point( ) (5.5.1 / 6.4.1): the operating point requested by external means (the spec's note allows
 # it) when this sequence header has one, else 0 — the first, the stream's preferred. drishti supports every level,
@@ -22267,12 +22459,13 @@ enum Av1GrainCtxOff {
     AV1GC_CB      = 16;    # CbGrain[chromaH][chromaW], i64, stride 82
     AV1GC_CR      = 24;    # CrGrain, as CbGrain
     AV1GC_LUT     = 32;    # ScalingLut[3][256], i64
-    AV1GC_STRIPE  = 40;    # [2 buffers][3 planes] i64 pointers -> 88: rows x AV1GC_SW i64 each
+    AV1GC_STRIPE  = 40;    # [2 buffers][3 planes] i64 pointers -> 88: rows x AV1GC_SW i64 each (0 past AV1GC_SNP)
     AV1GC_SW      = 88;    # stripe width capacity, in samples (0 = no stripes yet)
     AV1GC_OUT     = 96;    # the reused output DrFrame (0 = none yet)
     AV1GC_GMIN    = 104;   # GrainMin
     AV1GC_GMAX    = 112;   # GrainMax
-    AV1GC_SIZE    = 120;
+    AV1GC_SNP     = 120;   # the planes the stripe buffers exist for (0, 1 or 3)
+    AV1GC_SIZE    = 128;
 }
 
 fn av1_grain_ctx_new(): i64 {
@@ -22607,17 +22800,41 @@ fn av1_grain_apply(gc, g, mc, src, out_err): i64 {
         if (out == 0) { store64(out_err, ferr); return 0; }
         store64(gc + AV1GC_OUT, out);
     }
-    # the stripe buffers: cols up to 2 * (last block x) + 33 <= w + 32 are written; rows 34 (luma)
+    # the stripe buffers: cols up to 2 * (last block x) + 33 <= w + 32 are written; rows 34 (luma). Kept (the context
+    # outlives every frame), so they are sized GEOMETRICALLY (0.8.12): a frame wider than their capacity re-makes them
+    # at least twice as wide, and only for the planes the frame has (2 buffers for mono, 6 otherwise). They used to be
+    # re-made at every width increase, all six, so frames of growing width held 1632 x sum(w + 64) bytes. Nothing
+    # reads a stripe buffer before this frame writes it, so a re-made (or wider) buffer changes no output.
     var sw = w + 64;
-    if (load64(gc + AV1GC_SW) < sw) {
+    var ocap = load64(gc + AV1GC_SW);
+    var onp = load64(gc + AV1GC_SNP);
+    if ((ocap < sw) || (onp < np)) {
+        var cap = ocap;
+        if (cap < sw) {
+            cap = 2 * ocap;   # w <= DR_FRAME_MAX_DIM, so 34 x 2 x (w + 64) i64 stays far below the allocation cap
+            if (cap < sw) { cap = sw; }
+        }
+        # every buffer first, committed only once all are allocated: a failed allocation leaves the context as it was
+        var nbuf[48];   # 48 bytes: [2 buffers][3 planes] pointers
         var b = 0;
         while (b < 6) {
-            var sb = dr_alloc_keep(34 * sw * 8);   # 34 rows * sw i64; kept: the context outlives every frame
-            if (sb == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-            store64(gc + AV1GC_STRIPE + (b * 8), sb);
+            var bp = b % 3;   # the plane: buffer b / 3, plane b % 3
+            var sb = 0;
+            if (bp < np) {
+                if ((cap == ocap) && (bp < onp)) {
+                    sb = load64(gc + AV1GC_STRIPE + (b * 8));   # the capacity holds: the plane keeps its buffer
+                } else {
+                    sb = dr_alloc_keep(34 * cap * 8);   # 34 rows * cap i64
+                    if (sb == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+                }
+            }
+            store64(&nbuf + (b * 8), sb);
             b = b + 1;
         }
-        store64(gc + AV1GC_SW, sw);
+        b = 0;
+        while (b < 6) { store64(gc + AV1GC_STRIPE + (b * 8), load64(&nbuf + (b * 8))); b = b + 1; }
+        store64(gc + AV1GC_SW, cap);
+        store64(gc + AV1GC_SNP, np);
     }
     sw = load64(gc + AV1GC_SW);
     var cw = (w + subx) >> subx;
@@ -29952,10 +30169,10 @@ fn av1_write_inter_frame_mode_info(enc, cc_ref, cc_im, cc_ii, cc_mv, ncc, blk, c
 #
 # Also here: frame-header filter activation (av1_lr_params_from_fh /
 # av1_activate_intra_filters), tile-group OBU parsing (av1_tile_group_parse,
-# spec 5.11.1), av1_decode_frame — the single-tile-group frame-level driver that
-# assembles + decodes a tile from parsed headers and runs the filter pipeline —
-# and av1_decode_obus, the OBU-stream walk that parses seq/fh from raw bytes and
-# drives av1_decode_frame (raw bitstream -> pixels).
+# spec 5.11.1), and av1_decode_frame — the single-tile-group frame-level driver that
+# assembles + decodes a tile from parsed headers and runs the filter pipeline. The
+# OBU-stream walk (raw bitstream -> pixels) is the streaming decoder's
+# (av1_decoder_decode, src/av1_dpb.cyr); av1_decode_obus is a one-shot over it.
 
 # ================================================================
 # apply_loop_filters: run the three in-loop filters over the tile's reconstructed
@@ -30294,7 +30511,8 @@ enum Av1FrameDec {
     AV1FDEC_DPB        = 56;   # Av1Dpb (0 = intra-only decode; inter frames need it)
     AV1FDEC_REFS       = 64;   # Av1RefState (paired with DPB)
     AV1FDEC_CTX_CDF    = 72;   # the context tile's final CDFs (8.2.4 exit_symbol; 0 until that tile decodes)
-    AV1FDEC_SIZE       = 80;
+    AV1FDEC_TG         = 80;   # the Av1TileGroup every tile group OBU of the frame is parsed into (0 until the first)
+    AV1FDEC_SIZE       = 88;
 }
 
 # av1_frame_dec_new — begin a frame decode: check the inputs, create the reconstruction
@@ -30377,6 +30595,7 @@ fn av1_frame_dec_new(seq, fh, out_err): i64 {
     store64(fdc + AV1FDEC_DPB, 0);
     store64(fdc + AV1FDEC_REFS, 0);
     store64(fdc + AV1FDEC_CTX_CDF, 0);
+    store64(fdc + AV1FDEC_TG, 0);
     return fdc;
 }
 # wire the reference state an INTER frame needs (0.7.84): the DPB the MC reads and
@@ -30396,15 +30615,28 @@ fn av1_frame_dec_set_inter(fdc, dpb, refs): i64 {
 # or -1 on error (*out_err set). The group must start exactly where the previous one
 # ended (in-order, tile-contiguous — trust no input). The first tile overall allocates
 # the shared grids and becomes TILE0; every later tile shares them.
+# MEMORY (0.8.12). Tiles decode one at a time, and a tile's own state — its CDF families, symbol decoder, transform-type
+# context, quantizer table, BlockDecoded grids and strips, ~160-300 KB — is dead once it is decoded: what outlives it
+# is in the shared grids (TILE0's), the frame and the context snapshot (allocated before the tile, so it survives).
+# So every tile after TILE0 is released from the allocation scope's arena once decoded (dr_arena_release; a no-op
+# outside one), and the frame's tile-group table is made once and reused by every group. Before, the arena kept every
+# tile's state and an O(NumTiles) table per group: a 4096-tile frame needed a 1.95 GB arena.
 fn av1_frame_dec_group(fdc, buf, sz, out_err): i64 {
     store64(out_err, DR_OK);
     var fh = load64(fdc + AV1FDEC_FH);
     var num_tiles = load64(fdc + AV1FDEC_NUM_TILES);
-    var tg = av1_tile_group_new(av1_max(1, num_tiles));
-    if (tg == 0) { store64(out_err, DR_ERR_OOM); return 0 - 1; }
+    var tg = load64(fdc + AV1FDEC_TG);
+    if (tg == 0) {
+        tg = av1_tile_group_new(av1_max(1, num_tiles));
+        if (tg == 0) { store64(out_err, DR_ERR_OOM); return 0 - 1; }
+        store64(fdc + AV1FDEC_TG, tg);
+    }
+    var arena = dr_alloc_arena();
+    var pmark = dr_arena_mark(arena);
     var terr = 0;
     av1_tile_group_parse(tg, buf, sz, fh, &terr);
     if (terr != DR_OK) { store64(out_err, terr); return 0 - 1; }
+    dr_arena_release(arena, pmark);   # the parse's own scratch (its bit reader): the table it filled is the frame's
     # this group must continue the frame exactly at the next expected TileNum.
     # A conformance requirement (6.10.1), so a group that does not is a malformed stream: DR_ERR_BAD_HEADER (libaom:
     # "tg_start (%d) must be equal to %d", AOM_CODEC_CORRUPT_FRAME; 0.8.11 arc-end audit, was DR_ERR_UNSUPPORTED).
@@ -30414,12 +30646,24 @@ fn av1_frame_dec_group(fdc, buf, sz, out_err): i64 {
     var disable_cdf = av1_fh_disable_cdf_update(fh);
     var tn = av1_tg_start(tg);
     while (tn <= av1_tg_end(tg)) {
+        # the frame's saved context, allocated BEFORE the tile it snapshots, so releasing the tile keeps it
+        var snap = 0;
+        if (av1_frame_dec_ctx_tile(fdc, tn) != 0) {
+            snap = av1_cdf_bundle_new();
+            if (snap == 0) { store64(out_err, DR_ERR_OOM); return 0 - 1; }
+        }
+        var keep = (load64(fdc + AV1FDEC_TILE0) == 0);   # this tile becomes TILE0, which owns the frame's grids
+        var mark = dr_arena_mark(arena);
         var derr = 0;
         var tile = av1_frame_dec_tile(fdc, tn, buf + av1_tg_tile_offset(tg, tn), av1_tg_tile_size(tg, tn),
           disable_cdf, &derr);
         if (tile == 0) { store64(out_err, derr); return 0 - 1; }
-        var sre = av1_frame_dec_save_ctx(fdc, tile, tn);
-        if (sre != DR_OK) { store64(out_err, sre); return 0 - 1; }
+        if (snap != 0) {
+            var sre = av1_cdf_bundle_save(snap, tile);
+            if (sre != DR_OK) { store64(out_err, sre); return 0 - 1; }
+            store64(fdc + AV1FDEC_CTX_CDF, snap);
+        }
+        if (keep == 0) { dr_arena_release(arena, mark); }
         tn = tn + 1;
     }
     store64(fdc + AV1FDEC_TILES_DONE, av1_tg_end(tg) + 1);
@@ -30433,14 +30677,20 @@ fn av1_frame_dec_group(fdc, buf, sz, out_err): i64 {
 # tile's families still hold them; one bundle per frame, never mutated after. Shared by av1_frame_dec_group and the
 # encoder (src/av1_enc.cyr), whose coder adapts its CDFs exactly as the decoder's does. Returns DR_OK, DR_ERR_OOM.
 fn av1_frame_dec_save_ctx(fdc, tile, tn): i64 {
-    var fh = load64(fdc + AV1FDEC_FH);
-    if ((av1_fh_disable_frame_end_update_cdf(fh) != 0) || (tn != av1_fh_context_update_tile_id(fh))) { return DR_OK; }
+    if (av1_frame_dec_ctx_tile(fdc, tn) == 0) { return DR_OK; }
     var snap = av1_cdf_bundle_new();
     if (snap == 0) { return DR_ERR_OOM; }
     var sre = av1_cdf_bundle_save(snap, tile);
     if (sre != DR_OK) { return sre; }
     store64(fdc + AV1FDEC_CTX_CDF, snap);
     return DR_OK;
+}
+
+# 1 when tile tn's final CDFs become the frame's saved context (the frame adapts, and tn is context_update_tile_id)
+fn av1_frame_dec_ctx_tile(fdc, tn): i64 {
+    var fh = load64(fdc + AV1FDEC_FH);
+    if ((av1_fh_disable_frame_end_update_cdf(fh) != 0) || (tn != av1_fh_context_update_tile_id(fh))) { return 0; }
+    return 1;
 }
 
 # Decode ONE tile, TileNum tn, from its tile data buf[0..sz) into the frame under construction — the tile setup and
@@ -30666,7 +30916,7 @@ fn av1_frame_dec_save(fdc, out_err): i64 {
 # + a SINGLE tile-group payload (the common case: all tiles in one group), returning
 # the final in-loop-filtered frame (writes *out_err). Thin wrapper over the frame-decode
 # context: new -> group -> finish. A frame split across multiple tile-group OBUs (a
-# partial group here) is driven by av1_decode_obus instead and rejected DR_ERR_UNSUPPORTED
+# partial group here) is driven by the OBU walk instead and rejected DR_ERR_UNSUPPORTED
 # by this single-group entry. 8/10/12-bit + superres supported. Returns the
 # filtered (and, under use_superres, upscaled) frame or 0.
 # ================================================================
@@ -30686,13 +30936,13 @@ fn av1_decode_frame_ref(seq, fh, dpb, refs, buf, sz, out_err): i64 {
     var done = av1_frame_dec_group(fdc, buf, sz, out_err);
     if (done < 0) { return 0; }   # error, *out_err set
     # a single-group entry: the one group must cover the whole frame. A partial group
-    # (frame split across tile-group OBUs) is driven by av1_decode_obus, not here.
+    # (frame split across tile-group OBUs) is driven by the OBU walk (av1_decoder_decode), not here.
     if (done == 0) { store64(out_err, DR_ERR_UNSUPPORTED); return 0; }
     return av1_frame_dec_finish(fdc, out_err);
 }
 
 # ================================================================
-# The header ends, for both OBU walks (av1_decode_obus here, av1_decoder_decode in src/av1_dpb.cyr). A sequence header
+# The header ends, for the OBU walk (av1_decoder_decode in src/av1_dpb.cyr). A sequence header
 # OBU and a frame header OBU end in trailing_bits( ) (5.3.1); the frame header inside a frame OBU ends in
 # byte_alignment( ) (5.10), the tile group's own header after it. buf[0..size) is the OBU payload the header was
 # parsed from. Each returns DR_OK, or AV1_ERR_BAD_TRAILING when the bits after the header are not the pattern the spec
@@ -30715,122 +30965,6 @@ fn av1_frame_header_end(otype, fh, buf, size): i64 {
     return DR_OK;
 }
 
-# ================================================================
-# av1_decode_obus — walk an AV1 OBU stream buf[0..sz) and decode the first coded
-# frame to pixels (writes *out_err). This closes the raw-bitstream -> pixels loop:
-# it iterates OBUs (av1_obu_next) and dispatches by type —
-#   SEQUENCE_HEADER -> av1_seq_parse (the active sequence),
-#   FRAME_HEADER    -> av1_frame_parse_uncompressed_header (the active fh; tid/sid
-#                      from the OBU extension header),
-#   FRAME (type 6)  -> parse the embedded frame_header, split off the tile group at
-#                      the byte-aligned header end (5.10), and decode it,
-#   TILE_GROUP      -> feed a frame-decode context (av1_frame_dec_*); a frame may
-#                      span SEVERAL tile-group OBUs, so accumulate until complete,
-#                      then return the decoded + filtered frame,
-# and skips temporal_delimiter / metadata / padding / redundant_frame_header, and any
-# OBU outside operating point 0 (5.3.1 drop_obu; the streaming decoder can select
-# another, av1_decoder_set_operating_point). A
-# tile_list is DR_ERR_UNSUPPORTED: it only decodes in av1_decoder_decode's large-scale
-# tile mode, against anchors the application supplies (src/av1_lst.cyr). Returns when
-# a frame completes (embedded FRAME OBU, or the last of its standalone tile groups).
-#
-# It returns the RECONSTRUCTED frame, shown or not, and does not run the output process: no film grain (7.18.3)
-# is applied. av1_decoder_decode / av1_decode_stream are the output path, and they apply it.
-#
-# SCOPE: single-frame keyframe streams, both the separate-OBU form (SEQUENCE_HEADER
-# / FRAME_HEADER / one-or-more TILE_GROUP OBUs) and the combined FRAME OBU (the common
-# real-stream form, one embedded tile group); 8/10/12-bit, single- and multi-tile,
-# multi-tile-group. A stream with no tile group returns DR_ERR_BAD_HEADER.
-# ================================================================
-fn av1_decode_obus(buf, sz, out_err): i64 {
-    store64(out_err, DR_OK);
-    if ((buf == 0) || (sz < 0)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
-    var it = av1_obu_iter_init(buf, sz);
-    if (it == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-    var refs = av1_ref_state_new();
-    if (refs == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-    var seq = 0;
-    var fh = 0;
-    var fdc = 0;   # frame-decode context, created lazily at the first TILE_GROUP OBU
-    var otype = 0;
-    var ooff = 0;
-    var osize = 0;
-    var opidc = 0;   # OperatingPointIdc of operating point 0, the stream's preferred (choose_operating_point, 5.5.1)
-    var rc = av1_obu_next(it, &otype, &ooff, &osize);
-    while (rc == DR_OK) {
-        var xo = av1_obu_iter_obu(it);
-        if (av1_obu_in_operating_point(opidc, otype, av1_obu_ext(xo), av1_obu_tid(xo), av1_obu_sid(xo)) == 0) {
-            otype = 0 - 1;   # drop_obu( ) (5.3.1)
-        }
-        if (otype == AV1_OBU_TILE_LIST) { store64(out_err, DR_ERR_UNSUPPORTED); return 0; }
-        if (otype == AV1_OBU_SEQUENCE_HEADER) {
-            var serr = 0;
-            seq = av1_seq_parse(buf + ooff, osize, &serr);
-            if (serr != DR_OK) { store64(out_err, serr); return 0; }
-            if (seq == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            var send = av1_seq_header_end(seq, buf + ooff, osize);
-            if (send != DR_OK) { store64(out_err, send); return 0; }
-            opidc = av1_seq_op_idc(seq, 0);
-        }
-        if (otype == AV1_OBU_FRAME_HEADER) {
-            if (seq == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            var o = av1_obu_iter_obu(it);
-            var ferr = 0;
-            fh = av1_frame_parse_uncompressed_header(seq, refs, av1_obu_tid(o),
-              av1_obu_sid(o), buf + ooff, osize, &ferr);
-            if (ferr != DR_OK) { store64(out_err, ferr); return 0; }
-            if (fh == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            var fend = av1_frame_header_end(otype, fh, buf + ooff, osize);
-            if (fend != DR_OK) { store64(out_err, fend); return 0; }
-        }
-        # combined FRAME OBU (spec 5.10 frame_obu): frame_header_obu() then
-        # byte_alignment() then tile_group_obu(). Parse the fh, split at the
-        # byte-aligned header end (headerBytes = ceil(bits_consumed / 8)), and decode
-        # the embedded tile group at buf+ooff+headerBytes.
-        if (otype == AV1_OBU_FRAME) {
-            if (seq == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            var of = av1_obu_iter_obu(it);
-            var frr = 0;
-            var ffh = av1_frame_parse_uncompressed_header(seq, refs, av1_obu_tid(of),
-              av1_obu_sid(of), buf + ooff, osize, &frr);
-            if (frr != DR_OK) { store64(out_err, frr); return 0; }
-            if (ffh == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            var ffend = av1_frame_header_end(otype, ffh, buf + ooff, osize);   # byte_alignment( ) (5.10)
-            if (ffend != DR_OK) { store64(out_err, ffend); return 0; }
-            # headerBytes = ceil(bits_consumed / 8): the byte_alignment() after the
-            # frame_header rounds the pre-alignment bit position UP to the next byte
-            # boundary. (bits + 7) >> 3 is that ceiling — NOT (bits >> 3) + 1, which
-            # would over-round a header ending on an exact byte and shift the tile
-            # start a byte late.
-            var hbytes = (av1_fh_bits_consumed(ffh) + 7) >> 3;
-            # Defensive: a successful parse cannot consume past the payload (the
-            # bounded reader caps at osize*8), so hbytes <= osize always — but guard
-            # anyway rather than pass a negative size downstream.
-            if (hbytes > osize) { store64(out_err, DR_ERR_TRUNCATED); return 0; }
-            return av1_decode_frame(seq, ffh, buf + ooff + hbytes, osize - hbytes, out_err);
-        }
-        # standalone TILE_GROUP OBU(s): a frame may be split into several, each carrying
-        # a TileNum sub-range (spec 5.11.1). Create the frame-decode context at the first,
-        # feed each group into it, and return the filtered frame when the last group
-        # completes the frame; otherwise keep walking for the next group.
-        if (otype == AV1_OBU_TILE_GROUP) {
-            if ((seq == 0) || (fh == 0)) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            if (fdc == 0) {
-                fdc = av1_frame_dec_new(seq, fh, out_err);
-                if (fdc == 0) { return 0; }
-            }
-            var gdone = av1_frame_dec_group(fdc, buf + ooff, osize, out_err);
-            if (gdone < 0) { return 0; }
-            if (gdone == 1) { return av1_frame_dec_finish(fdc, out_err); }
-        }
-        rc = av1_obu_next(it, &otype, &ooff, &osize);
-    }
-    # loop ended: a clean end (AV1_OBU_END) with no tile group, or a parse fault.
-    if (rc != AV1_OBU_END) { store64(out_err, rc); return 0; }
-    store64(out_err, DR_ERR_BAD_HEADER);
-    return 0;
-}
-
 # --- av1_dpb.cyr ---
 
 # src/av1_dpb.cyr — AV1 decoded-picture buffer (DPB) + the reference-frame
@@ -30850,9 +30984,9 @@ fn av1_decode_obus(buf, sz, out_err): i64 {
 # This is the piece the inter layer needs: av1_dpb_ref_frame maps a frame's
 # LAST..ALTREF reference through ref_frame_idx to the stored DrFrame that the MC
 # driver (av1_mc_pred_block, 0.7.60) reads. It also unlocks MULTI-FRAME decode:
-# av1_decode_stream walks a whole OBU stream, decodes each frame into the DPB,
-# and serves show_existing_frame from it (av1_decode_obus stays the single-frame
-# entry; this is its multi-frame superset).
+# the streaming decoder (av1_decoder_decode) walks an OBU stream, decodes each
+# frame into the DPB, and serves show_existing_frame from it. It holds the one OBU
+# walk: av1_decode_stream and av1_decode_obus are one-shots over it.
 #
 # FLAT module — wired LAST in the AV1 chain (after src/av1_decode.cyr) so it can
 # call the frame-decode driver + OBU walk. Family av1_. Depends on: av1_decode
@@ -31034,7 +31168,8 @@ enum Av1DecOff {
     AV1DEC_SEQBUF = 200;  # the decoder's own copy of the active sequence header (AV1DEC_SEQ points here)
     AV1DEC_CAMBUF = 208;  # its own copy of the camera frame header (AV1DEC_CAMFH points here)
     AV1DEC_MAXPIX = 216;  # the frame size limit in luma samples (0 = none): av1_decoder_set_frame_size_limit
-    AV1DEC_SIZE   = 224;
+    AV1DEC_SEQCHG = 224;  # 1: the sequence changed (7.5): the next frame header must be a shown key frame (0.8.12)
+    AV1DEC_SIZE   = 232;
 }
 # MEMORY (0.8.5). drishti's allocator never frees, and a decoder that took everything from it grew by ~35-60 bytes per
 # pixel per frame, for ever. Now a decoder owns its memory, and a long stream settles at a fixed footprint:
@@ -31090,11 +31225,22 @@ fn av1_decoder_own_copy(dec, own_off, src, n): i64 {
 # one). Returns the handle, or 0 on OOM.
 fn av1_decoder_new(dpb): i64 {
     dr_persist_begin();   # the decoder and everything it owns outlive every frame (and any enclosing scope)
-    var d = av1_decoder_new_in(dpb);
+    var d = av1_decoder_new_in(dpb, 1);
     dr_persist_end();
     return d;
 }
-fn av1_decoder_new_in(dpb): i64 {
+# av1_decoder_new_unbounded — a decoder WITHOUT an arena or a frame pool: every allocation comes from the global
+# allocator and nothing is reused, the memory model before 0.8.5. It decodes exactly as a bounded one (the same walk;
+# every frame start, release and sweep is a no-op without the memory), but nothing it returns is ever reclaimed: each
+# frame is the caller's for good, and the decoder's footprint grows with every frame. For one-shot decodes whose
+# results outlive the decoder (av1_decode_obus) and as a test oracle; a stream goes through av1_decoder_new.
+fn av1_decoder_new_unbounded(dpb): i64 {
+    dr_persist_begin();
+    var d = av1_decoder_new_in(dpb, 0);
+    dr_persist_end();
+    return d;
+}
+fn av1_decoder_new_in(dpb, bounded): i64 {
     var d = dr_alloc(AV1DEC_SIZE);   # AV1DEC_SIZE bytes
     if (d == 0) { return 0; }
     memset(d, 0, AV1DEC_SIZE);
@@ -31102,10 +31248,15 @@ fn av1_decoder_new_in(dpb): i64 {
     if (ring == 0) { ring = av1_dpb_new(); }
     var refs = av1_ref_state_new();
     if ((ring == 0) || (refs == 0)) { return 0; }
-    var arena = dr_arena_new(1 << 20);   # 1 MiB chunks
-    var pool = dr_frame_pool_new();
+    var arena = 0;
+    var pool = 0;
+    if (bounded != 0) {
+        arena = dr_arena_new(1 << 20);   # 1 MiB chunks
+        pool = dr_frame_pool_new();
+        if ((arena == 0) || (pool == 0)) { return 0; }
+    }
     var it = av1_obu_iter_init(d, 0);    # re-pointed at each call's buffer
-    if ((arena == 0) || (pool == 0) || (it == 0)) { return 0; }
+    if (it == 0) { return 0; }
     store64(d + AV1DEC_DPB, ring);
     store64(d + AV1DEC_REFS, refs);
     store64(d + AV1DEC_ERR, DR_OK);
@@ -31162,6 +31313,7 @@ fn av1_decoder_reset(dec): i64 {
     store64(dec + AV1DEC_TL_OW, 0);
     store64(dec + AV1DEC_OPSEL, 0);
     store64(dec + AV1DEC_OPIDC, 0);
+    store64(dec + AV1DEC_SEQCHG, 0);
     av1_decoder_frame_start(dec);   # nothing is rooted now but the grain output: every pooled frame is free
     return DR_OK;
 }
@@ -31192,6 +31344,19 @@ fn av1_decoder_operating_point_idc(dec): i64 { return load64(dec + AV1DEC_OPIDC)
 # large-scale-tile application as an anchor.
 fn av1_decoder_last_decoded(dec): i64 { return load64(dec + AV1DEC_LAST); }
 
+# 0 when the frame header fh may not come next: the sequence header changed (AV1DEC_SEQCHG) and fh is not the shown
+# key frame a new coded video sequence starts with (7.5: frame_type KEY_FRAME, show_frame 1, show_existing_frame 0).
+# libaom refuses the same ("Sequence header has changed without a keyframe.", "New sequence header starts with a show
+# existing frame"). 1 otherwise, clearing the flag when fh starts the new sequence.
+fn av1_decoder_new_cvs_ok(dec, fh): i64 {
+    if (load64(dec + AV1DEC_SEQCHG) == 0) { return 1; }
+    if ((av1_fh_show_existing_frame(fh) != 0) || (av1_fh_frame_type(fh) != AV1_KEY_FRAME)
+      || (av1_fh_show_frame(fh) == 0)) {
+        return 0;
+    }
+    store64(dec + AV1DEC_SEQCHG, 0);
+    return 1;
+}
 # latch a decoder failure: the error becomes sticky and the call returns 0.
 fn av1_decoder_fail(dec, err, out_err): i64 {
     store64(dec + AV1DEC_ERR, err);
@@ -31303,12 +31468,25 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             otype = 0 - 1;   # drop_obu( ) (5.3.1): not in the operating point, so none of the branches below sees it
         }
         if (otype == AV1_OBU_SEQUENCE_HEADER) {
+            # the parse is scratch: once the decoder holds its own copy it is released (0.8.12), as a sequence header
+            # may come while a frame waits for its tile groups, when nothing else rewinds the arena
+            var smark = dr_arena_mark(load64(dec + AV1DEC_ARENA));
             var serr = 0;
             var nseq = av1_seq_parse(buf + ooff, osize, &serr);
             if (serr != DR_OK) { return av1_decoder_fail(dec, serr, out_err); }
             if (nseq == 0) { return av1_decoder_fail(dec, DR_ERR_BAD_HEADER, out_err); }
             var send = av1_seq_header_end(nseq, buf + ooff, osize);   # trailing_bits( ) (5.3.1)
             if (send != DR_OK) { return av1_decoder_fail(dec, send, out_err); }
+            # a CHANGED header starts a new coded video sequence (7.5): never under a frame still waiting for its tile
+            # groups (AV1_ERR_BAD_SEQ), and its first frame must be a shown key frame (checked at that frame header).
+            # It used to be copied over the active one: an inter frame then decoded against the old sequence's
+            # references, and a header between two tile groups changed the sequence under the half-decoded frame.
+            if ((seq != 0) && (av1_seq_same_sequence(seq, nseq) == 0)) {
+                if ((load64(dec + AV1DEC_FH) != 0) || (load64(dec + AV1DEC_FDC) != 0)) {
+                    return av1_decoder_fail(dec, AV1_ERR_BAD_SEQ, out_err);
+                }
+                store64(dec + AV1DEC_SEQCHG, 1);
+            }
             # the decoder's own copy: the parse is arena memory, and the sequence outlives every frame
             nseq = av1_decoder_own_copy(dec, AV1DEC_SEQBUF, nseq, AV1_SEQ_SIZE);
             if (nseq == 0) { return av1_decoder_fail(dec, DR_ERR_OOM, out_err); }
@@ -31317,6 +31495,7 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             var op = av1_seq_choose_operating_point(nseq, load64(dec + AV1DEC_OPREQ));
             store64(dec + AV1DEC_OPSEL, op);
             store64(dec + AV1DEC_OPIDC, av1_seq_op_idc(nseq, op));
+            dr_arena_release(load64(dec + AV1DEC_ARENA), smark);
         }
         if ((load64(dec + AV1DEC_LST) != 0)
           && ((otype == AV1_OBU_FRAME_HEADER) || (otype == AV1_OBU_FRAME))) {
@@ -31324,6 +31503,7 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             # against — no tile group of its own is decoded (an OBU_FRAME's tile data, if any, is skipped, as
             # libaom does: its lightfield files carry a header-only OBU_FRAME), no reference update, no output.
             if (seq == 0) { return av1_decoder_fail(dec, DR_ERR_BAD_HEADER, out_err); }
+            var cmark = dr_arena_mark(load64(dec + AV1DEC_ARENA));   # the parse is scratch, as a sequence header's
             var cerr = 0;
             var cfh = av1_frame_parse_uncompressed_header(seq, refs, otid, osid, buf + ooff, osize, &cerr);
             if (cerr != DR_OK) { return av1_decoder_fail(dec, cerr, out_err); }
@@ -31335,6 +31515,7 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             cfh = av1_decoder_own_copy(dec, AV1DEC_CAMBUF, cfh, AV1FH_SIZE);
             if (cfh == 0) { return av1_decoder_fail(dec, DR_ERR_OOM, out_err); }
             store64(dec + AV1DEC_CAMFH, cfh);
+            dr_arena_release(load64(dec + AV1DEC_ARENA), cmark);
             otype = 0 - 1;   # handled: none of the branches below may see it
         }
         if (otype == AV1_OBU_TILE_LIST) {
@@ -31361,6 +31542,7 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             if (nfh == 0) { return av1_decoder_fail(dec, DR_ERR_BAD_HEADER, out_err); }
             var fend = av1_frame_header_end(otype, nfh, buf + ooff, osize);   # trailing_bits( ) (5.3.1)
             if (fend != DR_OK) { return av1_decoder_fail(dec, fend, out_err); }
+            if (av1_decoder_new_cvs_ok(dec, nfh) == 0) { return av1_decoder_fail(dec, AV1_ERR_BAD_FRAME, out_err); }
             if (av1_decoder_over_limit(dec, nfh) != 0) { return av1_decoder_fail(dec, DR_ERR_OVERSIZE, out_err); }
             store64(dec + AV1DEC_FH, nfh);
             store64(dec + AV1DEC_FDC, 0);   # a new frame begins; any prior context is retired
@@ -31383,8 +31565,13 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             var ffh = av1_frame_parse_uncompressed_header(seq, refs, otid, osid, buf + ooff, osize, &frr);
             if (frr != DR_OK) { return av1_decoder_fail(dec, frr, out_err); }
             if (ffh == 0) { return av1_decoder_fail(dec, DR_ERR_BAD_HEADER, out_err); }
+            # 5.10: "It is a requirement of bitstream conformance that ... show_existing_frame is equal to 0" in a
+            # frame OBU. Refused here, before anything is allocated for it: it used to fail late, in the tile-group
+            # parse, as DR_ERR_BOUNDS (a bad argument) — libaom: "Buffer does not contain a showable frame".
+            if (av1_fh_show_existing_frame(ffh) != 0) { return av1_decoder_fail(dec, AV1_ERR_BAD_FRAME, out_err); }
             var ffend = av1_frame_header_end(otype, ffh, buf + ooff, osize);   # byte_alignment( ) (5.10)
             if (ffend != DR_OK) { return av1_decoder_fail(dec, ffend, out_err); }
+            if (av1_decoder_new_cvs_ok(dec, ffh) == 0) { return av1_decoder_fail(dec, AV1_ERR_BAD_FRAME, out_err); }
             if (av1_decoder_over_limit(dec, ffh) != 0) { return av1_decoder_fail(dec, DR_ERR_OVERSIZE, out_err); }
             var hbytes = (av1_fh_bits_consumed(ffh) + 7) >> 3;
             if (hbytes > osize) { return av1_decoder_fail(dec, DR_ERR_TRUNCATED, out_err); }
@@ -31443,11 +31630,17 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
 # av1_decode_stream — the WHOLE-BUFFER form of the streaming decoder: walk
 # buf[0..sz), decode EVERY coded frame into `dpb`, serve show_existing_frame from
 # it, and return the last OUTPUT (shown) frame (writes *out_err; *out_count, if
-# non-null, gets the number of frames processed). This is av1_decode_obus's
-# multi-frame superset — where that returns the first frame and stops, this keeps
-# walking, running the reference frame update after each frame so a later frame
-# can reference an earlier one through the DPB. It is one av1_decoder_decode call
-# over a fresh decoder (0.8.3); the walk itself lives there.
+# non-null, gets the number of frames processed), running the reference frame
+# update after each frame so a later frame can reference an earlier one through the
+# DPB. It is one av1_decoder_decode call over a fresh decoder (0.8.3); the walk
+# itself lives there.
+#
+# A ONE-SHOT: each call builds a whole decoder — its arena (a 1 MiB chunk at least),
+# frame pool, frames and reference state — and abandons it, and the allocator cannot
+# free it, so every call keeps that memory for good. Its frames are therefore valid
+# for ever. For tests and one-off decodes; a
+# caller that decodes repeatedly makes one decoder (av1_decoder_new) and resets it
+# (av1_decoder_reset) between streams.
 #
 # Returns 0 with *out_err on any parse/decode fault. A stream with no coded frame
 # at all -> 0 + DR_ERR_BAD_HEADER (as av1_decode_obus). A stream whose frames are
@@ -31465,6 +31658,36 @@ fn av1_decode_stream(dpb, buf, sz, out_count, out_err): i64 {
     if (count == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
     if (out_count != 0) { store64(out_count, count); }
     return output;
+}
+
+# ================================================================
+# av1_decode_obus — decode the frame an AV1 OBU stream buf[0..sz) codes, to pixels (writes *out_err). A thin
+# one-shot over the streaming decoder's walk (0.8.12): one av1_decoder_decode call over a fresh decoder WITHOUT an
+# arena or a frame pool (av1_decoder_new_unbounded), so it takes everything from the global allocator and the frame
+# it returns is the caller's for good, as it always was. It used to be an OBU walk of its own, which only tests called:
+# without the decoder's checks (a frame OBU's show_existing_frame, a sequence header changing under a pending frame,
+# the frame size limit), and its fixes made twice.
+#
+# It returns the RECONSTRUCTED frame (av1_decoder_last_decoded: shown or not, before the film grain output process,
+# 7.18.3 — av1_decoder_decode / av1_decode_stream return the output) of the LAST frame the buffer codes; it is meant
+# for a buffer that codes one (a sequence header, a frame header and its tile groups, or a frame OBU), where that is
+# the frame. Every OBU is walked: a fault anywhere in the buffer fails the call. A tile list is DR_ERR_UNSUPPORTED (it
+# only decodes in large-scale tile mode, against anchors the application supplies: av1_decoder_decode). Operating
+# point 0, the stream's preferred, is decoded (5.3.1 drop_obu for the rest).
+#
+# Returns 0 with *out_err: DR_ERR_BOUNDS for a null buffer or a negative size, DR_ERR_OOM, any parse / decode fault,
+# or DR_ERR_BAD_HEADER when the buffer completes no frame (no tile group, or not all of a frame's).
+# ================================================================
+fn av1_decode_obus(buf, sz, out_err): i64 {
+    store64(out_err, DR_OK);
+    if ((buf == 0) || (sz < 0)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
+    var dec = av1_decoder_new_unbounded(0);
+    if (dec == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+    av1_decoder_decode(dec, buf, sz, out_err);
+    if (load64(out_err) != DR_OK) { return 0; }
+    var f = av1_decoder_last_decoded(dec);
+    if (f == 0) { store64(out_err, DR_ERR_BAD_HEADER); }
+    return f;
 }
 
 # --- av1_lst.cyr ---
@@ -31665,10 +31888,11 @@ fn av1_decode_tile_list(dec, buf, sz, out_err): i64 {
         store64(out_err, DR_ERR_OVERSIZE); return 0;
     }
     var ferr = 0;
+    # the samples outside the decoded tiles are 0: dr_frame_new's planes are zeroed, a pooled frame's too (a second
+    # zero-fill here was up to 512 MiB of redundant stores a list, 0.8.12)
     var out = dr_frame_new(ow * tw, load64(tl + AV1TL_OUT_H) * th, np, subx, suby, bd, 0, &ferr);
     if (out == 0) { store64(out_err, ferr); return 0; }
     var p = 0;
-    while (p < np) { dr_frame_fill(out, p, 0); p = p + 1; }
     # the scratch reference state: the decoder's metadata, with slot last re-described as the current frame (steps
     # 5-13); and a DPB holding nothing but the anchor in that slot. A tile decode reads only RefUpscaledWidth and
     # RefFrameHeight of it (the 7.11.3.3 scale factors); the other fields are set to keep the slot whole.
@@ -31712,6 +31936,10 @@ fn av1_decode_tile_list(dec, buf, sz, out_err): i64 {
               av1_fh_mi_col_start(fh, tc), av1_fh_mi_col_start(fh, tc + 1), subx, suby);
             if (rre != DR_OK) { store64(out_err, rre); return 0; }
         }
+        # an entry's tile state is dead once its tile is copied out: every entry but the one that makes TILE0 (the
+        # owner of the frame's grids) is released below (0.8.12), so a 512-entry list holds one tile's state, not 512
+        var keep = (tile0 == 0);
+        var mark = dr_arena_mark(dr_alloc_arena());
         var derr = 0;
         var tile = av1_frame_dec_tile(fdc, (tr * tile_cols) + tc, buf + load64(e + AV1TLE_DATA),
           load64(e + AV1TLE_DSIZE), 1, &derr);
@@ -31740,6 +31968,7 @@ fn av1_decode_tile_list(dec, buf, sz, out_err): i64 {
             }
             p = p + 1;
         }
+        if (keep == 0) { dr_arena_release(dr_alloc_arena(), mark); }
         i = i + 1;
     }
     store64(dec + AV1DEC_TL_N, count);

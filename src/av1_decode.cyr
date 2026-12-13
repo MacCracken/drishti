@@ -14,10 +14,10 @@
 #
 # Also here: frame-header filter activation (av1_lr_params_from_fh /
 # av1_activate_intra_filters), tile-group OBU parsing (av1_tile_group_parse,
-# spec 5.11.1), av1_decode_frame — the single-tile-group frame-level driver that
-# assembles + decodes a tile from parsed headers and runs the filter pipeline —
-# and av1_decode_obus, the OBU-stream walk that parses seq/fh from raw bytes and
-# drives av1_decode_frame (raw bitstream -> pixels).
+# spec 5.11.1), and av1_decode_frame — the single-tile-group frame-level driver that
+# assembles + decodes a tile from parsed headers and runs the filter pipeline. The
+# OBU-stream walk (raw bitstream -> pixels) is the streaming decoder's
+# (av1_decoder_decode, src/av1_dpb.cyr); av1_decode_obus is a one-shot over it.
 
 # ================================================================
 # apply_loop_filters: run the three in-loop filters over the tile's reconstructed
@@ -356,7 +356,8 @@ enum Av1FrameDec {
     AV1FDEC_DPB        = 56;   # Av1Dpb (0 = intra-only decode; inter frames need it)
     AV1FDEC_REFS       = 64;   # Av1RefState (paired with DPB)
     AV1FDEC_CTX_CDF    = 72;   # the context tile's final CDFs (8.2.4 exit_symbol; 0 until that tile decodes)
-    AV1FDEC_SIZE       = 80;
+    AV1FDEC_TG         = 80;   # the Av1TileGroup every tile group OBU of the frame is parsed into (0 until the first)
+    AV1FDEC_SIZE       = 88;
 }
 
 # av1_frame_dec_new — begin a frame decode: check the inputs, create the reconstruction
@@ -439,6 +440,7 @@ fn av1_frame_dec_new(seq, fh, out_err): i64 {
     store64(fdc + AV1FDEC_DPB, 0);
     store64(fdc + AV1FDEC_REFS, 0);
     store64(fdc + AV1FDEC_CTX_CDF, 0);
+    store64(fdc + AV1FDEC_TG, 0);
     return fdc;
 }
 # wire the reference state an INTER frame needs (0.7.84): the DPB the MC reads and
@@ -458,15 +460,28 @@ fn av1_frame_dec_set_inter(fdc, dpb, refs): i64 {
 # or -1 on error (*out_err set). The group must start exactly where the previous one
 # ended (in-order, tile-contiguous — trust no input). The first tile overall allocates
 # the shared grids and becomes TILE0; every later tile shares them.
+# MEMORY (0.8.12). Tiles decode one at a time, and a tile's own state — its CDF families, symbol decoder, transform-type
+# context, quantizer table, BlockDecoded grids and strips, ~160-300 KB — is dead once it is decoded: what outlives it
+# is in the shared grids (TILE0's), the frame and the context snapshot (allocated before the tile, so it survives).
+# So every tile after TILE0 is released from the allocation scope's arena once decoded (dr_arena_release; a no-op
+# outside one), and the frame's tile-group table is made once and reused by every group. Before, the arena kept every
+# tile's state and an O(NumTiles) table per group: a 4096-tile frame needed a 1.95 GB arena.
 fn av1_frame_dec_group(fdc, buf, sz, out_err): i64 {
     store64(out_err, DR_OK);
     var fh = load64(fdc + AV1FDEC_FH);
     var num_tiles = load64(fdc + AV1FDEC_NUM_TILES);
-    var tg = av1_tile_group_new(av1_max(1, num_tiles));
-    if (tg == 0) { store64(out_err, DR_ERR_OOM); return 0 - 1; }
+    var tg = load64(fdc + AV1FDEC_TG);
+    if (tg == 0) {
+        tg = av1_tile_group_new(av1_max(1, num_tiles));
+        if (tg == 0) { store64(out_err, DR_ERR_OOM); return 0 - 1; }
+        store64(fdc + AV1FDEC_TG, tg);
+    }
+    var arena = dr_alloc_arena();
+    var pmark = dr_arena_mark(arena);
     var terr = 0;
     av1_tile_group_parse(tg, buf, sz, fh, &terr);
     if (terr != DR_OK) { store64(out_err, terr); return 0 - 1; }
+    dr_arena_release(arena, pmark);   # the parse's own scratch (its bit reader): the table it filled is the frame's
     # this group must continue the frame exactly at the next expected TileNum.
     # A conformance requirement (6.10.1), so a group that does not is a malformed stream: DR_ERR_BAD_HEADER (libaom:
     # "tg_start (%d) must be equal to %d", AOM_CODEC_CORRUPT_FRAME; 0.8.11 arc-end audit, was DR_ERR_UNSUPPORTED).
@@ -476,12 +491,24 @@ fn av1_frame_dec_group(fdc, buf, sz, out_err): i64 {
     var disable_cdf = av1_fh_disable_cdf_update(fh);
     var tn = av1_tg_start(tg);
     while (tn <= av1_tg_end(tg)) {
+        # the frame's saved context, allocated BEFORE the tile it snapshots, so releasing the tile keeps it
+        var snap = 0;
+        if (av1_frame_dec_ctx_tile(fdc, tn) != 0) {
+            snap = av1_cdf_bundle_new();
+            if (snap == 0) { store64(out_err, DR_ERR_OOM); return 0 - 1; }
+        }
+        var keep = (load64(fdc + AV1FDEC_TILE0) == 0);   # this tile becomes TILE0, which owns the frame's grids
+        var mark = dr_arena_mark(arena);
         var derr = 0;
         var tile = av1_frame_dec_tile(fdc, tn, buf + av1_tg_tile_offset(tg, tn), av1_tg_tile_size(tg, tn),
           disable_cdf, &derr);
         if (tile == 0) { store64(out_err, derr); return 0 - 1; }
-        var sre = av1_frame_dec_save_ctx(fdc, tile, tn);
-        if (sre != DR_OK) { store64(out_err, sre); return 0 - 1; }
+        if (snap != 0) {
+            var sre = av1_cdf_bundle_save(snap, tile);
+            if (sre != DR_OK) { store64(out_err, sre); return 0 - 1; }
+            store64(fdc + AV1FDEC_CTX_CDF, snap);
+        }
+        if (keep == 0) { dr_arena_release(arena, mark); }
         tn = tn + 1;
     }
     store64(fdc + AV1FDEC_TILES_DONE, av1_tg_end(tg) + 1);
@@ -495,14 +522,20 @@ fn av1_frame_dec_group(fdc, buf, sz, out_err): i64 {
 # tile's families still hold them; one bundle per frame, never mutated after. Shared by av1_frame_dec_group and the
 # encoder (src/av1_enc.cyr), whose coder adapts its CDFs exactly as the decoder's does. Returns DR_OK, DR_ERR_OOM.
 fn av1_frame_dec_save_ctx(fdc, tile, tn): i64 {
-    var fh = load64(fdc + AV1FDEC_FH);
-    if ((av1_fh_disable_frame_end_update_cdf(fh) != 0) || (tn != av1_fh_context_update_tile_id(fh))) { return DR_OK; }
+    if (av1_frame_dec_ctx_tile(fdc, tn) == 0) { return DR_OK; }
     var snap = av1_cdf_bundle_new();
     if (snap == 0) { return DR_ERR_OOM; }
     var sre = av1_cdf_bundle_save(snap, tile);
     if (sre != DR_OK) { return sre; }
     store64(fdc + AV1FDEC_CTX_CDF, snap);
     return DR_OK;
+}
+
+# 1 when tile tn's final CDFs become the frame's saved context (the frame adapts, and tn is context_update_tile_id)
+fn av1_frame_dec_ctx_tile(fdc, tn): i64 {
+    var fh = load64(fdc + AV1FDEC_FH);
+    if ((av1_fh_disable_frame_end_update_cdf(fh) != 0) || (tn != av1_fh_context_update_tile_id(fh))) { return 0; }
+    return 1;
 }
 
 # Decode ONE tile, TileNum tn, from its tile data buf[0..sz) into the frame under construction — the tile setup and
@@ -728,7 +761,7 @@ fn av1_frame_dec_save(fdc, out_err): i64 {
 # + a SINGLE tile-group payload (the common case: all tiles in one group), returning
 # the final in-loop-filtered frame (writes *out_err). Thin wrapper over the frame-decode
 # context: new -> group -> finish. A frame split across multiple tile-group OBUs (a
-# partial group here) is driven by av1_decode_obus instead and rejected DR_ERR_UNSUPPORTED
+# partial group here) is driven by the OBU walk instead and rejected DR_ERR_UNSUPPORTED
 # by this single-group entry. 8/10/12-bit + superres supported. Returns the
 # filtered (and, under use_superres, upscaled) frame or 0.
 # ================================================================
@@ -748,13 +781,13 @@ fn av1_decode_frame_ref(seq, fh, dpb, refs, buf, sz, out_err): i64 {
     var done = av1_frame_dec_group(fdc, buf, sz, out_err);
     if (done < 0) { return 0; }   # error, *out_err set
     # a single-group entry: the one group must cover the whole frame. A partial group
-    # (frame split across tile-group OBUs) is driven by av1_decode_obus, not here.
+    # (frame split across tile-group OBUs) is driven by the OBU walk (av1_decoder_decode), not here.
     if (done == 0) { store64(out_err, DR_ERR_UNSUPPORTED); return 0; }
     return av1_frame_dec_finish(fdc, out_err);
 }
 
 # ================================================================
-# The header ends, for both OBU walks (av1_decode_obus here, av1_decoder_decode in src/av1_dpb.cyr). A sequence header
+# The header ends, for the OBU walk (av1_decoder_decode in src/av1_dpb.cyr). A sequence header
 # OBU and a frame header OBU end in trailing_bits( ) (5.3.1); the frame header inside a frame OBU ends in
 # byte_alignment( ) (5.10), the tile group's own header after it. buf[0..size) is the OBU payload the header was
 # parsed from. Each returns DR_OK, or AV1_ERR_BAD_TRAILING when the bits after the header are not the pattern the spec
@@ -777,118 +810,3 @@ fn av1_frame_header_end(otype, fh, buf, size): i64 {
     return DR_OK;
 }
 
-# ================================================================
-# av1_decode_obus — walk an AV1 OBU stream buf[0..sz) and decode the first coded
-# frame to pixels (writes *out_err). This closes the raw-bitstream -> pixels loop:
-# it iterates OBUs (av1_obu_next) and dispatches by type —
-#   SEQUENCE_HEADER -> av1_seq_parse (the active sequence),
-#   FRAME_HEADER    -> av1_frame_parse_uncompressed_header (the active fh; tid/sid
-#                      from the OBU extension header),
-#   FRAME (type 6)  -> parse the embedded frame_header, split off the tile group at
-#                      the byte-aligned header end (5.10), and decode it,
-#   TILE_GROUP      -> feed a frame-decode context (av1_frame_dec_*); a frame may
-#                      span SEVERAL tile-group OBUs, so accumulate until complete,
-#                      then return the decoded + filtered frame,
-# and skips temporal_delimiter / metadata / padding / redundant_frame_header, and any
-# OBU outside operating point 0 (5.3.1 drop_obu; the streaming decoder can select
-# another, av1_decoder_set_operating_point). A
-# tile_list is DR_ERR_UNSUPPORTED: it only decodes in av1_decoder_decode's large-scale
-# tile mode, against anchors the application supplies (src/av1_lst.cyr). Returns when
-# a frame completes (embedded FRAME OBU, or the last of its standalone tile groups).
-#
-# It returns the RECONSTRUCTED frame, shown or not, and does not run the output process: no film grain (7.18.3)
-# is applied. av1_decoder_decode / av1_decode_stream are the output path, and they apply it.
-#
-# SCOPE: single-frame keyframe streams, both the separate-OBU form (SEQUENCE_HEADER
-# / FRAME_HEADER / one-or-more TILE_GROUP OBUs) and the combined FRAME OBU (the common
-# real-stream form, one embedded tile group); 8/10/12-bit, single- and multi-tile,
-# multi-tile-group. A stream with no tile group returns DR_ERR_BAD_HEADER.
-# ================================================================
-fn av1_decode_obus(buf, sz, out_err): i64 {
-    store64(out_err, DR_OK);
-    if ((buf == 0) || (sz < 0)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
-    var it = av1_obu_iter_init(buf, sz);
-    if (it == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-    var refs = av1_ref_state_new();
-    if (refs == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-    var seq = 0;
-    var fh = 0;
-    var fdc = 0;   # frame-decode context, created lazily at the first TILE_GROUP OBU
-    var otype = 0;
-    var ooff = 0;
-    var osize = 0;
-    var opidc = 0;   # OperatingPointIdc of operating point 0, the stream's preferred (choose_operating_point, 5.5.1)
-    var rc = av1_obu_next(it, &otype, &ooff, &osize);
-    while (rc == DR_OK) {
-        var xo = av1_obu_iter_obu(it);
-        if (av1_obu_in_operating_point(opidc, otype, av1_obu_ext(xo), av1_obu_tid(xo), av1_obu_sid(xo)) == 0) {
-            otype = 0 - 1;   # drop_obu( ) (5.3.1)
-        }
-        if (otype == AV1_OBU_TILE_LIST) { store64(out_err, DR_ERR_UNSUPPORTED); return 0; }
-        if (otype == AV1_OBU_SEQUENCE_HEADER) {
-            var serr = 0;
-            seq = av1_seq_parse(buf + ooff, osize, &serr);
-            if (serr != DR_OK) { store64(out_err, serr); return 0; }
-            if (seq == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            var send = av1_seq_header_end(seq, buf + ooff, osize);
-            if (send != DR_OK) { store64(out_err, send); return 0; }
-            opidc = av1_seq_op_idc(seq, 0);
-        }
-        if (otype == AV1_OBU_FRAME_HEADER) {
-            if (seq == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            var o = av1_obu_iter_obu(it);
-            var ferr = 0;
-            fh = av1_frame_parse_uncompressed_header(seq, refs, av1_obu_tid(o),
-              av1_obu_sid(o), buf + ooff, osize, &ferr);
-            if (ferr != DR_OK) { store64(out_err, ferr); return 0; }
-            if (fh == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            var fend = av1_frame_header_end(otype, fh, buf + ooff, osize);
-            if (fend != DR_OK) { store64(out_err, fend); return 0; }
-        }
-        # combined FRAME OBU (spec 5.10 frame_obu): frame_header_obu() then
-        # byte_alignment() then tile_group_obu(). Parse the fh, split at the
-        # byte-aligned header end (headerBytes = ceil(bits_consumed / 8)), and decode
-        # the embedded tile group at buf+ooff+headerBytes.
-        if (otype == AV1_OBU_FRAME) {
-            if (seq == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            var of = av1_obu_iter_obu(it);
-            var frr = 0;
-            var ffh = av1_frame_parse_uncompressed_header(seq, refs, av1_obu_tid(of),
-              av1_obu_sid(of), buf + ooff, osize, &frr);
-            if (frr != DR_OK) { store64(out_err, frr); return 0; }
-            if (ffh == 0) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            var ffend = av1_frame_header_end(otype, ffh, buf + ooff, osize);   # byte_alignment( ) (5.10)
-            if (ffend != DR_OK) { store64(out_err, ffend); return 0; }
-            # headerBytes = ceil(bits_consumed / 8): the byte_alignment() after the
-            # frame_header rounds the pre-alignment bit position UP to the next byte
-            # boundary. (bits + 7) >> 3 is that ceiling — NOT (bits >> 3) + 1, which
-            # would over-round a header ending on an exact byte and shift the tile
-            # start a byte late.
-            var hbytes = (av1_fh_bits_consumed(ffh) + 7) >> 3;
-            # Defensive: a successful parse cannot consume past the payload (the
-            # bounded reader caps at osize*8), so hbytes <= osize always — but guard
-            # anyway rather than pass a negative size downstream.
-            if (hbytes > osize) { store64(out_err, DR_ERR_TRUNCATED); return 0; }
-            return av1_decode_frame(seq, ffh, buf + ooff + hbytes, osize - hbytes, out_err);
-        }
-        # standalone TILE_GROUP OBU(s): a frame may be split into several, each carrying
-        # a TileNum sub-range (spec 5.11.1). Create the frame-decode context at the first,
-        # feed each group into it, and return the filtered frame when the last group
-        # completes the frame; otherwise keep walking for the next group.
-        if (otype == AV1_OBU_TILE_GROUP) {
-            if ((seq == 0) || (fh == 0)) { store64(out_err, DR_ERR_BAD_HEADER); return 0; }
-            if (fdc == 0) {
-                fdc = av1_frame_dec_new(seq, fh, out_err);
-                if (fdc == 0) { return 0; }
-            }
-            var gdone = av1_frame_dec_group(fdc, buf + ooff, osize, out_err);
-            if (gdone < 0) { return 0; }
-            if (gdone == 1) { return av1_frame_dec_finish(fdc, out_err); }
-        }
-        rc = av1_obu_next(it, &otype, &ooff, &osize);
-    }
-    # loop ended: a clean end (AV1_OBU_END) with no tile group, or a parse fault.
-    if (rc != AV1_OBU_END) { store64(out_err, rc); return 0; }
-    store64(out_err, DR_ERR_BAD_HEADER);
-    return 0;
-}

@@ -4,7 +4,8 @@
 # FLAT module (no includes) — wired in src/main.cyr and cyrius.cyml [lib];
 # the suite tests/av1.tcyr still includes it explicitly after the lib root
 # (a no-op dedupe now). Depends on src/drishti.cyr (DR_ERR_*)
-# and src/bits.cyr (DrBr/DrBw bit I/O, leb128 read/write).
+# and src/bits.cyr (the DrBw bit writer, leb128 write; the header parse
+# reads its whole bytes straight from the buffer since 0.8.12).
 #
 # Derived from the "AV1 Bitstream & Decoding Process Specification"
 # v1.0.0 with Errata 1 (AOMedia) — section numbers cited inline:
@@ -35,12 +36,18 @@
 #   +48: hdr_size — header bytes consumed (1..2 fixed + 0..8 leb128);
 #                   the payload starts at buf + hdr_size
 #
-# Av1ObuIter layout (40 bytes, heap):
+# Av1ObuIter layout (96 bytes, heap):
 #   +0:  buf — whole-stream buffer (BORROWED — caller keeps it alive)
 #   +8:  len — buffer length in bytes
 #   +16: pos — byte cursor (start of the next unparsed OBU)
 #   +24: err — sticky error code (DR_OK until first fault)
-#   +32: obu — Av1Obu record of the last OBU yielded (0 before first)
+#   +32: obu — Av1Obu record of the last OBU yielded (0 before first):
+#              the iterator's own record at +40, refilled by each yield
+#   +40: the embedded Av1Obu record (56 bytes)
+# The walk allocates nothing per OBU (0.8.12). It used to allocate a bit
+# reader and a record for every OBU it yielded, and inside a streaming
+# decoder those came from an arena nothing rewinds while a frame header
+# waits for its tile groups: padding OBUs alone grew a decoder for ever.
 
 # obu_type constants — AV1 spec 6.2.2 obu_type table. Values 0 and
 # 9..14 are reserved (a decoder "must ignore" reserved-type OBUs; the
@@ -67,6 +74,64 @@ var AV1_OBU_END = -1;
 # OBU header parse
 # ================================================================
 
+# Parse one OBU header at buf[0..len) into the 56-byte Av1Obu record o,
+# allocating nothing: the 1-2 header bytes and the leb128 obu_size are
+# whole bytes (5.3.2 / 5.3.3 are 8 bits each, and 5.3.1 reads leb128 at a
+# byte boundary), so they are read straight from the buffer. Returns DR_OK
+# or one of av1_obu_parse_header's error codes (o is then unspecified).
+fn av1_obu_header_read(buf, len, o): i64 {
+    if (len < 0) { return DR_ERR_BOUNDS; }
+    if (len < 1) { return DR_ERR_TRUNCATED; }
+    # 5.3.2 obu_header() — fixed first byte, MSB first.
+    var h = load8(buf);
+    var forbidden = (h >> 7) & 1;          # obu_forbidden_bit  f(1)
+    var type = (h >> 3) & 15;              # obu_type           f(4)
+    var ext = (h >> 2) & 1;                # obu_extension_flag f(1)
+    var has_size = (h >> 1) & 1;           # obu_has_size_field f(1); bit 0, obu_reserved_1bit, 6.2.2: ignored
+    if (forbidden != 0) { return DR_ERR_FORBIDDEN_BIT; }
+    var pos = 1;
+    var tid = 0;
+    var sid = 0;
+    if (ext) {
+        # 5.3.3 obu_extension_header() — one more byte.
+        if (len < 2) { return DR_ERR_TRUNCATED; }
+        var x = load8(buf + 1);
+        tid = (x >> 5) & 7;                # temporal_id f(3)
+        sid = (x >> 3) & 3;                # spatial_id  f(2); bits 2-0, the reserved 3 bits, 6.2.3: ignored
+        pos = 2;
+    }
+    var size = 0;
+    if (has_size) {
+        # 5.3.1: obu_size leb128() (4.10.5): up to 8 bytes, 7 value bits each, low group first; the value must fit
+        # 32 bits (DR_ERR_BAD_LEB128, as dr_leb128_read), and a byte past the buffer is DR_ERR_TRUNCATED.
+        var i = 0;
+        var done = 0;
+        while ((i < 8) && (done == 0)) {
+            if (pos >= len) { return DR_ERR_TRUNCATED; }
+            var lb = load8(buf + pos);     # leb128_byte f(8)
+            pos = pos + 1;
+            size = size + ((lb & 0x7F) << (i * 7));
+            if ((lb & 0x80) == 0) { done = 1; }
+            i = i + 1;
+        }
+        if (done == 0) { return DR_ERR_BAD_LEB128; }   # 8 bytes, the last still continued
+        if (size > 0xFFFFFFFF) { return DR_ERR_BAD_LEB128; }
+        # Lying size: the payload must lie inside the supplied buffer.
+        if (size > (len - pos)) { return DR_ERR_TRUNCATED; }
+    } else {
+        # 5.3.1: obu_size = sz - 1 - obu_extension_flag, sz = len.
+        size = len - pos;
+    }
+    store64(o, type);
+    store64(o + 8, ext);
+    store64(o + 16, tid);
+    store64(o + 24, sid);
+    store64(o + 32, has_size);
+    store64(o + 40, size);
+    store64(o + 48, pos);
+    return DR_OK;
+}
+
 # Parse one OBU header at buf[0..len). Returns an Av1Obu record, or 0
 # with the error code stored at *out_err:
 #   DR_ERR_BOUNDS        — len < 0
@@ -83,74 +148,18 @@ var AV1_OBU_END = -1;
 # sz taken to be len.
 fn av1_obu_parse_header(buf, len, out_err): i64 {
     store64(out_err, DR_OK);
-    if (len < 0) {
-        store64(out_err, DR_ERR_BOUNDS);
+    var tmp[56];   # 56 bytes: the record, parsed before anything is allocated
+    var rc = av1_obu_header_read(buf, len, &tmp);
+    if (rc != DR_OK) {
+        store64(out_err, rc);
         return 0;
     }
-    var br = dr_br_init(buf, len);
-    if (br == 0) {
-        store64(out_err, DR_ERR_OOM);
-        return 0;
-    }
-    # 5.3.2 obu_header() — fixed first byte.
-    var forbidden = dr_br_read_bit(br);    # obu_forbidden_bit  f(1)
-    var type = dr_br_read_bits(br, 4);     # obu_type           f(4)
-    var ext = dr_br_read_bit(br);          # obu_extension_flag f(1)
-    var has_size = dr_br_read_bit(br);     # obu_has_size_field f(1)
-    dr_br_read_bit(br);                    # obu_reserved_1bit  f(1) — 6.2.2: ignored
-    if (dr_br_err(br) != DR_OK) {
-        store64(out_err, dr_br_err(br));
-        return 0;
-    }
-    if (forbidden != 0) {
-        store64(out_err, DR_ERR_FORBIDDEN_BIT);
-        return 0;
-    }
-    var tid = 0;
-    var sid = 0;
-    if (ext) {
-        # 5.3.3 obu_extension_header() — one more byte.
-        tid = dr_br_read_bits(br, 3);      # temporal_id f(3)
-        sid = dr_br_read_bits(br, 2);      # spatial_id  f(2)
-        dr_br_read_bits(br, 3);            # extension_header_reserved_3bits — 6.2.3: ignored
-        if (dr_br_err(br) != DR_OK) {
-            store64(out_err, dr_br_err(br));
-            return 0;
-        }
-    }
-    var size = 0;
-    if (has_size) {
-        # 5.3.1: obu_size leb128() — reader is byte-aligned here
-        # (8 or 16 bits consumed).
-        var rc = dr_leb128_read(br, &size);
-        if (rc != DR_OK) {
-            store64(out_err, rc);
-            return 0;
-        }
-    }
-    var hdr_size = dr_br_byte_pos(br);
-    if (has_size) {
-        # Lying size: the payload must lie inside the supplied buffer.
-        if (size > (len - hdr_size)) {
-            store64(out_err, DR_ERR_TRUNCATED);
-            return 0;
-        }
-    } else {
-        # 5.3.1: obu_size = sz - 1 - obu_extension_flag, sz = len.
-        size = len - hdr_size;
-    }
-    var o = dr_alloc(56);
+    var o = dr_alloc(56);   # 56 bytes: an Av1Obu record
     if (o == 0) {
         store64(out_err, DR_ERR_OOM);
         return 0;
     }
-    store64(o, type);
-    store64(o + 8, ext);
-    store64(o + 16, tid);
-    store64(o + 24, sid);
-    store64(o + 32, has_size);
-    store64(o + 40, size);
-    store64(o + 48, hdr_size);
+    dr_copy(o, &tmp, 56);
     return o;
 }
 
@@ -254,7 +263,7 @@ fn av1_obu_type_name(type): i64 {
 # or 0 on negative len / allocation failure.
 fn av1_obu_iter_init(buf, len): i64 {
     if (len < 0) { return 0; }
-    var it = dr_alloc(40);
+    var it = dr_alloc(96);   # 96 bytes: the Av1ObuIter, its Av1Obu record embedded
     if (it == 0) { return 0; }
     store64(it, buf);
     store64(it + 8, len);
@@ -284,7 +293,8 @@ fn av1_obu_iter_pos(it): i64 { return load64(it + 16); }
 
 # Av1Obu record of the last OBU yielded (0 before the first yield) —
 # for temporal_id / spatial_id / has_size beyond the three outs of
-# av1_obu_next.
+# av1_obu_next. It is the iterator's own record, refilled by the next
+# yield: read it before calling av1_obu_next again.
 fn av1_obu_iter_obu(it): i64 { return load64(it + 32); }
 
 # Advance to the next OBU. On success stores:
@@ -304,9 +314,9 @@ fn av1_obu_next(it, out_type, out_off, out_size): i64 {
     var pos = load64(it + 16);
     if (pos == len) { return AV1_OBU_END; }
     var buf = load64(it);
-    var perr = 0;
-    var o = av1_obu_parse_header(buf + pos, len - pos, &perr);
-    if (o == 0) {
+    var o = it + 40;   # the embedded record: the walk allocates nothing
+    var perr = av1_obu_header_read(buf + pos, len - pos, o);
+    if (perr != DR_OK) {
         store64(it + 24, perr);
         return perr;
     }

@@ -247,6 +247,48 @@ fn test_grain_noop() {
     return 0;
 }
 
+# The stripe buffers (0.8.12): sized geometrically, and only for the planes the frame has. They were re-made at every
+# width increase — six buffers of 34 x (w + 64) i64, kept, the old ones abandoned, mono included — so one context fed
+# frames of growing width held 1632 x sum(w + 64) bytes: 80 MB for the 256 one-row widths below, ~220 GB to 16384.
+# A reused context must give exactly what a fresh one gives.
+fn test_grain_stripe_growth() {
+    var g = gt_params(707, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);   # lag 0, one luma point
+    var srcs = alloc(257 * 8);   # 257 i64: the w x 1 mono sources, made first so only the applies are counted
+    var w = 1;
+    while (w <= 256) { store64(srcs + (w * 8), gt_frame(w, w, 1, 1, 1, 8, 1, 0)); w = w + 1; }
+    var gc = av1_grain_ctx_new();
+    var err = 0;
+    var g0 = dr_alloc_global_bytes();
+    var bad = 0;
+    var out = 0;
+    w = 1;
+    while (w <= 256) {
+        out = av1_grain_apply(gc, g, 2, load64(srcs + (w * 8)), &err);
+        if ((out == 0) || (err != DR_OK)) { bad = bad + 1; }
+        w = w + 1;
+    }
+    var taken = dr_alloc_global_bytes() - g0;
+    assert_eq(bad, 0, "256 growing mono frames through one context");
+    # two stripe buffers (mono) of a doubling width 65, 130, 260, 520: 34 x 8 x 2 x 975 = 530,400 bytes; the output
+    # frames (one per width, outside a pool) another ~117 KB
+    assert_lt(taken, 1000000, "...took under 1 MB (was 1632 x sum(w + 64) = 80 MB)");
+    var dr = gt_plane_digest(out, 0, 256, 1);
+    var gf = av1_grain_ctx_new();
+    var fresh = av1_grain_apply(gf, g, 2, load64(srcs + (256 * 8)), &err);
+    assert_eq(gt_plane_digest(fresh, 0, 256, 1), dr, "the reused (regrown) context's output = a fresh context's");
+    # a colour frame after only mono ones: the chroma stripes are made then
+    var g3 = gt_params(808, 2, 4, 3, 2, 0, 2, 1, 0, 1, 0, 0);
+    var c = gt_frame(31, 40, 36, 1, 1, 8, 0, 0);
+    var o3 = av1_grain_apply(gc, g3, 2, c, &err);
+    assert_eq(err, DR_OK, "a 4:2:0 frame through the mono-grown context");
+    var gfc = av1_grain_ctx_new();
+    var f3 = av1_grain_apply(gfc, g3, 2, c, &err);
+    assert_eq(gt_plane_digest(o3, 0, 40, 36), gt_plane_digest(f3, 0, 40, 36), "...its luma = a fresh context's");
+    assert_eq(gt_plane_digest(o3, 1, 20, 18), gt_plane_digest(f3, 1, 20, 18), "...its Cb");
+    assert_eq(gt_plane_digest(o3, 2, 20, 18), gt_plane_digest(f3, 2, 20, 18), "...its Cr");
+    return 0;
+}
+
 # ---- the parser (5.9.30 / 6.8.20) ----
 fn gt_seq(mono, subx, suby): i64 {
     var s = alloc(AV1_SEQ_SIZE);
@@ -497,6 +539,7 @@ fn main() {
     test_group("synthesis fixtures (7.18.3)");
     test_grain_fixtures();
     test_grain_noop();
+    test_grain_stripe_growth();
     test_group("film_grain_params (5.9.30 / 6.8.20)");
     test_grain_parse();
     test_grain_seq_mc();
