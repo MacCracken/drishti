@@ -634,6 +634,15 @@ fn test_ec_oneshot() {
     assert_eq(dr_alloc_global_bytes() - g, 0, "...nothing taken");
     ec_oneshot_case(0, "one encoder, each picture forced a key frame: av1_encode_keyframe's temporal units");
     ec_oneshot_case(AV1ENC_DECIDE_ALL, "...deciding every key frame decision");
+    # what one call keeps, pinned so docs/api.md's figure cannot drift from the code (about 1.7 MB at 16x16 deciding
+    # nothing at 0.8.12: 1,654,440 bytes measured; 1,916,272 at 0.8.11): after one warm-up call, under 1.8 MB
+    var wsrc = ec_pic(16, 16, 3, 1, 1, 8, 0, 5);
+    av1_encode_keyframe(wsrc, 100, 3, 0, 0, &n, &rec, &err);
+    g = dr_alloc_global_bytes();
+    assert_neq(av1_encode_keyframe(wsrc, 100, 3, 0, 0, &n, &rec, &err), 0, "a 16x16 one-shot key frame codes");
+    var kept = dr_alloc_global_bytes() - g;
+    assert(kept < 1800000, "...and keeps under 1.8 MB (docs/api.md: about 1.7 MB)");
+    assert(kept > 1000000, "...and a whole encoder, over 1 MB (docs/api.md: the call keeps its encoder)");
 }
 
 # 0.8.12 P(-1) ENC-5: THE ONE-TILE LIMIT IS IN SUPERBLOCKS. av1_fh_init_key codes one tile, so it refuses (UNSUPPORTED)
@@ -1456,6 +1465,33 @@ fn test_ec_decide_refusals() {
     return 0;
 }
 
+# av1_encoder_encode_ivf checks the whole clip before coding (0.8.12, the fresh review's REV-ENC-4): a picture refused
+# after the first used to end the call with the pictures before it coded and referenced but never returned, and the
+# rate controller left told the clip's length. A sample of 256 in an 8-bit picture: the first, then the second.
+fn test_ec_clip_refused_whole() {
+    var bad = 0;
+    while (bad < 3) {
+        var err = 0;
+        var e = av1_encoder_new(100, AV1ENC_BLOCK_8X8, 0, 0, &err);
+        av1_encoder_set_bitrate(e, 50000, 30, 1);
+        av1_encoder_set_rc(e, AV1ENC_RC_VBR);
+        var srcs = alloc(3 * 8);   # 3 picture pointers
+        var k = 0;
+        while (k < 3) {
+            var pic = ec_pic(16, 16, 3, 1, 1, 8, 0, 11 + k);
+            if (k == bad) { dr_frame_set(pic, 0, 5, 7, 256); }
+            store64(srcs + (k * 8), pic);
+            k = k + 1;
+        }
+        var n = 0;
+        assert_eq(av1_encoder_encode_ivf(e, srcs, 3, &n, 0, &err), 0, "a clip with a sample above 8 bits: refused");
+        assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+        assert_eq(av1_encoder_count(e), 0, "...before any picture is coded (the second's too)");
+        assert_eq(load64(load64(e + AV1E_RCS) + AV1RC_LEFT), 0, "...and the controller not told the clip's length");
+        bad = bad + 1;
+    }
+    return 0;
+}
 fn main() {
     alloc_init();
     # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
@@ -1501,6 +1537,7 @@ fn main() {
     test_ec_sample_range();
     test_group("0.8.12 P(-1): the one-shot calls refuse before making an encoder; one encoder for many key frames");
     test_ec_oneshot();
+    test_ec_clip_refused_whole();
     test_group("0.8.12 P(-1): the one-tile limit, in superblocks (5.9.15), at its edges");
     test_ec_tile_area();
     test_group("mode decision (0.8.7): decided encodes decode to their reconstruction, lossless to the source");

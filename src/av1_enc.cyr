@@ -6340,7 +6340,7 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
 # av1_encoder_encode give them.
 # THE ONE-SHOT CALLS' COST (0.8.12 P(-1)): this, av1_encode_ivf and av1_encode_keyframe_ivf each make an encoder of
 # their own, and drishti's allocator reclaims nothing (MEMORY above; ADR 0003), so every call keeps a whole encoder's
-# working set — about 1.9 MB at 16x16, 3.5 MB at 352x288 deciding nothing — besides its output. A call refused for
+# working set — about 1.7 MB at 16x16, 3.2 MB at 352x288 deciding nothing — besides its output. A call refused for
 # its arguments (no picture) is refused before the encoder is made, and takes nothing. A caller coding many pictures
 # makes one encoder and calls av1_encoder_force_key before each av1_encoder_encode: the same temporal units, byte for
 # byte, from one encoder's settled memory (tests/av1_enc.tcyr).
@@ -6369,12 +6369,43 @@ fn av1_encode_ivf(srcs, count, base_q_idx, block_size, sb128, decide, out_len, o
 # av1_encode_ivf through an encoder the caller made and set up (av1_encoder_set_qindex, av1_encoder_set_rc): its next
 # count pictures, which should be its first (the file's header takes the first's size, and a decoder starts at a key
 # frame, which the first is).
+# 1 when every picture of a clip could be coded as far as its arguments go (0.8.12, the fresh review's REV-ENC-4):
+# present, every sample in its bit depth (av1_enc_samples_ok), and the format of the encoder's sequence once it has
+# one, else the first picture's. A picture refused after the first used to end the clip with the pictures before it
+# coded, referenced and never returned; the whole clip is refused before anything is coded instead.
+fn av1_enc_clip_ok(e, srcs, count): i64 {
+    var first = load64(srcs);
+    if (first == 0) { return 0; }
+    var s = load64(e + AV1E_SEQ);
+    if (load64(e + AV1E_COUNT) == 0) { s = 0; }
+    var k = 0;
+    while (k < count) {
+        var src = load64(srcs + (k * 8));
+        if (src == 0) { return 0; }
+        if (av1_enc_samples_ok(src) == 0) { return 0; }
+        if (s != 0) {
+            if (av1_enc_same_format(s, src) == 0) { return 0; }
+        } else {
+            if ((dr_frame_width(src) != dr_frame_width(first)) || (dr_frame_height(src) != dr_frame_height(first))
+              || (dr_frame_bit_depth(src) != dr_frame_bit_depth(first))
+              || (dr_frame_num_planes(src) != dr_frame_num_planes(first))) {
+                return 0;
+            }
+            if ((dr_frame_num_planes(src) > 1) && ((dr_frame_subx(src) != dr_frame_subx(first))
+                || (dr_frame_suby(src) != dr_frame_suby(first)))) {
+                return 0;
+            }
+        }
+        k = k + 1;
+    }
+    return 1;
+}
 fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
     store64(out_len, 0);
     store64(out_err, DR_OK);
     if ((e == 0) || (srcs == 0) || (count < 1)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     var first = load64(srcs);
-    if (first == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
+    if (av1_enc_clip_ok(e, srcs, count) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     var iw = dr_ivf_writer_init(DR_FOURCC_AV01, dr_frame_width(first), dr_frame_height(first), 30, 1);
     if (iw == 0) { store64(out_err, DR_ERR_OOM); return 0; }
     # a rate controller not told the clip's length plans to its end (only a controller counts the pictures down)

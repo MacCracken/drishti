@@ -37,7 +37,7 @@ item. These rules exist so no arc does that again.
 | Arc | Owner | Target | Charter | Releases |
 |-----|-------|--------|---------|----------|
 | **0.7.x** | **AV1** | decode conformance-clean on the gate — **closed** | — | 0.7.0–0.7.131 (history) |
-| **0.8.x** | **AV1** | decode + encode → 100% — **closed** | replaces dav1d + rav1e | 0.8.0–0.8.11 |
+| **0.8.x** | **AV1** | decode + encode → 100% — **closed** | replaces dav1d + rav1e | 0.8.0–0.8.11, then 0.8.12 (the P(-1) pass, the user's decision) |
 | **0.9.x** | **H.264/AVC** | decode + encode → 100% | replaces openh264 | — |
 | **0.10.x** | **H.265/HEVC** | decode → 100% | replaces libde265 (encode out of charter) | — |
 | **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | — |
@@ -182,8 +182,9 @@ close decode, and six build the encoder.
 > --rt --cpu-used=8`; against rav1e at its default speed, −17.29% / −45.18% ([`docs/benchmarks.md`](../benchmarks.md)).
 >
 > **What is NOT done, or NOT measured — stated so that nothing above reads as more than it is:**
-> - **Speed.** Nothing is optimized. On one thread drishti decodes at 240–302 times dav1d's CPU time and, deciding
->   everything, encodes at about a thousand to 2,600 times `aomenc --good`'s ([`docs/benchmarks.md`](../benchmarks.md)).
+> - **Speed.** One optimization pass (0.8.12: decode five to six and a half times fewer instructions than 0.8.11,
+>   encode two to two and a half), held bit-exact. On one thread drishti decodes at 36–40 times dav1d's CPU time and,
+>   deciding everything, encodes at 550 to 1,400 times `aomenc --good`'s ([`docs/benchmarks.md`](../benchmarks.md)).
 >   It has no threads and no SIMD.
 > - **The encoder's frame structure:** pictures in display order; no hierarchical GOP, no alt-ref, no lookahead. A
 >   `--lag-in-frames`-style lookahead was planned for 0.8.10 "if RC needs it", and not built. Told the clip's length,
@@ -254,7 +255,11 @@ alternative, one mode-decision heuristic per release, is exactly what produced 1
 batch overruns, its overflow moves to a LATER batch, and the line still closes at 0.8.11. Going
 past 0.8.11 is the user's decision, recorded in the CHANGELOG. **The user took it once, on 2026-12-12:
 0.8.12 is a final P(-1) pass over the closed line** (audit, hardening, refactor, optimization, and the
-repairs), changing no stream drishti decodes or codes.
+repairs). Every valid stream decodes to the same frames as at 0.8.11 and every encode of a valid picture codes the
+same bytes. What changed: what the decoder and the encoder refuse (the encoder's contract in `docs/api.md`:
+out-of-depth samples, rate targets over 2^40 bits a picture, the writers' out-of-range values,
+`av1_encoder_encode_ivf`'s whole-clip check), what the decoder keeps in memory, the core's frame and allocation caps,
+the other families' header-layer fixes, and how fast both lanes run.
 
 **Where the old plan's releases went**, so references to them in the CHANGELOG and `state.md`
 still resolve:

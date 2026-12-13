@@ -852,10 +852,10 @@ fn test_decoder_sequence_change() {
     var g = av1_decoder_decode(d4, tb2, lb2, oe);
     assert_eq(load64(oe), DR_OK, "...and its inter frame after it");
     if (g != 0) { assert_eq(dr_frame_width(g), 64, "...at the new sequence's 64x64"); }
-    # a changed sequence header while a frame waits for its tile groups: AV1_ERR_BAD_SEQ (dav1d drops the frame
-    # header, libaom: "Corrupt frame"). The reduced-still 128x64 header with max_frame_width_minus_1 127 -> 63: bit 27
-    # (bits 0-17: profile 3, still 1, reduced 1, level 5, the two bit counts 4 + 4; then the width's 16 bits, MSB
-    # first, so value bit 6 (64) is bit 18 + 9).
+    # a changed sequence header while a frame waits for its tile groups: the frame is dropped (dav1d drops the frame
+    # header; libaom: "Corrupt frame" for the unit, then the new sequence). The reduced-still 128x64 header with
+    # max_frame_width_minus_1 127 -> 63: bit 27 (bits 0-17: profile 3, still 1, reduced 1, level 5, the two bit
+    # counts 4 + 4; then the width's 16 bits, MSB first, so value bit 6 (64) is bit 18 + 9).
     var slen = 0;
     var rseq = dpb_build_seq(&slen);
     var rseq64 = dpb_bit(rseq, slen, 27, 0);
@@ -871,7 +871,17 @@ fn test_decoder_sequence_change() {
     dpb_obus_wrap(cbw, AV1_OBU_SEQUENCE_HEADER, rseq64, slen);
     var cn = dr_bw_flush(cbw);
     assert_eq(av1_decoder_decode(d5, dr_bw_buf(cbw), cn, oe), 0, "...then a changed sequence header: no frame");
-    assert_eq(load64(oe), AV1_ERR_BAD_SEQ, "...AV1_ERR_BAD_SEQ: the sequence cannot change under a pending frame");
+    # the change is adopted and the waiting frame dropped, as dav1d drops it (0.8.12's first form refused the change,
+    # AV1_ERR_BAD_SEQ, and with it every later unit, where libaom and dav1d recover at the next key frame: REV-DEC-3)
+    assert_eq(load64(oe), DR_OK, "...DR_OK: the waiting frame is dropped");
+    var tgu = dec_unit(rseq, slen, fhb, flen, tile, tlen, 0, 0, 1);
+    assert_eq(av1_decoder_decode(d5, load64(tgu), load64(tgu + 8), oe), 0, "...its tile group then: no frame");
+    assert_eq(load64(oe), DR_ERR_BAD_HEADER, "...DR_ERR_BAD_HEADER: a tile group with no frame header");
+    # recovery: the frame's tile group lost, a new coded video sequence after it decodes (libaom and dav1d decode it)
+    var d6 = av1_decoder_new(0);
+    av1_decoder_decode(d6, load64(u5), load64(u5 + 8), oe);
+    assert_neq(av1_decoder_decode(d6, tb1, lb1, oe), 0, "a frame left waiting, then a new sequence's key frame: shown");
+    assert_eq(load64(oe), DR_OK, "...DR_OK");
     var ps64 = av1_seq_parse(rseq64, slen, &pse);
     assert_eq(av1_seq_width(ps64), 64, "(the changed header is the 64-wide one)");
     return 0;
@@ -880,14 +890,16 @@ fn test_decoder_sequence_change() {
 # FRAME, every 64x64 superblock one skip DC_PRED block (as tests/av1_hdrw.tcyr's hw_dc_tile: each sample decodes to
 # 128). show 0 makes it a hidden key frame (show_frame 0, showable_frame 1, refresh_frame_flags 255). Length at
 # *out_len; 0 when a writer refuses.
-fn dpb_key_unit(w, h, show, out_len): i64 {
+fn dpb_key_unit(w, h, show, out_len): i64 { return dpb_key_unit_r(w, h, show, 255, out_len); }
+# ...a hidden one refreshing the slots of `refresh` alone (a shown key frame refreshes all eight: 7.20)
+fn dpb_key_unit_r(w, h, show, refresh, out_len): i64 {
     var e = 0;
     var s = av1_seq_init(w, h, 8, 0, 1, 1, &e);
     var fh = av1_fh_init_key(s, 40, &e);
     if (show == 0) {
         store64(fh + AV1FH_SHOW_FRAME, 0);
         store64(fh + AV1FH_SHOWABLE_FRAME, 1);
-        store64(fh + AV1FH_REFRESH_FRAME_FLAGS, 255);
+        store64(fh + AV1FH_REFRESH_FRAME_FLAGS, refresh);
     }
     var frame = dr_frame_new(w, h, 3, 1, 1, 8, 8, &e);
     var tile = av1_tile_new(frame, av1_fh_mi_cols(fh), av1_fh_mi_rows(fh), av1_fh_base_q_idx(fh),
@@ -939,8 +951,81 @@ fn test_decoder_sequence_change_hidden_key() {
     var ta1 = dpb_tu(ivfa, na, 0, &la1);
     var d1 = av1_decoder_new(0);
     assert_neq(av1_decoder_decode(d1, ta1, la1, oe), 0, "a 128x64 key frame decodes");
-    assert_eq(av1_decoder_decode(d1, hk, hn, oe), 0, "a changed sequence, then a HIDDEN key frame: no frame");
-    assert_eq(load64(oe), AV1_ERR_BAD_FRAME, "...AV1_ERR_BAD_FRAME: show_frame must be 1");
+    # a hidden key frame starts the new sequence: libaom checks frame_type alone and dav1d decodes it (0.8.12's first
+    # form refused it, the fresh review's REV-DEC-1, which libaom's invalid-oss-fuzz-10117 unit 2 shows)
+    assert_eq(av1_decoder_decode(d1, hk, hn, oe), 0, "a changed sequence, then a HIDDEN key frame: nothing shown");
+    assert_eq(load64(oe), DR_OK, "...DR_OK: it starts the new sequence");
+    assert_eq(av1_decoder_count(d1), 2, "...decoded");
+    var se = alloc(1);
+    store8(se, 0x88);   # show_existing_frame 1, frame_to_show_map_idx 0, trailing bits
+    var sbw = dr_bw_init(16);
+    dpb_obus_wrap(sbw, AV1_OBU_TEMPORAL_DELIMITER, 0, 0);
+    dpb_obus_wrap(sbw, AV1_OBU_FRAME_HEADER, se, 1);
+    var sn = dr_bw_flush(sbw);
+    var shown = av1_decoder_decode(d1, dr_bw_buf(sbw), sn, oe);
+    assert_neq(shown, 0, "...and show_existing_frame then shows it");
+    if (shown != 0) { assert_eq(dr_frame_width(shown), 64, "...the new sequence's 64x64"); }
+    # the rule itself, frame type by frame type (av1_decoder_new_cvs_ok on a header record): after a change, a key
+    # frame shown or hidden and an intra-only frame start the new sequence (dav1d decodes an intra-only one there;
+    # libaom refuses it, and drishti decodes as dav1d does), an inter or switch frame and show_existing_frame cannot
+    var rd = av1_decoder_new(0);
+    var rfh = alloc(AV1FH_SIZE);   # AV1FH_SIZE bytes: a frame header record, every field 0
+    memset(rfh, 0, AV1FH_SIZE);
+    assert_eq(av1_decoder_new_cvs_ok(rd, rfh), 1, "no change: any frame may come");
+    var ft = 0;
+    while (ft < 4) {   # KEY 0, INTER 1, INTRA_ONLY 2, SWITCH 3
+        store64(rd + AV1DEC_SEQCHG, 1);
+        store64(rfh + AV1FH_FRAME_TYPE, ft);
+        var want = 0;
+        if ((ft == AV1_KEY_FRAME) || (ft == AV1_INTRA_ONLY_FRAME)) { want = 1; }
+        assert_eq(av1_decoder_new_cvs_ok(rd, rfh), want, "after a change: a key or intra-only frame starts it");
+        assert_eq(load64(rd + AV1DEC_SEQCHG), 1 - want, "...and only one that starts it clears the change");
+        ft = ft + 1;
+    }
+    store64(rd + AV1DEC_SEQCHG, 1);
+    store64(rfh + AV1FH_FRAME_TYPE, AV1_KEY_FRAME);
+    store64(rfh + AV1FH_SHOW_EXISTING, 1);
+    assert_eq(av1_decoder_new_cvs_ok(rd, rfh), 0, "...show_existing_frame cannot, even of a key frame");
+    # the change forgot every reference slot: the old sequence's inter frame after the new sequence's hidden key
+    # frame names... the slots the key frame refilled (255), so take a decoder whose change is followed by nothing
+    var d3 = av1_decoder_new(0);
+    av1_decoder_decode(d3, ta1, la1, oe);
+    var r3 = load64(d3 + AV1DEC_REFS);
+    assert_eq(load64(r3 + AV1REF_HELD), 1, "a key frame filled slot 0");
+    av1_decoder_seq_change(d3);
+    var held = 0;
+    var i = 0;
+    while (i < 8) { held = held + load64(r3 + AV1REF_HELD + (i * 8)); i = i + 1; }
+    assert_eq(held, 0, "a sequence change forgets every slot");
+    assert_eq(av1_dpb_count(load64(d3 + AV1DEC_DPB)), 0, "...and every slot's frame (the DPB empty)");
+    # the frames too, not the records alone (libaom's reset_frame_buffers empties the map, dav1d unrefs): after the
+    # change, a hidden key frame refreshing slot 0 alone, then show_existing_frame of slot 3, which the OLD sequence's
+    # key frame filled. Refused (libaom: "Buffer does not contain a decoded frame"), never the old picture; the first
+    # form of the change kept the frames, and showed the 128x64 key frame of the sequence before.
+    var kn = 0;
+    var k1 = dpb_key_unit_r(64, 64, 0, 1, &kn);
+    assert_neq(k1, 0, "the writers build a hidden key frame refreshing slot 0 alone");
+    var d5 = av1_decoder_new(0);
+    assert_neq(av1_decoder_decode(d5, ta1, la1, oe), 0, "a 128x64 key frame fills every slot");
+    assert_eq(av1_decoder_decode(d5, k1, kn, oe), 0, "a changed sequence, then that hidden key frame: nothing shown");
+    assert_eq(load64(oe), DR_OK, "...DR_OK: it starts the new sequence");
+    assert_eq(av1_dpb_count(load64(d5 + AV1DEC_DPB)), 1, "...one slot holds a frame: the new sequence's, in slot 0");
+    var s3 = alloc(1);
+    store8(s3, 0xB8);   # show_existing_frame 1, frame_to_show_map_idx 3 (011), trailing bits 1 000
+    var s3w = dr_bw_init(16);
+    dpb_obus_wrap(s3w, AV1_OBU_TEMPORAL_DELIMITER, 0, 0);
+    dpb_obus_wrap(s3w, AV1_OBU_FRAME_HEADER, s3, 1);
+    var s3n = dr_bw_flush(s3w);
+    assert_eq(av1_decoder_decode(d5, dr_bw_buf(s3w), s3n, oe), 0, "...then show_existing_frame of slot 3: none");
+    assert_eq(load64(oe), DR_ERR_BAD_HEADER, "...DR_ERR_BAD_HEADER: the slot is empty");
+    # and slot 0, which the new sequence filled, shows (the control)
+    var d6 = av1_decoder_new(0);
+    av1_decoder_decode(d6, ta1, la1, oe);
+    av1_decoder_decode(d6, k1, kn, oe);
+    var g6 = av1_decoder_decode(d6, dr_bw_buf(sbw), sn, oe);
+    assert_neq(g6, 0, "control: show_existing_frame of slot 0 shows the new sequence's frame");
+    if (g6 != 0) { assert_eq(dr_frame_width(g6), 64, "...64x64"); }
+    assert_eq(load64(d3 + AV1DEC_SEQCHG), 1, "...and marks the change");
     return 0;
 }
 # ---- frames of growing size (0.8.12, PARSE-7 / RECON-1) ----

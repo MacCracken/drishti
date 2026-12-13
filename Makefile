@@ -66,8 +66,8 @@ bench: check-lib-wiring
 
 .PHONY: bench-codecs
 # drishti against dav1d and aomdec (decode) and aomenc and rav1e (encode), speed and compression: the figures in
-# docs/benchmarks.md. About 22 minutes on 16 threads; needs those tools, SvtAv1EncApp, ffmpeg and the published
-# vectors in build/vectors (make conformance fetches them).
+# docs/benchmarks.md. About 4 minutes on 16 threads (22 at 0.8.11); needs those tools, SvtAv1EncApp, ffmpeg and the
+# published vectors in build/vectors (make conformance fetches them).
 bench-codecs:
 	@scripts/bench.py
 
@@ -94,7 +94,8 @@ QUALITY_FILES = src/*.cyr programs/*.cyr tests/*.tcyr tests/*.fcyr tests/*.bcyr
 lint:
 	@fail=0; \
 	for f in $(QUALITY_FILES); do \
-		out=$$($(CYRIUS) lint $$f 2>&1); echo "$$out"; \
+		out=$$($(CYRIUS) lint $$f 2>&1); st=$$?; echo "$$out"; \
+		[ $$st -eq 0 ] || { echo "lint: $$f exits $$st (it does not parse, so it was not linted)"; fail=1; }; \
 		echo "$$out" | grep -qE '^\s*warn ' && fail=1; \
 		echo "$$out" | grep -qE '^[1-9][0-9]* untracked deferrals' && fail=1; \
 	done; \
@@ -110,7 +111,8 @@ dup-check:
 fmt-check:
 	@# cyrius 6.x's `fmt <file> --check` reports formatting via the EXIT
 	@# CODE only (0 = clean, non-zero = needs fmt). The file goes BEFORE
-	@# the --check flag.
+	@# the --check flag. It exits 0 on a file that does not parse: `make
+	@# lint` is the parse gate (it fails on lint's exit status, 0.8.12).
 	@fail=0; \
 	for f in $(QUALITY_FILES); do \
 		if ! $(CYRIUS) fmt $$f --check > /dev/null 2>&1; then \

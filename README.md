@@ -8,7 +8,7 @@ repo, codec families as flat modules behind a single distlib bundle.
 
 | Family | Lanes | Replaces | Modules |
 |--------|-------|----------|---------|
-| **AV1** | decode + encode | dav1d + rav1e | 44 × `src/av1_*.cyr` — **closed at 0.8.11.** **`make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped** over both lanes. Decode: every gated frame bit-exact against libaom's `aomdec` (its lightfield decoder for tile lists), with dav1d as a tie-break. Encode: every picture and clip drishti codes decodes in `aomdec` and dav1d to exactly drishti's reconstruction |
+| **AV1** | decode + encode | dav1d + rav1e | 44 × `src/av1_*.cyr` — **closed at 0.8.11, audited and optimized at 0.8.12.** **`make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped** over both lanes. Decode: every gated frame bit-exact against libaom's `aomdec` (its lightfield decoder for tile lists), with dav1d as a tie-break. Encode: every picture and clip drishti codes decodes in `aomdec` and dav1d to exactly drishti's reconstruction |
 | **H.264/AVC** | decode + encode | openh264 | `src/h264_nal.cyr`, `src/h264_ps.cyr` — bitstream/header layer |
 | **H.265/HEVC** | decode only | libde265 | `src/h265_nal.cyr`, `src/h265_ps.cyr` — bitstream/header layer |
 | **VP8/VP9** | decode + encode | libvpx | `src/vpx_bool.cyr`, `src/vp8.cyr`, `src/vp9.cyr` — bitstream/header layer |
@@ -21,7 +21,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/ivf.cyr`, `src/frame.cyr`):
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 and the shared YUV frame buffer.
 
-## Status — 0.8.11: AV1 is closed
+## Status — 0.8.12: AV1 is closed, audited and optimized
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -41,14 +41,20 @@ the deblocking levels by SSE and global motion by libaom's estimate, as libaom's
 but intra block copy and scene cuts, on the acceptance clips it is **+3.77% and −7.25% BD-rate against
 `aomenc --good --cpu-used=8`** and **−17.29% and −45.18% against rav1e** at its default speed.
 
-**Not fast.** On one thread drishti decodes at 240 to 302 times dav1d's CPU time, and encodes, deciding all of that,
-at about a thousand to 2,600 times aomenc's: nothing is optimized, and there are no threads and no SIMD. The encoder's
-other limits (display order with no lookahead, one tile, no primary reference frame, inter frames at the largest
-transform, no block under 8x8), and everything else not done or not measured, are listed under **HONEST STATUS** in
-[`docs/development/roadmap.md`](docs/development/roadmap.md), which also says why no "% done" is printed.
+**Audited.** 0.8.12 ran the first-party P(-1) pass over the closed line: 98 findings (88 from the audit, 9 from a
+fresh review of its repairs, 1 from a check of the cut). 95 are repaired, each code repair with a test that failed
+first; one is left as the user's decision, and two were left unchanged, one by design and one as measured too small
+to matter. The report: [`docs/audit/2026-12-12-audit.md`](docs/audit/2026-12-12-audit.md).
 
-**Gates at 0.8.11:** `make test` 61 suites, 40,646 assertions; `make fuzz` 7,434 assertions over five harnesses; `make conformance`
-9311 matched / 0 known-gap / 0 regressed / 0 skipped.
+**Not fast.** On one thread drishti decodes at 36 to 40 times dav1d's CPU time, and encodes, deciding all of that,
+at 550 to 1,400 times aomenc's. 0.8.12 made one optimization pass (decode five to six and a half times fewer
+instructions than 0.8.11, encode two to two and a half, every stream bit-exact); there are no threads and no SIMD.
+The encoder's other limits (display order with no lookahead, one tile, no primary reference frame, inter frames at
+the largest transform, no block under 8x8), and everything else not done or not measured, are listed under **HONEST
+STATUS** in [`docs/development/roadmap.md`](docs/development/roadmap.md), which also says why no "% done" is printed.
+
+**Gates at 0.8.12:** `make test` 62 suites, 43,116 assertions; `make fuzz` 7,439 assertions over six harnesses;
+`make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped.
 
 The other three families are at their 0.7.0 baseline, the bitstream and header layer:
 - **H.264** — Annex-B scan, NAL headers, emulation prevention both ways, the SPS through
@@ -60,7 +66,8 @@ The other three families are at their 0.7.0 baseline, the bitstream and header l
   a byte-exact writer, the VP9 uncompressed header.
 
 The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0.7.x** (a conformance-clean decoder)
-and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean). Next **0.9.x** is
+and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
+audit and optimization pass). Next **0.9.x** is
 H.264, then **0.10.x** H.265 and **0.11.x** VP8/VP9, a cross-family **audit** arc (0.12.x) and a
 **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full plan:
 [`docs/development/roadmap.md`](docs/development/roadmap.md).

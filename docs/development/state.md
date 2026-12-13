@@ -6,12 +6,32 @@
 
 ## Version
 
-**0.8.12 — in progress** (from 2026-12-12). **Past AV1's dozen, by the user's decision:** a final P(-1) pass over the
+**0.8.12** — cut 2026-12-13. **Past AV1's dozen, by the user's decision:** a final P(-1) pass over the
 closed AV1 line (the first-party standard's audit, hardening, refactor and optimization sweep) before the H.264 arc.
 The audit: seven auditors in worktrees of their own (stream parse and the decoder API, block decode, reconstruction
 and post-filters, the encoder and its API, the shared core and the other families' parsers, refactor and test quality,
 measured optimization), then two refuting verifiers: 88 findings, all confirmed (1 critical, 5 high, 20 medium, 62
-low), repaired in bites, each regression test failing on the unrepaired code first. Bites, newest first:
+low), repaired in bites, each code repair's regression test failing on the unrepaired code first. The report:
+[`docs/audit/2026-12-12-audit.md`](../audit/2026-12-12-audit.md). Bites, newest first (each committed as it landed,
+under the user's 0.8.11 permission; the user tags):
+- **Gates at the cut:** make test 62 suites, 43,116 assertions (+2,470 since 0.8.11), 268 s; fuzz 7,439 over six
+  harnesses (+5); bench / vet / lint (133 targets) / fmt-check / version-check / dist-check / dup-check exit 0; dist
+  stamped 0.8.12; all seven programs build; the decode check (242 published vectors + 49 streams + 3 natural) on
+  every frame; conformance on the final code 9311/0/0/0 in 50 minutes, 16 cases at a time (126 at 0.8.11);
+  bench-codecs every check held (run before REV-DEC-5's repair, which none of its streams reaches). Four passes: the
+  first two failed fmt-check, test (two stale tests) and lint (a long comment); the third was clean until the docs
+  check found REV-DEC-5; after its repair, conformance and every gate again.
+- Bite 8 (the cut), **the fresh review's repairs**: two reviewers with none of the audit's conclusions, each followed
+  by a refuting verifier, found 9 (REV-DEC-1..4, REV-ENC-1..5; the audit's own ENC-n are other findings), all
+  repaired, and a check of the cut's docs against the code a tenth (REV-DEC-5). A changed sequence header no longer
+  has to start at a shown key frame (bite 3's rule, which refused streams libaom and dav1d both decode): any key
+  frame, or an intra-only frame, starts the new sequence, and the change forgets every reference slot, its record
+  and its frame (REV-DEC-5: the first repair kept the frames, so `show_existing_frame` of a slot the new sequence had
+  not refilled showed the old sequence's picture); a frame waiting for its tile groups is dropped, not latched as
+  `AV1_ERR_BAD_SEQ`. The invalid-stream gate scores a unit libaom decodes (`.res` 0) that drishti refuses, up to
+  libaom's first failing unit, as REGRESSED. `scripts/dup-check.sh` parses enums by brace; `make lint` fails on
+  lint's exit status; `av1_encoder_encode_ivf` checks the whole clip before coding; the inter suite's children have
+  alarms.
 - Bite 7, **the second optimization round**: prediction (MC kernel and gather, warp, scaled MC, superres, intra),
   entropy and coefficients (a windowed symbol decoder, contexts once a block, u16 pre-carry, a byte-step bit
   writer), frame-level (the motion field once a frame, `dr_fill` for byte-loop memsets, the encoder's CDEF search
@@ -47,7 +67,7 @@ low), repaired in bites, each regression test failing on the unrepaired code fir
   version / distlib --check OK.
 - Bite 1, **the loop filters and the inverse transform** (CDEF, loop restoration, deblocking, the 2D inverse
   transform, rewritten exact): decode takes 2.93-3.88x fewer instructions on the natural 352x288 streams; held by
-  three new spec-literal ports (`scripts/refs/loopfilters_ref.py`, `itx_ref.py`) driving the production functions;
+  two new spec-literal ports (`scripts/refs/loopfilters_ref.py`, `itx_ref.py`) driving the production functions;
   the LR and deblocking coverage guards; `scripts/profile.py`, a ptrace sampling profiler over `CYRIUS_SYMS`. Gates:
   make test 61 suites 41,265; fuzz 7,434; lint / fmt / vet / version / distlib --check / bench OK; the 242 published
   vectors + 49 streams bit-exact.
@@ -2038,19 +2058,23 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,434 assertions** over five harnesses (the container/VLC layer, the AV1 decode path, mutated
-  real streams, the header writers, the encoder), no crash/hang, all exits known codes
+- `make fuzz` — **7,439 assertions** over six harnesses (the container/VLC layer, the AV1 decode path, mutated
+  real streams, the header writers, the encoder, and the H.264 / H.265 / VP8 / VP9 parsers since 0.8.12), no
+  crash/hang, all exits known codes
 - `make bench` — bitreader/VLC numbers in CHANGELOG
 - `make bench-codecs` — drishti against dav1d, aomdec, aomenc and rav1e: speed and compression
-  ([`docs/benchmarks.md`](../benchmarks.md), 0.8.11)
-- `make fmt-check` — exit 0; `make lint` — exit 0, clean for **every** module (all 124
-  targets — `src/*.cyr`, `programs/*.cyr`, `tests/*.tcyr` — report 0 untracked deferrals + 0
-  warnings), not just the AV1 ones. No tracked lint deferrals are outstanding and no line in
-  the tree exceeds 120 chars. (An earlier note here named three "pre-existing deferrals" at
+  ([`docs/benchmarks.md`](../benchmarks.md), 0.8.12)
+- `make fmt-check` — exit 0; `make lint` — exit 0, clean for **every** module (all 133
+  targets — `src/*.cyr`, `programs/*.cyr`, `tests/*.tcyr`, `tests/*.fcyr`, `tests/*.bcyr` — report 0 untracked
+  deferrals + 0 warnings, and each parses: lint fails on lint's own exit status since 0.8.12), not just the AV1
+  ones. No tracked lint deferrals are outstanding and no line of a lint target exceeds 120 chars. (An earlier note here named three "pre-existing deferrals" at
   `h264_ps.cyr:59` / `vpx_bool.cyr:104` / `tests/av1_frame.tcyr:55` — none is a deferral or a
   length violation. The note was wrong; removed by the 0.7.79 doc-claim audit.)
 - `cyrius distlib` — `dist/drishti.cyr` verified compile-clean via a
-  consumer-style build
+  consumer-style build; `make dist-check` (0.8.12) runs `cyrius distlib --check`, which refused the stale copy
+  committed with 0.8.11's bite 5, and `programs/smoke.cyr` compiles and runs the bundle itself
+- `make dup-check` (0.8.12, also run by `make lint`) — `scripts/dup-check.sh`: no function and no enum member is
+  defined twice in `src/` (cyrius keeps the last definition with only a warning)
 - **adversarial spec reviews** — field-by-field cross-checks against the
   AV1 spec markdown: the frame-header parser (12 slices → 1 confirmed
   critical, the tile-count overflow, fixed + regressed), the symbol
@@ -2257,40 +2281,42 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 
 > ### Picking this up cold — the next task, concretely
 >
-> **Where we are (0.8.11, cut 2026-12-07): the AV1 arc is CLOSED.** drishti decodes AV1 conformance-clean against
-> libaom (every frame of the 242 published vectors, every profile, depth, format and tool; `make conformance`
-> 9311 matched / 0 KNOWN-GAP / 0 regressed / 0 skipped) and encodes it round-trip clean: every picture and clip
-> it codes decodes in `aomdec`, dav1d and drishti to exactly its reconstruction, at every size and in every format.
-> The encoder decides every tool by RD (deblocking by SSE, global motion by libaom's estimate), hits a target
-> bitrate, and on the acceptance clips is +3.77% / −7.25% BD-rate against `aomenc --good --cpu-used=8` and
-> −17.29% / −45.18% against rav1e at its default speed. It is slow: 240–302 times dav1d's CPU time to decode, about
-> a thousand to 2,600 times aomenc's to encode (`docs/benchmarks.md`). What is NOT done or measured is listed under
-> HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
+> **Where we are (0.8.12, cut 2026-12-13): the AV1 arc is CLOSED, and its P(-1) pass is done.** drishti decodes AV1
+> conformance-clean against libaom (every frame of the 242 published vectors, every profile, depth, format and tool)
+> and encodes it round-trip clean: every picture and clip it codes decodes in `aomdec`, dav1d and drishti to exactly
+> its reconstruction, at every size and in every format. 0.8.12 audited, hardened, refactored and optimized the
+> closed line: 88 findings (`docs/audit/2026-12-12-audit.md`), 85 repaired, two left unchanged (PARSE-9 by design,
+> PARSE-14 measured) and one (PARSE-12) open for the user; a fresh review's 9 more and the cut's tenth, all repaired;
+> and decode 5 to 6.4 times fewer instructions than 0.8.11 (encode 2 to 2.4), every valid stream unchanged. It is still
+> slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
+> under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
 > **NEXT: 0.9.x, H.264/AVC — decode + encode, replacing openh264** (roadmap § 0.9.x). The baseline (0.7.0) is the
-> NAL layer and the parameter sets. The roadmap lists the work (slice + CAVLC, the intra I-frame decode milestone,
-> P slices with MC and deblocking, CABAC + High, conformance against the ITU / JM vectors, the encode lane) but no
-> batches yet. **The first task is to plan 0.9.x's batches**, each with ONE stated outcome that a gate can
-> demonstrate (roadmap § How releases are cut), conformance tooling first, as AV1's 0.8.2 hardened its gate before
-> widening decode. No release count is set for the arc (the dozen was AV1's alone).
+> NAL layer and the parameter sets, hardened and fuzzed at 0.8.12 (`tests/families.fcyr`). The roadmap lists the work
+> (slice + CAVLC, the intra I-frame decode milestone, P slices with MC and deblocking, CABAC + High, conformance
+> against the ITU / JM vectors, the encode lane) but no batches yet. **The first task is to plan 0.9.x's batches**,
+> each with ONE stated outcome that a gate can demonstrate (roadmap § How releases are cut), conformance tooling
+> first, as AV1's 0.8.2 hardened its gate before widening decode. No release count is set for the arc.
 >
-> **WORK TO BE DONE — after the 0.8.11 cut (2026-12-07).** In order:
+> **WORK TO BE DONE — after the 0.8.12 cut (2026-12-13).** In order:
 >
 > 1. **0.9.x: plan the batches, then the first one** (see NEXT above).
 > 2. **CI:** check it after the user pushes (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`; job
->    logs need the user). It passed on the 0.8.10 tag (`bf42a15`, Test step 916 s of the runner's budget; each
->    suite has 300 s). The fuzz harnesses do not run in CI.
-> 3. **Open question, measure before fixing (not charter work):** why the trellis costs +1.31% on the testsrc2 pan
->    where libaom's own trellis gains −0.27% (−0.76% in drishti's frame structure). The function is libaom's, block
->    for block; chroma takes most of the loss (U and V −0.45 dB at equal bytes, q120). Not the cause: libaom's
->    speed-6 arrangement (final pass only, +0.66%), the dead-zone start (+2.41%), libaom treating screen content
->    differently (it does not).
-> 4. **Runner niceties, if wanted:** section headers print even when a filter selects none of their cases; `rdcase`
->    computes a curve's five points one after another inside one case, so the RD chains are the parallel run's
->    critical path (one chain was all of a 63-minute run). Splitting a curve's points into cases would shorten it.
-> 5. **The AV1 encoder's limits** (HONEST STATUS): speed, display order with no lookahead (CBR not told a clip's
->    length overshoots up to +21%), one tile, no primary reference frame, inter frames at the largest transform, no
->    block under 8x8. None is in the 0.8.x charter; whether any is taken up later is the user's call.
+>    logs need the user). 0.8.12 added the steps `scripts/version-check.sh`, `scripts/dup-check.sh`, the dist check,
+>    the smoke run and `make fuzz`; none has run on the runner yet.
+> 3. **The user's decisions the audit left open** (`docs/audit/2026-12-12-audit.md` § Open): `av1_decode_stream`'s
+>    per-call decoder (PARSE-12); 5.6's temporal delimiter forgetting a pending frame header; one process-wide encoder
+>    for the one-shot calls (ENC-4's option a); libaom's "Invalid value of current_frame_id", not probed against dav1d.
+> 4. **Open question, measure before fixing (not charter work):** why the trellis costs +1.31% on the testsrc2 pan
+>    where libaom's own trellis gains −0.27%. The function is libaom's, block for block; chroma takes most of the
+>    loss. Not the cause: libaom's speed-6 arrangement, the dead-zone start, libaom treating screen content
+>    differently.
+> 5. **Speed, if wanted later:** what is left is spread thin (CDEF's interior kernel, MC, coefficient decoding, the
+>    transforms, intra, the encoder's RD search; no function over 13% of decode by its own time).
+>    `scripts/profile.py` and `scripts/icount.py` are the instruments. SIMD and threads are not in any arc's charter
+>    yet.
+> 6. **The AV1 encoder's limits** (HONEST STATUS): display order with no lookahead, one tile, no primary reference
+>    frame, inter frames at the largest transform, no block under 8x8. Whether any is taken up later is the user's.
 >
 > **0.8.9 (cut 2026-12-03), bite by bite:** bite 1 = **intra blocks in inter frames** (128). Bite 2 = **the inter
 > partition search** (256). Bite 3 = **compound prediction** (512). Bite 4 = **the interpolation filter** (1024).

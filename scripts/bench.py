@@ -26,7 +26,7 @@
 # time moves far less than its wall time. drishti's slow encodes run side by side (BENCH_JOBS, default 10), after
 # every other process has run alone; the fast decodes and encodes run five times and keep the least.
 #
-# Usage: scripts/bench.py              (builds the programs, then both halves; about 22 minutes on 16 threads)
+# Usage: scripts/bench.py              (builds the programs, then both halves; about 4 minutes on 16 threads)
 #        BENCH_ONLY=decode | encode    (one half)
 #        BENCH_JOBS=N                  (drishti encodes at a time)
 # Needs dav1d, aomdec, aomenc, rav1e, SvtAv1EncApp, ffmpeg and the published vectors in build/vectors

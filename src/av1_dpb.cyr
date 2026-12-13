@@ -200,7 +200,7 @@ enum Av1DecOff {
     AV1DEC_SEQBUF = 200;  # the decoder's own copy of the active sequence header (AV1DEC_SEQ points here)
     AV1DEC_CAMBUF = 208;  # its own copy of the camera frame header (AV1DEC_CAMFH points here)
     AV1DEC_MAXPIX = 216;  # the frame size limit in luma samples (0 = none): av1_decoder_set_frame_size_limit
-    AV1DEC_SEQCHG = 224;  # 1: the sequence changed (7.5): the next frame header must be a shown key frame (0.8.12)
+    AV1DEC_SEQCHG = 224;  # 1: the sequence changed (7.5): the next frame must start it (av1_decoder_new_cvs_ok)
     AV1DEC_SIZE   = 232;
 }
 # MEMORY (0.8.5). drishti's allocator never frees, and a decoder that took everything from it grew by ~35-60 bytes per
@@ -376,18 +376,44 @@ fn av1_decoder_operating_point_idc(dec): i64 { return load64(dec + AV1DEC_OPIDC)
 # large-scale-tile application as an anchor.
 fn av1_decoder_last_decoded(dec): i64 { return load64(dec + AV1DEC_LAST); }
 
-# 0 when the frame header fh may not come next: the sequence header changed (AV1DEC_SEQCHG) and fh is not the shown
-# key frame a new coded video sequence starts with (7.5: frame_type KEY_FRAME, show_frame 1, show_existing_frame 0).
-# libaom refuses the same ("Sequence header has changed without a keyframe.", "New sequence header starts with a show
-# existing frame"). 1 otherwise, clearing the flag when fh starts the new sequence.
+# 0 when the frame header fh may not come next: the sequence header changed (AV1DEC_SEQCHG) and fh cannot start the
+# new coded video sequence. 1 otherwise, clearing the flag when fh starts it. A key frame starts it, shown or hidden
+# (7.5; libaom checks frame_type alone), and so does an intra-only frame, which dav1d decodes there (libaom refuses it:
+# drishti decodes as dav1d does where the two disagree). An inter or switch frame cannot (libaom: "Sequence header has
+# changed without a keyframe"; dav1d dropped the references it would need), nor can show_existing_frame (libaom: "New
+# sequence header starts with a show existing frame"). The change forgot every reference slot (av1_decoder_seq_change),
+# so a later frame naming a slot no frame of the new sequence filled is refused by av1_frame_ref_check, as both refuse.
+# 0.8.12: the first form refused a hidden key frame here, which both references decode (the fresh review's REV-DEC-1).
 fn av1_decoder_new_cvs_ok(dec, fh): i64 {
     if (load64(dec + AV1DEC_SEQCHG) == 0) { return 1; }
-    if ((av1_fh_show_existing_frame(fh) != 0) || (av1_fh_frame_type(fh) != AV1_KEY_FRAME)
-      || (av1_fh_show_frame(fh) == 0)) {
-        return 0;
-    }
+    if (av1_fh_show_existing_frame(fh) != 0) { return 0; }
+    var ft = av1_fh_frame_type(fh);
+    if ((ft != AV1_KEY_FRAME) && (ft != AV1_INTRA_ONLY_FRAME)) { return 0; }
     store64(dec + AV1DEC_SEQCHG, 0);
     return 1;
+}
+# A changed sequence header (7.5) starts a new coded video sequence: a frame still waiting for its tile groups is
+# dropped (a later tile group of it then has no frame header: DR_ERR_BAD_HEADER), as dav1d drops it, and every
+# reference slot is forgotten, its record and its frame (libaom's reset_frame_buffers empties the map, dav1d unrefs its
+# references), so nothing of the old sequence is predicted from or shown: show_existing_frame of a slot the new
+# sequence has not refilled finds it empty (av1_dpb_load: DR_ERR_BAD_HEADER; libaom: "Buffer does not contain a
+# decoded frame"). The emptied slots' frames go back to the pool at the next frame start. 0.8.12's first form refused
+# the change under a pending frame (AV1_ERR_BAD_SEQ) and with it every later unit, where libaom and dav1d recover at
+# the new sequence's key frame (the fresh review's REV-DEC-3); its next form kept the frames, and a hidden key frame
+# refilling one slot left the others showable from the old sequence (REV-DEC-5, found at the cut).
+fn av1_decoder_seq_change(dec): i64 {
+    store64(dec + AV1DEC_FH, 0);
+    store64(dec + AV1DEC_FDC, 0);
+    memset(load64(dec + AV1DEC_DPB), 0, AV1DPB_SIZE);
+    var refs = load64(dec + AV1DEC_REFS);
+    var i = 0;
+    while (i < 8) {
+        store64(refs + AV1REF_HELD + (i * 8), 0);
+        store64(refs + AV1REF_SHOWABLE + (i * 8), 0);
+        i = i + 1;
+    }
+    store64(dec + AV1DEC_SEQCHG, 1);
+    return 0;
 }
 # latch a decoder failure: the error becomes sticky and the call returns 0.
 fn av1_decoder_fail(dec, err, out_err): i64 {
@@ -509,16 +535,12 @@ fn av1_decoder_decode_in(dec, buf, sz, out_err): i64 {
             if (nseq == 0) { return av1_decoder_fail(dec, DR_ERR_BAD_HEADER, out_err); }
             var send = av1_seq_header_end(nseq, buf + ooff, osize);   # trailing_bits( ) (5.3.1)
             if (send != DR_OK) { return av1_decoder_fail(dec, send, out_err); }
-            # a CHANGED header starts a new coded video sequence (7.5): never under a frame still waiting for its tile
-            # groups (AV1_ERR_BAD_SEQ), and its first frame must be a shown key frame (checked at that frame header).
-            # It used to be copied over the active one: an inter frame then decoded against the old sequence's
-            # references, and a header between two tile groups changed the sequence under the half-decoded frame.
-            if ((seq != 0) && (av1_seq_same_sequence(seq, nseq) == 0)) {
-                if ((load64(dec + AV1DEC_FH) != 0) || (load64(dec + AV1DEC_FDC) != 0)) {
-                    return av1_decoder_fail(dec, AV1_ERR_BAD_SEQ, out_err);
-                }
-                store64(dec + AV1DEC_SEQCHG, 1);
-            }
+            # a CHANGED header starts a new coded video sequence (7.5; av1_decoder_seq_change): a pending frame is
+            # dropped and the reference slots forgotten, and the sequence's first frame must be able to start it
+            # (av1_decoder_new_cvs_ok, at that frame header). It used to be copied over the active one: an inter frame
+            # then decoded against the old sequence's references, and a header between two tile groups changed the
+            # sequence under the half-decoded frame.
+            if ((seq != 0) && (av1_seq_same_sequence(seq, nseq) == 0)) { av1_decoder_seq_change(dec); }
             # the decoder's own copy: the parse is arena memory, and the sequence outlives every frame
             nseq = av1_decoder_own_copy(dec, AV1DEC_SEQBUF, nseq, AV1_SEQ_SIZE);
             if (nseq == 0) { return av1_decoder_fail(dec, DR_ERR_OOM, out_err); }

@@ -4245,6 +4245,14 @@ invcase() { # name[:res-suffix]
         fi
         return
     fi
+    # libaom's first failing unit: up to it, a unit libaom decodes (.res 0) must not be refused by drishti. Shown
+    # frames alone cannot see that: a refused unit and a unit that decodes without showing a frame both show nothing
+    # (0.8.12: a hidden key frame after a sequence change was refused, invalid-oss-fuzz-10117 unit 2, and passed)
+    local ff=$((nu + 1)) j=1
+    while [ "$j" -le "$nu" ]; do
+        if [ "${res[$((j-1))]}" != "0" ]; then ff=$j; break; fi
+        j=$((j+1))
+    done
     k=1
     while [ "$k" -le "$nu" ]; do
         u=$(printf '%06d' "$k") r="${res[$((k-1))]}"
@@ -4255,6 +4263,7 @@ invcase() { # name[:res-suffix]
             fail=$((fail+1)); return
         fi
         want=ok; [ "$a" != "$b" ] && want=diff
+        if [ "$k" -lt "$ff" ] && grep -qE "^frame $k DECODE-FAILED" "$w/drishti.log"; then want=diff; fi
         case " $INVALID_XFAIL_UNITS " in
             *" $n:$k "*)
                 if [ "$want" = "ok" ]; then line="$line u$k=MATCHES(remove-from-INVALID_XFAIL_UNITS)"; fail=$((fail+1))

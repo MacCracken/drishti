@@ -1,6 +1,6 @@
 # drishti — the AV1 API
 
-This is drishti's public AV1 surface as of 0.8.11: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode
+This is drishti's public AV1 surface as of 0.8.12: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode
 AV1 and to encode it. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source comment
 on each one is the full contract, and this page points at it.
 
@@ -56,7 +56,7 @@ H.264, H.265, VP8 and VP9 are later arcs (0.9.x to 0.11.x). Their parsers exist,
 - **Error records.** `dr_err_new(code, detail)`, `dr_err(code)`, `dr_err_code(e)` and `dr_err_detail(e)` make and read
   the ecosystem's 16-byte error record (chitra's pattern, layout-compatible with mabda's `GpuErr`) for a consumer that
   wants one; drishti itself reports codes, as above.
-- **Version.** `drishti_version()` returns `MAJOR * 1000000 + MINOR * 1000 + PATCH` (0.8.11 is 8011).
+- **Version.** `drishti_version()` returns `MAJOR * 1000000 + MINOR * 1000 + PATCH` (0.8.12 is 8012).
 
 ## Frames (`src/frame.cyr`)
 
@@ -113,13 +113,16 @@ while (dr_ivf_next_frame(r, &tu, &tu_len, &pts) == DR_OK) {
 | `av1_decoder_error(dec)`, `av1_decoder_count(dec)`, `av1_decoder_shown_count(dec)`, `av1_decoder_seq(dec)`, `av1_decoder_last_decoded(dec)` | its state |
 | `av1_decoder_set_large_scale_tile(dec, on)`, `av1_decoder_set_anchor(dec, idx, frame)`, `av1_decoder_tile_list_count(dec)` | large-scale tile mode (7.3): with it on, `av1_decoder_decode` decodes tile list OBUs against the application's anchor frames (outside the mode a tile list is `DR_ERR_UNSUPPORTED`) |
 
-A sequence header that changes starts a new coded video sequence (7.5): its first frame must be a shown key frame,
-and anything else is `AV1_ERR_BAD_FRAME`; a change while a frame still waits for its tile groups is
-`AV1_ERR_BAD_SEQ`. A frame OBU whose header sets `show_existing_frame` is `AV1_ERR_BAD_FRAME` (5.10).
+A sequence header that changes starts a new coded video sequence (7.5): a frame still waiting for its tile groups is
+dropped and every reference slot forgotten, its frame included, as dav1d does, and the new sequence's first frame
+must be a key frame (shown or hidden) or an intra-only frame; an inter or switch frame, or `show_existing_frame`, is
+`AV1_ERR_BAD_FRAME`. Later, an inter or switch frame naming a slot the new sequence has not refilled is
+`AV1_ERR_BAD_FRAME`, and `show_existing_frame` of one is `DR_ERR_BAD_HEADER`.
+A frame OBU whose header sets `show_existing_frame` is `AV1_ERR_BAD_FRAME` (5.10).
 
 What the decoder covers: every profile, bit depth (8, 10, 12) and chroma format; every coding tool, film grain,
 superres, scaled references, scalable streams at every operating point, and large-scale tile; every frame of all 242
-published libaom vectors, bit-exact against `aomdec` (`make conformance`). It is slow: on one thread it takes 240 to 302
+published libaom vectors, bit-exact against `aomdec` (`make conformance`). It is slow: on one thread it takes 36 to 40
 times dav1d's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
 
 ## Encoding (`src/av1_enc.cyr`)
@@ -189,23 +192,24 @@ A refused call leaves the encoder as it was: a bad argument, a sample above the 
 one's format, a first picture no sequence header or key frame header can be made for, or an allocation failure before
 the frame is coded (its frame header, its global motion estimate: `DR_ERR_OOM`, reported and not latched). That
 includes what `av1_encoder_rc_recodes` / `av1_encoder_rc_recode`, `av1_encoder_last_ibc` and `av1_encoder_ibc_trial`
-report about the last picture coded, and a retry codes the picture as if the refused call had not been made. A clip
-whose first picture is refused leaves `av1_encoder_encode_ivf`'s encoder as it was too (its rate controller is not
-left told the clip's length). A failure while coding a picture is sticky: that call and every later one return it.
+report about the last picture coded, and a retry codes the picture as if the refused call had not been made.
+`av1_encoder_encode_ivf` checks every picture of a clip first (present, in its bit depth, in the format), so a clip it
+refuses for its pictures leaves the encoder as it was, its rate controller not left told the clip's length (0.8.12).
+A failure while coding a picture is sticky: that call and every later one return it.
 
 Each one-shot call (`av1_encode_keyframe`, `av1_encode_ivf`, `av1_encode_keyframe_ivf`) makes an encoder of its own,
 and drishti's allocator never reclaims it: every call keeps a whole encoder's working set besides its output (about
-1.9 MB at 16x16 and 3.5 MB at 352x288 deciding nothing). A call refused for its arguments (no picture) is refused
-before the encoder is made and takes nothing. To code many pictures as independent key frames, make one encoder and
-call `av1_encoder_force_key` before each `av1_encoder_encode`: the temporal units are `av1_encode_keyframe`'s byte for
-byte, and the encoder's memory settles.
+1.7 MB at 16x16 and 3.2 MB at 352x288 deciding nothing, measured at 0.8.12). A call refused for its arguments (no
+picture) is refused before the encoder is made and takes nothing. To code many pictures as independent key frames,
+make one encoder and call `av1_encoder_force_key` before each `av1_encoder_encode`: the temporal units are
+`av1_encode_keyframe`'s byte for byte, and the encoder's memory settles.
 
 What the encoder covers: every format and bit depth drishti decodes, frame sizes from 1x1 to the one-tile limit at
-both superblock sizes, lossless and lossy, rate control to a target, and every decision above. Every stream it codes decodes in `aomdec` and
-dav1d to exactly its reconstruction, frame for frame (`make conformance`). It codes in display order (no hierarchical
-GOP, no lookahead). Deciding everything but intra block copy and scene cuts (32243711), it needs fewer bytes than
-rav1e at its default speed and is within a few percent of `aomenc --good`, at about a thousand to 2,600 times
-aomenc's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
+both superblock sizes, lossless and lossy, rate control to a target, and every decision above. Every stream it codes
+decodes in `aomdec` and dav1d to exactly its reconstruction, frame for frame (`make conformance`). It codes in display
+order (no hierarchical GOP, no lookahead). Deciding everything but intra block copy and scene cuts (32243711), it needs fewer bytes than
+rav1e at its default speed and is within a few percent of `aomenc --good`, at 550 to 1,400 times aomenc's CPU time
+([`docs/benchmarks.md`](benchmarks.md)).
 
 ## Where the contracts live
 

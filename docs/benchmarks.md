@@ -1,30 +1,33 @@
 # drishti — AV1 benchmarks
 
-Measured at 0.8.11 by [`scripts/bench.py`](../scripts/bench.py), which anyone can re-run: it builds the two
+Measured at 0.8.12 by [`scripts/bench.py`](../scripts/bench.py), which anyone can re-run: it builds the two
 benchmark programs ([`programs/bench-decode.cyr`](../programs/bench-decode.cyr),
 [`programs/bench-encode.cyr`](../programs/bench-encode.cyr)), makes every stream and clip it measures, checks every
 output, and prints the figures below. It needs dav1d, aomdec, aomenc, rav1e, SvtAv1EncApp, ffmpeg and the published
 vectors that `make conformance` fetches.
 
-**The short version:** drishti decodes and encodes correctly and slowly. Nothing in it is optimized yet: it is
-written for correctness against the spec, uses no SIMD, and runs on one thread. Speed is not in the
-0.8.x charter; this page measures where it starts.
+**The short version:** drishti decodes and encodes correctly and slowly. 0.8.12's P(-1) pass made the first
+optimization pass: decode retires five to six and a half times fewer instructions than at 0.8.11, and encode two to
+two and a half times fewer, every stream bit-exact as before ([Profiling](#profiling)). It is still written for
+correctness against the spec, uses no SIMD, and runs on one thread.
 
-Measured 2026-12-07 on an AMD Ryzen 7 5800H (8 cores, 16 threads), with libaom 3.15.3, dav1d 1.5.5, rav1e 0.8.1
-and SVT-AV1 4.3.0 (for its streams only); the run took 22 minutes.
+Measured 2026-12-13 on an AMD Ryzen 7 5800H (8 cores, 16 threads), with libaom 3.15.3, dav1d 1.5.5, rav1e 0.8.1
+and SVT-AV1 4.3.0 (for its streams only); the run took 4 minutes. Compare releases by the instruction counts under
+[Profiling](#profiling), not by the CPU seconds here: dav1d's own time on these streams was half 0.8.11's run's, so
+that machine was more loaded, and CPU time under load moves.
 
 ## Decode
 
-drishti takes **240 to 302 times dav1d's CPU time** on the natural streams, and 139 to 161 times aomdec's, at 1.9
-to 2.9 pictures a second at 352x288. Over the published corpus, where most streams are a few pictures and tiny, it takes
-177 and 85 times.
+drishti takes **36 to 40 times dav1d's CPU time** on the natural streams, and 19 to 23 times aomdec's, at 30 to 32
+pictures a second at 352x288. Over the published corpus, where most streams are a few pictures and tiny, it takes
+22 and 11 times. (At 0.8.11: 240 to 302 times dav1d's, and 177 over the corpus.)
 
 | stream | bytes | drishti | dav1d | aomdec | drishti / dav1d | drishti / aomdec |
 |---|---:|---:|---:|---:|---:|---:|
-| natural, 352x288, 39 pictures, `aomenc --good --cpu-used=6 --cq-level=32` | 180,924 | 18.89 s (2.1 pictures/s) | 0.063 s | 0.123 s | 301x | 154x |
-| the same, `rav1e --speed 6 --quantizer 100` | 230,415 | 20.76 s (1.9 pictures/s) | 0.069 s | 0.129 s | 302x | 161x |
-| the same, `SvtAv1EncApp --preset 8 --crf 35` | 195,013 | 13.63 s (2.9 pictures/s) | 0.057 s | 0.098 s | 240x | 139x |
-| all 242 published libaom vectors, 611 pictures, one process each | | 375.3 s | 2.12 s | 4.43 s | 177x | 85x |
+| natural, 352x288, 39 pictures, `aomenc --good --cpu-used=6 --cq-level=32` | 180,924 | 1.28 s (30.5 pictures/s) | 0.033 s | 0.062 s | 39x | 21x |
+| the same, `rav1e --speed 6 --quantizer 100` | 230,415 | 1.31 s (29.8 pictures/s) | 0.037 s | 0.068 s | 36x | 19x |
+| the same, `SvtAv1EncApp --preset 8 --crf 35` | 195,013 | 1.21 s (32.2 pictures/s) | 0.030 s | 0.054 s | 40x | 23x |
+| all 242 published libaom vectors, 611 pictures, one process each | | 28.2 s | 1.29 s | 2.56 s | 22x | 11x |
 
 drishti decoded each of the three natural streams to dav1d's frames, byte for byte, and all three decoders decoded
 all 242 vectors.
@@ -34,41 +37,42 @@ all 242 vectors.
 Deciding what the acceptance gate decides (32243711: every decision but intra block copy and scene cuts), drishti
 **compresses better than rav1e** at its default speed (−17.29% BD-rate on natural
 pictures, −45.18% on the synthetic pan) and better than `aomenc --rt`. It is **within +3.77% and −7.25% of
-`aomenc --good`**. It takes **1,000 to 2,600 times aomenc --good's CPU time**, 700 to 1,300 times rav1e's at its
-default speed, and 0.014 to 0.018 pictures a second at 176x144. Deciding nothing, drishti codes about 20 pictures a
-second, within a factor of two of aomenc's good-quality speed. For the same PSNR its streams are then three to five
-times the size (deciding what the gate decides needs 69.75% and 81.09% fewer bytes).
+`aomenc --good`**. It takes **550 to 1,400 times aomenc --good's CPU time**, 390 to 680 times rav1e's at its
+default speed, and 0.044 to 0.058 pictures a second at 176x144. Deciding nothing, drishti codes about 75 pictures a
+second, faster than aomenc's good-quality speed; for the same PSNR its streams are then three to five times the
+size (deciding what the gate decides needs 69.75% and 81.09% fewer bytes). The compression figures are 0.8.11's to
+the hundredth: 0.8.12 codes the same bytes.
 
 The two clips, at qindex 40, 80, 120, 160 and 200 (30 pictures each, CPU seconds over all five):
 
 | natural pictures | CPU | pictures/s | bytes at q40 / 80 / 120 / 160 / 200 |
 |---|---:|---:|---|
-| drishti, deciding nothing (decide 0, 8x8 blocks) | 1.50 s | 19.9 | 48844 / 35034 / 24173 / 13700 / 5965 |
-| drishti, deciding what the gate decides (32243711) | 2201.59 s | 0.0136 | 23738 / 14448 / 8722 / 4258 / 1860 |
-| `aomenc --good --cpu-used=8` | 0.85 s | 35.4 | 21698 / 12114 / 7079 / 4664 / 2800 |
-| `aomenc --rt --cpu-used=8` | 0.19 s | 160.8 | 33042 / 22725 / 15090 / 9120 / 6062 |
-| `rav1e --speed 6 --tune Psnr` | 1.75 s | 17.2 | 21437 / 12611 / 7306 / 3867 / 1724 |
-| `rav1e --speed 10 --tune Psnr` | 0.70 s | 42.8 | 28810 / 17848 / 10577 / 4815 / 1899 |
+| drishti, deciding nothing (decide 0, 8x8 blocks) | 0.40 s | 75.1 | 48844 / 35034 / 24173 / 13700 / 5965 |
+| drishti, deciding what the gate decides (32243711) | 680.63 s | 0.0441 | 23738 / 14448 / 8722 / 4258 / 1860 |
+| `aomenc --good --cpu-used=8` | 0.48 s | 62.4 | 21698 / 12114 / 7079 / 4664 / 2800 |
+| `aomenc --rt --cpu-used=8` | 0.10 s | 294.7 | 33042 / 22725 / 15090 / 9120 / 6062 |
+| `rav1e --speed 6 --tune Psnr` | 1.00 s | 30.0 | 21437 / 12611 / 7306 / 3867 / 1724 |
+| `rav1e --speed 10 --tune Psnr` | 0.39 s | 77.0 | 28810 / 17848 / 10577 / 4815 / 1899 |
 
 | testsrc2 panned | CPU | pictures/s | bytes at q40 / 80 / 120 / 160 / 200 |
 |---|---:|---:|---|
-| drishti, deciding nothing (decide 0, 8x8 blocks) | 1.42 s | 21.1 | 41298 / 31609 / 23686 / 15473 / 8315 |
-| drishti, deciding what the gate decides (32243711) | 1660.93 s | 0.0181 | 9976 / 8179 / 7085 / 5054 / 3086 |
-| `aomenc --good --cpu-used=8` | 1.68 s | 17.8 | 11614 / 9013 / 7110 / 4429 / 2575 |
-| `aomenc --rt --cpu-used=8` | 0.17 s | 173.9 | 21752 / 16139 / 12414 / 8245 / 5005 |
-| `rav1e --speed 6 --tune Psnr` | 2.42 s | 12.4 | 16271 / 11965 / 8787 / 5542 / 3035 |
-| `rav1e --speed 10 --tune Psnr` | 0.92 s | 32.8 | 30843 / 21873 / 15017 / 8452 / 4008 |
+| drishti, deciding nothing (decide 0, 8x8 blocks) | 0.38 s | 78.3 | 41298 / 31609 / 23686 / 15473 / 8315 |
+| drishti, deciding what the gate decides (32243711) | 517.90 s | 0.0579 | 9976 / 8179 / 7085 / 5054 / 3086 |
+| `aomenc --good --cpu-used=8` | 0.94 s | 31.8 | 11614 / 9013 / 7110 / 4429 / 2575 |
+| `aomenc --rt --cpu-used=8` | 0.09 s | 330.8 | 21752 / 16139 / 12414 / 8245 / 5005 |
+| `rav1e --speed 6 --tune Psnr` | 1.33 s | 22.6 | 16271 / 11965 / 8787 / 5542 / 3035 |
+| `rav1e --speed 10 --tune Psnr` | 0.49 s | 61.8 | 30843 / 21873 / 15017 / 8452 / 4008 |
 
 drishti deciding what the gate decides, against each (BD-rate, negative = fewer bytes for the same PSNR; the PSNR
 range both curves cover; drishti's CPU time over the other's):
 
 | against | natural pictures | testsrc2 panned |
 |---|---|---|
-| drishti deciding nothing | −69.75% (29.00–45.21 dB), 1463x | −81.09% (34.79–48.10 dB), 1171x |
-| `aomenc --good --cpu-used=8` | **+3.77%** (30.82–45.79 dB), 2601x | **−7.25%** (34.79–53.71 dB), 987x |
-| `aomenc --rt --cpu-used=8` | −36.25% (32.03–46.31 dB), 11803x | −70.84% (34.79–40.54 dB), 9629x |
-| `rav1e --speed 6 --tune Psnr` | **−17.29%** (29.00–43.45 dB), 1260x | **−45.18%** (34.79–49.12 dB), 686x |
-| `rav1e --speed 10 --tune Psnr` | −47.78% (29.00–42.87 dB), 3138x | −77.14% (34.79–44.30 dB), 1815x |
+| drishti deciding nothing | −69.75% (29.00–45.21 dB), 1704x | −81.09% (34.79–48.10 dB), 1351x |
+| `aomenc --good --cpu-used=8` | **+3.77%** (30.82–45.79 dB), 1416x | **−7.25%** (34.79–53.71 dB), 550x |
+| `aomenc --rt --cpu-used=8` | −36.25% (32.03–46.31 dB), 6687x | −70.84% (34.79–40.54 dB), 5711x |
+| `rav1e --speed 6 --tune Psnr` | **−17.29%** (29.00–43.45 dB), 681x | **−45.18%** (34.79–49.12 dB), 389x |
+| `rav1e --speed 10 --tune Psnr` | −47.78% (29.00–42.87 dB), 1747x | −77.14% (34.79–44.30 dB), 1066x |
 
 The four figures against aomenc are the acceptance gate's to the hundredth (`make conformance`, 0.8.10's cut:
 +3.77%, −36.25%, −7.25%, −70.84%): the script and the gate agree. Every stream decoded identically in aomdec and
@@ -81,11 +85,40 @@ over more pictures.
 
 ## Why drishti is slow
 
-No part of drishti has been optimized for speed. Every sample goes through the spec's arithmetic one at a time, with no
-SIMD and no threads, and the encoder tries each candidate as a full trial through the decoder's
-own code. That is how its streams are held bit-exact. dav1d and libaom are built around hand-written SIMD
-and threads. Speed is not in the 0.8.x charter, and no arc on the [roadmap](development/roadmap.md) optimizes
-it yet; 0.13.x captures these benchmarks for every family.
+0.8.12 made one optimization pass, held bit-exact throughout. It rewrote the loop filters (CDEF, loop restoration,
+deblocking), the inverse and forward transforms, motion compensation and warp, superres, intra prediction, the
+symbol decoder and coefficient contexts, the bit writer and the motion field. Spec-literal ports under
+`scripts/refs/` hold most of the rewrites (seven of them new in 0.8.12); the symbol coder, the coefficient contexts
+and the bit writer are held against 0.8.11's forms transcribed into the suites, and CDEF's direction search against
+0.8.11's code. Every published vector still decodes bit-exact, and every encoded stream is byte-identical to
+0.8.11's.
+
+It is still scalar: no SIMD, no threads, and the encoder tries each candidate as a full trial through the
+decoder's own code, which is how its streams are held bit-exact. dav1d and libaom are built around hand-written SIMD
+and threads. What is left is spread thin, no function over 13% of decode by its own time: CDEF's interior kernel, motion
+compensation, coefficient decoding, the transforms, intra prediction, and the encoder's RD search. No arc on the
+[roadmap](development/roadmap.md) optimizes further yet; 0.13.x captures these benchmarks for every family.
+
+## Profiling
+
+Two tools under `scripts/`, both for a machine with no perf and binaries with no symbols:
+
+- **`scripts/profile.py`** samples a running drishti program through ptrace, walks the frame-pointer chain, and
+  names each frame from the compiler's `CYRIUS_SYMS` map: a flat and an inclusive profile by function.
+- **`scripts/icount.py`** counts the instructions a program retires (`perf_event_open`, user space). The count is
+  the same from run to run, unlike CPU time on a shared machine, so it is how two builds are compared.
+
+Instructions retired, the 0.8.11 build against 0.8.12's on the same inputs:
+
+| Workload | 0.8.11 | 0.8.12 | Fewer |
+|---|---:|---:|---:|
+| decode, natural 352x288 x 39, aomenc's stream | 113.45 G | 18.18 G | 6.24x |
+| decode, the same, rav1e's stream | 125.77 G | 19.58 G | 6.42x |
+| decode, the same, SVT-AV1's stream | 85.05 G | 16.95 G | 5.02x |
+| decode, av1-1-b8-02-allintra | 142.45 G | 24.70 G | 5.77x |
+| encode, 176x144 x 6, deciding nothing | 2.25 G | 1.14 G | 1.97x |
+| encode, 176x144 x 6, the key frame's decisions (31) | 62.33 G | 28.51 G | 2.19x |
+| encode, 176x144 x 2, what the acceptance gate decides | 301.07 G | 124.84 G | 2.41x |
 
 ## How it measures
 

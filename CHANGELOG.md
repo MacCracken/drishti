@@ -4,14 +4,117 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.12] - 2026-12-13
+
+**The P(-1) pass: the closed AV1 line audited, hardened, refactored and optimized.** One release past AV1's dozen
+(0.8.0–0.8.11), by the user's decision: the first-party standard's hardening pass, run once over the closed line
+before the H.264 arc. The report is [`docs/audit/2026-12-12-audit.md`](docs/audit/2026-12-12-audit.md). Every valid
+stream decodes to the same frames as at 0.8.11, and every encode codes the same bytes. Eight bites, listed below
+newest first:
+- **The audit:** seven auditors, each in a worktree of its own, then two verifiers that tried to refute every finding.
+  88 findings, all confirmed (1 critical, 5 high, 20 medium, 62 low); 85 fixed, each code repair with a test that
+  failed on the unrepaired code first (comment and documentation findings corrected in place). The critical was in
+  the encoder's API: a picture whose samples exceed its bit depth wrote past the palette search's histogram, into the
+  encoder's arena. No hostile stream was found that corrupts the decoder's memory; what streams could do was make it
+  decode what libaom and dav1d refuse, grow its memory, or waste work on a tile already certain to fail.
+- **Hardening (bites 2–4):** the decoder's memory bound made true (ADR 0002 amended); the decoder refuses what libaom
+  and dav1d both refuse and nothing else; the encoder keeps its contract; the H.264, H.265, VP8 and VP9 parsers'
+  floor hardened and fuzzed (`tests/families.fcyr`).
+- **Gates and refactor (bites 5–6):** gates that passed what they should fail now fail it; CI runs the smoke binary,
+  the dist check, version-check and fuzz; the slow suites batched inside CI's 300 s; one definition of each shared
+  table fill, enum member and limit, and `scripts/dup-check.sh` fails on a function or enum member defined twice.
+- **Optimization (bites 1 and 7):** decode retires 5.02 to 6.42 times fewer instructions than 0.8.11 on the natural
+  streams, encode 1.97 to 2.41 times fewer, every rewrite exact. On one thread drishti now decodes at 36 to 40 times
+  dav1d's CPU time (240 to 302 at 0.8.11); `docs/benchmarks.md` is re-measured. Two instruments:
+  `scripts/profile.py` and `scripts/icount.py`.
+- **A fresh review (bite 8):** two reviewers who read the whole change with none of the audit's conclusions found 9
+  more, all confirmed and all repaired. Two were regressions of the audit's own repairs (bite 3's sequence-change rule
+  refused streams libaom and dav1d both decode), and a third was the gate that let them through. A check of the cut's
+  documentation against the code found a tenth in one of those repairs (the old sequence's frames still showable),
+  repaired too.
+
+**Open for the user** (the report has each): PARSE-12, `av1_decode_stream` building a whole decoder per call (bounding
+it changes what callers may keep); PARSE-1's optional part, a temporal delimiter forgetting a pending frame header
+(it would refuse streams libaom and dav1d decode); ENC-4's option (a), one process-wide encoder for the one-shot
+calls.
+
+**Gates at the cut** (every gate re-run on the final tree, each exit 0):
+- `make test`: 62 suites, **43,116** assertions (+2,470 since 0.8.11's 61 suites and 40,646: the repairs' regression
+  tests and bite 4's new `tests/av1_refuse.tcyr`), in 268 s.
+- `make fuzz`: **7,439** assertions over six harnesses (+5: bite 2's `tests/families.fcyr`), in 27 s.
+- bench, `vet`, `lint` (all 133 targets, each of which must parse), `fmt-check`, `version-check`, `make dist-check`
+  and `make dup-check`; `dist/drishti.cyr` regenerated, stamped 0.8.12; all seven programs build.
+- The decode check: the 242 published vectors, 49 more streams and the three natural streams decode to their
+  reference md5s on every frame.
+- `make conformance` on the final code: **9311 matched / 0 known-gap / 0 regressed / 0 skipped**, in 50 minutes 16
+  cases at a time (126 at 0.8.11). The header-rewrite census reaches every branch but the three the unit suite holds.
+  The acceptance is 0.8.11's to the hundredth (+3.77% and −7.25% against `aomenc --good`): 0.8.12 codes the same
+  bytes.
+- `make bench-codecs`: every measurement made and every check held (`docs/benchmarks.md`). It ran before REV-DEC-5's
+  repair, which runs only on a changed sequence header (none of its streams has one), and before comment-only edits.
+- The gates took four passes. The first failed `fmt-check` (`src/av1_enc.cyr`'s formatting; the fix is whitespace
+  only) and `make test` (`tests/av1_decode.tcyr` still expected bite 3's `AV1_ERR_BAD_SEQ`). The second failed `make
+  test` again (`tests/av1_enc_rc.tcyr` pinned the partial clip REV-ENC-4 removed, a suite the first pass never
+  reached) and `lint` (a comment of `tests/av1_dpb.tcyr` rewrapped past 120 characters). The third was clean; then
+  the documentation check found REV-DEC-5, and after its repair `make conformance` and every gate ran again, the
+  fourth pass, above.
+
+Not pushed and not tagged: the user tags the release.
+
+### Fixed — 0.8.12 bite 8: the fresh review's repairs
+
+Two reviewers read the whole change (0.8.11 to bite 7) with none of the audit's conclusions, each followed by a
+refuting verifier: 9 findings, all confirmed, 5 medium and 4 low (4 about the decoder and its gate: 3 medium, 1 low;
+5 about the encoder's API, the tools, the tests and the docs: 2 medium, 3 low), each repaired here with its test or
+canary. A read-only check of the cut's documentation against the code found a tenth, in one of those repairs. The
+review's IDs carry a REV- prefix: the audit's own ENC-1 to ENC-5 are other findings.
+- **A hidden key frame after a changed sequence header was refused** (REV-DEC-1, a regression of bite 3): libaom
+  checks only that the new sequence's first frame is a key frame, and dav1d decodes whatever follows; libaom's own
+  invalid-oss-fuzz-10117 unit 2 is exactly that. The new sequence may now start at a key frame, shown or hidden, or
+  at an intra-only frame (dav1d decodes it; libaom refuses it, and drishti decodes as dav1d does); an inter or switch
+  frame, or `show_existing_frame`, cannot. The change forgets every reference slot, its record and its frame
+  (libaom's `reset_frame_buffers`, dav1d's unref): a later inter or switch frame naming a slot no frame of the new
+  sequence filled is refused by the reference check, and `show_existing_frame` of such a slot finds it empty
+  (`DR_ERR_BAD_HEADER`).
+- **The change kept the old sequence's frames** (REV-DEC-5, found at the cut in REV-DEC-1's repair): it forgot the
+  slots' records, but their frames stayed in the DPB. After a hidden key frame refilling one slot, `show_existing_frame`
+  of another showed the old sequence's picture, where libaom ("Buffer does not contain a decoded frame") and dav1d
+  refuse. The change empties the DPB too; the test failed four ways on the unrepaired code. (The repair before it,
+  bite 3's, needed a shown key frame, which refills all eight slots, so it could not reach this.)
+- **A changed sequence header under a frame still waiting for its tile groups latched `AV1_ERR_BAD_SEQ`** (REV-DEC-3,
+  a regression of bite 3) and with it every later unit, where libaom and dav1d recover at the new sequence's key
+  frame (a frame's tile groups lost, then a splice). The waiting frame is dropped now, as dav1d drops it; a tile group
+  of it that arrives later has no frame header (`DR_ERR_BAD_HEADER`, which both refuse).
+- **The invalid-stream gate could not see a false refusal** (REV-DEC-2): it compared shown frames only, and a refused
+  unit and a unit that decodes without showing a frame both show nothing, which is how REV-DEC-1 passed bite 7's gate.
+  Up to libaom's first failing unit, drishti refusing a unit libaom decodes (`.res` 0) is now REGRESSED. Canaried:
+  with bite 3's rule restored, invalid-oss-fuzz-10117 unit 2 is REGRESSED; with the repair, all 23 streams match.
+- A large-scale tile list still left 128 bytes per entry in the frame's arena (REV-DEC-4): the window reset's offset
+  table was a `dr_alloc` a call, outside each entry's released scope. It is a function-local table.
+- **`scripts/dup-check.sh` never saw a member written on its enum's header line** (REV-ENC-1): five one-line enums
+  went unchecked, and a duplicate of one passed while the build silently took the last value. Enums are parsed by
+  brace now; canaried with a one-line duplicate and with 0.8.11's five.
+- **`make lint` passed a file that does not parse** (REV-ENC-2): it read lint's output, not its exit status, and
+  `cyrius fmt --check` exits 0 on such a file. It fails on lint's exit status now; canaried both ways.
+- The one-shot calls' documented memory was 0.8.11's (REV-ENC-3): about 1.7 MB at 16x16 and 3.2 MB at 352x288 now,
+  and `tests/av1_enc.tcyr` pins the 16x16 figure.
+- `av1_encoder_encode_ivf` checks every picture of a clip before coding any (REV-ENC-4): a picture refused after the
+  first used to end the call with the pictures before it coded and referenced but never returned.
+  `tests/av1_enc_rc.tcyr` had pinned that partial clip (its first picture coded, the controller counting down); it
+  pins the whole-clip refusal now, and the next clip coded byte for byte as by a fresh encoder (with the check
+  removed, three of its assertions fail).
+- The inter suite's group child and sweep children have an alarm (REV-ENC-5), so a hang names its part; canaried
+  with a planted hang.
+
 ### Changed — 0.8.12 bite 7: the second optimization round; decode five to six times faster than 0.8.11
 
 Three optimization engineers, each owning disjoint files in a worktree of its own, profiled (`scripts/profile.py`),
 rewrote what paid, and measured instructions retired (exact from run to run on a loaded machine), keeping an item
-only above about 1% of decode or encode; nine items were measured not worth it and reverted. Every change is exact:
-the 242 published vectors, 49 more streams, the three natural streams against dav1d, five superres streams and an
-8-tile stream with temporal motion vectors decode bit-exact, and every encoder configuration measured codes the same
-bytes as 0.8.11.
+only above about 1% of decode or encode; seven items were measured not worth it and reverted (Smooth and Paeth, the
+6- and 4-tap inner loops of the MC kernel, the bit reader, a CDEF constrain fast path, row-pointer grid writes and
+the inter-intra SSE walk). Every change is exact: the 242 published vectors, 49 more streams, the three natural
+streams against dav1d, five superres streams and an 8-tile stream with temporal motion vectors decode bit-exact, and
+every encoder configuration measured codes the same bytes as 0.8.11.
 - **Prediction** (P1): unscaled motion compensation through one kernel (`av1_mc_conv8`, the 8 taps in locals, Round2
   and Clip1 inline), the source window copied straight off the plane when it lies inside it (`av1_mc_gather`: the
   edge emulation is a plain copy there), write-backs and the compound blends on row pointers; the warp's filter row
@@ -376,7 +479,7 @@ natural 352x288 streams of `docs/benchmarks.md` takes 3.58x fewer instructions (
 modes). `docs/benchmarks.md` is re-measured at the cut.
 
 **Held to the spec.** The rewritten functions had been pinned through helpers the decoder no longer calls, so the
-suites now drive the production entry points against three new spec-literal ports, each transcribed from the spec
+suites now drive the production entry points against two new spec-literal ports, each transcribed from the spec
 text: `scripts/refs/loopfilters_ref.py` (the deblocking sample filter's every branch at 8, 10 and 12 bits, 16 lines
 in both directions; CDEF's filter on 11 blocks covering both paths, both tap parities and every chroma format; the
 whole loop restoration process on four frames, 4:2:0 / 4:2:2 / 4:4:4 / monochrome, crossing stripes, units and the
