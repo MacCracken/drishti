@@ -1,21 +1,18 @@
 # tests/vpx.tcyr — VP8/VP9 family suite: the boolean arithmetic coder
 # (RFC 6386 7.3 — decoder AND encoder, round-trips + hand-computed
-# known-answer vectors + truncation/bounds faults), the VP8 frame tag /
-# keyframe header + writer round-trip (RFC 6386 9.1/9.2), and the VP9
-# uncompressed header (VP9 spec 6.2-6.2.4, 7.2.x) — keyframe,
-# show_existing short-circuit, render-size branch, and the adversarial
-# set (bad marker/sync/start-code, reserved bits, RGB-in-profile-0,
-# truncation, lying sizes). All vectors hand-built from the specs,
-# every field commented.
+# known-answer vectors + truncation/bounds faults, and the end of the
+# buffer at VP9 9.2's BoolMaxBits), the VP8 frame tag / keyframe header
+# + writer round-trip (RFC 6386 9.1), and the VP9 uncompressed header
+# (VP9 spec 6.2-6.2.4, 7.2.x) — keyframe, show_existing short-circuit,
+# render-size branch, and the adversarial set (bad marker/sync/start-
+# code, reserved bits, RGB-in-profile-0, 4:2:0-in-profile-1/3, zero VP8
+# sizes, the 16384 dimension cap, truncation, lying sizes). All vectors
+# hand-built from the specs, every field commented.
 #
-# Suites explicitly include the lib root + this family's not-yet-wired
-# modules: `cyrius test` auto-includes stdlib only, never [lib] modules
-# (verified at pin 6.4.43). Once vpx_bool/vp8/vp9 are wired into
-# src/main.cyr the self-includes below dedupe into no-ops.
+# Suites explicitly include the lib root: `cyrius test` auto-includes
+# stdlib only, never [lib] modules (verified at pin 6.4.43).
+# src/main.cyr wires vpx_bool.cyr, vp8.cyr and vp9.cyr.
 include "src/main.cyr"
-include "src/vpx_bool.cyr"
-include "src/vp8.cyr"
-include "src/vp9.cyr"
 
 # ================================================================
 # Fixture helpers
@@ -297,6 +294,22 @@ fn test_vbool_faults() {
     assert_eq(vbool_enc_signed(e3, 16, 4), DR_ERR_BOUNDS, "magnitude 16 overflows 4 bits");
     var e4 = vbool_enc_init(16);
     assert_eq(vbool_enc_signed(e4, 0 - 16, 4), DR_ERR_BOUNDS, "magnitude -16 overflows 4 bits");
+    # INT64_MIN: 0 - value wraps back to INT64_MIN, a negative
+    # "magnitude"; the range must be checked before negating.
+    var e5 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e5, 0 - 9223372036854775807 - 1, 4), DR_ERR_BOUNDS, "i64 min magnitude refused");
+    assert_eq(vbool_enc_err(e5), DR_ERR_BOUNDS, "...and latched");
+    # Both ends at n = 32 (|value| < 2^32) and n = 0 (only 0 fits).
+    var e6 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e6, 0 - 4294967295, 32), DR_OK, "-(2^32 - 1) fits 32 bits");
+    assert_eq(vbool_enc_signed(e6, 4294967295, 32), DR_OK, "2^32 - 1 fits 32 bits");
+    assert_eq(vbool_enc_signed(e6, 0, 0), DR_OK, "0 fits 0 bits");
+    var e7 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e7, 0 - 4294967296, 32), DR_ERR_BOUNDS, "-(2^32) overflows 32 bits");
+    var e8 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e8, 4294967296, 32), DR_ERR_BOUNDS, "2^32 overflows 32 bits");
+    var e9 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e9, 0 - 1, 0), DR_ERR_BOUNDS, "-1 overflows 0 bits");
     # Decoder: negative len refuses construction; prob/n bounds latch.
     var b = alloc(4);
     fx_zero(b, 4);
@@ -311,15 +324,19 @@ fn test_vbool_faults() {
 }
 
 fn test_vbool_truncation() {
-    # A buffer shorter than the 2 priming bytes starts truncated (7.3
-    # primes value with two bytes).
+    # A 0-byte buffer starts truncated: VP9 9.2.1 init_bool reads
+    # BoolValue = f(8), and libvpx's has_error is set at once.
     var b = alloc(4);
     fx_zero(b, 4);
     var d0 = vbool_dec_init(b, 0);
     assert_eq(vbool_dec_err(d0), DR_ERR_TRUNCATED, "0-byte stream starts truncated");
     assert_eq(vbool_dec_bool(d0, 128), 0, "truncated decoder returns 0");
+    # A 1-byte buffer does NOT: its one byte fills the 8-bit algorithm
+    # window and BoolMaxBits = 8 * 1 - 8 = 0 (the RFC's second priming
+    # byte is lookahead, primed as zero). test_vbool_tight_partition
+    # drives one to its first shift.
     var d1 = vbool_dec_init(b, 1);
-    assert_eq(vbool_dec_err(d1), DR_ERR_TRUNCATED, "1-byte stream starts truncated");
+    assert_eq(vbool_dec_err(d1), DR_OK, "1-byte stream starts clean");
     # Cutting a valid stream mid-way: decoding far past the cut must
     # latch DR_ERR_TRUNCATED, never crash or hang; later reads return 0.
     var e = vbool_enc_init(16);
@@ -342,7 +359,95 @@ fn test_vbool_truncation() {
 }
 
 # ================================================================
-# VP8 — frame tag / keyframe header parse (RFC 6386 9.1/9.2)
+# Boolean coder — where the buffer ends. The decoder's 16-bit window
+# (RFC 6386 7.3) is 8 algorithm bits plus 8 bits of lookahead; only the
+# algorithm bits count. VP9 9.2.1 sets BoolMaxBits = 8 * len - 8 and
+# 9.2.2 spends one per renormalisation shift; libvpx's
+# vpx_reader_has_error / vp8dx_bool_error fire once the shift count S
+# passes 8 * len - 8. Known answers from scripts/refs/vbool_end_ref.py
+# (RFC 6386 7.3 encoder + VP9 9.2 decoder, transcribed from the texts).
+# ================================================================
+
+# The 12 (prob, bit) symbols of the tight-partition vector, in order:
+#   (60,1) (10,1) (200,0) (10,0) (10,1) (250,1) (10,0) (250,1)
+#   (128,0) (10,1) (60,0) (128,1)
+# Their renormalisations total S = 24 shifts. The RFC encoder flushes
+# them to 49 d9 b4 ec 00; 24 = 8 * 4 - 8, so the first 4 bytes hold
+# every bit the decode consumes.
+fn fx_vbool_tight_syms(probs, bits) {
+    store8(probs, 60);  store8(bits, 1);
+    store8(probs + 1, 10);  store8(bits + 1, 1);
+    store8(probs + 2, 200); store8(bits + 2, 0);
+    store8(probs + 3, 10);  store8(bits + 3, 0);
+    store8(probs + 4, 10);  store8(bits + 4, 1);
+    store8(probs + 5, 250); store8(bits + 5, 1);
+    store8(probs + 6, 10);  store8(bits + 6, 0);
+    store8(probs + 7, 250); store8(bits + 7, 1);
+    store8(probs + 8, 128); store8(bits + 8, 0);
+    store8(probs + 9, 10);  store8(bits + 9, 1);
+    store8(probs + 10, 60); store8(bits + 10, 0);
+    store8(probs + 11, 128); store8(bits + 11, 1);
+    return 0;
+}
+
+# Decode the 12 tight-partition symbols from d; 1 if every bit matches.
+fn fx_vbool_tight_decode(d, probs, bits): i64 {
+    var ok = 1;
+    var i = 0;
+    while (i < 12) {
+        if (vbool_dec_bool(d, load8(probs + i)) != load8(bits + i)) { ok = 0; }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn test_vbool_tight_partition() {
+    var probs = alloc(12);   # bytes: one 8-bit probability per symbol
+    var bits = alloc(12);    # bytes: the encoded bit per symbol
+    fx_vbool_tight_syms(probs, bits);
+    var b = alloc(4);        # bytes: the tight partition
+    store8(b, 0x49); store8(b + 1, 0xD9); store8(b + 2, 0xB4); store8(b + 3, 0xEC);
+    # LAST VALID: S = 24 = 8 * 4 - 8 spends BoolMaxBits exactly.
+    var d = vbool_dec_init(b, 4);
+    assert_eq(fx_vbool_tight_decode(d, probs, bits), 1, "all 12 symbols decode from the tight 4 bytes");
+    assert_eq(vbool_dec_err(d), DR_OK, "S = 24 = 8*4 - 8: a tight partition is not truncated");
+    assert_eq(vbool_dec_pos(d), 4, "every byte shifted in, the position never past len");
+    # A 13th symbol at prob 191 takes no shift: S stays 24, still clean.
+    assert_eq(vbool_dec_bool(d, 191), 0, "no-shift 13th symbol decodes 0");
+    assert_eq(vbool_dec_err(d), DR_OK, "no shift, no truncation");
+    # FIRST INVALID: a 13th symbol at prob 95 takes exactly one shift,
+    # S = 25 = 8 * 4 - 7, which brings a bit from past the end into the
+    # algorithm window.
+    var d2 = vbool_dec_init(b, 4);
+    assert_eq(fx_vbool_tight_decode(d2, probs, bits), 1, "the 12 symbols again");
+    assert_eq(vbool_dec_bool(d2, 95), 0, "13th symbol decodes (resolved before renormalisation)");
+    assert_eq(vbool_dec_err(d2), DR_ERR_TRUNCATED, "S = 25 = 8*4 - 7: the first shift past the end latches");
+    assert_eq(vbool_dec_bool(d2, 128), 0, "later calls return 0");
+    # Cut one byte shorter, the same symbols run past BoolMaxBits = 16.
+    var d3 = vbool_dec_init(b, 3);
+    fx_vbool_tight_decode(d3, probs, bits);
+    assert_eq(vbool_dec_err(d3), DR_ERR_TRUNCATED, "3 bytes cannot hold 24 shifts");
+    # A 1-byte buffer 0xFF: BoolMaxBits = 0, so its first shift is its
+    # first error. value = 0xFF00, range 255:
+    #   prob 1:   split 1,   0xFF00 >= 0x100  -> 1, range 254, no shift
+    #   prob 1:   split 1,   0xFE00 >= 0x100  -> 1, range 253, no shift
+    #   prob 255: split 252, 0xFD00 - 0x100 = 0xFC00 >= 0xFC00 -> 1,
+    #             range 1 -> 7 shifts past the end
+    var one = alloc(1);      # bytes
+    store8(one, 0xFF);
+    var d4 = vbool_dec_init(one, 1);
+    assert_eq(vbool_dec_bool(d4, 1), 1, "1-byte: prob 1 decodes 1, no shift");
+    assert_eq(vbool_dec_bool(d4, 1), 1, "1-byte: again");
+    assert_eq(vbool_dec_err(d4), DR_OK, "S = 0 = 8*1 - 8: clean");
+    assert_eq(vbool_dec_bool(d4, 255), 1, "the latching call still returns its bool (1)");
+    assert_eq(vbool_dec_err(d4), DR_ERR_TRUNCATED, "its 7 shifts run past BoolMaxBits = 0");
+    assert_eq(vbool_dec_bool(d4, 1), 0, "later calls return 0");
+    assert_eq(vbool_dec_pos(d4), 1, "the position never passes len");
+    return 0;
+}
+
+# ================================================================
+# VP8 — frame tag / keyframe header parse (RFC 6386 9.1)
 # ================================================================
 
 fn test_vp8_parse_keyframe() {
@@ -365,20 +470,22 @@ fn test_vp8_parse_keyframe() {
 }
 
 fn test_vp8_parse_interframe() {
-    # Interframe tag: bit0 = 1 (NOT key), version 0, show 1, size 0:
-    # tmp = 1 | (1<<4) = 17 -> bytes 11 00 00; chunk is 3 bytes, no
-    # start code / dimensions.
-    var b = alloc(3);
-    store8(b, 0x11);
+    # Interframe tag: bit0 = 1 (NOT key), version 0, show 1, size 1:
+    # tmp = 1 | (1<<4) | (1<<5) = 49 -> bytes 31 00 00; chunk is 3
+    # bytes, no start code / dimensions; then the 1-byte partition (the
+    # smallest libvpx accepts: a 0-byte first partition is corrupt).
+    var b = alloc(4);
+    store8(b, 0x31);
     store8(b + 1, 0x00);
     store8(b + 2, 0x00);
+    store8(b + 3, 0x00);    # first partition: 1 byte
     var e = 0;
-    var h = vp8_parse_frame_hdr(b, 3, &e);
+    var h = vp8_parse_frame_hdr(b, 4, &e);
     assert(h != 0, "interframe header parses");
     assert_eq(e, DR_OK, "no error");
     assert_eq(vp8_hdr_key_frame(h), 0, "not a key frame");
     assert_eq(vp8_hdr_show_frame(h), 1, "show_frame 1");
-    assert_eq(vp8_hdr_part_size(h), 0, "part_size 0");
+    assert_eq(vp8_hdr_part_size(h), 1, "part_size 1");
     assert_eq(vp8_hdr_width(h), 0, "no width on interframes");
     assert_eq(vp8_hdr_size(h), 3, "interframe chunk is 3 bytes");
     return 0;
@@ -408,13 +515,57 @@ fn test_vp8_faults() {
     store8(bs + 3, 0x9C);
     assert_eq(vp8_parse_frame_hdr(bs, flen, &e), 0, "bad start code rejected");
     assert_eq(e, VP8_ERR_BAD_START_CODE, "start-code error is the family code");
-    # Version above 3 (9.2 defines 0-3): tag tmp = 4<<1 = 8 -> 08 00 00.
+    # Version above 3 (9.1 defines 0-3): tag tmp = 4<<1 = 8 -> 08 00 00.
     var bv = alloc(3);
     store8(bv, 0x08);
     store8(bv + 1, 0x00);
     store8(bv + 2, 0x00);
     assert_eq(vp8_parse_frame_hdr(bv, 3, &e), 0, "version 4 rejected");
     assert_eq(e, DR_ERR_UNSUPPORTED, "undefined-version code");
+    # A zero first-partition size: libvpx vp8_decode_frame refuses it
+    # ("Corrupt partition 0 length"). Interframe tag bit0 = 1, version 0,
+    # show 1, size 0: tmp = 1 | (1<<4) = 17 -> bytes 11 00 00.
+    var bz = alloc(3);
+    store8(bz, 0x11);
+    store8(bz + 1, 0x00);
+    store8(bz + 2, 0x00);
+    assert_eq(vp8_parse_frame_hdr(bz, 3, &e), 0, "0-byte first partition rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "zero partition size -> bad header");
+    # The same on a keyframe: tag 10 00 00 (key, version 0, show 1,
+    # size 0), start code, 16x16 (10 00 / 10 00).
+    var bkz = alloc(10);
+    store8(bkz, 0x10); store8(bkz + 1, 0x00); store8(bkz + 2, 0x00);
+    store8(bkz + 3, 0x9d); store8(bkz + 4, 0x01); store8(bkz + 5, 0x2a);
+    store8(bkz + 6, 0x10); store8(bkz + 7, 0x00);   # width 16, hscale 0
+    store8(bkz + 8, 0x10); store8(bkz + 9, 0x00);   # height 16, vscale 0
+    assert_eq(vp8_parse_frame_hdr(bkz, 10, &e), 0, "keyframe 0-byte partition rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "keyframe zero partition size -> bad header");
+    # Zero keyframe dimensions: libvpx vp8_peek_si_internal refuses
+    # !(w && h) as a corrupt frame. Tag 30 00 00 (key, version 0, show
+    # 1, size 1), start code, then the width/height words, then the
+    # 1-byte partition. Each axis at 0 (first invalid) and 1 (last
+    # valid), the other axis held at 1.
+    var bd = alloc(11);
+    store8(bd, 0x30); store8(bd + 1, 0x00); store8(bd + 2, 0x00);
+    store8(bd + 3, 0x9d); store8(bd + 4, 0x01); store8(bd + 5, 0x2a);
+    store8(bd + 6, 0x00); store8(bd + 7, 0x00);     # width 0
+    store8(bd + 8, 0x01); store8(bd + 9, 0x00);     # height 1
+    store8(bd + 10, 0x00);                          # partition byte
+    assert_eq(vp8_parse_frame_hdr(bd, 11, &e), 0, "width 0 keyframe rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "width 0 -> bad header");
+    store8(bd + 6, 0x00); store8(bd + 7, 0x40);     # width 0 under hscale 1
+    assert_eq(vp8_parse_frame_hdr(bd, 11, &e), 0, "width 0 with a scale code rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "the 14-bit width is what counts");
+    store8(bd + 6, 0x01); store8(bd + 7, 0x00);     # width 1
+    store8(bd + 8, 0x00); store8(bd + 9, 0x00);     # height 0
+    assert_eq(vp8_parse_frame_hdr(bd, 11, &e), 0, "height 0 keyframe rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "height 0 -> bad header");
+    store8(bd + 8, 0x01);                           # height 1
+    var h1 = vp8_parse_frame_hdr(bd, 11, &e);
+    assert(h1 != 0, "1x1 keyframe with a 1-byte partition parses");
+    assert_eq(e, DR_OK, "1x1 -> ok");
+    assert_eq(vp8_hdr_width(h1), 1, "width 1");
+    assert_eq(vp8_hdr_height(h1), 1, "height 1");
     return 0;
 }
 
@@ -449,11 +600,14 @@ fn test_vp8_write_roundtrip() {
     assert(h2 != 0, "written header parses back");
     assert_eq(vp8_hdr_width(h2), 176, "width survives the round-trip");
     assert_eq(vp8_hdr_vscale(h2), 1, "vscale survives the round-trip");
-    # Interframe write: 3 bytes, matches the hand vector 11 00 00.
-    var hi = vp8_hdr_new(0, 0, 1, 0, 0, 0, 0, 0, &e);
+    # Interframe write: 3 bytes, matches the hand vector 31 00 00
+    # (test_vp8_parse_interframe: not key, version 0, show 1, size 1).
+    var hi = vp8_hdr_new(0, 0, 1, 1, 0, 0, 0, 0, &e);
+    assert(hi != 0, "interframe header builds (size 1, no dimensions)");
+    if (hi == 0) { return 0; }
     var wi = vp8_write_frame_hdr(hi, &wlen);
     assert_eq(wlen, 3, "interframe chunk writes 3 bytes");
-    assert_eq(load8(wi), 0x11, "interframe tag byte 0");
+    assert_eq(load8(wi), 0x31, "interframe tag byte 0");
     assert_eq(load8(wi + 1), 0x00, "interframe tag byte 1");
     assert_eq(load8(wi + 2), 0x00, "interframe tag byte 2");
     return 0;
@@ -461,14 +615,26 @@ fn test_vp8_write_roundtrip() {
 
 fn test_vp8_builder_faults() {
     var e = 0;
-    assert_eq(vp8_hdr_new(1, 5, 1, 0, 16, 16, 0, 0, &e), 0, "version 5 refused");
+    assert_eq(vp8_hdr_new(1, 5, 1, 1, 16, 16, 0, 0, &e), 0, "version 5 refused");
     assert_eq(e, DR_ERR_UNSUPPORTED, "version bound code");
-    assert_eq(vp8_hdr_new(1, 0, 1, 0, 0x4000, 16, 0, 0, &e), 0, "width 2^14 refused");
+    assert_eq(vp8_hdr_new(1, 0, 1, 1, 0x4000, 16, 0, 0, &e), 0, "width 2^14 refused");
     assert_eq(e, DR_ERR_BOUNDS, "width bound code");
     assert_eq(vp8_hdr_new(1, 0, 1, 0x80000, 16, 16, 0, 0, &e), 0, "part_size 2^19 refused");
     assert_eq(e, DR_ERR_BOUNDS, "part_size bound code");
-    assert_eq(vp8_hdr_new(1, 0, 1, 0, 16, 16, 4, 0, &e), 0, "hscale 4 refused");
+    assert_eq(vp8_hdr_new(1, 0, 1, 1, 16, 16, 4, 0, &e), 0, "hscale 4 refused");
     assert_eq(e, DR_ERR_BOUNDS, "hscale bound code");
+    # The builder refuses what the parser refuses (a written header must
+    # parse back): a zero first-partition size, zero keyframe dimensions.
+    assert_eq(vp8_hdr_new(0, 0, 1, 0, 0, 0, 0, 0, &e), 0, "part_size 0 refused");
+    assert_eq(e, DR_ERR_BOUNDS, "part_size 0 code");
+    assert_eq(vp8_hdr_new(1, 0, 1, 1, 0, 16, 0, 0, &e), 0, "keyframe width 0 refused");
+    assert_eq(e, DR_ERR_BOUNDS, "keyframe width 0 code");
+    assert_eq(vp8_hdr_new(1, 0, 1, 1, 16, 0, 0, 0, &e), 0, "keyframe height 0 refused");
+    assert_eq(e, DR_ERR_BOUNDS, "keyframe height 0 code");
+    var hb = vp8_hdr_new(1, 0, 1, 1, 1, 1, 0, 0, &e);
+    assert(hb != 0, "1x1 keyframe, 1-byte partition: the smallest builds");
+    assert_eq(e, DR_OK, "1x1 builds clean");
+    assert(vp8_hdr_new(0, 0, 1, 1, 0, 0, 0, 0, &e) != 0, "interframes carry no dimensions: 0x0 builds");
     return 0;
 }
 
@@ -577,6 +743,157 @@ fn test_vp9_faults() {
 }
 
 # ================================================================
+# Writer-built VP9 keyframe uncompressed header (spec 6.2), MSB-first
+# through the core DrBw writer; test_vp9_bw_crosscheck pins it to the
+# hand-packed fx_vp9_key. Fields, in order:
+#   frame_marker f(2) = 2; profile_low_bit f(1) = profile & 1;
+#   profile_high_bit f(1) = profile >> 1; reserved_zero f(1) = 0
+#   (profile 3 only); show_existing_frame f(1) = 0; frame_type f(1) = 0
+#   (KEY_FRAME, 7.2); show_frame f(1) = 1; error_resilient_mode f(1) = 0;
+#   frame_sync_code 49 83 42 (6.2.1);
+#   color_config (6.2.2): ten_or_twelve_bit f(1) = 0 (profile >= 2
+#   only, -> 10-bit); color_space f(3) = cs; then, when cs != CS_RGB,
+#   color_range f(1) = 0 and, for profiles 1/3 only, subsampling_x
+#   f(1) = ssx, subsampling_y f(1) = ssy, reserved_zero f(1) = 0
+#   (ssx/ssy are not coded for profiles 0/2: implied 4:2:0);
+#   frame_size (6.2.3): frame_width_minus_1 f(16) = wm1,
+#   frame_height_minus_1 f(16) = hm1;
+#   render_size (6.2.4): render_and_frame_size_different f(1) = 0;
+#   then zero-padded to a byte.
+# ================================================================
+fn fx_vp9_bw_key(profile, cs, ssx, ssy, wm1, hm1, out_len): i64 {
+    var bw = dr_bw_init(16);
+    dr_bw_put_bits(bw, 2, 2);                 # frame_marker
+    dr_bw_put_bit(bw, profile & 1);           # profile_low_bit
+    dr_bw_put_bit(bw, profile >> 1);          # profile_high_bit
+    if (profile == 3) { dr_bw_put_bit(bw, 0); }   # reserved_zero
+    dr_bw_put_bit(bw, 0);                     # show_existing_frame
+    dr_bw_put_bit(bw, 0);                     # frame_type = KEY_FRAME
+    dr_bw_put_bit(bw, 1);                     # show_frame
+    dr_bw_put_bit(bw, 0);                     # error_resilient_mode
+    dr_bw_put_bits(bw, 0x49, 8);              # frame_sync_code
+    dr_bw_put_bits(bw, 0x83, 8);
+    dr_bw_put_bits(bw, 0x42, 8);
+    if (profile >= 2) { dr_bw_put_bit(bw, 0); }   # ten_or_twelve_bit
+    dr_bw_put_bits(bw, cs, 3);                # color_space
+    if (cs != VP9_CS_RGB) {
+        dr_bw_put_bit(bw, 0);                 # color_range (studio)
+        if ((profile == 1) || (profile == 3)) {
+            dr_bw_put_bit(bw, ssx);           # subsampling_x
+            dr_bw_put_bit(bw, ssy);           # subsampling_y
+            dr_bw_put_bit(bw, 0);             # reserved_zero
+        }
+    }
+    dr_bw_put_bits(bw, wm1, 16);              # frame_width_minus_1
+    dr_bw_put_bits(bw, hm1, 16);              # frame_height_minus_1
+    dr_bw_put_bit(bw, 0);                     # render_and_frame_size_different
+    store64(out_len, dr_bw_flush(bw));
+    return dr_bw_buf(bw);
+}
+
+# 1 when a DrFrame of w x h (3 planes, 4:2:0, 8-bit, no border) can be
+# allocated, 0 when dr_frame_new refuses it as DR_ERR_OVERSIZE.
+fn fx_vpx_frame_fits(w, h): i64 {
+    var e = 0;
+    if (dr_frame_new(w, h, 3, 1, 1, 8, 0, &e) != 0) { return 1; }
+    assert_eq(e, DR_ERR_OVERSIZE, "the only refusal is the dimension cap");
+    return 0;
+}
+
+fn test_vp9_bw_crosscheck() {
+    var hl = 0;
+    var hand = fx_vp9_key(&hl);
+    var bl = 0;
+    var built = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 175, 143, &bl);
+    assert_eq(bl, hl, "writer-built header has the hand-packed length");
+    var same = 1;
+    var i = 0;
+    while (i < hl) {
+        if (load8(built + i) != load8(hand + i)) { same = 0; }
+        i = i + 1;
+    }
+    assert_eq(same, 1, "writer-built header is byte-identical to fx_vp9_key");
+    return 0;
+}
+
+fn test_vp9_subsampling_profiles() {
+    # 7.2.2: "It is a requirement of bitstream conformance that either
+    # subsampling_x is equal to 0 or subsampling_y is equal to 0 when
+    # profile_low_bit is equal to 1" — 4:2:0 belongs to profiles 0/2.
+    # libvpx: "4:2:0 color not supported in profile 1 or 3"; ffmpeg:
+    # "YUV 4:2:0 not supported in profile %d".
+    var e = 0;
+    var l = 0;
+    var b = fx_vp9_bw_key(1, VP9_CS_BT_601, 1, 1, 63, 63, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "profile 1 4:2:0 rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "profile 1 4:2:0 -> bad header");
+    b = fx_vp9_bw_key(3, VP9_CS_BT_601, 1, 1, 63, 63, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "profile 3 4:2:0 rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "profile 3 4:2:0 -> bad header");
+    # The three formats the rule leaves profiles 1/3, each axis alone.
+    b = fx_vp9_bw_key(1, VP9_CS_BT_601, 1, 0, 63, 63, &l);
+    var h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "profile 1 4:2:2 parses");
+    assert_eq(e, DR_OK, "4:2:2 ok");
+    assert_eq(vp9_hdr_subsampling_x(h), 1, "4:2:2 ssx 1");
+    assert_eq(vp9_hdr_subsampling_y(h), 0, "4:2:2 ssy 0");
+    b = fx_vp9_bw_key(1, VP9_CS_BT_601, 0, 1, 63, 63, &l);
+    h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "profile 1 4:4:0 parses");
+    assert_eq(vp9_hdr_subsampling_x(h), 0, "4:4:0 ssx 0");
+    assert_eq(vp9_hdr_subsampling_y(h), 1, "4:4:0 ssy 1");
+    b = fx_vp9_bw_key(3, VP9_CS_BT_601, 1, 0, 63, 63, &l);
+    h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "profile 3 4:2:2 parses");
+    assert_eq(vp9_hdr_bit_depth(h), 10, "profile 3, ten_or_twelve_bit 0 -> 10-bit");
+    assert_eq(vp9_hdr_width(h), 64, "profile 3 header parsed through frame_size");
+    b = fx_vp9_bw_key(1, VP9_CS_BT_601, 0, 0, 63, 63, &l);
+    assert(vp9_parse_uncompressed_header(b, l, &e) != 0, "profile 1 4:4:4 parses");
+    # Profiles 0/2 imply 4:2:0 (no subsampling bits): still fine.
+    b = fx_vp9_bw_key(2, VP9_CS_BT_601, 0, 0, 63, 63, &l);
+    h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "profile 2 parses");
+    assert_eq(vp9_hdr_subsampling_x(h), 1, "profile 2 implies 4:2:0");
+    return 0;
+}
+
+fn test_vp9_dimension_cap() {
+    # frame_size() codes 16-bit minus_1 fields (up to 65536 per side).
+    # drishti's frame cap is DR_FRAME_MAX_DIM = 16384 per side; the
+    # parser refuses above it with DR_ERR_OVERSIZE, so a header parses
+    # iff dr_frame_new can hold its frame. Each axis at the last valid
+    # (16384) and first invalid (16385) size, the other axis at 16.
+    var e = 0;
+    var l = 0;
+    var b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 16383, 15, &l);
+    var h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "16384 wide parses");
+    assert_eq(vp9_hdr_width(h), 16384, "width 16384");
+    assert_eq(fx_vpx_frame_fits(16384, 16), 1, "...and a DrFrame holds it");
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 16384, 15, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "16385 wide refused");
+    assert_eq(e, DR_ERR_OVERSIZE, "16385 wide -> oversize");
+    assert_eq(fx_vpx_frame_fits(16385, 16), 0, "...as dr_frame_new refuses it");
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 15, 16383, &l);
+    h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "16384 tall parses");
+    assert_eq(vp9_hdr_height(h), 16384, "height 16384");
+    assert_eq(fx_vpx_frame_fits(16, 16384), 1, "...and a DrFrame holds it");
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 15, 16384, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "16385 tall refused");
+    assert_eq(e, DR_ERR_OVERSIZE, "16385 tall -> oversize");
+    assert_eq(fx_vpx_frame_fits(16, 16385), 0, "...as dr_frame_new refuses it");
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 65535, 65535, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "65536 x 65536 refused");
+    assert_eq(e, DR_ERR_OVERSIZE, "the 16-bit maximum -> oversize");
+    # A truncation inside frame_size stays a truncation, not oversize.
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 65535, 65535, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, 6, &e), 0, "cut inside frame_size");
+    assert_eq(e, DR_ERR_TRUNCATED, "cut inside frame_size -> truncated");
+    return 0;
+}
+
+# ================================================================
 # Family error codes stay distinct (band 70-89, src/drishti.cyr)
 # ================================================================
 
@@ -634,6 +951,7 @@ fn main() {
     test_group("vbool faults");
     test_vbool_faults();
     test_vbool_truncation();
+    test_vbool_tight_partition();
     test_group("vp8 parse");
     test_vp8_parse_keyframe();
     test_vp8_parse_interframe();
@@ -646,6 +964,9 @@ fn main() {
     test_vp9_parse_render_size();
     test_vp9_parse_show_existing();
     test_vp9_faults();
+    test_vp9_bw_crosscheck();
+    test_vp9_subsampling_profiles();
+    test_vp9_dimension_cap();
     test_group("error bands");
     test_vpx_error_band();
     test_group("OOM fault injection");

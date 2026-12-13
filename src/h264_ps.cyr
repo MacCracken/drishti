@@ -5,9 +5,10 @@
 # first.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
-# src/drishti.cyr (DR_ERR_*), src/bits.cyr (DrBr + ue/se exp-Golomb)
-# and src/h264_nal.cyr (H264_ERR_* band codes). Every symbol carries
-# the h264_ family prefix.
+# src/drishti.cyr (DR_ERR_*), src/bits.cyr (DrBr + ue/se exp-Golomb),
+# src/frame.cyr (DR_FRAME_MAX_DIM, the dimension cap) and
+# src/h264_nal.cyr (H264_ERR_* band codes). Every symbol carries the
+# h264_ family prefix.
 #
 # Spec: ITU-T Rec. H.264 (authoritative) —
 #   7.3.2.1.1    seq_parameter_set_data() syntax
@@ -69,11 +70,17 @@
 #   +112: redundant_pic_cnt_present_flag
 
 # Bomb guard: pic_width_in_mbs_minus1 / pic_height_in_map_units_minus1
-# above this yield DR_ERR_OVERSIZE. 1024 MBs = 16384 luma samples per
-# axis — beyond every defined level's MaxFS (levels top out at 6.2 =
-# 139264 total MBs, 8K frames), so any real SPS fits with margin.
+# above this yield DR_ERR_OVERSIZE as soon as they are read. 1024 MBs =
+# 16384 luma samples = DR_FRAME_MAX_DIM (src/frame.cyr). The guard that
+# decides is on the computed CODED sample size (h264_sps_parse): width
+# (pw_m1 + 1) * 16 and FrameHeightInMbs * 16 must each fit a DrFrame,
+# and FrameHeightInMbs doubles the map units when frame_mbs_only_flag
+# is 0, so an interlaced SPS is capped at 512 map units. A.3.1 admits
+# up to Sqrt(MaxFS * 8) = 1055 MBs (16880 samples) per side at level
+# 6.x (1055 x 132 MBs <= MaxFS 139264): drishti refuses those extreme
+# aspect ratios past 16384 by design (DR_ERR_OVERSIZE).
 enum H264PsLimits {
-    H264_PS_MAX_MBS_MINUS1 = 1023;
+    H264_PS_MAX_MBS_MINUS1 = 1023;   # (DR_FRAME_MAX_DIM / 16) - 1
 }
 
 # Internal helper: latch an error into *out_err and return 0 (the
@@ -147,7 +154,9 @@ fn h264_ps_skip_scaling_list(br, size): i64 {
 #   DR_ERR_BOUNDS      — negative len
 #   H264_ERR_BAD_SPS   — a field outside its 7.4.2.1.1 range, or
 #                        cropping that consumes the whole frame
-#   DR_ERR_OVERSIZE    — width/height in MBs above the bomb guard
+#   DR_ERR_OVERSIZE    — coded width or height in samples above
+#                        DR_FRAME_MAX_DIM (16384): a frame no DrFrame
+#                        can hold
 #   DR_ERR_UNSUPPORTED — pic_order_cnt_type == 1 (out of 0.7.0 scope)
 #   DR_ERR_OOM         — allocation failure
 fn h264_sps_parse(rbsp, len, out_err): i64 {
@@ -314,6 +323,11 @@ fn h264_sps_parse(rbsp, len, out_err): i64 {
     #                      (pic_height_in_map_units_minus1 + 1)
     var w = (pw_m1 + 1) * 16;
     var h = (2 - frame_mbs_only) * (ph_m1 + 1) * 16;
+    # Dimension cap on the CODED size the decoder allocates (the map-
+    # unit guard above cannot see the interlaced doubling).
+    if ((w > DR_FRAME_MAX_DIM) || (h > DR_FRAME_MAX_DIM)) {
+        return h264_ps_fail(out_err, DR_ERR_OVERSIZE);
+    }
     # ChromaArrayType: 0 when separate_colour_plane_flag, else
     # chroma_format_idc. SubWidthC/SubHeightC from Table 6-1.
     var chroma_array_type = chroma_format_idc;

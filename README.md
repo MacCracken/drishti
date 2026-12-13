@@ -51,10 +51,11 @@ transform, no block under 8x8), and everything else not done or not measured, ar
 9311 matched / 0 known-gap / 0 regressed / 0 skipped.
 
 The other three families are at their 0.7.0 baseline, the bitstream and header layer:
-- **H.264** — Annex-B scan, NAL headers, emulation prevention both ways, the full SPS (High-profile branch and crop
-  math included), PPS;
-- **H.265** — Annex-B scan, two-byte NAL headers, profile_tier_level, VPS / SPS / PPS with crop math and
-  dimension-bomb guards;
+- **H.264** — Annex-B scan, NAL headers, emulation prevention both ways, the SPS through
+  vui_parameters_present_flag (High-profile branch, crop math and the dimension cap included; VUI is not parsed),
+  PPS;
+- **H.265** — Annex-B scan, two-byte NAL headers, profile_tier_level, VPS / SPS / PPS with crop math and the
+  DR_FRAME_MAX_DIM dimension cap;
 - **VP8/VP9** — the RFC 6386 boolean arithmetic coder (decoder and encoder, bounds-hardened), VP8 frame framing and
   a byte-exact writer, the VP9 uncompressed header.
 

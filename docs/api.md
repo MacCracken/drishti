@@ -61,7 +61,7 @@ suby = 0`, 4:4:4 is both 0.
 | `dr_frame_width(f)`, `dr_frame_height(f)`, `dr_frame_num_planes(f)`, `dr_frame_bit_depth(f)`, `dr_frame_subx(f)`, `dr_frame_suby(f)` | its shape |
 | `dr_frame_plane_width(f, p)`, `dr_frame_plane_height(f, p)`, `dr_frame_plane_stride(f, p)`, `dr_frame_plane_ptr(f, p)` | plane `p`'s visible size, its stride in samples, and the address of its sample (0, 0) |
 | `dr_frame_get(f, p, x, y)`, `dr_frame_set(f, p, x, y, v)` | one sample (no bounds check: stay inside the plane) |
-| `dr_frame_fill(f, p, v)` | every sample of plane `p` |
+| `dr_frame_fill(f, p, v)` | every visible sample of plane `p` (not the border) |
 | `dr_frame_clone(f, &err)` | a copy of the visible samples, the caller's for good |
 
 Samples are stored as little-endian `u16`: `load16(dr_frame_plane_ptr(f, p) + ((y * stride) + x) * 2)`. A frame

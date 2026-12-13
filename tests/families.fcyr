@@ -1,0 +1,910 @@
+# tests/families.fcyr — fuzz harness for the parsers the next three arcs start from (0.8.12): the H.264 Annex-B
+# scanner, NAL header, EPB strip / insert, Annex-B composer, SPS and PPS; the H.265 Annex-B scanner, NAL header, EPB
+# strip, VPS, SPS and PPS; the VP8 frame header (parser, builder and writer); the VP9 uncompressed header; and the
+# VP8/VP9 boolean coder, decoder and encoder.
+#
+# SEEDS: parameter sets and frame headers from real encoders, so mutations start inside the deep fields: libx264
+# (Constrained Baseline, High, High interlaced, High 4:4:4 10-bit), libx265 (Main, Main 10, RExt 4:4:4) and libvpx
+# (VP8 key and inter frames, VP9 profiles 0, 1 at 4:4:4 and 4:2:2, and 2 at 10-bit), made with ffmpeg from its
+# testsrc2 source and copied out as hex; the VP8 frames keep the first 64 / 40 bytes of their first partition with
+# first_part_size patched to match. Plus STRUCTURED seeds: headers built field by field through the core DrBw writer
+# with random values (huge exp-Golomb codes, every dimension near the 16384 cap, every VP9 profile and subsampling),
+# and bool-coded streams the encoder makes from random symbols.
+#
+# MUTATIONS (1 to 4 per mutant): a bit flip; a byte set to an interesting value; a truncation; a byte inserted or
+# deleted; a run of zero bytes (start-code and emulation-prevention patterns, exp-Golomb zero runs).
+#
+# THE ORACLES:
+#   * it comes back: no crash, and no hang (alarm(60) kills a run that stops making progress, x86_64 Linux);
+#   * every input is FENCED against an unreadable page — its last byte against a trailing guard (an over-read
+#     faults), then its first byte after a leading guard (an under-read faults) — and the two runs, made after a
+#     poisoned arena reset, must give the same outcome: refusals are deterministic and nothing reads stale memory;
+#   * every error is a documented code, and the stateful readers' errors are STICKY (the scanners report the same
+#     code again; a faulted bool decoder returns 0 and keeps its code); an end-of-stream is repeatable;
+#   * every NAL span a scanner yields lies inside its buffer, and a scan ends within len + 1 calls;
+#   * every record a parser accepts satisfies its spec ranges, and every accepted picture fits a DrFrame
+#     (sides in 1..DR_FRAME_MAX_DIM, the cropped size inside the coded one);
+#   * round trips: extract(epb_insert(x)) == x and the encapsulation holds no 00 00 0x (x <= 2) nor ends in 00 00;
+#     h264_annexb_wrap(x) either refuses an RBSP ending in an odd zero run or scans back as one NAL whose RBSP is x;
+#     an accepted VP8 header rebuilt through vp8_hdr_new + vp8_write_frame_hdr gives back its own bytes; bools
+#     encoded and flushed decode back clean;
+#   * the bool decoder's end of buffer: a decode of a flushed stream cut to L bytes that reports DR_OK has decoded
+#     every symbol right, and cleanliness is monotone in L.
+#
+# `make fuzz` runs it through `cyrius test`; it takes a few seconds.
+include "src/main.cyr"
+
+var Fam_Seed = 0x0812FA3117;
+fn fam_rand(): i64 {
+    var s = Fam_Seed;
+    s = s ^ (s << 13);
+    s = s ^ (s >> 7);
+    s = s ^ (s << 17);
+    s = s & 0x7FFFFFFFFFFFFFFF;
+    Fam_Seed = s;
+    return s;
+}
+fn fam_below(n): i64 {
+    if (n <= 0) { return 0; }
+    return fam_rand() % n;
+}
+
+# ---- oracle failures: counted (the run keeps going so one run reports them all), the first 20 printed ----
+var Fam_Bad = 0;
+var Fam_Iter = 0;
+fn fam_check(cond, msg): i64 {
+    if (cond) { return 0; }
+    Fam_Bad = Fam_Bad + 1;
+    if (Fam_Bad <= 20) {
+        print("FAMBAD ", 7);
+        print(msg, strlen(msg));
+        print(" at mutant ", 11);
+        print_num(Fam_Iter);
+        print("\n", 1);
+    }
+    return 0;
+}
+fn fam_mix(h, v): i64 {
+    return ((h * 31) + v) & 0x7FFFFFFFFFFFFFFF;
+}
+fn fam_mix_bytes(h, p, n): i64 {
+    var x = fam_mix(h, n);
+    var i = 0;
+    while (i < n) { x = fam_mix(x, load8(p + i)); i = i + 1; }
+    return x;
+}
+
+# ---- FENCED buffers (the electric-fence technique of tests/av1_corpus.fcyr): two slots, so a VP8 frame and its
+# first partition can each sit against a guard page. side 0: the data's LAST byte against a trailing PROT_NONE page;
+# side 1: its FIRST byte after a leading one. x86_64 Linux syscalls. ----
+var Fam_FMap = 0;      # [2] mappings
+var Fam_FMapLen = 0;   # [2] mapping lengths
+fn fam_fence(slot, src, len, side): i64 {
+    var data_pages = (len + 4095) >> 12;
+    if (data_pages == 0) { data_pages = 1; }
+    var maplen = (data_pages + 1) << 12;
+    var m = syscall(9, 0, maplen, 3, 0x22, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, PRIVATE | ANONYMOUS)
+    var dst = m + 4096;                                  # side 1: after a leading guard page
+    if (side == 0) {
+        syscall(10, m + (data_pages << 12), 4096, 0);    # mprotect(the last page, PROT_NONE)
+        dst = m + (data_pages << 12) - len;
+    } else {
+        syscall(10, m, 4096, 0);                         # mprotect(the first page, PROT_NONE)
+    }
+    var j = 0;
+    while (j < len) { store8(dst + j, load8(src + j)); j = j + 1; }
+    store64(Fam_FMap + (slot * 8), m);
+    store64(Fam_FMapLen + (slot * 8), maplen);
+    return dst;
+}
+fn fam_unfence(slot): i64 {
+    syscall(11, load64(Fam_FMap + (slot * 8)), load64(Fam_FMapLen + (slot * 8)));
+    return 0;
+}
+
+# ---- the parsers' allocations come from a scope arena, reset (poisoned) between the two runs of a mutant ----
+var Fam_Arena = 0;
+
+# ================================================================
+# Seeds
+# ================================================================
+enum FamKind {
+    FAM_H264_NAL = 1;      # one H.264 NAL unit: header byte + EPB'd payload
+    FAM_H265_NAL = 2;      # one H.265 NAL unit: two-byte header + EPB'd payload
+    FAM_VP8      = 3;      # a VP8 frame: uncompressed chunk + first partition
+    FAM_VP9      = 4;      # a VP9 frame's start: uncompressed header + more
+    FAM_H264_AB  = 5;      # an H.264 Annex-B byte stream
+    FAM_H265_AB  = 6;      # an H.265 Annex-B byte stream
+    FAM_VBOOL    = 7;      # bool-coded bytes
+}
+var Fam_NSeed = 0;
+var Fam_SeedBuf = 0;    # [96] seed pointers
+var Fam_SeedLen = 0;    # [96] seed lengths
+var Fam_SeedKind = 0;   # [96] FamKind
+fn fam_add(kind, buf, len): i64 {
+    if (Fam_NSeed >= 96) { return 0; }
+    store64(Fam_SeedBuf + (Fam_NSeed * 8), buf);
+    store64(Fam_SeedLen + (Fam_NSeed * 8), len);
+    store64(Fam_SeedKind + (Fam_NSeed * 8), kind);
+    Fam_NSeed = Fam_NSeed + 1;
+    return 1;
+}
+fn fam_hexval(c): i64 {
+    if ((c >= 48) && (c <= 57)) { return c - 48; }    # 0-9
+    if ((c >= 97) && (c <= 102)) { return c - 87; }   # a-f
+    return 0;
+}
+fn fam_add_hex(kind, hex): i64 {
+    var n = strlen(hex) >> 1;
+    var b = alloc(n + 1);   # bytes
+    var i = 0;
+    while (i < n) {
+        store8(b + i, (fam_hexval(load8(hex + (2 * i))) << 4) + fam_hexval(load8(hex + (2 * i) + 1)));
+        i = i + 1;
+    }
+    return fam_add(kind, b, n);
+}
+# A seed too long for one source line: its hex in parts, then the kind.
+var Fam_HexStage = 0;   # bytes [256]: the parts' hex, joined
+var Fam_HexLen = 0;
+fn fam_hex_part(hex): i64 {
+    var n = strlen(hex);
+    memcpy(Fam_HexStage + Fam_HexLen, hex, n);
+    Fam_HexLen = Fam_HexLen + n;
+    store8(Fam_HexStage + Fam_HexLen, 0);
+    return Fam_HexLen;
+}
+fn fam_hex_done(kind): i64 {
+    var r = fam_add_hex(kind, Fam_HexStage);
+    Fam_HexLen = 0;
+    return r;
+}
+fn fam_seed_real(): i64 {
+    # libx264: SPS + PPS of Constrained Baseline 176x144, High 1280x720, High interlaced 352x288 (tff), High
+    # 4:4:4 Predictive 10-bit 200x100 (cropped from 208x112).
+    fam_add_hex(FAM_H264_NAL, "6742c00bd902c4ec0440000003004000000c83c50a92");
+    fam_add_hex(FAM_H264_NAL, "68cb83cb20");
+    fam_add_hex(FAM_H264_NAL, "6764001facd9405005bb011000000300100000030320f1831960");
+    fam_add_hex(FAM_H264_NAL, "68ebe3cb22c0");
+    fam_add_hex(FAM_H264_NAL, "67640015acd941612d808800000300080000030190f8a14cb0");
+    fam_add_hex(FAM_H264_NAL, "68fba3cb22c0");
+    fam_add_hex(FAM_H264_NAL, "67f4000b90d9b2869fc4c6e022000003000200000300641e28532c");
+    fam_add_hex(FAM_H264_NAL, "68ebe3c44844");
+    # libx265: VPS + SPS + PPS of Main 176x144, Main 10 200x100 (coded 200x104), RExt 4:4:4 176x144.
+    fam_add_hex(FAM_H265_NAL, "40010c01ffff01600000030090000003000003003c959809");
+    fam_add_hex(FAM_H265_NAL, "42010101600000030090000003000003003ca0162024596566924caf016808000003000800000300c840");
+    fam_add_hex(FAM_H265_NAL, "4401c172b46240");
+    fam_add_hex(FAM_H265_NAL, "40010c01ffff02200000030090000003000003001e959809");
+    fam_add_hex(FAM_H265_NAL, "42010102200000030090000003000003001ea0192069f6d96566924caf016808000003000800000300c840");
+    fam_add_hex(FAM_H265_NAL, "40010c01ffff0408000003009e0800000300003c959809");
+    fam_add_hex(FAM_H265_NAL, "4201010408000003009e0800000300003c9002c4048b2cacd24995e02d010000030001000003001908");
+    fam_add_hex(FAM_H265_NAL, "4401c172860c4624");
+    # libvpx VP8 176x144: the key frame (first partition cut to 64 bytes) and an inter frame (cut to 40).
+    fam_hex_part("1008009d012ab000900000070885858885848802020275d5c5f80fe24f2953d7e6bf88ffb0bfdcbe4269dfcafedaff21");
+    fam_hex_part("ff53fdb3dd03f0079c9e49f240f1efc63fa7ff5bfd64feabff37");
+    fam_hex_done(FAM_VP8);
+    fam_add_hex(FAM_VP8, "110500081104001e93ac19c62411983282c6a1fe6f367a5f2ffe05f29e5bbe1e9e7e9ff9ba2668ae36f02d");
+    # libvpx VP9: key frames of profile 0 176x144, profile 1 4:4:4 and 4:2:2 176x144, profile 2 10-bit 200x100
+    # (first 48 bytes), and a profile-0 inter frame (first 24).
+    fam_hex_part("82498342000af008f60238241c18420007207fd5dbb8fe4f53f8be17a7fcff2fd3f44e93eafd6faaf4de8bd6fa8f57e9");
+    fam_hex_done(FAM_VP9);
+    fam_hex_part("a249834200015e011ec007048383084000fe7fd9fa3c77177e7fbb7fc5df59f9be3ee4feeed3ea7d7faaf4de8bd6fa8f");
+    fam_hex_done(FAM_VP9);
+    fam_hex_part("a249834208015e011ec047048383084000e47fd5fa3c77183df27f8fed9f4bf9fe4fa7e89d2bd5fadf55e9bd17adf4fe");
+    fam_hex_done(FAM_VP9);
+    fam_hex_part("92498342000638031b031c120e0c290003b07fd59ff07bde7e3ed3f9be2fabe8db9fd6fa8f4de8bd5f4df4df13f370af");
+    fam_hex_done(FAM_VP9);
+    fam_add_hex(FAM_VP9, "86004092f081250000787777bf33f4838efcafdbf23d670e");
+    # The VP8 key frame's first partition alone, as bool-coded bytes.
+    fam_hex_part("070885858885848802020275d5c5f80fe24f2953d7e6bf88ffb0bfdcbe4269dfcafedaff21ff53fdb3dd03f0079c9e49");
+    fam_hex_part("f240f1efc63fa7ff5bfd64feabff37");
+    fam_hex_done(FAM_VBOOL);
+    return Fam_NSeed;
+}
+# Annex-B streams: the real NAL seeds of one family behind 3- or 4-byte start codes, with trailing zero bytes.
+fn fam_seed_streams(nal_kind, ab_kind): i64 {
+    var buf = alloc(1024);   # bytes
+    var n = 0;
+    var i = 0;
+    while (i < Fam_NSeed) {
+        if (load64(Fam_SeedKind + (i * 8)) == nal_kind) {
+            if ((i & 1) == 0) { store8(buf + n, 0); n = n + 1; }   # zero_byte: a 4-byte start code
+            store8(buf + n, 0); store8(buf + n + 1, 0); store8(buf + n + 2, 1);
+            n = n + 3;
+            var sl = load64(Fam_SeedLen + (i * 8));
+            memcpy(buf + n, load64(Fam_SeedBuf + (i * 8)), sl);
+            n = n + sl;
+        }
+        i = i + 1;
+    }
+    store8(buf + n, 0); store8(buf + n + 1, 0);   # trailing_zero_8bits
+    n = n + 2;
+    return fam_add(ab_kind, buf, n);
+}
+
+# ================================================================
+# Drivers: each returns an outcome signature (codes and accepted fields), checking the oracles as it goes
+# ================================================================
+
+# Annex-B composer + EPB round trips on an arbitrary RBSP (the CORE-4 property).
+fn fam_epb_roundtrip(rb, rl): i64 {
+    var eb = 0;
+    var el = 0;
+    fam_check(h264_epb_insert(rb, rl, &eb, &el) == DR_OK, "epb_insert ok");
+    var i = 0;
+    var clean = 1;
+    while ((i + 2) < el) {
+        if ((load8(eb + i) == 0) && (load8(eb + i + 1) == 0) && (load8(eb + i + 2) <= 2)) { clean = 0; }
+        i = i + 1;
+    }
+    fam_check(clean, "no 00 00 0x (x <= 2) survives epb_insert");
+    if (el >= 2) {
+        fam_check((load8(eb + el - 1) != 0) || (load8(eb + el - 2) != 0), "epb output never ends in 00 00");
+    }
+    var xb = 0;
+    var xl = 0;
+    h264_rbsp_extract(eb, el, &xb, &xl);
+    fam_check((xl == rl) && (memeq(xb, rb, rl) != 0), "extract(epb_insert(x)) == x");
+    # the trailing zero run of the RBSP decides what the composer must do
+    var tz = 0;
+    while ((tz < rl) && (load8(rb + rl - 1 - tz) == 0)) { tz = tz + 1; }
+    var w = 0;
+    var wl = 0;
+    var rc = h264_annexb_wrap(1, H264_NAL_SLICE, rb, rl, fam_below(2), &w, &wl);
+    if ((tz & 1) == 1) {
+        fam_check(rc == DR_ERR_BAD_HEADER, "an odd trailing zero run is refused");
+        return rc;
+    }
+    fam_check(rc == DR_OK, "an RBSP without an odd trailing zero run wraps");
+    if (rc != DR_OK) { return rc; }
+    fam_check(load8(w + wl - 1) != 0, "a wrapped NAL never ends in 0x00");
+    var s = h264_scan_init(w, wl);
+    var nal = 0;
+    var nsz = 0;
+    fam_check(h264_scan_next(s, &nal, &nsz) == DR_OK, "the wrapped NAL scans");
+    var yb = 0;
+    var yl = 0;
+    h264_rbsp_extract(nal + 1, nsz - 1, &yb, &yl);
+    fam_check((yl == rl) && (memeq(yb, rb, rl) != 0), "wrap -> scan -> extract gives the RBSP back");
+    fam_check(h264_scan_next(s, &nal, &nsz) == H264_NAL_END, "the wrapped stream holds exactly one NAL");
+    return rc;
+}
+
+fn fam_h264_sps(rb, rl): i64 {
+    var e = 0;
+    var sps = h264_sps_parse(rb, rl, &e);
+    if (sps == 0) {
+        fam_check((e == DR_ERR_TRUNCATED) || (e == DR_ERR_BAD_VLC) || (e == H264_ERR_BAD_SPS)
+          || (e == DR_ERR_OVERSIZE) || (e == DR_ERR_UNSUPPORTED), "h264 SPS refusal is a documented code");
+        return fam_mix(1, e);
+    }
+    fam_check(e == DR_OK, "an accepted h264 SPS reports DR_OK");
+    var cw = (h264_sps_pic_width_in_mbs_minus1(sps) + 1) * 16;
+    var ch = (2 - h264_sps_frame_mbs_only(sps)) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1) * 16;
+    fam_check((cw <= DR_FRAME_MAX_DIM) && (ch <= DR_FRAME_MAX_DIM), "an accepted h264 SPS fits a DrFrame");
+    fam_check((h264_sps_width(sps) >= 1) && (h264_sps_width(sps) <= cw), "h264 cropped width inside the coded one");
+    fam_check((h264_sps_height(sps) >= 1) && (h264_sps_height(sps) <= ch), "h264 cropped height inside the coded one");
+    fam_check((h264_sps_id(sps) <= 31) && (h264_sps_chroma_format_idc(sps) <= 3)
+      && (h264_sps_bit_depth_luma_minus8(sps) <= 6) && (h264_sps_bit_depth_chroma_minus8(sps) <= 6)
+      && (h264_sps_log2_max_frame_num_minus4(sps) <= 12) && (h264_sps_max_num_ref_frames(sps) <= 16)
+      && (h264_sps_pic_order_cnt_type(sps) != 1) && (h264_sps_pic_order_cnt_type(sps) <= 2),
+      "h264 SPS fields inside their 7.4.2.1.1 ranges");
+    var x = fam_mix(2, h264_sps_width(sps));
+    x = fam_mix(x, h264_sps_height(sps));
+    x = fam_mix(x, h264_sps_profile_idc(sps));
+    return fam_mix(x, h264_sps_vui_flag(sps));
+}
+fn fam_h264_pps(rb, rl): i64 {
+    var e = 0;
+    var pps = h264_pps_parse(rb, rl, &e);
+    if (pps == 0) {
+        fam_check((e == DR_ERR_TRUNCATED) || (e == DR_ERR_BAD_VLC) || (e == H264_ERR_BAD_PPS)
+          || (e == DR_ERR_UNSUPPORTED), "h264 PPS refusal is a documented code");
+        return fam_mix(3, e);
+    }
+    var qp = h264_pps_init_qp_minus26(pps);
+    var qs = h264_pps_init_qs_minus26(pps);
+    var cq = h264_pps_chroma_qp_index_offset(pps);
+    fam_check((h264_pps_id(pps) <= 255) && (h264_pps_sps_id(pps) <= 31) && (h264_pps_num_slice_groups_minus1(pps) == 0)
+      && (h264_pps_ref_idx_l0_default_minus1(pps) <= 31) && (h264_pps_ref_idx_l1_default_minus1(pps) <= 31)
+      && (h264_pps_weighted_bipred_idc(pps) <= 2) && (qp >= (0 - 62)) && (qp <= 25) && (qs >= (0 - 26)) && (qs <= 25)
+      && (cq >= (0 - 12)) && (cq <= 12), "h264 PPS fields inside their 7.4.2.2 ranges");
+    return fam_mix(fam_mix(4, qp), h264_pps_entropy_coding_mode(pps));
+}
+fn fam_h264_nal(buf, len): i64 {
+    var ref = 0;
+    var t = 0;
+    var rc = h264_nal_hdr_parse(buf, len, &ref, &t);
+    fam_check((rc == DR_OK) || (rc == DR_ERR_TRUNCATED) || (rc == DR_ERR_FORBIDDEN_BIT), "h264 NAL header code");
+    var x = fam_mix(5, rc);
+    if (len < 1) { return x; }
+    var rb = 0;
+    var rl = 0;
+    fam_check(h264_rbsp_extract(buf + 1, len - 1, &rb, &rl) == DR_OK, "h264 extract ok");
+    fam_check((rl >= 0) && (rl <= (len - 1)), "h264 RBSP no longer than its payload");
+    x = fam_mix_bytes(x, rb, rl);
+    x = fam_mix(x, fam_h264_sps(rb, rl));
+    x = fam_mix(x, fam_h264_pps(rb, rl));
+    return fam_mix(x, fam_epb_roundtrip(rb, rl));
+}
+fn fam_h264_ab(buf, len): i64 {
+    var s = h264_scan_init(buf, len);
+    var x = 6;
+    var calls = 0;
+    var nal = 0;
+    var sz = 0;
+    while (calls <= (len + 1)) {
+        var rc = h264_scan_next(s, &nal, &sz);
+        calls = calls + 1;
+        if (rc == DR_OK) {
+            fam_check((nal >= buf) && (sz >= 0) && ((nal + sz) <= (buf + len)), "h264 NAL span inside the buffer");
+            x = fam_mix(fam_mix(x, nal - buf), sz);
+            if (calls <= 4) { x = fam_mix(x, fam_h264_nal(nal, sz)); }
+        } else {
+            if (rc == H264_NAL_END) {
+                fam_check(h264_scan_next(s, &nal, &sz) == H264_NAL_END, "h264 end of stream is repeatable");
+            } else {
+                fam_check(rc == H264_ERR_NO_START_CODE, "h264 scan error is a documented code");
+                fam_check((h264_scan_next(s, &nal, &sz) == rc) && (h264_scan_err(s) == rc),
+                  "h264 scan error is sticky");
+            }
+            return fam_mix(x, rc);
+        }
+    }
+    fam_check(0, "h264 scan ends within len + 1 calls");
+    return x;
+}
+
+fn fam_h265_ps(rb, rl): i64 {
+    var e = 0;
+    var x = 7;
+    var v = h265_vps_parse(rb, rl, &e);
+    if (v == 0) {
+        fam_check((e == DR_ERR_TRUNCATED) || (e == H265_ERR_RANGE), "h265 VPS refusal is a documented code");
+    } else {
+        fam_check(h265_vps_max_sub_layers_minus1(v) <= 6, "h265 VPS sub-layers inside 7.4.3.1");
+    }
+    x = fam_mix(x, e);
+    var sp = h265_sps_parse(rb, rl, &e);
+    if (sp == 0) {
+        fam_check((e == DR_ERR_TRUNCATED) || (e == DR_ERR_BAD_VLC) || (e == H265_ERR_RANGE) || (e == DR_ERR_OVERSIZE),
+          "h265 SPS refusal is a documented code");
+    } else {
+        var pw = h265_sps_pic_width(sp);
+        var ph = h265_sps_pic_height(sp);
+        fam_check((pw >= 1) && (pw <= DR_FRAME_MAX_DIM) && (ph >= 1) && (ph <= DR_FRAME_MAX_DIM),
+          "an accepted h265 SPS fits a DrFrame");
+        fam_check((h265_sps_width(sp) >= 1) && (h265_sps_width(sp) <= pw) && (h265_sps_height(sp) >= 1)
+          && (h265_sps_height(sp) <= ph), "h265 cropped size inside the coded one");
+        fam_check((h265_sps_id(sp) <= 15) && (h265_sps_chroma_format_idc(sp) <= 3) && (h265_sps_bit_depth_luma(sp) >= 8)
+          && (h265_sps_bit_depth_luma(sp) <= 16) && (h265_sps_bit_depth_chroma(sp) >= 8)
+          && (h265_sps_bit_depth_chroma(sp) <= 16) && (h265_sps_log2_max_poc_lsb(sp) <= 16),
+          "h265 SPS fields inside their 7.4.3.2.1 ranges");
+        x = fam_mix(fam_mix(x, pw), ph);
+    }
+    x = fam_mix(x, e);
+    var pp = h265_pps_parse(rb, rl, &e);
+    if (pp == 0) {
+        fam_check((e == DR_ERR_TRUNCATED) || (e == DR_ERR_BAD_VLC) || (e == H265_ERR_RANGE),
+          "h265 PPS refusal is a documented code");
+    } else {
+        var dd = h265_pps_diff_cu_qp_delta_depth(pp);
+        var qp = h265_pps_init_qp_minus26(pp);
+        fam_check((h265_pps_id(pp) <= 63) && (h265_pps_sps_id(pp) <= 15) && (h265_pps_num_ref_idx_l0_minus1(pp) <= 14)
+          && (h265_pps_num_ref_idx_l1_minus1(pp) <= 14) && (qp >= (0 - 74)) && (qp <= 25) && (dd >= 0) && (dd <= 3)
+          && ((h265_pps_cu_qp_delta_enabled(pp) != 0) || (dd == 0)), "h265 PPS fields inside their 7.4.3.3.1 ranges");
+        x = fam_mix(fam_mix(x, qp), dd);
+    }
+    return fam_mix(x, e);
+}
+fn fam_h265_nal(buf, len): i64 {
+    var t = 0;
+    var ly = 0;
+    var tid = 0;
+    var rc = h265_nal_hdr_parse(buf, len, &t, &ly, &tid);
+    fam_check((rc == DR_OK) || (rc == DR_ERR_TRUNCATED) || (rc == DR_ERR_FORBIDDEN_BIT)
+      || (rc == H265_ERR_TEMPORAL_ID0), "h265 NAL header code");
+    var x = fam_mix(8, rc);
+    if (len < 2) { return x; }
+    var rb = 0;
+    var rl = 0;
+    fam_check(h265_rbsp_extract(buf + 2, len - 2, &rb, &rl) == DR_OK, "h265 extract ok");
+    fam_check((rl >= 0) && (rl <= (len - 2)), "h265 RBSP no longer than its payload");
+    return fam_mix(fam_mix_bytes(x, rb, rl), fam_h265_ps(rb, rl));
+}
+fn fam_h265_ab(buf, len): i64 {
+    var s = h265_ab_init(buf, len);
+    var x = 9;
+    var calls = 0;
+    var nal = 0;
+    var sz = 0;
+    while (calls <= (len + 1)) {
+        var rc = h265_ab_next(s, &nal, &sz);
+        calls = calls + 1;
+        if (rc == DR_OK) {
+            fam_check((nal >= buf) && (sz >= 0) && ((nal + sz) <= (buf + len)), "h265 NAL span inside the buffer");
+            x = fam_mix(fam_mix(x, nal - buf), sz);
+            if (calls <= 4) { x = fam_mix(x, fam_h265_nal(nal, sz)); }
+        } else {
+            if (rc == H265_AB_END) {
+                fam_check(h265_ab_next(s, &nal, &sz) == H265_AB_END, "h265 end of stream is repeatable");
+            } else {
+                fam_check(rc == DR_ERR_BAD_HEADER, "h265 scan error is a documented code");
+                fam_check((h265_ab_next(s, &nal, &sz) == rc) && (h265_ab_err(s) == rc), "h265 scan error is sticky");
+            }
+            return fam_mix(x, rc);
+        }
+    }
+    fam_check(0, "h265 scan ends within len + 1 calls");
+    return x;
+}
+
+# The bool decoder over arbitrary bytes (fenced in slot 1 by the caller): random probabilities, literals and signed
+# values; every bool 0/1, the position never past len, TRUNCATED the only fault and sticky.
+fn fam_vbool_decode(buf, len, nsym): i64 {
+    var d = vbool_dec_init(buf, len);
+    var x = 10;
+    var faulted = 0;
+    var k = 0;
+    while (k < nsym) {
+        var op = fam_below(8);
+        var v = 0;
+        if (op == 0) { v = vbool_dec_literal(d, fam_below(33)); }
+        if (op == 1) { v = vbool_dec_signed(d, fam_below(9)); }
+        if (op >= 2) {
+            v = vbool_dec_bool(d, fam_below(256));
+            fam_check((v == 0) || (v == 1), "a bool is 0 or 1");
+        }
+        var e = vbool_dec_err(d);
+        fam_check((e == DR_OK) || (e == DR_ERR_TRUNCATED), "the bool decoder's only fault is truncation");
+        if (faulted) {
+            fam_check((v == 0) && (e == DR_ERR_TRUNCATED), "a faulted bool decoder returns 0 and keeps its code");
+        }
+        if (e != DR_OK) { faulted = 1; }
+        fam_check((vbool_dec_pos(d) >= 0) && (vbool_dec_pos(d) <= len), "the bool decoder never passes len");
+        x = fam_mix(x, v);
+        k = k + 1;
+    }
+    return fam_mix(x, vbool_dec_err(d));
+}
+
+fn fam_vp8(buf, len): i64 {
+    var e = 0;
+    var h = vp8_parse_frame_hdr(buf, len, &e);
+    if (h == 0) {
+        fam_check((e == DR_ERR_TRUNCATED) || (e == DR_ERR_UNSUPPORTED) || (e == VP8_ERR_BAD_START_CODE)
+          || (e == DR_ERR_BAD_HEADER), "VP8 refusal is a documented code");
+        return fam_mix(11, e);
+    }
+    var key = vp8_hdr_key_frame(h);
+    var hs = vp8_hdr_size(h);
+    var ps = vp8_hdr_part_size(h);
+    fam_check((vp8_hdr_version(h) <= 3) && (ps >= 1) && ((hs + ps) <= len), "VP8 accepted: version, partition inside");
+    if (key) {
+        fam_check((hs == 10) && (vp8_hdr_width(h) >= 1) && (vp8_hdr_height(h) >= 1), "VP8 key frame has a picture");
+    }
+    # builder + writer give the header's own bytes back
+    var e2 = 0;
+    var hb = vp8_hdr_new(key, vp8_hdr_version(h), vp8_hdr_show_frame(h), ps, vp8_hdr_width(h), vp8_hdr_height(h),
+      vp8_hdr_hscale(h), vp8_hdr_vscale(h), &e2);
+    fam_check(hb != 0, "an accepted VP8 header rebuilds");
+    if (hb != 0) {
+        var wl = 0;
+        var w = vp8_write_frame_hdr(hb, &wl);
+        fam_check((wl == hs) && (memeq(w, buf, hs) != 0), "the rebuilt VP8 header writes its own bytes");
+    }
+    var x = fam_mix(fam_mix(12, key), ps);
+    x = fam_mix(fam_mix(x, vp8_hdr_width(h)), vp8_hdr_height(h));
+    # the first partition, alone against its own guard
+    var side = fam_below(2);
+    var p = fam_fence(1, buf + hs, ps, side);
+    x = fam_mix(x, fam_vbool_decode(p, ps, 64));
+    fam_unfence(1);
+    return x;
+}
+
+fn fam_vp9(buf, len): i64 {
+    var e = 0;
+    var h = vp9_parse_uncompressed_header(buf, len, &e);
+    if (h == 0) {
+        fam_check((e == DR_ERR_TRUNCATED) || (e == VP9_ERR_BAD_MARKER) || (e == DR_ERR_FORBIDDEN_BIT)
+          || (e == VP9_ERR_BAD_SYNC) || (e == DR_ERR_BAD_HEADER) || (e == DR_ERR_OVERSIZE),
+          "VP9 refusal is a documented code");
+        return fam_mix(13, e);
+    }
+    var prof = vp9_hdr_profile(h);
+    fam_check((prof <= 3) && (vp9_hdr_bits_consumed(h) <= (len * 8)), "VP9 accepted: profile, bits inside the buffer");
+    var x = fam_mix(fam_mix(14, prof), vp9_hdr_bits_consumed(h));
+    if (vp9_hdr_show_existing(h)) {
+        fam_check(vp9_hdr_show_map_idx(h) <= 7, "VP9 frame_to_show_map_idx is 3 bits");
+        return fam_mix(x, vp9_hdr_show_map_idx(h));
+    }
+    if (vp9_hdr_frame_type(h) == VP9_KEY_FRAME) {
+        var w = vp9_hdr_width(h);
+        var ht = vp9_hdr_height(h);
+        var ssx = vp9_hdr_subsampling_x(h);
+        var ssy = vp9_hdr_subsampling_y(h);
+        fam_check((w >= 1) && (w <= DR_FRAME_MAX_DIM) && (ht >= 1) && (ht <= DR_FRAME_MAX_DIM),
+          "an accepted VP9 key frame fits a DrFrame");
+        var bd = vp9_hdr_bit_depth(h);
+        fam_check(((prof < 2) && (bd == 8)) || ((prof >= 2) && ((bd == 10) || (bd == 12))), "VP9 bit depth by profile");
+        if ((prof & 1) == 1) {
+            fam_check((ssx == 0) || (ssy == 0), "VP9 profile 1/3 is never 4:2:0 (7.2.2)");
+        } else {
+            fam_check((ssx == 1) && (ssy == 1), "VP9 profile 0/2 is 4:2:0");
+        }
+        fam_check((vp9_hdr_render_width(h) >= 1) && (vp9_hdr_render_height(h) >= 1), "VP9 render size >= 1");
+        x = fam_mix(fam_mix(fam_mix(x, w), ht), (ssx * 2) + ssy);
+    }
+    return x;
+}
+
+# One driver per kind.
+fn fam_drive(kind, buf, len): i64 {
+    if (kind == FAM_H264_NAL) { return fam_h264_nal(buf, len); }
+    if (kind == FAM_H265_NAL) { return fam_h265_nal(buf, len); }
+    if (kind == FAM_VP8) { return fam_vp8(buf, len); }
+    if (kind == FAM_VP9) { return fam_vp9(buf, len); }
+    if (kind == FAM_H264_AB) { return fam_h264_ab(buf, len); }
+    if (kind == FAM_H265_AB) { return fam_h265_ab(buf, len); }
+    return fam_vbool_decode(buf, len, 200);
+}
+
+# The two runs of one input: fenced against a trailing guard, then a leading one, a poisoned arena reset between;
+# the outcomes must agree. The PRNG is rewound for the second run, so the drivers' random choices repeat.
+fn fam_run(kind, src, len): i64 {
+    syscall(37, 60);   # alarm(60): a hang kills the run
+    var prev = dr_alloc_scope(Fam_Arena);
+    var rseed = Fam_Seed;
+    var a = fam_fence(0, src, len, 0);
+    var s0 = fam_drive(kind, a, len);
+    fam_unfence(0);
+    dr_arena_reset(Fam_Arena);
+    var after = Fam_Seed;
+    Fam_Seed = rseed;
+    var b = fam_fence(0, src, len, 1);
+    var s1 = fam_drive(kind, b, len);
+    fam_unfence(0);
+    dr_arena_reset(Fam_Arena);
+    Fam_Seed = after;
+    dr_alloc_scope(prev);
+    fam_check(s0 == s1, "the same input gives the same outcome twice");
+    syscall(37, 0);
+    return s0;
+}
+
+# ================================================================
+# Mutation
+# ================================================================
+fn fam_mutate(src, len, out_len): i64 {
+    var cap = len + 64;
+    var b = alloc(cap);   # bytes
+    memcpy(b, src, len);
+    var n = len;
+    var k = fam_below(4) + 1;
+    while (k > 0) {
+        var op = fam_below(7);
+        if ((op == 0) && (n > 0)) {                       # bit flip, biased to the first 12 bytes
+            var i0 = fam_below(n);
+            if (fam_below(2) == 0) { i0 = fam_below(n); if (i0 > 12) { i0 = i0 % 13; } }
+            if (i0 >= n) { i0 = n - 1; }
+            store8(b + i0, load8(b + i0) ^ (1 << fam_below(8)));
+        }
+        if ((op == 1) && (n > 0)) {                       # interesting byte
+            var i1 = fam_below(n);
+            var vals = fam_below(8);
+            var v = 0;
+            if (vals == 1) { v = 1; }
+            if (vals == 2) { v = 3; }
+            if (vals == 3) { v = 0x7F; }
+            if (vals == 4) { v = 0x80; }
+            if (vals == 5) { v = 0xFF; }
+            if (vals == 6) { v = fam_below(256); }
+            if (vals == 7) { v = 0x40; }
+            store8(b + i1, v);
+        }
+        if (op == 2) { n = fam_below(n + 1); }            # truncation
+        if ((op == 3) && (n < (cap - 1))) {               # insert a byte
+            var i3 = fam_below(n + 1);
+            var j = n;
+            while (j > i3) { store8(b + j, load8(b + j - 1)); j = j - 1; }
+            store8(b + i3, fam_below(256));
+            n = n + 1;
+        }
+        if ((op == 4) && (n > 0)) {                       # delete a byte
+            var i4 = fam_below(n);
+            var j4 = i4;
+            while (j4 < (n - 1)) { store8(b + j4, load8(b + j4 + 1)); j4 = j4 + 1; }
+            n = n - 1;
+        }
+        if ((op >= 5) && (n > 0)) {                       # a zero run
+            var i5 = fam_below(n);
+            var r = fam_below(4) + 2;
+            while ((r > 0) && (i5 < n)) { store8(b + i5, 0); i5 = i5 + 1; r = r - 1; }
+        }
+        k = k - 1;
+    }
+    store64(out_len, n);
+    return b;
+}
+
+# ================================================================
+# Structured seeds: headers built field by field with random values
+# ================================================================
+fn fam_rand_ue(): i64 {
+    var c = fam_below(6);
+    if (c == 0) { return fam_below(4); }
+    if (c == 1) { return fam_below(64); }
+    if (c == 2) { return 1000 + fam_below(60); }        # around the 1024-MB guard
+    if (c == 3) { return 16370 + fam_below(30); }       # around the 16384-sample cap
+    if (c == 4) { return fam_below(0xFFFFFFFF); }       # anything ue(v) can code
+    return 500 + fam_below(30);                         # around the interlaced 512-map-unit cap
+}
+# An H.264 SPS NAL: header 0x67, then a profile from the 7.3.2.1.1 lists and every field random.
+fn fam_struct_h264_sps(out_len): i64 {
+    var bw = dr_bw_init(64);
+    dr_bw_put_bits(bw, 0x67, 8);                           # NAL header: ref_idc 3, type 7
+    var prof = 66;
+    if (fam_below(2) == 0) { prof = 100; }
+    dr_bw_put_bits(bw, prof, 8);                           # profile_idc
+    dr_bw_put_bits(bw, fam_below(256), 8);                 # constraint byte
+    dr_bw_put_bits(bw, 30 + fam_below(33), 8);             # level_idc
+    dr_ue_write(bw, fam_below(34));                        # seq_parameter_set_id
+    if (prof == 100) {
+        dr_ue_write(bw, fam_below(5));                     # chroma_format_idc
+        dr_ue_write(bw, fam_below(8));                     # bit_depth_luma_minus8
+        dr_ue_write(bw, fam_below(8));                     # bit_depth_chroma_minus8
+        dr_bw_put_bit(bw, 0);                              # qpprime_y_zero_transform_bypass_flag
+        dr_bw_put_bit(bw, 0);                              # seq_scaling_matrix_present_flag
+    }
+    dr_ue_write(bw, fam_below(14));                        # log2_max_frame_num_minus4
+    var poc = 2 * fam_below(2);
+    dr_ue_write(bw, poc);                                  # pic_order_cnt_type 0 or 2
+    if (poc == 0) { dr_ue_write(bw, fam_below(14)); }      # log2_max_pic_order_cnt_lsb_minus4
+    dr_ue_write(bw, fam_below(18));                        # max_num_ref_frames
+    dr_bw_put_bit(bw, 0);                                  # gaps_in_frame_num_value_allowed_flag
+    dr_ue_write(bw, fam_rand_ue());                        # pic_width_in_mbs_minus1
+    dr_ue_write(bw, fam_rand_ue());                        # pic_height_in_map_units_minus1
+    var fmbs = fam_below(2);
+    dr_bw_put_bit(bw, fmbs);                               # frame_mbs_only_flag
+    if (fmbs == 0) { dr_bw_put_bit(bw, fam_below(2)); }    # mb_adaptive_frame_field_flag
+    dr_bw_put_bit(bw, 1);                                  # direct_8x8_inference_flag
+    var crop = fam_below(2);
+    dr_bw_put_bit(bw, crop);                               # frame_cropping_flag
+    if (crop) {
+        dr_ue_write(bw, fam_below(40));                    # frame_crop_left_offset
+        dr_ue_write(bw, fam_below(40));                    # frame_crop_right_offset
+        dr_ue_write(bw, fam_below(40));                    # frame_crop_top_offset
+        dr_ue_write(bw, fam_below(40));                    # frame_crop_bottom_offset
+    }
+    dr_bw_put_bit(bw, 0);                                  # vui_parameters_present_flag
+    dr_bw_put_bit(bw, 1);                                  # rbsp_stop_one_bit
+    var n = dr_bw_flush(bw);
+    # the RBSP becomes a NAL payload: emulation prevention on everything after the header byte
+    var eb = 0;
+    var el = 0;
+    h264_epb_insert(dr_bw_buf(bw) + 1, n - 1, &eb, &el);
+    var out = alloc(el + 1);   # bytes
+    store8(out, 0x67);
+    memcpy(out + 1, eb, el);
+    store64(out_len, el + 1);
+    return out;
+}
+# An H.265 SPS RBSP's sizing prefix behind a two-byte SPS header (42 01), every field random. The fixed 13 bytes
+# (header byte 0x01 + Main PTL) are the suite's fx_h265_sps_main64 head.
+fn fam_struct_h265_sps(out_len): i64 {
+    var bw = dr_bw_init(64);
+    dr_bw_put_bits(bw, 0x4201, 16);                        # NAL header: type 33, layer 0, tid+1 1
+    dr_bw_put_bits(bw, 0x01, 8);                           # vps_id 0, max_sub_layers_minus1 0, nesting 1
+    dr_bw_put_bits(bw, 0x01400000, 32);                    # PTL: Main, compat flag 1 (fx_h265_ptl_main)
+    dr_bw_put_bits(bw, 0x00900000, 32);
+    dr_bw_put_bits(bw, 0x0000001E, 32);                    # ... general_level_idc 30
+    dr_ue_write(bw, fam_below(17));                        # sps_seq_parameter_set_id
+    var chroma = fam_below(5);
+    dr_ue_write(bw, chroma);                               # chroma_format_idc
+    if (chroma == 3) { dr_bw_put_bit(bw, fam_below(2)); }  # separate_colour_plane_flag
+    dr_ue_write(bw, fam_rand_ue());                        # pic_width_in_luma_samples
+    dr_ue_write(bw, fam_rand_ue());                        # pic_height_in_luma_samples
+    var cw = fam_below(2);
+    dr_bw_put_bit(bw, cw);                                 # conformance_window_flag
+    if (cw) {
+        dr_ue_write(bw, fam_below(40));
+        dr_ue_write(bw, fam_below(40));
+        dr_ue_write(bw, fam_below(40));
+        dr_ue_write(bw, fam_below(40));
+    }
+    dr_ue_write(bw, fam_below(11));                        # bit_depth_luma_minus8
+    dr_ue_write(bw, fam_below(11));                        # bit_depth_chroma_minus8
+    dr_ue_write(bw, fam_below(14));                        # log2_max_pic_order_cnt_lsb_minus4
+    store64(out_len, dr_bw_flush(bw));
+    return dr_bw_buf(bw);
+}
+# An H.265 PPS prefix (44 01 header) with random fields, diff_cu_qp_delta_depth around its bound of 3.
+fn fam_struct_h265_pps(out_len): i64 {
+    var bw = dr_bw_init(32);
+    dr_bw_put_bits(bw, 0x4401, 16);                        # NAL header: type 34
+    dr_ue_write(bw, fam_below(66));                        # pps_pic_parameter_set_id
+    dr_ue_write(bw, fam_below(17));                        # pps_seq_parameter_set_id
+    dr_bw_put_bits(bw, fam_below(128), 7);                 # five flags + num_extra_slice_header_bits
+    dr_ue_write(bw, fam_below(16));                        # num_ref_idx_l0_default_active_minus1
+    dr_ue_write(bw, fam_below(16));                        # num_ref_idx_l1_default_active_minus1
+    dr_se_write(bw, fam_below(110) - 80);                  # init_qp_minus26
+    dr_bw_put_bits(bw, fam_below(4), 2);                   # constrained_intra_pred, transform_skip
+    dr_bw_put_bit(bw, 1);                                  # cu_qp_delta_enabled_flag
+    var dd = fam_below(6);
+    if (fam_below(8) == 0) { dd = fam_below(0xFFFFFFFF); }
+    dr_ue_write(bw, dd);                                   # diff_cu_qp_delta_depth
+    store64(out_len, dr_bw_flush(bw));
+    return dr_bw_buf(bw);
+}
+# A VP9 key frame header: random profile, color space, subsampling and a frame size near the cap.
+fn fam_struct_vp9(out_len): i64 {
+    var prof = fam_below(4);
+    var bw = dr_bw_init(32);
+    dr_bw_put_bits(bw, 2, 2);                              # frame_marker
+    dr_bw_put_bit(bw, prof & 1);                           # profile_low_bit
+    dr_bw_put_bit(bw, prof >> 1);                          # profile_high_bit
+    if (prof == 3) { dr_bw_put_bit(bw, 0); }               # reserved_zero
+    dr_bw_put_bits(bw, 2, 4);                              # show_existing 0, KEY_FRAME 0, show 1, error_res 0
+    dr_bw_put_bits(bw, 0x498342, 24);                      # frame_sync_code
+    if (prof >= 2) { dr_bw_put_bit(bw, fam_below(2)); }    # ten_or_twelve_bit
+    var cs = fam_below(8);
+    dr_bw_put_bits(bw, cs, 3);                             # color_space
+    if (cs != VP9_CS_RGB) {
+        dr_bw_put_bit(bw, fam_below(2));                   # color_range
+        if ((prof & 1) == 1) { dr_bw_put_bits(bw, fam_below(4) * 2, 3); }   # ssx, ssy, reserved_zero 0
+    } else {
+        if ((prof & 1) == 1) { dr_bw_put_bit(bw, 0); }     # reserved_zero
+    }
+    var wm1 = 16380 + fam_below(8);
+    if (fam_below(2) == 0) { wm1 = fam_below(65536); }
+    dr_bw_put_bits(bw, wm1, 16);                           # frame_width_minus_1
+    dr_bw_put_bits(bw, 16380 + fam_below(8), 16);          # frame_height_minus_1
+    dr_bw_put_bit(bw, fam_below(2));                       # render_and_frame_size_different
+    dr_bw_put_bits(bw, fam_below(65536), 32);              # render sizes (or the bits after)
+    store64(out_len, dr_bw_flush(bw));
+    return dr_bw_buf(bw);
+}
+
+# ================================================================
+# The bool coder: random symbols, encoded, flushed, decoded back whole and cut short
+# ================================================================
+fn fam_vbool_cuts(): i64 {
+    var nsym = fam_below(300) + 1;
+    var probs = alloc(nsym);   # bytes: per-symbol probability
+    var bits = alloc(nsym);    # bytes: per-symbol bit
+    var e = vbool_enc_init(16);
+    var i = 0;
+    while (i < nsym) {
+        var p = fam_below(256);
+        var c = fam_below(8);
+        if (c == 0) { p = 0; }
+        if (c == 1) { p = 255; }
+        if (c == 2) { p = 1; }
+        var b = fam_below(2);
+        store8(probs + i, p);
+        store8(bits + i, b);
+        fam_check(vbool_enc_bool(e, p, b) == DR_OK, "the bool encoder never faults on legal input");
+        i = i + 1;
+    }
+    var n = vbool_enc_flush(e);
+    var enc = vbool_enc_buf(e);
+    # whole, then cut to n-1 .. n-8 bytes: clean must mean right, and clean is monotone in the length
+    var prev_clean = 1;
+    var cut = 0;
+    while ((cut <= 8) && (cut <= n)) {
+        var l = n - cut;
+        var f = fam_fence(1, enc, l, fam_below(2));
+        var d = vbool_dec_init(f, l);
+        var right = 1;
+        i = 0;
+        while (i < nsym) {
+            if (vbool_dec_bool(d, load8(probs + i)) != load8(bits + i)) { right = 0; }
+            i = i + 1;
+        }
+        var clean = 0;
+        if (vbool_dec_err(d) == DR_OK) { clean = 1; }
+        fam_unfence(1);
+        if (cut == 0) { fam_check(clean && right, "a flushed stream decodes back clean"); }
+        if (clean) { fam_check(right, "a decode that reports DR_OK decoded every symbol right"); }
+        fam_check((clean == 0) || (prev_clean == 1), "a shorter cut is never cleaner than a longer one");
+        prev_clean = clean;
+        cut = cut + 1;
+    }
+    return n;
+}
+
+# ================================================================
+fn test_families_fuzz() {
+    Fam_FMap = alloc(16);       # [2] u64
+    Fam_FMapLen = alloc(16);    # [2] u64
+    Fam_SeedBuf = alloc(96 * 8);
+    Fam_SeedLen = alloc(96 * 8);
+    Fam_SeedKind = alloc(96 * 8);
+    Fam_HexStage = alloc(256);   # bytes
+    Fam_Arena = dr_arena_new(65536);
+    dr_alloc_set_poison(1);
+    fam_seed_real();
+    fam_seed_streams(FAM_H264_NAL, FAM_H264_AB);
+    fam_seed_streams(FAM_H265_NAL, FAM_H265_AB);
+    var nreal = Fam_NSeed;
+    assert_eq(nreal, 26, "26 seeds: 24 real headers, 2 Annex-B streams of them");
+    # every clean seed parses (the parsers accept what the real encoders made)
+    var i = 0;
+    var seeds_ok = 1;
+    while (i < nreal) {
+        var k = load64(Fam_SeedKind + (i * 8));
+        var b = load64(Fam_SeedBuf + (i * 8));
+        var l = load64(Fam_SeedLen + (i * 8));
+        var e = 0;
+        if ((k == FAM_VP8) && (vp8_parse_frame_hdr(b, l, &e) == 0)) { seeds_ok = 0; }
+        if ((k == FAM_VP9) && (vp9_parse_uncompressed_header(b, l, &e) == 0)) { seeds_ok = 0; }
+        fam_run(k, b, l);
+        i = i + 1;
+    }
+    assert_eq(seeds_ok, 1, "every real VP8 / VP9 seed parses");
+    assert_eq(Fam_Bad, 0, "every real seed passes every oracle");
+    # mutants of the real seeds
+    var it = 0;
+    while (it < 50000) {
+        Fam_Iter = it;
+        var si = fam_below(nreal);
+        var ml = 0;
+        var m = fam_mutate(load64(Fam_SeedBuf + (si * 8)), load64(Fam_SeedLen + (si * 8)), &ml);
+        fam_run(load64(Fam_SeedKind + (si * 8)), m, ml);
+        it = it + 1;
+    }
+    # structured headers, clean and mutated
+    var accepted = 0;
+    var st = 0;
+    while (st < 4000) {
+        Fam_Iter = it;
+        var sl = 0;
+        var c = st & 3;
+        var sb = 0;
+        var kind = FAM_H264_NAL;
+        if (c == 0) { sb = fam_struct_h264_sps(&sl); }
+        if (c == 1) { sb = fam_struct_h265_sps(&sl); kind = FAM_H265_NAL; }
+        if (c == 2) { sb = fam_struct_h265_pps(&sl); kind = FAM_H265_NAL; }
+        if (c == 3) { sb = fam_struct_vp9(&sl); kind = FAM_VP9; }
+        fam_run(kind, sb, sl);
+        if (c == 3) {
+            var e3 = 0;
+            if (vp9_parse_uncompressed_header(sb, sl, &e3) != 0) { accepted = accepted + 1; }
+        }
+        var ml2 = 0;
+        var m2 = fam_mutate(sb, sl, &ml2);
+        fam_run(kind, m2, ml2);
+        st = st + 1;
+        it = it + 1;
+    }
+    # the bool coder
+    var bc = 0;
+    while (bc < 1200) {
+        Fam_Iter = it;
+        fam_vbool_cuts();
+        bc = bc + 1;
+        it = it + 1;
+    }
+    print("families fuzz: ", 15);
+    print_num(it);
+    print(" inputs, ", 9);
+    print_num(accepted);
+    print(" structured VP9 key frames accepted, ", 37);
+    print_num(Fam_Bad);
+    print(" oracle failures\n", 17);
+    assert_gt(accepted, 10, "structured VP9 headers reach the accepted path");
+    assert_eq(Fam_Bad, 0,
+      "no crash or hang; documented sticky codes; spans inside; records in range and the cap; round trips hold");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("H.264 / H.265 / VP8 / VP9 / bool coder fuzzing");
+    test_families_fuzz();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

@@ -113,7 +113,7 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 
 ## H.264/AVC
 
-- **ITU-T Rec. H.264 — Advanced video coding for generic audiovisual services** — AUTHORITATIVE. Sections used: 7.3.1/7.4.1 + Table 7-1 (NAL unit syntax/semantics), 7.4.1.1 (emulation prevention encapsulation), Annex B B.1.1/B.1.2 (byte-stream format, zero_byte, leading/trailing_zero_8bits), 7.3.2.1.1/7.4.2.1.1 (SPS syntax/semantics, CropUnitX/Y, Table 6-1 SubWidthC/SubHeightC), 7.3.2.1.1.1/7.4.2.1.1.1 (scaling_list, delta_scale range), 7.3.2.2/7.4.2.2 (PPS), 9.1/9.1.1 (ue(v)/se(v) exp-Golomb).
+- **ITU-T Rec. H.264 — Advanced video coding for generic audiovisual services** — AUTHORITATIVE. Sections used: 7.3.1/7.4.1 + Table 7-1 (NAL unit syntax/semantics), 7.4.1.1 (emulation prevention encapsulation), Annex B B.1.1/B.1.2 (byte-stream format, zero_byte, leading/trailing_zero_8bits), 7.3.2.1.1/7.4.2.1.1 (SPS syntax/semantics, CropUnitX/Y, Table 6-1 SubWidthC/SubHeightC), 7.3.2.1.1.1/7.4.2.1.1.1 (scaling_list, delta_scale range), 7.3.2.2/7.4.2.2 (PPS), 9.1/9.1.1 (ue(v)/se(v) exp-Golomb), 7.4.1 (the final 0x03 behind a cabac_zero_word: "The last byte of the NAL unit shall not be equal to 0x00"), A.3.1 (Sqrt(MaxFS * 8) = 1055 MBs per side at level 6.x; drishti caps at 1024 MBs, DR_FRAME_MAX_DIM, since 0.8.12).
 - **RFC 6184 — RTP Payload Format for H.264 Video** — §1.3 NAL header field recap; cross-check for header bit layout and type semantics.
 - **openh264** (Cisco) — `codec/decoder/core/src/au_parser.cpp` ParseSps/ParsePps and bit-reader EPB handling; primary decoder cross-check (the implementation drishti's H.264 family replaces).
 - **x264** — SPS/PPS serialization order (`encoder/set.c`); encode-side field-order cross-check.
@@ -122,7 +122,7 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 
 ## H.265/HEVC
 
-- **ITU-T Rec. H.265 (HEVC)** — authoritative. Sections used at 0.7.0: 7.3.1.2 / 7.4.2.2 (two-byte NAL unit header semantics), Table 7-1 (nal_unit_type), Annex B B.2.2 (byte-stream NAL unit decoding), 7.3.1.1 / 7.4.2 (emulation_prevention_three_byte), 7.3.3 / 7.4.4 (profile_tier_level incl. the 43+1 reserved constraint tail), 7.3.2.1 / 7.4.3.1 (VPS), 7.3.2.2 / 7.4.3.2.1 (SPS + conformance-window crop math), 7.3.2.3 / 7.4.3.3.1 (PPS), Table 6-1 (SubWidthC / SubHeightC), A.4.1 / A.4.2 + Table A.8 (level limits — the dimension bomb guard).
+- **ITU-T Rec. H.265 (HEVC)** — authoritative. Sections used at 0.7.0: 7.3.1.2 / 7.4.2.2 (two-byte NAL unit header semantics), Table 7-1 (nal_unit_type), Annex B B.2.2 (byte-stream NAL unit decoding), 7.3.1.1 / 7.4.2 (emulation_prevention_three_byte), 7.3.3 / 7.4.4 (profile_tier_level incl. the 43+1 reserved constraint tail), 7.3.2.1 / 7.4.3.1 (VPS), 7.3.2.2 / 7.4.3.2.1 (SPS + conformance-window crop math), 7.3.2.3 / 7.4.3.3.1 (PPS), Table 6-1 (SubWidthC / SubHeightC), A.4.1 / A.4.2 + Table A.8 (level limits: 16888 per side at level 6.x; drishti caps at DR_FRAME_MAX_DIM = 16384 since 0.8.12), 7.4.3.3.1 diff_cu_qp_delta_depth (the loosest bound without the SPS is 3: CtbLog2SizeY <= 6 in every Annex-A profile; ffmpeg `hevc/ps.c` and libde265 `pps.cc` check it against the SPS).
 - **libde265** (`nal.cc`, `nal-parser.cc`, `vps.cc`, `sps.cc`, `pps.cc`) — cross-check for NAL header layout, EPB behavior (incl. trailing-EPB strip), and parameter-set field ordering. The library this family replaces.
 - **ffmpeg** (`libavcodec/h2645_parse.c`, `hevc_ps.c`, `hevc_parse.c`) — second cross-check for Annex-B scanning and PS parsing; drishti is deliberately stricter (rejects non-zero bytes before start codes instead of resyncing).
 - **HM reference model** — planned conformance-vector source for the 0.10.x battery (not yet consumed).
@@ -135,21 +135,35 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   Sections used at 0.7.0: 7.1 (range-subdivision theory), 7.3
   (bool_decoder / bool_encoder / read_literal / flush_bool_encoder /
   add_one_to_output — ported verbatim, then bounds-hardened), 9.1
-  (uncompressed data chunk: frame tag, start code, dimensions), 9.2
-  (version number semantics, 0-3 defined), 9.x sign-magnitude coding
+  (uncompressed data chunk: frame tag, start code, dimensions; the
+  version table, 0-3 defined, "Other: Reserved for future use"), 9.x sign-magnitude coding
   of signed header fields (e.g. 9.6 delta_q).
 - **"VP9 Bitstream & Decoding Process Specification"** v0.7
   (Grange / de Rivaz / Hunt, Google) — authoritative for VP9. Sections
   used: 6.2 uncompressed_header(), 6.2.1 frame_sync_code(), 6.2.2
   color_config(), 6.2.3 frame_size(), 6.2.4 render_size(), 7.2 frame
-  type semantics, 7.2.2 color_space enumeration, 9.2 bool decoding
-  (identical coder to VP8's — one implementation serves both).
+  type semantics, 7.2.2 color_space enumeration and the subsampling
+  conformance rule (never 4:2:0 when profile_low_bit is 1), 9.2 bool
+  decoding (the same arithmetic as VP8's — one implementation serves
+  both; 9.2.1 / 9.2.2's BoolMaxBits sets the end of the buffer, 0.8.12).
 - **libvpx** — `vp8/decoder/dboolhuff.h` (`vp8dx_decode_bool`),
   `vp8/encoder/boolhuff.c` (`vp8_encode_bool`),
   `vp9/decoder/vp9_decodeframe.c` (`read_uncompressed_header`,
   `read_bitdepth_colorspace_sampling`) — cross-check for the coder
   arithmetic, carry propagation, and the VP9 header rejection set
-  ("4:4:4 color not supported in profile 0 or 2"). The library this
-  family replaces.
+  ("4:4:4 color not supported in profile 0 or 2", "4:2:0 color not
+  supported in profile 1 or 3"); `vpx_dsp/bitreader.h`
+  (`vpx_reader_has_error`) and `vp8/decoder/dboolhuff.h`
+  (`vp8dx_bool_error`) for the end of the buffer; `vp8/vp8_dx_iface.c`
+  (`vp8_peek_si_internal`: zero dimensions are a corrupt frame),
+  `vp8/decoder/decodeframe.c` ("Corrupt partition 0 length"),
+  `vp8/common/alloccommon.c` (`vp8_setup_version`: versions 4-7 decoded
+  as 0; drishti refuses them), `vp9/encoder/vp9_encoder.c`
+  (`vp9_level_defs`: 16832 per side at levels 6-6.2; drishti caps at
+  16384). The library this family replaces.
 - **ffmpeg** — `libavcodec/vp8.c` / `vp9.c` header parsers — second
-  cross-check of field order and the profile bit split.
+  cross-check of field order and the profile bit split (vp8.c warns
+  "Unknown profile" on versions 4+ and decodes them bilinear; vp9.c
+  "YUV 4:2:0 not supported in profile %d"). `tests/families.fcyr` (0.8.12)
+  seeds its fuzzing with headers of streams ffmpeg encodes from testsrc2
+  through libx264, libx265, libvpx and libvpx-vp9, copied in as hex.

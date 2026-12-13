@@ -4,6 +4,50 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — 0.8.12 bite 2: the H.264, H.265, VP8 and VP9 parsers' floor hardened, and fuzzed
+
+These parsers are where the 0.9.x (H.264), 0.10.x (H.265) and 0.11.x (VP8/VP9) arcs start, so the audit's
+hostile-input findings in them are fixed now rather than inherited. Each fix's test failed on the unfixed code first,
+and each bound is pinned at its last valid and first invalid value.
+- **The VP8/VP9 bool decoder ended the buffer one byte early** (CORE-2): a partition whose last symbol used exactly its
+  last bit was refused `DR_ERR_TRUNCATED`. The end is now where VP9 9.2 puts it, BoolMaxBits = 8 * len - 8 algorithm
+  bits, one per renormalisation shift, the point libvpx's `vpx_reader_has_error` / `vp8dx_bool_error` report; the
+  RFC's second priming byte is lookahead, so a 1-byte buffer is legal (a 0-byte one still starts truncated).
+  `VboolDec` grows from 56 to 64 bytes. `scripts/refs/vbool_end_ref.py` (new) transcribes RFC 6386 7.3's encoder and
+  VP9 9.2's decoder and asserts every known answer.
+- **One dimension cap for every family** (CORE-3, CORE-9): the H.264, H.265 and VP9 parsers return `DR_ERR_OVERSIZE`
+  for a side above `DR_FRAME_MAX_DIM` (16384, AV1's level-6 MaxHSize), so a header parses only if a `DrFrame` can
+  hold its picture. The H.264 guard counted map units, so an interlaced SPS reached 32768 rows; H.265 accepted 16888
+  per side, which no frame could hold; VP9 had no guard (65536). The level-6 extremes past 16384 (H.264 16880,
+  H.265 16888, VP9 16832) are refused by design. `H265_MAX_DIM` is gone.
+- **H.264 emulation prevention** (CORE-4): `h264_epb_insert` appends 7.4.1's final 0x03 behind an RBSP that ends in
+  00 00 (a cabac_zero_word), so wrap, scan and extract return it intact; `h264_annexb_wrap` refuses
+  (`DR_ERR_BAD_HEADER`) an RBSP ending in an odd run of zero bytes, which no NAL unit can carry.
+- **VP9**: 4:2:0 in profile 1 or 3 is refused, `DR_ERR_BAD_HEADER` (7.2.2 conformance; libvpx and ffmpeg refuse it)
+  (CORE-5). **VP8**: a key frame with width or height 0 and a 0-byte first partition are refused, as libvpx refuses
+  them; `vp8_hdr_new` refuses the same with `DR_ERR_BOUNDS` (CORE-6). **H.265**: `diff_cu_qp_delta_depth` above 3,
+  the loosest 7.4.3.3.1 bound without the SPS, is `H265_ERR_RANGE` (CORE-7).
+- `vbool_enc_signed(INT64_MIN, n)` returns `DR_ERR_BOUNDS` instead of coding -0 (CORE-10); `vbool_enc_bool`'s carry
+  branch, unreachable (a fault planted in it survived 2,000,000 random bools), is gone and its comment states the
+  invariant (CORE-11); `h265_ptl_parse` latches through `dr_br_set_err` (CORE-12); the H.265 SPS bit-depth bound is
+  pinned at both ends (QUAL-9); `dr_floor_log2`'s contract says what a negative argument returns (PARSE-13); stale
+  wiring comments corrected (CORE-17); the README no longer calls the H.264 SPS "full" (VUI is not parsed) and
+  `docs/api.md` says `dr_frame_fill` fills the visible samples (CORE-18).
+- **`tests/families.fcyr` (new)**: the H.264, H.265, VP8, VP9 and bool-coder parsers fuzzed from 24 real headers
+  (ffmpeg through libx264, libx265, libvpx and libvpx-vp9) and structured ones, behind a fence, with determinism,
+  range and round-trip oracles; about 55,000 inputs a run. Thirteen canaries (two over-reads, eleven semantic
+  reverts) each turn it red. `make fuzz` runs six harnesses.
+
+Every real libx264 / libx265 / libvpx stream the parsers were given still parses, with the dimensions, profiles and
+formats ffprobe reports. No AV1 code changed (the seven programs, with only the comment edits applied, are
+byte-identical).
+
+Gates: `make test` 61 suites, 41,451 assertions (+186), 2,842 s on a machine loaded by four repair agents (each suite
+with `CYRIUS_TEST_TIMEOUT=900`); `make fuzz` 7,439 over six harnesses (+5, `tests/families.fcyr`); lint, fmt-check,
+vet, version-check, `distlib --check` OK; `dist/drishti.cyr` regenerated; all seven programs build; no function name
+defined twice.
+
+
 ### Changed — 0.8.12 bite 1: the loop filters and the inverse transform, three to four times faster, held to the spec
 
 **0.8.12 is past AV1's dozen (0.8.0–0.8.11), by the user's decision (2026-12-12):** a final P(-1) pass over the

@@ -12,6 +12,11 @@ The audit: seven auditors in worktrees of their own (stream parse and the decode
 and post-filters, the encoder and its API, the shared core and the other families' parsers, refactor and test quality,
 measured optimization), then two refuting verifiers: 88 findings, all confirmed (1 critical, 5 high, 20 medium, 62
 low), repaired in bites, each regression test failing on the unrepaired code first. Bites, newest first:
+- Bite 2, **the H.264, H.265, VP8 and VP9 parsers hardened, and fuzzed**: the bool decoder's end of buffer at VP9
+  9.2's BoolMaxBits (a tight partition was refused); one dimension cap, `DR_FRAME_MAX_DIM`, for every family; the
+  H.264 final emulation-prevention byte; VP9 / VP8 / H.265 header refusals libvpx and the H.265 spec make; new fuzz
+  harness `tests/families.fcyr`. Gates: make test 61 suites 41,451; fuzz 7,439 over six harnesses; lint / fmt / vet /
+  version / distlib --check OK.
 - Bite 1, **the loop filters and the inverse transform** (CDEF, loop restoration, deblocking, the 2D inverse
   transform, rewritten exact): decode takes 2.93-3.88x fewer instructions on the natural 352x288 streams; held by
   three new spec-literal ports (`scripts/refs/loopfilters_ref.py`, `itx_ref.py`) driving the production functions;
@@ -1988,10 +1993,10 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/av1_enc.cyr` | `av1_` (`av1_enc_*` / `av1_encoder_*`) | the encoder: key and inter frames, each `AV1ENC_DECIDE_*` decision by RD through the decoder's own reconstruction (the deblocking levels by SSE, global motion by libaom's error-advantage test), the reference ring, key frames and scene cuts, the rate-control modes, the filters' symbol-log replay, IVF output |
 | `src/av1_enc_lr.cyr` | `av1_` (`av1_enc_lr_*`) | loop restoration search: libaom's `av1_pick_filter_restoration` at speed 0 (self-guided, Wiener, switchable) through the decoder's own filters |
 | `src/h264_nal.cyr` | `h264_` | Annex-B scan, NAL hdr, EPB strip/insert, composer |
-| `src/h264_ps.cyr` | `h264_` | SPS (full, incl. High branch + crop) / PPS (minimal) |
+| `src/h264_ps.cyr` | `h264_` | SPS through vui_parameters_present_flag (High branch, crop math, the 16384 cap; VUI is not parsed) / PPS (minimal) |
 | `src/h265_nal.cyr` | `h265_` | strict Annex-B scan, 2-byte NAL hdr, RBSP extract |
-| `src/h265_ps.cyr` | `h265_` | PTL, VPS/SPS/PPS + crop math + bomb guard |
-| `src/vpx_bool.cyr` | `vbool_` | RFC 6386 boolean coder, decoder + encoder |
+| `src/h265_ps.cyr` | `h265_` | PTL, VPS/SPS/PPS + crop math + the DR_FRAME_MAX_DIM cap |
+| `src/vpx_bool.cyr` | `vbool_` | RFC 6386 boolean coder, decoder + encoder; the end of buffer at VP9 9.2's BoolMaxBits |
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 

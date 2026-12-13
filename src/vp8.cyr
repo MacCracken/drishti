@@ -2,10 +2,8 @@
 # 7-byte keyframe start-code/dimension block, and the matching writer
 # (the encode-lane seed).
 #
-# FLAT module (no includes) — wiring in src/main.cyr; until this family
-# is wired into [lib], the standalone suite tests/vpx.tcyr includes it
-# explicitly after the lib root. Depends on src/drishti.cyr (DR_ERR_*
-# codes) only.
+# FLAT module (no includes) — wired in src/main.cyr (and cyrius.cyml
+# [lib]). Depends on src/drishti.cyr (DR_ERR_* codes) only.
 #
 # Derived from RFC 6386 "VP8 Data Format and Decoding Guide" (code-as-
 # spec) — section numbers cited inline:
@@ -23,9 +21,19 @@
 #          height = (c[8] | (c[9] << 8)) & 0x3fff;  vscale = c[9] >> 6;
 #   9.1  "The first data partition begins at the first byte following
 #        the uncompressed data chunk" — used for the lying-size check.
-#   9.2  version numbers 0-3 select reconstruction/loop filters; values
-#        above 3 are undefined -> DR_ERR_UNSUPPORTED (libvpx
-#        vp8/decoder/decodeframe.c rejects them the same way).
+#   9.1  version numbers 0-3 select reconstruction/loop filters; the
+#        table's "Other: Reserved for future use" (4-7) ->
+#        DR_ERR_UNSUPPORTED. That is STRICTER than both cross-check
+#        decoders, which disagree with each other: libvpx
+#        (vp8_setup_version, default branch) decodes 4-7 as version 0
+#        (bicubic, normal loop filter), ffmpeg vp8.c warns and decodes
+#        them with the bilinear filter. With no defined meaning there is
+#        no correct picture to produce, so drishti refuses rather than
+#        guess. (9.2 is the color space, not the version.)
+# Cross-checked rejections (libvpx): a key frame with width or height 0
+# (vp8_dx_iface.c vp8_peek_si_internal: !(w && h) is a corrupt frame)
+# and a first partition of 0 bytes (decodeframe.c vp8_decode_frame:
+# "Corrupt partition 0 length") -> DR_ERR_BAD_HEADER.
 # NOTE the frame tag is LITTLE-ENDIAN bit-packed (fields fill from bit
 # 0 of byte 0 upward) — the core DrBr reader is MSB-first and would
 # assemble the fields backwards, so the tag bytes are hand-extracted
@@ -66,8 +74,10 @@ enum Vp8StartCode {
 #   DR_ERR_TRUNCATED       — len < 3; keyframe with len < 10; or the
 #                            first partition (first_part_size) extends
 #                            past buf+len (lying size)
-#   DR_ERR_UNSUPPORTED     — version > 3 (RFC 6386 9.2 defines 0-3)
+#   DR_ERR_UNSUPPORTED     — version > 3 (RFC 6386 9.1 defines 0-3)
 #   VP8_ERR_BAD_START_CODE — keyframe start code != 9d 01 2a
+#   DR_ERR_BAD_HEADER      — keyframe width or height 0; first_part_size
+#                            0 (libvpx refuses both as corrupt)
 #   DR_ERR_OOM             — allocation failure
 fn vp8_parse_frame_hdr(buf, len, out_err): i64 {
     store64(out_err, DR_OK);
@@ -88,7 +98,8 @@ fn vp8_parse_frame_hdr(buf, len, out_err): i64 {
     var show_frame = (tmp >> 4) & 1;      # 1 bit
     var part_size = (tmp >> 5) & 0x7FFFF; # 19 bits
     if (version > 3) {
-        # 9.2: versions 0-3 defined; libvpx rejects > 3 as unsupported.
+        # 9.1: versions 0-3 defined, 4-7 reserved; stricter than libvpx
+        # and ffmpeg, which decode them two different ways (header).
         store64(out_err, DR_ERR_UNSUPPORTED);
         return 0;
     }
@@ -114,6 +125,18 @@ fn vp8_parse_frame_hdr(buf, len, out_err): i64 {
         hscale = load8(buf + 7) >> 6;
         height = (load8(buf + 8) + (load8(buf + 9) << 8)) & 0x3FFF;
         vscale = load8(buf + 9) >> 6;
+        # libvpx vp8_peek_si_internal: !(si->h && si->w) is a corrupt
+        # frame — a key frame must have a picture to size.
+        if ((width == 0) || (height == 0)) {
+            store64(out_err, DR_ERR_BAD_HEADER);
+            return 0;
+        }
+    }
+    # libvpx vp8_decode_frame: "Corrupt partition 0 length" — the first
+    # partition carries at least the frame header's bool-coded fields.
+    if (part_size == 0) {
+        store64(out_err, DR_ERR_BAD_HEADER);
+        return 0;
     }
     # 9.1: the first partition starts right after the uncompressed
     # chunk — a first_part_size that runs past the buffer is lying.
@@ -159,10 +182,13 @@ fn vp8_hdr_size(h): i64 { return load64(h + 64); }
 # Build a VALIDATED Vp8FrameHdr record from field values (key_frame in
 # the normalized sense: 1 = key frame). Returns the record, or 0 with
 # the error code stored at *out_err:
-#   DR_ERR_UNSUPPORTED — version outside [0,3] (RFC 6386 9.2)
+#   DR_ERR_UNSUPPORTED — version outside [0,3] (RFC 6386 9.1)
 #   DR_ERR_BOUNDS      — show_frame outside [0,1]; part_size outside
-#                        [0, 2^19-1]; width/height outside [0, 0x3FFF];
-#                        hscale/vscale outside [0,3] (9.1 field widths)
+#                        [1, 2^19-1]; width/height outside [0, 0x3FFF],
+#                        or 0 on a key frame; hscale/vscale outside
+#                        [0,3] (9.1 field widths). The zero refusals
+#                        mirror vp8_parse_frame_hdr's: a written header
+#                        always parses back.
 #   DR_ERR_OOM         — allocation failure
 # Dimensions/scales are only meaningful when key_frame == 1 (they are
 # stored regardless; the writer emits them only for key frames).
@@ -173,7 +199,7 @@ fn vp8_hdr_new(key_frame, version, show_frame, part_size, width, height, hscale,
         return 0;
     }
     if ((show_frame < 0) || (show_frame > 1)
-      || (part_size < 0) || (part_size > 0x7FFFF)
+      || (part_size < 1) || (part_size > 0x7FFFF)
       || (width < 0) || (width > 0x3FFF)
       || (height < 0) || (height > 0x3FFF)
       || (hscale < 0) || (hscale > 3)
@@ -183,6 +209,10 @@ fn vp8_hdr_new(key_frame, version, show_frame, part_size, width, height, hscale,
     }
     var norm_key = 0;
     if (key_frame) { norm_key = 1; }
+    if ((norm_key == 1) && ((width == 0) || (height == 0))) {
+        store64(out_err, DR_ERR_BOUNDS);
+        return 0;
+    }
     var hdr_size = 3;
     if (norm_key) { hdr_size = 10; }
     var h = dr_alloc(72);

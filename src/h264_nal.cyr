@@ -284,12 +284,18 @@ fn h264_rbsp_extract(buf, len, out_rbsp, out_len): i64 {
 # Encode direction: insert emulation_prevention_three_byte. Escapes
 # every 00 00 pair followed by a byte <= 0x03 (spec 7.3.1 encode
 # process: 00 00 00 -> 00 00 03 00, 00 00 01 -> 00 00 03 01,
-# 00 00 02 -> 00 00 03 02, 00 00 03 -> 00 00 03 03). A trailing 00 00
-# with nothing after it is left alone — a conforming RBSP never ends
-# in 0x00 (rbsp_trailing_bits' stop bit makes the last byte nonzero).
-# Worst case growth is len + len/2 (all-zero input). Allocates a
-# fresh buffer at *out_buf, length at *out_len. Returns DR_OK;
-# DR_ERR_BOUNDS (negative len); DR_ERR_OOM.
+# 00 00 02 -> 00 00 03 02, 00 00 03 -> 00 00 03 03). An output that
+# ends in 00 00 — an RBSP ending in a cabac_zero_word (CABAC
+# rbsp_slice_trailing_bits) — gets a final 0x03, 7.4.1: "When the last
+# byte of the RBSP data is equal to 0x00 (which can only occur when the
+# RBSP ends in a cabac_zero_word), a final byte equal to 0x03 is
+# appended to the end of the data." h264_rbsp_extract drops it (7.3.1
+# reads a final 00 00 03 as an emulation_prevention_three_byte). A
+# single trailing 0x00 after a nonzero byte is left alone: no RBSP
+# ends that way, and no NAL unit can carry it (h264_annexb_wrap
+# refuses it). Worst case growth is len + len/2 + 1 (all-zero input).
+# Allocates a fresh buffer at *out_buf, length at *out_len. Returns
+# DR_OK; DR_ERR_BOUNDS (negative len); DR_ERR_OOM.
 # h264_rbsp_extract(h264_epb_insert(x)) == x for every input x.
 fn h264_epb_insert(buf, len, out_buf, out_len): i64 {
     if (len < 0) { return DR_ERR_BOUNDS; }
@@ -310,6 +316,13 @@ fn h264_epb_insert(buf, len, out_buf, out_len): i64 {
         if (b == 0) { zeros = zeros + 1; } else { zeros = 0; }
         i = i + 1;
     }
+    # zeros counts the output's trailing zero bytes (an EPB resets it,
+    # so it never passes 2): 2 means the data ends in 00 00, a
+    # cabac_zero_word — 7.4.1's final 0x03.
+    if (zeros >= 2) {
+        store8(dst + o, 3);
+        o = o + 1;
+    }
     store64(out_buf, dst);
     store64(out_len, o);
     return DR_OK;
@@ -328,7 +341,11 @@ fn h264_epb_insert(buf, len, out_buf, out_len): i64 {
 # Validates (7.4.1 semantics): ref_idc in [0,3]; type in [1,31]
 # (type 0 is unspecified — refuse to emit it); nal_ref_idc shall NOT
 # be 0 for types 5 (IDR), 7 (SPS), 8 (PPS), 13, 15; nal_ref_idc
-# SHALL be 0 for types 6 (SEI), 9 (AUD), 10, 11, 12. Violations
+# SHALL be 0 for types 6 (SEI), 9 (AUD), 10, 11, 12; "The last byte of
+# the NAL unit shall not be equal to 0x00" — after h264_epb_insert's
+# final 0x03 that can only fail for an RBSP ending in an ODD run of
+# zero bytes, which no syntax produces and no encapsulation can carry
+# (Annex-B scanning would strip it as trailing_zero_8bits). Violations
 # return DR_ERR_BAD_HEADER. Other returns: DR_ERR_BOUNDS (negative
 # rbsp_len), DR_ERR_OOM.
 fn h264_annexb_wrap(ref_idc, type, rbsp, rbsp_len, long_sc, out_buf, out_len): i64 {
@@ -353,6 +370,8 @@ fn h264_annexb_wrap(ref_idc, type, rbsp, rbsp_len, long_sc, out_buf, out_len): i
     var elen = 0;
     var rc = h264_epb_insert(rbsp, rbsp_len, &ebuf, &elen);
     if (rc != DR_OK) { return rc; }
+    # 7.4.1: the NAL unit's last byte shall not be 0x00 (see above).
+    if ((elen > 0) && (load8(ebuf + elen - 1) == 0)) { return DR_ERR_BAD_HEADER; }
     var sc_len = 3;
     if (long_sc) { sc_len = 4; }
     var total = sc_len + 1 + elen;

@@ -3,8 +3,9 @@
 # dimensions), minimal PPS. DECODE-ONLY charter (replaces libde265).
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
-# src/drishti.cyr (DR_ERR_*), src/bits.cyr (DrBr + dr_ue/dr_se), and
-# src/h265_nal.cyr (H265_ERR_* band codes). Every symbol carries the
+# src/drishti.cyr (DR_ERR_*), src/bits.cyr (DrBr + dr_ue/dr_se,
+# dr_br_set_err), src/frame.cyr (DR_FRAME_MAX_DIM, the dimension cap)
+# and src/h265_nal.cyr (H265_ERR_* band codes). Every symbol carries the
 # h265_ prefix (Cyrius has no module-private scoping).
 #
 # All parse entry points take an RBSP buffer — the NAL payload AFTER
@@ -21,7 +22,7 @@
 #   7.3.2.2  seq_parameter_set_rbsp    7.4.3.2.1 its semantics
 #   7.3.2.3  pic_parameter_set_rbsp    7.4.3.3.1 its semantics
 #   Table 6-1  SubWidthC / SubHeightC per chroma_format_idc
-#   A.4.1/A.4.2  level limits (dimension bomb guard)
+#   A.4.1/A.4.2  level limits (the dimension cap, see h265_sps_parse)
 #
 # Reserved-vs-forbidden policy: RESERVED fields (the PTL 43+1 tail —
 # constraint flags for Annex-A extension profiles — vps_reserved_
@@ -29,15 +30,6 @@
 # the spec directs decoders to ignore their values for forward
 # compatibility. Range constraints ("shall be in the range of ...")
 # ARE enforced: violations return H265_ERR_RANGE.
-
-enum H265Limits {
-    # Dimension bomb guard. A.4.2: pic_width/height_in_luma_samples
-    # <= Sqrt(MaxLumaPs * 8); Table A.8 level 6.2 MaxLumaPs =
-    # 35,651,584 -> Sqrt(35651584 * 8) = 16888. Nothing conforming to
-    # any Annex-A level exceeds it; larger values are rejected with
-    # DR_ERR_OVERSIZE before any dimension math happens.
-    H265_MAX_DIM = 16888;
-}
 
 # ================================================================
 # profile_tier_level — spec 7.3.3 (general block, profilePresentFlag):
@@ -84,12 +76,12 @@ enum H265Limits {
 fn h265_ptl_parse(br, profile_present, max_sub_layers_minus1): i64 {
     if (dr_br_err(br) != DR_OK) { return 0; }
     if ((max_sub_layers_minus1 < 0) || (max_sub_layers_minus1 > 6)) {
-        store64(br + 24, H265_ERR_RANGE);
+        dr_br_set_err(br, H265_ERR_RANGE);
         return 0;
     }
     var ptl = dr_alloc(96);
     if (ptl == 0) {
-        store64(br + 24, DR_ERR_OOM);
+        dr_br_set_err(br, DR_ERR_OOM);
         return 0;
     }
     store64(ptl, 0);
@@ -303,7 +295,8 @@ fn h265_vps_ptl(v): i64 { return load64(v + 56); }
 #   H265_ERR_RANGE   — a "shall be in the range" constraint violated
 #                      (7.4.3.2.1), incl. zero dimensions and a
 #                      cropping window that consumes the whole picture
-#   DR_ERR_OVERSIZE  — width/height > H265_MAX_DIM (A.4.2 bomb guard)
+#   DR_ERR_OVERSIZE  — width/height > DR_FRAME_MAX_DIM (16384): a
+#                      picture no DrFrame can hold
 #   DR_ERR_OOM / DR_ERR_BOUNDS (negative len)
 fn h265_sps_parse(rbsp, len, out_err): i64 {
     store64(out_err, DR_OK);
@@ -358,9 +351,12 @@ fn h265_sps_parse(rbsp, len, out_err): i64 {
         store64(out_err, H265_ERR_RANGE);
         return 0;
     }
-    # A.4.2 bomb guard: no Annex-A level admits a dimension beyond
-    # Sqrt(MaxLumaPs * 8) = 16888 (level 6.2, Table A.8).
-    if ((pic_w > H265_MAX_DIM) || (pic_h > H265_MAX_DIM)) {
+    # Dimension cap, before any dimension math: a side above
+    # DR_FRAME_MAX_DIM (16384, src/frame.cyr) is a picture no DrFrame
+    # can hold. A.4.2 / Table A.8 admit up to Sqrt(MaxLumaPs * 8) =
+    # Sqrt(35651584 * 8) = 16888 per side at level 6.x: drishti refuses
+    # the extreme aspect ratios past 16384 by design.
+    if ((pic_w > DR_FRAME_MAX_DIM) || (pic_h > DR_FRAME_MAX_DIM)) {
         store64(out_err, DR_ERR_OVERSIZE);
         return 0;
     }
@@ -486,7 +482,11 @@ fn h265_sps_height(s): i64 { return load64(s + 136); }
 #   transform_skip_enabled_flag            u(1)
 #   cu_qp_delta_enabled_flag               u(1)
 #   if (cu_qp_delta_enabled_flag)
-#     diff_cu_qp_delta_depth               ue(v) — inferred 0 if absent
+#     diff_cu_qp_delta_depth               ue(v) — [0, log2_diff_max_
+#                                            min_luma_coding_block_size];
+#                                            SPS unknown at PPS time,
+#                                            checked at loosest bound
+#                                            [0, 3]; inferred 0 if absent
 #   --- 0.7.0 stops cleanly here ---
 #
 # H265Pps layout (112 bytes, heap):
@@ -562,6 +562,14 @@ fn h265_pps_parse(rbsp, len, out_err): i64 {
     if (cu_qp) {
         rc = dr_ue_read(br, &diff_depth);     # diff_cu_qp_delta_depth
         if (rc != DR_OK) { store64(out_err, rc); return 0; }
+        # 7.4.3.3.1: [0, log2_diff_max_min_luma_coding_block_size].
+        # CtbLog2SizeY <= 6 (every Annex-A profile; ffmpeg and libde265
+        # refuse larger CTBs) and MinCbLog2SizeY >= 3, so the loosest
+        # legal bound is 3; the exact one needs the SPS (slice time).
+        if (diff_depth > 3) {
+            store64(out_err, H265_ERR_RANGE);
+            return 0;
+        }
     }
     var pps = dr_alloc(112);
     if (pps == 0) {

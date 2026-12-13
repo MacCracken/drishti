@@ -1,12 +1,10 @@
 # @public — drishti VP8/VP9: the boolean arithmetic coder (bounds-checked
 # DECODER + ENCODER), the foundation every VP8/VP9 layer sits on.
 #
-# FLAT module (no includes) — wiring in src/main.cyr; until this family
-# is wired into [lib], the standalone suite tests/vpx.tcyr includes it
-# explicitly after the lib root. Depends on src/drishti.cyr (DR_ERR_*
-# codes) only — it does NOT use the core DrBr/DrBw bit I/O: the bool
-# coder is an arithmetic coder with its own range/value state machine,
-# not a plain bit packer.
+# FLAT module (no includes) — wired in src/main.cyr (and cyrius.cyml
+# [lib]). Depends on src/drishti.cyr (DR_ERR_* codes) only — it does NOT
+# use the core DrBr/DrBw bit I/O: the bool coder is an arithmetic coder
+# with its own range/value state machine, not a plain bit packer.
 #
 # Derived from RFC 6386 "VP8 Data Format and Decoding Guide" — the RFC
 # is code-as-spec; section numbers cited inline:
@@ -17,37 +15,57 @@
 #   7.3  read_literal(): n bools at probability 128, MSB-first
 #   9.x  signed values are coded magnitude-then-sign (e.g. 9.6 delta_q:
 #        L(4) magnitude followed by a sign bit, sign 1 = negative)
-# VP9 uses the IDENTICAL coder ("VP9 Bitstream & Decoding Process
+# VP9 uses the same arithmetic ("VP9 Bitstream & Decoding Process
 # Specification" 9.2 bool decoding) — one implementation serves both.
-# Cross-checked against libvpx vp8/decoder/dboolhuff.h (vp8dx_decode_bool)
+# Two differences are not this coder's: VP9's init_bool also reads a
+# marker bit (the VP9 layer reads it as a bool at probability 128), and
+# the END of the buffer is where 9.2 puts it, not where the RFC's
+# reference code would run off it (see the policy below).
+#   9.2.1 init_bool(sz): BoolValue = f(8), BoolMaxBits = 8 * sz - 8
+#   9.2.2 read_bool: each renormalisation shift reads f(1) and spends one
+#         of BoolMaxBits, or shifts in a 0 once they are spent: "It is a
+#         requirement of bitstream conformance that this never happens"
+# Cross-checked against libvpx vp8/decoder/dboolhuff.h (vp8dx_decode_bool,
+# vp8dx_bool_error), vpx_dsp/bitreader.h (vpx_read, vpx_reader_has_error)
 # and vp8/encoder/boolhuff.c (vp8_encode_bool): same split arithmetic,
-# same carry-at-renormalization propagation.
+# same carry-at-renormalization propagation, same end-of-buffer point.
 #
 # BOUNDS / ERROR POLICY (this implementation; the RFC reference reads
 # unchecked past the buffer):
 #   * Errors are STICKY (core DrBr/DrBw pattern): after the first fault
 #     every later op is a no-op returning 0 / the sticky code.
-#   * Decoder: a renormalization that needs a byte past buf+len shifts
-#     in a zero AND latches DR_ERR_TRUNCATED. The bool being decoded by
-#     the CURRENT call was already resolved before renormalization, so
-#     the current call still returns it; every LATER call returns 0.
-#     A properly flushed stream never overreads while decoding exactly
-#     the symbols that were encoded: the decoder consumes at most
-#     2 + floor(shifts/8) bytes while the encoder emitted at least that
-#     many (flush pads 32 bits, RFC 7.3), so round-trips stay clean.
+#   * Decoder: the RFC primes value with two bytes, but only its top 8
+#     bits are the algorithm's; the low 8 are lookahead no decision has
+#     used. bits_left is 9.2's BoolMaxBits: 8 * len - 8 at init, one
+#     less per renormalization shift. A shift made with bits_left == 0
+#     brings a bit from past buf+len into the algorithm: it shifts in a
+#     zero AND latches DR_ERR_TRUNCATED, the point where libvpx's
+#     vpx_reader_has_error / vp8dx_bool_error report an error (total
+#     shifts S > 8 * len - 8). A lookahead refill past the end only
+#     zero-fills, and a 1-byte buffer is legal (a 0-byte one starts
+#     truncated). The bool being decoded by the CURRENT call was
+#     already resolved before renormalization, so the current call
+#     still returns it; every LATER call returns 0.
+#     A properly flushed stream never latches while decoding exactly
+#     the symbols that were encoded: after S shifts the encoder has
+#     emitted max(0, floor((S - 16) / 8)) bytes, and flush adds 4 (RFC
+#     7.3 pads 32 bits), so 8 * len - 8 >= S + 1.
 #   * Encoder: the output buffer is OWNED and auto-grows by doubling up
 #     to VBOOL_ENC_MAX_BYTES (DR_ERR_OVERSIZE past it, DR_ERR_OOM on a
 #     failed allocation).
 #
-# VboolDec decoder layout (56 bytes, heap):
+# VboolDec decoder layout (64 bytes, heap):
 #   +0:  buf       — input byte buffer (BORROWED, caller keeps it alive)
 #   +8:  len       — buffer length in BYTES
-#   +16: pos       — index of the next byte to shift in
+#   +16: pos       — index of the next byte to shift in (<= len)
 #   +24: value     — decoder window, at most 16 significant bits (RFC 7.3
-#                    primes it with two bytes: "raise to power of 16")
+#                    primes it with two bytes: "raise to power of 16"):
+#                    8 algorithm bits over 8 bits of lookahead
 #   +32: range     — current range, 128 <= range <= 255 after renorm
 #   +40: bit_count — renorm shifts since the last byte fill (0..7)
 #   +48: err       — sticky error code (DR_OK until first fault)
+#   +56: bits_left — VP9 9.2 BoolMaxBits: input bits still to be
+#                    shifted into the algorithm's 8 (8 * len - 8 at init)
 #
 # VboolEnc encoder layout (56 bytes, heap):
 #   +0:  buf       — output buffer (OWNED, may move on growth — snapshot
@@ -72,18 +90,21 @@ enum VboolLimits {
 
 # Create a bool decoder over buf[0..len) (buffer BORROWED). Returns the
 # VboolDec handle, or 0 on negative len / allocation failure.
-# RFC 7.3 init_bool_decoder(): value is primed with TWO bytes. A buffer
-# shorter than 2 bytes is already truncated (a flushed stream is always
-# >= 4 bytes: flush writes 32 bits, RFC 7.3): the decoder is still
-# constructed (missing bytes prime as zero) but starts with sticky
-# DR_ERR_TRUNCATED so the caller sees a clean error, not garbage bools.
+# RFC 7.3 init_bool_decoder(): value is primed with TWO bytes; a missing
+# second byte is lookahead and primes as zero, so a 1-byte buffer is
+# legal (VP9 9.2.1 init_bool needs only BoolValue = f(8), and leaves
+# BoolMaxBits = 0). A 0-byte buffer has no algorithm byte: the decoder
+# is still constructed but starts with sticky DR_ERR_TRUNCATED (libvpx
+# has_error is set at once), so the caller sees a clean error, not
+# garbage bools.
 fn vbool_dec_init(buf, len): i64 {
     if (len < 0) { return 0; }
-    var d = dr_alloc(56);
+    var d = dr_alloc(64);
     if (d == 0) { return 0; }
     var value = 0;
     var pos = 0;
     var err = DR_OK;
+    if (len == 0) { err = DR_ERR_TRUNCATED; }
     # "for (v = 0; v < 2; v++) value = (value << 8) | *input++"  (7.3)
     var i = 0;
     while (i < 2) {
@@ -91,8 +112,6 @@ fn vbool_dec_init(buf, len): i64 {
         if (pos < len) {
             value = value + load8(buf + pos);
             pos = pos + 1;
-        } else {
-            err = DR_ERR_TRUNCATED;
         }
         i = i + 1;
     }
@@ -103,6 +122,7 @@ fn vbool_dec_init(buf, len): i64 {
     store64(d + 32, 255);   # "initial range is full"  (7.3)
     store64(d + 40, 0);     # bit_count = 0 (RFC 6386: no bits emitted at init)
     store64(d + 48, err);
+    store64(d + 56, (len << 3) - 8);   # 9.2.1 "BoolMaxBits = 8 * sz - 8"
     return d;
 }
 
@@ -111,7 +131,8 @@ fn vbool_dec_err(d): i64 {
     return load64(d + 48);
 }
 
-# Bytes consumed so far (includes the two init-priming bytes).
+# Bytes shifted in so far, the init-priming bytes included (at most
+# len: a refill past the end zero-fills without advancing).
 fn vbool_dec_pos(d): i64 {
     return load64(d + 16);
 }
@@ -124,9 +145,10 @@ fn vbool_dec_pos(d): i64 {
 #   then renormalize while range < 128: shift value/range left one bit,
 #   refilling one input byte into value's low bits every 8 shifts.
 # prob outside [0,255] latches sticky DR_ERR_BOUNDS and returns 0. A
-# renorm refill past buf+len shifts in zero bits and latches sticky
-# DR_ERR_TRUNCATED; the CURRENT call's bool was resolved before renorm
-# and is still returned (module-header policy); later calls return 0.
+# renorm shift with BoolMaxBits spent (9.2.2) latches sticky
+# DR_ERR_TRUNCATED; a refill past buf+len only zero-fills the
+# lookahead. The CURRENT call's bool was resolved before renorm and is
+# still returned (module-header policy); later calls return 0.
 fn vbool_dec_bool(d, prob): i64 {
     if (load64(d + 48) != DR_OK) { return 0; }
     if ((prob < 0) || (prob > 255)) {
@@ -151,7 +173,16 @@ fn vbool_dec_bool(d, prob): i64 {
     var len = load64(d + 8);
     var pos = load64(d + 16);
     var bit_count = load64(d + 40);
+    var bits_left = load64(d + 56);
     while (range < 128) {
+        # 9.2.2: this shift moves one bit into the algorithm's 8. With
+        # BoolMaxBits spent it is a zero from past the end: truncation
+        # (libvpx: total shifts > 8 * len - 8).
+        if (bits_left > 0) {
+            bits_left = bits_left - 1;
+        } else {
+            store64(d + 48, DR_ERR_TRUNCATED);
+        }
         value = value << 1;
         range = range << 1;
         bit_count = bit_count + 1;
@@ -160,17 +191,16 @@ fn vbool_dec_bool(d, prob): i64 {
             if (pos < len) {
                 value = value + load8(buf + pos);
                 pos = pos + 1;
-            } else {
-                # Past the end: zero-fill (value's low 8 bits are
-                # already zero after the shifts) + sticky truncation.
-                store64(d + 48, DR_ERR_TRUNCATED);
             }
+            # Past the end: zero-fill (value's low 8 bits are already
+            # zero after the shifts). Lookahead only, not an error.
         }
     }
     store64(d + 16, pos);
     store64(d + 24, value);
     store64(d + 32, range);
     store64(d + 40, bit_count);
+    store64(d + 56, bits_left);
     return ret;
 }
 
@@ -324,10 +354,13 @@ fn vbool_enc_carry(e): i64 {
 #   before the shift), shift bottom left, and emit bottom's top byte
 #   every 8 shifts, keeping the low 3 bytes.
 # The reference keeps bottom in a uint32; this port keeps it in an i64
-# and additionally propagates a carry OUT of bit 31 produced by the
-# `bottom += split` add itself (in uint32 arithmetic that add wraps; the
-# wrapped-away bit is exactly one carry into the emitted bytes), then
-# masks back to 32 bits — same stream, no lost carry.
+# masked to 32 bits at each shift. `bottom += split` cannot carry out of
+# bit 31: with c = bit_count (>= 1 here), bottom + range <= 2^(33 - c)
+# holds at init (0 + 255 < 2^9 at c = 24), a 1 keeps the sum, a 0
+# shrinks it, a shift doubles both sides as c drops by one, and an
+# emitted byte restarts it at c = 8 (bottom < 2^24, range < 2^8, sum
+# < 2^25). split < range, so bottom + split < 2^32: the only carry is
+# the bit-31 one the renormalization detects.
 # prob outside [0,255] latches sticky DR_ERR_BOUNDS; any nonzero
 # bool_value writes a 1. Returns DR_OK / error code.
 fn vbool_enc_bool(e, prob, bool_value): i64 {
@@ -343,11 +376,6 @@ fn vbool_enc_bool(e, prob, bool_value): i64 {
     if (bool_value) {
         bottom = bottom + split;       # "move up bottom of interval"
         range = range - split;
-        if (bottom > 0xFFFFFFFF) {     # carry out of the 32-bit window
-            var rc = vbool_enc_carry(e);
-            if (rc != DR_OK) { return rc; }
-            bottom = bottom & 0xFFFFFFFF;
-        }
     } else {
         range = split;                 # "decrease range, leaving bottom alone"
     }
@@ -405,15 +433,18 @@ fn vbool_enc_signed(e, value, n): i64 {
         store64(e + 48, DR_ERR_BOUNDS);
         return DR_ERR_BOUNDS;
     }
+    # Range BEFORE negating: 0 - INT64_MIN wraps back to INT64_MIN, a
+    # negative "magnitude" no >= test would catch. n <= 32, so the
+    # bounds themselves cannot overflow.
+    if ((value <= (0 - (1 << n))) || (value >= (1 << n))) {
+        store64(e + 48, DR_ERR_BOUNDS);
+        return DR_ERR_BOUNDS;
+    }
     var mag = value;
     var sign = 0;
     if (value < 0) {
         mag = 0 - value;
         sign = 1;
-    }
-    if (mag >= (1 << n)) {
-        store64(e + 48, DR_ERR_BOUNDS);
-        return DR_ERR_BOUNDS;
     }
     var rc = vbool_enc_literal(e, mag, n);
     if (rc != DR_OK) { return rc; }

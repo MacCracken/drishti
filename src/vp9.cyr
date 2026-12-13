@@ -3,11 +3,11 @@
 # keyframe path (frame sync code, color config, frame size, render
 # size) -> Vp9FrameHdr record.
 #
-# FLAT module (no includes) — wiring in src/main.cyr; until this family
-# is wired into [lib], the standalone suite tests/vpx.tcyr includes it
-# explicitly after the lib root. Depends on src/drishti.cyr (DR_ERR_*
-# codes) and src/bits.cyr (DrBr MSB-first bitreader — VP9's f(n) fields
-# are big-endian MSB-first bit packs, unlike VP8's little-endian tag).
+# FLAT module (no includes) — wired in src/main.cyr (and cyrius.cyml
+# [lib]). Depends on src/drishti.cyr (DR_ERR_* codes), src/bits.cyr
+# (DrBr MSB-first bitreader — VP9's f(n) fields are big-endian
+# MSB-first bit packs, unlike VP8's little-endian tag) and src/frame.cyr
+# (DR_FRAME_MAX_DIM, the dimension cap).
 #
 # Derived from the "VP9 Bitstream & Decoding Process Specification"
 # v0.7 (Grange / de Rivaz / Hunt, Google) — section numbers cited:
@@ -24,8 +24,16 @@
 #          RGB in profile 0/2 has no defined subsampling: rejected,
 #          matching libvpx vp9_decodeframe.c "4:4:4 color not supported
 #          in profile 0 or 2").
+#   7.2.2  "either subsampling_x is equal to 0 or subsampling_y is equal
+#          to 0 when profile_low_bit is equal to 1": 4:2:0 in profile
+#          1/3 is rejected (libvpx "4:2:0 color not supported in
+#          profile 1 or 3"; ffmpeg "YUV 4:2:0 not supported in profile")
 #   6.2.3  frame_size(): frame_width_minus_1 f(16), frame_height_minus_1
-#          f(16)
+#          f(16). Up to 65536 per side; drishti refuses a side above
+#          DR_FRAME_MAX_DIM (16384, src/frame.cyr) with DR_ERR_OVERSIZE,
+#          so a header parses only if a DrFrame can hold its frame.
+#          libvpx's level table (vp9_level_defs) allows 16832 at levels
+#          6-6.2: drishti refuses sides 16385-16832 by design.
 #   6.2.4  render_size(): render_and_frame_size_different f(1), then
 #          render_width/height_minus_1 f(16) each; otherwise the render
 #          size defaults to the frame size
@@ -34,7 +42,8 @@
 # Cross-checked against libvpx vp9/decoder/vp9_decodeframe.c
 # (read_uncompressed_header / read_bitdepth_colorspace_sampling) and
 # ffmpeg libavcodec/vp9.c (decode_frame_header) — field order, the
-# profile bit split (low bit first), and the rejection set all agree.
+# profile bit split (low bit first), and the rejection set agree, with
+# one deliberate addition: the DR_FRAME_MAX_DIM cap above (6.2.3).
 #
 # Parsing STOPS after render_size() on the keyframe path — the rest of
 # uncompressed_header() (refresh flags, loop-filter/quant/segmentation/
@@ -122,7 +131,10 @@ fn vp9_hdr_alloc(): i64 {
 #   VP9_ERR_BAD_SYNC     — frame_sync_code != 49 83 42 (6.2.1)
 #   DR_ERR_BAD_HEADER    — CS_RGB in profile 0/2 (6.2.2 conformance;
 #                          libvpx: "4:4:4 color not supported in
-#                          profile 0 or 2")
+#                          profile 0 or 2"); 4:2:0 in profile 1/3
+#                          (7.2.2 conformance; libvpx: "4:2:0 color
+#                          not supported in profile 1 or 3")
+#   DR_ERR_OVERSIZE      — frame width or height above DR_FRAME_MAX_DIM
 #   DR_ERR_OOM           — allocation failure
 # On the show_existing_frame == 1 short-circuit only profile,
 # show_existing, show_map_idx and bits_consumed are meaningful.
@@ -246,6 +258,12 @@ fn vp9_parse_uncompressed_header(buf, len, out_err): i64 {
                     store64(out_err, DR_ERR_FORBIDDEN_BIT);
                     return 0;
                 }
+                # 7.2.2: profile_low_bit == 1 forbids 4:2:0 (that is
+                # profile 0/2's format); libvpx refuses it too.
+                if ((ssx == 1) && (ssy == 1)) {
+                    store64(out_err, DR_ERR_BAD_HEADER);
+                    return 0;
+                }
             } else {
                 ssx = 1;                   # profiles 0/2: implied 4:2:0
                 ssy = 1;
@@ -274,7 +292,18 @@ fn vp9_parse_uncompressed_header(buf, len, out_err): i64 {
         # 6.2.3 frame_size(): 16-bit minus_1 fields.
         width = dr_br_read_bits(br, 16) + 1;
         height = dr_br_read_bits(br, 16) + 1;
-        # 6.2.4 render_size(): defaults to the frame size.
+        if (dr_br_err(br) != DR_OK) {
+            store64(out_err, dr_br_err(br));
+            return 0;
+        }
+        # Dimension cap (src/frame.cyr): a side a DrFrame cannot hold.
+        if ((width > DR_FRAME_MAX_DIM) || (height > DR_FRAME_MAX_DIM)) {
+            store64(out_err, DR_ERR_OVERSIZE);
+            return 0;
+        }
+        # 6.2.4 render_size(): defaults to the frame size. The render
+        # size is a display hint with no effect on decoding (7.2.4), so
+        # it is not capped.
         render_width = width;
         render_height = height;
         var rdiff = dr_br_read_bit(br);
