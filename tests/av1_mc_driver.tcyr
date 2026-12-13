@@ -224,6 +224,22 @@ fn test_mc_scaled_known_answers() {
     mcs_mc("s13 w4 remap", 32, 32, 64, 64, 1, 0, 0, 8, 0, 8, 6, 4, 8, 5, 0 - 3, 0, 0, 0, 48737, 178, 37);
     mcs_mc("s14 compound", 32, 32, 64, 64, 1, 0, 0, 8, 0, 8, 6, 8, 8, 5, 0 - 3, 0, 0, 1, 2858049, 2850, 1654);
     mcs_mc("s15 16x-smaller", 4, 4, 64, 64, 1, 0, 0, 8, 0, 8, 6, 8, 8, 5, 0 - 3, 0, 0, 0, 18439, 0, 17);
+    # 0.8.12 (the horizontal pass computes an output whose 8 taps all lie in [0, lastX] without the per-tap Clip3s):
+    # rows whose columns step across BOTH ends of that interior span with a nonzero phase — the first taps at
+    # sx0 = 2 (one clamp) and 3 (none), the last at lastX - 4 (none) and lastX - 3 (one) — and a 12-bit case with
+    # horizontal phase-0 columns (s18 is SHARP, so its left-edge columns weight tap 0). Known answers from
+    # scripts/refs/scaled_mc_ref.py, as above.
+    mcs_mc("s16 interior left edge", 40, 40, 32, 32, 1, 0, 0, 8, 0, 0, 8, 8, 8, 3, 0 - 33, 0, 0, 0,
+      246439, 76, 182);
+    mcs_mc("s17 interior right edge", 24, 24, 20, 20, 1, 0, 0, 8, 0, 0, 4, 8, 8, 0 - 2, 90, 0, 0, 0,
+      267107, 141, 9);
+    mcs_mc("s18 12-bit h phase 0", 40, 40, 32, 32, 1, 0, 0, 12, 0, 0, 8, 8, 8, 3, 0 - 25, 2, 1, 0,
+      1161331, 329, 707);
+    mcs_mc("s19 right edge compound", 24, 24, 20, 20, 1, 0, 0, 10, 0, 0, 4, 8, 8, 0 - 2, 98, 1, 0, 1,
+      22149850, 6786, 12790);
+    # SHARP: the only filter whose taps 0 and 7 are nonzero, so a mis-placed span end reads a sample it weights
+    mcs_mc("s20 right edge sharp", 24, 24, 20, 20, 1, 0, 0, 8, 0, 0, 4, 8, 8, 0 - 2, 90, 2, 2, 0,
+      265566, 139, 9);
     return 0;
 }
 
@@ -340,6 +356,49 @@ fn test_mc_pred_known_answers() {
     mcd_case("c14b extreme-pos", 24, 18, 3, 1, 1, 8, 0, 8, 8, 8, 8, 30000, 30000, 0, 0, 374400, 180, 180);
     mcd_case("c15 h4-remap", 24, 18, 3, 1, 1, 8, 0, 6, 6, 8, 4, 9, 0, 0, 0, 86793, 111, 64);
     mcd_case("c16 big-16x16", 48, 32, 3, 1, 1, 8, 0, 12, 9, 16, 16, 0 - 27, 43, 0, 1, 4154216, 173, 164);
+    # 0.8.12 (a reference window inside the plane is gathered straight off its rows; one that is not keeps the
+    # clamped rect + emu_edge): SHARP H+V windows (15 x 15) exactly at each edge and one sample past it. The plane
+    # has no border, so a fast-path read one past the edge would take the neighbouring row's sample instead of the
+    # clamped one. Known answers from scripts/refs/scaled_mc_ref.py at unit scale (7.11.3.4 itself, step 1024).
+    mcd_case("g1 window at the bottom-right corner", 24, 18, 3, 1, 1, 8, 0, 8, 8, 8, 8, 0 - 15, 33, 2, 2,
+      269854, 163, 221);
+    mcd_case("g2 one column past the right", 24, 18, 3, 1, 1, 8, 0, 8, 8, 8, 8, 0 - 15, 41, 2, 2, 277765, 157, 0);
+    mcd_case("g3 one row past the bottom", 24, 18, 3, 1, 1, 8, 0, 8, 8, 8, 8, 0 - 7, 33, 2, 2, 296554, 215, 242);
+    mcd_case("g4 window at the top-left corner", 24, 18, 3, 1, 1, 8, 0, 8, 8, 8, 8, 0 - 39, 0 - 39, 2, 2,
+      290111, 189, 242);
+    mcd_case("g5 one column before the left", 24, 18, 3, 1, 1, 8, 0, 8, 8, 8, 8, 0 - 39, 0 - 47, 2, 2,
+      273034, 167, 225);
+    mcd_case("g6 one row above the top", 24, 18, 3, 1, 1, 8, 0, 8, 8, 8, 8, 0 - 47, 0 - 39, 2, 2,
+      254386, 154, 211);
+    return 0;
+}
+
+# The COMPOUND intermediate of the unscaled path (0.8.12: each put_8tap branch's compound rounding is now an
+# av1_mc_conv8 rnd / shift pair): av1_mc_pred_core(compound = 1) on a 24x18 mono plane, block at (8, y), for the
+# H+V, H-only, V-only and copy branches at 8 and 12 bit (ib 4 and 2), a 4x4, and a V-only intermediate that rings
+# below zero. Known answers from scripts/refs/scaled_mc_ref.py at unit scale with compound = 1 (spec InterRound1 =
+# 7, no Clip1).
+fn mcd_comp_case(name, bd, y, mvr, mvc, fx, fy, w, h, cs, first, last): i64 {
+    var ref = mcd_pair(24, 18, 1, 0, 0, bd, 0);
+    var o = alloc((w * h) * 8);   # w * h i64
+    assert_eq(av1_mc_pred_core(o, Mcd_Dst, ref, 0, 8, y, w, h, mvr, mvc, fx, fy, 1), DR_OK, name);
+    assert_eq(mcs_cs(o, w, h), cs, name);
+    assert_eq(load64(o), first, name);
+    assert_eq(load64(o + (((w * h) - 1) * 8)), last, name);
+    return 0;
+}
+fn test_mc_compound_intermediate() {
+    mcd_comp_case("p1 compound hv", 8, 6, 0 - 13, 21, 0, 0, 8, 8, 3797047, 1215, 2419);
+    mcd_comp_case("p2 compound h-only", 8, 6, 0, 3, 0, 0, 8, 8, 4043015, 1640, 3220);
+    mcd_comp_case("p3 compound v-only", 8, 6, 5, 0, 1, 1, 8, 8, 4089090, 1642, 2978);
+    mcd_comp_case("p4 compound copy", 8, 6, 8, 0 - 16, 0, 0, 8, 8, 4068688, 1728, 2768);
+    mcd_comp_case("p5 compound hv 12-bit", 12, 6, 0 - 13, 21, 2, 2, 8, 8, 4545386, 1336, 2680);
+    mcd_comp_case("p6 compound h-only 12-bit", 12, 6, 0, 3, 2, 0, 8, 8, 4661137, 1420, 2860);
+    mcd_comp_case("p7 compound v-only 12-bit", 12, 6, 5, 0, 0, 1, 8, 8, 4759723, 1435, 2793);
+    mcd_comp_case("p8 compound copy 12-bit", 12, 6, 8, 0 - 16, 0, 0, 8, 8, 4577620, 1456, 2740);
+    mcd_comp_case("p9 compound hv 4x4", 10, 6, 7, 0 - 5, 0, 0, 4, 4, 973576, 5662, 7702);
+    # SHARP V-only at the top edge: one intermediate rings below zero (the compound pass must not clamp it)
+    mcd_comp_case("p10 compound v-only negative", 8, 0, 0 - 39, 0, 0, 2, 8, 8, 5617420, 2176, 1752);
     return 0;
 }
 
@@ -1078,6 +1137,47 @@ fn test_diffwtd_kat() {
     av1_mc_pred_compound(d, r0, r1, 0, 0, 0, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0);
     av1_mc_pred_compound(d, r0, r1, 1, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0);
     assert_eq(dr_frame_get(d, 1, 0, 0), 134, "KAT chroma 4:2:0 masks[48,48,38,53]->m47, 150/90 -> 134");
+    return 0;
+}
+
+# The masked blend's Clip1 (0.8.12: the DIFFWTD / wedge combine writes Round2 / Clip1 out on row pointers): SHARP
+# sub-sample predictions of a hard 0 / 255 edge ring past both ends of the range at bit_depth + ib precision, and
+# the masked blend of two of them must still clamp to [0, 255]. Expected values are the pre-rewrite combine's
+# output on the same input (the change is the write-back alone; the intermediates and the mask are untouched), and
+# the clamp's removal at either end fails them.
+fn diffwtd_clip_case(mask_type, mv0c, mv1c, cs, zeros, maxes, tag): i64 {
+    var r = dr_frame_new(16, 16, 1, 0, 0, 8, 8, Mcd_Err);
+    var y = 0;
+    while (y < 16) {
+        var x = 0;
+        while (x < 16) {
+            var v = 0;
+            if (x >= 8) { v = 255; }
+            dr_frame_set(r, 0, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var d = dr_frame_new(16, 16, 1, 0, 0, 8, 8, Mcd_Err);
+    assert_eq(av1_mc_pred_compound(d, r, r, 0, 0, 0, 16, 16, 0, mv0c, 0, mv1c, 2, 2, 0, 0, 1, mask_type,
+        0, 0, 0, 0, 0, 0, 0), DR_OK, tag);
+    var nz = 0;
+    var nm = 0;
+    var k = 0;
+    while (k < 256) {
+        var o = dr_frame_get(d, 0, k & 15, k >> 4);
+        if (o == 0) { nz = nz + 1; }
+        if (o == 255) { nm = nm + 1; }
+        k = k + 1;
+    }
+    assert_eq(mcd_cs(d, 0, 0, 0, 16, 16), cs, tag);
+    assert_eq(nz, zeros, tag);
+    assert_eq(nm, maxes, tag);
+    return 0;
+}
+fn test_diffwtd_clip() {
+    diffwtd_clip_case(0, 3, 0 - 5, 4435072, 96, 112, "DIFFWTD masked blend of two SHARP edge predictions, type 0");
+    diffwtd_clip_case(1, 5, 0 - 3, 4213024, 112, 96, "DIFFWTD masked blend of two SHARP edge predictions, type 1");
     return 0;
 }
 
@@ -1928,6 +2028,7 @@ fn main() {
     test_mc_pos16();
     test_group("MC driver known answers (7.11.3.4 spec-literal reference)");
     test_mc_pred_known_answers();
+    test_mc_compound_intermediate();
     test_mc_pred_chroma_full();
     test_group("MC driver BILINEAR filter (7.11.3.4 set 3 -> drishti set 5)");
     test_mc_pred_bilinear();
@@ -1955,6 +2056,7 @@ fn main() {
     test_group("compound-diffwtd MC (7.11.3.12 diff mask + blend)");
     test_mc_diffwtd();
     test_diffwtd_kat();
+    test_diffwtd_clip();
     test_group("compound-wedge mask (7.11.3.11 codebook + generation)");
     test_wedge_mask();
     test_wedge_cs();

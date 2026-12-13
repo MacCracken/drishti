@@ -329,20 +329,24 @@ fn av1_lf_edge(tile, fh, plane, pass, row, col): i64 {
     var yp = y >> suby;
     var prev_row = arow - (dy << suby);
     var prev_col = acol - (dx << subx);
-    var mi_size = av1_grid_get(tile, AV1TILE_MISIZES, arow, acol);
+    # isTxEdge first (0.8.12): only a transform edge is ever filtered (applyFilter requires it), and every value
+    # derived below is a read, so an edge inside a transform returns before the block's state, its strength and its
+    # limits are looked up — most 4x4 edges of a frame with large transforms. The same samples are filtered.
     var tx_sz = av1_lftx_get(tile, plane, arow >> suby, acol >> subx);
-    var prev_tx_sz = av1_lftx_get(tile, plane, prev_row >> suby, prev_col >> subx);
+    if (pass == 0) {
+        if ((xp % av1_tx_width(tx_sz)) != 0) { return 0; }
+    } else {
+        if ((yp % av1_tx_height(tx_sz)) != 0) { return 0; }
+    }
+    var mi_size = av1_grid_get(tile, AV1TILE_MISIZES, arow, acol);
     var plane_size = av1_get_plane_residual_size(mi_size, plane, subx, suby);
     var skip = av1_grid_get(tile, AV1TILE_SKIPS, arow, acol);
-    # isBlockEdge / isTxEdge / applyFilter.
+    # isBlockEdge / applyFilter.
     var is_block_edge = 0;
-    var is_tx_edge = 0;
     if (pass == 0) {
         if ((xp % av1_block_width(plane_size)) == 0) { is_block_edge = 1; }
-        if ((xp % av1_tx_width(tx_sz)) == 0) { is_tx_edge = 1; }
     } else {
         if ((yp % av1_block_height(plane_size)) == 0) { is_block_edge = 1; }
-        if ((yp % av1_tx_height(tx_sz)) == 0) { is_tx_edge = 1; }
     }
     # 7.14.2 applyFilter = isTxEdge && (isBlockEdge || !skip || !prevSkip || isIntra ||
     # prevIsIntra). isIntra is RefFrames[row][col][0] <= INTRA_FRAME, read per MI from the
@@ -355,13 +359,14 @@ fn av1_lf_edge(tile, fh, plane, pass, row, col): i64 {
     var prev_ref0 = av1_grid_get(tile, AV1TILE_REF0S, prev_row, prev_col);
     var is_intra = (ref0 <= AV1_INTRA_FRAME);
     var prev_is_intra = (prev_ref0 <= AV1_INTRA_FRAME);
-    var apply = 0;
     # NOTE the prevSkip / prevIsIntra terms are TRANSCRIBED, not witnessed: they are only
     # consulted when is_block_edge == 0, and an edge that is not a block edge lies INSIDE one
     # block, so prev and current are the same block and the two terms duplicate skip /
     # is_intra. Dropping them survives the suite for that reason, not for want of a fixture.
-    if ((is_tx_edge != 0) && (is_block_edge || (skip == 0) || (prev_skip == 0)
-        || is_intra || prev_is_intra)) { apply = 1; }
+    if ((is_block_edge == 0) && (skip != 0) && (prev_skip != 0) && (is_intra == 0) && (prev_is_intra == 0)) {
+        return 0;                                          # applyFilter 0
+    }
+    var prev_tx_sz = av1_lftx_get(tile, plane, prev_row >> suby, prev_col >> subx);
     var filter_size = av1_lf_filter_size(tx_sz, prev_tx_sz, pass, plane);
     # 7.14.5 adaptive strength for THIS block; if it comes out 0 the spec re-derives it at the
     # PREVIOUS block (an edge between a zero-level and a non-zero-level block is still
@@ -376,11 +381,12 @@ fn av1_lf_edge(tile, fh, plane, pass, row, col): i64 {
           av1_lf_mode_type(av1_grid_get(tile, AV1TILE_YMODES, prev_row, prev_col)),
           av1_lf_delta(tile, fh, plane, pass, prev_row, prev_col));
     }
+    if (lvl == 0) { return 0; }
     var scr = av1_lf_scratch();
     if (scr == 0) { return DR_ERR_OOM; }
     var lim = scr + AV1LFS_LIM;
     av1_lf_limits(lvl, av1_fh_loop_filter_sharpness(fh), lim);
-    if ((apply != 0) && (lvl > 0)) {
+    if (lvl > 0) {
         var i = 0;
         while (i < AV1_MI_SIZE) {
             av1_lf_sample(frame, plane, xp + (dy * i), yp + (dx * i),

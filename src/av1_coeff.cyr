@@ -12,7 +12,7 @@
 # decode state); they live with the coeffs() reading loop in src/av1_coeffs.cyr.
 #
 # FLAT module (no includes) — wiring in src/main.cyr, after av1_itx.cyr
-# (reuses av1_tx_width_log2 / av1_tx_height_log2 / av1_min / av1_itx_abs and
+# (reuses av1_tx_width_log2 / av1_tx_height_log2 / av1_min / av1_iabs and
 # the AV1_V_*/AV1_H_* tx-type enum). Family av1_. tx_type is a caller input
 # (compute_tx_type is read during block decode); Quant[] is indexed with the
 # ADJUSTED tx width (1 << Tx_Width_Log2[Adjusted_Tx_Size[txSz]]) as stride.
@@ -215,73 +215,213 @@ fn av1_eob_pt_ctx(tx_type): i64 {
     return 1;
 }
 
-# get_coeff_base_ctx (8.3.2) — context for coeff_base (is_eob 0) and
-# coeff_base_eob (is_eob 1). pos is the raster position (scan[c]); c is the
-# scan index; quant holds the already-decoded base levels (stride 1<<bwl).
-fn av1_get_coeff_base_ctx(tx_size, tx_type, pos, c, is_eob, quant): i64 {
-    var adj = av1_adjusted_tx_size(tx_size);
-    var bwl = av1_tx_width_log2(adj);
-    var width = 1 << bwl;
-    var height = 1 << av1_tx_height_log2(adj);
-    if (is_eob) {
-        if (c == 0) { return AV1_SIG_COEF_CONTEXTS - 4; }
-        if (c <= ((height << bwl) / 8)) { return AV1_SIG_COEF_CONTEXTS - 3; }
-        if (c <= ((height << bwl) / 4)) { return AV1_SIG_COEF_CONTEXTS - 2; }
-        return AV1_SIG_COEF_CONTEXTS - 1;
+# ================================================================
+# The two level contexts (8.3.2 get_coeff_base_ctx / get_br_ctx), in two layers (0.8.12 P2, PERF-7): the per-block
+# setup — the Adjusted_Tx_Size geometry, the transform class and the Coeff_Base_Ctx_Offset row — is hoisted out of
+# the per-coefficient call, so coeffs() (src/av1_coeffs.cyr, both lanes) derives it once a transform block and calls
+# the _blk functions per coefficient; av1_get_coeff_base_ctx / av1_get_br_ctx keep their signatures for the
+# encoder's trellis and derive the same setup per call. The neighbour loops over Sig_Ref_Diff_Offset /
+# Mag_Ref_Offset_With_Tx_Class are unrolled per class with the bounds tests as room counts (cr columns right of
+# the position, rr rows below), and Abs / Min inlined: exact against the loops they replace for every pos in
+# [0, area) and every Quant value (tests/av1_coeff.tcyr holds the loops as written before and compares every
+# position of every transform size and class).
+# ================================================================
+
+# Tx_Width_Log2 | Tx_Height_Log2 << 8 of Adjusted_Tx_Size[ txSz ] per txSz (a 64-sample side reads as 32), 0 until
+# filled — every entry is nonzero once filled (the smallest side is 4, log2 2)
+var Av1_Coeff_Geo[19];   # 19 u64
+fn av1_coeff_geo(tx_size): i64 {
+    var g = load64(&Av1_Coeff_Geo + (tx_size << 3));
+    if (g != 0) { return g; }
+    var t = 0;
+    while (t < 19) {
+        var adj = av1_adjusted_tx_size(t);
+        store64(&Av1_Coeff_Geo + (t << 3), av1_tx_width_log2(adj) | (av1_tx_height_log2(adj) << 8));
+        t = t + 1;
     }
-    var tx_class = av1_get_tx_class(tx_type);
-    var row = pos >> bwl;
-    var col = pos - (row << bwl);
-    var mag = 0;
-    var idx = 0;
-    while (idx < AV1_SIG_REF_DIFF_OFFSET_NUM) {
-        var ref_row = row + av1_sig_ref_diff(tx_class, idx, 0);
-        var ref_col = col + av1_sig_ref_diff(tx_class, idx, 1);
-        if ((ref_row >= 0) && (ref_col >= 0) && (ref_row < height) && (ref_col < width)) {
-            mag = mag + av1_min(av1_itx_abs(load64(quant + (((ref_row << bwl) + ref_col) * 8))), 3);
-        }
-        idx = idx + 1;
-    }
-    var ctx = av1_min((mag + 1) >> 1, 4);
-    if (tx_class == AV1_TX_CLASS_2D) {
-        if ((row == 0) && (col == 0)) { return 0; }
-        return ctx + av1_coeff_base_ctx_offset(tx_size, av1_min(row, 4), av1_min(col, 4));
-    }
-    var pidx = col;
-    if (tx_class == AV1_TX_CLASS_VERT) { pidx = row; }
-    return ctx + av1_coeff_base_pos_ctx(av1_min(pidx, 2));
+    return load64(&Av1_Coeff_Geo + (tx_size << 3));
 }
 
-# get_br_ctx (8.3.2) — context for coeff_br. quant holds the base levels.
-fn av1_get_br_ctx(tx_size, tx_type, pos, quant): i64 {
-    var adj = av1_adjusted_tx_size(tx_size);
-    var bwl = av1_tx_width_log2(adj);
-    var txw = 1 << bwl;
-    var txh = 1 << av1_tx_height_log2(adj);
+# get_coeff_base_ctx (8.3.2), isEob 0, over a block whose setup is hoisted: bwl / bhl the log2 width / height of
+# Adjusted_Tx_Size[ txSz ] (quant's stride is 1 << bwl), cls get_tx_class( txType ), cbco the txSz row of
+# Coeff_Base_Ctx_Offset (av1_cbco() + txSz * 25 entries). pos the raster position, in [0, area).
+fn av1_coeff_base_ctx_blk(quant, pos, bwl, bhl, cls, cbco): i64 {
+    var wm = (1 << bwl) - 1;
     var row = pos >> bwl;
-    var col = pos - (row << bwl);
-    var tx_class = av1_get_tx_class(tx_type);
+    var col = pos & wm;
+    var cr = wm - col;                       # Sig_Ref_Diff_Offset neighbours (r, c) inside iff c <= cr and r <= rr
+    var rr = ((1 << bhl) - 1) - row;
+    var q = quant + (pos << 3);
+    var s = 8 << bwl;                        # one row down, in bytes
     var mag = 0;
-    var idx = 0;
-    while (idx < 3) {
-        var ref_row = row + av1_mag_ref_off(tx_class, idx, 0);
-        var ref_col = col + av1_mag_ref_off(tx_class, idx, 1);
-        if ((ref_row >= 0) && (ref_col >= 0) && (ref_row < txh) && (ref_col < txw)) {
-            mag = mag + av1_min(load64(quant + (((ref_row * txw) + ref_col) * 8)),
-              AV1_COEFF_BASE_RANGE + AV1_NUM_BASE_LEVELS + 1);
-        }
-        idx = idx + 1;
+    var v = 0;
+    # mag += Min( Abs( Quant[ ... ] ), 3 ) per neighbour; (0, 1) and (1, 0) are every class's first two
+    if (cr > 0) {
+        v = load64(q + 8);
+        if (v < 0) { v = 0 - v; }
+        if (v > 3) { v = 3; }
+        mag = mag + v;
     }
-    mag = av1_min((mag + 1) >> 1, 6);
+    if (rr > 0) {
+        v = load64(q + s);
+        if (v < 0) { v = 0 - v; }
+        if (v > 3) { v = 3; }
+        mag = mag + v;
+    }
+    if (cls == AV1_TX_CLASS_2D) {
+        # (1, 1), (0, 2), (2, 0)
+        if ((cr > 0) && (rr > 0)) {
+            v = load64(q + s + 8);
+            if (v < 0) { v = 0 - v; }
+            if (v > 3) { v = 3; }
+            mag = mag + v;
+        }
+        if (cr > 1) {
+            v = load64(q + 16);
+            if (v < 0) { v = 0 - v; }
+            if (v > 3) { v = 3; }
+            mag = mag + v;
+        }
+        if (rr > 1) {
+            v = load64(q + (s << 1));
+            if (v < 0) { v = 0 - v; }
+            if (v > 3) { v = 3; }
+            mag = mag + v;
+        }
+        if (pos == 0) { return 0; }          # row == 0 and col == 0
+        var ctx = (mag + 1) >> 1;
+        if (ctx > 4) { ctx = 4; }
+        var r5 = row;
+        if (r5 > 4) { r5 = 4; }
+        var c5 = col;
+        if (c5 > 4) { c5 = 4; }
+        return ctx + load64(cbco + (((r5 * 5) + c5) << 3));
+    }
+    var pidx = row;                          # VERT: the row; HORIZ: the column
+    if (cls == AV1_TX_CLASS_HORIZ) {
+        # (0, 2), (0, 3), (0, 4)
+        pidx = col;
+        if (cr > 1) {
+            v = load64(q + 16);
+            if (v < 0) { v = 0 - v; }
+            if (v > 3) { v = 3; }
+            mag = mag + v;
+        }
+        if (cr > 2) {
+            v = load64(q + 24);
+            if (v < 0) { v = 0 - v; }
+            if (v > 3) { v = 3; }
+            mag = mag + v;
+        }
+        if (cr > 3) {
+            v = load64(q + 32);
+            if (v < 0) { v = 0 - v; }
+            if (v > 3) { v = 3; }
+            mag = mag + v;
+        }
+    } else {
+        # VERT: (2, 0), (3, 0), (4, 0)
+        if (rr > 1) {
+            v = load64(q + (s << 1));
+            if (v < 0) { v = 0 - v; }
+            if (v > 3) { v = 3; }
+            mag = mag + v;
+        }
+        if (rr > 2) {
+            v = load64(q + (s * 3));
+            if (v < 0) { v = 0 - v; }
+            if (v > 3) { v = 3; }
+            mag = mag + v;
+        }
+        if (rr > 3) {
+            v = load64(q + (s << 2));
+            if (v < 0) { v = 0 - v; }
+            if (v > 3) { v = 3; }
+            mag = mag + v;
+        }
+    }
+    var ctx1 = (mag + 1) >> 1;
+    if (ctx1 > 4) { ctx1 = 4; }
+    if (pidx > 2) { pidx = 2; }
+    return ctx1 + AV1_SIG_COEF_CONTEXTS_2D + (pidx * 5);   # + Coeff_Base_Pos_Ctx_Offset[ Min( pidx, 2 ) ] (26 31 36)
+}
+
+# get_br_ctx (8.3.2) over a block whose setup is hoisted (bwl / bhl / cls as av1_coeff_base_ctx_blk).
+fn av1_coeff_br_ctx_blk(quant, pos, bwl, bhl, cls): i64 {
+    var wm = (1 << bwl) - 1;
+    var row = pos >> bwl;
+    var col = pos & wm;
+    var cr = wm - col;
+    var rr = ((1 << bhl) - 1) - row;
+    var q = quant + (pos << 3);
+    var mag = 0;
+    var v = 0;
+    # mag += Min( Quant[ ... ], COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1 ) over Mag_Ref_Offset_With_Tx_Class
+    if (cr > 0) {
+        v = load64(q + 8);
+        if (v > 15) { v = 15; }
+        mag = mag + v;
+    }
+    if (rr > 0) {
+        v = load64(q + (8 << bwl));
+        if (v > 15) { v = 15; }
+        mag = mag + v;
+    }
+    if (cls == AV1_TX_CLASS_2D) {
+        if ((cr > 0) && (rr > 0)) {          # (1, 1)
+            v = load64(q + (8 << bwl) + 8);
+            if (v > 15) { v = 15; }
+            mag = mag + v;
+        }
+    } else {
+        if (cls == AV1_TX_CLASS_HORIZ) {
+            if (cr > 1) {                    # (0, 2)
+                v = load64(q + 16);
+                if (v > 15) { v = 15; }
+                mag = mag + v;
+            }
+        } else {
+            if (rr > 1) {                    # (2, 0)
+                v = load64(q + (16 << bwl));
+                if (v > 15) { v = 15; }
+                mag = mag + v;
+            }
+        }
+    }
+    mag = (mag + 1) >> 1;
+    if (mag > 6) { mag = 6; }
     if (pos == 0) { return mag; }
-    if (tx_class == AV1_TX_CLASS_2D) {
+    if (cls == AV1_TX_CLASS_2D) {
         if ((row < 2) && (col < 2)) { return mag + 7; }
         return mag + 14;
     }
-    if (tx_class == AV1_TX_CLASS_HORIZ) {
+    if (cls == AV1_TX_CLASS_HORIZ) {
         if (col == 0) { return mag + 7; }
         return mag + 14;
     }
     if (row == 0) { return mag + 7; }
     return mag + 14;
+}
+
+# get_coeff_base_ctx (8.3.2) — context for coeff_base (is_eob 0) and
+# coeff_base_eob (is_eob 1). pos is the raster position (scan[c]); c is the
+# scan index; quant holds the already-decoded base levels (stride 1<<bwl).
+fn av1_get_coeff_base_ctx(tx_size, tx_type, pos, c, is_eob, quant): i64 {
+    var g = av1_coeff_geo(tx_size);
+    var bwl = g & 255;
+    var bhl = g >> 8;
+    if (is_eob) {
+        if (c == 0) { return AV1_SIG_COEF_CONTEXTS - 4; }
+        var area = 1 << (bwl + bhl);                       # (height << bwl), >= 16
+        if (c <= (area >> 3)) { return AV1_SIG_COEF_CONTEXTS - 3; }
+        if (c <= (area >> 2)) { return AV1_SIG_COEF_CONTEXTS - 2; }
+        return AV1_SIG_COEF_CONTEXTS - 1;
+    }
+    return av1_coeff_base_ctx_blk(quant, pos, bwl, bhl, av1_get_tx_class(tx_type), av1_cbco() + (tx_size * 200));
+}
+
+# get_br_ctx (8.3.2) — context for coeff_br. quant holds the base levels.
+fn av1_get_br_ctx(tx_size, tx_type, pos, quant): i64 {
+    var g = av1_coeff_geo(tx_size);
+    return av1_coeff_br_ctx_blk(quant, pos, g & 255, g >> 8, av1_get_tx_class(tx_type));
 }

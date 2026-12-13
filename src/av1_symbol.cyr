@@ -41,7 +41,12 @@ enum Av1SymDecOff {
     AV1SD_DISABLE_CDF = 32;   # disable_cdf_update
     AV1SD_ERR         = 40;   # sticky error
     AV1SD_BOOL_CDF    = 48;   # {1<<14, 1<<15, 0} for read_bool (3 slots)
-    AV1SD_SIZE        = 72;
+    AV1SD_WIN         = 72;   # the renormalization window: the partition's next WCNT bits, right-aligned (0.8.12)
+    AV1SD_WCNT        = 80;   # bits in it (0..64); a bit past the partition's end reads 0
+    AV1SD_RP          = 88;   # the next byte to load into it
+    AV1SD_END         = 96;   # one past the partition's last byte
+    AV1SD_SPENT       = 104;  # 1 once av1_sym_dec_exit has moved the reader to paddingEndPosition
+    AV1SD_SIZE        = 112;
 }
 
 # Av1SymEnc (encoder) byte offsets.
@@ -50,9 +55,9 @@ enum Av1SymEncOff {
     AV1SE_RNG         = 8;    # range
     AV1SE_CNT         = 16;   # bit counter (starts -9)
     AV1SE_DISABLE_CDF = 24;
-    AV1SE_PRECARRY    = 32;   # growable i64 array of pre-carry u16 words
-    AV1SE_LEN         = 40;
-    AV1SE_CAP         = 48;
+    AV1SE_PRECARRY    = 32;   # growable array of pre-carry words, u16 each (0.8.12: was one i64 a word)
+    AV1SE_LEN         = 40;   # words in it
+    AV1SE_CAP         = 48;   # its capacity, in words
     AV1SE_ERR         = 56;
     AV1SE_BOOL_CDF    = 64;   # {1<<14, 1<<15, 0} for encode_bool (3 slots)
     AV1SE_EST         = 88;   # 1: an ESTIMATOR (av1_sym_enc_est_new) — it costs each symbol and codes none
@@ -72,27 +77,61 @@ enum Av1SymCostConst {
 # ================================================================
 fn av1_cdf_update(cdf, symbol, n): i64 {
     var count = load64(cdf + (n * 8));
-    var fl = dr_floor_log2(n);
-    if (fl > 2) { fl = 2; }
-    var rate = 3 + fl;
-    if (count > 15) { rate = rate + 1; }
-    if (count > 31) { rate = rate + 1; }
-    var i = 0;
-    var tmp = 0;
-    while (i < (n - 1)) {
-        if (i == symbol) { tmp = AV1_CDF_PROB_TOP; }
-        var ci = load64(cdf + (i * 8));
-        if (tmp < ci) {
-            store64(cdf + (i * 8), ci - ((ci - tmp) >> rate));
+    # rate = 3 + Min( FloorLog2( N ), 2 ) (+1 past 15 updates, +1 more past 31): N is 2 or more, so FloorLog2( N ) is
+    # 1 for N < 4 and 2 or more from 4 — 4 or 5, comparisons counting 0 / 1
+    var rate = 4 + (n > 3) + (count > 15) + (count > 31);
+    # the spec's single loop, split at symbol: tmp is 0 below it and 1 << 15 from it on
+    var q = cdf;
+    var qs = cdf + (symbol * 8);
+    var qe = cdf + ((n - 1) * 8);
+    if ((symbol < 0) || (qs > qe)) { qs = qe; }   # a symbol outside [0, N - 2] matches no i: all on the first arm
+    var ci = 0;
+    while (q < qs) {
+        ci = load64(q);
+        if (0 < ci) {
+            store64(q, ci - (ci >> rate));
         } else {
-            store64(cdf + (i * 8), ci + ((tmp - ci) >> rate));
+            store64(q, ci + ((0 - ci) >> rate));
         }
-        i = i + 1;
+        q = q + 8;
+    }
+    while (q < qe) {
+        ci = load64(q);
+        if (AV1_CDF_PROB_TOP < ci) {
+            store64(q, ci - ((ci - AV1_CDF_PROB_TOP) >> rate));
+        } else {
+            store64(q, ci + ((AV1_CDF_PROB_TOP - ci) >> rate));
+        }
+        q = q + 8;
     }
     if (count < 32) {
         store64(cdf + (n * 8), count + 1);
     }
     return 0;
+}
+
+# bits = 15 - FloorLog2( x ) (8.2.6's renormalization) by table: Av1_Sym_Norm[ x ] = 7 - FloorLog2( x ) for x in
+# [1, 255] and [ 0 ] = 8, so for x in [0, 1 << 16) bits is Av1_Sym_Norm[ x >> 8 ] when x >> 8 is not 0, else
+# 8 + Av1_Sym_Norm[ x ] (16 at x = 0, as 15 - FloorLog2( 0 ) = 15 - ( -1 )). Filled by the first coder built; [ 0 ]
+# is nonzero once it is.
+var Av1_Sym_Norm[32];   # 32 u64: 256 bytes
+fn av1_sym_norm_fill(): i64 {
+    if (load8(&Av1_Sym_Norm) != 0) { return 0; }
+    var x = 1;
+    while (x < 256) {
+        store8(&Av1_Sym_Norm + x, 7 - dr_floor_log2(x));
+        x = x + 1;
+    }
+    store8(&Av1_Sym_Norm, 8);
+    return 0;
+}
+# 15 - FloorLog2( x ), the table's for x in [0, 1 << 16) and the definition's outside it (a negative x reads as
+# unsigned, as dr_floor_log2 reads it)
+fn av1_sym_norm_bits(x): i64 {
+    var hi = x >> 8;
+    if (hi == 0) { return 8 + load8(&Av1_Sym_Norm + x); }
+    if (hi < 256) { return load8(&Av1_Sym_Norm + hi); }
+    return 15 - dr_floor_log2(x);
 }
 
 # ================================================================
@@ -121,6 +160,21 @@ fn av1_sym_dec_init(buf, sz, disable_cdf_update): i64 {
     store64(sd + AV1SD_BOOL_CDF, 16384);          # 1 << 14
     store64(sd + AV1SD_BOOL_CDF + 8, 32768);      # 1 << 15
     store64(sd + AV1SD_BOOL_CDF + 16, 0);
+    # The renormalization window starts where f(numBits) left the reader (bit num_bits); av1_sym_decode reads its
+    # bits from the window instead of the reader, which stays here until av1_sym_dec_exit moves it.
+    var rp = buf + (num_bits >> 3);
+    var part = num_bits & 7;                      # 7 (num_bits 15) or 0
+    store64(sd + AV1SD_WIN, 0);
+    store64(sd + AV1SD_WCNT, 0);
+    if (part != 0) {
+        store64(sd + AV1SD_WIN, load8(rp) & ((1 << (8 - part)) - 1));
+        store64(sd + AV1SD_WCNT, 8 - part);
+        rp = rp + 1;
+    }
+    store64(sd + AV1SD_RP, rp);
+    store64(sd + AV1SD_END, buf + sz);
+    store64(sd + AV1SD_SPENT, 0);
+    av1_sym_norm_fill();
     return sd;
 }
 
@@ -149,72 +203,150 @@ fn av1_sym_cdf_ok(cdf, n): i64 {
     return 1;
 }
 
+# Refill the renormalization window to 57 bits or more: whole bytes, and past the partition's end zero bytes — the
+# zeros 8.2.6 pads newData with (paddedData = newData << (bits - numBits), numBits = Min(bits, Max(0, SymbolMaxBits))):
+# the reader holds exactly Max(0, SymbolMaxBits) bits after the 15 init_symbol read, so the window's bits are
+# f(numBits)'s and then the padding. After av1_sym_dec_exit the reader stands at paddingEndPosition: a read of
+# numBits > 0 bits there finds none (DR_ERR_TRUNCATED, as f(numBits) latched it), the only way this refill fails.
+# bits is the renormalization about to be read. DR_OK or the error, latched.
+fn av1_sym_dec_refill(sd, bits): i64 {
+    if ((load64(sd + AV1SD_SPENT) != 0) && (bits > 0) && (load64(sd + AV1SD_MAXBITS) > 0)) {
+        store64(sd + AV1SD_ERR, DR_ERR_TRUNCATED);
+        return DR_ERR_TRUNCATED;
+    }
+    var win = load64(sd + AV1SD_WIN);
+    var wcnt = load64(sd + AV1SD_WCNT);
+    var rp = load64(sd + AV1SD_RP);
+    var end = load64(sd + AV1SD_END);
+    while (wcnt <= 56) {
+        var by = 0;
+        if (rp < end) {
+            by = load8(rp);
+            rp = rp + 1;
+        }
+        win = (win << 8) | by;               # the bits above WCNT are spent; shifted out or masked off when read
+        wcnt = wcnt + 8;
+    }
+    store64(sd + AV1SD_WIN, win);
+    store64(sd + AV1SD_WCNT, wcnt);
+    store64(sd + AV1SD_RP, rp);
+    return DR_OK;
+}
+
+# 8.2.6's renormalization of a decoded symbol's (range, value) — range = prev - cur in [1, 1 << 16), value its offset:
+# bits = 15 - FloorLog2( SymbolRange ), SymbolRange <<= bits, SymbolValue = paddedData ^ (((SymbolValue + 1) << bits)
+# - 1), SymbolMaxBits -= bits, with paddedData the window's next bits (av1_sym_dec_refill). Stores the three; DR_OK or
+# the refill's error (nothing stored then, as f(numBits)'s fault returned before them).
+# range is below 1 << 16 for every cdf the search accepts: at symbol 0 it is SymbolRange - cur, past it cur[ s - 1 ] -
+# cur[ s ] <= ((R >> 8) * 512 >> 1) + EC_MIN_PROB = 65284 at most (every cur >= 0, the entries being in [0, 1 << 15]).
+fn av1_sym_dec_renorm(sd, range, value): i64 {
+    if (range >= AV1_CDF_PROB_TOP) {         # bits 0: nothing read, nothing shifted
+        store64(sd + AV1SD_RANGE, range);
+        store64(sd + AV1SD_VALUE, value);
+        return DR_OK;
+    }
+    var bits = av1_sym_norm_bits(range);     # range in [1, 1 << 15): a table entry
+    var wcnt = load64(sd + AV1SD_WCNT);
+    if (wcnt < bits) {
+        if (av1_sym_dec_refill(sd, bits) != DR_OK) { return load64(sd + AV1SD_ERR); }
+        wcnt = load64(sd + AV1SD_WCNT);
+    }
+    wcnt = wcnt - bits;
+    store64(sd + AV1SD_WCNT, wcnt);
+    store64(sd + AV1SD_RANGE, range << bits);
+    store64(sd + AV1SD_VALUE, ((load64(sd + AV1SD_WIN) >> wcnt) & ((1 << bits) - 1)) ^ (((value + 1) << bits) - 1));
+    store64(sd + AV1SD_MAXBITS, load64(sd + AV1SD_MAXBITS) - bits);
+    return DR_OK;
+}
+
 # Core decode — spec 8.2.6. cdf has N symbols (N+1 slots). Returns the
 # decoded symbol in [0, N-1]; adapts the cdf in place when adapt != 0. On
-# a reader fault (only reachable if the partition buffer is short), or a cdf / N that breaks the symbol-range bound
+# a reader fault (only reachable after av1_sym_dec_exit), or a cdf / N that breaks the symbol-range bound
 # (av1_sym_cdf_ok), latches the sticky error and returns 0 — check av1_sym_dec_err.
+# 0.8.12: the bound's entry check and the CDF update (av1_cdf_update) inline, the search walking a pointer with the
+# EC_MIN_PROB term counted down, the renormalization by table and window (av1_sym_dec_renorm) — every step 8.2.6's,
+# exact against the symbol-by-symbol transcription tests/av1_symbol.tcyr holds.
 fn av1_sym_decode(sd, cdf, n, adapt): i64 {
     if (load64(sd + AV1SD_ERR) != DR_OK) { return 0; }
-    if (av1_sym_cdf_ok(cdf, n) == 0) {
+    if ((n < 2) || (load64(cdf + ((n - 1) * 8)) != AV1_CDF_PROB_TOP)) {   # av1_sym_cdf_ok
         store64(sd + AV1SD_ERR, DR_ERR_BOUNDS);
         return 0;
     }
-    var br = load64(sd + AV1SD_BR);
     var range = load64(sd + AV1SD_RANGE);
     var value = load64(sd + AV1SD_VALUE);
-    var symbol = 0 - 1;
-    var cur = range;
+    var r8 = range >> 8;
+    var m = (n - 1) * AV1_EC_MIN_PROB;       # EC_MIN_PROB * (N - symbol - 1)
+    var p = cdf;
     var prev = range;
-    # do { symbol++; prev=cur; cur=...; } while (value < cur)
+    var cur = 0;
+    # do { symbol++; prev = cur; cur = ...; } while (value < cur)
     while (1) {
-        symbol = symbol + 1;
-        prev = cur;
-        var cv = load64(cdf + (symbol * 8));
+        var cv = load64(p);
         if ((cv < 0) || (cv > AV1_CDF_PROB_TOP)) {   # the symbol-range bound: every entry read in [0, 1 << 15]
             store64(sd + AV1SD_ERR, DR_ERR_BOUNDS);
             return 0;
         }
-        var f = AV1_CDF_PROB_TOP - cv;
-        cur = ((range >> 8) * (f >> AV1_EC_PROB_SHIFT)) >> (7 - AV1_EC_PROB_SHIFT);
-        cur = cur + (AV1_EC_MIN_PROB * (n - symbol - 1));
+        cur = ((r8 * ((AV1_CDF_PROB_TOP - cv) >> AV1_EC_PROB_SHIFT)) >> (7 - AV1_EC_PROB_SHIFT)) + m;
         if (value >= cur) { break; }
+        prev = cur;
+        p = p + 8;
+        m = m - AV1_EC_MIN_PROB;
     }
-    range = prev - cur;
-    value = value - cur;
-    # renormalize
-    var bits = 15 - dr_floor_log2(range);
-    range = range << bits;
-    var max_bits = load64(sd + AV1SD_MAXBITS);
-    var avail = max_bits;
-    if (avail < 0) { avail = 0; }                 # Max(0, SymbolMaxBits)
-    var num_bits = bits;
-    if (num_bits > avail) { num_bits = avail; }   # Min(bits, avail)
-    var new_data = dr_br_read_bits(br, num_bits);
-    if (dr_br_err(br) != DR_OK) {
-        store64(sd + AV1SD_ERR, dr_br_err(br));
-        return 0;
-    }
-    var padded = new_data << (bits - num_bits);
-    value = padded ^ (((value + 1) << bits) - 1);
-    store64(sd + AV1SD_MAXBITS, max_bits - bits);
-    store64(sd + AV1SD_RANGE, range);
-    store64(sd + AV1SD_VALUE, value);
+    if (av1_sym_dec_renorm(sd, prev - cur, value - cur) != DR_OK) { return 0; }
     if (adapt) {
-        av1_cdf_update(cdf, symbol, n);
+        # the CDF update (av1_cdf_update), inline: the entries below the symbol were read by the search, so each is
+        # in [0, 1 << 15] and the first arm's ci - ( ci >> rate ) is the spec's tmp = 0 step for it (0 at ci = 0)
+        var count = load64(cdf + (n * 8));
+        var rate = 4 + (n > 3) + (count > 15) + (count > 31);
+        var q = cdf;
+        var ci = 0;
+        while (q < p) {
+            ci = load64(q);
+            store64(q, ci - (ci >> rate));
+            q = q + 8;
+        }
+        var qe = cdf + ((n - 1) * 8);
+        while (q < qe) {
+            ci = load64(q);
+            if (AV1_CDF_PROB_TOP < ci) {
+                store64(q, ci - ((ci - AV1_CDF_PROB_TOP) >> rate));
+            } else {
+                store64(q, ci + ((AV1_CDF_PROB_TOP - ci) >> rate));
+            }
+            q = q + 8;
+        }
+        if (count < 32) {
+            store64(cdf + (n * 8), count + 1);
+        }
     }
-    return symbol;
+    return (p - cdf) >> 3;
 }
 
+# read_symbol's adapt argument: 1 when the frame's disable_cdf_update is 0 (a loop over many symbols reads it once
+# and calls av1_sym_decode itself)
+fn av1_sym_dec_adapt(sd): i64 { return load64(sd + AV1SD_DISABLE_CDF) == 0; }
 # read_symbol(cdf) — 8.2.6, honouring the frame's disable_cdf_update.
 fn av1_sym_read_symbol(sd, cdf, n): i64 {
-    var adapt = 1;
-    if (load64(sd + AV1SD_DISABLE_CDF)) { adapt = 0; }
-    return av1_sym_decode(sd, cdf, n, adapt);
+    return av1_sym_decode(sd, cdf, n, load64(sd + AV1SD_DISABLE_CDF) == 0);
 }
 
-# read_bool() — 8.2.3. Equiprobable; the fixed cdf is never adapted.
+# read_bool() — 8.2.3. Equiprobable; the fixed cdf is never adapted. 0.8.12: the {1 << 14, 1 << 15} search unrolled
+# — symbol 0's cur = ((R >> 8) * ((1 << 14) >> 6) >> 1) + EC_MIN_PROB = ((R >> 8) << 7) + 4, symbol 1's cur = 0 —
+# while the cdf in sd holds those two values (it always does: nothing writes it); else av1_sym_decode reads it.
 fn av1_sym_read_bool(sd): i64 {
-    return av1_sym_decode(sd, sd + AV1SD_BOOL_CDF, 2, 0);
+    if (load64(sd + AV1SD_ERR) != DR_OK) { return 0; }
+    if ((load64(sd + AV1SD_BOOL_CDF) != 16384) || (load64(sd + AV1SD_BOOL_CDF + 8) != AV1_CDF_PROB_TOP)) {
+        return av1_sym_decode(sd, sd + AV1SD_BOOL_CDF, 2, 0);
+    }
+    var range = load64(sd + AV1SD_RANGE);
+    var value = load64(sd + AV1SD_VALUE);
+    var cur = ((range >> 8) << 7) + AV1_EC_MIN_PROB;
+    if (value >= cur) {
+        if (av1_sym_dec_renorm(sd, range - cur, value - cur) != DR_OK) { return 0; }
+        return 0;
+    }
+    if (av1_sym_dec_renorm(sd, cur, value) != DR_OK) { return 0; }
+    return 1;
 }
 
 # read_literal(n) — 8.2.5. n flat bits, MSB first.
@@ -244,13 +376,26 @@ fn av1_sym_buf_bit(br, p): i64 {
 # invalid-oss-fuzz-10227); libaom (check_trailing_bits_after_symbol_coder) and dav1d refuse such a tile. Returns
 # DR_OK / the error, sticky in sd.
 fn av1_sym_dec_exit(sd): i64 {
-    if (load64(sd + AV1SD_ERR) != DR_OK) { return load64(sd + AV1SD_ERR); }
+    var br = load64(sd + AV1SD_BR);
     var max_bits = load64(sd + AV1SD_MAXBITS);
+    # get_position(): av1_sym_decode reads through its window, not the reader, so the reader is first moved to where
+    # the spec's reads leave it — 8 * sz - Max(0, SymbolMaxBits), the reader holding Max(0, SymbolMaxBits) bits after
+    # every read (av1_sym_dec_refill) — unless an earlier exit moved it past that already. Every return below leaves
+    # it where the bit-at-a-time reads of 0.8.11 left it.
+    var avail = max_bits;
+    if (avail < 0) { avail = 0; }
+    var at = (dr_br_bits_left(br) + dr_br_bit_pos(br)) - avail;
+    if (dr_br_bit_pos(br) < at) { dr_br_skip(br, at - dr_br_bit_pos(br)); }
+    if (load64(sd + AV1SD_ERR) != DR_OK) { return load64(sd + AV1SD_ERR); }
     if (max_bits < (0 - 14)) {
         store64(sd + AV1SD_ERR, AV1_ERR_BAD_FRAME);
         return AV1_ERR_BAD_FRAME;
     }
-    var br = load64(sd + AV1SD_BR);
+    # the reader is about to move to paddingEndPosition: a later read with numBits > 0 finds nothing there, so the
+    # window is emptied (its next read refills, and av1_sym_dec_refill refuses it)
+    store64(sd + AV1SD_SPENT, 1);
+    store64(sd + AV1SD_WCNT, 0);
+    store64(sd + AV1SD_RP, load64(sd + AV1SD_END));
     var lead = max_bits + 15;
     if (lead > 15) { lead = 15; }                    # Min(15, SymbolMaxBits + 15), >= 1 here
     var trailing = dr_br_bit_pos(br) - lead;         # trailingBitPosition
@@ -295,7 +440,7 @@ fn av1_sym_dec_exit(sd): i64 {
 fn av1_sym_enc_init(cap_hint, disable_cdf_update): i64 {
     var cap = cap_hint;
     if (cap < 64) { cap = 64; }
-    var pc = dr_alloc(cap * 8);
+    var pc = dr_alloc(cap * 2);   # cap u16 words
     if (pc == 0) { return 0; }
     var enc = dr_alloc(AV1SE_SIZE);
     if (enc == 0) { return 0; }
@@ -315,6 +460,7 @@ fn av1_sym_enc_init(cap_hint, disable_cdf_update): i64 {
     store64(enc + AV1SE_LOG, 0);
     store64(enc + AV1SE_LOGN, 0);
     store64(enc + AV1SE_LOGCAP, 0);
+    av1_sym_norm_fill();
     return enc;
 }
 
@@ -411,16 +557,16 @@ fn av1_sym_enc_push(enc, val): i64 {
     var cap = load64(enc + AV1SE_CAP);
     if (len >= cap) {
         var new_cap = cap << 1;
-        var new_buf = dr_alloc(new_cap * 8);
+        var new_buf = dr_alloc(new_cap * 2);   # new_cap u16 words
         if (new_buf == 0) {
             store64(enc + AV1SE_ERR, DR_ERR_OOM);
             return DR_ERR_OOM;
         }
-        memcpy(new_buf, load64(enc + AV1SE_PRECARRY), len * 8);
+        dr_copy(new_buf, load64(enc + AV1SE_PRECARRY), len * 2);
         store64(enc + AV1SE_PRECARRY, new_buf);
         store64(enc + AV1SE_CAP, new_cap);
     }
-    store64(load64(enc + AV1SE_PRECARRY) + (len * 8), val & 0xFFFF);
+    store16(load64(enc + AV1SE_PRECARRY) + (len * 2), val & 0xFFFF);
     store64(enc + AV1SE_LEN, len + 1);
     return DR_OK;
 }
@@ -487,7 +633,7 @@ fn av1_sym_encode_q(enc, cvs, cvp, n, sym): i64 {
     var low = load64(enc + AV1SE_LOW) + (r - u);   # low += r - u
     var new_rng = u - v;
     var c = load64(enc + AV1SE_CNT);
-    var d = 15 - dr_floor_log2(new_rng);           # u16 leading zeros of new_rng
+    var d = av1_sym_norm_bits(new_rng);            # 15 - FloorLog2: u16 leading zeros of new_rng
     var s = c + d;
     if (s >= 0) {
         c = c + 16;
@@ -517,7 +663,8 @@ fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
     # A symbol outside [0, n) has no interval to code: refuse it, sticky. Before 0.8.5 a plan whose
     # coefficient at the EOB was zero coded coeff_base_eob as -1, reading cdf[-1] (one word before the CDF)
     # and writing a stream no decoder reads back the same way; 8.2.4's padding check is what exposed it.
-    if ((sym < 0) || (sym >= n) || (av1_sym_cdf_ok(cdf, n) == 0)) {   # and the symbol-range bound's cdf / N
+    # and the symbol-range bound's cdf / N (av1_sym_cdf_ok, inline: N > 1 and cdf[ N-1 ] == 1 << 15)
+    if ((sym < 0) || (sym >= n) || (n < 2) || (load64(cdf + ((n - 1) * 8)) != AV1_CDF_PROB_TOP)) {
         store64(enc + AV1SE_ERR, DR_ERR_BOUNDS);
         return DR_ERR_BOUNDS;
     }
@@ -530,8 +677,19 @@ fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
         return DR_ERR_BOUNDS;
     }
     if (load64(enc + AV1SE_EST) != 0) {
-        # an estimator: the symbol's cost, and nothing coded or adapted
-        store64(enc + AV1SE_COST, load64(enc + AV1SE_COST) + av1_sym_cost(cdf, n, sym));
+        # an estimator: the symbol's cost, and nothing coded or adapted — av1_sym_cost inline, over the cdf[ sym ] and
+        # cdf[ sym - 1 ] just read
+        var fv6 = (AV1_CDF_PROB_TOP - cvs) >> AV1_EC_PROB_SHIFT;
+        var pr = 0;
+        if (sym > 0) {
+            pr = ((((AV1_CDF_PROB_TOP - cvp) >> AV1_EC_PROB_SHIFT) - fv6) << AV1_EC_PROB_SHIFT) + 3;
+        } else {
+            pr = (((AV1_CDF_PROB_TOP >> AV1_EC_PROB_SHIFT) - fv6) << AV1_EC_PROB_SHIFT)
+            - ((((n - 1) * 2896) + 512) >> 10);
+        }
+        if (pr < 1) { pr = 1; }
+        if (pr > (AV1_CDF_PROB_TOP - 1)) { pr = AV1_CDF_PROB_TOP - 1; }
+        store64(enc + AV1SE_COST, load64(enc + AV1SE_COST) + load64(Av1_Sym_Cost_Tbl + (pr * 8)));
         return DR_OK;
     }
     if (load64(enc + AV1SE_LOG) != 0) {
@@ -544,11 +702,11 @@ fn av1_sym_encode(enc, cdf, n, sym, adapt): i64 {
     return load64(enc + AV1SE_ERR);
 }
 
+# encode_symbol's adapt argument, as av1_sym_dec_adapt
+fn av1_sym_enc_adapt(enc): i64 { return load64(enc + AV1SE_DISABLE_CDF) == 0; }
 # encode a symbol honouring disable_cdf_update (mirror of read_symbol).
 fn av1_sym_encode_symbol(enc, cdf, n, sym): i64 {
-    var adapt = 1;
-    if (load64(enc + AV1SE_DISABLE_CDF)) { adapt = 0; }
-    return av1_sym_encode(enc, cdf, n, sym, adapt);
+    return av1_sym_encode(enc, cdf, n, sym, load64(enc + AV1SE_DISABLE_CDF) == 0);
 }
 
 # encode an equiprobable bit (mirror of read_bool).
@@ -608,7 +766,7 @@ fn av1_sym_enc_finish(enc, out_len): i64 {
     var offs = len;
     while (offs > 0) {
         offs = offs - 1;
-        carry = carry + load64(precarry + (offs * 8));
+        carry = carry + load16(precarry + (offs * 2));
         store8(out + offs, carry & 0xFF);
         carry = carry >> 8;
     }

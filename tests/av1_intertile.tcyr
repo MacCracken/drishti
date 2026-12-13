@@ -416,6 +416,123 @@ fn test_inter_frame_two_tiles() {
     return 0;
 }
 
+# ---- MotionFieldMvs ONCE A FRAME (0.8.12): the frame decoder builds the field on its first tile into its own context
+# (AV1FDEC_MF) and hands that one field to every tile; it was rebuilt by every tile into a module global. ----
+# A saved per-8x8 motion field (the av1_mv_save_field layout: h8, w8, MfRefFrames[h8*w8], MfMvs[h8*w8][2]) with every
+# cell (ref, (mvr, mvc)).
+fn it_saved_field(h8, w8, ref, mvr, mvc): i64 {
+    var n = h8 * w8;
+    var f = alloc(16 + (n * 24));   # bytes: the header + n refs + n MV pairs, all i64
+    store64(f + 0, h8);
+    store64(f + 8, w8);
+    var i = 0;
+    while (i < n) {
+        store64(f + 16 + (i * 8), ref);
+        store64(f + 16 + (n * 8) + (i * 16), mvr);
+        store64(f + 16 + (n * 8) + (i * 16) + 8, mvc);
+        i = i + 1;
+    }
+    return f;
+}
+# test_inter_frame_two_tiles' 128x64 frame with use_ref_frame_mvs: OrderHint 16, every reference at hint 12 in slot
+# 0, which saved a 16x32-MI inter frame whose every 8x8 cell is LAST with MV (16, 8) and whose own LAST was at hint 8.
+# 7.9.1 projects LAST alone (useLast: SavedOrderHints[ 0 ][ ALTREF ] 99 != OrderHints[ GOLDEN ] 12; BWDREF..ALTREF are
+# not ahead), dstSign -1: refToCur = dist(12, 16) = -4, refOffset = dist(12, 8) = 4, so the position projection is
+# (16 * 4 * Div_Mult[ 4 ]) / 2^14 = 16 rows (offset8 0) and 8 cols (0): every cell lands on itself, and every
+# destination (dist(16, 12) = 4) stores (16 * 4 * 4096 + 2^13) >> 14 = 16 and 8: MotionFieldMvs[ dst ][ y8 ][ x8 ] =
+# (16, 8) everywhere. The blocks' NEWMVs are coded against stacks that hold it (the temporal scan), so a decoder that
+# read any other field decodes other MVs.
+fn mt_mfmv_fh(order_hint): i64 {
+    var fh = mt_fh();
+    store64(fh + AV1FH_USE_REF_FRAME_MVS, 1);
+    store64(fh + AV1FH_ORDER_HINT, order_hint);
+    var rf = AV1_LAST_FRAME;
+    while (rf <= AV1_ALTREF_FRAME) { store64(fh + AV1FH_ORDER_HINTS + (rf * 8), 12); rf = rf + 1; }
+    return fh;
+}
+fn test_inter_frame_two_tiles_mfmv() {
+    var ref = mt_ref_frame();
+    var dpb = av1_dpb_new();
+    var fh = mt_mfmv_fh(16);
+    av1_dpb_store(dpb, fh, ref);
+    var refs = it_refs();
+    store64(refs + AV1REF_UPSCALED_W + 0, 128);
+    store64(refs + AV1REF_FRAME_W + 0, 128);
+    store64(refs + AV1REF_MI_ROWS + 0, 16);
+    store64(refs + AV1REF_MI_COLS + 0, 32);
+    store64(refs + AV1REF_FRAME_TYPE + 0, AV1_INTER_FRAME);
+    store64(refs + AV1REF_SAVED_ORDER_HINTS + (AV1_LAST_FRAME * 8), 8);      # SavedOrderHints[ 0 ][ LAST ]
+    store64(refs + AV1REF_SAVED_ORDER_HINTS + (AV1_ALTREF_FRAME * 8), 99);   # SavedOrderHints[ 0 ][ ALTREF ]
+    assert_eq(av1_ref_set_saved_mf(refs, 0, it_saved_field(8, 16, AV1_LAST_FRAME, 16, 8), 16 + (8 * 16 * 24)), DR_OK,
+      "mfmv: slot 0's saved motion field");
+    var seq = it_seq();
+    store64(seq + AV1_SEQ_ENABLE_ORDER_HINT, 1);
+    store64(seq + AV1_SEQ_ORDER_HINT_BITS, 7);
+    # the encoder's tiles each build their own field (av1_tile_set_inter_ctx on a tile alone)
+    var l0 = 0;
+    var t0 = mt_enc_tile(dpb, refs, seq, fh, 0, it_blk(16, 8), &l0);
+    var l1 = 0;
+    var t1 = mt_enc_tile2(dpb, refs, seq, fh, 16, it_blk(16, 8), it_blk(8, 16), &l1);
+    var emf = load64(Mt_Et + AV1TILE_MF);
+    assert(emf != 0, "mfmv: an encoder tile on its own builds its field");
+    var oe = alloc(8);
+    var fdc = av1_frame_dec_new(seq, fh, oe);
+    av1_frame_dec_set_inter(fdc, dpb, refs);
+    var d0 = av1_frame_dec_tile(fdc, 0, t0, l0, 1, oe);
+    assert(d0 != 0, "mfmv: tile 0 decodes");
+    var mf = load64(fdc + AV1FDEC_MF);
+    assert(mf != 0, "mfmv: the frame's field is built on its first tile, into the frame context");
+    # another decoder's frame decodes between the two tiles (decoders interleave per call): its field is its own
+    var fhb = mt_mfmv_fh(20);   # refToCur -8, dist 8: (32, 16) everywhere
+    var other = av1_motion_field_estimation(fhb, refs, seq);
+    assert_eq(av1_motionfield_get(other, AV1_LAST_FRAME, 3, 5, 0), 32, "mfmv: the other frame's field is (32, 16)");
+    var d1 = av1_frame_dec_tile(fdc, 1, t1, l1, 1, oe);
+    assert(d1 != 0, "mfmv: tile 1 decodes");
+    assert_eq(load64(oe), DR_OK, "mfmv: both tiles clean");
+    if ((d0 == 0) || (d1 == 0) || (mf == 0)) { return 0; }
+    assert_eq(load64(fdc + AV1FDEC_MF), mf, "mfmv: one field a frame (tile 1 built none)");
+    assert_eq(load64(d0 + AV1TILE_MF), mf, "mfmv: tile 0 holds the frame's field");
+    assert_eq(load64(d1 + AV1TILE_MF), mf, "mfmv: tile 1 holds the same field");
+    assert_eq(av1_mvctx_motion_field(load64(d1 + AV1TILE_MVCTX)), mf, "mfmv: tile 1's scan context reads it");
+    assert_eq(av1_mvctx_motion_field(load64(d0 + AV1TILE_MVCTX)), mf, "mfmv: tile 0's too");
+    assert(emf != mf, "mfmv: the encoder's field is another buffer...");
+    # the known answer (above), and the whole field equal to a fresh build of this frame's and the encoder's
+    assert_eq(av1_motionfield_get(mf, AV1_LAST_FRAME, 3, 5, 0), 16, "mfmv: MotionFieldMvs[ LAST ][ 3 ][ 5 ] row 16");
+    assert_eq(av1_motionfield_get(mf, AV1_ALTREF_FRAME, 7, 15, 1), 8, "mfmv: MotionFieldMvs[ ALTREF ][ 7 ][ 15 ] col");
+    var fresh = av1_motion_field_estimation(fh, refs, seq);
+    var nw = (8 * 8 * 16) * 2;
+    var diff = 0;
+    var diffe = 0;
+    var k = 0;
+    while (k < nw) {
+        if (load64(mf + AV1MF_FIELD + (k * 8)) != load64(fresh + AV1MF_FIELD + (k * 8))) { diff = diff + 1; }
+        if (load64(emf + AV1MF_FIELD + (k * 8)) != load64(fresh + AV1MF_FIELD + (k * 8))) { diffe = diffe + 1; }
+        k = k + 1;
+    }
+    assert_eq(diff, 0, "mfmv: the frame's field is this frame's estimation, word for word");
+    assert_eq(diffe, 0, "...and so is the encoder's");
+    # the pixels: the blocks' MVs, as test_inter_frame_two_tiles' (each MV through a stack holding the temporal (16, 8))
+    var out = av1_frame_dec_filter(fdc, oe);
+    assert(out != 0, "mfmv: frame returned");
+    if (out == 0) { return 0; }
+    assert_eq(dr_frame_get(out, 0, 10, 10), 35, "mfmv: tile 0 pixels are its MC prediction, MV (16, 8)");
+    assert_eq(dr_frame_get(out, 0, 70, 10), 95, "mfmv: tile 1's first block, MV (16, 8)");
+    assert_eq(dr_frame_get(out, 0, 100, 10), 124, "mfmv: tile 1's second block, MV (8, 16)");
+    # the frame-level wiring refuses a field-less use_ref_frame_mvs tile (a broken caller), and a frame without
+    # use_ref_frame_mvs builds none
+    var bt = av1_tile_new(dr_frame_new(64, 64, 1, 0, 0, 8, 8, oe), 16, 16, 40, 1, 0, 1);
+    av1_tile_grids_new(bt);
+    assert_eq(av1_tile_set_inter_ctx_mf(bt, fh, refs, seq, dpb, 0), DR_ERR_BOUNDS, "mfmv: no field given -> BOUNDS");
+    var fh0 = mt_fh();
+    var fdc0 = av1_frame_dec_new(seq, fh0, oe);
+    av1_frame_dec_set_inter(fdc0, dpb, refs);
+    var z0 = av1_frame_dec_tile(fdc0, 0, mt_enc_tile(dpb, refs, seq, fh0, 0, it_blk(16, 8), &l0), l0, 1, oe);
+    assert(z0 != 0, "no mfmv: tile 0 decodes");
+    assert_eq(load64(fdc0 + AV1FDEC_MF), 0, "no mfmv: no field built");
+    if (z0 != 0) { assert_eq(load64(z0 + AV1TILE_MF), 0, "no mfmv: the tile holds none"); }
+    return 0;
+}
+
 # ================================================================
 # The BYTE-STREAM E2E: a real (non-still) sequence header + a KEY frame + an INTER
 # frame, every field's bit packing commented, through av1_decode_stream. The intra
@@ -6549,6 +6666,7 @@ fn main() {
     test_inter_frame_route();
     test_frame_copied_segmap();
     test_inter_frame_two_tiles();
+    test_inter_frame_two_tiles_mfmv();
     test_tmvs_save_hook();
     test_group("the review hardening: chroma, ref selection, clamps, windows");
     test_inter_tile_chroma_e2e();

@@ -228,7 +228,7 @@ enum Av1MvStackOff {
 fn av1_mv_stack_new(): i64 {
     var m = dr_alloc(AV1MVS_SIZE);
     if (m == 0) { return 0; }
-    memset(m, 0, AV1MVS_SIZE);
+    dr_fill(m, 0, AV1MVS_SIZE);
     return m;
 }
 # av1_mv_stack_reset — begin a fresh find_mv_stack: NumMvFound = NewMvCount = 0.
@@ -435,7 +435,7 @@ fn av1_mv_grid_new(fmi_cols, fmi_rows): i64 {
     if (n <= 0) { return 0; }
     var g = dr_alloc(n * AV1MIR_SIZE);
     if (g == 0) { return 0; }
-    memset(g, 0, n * AV1MIR_SIZE);
+    dr_fill(g, 0, n * AV1MIR_SIZE);
     return g;
 }
 fn av1_mv_grid_cell(grid, fmi_cols, r, c): i64 {
@@ -732,14 +732,18 @@ fn av1_get_block_position(x8, y8, dstSign, proj_row, proj_col, mi_rows, mi_cols,
 # suite staying green was its no-regression proof. 3-source reconciled (spec 7.9 PDF re-fetched + dav1d refmvs.c
 # + libaom).
 # ================================================================
-# MotionFieldMvs scratch — [8 planes][h8][w8][2] i64, plane indexed by the DESTINATION ref frame value
+# MotionFieldMvs — [8 planes][h8][w8][2] i64, plane indexed by the DESTINATION ref frame value
 # (LAST..ALTREF = 1..7; plane 0 is unused so the scan indexes MotionFieldMvs[RefFrame] with no -1 adjust).
-# A reusable module-global (decode is one-frame-at-a-time); re-sized only when h8*w8 grows. The header carries
-# the CURRENT h8/w8 so the element stride is self-describing. Element (dst,y8,x8,comp) sits at
+# The header carries the frame's h8/w8 so the element stride is self-describing. Element (dst,y8,x8,comp) sits at
 # AV1MF_FIELD + ((((dst*h8 + y8)*w8 + x8)*2) + comp)*8. Cells with no projected MV hold the -32768 sentinel.
-var Av1_MotionField    = 0;    # pointer to [h8, w8, then 8*h8*w8*2 i64], or 0
-var Av1_MotionFieldCap = 0;    # current cell capacity (h8*w8) — avoid re-alloc on same/smaller frames
-var Av1_MvProjScratch  = 0;    # reusable 48-byte projection scratch (pbuf|dbuf|qbuf), lazily allocated
+# ONE FIELD PER FRAME (0.8.12), owned by whoever decodes the frame: the frame decoder builds it once, on the frame's
+# first tile, into a buffer its context holds (AV1FDEC_MF, src/av1_decode.cyr), and every tile's Av1MvCtx points at
+# it (AV1MVC_MF). It was a module global rebuilt by every TILE (the estimation is a pure function of the header, the
+# reference state and the sequence, so the rebuilds were identical) — 8 rebuilds a frame on a 4x2-tile stream, and a
+# global another decoder could overwrite between two tile groups of a frame (decoders interleave per call).
+# A reusable 48-byte scratch (pbuf|dbuf|qbuf), lazily allocated: the projection's out-buffers until 0.8.12, when it
+# went to locals; av1_tables_init still builds it up front, which is all that reads it now.
+var Av1_MvProjScratch  = 0;
 fn av1_mvproj_scratch(): i64 {   # the lazy 48-byte scratch (0 on OOM; av1_tables_init builds it up front)
     if (Av1_MvProjScratch == 0) { Av1_MvProjScratch = dr_alloc_keep(48); }
     return Av1_MvProjScratch;
@@ -752,19 +756,16 @@ enum Av1MotionFieldOff {
 # Sentinel written to every cell before projection — the spec's "-1 << 15" no-candidate marker; the scan
 # (av1_temporal_scan) treats a cell whose row == this as absent. Kept OUT of the valid MV range (|proj| <= 16383).
 fn av1_motionfield_sentinel(): i64 { return 0 - 32768; }
-# Allocate/resize the scratch for the current h8/w8 and stamp the header. Returns the buffer, or 0 on OOM.
+# A fresh field for an h8 x w8 frame (dr_alloc: the frame's working memory), its header stamped; the payload is the
+# caller's to fill. Returns the buffer, or 0 on OOM.
 fn av1_motionfield_alloc(h8, w8): i64 {
     var need = h8 * w8;
     if (need <= 0) { return 0; }                        # trust-no-input backstop (0x0 frame)
-    if ((Av1_MotionField == 0) || (need > Av1_MotionFieldCap)) {
-        var t = dr_alloc_keep(AV1MF_FIELD + (8 * need * 2 * 8));  # 8 planes * need cells * 2 comps * 8 bytes
-        if (t == 0) { return 0; }
-        Av1_MotionField    = t;
-        Av1_MotionFieldCap = need;
-    }
-    store64(Av1_MotionField + AV1MF_H8, h8);
-    store64(Av1_MotionField + AV1MF_W8, w8);
-    return Av1_MotionField;
+    var t = dr_alloc(AV1MF_FIELD + (8 * need * 2 * 8));  # bytes: 8 planes * need cells * 2 comps * 8 bytes
+    if (t == 0) { return 0; }
+    store64(t + AV1MF_H8, h8);
+    store64(t + AV1MF_W8, w8);
+    return t;
 }
 # Byte offset of (dst, y8, x8) component 0 inside the scratch (comp 1 is +8). Uses the header h8/w8.
 fn av1_motionfield_slot(mf, dst, y8, x8): i64 {
@@ -786,6 +787,17 @@ fn av1_motionfield_get(mf, dst, y8, x8, comp): i64 {
 # per-dst refToDst = dist(OrderHint, OrderHints[dst]) — current FIRST (opposite order); refOffset =
 # dist(OrderHints[src], SavedOrderHints[srcIdx][srcRef]) — src FIRST. The position projection carries *dstSign
 # on its numerator; the inner per-dst projection does NOT.
+# One component of 7.9.3 get_mv_projection with its per-call terms already taken: Clip3(-16383, 16383,
+# Round2Signed(mv * cn * dm, 14)), cn = clippedNum and dm = Div_Mult[ clippedDenom ] — av1_get_mv_projection's
+# arithmetic, word for word (the product in the same order; Round2Signed as av1_round2_signed computes it).
+fn av1_mv_proj_scale(mv, cn, dm): i64 {
+    var x = (mv * cn) * dm;
+    var v = 0;
+    if (x >= 0) { v = (x + 8192) >>> 14; } else { v = 0 - (((0 - x) + 8192) >>> 14); }
+    if (v < (0 - 16383)) { return 0 - 16383; }
+    if (v > 16383) { return 16383; }
+    return v;
+}
 fn av1_mv_projection(fh, refs, s, mf, srcRef, dstSign, h8, w8, mi_rows, mi_cols): i64 {
     var srcIdx = av1_fh_ref_frame_idx(fh, srcRef - AV1_LAST_FRAME);
     if ((srcIdx < 0) || (srcIdx > 7)) { return 0; }
@@ -800,11 +812,31 @@ fn av1_mv_projection(fh, refs, s, mf, srcRef, dstSign, h8, w8, mi_rows, mi_cols)
     var src_oh = av1_fh_order_hint_ref(fh, srcRef);
     var refToCur = av1_get_relative_dist(s, src_oh, oh);   # constant per call; posValid re-checks it per spec
     var mv_base  = saved + AV1SMF_REF + (h8 * w8 * 8);      # dims match, so saved stride == current stride
-    # Scratch out-buffers: a reusable 48-byte module-global (pbuf|dbuf|qbuf) — no per-call/per-frame alloc.
-    if (av1_mvproj_scratch() == 0) { return 0; }   # built by av1_tables_init before any tile decodes
-    var pbuf = Av1_MvProjScratch;         # get_block_position input proj MV (position finder)
-    var dbuf = Av1_MvProjScratch + 16;    # per-dst stored proj MV
-    var qbuf = Av1_MvProjScratch + 32;    # get_block_position output (PosY8, PosX8)
+    # What the per-cell steps of 7.9.2 compute from the cell's saved REFERENCE alone, or from nothing of the cell, is
+    # computed once a call (0.8.12; it was recomputed for every cell and every destination plane):
+    #   rdm[ r ], r = LAST..ALTREF: Div_Mult[ Min(31, refOffset) ] for a cell whose saved reference is r when posValid
+    #     holds for it (|refToCur| <= 31, |refOffset| <= 31, refOffset > 0, so Min(31, refOffset) = refOffset and
+    #     Div_Mult >= 528), else 0 — refOffset = dist(OrderHints[ src ], SavedOrderHints[ srcIdx ][ r ]);
+    #   dcn[ dst ]: Clip3(-31, 31, dist(OrderHint, OrderHints[ dst ])), the per-destination clippedNum;
+    #   pcn: Clip3(-31, 31, refToCur * dstSign), the position projection's clippedNum.
+    # Exact against the per-cell form: the same values, the same products, the same stores in the same order.
+    var rdm[64];   # 64 bytes: 8 i64, by the cell's saved reference frame (0 unused)
+    var dcn[64];   # 64 bytes: 8 i64, by the destination reference frame (0 unused)
+    var r = AV1_LAST_FRAME;
+    while (r <= AV1_ALTREF_FRAME) {
+        var refOffset = av1_get_relative_dist(s, src_oh, av1_ref_saved_order_hint(refs, srcIdx, r));
+        var dm = 0;
+        if ((av1_iabs(refToCur) <= 31) && (av1_iabs(refOffset) <= 31) && (refOffset > 0)) {
+            dm = av1_mv_div_mult(refOffset);
+        }
+        store64(&rdm + (r * 8), dm);
+        store64(&dcn + (r * 8), av1_clip3(0 - 31, 31, av1_get_relative_dist(s, oh, av1_fh_order_hint_ref(fh, r))));
+        r = r + 1;
+    }
+    var pcn = av1_clip3(0 - 31, 31, refToCur * dstSign);
+    # the field's own stride (its header, as av1_motionfield_slot reads it): one destination plane is mh8 * mw8 cells
+    var mw8 = load64(mf + AV1MF_W8);
+    var plane = (load64(mf + AV1MF_H8) * mw8) * 16;   # bytes: one plane of [h8][w8][2] i64
     var y8 = 0;
     while (y8 < h8) {
         var x8 = 0;
@@ -812,30 +844,26 @@ fn av1_mv_projection(fh, refs, s, mf, srcRef, dstSign, h8, w8, mi_rows, mi_cols)
             var cell = (y8 * w8) + x8;
             var srcRefCell = load64(saved + AV1SMF_REF + (cell * 8));
             # srcRefCell is buffer-derived (av1_mv_save_field writes only NONE=-1 or a real ref 1..7), so the
-            # upper bound is defense-in-depth — it keeps the SavedOrderHints[srcIdx][srcRefCell] read inside the
-            # [8] row even under internal corruption, matching the trust-no-input guard discipline.
+            # upper bound is defense-in-depth — it keeps the rdm[ srcRefCell ] read inside the [8] row even under
+            # internal corruption, matching the trust-no-input guard discipline.
             if ((srcRefCell > AV1_INTRA_FRAME) && (srcRefCell <= AV1_ALTREF_FRAME)) {
-                var saved_oh  = av1_ref_saved_order_hint(refs, srcIdx, srcRefCell);
-                var refOffset = av1_get_relative_dist(s, src_oh, saved_oh);
-                # posValid: both distances within +-31 and the saved MV points into the past (refOffset > 0).
-                if ((av1_iabs(refToCur) <= 31) && (av1_iabs(refOffset) <= 31) && (refOffset > 0)) {
-                    var mvr = load64(mv_base + ((cell * 2) * 8));
-                    var mvc = load64(mv_base + (((cell * 2) + 1) * 8));
-                    # First projection scales the MV to the CURRENT frame to find where it lands (num *dstSign).
-                    av1_get_mv_projection(mvr, mvc, refToCur * dstSign, refOffset, pbuf);
-                    var gbp = av1_get_block_position(x8, y8, dstSign, load64(pbuf), load64(pbuf + 8),
-                      mi_rows, mi_cols, qbuf);
-                    if (gbp != 0) {
-                        var posY = load64(qbuf);
-                        var posX = load64(qbuf + 8);
-                        # Store a per-DEST pre-scaled MV into every plane (the spec's pre-scaled layout).
+                var cdm = load64(&rdm + (srcRefCell * 8));
+                if (cdm != 0) {   # posValid
+                    var mvr = load64(mv_base + (cell * 16));
+                    var mvc = load64(mv_base + (cell * 16) + 8);
+                    # First projection scales the MV to the CURRENT frame to find where it lands (num *dstSign);
+                    # 7.9.4 get_block_position: PosY8 with MAX_OFFSET_HEIGHT 0, PosX8 with MAX_OFFSET_WIDTH 8.
+                    var posY = av1_mv_project_pos(y8, av1_mv_proj_scale(mvr, pcn, cdm), dstSign, mi_rows >> 1, 0);
+                    var posX = av1_mv_project_pos(x8, av1_mv_proj_scale(mvc, pcn, cdm), dstSign, mi_cols >> 1, 8);
+                    if ((posY >= 0) && (posX >= 0)) {
+                        # Store a per-DEST pre-scaled MV into every plane (the spec's pre-scaled layout), NO *dstSign.
+                        var q = (mf + AV1MF_FIELD) + (((posY * mw8) + posX) * 16) + plane;   # plane LAST
                         var dst = AV1_LAST_FRAME;
                         while (dst <= AV1_ALTREF_FRAME) {
-                            var dstDist = av1_get_relative_dist(s, oh, av1_fh_order_hint_ref(fh, dst));
-                            av1_get_mv_projection(mvr, mvc, dstDist, refOffset, dbuf);   # NO *dstSign here
-                            var slot = av1_motionfield_slot(mf, dst, posY, posX);
-                            store64(mf + slot, load64(dbuf));
-                            store64(mf + slot + 8, load64(dbuf + 8));
+                            var cn = load64(&dcn + (dst * 8));
+                            store64(q, av1_mv_proj_scale(mvr, cn, cdm));
+                            store64(q + 8, av1_mv_proj_scale(mvc, cn, cdm));
+                            q = q + plane;
                             dst = dst + 1;
                         }
                     }
@@ -848,8 +876,8 @@ fn av1_mv_projection(fh, refs, s, mf, srcRef, dstSign, h8, w8, mi_rows, mi_cols)
     return 1;
 }
 # av1_motion_field_estimation (spec 7.9.1) — the driver: init MotionFieldMvs to the sentinel, then project a
-# fixed set of references in the spec order with the useLast / refStamp bookkeeping. Returns the built
-# MotionFieldMvs scratch (or 0 on OOM). Callers gate on use_ref_frame_mvs before invoking. Order (spec-
+# fixed set of references in the spec order with the useLast / refStamp bookkeeping. Returns a NEW MotionFieldMvs
+# field (or 0 on OOM): one per frame, built once. Callers gate on use_ref_frame_mvs before invoking. Order (spec-
 # confirmed): LAST(-1) if useLast [discarded]; BWDREF(+1); ALTREF2(+1) [both ungated on refStamp]; ALTREF(+1)
 # [refStamp>=0]; LAST2(-1) [refStamp>=0]. Only BWDREF/ALTREF2/ALTREF decrement refStamp on a return of 1.
 fn av1_motion_field_estimation(fh, refs, s): i64 {
@@ -859,13 +887,23 @@ fn av1_motion_field_estimation(fh, refs, s): i64 {
     var w8 = mi_cols >> 1;
     var mf = av1_motionfield_alloc(h8, w8);
     if (mf == 0) { return 0; }
-    # Init every cell (both comps, all 8 planes) to the -32768 sentinel.
+    # Init every cell (both comps, all 8 planes) to the -32768 sentinel: n words, a multiple of 16 (8 planes x 2
+    # comps), so eight a pass (0.8.12) store exactly the words one a pass did. The field is a fresh allocation a frame
+    # now, zeroed first by the allocator; the unrolled loop pays for that zeroing.
     var sent = av1_motionfield_sentinel();
     var n = ((8 * h8) * w8) * 2;
-    var k = 0;
-    while (k < n) {
-        store64(mf + AV1MF_FIELD + (k * 8), sent);
-        k = k + 1;
+    var p = mf + AV1MF_FIELD;
+    var pend = p + (n * 8);
+    while (p < pend) {
+        store64(p, sent);
+        store64(p + 8, sent);
+        store64(p + 16, sent);
+        store64(p + 24, sent);
+        store64(p + 32, sent);
+        store64(p + 40, sent);
+        store64(p + 48, sent);
+        store64(p + 56, sent);
+        p = p + 64;
     }
     var oh = av1_fh_order_hint(fh);
     # useLast: LAST's saved ALTREF order hint differs from the current GOLDEN order hint (spec 7.9.1).
@@ -943,12 +981,13 @@ enum Av1MvCtxOff {
     AV1MVC_RDIFF      = 376;   # RefDiffMvs[2][2][2] -> 440
     AV1MVC_RDIFFCNT   = 440;   # RefDiffCount[2] -> 456
     AV1MVC_COMB       = 456;   # combinedMvs[2 cc][2 list][2 comp] -> 520; idx cc*4+list*2+comp
-    AV1MVC_SIZE       = 520;
+    AV1MVC_MF         = 520;   # the frame's MotionFieldMvs (7.9) the temporal scan reads; 0 = none (0.8.12)
+    AV1MVC_SIZE       = 528;
 }
 fn av1_mvctx_new(): i64 {
     var c = dr_alloc(AV1MVC_SIZE);
     if (c == 0) { return 0; }
-    memset(c, 0, AV1MVC_SIZE);
+    dr_fill(c, 0, AV1MVC_SIZE);
     return c;
 }
 fn av1_mvctx_set_grid(ctx, grid, fmi_cols, fmi_rows): i64 {
@@ -1007,6 +1046,9 @@ fn av1_mvctx_signbias(ctx, ref): i64 {
     return load64(p + (ref * 8));
 }
 fn av1_mvctx_set_use_ref_frame_mvs(ctx, v): i64 { store64(ctx + AV1MVC_USE_RFMV, v); return DR_OK; }
+# the frame's MotionFieldMvs (av1_motion_field_estimation) the temporal scan reads; 0 = none (no candidates)
+fn av1_mvctx_set_motion_field(ctx, mf): i64 { store64(ctx + AV1MVC_MF, mf); return DR_OK; }
+fn av1_mvctx_motion_field(ctx): i64 { return load64(ctx + AV1MVC_MF); }
 # driver outputs (valid after av1_find_mv_stack).
 fn av1_mvctx_close_matches(ctx): i64 { return load64(ctx + AV1MVC_CLOSE); }
 fn av1_mvctx_total_matches(ctx): i64 { return load64(ctx + AV1MVC_TOTAL); }
@@ -1471,8 +1513,8 @@ fn av1_mv_context_and_clamping(ctx, is_compound, num_new): i64 {
 # scales a single field lazily.
 # ================================================================
 # Reusable 32-byte scratch for lower_mv_precision (it mutates in place; the field getter returns a value): s0
-# at +0, s1 at +16. Hoisted like Av1_MvProjScratch. The estimation runs per-frame before the per-block scan,
-# so there is no lifetime overlap with Av1_MvProjScratch even if they aliased — this stays independent.
+# at +0, s1 at +16. Hoisted like Av1_MvProjScratch (the projection's scratch until 0.8.12). The estimation runs
+# per-frame before the per-block scan, so there is no lifetime overlap with it even if they aliased.
 var Av1_TplScratch = 0;
 fn av1_tpl_scratch(): i64 {   # the lazy 32-byte scratch (0 on OOM; av1_tables_init builds it up front)
     if (Av1_TplScratch == 0) { Av1_TplScratch = dr_alloc_keep(32); }
@@ -1564,15 +1606,15 @@ fn av1_add_tpl_ref_mv(ctx, mf, delta_row, delta_col, is_compound): i64 {
 # av1_temporal_scan (spec 7.10.2.5) — the sampling grid: step 2 (8-px) for dims < 64px else 4 (16-px), bounded
 # to 16 4x4-units (64px) per dim; then, for a block strictly inside [8x8, 64x64), three "extension" samples
 # just below the block, each gated on check_sb_border (stay in the same SB). mf is the current frame's
-# MotionFieldMvs (Av1_MotionField); a null field (estimation OOM/absent) yields no candidates.
+# MotionFieldMvs (the context's AV1MVC_MF); a null field (estimation OOM/absent) yields no candidates.
 fn av1_temporal_scan(ctx, mf, is_compound): i64 {
     if (mf == 0) { return DR_OK; }
-    # Trust-no-input / dimension-bomb guard: the estimation sizes MotionFieldMvs to the current frame, but on
-    # a growth OOM av1_motionfield_alloc leaves Av1_MotionField pointing at a STALE smaller field (the tile
-    # setup now FAILS on that OOM, 0.8.5; this stays as defence). y8/x8 are bounded by the CURRENT (larger)
-    # frame's tile, so a stale-field read would go OOB. Skip the scan whenever the field's header dims != the
-    # current frame's h8/w8 — graceful (no temporal candidates; ZeroMvContext stays at the driver's 0). Under
-    # normal decode the dims always match.
+    # Trust-no-input / dimension-bomb guard: the estimation sizes MotionFieldMvs to the current frame, but a field
+    # built for ANOTHER frame (a smaller one: the module-global field before 0.8.12 was left stale by a growth OOM;
+    # the tile setup FAILS on that OOM since 0.8.5, and the field is per frame since 0.8.12, so this stays as
+    # defence) would be read OOB, y8/x8 being bounded by the CURRENT frame's tile. Skip the scan whenever the
+    # field's header dims != the current frame's h8/w8 — graceful (no temporal candidates; ZeroMvContext stays at
+    # the driver's 0). Under normal decode the dims always match.
     if (load64(mf + AV1MF_H8) != (load64(ctx + AV1MVC_FMI_ROWS) >> 1)) { return DR_OK; }
     if (load64(mf + AV1MF_W8) != (load64(ctx + AV1MVC_FMI_COLS) >> 1)) { return DR_OK; }
     var mi_size = load64(ctx + AV1MVC_MI_SIZE);
@@ -1647,9 +1689,10 @@ fn av1_find_mv_stack(ctx, is_compound): i64 {
         }
     }
     store64(ctx + AV1MVC_ZEROCTX, 0);
-    # temporal scan (7.10.2.5) — reads the current frame's MotionFieldMvs, folds projected temporal MVs into
-    # the stack + derives ZeroMvContext. Gated on use_ref_frame_mvs; ZeroMvContext stays 0 when it doesn't run.
-    if (load64(ctx + AV1MVC_USE_RFMV) == 1) { av1_temporal_scan(ctx, Av1_MotionField, is_compound); }
+    # temporal scan (7.10.2.5) — reads the current frame's MotionFieldMvs (the field the tile's context points at,
+    # AV1MVC_MF), folds projected temporal MVs into the stack + derives ZeroMvContext. Gated on use_ref_frame_mvs;
+    # ZeroMvContext stays 0 when it doesn't run.
+    if (load64(ctx + AV1MVC_USE_RFMV) == 1) { av1_temporal_scan(ctx, load64(ctx + AV1MVC_MF), is_compound); }
     av1_mv_scan_point(ctx, 0 - 1, 0 - 1, is_compound);
     if (load64(ctx + AV1MVC_FOUND) == 1) { found_above = 1; }
     store64(ctx + AV1MVC_FOUND, 0);
@@ -1695,7 +1738,7 @@ enum Av1WarpOff {
 fn av1_warp_new(): i64 {
     var ws = dr_alloc(AV1WS_SIZE);
     if (ws == 0) { return 0; }
-    memset(ws, 0, AV1WS_SIZE);
+    dr_fill(ws, 0, AV1WS_SIZE);
     return ws;
 }
 fn av1_warp_num(ws): i64 { return load64(ws + AV1WS_NUM); }
@@ -1783,7 +1826,7 @@ fn av1_warp_add_sample(ctx, ws, delta_row, delta_col, mv_row, mv_col): i64 {
 # mv_row/mv_col are the current block's Mv[0]. Fills `ws`.
 fn av1_find_warp_samples(ctx, ws, mv_row, mv_col): i64 {
     if (ws == 0) { return DR_ERR_BOUNDS; }
-    memset(ws, 0, AV1WS_SIZE);
+    dr_fill(ws, 0, AV1WS_SIZE);
     var mi_row = load64(ctx + AV1MVC_MI_ROW);
     var mi_col = load64(ctx + AV1MVC_MI_COL);
     var mi_size = load64(ctx + AV1MVC_MI_SIZE);
@@ -1898,7 +1941,7 @@ enum Av1WarpModelOff {
 fn av1_warp_model_new(): i64 {
     var m = dr_alloc(AV1WM_SIZE);
     if (m == 0) { return 0; }
-    memset(m, 0, AV1WM_SIZE);
+    dr_fill(m, 0, AV1WM_SIZE);
     return m;
 }
 fn av1_warp_model_valid(m): i64 { return load64(m + AV1WM_VALID); }
@@ -2169,7 +2212,7 @@ fn av1_setup_shear(model): i64 {
 # The caller supplies the >TRANSLATION / !is_scaled / !force_integer_mv gate (7.11.3.1).
 fn av1_warp_model_from_global(model, fh, ref): i64 {
     if (model == 0) { return DR_ERR_BOUNDS; }
-    memset(model, 0, AV1WM_SIZE);
+    dr_fill(model, 0, AV1WM_SIZE);
     store64(model + AV1WM_VALID, 1);
     var j = 0;
     while (j < 6) {

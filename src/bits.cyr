@@ -527,6 +527,10 @@ fn dr_bw_put_bit(bw, bit): i64 {
 # Append the low n bits of value (0 <= n <= 32), MSB-first. Bits of
 # value above n are ignored (masked). n outside [0,32] sets sticky
 # DR_ERR_BOUNDS. Returns DR_OK / error code.
+# 0.8.12: when all n bits fit the buffer as it stands they go in up to 8 at a time — each step the rest of the
+# current byte, a whole byte when the cursor is aligned — clearing then setting exactly the bits dr_bw_put_bit
+# would (the bytes past the cursor keep whatever they held). When the buffer must grow inside them they go bit by bit
+# as before, so a refused growth leaves the cursor and the sticky error where dr_bw_put_bit's own leave them.
 fn dr_bw_put_bits(bw, value, n): i64 {
     var e = load64(bw + 24);
     if (e != DR_OK) { return e; }
@@ -534,12 +538,30 @@ fn dr_bw_put_bits(bw, value, n): i64 {
         store64(bw + 24, DR_ERR_BOUNDS);
         return DR_ERR_BOUNDS;
     }
-    var i = n;
-    while (i > 0) {
-        i = i - 1;
-        var rc = dr_bw_put_bit(bw, (value >> i) & 1);
-        if (rc != DR_OK) { return rc; }
+    var pos = load64(bw + 16);
+    if ((pos + n) > (load64(bw + 8) << 3)) {
+        var i = n;
+        while (i > 0) {
+            i = i - 1;
+            var rc = dr_bw_put_bit(bw, (value >> i) & 1);
+            if (rc != DR_OK) { return rc; }
+        }
+        return DR_OK;
     }
+    var buf = load64(bw);
+    var left = n;                            # bits still to write, the next one bit left - 1 of value
+    while (left > 0) {
+        var room = 8 - (pos & 7);            # bits left in the current byte
+        var k = left;
+        if (k > room) { k = room; }
+        var sh = room - k;                   # the k bits land at bits [sh, sh + k) of the byte
+        var m = ((1 << k) - 1) << sh;
+        var p = buf + (pos >> 3);
+        store8(p, (load8(p) & (255 - m)) | (((value >> (left - k)) << sh) & m));
+        pos = pos + k;
+        left = left - k;
+    }
+    store64(bw + 16, pos);
     return DR_OK;
 }
 

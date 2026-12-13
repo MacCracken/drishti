@@ -270,6 +270,7 @@ fn av1_dr_intra_derivative(angle): i64 {
 }
 
 # Intra_Edge_Kernel[strength-1][j] — {{0,4,8,4,0},{0,5,6,5,0},{2,4,4,4,2}}.
+# test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_edge_kernel(s0, j): i64 {
     if (s0 == 0) {
         if ((j == 1) || (j == 3)) { return 4; }
@@ -354,23 +355,45 @@ fn av1_edge_upsample_sel(w, h, filter_type, delta): i64 {
 # Intra edge filter process (7.11.2.12): filter `buf` (AboveRow or LeftCol,
 # passed as ORIGIN) in place over sz samples. buf[i-1] for i=1..sz-1 is
 # rewritten from a snapshot; buf[-1] is left intact.
+# The snapshot lives in the persistent Av1_IntraEdge scratch (it was a per-call allocation; every cell read is
+# written first). The kernel row Intra_Edge_Kernel[strength - 1] is taken once a call (it is symmetric: taps 0 / 4
+# and 1 / 3 equal), and an output whose 5 taps i - 2 .. i + 2 all lie in [0, sz - 1] is computed without the
+# per-tap Clip3s, which are the identity there; the outputs at the ends keep them. Same taps, products and sum.
 fn av1_intra_edge_filter(buf, sz, strength): i64 {
     if (strength == 0) { return DR_OK; }
-    var edge = dr_alloc(sz * 8);
-    if (edge == 0) { return DR_ERR_OOM; }
+    if (av1_intra_scratch() != DR_OK) { return DR_ERR_OOM; }
+    var edge = Av1_IntraEdge;   # sz <= 129 i64 used of AV1_INTRA_EDGE_SPAN
     var i = 0;
     while (i < sz) {
         store64(edge + (i * 8), load64(buf + ((i - 1) * 8)));   # edge[i] = buf[i-1]
         i = i + 1;
     }
+    # Intra_Edge_Kernel[strength - 1] = {k0, k1, k2, k1, k0}, chosen as av1_edge_kernel chooses it
+    var k0 = 2;
+    var k1 = 4;
+    var k2 = 4;
+    if ((strength - 1) == 0) { k0 = 0; k1 = 4; k2 = 8; }
+    if ((strength - 1) == 1) { k0 = 0; k1 = 5; k2 = 6; }
+    var last = sz - 1;
     i = 1;
     while (i < sz) {
         var s = 0;
-        var j = 0;
-        while (j < 5) {   # INTRA_EDGE_TAPS
-            var k = av1_clip3(0, sz - 1, i - 2 + j);
-            s = s + (av1_edge_kernel(strength - 1, j) * load64(edge + (k * 8)));
-            j = j + 1;
+        if ((i >= 2) && (i <= (sz - 3))) {
+            var e = edge + ((i - 2) * 8);
+            s = (k0 * load64(e)) + (k1 * load64(e + 8)) + (k2 * load64(e + 16)) + (k1 * load64(e + 24))
+            + (k0 * load64(e + 32));
+        } else {
+            var j = 0;
+            while (j < 5) {   # INTRA_EDGE_TAPS
+                var k = (i - 2) + j;
+                if (k < 0) { k = 0; }
+                if (k > last) { k = last; }
+                var kj = k0;
+                if ((j == 1) || (j == 3)) { kj = k1; }
+                if (j == 2) { kj = k2; }
+                s = s + (kj * load64(edge + (k * 8)));
+                j = j + 1;
+            }
         }
         store64(buf + ((i - 1) * 8), (s + 8) >> 4);   # non-negative sum
         i = i + 1;
@@ -381,9 +404,11 @@ fn av1_intra_edge_filter(buf, sz, strength): i64 {
 # Intra edge upsample process (7.11.2.11): on entry buf[-1..numPx-1] are
 # valid; on exit buf[-2..2*numPx-2] hold the upsampled edge. `buf` is the
 # ORIGIN pointer (with headroom for index -2).
+# dup[] lives in the persistent Av1_IntraEdge scratch (every cell read is written first); Round2(s, 4) is
+# (s + 8) >>> 4 (s may be negative) and Clip1 the clamp to [0, (1 << bit_depth) - 1], written inline.
 fn av1_intra_edge_upsample(buf, num_px, bit_depth): i64 {
-    var dup = dr_alloc((num_px + 3) * 8);
-    if (dup == 0) { return DR_ERR_OOM; }
+    if (av1_intra_scratch() != DR_OK) { return DR_ERR_OOM; }
+    var dup = Av1_IntraEdge;   # num_px + 3 <= 131 i64 used of AV1_INTRA_EDGE_SPAN
     store64(dup + 0, load64(buf + (0 - 8)));   # dup[0] = buf[-1]
     var i = 0 - 1;
     while (i < num_px) {
@@ -392,13 +417,19 @@ fn av1_intra_edge_upsample(buf, num_px, bit_depth): i64 {
     }
     store64(dup + ((num_px + 2) * 8), load64(buf + ((num_px - 1) * 8)));
     store64(buf + ((0 - 2) * 8), load64(dup + 0));   # buf[-2] = dup[0]
+    var hi = (1 << bit_depth) - 1;
+    var d = dup;                # dup[i]
+    var q = buf - 8;            # buf[2i - 1]
     i = 0;
     while (i < num_px) {
-        var s = (0 - load64(dup + (i * 8))) + (9 * load64(dup + ((i + 1) * 8)))
-        + (9 * load64(dup + ((i + 2) * 8))) - load64(dup + ((i + 3) * 8));
-        s = dr_clip1(av1_round2(s, 4), bit_depth);
-        store64(buf + (((2 * i) - 1) * 8), s);
-        store64(buf + ((2 * i) * 8), load64(dup + ((i + 2) * 8)));
+        var s = (((0 - load64(d)) + (9 * load64(d + 8))) + (9 * load64(d + 16))) - load64(d + 24);
+        s = (s + 8) >>> 4;
+        if (s < 0) { s = 0; }
+        if (s > hi) { s = hi; }
+        store64(q, s);
+        store64(q + 8, load64(d + 16));
+        d = d + 8;
+        q = q + 16;
         i = i + 1;
     }
     return DR_OK;
@@ -424,14 +455,14 @@ fn av1_intra_directional(above, left, plane, x, y, have_left, have_above,
             }
             if (have_above) {
                 var st = av1_edge_filter_strength(w, h, filter_type, p_angle - 90);
-                var npx = av1_imin(w, max_x - x + 1);
+                var npx = av1_min(w, max_x - x + 1);
                 if (p_angle < 90) { npx = npx + h; }
                 var rce = av1_intra_edge_filter(above, npx + 1, st);
                 if (rce != DR_OK) { return rce; }
             }
             if (have_left) {
                 var stl = av1_edge_filter_strength(w, h, filter_type, p_angle - 180);
-                var npxl = av1_imin(h, max_y - y + 1);
+                var npxl = av1_min(h, max_y - y + 1);
                 if (p_angle > 180) { npxl = npxl + w; }
                 var rcel = av1_intra_edge_filter(left, npxl + 1, stl);
                 if (rcel != DR_OK) { return rcel; }
@@ -469,22 +500,28 @@ fn av1_intra_directional(above, left, plane, x, y, have_left, have_above,
     if (p_angle == 90) { return av1_intra_vertical(above, w, h, pred); }
     if (p_angle == 180) { return av1_intra_horizontal(left, w, h, pred); }
 
+    # The three angle quadrants (7.11.2.4) on a running output pointer, Round2(., 5) written as (. + 16) >>> 5;
+    # the per-row terms (idx, shift and the base before the column step) are formed once a row. Same reads, products
+    # and roundings as the per-sample form.
+    var q = pred;
     if (p_angle < 90) {
         var max_base_x = (w + h - 1) << upsample_above;
+        var amax = load64(above + (max_base_x * 8));   # AboveRow[maxBaseX], inside the zeroed span
         var i = 0;
         while (i < h) {
+            var idx = (i + 1) * dx;
+            var base0 = idx >> (6 - upsample_above);
+            var shift = ((idx << upsample_above) >> 1) & 31;
             var j = 0;
             while (j < w) {
-                var idx = (i + 1) * dx;
-                var base = (idx >> (6 - upsample_above)) + (j << upsample_above);
-                var shift = ((idx << upsample_above) >> 1) & 31;
+                var base = base0 + (j << upsample_above);
                 if (base < max_base_x) {
-                    store64(pred + (((i * w) + j) * 8),
-                      av1_round2((load64(above + (base * 8)) * (32 - shift))
-                        + (load64(above + ((base + 1) * 8)) * shift), 5));
+                    var ap = above + (base * 8);
+                    store64(q, (((load64(ap) * (32 - shift)) + (load64(ap + 8) * shift)) + 16) >>> 5);
                 } else {
-                    store64(pred + (((i * w) + j) * 8), load64(above + (max_base_x * 8)));
+                    store64(q, amax);
                 }
+                q = q + 8;
                 j = j + 1;
             }
             i = i + 1;
@@ -492,25 +529,25 @@ fn av1_intra_directional(above, left, plane, x, y, have_left, have_above,
         return DR_OK;
     }
     if ((p_angle > 90) && (p_angle < 180)) {
+        var amin = 0 - (1 << upsample_above);
         var i2 = 0;
         while (i2 < h) {
             var j2 = 0;
             while (j2 < w) {
                 var idx2 = (j2 << 6) - ((i2 + 1) * dx);
                 var base2 = idx2 >>> (6 - upsample_above);   # idx2 may be negative
-                if (base2 >= (0 - (1 << upsample_above))) {
+                if (base2 >= amin) {
                     var shift2 = ((idx2 << upsample_above) >> 1) & 31;
-                    store64(pred + (((i2 * w) + j2) * 8),
-                      av1_round2((load64(above + (base2 * 8)) * (32 - shift2))
-                        + (load64(above + ((base2 + 1) * 8)) * shift2), 5));
+                    var ap2 = above + (base2 * 8);
+                    store64(q, (((load64(ap2) * (32 - shift2)) + (load64(ap2 + 8) * shift2)) + 16) >>> 5);
                 } else {
                     var idx3 = (i2 << 6) - ((j2 + 1) * dy);
                     var base3 = idx3 >>> (6 - upsample_left);
                     var shift3 = ((idx3 << upsample_left) >> 1) & 31;
-                    store64(pred + (((i2 * w) + j2) * 8),
-                      av1_round2((load64(left + (base3 * 8)) * (32 - shift3))
-                        + (load64(left + ((base3 + 1) * 8)) * shift3), 5));
+                    var lp3 = left + (base3 * 8);
+                    store64(q, (((load64(lp3) * (32 - shift3)) + (load64(lp3 + 8) * shift3)) + 16) >>> 5);
                 }
+                q = q + 8;
                 j2 = j2 + 1;
             }
             i2 = i2 + 1;
@@ -520,14 +557,15 @@ fn av1_intra_directional(above, left, plane, x, y, have_left, have_above,
     # p_angle > 180.
     var i3 = 0;
     while (i3 < h) {
+        var lrow = i3 << upsample_left;
         var j3 = 0;
         while (j3 < w) {
             var idx4 = (j3 + 1) * dy;
-            var base4 = (idx4 >> (6 - upsample_left)) + (i3 << upsample_left);
+            var base4 = (idx4 >> (6 - upsample_left)) + lrow;
             var shift4 = ((idx4 << upsample_left) >> 1) & 31;
-            store64(pred + (((i3 * w) + j3) * 8),
-              av1_round2((load64(left + (base4 * 8)) * (32 - shift4))
-                + (load64(left + ((base4 + 1) * 8)) * shift4), 5));
+            var lp4 = left + (base4 * 8);
+            store64(q, (((load64(lp4) * (32 - shift4)) + (load64(lp4 + 8) * shift4)) + 16) >>> 5);
+            q = q + 8;
             j3 = j3 + 1;
         }
         i3 = i3 + 1;
@@ -606,6 +644,7 @@ fn av1_filter_taps(): i64 {
     Av1_FTaps = t;
     return t;
 }
+# test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_filter_tap(mode, pos, tap): i64 {
     return load64(av1_filter_taps() + ((((mode * 8) + pos) * 7 + tap) * 8));
 }
@@ -614,51 +653,81 @@ fn av1_filter_tap(mode, pos, tap): i64 {
 # raster order, each from 7 neighbours (AboveRow/LeftCol edges + already-
 # predicted samples). filter_intra_mode is 0..4. Writes into pred (w*h,
 # stride w).
+# Written out on pointers: the mode's 8 x 7 Intra_Filter_Taps block is located once a call, the 7 neighbours
+# p[0..6] are locals, and each output's 7-tap dot product reads its tap row directly; Round2Signed(pr, 4) and Clip1
+# are written inline. The same p[i] selection, products, sums and roundings as the spec's loops (and the
+# av1_filter_tap / av1_round2_signed / dr_clip1 calls this replaced).
 fn av1_intra_filter_intra(above, left, filter_intra_mode, w, h, bit_depth, pred): i64 {
     var w4 = w >> 2;
     var h2 = h >> 1;
-    var p = dr_alloc(7 * 8);
-    if (p == 0) { return DR_ERR_OOM; }
+    var tb = av1_filter_taps();
+    if (tb == 0) { return DR_ERR_OOM; }
+    var tm = tb + (filter_intra_mode * 448);   # the mode's [8 positions][7 taps] i64 block (448 bytes)
+    var hi = (1 << bit_depth) - 1;
+    var ws = w * 8;                            # pred row stride, bytes
     var i2 = 0;
     while (i2 < h2) {
+        var row0 = pred + ((i2 << 1) * ws);    # pred row (i2 << 1): this sub-block's first output row
         var j4 = 0;
         while (j4 < w4) {
-            var i = 0;
-            while (i <= 6) {
-                var pv = 0;
-                if (i < 5) {
-                    if (i2 == 0) {
-                        pv = load64(above + (((j4 << 2) + i - 1) * 8));
-                    } else {
-                        if ((j4 == 0) && (i == 0)) {
-                            pv = load64(left + (((i2 << 1) - 1) * 8));
-                        } else {
-                            pv = load64(pred + (((((i2 << 1) - 1) * w) + (j4 << 2) + i - 1) * 8));
-                        }
-                    }
+            var c0 = (j4 << 2) * 8;            # byte offset of column (j4 << 2)
+            # p[0..4]: the row above the sub-block, columns (j4 << 2) - 1 .. (j4 << 2) + 3
+            var p0 = 0;
+            var p1 = 0;
+            var p2 = 0;
+            var p3 = 0;
+            var p4 = 0;
+            if (i2 == 0) {
+                var ap = (above + c0) - 8;
+                p0 = load64(ap);
+                p1 = load64(ap + 8);
+                p2 = load64(ap + 16);
+                p3 = load64(ap + 24);
+                p4 = load64(ap + 32);
+            } else {
+                var up = ((row0 - ws) + c0) - 8;    # pred row (i2 << 1) - 1, column (j4 << 2) - 1
+                if (j4 == 0) {
+                    p0 = load64(left + (((i2 << 1) - 1) * 8));
                 } else {
-                    if (j4 == 0) {
-                        pv = load64(left + (((i2 << 1) + i - 5) * 8));
-                    } else {
-                        pv = load64(pred + (((((i2 << 1) + i - 5) * w) + (j4 << 2) - 1) * 8));
-                    }
+                    p0 = load64(up);
                 }
-                store64(p + (i * 8), pv);
-                i = i + 1;
+                p1 = load64(up + 8);
+                p2 = load64(up + 16);
+                p3 = load64(up + 24);
+                p4 = load64(up + 32);
             }
+            # p[5..6]: the column left of the sub-block, rows (i2 << 1) and (i2 << 1) + 1
+            var p5 = 0;
+            var p6 = 0;
+            if (j4 == 0) {
+                p5 = load64(left + ((i2 << 1) * 8));
+                p6 = load64(left + (((i2 << 1) + 1) * 8));
+            } else {
+                var lp = (row0 + c0) - 8;
+                p5 = load64(lp);
+                p6 = load64(lp + ws);
+            }
+            var t = tm;                        # position (i1 << 2) + j1's 7-tap row (56 bytes)
             var i1 = 0;
             while (i1 <= 1) {
-                var j1 = 0;
-                while (j1 <= 3) {
-                    var pr = 0;
-                    var k = 0;
-                    while (k <= 6) {
-                        pr = pr + (av1_filter_tap(filter_intra_mode, (i1 << 2) + j1, k) * load64(p + (k * 8)));
-                        k = k + 1;
+                var q = (row0 + (i1 * ws)) + c0;
+                var qe = q + 32;
+                while (q < qe) {
+                    var pr = (load64(t) * p0) + (load64(t + 8) * p1) + (load64(t + 16) * p2)
+                    + (load64(t + 24) * p3) + (load64(t + 32) * p4) + (load64(t + 40) * p5)
+                    + (load64(t + 48) * p6);
+                    # Clip1(Round2Signed(pr, INTRA_FILTER_SCALE_BITS = 4))
+                    var v = 0;
+                    if (pr >= 0) {
+                        v = (pr + 8) >>> 4;
+                    } else {
+                        v = 0 - (((0 - pr) + 8) >>> 4);
                     }
-                    store64(pred + (((((i2 << 1) + i1) * w) + (j4 << 2) + j1) * 8),
-                      dr_clip1(av1_round2_signed(pr, 4), bit_depth));   # INTRA_FILTER_SCALE_BITS
-                    j1 = j1 + 1;
+                    if (v < 0) { v = 0; }
+                    if (v > hi) { v = hi; }
+                    store64(q, v);
+                    t = t + 56;
+                    q = q + 8;
                 }
                 i1 = i1 + 1;
             }
@@ -726,15 +795,28 @@ fn av1_intra_predict_gen(frame, plane, x, y, have_left, have_above,
         max_y = ((mi_rows * AV1_MI_SIZE) >> dr_frame_suby(frame)) - 1;
     }
     # Reference scratch: the directional edge upsample doubles the arrays
-    # and writes buf[-2], so alloc 2*(w+h)+8 and set the origin 2 elements
+    # and writes buf[-2], so the arrays span 2*(w+h)+8 and the origin sits 2 elements
     # in (supports index -2 .. 2*(w+h)+5). Non-directional modes use the
     # -1..w+h-1 subset.
+    # The arrays and the prediction live in persistent scratch (av1_intra_scratch) rather than a zeroed allocation
+    # per call. The arrays still start each call exactly as a fresh zeroed allocation did: index -2 and every index
+    # from w+h to the span's end are zeroed below, and -1 .. w+h-1 are written by the edge construction, so every
+    # cell the kernels can read holds what it held before. The prediction needs no clearing: every kernel writes
+    # all w*h cells before the write-back reads them (filter intra reads back only cells it already wrote).
     var span = (2 * (w + h)) + 8;
-    var abuf = dr_alloc(span * 8);
-    var lbuf = dr_alloc(span * 8);
-    if ((abuf == 0) || (lbuf == 0)) { return DR_ERR_OOM; }
-    var above = abuf + (2 * 8);   # above[-2] == abuf[0]
-    var left = lbuf + (2 * 8);
+    if (av1_intra_scratch() != DR_OK) { return DR_ERR_OOM; }
+    var above = Av1_IntraAbove + (2 * 8);   # above[-2] == Av1_IntraAbove[0]
+    var left = Av1_IntraLeft + (2 * 8);
+    store64(Av1_IntraAbove, 0);
+    store64(Av1_IntraLeft, 0);
+    var zi = w + h;
+    while (zi < (span - 2)) {
+        store64(above + (zi * 8), 0);
+        store64(left + (zi * 8), 0);
+        zi = zi + 1;
+    }
+    var fs = dr_frame_plane_stride(frame, plane);   # plane row stride, samples
+    var fo = dr_frame_plane_ptr(frame, plane);      # sample (0, 0) (u16)
 
     # AboveRow[0 .. w+h-1].
     var i = 0;
@@ -748,11 +830,16 @@ fn av1_intra_predict_gen(frame, plane, x, y, have_left, have_above,
         } else {
             var extra = w;
             if (have_above_right) { extra = 2 * w; }
-            var above_limit = av1_imin(max_x, x + extra - 1);
-            while (i < (w + h)) {
-                store64(above + (i * 8), dr_frame_get(frame, plane, av1_imin(above_limit, x + i), y - 1));
-                i = i + 1;
-            }
+            var above_limit = av1_min(max_x, x + extra - 1);
+            # CurrFrame[y-1][Min(aboveLimit, x+i)] on the row pointer: columns x .. aboveLimit, then the last one
+            # repeated (a limit left of x repeats column aboveLimit from i = 0, as the Min does).
+            var arow = fo + ((((y - 1) * fs) + above_limit) * 2);   # the limit column
+            var nin = (above_limit - x) + 1;   # columns the Min leaves alone
+            if (nin > (w + h)) { nin = w + h; }
+            var ap = (fo + ((((y - 1) * fs) + x) * 2));
+            while (i < nin) { store64(above + (i * 8), load16(ap + (i * 2))); i = i + 1; }
+            var alast = load16(arow);
+            while (i < (w + h)) { store64(above + (i * 8), alast); i = i + 1; }
         }
     }
     # LeftCol[0 .. w+h-1].
@@ -767,11 +854,15 @@ fn av1_intra_predict_gen(frame, plane, x, y, have_left, have_above,
         } else {
             var extra2 = h;
             if (have_below_left) { extra2 = 2 * h; }
-            var left_limit = av1_imin(max_y, y + extra2 - 1);
-            while (i < (w + h)) {
-                store64(left + (i * 8), dr_frame_get(frame, plane, x - 1, av1_imin(left_limit, y + i)));
-                i = i + 1;
-            }
+            var left_limit = av1_min(max_y, y + extra2 - 1);
+            # CurrFrame[Min(leftLimit, y+i)][x-1] down the column pointer, then the limit row repeated.
+            var lin = (left_limit - y) + 1;
+            if (lin > (w + h)) { lin = w + h; }
+            var lp = fo + (((y * fs) + (x - 1)) * 2);
+            var lstep = fs * 2;   # one row down, bytes
+            while (i < lin) { store64(left + (i * 8), load16(lp)); lp = lp + lstep; i = i + 1; }
+            var llast = load16(fo + (((left_limit * fs) + (x - 1)) * 2));
+            while (i < (w + h)) { store64(left + (i * 8), llast); i = i + 1; }
         }
     }
     # AboveRow[-1] (the corner) and LeftCol[-1] = AboveRow[-1].
@@ -791,8 +882,7 @@ fn av1_intra_predict_gen(frame, plane, x, y, have_left, have_above,
     store64(left + (0 - 8), corner);
 
     # Dispatch.
-    var pred = dr_alloc(w * h * 8);
-    if (pred == 0) { return DR_ERR_OOM; }
+    var pred = Av1_IntraPred;
     var rc = DR_ERR_UNSUPPORTED;
     if ((plane == 0) && use_filter_intra) {
         rc = av1_intra_filter_intra(above, left, filter_intra_mode, w, h, bit_depth, pred);
@@ -814,27 +904,55 @@ fn av1_intra_predict_gen(frame, plane, x, y, have_left, have_above,
         }
     }
     if (rc != DR_OK) { return rc; }
-    # Writeback: CurrFrame[plane][y+i][x+j] = pred[i][j].
+    # Writeback: CurrFrame[plane][y+i][x+j] = pred[i][j] (the frame through its row pointer, as dr_frame_set
+    # stores), or the caller's buffer.
+    var pp = pred;
     i = 0;
-    while (i < h) {
-        var j = 0;
-        while (j < w) {
-            var pv = load64(pred + (((i * w) + j) * 8));
-            if (out_buf == 0) {
-                dr_frame_set(frame, plane, x + j, y + i, pv);
-            } else {
-                store64(out_buf + (((i * out_stride) + j) * 8), pv);
-            }
-            j = j + 1;
+    if (out_buf == 0) {
+        var drow = fo + (((y * fs) + x) * 2);
+        while (i < h) {
+            var j = 0;
+            while (j < w) { store16(drow + (j * 2), load64(pp + (j * 8))); j = j + 1; }
+            pp = pp + (w * 8);
+            drow = drow + (fs * 2);
+            i = i + 1;
         }
-        i = i + 1;
+    } else {
+        var orow = out_buf;
+        while (i < h) {
+            var j2 = 0;
+            while (j2 < w) { store64(orow + (j2 * 8), load64(pp + (j2 * 8))); j2 = j2 + 1; }
+            pp = pp + (w * 8);
+            orow = orow + (out_stride * 8);
+            i = i + 1;
+        }
     }
     return DR_OK;
 }
 
-fn av1_imin(a, b): i64 {
-    if (a < b) { return a; }
-    return b;
+# The prediction driver's persistent scratch (0.8.12; it was zeroed allocations a call): AboveRow and LeftCol
+# (AV1_INTRA_EDGE_SPAN i64 each — the 64x64 block's 2*(w+h)+8), the edge filter / upsample snapshot (as many) and
+# the prediction (64*64 i64). Built once; the driver restores the zero state its kernels may read (see
+# av1_intra_predict_gen), and the snapshot is written before it is read. Returns DR_OK / DR_ERR_OOM.
+enum Av1IntraScratch {
+    AV1_INTRA_EDGE_SPAN = 264;   # 2 * (64 + 64) + 8
+}
+var Av1_IntraAbove = 0;   # AV1_INTRA_EDGE_SPAN i64
+var Av1_IntraLeft = 0;    # AV1_INTRA_EDGE_SPAN i64
+var Av1_IntraPred = 0;    # 64 * 64 i64
+var Av1_IntraEdge = 0;    # AV1_INTRA_EDGE_SPAN i64: the edge filter's snapshot / the upsample's dup[]
+fn av1_intra_scratch(): i64 {
+    if (Av1_IntraPred != 0) { return DR_OK; }
+    var a = dr_alloc_keep(AV1_INTRA_EDGE_SPAN * 8);
+    var l = dr_alloc_keep(AV1_INTRA_EDGE_SPAN * 8);
+    var e = dr_alloc_keep(AV1_INTRA_EDGE_SPAN * 8);
+    var p = dr_alloc_keep(64 * 64 * 8);
+    if ((a == 0) || (l == 0) || (e == 0) || (p == 0)) { return DR_ERR_OOM; }
+    Av1_IntraAbove = a;
+    Av1_IntraLeft = l;
+    Av1_IntraEdge = e;
+    Av1_IntraPred = p;
+    return DR_OK;
 }
 
 # ================================================================
@@ -901,42 +1019,60 @@ fn av1_predict_chroma_from_luma(frame, plane, start_x, start_y, log2w, log2h,
     var lim_x = max_luma_w - (1 << sub_x);
     var lim_y = max_luma_h - (1 << sub_y);
     var shift = 3 - sub_x - sub_y;
+    # The luma and chroma samples are read and written through plane row pointers (dr_frame_get / dr_frame_set's
+    # load16 / store16), Round2Signed and Clip1 written inline: the same samples, sums and roundings.
+    var ls = dr_frame_plane_stride(frame, 0) * 2;   # luma row stride, bytes (u16 samples)
+    var lo = dr_frame_plane_ptr(frame, 0);
+    var lq = lbuf;
     var i = 0;
     while (i < h) {
         var luma_y = (start_y + i) << sub_y;
         if (luma_y > lim_y) { luma_y = lim_y; }        # Min(lumaY, MaxLumaH-(1<<subY))
+        var lrow = lo + (luma_y * ls);
         var j = 0;
         while (j < w) {
             var luma_x = (start_x + j) << sub_x;
             if (luma_x > lim_x) { luma_x = lim_x; }    # Min(lumaX, MaxLumaW-(1<<subX))
-            var t = 0;
-            var dy = 0;
-            while (dy <= sub_y) {
-                var dx = 0;
-                while (dx <= sub_x) {
-                    t = t + dr_frame_get(frame, 0, luma_x + dx, luma_y + dy);
-                    dx = dx + 1;
-                }
-                dy = dy + 1;
+            var lp = lrow + (luma_x * 2);
+            var t = load16(lp);
+            if (sub_x != 0) { t = t + load16(lp + 2); }
+            if (sub_y != 0) {
+                t = t + load16(lp + ls);
+                if (sub_x != 0) { t = t + load16((lp + ls) + 2); }
             }
             var v = t << shift;
-            store64(lbuf + (((i * w) + j) * 8), v);
+            store64(lq, v);
+            lq = lq + 8;
             luma_avg = luma_avg + v;
             j = j + 1;
         }
         i = i + 1;
     }
     luma_avg = av1_round2(luma_avg, log2w + log2h);
+    var hi = (1 << bit_depth) - 1;
+    var cs = dr_frame_plane_stride(frame, plane) * 2;   # chroma row stride, bytes
+    var crow = (dr_frame_plane_ptr(frame, plane) + (start_y * cs)) + (start_x * 2);
+    lq = lbuf;
     i = 0;
     while (i < h) {
         var j2 = 0;
         while (j2 < w) {
-            var dc = dr_frame_get(frame, plane, start_x + j2, start_y + i);
-            var lv = load64(lbuf + (((i * w) + j2) * 8));
-            var scaled = av1_round2_signed(alpha * (lv - luma_avg), 6);   # CFL scale = 6 bits
-            dr_frame_set(frame, plane, start_x + j2, start_y + i, dr_clip1(dc + scaled, bit_depth));
+            var cp = crow + (j2 * 2);
+            var a = alpha * (load64(lq) - luma_avg);
+            var scaled = 0;                              # Round2Signed(a, 6): CFL scale = 6 bits
+            if (a >= 0) {
+                scaled = (a + 32) >>> 6;
+            } else {
+                scaled = 0 - (((0 - a) + 32) >>> 6);
+            }
+            var o = load16(cp) + scaled;
+            if (o < 0) { o = 0; }
+            if (o > hi) { o = hi; }
+            store16(cp, o);
+            lq = lq + 8;
             j2 = j2 + 1;
         }
+        crow = crow + cs;
         i = i + 1;
     }
     return DR_OK;

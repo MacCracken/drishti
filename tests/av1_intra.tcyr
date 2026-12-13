@@ -215,6 +215,149 @@ fn test_intra_directional_flat() {
     return 0;
 }
 
+# Directional prediction WITH the edge processes (0.8.12, the pointer rewrite of the angle loops, the edge filter and
+# the upsample): av1_intra_directional on constructed AboveRow / LeftCol arrays — the driver's scratch state: zero
+# from index -2 to the span's end, then -1 .. w+h-1 filled — against a spec-literal port of 7.11.2.4 with 7.11.2.7
+# (corner), 7.11.2.9 / 10 (strength / upsample selection), 7.11.2.11 (upsample) and 7.11.2.12 (edge filter),
+# transcribed from the spec text; the port and these values were cross-checked against the pre-rewrite kernels'
+# output on the same input. The cases cover all three angle quadrants, every edge filter strength (each output
+# whose 5 taps fit inside the edge and the clamped ones at its ends), the corner filter, upsampling of each edge in
+# each quadrant it applies to, numPx cut by maxX / maxY, a missing edge, and 8 / 10 / 12 bit:
+#   AboveRow[i] = ((i*73 + salt*19 + (i&3)*150) * 23) & mask,  LeftCol[i] = ((i*59 + salt*7 + (i&2)*210) * 31) & mask
+#   for i in -1 .. w+h-1, then LeftCol[-1] = AboveRow[-1]; mask = (1 << bd) - 1. Checksum sum pred[k] * (k + 1).
+fn dir_case(mode, delta, w, h, bd, eef, ft, hl, ha, x, max_x, y, max_y, salt, cs, p0, plast, tag): i64 {
+    var mask = (1 << bd) - 1;
+    var span = (2 * (w + h)) + 8;
+    var ab = alloc(span * 8);   # span i64: index -2 .. span - 3
+    var lb = alloc(span * 8);   # span i64
+    var k = 0;
+    while (k < span) { store64(ab + (k * 8), 0); store64(lb + (k * 8), 0); k = k + 1; }
+    var ao = ab + 16;
+    var lo = lb + 16;
+    var i = 0 - 1;
+    while (i < (w + h)) {
+        store64(ao + (i * 8), (((i * 73) + (salt * 19) + ((i & 3) * 150)) * 23) & mask);
+        store64(lo + (i * 8), (((i * 59) + (salt * 7) + ((i & 2) * 210)) * 31) & mask);
+        i = i + 1;
+    }
+    store64(lo - 8, load64(ao - 8));   # LeftCol[-1] = AboveRow[-1]
+    var pred = alloc(w * h * 8);       # w * h i64
+    assert_eq(av1_intra_directional(ao, lo, 0, x, y, hl, ha, mode, delta, w, h, max_x, max_y, bd, eef, ft, pred),
+      DR_OK, tag);
+    var s = 0;
+    k = 0;
+    while (k < (w * h)) { s = s + (load64(pred + (k * 8)) * (k + 1)); k = k + 1; }
+    assert_eq(s, cs, tag);
+    assert_eq(load64(pred), p0, tag);
+    assert_eq(load64(pred + (((w * h) - 1) * 8)), plast, tag);
+    return 0;
+}
+fn test_intra_directional_edges() {
+    # D45: above / left strength 1
+    dir_case(3, 0, 8, 8, 8, 1, 0, 1, 1, 8, 255, 8, 255, 1,
+      172592, 190, 130, "directional D45: above / left strength 1");
+    # 61: above upsampled over w + h
+    dir_case(8, 0 - 2, 4, 4, 8, 1, 0, 1, 1, 4, 255, 4, 255, 2,
+      20045, 112, 177, "directional 61: above upsampled over w + h");
+    # 138: corner filter, strength 3 both
+    dir_case(4, 1, 16, 16, 8, 1, 1, 1, 1, 16, 255, 16, 255, 3,
+      4229191, 149, 165, "directional 138: corner filter, strength 3 both");
+    # 113: above upsampled, left strength 1
+    dir_case(5, 0, 4, 8, 8, 1, 0, 1, 1, 4, 255, 8, 255, 4,
+      94738, 198, 199, "directional 113: above upsampled, left strength 1");
+    # 148, filter type 1: strengths 2 / 1
+    dir_case(6, 0 - 3, 8, 4, 8, 1, 1, 1, 1, 8, 255, 4, 255, 5,
+      63104, 95, 140, "directional 148, filter type 1: strengths 2 / 1");
+    # 209: strengths 3 / 2
+    dir_case(7, 2, 8, 16, 8, 1, 0, 1, 1, 8, 255, 16, 255, 6, 1248419, 42, 177, "directional 209: strengths 3 / 2");
+    # 194: left upsampled over h + w
+    dir_case(7, 0 - 3, 4, 4, 8, 1, 0, 1, 1, 4, 255, 4, 255, 7,
+      8890, 188, 127, "directional 194: left upsampled over h + w");
+    # 54, the edge filter off
+    dir_case(3, 3, 16, 8, 8, 0, 0, 1, 1, 16, 255, 8, 255, 8, 1140520, 174, 218, "directional 54, the edge filter off");
+    # 67: the above numPx cut by maxX
+    dir_case(8, 0, 16, 16, 8, 1, 0, 1, 1, 40, 45, 16, 255, 9,
+      4172194, 93, 152, "directional 67: the above numPx cut by maxX");
+    # 132, no left: the corner filter, above only
+    dir_case(4, 0 - 1, 8, 16, 8, 1, 0, 0, 1, 8, 255, 16, 21, 10,
+      964528, 128, 57, "directional 132, no left: the corner filter, above only");
+    # 58, 10-bit: above upsampled
+    dir_case(8, 0 - 3, 4, 4, 10, 1, 0, 1, 1, 4, 255, 4, 255, 11,
+      66022, 742, 273, "directional 58, 10-bit: above upsampled");
+    # 45, 64x64: strength 3
+    dir_case(3, 0, 64, 64, 8, 1, 0, 1, 1, 64, 1023, 64, 1023, 12,
+      1053796612, 130, 215, "directional 45, 64x64: strength 3");
+    # 163, 12-bit, filter type 1
+    dir_case(6, 2, 32, 8, 12, 1, 1, 1, 1, 32, 1023, 8, 1023, 13,
+      68789419, 2075, 1206, "directional 163, 12-bit, filter type 1");
+    # 203, no above: the left numPx cut by maxY
+    dir_case(7, 0, 16, 32, 10, 1, 1, 1, 0, 16, 1023, 32, 40, 14,
+      70147256, 612, 440, "directional 203, no above: the left numPx cut by maxY");
+    # 166: left upsampled in (90, 180)
+    dir_case(6, 3, 8, 8, 8, 1, 0, 1, 1, 8, 255, 8, 255, 15,
+      243354, 168, 112, "directional 166: left upsampled in (90, 180)");
+    # 126: above upsampled in (90, 180)
+    dir_case(4, 0 - 3, 4, 8, 8, 1, 0, 1, 1, 4, 255, 8, 255, 16,
+      65864, 57, 179, "directional 126: above upsampled in (90, 180)");
+    # 61 and 126 again at salts whose upsample clips at 0 and at 255 (Clip1 in 7.11.2.11)
+    dir_case(8, 0 - 2, 4, 4, 8, 1, 0, 1, 1, 4, 255, 4, 255, 1,
+      29610, 187, 204, "directional 61: the upsample clips at both ends");
+    dir_case(4, 0 - 3, 4, 8, 8, 1, 0, 1, 1, 4, 255, 8, 255, 7,
+      68070, 220, 58, "directional 126: the upsample clips at both ends");
+    return 0;
+}
+
+# The predict_intra DRIVER's reference construction on a TEXTURED plane (0.8.12, the edges read on row / column
+# pointers): AboveRow / LeftCol past the block repeat the aboveLimit column / leftLimit row (7.11.2), cut by maxX /
+# maxY at the frame's right / bottom MI edge, and a missing edge takes the sample beside the block. Directional modes
+# read the edges to w+h-1, so every repeated sample is visible. Known answers from a spec-literal port of predict_intra
+# (the reference construction transcribed from the spec text) driving the 7.11.2.4 port the case above uses,
+# cross-checked against the pre-rewrite driver's output on the same input. 64x64 mono, MiCols = MiRows = 16,
+#   CurrFrame[y][x] = ((x*41 + y*97 + ((x^y)&5)*60) * 19) & 255; the checksum is sum pred[i][j] * (i*w + j + 1).
+fn drv_tex(x, y): i64 { return ((((x * 41) + (y * 97)) + (((x ^ y) & 5) * 60)) * 19) & 255; }
+fn drv_case(mode, delta, w, h, x, y, hl, ha, har, hbl, ft, cs, first, last, tag): i64 {
+    var e = 0;
+    var f = dr_frame_new(64, 64, 1, 0, 0, 8, 0, &e);
+    var yy = 0;
+    while (yy < 64) {
+        var xx = 0;
+        while (xx < 64) { dr_frame_set(f, 0, xx, yy, drv_tex(xx, yy)); xx = xx + 1; }
+        yy = yy + 1;
+    }
+    var lw = 2;
+    while ((1 << lw) < w) { lw = lw + 1; }
+    var lh = 2;
+    while ((1 << lh) < h) { lh = lh + 1; }
+    assert_eq(av1_intra_predict(f, 0, x, y, hl, ha, har, hbl, mode, delta, 0, 0, 1, ft, lw, lh, 16, 16), DR_OK, tag);
+    var s = 0;
+    var i = 0;
+    while (i < h) {
+        var j = 0;
+        while (j < w) { s = s + (dr_frame_get(f, 0, x + j, y + i) * (((i * w) + j) + 1)); j = j + 1; }
+        i = i + 1;
+    }
+    assert_eq(s, cs, tag);
+    assert_eq(dr_frame_get(f, 0, x, y), first, tag);
+    assert_eq(dr_frame_get(f, 0, (x + w) - 1, (y + h) - 1), last, tag);
+    return 0;
+}
+fn test_intra_driver_edges() {
+    drv_case(7, 0, 8, 8, 8, 8, 1, 1, 0, 0, 0, 208776, 119, 74, "driver D203: LeftCol repeats row y+h-1");
+    drv_case(7, 0, 8, 8, 8, 8, 1, 1, 0, 1, 0, 267293, 119, 109, "driver D203, below-left: no repeat");
+    drv_case(3, 0, 8, 8, 8, 8, 1, 1, 0, 0, 0, 69470, 82, 10, "driver D45: AboveRow repeats column x+w-1");
+    drv_case(3, 0, 8, 8, 8, 8, 1, 1, 1, 0, 0, 246096, 82, 124, "driver D45, above-right: no repeat");
+    drv_case(8, 0, 8, 8, 56, 8, 1, 1, 1, 0, 0, 139095, 79, 26, "driver D67 at the right edge: aboveLimit = maxX");
+    drv_case(7, 2, 8, 8, 8, 56, 1, 1, 0, 1, 0, 372164, 162, 218, "driver 209 at the bottom edge: leftLimit = maxY");
+    drv_case(4, 0, 8, 8, 8, 8, 1, 0, 0, 0, 1, 183818, 41, 41, "driver D135, no above");
+    drv_case(4, 0, 8, 8, 8, 8, 0, 1, 0, 0, 1, 52506, 1, 1, "driver D135, no left");
+    drv_case(6, 0 - 1, 16, 4, 16, 4, 1, 1, 0, 0, 0, 243916, 78, 116, "driver 154, 16x4");
+    # w > h with above-right / h > w with below-left: the limit lies past w+h-1, so no sample repeats
+    drv_case(3, 0, 16, 4, 8, 8, 1, 1, 1, 0, 0, 259974, 88, 118, "driver D45 16x4, above-right past w+h");
+    drv_case(7, 0, 4, 16, 8, 8, 1, 1, 0, 1, 0, 272983, 144, 102, "driver D203 4x16, below-left past w+h");
+    drv_case(7, 3, 4, 16, 8, 8, 1, 1, 0, 1, 0, 269817, 142, 116, "driver 212 4x16: reads LeftCol to w+h-1");
+    return 0;
+}
+
 fn test_intra_driver_unsupported() {
     var e = 0;
     var f = dr_frame_new(8, 8, 1, 1, 1, 8, 0, &e);
@@ -333,6 +476,54 @@ fn test_intra_filter_known() {
     return 0;
 }
 
+# Recursive filter-intra over WHOLE blocks (0.8.12, the kernel's pointer rewrite): every output of
+# av1_intra_filter_intra against a spec-literal port of 7.11.2.3 (Intra_Filter_Taps transcribed from the spec; the
+# port and these values were cross-checked against the pre-rewrite kernel's output on the same input). The edges are
+# rough — neighbours jump by up to 200 — so the negative top-left tap drives sums past both ends: Clip1 at 0 and at
+# the maximum both fire (the zeros / maxes counts below are the port's). Every case spans several 4x2 sub-blocks in
+# both directions, so each p[] source — AboveRow (first row of sub-blocks), LeftCol (first column), the predicted
+# row above and the predicted column left (interior sub-blocks) — feeds the checksum.
+#   AboveRow[i] = ((i*97 + salt*31 + (i&1)*200) * 37) & mask,  LeftCol[i] = ((i*53 + salt*17 + (i&2)*90) * 41) & mask,
+#   for i in -1 .. w+h-1 (two's-complement & for i = -1), then LeftCol[-1] = AboveRow[-1]; mask = (1 << bd) - 1.
+# The checksum is sum pred[r][c] * (r*w + c + 1).
+fn fi_case(mode, w, h, bd, salt, cs, first, last, mid, tag): i64 {
+    var mask = (1 << bd) - 1;
+    var above = alloc((w + h + 1) * 8);   # (w + h + 1) i64: index -1 .. w + h - 1
+    var left = alloc((w + h + 1) * 8);    # (w + h + 1) i64
+    var ao = above + 8;
+    var lo = left + 8;
+    var i = 0 - 1;
+    while (i < (w + h)) {
+        store64(ao + (i * 8), (((i * 97) + (salt * 31) + ((i & 1) * 200)) * 37) & mask);
+        store64(lo + (i * 8), (((i * 53) + (salt * 17) + ((i & 2) * 90)) * 41) & mask);
+        i = i + 1;
+    }
+    store64(lo - 8, load64(ao - 8));      # LeftCol[-1] = AboveRow[-1]
+    var pred = alloc(w * h * 8);          # w * h i64
+    assert_eq(av1_intra_filter_intra(ao, lo, mode, w, h, bd, pred), DR_OK, tag);
+    var s = 0;
+    var k = 0;
+    while (k < (w * h)) { s = s + (load64(pred + (k * 8)) * (k + 1)); k = k + 1; }
+    assert_eq(s, cs, tag);
+    assert_eq(load64(pred), first, tag);
+    assert_eq(load64(pred + (((w * h) - 1) * 8)), last, tag);
+    assert_eq(load64(pred + ((((h / 2) * w) + (w / 2)) * 8)), mid, tag);
+    return 0;
+}
+fn test_intra_filter_blocks() {
+    fi_case(0, 4, 4, 8, 1, 13332, 180, 89, 127, "filter-intra mode0 4x4 8-bit");
+    fi_case(1, 8, 4, 8, 2, 56117, 182, 0, 0, "filter-intra mode1 8x4 8-bit (7 zeros, 1 max)");
+    fi_case(2, 4, 8, 8, 3, 77213, 58, 106, 33, "filter-intra mode2 4x8 8-bit");
+    fi_case(3, 16, 8, 8, 4, 1114920, 235, 120, 160, "filter-intra mode3 16x8 8-bit");
+    fi_case(4, 8, 16, 8, 5, 1106306, 172, 148, 134, "filter-intra mode4 8x16 8-bit");
+    fi_case(0, 32, 32, 8, 6, 58964556, 132, 114, 115, "filter-intra mode0 32x32 8-bit");
+    fi_case(4, 16, 16, 10, 7, 20802031, 1007, 659, 757, "filter-intra mode4 16x16 10-bit (2 maxes)");
+    fi_case(3, 8, 8, 12, 8, 4533025, 1330, 2192, 2530, "filter-intra mode3 8x8 12-bit");
+    fi_case(2, 32, 16, 10, 9, 51863984, 0, 168, 104, "filter-intra mode2 32x16 10-bit (16 zeros)");
+    fi_case(1, 4, 16, 12, 10, 3804096, 3204, 829, 2486, "filter-intra mode1 4x16 12-bit");
+    return 0;
+}
+
 # ================================================================
 # Chroma-from-luma (7.11.5)
 # ================================================================
@@ -427,6 +618,61 @@ fn test_cfl_known_420() {
     assert_eq(dr_frame_get(f, 1, 0, 0), 133, "cfl420 [0][0] = 133");
     assert_eq(dr_frame_get(f, 1, 1, 0), 128, "cfl420 [0][1] = 128");
     assert_eq(dr_frame_get(f, 1, 3, 3), 128, "cfl420 [3][3] = 128");
+    return 0;
+}
+
+# CfL over TEXTURED planes (0.8.12, the pointer rewrite): every luma sample differs from its right and lower
+# neighbours, so each of the up-to-4 samples a chroma position sums is visible, and the DC chroma block is textured
+# too. One case per subsampling (4:2:0, 4:2:2, 4:4:4, 4:4:0) plus a 4:2:0 case whose MaxLumaW / MaxLumaH clamp
+# both axes; Clip1 fires at both ends. Known answers from a spec-literal port of 7.11.5 (transcribed from the spec
+# text), cross-checked against the pre-rewrite function's output on the same input:
+#   luma(x, y) = ((x*29 + y*83 + ((x*y)&7)*31) * 7) & mask,  chroma(x, y) = ((x*11 + y*5) * 13 + (1 << (bd-1)) - 40)
+#   & mask over 64x64-luma frames; the checksum is sum out[i][j] * (i*w + j + 1).
+fn cfl_tex_case(sx, sy, x0, y0, lw, lh, alpha, mw, mh, bd, cs, first, last, tag): i64 {
+    var e = 0;
+    var f = dr_frame_new(64, 64, 3, sx, sy, bd, 0, &e);
+    var mask = (1 << bd) - 1;
+    var y = 0;
+    while (y < 64) {
+        var x = 0;
+        while (x < 64) {
+            dr_frame_set(f, 0, x, y, (((x * 29) + (y * 83) + (((x * y) & 7) * 31)) * 7) & mask);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var cw = (64 + sx) >> sx;
+    var ch = (64 + sy) >> sy;
+    y = 0;
+    while (y < ch) {
+        var x2 = 0;
+        while (x2 < cw) {
+            dr_frame_set(f, 1, x2, y, ((((x2 * 11) + (y * 5)) * 13) + ((1 << (bd - 1)) - 40)) & mask);
+            x2 = x2 + 1;
+        }
+        y = y + 1;
+    }
+    assert_eq(av1_predict_chroma_from_luma(f, 1, x0, y0, lw, lh, alpha, mw, mh), DR_OK, tag);
+    var w = 1 << lw;
+    var h = 1 << lh;
+    var s = 0;
+    var i = 0;
+    while (i < h) {
+        var j = 0;
+        while (j < w) { s = s + (dr_frame_get(f, 1, x0 + j, y0 + i) * (((i * w) + j) + 1)); j = j + 1; }
+        i = i + 1;
+    }
+    assert_eq(s, cs, tag);
+    assert_eq(dr_frame_get(f, 1, x0, y0), first, tag);
+    assert_eq(dr_frame_get(f, 1, (x0 + w) - 1, (y0 + h) - 1), last, tag);
+    return 0;
+}
+fn test_cfl_textured() {
+    cfl_tex_case(1, 1, 4, 2, 2, 2, 7, 64, 64, 8, 18164, 50, 121, "cfl textured 4:2:0 4x4 (1 zero, 1 max)");
+    cfl_tex_case(1, 0, 2, 4, 3, 2, 0 - 11, 64, 64, 8, 67941, 168, 127, "cfl textured 4:2:2 8x4, alpha < 0");
+    cfl_tex_case(0, 0, 4, 4, 2, 3, 16, 64, 64, 10, 356384, 0, 500, "cfl textured 4:4:4 4x8 10-bit");
+    cfl_tex_case(0, 1, 8, 2, 3, 2, 0 - 5, 64, 64, 8, 72527, 71, 255, "cfl textured 4:4:0 8x4");
+    cfl_tex_case(1, 1, 8, 8, 3, 3, 13, 26, 22, 12, 1883915, 1999, 0, "cfl textured 4:2:0 8x8 12-bit, extent clamped");
     return 0;
 }
 
@@ -607,17 +853,21 @@ fn main() {
     test_group("intra directional");
     test_intra_directional_helpers();
     test_intra_directional_flat();
+    test_intra_directional_edges();
+    test_intra_driver_edges();
     test_group("intra filter-intra");
     test_round2_signed();
     test_filter_taps();
     test_intra_filter_flat();
     test_intra_filter_known();
+    test_intra_filter_blocks();
     test_group("chroma-from-luma");
     test_cfl_alpha_zero();
     test_cfl_flat_luma();
     test_cfl_known_444();
     test_cfl_known_444_neg();
     test_cfl_known_420();
+    test_cfl_textured();
     test_cfl_clip();
     test_cfl_maxluma_clamp();
     test_cfl_overhang_extent();

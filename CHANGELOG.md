@@ -4,6 +4,63 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — 0.8.12 bite 7: the second optimization round; decode five to six times faster than 0.8.11
+
+Three optimization engineers, each owning disjoint files in a worktree of its own, profiled (`scripts/profile.py`),
+rewrote what paid, and measured instructions retired (exact from run to run on a loaded machine), keeping an item
+only above about 1% of decode or encode; nine items were measured not worth it and reverted. Every change is exact:
+the 242 published vectors, 49 more streams, the three natural streams against dav1d, five superres streams and an
+8-tile stream with temporal motion vectors decode bit-exact, and every encoder configuration measured codes the same
+bytes as 0.8.11.
+- **Prediction** (P1): unscaled motion compensation through one kernel (`av1_mc_conv8`, the 8 taps in locals, Round2
+  and Clip1 inline), the source window copied straight off the plane when it lies inside it (`av1_mc_gather`: the
+  edge emulation is a plain copy there), write-backs and the compound blends on row pointers; the warp's filter row
+  once an output and its dot products inline; scaled references (7.11.3.3) with an interior span off the row
+  pointer; superres (7.16) with an interior span free of the per-tap clamps; filter intra's taps once a call; the intra
+  driver's edges and prediction in persistent scratch; the directional predictor, its edge filter and upsampling, and
+  CfL on row pointers; the wedge mask fill. Smooth and Paeth were measured and reverted.
+- **Entropy and coefficients** (P2): the symbol decoder renormalises from a 64-bit window refilled a byte at a time
+  (the zeros past a partition are exactly the spec's padding) with FloorLog2 from a table and the CDF update inline;
+  the coefficient contexts (8.3.2) take their geometry once a block (`av1_coeff_base_ctx_blk`, `_br_ctx_blk`); the
+  symbol encoder's pre-carry words are u16, regrown with a word copy (ENC-8); the bit writer writes up to a byte a
+  step (CORE-15; a whole-byte payload went through it a bit at a time). The bit reader (PARSE-14) measured under
+  0.01% once the symbol decoder stopped using it, and is unchanged.
+- **Frame-level** (P3): the motion field (7.9) is built once a frame into the frame-decode context, not once a tile
+  into a module global another decoder could overwrite between a frame's tiles (BLOCK-6); stdlib's byte-loop `memset`
+  replaced by `dr_fill` on the per-block paths (PERF-8); the encoder's CDEF search computes each 8x8's skip,
+  direction and variance once, not once a candidate strength (PERF-10, `av1_cdef_block` split into a direction half
+  and a filter half, the decoder's path unchanged); CDEF's interior kernel with its six tap pairs written out and the
+  clip applied only on the side that can bind, and edge blocks' inner rectangles through it; the direction search's
+  partial sums two columns a step; the encoder's residual on row pointers.
+- Mine: the deblocking edge tests the transform edge first (an edge inside a transform returns before its block
+  state, strength and limits are looked up: PERF-6); the film grain output copied a row at a time (RECON-7); the
+  duplicated small helpers merged (QUAL-15: `av1_itx_abs` and `av1_enc_lr_abs` into `av1_iabs`, `av1_imin` into
+  `av1_min`, `av1_grain_round2` into `av1_round2`, `av1_pal_log2` into `dr_floor_log2`); `av1_mc_8tap` (no caller)
+  deleted, and the spec-form helpers the rewrites left to the suites marked as test seams; the intra scratch built
+  in `av1_tables_init`.
+
+**Measured against 0.8.11** (instructions retired, the same inputs through both builds): decoding the natural 352x288
+streams takes 6.24x fewer instructions (aomenc's), 6.42x (rav1e's) and 5.02x (SVT-AV1's), the all-intra vector 5.77x;
+encoding 176x144 natural pictures 1.97x fewer deciding nothing, 2.19x deciding the key frame's modes, and 2.41x
+deciding what the acceptance gate decides, each stream byte-identical to 0.8.11's.
+
+**Tests**: each new fast path is driven beside its edge path against known answers: the spec ports
+`scripts/refs/filter_intra_ref.py`, `directional_ref.py`, `predict_intra_ref.py`, `cfl_ref.py` and
+`superres_long_rows_ref.py` (new), `scaled_mc_ref.py`, `warp_affine_ref.py`, `superres_ref.py`, `tmvs_est_ref.py`
+and `loopfilters_ref.py`; the symbol coder, the coefficient contexts and the bit writer against 0.8.11's forms
+transcribed into the suites (483,619 context cases; 700 symbol partitions; 50,000 writes), a differential check
+against code the conformance gate had held bit-exact. The CDEF direction sweep's known answers are cross-checked
+against 0.8.11's code (its scratch spec port was not kept). Each item was mutation-checked; the survivors are
+equivalent (a fast path disabled falls back to the exact one).
+
+Gates: `make test` 62 suites, 43,066 assertions (+665), 433 s (789 s at 0.8.11); `make fuzz` 7,439 in 29 s; lint,
+fmt-check, vet, version-check, `make dist-check`, `make dup-check` OK; `dist/drishti.cyr` regenerated; all seven
+programs build; the 242 published vectors (37 CPU seconds, one process each), 49 more streams and the three natural
+streams bit-exact; `make conformance` over libaom's invalid streams, the reproducers, the memory gate and OOM
+injection, superres, resizing, large-scale tile, scalability, film grain and an encoder subset: 1,915 matched / 0
+known-gap / 0 regressed / 0 skipped.
+
+
 ### Changed — 0.8.12 bite 6: one definition of each shared thing, and a gate that keeps it so
 
 Inert refactors (every suite, the decode check and the header-writer conformance cases are unchanged), each removing a

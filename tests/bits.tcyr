@@ -701,6 +701,119 @@ fn test_bits_oom() {
     return 0;
 }
 
+# ---- dr_bw_put_bits' byte-at-a-time path (0.8.12, CORE-15): against the bit-at-a-time loop it replaced ----
+# tref_bw_put_bits is dr_bw_put_bits as written through 0.8.11: n calls of dr_bw_put_bit, MSB first.
+fn tref_bw_put_bits(bw, value, n): i64 {
+    var e = load64(bw + 24);
+    if (e != DR_OK) { return e; }
+    if ((n < 0) || (n > 32)) {
+        store64(bw + 24, DR_ERR_BOUNDS);
+        return DR_ERR_BOUNDS;
+    }
+    var i = n;
+    while (i > 0) {
+        i = i - 1;
+        var rc = dr_bw_put_bit(bw, (value >> i) & 1);
+        if (rc != DR_OK) { return rc; }
+    }
+    return DR_OK;
+}
+var Tb_Seed = 99;
+fn tb_rnd(): i64 {
+    Tb_Seed = ((Tb_Seed * 1103515245) + 12345) & 2147483647;
+    return Tb_Seed >> 8;
+}
+# the bits before each writer's cursor, compared (the bits past it are whatever its buffer held: not compared here)
+fn tb_same(a, b): i64 {
+    var pos = dr_bw_bit_pos(a);
+    if ((pos != dr_bw_bit_pos(b)) || (dr_bw_err(a) != dr_bw_err(b))) { return 0; }
+    var i = 0;
+    while (i < (pos >> 3)) {
+        if (load8(dr_bw_buf(a) + i) != load8(dr_bw_buf(b) + i)) { return 0; }
+        i = i + 1;
+    }
+    if ((pos & 7) != 0) {
+        var m = 255 - ((1 << (8 - (pos & 7))) - 1);   # the top pos & 7 bits
+        if ((load8(dr_bw_buf(a) + (pos >> 3)) & m) != (load8(dr_bw_buf(b) + (pos >> 3)) & m)) { return 0; }
+    }
+    return 1;
+}
+# 400 runs of up to 300 writes each — n in -1..33 (the refused ends too), values of every size and sign, single bits
+# among them — from a 16-byte writer growing as it goes: after every write the return code, the cursor, the sticky
+# error and every bit before the cursor as the 0.8.11 loop's.
+fn test_bw_put_bits_vs_ref() {
+    var bad = 0;
+    var writes = 0;
+    var grown = 0;
+    Tb_Seed = 99;
+    var t = 0;
+    while (t < 400) {
+        var a = dr_bw_init(16);
+        var b = dr_bw_init(16);
+        var nw = tb_rnd() % 300;
+        var i = 0;
+        while (i < nw) {
+            var n = tb_rnd() % 35;
+            if ((tb_rnd() % 40) == 0) { n = n - 2; }          # now and then -1 / -2 .. 32
+            if ((tb_rnd() % 5) == 0) { n = 8; }               # whole bytes, aligned or not
+            var v = (tb_rnd() << 24) ^ (tb_rnd() << 8) ^ tb_rnd();
+            if ((tb_rnd() % 7) == 0) { v = 0 - v; }
+            var ra = 0;
+            var rb = 0;
+            if ((tb_rnd() % 9) == 0) {
+                ra = dr_bw_put_bit(a, v & 1);
+                rb = dr_bw_put_bit(b, v & 1);
+            } else {
+                ra = dr_bw_put_bits(a, v, n);
+                rb = tref_bw_put_bits(b, v, n);
+            }
+            if ((ra != rb) || (tb_same(a, b) == 0)) { bad = bad + 1; }
+            writes = writes + 1;
+            i = i + 1;
+        }
+        if (load64(a + 8) > 16) { grown = grown + 1; }
+        t = t + 1;
+    }
+    assert_eq(bad, 0, "every write: return, cursor, error and bits as the 0.8.11 put_bits'");
+    assert(writes > 50000, "...over 50000 writes");
+    assert(grown > 200, "...most runs growing the buffer past its 16 bytes");
+    # the bytes past the cursor keep what they held: a buffer of 0xA5, 11 bits written, then 8 more at bit 11
+    var w = dr_bw_init(16);
+    dr_fill(dr_bw_buf(w), 0xA5, 16);
+    dr_bw_put_bits(w, 0x7FF, 11);
+    assert_eq(load8(dr_bw_buf(w)), 0xFF, "11 ones: byte 0 0xFF");
+    assert_eq(load8(dr_bw_buf(w) + 1), 0xE5, "...byte 1 0b111 then 0xA5's low 5 bits (00101): 0xE5");
+    assert_eq(load8(dr_bw_buf(w) + 2), 0xA5, "...byte 2 untouched");
+    dr_bw_put_bits(w, 0, 8);
+    assert_eq(load8(dr_bw_buf(w) + 1), 0xE0, "8 zeros at bit 11: byte 1 0b11100000");
+    assert_eq(load8(dr_bw_buf(w) + 2), 0x05, "...byte 2 0b000 then 0xA5's low 5 bits: 0x05");
+    assert_eq(load8(dr_bw_buf(w) + 3), 0xA5, "...byte 3 untouched");
+    return 0;
+}
+# A refused growth leaves the cursor where the bit-at-a-time loop left it: one 16-byte writer filled to bit 125, then
+# a 13-bit write whose growth (the third allocation) fails — both stop at bit 128 with DR_ERR_OOM, the first three of
+# the 13 bits written.
+fn tb_grow_fail(ref): i64 {
+    var bw = dr_bw_init(16);
+    var i = 0;
+    while (i < 125) {
+        dr_bw_put_bit(bw, i & 1);
+        i = i + 1;
+    }
+    dr_alloc_fail_at(1);
+    var rc = 0;
+    if (ref) { rc = tref_bw_put_bits(bw, 0x1ABC, 13); } else { rc = dr_bw_put_bits(bw, 0x1ABC, 13); }
+    dr_alloc_fail_at(0);
+    return (rc * 1000) + dr_bw_bit_pos(bw) + ((load8(dr_bw_buf(bw) + 15) & 7) * 100000);
+}
+fn test_bw_put_bits_grow_fail() {
+    var want = tb_grow_fail(1);
+    assert_eq(want, (DR_ERR_OOM * 1000) + 128 + (6 * 100000),
+      "the 0.8.11 loop: OOM at bit 128, bits 125..127 = 110 (0x1ABC's top three)");
+    assert_eq(tb_grow_fail(0), want, "...and the rewrite the same");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("bitreader bits");
@@ -723,6 +836,8 @@ fn main() {
     test_group("bitwriter");
     test_bw_basics();
     test_bw_grow();
+    test_bw_put_bits_vs_ref();
+    test_bw_put_bits_grow_fail();
     test_group("endian helpers");
     test_endian_helpers();
     test_group("su/ns descriptors");

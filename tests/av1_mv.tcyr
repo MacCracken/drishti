@@ -1619,7 +1619,6 @@ fn test_mv_projection_gates() {
     tmvsest_setslot(refs, 0, 4, 4, AV1_INTER_FRAME, 0);
     assert_eq(av1_mv_projection(fh, refs, seq, mf, AV1_LAST_FRAME, 1, 2, 2, 4, 4), 0, "gate: null field -> 0");
     # gate 5: per-cell refOffset <= 0 (saved MV points to the FUTURE) -> returns 1 but writes nothing.
-    av1_motion_field_estimation(fh, refs, seq);            # (re-init mf to sentinel via a throwaway build)
     var mf5 = av1_motionfield_alloc(2, 2);
     var kk = 0; while (kk < (8 * 2 * 2 * 2)) { store64(mf5 + AV1MF_FIELD + (kk * 8), 0 - 32768); kk = kk + 1; }
     tmvsest_setslot(refs, 0, 4, 4, AV1_INTER_FRAME, fld);
@@ -1831,8 +1830,8 @@ fn test_temporal_scan_is_inside() {
     tmvsscan_ent(mvs, 0, 10, 0, 2);
     return 0;
 }
-# STALE / MIS-SIZED field guard (defense-in-depth): if av1_motion_field_estimation OOM'd on a frame-size
-# growth, Av1_MotionField can hold a smaller field whose header dims != the current frame's h8/w8; the scan
+# STALE / MIS-SIZED field guard (defense-in-depth): a field built for another frame (the module-global field before
+# 0.8.12, left smaller by a growth OOM) has header dims != the current frame's h8/w8; the scan
 # must SKIP rather than OOB-read at y8/x8 sized for the larger frame. Here: a 32x32 frame (cur h8/w8 = 16) but
 # an 8x8-header field (as if stale) with a populated origin cell -> the scan skips (NumMvFound 0). A mutation
 # dropping the header check would proceed and append the origin (NumMvFound 1).
@@ -1848,25 +1847,210 @@ fn test_temporal_scan_stale_field() {
 }
 # THE use_ref_frame_mvs GATE (wiring): the same scenario through the full av1_find_mv_stack. Gate off -> the
 # temporal scan is skipped, ZeroMvContext stays 0; gate on -> the origin temporal candidate drives it to 1.
+# The field is the one the CONTEXT points at (AV1MVC_MF, 0.8.12: one per frame, set by the tile setup; it was a module
+# global): gate on with no field reads none (ZeroMvContext 0), and two contexts with two fields each read their own.
 fn test_temporal_scan_gate() {
-    # populate the module-global Av1_MotionField (what find_mv_stack passes to the scan).
-    var mf = av1_motionfield_alloc(8, 8);
-    var n = ((8 * 8) * 8) * 2;
-    var k = 0;
-    while (k < n) { store64(mf + AV1MF_FIELD + (k * 8), 0 - 32768); k = k + 1; }
+    var mf = tmvsscan_field(8, 8);
     tmvsscan_setcell(mf, 1, 2, 3, 8, 0);    # origin cand (8,0) vs gmv (40,0) -> >=16
     # gate OFF.
     var ctx = mvs_ctx_dim(16, 0, 4, 6);   # BLOCK_4X4, empty grid (no spatial neighbours)
     av1_mvctx_set_global(ctx, 40, 0, 0, 0, 0, 0);
     av1_mvctx_set_use_ref_frame_mvs(ctx, 0);
+    av1_mvctx_set_motion_field(ctx, mf);
     av1_find_mv_stack(ctx, 0);
     assert_eq(av1_mvctx_zero_context(ctx), 0, "gate off: ZeroMvContext 0 (scan skipped)");
     # gate ON.
     ctx = mvs_ctx_dim(16, 0, 4, 6);
     av1_mvctx_set_global(ctx, 40, 0, 0, 0, 0, 0);
     av1_mvctx_set_use_ref_frame_mvs(ctx, 1);
+    av1_mvctx_set_motion_field(ctx, mf);
     av1_find_mv_stack(ctx, 0);
     assert_eq(av1_mvctx_zero_context(ctx), 1, "gate on: temporal origin drives ZeroMvContext 1");
+    assert_eq(mvs_num(ctx), 1, "gate on: the origin's temporal candidate is the stack");
+    assert_eq(mvs_row(ctx, 0, 0), 8, "...its row from the context's field");
+    # gate ON, no field on the context: no temporal candidates, ZeroMvContext stays the driver's 0.
+    var c0 = mvs_ctx_dim(16, 0, 4, 6);
+    av1_mvctx_set_global(c0, 40, 0, 0, 0, 0, 0);
+    av1_mvctx_set_use_ref_frame_mvs(c0, 1);
+    av1_find_mv_stack(c0, 0);
+    assert_eq(av1_mvctx_zero_context(c0), 0, "gate on, no field: ZeroMvContext 0");
+    assert_eq(mvs_num(c0), 0, "gate on, no field: an empty stack");
+    # two frames' fields at once (two decoders): each context reads its own, whichever was set last.
+    var mf2 = tmvsscan_field(8, 8);
+    tmvsscan_setcell(mf2, 1, 2, 3, 0 - 24, 0);   # origin cand (-24,0)
+    var ca = mvs_ctx_dim(16, 0, 4, 6);
+    var cb = mvs_ctx_dim(16, 0, 4, 6);
+    av1_mvctx_set_global(ca, 40, 0, 0, 0, 0, 0);
+    av1_mvctx_set_global(cb, 40, 0, 0, 0, 0, 0);
+    av1_mvctx_set_use_ref_frame_mvs(ca, 1);
+    av1_mvctx_set_use_ref_frame_mvs(cb, 1);
+    av1_mvctx_set_motion_field(ca, mf);
+    av1_mvctx_set_motion_field(cb, mf2);
+    av1_find_mv_stack(cb, 0);
+    av1_find_mv_stack(ca, 0);
+    assert_eq(mvs_row(ca, 0, 0), 8, "two fields: the first context reads its own (8)");
+    assert_eq(mvs_row(cb, 0, 0), 0 - 24, "two fields: the second reads its own (-24)");
+    return 0;
+}
+
+# THE MIXED-REFERENCE ESTIMATION KAT (0.8.12) — the projection computes per CALL what depends only on a cell's saved
+# reference (Div_Mult[ refOffset ] and posValid) or on the destination (Clip3(-31, 31, dist)), so a scene whose saved
+# cells carry SEVEN different references, whose destinations sit up to 48 hints away (clipped to +-31, both signs), and
+# whose per-destination MVs reach the +-16383 clamp pins every one of those tables. A 16x24-MI frame (h8 8, w8 12),
+# OrderHint 50 of 7 bits; every ref_frame_idx -> slot 0; OrderHints LAST..ALTREF = 49 47 10 2 90 51 60 (dstDist
+# 1 3 40 48 -40 -1 -10). Slot 0: 16x24 INTER, SavedOrderHints LAST..ALTREF = 48 45 19 10 17 47 55, cells (y8,x8): ref
+# (mvr, mvc) = (0,0): LAST (0,640); (1,2): LAST2 (64,-128); (2,5): LAST3 (100,4000); (3,1): GOLDEN (8,8);
+# (4,4): ALTREF (8,8); (5,6): BWDREF (8,8); (6,3): LAST (-200,900); (7,9): LAST (0,540); (2,10): ALTREF2 (-300,-77).
+# The driver projects LAST (useLast: 55 != 2; dstSign -1, refToCur -1: refOffsets 1 4 30 39 32 2 -6 by saved ref),
+# BWDREF (refToCur 40: no cell posValid, returns 1), ALTREF2 (dstSign +1, refToCur 1: refOffsets 3 6 32 41 34 4 -4),
+# then refStamp < 0 skips ALTREF and LAST2. The ALTREF2-referencing cell's LAST projection (refOffset 2, Div_Mult 8192)
+# lands on exact negative halves (-77 * 8192 / 16384 = -38.5 -> -39): Round2Signed rounds them away from zero.
+# Known answers: scripts/refs/tmvs_est_ref.py's motion_field_estimation on this scene (56 cells; every other cell of
+# every plane is the sentinel); the 0.8.11 projection gives the same.
+fn tmvsmix_exp(e, i, dst, y8, x8, r, c): i64 {
+    var b = e + (i * 40);
+    store64(b, dst);
+    store64(b + 8, y8);
+    store64(b + 16, x8);
+    store64(b + 24, r);
+    store64(b + 32, c);
+    return 0;
+}
+fn test_motion_field_mixed_refs() {
+    var seq = alloc(AV1_SEQ_SIZE);
+    memset(seq, 0, AV1_SEQ_SIZE);
+    store64(seq + AV1_SEQ_ENABLE_ORDER_HINT, 1);
+    store64(seq + AV1_SEQ_ORDER_HINT_BITS, 7);
+    var fh = alloc(AV1FH_SIZE);
+    memset(fh, 0, AV1FH_SIZE);   # every ref_frame_idx 0 -> slot 0
+    store64(fh + AV1FH_ORDER_HINT, 50);
+    store64(fh + AV1FH_MI_ROWS, 16);
+    store64(fh + AV1FH_MI_COLS, 24);
+    var ohs = alloc(64);   # 64 bytes: 8 i64, OrderHints by ref frame
+    store64(ohs + 8, 49); store64(ohs + 16, 47); store64(ohs + 24, 10); store64(ohs + 32, 2);
+    store64(ohs + 40, 90); store64(ohs + 48, 51); store64(ohs + 56, 60);
+    var sohs = alloc(64);  # 64 bytes: 8 i64, slot 0's SavedOrderHints by ref frame
+    store64(sohs + 8, 48); store64(sohs + 16, 45); store64(sohs + 24, 19); store64(sohs + 32, 10);
+    store64(sohs + 40, 17); store64(sohs + 48, 47); store64(sohs + 56, 55);
+    var refs = alloc(AV1REF_SIZE);
+    memset(refs, 0, AV1REF_SIZE);
+    var rf = AV1_LAST_FRAME;
+    while (rf <= AV1_ALTREF_FRAME) {
+        store64(fh + AV1FH_ORDER_HINTS + (rf * 8), load64(ohs + (rf * 8)));
+        tmvsest_setsoh(refs, 0, rf, load64(sohs + (rf * 8)));
+        rf = rf + 1;
+    }
+    var f0 = tmvsest_mkfield(8, 12);
+    tmvsest_setcell(f0, 8, 12, 0, 0, AV1_LAST_FRAME, 0, 640);
+    tmvsest_setcell(f0, 8, 12, 1, 2, AV1_LAST2_FRAME, 64, 0 - 128);
+    tmvsest_setcell(f0, 8, 12, 2, 5, AV1_LAST3_FRAME, 100, 4000);
+    tmvsest_setcell(f0, 8, 12, 3, 1, AV1_GOLDEN_FRAME, 8, 8);
+    tmvsest_setcell(f0, 8, 12, 4, 4, AV1_ALTREF_FRAME, 8, 8);
+    tmvsest_setcell(f0, 8, 12, 5, 6, AV1_BWDREF_FRAME, 8, 8);
+    tmvsest_setcell(f0, 8, 12, 6, 3, AV1_LAST_FRAME, 0 - 200, 900);
+    tmvsest_setcell(f0, 8, 12, 7, 9, AV1_LAST_FRAME, 0, 540);
+    tmvsest_setcell(f0, 8, 12, 2, 10, AV1_ALTREF2_FRAME, 0 - 300, 0 - 77);
+    tmvsest_setslot(refs, 0, 16, 24, AV1_INTER_FRAME, f0);
+    var e = alloc(56 * 40);   # 56 expected cells x 5 i64 (dst, y8, x8, row, col)
+    tmvsmix_exp(e, 0, 1, 0, 3, 0, 213);
+    tmvsmix_exp(e, 1, 1, 1, 2, 11, 0 - 21);
+    tmvsmix_exp(e, 2, 1, 1, 10, 0 - 75, 0 - 19);
+    tmvsmix_exp(e, 3, 1, 2, 3, 3, 133);
+    tmvsmix_exp(e, 4, 1, 4, 10, 0 - 150, 0 - 39);
+    tmvsmix_exp(e, 5, 1, 5, 7, 0 - 67, 300);
+    tmvsmix_exp(e, 6, 1, 7, 1, 0, 540);
+    tmvsmix_exp(e, 7, 1, 7, 11, 0, 180);
+    tmvsmix_exp(e, 8, 2, 0, 3, 0, 640);
+    tmvsmix_exp(e, 9, 2, 1, 2, 32, 0 - 64);
+    tmvsmix_exp(e, 10, 2, 1, 10, 0 - 225, 0 - 58);
+    tmvsmix_exp(e, 11, 2, 2, 3, 10, 400);
+    tmvsmix_exp(e, 12, 2, 4, 10, 0 - 450, 0 - 116);
+    tmvsmix_exp(e, 13, 2, 5, 7, 0 - 200, 900);
+    tmvsmix_exp(e, 14, 2, 7, 1, 0, 1620);
+    tmvsmix_exp(e, 15, 2, 7, 11, 0, 540);
+    tmvsmix_exp(e, 16, 3, 0, 3, 0, 6613);
+    tmvsmix_exp(e, 17, 3, 1, 2, 331, 0 - 661);
+    tmvsmix_exp(e, 18, 3, 1, 10, 0 - 2325, 0 - 597);
+    tmvsmix_exp(e, 19, 3, 2, 3, 103, 4132);
+    tmvsmix_exp(e, 20, 3, 4, 10, 0 - 4650, 0 - 1194);
+    tmvsmix_exp(e, 21, 3, 5, 7, 0 - 2067, 9299);
+    tmvsmix_exp(e, 22, 3, 7, 1, 0, 16383);
+    tmvsmix_exp(e, 23, 3, 7, 11, 0, 5580);
+    tmvsmix_exp(e, 24, 4, 0, 3, 0, 6613);
+    tmvsmix_exp(e, 25, 4, 1, 2, 331, 0 - 661);
+    tmvsmix_exp(e, 26, 4, 1, 10, 0 - 2325, 0 - 597);
+    tmvsmix_exp(e, 27, 4, 2, 3, 103, 4132);
+    tmvsmix_exp(e, 28, 4, 4, 10, 0 - 4650, 0 - 1194);
+    tmvsmix_exp(e, 29, 4, 5, 7, 0 - 2067, 9299);
+    tmvsmix_exp(e, 30, 4, 7, 1, 0, 16383);
+    tmvsmix_exp(e, 31, 4, 7, 11, 0, 5580);
+    tmvsmix_exp(e, 32, 5, 0, 3, 0, 0 - 6613);
+    tmvsmix_exp(e, 33, 5, 1, 2, 0 - 331, 661);
+    tmvsmix_exp(e, 34, 5, 1, 10, 2325, 597);
+    tmvsmix_exp(e, 35, 5, 2, 3, 0 - 103, 0 - 4132);
+    tmvsmix_exp(e, 36, 5, 4, 10, 4650, 1194);
+    tmvsmix_exp(e, 37, 5, 5, 7, 2067, 0 - 9299);
+    tmvsmix_exp(e, 38, 5, 7, 1, 0, 0 - 16383);
+    tmvsmix_exp(e, 39, 5, 7, 11, 0, 0 - 5580);
+    tmvsmix_exp(e, 40, 6, 0, 3, 0, 0 - 213);
+    tmvsmix_exp(e, 41, 6, 1, 2, 0 - 11, 21);
+    tmvsmix_exp(e, 42, 6, 1, 10, 75, 19);
+    tmvsmix_exp(e, 43, 6, 2, 3, 0 - 3, 0 - 133);
+    tmvsmix_exp(e, 44, 6, 4, 10, 150, 39);
+    tmvsmix_exp(e, 45, 6, 5, 7, 67, 0 - 300);
+    tmvsmix_exp(e, 46, 6, 7, 1, 0, 0 - 540);
+    tmvsmix_exp(e, 47, 6, 7, 11, 0, 0 - 180);
+    tmvsmix_exp(e, 48, 7, 0, 3, 0, 0 - 2133);
+    tmvsmix_exp(e, 49, 7, 1, 2, 0 - 107, 213);
+    tmvsmix_exp(e, 50, 7, 1, 10, 750, 193);
+    tmvsmix_exp(e, 51, 7, 2, 3, 0 - 33, 0 - 1333);
+    tmvsmix_exp(e, 52, 7, 4, 10, 1500, 385);
+    tmvsmix_exp(e, 53, 7, 5, 7, 667, 0 - 3000);
+    tmvsmix_exp(e, 54, 7, 7, 1, 0, 0 - 5400);
+    tmvsmix_exp(e, 55, 7, 7, 11, 0, 0 - 1800);
+    var mf = av1_motion_field_estimation(fh, refs, seq);
+    assert(mf != 0, "mixed: built");
+    if (mf == 0) { return 0; }
+    assert_eq(load64(mf + AV1MF_H8), 8, "mixed: the field's h8");
+    assert_eq(load64(mf + AV1MF_W8), 12, "mixed: the field's w8");
+    var bad = 0;
+    var dst = AV1_LAST_FRAME;
+    while (dst <= AV1_ALTREF_FRAME) {
+        var y = 0;
+        while (y < 8) {
+            var x = 0;
+            while (x < 12) {
+                var er = 0 - 32768;
+                var ec = 0 - 32768;
+                var i = 0;
+                while (i < 56) {
+                    var b = e + (i * 40);
+                    if ((load64(b) == dst) && (load64(b + 8) == y) && (load64(b + 16) == x)) {
+                        er = load64(b + 24);
+                        ec = load64(b + 32);
+                    }
+                    i = i + 1;
+                }
+                if (av1_motionfield_get(mf, dst, y, x, 0) != er) { bad = bad + 1; }
+                if (av1_motionfield_get(mf, dst, y, x, 1) != ec) { bad = bad + 1; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        dst = dst + 1;
+    }
+    assert_eq(bad, 0, "mixed: all 7 x 8 x 12 cells, both components, vs the spec port");
+    # a second build is a NEW field (one per frame), equal word for word
+    var mf2 = av1_motion_field_estimation(fh, refs, seq);
+    assert(mf2 != mf, "mixed: every estimation is a fresh field");
+    var nw = (8 * 8 * 12) * 2;
+    var same = 1;
+    var k = 0;
+    while (k < nw) {
+        if (load64(mf2 + AV1MF_FIELD + (k * 8)) != load64(mf + AV1MF_FIELD + (k * 8))) { same = 0; }
+        k = k + 1;
+    }
+    assert_eq(same, 1, "mixed: ...the same field");
     return 0;
 }
 
@@ -2048,6 +2232,7 @@ fn main() {
     test_group("motion_field_estimation (7.9.1/2) — driver + projection (0.7.103)");
     test_motion_field_estimation();
     test_mv_projection_gates();
+    test_motion_field_mixed_refs();
     test_group("temporal scan (7.10.2.5/6) — add_tpl_ref_mv + ZeroMvContext (0.7.104)");
     test_temporal_scan_origin();
     test_temporal_scan_grid();

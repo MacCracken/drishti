@@ -121,6 +121,7 @@ fn av1_upscale_filter_blob(): i64 {
 }
 
 # Upscale_Filter[idx][tap] — the coefficient for subpel phase idx (0..63), tap 0..7.
+# test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_upscale_filter(idx, tap): i64 {
     return load64(av1_upscale_filter_blob() + (((idx * AV1_SUPERRES_FILTER_TAPS) + tap) * 8));
 }
@@ -157,13 +158,39 @@ fn av1_superres_filter_pixel(src, src_w, subpel_x, bit_depth): i64 {
 # starts at mx0 - (1 << SCALE_BITS) (dav1d keeps src_x = -1 and mx = mx0 separately; the
 # combined accumulator += dx is the spec's srcX; scripts/refs/superres_upscale_ref.py asserts the two equal)
 # and steps by dx; each output is one av1_superres_filter_pixel.
+# THE INTERIOR SPAN (spec 7.16's per-tap Clip3( 0, maxX, ... )): an output whose 8 taps base - 3 .. base + 4 all
+# lie in [0, src_w - 1] (base >= 3 and base <= src_w - 5) needs none of the per-tap Clip3s — each is the identity
+# there — so it is computed inline: the filter blob is located once a row, the output's phase row indexed in it,
+# the 8-tap dot product written out on a source pointer, then Round2(sum, 7) as (sum + 64) >>> 7 and Clip1 as the
+# clamp to [0, (1 << bit_depth) - 1]: the same taps, products and roundings as av1_superres_filter_pixel, which
+# still computes the clamped outputs at the row ends. The test is per output, so it holds for any dx. Returns 0,
+# or DR_ERR_OOM when the filter blob cannot be built.
 fn av1_superres_upscale_row(src, src_w, dst, dst_w, dx, mx0, bit_depth): i64 {
+    var flt = av1_upscale_filter_blob();   # Upscale_Filter[64][8] i64; a phase row is 64 bytes
+    if (flt == 0) { return DR_ERR_OOM; }
+    var hi = (1 << bit_depth) - 1;
+    var last = src_w - 5;                  # the largest base whose taps stay inside the row
     var subpel = mx0 - (1 << AV1_SUPERRES_SCALE_BITS);
-    var x = 0;
-    while (x < dst_w) {
-        store64(dst + (x * 8), av1_superres_filter_pixel(src, src_w, subpel, bit_depth));
+    var q = dst;
+    var qe = dst + (dst_w * 8);
+    while (q < qe) {
+        var base = subpel >>> AV1_SUPERRES_SCALE_BITS;   # arithmetic: subpel < 0 at a row's start
+        if ((base >= 3) && (base <= last)) {
+            var f = flt + (((subpel >> AV1_SUPERRES_EXTRA_BITS) & (AV1_SUPERRES_FILTER_SHIFTS - 1)) * 64);
+            var p = src + ((base - AV1_SUPERRES_FILTER_OFFSET) * 8);
+            var s = (load64(f) * load64(p)) + (load64(f + 8) * load64(p + 8)) + (load64(f + 16) * load64(p + 16))
+            + (load64(f + 24) * load64(p + 24)) + (load64(f + 32) * load64(p + 32))
+            + (load64(f + 40) * load64(p + 40)) + (load64(f + 48) * load64(p + 48))
+            + (load64(f + 56) * load64(p + 56));
+            var v = (s + 64) >>> 7;
+            if (v < 0) { v = 0; }
+            if (v > hi) { v = hi; }
+            store64(q, v);
+        } else {
+            store64(q, av1_superres_filter_pixel(src, src_w, subpel, bit_depth));
+        }
         subpel = subpel + dx;
-        x = x + 1;
+        q = q + 8;
     }
     return 0;
 }
@@ -224,13 +251,20 @@ fn av1_superres_upscale_frame(down, up, bit_depth): i64 {
         var srcrow = dr_alloc(srcw * 8);            # srcw i64 samples
         var dstrow = dr_alloc(uw * 8);              # uw i64 samples
         if ((srcrow == 0) || (dstrow == 0)) { return DR_ERR_OOM; }
+        # the rows are copied in and out on row pointers (dr_frame_get / dr_frame_set's load16 / store16)
+        var ds = dr_frame_plane_stride(down, p) * 2;   # row strides, bytes (u16 samples)
+        var us = dr_frame_plane_stride(up, p) * 2;
+        var drow = dr_frame_plane_ptr(down, p);
+        var urow = dr_frame_plane_ptr(up, p);
         var y = 0;
         while (y < h) {
             var x = 0;
-            while (x < srcw) { store64(srcrow + (x * 8), dr_frame_get(down, p, x, y)); x = x + 1; }
-            av1_superres_upscale_row(srcrow, srcw, dstrow, uw, step, mx0, bit_depth);
+            while (x < srcw) { store64(srcrow + (x * 8), load16(drow + (x * 2))); x = x + 1; }
+            if (av1_superres_upscale_row(srcrow, srcw, dstrow, uw, step, mx0, bit_depth) != 0) { return DR_ERR_OOM; }
             x = 0;
-            while (x < uw) { dr_frame_set(up, p, x, y, load64(dstrow + (x * 8))); x = x + 1; }
+            while (x < uw) { store16(urow + (x * 2), load64(dstrow + (x * 8))); x = x + 1; }
+            drow = drow + ds;
+            urow = urow + us;
             y = y + 1;
         }
         p = p + 1;

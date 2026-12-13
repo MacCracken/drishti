@@ -153,6 +153,7 @@ fn av1_subpel_filters_blob(): i64 {
 }
 
 # Subpel_Filters[set][phase][tap] — set 0..5, phase 0..14, tap 0..7 (dav1d convention).
+# test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_subpel_filter(set, phase, tap): i64 {
     return load64(av1_subpel_filters_blob() +
       ((((set * AV1_SUBPEL_PHASES) + phase) * AV1_SUBPEL_TAPS) + tap) * 8);
@@ -389,24 +390,14 @@ fn av1_warp_filter_tbl(): i64 {
     return t;
 }
 # Warped_Filters[offs][tap] — offs 0..192, tap 0..7.
+# test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_warp_filter(offs, tap): i64 {
     return load64(av1_warp_filter_tbl() + (((offs * AV1_WARP_FILTER_TAPS) + tap) * 8));
 }
 # byte address of the 8-tap filter row for a warp offset (offs 0..192).
+# test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_warp_filter_row(offs): i64 {
     return av1_warp_filter_tbl() + ((offs * AV1_WARP_FILTER_TAPS) * 8);
-}
-
-# one 8-tap dot product: sum_k f[k] * src[base + (k-3)*stride], src an i64 sample array,
-# base/stride in ELEMENT units, f a filter-row byte address (av1_mc_subpel_row).
-fn av1_mc_8tap(src, base, stride, f): i64 {
-    var s = 0;
-    var k = 0;
-    while (k < 8) {
-        s = s + (load64(f + (k * 8)) * load64(src + (((base + ((k - 3) * stride))) * 8)));
-        k = k + 1;
-    }
-    return s;
 }
 
 # Subpel_Filters SET selection (spec 7.11.3.4). `filt` is ONE axis's interpolation filter
@@ -460,6 +451,15 @@ fn av1_mc_put_8tap(dst, doff, dstride, src, soff, sstride, w, h, mx, my, filter_
     if (my != 0) {
         fv = av1_mc_subpel_row(av1_mc_filter_set(filter_type >> 2, h), my - 1);
     }
+    # BYTE addresses and strides of the block's (0,0) sample / output (i64 arrays).
+    var sp = src + (soff * 8);
+    var ss = sstride * 8;
+    var dp = dst + (doff * 8);
+    var ds = dstride * 8;
+    var hi = (1 << bit_depth) - 1;   # Clip1's upper bound
+    # Every pass is av1_mc_conv8 with the rounding the old per-sample form applied: Round2(s, n) is
+    # (s + (1 << (n - 1))) >>> n for the n >= 2 used here, Clip1 the clamp to [0, hi], and a compound
+    # intermediate (no Clip1) the clamp to the AV1_MC_NOCLIP bounds, which no sum reaches.
     if ((fh != 0) && (fv != 0)) {
         # 2-pass: horizontal into mid[(h+7) x w] (rows from src -3..h+3), then vertical.
         # The mid buffer comes from a lazily-built PERSISTENT module-global scratch, not a
@@ -469,75 +469,111 @@ fn av1_mc_put_8tap(dst, doff, dstride, src, soff, sstride, w, h, mx, my, filter_
         # fully writes the (h+7)*w cells it then reads.
         var mid = av1_mc_mid_scratch();
         if (mid == 0) { return DR_ERR_OOM; }
-        var r = 0;
-        while (r < (h + 7)) {
-            var x = 0;
-            while (x < w) {
-                var hs = av1_mc_8tap(src, (soff + ((r - 3) * sstride)) + x, 1, fh);
-                store64(mid + (((r * w) + x) * 8), av1_round2(hs, 6 - ib));
-                x = x + 1;
-            }
-            r = r + 1;
-        }
-        r = 0;
-        while (r < h) {
-            var x = 0;
-            while (x < w) {
-                var vs = av1_mc_8tap(mid, ((r + 3) * w) + x, w, fv);
-                var o2 = dr_clip1(av1_round2(vs, 6 + ib), bit_depth);
-                if (compound != 0) { o2 = av1_round2(vs, 6); }
-                store64(dst + (((doff + (r * dstride)) + x) * 8), o2);
-                x = x + 1;
-            }
-            r = r + 1;
+        var ms = w * 8;   # mid row stride, bytes
+        # mid[r][x] = Round2(H dot at source row r - 3, 6 - ib)
+        av1_mc_conv8(mid, ms, sp - (3 * ss), ss, 8, w, h + 7, fh, 1 << (5 - ib), 6 - ib,
+          AV1_MC_NOCLIP_LO, AV1_MC_NOCLIP_HI);
+        # out[r][x] from mid rows r..r+7 (centre row r + 3): Clip1(Round2(vs, 6 + ib)), compound Round2(vs, 6)
+        if (compound != 0) {
+            av1_mc_conv8(dp, ds, mid + (3 * ms), ms, ms, w, h, fv, 32, 6, AV1_MC_NOCLIP_LO, AV1_MC_NOCLIP_HI);
+        } else {
+            av1_mc_conv8(dp, ds, mid + (3 * ms), ms, ms, w, h, fv, 1 << (5 + ib), 6 + ib, 0, hi);
         }
         return DR_OK;
     }
     if (fh != 0) {
-        # horizontal only.
-        var r = 0;
-        while (r < h) {
-            var x = 0;
-            while (x < w) {
-                var hs = av1_mc_8tap(src, (soff + (r * sstride)) + x, 1, fh);
-                var oh = dr_clip1((hs + irnd) >>> 6, bit_depth);
-                if (compound != 0) { oh = av1_round2(hs, 6 - ib); }
-                store64(dst + (((doff + (r * dstride)) + x) * 8), oh);
-                x = x + 1;
-            }
-            r = r + 1;
+        # horizontal only: Clip1((hs + irnd) >> 6) (dav1d's form), compound Round2(hs, 6 - ib).
+        if (compound != 0) {
+            av1_mc_conv8(dp, ds, sp, ss, 8, w, h, fh, 1 << (5 - ib), 6 - ib, AV1_MC_NOCLIP_LO, AV1_MC_NOCLIP_HI);
+        } else {
+            av1_mc_conv8(dp, ds, sp, ss, 8, w, h, fh, irnd, 6, 0, hi);
         }
         return DR_OK;
     }
     if (fv != 0) {
-        # vertical only.
-        var r = 0;
-        while (r < h) {
-            var x = 0;
-            while (x < w) {
-                var vs = av1_mc_8tap(src, (soff + (r * sstride)) + x, sstride, fv);
-                var ov = dr_clip1(av1_round2(vs, 6), bit_depth);
-                if (compound != 0) { ov = av1_round2(vs, 6 - ib); }
-                store64(dst + (((doff + (r * dstride)) + x) * 8), ov);
-                x = x + 1;
-            }
-            r = r + 1;
+        # vertical only: Clip1(Round2(vs, 6)), compound Round2(vs, 6 - ib).
+        if (compound != 0) {
+            av1_mc_conv8(dp, ds, sp, ss, ss, w, h, fv, 1 << (5 - ib), 6 - ib, AV1_MC_NOCLIP_LO, AV1_MC_NOCLIP_HI);
+        } else {
+            av1_mc_conv8(dp, ds, sp, ss, ss, w, h, fv, 32, 6, 0, hi);
         }
         return DR_OK;
     }
     # integer position: copy the block (compound: the intermediate is pixel << ib).
+    var sh = 0;
+    if (compound != 0) { sh = ib; }
     var r = 0;
     while (r < h) {
-        var x = 0;
-        while (x < w) {
-            var oi = load64(src + (((soff + (r * sstride)) + x) * 8));
-            if (compound != 0) { oi = oi << ib; }
-            store64(dst + (((doff + (r * dstride)) + x) * 8), oi);
-            x = x + 1;
+        var p = sp;
+        var q = dp;
+        var qe = dp + (w * 8);
+        while (q < qe) {
+            store64(q, load64(p) << sh);
+            p = p + 8;
+            q = q + 8;
         }
+        sp = sp + ss;
+        dp = dp + ds;
         r = r + 1;
     }
     return DR_OK;
+}
+
+# The clamp bounds av1_mc_conv8 (and the warp kernel's vertical pass) take for an UNCLIPPED (compound intermediate)
+# pass: +-2^62. Every sum rounded is far inside: |sample| < 2^12, a halved subpel row's taps sum in magnitude to
+# < 2^7 (a Warped_Filters row's to < 2^8), and the 2-pass mid values are < 2^17, so |sum| < 2^25 — the clamp never
+# fires and the pass is the plain Round2 it replaces.
+enum Av1McNoClip {
+    AV1_MC_NOCLIP_HI = 4611686018427387904;   # 1 << 62
+}
+var AV1_MC_NOCLIP_LO = 0 - 4611686018427387904;   # -(1 << 62); enums reject a negative literal
+
+# av1_mc_conv8 — one pass of the spec 7.11.3.4 sub-sample interpolation, on either axis, the hot loop of
+# av1_mc_put_8tap: for r < h and c < w,
+#   out[r][c] = Clip3(lo, hi, (sum_{k=0..7} f[k] * in[r][c + (k - 3) * step] + rnd) >>> sh)
+# `out` / `in` are the BYTE addresses of sample (0, 0) of i64 arrays, ostride / istride their BYTE row strides, and
+# `step` the BYTE distance from one tap to the next: 8 filters along a row (horizontal), istride down a column
+# (vertical). `f` is a filter row's byte address (av1_mc_subpel_row). The 8 taps are loaded into locals once a call
+# and the dot product is written out on a row pointer: the same products and sum as av1_mc_8tap's loop. With
+# rnd = 1 << (sh - 1) the shift is the spec's Round2(sum, sh), with lo = 0 and hi = (1 << BitDepth) - 1 the clamp
+# is Clip1, and the AV1_MC_NOCLIP bounds make it a no-op (the compound intermediate). Returns 0.
+fn av1_mc_conv8(dst, ostride, src, istride, step, w, h, f, rnd, sh, lo, hi): i64 {
+    var f0 = load64(f);
+    var f1 = load64(f + 8);
+    var f2 = load64(f + 16);
+    var f3 = load64(f + 24);
+    var f4 = load64(f + 32);
+    var f5 = load64(f + 40);
+    var f6 = load64(f + 48);
+    var f7 = load64(f + 56);
+    var o2 = 2 * step;          # tap offsets from tap 0, bytes
+    var o3 = 3 * step;
+    var o4 = 4 * step;
+    var o5 = 5 * step;
+    var o6 = 6 * step;
+    var o7 = 7 * step;
+    var srow = src - o3;        # tap 0 of the row's first output
+    var drow = dst;
+    var r = 0;
+    while (r < h) {
+        var p = srow;
+        var q = drow;
+        var qe = drow + (w * 8);
+        while (q < qe) {
+            var s = (f0 * load64(p)) + (f1 * load64(p + step)) + (f2 * load64(p + o2)) + (f3 * load64(p + o3))
+            + (f4 * load64(p + o4)) + (f5 * load64(p + o5)) + (f6 * load64(p + o6)) + (f7 * load64(p + o7));
+            var v = (s + rnd) >>> sh;
+            if (v < lo) { v = lo; }
+            if (v > hi) { v = hi; }
+            store64(q, v);
+            p = p + 8;
+            q = q + 8;
+        }
+        srow = srow + istride;
+        drow = drow + ostride;
+        r = r + 1;
+    }
+    return 0;
 }
 
 # ================================================================
@@ -654,51 +690,86 @@ fn av1_mc_put_8tap_scaled(out, doff, dstride, ref, plane, startx, starty, stepx,
     if (inter_h > AV1_MC_MAX_MID) { return DR_ERR_BOUNDS; }   # defence in depth
     var hset = av1_mc_filter_set(filt_x, w);
     var vset = av1_mc_filter_set(filt_y, h);
+    # The passes walk row pointers. Phase ph's filter row (av1_mc_subpel_row(set, ph - 1)) is the set's base row plus
+    # ph * 64 bytes less one row; Round2(s, n) is (s + (1 << (n - 1))) >>> n for the n >= 2 used here and Clip1 the
+    # clamp to [0, (1 << bit_depth) - 1]. A horizontal output whose 8 taps sx0 - 3 .. sx0 + 4 all lie in [0, lastX]
+    # needs none of the per-tap Clip3s — each is the identity there — so it is computed straight off the reference
+    # row; the rest keep av1_mc_8tap_clipped. A vertical output row has ONE phase for all its columns, so it is one
+    # av1_mc_conv8 row. The same samples, products, sums and roundings as the per-sample form.
+    var hb = av1_mc_subpel_row(hset, 0) - 64;
+    var vb = av1_mc_subpel_row(vset, 0) - 64;
+    var pbase = dr_frame_plane_ptr(ref, plane);
+    var pst = dr_frame_plane_stride(ref, plane) * 2;   # reference row stride, bytes (u16 samples)
+    var hrnd = 1 << (5 - ib);
+    var hsh = 6 - ib;
 
     # ---- horizontal pass: intermediate[inter_h][w], source rows (starty >> 10) + r - 3 ----
+    var q = mid;
     var r = 0;
     while (r < inter_h) {
         var sy = av1_clip3(0, lasty, ((starty >>> AV1_SCALE_SUBPEL_BITS) + r) - 3);
-        var c = 0;
-        while (c < w) {
-            var p = startx + (stepx * c);
+        var srow = pbase + (sy * pst);
+        var p = startx;
+        var qe = q + (w * 8);
+        while (q < qe) {
             var ph = (p >>> 6) & AV1_SUBPEL_MASK;
             var sx0 = p >>> AV1_SCALE_SUBPEL_BITS;
             var v = 0;
             if (ph == 0) {
-                v = dr_frame_get(ref, plane, av1_clip3(0, lastx, sx0), sy) << ib;
+                v = load16(srow + (av1_clip3(0, lastx, sx0) * 2)) << ib;
             } else {
-                v = av1_round2(av1_mc_8tap_clipped(ref, plane, sy, sx0, lastx,
-                    av1_mc_subpel_row(hset, ph - 1)), 6 - ib);
+                var f = hb + (ph * 64);
+                if ((sx0 >= 3) && (sx0 <= (lastx - 4))) {
+                    var sp = srow + ((sx0 - 3) * 2);
+                    var hs = (load64(f) * load16(sp)) + (load64(f + 8) * load16(sp + 2))
+                    + (load64(f + 16) * load16(sp + 4)) + (load64(f + 24) * load16(sp + 6))
+                    + (load64(f + 32) * load16(sp + 8)) + (load64(f + 40) * load16(sp + 10))
+                    + (load64(f + 48) * load16(sp + 12)) + (load64(f + 56) * load16(sp + 14));
+                    v = (hs + hrnd) >>> hsh;
+                } else {
+                    v = av1_round2(av1_mc_8tap_clipped(ref, plane, sy, sx0, lastx, f), hsh);
+                }
             }
-            store64(mid + (((r * w) + c) * 8), v);
-            c = c + 1;
+            store64(q, v);
+            p = p + stepx;
+            q = q + 8;
         }
         r = r + 1;
     }
 
     # ---- vertical pass: only the FRACTIONAL part of starty is used here, because its
     # integer part was already consumed as the horizontal pass's row origin. ----
+    var ms = w * 8;                       # intermediate row stride, bytes
+    var ds = dstride * 8;                 # output row stride, bytes
+    var drow = out + (doff * 8);
+    var hi = (1 << bit_depth) - 1;
+    var irnd = 1 << (ib - 1);
     r = 0;
     while (r < h) {
-        var p = (starty & 1023) + (stepy * r);
-        var ph = (p >>> 6) & AV1_SUBPEL_MASK;
-        var row = p >>> AV1_SCALE_SUBPEL_BITS;
-        var c = 0;
-        while (c < w) {
-            var o = 0;
-            if (ph == 0) {
-                var m = load64(mid + ((((row + 3) * w) + c) * 8));
-                o = m;
-                if (compound == 0) { o = dr_clip1(av1_round2(m, ib), bit_depth); }
-            } else {
-                var vs = av1_mc_8tap(mid, ((row + 3) * w) + c, w, av1_mc_subpel_row(vset, ph - 1));
-                o = av1_round2(vs, 6);
-                if (compound == 0) { o = dr_clip1(av1_round2(vs, 6 + ib), bit_depth); }
+        var p2 = (starty & 1023) + (stepy * r);
+        var ph2 = (p2 >>> 6) & AV1_SUBPEL_MASK;
+        var mrow = mid + (((p2 >>> AV1_SCALE_SUBPEL_BITS) + 3) * ms);   # the centre row
+        if (ph2 == 0) {
+            var c = 0;
+            while (c < w) {
+                var m = load64(mrow + (c * 8));
+                if (compound == 0) {
+                    m = (m + irnd) >>> ib;
+                    if (m < 0) { m = 0; }
+                    if (m > hi) { m = hi; }
+                }
+                store64(drow + (c * 8), m);
+                c = c + 1;
             }
-            store64(out + (((doff + (r * dstride)) + c) * 8), o);
-            c = c + 1;
+        } else {
+            var fv = vb + (ph2 * 64);
+            if (compound != 0) {
+                av1_mc_conv8(drow, ds, mrow, ms, ms, w, 1, fv, 32, 6, AV1_MC_NOCLIP_LO, AV1_MC_NOCLIP_HI);
+            } else {
+                av1_mc_conv8(drow, ds, mrow, ms, ms, w, 1, fv, 1 << (5 + ib), 6 + ib, 0, hi);
+            }
         }
+        drow = drow + ds;
         r = r + 1;
     }
     return DR_OK;
@@ -718,44 +789,80 @@ fn av1_mc_put_8tap_scaled(out, doff, dstride, ref, plane, startx, starty, stepx,
 # 2 (12-bit). The kernel does NO Clip3 of source coords — it trusts the caller's emu_edge gather
 # (it reads rows/cols dy-3..dy+11 / dx-3..dx+11). Standalone-verified like av1_mc_put_8tap; the
 # mx/my derivation, the 8x8 sub-block loop and the emu_edge gather are av1_warp_pred_gen's (below).
-# Returns DR_OK / DR_ERR_OOM (the shared mid scratch).
+# The loops walk row pointers and write each 8-tap dot product out against the output's own filter row
+# (Warped_Filters[offs], offs = 64 + Round2(tmx, 10), the row pointer formed once an output); Round2 is
+# (s + (1 << (n - 1))) >>> n for the n >= 3 used here and Clip1 the clamp to [0, (1 << BitDepth) - 1] — the same
+# products, sums and roundings as the av1_mc_8tap / av1_round2 / dr_clip1 calls they replace.
+# Returns DR_OK / DR_ERR_OOM (the shared mid scratch or the filter table).
 fn av1_warp_affine_8x8(dst, doff, dstride, src, soff, sstride,
   alpha, beta, gamma, delta, mx, my, bit_depth, compound): i64 {
     var ib = 4;
     if (bit_depth == 12) { ib = 2; }
     var mid = av1_mc_mid_scratch();         # 15*8 signed intermediates fit easily
     if (mid == 0) { return DR_ERR_OOM; }
+    var tbl = av1_warp_filter_tbl();        # Warped_Filters[193][8] i64; a row is 64 bytes
+    if (tbl == 0) { return DR_ERR_OOM; }
+    # ---- horizontal: mid[r][c] = Round2(sum_k Warped_Filters[offs][k] * src[r - 3][c + k - 3], 7 - ib) ----
+    var hrnd = 1 << (6 - ib);
+    var hsh = 7 - ib;
+    var ss = sstride * 8;                   # source row stride, bytes
+    var srow = (src + ((soff - (3 * sstride)) * 8)) - 24;   # tap 0 of output (0, 0): source (-3, -3)
+    var q = mid;
     var r = 0;
     while (r < 15) {
         var tmx = mx + (beta * r);
-        var c = 0;
-        while (c < 8) {
-            var offs = 64 + av1_round2(tmx, 10);
-            var base = (soff + ((r - 3) * sstride)) + c;
-            var hs = av1_mc_8tap(src, base, 1, av1_warp_filter_row(offs));
-            store64(mid + (((r * 8) + c) * 8), av1_round2(hs, 7 - ib));
+        var p = srow;
+        var qe = q + 64;
+        while (q < qe) {
+            var f = tbl + ((64 + ((tmx + 512) >>> 10)) * 64);
+            var s = (load64(f) * load64(p)) + (load64(f + 8) * load64(p + 8)) + (load64(f + 16) * load64(p + 16))
+            + (load64(f + 24) * load64(p + 24)) + (load64(f + 32) * load64(p + 32))
+            + (load64(f + 40) * load64(p + 40)) + (load64(f + 48) * load64(p + 48))
+            + (load64(f + 56) * load64(p + 56));
+            store64(q, (s + hrnd) >>> hsh);
             tmx = tmx + alpha;
-            c = c + 1;
+            p = p + 8;
+            q = q + 8;
         }
+        srow = srow + ss;
         r = r + 1;
     }
+    # ---- vertical: taps over mid rows r..r+7 (the output row r's centre is mid row r + 3) ----
+    # single-ref: Clip1(Round2(vs, 7+ib)) = final pixel. compound (spec 7.11.3.5 isCompound==1,
+    # 3-source confirmed): Round2(vs, 7) NO Clip1 -> a bit_depth+ib intermediate byte-identical in
+    # scale to compound put_8tap's Round2(vs, 6), so the SAME combine consumes it.
+    var vsh = 7 + ib;
+    var lo = 0;
+    var hi = (1 << bit_depth) - 1;
+    if (compound != 0) {
+        vsh = 7;
+        lo = AV1_MC_NOCLIP_LO;
+        hi = AV1_MC_NOCLIP_HI;
+    }
+    var vrnd = 1 << (vsh - 1);
+    var ds = dstride * 8;                   # output row stride, bytes
+    var drow = dst + (doff * 8);
     r = 0;
     while (r < 8) {
         var tmy = my + (delta * r);
-        var c2 = 0;
-        while (c2 < 8) {
-            var offs2 = 64 + av1_round2(tmy, 10);
-            var base2 = (((r + 3) * 8) + c2);
-            var vs = av1_mc_8tap(mid, base2, 8, av1_warp_filter_row(offs2));
-            # single-ref: Clip1(Round2(vs, 7+ib)) = final pixel. compound (spec 7.11.3.5 isCompound==1,
-            # 3-source confirmed): Round2(vs, 7) NO Clip1 -> a bit_depth+ib intermediate byte-identical in
-            # scale to compound put_8tap's Round2(vs, 6), so the SAME combine consumes it.
-            var ov = dr_clip1(av1_round2(vs, 7 + ib), bit_depth);
-            if (compound != 0) { ov = av1_round2(vs, 7); }
-            store64(dst + (((doff + (r * dstride)) + c2) * 8), ov);
+        var p2 = mid + (r * 64);            # mid row r, column 0
+        var q2 = drow;
+        var qe2 = drow + 64;
+        while (q2 < qe2) {
+            var f2 = tbl + ((64 + ((tmy + 512) >>> 10)) * 64);
+            var vs = (load64(f2) * load64(p2)) + (load64(f2 + 8) * load64(p2 + 64))
+            + (load64(f2 + 16) * load64(p2 + 128)) + (load64(f2 + 24) * load64(p2 + 192))
+            + (load64(f2 + 32) * load64(p2 + 256)) + (load64(f2 + 40) * load64(p2 + 320))
+            + (load64(f2 + 48) * load64(p2 + 384)) + (load64(f2 + 56) * load64(p2 + 448));
+            var ov = (vs + vrnd) >>> vsh;
+            if (ov < lo) { ov = lo; }
+            if (ov > hi) { ov = hi; }
+            store64(q2, ov);
             tmy = tmy + gamma;
-            c2 = c2 + 1;
+            p2 = p2 + 8;
+            q2 = q2 + 8;
         }
+        drow = drow + ds;
         r = r + 1;
     }
     return DR_OK;
@@ -829,6 +936,56 @@ fn av1_mc_emu_edge(bw, bh, iw, ih, x, y, dst, doff, dstride, ref, roff, rstride)
         by = by + 1;
     }
     return DR_OK;
+}
+
+# av1_mc_copy_u16 — copy a w x h block of u16 frame samples (`src`, BYTE row stride ss) into an i64 array (`dst`,
+# BYTE row stride ds): the frame-to-scratch format copy, dr_frame_get's load16 walked on row pointers. Returns 0.
+fn av1_mc_copy_u16(dst, ds, src, ss, w, h): i64 {
+    var srow = src;
+    var drow = dst;
+    var r = 0;
+    while (r < h) {
+        var p = srow;
+        var q = drow;
+        var qe = drow + (w * 8);
+        while (q < qe) {
+            store64(q, load16(p));
+            p = p + 2;
+            q = q + 8;
+        }
+        srow = srow + ss;
+        drow = drow + ds;
+        r = r + 1;
+    }
+    return 0;
+}
+
+# av1_mc_gather — the spec 7.11.3.4 reference read for a gw x gh window at plane coords (gx, gy):
+#   Av1_McGather[r][c] (row stride gw) = ref[plane][Clip3(0, ph - 1, gy + r)][Clip3(0, pw - 1, gx + c)],
+# pw x ph the read extent (the visible plane, or intra block copy's MI grid; never past the allocation). The
+# driver copies the exact clamped read range [rx0..rx1] x [ry0..ry1] to Av1_McRect and lets av1_mc_emu_edge
+# replicate it outward — clamping to that rect's edges is pixel-identical to the spec's per-sample plane clamp,
+# because the rect endpoints ARE the clamped extremes of the wanted window. A window INSIDE the extent is copied
+# straight from the plane rows instead: there every Clip3 is the identity, the rect is the window itself and
+# emu_edge's left / right / top / bottom bands are all 0, so emu_edge would be a plain copy of it — exact.
+# Returns 0.
+fn av1_mc_gather(ref, plane, pw, ph, gx, gy, gw, gh): i64 {
+    var base = dr_frame_plane_ptr(ref, plane);
+    var rs = dr_frame_plane_stride(ref, plane) * 2;   # plane row stride, bytes (u16 samples)
+    # overflow-safe: the bounds are formed by subtraction (gw, gh <= AV1_MC_MAX_GATHER, pw, ph <= 16384)
+    if ((gx >= 0) && (gy >= 0) && (gx <= (pw - gw)) && (gy <= (ph - gh))) {
+        av1_mc_copy_u16(Av1_McGather, gw * 8, (base + (gy * rs)) + (gx * 2), rs, gw, gh);
+        return 0;
+    }
+    var rx0 = av1_clip3(0, pw - 1, gx);
+    var rx1 = av1_clip3(0, pw - 1, (gx + gw) - 1);
+    var ry0 = av1_clip3(0, ph - 1, gy);
+    var ry1 = av1_clip3(0, ph - 1, (gy + gh) - 1);
+    var rw = (rx1 - rx0) + 1;
+    var rh = (ry1 - ry0) + 1;
+    av1_mc_copy_u16(Av1_McRect, rw * 8, (base + (ry0 * rs)) + (rx0 * 2), rs, rw, rh);
+    av1_mc_emu_edge(gw, gh, rw, rh, gx - rx0, gy - ry0, Av1_McGather, 0, gw, Av1_McRect, 0, rw);
+    return 0;
 }
 
 # ================================================================
@@ -1132,22 +1289,7 @@ fn av1_mc_pred_core_ext(out, dst, ref, plane, x, y, w, h, mv_row, mv_col, filt_x
     var gy = iy - (3 * nv);
     var gh = h + (7 * nv);
     # ---- 7.11.3.4 gather: exact clamped read range, format-copied, emu_edge-extended ----
-    var rx0 = av1_clip3(0, pw - 1, gx);
-    var rx1 = av1_clip3(0, pw - 1, (gx + gw) - 1);
-    var ry0 = av1_clip3(0, ph - 1, gy);
-    var ry1 = av1_clip3(0, ph - 1, (gy + gh) - 1);
-    var rw = (rx1 - rx0) + 1;
-    var rh = (ry1 - ry0) + 1;
-    var rr = 0;
-    while (rr < rh) {
-        var rc = 0;
-        while (rc < rw) {
-            store64(Av1_McRect + (((rr * rw) + rc) * 8), dr_frame_get(ref, plane, rx0 + rc, ry0 + rr));
-            rc = rc + 1;
-        }
-        rr = rr + 1;
-    }
-    av1_mc_emu_edge(gw, gh, rw, rh, gx - rx0, gy - ry0, Av1_McGather, 0, gw, Av1_McRect, 0, rw);
+    av1_mc_gather(ref, plane, pw, ph, gx, gy, gw, gh);
     # ---- put_8tap: block top-left sits (3*nv, 3*nh) into the padded gather ----
     return av1_mc_put_8tap(out, 0, w, Av1_McGather, ((3 * nv) * gw) + (3 * nh), gw,
       w, h, fx, fy, filt_x | (filt_y << 2), bd, compound);
@@ -1163,16 +1305,31 @@ fn av1_mc_pred_block_ext(dst, ref, plane, x, y, w, h, mv_row, mv_col, filt_x, fi
     var e = av1_mc_pred_core_ext(Av1_McOut, dst, ref, plane, x, y, w, h, mv_row, mv_col,
       filt_x, filt_y, 0, clamp_w, clamp_h);
     if (e != DR_OK) { return e; }
+    av1_mc_store_u16(dst, plane, x, y, w, h, Av1_McOut);
+    return DR_OK;
+}
+# av1_mc_store_u16 — write a w x h block of i64 samples (`src`, row stride w) into frame `f`'s plane at (x, y): the
+# non-compound write-back, dr_frame_set's store16 walked on row pointers. The caller has bounded the block inside
+# the plane's allocation (av1_mc_pred_core_ext). Returns 0.
+fn av1_mc_store_u16(f, plane, x, y, w, h, src): i64 {
+    var fs = dr_frame_plane_stride(f, plane) * 2;   # plane row stride, bytes (u16 samples)
+    var drow = (dr_frame_plane_ptr(f, plane) + (y * fs)) + (x * 2);
+    var srow = src;
     var r = 0;
     while (r < h) {
-        var c = 0;
-        while (c < w) {
-            dr_frame_set(dst, plane, x + c, y + r, load64(Av1_McOut + (((r * w) + c) * 8)));
-            c = c + 1;
+        var p = srow;
+        var q = drow;
+        var qe = drow + (w * 2);
+        while (q < qe) {
+            store16(q, load64(p));
+            p = p + 8;
+            q = q + 2;
         }
+        srow = srow + (w * 8);
+        drow = drow + fs;
         r = r + 1;
     }
-    return DR_OK;
+    return 0;
 }
 # av1_mc_out_buf — hand the driver's filtered-output scratch (Av1_McOut, <=128x128 i64, stride = the w
 # passed to av1_mc_pred_core) to the OBMC path (av1_intertile), which MC's each neighbour overlap into it
@@ -1225,6 +1382,8 @@ fn av1_warp_pred_gen(dst, ref, plane, x, y, w, h, wm, out_buf, out_stride, compo
         return DR_ERR_BOUNDS;
     }
     if (av1_mc_drv_scratch() != DR_OK) { return DR_ERR_OOM; }
+    var dpp = dr_frame_plane_ptr(dst, plane);       # the frame write-back's plane origin (u16 samples)
+    var dps = dr_frame_plane_stride(dst, plane);    # its row stride, samples
     var m0 = av1_warp_model_param(wm, 0);
     var m1 = av1_warp_model_param(wm, 1);
     var m2 = av1_warp_model_param(wm, 2);
@@ -1258,43 +1417,41 @@ fn av1_warp_pred_gen(dst, ref, plane, x, y, w, h, wm, out_buf, out_stride, compo
             var sy4 = y4 & 65535;
             var mx = ((sx4 - (4 * alpha)) - (7 * beta)) & (0 - 64);     # ~0x3f = -64
             var my = ((sy4 - (4 * gamma)) - (4 * delta)) & (0 - 64);
-            # ---- gather the 15x15 padded reference block at (ix4-7, iy4-7) ----
-            var gx = ix4 - 7;
-            var gy = iy4 - 7;
-            var rx0 = av1_clip3(0, pw - 1, gx);
-            var rx1 = av1_clip3(0, pw - 1, gx + 14);
-            var ry0 = av1_clip3(0, ph - 1, gy);
-            var ry1 = av1_clip3(0, ph - 1, gy + 14);
-            var rw = (rx1 - rx0) + 1;
-            var rh = (ry1 - ry0) + 1;
-            var rr = 0;
-            while (rr < rh) {
-                var rc = 0;
-                while (rc < rw) {
-                    store64(Av1_McRect + (((rr * rw) + rc) * 8),
-                      dr_frame_get(ref, plane, rx0 + rc, ry0 + rr));
-                    rc = rc + 1;
-                }
-                rr = rr + 1;
-            }
-            av1_mc_emu_edge(15, 15, rw, rh, gx - rx0, gy - ry0, Av1_McGather, 0, 15, Av1_McRect, 0, rw);
+            # ---- gather the 15x15 padded reference block at (ix4-7, iy4-7) (clamped, 7.11.3.5) ----
+            av1_mc_gather(ref, plane, pw, ph, ix4 - 7, iy4 - 7, 15, 15);
             var e = av1_warp_affine_8x8(Av1_McWarp8, 0, 8, Av1_McGather, (3 * 15) + 3, 15,
               alpha, beta, gamma, delta, mx, my, bd, compound);
             if (e != DR_OK) { return e; }
-            # ---- write-back, cropped to the block (4x4 chroma / non-multiple-of-8) ----
-            var r2 = 0;
-            while ((r2 < 8) && ((irow + r2) < (y + h))) {
-                var c2 = 0;
-                while ((c2 < 8) && ((jcol + c2) < (x + w))) {
-                    var wv = load64(Av1_McWarp8 + (((r2 * 8) + c2) * 8));
-                    if (out_buf == 0) {
-                        dr_frame_set(dst, plane, jcol + c2, irow + r2, wv);
-                    } else {
-                        store64(out_buf + ((((((irow + r2) - y) * out_stride) + (jcol + c2)) - x) * 8), wv);
+            # ---- write-back, cropped to the block (4x4 chroma / non-multiple-of-8): rows
+            # irow .. min(irow + 8, y + h) - 1, cols jcol .. min(jcol + 8, x + w) - 1, on row pointers ----
+            var nr = (y + h) - irow;
+            if (nr > 8) { nr = 8; }
+            var nc = (x + w) - jcol;
+            if (nc > 8) { nc = 8; }
+            if (out_buf == 0) {
+                var dpr = dpp + (((irow * dps) + jcol) * 2);
+                var r2 = 0;
+                while (r2 < nr) {
+                    var c2 = 0;
+                    while (c2 < nc) {
+                        store16(dpr + (c2 * 2), load64(Av1_McWarp8 + (((r2 * 8) + c2) * 8)));
+                        c2 = c2 + 1;
                     }
-                    c2 = c2 + 1;
+                    dpr = dpr + (dps * 2);
+                    r2 = r2 + 1;
                 }
-                r2 = r2 + 1;
+            } else {
+                var obr = out_buf + (((((irow - y) * out_stride) + jcol) - x) * 8);
+                var r3 = 0;
+                while (r3 < nr) {
+                    var c3 = 0;
+                    while (c3 < nc) {
+                        store64(obr + (c3 * 8), load64(Av1_McWarp8 + (((r3 * 8) + c3) * 8)));
+                        c3 = c3 + 1;
+                    }
+                    obr = obr + (out_stride * 8);
+                    r3 = r3 + 1;
+                }
             }
             jcol = jcol + 8;
         }
@@ -1610,16 +1767,22 @@ fn av1_wedge_mask_build(sub_size, wedge_idx, wedge_sign, fill_w, fill_h): i64 {
     var flip = 0;
     if (avg < 32) { flip = 1; }
     var inv = wedge_sign ^ flip;
+    # the fill on row pointers (master row stride 64 i64 = 512 bytes), the inversion chosen once a call: the same
+    # raw / 64 - raw values as the per-sample form.
+    var srow = base + (((yoff * 64) + xoff) * 8);
+    var drow = Av1_McMask;
     var r = 0;
     while (r < fill_h) {
-        var c = 0;
-        while (c < fill_w) {
-            var raw = load64(base + ((((yoff + r) * 64) + (xoff + c)) * 8));
-            var mv = raw;
-            if (inv != 0) { mv = 64 - raw; }
-            store64(Av1_McMask + (((r * fill_w) + c) * 8), mv);
-            c = c + 1;
+        var p = srow;
+        var q = drow;
+        var qe = drow + (fill_w * 8);
+        if (inv != 0) {
+            while (q < qe) { store64(q, 64 - load64(p)); p = p + 8; q = q + 8; }
+        } else {
+            while (q < qe) { store64(q, load64(p)); p = p + 8; q = q + 8; }
         }
+        srow = srow + 512;
+        drow = drow + (fill_w * 8);
         r = r + 1;
     }
     Av1_McMaskW = fill_w;
@@ -1804,6 +1967,7 @@ fn av1_mc_pred_interintra_w(dst, ref, plane, x, y, w, h, mv_row, mv_col, filt_x,
     return DR_OK;
 }
 # av1_mc_pred_interintra — the translation-inter form (no warp), the common case.
+# test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_mc_pred_interintra(dst, ref, plane, x, y, w, h, mv_row, mv_col, filt_x, filt_y,
   ii_mode, is_wedge, wedge_idx, sub_size, have_l, have_u, mi_cols, mi_rows): i64 {
     return av1_mc_pred_interintra_w(dst, ref, plane, x, y, w, h, mv_row, mv_col, filt_x, filt_y,
@@ -1860,6 +2024,12 @@ fn av1_mc_pred_compound(dst, ref0, ref1, plane, x, y, w, h, mv0_row, mv0_col, mv
             msx = dr_frame_subx(dst);
             msy = dr_frame_suby(dst);
         }
+        # Clip1(Round2(ms, ib + 6)) written on row pointers: Round2 is (ms + (1 << (ib + 5))) >>> (ib + 6)
+        # and Clip1 the clamp to [0, hi], as the av1_round2 / dr_clip1 / dr_frame_set calls they replace.
+        var mrnd = 1 << (ib + 5);
+        var mhi = (1 << bd) - 1;
+        var mfs = dr_frame_plane_stride(dst, plane) * 2;   # plane row stride, bytes (u16 samples)
+        var mrow = (dr_frame_plane_ptr(dst, plane) + (y * mfs)) + (x * 2);
         var mr = 0;
         while (mr < h) {
             var mc = 0;
@@ -1867,22 +2037,39 @@ fn av1_mc_pred_compound(dst, ref0, ref1, plane, x, y, w, h, mv0_row, mv0_col, mv
                 var m = av1_diffwtd_mask_at(mr, mc, msx, msy);
                 var mk = ((mr * w) + mc) * 8;
                 var ms = (load64(Av1_McTmp + mk) * m) + (load64(Av1_McOut + mk) * (64 - m));
-                dr_frame_set(dst, plane, x + mc, y + mr, dr_clip1(av1_round2(ms, ib + 6), bd));
+                var mv = (ms + mrnd) >>> (ib + 6);
+                if (mv < 0) { mv = 0; }
+                if (mv > mhi) { mv = mhi; }
+                store16(mrow + (mc * 2), mv);
                 mc = mc + 1;
             }
+            mrow = mrow + mfs;
             mr = mr + 1;
         }
         return DR_OK;
     }
+    # Clip1(Round2(t0 * fwd + t1 * bck, ib + 4)) on row pointers (Round2 / Clip1 written out, as above).
+    var rnd = 1 << (ib + 3);
+    var sh = ib + 4;
+    var hi = (1 << bd) - 1;
+    var fs = dr_frame_plane_stride(dst, plane) * 2;   # plane row stride, bytes (u16 samples)
+    var drow = (dr_frame_plane_ptr(dst, plane) + (y * fs)) + (x * 2);
+    var p0 = Av1_McTmp;
+    var p1 = Av1_McOut;
     var r = 0;
     while (r < h) {
-        var c = 0;
-        while (c < w) {
-            var s = (load64(Av1_McTmp + (((r * w) + c) * 8)) * fwd)
-            + (load64(Av1_McOut + (((r * w) + c) * 8)) * bck);
-            dr_frame_set(dst, plane, x + c, y + r, dr_clip1(av1_round2(s, ib + 4), bd));
-            c = c + 1;
+        var q = drow;
+        var qe = drow + (w * 2);
+        while (q < qe) {
+            var v = (((load64(p0) * fwd) + (load64(p1) * bck)) + rnd) >>> sh;
+            if (v < 0) { v = 0; }
+            if (v > hi) { v = hi; }
+            store16(q, v);
+            p0 = p0 + 8;
+            p1 = p1 + 8;
+            q = q + 2;
         }
+        drow = drow + fs;
         r = r + 1;
     }
     return DR_OK;

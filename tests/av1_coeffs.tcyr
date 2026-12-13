@@ -531,6 +531,600 @@ fn test_coeffs_oom() {
     return 0;
 }
 
+# ================================================================
+# THE 0.8.12 REWRITE (PERF-7): coeffs( ) against itself as written through 0.8.11. The rewrite hoists the level
+# contexts' setup and the CDF rows out of the coefficient loop, reads one coeff_br context per coefficient, zeroes with
+# dr_fill and calls av1_sym_decode / av1_sym_encode with read_symbol's adapt read once. The tref_ functions are the
+# 0.8.11 loops transcribed — coeffs( ) decode and encode, and the context loops they called (8.3.2 as written) — so
+# random partitions decode, and random blocks encode, to the same everything: eob, Quant[], PlaneTxType, the
+# neighbour contexts, every CDF, the symbol decoder's state, the encoder's bytes and an estimator's cost.
+# ================================================================
+var Tf_Absl = 0;   # 1024 i64: the reference encoder's abs-level work array
+fn tref_coeff_base_ctx(tx_size, tx_type, pos, c, is_eob, quant): i64 {
+    var adj = av1_adjusted_tx_size(tx_size);
+    var bwl = av1_tx_width_log2(adj);
+    var width = 1 << bwl;
+    var height = 1 << av1_tx_height_log2(adj);
+    if (is_eob) {
+        if (c == 0) { return AV1_SIG_COEF_CONTEXTS - 4; }
+        if (c <= ((height << bwl) / 8)) { return AV1_SIG_COEF_CONTEXTS - 3; }
+        if (c <= ((height << bwl) / 4)) { return AV1_SIG_COEF_CONTEXTS - 2; }
+        return AV1_SIG_COEF_CONTEXTS - 1;
+    }
+    var tx_class = av1_get_tx_class(tx_type);
+    var row = pos >> bwl;
+    var col = pos - (row << bwl);
+    var mag = 0;
+    var idx = 0;
+    while (idx < AV1_SIG_REF_DIFF_OFFSET_NUM) {
+        var ref_row = row + av1_sig_ref_diff(tx_class, idx, 0);
+        var ref_col = col + av1_sig_ref_diff(tx_class, idx, 1);
+        if ((ref_row >= 0) && (ref_col >= 0) && (ref_row < height) && (ref_col < width)) {
+            mag = mag + av1_min(av1_iabs(load64(quant + (((ref_row << bwl) + ref_col) * 8))), 3);
+        }
+        idx = idx + 1;
+    }
+    var ctx = av1_min((mag + 1) >> 1, 4);
+    if (tx_class == AV1_TX_CLASS_2D) {
+        if ((row == 0) && (col == 0)) { return 0; }
+        return ctx + av1_coeff_base_ctx_offset(tx_size, av1_min(row, 4), av1_min(col, 4));
+    }
+    var pidx = col;
+    if (tx_class == AV1_TX_CLASS_VERT) { pidx = row; }
+    return ctx + av1_coeff_base_pos_ctx(av1_min(pidx, 2));
+}
+fn tref_br_ctx(tx_size, tx_type, pos, quant): i64 {
+    var adj = av1_adjusted_tx_size(tx_size);
+    var bwl = av1_tx_width_log2(adj);
+    var txw = 1 << bwl;
+    var txh = 1 << av1_tx_height_log2(adj);
+    var row = pos >> bwl;
+    var col = pos - (row << bwl);
+    var tx_class = av1_get_tx_class(tx_type);
+    var mag = 0;
+    var idx = 0;
+    while (idx < 3) {
+        var ref_row = row + av1_mag_ref_off(tx_class, idx, 0);
+        var ref_col = col + av1_mag_ref_off(tx_class, idx, 1);
+        if ((ref_row >= 0) && (ref_col >= 0) && (ref_row < txh) && (ref_col < txw)) {
+            mag = mag + av1_min(load64(quant + (((ref_row * txw) + ref_col) * 8)),
+              AV1_COEFF_BASE_RANGE + AV1_NUM_BASE_LEVELS + 1);
+        }
+        idx = idx + 1;
+    }
+    mag = av1_min((mag + 1) >> 1, 6);
+    if (pos == 0) { return mag; }
+    if (tx_class == AV1_TX_CLASS_2D) {
+        if ((row < 2) && (col < 2)) { return mag + 7; }
+        return mag + 14;
+    }
+    if (tx_class == AV1_TX_CLASS_HORIZ) {
+        if (col == 0) { return mag + 7; }
+        return mag + 14;
+    }
+    if (row == 0) { return mag + 7; }
+    return mag + 14;
+}
+fn tref_coeffs_decode(sd, cc, ncc, plane, tx_size, ttx, x4, y4, max_x4, max_y4,
+  bw, bh, above_lvl, left_lvl, above_dc, left_dc, quant, out_tx_type): i64 {
+    var log2w = av1_tx_width_log2(tx_size);
+    var log2h = av1_tx_height_log2(tx_size);
+    var w = 1 << log2w;
+    var h = 1 << log2h;
+    var w4 = w >> 2;
+    var h4 = h >> 2;
+    var txsz_ctx = av1_tx_size_ctx(tx_size);
+    var ptype = 0;
+    if (plane > 0) { ptype = 1; }
+    var seg_eob = av1_min(1024, w * h);
+    if ((tx_size == 17) || (tx_size == 18)) { seg_eob = 512; }
+    var c = 0;
+    while (c < seg_eob) { store64(quant + (c * 8), 0); c = c + 1; }
+    var eob = 0;
+    var cul_level = 0;
+    var dc_category = 0;
+    var tx_type = AV1_DCT_DCT;
+
+    var skip_ctx = av1_txb_skip_ctx(plane, x4, y4, w4, h4, w, h, max_x4, max_y4,
+      bw, bh, above_lvl, left_lvl, above_dc, left_dc);
+    var all_zero = av1_sym_read_symbol(sd, av1_ccdf_txb_skip(cc, txsz_ctx, skip_ctx), 2);
+    if (all_zero == 0) {
+        # transform_type: a luma block reads intra_tx_type here (between all_zero
+        # and eob_pt); compute_tx_type derives the block's PlaneTxType (5.11.40).
+        var luma_tx_type = AV1_DCT_DCT;
+        if (plane == 0) { luma_tx_type = av1_transform_type_decode(sd, ncc, tx_size, ttx); }
+        tx_type = av1_compute_tx_type(plane, tx_size, ttx, luma_tx_type);
+        var scan = av1_get_scan(tx_size, tx_type);
+        var eob_multi = av1_min(log2w, 5) + av1_min(log2h, 5) - 4;
+        var eob_pt = av1_coeffs_read_eob_pt(sd, cc, ptype, tx_type, eob_multi);
+        eob = eob_pt;
+        if (eob_pt >= 2) { eob = (1 << (eob_pt - 2)) + 1; }
+        if ((eob_pt - 3) >= 0) {
+            var extra = av1_sym_read_symbol(sd, av1_ccdf_eob_extra(cc, txsz_ctx, ptype, eob_pt - 3), 2);
+            if (extra != 0) { eob = eob + (1 << (eob_pt - 3)); }
+            var nb = eob_pt - 2;
+            var i = 1;
+            while (i < nb) {
+                var bit = av1_sym_read_bool(sd);
+                if (bit != 0) { eob = eob + (1 << (nb - 1 - i)); }
+                i = i + 1;
+            }
+        }
+        c = eob - 1;
+        while (c >= 0) {
+            var pos = load64(scan + (c * 8));
+            var level = 0;
+            if (c == (eob - 1)) {
+                var cbe = tref_coeff_base_ctx(tx_size, tx_type, pos, c, 1, quant)
+                - AV1_SIG_COEF_CONTEXTS + AV1_SIG_COEF_CONTEXTS_EOB;
+                level = av1_sym_read_symbol(sd, av1_ccdf_coeff_base_eob(cc, txsz_ctx, ptype, cbe), 3) + 1;
+            } else {
+                var cb = tref_coeff_base_ctx(tx_size, tx_type, pos, c, 0, quant);
+                level = av1_sym_read_symbol(sd, av1_ccdf_coeff_base(cc, txsz_ctx, ptype, cb), 4);
+            }
+            if (level > AV1_NUM_BASE_LEVELS) {
+                var idx = 0;
+                while (idx < 4) {
+                    var brc = tref_br_ctx(tx_size, tx_type, pos, quant);
+                    var cbr = av1_sym_read_symbol(sd, av1_ccdf_coeff_br(cc, av1_min(txsz_ctx, 3), ptype, brc), 4);
+                    level = level + cbr;
+                    if (cbr < 3) { idx = 4; } else { idx = idx + 1; }
+                }
+            }
+            store64(quant + (pos * 8), level);
+            c = c - 1;
+        }
+        c = 0;
+        while (c < eob) {
+            var pos2 = load64(scan + (c * 8));
+            var qv = load64(quant + (pos2 * 8));
+            var sign = 0;
+            if (qv != 0) {
+                if (c == 0) {
+                    var dsc = av1_dc_sign_ctx(x4, y4, w4, h4, max_x4, max_y4, above_dc, left_dc);
+                    sign = av1_sym_read_symbol(sd, av1_ccdf_dc_sign(cc, ptype, dsc), 2);
+                } else {
+                    sign = av1_sym_read_bool(sd);
+                }
+            }
+            if (qv > (AV1_NUM_BASE_LEVELS + AV1_COEFF_BASE_RANGE)) {
+                var length = 0;
+                var done = 0;
+                # The golomb prefix (5.11.39). The cap of 24 only ends the loop: an exhausted symbol reader can return
+                # 0 forever (never-hang rule). It refuses nothing. A length past 20 breaks a conformance requirement
+                # (golomb_length_bit's semantics: it is 1 when length is 20), which libaom refuses (read_golomb,
+                # "Invalid length in read_golomb") and dav1d decodes (its prefix runs to 32), so it is decoded, not
+                # refused. Quant is masked to 20 bits below either way.
+                while ((done == 0) && (length < 24)) {
+                    length = length + 1;
+                    var lb = av1_sym_read_bool(sd);
+                    if (lb != 0) { done = 1; }
+                }
+                var xg = 1;
+                var gi = length - 2;
+                while (gi >= 0) {
+                    var db = av1_sym_read_bool(sd);
+                    xg = (xg << 1) | db;
+                    gi = gi - 1;
+                }
+                qv = xg + AV1_COEFF_BASE_RANGE + AV1_NUM_BASE_LEVELS;
+            }
+            if ((pos2 == 0) && (qv > 0)) {
+                dc_category = 2;
+                if (sign != 0) { dc_category = 1; }
+            }
+            qv = qv & 1048575;
+            cul_level = cul_level + qv;
+            if (sign != 0) { qv = 0 - qv; }
+            store64(quant + (pos2 * 8), qv);
+            c = c + 1;
+        }
+        cul_level = av1_min(63, cul_level);
+    }
+    var u = 0;
+    while (u < w4) {
+        store64(above_lvl + ((x4 + u) * 8), cul_level);
+        store64(above_dc + ((x4 + u) * 8), dc_category);
+        u = u + 1;
+    }
+    u = 0;
+    while (u < h4) {
+        store64(left_lvl + ((y4 + u) * 8), cul_level);
+        store64(left_dc + ((y4 + u) * 8), dc_category);
+        u = u + 1;
+    }
+    store64(out_tx_type, tx_type);
+    return eob;
+}
+
+fn tref_coeffs_encode(enc, cc, ncc, plane, tx_size, ttx, tx_type, x4, y4, max_x4, max_y4,
+  bw, bh, above_lvl, left_lvl, above_dc, left_dc, quant, eob): i64 {
+    var log2w = av1_tx_width_log2(tx_size);
+    var log2h = av1_tx_height_log2(tx_size);
+    var w = 1 << log2w;
+    var h = 1 << log2h;
+    var w4 = w >> 2;
+    var h4 = h >> 2;
+    var txsz_ctx = av1_tx_size_ctx(tx_size);
+    var ptype = 0;
+    if (plane > 0) { ptype = 1; }
+    var seg_eob = av1_min(1024, w * h);
+    if ((tx_size == 17) || (tx_size == 18)) { seg_eob = 512; }
+    var cul_level = 0;
+    var dc_category = 0;
+    # A level the decoder cannot get back is refused before any symbol is written: the decoder masks Quant to 20 bits
+    # (5.11.39), so |level| <= 0xFFFFF, which also keeps the golomb prefix within the 20 bits its semantics allow.
+    # Above it the writer used to code a prefix of 21 or more bits, or a level the mask turns into another.
+    if (eob > 0) {
+        var vscan = av1_get_scan(tx_size, tx_type);
+        var vc = 0;
+        while (vc < eob) {
+            var vq = load64(quant + (load64(vscan + (vc * 8)) * 8));
+            if ((vq > 1048575) || (vq < (0 - 1048575))) { return DR_ERR_BOUNDS; }
+            vc = vc + 1;
+        }
+    }
+
+    var skip_ctx = av1_txb_skip_ctx(plane, x4, y4, w4, h4, w, h, max_x4, max_y4,
+      bw, bh, above_lvl, left_lvl, above_dc, left_dc);
+    var all_zero = 0;
+    if (eob == 0) { all_zero = 1; }
+    av1_sym_encode_symbol(enc, av1_ccdf_txb_skip(cc, txsz_ctx, skip_ctx), 2, all_zero);
+    if (eob != 0) {
+        # transform_type: mirror the decode — write intra_tx_type for a luma block.
+        if (plane == 0) { av1_transform_type_encode(enc, ncc, tx_size, ttx, tx_type); }
+        var scan = av1_get_scan(tx_size, tx_type);
+        var eob_multi = av1_min(log2w, 5) + av1_min(log2h, 5) - 4;
+        # eobPt from eob, then the extra bits.
+        var eob_pt = eob;
+        if (eob > 2) { eob_pt = dr_floor_log2(eob - 1) + 2; }
+        av1_coeffs_write_eob_pt(enc, cc, ptype, tx_type, eob_multi, eob_pt);
+        if ((eob_pt - 3) >= 0) {
+            var base = eob_pt;
+            if (eob_pt >= 2) { base = (1 << (eob_pt - 2)) + 1; }
+            var extra_val = eob - base;
+            var nb = eob_pt - 2;
+            av1_sym_encode_symbol(enc, av1_ccdf_eob_extra(cc, txsz_ctx, ptype, eob_pt - 3), 2,
+              (extra_val >> (nb - 1)) & 1);
+            var i = 1;
+            while (i < nb) {
+                av1_sym_encode_bool(enc, (extra_val >> (nb - 1 - i)) & 1);
+                i = i + 1;
+            }
+        }
+        # abs-level work array mirrors the decoder's quant[] state during the
+        # base/br loop (needed so the neighbour contexts match). Persistent (0.8.7: an encoder's mode search runs
+        # this per trial, and per-call scratch is arena growth).
+        var absl = Tf_Absl;   # its own work array: the rewrite's is av1_coeffs_enc_scratch
+        if (absl == 0) { return DR_ERR_OOM; }
+        var z = 0;
+        while (z < seg_eob) { store64(absl + (z * 8), 0); z = z + 1; }
+        var c = eob - 1;
+        while (c >= 0) {
+            var pos = load64(scan + (c * 8));
+            var v = load64(quant + (pos * 8));
+            if (v < 0) { v = 0 - v; }
+            var lvl = v;
+            if (lvl > 15) { lvl = 15; }
+            var basev = lvl;
+            if (basev > 3) { basev = 3; }
+            if (c == (eob - 1)) {
+                var cbe = tref_coeff_base_ctx(tx_size, tx_type, pos, c, 1, absl)
+                - AV1_SIG_COEF_CONTEXTS + AV1_SIG_COEF_CONTEXTS_EOB;
+                av1_sym_encode_symbol(enc, av1_ccdf_coeff_base_eob(cc, txsz_ctx, ptype, cbe), 3, basev - 1);
+            } else {
+                var cb = tref_coeff_base_ctx(tx_size, tx_type, pos, c, 0, absl);
+                av1_sym_encode_symbol(enc, av1_ccdf_coeff_base(cc, txsz_ctx, ptype, cb), 4, basev);
+            }
+            if (basev > AV1_NUM_BASE_LEVELS) {
+                var r = lvl - 3;
+                var idx = 0;
+                while (idx < 4) {
+                    var br = r;
+                    if (br > 3) { br = 3; }
+                    var brc = tref_br_ctx(tx_size, tx_type, pos, absl);
+                    av1_sym_encode_symbol(enc, av1_ccdf_coeff_br(cc, av1_min(txsz_ctx, 3), ptype, brc), 4, br);
+                    r = r - br;
+                    if (br < 3) { idx = 4; } else { idx = idx + 1; }
+                }
+            }
+            store64(absl + (pos * 8), lvl);
+            c = c - 1;
+        }
+        c = 0;
+        while (c < eob) {
+            var pos2 = load64(scan + (c * 8));
+            var qv = load64(quant + (pos2 * 8));
+            var av = qv;
+            if (av < 0) { av = 0 - av; }
+            var sign = 0;
+            if (qv < 0) { sign = 1; }
+            if (av != 0) {
+                if (c == 0) {
+                    var dsc = av1_dc_sign_ctx(x4, y4, w4, h4, max_x4, max_y4, above_dc, left_dc);
+                    av1_sym_encode_symbol(enc, av1_ccdf_dc_sign(cc, ptype, dsc), 2, sign);
+                } else {
+                    av1_sym_encode_bool(enc, sign);
+                }
+            }
+            if (av > (AV1_NUM_BASE_LEVELS + AV1_COEFF_BASE_RANGE)) {
+                var xg = av - AV1_COEFF_BASE_RANGE - AV1_NUM_BASE_LEVELS;
+                var length = dr_floor_log2(xg) + 1;
+                var zc = 0;
+                while (zc < (length - 1)) { av1_sym_encode_bool(enc, 0); zc = zc + 1; }
+                av1_sym_encode_bool(enc, 1);
+                var gi = length - 2;
+                while (gi >= 0) {
+                    av1_sym_encode_bool(enc, (xg >> gi) & 1);
+                    gi = gi - 1;
+                }
+            }
+            if ((pos2 == 0) && (av > 0)) {
+                dc_category = 2;
+                if (sign != 0) { dc_category = 1; }
+            }
+            cul_level = cul_level + (av & 1048575);
+            c = c + 1;
+        }
+        cul_level = av1_min(63, cul_level);
+    }
+    var u = 0;
+    while (u < w4) {
+        store64(above_lvl + ((x4 + u) * 8), cul_level);
+        store64(above_dc + ((x4 + u) * 8), dc_category);
+        u = u + 1;
+    }
+    u = 0;
+    while (u < h4) {
+        store64(left_lvl + ((y4 + u) * 8), cul_level);
+        store64(left_dc + ((y4 + u) * 8), dc_category);
+        u = u + 1;
+    }
+    return DR_OK;
+}
+
+var Tf_Seed = 4242;
+fn tf_rnd(): i64 {
+    Tf_Seed = ((Tf_Seed * 1103515245) + 12345) & 2147483647;
+    return Tf_Seed >> 8;
+}
+var Tf_Bad = 0;
+fn tf_cmp(a, b, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load64(a + (i * 8)) != load64(b + (i * 8))) { Tf_Bad = Tf_Bad + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+# a tx-type context of kind k: 0 the defaults (DCT_DCT, no intra_tx_type read), 1 intra with base_q 32 (the intra sets),
+# 2 inter with base_q 32 (every TxType a set allows, chroma co-locating luma_tt), 3 inter reduced
+fn tf_ttx(k, luma_tt): i64 {
+    var ttx = av1_txtypectx_new();
+    if (k >= 1) { store64(ttx + AV1TTC_BASE_Q, 32); }
+    if (k >= 2) {
+        store64(ttx + AV1TTC_IS_INTER, 1);
+        store64(ttx + AV1TTC_LUMA_TXTYPE, luma_tt);
+    }
+    if (k == 3) { store64(ttx + AV1TTC_REDUCED_TX, 1); }
+    if (k == 1) { store64(ttx + AV1TTC_YMODE, tf_rnd() % 13); }
+    return ttx;
+}
+
+# Decode: 240 partitions of random bytes (some sparse, some all ones), each read as a run of 6 transform blocks of
+# random size, plane and tx-type context through one adapting (or not) CDF set — by the rewrite and by the 0.8.11
+# loop, each from its own copies. After every block: eob, PlaneTxType, Quant[ 0..segEob ), the four neighbour arrays,
+# SymbolValue / Range / MaxBits and the error; after the run every coefficient and non-coefficient CDF.
+fn test_coeffs_dec_vs_ref() {
+    var buf = alloc(96);                     # bytes
+    var q1 = alloc(1024 * 8);
+    var q2 = alloc(1024 * 8);
+    var ctx1 = alloc(4 * 64 * 8);            # Above/LeftLevelContext, Above/LeftDcContext: 64 i64 each
+    var ctx2 = alloc(4 * 64 * 8);
+    var o1 = alloc(8);
+    var o2 = alloc(8);
+    var eobs = 0;
+    var coefs = 0;
+    var golomb = 0;
+    var oned = 0;
+    Tf_Bad = 0;
+    Tf_Seed = 4242;
+    var t = 0;
+    while (t < 240) {
+        var sz = 1 + (tf_rnd() % 96);
+        var i = 0;
+        while (i < sz) {
+            var v = tf_rnd() & 255;
+            if ((t % 3) == 1) { if ((tf_rnd() % 3) != 0) { v = 0; } }
+            if ((t % 17) == 5) { v = 255; }
+            store8(buf + i, v);
+            i = i + 1;
+        }
+        var dis = (t >> 1) & 1;
+        var qb = tf_rnd() % 4;
+        var cc1 = av1_ccdf_new(qb);
+        var cc2 = av1_ccdf_new(qb);
+        var nc1 = av1_ncdf_new();
+        var nc2 = av1_ncdf_new();
+        var sd1 = av1_sym_dec_init(buf, sz, dis);
+        var sd2 = av1_sym_dec_init(buf, sz, dis);
+        i = 0;
+        while (i < 256) {
+            var cv = tf_rnd() % 64;
+            if (i >= 128) { cv = tf_rnd() % 3; }   # the dc contexts: 0, 1, 2
+            store64(ctx1 + (i * 8), cv);
+            store64(ctx2 + (i * 8), cv);
+            i = i + 1;
+        }
+        var blk = 0;
+        while (blk < 6) {
+            var tsz = tf_rnd() % 19;
+            var plane = tf_rnd() % 3;
+            var kind = tf_rnd() % 4;
+            var ltt = 10 + (tf_rnd() % 6);   # an inter chroma block co-locates a 1D luma TxType (where its set has it)
+            var ttx = tf_ttx(kind, ltt);
+            var w4 = 1 << (av1_tx_width_log2(tsz) - 2);
+            var h4 = 1 << (av1_tx_height_log2(tsz) - 2);
+            var x4 = tf_rnd() % (64 - w4);
+            var y4 = tf_rnd() % (64 - h4);
+            var bw = (w4 << 2) << (tf_rnd() % 2);
+            var bh = (h4 << 2) << (tf_rnd() % 2);
+            var mx = 1 + (tf_rnd() % 64);
+            var my = 1 + (tf_rnd() % 64);
+            var e1 = av1_coeffs_decode(sd1, cc1, nc1, plane, tsz, ttx, x4, y4, mx, my, bw, bh,
+              ctx1, ctx1 + 512, ctx1 + 1024, ctx1 + 1536, q1, o1);
+            var e2 = tref_coeffs_decode(sd2, cc2, nc2, plane, tsz, ttx, x4, y4, mx, my, bw, bh,
+              ctx2, ctx2 + 512, ctx2 + 1024, ctx2 + 1536, q2, o2);
+            if ((e1 != e2) || (load64(o1) != load64(o2))) { Tf_Bad = Tf_Bad + 1; }
+            var seg = 1 << (av1_tx_width_log2(tsz) + av1_tx_height_log2(tsz));
+            if (seg > 1024) { seg = 1024; }
+            if ((tsz == 17) || (tsz == 18)) { seg = 512; }
+            tf_cmp(q1, q2, seg);
+            tf_cmp(ctx1, ctx2, 256);
+            if ((av1_sym_dec_value(sd1) != av1_sym_dec_value(sd2)) || (av1_sym_dec_range(sd1) != av1_sym_dec_range(sd2))
+              || (av1_sym_dec_max_bits(sd1) != av1_sym_dec_max_bits(sd2))
+              || (av1_sym_dec_err(sd1) != av1_sym_dec_err(sd2))) {
+                Tf_Bad = Tf_Bad + 1;
+            }
+            if (e2 > 0) {
+                eobs = eobs + 1;
+                coefs = coefs + e2;
+                if (av1_get_tx_class(load64(o2)) != AV1_TX_CLASS_2D) { oned = oned + 1; }
+                var g = 0;
+                while (g < seg) {
+                    var qa = load64(q2 + (g * 8));
+                    if ((qa > 14) || (qa < (0 - 14))) { golomb = golomb + 1; }
+                    g = g + 1;
+                }
+            }
+            blk = blk + 1;
+        }
+        tf_cmp(cc1, cc2, 3999);
+        tf_cmp(nc1, nc2, AV1_NCDF_N);
+        t = t + 1;
+    }
+    assert_eq(Tf_Bad, 0, "240 partitions x 6 blocks: everything as the 0.8.11 coeffs( ) decode's");
+    assert(eobs > 600, "...hundreds of blocks with coefficients");
+    assert(coefs > 20000, "...tens of thousands of coefficients");
+    assert(oned > 50, "...blocks of the 1D classes (V_*, H_*)");
+    assert(golomb > 100, "...levels past 14 (coeff_br saturated, the golomb tail)");
+    return 0;
+}
+
+# Encode: 600 random blocks — every size, plane, tx-type context, TxType the context's set allows — coded by the
+# rewrite and by the 0.8.11 loop, each into its own coder with its own CDFs: the same bytes, the same CDFs, the same
+# neighbour contexts; then the same block costed by an estimator on each side: the same cost.
+fn test_coeffs_enc_vs_ref() {
+    Tf_Absl = alloc(1024 * 8);               # 1024 i64
+    var q = alloc(1024 * 8);
+    var ctx1 = alloc(4 * 64 * 8);
+    var ctx2 = alloc(4 * 64 * 8);
+    var nonzero = 0;
+    var bytes = 0;
+    Tf_Bad = 0;
+    Tf_Seed = 777;
+    var t = 0;
+    while (t < 600) {
+        var tsz = tf_rnd() % 19;
+        var plane = tf_rnd() % 2;
+        var kind = tf_rnd() % 4;
+        var ttx = tf_ttx(kind, 0);
+        var tt = AV1_DCT_DCT;
+        if (plane == 0) {
+            # a TxType the context's set allows (av1_get_tx_set / the in-set tests), else DCT_DCT
+            var set = av1_get_tx_set(tsz, load64(ttx + AV1TTC_IS_INTER), load64(ttx + AV1TTC_REDUCED_TX));
+            var cand = tf_rnd() % 16;
+            if ((set > 0) && (load64(ttx + AV1TTC_BASE_Q) > 0)) {
+                if (load64(ttx + AV1TTC_IS_INTER)) {
+                    if (av1_is_tx_type_in_set_inter(set, cand)) { tt = cand; }
+                } else {
+                    if (av1_is_tx_type_in_set_intra(set, cand)) { tt = cand; }
+                }
+            }
+        } else {
+            tt = av1_compute_tx_type(plane, tsz, ttx, 0);
+        }
+        var scan = av1_get_scan(tsz, tt);
+        var seg = 1 << (av1_tx_width_log2(tsz) + av1_tx_height_log2(tsz));
+        if (seg > 1024) { seg = 1024; }
+        if ((tsz == 17) || (tsz == 18)) { seg = 512; }
+        var i = 0;
+        while (i < 1024) { store64(q + (i * 8), 0); i = i + 1; }
+        var eob = 0;
+        if ((t % 9) != 0) { eob = 1 + (tf_rnd() % seg); }
+        i = 0;
+        while (i < eob) {
+            var v = 0;
+            var d = tf_rnd() % 10;
+            if (d < 4) { v = 1 + (tf_rnd() % 3); }
+            if ((d >= 4) && (d < 7)) { v = 1 + (tf_rnd() % 16); }
+            if (d == 7) { v = 15 + (tf_rnd() % 3000); }
+            if ((tf_rnd() % 2) == 0) { v = 0 - v; }
+            if (i == (eob - 1)) { if (v == 0) { v = 1; } }
+            store64(q + (load64(scan + (i * 8)) * 8), v);
+            if (v != 0) { nonzero = nonzero + 1; }
+            i = i + 1;
+        }
+        var w = 1 << av1_tx_width_log2(tsz);
+        var h = 1 << av1_tx_height_log2(tsz);
+        var x4 = tf_rnd() % (64 - (w >> 2));
+        var y4 = tf_rnd() % (64 - (h >> 2));
+        var mx = 1 + (tf_rnd() % 64);
+        var my = 1 + (tf_rnd() % 64);
+        var est = 0;
+        while (est < 2) {
+            i = 0;
+            while (i < 256) {
+                var cv = tf_rnd() % 64;
+                if (i >= 128) { cv = tf_rnd() % 3; }
+                store64(ctx1 + (i * 8), cv);
+                store64(ctx2 + (i * 8), cv);
+                i = i + 1;
+            }
+            var dis = (t >> 1) & 1;
+            var cc1 = av1_ccdf_new(t & 3);
+            var cc2 = av1_ccdf_new(t & 3);
+            var nc1 = av1_ncdf_new();
+            var nc2 = av1_ncdf_new();
+            var en1 = av1_sym_enc_init(64, dis);
+            var en2 = av1_sym_enc_init(64, dis);
+            if (est == 1) {
+                en1 = av1_sym_enc_est_new();
+                en2 = av1_sym_enc_est_new();
+            }
+            var r1 = av1_coeffs_encode(en1, cc1, nc1, plane, tsz, ttx, tt, x4, y4, mx, my, w << 1, h, ctx1, ctx1 + 512,
+              ctx1 + 1024, ctx1 + 1536, q, eob);
+            var r2 = tref_coeffs_encode(en2, cc2, nc2, plane, tsz, ttx, tt, x4, y4, mx, my, w << 1, h, ctx2, ctx2 + 512,
+              ctx2 + 1024, ctx2 + 1536, q, eob);
+            if ((r1 != r2) || (av1_sym_enc_err(en1) != av1_sym_enc_err(en2))) { Tf_Bad = Tf_Bad + 1; }
+            tf_cmp(ctx1, ctx2, 256);
+            tf_cmp(cc1, cc2, 3999);
+            tf_cmp(nc1, nc2, AV1_NCDF_N);
+            if (est == 1) {
+                if (av1_sym_enc_cost(en1) != av1_sym_enc_cost(en2)) { Tf_Bad = Tf_Bad + 1; }
+            } else {
+                var l1 = 0;
+                var l2 = 0;
+                var b1 = av1_sym_enc_finish(en1, &l1);
+                var b2 = av1_sym_enc_finish(en2, &l2);
+                if (l1 != l2) { Tf_Bad = Tf_Bad + 1; }
+                var x = 0;
+                while ((x < l1) && (x < l2)) {
+                    if (load8(b1 + x) != load8(b2 + x)) { Tf_Bad = Tf_Bad + 1; }
+                    x = x + 1;
+                }
+                bytes = bytes + l1;
+            }
+            est = est + 1;
+        }
+        t = t + 1;
+    }
+    assert_eq(Tf_Bad, 0, "600 blocks: the bytes, CDFs, contexts and estimator cost of the 0.8.11 coeffs( ) encode");
+    assert(nonzero > 50000, "...over 50000 nonzero coefficients");
+    assert(bytes > 50000, "...over 50000 bytes coded");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("adaptive cdf context copy");
@@ -554,6 +1148,9 @@ fn main() {
     test_coeffs_adaptive_multiblock();
     test_group("OOM fault injection");
     test_coeffs_oom();
+    test_group("the 0.8.12 rewrite against the 0.8.11 coeffs( ) loops");
+    test_coeffs_dec_vs_ref();
+    test_coeffs_enc_vs_ref();
     return assert_summary();
 }
 

@@ -31,7 +31,23 @@
 # absent (the grid owner); a sharing tile gets them via av1_tile_share_grids FIRST
 # and keeps them. The per-tile adaptive CDF blobs are av1_decode_inter_tile's
 # concern, like cc/ncc. Returns DR_OK / DR_ERR_OOM.
+# A tile on its own: when use_ref_frame_mvs, it builds its frame's MotionFieldMvs (7.9) itself. A frame decoder builds
+# the field once a frame and hands it to every tile (av1_tile_set_inter_ctx_mf, from av1_frame_dec_tile).
 fn av1_tile_set_inter_ctx(tile, fh, refs, seq, dpb): i64 {
+    # A build failure (OOM) FAILS the tile (0.8.5): it was non-fatal, from before the temporal scan read the field,
+    # and since then it silently dropped every temporal candidate — a mis-decode, not a degradation.
+    var mf = 0;
+    if (av1_fh_use_ref_frame_mvs(fh) != 0) {
+        mf = av1_motion_field_estimation(fh, refs, seq);
+        if (mf == 0) { return DR_ERR_OOM; }
+    }
+    return av1_tile_set_inter_ctx_mf(tile, fh, refs, seq, dpb, mf);
+}
+# av1_tile_set_inter_ctx with the frame's MotionFieldMvs given: mf is the field av1_motion_field_estimation built for
+# THIS frame header and reference state (required when use_ref_frame_mvs; 0 otherwise). It is stored on the tile
+# (AV1TILE_MF) and in the tile's Av1MvCtx, where the temporal scan (7.10.2.5) reads it.
+fn av1_tile_set_inter_ctx_mf(tile, fh, refs, seq, dpb, mf): i64 {
+    if ((av1_fh_use_ref_frame_mvs(fh) != 0) && (mf == 0)) { return DR_ERR_BOUNDS; }   # a broken caller
     store64(tile + AV1TILE_FH, fh);
     store64(tile + AV1TILE_REFS, refs);
     store64(tile + AV1TILE_SEQ, seq);
@@ -49,7 +65,7 @@ fn av1_tile_set_inter_ctx(tile, fh, refs, seq, dpb): i64 {
         var n = fmi_cols * fmi_rows;
         var sm = dr_alloc(n * 8);
         if (sm == 0) { return DR_ERR_OOM; }
-        memset(sm, 0, n * 8);
+        dr_fill(sm, 0, n * 8);
         store64(tile + AV1TILE_SKIPMODES, sm);
     }
     var ctx = av1_mvctx_new();
@@ -88,15 +104,12 @@ fn av1_tile_set_inter_ctx(tile, fh, refs, seq, dpb): i64 {
         store64(ic + AV1CDC_ROWS, load64(tile + AV1TILE_FMI_ROWS));   # CdefIdx rows (frame MiRows)
         store64(tile + AV1TILE_ICDEF, ic);
     }
-    # Temporal-MV field (spec 7.9): when use_ref_frame_mvs, build MotionFieldMvs from the DPB's saved motion
-    # fields before decoding this tile's blocks. The temporal scan (7.10.2.5/6; written in 0.7.104, running since
-    # 0.7.129) reads it; before that the build was output-neutral. It fills the reusable module-global scratch, so a
-    # per-tile rebuild is harmless (the estimation is a pure fn of fh/refs/seq — identical across a frame's
-    # tiles). A build failure (OOM) FAILS the tile (0.8.5): it was non-fatal, from before the temporal scan read
-    # the field, and since then it silently dropped every temporal candidate — a mis-decode, not a degradation.
-    if (av1_fh_use_ref_frame_mvs(fh) != 0) {
-        if (av1_motion_field_estimation(fh, refs, seq) == 0) { return DR_ERR_OOM; }
-    }
+    # Temporal-MV field (spec 7.9): MotionFieldMvs, built from the DPB's saved motion fields before any of the
+    # frame's blocks decode. The temporal scan (7.10.2.5/6; written in 0.7.104, running since 0.7.129) reads it
+    # through the tile's context. The estimation is a pure function of fh / refs / seq, so one build serves every
+    # tile of the frame: the frame decoder builds it once (0.8.12; every tile rebuilt it into a module global before).
+    store64(tile + AV1TILE_MF, mf);
+    av1_mvctx_set_motion_field(ctx, mf);
     return DR_OK;
 }
 
@@ -322,7 +335,7 @@ fn av1_intrabc_dv_valid(tile, r, c, sub_size, has_chroma, mv_row, mv_col): i64 {
 # encoder's intra block copy search weighs only the vectors this accepts, src/av1_enc_ibc.cyr)
 fn av1_intrabc_dv_valid_geo(row_start, row_end, col_start, col_end, sb128, subx, suby, r, c, sub_size, has_chroma,
   mv_row, mv_col): i64 {
-    if ((av1_itx_abs(mv_row) >= 16384) || (av1_itx_abs(mv_col) >= 16384)) { return 0; }
+    if ((av1_iabs(mv_row) >= 16384) || (av1_iabs(mv_col) >= 16384)) { return 0; }
     if (((mv_row & 7) != 0) || ((mv_col & 7) != 0)) { return 0; }
     var bw = av1_block_width(sub_size);
     var bh = av1_block_height(sub_size);
@@ -394,7 +407,7 @@ fn av1_intrabc_read_dv(sd, ccmv, fh, pred_row, pred_col, out_mv): i64 {
 # else one superblock up (or, in the tile's first superblock row, one superblock + INTRABC_DELAY_PIXELS left), read
 # with MV_INTRABC_CONTEXT under the intra frame's force_integer_mv. An invalid vector is DR_ERR_BOUNDS.
 fn av1_intra_frame_mode_info_ibc(tile, sd, fb, r, c, sub_size, st, has_chroma): i64 {
-    memset(fb, 0, AV1FB_SIZE);   # the embedded Av1ModeInfo reads as av1_modeinfo_new's defaults (DC_PRED = 0)
+    dr_fill(fb, 0, AV1FB_SIZE);   # the embedded Av1ModeInfo reads as av1_modeinfo_new's defaults (DC_PRED = 0)
     var mi = fb + AV1FB_MI;
     var avail_u = load64(st + 0);
     var avail_l = load64(st + 8);
@@ -2198,7 +2211,7 @@ fn av1_tables_init(): i64 {
     if ((av1_cdef_scratch() == 0) || (av1_lf_scratch() == 0) || (av1_lr_scratch() == 0)
       || (av1_part_synth_scratch() == 0) || (av1_segid_scratch() == 0) || (av1_pal_scratch() == 0)
       || (av1_ftx_scratch() == 0) || (av1_ftx_shift_table() == 0) || (av1_coeffs_enc_scratch() == 0)
-      || (av1_tx_dq_scratch() == 0) || (av1_itx_scratch() == 0)) {
+      || (av1_tx_dq_scratch() == 0) || (av1_itx_scratch() == 0) || (av1_intra_scratch() != DR_OK)) {
         return DR_ERR_OOM;
     }
     return DR_OK;

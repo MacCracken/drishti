@@ -101,32 +101,52 @@ fn av1_cdef_direction(frame, r, c, out): i64 {
     if (scr == 0) { return DR_ERR_OOM; }
     var partial = scr + AV1CDS_PARTIAL;        # partial[8][15]
     var cost = scr + AV1CDS_COST;
-    var p = 0;
-    while (p < (8 * 15)) { store64(partial + (p * 8), 0); p = p + 1; }
-    var ci = 0;
-    while (ci < 8) { store64(cost + (ci * 8), 0); ci = ci + 1; }
+    dr_fill(partial, 0, 8 * 15 * 8);           # bytes: partial[8][15] i64
+    dr_fill(cost, 0, 8 * 8);                   # bytes: cost[8] i64
     var x0 = c << 2;
     var y0 = r << 2;
     var dsh = bd - 8;
     var dstride = dr_frame_plane_stride(frame, 0) * 2;           # bytes
     var drow = dr_frame_plane_ptr(frame, 0) + (y0 * dstride) + (x0 * 2);
+    # The eight partial sums of 7.15.2 (0.8.12: the same integer sums, accumulated with fewer address computations),
+    # each a running sum the pixel x = (CurrFrame >> (BitDepth - 8)) - 128 at row i, column j adds to:
+    #   partial[0][i + j]  [1][i + j / 2]  [2][i]  [3][3 + i - j / 2]  [4][7 + i - j]  [5][3 - i / 2 + j]  [6][j]
+    #   [7][i / 2 + j]
+    # The row's entries are reached from per-row bases (q0..q7: the entry at j = 0), two columns at a time: j and j + 1
+    # share j / 2, so partials 1 and 3 take their pair's sum in one add, and partial 2 is the row's sum, stored once.
     var i = 0;
     while (i < 8) {
+        var q0 = partial + (i * 8);                       # partial[0][i]
+        var q1 = partial + ((15 + i) * 8);                # partial[1][i]
+        var q3 = partial + ((48 + i) * 8);                # partial[3][3 + i]
+        var q4 = partial + ((67 + i) * 8);                # partial[4][7 + i]
+        var q5 = partial + ((78 - (i >> 1)) * 8);         # partial[5][3 - i / 2]
+        var q6 = partial + (90 * 8);                      # partial[6][0]
+        var q7 = partial + ((105 + (i >> 1)) * 8);        # partial[7][i / 2]
+        var rs = 0;
         var j = 0;
         while (j < 8) {
-            var x = (load16(drow + (j * 2)) >> dsh) - 128;
-            store64(partial + ((0 * 15 + (i + j)) * 8), load64(partial + ((0 * 15 + (i + j)) * 8)) + x);
-            store64(partial + ((1 * 15 + (i + (j / 2))) * 8), load64(partial + ((1 * 15 + (i + (j / 2))) * 8)) + x);
-            store64(partial + ((2 * 15 + i) * 8), load64(partial + ((2 * 15 + i) * 8)) + x);
-            var o3 = (3 * 15 + (3 + i - (j / 2))) * 8;
-            store64(partial + o3, load64(partial + o3) + x);
-            store64(partial + ((4 * 15 + (7 + i - j)) * 8), load64(partial + ((4 * 15 + (7 + i - j)) * 8)) + x);
-            var o5 = (5 * 15 + (3 - (i / 2) + j)) * 8;
-            store64(partial + o5, load64(partial + o5) + x);
-            store64(partial + ((6 * 15 + j) * 8), load64(partial + ((6 * 15 + j) * 8)) + x);
-            store64(partial + ((7 * 15 + ((i / 2) + j)) * 8), load64(partial + ((7 * 15 + ((i / 2) + j)) * 8)) + x);
-            j = j + 1;
+            var xa = (load16(drow + (j * 2)) >> dsh) - 128;
+            var xb = (load16(drow + (j * 2) + 2) >> dsh) - 128;
+            var jo = j * 8;                               # bytes: column j; j + 1 is jo + 8
+            var jh = j * 4;                               # bytes: column j / 2 (j even)
+            var xab = xa + xb;
+            store64(q0 + jo, load64(q0 + jo) + xa);
+            store64(q0 + jo + 8, load64(q0 + jo + 8) + xb);
+            store64(q1 + jh, load64(q1 + jh) + xab);
+            store64(q3 - jh, load64(q3 - jh) + xab);
+            store64(q4 - jo, load64(q4 - jo) + xa);
+            store64((q4 - jo) - 8, load64((q4 - jo) - 8) + xb);
+            store64(q5 + jo, load64(q5 + jo) + xa);
+            store64(q5 + jo + 8, load64(q5 + jo + 8) + xb);
+            store64(q6 + jo, load64(q6 + jo) + xa);
+            store64(q6 + jo + 8, load64(q6 + jo + 8) + xb);
+            store64(q7 + jo, load64(q7 + jo) + xa);
+            store64(q7 + jo + 8, load64(q7 + jo + 8) + xb);
+            rs = rs + xab;
+            j = j + 2;
         }
+        store64(partial + ((30 + i) * 8), rs);            # partial[2][i]
         drow = drow + dstride;
         i = i + 1;
     }
@@ -252,10 +272,27 @@ fn av1_cdef_filter(curr, cdef, plane, r, c, pri_str, sec_str, damping, dir, mi_c
     var drow = dr_frame_plane_ptr(cdef, plane) + (y0 * dstride) + (x0 * 2);
     var tend = taps + (6 * 48);
     if (interior != 0) { return av1_cdef_filter_interior(crow, drow, cstride * 2, dstride, w, h, taps, tend); }
+    # A block at the region's edge (0.8.12): its samples whose every tap is inside — rows [ylo, yhi) x columns
+    # [xlo, xhi), 2 <= y0 + i < yend - 2 and likewise x, since no tap reaches past 2 — through the interior kernel,
+    # whose output for them is this loop's (every CdefAvailable test passes); the rest through the region test.
+    var ylo = av1_max(0, 2 - y0);
+    var yhi = av1_min(h, (yend - 2) - y0);
+    var xlo = av1_max(0, 2 - x0);
+    var xhi = av1_min(w, (xend - 2) - x0);
+    var inner = 0;
+    if ((ylo < yhi) && (xlo < xhi)) {
+        inner = 1;
+        av1_cdef_filter_interior(crow + (((ylo * cstride) + xlo) * 2), drow + (ylo * dstride) + (xlo * 2), cstride * 2,
+          dstride, xhi - xlo, yhi - ylo, taps, tend);
+    }
     var i = 0;
     while (i < h) {
         var j = 0;
         while (j < w) {
+            if ((inner != 0) && (i >= ylo) && (i < yhi) && (j >= xlo) && (j < xhi)) {
+                j = xhi;
+                continue;
+            }
             var px = crow + (j * 2);
             var x = load16(px);
             var sum = 0;
@@ -311,53 +348,235 @@ fn av1_cdef_filter(curr, cdef, plane, r, c, pri_str, sec_str, damping, dir, mi_c
     return 0;
 }
 
-# the filter's sample loop for a block whose every tap is inside the filter region (no CdefAvailable test): both
-# signs of each tap pair written out, the constrain inline. crow / drow: the block's first source / output row.
+# the filter's sample loop for a block whose every tap is inside the filter region (no CdefAvailable test). Rewritten
+# 0.8.12, exact against the per-tap loop it replaces (the 7.15.3 sum, min, max and clip, word for word in value):
+#   * the six tap pairs written out, their constants read once a block: av1_cdef_filter lays them out as k * 3 + q
+#     (q 0 the primary tap along dir, q 1 / 2 the secondary taps at dir -+ 2), so taps 0 and 3 share the primary
+#     threshold and dampingAdj, 1, 2, 4 and 5 the secondary's, and the weight is the primary's or secondary's at k;
+#   * constrain inline, its zero cases first (diff 0, or Max(0, threshold - (|diff| >> dampingAdj)) = 0, add 0);
+#     the pairs at one weight are summed before the weight multiplies them (an integer sum, in any order);
+#   * the clip last, and only the bound that can bind: y = x + ((8 + sum - (sum < 0)) >> 4) is x itself when that
+#     shift is 0 (min <= x <= max), above x when it is positive (then only max, over x and the twelve taps, can
+#     clip it) and below x when negative (only min).
+# crow / drow: the block's first source / output row; cs / ds their byte strides; taps..tend the six pairs.
 fn av1_cdef_filter_interior(crow, drow, cs, ds, w, h, taps, tend): i64 {
+    var d = 0;
+    var c = 0;
+    var x = 0;
+    var s = 0;
+    var px = 0;
+    if ((tend - taps) != 288) { return DR_ERR_BOUNDS; }   # six 48-byte pairs, as av1_cdef_filter lays them out
+    var o0 = load64(taps);
+    var o1 = load64(taps + 48);
+    var o2 = load64(taps + 96);
+    var o3 = load64(taps + 144);
+    var o4 = load64(taps + 192);
+    var o5 = load64(taps + 240);
+    var tp = load64(taps + 32);     # the primary threshold (priStr) and its dampingAdj
+    var ap = load64(taps + 40);
+    var wp0 = load64(taps + 24);    # the primary weights at k 0 and 1
+    var wp1 = load64(taps + 168);
+    var tsc = load64(taps + 80);    # the secondary threshold (secStr) and its dampingAdj
+    var asc = load64(taps + 88);
+    var ws0 = load64(taps + 72);    # the secondary weights at k 0 and 1
+    var ws1 = load64(taps + 216);
     var i = 0;
     while (i < h) {
         var j = 0;
         while (j < w) {
-            var px = crow + (j * 2);
-            var x = load16(px);
-            var sum = 0;
-            var mx = x;
-            var mn = x;
-            var e = taps;
-            while (e < tend) {
-                var off = load64(e);
-                var thr = load64(e + 32);
-                var pa = load16(px + off);
-                var pb = load16(px - off);
-                if (pa > mx) { mx = pa; }
-                if (pa < mn) { mn = pa; }
-                if (pb > mx) { mx = pb; }
-                if (pb < mn) { mn = pb; }
-                if (thr != 0) {
-                    var adj = load64(e + 40);
-                    var df = pa - x;
-                    var ad = df;
-                    if (df < 0) { ad = 0 - df; }
-                    var cv = thr - (ad >> adj);
-                    if (cv < 0) { cv = 0; }
-                    if (cv > ad) { cv = ad; }
-                    if (df < 0) { cv = 0 - cv; }
-                    var df2 = pb - x;
-                    var ad2 = df2;
-                    if (df2 < 0) { ad2 = 0 - df2; }
-                    var cv2 = thr - (ad2 >> adj);
-                    if (cv2 < 0) { cv2 = 0; }
-                    if (cv2 > ad2) { cv2 = ad2; }
-                    if (df2 < 0) { cv2 = 0 - cv2; }
-                    sum = sum + (load64(e + 24) * (cv + cv2));
+            px = crow + (j * 2);
+            x = load16(px);
+            var a0 = load16(px + o0);
+            var b0 = load16(px - o0);
+            var a1 = load16(px + o1);
+            var b1 = load16(px - o1);
+            var a2 = load16(px + o2);
+            var b2 = load16(px - o2);
+            var a3 = load16(px + o3);
+            var b3 = load16(px - o3);
+            var a4 = load16(px + o4);
+            var b4 = load16(px - o4);
+            var a5 = load16(px + o5);
+            var b5 = load16(px - o5);
+            s = 0;
+            if (tp != 0) {
+                var k0 = 0;
+                var k1 = 0;
+                d = a0 - x;
+                if (d > 0) {
+                    c = tp - (d >> ap);
+                    if (c > 0) { if (c > d) { c = d; } k0 = k0 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tp - (d >> ap);
+                        if (c > 0) { if (c > d) { c = d; } k0 = k0 - c; }
+                    }
                 }
-                e = e + 48;
+                d = b0 - x;
+                if (d > 0) {
+                    c = tp - (d >> ap);
+                    if (c > 0) { if (c > d) { c = d; } k0 = k0 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tp - (d >> ap);
+                        if (c > 0) { if (c > d) { c = d; } k0 = k0 - c; }
+                    }
+                }
+                d = a3 - x;
+                if (d > 0) {
+                    c = tp - (d >> ap);
+                    if (c > 0) { if (c > d) { c = d; } k1 = k1 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tp - (d >> ap);
+                        if (c > 0) { if (c > d) { c = d; } k1 = k1 - c; }
+                    }
+                }
+                d = b3 - x;
+                if (d > 0) {
+                    c = tp - (d >> ap);
+                    if (c > 0) { if (c > d) { c = d; } k1 = k1 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tp - (d >> ap);
+                        if (c > 0) { if (c > d) { c = d; } k1 = k1 - c; }
+                    }
+                }
+                s = (wp0 * k0) + (wp1 * k1);
+            }
+            if (tsc != 0) {
+                var m0 = 0;
+                var m1 = 0;
+                d = a1 - x;
+                if (d > 0) {
+                    c = tsc - (d >> asc);
+                    if (c > 0) { if (c > d) { c = d; } m0 = m0 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tsc - (d >> asc);
+                        if (c > 0) { if (c > d) { c = d; } m0 = m0 - c; }
+                    }
+                }
+                d = b1 - x;
+                if (d > 0) {
+                    c = tsc - (d >> asc);
+                    if (c > 0) { if (c > d) { c = d; } m0 = m0 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tsc - (d >> asc);
+                        if (c > 0) { if (c > d) { c = d; } m0 = m0 - c; }
+                    }
+                }
+                d = a2 - x;
+                if (d > 0) {
+                    c = tsc - (d >> asc);
+                    if (c > 0) { if (c > d) { c = d; } m0 = m0 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tsc - (d >> asc);
+                        if (c > 0) { if (c > d) { c = d; } m0 = m0 - c; }
+                    }
+                }
+                d = b2 - x;
+                if (d > 0) {
+                    c = tsc - (d >> asc);
+                    if (c > 0) { if (c > d) { c = d; } m0 = m0 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tsc - (d >> asc);
+                        if (c > 0) { if (c > d) { c = d; } m0 = m0 - c; }
+                    }
+                }
+                d = a4 - x;
+                if (d > 0) {
+                    c = tsc - (d >> asc);
+                    if (c > 0) { if (c > d) { c = d; } m1 = m1 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tsc - (d >> asc);
+                        if (c > 0) { if (c > d) { c = d; } m1 = m1 - c; }
+                    }
+                }
+                d = b4 - x;
+                if (d > 0) {
+                    c = tsc - (d >> asc);
+                    if (c > 0) { if (c > d) { c = d; } m1 = m1 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tsc - (d >> asc);
+                        if (c > 0) { if (c > d) { c = d; } m1 = m1 - c; }
+                    }
+                }
+                d = a5 - x;
+                if (d > 0) {
+                    c = tsc - (d >> asc);
+                    if (c > 0) { if (c > d) { c = d; } m1 = m1 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tsc - (d >> asc);
+                        if (c > 0) { if (c > d) { c = d; } m1 = m1 - c; }
+                    }
+                }
+                d = b5 - x;
+                if (d > 0) {
+                    c = tsc - (d >> asc);
+                    if (c > 0) { if (c > d) { c = d; } m1 = m1 + c; }
+                } else {
+                    if (d < 0) {
+                        d = 0 - d;
+                        c = tsc - (d >> asc);
+                        if (c > 0) { if (c > d) { c = d; } m1 = m1 - c; }
+                    }
+                }
+                s = s + ((ws0 * m0) + (ws1 * m1));
             }
             var neg = 0;
-            if (sum < 0) { neg = 1; }
-            var y = x + ((8 + sum - neg) >>> 4);
-            if (y < mn) { y = mn; }
-            if (y > mx) { y = mx; }
+            if (s < 0) { neg = 1; }
+            var dl = (8 + s - neg) >>> 4;
+            var y = x + dl;
+            if (dl > 0) {
+                var mx = x;
+                if (a0 > mx) { mx = a0; }
+                if (b0 > mx) { mx = b0; }
+                if (a1 > mx) { mx = a1; }
+                if (b1 > mx) { mx = b1; }
+                if (a2 > mx) { mx = a2; }
+                if (b2 > mx) { mx = b2; }
+                if (a3 > mx) { mx = a3; }
+                if (b3 > mx) { mx = b3; }
+                if (a4 > mx) { mx = a4; }
+                if (b4 > mx) { mx = b4; }
+                if (a5 > mx) { mx = a5; }
+                if (b5 > mx) { mx = b5; }
+                if (y > mx) { y = mx; }
+            }
+            if (dl < 0) {
+                var mn = x;
+                if (a0 < mn) { mn = a0; }
+                if (b0 < mn) { mn = b0; }
+                if (a1 < mn) { mn = a1; }
+                if (b1 < mn) { mn = b1; }
+                if (a2 < mn) { mn = a2; }
+                if (b2 < mn) { mn = b2; }
+                if (a3 < mn) { mn = a3; }
+                if (b3 < mn) { mn = b3; }
+                if (a4 < mn) { mn = a4; }
+                if (b4 < mn) { mn = b4; }
+                if (a5 < mn) { mn = a5; }
+                if (b5 < mn) { mn = b5; }
+                if (y < mn) { y = mn; }
+            }
             store16(drow + (j * 2), y);
             j = j + 1;
         }
@@ -430,52 +649,104 @@ fn av1_cdef_copy_rect(curr, cdef, plane, x, y, w, h): i64 {
 # set `idx` (-1 => copy only). Copies curr->cdef for the block, then (if idx>=0
 # and the four 4x4 sub-blocks are not all skipped) runs the direction search and
 # the per-plane filter with the derived strengths.
+# In halves (0.8.12), for the encoder's strength search (src/av1_enc.cyr), which filters ONE frame at 64 strengths:
+# what depends on the frame alone — the skip test and the direction search, av1_cdef_block_dir — and the filter at a
+# strength given them, av1_cdef_block_filter. av1_cdef_block runs both, as before: its output is unchanged.
 fn av1_cdef_block(curr, cdef, fh, tile, r, c, idx): i64 {
-    var mi_cols = load64(tile + AV1TILE_MI_COLS);
-    var mi_rows = load64(tile + AV1TILE_MI_ROWS);
-    var np = dr_frame_num_planes(curr);
-    var subx = dr_frame_subx(curr);
-    var suby = dr_frame_suby(curr);
-    # --- copy the block curr -> cdef (7.15.1): luma, then chroma ---
-    var start_y = r * 4;
-    var end_y = start_y + 8;
-    var start_x = c * 4;
-    var end_x = start_x + 8;
-    av1_cdef_copy_rect(curr, cdef, 0, start_x, start_y, 8, 8);
-    if (np > 1) {
-        av1_cdef_copy_rect(curr, cdef, 1, start_x >> subx, start_y >> suby, 8 >> subx, 8 >> suby);
-        av1_cdef_copy_rect(curr, cdef, 2, start_x >> subx, start_y >> suby, 8 >> subx, 8 >> suby);
-    }
+    av1_cdef_copy8(curr, cdef, r, c);
     # idx == -1 (no filter) OR an out-of-range idx => copy-through only. Never
     # index the fh CDEF strength arrays (8 entries; 2^cdef_bits <= 8) with an
     # unvalidated idx — trust-no-input, even though read_cdef bounds it to
     # [0, 2^cdef_bits). Guards a garbage/fuzzed CdefIdx.
     if ((idx < 0) || (idx >= 8)) { return 0; }
-    # skip = all four 4x4 sub-blocks skipped (short-circuit AND over the grid).
-    var skip = av1_grid_get(tile, AV1TILE_SKIPS, r, c);
-    if (skip) { skip = av1_grid_get(tile, AV1TILE_SKIPS, r + 1, c); }
-    if (skip) { skip = av1_grid_get(tile, AV1TILE_SKIPS, r, c + 1); }
-    if (skip) { skip = av1_grid_get(tile, AV1TILE_SKIPS, r + 1, c + 1); }
-    if (skip) { return 0; }
-    # 0.8.12: work that cannot change the output is skipped. Both strengths 0 make 7.15.3 the identity (constrain is
-    # 0, so x + ((8 + 0) >> 4) = x, inside [min, max]); and the direction search feeds only a nonzero primary
-    # strength (dir = 0 and priStr stays 0 otherwise), so with both primaries 0 it is not run.
-    var ypri = av1_fh_cdef_y_pri(fh, idx);
-    var uvpri = 0;
-    var uvsec = 0;
-    if (np > 1) { uvpri = av1_fh_cdef_uv_pri(fh, idx); uvsec = av1_fh_cdef_uv_sec(fh, idx); }
-    if ((ypri == 0) && (av1_fh_cdef_y_sec(fh, idx) == 0) && (uvpri == 0) && (uvsec == 0)) { return 0; }
-    var coeff_shift = dr_frame_bit_depth(curr) - 8;
+    if (av1_cdef_skip8(tile, r, c)) { return 0; }
+    if (av1_cdef_idx_identity(fh, idx, dr_frame_num_planes(curr))) { return 0; }
     var scr = av1_cdef_scratch();
     if (scr == 0) { return DR_ERR_OOM; }
     var dv = scr + AV1CDS_DV;
     var ydir = 0;
     var var_v = 0;
-    if ((ypri != 0) || (uvpri != 0)) {
+    # the direction search feeds only a nonzero primary strength (dir = 0 and priStr stays 0 otherwise), so with both
+    # primaries 0 it is not run (0.8.12)
+    var uvpri = 0;
+    if (dr_frame_num_planes(curr) > 1) { uvpri = av1_fh_cdef_uv_pri(fh, idx); }
+    if ((av1_fh_cdef_y_pri(fh, idx) != 0) || (uvpri != 0)) {
         av1_cdef_direction(curr, r, c, dv);
         ydir = load64(dv + 0);
         var_v = load64(dv + 8);
     }
+    return av1_cdef_block_filter(curr, cdef, fh, tile, r, c, idx, ydir, var_v);
+}
+# copy the 8x8 block at MI (r, c) curr -> cdef (7.15.1): luma, then chroma
+fn av1_cdef_copy8(curr, cdef, r, c): i64 {
+    var subx = dr_frame_subx(curr);
+    var suby = dr_frame_suby(curr);
+    var start_y = r * 4;
+    var start_x = c * 4;
+    av1_cdef_copy_rect(curr, cdef, 0, start_x, start_y, 8, 8);
+    if (dr_frame_num_planes(curr) > 1) {
+        av1_cdef_copy_rect(curr, cdef, 1, start_x >> subx, start_y >> suby, 8 >> subx, 8 >> suby);
+        av1_cdef_copy_rect(curr, cdef, 2, start_x >> subx, start_y >> suby, 8 >> subx, 8 >> suby);
+    }
+    return 0;
+}
+# skip = all four 4x4 sub-blocks of the 8x8 at MI (r, c) skipped (short-circuit AND over the grid): no filtering
+fn av1_cdef_skip8(tile, r, c): i64 {
+    var skip = av1_grid_get(tile, AV1TILE_SKIPS, r, c);
+    if (skip) { skip = av1_grid_get(tile, AV1TILE_SKIPS, r + 1, c); }
+    if (skip) { skip = av1_grid_get(tile, AV1TILE_SKIPS, r, c + 1); }
+    if (skip) { skip = av1_grid_get(tile, AV1TILE_SKIPS, r + 1, c + 1); }
+    return skip;
+}
+# 0.8.12: 1 when strength entry idx is the identity, so the block is its copy. Both strengths 0 make 7.15.3 the
+# identity (constrain is 0, so x + ((8 + 0) >> 4) = x, inside [min, max]); np planes (chroma's read only when np > 1).
+fn av1_cdef_idx_identity(fh, idx, np): i64 {
+    var uvpri = 0;
+    var uvsec = 0;
+    if (np > 1) { uvpri = av1_fh_cdef_uv_pri(fh, idx); uvsec = av1_fh_cdef_uv_sec(fh, idx); }
+    if ((av1_fh_cdef_y_pri(fh, idx) == 0) && (av1_fh_cdef_y_sec(fh, idx) == 0) && (uvpri == 0) && (uvsec == 0)) {
+        return 1;
+    }
+    return 0;
+}
+# The frame-only half of av1_cdef_block for the 8x8 at MI (r, c) of curr: out = {skip, yDir, var} (3 i64) — skip as
+# av1_cdef_skip8, and for a block that is not skipped the direction search's (7.15.2) yDir and var, whatever the
+# strengths (0, 0 for a skipped one). DR_OK, or DR_ERR_OOM (the scratch).
+fn av1_cdef_block_dir(curr, tile, r, c, out): i64 {
+    store64(out, 0);
+    store64(out + 8, 0);
+    store64(out + 16, 0);
+    if (av1_cdef_skip8(tile, r, c)) { store64(out, 1); return DR_OK; }
+    var scr = av1_cdef_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var dv = scr + AV1CDS_DV;
+    av1_cdef_direction(curr, r, c, dv);
+    store64(out + 8, load64(dv + 0));
+    store64(out + 16, load64(dv + 8));
+    return DR_OK;
+}
+# av1_cdef_block with its frame-only half given: pre = av1_cdef_block_dir's out for the same curr, tile, r and c. The
+# same output as av1_cdef_block(curr, cdef, fh, tile, r, c, idx): the copy, the same tests, then the filter with the
+# same yDir and var wherever they are read — av1_cdef_block searches only when a primary strength is nonzero, and
+# yDir and var are read only then (a zero primary takes dir 0 and stays 0 whatever var is).
+fn av1_cdef_block_pre(curr, cdef, fh, tile, r, c, idx, pre): i64 {
+    av1_cdef_copy8(curr, cdef, r, c);
+    if ((idx < 0) || (idx >= 8)) { return 0; }
+    if (load64(pre) != 0) { return 0; }
+    if (av1_cdef_idx_identity(fh, idx, dr_frame_num_planes(curr))) { return 0; }
+    if (av1_cdef_scratch() == 0) { return DR_ERR_OOM; }
+    return av1_cdef_block_filter(curr, cdef, fh, tile, r, c, idx, load64(pre + 8), load64(pre + 16));
+}
+# The filter half of 7.15.1 for the 8x8 at MI (r, c), strength entry idx (0..7) of fh, the block's yDir and var given:
+# the luma filter at the var-scaled primary strength (steps 1-7), then both chroma planes at the uv strengths and the
+# uv-remapped direction (steps 8-13). Returns 0.
+fn av1_cdef_block_filter(curr, cdef, fh, tile, r, c, idx, ydir, var_v): i64 {
+    var mi_cols = load64(tile + AV1TILE_MI_COLS);
+    var mi_rows = load64(tile + AV1TILE_MI_ROWS);
+    var np = dr_frame_num_planes(curr);
+    var subx = dr_frame_subx(curr);
+    var suby = dr_frame_suby(curr);
+    var coeff_shift = dr_frame_bit_depth(curr) - 8;
     var damping = av1_fh_cdef_damping(fh);
     # --- luma (plane 0): var-scaled primary strength (7.15.1 steps 1-7) ---
     var pri = av1_fh_cdef_y_pri(fh, idx) << coeff_shift;

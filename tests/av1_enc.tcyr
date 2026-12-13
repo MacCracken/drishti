@@ -194,6 +194,35 @@ fn test_ec_lossy() {
     assert(Ec_Bytes < fine, "qindex 200 codes fewer bytes than qindex 20");
 }
 
+# THE RESIDUAL AT THE PICTURE'S EDGE (0.8.12): av1_enc_tx_levels reads source minus prediction through row pointers,
+# and codes 0 for the samples of a transform block past the picture. A round trip cannot see that residual (the decoder
+# decodes whatever was coded), so these pin the stream: pictures whose width and height end mid-transform-block, coded
+# lossy, fixed and with the key frame's decisions, each stream's length and digest (sum of (i + 1) * byte mod 2^40)
+# the 0.8.11 encoder's on the same input (its residual was two dr_frame_get calls a sample).
+fn ec_pin_digest(tu, n): i64 {
+    var d = 0;
+    var i = 0;
+    while (i < n) { d = (d + ((i + 1) * load8(tu + i))) & ((1 << 40) - 1); i = i + 1; }
+    return d;
+}
+fn ec_pin_case(w, h, np, subx, suby, bd, kind, seed, q, bs, decide, nbytes, dig, tag): i64 {
+    Ec_Decide = decide;
+    var src = ec_pic(w, h, np, subx, suby, bd, kind, seed);
+    assert_eq(ec_run(src, q, bs), 0, tag);
+    assert_eq(Ec_Bytes, nbytes, tag);
+    assert_eq(ec_pin_digest(Ec_Tu, Ec_Bytes), dig, tag);
+    Ec_Decide = 0;
+    return 0;
+}
+fn test_ec_edge_residual() {
+    ec_pin_case(97, 71, 3, 1, 1, 8, 1, 5, 128, 9, 0, 5313, 1807728894, "edge residual: 97x71 4:2:0 noise, 32x32");
+    ec_pin_case(33, 17, 3, 0, 0, 10, 3, 6, 60, 12, 0, 212, 2781601, "edge residual: 33x17 4:4:4 10-bit blob, 64x64");
+    ec_pin_case(9, 65, 1, 1, 1, 8, 0, 7, 200, 6, 0, 81, 408932, "edge residual: 9x65 monochrome gradient, 16x16");
+    ec_pin_case(45, 27, 3, 1, 1, 8, 3, 8, 100, 12, 31, 122, 911276, "edge residual: 45x27 blob, deciding");
+    ec_pin_case(70, 38, 3, 1, 0, 12, 1, 9, 90, 9, 31, 3447, 759877691, "edge residual: 70x38 4:2:2 12-bit, deciding");
+    return 0;
+}
+
 fn test_ec_flat() {
     # a flat mid-grey picture predicts exactly (DC of nothing is 1 << (BitDepth - 1)): every block skip, every
     # sample back, and the frame OBU's tile is the 2 bytes of an all-skip 64x64 tile
@@ -1458,6 +1487,8 @@ fn main() {
     Ec_Sb = 0;
     test_group("keyframe encoder at 128x128 superblocks: 128x128 blocks, overhangs, the same picture");
     test_ec_sb128();
+    test_group("0.8.12 P(-1): the residual at the picture's edge, pinned to the 0.8.11 encoder's streams");
+    test_ec_edge_residual();
     test_group("keyframe encoder: a flat picture is all skip");
     test_ec_flat();
     test_group("keyframe encoder: what the decoder reads — block sizes, modes, skips");

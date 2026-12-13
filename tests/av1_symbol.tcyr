@@ -570,6 +570,677 @@ fn test_sym_log_replay() {
     return 0;
 }
 
+# ================================================================
+# THE 0.8.12 REWRITE (PERF-11, ENC-8): the coder against itself as written through 0.8.11. The decoder now reads its
+# renormalization bits through a window instead of the bit reader, finds 15 - FloorLog2 by table, inlines the bound's
+# entry check and the CDF update, and unrolls read_bool; the encoder keeps its pre-carry words as u16 and costs a
+# symbol inline. The tref_ functions below are the 0.8.11 code transcribed (8.2.2 / 8.2.3 / 8.2.4 / 8.2.6 as written,
+# over its own one-bit-at-a-time reader, so they do not move when bits.cyr does); every case compares the two coders
+# operation by operation — symbol, SymbolValue, SymbolRange, SymbolMaxBits, the sticky error, every CDF, the reader's
+# position after exit_symbol, and the encoder's bytes.
+# ================================================================
+enum TrSymOff {
+    TRS_BUF = 0;       # the partition (borrowed)
+    TRS_LEN = 8;       # its bytes
+    TRS_POS = 16;      # the reader's bit position
+    TRS_BERR = 24;     # the reader's sticky error
+    TRS_VALUE = 32;
+    TRS_RANGE = 40;
+    TRS_MAXBITS = 48;
+    TRS_DIS = 56;
+    TRS_ERR = 64;
+    TRS_BOOL = 72;     # {1 << 14, 1 << 15, 0}: 3 i64
+    TRS_SIZE = 96;
+}
+# DrBr's 0.8.11 reads: one bit at a time, MSB first; f(n) refuses n outside [0, 32] (BOUNDS) and a short buffer
+# (TRUNCATED, cursor unmoved)
+fn tref_br_bit(r): i64 {
+    var pos = load64(r + TRS_POS);
+    if (pos >= (load64(r + TRS_LEN) << 3)) { store64(r + TRS_BERR, DR_ERR_TRUNCATED); return 0; }
+    store64(r + TRS_POS, pos + 1);
+    return (load8(load64(r + TRS_BUF) + (pos >> 3)) >> (7 - (pos & 7))) & 1;
+}
+fn tref_br_bits(r, n): i64 {
+    if (load64(r + TRS_BERR) != DR_OK) { return 0; }
+    if ((n < 0) || (n > 32)) { store64(r + TRS_BERR, DR_ERR_BOUNDS); return 0; }
+    if (n == 0) { return 0; }
+    if (((load64(r + TRS_LEN) << 3) - load64(r + TRS_POS)) < n) { store64(r + TRS_BERR, DR_ERR_TRUNCATED); return 0; }
+    var v = 0;
+    var i = 0;
+    while (i < n) { v = (v << 1) + tref_br_bit(r); i = i + 1; }
+    return v;
+}
+fn tref_cdf_update(cdf, symbol, n): i64 {
+    var count = load64(cdf + (n * 8));
+    var fl = dr_floor_log2(n);
+    if (fl > 2) { fl = 2; }
+    var rate = 3 + fl;
+    if (count > 15) { rate = rate + 1; }
+    if (count > 31) { rate = rate + 1; }
+    var i = 0;
+    var tmp = 0;
+    while (i < (n - 1)) {
+        if (i == symbol) { tmp = AV1_CDF_PROB_TOP; }
+        var ci = load64(cdf + (i * 8));
+        if (tmp < ci) {
+            store64(cdf + (i * 8), ci - ((ci - tmp) >> rate));
+        } else {
+            store64(cdf + (i * 8), ci + ((tmp - ci) >> rate));
+        }
+        i = i + 1;
+    }
+    if (count < 32) { store64(cdf + (n * 8), count + 1); }
+    return 0;
+}
+fn tref_init(buf, sz, dis): i64 {
+    var r = alloc(TRS_SIZE);
+    store64(r + TRS_BUF, buf);
+    store64(r + TRS_LEN, sz);
+    store64(r + TRS_POS, 0);
+    store64(r + TRS_BERR, DR_OK);
+    var num_bits = sz * 8;
+    if (num_bits > 15) { num_bits = 15; }
+    var bufv = tref_br_bits(r, num_bits);
+    store64(r + TRS_VALUE, 32767 ^ (bufv << (15 - num_bits)));
+    store64(r + TRS_RANGE, 32768);
+    store64(r + TRS_MAXBITS, (8 * sz) - 15);
+    store64(r + TRS_DIS, dis);
+    store64(r + TRS_ERR, DR_OK);
+    store64(r + TRS_BOOL, 16384);
+    store64(r + TRS_BOOL + 8, 32768);
+    store64(r + TRS_BOOL + 16, 0);
+    return r;
+}
+fn tref_decode(r, cdf, n, adapt): i64 {
+    if (load64(r + TRS_ERR) != DR_OK) { return 0; }
+    if ((n < 2) || (load64(cdf + ((n - 1) * 8)) != AV1_CDF_PROB_TOP)) {
+        store64(r + TRS_ERR, DR_ERR_BOUNDS);
+        return 0;
+    }
+    var range = load64(r + TRS_RANGE);
+    var value = load64(r + TRS_VALUE);
+    var symbol = 0 - 1;
+    var cur = range;
+    var prev = range;
+    while (1) {
+        symbol = symbol + 1;
+        prev = cur;
+        var cv = load64(cdf + (symbol * 8));
+        if ((cv < 0) || (cv > AV1_CDF_PROB_TOP)) {
+            store64(r + TRS_ERR, DR_ERR_BOUNDS);
+            return 0;
+        }
+        var f = AV1_CDF_PROB_TOP - cv;
+        cur = ((range >> 8) * (f >> AV1_EC_PROB_SHIFT)) >> (7 - AV1_EC_PROB_SHIFT);
+        cur = cur + (AV1_EC_MIN_PROB * (n - symbol - 1));
+        if (value >= cur) { break; }
+    }
+    range = prev - cur;
+    value = value - cur;
+    var bits = 15 - dr_floor_log2(range);
+    range = range << bits;
+    var max_bits = load64(r + TRS_MAXBITS);
+    var avail = max_bits;
+    if (avail < 0) { avail = 0; }
+    var num_bits = bits;
+    if (num_bits > avail) { num_bits = avail; }
+    var new_data = tref_br_bits(r, num_bits);
+    if (load64(r + TRS_BERR) != DR_OK) {
+        store64(r + TRS_ERR, load64(r + TRS_BERR));
+        return 0;
+    }
+    var padded = new_data << (bits - num_bits);
+    value = padded ^ (((value + 1) << bits) - 1);
+    store64(r + TRS_MAXBITS, max_bits - bits);
+    store64(r + TRS_RANGE, range);
+    store64(r + TRS_VALUE, value);
+    if (adapt) { tref_cdf_update(cdf, symbol, n); }
+    return symbol;
+}
+fn tref_read_symbol(r, cdf, n): i64 {
+    var adapt = 1;
+    if (load64(r + TRS_DIS)) { adapt = 0; }
+    return tref_decode(r, cdf, n, adapt);
+}
+fn tref_read_bool(r): i64 { return tref_decode(r, r + TRS_BOOL, 2, 0); }
+fn tref_read_literal(r, n): i64 {
+    var x = 0;
+    var i = 0;
+    while (i < n) { x = (2 * x) + tref_read_bool(r); i = i + 1; }
+    return x;
+}
+fn tref_buf_bit(r, p): i64 {
+    if ((p < 0) || ((p >> 3) >= load64(r + TRS_LEN))) { return 0 - 1; }
+    return (load8(load64(r + TRS_BUF) + (p >> 3)) >> (7 - (p & 7))) & 1;
+}
+fn tref_exit(r): i64 {
+    if (load64(r + TRS_ERR) != DR_OK) { return load64(r + TRS_ERR); }
+    var max_bits = load64(r + TRS_MAXBITS);
+    if (max_bits < (0 - 14)) { store64(r + TRS_ERR, AV1_ERR_BAD_FRAME); return AV1_ERR_BAD_FRAME; }
+    var lead = max_bits + 15;
+    if (lead > 15) { lead = 15; }
+    var trailing = load64(r + TRS_POS) - lead;
+    if (max_bits > 0) {
+        # dr_br_skip's 0.8.11 semantics: sticky first, TRUNCATED (cursor unmoved) past the end
+        if (load64(r + TRS_BERR) == DR_OK) {
+            if (((load64(r + TRS_LEN) << 3) - load64(r + TRS_POS)) < max_bits) {
+                store64(r + TRS_BERR, DR_ERR_TRUNCATED);
+            } else {
+                store64(r + TRS_POS, load64(r + TRS_POS) + max_bits);
+            }
+        }
+        if (load64(r + TRS_BERR) != DR_OK) {
+            store64(r + TRS_ERR, load64(r + TRS_BERR));
+            return load64(r + TRS_BERR);
+        }
+    }
+    var end = load64(r + TRS_POS);
+    if (tref_buf_bit(r, trailing) != 1) { store64(r + TRS_ERR, AV1_ERR_BAD_FRAME); return AV1_ERR_BAD_FRAME; }
+    var p = trailing + 1;
+    while ((p < end) && ((p & 7) != 0)) {
+        if (tref_buf_bit(r, p) != 0) { store64(r + TRS_ERR, AV1_ERR_BAD_FRAME); return AV1_ERR_BAD_FRAME; }
+        p = p + 1;
+    }
+    while ((p + 8) <= end) {
+        if (load8(load64(r + TRS_BUF) + (p >> 3)) != 0) {
+            store64(r + TRS_ERR, AV1_ERR_BAD_FRAME);
+            return AV1_ERR_BAD_FRAME;
+        }
+        p = p + 8;
+    }
+    return DR_OK;
+}
+
+var Tr_Seed = 2024;
+fn tr_rnd(): i64 {
+    Tr_Seed = ((Tr_Seed * 1103515245) + 12345) & 2147483647;
+    return Tr_Seed >> 8;
+}
+# a random CDF for n symbols into a and b alike: n strictly increasing entries ending at 1 << 15, a count in [0, 32]
+fn tr_cdf_pair(a, b, n): i64 {
+    var v = 0;
+    var i = 0;
+    while (i < (n - 1)) {
+        var room = (AV1_CDF_PROB_TOP - v) - ((n - 1) - i);   # leave one per entry still to come
+        v = v + 1 + (tr_rnd() % ((room >> 1) + 1));
+        if ((tr_rnd() % 9) == 0) { v = v + (room >> 2); }   # now and then a big step: a likely symbol
+        if (v > (AV1_CDF_PROB_TOP - ((n - 1) - i))) { v = AV1_CDF_PROB_TOP - ((n - 1) - i); }
+        store64(a + (i * 8), v);
+        store64(b + (i * 8), v);
+        i = i + 1;
+    }
+    store64(a + ((n - 1) * 8), AV1_CDF_PROB_TOP);
+    store64(b + ((n - 1) * 8), AV1_CDF_PROB_TOP);
+    var cnt = tr_rnd() % 33;
+    store64(a + (n * 8), cnt);
+    store64(b + (n * 8), cnt);
+    return 0;
+}
+# the coders' states differ: count it
+var Tr_Bad = 0;
+fn tr_cmp(sd, r, got, want): i64 {
+    if ((got != want) || (av1_sym_dec_value(sd) != load64(r + TRS_VALUE))
+      || (av1_sym_dec_range(sd) != load64(r + TRS_RANGE)) || (av1_sym_dec_max_bits(sd) != load64(r + TRS_MAXBITS))
+      || (av1_sym_dec_err(sd) != load64(r + TRS_ERR))) {
+        Tr_Bad = Tr_Bad + 1;
+    }
+    return 0;
+}
+# one random operation on both decoders over cdfs a (new) / b (reference): 8 CDFs, sizes in ns
+fn tr_op(sd, r, a, b, ns): i64 {
+    var kind = tr_rnd() % 6;
+    var k = tr_rnd() % 8;
+    var n = load64(ns + (k * 8));
+    var ca = load64(a + (k * 8));
+    var cb = load64(b + (k * 8));
+    if (kind <= 1) { return tr_cmp(sd, r, av1_sym_read_symbol(sd, ca, n), tref_read_symbol(r, cb, n)); }
+    if (kind == 2) { return tr_cmp(sd, r, av1_sym_read_bool(sd), tref_read_bool(r)); }
+    if (kind == 3) {
+        var ln = 1 + (tr_rnd() % 8);
+        return tr_cmp(sd, r, av1_sym_read_literal(sd, ln), tref_read_literal(r, ln));
+    }
+    var ad = kind & 1;                       # av1_sym_decode with the adapt flag given
+    return tr_cmp(sd, r, av1_sym_decode(sd, ca, n, ad), tref_decode(r, cb, n, ad));
+}
+# the reader's position after exit_symbol, both coders
+fn tr_cmp_pos(sd, r): i64 {
+    if (dr_br_bit_pos(load64(sd + AV1SD_BR)) != load64(r + TRS_POS)) { Tr_Bad = Tr_Bad + 1; }
+    return 0;
+}
+
+# Decoders over 700 partitions — random bytes, all zeros, all ones, sparse, and encoder output (valid streams, 0..3
+# padding bytes after) — 0..40 bytes, adaptation on and off, 0..299 random operations each, exit_symbol at a random
+# point or after the last (encoder output: after exactly the coded symbols, so it passes) and operations after it
+# (the reader spent: f(numBits) TRUNCATED), then exit again; now and then a CDF broken (an entry out of range, a wrong
+# terminator) or the read_bool CDF overwritten. Every operation compared; the counts below say each path ran.
+fn test_sym_dec_vs_ref() {
+    var buf = alloc(64);   # bytes
+    var a = alloc(8 * 8);    # 8 CDF pointers (new coder)
+    var b = alloc(8 * 8);    # the same 8, the reference's copies
+    var ns = alloc(8 * 8);   # their sizes
+    var c = alloc(8 * 8);    # the encoder's copies (mode 4)
+    var k = 0;
+    while (k < 8) {
+        store64(a + (k * 8), alloc(17 * 8));
+        store64(b + (k * 8), alloc(17 * 8));
+        store64(c + (k * 8), alloc(17 * 8));
+        k = k + 1;
+    }
+    var ops = alloc(400 * 16);   # a valid stream's operations: kind (0 symbol, 1 bool), value
+    var ops_total = 0;
+    var past_end = 0;
+    var exit_ok = 0;
+    var exit_bad = 0;
+    var trunc = 0;
+    var bounds = 0;
+    var fallback = 0;
+    Tr_Bad = 0;
+    Tr_Seed = 2024;
+    var trial = 0;
+    while (trial < 700) {
+        var mode = trial % 5;
+        var dis = (trial >> 3) & 1;
+        k = 0;
+        while (k < 8) {
+            var nn = 2 + (tr_rnd() % 15);
+            store64(ns + (k * 8), nn);
+            tr_cdf_pair(load64(a + (k * 8)), load64(b + (k * 8)), nn);
+            k = k + 1;
+        }
+        var sz = tr_rnd() % 41;
+        var nops = tr_rnd() % 300;
+        var exit_at = tr_rnd() % (nops + 1);
+        if (mode == 4) {
+            # a valid stream: nops symbols / bools coded, padded with 0..3 zero bytes; the encoder adapts its own copies
+            var enc = av1_sym_enc_init(64, dis);
+            var kc = 0;
+            while (kc < 8) {
+                dr_copy(load64(c + (kc * 8)), load64(a + (kc * 8)), 17 * 8);
+                kc = kc + 1;
+            }
+            var j = 0;
+            nops = 1 + (tr_rnd() % 120);
+            while (j < nops) {
+                var kk = tr_rnd() % 8;
+                var sv = tr_rnd() % load64(ns + (kk * 8));
+                if ((tr_rnd() % 3) == 0) {
+                    kk = 8;
+                    sv = tr_rnd() & 1;
+                    av1_sym_encode_bool(enc, sv);
+                } else {
+                    av1_sym_encode_symbol(enc, load64(c + (kk * 8)), load64(ns + (kk * 8)), sv);
+                }
+                store64(ops + (j * 16), kk);
+                store64(ops + (j * 16) + 8, sv);
+                j = j + 1;
+            }
+            var olen = 0;
+            var out = av1_sym_enc_finish(enc, &olen);
+            sz = olen + (tr_rnd() % 4);
+            if (sz > 64) { sz = 64; }
+            var x = 0;
+            while (x < sz) {
+                var by = 0;
+                if (x < olen) { by = load8(out + x); }
+                store8(buf + x, by);
+                x = x + 1;
+            }
+            exit_at = nops;
+        } else {
+            var y = 0;
+            while (y < sz) {
+                var v = tr_rnd() & 255;
+                if (mode == 1) { v = 0; }
+                if (mode == 2) { v = 255; }
+                if ((mode == 3) && ((tr_rnd() % 4) != 0)) { v = 0; }
+                store8(buf + y, v);
+                y = y + 1;
+            }
+        }
+        var sd = av1_sym_dec_init(buf, sz, dis);
+        var r = tref_init(buf, sz, dis);
+        tr_cmp(sd, r, 0, 0);
+        if ((mode != 4) && ((trial % 7) == 3)) {
+            # break one CDF the same way in both: an entry out of range, or a terminator that is not 1 << 15
+            var kb = tr_rnd() % 8;
+            var nb = load64(ns + (kb * 8));
+            var at = tr_rnd() % nb;
+            var bad = 40000;
+            if ((trial % 2) == 0) { bad = 0 - 5; }
+            store64(load64(a + (kb * 8)) + (at * 8), bad);
+            store64(load64(b + (kb * 8)) + (at * 8), bad);
+        }
+        if ((mode != 4) && ((trial % 11) == 5)) {
+            # the read_bool CDF overwritten (only memory can do it): the generic search reads it, as before
+            store64(sd + AV1SD_BOOL_CDF, 20000);
+            store64(r + TRS_BOOL, 20000);
+            fallback = fallback + 1;
+        }
+        var i = 0;
+        while (i < nops) {
+            if (i == exit_at) {
+                var e1 = av1_sym_dec_exit(sd);
+                var e2 = tref_exit(r);
+                tr_cmp(sd, r, e1, e2);
+                tr_cmp_pos(sd, r);
+                if (e2 == DR_OK) { exit_ok = exit_ok + 1; } else { exit_bad = exit_bad + 1; }
+            }
+            if (mode == 4) {
+                var ok = load64(ops + (i * 16));
+                if (ok == 8) {
+                    tr_cmp(sd, r, av1_sym_read_bool(sd), tref_read_bool(r));
+                } else {
+                    var n4 = load64(ns + (ok * 8));
+                    tr_cmp(sd, r, av1_sym_read_symbol(sd, load64(a + (ok * 8)), n4),
+                      tref_read_symbol(r, load64(b + (ok * 8)), n4));
+                }
+            } else {
+                tr_op(sd, r, a, b, ns);
+            }
+            if (load64(r + TRS_ERR) == DR_ERR_TRUNCATED) { trunc = trunc + 1; }
+            if (load64(r + TRS_ERR) == DR_ERR_BOUNDS) { bounds = bounds + 1; }
+            if (load64(r + TRS_MAXBITS) < 0) { past_end = past_end + 1; }
+            ops_total = ops_total + 1;
+            i = i + 1;
+        }
+        var f1 = av1_sym_dec_exit(sd);
+        var f2 = tref_exit(r);
+        tr_cmp(sd, r, f1, f2);
+        tr_cmp_pos(sd, r);
+        if (f2 == DR_OK) { exit_ok = exit_ok + 1; } else { exit_bad = exit_bad + 1; }
+        # after the exit: the reader is spent
+        var m = 0;
+        while (m < 6) {
+            tr_op(sd, r, a, b, ns);
+            if (load64(r + TRS_ERR) == DR_ERR_TRUNCATED) { trunc = trunc + 1; }
+            m = m + 1;
+        }
+        tr_cmp(sd, r, av1_sym_dec_exit(sd), tref_exit(r));
+        tr_cmp_pos(sd, r);
+        k = 0;
+        while (k < 8) {
+            var s = 0;
+            while (s <= load64(ns + (k * 8))) {
+                if (load64(load64(a + (k * 8)) + (s * 8)) != load64(load64(b + (k * 8)) + (s * 8))) {
+                    Tr_Bad = Tr_Bad + 1;
+                }
+                s = s + 1;
+            }
+            k = k + 1;
+        }
+        trial = trial + 1;
+    }
+    assert_eq(Tr_Bad, 0, "700 partitions: every operation, state, CDF and exit as the 0.8.11 decoder's");
+    assert(ops_total > 60000, "...over 60000 operations");
+    assert(past_end > 10000, "...thousands of them past the partition's end (SymbolMaxBits < 0)");
+    assert(exit_ok > 100, "...exit_symbol passing (encoder output)");
+    assert(exit_bad > 100, "...and refusing");
+    assert(trunc > 100, "...reads after a passing exit: TRUNCATED, as f(numBits) latched it");
+    assert(bounds > 100, "...broken CDFs: the symbol-range bound's DR_ERR_BOUNDS");
+    assert(fallback > 20, "...the read_bool CDF overwritten: read through the generic search");
+    return 0;
+}
+
+# av1_cdf_update against the 0.8.11 loop: N in 0..17, every symbol from -2 to N + 1, counts 0..34, CDFs valid, with
+# entries out of range (negative, above 1 << 15), and of the two arms' edges — the split loops must take the spec's
+# arm for every entry
+fn test_sym_cdf_update_vs_ref() {
+    var a = alloc(20 * 8);
+    var b = alloc(20 * 8);
+    var edges = alloc(7 * 8);   # 7 i64
+    store64(edges, 0);
+    store64(edges + 8, 1);
+    store64(edges + 16, 2);
+    store64(edges + 24, AV1_CDF_PROB_TOP - 1);
+    store64(edges + 32, AV1_CDF_PROB_TOP);
+    store64(edges + 40, AV1_CDF_PROB_TOP + 1);
+    store64(edges + 48, 0 - 1);
+    var bad = 0;
+    var cases = 0;
+    Tr_Seed = 77;
+    var n = 0;
+    while (n <= 17) {
+        var sym = 0 - 2;
+        while (sym <= (n + 1)) {
+            var rep = 0;
+            while (rep < 12) {
+                var i = 0;
+                while (i <= n) {
+                    var v = tr_rnd() % 32769;
+                    if ((rep % 4) == 1) { v = (tr_rnd() % 70000) - 3000; }   # out of range now and then
+                    if ((rep % 4) == 2) {
+                        # the arms' edges: 0, 1, 2 and 1 << 15 - 1, 1 << 15, 1 << 15 + 1, and -1
+                        v = load64(edges + ((tr_rnd() % 7) * 8));
+                    }
+                    if (i == n) { v = tr_rnd() % 35; }                        # the count
+                    store64(a + (i * 8), v);
+                    store64(b + (i * 8), v);
+                    i = i + 1;
+                }
+                av1_cdf_update(a, sym, n);
+                tref_cdf_update(b, sym, n);
+                i = 0;
+                while (i <= n) {
+                    if (load64(a + (i * 8)) != load64(b + (i * 8))) { bad = bad + 1; }
+                    i = i + 1;
+                }
+                cases = cases + 1;
+                rep = rep + 1;
+            }
+            sym = sym + 1;
+        }
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "av1_cdf_update: every entry as the 0.8.11 loop's");
+    assert_eq(cases, 2700, "...over 18 sizes x every symbol x 12 CDFs");
+    return 0;
+}
+
+# the renormalization table against its definition, 15 - FloorLog2( x ), over [0, 70000] and a few far outside
+fn test_sym_norm_bits() {
+    var bad = 0;
+    var x = 0;
+    while (x <= 70000) {
+        if (av1_sym_norm_bits(x) != (15 - dr_floor_log2(x))) { bad = bad + 1; }
+        x = x + 1;
+    }
+    assert_eq(bad, 0, "15 - FloorLog2( x ) for every x in [0, 70000]");
+    assert_eq(av1_sym_norm_bits(1), 15, "x = 1: 15");
+    assert_eq(av1_sym_norm_bits(255), 8, "x = 255: 8");
+    assert_eq(av1_sym_norm_bits(256), 7, "x = 256: 7");
+    assert_eq(av1_sym_norm_bits(32767), 1, "x = 32767: 1");
+    assert_eq(av1_sym_norm_bits(32768), 0, "x = 32768: 0");
+    assert_eq(av1_sym_norm_bits(0), 16, "x = 0: 16 (FloorLog2( 0 ) = -1)");
+    assert_eq(av1_sym_norm_bits(1 << 40), 15 - 40, "x = 2^40: the definition's");
+    assert_eq(av1_sym_norm_bits(0 - 1), 15 - 63, "x = -1: read unsigned, as dr_floor_log2 reads it");
+    return 0;
+}
+
+# ---- the encoder: the 0.8.11 range coder (i64 pre-carry words, 15 - dr_floor_log2) transcribed ----
+enum TrEncOff {
+    TRE_LOW = 0;
+    TRE_RNG = 8;
+    TRE_CNT = 16;
+    TRE_PC = 24;       # pre-carry words, one i64 each
+    TRE_LEN = 32;
+    TRE_SIZE = 40;
+}
+fn tref_enc_init(): i64 {
+    var e = alloc(TRE_SIZE);
+    store64(e + TRE_LOW, 0);
+    store64(e + TRE_RNG, 32768);
+    store64(e + TRE_CNT, 0 - 9);
+    store64(e + TRE_PC, alloc(20000 * 8));   # 20000 i64
+    store64(e + TRE_LEN, 0);
+    return e;
+}
+fn tref_enc_push(e, val): i64 {
+    store64(load64(e + TRE_PC) + (load64(e + TRE_LEN) * 8), val & 0xFFFF);
+    store64(e + TRE_LEN, load64(e + TRE_LEN) + 1);
+    return 0;
+}
+fn tref_enc_q(e, cvs, cvp, n, sym): i64 {
+    var r = load64(e + TRE_RNG);
+    var fv = AV1_CDF_PROB_TOP - cvs;
+    var v = ((r >> 8) * (fv >> AV1_EC_PROB_SHIFT)) >> (7 - AV1_EC_PROB_SHIFT);
+    v = v + (AV1_EC_MIN_PROB * (n - sym - 1));
+    var u = r;
+    if (sym > 0) {
+        var fu = AV1_CDF_PROB_TOP - cvp;
+        u = ((r >> 8) * (fu >> AV1_EC_PROB_SHIFT)) >> (7 - AV1_EC_PROB_SHIFT);
+        u = u + (AV1_EC_MIN_PROB * (n - sym));
+    }
+    var low = load64(e + TRE_LOW) + (r - u);
+    var new_rng = u - v;
+    var c = load64(e + TRE_CNT);
+    var d = 15 - dr_floor_log2(new_rng);
+    var s = c + d;
+    if (s >= 0) {
+        c = c + 16;
+        var m = (1 << c) - 1;
+        if (s >= 8) {
+            tref_enc_push(e, (low >> c) & 0xFFFF);
+            low = low & m;
+            c = c - 8;
+            m = m >> 8;
+        }
+        tref_enc_push(e, (low >> c) & 0xFFFF);
+        s = c + d - 24;
+        low = low & m;
+    }
+    store64(e + TRE_CNT, s);
+    store64(e + TRE_LOW, low << d);
+    store64(e + TRE_RNG, new_rng << d);
+    return 0;
+}
+fn tref_enc_symbol(e, cdf, n, sym, adapt): i64 {
+    var cvp = 0;
+    if (sym > 0) { cvp = load64(cdf + ((sym - 1) * 8)); }
+    tref_enc_q(e, load64(cdf + (sym * 8)), cvp, n, sym);
+    if (adapt) { tref_cdf_update(cdf, sym, n); }
+    return 0;
+}
+fn tref_enc_finish(e, out_len): i64 {
+    var l = load64(e + TRE_LOW);
+    var c = load64(e + TRE_CNT);
+    var s = 10 + c;
+    var m = 0x3FFF;
+    var ev = ((l + m) & ((0 - 1) ^ m)) | (m + 1);
+    if (s > 0) {
+        var nn = (1 << (c + 16)) - 1;
+        while (1) {
+            tref_enc_push(e, (ev >> (c + 16)) & 0xFFFF);
+            ev = ev & nn;
+            s = s - 8;
+            c = c - 8;
+            nn = nn >> 8;
+            if (s <= 0) { break; }
+        }
+    }
+    var len = load64(e + TRE_LEN);
+    var out = alloc(len + 1);
+    var carry = 0;
+    var offs = len;
+    while (offs > 0) {
+        offs = offs - 1;
+        carry = carry + load64(load64(e + TRE_PC) + (offs * 8));
+        store8(out + offs, carry & 0xFF);
+        carry = carry >> 8;
+    }
+    store64(out_len, len);
+    return out;
+}
+
+# Encoders over 60 streams of up to 6000 symbols (pre-carry growth from 64 words: 6 doublings and more), adaptation
+# on and off, symbols / bools / literals over 8 CDFs of 2..16 symbols: the bytes as the 0.8.11 coder's, and the CDFs.
+# Then an estimator: each symbol's cost as av1_sym_cost's (the function the inline cost was), nothing adapted.
+fn test_sym_enc_vs_ref() {
+    var a = alloc(8 * 8);
+    var b = alloc(8 * 8);
+    var ns = alloc(8 * 8);
+    var k = 0;
+    while (k < 8) {
+        store64(a + (k * 8), alloc(17 * 8));
+        store64(b + (k * 8), alloc(17 * 8));
+        k = k + 1;
+    }
+    var bad = 0;
+    var bytes = 0;
+    Tr_Seed = 5150;
+    var t = 0;
+    while (t < 60) {
+        k = 0;
+        while (k < 8) {
+            var nn = 2 + (tr_rnd() % 15);
+            store64(ns + (k * 8), nn);
+            tr_cdf_pair(load64(a + (k * 8)), load64(b + (k * 8)), nn);
+            k = k + 1;
+        }
+        var dis = t & 1;
+        var adapt = 1 - dis;
+        var enc = av1_sym_enc_init(64, dis);
+        var e = tref_enc_init();
+        var nsym = tr_rnd() % 6000;
+        var i = 0;
+        while (i < nsym) {
+            var kind = tr_rnd() % 4;
+            if (kind == 0) {
+                var bit = tr_rnd() & 1;
+                av1_sym_encode_bool(enc, bit);
+                tref_enc_q(e, 16384 + (bit * 16384), 16384 * bit, 2, bit);
+            } else {
+                var kk = tr_rnd() % 8;
+                var n = load64(ns + (kk * 8));
+                var sv = tr_rnd() % n;
+                av1_sym_encode_symbol(enc, load64(a + (kk * 8)), n, sv);
+                tref_enc_symbol(e, load64(b + (kk * 8)), n, sv, adapt);
+            }
+            i = i + 1;
+        }
+        var la = 0;
+        var oa = av1_sym_enc_finish(enc, &la);
+        var lb = 0;
+        var ob = tref_enc_finish(e, &lb);
+        if (la != lb) { bad = bad + 1; }
+        var x = 0;
+        while ((x < la) && (x < lb)) {
+            if (load8(oa + x) != load8(ob + x)) { bad = bad + 1; }
+            x = x + 1;
+        }
+        bytes = bytes + la;
+        k = 0;
+        while (k < 8) {
+            var s = 0;
+            while (s <= load64(ns + (k * 8))) {
+                if (load64(load64(a + (k * 8)) + (s * 8)) != load64(load64(b + (k * 8)) + (s * 8))) { bad = bad + 1; }
+                s = s + 1;
+            }
+            k = k + 1;
+        }
+        t = t + 1;
+    }
+    assert_eq(bad, 0, "60 streams: every byte and every CDF as the 0.8.11 encoder's");
+    assert(bytes > 40000, "...over 40000 bytes");
+    # the estimator: av1_sym_encode's inline cost against av1_sym_cost, symbol by symbol
+    var est = av1_sym_enc_est_new();
+    var cbad = 0;
+    var c2 = 0;
+    while (c2 < 20000) {
+        var kk2 = tr_rnd() % 8;
+        var n2 = load64(ns + (kk2 * 8));
+        var cdf2 = load64(a + (kk2 * 8));
+        var s2 = tr_rnd() % n2;
+        var before = av1_sym_enc_cost(est);
+        var c0 = load64(cdf2);
+        av1_sym_encode_symbol(est, cdf2, n2, s2);
+        if ((av1_sym_enc_cost(est) - before) != av1_sym_cost(cdf2, n2, s2)) { cbad = cbad + 1; }
+        if (load64(cdf2) != c0) { cbad = cbad + 1; }
+        c2 = c2 + 1;
+    }
+    assert_eq(cbad, 0, "an estimator: 20000 symbols each costed as av1_sym_cost, no CDF adapted");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("av1 symbol coder — the symbol-range bound (8.2.6 precondition)");
@@ -597,6 +1268,11 @@ fn main() {
     test_subexp_encode_bounds();
     test_group("av1 symbol coder — adversarial");
     test_sym_truncated();
+    test_group("av1 symbol coder — the 0.8.12 rewrite against the 0.8.11 coder");
+    test_sym_norm_bits();
+    test_sym_cdf_update_vs_ref();
+    test_sym_dec_vs_ref();
+    test_sym_enc_vs_ref();
     return assert_summary();
 }
 

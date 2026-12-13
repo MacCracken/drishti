@@ -248,6 +248,7 @@ fn av1_tile_group_new(max_tiles): i64 {
 }
 fn av1_tg_start(tg): i64 { return load64(tg + AV1TG_TGSTART); }
 fn av1_tg_end(tg): i64 { return load64(tg + AV1TG_TGEND); }
+# test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_tg_num_tiles(tg): i64 { return load64(tg + AV1TG_NUMTILES); }
 # tiles carried by THIS group (tg_end - tg_start + 1).
 fn av1_tg_count(tg): i64 { return (load64(tg + AV1TG_TGEND) - load64(tg + AV1TG_TGSTART)) + 1; }
@@ -357,7 +358,8 @@ enum Av1FrameDec {
     AV1FDEC_REFS       = 64;   # Av1RefState (paired with DPB)
     AV1FDEC_CTX_CDF    = 72;   # the context tile's final CDFs (8.2.4 exit_symbol; 0 until that tile decodes)
     AV1FDEC_TG         = 80;   # the Av1TileGroup every tile group OBU of the frame is parsed into (0 until the first)
-    AV1FDEC_SIZE       = 88;
+    AV1FDEC_MF         = 88;   # the frame's MotionFieldMvs (7.9), built on its first tile when use_ref_frame_mvs
+    AV1FDEC_SIZE       = 96;
 }
 
 # av1_frame_dec_new — begin a frame decode: check the inputs, create the reconstruction
@@ -441,6 +443,7 @@ fn av1_frame_dec_new(seq, fh, out_err): i64 {
     store64(fdc + AV1FDEC_REFS, 0);
     store64(fdc + AV1FDEC_CTX_CDF, 0);
     store64(fdc + AV1FDEC_TG, 0);
+    store64(fdc + AV1FDEC_MF, 0);
     return fdc;
 }
 # wire the reference state an INTER frame needs (0.7.84): the DPB the MC reads and
@@ -621,7 +624,21 @@ fn av1_frame_dec_tile(fdc, tn, buf, sz, disable_cdf, out_err): i64 {
             if (irefs == 0) { irefs = av1_ref_state_new(); if (irefs == 0) { store64(out_err, DR_ERR_OOM); return 0; } }
         }
         if ((idpb == 0) || (irefs == 0)) { store64(out_err, DR_ERR_UNSUPPORTED); return 0; }
-        var ir = av1_tile_set_inter_ctx(tile, fh, irefs, seq, idpb);
+        # MotionFieldMvs (7.9), ONCE a frame (0.8.12): motion_field_estimation reads only the header, the reference
+        # state and the sequence, none of which a tile changes, so the field the first tile builds is every tile's.
+        # The frame context holds it, not a module global: a frame's tile groups may arrive over several calls, and
+        # another decoder may decode between them. Built inside the first tile's decode, whose memory a tile group
+        # (and a tile list) keeps: TILE0 owns the frame's grids (av1_frame_dec_group, src/av1_lst.cyr).
+        var mf = 0;
+        if (av1_fh_use_ref_frame_mvs(fh) != 0) {
+            mf = load64(fdc + AV1FDEC_MF);
+            if (mf == 0) {
+                mf = av1_motion_field_estimation(fh, irefs, seq);
+                if (mf == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+                store64(fdc + AV1FDEC_MF, mf);
+            }
+        }
+        var ir = av1_tile_set_inter_ctx_mf(tile, fh, irefs, seq, idpb, mf);
         if (ir != DR_OK) { store64(out_err, ir); return 0; }
         var dri = av1_decode_inter_tile(tile, buf, sz, disable_cdf);
         if (dri != DR_OK) { store64(out_err, dri); return 0; }

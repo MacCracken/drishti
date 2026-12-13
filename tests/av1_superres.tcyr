@@ -161,6 +161,94 @@ fn test_superres_upscale_row() {
     return 0;
 }
 
+# LONG rows (0.8.12, the row's interior span): rows wide enough that most outputs take the unclamped interior path
+# (all 8 taps inside [0, src_w - 1]) and a few at each end the clamped av1_superres_filter_pixel — the "interior" /
+# "edge" counts below. Known answers from scripts/refs/superres_upscale_ref.py's spec_row (asserted equal there to
+# dav1d's resize_c), and cross-checked against the pre-rewrite row's output on the same input. The rows are rough
+# (neighbours jump by up to ~400 * 29), so Clip1 fires at 0 and at the maximum inside the interior span:
+#   src[i] = ((i*151 + salt*37 + (i&1)*400 + (i&4)*97) * 29) & mask, mask = (1 << bd) - 1,
+#   stepX / initialSubpelX = the spec geometry for a visible width src_w - 2 upscaled to dst_w (the tap extent
+#   src_w is the MI-aligned width, 2 past the visible one, as av1_superres_upscale_frame passes it).
+# The checksum is sum dst[x] * (x + 1).
+fn sr_long_case(sw, uw, bd, salt, step, x0, cs, first, last, tag): i64 {
+    var mask = (1 << bd) - 1;
+    var src = alloc(sw * 8);   # sw i64
+    var i = 0;
+    while (i < sw) {
+        store64(src + (i * 8), (((i * 151) + (salt * 37) + ((i & 1) * 400) + ((i & 4) * 97)) * 29) & mask);
+        i = i + 1;
+    }
+    assert_eq(av1_superres_step(sw - 2, uw), step, tag);
+    assert_eq(av1_superres_x0(sw - 2, uw, step), x0, tag);
+    var dst = alloc(uw * 8);   # uw i64
+    assert_eq(av1_superres_upscale_row(src, sw, dst, uw, step, x0, bd), 0, tag);
+    var s = 0;
+    var x = 0;
+    while (x < uw) { s = s + (load64(dst + (x * 8)) * (x + 1)); x = x + 1; }
+    assert_eq(s, cs, tag);
+    assert_eq(load64(dst), first, tag);
+    assert_eq(load64(dst + ((uw - 1) * 8)), last, tag);
+    return 0;
+}
+fn test_superres_upscale_long_rows() {
+    # interior 55 / edge 9; interior Clip1: 1 zero, 3 maxes
+    sr_long_case(40, 64, 8, 1, 9728, 13185, 281228, 37, 57, "long row 40 -> 64, 8-bit");
+    # interior 65 / edge 10; interior Clip1: 3 zeros, 3 maxes
+    sr_long_case(40, 75, 10, 2, 8301, 12480, 1467852, 37, 731, "long row 40 -> 75, 10-bit");
+    # interior 50 / edge 10; interior Clip1: 2 maxes
+    sr_long_case(33, 60, 12, 3, 8465, 12556, 4063447, 3290, 2361, "long row 33 -> 60, 12-bit");
+    # interior 58 / edge 6; interior Clip1: 2 zeros, 1 max
+    sr_long_case(57, 64, 8, 4, 14080, 15361, 269585, 204, 110, "long row 57 -> 64, 8-bit");
+    # interior 18 / edge 10; Clip1: 1 interior zero, 1 interior and 1 edge max (the first output)
+    sr_long_case(16, 28, 8, 5, 8192, 12417, 46560, 255, 146, "long row 16 -> 28, 8-bit");
+    return 0;
+}
+
+# A whole 4:2:0 frame whose rows all DIFFER (0.8.12: the frame loop walks row pointers, and a frame of identical
+# rows cannot tell one row from the next): luma 30x5 -> 52, chroma 15x3 -> 26, MiCols 8 so the taps clamp at 32 /
+# 16 columns (the 2 / 1 overhang columns live in the border). Sample (p, x, y) for x below the tap extent:
+#   ((x*37 + y*101 + p*53) * 13 + (x&1)*90) & 255.
+# Known answers from scripts/refs/superres_ref.py's upscale_plane (the spec's plane loop, MI-grid clamp): per plane
+# the checksum sum up[y][x] * (y*uw + x + 1) and two samples.
+fn sr_frame_rows_val(p, x, y): i64 { return (((((x * 37) + (y * 101)) + (p * 53)) * 13) + ((x & 1) * 90)) & 255; }
+fn sr_frame_rows_cs(f, p, uw, uh): i64 {
+    var s = 0;
+    var y = 0;
+    while (y < uh) {
+        var x = 0;
+        while (x < uw) { s = s + (dr_frame_get(f, p, x, y) * (((y * uw) + x) + 1)); x = x + 1; }
+        y = y + 1;
+    }
+    return s;
+}
+fn test_superres_frame_distinct_rows() {
+    var oe = alloc(8);
+    var down = dr_frame_new(30, 5, 3, 1, 1, 8, 8, oe);
+    var up = dr_frame_new(52, 5, 3, 1, 1, 8, 8, oe);
+    var p = 0;
+    while (p < 3) {
+        var ext = 32;
+        var ph = 5;
+        if (p > 0) { ext = 16; ph = 3; }
+        var y = 0;
+        while (y < ph) {
+            var x = 0;
+            while (x < ext) { dr_frame_set(down, p, x, y, sr_frame_rows_val(p, x, y)); x = x + 1; }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    assert_eq(av1_superres_upscale_frame(down, up, 8), DR_OK, "distinct-row frame upscale ok");
+    assert_eq(sr_frame_rows_cs(up, 0, 52, 5), 4161077, "luma 30x5 -> 52x5, every row");
+    assert_eq(dr_frame_get(up, 0, 2, 0), 53, "luma (2, 0)");
+    assert_eq(dr_frame_get(up, 0, 51, 4), 138, "luma (51, 4)");
+    assert_eq(sr_frame_rows_cs(up, 1, 26, 3), 435225, "U 15x3 -> 26x3, every row");
+    assert_eq(dr_frame_get(up, 1, 25, 2), 62, "U (25, 2)");
+    assert_eq(sr_frame_rows_cs(up, 2, 26, 3), 399861, "V 15x3 -> 26x3, every row");
+    assert_eq(dr_frame_get(up, 2, 0, 0), 88, "V (0, 0)");
+    return 0;
+}
+
 # av1_superres_step / av1_superres_x0 (dav1d get_upscale_x0 + scale_fac) + the full
 # geometry->driver chain; scripts/refs/superres_upscale_ref.py asserts the spec's stepX /
 # initialSubpelX equal to dav1d's on every width pair superres can produce up to 1024.
@@ -485,10 +573,12 @@ fn main() {
     test_group("superres per-plane frame upscale (spec 7.16)");
     test_superres_upscale_frame();
     test_superres_mi_clamp();
+    test_superres_frame_distinct_rows();
     test_group("superres geometry (dav1d get_upscale_x0)");
     test_superres_geometry();
     test_group("superres upscale row (dav1d resize_c reference)");
     test_superres_upscale_row();
+    test_superres_upscale_long_rows();
     test_group("Upscale_Filter position checksum (tap-order pin)");
     test_upscale_filter_position_checksum();
     test_group("superres filter pixel (spec 7.16)");

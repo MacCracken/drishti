@@ -213,7 +213,7 @@ fn av1_coeffs_decode(sd, cc, ncc, plane, tx_size, ttx, x4, y4, max_x4, max_y4,
     var seg_eob = av1_min(1024, w * h);
     if ((tx_size == 17) || (tx_size == 18)) { seg_eob = 512; }
     var c = 0;
-    while (c < seg_eob) { store64(quant + (c * 8), 0); c = c + 1; }
+    dr_fill(quant, 0, seg_eob * 8);   # Quant[ 0 .. segEob ) = 0, a word at a time
     var eob = 0;
     var cul_level = 0;
     var dc_category = 0;
@@ -244,23 +244,41 @@ fn av1_coeffs_decode(sd, cc, ncc, plane, tx_size, ttx, x4, y4, max_x4, max_y4,
                 i = i + 1;
             }
         }
+        # The level contexts' per-block setup (8.3.2, hoisted out of the coefficient loop — see av1_coeff.cyr): the
+        # Adjusted_Tx_Size geometry, the class, the Coeff_Base_Ctx_Offset row, and the CDF rows the contexts index.
+        var bwl = log2w;
+        if (bwl > 5) { bwl = 5; }
+        var bhl = log2h;
+        if (bhl > 5) { bhl = 5; }
+        var cls = av1_get_tx_class(tx_type);
+        var cbco = av1_cbco() + (tx_size * 200);
+        var area = 1 << (bwl + bhl);
+        var cdf_be = av1_ccdf_coeff_base_eob(cc, txsz_ctx, ptype, 0);     # + ctx * 4 entries
+        var cdf_b = av1_ccdf_coeff_base(cc, txsz_ctx, ptype, 0);          # + ctx * 5 entries
+        var cdf_br = av1_ccdf_coeff_br(cc, av1_min(txsz_ctx, 3), ptype, 0);   # + ctx * 5 entries
+        var adapt = av1_sym_dec_adapt(sd);   # read_symbol's, once
         c = eob - 1;
         while (c >= 0) {
             var pos = load64(scan + (c * 8));
             var level = 0;
             if (c == (eob - 1)) {
-                var cbe = av1_get_coeff_base_ctx(tx_size, tx_type, pos, c, 1, quant)
-                - AV1_SIG_COEF_CONTEXTS + AV1_SIG_COEF_CONTEXTS_EOB;
-                level = av1_sym_read_symbol(sd, av1_ccdf_coeff_base_eob(cc, txsz_ctx, ptype, cbe), 3) + 1;
+                # get_coeff_base_ctx's isEob arm - SIG_COEF_CONTEXTS + SIG_COEF_CONTEXTS_EOB: 0 at c 0, 1 up to an
+                # eighth of the area, 2 up to a quarter, else 3
+                var cbe = 3;
+                if (c <= (area >> 2)) { cbe = 2; }
+                if (c <= (area >> 3)) { cbe = 1; }
+                if (c == 0) { cbe = 0; }
+                level = av1_sym_decode(sd, cdf_be + (cbe * 32), 3, adapt) + 1;
             } else {
-                var cb = av1_get_coeff_base_ctx(tx_size, tx_type, pos, c, 0, quant);
-                level = av1_sym_read_symbol(sd, av1_ccdf_coeff_base(cc, txsz_ctx, ptype, cb), 4);
+                var cb = av1_coeff_base_ctx_blk(quant, pos, bwl, bhl, cls, cbco);
+                level = av1_sym_decode(sd, cdf_b + (cb * 40), 4, adapt);
             }
             if (level > AV1_NUM_BASE_LEVELS) {
+                # get_br_ctx reads the neighbours only, none of which this loop writes: one context for every coeff_br
+                var brp = cdf_br + (av1_coeff_br_ctx_blk(quant, pos, bwl, bhl, cls) * 40);
                 var idx = 0;
                 while (idx < 4) {
-                    var brc = av1_get_br_ctx(tx_size, tx_type, pos, quant);
-                    var cbr = av1_sym_read_symbol(sd, av1_ccdf_coeff_br(cc, av1_min(txsz_ctx, 3), ptype, brc), 4);
+                    var cbr = av1_sym_decode(sd, brp, 4, adapt);
                     level = level + cbr;
                     if (cbr < 3) { idx = 4; } else { idx = idx + 1; }
                 }
@@ -362,11 +380,12 @@ fn av1_coeffs_encode(enc, cc, ncc, plane, tx_size, ttx, tx_type, x4, y4, max_x4,
     # A level the decoder cannot get back is refused before any symbol is written: the decoder masks Quant to 20 bits
     # (5.11.39), so |level| <= 0xFFFFF, which also keeps the golomb prefix within the 20 bits its semantics allow.
     # Above it the writer used to code a prefix of 21 or more bits, or a level the mask turns into another.
+    var scan = 0;
+    if (eob != 0) { scan = av1_get_scan(tx_size, tx_type); }   # one scan for the check and the writes
     if (eob > 0) {
-        var vscan = av1_get_scan(tx_size, tx_type);
         var vc = 0;
         while (vc < eob) {
-            var vq = load64(quant + (load64(vscan + (vc * 8)) * 8));
+            var vq = load64(quant + (load64(scan + (vc * 8)) * 8));
             if ((vq > 1048575) || (vq < (0 - 1048575))) { return DR_ERR_BOUNDS; }
             vc = vc + 1;
         }
@@ -380,7 +399,6 @@ fn av1_coeffs_encode(enc, cc, ncc, plane, tx_size, ttx, tx_type, x4, y4, max_x4,
     if (eob != 0) {
         # transform_type: mirror the decode — write intra_tx_type for a luma block.
         if (plane == 0) { av1_transform_type_encode(enc, ncc, tx_size, ttx, tx_type); }
-        var scan = av1_get_scan(tx_size, tx_type);
         var eob_multi = av1_min(log2w, 5) + av1_min(log2h, 5) - 4;
         # eobPt from eob, then the extra bits.
         var eob_pt = eob;
@@ -404,8 +422,19 @@ fn av1_coeffs_encode(enc, cc, ncc, plane, tx_size, ttx, tx_type, x4, y4, max_x4,
         # this per trial, and per-call scratch is arena growth).
         var absl = av1_coeffs_enc_scratch();
         if (absl == 0) { return DR_ERR_OOM; }
-        var z = 0;
-        while (z < seg_eob) { store64(absl + (z * 8), 0); z = z + 1; }
+        dr_fill(absl, 0, seg_eob * 8);   # absl[ 0 .. segEob ) = 0, a word at a time
+        # the level contexts' per-block setup, as the decode's (8.3.2, hoisted)
+        var bwl = log2w;
+        if (bwl > 5) { bwl = 5; }
+        var bhl = log2h;
+        if (bhl > 5) { bhl = 5; }
+        var cls = av1_get_tx_class(tx_type);
+        var cbco = av1_cbco() + (tx_size * 200);
+        var area = 1 << (bwl + bhl);
+        var cdf_be = av1_ccdf_coeff_base_eob(cc, txsz_ctx, ptype, 0);     # + ctx * 4 entries
+        var cdf_b = av1_ccdf_coeff_base(cc, txsz_ctx, ptype, 0);          # + ctx * 5 entries
+        var cdf_br = av1_ccdf_coeff_br(cc, av1_min(txsz_ctx, 3), ptype, 0);   # + ctx * 5 entries
+        var adapt = av1_sym_enc_adapt(enc);   # encode_symbol's, once
         var c = eob - 1;
         while (c >= 0) {
             var pos = load64(scan + (c * 8));
@@ -416,21 +445,24 @@ fn av1_coeffs_encode(enc, cc, ncc, plane, tx_size, ttx, tx_type, x4, y4, max_x4,
             var basev = lvl;
             if (basev > 3) { basev = 3; }
             if (c == (eob - 1)) {
-                var cbe = av1_get_coeff_base_ctx(tx_size, tx_type, pos, c, 1, absl)
-                - AV1_SIG_COEF_CONTEXTS + AV1_SIG_COEF_CONTEXTS_EOB;
-                av1_sym_encode_symbol(enc, av1_ccdf_coeff_base_eob(cc, txsz_ctx, ptype, cbe), 3, basev - 1);
+                var cbe = 3;                 # get_coeff_base_ctx's isEob arm, as the decode's
+                if (c <= (area >> 2)) { cbe = 2; }
+                if (c <= (area >> 3)) { cbe = 1; }
+                if (c == 0) { cbe = 0; }
+                av1_sym_encode(enc, cdf_be + (cbe * 32), 3, basev - 1, adapt);
             } else {
-                var cb = av1_get_coeff_base_ctx(tx_size, tx_type, pos, c, 0, absl);
-                av1_sym_encode_symbol(enc, av1_ccdf_coeff_base(cc, txsz_ctx, ptype, cb), 4, basev);
+                var cb = av1_coeff_base_ctx_blk(absl, pos, bwl, bhl, cls, cbco);
+                av1_sym_encode(enc, cdf_b + (cb * 40), 4, basev, adapt);
             }
             if (basev > AV1_NUM_BASE_LEVELS) {
+                # one context for every coeff_br, as the decode's
+                var brp = cdf_br + (av1_coeff_br_ctx_blk(absl, pos, bwl, bhl, cls) * 40);
                 var r = lvl - 3;
                 var idx = 0;
                 while (idx < 4) {
                     var br = r;
                     if (br > 3) { br = 3; }
-                    var brc = av1_get_br_ctx(tx_size, tx_type, pos, absl);
-                    av1_sym_encode_symbol(enc, av1_ccdf_coeff_br(cc, av1_min(txsz_ctx, 3), ptype, brc), 4, br);
+                    av1_sym_encode(enc, brp, 4, br, adapt);
                     r = r - br;
                     if (br < 3) { idx = 4; } else { idx = idx + 1; }
                 }

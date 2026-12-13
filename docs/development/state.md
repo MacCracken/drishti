@@ -12,6 +12,12 @@ The audit: seven auditors in worktrees of their own (stream parse and the decode
 and post-filters, the encoder and its API, the shared core and the other families' parsers, refactor and test quality,
 measured optimization), then two refuting verifiers: 88 findings, all confirmed (1 critical, 5 high, 20 medium, 62
 low), repaired in bites, each regression test failing on the unrepaired code first. Bites, newest first:
+- Bite 7, **the second optimization round**: prediction (MC kernel and gather, warp, scaled MC, superres, intra),
+  entropy and coefficients (a windowed symbol decoder, contexts once a block, u16 pre-carry, a byte-step bit
+  writer), frame-level (the motion field once a frame, `dr_fill` for byte-loop memsets, the encoder's CDEF search
+  once an 8x8, CDEF's interior kernel). Against 0.8.11: decode 5.02-6.42x fewer instructions on the natural streams,
+  encode 1.97-2.41x, every stream identical. Gates: make test 62 suites 43,066 in 433 s; fuzz 7,439; conformance
+  subset 1,915/0/0/0.
 - Bite 6, **one definition of each shared thing**: `dr_fill8` / `dr_fill19` / `dr_fill22` for ten table-fill
   copies; five enum members defined twice reduced to one; `scripts/dup-check.sh` (functions AND enum members; `make
   lint`, `make dup-check`, `make test-all`, CI); `av1_tile_limits` / `av1_gm_param_prec` shared by the header parser

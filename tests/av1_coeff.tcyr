@@ -152,6 +152,145 @@ fn test_coeff_tables() {
     return 0;
 }
 
+# ================================================================
+# THE 0.8.12 REWRITE (PERF-7): the contexts against the loops as written through 0.8.11. tref_coeff_base_ctx /
+# tref_br_ctx are get_coeff_base_ctx / get_br_ctx as 8.3.2 writes them (and as this module had them): the
+# Sig_Ref_Diff_Offset / Mag_Ref_Offset_With_Tx_Class loops with the four bounds tests, Abs and Min, over the offset
+# tables av1_ctabs / av1_cbco keep. The rewrite unrolls them per class with hoisted geometry; every position of every
+# transform size and class is compared, over Quant[] fills of levels (0..15, as coeffs() holds), of signed values
+# past 15 (the trellis's and any caller's), and of huge ones.
+# ================================================================
+fn tref_coeff_base_ctx(tx_size, tx_type, pos, c, is_eob, quant): i64 {
+    var adj = av1_adjusted_tx_size(tx_size);
+    var bwl = av1_tx_width_log2(adj);
+    var width = 1 << bwl;
+    var height = 1 << av1_tx_height_log2(adj);
+    if (is_eob) {
+        if (c == 0) { return AV1_SIG_COEF_CONTEXTS - 4; }
+        if (c <= ((height << bwl) / 8)) { return AV1_SIG_COEF_CONTEXTS - 3; }
+        if (c <= ((height << bwl) / 4)) { return AV1_SIG_COEF_CONTEXTS - 2; }
+        return AV1_SIG_COEF_CONTEXTS - 1;
+    }
+    var tx_class = av1_get_tx_class(tx_type);
+    var row = pos >> bwl;
+    var col = pos - (row << bwl);
+    var mag = 0;
+    var idx = 0;
+    while (idx < AV1_SIG_REF_DIFF_OFFSET_NUM) {
+        var ref_row = row + av1_sig_ref_diff(tx_class, idx, 0);
+        var ref_col = col + av1_sig_ref_diff(tx_class, idx, 1);
+        if ((ref_row >= 0) && (ref_col >= 0) && (ref_row < height) && (ref_col < width)) {
+            mag = mag + av1_min(av1_iabs(load64(quant + (((ref_row << bwl) + ref_col) * 8))), 3);
+        }
+        idx = idx + 1;
+    }
+    var ctx = av1_min((mag + 1) >> 1, 4);
+    if (tx_class == AV1_TX_CLASS_2D) {
+        if ((row == 0) && (col == 0)) { return 0; }
+        return ctx + av1_coeff_base_ctx_offset(tx_size, av1_min(row, 4), av1_min(col, 4));
+    }
+    var pidx = col;
+    if (tx_class == AV1_TX_CLASS_VERT) { pidx = row; }
+    return ctx + av1_coeff_base_pos_ctx(av1_min(pidx, 2));
+}
+fn tref_br_ctx(tx_size, tx_type, pos, quant): i64 {
+    var adj = av1_adjusted_tx_size(tx_size);
+    var bwl = av1_tx_width_log2(adj);
+    var txw = 1 << bwl;
+    var txh = 1 << av1_tx_height_log2(adj);
+    var row = pos >> bwl;
+    var col = pos - (row << bwl);
+    var tx_class = av1_get_tx_class(tx_type);
+    var mag = 0;
+    var idx = 0;
+    while (idx < 3) {
+        var ref_row = row + av1_mag_ref_off(tx_class, idx, 0);
+        var ref_col = col + av1_mag_ref_off(tx_class, idx, 1);
+        if ((ref_row >= 0) && (ref_col >= 0) && (ref_row < txh) && (ref_col < txw)) {
+            mag = mag + av1_min(load64(quant + (((ref_row * txw) + ref_col) * 8)),
+              AV1_COEFF_BASE_RANGE + AV1_NUM_BASE_LEVELS + 1);
+        }
+        idx = idx + 1;
+    }
+    mag = av1_min((mag + 1) >> 1, 6);
+    if (pos == 0) { return mag; }
+    if (tx_class == AV1_TX_CLASS_2D) {
+        if ((row < 2) && (col < 2)) { return mag + 7; }
+        return mag + 14;
+    }
+    if (tx_class == AV1_TX_CLASS_HORIZ) {
+        if (col == 0) { return mag + 7; }
+        return mag + 14;
+    }
+    if (row == 0) { return mag + 7; }
+    return mag + 14;
+}
+var Tc_Seed = 31337;
+fn tc_rnd(): i64 {
+    Tc_Seed = ((Tc_Seed * 1103515245) + 12345) & 2147483647;
+    return Tc_Seed >> 8;
+}
+# Every transform size x every TxType (16: the three classes, IDTX among the 2D) x 4 fills x every position: the
+# generic av1_get_coeff_base_ctx / av1_get_br_ctx and the hoisted _blk forms coeffs() calls, against the loops; the
+# coeff_base_eob arm for every scan index 0..area.
+fn test_ctx_vs_ref() {
+    var q = alloc(1024 * 8);   # 1024 i64: the largest adjusted block, 32x32
+    var bad = 0;
+    var cases = 0;
+    var tsz = 0;
+    while (tsz < 19) {
+        var adj = av1_adjusted_tx_size(tsz);
+        var bwl = av1_tx_width_log2(adj);
+        var bhl = av1_tx_height_log2(adj);
+        var area = 1 << (bwl + bhl);
+        var c = 0;
+        while (c <= area) {
+            var we = tref_coeff_base_ctx(tsz, AV1_DCT_DCT, 0, c, 1, q);
+            if (av1_get_coeff_base_ctx(tsz, AV1_DCT_DCT, 0, c, 1, q) != we) { bad = bad + 1; }
+            cases = cases + 1;
+            c = c + 1;
+        }
+        var tt = 0;
+        while (tt < 16) {
+            var cls = av1_get_tx_class(tt);
+            var fill = 0;
+            while (fill < 4) {
+                var i = 0;
+                while (i < area) {
+                    var v = 0;
+                    var d = tc_rnd() % 8;
+                    if (fill == 0) { if (d < 3) { v = tc_rnd() % 16; } }          # levels, sparse
+                    if (fill == 1) { v = tc_rnd() % 16; }                         # levels, dense
+                    if (fill == 2) { v = (tc_rnd() % 41) - 20; }                  # signed, past 15
+                    if (fill == 3) { v = (tc_rnd() % 3) * 1000000000000 - 1000000000000; }   # huge, both signs
+                    store64(q + (i * 8), v);
+                    i = i + 1;
+                }
+                var pos = 0;
+                while (pos < area) {
+                    var want = tref_coeff_base_ctx(tsz, tt, pos, 5, 0, q);
+                    if (av1_get_coeff_base_ctx(tsz, tt, pos, 5, 0, q) != want) { bad = bad + 1; }
+                    var gotb = av1_coeff_base_ctx_blk(q, pos, bwl, bhl, cls, av1_cbco() + (tsz * 200));
+                    if (gotb != want) { bad = bad + 1; }
+                    var wbr = tref_br_ctx(tsz, tt, pos, q);
+                    if (av1_get_br_ctx(tsz, tt, pos, q) != wbr) { bad = bad + 1; }
+                    if (av1_coeff_br_ctx_blk(q, pos, bwl, bhl, cls) != wbr) { bad = bad + 1; }
+                    cases = cases + 1;
+                    pos = pos + 1;
+                }
+                fill = fill + 1;
+            }
+            tt = tt + 1;
+        }
+        tsz = tsz + 1;
+    }
+    assert_eq(bad, 0, "every context of every position, size and TxType as the 0.8.11 loops'");
+    # 65 * 7440 + 19: the 19 adjusted areas sum to 7440 positions, each 64 times (16 TxTypes x 4 fills) and once
+    # more (the eob arm's scan indices 0..area)
+    assert_eq(cases, 483619, "...483619 cases: 19 sizes, 16 TxTypes, 4 fills, every position, and the eob arm");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("tx class + eob_pt ctx");
@@ -165,6 +304,8 @@ fn main() {
     test_br_ctx_1d();
     test_group("context offset tables");
     test_coeff_tables();
+    test_group("the 0.8.12 rewrite against the 0.8.11 context loops");
+    test_ctx_vs_ref();
     return assert_summary();
 }
 

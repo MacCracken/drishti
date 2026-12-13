@@ -406,7 +406,7 @@ fn av1_enc_trs_new(ncol, nrow): i64 {
         if ((k % 6) >= 3) { n = nrow; }
         var a = dr_alloc(n * 8);
         if (a == 0) { return 0; }
-        memset(a, 0, n * 8);
+        dr_fill(a, 0, n * 8);
         store64(t + AV1TSH_ARR + (k * 8), a);
         k = k + 1;
     }
@@ -749,15 +749,26 @@ fn av1_enc_tx_levels(tile, ec, plane, tx_sz, start_x, start_y, x4, y4, max_x4, m
     var pw = dr_frame_plane_width(src, plane);
     var ph = dr_frame_plane_height(src, plane);
     var resid = load64(ec + AV1EC_RESID);
+    # the residual, source minus prediction, 0 outside the picture: row pointers into both planes (0.8.12; it was two
+    # dr_frame_get calls a sample, which read the same two samples)
+    var ss = dr_frame_plane_stride(src, plane) * 2;       # bytes
+    var fs = dr_frame_plane_stride(frame, plane) * 2;     # bytes
+    var jn = av1_max(0, av1_min(w, pw - start_x));        # the columns inside the picture
     var i = 0;
     while (i < h) {
         var y = start_y + i;
+        var rrow = resid + ((i * w) * 8);
         var j = 0;
+        if (y < ph) {
+            var srow = dr_frame_plane_ptr(src, plane) + (y * ss) + (start_x * 2);
+            var frow = dr_frame_plane_ptr(frame, plane) + (y * fs) + (start_x * 2);
+            while (j < jn) {
+                store64(rrow + (j * 8), load16(srow + (j * 2)) - load16(frow + (j * 2)));
+                j = j + 1;
+            }
+        }
         while (j < w) {
-            var x = start_x + j;
-            var v = 0;
-            if ((x < pw) && (y < ph)) { v = dr_frame_get(src, plane, x, y) - dr_frame_get(frame, plane, x, y); }
-            store64(resid + (((i * w) + j) * 8), v);
+            store64(rrow + (j * 8), 0);
             j = j + 1;
         }
         i = i + 1;
@@ -3661,7 +3672,7 @@ fn av1_enc_write_intra_in_inter_mi(tile, enc, blk): i64 {
     var ec = load64(tile + AV1TILE_EKEY);
     var fb = load64(ec + AV1EC_FB);
     var mi = load64(blk + AV1BLK_MI);
-    memset(fb, 0, AV1FB_SIZE);
+    dr_fill(fb, 0, AV1FB_SIZE);
     store64(fb + AV1FB_SKIP, load64(mi + AV1MI_SKIP));
     store64(fb + AV1FB_ISINTER, 0);
     dr_copy(fb + AV1FB_MI, mi, AV1MI_SIZE);
@@ -5608,8 +5619,9 @@ fn av1_enc_cdef_set(fh, i, s, chroma): i64 {
 }
 # One try: the 64x64s marker tag covers (its anchor r1, c1 and block extent w4 x h4, as av1_cdef_fill fills them)
 # filtered at strength s in both luma and chroma (entry 0 of fh) from frame into scr, the luma SSE at *out_y and the
-# chroma SSE at *out_uv against src. DR_OK or the filter's error.
-fn av1_enc_cdef_try(tile, fh, frame, scr, src, tag, s, out_y, out_uv): i64 {
+# chroma SSE at *out_uv against src. DR_OK or the filter's error. pre: the frame's per-8x8 {skip, yDir, var}
+# (av1_enc_cdef_dirs, 0.8.12), which av1_cdef_block searched again at every strength — the same frame each time.
+fn av1_enc_cdef_try(tile, fh, frame, scr, src, tag, s, pre, out_y, out_uv): i64 {
     var r1 = tag & 0xFFFF;
     var c1 = (tag >> 16) & 0xFFFF;
     var w4 = (tag >> 32) & 63;
@@ -5630,7 +5642,7 @@ fn av1_enc_cdef_try(tile, fh, frame, scr, src, tag, s, out_y, out_uv): i64 {
             while ((r < (ar + 16)) && (r < mi_rows)) {
                 var c = ac;
                 while ((c < (ac + 16)) && (c < mi_cols)) {
-                    var e = av1_cdef_block(frame, scr, fh, tile, r, c, 0);
+                    var e = av1_cdef_block_pre(frame, scr, fh, tile, r, c, 0, av1_enc_cdef_pre_at(pre, mi_cols, r, c));
                     if (e != DR_OK) { return e; }
                     c = c + 2;
                 }
@@ -5653,6 +5665,37 @@ fn av1_enc_cdef_try(tile, fh, frame, scr, src, tag, s, out_y, out_uv): i64 {
 # libaom's search_one_dual: the (luma, chroma) strength pair to add as option nb to lev0 / lev1[0..nb), the one whose
 # addition gives the least total error when each of the ng groups takes its best option (my / muv: ng x 64 errors);
 # tot is 64 x 64 i64 scratch. Returns that total.
+# the {skip, yDir, var} of the 8x8 at MI (r, c) (both even) in pre, a frame-ordered ((mi_cols + 1) / 2)-wide grid
+fn av1_enc_cdef_pre_at(pre, mi_cols, r, c): i64 { return pre + ((((r >> 1) * ((mi_cols + 1) >> 1)) + (c >> 1)) * 24); }
+# What every try of the search reads of the frame alone, once (0.8.12): each 8x8 of the 64x64s tag covers (the try's
+# own walk), its skip test and direction search (av1_cdef_block_dir) into pre. DR_OK or DR_ERR_OOM.
+fn av1_enc_cdef_dirs(tile, frame, tag, pre): i64 {
+    var r1 = tag & 0xFFFF;
+    var c1 = (tag >> 16) & 0xFFFF;
+    var w4 = (tag >> 32) & 63;
+    var h4 = (tag >> 38) & 63;
+    var mi_rows = load64(tile + AV1TILE_MI_ROWS);
+    var mi_cols = load64(tile + AV1TILE_MI_COLS);
+    var ar = r1;
+    while ((ar < (r1 + h4)) && (ar < mi_rows)) {
+        var ac = c1;
+        while ((ac < (c1 + w4)) && (ac < mi_cols)) {
+            var r = ar;
+            while ((r < (ar + 16)) && (r < mi_rows)) {
+                var c = ac;
+                while ((c < (ac + 16)) && (c < mi_cols)) {
+                    var e = av1_cdef_block_dir(frame, tile, r, c, av1_enc_cdef_pre_at(pre, mi_cols, r, c));
+                    if (e != DR_OK) { return e; }
+                    c = c + 2;
+                }
+                r = r + 2;
+            }
+            ac = ac + 16;
+        }
+        ar = ar + 16;
+    }
+    return DR_OK;
+}
 fn av1_enc_cdef_one(lev0, lev1, nb, my, muv, ng, tot): i64 {
     dr_fill(tot, 0, 64 * 64 * 8);
     var g = 0;
@@ -5751,7 +5794,9 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_gidx): i64 {
     var lev = dr_alloc(4 * 8 * 8);       # lev0 / lev1 being searched, then the best of each (8 i64 each)
     var scr_err = 0;
     var scr = av1_cdef_frame_new(frame, &scr_err);
-    if ((tags == 0) || (gidx == 0) || (my == 0) || (muv == 0) || (tot == 0) || (lev == 0) || (scr == 0)) {
+    # bytes: {skip, yDir, var} (3 i64) for each 8x8 of the MI grid, frame-ordered (av1_enc_cdef_pre_at)
+    var pre = dr_alloc(((load64(tile + AV1TILE_MI_ROWS) + 1) >> 1) * ((load64(tile + AV1TILE_MI_COLS) + 1) >> 1) * 24);
+    if ((tags == 0) || (gidx == 0) || (my == 0) || (muv == 0) || (tot == 0) || (lev == 0) || (scr == 0) || (pre == 0)) {
         return DR_ERR_OOM;
     }
     var g = 0;
@@ -5779,11 +5824,13 @@ fn av1_enc_cdef_pick(ec, tile, fh, src, enc, out_gidx): i64 {
     store64(fh + AV1FH_CDEF_DAMPING, 3 + (av1_fh_base_q_idx(fh) >> 6));
     g = 0;
     while (g < ng) {
+        var de2 = av1_enc_cdef_dirs(tile, frame, load64(tags + (g * 8)), pre);
+        if (de2 != DR_OK) { return de2; }
         var s = 0;
         while (s < 64) {
             var ey = 0;
             var euv = 0;
-            var te = av1_enc_cdef_try(tile, fh, frame, scr, src, load64(tags + (g * 8)), s, &ey, &euv);
+            var te = av1_enc_cdef_try(tile, fh, frame, scr, src, load64(tags + (g * 8)), s, pre, &ey, &euv);
             if (te != DR_OK) { return te; }
             store64(my + (g * 512) + (s * 8), ey);
             store64(muv + (g * 512) + (s * 8), euv);
