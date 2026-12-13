@@ -4,6 +4,38 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — 0.8.12 bite 6: one definition of each shared thing, and a gate that keeps it so
+
+Inert refactors (every suite, the decode check and the header-writer conformance cases are unchanged), each removing a
+copy the audit found would let one side change without the other:
+- **Table fills** (QUAL-14): ten copies of three helpers across eight modules (`av1_cbfill8`, `av1_cdffill8`,
+  `av1_iifill8`, `av1_ncdffill8`, `av1_qfill8`, `av1_scanfill8`, `av1_itx_fill19`, `av1_scanfill19`,
+  `av1_mi_fill22`, `av1_txsz_fill22`; 3,800 call sites) are `dr_fill8`, `dr_fill19` and `dr_fill22` in
+  `src/drishti.cyr`. The absolute-offset table pins in the CDF, scan, quantizer, transform and mode-info suites hold
+  every table they write.
+- **Enum members defined twice** (CORE-16): `AV1_SUPERRES_NUM`, `AV1_SUPERRES_DENOM_MIN`, `AV1_TX_MODE_SELECT`,
+  `AV1_TX_4X4` and `AV1_BLOCK_8X8` each lived in two modules. Cyrius resolves every use to the last definition and
+  warns only when the values differ, so an edit to one copy would have changed the other module's arithmetic in
+  silence. One definition each, in the module earliest in `[lib]` order. **`scripts/dup-check.sh` (new)** fails on a
+  function OR an enum member defined twice in `src/` (CLAUDE.md's grep covered functions only); `make lint`, `make
+  dup-check`, `make test-all` and CI run it. Canaried: on 0.8.11's sources it names exactly those five.
+- **The tile limits and the global-motion precision** (QUAL-17): the frame-header parser and the header writer each
+  derived 5.9.15's tile limits and read_global_param's precision in an 18-line copy, and a round trip cannot see a
+  change both copies share. `av1_tile_limits` and `av1_gm_param_prec` (in `src/av1_frame.cyr`) are the one
+  derivation both call.
+- **Code only the suites call** (QUAL-13): the functions with no caller in `src/` or `programs/` that the suites read
+  through are marked `# test seam`, so a future dead-code gate can allow them; `DrErr` (`dr_err_new` / `dr_err` /
+  `dr_err_code` / `dr_err_detail`), the ecosystem's error record, is documented in `docs/api.md` rather than deleted.
+  The big-endian helpers and `dr_se_write` stay for the H.26x lanes.
+
+Gates: `make test` 62 suites, 42,401 assertions (as before: the refactor adds and removes none), 1,261 s with the
+optimization agents loading the machine; `make fuzz` 7,439; lint, fmt-check, vet, version-check, `make dist-check`,
+`make dup-check` OK; `dist/drishti.cyr` regenerated; all seven programs build; the 242 published vectors and 49 more
+streams bit-exact; `make conformance` over the header rewrite of every published and generated stream, the writer
+streams, the global motion and the tiled cases: 375 matched, 0 skipped, and the census REGRESSED as a filtered run
+makes it.
+
+
 ### Fixed — 0.8.12 bite 5: gates that did not gate, test gaps closed, and the suites inside CI's time limit
 
 - **`dist/drishti.cyr` is gated** (CORE-14). `programs/smoke.cyr` claimed to check the shipped bundle and included

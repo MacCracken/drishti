@@ -12,6 +12,11 @@ The audit: seven auditors in worktrees of their own (stream parse and the decode
 and post-filters, the encoder and its API, the shared core and the other families' parsers, refactor and test quality,
 measured optimization), then two refuting verifiers: 88 findings, all confirmed (1 critical, 5 high, 20 medium, 62
 low), repaired in bites, each regression test failing on the unrepaired code first. Bites, newest first:
+- Bite 6, **one definition of each shared thing**: `dr_fill8` / `dr_fill19` / `dr_fill22` for ten table-fill
+  copies; five enum members defined twice reduced to one; `scripts/dup-check.sh` (functions AND enum members; `make
+  lint`, `make dup-check`, `make test-all`, CI); `av1_tile_limits` / `av1_gm_param_prec` shared by the header parser
+  and writer; test seams marked. Gates: make test 62 suites 42,401; fuzz 7,439; header-rewrite / GM / tile conformance
+  subset 375 matched.
 - Bite 5, **gates that did not gate, test gaps closed, the suites inside CI's limit**: `programs/smoke.cyr` compiles
   and runs `dist/drishti.cyr`; `make dist-check`; `make test-all` = version-check dist-check build test fuzz; CI runs
   version-check, the dist check, the smoke binary and `make fuzz`; lint / fmt cover the harnesses; `make vet` audits

@@ -14,7 +14,7 @@
 #   make dist-check     — dist/drishti.cyr is current with src/ (`cyrius distlib --check`; writes nothing)
 #   make lint / fmt-check / vet  — quality gates (src, programs, every tests/ suite and harness)
 #   make version-check  — VERSION / cyrius.cyml / CHANGELOG / drishti_version() agree
-#   make test-all       — version-check + dist-check + build (the dist consumer) + CPU tests + fuzz
+#   make test-all       — version-check + dist-check + dup-check + build (the dist consumer) + CPU tests + fuzz
 #   make clean          — scrub build/
 #
 # Adapted from chitra's Makefile (the codec-lib convention repo).
@@ -99,6 +99,12 @@ lint:
 		echo "$$out" | grep -qE '^[1-9][0-9]* untracked deferrals' && fail=1; \
 	done; \
 	[ $$fail -eq 0 ] || { echo "lint: warnings present"; exit 1; }
+	@./scripts/dup-check.sh
+
+.PHONY: dup-check
+# a function or enum member defined twice in src/ (cyrius keeps the last definition, warn-only): 0.8.12
+dup-check:
+	@./scripts/dup-check.sh
 
 .PHONY: fmt-check
 fmt-check:
@@ -134,7 +140,7 @@ version-check:
 	@./scripts/version-check.sh
 
 .PHONY: test-all
-test-all: version-check dist-check build test fuzz
+test-all: version-check dist-check dup-check build test fuzz
 
 .PHONY: clean
 clean:

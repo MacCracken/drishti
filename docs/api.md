@@ -53,6 +53,9 @@ H.264, H.265, VP8 and VP9 are later arcs (0.9.x to 0.11.x). Their parsers exist,
   cuts reaches it at the first cut trials it meets, which can come late in a clip (ADR 0003's amendment). **What a call returns is valid until the next
   call on the same instance**; copy it with `dr_frame_clone` to keep it. Nothing drishti hands out is freed by the
   caller.
+- **Error records.** `dr_err_new(code, detail)`, `dr_err(code)`, `dr_err_code(e)` and `dr_err_detail(e)` make and read
+  the ecosystem's 16-byte error record (chitra's pattern, layout-compatible with mabda's `GpuErr`) for a consumer that
+  wants one; drishti itself reports codes, as above.
 - **Version.** `drishti_version()` returns `MAJOR * 1000000 + MINOR * 1000 + PATCH` (0.8.11 is 8011).
 
 ## Frames (`src/frame.cyr`)

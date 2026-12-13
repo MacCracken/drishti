@@ -448,6 +448,7 @@ fn av1_ref_state_new(): i64 {
     return r;
 }
 
+# test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_ref_valid(r, i): i64 { return load64(r + AV1REF_VALID + (i * 8)); }
 fn av1_ref_frame_id(r, i): i64 { return load64(r + AV1REF_FRAME_ID + (i * 8)); }
 fn av1_ref_upscaled_width(r, i): i64 { return load64(r + AV1REF_UPSCALED_W + (i * 8)); }
@@ -1228,7 +1229,24 @@ fn av1_fh_seg_id_pre_skip(fh): i64 {
 
 # tile_info() — 5.9.15 (+ 5.9.16 tile_log2). Writes MiColStarts/MiRowStarts
 # and the tile-count/log2/size-bytes fields.
-fn av1_tile_info(br, s, fh): i64 {
+# tile_info's limits (5.9.15), shared by the parser (av1_tile_info) and the header writer (av1_hdrw_tile_info) so the
+# two cannot derive them differently (0.8.12; each had its own copy, and a round trip cannot see a change both share).
+# out (10 i64, AV1TL_*): sbShift, sbCols, sbRows, maxTileWidthSb, maxTileAreaSb, minLog2TileCols, maxLog2TileCols,
+# maxLog2TileRows, minLog2Tiles, and the superblock size log2 (sbSize).
+enum Av1TileLimits {
+    AV1TL_SB_SHIFT       = 0;
+    AV1TL_SB_COLS        = 8;
+    AV1TL_SB_ROWS        = 16;
+    AV1TL_MAX_W_SB       = 24;
+    AV1TL_MAX_AREA_SB    = 32;
+    AV1TL_MIN_LOG2_COLS  = 40;
+    AV1TL_MAX_LOG2_COLS  = 48;
+    AV1TL_MAX_LOG2_ROWS  = 56;
+    AV1TL_MIN_LOG2_TILES = 64;
+    AV1TL_SB_SIZE        = 72;
+    AV1TL_BYTES          = 80;
+}
+fn av1_tile_limits(s, fh, out): i64 {
     var mi_cols = av1_fh_mi_cols(fh);
     var mi_rows = av1_fh_mi_rows(fh);
     var sb128 = av1_seq_use_128x128(s);
@@ -1244,10 +1262,33 @@ fn av1_tile_info(br, s, fh): i64 {
     var max_tile_width_sb = AV1_MAX_TILE_WIDTH >> sb_size;
     var max_tile_area_sb = AV1_MAX_TILE_AREA >> (2 * sb_size);
     var min_log2_tile_cols = av1_tile_log2(max_tile_width_sb, sb_cols);
-    var max_log2_tile_cols = av1_tile_log2(1, av1_min(sb_cols, AV1_MAX_TILE_COLS));
-    var max_log2_tile_rows = av1_tile_log2(1, av1_min(sb_rows, AV1_MAX_TILE_ROWS));
-    var min_log2_tiles = av1_max(min_log2_tile_cols,
-      av1_tile_log2(max_tile_area_sb, sb_rows * sb_cols));
+    store64(out + AV1TL_SB_SHIFT, sb_shift);
+    store64(out + AV1TL_SB_COLS, sb_cols);
+    store64(out + AV1TL_SB_ROWS, sb_rows);
+    store64(out + AV1TL_MAX_W_SB, max_tile_width_sb);
+    store64(out + AV1TL_MAX_AREA_SB, max_tile_area_sb);
+    store64(out + AV1TL_MIN_LOG2_COLS, min_log2_tile_cols);
+    store64(out + AV1TL_MAX_LOG2_COLS, av1_tile_log2(1, av1_min(sb_cols, AV1_MAX_TILE_COLS)));
+    store64(out + AV1TL_MAX_LOG2_ROWS, av1_tile_log2(1, av1_min(sb_rows, AV1_MAX_TILE_ROWS)));
+    var min_log2_tiles = av1_max(min_log2_tile_cols, av1_tile_log2(max_tile_area_sb, sb_rows * sb_cols));
+    store64(out + AV1TL_MIN_LOG2_TILES, min_log2_tiles);
+    store64(out + AV1TL_SB_SIZE, sb_size);
+    return 0;
+}
+fn av1_tile_info(br, s, fh): i64 {
+    var mi_cols = av1_fh_mi_cols(fh);
+    var mi_rows = av1_fh_mi_rows(fh);
+    var lim[80];   # 80 bytes: av1_tile_limits' 10 i64
+    av1_tile_limits(s, fh, &lim);
+    var sb_shift = load64(&lim + AV1TL_SB_SHIFT);
+    var sb_cols = load64(&lim + AV1TL_SB_COLS);
+    var sb_rows = load64(&lim + AV1TL_SB_ROWS);
+    var max_tile_width_sb = load64(&lim + AV1TL_MAX_W_SB);
+    var max_tile_area_sb = load64(&lim + AV1TL_MAX_AREA_SB);
+    var min_log2_tile_cols = load64(&lim + AV1TL_MIN_LOG2_COLS);
+    var max_log2_tile_cols = load64(&lim + AV1TL_MAX_LOG2_COLS);
+    var max_log2_tile_rows = load64(&lim + AV1TL_MAX_LOG2_ROWS);
+    var min_log2_tiles = load64(&lim + AV1TL_MIN_LOG2_TILES);
     var tile_cols_log2 = 0;
     var tile_rows_log2 = 0;
     var uniform = dr_br_read_bit(br);   # uniform_tile_spacing_flag f(1)
@@ -1595,7 +1636,20 @@ fn av1_prev_gm_param(fh, refs, ref, idx): i64 {
 }
 
 # read_global_param(type, ref, idx) — 5.9.25.
-fn av1_read_global_param(br, fh, refs, type, ref, idx): i64 {
+# read_global_param's precision (5.9.24 / 7.20), shared by the parser (av1_read_global_param) and the header writer
+# (av1_hdrw_global_param) so the two cannot derive it differently (0.8.12). out (6 i64, AV1GP_*): absBits, precBits,
+# precDiff = WARPEDMODEL_PREC_BITS - precBits, round and sub (non-zero for the diagonal terms, idx % 3 == 2), and
+# mx = 1 << absBits.
+enum Av1GmParamPrec {
+    AV1GP_ABS_BITS  = 0;
+    AV1GP_PREC_BITS = 8;
+    AV1GP_PREC_DIFF = 16;
+    AV1GP_ROUND     = 24;
+    AV1GP_SUB       = 32;
+    AV1GP_MX        = 40;
+    AV1GP_BYTES     = 48;
+}
+fn av1_gm_param_prec(fh, type, idx, out): i64 {
     var abs_bits = AV1_GM_ABS_ALPHA_BITS;
     var prec_bits = AV1_GM_ALPHA_PREC_BITS;
     if (idx < 2) {
@@ -1608,14 +1662,27 @@ fn av1_read_global_param(br, fh, refs, type, ref, idx): i64 {
             prec_bits = AV1_GM_TRANS_PREC_BITS;
         }
     }
-    var prec_diff = AV1_WARPEDMODEL_PREC_BITS - prec_bits;
     var round = 0;
     var sub = 0;
     if ((idx % 3) == 2) {
         round = 1 << AV1_WARPEDMODEL_PREC_BITS;
         sub = 1 << prec_bits;
     }
-    var mx = 1 << abs_bits;
+    store64(out + AV1GP_ABS_BITS, abs_bits);
+    store64(out + AV1GP_PREC_BITS, prec_bits);
+    store64(out + AV1GP_PREC_DIFF, AV1_WARPEDMODEL_PREC_BITS - prec_bits);
+    store64(out + AV1GP_ROUND, round);
+    store64(out + AV1GP_SUB, sub);
+    store64(out + AV1GP_MX, 1 << abs_bits);
+    return 0;
+}
+fn av1_read_global_param(br, fh, refs, type, ref, idx): i64 {
+    var gp[48];   # 48 bytes: av1_gm_param_prec's 6 i64
+    av1_gm_param_prec(fh, type, idx, &gp);
+    var prec_diff = load64(&gp + AV1GP_PREC_DIFF);
+    var round = load64(&gp + AV1GP_ROUND);
+    var sub = load64(&gp + AV1GP_SUB);
+    var mx = load64(&gp + AV1GP_MX);
     # PrevGmParams can be negative and the spec's `>>` here is arithmetic,
     # so use `>>>` (cyrius `>>` is logical and would corrupt it).
     var r = (av1_prev_gm_param(fh, refs, ref, idx) >>> prec_diff) - sub;
@@ -2487,6 +2554,7 @@ fn av1_frame_update_refs(refs, s, fh): i64 {
 }
 
 # frame_type -> printable cstring (never null). Table from spec 6.8.2.
+# test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_frame_type_name(frame_type): i64 {
     if (frame_type == AV1_KEY_FRAME)        { return "key"; }
     if (frame_type == AV1_INTER_FRAME)      { return "inter"; }
