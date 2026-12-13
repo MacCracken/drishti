@@ -178,7 +178,7 @@ fn av1_mc_subpel_row(set, phase): i64 {
 enum Av1WarpFilterConst {
     AV1_WARP_FILTER_ROWS        = 193;   # WARPEDPIXEL_PREC_SHIFTS*3 + 1
     AV1_WARP_FILTER_TAPS        = 8;
-    AV1_WARPEDPIXEL_PREC_SHIFTS = 64;    # 1 << 6
+    AV1_WARPEDPIXEL_PREC_SHIFTS = 64;    # 1 << 6 (spec documentation: the warp filter writes its literals)
     AV1_WARPEDDIFF_PREC_BITS    = 10;
 }
 var Av1_WarpFilter = 0;   # module-global pointer (193*8 i64, built once)
@@ -571,11 +571,11 @@ enum Av1McScaledBuf {
 # caller null-checks the result (the av1_mc_mid_scratch precedent) also keeps 268 KB off the
 # heap for the overwhelmingly common streams that never use a scaled reference.
 #
-# The caller's `mid == 0 -> DR_ERR_OOM` branch is UNWITNESSED by the suite: alloc never fails
-# under test and drishti has no allocator fault-injection harness, so deleting that check
-# leaves every test green. That is the same posture as every other lazy scratch in this file
-# (av1_mc_mid_scratch, av1_mc_drv_scratch) and repo-wide — no DR_ERR_OOM branch anywhere is
-# mutation-covered. Recorded rather than glossed: it is a real coverage gap, not a proof.
+# The caller's `mid == 0 -> DR_ERR_OOM` branch is witnessed by tests/av1_mc_driver.tcyr
+# (test_mc_scaled_oom): before the scratch is made, dr_alloc_fail_at (src/drishti.cyr, the
+# allocator fault injection since 0.8.5) fails its allocation, and the kernel must report
+# DR_ERR_OOM, write nothing and keep no pointer. Deleting the check kills that suite (a store
+# through address 0).
 var Av1_McScaledMid = 0;
 fn av1_mc_scaled_mid_scratch(): i64 {
     if (Av1_McScaledMid != 0) { return Av1_McScaledMid; }
@@ -608,9 +608,9 @@ fn av1_mc_8tap_clipped(ref, plane, sy, sx0, lastx, f): i64 {
 # contract as av1_mc_put_8tap, whose rounding family (6-ib / 6+ib / 6) this mirrors exactly
 # so the scaled and unscaled paths agree bit-for-bit at step 1024.
 #
-# lastX / lastY come from the REFERENCE's own plane dims rather than being passed in: making
-# the clamp depend on a dimension the caller supplies would put every reference read's memory
-# safety at the mercy of a check three call frames up.
+# lastX / lastY come from the REFERENCE's own dims (av1_mc_scaled_last) rather than being passed
+# in: making the clamp depend on a dimension the caller supplies would put every reference read's
+# memory safety at the mercy of a check three call frames up.
 #
 # Phase 0 is handled INLINE in both passes rather than by a table row, because drishti's
 # Subpel_Filters (dav1d convention) drops the spec's phase-0 identity row — index p here is
@@ -637,8 +637,18 @@ fn av1_mc_put_8tap_scaled(out, doff, dstride, ref, plane, startx, starty, stepx,
     if (mid == 0) { return DR_ERR_OOM; }
     var ib = 4;
     if (bit_depth == 12) { ib = 2; }
-    var lastx = dr_frame_plane_width(ref, plane) - 1;
-    var lasty = dr_frame_plane_height(ref, plane) - 1;
+    # lastX = ((RefUpscaledWidth + subX) >> subX) - 1, lastY = ((RefFrameHeight + subY) >> subY) - 1 (7.11.3.4), from
+    # the REFERENCE's dims and subsampling (the DPB holds post-superres frames: its width IS RefUpscaledWidth). That is
+    # the reference plane's own extent less one, exactly: dr_frame_lay_plane sets a chroma plane's width to
+    # (width + subx) >> subx, and the luma plane's to the width.
+    var psx = 0;
+    var psy = 0;
+    if (plane > 0) {
+        psx = dr_frame_subx(ref);
+        psy = dr_frame_suby(ref);
+    }
+    var lastx = av1_mc_scaled_last(dr_frame_width(ref), psx);
+    var lasty = av1_mc_scaled_last(dr_frame_height(ref), psy);
     if ((lastx < 0) || (lasty < 0)) { return DR_ERR_BOUNDS; }
     var inter_h = av1_mc_scaled_mid_h(h, stepy);
     if (inter_h > AV1_MC_MAX_MID) { return DR_ERR_BOUNDS; }   # defence in depth
@@ -823,10 +833,12 @@ fn av1_mc_emu_edge(bw, bh, iw, ih, x, y, dst, doff, dstride, ref, roff, rstride)
 
 # ================================================================
 # The MC DRIVER — av1_mc_pred_block (spec 7.11.3.1 steps 10 + 13 + the non-compound
-# write-back), for the base inter case: single reference, translation-only (no warp),
-# non-compound, UNSCALED (reference plane dims == current plane dims). It composes the
-# two reference-tested leaf kernels: emu_edge gathers the (possibly out-of-frame,
-# edge-clamped) padded reference block, put_8tap filters it into the destination frame.
+# write-back): one reference, translation only (warp is av1_warp_pred_gen; two references,
+# av1_mc_pred_compound). Its UNSCALED fast path (reference dims == current dims), described
+# here, composes the two reference-tested leaf kernels: emu_edge gathers the (possibly
+# out-of-frame, edge-clamped) padded reference block, put_8tap filters it into the destination
+# frame. A SCALED reference takes the full 7.11.3.3 geometry and av1_mc_put_8tap_scaled
+# instead (av1_mc_pred_core_ext).
 #
 # Geometry (spec 7.11.3.3 reduced to the unscaled case): with equal frame dims,
 # xScale == yScale == 1 << REF_SCALE_SHIFT, so startX = ((x << 4) + ((2*mv) >> subX)) << 6

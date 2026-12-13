@@ -550,47 +550,108 @@ fn ct_oom_op(q): i64 {
     if (ivf == 0) { return e; }
     return DR_OK;
 }
-# EACH SWEEP RUN IN A CHILD PROCESS, as tests/av1_enc_inter.tcyr's (ie_forked) and for the same reason: the encoder
-# keeps all it allocates, so the sweep's runs held this process at 23 GB resident (measured 2026-12-03). Each run is
-# made in a forked child, whose memory goes back when it exits; the op's result, Dr_Alloc_Calls and Dr_Alloc_Fail_Left
-# come back through a shared page, a child that does not exit normally reports CT_FORK_DIED (no op returns it), and
-# the lazily-built state is built by a fault-free run here first, so the sweep fails the same allocations as before.
-enum CtFork { CT_FORK_DIED = 9999; }   # not a DrErrCode (those end at 99)
+# THE SWEEP IN CHILD PROCESSES, A BATCH OF RUNS TO EACH, SEVERAL AT ONCE. The encoder keeps all it allocates, so the
+# sweep's runs held this process at 23 GB resident (measured 2026-12-03): they run in forked children, whose memory
+# goes back when they exit. The sweep is 8,401 encodes of three pictures, one child per run, and it was most of the
+# suite's time: CI ran the suite in 224 s of cyrius test's 300 at 0.8.11, and a loaded machine here killed it at
+# 300 s (0.8.12). So, as tests/av1_enc.tcyr's ec_sweep (0.8.11), it runs FIRST, while this process is small, and each
+# child makes CT_BATCH consecutive runs, the k-th allocation failing in each, then one fault-free run, which must
+# succeed: dr_alloc_sweep's last check (no failed run left state behind), over the state the batch's failed runs left
+# in that child; and CT_JOBS children run at once, each reporting on a slot of its own. A child stuck past CT_ALARM
+# seconds is killed (alarm), and the sweep reports it instead of hanging. The lazily-built state is built here first,
+# so the sweep fails the same allocations as a sweep in this process would.
+enum CtFork {
+    CT_FORK_DIED = 9999;   # not a DrErrCode (those end at 99): a child that did not finish its batch
+    CT_BATCH = 64;         # runs a child makes
+    CT_JOBS = 4;           # batch children at once
+    CT_ALARM = 120;        # seconds a child may take
+}
 var Ct_Fork_Op = 0;     # the op a child runs
-var Ct_Fork_Page = 0;   # one shared page: [ 0 ] the op's result, [ 8 ] Dr_Alloc_Calls, [ 16 ] Dr_Alloc_Fail_Left
-fn ct_forked(arg): i64 {
-    store64(Ct_Fork_Page, CT_FORK_DIED);
+var Ct_Fork_Page = 0;   # one shared page: slot j (j < CT_JOBS) at 16 j: [ 0 ] its result, [ 8 ] 1 once finished
+var Ct_Fork_Pid = 0;    # CT_JOBS i64: slot j's child
+# starts, in a child reporting on slot j, runs k0..k1 of the sweep (the k-th allocation failing in each) and then a
+# fault-free run: its result is 0, the first k whose run did not return DR_ERR_OOM, or -1 when the fault-free run
+# failed
+fn ct_batch_start(j, arg, k0, k1): i64 {
+    var slot = Ct_Fork_Page + (j * 16);
+    store64(slot, CT_FORK_DIED);
+    store64(slot + 8, 0);
     var pid = sys_fork();
-    if (pid < 0) { return CT_FORK_DIED; }
+    store64(Ct_Fork_Pid + (j * 8), pid);
     if (pid == 0) {
-        var rc = callptr(Ct_Fork_Op, arg);
-        store64(Ct_Fork_Page + 8, Dr_Alloc_Calls);
-        store64(Ct_Fork_Page + 16, Dr_Alloc_Fail_Left);
-        store64(Ct_Fork_Page, rc);
+        syscall(37, CT_ALARM);   # alarm( ): SIGALRM ends a stuck child
+        var r = 0;
+        var k = k0;
+        while ((k <= k1) && (r == 0)) {
+            dr_alloc_fail_at(k);
+            var rc = callptr(Ct_Fork_Op, arg);
+            dr_alloc_fail_at(0);
+            if (rc != DR_ERR_OOM) { r = k; }
+            k = k + 1;
+        }
+        if ((r == 0) && (callptr(Ct_Fork_Op, arg) != DR_OK)) { r = 0 - 1; }
+        store64(slot, r);
+        store64(slot + 8, 1);
         syscall(60, 0);
     }
+    return pid;
+}
+# waits for slot j's child: its result, or CT_FORK_DIED when it did not finish its batch (killed, crashed, or never
+# started)
+fn ct_batch_wait(j): i64 {
+    var pid = load64(Ct_Fork_Pid + (j * 8));
+    if (pid <= 0) { return CT_FORK_DIED; }
     var st = 0;
     if (sys_waitpid(pid, &st, 0) != pid) { return CT_FORK_DIED; }
-    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0)) { return CT_FORK_DIED; }
-    Dr_Alloc_Calls = load64(Ct_Fork_Page + 8);
-    Dr_Alloc_Fail_Left = load64(Ct_Fork_Page + 16);
-    return load64(Ct_Fork_Page);
+    var slot = Ct_Fork_Page + (j * 16);
+    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0) || (load64(slot + 8) != 1)) { return CT_FORK_DIED; }
+    return load64(slot);
 }
-# dr_alloc_sweep over op(q), each run in a child, after one fault-free run here builds the lazily-built state
-fn ct_oom_sweep(op, q, out_n): i64 {
+# dr_alloc_sweep's contract over op(arg) (src/drishti.cyr): a run here builds the lazily-built state, a second counts
+# the allocations N (*out_n); then the k-th allocation fails in a run for each k = 1..N, each returning DR_ERR_OOM —
+# CT_BATCH runs to a child, CT_JOBS children at once, every child a fork of this process as it stands after the
+# two runs, so a batch's runs do not depend on which batches ran beside it; and a fault-free run in each child, and
+# here, succeeds. Returns 0; the first k that broke it (each wave of children is waited for in order, the lowest
+# batch first, and no wave starts after one that broke); -1 when a fault-free run failed; or CT_FORK_DIED.
+# Unpoisoned: it witnesses the failure codes, not lifetimes (each run's memory dies with its child).
+fn ct_oom_sweep(op, arg, out_n): i64 {
+    store64(out_n, 0);
     if (Ct_Fork_Page == 0) {
         var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
         if (pg <= 0) { return 0 - 2; }
         Ct_Fork_Page = pg;
     }
-    dr_alloc_fail_at(0);
-    if (callptr(op, q) != DR_OK) { return 0 - 1; }
-    Ct_Fork_Op = op;
-    # unpoisoned: it witnesses the failure codes, not lifetimes (each run's memory dies with its child), and its
-    # short-lived encoders would each poison their arenas at every frame start (0.8.10: 207 s poisoned, 142 s not)
+    if (Ct_Fork_Pid == 0) {
+        Ct_Fork_Pid = alloc(CT_JOBS * 8);   # bytes: CT_JOBS i64 (the stdlib allocator, outside the sweep's count)
+        if (Ct_Fork_Pid == 0) { return 0 - 2; }
+    }
     var pz = Dr_Alloc_Poison;
     dr_alloc_set_poison(0);
-    var r = dr_alloc_sweep(&ct_forked, q, out_n);
+    var r = 0;
+    dr_alloc_fail_at(0);
+    if (callptr(op, arg) != DR_OK) { r = 0 - 1; }
+    dr_alloc_fail_at(0);
+    if ((r == 0) && (callptr(op, arg) != DR_OK)) { r = 0 - 1; }
+    var n = dr_alloc_count();
+    store64(out_n, n);
+    Ct_Fork_Op = op;
+    var k = 1;
+    while ((r == 0) && (k <= n)) {
+        var nj = 0;
+        while ((nj < CT_JOBS) && (k <= n)) {
+            ct_batch_start(nj, arg, k, av1_min(k + CT_BATCH - 1, n));
+            k = k + CT_BATCH;
+            nj = nj + 1;
+        }
+        var j = 0;
+        while (j < nj) {
+            var rj = ct_batch_wait(j);
+            if (r == 0) { r = rj; }
+            j = j + 1;
+        }
+    }
+    dr_alloc_fail_at(0);
+    if ((r == 0) && (callptr(op, arg) != DR_OK)) { r = 0 - 1; }
     dr_alloc_set_poison(pz);
     return r;
 }
@@ -613,6 +674,9 @@ fn main() {
     Ct_Tus = dr_alloc(CT_MAX * 8);
     Ct_Lens = dr_alloc(CT_MAX * 8);
     Ct_Recs = dr_alloc(CT_MAX * 8);
+    # THE OOM SWEEP FIRST, while this process is small: each of its children is a fork of it (ct_oom_sweep)
+    test_group("compound types: OOM, every allocation failed in turn (the sweep runs first)");
+    test_ct_oom();
     test_group("compound types (0.8.9 bite 9): the record setter, the mask choice");
     test_ct_setter();
     test_ct_select();
@@ -621,10 +685,9 @@ fn main() {
     test_ct_ii_known();
     test_group("compound types: sequences in every format");
     test_ct_sequences();
-    test_group("compound types: refusals and OOM");
+    test_group("compound types: a bit without its decision, refusals");
     test_ct_alone();
     test_ct_refusals();
-    test_ct_oom();
     return assert_summary();
 }
 

@@ -4,6 +4,57 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — 0.8.12 bite 5: gates that did not gate, test gaps closed, and the suites inside CI's time limit
+
+- **`dist/drishti.cyr` is gated** (CORE-14). `programs/smoke.cyr` claimed to check the shipped bundle and included
+  `src/main.cyr`; it includes `dist/drishti.cyr` now, so `make build` and CI compile and RUN a consumer of the
+  bundle. `make dist-check` (new; `cyrius distlib --check`, which writes nothing) reports a stale bundle, and `make
+  test-all` runs `version-check dist-check build test fuzz`: it ran `dist`, which rewrote a stale bundle instead of
+  reporting it. `make dist` comes before the gates now (the guides say so).
+- **CI** (QUAL-26) runs `scripts/version-check.sh`, the dist check, the smoke binary (it was only built) and `make
+  fuzz` (the bare `cyrius test` never ran a `.fcyr` harness). `release.yml` (QUAL-27) no longer checksums and uploads
+  `build/drishti`, a binary a library never builds (the checksum always fell to its fallback and the upload matched
+  nothing); `fail_on_unmatched_files` makes a missing release file fail the release. No toolchain version is
+  hardcoded.
+- **lint and fmt-check read the fuzz and bench harnesses too** (QUAL-25); three harnesses re-formatted (whitespace).
+- **The harness programs refuse an input that fills their read cap** (QUAL-28): `vector-probe` (8 MiB),
+  `hdr-rewrite` (64 MiB), `enc-check` and `bench-encode` say `input-too-large` and exit 1, as `conformance.cyr`
+  does; a 9 MiB stream had been probed as its first 8 MiB (34,146 of 38,413 units) with exit 0. A failed buffer
+  allocation is refused (`oom`) instead of read through address 0.
+- **Suite run time** (CI kills a suite at 300 s; at 0.8.11 `av1_enc_comp` ran 224 s there, and this session's loaded
+  baseline killed it). `tests/av1_enc_comp.tcyr` and `tests/av1_enc_key.tcyr` take `tests/av1_enc.tcyr`'s technique:
+  the OOM sweep first, while the process is small, 64 runs to a forked child, four children at once, a fault-free run
+  in each child, an alarm of 120 s; `tests/av1_enc_inter.tcyr` batches its sweeps the same way and runs its partition
+  search group in a child beside the later groups. No assertion dropped, no sweep narrowed (126, 734 and 599
+  assertions, as before). Paired runs: comp 235 -> 108 s, key 146 -> 93 s, inter about 135 -> 107 s; peak memory 0.50
+  / 0.50 / 1.23 GB.
+- **Tests**: CeilLog2's known answers (QUAL-6; an off-by-one passed every suite because encoder and decoder share
+  the function); the scaled MC kernel's allocation failure (RECON-12); both angle deltas of an intra block in an
+  inter frame (QUAL-16's round trip).
+- **One copy each** (inert): `av1_read_angle_delta` / `av1_write_angle_delta` for `intra_angle_info_y` and `_uv` (one
+  CDF array, one gate: QUAL-16); `av1_mv_stack_merge`, the match-or-append `av1_mv_stack_add` and
+  `av1_tpl_stack_append` both made (QUAL-19); `av1_mc_put_8tap_scaled` takes its clamp from `av1_mc_scaled_last`
+  (7.11.3.4's formula), so the helper's known answers pin the production clamp (RECON-10). Comments corrected (the MC
+  driver is not unscaled-only; drishti has had allocator fault injection since 0.8.5: RECON-12), the CDEF context
+  read through its enum names, and unused spec constants marked as documentation (QUAL-20, -21, -29).
+
+The decode check, the scaled-reference streams, the header rewrite of every published vector and the writer streams
+are unchanged.
+- `make vet` audits `src/main.cyr`'s include chain (the first-party standard's form): it audited `programs/smoke.cyr`,
+  which now includes the bundle, a path vet reads as untrusted.
+
+**Declined here, done in the next bite:** one shared table-fill helper for the eight copies (QUAL-14) needs
+`src/drishti.cyr` and seven other modules changed together.
+
+Gates: `make test` 62 suites, 42,401 assertions (+51), 540 s; `make fuzz` 7,439; lint (now 131 files, the harnesses
+included), fmt-check, vet, version-check, `make dist-check` OK; `dist/drishti.cyr` regenerated; `make build` runs the
+bundle's consumer; all seven programs build; no function name defined twice; the 242 published vectors and 49 more
+streams bit-exact; `make conformance` over the scaled-reference streams, the header rewrite of every published vector
+and of the generated streams, the writer streams and the reproducers: 763 matched, 0 skipped, and the header rewrite
+census REGRESSED, as a filtered run makes it (it sums the generated streams of the run, and the four branches it named
+come only from cases outside the filter); the full run at the cut is its gate.
+
+
 ### Fixed — 0.8.12 bite 4: the decoder refuses what libaom and dav1d both refuse, and the encoder keeps its contract
 
 Two halves of one rule: at drishti's boundaries, a stream or a call the contract does not admit is refused cleanly,

@@ -1892,51 +1892,82 @@ fn ie_oom_op2(q): i64 {
     if (ivf == 0) { return e; }
     return DR_OK;
 }
-# EACH SWEEP RUN IN A CHILD PROCESS. A sweep re-runs the whole encode once per allocation, and the encoder keeps all it
-# allocates (the stdlib allocator never frees: roadmap 0.8.10's memory bound), so the seven sweeps below grew this one
-# process to 40 GB resident (measured 2026-12-03: 1.0 to 11.8 GB a sweep, the compound one the largest), and GitHub's
-# 16 GB runner was killed inside this suite on every push from 0.8.9 bite 3 on. Each run is now made in a forked child,
-# whose memory goes back when it exits; the parent grows by one encode a sweep. What dr_alloc_sweep reads from a run
-# crosses a shared page — the op's result, then Dr_Alloc_Calls and Dr_Alloc_Fail_Left — so it sees what an in-process
-# run would show it. A child that does not exit normally (a crash under a failed allocation) reports IE_FORK_DIED,
-# which no op returns, so the sweep stops at that k. The lazily-built state is built by a fault-free run here first
-# (ie_oom_sweep) and every child inherits it: the sweep fails the same allocations, and counts the same N, as before.
-enum IeFork { IE_FORK_DIED = 9999; }   # not a DrErrCode (those end at 99)
+# THE SWEEPS' RUNS IN CHILD PROCESSES, A BATCH OF RUNS TO EACH. A sweep re-runs the whole encode once per allocation,
+# and the encoder keeps all it allocates (the stdlib allocator never frees: roadmap 0.8.10's memory bound), so the
+# seven sweeps below grew this one process to 40 GB resident (measured 2026-12-03: 1.0 to 11.8 GB a sweep, the
+# compound one the largest), and GitHub's 16 GB runner was killed inside this suite on every push from 0.8.9 bite 3
+# on. So the runs are made in forked children, whose memory goes back when they exit; one child per run until 0.8.12,
+# when, as tests/av1_enc.tcyr's ec_sweep (0.8.11), each child makes IE_BATCH consecutive runs, the k-th allocation
+# failing in each, and then one fault-free run, which must succeed: dr_alloc_sweep's last check (no failed run left
+# state behind), over the state the batch's failed runs left in that child. A child stuck past IE_ALARM seconds is
+# killed (alarm), and the sweep reports it instead of hanging. The lazily-built state is built by fault-free runs in
+# the sweep's own process first (ie_oom_sweep), and every child inherits it: the sweep fails the same allocations,
+# and counts the same N, as a sweep in one process would.
+enum IeFork {
+    IE_FORK_DIED = 9999;   # not a DrErrCode (those end at 99): a child that did not finish its batch
+    IE_BATCH = 64;         # runs a child makes
+    IE_ALARM = 120;        # seconds a child may take
+}
 var Ie_Fork_Op = 0;     # the op a child runs: a fn taking one argument and returning DR_OK or its error
-var Ie_Fork_Page = 0;   # one shared page: [ 0 ] the op's result, [ 8 ] Dr_Alloc_Calls, [ 16 ] Dr_Alloc_Fail_Left
-fn ie_forked(arg): i64 {
+var Ie_Fork_Page = 0;   # one shared page: [ 0 ] the result (0, or the first k that broke), [ 8 ] 1 once finished
+# runs k0..k1 of the sweep (the k-th allocation failing in each) and then a fault-free run, in a child: 0, the first
+# k whose run did not return DR_ERR_OOM, -1 when the fault-free run failed, or IE_FORK_DIED
+fn ie_batch(arg, k0, k1): i64 {
     store64(Ie_Fork_Page, IE_FORK_DIED);
+    store64(Ie_Fork_Page + 8, 0);
     var pid = sys_fork();
     if (pid < 0) { return IE_FORK_DIED; }
     if (pid == 0) {
-        var rc = callptr(Ie_Fork_Op, arg);
-        store64(Ie_Fork_Page + 8, Dr_Alloc_Calls);
-        store64(Ie_Fork_Page + 16, Dr_Alloc_Fail_Left);
-        store64(Ie_Fork_Page, rc);
+        syscall(37, IE_ALARM);   # alarm( ): SIGALRM ends a stuck child
+        var r = 0;
+        var k = k0;
+        while ((k <= k1) && (r == 0)) {
+            dr_alloc_fail_at(k);
+            var rc = callptr(Ie_Fork_Op, arg);
+            dr_alloc_fail_at(0);
+            if (rc != DR_ERR_OOM) { r = k; }
+            k = k + 1;
+        }
+        if ((r == 0) && (callptr(Ie_Fork_Op, arg) != DR_OK)) { r = 0 - 1; }
+        store64(Ie_Fork_Page, r);
+        store64(Ie_Fork_Page + 8, 1);
         syscall(60, 0);
     }
     var st = 0;
     if (sys_waitpid(pid, &st, 0) != pid) { return IE_FORK_DIED; }
-    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0)) { return IE_FORK_DIED; }
-    Dr_Alloc_Calls = load64(Ie_Fork_Page + 8);
-    Dr_Alloc_Fail_Left = load64(Ie_Fork_Page + 16);
+    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0) || (load64(Ie_Fork_Page + 8) != 1)) { return IE_FORK_DIED; }
     return load64(Ie_Fork_Page);
 }
-# dr_alloc_sweep over op(q), each run in a child, after one fault-free run here builds the lazily-built state
+# dr_alloc_sweep's contract over op(q) (src/drishti.cyr): a run here builds the lazily-built state, a second counts
+# the allocations N (*out_n); then the k-th allocation fails in a run for each k = 1..N, IE_BATCH runs to a child, each
+# returning DR_ERR_OOM; and a fault-free run in each child, and here, succeeds. Returns 0, the first k that broke it,
+# -1 when a fault-free run failed, or IE_FORK_DIED. Unpoisoned: it witnesses the failure codes, not lifetimes (each
+# run's memory dies with its child), and its short-lived encoders would each poison their arenas at every frame
+# start (0.8.10: 207 s poisoned, 142 s not).
 fn ie_oom_sweep(op, q, out_n): i64 {
+    store64(out_n, 0);
     if (Ie_Fork_Page == 0) {
         var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
         if (pg <= 0) { return 0 - 2; }
         Ie_Fork_Page = pg;
     }
-    dr_alloc_fail_at(0);
-    if (callptr(op, q) != DR_OK) { return 0 - 1; }
-    Ie_Fork_Op = op;
-    # unpoisoned: it witnesses the failure codes, not lifetimes (each run's memory dies with its child), and its
-    # short-lived encoders would each poison their arenas at every frame start (0.8.10: 207 s poisoned, 142 s not)
     var pz = Dr_Alloc_Poison;
     dr_alloc_set_poison(0);
-    var r = dr_alloc_sweep(&ie_forked, q, out_n);
+    var r = 0;
+    dr_alloc_fail_at(0);
+    if (callptr(op, q) != DR_OK) { r = 0 - 1; }
+    dr_alloc_fail_at(0);
+    if ((r == 0) && (callptr(op, q) != DR_OK)) { r = 0 - 1; }
+    var n = dr_alloc_count();
+    store64(out_n, n);
+    Ie_Fork_Op = op;
+    var k = 1;
+    while ((r == 0) && (k <= n)) {
+        r = ie_batch(q, k, av1_min(k + IE_BATCH - 1, n));
+        k = k + IE_BATCH;
+    }
+    dr_alloc_fail_at(0);
+    if ((r == 0) && (callptr(op, q) != DR_OK)) { r = 0 - 1; }
     dr_alloc_set_poison(pz);
     return r;
 }
@@ -2008,6 +2039,69 @@ fn ie_oom_check() {
     ie_par_check(6, "OOM sweep: the same with the partition searched");
 }
 
+# THE PARTITION SEARCH GROUP IN A CHILD PROCESS (0.8.12), beside the groups after it. It is about half of this suite's
+# own time (69 s of 141 on a loaded machine here), and CI ran the suite near 230 s of cyrius test's 300 at 0.8.11. The
+# child is forked at the group's place in the order, so it runs on exactly the state it ran on in one process; its
+# assertion counts (lib/assert's _assert_pass / _fail / _total, its increments) cross a shared page, and
+# ie_group_join adds them before the summary: no assertion is lost, a failure in it fails the suite, and a child that
+# does not finish is itself a failure. The groups after it see this process's state as it was before the group,
+# which differs from the state the group left only in what it does not put back: Ie_Srcs' pictures (each later group
+# sets the slots it encodes: checked by zeroing every slot at the fork, the suite still passing) and the last run's
+# outputs, which every run rewrites. Every counter it reads is reset by av1_enc_set_verify, its own.
+var Ie_Grp_Page = 0;   # one shared page: [ 0 ] passed, [ 8 ] failed, [ 16 ] total (the child's), [ 24 ] 1 once finished
+var Ie_Grp_Pid = 0;    # the child (0: none; the group ran here)
+fn ie_group_start(fp): i64 {
+    var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
+    var pid = 0 - 1;
+    if (pg > 0) {
+        Ie_Grp_Page = pg;
+        store64(pg + 24, 0);
+        pid = sys_fork();
+    }
+    if (pid < 0) {   # no page or no fork: the group runs here, in order
+        Ie_Grp_Pid = 0;
+        callptr(fp);
+        return 0;
+    }
+    if (pid == 0) {
+        var p0 = _assert_pass;
+        var f0 = _assert_fail;
+        var t0 = _assert_total;
+        callptr(fp);
+        store64(pg, _assert_pass - p0);
+        store64(pg + 8, _assert_fail - f0);
+        store64(pg + 16, _assert_total - t0);
+        store64(pg + 24, 1);
+        syscall(60, 0);
+    }
+    Ie_Grp_Pid = pid;
+    return pid;
+}
+fn ie_group_join(): i64 {
+    if (Ie_Grp_Pid <= 0) { return 0; }
+    var st = 0;
+    var w = sys_waitpid(Ie_Grp_Pid, &st, 0);
+    Ie_Grp_Pid = 0;
+    if ((w <= 0) || (WIFEXITED(st) == 0) || (load64(Ie_Grp_Page + 24) != 1)) {
+        assert(0, "the partition search group, run in a child process, finished");
+        return 0;
+    }
+    _assert_pass = _assert_pass + load64(Ie_Grp_Page);
+    _assert_fail = _assert_fail + load64(Ie_Grp_Page + 8);
+    _assert_total = _assert_total + load64(Ie_Grp_Page + 16);
+    return 0;
+}
+fn ie_part_group(): i64 {
+    test_group("the partition search on inter frames (0.8.9 bite 2): answers known by construction, sequences");
+    test_ie_part_known();
+    Ie_Sb = 1;
+    test_ie_part_known();
+    Ie_Sb = 0;
+    test_ie_part_sequences();
+    test_ie_part_bound();
+    return 0;
+}
+
 fn main() {
     alloc_init();
     # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
@@ -2061,13 +2155,8 @@ fn main() {
     Ie_Sb = 0;
     test_ie_intra_mixed();
     test_ie_intra_sequences();
-    test_group("the partition search on inter frames (0.8.9 bite 2): answers known by construction, sequences");
-    test_ie_part_known();
-    Ie_Sb = 1;
-    test_ie_part_known();
-    Ie_Sb = 0;
-    test_ie_part_sequences();
-    test_ie_part_bound();
+    # the partition search group in a child process, beside the groups below (ie_group_start); joined before the OOM
+    ie_group_start(&ie_part_group);
     test_group("compound prediction (0.8.9 bite 3): answers known by construction, sequences");
     test_ie_comp_layout();
     test_ie_comp_known();
@@ -2089,6 +2178,7 @@ fn main() {
     test_ie_sticky();
     test_group("the memory bound (0.8.10): a clip settles at a fixed footprint, every frame decoding, poisoned");
     test_ie_memory_bound();
+    ie_group_join();
     test_group("inter frame encoder: OOM, every allocation failed in turn (seven sweeps, run in the background)");
     ie_oom_check();
     return assert_summary();

@@ -12369,7 +12369,7 @@ fn av1_get_scan(tx_size, tx_type): i64 {
 enum Av1CoeffConst {
     AV1_NUM_BASE_LEVELS         = 2;
     AV1_COEFF_BASE_RANGE        = 12;
-    AV1_BR_CDF_SIZE             = 4;
+    AV1_BR_CDF_SIZE             = 4;   # spec documentation: the CDF builders write the table sizes as literals
     AV1_SIG_COEF_CONTEXTS_EOB   = 4;
     AV1_SIG_COEF_CONTEXTS_2D    = 26;
     AV1_SIG_COEF_CONTEXTS       = 42;
@@ -15460,7 +15460,7 @@ fn av1_subsampled_size(bsize, subx, suby): i64 {
     return load64(av1_blk_tables() + ((123 + (bsize * 4) + (subx * 2) + suby) * 8));
 }
 # get_plane_residual_size (5.11.38) — plane 0 uses (0,0); plane > 0 the sequence
-# subsampling. Returns a BLOCK size index (or AV1_BLOCK_INVALID).
+# subsampling. Returns a BLOCK size index (or -1, Subsampled_Size's invalid sentinel).
 fn av1_get_plane_residual_size(subsize, plane, subx, suby): i64 {
     var sx = 0;
     var sy = 0;
@@ -15882,7 +15882,7 @@ fn av1_read_intra_block_mode_info(sd, ncc, mi, mi_size, has_chroma, enable_filte
   pc, mi_row, mi_col, avail_u, avail_l): i64 {
     var ymode = av1_read_y_mode(sd, ncc, av1_size_group(mi_size));
     store64(mi + AV1MI_YMODE, ymode);
-    store64(mi + AV1MI_ANGLE_Y, av1_read_angle_delta_y(sd, ncc, mi_size, ymode));
+    store64(mi + AV1MI_ANGLE_Y, av1_read_angle_delta(sd, ncc, mi_size, ymode));
     store64(mi + AV1MI_UVMODE, AV1_DC_PRED);
     store64(mi + AV1MI_ANGLE_UV, 0);
     store64(mi + AV1MI_CFL_U, 0);
@@ -15894,7 +15894,7 @@ fn av1_read_intra_block_mode_info(sd, ncc, mi, mi_size, has_chroma, enable_filte
         if (uvmode == AV1_UV_CFL_PRED) {
             av1_read_cfl_alphas(sd, ncc, mi + AV1MI_CFL_U, mi + AV1MI_CFL_V);
         }
-        store64(mi + AV1MI_ANGLE_UV, av1_read_angle_delta_uv(sd, ncc, mi_size, uvmode));
+        store64(mi + AV1MI_ANGLE_UV, av1_read_angle_delta(sd, ncc, mi_size, uvmode));
     }
     # palette_mode_info (5.11.22 / 5.11.46), then filter_intra_mode_info, which needs PaletteSizeY == 0.
     av1_read_palette_mode_info(sd, ncc, pc, mi, mi_size, mi_row, mi_col, avail_u, avail_l, has_chroma);
@@ -15908,7 +15908,7 @@ fn av1_write_intra_block_mode_info(enc, ncc, mi, mi_size, has_chroma, enable_fil
   pc, mi_row, mi_col, avail_u, avail_l): i64 {
     var ymode = load64(mi + AV1MI_YMODE);
     av1_write_y_mode(enc, ncc, av1_size_group(mi_size), ymode);
-    av1_write_angle_delta_y(enc, ncc, mi_size, ymode, load64(mi + AV1MI_ANGLE_Y));
+    av1_write_angle_delta(enc, ncc, mi_size, ymode, load64(mi + AV1MI_ANGLE_Y));
     if (has_chroma) {
         var cfl_ok = av1_cfl_allowed(mi_size, lossless, subx, suby);
         var uvmode = load64(mi + AV1MI_UVMODE);
@@ -15916,7 +15916,7 @@ fn av1_write_intra_block_mode_info(enc, ncc, mi, mi_size, has_chroma, enable_fil
         if (uvmode == AV1_UV_CFL_PRED) {
             av1_write_cfl_alphas(enc, ncc, load64(mi + AV1MI_CFL_U), load64(mi + AV1MI_CFL_V));
         }
-        av1_write_angle_delta_uv(enc, ncc, mi_size, uvmode, load64(mi + AV1MI_ANGLE_UV));
+        av1_write_angle_delta(enc, ncc, mi_size, uvmode, load64(mi + AV1MI_ANGLE_UV));
     }
     var wpe = av1_write_palette_mode_info(enc, ncc, pc, mi, mi_size, mi_row, mi_col, avail_u, avail_l, has_chroma);
     if (wpe != DR_OK) { return wpe; }
@@ -15925,22 +15925,23 @@ fn av1_write_intra_block_mode_info(enc, ncc, mi, mi_size, has_chroma, enable_fil
     return av1_sym_enc_err(enc);
 }
 
-# intra_angle_info_y (5.11.42): AngleDeltaY = 0, and only for MiSize >= BLOCK_8X8
-# and a directional YMode read angle_delta_y (7 symbols, cdf indexed YMode-V_PRED)
-# with AngleDeltaY = angle_delta_y - MAX_ANGLE_DELTA.
+# intra_angle_info_y (5.11.42) and intra_angle_info_uv (5.11.43), one process for both: with `mode` YMode or UVMode,
+# AngleDelta = 0, and only for MiSize >= BLOCK_8X8 and a directional mode read angle_delta_{y,uv} (7 symbols) with
+# AngleDelta = angle_delta - MAX_ANGLE_DELTA. The two syntax elements share one CDF array, indexed mode - V_PRED
+# (8.3.2: TileAngleDeltaCdf[ YMode - V_PRED ] and [ UVMode - V_PRED ]), so the Y and UV readers were one body.
 fn av1_angle_delta_active(mi_size, mode): i64 {
     if (mi_size < AV1_BLOCK_8X8) { return 0; }
     return av1_is_directional_mode(mode);
 }
-fn av1_read_angle_delta_y(sd, ncc, mi_size, ymode): i64 {
-    if (av1_angle_delta_active(mi_size, ymode) == 0) { return 0; }
-    var s = av1_sym_read_symbol(sd, av1_ncdf_angle_delta(ncc, ymode - AV1_V_PRED), 7);
+fn av1_read_angle_delta(sd, ncc, mi_size, mode): i64 {
+    if (av1_angle_delta_active(mi_size, mode) == 0) { return 0; }
+    var s = av1_sym_read_symbol(sd, av1_ncdf_angle_delta(ncc, mode - AV1_V_PRED), 7);
     return s - AV1_MAX_ANGLE_DELTA;
 }
-fn av1_write_angle_delta_y(enc, ncc, mi_size, ymode, angle_delta_y): i64 {
-    if (av1_angle_delta_active(mi_size, ymode) == 0) { return DR_OK; }
-    return av1_sym_encode_symbol(enc, av1_ncdf_angle_delta(ncc, ymode - AV1_V_PRED), 7,
-      angle_delta_y + AV1_MAX_ANGLE_DELTA);
+fn av1_write_angle_delta(enc, ncc, mi_size, mode, angle_delta): i64 {
+    if (av1_angle_delta_active(mi_size, mode) == 0) { return DR_OK; }
+    return av1_sym_encode_symbol(enc, av1_ncdf_angle_delta(ncc, mode - AV1_V_PRED), 7,
+      angle_delta + AV1_MAX_ANGLE_DELTA);
 }
 
 # uv_mode (8.3.2) CfL-allowed selection: TileUVModeCflAllowedCdf if
@@ -16011,18 +16012,6 @@ fn av1_write_cfl_alphas(enc, ncc, cfl_u, cfl_v): i64 {
         av1_sym_encode_symbol(enc, av1_ncdf_cfl_alpha(ncc, ctxv), 16, absv - 1);
     }
     return DR_OK;
-}
-
-# intra_angle_info_uv (5.11.43) — mirror of the Y variant with UVMode.
-fn av1_read_angle_delta_uv(sd, ncc, mi_size, uvmode): i64 {
-    if (av1_angle_delta_active(mi_size, uvmode) == 0) { return 0; }
-    var s = av1_sym_read_symbol(sd, av1_ncdf_angle_delta(ncc, uvmode - AV1_V_PRED), 7);
-    return s - AV1_MAX_ANGLE_DELTA;
-}
-fn av1_write_angle_delta_uv(enc, ncc, mi_size, uvmode, angle_delta_uv): i64 {
-    if (av1_angle_delta_active(mi_size, uvmode) == 0) { return DR_OK; }
-    return av1_sym_encode_symbol(enc, av1_ncdf_angle_delta(ncc, uvmode - AV1_V_PRED), 7,
-      angle_delta_uv + AV1_MAX_ANGLE_DELTA);
 }
 
 # filter_intra_mode_info (5.11.24): only when enable_filter_intra && YMode==DC_PRED
@@ -16191,7 +16180,7 @@ enum Av1DeltaCtx {
 }
 enum Av1DeltaConst {
     AV1_DELTA_Q_SMALL   = 3;    # 03.symbols: DELTA_Q_SMALL
-    AV1_DELTA_LF_SMALL  = 3;    # 03.symbols: DELTA_LF_SMALL
+    AV1_DELTA_LF_SMALL  = 3;    # 03.symbols: DELTA_LF_SMALL (equal to DELTA_Q_SMALL, which the shared reader uses)
     AV1_FRAME_LF_COUNT  = 4;    # 03.symbols: FRAME_LF_COUNT
     AV1_DELTA_ABS_MAX   = 512;  # the largest |delta| the escape codes: L(3)+1 = 8 -> (1<<8)+255+1
     AV1_DQPLAN_W        = 5;    # plan cell: reduced delta_q, reduced delta_lf[0..3]
@@ -16399,12 +16388,12 @@ fn av1_intra_frame_mode_info_decode(sd, ncc, mi, mi_size, has_chroma,
     # read_cdef (5.11.56) is spliced here — after read_skip and the segment id (5.11.8),
     # before the deltas and y_mode.
     if (cdef_ctx != 0) {
-        var ce = load64(cdef_ctx + 0);
-        var cb = load64(cdef_ctx + 8);
-        var cl = load64(cdef_ctx + 16);
-        var ci = load64(cdef_ctx + 24);
-        var cg = load64(cdef_ctx + 32);
-        var cs = load64(cdef_ctx + 40);
+        var ce = load64(cdef_ctx + AV1CDC_ENABLE);
+        var cb = load64(cdef_ctx + AV1CDC_BITS);
+        var cl = load64(cdef_ctx + AV1CDC_LOSSLESS);
+        var ci = load64(cdef_ctx + AV1CDC_INTRABC);
+        var cg = load64(cdef_ctx + AV1CDC_GRID);
+        var cs = load64(cdef_ctx + AV1CDC_STRIDE);
         av1_read_cdef(sd, cg, cs, load64(cdef_ctx + AV1CDC_ROWS), mi_row, mi_col, mi_size, skip, ce, cb, cl, ci);
     }
     # read_delta_qindex + read_delta_lf + ReadDeltas = 0 (5.11.7), straight after read_cdef.
@@ -16433,7 +16422,7 @@ fn av1_intra_frame_mode_info_decode(sd, ncc, mi, mi_size, has_chroma,
 
     var ymode = av1_read_intra_frame_y_mode(sd, ncc, avail_u, above_ymode, avail_l, left_ymode);
     store64(mi + AV1MI_YMODE, ymode);
-    store64(mi + AV1MI_ANGLE_Y, av1_read_angle_delta_y(sd, ncc, mi_size, ymode));
+    store64(mi + AV1MI_ANGLE_Y, av1_read_angle_delta(sd, ncc, mi_size, ymode));
 
     store64(mi + AV1MI_UVMODE, AV1_DC_PRED);
     store64(mi + AV1MI_ANGLE_UV, 0);
@@ -16446,7 +16435,7 @@ fn av1_intra_frame_mode_info_decode(sd, ncc, mi, mi_size, has_chroma,
         if (uvmode == AV1_UV_CFL_PRED) {
             av1_read_cfl_alphas(sd, ncc, mi + AV1MI_CFL_U, mi + AV1MI_CFL_V);
         }
-        store64(mi + AV1MI_ANGLE_UV, av1_read_angle_delta_uv(sd, ncc, mi_size, uvmode));
+        store64(mi + AV1MI_ANGLE_UV, av1_read_angle_delta(sd, ncc, mi_size, uvmode));
     }
 
     # palette_mode_info (5.11.7 / 5.11.46), then filter_intra_mode_info, which needs PaletteSizeY == 0.
@@ -16471,7 +16460,7 @@ fn av1_intra_frame_mode_info_encode(enc, ncc, mi, mi_size, has_chroma,
 
     var ymode = load64(mi + AV1MI_YMODE);
     av1_write_intra_frame_y_mode(enc, ncc, avail_u, above_ymode, avail_l, left_ymode, ymode);
-    av1_write_angle_delta_y(enc, ncc, mi_size, ymode, load64(mi + AV1MI_ANGLE_Y));
+    av1_write_angle_delta(enc, ncc, mi_size, ymode, load64(mi + AV1MI_ANGLE_Y));
 
     if (has_chroma) {
         var cfl_ok = av1_cfl_allowed(mi_size, lossless, subx, suby);
@@ -16480,7 +16469,7 @@ fn av1_intra_frame_mode_info_encode(enc, ncc, mi, mi_size, has_chroma,
         if (uvmode == AV1_UV_CFL_PRED) {
             av1_write_cfl_alphas(enc, ncc, load64(mi + AV1MI_CFL_U), load64(mi + AV1MI_CFL_V));
         }
-        av1_write_angle_delta_uv(enc, ncc, mi_size, uvmode, load64(mi + AV1MI_ANGLE_UV));
+        av1_write_angle_delta(enc, ncc, mi_size, uvmode, load64(mi + AV1MI_ANGLE_UV));
     }
 
     var wpk = av1_write_palette_mode_info(enc, ncc, av1_tile_palctx(tile), mi, mi_size, mi_row, mi_col, avail_u,
@@ -16513,13 +16502,13 @@ fn av1_intra_frame_mode_info_encode_head(enc, ncc, mi, mi_size, avail_u, avail_l
     }
     # write_cdef mirror — same splice point as read_cdef (after skip).
     if (cdef_ctx != 0) {
-        var ce = load64(cdef_ctx + 0);
-        var cb = load64(cdef_ctx + 8);
-        var cl = load64(cdef_ctx + 16);
-        var ci = load64(cdef_ctx + 24);
-        var cg = load64(cdef_ctx + 32);
-        var cs = load64(cdef_ctx + 40);
-        var cp = load64(cdef_ctx + 48);
+        var ce = load64(cdef_ctx + AV1CDC_ENABLE);
+        var cb = load64(cdef_ctx + AV1CDC_BITS);
+        var cl = load64(cdef_ctx + AV1CDC_LOSSLESS);
+        var ci = load64(cdef_ctx + AV1CDC_INTRABC);
+        var cg = load64(cdef_ctx + AV1CDC_GRID);
+        var cs = load64(cdef_ctx + AV1CDC_STRIDE);
+        var cp = load64(cdef_ctx + AV1CDC_PLAN);
         av1_write_cdef(enc, cg, cp, cs, load64(cdef_ctx + AV1CDC_ROWS), mi_row, mi_col, mi_size,
           load64(mi + AV1MI_SKIP), ce, cb, cl, ci);
     }
@@ -22312,7 +22301,7 @@ fn av1_cdef_process(curr, cdef, fh, tile): i64 {
 # ================================================================
 
 enum Av1Superres {
-    AV1_SUPERRES_FILTER_BITS   = 6;      # log2 of the phase count
+    AV1_SUPERRES_FILTER_BITS   = 6;      # log2 of the phase count (spec documentation, as the border below)
     AV1_SUPERRES_FILTER_SHIFTS = 64;     # 1 << FILTER_BITS  (number of phases)
     AV1_SUPERRES_FILTER_TAPS   = 8;
     AV1_SUPERRES_FILTER_OFFSET = 3;      # TAPS/2 - 1 (integer sample sits at tap 3)
@@ -23353,7 +23342,7 @@ fn av1_mc_subpel_row(set, phase): i64 {
 enum Av1WarpFilterConst {
     AV1_WARP_FILTER_ROWS        = 193;   # WARPEDPIXEL_PREC_SHIFTS*3 + 1
     AV1_WARP_FILTER_TAPS        = 8;
-    AV1_WARPEDPIXEL_PREC_SHIFTS = 64;    # 1 << 6
+    AV1_WARPEDPIXEL_PREC_SHIFTS = 64;    # 1 << 6 (spec documentation: the warp filter writes its literals)
     AV1_WARPEDDIFF_PREC_BITS    = 10;
 }
 var Av1_WarpFilter = 0;   # module-global pointer (193*8 i64, built once)
@@ -23746,11 +23735,11 @@ enum Av1McScaledBuf {
 # caller null-checks the result (the av1_mc_mid_scratch precedent) also keeps 268 KB off the
 # heap for the overwhelmingly common streams that never use a scaled reference.
 #
-# The caller's `mid == 0 -> DR_ERR_OOM` branch is UNWITNESSED by the suite: alloc never fails
-# under test and drishti has no allocator fault-injection harness, so deleting that check
-# leaves every test green. That is the same posture as every other lazy scratch in this file
-# (av1_mc_mid_scratch, av1_mc_drv_scratch) and repo-wide — no DR_ERR_OOM branch anywhere is
-# mutation-covered. Recorded rather than glossed: it is a real coverage gap, not a proof.
+# The caller's `mid == 0 -> DR_ERR_OOM` branch is witnessed by tests/av1_mc_driver.tcyr
+# (test_mc_scaled_oom): before the scratch is made, dr_alloc_fail_at (src/drishti.cyr, the
+# allocator fault injection since 0.8.5) fails its allocation, and the kernel must report
+# DR_ERR_OOM, write nothing and keep no pointer. Deleting the check kills that suite (a store
+# through address 0).
 var Av1_McScaledMid = 0;
 fn av1_mc_scaled_mid_scratch(): i64 {
     if (Av1_McScaledMid != 0) { return Av1_McScaledMid; }
@@ -23783,9 +23772,9 @@ fn av1_mc_8tap_clipped(ref, plane, sy, sx0, lastx, f): i64 {
 # contract as av1_mc_put_8tap, whose rounding family (6-ib / 6+ib / 6) this mirrors exactly
 # so the scaled and unscaled paths agree bit-for-bit at step 1024.
 #
-# lastX / lastY come from the REFERENCE's own plane dims rather than being passed in: making
-# the clamp depend on a dimension the caller supplies would put every reference read's memory
-# safety at the mercy of a check three call frames up.
+# lastX / lastY come from the REFERENCE's own dims (av1_mc_scaled_last) rather than being passed
+# in: making the clamp depend on a dimension the caller supplies would put every reference read's
+# memory safety at the mercy of a check three call frames up.
 #
 # Phase 0 is handled INLINE in both passes rather than by a table row, because drishti's
 # Subpel_Filters (dav1d convention) drops the spec's phase-0 identity row — index p here is
@@ -23812,8 +23801,18 @@ fn av1_mc_put_8tap_scaled(out, doff, dstride, ref, plane, startx, starty, stepx,
     if (mid == 0) { return DR_ERR_OOM; }
     var ib = 4;
     if (bit_depth == 12) { ib = 2; }
-    var lastx = dr_frame_plane_width(ref, plane) - 1;
-    var lasty = dr_frame_plane_height(ref, plane) - 1;
+    # lastX = ((RefUpscaledWidth + subX) >> subX) - 1, lastY = ((RefFrameHeight + subY) >> subY) - 1 (7.11.3.4), from
+    # the REFERENCE's dims and subsampling (the DPB holds post-superres frames: its width IS RefUpscaledWidth). That is
+    # the reference plane's own extent less one, exactly: dr_frame_lay_plane sets a chroma plane's width to
+    # (width + subx) >> subx, and the luma plane's to the width.
+    var psx = 0;
+    var psy = 0;
+    if (plane > 0) {
+        psx = dr_frame_subx(ref);
+        psy = dr_frame_suby(ref);
+    }
+    var lastx = av1_mc_scaled_last(dr_frame_width(ref), psx);
+    var lasty = av1_mc_scaled_last(dr_frame_height(ref), psy);
     if ((lastx < 0) || (lasty < 0)) { return DR_ERR_BOUNDS; }
     var inter_h = av1_mc_scaled_mid_h(h, stepy);
     if (inter_h > AV1_MC_MAX_MID) { return DR_ERR_BOUNDS; }   # defence in depth
@@ -23998,10 +23997,12 @@ fn av1_mc_emu_edge(bw, bh, iw, ih, x, y, dst, doff, dstride, ref, roff, rstride)
 
 # ================================================================
 # The MC DRIVER — av1_mc_pred_block (spec 7.11.3.1 steps 10 + 13 + the non-compound
-# write-back), for the base inter case: single reference, translation-only (no warp),
-# non-compound, UNSCALED (reference plane dims == current plane dims). It composes the
-# two reference-tested leaf kernels: emu_edge gathers the (possibly out-of-frame,
-# edge-clamped) padded reference block, put_8tap filters it into the destination frame.
+# write-back): one reference, translation only (warp is av1_warp_pred_gen; two references,
+# av1_mc_pred_compound). Its UNSCALED fast path (reference dims == current dims), described
+# here, composes the two reference-tested leaf kernels: emu_edge gathers the (possibly
+# out-of-frame, edge-clamped) padded reference block, put_8tap filters it into the destination
+# frame. A SCALED reference takes the full 7.11.3.3 geometry and av1_mc_put_8tap_scaled
+# instead (av1_mc_pred_core_ext).
 #
 # Geometry (spec 7.11.3.3 reduced to the unscaled case): with equal frame dims,
 # xScale == yScale == 1 << REF_SCALE_SHIFT, so startX = ((x << 4) + ((2*mv) >> subX)) << 6
@@ -25344,8 +25345,20 @@ fn av1_mv_stack_add(mvs, r0, c0, r1, c1, is_compound, cand_mode, weight, allow_h
         lr1 = av1_lower_mv_comp(r1, allow_hp, force_int);
         lc1 = av1_lower_mv_comp(c1, allow_hp, force_int);
     }
+    av1_mv_stack_merge(mvs, lr0, lc0, lr1, lc1, is_compound, weight);
+    if (av1_has_newmv(cand_mode) == 1) {
+        store64(mvs + AV1MVS_NEWMVCOUNT, load64(mvs + AV1MVS_NEWMVCOUNT) + 1);
+    }
+    return DR_OK;
+}
+# av1_mv_stack_merge — step 2 above alone, on an already-lowered candidate (lr0, lc0) / (lr1, lc1): the
+# match-or-append the search stack (7.10.2.8), the compound search stack (7.10.2.9) and the temporal candidate
+# (7.10.2.6, weight 2, through av1_tpl_stack_append) all make. A match is RefStackMv[ idx ][ 0 ] for single, and
+# both lists for compound; it adds `weight` to WeightStack[ idx ]; a miss appends at NumMvFound when the stack has
+# room (a full stack is a silent no-op). The list-1 slots are neither read nor written for a single candidate.
+# Returns DR_OK.
+fn av1_mv_stack_merge(mvs, lr0, lc0, lr1, lc1, is_compound, weight): i64 {
     var num = load64(mvs + AV1MVS_NUMFOUND);
-    var matched = 0;
     var idx = 0;
     while (idx < num) {
         var er0 = load64(mvs + AV1MVS_REFSTACK + (((idx * 4) + 0) * 8));   # [idx][0][0]
@@ -25361,27 +25374,20 @@ fn av1_mv_stack_add(mvs, r0, c0, r1, c1, is_compound, cand_mode, weight, allow_h
             }
         }
         if (same == 1) {
-            store64(mvs + AV1MVS_WEIGHT + (idx * 8),
-              load64(mvs + AV1MVS_WEIGHT + (idx * 8)) + weight);
-            matched = 1;
-            break;
+            store64(mvs + AV1MVS_WEIGHT + (idx * 8), load64(mvs + AV1MVS_WEIGHT + (idx * 8)) + weight);
+            return DR_OK;
         }
         idx = idx + 1;
     }
-    if (matched == 0) {
-        if (num < AV1_MAX_REF_MV_STACK_SIZE) {
-            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 0) * 8), lr0);   # [num][0][0]
-            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 1) * 8), lc0);   # [num][0][1]
-            if (is_compound != 0) {
-                store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 2) * 8), lr1);   # [num][1][0]
-                store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 3) * 8), lc1);   # [num][1][1]
-            }
-            store64(mvs + AV1MVS_WEIGHT + (num * 8), weight);
-            store64(mvs + AV1MVS_NUMFOUND, num + 1);
+    if (num < AV1_MAX_REF_MV_STACK_SIZE) {
+        store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 0) * 8), lr0);   # [num][0][0]
+        store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 1) * 8), lc0);   # [num][0][1]
+        if (is_compound != 0) {
+            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 2) * 8), lr1);   # [num][1][0]
+            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 3) * 8), lc1);   # [num][1][1]
         }
-    }
-    if (av1_has_newmv(cand_mode) == 1) {
-        store64(mvs + AV1MVS_NEWMVCOUNT, load64(mvs + AV1MVS_NEWMVCOUNT) + 1);
+        store64(mvs + AV1MVS_WEIGHT + (num * 8), weight);
+        store64(mvs + AV1MVS_NUMFOUND, num + 1);
     }
     return DR_OK;
 }
@@ -26543,46 +26549,12 @@ fn av1_tpl_sb_ok(mi_row, mi_col, dR, dC): i64 {
     if ((row >= 0) && (row < 16) && (col >= 0) && (col < 16)) { return 1; }
     return 0;
 }
-# av1_tpl_stack_append — the temporal candidate's dedup-or-append into the stack: identical logic to
-# av1_mv_stack_add's core, but with the weight FIXED at 2 and NO NewMvCount bump (a temporal candidate is
-# never a NEWMV). Single: dedup on list-0 both comps; compound: all four comps. A miss on a full stack
-# (NumMvFound == MAX_REF_MV_STACK_SIZE) is a silent no-op. lr*/lc* are already precision-lowered.
+# av1_tpl_stack_append — the temporal candidate's match-or-append into the stack (7.10.2.6): av1_mv_stack_merge with
+# the weight FIXED at 2 and NO NewMvCount bump (a temporal candidate is never a NEWMV). Single: dedup on list-0 both
+# comps; compound: all four comps. A miss on a full stack (NumMvFound == MAX_REF_MV_STACK_SIZE) is a silent no-op.
+# lr*/lc* are already precision-lowered.
 fn av1_tpl_stack_append(ctx, lr0, lc0, lr1, lc1, is_compound): i64 {
-    var mvs = load64(ctx + AV1MVC_STACK);
-    var num = load64(mvs + AV1MVS_NUMFOUND);
-    var matched = 0;
-    var idx = 0;
-    while (idx < num) {
-        var er0 = load64(mvs + AV1MVS_REFSTACK + (((idx * 4) + 0) * 8));
-        var ec0 = load64(mvs + AV1MVS_REFSTACK + (((idx * 4) + 1) * 8));
-        if ((er0 == lr0) && (ec0 == lc0)) {
-            var same = 1;
-            if (is_compound != 0) {
-                var er1 = load64(mvs + AV1MVS_REFSTACK + (((idx * 4) + 2) * 8));
-                var ec1 = load64(mvs + AV1MVS_REFSTACK + (((idx * 4) + 3) * 8));
-                if ((er1 != lr1) || (ec1 != lc1)) { same = 0; }
-            }
-            if (same == 1) {
-                store64(mvs + AV1MVS_WEIGHT + (idx * 8), load64(mvs + AV1MVS_WEIGHT + (idx * 8)) + 2);
-                matched = 1;
-                break;
-            }
-        }
-        idx = idx + 1;
-    }
-    if (matched == 0) {
-        if (num < AV1_MAX_REF_MV_STACK_SIZE) {
-            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 0) * 8), lr0);
-            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 1) * 8), lc0);
-            if (is_compound != 0) {
-                store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 2) * 8), lr1);
-                store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 3) * 8), lc1);
-            }
-            store64(mvs + AV1MVS_WEIGHT + (num * 8), 2);
-            store64(mvs + AV1MVS_NUMFOUND, num + 1);
-        }
-    }
-    return DR_OK;
+    return av1_mv_stack_merge(load64(ctx + AV1MVC_STACK), lr0, lc0, lr1, lc1, is_compound, 2);
 }
 # av1_add_tpl_ref_mv (spec 7.10.2.6) — sample MotionFieldMvs at the 8x8 cell covering (MiRow+deltaRow,
 # MiCol+deltaCol) and, if a candidate exists, fold it into the stack + (at the origin) derive ZeroMvContext.
@@ -37802,7 +37774,7 @@ fn av1_eibc_pattern(sb, kind, best): i64 {
 # so far, geo its geometry, (dvr, dvc) the reference DV, spb the SAD per bit — into out (AV1EIBC_NCAND x
 # AV1EIBC_CAND_W bytes: kind, dy, dx, cost), REF, HASH, ABOVE, LEFT in that order where each has one. Returns how many.
 fn av1_eibc_search(tab, rec, geo, mi_row, mi_col, bsize, dvr, dvc, spb, out): i64 {
-    var sb[168];    # 168 bytes: an Av1EibcBlk
+    var sb[168];    # 168 bytes: an Av1EibcBlk (AV1EIBCB_W)
     var best[24];   # 24 bytes: dy, dx, cost
     var src = load64(tab + AV1EIBCT_SRC);
     var x = mi_col * 4;
@@ -37894,7 +37866,7 @@ enum Av1EncConst {
     AV1ENC_BLOCK_64X64   = 12;
     AV1ENC_BLOCK_128X128 = 15;   # 128x128 superblocks only
     AV1ENC_TX_MAX        = 4096; # samples in the largest transform block (64x64)
-    AV1ENC_LV_MAX        = 1024; # Quant[] entries of the largest (32x32 kept of a 64-point transform)
+    AV1ENC_LV_MAX        = 1024; # (documentation) Quant[] entries of the largest (32x32 kept of a 64-point transform)
     # records per block: a 64x64 block of 4x4 lossless transforms in every 4:4:4 plane; four times that at 128x128
     AV1ENC_REC_CAP       = 768;
     AV1ENC_REC_CAP_128   = 3072;

@@ -69,12 +69,13 @@ H.264, then **0.10.x** H.265 and **0.11.x** VP8/VP9, a cross-family **audit** ar
 
 ```sh
 cyrius deps                                          # resolve stdlib deps into lib/
-make build                                           # link-check (programs/smoke.cyr — exercises all families)
+make build                                           # build and run programs/smoke.cyr, a consumer of dist/drishti.cyr
 make test                                            # every tests/*.tcyr suite
 make fuzz                                            # fuzz harness (tests/*.fcyr)
 make bench                                           # benchmarks (tests/*.bcyr)
 make bench-codecs                                    # drishti against dav1d, aomdec, aomenc, rav1e (docs/benchmarks.md)
 make dist                                            # regenerate dist/drishti.cyr
+make dist-check                                      # dist/drishti.cyr is current with src/ (writes nothing)
 make conformance                                     # the external gate (needs aomenc/aomdec/ffmpeg/dav1d)
 CONFORMANCE_LIST=1 scripts/conformance.sh            # list every case's name, running nothing
 CONFORMANCE_ONLY='intercase .*_nat_' make conformance  # only the cases whose name matches (an extended regex)

@@ -282,8 +282,20 @@ fn av1_mv_stack_add(mvs, r0, c0, r1, c1, is_compound, cand_mode, weight, allow_h
         lr1 = av1_lower_mv_comp(r1, allow_hp, force_int);
         lc1 = av1_lower_mv_comp(c1, allow_hp, force_int);
     }
+    av1_mv_stack_merge(mvs, lr0, lc0, lr1, lc1, is_compound, weight);
+    if (av1_has_newmv(cand_mode) == 1) {
+        store64(mvs + AV1MVS_NEWMVCOUNT, load64(mvs + AV1MVS_NEWMVCOUNT) + 1);
+    }
+    return DR_OK;
+}
+# av1_mv_stack_merge — step 2 above alone, on an already-lowered candidate (lr0, lc0) / (lr1, lc1): the
+# match-or-append the search stack (7.10.2.8), the compound search stack (7.10.2.9) and the temporal candidate
+# (7.10.2.6, weight 2, through av1_tpl_stack_append) all make. A match is RefStackMv[ idx ][ 0 ] for single, and
+# both lists for compound; it adds `weight` to WeightStack[ idx ]; a miss appends at NumMvFound when the stack has
+# room (a full stack is a silent no-op). The list-1 slots are neither read nor written for a single candidate.
+# Returns DR_OK.
+fn av1_mv_stack_merge(mvs, lr0, lc0, lr1, lc1, is_compound, weight): i64 {
     var num = load64(mvs + AV1MVS_NUMFOUND);
-    var matched = 0;
     var idx = 0;
     while (idx < num) {
         var er0 = load64(mvs + AV1MVS_REFSTACK + (((idx * 4) + 0) * 8));   # [idx][0][0]
@@ -299,27 +311,20 @@ fn av1_mv_stack_add(mvs, r0, c0, r1, c1, is_compound, cand_mode, weight, allow_h
             }
         }
         if (same == 1) {
-            store64(mvs + AV1MVS_WEIGHT + (idx * 8),
-              load64(mvs + AV1MVS_WEIGHT + (idx * 8)) + weight);
-            matched = 1;
-            break;
+            store64(mvs + AV1MVS_WEIGHT + (idx * 8), load64(mvs + AV1MVS_WEIGHT + (idx * 8)) + weight);
+            return DR_OK;
         }
         idx = idx + 1;
     }
-    if (matched == 0) {
-        if (num < AV1_MAX_REF_MV_STACK_SIZE) {
-            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 0) * 8), lr0);   # [num][0][0]
-            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 1) * 8), lc0);   # [num][0][1]
-            if (is_compound != 0) {
-                store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 2) * 8), lr1);   # [num][1][0]
-                store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 3) * 8), lc1);   # [num][1][1]
-            }
-            store64(mvs + AV1MVS_WEIGHT + (num * 8), weight);
-            store64(mvs + AV1MVS_NUMFOUND, num + 1);
+    if (num < AV1_MAX_REF_MV_STACK_SIZE) {
+        store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 0) * 8), lr0);   # [num][0][0]
+        store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 1) * 8), lc0);   # [num][0][1]
+        if (is_compound != 0) {
+            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 2) * 8), lr1);   # [num][1][0]
+            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 3) * 8), lc1);   # [num][1][1]
         }
-    }
-    if (av1_has_newmv(cand_mode) == 1) {
-        store64(mvs + AV1MVS_NEWMVCOUNT, load64(mvs + AV1MVS_NEWMVCOUNT) + 1);
+        store64(mvs + AV1MVS_WEIGHT + (num * 8), weight);
+        store64(mvs + AV1MVS_NUMFOUND, num + 1);
     }
     return DR_OK;
 }
@@ -1481,46 +1486,12 @@ fn av1_tpl_sb_ok(mi_row, mi_col, dR, dC): i64 {
     if ((row >= 0) && (row < 16) && (col >= 0) && (col < 16)) { return 1; }
     return 0;
 }
-# av1_tpl_stack_append — the temporal candidate's dedup-or-append into the stack: identical logic to
-# av1_mv_stack_add's core, but with the weight FIXED at 2 and NO NewMvCount bump (a temporal candidate is
-# never a NEWMV). Single: dedup on list-0 both comps; compound: all four comps. A miss on a full stack
-# (NumMvFound == MAX_REF_MV_STACK_SIZE) is a silent no-op. lr*/lc* are already precision-lowered.
+# av1_tpl_stack_append — the temporal candidate's match-or-append into the stack (7.10.2.6): av1_mv_stack_merge with
+# the weight FIXED at 2 and NO NewMvCount bump (a temporal candidate is never a NEWMV). Single: dedup on list-0 both
+# comps; compound: all four comps. A miss on a full stack (NumMvFound == MAX_REF_MV_STACK_SIZE) is a silent no-op.
+# lr*/lc* are already precision-lowered.
 fn av1_tpl_stack_append(ctx, lr0, lc0, lr1, lc1, is_compound): i64 {
-    var mvs = load64(ctx + AV1MVC_STACK);
-    var num = load64(mvs + AV1MVS_NUMFOUND);
-    var matched = 0;
-    var idx = 0;
-    while (idx < num) {
-        var er0 = load64(mvs + AV1MVS_REFSTACK + (((idx * 4) + 0) * 8));
-        var ec0 = load64(mvs + AV1MVS_REFSTACK + (((idx * 4) + 1) * 8));
-        if ((er0 == lr0) && (ec0 == lc0)) {
-            var same = 1;
-            if (is_compound != 0) {
-                var er1 = load64(mvs + AV1MVS_REFSTACK + (((idx * 4) + 2) * 8));
-                var ec1 = load64(mvs + AV1MVS_REFSTACK + (((idx * 4) + 3) * 8));
-                if ((er1 != lr1) || (ec1 != lc1)) { same = 0; }
-            }
-            if (same == 1) {
-                store64(mvs + AV1MVS_WEIGHT + (idx * 8), load64(mvs + AV1MVS_WEIGHT + (idx * 8)) + 2);
-                matched = 1;
-                break;
-            }
-        }
-        idx = idx + 1;
-    }
-    if (matched == 0) {
-        if (num < AV1_MAX_REF_MV_STACK_SIZE) {
-            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 0) * 8), lr0);
-            store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 1) * 8), lc0);
-            if (is_compound != 0) {
-                store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 2) * 8), lr1);
-                store64(mvs + AV1MVS_REFSTACK + (((num * 4) + 3) * 8), lc1);
-            }
-            store64(mvs + AV1MVS_WEIGHT + (num * 8), 2);
-            store64(mvs + AV1MVS_NUMFOUND, num + 1);
-        }
-    }
-    return DR_OK;
+    return av1_mv_stack_merge(load64(ctx + AV1MVC_STACK), lr0, lc0, lr1, lc1, is_compound, 2);
 }
 # av1_add_tpl_ref_mv (spec 7.10.2.6) — sample MotionFieldMvs at the 8x8 cell covering (MiRow+deltaRow,
 # MiCol+deltaCol) and, if a candidate exists, fold it into the stack + (at the origin) derive ZeroMvContext.

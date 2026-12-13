@@ -24,7 +24,8 @@ with the code and prove nothing. Everything here is an attack on that.
    restore and confirm green + byte-identical. **A test you have not seen fail is not
    evidence.** This is the step that pays: it has caught more than the reviews.
 5. **Adversarial review** (a `Workflow` with refute-by-default verifiers).
-6. **Gate**: `make build test fuzz lint fmt-check version-check` — report per-gate exit
+6. **Gate**: `make dist` first (`make build` compiles and runs the bundle), then `make dist-check build test fuzz lint
+   fmt-check version-check` — report per-gate exit
    codes, never collapse to "green" while any is red.
 
 ```sh

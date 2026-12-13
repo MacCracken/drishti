@@ -276,6 +276,38 @@ fn test_mc_scaled_rejects() {
     return 0;
 }
 
+# THE SCALED SCRATCH's allocation failing (av1_mc_scaled_mid_scratch, the kernel's `mid == 0 -> DR_ERR_OOM`):
+# as in a fresh process (Av1_McScaledMid 0, before the scratch is made) with dr_alloc_fail_at(1) failing the next
+# allocation, the kernel reports DR_ERR_OOM, makes no other allocation (the filter tables are built by the first
+# call), writes no sample and keeps no pointer; the next fault-free call allocates the scratch and gives the samples
+# the first call gave. Without the check the kernel stores through address 0 and the suite dies.
+fn test_mc_scaled_oom() {
+    var oe = alloc(8);
+    var ref = dr_frame_new(32, 32, 1, 0, 0, 8, 0, oe);
+    mcd_fill(ref);
+    var o = mcs_out();
+    # an 8x8 block, steps 1536 x 1280 (a reference 1.5x wider and 1.25x taller): a real scaled prediction
+    assert_eq(av1_mc_put_8tap_scaled(o, 0, 8, ref, 0, 3000, 5000, 1536, 1280, 8, 8, 0, 0, 8, 0), DR_OK,
+      "scaled OOM: a fault-free call first builds the lazily-made tables");
+    var want = mcs_cs(o, 8, 8);
+    var i = 0;
+    while (i < 64) { store64(o + (i * 8), 0 - 7); i = i + 1; }   # a sentinel no prediction writes
+    Av1_McScaledMid = 0;   # as a fresh process, before the scratch is allocated (the old one leaks, a test's 268 KB)
+    dr_alloc_fail_at(1);
+    var rc = av1_mc_put_8tap_scaled(o, 0, 8, ref, 0, 3000, 5000, 1536, 1280, 8, 8, 0, 0, 8, 0);
+    var calls = dr_alloc_count();
+    dr_alloc_fail_at(0);
+    assert_eq(rc, DR_ERR_OOM, "scaled OOM: the scratch's allocation failing -> DR_ERR_OOM");
+    assert_eq(calls, 1, "scaled OOM: ...the scratch the call's only allocation, the one that failed");
+    assert_eq(Av1_McScaledMid, 0, "scaled OOM: ...no pointer kept");
+    assert_eq(mcs_cs(o, 8, 8), (0 - 7) * 2080, "scaled OOM: ...no sample written (2080 = 1 + 2 + ... + 64)");
+    assert_eq(av1_mc_put_8tap_scaled(o, 0, 8, ref, 0, 3000, 5000, 1536, 1280, 8, 8, 0, 0, 8, 0), DR_OK,
+      "scaled OOM: the next fault-free call succeeds");
+    assert(Av1_McScaledMid != 0, "scaled OOM: ...the scratch made");
+    assert_eq(mcs_cs(o, 8, 8), want, "scaled OOM: ...the same samples as before the failure");
+    return 0;
+}
+
 fn test_mc_pos16() {
     # the 7.11.3.3 unscaled split needs floor semantics on negative positions:
     # x=0, mv=-1, sub=0 -> pos16 = -2 -> integer -1, phase 14 (NOT truncation's 0/-2).
@@ -1904,6 +1936,7 @@ fn main() {
     test_group("SCALED convolve known answers + hostile input");
     test_mc_scaled_known_answers();
     test_mc_scaled_rejects();
+    test_mc_scaled_oom();
     test_group("SCALED path WIRED through av1_mc_pred_block");
     test_mc_scaled_wired();
     test_mc_scaled_selector_exact();

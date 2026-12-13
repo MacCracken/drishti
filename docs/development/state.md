@@ -12,6 +12,11 @@ The audit: seven auditors in worktrees of their own (stream parse and the decode
 and post-filters, the encoder and its API, the shared core and the other families' parsers, refactor and test quality,
 measured optimization), then two refuting verifiers: 88 findings, all confirmed (1 critical, 5 high, 20 medium, 62
 low), repaired in bites, each regression test failing on the unrepaired code first. Bites, newest first:
+- Bite 5, **gates that did not gate, test gaps closed, the suites inside CI's limit**: `programs/smoke.cyr` compiles
+  and runs `dist/drishti.cyr`; `make dist-check`; `make test-all` = version-check dist-check build test fuzz; CI runs
+  version-check, the dist check, the smoke binary and `make fuzz`; lint / fmt cover the harnesses; `make vet` audits
+  `src/main.cyr`; `av1_enc_comp` / `_key` / `_inter` batched and parallel (235 -> 108 s, 146 -> 93 s, 135 -> 107 s,
+  assertions unchanged). Gates: make test 62 suites 42,401; fuzz 7,439.
 - Bite 4, **the decoder refuses what libaom and dav1d both refuse, and the encoder keeps its contract**: reference
   slots holding no frame or another format, frame ids, unshowable frames, a dead tile stopping at its next superblock
   (10.5 s / 699 MB -> 0.09 s / 121 MB); the encoder refuses a sample above the bit depth (an out-of-bounds write into

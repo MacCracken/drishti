@@ -4,10 +4,11 @@
 
 ```sh
 cyrius deps        # resolve stdlib deps into lib/
-make build         # link-check: programs/smoke.cyr exercises every family
+make build         # programs/smoke.cyr, a consumer of dist/drishti.cyr: every family answers
 make test          # every tests/*.tcyr suite
 make fuzz          # fuzz harness
 make dist          # regenerate dist/drishti.cyr
+make dist-check    # dist/drishti.cyr is current with src/ (writes nothing)
 ```
 
 ## Consuming drishti
@@ -88,10 +89,10 @@ hostile input — that's tested, and fuzzed.
    evidence.*
 6. Run an adversarial review (a `Workflow` of refute-by-default slices) for anything
    non-trivial.
-7. Gate — `make build test fuzz lint fmt-check version-check`, reporting each exit code.
-   Set `CYRIUS_NO_WARN_PIN_DRIFT=1 CYRIUS_NO_WARN_SHADOW_LIB=1` for clean output.
-8. `make dist` to regenerate the bundle; update CHANGELOG + `../development/state.md` +
-   the roadmap.
+7. `make dist` to regenerate the bundle, then gate — `make dist-check build test fuzz lint fmt-check
+   version-check`, reporting each exit code (`make build` compiles and runs the bundle's consumer, so the bundle
+   must be current first). Set `CYRIUS_NO_WARN_PIN_DRIFT=1 CYRIUS_NO_WARN_SHADOW_LIB=1` for clean output.
+8. Update CHANGELOG + `../development/state.md` + the roadmap.
 
 See [`../adr/template.md`](../adr/template.md) when a non-trivial
 design choice deserves an ADR.

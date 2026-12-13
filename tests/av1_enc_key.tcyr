@@ -631,42 +631,107 @@ fn test_cut_encoder() {
 }
 
 # ---- the scene cut under allocation failures ----
-# EACH SWEEP RUN IN A CHILD PROCESS, as tests/av1_enc_comp.tcyr's (ct_forked): the encoder keeps all it allocates; the
-# op's result and the allocation counters come back through a shared page, a child that does not exit normally reports
-# EKT_FORK_DIED, and a fault-free run here builds the lazily-built state first.
-enum EktFork { EKT_FORK_DIED = 9999; }   # not a DrErrCode (those end at 99)
-var Ekt_Fork_Op = 0;
-var Ekt_Fork_Page = 0;   # one shared page: [ 0 ] the op's result, [ 8 ] Dr_Alloc_Calls, [ 16 ] Dr_Alloc_Fail_Left
-fn ekt_forked(arg): i64 {
-    store64(Ekt_Fork_Page, EKT_FORK_DIED);
+# THE SWEEP IN CHILD PROCESSES, A BATCH OF RUNS TO EACH, SEVERAL AT ONCE: the encoder keeps all it allocates, so the
+# runs are made in forked children, whose memory goes back when they exit. One child per run, the sweep run last
+# (after the suite's encodes had grown this process), was the suite's slowest part. So, as tests/av1_enc.tcyr's
+# ec_sweep (0.8.11), it runs FIRST, while this process is small, and each child makes EKT_BATCH consecutive runs, the
+# k-th allocation failing in each, then one fault-free run, which must succeed: dr_alloc_sweep's last check (no
+# failed run left state behind), over the state the batch's failed runs left in that child; and EKT_JOBS children run
+# at once, each reporting on a slot of its own. A child stuck past EKT_ALARM seconds is killed (alarm), and the sweep
+# reports it instead of hanging. The lazily-built state is built here first, so the sweep fails the same allocations
+# as a sweep in this process would.
+enum EktFork {
+    EKT_FORK_DIED = 9999;   # not a DrErrCode (those end at 99): a child that did not finish its batch
+    EKT_BATCH = 64;         # runs a child makes
+    EKT_JOBS = 4;           # batch children at once
+    EKT_ALARM = 120;        # seconds a child may take
+}
+var Ekt_Fork_Op = 0;     # the op a child runs
+var Ekt_Fork_Page = 0;   # one shared page: slot j (j < EKT_JOBS) at 16 j: [ 0 ] its result, [ 8 ] 1 once finished
+var Ekt_Fork_Pid = 0;    # EKT_JOBS i64: slot j's child
+# starts, in a child reporting on slot j, runs k0..k1 of the sweep (the k-th allocation failing in each) and then a
+# fault-free run: its result is 0, the first k whose run did not return DR_ERR_OOM, or -1 when the fault-free run
+# failed
+fn ekt_batch_start(j, arg, k0, k1): i64 {
+    var slot = Ekt_Fork_Page + (j * 16);
+    store64(slot, EKT_FORK_DIED);
+    store64(slot + 8, 0);
     var pid = sys_fork();
-    if (pid < 0) { return EKT_FORK_DIED; }
+    store64(Ekt_Fork_Pid + (j * 8), pid);
     if (pid == 0) {
-        var rc = callptr(Ekt_Fork_Op, arg);
-        store64(Ekt_Fork_Page + 8, Dr_Alloc_Calls);
-        store64(Ekt_Fork_Page + 16, Dr_Alloc_Fail_Left);
-        store64(Ekt_Fork_Page, rc);
+        syscall(37, EKT_ALARM);   # alarm( ): SIGALRM ends a stuck child
+        var r = 0;
+        var k = k0;
+        while ((k <= k1) && (r == 0)) {
+            dr_alloc_fail_at(k);
+            var rc = callptr(Ekt_Fork_Op, arg);
+            dr_alloc_fail_at(0);
+            if (rc != DR_ERR_OOM) { r = k; }
+            k = k + 1;
+        }
+        if ((r == 0) && (callptr(Ekt_Fork_Op, arg) != DR_OK)) { r = 0 - 1; }
+        store64(slot, r);
+        store64(slot + 8, 1);
         syscall(60, 0);
     }
+    return pid;
+}
+# waits for slot j's child: its result, or EKT_FORK_DIED when it did not finish its batch (killed, crashed, or never
+# started)
+fn ekt_batch_wait(j): i64 {
+    var pid = load64(Ekt_Fork_Pid + (j * 8));
+    if (pid <= 0) { return EKT_FORK_DIED; }
     var st = 0;
     if (sys_waitpid(pid, &st, 0) != pid) { return EKT_FORK_DIED; }
-    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0)) { return EKT_FORK_DIED; }
-    Dr_Alloc_Calls = load64(Ekt_Fork_Page + 8);
-    Dr_Alloc_Fail_Left = load64(Ekt_Fork_Page + 16);
-    return load64(Ekt_Fork_Page);
+    var slot = Ekt_Fork_Page + (j * 16);
+    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0) || (load64(slot + 8) != 1)) { return EKT_FORK_DIED; }
+    return load64(slot);
 }
+# dr_alloc_sweep's contract over op(arg) (src/drishti.cyr): a run here builds the lazily-built state, a second counts
+# the allocations N (*out_n); then the k-th allocation fails in a run for each k = 1..N, each returning DR_ERR_OOM —
+# EKT_BATCH runs to a child, EKT_JOBS children at once, every child a fork of this process as it stands after the
+# two runs, so a batch's runs do not depend on which batches ran beside it; and a fault-free run in each child, and
+# here, succeeds. Returns 0; the first k that broke it (each wave of children is waited for in order, the lowest
+# batch first, and no wave starts after one that broke); -1 when a fault-free run failed; or EKT_FORK_DIED.
+# Unpoisoned: it witnesses the failure codes, not lifetimes (each run's memory dies with its child).
 fn ekt_oom_sweep(op, arg, out_n): i64 {
+    store64(out_n, 0);
     if (Ekt_Fork_Page == 0) {
         var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
         if (pg <= 0) { return 0 - 2; }
         Ekt_Fork_Page = pg;
     }
-    dr_alloc_fail_at(0);
-    if (callptr(op, arg) != DR_OK) { return 0 - 1; }
-    Ekt_Fork_Op = op;
-    var pz = Dr_Alloc_Poison;   # unpoisoned: it witnesses the failure codes, not lifetimes
+    if (Ekt_Fork_Pid == 0) {
+        Ekt_Fork_Pid = alloc(EKT_JOBS * 8);   # bytes: EKT_JOBS i64 (the stdlib allocator, outside the sweep's count)
+        if (Ekt_Fork_Pid == 0) { return 0 - 2; }
+    }
+    var pz = Dr_Alloc_Poison;
     dr_alloc_set_poison(0);
-    var r = dr_alloc_sweep(&ekt_forked, arg, out_n);
+    var r = 0;
+    dr_alloc_fail_at(0);
+    if (callptr(op, arg) != DR_OK) { r = 0 - 1; }
+    dr_alloc_fail_at(0);
+    if ((r == 0) && (callptr(op, arg) != DR_OK)) { r = 0 - 1; }
+    var n = dr_alloc_count();
+    store64(out_n, n);
+    Ekt_Fork_Op = op;
+    var k = 1;
+    while ((r == 0) && (k <= n)) {
+        var nj = 0;
+        while ((nj < EKT_JOBS) && (k <= n)) {
+            ekt_batch_start(nj, arg, k, av1_min(k + EKT_BATCH - 1, n));
+            k = k + EKT_BATCH;
+            nj = nj + 1;
+        }
+        var j = 0;
+        while (j < nj) {
+            var rj = ekt_batch_wait(j);
+            if (r == 0) { r = rj; }
+            j = j + 1;
+        }
+    }
+    dr_alloc_fail_at(0);
+    if ((r == 0) && (callptr(op, arg) != DR_OK)) { r = 0 - 1; }
     dr_alloc_set_poison(pz);
     return r;
 }
@@ -808,6 +873,9 @@ fn main(): i64 {
     alloc_init();
     dr_alloc_set_poison(1);
     if (av1_tables_init() != DR_OK) { return 1; }
+    # THE OOM SWEEP FIRST, while this process is small: each of its children is a fork of it (ekt_oom_sweep)
+    test_group("the scene cut under allocation failures: every one reported as DR_ERR_OOM (the sweep runs first)");
+    test_cut_oom();
     Ekt_Srcs = dr_alloc(EKT_MAX * 8);
     if (ekt_seq(EKT_MAX) != 0) { return 1; }
     test_group("a forced key frame: from it a fresh encoder's, before it an unforced one's; a decoder starts there");
@@ -820,7 +888,5 @@ fn main(): i64 {
     test_cut_due();
     test_cut_encoder();
     test_cut_count();
-    test_group("the scene cut under allocation failures: every one reported as DR_ERR_OOM");
-    test_cut_oom();
     return assert_summary();
 }

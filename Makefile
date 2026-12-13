@@ -6,14 +6,15 @@
 #
 # Quick reference:
 #   make test           — CPU-only tests (globs ALL tests/*.tcyr suites)
-#   make build          — link-check the library (programs/smoke.cyr)
+#   make build          — build and run programs/smoke.cyr, a consumer of dist/drishti.cyr
 #   make bench          — run tests/*.bcyr benchmarks
 #   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
-#   make lint / fmt-check / vet  — quality gates
+#   make dist-check     — dist/drishti.cyr is current with src/ (`cyrius distlib --check`; writes nothing)
+#   make lint / fmt-check / vet  — quality gates (src, programs, every tests/ suite and harness)
 #   make version-check  — VERSION / cyrius.cyml / CHANGELOG / drishti_version() agree
-#   make test-all       — version-check + dist regen + CPU tests + fuzz
+#   make test-all       — version-check + dist-check + build (the dist consumer) + CPU tests + fuzz
 #   make clean          — scrub build/
 #
 # Adapted from chitra's Makefile (the codec-lib convention repo).
@@ -45,14 +46,17 @@ build: check-lib-wiring
 	@echo "smoke: $$(wc -c < build/drishti-smoke) bytes"
 	@# RUN it — building alone never executed a single assertion, so the smoke
 	@# program's stale version check rotted undetected from 0.7.1 to 0.7.125.
+	@# It includes dist/drishti.cyr, as a consumer does: this is the gate that the
+	@# bundle compiles and answers (dist-check, that it is current with src/).
 	@./build/drishti-smoke || { echo "smoke: FAILED"; exit 1; }
 	@echo "smoke: OK"
 
 .PHONY: test
 # Globs ALL tests/*.tcyr so codec-family suites (av1.tcyr, h264.tcyr, …)
 # are picked up automatically as they land; each is a standalone suite
-# with its own main(). Per-file loop because the aggregate `cyrius test`
-# exit code is 0 even when a suite fails (verified at pin 6.4.43).
+# with its own main(). Per-file loop so the first failing suite stops the
+# run. (The aggregate `cyrius test`'s exit code is non-zero on a failed
+# suite since 6.7.x, which CI's Test step relies on; it was 0 at 6.4.43.)
 test: check-lib-wiring
 	@for f in tests/*.tcyr; do $(CYRIUS) test "$$f" || exit 1; done
 
@@ -82,10 +86,14 @@ fuzz: check-lib-wiring
 conformance:
 	@scripts/conformance.sh
 
+# What lint and fmt-check read: the library, the programs, and every suite, fuzz and bench harness in tests/
+# (the .fcyr / .bcyr harnesses were outside both gates until 0.8.12, and three had drifted from cyrius fmt).
+QUALITY_FILES = src/*.cyr programs/*.cyr tests/*.tcyr tests/*.fcyr tests/*.bcyr
+
 .PHONY: lint
 lint:
 	@fail=0; \
-	for f in src/*.cyr programs/*.cyr tests/*.tcyr; do \
+	for f in $(QUALITY_FILES); do \
 		out=$$($(CYRIUS) lint $$f 2>&1); echo "$$out"; \
 		echo "$$out" | grep -qE '^\s*warn ' && fail=1; \
 		echo "$$out" | grep -qE '^[1-9][0-9]* untracked deferrals' && fail=1; \
@@ -98,7 +106,7 @@ fmt-check:
 	@# CODE only (0 = clean, non-zero = needs fmt). The file goes BEFORE
 	@# the --check flag.
 	@fail=0; \
-	for f in src/*.cyr programs/*.cyr tests/*.tcyr; do \
+	for f in $(QUALITY_FILES); do \
 		if ! $(CYRIUS) fmt $$f --check > /dev/null 2>&1; then \
 			echo "needs fmt: $$f"; fail=1; \
 		fi; \
@@ -106,19 +114,27 @@ fmt-check:
 	[ $$fail -eq 0 ] || { echo "fmt: drift detected"; exit 1; }
 
 .PHONY: vet
+# the library's own include chain (0.8.12: programs/smoke.cyr now includes dist/drishti.cyr, which vet reads as an
+# untrusted, non-source dependency; the 55 modules src/main.cyr wires are what vet audits)
 vet:
-	$(CYRIUS) vet programs/smoke.cyr
+	$(CYRIUS) vet src/main.cyr
 
 .PHONY: dist
 dist:
 	$(CYRIUS) distlib
+
+# dist/drishti.cyr must be what `make dist` would write from src/ now: non-zero, and nothing written, when it is
+# stale. (test-all ran `dist` until 0.8.12, which rewrote a stale bundle instead of reporting it.)
+.PHONY: dist-check
+dist-check:
+	$(CYRIUS) distlib --check
 
 .PHONY: version-check
 version-check:
 	@./scripts/version-check.sh
 
 .PHONY: test-all
-test-all: version-check dist test fuzz
+test-all: version-check dist-check build test fuzz
 
 .PHONY: clean
 clean:
