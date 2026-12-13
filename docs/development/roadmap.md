@@ -252,7 +252,9 @@ Both lanes, or the line does not close.
 (RDO) is the largest single release in the table. They are batched this way because the
 alternative, one mode-decision heuristic per release, is exactly what produced 132 releases. If a
 batch overruns, its overflow moves to a LATER batch, and the line still closes at 0.8.11. Going
-past 0.8.11 is the user's decision, recorded in the CHANGELOG.
+past 0.8.11 is the user's decision, recorded in the CHANGELOG. **The user took it once, on 2026-12-12:
+0.8.12 is a final P(-1) pass over the closed line** (audit, hardening, refactor, optimization, and the
+repairs), changing no stream drishti decodes or codes.
 
 **Where the old plan's releases went**, so references to them in the CHANGELOG and `state.md`
 still resolve:

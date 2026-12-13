@@ -102,92 +102,112 @@ fn test_strength_segment() {
     return 0;
 }
 
-# ---- narrow filter (7.14.6.3): a step edge p=100 / q=140 (vertical, dx=1). ----
-fn setpx(f, x, y, v): i64 { dr_frame_set(f, 0, x, y, v); return 0; }
-fn test_narrow() {
-    var oe = alloc(8);
-    var f = dr_frame_new(32, 32, 1, 0, 0, 8, 8, oe);
-    # edge at x=8, y=4: p1=(6), p0=(7), q0=(8), q1=(9).
-    setpx(f, 6, 4, 100); setpx(f, 7, 4, 100); setpx(f, 8, 4, 140); setpx(f, 9, 4, 140);
-    av1_lf_narrow(f, 0, 8, 4, 1, 0, 0);        # hev = 0 -> 2 samples each side
-    assert_eq(dr_frame_get(f, 0, 7, 4), 115, "narrow hev0 op0");
-    assert_eq(dr_frame_get(f, 0, 8, 4), 125, "narrow hev0 oq0");
-    assert_eq(dr_frame_get(f, 0, 6, 4), 108, "narrow hev0 op1");
-    assert_eq(dr_frame_get(f, 0, 9, 4), 132, "narrow hev0 oq1");
-    # hev = 1 -> only 1 sample each side (p1/q1 unchanged).
-    setpx(f, 6, 4, 100); setpx(f, 7, 4, 100); setpx(f, 8, 4, 140); setpx(f, 9, 4, 140);
-    av1_lf_narrow(f, 0, 8, 4, 1, 0, 1);
-    assert_eq(dr_frame_get(f, 0, 7, 4), 110, "narrow hev1 op0");
-    assert_eq(dr_frame_get(f, 0, 8, 4), 130, "narrow hev1 oq0");
-    assert_eq(dr_frame_get(f, 0, 6, 4), 100, "narrow hev1 p1 unchanged");
-    assert_eq(dr_frame_get(f, 0, 9, 4), 140, "narrow hev1 q1 unchanged");
-    # REVERSED step p=140 / q=100 -> the internal `filter` goes NEGATIVE, so the
-    # filter1/filter2 >>3 must be ARITHMETIC (a logical shift corrupts it).
-    setpx(f, 6, 4, 140); setpx(f, 7, 4, 140); setpx(f, 8, 4, 100); setpx(f, 9, 4, 100);
-    av1_lf_narrow(f, 0, 8, 4, 1, 0, 0);
-    assert_eq(dr_frame_get(f, 0, 7, 4), 125, "narrow neg-filter op0");
-    assert_eq(dr_frame_get(f, 0, 8, 4), 115, "narrow neg-filter oq0");
-    assert_eq(dr_frame_get(f, 0, 6, 4), 133, "narrow neg-filter op1");
-    assert_eq(dr_frame_get(f, 0, 9, 4), 107, "narrow neg-filter oq1");
+# ---- sample filtering (7.14.6.1-7.14.6.4) through av1_lf_sample, the production entry point (0.8.12 writes the
+# masks and both filters out inline over a pointer step). Each case is one line of 14 samples p6 .. p0 q0 .. q6 at
+# positions -7 .. 6 from the edge sample (12, 12), run once across a vertical edge (dx = 1) and once across a
+# horizontal one (dy = 1); the expected line is scripts/refs/loopfilters_ref.py --deblock's, which transcribes
+# the spec. The cases reach every branch: no filter (blimit, limit on p2), the narrow filter with hev 0 and 1 and
+# a negative `filter` (the arithmetic >> 3), the luma wide filter at 8 and 14 taps, filterSize 16 falling back to 8
+# taps (flatMask2 0) and to the narrow filter (flatMask 0), the chroma 6-tap filter (filterLen 6: p3 / q3 unread),
+# at 8, 10 and 12 bits. ----
+fn lf14(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13): i64 {
+    var p = alloc(14 * 8);   # 14 i64
+    store64(p, a0);        store64(p + 8, a1);    store64(p + 16, a2);   store64(p + 24, a3);
+    store64(p + 32, a4);   store64(p + 40, a5);   store64(p + 48, a6);   store64(p + 56, a7);
+    store64(p + 64, a8);   store64(p + 72, a9);   store64(p + 80, a10);  store64(p + 88, a11);
+    store64(p + 96, a12);  store64(p + 104, a13);
+    return p;
+}
+fn lf_ref_case(name, plane, fs, limit, blimit, thresh, bd, inp, exp): i64 {
+    var d = 0;
+    while (d < 2) {
+        var dx = 1 - d;
+        var dy = d;
+        var oe = alloc(8);
+        var f = dr_frame_new(32, 32, 3, 0, 0, bd, 8, oe);   # 4:4:4, so every plane is 32x32
+        var k = 0;
+        while (k < 14) {
+            dr_frame_set(f, plane, 12 + ((k - 7) * dx), 12 + ((k - 7) * dy), load64(inp + (k * 8)));
+            k = k + 1;
+        }
+        assert_eq(av1_lf_sample(f, plane, 12, 12, limit, blimit, thresh, dx, dy, fs), 0, name);
+        k = 0;
+        while (k < 14) {
+            assert_eq(dr_frame_get(f, plane, 12 + ((k - 7) * dx), 12 + ((k - 7) * dy)), load64(exp + (k * 8)), name);
+            k = k + 1;
+        }
+        d = d + 1;
+    }
     return 0;
 }
-# ---- wide filter (7.14.6.4): DC-preserving on a flat region; smooths a step. ----
-fn test_wide() {
+# The coverage guard (0.8.12, the audit's RECON-4): a tile whose MI grid outruns its frame's memory is refused
+# before any edge is filtered. A 16x16 frame with border 0 under a 6x6 MI grid (24x24 samples): the edges at x = 16
+# and 20 would be filtered in memory past the plane. 4x4 MI (the frame's own size) is the boundary that runs.
+fn test_deblock_coverage_guard() {
     var oe = alloc(8);
-    var f = dr_frame_new(32, 32, 1, 0, 0, 8, 8, oe);
-    # flat region all 100 -> unchanged (unity DC gain).
-    var x = 3;
-    while (x < 14) { setpx(f, x, 4, 100); x = x + 1; }
-    av1_lf_wide(f, 0, 8, 4, 1, 0, 3);          # log2Size 3, luma: n=3, n2=0
-    assert_eq(dr_frame_get(f, 0, 8, 4), 100, "wide flat -> 100");
-    assert_eq(dr_frame_get(f, 0, 6, 4), 100, "wide flat -> 100 (p)");
-    # step p=100 / q=140: F[0] (x=8) = 125, F[-3] (x=5) = 105.
-    x = 4;
-    while (x < 12) { var v = 100; if (x >= 8) { v = 140; } setpx(f, x, 4, v); x = x + 1; }
-    av1_lf_wide(f, 0, 8, 4, 1, 0, 3);
-    assert_eq(dr_frame_get(f, 0, 8, 4), 125, "wide step F[0]");
-    assert_eq(dr_frame_get(f, 0, 5, 4), 105, "wide step F[-3]");
+    var frame = dr_frame_new(16, 16, 1, 0, 0, 8, 0, oe);
+    var tile = av1_tile_new(frame, 6, 6, 40, 1, 0, 1);
+    av1_tile_grids_new(tile);
+    var fh = mk_fh(40, 40, 0, 0, 0, 0, 0);
+    assert_eq(av1_deblock(tile, fh), DR_ERR_BOUNDS, "MI grid 24x24 over a 16x16 frame, no border: refused");
+    assert_eq(av1_deblock_pass(tile, fh, 0, 0), DR_ERR_BOUNDS, "the pass the encoder calls refuses it too");
+    var ok = av1_tile_new(frame, 4, 4, 40, 1, 0, 1);
+    av1_tile_grids_new(ok);
+    assert_eq(av1_deblock(ok, fh), 0, "MI grid the frame's size: filtered");
     return 0;
 }
-# ---- mask (7.14.6.2) ----
-fn fillrow(f, y, x0, x1, val): i64 { var x = x0; while (x < x1) { setpx(f, x, y, val); x = x + 1; } return 0; }
-fn test_mask() {
-    var oe = alloc(8);
-    var f = dr_frame_new(32, 32, 1, 0, 0, 8, 8, oe);
-    var o = alloc(4 * 8);
-    # flat region (all 100) -> hev 0, filterMask 1, flatMask 1, flatMask2 1.
-    fillrow(f, 4, 0, 20, 100);
-    av1_lf_mask(f, 0, 8, 4, 1, 0, 10, 34, 2, 16, o);
-    assert_eq(load64(o + 0), 0, "flat hev 0");
-    assert_eq(load64(o + 8), 1, "flat filterMask 1");
-    assert_eq(load64(o + 16), 1, "flat flatMask 1");
-    assert_eq(load64(o + 24), 1, "flat flatMask2 1");
-    # big jump across the boundary -> filterMask 0 (blimit exceeded).
-    fillrow(f, 4, 0, 8, 100); fillrow(f, 4, 8, 20, 250);
-    av1_lf_mask(f, 0, 8, 4, 1, 0, 10, 34, 2, 16, o);
-    assert_eq(load64(o + 8), 0, "big jump -> filterMask 0");
-    # high edge variance within a side -> hev 1.
-    fillrow(f, 4, 0, 20, 100);
-    setpx(f, 6, 4, 200);          # p1 far from p0 -> |p1-p0|=100 > thresh
-    av1_lf_mask(f, 0, 8, 4, 1, 0, 200, 400, 2, 4, o);
-    assert_eq(load64(o + 0), 1, "high variance -> hev 1");
-    return 0;
-}
-# ---- sample dispatch (7.14.6.1): filter_size 4 routes to the narrow filter;
-# a filterMask-0 edge is left untouched. ----
-fn test_sample_dispatch() {
-    var oe = alloc(8);
-    var f = dr_frame_new(32, 32, 1, 0, 0, 8, 8, oe);
-    # step p=100 / q=140, filter_size 4 -> narrow (hev 0): the known op0/oq0.
-    fillrow(f, 4, 0, 8, 100); fillrow(f, 4, 8, 20, 140);
-    av1_lf_sample(f, 0, 8, 4, 30, 100, 2, 1, 0, 4);
-    assert_eq(dr_frame_get(f, 0, 8, 4), 125, "dispatch -> narrow oq0");
-    assert_eq(dr_frame_get(f, 0, 7, 4), 115, "dispatch -> narrow op0");
-    # a big jump (blimit exceeded) -> filterMask 0 -> no filter, samples unchanged.
-    fillrow(f, 4, 0, 8, 100); fillrow(f, 4, 8, 20, 250);
-    av1_lf_sample(f, 0, 8, 4, 10, 34, 2, 1, 0, 4);
-    assert_eq(dr_frame_get(f, 0, 8, 4), 250, "filterMask 0 -> unchanged q0");
-    assert_eq(dr_frame_get(f, 0, 7, 4), 100, "filterMask 0 -> unchanged p0");
+fn test_lf_sample_ref() {
+    lf_ref_case("narrow hev0 (narrow hev0)", 0, 4, 30, 100, 2, 8,
+      lf14(100, 100, 100, 100, 100, 100, 100, 140, 140, 140, 140, 140, 140, 140),
+      lf14(100, 100, 100, 100, 100, 108, 115, 125, 132, 140, 140, 140, 140, 140));
+    lf_ref_case("narrow hev1 (narrow hev1)", 0, 4, 30, 100, 2, 8,
+      lf14(104, 104, 104, 104, 104, 104, 100, 140, 140, 140, 140, 140, 140, 140),
+      lf14(104, 104, 104, 104, 104, 104, 110, 129, 140, 140, 140, 140, 140, 140));
+    lf_ref_case("narrow negative (narrow hev0)", 0, 4, 30, 100, 2, 8,
+      lf14(140, 140, 140, 140, 140, 140, 140, 100, 100, 100, 100, 100, 100, 100),
+      lf14(140, 140, 140, 140, 140, 133, 125, 115, 107, 100, 100, 100, 100, 100));
+    lf_ref_case("blimit off (none)", 0, 4, 10, 34, 2, 8,
+      lf14(100, 100, 100, 100, 100, 100, 100, 250, 250, 250, 250, 250, 250, 250),
+      lf14(100, 100, 100, 100, 100, 100, 100, 250, 250, 250, 250, 250, 250, 250));
+    lf_ref_case("limit off p2 (none)", 0, 8, 3, 100, 2, 8,
+      lf14(100, 100, 100, 100, 108, 101, 100, 105, 105, 105, 105, 105, 105, 105),
+      lf14(100, 100, 100, 100, 108, 101, 100, 105, 105, 105, 105, 105, 105, 105));
+    lf_ref_case("limit off q1 (none)", 0, 4, 3, 100, 2, 8,
+      lf14(100, 100, 100, 100, 100, 100, 100, 110, 114, 110, 110, 110, 110, 110),
+      lf14(100, 100, 100, 100, 100, 100, 100, 110, 114, 110, 110, 110, 110, 110));
+    lf_ref_case("chroma limit off p2 (none)", 1, 8, 3, 100, 2, 8,
+      lf14(90, 95, 80, 150, 108, 100, 100, 104, 104, 104, 30, 70, 60, 50),
+      lf14(90, 95, 80, 150, 108, 100, 100, 104, 104, 104, 30, 70, 60, 50));
+    lf_ref_case("luma wide 8 (wide 3)", 0, 8, 10, 40, 2, 8,
+      lf14(100, 101, 100, 99, 100, 101, 100, 110, 111, 110, 109, 110, 110, 111),
+      lf14(100, 101, 100, 99, 101, 103, 104, 106, 108, 109, 109, 110, 110, 111));
+    lf_ref_case("luma wide 14 (wide 4)", 0, 16, 10, 40, 2, 8,
+      lf14(100, 101, 100, 99, 100, 101, 100, 108, 109, 108, 107, 108, 108, 109),
+      lf14(100, 101, 101, 102, 102, 103, 104, 105, 106, 106, 107, 107, 108, 109));
+    lf_ref_case("luma 16 not flat2 (wide 3)", 0, 16, 10, 40, 2, 8,
+      lf14(100, 103, 100, 99, 100, 101, 100, 108, 109, 108, 107, 108, 108, 109),
+      lf14(100, 103, 100, 99, 101, 102, 103, 105, 106, 107, 107, 108, 108, 109));
+    lf_ref_case("luma 16 not flat (narrow hev0)", 0, 16, 10, 60, 2, 8,
+      lf14(100, 101, 100, 104, 100, 101, 100, 108, 109, 108, 107, 108, 108, 109),
+      lf14(100, 101, 100, 104, 100, 103, 103, 105, 107, 108, 107, 108, 108, 109));
+    lf_ref_case("chroma wide 6 (wide 3)", 1, 8, 10, 40, 2, 8,
+      lf14(90, 95, 80, 150, 100, 100, 101, 105, 104, 105, 30, 70, 60, 50),
+      lf14(90, 95, 80, 150, 100, 101, 102, 103, 104, 105, 30, 70, 60, 50));
+    lf_ref_case("chroma narrow (narrow hev0)", 1, 8, 10, 40, 2, 8,
+      lf14(90, 95, 80, 150, 103, 100, 101, 105, 104, 105, 30, 70, 60, 50),
+      lf14(90, 95, 80, 150, 103, 101, 102, 103, 103, 105, 30, 70, 60, 50));
+    lf_ref_case("b10 luma wide 14 (wide 4)", 0, 16, 10, 40, 2, 10,
+      lf14(400, 404, 400, 396, 400, 404, 400, 432, 436, 432, 428, 432, 432, 436),
+      lf14(400, 403, 405, 406, 408, 411, 415, 419, 423, 425, 427, 429, 432, 436));
+    lf_ref_case("b10 narrow hev1 (narrow hev1)", 0, 4, 30, 100, 2, 10,
+      lf14(416, 417, 418, 419, 416, 417, 402, 560, 561, 562, 563, 560, 561, 562),
+      lf14(416, 417, 418, 419, 416, 417, 443, 519, 561, 562, 563, 560, 561, 562));
+    lf_ref_case("b12 narrow negative (narrow hev0)", 0, 8, 30, 100, 2, 12,
+      lf14(2240, 2401, 2322, 2259, 2244, 2261, 2246, 1760, 1745, 1762, 1779, 1604, 1445, 1286),
+      lf14(2240, 2401, 2322, 2259, 2244, 2170, 2064, 1942, 1836, 1762, 1779, 1604, 1445, 1286));
+    lf_ref_case("b12 chroma wide 6 (wide 3)", 2, 8, 10, 40, 2, 12,
+      lf14(1440, 1520, 1280, 2400, 1600, 1600, 1616, 1680, 1664, 1680, 480, 1120, 960, 800),
+      lf14(1440, 1520, 1280, 2400, 1600, 1614, 1632, 1650, 1668, 1680, 480, 1120, 960, 800));
     return 0;
 }
 
@@ -553,10 +573,8 @@ fn main() {
     test_strength();
     test_strength_segment();
     test_group("deblock sample filters");
-    test_narrow();
-    test_wide();
-    test_mask();
-    test_sample_dispatch();
+    test_lf_sample_ref();
+    test_deblock_coverage_guard();
     test_group("deblock edge loop + whole-frame driver");
     test_whole_frame();
     test_deblock_ref_mode_deltas();

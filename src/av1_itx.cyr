@@ -79,7 +79,7 @@ var Av1_ITx_Tables = 0;
 
 fn av1_itx_tables(): i64 {
     if (Av1_ITx_Tables != 0) { return Av1_ITx_Tables; }
-    var t = dr_alloc_keep((65 + 19 + 19 + 19) * 8);
+    var t = dr_alloc_keep((65 + 19 + 19 + 19 + 256) * 8);
     if (t == 0) { return 0; }
     # Cos128_Lookup — 4096 * cos(a*pi/128) rounded (7.13.2.1).
     store64(t + 0, 4096);   store64(t + 8, 4095);   store64(t + 16, 4091);  store64(t + 24, 4085);
@@ -105,7 +105,45 @@ fn av1_itx_tables(): i64 {
     av1_itx_fill19(t + (84 * 8), 2, 3, 4, 5, 6, 3, 2, 4, 3, 5, 4, 6, 5, 4, 2, 5, 3, 6, 4);
     # Transform_Row_Shift[19] at slot 103.
     av1_itx_fill19(t + (103 * 8), 0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2);
+    # cos128(a) for a = 0..255 at slot 122, the four-quadrant fold resolved once (av1_itx_b's lookup, 0.8.12)
+    var a = 0;
+    while (a < 256) {
+        var cv = 0;
+        if (a <= 64) { cv = load64(t + (a * 8)); }
+        if ((a > 64) && (a <= 128)) { cv = 0 - load64(t + ((128 - a) * 8)); }
+        if ((a > 128) && (a <= 192)) { cv = 0 - load64(t + ((a - 128) * 8)); }
+        if (a > 192) { cv = load64(t + ((256 - a) * 8)); }
+        store64(t + ((122 + a) * 8), cv);
+        a = a + 1;
+    }
     Av1_ITx_Tables = t;
+    return t;
+}
+
+# The inverse transform's persistent scratch (0.8.12) — T, the permutations' copy, brev(n, i) for n = 2..6, and
+# av1_reconstruct_qm's dequant / residual blocks (64 x 64 i64 each). They were a dr_alloc per call (zeroed by the
+# arena) plus a byte-loop memcpy / memset. One block for the process: nothing in it is live across a call, and the
+# users never nest (a permutation copies T in and out before it returns). av1_tables_init builds it.
+enum Av1ITxScratch {
+    AV1ITXS_T     = 0;        # T[64]
+    AV1ITXS_COPY  = 512;      # copy[64]
+    AV1ITXS_BREV  = 1024;     # brev[n - 2][64], n = 2..6
+    AV1ITXS_DQ    = 3584;     # dequant[64 * 64]
+    AV1ITXS_RES   = 36352;    # residual[64 * 64]
+    AV1ITXS_SIZE  = 69120;    # bytes
+}
+var Av1_ITx_Scr = 0;
+fn av1_itx_scratch(): i64 {
+    if (Av1_ITx_Scr != 0) { return Av1_ITx_Scr; }
+    var t = dr_alloc_keep(AV1ITXS_SIZE);   # AV1ITXS_SIZE bytes
+    if (t == 0) { return 0; }
+    var n = 2;
+    while (n <= 6) {
+        var i = 0;
+        while (i < (1 << n)) { store64(t + AV1ITXS_BREV + ((((n - 2) * 64) + i) * 8), av1_brev(n, i)); i = i + 1; }
+        n = n + 1;
+    }
+    Av1_ITx_Scr = t;
     return t;
 }
 
@@ -169,18 +207,22 @@ fn av1_sin128(angle): i64 { return av1_cos128(angle - 64); }
 # spec's `r` argument is only a conformance bound (no clamp here). T is
 # the i64 transform array.
 fn av1_itx_b(T, a, b, angle, flip): i64 {
-    var ta = load64(T + (a * 8));
-    var tb = load64(T + (b * 8));
-    var x = (ta * av1_cos128(angle)) - (tb * av1_sin128(angle));
-    var y = (ta * av1_sin128(angle)) + (tb * av1_cos128(angle));
-    var ra = av1_round2(x, 12);
-    var rb = av1_round2(y, 12);
+    var base = Av1_ITx_Tables;
+    if (base == 0) { base = av1_itx_tables(); }
+    var cs = load64(base + ((122 + (angle & 255)) * 8));          # cos128(angle)
+    var sn = load64(base + ((122 + ((angle - 64) & 255)) * 8));   # sin128(angle) = cos128(angle - 64)
+    var pa = T + (a * 8);
+    var pb = T + (b * 8);
+    var ta = load64(pa);
+    var tb = load64(pb);
+    var ra = (((ta * cs) - (tb * sn)) + 2048) >>> 12;             # Round2(x, 12)
+    var rb = (((ta * sn) + (tb * cs)) + 2048) >>> 12;
     if (flip) {
-        store64(T + (a * 8), rb);
-        store64(T + (b * 8), ra);
+        store64(pa, rb);
+        store64(pb, ra);
     } else {
-        store64(T + (a * 8), ra);
-        store64(T + (b * 8), rb);
+        store64(pa, ra);
+        store64(pb, rb);
     }
     return 0;
 }
@@ -188,15 +230,21 @@ fn av1_itx_b(T, a, b, angle, flip): i64 {
 # H(a, b, flip, r) — Hadamard rotation, clamped to r bits. flip swaps the
 # indices (H(a,b,1,r) == H(b,a,0,r)).
 fn av1_itx_h(T, a, b, flip, r): i64 {
-    var pa = a;
-    var pb = b;
-    if (flip) { pa = b; pb = a; }
-    var x = load64(T + (pa * 8));
-    var y = load64(T + (pb * 8));
-    var lo = 0 - (1 << (r - 1));
+    var pa = T + (a * 8);
+    var pb = T + (b * 8);
+    if (flip) { pa = T + (b * 8); pb = T + (a * 8); }
+    var x = load64(pa);
+    var y = load64(pb);
     var hi = (1 << (r - 1)) - 1;
-    store64(T + (pa * 8), av1_clip3(lo, hi, x + y));
-    store64(T + (pb * 8), av1_clip3(lo, hi, x - y));
+    var lo = 0 - (1 << (r - 1));
+    var s = x + y;
+    if (s < lo) { s = lo; }
+    if (s > hi) { s = hi; }
+    var d = x - y;
+    if (d < lo) { d = lo; }
+    if (d > hi) { d = hi; }
+    store64(pa, s);
+    store64(pb, d);
     return 0;
 }
 
@@ -205,10 +253,19 @@ fn av1_itx_h(T, a, b, flip, r): i64 {
 # ================================================================
 fn av1_itx_dct_permute(T, n): i64 {
     var len = 1 << n;
-    var copy = dr_alloc(len * 8);
-    if (copy == 0) { return DR_ERR_OOM; }
-    memcpy(copy, T, len * 8);
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var copy = scr + AV1ITXS_COPY;
+    dr_copy(copy, T, len * 8);
     var i = 0;
+    if ((n >= 2) && (n <= 6)) {
+        var bt = scr + AV1ITXS_BREV + ((n - 2) * 512);
+        while (i < len) {
+            store64(T + (i * 8), load64(copy + (load64(bt + (i * 8)) * 8)));
+            i = i + 1;
+        }
+        return DR_OK;
+    }
     while (i < len) {
         store64(T + (i * 8), load64(copy + (av1_brev(n, i) * 8)));
         i = i + 1;
@@ -354,9 +411,10 @@ fn av1_itx_dct(T, n, r): i64 {
 # ================================================================
 fn av1_itx_adst_ipermute(T, n): i64 {
     var n0 = 1 << n;
-    var copy = dr_alloc(n0 * 8);
-    if (copy == 0) { return DR_ERR_OOM; }
-    memcpy(copy, T, n0 * 8);
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var copy = scr + AV1ITXS_COPY;
+    dr_copy(copy, T, n0 * 8);
     var i = 0;
     while (i < n0) {
         var idx = n0 - i - 1;
@@ -369,9 +427,10 @@ fn av1_itx_adst_ipermute(T, n): i64 {
 
 fn av1_itx_adst_opermute(T, n): i64 {
     var n0 = 1 << n;
-    var copy = dr_alloc(n0 * 8);
-    if (copy == 0) { return DR_ERR_OOM; }
-    memcpy(copy, T, n0 * 8);
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var copy = scr + AV1ITXS_COPY;
+    dr_copy(copy, T, n0 * 8);
     var i = 0;
     while (i < n0) {
         var a = (i >> 3) & 1;
@@ -591,61 +650,70 @@ fn av1_inverse_transform_2d(dequant, residual, tx_size, tx_type, lossless, bit_d
     if (av1_itx_abs(log2w - log2h) == 1) { rect = 1; }
     var row_kind = av1_tx_row_kind(tx_type);
     var col_kind = av1_tx_col_kind(tx_type);
-    var T = dr_alloc(64 * 8);
-    if (T == 0) { return DR_ERR_OOM; }
-
-    # --- Row transforms ---
-    var i = 0;
-    while (i < h) {
-        var j = 0;
-        while (j < w) {
-            var v = 0;
-            if ((i < 32) && (j < 32)) { v = load64(dequant + (((i * w) + j) * 8)); }
-            store64(T + (j * 8), v);
-            j = j + 1;
-        }
-        if (rect) {
-            j = 0;
-            while (j < w) {
-                store64(T + (j * 8), av1_round2(load64(T + (j * 8)) * 2896, 12));
-                j = j + 1;
-            }
-        }
-        var rc = DR_OK;
-        if (lossless) {
-            rc = av1_itx_wht(T, 2);
-        } else {
-            rc = av1_itx_1d(T, row_kind, log2w, row_clamp);
-        }
-        if (rc != DR_OK) { return rc; }
-        j = 0;
-        while (j < w) {
-            store64(residual + (((i * w) + j) * 8), av1_round2(load64(T + (j * 8)), row_shift));
-            j = j + 1;
-        }
-        i = i + 1;
-    }
-
-    # --- Intermediate clamp ---
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var T = scr + AV1ITXS_T;
+    var rrnd = 0;
+    if (row_shift > 0) { rrnd = 1 << (row_shift - 1); }
+    var crnd = 0;
+    if (col_shift > 0) { crnd = 1 << (col_shift - 1); }
     var clo = 0 - (1 << (col_clamp - 1));
     var chi = (1 << (col_clamp - 1)) - 1;
-    i = 0;
+    var tw = w;
+    if (tw > 32) { tw = 32; }
+
+    # --- Row transforms. An all-zero input row is an all-zero output row (every 1D inverse transform, the rect
+    # scaling, Round2 and the intermediate clamp map 0 to 0), so it is written as zeros untransformed (0.8.12); the
+    # clamp between the passes is applied as each row is stored. ---
+    var i = 0;
     while (i < h) {
-        var j2 = 0;
-        while (j2 < w) {
-            var idx = ((i * w) + j2) * 8;
-            store64(residual + idx, av1_clip3(clo, chi, load64(residual + idx)));
-            j2 = j2 + 1;
+        var rp = residual + ((i * w) * 8);
+        var nz = 0;
+        if (i < 32) {
+            var dp = dequant + ((i * w) * 8);
+            var j0 = 0;
+            while ((j0 < tw) && (nz == 0)) {
+                if (load64(dp + (j0 * 8)) != 0) { nz = 1; }
+                j0 = j0 + 1;
+            }
+        }
+        if (nz == 0) {
+            dr_fill(rp, 0, w * 8);
+        } else {
+            var j = 0;
+            while (j < w) {
+                var v = 0;
+                if (j < 32) { v = load64(dequant + (((i * w) + j) * 8)); }
+                if (rect) { v = ((v * 2896) + 2048) >>> 12; }
+                store64(T + (j * 8), v);
+                j = j + 1;
+            }
+            var rc = DR_OK;
+            if (lossless) {
+                rc = av1_itx_wht(T, 2);
+            } else {
+                rc = av1_itx_1d(T, row_kind, log2w, row_clamp);
+            }
+            if (rc != DR_OK) { return rc; }
+            j = 0;
+            while (j < w) {
+                var o = load64(T + (j * 8));
+                if (row_shift > 0) { o = (o + rrnd) >>> row_shift; }
+                if (o < clo) { o = clo; }                  # the intermediate clamp (col_clamp bits)
+                if (o > chi) { o = chi; }
+                store64(rp + (j * 8), o);
+                j = j + 1;
+            }
         }
         i = i + 1;
     }
 
     # --- Column transforms ---
-    var j = 0;
-    while (j < w) {
+    var j2 = 0;
+    while (j2 < w) {
         i = 0;
         while (i < h) {
-            store64(T + (i * 8), load64(residual + (((i * w) + j) * 8)));
+            store64(T + (i * 8), load64(residual + (((i * w) + j2) * 8)));
             i = i + 1;
         }
         var rc2 = DR_OK;
@@ -657,10 +725,12 @@ fn av1_inverse_transform_2d(dequant, residual, tx_size, tx_type, lossless, bit_d
         if (rc2 != DR_OK) { return rc2; }
         i = 0;
         while (i < h) {
-            store64(residual + (((i * w) + j) * 8), av1_round2(load64(T + (i * 8)), col_shift));
+            var o2 = load64(T + (i * 8));
+            if (col_shift > 0) { o2 = (o2 + crnd) >>> col_shift; }
+            store64(residual + (((i * w) + j2) * 8), o2);
             i = i + 1;
         }
-        j = j + 1;
+        j2 = j2 + 1;
     }
     return DR_OK;
 }

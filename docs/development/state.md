@@ -6,6 +6,19 @@
 
 ## Version
 
+**0.8.12 — in progress** (from 2026-12-12). **Past AV1's dozen, by the user's decision:** a final P(-1) pass over the
+closed AV1 line (the first-party standard's audit, hardening, refactor and optimization sweep) before the H.264 arc.
+The audit: seven auditors in worktrees of their own (stream parse and the decoder API, block decode, reconstruction
+and post-filters, the encoder and its API, the shared core and the other families' parsers, refactor and test quality,
+measured optimization), then two refuting verifiers: 88 findings, all confirmed (1 critical, 5 high, 20 medium, 62
+low), repaired in bites, each regression test failing on the unrepaired code first. Bites, newest first:
+- Bite 1, **the loop filters and the inverse transform** (CDEF, loop restoration, deblocking, the 2D inverse
+  transform, rewritten exact): decode takes 2.93-3.88x fewer instructions on the natural 352x288 streams; held by
+  three new spec-literal ports (`scripts/refs/loopfilters_ref.py`, `itx_ref.py`) driving the production functions;
+  the LR and deblocking coverage guards; `scripts/profile.py`, a ptrace sampling profiler over `CYRIUS_SYMS`. Gates:
+  make test 61 suites 41,265; fuzz 7,434; lint / fmt / vet / version / distlib --check / bench OK; the 242 published
+  vectors + 49 streams bit-exact.
+
 **0.8.11** — cut 2026-12-07. **AV1 CLOSES**: the last of the dozen releases the AV1 line was given (0.8.0–0.8.11),
 round-trip clean on both lanes, documented, benchmarked and audited. The user lets each bite be committed as it lands
 and tags the release. Bites, in the CHANGELOG newest first: 1 the encoder at every size and in every format the

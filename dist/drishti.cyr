@@ -7669,7 +7669,7 @@ var Av1_ITx_Tables = 0;
 
 fn av1_itx_tables(): i64 {
     if (Av1_ITx_Tables != 0) { return Av1_ITx_Tables; }
-    var t = dr_alloc_keep((65 + 19 + 19 + 19) * 8);
+    var t = dr_alloc_keep((65 + 19 + 19 + 19 + 256) * 8);
     if (t == 0) { return 0; }
     # Cos128_Lookup — 4096 * cos(a*pi/128) rounded (7.13.2.1).
     store64(t + 0, 4096);   store64(t + 8, 4095);   store64(t + 16, 4091);  store64(t + 24, 4085);
@@ -7695,7 +7695,45 @@ fn av1_itx_tables(): i64 {
     av1_itx_fill19(t + (84 * 8), 2, 3, 4, 5, 6, 3, 2, 4, 3, 5, 4, 6, 5, 4, 2, 5, 3, 6, 4);
     # Transform_Row_Shift[19] at slot 103.
     av1_itx_fill19(t + (103 * 8), 0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2);
+    # cos128(a) for a = 0..255 at slot 122, the four-quadrant fold resolved once (av1_itx_b's lookup, 0.8.12)
+    var a = 0;
+    while (a < 256) {
+        var cv = 0;
+        if (a <= 64) { cv = load64(t + (a * 8)); }
+        if ((a > 64) && (a <= 128)) { cv = 0 - load64(t + ((128 - a) * 8)); }
+        if ((a > 128) && (a <= 192)) { cv = 0 - load64(t + ((a - 128) * 8)); }
+        if (a > 192) { cv = load64(t + ((256 - a) * 8)); }
+        store64(t + ((122 + a) * 8), cv);
+        a = a + 1;
+    }
     Av1_ITx_Tables = t;
+    return t;
+}
+
+# The inverse transform's persistent scratch (0.8.12) — T, the permutations' copy, brev(n, i) for n = 2..6, and
+# av1_reconstruct_qm's dequant / residual blocks (64 x 64 i64 each). They were a dr_alloc per call (zeroed by the
+# arena) plus a byte-loop memcpy / memset. One block for the process: nothing in it is live across a call, and the
+# users never nest (a permutation copies T in and out before it returns). av1_tables_init builds it.
+enum Av1ITxScratch {
+    AV1ITXS_T     = 0;        # T[64]
+    AV1ITXS_COPY  = 512;      # copy[64]
+    AV1ITXS_BREV  = 1024;     # brev[n - 2][64], n = 2..6
+    AV1ITXS_DQ    = 3584;     # dequant[64 * 64]
+    AV1ITXS_RES   = 36352;    # residual[64 * 64]
+    AV1ITXS_SIZE  = 69120;    # bytes
+}
+var Av1_ITx_Scr = 0;
+fn av1_itx_scratch(): i64 {
+    if (Av1_ITx_Scr != 0) { return Av1_ITx_Scr; }
+    var t = dr_alloc_keep(AV1ITXS_SIZE);   # AV1ITXS_SIZE bytes
+    if (t == 0) { return 0; }
+    var n = 2;
+    while (n <= 6) {
+        var i = 0;
+        while (i < (1 << n)) { store64(t + AV1ITXS_BREV + ((((n - 2) * 64) + i) * 8), av1_brev(n, i)); i = i + 1; }
+        n = n + 1;
+    }
+    Av1_ITx_Scr = t;
     return t;
 }
 
@@ -7759,18 +7797,22 @@ fn av1_sin128(angle): i64 { return av1_cos128(angle - 64); }
 # spec's `r` argument is only a conformance bound (no clamp here). T is
 # the i64 transform array.
 fn av1_itx_b(T, a, b, angle, flip): i64 {
-    var ta = load64(T + (a * 8));
-    var tb = load64(T + (b * 8));
-    var x = (ta * av1_cos128(angle)) - (tb * av1_sin128(angle));
-    var y = (ta * av1_sin128(angle)) + (tb * av1_cos128(angle));
-    var ra = av1_round2(x, 12);
-    var rb = av1_round2(y, 12);
+    var base = Av1_ITx_Tables;
+    if (base == 0) { base = av1_itx_tables(); }
+    var cs = load64(base + ((122 + (angle & 255)) * 8));          # cos128(angle)
+    var sn = load64(base + ((122 + ((angle - 64) & 255)) * 8));   # sin128(angle) = cos128(angle - 64)
+    var pa = T + (a * 8);
+    var pb = T + (b * 8);
+    var ta = load64(pa);
+    var tb = load64(pb);
+    var ra = (((ta * cs) - (tb * sn)) + 2048) >>> 12;             # Round2(x, 12)
+    var rb = (((ta * sn) + (tb * cs)) + 2048) >>> 12;
     if (flip) {
-        store64(T + (a * 8), rb);
-        store64(T + (b * 8), ra);
+        store64(pa, rb);
+        store64(pb, ra);
     } else {
-        store64(T + (a * 8), ra);
-        store64(T + (b * 8), rb);
+        store64(pa, ra);
+        store64(pb, rb);
     }
     return 0;
 }
@@ -7778,15 +7820,21 @@ fn av1_itx_b(T, a, b, angle, flip): i64 {
 # H(a, b, flip, r) — Hadamard rotation, clamped to r bits. flip swaps the
 # indices (H(a,b,1,r) == H(b,a,0,r)).
 fn av1_itx_h(T, a, b, flip, r): i64 {
-    var pa = a;
-    var pb = b;
-    if (flip) { pa = b; pb = a; }
-    var x = load64(T + (pa * 8));
-    var y = load64(T + (pb * 8));
-    var lo = 0 - (1 << (r - 1));
+    var pa = T + (a * 8);
+    var pb = T + (b * 8);
+    if (flip) { pa = T + (b * 8); pb = T + (a * 8); }
+    var x = load64(pa);
+    var y = load64(pb);
     var hi = (1 << (r - 1)) - 1;
-    store64(T + (pa * 8), av1_clip3(lo, hi, x + y));
-    store64(T + (pb * 8), av1_clip3(lo, hi, x - y));
+    var lo = 0 - (1 << (r - 1));
+    var s = x + y;
+    if (s < lo) { s = lo; }
+    if (s > hi) { s = hi; }
+    var d = x - y;
+    if (d < lo) { d = lo; }
+    if (d > hi) { d = hi; }
+    store64(pa, s);
+    store64(pb, d);
     return 0;
 }
 
@@ -7795,10 +7843,19 @@ fn av1_itx_h(T, a, b, flip, r): i64 {
 # ================================================================
 fn av1_itx_dct_permute(T, n): i64 {
     var len = 1 << n;
-    var copy = dr_alloc(len * 8);
-    if (copy == 0) { return DR_ERR_OOM; }
-    memcpy(copy, T, len * 8);
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var copy = scr + AV1ITXS_COPY;
+    dr_copy(copy, T, len * 8);
     var i = 0;
+    if ((n >= 2) && (n <= 6)) {
+        var bt = scr + AV1ITXS_BREV + ((n - 2) * 512);
+        while (i < len) {
+            store64(T + (i * 8), load64(copy + (load64(bt + (i * 8)) * 8)));
+            i = i + 1;
+        }
+        return DR_OK;
+    }
     while (i < len) {
         store64(T + (i * 8), load64(copy + (av1_brev(n, i) * 8)));
         i = i + 1;
@@ -7944,9 +8001,10 @@ fn av1_itx_dct(T, n, r): i64 {
 # ================================================================
 fn av1_itx_adst_ipermute(T, n): i64 {
     var n0 = 1 << n;
-    var copy = dr_alloc(n0 * 8);
-    if (copy == 0) { return DR_ERR_OOM; }
-    memcpy(copy, T, n0 * 8);
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var copy = scr + AV1ITXS_COPY;
+    dr_copy(copy, T, n0 * 8);
     var i = 0;
     while (i < n0) {
         var idx = n0 - i - 1;
@@ -7959,9 +8017,10 @@ fn av1_itx_adst_ipermute(T, n): i64 {
 
 fn av1_itx_adst_opermute(T, n): i64 {
     var n0 = 1 << n;
-    var copy = dr_alloc(n0 * 8);
-    if (copy == 0) { return DR_ERR_OOM; }
-    memcpy(copy, T, n0 * 8);
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var copy = scr + AV1ITXS_COPY;
+    dr_copy(copy, T, n0 * 8);
     var i = 0;
     while (i < n0) {
         var a = (i >> 3) & 1;
@@ -8181,61 +8240,70 @@ fn av1_inverse_transform_2d(dequant, residual, tx_size, tx_type, lossless, bit_d
     if (av1_itx_abs(log2w - log2h) == 1) { rect = 1; }
     var row_kind = av1_tx_row_kind(tx_type);
     var col_kind = av1_tx_col_kind(tx_type);
-    var T = dr_alloc(64 * 8);
-    if (T == 0) { return DR_ERR_OOM; }
-
-    # --- Row transforms ---
-    var i = 0;
-    while (i < h) {
-        var j = 0;
-        while (j < w) {
-            var v = 0;
-            if ((i < 32) && (j < 32)) { v = load64(dequant + (((i * w) + j) * 8)); }
-            store64(T + (j * 8), v);
-            j = j + 1;
-        }
-        if (rect) {
-            j = 0;
-            while (j < w) {
-                store64(T + (j * 8), av1_round2(load64(T + (j * 8)) * 2896, 12));
-                j = j + 1;
-            }
-        }
-        var rc = DR_OK;
-        if (lossless) {
-            rc = av1_itx_wht(T, 2);
-        } else {
-            rc = av1_itx_1d(T, row_kind, log2w, row_clamp);
-        }
-        if (rc != DR_OK) { return rc; }
-        j = 0;
-        while (j < w) {
-            store64(residual + (((i * w) + j) * 8), av1_round2(load64(T + (j * 8)), row_shift));
-            j = j + 1;
-        }
-        i = i + 1;
-    }
-
-    # --- Intermediate clamp ---
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var T = scr + AV1ITXS_T;
+    var rrnd = 0;
+    if (row_shift > 0) { rrnd = 1 << (row_shift - 1); }
+    var crnd = 0;
+    if (col_shift > 0) { crnd = 1 << (col_shift - 1); }
     var clo = 0 - (1 << (col_clamp - 1));
     var chi = (1 << (col_clamp - 1)) - 1;
-    i = 0;
+    var tw = w;
+    if (tw > 32) { tw = 32; }
+
+    # --- Row transforms. An all-zero input row is an all-zero output row (every 1D inverse transform, the rect
+    # scaling, Round2 and the intermediate clamp map 0 to 0), so it is written as zeros untransformed (0.8.12); the
+    # clamp between the passes is applied as each row is stored. ---
+    var i = 0;
     while (i < h) {
-        var j2 = 0;
-        while (j2 < w) {
-            var idx = ((i * w) + j2) * 8;
-            store64(residual + idx, av1_clip3(clo, chi, load64(residual + idx)));
-            j2 = j2 + 1;
+        var rp = residual + ((i * w) * 8);
+        var nz = 0;
+        if (i < 32) {
+            var dp = dequant + ((i * w) * 8);
+            var j0 = 0;
+            while ((j0 < tw) && (nz == 0)) {
+                if (load64(dp + (j0 * 8)) != 0) { nz = 1; }
+                j0 = j0 + 1;
+            }
+        }
+        if (nz == 0) {
+            dr_fill(rp, 0, w * 8);
+        } else {
+            var j = 0;
+            while (j < w) {
+                var v = 0;
+                if (j < 32) { v = load64(dequant + (((i * w) + j) * 8)); }
+                if (rect) { v = ((v * 2896) + 2048) >>> 12; }
+                store64(T + (j * 8), v);
+                j = j + 1;
+            }
+            var rc = DR_OK;
+            if (lossless) {
+                rc = av1_itx_wht(T, 2);
+            } else {
+                rc = av1_itx_1d(T, row_kind, log2w, row_clamp);
+            }
+            if (rc != DR_OK) { return rc; }
+            j = 0;
+            while (j < w) {
+                var o = load64(T + (j * 8));
+                if (row_shift > 0) { o = (o + rrnd) >>> row_shift; }
+                if (o < clo) { o = clo; }                  # the intermediate clamp (col_clamp bits)
+                if (o > chi) { o = chi; }
+                store64(rp + (j * 8), o);
+                j = j + 1;
+            }
         }
         i = i + 1;
     }
 
     # --- Column transforms ---
-    var j = 0;
-    while (j < w) {
+    var j2 = 0;
+    while (j2 < w) {
         i = 0;
         while (i < h) {
-            store64(T + (i * 8), load64(residual + (((i * w) + j) * 8)));
+            store64(T + (i * 8), load64(residual + (((i * w) + j2) * 8)));
             i = i + 1;
         }
         var rc2 = DR_OK;
@@ -8247,10 +8315,12 @@ fn av1_inverse_transform_2d(dequant, residual, tx_size, tx_type, lossless, bit_d
         if (rc2 != DR_OK) { return rc2; }
         i = 0;
         while (i < h) {
-            store64(residual + (((i * w) + j) * 8), av1_round2(load64(T + (i * 8)), col_shift));
+            var o2 = load64(T + (i * 8));
+            if (col_shift > 0) { o2 = (o2 + crnd) >>> col_shift; }
+            store64(residual + (((i * w) + j2) * 8), o2);
             i = i + 1;
         }
-        j = j + 1;
+        j2 = j2 + 1;
     }
     return DR_OK;
 }
@@ -10586,10 +10656,13 @@ fn av1_reconstruct_qm(frame, plane, x, y, tx_size, tx_type, lossless, quant, q_d
     # (0.8.3's superblock-grid overflow wrote up to 16 rows past a plane this way).
     if (dr_frame_block_inside(frame, plane, x, y, w, h) == 0) { return DR_ERR_BOUNDS; }
 
-    var dequant = dr_alloc(w * h * 8);
-    var residual = dr_alloc(w * h * 8);
-    if ((dequant == 0) || (residual == 0)) { return DR_ERR_OOM; }
-    memset(dequant, 0, w * h * 8);
+    # dequant / residual are the inverse transform's persistent scratch (0.8.12), not two zeroed allocations per
+    # block plus a byte-loop memset: av1_dequant_block writes every coefficient the transform reads (the top-left
+    # min(32, w) x min(32, h)), and the transform writes all of residual.
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var dequant = scr + AV1ITXS_DQ;
+    var residual = scr + AV1ITXS_RES;
 
     # Step 1: dequantize the tw x th coefficients into dequant[i*w + j].
     av1_dequant_block(quant, dequant, tx_size, q_dc, q_ac, qm, bit_depth);
@@ -10601,17 +10674,23 @@ fn av1_reconstruct_qm(frame, plane, x, y, tx_size, tx_type, lossless, quant, q_d
     # Step 3: flip + add residual onto the prediction, clamp to the range.
     var flip_ud = av1_recon_flip_ud(tx_type);
     var flip_lr = av1_recon_flip_lr(tx_type);
+    var pmax = (1 << bit_depth) - 1;
+    var fs = dr_frame_plane_stride(frame, plane) * 2;
+    var fbase = dr_frame_plane_ptr(frame, plane) + (y * fs) + (x * 2);
     var i = 0;
     while (i < h) {
+        var yy = i;
+        if (flip_ud) { yy = h - i - 1; }
+        var frow = fbase + (yy * fs);
+        var rrow = residual + ((i * w) * 8);
         var j2 = 0;
         while (j2 < w) {
             var xx = j2;
             if (flip_lr) { xx = w - j2 - 1; }
-            var yy = i;
-            if (flip_ud) { yy = h - i - 1; }
-            var cur = dr_frame_get(frame, plane, x + xx, y + yy);
-            var res = load64(residual + (((i * w) + j2) * 8));
-            dr_frame_set(frame, plane, x + xx, y + yy, dr_clip1(cur + res, bit_depth));
+            var v = load16(frow + (xx * 2)) + load64(rrow + (j2 * 8));
+            if (v < 0) { v = 0; }
+            if (v > pmax) { v = pmax; }
+            store16(frow + (xx * 2), v);
             j2 = j2 + 1;
         }
         i = i + 1;
@@ -10834,8 +10913,18 @@ fn av1_ftx_dct(T, n, copy): i64 {
         while (i <= 15) { av1_ftx_b(T, 32 + i, 63 - i, 63 - (4 * av1_brev(4, i)), 0); i = i + 1; }
     }
     var len = 1 << n;                                                                                    # 7.13.2.2
-    memcpy(copy, T, len * 8);
+    dr_copy(copy, T, len * 8);                    # a word copy; brev from av1_itx_scratch's table (0.8.12)
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
     i = 0;
+    if ((n >= 2) && (n <= 6)) {
+        var bt = scr + AV1ITXS_BREV + ((n - 2) * 512);
+        while (i < len) {
+            store64(T + (load64(bt + (i * 8)) * 8), load64(copy + (i * 8)));
+            i = i + 1;
+        }
+        return DR_OK;
+    }
     while (i < len) {
         store64(T + (av1_brev(n, i) * 8), load64(copy + (i * 8)));
         i = i + 1;
@@ -10870,7 +10959,7 @@ fn av1_ftx_adst4(T): i64 {
 # 7.13.2.5 transposed: T[ idx ] = ( i & 1 ) ? -copyT[ i ] : copyT[ i ].
 fn av1_ftx_adst_out_t(T, n, copy): i64 {
     var n0 = 1 << n;
-    memcpy(copy, T, n0 * 8);
+    dr_copy(copy, T, n0 * 8);
     var i = 0;
     while (i < n0) {
         var a = (i >> 3) & 1;
@@ -10889,7 +10978,7 @@ fn av1_ftx_adst_out_t(T, n, copy): i64 {
 # 7.13.2.4 transposed: T[ idx ] = copyT[ i ], idx = ( i & 1 ) ? ( i - 1 ) : ( n0 - i - 1 ).
 fn av1_ftx_adst_in_t(T, n, copy): i64 {
     var n0 = 1 << n;
-    memcpy(copy, T, n0 * 8);
+    dr_copy(copy, T, n0 * 8);
     var i = 0;
     while (i < n0) {
         var idx = (n0 - i) - 1;
@@ -19724,28 +19813,84 @@ fn av1_lr_get_source_sample(curr, cdef, plane, x, y, pex, pey, ssy, sey): i64 {
 # then a vertical 7-tap pass into `lr` (LrFrame). Reads via get_source_sample
 # (curr/cdef + stripe bounds); rounding per bit depth (isCompound = 0).
 # ================================================================
-# Persistent loop-restoration scratch (0.8.5): every restoration block is at most 4x4 (av1_lr_restore_block
-# clips w, h to 4 >> sub), so the Wiener intermediate, the box filter's A / B and the self-guided flt0 / flt1
-# have fixed maxima. They were allocated per 4x4 block (with the two 7-tap coefficient sets) — the arena grew
-# with every restored block (the 0.7.60 lesson) and each was an unchecked OOM site. Reused by every call;
-# a caller passing w or h over AV1_LR_MAX_BLK is refused (DR_ERR_BOUNDS) rather than overrun. av1_tables_init
-# builds it.
+# Persistent loop-restoration scratch (0.8.5; regions, not 4x4 blocks, since 0.8.12). The kernels take a block of
+# at most AV1_LR_MAX_BLK x AV1_LR_MAX_BLK samples: av1_lr_process hands them one stripe x one restoration unit at a
+# time (a stripe is at most 64 rows; a unit is split every 64 columns), so the Wiener intermediate, the window, the
+# box filter's A / B and the self-guided flt0 / flt1 have fixed maxima. Reused by every call; a caller passing w or
+# h over AV1_LR_MAX_BLK is refused (DR_ERR_BOUNDS) rather than overrun. av1_tables_init builds it.
 enum Av1LrScratch {
-    AV1_LR_MAX_BLK = 4;      # the largest restoration block side
-    AV1LRS_INTER = 0;        # intermediate[h+6][w]: (4 + 6) * 4 u64
-    AV1LRS_A     = 320;      # A[h+2][w+2]: 6 * 6 u64
-    AV1LRS_B     = 608;      # B[h+2][w+2]
-    AV1LRS_FLT0  = 896;      # flt0[h][w]: 16 u64
-    AV1LRS_FLT1  = 1024;     # flt1[h][w]
-    AV1LRS_VF    = 1152;     # vfilter[7]
-    AV1LRS_HF    = 1208;     # hfilter[7]
-    AV1LRS_SIZE  = 1264;     # bytes
+    AV1_LR_MAX_BLK = 64;     # the largest block side
+    AV1LRS_WIN   = 0;        # win[h+6][w+6]: 70 * 70 u64
+    AV1LRS_INTER = 39200;    # intermediate[h+6][w]: 70 * 64 u64
+    AV1LRS_A     = 75040;    # A[h+2][w+2]: 66 * 66 u64
+    AV1LRS_B     = 109888;   # B[h+2][w+2]
+    AV1LRS_FLT0  = 144736;   # flt0[h][w]: 64 * 64 u64
+    AV1LRS_FLT1  = 177504;   # flt1[h][w]
+    AV1LRS_VF    = 210272;   # vfilter[7]
+    AV1LRS_HF    = 210328;   # hfilter[7]
+    AV1LRS_ISUM  = 210384;   # the window's integral image of samples [h+7][w+7]: 71 * 71 u64
+    AV1LRS_ISQ   = 250712;   # ... of squared samples
+    AV1LRS_A2    = 291040;   # a2(z) for z = 0..255 (7.17.3: 1 at 0, ((z << 8) + z / 2) / (z + 1) below 255)
+    AV1LRS_SIZE  = 293088;   # bytes
 }
 var Av1_LrScratch = 0;
 fn av1_lr_scratch(): i64 {
     if (Av1_LrScratch != 0) { return Av1_LrScratch; }
-    Av1_LrScratch = dr_alloc_keep(AV1LRS_SIZE);   # AV1LRS_SIZE bytes
+    var t = dr_alloc_keep(AV1LRS_SIZE);   # AV1LRS_SIZE bytes
+    if (t == 0) { return 0; }
+    var z = 0;
+    while (z < 256) {
+        var a2 = 1;
+        if (z >= 255) { a2 = 256; }
+        if ((z > 0) && (z < 255)) { a2 = ((z << 8) + (z / 2)) / (z + 1); }
+        store64(t + AV1LRS_A2 + (z * 8), a2);
+        z = z + 1;
+    }
+    Av1_LrScratch = t;
     return Av1_LrScratch;
+}
+# Fill win[(h + 6) x (w + 6)] (u64, row stride w + 6) with get_source_sample (7.17.6) over the window whose
+# corner is plane (x - 3, y - 3): what every Wiener tap and every box (radius <= 2, over A / B's one-sample
+# boundary) of the w x h block reads. Each row's clamp and stripe routing is resolved once, as
+# av1_lr_get_source_sample resolves it per sample; each column's clamp once per sample.
+fn av1_lr_fetch_window(curr, cdef, plane, x, y, w, h, pex, pey, ssy, sey, win): i64 {
+    var ww = w + 6;
+    var cbase = dr_frame_plane_ptr(curr, plane);
+    var cs = dr_frame_plane_stride(curr, plane) * 2;
+    var dbase = dr_frame_plane_ptr(cdef, plane);
+    var ds = dr_frame_plane_stride(cdef, plane) * 2;
+    var wp = win;
+    var r = 0;
+    while (r < (h + 6)) {
+        var yy = (y - 3) + r;
+        if (yy > pey) { yy = pey; }
+        if (yy < 0) { yy = 0; }
+        var row = 0;
+        if (yy < ssy) {
+            if (yy < (ssy - 2)) { yy = ssy - 2; }
+            row = cbase + (yy * cs);
+        } else {
+            if (yy > sey) {
+                if (yy > (sey + 2)) { yy = sey + 2; }
+                row = cbase + (yy * cs);
+            } else {
+                row = dbase + (yy * ds);
+            }
+        }
+        var xx = x - 3;
+        var c = 0;
+        while (c < ww) {
+            var xc = xx;
+            if (xc > pex) { xc = pex; }
+            if (xc < 0) { xc = 0; }
+            store64(wp + (c * 8), load16(row + (xc * 2)));
+            xx = xx + 1;
+            c = c + 1;
+        }
+        wp = wp + (ww * 8);
+        r = r + 1;
+    }
+    return 0;
 }
 fn av1_lr_wiener_filter(curr, cdef, lr, plane, x, y, w, h, hfilter, vfilter, pex, pey, ssy, sey): i64 {
     var bd = dr_frame_bit_depth(cdef);
@@ -19756,41 +19901,68 @@ fn av1_lr_wiener_filter(curr, cdef, lr, plane, x, y, w, h, hfilter, vfilter, pex
     if ((w > AV1_LR_MAX_BLK) || (h > AV1_LR_MAX_BLK)) { return DR_ERR_BOUNDS; }
     var scr = av1_lr_scratch();
     if (scr == 0) { return DR_ERR_OOM; }
+    var win = scr + AV1LRS_WIN;
     var inter = scr + AV1LRS_INTER;                       # intermediate[h+6][w]
-    # --- horizontal pass ---
+    av1_lr_fetch_window(curr, cdef, plane, x, y, w, h, pex, pey, ssy, sey, win);
+    var ww8 = (w + 6) * 8;
+    var f0 = load64(hfilter);
+    var f1 = load64(hfilter + 8);
+    var f2 = load64(hfilter + 16);
+    var f3 = load64(hfilter + 24);
+    var f4 = load64(hfilter + 32);
+    var f5 = load64(hfilter + 40);
+    var f6 = load64(hfilter + 48);
+    var rnd0 = 1 << (ir0 - 1);                            # Round2(s, InterRound0), InterRound0 >= 3
+    var lo = 0 - offset;
+    var hi = limit - offset;
+    # --- horizontal pass: window row r, column c + t is source (x + c + t - 3, y + r - 3) ---
     var r = 0;
+    var wrow = win;
+    var ip = inter;
     while (r < (h + 6)) {
         var c = 0;
         while (c < w) {
-            var s = 0;
-            var t = 0;
-            while (t < 7) {
-                var sx = ((x + c) + t) - 3;
-                var sy = (y + r) - 3;
-                var samp = av1_lr_get_source_sample(curr, cdef, plane, sx, sy, pex, pey, ssy, sey);
-                s = s + (load64(hfilter + (t * 8)) * samp);
-                t = t + 1;
-            }
-            var v = av1_round2(s, ir0);
-            store64(inter + (((r * w) + c) * 8), av1_clip3(0 - offset, limit - offset, v));
+            var sp = wrow + (c * 8);
+            var sm = (f0 * load64(sp)) + (f1 * load64(sp + 8)) + (f2 * load64(sp + 16)) + (f3 * load64(sp + 24))
+            + (f4 * load64(sp + 32)) + (f5 * load64(sp + 40)) + (f6 * load64(sp + 48));
+            var v = (sm + rnd0) >>> ir0;
+            if (v < lo) { v = lo; }
+            if (v > hi) { v = hi; }
+            store64(ip + (c * 8), v);
             c = c + 1;
         }
+        wrow = wrow + ww8;
+        ip = ip + (w * 8);
         r = r + 1;
     }
     # --- vertical pass ---
+    var g0 = load64(vfilter);
+    var g1 = load64(vfilter + 8);
+    var g2 = load64(vfilter + 16);
+    var g3 = load64(vfilter + 24);
+    var g4 = load64(vfilter + 32);
+    var g5 = load64(vfilter + 40);
+    var g6 = load64(vfilter + 48);
+    var rnd1 = 1 << (ir1 - 1);
+    var pmax = (1 << bd) - 1;
+    var w8 = w * 8;
+    var ls = dr_frame_plane_stride(lr, plane) * 2;
+    var lrow = dr_frame_plane_ptr(lr, plane) + (y * ls) + (x * 2);
     r = 0;
     while (r < h) {
         var c2 = 0;
         while (c2 < w) {
-            var s2 = 0;
-            var t2 = 0;
-            while (t2 < 7) {
-                s2 = s2 + (load64(vfilter + (t2 * 8)) * load64(inter + ((((r + t2) * w) + c2) * 8)));
-                t2 = t2 + 1;
-            }
-            dr_frame_set(lr, plane, x + c2, y + r, dr_clip1(av1_round2(s2, ir1), bd));
+            var q = inter + (((r * w) + c2) * 8);
+            var s2 = (g0 * load64(q)) + (g1 * load64(q + w8)) + (g2 * load64(q + (2 * w8)))
+            + (g3 * load64(q + (3 * w8))) + (g4 * load64(q + (4 * w8))) + (g5 * load64(q + (5 * w8)))
+            + (g6 * load64(q + (6 * w8)));
+            var o = (s2 + rnd1) >>> ir1;
+            if (o < 0) { o = 0; }
+            if (o > pmax) { o = pmax; }
+            store16(lrow + (c2 * 2), o);
             c2 = c2 + 1;
         }
+        lrow = lrow + ls;
         r = r + 1;
     }
     return 0;
@@ -19834,6 +20006,18 @@ fn av1_lr_sgr_params(set, k): i64 { return load64(av1_lr_sgr_tables() + (((set *
 # then the 3x3 weighted output; reads via get_source_sample (A/B) + UpscaledCdefFrame
 # (F). r is the box side (2r+1); eps scales the confidence.
 fn av1_lr_box_filter(curr, cdef, plane, x, y, w, h, set, pass, out_f, pex, pey, ssy, sey): i64 {
+    if ((w > AV1_LR_MAX_BLK) || (h > AV1_LR_MAX_BLK)) { return DR_ERR_BOUNDS; }
+    var scr = av1_lr_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    if (av1_lr_sgr_params(set, (pass * 2) + 0) == 0) { return 0; }
+    av1_lr_fetch_window(curr, cdef, plane, x, y, w, h, pex, pey, ssy, sey, scr + AV1LRS_WIN);
+    return av1_lr_box_filter_win(scr + AV1LRS_WIN, cdef, plane, x, y, w, h, set, pass, out_f);
+}
+# the box filter over a window av1_lr_fetch_window filled. Every A / B box sum comes from the window's integral images
+# (four lookups; integer sums: exact in any order); a2 is a 256-entry table of 7.17.3's division; pass 0 (r = 2)
+# weighs only the odd rows of A / B (7.17.3's weight is 0 on an even row), so only those are computed, and the 3 x 3
+# weighting is written out per pass.
+fn av1_lr_box_filter_win(win, cdef, plane, x, y, w, h, set, pass, out_f): i64 {
     var r = av1_lr_sgr_params(set, (pass * 2) + 0);
     if (r == 0) { return 0; }
     var eps = av1_lr_sgr_params(set, (pass * 2) + 1);
@@ -19843,75 +20027,119 @@ fn av1_lr_box_filter(curr, cdef, plane, x, y, w, h, set, pass, out_f, pex, pey, 
     var s = ((1 << 20) + (n2e / 2)) / n2e;               # SGRPROJ_MTABLE_BITS = 20
     var one_over_n = ((1 << 12) + (n / 2)) / n;           # SGRPROJ_RECIP_BITS = 12
     var stride = w + 2;                                   # A/B: i in [-1,h], j in [-1,w]
-    if ((w > AV1_LR_MAX_BLK) || (h > AV1_LR_MAX_BLK)) { return DR_ERR_BOUNDS; }
     var scr = av1_lr_scratch();
     if (scr == 0) { return DR_ERR_OOM; }
     var abuf = scr + AV1LRS_A;
     var bbuf = scr + AV1LRS_B;
+    var isum = scr + AV1LRS_ISUM;
+    var isq = scr + AV1LRS_ISQ;
+    var a2t = scr + AV1LRS_A2;
+    var ww = w + 6;
+    var iw8 = (ww + 1) * 8;                               # integral image row, bytes
+    # integral images: I[rr][cc] = sum over window rows < rr, columns < cc
+    var c = 0;
+    while (c <= ww) { store64(isum + (c * 8), 0); store64(isq + (c * 8), 0); c = c + 1; }
+    var rr = 0;
+    var wp = win;
+    var ip = isum;
+    var qp = isq;
+    while (rr < (h + 6)) {
+        var rs = 0;
+        var rq = 0;
+        store64(ip + iw8, 0);
+        store64(qp + iw8, 0);
+        c = 0;
+        while (c < ww) {
+            var v = load64(wp + (c * 8));
+            rs = rs + v;
+            rq = rq + (v * v);
+            store64(ip + iw8 + ((c + 1) * 8), load64(ip + ((c + 1) * 8)) + rs);
+            store64(qp + iw8 + ((c + 1) * 8), load64(qp + ((c + 1) * 8)) + rq);
+            c = c + 1;
+        }
+        wp = wp + (ww * 8);
+        ip = ip + iw8;
+        qp = qp + iw8;
+        rr = rr + 1;
+    }
+    var sha = 2 * (bd - 8);
+    var shb = bd - 8;
+    var rnda = 0;
+    if (sha > 0) { rnda = 1 << (sha - 1); }
+    var rndb = 0;
+    if (shb > 0) { rndb = 1 << (shb - 1); }
+    var side8 = ((2 * r) + 1) * 8;                        # a box's width, bytes
+    var istep = 1;
     var i = 0 - 1;
+    if (pass == 0) { istep = 2; }                         # pass 0: the odd rows -1, 1, 3, ...
     while (i < (h + 1)) {
+        var o0 = ((((i + 3) - r) * (ww + 1)) * 8);        # integral row r0 = i + 3 - r
+        var o1 = o0 + (((2 * r) + 1) * iw8);              # row r1 = r0 + 2r + 1
         var j = 0 - 1;
+        var ab = abuf + (((i + 1) * stride) * 8);
+        var bb = bbuf + (((i + 1) * stride) * 8);
         while (j < (w + 1)) {
-            var a = 0;
-            var b = 0;
-            var dy = 0 - r;
-            while (dy <= r) {
-                var dx = 0 - r;
-                while (dx <= r) {
-                    var gx = (x + j) + dx;
-                    var gy = (y + i) + dy;
-                    var c = av1_lr_get_source_sample(curr, cdef, plane, gx, gy, pex, pey, ssy, sey);
-                    a = a + (c * c);
-                    b = b + c;
-                    dx = dx + 1;
-                }
-                dy = dy + 1;
-            }
-            a = av1_round2(a, 2 * (bd - 8));
-            var d = av1_round2(b, bd - 8);
-            var p = av1_max(0, (a * n) - (d * d));
-            var z = av1_round2(p * s, 20);
-            var a2 = 1;
-            if (z >= 255) { a2 = 256; }
-            if ((z > 0) && (z < 255)) { a2 = ((z << 8) + (z / 2)) / (z + 1); }   # SGRPROJ_SGR_BITS = 8
+            var cc = (((j + 3) - r) * 8);                 # column c0 = j + 3 - r, bytes; c1 = c0 + 2r + 1
+            var b = (load64(isum + o1 + cc + side8) - load64(isum + o0 + cc + side8))
+            - (load64(isum + o1 + cc) - load64(isum + o0 + cc));
+            var a = (load64(isq + o1 + cc + side8) - load64(isq + o0 + cc + side8))
+            - (load64(isq + o1 + cc) - load64(isq + o0 + cc));
+            a = (a + rnda) >>> sha;                       # Round2(a, 2 * (BitDepth - 8))
+            var d = (b + rndb) >>> shb;                   # Round2(b, BitDepth - 8)
+            var p = (a * n) - (d * d);
+            if (p < 0) { p = 0; }
+            var z = ((p * s) + (1 << 19)) >>> 20;
+            var a2 = 256;
+            if (z < 255) { a2 = load64(a2t + (z * 8)); }  # SGRPROJ_SGR_BITS = 8
             var b2 = ((1 << 8) - a2) * b * one_over_n;
-            var idx = ((i + 1) * stride) + (j + 1);
-            store64(abuf + (idx * 8), a2);
-            store64(bbuf + (idx * 8), av1_round2(b2, 12));
+            store64(ab + ((j + 1) * 8), a2);
+            store64(bb + ((j + 1) * 8), (b2 + (1 << 11)) >>> 12);
             j = j + 1;
         }
-        i = i + 1;
+        i = i + istep;
     }
+    var cs = dr_frame_plane_stride(cdef, plane) * 2;
+    var crow = dr_frame_plane_ptr(cdef, plane) + (y * cs) + (x * 2);
+    var st8 = stride * 8;
     i = 0;
     while (i < h) {
-        var shift = 5;
-        if ((pass == 0) && ((i & 1) != 0)) { shift = 4; }
+        var am = abuf + (((i + 1) * stride) * 8) + 8;     # A[i][0] (the row's j = 0)
+        var bm = bbuf + (((i + 1) * stride) * 8) + 8;
+        var odd = i & 1;
         var jj = 0;
         while (jj < w) {
             var fa = 0;
             var fb = 0;
-            var ey = 0 - 1;
-            while (ey <= 1) {
-                var ex = 0 - 1;
-                while (ex <= 1) {
-                    var weight = 0;
-                    if (pass == 0) {
-                        if (((i + ey) & 1) != 0) { weight = 5; if (ex == 0) { weight = 6; } }
-                    } else {
-                        weight = 3;
-                        if ((ex == 0) || (ey == 0)) { weight = 4; }
-                    }
-                    var ai = (((i + ey) + 1) * stride) + ((jj + ex) + 1);
-                    fa = fa + (weight * load64(abuf + (ai * 8)));
-                    fb = fb + (weight * load64(bbuf + (ai * 8)));
-                    ex = ex + 1;
+            var ac = am + (jj * 8);
+            var bc = bm + (jj * 8);
+            var shift = 5;
+            if ((pass == 0) && (odd != 0)) {
+                shift = 4;                                # row i odd: its own row, weights 5 6 5
+                fa = (5 * (load64(ac - 8) + load64(ac + 8))) + (6 * load64(ac));
+                fb = (5 * (load64(bc - 8) + load64(bc + 8))) + (6 * load64(bc));
+            } else {
+                var au = ac - st8;                        # A / B one row up, and one row down
+                var ad = ac + st8;
+                var bu = bc - st8;
+                var bd2 = bc + st8;
+                var acn = ((load64(au - 8) + load64(au + 8)) + load64(ad - 8)) + load64(ad + 8);   # the corners
+                var bcn = ((load64(bu - 8) + load64(bu + 8)) + load64(bd2 - 8)) + load64(bd2 + 8);
+                if (pass == 0) {                          # row i even: rows i - 1 and i + 1, weights 5 6 5
+                    fa = (5 * acn) + (6 * (load64(au) + load64(ad)));
+                    fb = (5 * bcn) + (6 * (load64(bu) + load64(bd2)));
+                } else {                                  # weights 3 at the corners, 4 elsewhere
+                    var ae = ((load64(au) + load64(ad)) + (load64(ac - 8) + load64(ac + 8))) + load64(ac);   # the cross
+                    var be = ((load64(bu) + load64(bd2)) + (load64(bc - 8) + load64(bc + 8))) + load64(bc);
+                    fa = (3 * acn) + (4 * ae);
+                    fb = (3 * bcn) + (4 * be);
                 }
-                ey = ey + 1;
             }
-            var v = (fa * dr_frame_get(cdef, plane, x + jj, y + i)) + fb;
-            store64(out_f + (((i * w) + jj) * 8), av1_round2(v, (8 + shift) - 4));   # SGR_BITS+shift-RST_BITS
+            var vv = (fa * load16(crow + (jj * 2))) + fb;
+            # F = Round2(v, SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS), v >= 0
+            store64(out_f + (((i * w) + jj) * 8), (vv + (1 << (shift + 3))) >>> (shift + 4));
             jj = jj + 1;
         }
+        crow = crow + cs;
         i = i + 1;
     }
     return 1;
@@ -19927,26 +20155,38 @@ fn av1_lr_self_guided(curr, cdef, lr, plane, x, y, w, h, set, xqd0, xqd1, pex, p
     if (scr == 0) { return DR_ERR_OOM; }
     var flt0 = scr + AV1LRS_FLT0;
     var flt1 = scr + AV1LRS_FLT1;
-    av1_lr_box_filter(curr, cdef, plane, x, y, w, h, set, 0, flt0, pex, pey, ssy, sey);
-    av1_lr_box_filter(curr, cdef, plane, x, y, w, h, set, 1, flt1, pex, pey, ssy, sey);
+    var win = scr + AV1LRS_WIN;
+    av1_lr_fetch_window(curr, cdef, plane, x, y, w, h, pex, pey, ssy, sey, win);
+    av1_lr_box_filter_win(win, cdef, plane, x, y, w, h, set, 0, flt0);
+    av1_lr_box_filter_win(win, cdef, plane, x, y, w, h, set, 1, flt1);
     var r0 = av1_lr_sgr_params(set, 0);
     var r1 = av1_lr_sgr_params(set, 2);
     var w0 = xqd0;
     var w1 = xqd1;
     var w2 = (1 << 7) - w0 - w1;                          # SGRPROJ_PRJ_BITS = 7
+    var pmax = (1 << bd) - 1;
+    var cs = dr_frame_plane_stride(cdef, plane) * 2;
+    var crow = dr_frame_plane_ptr(cdef, plane) + (y * cs) + (x * 2);
+    var ls = dr_frame_plane_stride(lr, plane) * 2;
+    var lrow = dr_frame_plane_ptr(lr, plane) + (y * ls) + (x * 2);
     var i = 0;
     while (i < h) {
         var j = 0;
         while (j < w) {
-            var u = dr_frame_get(cdef, plane, x + j, y + i) << 4;   # SGRPROJ_RST_BITS = 4
+            var u = load16(crow + (j * 2)) << 4;          # SGRPROJ_RST_BITS = 4
             var v = w1 * u;
             if (r0 != 0) { v = v + (w0 * load64(flt0 + (((i * w) + j) * 8))); }
             if (r0 == 0) { v = v + (w0 * u); }
             if (r1 != 0) { v = v + (w2 * load64(flt1 + (((i * w) + j) * 8))); }
             if (r1 == 0) { v = v + (w2 * u); }
-            dr_frame_set(lr, plane, x + j, y + i, dr_clip1(av1_round2(v, 4 + 7), bd));
+            var o = (v + (1 << 10)) >>> 11;               # Round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS)
+            if (o < 0) { o = 0; }
+            if (o > pmax) { o = pmax; }
+            store16(lrow + (j * 2), o);
             j = j + 1;
         }
+        crow = crow + cs;
+        lrow = lrow + ls;
         i = i + 1;
     }
     return 0;
@@ -20104,86 +20344,137 @@ fn av1_lr_sgrxqd_ptr(params, plane, ur, uc): i64 {
     return load64(params + AV1LRP_SXQD + (plane * 8)) + (idx * 8);
 }
 
-# loop_restore_block (7.17.1): derive the stripe bounds + unit indices for the 4x4
-# block at MI (row, col) in `plane`, then dispatch the Wiener or SGR kernel.
-fn av1_lr_restore_block(curr, cdef, lr, params, plane, row, col): i64 {
-    var subx = 0;
-    var suby = 0;
-    if (plane > 0) { subx = load64(params + AV1LRP_SUBX); suby = load64(params + AV1LRP_SUBY); }
-    var stripe_num = ((row * 4) + 8) / 64;
-    var ssy = ((stripe_num * 64) - 8) >>> suby;          # StripeStartY (can be < 0)
-    var sey = (ssy + (64 >>> suby)) - 1;                 # StripeEndY
-    var unit_size = load64(params + AV1LRP_USIZE + (plane * 8));
-    var urows = load64(params + AV1LRP_UROWS + (plane * 8));
-    var ucols = load64(params + AV1LRP_UCOLS + (plane * 8));
-    var unit_row = av1_min(urows - 1, (((row * 4) + 8) >> suby) / unit_size);
-    var unit_col = av1_min(ucols - 1, ((col * 4) >> subx) / unit_size);
-    var pex = av1_round2(load64(params + AV1LRP_UW), subx) - 1;
-    var pey = av1_round2(load64(params + AV1LRP_FH), suby) - 1;
-    var x = (col * 4) >> subx;
-    var y = (row * 4) >> suby;
-    var w = av1_min(4 >> subx, (pex - x) + 1);
-    var h = av1_min(4 >> suby, (pey - y) + 1);
-    var rtype = av1_lr_type_get(params, plane, unit_row, unit_col);
-    if (rtype == AV1_RESTORE_WIENER) {
-        var scr = av1_lr_scratch();
-        if (scr == 0) { return DR_ERR_OOM; }
-        var vf = scr + AV1LRS_VF;
-        var hf = scr + AV1LRS_HF;
-        av1_lr_wiener_coeff(av1_lr_wiener_ptr(params, plane, unit_row, unit_col, 0), vf);
-        av1_lr_wiener_coeff(av1_lr_wiener_ptr(params, plane, unit_row, unit_col, 1), hf);
-        av1_lr_wiener_filter(curr, cdef, lr, plane, x, y, w, h, hf, vf, pex, pey, ssy, sey);
+# The coverage guard (0.8.12): the process reads curr / cdef and writes lr over [0, PlaneEndX] x [0, PlaneEndY] of
+# every restored plane, and copies cdef's planes into lr, all through unchecked row pointers. The params come from
+# the same header as the frames (av1_frame_dec_new), so a mismatch is a broken caller, which this turns into
+# DR_ERR_BOUNDS before a sample is touched rather than a write past a plane (CDEF's av1_cdef_coverage_ok likewise).
+fn av1_lr_covers(curr, cdef, lr, params): i64 {
+    if ((curr == 0) || (cdef == 0) || (lr == 0) || (params == 0)) { return 0; }
+    var np = dr_frame_num_planes(cdef);
+    if ((dr_frame_num_planes(lr) < np) || (dr_frame_num_planes(curr) < np)) { return 0; }
+    var p = 0;
+    while (p < np) {
+        if (dr_frame_plane_width(lr, p) < dr_frame_plane_width(cdef, p)) { return 0; }
+        if (dr_frame_plane_height(lr, p) < dr_frame_plane_height(cdef, p)) { return 0; }
+        p = p + 1;
     }
-    if (rtype == AV1_RESTORE_SGRPROJ) {
-        var set = av1_lr_sgrset_get(params, plane, unit_row, unit_col);
-        var xqd = av1_lr_sgrxqd_ptr(params, plane, unit_row, unit_col);
-        var xq0 = load64(xqd + 0);
-        var xq1 = load64(xqd + 8);
-        av1_lr_self_guided(curr, cdef, lr, plane, x, y, w, h, set, xq0, xq1, pex, pey, ssy, sey);
+    if (load64(params + AV1LRP_USES) == 0) { return 1; }
+    if (load64(params + AV1LRP_NP) > np) { return 0; }
+    p = 0;
+    while (p < load64(params + AV1LRP_NP)) {
+        if (load64(params + AV1LRP_RTYPE + (p * 8)) != AV1_RESTORE_NONE) {
+            var sx = 0;
+            var sy = 0;
+            if (p > 0) { sx = load64(params + AV1LRP_SUBX); sy = load64(params + AV1LRP_SUBY); }
+            var pw = av1_round2(load64(params + AV1LRP_UW), sx);    # PlaneEndX + 1
+            var ph = av1_round2(load64(params + AV1LRP_FH), sy);    # PlaneEndY + 1
+            if ((dr_frame_plane_width(curr, p) < pw) || (dr_frame_plane_height(curr, p) < ph)) { return 0; }
+            if ((dr_frame_plane_width(cdef, p) < pw) || (dr_frame_plane_height(cdef, p) < ph)) { return 0; }
+            if ((dr_frame_plane_width(lr, p) < pw) || (dr_frame_plane_height(lr, p) < ph)) { return 0; }
+        }
+        p = p + 1;
     }
-    return 0;
+    return 1;
 }
-# copy every plane of UpscaledCdefFrame into LrFrame (the 7.17 initial copy).
+# copy every plane of UpscaledCdefFrame into LrFrame (the 7.17 initial copy), a row at a time.
 fn av1_lr_copy_frame(cdef, lr): i64 {
     var np = dr_frame_num_planes(cdef);
     var p = 0;
     while (p < np) {
         var pw = dr_frame_plane_width(cdef, p);
         var ph = dr_frame_plane_height(cdef, p);
+        var ss = dr_frame_plane_stride(cdef, p) * 2;
+        var ds = dr_frame_plane_stride(lr, p) * 2;
+        var sp = dr_frame_plane_ptr(cdef, p);
+        var dp = dr_frame_plane_ptr(lr, p);
         var y = 0;
         while (y < ph) {
-            var x = 0;
-            while (x < pw) { dr_frame_set(lr, p, x, y, dr_frame_get(cdef, p, x, y)); x = x + 1; }
+            dr_copy(dp, sp, pw * 2);
+            sp = sp + ss;
+            dp = dp + ds;
             y = y + 1;
         }
         p = p + 1;
     }
     return 0;
 }
-# Loop restoration process (7.17): LrFrame = copy(UpscaledCdefFrame); if UsesLr
-# is 0 return; else per 4x4 block, per plane whose FrameRestorationType != NONE,
-# invoke loop_restore_block. curr = UpscaledCurrFrame (pre-CDEF), cdef = post-CDEF.
+# Loop restoration process (7.17): LrFrame = copy(UpscaledCdefFrame); if UsesLr is 0 return; else every plane
+# whose FrameRestorationType != NONE is restored. curr = UpscaledCurrFrame (pre-CDEF), cdef = post-CDEF.
+#
+# The spec walks 4x4 blocks; this walks REGIONS (0.8.12; the 4x4 walk was 13-55% of a decode). loop_restore_block's
+# result for a sample depends only on the sample, its plane extent (PlaneEndX / Y), its stripe (StripeStartY / EndY,
+# from the block's luma row) and its unit (LrType and coefficients), and the 4x4 blocks of one stripe and one unit
+# share all of them (the spec's own note: "the output will be the same if larger blocks are used"). Stripe s holds
+# the luma block rows y with (y + 8) / 64 == s, i.e. plane rows [max(0, 64s - 8) >> subY, (64s + 56) >> subY) cut
+# at PlaneEndY; unitRow = ((y + 8) >> subY) / unitSize is constant over it (unitSize is a multiple of 64 >> subY);
+# a plane column's unit is Min(unitCols - 1, x / unitSize). Both a region's top and a block's are even rows, so
+# the box filter's pass-0 row parity is the block's. Each stripe x unit (split every AV1_LR_MAX_BLK columns) is
+# one kernel call, and the window of 7.17.6 samples is fetched once per region, not per tap. tests/av1_lr.tcyr
+# holds the whole process to scripts/refs/loopfilters_ref.py, which walks the spec's 4x4 blocks.
 fn av1_lr_process(curr, cdef, lr, params): i64 {
+    if (av1_lr_covers(curr, cdef, lr, params) == 0) { return DR_ERR_BOUNDS; }
     if (av1_lr_scratch() == 0) { return DR_ERR_OOM; }   # the one OOM site; every block below reuses it
     av1_lr_copy_frame(cdef, lr);
     if (load64(params + AV1LRP_USES) == 0) { return 0; }
-    var uw = load64(params + AV1LRP_UW);
-    var fh_h = load64(params + AV1LRP_FH);
     var np = load64(params + AV1LRP_NP);
-    var y = 0;
-    while (y < fh_h) {
-        var x = 0;
-        while (x < uw) {
-            var plane = 0;
-            while (plane < np) {
-                if (load64(params + AV1LRP_RTYPE + (plane * 8)) != AV1_RESTORE_NONE) {
-                    av1_lr_restore_block(curr, cdef, lr, params, plane, y >> 2, x >> 2);
-                }
-                plane = plane + 1;
-            }
-            x = x + 4;
+    var plane = 0;
+    while (plane < np) {
+        if (load64(params + AV1LRP_RTYPE + (plane * 8)) != AV1_RESTORE_NONE) {
+            av1_lr_process_plane(curr, cdef, lr, params, plane);
         }
-        y = y + 4;
+        plane = plane + 1;
+    }
+    return 0;
+}
+fn av1_lr_process_plane(curr, cdef, lr, params, plane): i64 {
+    var subx = 0;
+    var suby = 0;
+    if (plane > 0) { subx = load64(params + AV1LRP_SUBX); suby = load64(params + AV1LRP_SUBY); }
+    var unit_size = load64(params + AV1LRP_USIZE + (plane * 8));
+    var urows = load64(params + AV1LRP_UROWS + (plane * 8));
+    var ucols = load64(params + AV1LRP_UCOLS + (plane * 8));
+    var pex = av1_round2(load64(params + AV1LRP_UW), subx) - 1;
+    var pey = av1_round2(load64(params + AV1LRP_FH), suby) - 1;
+    var scr = av1_lr_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var vf = scr + AV1LRS_VF;
+    var hf = scr + AV1LRS_HF;
+    var sn = 0;
+    var go = 1;
+    while (go == 1) {
+        var ly0 = (sn * 64) - 8;                          # the stripe's first luma block row
+        if (ly0 < 0) { ly0 = 0; }
+        var y0 = ly0 >> suby;
+        if (y0 > pey) { go = 0; }
+        else {
+            var y1 = ((sn * 64) + 56) >> suby;
+            if (y1 > (pey + 1)) { y1 = pey + 1; }
+            var ssy = ((sn * 64) - 8) >>> suby;           # StripeStartY (can be < 0)
+            var sey = (ssy + (64 >>> suby)) - 1;          # StripeEndY
+            var unit_row = av1_min(urows - 1, ((ly0 + 8) >> suby) / unit_size);
+            var xs = 0;
+            while (xs <= pex) {
+                var uc = xs / unit_size;
+                if (uc > (ucols - 1)) { uc = ucols - 1; }
+                var xe = pex + 1;
+                if (uc < (ucols - 1)) { xe = (uc + 1) * unit_size; }
+                if (xe > (xs + AV1_LR_MAX_BLK)) { xe = xs + AV1_LR_MAX_BLK; }
+                var rtype = av1_lr_type_get(params, plane, unit_row, uc);
+                if (rtype == AV1_RESTORE_WIENER) {
+                    av1_lr_wiener_coeff(av1_lr_wiener_ptr(params, plane, unit_row, uc, 0), vf);
+                    av1_lr_wiener_coeff(av1_lr_wiener_ptr(params, plane, unit_row, uc, 1), hf);
+                    av1_lr_wiener_filter(curr, cdef, lr, plane, xs, y0, xe - xs, y1 - y0, hf, vf, pex, pey, ssy, sey);
+                }
+                if (rtype == AV1_RESTORE_SGRPROJ) {
+                    var set = av1_lr_sgrset_get(params, plane, unit_row, uc);
+                    var xqd = av1_lr_sgrxqd_ptr(params, plane, unit_row, uc);
+                    av1_lr_self_guided(curr, cdef, lr, plane, xs, y0, xe - xs, y1 - y0, set, load64(xqd + 0),
+                      load64(xqd + 8), pex, pey, ssy, sey);
+                }
+                xs = xe;
+            }
+            sn = sn + 1;
+        }
     }
     return 0;
 }
@@ -20687,16 +20978,16 @@ fn av1_encode_intra_tile(tile, plan_part, plan_mi, plan_tx, disable_cdf, out_len
 # frame's 4x4 edges over the LoopfilterTxSizes grid are here too (av1_lf_edge /
 # av1_deblock).
 #
-# All functions operate on CurrFrame[plane] via dr_frame_get/set at (x,y) with a
-# perpendicular direction (dx,dy): (dx,dy)=(1,0) for a vertical boundary (pass 0),
-# (0,1) for a horizontal boundary (pass 1). q_k = frame[y+dy*k][x+dx*k] (k>=0),
-# p_k = frame[y-dy*(k+1)][x-dx*(k+1)] (k>=0). Sample math is done offset by
-# 0x80<<(BitDepth-8) so intermediate values are signed and centred.
+# The sample filter works on CurrFrame[plane] at (x,y) with a perpendicular direction
+# (dx,dy): (dx,dy)=(1,0) for a vertical boundary (pass 0), (0,1) for a horizontal
+# boundary (pass 1). q_k = frame[y+dy*k][x+dx*k] (k>=0), p_k = frame[y-dy*(k+1)][x-dx*(k+1)]
+# (k>=0), read and written through a row pointer. The narrow filter's math is done
+# offset by 0x80<<(BitDepth-8) so intermediate values are signed and centred.
 #
 # FLAT module — wiring in src/main.cyr after av1_tile.cyr. Family av1_. Depends
-# on: frame (DrFrame get/set/bit_depth), av1_txsize (av1_tx_width/height),
+# on: frame (DrFrame planes / bit_depth), av1_txsize (av1_tx_width/height),
 # av1_frame (av1_min/max/clip3, AV1_MAX_LOOP_FILTER, ref-frame enum, LF accessors),
-# av1_intra (av1_iabs), av1_itx (av1_round2), drishti.
+# drishti.
 
 # filter size (7.14.3): the max filter width across a boundary (min tx dim on
 # either side), clamped to 16 (luma) / 8 (chroma).
@@ -20755,14 +21046,13 @@ fn av1_lf_strength(fh, plane, pass, segment, ref, mode_type, delta_lf): i64 {
     return lvl;
 }
 
-# Persistent deblocking scratch (0.8.5): the wide filter's F[] (16 u64), the sample filter's 4 masks and the
-# edge's 3 limits, reused by every call. These were allocated per SAMPLE edge position — the arena grew with
-# every filtered sample (the 0.7.60 lesson) and each was an unchecked OOM site. av1_tables_init builds it.
+# Persistent deblocking scratch (0.8.5): the edge's 3 limits, reused by every call. They were allocated per
+# SAMPLE edge position — the arena grew with every filtered sample (the 0.7.60 lesson) and each was an unchecked
+# OOM site. av1_tables_init builds it. (The sample filter's masks and F[] were here too until 0.8.12 wrote the
+# filter out inline: F[] is a function-local buffer now.)
 enum Av1LfScratch {
-    AV1LFS_F     = 0;     # F[-n .. n-1], offset by n (n <= 6 -> <= 12 of 16 slots)
-    AV1LFS_MASKS = 128;   # hev / filterMask / flatMask / flatMask2
-    AV1LFS_LIM   = 160;   # limit / blimit / thresh
-    AV1LFS_SIZE  = 184;   # bytes
+    AV1LFS_LIM   = 0;     # limit / blimit / thresh
+    AV1LFS_SIZE  = 24;    # bytes
 }
 var Av1_LfScratch = 0;
 fn av1_lf_scratch(): i64 {
@@ -20785,163 +21075,179 @@ fn av1_lf_limits(lvl, sharpness, out): i64 {
     return 0;
 }
 
-# filter mask (7.14.6.2): hev / filterMask / flatMask / flatMask2 into out[0..3].
-fn av1_lf_mask(frame, plane, x, y, dx, dy, limit, blimit, thresh, filter_size, out): i64 {
+# sample filtering (7.14.6.1): the filter mask process (7.14.6.2), then the narrow filter (7.14.6.3), the wide
+# filter (7.14.6.4) at log2Size 3 or 4, or none. limit / blimit / thresh and filterSize come from the edge. One pass
+# over the line through (x, y) perpendicular to the edge, at a pointer step of (dx + dy * stride) samples (0.8.12:
+# it was three spec-literal functions reading every sample through dr_frame_get / set, 2-5% of a decode). The
+# masks return as soon as filterMask is 0; q4..q6 / p4..p6 are read only when filterSize is 16 and the region is
+# flat (the spec reads them only for flatMask2). The wide filter's F[] comes from the original samples, then is
+# stored. tests/av1_deblock.tcyr holds every branch to scripts/refs/loopfilters_ref.py, a port of the spec text.
+fn av1_lf_sample(frame, plane, x, y, limit, blimit, thresh, dx, dy, filter_size): i64 {
     var bd = dr_frame_bit_depth(frame);
-    var q0 = dr_frame_get(frame, plane, x, y);
-    var q1 = dr_frame_get(frame, plane, x + dx, y + dy);
-    var q2 = dr_frame_get(frame, plane, x + (2 * dx), y + (2 * dy));
-    var q3 = dr_frame_get(frame, plane, x + (3 * dx), y + (3 * dy));
-    var p0 = dr_frame_get(frame, plane, x - dx, y - dy);
-    var p1 = dr_frame_get(frame, plane, x - (2 * dx), y - (2 * dy));
-    var p2 = dr_frame_get(frame, plane, x - (3 * dx), y - (3 * dy));
-    var p3 = dr_frame_get(frame, plane, x - (4 * dx), y - (4 * dy));
-    # filterLen: taps each side.
+    var stride = dr_frame_plane_stride(frame, plane);
+    var step = (dx + (dy * stride)) * 2;                  # bytes from q_k to q_(k+1)
+    var c = dr_frame_plane_ptr(frame, plane) + (((y * stride) + x) * 2);   # q0
+    var q0 = load16(c);
+    var q1 = load16(c + step);
+    var q2 = load16(c + (2 * step));
+    var q3 = load16(c + (3 * step));
+    var p0 = load16(c - step);
+    var p1 = load16(c - (2 * step));
+    var p2 = load16(c - (3 * step));
+    var p3 = load16(c - (4 * step));
     var flen = 16;
     if (filter_size == 4) { flen = 4; }
     else { if (plane != 0) { flen = 6; } else { if (filter_size == 8) { flen = 8; } } }
-    var thresh_bd = thresh << (bd - 8);
+    var sh = bd - 8;
+    var d10p = p1 - p0;
+    if (d10p < 0) { d10p = 0 - d10p; }
+    var d10q = q1 - q0;
+    if (d10q < 0) { d10q = 0 - d10q; }
     var hev = 0;
-    if (av1_iabs(p1 - p0) > thresh_bd) { hev = 1; }
-    if (av1_iabs(q1 - q0) > thresh_bd) { hev = 1; }
-    var limit_bd = limit << (bd - 8);
-    var blimit_bd = blimit << (bd - 8);
-    var m = 0;
-    if (av1_iabs(p1 - p0) > limit_bd) { m = 1; }
-    if (av1_iabs(q1 - q0) > limit_bd) { m = 1; }
-    if (((av1_iabs(p0 - q0) * 2) + (av1_iabs(p1 - q1) / 2)) > blimit_bd) { m = 1; }
-    if (flen >= 6) {
-        if (av1_iabs(p2 - p1) > limit_bd) { m = 1; }
-        if (av1_iabs(q2 - q1) > limit_bd) { m = 1; }
-    }
-    if (flen >= 8) {
-        if (av1_iabs(p3 - p2) > limit_bd) { m = 1; }
-        if (av1_iabs(q3 - q2) > limit_bd) { m = 1; }
-    }
-    var filter_mask = 0;
-    if (m == 0) { filter_mask = 1; }
-    var flat_mask = 0;
+    var thresh_bd = thresh << sh;
+    if (d10p > thresh_bd) { hev = 1; }
+    if (d10q > thresh_bd) { hev = 1; }
+    var limit_bd = limit << sh;
+    if (d10p > limit_bd) { return 0; }                    # filterMask == 0: no filter
+    if (d10q > limit_bd) { return 0; }
+    var d00 = p0 - q0;
+    if (d00 < 0) { d00 = 0 - d00; }
+    var d11 = p1 - q1;
+    if (d11 < 0) { d11 = 0 - d11; }
+    if (((d00 * 2) + (d11 / 2)) > (blimit << sh)) { return 0; }
+    var d21p = p2 - p1;
+    if (d21p < 0) { d21p = 0 - d21p; }
+    var d21q = q2 - q1;
+    if (d21q < 0) { d21q = 0 - d21q; }
+    if ((flen >= 6) && ((d21p > limit_bd) || (d21q > limit_bd))) { return 0; }
+    var d32p = p3 - p2;
+    if (d32p < 0) { d32p = 0 - d32p; }
+    var d32q = q3 - q2;
+    if (d32q < 0) { d32q = 0 - d32q; }
+    if ((flen >= 8) && ((d32p > limit_bd) || (d32q > limit_bd))) { return 0; }
+    var thr = 1 << sh;
+    var flat = 0;
     if (filter_size >= 8) {
-        var thr = 1 << (bd - 8);
-        var fm = 0;
-        if (av1_iabs(p1 - p0) > thr) { fm = 1; }
-        if (av1_iabs(q1 - q0) > thr) { fm = 1; }
-        if (av1_iabs(p2 - p0) > thr) { fm = 1; }
-        if (av1_iabs(q2 - q0) > thr) { fm = 1; }
+        var d20p = p2 - p0;
+        if (d20p < 0) { d20p = 0 - d20p; }
+        var d20q = q2 - q0;
+        if (d20q < 0) { d20q = 0 - d20q; }
+        flat = 1;
+        if ((d10p > thr) || (d10q > thr) || (d20p > thr) || (d20q > thr)) { flat = 0; }
         if (flen >= 8) {
-            if (av1_iabs(p3 - p0) > thr) { fm = 1; }
-            if (av1_iabs(q3 - q0) > thr) { fm = 1; }
+            var d30p = p3 - p0;
+            if (d30p < 0) { d30p = 0 - d30p; }
+            var d30q = q3 - q0;
+            if (d30q < 0) { d30q = 0 - d30q; }
+            if ((d30p > thr) || (d30q > thr)) { flat = 0; }
         }
-        if (fm == 0) { flat_mask = 1; }
     }
-    var flat_mask2 = 0;
-    if (filter_size >= 16) {
-        var q4 = dr_frame_get(frame, plane, x + (4 * dx), y + (4 * dy));
-        var q5 = dr_frame_get(frame, plane, x + (5 * dx), y + (5 * dy));
-        var q6 = dr_frame_get(frame, plane, x + (6 * dx), y + (6 * dy));
-        var p4 = dr_frame_get(frame, plane, x - (5 * dx), y - (5 * dy));
-        var p5 = dr_frame_get(frame, plane, x - (6 * dx), y - (6 * dy));
-        var p6 = dr_frame_get(frame, plane, x - (7 * dx), y - (7 * dy));
-        var thr2 = 1 << (bd - 8);
-        var fm2 = 0;
-        if (av1_iabs(p6 - p0) > thr2) { fm2 = 1; }
-        if (av1_iabs(q6 - q0) > thr2) { fm2 = 1; }
-        if (av1_iabs(p5 - p0) > thr2) { fm2 = 1; }
-        if (av1_iabs(q5 - q0) > thr2) { fm2 = 1; }
-        if (av1_iabs(p4 - p0) > thr2) { fm2 = 1; }
-        if (av1_iabs(q4 - q0) > thr2) { fm2 = 1; }
-        if (fm2 == 0) { flat_mask2 = 1; }
+    if ((filter_size == 4) || (flat == 0)) {
+        # narrow filter (7.14.6.3)
+        var base = 0x80 << sh;
+        var lo = 0 - (1 << (bd - 1));
+        var hi = (1 << (bd - 1)) - 1;
+        var ps1 = p1 - base;
+        var ps0 = p0 - base;
+        var qs0 = q0 - base;
+        var qs1 = q1 - base;
+        var f = 0;
+        if (hev) {
+            f = ps1 - qs1;
+            if (f < lo) { f = lo; }
+            if (f > hi) { f = hi; }
+        }
+        f = f + (3 * (qs0 - ps0));
+        if (f < lo) { f = lo; }
+        if (f > hi) { f = hi; }
+        var f1 = f + 4;
+        if (f1 > hi) { f1 = hi; }                         # f >= lo, so only the top can bind
+        f1 = f1 >>> 3;
+        var f2 = f + 3;
+        if (f2 > hi) { f2 = hi; }
+        f2 = f2 >>> 3;
+        var o = qs0 - f1;
+        if (o < lo) { o = lo; }
+        if (o > hi) { o = hi; }
+        store16(c, o + base);
+        o = ps0 + f2;
+        if (o < lo) { o = lo; }
+        if (o > hi) { o = hi; }
+        store16(c - step, o + base);
+        if (hev == 0) {
+            var fr = (f1 + 1) >>> 1;                      # Round2(filter1, 1)
+            o = qs1 - fr;
+            if (o < lo) { o = lo; }
+            if (o > hi) { o = hi; }
+            store16(c + step, o + base);
+            o = ps1 + fr;
+            if (o < lo) { o = lo; }
+            if (o > hi) { o = hi; }
+            store16(c - (2 * step), o + base);
+        }
+        return 0;
     }
-    store64(out + 0, hev);
-    store64(out + 8, filter_mask);
-    store64(out + 16, flat_mask);
-    store64(out + 24, flat_mask2);
-    return 0;
-}
-
-# narrow filter (7.14.6.3): modifies 1 (hev) or 2 samples each side of the edge.
-fn av1_lf_narrow(frame, plane, x, y, dx, dy, hev): i64 {
-    var bd = dr_frame_bit_depth(frame);
-    var base = 0x80 << (bd - 8);
-    var lo = 0 - (1 << (bd - 1));
-    var hi = (1 << (bd - 1)) - 1;
-    var q0 = dr_frame_get(frame, plane, x, y);
-    var q1 = dr_frame_get(frame, plane, x + dx, y + dy);
-    var p0 = dr_frame_get(frame, plane, x - dx, y - dy);
-    var p1 = dr_frame_get(frame, plane, x - (2 * dx), y - (2 * dy));
-    var ps1 = p1 - base;
-    var ps0 = p0 - base;
-    var qs0 = q0 - base;
-    var qs1 = q1 - base;
-    var filter = 0;
-    if (hev) { filter = av1_clip3(lo, hi, ps1 - qs1); }
-    filter = av1_clip3(lo, hi, filter + (3 * (qs0 - ps0)));
-    # >>> (arithmetic): the clamped value is signed and can be negative when the
-    # q side is darker than the p side — a logical >> would corrupt it.
-    var filter1 = av1_clip3(lo, hi, filter + 4) >>> 3;
-    var filter2 = av1_clip3(lo, hi, filter + 3) >>> 3;
-    dr_frame_set(frame, plane, x, y, av1_clip3(lo, hi, qs0 - filter1) + base);
-    dr_frame_set(frame, plane, x - dx, y - dy, av1_clip3(lo, hi, ps0 + filter2) + base);
-    if (hev == 0) {
-        var f = av1_round2(filter1, 1);
-        dr_frame_set(frame, plane, x + dx, y + dy, av1_clip3(lo, hi, qs1 - f) + base);
-        dr_frame_set(frame, plane, x - (2 * dx), y - (2 * dy), av1_clip3(lo, hi, ps1 + f) + base);
+    var log2size = 4;
+    if (filter_size == 8) { log2size = 3; }
+    if (log2size == 4) {
+        var q4 = load16(c + (4 * step));
+        var q5 = load16(c + (5 * step));
+        var q6 = load16(c + (6 * step));
+        var p4 = load16(c - (5 * step));
+        var p5 = load16(c - (6 * step));
+        var p6 = load16(c - (7 * step));
+        var ok2 = 1;
+        if ((p6 - p0) > thr) { ok2 = 0; }
+        if ((p0 - p6) > thr) { ok2 = 0; }
+        if ((q6 - q0) > thr) { ok2 = 0; }
+        if ((q0 - q6) > thr) { ok2 = 0; }
+        if ((p5 - p0) > thr) { ok2 = 0; }
+        if ((p0 - p5) > thr) { ok2 = 0; }
+        if ((q5 - q0) > thr) { ok2 = 0; }
+        if ((q0 - q5) > thr) { ok2 = 0; }
+        if ((p4 - p0) > thr) { ok2 = 0; }
+        if ((p0 - p4) > thr) { ok2 = 0; }
+        if ((q4 - q0) > thr) { ok2 = 0; }
+        if ((q0 - q4) > thr) { ok2 = 0; }
+        if (ok2 == 0) { log2size = 3; }                   # flatMask2 == 0: the 8-tap wide filter
     }
-    return 0;
-}
-
-# wide filter (7.14.6.4): a low-pass over the flat region. log2Size 3 (8-tap) or
-# 4 (14-tap). F is computed from the ORIGINAL samples then written back.
-fn av1_lf_wide(frame, plane, x, y, dx, dy, log2size): i64 {
+    # wide filter (7.14.6.4) over the line samples at positions -(n + 1) .. n (buf[k + 8] = position k)
     var n = 6;
     if (log2size != 4) {
         if (plane == 0) { n = 3; } else { n = 2; }
     }
     var n2 = 1;
     if ((log2size == 3) && (plane == 0)) { n2 = 0; }
-    var scr = av1_lf_scratch();
-    if (scr == 0) { return DR_ERR_OOM; }
-    var fbuf = scr + AV1LFS_F;          # F[-n .. n-1], offset by n (n<=6 -> <=12 slots)
+    var buf[128];   # 128 bytes: 16 i64, position k at slot k + 8
+    var fo[128];    # 128 bytes: F[i] at slot i + 8
+    var k = 0 - (n + 1);
+    while (k <= n) {
+        store64(&buf + ((k + 8) * 8), load16(c + (k * step)));
+        k = k + 1;
+    }
+    var rnd = 1 << (log2size - 1);
     var i = 0 - n;
     while (i < n) {
         var t = 0;
         var j = 0 - n;
         while (j <= n) {
-            var p = av1_clip3(0 - (n + 1), n, i + j);
-            var tap = 1;
-            if (av1_iabs(j) <= n2) { tap = 2; }
-            t = t + (dr_frame_get(frame, plane, x + (p * dx), y + (p * dy)) * tap);
+            var pp = i + j;
+            if (pp < (0 - (n + 1))) { pp = 0 - (n + 1); }
+            if (pp > n) { pp = n; }
+            var v = load64(&buf + ((pp + 8) * 8));
+            if ((j <= n2) && (j >= (0 - n2))) { v = v * 2; }
+            t = t + v;
             j = j + 1;
         }
-        store64(fbuf + ((i + n) * 8), av1_round2(t, log2size));
+        store64(&fo + ((i + 8) * 8), (t + rnd) >>> log2size);
         i = i + 1;
     }
     i = 0 - n;
     while (i < n) {
-        dr_frame_set(frame, plane, x + (i * dx), y + (i * dy), load64(fbuf + ((i + n) * 8)));
+        store16(c + (i * step), load64(&fo + ((i + 8) * 8)));
         i = i + 1;
     }
     return 0;
-}
-
-# sample filtering (7.14.6.1): compute the masks, then dispatch to the narrow or
-# wide filter (or none). limit/blimit/thresh + filter_size come from the edge.
-fn av1_lf_sample(frame, plane, x, y, limit, blimit, thresh, dx, dy, filter_size): i64 {
-    var scr = av1_lf_scratch();
-    if (scr == 0) { return DR_ERR_OOM; }
-    var masks = scr + AV1LFS_MASKS;
-    av1_lf_mask(frame, plane, x, y, dx, dy, limit, blimit, thresh, filter_size, masks);
-    if (load64(masks + 8) == 0) { return 0; }          # filterMask == 0 -> no filter
-    var hev = load64(masks + 0);
-    var flat = load64(masks + 16);
-    var flat2 = load64(masks + 24);
-    if ((filter_size == 4) || (flat == 0)) {
-        return av1_lf_narrow(frame, plane, x, y, dx, dy, hev);
-    }
-    if ((filter_size == 8) || (flat2 == 0)) {
-        return av1_lf_wide(frame, plane, x, y, dx, dy, 3);
-    }
-    return av1_lf_wide(frame, plane, x, y, dx, dy, 4);
 }
 
 # ================================================================
@@ -21078,8 +21384,9 @@ fn av1_deblock(tile, fh): i64 {
         if (plane == 0) { run = 1; }
         else { if (av1_fh_loop_filter_level(fh, 1 + plane)) { run = 1; } }
         if (run) {
-            av1_deblock_pass(tile, fh, plane, 0);
-            av1_deblock_pass(tile, fh, plane, 1);
+            var rc = av1_deblock_pass(tile, fh, plane, 0);
+            if (rc == DR_OK) { rc = av1_deblock_pass(tile, fh, plane, 1); }
+            if (rc != DR_OK) { return rc; }
         }
         plane = plane + 1;
     }
@@ -21091,6 +21398,10 @@ fn av1_deblock(tile, fh): i64 {
 fn av1_deblock_pass(tile, fh, plane, pass): i64 {
     var mi_rows = load64(tile + AV1TILE_MI_ROWS);
     var mi_cols = load64(tile + AV1TILE_MI_COLS);
+    # the coverage guard (0.8.12): every sample a filter reads or writes lies inside the MI grid, which the frame's
+    # plane plus its border must hold (av1_cdef_coverage_ok); otherwise a broken caller is DR_ERR_BOUNDS, not a write
+    # past the plane through the sample filter's row pointer
+    if (av1_cdef_coverage_ok(load64(tile + AV1TILE_FRAME), mi_cols, mi_rows) == 0) { return DR_ERR_BOUNDS; }
     var row_step = 1;
     var col_step = 1;
     if (plane > 0) {
@@ -21180,38 +21491,22 @@ fn av1_cdef_tables(): i64 {
     return t;
 }
 fn av1_cdef_div(i): i64 { return load64(av1_cdef_tables() + (i * 8)); }
-fn av1_cdef_pri_tap(s, k): i64 { return load64(av1_cdef_tables() + ((9 + (s * 2) + k) * 8)); }
-fn av1_cdef_sec_tap(s, k): i64 { return load64(av1_cdef_tables() + ((13 + (s * 2) + k) * 8)); }
-fn av1_cdef_dir_dy(dir, k): i64 { return load64(av1_cdef_tables() + ((17 + (dir * 4) + (k * 2)) * 8)); }
-fn av1_cdef_dir_dx(dir, k): i64 { return load64(av1_cdef_tables() + ((17 + (dir * 4) + (k * 2) + 1) * 8)); }
 fn av1_cdef_uv_dir(subx, suby, ydir): i64 {
     return load64(av1_cdef_tables() + ((49 + (((subx * 2) + suby) * 8) + ydir) * 8));
 }
 
-# constrain (7.15.3): the CDEF non-linearity — clamp the tap difference toward 0
-# by the threshold, damped by dampingAdj.
-fn av1_cdef_constrain(diff, threshold, damping): i64 {
-    if (threshold == 0) { return 0; }
-    var damping_adj = av1_max(0, damping - dr_floor_log2(threshold));
-    var sign = 1;
-    if (diff < 0) { sign = 0 - 1; }
-    var ad = av1_iabs(diff);
-    return sign * av1_clip3(0, ad, threshold - (ad >> damping_adj));
-}
-
 # ================================================================
 # Persistent CDEF scratch (0.8.5): one arena block reused by every call — partial[8][15] + cost[8] for the
-# direction search, the filter's 6-entry tap geometry + its 1-entry availability flag, and the block's
-# {yDir, var} pair. These were per-call allocations on the per-8x8 path: the arena grew with every block
-# (the 0.7.60 lesson) and every block was an unchecked OOM site. av1_tables_init builds it before any tile.
+# direction search, the block's {yDir, var} pair, and (0.8.12) the filter's six tap pairs. These were per-call
+# allocations on the per-8x8 path: the arena grew with every block (the 0.7.60 lesson) and every block was an
+# unchecked OOM site. av1_tables_init builds it before any tile.
 # ================================================================
 enum Av1CdefScratch {
     AV1CDS_PARTIAL = 0;      # partial[8][15]
     AV1CDS_COST    = 960;    # cost[8]
-    AV1CDS_AV      = 1024;   # the filter's CdefAvailable flag
-    AV1CDS_G       = 1032;   # the filter's 6-entry geometry (av1_cdef_geom)
-    AV1CDS_DV      = 1080;   # the block's {yDir, var}
-    AV1CDS_SIZE    = 1096;   # bytes
+    AV1CDS_DV      = 1024;   # the block's {yDir, var}
+    AV1CDS_TAPS    = 1040;   # the filter's 6 tap pairs: {offset, dy, dx, weight, threshold, damping adj} each, 48 B
+    AV1CDS_SIZE    = 1328;   # bytes
 }
 var Av1_CdefScratch = 0;
 fn av1_cdef_scratch(): i64 {
@@ -21236,11 +21531,14 @@ fn av1_cdef_direction(frame, r, c, out): i64 {
     while (ci < 8) { store64(cost + (ci * 8), 0); ci = ci + 1; }
     var x0 = c << 2;
     var y0 = r << 2;
+    var dsh = bd - 8;
+    var dstride = dr_frame_plane_stride(frame, 0) * 2;           # bytes
+    var drow = dr_frame_plane_ptr(frame, 0) + (y0 * dstride) + (x0 * 2);
     var i = 0;
     while (i < 8) {
         var j = 0;
         while (j < 8) {
-            var x = (dr_frame_get(frame, 0, x0 + j, y0 + i) >> (bd - 8)) - 128;
+            var x = (load16(drow + (j * 2)) >> dsh) - 128;
             store64(partial + ((0 * 15 + (i + j)) * 8), load64(partial + ((0 * 15 + (i + j)) * 8)) + x);
             store64(partial + ((1 * 15 + (i + (j / 2))) * 8), load64(partial + ((1 * 15 + (i + (j / 2))) * 8)) + x);
             store64(partial + ((2 * 15 + i) * 8), load64(partial + ((2 * 15 + i) * 8)) + x);
@@ -21253,6 +21551,7 @@ fn av1_cdef_direction(frame, r, c, out): i64 {
             store64(partial + ((7 * 15 + ((i / 2) + j)) * 8), load64(partial + ((7 * 15 + ((i / 2) + j)) * 8)) + x);
             j = j + 1;
         }
+        drow = drow + dstride;
         i = i + 1;
     }
     var pv = 0;
@@ -21310,31 +21609,18 @@ fn av1_cdef_direction(frame, r, c, out): i64 {
     return 0;
 }
 
-# cdef_get_at (7.15.3): fetch a sample from CurrFrame along direction dir at tap
-# k with the given sign; sets *out_avail per is_inside_filter_region (single
-# tile: candidateR in [0,MiRows), candidateC in [0,MiCols)). `g` bundles the
-# per-block geometry {x0, y0, subx, suby, mi_cols, mi_rows} (6 i64) so the two
-# call sites stay legible.
-fn av1_cdef_geom(g, x0, y0, subx, suby, mi_cols, mi_rows): i64 {
-    store64(g + 0, x0);   store64(g + 8, y0);   store64(g + 16, subx);
-    store64(g + 24, suby); store64(g + 32, mi_cols); store64(g + 40, mi_rows);
-    return 0;
-}
-fn av1_cdef_get_at(frame, plane, g, i, j, dir, k, sign, out_avail): i64 {
-    var y = load64(g + 8) + i + (sign * av1_cdef_dir_dy(dir, k));
-    var x = load64(g + 0) + j + (sign * av1_cdef_dir_dx(dir, k));
-    var cand_r = (y << load64(g + 24)) >> 2;
-    var cand_c = (x << load64(g + 16)) >> 2;
-    if ((cand_r >= 0) && (cand_r < load64(g + 40)) && (cand_c >= 0) && (cand_c < load64(g + 32))) {
-        store64(out_avail, 1);
-        return dr_frame_get(frame, plane, x, y);
-    }
-    store64(out_avail, 0);
-    return 0;
-}
-
 # CDEF filter process (7.15.3): filter the 8x8 (plane-scaled) block at MI (r, c),
 # reading curr and writing cdef. tapIdx = (pri_str >> coeffShift) & 1.
+#
+# The spec's per-tap work is hoisted out of the sample loop (0.8.12; the per-tap calls were a third of a decode).
+# Per block: the 6 tap pairs (k = 0, 1 x {dir, dir - 2, dir + 2}, both signs) as a byte offset from the centre
+# sample, with their weight, threshold and constrain's dampingAdj = Max(0, damping - FloorLog2(threshold));
+# constrain(diff, t, damping) = sign(diff) * Clip3(0, |diff|, t - (|diff| >> dampingAdj)) is written out inline.
+# cdef_get_at's is_inside_filter_region test (single tile: 0 <= candidateR < MiRows, likewise C) becomes 0 <= y <
+# (MiRows * 4) >> subY (likewise x), exact because (y << subY) >> 2 < MiRows <=> y << subY < MiRows * 4, and a
+# block whose every tap (|dy|, |dx| <= 2) is inside skips it (av1_cdef_filter_interior). The sum is an integer sum
+# and min / max are order-free, so any tap order gives the spec's result. tests/av1_cdef.tcyr holds both paths, at
+# every bit depth and chroma format, to scripts/refs/loopfilters_ref.py, a port of the spec text.
 fn av1_cdef_filter(curr, cdef, plane, r, c, pri_str, sec_str, damping, dir, mi_cols, mi_rows): i64 {
     var bd = dr_frame_bit_depth(curr);
     var coeff_shift = bd - 8;
@@ -21346,49 +21632,161 @@ fn av1_cdef_filter(curr, cdef, plane, r, c, pri_str, sec_str, damping, dir, mi_c
     var y0 = (r * 4) >> suby;
     var w = 8 >> subx;
     var h = 8 >> suby;
+    var tb = av1_cdef_tables();
     var scr = av1_cdef_scratch();
-    if (scr == 0) { return DR_ERR_OOM; }
-    var av = scr + AV1CDS_AV;
-    var g = scr + AV1CDS_G;
-    av1_cdef_geom(g, x0, y0, subx, suby, mi_cols, mi_rows);
+    if ((tb == 0) || (scr == 0)) { return DR_ERR_OOM; }
+    var cstride = dr_frame_plane_stride(curr, plane);
+    var pri_adj = 0;
+    if (pri_str != 0) { pri_adj = damping - dr_floor_log2(pri_str); if (pri_adj < 0) { pri_adj = 0; } }
+    var sec_adj = 0;
+    if (sec_str != 0) { sec_adj = damping - dr_floor_log2(sec_str); if (sec_adj < 0) { sec_adj = 0; } }
+    var taps = scr + AV1CDS_TAPS;
+    var k = 0;
+    while (k < 2) {
+        var q = 0;
+        while (q < 3) {
+            var d = dir;                       # q 0: primary, along dir
+            if (q == 1) { d = (dir + 6) & 7; } # q 1: secondary, dir - 2
+            if (q == 2) { d = (dir + 2) & 7; } # q 2: secondary, dir + 2
+            var dy = load64(tb + ((17 + (d * 4) + (k * 2)) * 8));
+            var dx = load64(tb + ((17 + (d * 4) + (k * 2) + 1) * 8));
+            var e = taps + ((((k * 3) + q)) * 48);
+            store64(e + 0, ((dy * cstride) + dx) * 2);
+            store64(e + 8, dy);
+            store64(e + 16, dx);
+            if (q == 0) {
+                store64(e + 24, load64(tb + ((9 + (tap * 2) + k) * 8)));
+                store64(e + 32, pri_str);
+                store64(e + 40, pri_adj);
+            } else {
+                store64(e + 24, load64(tb + ((13 + (tap * 2) + k) * 8)));
+                store64(e + 32, sec_str);
+                store64(e + 40, sec_adj);
+            }
+            q = q + 1;
+        }
+        k = k + 1;
+    }
+    var xend = (mi_cols * 4) >> subx;
+    var yend = (mi_rows * 4) >> suby;
+    var interior = 0;
+    if ((x0 >= 2) && (y0 >= 2) && ((x0 + w + 2) <= xend) && ((y0 + h + 2) <= yend)) { interior = 1; }
+    var crow = dr_frame_plane_ptr(curr, plane) + (((y0 * cstride) + x0) * 2);
+    var dstride = dr_frame_plane_stride(cdef, plane) * 2;
+    var drow = dr_frame_plane_ptr(cdef, plane) + (y0 * dstride) + (x0 * 2);
+    var tend = taps + (6 * 48);
+    if (interior != 0) { return av1_cdef_filter_interior(crow, drow, cstride * 2, dstride, w, h, taps, tend); }
     var i = 0;
     while (i < h) {
         var j = 0;
         while (j < w) {
+            var px = crow + (j * 2);
+            var x = load16(px);
             var sum = 0;
-            var x = dr_frame_get(curr, plane, x0 + j, y0 + i);
             var mx = x;
             var mn = x;
-            var k = 0;
-            while (k < 2) {
-                var sign = 0 - 1;
-                while (sign <= 1) {
-                    var pp = av1_cdef_get_at(curr, plane, g, i, j, dir, k, sign, av);
-                    if (load64(av)) {
-                        sum = sum + (av1_cdef_pri_tap(tap, k) * av1_cdef_constrain(pp - x, pri_str, damping));
-                        mx = av1_max(pp, mx);
-                        mn = av1_min(pp, mn);
+            var e2 = taps;
+            while (e2 < tend) {
+                var off = load64(e2);
+                var thr = load64(e2 + 32);
+                var adj = load64(e2 + 40);
+                var wt = load64(e2 + 24);
+                var sgn = 0;
+                while (sgn < 2) {
+                    var ok = interior;
+                    if (ok == 0) {
+                        var yy = (y0 + i) + load64(e2 + 8);
+                        var xx = (x0 + j) + load64(e2 + 16);
+                        if (sgn == 1) { yy = (y0 + i) - load64(e2 + 8); xx = (x0 + j) - load64(e2 + 16); }
+                        if ((yy >= 0) && (yy < yend) && (xx >= 0) && (xx < xend)) { ok = 1; }
                     }
-                    var doff = 0 - 2;
-                    while (doff <= 2) {
-                        var sdir = (dir + doff) & 7;
-                        var ss = av1_cdef_get_at(curr, plane, g, i, j, sdir, k, sign, av);
-                        if (load64(av)) {
-                            sum = sum + (av1_cdef_sec_tap(tap, k) * av1_cdef_constrain(ss - x, sec_str, damping));
-                            mx = av1_max(ss, mx);
-                            mn = av1_min(ss, mn);
+                    if (ok != 0) {
+                        var pv = 0;
+                        if (sgn == 0) { pv = load16(px + off); } else { pv = load16(px - off); }
+                        if (pv > mx) { mx = pv; }
+                        if (pv < mn) { mn = pv; }
+                        if (thr != 0) {
+                            var df = pv - x;
+                            var ad = df;
+                            if (df < 0) { ad = 0 - df; }
+                            var cv = thr - (ad >> adj);
+                            if (cv < 0) { cv = 0; }
+                            if (cv > ad) { cv = ad; }
+                            if (df < 0) { cv = 0 - cv; }
+                            sum = sum + (wt * cv);
                         }
-                        doff = doff + 4;
                     }
-                    sign = sign + 2;
+                    sgn = sgn + 1;
                 }
-                k = k + 1;
+                e2 = e2 + 48;
             }
             var neg = 0;
             if (sum < 0) { neg = 1; }
-            dr_frame_set(cdef, plane, x0 + j, y0 + i, av1_clip3(mn, mx, x + ((8 + sum - neg) >>> 4)));
+            var y = x + ((8 + sum - neg) >>> 4);
+            if (y < mn) { y = mn; }
+            if (y > mx) { y = mx; }
+            store16(drow + (j * 2), y);
             j = j + 1;
         }
+        crow = crow + (cstride * 2);
+        drow = drow + dstride;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# the filter's sample loop for a block whose every tap is inside the filter region (no CdefAvailable test): both
+# signs of each tap pair written out, the constrain inline. crow / drow: the block's first source / output row.
+fn av1_cdef_filter_interior(crow, drow, cs, ds, w, h, taps, tend): i64 {
+    var i = 0;
+    while (i < h) {
+        var j = 0;
+        while (j < w) {
+            var px = crow + (j * 2);
+            var x = load16(px);
+            var sum = 0;
+            var mx = x;
+            var mn = x;
+            var e = taps;
+            while (e < tend) {
+                var off = load64(e);
+                var thr = load64(e + 32);
+                var pa = load16(px + off);
+                var pb = load16(px - off);
+                if (pa > mx) { mx = pa; }
+                if (pa < mn) { mn = pa; }
+                if (pb > mx) { mx = pb; }
+                if (pb < mn) { mn = pb; }
+                if (thr != 0) {
+                    var adj = load64(e + 40);
+                    var df = pa - x;
+                    var ad = df;
+                    if (df < 0) { ad = 0 - df; }
+                    var cv = thr - (ad >> adj);
+                    if (cv < 0) { cv = 0; }
+                    if (cv > ad) { cv = ad; }
+                    if (df < 0) { cv = 0 - cv; }
+                    var df2 = pb - x;
+                    var ad2 = df2;
+                    if (df2 < 0) { ad2 = 0 - df2; }
+                    var cv2 = thr - (ad2 >> adj);
+                    if (cv2 < 0) { cv2 = 0; }
+                    if (cv2 > ad2) { cv2 = ad2; }
+                    if (df2 < 0) { cv2 = 0 - cv2; }
+                    sum = sum + (load64(e + 24) * (cv + cv2));
+                }
+                e = e + 48;
+            }
+            var neg = 0;
+            if (sum < 0) { neg = 1; }
+            var y = x + ((8 + sum - neg) >>> 4);
+            if (y < mn) { y = mn; }
+            if (y > mx) { y = mx; }
+            store16(drow + (j * 2), y);
+            j = j + 1;
+        }
+        crow = crow + cs;
+        drow = drow + ds;
         i = i + 1;
     }
     return 0;
@@ -21406,7 +21804,8 @@ fn av1_cdef_filter(curr, cdef, plane, r, c, pri_str, sec_str, damping, dir, mi_c
 # exceed FrameWidth/Height on non-mult-of-8 frames. Returns 1 iff every plane of
 # `frame` can be addressed over that range within plane_w/h + border. The process
 # rejects (never OOBs) when this fails. Negative tap offsets can't underflow: the
-# filter's is_inside gate rejects them before any get/set (see av1_cdef_get_at).
+# filter's region test rejects them before any read (av1_cdef_filter; the interior path only runs on a block
+# whose every tap is inside).
 fn av1_cdef_coverage_ok(frame, mi_cols, mi_rows): i64 {
     var np = dr_frame_num_planes(frame);
     var p = 0;
@@ -21433,6 +21832,24 @@ fn av1_cdef_frame_new(curr, out_err): i64 {
       dr_frame_bit_depth(curr), b, out_err);
 }
 
+# copy the w x h rectangle at plane (x, y) from curr to cdef, a row at a time (w * 2 bytes: 8 or 16, whole words)
+fn av1_cdef_copy_rect(curr, cdef, plane, x, y, w, h): i64 {
+    var ss = dr_frame_plane_stride(curr, plane) * 2;
+    var ds = dr_frame_plane_stride(cdef, plane) * 2;
+    var sp = dr_frame_plane_ptr(curr, plane) + (y * ss) + (x * 2);
+    var dp = dr_frame_plane_ptr(cdef, plane) + (y * ds) + (x * 2);
+    var nb = w * 2;
+    var i = 0;
+    while (i < h) {
+        var b = 0;
+        while (b < nb) { store64(dp + b, load64(sp + b)); b = b + 8; }
+        sp = sp + ss;
+        dp = dp + ds;
+        i = i + 1;
+    }
+    return 0;
+}
+
 # CDEF block process (7.15.1) for the 8x8 luma block at MI (r, c) with parameter
 # set `idx` (-1 => copy only). Copies curr->cdef for the block, then (if idx>=0
 # and the four 4x4 sub-blocks are not all skipped) runs the direction search and
@@ -21448,26 +21865,10 @@ fn av1_cdef_block(curr, cdef, fh, tile, r, c, idx): i64 {
     var end_y = start_y + 8;
     var start_x = c * 4;
     var end_x = start_x + 8;
-    var y = start_y;
-    while (y < end_y) {
-        var x = start_x;
-        while (x < end_x) { dr_frame_set(cdef, 0, x, y, dr_frame_get(curr, 0, x, y)); x = x + 1; }
-        y = y + 1;
-    }
+    av1_cdef_copy_rect(curr, cdef, 0, start_x, start_y, 8, 8);
     if (np > 1) {
-        var cy = start_y >> suby;
-        var cey = end_y >> suby;
-        var csx = start_x >> subx;
-        var cex = end_x >> subx;
-        while (cy < cey) {
-            var cx = csx;
-            while (cx < cex) {
-                dr_frame_set(cdef, 1, cx, cy, dr_frame_get(curr, 1, cx, cy));
-                dr_frame_set(cdef, 2, cx, cy, dr_frame_get(curr, 2, cx, cy));
-                cx = cx + 1;
-            }
-            cy = cy + 1;
-        }
+        av1_cdef_copy_rect(curr, cdef, 1, start_x >> subx, start_y >> suby, 8 >> subx, 8 >> suby);
+        av1_cdef_copy_rect(curr, cdef, 2, start_x >> subx, start_y >> suby, 8 >> subx, 8 >> suby);
     }
     # idx == -1 (no filter) OR an out-of-range idx => copy-through only. Never
     # index the fh CDEF strength arrays (8 entries; 2^cdef_bits <= 8) with an
@@ -21480,13 +21881,25 @@ fn av1_cdef_block(curr, cdef, fh, tile, r, c, idx): i64 {
     if (skip) { skip = av1_grid_get(tile, AV1TILE_SKIPS, r, c + 1); }
     if (skip) { skip = av1_grid_get(tile, AV1TILE_SKIPS, r + 1, c + 1); }
     if (skip) { return 0; }
+    # 0.8.12: work that cannot change the output is skipped. Both strengths 0 make 7.15.3 the identity (constrain is
+    # 0, so x + ((8 + 0) >> 4) = x, inside [min, max]); and the direction search feeds only a nonzero primary
+    # strength (dir = 0 and priStr stays 0 otherwise), so with both primaries 0 it is not run.
+    var ypri = av1_fh_cdef_y_pri(fh, idx);
+    var uvpri = 0;
+    var uvsec = 0;
+    if (np > 1) { uvpri = av1_fh_cdef_uv_pri(fh, idx); uvsec = av1_fh_cdef_uv_sec(fh, idx); }
+    if ((ypri == 0) && (av1_fh_cdef_y_sec(fh, idx) == 0) && (uvpri == 0) && (uvsec == 0)) { return 0; }
     var coeff_shift = dr_frame_bit_depth(curr) - 8;
     var scr = av1_cdef_scratch();
     if (scr == 0) { return DR_ERR_OOM; }
     var dv = scr + AV1CDS_DV;
-    av1_cdef_direction(curr, r, c, dv);
-    var ydir = load64(dv + 0);
-    var var_v = load64(dv + 8);
+    var ydir = 0;
+    var var_v = 0;
+    if ((ypri != 0) || (uvpri != 0)) {
+        av1_cdef_direction(curr, r, c, dv);
+        ydir = load64(dv + 0);
+        var_v = load64(dv + 8);
+    }
     var damping = av1_fh_cdef_damping(fh);
     # --- luma (plane 0): var-scaled primary strength (7.15.1 steps 1-7) ---
     var pri = av1_fh_cdef_y_pri(fh, idx) << coeff_shift;
@@ -33535,7 +33948,7 @@ fn av1_tables_init(): i64 {
     if ((av1_cdef_scratch() == 0) || (av1_lf_scratch() == 0) || (av1_lr_scratch() == 0)
       || (av1_part_synth_scratch() == 0) || (av1_segid_scratch() == 0) || (av1_pal_scratch() == 0)
       || (av1_ftx_scratch() == 0) || (av1_ftx_shift_table() == 0) || (av1_coeffs_enc_scratch() == 0)
-      || (av1_tx_dq_scratch() == 0)) {
+      || (av1_tx_dq_scratch() == 0) || (av1_itx_scratch() == 0)) {
         return DR_ERR_OOM;
     }
     return DR_OK;

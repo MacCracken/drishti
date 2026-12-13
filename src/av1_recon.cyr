@@ -110,10 +110,13 @@ fn av1_reconstruct_qm(frame, plane, x, y, tx_size, tx_type, lossless, quant, q_d
     # (0.8.3's superblock-grid overflow wrote up to 16 rows past a plane this way).
     if (dr_frame_block_inside(frame, plane, x, y, w, h) == 0) { return DR_ERR_BOUNDS; }
 
-    var dequant = dr_alloc(w * h * 8);
-    var residual = dr_alloc(w * h * 8);
-    if ((dequant == 0) || (residual == 0)) { return DR_ERR_OOM; }
-    memset(dequant, 0, w * h * 8);
+    # dequant / residual are the inverse transform's persistent scratch (0.8.12), not two zeroed allocations per
+    # block plus a byte-loop memset: av1_dequant_block writes every coefficient the transform reads (the top-left
+    # min(32, w) x min(32, h)), and the transform writes all of residual.
+    var scr = av1_itx_scratch();
+    if (scr == 0) { return DR_ERR_OOM; }
+    var dequant = scr + AV1ITXS_DQ;
+    var residual = scr + AV1ITXS_RES;
 
     # Step 1: dequantize the tw x th coefficients into dequant[i*w + j].
     av1_dequant_block(quant, dequant, tx_size, q_dc, q_ac, qm, bit_depth);
@@ -125,17 +128,23 @@ fn av1_reconstruct_qm(frame, plane, x, y, tx_size, tx_type, lossless, quant, q_d
     # Step 3: flip + add residual onto the prediction, clamp to the range.
     var flip_ud = av1_recon_flip_ud(tx_type);
     var flip_lr = av1_recon_flip_lr(tx_type);
+    var pmax = (1 << bit_depth) - 1;
+    var fs = dr_frame_plane_stride(frame, plane) * 2;
+    var fbase = dr_frame_plane_ptr(frame, plane) + (y * fs) + (x * 2);
     var i = 0;
     while (i < h) {
+        var yy = i;
+        if (flip_ud) { yy = h - i - 1; }
+        var frow = fbase + (yy * fs);
+        var rrow = residual + ((i * w) * 8);
         var j2 = 0;
         while (j2 < w) {
             var xx = j2;
             if (flip_lr) { xx = w - j2 - 1; }
-            var yy = i;
-            if (flip_ud) { yy = h - i - 1; }
-            var cur = dr_frame_get(frame, plane, x + xx, y + yy);
-            var res = load64(residual + (((i * w) + j2) * 8));
-            dr_frame_set(frame, plane, x + xx, y + yy, dr_clip1(cur + res, bit_depth));
+            var v = load16(frow + (xx * 2)) + load64(rrow + (j2 * 8));
+            if (v < 0) { v = 0; }
+            if (v > pmax) { v = pmax; }
+            store16(frow + (xx * 2), v);
             j2 = j2 + 1;
         }
         i = i + 1;

@@ -1,21 +1,68 @@
 # tests/av1_cdef.tcyr — AV1 CDEF kernels (spec 7.15.2 direction + 7.15.3 filter).
-# The `constrain` non-linearity + direction/variance search by arithmetic
-# known-answers, and the tap filter by a hand-computed deringing case. The
-# direction/filter references were computed by an independent Python model of
-# 7.15.2/7.15.3 (kept in the commit notes), cross-checked field-by-field.
+# The direction/variance search by arithmetic known-answers, the tap filter by a
+# hand-computed deringing case and by scripts/refs/loopfilters_ref.py's port of
+# 7.15.3 (constrain, the region test, both tap parities, every format), and the
+# block / frame process.
 include "src/main.cyr"
 include "src/av1_cdef.cyr"
 
-# ---- constrain (7.15.3) ----
-fn test_constrain() {
-    # thr=8, dampingAdj = max(0, 3 - floorlog2(8)=3) = 0: 8-(10>>0) = -2 -> clip 0.
-    assert_eq(av1_cdef_constrain(10, 8, 3), 0, "constrain 10,8,3 saturates to 0");
-    assert_eq(av1_cdef_constrain(0 - 10, 8, 3), 0, "constrain -10,8,3 -> 0 (sign*0)");
-    # threshold 0 -> always 0.
-    assert_eq(av1_cdef_constrain(5, 0, 3), 0, "constrain thr=0 -> 0");
-    # thr=16, dampingAdj=0: 16-(3>>0)=13, clip3(0,3,13)=3, sign +.
-    assert_eq(av1_cdef_constrain(3, 16, 4), 3, "constrain 3,16,4 -> 3");
-    assert_eq(av1_cdef_constrain(0 - 3, 16, 4), 0 - 3, "constrain -3,16,4 -> -3");
+# ---- the filter (7.15.3) against scripts/refs/loopfilters_ref.py --cdef, a port of the spec text ----
+# A 64x64 frame whose plane holds the port's texture tex(seed, x, y, bd) (smooth gradients, a ripple and sparse
+# spikes, so constrain both passes differences through and saturates them); the block's output is reduced to the
+# port's digest, sum over the block of (i * w + j + 1) * out, plus its first and last samples. The cases reach
+# both of av1_cdef_filter's paths (av1_cdef_filter_interior, every tap inside; and the per-tap region test at the
+# frame's top-left, bottom-right with MiCols / MiRows short of the frame, and left / bottom chroma edges), both
+# tap parities ((priStr >> coeffShift) & 1), a zero primary strength, the identity (both strengths 0), and every
+# chroma format at 8, 10 and 12 bits.
+fn cdef_tex(seed, x, y, bd): i64 {
+    var v = 60 + ((((x * 37) + (y * 91)) + ((seed * 53) + ((((x * y) + seed) % 23) * 13))) % 97);
+    if (((((x * 7) + (y * 3)) + seed) % 29) == 0) { v = v + 90; }
+    return (v << (bd - 8)) + (((x + (2 * y)) + seed) % (1 << (bd - 8)));
+}
+fn cdef_ref_case(name, bd, subx, suby, plane, r, c, pri, sec, damping, dir, mic, mir, seed, dig, first, last): i64 {
+    var oe = alloc(8);
+    var curr = dr_frame_new(64, 64, 3, subx, suby, bd, 8, oe);
+    var cdef = dr_frame_new(64, 64, 3, subx, suby, bd, 8, oe);
+    var pw = dr_frame_plane_width(curr, plane);
+    var ph = dr_frame_plane_height(curr, plane);
+    var y = 0;
+    while (y < ph) {
+        var x = 0;
+        while (x < pw) { dr_frame_set(curr, plane, x, y, cdef_tex(seed + (10 * plane), x, y, bd)); x = x + 1; }
+        y = y + 1;
+    }
+    assert_eq(av1_cdef_filter(curr, cdef, plane, r, c, pri, sec, damping, dir, mic, mir), 0, name);
+    var sx = 0;
+    var sy = 0;
+    if (plane > 0) { sx = subx; sy = suby; }
+    var x0 = (c * 4) >> sx;
+    var y0 = (r * 4) >> sy;
+    var w = 8 >> sx;
+    var h = 8 >> sy;
+    var d = 0;
+    var i = 0;
+    while (i < h) {
+        var j = 0;
+        while (j < w) { d = d + ((((i * w) + j) + 1) * dr_frame_get(cdef, plane, x0 + j, y0 + i)); j = j + 1; }
+        i = i + 1;
+    }
+    assert_eq(d, dig, name);
+    assert_eq(dr_frame_get(cdef, plane, x0, y0), first, name);
+    assert_eq(dr_frame_get(cdef, plane, (x0 + w) - 1, (y0 + h) - 1), last, name);
+    return 0;
+}
+fn test_filter_ref() {
+    cdef_ref_case("luma interior", 8, 1, 1, 0, 6, 4, 12, 4, 6, 2, 16, 16, 1, 231509, 107, 112);
+    cdef_ref_case("luma top-left", 8, 1, 1, 0, 0, 0, 10, 2, 5, 7, 16, 16, 2, 224290, 93, 63);
+    cdef_ref_case("luma bottom-right", 8, 1, 1, 0, 12, 14, 9, 1, 4, 4, 15, 13, 3, 229324, 64, 216);
+    cdef_ref_case("luma strong", 8, 1, 1, 0, 8, 8, 15, 4, 3, 1, 16, 16, 4, 229469, 115, 117);
+    cdef_ref_case("luma secondary only", 8, 1, 1, 0, 4, 10, 0, 4, 6, 6, 16, 16, 5, 237382, 74, 147);
+    cdef_ref_case("luma identity", 8, 1, 1, 0, 4, 6, 0, 0, 6, 3, 16, 16, 6, 240869, 98, 107);
+    cdef_ref_case("b10 420 u interior", 10, 1, 1, 1, 4, 6, 20, 8, 6, 5, 16, 16, 7, 58788, 313, 299);
+    cdef_ref_case("b10 420 v bottom-left", 10, 1, 1, 2, 14, 0, 36, 4, 7, 0, 16, 16, 8, 59235, 333, 366);
+    cdef_ref_case("b12 422 v interior", 12, 1, 0, 2, 2, 2, 64, 16, 8, 3, 16, 16, 9, 937912, 2333, 1170);
+    cdef_ref_case("b12 422 u left", 12, 1, 0, 1, 6, 0, 52, 32, 9, 6, 16, 16, 10, 1032162, 1156, 2453);
+    cdef_ref_case("b10 444 u interior", 10, 0, 0, 1, 6, 6, 28, 8, 6, 7, 16, 16, 11, 928343, 637, 442);
     return 0;
 }
 
@@ -271,7 +318,7 @@ fn test_process_null_frame() {
 fn main() {
     alloc_init();
     test_group("cdef constrain");
-    test_constrain();
+    test_filter_ref();
     test_group("cdef direction search");
     test_direction_flat();
     test_direction_hgrad();

@@ -4,6 +4,80 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — 0.8.12 bite 1: the loop filters and the inverse transform, three to four times faster, held to the spec
+
+**0.8.12 is past AV1's dozen (0.8.0–0.8.11), by the user's decision (2026-12-12):** a final P(-1) pass over the
+closed AV1 line before the H.264 arc — the first-party standard's audit, hardening, refactor and optimization sweep,
+with its repairs. It changes no stream drishti decodes or codes.
+
+The audit (seven auditors, each in a worktree of its own, one per surface: stream parse and the decoder API,
+block-level decode, reconstruction and the post-filters, the encoder and its API, the shared core and the other
+families' parsers, refactor and test quality, and measured optimization; then two verifiers that tried to refute every
+finding) reported 88 findings, all confirmed: 1 critical, 5 high, 20 medium, 62 low. `docs/audit/2026-12-12-audit.md`
+lists them with their outcomes. This bite is the measured optimization's first part and the post-filter findings.
+
+**The profile.** `scripts/profile.py` (new) samples a program the way perf would, with no perf on the machine and no
+symbols in the binary: it starts the program as its child, seizes it with ptrace, interrupts it every few
+milliseconds, walks the frame-pointer chain and names each address from the compiler's `CYRIUS_SYMS` map. On the
+natural 352x288 stream the loop filters were 77% of decode time: loop restoration 38% and CDEF 33%, nearly all of it
+function calls made per sample and per tap (`av1_lr_get_source_sample`, `dr_frame_get`, `av1_cdef_get_at`, `av1_min`
+/ `av1_max`), and the deblocker 5%.
+
+**The rewrites**, each exact (the same integers in the same places):
+- **CDEF** (`av1_cdef_filter`): the six tap pairs of a block (offset, weight, threshold and constrain's dampingAdj)
+  computed once a block instead of per sample; constrain, Min / Max and the clip written out inline; the region test
+  of `cdef_get_at` as a row and column bound, skipped for a block whose every tap is inside
+  (`av1_cdef_filter_interior`). The direction search and the 8x8 copy through row pointers. A block whose four
+  strengths are 0 is not filtered (7.15.3 is then the identity), and the direction search runs only for a nonzero
+  primary strength (the audit's RECON-8).
+- **Loop restoration** (`av1_lr_process`): a stripe x restoration-unit REGION a call where the spec walks 4x4 blocks
+  (exact: a sample's result depends only on its stripe and unit, which a region shares; the spec says so of larger
+  blocks); the 7.17.6 window fetched once a region, with each row's stripe routing and clamp resolved once; the box
+  filter's sums from integral images, a2 from a 256-entry table, pass 0 computing only the odd rows it weighs; the
+  Wiener taps unrolled; the initial copy a row at a time.
+- **The inverse transform** (`av1_inverse_transform_2d`, `av1_reconstruct_qm`): a persistent scratch (T, the
+  permutation copy, a bit-reversal table, the dequant and residual blocks) instead of allocations per block; the
+  cosine fold resolved into a 256-entry table; an all-zero coefficient row written as zeros untransformed; the
+  intermediate clamp applied as each row is stored; the residual added through row pointers. The encoder's forward
+  transform shares the bit-reversal table and copies a word at a time.
+- **Deblocking** (`av1_lf_sample`): the filter mask, the narrow and both wide filters written out over one pointer
+  step along the line, returning as soon as filterMask is 0.
+
+**Measured** (instructions retired, `perf_event_open`: exact from run to run on a loaded machine): decoding the three
+natural 352x288 streams of `docs/benchmarks.md` takes 3.58x fewer instructions (aomenc's stream), 3.88x (rav1e's) and
+2.93x (SVT-AV1's); the transforms cut the encoder's by 1.4x (deciding nothing) to 1.7x (a key frame deciding its
+modes). `docs/benchmarks.md` is re-measured at the cut.
+
+**Held to the spec.** The rewritten functions had been pinned through helpers the decoder no longer calls, so the
+suites now drive the production entry points against three new spec-literal ports, each transcribed from the spec
+text: `scripts/refs/loopfilters_ref.py` (the deblocking sample filter's every branch at 8, 10 and 12 bits, 16 lines
+in both directions; CDEF's filter on 11 blocks covering both paths, both tap parities and every chroma format; the
+whole loop restoration process on four frames, 4:2:0 / 4:2:2 / 4:4:4 / monochrome, crossing stripes, units and the
+64-column split, with sentinels outside every plane) and `scripts/refs/itx_ref.py` (the 2D inverse transform at every
+size with every type the spec defines for it, at three bit depths, the lossless WHT, and both bounds of the
+intermediate clamp). `av1_lf_mask` / `_narrow` / `_wide`, `av1_cdef_get_at` / `_geom` / `_constrain` and the per-tap
+accessors, and `av1_lr_restore_block` are gone. Mutations: 43, 39 killed and 4 equivalent (the interior path
+disabled falls back to the general one; a mutated return value nothing reads; a test-only weakening; the cosine
+table's third quadrant, which no 1D transform reaches). Four of the 39 survived the first run and were test gaps,
+each closed by a new case: |q1 - q0| over the limit alone, chroma's 6-tap filterLen, a region writing a row past the
+plane (the sentinels), and the intermediate clamp's lower bound. The CDEF skip's chroma condition is held by the
+decode check below (a mutant mismatches from the second published vector on).
+
+**Guards** (the audit's RECON-4): `av1_lr_process` and `av1_deblock_pass` now refuse, with `DR_ERR_BOUNDS`, a frame
+that does not cover the geometry they filter, before a sample is touched, as CDEF's `av1_cdef_coverage_ok` already
+did. The row pointers made this matter: the per-sample accessors had been the only thing between a broken caller and
+a write past a plane. Not reachable from a stream (the frames and the parameters come from one header).
+
+Decoding is bit-exact: the 242 published vectors and 49 more streams (the conformance gate's reproducers, both
+large-scale tile streams, superres, film grain at 8 and 10 bits, every chroma format) against libaom's md5s.
+
+Gates: `make test` 61 suites, 41,265 assertions (+619: the reference cases), 772 s with the repair agents' worktrees
+loading the machine (each suite run with `CYRIUS_TEST_TIMEOUT=900`; the baseline run of 0.8.11 at the session's start,
+also loaded, had `av1_enc_comp` killed at the default 300 s — bite 5's item); `make fuzz` 7,434; lint, fmt-check, vet,
+version-check, `distlib --check` and bench OK; `dist/drishti.cyr` regenerated; all seven programs build; no function
+name defined twice. `make conformance` runs in full at the cut.
+
+
 ## [0.8.11] - 2026-12-07
 
 **AV1 closes: both lanes round-trip clean, documented, benchmarked and audited.** The last of the dozen releases

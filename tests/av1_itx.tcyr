@@ -240,7 +240,166 @@ fn test_2d_reject() {
     return 0;
 }
 
+# ---- the 2D inverse transform (7.13.3) against scripts/refs/itx_ref.py, a port of the spec text ----
+# Every transform size with every type the spec defines for it, at 8, 10 and 12 bits, and the lossless WHT; the
+# coefficients are the port's coef(): sparse and signed, a zero row every third row (the row pass's all-zero
+# shortcut, 0.8.12), and row 2 nonzero only in its last read column (the shortcut's scan must reach it). Each block
+# is reduced to sum ((i * w + j) % 251 + 1) * Residual[i][j]; a size's digests are summed weighted by (type + 1),
+# so a type confused with another shows.
+fn itx_coef(seed, i, j, bd, tw): i64 {
+    if ((i % 3) == 1) { return 0; }
+    if (i == 2) {
+        if (j == (tw - 1)) { return 700; }
+        return 0;
+    }
+    var hsh = ((((i * 131) + (j * 71)) + (seed * 29)) + (((((i * j) + seed) % 13)) * 17)) % 101;
+    if (hsh < 55) { return 0; }
+    return (((((hsh * 37) + (i * 3)) + j) % (1 << (bd + 2)))) - (1 << (bd + 1));
+}
+fn itx_ref_digest(tx, t, bd, lossless): i64 {
+    var w = 1 << av1_tx_width_log2(tx);
+    var h = 1 << av1_tx_height_log2(tx);
+    var tw = w;
+    if (tw > 32) { tw = 32; }
+    var th = h;
+    if (th > 32) { th = 32; }
+    var seed = ((tx * 16) + t) + bd;
+    var dq = alloc(w * h * 8);   # w * h i64
+    var res = alloc(w * h * 8);  # w * h i64
+    var i = 0;
+    while (i < h) {
+        var j = 0;
+        while (j < w) {
+            var v = 0;
+            if ((i < th) && (j < tw)) { v = itx_coef(seed, i, j, bd, tw); }
+            store64(dq + (((i * w) + j) * 8), v);
+            store64(res + (((i * w) + j) * 8), 12345);   # poison: every residual must be written
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if (av1_inverse_transform_2d(dq, res, tx, t, lossless, bd) != DR_OK) { return 0 - 1; }
+    var d = 0;
+    i = 0;
+    while (i < h) {
+        var j2 = 0;
+        while (j2 < w) {
+            d = d + (((((i * w) + j2) % 251) + 1) * load64(res + (((i * w) + j2) * 8)));
+            j2 = j2 + 1;
+        }
+        i = i + 1;
+    }
+    return d;
+}
+fn itx_ref_row(tx, bd, mask, want): i64 {
+    var s = 0;
+    var t = 0;
+    while (t < 16) {
+        if (((mask >> t) & 1) != 0) { s = s + ((t + 1) * itx_ref_digest(tx, t, bd, 0)); }
+        t = t + 1;
+    }
+    assert_eq(s, want, "2D inverse transform digest (tx size, bit depth) against itx_ref.py");
+    return 0;
+}
+# the intermediate clamp's fixture (itx_ref.py coef_big): an identity row whose output passes
+# +-(1 << (colClampRange - 1)) both ways, beside values inside it so the digest cannot cancel
+fn itx_coef_big(i, j, bd): i64 {
+    var cc = bd + 6;
+    if (cc < 16) { cc = 16; }
+    var v = 1 << (cc - 1);
+    if (((i + j) & 1) != 0) {
+        if ((i % 2) == 0) { return v + (37 * i); }
+        return 0 - (v + (53 * j));
+    }
+    return 0 - (100 * ((i + (2 * j)) + 1));
+}
+fn itx_ref_digest_big(tx, t, bd): i64 {
+    var w = 1 << av1_tx_width_log2(tx);
+    var h = 1 << av1_tx_height_log2(tx);
+    var dq = alloc(w * h * 8);   # w * h i64
+    var res = alloc(w * h * 8);  # w * h i64
+    var i = 0;
+    while (i < h) {
+        var j = 0;
+        while (j < w) { store64(dq + (((i * w) + j) * 8), itx_coef_big(i, j, bd)); j = j + 1; }
+        i = i + 1;
+    }
+    if (av1_inverse_transform_2d(dq, res, tx, t, 0, bd) != DR_OK) { return 0 - 1; }
+    var d = 0;
+    i = 0;
+    while (i < (w * h)) { d = d + (((i % 251) + 1) * load64(res + (i * 8))); i = i + 1; }
+    return d;
+}
+fn test_itx_2d_ref() {
+    assert_eq(itx_ref_digest_big(0, 9, 8), 0 - 40390, "the intermediate clamp, both bounds");
+    assert_eq(itx_ref_digest_big(0, 9, 12), 0 - 144670, "the intermediate clamp, both bounds");
+    assert_eq(itx_ref_digest_big(5, 11, 10), 0 - 644515, "the intermediate clamp, both bounds");
+    assert_eq(itx_ref_digest_big(6, 9, 8), 0 - 198476, "the intermediate clamp, both bounds");
+    itx_ref_row(0, 8, 65535, 0 - 30847);
+    itx_ref_row(1, 8, 65535, 0 - 193160);
+    itx_ref_row(2, 8, 65535, 0 - 5808662);
+    itx_ref_row(3, 8, 3585, 0 - 9256019);
+    itx_ref_row(4, 8, 1, 0 - 1774555);
+    itx_ref_row(5, 8, 65535, 0 - 110965);
+    itx_ref_row(6, 8, 65535, 0 - 39595);
+    itx_ref_row(7, 8, 65535, 0 - 1295226);
+    itx_ref_row(8, 8, 65535, 0 - 887541);
+    itx_ref_row(9, 8, 44581, 0 - 12399716);
+    itx_ref_row(10, 8, 24083, 0 - 8239655);
+    itx_ref_row(11, 8, 1025, 0 - 1597767);
+    itx_ref_row(12, 8, 2049, 0 - 9806501);
+    itx_ref_row(13, 8, 65535, 0 - 317441);
+    itx_ref_row(14, 8, 65535, 0 - 222276);
+    itx_ref_row(15, 8, 44581, 0 - 2241802);
+    itx_ref_row(16, 8, 24083, 0 - 2058052);
+    itx_ref_row(17, 8, 1061, 0 - 4475736);
+    itx_ref_row(18, 8, 2067, 217532);
+    assert_eq(itx_ref_digest(0, 0, 8, 1), 0 - 1466, "TX_4X4 lossless WHT");
+    itx_ref_row(0, 10, 65535, 265877);
+    itx_ref_row(1, 10, 65535, 4459338);
+    itx_ref_row(2, 10, 65535, 66725006);
+    itx_ref_row(3, 10, 3585, 112981226);
+    itx_ref_row(4, 10, 1, 2301283);
+    itx_ref_row(5, 10, 65535, 1089722);
+    itx_ref_row(6, 10, 65535, 1211188);
+    itx_ref_row(7, 10, 65535, 16392322);
+    itx_ref_row(8, 10, 65535, 13676723);
+    itx_ref_row(9, 10, 44581, 134681079);
+    itx_ref_row(10, 10, 24083, 94792448);
+    itx_ref_row(11, 10, 1025, 51192119);
+    itx_ref_row(12, 10, 2049, 59907836);
+    itx_ref_row(13, 10, 65535, 3916957);
+    itx_ref_row(14, 10, 65535, 4567671);
+    itx_ref_row(15, 10, 44581, 42062166);
+    itx_ref_row(16, 10, 24083, 33840824);
+    itx_ref_row(17, 10, 1061, 21261600);
+    itx_ref_row(18, 10, 2067, 17913217);
+    assert_eq(itx_ref_digest(0, 0, 10, 1), 0 - 71, "TX_4X4 lossless WHT");
+    itx_ref_row(0, 12, 65535, 0 - 1999602);
+    itx_ref_row(1, 12, 65535, 0 - 27838144);
+    itx_ref_row(2, 12, 65535, 0 - 413303318);
+    itx_ref_row(3, 12, 3585, 0 - 665267418);
+    itx_ref_row(4, 12, 1, 0 - 15669801);
+    itx_ref_row(5, 12, 65535, 0 - 6839276);
+    itx_ref_row(6, 12, 65535, 0 - 7245461);
+    itx_ref_row(7, 12, 65535, 0 - 110532810);
+    itx_ref_row(8, 12, 65535, 0 - 83507805);
+    itx_ref_row(9, 12, 44581, 0 - 806085267);
+    itx_ref_row(10, 12, 24083, 0 - 574082724);
+    itx_ref_row(11, 12, 1025, 0 - 286062122);
+    itx_ref_row(12, 12, 2049, 0 - 346596968);
+    itx_ref_row(13, 12, 65535, 0 - 27253793);
+    itx_ref_row(14, 12, 65535, 0 - 30678981);
+    itx_ref_row(15, 12, 44581, 0 - 260057821);
+    itx_ref_row(16, 12, 24083, 0 - 213035077);
+    itx_ref_row(17, 12, 1061, 0 - 117486655);
+    itx_ref_row(18, 12, 2067, 0 - 112233739);
+    assert_eq(itx_ref_digest(0, 0, 12, 1), 2991, "TX_4X4 lossless WHT");
+    return 0;
+}
+
 fn main() {
+    test_itx_2d_ref();
     alloc_init();
     test_group("itx primitives");
     test_round2();

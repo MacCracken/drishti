@@ -67,38 +67,22 @@ fn av1_cdef_tables(): i64 {
     return t;
 }
 fn av1_cdef_div(i): i64 { return load64(av1_cdef_tables() + (i * 8)); }
-fn av1_cdef_pri_tap(s, k): i64 { return load64(av1_cdef_tables() + ((9 + (s * 2) + k) * 8)); }
-fn av1_cdef_sec_tap(s, k): i64 { return load64(av1_cdef_tables() + ((13 + (s * 2) + k) * 8)); }
-fn av1_cdef_dir_dy(dir, k): i64 { return load64(av1_cdef_tables() + ((17 + (dir * 4) + (k * 2)) * 8)); }
-fn av1_cdef_dir_dx(dir, k): i64 { return load64(av1_cdef_tables() + ((17 + (dir * 4) + (k * 2) + 1) * 8)); }
 fn av1_cdef_uv_dir(subx, suby, ydir): i64 {
     return load64(av1_cdef_tables() + ((49 + (((subx * 2) + suby) * 8) + ydir) * 8));
 }
 
-# constrain (7.15.3): the CDEF non-linearity — clamp the tap difference toward 0
-# by the threshold, damped by dampingAdj.
-fn av1_cdef_constrain(diff, threshold, damping): i64 {
-    if (threshold == 0) { return 0; }
-    var damping_adj = av1_max(0, damping - dr_floor_log2(threshold));
-    var sign = 1;
-    if (diff < 0) { sign = 0 - 1; }
-    var ad = av1_iabs(diff);
-    return sign * av1_clip3(0, ad, threshold - (ad >> damping_adj));
-}
-
 # ================================================================
 # Persistent CDEF scratch (0.8.5): one arena block reused by every call — partial[8][15] + cost[8] for the
-# direction search, the filter's 6-entry tap geometry + its 1-entry availability flag, and the block's
-# {yDir, var} pair. These were per-call allocations on the per-8x8 path: the arena grew with every block
-# (the 0.7.60 lesson) and every block was an unchecked OOM site. av1_tables_init builds it before any tile.
+# direction search, the block's {yDir, var} pair, and (0.8.12) the filter's six tap pairs. These were per-call
+# allocations on the per-8x8 path: the arena grew with every block (the 0.7.60 lesson) and every block was an
+# unchecked OOM site. av1_tables_init builds it before any tile.
 # ================================================================
 enum Av1CdefScratch {
     AV1CDS_PARTIAL = 0;      # partial[8][15]
     AV1CDS_COST    = 960;    # cost[8]
-    AV1CDS_AV      = 1024;   # the filter's CdefAvailable flag
-    AV1CDS_G       = 1032;   # the filter's 6-entry geometry (av1_cdef_geom)
-    AV1CDS_DV      = 1080;   # the block's {yDir, var}
-    AV1CDS_SIZE    = 1096;   # bytes
+    AV1CDS_DV      = 1024;   # the block's {yDir, var}
+    AV1CDS_TAPS    = 1040;   # the filter's 6 tap pairs: {offset, dy, dx, weight, threshold, damping adj} each, 48 B
+    AV1CDS_SIZE    = 1328;   # bytes
 }
 var Av1_CdefScratch = 0;
 fn av1_cdef_scratch(): i64 {
@@ -123,11 +107,14 @@ fn av1_cdef_direction(frame, r, c, out): i64 {
     while (ci < 8) { store64(cost + (ci * 8), 0); ci = ci + 1; }
     var x0 = c << 2;
     var y0 = r << 2;
+    var dsh = bd - 8;
+    var dstride = dr_frame_plane_stride(frame, 0) * 2;           # bytes
+    var drow = dr_frame_plane_ptr(frame, 0) + (y0 * dstride) + (x0 * 2);
     var i = 0;
     while (i < 8) {
         var j = 0;
         while (j < 8) {
-            var x = (dr_frame_get(frame, 0, x0 + j, y0 + i) >> (bd - 8)) - 128;
+            var x = (load16(drow + (j * 2)) >> dsh) - 128;
             store64(partial + ((0 * 15 + (i + j)) * 8), load64(partial + ((0 * 15 + (i + j)) * 8)) + x);
             store64(partial + ((1 * 15 + (i + (j / 2))) * 8), load64(partial + ((1 * 15 + (i + (j / 2))) * 8)) + x);
             store64(partial + ((2 * 15 + i) * 8), load64(partial + ((2 * 15 + i) * 8)) + x);
@@ -140,6 +127,7 @@ fn av1_cdef_direction(frame, r, c, out): i64 {
             store64(partial + ((7 * 15 + ((i / 2) + j)) * 8), load64(partial + ((7 * 15 + ((i / 2) + j)) * 8)) + x);
             j = j + 1;
         }
+        drow = drow + dstride;
         i = i + 1;
     }
     var pv = 0;
@@ -197,31 +185,18 @@ fn av1_cdef_direction(frame, r, c, out): i64 {
     return 0;
 }
 
-# cdef_get_at (7.15.3): fetch a sample from CurrFrame along direction dir at tap
-# k with the given sign; sets *out_avail per is_inside_filter_region (single
-# tile: candidateR in [0,MiRows), candidateC in [0,MiCols)). `g` bundles the
-# per-block geometry {x0, y0, subx, suby, mi_cols, mi_rows} (6 i64) so the two
-# call sites stay legible.
-fn av1_cdef_geom(g, x0, y0, subx, suby, mi_cols, mi_rows): i64 {
-    store64(g + 0, x0);   store64(g + 8, y0);   store64(g + 16, subx);
-    store64(g + 24, suby); store64(g + 32, mi_cols); store64(g + 40, mi_rows);
-    return 0;
-}
-fn av1_cdef_get_at(frame, plane, g, i, j, dir, k, sign, out_avail): i64 {
-    var y = load64(g + 8) + i + (sign * av1_cdef_dir_dy(dir, k));
-    var x = load64(g + 0) + j + (sign * av1_cdef_dir_dx(dir, k));
-    var cand_r = (y << load64(g + 24)) >> 2;
-    var cand_c = (x << load64(g + 16)) >> 2;
-    if ((cand_r >= 0) && (cand_r < load64(g + 40)) && (cand_c >= 0) && (cand_c < load64(g + 32))) {
-        store64(out_avail, 1);
-        return dr_frame_get(frame, plane, x, y);
-    }
-    store64(out_avail, 0);
-    return 0;
-}
-
 # CDEF filter process (7.15.3): filter the 8x8 (plane-scaled) block at MI (r, c),
 # reading curr and writing cdef. tapIdx = (pri_str >> coeffShift) & 1.
+#
+# The spec's per-tap work is hoisted out of the sample loop (0.8.12; the per-tap calls were a third of a decode).
+# Per block: the 6 tap pairs (k = 0, 1 x {dir, dir - 2, dir + 2}, both signs) as a byte offset from the centre
+# sample, with their weight, threshold and constrain's dampingAdj = Max(0, damping - FloorLog2(threshold));
+# constrain(diff, t, damping) = sign(diff) * Clip3(0, |diff|, t - (|diff| >> dampingAdj)) is written out inline.
+# cdef_get_at's is_inside_filter_region test (single tile: 0 <= candidateR < MiRows, likewise C) becomes 0 <= y <
+# (MiRows * 4) >> subY (likewise x), exact because (y << subY) >> 2 < MiRows <=> y << subY < MiRows * 4, and a
+# block whose every tap (|dy|, |dx| <= 2) is inside skips it (av1_cdef_filter_interior). The sum is an integer sum
+# and min / max are order-free, so any tap order gives the spec's result. tests/av1_cdef.tcyr holds both paths, at
+# every bit depth and chroma format, to scripts/refs/loopfilters_ref.py, a port of the spec text.
 fn av1_cdef_filter(curr, cdef, plane, r, c, pri_str, sec_str, damping, dir, mi_cols, mi_rows): i64 {
     var bd = dr_frame_bit_depth(curr);
     var coeff_shift = bd - 8;
@@ -233,49 +208,161 @@ fn av1_cdef_filter(curr, cdef, plane, r, c, pri_str, sec_str, damping, dir, mi_c
     var y0 = (r * 4) >> suby;
     var w = 8 >> subx;
     var h = 8 >> suby;
+    var tb = av1_cdef_tables();
     var scr = av1_cdef_scratch();
-    if (scr == 0) { return DR_ERR_OOM; }
-    var av = scr + AV1CDS_AV;
-    var g = scr + AV1CDS_G;
-    av1_cdef_geom(g, x0, y0, subx, suby, mi_cols, mi_rows);
+    if ((tb == 0) || (scr == 0)) { return DR_ERR_OOM; }
+    var cstride = dr_frame_plane_stride(curr, plane);
+    var pri_adj = 0;
+    if (pri_str != 0) { pri_adj = damping - dr_floor_log2(pri_str); if (pri_adj < 0) { pri_adj = 0; } }
+    var sec_adj = 0;
+    if (sec_str != 0) { sec_adj = damping - dr_floor_log2(sec_str); if (sec_adj < 0) { sec_adj = 0; } }
+    var taps = scr + AV1CDS_TAPS;
+    var k = 0;
+    while (k < 2) {
+        var q = 0;
+        while (q < 3) {
+            var d = dir;                       # q 0: primary, along dir
+            if (q == 1) { d = (dir + 6) & 7; } # q 1: secondary, dir - 2
+            if (q == 2) { d = (dir + 2) & 7; } # q 2: secondary, dir + 2
+            var dy = load64(tb + ((17 + (d * 4) + (k * 2)) * 8));
+            var dx = load64(tb + ((17 + (d * 4) + (k * 2) + 1) * 8));
+            var e = taps + ((((k * 3) + q)) * 48);
+            store64(e + 0, ((dy * cstride) + dx) * 2);
+            store64(e + 8, dy);
+            store64(e + 16, dx);
+            if (q == 0) {
+                store64(e + 24, load64(tb + ((9 + (tap * 2) + k) * 8)));
+                store64(e + 32, pri_str);
+                store64(e + 40, pri_adj);
+            } else {
+                store64(e + 24, load64(tb + ((13 + (tap * 2) + k) * 8)));
+                store64(e + 32, sec_str);
+                store64(e + 40, sec_adj);
+            }
+            q = q + 1;
+        }
+        k = k + 1;
+    }
+    var xend = (mi_cols * 4) >> subx;
+    var yend = (mi_rows * 4) >> suby;
+    var interior = 0;
+    if ((x0 >= 2) && (y0 >= 2) && ((x0 + w + 2) <= xend) && ((y0 + h + 2) <= yend)) { interior = 1; }
+    var crow = dr_frame_plane_ptr(curr, plane) + (((y0 * cstride) + x0) * 2);
+    var dstride = dr_frame_plane_stride(cdef, plane) * 2;
+    var drow = dr_frame_plane_ptr(cdef, plane) + (y0 * dstride) + (x0 * 2);
+    var tend = taps + (6 * 48);
+    if (interior != 0) { return av1_cdef_filter_interior(crow, drow, cstride * 2, dstride, w, h, taps, tend); }
     var i = 0;
     while (i < h) {
         var j = 0;
         while (j < w) {
+            var px = crow + (j * 2);
+            var x = load16(px);
             var sum = 0;
-            var x = dr_frame_get(curr, plane, x0 + j, y0 + i);
             var mx = x;
             var mn = x;
-            var k = 0;
-            while (k < 2) {
-                var sign = 0 - 1;
-                while (sign <= 1) {
-                    var pp = av1_cdef_get_at(curr, plane, g, i, j, dir, k, sign, av);
-                    if (load64(av)) {
-                        sum = sum + (av1_cdef_pri_tap(tap, k) * av1_cdef_constrain(pp - x, pri_str, damping));
-                        mx = av1_max(pp, mx);
-                        mn = av1_min(pp, mn);
+            var e2 = taps;
+            while (e2 < tend) {
+                var off = load64(e2);
+                var thr = load64(e2 + 32);
+                var adj = load64(e2 + 40);
+                var wt = load64(e2 + 24);
+                var sgn = 0;
+                while (sgn < 2) {
+                    var ok = interior;
+                    if (ok == 0) {
+                        var yy = (y0 + i) + load64(e2 + 8);
+                        var xx = (x0 + j) + load64(e2 + 16);
+                        if (sgn == 1) { yy = (y0 + i) - load64(e2 + 8); xx = (x0 + j) - load64(e2 + 16); }
+                        if ((yy >= 0) && (yy < yend) && (xx >= 0) && (xx < xend)) { ok = 1; }
                     }
-                    var doff = 0 - 2;
-                    while (doff <= 2) {
-                        var sdir = (dir + doff) & 7;
-                        var ss = av1_cdef_get_at(curr, plane, g, i, j, sdir, k, sign, av);
-                        if (load64(av)) {
-                            sum = sum + (av1_cdef_sec_tap(tap, k) * av1_cdef_constrain(ss - x, sec_str, damping));
-                            mx = av1_max(ss, mx);
-                            mn = av1_min(ss, mn);
+                    if (ok != 0) {
+                        var pv = 0;
+                        if (sgn == 0) { pv = load16(px + off); } else { pv = load16(px - off); }
+                        if (pv > mx) { mx = pv; }
+                        if (pv < mn) { mn = pv; }
+                        if (thr != 0) {
+                            var df = pv - x;
+                            var ad = df;
+                            if (df < 0) { ad = 0 - df; }
+                            var cv = thr - (ad >> adj);
+                            if (cv < 0) { cv = 0; }
+                            if (cv > ad) { cv = ad; }
+                            if (df < 0) { cv = 0 - cv; }
+                            sum = sum + (wt * cv);
                         }
-                        doff = doff + 4;
                     }
-                    sign = sign + 2;
+                    sgn = sgn + 1;
                 }
-                k = k + 1;
+                e2 = e2 + 48;
             }
             var neg = 0;
             if (sum < 0) { neg = 1; }
-            dr_frame_set(cdef, plane, x0 + j, y0 + i, av1_clip3(mn, mx, x + ((8 + sum - neg) >>> 4)));
+            var y = x + ((8 + sum - neg) >>> 4);
+            if (y < mn) { y = mn; }
+            if (y > mx) { y = mx; }
+            store16(drow + (j * 2), y);
             j = j + 1;
         }
+        crow = crow + (cstride * 2);
+        drow = drow + dstride;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# the filter's sample loop for a block whose every tap is inside the filter region (no CdefAvailable test): both
+# signs of each tap pair written out, the constrain inline. crow / drow: the block's first source / output row.
+fn av1_cdef_filter_interior(crow, drow, cs, ds, w, h, taps, tend): i64 {
+    var i = 0;
+    while (i < h) {
+        var j = 0;
+        while (j < w) {
+            var px = crow + (j * 2);
+            var x = load16(px);
+            var sum = 0;
+            var mx = x;
+            var mn = x;
+            var e = taps;
+            while (e < tend) {
+                var off = load64(e);
+                var thr = load64(e + 32);
+                var pa = load16(px + off);
+                var pb = load16(px - off);
+                if (pa > mx) { mx = pa; }
+                if (pa < mn) { mn = pa; }
+                if (pb > mx) { mx = pb; }
+                if (pb < mn) { mn = pb; }
+                if (thr != 0) {
+                    var adj = load64(e + 40);
+                    var df = pa - x;
+                    var ad = df;
+                    if (df < 0) { ad = 0 - df; }
+                    var cv = thr - (ad >> adj);
+                    if (cv < 0) { cv = 0; }
+                    if (cv > ad) { cv = ad; }
+                    if (df < 0) { cv = 0 - cv; }
+                    var df2 = pb - x;
+                    var ad2 = df2;
+                    if (df2 < 0) { ad2 = 0 - df2; }
+                    var cv2 = thr - (ad2 >> adj);
+                    if (cv2 < 0) { cv2 = 0; }
+                    if (cv2 > ad2) { cv2 = ad2; }
+                    if (df2 < 0) { cv2 = 0 - cv2; }
+                    sum = sum + (load64(e + 24) * (cv + cv2));
+                }
+                e = e + 48;
+            }
+            var neg = 0;
+            if (sum < 0) { neg = 1; }
+            var y = x + ((8 + sum - neg) >>> 4);
+            if (y < mn) { y = mn; }
+            if (y > mx) { y = mx; }
+            store16(drow + (j * 2), y);
+            j = j + 1;
+        }
+        crow = crow + cs;
+        drow = drow + ds;
         i = i + 1;
     }
     return 0;
@@ -293,7 +380,8 @@ fn av1_cdef_filter(curr, cdef, plane, r, c, pri_str, sec_str, damping, dir, mi_c
 # exceed FrameWidth/Height on non-mult-of-8 frames. Returns 1 iff every plane of
 # `frame` can be addressed over that range within plane_w/h + border. The process
 # rejects (never OOBs) when this fails. Negative tap offsets can't underflow: the
-# filter's is_inside gate rejects them before any get/set (see av1_cdef_get_at).
+# filter's region test rejects them before any read (av1_cdef_filter; the interior path only runs on a block
+# whose every tap is inside).
 fn av1_cdef_coverage_ok(frame, mi_cols, mi_rows): i64 {
     var np = dr_frame_num_planes(frame);
     var p = 0;
@@ -320,6 +408,24 @@ fn av1_cdef_frame_new(curr, out_err): i64 {
       dr_frame_bit_depth(curr), b, out_err);
 }
 
+# copy the w x h rectangle at plane (x, y) from curr to cdef, a row at a time (w * 2 bytes: 8 or 16, whole words)
+fn av1_cdef_copy_rect(curr, cdef, plane, x, y, w, h): i64 {
+    var ss = dr_frame_plane_stride(curr, plane) * 2;
+    var ds = dr_frame_plane_stride(cdef, plane) * 2;
+    var sp = dr_frame_plane_ptr(curr, plane) + (y * ss) + (x * 2);
+    var dp = dr_frame_plane_ptr(cdef, plane) + (y * ds) + (x * 2);
+    var nb = w * 2;
+    var i = 0;
+    while (i < h) {
+        var b = 0;
+        while (b < nb) { store64(dp + b, load64(sp + b)); b = b + 8; }
+        sp = sp + ss;
+        dp = dp + ds;
+        i = i + 1;
+    }
+    return 0;
+}
+
 # CDEF block process (7.15.1) for the 8x8 luma block at MI (r, c) with parameter
 # set `idx` (-1 => copy only). Copies curr->cdef for the block, then (if idx>=0
 # and the four 4x4 sub-blocks are not all skipped) runs the direction search and
@@ -335,26 +441,10 @@ fn av1_cdef_block(curr, cdef, fh, tile, r, c, idx): i64 {
     var end_y = start_y + 8;
     var start_x = c * 4;
     var end_x = start_x + 8;
-    var y = start_y;
-    while (y < end_y) {
-        var x = start_x;
-        while (x < end_x) { dr_frame_set(cdef, 0, x, y, dr_frame_get(curr, 0, x, y)); x = x + 1; }
-        y = y + 1;
-    }
+    av1_cdef_copy_rect(curr, cdef, 0, start_x, start_y, 8, 8);
     if (np > 1) {
-        var cy = start_y >> suby;
-        var cey = end_y >> suby;
-        var csx = start_x >> subx;
-        var cex = end_x >> subx;
-        while (cy < cey) {
-            var cx = csx;
-            while (cx < cex) {
-                dr_frame_set(cdef, 1, cx, cy, dr_frame_get(curr, 1, cx, cy));
-                dr_frame_set(cdef, 2, cx, cy, dr_frame_get(curr, 2, cx, cy));
-                cx = cx + 1;
-            }
-            cy = cy + 1;
-        }
+        av1_cdef_copy_rect(curr, cdef, 1, start_x >> subx, start_y >> suby, 8 >> subx, 8 >> suby);
+        av1_cdef_copy_rect(curr, cdef, 2, start_x >> subx, start_y >> suby, 8 >> subx, 8 >> suby);
     }
     # idx == -1 (no filter) OR an out-of-range idx => copy-through only. Never
     # index the fh CDEF strength arrays (8 entries; 2^cdef_bits <= 8) with an
@@ -367,13 +457,25 @@ fn av1_cdef_block(curr, cdef, fh, tile, r, c, idx): i64 {
     if (skip) { skip = av1_grid_get(tile, AV1TILE_SKIPS, r, c + 1); }
     if (skip) { skip = av1_grid_get(tile, AV1TILE_SKIPS, r + 1, c + 1); }
     if (skip) { return 0; }
+    # 0.8.12: work that cannot change the output is skipped. Both strengths 0 make 7.15.3 the identity (constrain is
+    # 0, so x + ((8 + 0) >> 4) = x, inside [min, max]); and the direction search feeds only a nonzero primary
+    # strength (dir = 0 and priStr stays 0 otherwise), so with both primaries 0 it is not run.
+    var ypri = av1_fh_cdef_y_pri(fh, idx);
+    var uvpri = 0;
+    var uvsec = 0;
+    if (np > 1) { uvpri = av1_fh_cdef_uv_pri(fh, idx); uvsec = av1_fh_cdef_uv_sec(fh, idx); }
+    if ((ypri == 0) && (av1_fh_cdef_y_sec(fh, idx) == 0) && (uvpri == 0) && (uvsec == 0)) { return 0; }
     var coeff_shift = dr_frame_bit_depth(curr) - 8;
     var scr = av1_cdef_scratch();
     if (scr == 0) { return DR_ERR_OOM; }
     var dv = scr + AV1CDS_DV;
-    av1_cdef_direction(curr, r, c, dv);
-    var ydir = load64(dv + 0);
-    var var_v = load64(dv + 8);
+    var ydir = 0;
+    var var_v = 0;
+    if ((ypri != 0) || (uvpri != 0)) {
+        av1_cdef_direction(curr, r, c, dv);
+        ydir = load64(dv + 0);
+        var_v = load64(dv + 8);
+    }
     var damping = av1_fh_cdef_damping(fh);
     # --- luma (plane 0): var-scaled primary strength (7.15.1 steps 1-7) ---
     var pri = av1_fh_cdef_y_pri(fh, idx) << coeff_shift;
