@@ -340,8 +340,10 @@ fn mt_fh(): i64 {
     store64(fh + AV1FH_MI_COL_STARTS + 16, 32);
     return fh;
 }
-# encode the 64x64 tile at MI column col0 of the 128x64 frame (its own window + frame-sized grids).
-fn mt_enc_tile(dpb, refs, seq, fh, col0, blk, out_len): i64 {
+# encode the 64x64 tile at MI column col0 of the 128x64 frame (its own window + frame-sized grids): one block, or
+# with blk2 != 0 a PARTITION_VERT pair (blk its left 32x64 half, blk2 its right). The encoder's tile at Mt_Et.
+var Mt_Et = 0;
+fn mt_enc_tile2(dpb, refs, seq, fh, col0, blk, blk2, out_len): i64 {
     var oe = alloc(8);
     var ef = dr_frame_new(128, 64, 1, 0, 0, 8, 8, oe);
     var et = av1_tile_new(ef, 16, 16, 40, 1, 0, 1);
@@ -351,9 +353,17 @@ fn mt_enc_tile(dpb, refs, seq, fh, col0, blk, out_len): i64 {
     assert_eq(av1_tile_set_inter_ctx(et, fh, refs, seq, dpb), DR_OK, "2-tile: encode tile inter ctx");
     var pp = alloc(8);
     store64(pp + 0, AV1_PARTITION_NONE);
-    var pf = alloc(8);
+    var pf = alloc(16);
     store64(pf + 0, blk);
+    if (blk2 != 0) {
+        store64(pp + 0, AV1_PARTITION_VERT);
+        store64(pf + 8, blk2);
+    }
+    Mt_Et = et;
     return av1_encode_inter_tile(et, pp, pf, 1, out_len);
+}
+fn mt_enc_tile(dpb, refs, seq, fh, col0, blk, out_len): i64 {
+    return mt_enc_tile2(dpb, refs, seq, fh, col0, blk, 0, out_len);
 }
 fn test_inter_frame_two_tiles() {
     var ref = mt_ref_frame();
@@ -366,8 +376,14 @@ fn test_inter_frame_two_tiles() {
     var seq = it_seq();
     var l0 = 0;
     var t0 = mt_enc_tile(dpb, refs, seq, fh, 0, it_blk(16, 8), &l0);
+    # tile 1 is coded in its own window (MI columns 16..31; av1_encode_tile walked the window's extent from the origin
+    # before 0.8.12): two NEWMV blocks, the second's MV predicted from the first, its left neighbour in the tile. Coded
+    # at the origin, the first was no neighbour (outside the window), so the second's difference was written against
+    # an empty stack and decoded as MV (16, 8) + (8, 16).
     var l1 = 0;
-    var t1 = mt_enc_tile(dpb, refs, seq, fh, 16, it_blk(8, 4), &l1);
+    var t1 = mt_enc_tile2(dpb, refs, seq, fh, 16, it_blk(16, 8), it_blk(8, 16), &l1);
+    assert_eq(av1_grid_get(Mt_Et, AV1TILE_REF0S, 4, 20), AV1_LAST_FRAME, "tile 1 is encoded in its window (4, 20)...");
+    assert_eq(av1_grid_get(Mt_Et, AV1TILE_REF0S, 4, 4), 0, "...not at the frame's origin (4, 4)");
     # the tile group: tile_start_and_end_present_flag = 0 (1 bit, then byte-aligned), tile0 = 2-byte LE
     # tile_size_minus_1 + data, tile1 = data (the last tile carries no size).
     var plen = 1 + 2 + l0 + l1;
@@ -391,9 +407,12 @@ fn test_inter_frame_two_tiles() {
       "tile 1 block's RefFrame[0] lands in tile0's grid (the deblocker's)");
     var out = av1_frame_dec_finish(fdc, oe);
     assert_eq(out != 0, 1, "2-tile inter: frame returned");
-    # MV (16, 8) in tile 0: out(x, y) = ref(x + 1, y + 2); MV (8, 4) in tile 1: out(x, y) = ref(x + 0.5, ...) —
-    # spot the integer one: at (10, 10) in tile 0, ref(11, 12) = 11 + 24 = 35.
+    # MV (16, 8) in tile 0: out(x, y) = ref(x + 1, y + 2); at (10, 10), ref(11, 12) = 11 + 24 = 35.
     assert_eq(dr_frame_get(out, 0, 10, 10), 35, "2-tile inter: tile 0 pixels are its MC prediction");
+    # tile 1's left block, MV (16, 8): at (70, 10), ref(71, 12) = 71 + 24 = 95; its right block, MV (8, 16) (one row
+    # down, two columns right): at (100, 10), ref(102, 11) = 102 + 22 = 124 (MV (24, 24) gave ref(103, 13) = 129)
+    assert_eq(dr_frame_get(out, 0, 70, 10), 95, "2-tile inter: tile 1's first block is its MC prediction");
+    assert_eq(dr_frame_get(out, 0, 100, 10), 124, "2-tile inter: tile 1's second block, MV predicted in the tile");
     return 0;
 }
 
@@ -702,6 +721,12 @@ fn test_inter_header_parseback() {
     var fb = its_build_inter_fh(1, &flen);
     var refs = av1_ref_state_new();
     var fe = alloc(8);
+    # the key frame first: an inter frame naming slots that hold no frame is refused (6.8.2, av1_frame_ref_check)
+    var klen = 0;
+    var kb = its_build_key_fh(&klen);
+    var kfh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, kb, klen, fe);
+    assert_eq(load64(fe), DR_OK, "the KEY frame header parses");
+    assert_eq(av1_frame_update_refs(refs, seq, kfh), DR_OK, "...and fills every slot");
     var fh = av1_frame_parse_uncompressed_header(seq, refs, 0, 0, fb, flen, fe);
     assert_eq(load64(fe), DR_OK, "the INTER frame header parses");
     assert_eq(av1_fh_frame_type(fh), 1, "fh: INTER");
@@ -3015,16 +3040,6 @@ fn test_inter_tile_dual_filter() {
     assert_eq(diff, 0, "dual-filter pixels == the (SMOOTH x, SHARP y) oracle");
     return 0;
 }
-fn ib_ctx_like(g): i64 {
-    var ctx = av1_mvctx_new();
-    av1_mvctx_set_grid(ctx, g, 16, 16);
-    av1_mvctx_set_tile(ctx, 0, 16, 0, 16);
-    av1_mvctx_set_block(ctx, 0, 0, 12);
-    av1_mvctx_set_precision(ctx, 1, 0);
-    av1_mvctx_set_stack(ctx, av1_mv_stack_new());
-    return ctx;
-}
-
 # ================================================================
 # The 0.7.84 REVIEW HARDENING (wf_966b51ca): chroma coverage, reference-frame
 # selection, the non-aligned-frame clamps, tile-window availability, grid
@@ -3662,7 +3677,7 @@ fn test_inter_cdef_plan_refused() {
     av1_tile_grids_new(e2);
     av1_tile_set_cdef_ctx(e2, 1, 3, 0, 0, plan);
     av1_tile_set_inter_ctx(e2, fh, it_refs(), it_seq(), dpb);
-    assert_eq(load64(load64(e2 + AV1TILE_ICDEF) + 48), plan, "ICDEF carries the cdef plan");
+    assert_eq(load64(load64(e2 + AV1TILE_ICDEF) + AV1CDC_PLAN), plan, "ICDEF carries the cdef plan");
     return 0;
 }
 # the KEY header builder round-trips through the REAL parser too (the review
@@ -6548,6 +6563,7 @@ fn main() {
     test_inter_cdef_plan_refused();
     test_group("the byte-stream layer: real headers drive the inter lane");
     test_inter_header_parseback();
+    test_key_header_parseback();
     test_sign_bias_wiring();
     test_inter_oh_header_parseback();
     test_inter_stream_motion_oh();

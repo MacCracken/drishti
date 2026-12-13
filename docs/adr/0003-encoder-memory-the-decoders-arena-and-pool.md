@@ -78,3 +78,17 @@ sweep in `tests/av1_enc_key.tcyr` runs through a trial, and every failure is `DR
 - **Arenas per frame without a pool.** The reconstruction, CDEF and loop-restoration frames are a frame's largest
   allocations, and the reference slots must keep some of them. Without a pool, each would need a whole-frame copy into
   a slot-owned buffer.
+
+## Amendment (0.8.12): the bound is per encoder
+
+The bound holds per encoder. The one-shot calls (`av1_encode_keyframe`, `av1_encode_ivf`, `av1_encode_keyframe_ivf`)
+each make an encoder, and each call keeps it; a caller coding many pictures uses one encoder (`av1_encoder_force_key`
+for independent key frames, byte for byte the one-shot's units). Measured: with every decision but the partition
+searches, plus CBR and a key frame interval, the bound holds through scene-cut trials (`tests/av1_enc_rc.tcyr`
+`test_rc_memory_bound`). The audit found the frame arena's chain growing at scene-cut trials with the partition
+searches added, against 0.8.11's arena (a new chunk linked in front of one too small); 0.8.12 bite 3 replaces a
+too-small chunk with one at least twice its size, which bounds that growth to a doubling series per chain position.
+Measured after it, deciding everything (CBR, a key frame every 5, a 32x32 clip with a new scene every 7th picture,
+poisoned): the encoder still takes chunks at the first scene-cut trials it meets (pictures 7, 14 and 35: 3.7, 4.2 and
+2.1 MB), and the same 42 pictures coded a second time through the same encoder take nothing. The footprint is what the
+largest frame's trials need, reached once; it is not reached by the fifth to eighth picture of every clip.

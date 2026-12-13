@@ -443,6 +443,100 @@ fn test_tile_oom() {
     return 0;
 }
 
+# ---- 0.8.12: a tile whose data has run out stops at the next superblock ----
+# A 512x512 monochrome tile (64 superblocks of 64x64) decoded from 4 bytes. The data runs out in the first
+# superblock: SymbolMaxBits starts at 4 * 8 - 15 = 17 and only falls, and once it is below -14 exit_symbol (8.2.4)
+# must refuse the tile. Before 0.8.12 every one of the 64 superblocks was still decoded from the zero padding
+# (prediction, reconstruction, allocations) before that refusal; libaom stops at the next superblock
+# (aom_reader_has_overflowed). The frame starts as sentinel 7: the last superblock must still hold it, the first
+# must not. The refusal is unchanged: AV1_ERR_BAD_FRAME.
+fn test_overrun_tile_stops() {
+    var e = 0;
+    var f = dr_frame_new(512, 512, 1, 0, 0, 8, 8, &e);
+    dr_frame_fill(f, 0, 7);
+    var t = av1_tile_new(f, 128, 128, 40, 1, 0, 1);   # mi_cols, mi_rows 128 (512 / 4), base_q 40, mono
+    av1_tile_grids_new(t);
+    var data = alloc(4);
+    store8(data, 165); store8(data + 1, 23); store8(data + 2, 200); store8(data + 3, 94);   # 4 arbitrary bytes
+    var a0 = dr_alloc_count();
+    assert_eq(av1_decode_intra_tile(t, data, 4, 0), AV1_ERR_BAD_FRAME, "a 4-byte 512x512 tile is refused");
+    var used = dr_alloc_count() - a0;
+    assert(dr_frame_get(f, 0, 0, 0) != 7, "its first superblock was decoded");
+    assert_eq(dr_frame_get(f, 0, 511, 511), 7, "...and its last was never reached");
+    assert_eq(dr_frame_get(f, 0, 448, 0), 7, "...nor the last of the first row");
+    assert_lt(used, 4000, "...so the decode allocated for a few superblocks, not 64");
+    # the stop is at the next superblock: SymbolMaxBits is within one superblock's reads of -14, not 64 superblocks'
+    assert_lt(av1_sym_dec_max_bits(load64(t + AV1TILE_SD)), 0 - 14, "the data had run out (SymbolMaxBits < -14)");
+    return 0;
+}
+# A tile with an error latched stops at the next superblock too. The two-superblock skip tile below, decoded with the
+# first allocation of its first block failing (an OOM, latched in the symbol decoder, sticky): every later read is 0,
+# and before 0.8.12 the second superblock was still decoded from those zeros, its blocks allocated and walked (142
+# allocations in all where 5 are made). pre counts the allocations av1_decode_intra_tile makes before its
+# superblock loop (its CDF contexts and symbol decoder), measured here.
+fn test_failed_tile_stops() {
+    var mi = av1_modeinfo_new();
+    store64(mi + AV1MI_SKIP, 1);
+    store64(mi + AV1MI_YMODE, AV1_DC_PRED);
+    store64(mi + AV1MI_UVMODE, AV1_DC_PRED);
+    var pp = alloc(2 * 8);   # two superblocks, each PARTITION_NONE, TX_64X64
+    store64(pp, AV1_PARTITION_NONE);
+    store64(pp + 8, AV1_PARTITION_NONE);
+    var pm = alloc(2 * 8);
+    var pt = alloc(2 * 8);
+    store64(pm, mi); store64(pm + 8, mi);
+    store64(pt, 4); store64(pt + 8, 4);
+    var e = 0;
+    var et = av1_tile_new(dr_frame_new(128, 64, 1, 0, 0, 8, 8, &e), 32, 16, 40, 1, 0, 1);
+    av1_tile_grids_new(et);
+    var n = 0;
+    var out = av1_encode_intra_tile(et, pp, pm, pt, 0, &n);
+    assert(n > 0, "a two-superblock tile encodes");
+    var dt = av1_tile_new(dr_frame_new(128, 64, 1, 0, 0, 8, 8, &e), 32, 16, 40, 1, 0, 1);
+    av1_tile_grids_new(dt);
+    dr_alloc_fail_at(0);
+    av1_ncdf_new();
+    av1_ccdf_new(av1_coeff_cdf_qbucket(40));
+    av1_sym_dec_init(out, n, 0);
+    var pre = dr_alloc_count();
+    dr_alloc_fail_at(pre + 1);   # the first allocation inside the superblock loop: the first block's
+    var rc = av1_decode_intra_tile(dt, out, n, 0);
+    var used = dr_alloc_count();
+    dr_alloc_fail_at(0);
+    assert_eq(rc, DR_ERR_OOM, "an OOM in the first superblock fails the tile");
+    assert_lt(used, pre + 10, "...which stops there: the second superblock is never walked");
+    return 0;
+}
+# the boundary: a tile whose reads end at SymbolMaxBits = -14, the last value exit_symbol accepts, is decoded to its
+# end, every superblock (this two-superblock skip tile, with adapting CDFs, ends exactly there)
+fn test_complete_tile_runs_on() {
+    var mi = av1_modeinfo_new();
+    store64(mi + AV1MI_SKIP, 1);
+    store64(mi + AV1MI_YMODE, AV1_DC_PRED);
+    store64(mi + AV1MI_UVMODE, AV1_DC_PRED);
+    var pp = alloc(2 * 8);   # two superblocks, each PARTITION_NONE
+    store64(pp, AV1_PARTITION_NONE);
+    store64(pp + 8, AV1_PARTITION_NONE);
+    var pm = alloc(2 * 8);
+    var pt = alloc(2 * 8);
+    store64(pm, mi); store64(pm + 8, mi);
+    store64(pt, 4); store64(pt + 8, 4);   # TX_64X64
+    var e = 0;
+    var et = av1_tile_new(dr_frame_new(128, 64, 1, 0, 0, 8, 8, &e), 32, 16, 40, 1, 0, 1);
+    av1_tile_grids_new(et);
+    var n = 0;
+    var out = av1_encode_intra_tile(et, pp, pm, pt, 0, &n);
+    assert(n > 0, "a two-superblock tile encodes");
+    var df = dr_frame_new(128, 64, 1, 0, 0, 8, 8, &e);
+    dr_frame_fill(df, 0, 7);
+    var dt = av1_tile_new(df, 32, 16, 40, 1, 0, 1);
+    av1_tile_grids_new(dt);
+    assert_eq(av1_decode_intra_tile(dt, out, n, 0), DR_OK, "...and decodes");
+    assert_eq(av1_sym_dec_max_bits(load64(dt + AV1TILE_SD)), 0 - 14, "...its reads ending at SymbolMaxBits = -14");
+    assert_eq(dr_frame_get(df, 0, 127, 63), 128, "...to its last superblock (skip DC: 128)");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("a refused block write ends the tile (0.8.5)");
@@ -459,6 +553,10 @@ fn main() {
     test_lr_activation_from_fh();
     test_group("OOM fault injection");
     test_tile_oom();
+    test_group("a tile whose data has run out stops at the next superblock (0.8.12)");
+    test_overrun_tile_stops();
+    test_failed_tile_stops();
+    test_complete_tile_runs_on();
     return assert_summary();
 }
 

@@ -120,6 +120,14 @@ fn av1_decode_tile(tile): i64 {
                   av1_lr_intrabc(lrp), av1_lr_superres(lrp), av1_lr_srdenom(lrp));
             }
             av1_decode_partition(tile, r, c, sb_bsize);
+            # A tile that has failed stops at the next superblock, as libaom's does (aom_reader_has_overflowed):
+            # once an error is latched every later read is 0, and once SymbolMaxBits < -14 exit_symbol must refuse
+            # the tile (8.2.4; SymbolMaxBits only falls). Decoding the rest from zero padding changed no outcome and
+            # cost the whole tile's prediction, reconstruction and allocations, for a tile of a few bytes. (An
+            # inter-lane error, AV1TILE_IERR, already makes every later block return at its start.)
+            var sd = load64(tile + AV1TILE_SD);
+            if (av1_sym_dec_err(sd) != DR_OK) { return av1_sym_dec_err(sd); }
+            if (av1_sym_dec_max_bits(sd) < (0 - 14)) { return av1_sym_dec_fail(sd, AV1_ERR_BAD_FRAME); }
             c = c + sb4;
         }
         r = r + sb4;
@@ -127,12 +135,16 @@ fn av1_decode_tile(tile): i64 {
     return av1_sym_dec_err(load64(tile + AV1TILE_SD));
 }
 
-# encode_tile — the paired superblock loop for the encode lane (plan-driven).
+# encode_tile — the paired superblock loop for the encode lane (plan-driven). It walks the tile's own MI window, as
+# decode_tile does: until 0.8.12 it walked 0..MI_ROWS x 0..MI_COLS, the window's EXTENT, so a tile whose window does
+# not start at the frame's origin was coded at the origin (its grids and contexts those of the wrong blocks).
 fn av1_encode_tile(tile, plan_part, plan_mi, plan_tx): i64 {
     var frame = load64(tile + AV1TILE_FRAME);
     var num_planes = dr_frame_num_planes(frame);
-    var mi_rows = load64(tile + AV1TILE_MI_ROWS);
-    var mi_cols = load64(tile + AV1TILE_MI_COLS);
+    var row_start = load64(tile + AV1TILE_ROW_START);
+    var row_end = load64(tile + AV1TILE_ROW_END);
+    var col_start = load64(tile + AV1TILE_COL_START);
+    var col_end = load64(tile + AV1TILE_COL_END);
     var fmi_cols = load64(tile + AV1TILE_FMI_COLS);   # frame stride for the CdefIdx grid
     var fmi_rows = load64(tile + AV1TILE_FMI_ROWS);   # frame row bound for the CdefIdx grid
     av1_clear_above_context(tile, num_planes);
@@ -154,11 +166,11 @@ fn av1_encode_tile(tile, plan_part, plan_mi, plan_tx): i64 {
         sb4 = AV1_SB4_128;
         sb_bsize = AV1_BLOCK_128X128;
     }
-    var r = 0;
-    while (r < mi_rows) {
+    var r = row_start;
+    while (r < row_end) {
         av1_clear_left_context(tile, num_planes);
-        var c = 0;
-        while (c < mi_cols) {
+        var c = col_start;
+        while (c < col_end) {
             av1_dctx_sb_start(dctx);                 # mirror: ReadDeltas = delta_q_present
             if (cdef_grid != 0) { av1_clear_cdef(cdef_grid, fmi_cols, fmi_rows, r, c, use128); }
             if (lrp != 0) {

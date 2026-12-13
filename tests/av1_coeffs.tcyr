@@ -95,6 +95,52 @@ fn test_dc_sign_ctx() {
     return 0;
 }
 
+# The frame-edge clip of 8.3.2: an above (left) context at x4 + k >= maxX4 (y4 + k >= maxY4) is past the frame's
+# edge and not read. The coefficient writes store contexts across a transform's whole width, past the edge too, so
+# the clip decides real contexts; every fixture above sits at maxX4 = maxY4 = 100, which never reaches it. Each case
+# puts one nonzero context exactly at the edge, then moves the edge one further: the first value outside is skipped,
+# the last inside is read.
+fn test_ctx_frame_edge() {
+    var al = alloc(8 * 8);
+    var ll = alloc(8 * 8);
+    var ad = alloc(8 * 8);
+    var ld = alloc(8 * 8);
+    # dc_sign: a 2-wide (w4 2), 2-tall transform at (0, 0)
+    az(al, 8); az(ll, 8); az(ad, 8); az(ld, 8);
+    store64(ad + 8, 2);   # AboveDcContext[ 1 ] = positive
+    assert_eq(av1_dc_sign_ctx(0, 0, 2, 2, 1, 100, ad, ld), 0, "dc_sign: above at x4 1 = maxX4 is past the edge");
+    assert_eq(av1_dc_sign_ctx(0, 0, 2, 2, 2, 100, ad, ld), 2, "dc_sign: ...and read when maxX4 is 2");
+    az(ad, 8);
+    store64(ld + 8, 1);   # LeftDcContext[ 1 ] = negative
+    assert_eq(av1_dc_sign_ctx(0, 0, 2, 2, 100, 1, ad, ld), 0, "dc_sign: left at y4 1 = maxY4 is past the edge");
+    assert_eq(av1_dc_sign_ctx(0, 0, 2, 2, 100, 2, ad, ld), 1, "dc_sign: ...and read when maxY4 is 2");
+    # txb_skip, luma: an 8x8 transform (w4 = h4 = 2) in a 16x8 block (bw != w: the neighbour cases)
+    az(ld, 8);
+    store64(al + 8, 5);   # AboveLevelContext[ 1 ] = 5
+    assert_eq(av1_txb_skip_ctx(0, 0, 0, 2, 2, 8, 8, 1, 100, 16, 8, al, ll, ad, ld), 1,
+      "txb_skip luma: above level at x4 1 = maxX4 is past the edge (no neighbour: 1)");
+    assert_eq(av1_txb_skip_ctx(0, 0, 0, 2, 2, 8, 8, 2, 100, 16, 8, al, ll, ad, ld), 3,
+      "txb_skip luma: ...and read when maxX4 is 2 (top 5 > 3: 3)");
+    az(al, 8);
+    store64(ll + 8, 2);   # LeftLevelContext[ 1 ] = 2
+    assert_eq(av1_txb_skip_ctx(0, 0, 0, 2, 2, 8, 8, 100, 1, 16, 8, al, ll, ad, ld), 1,
+      "txb_skip luma: left level at y4 1 = maxY4 is past the edge");
+    assert_eq(av1_txb_skip_ctx(0, 0, 0, 2, 2, 8, 8, 100, 2, 16, 8, al, ll, ad, ld), 2,
+      "txb_skip luma: ...and read when maxY4 is 2 (left 2 <= 3: 2)");
+    # txb_skip, chroma: an 8x8 transform in an 8x8 block (no +3), level and dc contexts both clipped
+    az(ll, 8);
+    store64(al + 8, 3);   # AboveLevelContext[ 1 ]
+    assert_eq(av1_txb_skip_ctx(1, 0, 0, 2, 2, 8, 8, 1, 100, 8, 8, al, ll, ad, ld), 7,
+      "txb_skip chroma: above level past the edge: 7");
+    assert_eq(av1_txb_skip_ctx(1, 0, 0, 2, 2, 8, 8, 2, 100, 8, 8, al, ll, ad, ld), 8, "txb_skip chroma: ...inside: 8");
+    az(al, 8);
+    store64(ld + 8, 1);   # LeftDcContext[ 1 ]
+    assert_eq(av1_txb_skip_ctx(1, 0, 0, 2, 2, 8, 8, 100, 1, 8, 8, al, ll, ad, ld), 7,
+      "txb_skip chroma: left dc past the edge: 7");
+    assert_eq(av1_txb_skip_ctx(1, 0, 0, 2, 2, 8, 8, 100, 2, 8, 8, al, ll, ad, ld), 8, "txb_skip chroma: ...inside: 8");
+    return 0;
+}
+
 # Encode a known signed quant[] for one transform block, then decode it back
 # and assert the coefficients + eob match. Neighbour arrays start zeroed on
 # both sides (isolated block); a fresh mutable CDF context per side. disable
@@ -220,11 +266,50 @@ fn test_coeffs_16x16() {
     return 0;
 }
 
+# The largest level the writer may code is 0xFFFFF: the decoder masks Quant to 20 bits (5.11.39), which also keeps
+# the golomb prefix within the 20 bits its semantics allow. One 4x4 DCT_DCT DC coefficient (eob 1), both sides of the
+# bound, both signs. Above it the writer used to code a 21-bit prefix (|level| >= 2^20 + 14), or a level the decoder's
+# mask turns into another (2^20 decoded as 0), and report DR_OK; it is now refused before any symbol is written.
+fn coeffs_enc_dc(level, out_len): i64 {
+    var quant = alloc(16 * 8);
+    az(quant, 16);
+    store64(quant, level);
+    var al = alloc(16 * 8); var ll = alloc(16 * 8); var ad = alloc(16 * 8); var ld = alloc(16 * 8);
+    az(al, 16); az(ll, 16); az(ad, 16); az(ld, 16);
+    var enc = av1_sym_enc_init(64, 1);
+    var rc = av1_coeffs_encode(enc, av1_ccdf_new(0), av1_noncoeff_cdf_blob(), 0, 0, mk_ttx(AV1_DCT_DCT), AV1_DCT_DCT,
+      0, 0, 100, 100, 4, 4, al, ll, ad, ld, quant, 1);
+    av1_sym_enc_finish(enc, out_len);
+    return rc;
+}
+fn test_coeffs_level_cap() {
+    var quant = alloc(16 * 8);
+    az(quant, 16);
+    store64(quant, 1048575);   # 0xFFFFF: golomb x = 1048561, a 20-bit prefix
+    coeffs_roundtrip(0, AV1_DCT_DCT, 0, quant, 16, 1);
+    store64(quant, 0 - 1048575);
+    coeffs_roundtrip(0, AV1_DCT_DCT, 0, quant, 16, 1);
+    var n0 = 0;
+    var e0 = av1_sym_enc_init(64, 1);
+    av1_sym_enc_finish(e0, &n0);   # what an encoder that wrote nothing flushes
+    var n = 0;
+    assert_eq(coeffs_enc_dc(1048576, &n), DR_ERR_BOUNDS, "level 2^20 (decoded as 0 by the 20-bit mask): refused");
+    assert_eq(n, n0, "...before any symbol");
+    assert_eq(coeffs_enc_dc(0 - 1048576, &n), DR_ERR_BOUNDS, "level -2^20: refused");
+    assert_eq(coeffs_enc_dc(1048590, &n), DR_ERR_BOUNDS, "level 2^20 + 14 (a 21-bit golomb prefix): refused");
+    assert_eq(coeffs_enc_dc(1048575, &n), DR_OK, "level 0xFFFFF: coded");
+    return 0;
+}
+
 # Truncated / hostile input must TERMINATE (bounded loops, esp. the golomb
-# length cap) — never hang. Reaching the assertion is the proof of no-hang.
+# length cap) — never hang: a hang is this suite killed at its time limit. Each
+# decode must also end refused (exit_symbol, 8.2.4) with an eob inside the block.
+# The 4 bytes are 0x22: among the patterns 0x00, 0x11, ... 0xFF it is the one whose
+# 16x16 decode runs far past the data (206 coefficients, SymbolMaxBits about -471).
+# The 0xFF bytes used before 0.8.12 coded all_zero at once: nothing ran out.
 fn test_coeffs_truncation() {
     var buf = alloc(8);
-    store8(buf + 0, 255); store8(buf + 1, 255); store8(buf + 2, 255); store8(buf + 3, 255);
+    store8(buf + 0, 34); store8(buf + 1, 34); store8(buf + 2, 34); store8(buf + 3, 34);
     var al = alloc(256 * 8);
     var ll = alloc(256 * 8);
     var ad = alloc(256 * 8);
@@ -246,8 +331,15 @@ fn test_coeffs_truncation() {
         az(al, 256); az(ll, 256); az(ad, 256); az(ld, 256);
         var cc = av1_ccdf_new(0);
         var sd = av1_sym_dec_init(buf, 4, 1);
-        av1_coeffs_decode(sd, cc, ncc, 0, load64(sizes + (k * 8)), ttx, 0, 0, 100, 100, 4, 4, al, ll, ad, ld, dq, ott);
-        assert_eq(1, 1, "truncated decode terminated (no hang)");
+        var tsz = load64(sizes + (k * 8));
+        var teob = av1_coeffs_decode(sd, cc, ncc, 0, tsz, ttx, 0, 0, 100, 100, 4, 4, al, ll, ad, ld, dq, ott);
+        var tw = 1 << av1_tx_width_log2(tsz);
+        assert((teob >= 0) && (teob <= (tw * tw)), "a truncated decode returns an eob inside the block");
+        assert_eq(av1_sym_dec_exit(sd), AV1_ERR_BAD_FRAME, "...and the exit process refuses it");
+        if (tsz == 2) {
+            assert(teob > 0, "the 16x16 decode reads coefficients...");
+            assert_lt(av1_sym_dec_max_bits(sd), 0 - 14, "...far past the 4 bytes (the exhausted reader)");
+        }
         k = k + 1;
     }
     return 0;
@@ -447,6 +539,7 @@ fn main() {
     test_tx_size_ctx();
     test_txb_skip_ctx();
     test_dc_sign_ctx();
+    test_ctx_frame_edge();
     test_group("coeffs() decode/encode round-trip");
     test_coeffs_4x4();
     test_coeffs_all_zero();
@@ -455,6 +548,7 @@ fn main() {
     test_coeffs_1d();
     test_coeffs_16x16();
     test_coeffs_truncation();
+    test_coeffs_level_cap();
     test_group("coeffs() adaptive CDF context");
     test_coeffs_adaptive();
     test_coeffs_adaptive_multiblock();

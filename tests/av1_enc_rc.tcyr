@@ -1357,6 +1357,219 @@ fn test_rc_recode_enc() {
     Rct_BufMs = 6000;
     Rct_InitMs = 4000;
 }
+# 0.8.12 P(-1) ENC-2: A REFUSED PICTURE LEAVES THE LAST ONE'S RECORD. The bite 5 cut through CBR's 250 ms buffer at
+# 100 kb/s, its pictures 0..6, the cut (6) the last coded: its discarded attempts are what av1_encoder_rc_recodes and
+# av1_encoder_rc_recode report. A picture refused after it — another size (BOUNDS), a sample above the depth (BOUNDS)
+# — leaves them as they were: the count, each attempt's qindex and bits; the encoder not ended, its count 7.
+fn rct_recodes_same(e, n, q, b, what): i64 {
+    assert_eq(av1_encoder_rc_recodes(e), n, what);
+    var i = 0;
+    var same = 1;
+    while (i < n) {
+        var aq = 0;
+        var ab = 0;
+        if (av1_encoder_rc_recode(e, i, &aq, &ab) != DR_OK) { same = 0; }
+        if ((aq != load64(q + (i * 8))) || (ab != load64(b + (i * 8)))) { same = 0; }
+        i = i + 1;
+    }
+    assert(same, "...each attempt's qindex and bits as they were");
+    assert_eq(load64(e + AV1E_ERR), DR_OK, "...the encoder not ended");
+    assert_eq(av1_encoder_count(e), 7, "...seven pictures coded");
+    return 0;
+}
+fn test_rc_refused_keeps() {
+    rct_seq(64, 48, 3, 1, 1, 8, 7);
+    rct_cut(6, 7);
+    Rct_EMode = AV1ENC_RC_CBR;
+    Rct_BufMs = 250;
+    Rct_InitMs = 125;
+    var e = rct_vbr(100000, 1, 255, 2144, 7, "CBR, 100 kb/s, 250 ms, a cut at 6, its last picture: each qindex");
+    Rct_EMode = AV1ENC_RC_VBR;
+    Rct_BufMs = 6000;
+    Rct_InitMs = 4000;
+    var n = av1_encoder_rc_recodes(e);
+    assert(n >= 1, "...the cut, the last picture, coded again");
+    assert_eq(AV1E_SIZE - AV1E_IBC, 456, "the record kept across a call: the 456 bytes av1_encoder_encode_in holds");
+    var q = dr_alloc(AV1ENC_RECODE_MAX * 8);   # AV1ENC_RECODE_MAX i64: each attempt's qindex
+    var b = dr_alloc(AV1ENC_RECODE_MAX * 8);   # AV1ENC_RECODE_MAX i64: and its bits
+    var i = 0;
+    while (i < n) {
+        av1_encoder_rc_recode(e, i, q + (i * 8), b + (i * 8));
+        i = i + 1;
+    }
+    var err = 0;
+    var len = 0;
+    var rec = 0;
+    var other = dr_frame_new(48, 32, 3, 1, 1, 8, 8, &err);
+    assert_eq(av1_encoder_encode(e, other, &len, &rec, &err), 0, "a 48x32 picture after 64x48 ones: refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    rct_recodes_same(e, n, q, b, "...the last picture's attempts discarded: as they were");
+    var hot = dr_frame_new(64, 48, 3, 1, 1, 8, 8, &err);
+    dr_frame_set(hot, 0, 5, 5, 256);
+    assert_eq(av1_encoder_encode(e, hot, &len, &rec, &err), 0, "a sample of 256 at 8 bits: refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    rct_recodes_same(e, n, q, b, "...the attempts as they were");
+    # the next picture's first allocation (its frame header's) failed: reported, not latched (nothing was coded), and
+    # the attempts as they were
+    dr_alloc_fail_at(1);
+    var tu = av1_encoder_encode(e, load64(Rct_Srcs + 48), &len, &rec, &err);
+    dr_alloc_fail_at(0);
+    assert_eq(tu, 0, "the next picture's header out of memory: refused");
+    assert_eq(err, DR_ERR_OOM, "...OOM");
+    rct_recodes_same(e, n, q, b, "...the attempts as they were");
+}
+# av1_encoder_encode_ivf tells a controller not told the clip's length its count (bite 3). When its first picture is
+# refused (a 4:4:0 picture: no AV1 format), nothing was coded, and the controller is not left told either: the
+# encoder codes the next clip byte for byte as one that never saw the refusal
+fn test_rc_ivf_refused() {
+    rct_seq(64, 48, 3, 1, 1, 8, 3);
+    var err = 0;
+    var bad = dr_frame_new(64, 48, 3, 0, 1, 8, 8, &err);
+    var srcs = dr_alloc(5 * 8);   # 5 i64: the refused clip's pictures (the first 4:4:0)
+    store64(srcs, bad);
+    var i = 1;
+    while (i < 5) { store64(srcs + (i * 8), load64(Rct_Srcs)); i = i + 1; }
+    var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    assert_eq(av1_encoder_set_bitrate(e, 100000, 30, 1), DR_OK, "VBR: the target");
+    assert_eq(av1_encoder_set_rc(e, AV1ENC_RC_VBR), DR_OK, "...the mode");
+    var f = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    av1_encoder_set_bitrate(f, 100000, 30, 1);
+    av1_encoder_set_rc(f, AV1ENC_RC_VBR);
+    var len = 0;
+    assert_eq(av1_encoder_encode_ivf(e, srcs, 5, &len, 0, &err), 0, "a clip of five, its first picture 4:4:0: refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    assert_eq(load64(load64(e + AV1E_RCS) + AV1RC_LEFT), 0, "...the controller not told a length");
+    assert_eq(av1_encoder_count(e), 0, "...nothing coded");
+    var ia = av1_encoder_encode_ivf(e, Rct_Srcs, 3, &len, 0, &err);
+    assert(ia != 0, "then a clip of three: coded");
+    var na = len;
+    var ib = av1_encoder_encode_ivf(f, Rct_Srcs, 3, &len, 0, &err);
+    var same = (ib != 0) && (len == na);
+    i = 0;
+    while (same && (i < na)) {
+        if (load8(ia + i) != load8(ib + i)) { same = 0; }
+        i = i + 1;
+    }
+    assert(same, "...byte for byte as by an encoder that never saw the refused clip");
+    # refused at its second picture (another size), a clip leaves its first coded, and the controller counting down
+    # from the length it was told: 3 of 4 still to come
+    var g = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    av1_encoder_set_bitrate(g, 100000, 30, 1);
+    av1_encoder_set_rc(g, AV1ENC_RC_VBR);
+    store64(srcs, load64(Rct_Srcs));
+    store64(srcs + 8, dr_frame_new(48, 32, 3, 1, 1, 8, 8, &err));
+    assert_eq(av1_encoder_encode_ivf(g, srcs, 4, &len, 0, &err), 0, "a clip of four, its second 48x32: refused");
+    assert_eq(av1_encoder_count(g), 1, "...its first coded");
+    assert_eq(load64(load64(g + AV1E_RCS) + AV1RC_LEFT), 3, "...the controller counting down from 4: 3");
+}
+# 0.8.12 P(-1) ENC-3: THE BUDGET STAYS REPRESENTABLE. The plan's budget is w * BPT + OFF, w up to 2^20 pictures: a
+# target of more than 2^40 bits a picture (2^40 bits a second at 1 / 2^20 pictures a second made 2^60) wrapped it past
+# 2^63, the budget's floor took over, and the largest target chose the worst quality. So a target is at most 2^40 bits
+# a picture, and the bits off target are held within +-2^60: the budget within 2^61.
+fn test_rc_budget_bounds() {
+    var err = 0;
+    var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    var r = load64(e + AV1E_RCS);
+    assert_eq(av1_encoder_set_bitrate(e, 1099511627776, 1, 1048576), DR_ERR_BOUNDS, "2^40 b/s at 1 / 2^20: refused");
+    assert_eq(load64(r + AV1RC_BPS), 0, "...the target as it was: none");
+    assert_eq(av1_encoder_set_bitrate(e, 549755813889, 1, 2), DR_ERR_BOUNDS, "2^39 + 1 at 1 / 2: 2^40 + 2 a picture");
+    assert_eq(av1_encoder_set_bitrate(e, 549755813888, 1, 2), DR_OK, "2^39 at 1 / 2: 2^40 a picture, the largest");
+    assert_eq(load64(r + AV1RC_BPT), 1099511627776, "...BPT 2^40");
+    assert_eq(AV1RC_BPT_MAX, 1099511627776, "the largest target a picture: 2^40");
+    # the largest target over the largest window: the budget 2^60, the best quality the range allows
+    var c = av1_rc_new();
+    assert_eq(av1_rc_set_target(c, 1099511627776, 1, 1), DR_OK, "a controller at 2^40 bits a picture");
+    av1_rc_set_left(c, 1048576);
+    assert_eq(av1_rc_pick(c, AV1RC_KEY, 8, 16 * 16), 1, "...over 2^20 pictures: qindex 1, the range's bottom");
+    # the bits off target, held at +-2^60
+    store64(c + AV1RC_OFF, 1152921504606846976 - 5);
+    av1_rc_update(c, AV1RC_INTER, 1, 8, 16 * 16, 0);
+    assert_eq(load64(c + AV1RC_OFF), 1152921504606846976, "a picture of 0 bits 5 under 2^60 off: held at 2^60");
+    assert_eq(av1_rc_pick(c, AV1RC_INTER, 8, 16 * 16), 1, "...the budget 2^60 + 2^60: qindex 1 still");
+    store64(c + AV1RC_OFF, 5 - 1152921504606846976);
+    av1_rc_update(c, AV1RC_INTER, 1, 8, 16 * 16, 1099511627776 + 1099511627776 + 6);
+    assert_eq(load64(c + AV1RC_OFF), 0 - 1152921504606846976, "a picture 2^40 + 6 over, 5 above -2^60: held at -2^60");
+    store64(c + AV1RC_OFF, 0 - 1152921504606846976);
+    av1_rc_update(c, AV1RC_INTER, 1, 8, 16 * 16, 1099511627776);
+    assert_eq(load64(c + AV1RC_OFF), 0 - 1152921504606846976, "...exactly on target at -2^60: there still");
+    store64(c + AV1RC_OFF, 1152921504606846976);
+    av1_rc_update(c, AV1RC_INTER, 1, 8, 16 * 16, 1099511627776);
+    assert_eq(load64(c + AV1RC_OFF), 1152921504606846976, "...and at 2^60");
+    assert_eq(AV1RC_OFF_MAX, 1152921504606846976, "the bits off target at most: 2^60");
+}
+# 0.8.12 P(-1) ENC-10: THE MEMORY BOUND (ADR 0003) WITH THE 0.8.10 DECISIONS AND THE CONTROLLER.
+# tests/av1_enc_inter.tcyr holds it to decide 262143; here every decision but the partition searches (16, 256: that
+# suite's case holds them, and here they would cost the suite a minute or more) — so the scene cut, palettes, intra
+# block copy, eighth-sample vectors, the trellis, a local warp's refinement and global motion too: decide 33554159 —
+# with CBR through a 250 ms buffer at 60 kb/s and a key frame every 5, over 24 pictures of 32x32: screen content (two
+# colours) on the left, a noise square moving over a gradient on the right, a new scene (its colours and gradient) every
+# 7th, so scene cut trials (three at least). Every picture decodes, at once, to its reconstruction, and from picture 16
+# on the encodes take nothing from the global allocator.
+fn rct_mixed(k): i64 {
+    var err = 0;
+    var f = dr_frame_new(32, 32, 3, 1, 1, 8, 8, &err);
+    var sc = k / 7;                     # the scene
+    Rct_Seed = 31 + k;
+    var p = 0;
+    while (p < 3) {
+        var s = 0;
+        if (p > 0) { s = 1; }
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var lx = x << s;
+                var ly = y << s;
+                var v = (((lx * (3 + sc)) + (ly * 5)) + (sc * 61) + (p * 40)) & 255;
+                if (lx < 16) {
+                    v = 40 + (sc * 30) + (p * 20);
+                    if ((((lx * 7) ^ (ly * 13)) >> 2) & 1) { v = 200 - (sc * 20); }
+                }
+                if ((lx >= (16 + (k % 8))) && (lx < (24 + (k % 8))) && (ly >= 8) && (ly < 16)) { v = rct_rnd() & 255; }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+fn test_rc_memory_bound() {
+    var err = 0;
+    var e = av1_encoder_new(100, AV1ENC_BLOCK_8X8, 0, 33554431 - (AV1ENC_DECIDE_PARTITION
+        + AV1ENC_DECIDE_INTER_PARTITION), &err);
+    assert_eq(av1_encoder_set_bitrate(e, 60000, 30, 1), DR_OK, "CBR: the target");
+    assert_eq(av1_encoder_set_buffer(e, 250, 125), DR_OK, "...the buffer");
+    assert_eq(av1_encoder_set_rc(e, AV1ENC_RC_CBR), DR_OK, "...the mode");
+    assert_eq(av1_encoder_set_key_interval(e, 5), DR_OK, "...a key frame every 5");
+    var dec = av1_decoder_new(0);
+    var grew = 0;          # global bytes the encodes from picture 16 on took
+    var cuts = 0;
+    var coded = 0;
+    var same = 0;
+    var k = 0;
+    while (k < 24) {
+        var pic = rct_mixed(k);
+        var len = 0;
+        var rec = 0;
+        var g0 = dr_alloc_global_bytes();
+        var tu = av1_encoder_encode(e, pic, &len, &rec, &err);
+        if (k >= 16) { grew = grew + (dr_alloc_global_bytes() - g0); }
+        cuts = cuts + load64(e + AV1E_CUT);
+        if (tu != 0) {
+            coded = coded + 1;
+            var de = 0;
+            var out = av1_decoder_decode(dec, tu, len, &de);
+            if ((de == DR_OK) && rct_same(out, rec)) { same = same + 1; }
+        }
+        k = k + 1;
+    }
+    assert_eq(coded, 24, "decide 33554159, CBR, a key frame every 5: 24 pictures coded");
+    assert_eq(same, 24, "...each decoding to its reconstruction");
+    assert(cuts >= 3, "...through scene cut trials");
+    assert_eq(grew, 0, "...pictures 16-23 taking nothing from the global allocator");
+}
 fn test_rc_vbr_refusals() {
     var err = 0;
     var e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
@@ -1460,5 +1673,12 @@ fn main() {
     test_group("bite 6, the key frame interval: the controller counts its key frames, through the encoder");
     test_rc_keyint_enc();
     test_rc_cut_controller();
+    test_group("0.8.12 P(-1): a refused picture leaves the last one's recodes; a refused clip leaves no length told");
+    test_rc_refused_keeps();
+    test_rc_ivf_refused();
+    test_group("0.8.12 P(-1): the budget stays representable: at most 2^40 bits a picture, OFF within 2^60");
+    test_rc_budget_bounds();
+    test_group("0.8.12 P(-1): the memory bound with the 0.8.10 decisions, CBR and a key frame interval");
+    test_rc_memory_bound();
     return assert_summary();
 }

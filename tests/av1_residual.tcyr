@@ -499,6 +499,42 @@ fn test_set_cdef_ctx() {
     return 0;
 }
 
+# A LOSSLESS block dequantizes at get_qindex( 0, segment_id ) (7.12.2), as a lossy one does: its plane deltas are 0,
+# but its qindex is not pinned to 0. Frame: base_q_idx 40, segmentation on, segment 1 ALT_Q -40, so LosslessArray[ 1 ]
+# is 1 (get_qindex( 1, 1 ) = 0) while CodedLossless is 0, and delta_q may be present. After a read_delta_qindex of +8,
+# CurrentQIndex is 48, and a segment-1 block's qindex is Clip3( 0, 255, 48 - 40 ) = 8: libaom (decodeframe.c builds
+# every segment's dequantizers, lossless ones too, from av1_get_qindex at the current qindex) and the spec both take
+# Dc_Qlookup[ 0 ][ 8 ] = 13 and Ac_Qlookup[ 0 ][ 8 ] = 15 (libaom quant_common.c), not the 4 / 4 of qindex 0. A
+# change that followed the old comment ("a LOSSLESS block keeps the fixed dc_q(0) / ac_q(0)") goes red here.
+fn test_lossless_dequant_qindex() {
+    var oe = alloc(8);
+    var tile = av1_tile_new(dr_frame_new(64, 64, 1, 0, 0, 8, 8, oe), 16, 16, 40, 1, 0, 1);
+    var fh = alloc(AV1FH_SIZE);
+    memset(fh, 0, AV1FH_SIZE);
+    store64(fh + AV1FH_BASE_Q_IDX, 40);
+    store64(fh + AV1FH_SEG_ENABLED, 1);
+    store64(fh + AV1FH_FEATURE_ENABLED + ((1 * 8 + AV1_SEG_LVL_ALT_Q) * 8), 1);
+    store64(fh + AV1FH_FEATURE_DATA + ((1 * 8 + AV1_SEG_LVL_ALT_Q) * 8), 0 - 40);
+    store64(tile + AV1TILE_SEG_FH, fh);
+    store64(tile + AV1TILE_LOSSLESS_MASK, av1_fh_lossless_mask(fh));
+    assert_eq(load64(tile + AV1TILE_LOSSLESS_MASK), 2, "LosslessArray: segment 1 only");
+    var d = av1_dctx_new(1, 0, 0, 0, 0, 1, AV1_BLOCK_64X64, 40);   # delta_q_present
+    store64(d + AV1DQ_CUR_QINDEX, 48);
+    av1_tile_set_dctx(tile, d);
+    av1_tile_block_setup(tile, fh, 1);
+    assert_eq(load64(tile + AV1TILE_CUR_LOSSLESS), 1, "the segment-1 block is lossless");
+    assert_eq(load64(tile + AV1TILE_CUR_QINDEX), 8, "...at qindex 8 (CurrentQIndex 48 - 40)");
+    var out = alloc(3 * 8);
+    assert_eq(av1_tx_dequant(tile, 0, 0, AV1_DCT_DCT, 1, out), DR_OK, "its dequantizers");   # TX_4X4
+    assert_eq(load64(out), 13, "...DC step Dc_Qlookup[ 0 ][ 8 ] = 13, not qindex 0's 4");
+    assert_eq(load64(out + 8), 15, "...AC step Ac_Qlookup[ 0 ][ 8 ] = 15");
+    store64(d + AV1DQ_CUR_QINDEX, 40);
+    av1_tile_block_setup(tile, fh, 1);
+    av1_tx_dequant(tile, 0, 0, AV1_DCT_DCT, 1, out);
+    assert_eq(load64(out), 4, "with CurrentQIndex at base_q_idx the lossless block's qindex is 0: DC 4");
+    return 0;
+}
+
 # Frame-addressed grids (multi-tile foundation): with FMI_COLS overridden ABOVE the
 # tile's MiCols, grid[r][c] indexes r*FMI_COLS + c — so two cells that would COLLIDE
 # under a tile stride (MiCols) stay distinct. Proves the grids are frame-strided, so
@@ -711,6 +747,8 @@ fn main() {
     test_filter_type_affects_prediction();
     test_group("cdef read context (av1_tile_set_cdef_ctx)");
     test_set_cdef_ctx();
+    test_group("a lossless block's dequantizer (7.12.2)");
+    test_lossless_dequant_qindex();
     test_group("frame-addressed MI grids (multi-tile foundation)");
     test_frame_addressed_grids();
     test_group("tile window (multi-tile MI origins)");

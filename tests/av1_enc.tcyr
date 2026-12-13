@@ -443,6 +443,201 @@ fn test_ec_refusals() {
     assert_eq(e, DR_ERR_BOUNDS, "as BOUNDS");
 }
 
+# 0.8.12 P(-1) ENC-1: A PICTURE OUT OF ITS BIT DEPTH. dr_frame_set stores any 16-bit value; av1_encoder_encode refuses a
+# picture with a visible sample above ( 1 << BitDepth ) - 1 with DR_ERR_BOUNDS before anything changes (not sticky).
+# For w x h in format (np, subx, suby, bd): in each plane, a sample one above the largest in each lane of the scan's
+# first four-sample word, at the last row's first and last sample (a row's last one to three samples are scanned one
+# by one: the widths here leave 1, 2 or 3 of them, or none) and 65535 at the last row's middle — each refused, the
+# largest value in range put back. Then the encoder, which refused all of them, codes the picture holding the largest
+# value at every one of those places byte for byte as a fresh encoder does; refuses a second picture out of range
+# with one picture coded (its count stays 1), and one out of the first's format; and codes the second picture byte
+# for byte as the fresh one.
+fn ec_same_bytes(a, na, b, nb): i64 {
+    if (na != nb) { return 0; }
+    var i = 0;
+    while (i < na) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# a copy of the n bytes at p (an encoder's temporal unit lives until its next call)
+fn ec_keep(p, n): i64 {
+    var c = dr_alloc(n + 1);   # n + 1 bytes
+    dr_copy(c, p, n);
+    return c;
+}
+fn ec_range_case(w, h, np, subx, suby, bd, what): i64 {
+    var src = ec_pic(w, h, np, subx, suby, bd, 0, 1);
+    var err = 0;
+    var n = 0;
+    var rec = 0;
+    var e = av1_encoder_new(60, AV1ENC_BLOCK_8X8, Ec_Sb, 0, &err);
+    var hi = (1 << bd) - 1;
+    var tried = 0;
+    var refused = 0;
+    var p = 0;
+    while (p < np) {
+        var pw = dr_frame_plane_width(src, p);
+        var ph = dr_frame_plane_height(src, p);
+        var i = 0;
+        while (i < 7) {
+            var x = i;                  # 0..3: the lanes of the row's first word
+            var y = 0;
+            var v = hi + 1;
+            if (i == 4) { x = 0; y = ph - 1; }
+            if (i == 5) { x = pw - 1; y = ph - 1; }
+            if (i == 6) { x = pw >> 1; y = ph - 1; v = 65535; }
+            if (x < pw) {
+                dr_frame_set(src, p, x, y, v);
+                tried = tried + 1;
+                n = 7;
+                rec = 7;
+                err = DR_OK;
+                var tu = av1_encoder_encode(e, src, &n, &rec, &err);
+                if ((tu == 0) && (err == DR_ERR_BOUNDS) && (n == 0) && (rec == 0)) { refused = refused + 1; }
+                dr_frame_set(src, p, x, y, hi);
+            }
+            i = i + 1;
+        }
+        p = p + 1;
+    }
+    assert(tried >= (4 * np), what);
+    assert_eq(refused, tried, "...every sample above the depth refused: BOUNDS, no bytes, no reconstruction");
+    assert_eq(load64(e + AV1E_ERR), DR_OK, "...not sticky");
+    assert_eq(av1_encoder_count(e), 0, "...nothing coded");
+    var tu0 = av1_encoder_encode(e, src, &n, &rec, &err);
+    assert(tu0 != 0, "...the largest value in range everywhere: coded");
+    var a0 = ec_keep(tu0, n);
+    var na0 = n;
+    var f = av1_encoder_new(60, AV1ENC_BLOCK_8X8, Ec_Sb, 0, &err);
+    var tf0 = av1_encoder_encode(f, src, &n, &rec, &err);
+    assert(ec_same_bytes(a0, na0, tf0, n), "...byte for byte as a fresh encoder codes it");
+    var src2 = ec_pic(w, h, np, subx, suby, bd, 1, 7);
+    dr_frame_set(src2, np - 1, 0, 0, hi + 1);
+    err = DR_OK;
+    assert_eq(av1_encoder_encode(e, src2, &n, &rec, &err), 0, "...a second picture out of range: refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    assert_eq(av1_encoder_count(e), 1, "...one picture coded still");
+    var wide = ec_pic(w + 2, h, np, subx, suby, bd, 1, 7);
+    assert_eq(av1_encoder_encode(e, wide, &n, &rec, &err), 0, "...a picture 2 wider (not the first's format): refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    dr_frame_set(src2, np - 1, 0, 0, hi);
+    var tu1 = av1_encoder_encode(e, src2, &n, &rec, &err);
+    assert(tu1 != 0, "...the second picture in range: coded");
+    var a1 = ec_keep(tu1, n);
+    var na1 = n;
+    var tf1 = av1_encoder_encode(f, src2, &n, &rec, &err);
+    assert(ec_same_bytes(a1, na1, tf1, n), "...byte for byte as the fresh encoder codes it");
+    return 0;
+}
+fn test_ec_sample_range() {
+    ec_range_case(18, 14, 3, 1, 1, 8, "18x14 4:2:0, 8 bits: tails of 2 (luma) and 1 (chroma)");
+    ec_range_case(16, 8, 3, 1, 1, 8, "16x8 4:2:0, 8 bits: no tail");
+    ec_range_case(13, 9, 3, 0, 0, 10, "13x9 4:4:4, 10 bits: a tail of 1");
+    ec_range_case(14, 10, 3, 1, 0, 10, "14x10 4:2:2, 10 bits: tails of 2 and 3");
+    ec_range_case(23, 11, 1, 1, 1, 12, "23x11 monochrome, 12 bits: a tail of 3");
+    ec_range_case(3, 5, 3, 1, 1, 12, "3x5 4:2:0, 12 bits: rows of tail alone");
+    # a frame record of 4 planes (edited into a valid one: dr_frame_new makes none) is refused before the scan, which
+    # would read a fourth plane pointer the record does not have (the first plane's width)
+    var s4 = ec_pic(16, 16, 3, 1, 1, 8, 1, 3);
+    store64(s4 + DR_FRAME_NUM_PLANES, 4);
+    var n = 7;
+    var rec = 7;
+    var err = DR_OK;
+    assert_eq(av1_encode_keyframe(s4, 40, 6, Ec_Sb, 0, &n, &rec, &err), 0, "a 4-plane frame record refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+}
+
+# 0.8.12 P(-1) ENC-4: THE ONE-SHOT CALLS' COST. av1_encode_keyframe, av1_encode_ivf and av1_encode_keyframe_ivf each
+# make an encoder of their own, which drishti's allocator never reclaims. A call refused for its arguments — no picture,
+# no first picture — takes nothing: it is refused before the encoder is made. A caller coding many pictures one by one
+# makes one encoder and forces each picture a key frame (av1_encoder_force_key): each temporal unit byte for byte
+# av1_encode_keyframe's, and the encoder's memory settled (ADR 0003) where each one-shot call takes a whole encoder.
+fn ec_oneshot_case(decide, what): i64 {
+    var err = 0;
+    var n = 0;
+    var rec = 0;
+    var e = av1_encoder_new(60, AV1ENC_BLOCK_8X8, Ec_Sb, decide, &err);
+    var k = 0;
+    var same = 1;
+    var grew = 0;
+    var g0 = 0;
+    while (k < 4) {
+        var src = ec_pic(24, 16, 3, 1, 1, 8, k & 1, 5 + k);
+        g0 = dr_alloc_global_bytes();
+        av1_encoder_force_key(e);
+        var tu = av1_encoder_encode(e, src, &n, &rec, &err);
+        if (k >= 2) { grew = grew + (dr_alloc_global_bytes() - g0); }
+        var a = 0;
+        var na = 0;
+        if (tu != 0) {
+            a = ec_keep(tu, n);
+            na = n;
+        }
+        var b = av1_encode_keyframe(src, 60, AV1ENC_BLOCK_8X8, Ec_Sb, decide, &n, &rec, &err);
+        if ((a == 0) || (b == 0) || (ec_same_bytes(a, na, b, n) == 0)) { same = 0; }
+        k = k + 1;
+    }
+    assert(same, what);
+    assert_eq(grew, 0, "...the one encoder's memory settled: the third and fourth pictures take nothing more");
+    return 0;
+}
+fn test_ec_oneshot() {
+    var n = 7;
+    var rec = 7;
+    var err = DR_OK;
+    var g = dr_alloc_global_bytes();
+    assert_eq(av1_encode_keyframe(0, 40, 6, Ec_Sb, 0, &n, &rec, &err), 0, "av1_encode_keyframe, no picture: refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    assert_eq(dr_alloc_global_bytes() - g, 0, "...before any encoder is made: nothing taken");
+    err = DR_OK;
+    assert_eq(av1_encode_keyframe_ivf(0, 40, 6, Ec_Sb, 0, &n, &rec, &err), 0, "av1_encode_keyframe_ivf, no picture");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    assert_eq(dr_alloc_global_bytes() - g, 0, "...nothing taken");
+    var srcs = dr_alloc(16);   # 2 i64: a clip whose first picture is missing
+    store64(srcs, 0);
+    store64(srcs + 8, ec_pic(16, 16, 3, 1, 1, 8, 1, 3));
+    g = dr_alloc_global_bytes();
+    err = DR_OK;
+    assert_eq(av1_encode_ivf(srcs, 2, 40, 6, Ec_Sb, 0, &n, 0, &err), 0, "av1_encode_ivf, no first picture: refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    assert_eq(dr_alloc_global_bytes() - g, 0, "...nothing taken");
+    ec_oneshot_case(0, "one encoder, each picture forced a key frame: av1_encode_keyframe's temporal units");
+    ec_oneshot_case(AV1ENC_DECIDE_ALL, "...deciding every key frame decision");
+}
+
+# 0.8.12 P(-1) ENC-5: THE ONE-TILE LIMIT IS IN SUPERBLOCKS. av1_fh_init_key codes one tile, so it refuses (UNSUPPORTED)
+# a frame wider than MAX_TILE_WIDTH (4096 samples: 64 superblock columns at 64x64, 32 at 128x128) or whose superblocks
+# number more than MAX_TILE_AREA over a superblock's area (5.9.15): 2304 at 64x64, 576 at 128x128. So 4032x2340, fewer
+# samples than 4096x2304, is refused: 63 x 37 = 2331 superblocks (32 x 19 = 608 at 128x128). Each rule at its edge.
+fn ec_tile_ok(w, h, sb128): i64 {
+    var err = 0;
+    var s = av1_seq_init(w, h, 8, 1, 1, 1, &err);
+    av1_seq_set_sb128(s, sb128);
+    var fh = av1_fh_init_key(s, 60, &err);
+    if (fh != 0) { return DR_OK; }
+    return err;
+}
+fn test_ec_tile_area() {
+    assert_eq(ec_tile_ok(4096, 2304, 0), DR_OK, "4096x2304 at 64x64: 64 x 36 = 2304 superblocks, one tile");
+    assert_eq(ec_tile_ok(4096, 2305, 0), DR_ERR_UNSUPPORTED, "4096x2305: 64 x 37 = 2368, refused");
+    assert_eq(ec_tile_ok(4032, 2340, 0), DR_ERR_UNSUPPORTED, "4032x2340, fewer samples: 63 x 37 = 2331, refused");
+    assert_eq(ec_tile_ok(4032, 2304, 0), DR_OK, "4032x2304: 63 x 36 = 2268, one tile");
+    assert_eq(ec_tile_ok(4097, 64, 0), DR_ERR_UNSUPPORTED, "4097 wide: 65 superblock columns, refused");
+    assert_eq(ec_tile_ok(4096, 2304, 1), DR_OK, "4096x2304 at 128x128: 32 x 18 = 576 superblocks, one tile");
+    assert_eq(ec_tile_ok(4096, 2305, 1), DR_ERR_UNSUPPORTED, "4096x2305 at 128x128: 32 x 19 = 608, refused");
+    assert_eq(ec_tile_ok(4032, 2340, 1), DR_ERR_UNSUPPORTED, "4032x2340 at 128x128: 32 x 19 = 608, refused");
+    assert_eq(ec_tile_ok(4097, 64, 1), DR_ERR_UNSUPPORTED, "4097 wide at 128x128: 33 columns, refused");
+    # through the encoder: the refusal av1_encode_keyframe reports
+    var f = ec_pic(4032, 2340, 1, 1, 1, 8, 2, 3);
+    var n = 7;
+    var rec = 7;
+    var err = DR_OK;
+    assert_eq(av1_encode_keyframe(f, 40, 12, 0, 0, &n, &rec, &err), 0, "av1_encode_keyframe of 4032x2340: refused");
+    assert_eq(err, DR_ERR_UNSUPPORTED, "...UNSUPPORTED");
+}
+
 # every allocation the encoder makes, failed in turn, is reported as DR_ERR_OOM
 var Ec_Oom_Src = 0;
 fn ec_oom_op(q): i64 {
@@ -1271,6 +1466,12 @@ fn main() {
     test_ec_ivf();
     test_group("keyframe encoder: refusals");
     test_ec_refusals();
+    test_group("0.8.12 P(-1): a picture whose samples exceed its depth is refused, not sticky, the encoder as it was");
+    test_ec_sample_range();
+    test_group("0.8.12 P(-1): the one-shot calls refuse before making an encoder; one encoder for many key frames");
+    test_ec_oneshot();
+    test_group("0.8.12 P(-1): the one-tile limit, in superblocks (5.9.15), at its edges");
+    test_ec_tile_area();
     test_group("mode decision (0.8.7): decided encodes decode to their reconstruction, lossless to the source");
     test_ec_decided_cases();
     test_group("mode decision: answers known by construction");

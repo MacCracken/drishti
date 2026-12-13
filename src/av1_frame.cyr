@@ -265,7 +265,7 @@ enum Av1FgOff {
 # and CDFs live in the decoder proper.
 # ================================================================
 enum Av1RefOff {
-    AV1REF_VALID              = 0;      # [8]
+    AV1REF_VALID              = 0;      # [8] RefValid (5.9.2 / 5.9.4 / 7.20); no decode reads it: av1_ref_held
     AV1REF_FRAME_ID           = 64;     # [8]
     AV1REF_UPSCALED_W         = 128;    # [8]
     AV1REF_FRAME_W            = 192;    # [8]
@@ -291,10 +291,15 @@ enum Av1RefOff {
     AV1REF_SAVED_LF_REF       = 12480;   # [8 slot][8] loop_filter_ref_deltas      -> 12992
     AV1REF_SAVED_LF_MODE      = 12992;   # [8 slot][2] loop_filter_mode_deltas     -> 13120
     AV1REF_SAVED_GRAIN        = 13120;   # [8] i64 pointers to each slot's saved film_grain_params block (7.20, 0.8.4)
+    # what a frame header must check a slot against before it uses it (0.8.12; av1_frame_ref_check, the show_existing
+    # branch of av1_frame_parse_uncompressed_header). Below AV1REF_OWN, so av1_decoder_reset clears them:
+    AV1REF_HELD               = 13184;   # [8] 1 once a frame is saved in the slot (FrameStore[ i ] is not empty)
+    AV1REF_MONO               = 13248;   # [8] mono_chrome of the sequence the slot's frame was decoded under
+    AV1REF_SHOWABLE           = 13312;   # [8] the slot's frame may be shown by show_existing_frame (6.8.2) -> 13376
     # the slots' OWN buffers for the four saved blocks above (0.8.5), [kind][slot] — see av1_ref_own_copy
-    AV1REF_OWN                = 13184;   # [4 kinds][8] buffer pointers -> 13440
-    AV1REF_OCAP               = 13440;   # [4 kinds][8] their capacities in bytes -> 13696
-    AV1REF_SIZE               = 13696;
+    AV1REF_OWN                = 13376;   # [4 kinds][8] buffer pointers -> 13632
+    AV1REF_OCAP               = 13632;   # [4 kinds][8] their capacities in bytes -> 13888
+    AV1REF_SIZE               = 13888;
 }
 enum Av1RefOwnKind {
     AV1REF_K_MF    = 0;   # the saved motion field
@@ -454,6 +459,17 @@ fn av1_ref_mi_cols(r, i): i64 { return load64(r + AV1REF_MI_COLS + (i * 8)); }
 fn av1_ref_mi_rows(r, i): i64 { return load64(r + AV1REF_MI_ROWS + (i * 8)); }
 fn av1_ref_frame_type(r, i): i64 { return load64(r + AV1REF_FRAME_TYPE + (i * 8)); }
 fn av1_ref_order_hint(r, i): i64 { return load64(r + AV1REF_ORDER_HINT + (i * 8)); }
+fn av1_ref_bit_depth(r, i): i64 { return load64(r + AV1REF_BITDEPTH + (i * 8)); }
+fn av1_ref_subx(r, i): i64 { return load64(r + AV1REF_SUBX + (i * 8)); }
+fn av1_ref_suby(r, i): i64 { return load64(r + AV1REF_SUBY + (i * 8)); }
+fn av1_ref_mono(r, i): i64 { return load64(r + AV1REF_MONO + (i * 8)); }
+# 1 once a frame has been saved in slot i (since av1_ref_state_new or av1_decoder_reset): FrameStore[ i ] holds a
+# frame. RefValid cannot say this. 5.9.2 also clears RefValid when an error resilient frame's ref_order_hint[ i ]
+# differs from the slot's, and there the slot still holds its frame; libaom fills such a slot with grey and keeps it
+# referenceable (decodeframe.c, "valid_for_referencing[ref_idx] = 1").
+fn av1_ref_held(r, i): i64 { return load64(r + AV1REF_HELD + (i * 8)); }
+# RefShowableFrame: showable_frame of the frame in slot i (6.8.2), 0 once a key frame in it has been shown again
+fn av1_ref_showable(r, i): i64 { return load64(r + AV1REF_SHOWABLE + (i * 8)); }
 fn av1_ref_saved_order_hint(r, i, refFrame): i64 {
     return load64(r + AV1REF_SAVED_ORDER_HINTS + ((i * 8 + refFrame) * 8));
 }
@@ -557,8 +573,9 @@ fn av1_scale_factor(ref_dim, cur_dim): i64 {
 
 fn av1_is_scaled(fh, refs, ref_frame): i64 {
     # hostile guards: a refFrame outside LAST..ALTREF or an unset/lying slot index
-    # must not index fh/refs OOB — report "scaled" (the conservative branch: the
-    # caller falls to the OBMC/SIMPLE read and scaled-ref MC is rejected anyway).
+    # must not index fh/refs OOB — report "scaled" (the conservative branch: no
+    # LOCALWARP read, no warp; a scaled reference is still predicted from, by the
+    # 7.11.3.3 scaled path). A lying slot is refused when the reference is fetched.
     if (ref_frame < AV1_LAST_FRAME || ref_frame > AV1_ALTREF_FRAME) { return 1; }
     var ref_idx = av1_fh_ref_frame_idx(fh, ref_frame - AV1_LAST_FRAME);
     if (ref_idx < 0 || ref_idx > 7) { return 1; }
@@ -1973,6 +1990,46 @@ fn av1_set_frame_refs(s, refs, fh, last_idx, gold_idx): i64 {
     return DR_OK;
 }
 
+# The slots an inter frame names (5.9.2 ref_frame_idx[ i ], coded or derived by set_frame_refs) must hold a frame
+# it can predict from, which libaom and dav1d both check before any of it is used. A frame that fails is refused
+# here, as a conformance violation (AV1_ERR_BAD_FRAME), rather than failing later as a bad argument when motion
+# compensation reaches the slot, or decoding when no block happens to predict from it. deltas[ i ] is the coded
+# delta_frame_id_minus_1 of reference i (read only with frame ids). Per reference, a slot is refused when:
+# - it holds no frame (6.8.2: RefValid[ ref_frame_idx[ i ] ] is 1; libaom "Inter frame requests nonexistent
+#   reference"). The slot's frame, not RefValid: see av1_ref_held;
+# - with frame ids, expectedFrameId[ i ] = ( current_frame_id + ( 1 << idLen ) - ( delta_frame_id_minus_1 + 1 ) )
+#   % ( 1 << idLen ) is not RefFrameId[ ref_frame_idx[ i ] ] (6.8.2; libaom "Reference buffer frame ID mismatch");
+# - its frame was decoded under another bit depth or chroma format than the active sequence's (6.8.2: the selected
+#   reference frames match the current frame in bit depth and chroma subsampling; libaom "Referenced frame has
+#   incompatible color format"). Monochrome is a format of its own here: 4:0:0 and 4:2:0 have the same subsampling,
+#   and a monochrome frame over 4:2:0 references decoded, as a monochrome picture, before 0.8.12.
+# dav1d refuses each of these streams too (tests/av1_refuse.tcyr's cases, run through both). A slot only frame-id
+# marking invalidated (5.9.4 mark_ref_frames, RefValid 0) is not refused on that alone, as libaom refuses it: the
+# frame-id comparison above refuses it whenever the frame's ids run forward.
+# Returns DR_OK or AV1_ERR_BAD_FRAME.
+fn av1_frame_ref_check(s, refs, fh, deltas): i64 {
+    var fid = av1_seq_frame_id_present(s);
+    var m = 1 << (av1_seq_add_frame_id_len(s) + av1_seq_delta_frame_id_len(s));   # 1 << idLen
+    var i = 0;
+    while (i < AV1_REFS_PER_FRAME) {
+        var slot = av1_fh_ref_frame_idx(fh, i);
+        if ((slot < 0) || (slot >= AV1_NUM_REF_FRAMES)) { return AV1_ERR_BAD_FRAME; }
+        if (av1_ref_held(refs, slot) == 0) { return AV1_ERR_BAD_FRAME; }
+        if (fid) {
+            var expected = (av1_fh_current_frame_id(fh) + m - (load64(deltas + (i * 8)) + 1)) % m;
+            if (expected != av1_ref_frame_id(refs, slot)) { return AV1_ERR_BAD_FRAME; }
+        }
+        if ((av1_ref_bit_depth(refs, slot) != av1_seq_bitdepth(s))
+          || (av1_ref_subx(refs, slot) != av1_seq_subsampling_x(s))
+          || (av1_ref_suby(refs, slot) != av1_seq_subsampling_y(s))
+          || (av1_ref_mono(refs, slot) != av1_seq_mono(s))) {
+            return AV1_ERR_BAD_FRAME;
+        }
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
 # ================================================================
 # uncompressed_header() — 5.9.2. The main entry.
 # ================================================================
@@ -2036,6 +2093,22 @@ fn av1_frame_parse_uncompressed_header(s, refs, tid, sid, buf, len, out_err): i6
             }
             var ft = av1_ref_frame_type(refs, idx);
             store64(fh + AV1FH_FRAME_TYPE, ft);
+            if (dr_br_err(br) != DR_OK) { store64(out_err, dr_br_err(br)); return 0; }
+            # 6.8.2: the frame shown must have had showable_frame 1, so a key frame is shown this way at most once;
+            # with frame ids, display_frame_id must be the slot's RefFrameId. libaom ("Buffer does not contain a
+            # showable frame", "Reference buffer frame ID mismatch") and the dav1d command line refuse both (dav1d's
+            # library shows an unshowable frame unless strict_std_compliance is set). An empty slot is the DPB
+            # load's to refuse (av1_dpb_load, DR_ERR_BAD_HEADER).
+            if (av1_ref_held(refs, idx) != 0) {
+                var bad_id = 0;
+                if (av1_seq_frame_id_present(s)) {
+                    bad_id = load64(fh + AV1FH_DISPLAY_FRAME_ID) != av1_ref_frame_id(refs, idx);
+                }
+                if ((av1_ref_showable(refs, idx) == 0) || bad_id) {
+                    store64(out_err, AV1_ERR_BAD_FRAME);
+                    return 0;
+                }
+            }
             if (ft == AV1_KEY_FRAME) {
                 store64(fh + AV1FH_REFRESH_FRAME_FLAGS, all_frames);
             }
@@ -2219,16 +2292,22 @@ fn av1_frame_parse_uncompressed_header(s, refs, tid, sid, buf, len, out_err): i6
             }
         }
         store64(fh + AV1FH_SHORT_SIGNALING, short_sig);
+        var deltas[56];   # bytes: delta_frame_id_minus_1 of each of the 7 references (i64 each)
         var i = 0;
         while (i < AV1_REFS_PER_FRAME) {
             if (short_sig == 0) {
                 store64(fh + AV1FH_REF_FRAME_IDX + (i * 8), dr_br_read_bits(br, 3));   # ref_frame_idx[i] f(3)
             }
+            store64(&deltas + (i * 8), 0);
             if (av1_seq_frame_id_present(s)) {
-                dr_br_read_bits(br, av1_seq_delta_frame_id_len(s));   # delta_frame_id_minus_1 f(n)
+                var dfid = dr_br_read_bits(br, av1_seq_delta_frame_id_len(s));   # delta_frame_id_minus_1 f(n)
+                store64(&deltas + (i * 8), dfid);
             }
             i = i + 1;
         }
+        if (dr_br_err(br) != DR_OK) { store64(out_err, dr_br_err(br)); return 0; }
+        var rce = av1_frame_ref_check(s, refs, fh, &deltas);   # before frame_size_with_refs reads a slot's size
+        if (rce != DR_OK) { store64(out_err, rce); return 0; }
         if (frame_size_override && (error_resilient == 0)) {
             var rc2 = av1_frame_size_with_refs(br, s, refs, fh);
             if (rc2 != DR_OK) { store64(out_err, rc2); return 0; }
@@ -2348,6 +2427,11 @@ fn av1_frame_update_refs(refs, s, fh): i64 {
             store64(refs + AV1REF_SUBX + (i * 8), av1_seq_subsampling_x(s));
             store64(refs + AV1REF_SUBY + (i * 8), av1_seq_subsampling_y(s));
             store64(refs + AV1REF_BITDEPTH + (i * 8), av1_seq_bitdepth(s));
+            store64(refs + AV1REF_MONO + (i * 8), av1_seq_mono(s));
+            store64(refs + AV1REF_HELD + (i * 8), 1);
+            # RefShowableFrame: a shown existing KEY frame saves 0 into every slot (its header's showable_frame),
+            # so it cannot be shown again (6.8.2, as libaom resets it)
+            store64(refs + AV1REF_SHOWABLE + (i * 8), av1_fh_showable_frame(fh));
             store64(refs + AV1REF_ORDER_HINT + (i * 8), av1_fh_order_hint(fh));
             var j = 0;
             while (j < AV1_REFS_PER_FRAME) {

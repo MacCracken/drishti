@@ -215,6 +215,9 @@ enum Av1RcConst {
     AV1RC_BITS_MAX  = 1099511627776;  # bits a frame is predicted at most (2^40): a window's sum stays below 2^60
     AV1RC_BPS_MAX   = 1099511627776;  # the largest target, bits per second (2^40)
     AV1RC_FPS_MAX   = 1048576;   # the frame rate's numerator and denominator at most (2^20)
+    # the largest target a picture (2^40; 0.8.12 P(-1)): with AV1RC_WIN_MAX, the window's share stays at most 2^60
+    AV1RC_BPT_MAX   = 1099511627776;
+    AV1RC_OFF_MAX   = 1152921504606846976;   # the bits off target held within +-2^60: the budget within +-2^61
 }
 # THE MODEL'S CONSTANTS, fitted to drishti's own rate curves (scripts/refs/rc_ref.py, docs/adr/0004): in Q16, the
 # curvature C and the slope B of log2( bits / pixel ) over log2( step ), per frame type; a key frame's scale before
@@ -352,14 +355,16 @@ fn av1_rc_new(): i64 {
     return r;
 }
 # The target: bps bits a second (1..2^40) at fps_num / fps_den pictures a second (each 1..2^20); at least one bit a
-# picture. DR_OK, or DR_ERR_BOUNDS leaving the controller as it was.
+# picture, and at most AV1RC_BPT_MAX (2^40: the plan's budget, the window's share and the bits off target, stays
+# representable — 0.8.12 P(-1); 2^40 at 1 / 2^20 made 2^60 a picture, and the budget wrapped past 2^63). DR_OK, or
+# DR_ERR_BOUNDS leaving the controller as it was.
 fn av1_rc_set_target(r, bps, fps_num, fps_den): i64 {
     if ((r == 0) || (bps < 1) || (bps > AV1RC_BPS_MAX) || (fps_num < 1) || (fps_num > AV1RC_FPS_MAX)
       || (fps_den < 1) || (fps_den > AV1RC_FPS_MAX)) {
         return DR_ERR_BOUNDS;
     }
-    var bpt = (bps * fps_den) / fps_num;
-    if (bpt < 1) { return DR_ERR_BOUNDS; }
+    var bpt = (bps * fps_den) / fps_num;    # below 2^60: each factor checked above
+    if ((bpt < 1) || (bpt > AV1RC_BPT_MAX)) { return DR_ERR_BOUNDS; }
     store64(r + AV1RC_BPS, bps);
     store64(r + AV1RC_FPSN, fps_num);
     store64(r + AV1RC_FPSD, fps_den);
@@ -541,8 +546,8 @@ fn av1_rc_calibrate(r, q, bd, npix, bits): i64 {
     store64(r + AV1RC_S + 8, m + av1_rc_model_ki());
     return 0;
 }
-# THE UPDATE after a frame of type t coded at qindex q in bits bits: its type's scale, the bits off target, the
-# pictures left, the last qindex.
+# THE UPDATE after a frame of type t coded at qindex q in bits bits: its type's scale, the bits off target (held within
+# +-AV1RC_OFF_MAX, so the plan's budget stays representable over any clip), the pictures left, the last qindex.
 fn av1_rc_update(r, t, q, bd, npix, bits): i64 {
     var m = av1_rc_measure(t, q, bd, npix, bits);
     var n = load64(r + AV1RC_N + (t * 8));
@@ -567,7 +572,10 @@ fn av1_rc_update(r, t, q, bd, npix, bits): i64 {
         store64(r + AV1RC_S + 8, s);
     }
     store64(r + AV1RC_N + (t * 8), n + 1);
-    store64(r + AV1RC_OFF, load64(r + AV1RC_OFF) + load64(r + AV1RC_BPT) - bits);
+    var off = load64(r + AV1RC_OFF) + load64(r + AV1RC_BPT) - bits;
+    if (off > AV1RC_OFF_MAX) { off = AV1RC_OFF_MAX; }
+    if (off < (0 - AV1RC_OFF_MAX)) { off = 0 - AV1RC_OFF_MAX; }
+    store64(r + AV1RC_OFF, off);
     if (load64(r + AV1RC_MODE) == AV1RC_CBR) {
         # the buffer holds at most its size: what the channel brings past it is lost
         var room = av1_rc_buf_bits(r) - av1_rc_init_bits(r);

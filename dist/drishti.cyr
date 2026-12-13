@@ -3214,7 +3214,7 @@ enum Av1FgOff {
 # and CDFs live in the decoder proper.
 # ================================================================
 enum Av1RefOff {
-    AV1REF_VALID              = 0;      # [8]
+    AV1REF_VALID              = 0;      # [8] RefValid (5.9.2 / 5.9.4 / 7.20); no decode reads it: av1_ref_held
     AV1REF_FRAME_ID           = 64;     # [8]
     AV1REF_UPSCALED_W         = 128;    # [8]
     AV1REF_FRAME_W            = 192;    # [8]
@@ -3240,10 +3240,15 @@ enum Av1RefOff {
     AV1REF_SAVED_LF_REF       = 12480;   # [8 slot][8] loop_filter_ref_deltas      -> 12992
     AV1REF_SAVED_LF_MODE      = 12992;   # [8 slot][2] loop_filter_mode_deltas     -> 13120
     AV1REF_SAVED_GRAIN        = 13120;   # [8] i64 pointers to each slot's saved film_grain_params block (7.20, 0.8.4)
+    # what a frame header must check a slot against before it uses it (0.8.12; av1_frame_ref_check, the show_existing
+    # branch of av1_frame_parse_uncompressed_header). Below AV1REF_OWN, so av1_decoder_reset clears them:
+    AV1REF_HELD               = 13184;   # [8] 1 once a frame is saved in the slot (FrameStore[ i ] is not empty)
+    AV1REF_MONO               = 13248;   # [8] mono_chrome of the sequence the slot's frame was decoded under
+    AV1REF_SHOWABLE           = 13312;   # [8] the slot's frame may be shown by show_existing_frame (6.8.2) -> 13376
     # the slots' OWN buffers for the four saved blocks above (0.8.5), [kind][slot] — see av1_ref_own_copy
-    AV1REF_OWN                = 13184;   # [4 kinds][8] buffer pointers -> 13440
-    AV1REF_OCAP               = 13440;   # [4 kinds][8] their capacities in bytes -> 13696
-    AV1REF_SIZE               = 13696;
+    AV1REF_OWN                = 13376;   # [4 kinds][8] buffer pointers -> 13632
+    AV1REF_OCAP               = 13632;   # [4 kinds][8] their capacities in bytes -> 13888
+    AV1REF_SIZE               = 13888;
 }
 enum Av1RefOwnKind {
     AV1REF_K_MF    = 0;   # the saved motion field
@@ -3403,6 +3408,17 @@ fn av1_ref_mi_cols(r, i): i64 { return load64(r + AV1REF_MI_COLS + (i * 8)); }
 fn av1_ref_mi_rows(r, i): i64 { return load64(r + AV1REF_MI_ROWS + (i * 8)); }
 fn av1_ref_frame_type(r, i): i64 { return load64(r + AV1REF_FRAME_TYPE + (i * 8)); }
 fn av1_ref_order_hint(r, i): i64 { return load64(r + AV1REF_ORDER_HINT + (i * 8)); }
+fn av1_ref_bit_depth(r, i): i64 { return load64(r + AV1REF_BITDEPTH + (i * 8)); }
+fn av1_ref_subx(r, i): i64 { return load64(r + AV1REF_SUBX + (i * 8)); }
+fn av1_ref_suby(r, i): i64 { return load64(r + AV1REF_SUBY + (i * 8)); }
+fn av1_ref_mono(r, i): i64 { return load64(r + AV1REF_MONO + (i * 8)); }
+# 1 once a frame has been saved in slot i (since av1_ref_state_new or av1_decoder_reset): FrameStore[ i ] holds a
+# frame. RefValid cannot say this. 5.9.2 also clears RefValid when an error resilient frame's ref_order_hint[ i ]
+# differs from the slot's, and there the slot still holds its frame; libaom fills such a slot with grey and keeps it
+# referenceable (decodeframe.c, "valid_for_referencing[ref_idx] = 1").
+fn av1_ref_held(r, i): i64 { return load64(r + AV1REF_HELD + (i * 8)); }
+# RefShowableFrame: showable_frame of the frame in slot i (6.8.2), 0 once a key frame in it has been shown again
+fn av1_ref_showable(r, i): i64 { return load64(r + AV1REF_SHOWABLE + (i * 8)); }
 fn av1_ref_saved_order_hint(r, i, refFrame): i64 {
     return load64(r + AV1REF_SAVED_ORDER_HINTS + ((i * 8 + refFrame) * 8));
 }
@@ -3506,8 +3522,9 @@ fn av1_scale_factor(ref_dim, cur_dim): i64 {
 
 fn av1_is_scaled(fh, refs, ref_frame): i64 {
     # hostile guards: a refFrame outside LAST..ALTREF or an unset/lying slot index
-    # must not index fh/refs OOB — report "scaled" (the conservative branch: the
-    # caller falls to the OBMC/SIMPLE read and scaled-ref MC is rejected anyway).
+    # must not index fh/refs OOB — report "scaled" (the conservative branch: no
+    # LOCALWARP read, no warp; a scaled reference is still predicted from, by the
+    # 7.11.3.3 scaled path). A lying slot is refused when the reference is fetched.
     if (ref_frame < AV1_LAST_FRAME || ref_frame > AV1_ALTREF_FRAME) { return 1; }
     var ref_idx = av1_fh_ref_frame_idx(fh, ref_frame - AV1_LAST_FRAME);
     if (ref_idx < 0 || ref_idx > 7) { return 1; }
@@ -4922,6 +4939,46 @@ fn av1_set_frame_refs(s, refs, fh, last_idx, gold_idx): i64 {
     return DR_OK;
 }
 
+# The slots an inter frame names (5.9.2 ref_frame_idx[ i ], coded or derived by set_frame_refs) must hold a frame
+# it can predict from, which libaom and dav1d both check before any of it is used. A frame that fails is refused
+# here, as a conformance violation (AV1_ERR_BAD_FRAME), rather than failing later as a bad argument when motion
+# compensation reaches the slot, or decoding when no block happens to predict from it. deltas[ i ] is the coded
+# delta_frame_id_minus_1 of reference i (read only with frame ids). Per reference, a slot is refused when:
+# - it holds no frame (6.8.2: RefValid[ ref_frame_idx[ i ] ] is 1; libaom "Inter frame requests nonexistent
+#   reference"). The slot's frame, not RefValid: see av1_ref_held;
+# - with frame ids, expectedFrameId[ i ] = ( current_frame_id + ( 1 << idLen ) - ( delta_frame_id_minus_1 + 1 ) )
+#   % ( 1 << idLen ) is not RefFrameId[ ref_frame_idx[ i ] ] (6.8.2; libaom "Reference buffer frame ID mismatch");
+# - its frame was decoded under another bit depth or chroma format than the active sequence's (6.8.2: the selected
+#   reference frames match the current frame in bit depth and chroma subsampling; libaom "Referenced frame has
+#   incompatible color format"). Monochrome is a format of its own here: 4:0:0 and 4:2:0 have the same subsampling,
+#   and a monochrome frame over 4:2:0 references decoded, as a monochrome picture, before 0.8.12.
+# dav1d refuses each of these streams too (tests/av1_refuse.tcyr's cases, run through both). A slot only frame-id
+# marking invalidated (5.9.4 mark_ref_frames, RefValid 0) is not refused on that alone, as libaom refuses it: the
+# frame-id comparison above refuses it whenever the frame's ids run forward.
+# Returns DR_OK or AV1_ERR_BAD_FRAME.
+fn av1_frame_ref_check(s, refs, fh, deltas): i64 {
+    var fid = av1_seq_frame_id_present(s);
+    var m = 1 << (av1_seq_add_frame_id_len(s) + av1_seq_delta_frame_id_len(s));   # 1 << idLen
+    var i = 0;
+    while (i < AV1_REFS_PER_FRAME) {
+        var slot = av1_fh_ref_frame_idx(fh, i);
+        if ((slot < 0) || (slot >= AV1_NUM_REF_FRAMES)) { return AV1_ERR_BAD_FRAME; }
+        if (av1_ref_held(refs, slot) == 0) { return AV1_ERR_BAD_FRAME; }
+        if (fid) {
+            var expected = (av1_fh_current_frame_id(fh) + m - (load64(deltas + (i * 8)) + 1)) % m;
+            if (expected != av1_ref_frame_id(refs, slot)) { return AV1_ERR_BAD_FRAME; }
+        }
+        if ((av1_ref_bit_depth(refs, slot) != av1_seq_bitdepth(s))
+          || (av1_ref_subx(refs, slot) != av1_seq_subsampling_x(s))
+          || (av1_ref_suby(refs, slot) != av1_seq_subsampling_y(s))
+          || (av1_ref_mono(refs, slot) != av1_seq_mono(s))) {
+            return AV1_ERR_BAD_FRAME;
+        }
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
 # ================================================================
 # uncompressed_header() — 5.9.2. The main entry.
 # ================================================================
@@ -4985,6 +5042,22 @@ fn av1_frame_parse_uncompressed_header(s, refs, tid, sid, buf, len, out_err): i6
             }
             var ft = av1_ref_frame_type(refs, idx);
             store64(fh + AV1FH_FRAME_TYPE, ft);
+            if (dr_br_err(br) != DR_OK) { store64(out_err, dr_br_err(br)); return 0; }
+            # 6.8.2: the frame shown must have had showable_frame 1, so a key frame is shown this way at most once;
+            # with frame ids, display_frame_id must be the slot's RefFrameId. libaom ("Buffer does not contain a
+            # showable frame", "Reference buffer frame ID mismatch") and the dav1d command line refuse both (dav1d's
+            # library shows an unshowable frame unless strict_std_compliance is set). An empty slot is the DPB
+            # load's to refuse (av1_dpb_load, DR_ERR_BAD_HEADER).
+            if (av1_ref_held(refs, idx) != 0) {
+                var bad_id = 0;
+                if (av1_seq_frame_id_present(s)) {
+                    bad_id = load64(fh + AV1FH_DISPLAY_FRAME_ID) != av1_ref_frame_id(refs, idx);
+                }
+                if ((av1_ref_showable(refs, idx) == 0) || bad_id) {
+                    store64(out_err, AV1_ERR_BAD_FRAME);
+                    return 0;
+                }
+            }
             if (ft == AV1_KEY_FRAME) {
                 store64(fh + AV1FH_REFRESH_FRAME_FLAGS, all_frames);
             }
@@ -5168,16 +5241,22 @@ fn av1_frame_parse_uncompressed_header(s, refs, tid, sid, buf, len, out_err): i6
             }
         }
         store64(fh + AV1FH_SHORT_SIGNALING, short_sig);
+        var deltas[56];   # bytes: delta_frame_id_minus_1 of each of the 7 references (i64 each)
         var i = 0;
         while (i < AV1_REFS_PER_FRAME) {
             if (short_sig == 0) {
                 store64(fh + AV1FH_REF_FRAME_IDX + (i * 8), dr_br_read_bits(br, 3));   # ref_frame_idx[i] f(3)
             }
+            store64(&deltas + (i * 8), 0);
             if (av1_seq_frame_id_present(s)) {
-                dr_br_read_bits(br, av1_seq_delta_frame_id_len(s));   # delta_frame_id_minus_1 f(n)
+                var dfid = dr_br_read_bits(br, av1_seq_delta_frame_id_len(s));   # delta_frame_id_minus_1 f(n)
+                store64(&deltas + (i * 8), dfid);
             }
             i = i + 1;
         }
+        if (dr_br_err(br) != DR_OK) { store64(out_err, dr_br_err(br)); return 0; }
+        var rce = av1_frame_ref_check(s, refs, fh, &deltas);   # before frame_size_with_refs reads a slot's size
+        if (rce != DR_OK) { store64(out_err, rce); return 0; }
         if (frame_size_override && (error_resilient == 0)) {
             var rc2 = av1_frame_size_with_refs(br, s, refs, fh);
             if (rc2 != DR_OK) { store64(out_err, rc2); return 0; }
@@ -5297,6 +5376,11 @@ fn av1_frame_update_refs(refs, s, fh): i64 {
             store64(refs + AV1REF_SUBX + (i * 8), av1_seq_subsampling_x(s));
             store64(refs + AV1REF_SUBY + (i * 8), av1_seq_subsampling_y(s));
             store64(refs + AV1REF_BITDEPTH + (i * 8), av1_seq_bitdepth(s));
+            store64(refs + AV1REF_MONO + (i * 8), av1_seq_mono(s));
+            store64(refs + AV1REF_HELD + (i * 8), 1);
+            # RefShowableFrame: a shown existing KEY frame saves 0 into every slot (its header's showable_frame),
+            # so it cannot be shown again (6.8.2, as libaom resets it)
+            store64(refs + AV1REF_SHOWABLE + (i * 8), av1_fh_showable_frame(fh));
             store64(refs + AV1REF_ORDER_HINT + (i * 8), av1_fh_order_hint(fh));
             var j = 0;
             while (j < AV1_REFS_PER_FRAME) {
@@ -9208,9 +9292,8 @@ fn av1_intra_filter_intra(above, left, filter_intra_mode, w, h, bit_depth, pred)
 # Returns DR_OK, DR_ERR_OOM, DR_ERR_BOUNDS. Chroma-from-luma is not a mode here:
 # av1_transform_block predicts UV_CFL_PRED as DC_PRED, then runs
 # av1_predict_chroma_from_luma over it.
-# av1_intra_predict — predict into the FRAME (the original contract; every existing caller
-# keeps its exact argument list, which matters because Cyrius does not hard-fail a wrong ARG
-# COUNT). Delegates to av1_intra_predict_gen with a null scratch.
+# av1_intra_predict — predict into the FRAME: the frame-write form of av1_intra_predict_gen
+# (a null scratch), kept for the callers that predict in place.
 fn av1_intra_predict(frame, plane, x, y, have_left, have_above,
   have_above_right, have_below_left, mode, angle_delta, use_filter_intra,
   filter_intra_mode, enable_edge_filter, filter_type, log2w, log2h,
@@ -9379,9 +9462,11 @@ fn av1_imin(a, b): i64 {
 # -16..16, a caller input (read by av1_read_cfl_alphas, 5.11.45, in the
 # mode info). max_luma_w / max_luma_h are the valid luma
 # sample extents (MaxLumaW / MaxLumaH, 7.11.5 semantics — also caller
-# inputs); they are clamped to the luma plane here as an OOB backstop so a
+# inputs); as an OOB backstop they are clamped from above to the luma plane's
+# allocation, and an extent under one subsampled sample is refused, so a
 # lying extent can never drive an out-of-bounds luma read.
-# Returns DR_OK or DR_ERR_OOM.
+# Returns DR_OK, DR_ERR_BOUNDS (a chroma block outside its plane, a luma
+# extent under 1 << subX / 1 << subY) or DR_ERR_OOM.
 fn av1_predict_chroma_from_luma(frame, plane, start_x, start_y, log2w, log2h,
   alpha, max_luma_w, max_luma_h): i64 {
     var w = 1 << log2w;
@@ -9412,6 +9497,10 @@ fn av1_predict_chroma_from_luma(frame, plane, start_x, start_y, log2w, log2h,
     var luma_ph = dr_frame_plane_alloc_h(frame, 0) + dr_frame_border(frame);
     if (max_luma_w > luma_pw) { max_luma_w = luma_pw; }
     if (max_luma_h > luma_ph) { max_luma_h = luma_ph; }
+    # ...and from below: an extent under one subsampled sample made lim_x / lim_y below negative, so every luma read
+    # fell before the plane (on a border-0 frame, before its buffer). No stream reaches it: every luma transform
+    # block sets MaxLumaW / MaxLumaH to startX + stepX * 4 >= 4 before its chroma (av1_transform_block).
+    if ((max_luma_w < (1 << sub_x)) || (max_luma_h < (1 << sub_y))) { return DR_ERR_BOUNDS; }
     # L[i][j]: subsampled luma with 3 fractional bits (w*h i64, <= 32*32).
     var lbuf = dr_alloc(w * h * 8);
     if (lbuf == 0) { return DR_ERR_OOM; }
@@ -17973,10 +18062,11 @@ fn av1_coeffs_decode(sd, cc, ncc, plane, tx_size, ttx, x4, y4, max_x4, max_y4,
             if (qv > (AV1_NUM_BASE_LEVELS + AV1_COEFF_BASE_RANGE)) {
                 var length = 0;
                 var done = 0;
-                # Cap the unary length: a valid coefficient is <= 20 bits
-                # (Quant is masked to 0xFFFFF), so length is at most 20. The
-                # bound rejects a truncated/hostile stream whose exhausted
-                # symbol reader would otherwise loop forever (never-hang rule).
+                # The golomb prefix (5.11.39). The cap of 24 only ends the loop: an exhausted symbol reader can return
+                # 0 forever (never-hang rule). It refuses nothing. A length past 20 breaks a conformance requirement
+                # (golomb_length_bit's semantics: it is 1 when length is 20), which libaom refuses (read_golomb,
+                # "Invalid length in read_golomb") and dav1d decodes (its prefix runs to 32), so it is decoded, not
+                # refused. Quant is masked to 20 bits below either way.
                 while ((done == 0) && (length < 24)) {
                     length = length + 1;
                     var lb = av1_sym_read_bool(sd);
@@ -18047,6 +18137,18 @@ fn av1_coeffs_encode(enc, cc, ncc, plane, tx_size, ttx, tx_type, x4, y4, max_x4,
     if ((tx_size == 17) || (tx_size == 18)) { seg_eob = 512; }
     var cul_level = 0;
     var dc_category = 0;
+    # A level the decoder cannot get back is refused before any symbol is written: the decoder masks Quant to 20 bits
+    # (5.11.39), so |level| <= 0xFFFFF, which also keeps the golomb prefix within the 20 bits its semantics allow.
+    # Above it the writer used to code a prefix of 21 or more bits, or a level the mask turns into another.
+    if (eob > 0) {
+        var vscan = av1_get_scan(tx_size, tx_type);
+        var vc = 0;
+        while (vc < eob) {
+            var vq = load64(quant + (load64(vscan + (vc * 8)) * 8));
+            if ((vq > 1048575) || (vq < (0 - 1048575))) { return DR_ERR_BOUNDS; }
+            vc = vc + 1;
+        }
+    }
 
     var skip_ctx = av1_txb_skip_ctx(plane, x4, y4, w4, h4, w, h, max_x4, max_y4,
       bw, bh, above_lvl, left_lvl, above_dc, left_dc);
@@ -18256,7 +18358,7 @@ enum Av1TileOff {
     AV1TILE_INTERTX   = 320;  # InterTxSizes grid
     AV1TILE_LFTX      = 328;  # LoopfilterTxSizes: 3 per-plane grids (stride MiCols)
     AV1TILE_CDEFIDX   = 352;  # CdefIdx grid (per-64x64, MI-indexed; init -1)
-    AV1TILE_CDEF_CTX  = 360;  # CDEF read context (7 i64) for read_cdef/write_cdef; 0 = off
+    AV1TILE_CDEF_CTX  = 360;  # CDEF read context (an Av1CdefCtx, 8 i64) for read_cdef/write_cdef; 0 = off
     AV1TILE_LRPARAMS  = 368;  # Av1LrParams ptr for read_lr in the SB loop; 0 = off
     # --- multi-tile foundation (0.7.47): the MI grids are FRAME-addressed. FMI_COLS/
     #     FMI_ROWS are the whole-frame MI dimensions — the grid alloc size AND the
@@ -18292,7 +18394,7 @@ enum Av1TileOff {
     AV1TILE_CCII      = 504;  # per-tile adaptive iicdf blob
     AV1TILE_CCMV      = 512;  # per-tile adaptive mvcdf blob
     AV1TILE_SKIPMODES = 520;  # SkipModes grid (frame-addressed; shared)
-    AV1TILE_ICDEF     = 528;  # the 5.11.18 driver's 7-slot cdef record (0 = splice off)
+    AV1TILE_ICDEF     = 528;  # the 5.11.18 driver's cdef record, an Av1CdefCtx (0 = splice off)
     AV1TILE_IERR      = 536;  # STICKY inter-lane error (the partition walk discards
     #                           block returns; the tile driver reads this after the loop)
     AV1TILE_TXTYPES   = 544;  # per-4x4 luma TxTypes grid (var-tx chroma co-location; shared)
@@ -18769,23 +18871,22 @@ fn av1_cdefidx_set(tile, r, c, v): i64 {
     store64(load64(tile + AV1TILE_CDEFIDX) + (((r * load64(tile + AV1TILE_FMI_COLS)) + c) * 8), v);
     return 0;
 }
-# Build the CDEF read context (7 i64) the mode-info splice consumes: the frame-
-# level flags + the CdefIdx grid pointer/stride + a `plan` grid (encode source of
-# cdef_idx; 0 on decode). Call after av1_tile_grids_new. Layout: the Av1CdefCtx enum (av1_modeinfo.cyr) —
-# [0]enable_cdef [1]cdef_bits [2]coded_lossless [3]allow_intrabc [4]grid [5]stride [6]plan [7]rows.
+# Build the CDEF read context (8 i64) the mode-info splice consumes: the frame-
+# level flags + the CdefIdx grid pointer/stride/rows + a `plan` grid (encode source of
+# cdef_idx; 0 on decode). Call after av1_tile_grids_new. Layout: the Av1CdefCtx enum (av1_modeinfo.cyr).
 fn av1_tile_set_cdef_ctx(tile, enable_cdef, cdef_bits, coded_lossless, allow_intrabc, plan): i64 {
     # Must run after av1_tile_grids_new: we capture the CdefIdx grid pointer, so a
     # null grid here would give read_cdef a null deref. Fail fast instead.
     if (load64(tile + AV1TILE_CDEFIDX) == 0) { return DR_ERR_BOUNDS; }
     var ctx = dr_alloc(AV1CDC_SIZE);   # AV1CDC_SIZE bytes
     if (ctx == 0) { return DR_ERR_OOM; }
-    store64(ctx + 0, enable_cdef);
-    store64(ctx + 8, cdef_bits);
-    store64(ctx + 16, coded_lossless);
-    store64(ctx + 24, allow_intrabc);
-    store64(ctx + 32, load64(tile + AV1TILE_CDEFIDX));
-    store64(ctx + 40, load64(tile + AV1TILE_FMI_COLS));   # CdefIdx stride = frame MiCols
-    store64(ctx + 48, plan);
+    store64(ctx + AV1CDC_ENABLE, enable_cdef);
+    store64(ctx + AV1CDC_BITS, cdef_bits);
+    store64(ctx + AV1CDC_LOSSLESS, coded_lossless);
+    store64(ctx + AV1CDC_INTRABC, allow_intrabc);
+    store64(ctx + AV1CDC_GRID, load64(tile + AV1TILE_CDEFIDX));
+    store64(ctx + AV1CDC_STRIDE, load64(tile + AV1TILE_FMI_COLS));   # CdefIdx stride = frame MiCols
+    store64(ctx + AV1CDC_PLAN, plan);
     store64(ctx + AV1CDC_ROWS, load64(tile + AV1TILE_FMI_ROWS));   # CdefIdx rows = frame MiRows
     store64(tile + AV1TILE_CDEF_CTX, ctx);
     return DR_OK;
@@ -18928,12 +19029,14 @@ fn av1_coeff_ctx_row(tile, start_y, suby): i64 {
 # The dequantization a transform block of plane / tx_sz / tx_type is reconstructed with (7.12.2, 7.12.3): its DC and
 # AC steps and its quantizer matrix (0 when flat), into out[ 0 .. 2 ]. DR_OK, or DR_ERR_OOM from the matrix table.
 # Per-plane DC/AC quant deltas (7.12.2) come from the frame header the tile carries at SEG_FH (the intra lane's qindex
-# source; AV1TILE_FH is 0 on an intra tile); fh == 0 for a bare test tile -> deltas 0. A LOSSLESS block keeps the
-# fixed dc_q(0)/ac_q(0) its WHT inverts: a conformant lossless block has all deltas 0 anyway (av1_compute_lossless
-# requires it), and the guard also shields the base_q == 0 lossless shortcut (av1_partition.cyr — deltas-blind) from a
-# hostile delta. The quantizer matrix (7.12.3 step 1b, 0.8.4): SegQMLevel follows LosslessArray[ segment_id ], the
-# block's lossless flag; 0 (flat) for a bare test tile (qfh 0). The qindex is the block's (per segment). Shared with
-# the encoder's transform type search (src/av1_enc.cyr), which reconstructs each candidate as this does.
+# source; AV1TILE_FH is 0 on an intra tile); fh == 0 for a bare test tile -> deltas 0. A LOSSLESS block takes no plane
+# delta: a conformant lossless block has all deltas 0 anyway (av1_compute_lossless requires it), and the guard also
+# shields the base_q == 0 lossless shortcut (av1_partition.cyr — deltas-blind) from a hostile delta. Its qindex is
+# still the block's get_qindex( 0, segment_id ) (7.12.2): 0 unless delta_q moved CurrentQIndex, and then the spec,
+# libaom and drishti all dequantize at that qindex before the WHT. The quantizer matrix (7.12.3 step 1b, 0.8.4):
+# SegQMLevel follows LosslessArray[ segment_id ], the block's lossless flag; 0 (flat) for a bare test tile (qfh 0). The
+# qindex is the block's (per segment). Shared with the encoder's transform type search (src/av1_enc.cyr), which
+# reconstructs each candidate as this does.
 var Av1_Tx_Dq = 0;   # 3 i64: transform_block's av1_tx_dequant output
 fn av1_tx_dq_scratch(): i64 {
     if (Av1_Tx_Dq != 0) { return Av1_Tx_Dq; }
@@ -19871,7 +19974,27 @@ fn av1_decode_partition(tile, r, c, bsize): i64 {
 # plan_tx[*blk_cur] are the block mode / tx size at each decode_block. Cursors
 # are i64 pointers. Mirrors decode_partition's traversal so the stream reads back
 # identically. (Supports NONE / HORZ / VERT / SPLIT — the encode-lane subset the
-# round-trip test exercises; the A/B/4 encode is grown with the encoder arc.)
+# round-trip test exercises; the encoder, src/av1_enc.cyr, writes its own trees.)
+#
+# 1 when a plan's partition at a node of size bsize is one this lane writes AND
+# the reader can produce there (5.11.4): with both halves inside the tile any of
+# NONE / HORZ / VERT / SPLIT (bsl 1's four symbols are exactly these); past the
+# bottom edge (has_cols only) HORZ or SPLIT, the two split_or_horz codes; past the
+# right edge VERT or SPLIT; past both, SPLIT, coded by nothing. Another plan was
+# written as something else before 0.8.12: an A/B/4 partition coded its symbol and
+# was then walked as a SPLIT (a 16x8 node then giving BLOCK_INVALID, -1, as a
+# block size), and an edge node's NONE / VERT was coded as the HORZ the reader
+# then decodes.
+fn av1_encode_partition_ok(partition, has_rows, has_cols): i64 {
+    if (has_rows && has_cols) {
+        var basic = (partition == AV1_PARTITION_NONE) || (partition == AV1_PARTITION_HORZ);
+        return basic || (partition == AV1_PARTITION_VERT) || (partition == AV1_PARTITION_SPLIT);
+    }
+    if (partition == AV1_PARTITION_SPLIT) { return 1; }
+    if (has_cols) { return partition == AV1_PARTITION_HORZ; }
+    if (has_rows) { return partition == AV1_PARTITION_VERT; }
+    return 0;
+}
 fn av1_encode_block_next(tile, r, c, sub_size, plan_mi, plan_tx, blk_cur): i64 {
     var i = load64(blk_cur);
     # a block's own refusal (an unrepresentable plan, an OOM) is latched on the encoder — the walk above drops
@@ -19900,6 +20023,10 @@ fn av1_encode_partition(tile, r, c, bsize, plan_part, part_cur, plan_mi, plan_tx
     if (bsize >= AV1_BLOCK_8X8) {
         partition = load64(plan_part + (load64(part_cur) * 8));
         store64(part_cur, load64(part_cur) + 1);
+        # a plan this lane cannot write as itself is refused, latched on the encoder (av1_encode_partition_ok)
+        if (av1_encode_partition_ok(partition, has_rows, has_cols) == 0) {
+            return av1_sym_enc_fail(enc, DR_ERR_BOUNDS);
+        }
         var ctx = av1_partition_ctx(tile, r, c, bsize, avail_u, avail_l);
         if (has_rows && has_cols) {
             av1_write_partition(enc, ncc, ctx, bsl, partition);
@@ -21068,6 +21195,14 @@ fn av1_decode_tile(tile): i64 {
                   av1_lr_intrabc(lrp), av1_lr_superres(lrp), av1_lr_srdenom(lrp));
             }
             av1_decode_partition(tile, r, c, sb_bsize);
+            # A tile that has failed stops at the next superblock, as libaom's does (aom_reader_has_overflowed):
+            # once an error is latched every later read is 0, and once SymbolMaxBits < -14 exit_symbol must refuse
+            # the tile (8.2.4; SymbolMaxBits only falls). Decoding the rest from zero padding changed no outcome and
+            # cost the whole tile's prediction, reconstruction and allocations, for a tile of a few bytes. (An
+            # inter-lane error, AV1TILE_IERR, already makes every later block return at its start.)
+            var sd = load64(tile + AV1TILE_SD);
+            if (av1_sym_dec_err(sd) != DR_OK) { return av1_sym_dec_err(sd); }
+            if (av1_sym_dec_max_bits(sd) < (0 - 14)) { return av1_sym_dec_fail(sd, AV1_ERR_BAD_FRAME); }
             c = c + sb4;
         }
         r = r + sb4;
@@ -21075,12 +21210,16 @@ fn av1_decode_tile(tile): i64 {
     return av1_sym_dec_err(load64(tile + AV1TILE_SD));
 }
 
-# encode_tile — the paired superblock loop for the encode lane (plan-driven).
+# encode_tile — the paired superblock loop for the encode lane (plan-driven). It walks the tile's own MI window, as
+# decode_tile does: until 0.8.12 it walked 0..MI_ROWS x 0..MI_COLS, the window's EXTENT, so a tile whose window does
+# not start at the frame's origin was coded at the origin (its grids and contexts those of the wrong blocks).
 fn av1_encode_tile(tile, plan_part, plan_mi, plan_tx): i64 {
     var frame = load64(tile + AV1TILE_FRAME);
     var num_planes = dr_frame_num_planes(frame);
-    var mi_rows = load64(tile + AV1TILE_MI_ROWS);
-    var mi_cols = load64(tile + AV1TILE_MI_COLS);
+    var row_start = load64(tile + AV1TILE_ROW_START);
+    var row_end = load64(tile + AV1TILE_ROW_END);
+    var col_start = load64(tile + AV1TILE_COL_START);
+    var col_end = load64(tile + AV1TILE_COL_END);
     var fmi_cols = load64(tile + AV1TILE_FMI_COLS);   # frame stride for the CdefIdx grid
     var fmi_rows = load64(tile + AV1TILE_FMI_ROWS);   # frame row bound for the CdefIdx grid
     av1_clear_above_context(tile, num_planes);
@@ -21102,11 +21241,11 @@ fn av1_encode_tile(tile, plan_part, plan_mi, plan_tx): i64 {
         sb4 = AV1_SB4_128;
         sb_bsize = AV1_BLOCK_128X128;
     }
-    var r = 0;
-    while (r < mi_rows) {
+    var r = row_start;
+    while (r < row_end) {
         av1_clear_left_context(tile, num_planes);
-        var c = 0;
-        while (c < mi_cols) {
+        var c = col_start;
+        while (c < col_end) {
             av1_dctx_sb_start(dctx);                 # mirror: ReadDeltas = delta_q_present
             if (cdef_grid != 0) { av1_clear_cdef(cdef_grid, fmi_cols, fmi_rows, r, c, use128); }
             if (lrp != 0) {
@@ -27424,11 +27563,16 @@ fn av1_read_mv(sd, cc, mv_ctx, allow_hp, force_int, pred_row, pred_col, out_mv):
 # class c (c>=1) covers (2^(c+3), 2^(c+4)]. Under force_int the fractional part is
 # 3 (not coded); under !allow_hp the hp bit is 1 (not coded) — the caller must
 # hand a difference consistent with those (as a real decode always produces).
+# The classes reach |diff| = 16384 (MV_CLASS_10's last value): a difference of 0
+# (the joint codes none) or past 16384 has no coding, and is refused before any
+# symbol — DR_ERR_BOUNDS, latched on enc. It used to be written as another vector
+# (the class clamped to 10, its low ten bits kept: 20000 decoded as 11808).
 # ================================================================
 fn av1_write_mv_component(enc, cc, mv_ctx, comp, allow_hp, force_int, diff): i64 {
     var sign = 0;
     var mag = diff;
     if (diff < 0) { sign = 1; mag = 0 - diff; }
+    if ((mag < 1) || (mag > 16384)) { return av1_sym_enc_fail(enc, DR_ERR_BOUNDS); }
     av1_sym_encode_symbol(enc, av1_mvcdf_sign(cc, mv_ctx, comp), 2, sign);
     var offset = mag - 1;
     var mv_class = AV1_MV_CLASS_0;
@@ -27438,12 +27582,6 @@ fn av1_write_mv_component(enc, cc, mv_ctx, comp, allow_hp, force_int, diff): i64
         while (m > 1) { m = m >> 1; hb = hb + 1; }
         mv_class = hb - 3;
     }
-    # A valid decode caps mv_class at MV_CLASSES-1 (10), so a representable
-    # |diff| never exceeds 16384 and mv_class never exceeds 10. Clamp defensively
-    # (matching libaom's MV_CLASS_10 cap) so a hostile/buggy out-of-range diff
-    # from a future caller can never index the class symbol or the bit CDF out of
-    # bounds — a no-op for every representable difference.
-    if (mv_class > (AV1_MV_CLASSES - 1)) { mv_class = AV1_MV_CLASSES - 1; }
     av1_sym_encode_symbol(enc, av1_mvcdf_class(cc, mv_ctx, comp), AV1_MV_CLASSES, mv_class);
     if (mv_class == AV1_MV_CLASS_0) {
         var bit = (offset >> 3) & 1;
@@ -27478,7 +27616,9 @@ fn av1_write_mv_component(enc, cc, mv_ctx, comp, allow_hp, force_int, diff): i64
 }
 
 # write_mv — the inverse encode of read_mv: emit mv_joint then the non-zero
-# components of (diff_row, diff_col).
+# components of (diff_row, diff_col). A component past 16384 is refused
+# (av1_write_mv_component); the joint is written first, so the error latched on enc
+# is what the caller must check.
 fn av1_write_mv(enc, cc, mv_ctx, allow_hp, force_int, diff_row, diff_col): i64 {
     var joint = AV1_MV_JOINT_ZERO;
     if ((diff_row != 0) && (diff_col != 0)) { joint = AV1_MV_JOINT_HNZVNZ; }
@@ -27495,7 +27635,7 @@ fn av1_write_mv(enc, cc, mv_ctx, allow_hp, force_int, diff_row, diff_col): i64 {
     if ((joint == AV1_MV_JOINT_HNZVZ) || (joint == AV1_MV_JOINT_HNZVNZ)) {
         av1_write_mv_component(enc, cc, mv_ctx, 1, allow_hp, force_int, diff_col);
     }
-    return DR_OK;
+    return av1_sym_enc_err(enc);
 }
 
 # ================================================================
@@ -27513,11 +27653,14 @@ fn av1_write_mv(enc, cc, mv_ctx, allow_hp, force_int, diff_row, diff_col): i64 {
 # copy, 0.8.4) uses none of them: its vector is a read_mv under MV_INTRABC_CONTEXT
 # (av1_intrabc_read_dv, src/av1_intertile.cyr).
 # ================================================================
+# The *_CONTEXTS / *_REFS / BLOCK_SIZE_GROUPS members here and in Av1RefReadConst below that no code names are the
+# spec's section 3 CDF table dimensions, kept as the record of them: the CDF blob accessors (av1_imcdf_*, av1_refcdf_*)
+# write the same numbers as literals in their offset arithmetic.
 enum Av1InterModeConst {
-    AV1_NEW_MV_CONTEXTS       = 6;
-    AV1_ZERO_MV_CONTEXTS      = 2;
-    AV1_REF_MV_CONTEXTS       = 6;
-    AV1_DRL_MODE_CONTEXTS     = 3;
+    AV1_NEW_MV_CONTEXTS       = 6;    # NEW_MV_CONTEXTS (the New_Mv CDF table's contexts)
+    AV1_ZERO_MV_CONTEXTS      = 2;    # ZERO_MV_CONTEXTS
+    AV1_REF_MV_CONTEXTS       = 6;    # REF_MV_CONTEXTS
+    AV1_DRL_MODE_CONTEXTS     = 3;    # DRL_MODE_CONTEXTS
     AV1_COMPOUND_MODES        = 8;    # COMPOUND_MODES (compound_mode symbol alphabet)
     AV1_COMPOUND_MODE_CONTEXTS = 8;   # COMPOUND_MODE_CONTEXTS
     AV1_COMP_NEWMV_CTXS       = 5;    # COMP_NEWMV_CTXS (NewMvContext clamp for the ctx map)
@@ -29580,19 +29723,26 @@ fn av1_inter_block_mode_info(sd, cc_ref, cc_im, cc_ii, cc_mv, out, ctx, nb, ws, 
 
 # assign_mv encoder inverses — mirror av1_assign_mv_list's predictor derivation and
 # emit the NEWMV difference (everything else codes nothing; the mv must equal its
-# predictor, which is the round-trip's invariant, not re-checked here).
+# predictor, which is the round-trip's invariant, not re-checked here). A NEWMV
+# vector a conforming stream cannot carry is refused, DR_ERR_BOUNDS latched on enc:
+# assign_mv must return with is_mv_valid 1 (6.10.25), every |Mv[ comp ]| < 1 << 14.
+# libaom refuses such a frame (decodemv.c, assign_mv); dav1d decodes it, as drishti's
+# decoder does.
 fn av1_write_assign_mv_list(enc, mvcc, mvctx, comp_mode, ref_mv_idx, ref_list, mv_ctx,
   allow_hp, force_int, mv): i64 {
     if (comp_mode != AV1_NEWMV) { return DR_OK; }
+    var vr = load64(mv + AV1MV_ROW);
+    var vc = load64(mv + AV1MV_COL);
+    if ((vr >= 16384) || (vr <= (0 - 16384)) || (vc >= 16384) || (vc <= (0 - 16384))) {
+        return av1_sym_enc_fail(enc, DR_ERR_BOUNDS);
+    }
     var mvs = load64(mvctx + AV1MVC_STACK);
     var num = av1_mv_stack_num(mvs);
     var pos = ref_mv_idx;
     if (num <= 1) { pos = 0; }
     var pred_row = av1_mv_stack_row(mvs, pos, ref_list);
     var pred_col = av1_mv_stack_col(mvs, pos, ref_list);
-    av1_write_mv(enc, mvcc, mv_ctx, allow_hp, force_int,
-      load64(mv + AV1MV_ROW) - pred_row, load64(mv + AV1MV_COL) - pred_col);
-    return DR_OK;
+    return av1_write_mv(enc, mvcc, mv_ctx, allow_hp, force_int, vr - pred_row, vc - pred_col);
 }
 fn av1_write_assign_mv_single(enc, mvcc, mvctx, y_mode, ref_mv_idx, mv_ctx, allow_hp,
   force_int, mv): i64 {
@@ -32060,13 +32210,13 @@ fn av1_tile_set_inter_ctx(tile, fh, refs, seq, dpb): i64 {
     if ((cctx != 0) && (cgrid != 0)) {
         var ic = dr_alloc(AV1CDC_SIZE);   # AV1CDC_SIZE bytes
         if (ic == 0) { return DR_ERR_OOM; }
-        store64(ic + 0, load64(cctx + 0));       # enable_cdef
-        store64(ic + 8, load64(cctx + 8));       # cdef_bits
-        store64(ic + 16, load64(cctx + 16));     # coded_lossless
-        store64(ic + 24, load64(cctx + 24));     # allow_intrabc
-        store64(ic + 32, cgrid);
-        store64(ic + 40, fmi_cols);
-        store64(ic + 48, load64(cctx + 48));     # plan slot (write side; 0 on decode)
+        store64(ic + AV1CDC_ENABLE, load64(cctx + AV1CDC_ENABLE));
+        store64(ic + AV1CDC_BITS, load64(cctx + AV1CDC_BITS));
+        store64(ic + AV1CDC_LOSSLESS, load64(cctx + AV1CDC_LOSSLESS));
+        store64(ic + AV1CDC_INTRABC, load64(cctx + AV1CDC_INTRABC));
+        store64(ic + AV1CDC_GRID, cgrid);
+        store64(ic + AV1CDC_STRIDE, fmi_cols);
+        store64(ic + AV1CDC_PLAN, load64(cctx + AV1CDC_PLAN));   # the write side's plan (0 on decode)
         store64(ic + AV1CDC_ROWS, load64(tile + AV1TILE_FMI_ROWS));   # CdefIdx rows (frame MiRows)
         store64(tile + AV1TILE_ICDEF, ic);
     }
@@ -32822,9 +32972,10 @@ fn av1_transform_block_inter(tile, r, c, sub_size, plane, tx_sz, x, y): i64 {
         var lossless = load64(tile + AV1TILE_CUR_LOSSLESS);   # LosslessArray[ segment_id ], not qindex == 0
         # per-plane DC/AC quant deltas (7.12.2). On the inter lane the canonical fh is AV1TILE_FH
         # (set_inter_ctx wires it for every inter tile) — the SAME source this lane's per-segment
-        # qindex derives from (av1_decode_block ~L1024). A LOSSLESS block keeps the fixed
-        # dc_q(0)/ac_q(0) its WHT inverts (conformant lossless has all deltas 0; the guard also
-        # shields the qindex==0 shortcut above from a hostile delta). fh==0 (never on a real inter
+        # qindex derives from (av1_decode_block ~L1024). A LOSSLESS block takes no plane delta
+        # (conformant lossless has all deltas 0; the guard also shields the qindex==0 shortcut
+        # above from a hostile delta), but its qindex is still get_qindex( 0, segment_id ) (7.12.2),
+        # non-zero once delta_q moves CurrentQIndex (av1_tx_dequant). fh==0 (never on a real inter
         # tile) degrades to deltas 0 via av1_plane_dc/ac_delta.
         var qfh = load64(tile + AV1TILE_FH);
         var ddc = 0;
@@ -33832,7 +33983,7 @@ fn av1_encode_block_inter(tile, r, c, sub_size, fb): i64 {
     # av1_write_cdef derefs it on non-skip blocks; refuse up front, never crash.
     var icg = load64(tile + AV1TILE_ICDEF);
     if (icg != 0) {
-        if (load64(icg + 48) == 0) { return av1_ierr_latch(tile, DR_ERR_UNSUPPORTED); }
+        if (load64(icg + AV1CDC_PLAN) == 0) { return av1_ierr_latch(tile, DR_ERR_UNSUPPORTED); }
     }
     var frame = load64(tile + AV1TILE_FRAME);
     var enc = load64(tile + AV1TILE_ENC);
@@ -34330,7 +34481,7 @@ enum Av1EtrConst {
 enum Av1EtrState {
     AV1ETS_CC     = 0;     # the tile's coefficient CDFs (av1_ccdf_new)
     AV1ETS_QUANT  = 8;     # Quant[]: tw x th signed levels, stride tw (5.11.39's layout); updated in place
-    AV1ETS_COEFF  = 16;    # the forward transform: signed coefficients, stride AV1ETS_CSTRIDE
+    AV1ETS_COEFF  = 16;    # the forward transform: signed coefficients, stride AV1ETS_CSTR
     AV1ETS_CSTR   = 24;    # its stride (the transform's full width)
     AV1ETS_TXSZ   = 32;
     AV1ETS_TXTYPE = 40;
@@ -35315,8 +35466,6 @@ fn av1_egm_cubic_dbl(p, pstep, k): i64 {
     return f64_add(f64_add(f64_add(f64_mul(load64(k), load64(p)), f64_mul(load64(k + 8), load64(p + pstep))),
         f64_mul(load64(k + 16), load64(p + (2 * pstep)))), f64_mul(load64(k + 24), load64(p + (3 * pstep))));
 }
-# floor( u ) as an int, for the doubles the flow reaches
-fn av1_egm_ifloor(u): i64 { return f64_to(f64_floor(u)); }
 # sobel_filter on the 8x8 patch at sp (a layer's byte at its top-left): dir 1 d/dx, 0 d/dy, into out[ 64 ] (i64)
 fn av1_egm_sobel(sp, stride, dir, out): i64 {
     var tmp[640];    # 640 bytes: 10 rows of 8 i64, rows -1..8
@@ -36360,6 +36509,9 @@ enum Av1RcConst {
     AV1RC_BITS_MAX  = 1099511627776;  # bits a frame is predicted at most (2^40): a window's sum stays below 2^60
     AV1RC_BPS_MAX   = 1099511627776;  # the largest target, bits per second (2^40)
     AV1RC_FPS_MAX   = 1048576;   # the frame rate's numerator and denominator at most (2^20)
+    # the largest target a picture (2^40; 0.8.12 P(-1)): with AV1RC_WIN_MAX, the window's share stays at most 2^60
+    AV1RC_BPT_MAX   = 1099511627776;
+    AV1RC_OFF_MAX   = 1152921504606846976;   # the bits off target held within +-2^60: the budget within +-2^61
 }
 # THE MODEL'S CONSTANTS, fitted to drishti's own rate curves (scripts/refs/rc_ref.py, docs/adr/0004): in Q16, the
 # curvature C and the slope B of log2( bits / pixel ) over log2( step ), per frame type; a key frame's scale before
@@ -36497,14 +36649,16 @@ fn av1_rc_new(): i64 {
     return r;
 }
 # The target: bps bits a second (1..2^40) at fps_num / fps_den pictures a second (each 1..2^20); at least one bit a
-# picture. DR_OK, or DR_ERR_BOUNDS leaving the controller as it was.
+# picture, and at most AV1RC_BPT_MAX (2^40: the plan's budget, the window's share and the bits off target, stays
+# representable — 0.8.12 P(-1); 2^40 at 1 / 2^20 made 2^60 a picture, and the budget wrapped past 2^63). DR_OK, or
+# DR_ERR_BOUNDS leaving the controller as it was.
 fn av1_rc_set_target(r, bps, fps_num, fps_den): i64 {
     if ((r == 0) || (bps < 1) || (bps > AV1RC_BPS_MAX) || (fps_num < 1) || (fps_num > AV1RC_FPS_MAX)
       || (fps_den < 1) || (fps_den > AV1RC_FPS_MAX)) {
         return DR_ERR_BOUNDS;
     }
-    var bpt = (bps * fps_den) / fps_num;
-    if (bpt < 1) { return DR_ERR_BOUNDS; }
+    var bpt = (bps * fps_den) / fps_num;    # below 2^60: each factor checked above
+    if ((bpt < 1) || (bpt > AV1RC_BPT_MAX)) { return DR_ERR_BOUNDS; }
     store64(r + AV1RC_BPS, bps);
     store64(r + AV1RC_FPSN, fps_num);
     store64(r + AV1RC_FPSD, fps_den);
@@ -36686,8 +36840,8 @@ fn av1_rc_calibrate(r, q, bd, npix, bits): i64 {
     store64(r + AV1RC_S + 8, m + av1_rc_model_ki());
     return 0;
 }
-# THE UPDATE after a frame of type t coded at qindex q in bits bits: its type's scale, the bits off target, the
-# pictures left, the last qindex.
+# THE UPDATE after a frame of type t coded at qindex q in bits bits: its type's scale, the bits off target (held within
+# +-AV1RC_OFF_MAX, so the plan's budget stays representable over any clip), the pictures left, the last qindex.
 fn av1_rc_update(r, t, q, bd, npix, bits): i64 {
     var m = av1_rc_measure(t, q, bd, npix, bits);
     var n = load64(r + AV1RC_N + (t * 8));
@@ -36712,7 +36866,10 @@ fn av1_rc_update(r, t, q, bd, npix, bits): i64 {
         store64(r + AV1RC_S + 8, s);
     }
     store64(r + AV1RC_N + (t * 8), n + 1);
-    store64(r + AV1RC_OFF, load64(r + AV1RC_OFF) + load64(r + AV1RC_BPT) - bits);
+    var off = load64(r + AV1RC_OFF) + load64(r + AV1RC_BPT) - bits;
+    if (off > AV1RC_OFF_MAX) { off = AV1RC_OFF_MAX; }
+    if (off < (0 - AV1RC_OFF_MAX)) { off = 0 - AV1RC_OFF_MAX; }
+    store64(r + AV1RC_OFF, off);
     if (load64(r + AV1RC_MODE) == AV1RC_CBR) {
         # the buffer holds at most its size: what the channel brings past it is lost
         var room = av1_rc_buf_bits(r) - av1_rc_init_bits(r);
@@ -36905,7 +37062,12 @@ fn av1_epal_kmeans(data, cent, n, k, dim, max_itr, scr): i64 {
 
 # The colours among n values (vals, every stride-th i64) at bit depth bd — hist (1 << bd i64) and bins (256 i64) are
 # zeroed and filled here — and their 8-bit bins at *out_bins (the colours again at 8 bits): av1_count_colors / _highbd.
+# -1, and no bins, for a depth that is not 8..12 or a value outside 0 .. ( 1 << bd ) - 1: it would index past hist and
+# bins, and nothing is written past them (0.8.12 P(-1); av1_encoder_encode refuses such a picture before it is coded,
+# so this is the guard behind that one).
 fn av1_epal_count(vals, n, stride, bd, hist, bins, out_bins): i64 {
+    store64(out_bins, 0);
+    if ((bd < 8) || (bd > 12)) { return 0 - 1; }
     dr_fill(hist, 0, (1 << bd) * 8);
     dr_fill(bins, 0, 256 * 8);
     var sh = bd - 8;
@@ -36914,6 +37076,7 @@ fn av1_epal_count(vals, n, stride, bd, hist, bins, out_bins): i64 {
     var i = 0;
     while (i < n) {
         var v = load64(vals + ((i * stride) * 8));
+        if ((v >> bd) != 0) { return 0 - 1; }   # outside 0 .. ( 1 << bd ) - 1 (>> is logical: a negative v too)
         if (load64(hist + (v * 8)) == 0) { colors = colors + 1; }
         store64(hist + (v * 8), load64(hist + (v * 8)) + 1);
         var b = v >> sh;
@@ -37678,14 +37841,18 @@ fn av1_eibc_search(tab, rec, geo, mi_row, mi_col, bsize, dvr, dvc, spb, out): i6
 
 # --- av1_enc.cyr ---
 
-# @public — drishti AV1: the KEYFRAME ENCODER (0.8.6; intra mode decision 0.8.7) — a picture in, a temporal unit out.
+# @public — drishti AV1: THE ENCODER — pictures in, a temporal unit out for each: key frames (0.8.6; intra mode
+# decision 0.8.7), inter frames (0.8.8), the searches and the filters (0.8.9), rate control, scene cuts, palettes,
+# intra block copy, the trellis and global motion (0.8.10). THE ENCODER below is the whole of it; what each
+# AV1ENC_DECIDE_* bit decides, and on which frames, is its "WHAT DECIDE DECIDES".
 #
-# One KEY_FRAME in one tile, at 64x64 or 128x128 superblocks, every superblock split down to one block size (and SPLIT
-# wherever a larger block would cross the frame edge), the largest transform the block allows (DCT_DCT for luma; the
-# 4x4 WHT when lossless), and every transform block's levels from the quantizer (src/av1_fquant.cyr) applied to the
-# forward transform (src/av1_ftx.cyr) of the source minus the prediction, at the frame's base_q_idx (0 = lossless). A
-# block whose levels are all 0 is coded skip. The headers are the writers' (src/av1_hdrw.cyr): av1_seq_init /
-# av1_fh_init_key, no loop filter, CDEF or restoration.
+# THE KEY FRAME DECIDING NOTHING (decide 0: the 0.8.6 encoder, byte for byte): one KEY_FRAME in one tile, at 64x64 or
+# 128x128 superblocks, every superblock split down to one block size (and SPLIT wherever a larger block would cross the
+# frame edge), the largest transform the block allows (DCT_DCT for luma; the 4x4 WHT when lossless), and every
+# transform block's levels from the quantizer (src/av1_fquant.cyr) applied to the forward transform (src/av1_ftx.cyr)
+# of the source minus the prediction, at the frame's base_q_idx (0 = lossless). A block whose levels are all 0 is
+# coded skip. The headers are the writers' (src/av1_hdrw.cyr): av1_seq_init / av1_fh_init_key; no loop filter, CDEF
+# or restoration unless decide asks for them.
 #
 # THE MODES are DC_PRED in every plane (decide 0: the 0.8.6 encoder, byte for byte), or decided by rate and distortion
 # (src/av1_rd.cyr) block by block (0.8.7): AV1ENC_DECIDE_YMODE picks the luma mode — the 13 intra modes, the five
@@ -37712,7 +37879,7 @@ fn av1_eibc_search(tab, rec, geo, mi_row, mi_col, bsize, dvr, dvc, spb, out): i6
 # symbol pass then writes the mode info (with the skip the levels decided), the tx size, and each recorded block's
 # coeffs( ) in that order — the order the decoder reads them. The first pass writes no symbol, the second no sample.
 #
-# FLAT module (no includes) — wiring in src/main.cyr, last of the AV1 modules: it calls the tile, partition, residual,
+# FLAT module (no includes) — wiring in src/main.cyr, before av1_enc_lr.cyr: it calls the tile, partition, residual,
 # mode info, coefficient, transform, quantizer, header writer, rate and distortion, and decoder setup code of every
 # module before it.
 #
@@ -37814,7 +37981,7 @@ enum Av1EncCtx {
     AV1EC_EST     = 104;  # the symbol estimator trials cost their symbols against (0 when deciding nothing)
     AV1EC_RDMULT  = 112;  # av1_rd_mult at the frame's bit depth and base_q_idx
     AV1EC_BD      = 120;  # the bit depth
-    AV1EC_CTX     = 128;  # 384 i64: the block's coefficient contexts as it found them (av1_enc_ctx_save)
+    AV1EC_CTX     = 128;  # 384 i64: the block's coefficient contexts as it found them (av1_enc_ctx_copy, save 1)
     AV1EC_BLK     = 136;  # the block record, reused block to block (Av1Block)
     AV1EC_MI      = 144;  # its mode info (Av1ModeInfo)
     AV1EC_NB      = 152;  # 6 i64: its neighbours (av1_block_neighbours)
@@ -39076,6 +39243,7 @@ fn av1_enc_pal_luma(tile, ec, blk, nb, best_in): i64 {
     var hist = load64(pal + AV1EP_HIST);
     var nbins = 0;
     var colors = av1_epal_count(data, npts, 1, bd, hist, pal + AV1EP_BINS, &nbins);
+    if (colors < 0) { return 0 - DR_ERR_BOUNDS; }   # a sample outside the depth (av1_encoder_encode refuses them)
     if ((nbins <= 1) || (nbins > AV1EPAL_THRESH)) { return AV1ENC_J_MAX; }
     var ncache = av1_pal_cache(av1_tile_palctx(tile), 0, load64(blk + AV1BLK_MI_ROW), load64(blk + AV1BLK_MI_COL),
       load64(blk + AV1BLK_AVAIL_L), pal + AV1EP_CACHE);
@@ -39165,6 +39333,7 @@ fn av1_enc_pal_chroma(tile, ec, blk, nb, best_in): i64 {
     var bv = 0;
     var cu = av1_epal_count(data, npts, 2, bd, hist, pal + AV1EP_BINS, &bu);
     var cv = av1_epal_count(data + 8, npts, 2, bd, hist, pal + AV1EP_BINS, &bv);
+    if ((cu < 0) || (cv < 0)) { return 0 - DR_ERR_BOUNDS; }   # a sample outside the depth (as the luma search's)
     var thr = av1_max(bu, bv);
     if ((thr <= 1) || (thr > AV1EPAL_THRESH)) { return AV1ENC_J_MAX; }
     var ncache = av1_pal_cache(av1_tile_palctx(tile), 1, load64(blk + AV1BLK_MI_ROW), load64(blk + AV1BLK_MI_COL),
@@ -39868,22 +40037,7 @@ fn av1_enc_inter_trial(tile, ec, r, c, bsize, st, has_chroma, tx_size, cand): i6
     if (has_chroma) { num_planes = 3; }
     av1_enc_ctx_copy(tile, ec, r, c, av1_num_4x4_w(bsize), av1_num_4x4_h(bsize), num_planes, 0);
     if (e != DR_OK) { return 0 - e; }
-    var src = load64(ec + AV1EC_SRC);
-    var frame = load64(tile + AV1TILE_FRAME);
-    var sse = 0;
-    var plane = 0;
-    while (plane < num_planes) {
-        var sx = 0;
-        var sy = 0;
-        if (plane > 0) {
-            sx = load64(tile + AV1TILE_SUBX);
-            sy = load64(tile + AV1TILE_SUBY);
-        }
-        var psz = av1_get_plane_residual_size(bsize, plane, sx, sy);
-        sse = sse + av1_rd_sse(src, frame, plane, (c >> sx) * AV1_MI_SIZE, (r >> sy) * AV1_MI_SIZE,
-          av1_block_width(psz), av1_block_height(psz));
-        plane = plane + 1;
-    }
+    var sse = av1_enc_block_sse(tile, ec, r, c, bsize, num_planes);
     return av1_rd_cost(load64(ec + AV1EC_RDMULT), av1_sym_enc_cost(est), av1_rd_dist(sse, load64(ec + AV1EC_BD)));
 }
 
@@ -41437,22 +41591,7 @@ fn av1_enc_intra_pass(tile, ec, blk, cost): i64 {
     var bsize = load64(blk + AV1BLK_MI_SIZE);
     av1_enc_ctx_copy(tile, ec, r, c, av1_num_4x4_w(bsize), av1_num_4x4_h(bsize), num_planes, 0);
     if (e != DR_OK) { return 0 - e; }
-    var src = load64(ec + AV1EC_SRC);
-    var frame = load64(tile + AV1TILE_FRAME);
-    var sse = 0;
-    var plane = 0;
-    while (plane < num_planes) {
-        var sx = 0;
-        var sy = 0;
-        if (plane > 0) {
-            sx = load64(tile + AV1TILE_SUBX);
-            sy = load64(tile + AV1TILE_SUBY);
-        }
-        var psz = av1_get_plane_residual_size(bsize, plane, sx, sy);
-        sse = sse + av1_rd_sse(src, frame, plane, (c >> sx) * AV1_MI_SIZE, (r >> sy) * AV1_MI_SIZE,
-          av1_block_width(psz), av1_block_height(psz));
-        plane = plane + 1;
-    }
+    var sse = av1_enc_block_sse(tile, ec, r, c, bsize, num_planes);
     return av1_rd_cost(load64(ec + AV1EC_RDMULT), av1_sym_enc_cost(est), av1_rd_dist(sse, load64(ec + AV1EC_BD)));
 }
 
@@ -42473,9 +42612,16 @@ fn av1_enc_tile(tile, ec, target): i64 {
 # nothing. Its references are all seven in slot 0 (LAST_FRAME the picture before it), refreshing slot 0 — or, with
 # AV1ENC_DECIDE_REFS, the ring of three and GOLDEN of av1_enc_ref_structure. An inter frame's header is
 # av1_fh_init_inter's with TX_MODE_LARGEST (the encoder codes no inter transform split): no primary reference frame, so
-# each starts from the default CDFs. decide's bits 1-16 apply to the key frames; 32 (the motion), 64 (the
-# references), 128 (intra blocks) and 256 (the partition tree, searched as the key frame's 16 searches it, from
-# block_size up) to the inter frames.
+# each starts from the default CDFs.
+#
+# WHAT DECIDE DECIDES (av1_enc_frame_code's masks, and the frame-level reads): a key frame's blocks take 1-16 (the
+# intra modes, transform sizes and types, the partition tree), 2^19 (palettes), 2^20 (intra block copy) and 2^22 (the
+# trellis); an inter frame's blocks take 32-1024 (the motion, the references, intra blocks, the partition tree —
+# searched as the key frame's 16 searches it, from block_size up — compound, the interpolation filter), 2^15-2^17 (the
+# compound types, inter-intra, the motion modes), 2^19, 2^22 and 2^23 (a local warp's refinement). Frame-level:
+# 2^11-2^14 (deblocking, CDEF, loop restoration and its Wiener filter, every frame), 2^18 (a scene cut coded as a key
+# frame), 2^20 (a key frame coded with intra block copy too), 2^21 (eighth-sample vectors) and 2^24 (global motion);
+# and the sequence header turns on what the bits use (av1_enc_seq_for).
 #
 # The encoder keeps a decoder's reference state, updated as a decoder updates it: each frame's reconstruction is the
 # decoder's frame end (av1_frame_dec_finish: the saved motion field, segment map and CDF context into the slots it
@@ -42507,7 +42653,7 @@ enum Av1EncoderOff {
     AV1E_QIDX   = 32;     # the qindex: every picture's base_q_idx (AV1ENC_RC_FIXED), or the ladder's level
     AV1E_BSIZE  = 40;     # the block size
     AV1E_SB128  = 48;     # 1: 128x128 superblocks
-    AV1E_DECIDE = 56;     # AV1ENC_DECIDE_* bits: the key frame takes 1-16, the inter frames 32-256
+    AV1E_DECIDE = 56;     # AV1ENC_DECIDE_* bits: which frames take which, WHAT DECIDE DECIDES above
     AV1E_ERR    = 64;     # DR_OK, or the failure that ended the encoder (sticky: av1_encoder_encode)
     AV1E_LF     = 72;     # 4 i64: the last frame's loop_filter_level[ 0..3 ], where the next search starts
     # memory (0.8.10) — see "MEMORY" above
@@ -42546,8 +42692,8 @@ enum Av1EncoderOff {
 # An encoder coding at qindex base_q_idx (0..255; 0 = lossless: every picture's base_q_idx, until
 # av1_encoder_set_qindex changes it or av1_encoder_set_rc puts a ladder around it), at 64x64 superblocks (sb128 0) or
 # 128x128 (sb128 1), in blocks of block_size (BLOCK_8X8, BLOCK_16X16, BLOCK_32X32, BLOCK_64X64, and BLOCK_128X128 at
-# 128x128 superblocks), deciding what decide says (AV1ENC_DECIDE_* bits: 1-16 on its key frame, 32-256 on its inter
-# frames; with a partition bit, block_size is the smallest block the search may reach). Returns it, or 0 with
+# 128x128 superblocks), deciding what decide says (AV1ENC_DECIDE_* bits, each on the frames WHAT DECIDE DECIDES above
+# gives it; with a partition bit, block_size is the smallest block the search may reach). Returns it, or 0 with
 # DR_ERR_BOUNDS (a bad argument) or DR_ERR_OOM at *out_err.
 fn av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err): i64 {
     store64(out_err, DR_OK);
@@ -42926,22 +43072,49 @@ fn av1_enc_same_format(s, src): i64 {
     if (dr_frame_num_planes(src) == 1) { return 1; }
     return (dr_frame_subx(src) == av1_seq_subsampling_x(s)) && (dr_frame_suby(src) == av1_seq_subsampling_y(s));
 }
-
-# One frame, under header fh, of src: the decoder's frame and tile (the inter lane's context on an inter frame), the
-# tile coded (av1_enc_tile), the temporal unit written — temporal delimiter, the sequence header in front of a key
-# frame, the frame OBU against the encoder's reference state — and then the decoder's frame end and 7.20 reference
-# update. Returns the temporal unit (its length at *out_len, the reconstruction at *out_recon), or 0 with *out_err.
-# In two halves (bite 5): av1_enc_frame_code codes the picture and writes its temporal unit, and leaves the
-# encoder's reference state and its record as they were — save its last frame's loop filter levels (AV1E_LF), where
-# the search starts — so a picture can be coded again; av1_enc_frame_commit, on the attempt kept, runs the frame end
-# and the reference update. *out_fdc is the attempt's frame decoder, for the commit.
-fn av1_enc_frame(e, src, fh, out_len, out_recon, out_err): i64 {
-    var fdc = 0;
-    var tu = av1_enc_frame_code(e, src, fh, out_len, &fdc, out_err);
-    if (tu == 0) { return 0; }
-    if (av1_enc_frame_commit(e, fh, fdc, 0, out_recon, out_err) != DR_OK) { return 0; }
-    return tu;
+# 1 when src is a picture the encoder can take at all (0.8.12 P(-1)): 1 or 3 planes, 8, 10 or 12 bits (what the
+# sequence header and av1_enc_same_format refuse anyway), and every visible sample in its bit depth, 0 ..
+# ( 1 << BitDepth ) - 1. dr_frame_set stores any 16-bit value, and a sample above the depth is no sample of the
+# picture: it indexed past the palette search's histogram (av1_epal_count). 0 when not. A row is read four samples a
+# word, each sample's bits above the depth clear, and its last one to three samples one by one.
+fn av1_enc_samples_ok(src): i64 {
+    var np = dr_frame_num_planes(src);
+    var bd = dr_frame_bit_depth(src);
+    if (((np != 1) && (np != 3)) || ((bd != 8) && (bd != 10) && (bd != 12))) { return 0; }
+    var over1 = 65535 - ((1 << bd) - 1);       # a sample's bits above the depth
+    var over4 = over1 * 0x0001000100010001;    # ...in each of a word's four samples (no carry: over1 < 2^16)
+    var p = 0;
+    while (p < np) {
+        var w = dr_frame_plane_width(src, p);
+        var h = dr_frame_plane_height(src, p);
+        var row = dr_frame_plane_ptr(src, p);
+        var step = dr_frame_plane_stride(src, p) * 2;
+        var y = 0;
+        while (y < h) {
+            var x = 0;
+            while ((x + 4) <= w) {
+                if ((load64(row + (x * 2)) & over4) != 0) { return 0; }
+                x = x + 4;
+            }
+            while (x < w) {
+                if ((load16(row + (x * 2)) & over1) != 0) { return 0; }
+                x = x + 1;
+            }
+            row = row + step;
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
 }
+
+# One frame, under header fh, of src, in two halves (bite 5). av1_enc_frame_code codes the picture: the decoder's frame
+# and tile (the inter lane's context on an inter frame), the tile coded (av1_enc_tile), the temporal unit written —
+# temporal delimiter, the sequence header in front of a key frame, the frame OBU against the encoder's reference state
+# — and leaves the encoder's reference state and its record as they were — save its last frame's loop filter levels
+# (AV1E_LF), where the search starts — so a picture can be coded again. Returns the temporal unit (its length at
+# *out_len, *out_fdc the attempt's frame decoder, for the commit), or 0 with *out_err. av1_enc_frame_commit, on the
+# attempt kept, runs the decoder's frame end and the 7.20 reference update.
 fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     store64(out_fdc, 0);
     var s = load64(e + AV1E_SEQ);
@@ -43617,13 +43790,19 @@ fn av1_enc_ref_structure(fh, e, k): i64 {
 }
 
 # Encode src, the encoder's next picture (a DrFrame of any format drishti decodes: 1 or 3 planes, 8 / 10 / 12 bits,
-# 4:2:0 / 4:2:2 / 4:4:4, at most 4096 samples wide in one tile; every picture after the first in the first's format).
-# Returns its temporal unit — temporal delimiter, the sequence header OBU (a key frame's only), the frame OBU —
-# with its byte length at *out_len, and at *out_recon the frame any conforming decoder outputs for it (cropped to src's
-# size). 0 on error, DR_ERR_* at *out_err: BOUNDS for a bad argument or a picture not in the first one's format,
-# UNSUPPORTED for a frame needing more than one tile, OOM. A refused picture — a bad argument, a picture out of the
-# first's format, a first picture no sequence header or key frame header can be made for — leaves the encoder as it
-# was. A failure while coding a frame is STICKY, as the streaming decoder's are: the reference state may be part-way
+# 4:2:0 / 4:2:2 / 4:4:4, at most 4096 samples wide in one tile; every visible sample within the bit depth, at most
+# ( 1 << BitDepth ) - 1; every picture after the first in the first's format). Returns its temporal unit — temporal
+# delimiter, the sequence header OBU (a key frame's only), the frame OBU — with its byte length at *out_len, and at
+# *out_recon the frame any conforming decoder outputs for it (cropped to src's size). 0 on error, DR_ERR_* at *out_err:
+# BOUNDS for a bad argument, a sample above the bit depth or a picture not in the first one's format, UNSUPPORTED for a
+# frame needing more than one tile (5.9.15, counted in superblocks: wider than 4096 samples, or more superblocks than
+# MAX_TILE_AREA over a superblock's area — 2304 at 64x64, 576 at 128x128 — so 4032 x 2340, 63 x 37 = 2331 superblocks,
+# though fewer samples than 4096 x 2304), OOM. A refused picture — a bad argument, a sample above the bit depth (checked
+# before anything else, av1_enc_samples_ok), a picture out of the first's format, a first picture no sequence header or
+# key frame header can be made for, an allocation failure before the frame is coded (its frame header, its global motion
+# estimate: DR_ERR_OOM, reported and not latched) — leaves the encoder as it was, what the last picture's accessors
+# report included (av1_enc_last_put; 0.8.12 P(-1)), and a retry codes the picture as if the refused call had not been
+# made. A failure while coding a frame is STICKY, as the streaming decoder's are: the reference state may be part-way
 # through its update, so that call and every later one return it. The temporal unit and reconstruction it returns are
 # valid until the next call on the same encoder (MEMORY above).
 fn av1_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
@@ -43632,6 +43811,8 @@ fn av1_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
     store64(out_err, DR_OK);
     if ((e == 0) || (src == 0)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     if (load64(e + AV1E_ERR) != DR_OK) { store64(out_err, load64(e + AV1E_ERR)); return 0; }
+    # a picture out of its bit depth, before anything changes (0.8.12 P(-1)): not sticky
+    if (av1_enc_samples_ok(src) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     # the encoder's memory scope for the length of the call (MEMORY above), restored on every return
     av1_encoder_frame_start(e);
     var prev_arena = dr_alloc_scope(load64(e + AV1E_ARENA));
@@ -43750,14 +43931,19 @@ fn av1_enc_gm_apply(e, fh): i64 {
     dr_copy(fh + AV1FH_GM_PARAMS, e + AV1E_GMP, AV1_REFS_PER_FRAME * 6 * 8);
     return 0;
 }
+# What the last picture coded left for the accessors — its discarded attempts (av1_encoder_rc_recodes / _rc_recode),
+# its intra block copy (av1_encoder_last_ibc / _ibc_trial), its global motion (AV1E_GMV .. AV1E_GMP) — put back from
+# recn and last (av1_encoder_encode_in's copy) when the next picture is refused before it is coded (0.8.12 P(-1)):
+# a refused call leaves the encoder as it was.
+fn av1_enc_last_put(e, recn, last): i64 {
+    store64(e + AV1E_RECN, recn);
+    dr_copy(e + AV1E_IBC, last, AV1E_SIZE - AV1E_IBC);
+    return 0;
+}
 fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     var count = load64(e + AV1E_COUNT);
     var s = load64(e + AV1E_SEQ);
     var err = 0;
-    store64(e + AV1E_RECN, 0);
-    store64(e + AV1E_IBC, 0);
-    store64(e + AV1E_IBCT, 0);
-    store64(e + AV1E_GMV, 0);
     if (count == 0) {
         s = av1_enc_seq_for(src, load64(e + AV1E_SB128), load64(e + AV1E_DECIDE), out_err);
         if (s == 0) { return 0; }
@@ -43769,15 +43955,30 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
     } else {
         if (av1_enc_same_format(s, src) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     }
+    # the last picture's record, cleared for this one (its first key frame header takes AV1E_IBC 0, its inter headers
+    # no global motion until av1_enc_gm_search finds it) and put back if this one is refused before it is coded
+    var last[456];    # 456 bytes: AV1E_IBC .. AV1E_SIZE (AV1E_SIZE - AV1E_IBC) as the last picture left them
+    var recn = load64(e + AV1E_RECN);
+    dr_copy(&last, e + AV1E_IBC, AV1E_SIZE - AV1E_IBC);
+    store64(e + AV1E_RECN, 0);
+    store64(e + AV1E_IBC, 0);
+    store64(e + AV1E_IBCT, 0);
+    store64(e + AV1E_GMV, 0);
     # the picture's place in its group (KEY FRAMES above): 0, a key frame, when one is due
     var k = count - load64(e + AV1E_KPOS);
     if (av1_encoder_key_due(e, count)) { k = 0; }
     var kt = k;    # its place for the rate controller: a scene cut kept as a key frame stays the inter frame it chose
     var fh = av1_encoder_frame_header(e, s, k, av1_encoder_frame_qindex(e, s, k), &err);
-    if (fh == 0) { store64(out_err, err); return 0; }
+    if (fh == 0) {
+        av1_enc_last_put(e, recn, &last);
+        store64(out_err, err); return 0;
+    }
     if ((k != 0) && ((load64(e + AV1E_DECIDE) & AV1ENC_DECIDE_GM) != 0)) {
         err = av1_enc_gm_search(e, fh, src);
-        if (err != DR_OK) { store64(out_err, err); return 0; }
+        if (err != DR_OK) {
+            av1_enc_last_put(e, recn, &last);
+            store64(out_err, err); return 0;
+        }
     }
     var lf0[32];    # 32 bytes: the last frame's four loop filter levels, where an inter attempt's search starts
     var lfi[32];    # 32 bytes: the inter attempt's, where the next picture's search starts if it is kept (bite 6)
@@ -43933,23 +44134,30 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
 # sequence header OBU, frame OBU — with its length at *out_len and its reconstruction at *out_recon. The 0.8.6
 # encoder's stream byte for byte when decide is 0. 0 on error, DR_ERR_* at *out_err as av1_encoder_new and
 # av1_encoder_encode give them.
+# THE ONE-SHOT CALLS' COST (0.8.12 P(-1)): this, av1_encode_ivf and av1_encode_keyframe_ivf each make an encoder of
+# their own, and drishti's allocator reclaims nothing (MEMORY above; ADR 0003), so every call keeps a whole encoder's
+# working set — about 1.9 MB at 16x16, 3.5 MB at 352x288 deciding nothing — besides its output. A call refused for
+# its arguments (no picture) is refused before the encoder is made, and takes nothing. A caller coding many pictures
+# makes one encoder and calls av1_encoder_force_key before each av1_encoder_encode: the same temporal units, byte for
+# byte, from one encoder's settled memory (tests/av1_enc.tcyr).
 fn av1_encode_keyframe(src, base_q_idx, block_size, sb128, decide, out_len, out_recon, out_err): i64 {
     store64(out_len, 0);
     store64(out_recon, 0);
+    if (src == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     var e = av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err);
     if (e == 0) { return 0; }
-    if (src == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     return av1_encoder_encode(e, src, out_len, out_recon, out_err);
 }
 
 # The pictures srcs[0..count) (count >= 1 DrFrame pointers) encoded by one encoder as a standalone IVF file (DKIF,
 # AV01, the first picture's size, a 30 / 1 timebase, frame k at pts k), its length at *out_len; each picture's
 # reconstruction at out_recons[k] when out_recons is not 0 (each a copy, the caller's for good: dr_frame_clone). 0 on
-# error, DR_ERR_* at *out_err (BOUNDS for count < 1).
+# error, DR_ERR_* at *out_err (BOUNDS for count < 1, or no first picture: refused before the encoder is made).
 fn av1_encode_ivf(srcs, count, base_q_idx, block_size, sb128, decide, out_len, out_recons, out_err): i64 {
     store64(out_len, 0);
     store64(out_err, DR_OK);
     if ((srcs == 0) || (count < 1)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
+    if (load64(srcs) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     var e = av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err);
     if (e == 0) { return 0; }
     return av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err);
@@ -43967,13 +44175,18 @@ fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
     if (iw == 0) { store64(out_err, DR_ERR_OOM); return 0; }
     # a rate controller not told the clip's length plans to its end (only a controller counts the pictures down)
     var rcs = load64(e + AV1E_RCS);
-    if (av1_encoder_rc_on(e) && (load64(rcs + AV1RC_LEFT) == 0)) { av1_rc_set_left(rcs, count); }
+    var left = load64(rcs + AV1RC_LEFT);
+    if (av1_encoder_rc_on(e) && (left == 0)) { av1_rc_set_left(rcs, count); }
     var k = 0;
     while (k < count) {
         var n = 0;
         var recon = 0;
         var tu = av1_encoder_encode(e, load64(srcs + (k * 8)), &n, &recon, out_err);
-        if (tu == 0) { return 0; }
+        if (tu == 0) {
+            # the first picture refused (not a sticky failure): nothing coded, and the controller not told (0.8.12)
+            if ((k == 0) && (load64(e + AV1E_ERR) == DR_OK)) { av1_rc_set_left(rcs, left); }
+            return 0;
+        }
         if (out_recons != 0) {
             # the encoder's reconstruction lives until its next call (MEMORY above): the caller's is a copy
             var cp = dr_frame_clone(recon, out_err);

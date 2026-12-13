@@ -685,9 +685,8 @@ fn av1_intra_filter_intra(above, left, filter_intra_mode, w, h, bit_depth, pred)
 # Returns DR_OK, DR_ERR_OOM, DR_ERR_BOUNDS. Chroma-from-luma is not a mode here:
 # av1_transform_block predicts UV_CFL_PRED as DC_PRED, then runs
 # av1_predict_chroma_from_luma over it.
-# av1_intra_predict — predict into the FRAME (the original contract; every existing caller
-# keeps its exact argument list, which matters because Cyrius does not hard-fail a wrong ARG
-# COUNT). Delegates to av1_intra_predict_gen with a null scratch.
+# av1_intra_predict — predict into the FRAME: the frame-write form of av1_intra_predict_gen
+# (a null scratch), kept for the callers that predict in place.
 fn av1_intra_predict(frame, plane, x, y, have_left, have_above,
   have_above_right, have_below_left, mode, angle_delta, use_filter_intra,
   filter_intra_mode, enable_edge_filter, filter_type, log2w, log2h,
@@ -856,9 +855,11 @@ fn av1_imin(a, b): i64 {
 # -16..16, a caller input (read by av1_read_cfl_alphas, 5.11.45, in the
 # mode info). max_luma_w / max_luma_h are the valid luma
 # sample extents (MaxLumaW / MaxLumaH, 7.11.5 semantics — also caller
-# inputs); they are clamped to the luma plane here as an OOB backstop so a
+# inputs); as an OOB backstop they are clamped from above to the luma plane's
+# allocation, and an extent under one subsampled sample is refused, so a
 # lying extent can never drive an out-of-bounds luma read.
-# Returns DR_OK or DR_ERR_OOM.
+# Returns DR_OK, DR_ERR_BOUNDS (a chroma block outside its plane, a luma
+# extent under 1 << subX / 1 << subY) or DR_ERR_OOM.
 fn av1_predict_chroma_from_luma(frame, plane, start_x, start_y, log2w, log2h,
   alpha, max_luma_w, max_luma_h): i64 {
     var w = 1 << log2w;
@@ -889,6 +890,10 @@ fn av1_predict_chroma_from_luma(frame, plane, start_x, start_y, log2w, log2h,
     var luma_ph = dr_frame_plane_alloc_h(frame, 0) + dr_frame_border(frame);
     if (max_luma_w > luma_pw) { max_luma_w = luma_pw; }
     if (max_luma_h > luma_ph) { max_luma_h = luma_ph; }
+    # ...and from below: an extent under one subsampled sample made lim_x / lim_y below negative, so every luma read
+    # fell before the plane (on a border-0 frame, before its buffer). No stream reaches it: every luma transform
+    # block sets MaxLumaW / MaxLumaH to startX + stepX * 4 >= 4 before its chroma (av1_transform_block).
+    if ((max_luma_w < (1 << sub_x)) || (max_luma_h < (1 << sub_y))) { return DR_ERR_BOUNDS; }
     # L[i][j]: subsampled luma with 3 fractional bits (w*h i64, <= 32*32).
     var lbuf = dr_alloc(w * h * 8);
     if (lbuf == 0) { return DR_ERR_OOM; }

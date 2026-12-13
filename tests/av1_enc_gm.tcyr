@@ -996,6 +996,70 @@ fn test_gm_formats() {
     assert_eq(gm_fmt_case(157, 123, 3, 1, 1, 8, 0), 0, "4:2:0 157x123 (blocks past the edge)");
     assert_eq(gm_fmt_case(160, 128, 3, 1, 1, 8, 1), 0, "4:2:0 in 128x128 superblocks");
 }
+# 0.8.12 P(-1) ENC-9 / ENC-2: AN ALLOCATION FAILURE BEFORE A PICTURE IS CODED — in its frame header or its global
+# motion estimate, the call's first allocations — is reported (DR_ERR_OOM) but not latched, and leaves the encoder as
+# it was: the last picture's record (its global motion, AV1E_GMV .. AV1E_GMP, and the intra block copy record before
+# it) unchanged after each, and a retry codes the picture byte for byte as an encoder that never failed. The first
+# failure past them, in the coding, is sticky. Deciding motion and global motion, 96x64: picture 1 keeps a model.
+fn gm_bytes_same(a, b, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn test_gm_oom_before_coding() {
+    var err = 0;
+    var len = 0;
+    var rec = 0;
+    var d = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_GM;
+    var p0 = gm_pic(96, 64, 3, 1, 1, 8, 7, 65536, 0);
+    var p1 = gm_pic(96, 64, 3, 1, 1, 8, 7, 65536 + 2000, 1300);
+    var p2 = gm_pic(96, 64, 3, 1, 1, 8, 7, 65536 + 4000, 2600);
+    var a = av1_encoder_new(80, 3, 0, d, &err);
+    assert(av1_encoder_encode(a, p0, &len, &rec, &err) != 0, "picture 0 coded");
+    assert(av1_encoder_encode(a, p1, &len, &rec, &err) != 0, "picture 1 coded");
+    assert((load64(a + AV1E_GMV) == 1) && (load64(a + AV1E_GMT) == AV1_GM_ROTZOOM), "...keeping a model on LAST");
+    var keep = dr_alloc(456);   # 456 bytes: AV1E_IBC .. AV1E_SIZE as picture 1 left them
+    dr_copy(keep, a + AV1E_IBC, 456);
+    var soft = 0;
+    var changed = 0;
+    var oom = 1;
+    var n = 1;
+    while (n < 10000) {
+        dr_alloc_fail_at(n);
+        var tu = av1_encoder_encode(a, p2, &len, &rec, &err);
+        dr_alloc_fail_at(0);
+        if ((tu != 0) || (err != DR_ERR_OOM)) { oom = 0; }
+        if ((tu != 0) || (load64(a + AV1E_ERR) != DR_OK)) { break; }
+        soft = soft + 1;
+        if (gm_bytes_same(keep, a + AV1E_IBC, 456) == 0) { changed = changed + 1; }
+        n = n + 1;
+    }
+    assert(soft >= 2, "the first allocations of picture 2 (its header, its estimate) fail softly");
+    assert_eq(changed, 0, "...each leaving picture 1's global motion record as it was");
+    assert(oom, "...each, and the first past them, reported as DR_ERR_OOM");
+    assert_eq(load64(a + AV1E_ERR), DR_ERR_OOM, "...the first past them, in the coding, sticky");
+    # the retry after the last soft failure, against an encoder that never failed
+    var b = av1_encoder_new(80, 3, 0, d, &err);
+    av1_encoder_encode(b, p0, &len, &rec, &err);
+    av1_encoder_encode(b, p1, &len, &rec, &err);
+    dr_alloc_fail_at(soft);
+    var tb = av1_encoder_encode(b, p2, &len, &rec, &err);
+    dr_alloc_fail_at(0);
+    assert((tb == 0) && (err == DR_ERR_OOM) && (load64(b + AV1E_ERR) == DR_OK), "the last soft failure again");
+    tb = av1_encoder_encode(b, p2, &len, &rec, &err);
+    assert(tb != 0, "...then the retry: coded");
+    var nb = len;
+    var cb = dr_alloc(nb);   # nb bytes: the retry's temporal unit
+    dr_copy(cb, tb, nb);
+    var c = av1_encoder_new(80, 3, 0, d, &err);
+    av1_encoder_encode(c, p0, &len, &rec, &err);
+    av1_encoder_encode(c, p1, &len, &rec, &err);
+    var tc = av1_encoder_encode(c, p2, &len, &rec, &err);
+    assert((tc != 0) && (len == nb) && gm_bytes_same(cb, tc, nb), "...byte for byte as an encoder that never failed");
+}
 fn test_gm_refusal() {
     var e = 0;
     assert(av1_encoder_new(40, 6, 0, AV1ENC_DECIDE_GM, &e) != 0, "decide 16777216 (global motion) accepted");
@@ -1016,5 +1080,7 @@ fn main(): i64 {
     test_gm_formats();
     test_group("the refusals");
     test_gm_refusal();
+    test_group("0.8.12 P(-1): an allocation failure before a picture is coded is not latched, the encoder as it was");
+    test_gm_oom_before_coding();
     return assert_summary();
 }

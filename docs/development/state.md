@@ -12,6 +12,12 @@ The audit: seven auditors in worktrees of their own (stream parse and the decode
 and post-filters, the encoder and its API, the shared core and the other families' parsers, refactor and test quality,
 measured optimization), then two refuting verifiers: 88 findings, all confirmed (1 critical, 5 high, 20 medium, 62
 low), repaired in bites, each regression test failing on the unrepaired code first. Bites, newest first:
+- Bite 4, **the decoder refuses what libaom and dav1d both refuse, and the encoder keeps its contract**: reference
+  slots holding no frame or another format, frame ids, unshowable frames, a dead tile stopping at its next superblock
+  (10.5 s / 699 MB -> 0.09 s / 121 MB); the encoder refuses a sample above the bit depth (an out-of-bounds write into
+  its arena, the audit's one critical), keeps the last picture's record across a refusal, bounds its rate budget;
+  writers refuse what they would write as something else. New suite `tests/av1_refuse.tcyr`. Gates: make test 62
+  suites 42,350; fuzz 7,439; decode / invalid / reproducer / SVC / GOP conformance 2,264/0/0/0, encoder 104/0/0/0.
 - Bite 3, **the decoder's memory bound made true** (ADR 0002 amended): the pool regrows an idle frame and the arena
   replaces a small chunk, geometrically; the OBU walk allocates nothing; header parses and every tile after a frame's
   first released (`dr_arena_mark` / `dr_arena_release`); film grain stripes grow geometrically; `dr_frame_new`'s
@@ -192,7 +198,7 @@ and −36.25% against `--rt`; testsrc2 −7.25% and −70.84%.
   and were never affected; the real source is a montage, a cut every 3 to 6 pictures. Refitted: C (−5757, −5928), B
   (10870, 3126), S0 105131, KI −7956. On real natural pictures a 250 ms CBR buffer then ran dry at every target, at
   scene cuts (a cut ~3x its share); now a CBR picture that would run the buffer dry is coded again
-  (`av1_rc_recode_q`, up to `AV1ENC_RECODE_MAX` 8 attempts, `av1_enc_frame` split into code / commit,
+  (`av1_rc_recode_q`, up to `AV1ENC_RECODE_MAX` 8 attempts, the one-frame driver split into `av1_enc_frame_code` / `av1_enc_frame_commit` (the unused `av1_enc_frame` wrapper removed at 0.8.12),
   `av1_encoder_rc_recodes` / `_recode`, `enc-check` prints them, `rc_ref.py --replay` replays them). 64 pictures: no
   buffer dry anywhere; natural VBR / CBR told within 2.3%, the pans within 0.5%; untold through 6 s natural +14% to
   +21%. Suite 1205; recode mutants all killed but one equivalent. Gates: make test 54 suites 38,200 (465 s); fuzz

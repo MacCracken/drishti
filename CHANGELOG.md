@@ -4,6 +4,86 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — 0.8.12 bite 4: the decoder refuses what libaom and dav1d both refuse, and the encoder keeps its contract
+
+Two halves of one rule: at drishti's boundaries, a stream or a call the contract does not admit is refused cleanly,
+and nothing else is. Each fix's test failed on the unfixed code first.
+
+**The decoder** (refusals match the reference decoders: each was checked against `aomdec` and dav1d, and drishti
+refuses only where both refuse; where they disagree it decodes as dav1d does):
+- **Reference slots** (PARSE-2, QUAL-1). An inter frame whose reference slots held no frame, or a frame of another
+  bit depth or chroma format (monochrome included), decoded: with `DR_OK` when no block predicted from the slot, else
+  failing late with `DR_ERR_BOUNDS` ("a bad argument") or `DR_ERR_UNSUPPORTED`; a monochrome frame over 4:2:0
+  references decoded as a monochrome picture. The spec's RefValid machinery was stored and never read. Now
+  `av1_frame_ref_check` refuses such a frame at its header with `AV1_ERR_BAD_FRAME`, before any slot is read, and the
+  frame-id checks both references enforce are made: `delta_frame_id_minus_1` (read and thrown away before) against
+  the slot's RefFrameId, and `display_frame_id` against the slot shown. `Av1RefState` gains the slots' held, mono and
+  showable state (`AV1REF_SIZE` 13696 -> 13888). `tests/av1_refuse.tcyr` (new suite) builds the streams.
+- **show_existing_frame of an unshowable frame** (PARSE-6): a shown key frame, a hidden frame coded `showable_frame`
+  0, or a key frame shown a second time, is `AV1_ERR_BAD_FRAME` (aomdec and the dav1d command line refuse it).
+- **A tile whose data has run out stops** (PARSE-4). The superblock loop ran every remaining superblock from zero
+  padding after `SymbolMaxBits` fell below -14 or an error latched, though the tile was certain to fail: a 4096x2304
+  key frame cut to 4 bytes of tile data took 10.5 s and 699 MB; it stops at the next superblock now, 0.09 s and 121
+  MB, with the same refusal.
+- **Not refused, because dav1d decodes them** (only libaom refuses): a golomb prefix longer than 20 bits (BLOCK-1), an
+  inter motion vector of magnitude 1 << 14 (BLOCK-2; drishti's output equals dav1d's), a frame larger than the
+  sequence header's maximum (PARSE-9). The writers no longer produce the first two (below).
+
+**The encoder** (its contract in `docs/api.md`; a refused call leaves the encoder as it was):
+- **An out-of-bounds write from a picture (ENC-1, critical).** Nothing checked a source sample against the bit
+  depth, and `dr_frame_set` stores any 16-bit value: an 8-bit picture holding 65280 indexed 522,240 bytes past the
+  palette search's histogram, writing into the encoder's arena (CDF tables, the coder, grids), whenever palettes were
+  decided (they are in "decide everything") and the picture looked like screen content. `av1_encoder_encode` now
+  refuses a picture with a visible sample above (1 << BitDepth) - 1, `DR_ERR_BOUNDS` before anything changes (a scan
+  four samples a load), and `av1_epal_count` refuses an out-of-range value itself rather than index past its arrays.
+- **A refused picture kept the encoder as it was, except** (ENC-2) the last picture's recodes, intra block copy and
+  global motion record, which the call had cleared before refusing; and `av1_encoder_encode_ivf` left its rate
+  controller told the clip's length when the first picture was refused. Both now as they were.
+- **The rate controller's budget could wrap** (ENC-3) for targets it accepted, inverting its qindex choice: a target
+  over 2^40 bits a picture is refused, and the bits off target are held within +-2^60.
+- The one-shot calls refuse a missing picture before making an encoder (each kept a whole encoder per call, refusing
+  or not), and their per-call cost is documented with the one-encoder alternative (ENC-4); the one-tile limit is
+  documented in superblocks, as 5.9.15 counts it (4032 x 2340 is refused, 4096 x 2304 is not: ENC-5); an allocation
+  failure before a frame is coded is documented as the non-sticky refusal it is (ENC-9). ADR 0003 is amended: the
+  bound is per encoder.
+- **Writers that wrote something else** now refuse, `DR_ERR_BOUNDS` before a symbol: a coefficient level above
+  0xFFFFF (2^20 was decoded as 0), a motion vector difference above 16384 (20000 was written as 11808), a NEWMV of
+  magnitude 1 << 14 or more, and a plan-driven partition the test lane cannot write as itself (BLOCK-1, BLOCK-2,
+  BLOCK-3); `av1_encode_tile` walks its tile window, where it walked from the frame's origin (BLOCK-4). CfL refuses a
+  luma extent under one subsampled sample (RECON-9).
+- Dead `av1_enc_frame` and `av1_egm_ifloor` removed (ENC-6); `av1_enc_block_sse`'s two inlined copies call it
+  (QUAL-18); the encoder's module header describes the encoder it is, with what each decide bit decides on which
+  frames (ENC-7, QUAL-23).
+
+**Tests and comments** (QUAL-3, -4, -5, -20, -21, -22, -29, -30, BLOCK-7, RECON-11): a test function never called
+now runs (10 assertions); a test that could not see the out-of-bounds write it was written for now has aliasing
+witnesses, and `assert_eq(1, 1)` is replaced by a real truncation case; the coefficient contexts' frame-edge clip is
+pinned (its `<` / `<=` mutants had survived 3,854 assertions); the CDEF context record is read through its enum
+names; wrong comments corrected (a lossless block's qindex, a scaled reference's MC, a stale arg-count note).
+
+Every stream drishti codes from a valid picture is byte-identical (13 configurations across sizes, depths, formats,
+decide sets and rate control, before and after).
+
+Two of the audit's repair patches met here: a control in the new sequence-change test showed a key frame the decoder
+had shown, which the showable check now refuses (5.9.2 makes a shown key frame unshowable). The controls now show
+the inter frame, and a case marking a slot's key frame showable witnesses the sequence rule's show_existing clause.
+
+Measured on the encoder's memory (ADR 0003's amendment): deciding everything, the encoder takes chunks at the first
+scene-cut trials it meets (a 32x32 clip: pictures 7, 14 and 35) and nothing when the same 42 pictures are coded again.
+
+**Declined, the user's decisions** (in the audit report): a process-wide encoder reused by the one-shot calls (ENC-4's
+option a: global state and a reset contract); the decoder refusing a golomb prefix past 20 bits, a motion vector of
+1 << 14 or a frame past the sequence maximum (dav1d decodes all three). Open: the motion field built once a frame
+rather than once a tile (BLOCK-6, a per-frame owner the interleaved decoders need); the coder's pre-carry words as u16
+(ENC-8).
+
+Gates: `make test` 62 suites (+1, `tests/av1_refuse.tcyr`), 42,350 assertions (+631), 770 s; `make fuzz` 7,439; lint,
+fmt-check, vet, version-check, `distlib --check` OK; `dist/drishti.cyr` regenerated; all seven programs build; no
+function name defined twice; the 242 published vectors and 49 more streams bit-exact; `make conformance` over libaom's
+invalid streams, the reproducers, odd sizes, scalability, GOPs, key frames, superres and resizing, 2,264 matched / 0 /
+0 / 0, and an encoder subset (sizes 1x1 to 176x144, every format, deciding nothing and everything), 104 / 0 / 0 / 0.
+
+
 ### Fixed — 0.8.12 bite 3: the decoder's memory bound made true, and its stream state checked
 
 ADR 0002 promised that a decoder "settles at a fixed footprint". The audit found four ways a stream could still grow

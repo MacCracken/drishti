@@ -36,7 +36,11 @@ H.264, H.265, VP8 and VP9 are later arcs (0.9.x to 0.11.x). Their parsers exist,
   truncated, or declares a huge frame is refused with an error, and never read out of bounds, crashed on or looped
   on. `make conformance` decodes libaom's invalid-stream corpus unit for unit as libaom does (one stream, where libaom
   and dav1d disagree, as dav1d does), and `make fuzz` mutates
-  real streams.
+  real streams. A stream that breaks a conformance requirement libaom and dav1d both refuse is refused with
+  `AV1_ERR_BAD_FRAME`: an inter frame whose reference slots hold no frame, or a frame of another bit depth or chroma
+  format; mismatched frame ids; a `show_existing_frame` of a frame that is not showable (0.8.12). Where the two
+  decoders disagree, drishti decodes as dav1d does: a golomb prefix longer than 20 bits, a motion vector of 1 << 14,
+  a frame larger than the sequence's maximum.
 - **Threads.** None, and not thread-safe: besides its tables, drishti keeps process-wide state (the arena and frame
   pool the current call allocates from, the encoder's trace counters), so every call into drishti comes from one
   thread at a time. Instances on that thread interleave freely: each decoder and encoder call switches to its own
@@ -45,7 +49,8 @@ H.264, H.265, VP8 and VP9 are later arcs (0.9.x to 0.11.x). Their parsers exist,
   code and reused from frame to frame ([ADR 0002](adr/0002-decoder-memory-frame-arena-and-pool.md),
   [ADR 0003](adr/0003-encoder-memory-the-decoders-arena-and-pool.md)). Nothing is freed one object at a time: an
   instance settles at a fixed footprint after its first few pictures: what its largest pictures need (under twice that
-  while picture sizes keep growing), however many OBUs, tiles or tile groups they carry. **What a call returns is valid until the next
+  while picture sizes keep growing), however many OBUs, tiles or tile groups they carry; an encoder deciding scene
+  cuts reaches it at the first cut trials it meets, which can come late in a clip (ADR 0003's amendment). **What a call returns is valid until the next
   call on the same instance**; copy it with `dr_frame_clone` to keep it. Nothing drishti hands out is freed by the
   caller.
 - **Version.** `drishti_version()` returns `MAJOR * 1000000 + MINOR * 1000 + PATCH` (0.8.11 is 8011).
@@ -159,22 +164,38 @@ while (k < count) {
 
 `av1_encoder_encode(enc, src, &len, &recon, &err)` codes the next picture. It returns its temporal unit (a temporal
 delimiter, a sequence header before a key frame, and the frame) with its length at `*len`. Every picture must have the
-first one's format. Every frame is coded as one tile, so a picture wider than 4096 samples or larger than 4096 x 2304
-(the spec's MAX_TILE_AREA) is refused with `DR_ERR_UNSUPPORTED`. `*recon` is the picture any
-conforming decoder outputs for it.
+first one's format, and every visible sample within its bit depth, at most (1 << BitDepth) - 1: `dr_frame_set` stores
+any 16-bit value, so the encoder checks, and refuses a picture with a sample above it with `DR_ERR_BOUNDS` before
+anything changes (0.8.12). Every frame is coded as one tile, so a picture that needs more than one is refused with
+`DR_ERR_UNSUPPORTED`: one wider than 4096 samples (MAX_TILE_WIDTH), or one with more superblocks than MAX_TILE_AREA
+over a superblock's area (5.9.15): 2304 at 64x64 superblocks, 576 at 128x128. The rule counts whole superblocks, so
+4032 x 2340 (63 x 37 = 2331 superblocks), though it has fewer samples than 4096 x 2304, is refused. `*recon` is the
+picture any conforming decoder outputs for it.
 
 | function | |
 |---|---|
 | `av1_encoder_set_qindex(enc, q)`, `av1_encoder_set_rc(enc, mode)` | the qindex between pictures; the mode: `AV1ENC_RC_FIXED` (the default), `_Q` (libaom's AOM_Q ladder), `_VBR`, `_CBR`, `_CQ` (these three only once `av1_encoder_set_bitrate` has set a target: before, `DR_ERR_BOUNDS`) |
-| `av1_encoder_set_bitrate(enc, bps, fps_num, fps_den)`, `av1_encoder_set_q_range(enc, qmin, qmax)`, `av1_encoder_set_frames_left(enc, n)` | the rate controller's target, its qindex range, and the pictures to come |
+| `av1_encoder_set_bitrate(enc, bps, fps_num, fps_den)`, `av1_encoder_set_q_range(enc, qmin, qmax)`, `av1_encoder_set_frames_left(enc, n)` | the rate controller's target (`bps` bits a second at `fps_num / fps_den` pictures a second, each 1..2^20; the bits a picture, `bps * fps_den / fps_num`, from 1 to 2^40, else `DR_ERR_BOUNDS` with the encoder as it was), its qindex range, and the pictures to come |
 | `av1_encoder_set_buffer(enc, size_ms, initial_ms)` | CBR's buffer (6000 and 4000 until set) |
 | `av1_encoder_set_key_interval(enc, n)`, `av1_encoder_force_key(enc)`, `av1_encoder_last_key(enc)` | key frames: an interval (0, none after the first), one forced, and whether the last picture was one (a container's sync sample) |
 | `av1_encode_ivf(srcs, count, q, block_size, sb128, decide, &len, recons, &err)`, `av1_encoder_encode_ivf(enc, srcs, count, &len, recons, &err)` | a whole clip as a standalone IVF file |
 | `av1_encode_keyframe(src, q, block_size, sb128, decide, &len, &recon, &err)`, `av1_encode_keyframe_ivf(...)` | one picture as a key frame |
 | `av1_encoder_count(enc)`, `av1_encoder_rc_trial(...)`, `av1_encoder_rc_recodes(enc)`, `av1_encoder_rc_recode(...)`, `av1_encoder_cut_trial(...)`, `av1_encoder_ibc_trial(...)`, `av1_encoder_intra_cells(...)` | what the encoder did that no stream shows: the rate controller's trial and recodes, a scene cut's and intra block copy's two attempts |
 
-A refused call (a bad argument, a picture out of format) leaves the encoder as it was. A failure while coding a
-picture is sticky: that call and every later one return it.
+A refused call leaves the encoder as it was: a bad argument, a sample above the bit depth, a picture out of the first
+one's format, a first picture no sequence header or key frame header can be made for, or an allocation failure before
+the frame is coded (its frame header, its global motion estimate: `DR_ERR_OOM`, reported and not latched). That
+includes what `av1_encoder_rc_recodes` / `av1_encoder_rc_recode`, `av1_encoder_last_ibc` and `av1_encoder_ibc_trial`
+report about the last picture coded, and a retry codes the picture as if the refused call had not been made. A clip
+whose first picture is refused leaves `av1_encoder_encode_ivf`'s encoder as it was too (its rate controller is not
+left told the clip's length). A failure while coding a picture is sticky: that call and every later one return it.
+
+Each one-shot call (`av1_encode_keyframe`, `av1_encode_ivf`, `av1_encode_keyframe_ivf`) makes an encoder of its own,
+and drishti's allocator never reclaims it: every call keeps a whole encoder's working set besides its output (about
+1.9 MB at 16x16 and 3.5 MB at 352x288 deciding nothing). A call refused for its arguments (no picture) is refused
+before the encoder is made and takes nothing. To code many pictures as independent key frames, make one encoder and
+call `av1_encoder_force_key` before each `av1_encoder_encode`: the temporal units are `av1_encode_keyframe`'s byte for
+byte, and the encoder's memory settles.
 
 What the encoder covers: every format and bit depth drishti decodes, frame sizes from 1x1 to the one-tile limit at
 both superblock sizes, lossless and lossy, rate control to a target, and every decision above. Every stream it codes decodes in `aomdec` and

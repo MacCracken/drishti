@@ -1,0 +1,182 @@
+# tests/av1_refuse.tcyr — streams the decoder refuses, as libaom and dav1d both do (0.8.12).
+#
+# Each case is a whole stream fed to the streaming decoder (av1_decoder_decode), built from drishti's own encoder and
+# then cut or spliced, so the refusal is the one a player meets. The same streams, written to files, were run through
+# aomdec and dav1d: each refuses every case below (the CHANGELOG's 0.8.12 entry records their messages). A refusal is
+# AV1_ERR_BAD_FRAME, the code src/av1_seq.cyr gives a frame header's conformance violation (6.8.2):
+#   * an inter frame naming reference slots that hold no frame: the inter frame's unit of a two-picture clip, its
+#     sequence header put after the temporal delimiter, without the key frame before it. Before 0.8.12 drishti
+#     decoded it when no block predicted from the empty slots, and failed with DR_ERR_BOUNDS when one did;
+#   * an inter frame naming slots that hold a frame of another format: a 10-bit, or a monochrome, inter frame after an
+#     8-bit 4:2:0 key frame (DR_ERR_UNSUPPORTED or a monochrome picture before 0.8.12), and a 4:2:0 one after a
+#     monochrome key frame;
+#   * show_existing_frame of a frame that is not showable: a shown key frame shown again (decoded before 0.8.12).
+# The cases that must still decode are beside them: each clip whole, and the frames before the refused one.
+include "src/main.cyr"
+
+# a 64 x 64 picture with num_planes planes (4:2:0 when 3) at bit depth bd: a gradient moved dx samples right (kind 0),
+# or flat mid grey (kind 1)
+fn rf_pic(np, bd, kind, dx): i64 {
+    var e = 0;
+    var f = dr_frame_new(64, 64, np, 1, 1, bd, 8, &e);
+    var maxv = (1 << bd) - 1;
+    var p = 0;
+    while (p < np) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var v = ((((x - dx) * 3) + (y * 5) + (p * 40)) % (maxv + 1) + (maxv + 1)) % (maxv + 1);
+                if (kind == 1) { v = 1 << (bd - 1); }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+
+# The two temporal units of a two-picture clip (the gradient, then the second picture: kind2), kept: Rf_Tu[k] /
+# Rf_Len[k]. The encoder's own buffers live until its next call, so each unit is copied out.
+var Rf_Tu[2];    # 2 x u64: the two units' copies
+var Rf_Len[2];   # 2 x u64: their lengths in bytes
+fn rf_clip(np, bd, decide, kind2): i64 {
+    var e = 0;
+    var enc = av1_encoder_new(100, AV1ENC_BLOCK_16X16, 0, decide, &e);
+    if (enc == 0) { return e; }
+    var k = 0;
+    while (k < 2) {
+        var src = rf_pic(np, bd, 0, 0);
+        if (k == 1) { src = rf_pic(np, bd, kind2, 3); }
+        var n = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(enc, src, &n, &rec, &e);
+        if (tu == 0) { return e; }
+        var cp = alloc(n);
+        memcpy(cp, tu, n);
+        store64(&Rf_Tu + (k * 8), cp);
+        store64(&Rf_Len + (k * 8), n);
+        k = k + 1;
+    }
+    return DR_OK;
+}
+fn rf_tu(k): i64 { return load64(&Rf_Tu + (k * 8)); }
+fn rf_len(k): i64 { return load64(&Rf_Len + (k * 8)); }
+
+# The unit an encoder's key frame came in (temporal delimiter, sequence header, frame) has its sequence header
+# copied out as a whole OBU: obu_header 0x0A (obu_type 1 << 3 | obu_has_size_field), obu_size leb128 (one byte: every
+# sequence header here is under 128 bytes), then the payload. Its length at *out_len; 0 if there is none.
+fn rf_seq_obu(tu, n, out_len): i64 {
+    var it = av1_obu_iter_init(tu, n);
+    var t = 0;
+    var off = 0;
+    var sz = 0;
+    while (av1_obu_next(it, &t, &off, &sz) == DR_OK) {
+        if ((t == AV1_OBU_SEQUENCE_HEADER) && (sz < 128)) {
+            var o = alloc(sz + 2);
+            store8(o, 10);                # obu_header: obu_type 1 (OBU_SEQUENCE_HEADER) << 3 | has_size_field 2
+            store8(o + 1, sz);            # obu_size, one leb128 byte
+            memcpy(o + 2, tu + off, sz);
+            store64(out_len, sz + 2);
+            return o;
+        }
+    }
+    store64(out_len, 0);
+    return 0;
+}
+# a unit tu (n bytes) with the whole OBU seq (sn bytes) put after its temporal delimiter: the encoder starts every
+# unit with one, two bytes (obu_header 0x12: OBU_TEMPORAL_DELIMITER 2 << 3 | has_size_field; obu_size 0)
+fn rf_with_seq(tu, n, seq, sn, out_len): i64 {
+    assert((load8(tu) == 18) && (load8(tu + 1) == 0), "the unit starts with a temporal delimiter");
+    var o = alloc(n + sn);
+    memcpy(o, tu, 2);
+    memcpy(o + 2, seq, sn);
+    memcpy(o + 2 + sn, tu + 2, n - 2);
+    store64(out_len, n + sn);
+    return o;
+}
+# decode one unit on dec: the error (DR_OK when it decoded)
+fn rf_dec(dec, buf, n): i64 {
+    var e = 0;
+    av1_decoder_decode(dec, buf, n, &e);
+    return e;
+}
+
+# the inter frame of a clip, after its own sequence header but without its key frame
+fn rf_noref(decide, kind2): i64 {
+    assert_eq(rf_clip(3, 8, decide, kind2), DR_OK, "the two-picture clip encodes");
+    var whole = av1_decoder_new(0);
+    assert_eq(rf_dec(whole, rf_tu(0), rf_len(0)), DR_OK, "...its key frame decodes");
+    assert_eq(rf_dec(whole, rf_tu(1), rf_len(1)), DR_OK, "...and its inter frame, after the key frame");
+    var sn = 0;
+    var seq = rf_seq_obu(rf_tu(0), rf_len(0), &sn);
+    assert(seq != 0, "...whose sequence header is found");
+    var n = 0;
+    var cut = rf_with_seq(rf_tu(1), rf_len(1), seq, sn, &n);
+    return rf_dec(av1_decoder_new(0), cut, n);
+}
+fn test_refuse_empty_slots() {
+    # every block of the inter frame predicts from LAST: before 0.8.12 motion compensation met the empty slot
+    assert_eq(rf_noref(0, 0), AV1_ERR_BAD_FRAME, "an inter frame whose references hold no frame is refused");
+    # a flat second picture under AV1ENC_DECIDE_INTRA: its blocks are intra, so nothing reads the empty slots, and
+    # before 0.8.12 the frame decoded (DR_OK) although its references hold nothing
+    assert_eq(rf_noref(AV1ENC_DECIDE_INTRA, 1), AV1_ERR_BAD_FRAME, "...even when no block predicts from them");
+    return 0;
+}
+
+# the key frame of a clip in format (np1, bd1), then the inter frame of a clip in format (np2, bd2) with its sequence
+# header: the inter frame's references hold frames of the first format
+fn rf_mixed(np1, bd1, np2, bd2): i64 {
+    assert_eq(rf_clip(np1, bd1, 0, 0), DR_OK, "the first clip encodes");
+    var k0 = rf_tu(0);
+    var k0n = rf_len(0);
+    assert_eq(rf_clip(np2, bd2, 0, 0), DR_OK, "the second clip encodes");
+    var sn = 0;
+    var seq = rf_seq_obu(rf_tu(0), rf_len(0), &sn);
+    var n = 0;
+    var inter = rf_with_seq(rf_tu(1), rf_len(1), seq, sn, &n);
+    var dec = av1_decoder_new(0);
+    assert_eq(rf_dec(dec, k0, k0n), DR_OK, "the first format's key frame decodes");
+    return rf_dec(dec, inter, n);
+}
+fn test_refuse_other_format() {
+    assert_eq(rf_mixed(3, 8, 3, 8), DR_OK, "an 8-bit 4:2:0 inter frame from 8-bit 4:2:0 frames decodes");
+    assert_eq(rf_mixed(3, 8, 3, 10), AV1_ERR_BAD_FRAME, "a 10-bit inter frame from 8-bit frames is refused");
+    assert_eq(rf_mixed(3, 8, 1, 8), AV1_ERR_BAD_FRAME, "a monochrome inter frame from 4:2:0 frames is refused");
+    assert_eq(rf_mixed(1, 8, 3, 8), AV1_ERR_BAD_FRAME, "a 4:2:0 inter frame from monochrome frames is refused");
+    return 0;
+}
+
+# a shown key frame, then a unit showing it again: temporal delimiter (0x12 0x00), then OBU_FRAME_HEADER
+# (obu_header 0x1A: obu_type 3 << 3 | has_size_field 2; obu_size 1) whose one payload byte 0x88 is
+# show_existing_frame 1, frame_to_show_map_idx 0 (3 bits), trailing_bits (a 1, then zeros)
+fn test_refuse_unshowable() {
+    assert_eq(rf_clip(3, 8, 0, 0), DR_OK, "the clip encodes");
+    var se = alloc(5);
+    store8(se, 18);         # 0x12: OBU_TEMPORAL_DELIMITER (2 << 3) | has_size_field
+    store8(se + 1, 0);      # obu_size 0
+    store8(se + 2, 26);     # 0x1A: OBU_FRAME_HEADER (3 << 3) | has_size_field
+    store8(se + 3, 1);      # obu_size 1
+    store8(se + 4, 136);    # 0x88: show_existing_frame 1, frame_to_show_map_idx 000, trailing 1000
+    var dec = av1_decoder_new(0);
+    assert_eq(rf_dec(dec, rf_tu(0), rf_len(0)), DR_OK, "the shown key frame decodes");
+    assert_eq(rf_dec(dec, se, 5), AV1_ERR_BAD_FRAME, "showing it again is refused (showable_frame 0)");
+    assert_eq(av1_decoder_error(dec), AV1_ERR_BAD_FRAME, "...and the error is latched");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("an inter frame's reference slots must hold frames");
+    test_refuse_empty_slots();
+    test_group("...of the sequence's format");
+    test_refuse_other_format();
+    test_group("show_existing_frame shows only a showable frame");
+    test_refuse_unshowable();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

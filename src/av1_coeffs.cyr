@@ -284,10 +284,11 @@ fn av1_coeffs_decode(sd, cc, ncc, plane, tx_size, ttx, x4, y4, max_x4, max_y4,
             if (qv > (AV1_NUM_BASE_LEVELS + AV1_COEFF_BASE_RANGE)) {
                 var length = 0;
                 var done = 0;
-                # Cap the unary length: a valid coefficient is <= 20 bits
-                # (Quant is masked to 0xFFFFF), so length is at most 20. The
-                # bound rejects a truncated/hostile stream whose exhausted
-                # symbol reader would otherwise loop forever (never-hang rule).
+                # The golomb prefix (5.11.39). The cap of 24 only ends the loop: an exhausted symbol reader can return
+                # 0 forever (never-hang rule). It refuses nothing. A length past 20 breaks a conformance requirement
+                # (golomb_length_bit's semantics: it is 1 when length is 20), which libaom refuses (read_golomb,
+                # "Invalid length in read_golomb") and dav1d decodes (its prefix runs to 32), so it is decoded, not
+                # refused. Quant is masked to 20 bits below either way.
                 while ((done == 0) && (length < 24)) {
                     length = length + 1;
                     var lb = av1_sym_read_bool(sd);
@@ -358,6 +359,18 @@ fn av1_coeffs_encode(enc, cc, ncc, plane, tx_size, ttx, tx_type, x4, y4, max_x4,
     if ((tx_size == 17) || (tx_size == 18)) { seg_eob = 512; }
     var cul_level = 0;
     var dc_category = 0;
+    # A level the decoder cannot get back is refused before any symbol is written: the decoder masks Quant to 20 bits
+    # (5.11.39), so |level| <= 0xFFFFF, which also keeps the golomb prefix within the 20 bits its semantics allow.
+    # Above it the writer used to code a prefix of 21 or more bits, or a level the mask turns into another.
+    if (eob > 0) {
+        var vscan = av1_get_scan(tx_size, tx_type);
+        var vc = 0;
+        while (vc < eob) {
+            var vq = load64(quant + (load64(vscan + (vc * 8)) * 8));
+            if ((vq > 1048575) || (vq < (0 - 1048575))) { return DR_ERR_BOUNDS; }
+            vc = vc + 1;
+        }
+    }
 
     var skip_ctx = av1_txb_skip_ctx(plane, x4, y4, w4, h4, w, h, max_x4, max_y4,
       bw, bh, above_lvl, left_lvl, above_dc, left_dc);

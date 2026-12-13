@@ -328,6 +328,7 @@ enum EitRun {
 var Eit_Srcs = 0;      # EIT_MAX DrFrame pointers: the pictures a test encodes
 var Eit_Log = 0;       # EIT_LOG decision log entries (AV1ENC_LOG_W i64 each)
 var Eit_LogN = 0;      # the entries the last logged run left
+var Eit_Enc = 0;       # the encoder of the last run (eit_encode)
 fn eit_hash_bit(x, y, salt): i64 {
     var h = (((x * 73856093) ^ (y * 19349663)) ^ (salt * 83492791)) & 4294967295;
     return (((h * 2654435761) & 4294967295) >> 16) & 1;
@@ -399,6 +400,7 @@ fn eit_encode(n, q, bsize, sb128, decide): i64 {
     var err = 0;
     var e = av1_encoder_new(q, bsize, sb128, decide, &err);
     assert(e != 0, "av1_encoder_new");
+    Eit_Enc = e;
     var k = 0;
     while (k < n) {
         var len = 0;
@@ -541,6 +543,26 @@ fn test_ibc_copy() {
     assert_eq(inside, 64, "the log holds the copy's 64 8x8 blocks");
     assert_eq(patch, 64, "...and the patch's 64");
     assert_eq(bad, 0, "the copy's each a block copy at DV (-1024, 0), the patch's each intra");
+    # 0.8.12 P(-1) ENC-2: a picture refused after it (another size: BOUNDS) leaves what av1_encoder_last_ibc and
+    # av1_encoder_ibc_trial report of it — a key frame coded with intra block copy, kept, and the trial's five values
+    var e = Eit_Enc;
+    var err = 0;
+    var len = 0;
+    var rec = 0;
+    assert_eq(av1_encoder_encode(e, eit_screen(128, 96, 7), &len, &rec, &err), 0, "a 128x96 picture next: refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    assert_eq(av1_encoder_last_ibc(e), 1, "...the last picture still a key frame kept with intra block copy");
+    var v = dr_alloc(40);   # 5 i64: the trial as reported after the refusal
+    assert_eq(av1_encoder_ibc_trial(e, v, v + 8, v + 16, v + 24, v + 32), 1, "...its trial still reported");
+    var w = r + EIR_V;
+    var same = 1;
+    var i = 0;
+    while (i < 5) {
+        if (load64(v + (i * 8)) != load64(w + (i * 8))) { same = 0; }
+        i = i + 1;
+    }
+    assert(same, "...its qindex, bits and squared errors as they were");
+    assert_eq(load64(e + AV1E_ERR), DR_OK, "...the encoder not ended");
 }
 
 fn test_ibc_not_kept() {

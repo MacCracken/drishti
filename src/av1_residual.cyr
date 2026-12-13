@@ -86,7 +86,7 @@ enum Av1TileOff {
     AV1TILE_INTERTX   = 320;  # InterTxSizes grid
     AV1TILE_LFTX      = 328;  # LoopfilterTxSizes: 3 per-plane grids (stride MiCols)
     AV1TILE_CDEFIDX   = 352;  # CdefIdx grid (per-64x64, MI-indexed; init -1)
-    AV1TILE_CDEF_CTX  = 360;  # CDEF read context (7 i64) for read_cdef/write_cdef; 0 = off
+    AV1TILE_CDEF_CTX  = 360;  # CDEF read context (an Av1CdefCtx, 8 i64) for read_cdef/write_cdef; 0 = off
     AV1TILE_LRPARAMS  = 368;  # Av1LrParams ptr for read_lr in the SB loop; 0 = off
     # --- multi-tile foundation (0.7.47): the MI grids are FRAME-addressed. FMI_COLS/
     #     FMI_ROWS are the whole-frame MI dimensions — the grid alloc size AND the
@@ -122,7 +122,7 @@ enum Av1TileOff {
     AV1TILE_CCII      = 504;  # per-tile adaptive iicdf blob
     AV1TILE_CCMV      = 512;  # per-tile adaptive mvcdf blob
     AV1TILE_SKIPMODES = 520;  # SkipModes grid (frame-addressed; shared)
-    AV1TILE_ICDEF     = 528;  # the 5.11.18 driver's 7-slot cdef record (0 = splice off)
+    AV1TILE_ICDEF     = 528;  # the 5.11.18 driver's cdef record, an Av1CdefCtx (0 = splice off)
     AV1TILE_IERR      = 536;  # STICKY inter-lane error (the partition walk discards
     #                           block returns; the tile driver reads this after the loop)
     AV1TILE_TXTYPES   = 544;  # per-4x4 luma TxTypes grid (var-tx chroma co-location; shared)
@@ -599,23 +599,22 @@ fn av1_cdefidx_set(tile, r, c, v): i64 {
     store64(load64(tile + AV1TILE_CDEFIDX) + (((r * load64(tile + AV1TILE_FMI_COLS)) + c) * 8), v);
     return 0;
 }
-# Build the CDEF read context (7 i64) the mode-info splice consumes: the frame-
-# level flags + the CdefIdx grid pointer/stride + a `plan` grid (encode source of
-# cdef_idx; 0 on decode). Call after av1_tile_grids_new. Layout: the Av1CdefCtx enum (av1_modeinfo.cyr) —
-# [0]enable_cdef [1]cdef_bits [2]coded_lossless [3]allow_intrabc [4]grid [5]stride [6]plan [7]rows.
+# Build the CDEF read context (8 i64) the mode-info splice consumes: the frame-
+# level flags + the CdefIdx grid pointer/stride/rows + a `plan` grid (encode source of
+# cdef_idx; 0 on decode). Call after av1_tile_grids_new. Layout: the Av1CdefCtx enum (av1_modeinfo.cyr).
 fn av1_tile_set_cdef_ctx(tile, enable_cdef, cdef_bits, coded_lossless, allow_intrabc, plan): i64 {
     # Must run after av1_tile_grids_new: we capture the CdefIdx grid pointer, so a
     # null grid here would give read_cdef a null deref. Fail fast instead.
     if (load64(tile + AV1TILE_CDEFIDX) == 0) { return DR_ERR_BOUNDS; }
     var ctx = dr_alloc(AV1CDC_SIZE);   # AV1CDC_SIZE bytes
     if (ctx == 0) { return DR_ERR_OOM; }
-    store64(ctx + 0, enable_cdef);
-    store64(ctx + 8, cdef_bits);
-    store64(ctx + 16, coded_lossless);
-    store64(ctx + 24, allow_intrabc);
-    store64(ctx + 32, load64(tile + AV1TILE_CDEFIDX));
-    store64(ctx + 40, load64(tile + AV1TILE_FMI_COLS));   # CdefIdx stride = frame MiCols
-    store64(ctx + 48, plan);
+    store64(ctx + AV1CDC_ENABLE, enable_cdef);
+    store64(ctx + AV1CDC_BITS, cdef_bits);
+    store64(ctx + AV1CDC_LOSSLESS, coded_lossless);
+    store64(ctx + AV1CDC_INTRABC, allow_intrabc);
+    store64(ctx + AV1CDC_GRID, load64(tile + AV1TILE_CDEFIDX));
+    store64(ctx + AV1CDC_STRIDE, load64(tile + AV1TILE_FMI_COLS));   # CdefIdx stride = frame MiCols
+    store64(ctx + AV1CDC_PLAN, plan);
     store64(ctx + AV1CDC_ROWS, load64(tile + AV1TILE_FMI_ROWS));   # CdefIdx rows = frame MiRows
     store64(tile + AV1TILE_CDEF_CTX, ctx);
     return DR_OK;
@@ -758,12 +757,14 @@ fn av1_coeff_ctx_row(tile, start_y, suby): i64 {
 # The dequantization a transform block of plane / tx_sz / tx_type is reconstructed with (7.12.2, 7.12.3): its DC and
 # AC steps and its quantizer matrix (0 when flat), into out[ 0 .. 2 ]. DR_OK, or DR_ERR_OOM from the matrix table.
 # Per-plane DC/AC quant deltas (7.12.2) come from the frame header the tile carries at SEG_FH (the intra lane's qindex
-# source; AV1TILE_FH is 0 on an intra tile); fh == 0 for a bare test tile -> deltas 0. A LOSSLESS block keeps the
-# fixed dc_q(0)/ac_q(0) its WHT inverts: a conformant lossless block has all deltas 0 anyway (av1_compute_lossless
-# requires it), and the guard also shields the base_q == 0 lossless shortcut (av1_partition.cyr — deltas-blind) from a
-# hostile delta. The quantizer matrix (7.12.3 step 1b, 0.8.4): SegQMLevel follows LosslessArray[ segment_id ], the
-# block's lossless flag; 0 (flat) for a bare test tile (qfh 0). The qindex is the block's (per segment). Shared with
-# the encoder's transform type search (src/av1_enc.cyr), which reconstructs each candidate as this does.
+# source; AV1TILE_FH is 0 on an intra tile); fh == 0 for a bare test tile -> deltas 0. A LOSSLESS block takes no plane
+# delta: a conformant lossless block has all deltas 0 anyway (av1_compute_lossless requires it), and the guard also
+# shields the base_q == 0 lossless shortcut (av1_partition.cyr — deltas-blind) from a hostile delta. Its qindex is
+# still the block's get_qindex( 0, segment_id ) (7.12.2): 0 unless delta_q moved CurrentQIndex, and then the spec,
+# libaom and drishti all dequantize at that qindex before the WHT. The quantizer matrix (7.12.3 step 1b, 0.8.4):
+# SegQMLevel follows LosslessArray[ segment_id ], the block's lossless flag; 0 (flat) for a bare test tile (qfh 0). The
+# qindex is the block's (per segment). Shared with the encoder's transform type search (src/av1_enc.cyr), which
+# reconstructs each candidate as this does.
 var Av1_Tx_Dq = 0;   # 3 i64: transform_block's av1_tx_dequant output
 fn av1_tx_dq_scratch(): i64 {
     if (Av1_Tx_Dq != 0) { return Av1_Tx_Dq; }

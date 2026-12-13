@@ -64,14 +64,34 @@ fn test_partition_ctx() {
 }
 # A coding block may straddle a non-64-aligned frame edge; the MI-grid write must
 # CLAMP to the tile extent (MiCols*MiRows grids, no SB padding) — else an OOB
-# heap write. Here a 2x2-MI (8x8) block at (2,2) in a 3x3-MI grid overhangs to
-# (3,3): reaching the assert proves no OOB, and the in-frame cells are written.
+# heap write. An overhang past the grid's end cannot be seen from inside it, so
+# the witnesses make the overhang land on a cell of the same grid, holding a
+# sentinel (7) that the clamp must leave alone:
+# - a 2x1-MI block at (1,2) of a 3x3-MI grid: its column 3 is flat index
+#   1 * 3 + 3 = 6, which is cell (2,0);
+# - a tile window of rows 0..1 and columns 0..1 inside that 3x3 grid (the clamp is
+#   to the window, ROW_END / COL_END): a 2x2-MI block at (1,1) overhangs into row 2
+#   and column 2, cells of the grid outside the window.
 fn test_grid_write_clamp() {
     var t = mono_tile(3, 3, 40);
     av1_block_write_grids(t, 2, 2, 2, 2, 3, AV1_DC_PRED, 0, 1, 1, 0, 1);
     assert_eq(av1_grid_get(t, AV1TILE_MISIZES, 2, 2), 3, "in-frame edge cell written");
     assert_eq(av1_grid_get(t, AV1TILE_YMODES, 2, 2), AV1_DC_PRED, "in-frame YMode written");
-    assert_eq(1, 1, "overhanging grid write clamped (no OOB)");
+    var a = mono_tile(3, 3, 40);
+    av1_grid_set(a, AV1TILE_MISIZES, 2, 0, 7);
+    av1_block_write_grids(a, 1, 2, 2, 1, 4, AV1_DC_PRED, 0, 1, 1, 0, 1);   # bw4 2, bh4 1, BLOCK_8X4 (4)
+    assert_eq(av1_grid_get(a, AV1TILE_MISIZES, 1, 2), 4, "the block's in-grid cell (1,2) is written");
+    assert_eq(av1_grid_get(a, AV1TILE_MISIZES, 2, 0), 7, "its column 3 is clamped: cell (2,0) keeps its sentinel");
+    var w = mono_tile(3, 3, 40);
+    av1_tile_set_window(w, 0, 0, 2, 2);
+    av1_grid_set(w, AV1TILE_MISIZES, 2, 1, 7);
+    av1_grid_set(w, AV1TILE_MISIZES, 1, 2, 7);
+    av1_grid_set(w, AV1TILE_MISIZES, 2, 2, 7);
+    av1_block_write_grids(w, 1, 1, 2, 2, 3, AV1_DC_PRED, 0, 1, 1, 0, 1);   # BLOCK_8X8 (3)
+    assert_eq(av1_grid_get(w, AV1TILE_MISIZES, 1, 1), 3, "a window's corner block writes its cell (1,1)");
+    assert_eq(av1_grid_get(w, AV1TILE_MISIZES, 2, 1), 7, "...not row 2, past the window's ROW_END");
+    assert_eq(av1_grid_get(w, AV1TILE_MISIZES, 1, 2), 7, "...not column 2, past its COL_END");
+    assert_eq(av1_grid_get(w, AV1TILE_MISIZES, 2, 2), 7, "...nor the corner");
     return 0;
 }
 
@@ -356,6 +376,77 @@ fn test_decode_partition_tree() {
         y = y + 1;
     }
     assert_eq(bad2, 0, "tree pixels all 128 (skip DC)");
+    return 0;
+}
+
+# ---- the encode lane's plan is checked against what the reader produces (0.8.12) ----
+# Encode one 16x16 node (BLOCK_16X16, 6) of an mi_cols x mi_rows mono tile from a one-node plan p0 followed by NONE
+# for any child, every block a skip DC with TX_4X4. Returns the encoder's latched error; the tile at *out_tile. Block
+# sizes below are the spec's numbers: BLOCK_8X8 3, BLOCK_8X16 4, BLOCK_16X8 5, BLOCK_16X16 6.
+fn ep_encode(mi_cols, mi_rows, p0, out_tile): i64 {
+    var mi = av1_modeinfo_new();
+    store64(mi + AV1MI_SKIP, 1);
+    store64(mi + AV1MI_YMODE, AV1_DC_PRED);
+    store64(mi + AV1MI_UVMODE, AV1_DC_PRED);
+    var plan_part = alloc(8 * 8);
+    store64(plan_part, p0);
+    var k = 1;
+    while (k < 8) { store64(plan_part + (k * 8), AV1_PARTITION_NONE); k = k + 1; }
+    var plan_mi = alloc(8 * 8);
+    var plan_tx = alloc(8 * 8);
+    k = 0;
+    while (k < 8) { store64(plan_mi + (k * 8), mi); store64(plan_tx + (k * 8), 0); k = k + 1; }   # TX_4X4
+    var et = mono_tile(mi_cols, mi_rows, 40);
+    var enc = av1_sym_enc_init(128, 1);
+    store64(et + AV1TILE_ENC, enc);
+    store64(et + AV1TILE_NCC, av1_noncoeff_cdf_blob());
+    var pc = alloc(8); store64(pc, 0);
+    var bc = alloc(8); store64(bc, 0);
+    av1_encode_partition(et, 0, 0, 6, plan_part, pc, plan_mi, plan_tx, bc);
+    store64(out_tile, et);
+    return av1_sym_enc_err(enc);
+}
+# the same node decoded back: the decoder's MiSizes at (r, c), or -100 if the decode failed
+fn ep_roundtrip(mi_cols, mi_rows, p0, r, c): i64 {
+    var et = 0;
+    if (ep_encode(mi_cols, mi_rows, p0, &et) != DR_OK) { return 0 - 100; }
+    var olen = 0;
+    var out = av1_sym_enc_finish(load64(et + AV1TILE_ENC), &olen);
+    var dt = mono_tile(mi_cols, mi_rows, 40);
+    store64(dt + AV1TILE_SD, av1_sym_dec_init(out, olen, 1));
+    store64(dt + AV1TILE_CC, av1_ccdf_new(0));
+    store64(dt + AV1TILE_NCC, av1_noncoeff_cdf_blob());
+    av1_bd_clear(dt, 0, 0, 16, 1);
+    av1_decode_partition(dt, 0, 0, 6);
+    if (av1_sym_dec_err(load64(dt + AV1TILE_SD)) != DR_OK) { return 0 - 100; }
+    if (av1_grid_get(dt, AV1TILE_MISIZES, r, c) != av1_grid_get(et, AV1TILE_MISIZES, r, c)) { return 0 - 100; }
+    return av1_grid_get(dt, AV1TILE_MISIZES, r, c);
+}
+fn test_encode_partition_refuses_unwritable() {
+    var et = 0;
+    # inside the tile (4 x 4 MI): NONE / HORZ / VERT / SPLIT are written and read back as themselves
+    assert_eq(ep_roundtrip(4, 4, AV1_PARTITION_NONE, 0, 0), 6, "inside: NONE round-trips");
+    assert_eq(ep_roundtrip(4, 4, AV1_PARTITION_HORZ, 2, 0), 5, "inside: HORZ round-trips");
+    assert_eq(ep_roundtrip(4, 4, AV1_PARTITION_VERT, 0, 2), 4, "inside: VERT round-trips");
+    assert_eq(ep_roundtrip(4, 4, AV1_PARTITION_SPLIT, 2, 2), AV1_BLOCK_8X8, "inside: SPLIT round-trips");
+    # an A/B/4 partition this lane cannot walk: HORZ_A was coded, then walked as a SPLIT whose 16x8 children took
+    # Partition_Subsize[ NONE ][ BLOCK_16X8 ] = BLOCK_INVALID (-1) as their block size
+    assert_eq(ep_encode(4, 4, AV1_PARTITION_HORZ_A, &et), DR_ERR_BOUNDS, "HORZ_A: refused");
+    assert_eq(av1_grid_get(et, AV1TILE_MISIZES, 0, 0), 0, "...and no block written (no BLOCK_INVALID stored)");
+    assert_eq(ep_encode(4, 4, AV1_PARTITION_VERT_4, &et), DR_ERR_BOUNDS, "VERT_4: refused");
+    assert_eq(ep_encode(4, 4, 10, &et), DR_ERR_BOUNDS, "a partition past VERT_4: refused");
+    # the bottom edge (4 x 2 MI: has_cols only): split_or_horz codes HORZ or SPLIT, nothing else
+    assert_eq(ep_roundtrip(4, 2, AV1_PARTITION_HORZ, 0, 0), 5, "bottom edge: HORZ round-trips");
+    assert_eq(ep_roundtrip(4, 2, AV1_PARTITION_SPLIT, 0, 2), AV1_BLOCK_8X8, "bottom edge: SPLIT round-trips");
+    assert_eq(ep_encode(4, 2, AV1_PARTITION_VERT, &et), DR_ERR_BOUNDS, "bottom edge: VERT refused (it read as HORZ)");
+    assert_eq(ep_encode(4, 2, AV1_PARTITION_NONE, &et), DR_ERR_BOUNDS, "bottom edge: NONE refused");
+    # the right edge (2 x 4 MI: has_rows only): split_or_vert codes VERT or SPLIT
+    assert_eq(ep_roundtrip(2, 4, AV1_PARTITION_VERT, 0, 0), 4, "right edge: VERT round-trips");
+    assert_eq(ep_encode(2, 4, AV1_PARTITION_HORZ, &et), DR_ERR_BOUNDS, "right edge: HORZ refused");
+    assert_eq(ep_encode(2, 4, AV1_PARTITION_NONE, &et), DR_ERR_BOUNDS, "right edge: NONE refused");
+    # past both (2 x 2 MI): the reader forces SPLIT, coding nothing
+    assert_eq(ep_roundtrip(2, 2, AV1_PARTITION_SPLIT, 0, 0), AV1_BLOCK_8X8, "corner: SPLIT round-trips");
+    assert_eq(ep_encode(2, 2, AV1_PARTITION_NONE, &et), DR_ERR_BOUNDS, "corner: NONE refused (the reader splits)");
     return 0;
 }
 
@@ -801,6 +892,7 @@ fn main() {
     test_bd_grid_sized_for_128();
     test_group("decode_partition tree round-trip");
     test_decode_partition_tree();
+    test_encode_partition_refuses_unwritable();
     test_group("reset_block_context — tile-relative strips (windowed tile)");
     test_reset_block_context_windowed();
     test_decode_block_windowed_reset();

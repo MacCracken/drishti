@@ -18,12 +18,6 @@ fn set_ref4(r, m1, a0, a1, a2, a3): i64 {
     store64(r + 0, a0); store64(r + 8, a1); store64(r + 16, a2); store64(r + 24, a3);
     return 0;
 }
-fn fill_ref(r, n, v): i64 {
-    store64(r + (0 - 8), v);
-    var i = 0;
-    while (i < n) { store64(r + (i * 8), v); i = i + 1; }
-    return 0;
-}
 
 # ================================================================
 # Helpers / tables
@@ -563,6 +557,39 @@ fn test_cfl_maxluma_hostile() {
     return 0;
 }
 
+# The extent's lower bound (0.8.12): MaxLumaW / MaxLumaH under one subsampled sample (1 << subX, 1 << subY) made the
+# 7.11.5 clamp lumaX <= MaxLumaW - (1 << subX) negative, and every luma read fall BEFORE the plane — on this border-0
+# frame, before its buffer (the call returned DR_OK and changed all 16 U samples). Refused now, the U plane untouched.
+# The flat luma gives a zero AC term, so an accepted call leaves U at 128 too: the last valid extent on each axis is
+# accepted, the first invalid one refused.
+fn cfl_low(nplane_sub, mw, mh): i64 {
+    var e = 0;
+    var f = dr_frame_new(8, 8, 3, nplane_sub, nplane_sub, 8, 0, &e);   # border 0
+    cfl_fill(f, 0, 0, 0, 8, 8, 100);
+    cfl_fill(f, 1, 0, 0, 8 >> nplane_sub, 8 >> nplane_sub, 128);
+    var rc = av1_predict_chroma_from_luma(f, 1, 0, 0, 2, 2, 16, mw, mh);
+    var changed = 0;
+    var y = 0;
+    while (y < 4) {
+        var x = 0;
+        while (x < 4) { if (dr_frame_get(f, 1, x, y) != 128) { changed = changed + 1; } x = x + 1; }
+        y = y + 1;
+    }
+    assert_eq(changed, 0, "the U plane is untouched (a flat luma has no AC; a refused call writes nothing)");
+    return rc;
+}
+fn test_cfl_maxluma_below() {
+    assert_eq(cfl_low(1, 0, 8), DR_ERR_BOUNDS, "4:2:0, MaxLumaW 0: refused");
+    assert_eq(cfl_low(1, 1, 8), DR_ERR_BOUNDS, "4:2:0, MaxLumaW 1 (< 1 << subX): refused");
+    assert_eq(cfl_low(1, 2, 8), DR_OK, "4:2:0, MaxLumaW 2: one luma column pair, accepted");
+    assert_eq(cfl_low(1, 8, 1), DR_ERR_BOUNDS, "4:2:0, MaxLumaH 1: refused");
+    assert_eq(cfl_low(1, 8, 2), DR_OK, "4:2:0, MaxLumaH 2: accepted");
+    assert_eq(cfl_low(0, 0, 4), DR_ERR_BOUNDS, "4:4:4, MaxLumaW 0: refused");
+    assert_eq(cfl_low(0, 1, 4), DR_OK, "4:4:4, MaxLumaW 1: accepted");
+    assert_eq(cfl_low(0, 4, 0), DR_ERR_BOUNDS, "4:4:4, MaxLumaH 0: refused");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("intra helpers / tables");
@@ -596,6 +623,7 @@ fn main() {
     test_cfl_overhang_extent();
     test_cfl_overhang_extent_w();
     test_cfl_maxluma_hostile();
+    test_cfl_maxluma_below();
     return assert_summary();
 }
 

@@ -806,8 +806,11 @@ fn test_decoder_sequence_change() {
     var psb = av1_seq_parse(sqb + 2, lsb - 2, &pse);
     assert_eq(av1_seq_frame_id_present(psb) + av1_seq_decoder_model_present(psb), 0,
       "(the 64x64 sequence has no frame ids or decoder model: show_existing_frame is 4 bits)");
+    # both decoders also take the inter frame first, so slot 0 holds a SHOWABLE frame (a shown key frame's
+    # showable_frame is 0, 5.9.2, refused on its own since 0.8.12): the sequence change is the only reason left
     var d3 = av1_decoder_new(0);
     assert_neq(av1_decoder_decode(d3, ta1, la1, oe), 0, "128x64 key frame decodes");
+    assert_neq(av1_decoder_decode(d3, ta2, la2, oe), 0, "...and its inter frame, into slot 0");
     var se = alloc(1);
     store8(se, 0x88);
     var sbw = dr_bw_init(64);
@@ -818,11 +821,28 @@ fn test_decoder_sequence_change() {
     assert_eq(load64(oe), AV1_ERR_BAD_FRAME, "...AV1_ERR_BAD_FRAME");
     var d3b = av1_decoder_new(0);
     av1_decoder_decode(d3b, ta1, la1, oe);
+    av1_decoder_decode(d3b, ta2, la2, oe);
     var sbw2 = dr_bw_init(64);
     dpb_obus_append(sbw2, sqa, lsa);
     dpb_obus_wrap(sbw2, AV1_OBU_FRAME_HEADER, se, 1);
     var sn2 = dr_bw_flush(sbw2);
     assert_neq(av1_decoder_decode(d3b, dr_bw_buf(sbw2), sn2, oe), 0, "control: the same sequence, show_existing shows");
+    assert_eq(load64(oe), DR_OK, "...DR_OK");
+    # the show_existing clause on its own: slot 0 holding a KEY frame that may be shown (the state a hidden key frame
+    # coded showable_frame 1 leaves; drishti's encoder makes none, so the slot's flag is set here). Showing it under a
+    # changed sequence header is refused (libaom: "New sequence header starts with a show existing frame"), although
+    # the frame shown is a key frame and is shown; under the same sequence header it shows. (av1_decoder_new_cvs_ok's
+    # show_existing_frame clause alone is not witnessed: a show_existing header leaves the record's show_frame 0, so
+    # its show_frame clause refuses the same frame. Dropping both is red.)
+    var dshowk = av1_decoder_new(0);
+    av1_decoder_decode(dshowk, ta1, la1, oe);
+    store64(load64(dshowk + AV1DEC_REFS) + AV1REF_SHOWABLE, 1);
+    assert_eq(av1_decoder_decode(dshowk, dr_bw_buf(sbw), sn, oe), 0, "a changed sequence, a showable key frame: none");
+    assert_eq(load64(oe), AV1_ERR_BAD_FRAME, "...AV1_ERR_BAD_FRAME");
+    var dshowk2 = av1_decoder_new(0);
+    av1_decoder_decode(dshowk2, ta1, la1, oe);
+    store64(load64(dshowk2 + AV1DEC_REFS) + AV1REF_SHOWABLE, 1);
+    assert_neq(av1_decoder_decode(dshowk2, dr_bw_buf(sbw2), sn2, oe), 0, "control: same sequence, it shows");
     assert_eq(load64(oe), DR_OK, "...DR_OK");
     # a new sequence that starts properly: the other stream's key frame (with its header), then its inter frame
     var d4 = av1_decoder_new(0);
@@ -999,9 +1019,14 @@ fn test_decoder_frame_obu_show_existing() {
     assert_eq(av1_decoder_decode(dec, dr_bw_buf(bw), n, oe), 0, "OBU_FRAME with show_existing_frame 1: no frame");
     assert_eq(load64(oe), AV1_ERR_BAD_FRAME, "...AV1_ERR_BAD_FRAME, a malformed stream (was DR_ERR_BOUNDS)");
     assert_eq(av1_decoder_pool_frames(dec), c0, "...refused before a frame was allocated for it");
-    # the same header in a FRAME_HEADER OBU is legal: it shows slot 0 (0x88: trailing bits after the 4 header bits)
+    # the same header in a FRAME_HEADER OBU is legal: it shows slot 0 (0x88: trailing bits after the 4 header bits).
+    # Slot 0 must hold a SHOWABLE frame: the inter frame (TU 2) refreshes it. After the key frame alone it would hold
+    # a shown key frame, whose showable_frame is 0 (5.9.2), which 0.8.12 refuses (tests/av1_refuse.tcyr).
+    var la2 = 0;
+    var ta2 = dpb_tu(ivfa, na, 1, &la2);
     var d2 = av1_decoder_new(0);
     av1_decoder_decode(d2, ta1, la1, oe);
+    assert_neq(av1_decoder_decode(d2, ta2, la2, oe), 0, "control: the inter frame decodes into slot 0");
     var se = alloc(1);
     store8(se, 0x88);
     var bw2 = dr_bw_init(16);

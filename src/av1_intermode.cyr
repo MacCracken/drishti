@@ -267,11 +267,16 @@ fn av1_read_mv(sd, cc, mv_ctx, allow_hp, force_int, pred_row, pred_col, out_mv):
 # class c (c>=1) covers (2^(c+3), 2^(c+4)]. Under force_int the fractional part is
 # 3 (not coded); under !allow_hp the hp bit is 1 (not coded) — the caller must
 # hand a difference consistent with those (as a real decode always produces).
+# The classes reach |diff| = 16384 (MV_CLASS_10's last value): a difference of 0
+# (the joint codes none) or past 16384 has no coding, and is refused before any
+# symbol — DR_ERR_BOUNDS, latched on enc. It used to be written as another vector
+# (the class clamped to 10, its low ten bits kept: 20000 decoded as 11808).
 # ================================================================
 fn av1_write_mv_component(enc, cc, mv_ctx, comp, allow_hp, force_int, diff): i64 {
     var sign = 0;
     var mag = diff;
     if (diff < 0) { sign = 1; mag = 0 - diff; }
+    if ((mag < 1) || (mag > 16384)) { return av1_sym_enc_fail(enc, DR_ERR_BOUNDS); }
     av1_sym_encode_symbol(enc, av1_mvcdf_sign(cc, mv_ctx, comp), 2, sign);
     var offset = mag - 1;
     var mv_class = AV1_MV_CLASS_0;
@@ -281,12 +286,6 @@ fn av1_write_mv_component(enc, cc, mv_ctx, comp, allow_hp, force_int, diff): i64
         while (m > 1) { m = m >> 1; hb = hb + 1; }
         mv_class = hb - 3;
     }
-    # A valid decode caps mv_class at MV_CLASSES-1 (10), so a representable
-    # |diff| never exceeds 16384 and mv_class never exceeds 10. Clamp defensively
-    # (matching libaom's MV_CLASS_10 cap) so a hostile/buggy out-of-range diff
-    # from a future caller can never index the class symbol or the bit CDF out of
-    # bounds — a no-op for every representable difference.
-    if (mv_class > (AV1_MV_CLASSES - 1)) { mv_class = AV1_MV_CLASSES - 1; }
     av1_sym_encode_symbol(enc, av1_mvcdf_class(cc, mv_ctx, comp), AV1_MV_CLASSES, mv_class);
     if (mv_class == AV1_MV_CLASS_0) {
         var bit = (offset >> 3) & 1;
@@ -321,7 +320,9 @@ fn av1_write_mv_component(enc, cc, mv_ctx, comp, allow_hp, force_int, diff): i64
 }
 
 # write_mv — the inverse encode of read_mv: emit mv_joint then the non-zero
-# components of (diff_row, diff_col).
+# components of (diff_row, diff_col). A component past 16384 is refused
+# (av1_write_mv_component); the joint is written first, so the error latched on enc
+# is what the caller must check.
 fn av1_write_mv(enc, cc, mv_ctx, allow_hp, force_int, diff_row, diff_col): i64 {
     var joint = AV1_MV_JOINT_ZERO;
     if ((diff_row != 0) && (diff_col != 0)) { joint = AV1_MV_JOINT_HNZVNZ; }
@@ -338,7 +339,7 @@ fn av1_write_mv(enc, cc, mv_ctx, allow_hp, force_int, diff_row, diff_col): i64 {
     if ((joint == AV1_MV_JOINT_HNZVZ) || (joint == AV1_MV_JOINT_HNZVNZ)) {
         av1_write_mv_component(enc, cc, mv_ctx, 1, allow_hp, force_int, diff_col);
     }
-    return DR_OK;
+    return av1_sym_enc_err(enc);
 }
 
 # ================================================================
@@ -356,11 +357,14 @@ fn av1_write_mv(enc, cc, mv_ctx, allow_hp, force_int, diff_row, diff_col): i64 {
 # copy, 0.8.4) uses none of them: its vector is a read_mv under MV_INTRABC_CONTEXT
 # (av1_intrabc_read_dv, src/av1_intertile.cyr).
 # ================================================================
+# The *_CONTEXTS / *_REFS / BLOCK_SIZE_GROUPS members here and in Av1RefReadConst below that no code names are the
+# spec's section 3 CDF table dimensions, kept as the record of them: the CDF blob accessors (av1_imcdf_*, av1_refcdf_*)
+# write the same numbers as literals in their offset arithmetic.
 enum Av1InterModeConst {
-    AV1_NEW_MV_CONTEXTS       = 6;
-    AV1_ZERO_MV_CONTEXTS      = 2;
-    AV1_REF_MV_CONTEXTS       = 6;
-    AV1_DRL_MODE_CONTEXTS     = 3;
+    AV1_NEW_MV_CONTEXTS       = 6;    # NEW_MV_CONTEXTS (the New_Mv CDF table's contexts)
+    AV1_ZERO_MV_CONTEXTS      = 2;    # ZERO_MV_CONTEXTS
+    AV1_REF_MV_CONTEXTS       = 6;    # REF_MV_CONTEXTS
+    AV1_DRL_MODE_CONTEXTS     = 3;    # DRL_MODE_CONTEXTS
     AV1_COMPOUND_MODES        = 8;    # COMPOUND_MODES (compound_mode symbol alphabet)
     AV1_COMPOUND_MODE_CONTEXTS = 8;   # COMPOUND_MODE_CONTEXTS
     AV1_COMP_NEWMV_CTXS       = 5;    # COMP_NEWMV_CTXS (NewMvContext clamp for the ctx map)
@@ -2423,19 +2427,26 @@ fn av1_inter_block_mode_info(sd, cc_ref, cc_im, cc_ii, cc_mv, out, ctx, nb, ws, 
 
 # assign_mv encoder inverses — mirror av1_assign_mv_list's predictor derivation and
 # emit the NEWMV difference (everything else codes nothing; the mv must equal its
-# predictor, which is the round-trip's invariant, not re-checked here).
+# predictor, which is the round-trip's invariant, not re-checked here). A NEWMV
+# vector a conforming stream cannot carry is refused, DR_ERR_BOUNDS latched on enc:
+# assign_mv must return with is_mv_valid 1 (6.10.25), every |Mv[ comp ]| < 1 << 14.
+# libaom refuses such a frame (decodemv.c, assign_mv); dav1d decodes it, as drishti's
+# decoder does.
 fn av1_write_assign_mv_list(enc, mvcc, mvctx, comp_mode, ref_mv_idx, ref_list, mv_ctx,
   allow_hp, force_int, mv): i64 {
     if (comp_mode != AV1_NEWMV) { return DR_OK; }
+    var vr = load64(mv + AV1MV_ROW);
+    var vc = load64(mv + AV1MV_COL);
+    if ((vr >= 16384) || (vr <= (0 - 16384)) || (vc >= 16384) || (vc <= (0 - 16384))) {
+        return av1_sym_enc_fail(enc, DR_ERR_BOUNDS);
+    }
     var mvs = load64(mvctx + AV1MVC_STACK);
     var num = av1_mv_stack_num(mvs);
     var pos = ref_mv_idx;
     if (num <= 1) { pos = 0; }
     var pred_row = av1_mv_stack_row(mvs, pos, ref_list);
     var pred_col = av1_mv_stack_col(mvs, pos, ref_list);
-    av1_write_mv(enc, mvcc, mv_ctx, allow_hp, force_int,
-      load64(mv + AV1MV_ROW) - pred_row, load64(mv + AV1MV_COL) - pred_col);
-    return DR_OK;
+    return av1_write_mv(enc, mvcc, mv_ctx, allow_hp, force_int, vr - pred_row, vc - pred_col);
 }
 fn av1_write_assign_mv_single(enc, mvcc, mvctx, y_mode, ref_mv_idx, mv_ctx, allow_hp,
   force_int, mv): i64 {

@@ -87,6 +87,58 @@ fn test_mv_roundtrip_classes() {
     mv_rt_both(0 - 8000, 8000, 1, 0, "class ~10 (8000)");
     return 0;
 }
+# The writer's range (0.8.12): MV_CLASS_10 ends at |diff| 16384, the largest difference the syntax codes. 16384
+# round-trips at both signs; 16385 and past it are refused before any component symbol (DR_ERR_BOUNDS, latched).
+# Before 0.8.12 the class was clamped to 10 and the low ten bits of the offset kept: 20000 was written, DR_OK, as
+# 11808. A zero component (the joint codes none) is refused too.
+fn mv_enc_err(diff_row, diff_col): i64 {
+    var enc = av1_sym_enc_init(64, 1);
+    var rc = av1_write_mv(enc, av1_mvcdf_blob(), 0, 1, 0, diff_row, diff_col);
+    assert_eq(rc, av1_sym_enc_err(enc), "write_mv returns the error it latched");
+    return av1_sym_enc_err(enc);
+}
+fn test_mv_writer_range() {
+    mv_rt_both(16384, 0, 1, 0, "class 10 max (16384)");
+    mv_rt_both(0, 0 - 16384, 1, 0, "class 10 max (-16384, col)");
+    mv_rt_both(8193, 0 - 8193, 1, 0, "class 10 min (8193)");
+    assert_eq(mv_enc_err(16384, 0 - 16384), DR_OK, "|diff| 16384: coded");
+    assert_eq(mv_enc_err(16385, 0), DR_ERR_BOUNDS, "|diff| 16385: refused");
+    assert_eq(mv_enc_err(0, 0 - 16385), DR_ERR_BOUNDS, "|diff| -16385 (col): refused");
+    assert_eq(mv_enc_err(20000, 0), DR_ERR_BOUNDS, "20000: refused (it was written as 11808)");
+    var enc = av1_sym_enc_init(64, 1);
+    assert_eq(av1_write_mv_component(enc, av1_mvcdf_blob(), 0, 0, 1, 0, 0), DR_ERR_BOUNDS,
+      "a zero component has no coding: refused");
+    var e2 = av1_sym_enc_est_new();   # an estimator: every symbol written adds its cost
+    var c0 = av1_sym_enc_cost(e2);
+    av1_write_mv_component(e2, av1_mvcdf_blob(), 0, 0, 1, 0, 16385);
+    assert_eq(av1_sym_enc_cost(e2), c0, "...and a refused component writes no symbol (no bits counted)");
+    av1_write_mv_component(e2, av1_mvcdf_blob(), 0, 0, 1, 0, 16384);
+    assert_eq(av1_sym_enc_cost(e2), c0, "...nor does any after it (the error is sticky)");
+    return 0;
+}
+# A NEWMV vector must satisfy is_mv_valid (6.10.25): |Mv| < 1 << 14. With the stack empty (PredMv 0) the writer codes
+# the vector itself as the difference: 16383 is coded and decodes back, 16384 (a difference the syntax could carry) is
+# refused, DR_ERR_BOUNDS latched; libaom refuses such a frame.
+fn newmv_enc(row, col): i64 {
+    var mvctx = im_ctx(0, 0, 0);
+    var mv = av1_mv_new();
+    store64(mv + AV1MV_ROW, row);
+    store64(mv + AV1MV_COL, col);
+    var enc = av1_sym_enc_init(64, 1);
+    var rc = av1_write_assign_mv_single(enc, av1_mvcdf_blob(), mvctx, AV1_NEWMV, 0, 0, 1, 0, mv);
+    assert_eq(rc, av1_sym_enc_err(enc), "assign_mv's writer returns the error it latched");
+    return rc;
+}
+fn test_newmv_writer_valid() {
+    assert_eq(newmv_enc(16383, 0 - 16383), DR_OK, "|Mv| 16383: coded");
+    im_rt(im_ctx(0, 0, 0), AV1_NEWMV, 0, 16383, 0 - 16383, 16383, 0 - 16383, 1, "...and decodes to itself");
+    assert_eq(newmv_enc(16384, 0), DR_ERR_BOUNDS, "Mv row 16384: refused");
+    assert_eq(newmv_enc(0 - 16384, 0), DR_ERR_BOUNDS, "Mv row -16384: refused");
+    assert_eq(newmv_enc(0, 16384), DR_ERR_BOUNDS, "Mv col 16384: refused");
+    assert_eq(newmv_enc(0, 0 - 16384), DR_ERR_BOUNDS, "Mv col -16384: refused");
+    return 0;
+}
+
 # precision modes — diffs whose fractional part is consistent with the forced
 # values (fr=3 under force_integer_mv; hp=1 under !allow_high_precision_mv). 16 and
 # 24 both decompose to fr=3, hp=1, so they round-trip in the constrained modes.
@@ -4009,6 +4061,9 @@ fn main() {
     test_mv_roundtrip_classes();
     test_group("read_mv round-trip: precision modes");
     test_mv_roundtrip_precision();
+    test_group("the MV writers' range (0.8.12)");
+    test_mv_writer_range();
+    test_newmv_writer_valid();
     test_group("read_mv: PredMv add + intrabc context");
     test_mv_predmv_add();
     test_mv_intrabc_ctx();

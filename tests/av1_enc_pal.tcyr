@@ -216,6 +216,82 @@ fn test_epal_colors() {
     assert_eq(nb, 2, "in two 8-bit bins (100 and 101)");
 }
 
+# ---- 0.8.12 P(-1) ENC-1: a value outside the bit depth ----
+# av1_epal_count indexes its histogram ( 1 << bd i64 ) by the value and its bins ( 256 i64 ) by the value >> ( bd - 8 ):
+# a value above ( 1 << bd ) - 1 indexed past both. Its guard: such a value (or one below 0) returns -1 with no bins,
+# and nothing is written outside the two arrays. Here eight canary words lie on each side of each array.
+fn ept_canary_set(p, n): i64 {
+    var i = 0;
+    while (i < n) { store64(p + (i * 8), 0x5A5A5A5A5A5A5A5A); i = i + 1; }
+    return 0;
+}
+# 1 when the n canary words at p are untouched
+fn ept_canary_ok(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load64(p + (i * 8)) != 0x5A5A5A5A5A5A5A5A) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# hist and bins (each with 8 canary words before and after) intact
+fn ept_count_fenced(hb, top, bb): i64 {
+    return ept_canary_ok(hb, 8) && ept_canary_ok(hb + ((8 + top) * 8), 8) && ept_canary_ok(bb, 8)
+    && ept_canary_ok(bb + ((8 + 256) * 8), 8);
+}
+fn test_epal_count_range() {
+    var bd = 8;
+    while (bd <= 12) {
+        var top = 1 << bd;
+        var hb = dr_alloc((top + 16) * 8);    # ( 1 << bd ) + 16 i64: 8 canary words, the histogram, 8 canary words
+        var bb = dr_alloc((256 + 16) * 8);    # 272 i64: 8 canary words, the 256 bins, 8 canary words
+        var vals = dr_alloc(4 * 8);           # 4 i64: the values counted
+        ept_canary_set(hb, top + 16);
+        ept_canary_set(bb, 256 + 16);
+        var hist = hb + 64;
+        var bins = bb + 64;
+        # 5, the largest value in range, 5, the largest again: two colours in two bins
+        store64(vals, 5);
+        store64(vals + 8, top - 1);
+        store64(vals + 16, 5);
+        store64(vals + 24, top - 1);
+        var nb = 0 - 1;
+        assert_eq(av1_epal_count(vals, 4, 1, bd, hist, bins, &nb), 2, "the largest value in range: two colours");
+        assert_eq(nb, 2, "...in two bins");
+        assert_eq(load64(hist + ((top - 1) * 8)), 2, "...counted in the histogram's last entry");
+        assert_eq(load64(bins + (255 * 8)), 2, "...and in the last bin");
+        assert(ept_count_fenced(hb, top, bb), "...nothing written outside the histogram or the bins");
+        # the last value one above the largest: refused, the histogram's neighbour and the 257th bin untouched
+        ept_canary_set(hb, top + 16);
+        ept_canary_set(bb, 256 + 16);
+        store64(vals + 24, top);
+        nb = 7;
+        assert_eq(av1_epal_count(vals, 4, 1, bd, hist, bins, &nb), 0 - 1, "one above the largest value: -1");
+        assert_eq(nb, 0, "...no bins");
+        assert(ept_count_fenced(hb, top, bb), "...nothing written outside the histogram or the bins");
+        # the largest 16-bit value, and one below 0
+        store64(vals + 24, 65535);
+        assert_eq(av1_epal_count(vals, 4, 1, bd, hist, bins, &nb), 0 - 1, "65535: -1");
+        assert(ept_count_fenced(hb, top, bb), "...nothing written outside");
+        store64(vals + 24, 0 - 1);
+        assert_eq(av1_epal_count(vals, 4, 1, bd, hist, bins, &nb), 0 - 1, "-1: -1");
+        assert(ept_count_fenced(hb, top, bb), "...nothing written outside");
+        bd = bd + 2;
+    }
+    # a depth outside 8..12 (none the encoder codes): -1 before anything is written, even the histogram's zeroing
+    var hz = dr_alloc(8192 * 8);   # 8192 i64: room for a 13-bit histogram, all canary words
+    var bz = dr_alloc(256 * 8);    # 256 i64: the bins, all canary words
+    var vz = dr_alloc(8);          # 1 i64: one value, 5
+    store64(vz, 5);
+    ept_canary_set(hz, 8192);
+    ept_canary_set(bz, 256);
+    var nz = 7;
+    assert_eq(av1_epal_count(vz, 1, 1, 13, hz, bz, &nz), 0 - 1, "13 bits: -1");
+    assert_eq(av1_epal_count(vz, 1, 1, 7, hz, bz, &nz), 0 - 1, "7 bits: -1");
+    assert_eq(nz, 0, "...no bins");
+    assert(ept_canary_ok(hz, 8192) && ept_canary_ok(bz, 256), "...nothing written");
+}
+
 fn test_epal_candidates() {
     var scr = av1_epal_kmeans_scr();
     var c = dr_alloc(16 * 8);
@@ -1097,12 +1173,76 @@ fn test_pal_edges() {
     assert(ept_same_plane(load64(rg + EPR_RECS), g, 2), "...V reconstructed exactly: 182 not biased to U's 180");
 }
 
+# 0.8.12 P(-1) ENC-1: a 16 x 16 4:2:0 picture at depth bd, luma lo in the even columns and hi in the odd ones — two
+# colours in every block, so screen content and a palette search on every 8x8 luma block — through
+# av1_encode_keyframe deciding the luma mode and palettes. hi above the depth (300 at 8 bits indexed past the palette
+# record's bins; 65280 half a megabyte past the histogram; 2000 at 10 bits past the bins): refused with DR_ERR_BOUNDS,
+# nothing coded. The same picture with hi at the depth's largest value: coded, the palette search run (its log),
+# decoding to its reconstruction.
+fn ept_oor(bd, lo, hi, what): i64 {
+    var f = ept_frame(16, 16, 3, 1, 1, bd);
+    var y = 0;
+    while (y < 16) {
+        var x = 0;
+        while (x < 16) {
+            var v = lo;
+            if (x & 1) { v = hi; }
+            dr_frame_set(f, 0, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var dec = AV1ENC_DECIDE_YMODE | AV1ENC_DECIDE_PALETTE;
+    var len = 7;
+    var rec = 7;
+    var err = DR_OK;
+    var tu = av1_encode_keyframe(f, 100, AV1ENC_BLOCK_8X8, 0, dec, &len, &rec, &err);
+    assert_eq(tu, 0, what);
+    assert_eq(err, DR_ERR_BOUNDS, "...refused: BOUNDS");
+    assert_eq(len, 0, "...no bytes");
+    assert_eq(rec, 0, "...no reconstruction");
+    # through an encoder: refused before anything was coded, so not sticky (the palette count's own guard, which the
+    # refusal leaves unreached, would end the encoder)
+    var e = av1_encoder_new(100, AV1ENC_BLOCK_8X8, 0, dec, &err);
+    err = DR_OK;
+    assert_eq(av1_encoder_encode(e, f, &len, &rec, &err), 0, "...through an encoder: refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    assert_eq(load64(e + AV1E_ERR), DR_OK, "...before the palette search: not sticky");
+    # the depth's largest value in its place: coded, through the palette search
+    var top = (1 << bd) - 1;
+    y = 0;
+    while (y < 16) {
+        var x2 = 1;
+        while (x2 < 16) { dr_frame_set(f, 0, x2, y, top); x2 = x2 + 2; }
+        y = y + 1;
+    }
+    var lg = dr_alloc(64 * 32);   # 64 log entries of 4 i64
+    av1_enc_set_pal_log(lg, 64);
+    store64(Ept_Srcs, f);
+    var r = ept_encode(1, 100, AV1ENC_BLOCK_8X8, dec);
+    var nlog = av1_enc_pal_log_count();
+    av1_enc_set_pal_log(0, 0);
+    assert_eq(load64(r + EPR_N), 1, "...the largest value in range: coded");
+    assert(nlog > 0, "...through the palette search");
+    assert_eq(ept_decode(r), 1, "...decoding to its reconstruction");
+    return 0;
+}
+fn test_pal_out_of_range() {
+    ept_oor(8, 16, 300, "8 bits, a sample of 300: refused");
+    ept_oor(8, 16, 256, "8 bits, a sample of 256 (one above the largest): refused");
+    ept_oor(8, 16, 65280, "8 bits, a sample of 65280: refused");
+    ept_oor(10, 64, 2000, "10 bits, a sample of 2000: refused");
+    ept_oor(10, 64, 1024, "10 bits, a sample of 1024: refused");
+    ept_oor(12, 256, 4096, "12 bits, a sample of 4096: refused");
+}
+
 fn main(): i64 {
     alloc_init();
     if (av1_tables_init() != DR_OK) { return 1; }
     test_group("the colours: k-means, top colours, counts, candidates, V coding (palette_ref.py's known answers)");
     test_epal_kmeans();
     test_epal_colors();
+    test_epal_count_range();
     test_epal_candidates();
     test_group("the screen content rule (estimate_screen_content), at its edge");
     test_epal_screen();
@@ -1123,5 +1263,7 @@ fn main(): i64 {
     test_pal_partition();
     test_group("the encoder: the inter partition search's candidates leave no palette under an inter block");
     test_pal_inter_partition();
+    test_group("0.8.12 P(-1): a picture whose samples exceed its bit depth is refused before the palette search");
+    test_pal_out_of_range();
     return assert_summary();
 }

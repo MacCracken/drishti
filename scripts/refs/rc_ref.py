@@ -280,6 +280,7 @@ class Controller:
         self.npix = w * h
         self.bpt = bps * fps_den // fps_num
         assert self.bpt >= 1
+        assert self.bpt <= 2**40                          # av1_rc_set_target refuses more (0.8.12: AV1RC_BPT_MAX)
         self.fpsn, self.fpsd = fps_num, fps_den
         self.qmin, self.qmax = qmin, qmax
         self.left = left
@@ -430,6 +431,7 @@ class Controller:
             self.S[INTER] = s
         self.n[t] = n + 1
         self.off += self.bpt - bits
+        self.off = max(-2**60, min(2**60, self.off))      # held within +-AV1RC_OFF_MAX (0.8.12), so the budget cannot wrap
         if self.mode == CBR:
             self.off = min(self.off, self.buf_bits() - self.init_bits())
         if self.left > 0:
