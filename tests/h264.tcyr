@@ -776,6 +776,10 @@ fn test_h264_sps_high_profile() {
     dr_bw_put_bit(bw, 1);         # direct_8x8_inference_flag
     dr_bw_put_bit(bw, 0);         # frame_cropping_flag
     dr_bw_put_bit(bw, 1);         # vui_parameters_present_flag = 1
+    # vui_parameters() (E.1.1), every present flag 0: aspect_ratio_info,
+    # overscan_info, video_signal_type, chroma_loc_info, timing_info,
+    # nal_hrd, vcl_hrd, pic_struct, bitstream_restriction — 9 zero bits.
+    dr_bw_put_bits(bw, 0, 9);
     var blen = 0;
     var rbsp = fx_h264_bw_take(bw, &blen);
     var e = 0;
@@ -867,14 +871,15 @@ fn test_h264_sps_reject() {
     rbsp = fx_h264_bw_take(bw, &blen);
     assert_eq(h264_sps_parse(rbsp, blen, &e), 0, "log2_mfn 13 rejected");
     assert_eq(e, H264_ERR_BAD_SPS, "log2_mfn 13 -> bad sps");
-    # pic_order_cnt_type 1: valid per spec but out of 0.1.x scope.
+    # pic_order_cnt_type 1 cut off before its cycle: truncated (0.9.0 parses type 1;
+    # test_h264_sps_poc1 holds the whole syntax).
     bw = fx_h264_bw_sps_head(66);
     dr_ue_write(bw, 0);
     dr_ue_write(bw, 0);
     dr_ue_write(bw, 1);
     rbsp = fx_h264_bw_take(bw, &blen);
-    assert_eq(h264_sps_parse(rbsp, blen, &e), 0, "poc type 1 refused");
-    assert_eq(e, DR_ERR_UNSUPPORTED, "poc type 1 -> unsupported");
+    assert_eq(h264_sps_parse(rbsp, blen, &e), 0, "poc type 1 cut short rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "poc type 1 cut short -> truncated");
     # pic_order_cnt_type 3 (range [0, 2]).
     bw = fx_h264_bw_sps_head(66);
     dr_ue_write(bw, 0);
@@ -1064,7 +1069,7 @@ fn test_h264_pps_cabac() {
     var plen = 0;
     var rbsp = fx_h264_pps_cabac(&plen);
     var e = 0;
-    var pps = h264_pps_parse(rbsp, plen, &e);
+    var pps = h264_pps_parse(rbsp, plen, 0, &e);
     assert(pps != 0, "cabac pps parses");
     assert_eq(e, DR_OK, "no error");
     assert_eq(h264_pps_id(pps), 0, "pps_id 0");
@@ -1108,7 +1113,7 @@ fn test_h264_pps_cavlc() {
     var blen = 0;
     var rbsp = fx_h264_bw_take(bw, &blen);
     var e = 0;
-    var pps = h264_pps_parse(rbsp, blen, &e);
+    var pps = h264_pps_parse(rbsp, blen, 0, &e);
     assert(pps != 0, "cavlc pps parses");
     assert_eq(e, DR_OK, "no error");
     assert_eq(h264_pps_id(pps), 3, "pps_id 3");
@@ -1135,21 +1140,22 @@ fn test_h264_pps_reject() {
     var plen = 0;
     var hand = fx_h264_pps_cabac(&plen);
     # Truncated after 8 bits (wbi's 2-bit read runs off the end).
-    assert_eq(h264_pps_parse(hand, 1, &e), 0, "len 1 rejected");
+    assert_eq(h264_pps_parse(hand, 1, 0, &e), 0, "len 1 rejected");
     assert_eq(e, DR_ERR_TRUNCATED, "len 1 -> truncated");
     # Empty / negative.
-    assert_eq(h264_pps_parse(hand, 0, &e), 0, "empty rejected");
+    assert_eq(h264_pps_parse(hand, 0, 0, &e), 0, "empty rejected");
     assert_eq(e, DR_ERR_TRUNCATED, "empty -> truncated");
-    assert_eq(h264_pps_parse(hand, -1, &e), 0, "negative len rejected");
+    assert_eq(h264_pps_parse(hand, -1, 0, &e), 0, "negative len rejected");
     assert_eq(e, DR_ERR_BOUNDS, "negative len -> bounds");
     # pps_id 256 (7.4.2.2: range [0, 255]).
     var bw = dr_bw_init(16);
     dr_ue_write(bw, 256);
     var blen = 0;
     var rbsp = fx_h264_bw_take(bw, &blen);
-    assert_eq(h264_pps_parse(rbsp, blen, &e), 0, "pps_id 256 rejected");
+    assert_eq(h264_pps_parse(rbsp, blen, 0, &e), 0, "pps_id 256 rejected");
     assert_eq(e, H264_ERR_BAD_PPS, "pps_id 256 -> bad pps");
-    # num_slice_groups_minus1 = 1: FMO, valid per spec, unsupported here.
+    # num_slice_groups_minus1 = 1 cut off before slice_group_map_type: truncated (0.9.0
+    # parses the slice group syntax; test_h264_pps_fmo holds it, and the decoder refuses FMO).
     bw = dr_bw_init(16);
     dr_ue_write(bw, 0);
     dr_ue_write(bw, 0);
@@ -1157,8 +1163,8 @@ fn test_h264_pps_reject() {
     dr_bw_put_bit(bw, 0);
     dr_ue_write(bw, 1);
     rbsp = fx_h264_bw_take(bw, &blen);
-    assert_eq(h264_pps_parse(rbsp, blen, &e), 0, "FMO refused");
-    assert_eq(e, DR_ERR_UNSUPPORTED, "FMO -> unsupported");
+    assert_eq(h264_pps_parse(rbsp, blen, 0, &e), 0, "FMO cut short rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "FMO cut short -> truncated");
     # num_slice_groups_minus1 = 8 (range [0, 7]).
     bw = dr_bw_init(16);
     dr_ue_write(bw, 0);
@@ -1167,7 +1173,7 @@ fn test_h264_pps_reject() {
     dr_bw_put_bit(bw, 0);
     dr_ue_write(bw, 8);
     rbsp = fx_h264_bw_take(bw, &blen);
-    assert_eq(h264_pps_parse(rbsp, blen, &e), 0, "9 slice groups rejected");
+    assert_eq(h264_pps_parse(rbsp, blen, 0, &e), 0, "9 slice groups rejected");
     assert_eq(e, H264_ERR_BAD_PPS, "nsg 8 -> bad pps");
     # num_ref_idx_l0_default_active_minus1 = 32 (range [0, 31]).
     bw = dr_bw_init(16);
@@ -1178,7 +1184,7 @@ fn test_h264_pps_reject() {
     dr_ue_write(bw, 0);
     dr_ue_write(bw, 32);
     rbsp = fx_h264_bw_take(bw, &blen);
-    assert_eq(h264_pps_parse(rbsp, blen, &e), 0, "l0 33 refs rejected");
+    assert_eq(h264_pps_parse(rbsp, blen, 0, &e), 0, "l0 33 refs rejected");
     assert_eq(e, H264_ERR_BAD_PPS, "l0 32 -> bad pps");
     # weighted_bipred_idc = 3 (range [0, 2]).
     bw = dr_bw_init(16);
@@ -1192,7 +1198,7 @@ fn test_h264_pps_reject() {
     dr_bw_put_bit(bw, 0);
     dr_bw_put_bits(bw, 3, 2);
     rbsp = fx_h264_bw_take(bw, &blen);
-    assert_eq(h264_pps_parse(rbsp, blen, &e), 0, "wbi 3 rejected");
+    assert_eq(h264_pps_parse(rbsp, blen, 0, &e), 0, "wbi 3 rejected");
     assert_eq(e, H264_ERR_BAD_PPS, "wbi 3 -> bad pps");
     # pic_init_qp_minus26 = +26 (upper bound is +25).
     bw = dr_bw_init(16);
@@ -1207,7 +1213,7 @@ fn test_h264_pps_reject() {
     dr_bw_put_bits(bw, 0, 2);
     dr_se_write(bw, 26);
     rbsp = fx_h264_bw_take(bw, &blen);
-    assert_eq(h264_pps_parse(rbsp, blen, &e), 0, "qp +26 rejected");
+    assert_eq(h264_pps_parse(rbsp, blen, 0, &e), 0, "qp +26 rejected");
     assert_eq(e, H264_ERR_BAD_PPS, "qp +26 -> bad pps");
     # pic_init_qp_minus26 = -63 (permissive lower bound is -62).
     bw = dr_bw_init(16);
@@ -1222,7 +1228,7 @@ fn test_h264_pps_reject() {
     dr_bw_put_bits(bw, 0, 2);
     dr_se_write(bw, -63);
     rbsp = fx_h264_bw_take(bw, &blen);
-    assert_eq(h264_pps_parse(rbsp, blen, &e), 0, "qp -63 rejected");
+    assert_eq(h264_pps_parse(rbsp, blen, 0, &e), 0, "qp -63 rejected");
     assert_eq(e, H264_ERR_BAD_PPS, "qp -63 -> bad pps");
     # chroma_qp_index_offset = 13 (range [-12, +12]).
     bw = dr_bw_init(16);
@@ -1239,7 +1245,7 @@ fn test_h264_pps_reject() {
     dr_se_write(bw, 0);
     dr_se_write(bw, 13);
     rbsp = fx_h264_bw_take(bw, &blen);
-    assert_eq(h264_pps_parse(rbsp, blen, &e), 0, "cqp 13 rejected");
+    assert_eq(h264_pps_parse(rbsp, blen, 0, &e), 0, "cqp 13 rejected");
     assert_eq(e, H264_ERR_BAD_PPS, "cqp 13 -> bad pps");
     return 0;
 }
@@ -1305,7 +1311,7 @@ fn test_h264_stream_end_to_end() {
     assert_eq(typ, H264_NAL_PPS, "e2e nal 2 = PPS");
     assert_eq(h264_rbsp_extract(nal + 1, sz - 1, &rb, &rblen), DR_OK,
       "pps rbsp extracts");
-    var pps = h264_pps_parse(rb, rblen, &e);
+    var pps = h264_pps_parse(rb, rblen, 0, &e);
     assert(pps != 0, "e2e pps parses");
     assert_eq(h264_pps_entropy_coding_mode(pps), 1, "e2e pps is CABAC");
     assert_eq(h264_scan_next(s, &nal, &sz), DR_OK, "e2e nal 3");
@@ -1334,7 +1340,7 @@ fn h264_oom_op(a): i64 {
     var pps = fx_h264_pps_cabac(&pl);
     var e = 0;
     if (h264_sps_parse(sps, sl, &e) == 0) { return e; }
-    if (h264_pps_parse(pps, pl, &e) == 0) { return e; }
+    if (h264_pps_parse(pps, pl, 0, &e) == 0) { return e; }
     var nb = 0;
     var nl = 0;
     var rc = h264_annexb_wrap(3, H264_NAL_SPS, sps, sl, 1, &nb, &nl);   # 00 00 00 01 + header + payload

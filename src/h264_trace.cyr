@@ -1,0 +1,210 @@
+# @public — drishti H.264/AVC syntax trace: every syntax element the
+# H.264 parsers read can be reported as one text line, so a parse can be
+# compared element by element against the JM reference decoder's trace
+# (the `*_trace.txt` each JVT conformance vector of ITU-T H.264.1 ships).
+# That trace is an INDEPENDENT known answer for every parse step on the
+# whole conformance corpus: JM wrote it, not drishti.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on
+# src/drishti.cyr (DR_ERR_*, dr_alloc_keep, dr_copy) and src/bits.cyr (DrBr, ue/se).
+# Every symbol carries the h264_ family prefix (h264_tr_*).
+#
+# The readers below are the ONLY way the H.264 parsers read syntax
+# elements: each reads exactly as the core reader it wraps (dr_br_read_bits,
+# dr_ue_read, dr_se_read — same values, same sticky errors) and, when the
+# trace is on, appends
+#
+#     <bit position> <syntax element name> <value>\n
+#
+# where the bit position is the element's first bit counted from the start
+# of the NAL unit's RBSP INCLUDING its one-byte header (JM's convention:
+# first_mb_in_slice sits at bit 8), and the value is decimal. A failed read
+# appends nothing. The names are the spec's (7.3, Annex E); the comparison
+# script maps JM's older names onto them.
+#
+# The trace is process-global state (one decoder traced at a time — a test
+# and diagnostics facility; production decode leaves it off, at the cost of
+# one load and branch per element):
+#   H264_TR_ON    — 1 while tracing
+#   H264_TR_BUF   — the text buffer (bytes, dr_alloc'd, grown geometrically)
+#   H264_TR_LEN   — bytes used
+#   H264_TR_CAP   — bytes allocated
+#   H264_TR_BASE  — bits added to the reader's position (8: the NAL header)
+#   H264_TR_ERR   — DR_ERR_OOM once a growth failed (the trace is then cut)
+
+var H264_TR_ON = 0;
+var H264_TR_BUF = 0;
+var H264_TR_LEN = 0;
+var H264_TR_CAP = 0;
+var H264_TR_BASE = 8;
+var H264_TR_ERR = 0;
+
+# Turn the trace on with an initial buffer of `cap` bytes (>= 64). Returns
+# DR_OK or DR_ERR_OOM.
+fn h264_tr_enable(cap): i64 {
+    var c = cap;
+    if (c < 64) { c = 64; }
+    var b = dr_alloc_keep(c);   # outlives any frame arena the decoder opens
+    if (b == 0) { return DR_ERR_OOM; }
+    H264_TR_BUF = b;
+    H264_TR_CAP = c;
+    H264_TR_LEN = 0;
+    H264_TR_ERR = DR_OK;
+    H264_TR_BASE = 8;
+    H264_TR_ON = 1;
+    return DR_OK;
+}
+
+fn h264_tr_disable(): i64 {
+    H264_TR_ON = 0;
+    return 0;
+}
+
+fn h264_tr_on(): i64 { return H264_TR_ON; }
+fn h264_tr_buf(): i64 { return H264_TR_BUF; }
+fn h264_tr_len(): i64 { return H264_TR_LEN; }
+fn h264_tr_err(): i64 { return H264_TR_ERR; }
+
+# Empty the buffer (after the caller has written it out). The capacity is kept.
+fn h264_tr_clear(): i64 {
+    H264_TR_LEN = 0;
+    return 0;
+}
+
+# Bits added to every reader position: 8 for a reader over a NAL unit's RBSP
+# payload (the header byte precedes it). A caller tracing a reader over some
+# other buffer sets its own base.
+fn h264_tr_set_base(bits): i64 {
+    H264_TR_BASE = bits;
+    return 0;
+}
+
+# Make room for `n` more bytes. Returns 1 when there is room.
+fn h264_tr_room(n): i64 {
+    if (H264_TR_ERR != DR_OK) { return 0; }
+    if ((H264_TR_LEN + n) <= H264_TR_CAP) { return 1; }
+    var c = H264_TR_CAP * 2;
+    while (c < (H264_TR_LEN + n)) { c = c * 2; }
+    var b = dr_alloc_keep(c);
+    if (b == 0) {
+        H264_TR_ERR = DR_ERR_OOM;
+        return 0;
+    }
+    dr_copy(b, H264_TR_BUF, H264_TR_LEN);
+    H264_TR_BUF = b;
+    H264_TR_CAP = c;
+    return 1;
+}
+
+fn h264_tr_putc(c): i64 {
+    store8(H264_TR_BUF + H264_TR_LEN, c);
+    H264_TR_LEN = H264_TR_LEN + 1;
+    return 0;
+}
+
+# Append a signed decimal (|v| < 2^62).
+fn h264_tr_putn(v): i64 {
+    var x = v;
+    if (x < 0) {
+        h264_tr_putc(45);
+        x = 0 - x;
+    }
+    var d = 0;
+    var t = x;
+    while (t >= 10) {
+        t = t / 10;
+        d = d + 1;
+    }
+    var p = d;
+    while (p >= 0) {
+        store8(H264_TR_BUF + H264_TR_LEN + p, 48 + (x % 10));
+        x = x / 10;
+        p = p - 1;
+    }
+    H264_TR_LEN = H264_TR_LEN + d + 1;
+    return 0;
+}
+
+# Append one line "<pos> <name> <value>\n". `name` is a NUL-terminated string.
+fn h264_tr_emit(pos, name, value): i64 {
+    var nl = strlen(name);
+    if (h264_tr_room(nl + 48) == 0) { return 0; }
+    h264_tr_putn(pos);
+    h264_tr_putc(32);
+    var i = 0;
+    while (i < nl) {
+        h264_tr_putc(load8(name + i));
+        i = i + 1;
+    }
+    h264_tr_putc(32);
+    h264_tr_putn(value);
+    h264_tr_putc(10);
+    return 0;
+}
+
+# Append a free-form marker line (e.g. "# slice"); markers are not syntax
+# elements, and the comparison skips lines that start with '#'.
+fn h264_tr_mark(text): i64 {
+    if (H264_TR_ON == 0) { return 0; }
+    var nl = strlen(text);
+    if (h264_tr_room(nl + 2) == 0) { return 0; }
+    var i = 0;
+    while (i < nl) {
+        h264_tr_putc(load8(text + i));
+        i = i + 1;
+    }
+    h264_tr_putc(10);
+    return 0;
+}
+
+# ---- The traced readers -------------------------------------------------
+
+# u(n): n bits (0 <= n <= 32). Same value and sticky errors as dr_br_read_bits.
+fn h264_tr_u(br, n, name): i64 {
+    var pos = dr_br_bit_pos(br);
+    var v = dr_br_read_bits(br, n);
+    if ((H264_TR_ON != 0) && (dr_br_err(br) == DR_OK)) {
+        h264_tr_emit(H264_TR_BASE + pos, name, v);
+    }
+    return v;
+}
+
+# u(1).
+fn h264_tr_flag(br, name): i64 {
+    var pos = dr_br_bit_pos(br);
+    var v = dr_br_read_bit(br);
+    if ((H264_TR_ON != 0) && (dr_br_err(br) == DR_OK)) {
+        h264_tr_emit(H264_TR_BASE + pos, name, v);
+    }
+    return v;
+}
+
+# ue(v) into *out. Same return and sticky errors as dr_ue_read.
+fn h264_tr_ue(br, name, out): i64 {
+    var pos = dr_br_bit_pos(br);
+    var rc = dr_ue_read(br, out);
+    if ((H264_TR_ON != 0) && (rc == DR_OK)) {
+        h264_tr_emit(H264_TR_BASE + pos, name, load64(out));
+    }
+    return rc;
+}
+
+# se(v) into *out. Same return and sticky errors as dr_se_read.
+fn h264_tr_se(br, name, out): i64 {
+    var pos = dr_br_bit_pos(br);
+    var rc = dr_se_read(br, out);
+    if ((H264_TR_ON != 0) && (rc == DR_OK)) {
+        h264_tr_emit(H264_TR_BASE + pos, name, load64(out));
+    }
+    return rc;
+}
+
+# The NAL unit header's three elements (7.3.1), traced at bits 0, 1 and 3 as
+# JM traces them. `b` is the header byte; it is not re-validated here.
+fn h264_tr_nal_header(b): i64 {
+    if (H264_TR_ON == 0) { return 0; }
+    h264_tr_emit(0, "forbidden_zero_bit", (b >> 7) & 1);
+    h264_tr_emit(1, "nal_ref_idc", (b >> 5) & 3);
+    h264_tr_emit(3, "nal_unit_type", b & 31);
+    return 0;
+}

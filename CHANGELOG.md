@@ -4,6 +4,62 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### 0.9.0 (in progress) — H.264: first pixels, on a gate that cannot lie
+
+**The H.264 arc begins** (0.9.x), at the scope the user set on 2026-12-15: **openh264 parity**. drishti decodes
+progressive, 8-bit, 4:2:0 streams of the Constrained Baseline, Main and High profiles, and refuses everything else
+on purpose, documented (interlaced coding, other bit depths and chroma formats, lossless, FMO, ASO, redundant slices,
+SP / SI slices, data partitioning); encode is Constrained Baseline. The user's budget for the arc: about a dozen
+batches, two dozen at most. The plan is `docs/development/roadmap.md` § 0.9.x; 0.9.0's outcome is CAVLC I slices
+decoding bit-exact on the gate. Bites, newest first:
+
+- **Bite 1, the gate first, and the header layer held to three readings that are not drishti's.**
+  - **`make conformance-h264`** (`scripts/conformance-h264.py`, new): the JVT conformance suite of ITU-T H.264.1
+    (the AVCv1 and FRExt folders, every zip pinned by sha256 in `tests/h264/jvt.tsv`, and checked against the CRC32
+    the H.264.1 (2010) readme lists when the manifest was made) in four sections. `trace`: every SPS, PPS and slice
+    header element drishti reads, against the syntax trace the vector ships (five formats: JM's decoder and encoder
+    traces, and SVA's, Toshiba's and VTC's own, each with its old element names; values decoded from the printed
+    codeword where a trace prints one). `fftrace`: the same against ffmpeg's own header trace (`trace_headers`),
+    for every vector. `decode`: drishti's decoder against the JM reference YUV in the zip, held to a per-vector
+    expectation that is a RATCHET (`all`, `prefix N REASON`, `refuse REASON`): a case that does better than its
+    line fails too, so the manifest cannot go stale. `gen`: x264 and openh264 all-intra encodes (sizes, QPs,
+    slices, deblocking settings, cropping), judged only where ffmpeg and openh264 decode them alike, each case's
+    headers checked against ffmpeg's trace and its property (four slices, cropping, deblocking off) proved on
+    ffmpeg's reading. A case that did not run is not a pass: exit 0 / 1 / 2 as `make conformance`. Canary-tested:
+    a misread `slice_qp_delta`, a wrong expectation, an expectation the decoder beats, a wrong sha256 and an
+    unreachable vector each turn it red (or exit 2).
+  - **`scripts/h264-jvt-manifest.py`** (new) builds the manifest: members, sizes, the CRC32 check, the scope of each
+    vector from sources drishti had no hand in (ffmpeg's header trace, a raw NAL-type scan, the vector's readme),
+    the expectation seeded from a decode run, and every disagreement printed for review. Reviewed decisions live in
+    the script, each with its reason.
+  - **The parameter sets in full** (`src/h264_ps.cyr`): `pic_order_cnt_type` 1 with its cycle, VUI with HRD (Annex
+    E), the scaling lists kept as coded, the PPS slice group map syntax (types 0-6) and the High tail by
+    `more_rbsp_data()`. The parsers are now FAITHFUL, not scoped: `DR_ERR_UNSUPPORTED` is no longer theirs; what
+    drishti decodes is decided when a slice activates its parameter sets. `h264_pps_parse` takes the SPS it names.
+  - **`src/h264_trace.cyr`** (new): the syntax trace, the parsers' only readers; one "position name value" line per
+    element, comparable with JM's.
+  - **`src/h264_slice.cyr`** (new): the parameter-set store (7.4.1.2.1) and `slice_header()` (7.3.3) in full, with
+    list modification, the weight table (and its inferred weights) and reference marking, every 7.4.3 range.
+    `H264_ERR_BAD_SLICE` = 33, `H264_ERR_MISSING_PS` = 34.
+  - **`src/h264_dec.cyr`** (new): the streaming decoder, `h264_decoder_new` / `_push` / `_push_annexb`, refusing
+    out-of-scope streams with a reason (`h264_decoder_refusal`) and, until slice data is built, every in-scope
+    slice as `not-yet`. Auxiliary pictures, SEI and the MVC / SVC extension units are ignored.
+  - **Errors in the corpus's traces**, each checked against the stream's own bytes and recorded in the harness: a
+    Toshiba trace's constraint flag, an SVA trace's `direct_8x8_inference_flag`, SVA's `num_ref_idx` values one
+    low, JM's swapped `log2_max_mv_length` labels, an encoder trace that logs one picture twice.
+  - Tests: `tests/h264_hdr.tcyr` (new, 413 assertions: every branch and every range of the new syntax, the store,
+    the decoder's refusals, the trace, an OOM sweep); `tests/families.fcyr` drives mutated SPS + PPS + slice streams
+    through the decoder (1,326 slice headers reached a scope check). 87 mutants of the new code: 84 killed, 2
+    equivalent (unreachable), 1 dead check removed.
+  - **The gate on the bite:** `make conformance-h264` 523 matched / 0 regressed / 0 skipped in 5.5 minutes: the
+    manifest's 206 streams (204 zips, the alpha zip's three streams) — `trace` 103 vectors, 270,733 header elements
+    equal to the vectors' own traces; `fftrace` 205, 490,620 equal to ffmpeg's (FM2_SVA_C is FMO, which ffmpeg cannot
+    read); `decode` 206, the 105 in scope refused `not-yet` at their first slice, the 101 out of scope refused for
+    their reason (77 interlaced, 20 chroma format, 2 bit depth, 2 FMO); `gen` 9. No vector in the corpus uses data
+    partitioning, redundant slices or ASO, so those three refusals are held by the unit suite alone. make test 63
+    suites, 43,529 assertions; fuzz 7,440; build / lint / fmt-check / vet / version-check / dist-check / dup-check
+    exit 0; dist regenerated; every program builds.
+
 ## [0.8.12] - 2026-12-13
 
 **The P(-1) pass: the closed AV1 line audited, hardened, refactored and optimized.** One release past AV1's dozen

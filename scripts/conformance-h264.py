@@ -1,0 +1,837 @@
+#!/usr/bin/env -S python3 -I
+"""drishti H.264 conformance gate (0.9.0): decode H.264 streams drishti did NOT
+produce and judge them against decoders drishti had no hand in.
+
+WHY: every other check in this repo is drishti against itself, or against an
+oracle transcribed from the same reading of the spec as the code. This gate
+judges drishti against the JM reference decoder's output and syntax traces (the
+JVT conformance vectors of ITU-T H.264.1), and against ffmpeg and openh264 where
+both agree (streams x264 and openh264 encode here).
+
+FOUR SECTIONS:
+  trace    every vector whose zip carries a syntax trace with header elements:
+           drishti's trace mode (every SPS / PPS / slice header element it reads)
+           against the trace, element by element, name and value. Five trace
+           formats occur in the corpus (JM decoder and encoder traces, and three
+           contributors' own); a trace with no header elements has no case. Where
+           a trace prints a codeword, the value is decoded from it. A manifest
+           trace entry `member#prefix` declares a trace that prints only the first
+           picture's headers, `member#novui` one that prints no VUI; TRACE_EXCEPTIONS lists elements a trace gets wrong,
+           each checked against the stream's own bytes.
+  fftrace  every vector: the same comparison against ffmpeg's own header trace
+           (trace_headers, its CBS parser), a second reference beside the vector's
+           trace and the only one for vectors that ship none.
+  decode   every vector: drishti's decoder against the reference YUV in the zip,
+           held to the EXPECTATION its manifest line states (below).
+  gen      x264 and openh264 encodes made here, judged against ffmpeg's decode,
+           which must first equal openh264's (h264dec) — else the case cannot be
+           judged, and that is a failure, not a pass. Each case's header elements
+           are also checked against ffmpeg's own header trace (trace_headers), and
+           each case proves, on ffmpeg's reading, the property it exists for.
+
+EXPECTATIONS (tests/h264/jvt.tsv, and the GEN_CASES table below) are a RATCHET:
+  all              every frame of the reference decodes, and no more frames
+  prefix N REASON  exactly the reference's first N frames decode, then the decoder
+                   refuses the stream for REASON (an h264_refusal_name)
+  refuse REASON    the same with N = 0: refused before any picture
+A case that does BETTER than its expectation fails too, so an expectation cannot
+go stale: each bite that teaches the decoder something moves the lines it
+affects. `not-yet` is the reason for what is in scope but not built.
+
+A CASE THAT DID NOT RUN IS NOT A PASS. Every case ends MATCHED, REGRESSED or
+SKIPPED, and a case that ran but could not be judged (a vector whose bytes are
+not the pinned ones, a reference of the wrong size, two reference decoders that
+disagree) is REGRESSED. Nothing is scored from an earlier run's files: each case
+works in a fresh directory.
+
+EXIT: 0 = every case ran and matched; 1 = a regression or an unjudgeable case;
+2 = no regression, but something was skipped (no network for a vector, no
+x264 / ffmpeg / openh264). H264_CONF_ALLOW_SKIP=1 accepts a partial run (exit 0,
+printed INCOMPLETE).
+
+ENVIRONMENT:
+  H264_CONF_ONLY      a regex: run only the cases whose name matches
+  H264_CONF_SECTIONS  comma list of trace,fftrace,decode,gen (default all four)
+  H264_CONF_JOBS      parallel cases (default: the CPU count)
+  H264_CONF_VECTORS   where the JVT zips are cached (default build/h264-vectors)
+  H264_CONF_KEEP=1    keep the work directories (build/h264-conformance/)
+  H264_CONF_JVT_BASE  where the JVT folders are fetched from (the ITU site by default)
+"""
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+WORK = os.path.join(ROOT, 'build', 'h264-conformance')
+VDIR = os.environ.get('H264_CONF_VECTORS', os.path.join(ROOT, 'build', 'h264-vectors'))
+PROG = os.path.join(ROOT, 'build', 'drishti-h264-conformance')
+MANIFEST = os.path.join(ROOT, 'tests', 'h264', 'jvt.tsv')
+JVT_BASE = os.environ.get('H264_CONF_JVT_BASE', 'https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance')
+ONLY = re.compile(os.environ.get('H264_CONF_ONLY', ''))
+SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', 'trace,fftrace,decode,gen').split(','))
+JOBS = int(os.environ.get('H264_CONF_JOBS', str(os.cpu_count() or 4)))
+KEEP = os.environ.get('H264_CONF_KEEP') == '1'
+ALLOW_SKIP = os.environ.get('H264_CONF_ALLOW_SKIP') == '1'
+TIMEOUT = 900   # seconds per drishti run
+
+# ---------------------------------------------------------------------------
+# Header syntax elements, by their names in the spec's syntax tables (7.3.2.1.1,
+# 7.3.2.1.1.1, 7.3.2.2, 7.3.3, 7.3.3.1-7.3.3.3, E.1.1, E.1.2). This list is
+# written from the SPEC, not from drishti's source: the trace check compares the
+# sequence of these elements, so an element drishti failed to read shows as a
+# misalignment. The constraint and reserved bits are left out (the traces split
+# and name them five different ways); so are the NAL header and trailing bits.
+# ---------------------------------------------------------------------------
+HEADER_ELEMENTS = set('''
+profile_idc constraint_set0_flag constraint_set1_flag constraint_set2_flag level_idc seq_parameter_set_id
+chroma_format_idc separate_colour_plane_flag bit_depth_luma_minus8 bit_depth_chroma_minus8
+qpprime_y_zero_transform_bypass_flag seq_scaling_matrix_present_flag seq_scaling_list_present_flag delta_scale
+log2_max_frame_num_minus4 pic_order_cnt_type log2_max_pic_order_cnt_lsb_minus4 delta_pic_order_always_zero_flag
+offset_for_non_ref_pic offset_for_top_to_bottom_field num_ref_frames_in_pic_order_cnt_cycle offset_for_ref_frame
+max_num_ref_frames gaps_in_frame_num_value_allowed_flag pic_width_in_mbs_minus1 pic_height_in_map_units_minus1
+frame_mbs_only_flag mb_adaptive_frame_field_flag direct_8x8_inference_flag frame_cropping_flag
+frame_crop_left_offset frame_crop_right_offset frame_crop_top_offset frame_crop_bottom_offset
+vui_parameters_present_flag
+aspect_ratio_info_present_flag aspect_ratio_idc sar_width sar_height overscan_info_present_flag
+overscan_appropriate_flag video_signal_type_present_flag video_format video_full_range_flag
+colour_description_present_flag colour_primaries transfer_characteristics matrix_coefficients
+chroma_loc_info_present_flag chroma_sample_loc_type_top_field chroma_sample_loc_type_bottom_field
+timing_info_present_flag num_units_in_tick time_scale fixed_frame_rate_flag nal_hrd_parameters_present_flag
+vcl_hrd_parameters_present_flag low_delay_hrd_flag pic_struct_present_flag bitstream_restriction_flag
+motion_vectors_over_pic_boundaries_flag max_bytes_per_pic_denom max_bits_per_mb_denom
+log2_max_mv_length_horizontal log2_max_mv_length_vertical max_num_reorder_frames max_dec_frame_buffering
+cpb_cnt_minus1 bit_rate_scale cpb_size_scale bit_rate_value_minus1 cpb_size_value_minus1 cbr_flag
+initial_cpb_removal_delay_length_minus1 cpb_removal_delay_length_minus1 dpb_output_delay_length_minus1
+time_offset_length
+pic_parameter_set_id entropy_coding_mode_flag bottom_field_pic_order_in_frame_present_flag
+num_slice_groups_minus1 slice_group_map_type run_length_minus1 top_left bottom_right
+slice_group_change_direction_flag slice_group_change_rate_minus1 pic_size_in_map_units_minus1 slice_group_id
+num_ref_idx_l0_active_minus1 num_ref_idx_l1_active_minus1 weighted_pred_flag weighted_bipred_idc
+pic_init_qp_minus26 pic_init_qs_minus26 chroma_qp_index_offset deblocking_filter_control_present_flag
+constrained_intra_pred_flag redundant_pic_cnt_present_flag transform_8x8_mode_flag
+pic_scaling_matrix_present_flag pic_scaling_list_present_flag second_chroma_qp_index_offset
+first_mb_in_slice slice_type colour_plane_id frame_num field_pic_flag bottom_field_flag idr_pic_id
+pic_order_cnt_lsb delta_pic_order_cnt_bottom delta_pic_order_cnt redundant_pic_cnt
+direct_spatial_mv_pred_flag num_ref_idx_active_override_flag
+ref_pic_list_modification_flag_l0 ref_pic_list_modification_flag_l1 modification_of_pic_nums_idc
+abs_diff_pic_num_minus1 long_term_pic_num
+luma_log2_weight_denom chroma_log2_weight_denom luma_weight_l0_flag luma_weight_l0 luma_offset_l0
+chroma_weight_l0_flag chroma_weight_l0 chroma_offset_l0 luma_weight_l1_flag luma_weight_l1 luma_offset_l1
+chroma_weight_l1_flag chroma_weight_l1 chroma_offset_l1
+no_output_of_prior_pics_flag long_term_reference_flag adaptive_ref_pic_marking_mode_flag
+memory_management_control_operation difference_of_pic_nums_minus1 long_term_frame_idx
+max_long_term_frame_idx_plus1
+cabac_init_idc slice_qp_delta sp_for_switch_flag slice_qs_delta disable_deblocking_filter_idc
+slice_alpha_c0_offset_div2 slice_beta_offset_div2 slice_group_change_cycle
+'''.split())
+
+# The names the corpus's traces use where they differ from the spec's (older
+# editions of the spec, and each contributor's own spelling).
+SYNONYMS = {
+    'num_ref_frames': 'max_num_ref_frames',
+    'num_of_ref_frames': 'max_num_ref_frames',
+    'constrained_set0_flag': 'constraint_set0_flag',
+    'constrained_set1_flag': 'constraint_set1_flag',
+    'constrained_set2_flag': 'constraint_set2_flag',
+    'pic_height_in_mbs_minus1': 'pic_height_in_map_units_minus1',
+    'pic_order_present_flag': 'bottom_field_pic_order_in_frame_present_flag',
+    'entropy_coding_mode': 'entropy_coding_mode_flag',
+    'num_ref_idx_l0_default_active_minus1': 'num_ref_idx_l0_active_minus1',
+    'num_ref_idx_l1_default_active_minus1': 'num_ref_idx_l1_active_minus1',
+    'num_ref_idx_override_flag': 'num_ref_idx_active_override_flag',
+    'ref_pic_list_reordering_flag_l0': 'ref_pic_list_modification_flag_l0',
+    'ref_pic_list_reordering_flag_l1': 'ref_pic_list_modification_flag_l1',
+    'reordering_of_pic_nums_idc': 'modification_of_pic_nums_idc',
+    'adaptive_ref_pic_buffering_flag': 'adaptive_ref_pic_marking_mode_flag',
+    'delta_pic_order_cnt[0]': 'delta_pic_order_cnt',
+    'delta_pic_order_cnt[1]': 'delta_pic_order_cnt',
+    'delta_pic_order_cnt_0': 'delta_pic_order_cnt',
+    'delta_pic_order_cnt_1': 'delta_pic_order_cnt',
+    'gaps_in_frame_num_allowed_flag': 'gaps_in_frame_num_value_allowed_flag',          # ffmpeg
+    'pic_order_count_type': 'pic_order_cnt_type',                                       # JVC
+    'weighted_prediction_flag': 'weighted_pred_flag',                                   # JVC
+    'adaptive_ref_pic_buffering_mode_flag': 'adaptive_ref_pic_marking_mode_flag',        # VTC
+    'num_reorder_frames': 'max_num_reorder_frames',                                     # JM
+    'reordering_of_pic_num_idc': 'modification_of_pic_nums_idc',                        # Mcubeworks
+    'deblocking_filter_parameters_present_flag': 'deblocking_filter_control_present_flag',  # SVA
+    'num_ref_pic_active_fwd_minus1': 'num_ref_idx_l0_active_minus1',                    # SVA
+    'num_ref_pic_active_bwd_minus1': 'num_ref_idx_l1_active_minus1',
+    'lossless_qpprime_y_zero_flag': 'qpprime_y_zero_transform_bypass_flag',            # older JM
+    'max_long_term_pic_idx_plus1': 'max_long_term_frame_idx_plus1',                    # older JM
+    'long_term_pic_idx': 'long_term_frame_idx',
+    'required_frame_num_update_behaviour_flag': 'gaps_in_frame_num_value_allowed_flag',  # older JM (SVA)
+    'reordering_of_pic_nums_idc_l0': 'modification_of_pic_nums_idc',                    # Toshiba
+    'reordering_of_pic_nums_idc_l1': 'modification_of_pic_nums_idc',
+    'abs_diff_pic_num_minus1_l0': 'abs_diff_pic_num_minus1',
+    'abs_diff_pic_num_minus1_l1': 'abs_diff_pic_num_minus1',
+    'long_term_pic_num_l0': 'long_term_pic_num',
+    'long_term_pic_num_l1': 'long_term_pic_num',
+    'deblocking_filter_variables_present_flag': 'deblocking_filter_control_present_flag',   # VTC
+    'chroma_weight_l0_u': 'chroma_weight_l0', 'chroma_weight_l0_v': 'chroma_weight_l0',   # Toshiba
+    'chroma_offset_l0_u': 'chroma_offset_l0', 'chroma_offset_l0_v': 'chroma_offset_l0',
+    'chroma_weight_l1_u': 'chroma_weight_l1', 'chroma_weight_l1_v': 'chroma_weight_l1',
+    'chroma_offset_l1_u': 'chroma_offset_l1', 'chroma_offset_l1_v': 'chroma_offset_l1',
+    # JM labels these two in swapped order (vertical first); the spec reads horizontal first. Both sides compare
+    # them under one name, in the order read.
+    'log2_max_mv_length_horizontal': 'log2_max_mv_length',
+    'log2_max_mv_length_vertical': 'log2_max_mv_length',
+}
+HEADER_ELEMENTS.add('log2_max_mv_length')
+VUI_ELEMENTS = set('''
+aspect_ratio_info_present_flag aspect_ratio_idc sar_width sar_height overscan_info_present_flag overscan_appropriate_flag
+video_signal_type_present_flag video_format video_full_range_flag colour_description_present_flag colour_primaries
+transfer_characteristics matrix_coefficients chroma_loc_info_present_flag chroma_sample_loc_type_top_field
+chroma_sample_loc_type_bottom_field timing_info_present_flag num_units_in_tick time_scale fixed_frame_rate_flag
+nal_hrd_parameters_present_flag vcl_hrd_parameters_present_flag low_delay_hrd_flag pic_struct_present_flag
+bitstream_restriction_flag motion_vectors_over_pic_boundaries_flag max_bytes_per_pic_denom max_bits_per_mb_denom
+log2_max_mv_length max_num_reorder_frames max_dec_frame_buffering cpb_cnt_minus1 bit_rate_scale cpb_size_scale
+bit_rate_value_minus1 cpb_size_value_minus1 cbr_flag initial_cpb_removal_delay_length_minus1
+cpb_removal_delay_length_minus1 dpb_output_delay_length_minus1 time_offset_length
+'''.split())
+
+# Descriptors (7.3, E.1): where a trace prints an element's codeword, its value is decoded from the codeword, not
+# taken from the trace's own value column (the SVA traces print num_ref_idx_lX_active_minus1 one low).
+SE_ELEMENTS = set('''
+offset_for_non_ref_pic offset_for_top_to_bottom_field offset_for_ref_frame pic_init_qp_minus26 pic_init_qs_minus26
+chroma_qp_index_offset second_chroma_qp_index_offset delta_pic_order_cnt_bottom delta_pic_order_cnt slice_qp_delta
+slice_qs_delta slice_alpha_c0_offset_div2 slice_beta_offset_div2 luma_weight_l0 luma_offset_l0 chroma_weight_l0
+chroma_offset_l0 luma_weight_l1 luma_offset_l1 chroma_weight_l1 chroma_offset_l1 delta_scale
+'''.split())
+U_ELEMENTS = set('''
+profile_idc constraint_set0_flag constraint_set1_flag constraint_set2_flag level_idc frame_num pic_order_cnt_lsb
+aspect_ratio_idc sar_width sar_height video_format colour_primaries transfer_characteristics matrix_coefficients
+num_units_in_tick time_scale bit_rate_scale cpb_size_scale initial_cpb_removal_delay_length_minus1
+cpb_removal_delay_length_minus1 dpb_output_delay_length_minus1 time_offset_length weighted_bipred_idc
+slice_group_id colour_plane_id slice_group_change_cycle
+'''.split())
+
+
+def codeword_value(name, bits):
+    """The value of `name` coded as the bit string `bits`, or None."""
+    if not bits or set(bits) - {'0', '1'}:
+        return None
+    if name in U_ELEMENTS or '_flag' in name:   # ref_pic_list_modification_flag_l0 is a flag too
+        return int(bits, 2)
+    lz = len(bits) - len(bits.lstrip('0'))
+    if len(bits) != 2 * lz + 1:
+        return None
+    k = (1 << lz) - 1 + (int(bits[lz + 1:], 2) if lz else 0)
+    if name in SE_ELEMENTS:
+        return (k + 1) // 2 if k & 1 else -(k // 2)
+    return k
+
+# Vectors ffmpeg cannot read, so the fftrace section has no case for them: vector -> why.
+FFTRACE_EXCEPTIONS = {
+    'FM2_SVA_C': 'ffmpeg opens no stream from it (flexible macroblock ordering, which ffmpeg does not support); its own '
+                 'SVA trace is checked in the trace section',
+}
+
+# Element-level errors IN A TRACE, each checked against the stream's own bytes and kept out of that vector's
+# comparison: (vector, element) -> why.
+TRACE_EXCEPTIONS = {
+    ('SVA_NL1_B', 'direct_8x8_inference_flag'):
+        "the trace shows direct_8x8_inference_flag 1; the SPS codes 0 (RBSP bit 57 of 42 e0 15 96 53 05 89 88), as "
+        "ffmpeg reads it too",
+    ('CANL1_TOSHIBA_G', 'constraint_set1_flag'):
+        "the trace shows constraint_set1_flag 0 in picture 3's SPS; every SPS NAL of the stream is 27 4d 40 0c ..., "
+        "constraint_set1_flag 1",
+}
+
+LINE_FORMATS = [
+    # JM decoder trace:  @3B  : pic_height_in_map_units_minus1  :   8 : (7)  : [0001001]
+    ('jmdec', re.compile(r'^@[0-9A-Fa-f]+\s*:\s*(?P<name>.+?)\s*:\s*(?P<val>-?\d*)\s*:\s*\(')),
+    # JM encoder trace, optionally with a decimal position (SVA):
+    #   SPS: profile_idc   01000010 ( 66)      @0     SPS: profile_idc  01011000 ( 88)
+    # (SVA's position runs into the prefix from six digits on: "@112021SH: ..."; JVC writes some names with spaces:
+    # "PPS: weighted prediction flag")
+    ('jmenc', re.compile(r'^(?:@\d+\s*)?(?:SPS|PPS|SH|VUI|HRD):\s*(?P<name>[A-Za-z_][\w\[\] ]*?)\s+(?P<bits>[01]*)\s*'
+                         r'\(\s*(?P<val>-?\d+)\s*\)')),
+    # Toshiba:  PicNum, MbAdrs, Byte, Bit, Value, Name
+    ('csv', re.compile(r'^\s*\d+,\s*\d+,\s*\d+,\s*\d+,\s*(?P<val>-?\d+),\s*(?P<name>[A-Za-z_][\w\[\]]*)\s*$')),
+    # VTC:  @56   seq_parameter_set_id = 1 ue ( 0)      @32  profile_idc = 01001101 u(8)
+    ('vtc', re.compile(r'^@\d+\s+(?P<name>\S+)\s*=\s*(?P<bits>[01]+)\s+(?P<desc>u\(\d+\)|ue\s*\(\s*(?P<ue>-?\d+)\s*\)|se\s*\(\s*(?P<se>-?\d+)\s*\))')),
+]
+
+
+def trace_elements(lines):
+    """(name, value) of every header syntax element in a trace, in order."""
+    out = []
+    in_sei = False   # JM traces SEI payloads too (buffering_period's seq_parameter_set_id): not header elements
+    for raw in lines:
+        line = raw.rstrip('\r\n')
+        if line.startswith('<<< Begin SEI'):
+            in_sei = True
+            continue
+        if in_sei:
+            if line.startswith('>>> END SEI') or line.startswith('>>> End SEI') or line.startswith('>>> End Nal'):
+                in_sei = False
+            continue
+        for kind, rx in LINE_FORMATS:
+            m = rx.match(line)
+            if not m:
+                continue
+            name = re.sub(r'(\[\w*\])+$', '', m.group('name').strip())   # run_length_minus1[i] -> run_length_minus1
+            name = name.replace(' ', '_')
+            if kind == 'vtc':
+                if m.group('desc').startswith('u('):
+                    val = str(int(m.group('bits'), 2))
+                else:
+                    val = m.group('ue') if m.group('ue') is not None else m.group('se')
+            else:
+                val = m.group('val')
+            name = SYNONYMS.get(name, name)
+            if kind == 'jmenc':
+                cv = codeword_value(name, m.group('bits'))
+                if cv is not None:
+                    val = str(cv)
+            if name in HEADER_ELEMENTS and val != '':
+                out.append((name, int(val)))
+            break
+    return out
+
+
+def ff_trace_elements(text):
+    """(name, value) of every SPS / PPS / slice header element in ffmpeg's trace_headers output (its CBS parser:
+    a third reading of the syntax, independent of drishti and JM). The Extradata block is skipped: the raw H.264
+    demuxer repeats the stream's first SPS / PPS there."""
+    out = []
+    section = None
+    in_extradata = False
+    nal_type = 0
+    for line in text.splitlines():
+        m = re.match(r'^\[trace_headers @ [^\]]+\] (.*)$', line)
+        if not m:
+            continue
+        body = m.group(1).strip()
+        if body == 'Extradata':
+            in_extradata = True
+            continue
+        if body.startswith('Packet:'):
+            in_extradata = False
+            continue
+        if in_extradata:
+            continue
+        m2 = re.match(r'^(\d+)\s+(\S+)\s+([01]+)\s+=\s+(-?\d+)$', body)
+        if not m2:
+            section = body
+            continue
+        if section not in ('Sequence Parameter Set', 'Picture Parameter Set', 'Slice Header'):
+            continue
+        if m2.group(2) == 'nal_unit_type':
+            nal_type = int(m2.group(4))
+        if section == 'Slice Header' and nal_type == 19:
+            continue   # an auxiliary coded picture's slice: decoders may ignore them (7.4.1.2.3), drishti does
+        name = re.sub(r'(\[\w*\])+$', '', m2.group(2))
+        name = SYNONYMS.get(name, name)
+        if name in HEADER_ELEMENTS:
+            out.append((name, int(m2.group(4))))
+    return out
+
+
+def stream_facts(elements):
+    """Facts a generated case exists for, read from a header trace: pictures, slices per picture, the slices' QPs
+    (SliceQPY, 7-32), slice types, deblocking settings (an absent element is 0), cropping, profile, entropy coder."""
+    f = {'pictures': 0, 'slices_per_pic': 0, 'qp': set(), 'slice_type': set(), 'deblock_idc': set(),
+         'alpha': set(), 'beta': set(), 'crop': 0, 'profile': None, 'entropy': set()}
+    init_qp = 0
+    slices = []
+    n_in_pic = 0
+    for name, v in elements:
+        if name == 'profile_idc':
+            f['profile'] = v
+        elif name == 'frame_cropping_flag':
+            f['crop'] = max(f['crop'], v)
+        elif name == 'entropy_coding_mode_flag':
+            f['entropy'].add(v)
+        elif name == 'pic_init_qp_minus26':
+            init_qp = v
+        elif name == 'first_mb_in_slice':
+            if v == 0:
+                f['pictures'] += 1
+                n_in_pic = 0
+            n_in_pic += 1
+            f['slices_per_pic'] = max(f['slices_per_pic'], n_in_pic)
+            slices.append({'deblock_idc': 0, 'alpha': 0, 'beta': 0})
+        elif slices and name == 'slice_type':
+            f['slice_type'].add(v)
+        elif slices and name == 'slice_qp_delta':
+            f['qp'].add(26 + init_qp + v)
+        elif slices and name == 'disable_deblocking_filter_idc':
+            slices[-1]['deblock_idc'] = v
+        elif slices and name == 'slice_alpha_c0_offset_div2':
+            slices[-1]['alpha'] = v
+        elif slices and name == 'slice_beta_offset_div2':
+            slices[-1]['beta'] = v
+    for sl in slices:
+        f['deblock_idc'].add(sl['deblock_idc'])
+        f['alpha'].add(sl['alpha'])
+        f['beta'].add(sl['beta'])
+    return f
+
+
+def ours_elements(path):
+    out = []
+    with open(path) as f:
+        for line in f:
+            if line.startswith('#'):
+                continue
+            p = line.split()
+            name = SYNONYMS.get(p[1], p[1])
+            if name in HEADER_ELEMENTS:
+                out.append((name, int(p[2])))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The manifest: one JVT vector per line (tests/h264/jvt.tsv).
+# ---------------------------------------------------------------------------
+class Vector:
+    def __init__(self, fields):
+        (self.name, self.folder, self.sha256, self.stream, self.yuv, self.trace, self.w, self.h,
+         self.expect) = fields[:9]
+        self.scope = fields[9] if len(fields) > 9 else 'in'   # documentation: what the final expectation is
+        # "zip:variant" names one of several streams in a zip (alphaconformanceG holds three)
+        self.w = int(self.w)
+        self.h = int(self.h)
+        self.zip = self.name.split(':')[0] + '.zip'
+
+
+def load_manifest():
+    vecs = []
+    with open(MANIFEST) as f:
+        for line in f:
+            if not line.strip() or line.startswith('#'):
+                continue
+            fields = line.rstrip('\n').split('\t')
+            if len(fields) < 9:
+                raise SystemExit('h264 conformance: malformed manifest line: ' + line)
+            vecs.append(Vector(fields))
+    return vecs
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch(v):
+    """The vector's zip, verified against its pinned sha256: (path, None), or
+    (None, 'skip: ...') when it cannot be fetched, or (None, 'bad: ...')."""
+    path = os.path.join(VDIR, v.zip)
+    if os.path.exists(path):
+        if sha256_file(path) == v.sha256:
+            return path, None
+        os.remove(path)
+    os.makedirs(VDIR, exist_ok=True)
+    part = path + '.part'
+    url = '%s/%s/%s' % (JVT_BASE, v.folder, v.zip)
+    got = None
+    for attempt in range(2):   # one retry: a transfer can come back damaged with curl reporting success
+        r = subprocess.run(['curl', '-sf', '--max-time', '900', '-o', part, url], stdin=subprocess.DEVNULL)
+        if r.returncode != 0 or not os.path.exists(part):
+            if os.path.exists(part):
+                os.remove(part)
+            return None, 'skip: cannot fetch ' + url
+        got = sha256_file(part)
+        if got == v.sha256:
+            os.replace(part, path)
+            return path, None
+        os.remove(part)
+    return None, 'bad: %s has sha256 %s twice, the manifest pins %s' % (v.zip, got, v.sha256)
+
+
+def run_drishti(wd, stream_bytes, trace):
+    os.makedirs(os.path.join(wd, 'build'), exist_ok=True)
+    with open(os.path.join(wd, 'build', 'h264-input.264'), 'wb') as f:
+        f.write(stream_bytes)
+    if trace:
+        open(os.path.join(wd, 'build', 'h264-input.trace'), 'w').close()
+    try:
+        r = subprocess.run([PROG], cwd=wd, capture_output=True, text=True, timeout=TIMEOUT,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, 'TIMEOUT after %d s' % TIMEOUT
+    return r, None
+
+
+def parse_decode(stdout):
+    """(frames, refusal reason or None, failure text or None) from decode mode."""
+    frames = 0
+    refusal = None
+    failure = None
+    for line in stdout.splitlines():
+        m = re.match(r'REFUSED unit \d+ type \d+ reason (\S+)', line)
+        if m:
+            refusal = m.group(1)
+        if line.startswith('FAILED') or line.startswith('SCAN-FAILED'):
+            failure = line
+        m = re.match(r'SUMMARY frames=(\d+)', line)
+        if m:
+            frames = int(m.group(1))
+    return frames, refusal, failure
+
+
+def parse_expect(text):
+    p = text.split()
+    if p == ['all']:
+        return ('all', None, None)
+    if len(p) == 3 and p[0] == 'prefix':
+        return ('prefix', int(p[1]), p[2])
+    if len(p) == 2 and p[0] == 'refuse':
+        return ('prefix', 0, p[1])
+    raise SystemExit('h264 conformance: bad expectation "%s"' % text)
+
+
+def judge_frames(wd, ref_bytes, w, h, expect, frames, refusal, failure):
+    """MATCHED / REGRESSED verdict of a decode against a reference YUV."""
+    fsize = w * h + 2 * ((w // 2) * (h // 2))
+    if fsize <= 0 or len(ref_bytes) % fsize != 0:
+        return 'REGRESSED', 'reference is %d bytes, not a whole number of %dx%d 4:2:0 frames' % (
+            len(ref_bytes), w, h)
+    nref = len(ref_bytes) // fsize
+    out_path = os.path.join(wd, 'build', 'h264-out.yuv')
+    out = b''
+    if os.path.exists(out_path):
+        with open(out_path, 'rb') as f:
+            out = f.read()
+    if len(out) % fsize != 0:
+        return 'REGRESSED', 'drishti wrote %d bytes, not a whole number of frames' % len(out)
+    nout = len(out) // fsize
+    if nout != frames:
+        return 'REGRESSED', 'drishti reported %d frames and wrote %d' % (frames, nout)
+    first_bad = None
+    for k in range(min(nout, nref)):
+        if out[k * fsize:(k + 1) * fsize] != ref_bytes[k * fsize:(k + 1) * fsize]:
+            first_bad = k
+            break
+    kind, n, reason = expect
+    if first_bad is not None:
+        return 'REGRESSED', 'frame %d differs from the reference (%d frames out, %d in the reference)' % (
+            first_bad, nout, nref)
+    if kind == 'all':
+        if failure or refusal:
+            return 'REGRESSED', 'expected every frame; got %d of %d, then %s' % (
+                nout, nref, failure or ('refused: ' + refusal))
+        if nout != nref:
+            return 'REGRESSED', 'expected %d frames, got %d' % (nref, nout)
+        return 'MATCHED', '%d frames' % nout
+    if failure:
+        return 'REGRESSED', 'expected %d frames then refusal "%s"; got %d then %s' % (n, reason, nout, failure)
+    if refusal != reason or nout != n:
+        return 'REGRESSED', 'expected %d frames then refusal "%s"; got %d frames then %s' % (
+            n, reason, nout, ('refusal "%s"' % refusal) if refusal else 'no refusal')
+    return 'MATCHED', '%d frames, then refused: %s' % (nout, reason)
+
+
+# ---------------------------------------------------------------------------
+# JVT cases
+# ---------------------------------------------------------------------------
+def jvt_case(v, section):
+    if not ONLY.search(v.name):
+        return None
+    path, why = fetch(v)
+    if path is None:
+        if why.startswith('skip'):
+            return (section, v.name, 'SKIPPED', why)
+        return (section, v.name, 'REGRESSED', why)
+    wd = os.path.join(WORK, section, v.name)
+    shutil.rmtree(wd, ignore_errors=True)
+    z = zipfile.ZipFile(path)
+    try:
+        stream = z.read(v.stream)
+        if section == 'trace':
+            if v.trace == '-':
+                return None
+            r, err = run_drishti(wd, stream, True)
+            if r is None:
+                return (section, v.name, 'REGRESSED', err)
+            if r.returncode != 0:
+                return (section, v.name, 'REGRESSED', 'trace run exit %d: %s' % (
+                    r.returncode, r.stdout.strip().splitlines()[-1:] if r.stdout else ''))
+            fails = [l for l in r.stdout.splitlines() if 'FAILED' in l]
+            ours = ours_elements(os.path.join(wd, 'build', 'h264-trace.txt'))
+            member, _, mode = v.trace.partition('#')
+            mode = set(mode.split(',')) if mode else set()
+            with z.open(member) as f:
+                jm = trace_elements(l.decode('latin-1') for l in f)
+            if not jm:
+                return (section, v.name, 'REGRESSED', 'the trace %s holds no header element' % member)
+            skip = {el for (vn, el) in TRACE_EXCEPTIONS if vn == v.name}
+            if 'novui' in mode:
+                # the manifest declares this trace prints no VUI (BT's encoder traces): compared without it
+                skip |= VUI_ELEMENTS
+            if skip:
+                ours = [e for e in ours if e[0] not in skip]
+                jm = [e for e in jm if e[0] not in skip]
+            if 'prefix' in mode and len(jm) < len(ours):
+                # the manifest declares this trace ends early (it prints the first picture's headers only)
+                ours = ours[:len(jm)]
+            for k, (a, b) in enumerate(zip(ours, jm)):
+                if a != b:
+                    return (section, v.name, 'REGRESSED', 'element %d: drishti %s=%d, trace %s=%d' % (
+                        k, a[0], a[1], b[0], b[1]))
+            if len(ours) != len(jm):
+                return (section, v.name, 'REGRESSED', 'drishti read %d header elements, the trace %d '
+                        '(next: drishti %s, trace %s)%s' % (len(ours), len(jm), ours[len(jm):len(jm) + 1],
+                                                            jm[len(ours):len(ours) + 1],
+                                                            (' ' + fails[0]) if fails else ''))
+            if fails:
+                return (section, v.name, 'REGRESSED', fails[0])
+            return (section, v.name, 'MATCHED', '%d header elements' % len(ours))
+        if section == 'fftrace' and v.name in FFTRACE_EXCEPTIONS:
+            return None
+        if section == 'fftrace':
+            # ffmpeg's reading of every header (its CBS parser), for every vector: a second reference beside the
+            # vector's own trace, and the only one for the vectors that ship none
+            sp = os.path.join(wd, 'stream.264')
+            os.makedirs(wd, exist_ok=True)
+            with open(sp, 'wb') as f:
+                f.write(stream)
+            r = subprocess.run(['ffmpeg', '-v', 'debug', '-f', 'h264', '-i', sp, '-c', 'copy', '-bsf:v',
+                                'trace_headers', '-f', 'null', '-'], capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, timeout=600)
+            ff = ff_trace_elements(r.stderr)
+            if not ff:
+                return (section, v.name, 'REGRESSED', 'cannot judge: ffmpeg traced no header')
+            r, err = run_drishti(os.path.join(wd, 'd'), stream, True)
+            if r is None:
+                return (section, v.name, 'REGRESSED', err)
+            ours = ours_elements(os.path.join(wd, 'd', 'build', 'h264-trace.txt'))
+            for k, (a, b) in enumerate(zip(ours, ff)):
+                if a != b:
+                    return (section, v.name, 'REGRESSED', 'element %d: drishti %s=%d, ffmpeg %s=%d' % (
+                        k, a[0], a[1], b[0], b[1]))
+            if len(ours) != len(ff):
+                return (section, v.name, 'REGRESSED', 'drishti read %d header elements, ffmpeg %d (next: drishti %s, '
+                        'ffmpeg %s)' % (len(ours), len(ff), ours[len(ff):len(ff) + 1], ff[len(ours):len(ours) + 1]))
+            return (section, v.name, 'MATCHED', '%d header elements' % len(ours))
+        # decode
+        r, err = run_drishti(wd, stream, False)
+        if r is None:
+            return (section, v.name, 'REGRESSED', err)
+        frames, refusal, failure = parse_decode(r.stdout)
+        expect = parse_expect(v.expect)
+        if v.yuv == '-' and (expect[0] != 'prefix' or expect[1] != 0):
+            return (section, v.name, 'REGRESSED', 'cannot judge: no reference YUV for "%s"' % v.expect)
+        if expect[0] == 'prefix' and expect[1] == 0:
+            # a refusal before any picture: no frame to compare, so the reference is not read (the out-of-scope
+            # vectors' references are 4:2:2, 4:4:4 or 16-bit samples, not this gate's 4:2:0 8-bit frames)
+            if failure or refusal != expect[2] or frames != 0:
+                return (section, v.name, 'REGRESSED', 'expected refusal "%s"; got %d frames then %s' % (
+                    expect[2], frames, failure or ('refusal "%s"' % refusal if refusal else 'no refusal')))
+            if v.scope.startswith('in') and v.yuv != '-':
+                # an in-scope vector's reference must already be whole 4:2:0 8-bit frames of the manifest's size, so
+                # a wrong member or size shows now, not when its pictures first decode
+                fsize = v.w * v.h + 2 * ((v.w // 2) * (v.h // 2))
+                n = z.getinfo(v.yuv).file_size
+                if fsize <= 0 or n % fsize != 0:
+                    return (section, v.name, 'REGRESSED', 'the reference %s is %d bytes, not whole %dx%d frames' % (
+                        v.yuv, n, v.w, v.h))
+            return (section, v.name, 'MATCHED', 'refused before any picture: %s' % refusal)
+        ref = z.read(v.yuv)
+        verdict, detail = judge_frames(wd, ref, v.w, v.h, expect, frames, refusal, failure)
+        return (section, v.name, verdict, detail)
+    finally:
+        z.close()
+        if not KEEP:
+            shutil.rmtree(wd, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Generated cases: name, encoder, frames, WxH, the encoder's own options, and the
+# expectation. The source is ffmpeg's testsrc2 (deterministic). Every reference
+# is made fresh by ffmpeg AND openh264's h264dec, which must agree byte for byte.
+# ---------------------------------------------------------------------------
+GEN_CASES = [
+    # (name, encoder, frames, width, height, encoder options, expectation, guard). The GUARD proves the case holds
+    # the property it exists for, read from ffmpeg's header trace (not drishti's). x264 codes I pictures below the
+    # --qp it is given (its ipratio), and turns deblocking off by itself where the QP makes the filter a no-op.
+    # all-intra Constrained Baseline: CAVLC, Intra_4x4 / Intra_16x16, deblocking on
+    ('x264-intra-qcif', 'x264', 5, 176, 144, '--profile baseline --keyint 1 --qp 26', 'refuse not-yet',
+     lambda f: f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['profile'] == 66 and f['deblock_idc'] == {0}),
+    ('x264-intra-qp10', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 10', 'refuse not-yet',
+     lambda f: max(f['qp']) <= 10),
+    ('x264-intra-qp45', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 45', 'refuse not-yet',
+     lambda f: min(f['qp']) >= 40 and f['deblock_idc'] == {0}),
+    ('x264-intra-nodeblock', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 30 --no-deblock',
+     'refuse not-yet', lambda f: f['deblock_idc'] == {1}),
+    ('x264-intra-deblock-offsets', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 34 --deblock -3:2',
+     'refuse not-yet', lambda f: f['alpha'] == {-3} and f['beta'] == {2} and f['deblock_idc'] == {0}),
+    ('x264-intra-slices', 'x264', 3, 352, 288, '--profile baseline --keyint 1 --qp 28 --slices 4',
+     'refuse not-yet', lambda f: f['slices_per_pic'] == 4),
+    # cropping: neither dimension a multiple of 16
+    ('x264-intra-crop', 'x264', 3, 200, 120, '--profile baseline --keyint 1 --qp 28', 'refuse not-yet',
+     lambda f: f['crop'] == 1),
+    ('x264-intra-odd', 'x264', 3, 34, 18, '--profile baseline --keyint 1 --qp 28', 'refuse not-yet',
+     lambda f: f['crop'] == 1),
+    ('openh264-intra-qcif', 'openh264', 5, 176, 144, '-iper 1 -rc -1 -lqp 0 26', 'refuse not-yet',
+     lambda f: f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['profile'] == 66),
+]
+
+
+def make_source(wd, frames, w, h):
+    src = os.path.join(wd, 'src.yuv')
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+                        'testsrc2=size=%dx%d:rate=25' % (w, h), '-frames:v', str(frames),
+                        '-pix_fmt', 'yuv420p', '-f', 'rawvideo', src],
+                       capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+    if r.returncode != 0 or not os.path.exists(src):
+        return None
+    return src
+
+
+OPENH264_CFG = '''UsageType 0
+SourceWidth {w}
+SourceHeight {h}
+InputFile {src}
+OutputFile {out}
+MaxFrameRate 25
+FramesToBeEncoded {n}
+TemporalLayerNum 1
+IntraPeriod 1
+RCMode -1
+EnableFrameSkip 0
+NumLayers 1
+LayerCfg layer0.cfg
+'''
+OPENH264_LAYER = '''FrameWidth {w}
+FrameHeight {h}
+FrameRateOut 25
+ProfileIdc 66
+QP 26
+SliceMode 0
+'''
+
+
+def encode(wd, enc, frames, w, h, opts, out):
+    src = make_source(wd, frames, w, h)
+    if src is None:
+        return 'ffmpeg could not make the source'
+    if enc == 'x264':
+        cmd = ['x264', '--quiet', '--input-res', '%dx%d' % (w, h), '--fps', '25', '--frames', str(frames)]
+        cmd += opts.split() + ['-o', out, src]
+        r = subprocess.run(cmd, cwd=wd, capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
+    else:
+        with open(os.path.join(wd, 'enc.cfg'), 'w') as f:
+            f.write(OPENH264_CFG.format(w=w, h=h, src=src, out=out, n=frames))
+        with open(os.path.join(wd, 'layer0.cfg'), 'w') as f:
+            f.write(OPENH264_LAYER.format(w=w, h=h))
+        cmd = ['h264enc', 'enc.cfg'] + opts.split()
+        r = subprocess.run(cmd, cwd=wd, capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
+    if r.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) == 0:
+        return '%s failed (exit %d): %s' % (enc, r.returncode, r.stderr[-300:])
+    return None
+
+
+def gen_case(c):
+    name, enc, frames, w, h, opts, expect, guard = c
+    if not ONLY.search(name):
+        return None
+    for tool in ('ffmpeg', 'h264dec', 'x264' if enc == 'x264' else 'h264enc'):
+        if shutil.which(tool) is None:
+            return ('gen', name, 'SKIPPED', 'no ' + tool)
+    wd = os.path.join(WORK, 'gen', name)
+    shutil.rmtree(wd, ignore_errors=True)
+    os.makedirs(wd)
+    try:
+        out = os.path.join(wd, 'stream.264')
+        err = encode(wd, enc, frames, w, h, opts, out)
+        if err:
+            return ('gen', name, 'REGRESSED', 'cannot judge: ' + err)
+        ff = os.path.join(wd, 'ref-ffmpeg.yuv')
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', out, '-f', 'rawvideo', '-pix_fmt', 'yuv420p', ff],
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
+        if r.returncode != 0:
+            return ('gen', name, 'REGRESSED', 'cannot judge: ffmpeg failed to decode')
+        oh = os.path.join(wd, 'ref-openh264.yuv')
+        r = subprocess.run(['h264dec', out, oh], capture_output=True, stdin=subprocess.DEVNULL, timeout=300, cwd=wd)
+        if not os.path.exists(oh):
+            return ('gen', name, 'REGRESSED', 'cannot judge: openh264 wrote nothing')
+        with open(ff, 'rb') as f:
+            ref = f.read()
+        with open(oh, 'rb') as f:
+            ref2 = f.read()
+        if ref != ref2:
+            return ('gen', name, 'REGRESSED', 'cannot judge: ffmpeg and openh264 disagree (%d / %d bytes)' % (
+                len(ref), len(ref2)))
+        fsize = w * h + 2 * ((w // 2) * (h // 2))
+        if len(ref) != frames * fsize:
+            return ('gen', name, 'REGRESSED', 'cannot judge: the references hold %d bytes, not %d frames' % (
+                len(ref), frames))
+        with open(out, 'rb') as f:
+            stream = f.read()
+        # ffmpeg's reading of every header: the case's property, and drishti's parse against it
+        r = subprocess.run(['ffmpeg', '-v', 'debug', '-i', out, '-c', 'copy', '-bsf:v', 'trace_headers', '-f', 'null',
+                            '-'], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
+        ff = ff_trace_elements(r.stderr)
+        if not ff:
+            return ('gen', name, 'REGRESSED', 'cannot judge: ffmpeg traced no header')
+        if not guard(stream_facts(ff)):
+            return ('gen', name, 'REGRESSED', 'the stream lacks the property the case exists for: %s' % stream_facts(ff))
+        tw = os.path.join(wd, 'trace')
+        r, err = run_drishti(tw, stream, True)
+        if r is None:
+            return ('gen', name, 'REGRESSED', err)
+        ours = ours_elements(os.path.join(tw, 'build', 'h264-trace.txt'))
+        for k, (a, b) in enumerate(zip(ours, ff)):
+            if a != b:
+                return ('gen', name, 'REGRESSED', 'header element %d: drishti %s=%d, ffmpeg %s=%d' % (
+                    k, a[0], a[1], b[0], b[1]))
+        if len(ours) != len(ff):
+            return ('gen', name, 'REGRESSED', 'drishti read %d header elements, ffmpeg %d' % (len(ours), len(ff)))
+        r, err = run_drishti(wd, stream, False)
+        if r is None:
+            return ('gen', name, 'REGRESSED', err)
+        nf, refusal, failure = parse_decode(r.stdout)
+        verdict, detail = judge_frames(wd, ref, w, h, parse_expect(expect), nf, refusal, failure)
+        return ('gen', name, verdict, detail)
+    finally:
+        if not KEEP:
+            shutil.rmtree(wd, ignore_errors=True)
+
+
+def main():
+    os.chdir(ROOT)
+    os.makedirs(WORK, exist_ok=True)
+    b = subprocess.run(['cyrius', 'build', 'programs/h264-conformance.cyr', PROG], capture_output=True, text=True)
+    if b.returncode != 0:
+        print('h264 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
+        return 1
+    vecs = load_manifest()
+    jobs = []
+    for sec in ('trace', 'fftrace', 'decode'):
+        if sec in SECTIONS:
+            jobs += [(jvt_case, (v, sec)) for v in vecs]
+    if 'gen' in SECTIONS:
+        jobs += [(gen_case, (c,)) for c in GEN_CASES]
+    with ThreadPoolExecutor(max_workers=JOBS) as ex:
+        results = list(ex.map(lambda j: j[0](*j[1]), jobs))
+    counts = {'MATCHED': 0, 'REGRESSED': 0, 'SKIPPED': 0}
+    for res in results:
+        if res is None:
+            continue
+        sec, name, verdict, detail = res
+        counts[verdict] += 1
+        print('%-9s %-7s %-34s %s' % (verdict, sec, name, detail))
+    print('h264 conformance: %d matched, %d REGRESSED, %d skipped' % (
+        counts['MATCHED'], counts['REGRESSED'], counts['SKIPPED']))
+    if counts['REGRESSED'] > 0:
+        return 1
+    if counts['SKIPPED'] > 0:
+        if ALLOW_SKIP:
+            print('h264 conformance: INCOMPLETE (skips accepted by H264_CONF_ALLOW_SKIP=1)')
+            return 0
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

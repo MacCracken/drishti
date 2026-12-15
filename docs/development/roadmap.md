@@ -38,7 +38,7 @@ item. These rules exist so no arc does that again.
 |-----|-------|--------|---------|----------|
 | **0.7.x** | **AV1** | decode conformance-clean on the gate — **closed** | — | 0.7.0–0.7.131 (history) |
 | **0.8.x** | **AV1** | decode + encode → 100% — **closed** | replaces dav1d + rav1e | 0.8.0–0.8.11, then 0.8.12 (the P(-1) pass, the user's decision) |
-| **0.9.x** | **H.264/AVC** | decode + encode → 100% | replaces openh264 | — |
+| **0.9.x** | **H.264/AVC** | decode + encode → openh264 parity (progressive 8-bit 4:2:0, Constrained Baseline / Main / High) | replaces openh264 | 0.9.0– (about a dozen batches, two dozen at most: the user's budget) |
 | **0.10.x** | **H.265/HEVC** | decode → 100% | replaces libde265 (encode out of charter) | — |
 | **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | — |
 | **0.12.x** | **Audit** | cross-family security + correctness | find → adversarially verify → harden | — |
@@ -288,25 +288,41 @@ still resolve:
 The conformance harness itself was Phase E1, the intra block inside an inter frame was C2, and
 "E2" alone is the conformance-gap family as a whole.
 
-## 0.9.x — H.264/AVC → 100% (decode + encode; replaces openh264)
+## 0.9.x — H.264/AVC → openh264 parity (decode + encode; replaces openh264)
 
-Baseline (0.7.0): NAL layer + parameter sets. Batched per § *How releases are cut*.
+Baseline (0.7.0): NAL layer + parameter sets. Batched per § *How releases are cut*. Planned 2026-12-15.
 
-- **slice + CAVLC** — slice header parse + CAVLC residual entropy (9.2);
-  pic_order_cnt_type 1; PPS High tail (transform_8x8, pic scaling
-  matrix, second_chroma_qp_index_offset via more_rbsp_data()).
-- **intra I-frame decode — MILESTONE** — Intra_4x4 / Intra_16x16
-  prediction, inverse 4×4 transform + dequant (8.5), reconstruction to
-  planar YUV.
-- **P slices** — ref pic lists, quarter-pel luma / eighth-pel chroma
-  motion compensation (8.4), deblocking filter (8.7).
-- **CABAC + High** — CABAC entropy decode (9.3) + High-profile 8×8
-  transform path.
-- **conformance** — ITU/JM test-vector sweep, fuzz corpus expansion.
-- **ENCODE lane** — Baseline intra encoder (SPS/PPS emission already
-  seeded by the composer + core VLC writers) → P-frame encode.
-- **H.264 100%** = decode conformance-clean + encode round-trip-clean →
-  close 0.9.x.
+**Scope, the user's decision (2026-12-15): openh264 parity.** Decode covers progressive, 8-bit, 4:2:0 streams of
+the Constrained Baseline, Main and High profiles. Everything else is refused on purpose, documented, with
+`DR_ERR_UNSUPPORTED` at the parameter set or slice that first needs it: interlaced coding (field pictures, MBAFF),
+bit depths above 8, every chroma format but 4:2:0 (monochrome included), FMO, ASO and redundant slices, the Extended
+profile's SP / SI slices and data partitioning, and the MVC / SVC extensions. Encode is Constrained Baseline, as
+openh264's encoder is.
+
+**Budget, the user's (2026-12-15):** about a dozen batches, two dozen at most if needed. The table holds seven. A
+batch that overruns moves its overflow to a later one.
+
+**What "complete" means here, so it cannot drift.**
+- DECODE: every in-scope vector of the JVT conformance suite (ITU-T H.264.1, its AVCv1 and FRExt folders) decodes
+  every frame bit-exactly against the JM reference YUV it ships with; x264 and openh264 encodes of every in-scope
+  shape decode bit-exactly wherever ffmpeg and openh264 agree; every out-of-scope vector is refused with its
+  documented code; the decode path is fuzzed, fault-injected and memory-bounded.
+- ENCODE: drishti emits Constrained Baseline streams that ffmpeg and openh264 decode bit-exactly to drishti's
+  reconstruction, that round-trip through drishti's own decoder, and that hit a target bitrate.
+
+**The references.** The spec is ITU-T H.264 (06/2026), fetched as a PDF into the gitignored `build/h264-spec/`. Every
+JVT vector ships JM's decoded YUV and JM's syntax trace. The trace gives every syntax element's bit position, value
+and length, an independent known answer for each parse step on the whole corpus.
+
+| Release | Outcome (the acceptance test) | Batched work |
+|---|---|---|
+| **0.9.0** | **First pixels, on a gate that cannot lie: CAVLC I slices decode bit-exact.** Every frame of the in-scope all-intra vectors, and every leading intra picture of the other CAVLC vectors, matches JM's YUV; x264 and openh264 all-intra encodes match wherever ffmpeg and openh264 agree. | ~~**The gate first** (`make conformance-h264`): the JVT suite pinned by name and CRC32; JM's YUV judged frame by frame; generated cases judged only where two reference decoders agree; out-of-scope vectors listed with the refusal each must get; known gaps listed by frame, so a gap that starts matching fails; a skipped or unjudgeable case never a pass (exit 0 / 1 / 2). The parameter-set layer completed (VUI, the PPS tail, `pic_order_cnt_type` 1, the SPS / PPS store and activation, the scope refusals). The slice header (7.3.3) in full, checked against JM's trace on every slice of the corpus.~~ (done, bite 1: 206 streams pinned by sha256 and the readme's CRC32; every header element held to the vector's own trace (103 vectors, five trace formats) and to ffmpeg's (205); the decode held to a ratchet expectation per vector, which a case fails by doing better as well as worse; nine x264 / openh264 encodes judged where ffmpeg and openh264 agree. Today every in-scope stream is refused `not-yet` at its first slice, every out-of-scope one for its reason.) Slice data and the macroblock layer of I slices (I_NxN, I_16x16, I_PCM), CAVLC (9.2), Intra_4x4 / Intra_16x16 / chroma prediction (8.3) with constrained intra, scaling and the inverse transforms (8.5), the deblocking of intra edges (8.7); the streaming decoder `h264_decoder_*` with cropped output. |
+| **0.9.1** | **Constrained Baseline decodes conformance-clean**: every in-scope Baseline vector, and x264 / openh264 Baseline encodes, every frame. | P slices: P_Skip, the P_L0 partitions and P_8x8 sub-macroblocks, motion vector prediction (8.4.1); POC of all three types (8.2.1); reference lists with modification (8.2.4); frame_num gaps, the sliding window, MMCO and long-term references (8.2.5); the DPB and output bumping (C.4); quarter-sample luma and eighth-sample chroma prediction (8.4.2); the boundary strengths of inter edges. |
+| **0.9.2** | **Main decodes conformance-clean**: every in-scope Main vector, and x264 Main encodes. | CABAC (9.3) for every syntax element; B slices: direct spatial and temporal prediction, bi-prediction, B_8x8 (8.4.1.2); explicit and implicit weighted prediction (8.4.2.3). |
+| **0.9.3** | **DECODE IS DONE: High decodes conformance-clean and the decoder is hardened.** The whole in-scope corpus decodes every frame; every out-of-scope vector is refused with its code. | The 8x8 transform and Intra_8x8, 8x8 residual in both entropy coders, scaling matrices with their fall-back rules (7.4.2.1.1, Table 7-2); invalid streams against ffmpeg and openh264; corpus-guided fuzzing; OOM injection; the decoder's memory bound (ADR 0002's arena and pool). |
+| **0.9.4** | **drishti emits an H.264 stream others decode**: Constrained Baseline intra pictures that ffmpeg and openh264 decode to drishti's reconstruction. | Forward transforms and the quantiser; the CAVLC writer; SPS / PPS / slice header writers, each the exact inverse of its parser; intra mode and block decisions by RD. |
+| **0.9.5** | **Inter frames others decode, measured against openh264's encoder**: P slices, with BD-rate against `h264enc` gated. | Motion search, P_Skip, inter partitions, reference selection, RD mode decision, the deblocking settings. |
+| **0.9.6** | **H.264 CLOSES: a target bitrate hit, round-trip clean over the geometry matrix, documented, benchmarked, audited.** | Rate control; the encode-lane conformance matrix; encode fuzzing; `docs/api.md` for the H.264 surface; benchmarks against ffmpeg and openh264; the arc-end audit. |
 
 ## 0.10.x — H.265/HEVC → 100% (decode only; replaces libde265)
 

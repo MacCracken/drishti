@@ -119,6 +119,30 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 - **x264** — SPS/PPS serialization order (`encoder/set.c`); encode-side field-order cross-check.
 - **JM reference software** (ITU/ISO) — `ldecod` InterpretSPS/InterpretPPS; reference-decoder semantics cross-check.
 - **ffmpeg** — `libavcodec/h2645_parse.c`; start-code resync and 4-byte zero_byte attribution behavior cross-check.
+- **The spec edition in use from 0.9.0: ITU-T H.264 (V16) (06/2026)**, the in-force edition, fetched as a PDF from
+  itu.int into the gitignored `build/h264-spec/` and read as text (PyMuPDF). Sections added at 0.9.0: 7.2
+  (`more_rbsp_data()`), 7.3.2.1.1 / 7.4.2.1.1 in full (`pic_order_cnt_type` 1 and its cycle, 7-12
+  `ExpectedDeltaPerPicOrderCntCycle`), 7.3.2.1.1.1 (`scaling_list()` kept as coded), 7.3.2.2 / 7.4.2.2 in full (the
+  slice group map types 0-6, the High tail), 7.3.3 / 7.4.3 (`slice_header()`, every field range, 7-32 `SliceQPY`, the
+  exact-division `slice_group_change_cycle` width), 7.3.3.1 / 7.4.3.1 (`ref_pic_list_modification()`), 7.3.3.2 /
+  7.4.3.2 (`pred_weight_table()` and its inferred weights), 7.3.3.3 / 7.4.3.3 (`dec_ref_pic_marking()`), Table 7-6
+  (slice_type), E.1.1 / E.1.2 / E.2.1 (VUI, HRD, their defaults), 7.4.1.2.1 (parameter-set activation and
+  replacement), A.2 (which profile each tool belongs to: the 0.9.x scope refuses by feature).
+- **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
+  the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
+  reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the
+  manifest `tests/h264/jvt.tsv` pins each zip by sha256, and `scripts/h264-jvt-manifest.py` checks each against the
+  CRC32 the H.264.1 (2010) readme lists. The traces come in five formats (JM's decoder and encoder traces, and SVA's,
+  Toshiba's and VTC's own); `scripts/conformance-h264.py` reads all five and compares every SPS / PPS / slice header
+  element drishti reads. Errors IN the traces, each checked against the stream's own bytes: the Toshiba trace of
+  CANL1_TOSHIBA_G shows `constraint_set1_flag` 0 in its fourth SPS where every SPS of the stream codes 1; JM labels
+  `log2_max_mv_length_horizontal` / `_vertical` in swapped order (the values are equal in every vector); the SVA
+  traces print `num_ref_idx_lX_active_minus1` one low (the codeword they print is right).
+- **ffmpeg `trace_headers`** (`libavcodec/cbs_h264_syntax_template.c`) — a third reading of every header, used by
+  the gate on the streams it generates (x264 and openh264 encodes), and the source of each generated case's
+  property guard.
+- **openh264 `h264dec`** — with ffmpeg, the second reference decoder for generated streams: a case is judged only
+  where both decode it to the same bytes.
 
 ## H.265/HEVC
 

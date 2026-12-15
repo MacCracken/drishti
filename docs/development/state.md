@@ -1988,7 +1988,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (55 `[lib]` modules, in `[lib]` dependency order)
+## Source (58 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2040,19 +2040,26 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/av1_enc_ibc.cyr` | `av1_` (`av1_eibc_*`) | intra block copy vector search: the reference DV, an 8x8-window hash search, pattern searches in the above and left regions |
 | `src/av1_enc.cyr` | `av1_` (`av1_enc_*` / `av1_encoder_*`) | the encoder: key and inter frames, each `AV1ENC_DECIDE_*` decision by RD through the decoder's own reconstruction (the deblocking levels by SSE, global motion by libaom's error-advantage test), the reference ring, key frames and scene cuts, the rate-control modes, the filters' symbol-log replay, IVF output |
 | `src/av1_enc_lr.cyr` | `av1_` (`av1_enc_lr_*`) | loop restoration search: libaom's `av1_pick_filter_restoration` at speed 0 (self-guided, Wiener, switchable) through the decoder's own filters |
-| `src/h264_nal.cyr` | `h264_` | Annex-B scan, NAL hdr, EPB strip/insert, composer |
-| `src/h264_ps.cyr` | `h264_` | SPS through vui_parameters_present_flag (High branch, crop math, the 16384 cap; VUI is not parsed) / PPS (minimal) |
+| `src/h264_nal.cyr` | `h264_` | Annex-B scan, NAL hdr, EPB strip/insert, composer; the family's error band (30-49) |
+| `src/h264_trace.cyr` | `h264_` (`h264_tr_*`) | the syntax trace: every element the H.264 parsers read, as "position name value" lines comparable with JM's traces; the traced readers are the parsers' only readers (0.9.0) |
+| `src/h264_ps.cyr` | `h264_` | SPS (7.3.2.1.1) and PPS (7.3.2.2) in full, every branch: the High fields with their scaling lists kept as coded, all three POC types, VUI with HRD (Annex E), the slice group map syntax, the High tail by `more_rbsp_data()`; faithful, not scoped (crop math, the 16384 cap) |
+| `src/h264_slice.cyr` | `h264_` (`h264_ps_store_*` / `h264_sh_*`) | the parameter-set store (7.4.1.2.1) and `slice_header()` (7.3.3) in full: list modification, the weight table with its inferred weights, reference marking, every 7.4.3 range (0.9.0) |
+| `src/h264_dec.cyr` | `h264_` (`h264_decoder_*`) | the streaming decoder: NAL units in; the 0.9.x scope decided at activation, out-of-scope streams refused with a reason (`h264_decoder_refusal`), in-scope slice data refused `not-yet` until it is built (0.9.0) |
 | `src/h265_nal.cyr` | `h265_` | strict Annex-B scan, 2-byte NAL hdr, RBSP extract |
 | `src/h265_ps.cyr` | `h265_` | PTL, VPS/SPS/PPS + crop math + the DR_FRAME_MAX_DIM cap |
 | `src/vpx_bool.cyr` | `vbool_` | RFC 6386 boolean coder, decoder + encoder; the end of buffer at VP9 9.2's BoolMaxBits |
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 55 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 58 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
 
+- `make conformance-h264` (0.9.0) — the H.264 arc's gate: the JVT vectors (`tests/h264/jvt.tsv`, cached in the
+  gitignored `build/h264-vectors/`, fetched and sha256-checked by the script) against their own syntax traces,
+  ffmpeg's header trace and the JM reference YUV under a ratchet expectation per vector, and x264 / openh264
+  encodes against ffmpeg + openh264. Exit 0 / 1 / 2. About 5.5 minutes on 16 threads. At 0.9.0 bite 1: 523 / 0 / 0.
 - `make build` — smoke exercises one real operation per family, exit 0
 - `make test` — per-suite counts are NOT duplicated here; the current totals live in the newest version entry above, which is refreshed every cut (run `make test` for the current
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
@@ -2291,16 +2298,23 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NEXT: 0.9.x, H.264/AVC — decode + encode, replacing openh264** (roadmap § 0.9.x). The baseline (0.7.0) is the
-> NAL layer and the parameter sets, hardened and fuzzed at 0.8.12 (`tests/families.fcyr`). The roadmap lists the work
-> (slice + CAVLC, the intra I-frame decode milestone, P slices with MC and deblocking, CABAC + High, conformance
-> against the ITU / JM vectors, the encode lane) but no batches yet. **The first task is to plan 0.9.x's batches**,
-> each with ONE stated outcome that a gate can demonstrate (roadmap § How releases are cut), conformance tooling
-> first, as AV1's 0.8.2 hardened its gate before widening decode. No release count is set for the arc.
+> **NOW: 0.9.0, H.264 first pixels** (roadmap § 0.9.x; planned 2026-12-15). The user set the arc's scope to
+> **openh264 parity** (progressive 8-bit 4:2:0 Constrained Baseline / Main / High; everything else refused on purpose)
+> and its budget to about a dozen batches, two dozen at most. 0.9.0's outcome: CAVLC I slices decode bit-exact on the
+> gate. **Bite 1 is done** (the gate and the header layer, see the CHANGELOG): `make conformance-h264` holds every JVT
+> vector's headers to its own trace and to ffmpeg's, its decode to a ratchet expectation, and nine x264 / openh264
+> all-intra encodes to ffmpeg + openh264; today every in-scope stream is refused `not-yet` at its first slice. The
+> corpus is cached in the gitignored `build/h264-vectors/` (fetched by the gate; the spec PDF is `build/h264-spec/`).
 >
-> **WORK TO BE DONE — after the 0.8.12 cut (2026-12-13).** In order:
+> **0.9.0, the bites still to come:** (2) slice data and the macroblock layer of I slices with CAVLC (9.2), checked
+> symbol by symbol against the JM traces (they print every `mb_type`, prediction mode, `coded_block_pattern`, and every
+> `coeff_token` / level / run); (3) intra prediction, scaling and the inverse transforms, so the no-deblocking cases
+> match; (4) deblocking of intra edges and cropped output, the outcome; (5) the cut (fuzz the slice layer, review,
+> docs, version). As each bite lands, move the expectations it changes in `tests/h264/jvt.tsv` and in GEN_CASES.
 >
-> 1. **0.9.x: plan the batches, then the first one** (see NEXT above).
+> **WORK TO BE DONE — 2026-12-15.** In order:
+>
+> 1. **0.9.0's bites 2-5** (above).
 > 2. **CI:** check it after the user pushes (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`; job
 >    logs need the user). 0.8.12 added the steps `scripts/version-check.sh`, `scripts/dup-check.sh`, the dist check,
 >    the smoke run and `make fuzz`; none has run on the runner yet.

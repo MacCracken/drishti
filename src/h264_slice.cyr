@@ -1,0 +1,661 @@
+# @public — drishti H.264/AVC slice header: the parameter-set store and
+# slice_header() (spec 7.3.3) in full, with ref_pic_list_modification()
+# (7.3.3.1), pred_weight_table() (7.3.3.2) and dec_ref_pic_marking()
+# (7.3.3.3), every field range-checked per 7.4.3 / 7.4.3.1 / 7.4.3.2 /
+# 7.4.3.3. Faithful, not scoped (as src/h264_ps.cyr): field and SP / SI
+# slices parse; the decoder refuses what it does not decode.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on
+# src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr (H264_ERR_*,
+# H264_NAL_*), src/h264_trace.cyr (the traced readers) and
+# src/h264_ps.cyr (the SPS / PPS records). Every symbol carries the h264_
+# family prefix (h264_ps_store_* / h264_sh_*).
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 7.3.3, 7.3.3.1-7.3.3.3, 7.4.3,
+# 7.4.3.1-7.4.3.3, 7.4.1.2.1 (parameter-set activation and replacement),
+# Table 7-6 (slice_type). Cross-checks: JM's trace of every JVT vector;
+# ffmpeg h264_slice.c / h264_parse.c, openh264 decoder_core.cpp
+# ParseSliceHeaderSyntaxs.
+#
+# H264PsStore (H264_PS_STORE_SIZE = 2304 bytes, heap): the SPS (+0, 32
+# pointers) and PPS (+256, 256 pointers) received so far, 0 where none.
+# A new set with an id already held REPLACES it (7.4.1.2.1); a PPS is
+# parsed against the SPS it names as held at that moment.
+#
+# H264SliceHdr (H264_SH_SIZE = 320 bytes, heap) — raw values, and the
+# inferred ones where the syntax omits a field (7.4.3):
+#   +0:   first_mb_in_slice
+#   +8:   slice_type (0..9, as coded)
+#   +16:  slice type class = slice_type % 5 (H264_SLICE_P / _B / _I / _SP / _SI)
+#   +24:  pic_parameter_set_id
+#   +32:  colour_plane_id (0 unless separate_colour_plane_flag)
+#   +40:  frame_num
+#   +48:  field_pic_flag (0 when frame_mbs_only_flag)
+#   +56:  bottom_field_flag
+#   +64:  idr_pic_id (0 unless IDR)
+#   +72:  pic_order_cnt_lsb (0 unless poc type 0)
+#   +80:  delta_pic_order_cnt_bottom (0 when absent)
+#   +88:  delta_pic_order_cnt[ 0 ] (0 when absent)
+#   +96:  delta_pic_order_cnt[ 1 ] (0 when absent)
+#   +104: redundant_pic_cnt (0 when absent)
+#   +112: direct_spatial_mv_pred_flag (B only, else 0)
+#   +120: num_ref_idx_active_override_flag
+#   +128: num_ref_idx_l0_active_minus1 — the slice's value: the override,
+#         else the PPS default (7.4.3); 0 for I / SI slices
+#   +136: num_ref_idx_l1_active_minus1 — likewise; 0 unless B
+#   +144: ref_pic_list_modification_flag_l0
+#   +152: ref_pic_list_modification_flag_l1
+#   +160: modification count, list 0 (entries before the terminating 3)
+#   +168: modification count, list 1
+#   +176: modifications — pointer to H264_SH_MAX_RPLM x 2 entries per list
+#         (list 0 at +0, list 1 at +H264_SH_MAX_RPLM * 16), each entry
+#         (modification_of_pic_nums_idc, abs_diff_pic_num_minus1 or
+#         long_term_pic_num) as two i64; 0 when neither list is modified
+#   +184: pred weight table — pointer to an H264Pwt, 0 when absent
+#   +192: no_output_of_prior_pics_flag (IDR)
+#   +200: long_term_reference_flag (IDR)
+#   +208: adaptive_ref_pic_marking_mode_flag (non-IDR reference)
+#   +216: mmco count (operations before the terminating 0)
+#   +224: mmco ops — pointer to count x 4 i64: (operation,
+#         difference_of_pic_nums_minus1, long_term_pic_num,
+#         long_term_frame_idx or max_long_term_frame_idx_plus1); 0 if none
+#   +232: cabac_init_idc (0 when absent)
+#   +240: slice_qp_delta
+#   +248: sp_for_switch_flag (SP only)
+#   +256: slice_qs_delta (SP / SI only)
+#   +264: disable_deblocking_filter_idc (0 when absent)
+#   +272: slice_alpha_c0_offset_div2 (0 when absent)
+#   +280: slice_beta_offset_div2 (0 when absent)
+#   +288: slice_group_change_cycle (0 when absent)
+#   +296: nal_unit_type | (nal_ref_idc << 8) — the NAL the slice came in
+#   +304: SliceQPY = 26 + pic_init_qp_minus26 + slice_qp_delta (7-32)
+#   +312: slice_data bit offset — the reader position after the header
+#
+# H264Pwt (pred_weight_table, H264_PWT_SIZE = 4112 bytes, heap):
+#   +0:  luma_log2_weight_denom
+#   +8:  chroma_log2_weight_denom (0 when ChromaArrayType == 0)
+#   +16: entries, list L (0, 1) ref i (0..31) at +16 + ((L * 32) + i) * 64,
+#        eight i64: luma_weight_lX_flag, luma_weight, luma_offset,
+#        chroma_weight_lX_flag, chroma_weight[0], chroma_offset[0],
+#        chroma_weight[1], chroma_offset[1] — with 7.4.3.2's inferred values
+#        (weight 2^denom, offset 0) where a flag is 0.
+
+enum H264SliceConst {
+    H264_SLICE_P  = 0;   # slice_type % 5 (Table 7-6)
+    H264_SLICE_B  = 1;
+    H264_SLICE_I  = 2;
+    H264_SLICE_SP = 3;
+    H264_SLICE_SI = 4;
+    H264_PS_STORE_SIZE = 2304;   # bytes: 32 + 256 pointers
+    H264_SH_SIZE  = 320;         # bytes
+    H264_PWT_SIZE = 4112;        # bytes
+    H264_SH_MAX_RPLM = 32;       # entries per list: num_ref_idx_lX_active_minus1 + 1 <= 32 (7.4.3.1)
+    H264_SH_MAX_MMCO = 66;       # mmco operations a slice may carry (ffmpeg's MAX_MMCO_COUNT)
+}
+
+# ================================================================
+# The parameter-set store (7.4.1.2.1)
+# ================================================================
+
+fn h264_ps_store_new(): i64 {
+    var st = dr_alloc(H264_PS_STORE_SIZE);
+    if (st == 0) { return 0; }
+    dr_fill(st, 0, H264_PS_STORE_SIZE);
+    return st;
+}
+fn h264_ps_store_sps(st, id): i64 {
+    if ((id < 0) || (id > 31)) { return 0; }
+    return load64(st + (id * 8));
+}
+fn h264_ps_store_pps(st, id): i64 {
+    if ((id < 0) || (id > 255)) { return 0; }
+    return load64(st + 256 + (id * 8));
+}
+fn h264_ps_store_put_sps(st, sps): i64 {
+    store64(st + (h264_sps_id(sps) * 8), sps);
+    return 0;
+}
+fn h264_ps_store_put_pps(st, pps): i64 {
+    store64(st + 256 + (h264_pps_id(pps) * 8), pps);
+    return 0;
+}
+
+# Parse an SPS RBSP and keep it. Returns DR_OK or the parse error (nothing is
+# kept on an error: a held SPS with the same id stays).
+fn h264_ps_store_add_sps(st, rbsp, len): i64 {
+    var e = 0;
+    var sps = h264_sps_parse(rbsp, len, &e);
+    if (sps == 0) { return e; }
+    h264_ps_store_put_sps(st, sps);
+    return DR_OK;
+}
+
+# Parse a PPS RBSP against the SPS it names (as held now) and keep it.
+# Returns DR_OK or the parse error. The seq_parameter_set_id is the PPS's
+# second element; it is peeked by a throwaway untraced read so the parse
+# proper can be given its SPS.
+fn h264_ps_store_add_pps(st, rbsp, len): i64 {
+    var sps = 0;
+    var pbr = dr_br_init(rbsp, len);
+    if (pbr == 0) { return DR_ERR_OOM; }
+    var v = 0;
+    if (dr_ue_read(pbr, &v) == DR_OK) {
+        if (dr_ue_read(pbr, &v) == DR_OK) { sps = h264_ps_store_sps(st, v); }
+    }
+    var e = 0;
+    var pps = h264_pps_parse(rbsp, len, sps, &e);
+    if (pps == 0) { return e; }
+    h264_ps_store_put_pps(st, pps);
+    return DR_OK;
+}
+
+# ================================================================
+# slice_header() — 7.3.3
+# ================================================================
+
+fn h264_sh_fail(out_err, code): i64 {
+    store64(out_err, code);
+    return 0;
+}
+
+# Ceil( Log2( x ) ) for x >= 1.
+fn h264_sh_ceil_log2(x): i64 {
+    var b = 0;
+    while ((1 << b) < x) { b = b + 1; }
+    return b;
+}
+
+# ref_pic_list_modification() for one list (7.3.3.1): reads the
+# modification_of_pic_nums_idc loop into `ops` (H264_SH_MAX_RPLM entries of
+# two i64). `max_entries` is num_ref_idx_lX_active_minus1 + 1 (7.4.3.1 caps
+# the entries before the terminating 3 at that); `max_pic_num` bounds
+# abs_diff_pic_num_minus1. Returns the count, or a negative error.
+fn h264_sh_rplm_list(br, ops, max_entries, max_pic_num): i64 {
+    var n = 0;
+    while (1) {
+        var idc = 0;
+        var rc = h264_tr_ue(br, "modification_of_pic_nums_idc", &idc);
+        if (rc != DR_OK) { return 0 - rc; }
+        if (idc == 3) { return n; }
+        # 4 and 5 are the MVC operations (Annex H), only in nal_unit_type 20 / 21.
+        if (idc > 3) { return 0 - H264_ERR_BAD_SLICE; }
+        if (n >= max_entries) { return 0 - H264_ERR_BAD_SLICE; }
+        var v = 0;
+        if (idc < 2) {
+            rc = h264_tr_ue(br, "abs_diff_pic_num_minus1", &v);
+            if (rc != DR_OK) { return 0 - rc; }
+            if (v >= max_pic_num) { return 0 - H264_ERR_BAD_SLICE; }
+        } else {
+            rc = h264_tr_ue(br, "long_term_pic_num", &v);
+            if (rc != DR_OK) { return 0 - rc; }
+            if (v >= max_pic_num) { return 0 - H264_ERR_BAD_SLICE; }
+        }
+        store64(ops + (n * 16), idc);
+        store64(ops + (n * 16) + 8, v);
+        n = n + 1;
+    }
+    return n;
+}
+
+# A weight or offset of pred_weight_table, range [-128, 127] (7.4.3.2).
+fn h264_sh_pwt_se(br, name, out): i64 {
+    var rc = h264_tr_se(br, name, out);
+    if (rc != DR_OK) { return rc; }
+    var v = load64(out);
+    if ((v < (0 - 128)) || (v > 127)) { return H264_ERR_BAD_SLICE; }
+    return DR_OK;
+}
+
+# One list of pred_weight_table() (7.3.3.2) into the H264Pwt.
+fn h264_sh_pwt_list(br, pwt, list, nref, chroma): i64 {
+    var ld = load64(pwt);
+    var cd = load64(pwt + 8);
+    var v = 0;
+    var rc = DR_OK;
+    var lw_name = "luma_weight_l0_flag";
+    var lwv_name = "luma_weight_l0";
+    var lo_name = "luma_offset_l0";
+    var cw_name = "chroma_weight_l0_flag";
+    var cwv_name = "chroma_weight_l0";
+    var co_name = "chroma_offset_l0";
+    if (list == 1) {
+        lw_name = "luma_weight_l1_flag";
+        lwv_name = "luma_weight_l1";
+        lo_name = "luma_offset_l1";
+        cw_name = "chroma_weight_l1_flag";
+        cwv_name = "chroma_weight_l1";
+        co_name = "chroma_offset_l1";
+    }
+    var i = 0;
+    while (i < nref) {
+        var ent = pwt + 16 + (((list * 32) + i) * 64);
+        var lf = h264_tr_flag(br, lw_name);
+        store64(ent, lf);
+        store64(ent + 8, 1 << ld);          # inferred luma weight 2^luma_log2_weight_denom
+        store64(ent + 16, 0);
+        if (lf) {
+            rc = h264_sh_pwt_se(br, lwv_name, &v);
+            if (rc != DR_OK) { return rc; }
+            store64(ent + 8, v);
+            rc = h264_sh_pwt_se(br, lo_name, &v);
+            if (rc != DR_OK) { return rc; }
+            store64(ent + 16, v);
+        }
+        store64(ent + 24, 0);
+        store64(ent + 32, 1 << cd);         # inferred chroma weights 2^chroma_log2_weight_denom
+        store64(ent + 40, 0);
+        store64(ent + 48, 1 << cd);
+        store64(ent + 56, 0);
+        if (chroma) {
+            var cf = h264_tr_flag(br, cw_name);
+            store64(ent + 24, cf);
+            if (cf) {
+                var j = 0;
+                while (j < 2) {
+                    rc = h264_sh_pwt_se(br, cwv_name, &v);
+                    if (rc != DR_OK) { return rc; }
+                    store64(ent + 32 + (j * 16), v);
+                    rc = h264_sh_pwt_se(br, co_name, &v);
+                    if (rc != DR_OK) { return rc; }
+                    store64(ent + 40 + (j * 16), v);
+                    j = j + 1;
+                }
+            }
+        }
+        var e = dr_br_err(br);
+        if (e != DR_OK) { return e; }
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
+# dec_ref_pic_marking() (7.3.3.3) into the slice header record.
+fn h264_sh_marking(br, sh, idr, max_ref): i64 {
+    var rc = DR_OK;
+    if (idr) {
+        store64(sh + 192, h264_tr_flag(br, "no_output_of_prior_pics_flag"));
+        var ltr = h264_tr_flag(br, "long_term_reference_flag");
+        store64(sh + 200, ltr);
+        # 7.4.3.3: long_term_reference_flag is 0 when max_num_ref_frames is 0.
+        if ((ltr != 0) && (max_ref == 0)) { return H264_ERR_BAD_SLICE; }
+        return dr_br_err(br);
+    }
+    var adaptive = h264_tr_flag(br, "adaptive_ref_pic_marking_mode_flag");
+    store64(sh + 208, adaptive);
+    var e = dr_br_err(br);
+    if (e != DR_OK) { return e; }
+    if (adaptive == 0) { return DR_OK; }
+    var ops = dr_alloc(H264_SH_MAX_MMCO * 32);
+    if (ops == 0) { return DR_ERR_OOM; }
+    var n = 0;
+    while (1) {
+        var op = 0;
+        rc = h264_tr_ue(br, "memory_management_control_operation", &op);
+        if (rc != DR_OK) { return rc; }
+        if (op == 0) { break; }
+        if (op > 6) { return H264_ERR_BAD_SLICE; }
+        if (n >= H264_SH_MAX_MMCO) { return H264_ERR_BAD_SLICE; }
+        var ent = ops + (n * 32);
+        store64(ent, op);
+        store64(ent + 8, 0);
+        store64(ent + 16, 0);
+        store64(ent + 24, 0);
+        var v = 0;
+        if ((op == 1) || (op == 3)) {
+            rc = h264_tr_ue(br, "difference_of_pic_nums_minus1", &v);
+            if (rc != DR_OK) { return rc; }
+            store64(ent + 8, v);
+        }
+        if (op == 2) {
+            rc = h264_tr_ue(br, "long_term_pic_num", &v);
+            if (rc != DR_OK) { return rc; }
+            store64(ent + 16, v);
+        }
+        if ((op == 3) || (op == 6)) {
+            rc = h264_tr_ue(br, "long_term_frame_idx", &v);
+            if (rc != DR_OK) { return rc; }
+            # long_term_frame_idx <= MaxLongTermFrameIdx <= max_num_ref_frames - 1;
+            # the bound against the current MaxLongTermFrameIdx is the DPB's.
+            if (v >= 16) { return H264_ERR_BAD_SLICE; }
+            store64(ent + 24, v);
+        }
+        if (op == 4) {
+            rc = h264_tr_ue(br, "max_long_term_frame_idx_plus1", &v);
+            if (rc != DR_OK) { return rc; }
+            if (v > max_ref) { return H264_ERR_BAD_SLICE; }
+            store64(ent + 24, v);
+        }
+        n = n + 1;
+    }
+    store64(sh + 216, n);
+    store64(sh + 224, ops);
+    return DR_OK;
+}
+
+# Parse slice_header() from `br`, positioned at the header's first bit (the
+# RBSP of a nal_unit_type 1 or 5 NAL unit, after its header byte), against
+# the parameter sets in `st`. On success the reader is left at the first bit
+# of slice_data() and the H264SliceHdr is returned; else 0 with the error at
+# *out_err:
+#   DR_ERR_TRUNCATED / DR_ERR_BAD_VLC — from the reader
+#   H264_ERR_MISSING_PS — the PPS named, or its SPS, was never received
+#   H264_ERR_BAD_SLICE  — a field outside its 7.4.3 range: slice_type above
+#                         9, a non-intra slice in an IDR picture,
+#                         first_mb_in_slice past the picture, a reference
+#                         count past 16 (frames) / 32 (fields), an MVC
+#                         modification in a base slice, a weight past
+#                         [-128, 127], an mmco above 6, a QP past
+#                         [-QpBdOffsetY, 51], disable_deblocking_filter_idc
+#                         above 2, a filter offset past [-6, 6], ...
+#   DR_ERR_OOM
+fn h264_slice_header_parse(br, nal_type, nal_ref_idc, st, out_err): i64 {
+    store64(out_err, DR_OK);
+    var sh = dr_alloc(H264_SH_SIZE);
+    if (sh == 0) { return h264_sh_fail(out_err, DR_ERR_OOM); }
+    dr_fill(sh, 0, H264_SH_SIZE);
+    store64(sh + 296, nal_type | (nal_ref_idc << 8));
+    var idr = 0;
+    if (nal_type == H264_NAL_IDR) { idr = 1; }
+
+    var first_mb = 0;
+    var rc = h264_tr_ue(br, "first_mb_in_slice", &first_mb);
+    if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+    var slice_type = 0;
+    rc = h264_tr_ue(br, "slice_type", &slice_type);
+    if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+    if (slice_type > 9) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+    var cls = slice_type % 5;
+    # 7.4.3: an IDR picture's slices are I or SI.
+    if ((idr != 0) && (cls != H264_SLICE_I) && (cls != H264_SLICE_SI)) {
+        return h264_sh_fail(out_err, H264_ERR_BAD_SLICE);
+    }
+    var pps_id = 0;
+    rc = h264_tr_ue(br, "pic_parameter_set_id", &pps_id);
+    if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+    if (pps_id > 255) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+    var pps = h264_ps_store_pps(st, pps_id);
+    if (pps == 0) { return h264_sh_fail(out_err, H264_ERR_MISSING_PS); }
+    var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
+    if (sps == 0) { return h264_sh_fail(out_err, H264_ERR_MISSING_PS); }
+    store64(sh, first_mb);
+    store64(sh + 8, slice_type);
+    store64(sh + 16, cls);
+    store64(sh + 24, pps_id);
+
+    if (h264_sps_separate_colour_plane(sps)) {
+        var cp = h264_tr_u(br, 2, "colour_plane_id");
+        if (cp > 2) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+        store64(sh + 32, cp);
+    }
+    var log2_mfn = h264_sps_log2_max_frame_num_minus4(sps) + 4;
+    store64(sh + 40, h264_tr_u(br, log2_mfn, "frame_num"));
+    var field = 0;
+    if (h264_sps_frame_mbs_only(sps) == 0) {
+        field = h264_tr_flag(br, "field_pic_flag");
+        store64(sh + 48, field);
+        if (field) { store64(sh + 56, h264_tr_flag(br, "bottom_field_flag")); }
+    }
+    var e = dr_br_err(br);
+    if (e != DR_OK) { return h264_sh_fail(out_err, e); }
+
+    # first_mb_in_slice < PicSizeInMbs, or < PicSizeInMbs / 2 when
+    # MbaffFrameFlag (7.4.3). PicHeightInMbs = FrameHeightInMbs / (1 + field).
+    var w_mbs = h264_sps_pic_width_in_mbs_minus1(sps) + 1;
+    var fh_mbs = (2 - h264_sps_frame_mbs_only(sps)) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1);
+    var pic_mbs = (w_mbs * fh_mbs) / (1 + field);
+    var mbaff = 0;
+    if ((h264_sps_mbaff(sps) != 0) && (field == 0)) { mbaff = 1; }
+    if (mbaff) {
+        if ((first_mb * 2) >= pic_mbs) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+    } else {
+        if (first_mb >= pic_mbs) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+    }
+
+    if (idr) {
+        var idr_id = 0;
+        rc = h264_tr_ue(br, "idr_pic_id", &idr_id);
+        if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+        if (idr_id > 65535) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+        store64(sh + 64, idr_id);
+    }
+    var poc_type = h264_sps_pic_order_cnt_type(sps);
+    var bfp = h264_pps_bottom_field_poc_flag(pps);
+    var v = 0;
+    if (poc_type == 0) {
+        var lsb_bits = h264_sps_log2_max_poc_lsb_minus4(sps) + 4;
+        store64(sh + 72, h264_tr_u(br, lsb_bits, "pic_order_cnt_lsb"));
+        e = dr_br_err(br);
+        if (e != DR_OK) { return h264_sh_fail(out_err, e); }
+        if ((bfp != 0) && (field == 0)) {
+            rc = h264_tr_se(br, "delta_pic_order_cnt_bottom", &v);
+            if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+            store64(sh + 80, v);
+        }
+    }
+    if ((poc_type == 1) && (h264_sps_delta_poc_always_zero(sps) == 0)) {
+        rc = h264_tr_se(br, "delta_pic_order_cnt", &v);
+        if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+        store64(sh + 88, v);
+        if ((bfp != 0) && (field == 0)) {
+            rc = h264_tr_se(br, "delta_pic_order_cnt", &v);
+            if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+            store64(sh + 96, v);
+        }
+    }
+    if (h264_pps_redundant_pic_cnt_flag(pps)) {
+        rc = h264_tr_ue(br, "redundant_pic_cnt", &v);
+        if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+        if (v > 127) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+        store64(sh + 104, v);
+    }
+    if (cls == H264_SLICE_B) {
+        store64(sh + 112, h264_tr_flag(br, "direct_spatial_mv_pred_flag"));
+    }
+    # The slice's reference counts: the PPS defaults unless overridden
+    # (7.4.3); 0..15 for a frame, 0..31 for a field.
+    var l0_m1 = 0;
+    var l1_m1 = 0;
+    if ((cls == H264_SLICE_P) || (cls == H264_SLICE_SP) || (cls == H264_SLICE_B)) {
+        l0_m1 = h264_pps_ref_idx_l0_default_minus1(pps);
+        if (cls == H264_SLICE_B) { l1_m1 = h264_pps_ref_idx_l1_default_minus1(pps); }
+        var ovr = h264_tr_flag(br, "num_ref_idx_active_override_flag");
+        store64(sh + 120, ovr);
+        if (ovr) {
+            rc = h264_tr_ue(br, "num_ref_idx_l0_active_minus1", &l0_m1);
+            if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+            if (cls == H264_SLICE_B) {
+                rc = h264_tr_ue(br, "num_ref_idx_l1_active_minus1", &l1_m1);
+                if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+            }
+        }
+        var max_m1 = 15;
+        if (field) { max_m1 = 31; }
+        if ((l0_m1 > max_m1) || (l1_m1 > max_m1)) {
+            return h264_sh_fail(out_err, H264_ERR_BAD_SLICE);
+        }
+    }
+    store64(sh + 128, l0_m1);
+    store64(sh + 136, l1_m1);
+    e = dr_br_err(br);
+    if (e != DR_OK) { return h264_sh_fail(out_err, e); }
+
+    # ref_pic_list_modification() (7.3.3.1). MaxPicNum = MaxFrameNum for a
+    # frame, 2 * MaxFrameNum for a field (7.4.3).
+    var max_pic_num = (1 << log2_mfn) * (1 + field);
+    if ((cls != H264_SLICE_I) && (cls != H264_SLICE_SI)) {
+        var ops = dr_alloc(H264_SH_MAX_RPLM * 32);
+        if (ops == 0) { return h264_sh_fail(out_err, DR_ERR_OOM); }
+        var any = 0;
+        var f0 = h264_tr_flag(br, "ref_pic_list_modification_flag_l0");
+        store64(sh + 144, f0);
+        if (f0) {
+            var n0 = h264_sh_rplm_list(br, ops, l0_m1 + 1, max_pic_num);
+            if (n0 < 0) { return h264_sh_fail(out_err, 0 - n0); }
+            store64(sh + 160, n0);
+            any = 1;
+        }
+        if (cls == H264_SLICE_B) {
+            var f1 = h264_tr_flag(br, "ref_pic_list_modification_flag_l1");
+            store64(sh + 152, f1);
+            if (f1) {
+                var n1 = h264_sh_rplm_list(br, ops + (H264_SH_MAX_RPLM * 16), l1_m1 + 1, max_pic_num);
+                if (n1 < 0) { return h264_sh_fail(out_err, 0 - n1); }
+                store64(sh + 168, n1);
+                any = 1;
+            }
+        }
+        e = dr_br_err(br);
+        if (e != DR_OK) { return h264_sh_fail(out_err, e); }
+        if (any) { store64(sh + 176, ops); }
+    }
+
+    # pred_weight_table() (7.3.3.2).
+    var wp = 0;
+    if ((h264_pps_weighted_pred_flag(pps) != 0) && ((cls == H264_SLICE_P) || (cls == H264_SLICE_SP))) { wp = 1; }
+    if ((h264_pps_weighted_bipred_idc(pps) == 1) && (cls == H264_SLICE_B)) { wp = 1; }
+    if (wp) {
+        var pwt = dr_alloc(H264_PWT_SIZE);
+        if (pwt == 0) { return h264_sh_fail(out_err, DR_ERR_OOM); }
+        dr_fill(pwt, 0, H264_PWT_SIZE);
+        var chroma = 0;
+        if (h264_sps_chroma_array_type(sps) != 0) { chroma = 1; }
+        rc = h264_tr_ue(br, "luma_log2_weight_denom", &v);
+        if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+        if (v > 7) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+        store64(pwt, v);
+        if (chroma) {
+            rc = h264_tr_ue(br, "chroma_log2_weight_denom", &v);
+            if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+            if (v > 7) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+            store64(pwt + 8, v);
+        }
+        rc = h264_sh_pwt_list(br, pwt, 0, l0_m1 + 1, chroma);
+        if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+        if (cls == H264_SLICE_B) {
+            rc = h264_sh_pwt_list(br, pwt, 1, l1_m1 + 1, chroma);
+            if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+        }
+        store64(sh + 184, pwt);
+    }
+
+    # dec_ref_pic_marking() (7.3.3.3).
+    if (nal_ref_idc != 0) {
+        rc = h264_sh_marking(br, sh, idr, h264_sps_max_num_ref_frames(sps));
+        if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+    }
+
+    if ((h264_pps_entropy_coding_mode(pps) != 0) && (cls != H264_SLICE_I) && (cls != H264_SLICE_SI)) {
+        rc = h264_tr_ue(br, "cabac_init_idc", &v);
+        if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+        if (v > 2) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+        store64(sh + 232, v);
+    }
+    # slice_qp_delta: SliceQPY in [-QpBdOffsetY, 51] (7-32), QpBdOffsetY =
+    # 6 * bit_depth_luma_minus8.
+    rc = h264_tr_se(br, "slice_qp_delta", &v);
+    if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+    store64(sh + 240, v);
+    var qp = 26 + h264_pps_init_qp_minus26(pps) + v;
+    if ((qp < (0 - (6 * h264_sps_bit_depth_luma_minus8(sps)))) || (qp > 51)) {
+        return h264_sh_fail(out_err, H264_ERR_BAD_SLICE);
+    }
+    store64(sh + 304, qp);
+    if ((cls == H264_SLICE_SP) || (cls == H264_SLICE_SI)) {
+        if (cls == H264_SLICE_SP) {
+            store64(sh + 248, h264_tr_flag(br, "sp_for_switch_flag"));
+        }
+        rc = h264_tr_se(br, "slice_qs_delta", &v);
+        if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+        var qs = 26 + h264_pps_init_qs_minus26(pps) + v;
+        if ((qs < 0) || (qs > 51)) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+        store64(sh + 256, v);
+    }
+    if (h264_pps_deblocking_flag(pps)) {
+        rc = h264_tr_ue(br, "disable_deblocking_filter_idc", &v);
+        if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+        if (v > 2) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+        store64(sh + 264, v);
+        if (v != 1) {
+            rc = h264_tr_se(br, "slice_alpha_c0_offset_div2", &v);
+            if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+            if ((v < (0 - 6)) || (v > 6)) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+            store64(sh + 272, v);
+            rc = h264_tr_se(br, "slice_beta_offset_div2", &v);
+            if (rc != DR_OK) { return h264_sh_fail(out_err, rc); }
+            if ((v < (0 - 6)) || (v > 6)) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+            store64(sh + 280, v);
+        }
+    }
+    var mt = h264_pps_slice_group_map_type(pps);
+    if ((h264_pps_num_slice_groups_minus1(pps) > 0) && (mt >= 3) && (mt <= 5)) {
+        # slice_group_change_cycle u(v), v = Ceil( Log2( PicSizeInMapUnits ÷
+        # SliceGroupChangeRate + 1 ) ) with ÷ EXACT division (7.4.3): the
+        # least b with 2^b * rate >= units + rate. Range [0, Ceil( units ÷ rate )].
+        var units = w_mbs * (h264_sps_pic_height_in_map_units_minus1(sps) + 1);
+        var rate = h264_pps_slice_group_change_rate_minus1(pps) + 1;
+        var b = 0;
+        while (((1 << b) * rate) < (units + rate)) { b = b + 1; }
+        var cyc = h264_tr_u(br, b, "slice_group_change_cycle");
+        if (cyc > ((units + rate - 1) / rate)) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
+        store64(sh + 288, cyc);
+    }
+    e = dr_br_err(br);
+    if (e != DR_OK) { return h264_sh_fail(out_err, e); }
+    store64(sh + 312, dr_br_bit_pos(br));
+    return sh;
+}
+
+# ---- H264SliceHdr accessors ----------------------------------------
+fn h264_sh_first_mb(sh): i64 { return load64(sh); }
+fn h264_sh_slice_type(sh): i64 { return load64(sh + 8); }
+fn h264_sh_type(sh): i64 { return load64(sh + 16); }
+fn h264_sh_pps_id(sh): i64 { return load64(sh + 24); }
+fn h264_sh_colour_plane_id(sh): i64 { return load64(sh + 32); }
+fn h264_sh_frame_num(sh): i64 { return load64(sh + 40); }
+fn h264_sh_field_pic(sh): i64 { return load64(sh + 48); }
+fn h264_sh_bottom_field(sh): i64 { return load64(sh + 56); }
+fn h264_sh_idr_pic_id(sh): i64 { return load64(sh + 64); }
+fn h264_sh_poc_lsb(sh): i64 { return load64(sh + 72); }
+fn h264_sh_delta_poc_bottom(sh): i64 { return load64(sh + 80); }
+fn h264_sh_delta_poc0(sh): i64 { return load64(sh + 88); }
+fn h264_sh_delta_poc1(sh): i64 { return load64(sh + 96); }
+fn h264_sh_redundant_pic_cnt(sh): i64 { return load64(sh + 104); }
+fn h264_sh_direct_spatial(sh): i64 { return load64(sh + 112); }
+fn h264_sh_override_flag(sh): i64 { return load64(sh + 120); }
+fn h264_sh_num_ref_l0_minus1(sh): i64 { return load64(sh + 128); }
+fn h264_sh_num_ref_l1_minus1(sh): i64 { return load64(sh + 136); }
+fn h264_sh_rplm_flag(sh, list): i64 { return load64(sh + 144 + (list * 8)); }
+fn h264_sh_rplm_count(sh, list): i64 { return load64(sh + 160 + (list * 8)); }
+# modification k of list `list`: its modification_of_pic_nums_idc / value
+fn h264_sh_rplm_idc(sh, list, k): i64 {
+    return load64(load64(sh + 176) + (list * H264_SH_MAX_RPLM * 16) + (k * 16));
+}
+fn h264_sh_rplm_value(sh, list, k): i64 {
+    return load64(load64(sh + 176) + (list * H264_SH_MAX_RPLM * 16) + (k * 16) + 8);
+}
+fn h264_sh_pwt(sh): i64 { return load64(sh + 184); }
+fn h264_sh_no_output_of_prior_pics(sh): i64 { return load64(sh + 192); }
+fn h264_sh_long_term_reference(sh): i64 { return load64(sh + 200); }
+fn h264_sh_adaptive_marking(sh): i64 { return load64(sh + 208); }
+fn h264_sh_mmco_count(sh): i64 { return load64(sh + 216); }
+# mmco operation k: field 0 = operation, 1 = difference_of_pic_nums_minus1,
+# 2 = long_term_pic_num, 3 = long_term_frame_idx / max_long_term_frame_idx_plus1
+fn h264_sh_mmco(sh, k, field): i64 { return load64(load64(sh + 224) + (k * 32) + (field * 8)); }
+fn h264_sh_cabac_init_idc(sh): i64 { return load64(sh + 232); }
+fn h264_sh_qp_delta(sh): i64 { return load64(sh + 240); }
+fn h264_sh_sp_for_switch(sh): i64 { return load64(sh + 248); }
+fn h264_sh_qs_delta(sh): i64 { return load64(sh + 256); }
+fn h264_sh_disable_deblock(sh): i64 { return load64(sh + 264); }
+fn h264_sh_alpha_offset_div2(sh): i64 { return load64(sh + 272); }
+fn h264_sh_beta_offset_div2(sh): i64 { return load64(sh + 280); }
+fn h264_sh_change_cycle(sh): i64 { return load64(sh + 288); }
+fn h264_sh_nal_type(sh): i64 { return load64(sh + 296) & 31; }
+fn h264_sh_nal_ref_idc(sh): i64 { return (load64(sh + 296) >> 8) & 3; }
+fn h264_sh_qp(sh): i64 { return load64(sh + 304); }
+fn h264_sh_data_bit_offset(sh): i64 { return load64(sh + 312); }
+
+# ---- H264Pwt accessors ---------------------------------------------
+fn h264_pwt_luma_denom(pwt): i64 { return load64(pwt); }
+fn h264_pwt_chroma_denom(pwt): i64 { return load64(pwt + 8); }
+# entry field f (0..7, see the layout) of list `list`, reference i
+fn h264_pwt_get(pwt, list, i, f): i64 { return load64(pwt + 16 + (((list * 32) + i) * 64) + (f * 8)); }

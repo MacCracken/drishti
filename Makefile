@@ -9,6 +9,7 @@
 #   make build          — build and run programs/smoke.cyr, a consumer of dist/drishti.cyr
 #   make bench          — run tests/*.bcyr benchmarks
 #   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
+#   make conformance-h264 — the H.264 gate: JVT vectors vs JM, x264 / openh264 encodes vs ffmpeg + openh264
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
 #   make dist-check     — dist/drishti.cyr is current with src/ (`cyrius distlib --check`; writes nothing)
@@ -85,6 +86,13 @@ fuzz: check-lib-wiring
 .PHONY: conformance
 conformance:
 	@scripts/conformance.sh
+
+# The H.264 arc's gate (0.9.0): the JVT conformance vectors (ITU-T H.264.1) against JM's reference YUV and JM's
+# syntax traces, and x264 / openh264 encodes against ffmpeg and openh264 where both agree. Same exit codes as
+# `make conformance`; H264_CONF_ONLY / _SECTIONS / _JOBS / _ALLOW_SKIP as documented in the script.
+.PHONY: conformance-h264
+conformance-h264:
+	@scripts/conformance-h264.py
 
 # What lint and fmt-check read: the library, the programs, and every suite, fuzz and bench harness in tests/
 # (the .fcyr / .bcyr harnesses were outside both gates until 0.8.12, and three had drifted from cyrius fmt).

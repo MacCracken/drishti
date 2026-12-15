@@ -1,0 +1,227 @@
+# drishti H.264 conformance driver — decode an H.264 Annex-B byte stream
+# drishti did NOT produce, for scripts/conformance-h264.py to judge against
+# the JM reference decoder's output (the JVT vectors of ITU-T H.264.1) or
+# against ffmpeg and openh264 (generated streams).
+#
+# I/O contract (fixed paths, relative to the working directory, which the
+# harness makes one per case — the stdlib arg module is not in
+# [deps].stdlib):
+#   IN   build/h264-input.264      the Annex-B stream
+#   IN   build/h264-input.trace    when present: TRACE mode
+#   OUT  build/h264-out.yuv        decode mode: every output picture, in
+#                                  output order, cropped, planes Y U V, one
+#                                  byte per sample (the JM / ffmpeg layout)
+#   OUT  build/h264-trace.txt      trace mode: every syntax element the
+#                                  header parsers read (src/h264_trace.cyr),
+#                                  one "# nal <k> <type>" line before each
+#                                  NAL unit's elements
+#   stdout: one line per event, then a SUMMARY line.
+#
+# TRACE mode parses every SPS, PPS and slice header of the stream against
+# the parameter sets received so far, whatever the 0.9.x scope, and carries
+# on past a unit that fails (printing it): it checks the PARSERS against
+# JM's trace on the whole corpus, in scope or not. DECODE mode runs the
+# decoder (src/h264_dec.cyr), which refuses what lies past the 0.9.x scope (roadmap.md) and stops
+# at the first failed or refused unit.
+#
+# Build: cyrius build programs/h264-conformance.cyr build/drishti-h264-conformance
+
+include "src/main.cyr"
+
+enum H264ConfConst {
+    H264C_MAX_INPUT = 268435456;   # 256 MiB: the largest JVT vector is ~60 MB
+}
+
+fn h264c_puts(s): i64 { return print(s, strlen(s)); }
+fn h264c_putn(n): i64 {
+    if (n == 0) { return h264c_puts("0"); }
+    var d = alloc(24);
+    var i = 0;
+    var v = n;
+    if (v < 0) { h264c_puts("-"); v = 0 - v; }
+    while (v > 0) {
+        store8(d + i, 48 + (v % 10));
+        v = v / 10;
+        i = i + 1;
+    }
+    var o = alloc(24);
+    var j = 0;
+    while (j < i) { store8(o + j, load8((d + i - 1) - j)); j = j + 1; }
+    return print(o, i);
+}
+
+# TRACE mode: returns the process exit code.
+fn h264c_trace(buf, n): i64 {
+    if (h264_tr_enable(1048576) != DR_OK) { h264c_puts("SUMMARY oom\n"); return 1; }
+    var st = h264_ps_store_new();
+    var s = h264_scan_init(buf, n);
+    if ((st == 0) || (s == 0)) { h264c_puts("SUMMARY oom\n"); return 1; }
+    var k = 0;
+    var failed = 0;
+    var mark = alloc(64);
+    while (1) {
+        var nal = 0;
+        var nsize = 0;
+        var rc = h264_scan_next(s, &nal, &nsize);
+        if (rc == H264_NAL_END) { break; }
+        if (rc != DR_OK) {
+            h264c_puts("SCAN-FAILED err=");
+            h264c_putn(rc);
+            h264c_puts("\n");
+            failed = failed + 1;
+            break;
+        }
+        var ref_idc = 0;
+        var ntype = 0;
+        if (h264_nal_hdr_parse(nal, nsize, &ref_idc, &ntype) != DR_OK) {
+            h264c_puts("unit ");
+            h264c_putn(k);
+            h264c_puts(" BAD-NAL-HEADER\n");
+            failed = failed + 1;
+            k = k + 1;
+            continue;
+        }
+        # "# nal <k> <type>"
+        var p = 0;
+        store8(mark, 35); store8(mark + 1, 32); store8(mark + 2, 110); store8(mark + 3, 97);
+        store8(mark + 4, 108); store8(mark + 5, 32);
+        p = 6;
+        var digits = alloc(24);
+        var nd = 0;
+        var v = k;
+        if (v == 0) { store8(digits, 48); nd = 1; }
+        while (v > 0) { store8(digits + nd, 48 + (v % 10)); v = v / 10; nd = nd + 1; }
+        while (nd > 0) { nd = nd - 1; store8(mark + p, load8(digits + nd)); p = p + 1; }
+        store8(mark + p, 32); p = p + 1;
+        if (ntype >= 10) { store8(mark + p, 48 + (ntype / 10)); p = p + 1; }
+        store8(mark + p, 48 + (ntype % 10)); p = p + 1;
+        store8(mark + p, 0);
+        h264_tr_mark(mark);
+        h264_tr_nal_header(load8(nal));
+        var parse = 0;
+        if ((ntype == H264_NAL_SPS) || (ntype == H264_NAL_PPS)) { parse = 1; }
+        if ((ntype == H264_NAL_SLICE) || (ntype == H264_NAL_IDR)) { parse = 1; }
+        if (parse != 0) {
+            var rb = 0;
+            var rlen = 0;
+            rc = h264_rbsp_extract(nal + 1, nsize - 1, &rb, &rlen);
+            if (rc == DR_OK) {
+                if (ntype == H264_NAL_SPS) { rc = h264_ps_store_add_sps(st, rb, rlen); }
+                if (ntype == H264_NAL_PPS) { rc = h264_ps_store_add_pps(st, rb, rlen); }
+                if ((ntype == H264_NAL_SLICE) || (ntype == H264_NAL_IDR)) {
+                    var br = dr_br_init(rb, rlen);
+                    var e = 0;
+                    var sh = h264_slice_header_parse(br, ntype, ref_idc, st, &e);
+                    if (sh == 0) { rc = e; }
+                }
+            }
+            if (rc != DR_OK) {
+                h264c_puts("unit ");
+                h264c_putn(k);
+                h264c_puts(" type ");
+                h264c_putn(ntype);
+                h264c_puts(" PARSE-FAILED err=");
+                h264c_putn(rc);
+                h264c_puts(" (");
+                h264c_puts(dr_err_name(rc));
+                h264c_puts(")\n");
+                failed = failed + 1;
+            }
+        }
+        k = k + 1;
+    }
+    if (h264_tr_err() != DR_OK) { h264c_puts("SUMMARY trace-oom\n"); return 1; }
+    if (file_write_all("build/h264-trace.txt", h264_tr_buf(), h264_tr_len()) < 0) {
+        h264c_puts("SUMMARY cannot-write-trace\n");
+        return 1;
+    }
+    h264c_puts("SUMMARY units=");
+    h264c_putn(k);
+    h264c_puts(" failed=");
+    h264c_putn(failed);
+    h264c_puts("\n");
+    return 0;
+}
+
+# DECODE mode: returns the process exit code (0 only when the whole stream
+# decoded with no failure or refusal).
+fn h264c_decode(buf, n): i64 {
+    var d = h264_decoder_new();
+    var s = h264_scan_init(buf, n);
+    if ((d == 0) || (s == 0)) { h264c_puts("SUMMARY oom\n"); return 1; }
+    var k = 0;
+    var frames = 0;
+    var status = DR_OK;
+    while (1) {
+        var nal = 0;
+        var nsize = 0;
+        var rc = h264_scan_next(s, &nal, &nsize);
+        if (rc == H264_NAL_END) { break; }
+        if (rc != DR_OK) {
+            h264c_puts("SCAN-FAILED err=");
+            h264c_putn(rc);
+            h264c_puts("\n");
+            status = rc;
+            break;
+        }
+        var ntype = 0;
+        if (nsize > 0) { ntype = load8(nal) & 31; }
+        rc = h264_decoder_push(d, nal, nsize);
+        if (rc != DR_OK) {
+            var why = h264_decoder_refusal(d);
+            if (why != H264_REFUSE_NONE) {
+                h264c_puts("REFUSED unit ");
+                h264c_putn(k);
+                h264c_puts(" type ");
+                h264c_putn(ntype);
+                h264c_puts(" reason ");
+                h264c_puts(h264_refusal_name(why));
+                h264c_puts("\n");
+            } else {
+                h264c_puts("FAILED unit ");
+                h264c_putn(k);
+                h264c_puts(" type ");
+                h264c_putn(ntype);
+                h264c_puts(" err=");
+                h264c_putn(rc);
+                h264c_puts(" (");
+                h264c_puts(dr_err_name(rc));
+                h264c_puts(")\n");
+            }
+            status = rc;
+            break;
+        }
+        k = k + 1;
+    }
+    h264c_puts("SUMMARY frames=");
+    h264c_putn(frames);
+    h264c_puts(" units=");
+    h264c_putn(k);
+    h264c_puts(" refusal=");
+    h264c_puts(h264_refusal_name(h264_decoder_refusal(d)));
+    h264c_puts(" err=");
+    h264c_putn(status);
+    h264c_puts("\n");
+    if (status != DR_OK) { return 1; }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    var buf = alloc(H264C_MAX_INPUT);
+    if (buf == 0) { h264c_puts("SUMMARY oom\n"); return 1; }
+    var n = file_read_all("build/h264-input.264", buf, H264C_MAX_INPUT);
+    if (n <= 0) {
+        h264c_puts("SUMMARY cannot-read-input\n");
+        return 1;
+    }
+    if (n >= H264C_MAX_INPUT) {
+        h264c_puts("SUMMARY input-too-large\n");
+        return 1;
+    }
+    if (file_exists("build/h264-input.trace")) { return h264c_trace(buf, n); }
+    return h264c_decode(buf, n);
+}
+
+var exit_code = main();
+syscall(60, exit_code);

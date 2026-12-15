@@ -1,0 +1,197 @@
+# @public — drishti H.264/AVC streaming decoder: NAL units in, pictures out.
+#
+# The 0.9.x scope (the user's decision, 2026-12-15: openh264 parity) is
+# decided HERE, when a slice activates its parameter sets: drishti decodes
+# progressive, 8-bit, 4:2:0 streams of the Constrained Baseline, Main and
+# High profiles, and refuses everything else with DR_ERR_UNSUPPORTED and a
+# REASON (h264_decoder_refusal) — interlaced coding, bit depths above 8,
+# other chroma formats (monochrome and separate colour planes included),
+# lossless macroblocks, FMO, redundant slices, SP / SI slices and data
+# partitioning (ASO joins them with the picture assembly, 0.9.0 bite 2+,
+# roadmap.md). The refusal is by feature, not by profile_idc: a stream
+# that declares a wider profile but uses only in-scope features decodes.
+#
+# What is in scope but not built yet is refused the same way with
+# H264_REFUSE_NOT_YET (0.9.0 bite 1: every slice's data — roadmap.md
+# § 0.9.x lists the batches that build it), so the conformance gate can
+# hold each stream to exactly how far the decoder gets.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on
+# src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/h264_trace.cyr,
+# src/h264_ps.cyr, src/h264_slice.cyr. Every symbol carries the h264_
+# family prefix (h264_decoder_* / h264_dec_*).
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 7.3.1 / 7.4.1 (NAL units, Table 7-1),
+# 7.4.1.2.1 (parameter-set activation), A.2 (profiles: what each tool
+# belongs to).
+#
+# H264Decoder (H264_DEC_SIZE = 64 bytes, heap):
+#   +0:  ps      — the H264PsStore
+#   +8:  err     — sticky error (DR_OK until the first failed unit)
+#   +16: refusal — H264_REFUSE_* of the refused unit (0 = none)
+#   +24: units   — NAL units pushed
+#   +32: slices  — slice NAL units parsed
+#   +40: last    — the last slice's H264SliceHdr (0 before the first)
+#   +48: reserved
+#   +56: reserved
+
+enum H264Refuse {
+    H264_REFUSE_NONE           = 0;
+    H264_REFUSE_INTERLACED     = 1;    # frame_mbs_only_flag 0: field pictures / MBAFF
+    H264_REFUSE_BIT_DEPTH      = 2;    # bit_depth_luma / chroma above 8
+    H264_REFUSE_CHROMA_FORMAT  = 3;    # chroma_format_idc other than 1 (4:2:0), or separate planes
+    H264_REFUSE_LOSSLESS       = 4;    # qpprime_y_zero_transform_bypass_flag (High 4:4:4 Predictive)
+    H264_REFUSE_FMO            = 5;    # num_slice_groups_minus1 > 0 (Baseline / Extended)
+    H264_REFUSE_ASO            = 6;    # slices of a picture out of order (Baseline / Extended)
+    H264_REFUSE_REDUNDANT      = 7;    # a redundant coded slice (redundant_pic_cnt > 0)
+    H264_REFUSE_SP_SI          = 8;    # SP / SI slices (Extended)
+    H264_REFUSE_DATA_PARTITION = 9;    # slice data partitions A / B / C (Extended)
+    H264_REFUSE_NOT_YET        = 10;   # in scope, not built yet (roadmap.md § 0.9.x)
+    H264_DEC_SIZE              = 64;   # bytes
+}
+
+fn h264_refusal_name(r): i64 {
+    if (r == H264_REFUSE_NONE)           { return "none"; }
+    if (r == H264_REFUSE_INTERLACED)     { return "interlaced"; }
+    if (r == H264_REFUSE_BIT_DEPTH)      { return "bit-depth"; }
+    if (r == H264_REFUSE_CHROMA_FORMAT)  { return "chroma-format"; }
+    if (r == H264_REFUSE_LOSSLESS)       { return "lossless"; }
+    if (r == H264_REFUSE_FMO)            { return "fmo"; }
+    if (r == H264_REFUSE_ASO)            { return "aso"; }
+    if (r == H264_REFUSE_REDUNDANT)      { return "redundant"; }
+    if (r == H264_REFUSE_SP_SI)          { return "sp-si"; }
+    if (r == H264_REFUSE_DATA_PARTITION) { return "data-partition"; }
+    if (r == H264_REFUSE_NOT_YET)        { return "not-yet"; }
+    return "unknown";
+}
+
+fn h264_decoder_new(): i64 {
+    var d = dr_alloc_keep(H264_DEC_SIZE);
+    if (d == 0) { return 0; }
+    dr_fill(d, 0, H264_DEC_SIZE);
+    var st = 0;
+    dr_persist_begin();
+    st = h264_ps_store_new();
+    dr_persist_end();
+    if (st == 0) { return 0; }
+    store64(d, st);
+    return d;
+}
+
+fn h264_decoder_err(d): i64 { return load64(d + 8); }
+fn h264_decoder_refusal(d): i64 { return load64(d + 16); }
+fn h264_decoder_units(d): i64 { return load64(d + 24); }
+fn h264_decoder_slices(d): i64 { return load64(d + 32); }
+fn h264_decoder_last_slice(d): i64 { return load64(d + 40); }
+fn h264_decoder_ps(d): i64 { return load64(d); }
+
+fn h264_dec_fail(d, code): i64 {
+    if (load64(d + 8) == DR_OK) { store64(d + 8, code); }
+    return load64(d + 8);
+}
+
+fn h264_dec_refuse(d, reason): i64 {
+    if (load64(d + 8) == DR_OK) {
+        store64(d + 16, reason);
+        store64(d + 8, DR_ERR_UNSUPPORTED);
+    }
+    return load64(d + 8);
+}
+
+# The scope check at activation: the refusal reason for a slice of this
+# header under these parameter sets, or H264_REFUSE_NONE.
+fn h264_dec_scope(sps, pps, sh): i64 {
+    if (h264_sps_frame_mbs_only(sps) == 0) { return H264_REFUSE_INTERLACED; }
+    # (separate_colour_plane_flag exists only at chroma_format_idc 3, so this refuses it too)
+    if (h264_sps_chroma_format_idc(sps) != 1) { return H264_REFUSE_CHROMA_FORMAT; }
+    if ((h264_sps_bit_depth_luma_minus8(sps) != 0) || (h264_sps_bit_depth_chroma_minus8(sps) != 0)) {
+        return H264_REFUSE_BIT_DEPTH;
+    }
+    if (h264_sps_qpprime_flag(sps) != 0) { return H264_REFUSE_LOSSLESS; }
+    if (h264_pps_num_slice_groups_minus1(pps) > 0) { return H264_REFUSE_FMO; }
+    if (h264_sh_redundant_pic_cnt(sh) > 0) { return H264_REFUSE_REDUNDANT; }
+    var t = h264_sh_type(sh);
+    if ((t == H264_SLICE_SP) || (t == H264_SLICE_SI)) { return H264_REFUSE_SP_SI; }
+    return H264_REFUSE_NONE;
+}
+
+# Push one NAL unit: nal[0..len) is the header byte and its payload, emulation
+# prevention bytes still in (what h264_scan_next yields). Returns DR_OK, or the
+# decoder's sticky error: once a unit fails or is refused, every later push
+# returns the same code (h264_decoder_refusal says why a refusal happened).
+#   SPS / PPS        — parsed and kept (7.4.1.2.1); a parse error fails the unit
+#   slices (1, 5)    — the header parsed, the scope checked, then (bite 1)
+#                      H264_REFUSE_NOT_YET for the slice data
+#   partitions 2-4   — H264_REFUSE_DATA_PARTITION
+#   everything else  — ignored: SEI, AUD, end of sequence / stream, filler,
+#                      SPS extension and auxiliary slices (7.4.1.2.3: a decoder
+#                      may ignore them), and the MVC / SVC extension units
+#                      (14, 15, 20, 21) a base-spec decoder skips
+fn h264_decoder_push(d, nal, len): i64 {
+    var err = load64(d + 8);
+    if (err != DR_OK) { return err; }
+    store64(d + 24, load64(d + 24) + 1);
+    var ref_idc = 0;
+    var ntype = 0;
+    var rc = h264_nal_hdr_parse(nal, len, &ref_idc, &ntype);
+    if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+    var keep = 0;
+    if ((ntype == H264_NAL_SPS) || (ntype == H264_NAL_PPS)) { keep = 1; }
+    if ((ntype == H264_NAL_SLICE) || (ntype == H264_NAL_IDR)) { keep = 2; }
+    if ((ntype >= H264_NAL_DPA) && (ntype <= H264_NAL_DPC)) {
+        return h264_dec_refuse(d, H264_REFUSE_DATA_PARTITION);
+    }
+    if (keep == 0) { return DR_OK; }
+
+    var rb = 0;
+    var rlen = 0;
+    # parameter sets outlive any picture: parsed into persistent memory
+    if (keep == 1) { dr_persist_begin(); }
+    rc = h264_rbsp_extract(nal + 1, len - 1, &rb, &rlen);
+    if (rc != DR_OK) {
+        if (keep == 1) { dr_persist_end(); }
+        return h264_dec_fail(d, rc);
+    }
+    var st = load64(d);
+    if (ntype == H264_NAL_SPS) {
+        rc = h264_ps_store_add_sps(st, rb, rlen);
+        dr_persist_end();
+        if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+        return DR_OK;
+    }
+    if (ntype == H264_NAL_PPS) {
+        rc = h264_ps_store_add_pps(st, rb, rlen);
+        dr_persist_end();
+        if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+        return DR_OK;
+    }
+    var br = dr_br_init(rb, rlen);
+    if (br == 0) { return h264_dec_fail(d, DR_ERR_OOM); }
+    var e = 0;
+    var sh = h264_slice_header_parse(br, ntype, ref_idc, st, &e);
+    if (sh == 0) { return h264_dec_fail(d, e); }
+    store64(d + 32, load64(d + 32) + 1);
+    store64(d + 40, sh);
+    var pps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
+    var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
+    var why = h264_dec_scope(sps, pps, sh);
+    if (why != H264_REFUSE_NONE) { return h264_dec_refuse(d, why); }
+    return h264_dec_refuse(d, H264_REFUSE_NOT_YET);
+}
+
+# Push every NAL unit of an Annex-B byte stream buf[0..len) in order. Returns
+# DR_OK, the scan's error, or the decoder's sticky error.
+fn h264_decoder_push_annexb(d, buf, len): i64 {
+    var s = h264_scan_init(buf, len);
+    if (s == 0) { return h264_dec_fail(d, DR_ERR_OOM); }
+    while (1) {
+        var nal = 0;
+        var nsize = 0;
+        var rc = h264_scan_next(s, &nal, &nsize);
+        if (rc == H264_NAL_END) { return load64(d + 8); }
+        if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+        rc = h264_decoder_push(d, nal, nsize);
+        if (rc != DR_OK) { return rc; }
+    }
+    return DR_OK;
+}

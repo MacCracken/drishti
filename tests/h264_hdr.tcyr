@@ -1,0 +1,2157 @@
+# tests/h264_hdr.tcyr — H.264/AVC header layer, 0.9.0: the SPS branches the
+# baseline did not parse (pic_order_cnt_type 1, VUI with HRD, stored scaling
+# lists), the PPS slice group syntax and High tail with more_rbsp_data(), the
+# parameter-set store, slice_header() in full with ref_pic_list_modification,
+# pred_weight_table and dec_ref_pic_marking (every branch, every 7.4.3 range),
+# the decoder's scope refusals, and the syntax trace.
+#
+# Every vector is built with the core bit writer (dr_bw_* / dr_ue_write /
+# dr_se_write, cross-checked against hand-packed bytes in tests/h264.tcyr and
+# tests/bits.tcyr) and every field is commented with its syntax element. The
+# known answers are the spec's: values as written, inferred values per 7.4.3 /
+# 7.4.3.2 / E.2.1, ranges per 7.4.2.1.1 / 7.4.2.2 / 7.4.3. The independent check
+# of the same parsers on real streams is scripts/conformance-h264.py's trace
+# section (JM's traces of the JVT vectors).
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 7.2, 7.3.2.1.1, 7.3.2.1.1.1, 7.3.2.2, 7.3.3,
+# 7.3.3.1-7.3.3.3, 7.4.2.1.1, 7.4.2.2, 7.4.3, 7.4.3.1-7.4.3.3, E.1.1, E.1.2,
+# E.2.1, Table 7-6.
+include "src/main.cyr"
+
+# ================================================================
+# Fixtures
+# ================================================================
+
+# 1 when a[0..n) == b[0..n) (no strncmp in the stdlib)
+fn fx_strneq(a, b, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn fx_streq(a, b): i64 {
+    if (strlen(a) != strlen(b)) { return 0; }
+    return fx_strneq(a, b, strlen(a));
+}
+
+fn fx_take(bw, out_len): i64 {
+    dr_bw_put_bit(bw, 1);   # rbsp_stop_one_bit, then zero padding
+    var n = dr_bw_flush(bw);
+    store64(out_len, n);
+    return dr_bw_buf(bw);
+}
+
+# A Baseline-style SPS: profile_idc `profile` (the High branch written when
+# it selects it: chroma_format_idc `cfi`, bit depths `depth_m8`, `qpprime`, no
+# scaling matrix), seq_parameter_set_id `id`, log2_max_frame_num_minus4 0
+# (frame_num u(4)), pic_order_cnt_type `poc` (type 0: lsb minus4 2, so
+# pic_order_cnt_lsb u(6); type 1: always_zero `az`, offsets 0 / 0, an empty
+# cycle), max_num_ref_frames 2, (w_m1 + 1) x (h_m1 + 1) map units,
+# frame_mbs_only_flag `fmbs` (mbaff `mbaff` when 0), direct_8x8 1, no
+# cropping, no VUI. For a 4:4:4 cfi, separate_colour_plane_flag is `sep`.
+fn fx_sps(profile, id, cfi, sep, depth_m8, qpprime, poc, az, w_m1, h_m1, fmbs, mbaff, out_len): i64 {
+    var bw = dr_bw_init(64);
+    dr_bw_put_bits(bw, profile, 8);   # profile_idc
+    dr_bw_put_bits(bw, 0, 8);         # constraint_set0..5_flag, reserved_zero_2bits
+    dr_bw_put_bits(bw, 30, 8);        # level_idc 30
+    dr_ue_write(bw, id);              # seq_parameter_set_id
+    if (h264_ps_is_high_profile(profile)) {
+        dr_ue_write(bw, cfi);         # chroma_format_idc
+        if (cfi == 3) { dr_bw_put_bit(bw, sep); }   # separate_colour_plane_flag
+        dr_ue_write(bw, depth_m8);    # bit_depth_luma_minus8
+        dr_ue_write(bw, depth_m8);    # bit_depth_chroma_minus8
+        dr_bw_put_bit(bw, qpprime);   # qpprime_y_zero_transform_bypass_flag
+        dr_bw_put_bit(bw, 0);         # seq_scaling_matrix_present_flag
+    }
+    dr_ue_write(bw, 0);               # log2_max_frame_num_minus4: frame_num is u(4)
+    dr_ue_write(bw, poc);             # pic_order_cnt_type
+    if (poc == 0) { dr_ue_write(bw, 2); }   # log2_max_pic_order_cnt_lsb_minus4: lsb is u(6)
+    if (poc == 1) {
+        dr_bw_put_bit(bw, az);        # delta_pic_order_always_zero_flag
+        dr_se_write(bw, 0);           # offset_for_non_ref_pic
+        dr_se_write(bw, 0);           # offset_for_top_to_bottom_field
+        dr_ue_write(bw, 0);           # num_ref_frames_in_pic_order_cnt_cycle
+    }
+    dr_ue_write(bw, 2);               # max_num_ref_frames
+    dr_bw_put_bit(bw, 0);             # gaps_in_frame_num_value_allowed_flag
+    dr_ue_write(bw, w_m1);            # pic_width_in_mbs_minus1
+    dr_ue_write(bw, h_m1);            # pic_height_in_map_units_minus1
+    dr_bw_put_bit(bw, fmbs);          # frame_mbs_only_flag
+    if (fmbs == 0) { dr_bw_put_bit(bw, mbaff); }   # mb_adaptive_frame_field_flag
+    dr_bw_put_bit(bw, 1);             # direct_8x8_inference_flag
+    dr_bw_put_bit(bw, 0);             # frame_cropping_flag
+    dr_bw_put_bit(bw, 0);             # vui_parameters_present_flag
+    return fx_take(bw, out_len);
+}
+
+fn fx_sps_simple(id, out_len): i64 {
+    # Baseline, QCIF (11 x 9 MBs), poc type 0
+    return fx_sps(66, id, 1, 0, 0, 0, 0, 0, 10, 8, 1, 0, out_len);
+}
+
+# A PPS: pic_parameter_set_id `id` -> seq_parameter_set_id `sps_id`, CAVLC,
+# bottom_field_pic_order_in_frame_present_flag `bfp`, one slice group,
+# num_ref_idx_l0/l1_default_active_minus1 2 / 0, weighted_pred_flag `wp`,
+# weighted_bipred_idc `wbi`, pic_init_qp_minus26 -4, pic_init_qs_minus26 0,
+# chroma_qp_index_offset 0, deblocking_filter_control_present_flag 1,
+# constrained_intra_pred_flag 0, redundant_pic_cnt_present_flag `red`.
+fn fx_pps(id, sps_id, bfp, wp, wbi, red, out_len): i64 {
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, id);              # pic_parameter_set_id
+    dr_ue_write(bw, sps_id);          # seq_parameter_set_id
+    dr_bw_put_bit(bw, 0);             # entropy_coding_mode_flag: CAVLC
+    dr_bw_put_bit(bw, bfp);           # bottom_field_pic_order_in_frame_present_flag
+    dr_ue_write(bw, 0);               # num_slice_groups_minus1
+    dr_ue_write(bw, 2);               # num_ref_idx_l0_default_active_minus1
+    dr_ue_write(bw, 0);               # num_ref_idx_l1_default_active_minus1
+    dr_bw_put_bit(bw, wp);            # weighted_pred_flag
+    dr_bw_put_bits(bw, wbi, 2);       # weighted_bipred_idc
+    dr_se_write(bw, -4);              # pic_init_qp_minus26: 22
+    dr_se_write(bw, 0);               # pic_init_qs_minus26
+    dr_se_write(bw, 0);               # chroma_qp_index_offset
+    dr_bw_put_bit(bw, 1);             # deblocking_filter_control_present_flag
+    dr_bw_put_bit(bw, 0);             # constrained_intra_pred_flag
+    dr_bw_put_bit(bw, red);           # redundant_pic_cnt_present_flag
+    return fx_take(bw, out_len);
+}
+
+fn fx_store_add_sps(st, rbsp, len): i64 { return h264_ps_store_add_sps(st, rbsp, len); }
+
+# A store holding the simple SPS 0 and PPS 3 (bfp 1, no weights, no redundancy).
+fn fx_store(): i64 {
+    var st = h264_ps_store_new();
+    var n = 0;
+    var b = fx_sps_simple(0, &n);
+    h264_ps_store_add_sps(st, b, n);
+    b = fx_pps(3, 0, 1, 0, 0, 0, &n);
+    h264_ps_store_add_pps(st, b, n);
+    return st;
+}
+
+# Parse a slice header written into `bw`; returns the record (0 on error, the
+# code at *out_err), and the bits the writer holds before the stop bit at *out_bits.
+fn fx_parse_sh(bw, ntype, ref_idc, st, out_err, out_bits): i64 {
+    store64(out_bits, dr_bw_bit_pos(bw));
+    var n = 0;
+    var b = fx_take(bw, &n);
+    var br = dr_br_init(b, n);
+    return h264_slice_header_parse(br, ntype, ref_idc, st, out_err);
+}
+
+# A NAL unit (header byte + payload with emulation prevention) for rbsp[0..len).
+fn fx_nal(ref_idc, ntype, rbsp, len, out_len): i64 {
+    var eb = 0;
+    var el = 0;
+    h264_epb_insert(rbsp, len, &eb, &el);
+    var nal = alloc(el + 1);
+    store8(nal, (ref_idc << 5) | ntype);
+    var i = 0;
+    while (i < el) { store8(nal + 1 + i, load8(eb + i)); i = i + 1; }
+    store64(out_len, el + 1);
+    return nal;
+}
+
+# ================================================================
+# SPS: pic_order_cnt_type 1 (7.3.2.1.1) — the cycle, its sum (7-12), its range
+# ================================================================
+fn fx_sps_poc1(ncycle, o0, o1, o2, out_len): i64 {
+    var bw = dr_bw_init(64);
+    dr_bw_put_bits(bw, 77, 8);        # profile_idc 77 (Main)
+    dr_bw_put_bits(bw, 0, 8);         # constraint flags
+    dr_bw_put_bits(bw, 30, 8);        # level_idc
+    dr_ue_write(bw, 5);               # seq_parameter_set_id 5
+    dr_ue_write(bw, 1);               # log2_max_frame_num_minus4 1
+    dr_ue_write(bw, 1);               # pic_order_cnt_type 1
+    dr_bw_put_bit(bw, 0);             # delta_pic_order_always_zero_flag 0
+    dr_se_write(bw, -2);              # offset_for_non_ref_pic -2
+    dr_se_write(bw, 7);               # offset_for_top_to_bottom_field 7
+    dr_ue_write(bw, ncycle);          # num_ref_frames_in_pic_order_cnt_cycle
+    if (ncycle > 0) { dr_se_write(bw, o0); }   # offset_for_ref_frame[ 0 ]
+    if (ncycle > 1) { dr_se_write(bw, o1); }   # offset_for_ref_frame[ 1 ]
+    if (ncycle > 2) { dr_se_write(bw, o2); }   # offset_for_ref_frame[ 2 ]
+    var i = 3;
+    while (i < ncycle) { dr_se_write(bw, 1); i = i + 1; }   # offset_for_ref_frame[ i ] = 1
+    dr_ue_write(bw, 3);               # max_num_ref_frames 3
+    dr_bw_put_bit(bw, 0);             # gaps flag
+    dr_ue_write(bw, 10);              # width 11 MBs
+    dr_ue_write(bw, 8);               # height 9 MBs
+    dr_bw_put_bit(bw, 1);             # frame_mbs_only_flag
+    dr_bw_put_bit(bw, 0);             # direct_8x8_inference_flag
+    dr_bw_put_bit(bw, 0);             # frame_cropping_flag
+    dr_bw_put_bit(bw, 0);             # vui_parameters_present_flag
+    return fx_take(bw, out_len);
+}
+
+fn test_sps_poc1() {
+    var n = 0;
+    var e = 0;
+    var b = fx_sps_poc1(3, 4, -9, 2147483647, &n);
+    var sps = h264_sps_parse(b, n, &e);
+    assert(sps != 0, "poc type 1 parses");
+    assert_eq(e, DR_OK, "poc type 1: no error");
+    assert_eq(h264_sps_id(sps), 5, "poc1 sps id");
+    assert_eq(h264_sps_pic_order_cnt_type(sps), 1, "poc type 1");
+    assert_eq(h264_sps_delta_poc_always_zero(sps), 0, "always_zero 0");
+    assert_eq(h264_sps_offset_for_non_ref_pic(sps), -2, "offset_for_non_ref_pic -2");
+    assert_eq(h264_sps_offset_for_top_to_bottom_field(sps), 7, "offset_for_top_to_bottom_field 7");
+    assert_eq(h264_sps_poc_cycle_length(sps), 3, "cycle of 3");
+    assert_eq(h264_sps_offset_for_ref_frame(sps, 0), 4, "offset_for_ref_frame[0]");
+    assert_eq(h264_sps_offset_for_ref_frame(sps, 1), -9, "offset_for_ref_frame[1]");
+    assert_eq(h264_sps_offset_for_ref_frame(sps, 2), 2147483647, "offset_for_ref_frame[2] = 2^31 - 1");
+    # ExpectedDeltaPerPicOrderCntCycle (7-12) = 4 - 9 + 2^31 - 1
+    assert_eq(h264_sps_expected_delta_per_poc_cycle(sps), 2147483642, "expected delta per cycle");
+    assert_eq(h264_sps_max_num_ref_frames(sps), 3, "fields after the cycle read in step");
+    assert_eq(h264_sps_width(sps), 176, "width after the cycle");
+    assert_eq(h264_sps_log2_max_poc_lsb_minus4(sps), 0, "no lsb field for type 1");
+    # The largest cycle, 255 entries, parses; 256 is past 7.4.2.1.1's range.
+    b = fx_sps_poc1(255, 1, 1, 1, &n);
+    sps = h264_sps_parse(b, n, &e);
+    assert(sps != 0, "cycle of 255 parses");
+    assert_eq(h264_sps_expected_delta_per_poc_cycle(sps), 255, "255 ones sum to 255");
+    b = fx_sps_poc1(256, 1, 1, 1, &n);
+    assert_eq(h264_sps_parse(b, n, &e), 0, "cycle of 256 rejected");
+    assert_eq(e, H264_ERR_BAD_SPS, "cycle of 256 -> bad sps");
+    # An empty cycle has no array and a zero sum.
+    b = fx_sps_poc1(0, 0, 0, 0, &n);
+    sps = h264_sps_parse(b, n, &e);
+    assert(sps != 0, "empty cycle parses");
+    assert_eq(h264_sps_expected_delta_per_poc_cycle(sps), 0, "empty cycle sums to 0");
+    # Cut inside the cycle: truncated.
+    b = fx_sps_poc1(3, 4, -9, 5, &n);
+    assert_eq(h264_sps_parse(b, 12, &e), 0, "cut inside the cycle rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "cut inside the cycle -> truncated");
+    # Every other SPS has the type 1 fields zero (not stale).
+    b = fx_sps_simple(0, &n);
+    sps = h264_sps_parse(b, n, &e);
+    assert_eq(h264_sps_poc_cycle_length(sps), 0, "poc type 0: no cycle");
+    assert_eq(h264_sps_offset_for_non_ref_pic(sps), 0, "poc type 0: offset 0");
+    return 0;
+}
+
+# ================================================================
+# SPS: VUI and HRD (E.1.1, E.1.2), E.2.1 defaults and ranges
+# ================================================================
+# The simple SPS's fields with vui_parameters_present_flag 1, then a VUI:
+# aspect_ratio_idc 255 (Extended_SAR) 64:45, overscan 1/0, video_format 5,
+# full range 1, colour 9 / 16 / 9, chroma loc 1 / 2, timing 1001 / 60000 /
+# fixed 1, NAL HRD with cpb_cnt_minus1 `cpb` (each entry bit rate 1000,
+# size 2000, cbr 1), no VCL HRD, low_delay 0, pic_struct 1, bitstream
+# restriction with reorder `reorder` and max_dec `maxdec`.
+fn fx_sps_vui(cpb, reorder, maxdec, out_len): i64 {
+    var bw = dr_bw_init(128);
+    dr_bw_put_bits(bw, 66, 8);        # profile_idc
+    dr_bw_put_bits(bw, 0, 8);         # constraint flags
+    dr_bw_put_bits(bw, 30, 8);        # level_idc
+    dr_ue_write(bw, 1);               # seq_parameter_set_id 1
+    dr_ue_write(bw, 0);               # log2_max_frame_num_minus4
+    dr_ue_write(bw, 2);               # pic_order_cnt_type 2
+    dr_ue_write(bw, 2);               # max_num_ref_frames 2
+    dr_bw_put_bit(bw, 0);             # gaps
+    dr_ue_write(bw, 10);              # width 11 MBs
+    dr_ue_write(bw, 8);               # height 9 MBs
+    dr_bw_put_bit(bw, 1);             # frame_mbs_only_flag
+    dr_bw_put_bit(bw, 1);             # direct_8x8_inference_flag
+    dr_bw_put_bit(bw, 0);             # frame_cropping_flag
+    dr_bw_put_bit(bw, 1);             # vui_parameters_present_flag
+    dr_bw_put_bit(bw, 1);             # aspect_ratio_info_present_flag
+    dr_bw_put_bits(bw, 255, 8);       # aspect_ratio_idc: Extended_SAR
+    dr_bw_put_bits(bw, 64, 16);       # sar_width
+    dr_bw_put_bits(bw, 45, 16);       # sar_height
+    dr_bw_put_bit(bw, 1);             # overscan_info_present_flag
+    dr_bw_put_bit(bw, 0);             # overscan_appropriate_flag
+    dr_bw_put_bit(bw, 1);             # video_signal_type_present_flag
+    dr_bw_put_bits(bw, 5, 3);         # video_format
+    dr_bw_put_bit(bw, 1);             # video_full_range_flag
+    dr_bw_put_bit(bw, 1);             # colour_description_present_flag
+    dr_bw_put_bits(bw, 9, 8);         # colour_primaries
+    dr_bw_put_bits(bw, 16, 8);        # transfer_characteristics
+    dr_bw_put_bits(bw, 9, 8);         # matrix_coefficients
+    dr_bw_put_bit(bw, 1);             # chroma_loc_info_present_flag
+    dr_ue_write(bw, 1);               # chroma_sample_loc_type_top_field
+    dr_ue_write(bw, 2);               # chroma_sample_loc_type_bottom_field
+    dr_bw_put_bit(bw, 1);             # timing_info_present_flag
+    dr_bw_put_bits(bw, 1001, 32);     # num_units_in_tick
+    dr_bw_put_bits(bw, 60000, 32);    # time_scale
+    dr_bw_put_bit(bw, 1);             # fixed_frame_rate_flag
+    dr_bw_put_bit(bw, 1);             # nal_hrd_parameters_present_flag
+    dr_ue_write(bw, cpb);             # cpb_cnt_minus1
+    dr_bw_put_bits(bw, 3, 4);         # bit_rate_scale
+    dr_bw_put_bits(bw, 4, 4);         # cpb_size_scale
+    var i = 0;
+    while ((i <= cpb) && (i < 33)) {
+        dr_ue_write(bw, 1000);        # bit_rate_value_minus1
+        dr_ue_write(bw, 2000);        # cpb_size_value_minus1
+        dr_bw_put_bit(bw, 1);         # cbr_flag
+        i = i + 1;
+    }
+    dr_bw_put_bits(bw, 23, 5);        # initial_cpb_removal_delay_length_minus1
+    dr_bw_put_bits(bw, 23, 5);        # cpb_removal_delay_length_minus1
+    dr_bw_put_bits(bw, 23, 5);        # dpb_output_delay_length_minus1
+    dr_bw_put_bits(bw, 24, 5);        # time_offset_length
+    dr_bw_put_bit(bw, 0);             # vcl_hrd_parameters_present_flag
+    dr_bw_put_bit(bw, 0);             # low_delay_hrd_flag (an HRD is present)
+    dr_bw_put_bit(bw, 1);             # pic_struct_present_flag
+    dr_bw_put_bit(bw, 1);             # bitstream_restriction_flag
+    dr_bw_put_bit(bw, 1);             # motion_vectors_over_pic_boundaries_flag
+    dr_ue_write(bw, 2);               # max_bytes_per_pic_denom
+    dr_ue_write(bw, 1);               # max_bits_per_mb_denom
+    dr_ue_write(bw, 15);              # log2_max_mv_length_horizontal
+    dr_ue_write(bw, 14);              # log2_max_mv_length_vertical
+    dr_ue_write(bw, reorder);         # max_num_reorder_frames
+    dr_ue_write(bw, maxdec);          # max_dec_frame_buffering
+    return fx_take(bw, out_len);
+}
+
+fn test_sps_vui() {
+    var n = 0;
+    var e = 0;
+    var b = fx_sps_vui(1, 2, 4, &n);
+    var sps = h264_sps_parse(b, n, &e);
+    assert(sps != 0, "VUI SPS parses");
+    assert_eq(e, DR_OK, "VUI: no error");
+    assert_eq(h264_sps_vui_flag(sps), 1, "vui flag");
+    assert_eq(h264_sps_aspect_ratio_idc(sps), 255, "Extended_SAR");
+    assert_eq(h264_sps_sar_width(sps), 64, "sar_width 64");
+    assert_eq(h264_sps_sar_height(sps), 45, "sar_height 45");
+    assert_eq(h264_sps_video_full_range(sps), 1, "full range");
+    assert_eq(h264_sps_colour_primaries(sps), 9, "colour primaries 9");
+    assert_eq(h264_sps_transfer_characteristics(sps), 16, "transfer 16");
+    assert_eq(h264_sps_matrix_coefficients(sps), 9, "matrix 9");
+    assert_eq(h264_sps_timing_info_flag(sps), 1, "timing info");
+    assert_eq(h264_sps_num_units_in_tick(sps), 1001, "num_units_in_tick 1001");
+    assert_eq(h264_sps_time_scale(sps), 60000, "time_scale 60000");
+    assert_eq(h264_sps_fixed_frame_rate(sps), 1, "fixed frame rate");
+    assert_eq(h264_sps_nal_hrd_flag(sps), 1, "nal hrd present");
+    assert_eq(h264_sps_vcl_hrd_flag(sps), 0, "vcl hrd absent");
+    assert_eq(h264_sps_pic_struct_present(sps), 1, "pic_struct present");
+    assert_eq(h264_sps_bitstream_restriction(sps), 1, "bitstream restriction");
+    assert_eq(h264_sps_max_num_reorder_frames(sps), 2, "reorder 2");
+    assert_eq(h264_sps_max_dec_frame_buffering(sps), 4, "max dec 4");
+    # Without the VUI, E.2.1's defaults: unspecified colour (2), reorder and
+    # max_dec inferred later (-1 here).
+    b = fx_sps_simple(0, &n);
+    sps = h264_sps_parse(b, n, &e);
+    assert_eq(h264_sps_colour_primaries(sps), 2, "default colour primaries 2");
+    assert_eq(h264_sps_transfer_characteristics(sps), 2, "default transfer 2");
+    assert_eq(h264_sps_matrix_coefficients(sps), 2, "default matrix 2");
+    assert_eq(h264_sps_max_num_reorder_frames(sps), -1, "default reorder: inferred");
+    assert_eq(h264_sps_max_dec_frame_buffering(sps), -1, "default max dec: inferred");
+    assert_eq(h264_sps_aspect_ratio_idc(sps), 0, "default aspect 0");
+    # cpb_cnt_minus1 31 parses (32 entries); 32 is past E.2.2's range.
+    b = fx_sps_vui(31, 2, 4, &n);
+    assert(h264_sps_parse(b, n, &e) != 0, "cpb_cnt_minus1 31 parses");
+    b = fx_sps_vui(32, 2, 4, &n);
+    assert_eq(h264_sps_parse(b, n, &e), 0, "cpb_cnt_minus1 32 rejected");
+    assert_eq(e, H264_ERR_BAD_SPS, "cpb_cnt_minus1 32 -> bad sps");
+    # 16 is the most either count may be (MaxDpbFrames).
+    b = fx_sps_vui(0, 16, 16, &n);
+    assert(h264_sps_parse(b, n, &e) != 0, "reorder 16 / max dec 16 parse");
+    b = fx_sps_vui(0, 17, 16, &n);
+    assert_eq(h264_sps_parse(b, n, &e), 0, "reorder 17 rejected");
+    assert_eq(e, H264_ERR_BAD_SPS, "reorder 17 -> bad sps");
+    b = fx_sps_vui(0, 2, 17, &n);
+    assert_eq(h264_sps_parse(b, n, &e), 0, "max dec 17 rejected");
+    assert_eq(e, H264_ERR_BAD_SPS, "max dec 17 -> bad sps");
+    # Not enforced (neither ffmpeg nor openh264 refuses): reorder above max dec,
+    # max dec below max_num_ref_frames (2).
+    b = fx_sps_vui(0, 3, 1, &n);
+    sps = h264_sps_parse(b, n, &e);
+    assert(sps != 0, "reorder 3 > max dec 1 < refs 2 still parses");
+    assert_eq(h264_sps_max_dec_frame_buffering(sps), 1, "max dec kept as coded");
+    # A VUI cut short: truncated.
+    b = fx_sps_vui(1, 2, 4, &n);
+    assert_eq(h264_sps_parse(b, n - 3, &e), 0, "VUI cut short rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "VUI cut short -> truncated");
+    return 0;
+}
+
+# ================================================================
+# Scaling lists stored as coded (7.3.2.1.1.1)
+# ================================================================
+fn test_sps_scaling_lists() {
+    var bw = dr_bw_init(256);
+    dr_bw_put_bits(bw, 100, 8);       # profile_idc 100 (High)
+    dr_bw_put_bits(bw, 0, 8);         # constraint flags
+    dr_bw_put_bits(bw, 40, 8);        # level_idc
+    dr_ue_write(bw, 0);               # seq_parameter_set_id
+    dr_ue_write(bw, 1);               # chroma_format_idc 1
+    dr_ue_write(bw, 0);               # bit_depth_luma_minus8
+    dr_ue_write(bw, 0);               # bit_depth_chroma_minus8
+    dr_bw_put_bit(bw, 0);             # qpprime flag
+    dr_bw_put_bit(bw, 1);             # seq_scaling_matrix_present_flag
+    # list 0 (4x4) present: deltas +8, -4, then 14 x +1.
+    #   j=0: next = (8 + 8) % 256 = 16  -> list[0] = 16
+    #   j=1: next = (16 - 4) = 12       -> list[1] = 12
+    #   j=2..15: next = 13 .. 26        -> list[j] = 11 + j
+    dr_bw_put_bit(bw, 1);             # seq_scaling_list_present_flag[0]
+    dr_se_write(bw, 8);
+    dr_se_write(bw, -4);
+    var j = 2;
+    while (j < 16) { dr_se_write(bw, 1); j = j + 1; }
+    # list 1 (4x4) present: delta -8 at j = 0 -> nextScale 0 =
+    # useDefaultScalingMatrix; list[j] = lastScale = 8 throughout.
+    dr_bw_put_bit(bw, 1);             # seq_scaling_list_present_flag[1]
+    dr_se_write(bw, -8);
+    # list 2 (4x4) present: delta +2 (next 10), then delta -10 -> nextScale 0
+    # at j = 1: the rest repeat lastScale 10, and it is NOT a default list.
+    dr_bw_put_bit(bw, 1);             # seq_scaling_list_present_flag[2]
+    dr_se_write(bw, 2);
+    dr_se_write(bw, -10);
+    dr_bw_put_bit(bw, 0);             # list 3 absent
+    dr_bw_put_bit(bw, 0);             # list 4 absent
+    dr_bw_put_bit(bw, 0);             # list 5 absent
+    # list 6 (8x8, Intra Y) present: delta +120 -> 128; then -128 -> 0 at j = 1:
+    # every entry 128 (wrap check: (8 + 120 + 256) % 256 = 128).
+    dr_bw_put_bit(bw, 1);             # seq_scaling_list_present_flag[6]
+    dr_se_write(bw, 120);
+    dr_se_write(bw, -128);
+    # list 7 (8x8) present: delta +127 -> 135; delta +127 -> (135 + 127) % 256 = 6;
+    # then -6 -> 0: entries 135, 6, 6, ...
+    dr_bw_put_bit(bw, 1);             # seq_scaling_list_present_flag[7]
+    dr_se_write(bw, 127);
+    dr_se_write(bw, 127);
+    dr_se_write(bw, -6);
+    dr_ue_write(bw, 0);               # log2_max_frame_num_minus4
+    dr_ue_write(bw, 2);               # pic_order_cnt_type 2
+    dr_ue_write(bw, 1);               # max_num_ref_frames
+    dr_bw_put_bit(bw, 0);             # gaps
+    dr_ue_write(bw, 10);              # width
+    dr_ue_write(bw, 8);               # height
+    dr_bw_put_bit(bw, 1);             # frame_mbs_only_flag
+    dr_bw_put_bit(bw, 1);             # direct_8x8_inference_flag
+    dr_bw_put_bit(bw, 0);             # cropping
+    dr_bw_put_bit(bw, 0);             # vui
+    var n = 0;
+    var b = fx_take(bw, &n);
+    var e = 0;
+    var sps = h264_sps_parse(b, n, &e);
+    assert(sps != 0, "scaling-list SPS parses");
+    var sc = h264_sps_scaling(sps);
+    assert(sc != 0, "scaling lists kept");
+    assert_eq(h264_scaling_present_mask(sc), 0xC7, "present: lists 0, 1, 2, 6, 7");
+    assert_eq(h264_scaling_default_mask(sc), 0x02, "use-default: list 1 only");
+    assert_eq(h264_scaling_4x4(sc, 0, 0), 16, "list 0 [0] = 16");
+    assert_eq(h264_scaling_4x4(sc, 0, 1), 12, "list 0 [1] = 12");
+    assert_eq(h264_scaling_4x4(sc, 0, 2), 13, "list 0 [2] = 13");
+    assert_eq(h264_scaling_4x4(sc, 0, 15), 26, "list 0 [15] = 26");
+    assert_eq(h264_scaling_4x4(sc, 1, 0), 8, "list 1 [0] = lastScale 8");
+    assert_eq(h264_scaling_4x4(sc, 1, 15), 8, "list 1 [15] = 8");
+    assert_eq(h264_scaling_4x4(sc, 2, 0), 10, "list 2 [0] = 10");
+    assert_eq(h264_scaling_4x4(sc, 2, 1), 10, "list 2 [1] repeats 10");
+    assert_eq(h264_scaling_4x4(sc, 2, 15), 10, "list 2 [15] = 10");
+    assert_eq(h264_scaling_4x4(sc, 3, 0), 0, "list 3 absent: zero");
+    assert_eq(h264_scaling_8x8(sc, 0, 0), 128, "8x8 list 0 [0] = 128");
+    assert_eq(h264_scaling_8x8(sc, 0, 63), 128, "8x8 list 0 [63] = 128");
+    assert_eq(h264_scaling_8x8(sc, 1, 0), 135, "8x8 list 1 [0] = 135");
+    assert_eq(h264_scaling_8x8(sc, 1, 1), 6, "8x8 list 1 [1] = 6 (wrapped)");
+    assert_eq(h264_scaling_8x8(sc, 1, 63), 6, "8x8 list 1 [63] = 6");
+    assert_eq(h264_sps_width(sps), 176, "fields after the lists in step");
+    # delta_scale 128 is past [-128, 127].
+    bw = dr_bw_init(64);
+    dr_bw_put_bits(bw, 100, 8);
+    dr_bw_put_bits(bw, 0, 8);
+    dr_bw_put_bits(bw, 40, 8);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 1);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 1);             # seq_scaling_matrix_present_flag
+    dr_bw_put_bit(bw, 1);             # list 0 present
+    dr_se_write(bw, 128);             # delta_scale 128: out of range
+    b = fx_take(bw, &n);
+    assert_eq(h264_sps_parse(b, n, &e), 0, "delta_scale 128 rejected");
+    assert_eq(e, H264_ERR_BAD_SPS, "delta_scale 128 -> bad sps");
+    return 0;
+}
+
+# ================================================================
+# more_rbsp_data() (7.2)
+# ================================================================
+fn test_more_rbsp_data() {
+    # 0xA4 0x00 0x00: bits 1010 0100 + two zero bytes; the stop bit is bit 5
+    # (the last 1), the zero bytes are trailing.
+    var b = alloc(3);
+    store8(b, 0xA4);
+    store8(b + 1, 0);
+    store8(b + 2, 0);
+    var br = dr_br_init(b, 3);
+    assert_eq(h264_more_rbsp_data(br, b, 3), 1, "at bit 0: more data");
+    dr_br_read_bits(br, 5);
+    assert_eq(h264_more_rbsp_data(br, b, 3), 0, "at the stop bit: no more data");
+    br = dr_br_init(b, 3);
+    dr_br_read_bits(br, 4);
+    assert_eq(h264_more_rbsp_data(br, b, 3), 1, "one bit before the stop bit: more data");
+    # The stop bit in the LAST bit of a byte (0x01).
+    store8(b, 0x01);
+    br = dr_br_init(b, 1);
+    dr_br_read_bits(br, 7);
+    assert_eq(h264_more_rbsp_data(br, b, 1), 0, "stop bit at bit 7: no more data");
+    br = dr_br_init(b, 1);
+    dr_br_read_bits(br, 6);
+    assert_eq(h264_more_rbsp_data(br, b, 1), 1, "one bit before it: more data");
+    # No 1 bit anywhere: no stop bit, no more data.
+    store8(b, 0);
+    br = dr_br_init(b, 3);
+    assert_eq(h264_more_rbsp_data(br, b, 3), 0, "all zero: no more data");
+    return 0;
+}
+
+# ================================================================
+# PPS: the High tail (7.3.2.2) and its absence
+# ================================================================
+fn fx_pps_tail(t8x8, psm, cqp2, out_len): i64 {
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 1);               # pic_parameter_set_id 1
+    dr_ue_write(bw, 0);               # seq_parameter_set_id 0
+    dr_bw_put_bit(bw, 1);             # entropy_coding_mode_flag: CABAC
+    dr_bw_put_bit(bw, 0);             # bottom_field_pic_order_in_frame_present_flag
+    dr_ue_write(bw, 0);               # num_slice_groups_minus1
+    dr_ue_write(bw, 0);               # l0 default
+    dr_ue_write(bw, 0);               # l1 default
+    dr_bw_put_bit(bw, 0);             # weighted_pred_flag
+    dr_bw_put_bits(bw, 0, 2);         # weighted_bipred_idc
+    dr_se_write(bw, 0);               # pic_init_qp_minus26
+    dr_se_write(bw, 0);               # pic_init_qs_minus26
+    dr_se_write(bw, 5);               # chroma_qp_index_offset 5
+    dr_bw_put_bit(bw, 1);             # deblocking_filter_control_present_flag
+    dr_bw_put_bit(bw, 0);             # constrained_intra_pred_flag
+    dr_bw_put_bit(bw, 0);             # redundant_pic_cnt_present_flag
+    dr_bw_put_bit(bw, t8x8);          # transform_8x8_mode_flag
+    dr_bw_put_bit(bw, psm);           # pic_scaling_matrix_present_flag
+    if (psm) {
+        # 6 + 2 * t8x8 flags (4:2:0): list 0 present with delta -8 (default),
+        # the others absent.
+        dr_bw_put_bit(bw, 1);         # pic_scaling_list_present_flag[0]
+        dr_se_write(bw, -8);
+        var i = 1;
+        while (i < (6 + (2 * t8x8))) { dr_bw_put_bit(bw, 0); i = i + 1; }
+    }
+    dr_se_write(bw, cqp2);            # second_chroma_qp_index_offset
+    return fx_take(bw, out_len);
+}
+
+fn test_pps_tail() {
+    var n = 0;
+    var e = 0;
+    var b = fx_pps_tail(1, 1, -3, &n);
+    var pps = h264_pps_parse(b, n, 0, &e);
+    assert(pps != 0, "tail PPS parses");
+    assert_eq(e, DR_OK, "tail: no error");
+    assert_eq(h264_pps_tail_present(pps), 1, "tail present");
+    assert_eq(h264_pps_transform_8x8_mode(pps), 1, "transform_8x8_mode_flag 1");
+    assert_eq(h264_pps_scaling_matrix_flag(pps), 1, "pic scaling matrix present");
+    assert_eq(h264_scaling_present_mask(h264_pps_scaling(pps)), 1, "list 0 present");
+    assert_eq(h264_scaling_default_mask(h264_pps_scaling(pps)), 1, "list 0 default");
+    assert_eq(h264_pps_second_chroma_qp_index_offset(pps), -3, "second offset -3");
+    assert_eq(h264_pps_chroma_qp_index_offset(pps), 5, "first offset 5");
+    # Without the tail, second_chroma_qp_index_offset = chroma_qp_index_offset.
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 1);
+    dr_ue_write(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bits(bw, 0, 2);
+    dr_se_write(bw, 0);
+    dr_se_write(bw, 0);
+    dr_se_write(bw, -7);              # chroma_qp_index_offset -7
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    b = fx_take(bw, &n);
+    pps = h264_pps_parse(b, n, 0, &e);
+    assert(pps != 0, "tail-less PPS parses");
+    assert_eq(h264_pps_tail_present(pps), 0, "no tail");
+    assert_eq(h264_pps_transform_8x8_mode(pps), 0, "no tail: 8x8 off");
+    assert_eq(h264_pps_scaling(pps), 0, "no tail: no lists");
+    assert_eq(h264_pps_second_chroma_qp_index_offset(pps), -7, "no tail: second = first (7.4.2.2)");
+    # The tail-less PPS followed by trailing zero bytes still has no tail.
+    var z = alloc(n + 2);
+    var i = 0;
+    while (i < n) { store8(z + i, load8(b + i)); i = i + 1; }
+    store8(z + n, 0);
+    store8(z + n + 1, 0);
+    pps = h264_pps_parse(z, n + 2, 0, &e);
+    assert_eq(h264_pps_tail_present(pps), 0, "trailing zero bytes: still no tail");
+    # transform_8x8_mode_flag 0: only six list flags are read.
+    b = fx_pps_tail(0, 1, 2, &n);
+    pps = h264_pps_parse(b, n, 0, &e);
+    assert(pps != 0, "six-list tail parses");
+    assert_eq(h264_pps_second_chroma_qp_index_offset(pps), 2, "six lists, then the offset in step");
+    # A 4:4:4 SPS makes the count 6 + 6 * transform_8x8_mode_flag: written for
+    # 4:2:0 (8 flags) and read against a 4:4:4 SPS (12), the offset misreads.
+    var sb = fx_sps(244, 0, 3, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    var sps444 = h264_sps_parse(sb, n, &e);
+    assert(sps444 != 0, "4:4:4 SPS parses");
+    b = fx_pps_tail(1, 1, -3, &n);
+    pps = h264_pps_parse(b, n, sps444, &e);
+    assert((pps == 0) || (h264_pps_second_chroma_qp_index_offset(pps) != -3),
+      "4:4:4: twelve list flags read, not eight");
+    # second_chroma_qp_index_offset 13 is past [-12, 12].
+    b = fx_pps_tail(0, 0, 13, &n);
+    assert_eq(h264_pps_parse(b, n, 0, &e), 0, "second offset 13 rejected");
+    assert_eq(e, H264_ERR_BAD_PPS, "second offset 13 -> bad pps");
+    b = fx_pps_tail(0, 0, -12, &n);
+    assert(h264_pps_parse(b, n, 0, &e) != 0, "second offset -12 parses");
+    return 0;
+}
+
+# ================================================================
+# PPS: the slice group map syntax (7.3.2.2), every map type
+# ================================================================
+fn fx_pps_fmo(nsg_m1, map_type, out_len): i64 {
+    var bw = dr_bw_init(128);
+    dr_ue_write(bw, 2);               # pic_parameter_set_id 2
+    dr_ue_write(bw, 0);               # seq_parameter_set_id 0
+    dr_bw_put_bit(bw, 0);             # CAVLC
+    dr_bw_put_bit(bw, 0);             # bottom field poc flag
+    dr_ue_write(bw, nsg_m1);          # num_slice_groups_minus1
+    dr_ue_write(bw, map_type);        # slice_group_map_type
+    var g = 0;
+    if (map_type == 0) {
+        while (g <= nsg_m1) { dr_ue_write(bw, 4 + g); g = g + 1; }   # run_length_minus1[ g ]
+    }
+    if (map_type == 2) {
+        while (g < nsg_m1) {
+            dr_ue_write(bw, g);       # top_left[ g ]
+            dr_ue_write(bw, 20 + g);  # bottom_right[ g ]
+            g = g + 1;
+        }
+    }
+    if ((map_type >= 3) && (map_type <= 5)) {
+        dr_bw_put_bit(bw, 1);         # slice_group_change_direction_flag
+        dr_ue_write(bw, 6);           # slice_group_change_rate_minus1
+    }
+    if (map_type == 6) {
+        dr_ue_write(bw, 4);           # pic_size_in_map_units_minus1: 5 map units
+        # slice_group_id[ i ] u(v), v = Ceil( Log2( nsg_m1 + 1 ) )
+        var bits = 0;
+        while ((1 << bits) < (nsg_m1 + 1)) { bits = bits + 1; }
+        var i = 0;
+        while (i < 5) { dr_bw_put_bits(bw, i % (nsg_m1 + 1), bits); i = i + 1; }
+    }
+    dr_ue_write(bw, 0);               # l0 default
+    dr_ue_write(bw, 0);               # l1 default
+    dr_bw_put_bit(bw, 0);             # weighted_pred_flag
+    dr_bw_put_bits(bw, 0, 2);         # weighted_bipred_idc
+    dr_se_write(bw, 0);               # qp
+    dr_se_write(bw, 0);               # qs
+    dr_se_write(bw, 0);               # chroma offset
+    dr_bw_put_bit(bw, 0);             # deblocking control
+    dr_bw_put_bit(bw, 1);             # constrained_intra_pred_flag 1: the marker after the map
+    dr_bw_put_bit(bw, 0);             # redundant
+    return fx_take(bw, out_len);
+}
+
+fn test_pps_fmo() {
+    var n = 0;
+    var e = 0;
+    var t = 0;
+    while (t <= 6) {
+        var b = fx_pps_fmo(3, t, &n);
+        var pps = h264_pps_parse(b, n, 0, &e);
+        assert(pps != 0, "FMO map type parses");
+        assert_eq(h264_pps_num_slice_groups_minus1(pps), 3, "four slice groups");
+        assert_eq(h264_pps_slice_group_map_type(pps), t, "map type kept");
+        # the marker after the map syntax lands where it was written
+        assert_eq(h264_pps_constrained_intra_pred(pps), 1, "fields after the map in step");
+        t = t + 1;
+    }
+    var b2 = fx_pps_fmo(3, 4, &n);
+    var p2 = h264_pps_parse(b2, n, 0, &e);
+    assert_eq(h264_pps_slice_group_change_direction(p2), 1, "change direction 1");
+    assert_eq(h264_pps_slice_group_change_rate_minus1(p2), 6, "change rate minus1 6");
+    b2 = fx_pps_fmo(1, 6, &n);
+    p2 = h264_pps_parse(b2, n, 0, &e);
+    assert(p2 != 0, "type 6 with 1-bit ids parses");
+    assert_eq(h264_pps_pic_size_in_map_units_minus1(p2), 4, "type 6 map units");
+    assert_eq(h264_pps_constrained_intra_pred(p2), 1, "1-bit ids: in step");
+    b2 = fx_pps_fmo(7, 6, &n);
+    p2 = h264_pps_parse(b2, n, 0, &e);
+    assert(p2 != 0, "type 6 with 3-bit ids parses");
+    assert_eq(h264_pps_constrained_intra_pred(p2), 1, "3-bit ids: in step");
+    # map type 7 is past [0, 6]
+    b2 = fx_pps_fmo(3, 7, &n);
+    assert_eq(h264_pps_parse(b2, n, 0, &e), 0, "map type 7 rejected");
+    assert_eq(e, H264_ERR_BAD_PPS, "map type 7 -> bad pps");
+    # a slice_group_id above num_slice_groups_minus1: groups 0..2 with 2-bit ids, id 3
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_ue_write(bw, 2);               # three slice groups
+    dr_ue_write(bw, 6);               # explicit map
+    dr_ue_write(bw, 0);               # one map unit
+    dr_bw_put_bits(bw, 3, 2);         # slice_group_id 3 > 2
+    b2 = fx_take(bw, &n);
+    assert_eq(h264_pps_parse(b2, n, 0, &e), 0, "slice_group_id past the groups rejected");
+    assert_eq(e, H264_ERR_BAD_PPS, "slice_group_id 3 of 3 groups -> bad pps");
+    return 0;
+}
+
+# ================================================================
+# The parameter-set store (7.4.1.2.1)
+# ================================================================
+fn test_ps_store() {
+    var st = h264_ps_store_new();
+    assert(st != 0, "store allocates");
+    assert_eq(h264_ps_store_sps(st, 0), 0, "empty store: no SPS 0");
+    assert_eq(h264_ps_store_pps(st, 255), 0, "empty store: no PPS 255");
+    assert_eq(h264_ps_store_sps(st, 32), 0, "SPS id 32 out of range");
+    assert_eq(h264_ps_store_pps(st, -1), 0, "PPS id -1 out of range");
+    var n = 0;
+    var b = fx_sps_simple(31, &n);
+    assert_eq(h264_ps_store_add_sps(st, b, n), DR_OK, "SPS 31 kept");
+    var s31 = h264_ps_store_sps(st, 31);
+    assert(s31 != 0, "SPS 31 held");
+    assert_eq(h264_sps_id(s31), 31, "SPS 31 is id 31");
+    # A replacement with the same id replaces it.
+    b = fx_sps(77, 31, 1, 0, 0, 0, 2, 0, 20, 17, 1, 0, &n);
+    assert_eq(h264_ps_store_add_sps(st, b, n), DR_OK, "SPS 31 replaced");
+    assert_eq(h264_sps_width(h264_ps_store_sps(st, 31)), 336, "the replacement is held");
+    # A failed parse keeps what was held.
+    assert(h264_ps_store_add_sps(st, b, 2) != DR_OK, "a truncated SPS fails");
+    assert_eq(h264_sps_width(h264_ps_store_sps(st, 31)), 336, "the held SPS survives a failed one");
+    b = fx_pps(255, 31, 0, 0, 0, 0, &n);
+    assert_eq(h264_ps_store_add_pps(st, b, n), DR_OK, "PPS 255 kept");
+    assert_eq(h264_pps_sps_id(h264_ps_store_pps(st, 255)), 31, "PPS 255 names SPS 31");
+    return 0;
+}
+
+# ================================================================
+# slice_header() — 7.3.3: an IDR I slice, every field
+# ================================================================
+fn test_sh_idr_i() {
+    var st = fx_store();
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 5);               # first_mb_in_slice 5
+    dr_ue_write(bw, 7);               # slice_type 7 (I, all slices of the picture)
+    dr_ue_write(bw, 3);               # pic_parameter_set_id 3
+    dr_bw_put_bits(bw, 0, 4);         # frame_num u(4) = 0
+    dr_ue_write(bw, 9);               # idr_pic_id 9
+    dr_bw_put_bits(bw, 12, 6);        # pic_order_cnt_lsb u(6) = 12
+    dr_se_write(bw, -3);              # delta_pic_order_cnt_bottom -3 (bfp 1, a frame)
+    dr_bw_put_bit(bw, 1);             # no_output_of_prior_pics_flag 1
+    dr_bw_put_bit(bw, 0);             # long_term_reference_flag 0
+    dr_se_write(bw, 5);               # slice_qp_delta +5: SliceQPY = 26 - 4 + 5 = 27
+    dr_ue_write(bw, 0);               # disable_deblocking_filter_idc 0
+    dr_se_write(bw, -2);              # slice_alpha_c0_offset_div2 -2
+    dr_se_write(bw, 3);               # slice_beta_offset_div2 3
+    var e = 0;
+    var bits = 0;
+    var sh = fx_parse_sh(bw, H264_NAL_IDR, 3, st, &e, &bits);
+    assert(sh != 0, "IDR I slice header parses");
+    assert_eq(e, DR_OK, "IDR I: no error");
+    assert_eq(h264_sh_first_mb(sh), 5, "first_mb_in_slice 5");
+    assert_eq(h264_sh_slice_type(sh), 7, "slice_type 7");
+    assert_eq(h264_sh_type(sh), H264_SLICE_I, "class I");
+    assert_eq(h264_sh_pps_id(sh), 3, "pps 3");
+    assert_eq(h264_sh_frame_num(sh), 0, "frame_num 0");
+    assert_eq(h264_sh_idr_pic_id(sh), 9, "idr_pic_id 9");
+    assert_eq(h264_sh_poc_lsb(sh), 12, "pic_order_cnt_lsb 12");
+    assert_eq(h264_sh_delta_poc_bottom(sh), -3, "delta_pic_order_cnt_bottom -3");
+    assert_eq(h264_sh_no_output_of_prior_pics(sh), 1, "no_output_of_prior_pics 1");
+    assert_eq(h264_sh_long_term_reference(sh), 0, "long_term_reference 0");
+    assert_eq(h264_sh_qp_delta(sh), 5, "slice_qp_delta 5");
+    assert_eq(h264_sh_qp(sh), 27, "SliceQPY 27");
+    assert_eq(h264_sh_disable_deblock(sh), 0, "deblocking on");
+    assert_eq(h264_sh_alpha_offset_div2(sh), -2, "alpha offset -2");
+    assert_eq(h264_sh_beta_offset_div2(sh), 3, "beta offset 3");
+    assert_eq(h264_sh_num_ref_l0_minus1(sh), 0, "I slice: no l0 count");
+    assert_eq(h264_sh_pwt(sh), 0, "I slice: no weights");
+    assert_eq(h264_sh_nal_type(sh), H264_NAL_IDR, "nal type kept");
+    assert_eq(h264_sh_nal_ref_idc(sh), 3, "nal_ref_idc kept");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "slice_data starts right after the header");
+    return 0;
+}
+
+# A P slice: the override, every modification kind, every mmco.
+fn test_sh_p() {
+    var st = fx_store();
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);               # first_mb_in_slice 0
+    dr_ue_write(bw, 0);               # slice_type 0 (P)
+    dr_ue_write(bw, 3);               # pps 3
+    dr_bw_put_bits(bw, 5, 4);         # frame_num 5
+    dr_bw_put_bits(bw, 20, 6);        # pic_order_cnt_lsb 20
+    dr_se_write(bw, 0);               # delta_pic_order_cnt_bottom 0
+    dr_bw_put_bit(bw, 1);             # num_ref_idx_active_override_flag 1
+    dr_ue_write(bw, 3);               # num_ref_idx_l0_active_minus1 3
+    dr_bw_put_bit(bw, 1);             # ref_pic_list_modification_flag_l0 1
+    dr_ue_write(bw, 0);               #   modification_of_pic_nums_idc 0
+    dr_ue_write(bw, 4);               #     abs_diff_pic_num_minus1 4
+    dr_ue_write(bw, 2);               #   modification_of_pic_nums_idc 2
+    dr_ue_write(bw, 1);               #     long_term_pic_num 1
+    dr_ue_write(bw, 1);               #   modification_of_pic_nums_idc 1
+    dr_ue_write(bw, 0);               #     abs_diff_pic_num_minus1 0
+    dr_ue_write(bw, 3);               #   end
+    # nal_ref_idc 2: dec_ref_pic_marking, non-IDR
+    dr_bw_put_bit(bw, 1);             # adaptive_ref_pic_marking_mode_flag 1
+    dr_ue_write(bw, 1);               #   mmco 1
+    dr_ue_write(bw, 2);               #     difference_of_pic_nums_minus1 2
+    dr_ue_write(bw, 2);               #   mmco 2
+    dr_ue_write(bw, 0);               #     long_term_pic_num 0
+    dr_ue_write(bw, 3);               #   mmco 3
+    dr_ue_write(bw, 0);               #     difference_of_pic_nums_minus1 0
+    dr_ue_write(bw, 1);               #     long_term_frame_idx 1
+    dr_ue_write(bw, 4);               #   mmco 4
+    dr_ue_write(bw, 2);               #     max_long_term_frame_idx_plus1 2
+    dr_ue_write(bw, 6);               #   mmco 6
+    dr_ue_write(bw, 0);               #     long_term_frame_idx 0
+    dr_ue_write(bw, 5);               #   mmco 5
+    dr_ue_write(bw, 0);               #   end
+    dr_se_write(bw, 0);               # slice_qp_delta 0
+    dr_ue_write(bw, 1);               # disable_deblocking_filter_idc 1: no offsets follow
+    var e = 0;
+    var bits = 0;
+    var sh = fx_parse_sh(bw, H264_NAL_SLICE, 2, st, &e, &bits);
+    assert(sh != 0, "P slice header parses");
+    assert_eq(e, DR_OK, "P: no error");
+    assert_eq(h264_sh_type(sh), H264_SLICE_P, "class P");
+    assert_eq(h264_sh_frame_num(sh), 5, "frame_num 5");
+    assert_eq(h264_sh_override_flag(sh), 1, "override");
+    assert_eq(h264_sh_num_ref_l0_minus1(sh), 3, "l0 count overridden to 3");
+    assert_eq(h264_sh_rplm_flag(sh, 0), 1, "l0 modified");
+    assert_eq(h264_sh_rplm_count(sh, 0), 3, "three modifications");
+    assert_eq(h264_sh_rplm_idc(sh, 0, 0), 0, "mod 0 idc 0");
+    assert_eq(h264_sh_rplm_value(sh, 0, 0), 4, "mod 0 abs_diff 4");
+    assert_eq(h264_sh_rplm_idc(sh, 0, 1), 2, "mod 1 idc 2");
+    assert_eq(h264_sh_rplm_value(sh, 0, 1), 1, "mod 1 long_term_pic_num 1");
+    assert_eq(h264_sh_rplm_idc(sh, 0, 2), 1, "mod 2 idc 1");
+    assert_eq(h264_sh_rplm_value(sh, 0, 2), 0, "mod 2 abs_diff 0");
+    assert_eq(h264_sh_adaptive_marking(sh), 1, "adaptive marking");
+    assert_eq(h264_sh_mmco_count(sh), 6, "six mmco operations");
+    assert_eq(h264_sh_mmco(sh, 0, 0), 1, "mmco 0: op 1");
+    assert_eq(h264_sh_mmco(sh, 0, 1), 2, "mmco 0: difference 2");
+    assert_eq(h264_sh_mmco(sh, 1, 0), 2, "mmco 1: op 2");
+    assert_eq(h264_sh_mmco(sh, 1, 2), 0, "mmco 1: long_term_pic_num 0");
+    assert_eq(h264_sh_mmco(sh, 2, 0), 3, "mmco 2: op 3");
+    assert_eq(h264_sh_mmco(sh, 2, 1), 0, "mmco 2: difference 0");
+    assert_eq(h264_sh_mmco(sh, 2, 3), 1, "mmco 2: long_term_frame_idx 1");
+    assert_eq(h264_sh_mmco(sh, 3, 0), 4, "mmco 3: op 4");
+    assert_eq(h264_sh_mmco(sh, 3, 3), 2, "mmco 3: max_long_term_frame_idx_plus1 2");
+    assert_eq(h264_sh_mmco(sh, 4, 0), 6, "mmco 4: op 6");
+    assert_eq(h264_sh_mmco(sh, 4, 3), 0, "mmco 4: long_term_frame_idx 0");
+    assert_eq(h264_sh_mmco(sh, 5, 0), 5, "mmco 5: op 5");
+    assert_eq(h264_sh_disable_deblock(sh), 1, "deblocking off");
+    assert_eq(h264_sh_alpha_offset_div2(sh), 0, "no offsets: alpha 0");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "P: slice_data right after the header");
+    # Without the override, the PPS default (2); without modification, count 0.
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 1);               # first_mb 1
+    dr_ue_write(bw, 5);               # slice_type 5 (P)
+    dr_ue_write(bw, 3);               # pps 3
+    dr_bw_put_bits(bw, 1, 4);         # frame_num
+    dr_bw_put_bits(bw, 2, 6);         # lsb
+    dr_se_write(bw, 0);               # delta bottom
+    dr_bw_put_bit(bw, 0);             # no override
+    dr_bw_put_bit(bw, 0);             # no l0 modification
+    dr_se_write(bw, 0);               # slice_qp_delta (nal_ref_idc 0: no marking)
+    dr_ue_write(bw, 0);               # deblocking idc 0
+    dr_se_write(bw, 0);
+    dr_se_write(bw, 0);
+    sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh != 0, "plain P parses");
+    assert_eq(h264_sh_num_ref_l0_minus1(sh), 2, "PPS default l0 count 2");
+    assert_eq(h264_sh_rplm_count(sh, 0), 0, "no modifications");
+    assert_eq(h264_sh_mmco_count(sh), 0, "no marking for a non-reference slice");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "plain P in step");
+    return 0;
+}
+
+# A B slice: direct flag, both counts, list 1 modification, pred_weight_table
+# with inferred weights.
+fn test_sh_b_weights() {
+    var st = fx_store();
+    var n = 0;
+    var b = fx_pps(4, 0, 0, 1, 1, 0, &n);   # PPS 4: no bfp, weighted_pred 1, weighted_bipred_idc 1
+    h264_ps_store_add_pps(st, b, n);
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 2);               # first_mb_in_slice 2
+    dr_ue_write(bw, 1);               # slice_type 1 (B)
+    dr_ue_write(bw, 4);               # pps 4
+    dr_bw_put_bits(bw, 1, 4);         # frame_num 1
+    dr_bw_put_bits(bw, 2, 6);         # pic_order_cnt_lsb 2 (no bottom delta: bfp 0)
+    dr_bw_put_bit(bw, 1);             # direct_spatial_mv_pred_flag 1
+    dr_bw_put_bit(bw, 1);             # num_ref_idx_active_override_flag 1
+    dr_ue_write(bw, 0);               # num_ref_idx_l0_active_minus1 0
+    dr_ue_write(bw, 1);               # num_ref_idx_l1_active_minus1 1
+    dr_bw_put_bit(bw, 0);             # ref_pic_list_modification_flag_l0 0
+    dr_bw_put_bit(bw, 1);             # ref_pic_list_modification_flag_l1 1
+    dr_ue_write(bw, 0);               #   idc 0
+    dr_ue_write(bw, 1);               #     abs_diff_pic_num_minus1 1
+    dr_ue_write(bw, 3);               #   end
+    # pred_weight_table (weighted_bipred_idc 1, a B slice)
+    dr_ue_write(bw, 5);               # luma_log2_weight_denom 5
+    dr_ue_write(bw, 3);               # chroma_log2_weight_denom 3
+    dr_bw_put_bit(bw, 1);             # l0[0] luma_weight_l0_flag 1
+    dr_se_write(bw, -7);              #   luma_weight_l0 -7
+    dr_se_write(bw, 100);             #   luma_offset_l0 100
+    dr_bw_put_bit(bw, 0);             # l0[0] chroma_weight_l0_flag 0
+    dr_bw_put_bit(bw, 0);             # l1[0] luma_weight_l1_flag 0
+    dr_bw_put_bit(bw, 1);             # l1[0] chroma_weight_l1_flag 1
+    dr_se_write(bw, 3);               #   chroma_weight_l1[0][0] 3
+    dr_se_write(bw, -128);            #   chroma_offset_l1[0][0] -128
+    dr_se_write(bw, 127);             #   chroma_weight_l1[0][1] 127
+    dr_se_write(bw, 4);               #   chroma_offset_l1[0][1] 4
+    dr_bw_put_bit(bw, 1);             # l1[1] luma_weight_l1_flag 1
+    dr_se_write(bw, 0);               #   luma_weight_l1 0
+    dr_se_write(bw, -1);              #   luma_offset_l1 -1
+    dr_bw_put_bit(bw, 0);             # l1[1] chroma_weight_l1_flag 0
+    # nal_ref_idc 0: no marking
+    dr_se_write(bw, -22);             # slice_qp_delta -22: SliceQPY 0
+    dr_ue_write(bw, 2);               # disable_deblocking_filter_idc 2
+    dr_se_write(bw, 6);               # alpha 6
+    dr_se_write(bw, -6);              # beta -6
+    var e = 0;
+    var bits = 0;
+    var sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh != 0, "B slice header parses");
+    assert_eq(e, DR_OK, "B: no error");
+    assert_eq(h264_sh_type(sh), H264_SLICE_B, "class B");
+    assert_eq(h264_sh_direct_spatial(sh), 1, "direct spatial");
+    assert_eq(h264_sh_num_ref_l0_minus1(sh), 0, "l0 count 0");
+    assert_eq(h264_sh_num_ref_l1_minus1(sh), 1, "l1 count 1");
+    assert_eq(h264_sh_rplm_flag(sh, 0), 0, "l0 not modified");
+    assert_eq(h264_sh_rplm_count(sh, 1), 1, "l1 one modification");
+    assert_eq(h264_sh_rplm_value(sh, 1, 0), 1, "l1 mod abs_diff 1");
+    var pwt = h264_sh_pwt(sh);
+    assert(pwt != 0, "weights present");
+    assert_eq(h264_pwt_luma_denom(pwt), 5, "luma denom 5");
+    assert_eq(h264_pwt_chroma_denom(pwt), 3, "chroma denom 3");
+    assert_eq(h264_pwt_get(pwt, 0, 0, 0), 1, "l0[0] luma flag");
+    assert_eq(h264_pwt_get(pwt, 0, 0, 1), -7, "l0[0] luma weight -7");
+    assert_eq(h264_pwt_get(pwt, 0, 0, 2), 100, "l0[0] luma offset 100");
+    assert_eq(h264_pwt_get(pwt, 0, 0, 3), 0, "l0[0] chroma flag 0");
+    assert_eq(h264_pwt_get(pwt, 0, 0, 4), 8, "l0[0] chroma weight inferred 2^3");
+    assert_eq(h264_pwt_get(pwt, 0, 0, 5), 0, "l0[0] chroma offset inferred 0");
+    assert_eq(h264_pwt_get(pwt, 0, 0, 6), 8, "l0[0] chroma weight [1] inferred");
+    assert_eq(h264_pwt_get(pwt, 1, 0, 0), 0, "l1[0] luma flag 0");
+    assert_eq(h264_pwt_get(pwt, 1, 0, 1), 32, "l1[0] luma weight inferred 2^5");
+    assert_eq(h264_pwt_get(pwt, 1, 0, 2), 0, "l1[0] luma offset inferred 0");
+    assert_eq(h264_pwt_get(pwt, 1, 0, 4), 3, "l1[0] chroma weight [0] 3");
+    assert_eq(h264_pwt_get(pwt, 1, 0, 5), -128, "l1[0] chroma offset [0] -128");
+    assert_eq(h264_pwt_get(pwt, 1, 0, 6), 127, "l1[0] chroma weight [1] 127");
+    assert_eq(h264_pwt_get(pwt, 1, 0, 7), 4, "l1[0] chroma offset [1] 4");
+    assert_eq(h264_pwt_get(pwt, 1, 1, 1), 0, "l1[1] luma weight 0");
+    assert_eq(h264_pwt_get(pwt, 1, 1, 2), -1, "l1[1] luma offset -1");
+    assert_eq(h264_sh_qp(sh), 0, "SliceQPY 0");
+    assert_eq(h264_sh_disable_deblock(sh), 2, "deblocking idc 2");
+    assert_eq(h264_sh_alpha_offset_div2(sh), 6, "alpha 6");
+    assert_eq(h264_sh_beta_offset_div2(sh), -6, "beta -6");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "B: in step");
+    # A P slice under PPS 4 reads the table too (weighted_pred_flag 1), list 0 only.
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);               # P
+    dr_ue_write(bw, 4);
+    dr_bw_put_bits(bw, 1, 4);
+    dr_bw_put_bits(bw, 2, 6);
+    dr_bw_put_bit(bw, 1);             # override
+    dr_ue_write(bw, 0);               # l0 count 0
+    dr_bw_put_bit(bw, 0);             # no modification
+    dr_ue_write(bw, 0);               # luma denom 0
+    dr_ue_write(bw, 7);               # chroma denom 7
+    dr_bw_put_bit(bw, 0);             # l0[0] luma flag 0
+    dr_bw_put_bit(bw, 0);             # l0[0] chroma flag 0
+    dr_se_write(bw, 0);               # qp delta
+    dr_ue_write(bw, 1);               # deblocking off
+    sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh != 0, "weighted P parses");
+    assert_eq(h264_pwt_get(h264_sh_pwt(sh), 0, 0, 1), 1, "luma weight inferred 2^0");
+    assert_eq(h264_pwt_get(h264_sh_pwt(sh), 0, 0, 4), 128, "chroma weight inferred 2^7");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "weighted P in step");
+    return 0;
+}
+
+# SP / SI, field pictures, MBAFF, poc type 1, redundant_pic_cnt, the
+# slice-group change cycle.
+fn test_sh_branches() {
+    var st = fx_store();
+    var n = 0;
+    var e = 0;
+    var bits = 0;
+    # SP: sp_for_switch_flag and slice_qs_delta.
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 3);               # slice_type 3 (SP)
+    dr_ue_write(bw, 3);
+    dr_bw_put_bits(bw, 2, 4);
+    dr_bw_put_bits(bw, 4, 6);
+    dr_se_write(bw, 0);               # delta bottom
+    dr_bw_put_bit(bw, 0);             # no override
+    dr_bw_put_bit(bw, 0);             # no modification
+    dr_se_write(bw, 1);               # slice_qp_delta (ref_idc 0)
+    dr_bw_put_bit(bw, 1);             # sp_for_switch_flag 1
+    dr_se_write(bw, -26);             # slice_qs_delta -26: QSY 0
+    dr_ue_write(bw, 1);               # deblocking off
+    var sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh != 0, "SP parses");
+    assert_eq(h264_sh_type(sh), H264_SLICE_SP, "class SP");
+    assert_eq(h264_sh_sp_for_switch(sh), 1, "sp_for_switch 1");
+    assert_eq(h264_sh_qs_delta(sh), -26, "qs delta -26");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "SP in step");
+    # SI in an IDR picture: no references, qs delta, no switch flag.
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 9);               # slice_type 9 (SI)
+    dr_ue_write(bw, 3);
+    dr_bw_put_bits(bw, 0, 4);
+    dr_ue_write(bw, 0);               # idr_pic_id
+    dr_bw_put_bits(bw, 0, 6);
+    dr_se_write(bw, 0);
+    dr_bw_put_bit(bw, 0);             # no_output_of_prior_pics
+    dr_bw_put_bit(bw, 0);             # long_term_reference
+    dr_se_write(bw, 0);               # qp delta
+    dr_se_write(bw, 25);              # slice_qs_delta 25: QSY 51
+    dr_ue_write(bw, 1);
+    sh = fx_parse_sh(bw, H264_NAL_IDR, 1, st, &e, &bits);
+    assert(sh != 0, "IDR SI parses");
+    assert_eq(h264_sh_type(sh), H264_SLICE_SI, "class SI");
+    assert_eq(h264_sh_qs_delta(sh), 25, "qs delta 25");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "SI in step");
+    # Field pictures: SPS 1 frame_mbs_only 0, MBAFF 1, 11 x 5 map units ->
+    # FrameHeightInMbs 10, a frame 110 MBs, a field 55. PPS 5 (bfp 1) -> SPS 1.
+    var b = fx_sps(66, 1, 1, 0, 0, 0, 0, 0, 10, 4, 0, 1, &n);
+    h264_ps_store_add_sps(st, b, n);
+    b = fx_pps(5, 1, 1, 0, 0, 0, &n);
+    h264_ps_store_add_pps(st, b, n);
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 54);              # first_mb_in_slice 54: the last MB of a field
+    dr_ue_write(bw, 2);               # I
+    dr_ue_write(bw, 5);
+    dr_bw_put_bits(bw, 3, 4);         # frame_num 3
+    dr_bw_put_bit(bw, 1);             # field_pic_flag 1
+    dr_bw_put_bit(bw, 1);             # bottom_field_flag 1
+    dr_bw_put_bits(bw, 7, 6);         # lsb 7 (no bottom delta: a field)
+    dr_se_write(bw, 0);               # qp delta (ref_idc 0)
+    dr_ue_write(bw, 1);
+    sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh != 0, "bottom field slice parses");
+    assert_eq(h264_sh_field_pic(sh), 1, "field_pic_flag 1");
+    assert_eq(h264_sh_bottom_field(sh), 1, "bottom_field_flag 1");
+    assert_eq(h264_sh_delta_poc_bottom(sh), 0, "a field reads no bottom delta");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "field in step");
+    # first_mb_in_slice 55 is past a field's 55 MBs.
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 55);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 5);
+    dr_bw_put_bits(bw, 3, 4);
+    dr_bw_put_bit(bw, 1);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bits(bw, 7, 6);
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 1);
+    assert_eq(fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits), 0, "field MB 55 rejected");
+    assert_eq(e, H264_ERR_BAD_SLICE, "field MB 55 -> bad slice");
+    # An MBAFF frame: first_mb_in_slice counts pairs: 54 (MB 108) is the last, 55 is past.
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 54);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 5);
+    dr_bw_put_bits(bw, 3, 4);
+    dr_bw_put_bit(bw, 0);             # field_pic_flag 0: an MBAFF frame
+    dr_bw_put_bits(bw, 7, 6);
+    dr_se_write(bw, 2);               # delta bottom 2 (a frame with bfp 1)
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 1);
+    sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh != 0, "MBAFF pair 54 parses");
+    assert_eq(h264_sh_delta_poc_bottom(sh), 2, "MBAFF frame bottom delta 2");
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 55);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 5);
+    dr_bw_put_bits(bw, 3, 4);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bits(bw, 7, 6);
+    dr_se_write(bw, 2);
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 1);
+    assert_eq(fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits), 0, "MBAFF pair 55 rejected");
+    assert_eq(e, H264_ERR_BAD_SLICE, "MBAFF pair 55 -> bad slice");
+    # Field references run to 31: a P field with l0 count 31 parses, a P frame with 16 does not.
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);               # P
+    dr_ue_write(bw, 5);
+    dr_bw_put_bits(bw, 3, 4);
+    dr_bw_put_bit(bw, 1);             # field
+    dr_bw_put_bit(bw, 0);             # top
+    dr_bw_put_bits(bw, 7, 6);
+    dr_bw_put_bit(bw, 1);             # override
+    dr_ue_write(bw, 31);              # l0 count 31
+    dr_bw_put_bit(bw, 0);
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 1);
+    sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh != 0, "field l0 count 31 parses");
+    assert_eq(h264_sh_num_ref_l0_minus1(sh), 31, "field l0 count 31");
+    # poc type 1: SPS 2 (always_zero 0) reads both deltas under bfp; SPS 3 (always_zero 1) none.
+    b = fx_sps(66, 2, 1, 0, 0, 0, 1, 0, 10, 8, 1, 0, &n);
+    h264_ps_store_add_sps(st, b, n);
+    b = fx_pps(6, 2, 1, 0, 0, 0, &n);
+    h264_ps_store_add_pps(st, b, n);
+    b = fx_sps(66, 3, 1, 0, 0, 0, 1, 1, 10, 8, 1, 0, &n);
+    h264_ps_store_add_sps(st, b, n);
+    b = fx_pps(7, 3, 1, 0, 0, 1, &n);   # PPS 7: redundant_pic_cnt_present_flag 1
+    h264_ps_store_add_pps(st, b, n);
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 6);
+    dr_bw_put_bits(bw, 1, 4);         # frame_num (no lsb: poc type 1)
+    dr_se_write(bw, -5);              # delta_pic_order_cnt[ 0 ] -5
+    dr_se_write(bw, 9);               # delta_pic_order_cnt[ 1 ] 9
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 1);
+    sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh != 0, "poc type 1 slice parses");
+    assert_eq(h264_sh_delta_poc0(sh), -5, "delta_pic_order_cnt[0] -5");
+    assert_eq(h264_sh_delta_poc1(sh), 9, "delta_pic_order_cnt[1] 9");
+    assert_eq(h264_sh_poc_lsb(sh), 0, "no lsb for type 1");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "poc type 1 in step");
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 7);
+    dr_bw_put_bits(bw, 1, 4);         # frame_num; always_zero: no deltas
+    dr_ue_write(bw, 127);             # redundant_pic_cnt 127
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 1);
+    sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh != 0, "always-zero poc 1 with redundancy parses");
+    assert_eq(h264_sh_delta_poc0(sh), 0, "always zero: no delta");
+    assert_eq(h264_sh_redundant_pic_cnt(sh), 127, "redundant_pic_cnt 127");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "redundant in step");
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 7);
+    dr_bw_put_bits(bw, 1, 4);
+    dr_ue_write(bw, 128);             # redundant_pic_cnt 128: past [0, 127]
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 1);
+    assert_eq(fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits), 0, "redundant_pic_cnt 128 rejected");
+    assert_eq(e, H264_ERR_BAD_SLICE, "redundant_pic_cnt 128 -> bad slice");
+    # slice_group_change_cycle: SPS 4 is 7 x 1 MBs (PicSizeInMapUnits 7), PPS 8
+    # map type 4 with rate 2: v = Ceil( Log2( 7 / 2 + 1 ) ) = Ceil( Log2( 4.5 ) )
+    # = 3 bits (an integer 7 / 2 would give 2); range [0, Ceil( 7 / 2 )] = [0, 4].
+    b = fx_sps(66, 4, 1, 0, 0, 0, 2, 0, 6, 0, 1, 0, &n);
+    h264_ps_store_add_sps(st, b, n);
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 8);               # pps 8
+    dr_ue_write(bw, 4);               # sps 4
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_ue_write(bw, 1);               # two slice groups
+    dr_ue_write(bw, 4);               # map type 4
+    dr_bw_put_bit(bw, 0);             # direction
+    dr_ue_write(bw, 1);               # slice_group_change_rate_minus1 1
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bits(bw, 0, 2);
+    dr_se_write(bw, 0);
+    dr_se_write(bw, 0);
+    dr_se_write(bw, 0);
+    dr_bw_put_bit(bw, 0);             # no deblocking control
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    b = fx_take(bw, &n);
+    assert_eq(h264_ps_store_add_pps(st, b, n), DR_OK, "PPS 8 (map type 4) kept");
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 8);
+    dr_bw_put_bits(bw, 0, 4);         # frame_num (poc type 2: nothing more)
+    dr_se_write(bw, 0);               # qp delta
+    dr_bw_put_bits(bw, 4, 3);         # slice_group_change_cycle u(3) = 4
+    sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh != 0, "change cycle parses");
+    assert_eq(h264_sh_change_cycle(sh), 4, "change cycle 4 in 3 bits");
+    assert_eq(h264_sh_data_bit_offset(sh), bits, "change cycle in step");
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 8);
+    dr_bw_put_bits(bw, 0, 4);
+    dr_se_write(bw, 0);
+    dr_bw_put_bits(bw, 5, 3);         # 5 > Ceil( 7 / 2 )
+    assert_eq(fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits), 0, "change cycle 5 rejected");
+    assert_eq(e, H264_ERR_BAD_SLICE, "change cycle 5 -> bad slice");
+    return 0;
+}
+
+# Branches the mutation run (0.9.0 bite 1) found untested: MaxPicNum in a field,
+# which name each modification's value is traced under, implicit weighted
+# bi-prediction reading no table, an SI slice under CABAC reading no
+# cabac_init_idc, a VCL-only HRD reading low_delay_hrd_flag, 4:2:2's eight
+# scaling lists, and a chroma-only bit depth refused.
+fn test_sh_gaps() {
+    var st = fx_store();
+    var n = 0;
+    var e = 0;
+    var bits = 0;
+    # SPS 1: fields (frame_mbs_only 0), MaxFrameNum 16, so MaxPicNum is 32 in a field.
+    var b = fx_sps(66, 1, 1, 0, 0, 0, 0, 0, 10, 4, 0, 0, &n);
+    h264_ps_store_add_sps(st, b, n);
+    b = fx_pps(5, 1, 0, 0, 0, 0, &n);   # PPS 5 -> SPS 1, no bfp
+    h264_ps_store_add_pps(st, b, n);
+    var v = 30;
+    while (v <= 32) {
+        var bw = dr_bw_init(64);
+        dr_ue_write(bw, 0);
+        dr_ue_write(bw, 0);           # P
+        dr_ue_write(bw, 5);
+        dr_bw_put_bits(bw, 3, 4);     # frame_num
+        dr_bw_put_bit(bw, 1);         # field_pic_flag
+        dr_bw_put_bit(bw, 0);         # top
+        dr_bw_put_bits(bw, 7, 6);     # lsb
+        dr_bw_put_bit(bw, 0);         # no override (l0 count 2)
+        dr_bw_put_bit(bw, 1);         # modification
+        dr_ue_write(bw, 0);
+        dr_ue_write(bw, v);           # abs_diff_pic_num_minus1 v
+        dr_ue_write(bw, 3);
+        dr_se_write(bw, 0);
+        dr_ue_write(bw, 1);
+        var sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, st, &e, &bits);
+        if (v < 32) {
+            assert(sh != 0, "a field reaches abs_diff MaxPicNum - 1 (31)");
+            assert_eq(h264_sh_rplm_value(sh, 0, 0), v, "field abs_diff kept");
+        } else {
+            assert_eq(sh, 0, "abs_diff 32 of a field's MaxPicNum 32 rejected");
+            assert_eq(e, H264_ERR_BAD_SLICE, "-> bad slice");
+        }
+        v = v + 1;
+    }
+    # The trace names each modification's value by its idc: 0 and 1
+    # abs_diff_pic_num_minus1, 2 long_term_pic_num.
+    assert_eq(h264_tr_enable(256), DR_OK, "trace on");
+    var bw2 = dr_bw_init(64);
+    fx_sh_head(bw2, 0, 3);
+    dr_bw_put_bit(bw2, 0);            # no override
+    dr_bw_put_bit(bw2, 1);            # modification
+    dr_ue_write(bw2, 1);              #   idc 1
+    dr_ue_write(bw2, 5);
+    dr_ue_write(bw2, 2);              #   idc 2
+    dr_ue_write(bw2, 6);
+    dr_ue_write(bw2, 3);
+    dr_se_write(bw2, 0);
+    dr_ue_write(bw2, 1);
+    var sh2 = fx_parse_sh(bw2, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh2 != 0, "traced modifications parse");
+    var t = fx_tr_text();
+    var w1 = "modification_of_pic_nums_idc 1\n";
+    var w2 = "abs_diff_pic_num_minus1 5\n";
+    var w3 = "long_term_pic_num 6\n";
+    var f1 = 0;
+    var f2 = 0;
+    var f3 = 0;
+    var i = 0;
+    while (i < h264_tr_len()) {
+        if (((i + strlen(w1)) <= h264_tr_len()) && fx_strneq(t + i, w1, strlen(w1))) { f1 = i; }
+        if (((i + strlen(w2)) <= h264_tr_len()) && fx_strneq(t + i, w2, strlen(w2))) { f2 = i; }
+        if (((i + strlen(w3)) <= h264_tr_len()) && fx_strneq(t + i, w3, strlen(w3))) { f3 = i; }
+        i = i + 1;
+    }
+    assert((f1 > 0) && (f2 > f1), "idc 1's value traced as abs_diff_pic_num_minus1");
+    assert(f3 > f2, "idc 2's value traced as long_term_pic_num");
+    h264_tr_disable();
+    # weighted_bipred_idc 2 (implicit): a B slice reads no pred_weight_table.
+    b = fx_pps(6, 0, 0, 0, 2, 0, &n);   # PPS 6: wbi 2
+    h264_ps_store_add_pps(st, b, n);
+    var bw3 = dr_bw_init(64);
+    dr_ue_write(bw3, 0);
+    dr_ue_write(bw3, 1);              # B
+    dr_ue_write(bw3, 6);
+    dr_bw_put_bits(bw3, 1, 4);
+    dr_bw_put_bits(bw3, 2, 6);
+    dr_bw_put_bit(bw3, 0);            # direct_spatial
+    dr_bw_put_bit(bw3, 0);            # no override
+    dr_bw_put_bit(bw3, 0);            # no l0 modification
+    dr_bw_put_bit(bw3, 0);            # no l1 modification
+    dr_se_write(bw3, 0);              # qp (no table, no marking)
+    dr_ue_write(bw3, 1);
+    var sh3 = fx_parse_sh(bw3, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh3 != 0, "implicit bipred B parses");
+    assert_eq(h264_sh_pwt(sh3), 0, "implicit bipred: no table");
+    assert_eq(h264_sh_data_bit_offset(sh3), bits, "implicit bipred in step");
+    # An SI slice under a CABAC PPS reads no cabac_init_idc (I and SI do not).
+    var bw4 = dr_bw_init(64);
+    dr_ue_write(bw4, 12);
+    dr_ue_write(bw4, 0);
+    dr_bw_put_bit(bw4, 1);            # CABAC
+    dr_bw_put_bit(bw4, 0);
+    dr_ue_write(bw4, 0);
+    dr_ue_write(bw4, 0);
+    dr_ue_write(bw4, 0);
+    dr_bw_put_bit(bw4, 0);
+    dr_bw_put_bits(bw4, 0, 2);
+    dr_se_write(bw4, 0);
+    dr_se_write(bw4, 0);
+    dr_se_write(bw4, 0);
+    dr_bw_put_bit(bw4, 1);
+    dr_bw_put_bit(bw4, 0);
+    dr_bw_put_bit(bw4, 0);
+    b = fx_take(bw4, &n);
+    h264_ps_store_add_pps(st, b, n);
+    var bw5 = dr_bw_init(64);
+    dr_ue_write(bw5, 0);
+    dr_ue_write(bw5, 4);              # SI
+    dr_ue_write(bw5, 12);
+    dr_bw_put_bits(bw5, 1, 4);
+    dr_bw_put_bits(bw5, 2, 6);
+    dr_se_write(bw5, 0);              # slice_qp_delta (PPS 12: no bottom delta, no cabac_init_idc for SI)
+    dr_se_write(bw5, 3);              # slice_qs_delta 3
+    dr_ue_write(bw5, 1);              # deblocking off
+    var sh5 = fx_parse_sh(bw5, H264_NAL_SLICE, 0, st, &e, &bits);
+    assert(sh5 != 0, "SI under CABAC parses");
+    assert_eq(h264_sh_qs_delta(sh5), 3, "SI under CABAC: no cabac_init_idc, qs delta in step");
+    assert_eq(h264_sh_data_bit_offset(sh5), bits, "SI under CABAC in step");
+    # A VCL-only HRD: low_delay_hrd_flag is read for it too.
+    var bw6 = dr_bw_init(128);
+    dr_bw_put_bits(bw6, 66, 8);
+    dr_bw_put_bits(bw6, 0, 8);
+    dr_bw_put_bits(bw6, 30, 8);
+    dr_ue_write(bw6, 0);
+    dr_ue_write(bw6, 0);
+    dr_ue_write(bw6, 2);              # poc type 2
+    dr_ue_write(bw6, 1);              # refs
+    dr_bw_put_bit(bw6, 0);
+    dr_ue_write(bw6, 10);
+    dr_ue_write(bw6, 8);
+    dr_bw_put_bit(bw6, 1);
+    dr_bw_put_bit(bw6, 1);
+    dr_bw_put_bit(bw6, 0);
+    dr_bw_put_bit(bw6, 1);            # vui
+    dr_bw_put_bits(bw6, 0, 5);        # aspect, overscan, video signal, chroma loc, timing: absent
+    dr_bw_put_bit(bw6, 0);            # nal_hrd_parameters_present_flag 0
+    dr_bw_put_bit(bw6, 1);            # vcl_hrd_parameters_present_flag 1
+    dr_ue_write(bw6, 0);              #   cpb_cnt_minus1 0
+    dr_bw_put_bits(bw6, 0, 8);        #   scales
+    dr_ue_write(bw6, 7);              #   bit_rate_value_minus1
+    dr_ue_write(bw6, 7);              #   cpb_size_value_minus1
+    dr_bw_put_bit(bw6, 0);            #   cbr_flag
+    dr_bw_put_bits(bw6, 0, 20);       #   four 5-bit lengths
+    dr_bw_put_bit(bw6, 1);            # low_delay_hrd_flag (read: an HRD is present)
+    dr_bw_put_bit(bw6, 0);            # pic_struct_present_flag
+    dr_bw_put_bit(bw6, 1);            # bitstream_restriction_flag
+    dr_bw_put_bit(bw6, 1);
+    dr_ue_write(bw6, 0);
+    dr_ue_write(bw6, 0);
+    dr_ue_write(bw6, 16);
+    dr_ue_write(bw6, 16);
+    dr_ue_write(bw6, 3);              # max_num_reorder_frames 3
+    dr_ue_write(bw6, 5);              # max_dec_frame_buffering 5
+    b = fx_take(bw6, &n);
+    var sv = h264_sps_parse(b, n, &e);
+    assert(sv != 0, "VCL-only HRD parses");
+    assert_eq(h264_sps_vcl_hrd_flag(sv), 1, "vcl hrd present");
+    assert_eq(h264_sps_pic_struct_present(sv), 0, "pic_struct after low_delay in step");
+    assert_eq(h264_sps_max_num_reorder_frames(sv), 3, "reorder 3 in step");
+    assert_eq(h264_sps_max_dec_frame_buffering(sv), 5, "max dec 5 in step");
+    # 4:2:2 (High 4:2:2) carries eight scaling lists, as 4:2:0 does; only 4:4:4 carries twelve.
+    var bw7 = dr_bw_init(64);
+    dr_bw_put_bits(bw7, 122, 8);      # High 4:2:2
+    dr_bw_put_bits(bw7, 0, 8);
+    dr_bw_put_bits(bw7, 40, 8);
+    dr_ue_write(bw7, 0);
+    dr_ue_write(bw7, 2);              # chroma_format_idc 2
+    dr_ue_write(bw7, 0);
+    dr_ue_write(bw7, 0);
+    dr_bw_put_bit(bw7, 0);
+    dr_bw_put_bit(bw7, 1);            # seq_scaling_matrix_present_flag
+    dr_bw_put_bits(bw7, 0, 8);        # eight list flags, all 0
+    dr_ue_write(bw7, 0);
+    dr_ue_write(bw7, 2);
+    dr_ue_write(bw7, 1);              # max_num_ref_frames 1
+    dr_bw_put_bit(bw7, 0);
+    dr_ue_write(bw7, 21);             # width 22 MBs
+    dr_ue_write(bw7, 17);
+    dr_bw_put_bit(bw7, 1);
+    dr_bw_put_bit(bw7, 1);
+    dr_bw_put_bit(bw7, 0);
+    dr_bw_put_bit(bw7, 0);
+    b = fx_take(bw7, &n);
+    var s422 = h264_sps_parse(b, n, &e);
+    assert(s422 != 0, "4:2:2 with scaling lists parses");
+    assert_eq(h264_sps_max_num_ref_frames(s422), 1, "4:2:2: eight list flags, then in step");
+    assert_eq(h264_sps_width(s422), 352, "4:2:2: width in step");
+    # A chroma-only bit depth (luma 8, chroma 10) is refused as a bit depth.
+    var bw8 = dr_bw_init(64);
+    dr_bw_put_bits(bw8, 110, 8);
+    dr_bw_put_bits(bw8, 0, 8);
+    dr_bw_put_bits(bw8, 30, 8);
+    dr_ue_write(bw8, 0);
+    dr_ue_write(bw8, 1);              # 4:2:0
+    dr_ue_write(bw8, 0);              # luma 8-bit
+    dr_ue_write(bw8, 2);              # chroma 10-bit
+    dr_bw_put_bit(bw8, 0);
+    dr_bw_put_bit(bw8, 0);
+    dr_ue_write(bw8, 0);
+    dr_ue_write(bw8, 0);              # poc type 0
+    dr_ue_write(bw8, 2);              # lsb u(6)
+    dr_ue_write(bw8, 2);
+    dr_bw_put_bit(bw8, 0);
+    dr_ue_write(bw8, 10);
+    dr_ue_write(bw8, 8);
+    dr_bw_put_bit(bw8, 1);
+    dr_bw_put_bit(bw8, 1);
+    dr_bw_put_bit(bw8, 0);
+    dr_bw_put_bit(bw8, 0);
+    b = fx_take(bw8, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_BIT_DEPTH, "chroma-only 10-bit: bit depth");
+    return 0;
+}
+
+# A slice header with one field set to a value outside its range: the header
+# under test, from first_mb_in_slice 0 / P / PPS 3 / frame_num 1 / lsb 2 /
+# delta 0, then the caller's tail. Returns the error.
+fn fx_sh_head(bw, slice_type, pps): i64 {
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, slice_type);
+    dr_ue_write(bw, pps);
+    dr_bw_put_bits(bw, 1, 4);
+    dr_bw_put_bits(bw, 2, 6);
+    dr_se_write(bw, 0);
+    return 0;
+}
+fn fx_sh_err(bw, ntype, ref_idc, st): i64 {
+    var e = 0;
+    var bits = 0;
+    var sh = fx_parse_sh(bw, ntype, ref_idc, st, &e, &bits);
+    if (sh != 0) { return DR_OK; }
+    return e;
+}
+
+fn test_sh_reject() {
+    var st = fx_store();
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 10);              # slice_type 10: past 9
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "slice_type 10");
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);               # P in an IDR picture
+    dr_ue_write(bw, 3);
+    assert_eq(fx_sh_err(bw, H264_NAL_IDR, 3, st), H264_ERR_BAD_SLICE, "P slice in an IDR");
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 99);              # first_mb_in_slice 99 of 99 MBs
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 3);
+    dr_bw_put_bits(bw, 1, 4);
+    dr_bw_put_bits(bw, 2, 6);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "first_mb 99 of 99");
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 9);               # PPS 9 never received
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_MISSING_PS, "missing PPS");
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 256);             # PPS id 256
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "PPS id 256");
+    # a PPS whose SPS was never received
+    var n = 0;
+    var b = fx_pps(10, 20, 0, 0, 0, 0, &n);
+    h264_ps_store_add_pps(st, b, n);
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 10);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_MISSING_PS, "missing SPS");
+    # idr_pic_id 65536
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 3);
+    dr_bw_put_bits(bw, 0, 4);
+    dr_ue_write(bw, 65536);
+    assert_eq(fx_sh_err(bw, H264_NAL_IDR, 3, st), H264_ERR_BAD_SLICE, "idr_pic_id 65536");
+    # num_ref_idx_l0_active_minus1 16 in a frame
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bit(bw, 1);
+    dr_ue_write(bw, 16);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "17 frame references");
+    # 15 parses (the boundary)
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bit(bw, 1);
+    dr_ue_write(bw, 15);
+    dr_bw_put_bit(bw, 0);
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 1);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), DR_OK, "16 frame references parse");
+    # an MVC modification (idc 4) in a base slice
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 1);
+    dr_ue_write(bw, 4);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "modification idc 4");
+    # more modifications than references (PPS default l0 count 2: three allowed)
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 1);
+    var i = 0;
+    while (i < 4) { dr_ue_write(bw, 0); dr_ue_write(bw, 0); i = i + 1; }
+    dr_ue_write(bw, 3);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "four modifications of three");
+    # abs_diff_pic_num_minus1 16 >= MaxPicNum 16
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 1);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 16);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "abs_diff 16 of MaxPicNum 16");
+    # a weight of 128 (PPS 4: weighted P)
+    b = fx_pps(4, 0, 0, 1, 1, 0, &n);
+    h264_ps_store_add_pps(st, b, n);
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 4);
+    dr_bw_put_bits(bw, 1, 4);
+    dr_bw_put_bits(bw, 2, 6);
+    dr_bw_put_bit(bw, 1);
+    dr_ue_write(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_ue_write(bw, 0);               # luma denom
+    dr_ue_write(bw, 0);               # chroma denom
+    dr_bw_put_bit(bw, 1);
+    dr_se_write(bw, 128);             # luma_weight_l0 128
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "luma weight 128");
+    # luma_log2_weight_denom 8
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 4);
+    dr_bw_put_bits(bw, 1, 4);
+    dr_bw_put_bits(bw, 2, 6);
+    dr_bw_put_bit(bw, 1);
+    dr_ue_write(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_ue_write(bw, 8);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "luma denom 8");
+    # mmco 7
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 1);
+    dr_ue_write(bw, 7);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 1, st), H264_ERR_BAD_SLICE, "mmco 7");
+    # max_long_term_frame_idx_plus1 3 > max_num_ref_frames 2
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 1);
+    dr_ue_write(bw, 4);
+    dr_ue_write(bw, 3);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 1, st), H264_ERR_BAD_SLICE, "max_long_term_frame_idx_plus1 3 of 2");
+    # 67 mmco operations
+    bw = dr_bw_init(512);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 1);
+    i = 0;
+    while (i < 67) { dr_ue_write(bw, 1); dr_ue_write(bw, 0); i = i + 1; }
+    dr_ue_write(bw, 0);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 1, st), H264_ERR_BAD_SLICE, "67 mmco operations");
+    # 66 parse
+    bw = dr_bw_init(512);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 1);
+    i = 0;
+    while (i < 66) { dr_ue_write(bw, 1); dr_ue_write(bw, 0); i = i + 1; }
+    dr_ue_write(bw, 0);
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 1);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 1, st), DR_OK, "66 mmco operations parse");
+    # long_term_reference_flag 1 with max_num_ref_frames 0 (SPS 11)
+    b = fx_sps(66, 11, 1, 0, 0, 0, 2, 0, 10, 8, 1, 0, &n);
+    # rewrite max_num_ref_frames 2 -> 0 by building it by hand instead
+    bw = dr_bw_init(64);
+    dr_bw_put_bits(bw, 66, 8);
+    dr_bw_put_bits(bw, 0, 8);
+    dr_bw_put_bits(bw, 30, 8);
+    dr_ue_write(bw, 11);              # sps id 11
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);               # poc type 2
+    dr_ue_write(bw, 0);               # max_num_ref_frames 0
+    dr_bw_put_bit(bw, 0);
+    dr_ue_write(bw, 10);
+    dr_ue_write(bw, 8);
+    dr_bw_put_bit(bw, 1);
+    dr_bw_put_bit(bw, 1);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    b = fx_take(bw, &n);
+    h264_ps_store_add_sps(st, b, n);
+    b = fx_pps(11, 11, 0, 0, 0, 0, &n);
+    h264_ps_store_add_pps(st, b, n);
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);
+    dr_ue_write(bw, 11);
+    dr_bw_put_bits(bw, 0, 4);
+    dr_ue_write(bw, 0);               # idr_pic_id
+    dr_bw_put_bit(bw, 0);             # no_output_of_prior_pics
+    dr_bw_put_bit(bw, 1);             # long_term_reference_flag 1
+    assert_eq(fx_sh_err(bw, H264_NAL_IDR, 1, st), H264_ERR_BAD_SLICE, "long-term IDR with no references");
+    # cabac_init_idc 3 (PPS 12: CABAC)
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 12);
+    dr_ue_write(bw, 0);
+    dr_bw_put_bit(bw, 1);             # CABAC
+    dr_bw_put_bit(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bits(bw, 0, 2);
+    dr_se_write(bw, 0);
+    dr_se_write(bw, 0);
+    dr_se_write(bw, 0);
+    dr_bw_put_bit(bw, 1);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    b = fx_take(bw, &n);
+    h264_ps_store_add_pps(st, b, n);
+    bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 12);
+    dr_bw_put_bits(bw, 1, 4);
+    dr_bw_put_bits(bw, 2, 6);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_ue_write(bw, 3);               # cabac_init_idc 3
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "cabac_init_idc 3");
+    # SliceQPY 52 and -1 (8-bit: QpBdOffsetY 0); 51 and 0 parse
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 2, 3);
+    dr_se_write(bw, 30);              # 22 + 30 = 52
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "SliceQPY 52");
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 2, 3);
+    dr_se_write(bw, -23);             # -1
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "SliceQPY -1");
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 2, 3);
+    dr_se_write(bw, 29);              # 51
+    dr_ue_write(bw, 1);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), DR_OK, "SliceQPY 51 parses");
+    # disable_deblocking_filter_idc 3, alpha 7, beta -7
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 2, 3);
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 3);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "deblocking idc 3");
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 2, 3);
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_se_write(bw, 7);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "alpha offset 7");
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 2, 3);
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_se_write(bw, 0);
+    dr_se_write(bw, -7);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "beta offset -7");
+    # SP slice_qs_delta past QSY 0 (-27) and 51 (+26)
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 3, 3);
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_se_write(bw, 0);
+    dr_bw_put_bit(bw, 0);
+    dr_se_write(bw, -27);
+    assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "QSY -1");
+    # cut at every length: a truncated header is an error, never a record
+    bw = dr_bw_init(64);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bit(bw, 1);
+    dr_ue_write(bw, 3);
+    dr_bw_put_bit(bw, 0);
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_se_write(bw, 1);
+    dr_se_write(bw, 1);
+    var full = 0;
+    var fb = fx_take(bw, &full);
+    var cut = 0;
+    var bad = 0;
+    while (cut < full - 1) {
+        var br = dr_br_init(fb, cut);
+        var e = 0;
+        if (h264_slice_header_parse(br, H264_NAL_SLICE, 0, st, &e) != 0) { bad = bad + 1; }
+        if (e != DR_ERR_TRUNCATED) { bad = bad + 1; }
+        cut = cut + 1;
+    }
+    assert_eq(bad, 0, "every cut header -> truncated");
+    return 0;
+}
+
+# ================================================================
+# The decoder's scope refusals (h264_dec_scope) and stream handling
+# ================================================================
+# Push an SPS, a PPS and one slice built by the caller; return the push's result.
+fn fx_push(d, sps_b, sps_n, pps_b, pps_n, ntype, ref_idc, sl_b, sl_n): i64 {
+    var n = 0;
+    var nal = fx_nal(3, H264_NAL_SPS, sps_b, sps_n, &n);
+    var rc = h264_decoder_push(d, nal, n);
+    if (rc != DR_OK) { return rc; }
+    nal = fx_nal(3, H264_NAL_PPS, pps_b, pps_n, &n);
+    rc = h264_decoder_push(d, nal, n);
+    if (rc != DR_OK) { return rc; }
+    nal = fx_nal(ref_idc, ntype, sl_b, sl_n, &n);
+    return h264_decoder_push(d, nal, n);
+}
+
+# An IDR I slice for PPS `pps` under an SPS with poc type `poc` (0: lsb u(6)),
+# frame_mbs_only_flag `fmbs` (0: a field_pic_flag 0 follows frame_num) and
+# separate_colour_plane_flag `sep` (1: colour_plane_id 0 precedes frame_num).
+fn fx_idr_slice_x(pps, poc, red, slice_type, fmbs, sep, out_len): i64 {
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);               # first_mb_in_slice
+    dr_ue_write(bw, slice_type);      # slice_type
+    dr_ue_write(bw, pps);             # pps
+    if (sep) { dr_bw_put_bits(bw, 0, 2); }   # colour_plane_id
+    dr_bw_put_bits(bw, 0, 4);         # frame_num
+    if (fmbs == 0) { dr_bw_put_bit(bw, 0); } # field_pic_flag 0
+    dr_ue_write(bw, 0);               # idr_pic_id
+    if (poc == 0) { dr_bw_put_bits(bw, 0, 6); }   # pic_order_cnt_lsb (bfp 0 in fx_scope's PPS)
+    if (red > 0) { dr_ue_write(bw, red - 1); }    # redundant_pic_cnt (fx_scope's `red`)
+    dr_bw_put_bit(bw, 0);             # no_output_of_prior_pics_flag
+    dr_bw_put_bit(bw, 0);             # long_term_reference_flag
+    dr_se_write(bw, 0);               # slice_qp_delta
+    if ((slice_type % 5) == 4) { dr_se_write(bw, 0); }   # slice_qs_delta (SI)
+    dr_ue_write(bw, 1);               # deblocking off
+    dr_bw_put_bits(bw, 0x5A, 8);      # slice data the decoder does not reach yet
+    return fx_take(bw, out_len);
+}
+fn fx_idr_slice(pps, poc, red, slice_type, out_len): i64 {
+    return fx_idr_slice_x(pps, poc, red, slice_type, 1, 0, out_len);
+}
+
+# One decoder, one SPS (`sps_b`), a PPS 0 -> SPS 0, one IDR slice of
+# `slice_type`: the refusal reason.
+# `red`: 0 no redundant_pic_cnt_present_flag; 1 the flag with redundant_pic_cnt 0
+# (a primary slice); 2 the flag with redundant_pic_cnt 1 (a redundant slice).
+fn fx_scope(sps_b, sps_n, red, slice_type): i64 {
+    var d = h264_decoder_new();
+    var e = 0;
+    var sps = h264_sps_parse(sps_b, sps_n, &e);
+    var poc = h264_sps_pic_order_cnt_type(sps);
+    var flag = 0;
+    if (red > 0) { flag = 1; }
+    var pn = 0;
+    var pb = fx_pps(0, 0, 0, 0, 0, flag, &pn);
+    var sn = 0;
+    var sb = fx_idr_slice_x(0, poc, red, slice_type, h264_sps_frame_mbs_only(sps),
+      h264_sps_separate_colour_plane(sps), &sn);
+    var rc = fx_push(d, sps_b, sps_n, pb, pn, H264_NAL_IDR, 3, sb, sn);
+    if (rc != DR_ERR_UNSUPPORTED) { return 100 + rc; }
+    return h264_decoder_refusal(d);
+}
+
+fn test_dec_scope() {
+    var n = 0;
+    # in scope (Baseline 4:2:0 8-bit progressive): refused only as not built yet
+    var b = fx_sps(66, 0, 1, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_NOT_YET, "Baseline I: refused not-yet");
+    # High with 4:2:0 8-bit is in scope too
+    b = fx_sps(100, 0, 1, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(fx_scope(b, n, 0, 7), H264_REFUSE_NOT_YET, "High 4:2:0 8-bit: refused not-yet");
+    # a wider profile using only in-scope features decodes: refusal is by feature
+    b = fx_sps(122, 0, 1, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_NOT_YET, "High 4:2:2 profile at 4:2:0 8-bit: refused not-yet");
+    b = fx_sps(66, 0, 1, 0, 0, 0, 0, 0, 10, 4, 0, 0, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_INTERLACED, "frame_mbs_only 0: interlaced");
+    b = fx_sps(77, 0, 1, 0, 0, 0, 0, 0, 10, 4, 0, 1, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_INTERLACED, "MBAFF: interlaced");
+    b = fx_sps(122, 0, 2, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_CHROMA_FORMAT, "4:2:2: chroma format");
+    b = fx_sps(100, 0, 0, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_CHROMA_FORMAT, "monochrome: chroma format");
+    b = fx_sps(244, 0, 3, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_CHROMA_FORMAT, "4:4:4: chroma format");
+    b = fx_sps(244, 0, 3, 1, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_CHROMA_FORMAT, "separate planes: chroma format");
+    b = fx_sps(110, 0, 1, 0, 2, 0, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_BIT_DEPTH, "10-bit: bit depth");
+    b = fx_sps(244, 0, 1, 0, 0, 1, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_LOSSLESS, "qpprime bypass: lossless");
+    b = fx_sps(66, 0, 1, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    # redundant_pic_cnt_present_flag 1: a primary slice (cnt 0) is in scope, a redundant one is not
+    assert_eq(fx_scope(b, n, 1, 2), H264_REFUSE_NOT_YET, "primary slice with the flag: refused not-yet");
+    assert_eq(fx_scope(b, n, 2, 2), H264_REFUSE_REDUNDANT, "redundant_pic_cnt 1: redundant");
+    assert_eq(fx_scope(b, n, 0, 9), H264_REFUSE_SP_SI, "SI slice: sp-si");
+    # FMO: PPS with two slice groups
+    var d = h264_decoder_new();
+    var pn = 0;
+    var pb = fx_pps_fmo(1, 2, &pn);   # PPS 2, map type 2
+    var sn = 0;
+    var sb = fx_idr_slice(2, 0, 0, 2, &sn);
+    assert_eq(fx_push(d, b, n, pb, pn, H264_NAL_IDR, 3, sb, sn), DR_ERR_UNSUPPORTED, "FMO refused");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_FMO, "FMO: fmo");
+    # SP: a non-IDR SP slice
+    d = h264_decoder_new();
+    pb = fx_pps(0, 0, 0, 0, 0, 0, &pn);
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 3);               # SP
+    dr_ue_write(bw, 0);
+    dr_bw_put_bits(bw, 1, 4);
+    dr_bw_put_bits(bw, 0, 6);
+    dr_bw_put_bit(bw, 0);             # no override
+    dr_bw_put_bit(bw, 0);             # no modification
+    dr_se_write(bw, 0);               # qp (ref_idc 0)
+    dr_bw_put_bit(bw, 0);             # sp_for_switch
+    dr_se_write(bw, 0);               # qs
+    dr_ue_write(bw, 1);
+    sb = fx_take(bw, &sn);
+    assert_eq(fx_push(d, b, n, pb, pn, H264_NAL_SLICE, 0, sb, sn), DR_ERR_UNSUPPORTED, "SP refused");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_SP_SI, "SP: sp-si");
+    # data partition A
+    d = h264_decoder_new();
+    var one = alloc(4);
+    store8(one, 0x80);
+    var nal = fx_nal(2, H264_NAL_DPA, one, 1, &sn);
+    assert_eq(h264_decoder_push(d, nal, sn), DR_ERR_UNSUPPORTED, "partition A refused");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_DATA_PARTITION, "partition A: data-partition");
+    d = h264_decoder_new();
+    nal = fx_nal(2, H264_NAL_DPC, one, 1, &sn);
+    assert_eq(h264_decoder_push(d, nal, sn), DR_ERR_UNSUPPORTED, "partition C refused");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_DATA_PARTITION, "partition C: data-partition");
+    # the reason names
+    assert_eq(fx_streq(h264_refusal_name(H264_REFUSE_NOT_YET), "not-yet"), 1, "name not-yet");
+    assert_eq(fx_streq(h264_refusal_name(H264_REFUSE_INTERLACED), "interlaced"), 1, "name interlaced");
+    assert_eq(fx_streq(h264_refusal_name(H264_REFUSE_DATA_PARTITION), "data-partition"), 1,
+      "name data-partition");
+    return 0;
+}
+
+fn test_dec_stream() {
+    var d = h264_decoder_new();
+    var n = 0;
+    # ignored units: SEI, AUD, end of sequence / stream, filler, SPS extension,
+    # prefix, subset SPS, slice extension, auxiliary slice
+    var one = alloc(4);
+    store8(one, 0x80);
+    var types = alloc(80);
+    store64(types, H264_NAL_SEI);
+    store64(types + 8, H264_NAL_AUD);
+    store64(types + 16, H264_NAL_EOSEQ);
+    store64(types + 24, H264_NAL_EOSTREAM);
+    store64(types + 32, H264_NAL_FILLER);
+    store64(types + 40, H264_NAL_SPS_EXT);
+    store64(types + 48, H264_NAL_PREFIX);
+    store64(types + 56, H264_NAL_SUBSET_SPS);
+    store64(types + 64, H264_NAL_SLICE_EXT);
+    store64(types + 72, H264_NAL_AUX_SLICE);
+    var i = 0;
+    var ok = 0;
+    while (i < 10) {
+        var nal = fx_nal(0, load64(types + (i * 8)), one, 1, &n);
+        if (h264_decoder_push(d, nal, n) == DR_OK) { ok = ok + 1; }
+        i = i + 1;
+    }
+    assert_eq(ok, 10, "ten ignored unit types pass");
+    assert_eq(h264_decoder_units(d), 10, "ten units counted");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NONE, "no refusal");
+    # a slice naming a PPS never received: an error, not a refusal
+    var sb = fx_idr_slice(0, 0, 0, 2, &n);
+    var nal2 = fx_nal(3, H264_NAL_IDR, sb, n, &n);
+    assert_eq(h264_decoder_push(d, nal2, n), H264_ERR_MISSING_PS, "missing PPS fails the unit");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NONE, "a failure is not a refusal");
+    # sticky: every later push returns the same code, an SPS included
+    var spb = fx_sps_simple(0, &n);
+    var nal3 = fx_nal(3, H264_NAL_SPS, spb, n, &n);
+    assert_eq(h264_decoder_push(d, nal3, n), H264_ERR_MISSING_PS, "sticky after a failure");
+    assert_eq(h264_decoder_err(d), H264_ERR_MISSING_PS, "err holds it");
+    # forbidden_zero_bit fails the unit
+    d = h264_decoder_new();
+    var fb = alloc(2);
+    store8(fb, 0x85);
+    store8(fb + 1, 0x80);
+    assert_eq(h264_decoder_push(d, fb, 2), DR_ERR_FORBIDDEN_BIT, "forbidden bit fails");
+    # an SPS that fails to parse fails the unit
+    d = h264_decoder_new();
+    store8(fb, 0x67);                 # SPS header, one payload byte
+    assert_eq(h264_decoder_push(d, fb, 2), DR_ERR_TRUNCATED, "truncated SPS fails");
+    # the whole of an Annex-B stream: SPS, PPS, IDR slice -> refused not-yet, after three units
+    d = h264_decoder_new();
+    var s1 = 0;
+    var s2 = 0;
+    var s3 = 0;
+    var b1 = fx_sps_simple(0, &s1);
+    var w1 = 0;
+    var l1 = 0;
+    h264_annexb_wrap(3, H264_NAL_SPS, b1, s1, 1, &w1, &l1);
+    var b2 = fx_pps(0, 0, 0, 0, 0, 0, &s2);
+    var w2 = 0;
+    var l2 = 0;
+    h264_annexb_wrap(3, H264_NAL_PPS, b2, s2, 0, &w2, &l2);
+    var b3 = fx_idr_slice(0, 0, 0, 7, &s3);
+    var w3 = 0;
+    var l3 = 0;
+    h264_annexb_wrap(3, H264_NAL_IDR, b3, s3, 0, &w3, &l3);
+    var all = alloc(l1 + l2 + l3);
+    memcpy(all, w1, l1);
+    memcpy(all + l1, w2, l2);
+    memcpy(all + l1 + l2, w3, l3);
+    assert_eq(h264_decoder_push_annexb(d, all, l1 + l2 + l3), DR_ERR_UNSUPPORTED, "stream: refused");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "stream: refused not-yet");
+    assert_eq(h264_decoder_units(d), 3, "stream: three units");
+    assert_eq(h264_decoder_slices(d), 1, "stream: one slice parsed");
+    assert_eq(h264_sh_slice_type(h264_decoder_last_slice(d)), 7, "stream: the slice's header kept");
+    return 0;
+}
+
+# ================================================================
+# The syntax trace (src/h264_trace.cyr)
+# ================================================================
+fn fx_tr_text(): i64 {
+    var n = h264_tr_len();
+    var t = alloc(n + 1);
+    var i = 0;
+    while (i < n) { store8(t + i, load8(h264_tr_buf() + i)); i = i + 1; }
+    store8(t + n, 0);
+    return t;
+}
+
+fn test_trace() {
+    var n = 0;
+    var e = 0;
+    var b = fx_sps_simple(0, &n);
+    # off: nothing is written
+    var s0 = h264_sps_parse(b, n, &e);
+    assert(s0 != 0, "untraced parse");
+    assert_eq(h264_tr_enable(64), DR_OK, "trace on");
+    var s1 = h264_sps_parse(b, n, &e);
+    assert(s1 != 0, "traced parse");
+    var t = fx_tr_text();
+    # the SPS's first lines: base 8 (the NAL header byte precedes the RBSP)
+    var want = "8 profile_idc 66\n16 constraint_set0_flag 0\n17 constraint_set1_flag 0\n";
+    assert_eq(fx_strneq(t, want, strlen(want)), 1, "first lines: positions, names, values");
+    # the trace grew past its 64-byte start and holds every element
+    assert_gt(h264_tr_len(), 64, "trace grew");
+    var lines = 0;
+    var i = 0;
+    while (i < h264_tr_len()) {
+        if (load8(t + i) == 10) { lines = lines + 1; }
+        i = i + 1;
+    }
+    assert_eq(lines, 21, "one line per SPS element (21 here)");
+    # the traced parse reads exactly what the untraced one did
+    var off = 0;
+    var same = 1;
+    while (off < H264_SPS_SIZE) {
+        if ((off != 256) && (off != 272)) {   # pointers (cycle, scaling lists) differ per parse
+            if (load64(s0 + off) != load64(s1 + off)) { same = 0; }
+        }
+        off = off + 8;
+    }
+    assert_eq(same, 1, "traced and untraced records are equal");
+    # a signed value, a mark, the NAL header
+    h264_tr_clear();
+    h264_tr_mark("# nal 4 5");
+    h264_tr_nal_header(0x65);
+    var pn = 0;
+    var pb = fx_pps(3, 0, 1, 0, 0, 0, &pn);
+    h264_pps_parse(pb, pn, 0, &e);
+    t = fx_tr_text();
+    want = "# nal 4 5\n0 forbidden_zero_bit 0\n1 nal_ref_idc 3\n3 nal_unit_type 5\n8 pic_parameter_set_id 3\n";
+    assert_eq(fx_strneq(t, want, strlen(want)), 1, "mark, NAL header, then the PPS");
+    var neg = "pic_init_qp_minus26 -4\n";
+    var found = 0;
+    i = 0;
+    while (i < h264_tr_len()) {
+        if ((i + strlen(neg)) <= h264_tr_len()) {
+            if (fx_strneq(t + i, neg, strlen(neg))) { found = 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(found, 1, "a negative value is written with its sign");
+    # a failed read writes nothing: an SPS cut after level_idc
+    h264_tr_clear();
+    h264_sps_parse(b, 3, &e);
+    t = fx_tr_text();
+    lines = 0;
+    i = 0;
+    while (i < h264_tr_len()) {
+        if (load8(t + i) == 10) { lines = lines + 1; }
+        i = i + 1;
+    }
+    assert_eq(lines, 9, "a cut SPS: profile, six flags, reserved, level; the failed id read adds none");
+    # a failed u(n) read writes nothing either: an SPS cut inside level_idc
+    h264_tr_clear();
+    h264_sps_parse(b, 2, &e);
+    t = fx_tr_text();
+    lines = 0;
+    i = 0;
+    while (i < h264_tr_len()) {
+        if (load8(t + i) == 10) { lines = lines + 1; }
+        i = i + 1;
+    }
+    assert_eq(lines, 8, "cut inside level_idc: profile, six flags, reserved; the failed u(8) adds none");
+    # the base moves every position, and enabling the trace restores it to 8
+    h264_tr_clear();
+    h264_tr_set_base(0);
+    h264_sps_parse(b, n, &e);
+    t = fx_tr_text();
+    want = "0 profile_idc 66\n";
+    assert_eq(fx_strneq(t, want, strlen(want)), 1, "base 0");
+    assert_eq(h264_tr_enable(64), DR_OK, "re-enabled");
+    h264_sps_parse(b, n, &e);
+    t = fx_tr_text();
+    want = "8 profile_idc 66\n";
+    assert_eq(fx_strneq(t, want, strlen(want)), 1, "enable restores base 8");
+    # a growth that fails cuts the trace and leaves the parse alone
+    assert_eq(h264_tr_enable(64), DR_OK, "trace on again");
+    dr_alloc_fail_at(3);              # br, the record, then the first growth
+    var s2 = h264_sps_parse(b, n, &e);
+    dr_alloc_fail_at(0);
+    assert(s2 != 0, "the parse survives a failed trace growth");
+    assert_eq(h264_sps_width(s2), 176, "and reads right");
+    assert_eq(h264_tr_err(), DR_ERR_OOM, "the trace reports its OOM");
+    h264_tr_disable();
+    assert_eq(h264_tr_on(), 0, "trace off");
+    return 0;
+}
+
+# ---- OOM fault injection: the store, the slice header, the decoder; every failed
+# allocation is reported as DR_ERR_OOM. The fixtures are built BEFORE the sweep (the
+# bit writer allocates through dr_alloc, which the sweep fails) and passed in `fx`:
+# eight (buffer, length) pairs ----
+fn fx_oom_get(fx, k): i64 { return load64(fx + (k * 16)); }
+fn fx_oom_len(fx, k): i64 { return load64(fx + (k * 16) + 8); }
+fn h264_hdr_oom_op(fx): i64 {
+    var st = h264_ps_store_new();
+    if (st == 0) { return DR_ERR_OOM; }
+    var rc = h264_ps_store_add_sps(st, fx_oom_get(fx, 0), fx_oom_len(fx, 0));
+    if (rc != DR_OK) { return rc; }
+    rc = h264_ps_store_add_sps(st, fx_oom_get(fx, 1), fx_oom_len(fx, 1));
+    if (rc != DR_OK) { return rc; }
+    rc = h264_ps_store_add_pps(st, fx_oom_get(fx, 2), fx_oom_len(fx, 2));
+    if (rc != DR_OK) { return rc; }
+    rc = h264_ps_store_add_pps(st, fx_oom_get(fx, 3), fx_oom_len(fx, 3));
+    if (rc != DR_OK) { return rc; }
+    var br = dr_br_init(fx_oom_get(fx, 4), fx_oom_len(fx, 4));
+    if (br == 0) { return DR_ERR_OOM; }
+    var e = 0;
+    if (h264_slice_header_parse(br, H264_NAL_SLICE, 1, st, &e) == 0) { return e; }
+    var d = h264_decoder_new();
+    if (d == 0) { return DR_ERR_OOM; }
+    rc = h264_decoder_push(d, fx_oom_get(fx, 5), fx_oom_len(fx, 5));
+    if (rc != DR_OK) { return rc; }
+    rc = h264_decoder_push(d, fx_oom_get(fx, 6), fx_oom_len(fx, 6));
+    if (rc != DR_OK) { return rc; }
+    rc = h264_decoder_push(d, fx_oom_get(fx, 7), fx_oom_len(fx, 7));
+    if (rc != DR_ERR_UNSUPPORTED) { return rc; }
+    return DR_OK;
+}
+fn test_hdr_oom() {
+    var fx = alloc(8 * 16);
+    var n = 0;
+    var b = fx_sps_poc1(3, 1, 2, 3, &n);     # SPS 5: poc type 1 with a cycle
+    store64(fx, b); store64(fx + 8, n);
+    b = fx_sps_vui(1, 2, 4, &n);             # SPS 1: VUI with HRD
+    store64(fx + 16, b); store64(fx + 24, n);
+    b = fx_pps_tail(1, 1, -3, &n);           # PPS 1: the High tail with a scaling list
+    store64(fx + 32, b); store64(fx + 40, n);
+    b = fx_pps(4, 1, 0, 1, 1, 0, &n);        # PPS 4 -> SPS 1: weighted prediction
+    store64(fx + 48, b); store64(fx + 56, n);
+    # a P slice under PPS 4 (SPS 1: poc type 2, frame_num u(4)) with a list 0
+    # modification, a weight table and adaptive marking
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);                      # first_mb_in_slice
+    dr_ue_write(bw, 0);                      # P
+    dr_ue_write(bw, 4);                      # pps 4
+    dr_bw_put_bits(bw, 1, 4);                # frame_num
+    dr_bw_put_bit(bw, 1);                    # override
+    dr_ue_write(bw, 0);                      # l0 count 0
+    dr_bw_put_bit(bw, 1);                    # ref_pic_list_modification_flag_l0
+    dr_ue_write(bw, 0);                      #   idc 0
+    dr_ue_write(bw, 0);                      #   abs_diff 0
+    dr_ue_write(bw, 3);                      #   end
+    dr_ue_write(bw, 0);                      # luma_log2_weight_denom
+    dr_ue_write(bw, 0);                      # chroma_log2_weight_denom
+    dr_bw_put_bit(bw, 0);                    # luma_weight_l0_flag
+    dr_bw_put_bit(bw, 0);                    # chroma_weight_l0_flag
+    dr_bw_put_bit(bw, 1);                    # adaptive_ref_pic_marking_mode_flag
+    dr_ue_write(bw, 1);                      #   mmco 1
+    dr_ue_write(bw, 0);                      #   difference 0
+    dr_ue_write(bw, 0);                      #   end
+    dr_se_write(bw, 0);                      # slice_qp_delta
+    dr_ue_write(bw, 1);                      # deblocking off
+    b = fx_take(bw, &n);
+    store64(fx + 64, b); store64(fx + 72, n);
+    b = fx_sps_simple(0, &n);
+    b = fx_nal(3, H264_NAL_SPS, b, n, &n);
+    store64(fx + 80, b); store64(fx + 88, n);
+    b = fx_pps(0, 0, 0, 0, 0, 0, &n);
+    b = fx_nal(3, H264_NAL_PPS, b, n, &n);
+    store64(fx + 96, b); store64(fx + 104, n);
+    b = fx_idr_slice(0, 0, 0, 2, &n);
+    b = fx_nal(3, H264_NAL_IDR, b, n, &n);
+    store64(fx + 112, b); store64(fx + 120, n);
+    var count = 0;
+    assert_eq(dr_alloc_sweep(&h264_hdr_oom_op, fx, &count), 0,
+      "store, PS parses, slice header, decoder: every failure -> OOM");
+    assert_gt(count, 10, "...over every allocation they make");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("h264 sps: poc type 1, VUI, scaling lists");
+    test_sps_poc1();
+    test_sps_vui();
+    test_sps_scaling_lists();
+    test_group("h264 pps: more_rbsp_data, the tail, slice groups");
+    test_more_rbsp_data();
+    test_pps_tail();
+    test_pps_fmo();
+    test_group("h264 parameter-set store");
+    test_ps_store();
+    test_group("h264 slice header");
+    test_sh_idr_i();
+    test_sh_p();
+    test_sh_b_weights();
+    test_sh_branches();
+    test_sh_gaps();
+    test_sh_reject();
+    test_group("h264 decoder: scope and stream");
+    test_dec_scope();
+    test_dec_stream();
+    test_group("h264 syntax trace");
+    test_trace();
+    test_group("OOM fault injection");
+    test_hdr_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);
