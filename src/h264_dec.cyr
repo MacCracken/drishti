@@ -12,14 +12,16 @@
 # that declares a wider profile but uses only in-scope features decodes.
 #
 # What is in scope but not built yet is refused the same way with
-# H264_REFUSE_NOT_YET (0.9.0 bite 1: every slice's data — roadmap.md
-# § 0.9.x lists the batches that build it), so the conformance gate can
-# hold each stream to exactly how far the decoder gets.
+# H264_REFUSE_NOT_YET, so the conformance gate can hold each stream to exactly
+# how far the decoder gets (roadmap.md § 0.9.x lists the batches that build
+# the rest). 0.9.0 bite 2: an I slice under CAVLC has its data parsed in full
+# (src/h264_mb.cyr) before the refusal, so a malformed one fails instead; every
+# other slice is refused at its header.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/h264_trace.cyr,
-# src/h264_ps.cyr, src/h264_slice.cyr. Every symbol carries the h264_
-# family prefix (h264_decoder_* / h264_dec_*).
+# src/h264_ps.cyr, src/h264_slice.cyr, src/h264_cavlc.cyr, src/h264_mb.cyr.
+# Every symbol carries the h264_ family prefix (h264_decoder_* / h264_dec_*).
 #
 # Spec: ITU-T Rec. H.264 (06/2026) — 7.3.1 / 7.4.1 (NAL units, Table 7-1),
 # 7.4.1.2.1 (parameter-set activation), A.2 (profiles: what each tool
@@ -32,7 +34,7 @@
 #   +24: units   — NAL units pushed
 #   +32: slices  — slice NAL units parsed
 #   +40: last    — the last slice's H264SliceHdr (0 before the first)
-#   +48: reserved
+#   +48: pic     — the H264Pic the current picture's slices parse into
 #   +56: reserved
 
 enum H264Refuse {
@@ -75,6 +77,10 @@ fn h264_decoder_new(): i64 {
     dr_persist_end();
     if (st == 0) { return 0; }
     store64(d, st);
+    if (h264_cavlc_init() != DR_OK) { return 0; }
+    var pic = h264_pic_new();
+    if (pic == 0) { return 0; }
+    store64(d + 48, pic);
     return d;
 }
 
@@ -171,13 +177,25 @@ fn h264_decoder_push(d, nal, len): i64 {
     var sh = h264_slice_header_parse(br, ntype, ref_idc, st, &e);
     if (sh == 0) { return h264_dec_fail(d, e); }
     store64(d + 32, load64(d + 32) + 1);
+    var prev = load64(d + 40);
     store64(d + 40, sh);
     var pps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
     var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
     var why = h264_dec_scope(sps, pps, sh);
     if (why != H264_REFUSE_NONE) { return h264_dec_refuse(d, why); }
+    if (h264_mb_parseable(sps, pps, sh)) {
+        var pic = load64(d + 48);
+        if (h264_sh_new_picture(prev, sh, sps)) {
+            rc = h264_pic_begin(pic, sps);
+            if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+        }
+        rc = h264_slice_data_i(pic, br, sh, rb, rlen);
+        if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+    }
     return h264_dec_refuse(d, H264_REFUSE_NOT_YET);
 }
+
+fn h264_decoder_pic(d): i64 { return load64(d + 48); }
 
 # Push every NAL unit of an Annex-B byte stream buf[0..len) in order. Returns
 # DR_OK, the scan's error, or the decoder's sticky error.

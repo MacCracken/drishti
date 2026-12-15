@@ -138,6 +138,13 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   CANL1_TOSHIBA_G shows `constraint_set1_flag` 0 in its fourth SPS where every SPS of the stream codes 1; JM labels
   `log2_max_mv_length_horizontal` / `_vertical` in swapped order (the values are equal in every vector); the SVA
   traces print `num_ref_idx_lX_active_minus1` one low (the codeword they print is right).
+- **What JM's decoder traces print, and how drishti's trace is compared with them** (0.9.0 bite 2): every
+  slice-data element with its bit position. JM builds differ in three places, each settled from the codeword the
+  trace prints beside the value: `coded_block_pattern` (some print the codeNum, some the Table 9-4 value: both sides
+  compare the codeNum), `trailing_ones_sign` (some print the sign, some the flag: the codeword bit is the flag), and
+  `coeff_level` — JM prints a block's first non-trailing-one level (when TrailingOnes < 3) as its VLC function reads
+  it, before 9.2.2 step 7's `levelCode + 2`, which ldecod applies afterwards as one step away from zero
+  (`level += (level > 0) ? 1 : -1`); the comparator turns that printed value into 9.2.2's levelVal.
 - **ffmpeg `trace_headers`** (`libavcodec/cbs_h264_syntax_template.c`) — a third reading of every header, used by
   the gate on the streams it generates (x264 and openh264 encodes), and the source of each generated case's
   property guard.

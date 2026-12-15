@@ -20,7 +20,9 @@
 # TRACE mode parses every SPS, PPS and slice header of the stream against
 # the parameter sets received so far, whatever the 0.9.x scope, and carries
 # on past a unit that fails (printing it): it checks the PARSERS against
-# JM's trace on the whole corpus, in scope or not. DECODE mode runs the
+# JM's trace on the whole corpus, in scope or not. A slice whose data drishti
+# parses (0.9.0: CAVLC I slices in scope, src/h264_mb.cyr) has it parsed too,
+# after a "# data" line; any other slice gets "# no-data". DECODE mode runs the
 # decoder (src/h264_dec.cyr), which refuses what lies past the 0.9.x scope (roadmap.md) and stops
 # at the first failed or refused unit.
 #
@@ -55,7 +57,12 @@ fn h264c_trace(buf, n): i64 {
     if (h264_tr_enable(1048576) != DR_OK) { h264c_puts("SUMMARY oom\n"); return 1; }
     var st = h264_ps_store_new();
     var s = h264_scan_init(buf, n);
-    if ((st == 0) || (s == 0)) { h264c_puts("SUMMARY oom\n"); return 1; }
+    var pic = h264_pic_new();
+    if ((st == 0) || (s == 0) || (pic == 0) || (h264_cavlc_init() != DR_OK)) {
+        h264c_puts("SUMMARY oom\n");
+        return 1;
+    }
+    var prev = 0;
     var k = 0;
     var failed = 0;
     var mark = alloc(64);
@@ -113,6 +120,20 @@ fn h264c_trace(buf, n): i64 {
                     var e = 0;
                     var sh = h264_slice_header_parse(br, ntype, ref_idc, st, &e);
                     if (sh == 0) { rc = e; }
+                    if (sh != 0) {
+                        # the slice's data, where drishti parses it (0.9.0: CAVLC I slices in scope)
+                        var pps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
+                        var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
+                        var newpic = h264_sh_new_picture(prev, sh, sps);
+                        prev = sh;
+                        if (h264_mb_parseable(sps, pps, sh)) {
+                            if (newpic) { rc = h264_pic_begin(pic, sps); }
+                            h264_tr_mark("# data");
+                            if (rc == DR_OK) { rc = h264_slice_data_i(pic, br, sh, rb, rlen); }
+                        } else {
+                            h264_tr_mark("# no-data");
+                        }
+                    }
                 }
             }
             if (rc != DR_OK) {

@@ -1,0 +1,521 @@
+# @public — drishti H.264/AVC CAVLC (spec 9.2): the residual block syntax
+# residual_block_cavlc() (7.3.5.3.2) with its coeff_token (9.2.1), level
+# (9.2.2, 9.2.2.1) and run (9.2.3) parsing, and the me(v) mapping of
+# coded_block_pattern (9.1.2, Table 9-4). The caller derives nC (9.2.1, from
+# the neighbouring blocks: src/h264_mb.cyr); this module reads one block.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on
+# src/drishti.cyr (DR_ERR_*, dr_alloc_keep), src/bits.cyr (DrBr,
+# dr_br_peek_bits), src/h264_nal.cyr (H264_ERR_BAD_MB) and
+# src/h264_trace.cyr (the trace). Every symbol carries the h264_ family prefix
+# (h264_cavlc_*).
+#
+# THE TABLES are generated: `scripts/refs/h264_cavlc_ref.py --emit` reads
+# Tables 9-4(a), 9-5, 9-7, 9-8, 9-9 and 9-10 out of the spec's own text and
+# checks them (every (TrailingOnes, TotalCoeff) pair once per column, each
+# table prefix-free, total_zeros and run_before taking exactly their value
+# ranges, Table 9-4 a permutation both ways); the fill below is its output,
+# pasted unchanged. Table ids: 0..5 coeff_token by nC column (0 <= nC < 2,
+# 2 <= nC < 4, 4 <= nC < 8, 8 <= nC, nC == -1, nC == -2), value TotalCoeff * 4
+# + TrailingOnes; 6..20 total_zeros for 4x4 blocks, tzVlcIndex 1..15; 21..23
+# for chroma DC 2x2 (tzVlcIndex 1..3); 24..30 for chroma DC 2x4 (1..7); 31..37
+# run_before for zerosLeft 1..6 and > 6. Each entry is code | (length << 20) |
+# (value << 32); a codeword is matched by peeking 16 bits (the longest is 16).
+#
+# THE REFUSALS (H264_ERR_BAD_MB unless noted): a codeword in no table
+# (DR_ERR_BAD_VLC); TotalCoeff above maxNumCoeff, or 16 when maxNumCoeff is 15
+# (9.2.1); total_zeros past the block (above endIdx - startIdx + 1 - TotalCoeff,
+# where a coefficient would land outside it); run_before above zerosLeft;
+# level_prefix above 31; a level outside the 8-bit range [-2^15, 2^15 - 1]
+# (8.5.12: -2^(7 + bitDepth) .. 2^(7 + bitDepth) - 1). A stream cut inside a
+# block is DR_ERR_TRUNCATED. Known answers: scripts/refs/h264_cavlc_ref.py
+# --answers, asserted by tests/h264_cavlc.tcyr.
+#
+# H264CavlcTables (heap, built once, kept): +0 the entries (H264_CAVLC_MAX
+# i64), +8 the table index (38 x (start, count), i64), +16 the entry count,
+# +24 the 48 coded_block_pattern values (Intra | Inter << 8, i64). Two kept
+# 16-entry i64 scratch arrays hold one block's levels and runs (one block is
+# read at a time).
+
+enum H264CavlcConst {
+    H264_CAVLC_MAX     = 600;   # entries (the tables hold 513)
+    H264_CAVLC_TABLES  = 38;
+    H264_CAVLC_TZ4     = 5;     # + tzVlcIndex: total_zeros, 4x4 blocks
+    H264_CAVLC_TZ22    = 20;    # + tzVlcIndex: chroma DC 2x2
+    H264_CAVLC_TZ24    = 23;    # + tzVlcIndex: chroma DC 2x4
+    H264_CAVLC_RUN     = 30;    # + Min( zerosLeft, 7 ): run_before
+    H264_CAVLC_LEVEL_MIN = -32768;
+    H264_CAVLC_LEVEL_MAX = 32767;
+}
+
+var H264_CAVLC_T = 0;          # the tables (0 until built)
+var H264_CAVLC_BUILD = 0;      # the tables being built
+var H264_CAVLC_CUR = 0;        # the table being filled
+var H264_CAVLC_LEVELS = 0;     # levelVal[ 16 ] (i64): one block's scratch, kept
+var H264_CAVLC_RUNS = 0;       # runVal[ 16 ] (i64)
+
+fn h264_cavlc_begin(id): i64 {
+    H264_CAVLC_CUR = id;
+    var ix = load64(H264_CAVLC_BUILD + 8) + (id * 16);
+    store64(ix, load64(H264_CAVLC_BUILD + 16));
+    store64(ix + 8, 0);
+    return 0;
+}
+fn h264_cavlc_put(v): i64 {
+    var n = load64(H264_CAVLC_BUILD + 16);
+    store64(load64(H264_CAVLC_BUILD) + (n * 8), v);
+    store64(H264_CAVLC_BUILD + 16, n + 1);
+    var ix = load64(H264_CAVLC_BUILD + 8) + (H264_CAVLC_CUR * 16);
+    store64(ix + 8, load64(ix + 8) + 1);
+    return 0;
+}
+fn h264_cavlc_end(): i64 { return 0; }
+fn h264_cavlc_cbp(k, v): i64 {
+    store64(load64(H264_CAVLC_BUILD + 24) + (k * 8), v);
+    return 0;
+}
+
+# The fill: scripts/refs/h264_cavlc_ref.py --emit, unchanged.
+fn h264_cavlc_fill(): i64 {
+    h264_cavlc_begin(0);   # coeff_token, nC column 0: 62 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(17186160645); h264_cavlc_put(21476933633);
+    h264_cavlc_put(34368126983); h264_cavlc_put(38660997124); h264_cavlc_put(42952818689);
+    h264_cavlc_put(51549044743); h264_cavlc_put(55842963462); h264_cavlc_put(60136882181);
+    h264_cavlc_put(64429752323); h264_cavlc_put(68729962503); h264_cavlc_put(73023881222);
+    h264_cavlc_put(77317799941); h264_cavlc_put(81610670083); h264_cavlc_put(85910880263);
+    h264_cavlc_put(90204798982); h264_cavlc_put(94498717701); h264_cavlc_put(98791587844);
+    h264_cavlc_put(103092846607); h264_cavlc_put(107385716742); h264_cavlc_put(111679635461);
+    h264_cavlc_put(115972505604); h264_cavlc_put(120272715787); h264_cavlc_put(124567683086);
+    h264_cavlc_put(128860553221); h264_cavlc_put(133153423364); h264_cavlc_put(137452584968);
+    h264_cavlc_put(141747552266); h264_cavlc_put(146042519565); h264_cavlc_put(150334341124);
+    h264_cavlc_put(154633502735); h264_cavlc_put(158928470030); h264_cavlc_put(163222388745);
+    h264_cavlc_put(167515258884); h264_cavlc_put(171813371915); h264_cavlc_put(176108339210);
+    h264_cavlc_put(180403306509); h264_cavlc_put(184697225228); h264_cavlc_put(188994289679);
+    h264_cavlc_put(193289256974); h264_cavlc_put(197583175689); h264_cavlc_put(201878142988);
+    h264_cavlc_put(206174158859); h264_cavlc_put(210469126154); h264_cavlc_put(214764093453);
+    h264_cavlc_put(219058012168); h264_cavlc_put(223355076623); h264_cavlc_put(227648995329);
+    h264_cavlc_put(231943962633); h264_cavlc_put(236238929932); h264_cavlc_put(240534945803);
+    h264_cavlc_put(244829913102); h264_cavlc_put(249124880397); h264_cavlc_put(253418799112);
+    h264_cavlc_put(257714814983); h264_cavlc_put(262009782282); h264_cavlc_put(266304749577);
+    h264_cavlc_put(270599716876); h264_cavlc_put(274894684164); h264_cavlc_put(279189651462);
+    h264_cavlc_put(283484618757); h264_cavlc_put(287779586056);
+    h264_cavlc_begin(1);   # coeff_token, nC column 1: 62 codes
+    h264_cavlc_put(2097155); h264_cavlc_put(17186160651); h264_cavlc_put(21476933634);
+    h264_cavlc_put(34366029831); h264_cavlc_put(38659948551); h264_cavlc_put(42952818691);
+    h264_cavlc_put(51546947591); h264_cavlc_put(55840866314); h264_cavlc_put(60135833609);
+    h264_cavlc_put(64428703749); h264_cavlc_put(68727865351); h264_cavlc_put(73020735494);
+    h264_cavlc_put(77315702789); h264_cavlc_put(81608572932); h264_cavlc_put(85907734532);
+    h264_cavlc_put(90201653254); h264_cavlc_put(94496620549); h264_cavlc_put(98789490694);
+    h264_cavlc_put(103088652295); h264_cavlc_put(107382571014); h264_cavlc_put(111677538309);
+    h264_cavlc_put(115970408456); h264_cavlc_put(120270618639); h264_cavlc_put(124563488774);
+    h264_cavlc_put(128858456069); h264_cavlc_put(133150277636); h264_cavlc_put(137450487819);
+    h264_cavlc_put(141745455118); h264_cavlc_put(146040422413); h264_cavlc_put(150331195396);
+    h264_cavlc_put(154631405583); h264_cavlc_put(158925324298); h264_cavlc_put(163220291593);
+    h264_cavlc_put(167513161732); h264_cavlc_put(171811274763); h264_cavlc_put(176106242062);
+    h264_cavlc_put(180401209357); h264_cavlc_put(184695128076); h264_cavlc_put(188991143944);
+    h264_cavlc_put(193286111242); h264_cavlc_put(197581078537); h264_cavlc_put(201874997256);
+    h264_cavlc_put(206172061711); h264_cavlc_put(210467029006); h264_cavlc_put(214761996301);
+    h264_cavlc_put(219055915020); h264_cavlc_put(223351930891); h264_cavlc_put(227646898186);
+    h264_cavlc_put(231941865481); h264_cavlc_put(236236832780); h264_cavlc_put(240531800071);
+    h264_cavlc_put(244827815947); h264_cavlc_put(249121734662); h264_cavlc_put(253416701960);
+    h264_cavlc_put(257712717833); h264_cavlc_put(262007685128); h264_cavlc_put(266302652426);
+    h264_cavlc_put(270596571137); h264_cavlc_put(274892587015); h264_cavlc_put(279187554310);
+    h264_cavlc_put(283482521605); h264_cavlc_put(287777488900);
+    h264_cavlc_begin(2);   # coeff_token, nC column 2: 62 codes
+    h264_cavlc_put(4194319); h264_cavlc_put(17186160655); h264_cavlc_put(21479030798);
+    h264_cavlc_put(34366029835); h264_cavlc_put(38659948559); h264_cavlc_put(42953867277);
+    h264_cavlc_put(51545899016); h264_cavlc_put(55839817740); h264_cavlc_put(60134785038);
+    h264_cavlc_put(64428703756); h264_cavlc_put(68726816783); h264_cavlc_put(73019686922);
+    h264_cavlc_put(77314654219); h264_cavlc_put(81608572939); h264_cavlc_put(85906685963);
+    h264_cavlc_put(90199556104); h264_cavlc_put(94494523401); h264_cavlc_put(98788442122);
+    h264_cavlc_put(103086555145); h264_cavlc_put(107380473870); h264_cavlc_put(111675441165);
+    h264_cavlc_put(115968311305); h264_cavlc_put(120266424328); h264_cavlc_put(124560343050);
+    h264_cavlc_put(128855310345); h264_cavlc_put(133148180488); h264_cavlc_put(137447342095);
+    h264_cavlc_put(141741260814); h264_cavlc_put(146036228109); h264_cavlc_put(150329098253);
+    h264_cavlc_put(154627211275); h264_cavlc_put(158922178574); h264_cavlc_put(163216097290);
+    h264_cavlc_put(167510016012); h264_cavlc_put(171808129039); h264_cavlc_put(176102047754);
+    h264_cavlc_put(180397015053); h264_cavlc_put(184690933772); h264_cavlc_put(188987998219);
+    h264_cavlc_put(193282965518); h264_cavlc_put(197576884233); h264_cavlc_put(201871851532);
+    h264_cavlc_put(206167867400); h264_cavlc_put(210462834698); h264_cavlc_put(214757801997);
+    h264_cavlc_put(219051720712); h264_cavlc_put(223348785165); h264_cavlc_put(227642703879);
+    h264_cavlc_put(231937671177); h264_cavlc_put(236232638476); h264_cavlc_put(240528654345);
+    h264_cavlc_put(244823621644); h264_cavlc_put(249118588939); h264_cavlc_put(253413556234);
+    h264_cavlc_put(257708523525); h264_cavlc_put(262003490824); h264_cavlc_put(266298458119);
+    h264_cavlc_put(270593425414); h264_cavlc_put(274888392705); h264_cavlc_put(279183360004);
+    h264_cavlc_put(283478327299); h264_cavlc_put(287773294594);
+    h264_cavlc_begin(3);   # coeff_token, nC column 3: 62 codes
+    h264_cavlc_put(6291459); h264_cavlc_put(17186160640); h264_cavlc_put(21481127937);
+    h264_cavlc_put(34366029828); h264_cavlc_put(38660997125); h264_cavlc_put(42955964422);
+    h264_cavlc_put(51545899016); h264_cavlc_put(55840866313); h264_cavlc_put(60135833610);
+    h264_cavlc_put(64430800907); h264_cavlc_put(68725768204); h264_cavlc_put(73020735501);
+    h264_cavlc_put(77315702798); h264_cavlc_put(81610670095); h264_cavlc_put(85905637392);
+    h264_cavlc_put(90200604689); h264_cavlc_put(94495571986); h264_cavlc_put(98790539283);
+    h264_cavlc_put(103085506580); h264_cavlc_put(107380473877); h264_cavlc_put(111675441174);
+    h264_cavlc_put(115970408471); h264_cavlc_put(120265375768); h264_cavlc_put(124560343065);
+    h264_cavlc_put(128855310362); h264_cavlc_put(133150277659); h264_cavlc_put(137445244956);
+    h264_cavlc_put(141740212253); h264_cavlc_put(146035179550); h264_cavlc_put(150330146847);
+    h264_cavlc_put(154625114144); h264_cavlc_put(158920081441); h264_cavlc_put(163215048738);
+    h264_cavlc_put(167510016035); h264_cavlc_put(171804983332); h264_cavlc_put(176099950629);
+    h264_cavlc_put(180394917926); h264_cavlc_put(184689885223); h264_cavlc_put(188984852520);
+    h264_cavlc_put(193279819817); h264_cavlc_put(197574787114); h264_cavlc_put(201869754411);
+    h264_cavlc_put(206164721708); h264_cavlc_put(210459689005); h264_cavlc_put(214754656302);
+    h264_cavlc_put(219049623599); h264_cavlc_put(223344590896); h264_cavlc_put(227639558193);
+    h264_cavlc_put(231934525490); h264_cavlc_put(236229492787); h264_cavlc_put(240524460084);
+    h264_cavlc_put(244819427381); h264_cavlc_put(249114394678); h264_cavlc_put(253409361975);
+    h264_cavlc_put(257704329272); h264_cavlc_put(261999296569); h264_cavlc_put(266294263866);
+    h264_cavlc_put(270589231163); h264_cavlc_put(274884198460); h264_cavlc_put(279179165757);
+    h264_cavlc_put(283474133054); h264_cavlc_put(287769100351);
+    h264_cavlc_begin(4);   # coeff_token, nC column 4: 14 codes
+    h264_cavlc_put(2097153); h264_cavlc_put(17186160647); h264_cavlc_put(21475885057);
+    h264_cavlc_put(34366029828); h264_cavlc_put(38660997126); h264_cavlc_put(42952818689);
+    h264_cavlc_put(51545899011); h264_cavlc_put(55841914883); h264_cavlc_put(60136882178);
+    h264_cavlc_put(64430800901); h264_cavlc_put(68725768194); h264_cavlc_put(73022832643);
+    h264_cavlc_put(77317799938); h264_cavlc_put(81611718656);
+    h264_cavlc_begin(5);   # coeff_token, nC column 5: 30 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(17187209231); h264_cavlc_put(21476933633);
+    h264_cavlc_put(34367078414); h264_cavlc_put(38662045709); h264_cavlc_put(42952818689);
+    h264_cavlc_put(51549044743); h264_cavlc_put(55841914892); h264_cavlc_put(60136882187);
+    h264_cavlc_put(64429752321); h264_cavlc_put(68728913926); h264_cavlc_put(73023881221);
+    h264_cavlc_put(77316751370); h264_cavlc_put(81610670081); h264_cavlc_put(85909831687);
+    h264_cavlc_put(90204798982); h264_cavlc_put(94498717700); h264_cavlc_put(98791587849);
+    h264_cavlc_put(103090749447); h264_cavlc_put(107385716742); h264_cavlc_put(111679635461);
+    h264_cavlc_put(115971457032); h264_cavlc_put(120271667207); h264_cavlc_put(124566634502);
+    h264_cavlc_put(128860553221); h264_cavlc_put(133154471940); h264_cavlc_put(137452584967);
+    h264_cavlc_put(141746503685); h264_cavlc_put(146041470980); h264_cavlc_put(150335389700);
+    h264_cavlc_begin(6);   # total_zeros 4x4, tzVlcIndex 1: 16 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4298113027); h264_cavlc_put(8593080322);
+    h264_cavlc_put(12889096195); h264_cavlc_put(17184063490); h264_cavlc_put(21480079363);
+    h264_cavlc_put(25775046658); h264_cavlc_put(30071062531); h264_cavlc_put(34366029826);
+    h264_cavlc_put(38662045699); h264_cavlc_put(42957012994); h264_cavlc_put(47253028867);
+    h264_cavlc_put(51547996162); h264_cavlc_put(55844012035); h264_cavlc_put(60138979330);
+    h264_cavlc_put(64433946625);
+    h264_cavlc_begin(7);   # total_zeros 4x4, tzVlcIndex 2: 15 codes
+    h264_cavlc_put(3145735); h264_cavlc_put(4298113030); h264_cavlc_put(8593080325);
+    h264_cavlc_put(12888047620); h264_cavlc_put(17183014915); h264_cavlc_put(21479030789);
+    h264_cavlc_put(25773998084); h264_cavlc_put(30068965379); h264_cavlc_put(34363932674);
+    h264_cavlc_put(38659948547); h264_cavlc_put(42954915842); h264_cavlc_put(47250931715);
+    h264_cavlc_put(51545899010); h264_cavlc_put(55840866305); h264_cavlc_put(60135833600);
+    h264_cavlc_begin(8);   # total_zeros 4x4, tzVlcIndex 3: 14 codes
+    h264_cavlc_put(4194309); h264_cavlc_put(4298113031); h264_cavlc_put(8593080326);
+    h264_cavlc_put(12888047621); h264_cavlc_put(17184063492); h264_cavlc_put(21479030787);
+    h264_cavlc_put(25772949508); h264_cavlc_put(30067916803); h264_cavlc_put(34363932674);
+    h264_cavlc_put(38659948547); h264_cavlc_put(42954915842); h264_cavlc_put(47250931713);
+    h264_cavlc_put(51544850433); h264_cavlc_put(55840866304);
+    h264_cavlc_begin(9);   # total_zeros 4x4, tzVlcIndex 4: 13 codes
+    h264_cavlc_put(5242883); h264_cavlc_put(4298113031); h264_cavlc_put(8594128901);
+    h264_cavlc_put(12889096196); h264_cavlc_put(17183014918); h264_cavlc_put(21477982213);
+    h264_cavlc_put(25772949508); h264_cavlc_put(30068965379); h264_cavlc_put(34362884099);
+    h264_cavlc_put(38658899970); h264_cavlc_put(42954915842); h264_cavlc_put(47249883137);
+    h264_cavlc_put(51544850432);
+    h264_cavlc_begin(10);   # total_zeros 4x4, tzVlcIndex 5: 12 codes
+    h264_cavlc_put(4194309); h264_cavlc_put(4299161604); h264_cavlc_put(8594128899);
+    h264_cavlc_put(12888047623); h264_cavlc_put(17183014918); h264_cavlc_put(21477982213);
+    h264_cavlc_put(25772949508); h264_cavlc_put(30067916803); h264_cavlc_put(34363932674);
+    h264_cavlc_put(38659948545); h264_cavlc_put(42953867265); h264_cavlc_put(47249883136);
+    h264_cavlc_begin(11);   # total_zeros 4x4, tzVlcIndex 6: 11 codes
+    h264_cavlc_put(6291457); h264_cavlc_put(4300210177); h264_cavlc_put(8593080327);
+    h264_cavlc_put(12888047622); h264_cavlc_put(17183014917); h264_cavlc_put(21477982212);
+    h264_cavlc_put(25772949507); h264_cavlc_put(30067916802); h264_cavlc_put(34363932673);
+    h264_cavlc_put(38657851393); h264_cavlc_put(42955964416);
+    h264_cavlc_begin(12);   # total_zeros 4x4, tzVlcIndex 7: 10 codes
+    h264_cavlc_put(6291457); h264_cavlc_put(4300210177); h264_cavlc_put(8593080325);
+    h264_cavlc_put(12888047620); h264_cavlc_put(17183014915); h264_cavlc_put(21476933635);
+    h264_cavlc_put(25772949506); h264_cavlc_put(30068965377); h264_cavlc_put(34362884097);
+    h264_cavlc_put(38660997120);
+    h264_cavlc_begin(13);   # total_zeros 4x4, tzVlcIndex 8: 9 codes
+    h264_cavlc_put(6291457); h264_cavlc_put(4299161601); h264_cavlc_put(8595177473);
+    h264_cavlc_put(12888047619); h264_cavlc_put(17181966339); h264_cavlc_put(21476933634);
+    h264_cavlc_put(25772949506); h264_cavlc_put(30067916801); h264_cavlc_put(34366029824);
+    h264_cavlc_begin(14);   # total_zeros 4x4, tzVlcIndex 9: 8 codes
+    h264_cavlc_put(6291457); h264_cavlc_put(4301258752); h264_cavlc_put(8594128897);
+    h264_cavlc_put(12886999043); h264_cavlc_put(17181966338); h264_cavlc_put(21477982209);
+    h264_cavlc_put(25771900929); h264_cavlc_put(30070013953);
+    h264_cavlc_begin(15);   # total_zeros 4x4, tzVlcIndex 10: 7 codes
+    h264_cavlc_put(5242881); h264_cavlc_put(4300210176); h264_cavlc_put(8593080321);
+    h264_cavlc_put(12886999043); h264_cavlc_put(17181966338); h264_cavlc_put(21476933633);
+    h264_cavlc_put(25773998081);
+    h264_cavlc_begin(16);   # total_zeros 4x4, tzVlcIndex 11: 6 codes
+    h264_cavlc_put(4194304); h264_cavlc_put(4299161601); h264_cavlc_put(8593080321);
+    h264_cavlc_put(12888047618); h264_cavlc_put(17180917761); h264_cavlc_put(21477982211);
+    h264_cavlc_begin(17);   # total_zeros 4x4, tzVlcIndex 12: 5 codes
+    h264_cavlc_put(4194304); h264_cavlc_put(4299161601); h264_cavlc_put(8592031745);
+    h264_cavlc_put(12885950465); h264_cavlc_put(17183014913);
+    h264_cavlc_begin(18);   # total_zeros 4x4, tzVlcIndex 13: 4 codes
+    h264_cavlc_put(3145728); h264_cavlc_put(4298113025); h264_cavlc_put(8590983169);
+    h264_cavlc_put(12886999041);
+    h264_cavlc_begin(19);   # total_zeros 4x4, tzVlcIndex 14: 3 codes
+    h264_cavlc_put(2097152); h264_cavlc_put(4297064449); h264_cavlc_put(8590983169);
+    h264_cavlc_begin(20);   # total_zeros 4x4, tzVlcIndex 15: 2 codes
+    h264_cavlc_put(1048576); h264_cavlc_put(4296015873);
+    h264_cavlc_begin(21);   # total_zeros chroma DC 2x2, tzVlcIndex 1: 4 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4297064449); h264_cavlc_put(8593080321);
+    h264_cavlc_put(12888047616);
+    h264_cavlc_begin(22);   # total_zeros chroma DC 2x2, tzVlcIndex 2: 3 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4297064449); h264_cavlc_put(8592031744);
+    h264_cavlc_begin(23);   # total_zeros chroma DC 2x2, tzVlcIndex 3: 2 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4296015872);
+    h264_cavlc_begin(24);   # total_zeros chroma DC 2x4, tzVlcIndex 1: 8 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4298113026); h264_cavlc_put(8593080323);
+    h264_cavlc_put(12889096194); h264_cavlc_put(17184063491); h264_cavlc_put(21479030785);
+    h264_cavlc_put(25775046657); h264_cavlc_put(30070013952);
+    h264_cavlc_begin(25);   # total_zeros chroma DC 2x4, tzVlcIndex 2: 7 codes
+    h264_cavlc_put(3145728); h264_cavlc_put(4297064449); h264_cavlc_put(8593080321);
+    h264_cavlc_put(12888047620); h264_cavlc_put(17183014917); h264_cavlc_put(21477982214);
+    h264_cavlc_put(25772949511);
+    h264_cavlc_begin(26);   # total_zeros chroma DC 2x4, tzVlcIndex 3: 6 codes
+    h264_cavlc_put(3145728); h264_cavlc_put(4298113025); h264_cavlc_put(8592031745);
+    h264_cavlc_put(12886999042); h264_cavlc_put(17183014918); h264_cavlc_put(21477982215);
+    h264_cavlc_begin(27);   # total_zeros chroma DC 2x4, tzVlcIndex 4: 5 codes
+    h264_cavlc_put(3145734); h264_cavlc_put(4297064448); h264_cavlc_put(8592031745);
+    h264_cavlc_put(12886999042); h264_cavlc_put(17183014919);
+    h264_cavlc_begin(28);   # total_zeros chroma DC 2x4, tzVlcIndex 5: 4 codes
+    h264_cavlc_put(2097152); h264_cavlc_put(4297064449); h264_cavlc_put(8592031746);
+    h264_cavlc_put(12886999043);
+    h264_cavlc_begin(29);   # total_zeros chroma DC 2x4, tzVlcIndex 6: 3 codes
+    h264_cavlc_put(2097152); h264_cavlc_put(4297064449); h264_cavlc_put(8590983169);
+    h264_cavlc_begin(30);   # total_zeros chroma DC 2x4, tzVlcIndex 7: 2 codes
+    h264_cavlc_put(1048576); h264_cavlc_put(4296015873);
+    h264_cavlc_begin(31);   # run_before, zerosLeft 1: 2 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4296015872);
+    h264_cavlc_begin(32);   # run_before, zerosLeft 2: 3 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4297064449); h264_cavlc_put(8592031744);
+    h264_cavlc_begin(33);   # run_before, zerosLeft 3: 4 codes
+    h264_cavlc_put(2097155); h264_cavlc_put(4297064450); h264_cavlc_put(8592031745);
+    h264_cavlc_put(12886999040);
+    h264_cavlc_begin(34);   # run_before, zerosLeft 4: 5 codes
+    h264_cavlc_put(2097155); h264_cavlc_put(4297064450); h264_cavlc_put(8592031745);
+    h264_cavlc_put(12888047617); h264_cavlc_put(17183014912);
+    h264_cavlc_begin(35);   # run_before, zerosLeft 5: 6 codes
+    h264_cavlc_put(2097155); h264_cavlc_put(4297064450); h264_cavlc_put(8593080323);
+    h264_cavlc_put(12888047618); h264_cavlc_put(17183014913); h264_cavlc_put(21477982208);
+    h264_cavlc_begin(36);   # run_before, zerosLeft 6: 7 codes
+    h264_cavlc_put(2097155); h264_cavlc_put(4298113024); h264_cavlc_put(8593080321);
+    h264_cavlc_put(12888047619); h264_cavlc_put(17183014914); h264_cavlc_put(21477982213);
+    h264_cavlc_put(25772949508);
+    h264_cavlc_begin(37);   # run_before, zerosLeft >6: 15 codes
+    h264_cavlc_put(3145735); h264_cavlc_put(4298113030); h264_cavlc_put(8593080325);
+    h264_cavlc_put(12888047620); h264_cavlc_put(17183014915); h264_cavlc_put(21477982210);
+    h264_cavlc_put(25772949505); h264_cavlc_put(30068965377); h264_cavlc_put(34364981249);
+    h264_cavlc_put(38660997121); h264_cavlc_put(42957012993); h264_cavlc_put(47253028865);
+    h264_cavlc_put(51549044737); h264_cavlc_put(55845060609); h264_cavlc_put(60141076481);
+    h264_cavlc_end();
+    # coded_block_pattern, Table 9-4(a): codeNum 0..47 -> Intra_4x4 / Intra_8x8 | (Inter << 8)
+    h264_cavlc_cbp(0, 47); h264_cavlc_cbp(1, 4127); h264_cavlc_cbp(2, 271); h264_cavlc_cbp(3, 512);
+    h264_cavlc_cbp(4, 1047); h264_cavlc_cbp(5, 2075); h264_cavlc_cbp(6, 8221); h264_cavlc_cbp(7, 798);
+    h264_cavlc_cbp(8, 1287); h264_cavlc_cbp(9, 2571); h264_cavlc_cbp(10, 3085); h264_cavlc_cbp(11, 3854);
+    h264_cavlc_cbp(12, 12071); h264_cavlc_cbp(13, 1835); h264_cavlc_cbp(14, 2861); h264_cavlc_cbp(15, 3374);
+    h264_cavlc_cbp(16, 3600); h264_cavlc_cbp(17, 1539); h264_cavlc_cbp(18, 2309); h264_cavlc_cbp(19, 7946);
+    h264_cavlc_cbp(20, 8972); h264_cavlc_cbp(21, 9491); h264_cavlc_cbp(22, 10773); h264_cavlc_cbp(23, 11290);
+    h264_cavlc_cbp(24, 8476); h264_cavlc_cbp(25, 8739); h264_cavlc_cbp(26, 9253); h264_cavlc_cbp(27, 10282);
+    h264_cavlc_cbp(28, 10028); h264_cavlc_cbp(29, 11009); h264_cavlc_cbp(30, 11522); h264_cavlc_cbp(31, 11780);
+    h264_cavlc_cbp(32, 4360); h264_cavlc_cbp(33, 4625); h264_cavlc_cbp(34, 5138); h264_cavlc_cbp(35, 6164);
+    h264_cavlc_cbp(36, 4888); h264_cavlc_cbp(37, 5382); h264_cavlc_cbp(38, 6665); h264_cavlc_cbp(39, 7190);
+    h264_cavlc_cbp(40, 5913); h264_cavlc_cbp(41, 6944); h264_cavlc_cbp(42, 7457); h264_cavlc_cbp(43, 7714);
+    h264_cavlc_cbp(44, 5668); h264_cavlc_cbp(45, 6440); h264_cavlc_cbp(46, 9766); h264_cavlc_cbp(47, 10537);
+    return 0;
+}
+
+# Build the tables once. Returns DR_OK, or DR_ERR_OOM (nothing kept: a later
+# call tries again).
+fn h264_cavlc_init(): i64 {
+    if (H264_CAVLC_T != 0) { return DR_OK; }
+    var t = dr_alloc_keep(32);
+    if (t == 0) { return DR_ERR_OOM; }
+    var ents = dr_alloc_keep(H264_CAVLC_MAX * 8);
+    var idx = dr_alloc_keep(H264_CAVLC_TABLES * 16);
+    var cbp = dr_alloc_keep(48 * 8);
+    var lv = dr_alloc_keep(16 * 8);
+    var rv = dr_alloc_keep(16 * 8);
+    if ((ents == 0) || (idx == 0) || (cbp == 0) || (lv == 0) || (rv == 0)) { return DR_ERR_OOM; }
+    H264_CAVLC_LEVELS = lv;
+    H264_CAVLC_RUNS = rv;
+    dr_fill(idx, 0, H264_CAVLC_TABLES * 16);
+    store64(t, ents);
+    store64(t + 8, idx);
+    store64(t + 16, 0);
+    store64(t + 24, cbp);
+    H264_CAVLC_BUILD = t;
+    h264_cavlc_fill();
+    H264_CAVLC_T = t;
+    return DR_OK;
+}
+
+# Table `id`'s first entry index and its entry count.
+fn h264_cavlc_start(id): i64 { return load64(load64(H264_CAVLC_T + 8) + (id * 16)); }
+fn h264_cavlc_count(id): i64 { return load64(load64(H264_CAVLC_T + 8) + (id * 16) + 8); }
+fn h264_cavlc_entry(i): i64 { return load64(load64(H264_CAVLC_T) + (i * 8)); }
+
+# Read one codeword of table `id` (the tables must be built). Returns its value,
+# or -1 with the reader's sticky error set: DR_ERR_TRUNCATED when the bits left
+# begin a codeword they are too short to hold, DR_ERR_BAD_VLC when they begin
+# none.
+fn h264_cavlc_vlc(br, id): i64 {
+    if (dr_br_err(br) != DR_OK) { return 0 - 1; }
+    var rem = dr_br_bits_left(br);
+    var peek = dr_br_peek_bits(br, 16);
+    var start = h264_cavlc_start(id);
+    var n = h264_cavlc_count(id);
+    var ents = load64(H264_CAVLC_T);
+    var i = 0;
+    while (i < n) {
+        var e = load64(ents + ((start + i) * 8));
+        var len = (e >> 20) & 4095;
+        if (len <= rem) {
+            if ((peek >> (16 - len)) == (e & 1048575)) {
+                dr_br_skip(br, len);
+                return e >> 32;
+            }
+        }
+        i = i + 1;
+    }
+    if (rem < 16) {
+        var have = peek >> (16 - rem);
+        i = 0;
+        while (i < n) {
+            var e2 = load64(ents + ((start + i) * 8));
+            var len2 = (e2 >> 20) & 4095;
+            if (len2 > rem) {
+                if (((e2 & 1048575) >> (len2 - rem)) == have) {
+                    dr_br_set_err(br, DR_ERR_TRUNCATED);
+                    return 0 - 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    dr_br_set_err(br, DR_ERR_BAD_VLC);
+    return 0 - 1;
+}
+
+# coded_block_pattern from its me(v) codeNum (Table 9-4(a), ChromaArrayType 1 or
+# 2): `intra` 1 for Intra_4x4 / Intra_8x8 macroblocks, 0 for Inter. -1 when the
+# codeNum is past 47.
+fn h264_cavlc_cbp_of(code_num, intra): i64 {
+    if ((code_num < 0) || (code_num > 47)) { return 0 - 1; }
+    var v = load64(load64(H264_CAVLC_T + 24) + (code_num * 8));
+    if (intra) { return v & 255; }
+    return (v >> 8) & 255;
+}
+
+# The coeff_token column for nC (9.2.1, Table 9-5).
+fn h264_cavlc_column(nc): i64 {
+    if (nc == (0 - 1)) { return 4; }
+    if (nc == (0 - 2)) { return 5; }
+    if (nc < 2) { return 0; }
+    if (nc < 4) { return 1; }
+    if (nc < 8) { return 2; }
+    return 3;
+}
+
+# Trace a derived value (coeff_token, coeff_level) at a position already taken.
+fn h264_cavlc_tr(pos, name, v): i64 {
+    if (H264_TR_ON != 0) { h264_tr_emit(H264_TR_BASE + pos, name, v); }
+    return 0;
+}
+
+# residual_block_cavlc( coeffLevel, startIdx, endIdx, maxNumCoeff ) — 7.3.5.3.2
+# with 9.2. `coeff` receives coeffLevel[ 0 .. maxNumCoeff ) (i64), *out_tc
+# TotalCoeff( coeff_token ). Returns DR_OK, DR_ERR_TRUNCATED, DR_ERR_BAD_VLC or
+# H264_ERR_BAD_MB (see the header). The trace gets coeff_token (TotalCoeff * 4 +
+# TrailingOnes), trailing_ones_sign_flag, coeff_level (each level's value, at
+# its level_prefix), total_zeros and run_before — the elements JM's trace prints.
+fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
+    var i = 0;
+    while (i < max_num) { store64(coeff + (i * 8), 0); i = i + 1; }
+    store64(out_tc, 0);
+    var pos = dr_br_bit_pos(br);
+    var tok = h264_cavlc_vlc(br, h264_cavlc_column(nc));
+    if (tok < 0) { return dr_br_err(br); }
+    var tc = tok >> 2;
+    var t1 = tok & 3;
+    h264_cavlc_tr(pos, "coeff_token", tok);
+    # TotalCoeff <= maxNumCoeff (9.2.1's "not 16 when maxNumCoeff is 15" is this bound for AC blocks)
+    if (tc > max_num) { return H264_ERR_BAD_MB; }
+    store64(out_tc, tc);
+    if (tc == 0) { return DR_OK; }
+    var level = H264_CAVLC_LEVELS;   # levelVal[ 16 ]
+    var suffix_len = 0;
+    if ((tc > 10) && (t1 < 3)) { suffix_len = 1; }
+    i = 0;
+    while (i < tc) {
+        if (i < t1) {
+            var f = h264_tr_flag(br, "trailing_ones_sign_flag");
+            if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+            store64(level + (i * 8), 1 - (2 * f));
+        } else {
+            var lpos = dr_br_bit_pos(br);
+            # level_prefix (9.2.2.1): the leading zero bits before a 1
+            var lp = 0;
+            while (dr_br_read_bit(br) == 0) {
+                if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+                lp = lp + 1;
+                if (lp > 31) { return H264_ERR_BAD_MB; }
+            }
+            if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+            var size = suffix_len;
+            if ((lp == 14) && (suffix_len == 0)) { size = 4; }
+            if (lp >= 15) { size = lp - 3; }
+            var suffix = 0;
+            if (size > 0) {
+                suffix = dr_br_read_bits(br, size);
+                if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+            }
+            var mp = lp;
+            if (mp > 15) { mp = 15; }
+            var code = (mp << suffix_len) + suffix;
+            if ((lp >= 15) && (suffix_len == 0)) { code = code + 15; }
+            if (lp >= 16) { code = code + ((1 << (lp - 3)) - 4096); }
+            if ((i == t1) && (t1 < 3)) { code = code + 2; }
+            var v = 0;
+            if ((code & 1) == 0) { v = (code + 2) >> 1; } else { v = (0 - code - 1) >>> 1; }
+            if ((v < H264_CAVLC_LEVEL_MIN) || (v > H264_CAVLC_LEVEL_MAX)) { return H264_ERR_BAD_MB; }
+            h264_cavlc_tr(lpos, "coeff_level", v);
+            store64(level + (i * 8), v);
+            if (suffix_len == 0) { suffix_len = 1; }
+            var a = v;
+            if (a < 0) { a = 0 - a; }
+            if ((a > (3 << (suffix_len - 1))) && (suffix_len < 6)) { suffix_len = suffix_len + 1; }
+        }
+        i = i + 1;
+    }
+    var span = end_idx - start_idx + 1;
+    var zeros_left = 0;
+    if (tc < span) {
+        var tid = H264_CAVLC_TZ4 + tc;
+        if (max_num == 4) { tid = H264_CAVLC_TZ22 + tc; }
+        if (max_num == 8) { tid = H264_CAVLC_TZ24 + tc; }
+        var zpos = dr_br_bit_pos(br);
+        var tz = h264_cavlc_vlc(br, tid);
+        if (tz < 0) { return dr_br_err(br); }
+        h264_cavlc_tr(zpos, "total_zeros", tz);
+        if (tz > (span - tc)) { return H264_ERR_BAD_MB; }
+        zeros_left = tz;
+    }
+    # runVal[ i ] into H264_CAVLC_RUNS, then the coefficients placed from the last
+    var run = H264_CAVLC_RUNS;
+    i = 0;
+    while (i < (tc - 1)) {
+        var r = 0;
+        if (zeros_left > 0) {
+            var zl = zeros_left;
+            if (zl > 7) { zl = 7; }
+            var rpos = dr_br_bit_pos(br);
+            r = h264_cavlc_vlc(br, H264_CAVLC_RUN + zl);
+            if (r < 0) { return dr_br_err(br); }
+            h264_cavlc_tr(rpos, "run_before", r);
+            if (r > zeros_left) { return H264_ERR_BAD_MB; }
+        }
+        store64(run + (i * 8), r);
+        zeros_left = zeros_left - r;
+        i = i + 1;
+    }
+    store64(run + ((tc - 1) * 8), zeros_left);
+    var coeff_num = 0 - 1;
+    i = tc - 1;
+    while (i >= 0) {
+        coeff_num = coeff_num + load64(run + (i * 8)) + 1;
+        store64(coeff + ((start_idx + coeff_num) * 8), load64(level + (i * 8)));
+        i = i - 1;
+    }
+    return DR_OK;
+}

@@ -11,7 +11,9 @@ both agree (streams x264 and openh264 encode here).
 FOUR SECTIONS:
   trace    every vector whose zip carries a syntax trace with header elements:
            drishti's trace mode (every SPS / PPS / slice header element it reads)
-           against the trace, element by element, name and value. Five trace
+           against the trace, element by element, name and value; and where the
+           trace is a JM DECODER trace, every slice-data element of each slice
+           drishti parses (0.9.0: CAVLC I slices) with its bit position too. Five trace
            formats occur in the corpus (JM decoder and encoder traces, and three
            contributors' own); a trace with no header elements has no case. Where
            a trace prints a codeword, the value is decoded from it. A manifest
@@ -374,6 +376,102 @@ def stream_facts(elements):
     return f
 
 
+# Slice-data elements (0.9.0 bite 2) compared against JM's DECODER traces, which print each with its position:
+# the macroblock layer's syntax elements, and three values JM prints that are derived (most_probable_mode and
+# intra4x4_pred_mode per 4x4 block, without a position; coeff_level, each level's value at its level_prefix).
+MB_ELEMENTS = set('''
+mb_type pcm_alignment_zero_bit pcm_sample_luma pcm_sample_chroma prev_intra4x4_pred_mode_flag
+rem_intra4x4_pred_mode intra_chroma_pred_mode coded_block_pattern mb_qp_delta coeff_token trailing_ones_sign_flag
+coeff_level total_zeros run_before most_probable_mode intra4x4_pred_mode
+'''.split())
+UNPOSITIONED = {'most_probable_mode', 'intra4x4_pred_mode'}
+# Table 9-4(a), the Intra_4x4 / Intra_8x8 column (codeNum 0..47), as scripts/refs/h264_cavlc_ref.py reads it from
+# the spec. JM builds differ in what they print for coded_block_pattern (some the mapped value, older ones the
+# codeNum), so both sides compare its codeNum: JM's decoded from the codeword it prints, drishti's mapped back.
+CBP_INTRA = [47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28, 35, 37,
+             42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41]
+CBP_INTRA_CODE = {v: k for k, v in enumerate(CBP_INTRA)}
+
+
+def ue_of(bits):
+    """The ue(v) codeword's codeNum, or None when `bits` is not one (a CABAC trace's bin string)."""
+    lz = len(bits) - len(bits.lstrip('0'))
+    if not bits or len(bits) != 2 * lz + 1:
+        return None
+    return (1 << lz) - 1 + (int(bits[lz + 1:], 2) if lz else 0)
+
+
+def jmdec_mb_units(lines):
+    """Per NAL unit of a JM decoder trace, its slice-data elements as (position or None, name, value)."""
+    # JM prints a block's FIRST non-trailing-one level, when the block has fewer than three trailing ones, as read
+    # by its VLC function — BEFORE 9.2.2 step 7 (levelCode + 2), which JM's decoder applies afterwards as one
+    # step away from zero (ldecod's `level += (level > 0) ? 1 : -1`). That printed value is turned into the
+    # level 9.2.2 gives (levelVal), which is what drishti traces.
+    units = []
+    cur = None
+    adjust_next = False
+    for raw in lines:
+        line = raw.rstrip('\r\n')
+        if line.startswith('<<< Begin Nal Unit'):
+            cur = []
+            units.append(cur)
+            continue
+        if cur is None:
+            continue
+        m = re.match(r'^@([0-9A-Fa-f]+)\s*:\s*(.+?)\s*:\s*(-?\d*)\s*:\s*\(\s*\d+\s*\)\s*:\s*\[([01]*)\]', line)
+        if m:
+            pos = int(m.group(1), 16)
+            name = m.group(2).strip()
+            val = m.group(3)
+            t = re.match(r'coeff_token \(total_coeff =\s*(\d+) / t1s =\s*(\d+)\)', name)
+            if name == 'coded_block_pattern':
+                cur.append((pos, 'coded_block_pattern_codenum', ue_of(m.group(4))))   # None under CABAC
+            elif t:
+                cur.append((pos, 'coeff_token', int(t.group(1)) * 4 + int(t.group(2))))
+                adjust_next = int(t.group(2)) < 3
+            elif name == 'trailing_ones_sign' and m.group(4) in ('0', '1'):
+                # JM builds print the sign (+1 / -1) or the flag (0 / 1): the codeword bit is the flag either way
+                cur.append((pos, 'trailing_ones_sign_flag', int(m.group(4))))
+            elif name == 'coeff_level' and val != '':
+                v = int(val)
+                if adjust_next:
+                    v = v + (1 if v > 0 else -1)
+                    adjust_next = False
+                cur.append((pos, name, v))
+            elif name in MB_ELEMENTS and val != '':
+                cur.append((pos, name, int(val)))
+            continue
+        m = re.match(r'^\s*most_probable_mode (\d+) / intra(\d)x\d_pred_mode : (\d+)', line)
+        if m and m.group(2) == '4':
+            cur.append((None, 'most_probable_mode', int(m.group(1))))
+            cur.append((None, 'intra4x4_pred_mode', int(m.group(3))))
+    return units
+
+
+def ours_mb_units(path):
+    """Per NAL unit of drishti's trace: whether its slice data was parsed, and its slice-data elements."""
+    units = []
+    cur = None
+    with open(path) as f:
+        for line in f:
+            if line.startswith('# nal'):
+                cur = [False, []]
+                units.append(cur)
+                continue
+            if line.startswith('# data'):
+                cur[0] = True
+                continue
+            if line.startswith('#'):
+                continue
+            p = line.split()
+            if p[1] == 'coded_block_pattern':
+                # I slices: the Intra column (P and B slices' Inter macroblocks arrive with 0.9.1)
+                cur[1].append((int(p[0]), 'coded_block_pattern_codenum', CBP_INTRA_CODE[int(p[2])]))
+            elif p[1] in MB_ELEMENTS:
+                cur[1].append((None if p[1] in UNPOSITIONED else int(p[0]), p[1], int(p[2])))
+    return units
+
+
 def ours_elements(path):
     out = []
     with open(path) as f:
@@ -585,7 +683,33 @@ def jvt_case(v, section):
                                                             (' ' + fails[0]) if fails else ''))
             if fails:
                 return (section, v.name, 'REGRESSED', fails[0])
-            return (section, v.name, 'MATCHED', '%d header elements' % len(ours))
+            # the slice data, against a JM decoder trace (the format that prints every slice-data element)
+            with z.open(member) as f:
+                head = f.read(65536)
+            detail = '%d header elements' % len(ours)
+            if re.search(rb'@[0-9A-Fa-f]+\s*: mb_type', head) or b'<<< Begin Nal Unit' in head:
+                with z.open(member) as f:
+                    jmu = jmdec_mb_units(l.decode('latin-1') for l in f)
+                ou = ours_mb_units(os.path.join(wd, 'build', 'h264-trace.txt'))
+                if len(jmu) != len(ou):
+                    return (section, v.name, 'REGRESSED', 'the trace has %d NAL units, drishti %d' % (len(jmu), len(ou)))
+                n_el = 0
+                n_sl = 0
+                for k, (has, mine) in enumerate(ou):
+                    if not has:
+                        continue
+                    n_sl += 1
+                    theirs = jmu[k]
+                    for q, (a, b) in enumerate(zip(mine, theirs)):
+                        if a[1] != b[1] or a[2] != b[2] or (a[0] is not None and b[0] is not None and a[0] != b[0]):
+                            return (section, v.name, 'REGRESSED', 'NAL %d slice-data element %d: drishti %s, '
+                                    'trace %s' % (k, q, a, b))
+                    if len(mine) != len(theirs):
+                        return (section, v.name, 'REGRESSED', 'NAL %d: drishti read %d slice-data elements, the '
+                                'trace %d' % (k, len(mine), len(theirs)))
+                    n_el += len(mine)
+                detail += ', %d slice-data elements in %d slices' % (n_el, n_sl)
+            return (section, v.name, 'MATCHED', detail)
         if section == 'fftrace' and v.name in FFTRACE_EXCEPTIONS:
             return None
         if section == 'fftrace':
@@ -604,6 +728,10 @@ def jvt_case(v, section):
             r, err = run_drishti(os.path.join(wd, 'd'), stream, True)
             if r is None:
                 return (section, v.name, 'REGRESSED', err)
+            # every unit drishti parses must parse: headers, and the slice data of the slices it reads
+            failed = [l for l in r.stdout.splitlines() if 'FAILED' in l]
+            if failed:
+                return (section, v.name, 'REGRESSED', failed[0])
             ours = ours_elements(os.path.join(wd, 'd', 'build', 'h264-trace.txt'))
             for k, (a, b) in enumerate(zip(ours, ff)):
                 if a != b:
@@ -612,7 +740,10 @@ def jvt_case(v, section):
             if len(ours) != len(ff):
                 return (section, v.name, 'REGRESSED', 'drishti read %d header elements, ffmpeg %d (next: drishti %s, '
                         'ffmpeg %s)' % (len(ours), len(ff), ours[len(ff):len(ff) + 1], ff[len(ours):len(ours) + 1]))
-            return (section, v.name, 'MATCHED', '%d header elements' % len(ours))
+            nd = 0
+            with open(os.path.join(wd, 'd', 'build', 'h264-trace.txt')) as f:
+                nd = sum(1 for line in f if line.startswith('# data'))
+            return (section, v.name, 'MATCHED', '%d header elements, %d slices\' data parsed' % (len(ours), nd))
         # decode
         r, err = run_drishti(wd, stream, False)
         if r is None:
@@ -812,8 +943,16 @@ def main():
             jobs += [(jvt_case, (v, sec)) for v in vecs]
     if 'gen' in SECTIONS:
         jobs += [(gen_case, (c,)) for c in GEN_CASES]
+    def run(j):
+        # a case that raises cannot be judged: it is REGRESSED with the exception, and the run goes on
+        try:
+            return j[0](*j[1])
+        except Exception as ex:   # noqa: BLE001 — the harness reports, never hides, a broken case
+            name = j[1][0].name if hasattr(j[1][0], 'name') else j[1][0][0]
+            sec = j[1][1] if len(j[1]) > 1 else 'gen'
+            return (sec, name, 'REGRESSED', 'cannot judge: %s: %s' % (type(ex).__name__, ex))
     with ThreadPoolExecutor(max_workers=JOBS) as ex:
-        results = list(ex.map(lambda j: j[0](*j[1]), jobs))
+        results = list(ex.map(run, jobs))
     counts = {'MATCHED': 0, 'REGRESSED': 0, 'SKIPPED': 0}
     for res in results:
         if res is None:

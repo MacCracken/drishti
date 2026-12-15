@@ -13,6 +13,41 @@ SP / SI slices, data partitioning); encode is Constrained Baseline. The user's b
 batches, two dozen at most. The plan is `docs/development/roadmap.md` § 0.9.x; 0.9.0's outcome is CAVLC I slices
 decoding bit-exact on the gate. Bites, newest first:
 
+- **Bite 2, the macroblock layer of I slices and CAVLC, held symbol by symbol to JM.**
+  - **`src/h264_cavlc.cyr`** (new): `residual_block_cavlc()` (7.3.5.3.2 with 9.2: coeff_token, the level escapes,
+    total_zeros, run_before) and the me(v) `coded_block_pattern` map (9.1.2). Its tables are GENERATED:
+    `scripts/refs/h264_cavlc_ref.py` (new) reads Tables 9-4(a), 9-5, 9-7 to 9-10 and 7-11 out of the spec's own text,
+    checks them (each (TrailingOnes, TotalCoeff) pair once per column, prefix-free, the value ranges exact, Table
+    9-4 a permutation both ways) and `--emit` prints the fill. Refusals: a codeword in no table (`DR_ERR_BAD_VLC`),
+    and as the new `H264_ERR_BAD_MB` (35) TotalCoeff past maxNumCoeff, total_zeros or run_before past the block,
+    level_prefix past 31, a level outside the 8-bit range.
+  - **`src/h264_mb.cyr`** (new): `slice_data()` (7.3.4) for CAVLC I slices, `macroblock_layer()` (7.3.5) for I_NxN
+    with 4x4 transforms, the 24 Intra_16x16 types and I_PCM, with the neighbours (6.4.11.4, 6.4.11.5, 6.4.12), nC
+    (9.2.1), Intra4x4PredMode (8.3.1.1) and the QP (7-37). A macroblock counts as decoded only once it parsed
+    whole. `h264_sh_new_picture` (7.4.1.2.4) finds each picture's first slice. The decoder parses an in-scope I
+    slice's data in full before it refuses it `not-yet`, so a malformed one now FAILS instead.
+  - **`dr_br_peek_bits`** (core): the next n bits without moving, zeros past the end; `dr_br_read_bits` reads
+    through it (same values, same errors; every suite unchanged).
+  - **The gate:** the trace section now holds every slice-data element of each slice drishti parses to JM's
+    DECODER traces, with its bit position — 2,034,765 elements in 204 CAVLC I slices of 10 vectors. Three ways
+    JM builds print differently were found and documented: some print `coded_block_pattern`'s codeNum, others its
+    value (both sides compare the codeNum); some print a trailing one's sign, others its flag (the codeword bit
+    decides); and JM prints a block's first non-trailing-one level BEFORE 9.2.2's step 7 (`levelCode + 2`), which
+    its decoder applies afterwards. The fftrace section now fails on any unit drishti cannot parse: all 587
+    in-scope CAVLC I slices of 56 vectors (I_PCM, multi-slice pictures, five encoders) parse whole. A case whose
+    judging raises is now REGRESSED with the exception, not a crashed run.
+  - **Tests:** `tests/h264_cavlc.tcyr` (new; 434 known answers from the port, the tables' layout by absolute
+    index); `tests/h264_mb.tcyr` (new; the geometry, neighbours, nC, prediction modes, I_PCM as a neighbour —
+    nN 16, mode DC — which no JM trace in the corpus holds, a 15-coefficient AC block the port found, every
+    refusal); `dr_br_peek_bits` in `tests/bits.tcyr`; `tests/families.fcyr` mutates a whole one-picture x264
+    stream through the macroblock layer, with a new oracle on every parsed macroblock record (it found failed
+    macroblocks left marked decoded, now fixed). 84 mutants: 74 killed by the unit suites, 9 equivalent, 1
+    redundant clause removed; the corpus gate alone kills 11 of the parse-logic ones.
+  - **The gate on the bite:** `make conformance-h264` 523 matched / 0 / 0 in 8.5 minutes (trace 103 vectors with
+    2,034,765 slice-data elements, fftrace 205, decode 206, gen 9); make test 65 suites, 43,725 assertions; fuzz
+    7,440; build / lint / fmt-check / vet / version-check / dist-check / dup-check exit 0; dist regenerated; every
+    program builds.
+
 - **Bite 1, the gate first, and the header layer held to three readings that are not drishti's.**
   - **`make conformance-h264`** (`scripts/conformance-h264.py`, new): the JVT conformance suite of ITU-T H.264.1
     (the AVCv1 and FRExt folders, every zip pinned by sha256 in `tests/h264/jvt.tsv`, and checked against the CRC32

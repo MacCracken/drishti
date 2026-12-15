@@ -1732,6 +1732,11 @@ fn fx_push(d, sps_b, sps_n, pps_b, pps_n, ntype, ref_idc, sl_b, sl_n): i64 {
 # frame_mbs_only_flag `fmbs` (0: a field_pic_flag 0 follows frame_num) and
 # separate_colour_plane_flag `sep` (1: colour_plane_id 0 precedes frame_num).
 fn fx_idr_slice_x(pps, poc, red, slice_type, fmbs, sep, out_len): i64 {
+    return fx_idr_slice_n(pps, poc, red, slice_type, fmbs, sep, 99, out_len);
+}
+# ... and its data: `nmbs` I_NxN macroblocks with no residual (0.9.0 bite 2: the
+# decoder parses an in-scope I slice's data before it refuses the slice not-yet)
+fn fx_idr_slice_n(pps, poc, red, slice_type, fmbs, sep, nmbs, out_len): i64 {
     var bw = dr_bw_init(64);
     dr_ue_write(bw, 0);               # first_mb_in_slice
     dr_ue_write(bw, slice_type);      # slice_type
@@ -1747,7 +1752,14 @@ fn fx_idr_slice_x(pps, poc, red, slice_type, fmbs, sep, out_len): i64 {
     dr_se_write(bw, 0);               # slice_qp_delta
     if ((slice_type % 5) == 4) { dr_se_write(bw, 0); }   # slice_qs_delta (SI)
     dr_ue_write(bw, 1);               # deblocking off
-    dr_bw_put_bits(bw, 0x5A, 8);      # slice data the decoder does not reach yet
+    var m = 0;
+    while (m < nmbs) {
+        dr_ue_write(bw, 0);           # mb_type I_NxN
+        dr_bw_put_bits(bw, 65535, 16);   # prev_intra4x4_pred_mode_flag x 16
+        dr_ue_write(bw, 0);           # intra_chroma_pred_mode
+        dr_ue_write(bw, 3);           # coded_block_pattern codeNum 3 -> 0
+        m = m + 1;
+    }
     return fx_take(bw, out_len);
 }
 fn fx_idr_slice(pps, poc, red, slice_type, out_len): i64 {
@@ -1768,8 +1780,10 @@ fn fx_scope(sps_b, sps_n, red, slice_type): i64 {
     var pn = 0;
     var pb = fx_pps(0, 0, 0, 0, 0, flag, &pn);
     var sn = 0;
-    var sb = fx_idr_slice_x(0, poc, red, slice_type, h264_sps_frame_mbs_only(sps),
-      h264_sps_separate_colour_plane(sps), &sn);
+    var nmbs = (h264_sps_pic_width_in_mbs_minus1(sps) + 1) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1)
+    * (2 - h264_sps_frame_mbs_only(sps));
+    var sb = fx_idr_slice_n(0, poc, red, slice_type, h264_sps_frame_mbs_only(sps),
+      h264_sps_separate_colour_plane(sps), nmbs, &sn);
     var rc = fx_push(d, sps_b, sps_n, pb, pn, H264_NAL_IDR, 3, sb, sn);
     if (rc != DR_ERR_UNSUPPORTED) { return 100 + rc; }
     return h264_decoder_refusal(d);

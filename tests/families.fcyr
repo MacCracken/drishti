@@ -146,7 +146,7 @@ fn fam_add_hex(kind, hex): i64 {
     return fam_add(kind, b, n);
 }
 # A seed too long for one source line: its hex in parts, then the kind.
-var Fam_HexStage = 0;   # bytes [256]: the parts' hex, joined
+var Fam_HexStage = 0;   # bytes [1024]: the parts' hex, joined
 var Fam_HexLen = 0;
 fn fam_hex_part(hex): i64 {
     var n = strlen(hex);
@@ -340,7 +340,7 @@ fn fam_h264_nal(buf, len): i64 {
 # refusals. Every outcome is a documented code; a refusal carries a reason and only a refusal does; the decoder's
 # error is sticky (one more unit returns it again).
 var Fam_H264Headers = 0;   # decoder runs that parsed a slice header
-var Fam_H264NotYet = 0;    # ...and refused it as not built yet (the slice was in scope)
+var Fam_H264NotYet = 0;    # ...and refused it as not built yet (in scope; an I slice's data parsed whole first)
 fn fam_h264_dec(buf, len): i64 {
     var d = h264_decoder_new();
     if (d == 0) { return 0; }
@@ -349,7 +349,8 @@ fn fam_h264_dec(buf, len): i64 {
     fam_check((rc == DR_OK) || (rc == DR_ERR_UNSUPPORTED) || (rc == DR_ERR_TRUNCATED) || (rc == DR_ERR_BAD_VLC)
       || (rc == DR_ERR_FORBIDDEN_BIT) || (rc == DR_ERR_OVERSIZE) || (rc == DR_ERR_OOM)
       || (rc == H264_ERR_NO_START_CODE) || (rc == H264_ERR_BAD_SPS) || (rc == H264_ERR_BAD_PPS)
-      || (rc == H264_ERR_BAD_SLICE) || (rc == H264_ERR_MISSING_PS), "h264 decoder outcome is a documented code");
+      || (rc == H264_ERR_BAD_SLICE) || (rc == H264_ERR_MISSING_PS) || (rc == H264_ERR_BAD_MB),
+      "h264 decoder outcome is a documented code");
     if (rc == DR_ERR_UNSUPPORTED) {
         fam_check((why >= H264_REFUSE_INTERLACED) && (why <= H264_REFUSE_NOT_YET), "a refusal names its reason");
     } else {
@@ -374,6 +375,31 @@ fn fam_h264_dec(buf, len): i64 {
         Fam_H264Headers = Fam_H264Headers + 1;
         if (why == H264_REFUSE_NOT_YET) { Fam_H264NotYet = Fam_H264NotYet + 1; }
     }
+    # every macroblock the decoder parsed (0.9.0 bite 2) holds values inside their ranges
+    var pic = h264_decoder_pic(d);
+    var nmb = h264_pic_width(pic) * h264_pic_height(pic);
+    var a = 0;
+    var bad = 0;
+    while (a < nmb) {
+        var mb = h264_pic_mb(pic, a);
+        if (h264_mb_slice(mb) >= 0) {
+            var kind = h264_mb_kind(mb);
+            if ((kind < H264_MB_I4X4) || (kind > H264_MB_PCM)) { bad = bad + 1; }
+            if ((h264_mb_qp(mb) < 0) || (h264_mb_qp(mb) > 51)) { bad = bad + 1; }
+            if ((h264_mb_cbp_luma(mb) > 15) || (h264_mb_cbp_chroma(mb) > 2)) { bad = bad + 1; }
+            if ((h264_mb_type(mb) > 25) || (h264_mb_chroma_mode(mb) > 3) || (h264_mb_i16_mode(mb) > 3)) {
+                bad = bad + 1;
+            }
+            var k = 0;
+            while (k < 16) {
+                if ((h264_mb_i4_mode(mb, k) > 8) || (h264_mb_tc_luma(mb, k) > 16)) { bad = bad + 1; }
+                k = k + 1;
+            }
+            x = fam_mix(fam_mix(x, kind), h264_mb_qp(mb));
+        }
+        a = a + 1;
+    }
+    fam_check(bad == 0, "every parsed h264 macroblock inside its ranges");
     return x;
 }
 fn fam_h264_ab(buf, len): i64 {
@@ -870,7 +896,7 @@ fn test_families_fuzz() {
     Fam_SeedBuf = alloc(96 * 8);
     Fam_SeedLen = alloc(96 * 8);
     Fam_SeedKind = alloc(96 * 8);
-    Fam_HexStage = alloc(256);   # bytes
+    Fam_HexStage = alloc(1024);   # bytes
     Fam_Arena = dr_arena_new(65536);
     dr_alloc_set_poison(1);
     fam_seed_real();
@@ -881,8 +907,19 @@ fn test_families_fuzz() {
     fam_hex_part("000000016742c00bdc2c4e84000003000400000300ca3c50ae0000000168ce044b20000001");
     fam_hex_part("6588843fc4222ae0c085f80853220001007ad4186000f178ca8c48f87f23ffc2fee4c898abfb09ffdcaf31a2347c17d5");
     fam_hex_done(FAM_H264_AB);
+    # 0.9.0 bite 2: a WHOLE one-picture stream (x264 0.165, Constrained Baseline 32x32, keyint 1, qp 34; its SEI
+    # dropped), so mutants reach the slice data's macroblocks and, intact, the refusal after them
+    fam_hex_part("000000016742c00adc9684000003000400000300ca3c489e0000000168ce0212c8000000016588843fc4222a00c0843f");
+    fam_hex_part("01d48007d9996640005accd228d07c9dfe0e843322a1119771565b9f05b23725387d9dfec0ea748e9a2bfe85ab8d0a91");
+    fam_hex_part("fcebad58b2f3ed5e8947b727a7a87a4a983f3fbe48b4ed85bb6f81000100c716140cc0800556491a088791e7835c2a38");
+    fam_hex_part("fc3cffe70a791434540bd6e8192dbd46194ffe0879782d0dfffb8e0acc7654697588c20d7614e3c000401f01644a955d");
+    fam_hex_part("cb48cb37c7ffe17f99915088cb004117229c3eddfe9d4c245515aeec332b468d6af50dd1283a5bfdb3a4b4c7907506b9");
+    fam_hex_part("4ddea56e1e4546fad3b4e4c9a0ea91a742a48f36030001a40008060678d01bd104ffdec55c24b984b4d4814957f7d674");
+    fam_hex_part("dbd072b7ffb92eec8ed9cdfcb2ce029c651e1bc71ffce24bd24c9cffefc80063843f0d7b7fcf78880288105937b9c957");
+    fam_hex_part("b92401c12e3c2c0703825c38580be3c18287a67f77ffef7f0d100486901f9e555d370b426099b83a1310");
+    fam_hex_done(FAM_H264_AB);
     var nreal = Fam_NSeed;
-    assert_eq(nreal, 27, "27 seeds: 24 real headers, 2 Annex-B streams of them, one real H.264 stream");
+    assert_eq(nreal, 28, "28 seeds: 24 real headers, 2 Annex-B streams of them, two real H.264 streams");
     # every clean seed parses (the parsers accept what the real encoders made)
     var i = 0;
     var seeds_ok = 1;
@@ -948,7 +985,7 @@ fn test_families_fuzz() {
     print_num(Fam_H264Headers);
     print(" H.264 slice headers parsed (", 29);
     print_num(Fam_H264NotYet);
-    print(" in scope), ", 12);
+    print(" refused not-yet), ", 19);
     print_num(Fam_Bad);
     print(" oracle failures\n", 17);
     assert_gt(accepted, 10, "structured VP9 headers reach the accepted path");

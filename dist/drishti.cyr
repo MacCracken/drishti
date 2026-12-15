@@ -694,13 +694,33 @@ fn dr_br_read_bits(br, n): i64 {
         store64(br + 24, DR_ERR_TRUNCATED);
         return 0;
     }
-    var v = 0;
-    var i = 0;
-    while (i < n) {
-        v = (v << 1) + dr_br_read_bit(br);
-        i = i + 1;
-    }
+    var v = dr_br_peek_bits(br, n);
+    store64(br + 16, load64(br + 16) + n);
     return v;
+}
+
+# The next n bits (0 <= n <= 32), MSB-first and right-aligned, WITHOUT moving
+# the cursor; bits past the end of the buffer read as 0 (a variable-length
+# code table looks at its longest codeword's worth and matches a shorter one).
+# A faulted reader, or n outside [1, 32], peeks 0. Never faults, never reads
+# outside buf[0..len). (0.9.0: H.264 CAVLC.)
+fn dr_br_peek_bits(br, n): i64 {
+    if (load64(br + 24) != DR_OK) { return 0; }
+    if ((n < 1) || (n > 32)) { return 0; }
+    var pos = load64(br + 16);
+    var len = load64(br + 8);
+    var buf = load64(br);
+    var byte = pos >> 3;
+    # five bytes from the cursor's byte hold any 32-bit window (at most 7 + 32 = 39 bits)
+    var v = 0;
+    var k = 0;
+    while (k < 5) {
+        var b = 0;
+        if ((byte + k) < len) { b = load8(buf + byte + k); }
+        v = (v << 8) | b;
+        k = k + 1;
+    }
+    return (v >> (40 - (pos & 7) - n)) & ((1 << n) - 1);
 }
 
 # Skip n bits forward (n may exceed 32, unlike dr_br_read_bits). Sets
@@ -47282,6 +47302,7 @@ enum H264ErrCode {
     H264_ERR_BAD_PPS       = 32;   # PPS field outside its spec 7.4.2.2 range
     H264_ERR_BAD_SLICE     = 33;   # slice header field outside its spec 7.4.3 range
     H264_ERR_MISSING_PS    = 34;   # a slice names a PPS, or a PPS an SPS, never received
+    H264_ERR_BAD_MB        = 35;   # macroblock layer / residual value outside its range (7.4.5, 9.2)
 }
 
 # nal_unit_type codes — spec Table 7-1.
@@ -49473,6 +49494,1047 @@ fn h264_pwt_chroma_denom(pwt): i64 { return load64(pwt + 8); }
 # entry field f (0..7, see the layout) of list `list`, reference i
 fn h264_pwt_get(pwt, list, i, f): i64 { return load64(pwt + 16 + (((list * 32) + i) * 64) + (f * 8)); }
 
+# 7.4.1.2.4: 1 when slice `sh` is the first of a new primary coded picture after
+# slice `prev` (0: none before it), under the SPS `sps` both use: frame_num,
+# pic_parameter_set_id, field_pic_flag or bottom_field_flag differ; nal_ref_idc
+# differs with one of them 0; under pic_order_cnt_type 0, pic_order_cnt_lsb or
+# delta_pic_order_cnt_bottom differ, under type 1 delta_pic_order_cnt[ 0 ] or
+# [ 1 ]; IdrPicFlag differs; both IDR with different idr_pic_id.
+fn h264_sh_new_picture(prev, sh, sps): i64 {
+    if (prev == 0) { return 1; }
+    if (h264_sh_frame_num(prev) != h264_sh_frame_num(sh)) { return 1; }
+    if (h264_sh_pps_id(prev) != h264_sh_pps_id(sh)) { return 1; }
+    if (h264_sh_field_pic(prev) != h264_sh_field_pic(sh)) { return 1; }
+    if ((h264_sh_field_pic(sh) != 0) && (h264_sh_bottom_field(prev) != h264_sh_bottom_field(sh))) { return 1; }
+    var r0 = h264_sh_nal_ref_idc(prev);
+    var r1 = h264_sh_nal_ref_idc(sh);
+    if ((r0 != r1) && ((r0 == 0) || (r1 == 0))) { return 1; }
+    var poc_type = h264_sps_pic_order_cnt_type(sps);
+    if (poc_type == 0) {
+        if (h264_sh_poc_lsb(prev) != h264_sh_poc_lsb(sh)) { return 1; }
+        if (h264_sh_delta_poc_bottom(prev) != h264_sh_delta_poc_bottom(sh)) { return 1; }
+    }
+    if (poc_type == 1) {
+        if (h264_sh_delta_poc0(prev) != h264_sh_delta_poc0(sh)) { return 1; }
+        if (h264_sh_delta_poc1(prev) != h264_sh_delta_poc1(sh)) { return 1; }
+    }
+    var i0 = 0;
+    var i1 = 0;
+    if (h264_sh_nal_type(prev) == H264_NAL_IDR) { i0 = 1; }
+    if (h264_sh_nal_type(sh) == H264_NAL_IDR) { i1 = 1; }
+    if (i0 != i1) { return 1; }
+    if ((i1 != 0) && (h264_sh_idr_pic_id(prev) != h264_sh_idr_pic_id(sh))) { return 1; }
+    return 0;
+}
+
+# --- h264_cavlc.cyr ---
+
+# @public — drishti H.264/AVC CAVLC (spec 9.2): the residual block syntax
+# residual_block_cavlc() (7.3.5.3.2) with its coeff_token (9.2.1), level
+# (9.2.2, 9.2.2.1) and run (9.2.3) parsing, and the me(v) mapping of
+# coded_block_pattern (9.1.2, Table 9-4). The caller derives nC (9.2.1, from
+# the neighbouring blocks: src/h264_mb.cyr); this module reads one block.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on
+# src/drishti.cyr (DR_ERR_*, dr_alloc_keep), src/bits.cyr (DrBr,
+# dr_br_peek_bits), src/h264_nal.cyr (H264_ERR_BAD_MB) and
+# src/h264_trace.cyr (the trace). Every symbol carries the h264_ family prefix
+# (h264_cavlc_*).
+#
+# THE TABLES are generated: `scripts/refs/h264_cavlc_ref.py --emit` reads
+# Tables 9-4(a), 9-5, 9-7, 9-8, 9-9 and 9-10 out of the spec's own text and
+# checks them (every (TrailingOnes, TotalCoeff) pair once per column, each
+# table prefix-free, total_zeros and run_before taking exactly their value
+# ranges, Table 9-4 a permutation both ways); the fill below is its output,
+# pasted unchanged. Table ids: 0..5 coeff_token by nC column (0 <= nC < 2,
+# 2 <= nC < 4, 4 <= nC < 8, 8 <= nC, nC == -1, nC == -2), value TotalCoeff * 4
+# + TrailingOnes; 6..20 total_zeros for 4x4 blocks, tzVlcIndex 1..15; 21..23
+# for chroma DC 2x2 (tzVlcIndex 1..3); 24..30 for chroma DC 2x4 (1..7); 31..37
+# run_before for zerosLeft 1..6 and > 6. Each entry is code | (length << 20) |
+# (value << 32); a codeword is matched by peeking 16 bits (the longest is 16).
+#
+# THE REFUSALS (H264_ERR_BAD_MB unless noted): a codeword in no table
+# (DR_ERR_BAD_VLC); TotalCoeff above maxNumCoeff, or 16 when maxNumCoeff is 15
+# (9.2.1); total_zeros past the block (above endIdx - startIdx + 1 - TotalCoeff,
+# where a coefficient would land outside it); run_before above zerosLeft;
+# level_prefix above 31; a level outside the 8-bit range [-2^15, 2^15 - 1]
+# (8.5.12: -2^(7 + bitDepth) .. 2^(7 + bitDepth) - 1). A stream cut inside a
+# block is DR_ERR_TRUNCATED. Known answers: scripts/refs/h264_cavlc_ref.py
+# --answers, asserted by tests/h264_cavlc.tcyr.
+#
+# H264CavlcTables (heap, built once, kept): +0 the entries (H264_CAVLC_MAX
+# i64), +8 the table index (38 x (start, count), i64), +16 the entry count,
+# +24 the 48 coded_block_pattern values (Intra | Inter << 8, i64). Two kept
+# 16-entry i64 scratch arrays hold one block's levels and runs (one block is
+# read at a time).
+
+enum H264CavlcConst {
+    H264_CAVLC_MAX     = 600;   # entries (the tables hold 513)
+    H264_CAVLC_TABLES  = 38;
+    H264_CAVLC_TZ4     = 5;     # + tzVlcIndex: total_zeros, 4x4 blocks
+    H264_CAVLC_TZ22    = 20;    # + tzVlcIndex: chroma DC 2x2
+    H264_CAVLC_TZ24    = 23;    # + tzVlcIndex: chroma DC 2x4
+    H264_CAVLC_RUN     = 30;    # + Min( zerosLeft, 7 ): run_before
+    H264_CAVLC_LEVEL_MIN = -32768;
+    H264_CAVLC_LEVEL_MAX = 32767;
+}
+
+var H264_CAVLC_T = 0;          # the tables (0 until built)
+var H264_CAVLC_BUILD = 0;      # the tables being built
+var H264_CAVLC_CUR = 0;        # the table being filled
+var H264_CAVLC_LEVELS = 0;     # levelVal[ 16 ] (i64): one block's scratch, kept
+var H264_CAVLC_RUNS = 0;       # runVal[ 16 ] (i64)
+
+fn h264_cavlc_begin(id): i64 {
+    H264_CAVLC_CUR = id;
+    var ix = load64(H264_CAVLC_BUILD + 8) + (id * 16);
+    store64(ix, load64(H264_CAVLC_BUILD + 16));
+    store64(ix + 8, 0);
+    return 0;
+}
+fn h264_cavlc_put(v): i64 {
+    var n = load64(H264_CAVLC_BUILD + 16);
+    store64(load64(H264_CAVLC_BUILD) + (n * 8), v);
+    store64(H264_CAVLC_BUILD + 16, n + 1);
+    var ix = load64(H264_CAVLC_BUILD + 8) + (H264_CAVLC_CUR * 16);
+    store64(ix + 8, load64(ix + 8) + 1);
+    return 0;
+}
+fn h264_cavlc_end(): i64 { return 0; }
+fn h264_cavlc_cbp(k, v): i64 {
+    store64(load64(H264_CAVLC_BUILD + 24) + (k * 8), v);
+    return 0;
+}
+
+# The fill: scripts/refs/h264_cavlc_ref.py --emit, unchanged.
+fn h264_cavlc_fill(): i64 {
+    h264_cavlc_begin(0);   # coeff_token, nC column 0: 62 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(17186160645); h264_cavlc_put(21476933633);
+    h264_cavlc_put(34368126983); h264_cavlc_put(38660997124); h264_cavlc_put(42952818689);
+    h264_cavlc_put(51549044743); h264_cavlc_put(55842963462); h264_cavlc_put(60136882181);
+    h264_cavlc_put(64429752323); h264_cavlc_put(68729962503); h264_cavlc_put(73023881222);
+    h264_cavlc_put(77317799941); h264_cavlc_put(81610670083); h264_cavlc_put(85910880263);
+    h264_cavlc_put(90204798982); h264_cavlc_put(94498717701); h264_cavlc_put(98791587844);
+    h264_cavlc_put(103092846607); h264_cavlc_put(107385716742); h264_cavlc_put(111679635461);
+    h264_cavlc_put(115972505604); h264_cavlc_put(120272715787); h264_cavlc_put(124567683086);
+    h264_cavlc_put(128860553221); h264_cavlc_put(133153423364); h264_cavlc_put(137452584968);
+    h264_cavlc_put(141747552266); h264_cavlc_put(146042519565); h264_cavlc_put(150334341124);
+    h264_cavlc_put(154633502735); h264_cavlc_put(158928470030); h264_cavlc_put(163222388745);
+    h264_cavlc_put(167515258884); h264_cavlc_put(171813371915); h264_cavlc_put(176108339210);
+    h264_cavlc_put(180403306509); h264_cavlc_put(184697225228); h264_cavlc_put(188994289679);
+    h264_cavlc_put(193289256974); h264_cavlc_put(197583175689); h264_cavlc_put(201878142988);
+    h264_cavlc_put(206174158859); h264_cavlc_put(210469126154); h264_cavlc_put(214764093453);
+    h264_cavlc_put(219058012168); h264_cavlc_put(223355076623); h264_cavlc_put(227648995329);
+    h264_cavlc_put(231943962633); h264_cavlc_put(236238929932); h264_cavlc_put(240534945803);
+    h264_cavlc_put(244829913102); h264_cavlc_put(249124880397); h264_cavlc_put(253418799112);
+    h264_cavlc_put(257714814983); h264_cavlc_put(262009782282); h264_cavlc_put(266304749577);
+    h264_cavlc_put(270599716876); h264_cavlc_put(274894684164); h264_cavlc_put(279189651462);
+    h264_cavlc_put(283484618757); h264_cavlc_put(287779586056);
+    h264_cavlc_begin(1);   # coeff_token, nC column 1: 62 codes
+    h264_cavlc_put(2097155); h264_cavlc_put(17186160651); h264_cavlc_put(21476933634);
+    h264_cavlc_put(34366029831); h264_cavlc_put(38659948551); h264_cavlc_put(42952818691);
+    h264_cavlc_put(51546947591); h264_cavlc_put(55840866314); h264_cavlc_put(60135833609);
+    h264_cavlc_put(64428703749); h264_cavlc_put(68727865351); h264_cavlc_put(73020735494);
+    h264_cavlc_put(77315702789); h264_cavlc_put(81608572932); h264_cavlc_put(85907734532);
+    h264_cavlc_put(90201653254); h264_cavlc_put(94496620549); h264_cavlc_put(98789490694);
+    h264_cavlc_put(103088652295); h264_cavlc_put(107382571014); h264_cavlc_put(111677538309);
+    h264_cavlc_put(115970408456); h264_cavlc_put(120270618639); h264_cavlc_put(124563488774);
+    h264_cavlc_put(128858456069); h264_cavlc_put(133150277636); h264_cavlc_put(137450487819);
+    h264_cavlc_put(141745455118); h264_cavlc_put(146040422413); h264_cavlc_put(150331195396);
+    h264_cavlc_put(154631405583); h264_cavlc_put(158925324298); h264_cavlc_put(163220291593);
+    h264_cavlc_put(167513161732); h264_cavlc_put(171811274763); h264_cavlc_put(176106242062);
+    h264_cavlc_put(180401209357); h264_cavlc_put(184695128076); h264_cavlc_put(188991143944);
+    h264_cavlc_put(193286111242); h264_cavlc_put(197581078537); h264_cavlc_put(201874997256);
+    h264_cavlc_put(206172061711); h264_cavlc_put(210467029006); h264_cavlc_put(214761996301);
+    h264_cavlc_put(219055915020); h264_cavlc_put(223351930891); h264_cavlc_put(227646898186);
+    h264_cavlc_put(231941865481); h264_cavlc_put(236236832780); h264_cavlc_put(240531800071);
+    h264_cavlc_put(244827815947); h264_cavlc_put(249121734662); h264_cavlc_put(253416701960);
+    h264_cavlc_put(257712717833); h264_cavlc_put(262007685128); h264_cavlc_put(266302652426);
+    h264_cavlc_put(270596571137); h264_cavlc_put(274892587015); h264_cavlc_put(279187554310);
+    h264_cavlc_put(283482521605); h264_cavlc_put(287777488900);
+    h264_cavlc_begin(2);   # coeff_token, nC column 2: 62 codes
+    h264_cavlc_put(4194319); h264_cavlc_put(17186160655); h264_cavlc_put(21479030798);
+    h264_cavlc_put(34366029835); h264_cavlc_put(38659948559); h264_cavlc_put(42953867277);
+    h264_cavlc_put(51545899016); h264_cavlc_put(55839817740); h264_cavlc_put(60134785038);
+    h264_cavlc_put(64428703756); h264_cavlc_put(68726816783); h264_cavlc_put(73019686922);
+    h264_cavlc_put(77314654219); h264_cavlc_put(81608572939); h264_cavlc_put(85906685963);
+    h264_cavlc_put(90199556104); h264_cavlc_put(94494523401); h264_cavlc_put(98788442122);
+    h264_cavlc_put(103086555145); h264_cavlc_put(107380473870); h264_cavlc_put(111675441165);
+    h264_cavlc_put(115968311305); h264_cavlc_put(120266424328); h264_cavlc_put(124560343050);
+    h264_cavlc_put(128855310345); h264_cavlc_put(133148180488); h264_cavlc_put(137447342095);
+    h264_cavlc_put(141741260814); h264_cavlc_put(146036228109); h264_cavlc_put(150329098253);
+    h264_cavlc_put(154627211275); h264_cavlc_put(158922178574); h264_cavlc_put(163216097290);
+    h264_cavlc_put(167510016012); h264_cavlc_put(171808129039); h264_cavlc_put(176102047754);
+    h264_cavlc_put(180397015053); h264_cavlc_put(184690933772); h264_cavlc_put(188987998219);
+    h264_cavlc_put(193282965518); h264_cavlc_put(197576884233); h264_cavlc_put(201871851532);
+    h264_cavlc_put(206167867400); h264_cavlc_put(210462834698); h264_cavlc_put(214757801997);
+    h264_cavlc_put(219051720712); h264_cavlc_put(223348785165); h264_cavlc_put(227642703879);
+    h264_cavlc_put(231937671177); h264_cavlc_put(236232638476); h264_cavlc_put(240528654345);
+    h264_cavlc_put(244823621644); h264_cavlc_put(249118588939); h264_cavlc_put(253413556234);
+    h264_cavlc_put(257708523525); h264_cavlc_put(262003490824); h264_cavlc_put(266298458119);
+    h264_cavlc_put(270593425414); h264_cavlc_put(274888392705); h264_cavlc_put(279183360004);
+    h264_cavlc_put(283478327299); h264_cavlc_put(287773294594);
+    h264_cavlc_begin(3);   # coeff_token, nC column 3: 62 codes
+    h264_cavlc_put(6291459); h264_cavlc_put(17186160640); h264_cavlc_put(21481127937);
+    h264_cavlc_put(34366029828); h264_cavlc_put(38660997125); h264_cavlc_put(42955964422);
+    h264_cavlc_put(51545899016); h264_cavlc_put(55840866313); h264_cavlc_put(60135833610);
+    h264_cavlc_put(64430800907); h264_cavlc_put(68725768204); h264_cavlc_put(73020735501);
+    h264_cavlc_put(77315702798); h264_cavlc_put(81610670095); h264_cavlc_put(85905637392);
+    h264_cavlc_put(90200604689); h264_cavlc_put(94495571986); h264_cavlc_put(98790539283);
+    h264_cavlc_put(103085506580); h264_cavlc_put(107380473877); h264_cavlc_put(111675441174);
+    h264_cavlc_put(115970408471); h264_cavlc_put(120265375768); h264_cavlc_put(124560343065);
+    h264_cavlc_put(128855310362); h264_cavlc_put(133150277659); h264_cavlc_put(137445244956);
+    h264_cavlc_put(141740212253); h264_cavlc_put(146035179550); h264_cavlc_put(150330146847);
+    h264_cavlc_put(154625114144); h264_cavlc_put(158920081441); h264_cavlc_put(163215048738);
+    h264_cavlc_put(167510016035); h264_cavlc_put(171804983332); h264_cavlc_put(176099950629);
+    h264_cavlc_put(180394917926); h264_cavlc_put(184689885223); h264_cavlc_put(188984852520);
+    h264_cavlc_put(193279819817); h264_cavlc_put(197574787114); h264_cavlc_put(201869754411);
+    h264_cavlc_put(206164721708); h264_cavlc_put(210459689005); h264_cavlc_put(214754656302);
+    h264_cavlc_put(219049623599); h264_cavlc_put(223344590896); h264_cavlc_put(227639558193);
+    h264_cavlc_put(231934525490); h264_cavlc_put(236229492787); h264_cavlc_put(240524460084);
+    h264_cavlc_put(244819427381); h264_cavlc_put(249114394678); h264_cavlc_put(253409361975);
+    h264_cavlc_put(257704329272); h264_cavlc_put(261999296569); h264_cavlc_put(266294263866);
+    h264_cavlc_put(270589231163); h264_cavlc_put(274884198460); h264_cavlc_put(279179165757);
+    h264_cavlc_put(283474133054); h264_cavlc_put(287769100351);
+    h264_cavlc_begin(4);   # coeff_token, nC column 4: 14 codes
+    h264_cavlc_put(2097153); h264_cavlc_put(17186160647); h264_cavlc_put(21475885057);
+    h264_cavlc_put(34366029828); h264_cavlc_put(38660997126); h264_cavlc_put(42952818689);
+    h264_cavlc_put(51545899011); h264_cavlc_put(55841914883); h264_cavlc_put(60136882178);
+    h264_cavlc_put(64430800901); h264_cavlc_put(68725768194); h264_cavlc_put(73022832643);
+    h264_cavlc_put(77317799938); h264_cavlc_put(81611718656);
+    h264_cavlc_begin(5);   # coeff_token, nC column 5: 30 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(17187209231); h264_cavlc_put(21476933633);
+    h264_cavlc_put(34367078414); h264_cavlc_put(38662045709); h264_cavlc_put(42952818689);
+    h264_cavlc_put(51549044743); h264_cavlc_put(55841914892); h264_cavlc_put(60136882187);
+    h264_cavlc_put(64429752321); h264_cavlc_put(68728913926); h264_cavlc_put(73023881221);
+    h264_cavlc_put(77316751370); h264_cavlc_put(81610670081); h264_cavlc_put(85909831687);
+    h264_cavlc_put(90204798982); h264_cavlc_put(94498717700); h264_cavlc_put(98791587849);
+    h264_cavlc_put(103090749447); h264_cavlc_put(107385716742); h264_cavlc_put(111679635461);
+    h264_cavlc_put(115971457032); h264_cavlc_put(120271667207); h264_cavlc_put(124566634502);
+    h264_cavlc_put(128860553221); h264_cavlc_put(133154471940); h264_cavlc_put(137452584967);
+    h264_cavlc_put(141746503685); h264_cavlc_put(146041470980); h264_cavlc_put(150335389700);
+    h264_cavlc_begin(6);   # total_zeros 4x4, tzVlcIndex 1: 16 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4298113027); h264_cavlc_put(8593080322);
+    h264_cavlc_put(12889096195); h264_cavlc_put(17184063490); h264_cavlc_put(21480079363);
+    h264_cavlc_put(25775046658); h264_cavlc_put(30071062531); h264_cavlc_put(34366029826);
+    h264_cavlc_put(38662045699); h264_cavlc_put(42957012994); h264_cavlc_put(47253028867);
+    h264_cavlc_put(51547996162); h264_cavlc_put(55844012035); h264_cavlc_put(60138979330);
+    h264_cavlc_put(64433946625);
+    h264_cavlc_begin(7);   # total_zeros 4x4, tzVlcIndex 2: 15 codes
+    h264_cavlc_put(3145735); h264_cavlc_put(4298113030); h264_cavlc_put(8593080325);
+    h264_cavlc_put(12888047620); h264_cavlc_put(17183014915); h264_cavlc_put(21479030789);
+    h264_cavlc_put(25773998084); h264_cavlc_put(30068965379); h264_cavlc_put(34363932674);
+    h264_cavlc_put(38659948547); h264_cavlc_put(42954915842); h264_cavlc_put(47250931715);
+    h264_cavlc_put(51545899010); h264_cavlc_put(55840866305); h264_cavlc_put(60135833600);
+    h264_cavlc_begin(8);   # total_zeros 4x4, tzVlcIndex 3: 14 codes
+    h264_cavlc_put(4194309); h264_cavlc_put(4298113031); h264_cavlc_put(8593080326);
+    h264_cavlc_put(12888047621); h264_cavlc_put(17184063492); h264_cavlc_put(21479030787);
+    h264_cavlc_put(25772949508); h264_cavlc_put(30067916803); h264_cavlc_put(34363932674);
+    h264_cavlc_put(38659948547); h264_cavlc_put(42954915842); h264_cavlc_put(47250931713);
+    h264_cavlc_put(51544850433); h264_cavlc_put(55840866304);
+    h264_cavlc_begin(9);   # total_zeros 4x4, tzVlcIndex 4: 13 codes
+    h264_cavlc_put(5242883); h264_cavlc_put(4298113031); h264_cavlc_put(8594128901);
+    h264_cavlc_put(12889096196); h264_cavlc_put(17183014918); h264_cavlc_put(21477982213);
+    h264_cavlc_put(25772949508); h264_cavlc_put(30068965379); h264_cavlc_put(34362884099);
+    h264_cavlc_put(38658899970); h264_cavlc_put(42954915842); h264_cavlc_put(47249883137);
+    h264_cavlc_put(51544850432);
+    h264_cavlc_begin(10);   # total_zeros 4x4, tzVlcIndex 5: 12 codes
+    h264_cavlc_put(4194309); h264_cavlc_put(4299161604); h264_cavlc_put(8594128899);
+    h264_cavlc_put(12888047623); h264_cavlc_put(17183014918); h264_cavlc_put(21477982213);
+    h264_cavlc_put(25772949508); h264_cavlc_put(30067916803); h264_cavlc_put(34363932674);
+    h264_cavlc_put(38659948545); h264_cavlc_put(42953867265); h264_cavlc_put(47249883136);
+    h264_cavlc_begin(11);   # total_zeros 4x4, tzVlcIndex 6: 11 codes
+    h264_cavlc_put(6291457); h264_cavlc_put(4300210177); h264_cavlc_put(8593080327);
+    h264_cavlc_put(12888047622); h264_cavlc_put(17183014917); h264_cavlc_put(21477982212);
+    h264_cavlc_put(25772949507); h264_cavlc_put(30067916802); h264_cavlc_put(34363932673);
+    h264_cavlc_put(38657851393); h264_cavlc_put(42955964416);
+    h264_cavlc_begin(12);   # total_zeros 4x4, tzVlcIndex 7: 10 codes
+    h264_cavlc_put(6291457); h264_cavlc_put(4300210177); h264_cavlc_put(8593080325);
+    h264_cavlc_put(12888047620); h264_cavlc_put(17183014915); h264_cavlc_put(21476933635);
+    h264_cavlc_put(25772949506); h264_cavlc_put(30068965377); h264_cavlc_put(34362884097);
+    h264_cavlc_put(38660997120);
+    h264_cavlc_begin(13);   # total_zeros 4x4, tzVlcIndex 8: 9 codes
+    h264_cavlc_put(6291457); h264_cavlc_put(4299161601); h264_cavlc_put(8595177473);
+    h264_cavlc_put(12888047619); h264_cavlc_put(17181966339); h264_cavlc_put(21476933634);
+    h264_cavlc_put(25772949506); h264_cavlc_put(30067916801); h264_cavlc_put(34366029824);
+    h264_cavlc_begin(14);   # total_zeros 4x4, tzVlcIndex 9: 8 codes
+    h264_cavlc_put(6291457); h264_cavlc_put(4301258752); h264_cavlc_put(8594128897);
+    h264_cavlc_put(12886999043); h264_cavlc_put(17181966338); h264_cavlc_put(21477982209);
+    h264_cavlc_put(25771900929); h264_cavlc_put(30070013953);
+    h264_cavlc_begin(15);   # total_zeros 4x4, tzVlcIndex 10: 7 codes
+    h264_cavlc_put(5242881); h264_cavlc_put(4300210176); h264_cavlc_put(8593080321);
+    h264_cavlc_put(12886999043); h264_cavlc_put(17181966338); h264_cavlc_put(21476933633);
+    h264_cavlc_put(25773998081);
+    h264_cavlc_begin(16);   # total_zeros 4x4, tzVlcIndex 11: 6 codes
+    h264_cavlc_put(4194304); h264_cavlc_put(4299161601); h264_cavlc_put(8593080321);
+    h264_cavlc_put(12888047618); h264_cavlc_put(17180917761); h264_cavlc_put(21477982211);
+    h264_cavlc_begin(17);   # total_zeros 4x4, tzVlcIndex 12: 5 codes
+    h264_cavlc_put(4194304); h264_cavlc_put(4299161601); h264_cavlc_put(8592031745);
+    h264_cavlc_put(12885950465); h264_cavlc_put(17183014913);
+    h264_cavlc_begin(18);   # total_zeros 4x4, tzVlcIndex 13: 4 codes
+    h264_cavlc_put(3145728); h264_cavlc_put(4298113025); h264_cavlc_put(8590983169);
+    h264_cavlc_put(12886999041);
+    h264_cavlc_begin(19);   # total_zeros 4x4, tzVlcIndex 14: 3 codes
+    h264_cavlc_put(2097152); h264_cavlc_put(4297064449); h264_cavlc_put(8590983169);
+    h264_cavlc_begin(20);   # total_zeros 4x4, tzVlcIndex 15: 2 codes
+    h264_cavlc_put(1048576); h264_cavlc_put(4296015873);
+    h264_cavlc_begin(21);   # total_zeros chroma DC 2x2, tzVlcIndex 1: 4 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4297064449); h264_cavlc_put(8593080321);
+    h264_cavlc_put(12888047616);
+    h264_cavlc_begin(22);   # total_zeros chroma DC 2x2, tzVlcIndex 2: 3 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4297064449); h264_cavlc_put(8592031744);
+    h264_cavlc_begin(23);   # total_zeros chroma DC 2x2, tzVlcIndex 3: 2 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4296015872);
+    h264_cavlc_begin(24);   # total_zeros chroma DC 2x4, tzVlcIndex 1: 8 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4298113026); h264_cavlc_put(8593080323);
+    h264_cavlc_put(12889096194); h264_cavlc_put(17184063491); h264_cavlc_put(21479030785);
+    h264_cavlc_put(25775046657); h264_cavlc_put(30070013952);
+    h264_cavlc_begin(25);   # total_zeros chroma DC 2x4, tzVlcIndex 2: 7 codes
+    h264_cavlc_put(3145728); h264_cavlc_put(4297064449); h264_cavlc_put(8593080321);
+    h264_cavlc_put(12888047620); h264_cavlc_put(17183014917); h264_cavlc_put(21477982214);
+    h264_cavlc_put(25772949511);
+    h264_cavlc_begin(26);   # total_zeros chroma DC 2x4, tzVlcIndex 3: 6 codes
+    h264_cavlc_put(3145728); h264_cavlc_put(4298113025); h264_cavlc_put(8592031745);
+    h264_cavlc_put(12886999042); h264_cavlc_put(17183014918); h264_cavlc_put(21477982215);
+    h264_cavlc_begin(27);   # total_zeros chroma DC 2x4, tzVlcIndex 4: 5 codes
+    h264_cavlc_put(3145734); h264_cavlc_put(4297064448); h264_cavlc_put(8592031745);
+    h264_cavlc_put(12886999042); h264_cavlc_put(17183014919);
+    h264_cavlc_begin(28);   # total_zeros chroma DC 2x4, tzVlcIndex 5: 4 codes
+    h264_cavlc_put(2097152); h264_cavlc_put(4297064449); h264_cavlc_put(8592031746);
+    h264_cavlc_put(12886999043);
+    h264_cavlc_begin(29);   # total_zeros chroma DC 2x4, tzVlcIndex 6: 3 codes
+    h264_cavlc_put(2097152); h264_cavlc_put(4297064449); h264_cavlc_put(8590983169);
+    h264_cavlc_begin(30);   # total_zeros chroma DC 2x4, tzVlcIndex 7: 2 codes
+    h264_cavlc_put(1048576); h264_cavlc_put(4296015873);
+    h264_cavlc_begin(31);   # run_before, zerosLeft 1: 2 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4296015872);
+    h264_cavlc_begin(32);   # run_before, zerosLeft 2: 3 codes
+    h264_cavlc_put(1048577); h264_cavlc_put(4297064449); h264_cavlc_put(8592031744);
+    h264_cavlc_begin(33);   # run_before, zerosLeft 3: 4 codes
+    h264_cavlc_put(2097155); h264_cavlc_put(4297064450); h264_cavlc_put(8592031745);
+    h264_cavlc_put(12886999040);
+    h264_cavlc_begin(34);   # run_before, zerosLeft 4: 5 codes
+    h264_cavlc_put(2097155); h264_cavlc_put(4297064450); h264_cavlc_put(8592031745);
+    h264_cavlc_put(12888047617); h264_cavlc_put(17183014912);
+    h264_cavlc_begin(35);   # run_before, zerosLeft 5: 6 codes
+    h264_cavlc_put(2097155); h264_cavlc_put(4297064450); h264_cavlc_put(8593080323);
+    h264_cavlc_put(12888047618); h264_cavlc_put(17183014913); h264_cavlc_put(21477982208);
+    h264_cavlc_begin(36);   # run_before, zerosLeft 6: 7 codes
+    h264_cavlc_put(2097155); h264_cavlc_put(4298113024); h264_cavlc_put(8593080321);
+    h264_cavlc_put(12888047619); h264_cavlc_put(17183014914); h264_cavlc_put(21477982213);
+    h264_cavlc_put(25772949508);
+    h264_cavlc_begin(37);   # run_before, zerosLeft >6: 15 codes
+    h264_cavlc_put(3145735); h264_cavlc_put(4298113030); h264_cavlc_put(8593080325);
+    h264_cavlc_put(12888047620); h264_cavlc_put(17183014915); h264_cavlc_put(21477982210);
+    h264_cavlc_put(25772949505); h264_cavlc_put(30068965377); h264_cavlc_put(34364981249);
+    h264_cavlc_put(38660997121); h264_cavlc_put(42957012993); h264_cavlc_put(47253028865);
+    h264_cavlc_put(51549044737); h264_cavlc_put(55845060609); h264_cavlc_put(60141076481);
+    h264_cavlc_end();
+    # coded_block_pattern, Table 9-4(a): codeNum 0..47 -> Intra_4x4 / Intra_8x8 | (Inter << 8)
+    h264_cavlc_cbp(0, 47); h264_cavlc_cbp(1, 4127); h264_cavlc_cbp(2, 271); h264_cavlc_cbp(3, 512);
+    h264_cavlc_cbp(4, 1047); h264_cavlc_cbp(5, 2075); h264_cavlc_cbp(6, 8221); h264_cavlc_cbp(7, 798);
+    h264_cavlc_cbp(8, 1287); h264_cavlc_cbp(9, 2571); h264_cavlc_cbp(10, 3085); h264_cavlc_cbp(11, 3854);
+    h264_cavlc_cbp(12, 12071); h264_cavlc_cbp(13, 1835); h264_cavlc_cbp(14, 2861); h264_cavlc_cbp(15, 3374);
+    h264_cavlc_cbp(16, 3600); h264_cavlc_cbp(17, 1539); h264_cavlc_cbp(18, 2309); h264_cavlc_cbp(19, 7946);
+    h264_cavlc_cbp(20, 8972); h264_cavlc_cbp(21, 9491); h264_cavlc_cbp(22, 10773); h264_cavlc_cbp(23, 11290);
+    h264_cavlc_cbp(24, 8476); h264_cavlc_cbp(25, 8739); h264_cavlc_cbp(26, 9253); h264_cavlc_cbp(27, 10282);
+    h264_cavlc_cbp(28, 10028); h264_cavlc_cbp(29, 11009); h264_cavlc_cbp(30, 11522); h264_cavlc_cbp(31, 11780);
+    h264_cavlc_cbp(32, 4360); h264_cavlc_cbp(33, 4625); h264_cavlc_cbp(34, 5138); h264_cavlc_cbp(35, 6164);
+    h264_cavlc_cbp(36, 4888); h264_cavlc_cbp(37, 5382); h264_cavlc_cbp(38, 6665); h264_cavlc_cbp(39, 7190);
+    h264_cavlc_cbp(40, 5913); h264_cavlc_cbp(41, 6944); h264_cavlc_cbp(42, 7457); h264_cavlc_cbp(43, 7714);
+    h264_cavlc_cbp(44, 5668); h264_cavlc_cbp(45, 6440); h264_cavlc_cbp(46, 9766); h264_cavlc_cbp(47, 10537);
+    return 0;
+}
+
+# Build the tables once. Returns DR_OK, or DR_ERR_OOM (nothing kept: a later
+# call tries again).
+fn h264_cavlc_init(): i64 {
+    if (H264_CAVLC_T != 0) { return DR_OK; }
+    var t = dr_alloc_keep(32);
+    if (t == 0) { return DR_ERR_OOM; }
+    var ents = dr_alloc_keep(H264_CAVLC_MAX * 8);
+    var idx = dr_alloc_keep(H264_CAVLC_TABLES * 16);
+    var cbp = dr_alloc_keep(48 * 8);
+    var lv = dr_alloc_keep(16 * 8);
+    var rv = dr_alloc_keep(16 * 8);
+    if ((ents == 0) || (idx == 0) || (cbp == 0) || (lv == 0) || (rv == 0)) { return DR_ERR_OOM; }
+    H264_CAVLC_LEVELS = lv;
+    H264_CAVLC_RUNS = rv;
+    dr_fill(idx, 0, H264_CAVLC_TABLES * 16);
+    store64(t, ents);
+    store64(t + 8, idx);
+    store64(t + 16, 0);
+    store64(t + 24, cbp);
+    H264_CAVLC_BUILD = t;
+    h264_cavlc_fill();
+    H264_CAVLC_T = t;
+    return DR_OK;
+}
+
+# Table `id`'s first entry index and its entry count.
+fn h264_cavlc_start(id): i64 { return load64(load64(H264_CAVLC_T + 8) + (id * 16)); }
+fn h264_cavlc_count(id): i64 { return load64(load64(H264_CAVLC_T + 8) + (id * 16) + 8); }
+fn h264_cavlc_entry(i): i64 { return load64(load64(H264_CAVLC_T) + (i * 8)); }
+
+# Read one codeword of table `id` (the tables must be built). Returns its value,
+# or -1 with the reader's sticky error set: DR_ERR_TRUNCATED when the bits left
+# begin a codeword they are too short to hold, DR_ERR_BAD_VLC when they begin
+# none.
+fn h264_cavlc_vlc(br, id): i64 {
+    if (dr_br_err(br) != DR_OK) { return 0 - 1; }
+    var rem = dr_br_bits_left(br);
+    var peek = dr_br_peek_bits(br, 16);
+    var start = h264_cavlc_start(id);
+    var n = h264_cavlc_count(id);
+    var ents = load64(H264_CAVLC_T);
+    var i = 0;
+    while (i < n) {
+        var e = load64(ents + ((start + i) * 8));
+        var len = (e >> 20) & 4095;
+        if (len <= rem) {
+            if ((peek >> (16 - len)) == (e & 1048575)) {
+                dr_br_skip(br, len);
+                return e >> 32;
+            }
+        }
+        i = i + 1;
+    }
+    if (rem < 16) {
+        var have = peek >> (16 - rem);
+        i = 0;
+        while (i < n) {
+            var e2 = load64(ents + ((start + i) * 8));
+            var len2 = (e2 >> 20) & 4095;
+            if (len2 > rem) {
+                if (((e2 & 1048575) >> (len2 - rem)) == have) {
+                    dr_br_set_err(br, DR_ERR_TRUNCATED);
+                    return 0 - 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    dr_br_set_err(br, DR_ERR_BAD_VLC);
+    return 0 - 1;
+}
+
+# coded_block_pattern from its me(v) codeNum (Table 9-4(a), ChromaArrayType 1 or
+# 2): `intra` 1 for Intra_4x4 / Intra_8x8 macroblocks, 0 for Inter. -1 when the
+# codeNum is past 47.
+fn h264_cavlc_cbp_of(code_num, intra): i64 {
+    if ((code_num < 0) || (code_num > 47)) { return 0 - 1; }
+    var v = load64(load64(H264_CAVLC_T + 24) + (code_num * 8));
+    if (intra) { return v & 255; }
+    return (v >> 8) & 255;
+}
+
+# The coeff_token column for nC (9.2.1, Table 9-5).
+fn h264_cavlc_column(nc): i64 {
+    if (nc == (0 - 1)) { return 4; }
+    if (nc == (0 - 2)) { return 5; }
+    if (nc < 2) { return 0; }
+    if (nc < 4) { return 1; }
+    if (nc < 8) { return 2; }
+    return 3;
+}
+
+# Trace a derived value (coeff_token, coeff_level) at a position already taken.
+fn h264_cavlc_tr(pos, name, v): i64 {
+    if (H264_TR_ON != 0) { h264_tr_emit(H264_TR_BASE + pos, name, v); }
+    return 0;
+}
+
+# residual_block_cavlc( coeffLevel, startIdx, endIdx, maxNumCoeff ) — 7.3.5.3.2
+# with 9.2. `coeff` receives coeffLevel[ 0 .. maxNumCoeff ) (i64), *out_tc
+# TotalCoeff( coeff_token ). Returns DR_OK, DR_ERR_TRUNCATED, DR_ERR_BAD_VLC or
+# H264_ERR_BAD_MB (see the header). The trace gets coeff_token (TotalCoeff * 4 +
+# TrailingOnes), trailing_ones_sign_flag, coeff_level (each level's value, at
+# its level_prefix), total_zeros and run_before — the elements JM's trace prints.
+fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
+    var i = 0;
+    while (i < max_num) { store64(coeff + (i * 8), 0); i = i + 1; }
+    store64(out_tc, 0);
+    var pos = dr_br_bit_pos(br);
+    var tok = h264_cavlc_vlc(br, h264_cavlc_column(nc));
+    if (tok < 0) { return dr_br_err(br); }
+    var tc = tok >> 2;
+    var t1 = tok & 3;
+    h264_cavlc_tr(pos, "coeff_token", tok);
+    # TotalCoeff <= maxNumCoeff (9.2.1's "not 16 when maxNumCoeff is 15" is this bound for AC blocks)
+    if (tc > max_num) { return H264_ERR_BAD_MB; }
+    store64(out_tc, tc);
+    if (tc == 0) { return DR_OK; }
+    var level = H264_CAVLC_LEVELS;   # levelVal[ 16 ]
+    var suffix_len = 0;
+    if ((tc > 10) && (t1 < 3)) { suffix_len = 1; }
+    i = 0;
+    while (i < tc) {
+        if (i < t1) {
+            var f = h264_tr_flag(br, "trailing_ones_sign_flag");
+            if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+            store64(level + (i * 8), 1 - (2 * f));
+        } else {
+            var lpos = dr_br_bit_pos(br);
+            # level_prefix (9.2.2.1): the leading zero bits before a 1
+            var lp = 0;
+            while (dr_br_read_bit(br) == 0) {
+                if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+                lp = lp + 1;
+                if (lp > 31) { return H264_ERR_BAD_MB; }
+            }
+            if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+            var size = suffix_len;
+            if ((lp == 14) && (suffix_len == 0)) { size = 4; }
+            if (lp >= 15) { size = lp - 3; }
+            var suffix = 0;
+            if (size > 0) {
+                suffix = dr_br_read_bits(br, size);
+                if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+            }
+            var mp = lp;
+            if (mp > 15) { mp = 15; }
+            var code = (mp << suffix_len) + suffix;
+            if ((lp >= 15) && (suffix_len == 0)) { code = code + 15; }
+            if (lp >= 16) { code = code + ((1 << (lp - 3)) - 4096); }
+            if ((i == t1) && (t1 < 3)) { code = code + 2; }
+            var v = 0;
+            if ((code & 1) == 0) { v = (code + 2) >> 1; } else { v = (0 - code - 1) >>> 1; }
+            if ((v < H264_CAVLC_LEVEL_MIN) || (v > H264_CAVLC_LEVEL_MAX)) { return H264_ERR_BAD_MB; }
+            h264_cavlc_tr(lpos, "coeff_level", v);
+            store64(level + (i * 8), v);
+            if (suffix_len == 0) { suffix_len = 1; }
+            var a = v;
+            if (a < 0) { a = 0 - a; }
+            if ((a > (3 << (suffix_len - 1))) && (suffix_len < 6)) { suffix_len = suffix_len + 1; }
+        }
+        i = i + 1;
+    }
+    var span = end_idx - start_idx + 1;
+    var zeros_left = 0;
+    if (tc < span) {
+        var tid = H264_CAVLC_TZ4 + tc;
+        if (max_num == 4) { tid = H264_CAVLC_TZ22 + tc; }
+        if (max_num == 8) { tid = H264_CAVLC_TZ24 + tc; }
+        var zpos = dr_br_bit_pos(br);
+        var tz = h264_cavlc_vlc(br, tid);
+        if (tz < 0) { return dr_br_err(br); }
+        h264_cavlc_tr(zpos, "total_zeros", tz);
+        if (tz > (span - tc)) { return H264_ERR_BAD_MB; }
+        zeros_left = tz;
+    }
+    # runVal[ i ] into H264_CAVLC_RUNS, then the coefficients placed from the last
+    var run = H264_CAVLC_RUNS;
+    i = 0;
+    while (i < (tc - 1)) {
+        var r = 0;
+        if (zeros_left > 0) {
+            var zl = zeros_left;
+            if (zl > 7) { zl = 7; }
+            var rpos = dr_br_bit_pos(br);
+            r = h264_cavlc_vlc(br, H264_CAVLC_RUN + zl);
+            if (r < 0) { return dr_br_err(br); }
+            h264_cavlc_tr(rpos, "run_before", r);
+            if (r > zeros_left) { return H264_ERR_BAD_MB; }
+        }
+        store64(run + (i * 8), r);
+        zeros_left = zeros_left - r;
+        i = i + 1;
+    }
+    store64(run + ((tc - 1) * 8), zeros_left);
+    var coeff_num = 0 - 1;
+    i = tc - 1;
+    while (i >= 0) {
+        coeff_num = coeff_num + load64(run + (i * 8)) + 1;
+        store64(coeff + ((start_idx + coeff_num) * 8), load64(level + (i * 8)));
+        i = i - 1;
+    }
+    return DR_OK;
+}
+
+# --- h264_mb.cyr ---
+
+# @public — drishti H.264/AVC macroblock layer, 0.9.0: slice_data() (7.3.4)
+# for CAVLC I slices, macroblock_layer() (7.3.5) with mb_pred() (7.3.5.1) and
+# residual() (7.3.5.3 / 7.3.5.3.1) for I_NxN with 4x4 transforms, the
+# Intra_16x16 types and I_PCM; the neighbour derivations they need (6.4.11.4,
+# 6.4.11.5, 6.4.12 for a frame without MBAFF), nC (9.2.1), Intra4x4PredMode
+# (8.3.1.1) and the macroblock QP (7.4.5, 7-37). P and B slices, CABAC and
+# the 8x8 transform are later batches (roadmap.md § 0.9.x): the caller
+# decides which slices reach this module (h264_mb_parseable).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on
+# src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr (H264_ERR_BAD_MB),
+# src/h264_trace.cyr, src/h264_ps.cyr, src/h264_slice.cyr and
+# src/h264_cavlc.cyr. Every symbol carries the h264_ family prefix
+# (h264_pic_* / h264_mb_*).
+#
+# THE TRACE (src/h264_trace.cyr) gets every syntax element read, under the
+# names JM's decoder trace uses where they are the spec's, plus three DERIVED
+# lines JM prints too: most_probable_mode and intra4x4_pred_mode per 4x4
+# block (8.3.1.1's predIntra4x4PredMode and result), and the levels as
+# coeff_level (src/h264_cavlc.cyr). "# mb <addr>" marks each macroblock.
+#
+# H264Pic (H264_PIC_SIZE bytes, heap): one picture's parse state —
+#   +0  PicWidthInMbs           +8  FrameHeightInMbs
+#   +16 the macroblock records (H264_MB_SIZE bytes each, PicSizeInMbs of them)
+#   +24 slices begun in this picture (the next slice's number)
+#   +32 records allocated (macroblocks)
+#   +40 the current macroblock's coefficients (H264MbCoef)
+# H264Mb (H264_MB_SIZE = 112 bytes), one per macroblock of the picture:
+#   +0  slice number, -1 until decoded in this picture (6.4.8 availability)
+#   +8  kind: H264_MB_I4X4 / H264_MB_I16X16 / H264_MB_PCM
+#   +16 mb_type (as coded)
+#   +24 CodedBlockPatternLuma (0..15)      +32 CodedBlockPatternChroma (0..2)
+#   +40 QPY                                +48 Intra16x16PredMode
+#   +56 intra_chroma_pred_mode
+#   +64 Intra4x4PredMode[ 16 ] (bytes)
+#   +80 TotalCoeff of each 4x4 luma block, 0 when not coded (bytes; for an
+#       Intra_16x16 macroblock, its AC blocks') — nC's nN (9.2.1)
+#   +96 TotalCoeff of the 4 Cb AC blocks, +100 of the 4 Cr (bytes)
+# H264MbCoef (H264_COEF_SIZE bytes, i64 each): the macroblock just parsed —
+#   +0     luma[ 16 ][ 16 ]: LumaLevel4x4, or Intra16x16ACLevel in [ 0..14 ]
+#   +2048  Intra16x16DCLevel[ 16 ]
+#   +2176  ChromaDCLevel[ 2 ][ 4 ]
+#   +2240  ChromaACLevel[ 2 ][ 4 ][ 16 ] (15 used)
+#   +3264  pcm_sample_luma[ 256 ]          +5312 pcm_sample_chroma[ 128 ]
+
+enum H264MbConst {
+    H264_MB_I4X4   = 1;
+    H264_MB_I16X16 = 2;
+    H264_MB_PCM    = 3;
+    H264_PIC_SIZE  = 48;      # bytes
+    H264_MB_SIZE   = 112;     # bytes
+    H264_COEF_SIZE = 6336;    # bytes
+    H264_COEF_DC   = 2048;
+    H264_COEF_CDC  = 2176;
+    H264_COEF_CAC  = 2240;
+    H264_COEF_PCMY = 3264;
+    H264_COEF_PCMC = 5312;
+}
+
+# ================================================================
+# The picture's macroblock state
+# ================================================================
+
+fn h264_pic_new(): i64 {
+    var p = dr_alloc_keep(H264_PIC_SIZE);
+    if (p == 0) { return 0; }
+    dr_fill(p, 0, H264_PIC_SIZE);
+    var c = dr_alloc_keep(H264_COEF_SIZE);
+    if (c == 0) { return 0; }
+    store64(p + 40, c);
+    return p;
+}
+
+# Begin a picture under `sps`: the macroblock records sized to it (grown when
+# it is larger than any before) and every one marked undecoded.
+# Returns DR_OK or DR_ERR_OOM.
+fn h264_pic_begin(p, sps): i64 {
+    var w = h264_sps_pic_width_in_mbs_minus1(sps) + 1;
+    var h = (2 - h264_sps_frame_mbs_only(sps)) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1);
+    var n = w * h;
+    if (n > load64(p + 32)) {
+        var m = dr_alloc_keep(n * H264_MB_SIZE);
+        if (m == 0) { return DR_ERR_OOM; }
+        store64(p + 16, m);
+        store64(p + 32, n);
+    }
+    store64(p, w);
+    store64(p + 8, h);
+    store64(p + 24, 0);
+    var mbs = load64(p + 16);
+    var i = 0;
+    while (i < n) {
+        store64(mbs + (i * H264_MB_SIZE), 0 - 1);
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
+fn h264_pic_width(p): i64 { return load64(p); }
+fn h264_pic_height(p): i64 { return load64(p + 8); }
+fn h264_pic_mb(p, addr): i64 { return load64(p + 16) + (addr * H264_MB_SIZE); }
+fn h264_pic_coef(p): i64 { return load64(p + 40); }
+fn h264_pic_slices(p): i64 { return load64(p + 24); }
+
+fn h264_mb_slice(mb): i64 { return load64(mb); }
+fn h264_mb_kind(mb): i64 { return load64(mb + 8); }
+fn h264_mb_type(mb): i64 { return load64(mb + 16); }
+fn h264_mb_cbp_luma(mb): i64 { return load64(mb + 24); }
+fn h264_mb_cbp_chroma(mb): i64 { return load64(mb + 32); }
+fn h264_mb_qp(mb): i64 { return load64(mb + 40); }
+fn h264_mb_i16_mode(mb): i64 { return load64(mb + 48); }
+fn h264_mb_chroma_mode(mb): i64 { return load64(mb + 56); }
+fn h264_mb_i4_mode(mb, blk): i64 { return load8(mb + 64 + blk); }
+fn h264_mb_tc_luma(mb, blk): i64 { return load8(mb + 80 + blk); }
+fn h264_mb_tc_chroma(mb, c, blk): i64 { return load8(mb + 96 + (c * 4) + blk); }
+
+# ================================================================
+# Neighbours (6.4.12.1 for a frame without MBAFF; 6.4.8 availability: inside
+# the picture, before the current macroblock, in the same slice)
+# ================================================================
+
+# The address of the macroblock left of (A, which 0) or above (B, which 1)
+# `addr`, or -1 when it is not available to a macroblock of slice `slice`.
+fn h264_mb_neighbour(p, addr, which, slice): i64 {
+    var w = load64(p);
+    var n = 0 - 1;
+    if (which == 0) {
+        if ((addr % w) != 0) { n = addr - 1; }
+    } else {
+        if (addr >= w) { n = addr - w; }
+    }
+    if (n < 0) { return 0 - 1; }
+    if (load64(h264_pic_mb(p, n)) != slice) { return 0 - 1; }
+    return n;
+}
+
+# 6.4.3's inverse 4x4 luma block scan: the block's x (which 0) or y (1) in samples.
+fn h264_blk_x(blk): i64 { return ((blk & 4) << 1) + ((blk & 1) << 2); }
+fn h264_blk_y(blk): i64 { return ((blk & 8) >> 0) + ((blk & 2) << 1); }
+# 6.4.13.1: the 4x4 luma block holding luma location ( x, y ) of a macroblock.
+fn h264_blk_at(x, y): i64 {
+    return (8 * (y >> 3)) + (4 * (x >> 3)) + (2 * ((y & 7) >> 2)) + ((x & 7) >> 2);
+}
+
+# 6.4.11.4: the macroblock (*out_mb, -1 when not available) and 4x4 luma block
+# left of (which 0) or above (1) block `blk` of macroblock `addr`.
+fn h264_mb_nb_luma(p, addr, blk, which, slice, out_mb): i64 {
+    var x = h264_blk_x(blk);
+    var y = h264_blk_y(blk);
+    if (which == 0) { x = x - 1; } else { y = y - 1; }
+    if ((x >= 0) && (y >= 0)) {
+        store64(out_mb, addr);
+        return h264_blk_at(x, y);
+    }
+    var n = h264_mb_neighbour(p, addr, which, slice);
+    store64(out_mb, n);
+    if (n < 0) { return 0 - 1; }
+    return h264_blk_at((x + 16) & 15, (y + 16) & 15);
+}
+
+# 6.4.11.5 for ChromaArrayType 1 (an 8x8 chroma macroblock, four 4x4 blocks
+# numbered in raster order, 6.4.7 / 6.4.13.2).
+fn h264_mb_nb_chroma(p, addr, blk, which, slice, out_mb): i64 {
+    var x = (blk & 1) * 4;
+    var y = (blk >> 1) * 4;
+    if (which == 0) { x = x - 1; } else { y = y - 1; }
+    if ((x >= 0) && (y >= 0)) {
+        store64(out_mb, addr);
+        return (2 * (y >> 2)) + (x >> 2);
+    }
+    var n = h264_mb_neighbour(p, addr, which, slice);
+    store64(out_mb, n);
+    if (n < 0) { return 0 - 1; }
+    return (2 * (((y + 8) & 7) >> 2)) + (((x + 8) & 7) >> 2);
+}
+
+# nN of 9.2.1 step 6 for the block (n_mb, n_blk) of plane `plane` (0 luma, 1 Cb,
+# 2 Cr): an I_PCM macroblock counts 16; any other the block's TotalCoeff (0
+# where its coded_block_pattern bit left it uncoded).
+fn h264_mb_nn(p, n_mb, n_blk, plane): i64 {
+    var mb = h264_pic_mb(p, n_mb);
+    if (load64(mb + 8) == H264_MB_PCM) { return 16; }
+    if (plane == 0) { return load8(mb + 80 + n_blk); }
+    return load8(mb + 96 + ((plane - 1) * 4) + n_blk);
+}
+
+# nC (9.2.1 steps 4-7) for block `blk` of plane `plane` of the macroblock
+# `addr` being parsed (its own earlier blocks' counts already stored).
+fn h264_mb_nc(p, addr, blk, plane, slice): i64 {
+    var ma = 0;
+    var mb_ = 0;
+    var ba = 0;
+    var bb = 0;
+    if (plane == 0) {
+        ba = h264_mb_nb_luma(p, addr, blk, 0, slice, &ma);
+        bb = h264_mb_nb_luma(p, addr, blk, 1, slice, &mb_);
+    } else {
+        ba = h264_mb_nb_chroma(p, addr, blk, 0, slice, &ma);
+        bb = h264_mb_nb_chroma(p, addr, blk, 1, slice, &mb_);
+    }
+    var av_a = 0;
+    var av_b = 0;
+    var na = 0;
+    var nb = 0;
+    if (ma >= 0) { av_a = 1; na = h264_mb_nn(p, ma, ba, plane); }
+    if (mb_ >= 0) { av_b = 1; nb = h264_mb_nn(p, mb_, bb, plane); }
+    if ((av_a != 0) && (av_b != 0)) { return (na + nb + 1) >> 1; }
+    if (av_a != 0) { return na; }
+    if (av_b != 0) { return nb; }
+    return 0;
+}
+
+# ================================================================
+# mb_pred() for Intra_4x4, with Intra4x4PredMode (8.3.1.1)
+# ================================================================
+
+# intraMxMPredModeN for the neighbour (n_mb, n_blk) of 8.3.1.1 step 3, given
+# dcPredModePredictedFlag.
+fn h264_mb_pred_mode_n(p, n_mb, n_blk, dc_flag): i64 {
+    if (dc_flag != 0) { return 2; }
+    var mb = h264_pic_mb(p, n_mb);
+    if (load64(mb + 8) != H264_MB_I4X4) { return 2; }
+    return load8(mb + 64 + n_blk);
+}
+
+# The 16 prev_intra4x4_pred_mode_flag / rem_intra4x4_pred_mode pairs and each
+# block's Intra4x4PredMode (8.3.1.1, stored as each is derived: a later block's
+# neighbour can be an earlier block of the same macroblock). I slices hold
+# no Inter macroblocks, so constrained_intra_pred_flag changes nothing here.
+fn h264_mb_intra4x4(p, br, addr, slice, mb): i64 {
+    var blk = 0;
+    while (blk < 16) {
+        var flag = h264_tr_flag(br, "prev_intra4x4_pred_mode_flag");
+        var rem = 0;
+        if (flag == 0) { rem = h264_tr_u(br, 3, "rem_intra4x4_pred_mode"); }
+        var e = dr_br_err(br);
+        if (e != DR_OK) { return e; }
+        var ma = 0;
+        var mbb = 0;
+        var ba = h264_mb_nb_luma(p, addr, blk, 0, slice, &ma);
+        var bb = h264_mb_nb_luma(p, addr, blk, 1, slice, &mbb);
+        var dc = 0;
+        if ((ma < 0) || (mbb < 0)) { dc = 1; }
+        var mode_a = 2;
+        var mode_b = 2;
+        if (dc == 0) {
+            mode_a = h264_mb_pred_mode_n(p, ma, ba, 0);
+            mode_b = h264_mb_pred_mode_n(p, mbb, bb, 0);
+        }
+        var pred = mode_a;
+        if (mode_b < pred) { pred = mode_b; }
+        var mode = pred;
+        if (flag == 0) {
+            mode = rem;
+            if (rem >= pred) { mode = rem + 1; }
+        }
+        store8(mb + 64 + blk, mode);
+        if (H264_TR_ON != 0) {
+            var pos = dr_br_bit_pos(br);
+            h264_tr_emit(H264_TR_BASE + pos, "most_probable_mode", pred);
+            h264_tr_emit(H264_TR_BASE + pos, "intra4x4_pred_mode", mode);
+        }
+        blk = blk + 1;
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# residual() for ChromaArrayType 1 with 4x4 transforms (7.3.5.3, 7.3.5.3.1)
+# ================================================================
+
+fn h264_mb_residual(p, br, addr, slice, mb, kind): i64 {
+    var co = h264_pic_coef(p);
+    var cbp_l = load64(mb + 24);
+    var cbp_c = load64(mb + 32);
+    var tc = 0;
+    var rc = DR_OK;
+    var i = 0;
+    while (i < 16) { store8(mb + 80 + i, 0); i = i + 1; }
+    i = 0;
+    while (i < 8) { store8(mb + 96 + i, 0); i = i + 1; }
+    dr_fill(co, 0, H264_COEF_PCMY);
+    if (kind == H264_MB_I16X16) {
+        # Intra16x16DCLevel, nC from luma block 0's neighbours (9.2.1 step 1)
+        rc = h264_cavlc_block(br, h264_mb_nc(p, addr, 0, 0, slice), 0, 15, 16, co + H264_COEF_DC, &tc);
+        if (rc != DR_OK) { return rc; }
+    }
+    var i8 = 0;
+    while (i8 < 4) {
+        var i4 = 0;
+        while (i4 < 4) {
+            var blk = (i8 * 4) + i4;
+            if ((cbp_l & (1 << i8)) != 0) {
+                var nc = h264_mb_nc(p, addr, blk, 0, slice);
+                if (kind == H264_MB_I16X16) {
+                    rc = h264_cavlc_block(br, nc, 0, 14, 15, co + (blk * 128), &tc);
+                } else {
+                    rc = h264_cavlc_block(br, nc, 0, 15, 16, co + (blk * 128), &tc);
+                }
+                if (rc != DR_OK) { return rc; }
+                store8(mb + 80 + blk, tc);
+            }
+            i4 = i4 + 1;
+        }
+        i8 = i8 + 1;
+    }
+    # chroma (4:2:0: NumC8x8 = 1): both DC blocks, then the AC blocks of Cb, then of Cr
+    var c = 0;
+    if ((cbp_c & 3) != 0) {
+        while (c < 2) {
+            rc = h264_cavlc_block(br, 0 - 1, 0, 3, 4, co + H264_COEF_CDC + (c * 32), &tc);
+            if (rc != DR_OK) { return rc; }
+            c = c + 1;
+        }
+    }
+    if ((cbp_c & 2) != 0) {
+        c = 0;
+        while (c < 2) {
+            var b4 = 0;
+            while (b4 < 4) {
+                var ncc = h264_mb_nc(p, addr, b4, c + 1, slice);
+                rc = h264_cavlc_block(br, ncc, 0, 14, 15, co + H264_COEF_CAC + (((c * 4) + b4) * 128), &tc);
+                if (rc != DR_OK) { return rc; }
+                store8(mb + 96 + (c * 4) + b4, tc);
+                b4 = b4 + 1;
+            }
+            c = c + 1;
+        }
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# macroblock_layer() of an I slice (7.3.5, Table 7-11)
+# ================================================================
+
+# Parse the macroblock at `addr` of slice `slice` into its record and the
+# coefficient scratch. `qp_pred` is QPY,PRED (7.4.5); returns DR_OK or an
+# error, the macroblock's QPY at *out_qp. The record is marked decoded (its
+# slice number) only when the macroblock parsed whole.
+fn h264_mb_parse_i(p, br, addr, slice, qp_pred, out_qp): i64 {
+    var rc = h264_mb_parse_i_sym(p, br, addr, slice, qp_pred, out_qp);
+    var mb = h264_pic_mb(p, addr);
+    # decoded (available to later macroblocks, 6.4.8) only once it parsed whole: a macroblock that fails is
+    # left not decoded, its record no neighbour or caller may read
+    if (rc == DR_OK) { store64(mb, slice); } else { store64(mb, 0 - 1); }
+    return rc;
+}
+fn h264_mb_parse_i_sym(p, br, addr, slice, qp_pred, out_qp): i64 {
+    var mb = h264_pic_mb(p, addr);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb, 0 - 1);
+    store64(out_qp, qp_pred);
+    store64(mb + 40, qp_pred);
+    var mbt = 0;
+    var rc = h264_tr_ue(br, "mb_type", &mbt);
+    if (rc != DR_OK) { return rc; }
+    if (mbt > 25) { return H264_ERR_BAD_MB; }
+    store64(mb + 16, mbt);
+    if (mbt == 25) {
+        # I_PCM: pcm_alignment_zero_bit until byte aligned, then 256 + 2 * 64
+        # samples of BitDepth 8 bits (7.3.5, 7.4.5)
+        store64(mb + 8, H264_MB_PCM);
+        while (dr_br_is_aligned(br) == 0) {
+            h264_tr_flag(br, "pcm_alignment_zero_bit");
+            if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+        }
+        var co = h264_pic_coef(p);
+        var i = 0;
+        while (i < 256) {
+            store64(co + H264_COEF_PCMY + (i * 8), h264_tr_u(br, 8, "pcm_sample_luma"));
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 128) {
+            store64(co + H264_COEF_PCMC + (i * 8), h264_tr_u(br, 8, "pcm_sample_chroma"));
+            i = i + 1;
+        }
+        return dr_br_err(br);
+    }
+    var kind = H264_MB_I4X4;
+    if (mbt > 0) {
+        kind = H264_MB_I16X16;
+        # Table 7-11, rows 1..24 (h264_cavlc_ref.py checks this form against every row)
+        store64(mb + 48, (mbt - 1) % 4);
+        store64(mb + 32, ((mbt - 1) / 4) % 3);
+        if (mbt >= 13) { store64(mb + 24, 15); }
+    }
+    store64(mb + 8, kind);
+    if (kind == H264_MB_I4X4) {
+        rc = h264_mb_intra4x4(p, br, addr, slice, mb);
+        if (rc != DR_OK) { return rc; }
+    }
+    var cm = 0;
+    rc = h264_tr_ue(br, "intra_chroma_pred_mode", &cm);
+    if (rc != DR_OK) { return rc; }
+    if (cm > 3) { return H264_ERR_BAD_MB; }
+    store64(mb + 56, cm);
+    if (kind == H264_MB_I4X4) {
+        var pos = dr_br_bit_pos(br);
+        var code_num = 0;
+        rc = dr_ue_read(br, &code_num);
+        if (rc != DR_OK) { return rc; }
+        var cbp = h264_cavlc_cbp_of(code_num, 1);
+        if (cbp < 0) { return H264_ERR_BAD_MB; }
+        if (H264_TR_ON != 0) { h264_tr_emit(H264_TR_BASE + pos, "coded_block_pattern", cbp); }
+        store64(mb + 24, cbp & 15);
+        store64(mb + 32, cbp >> 4);
+    }
+    if ((load64(mb + 24) > 0) || (load64(mb + 32) > 0) || (kind == H264_MB_I16X16)) {
+        var dqp = 0;
+        rc = h264_tr_se(br, "mb_qp_delta", &dqp);
+        if (rc != DR_OK) { return rc; }
+        # 7.4.5: -( 26 + QpBdOffsetY / 2 ) .. 25 + QpBdOffsetY / 2, QpBdOffsetY 0 at 8 bits
+        if ((dqp < (0 - 26)) || (dqp > 25)) { return H264_ERR_BAD_MB; }
+        var qp = (qp_pred + dqp + 52) % 52;   # (7-37) at QpBdOffsetY 0
+        store64(mb + 40, qp);
+        store64(out_qp, qp);
+        rc = h264_mb_residual(p, br, addr, slice, mb, kind);
+        if (rc != DR_OK) { return rc; }
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# slice_data() of an I slice under CAVLC (7.3.4)
+# ================================================================
+
+# 1 when this module parses the slice's data: an I slice, CAVLC, no 8x8
+# transform, one slice group, a progressive 4:2:0 8-bit sequence.
+fn h264_mb_parseable(sps, pps, sh): i64 {
+    if (h264_sh_type(sh) != H264_SLICE_I) { return 0; }
+    if (h264_pps_entropy_coding_mode(pps) != 0) { return 0; }
+    if (h264_pps_transform_8x8_mode(pps) != 0) { return 0; }
+    if (h264_pps_num_slice_groups_minus1(pps) != 0) { return 0; }
+    if (h264_sps_frame_mbs_only(sps) == 0) { return 0; }
+    if (h264_sps_chroma_format_idc(sps) != 1) { return 0; }
+    if ((h264_sps_bit_depth_luma_minus8(sps) != 0) || (h264_sps_bit_depth_chroma_minus8(sps) != 0)) { return 0; }
+    return 1;
+}
+
+# The bit position of an RBSP's stop bit (its last 1 bit), or -1.
+fn h264_rbsp_stop_pos(rbsp, len): i64 {
+    var i = len - 1;
+    while ((i >= 0) && (load8(rbsp + i) == 0)) { i = i - 1; }
+    if (i < 0) { return 0 - 1; }
+    var b = load8(rbsp + i);
+    var k = 0;
+    while (((b >> k) & 1) == 0) { k = k + 1; }
+    return (i * 8) + (7 - k);
+}
+
+# Parse slice_data() of a slice h264_mb_parseable accepts, from `br` (left by
+# the header at the data's first bit) over rbsp[0..len), into the picture `p`
+# (begun for this slice's picture). Returns DR_OK, the reader's error, or
+# H264_ERR_BAD_MB: a macroblock past the picture or already decoded in it, a
+# value outside its range, or no stop bit after the last macroblock.
+fn h264_slice_data_i(p, br, sh, rbsp, len): i64 {
+    var slice = load64(p + 24);
+    store64(p + 24, slice + 1);
+    var addr = h264_sh_first_mb(sh);
+    var size = load64(p) * load64(p + 8);
+    var stop = h264_rbsp_stop_pos(rbsp, len);
+    var qp = h264_sh_qp(sh);
+    var more = 1;
+    while (more != 0) {
+        if (addr >= size) { return H264_ERR_BAD_MB; }
+        if (load64(h264_pic_mb(p, addr)) != (0 - 1)) { return H264_ERR_BAD_MB; }
+        if (H264_TR_ON != 0) { h264_tr_mark("# mb"); }
+        var nqp = 0;
+        var rc = h264_mb_parse_i(p, br, addr, slice, qp, &nqp);
+        if (rc != DR_OK) { return rc; }
+        qp = nqp;
+        # more_rbsp_data() (7.2): the stop bit still ahead
+        more = 0;
+        if (dr_br_bit_pos(br) < stop) { more = 1; }
+        addr = addr + 1;
+    }
+    if (dr_br_bit_pos(br) != stop) { return H264_ERR_BAD_MB; }
+    return DR_OK;
+}
+
 # --- h264_dec.cyr ---
 
 # @public — drishti H.264/AVC streaming decoder: NAL units in, pictures out.
@@ -49489,14 +50551,16 @@ fn h264_pwt_get(pwt, list, i, f): i64 { return load64(pwt + 16 + (((list * 32) +
 # that declares a wider profile but uses only in-scope features decodes.
 #
 # What is in scope but not built yet is refused the same way with
-# H264_REFUSE_NOT_YET (0.9.0 bite 1: every slice's data — roadmap.md
-# § 0.9.x lists the batches that build it), so the conformance gate can
-# hold each stream to exactly how far the decoder gets.
+# H264_REFUSE_NOT_YET, so the conformance gate can hold each stream to exactly
+# how far the decoder gets (roadmap.md § 0.9.x lists the batches that build
+# the rest). 0.9.0 bite 2: an I slice under CAVLC has its data parsed in full
+# (src/h264_mb.cyr) before the refusal, so a malformed one fails instead; every
+# other slice is refused at its header.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/h264_trace.cyr,
-# src/h264_ps.cyr, src/h264_slice.cyr. Every symbol carries the h264_
-# family prefix (h264_decoder_* / h264_dec_*).
+# src/h264_ps.cyr, src/h264_slice.cyr, src/h264_cavlc.cyr, src/h264_mb.cyr.
+# Every symbol carries the h264_ family prefix (h264_decoder_* / h264_dec_*).
 #
 # Spec: ITU-T Rec. H.264 (06/2026) — 7.3.1 / 7.4.1 (NAL units, Table 7-1),
 # 7.4.1.2.1 (parameter-set activation), A.2 (profiles: what each tool
@@ -49509,7 +50573,7 @@ fn h264_pwt_get(pwt, list, i, f): i64 { return load64(pwt + 16 + (((list * 32) +
 #   +24: units   — NAL units pushed
 #   +32: slices  — slice NAL units parsed
 #   +40: last    — the last slice's H264SliceHdr (0 before the first)
-#   +48: reserved
+#   +48: pic     — the H264Pic the current picture's slices parse into
 #   +56: reserved
 
 enum H264Refuse {
@@ -49552,6 +50616,10 @@ fn h264_decoder_new(): i64 {
     dr_persist_end();
     if (st == 0) { return 0; }
     store64(d, st);
+    if (h264_cavlc_init() != DR_OK) { return 0; }
+    var pic = h264_pic_new();
+    if (pic == 0) { return 0; }
+    store64(d + 48, pic);
     return d;
 }
 
@@ -49648,13 +50716,25 @@ fn h264_decoder_push(d, nal, len): i64 {
     var sh = h264_slice_header_parse(br, ntype, ref_idc, st, &e);
     if (sh == 0) { return h264_dec_fail(d, e); }
     store64(d + 32, load64(d + 32) + 1);
+    var prev = load64(d + 40);
     store64(d + 40, sh);
     var pps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
     var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
     var why = h264_dec_scope(sps, pps, sh);
     if (why != H264_REFUSE_NONE) { return h264_dec_refuse(d, why); }
+    if (h264_mb_parseable(sps, pps, sh)) {
+        var pic = load64(d + 48);
+        if (h264_sh_new_picture(prev, sh, sps)) {
+            rc = h264_pic_begin(pic, sps);
+            if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+        }
+        rc = h264_slice_data_i(pic, br, sh, rb, rlen);
+        if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+    }
     return h264_dec_refuse(d, H264_REFUSE_NOT_YET);
 }
+
+fn h264_decoder_pic(d): i64 { return load64(d + 48); }
 
 # Push every NAL unit of an Annex-B byte stream buf[0..len) in order. Returns
 # DR_OK, the scan's error, or the decoder's sticky error.
