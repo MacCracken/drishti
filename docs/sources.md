@@ -155,6 +155,13 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   (the motion vector ranges; level 6's -8192 .. 8191.75 samples bounds every stream), and 8.3.1.2 / 8.3.3 / 8.3.4's
   constrained_intra_pred_flag. Known answers: JM's output (the corpus), `scripts/refs/h264_inter_ref.py` (the
   interpolation), x264 / openh264 encodes where ffmpeg and openh264 agree.
+  The cut (bite 4) added 7.4.1 / 7.4.3's IDR constraints (nal_ref_idc not 0, frame_num 0) and 7.4.3's "frame_num
+  shall not be equal to PrevRefFrameNum" (only a second field may repeat it), E.2.1's `max_dec_frame_buffering >=
+  max_num_ref_frames`, and C.4's statement that the output-order DPB is MaxDpbFrames big (drishti's size is JM's,
+  max_dec_frame_buffering where the SPS codes it: `h264_dpb_size_of`). The gap inference keeps 8.2.5.2's references
+  with only the gap's last Max( max_num_ref_frames, 1 ) frames, as ffmpeg (h264_slice.c) does; JM infers every one.
+  openh264's decoder departs from the spec on an I_PCM macroblock's chroma qPp with a chroma QP offset and on bS
+  between slices with different lists: the gen harness's agreement rule cannot judge those, and no case has them.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the

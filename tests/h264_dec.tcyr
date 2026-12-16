@@ -53,7 +53,9 @@ var Cfg_Cip = 0;        # PPS: constrained_intra_pred_flag
 # Sl_PData, a P slice's data (Sl_P 1): 0 one mb_skip_run over its Sl_N macroblocks; 1 two references (override
 # num_ref_idx_l0_active_minus1 1), MB 0 P_L0_16x16 of ref_idx_l0 Sl_PRef with a zero vector, the rest skipped;
 # 2 MB 0 P_L0_L0_8x16 with vectors (0, 0) and (16, 0), the rest skipped; 3 MB 0 skipped, MB 1 I_16x16_2_0_0 (DC,
-# no residual: Intra16x16DCLevel empty)
+# no residual: Intra16x16DCLevel empty); 4 (2 x 2) MB 0 I_PCM, MB 1 skipped, MB 2 I_NxN with block 5
+# Intra_4x4_Diagonal_Down_Left, MB 3 skipped; 5 (2 x 2) MB 0 skipped, MB 1 and 2 I_PCM, MB 3 I_NxN with block 0
+# Intra_4x4_Diagonal_Down_Right; 6 every macroblock I_16x16_2_0_0 (no reference used)
 var Sl_PData = 0;
 var Sl_PRef = 0;
 var Cfg_Fmbs = 1;       # frame_mbs_only_flag (0: mb_adaptive_frame_field_flag 0, and slices code field_pic_flag 0)
@@ -285,6 +287,64 @@ fn fx_slice(out_len): i64 {
         }
         dr_ue_write(bw, 0);               # coded_block_pattern codeNum 0
         if (Sl_N > 1) { dr_ue_write(bw, Sl_N - 1); }   # mb_skip_run: the rest
+        return fx_take(bw, out_len);
+    }
+    if (Sl_P && (Sl_PData == 6)) {        # every macroblock I_16x16_2_0_0 (DC, no residual)
+        var m6 = 0;
+        while (m6 < Sl_N) {
+            dr_ue_write(bw, 0);           # mb_skip_run 0
+            dr_ue_write(bw, 8);           # mb_type 8: I_16x16_2_0_0
+            dr_ue_write(bw, 0);           #   intra_chroma_pred_mode DC
+            dr_se_write(bw, 0);           #   mb_qp_delta
+            dr_bw_put_bit(bw, 1);         #   Intra16x16DCLevel coeff_token 1
+            m6 = m6 + 1;
+        }
+        return fx_take(bw, out_len);
+    }
+    if (Sl_P && (Sl_PData == 5)) {        # 2 x 2: MB 0 P_Skip, MB 1 and MB 2 I_PCM, MB 3 I_NxN (block 0 DDR)
+        dr_ue_write(bw, 1);               # mb_skip_run 1: MB 0
+        var m5 = 1;
+        while (m5 < 3) {
+            dr_ue_write(bw, 30);          # MB 1, MB 2 mb_type 30: I_PCM
+            while ((dr_bw_bit_pos(bw) & 7) != 0) { dr_bw_put_bit(bw, 0); }
+            var q5 = 0;
+            while (q5 < 256) { dr_bw_put_bits(bw, fx_pcm_y(m5, q5), 8); q5 = q5 + 1; }
+            q5 = 0;
+            while (q5 < 128) { dr_bw_put_bits(bw, fx_pcm_c(m5, q5), 8); q5 = q5 + 1; }
+            dr_ue_write(bw, 0);           # mb_skip_run 0
+            m5 = m5 + 1;
+        }
+        dr_ue_write(bw, 5);               # MB 3 mb_type 5: I_NxN
+        dr_bw_put_bit(bw, 0);             #   block 0: predicted 2 (A, B I_PCM), rem 3 -> mode 4, Diagonal_Down_Right
+        dr_bw_put_bits(bw, 3, 3);
+        dr_bw_put_bits(bw, 32767, 15);    #   blocks 1 .. 15 their predicted modes
+        dr_ue_write(bw, 0);               #   intra_chroma_pred_mode DC
+        dr_ue_write(bw, 3);               #   coded_block_pattern codeNum 3 (Intra: 0)
+        return fx_take(bw, out_len);
+    }
+    if (Sl_P && (Sl_PData == 4)) {        # 2 x 2: MB 0 I_PCM, MB 1 P_Skip, MB 2 I_NxN (block 5 DDL), MB 3 P_Skip
+        dr_ue_write(bw, 0);               # mb_skip_run 0
+        dr_ue_write(bw, 30);              # MB 0 mb_type 30: I_PCM
+        while ((dr_bw_bit_pos(bw) & 7) != 0) { dr_bw_put_bit(bw, 0); }
+        var pi = 0;
+        while (pi < 256) { dr_bw_put_bits(bw, fx_pcm_y(0, pi), 8); pi = pi + 1; }
+        pi = 0;
+        while (pi < 128) { dr_bw_put_bits(bw, fx_pcm_c(0, pi), 8); pi = pi + 1; }
+        dr_ue_write(bw, 1);               # mb_skip_run 1: MB 1
+        dr_ue_write(bw, 5);               # MB 2 mb_type 5: I_NxN
+        var bk = 0;
+        while (bk < 16) {
+            if (bk == 5) {                # block 5: predicted 2 (A block 4's 2, B I_PCM's 2), rem 2 -> mode 3
+                dr_bw_put_bit(bw, 0);
+                dr_bw_put_bits(bw, 2, 3);
+            } else {
+                dr_bw_put_bit(bw, 1);     # every other block its predicted mode, 2 (DC)
+            }
+            bk = bk + 1;
+        }
+        dr_ue_write(bw, 0);               #   intra_chroma_pred_mode DC
+        dr_ue_write(bw, 3);               #   coded_block_pattern codeNum 3 (Intra: 0)
+        dr_ue_write(bw, 1);               # mb_skip_run 1: MB 3
         return fx_take(bw, out_len);
     }
     if (Sl_P) {
@@ -1864,6 +1924,31 @@ fn test_refs_errors() {
     var bad3 = fx_mmco(fx_mmco(fx_mmco(fx_rsh_adaptive(fx_rsh(1, 3, 0)), 4, 0, 1), 6, 0, 0), 1, 9, 0);
     assert_eq(fx_rpic(dpb, sps, bad3), H264_ERR_BAD_REF, "mmco 6 then a bad mmco 1: BAD_REF");
     assert_eq(fx_rstate(dpb), fx_sbit(0), "the failed picture holds no marking: frame 0 alone");
+    # the sliding window with every frame long-term (8.2.5.3: "the condition that numShortTerm is greater than 0
+    # shall be fulfilled"): an IDR picture long-term index 0, one reference frame, then a sliding-window picture
+    fx_defaults();
+    Cfg_Refs = 1;
+    sps = fx_sps_store();
+    dpb = h264_dpb_new();
+    var lidr = fx_rsh(0, 3, 1);
+    store64(lidr + 200, 1);
+    fx_rpic(dpb, sps, lidr);
+    assert_eq(fx_rpic(dpb, sps, fx_rsh(1, 3, 0)), H264_ERR_BAD_REF, "the window with no short-term frame: BAD_REF");
+    # an IDR picture without long_term_reference_flag leaves "no long-term frame indices" (8.2.5.1): an mmco 6 after
+    # it fails even though an IDR picture before it had set MaxLongTermFrameIdx 0
+    fx_defaults();
+    Cfg_Refs = 2;
+    sps = fx_sps_store();
+    dpb = h264_dpb_new();
+    lidr = fx_rsh(0, 3, 1);
+    store64(lidr + 200, 1);
+    fx_rpic(dpb, sps, lidr);
+    assert_eq(h264_dpb_max_long_idx(dpb), 0, "the long-term IDR picture: MaxLongTermFrameIdx 0");
+    Sl_IdrId = 1;
+    fx_rpic(dpb, sps, fx_rsh(0, 3, 1));
+    assert_eq(h264_dpb_max_long_idx(dpb), 0 - 1, "the next IDR picture: no long-term frame indices");
+    assert_eq(fx_rpic(dpb, sps, fx_mmco(fx_rsh_adaptive(fx_rsh(1, 3, 0)), 6, 0, 0)), H264_ERR_BAD_REF,
+      "mmco 6 to index 0 with no indices: BAD_REF");
     # a P slice with nothing but "non-existing" frames to refer to (8.2.4.2.1)
     fx_defaults();
     Cfg_Gaps = 1; Cfg_Refs = 1;
@@ -2019,6 +2104,268 @@ fn test_dec_cip_samples() {
         }
         cip = cip + 1;
     }
+    return 0;
+}
+
+# constrained_intra_pred_flag and neighbour C (8.3.1.2): a 2 x 2 P picture, MB 0 I_PCM (base 5), MB 1 P_Skip (a copy
+# of the IDR picture's, base 60), MB 2 I_NxN whose block 5 is Diagonal_Down_Left: its p[ 0..3, -1 ] are MB 0's bottom
+# row x 12 .. 15, its p[ 4..7, -1 ] lie in MB 1, macroblock C. Under the flag MB 1 is Inter, so C is not available
+# and p[ 3, -1 ] stands in for p[ 4..7, -1 ]; DDL (8.3.1.2.4): pred[ x, y ] = ( p[ x + y ] + 2 p[ x + y + 1 ] +
+# p[ x + y + 2 ] + 2 ) >> 2, and pred[ 3, 3 ] = ( p[ 6 ] + 3 p[ 7 ] + 2 ) >> 2
+fn test_dec_cip_c() {
+    fx_defaults();
+    Cfg_Hm1 = 1; Cfg_Cip = 1; Sl_Pcm = 60; Sl_N = 4;
+    var d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1; Sl_PData = 4; Sl_Pcm = 5;
+    assert_eq(fx_push_slice(d), DR_OK, "I_PCM, P_Skip, I_NxN, P_Skip");
+    h264_decoder_flush(d);
+    h264_decoder_output(d);
+    var f = h264_decoder_output(d);
+    var top = alloc(8 * 8);   # p[ 0..7, -1 ]
+    var x = 0;
+    while (x < 8) {
+        var xs = x;
+        if (x > 3) { xs = 3; }
+        # MB 0's PCM sample ( 12 + xs, 15 ): fx_pcm_y( 0, 240 + 12 + xs )
+        store64(top + (x * 8), (5 + 240 + 12 + xs) & 255);
+        x = x + 1;
+    }
+    var bad = 0;
+    var y = 0;
+    while (y < 4) {
+        x = 0;
+        while (x < 4) {
+            var want = 0;
+            if ((x == 3) && (y == 3)) {
+                want = (load64(top + 48) + (3 * load64(top + 56)) + 2) >> 2;
+            } else {
+                var k = x + y;
+                var t0 = load64(top + (k * 8));
+                var t1 = load64(top + ((k + 1) * 8));
+                var t2 = load64(top + ((k + 2) * 8));
+                want = (t0 + (2 * t1) + t2 + 2) >> 2;
+            }
+            if (dr_frame_get(f, 0, 12 + x, 16 + y) != want) { bad = bad + 1; }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    assert_eq(bad, 0, "block 5 predicted from p[ 3, -1 ] in place of the Inter C's samples");
+    return 0;
+}
+
+# constrained_intra_pred_flag and neighbour D (8.3.1.2.5): block 0 of MB 3 in Intra_4x4_Diagonal_Down_Right needs
+# p[ -1, -1 ], which lies in MB 0, macroblock D. Under the flag MB 0 (P_Skip) is Inter, so the sample is not
+# available and the mode "shall be used only when" it is: a non-conforming stream, H264_ERR_BAD_MB. Without the flag
+# the same stream decodes
+fn test_dec_cip_d() {
+    var cip = 0;
+    while (cip < 2) {
+        fx_defaults();
+        Cfg_Hm1 = 1; Cfg_Cip = cip; Sl_Pcm = 60; Sl_N = 4;
+        var d = fx_dec();
+        fx_push_slice(d);
+        Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1; Sl_PData = 5; Sl_Pcm = 5;
+        if (cip == 1) {
+            assert_eq(fx_push_slice(d), H264_ERR_BAD_MB, "DDR with an Inter D under the flag: BAD_MB");
+        } else {
+            assert_eq(fx_push_slice(d), DR_OK, "DDR with D available: decoded");
+        }
+        cip = cip + 1;
+    }
+    return 0;
+}
+
+# The 0.9.1 cut's parsing review: refusals of what 7.4.1 / 7.4.3 forbid, the "non-existing" frames that no
+# prediction may use (8.2.5.2 b), errors that must not be dropped, and the store's own bounds
+fn test_dec_cut_review() {
+    # an IDR picture with nal_ref_idc 0 (7.4.1): with it accepted, it marked nothing and the references before it
+    # outlived it, into a picture of another size (the review read 64 x 64 samples from a 16 x 16 frame)
+    fx_defaults();
+    var d = fx_dec();
+    fx_push_slice(d);
+    Sl_IdrId = 1; Sl_Ref = 0;
+    assert_eq(fx_push_slice(d), H264_ERR_BAD_SLICE, "an IDR slice with nal_ref_idc 0: BAD_SLICE");
+    # an IDR picture's frame_num is 0 (7.4.3)
+    fx_defaults();
+    Sl_Fn = 3;
+    d = fx_dec();
+    assert_eq(fx_push_slice(d), H264_ERR_BAD_SLICE, "an IDR slice with frame_num 3: BAD_SLICE");
+    # a frame repeating PrevRefFrameNum (7.4.3: only a second field may): two short-term frames would share it
+    fx_defaults();
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 0; Sl_Lsb = 2;
+    assert_eq(fx_push_slice(d), H264_ERR_BAD_SLICE, "frame_num 0 again after the IDR picture: BAD_SLICE");
+    # a reference index naming a "non-existing" frame: refs 2, gaps allowed, frame 2 after 0 infers frame 1 (list:
+    # s1, s0); ref_idx_l0 0 names it
+    fx_defaults();
+    Cfg_Gaps = 1; Cfg_Refs = 2;
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 2; Sl_Lsb = 4; Sl_P = 1; Sl_PData = 1; Sl_PRef = 0;
+    assert_eq(fx_push_slice(d), H264_ERR_BAD_REF, "ref_idx_l0 naming the inferred frame 1: BAD_REF");
+    # ... and P_Skip's refIdxL0 0 naming it
+    fx_defaults();
+    Cfg_Gaps = 1; Cfg_Refs = 2;
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 2; Sl_Lsb = 4; Sl_P = 1;
+    assert_eq(fx_push_slice(d), H264_ERR_BAD_REF, "P_Skip on the inferred frame 1: BAD_REF");
+    # a P slice whose list holds only "non-existing" frames (8.2.4.2.1 "shall be at least one ... not marked as
+    # non-existing"), its macroblocks all Intra: the list's error stands
+    fx_defaults();
+    Cfg_Gaps = 1; Cfg_Refs = 1;
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 2; Sl_Lsb = 4; Sl_P = 1; Sl_PData = 6;
+    assert_eq(fx_push_slice(d), H264_ERR_BAD_REF, "a P slice with only an inferred frame to refer to: BAD_REF");
+    # max_dec_frame_buffering 1 below max_num_ref_frames 2 (E.2.1 forbids it; ffmpeg and openh264 decode it): the
+    # DPB takes the larger size, and five pictures decode
+    fx_defaults();
+    Cfg_MaxDec = 1; Cfg_Refs = 2;
+    d = fx_dec();
+    fx_push_slice(d);
+    var k = 1;
+    while (k < 5) {
+        Sl_Idr = 0; Sl_Fn = k; Sl_Lsb = 2 * k;
+        assert_eq(fx_push_slice(d), DR_OK, "max_dec_frame_buffering 1, two references: decoded");
+        k = k + 1;
+    }
+    assert_eq(h264_decoder_flush(d), DR_OK, "flushed");
+    assert_eq(fx_drain_pocs(d), 0x0103050709, "all five out in order");
+    # C.4.2's bumping inside a gap: two frame buffers, IDR and frame 1 held; frame 3 infers frame 2, whose buffer
+    # needs the IDR picture (slid out of the window, still waiting): it is output as frame 3 begins
+    fx_defaults();
+    Cfg_MaxDec = 2; Cfg_Refs = 2; Cfg_Gaps = 1;
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2;
+    fx_push_slice(d);
+    assert_eq(fx_drain_pocs(d), 0, "two pictures held");
+    Sl_Fn = 3; Sl_Lsb = 6;
+    assert_eq(fx_push_slice(d), DR_OK, "frame 3 after 1");
+    assert_eq(fx_drain_pocs(d), 0x01, "the gap's frame needed a buffer: the IDR picture out at once");
+    # a long gap costs only its last Max( max_num_ref_frames, 1 ) frames: one reference frame, frame 15 after 0
+    # (14 inferred by 7-26) infers 1 into the store, frame 14; the picture takes id 2 (the IDR picture 0)
+    fx_defaults();
+    Cfg_Gaps = 1; Cfg_Refs = 1;
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 15; Sl_Lsb = 6;
+    assert_eq(fx_push_slice(d), DR_OK, "frame 15 after 0");
+    var dpb = h264_decoder_dpb(d);
+    assert_eq(h264_dpb_next_id(dpb), 3, "ids 0 (IDR), 1 (frame 14), 2 (frame 15): one inferred frame stored");
+    assert_eq(fx_ne_poc(dpb, 14), 0, "frame 14 the one reference");
+    assert_eq(h264_dpb_prev_ref_frame_num(dpb), 14, "PrevRefFrameNum 14");
+    # ... and its FrameNumOffset carried through the frames skipped: POC type 2, two references, frame_num 3 after 14
+    # skips 15 and 0 (the wrap between them) and infers 1 and 2 at FrameNumOffset 16: POC 34 and 36
+    fx_defaults();
+    Cfg_Gaps = 1; Cfg_Refs = 2; Cfg_Poc = 2;
+    d = fx_dec();
+    fx_push_slice(d);
+    k = 1;
+    while (k <= 14) {
+        Sl_Idr = 0; Sl_Fn = k;
+        fx_push_slice(d);
+        k = k + 1;
+    }
+    Sl_Fn = 3;
+    assert_eq(fx_push_slice(d), DR_OK, "frame_num 3 after 14, two references");
+    dpb = h264_decoder_dpb(d);
+    assert_eq(fx_ne_poc(dpb, 1), 34, "frame 1: FrameNumOffset 16 from the wrap among the skipped, POC 34");
+    assert_eq(fx_ne_poc(dpb, 2), 36, "frame 2: POC 36");
+    assert_eq(fx_ne_poc(dpb, 0), 0 - 999, "frame 0 skipped: not in the store");
+    assert_eq(h264_dpb_prev_ref_frame_num(dpb), 2, "PrevRefFrameNum 2");
+    return 0;
+}
+
+# an Annex-B buffer: start code 00 00 00 01, then each knob unit appended (fx_annexb_add)
+var Fx_Ab = 0;
+var Fx_AbLen = 0;
+fn fx_annexb_add(nal, n): i64 {
+    if (Fx_Ab == 0) { Fx_Ab = alloc(16384); }
+    store8(Fx_Ab + Fx_AbLen, 0); store8(Fx_Ab + Fx_AbLen + 1, 0); store8(Fx_Ab + Fx_AbLen + 2, 0);
+    store8(Fx_Ab + Fx_AbLen + 3, 1);
+    memcpy(Fx_Ab + Fx_AbLen + 4, nal, n);
+    Fx_AbLen = Fx_AbLen + 4 + n;
+    return 0;
+}
+fn fx_annexb_slice(): i64 {
+    var n = 0;
+    var b = fx_slice(&n);
+    var t = H264_NAL_SLICE;
+    if (Sl_Idr) { t = H264_NAL_IDR; }
+    var nn = 0;
+    var nal = fx_nal(Sl_Ref, t, b, n, &nn);
+    return fx_annexb_add(nal, nn);
+}
+
+# The end of a stream whose last picture is not whole (the 0.9.1 cut's review: bite 2 had sent it through the stop
+# rule, releasing only what max_num_reorder_frames proves, so none here, with no VUI): nothing can come after the
+# end, so every whole picture is released. IDR (POC 0), a whole picture (POC 2), then the first half of a third
+fn test_dec_flush_partial() {
+    fx_defaults();
+    var d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2;
+    fx_push_slice(d);
+    Sl_Fn = 2; Sl_Lsb = 4; Sl_N = 1;
+    assert_eq(fx_push_slice(d), DR_OK, "the first macroblock of a third picture");
+    assert_eq(h264_decoder_flush(d), H264_ERR_MISSING_MB, "the flush: the last picture is not whole");
+    assert_eq(fx_drain_pocs(d), 0x0103, "yet both whole pictures out: 0, then 2");
+    return 0;
+}
+
+# The output a push may leave the caller (the 0.9.1 cut's review: a whole stream pushed at once held 1.2 GB):
+# h264_decoder_push_annexb stops after the unit that leaves a picture ready, and a decoder holding H264_DEC_MAX_READY
+# pictures its caller has not taken refuses the next push
+fn test_dec_output_bounds() {
+    # four I pictures, one frame buffer (max_dec_frame_buffering 0): the third picture's start finishes the second,
+    # which bumps the first out; the push stops after that slice
+    fx_defaults();
+    Cfg_MaxDec = 0;
+    Fx_AbLen = 0;
+    var n = 0;
+    var nn = 0;
+    var b = fx_sps(&n);
+    fx_annexb_add(fx_nal(3, H264_NAL_SPS, b, n, &nn), nn);
+    b = fx_pps(&n);
+    fx_annexb_add(fx_nal(3, H264_NAL_PPS, b, n, &nn), nn);
+    var k = 0;
+    var third_end = 0;
+    while (k < 4) {
+        if (k > 0) { Sl_Idr = 0; Sl_Fn = k; Sl_Lsb = 2 * k; }
+        fx_annexb_slice();
+        if (k == 2) { third_end = Fx_AbLen; }
+        k = k + 1;
+    }
+    var d = h264_decoder_new();
+    var used = 0;
+    assert_eq(h264_decoder_push_annexb(d, Fx_Ab, Fx_AbLen, &used), DR_OK, "pushed to the first ready picture");
+    assert_eq(used, third_end, "it stopped after the third picture's slice");
+    assert_eq(h264_decoder_output(d) != 0, 1, "the first picture is ready");
+    assert_eq(h264_decoder_output_poc(d), 0, "POC 0");
+    var used2 = 0;
+    assert_eq(h264_decoder_push_annexb(d, Fx_Ab + used, Fx_AbLen - used, &used2), DR_OK, "the rest pushed");
+    assert_eq(used + used2, Fx_AbLen, "to the end");
+    # 70 pictures pushed one by one into one frame buffer and never taken: each new one bumps the one before, and once
+    # 64 wait for the caller the next push fails DR_ERR_OVERSIZE
+    fx_defaults();
+    Cfg_MaxDec = 0;
+    d = fx_dec();
+    var rc = fx_push_slice(d);
+    k = 1;
+    var fail_at = 0 - 1;
+    while ((k < 70) && (rc == DR_OK)) {
+        Sl_Idr = 0; Sl_Fn = k % 16; Sl_Lsb = (2 * k) % 16;
+        rc = fx_push_slice(d);
+        if (rc != DR_OK) { fail_at = k; }
+        k = k + 1;
+    }
+    assert_eq(rc, DR_ERR_OVERSIZE, "untaken output past the cap: OVERSIZE");
+    assert_eq(fail_at, 66, "the 67th picture's push fails (64 ready: pictures 0 .. 63 bumped by 2 .. 65)");
     return 0;
 }
 
@@ -2393,12 +2740,31 @@ fn fx_x264_data2() {
 fn fx_x264_decode(st, out, out_n): i64 {
     var d = h264_decoder_new();
     if (d == 0) { return DR_ERR_OOM; }
-    var rc = h264_decoder_push_annexb(d, load64(st), load64(st + 8));
-    if (rc != DR_OK) { return rc; }
-    rc = h264_decoder_flush(d);
-    if (rc != DR_OK) { return rc; }
     var n = 0;
     var o = 0;
+    var off = 0;
+    var flushed = 0;
+    while (flushed == 0) {
+        # push until a picture is ready (h264_decoder_push_annexb stops there), take every ready one, go on; flush at
+        # the end of the buffer
+        var rc = DR_OK;
+        if (off < load64(st + 8)) {
+            var used = 0;
+            rc = h264_decoder_push_annexb(d, load64(st) + off, load64(st + 8) - off, &used);
+            off = off + used;
+        } else {
+            rc = h264_decoder_flush(d);
+            flushed = 1;
+        }
+        if (rc != DR_OK) { return rc; }
+        o = fx_x264_take(d, out, o, &n);
+    }
+    store64(out_n, n);
+    return DR_OK;
+}
+# every picture ready, its samples into out from offset o (8 bits a sample); returns the new offset, *out_n counted
+fn fx_x264_take(d, out, o, out_n): i64 {
+    var n = load64(out_n);
     var f = h264_decoder_output(d);
     while (f != 0) {
         var p = 0;
@@ -2419,7 +2785,147 @@ fn fx_x264_decode(st, out, out_n): i64 {
         f = h264_decoder_output(d);
     }
     store64(out_n, n);
-    return DR_OK;
+    return o;
+}
+
+# The 0.9.1 cut's reconstruction review (an independent reviewer, its own stream generator written from the spec):
+# four small P streams whose decode ffmpeg and openh264 agree on to the byte, which together kill 18 of the 19
+# output-changing mutants of the motion vector, inter prediction and inter-edge code that the unit tests let live
+# (neighbour reference quarters, P_Skip's zero rule for B, predPartWidth of P_Skip and of 4x8 / 4x4, D at
+# ( -1, -1 ), a 1-macroblock-wide picture's D, the per-quarter reference frame of luma and chroma, the inter luma
+# residual's QP, the vertical and chroma clamps, constrained intra prediction from B and C, a horizontal edge's p0
+# block). Each answer is the agreed YUV's digest d = ( d * 31 + sample + index ) mod 2^31 over every byte of every
+# frame (31 odd: any one changed sample changes it), and its length.
+fn fx_review_case(st, len, ylen, digest, name): i64 {
+    assert_eq(load64(st + 8), len, name);
+    var out = alloc(ylen + 64);
+    var n = 0;
+    assert_eq(fx_x264_decode(st, out, &n), DR_OK, name);
+    var d = 0;
+    var i = 0;
+    while (i < ylen) {
+        d = ((d * 31) + load8(out + i) + i) % 2147483648;
+        i = i + 1;
+    }
+    assert_eq(d, digest, name);
+    return 0;
+}
+fn test_dec_review_streams() {
+    var b = 0;
+    # s3039: 553 bytes; its YUV 5376 bytes, digest 13075721
+    b = fx_buf(569);
+    fx_hx(b, "000000016742c03395915fb40000000168cb81b1720000000145b8040b4c23b2bd0198900632991b02009fd7");
+    fx_hx(b, "9e316001a06a0686185f782ec0c101a036e408006ca0d3024cb14202f28bc41043070d0411405680b2c01035");
+    fx_hx(b, "942a38c4000dc00000000141e0381a9c4484261c18014302e00029df0064c00099280014a71e012e03b80025");
+    fx_hx(b, "66003a59c300023040023520010d300040a68e81c0032489a6002c8400138960014010004f780013990004fb");
+    fx_hx(b, "19c0e20bc0e3e00000000141e0540b94d4098002338000b0c02a120e0048180960008c1c0187e0c021c00da0");
+    fx_hx(b, "6060e0002056423880013c410400714b66885b40004266e6511001a20a02e26704a8c659f30000000141e078");
+    fx_hx(b, "08a6558040010ab659190025e0cbf01ba093000c6c8007754082c1900c23f0f1d00e81207d82402a008a0408");
+    fx_hx(b, "1831b4e0e00d1b2bca6b60e00000000141e0940295c07b80c60f09649558981b06c340161d85b942b2603615");
+    fx_hx(b, "04807580d201a26860d637a0f609cb0132403436074b0000000141e0b80a62c54d72789111959ab0f1ed7600");
+    fx_hx(b, "0986c006f480036fa002ee1c600a9820e0015d8a00112282107d7ba80120002337657b2c2d2c162000000001");
+    fx_hx(b, "41e0cfa90198d3492327603d80235e78006338003d5a22035c0216010938014fc003e98002c30002adc30002");
+    fx_hx(b, "b1b9999898424acc6ee4c6098a9418800090e0380b4c06515c0e0015141e39600084ce0000000141e0e02ac4");
+    fx_hx(b, "09444476bc06c00d6056c020a0f006e819047000b068009f1f");
+    fx_review_case(b, 553, 5376, 13075721, "s3039");
+    # s3392: 732 bytes; its YUV 11520 bytes, digest 273415432
+    b = fx_buf(748);
+    fx_hx(b, "000000016742c033959927dd0000000168c9606c23200000000145b80404d14203128217c0eec608a1452741");
+    fx_hx(b, "1d45a82e1402110f86d147c0f5147ac1843e9a2a756c39811522903cd7858e6cb1c8f8328b88c6eb41827108");
+    fx_hx(b, "e7fda1f4529042941701a4e00aa2e480a4846c5160f84160380160f374011287d818087106a2e12083383819");
+    fx_hx(b, "e1844519fe51e141459672cc49279a82230c83f17410210ae0a00000000141e03817655211a9a04b011982b0");
+    fx_hx(b, "5c780e4011a03f8e03940be50185c683e309854021de38005462b9cc80ba06c900e00192000203dadb666a00");
+    fx_hx(b, "3a0302380000000141e054026984c895c804c804a804ec06108804340f82668250381c49d80a00410b63bc3f");
+    fx_hx(b, "f81bb3f89603c10bc002a408f55be2ef96930318488284c4cd01f003ac4508107820af84c81a40ec4d056ecc");
+    fx_hx(b, "4c2fd517343a341cb1920c1f8246de56c03c10043be9cfa78800685501a7228107c5010a82042f1d5ec00000");
+    fx_hx(b, "000141e07605911b8988829680628020cc100bcb203120fc34ba58063b2a404c188600320c0000000141e092");
+    fx_hx(b, "0096510932004f406f80bc41916f403e6b09848680d01bf689e1d1288a0b2851e180cc78a43e464a0802c0e2");
+    fx_hx(b, "f1508c5502ea0000000141e0b606194f22b4f8240165f88fe5444804a00eb01c61003200ab0d808b0d0bcf01");
+    fx_hx(b, "4e07d02c01fc06d0051a8cca068c166057637882300b014c1e207050010c8998d149e000b1674040123fd077");
+    fx_hx(b, "e6f6067ea3cc0000000141e0c05c58cca023c2e8588020002030414048458914000443d18b1004100c494c00");
+    fx_hx(b, "30fac2965380008520a1222001a204e22032b56024c108073002423c03e00115009e004fc05980d703380cf0");
+    fx_hx(b, "280201714000459200f0065f21b9c960302c6720b398fa010a000212e4000d0e6872da34f4a2241ce901c400");
+    fx_hx(b, "04207408cd1fa7e40805400000000141e0efa90218817520d121007c850861600000000141583bea40b624c9");
+    fx_hx(b, "a60903f8231110020704e000202d62f8ae32181800d000100f10036a");
+    fx_review_case(b, 732, 11520, 273415432, "s3392");
+    # s3073: 1268 bytes; its YUV 8112 bytes, digest 1170326520
+    b = fx_buf(1284);
+    fx_hx(b, "000000016742c03395b25e42500000000168ca80947e800000000145b8040cb671110280008020618360c000");
+    fx_hx(b, "000001454e010520d0282d303333383c404346464c4f5054562d30303535393f3f4248484d4f5454562d3134");
+    fx_hx(b, "34393b3f414748494f52535759313237363b3d404347484f5152565b5c2f3639393f3e4545474c4d52555a5a");
+    fx_hx(b, "5e3538383a414443464b4d5152585c5f6035363b3c424549494b515157595c5d6236393d414144474e4e5256");
+    fx_hx(b, "595d5f6063373a4144444a4c4e5153585c5c6264653d3c3f45484c4b515255595a616466683f4145474b4a50");
+    fx_hx(b, "5357565b5d6064696b3f4446464c4e515659595b616565676e424646494c5153545a5d5e6264686d6e444649");
+    fx_hx(b, "4c4d50535859605f64696c6f7146474c4e5354555a5e606465696a6f70454a4e5253585a5d606067666d6d72");
+    fx_hx(b, "7580807f82828484887e7f7f8084878988817e8185828586897d8483838787838583828480848887857e8380");
+    fx_hx(b, "81878483887d8081818388868a80818183818387867e7e838586888386828382868384878481838283878588");
+    fx_hx(b, "867e807f80878888867d84828182828688838380848483878581838381848583857e828184848285840844c3");
+    fx_hx(b, "096f7fd00d00c83961e1c5f5a771a834f1308b10e000000001452380404342b10b8c08081595a84c10300e4c");
+    fx_hx(b, "3d36067b6cc5000101c0b8a8a2218838000830493300e000664099e3800082aa38260000000141e0386891b8");
+    fx_hx(b, "0057e800100c1c441287cb46c6c011ceec0d984054f431540000000141e05848934d765c8485986450a1c1d8");
+    fx_hx(b, "29804cf7c1c3dfffd086aa810faa0cd793f39404acc8101880011c00c3fc2fb73c002201d5ce872108898251");
+    fx_hx(b, "e034c1c0110c79be002ac40030f21313e2217009402b1a830302b5f1034703deb1c000cd044380ca11408d30");
+    fx_hx(b, "957aff06806da3804b0000000141e078198ba80000000141581809649a2ce310059210941650114104c8f178");
+    fx_hx(b, "b7396216945a8a000000014178180a3142e68b5ee20640e4a5126448130130130e81a01b1b00d83800000001");
+    fx_hx(b, "41260636650000000141e0980819cf8260621f6c049a00a2a01d00e806805decd826026261b06c048735d8e2");
+    fx_hx(b, "eb5624b24387ca0d381c5436853c9688c888c387c81fd82670c0c88980040f40079560008cbc006364e003fc");
+    fx_hx(b, "80063280eb01cc0280023f8704a46002804e098a98a280f38c1638a8750000000141e0a020d8991908a8df02");
+    fx_hx(b, "800d80560b82e800168300072703403ebc8059342e7191f5f8941743405437255a020ef8953fe07d2b7eb3c4");
+    fx_hx(b, "183e2df0a098a4a552f3c8303280e0583803071860aeb900b6210e20f901cfb37bb9310da818a372050580c1");
+    fx_hx(b, "cc55c1b4489d0627ffdc1b00238cf50000000141e0c03ec429aec39a34154210ab83805950c33001843d4c64");
+    fx_hx(b, "44c444c48a00020163406ba0006a2d931e006c0c296913db01e406500848158f06c035c076809238b5956140");
+    fx_hx(b, "211600020ca040e000c1f38000402240970cba3b9126ecd3c4cf062438b008881f0d0e0b0079ee217dd82a00");
+    fx_hx(b, "020574d00feb05931a20100600008830e140004218062801780064cbbf01cb0f087b6a0006110491fb1fa074");
+    fx_hx(b, "e014a013a34f140860d000c0609600021ba0409000042ae19e0af4028c00010639037dc50009eb0081fc0537");
+    fx_hx(b, "89a481ce5b4041fc0000000141e0e010ce2140000000014158382509a31104a318a61ca0ff16380000000141");
+    fx_hx(b, "7838052c48c50000000141260e010441e47d0e0a704a28002e520016dd000a668007f7b0");
+    fx_review_case(b, 1268, 8112, 1170326520, "s3073");
+    # s3341: 1831 bytes; its YUV 7488 bytes, digest 1611375774
+    b = fx_buf(1847);
+    fx_hx(b, "000000016742c0339590d7e4400000000168cb80947e800000000145b80405331b86200c0c830182f1276400");
+    fx_hx(b, "71c800b112a888857440003018931331733099b000101d500004147c94503b381884e580008251c0a0001012");
+    fx_hx(b, "a1000081341acc5c5c022158e5845070001031a95f8889b8d16e6224b05478805e8120201c06d819f7ccb025");
+    fx_hx(b, "00010dc2d9cd09a347017a9c0e285914c5107000ac1c9f0000845b61730b814040418204c08511c2056b09d8");
+    fx_hx(b, "689aa1a4a3a6aab0b0b5b7b9bdbec2c4c89fa3a6a9a9aeb2b3b4bbbbc1c4c6c9c99fa4a7aaadb0b0b7b8bdbc");
+    fx_hx(b, "c1c2c9c9cfa4a3a6acacb0b5b8b9bcc2c3c5c7cecda3a7acabb2b3b8b9bec0c2c5cacbced3a7aaaeb1b2b5b6");
+    fx_hx(b, "bcbfc0c4c5cacbd2d2a6abadb3b5b7bbbfc0c4c8cacbced3d5a8afb2b1b8babbbec2c5c7cdcfd2d6d5adafb3");
+    fx_hx(b, "b4b9bdbec2c3c8cbcdcfd2d5daafb3b5b6b8bcc0c5c6cacdd1d4d6d7ddb0b2b7b8bec1c0c5c7cbccd3d3d8d8");
+    fx_hx(b, "dcb4b7b6bbbcc2c2c8cacfd2d4d4d9dbe0b5b9bbbec0c5c4cacbced1d4dadddfe0b4b8bcbfc4c6c9cacfd2d4");
+    fx_hx(b, "d9d9dcdee5b8bac0c2c2c8ccced0d2d5d8dde0e4e5bcbbbfc5c8c8cad0d4d7d7dae0e3e2e8a8a8aaadaca9af");
+    fx_hx(b, "aba9a6acaca9aeabada7a9a9a8ababaeaea8a6a8abada9b0b1a4aba9aaa8acaeaea5a5a7a9aaaeb0ada6a7ac");
+    fx_hx(b, "a9aeaeadaea4aba8a7adaaaaaea9aaacaaabadaeada7a9a6acaeafafada5a8aca7acafb0ada5aaa6adaeaaab");
+    fx_hx(b, "ada4a5aca7a8afadaea8aaaba9acadacada4aaabadaeafababa6a5acaca9afafb10d00c98dc8e340aa6e2b70");
+    fx_hx(b, "5e1c41f18c7257bc0551084dc45be3dea017c713e95afb35937dc914bc22dada34fbc1a8d2bc6972a3d3ff59");
+    fx_hx(b, "266185fe36941200977ba5139009ee70b165ff8dfd471ac00cd8d172f71cc44c7bfe8f28ae67c9689ba2a8d0");
+    fx_hx(b, "627015979fe2db48027332e8a94bca304335fc50746eb1570e0152a3b1f9319a3425c9dd0813624c704d30b5");
+    fx_hx(b, "9150bd785c074fa99831c3cea0ec0dac13f1b5252e7d7933ff4568d337c1e8202a8864da74de75b318d30be4");
+    fx_hx(b, "f50a2051507168ce8a3ca570d1f271010628365605c3804187a7863b645e9b990270f0a1c4913b81a552eca0");
+    fx_hx(b, "a1efdc6096ce99e94c83795bc6c049428ad4fab3ee38a3416c7032110f14151219161a13141613121414150e");
+    fx_hx(b, "121511141416190f101012171614181010131616181a1a0f11161214141a17131414151517191a1115161214");
+    fx_hx(b, "141419121512141716171613111511161719170e131015151419181210131118171a1712111012171319180f");
+    fx_hx(b, "10141312191519111111141213171510131211151318150d00e8eef0f4f5fbfefeffffffffffffffffebedf3");
+    fx_hx(b, "f7f8fdfdffffffffffffffffffedf1f2f6fbfdfffffffffffffffffffff0f5f7f8feffffffffffffffffffff");
+    fx_hx(b, "fff3f4f6f9fffffffffffffffffffffffff6f9f9fbfffffffffffffffffffffffff8f8faffffffffffffffff");
+    fx_hx(b, "fffffffffff7f9fdfffffffffffffffffffffffffffcfefffffffffffffffffffffffffffffeffffffffffff");
+    fx_hx(b, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    fx_hx(b, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    fx_hx(b, "ffffffffffffffffffffffffffffffffff5e5f5e5f626465665b5f60605f6464645e5f615f635f65655f5e61");
+    fx_hx(b, "5f645f62665f60615f645f61645f5c615e636566645f5e6263636365655e616261636363635e5e5c63636164");
+    fx_hx(b, "625a5d5d62606161655e5c605f606163665c6060615e6463675c605c61646065655b606263646363645d605f");
+    fx_hx(b, "5d616361655e5e5f635f626365800000000141e0383a289361170402222531850cc16c08a182f88a84c1e912");
+    fx_hx(b, "641a0200078809f06202cb11c0c2053c05a06c0b817a403881a1e0bc82a1b0008b06f0c27242b71cc5a94021");
+    fx_hx(b, "50794103707e897279404ae01010122680b801f9e00000000141e0581f8b1784034182b103800341e0180029");
+    fx_hx(b, "2c39dfed40500064a7fc5d101a3e80a000e3b248b65b6fe1c84909817802b650cf89e220414023c02b422781");
+    fx_hx(b, "04078a12296a344185c5d981c5106204700068e89331331b131122d5304600042d013d0a45e1c002355d6029");
+    fx_hx(b, "0d28b04348e4c888460c43605c05c090080012d04c7e02dc027f836062026402b805101a20750741f1280c51");
+    fx_hx(b, "0796003803616c00070ac5a7b6d964060230c1840e0800118c0e00191070018c8068001f8000203b127dbf2c");
+    fx_hx(b, "00041a20e001104112022901c00d9776a00000000141e074079881b0ecba1a068e80481d681a68764c0a1d34");
+    fx_hx(b, "0ac6c240d898391b5d0d078ec07200880d818b017806901b80650603250e0800833140040400f0d90781f73b");
+    fx_hx(b, "012d00010031496441e0600011ec958ce205031c0260410700010cfa439e0898004a000201f6c338b1117154");
+    fx_hx(b, "602b402ea440e001a1cd8121a3646333652036b4244c0e00650de002c000202f6bc8f2000083b3a667481040");
+    fx_hx(b, "a880c239928890d37009b80ac02b00690021c07ec1481d80ba028f");
+    fx_review_case(b, 1831, 7488, 1611375774, "s3341");
+    return 0;
 }
 
 fn test_dec_x264() {
@@ -2503,6 +3009,11 @@ fn main() {
     test_dec_no_output();
     test_dec_inter_recon();
     test_dec_cip_samples();
+    test_dec_cip_c();
+    test_dec_cip_d();
+    test_dec_cut_review();
+    test_dec_output_bounds();
+    test_dec_flush_partial();
     test_dec_no_ref();
     test_group("h264 reference marking and lists (8.2.4, 8.2.5)");
     test_refs_marking();
@@ -2512,6 +3023,7 @@ fn main() {
     test_dec_chroma_offsets();
     test_dec_neighbours();
     test_dec_x264();
+    test_dec_review_streams();
     test_dec_oom();
     return assert_summary();
 }

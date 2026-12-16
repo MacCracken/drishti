@@ -6,6 +6,26 @@
 
 ## Version
 
+**0.9.1** — cut 2026-12-16. **H.264: Constrained Baseline decodes.** Four bites, each committed as it landed (the
+user tags): the P macroblock layer, held symbol by symbol to JM's traces; reference pictures (marking with every
+mmco, long-term references, the gaps in frame_num, RefPicList0 with its modifications, C.4's output-order buffer),
+held by the gate's new `refs` section to a spec-literal port (`scripts/refs/h264_refs_ref.py`) and the port to
+ffmpeg's decoder; P pictures (motion vectors 8.4.1, quarter- and eighth-sample prediction 8.4.2.2, constrained intra
+prediction beside inter macroblocks, the inter edges' bS); and the cut, three independent reviews in worktrees of
+their own whose findings were repaired: an out-of-bounds read (an IDR picture with nal_ref_idc 0 kept the old
+references, and a P picture then predicted from a smaller frame), three resource bombs (gap inference O(gap) per
+picture, every picture of a buffer held until the push returned, kept per-slice tables), a regression of bite 2 (the
+end-of-stream flush releasing too few pictures), and a gate hole (a refs case with an empty trace skipped silently).
+**The outcome holds:** every in-scope Constrained Baseline vector of the JVT suite decodes every frame bit-exact to
+JM (40 vectors `all`), and 16 x264 / openh264 Baseline P encodes match ffmpeg and openh264; every in-scope stream
+drishti cannot finish yet is refused `not-yet` at the first slice that needs B slices, CABAC, weighted prediction,
+the 8x8 transform or a scaling matrix. API change: `h264_decoder_push_annexb` takes an `out_used` argument and stops
+after the unit that leaves a picture ready.
+- **Gates at the cut:** make test 68 suites, 44,363 assertions, 253 s; fuzz 7,442 (families: 8,790 H.264 slice
+  headers, 746 pictures, 0 oracle failures); `make conformance-h264` 673 / 0 / 0 in 9.4 minutes (trace 103, fftrace
+  205, refs 129, decode 206, gen 30); `make conformance` (AV1) 9311 / 0 / 0 / 0 in 43 minutes; bench / build / lint
+  / fmt-check / vet / version-check / dist-check / dup-check exit 0; dist stamped 0.9.1; every program builds.
+
 **0.9.0** — cut 2026-12-15. **H.264's first pictures.** The H.264 arc (0.9.x) began at the scope the user set,
 openh264 parity (progressive 8-bit 4:2:0 Constrained Baseline / Main / High; everything else refused with a reason),
 with a budget of about a dozen batches, two dozen at most. Five bites, each committed as it landed (the user tags):
@@ -2081,7 +2101,10 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   gitignored `build/h264-vectors/`, fetched and sha256-checked by the script) against their own syntax traces,
   ffmpeg's header trace and the JM reference YUV under a ratchet expectation per vector, and x264 / openh264
   encodes against ffmpeg + openh264. Exit 0 / 1 / 2. About 9 minutes on 16 threads (bite 2's slice-data
-  comparison reads JM's largest traces). At 0.9.0 bite 4: 528 / 0 / 0 (9.5 minutes).
+  comparison reads JM's largest traces). At 0.9.0 bite 4: 528 / 0 / 0 (9.5 minutes). Since 0.9.1 a `refs` section
+  holds every progressive vector's reference marking, gap frames and list 0 to `scripts/refs/h264_refs_ref.py` and
+  the port to ffmpeg's `-debug mmco`; a case whose drishti trace is empty is REGRESSED unless the port also finds no
+  frame to judge. Sections and vectors: `H264_CONF_SECTIONS`, `H264_CONF_ONLY` (a regex).
 - `make build` — smoke exercises one real operation per family, exit 0
 - `make test` — per-suite counts are NOT duplicated here; the current totals live in the newest version entry above, which is refreshed every cut (run `make test` for the current
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
@@ -2320,29 +2343,25 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.9.1, Constrained Baseline** (roadmap § 0.9.x). 0.9.0 is cut (2026-12-15; see the CHANGELOG and the
-> Version block): CAVLC I slices decode bit-exact, deblocked, in output order, cropped, on a gate that judges every
-> JVT vector against JM. 0.9.1's outcome: every in-scope Baseline vector, and x264 / openh264 Baseline encodes, every
-> frame. Its work: P slices (P_Skip, the P_L0 partitions, P_8x8, motion vector prediction 8.4.1), constrained intra
-> prediction beside inter macroblocks, reference lists (8.2.4), reference marking (8.2.5: the sliding window, MMCO,
-> long-term references, the gaps in frame_num), C.4's DPB fullness with the reference frames counted and
-> `no_output_of_prior_pics_flag`, quarter- and
-> eighth-sample prediction (8.4.2), the boundary strengths of inter edges (bS 2 / 1 / 0, 8.7.2.1). Its bites: **1**
-> the P macroblock layer (DONE: `src/h264_mb.cyr` parses CAVLC P slices whole, held to JM's traces; the decoder
-> refuses them `not-yet` after the parse); **2** reference pictures (DONE: `src/h264_dpb.cyr` marks, infers the gaps,
-> builds P slices' RefPicList0 and runs C.4's buffer exactly; the gate's `refs` section holds them to
-> `scripts/refs/h264_refs_ref.py` and ffmpeg); **3** motion vectors (8.4.1), inter prediction (8.4.2), P
-> reconstruction with constrained intra prediction's samples, and the inter edges' bS (DONE: every in-scope Baseline
-> vector bit-exact to JM, 40 JVT vectors `all`, 16 generated P encodes); **4** the cut (independent reviews in
-> worktrees of their own, the version, README). The corpus is cached in the gitignored
+> **NOW: 0.9.2, Main** (roadmap § 0.9.x). 0.9.1 is cut (2026-12-16; see the CHANGELOG and the Version block):
+> Constrained Baseline decodes, every in-scope Baseline vector bit-exact to JM, every frame, the reference pictures
+> held to a port and ffmpeg. 0.9.2's work, per the roadmap: CABAC (9.3: the arithmetic decoder, context
+> initialisation, every binarization), B slices (direct spatial / temporal, RefPicList1, bi-prediction, the B
+> partitions and sub-partitions), weighted prediction (explicit and implicit), and the Main vectors' bS / deblocking
+> follow-ons. Plan its bites from the roadmap row first (the user's budget is about a dozen batches for the whole
+> arc, two dozen at most; 0.9.0 and 0.9.1 are two). Known limits carried forward: inter prediction is slow (3.4 s
+> for 30 P frames of 640 x 368, ffmpeg 0.08 s; roadmap § 0.9.3); the DPB's size is a policy (max_dec_frame_buffering
+> as JM; `src/h264_dpb.cyr` h264_dpb_size_of says what it changes); POC types 1 and 2 with non-reference pictures are
+> held by unit tests only (no decodable vector or generated case has them, and openh264 outputs such a stream in
+> decoding order, so the gen harness's agreement rule cannot host one). The corpus is cached in the gitignored
 > `build/h264-vectors/` (fetched by the gate; the spec PDF is `build/h264-spec/`, text and rendered pages: the
 > formulas of 8.3 / 8.5 / 8.7 and Tables 8-16 / 8-17 are images there). As each bite lands, regenerate
 > `tests/h264/jvt.tsv` (`scripts/h264-jvt-manifest.py`: it seeds each expectation from a decode run and the gate then
 > judges those frames against JM; hand-made decisions go in its MANUAL table) and move GEN_CASES.
 >
-> **WORK TO BE DONE — 2026-12-15.** In order:
+> **WORK TO BE DONE — 2026-12-16.** In order:
 >
-> 1. **0.9.1** (above): P slices and reference pictures, the Constrained Baseline corpus whole.
+> 1. **0.9.2** (above): CABAC, B slices and weighted prediction, the Main corpus.
 > 2. **CI:** check it after the user pushes (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`; job
 >    logs need the user). 0.8.12 added the steps `scripts/version-check.sh`, `scripts/dup-check.sh`, the dist check,
 >    the smoke run and `make fuzz`; none has run on the runner yet. 0.9.0 adds the H.264 suites (`h264_recon`,

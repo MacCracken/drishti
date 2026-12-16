@@ -5,16 +5,17 @@
 src/h264_recon.cyr: the known answers of tests/h264_recon.tcyr (the corpus of 0.9.1 bite 3 holds the whole inter
 path to JM's output; these hold the interpolation alone, in CI).
 
-The reference picture is the LCG picture of scripts/refs/h264_intra_ref.py: 32 x 32 luma and 16 x 16 Cb, Cr, from
-x = ( x * 1103515245 + 12345 ) & 0x7fffffff, each sample ( x >> 16 ) & 255, Y then Cb then Cr, rows in order.
+The reference picture is filled by the LCG of scripts/refs/h264_intra_ref.py, but NOT square (a width / height mix-up
+must show): 48 x 32 luma and 24 x 16 Cb, Cr, from x = ( x * 1103515245 + 12345 ) & 0x7fffffff, each sample
+( x >> 16 ) & 255, Y then Cb then Cr, rows in order.
 
 Usage: h264_inter_ref.py --answers   (print the known answers as Cyrius calls)
        h264_inter_ref.py --check     (self-checks)
 """
 import sys
 
-W, H = 32, 32            # PicWidthInSamplesL, PicHeightInSamplesL (refPicHeightEffectiveL: a frame)
-WC, HC = 16, 16          # PicWidthInSamplesC, PicHeightInSamplesC
+W, H = 48, 32            # PicWidthInSamplesL, PicHeightInSamplesL (refPicHeightEffectiveL: a frame)
+WC, HC = 24, 16          # PicWidthInSamplesC, PicHeightInSamplesC
 
 
 def lcg_planes(seed):
@@ -118,7 +119,7 @@ def cases():
     """Luma: every one of the 16 fractions at blocks inside the picture, at its corners, and reaching past each
     edge (clamped), with negative and positive vectors; chroma: every one of the 64 fractions at a few places."""
     luma = []
-    places = [(8, 8), (0, 0), (28, 28), (0, 28), (28, 0), (12, 4)]
+    places = [(8, 8), (0, 0), (44, 28), (0, 28), (44, 0), (12, 4), (28, 28), (36, 12)]
     ints = [(0, 0), (-3, 2), (5, -4), (-40, -40), (40, 40), (1, 1)]
     seed = 7
     for pi, (xa, ya) in enumerate(places):
@@ -128,12 +129,12 @@ def cases():
                     if (xf + yf + pi + ii) % 3 == 0 or (pi == 0 and ii == 0):   # a spread, every fraction at (8, 8)
                         luma.append((seed, xa, ya, ix * 4 + xf, iy * 4 + yf))
     chroma = []
-    cplaces = [(4, 4), (0, 0), (15, 15), (7, 0)]
+    cplaces = [(4, 4), (0, 0), (23, 15), (7, 0), (15, 15), (20, 3)]
     for ci, (xc, yc) in enumerate(cplaces):
         for xf in range(8):
             for yf in range(8):
                 if ci == 0 or (xf + yf + ci) % 4 == 0:
-                    ix, iy = [(0, 0), (-2, -3), (3, 2), (-9, 11)][ci]
+                    ix, iy = [(0, 0), (-2, -3), (3, 2), (-9, 11), (5, -1), (6, 6)][ci]
                     chroma.append((seed, 1 + (xf + yf) % 2, xc, yc, ix * 8 + xf, iy * 8 + yf))
     return luma, chroma
 

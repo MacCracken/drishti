@@ -53,7 +53,7 @@ printed INCOMPLETE).
 
 ENVIRONMENT:
   H264_CONF_ONLY      a regex: run only the cases whose name matches
-  H264_CONF_SECTIONS  comma list of trace,fftrace,decode,gen (default all four)
+  H264_CONF_SECTIONS  comma list of trace,fftrace,refs,decode,gen (default all five)
   H264_CONF_JOBS      parallel cases (default: the CPU count)
   H264_CONF_VECTORS   where the JVT zips are cached (default build/h264-vectors)
   H264_CONF_KEEP=1    keep the work directories (build/h264-conformance/)
@@ -340,7 +340,9 @@ def stream_facts(elements):
     (SliceQPY, 7-32), slice types, deblocking settings (an absent element is 0), cropping, profile, entropy coder."""
     f = {'pictures': 0, 'slices_per_pic': 0, 'qp': set(), 'slice_type': set(), 'deblock_idc': set(),
          'alpha': set(), 'beta': set(), 'crop': 0, 'profile': None, 'entropy': set(), 'max_refs': 0,
-         'num_ref_active': 0, 'rplm': 0, 'mmco': 0, 'long_term': 0, 'cip': 0}
+         'num_ref_active': 0, 'rplm': 0, 'rplm_long': 0, 'mmco': 0, 'long_term': 0, 'cip': 0, 'idrs': 0,
+         'nonref': 0}
+
     init_qp = 0
     l0_default = 0
     slices = []
@@ -348,7 +350,12 @@ def stream_facts(elements):
     for name, v in elements:
         # the reference facts (0.9.1): max_num_ref_frames, the largest list 0 a slice uses, a list modification,
         # adaptive marking, a long-term reference, constrained_intra_pred_flag
-        if name == 'max_num_ref_frames':
+        # an IDR slice codes idr_pic_id, a reference slice dec_ref_pic_marking() (7.3.3): the header elements say both
+        if name == 'idr_pic_id' and slices:
+            slices[-1]['idr'] = 1
+        elif name in ('long_term_reference_flag', 'adaptive_ref_pic_marking_mode_flag') and slices:
+            slices[-1]['ref'] = 1
+        elif name == 'max_num_ref_frames':
             f['max_refs'] = max(f['max_refs'], v)
         elif name == 'num_ref_idx_l0_default_active_minus1':
             l0_default = v
@@ -358,6 +365,8 @@ def stream_facts(elements):
             slices[-1]['l0'] = v
         elif name == 'modification_of_pic_nums_idc' and v != 3:
             f['rplm'] = 1
+            if v == 2:
+                f['rplm_long'] = 1   # a long-term frame moved in a list: one is in it
         elif name == 'memory_management_control_operation' and v != 0:
             f['mmco'] = 1
             if v in (3, 6):
@@ -383,7 +392,7 @@ def stream_facts(elements):
                 n_in_pic = 0
             n_in_pic += 1
             f['slices_per_pic'] = max(f['slices_per_pic'], n_in_pic)
-            slices.append({'deblock_idc': 0, 'alpha': 0, 'beta': 0})
+            slices.append({'deblock_idc': 0, 'alpha': 0, 'beta': 0, 'first': 1 if v == 0 else 0})
         elif slices and name == 'slice_type':
             f['slice_type'].add(v)
         elif slices and name == 'slice_qp_delta':
@@ -395,6 +404,9 @@ def stream_facts(elements):
         elif slices and name == 'slice_beta_offset_div2':
             slices[-1]['beta'] = v
     for sl in slices:
+        if sl.get('first'):
+            f['idrs'] += sl.get('idr', 0)
+            f['nonref'] += 1 - sl.get('ref', 0)
         if sl.get('p'):
             n = (sl['l0'] if sl.get('override') else sl['l0_default']) + 1
             f['num_ref_active'] = max(f['num_ref_active'], n)
@@ -644,6 +656,20 @@ def ff_mmco_states(stream_path):
     return states
 
 
+def group_gaps(events):
+    """The events with each run of "gaprefs" (one gap's inferred frames) as one ('gap', [ states ])."""
+    out = []
+    for e in events:
+        if e[0] == 'gaprefs':
+            if out and out[-1][0] == 'gap':
+                out[-1][1].append(e)
+            else:
+                out.append(('gap', [e]))
+        else:
+            out.append(e)
+    return out
+
+
 def state_changes(events):
     """The marking states in order, each repeat of the one before dropped, the empty one dropped."""
     out = []
@@ -661,17 +687,35 @@ def refs_case(v, wd, stream):
     if r is None:
         return ('refs', v.name, 'REGRESSED', err)
     if r.returncode != 0:
-        return ('refs', v.name, 'REGRESSED', 'trace run exit %d' % r.returncode)
+        return ('refs', v.name, 'REGRESSED', 'trace run exit %d: %s' % (
+            r.returncode, r.stdout.strip().splitlines()[-1:] if r.stdout else ''))
     trace = os.path.join(wd, 'build', 'h264-trace.txt')
     ours = ours_ref_events(trace)
-    if not ours or ours[0] == ('off',):
-        return None   # fields from the first slice on: past the 0.9.x scope, no frame to judge
     port = port_ref_events(trace)
-    for k, (a, b) in enumerate(zip(ours, port)):
-        if a != b:
+    if not port or port[0] == ('off',):
+        # fields from the first slice on (the port's own reading of the headers): past the 0.9.x scope, no frame to
+        # judge. drishti must agree: a trace that says nothing where the port judges frames is a regression (the
+        # 0.9.1 cut's review: with the trace lines gone, every case vanished and the section still passed)
+        if ours and ours[0] != ('off',):
+            return ('refs', v.name, 'REGRESSED', 'drishti traces %d events where the port judges none' % len(ours))
+        return None
+    if not ours:
+        return ('refs', v.name, 'REGRESSED', 'drishti traced no reference event; the port %d' % len(port))
+    # drishti infers only the last Max( max_num_ref_frames, 1 ) frames of a gap (src/h264_dpb.cyr h264_dpb_gaps), the
+    # port every frame 7-26 names: the states BETWEEN differ (drishti's first frames still meet the references before
+    # the gap, which the whole gap slides out earlier), the state after the gap's last frame must not; each of
+    # drishti's gap blocks no longer than the port's. Every other event (each picture's marking state, each list) one
+    # for one
+    go, gp = group_gaps(ours), group_gaps(port)
+    for k, (a, b) in enumerate(zip(go, gp)):
+        if a[0] == 'gap' and b[0] == 'gap':
+            if not a[1] or len(a[1]) > len(b[1]) or a[1][-1] != b[1][-1]:
+                return ('refs', v.name, 'REGRESSED', 'gap block %d: drishti ends %s (%d frames), the port %s (%d)' % (
+                    k, a[1][-1:], len(a[1]), b[1][-1], len(b[1])))
+        elif a != b:
             return ('refs', v.name, 'REGRESSED', 'event %d: drishti %s, the port %s' % (k, a, b))
-    if len(ours) != len(port):
-        return ('refs', v.name, 'REGRESSED', 'drishti %d events, the port %d' % (len(ours), len(port)))
+    if len(go) != len(gp):
+        return ('refs', v.name, 'REGRESSED', 'drishti %d events, the port %d' % (len(go), len(gp)))
     bad = [e for e in ours if e[0] == 'error']
     if bad:
         return ('refs', v.name, 'REGRESSED', 'a conformance stream refused: %s' % (bad[0],))
@@ -1040,6 +1084,11 @@ GEN_CASES = [
     # (name, encoder, frames, width, height, encoder options, expectation, guard). The GUARD proves the case holds
     # the property it exists for, read from ffmpeg's header trace (not drishti's). x264 codes I pictures below the
     # --qp it is given (its ipratio), and turns deblocking off by itself where the QP makes the filter a no-op.
+    # openh264's DECODER departs from the spec in two places the 0.9.1 cut's review found, so "where ffmpeg and
+    # openh264 agree" cannot judge them, and no case here has them: an I_PCM macroblock's chroma qPp under a positive
+    # chroma_qp_index_offset (8.7.2: "the value of QPC that corresponds to a value of 0 for QPY", offset applied), and
+    # the bS between slices whose RefPicList0 differ (8.7.2.1's NOTE 1: by picture, not index). There drishti matches
+    # ffmpeg and the spec-literal ports.
     # all-intra Constrained Baseline: CAVLC, Intra_4x4 / Intra_16x16, deblocking on (0.9.0 bite 4 decodes them)
     ('x264-intra-qcif', 'x264', 5, 176, 144, '--profile baseline --keyint 1 --qp 26', 'all',
      lambda f: f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['profile'] == 66 and f['deblock_idc'] == {0}),
@@ -1100,13 +1149,14 @@ GEN_CASES = [
     ('x264-p-qp10', 'x264', 6, 176, 144, '--profile baseline --keyint 60 --qp 10', 'all',
      lambda f: f['slice_type'] & {0, 5} and max(f['qp']) <= 10),
     ('x264-p-idr', 'x264', 12, 176, 144, '--profile baseline --keyint 4 --min-keyint 4 --scenecut 0 --qp 28 --ref 2',
-     'all', lambda f: f['slice_type'] & {0, 5} and f['pictures'] == 12),
+     'all', lambda f: f['slice_type'] & {0, 5} and f['pictures'] == 12 and f['idrs'] == 3),
     ('openh264-p-qcif', 'openh264', 12, 176, 144, '-iper 60 -rc -1 -lqp 0 26', 'all',
      lambda f: f['slice_type'] & {0, 5} and f['profile'] == 66),
     ('openh264-p-refs', 'openh264', 16, 176, 144, '-iper 60 -rc -1 -lqp 0 28 cfg:TemporalLayerNum=4 '
-     'cfg:NumRefFrame=4', 'all', lambda f: f['slice_type'] & {0, 5} and f['max_refs'] >= 2),
+     'cfg:NumRefFrame=4', 'all', lambda f: (f['slice_type'] & {0, 5} and f['max_refs'] >= 2
+                                           and f['num_ref_active'] >= 2 and f['nonref'] >= 1 and f['rplm'] == 1)),
     ('openh264-p-ltr', 'openh264', 16, 176, 144, '-iper 60 -rc -1 -lqp 0 28 -ltr 1 -ltrnum 2 -ltrper 4', 'all',
-     lambda f: f['slice_type'] & {0, 5} and f['long_term'] == 1),
+     lambda f: f['slice_type'] & {0, 5} and f['long_term'] == 1 and f['mmco'] == 1 and f['rplm_long'] == 1),
     ('openh264-p-nodeblock', 'openh264', 10, 176, 144, '-iper 60 -rc -1 -lqp 0 30 -deblockIdc 1', 'all',
      lambda f: f['slice_type'] & {0, 5} and f['deblock_idc'] == {1}),
 ]

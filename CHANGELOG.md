@@ -4,10 +4,69 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### 0.9.1 (in progress) — H.264: Constrained Baseline, P slices and reference pictures
+## [0.9.1] - 2026-12-16
 
-**0.9.1's outcome:** every in-scope Constrained Baseline vector, and x264 / openh264 Baseline encodes, decode every
-frame bit-exact. Its bites, newest first:
+**H.264: Constrained Baseline decodes.** P pictures with their reference pictures: the P macroblock layer, reference
+marking with every memory management operation, long-term references and the gaps in frame_num, reference list 0
+with its modifications, C.4's output-order buffer, motion vectors, quarter- and eighth-sample inter prediction, and
+the inter edges' deblocking. **0.9.1's outcome holds:** every in-scope Constrained Baseline vector of the JVT suite
+decodes every frame bit-exact to JM (40 vectors `all`, the decode section 206 / 206), and 16 x264 / openh264
+Baseline P encodes match ffmpeg and openh264; a new `refs` section holds every progressive vector's reference
+marking and lists to a spec-literal port, and the port to ffmpeg's decoder. Bites, newest first:
+
+- **Bite 4, the cut: three independent reviews, their findings repaired, the version.**
+  - **The review:** three reviewers, each in a git worktree of its own at 1679457, given the code and the spec but
+    not the author's conclusions: parsing and hostile input; reconstruction, motion vectors and deblocking; the
+    picture buffer, output order and the gate's honesty. Each invented its own mutants and streams: the
+    reconstruction review generated about 2,300 streams from the spec and found drishti equal to ffmpeg on every
+    conforming one; the buffer review re-derived 8.2.4, 8.2.5 and C.4; the parsing review built hostile streams.
+  - **An out-of-bounds read (repaired):** an IDR picture coded with nal_ref_idc 0 was accepted; it marked nothing,
+    so the references before it outlived it, and after a change of picture size a P picture predicted 64 x 64
+    samples from a 16 x 16 frame (heap bytes into the output). An IDR slice must now be a reference slice with
+    frame_num 0 (7.4.1, 7.4.3: `H264_ERR_BAD_SLICE`); an IDR picture unmarks every reference as it begins, and a P
+    slice refuses a reference frame of another size (`H264_ERR_BAD_REF`).
+  - **Three resource bombs (repaired):** a gap in frame_num cost the store's work for each of up to 65,535 inferred
+    frames per picture (8 s of CPU per KB of input); now only the gap's last Max( max_num_ref_frames, 1 ) frames
+    are stored, the earlier ones carrying FrameNumOffset across a wrap: the same references and output, as ffmpeg
+    does (the gate compares each gap's final state with the port's whole gap). `h264_decoder_push_annexb` held
+    every picture of a buffer until it returned (1.2 GB from a 10 KB stream of P_Skip pictures): it now stops after
+    the unit that leaves a picture ready and reports the bytes it used (a new `out_used` argument), and a push
+    fails `DR_ERR_OVERSIZE` while 64 pictures wait untaken. Each P slice kept a 1 KB list-modification table and
+    each adaptive marking a 2 KB one, used or not: now only what the slice codes (measured: 0.5 KB a P picture
+    before, 26 bytes after), and the memory comment says what still grows.
+  - **A regression of bite 2 (repaired):** the flush at the end of a stream whose last picture was incomplete went
+    through the stop rule and released only what max_num_reorder_frames proves (34 of 39 whole pictures of a
+    truncated BA1_FT_C); at the end of a stream nothing can come after, so every whole picture is released again.
+  - **Strictness (repaired):** a frame repeating PrevRefFrameNum is refused (7.4.3: only a second field may; two
+    short-term frames shared a FrameNum); max_dec_frame_buffering below max_num_ref_frames (E.2.1 forbids it,
+    ffmpeg and openh264 decode it) now sizes the buffer to the references, as the code's comment said; the trace
+    driver begins every picture's records (a P slice after a B slice of its picture parsed into the last one's).
+  - **The gate (repaired):** a refs case whose drishti trace said nothing was skipped silently (a reviewer's
+    canary emptied the trace and the section still passed); it is now REGRESSED unless the port too finds no frame
+    to judge. Three generated cases' guards now prove their property (`x264-p-idr` three IDR pictures,
+    `openh264-p-refs` non-reference pictures and a modified list, `openh264-p-ltr` an mmco and a long-term
+    modification).
+  - **Left documented:** the buffer's size is a policy, chosen with JM (max_dec_frame_buffering where the SPS codes
+    it; C.4 says MaxDpbFrames for output order conformance): the order is the same either way; which pictures a
+    later IDR picture with `no_output_of_prior_pics_flag` drops is not (no conformance vector has one). openh264's
+    decoder departs from the spec on an I_PCM macroblock's chroma qPp and on bS between slices whose lists differ:
+    the gate's "ffmpeg and openh264 agree" cannot judge those, and no case has them. Inter prediction is slow (3.4
+    s for 30 P frames of 640 x 368 where ffmpeg takes 0.08 s): roadmap § 0.9.3.
+  - **Test gaps closed:** 19 output-changing mutants of the inter path lived through the unit suites (the corpus
+    killed them, but CI never runs it): four of the reviewer's streams (ffmpeg and openh264 agree on them to the
+    byte, kept as digests in `tests/h264_dec.tcyr`) kill 18, a constrained-intra witness (neighbour C) the last,
+    and a second (neighbour D) one more from the re-run of 31; the interpolation answers moved to a non-square picture (48 x 32, so a width / height mix-up shows:
+    410 answers); `scripts/refs/h264_deblock_ref.py` gained the P rules of 8.7.2.1 and 24 P pictures of known
+    answers (its 357 intra answers unchanged); the parsing review's survivors got witnesses (a reference index or
+    P_Skip naming a "non-existing" frame, a list of only such frames, the sliding window with only long-term
+    frames, an IDR picture resetting MaxLongTermFrameIdx, C.4.2's bumping inside a gap). 18 mutants of the
+    repairs: 15 killed, 2 equivalent (defensive checks no conforming path reaches), and one survivor that showed a
+    store in the gap's prefix to be redundant (removed).
+  - **The gate on the cut** (every gate re-run on the final tree, each exit 0): `make conformance-h264` 673 matched /
+    0 / 0 in 9.4 minutes (trace 103, fftrace 205, refs 129, decode 206, gen 30); `make conformance` (AV1) 9311
+    matched / 0 known-gap / 0 regressed / 0 skipped in 43 minutes; make test 68 suites, 44,363 assertions; fuzz
+    7,442 (0 oracle failures); bench / build / lint / fmt-check / vet / version-check / dist-check / dup-check exit
+    0; dist stamped 0.9.1; every program builds.
 
 - **Bite 3, P pictures decode: every in-scope Baseline vector bit-exact to JM, every frame.**
   - **Motion vectors** (`src/h264_mb.cyr`, 8.4.1): each partition's vector derived as its mvd is read, from the

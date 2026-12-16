@@ -56,7 +56,7 @@
 #   +200: long_term_reference_flag (IDR)
 #   +208: adaptive_ref_pic_marking_mode_flag (non-IDR reference)
 #   +216: mmco count (operations before the terminating 0)
-#   +224: mmco ops — pointer to count x 4 i64: (operation,
+#   +224: mmco ops — pointer to count x 4 i64 (0 for none): (operation,
 #         difference_of_pic_nums_minus1, long_term_pic_num,
 #         long_term_frame_idx or max_long_term_frame_idx_plus1); 0 if none
 #   +232: cabac_init_idc (0 when absent)
@@ -285,7 +285,7 @@ fn h264_sh_marking(br, sh, idr, max_ref): i64 {
     var e = dr_br_err(br);
     if (e != DR_OK) { return e; }
     if (adaptive == 0) { return DR_OK; }
-    var ops = dr_alloc(H264_SH_MAX_MMCO * 32);
+    var ops = h264_sh_scratch();   # parsed here, copied out at their count below
     if (ops == 0) { return DR_ERR_OOM; }
     var n = 0;
     while (1) {
@@ -328,8 +328,22 @@ fn h264_sh_marking(br, sh, idr, max_ref): i64 {
         n = n + 1;
     }
     store64(sh + 216, n);
-    store64(sh + 224, ops);
+    if (n > 0) {
+        var kept = dr_alloc(n * 32);
+        if (kept == 0) { return DR_ERR_OOM; }
+        dr_copy(kept, ops, n * 32);
+        store64(sh + 224, kept);
+    }
     return DR_OK;
+}
+
+# The scratch the mmco and modification loops parse into (H264_SH_MAX_MMCO * 32 bytes, kept, allocated once): a slice
+# header keeps a copy only of what it codes, so a stream of slices costs no table per slice it does not use (the 0.9.1
+# review measured 1.4 KB a P slice before). 0 on OOM.
+var H264_SH_SCR = 0;
+fn h264_sh_scratch(): i64 {
+    if (H264_SH_SCR == 0) { H264_SH_SCR = dr_alloc_keep(H264_SH_MAX_MMCO * 32); }
+    return H264_SH_SCR;
 }
 
 # Parse slice_header() from `br`, positioned at the header's first bit (the
@@ -397,6 +411,10 @@ fn h264_slice_header_parse(br, nal_type, nal_ref_idc, st, out_err): i64 {
     }
     var e = dr_br_err(br);
     if (e != DR_OK) { return h264_sh_fail(out_err, e); }
+    # an IDR picture is a reference picture whose frame_num is 0: 7.4.1 ("nal_ref_idc shall not be equal to 0 for NAL
+    # units with nal_unit_type equal to 5") and 7.4.3 ("If the current picture is an IDR picture, frame_num shall be
+    # equal to 0"). Without the first, an IDR picture's references would outlive it (it marks nothing: 8.2.5)
+    if (idr && ((nal_ref_idc == 0) || (load64(sh + 40) != 0))) { return h264_sh_fail(out_err, H264_ERR_BAD_SLICE); }
 
     # first_mb_in_slice < PicSizeInMbs, or < PicSizeInMbs / 2 when
     # MbaffFrameFlag (7.4.3). PicHeightInMbs = FrameHeightInMbs / (1 + field).
@@ -483,7 +501,7 @@ fn h264_slice_header_parse(br, nal_type, nal_ref_idc, st, out_err): i64 {
     # frame, 2 * MaxFrameNum for a field (7.4.3).
     var max_pic_num = (1 << log2_mfn) * (1 + field);
     if ((cls != H264_SLICE_I) && (cls != H264_SLICE_SI)) {
-        var ops = dr_alloc(H264_SH_MAX_RPLM * 32);
+        var ops = h264_sh_scratch();   # parsed here, copied out only when a list is modified
         if (ops == 0) { return h264_sh_fail(out_err, DR_ERR_OOM); }
         var any = 0;
         var f0 = h264_tr_flag(br, "ref_pic_list_modification_flag_l0");
@@ -506,7 +524,12 @@ fn h264_slice_header_parse(br, nal_type, nal_ref_idc, st, out_err): i64 {
         }
         e = dr_br_err(br);
         if (e != DR_OK) { return h264_sh_fail(out_err, e); }
-        if (any) { store64(sh + 176, ops); }
+        if (any) {
+            var kept = dr_alloc(H264_SH_MAX_RPLM * 32);
+            if (kept == 0) { return h264_sh_fail(out_err, DR_ERR_OOM); }
+            dr_copy(kept, ops, H264_SH_MAX_RPLM * 32);
+            store64(sh + 176, kept);
+        }
     }
 
     # pred_weight_table() (7.3.3.2).

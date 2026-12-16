@@ -104,9 +104,41 @@ def filter_set(p, q, chromaEdgeFlag, bS, filterOffsetA, filterOffsetB, qPp, qPq)
     return pp, qq, 1
 
 
+def luma4x4BlkIdx(x, y):   # 6.4.13.1
+    return 8 * (y // 8) + 4 * (x // 8) + 2 * ((y % 8) // 4) + ((x % 8) // 4)
+
+
+def bS_luma(W, mbs, xq, yq, xp, yp):
+    """8.7.2.1 for the luma samples q0 at ( xq, yq ) and p0 at ( xp, yp ) of a frame (MbaffFrameFlag 0, so
+    mixedModeEdgeFlag 0), P pictures: an Intra side gives 4 on a macroblock edge and 3 inside one; else 2 when the 4x4
+    luma transform block of p0 or of q0 holds non-zero coefficients (transform_size_8x8_flag 0); else 1 when the
+    partitions of p0 and q0 use different reference PICTURES (NOTE 1: which picture, not which index) — one motion
+    vector each, list 0 — or their vectors differ by 4 or more quarter samples in either component; else 0. The
+    partition holding a sample: its 8x8 quarter's reference picture (ref[ luma8x8BlkIdx ]), its 4x4 block's vector
+    (mv[ luma4x4BlkIdx ]); an inter macroblock's record gives both, and tc[ luma4x4BlkIdx ] its blocks' counts."""
+    mq = (yq // 16) * W + xq // 16
+    mp = (yp // 16) * W + xp // 16
+    mb_edge = mq != mp
+    if not mbs[mq].get('inter') or not mbs[mp].get('inter'):
+        return 4 if mb_edge else 3
+    bq = luma4x4BlkIdx(xq % 16, yq % 16)
+    bp = luma4x4BlkIdx(xp % 16, yp % 16)
+    if mbs[mq]['tc'][bq] != 0 or mbs[mp]['tc'][bp] != 0:
+        return 2
+    rq = mbs[mq]['ref'][2 * ((yq % 16) // 8) + (xq % 16) // 8]
+    rp = mbs[mp]['ref'][2 * ((yp % 16) // 8) + (xp % 16) // 8]
+    if rq != rp:
+        return 1
+    (mxq, myq), (mxp, myp) = mbs[mq]['mv'][bq], mbs[mp]['mv'][bp]
+    if abs(mxq - mxp) >= 4 or abs(myq - myp) >= 4:
+        return 1
+    return 0
+
+
 def deblock_picture(W, H, S, mbs, cqp_cb, cqp_cr):
-    """8.7 on a picture of W x H macroblocks, every one intra: S = [ Y, Cb, Cr ] (lists of rows, modified in place);
-    mbs[ addr ] = dict(slice, idc, offA, offB, qp, pcm) (offA / offB are FilterOffsetA / B: twice the _div2)."""
+    """8.7 on a picture of W x H macroblocks: S = [ Y, Cb, Cr ] (lists of rows, modified in place); mbs[ addr ] =
+    dict(slice, idc, offA, offB, qp, pcm) (offA / offB are FilterOffsetA / B: twice the _div2), Intra unless it has
+    inter True, with tc[ 16 ], ref[ 4 ] and mv[ 16 ] (bS_luma)."""
     def qPz(addr, chroma, iCbCr):   # 8.7.2
         qpy = 0 if mbs[addr]['pcm'] else mbs[addr]['qp']
         if not chroma:
@@ -128,11 +160,15 @@ def deblock_picture(W, H, S, mbs, cqp_cb, cqp_cr):
                 q = [s[yP + dy * (yE + i) - (yE % 2)][xP + xE] for i in range(4)]   # (8-444)
                 p = [s[yP + dy * (yE - i - 1) - (yE % 2)][xP + xE] for i in range(4)]   # (8-445)
                 pz = (xP + xE, yP + dy * (yE - 1) - (yE % 2))
-            # bS (8.7.2.1, intra, frame macroblocks): 4 on a macroblock edge, else 3; a chroma edge takes the bS of the
-            # luma edge holding luma sample ( 2 * x, 2 * y ) of its q0 (8.7.2): for ChromaArrayType 1 a macroblock
-            # edge maps to a macroblock edge, chroma edge 4 to luma edge 8
-            mb_edge = (xE == 0) if verticalEdgeFlag else (yE == 0)
-            bS = 4 if mb_edge else 3
+            # bS (8.7.2.1): luma from q0 and p0's places; a chroma set takes the bS of the luma set of the same
+            # direction holding luma sample ( SubWidthC * x, SubHeightC * y ), ( x, y ) its chroma q0 (8.7.2): that
+            # luma sample is that set's q0, and its p0 the sample before it
+            if not chromaEdgeFlag:
+                xq, yq = (xP + xE, yP + dy * yE)
+                bS = bS_luma(W, mbs, xq, yq, pz[0], pz[1])
+            else:
+                xq, yq = 2 * (xP + xE), 2 * (yP + dy * yE)
+                bS = bS_luma(W, mbs, xq, yq, xq - 1, yq) if verticalEdgeFlag else bS_luma(W, mbs, xq, yq, xq, yq - 1)
             # the macroblocks of p0 and q0 (6.4.1 inverted); filterOffsetA / B are q0's slice's
             unit = 16 if not chromaEdgeFlag else 8
             mb_p = (pz[1] // unit) * W + (pz[0] // unit)
@@ -274,6 +310,49 @@ def answers():
             out.append('    dmb("%s");' % hexmb[i:i + 96])
         out.append('    dpic(%d, %d, %d, %d, %d, %d, %d, %d);' % (W, H, seed, cqp_cb, cqp_cr, digest_of(flat),
                                                                S[0][0][0], S[2][-1][-1]))
+    # P pictures (0.9.1): inter and intra macroblocks, coefficient counts, reference pictures by quarter and vectors
+    # by block straddling the 4-quarter-sample threshold, under their own generator (the answers above unchanged)
+    out.append('    # dmbp(hex per macroblock: slice idc offA+12 offB+12 qp kind (0 Intra_4x4, 1 I_PCM, 2 P), tc[ 16 ],')
+    out.append('    # ref[ 4 ], then mv[ 16 ] x, y each + 128: a byte each), then dpicp(W, H, seed, cqp_cb, cqp_cr, digest,')
+    out.append('    # Y[ 0 ][ 0 ], Cr[ last ][ last ])')
+    rng = random.Random(0x264DEB11)
+    for n in range(24):
+        W, H = rng.choice([(3, 2), (2, 3), (4, 2), (2, 2)])
+        seed = rng.randrange(1, 1 << 30)
+        cqp_cb = rng.randrange(-12, 13)
+        cqp_cr = rng.randrange(-12, 13)
+        nmb = W * H
+        cuts = sorted(rng.sample(range(1, nmb), rng.randrange(0, 2))) if n % 3 == 0 else []
+        mbs = []
+        sl = 0
+        params = {}
+        for a in range(nmb):
+            if a in cuts:
+                sl += 1
+            if sl not in params:
+                params[sl] = (rng.choice([0, 0, 0, 2]), 2 * rng.randrange(-3, 4), 2 * rng.randrange(-3, 4))
+            idc, offA, offB = params[sl]
+            kind = rng.choice([2, 2, 2, 2, 2, 0, 1])
+            m = {'slice': sl, 'idc': idc, 'offA': offA, 'offB': offB, 'qp': rng.randrange(20, 46), 'pcm': kind == 1,
+                 'kind': kind, 'inter': kind == 2, 'tc': [rng.choice([0, 0, 0, 0, 1, 3]) for _ in range(16)],
+                 'ref': [rng.choice([5, 5, 5, 6]) for _ in range(4)], 'mv': [(0, 0)] * 16}
+            base = (rng.randrange(-8, 9), rng.randrange(-8, 9))
+            m['mv'] = [(base[0] + rng.choice([0, 0, 0, 3, 4, -4]), base[1] + rng.choice([0, 0, 0, 3, -3, 4]))
+                       for _ in range(16)]
+            mbs.append(m)
+        S = blocky_planes(W, H, seed)
+        deblock_picture(W, H, S, mbs, cqp_cb, cqp_cr)
+        flat = [v for row in S[0] for v in row] + [v for row in S[1] for v in row] + [v for row in S[2] for v in row]
+        hexmb = ''
+        for m in mbs:
+            hexmb += '%02x%02x%02x%02x%02x%02x' % (m['slice'], m['idc'], m['offA'] + 12, m['offB'] + 12, m['qp'],
+                                                   m['kind'])
+            hexmb += ''.join('%02x' % t for t in m['tc']) + ''.join('%02x' % r for r in m['ref'])
+            hexmb += ''.join('%02x%02x' % (x + 128, y + 128) for (x, y) in m['mv'])
+        for i in range(0, len(hexmb), 96):
+            out.append('    dmbp("%s");' % hexmb[i:i + 96])
+        out.append('    dpicp(%d, %d, %d, %d, %d, %d, %d, %d);' % (W, H, seed, cqp_cb, cqp_cr, digest_of(flat),
+                                                                S[0][0][0], S[2][-1][-1]))
     print('\n'.join(out))
 
 

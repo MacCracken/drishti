@@ -39,12 +39,16 @@
 # proven to come first in the stream's output order (max_num_reorder_frames
 # bounds what the decode never reached; h264_dpb_flush_stopped).
 #
-# MEMORY: the pictures are pooled (src/h264_dpb.cyr), but each NAL unit's RBSP
-# copy, slice header and bit reader, and every SPS / PPS received, are taken
-# from the global allocator and never given back: a long stream grows the
-# process by about its own size (measured by the 0.9.0 review: ~10 KB a pass
-# of an 8.5 KB stream). The decoder's memory bound (ADR 0002's arena) is
-# roadmap.md § 0.9.x, 0.9.3.
+# MEMORY: the pictures are pooled (src/h264_dpb.cyr), and the pictures ready
+# for output that a push still accepts beside are capped (H264_DEC_MAX_READY:
+# a caller must take its output), but each NAL unit's RBSP copy, slice header
+# and bit reader, and every SPS / PPS received, are taken from the global
+# allocator and never given back. Measured at the 0.9.1 cut on 8,000 one-
+# macroblock P pictures: about 26 bytes a picture (0.5 KB before the cut's
+# repair, which keeps a slice's list modifications only when it codes some,
+# 1 KB then, and its mmco operations at 32 bytes each). A hostile stream of
+# tiny slices still grows the process without bound; the decoder's memory
+# bound (ADR 0002's arena) is roadmap.md § 0.9.x, 0.9.3.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/h264_trace.cyr,
@@ -81,6 +85,7 @@ enum H264Refuse {
     H264_REFUSE_DATA_PARTITION = 9;    # slice data partitions A / B / C (Extended)
     H264_REFUSE_NOT_YET        = 10;   # in scope, not built yet (roadmap.md § 0.9.x)
     H264_DEC_SIZE = 72;   # bytes
+    H264_DEC_MAX_READY = 64;   # pictures ready for output that a push still accepts beside (h264_decoder_push)
 }
 
 fn h264_refusal_name(r): i64 {
@@ -178,6 +183,11 @@ fn h264_dec_scope(sps, pps, sh): i64 {
 fn h264_decoder_push(d, nal, len): i64 {
     var err = load64(d + 8);
     if (err != DR_OK) { return err; }
+    # pictures ready and not taken are the caller's to take: past H264_DEC_MAX_READY the decoder stops (DR_ERR_OVERSIZE)
+    # rather than hold every picture of a stream
+    if (h264_dpb_count(load64(d + 56), H264_SLOT_READY) >= H264_DEC_MAX_READY) {
+        return h264_dec_fail(d, DR_ERR_OVERSIZE);
+    }
     store64(d + 24, load64(d + 24) + 1);
     h264_dpb_set_stop(load64(d + 56), 0, 0);   # a unit that fails before a slice header leaves the stop unknown
     var ref_idc = 0;
@@ -267,7 +277,9 @@ fn h264_decoder_push(d, nal, len): i64 {
 
 # The reference pictures of slice sh for its macroblocks: a P slice's RefPicList0 (8.2.4, src/h264_dpb.cyr) as
 # (picture id, DrFrame) pairs, id -1 for "no reference picture" (a "non-existing" frame's DrFrame is 0); an I slice
-# none. Returns DR_OK or H264_ERR_BAD_REF.
+# none. A reference frame whose size is not the picture's fails (a reference cannot outlive an IDR picture, and only
+# an IDR picture changes the size; this keeps the prediction inside every frame it reads whatever else holds).
+# Returns DR_OK or H264_ERR_BAD_REF.
 fn h264_dec_slice_refs(d, sh): i64 {
     var pic = load64(d + 48);
     if (h264_sh_type(sh) != H264_SLICE_P) {
@@ -285,8 +297,15 @@ fn h264_dec_slice_refs(d, sh): i64 {
         store64(refs + (i * 16), 0 - 1);
         store64(refs + (i * 16) + 8, 0);
         if (e >= 0) {
+            var rf = h264_dpb_slot_frame(dpb, e);
+            var cf = h264_dpb_cur_frame(dpb);
+            if ((rf != 0) && (cf != 0)) {
+                if ((dr_frame_width(rf) != dr_frame_width(cf)) || (dr_frame_height(rf) != dr_frame_height(cf))) {
+                    return H264_ERR_BAD_REF;
+                }
+            }
             store64(refs + (i * 16), h264_dpb_slot_id(dpb, e));
-            store64(refs + (i * 16) + 8, h264_dpb_slot_frame(dpb, e));
+            store64(refs + (i * 16) + 8, rf);
         }
         i = i + 1;
     }
@@ -358,11 +377,14 @@ fn h264_decoder_output(d): i64 { return h264_dpb_output(load64(d + 56)); }
 fn h264_decoder_output_poc(d): i64 { return h264_dpb_out_poc(load64(d + 56)); }
 
 # End of the stream: the picture being decoded finishes (it must be whole), and every picture waiting for output
-# becomes ready (take them with h264_decoder_output). After a refusal or a failure the unfinished picture is
-# dropped instead, and of the pictures decoded whole before it only those PROVEN to come first in the stream's
-# output order are released (h264_dpb_flush_stopped's sound rule, max_num_reorder_frames). Returns DR_OK, the
-# decoder's sticky error, or H264_ERR_MISSING_MB for a last picture that is not whole (which then sticks; the
-# stream has ended, so every whole picture is released).
+# becomes ready (take them with h264_decoder_output). After a refusal or a failure BEFORE the flush the unfinished
+# picture is dropped instead, and of the pictures decoded whole before it only those PROVEN to come first in the
+# stream's output order are released (h264_dpb_flush_stopped's sound rule, max_num_reorder_frames: a picture the
+# decode never reached could come before the rest; note that such a picture could also be an IDR picture with
+# no_output_of_prior_pics_flag, which would have dropped what this releases). Returns DR_OK, the decoder's sticky
+# error, or the flush's own: H264_ERR_MISSING_MB for a last picture that is not whole, H264_ERR_BAD_REF for one
+# whose marking fails; either sticks, the picture is dropped, and as the stream has ended (no picture can come
+# after) every whole picture is released.
 fn h264_decoder_flush(d): i64 { return h264_dec_flush(d, 1); }
 
 # h264_decoder_flush with the stop rule chosen: `sound` 0 releases, after a stop, every whole picture shown before
@@ -370,6 +392,7 @@ fn h264_decoder_flush(d): i64 { return h264_dec_flush(d, 1); }
 # such picture against JM's frame at its place (programs/h264-conformance.cyr); a player wants h264_decoder_flush.
 fn h264_dec_flush(d, sound): i64 {
     var dpb = load64(d + 56);
+    var stopped = load64(d + 8) != DR_OK;   # a stop before the end of the stream
     if (h264_dpb_has_cur(dpb)) {
         if ((load64(d + 8) == DR_OK) && h264_pic_complete(load64(d + 48))) {
             h264_dec_finish(d, load64(d + 40));
@@ -378,16 +401,21 @@ fn h264_dec_flush(d, sound): i64 {
             if (load64(d + 8) == DR_OK) { h264_dec_fail(d, H264_ERR_MISSING_MB); }
         }
     }
-    # a stop before the end, or the last picture's marking failing (H264_ERR_BAD_REF): the stop rule
-    if (load64(d + 8) != DR_OK) { h264_dpb_flush_stopped(dpb, sound); } else { h264_dpb_flush(dpb); }
+    # a stop before the end: the stop rule; the end itself (the last picture whole, incomplete or failing its
+    # marking): every whole picture, as nothing comes after
+    if (stopped) { h264_dpb_flush_stopped(dpb, sound); } else { h264_dpb_flush(dpb); }
     return load64(d + 8);
 }
 
 fn h264_decoder_pic(d): i64 { return load64(d + 48); }
 
-# Push every NAL unit of an Annex-B byte stream buf[0..len) in order. Returns
-# DR_OK, the scan's error, or the decoder's sticky error.
-fn h264_decoder_push_annexb(d, buf, len): i64 {
+# Push the NAL units of an Annex-B byte stream buf[0..len) in order until one leaves a picture ready for output, or
+# the buffer ends: *out_used is the bytes pushed, so the caller takes its pictures (h264_decoder_output) and resumes
+# at buf + *out_used (len once the buffer is done, or after an error). A picture P_Skip codes can cost a few bytes, so
+# a whole stream pushed at once would hold every picture until the call returned (the 0.9.1 review: 1.2 GB from a
+# 10 KB stream). Returns DR_OK, the scan's error, or the decoder's sticky error.
+fn h264_decoder_push_annexb(d, buf, len, out_used): i64 {
+    store64(out_used, len);
     var s = h264_scan_init(buf, len);
     if (s == 0) { return h264_dec_fail(d, DR_ERR_OOM); }
     while (1) {
@@ -398,6 +426,10 @@ fn h264_decoder_push_annexb(d, buf, len): i64 {
         if (rc != DR_OK) { return h264_dec_fail(d, rc); }
         rc = h264_decoder_push(d, nal, nsize);
         if (rc != DR_OK) { return rc; }
+        if (h264_dpb_count(load64(d + 56), H264_SLOT_READY) > 0) {
+            store64(out_used, (nal + nsize) - buf);
+            return DR_OK;
+        }
     }
     return DR_OK;
 }
