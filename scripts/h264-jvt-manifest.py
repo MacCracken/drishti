@@ -66,8 +66,11 @@ MANUAL = {
         # the alpha stream's trace is of the stream BEFORE its SPS was patched (profile 77 -> 100): not usable
         'extra': [('alpha', 'alphaconformanceG/test7a43.264patched', 'alphaconformanceG/test7a43.yuv', '-',
                    960, 544, 'chroma-format'),
-                  ('combined', 'alphaconformanceG/alphaconformanceG.264', '-', '-', 960, 544,
-                   'in (the primary pictures; their auxiliary pictures are ignored, 7.4.1.2.3)')]},
+                  # the combined stream's PRIMARY pictures are the foreground stream's: ffmpeg's decode of it is a byte
+                  # prefix of test8b43.yuv (its first 40 frames of 43; checked 0.9.0 bite 4), so JM's foreground YUV
+                  # judges them frame by frame
+                  ('combined', 'alphaconformanceG/alphaconformanceG.264', 'alphaconformanceG/test8b43.yuv', '-', 960,
+                   544, 'in (the primary pictures; their auxiliary pictures are ignored, 7.4.1.2.3)')]},
 }
 
 

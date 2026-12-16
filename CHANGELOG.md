@@ -13,6 +13,43 @@ SP / SI slices, data partitioning); encode is Constrained Baseline. The user's b
 batches, two dozen at most. The plan is `docs/development/roadmap.md` § 0.9.x; 0.9.0's outcome is CAVLC I slices
 decoding bit-exact on the gate. Bites, newest first:
 
+- **Bite 4, the deblocking filter: every CAVLC intra picture in scope decodes bit-exact to JM.**
+  - **`src/h264_deblock.cyr`** (new): the deblocking filter of a picture of intra macroblocks (8.7), run once the
+    picture is whole: macroblocks in address order, the luma edges 0 / 4 / 8 / 12 vertical then horizontal, Cb and
+    Cr edges 0 / 4; `disable_deblocking_filter_idc` 1 (nothing of the macroblock) and 2 (no edge shared with another
+    slice); the eight samples across an edge (8.7.1); bS 4 on a macroblock edge and 3 inside (8.7.2.1 for intra
+    macroblocks; a chroma edge takes its luma edge's); qPav, FilterOffsetA / B of q0's slice, I_PCM's QP 0 and
+    chroma's QPC (8.7.2, 8.7.2.2); Tables 8-16 / 8-17; the filters of 8.7.2.3 (bS < 4) and 8.7.2.4 (bS 4). Each
+    macroblock record keeps its slice's idc and offsets. The decoder no longer refuses a slice with the filter on.
+  - **Output after a stop:** a decode that stops (a refusal, a failure) now releases only the waiting pictures that
+    precede, in output order, the picture it stopped at (`h264_dpb_flush_stopped`): all at an IDR picture or an mmco
+    5, none at an IDR picture with `no_output_of_prior_pics_flag` or where the stop's picture is unknown or
+    field-coded. The gate found why: CVWP2_TOSHIBA_E and CVWP3_TOSHIBA_E code two pictures after their IDR picture
+    that are SHOWN before it (POC -4 and -2); flushing everything released the IDR picture as frame 0, bit-exact
+    but out of its place.
+  - **The reference port** `scripts/refs/h264_deblock_ref.py` (new): 8.7 spec-literal for intra pictures, Tables
+    8-16 / 8-17 read from the rendered page (images, lost from the PDF's text layer); 357 known answers: 320 sets of
+    samples across an edge, the tables entry by entry, and 32 whole pictures (slices with idc 0 / 1 / 2 and their own
+    offsets, I_PCM, eight with a slice starting mid-row at idc 2).
+  - **The gate:** BA1_Sony_D, BAMQ1_JVC_C, BASQP1_Sony_C and SVA_BA1_B now decode every frame bit-exact to JM, and
+    38 more vectors their leading intra pictures (CI1_FT_B two; alphaconformanceG's combined stream judged against
+    its foreground YUV, of which ffmpeg's decode of it is a byte prefix). Every in-scope vector still refused before
+    a picture needs CABAC (0.9.2) or the 8x8 transform (0.9.3), or shows inter pictures first (CVWP2 / CVWP3): 0.9.0's
+    outcome holds on the corpus. The seven generated cases with the filter on (default, QP 45, offsets -3:2, four
+    slices, cropping, odd size, openh264) decode, all matching ffmpeg and openh264.
+  - **Tests:** `tests/h264_deblock.tcyr` (new; the port's 357 answers, the tables by absolute index, OOM);
+    `tests/h264_dec.tcyr` gains a second real x264 stream with the filter ON (ffmpeg's decode without the filter
+    differs in 790 of its 2,880 samples, and openh264's matches ffmpeg's), the stop rule's cases (a leading picture,
+    a stop inside a picture, at an IDR picture with and without `no_output_of_prior_pics_flag`, at an mmco 5, at no
+    picture, at a field-coded picture), FilterOffsetA / B doubled into the record, and the OOM sweep over both
+    streams; `tests/families.fcyr`'s reach re-based (the deblocked seed decodes: 276 pictures out). 45 mutants: 44
+    killed, and one exposed a branch no stream can reach (a stop inside an mmco 5 picture, whose start already
+    released everything), removed; the first run's seven other survivors each earned a witness.
+  - **The gate on the bite:** `make conformance-h264` 528 matched / 0 / 0 in 9.5 minutes (decode 206, fftrace 205,
+    gen 14, trace 103); make test 68 suites, 43,978 assertions; fuzz 7,442 (276 pictures out of 55,200 mutated
+    inputs, 0 oracle failures); build / lint / fmt-check / vet / version-check / dist-check / dup-check exit 0; dist
+    regenerated; every program builds.
+
 - **Bite 3, first pixels: intra reconstruction, picture order and cropped output, bit-exact to JM.**
   - **`src/h264_recon.cyr`** (new): one I macroblock reconstructed as the parse leaves it — Intra_4x4 block by
     block (8.3.1.2: the 13 neighbours, the substitution of p[ 3, -1 ], the nine modes), Intra_16x16 (8.3.3), chroma

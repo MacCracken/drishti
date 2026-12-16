@@ -1,0 +1,630 @@
+# tests/h264_deblock.tcyr — the H.264 deblocking filter (src/h264_deblock.cyr),
+# 0.9.0 bite 4, held to the spec-literal port scripts/refs/h264_deblock_ref.py
+# --answers (Tables 8-16 and 8-17 read from the rendered page): 320 sets of
+# samples across an edge through 8.7.2 (every bS, luma and chroma, the
+# offsets, a step between the QPs either side, slopes inside and outside beta,
+# the extremes for Clip1), each answer filterSamplesFlag and the six samples
+# out; every entry of the two tables; and 32 whole pictures of intra
+# macroblocks (2 x 3 up to 4 x 2, blocky so edges filter, I_PCM macroblocks,
+# one to three slices each with its own disable_deblocking_filter_idc 0 / 1 /
+# 2 and offsets — eight with every slice at idc 2 and one starting mid-row —
+# Cb and Cr QP offsets apart), each checked whole through a digest and two
+# samples. Then the tables by absolute index and their OOM.
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 8.7, 8.7.1, 8.7.2, 8.7.2.1 - 8.7.2.4,
+# Tables 8-16 / 8-17, 7.4.3 (FilterOffsetA / B), 8.5.8 (QPC).
+include "src/main.cyr"
+
+var Kat_Bad = 0;
+var Kat_N = 0;
+
+fn kat_hex(c): i64 {
+    if ((c >= 48) && (c <= 57)) { return c - 48; }
+    return c - 87;
+}
+fn kat_byte(hex, i): i64 { return (kat_hex(load8(hex + (2 * i))) << 4) + kat_hex(load8(hex + (2 * i) + 1)); }
+fn kat_note(ok, what, hex): i64 {
+    if (ok == 0) {
+        Kat_Bad = Kat_Bad + 1;
+        if (Kat_Bad <= 8) {
+            print("  kat mismatch: ", 16);
+            print(what, strlen(what));
+            print(" ", 1);
+            print(hex, strlen(hex));
+            print("\n", 1);
+        }
+    }
+    Kat_N = Kat_N + 1;
+    return 0;
+}
+
+# one set across an edge: p0..p3 q0..q3 in, filterSamplesFlag and p'0..2 q'0..2 out
+fn fset(hex, chroma, bs, offa, offb, qpp, qpq, flag, want): i64 {
+    var s = alloc(64);
+    var i = 0;
+    while (i < 8) { store64(s + (i * 8), kat_byte(hex, i)); i = i + 1; }
+    var got = h264_db_filter(s, chroma, bs, offa, offb, qpp, qpq);
+    var ok = 1;
+    if (got != flag) { ok = 0; }
+    i = 0;
+    while (i < 3) {
+        if (load64(s + (i * 8)) != kat_byte(want, i)) { ok = 0; }
+        if (load64(s + 32 + (i * 8)) != kat_byte(want, 3 + i)) { ok = 0; }
+        i = i + 1;
+    }
+    return kat_note(ok, "fset", hex);
+}
+
+# one of Tables 8-16 / 8-17 whole, every entry by its absolute index (0 alpha', 1 beta', 2..4 tC0' for bS 1..3)
+fn dtab(k, hex): i64 {
+    var ok = 1;
+    var i = 0;
+    while (i < 52) {
+        if (load64(H264_DB_TAB + (k * 416) + (i * 8)) != kat_byte(hex, i)) { ok = 0; }
+        i = i + 1;
+    }
+    return kat_note(ok, "dtab", hex);
+}
+
+# A Baseline SPS of (w_m1 + 1) x (h_m1 + 1) macroblocks (level 30, poc type 2, no cropping, no VUI), parsed.
+fn fx_sps_wh(w_m1, h_m1): i64 {
+    var bw = dr_bw_init(64);
+    dr_bw_put_bits(bw, 66, 8);        # profile_idc
+    dr_bw_put_bits(bw, 0, 8);         # constraint flags, reserved bits
+    dr_bw_put_bits(bw, 30, 8);        # level_idc
+    dr_ue_write(bw, 0);               # seq_parameter_set_id
+    dr_ue_write(bw, 0);               # log2_max_frame_num_minus4
+    dr_ue_write(bw, 2);               # pic_order_cnt_type
+    dr_ue_write(bw, 1);               # max_num_ref_frames
+    dr_bw_put_bit(bw, 0);             # gaps_in_frame_num_value_allowed_flag
+    dr_ue_write(bw, w_m1);            # pic_width_in_mbs_minus1
+    dr_ue_write(bw, h_m1);            # pic_height_in_map_units_minus1
+    dr_bw_put_bit(bw, 1);             # frame_mbs_only_flag
+    dr_bw_put_bit(bw, 1);             # direct_8x8_inference_flag
+    dr_bw_put_bit(bw, 0);             # frame_cropping_flag
+    dr_bw_put_bit(bw, 0);             # vui_parameters_present_flag
+    dr_bw_put_bit(bw, 1);             # rbsp_stop_one_bit
+    var n = dr_bw_flush(bw);
+    var e = 0;
+    return h264_sps_parse(dr_bw_buf(bw), n, &e);
+}
+
+# A whole picture (h264_deblock_ref.py blocky_planes / deblock_picture): W x H macroblocks, each plane from the LCG
+# x = ( x * 1103515245 + 12345 ) & 0x7fffffff — first a base per 4x4 block (( x >> 16 ) & 255, blocks in raster
+# order), then each sample, in raster order, its block's base + ( ( x >> 16 ) % 7 ) - 3, clipped — the records set
+# as the parse leaves them (slice, kind I_PCM or Intra_4x4, QPY, the slice's idc and FilterOffsetA / B), deblocked.
+var Db_Mb = 0;     # the pending macroblock bytes (dmb): [ 96 ] bytes, 6 a macroblock
+var Db_MbN = 0;
+fn dmb(hex): i64 {
+    if (Db_Mb == 0) { Db_Mb = alloc(96); }
+    var n = strlen(hex) / 2;
+    var i = 0;
+    while (i < n) { store8(Db_Mb + Db_MbN + i, kat_byte(hex, i)); i = i + 1; }
+    Db_MbN = Db_MbN + n;
+    return 0;
+}
+fn dpic(w, h, seed, cqp_cb, cqp_cr, digest, y00, crlast): i64 {
+    var p = h264_pic_new();
+    h264_pic_begin(p, fx_sps_wh(w - 1, h - 1));
+    var e = 0;
+    var f = dr_frame_new(w * 16, h * 16, 3, 1, 1, 8, 0, &e);
+    h264_pic_set_frame(p, f, cqp_cb, cqp_cr);
+    var x = seed;
+    var pl = 0;
+    var bases = alloc(64 * 48 * 8);
+    while (pl < 3) {
+        var pw = w * 16;
+        var ph = h * 16;
+        if (pl > 0) { pw = w * 8; ph = h * 8; }
+        var nb = (pw / 4) * (ph / 4);
+        var b = 0;
+        while (b < nb) {
+            x = ((x * 1103515245) + 12345) & 2147483647;
+            store64(bases + (b * 8), (x >> 16) & 255);
+            b = b + 1;
+        }
+        var yy = 0;
+        while (yy < ph) {
+            var xx = 0;
+            while (xx < pw) {
+                x = ((x * 1103515245) + 12345) & 2147483647;
+                var base = load64(bases + ((((yy / 4) * (pw / 4)) + (xx / 4)) * 8));
+                dr_frame_set(f, pl, xx, yy, dr_clip1(base + ((x >> 16) % 7) - 3, 8));
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+        pl = pl + 1;
+    }
+    var a = 0;
+    while (a < (w * h)) {
+        var m = Db_Mb + (a * 6);
+        var mb = h264_pic_mb(p, a);
+        store64(mb, load8(m));                                   # slice
+        store64(mb + H264_MB_DB_IDC, load8(m + 1));              # disable_deblocking_filter_idc
+        store64(mb + H264_MB_DB_OFFA, load8(m + 2) - 12);        # FilterOffsetA
+        store64(mb + H264_MB_DB_OFFB, load8(m + 3) - 12);        # FilterOffsetB
+        store64(mb + 40, load8(m + 4));                          # QPY
+        store64(mb + 8, H264_MB_I4X4);
+        if (load8(m + 5) != 0) { store64(mb + 8, H264_MB_PCM); }
+        a = a + 1;
+    }
+    Db_MbN = 0;
+    h264_deblock_picture(p, f);
+    var out = alloc(((w * h * 256) + (w * h * 128)) * 8);
+    var k = 0;
+    pl = 0;
+    while (pl < 3) {
+        var qw = w * 16;
+        var qh = h * 16;
+        if (pl > 0) { qw = w * 8; qh = h * 8; }
+        var y2 = 0;
+        while (y2 < qh) {
+            var x2 = 0;
+            while (x2 < qw) { store64(out + (k * 8), dr_frame_get(f, pl, x2, y2)); k = k + 1; x2 = x2 + 1; }
+            y2 = y2 + 1;
+        }
+        pl = pl + 1;
+    }
+    var d = 0;
+    var i = 0;
+    while (i < k) {
+        d = ((d * 31) + (load64(out + (i * 8)) & 65535) + i) % 2147483648;
+        i = i + 1;
+    }
+    var ok = 1;
+    if ((d != digest) || (load64(out) != y00) || (load64(out + ((k - 1) * 8)) != crlast)) { ok = 0; }
+    return kat_note(ok, "dpic", "-");
+}
+
+fn test_deblock_oom() {
+    # the tables are built once: a failure on either allocation leaves nothing built, and a later call builds them
+    dr_alloc_fail_at(1);
+    assert_eq(h264_db_init(), DR_ERR_OOM, "the tables' allocation fails: OOM");
+    dr_alloc_fail_at(2);
+    assert_eq(h264_db_init(), DR_ERR_OOM, "the sample set's allocation fails: OOM");
+    dr_alloc_fail_at(0);
+    assert_eq(H264_DB_TAB, 0, "nothing built after a failure");
+    assert_eq(h264_db_init(), DR_OK, "built");
+    assert_eq(h264_recon_init(), DR_OK, "QPC's table built");
+    return 0;
+}
+
+fn test_deblock_kats() {
+    # h264_deblock_ref.py --answers: fset(hex p0..p3 q0..q3, chroma, bS, offA, offB, qPp, qPq,
+    # filterSamplesFlag, hex p'0..2 q'0..2)
+    fset("d9dbdddcebebebeb", 0, 1, -12, -10, 28, 34, 0, "d9dbddebebeb");
+    fset("c6c7cac4dddee1da", 1, 1, 6, 4, 23, 17, 0, "c6c7cadddee1");
+    fset("ff00ffffdedde4e3", 0, 2, -2, -10, 28, 22, 0, "ff00ffdedde4");
+    fset("ffff00003d3b3d37", 1, 2, -12, 10, 34, 38, 0, "ffff003d3b3d");
+    fset("4d5049545d5f5955", 0, 3, -10, 4, 20, 15, 0, "4d50495d5f59");
+    fset("221f1e123933394a", 1, 3, 4, 0, 4, 5, 0, "221f1e393339");
+    fset("5c5b5d5c84848584", 0, 4, -6, 6, 44, 38, 1, "665b5d7a8485");
+    fset("555e67337a716f5e", 1, 4, 12, 8, 23, 26, 0, "555e677a716f");
+    fset("ffff000007090006", 0, 1, -4, -10, 7, 6, 0, "ffff00070900");
+    fset("d9d9d7d7b6b8b3b3", 1, 1, 12, 4, 26, 28, 1, "d5d9d7bab8b3");
+    fset("868588869a9c98a0", 0, 2, -10, 6, 43, 44, 1, "8a8788969a98");
+    fset("c8bccedab9bba7c1", 1, 2, 6, -6, 14, 14, 0, "c8bcceb9bba7");
+    fset("ff0000002c2e2a28", 0, 3, -4, 10, 27, 28, 0, "ff00002c2e2a");
+    fset("2121201c06070803", 1, 3, -8, -10, 7, 13, 0, "212120060708");
+    fset("aaa2aa9ea6a6ab97", 0, 4, -10, -8, 43, 47, 1, "a7a7a6a7a8a5");
+    fset("8c8d8e8e65646861", 1, 4, 10, 2, 41, 39, 1, "838d8e6f6468");
+    fset("fcf5fce1fff8ffff", 0, 1, -6, 6, 24, 19, 0, "fcf5fcfff8ff");
+    fset("2f30303047474749", 1, 1, 10, 4, 43, 40, 1, "3830303e4747");
+    fset("000000001c1c171a", 0, 2, 4, -8, 10, 7, 0, "0000001c1c17");
+    fset("5f5f6159433f4b52", 1, 2, 6, 2, 10, 16, 0, "5f5f61433f4b");
+    fset("919594906b6b6b65", 0, 3, 0, 8, 46, 51, 1, "83899479746b");
+    fset("10100f101a1c1b1c", 1, 3, -6, -10, 35, 37, 1, "13100f171c1b");
+    fset("0000000053535454", 0, 4, 2, 8, 37, 37, 0, "000000535354");
+    fset("858589896c6c6b6a", 1, 4, -10, 12, 42, 47, 1, "7f8589726c6b");
+    fset("cccbcacad6d6d6d7", 0, 1, -12, 8, 33, 30, 0, "cccbcad6d6d6");
+    fset("181b191e22212922", 1, 1, -12, 8, 11, 15, 0, "181b19222129");
+    fset("66685e6c8b8f8885", 0, 2, 10, 6, 43, 39, 1, "746b5e7d8088");
+    fset("191918171b1d1b1b", 1, 2, -2, -12, 30, 30, 0, "1919181b1d1b");
+    fset("8d8b8d8b72737270", 0, 3, -4, -8, 36, 32, 0, "8d8b8d727372");
+    fset("cfc7c4ecbbb9abdd", 1, 3, 10, -2, 4, 0, 0, "cfc7c4bbb9ab");
+    fset("61645e637d7b7b83", 0, 4, 6, -4, 8, 13, 0, "61645e7d7b7b");
+    fset("3f472a3e4a464e29", 1, 4, 4, 6, 18, 18, 0, "3f472a4a464e");
+    fset("636264676c6e6f6f", 0, 1, -4, -6, 39, 44, 1, "666564696b6f");
+    fset("484b424b54525057", 1, 1, 12, -4, 6, 5, 0, "484b42545250");
+    fset("2f30282f272b2e2a", 0, 2, 2, -4, 12, 8, 0, "2f3028272b2e");
+    fset("1716161604040304", 1, 2, -12, 2, 7, 13, 0, "171616040403");
+    fset("00ffffffcfd4cec6", 0, 3, -10, 6, 17, 19, 0, "00ffffcfd4ce");
+    fset("898a898ba5a6a5a5", 1, 3, -6, -4, 27, 23, 0, "898a89a5a6a5");
+    fset("353339304b4b474f", 0, 4, 2, -12, 32, 27, 0, "3533394b4b47");
+    fset("9e9ba195adadaea3", 1, 4, 6, -2, 30, 34, 1, "a09ba1a9adae");
+    fset("8688868683828284", 0, 1, -8, -6, 25, 20, 0, "868886838282");
+    fset("6a6c6b5943423c3f", 1, 1, 6, -8, 19, 24, 0, "6a6c6b43423c");
+    fset("a6a7a7a394969795", 0, 2, -4, -4, 16, 11, 0, "a6a7a7949697");
+    fset("747378765458585b", 1, 2, 10, -6, 13, 11, 0, "747378545858");
+    fset("e2dfe1e3d0cfcedf", 0, 3, -4, -8, 47, 51, 1, "dbdde1d7d3ce");
+    fset("0000000100000000", 1, 3, -4, -8, 18, 23, 0, "000000000000");
+    fset("0f041f0d09000024", 0, 4, 8, 8, 40, 36, 1, "06041f07060c");
+    fset("fcfefcfcd7d7d8d8", 1, 4, -10, 6, 16, 12, 0, "fcfefcd7d7d8");
+    fset("b3afb0b48e8d988e", 0, 1, -10, 6, 1, 6, 0, "b3afb08e8d98");
+    fset("0000ff00797a7676", 1, 1, -2, 12, 34, 30, 0, "0000ff797a76");
+    fset("978f9588b1b0a9b2", 0, 2, -2, 4, 40, 40, 1, "9d9395abaca9");
+    fset("87858c8f65696667", 1, 2, 0, -8, 1, 2, 0, "87858c656966");
+    fset("6b6c6a6780817d7f", 0, 3, 12, -4, 47, 44, 1, "73706a78797d");
+    fset("3636353417191718", 1, 3, 8, -8, 39, 39, 1, "2a3635231917");
+    fset("191b1a1b21212121", 0, 4, 4, 8, 31, 30, 1, "1d1c1b1e1f20");
+    fset("4645464147464649", 1, 4, -12, 2, 19, 24, 0, "464546474646");
+    fset("7f778482695c5272", 0, 1, 12, 0, 28, 34, 0, "7f7784695c52");
+    fset("100c050017151605", 1, 1, -2, -12, 28, 23, 0, "100c05171516");
+    fset("a59f9da0b1b8a4c0", 0, 2, -10, 12, 36, 35, 1, "a8a09daeb7a4");
+    fset("443f452938394040", 1, 2, -12, -4, 50, 49, 1, "3f3f453d3940");
+    fset("c3c3c5c8eaedebe9", 0, 3, -10, 12, 44, 49, 1, "cac8c5e3e8eb");
+    fset("0000ffff7e7c7d7c", 1, 3, -6, 2, 17, 17, 0, "0000ff7e7c7d");
+    fset("383a343c3e3d424e", 0, 4, 2, -10, 50, 51, 1, "3a39393c3d43");
+    fset("b8b6b7b7dddddbdc", 1, 4, -12, -8, 21, 26, 0, "b8b6b7dddddb");
+    fset("817f817f77777675", 0, 1, 12, -10, 43, 40, 1, "7d7e817b7976");
+    fset("f1eeffdeffffffff", 1, 1, 10, -12, 10, 15, 0, "f1eeffffffff");
+    fset("dddce3e5c9cdc2ce", 0, 2, -2, -6, 17, 23, 0, "dddce3c9cdc2");
+    fset("242428292b2e2b30", 1, 2, 0, -10, 26, 27, 0, "2424282b2e2b");
+    fset("18181a1801000000", 0, 3, -4, 2, 19, 23, 0, "18181a010000");
+    fset("9e9d9c99a7a5a8a8", 1, 3, -12, -8, 41, 38, 1, "a19d9ca4a5a8");
+    fset("dfdfdedce0dee0e2", 0, 4, 6, 12, 48, 42, 1, "dfdfdedfdfe0");
+    fset("222421254644483e", 1, 4, 12, 4, 45, 48, 1, "2c24213d4448");
+    fset("ff00ffff01010002", 0, 1, 12, -2, 30, 27, 0, "ff00ff010100");
+    fset("1a1a181435332f36", 1, 1, 10, -4, 3, 3, 0, "1a1a1835332f");
+    fset("55546779463f3269", 0, 2, -6, 12, 50, 46, 1, "5054674b3f32");
+    fset("414041405d5d5f5f", 1, 2, -12, -8, 13, 17, 0, "4140415d5d5f");
+    fset("42463d3d3c3d4238", 0, 3, -2, 8, 41, 44, 1, "403e3d3e4042");
+    fset("99989994aeacacac", 1, 3, 0, 0, 50, 50, 1, "a19899a6acac");
+    fset("3b3a3c391b1b1c1c", 0, 4, 0, -6, 7, 5, 0, "3b3a3c1b1b1c");
+    fset("ffffffff4746424a", 1, 4, -2, 0, 4, 7, 0, "ffffff474642");
+    fset("0f100f10080a080a", 0, 1, -12, -2, 14, 8, 0, "0f100f080a08");
+    fset("8f928c88a4a4a7af", 1, 1, -6, 0, 27, 24, 0, "8f928ca4a4a7");
+    fset("daded5e4eaecf2ea", 0, 2, -10, -2, 43, 46, 1, "dfdbd5e5eaf2");
+    fset("1a1224320f1c0700", 1, 2, 4, -8, 15, 17, 0, "1a12240f1c07");
+    fset("767779738b8c8a8b", 0, 3, -2, 0, 17, 16, 0, "7677798b8c8a");
+    fset("f7fbf8faffffffff", 1, 3, 0, 8, 3, 5, 0, "f7fbf8ffffff");
+    fset("000000ff33333131", 0, 4, -12, 0, 37, 37, 0, "000000333331");
+    fset("ff00ff00716f726e", 1, 4, 4, -10, 5, 2, 0, "ff00ff716f72");
+    fset("0000fffffefffffb", 0, 1, 10, -4, 32, 31, 0, "0000fffeffff");
+    fset("dedbd5e2c5c1c4b5", 1, 1, 12, -2, 41, 46, 1, "d5dbd5cec1c4");
+    fset("0000ffff98989797", 0, 2, -2, -8, 16, 13, 0, "0000ff989897");
+    fset("d0d4d7e4c6c0cdbf", 1, 2, 4, 4, 34, 29, 1, "ced4d7c8c0cd");
+    fset("d6dcdec7d0d1d1bf", 0, 3, -8, -6, 18, 24, 0, "d6dcded0d1d1");
+    fset("414141424d4d4b4f", 1, 3, 12, 4, 5, 10, 0, "4141414d4d4b");
+    fset("0000ffff696a6674", 0, 4, -4, 10, 39, 43, 0, "0000ff696a66");
+    fset("3332382d39393c3d", 1, 4, 2, -12, 41, 45, 1, "34323837393c");
+    fset("b9b8b9ba93919192", 0, 1, 8, -10, 14, 19, 0, "b9b8b9939191");
+    fset("c7cccbd7bab5bbbe", 1, 1, 2, -8, 33, 33, 0, "c7cccbbab5bb");
+    fset("fffffafaffffffff", 0, 2, -4, -2, 11, 10, 0, "fffffaffffff");
+    fset("8082817e7a7c7b7a", 1, 2, 12, 2, 43, 41, 1, "7e82817c7c7b");
+    fset("e0deecf4fcf7fcff", 0, 3, 10, -2, 6, 11, 0, "e0deecfcf7fc");
+    fset("ccc6c2d4adadbbc6", 1, 3, -6, 10, 47, 51, 1, "c1c6c2b8adbb");
+    fset("f0eef2f1e4e4e6e8", 0, 4, -2, 8, 12, 13, 0, "f0eef2e4e4e6");
+    fset("00fffffff8fcfcf4", 1, 4, 4, -6, 28, 26, 0, "00fffff8fcfc");
+    fset("999998938f93928a", 0, 1, -4, -4, 51, 48, 1, "959698939392");
+    fset("938ca2aabab7bab4", 1, 1, 8, -10, 44, 46, 1, "a18ca2acb7ba");
+    fset("ced1c8c6babbb9b1", 0, 2, 12, 12, 1, 1, 0, "ced1c8babbb9");
+    fset("a9a7a8a7aeafafae", 1, 2, 12, -6, 7, 9, 0, "a9a7a8aeafaf");
+    fset("c1c1c0c0a2a3a1a3", 0, 3, 10, 4, 21, 17, 0, "c1c1c0a2a3a1");
+    fset("888587866565646a", 1, 3, -4, -6, 50, 51, 1, "7b8587726564");
+    fset("a5a39e9a9a9c9b95", 0, 4, 2, -6, 8, 11, 0, "a5a39e9a9c9b");
+    fset("868583827e807e7d", 1, 4, 10, -12, 22, 25, 0, "8685837e807e");
+    fset("b0b0b2b0b6b6b4b5", 0, 1, -2, 0, 3, 5, 0, "b0b0b2b6b6b4");
+    fset("c7c5c7c6d2d4d0d3", 1, 1, 4, 10, 21, 22, 1, "c9c5c7d0d4d0");
+    fset("0000ffffa5a999a1", 0, 2, 2, -12, 49, 51, 1, "1100ff94a999");
+    fset("8f8d91928987898a", 1, 2, -8, -12, 8, 2, 0, "8f8d91898789");
+    fset("3c40383f3c3d3d3b", 0, 3, -4, -6, 25, 29, 0, "3c40383c3d3d");
+    fset("8f8e8e8f706f716f", 1, 3, -2, 0, 31, 25, 0, "8f8e8e706f71");
+    fset("939198927f7c7b78", 0, 4, 6, 0, 34, 37, 1, "8b8f9285827e");
+    fset("babcbfccd4cfdac5", 1, 4, 10, -10, 28, 23, 0, "babcbfd4cfda");
+    fset("dbdaf3dbc1c6d3da", 0, 1, -2, 0, 23, 22, 0, "dbdaf3c1c6d3");
+    fset("f1f1f7f1cbcec9ce", 1, 1, 6, -4, 23, 24, 0, "f1f1f7cbcec9");
+    fset("e2dee6c2cccec5e3", 0, 2, -4, 4, 4, 5, 0, "e2dee6cccec5");
+    fset("d9d8d4d3dcdeded5", 1, 2, 8, 12, 16, 14, 1, "dad8d4dbdede");
+    fset("727470764c4e4a4e", 0, 3, 8, 10, 14, 17, 0, "7274704c4e4a");
+    fset("989b98979b9c9ea0", 1, 3, -2, -4, 0, 0, 0, "989b989b9c9e");
+    fset("dedecac8eae8eecb", 0, 4, -2, 12, 43, 45, 1, "e1decae6e8e2");
+    fset("3c3a3b3d5d5a5c57", 1, 4, 2, 4, 13, 9, 0, "3c3a3b5d5a5c");
+    fset("10110c0c00010000", 0, 1, 6, 0, 2, 0, 0, "10110c000100");
+    fset("a7a8a1b0aeadaaa8", 1, 1, -8, -10, 25, 21, 0, "a7a8a1aeadaa");
+    fset("8d908f959a9f97a3", 0, 2, -2, 12, 42, 39, 1, "92918f959b97");
+    fset("3e3f443b20202628", 1, 2, -6, -4, 40, 35, 1, "3b3f44232026");
+    fset("080b05012428241e", 0, 3, 6, 6, 26, 27, 1, "0d0d051f2524");
+    fset("060d0a0000000f00", 1, 3, -8, 4, 10, 11, 0, "060d0a00000f");
+    fset("2b2d2b2b44424348", 0, 4, -10, -10, 1, 6, 0, "2b2d2b444243");
+    fset("ffffff0044415260", 1, 4, -10, 8, 43, 42, 0, "ffffff444152");
+    fset("000000ff24262623", 0, 1, 4, -6, 17, 12, 0, "000000242626");
+    fset("6465636377777677", 1, 1, 0, 6, 19, 18, 0, "646563777776");
+    fset("2e2f1c262b36162f", 0, 2, 2, -4, 31, 34, 0, "2e2f1c2b3616");
+    fset("1214121000000000", 1, 2, -4, -6, 2, 1, 0, "121412000000");
+    fset("060417001b181b37", 0, 3, 12, 8, 34, 31, 1, "0e041713161b");
+    fset("110f0c081b1c2126", 1, 3, -4, 2, 32, 37, 1, "140f0c181c21");
+    fset("ffffffff9497938f", 0, 4, 4, 0, 12, 18, 0, "ffffff949793");
+    fset("12140d191512191b", 1, 4, -8, -12, 47, 51, 1, "13140d131219");
+    fset("ff000000d2cfd7d7", 0, 1, -4, 6, 0, 0, 0, "ff0000d2cfd7");
+    fset("2f2e2d2e51514c54", 1, 1, 6, 2, 2, 4, 0, "2f2e2d51514c");
+    fset("151217093838392b", 0, 2, -2, 2, 41, 47, 1, "1d1817303239");
+    fset("e9e4e2ebd3d7d6d0", 1, 2, 8, 2, 22, 22, 0, "e9e4e2d3d7d6");
+    fset("000000ffc7c7c8cb", 0, 3, 12, 6, 33, 39, 1, "141200b3b5c8");
+    fset("ff00ff0026262627", 1, 3, 2, 12, 17, 22, 0, "ff00ff262626");
+    fset("0d0c090b27242b1f", 0, 4, -12, -8, 29, 29, 0, "0d0c0927242b");
+    fset("6e6c5f8a5b5d5262", 1, 4, 2, 4, 36, 32, 1, "696c5f605d52");
+    fset("625c5e613e3d3636", 0, 1, 0, 10, 5, 5, 0, "625c5e3e3d36");
+    fset("70717667585a5661", 1, 1, -12, -12, 46, 45, 1, "6d71765b5a56");
+    fset("8985848ca5a6a29f", 0, 2, 4, 6, 17, 15, 0, "898584a5a6a2");
+    fset("5961525381797b7d", 1, 2, -10, 4, 5, 0, 0, "59615281797b");
+    fset("0a080f0b00000000", 0, 3, -8, 0, 2, 0, 0, "0a080f000000");
+    fset("0a09000000000600", 1, 3, -10, 8, 34, 34, 1, "080900020006");
+    fset("1a1a1a1c04030304", 0, 4, 12, 10, 7, 13, 0, "1a1a1a040303");
+    fset("000000ff15171610", 1, 4, 12, 8, 17, 12, 0, "000000151716");
+    fset("99999da5858e8aa4", 0, 1, 2, -10, 26, 29, 0, "99999d858e8a");
+    fset("ff00ffff81827e82", 1, 1, -4, 0, 32, 34, 0, "ff00ff81827e");
+    fset("cbd1d2bfe9ece2da", 0, 2, 8, -10, 26, 22, 0, "cbd1d2e9ece2");
+    fset("a3a1a3aaadabb2ac", 1, 2, -12, -8, 34, 32, 0, "a3a1a3adabb2");
+    fset("b8b8b6b6d8d8d8d8", 0, 3, -12, 2, 19, 24, 0, "b8b8b6d8d8d8");
+    fset("edecebefcacacbc2", 1, 3, 2, -4, 29, 33, 1, "e9ecebcecacb");
+    fset("72726f6f97989697", 0, 4, -2, -4, 2, 7, 0, "72726f979896");
+    fset("d1d0b7f3dae0d2c3", 1, 4, -2, 10, 26, 27, 1, "d4d0b7dbe0d2");
+    fset("000000ff6a6d6d72", 0, 1, 0, 8, 46, 46, 1, "09070061666d");
+    fset("81828182797a7878", 1, 1, 0, 8, 22, 21, 1, "8082817a7a78");
+    fset("00ffffffb9bcc9a9", 0, 2, 2, -8, 14, 12, 0, "00ffffb9bcc9");
+    fset("6f717270514f5151", 1, 2, 4, -12, 16, 10, 0, "6f7172514f51");
+    fset("131510151e1e1c1d", 0, 3, -4, 12, 46, 46, 1, "1714101a1a1c");
+    fset("4747434c6769696b", 1, 3, -8, 0, 39, 38, 0, "474743676969");
+    fset("51544a5a6f716a6a", 0, 4, -8, 6, 8, 3, 0, "51544a6f716a");
+    fset("c1c2b5a3cbbfc8ec", 1, 4, -8, 10, 35, 29, 1, "c1c2b5c3bfc8");
+    fset("251b2e1326282b19", 0, 1, 4, 2, 25, 23, 0, "251b2e26282b");
+    fset("bcc2bab7b2b3aab6", 1, 1, -12, -12, 25, 30, 0, "bcc2bab2b3aa");
+    fset("636365626a68696a", 0, 2, 2, -8, 42, 45, 1, "666665676869");
+    fset("2827292c02000200", 1, 2, 8, 8, 16, 13, 0, "282729020002");
+    fset("6462606a8a8d8f88", 0, 3, -6, 10, 43, 44, 1, "6c686082878f");
+    fset("ff00fffff5f3fbef", 1, 3, -6, -4, 38, 32, 0, "ff00fff5f3fb");
+    fset("7a84758f888b8d79", 0, 4, -12, -10, 3, 0, 0, "7a8475888b8d");
+    fset("f7f6f2fddde1d2ea", 1, 4, -4, 10, 21, 15, 0, "f7f6f2dde1d2");
+    fset("00ff00ff9fa0a19f", 0, 1, -10, -2, 0, 4, 0, "00ff009fa0a1");
+    fset("2a2c2a2704050706", 1, 1, 10, 8, 30, 34, 1, "252c2a090507");
+    fset("efeff0f0d7d7d7d7", 0, 2, 8, -2, 47, 44, 1, "e6e9f0e0ddd7");
+    fset("ffff000000000000", 1, 2, -2, -2, 0, 0, 0, "ffff00000000");
+    fset("25242322100f110d", 0, 3, 10, -2, 33, 37, 1, "1d1f23181611");
+    fset("00000000a2a3bac4", 1, 3, 12, 2, 38, 37, 1, "1800008aa3ba");
+    fset("0000ff00969ba2a0", 0, 4, 6, 10, 39, 42, 1, "2700ff739ba2");
+    fset("0909090800000000", 1, 4, -2, 2, 28, 24, 1, "070909020000");
+    fset("ff00ffffb7b4c0c8", 0, 1, -10, -6, 34, 33, 0, "ff00ffb7b4c0");
+    fset("8581808664676653", 1, 1, 8, 2, 41, 47, 1, "788180716766");
+    fset("fffefffcffffffff", 0, 2, 0, 12, 14, 13, 0, "fffeffffffff");
+    fset("ffff0000cdd0caaf", 1, 2, 2, -10, 36, 33, 1, "fbff00d1d0ca");
+    fset("aab2c0acc8d0c6d3", 0, 3, 12, 6, 36, 42, 1, "b5b2c0bdbfc6");
+    fset("0000ff003e43312f", 1, 3, -4, -8, 1, 2, 0, "0000ff3e4331");
+    fset("393f4d392a232006", 0, 4, -6, 6, 9, 9, 0, "393f4d2a2320");
+    fset("00ff00ff7c7a7e80", 1, 4, 12, 8, 1, 0, 0, "00ff007c7a7e");
+    fset("eaede5ebf6f8f5fb", 0, 1, -10, -8, 39, 44, 1, "edece5f3f7f5");
+    fset("6e6c6f6b88898a86", 1, 1, 10, 12, 7, 11, 0, "6e6c6f88898a");
+    fset("f5f4f6f7d3d2d1d0", 0, 2, 12, 10, 28, 25, 1, "eff0f6d9d6d1");
+    fset("ffffff0000000000", 1, 2, -12, -6, 16, 15, 0, "ffffff000000");
+    fset("4d514a485c5d5b57", 0, 3, 10, 12, 41, 36, 1, "534f4a56585b");
+    fset("1b1b181d21211f1f", 1, 3, 8, -2, 23, 17, 1, "1d1b181f211f");
+    fset("e6e5e3ebcfcfcfd0", 0, 4, 8, -6, 0, 0, 0, "e6e5e3cfcfcf");
+    fset("4a41535d7175758f", 1, 4, -8, 12, 8, 6, 0, "4a4153717575");
+    fset("0102000526252624", 0, 1, -8, 2, 30, 26, 0, "010200262526");
+    fset("f4f2f5facdcdc9ce", 1, 1, -8, 2, 23, 24, 0, "f4f2f5cdcdc9");
+    fset("fcf9fffffffdfef8", 0, 2, 8, -2, 5, 9, 0, "fcf9fffffdfe");
+    fset("bebebdc1a6a9aaa1", 1, 2, 4, -8, 11, 9, 0, "bebebda6a9aa");
+    fset("beb7c5c6cccedbd8", 0, 3, -4, 6, 5, 4, 0, "beb7c5cccedb");
+    fset("0f16052b090c1500", 1, 3, -2, -6, 4, 8, 0, "0f1605090c15");
+    fset("403d5244554d516b", 0, 4, 12, -4, 31, 26, 0, "403d52554d51");
+    fset("7f8083878d898f93", 1, 4, -4, 4, 11, 17, 0, "7f80838d898f");
+    fset("9a98989575727779", 0, 1, 6, -4, 47, 46, 1, "8c9098837f77");
+    fset("141516141e1f2020", 1, 1, 4, 6, 47, 49, 1, "1815161a1f20");
+    fset("cfd0cdd6b3b1b7b2", 0, 2, 10, -8, 11, 15, 0, "cfd0cdb3b1b7");
+    fset("fbf6ffefffffffff", 1, 2, 6, 10, 8, 2, 0, "fbf6ffffffff");
+    fset("e0e0dedeb8b9bdb3", 0, 3, -12, 12, 1, 6, 0, "e0e0deb8b9bd");
+    fset("c5c7c5c2dedde1da", 1, 3, 2, -10, 23, 20, 0, "c5c7c5dedde1");
+    fset("9c9c9e9fabacacae", 0, 4, 8, 10, 49, 51, 1, "a2a09fa6a8aa");
+    fset("2626252946464949", 1, 4, -4, 10, 28, 33, 0, "262625464649");
+    fset("8680759594937d80", 0, 1, 12, -10, 37, 39, 1, "8b80758f937d");
+    fset("fcf3eefffffffffd", 1, 1, -10, -6, 43, 41, 1, "fcf3eeffffff");
+    fset("1d1c181d01020000", 0, 2, 10, -10, 25, 24, 0, "1d1c18010200");
+    fset("6b6e6f728682808e", 1, 2, -2, 8, 39, 33, 1, "6e6e6f838280");
+    fset("2627282b1a1b1c1e", 0, 3, 2, 12, 18, 18, 0, "2627281a1b1c");
+    fset("d4ceebdbd6d5cdcd", 1, 3, 10, -4, 44, 49, 1, "d4ceebd6d5cd");
+    fset("afb7b7afb8b2ceb3", 0, 4, 0, 10, 31, 29, 1, "b4b7b7b5b2ce");
+    fset("efeeeef0dbdad9d9", 1, 4, -10, -12, 46, 43, 1, "e9eeeedfdad9");
+    fset("000000ffbebec2c3", 0, 1, 8, -12, 27, 23, 0, "000000bebec2");
+    fset("2f31332e14151610", 1, 1, -12, 8, 24, 30, 0, "2f3133141516");
+    fset("ff00ff000f0d140f", 0, 2, 10, 6, 21, 27, 0, "ff00ff0f0d14");
+    fset("7c787f7158545e5a", 1, 2, -6, 4, 15, 9, 0, "7c787f58545e");
+    fset("9b9d9fa0bcbab8bb", 0, 3, 12, 6, 41, 46, 1, "a8a59fafb2b8");
+    fset("fdfafffefbfcfdff", 1, 3, 2, 6, 35, 29, 1, "fcfafffcfcfd");
+    fset("ababb7ae868475a3", 0, 4, -12, -8, 49, 51, 1, "a1abb78e8475");
+    fset("68635a6860595a5e", 1, 4, -10, -6, 25, 30, 0, "68635a60595a");
+    fset("8585868577767577", 0, 1, -10, 6, 23, 25, 0, "858586777675");
+    fset("dddfd2ddd2d1cae0", 1, 1, 0, 10, 30, 34, 1, "dbdfd2d4d1ca");
+    fset("5f5e5f5f3738333b", 0, 2, -12, -10, 50, 51, 1, "595a5f3d3c33");
+    fset("0000ffff33323736", 1, 2, 2, 10, 3, 7, 0, "0000ff333237");
+    fset("c4c3c8c6cecfd4cd", 0, 3, -6, 4, 46, 47, 1, "c8c8c8caced4");
+    fset("483d576659556951", 1, 3, 6, 6, 17, 17, 0, "483d57595569");
+    fset("ffff00ffc9cbcdcf", 0, 4, -4, 6, 16, 17, 0, "ffff00c9cbcd");
+    fset("23252518332d2b3e", 1, 4, -6, 6, 47, 47, 1, "2725252d2d2b");
+    fset("acafaaafb0afaeba", 0, 1, -8, -4, 16, 21, 0, "acafaab0afae");
+    fset("0f0f090b00000000", 1, 1, -10, -8, 10, 4, 0, "0f0f09000000");
+    fset("d4d3d6d3c1b9cac1", 0, 2, 10, -10, 11, 11, 0, "d4d3d6c1b9ca");
+    fset("0f130f0024241f1e", 1, 2, 8, -6, 14, 13, 0, "0f130f24241f");
+    fset("00ffffff96949594", 0, 3, -2, 2, 44, 44, 0, "00ffff969495");
+    fset("fffffffbffffffff", 1, 3, 4, 4, 1, 6, 0, "ffffffffffff");
+    fset("202a24001b1a1900", 0, 4, -8, 8, 17, 15, 0, "202a241b1a19");
+    fset("3c3a3c423a37363d", 1, 4, 12, 10, 12, 13, 1, "3a3a3c393736");
+    fset("b4b3b9baa2a2a49f", 0, 1, 0, 10, 23, 27, 0, "b4b3b9a2a2a4");
+    fset("020203041a1a1b1a", 1, 1, -2, -10, 47, 51, 1, "0b0203111a1b");
+    fset("ccd2dfafdce8dafe", 0, 2, -8, 2, 19, 18, 0, "ccd2dfdce8da");
+    fset("a0a19caab0adaca7", 1, 2, 6, -4, 5, 2, 0, "a0a19cb0adac");
+    fset("1f1e1a161b18191e", 0, 3, 6, -8, 10, 14, 0, "1f1e1a1b1819");
+    fset("09080f0200000000", 1, 3, 10, 0, 12, 18, 0, "09080f000000");
+    fset("ffff0000ffffffff", 0, 4, -4, 6, 2, 0, 0, "ffff00ffffff");
+    fset("a9aaa0a48e899987", 1, 4, 10, -2, 43, 39, 1, "a2aaa0938999");
+    fset("ffff0000ccccc8c7", 0, 1, 10, -2, 34, 30, 1, "faff00d1d0c8");
+    fset("959f8695827f8077", 1, 1, 0, -8, 39, 43, 0, "959f86827f80");
+    fset("dddedfddbdbcbdbc", 0, 2, -2, 10, 6, 9, 0, "dddedfbdbcbd");
+    fset("2422202a00000300", 1, 2, 8, 2, 0, 0, 0, "242220000003");
+    fset("39383b3e34373830", 0, 3, -4, 2, 40, 45, 1, "37393b363738");
+    fset("7d817f7b6f6c6f6c", 1, 3, -6, 8, 12, 14, 0, "7d817f6f6c6f");
+    fset("e8e9e3eefffeffff", 0, 4, -6, -10, 19, 16, 0, "e8e9e3fffeff");
+    fset("00ffffff69676f6d", 1, 4, 10, 12, 45, 51, 0, "00ffff69676f");
+    fset("8f908f8c77787375", 0, 1, -2, 0, 38, 39, 1, "8a8d8f7c7b73");
+    fset("f4f3f3f5fffefffe", 1, 1, -2, 10, 43, 48, 1, "f8f3f3fbfeff");
+    fset("f9f8faf9d8d9d9d9", 0, 2, 2, 4, 25, 26, 0, "f9f8fad8d9d9");
+    fset("f9fdf9fffafffff7", 1, 2, -4, -6, 43, 46, 1, "f9fdf9faffff");
+    fset("2c3138281f1b2a2c", 0, 3, -12, 2, 24, 21, 0, "2c31381f1b2a");
+    fset("ff00ffff71766779", 1, 3, -10, -6, 18, 14, 0, "ff00ff717667");
+    fset("8e90947ea3a39b9e", 0, 4, -10, 0, 50, 51, 1, "97958f9a9c9c");
+    fset("e7e9e6eaf2f1f7f5", 1, 4, -2, -8, 19, 21, 0, "e7e9e6f2f1f7");
+    fset("262319294d51385b", 0, 1, 8, -6, 28, 30, 0, "2623194d5138");
+    fset("c1c4beb7b5b4b0be", 1, 1, 2, 2, 14, 10, 0, "c1c4beb5b4b0");
+    fset("9a98959db7b6b6b2", 0, 2, 4, -2, 42, 48, 1, "a59f95acafb6");
+    fset("ff00000046454445", 1, 2, 2, -10, 47, 41, 0, "ff0000464544");
+    fset("0101000100000000", 0, 3, -12, -8, 5, 6, 0, "010100000000");
+    fset("7071727068686667", 1, 3, 2, 2, 4, 9, 0, "707172686866");
+    fset("2626242422242224", 0, 4, 2, -8, 49, 48, 1, "252524242423");
+    fset("0f13203300000e14", 1, 4, -6, -4, 39, 33, 1, "0d132005000e");
+    fset("e0dedee2e1dce1e5", 0, 1, 6, -2, 30, 35, 1, "e1dfdee0dfe1");
+    fset("6e74657e76718085", 1, 1, 4, -2, 49, 51, 1, "727465727180");
+    fset("ffffff0069666976", 0, 2, -6, -12, 45, 51, 0, "ffffff696669");
+    fset("aaa8b3b892967fa2", 1, 2, 12, -6, 23, 19, 0, "aaa8b392967f");
+    fset("5859565b51545351", 0, 3, 12, -4, 40, 38, 1, "555556545453");
+    fset("9f9da1a4a09daaab", 1, 3, 0, 12, 42, 44, 1, "a09da19f9daa");
+    fset("b8b9b2c6b8b9bcbc", 0, 4, -12, -8, 26, 26, 0, "b8b9b2b8b9bc");
+    fset("666669618185827b", 1, 4, -10, -10, 33, 38, 0, "666669818582");
+    fset("7a7b7a7b7c7d7b7d", 0, 1, -12, 6, 50, 51, 1, "7b7a7a7b7b7b");
+    fset("aaacaaa995949895", 1, 1, -8, 4, 7, 8, 0, "aaacaa959498");
+    fset("ff000000d2cbc5c9", 0, 2, -10, 6, 40, 41, 0, "ff0000d2cbc5");
+    fset("c4c3c3c5e9e9e8e7", 1, 2, 10, -4, 15, 13, 0, "c4c3c3e9e9e8");
+    fset("88858b7f6c6d6067", 0, 3, 0, 2, 6, 6, 0, "88858b6c6d60");
+    fset("1f201f212f2f302f", 1, 3, -4, -4, 41, 37, 1, "24201f2a2f30");
+    fset("ffff00002d2f312b", 0, 4, 12, -4, 15, 20, 0, "ffff002d2f31");
+    fset("7b7c7e7b7b7a7978", 1, 4, -12, -10, 12, 9, 0, "7b7c7e7b7a79");
+    fset("636463608b8b868f", 0, 1, 10, 8, 48, 48, 1, "726d637c7e86");
+    fset("797e796f8b908d82", 1, 1, -4, 2, 47, 43, 1, "7e7e7986908d");
+    fset("ffff00ff30312e31", 0, 2, -4, -4, 7, 3, 0, "ffff0030312e");
+    fset("fffefefbf9f6f9f8", 1, 2, 8, -4, 2, 0, 0, "fffefef9f6f9");
+    fset("9a99969876767675", 0, 3, 10, -4, 31, 29, 1, "9192967f7d76");
+    fset("454545466a6a6c6c", 1, 3, 6, -8, 16, 18, 0, "4545456a6a6c");
+    fset("cecfcfcfe7e6e8e6", 0, 4, -10, -10, 32, 38, 0, "cecfcfe7e6e8");
+    fset("dedbdee4f1f0f6f0", 1, 4, 8, -2, 6, 1, 0, "dedbdef1f0f6");
+    fset("afaba5a1a8a9adb5", 0, 1, 4, 0, 15, 13, 0, "afaba5a8a9ad");
+    fset("1205000613171921", 1, 1, -4, -12, 39, 45, 0, "120500131719");
+    fset("d5dae9f3c2b9b9c9", 0, 2, 8, 4, 1, 7, 0, "d5dae9c2b9b9");
+    fset("0000ff001f1d1825", 1, 2, 6, -2, 4, 3, 0, "0000ff1f1d18");
+    fset("b2b7b2c9c1c8c9b3", 0, 3, 10, 6, 1, 3, 0, "b2b7b2c1c8c9");
+    fset("2c29312d120f1214", 1, 3, -6, 10, 21, 19, 0, "2c2931120f12");
+    fset("1b162900312f301c", 0, 4, -6, 4, 30, 33, 0, "1b1629312f30");
+    fset("161e241121233306", 1, 4, 12, -2, 41, 46, 1, "1d1e24212333");
+    # dtab(table 0 alpha / 1 beta / 2..4 tC0 for bS 1..3, hex: indexA 0..51, a byte each)
+    dtab(0, "00000000000000000000000000000000040405060708090a0c0d0f111416191c2024282d32383f47505a65717f90a2b6cbe2ffff");
+    dtab(1, "000000000000000000000000000000000202020303030304040406060707080809090a0a0b0b0c0c0d0d0e0e0f0f101011111212");
+    dtab(2, "000000000000000000000000000000000000000000000001010101010101010101020202020303030404040506060708090a0b0d");
+    dtab(3, "000000000000000000000000000000000000000000010101010101010101010202020203030304040505060708080a0b0c0d0f11");
+    dtab(4, "000000000000000000000000000000000001010101010101010101020202020303030404040506060708090a0b0d0e1012141719");
+    # dmb(hex per macroblock: slice idc offA+12 offB+12 qp pcm, a byte each), then
+    # dpic(W, H, seed, cqp_cb, cqp_cr, digest, Y[ 0 ][ 0 ], Cr[ last ][ last ])
+    dmb("0000040a18000000040a04000000040a08000000040a2f000000040a1f000000040a0200");
+    dpic(3, 2, 566771402, -8, -11, 1711355330, 161, 63);
+    dmb("000006102a00010014082c0102000c042800");
+    dpic(1, 3, 741241723, 12, -6, 1076216337, 26, 200);
+    dmb("00001016110101000c04220001000c04180001000c042b0001000c04220001000c041300");
+    dpic(3, 2, 988641287, 9, -7, 1825015828, 24, 67);
+    dmb("000010081d00000010082800000010083000000010081300000010081a00000010083200");
+    dpic(2, 3, 256362571, 8, 2, 1053227155, 152, 34);
+    dmb("000200180b00010210122e00020208062e00");
+    dpic(3, 1, 158459879, -4, 12, 1888811191, 212, 161);
+    dmb("0002060a1800010208121e00010208122700");
+    dpic(3, 1, 542052686, 5, 8, 755859771, 68, 38);
+    dmb("00020e101c0001020c123000020208180200");
+    dpic(3, 1, 449802473, -6, 4, 67110238, 237, 82);
+    dmb("000216162500010210143100020214181f01");
+    dpic(3, 1, 640298651, 3, 5, 1738471224, 12, 32);
+    dmb("000200160300000200163001000200162000000200162d00010208002500010208002201");
+    dpic(3, 2, 736075006, 6, -2, 335967635, 125, 97);
+    dmb("000202123200000202121700010214062500010214061400010214063200010214060200020206160201020206160b00");
+    dpic(4, 2, 186987263, -3, -11, 1087625209, 154, 245);
+    dmb("00020c060d0000020c061500010216061200010216061f00010216062b00010216062a00020212161600020212160f00");
+    dpic(4, 2, 860830988, 9, 4, 219600511, 161, 237);
+    dmb("000214082f00000214081c000102020e2100");
+    dpic(3, 1, 468886342, -4, 5, 1872142803, 53, 151);
+    dmb("000200101e01000200101c01000200102a00000200103000000200100900000200101300");
+    dpic(3, 2, 1032249023, -7, -9, 628226951, 5, 42);
+    dmb("000110161d00010012122000010012120600010012122101010012122201010012122600");
+    dpic(2, 3, 414317879, 8, -6, 2013287224, 122, 34);
+    dmb("00000a08230000000a08260101020a0c0e0001020a0c330001020a0c190001020a0c1f0001020a0c130001020a0c1200");
+    dpic(4, 2, 182902366, 6, -7, 359712716, 192, 201);
+    dmb("00000e081d0000000e081c0100000e08320000000e080100010002021100010002021c00");
+    dpic(2, 3, 349166111, 12, 2, 934227979, 240, 39);
+    dmb("0002180e2c000002180e31000002180e2a000002180e33000002180e17000002180e2f00");
+    dpic(2, 3, 841732848, 12, -11, 261205255, 142, 61);
+    dmb("000112062800000112061700000112061c00000112062401000112061c00000112062e00");
+    dpic(2, 3, 212255206, 4, -6, 1065082355, 247, 246);
+    dmb("000014021c00000014021f00000014022b00");
+    dpic(3, 1, 562699935, 7, 6, 1931500697, 27, 9);
+    dmb("000016042700000016041a00000016041d00000016042c010100020a31010100020a2600");
+    dpic(2, 3, 324826738, 2, 10, 822998312, 160, 129);
+    dmb("000104142000000104143200000104141e00000104142c0001020e0a2b0001020e0a2e00");
+    dpic(2, 3, 634338362, 5, 0, 2049094341, 113, 87);
+    dmb("000112141d00000112143001000112142101");
+    dpic(1, 3, 180663388, 7, 4, 992143203, 224, 167);
+    dmb("000208060801000208062400000208062900000208061000000208060700000208061e01");
+    dpic(3, 2, 328231561, 4, -5, 1538760509, 234, 137);
+    dmb("0000160a24010000160a26000000160a22000000160a08010000160a2b00010010082800");
+    dpic(2, 3, 413938724, 7, 12, 240505783, 11, 238);
+    dmb("000214182101000214182500000214181e00000214181000000214181f00000214181c00000214180600000214182e00");
+    dpic(4, 2, 22295375, 5, 3, 1547403989, 149, 211);
+    dmb("000004181d00000004182d000100040e2800020016021600020016023201020016020000");
+    dpic(3, 2, 640504279, 2, 10, 43772411, 132, 158);
+    dmb("000114041e01010008163300010008163100");
+    dpic(3, 1, 931210774, -7, 0, 1191595549, 157, 15);
+    dmb("00000c04260100000c04150000000c040f00");
+    dpic(3, 1, 298292250, 0, -6, 1567689257, 56, 79);
+    dmb("0002160a2e000002160a2f000102140e26010102140e11000102140e31000102140e2001");
+    dpic(2, 3, 979731134, -11, 1, 782099892, 2, 132);
+    dmb("000110161c01010016101d00020016101d00");
+    dpic(1, 3, 1059934539, 6, 1, 189041785, 17, 47);
+    dmb("000014140000000014142300000014142600010212042300010212042d00010212041b00");
+    dpic(3, 2, 165094186, 9, -12, 372463608, 204, 238);
+    dmb("000200162500000200162700000200162001000200162b01000200161e00000200163100");
+    dpic(3, 2, 1029578325, 9, 2, 1648291709, 17, 244);
+    assert_eq(Kat_Bad, 0, "every known answer of h264_deblock_ref.py matches");
+    assert_eq(Kat_N, 357, "357 known answers checked");
+    return 0;
+}
+
+# Tables 8-16 / 8-17 at absolute offsets (a fill and a reader that shared a wrong offset would agree)
+fn test_deblock_tables() {
+    var t = H264_DB_TAB;
+    assert_eq(load64(t + (15 * 8)), 0, "alpha'(15) 0");
+    assert_eq(load64(t + (16 * 8)), 4, "alpha'(16) 4");
+    assert_eq(load64(t + (24 * 8)), 12, "alpha'(24) 12");
+    assert_eq(load64(t + (51 * 8)), 255, "alpha'(51) 255");
+    assert_eq(load64(t + 416 + (16 * 8)), 2, "beta'(16) 2");
+    assert_eq(load64(t + 416 + (26 * 8)), 6, "beta'(26) 6");
+    assert_eq(load64(t + 416 + (51 * 8)), 18, "beta'(51) 18");
+    assert_eq(load64(t + 832 + (22 * 8)), 0, "tC0'(22, bS 1) 0");
+    assert_eq(load64(t + 832 + (23 * 8)), 1, "tC0'(23, bS 1) 1");
+    assert_eq(load64(t + 832 + (51 * 8)), 13, "tC0'(51, bS 1) 13");
+    assert_eq(load64(t + 832 + 416 + (20 * 8)), 0, "tC0'(20, bS 2) 0");
+    assert_eq(load64(t + 832 + 416 + (21 * 8)), 1, "tC0'(21, bS 2) 1");
+    assert_eq(load64(t + 832 + 416 + (51 * 8)), 17, "tC0'(51, bS 2) 17");
+    assert_eq(load64(t + 832 + 832 + (16 * 8)), 0, "tC0'(16, bS 3) 0");
+    assert_eq(load64(t + 832 + 832 + (17 * 8)), 1, "tC0'(17, bS 3) 1");
+    assert_eq(load64(t + 832 + 832 + (45 * 8)), 13, "tC0'(45, bS 3) 13");
+    assert_eq(load64(t + 832 + 832 + (51 * 8)), 25, "tC0'(51, bS 3) 25");
+    # bS 0 never filters (8-460), whatever the samples
+    var s = alloc(64);
+    var i = 0;
+    while (i < 8) { store64(s + (i * 8), 100); i = i + 1; }
+    assert_eq(h264_db_filter(s, 0, 0, 0, 0, 51, 51), 0, "bS 0: no filtering");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_deblock_oom();
+    test_deblock_kats();
+    test_deblock_tables();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

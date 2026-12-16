@@ -51,11 +51,13 @@
 #   +168 first_mb_in_slice of its last slice (arbitrary slice order)
 #   +176 PicWidthInMbs, +184 FrameHeightInMbs, +192 dpb size of the last picture begun (a change at an IDR)
 #   +200 IdrPicFlag
+#   +208 where the decoder stopped, for a flush after it (h264_dpb_flush_stopped): 0 unknown, 1 at a picture of
+#        PicOrderCnt +216, 2 at a picture every waiting one precedes (an IDR picture, an mmco 5)
 # Slot (H264_DPB_SLOT bytes): +0 frame (DrFrame), +8 view (the cropped DrFrame record, kept), +16 state,
 #   +24 PicOrderCnt, +32 output sequence number.
 
 enum H264DpbConst {
-    H264_DPB_SIZE = 208;   # bytes
+    H264_DPB_SIZE = 224;   # bytes
     H264_DPB_SLOT = 40;    # bytes
     H264_SLOT_EMPTY    = 0;
     H264_SLOT_DECODING = 1;
@@ -447,5 +449,51 @@ fn h264_dpb_finish(dpb): i64 {
 fn h264_dpb_flush(dpb): i64 {
     h264_dpb_release(dpb);
     h264_dpb_bump_all(dpb);
+    return 0;
+}
+
+# Where a decode that cannot go on stopped (h264_dpb_flush_stopped): kind 0 unknown, 1 at a picture of PicOrderCnt
+# poc, 2 at a picture every waiting one precedes in output order.
+fn h264_dpb_set_stop(dpb, kind, poc): i64 {
+    store64(dpb + 208, kind);
+    store64(dpb + 216, poc);
+    return 0;
+}
+
+# PicOrderCnt of the picture being decoded (as h264_dpb_poc derived it).
+fn h264_dpb_cur_poc(dpb): i64 {
+    var top = load64(dpb + 152);
+    var bot = load64(dpb + 160);
+    if (bot < top) { return bot; }
+    return top;
+}
+
+# The end of a decode that stopped before the stream did (a refusal or a failure): only the waiting pictures that
+# precede, in output order, the picture it stopped at become ready — the stream's output order puts that picture
+# (and what the decoder never reached) before any picture of larger PicOrderCnt, so releasing one would claim a
+# place it does not have. A stop at an IDR picture or an mmco 5 releases every waiting picture (C.4.4 outputs them
+# all first); a stop whose picture's order is unknown releases none.
+fn h264_dpb_flush_stopped(dpb): i64 {
+    h264_dpb_release(dpb);
+    var kind = load64(dpb + 208);
+    if (kind == 2) { return h264_dpb_bump_all(dpb); }
+    if (kind != 1) { return 0; }
+    var more = 1;
+    while (more != 0) {
+        more = 0;
+        var best = 0 - 1;
+        var i = 0;
+        while (i < load64(dpb + 16)) {
+            var s = h264_dpb_slot(dpb, i);
+            if (load64(s + 16) == H264_SLOT_WAITING) {
+                if ((best < 0) || (load64(s + 24) < load64(h264_dpb_slot(dpb, best) + 24))) { best = i; }
+            }
+            i = i + 1;
+        }
+        if ((best >= 0) && (load64(h264_dpb_slot(dpb, best) + 24) < load64(dpb + 216))) {
+            h264_dpb_bump(dpb);
+            more = 1;
+        }
+    }
     return 0;
 }

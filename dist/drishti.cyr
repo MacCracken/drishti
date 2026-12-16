@@ -50083,7 +50083,7 @@ fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
 #   +40 the current macroblock's coefficients (H264MbCoef)
 #   +48 the DrFrame the macroblocks are reconstructed into (0: parse only; src/h264_recon.cyr)
 #   +56 chroma_qp_index_offset             +64 second_chroma_qp_index_offset (the picture's PPS)
-# H264Mb (H264_MB_SIZE = 112 bytes), one per macroblock of the picture:
+# H264Mb (H264_MB_SIZE = 136 bytes), one per macroblock of the picture:
 #   +0  slice number, -1 until decoded in this picture (6.4.8 availability)
 #   +8  kind: H264_MB_I4X4 / H264_MB_I16X16 / H264_MB_PCM
 #   +16 mb_type (as coded)
@@ -50094,6 +50094,8 @@ fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
 #   +80 TotalCoeff of each 4x4 luma block, 0 when not coded (bytes; for an
 #       Intra_16x16 macroblock, its AC blocks') — nC's nN (9.2.1)
 #   +96 TotalCoeff of the 4 Cb AC blocks, +100 of the 4 Cr (bytes)
+#   +112 its slice's disable_deblocking_filter_idc, +120 FilterOffsetA, +128 FilterOffsetB (7.4.3; the deblocking
+#        filter's, src/h264_deblock.cyr)
 # H264MbCoef (H264_COEF_SIZE bytes, i64 each): the macroblock just parsed —
 #   +0     luma[ 16 ][ 16 ]: LumaLevel4x4, or Intra16x16ACLevel in [ 0..14 ]
 #   +2048  Intra16x16DCLevel[ 16 ]
@@ -50106,7 +50108,10 @@ enum H264MbConst {
     H264_MB_I16X16 = 2;
     H264_MB_PCM    = 3;
     H264_PIC_SIZE  = 72;      # bytes
-    H264_MB_SIZE   = 112;     # bytes
+    H264_MB_SIZE   = 136;     # bytes
+    H264_MB_DB_IDC  = 112;
+    H264_MB_DB_OFFA = 120;
+    H264_MB_DB_OFFB = 128;
     H264_COEF_SIZE = 6336;    # bytes
     H264_COEF_DC   = 2048;
     H264_COEF_CDC  = 2176;
@@ -50552,6 +50557,10 @@ fn h264_slice_data_i(p, br, sh, rbsp, len): i64 {
         var nqp = 0;
         var rc = h264_mb_parse_i(p, br, addr, slice, qp, &nqp);
         if (rc != DR_OK) { return rc; }
+        var rec = h264_pic_mb(p, addr);
+        store64(rec + H264_MB_DB_IDC, h264_sh_disable_deblock(sh));
+        store64(rec + H264_MB_DB_OFFA, h264_sh_alpha_offset_div2(sh) * 2);   # FilterOffsetA (7-34)
+        store64(rec + H264_MB_DB_OFFB, h264_sh_beta_offset_div2(sh) * 2);    # FilterOffsetB (7-35)
         if (load64(p + 48) != 0) {
             rc = h264_recon_mb(p, load64(p + 48), addr, slice, load64(p + 56), load64(p + 64));
             if (rc != DR_OK) {
@@ -51313,6 +51322,273 @@ fn h264_recon_mb(p, f, addr, slice, cqp_cb, cqp_cr): i64 {
     return DR_OK;
 }
 
+# --- h264_deblock.cyr ---
+
+# @public — drishti H.264/AVC deblocking filter (8.7), 0.9.0 bite 4: a picture of
+# intra macroblocks, filtered in place once every one of its macroblocks is
+# reconstructed. The macroblocks in address order (8.7); for each, the luma
+# edges (transform_size_8x8_flag 0: 0, 4, 8, 12) vertical then horizontal,
+# then Cb and Cr (ChromaArrayType 1: edges 0 and 4), the left and top
+# macroblock edges as filterLeftMbEdgeFlag / filterTopMbEdgeFlag allow
+# (disable_deblocking_filter_idc 1 filters nothing of the macroblock; 2 no
+# edge shared with another slice; the picture's own edges never); the eight
+# samples across an edge (8.7.1, MbaffFrameFlag 0); bS (8.7.2.1); the
+# thresholds from qPav, FilterOffsetA / B of q0's slice and Tables 8-16 /
+# 8-17 (8.7.2.2); the filters of 8.7.2.3 (bS < 4) and 8.7.2.4 (bS 4), at 8
+# bits.
+#
+# bS here is that of an intra picture: 4 on a macroblock edge, 3 inside a
+# macroblock (8.7.2.1 for frame macroblocks, one of them intra). The bS of
+# inter macroblocks (2, 1, 0: coefficients, references, motion vectors) and
+# the 8x8 transform's edges come with the inter prediction and the High
+# profile (roadmap.md § 0.9.x, 0.9.1 and 0.9.3); src/h264_dec.cyr decodes
+# nothing else yet.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on
+# src/drishti.cyr, src/frame.cyr, src/h264_mb.cyr (the macroblock records:
+# slice, kind, QPY and the slice's filter settings) and src/h264_recon.cyr
+# (h264_rc_qpc, QPC of 8.5.8). Every symbol carries the h264_ family prefix
+# (h264_deblock_* / h264_db_*).
+#
+# The filter of one set of samples (h264_db_filter) is spec-shaped and tested
+# alone, and whole pictures too, against the spec-literal port
+# scripts/refs/h264_deblock_ref.py (tests/h264_deblock.tcyr).
+
+enum H264DeblockConst {
+    # the tables (H264_DB_TAB, kept): ALPHA[ 52 ], BETA[ 52 ], TC0[ 3 ][ 52 ] (bS 1..3), i64 each
+    H264_DB_ALPHA = 0;
+    H264_DB_BETA  = 416;
+    H264_DB_TC0   = 832;
+    H264_DB_TAB_SIZE = 2080;   # bytes
+    H264_DB_SET_SIZE = 64;     # bytes: the scratch set p0..p3, q0..q3 (i64 each)
+}
+
+var H264_DB_TAB = 0;   # the tables (h264_db_init)
+var H264_DB_SET = 0;   # one set of samples across an edge (h264_db_init)
+
+# Build Tables 8-16 and 8-17 once. Returns DR_OK or DR_ERR_OOM.
+fn h264_db_init(): i64 {
+    if (H264_DB_TAB != 0) { return DR_OK; }
+    var t = dr_alloc_keep(H264_DB_TAB_SIZE);
+    var s = dr_alloc_keep(H264_DB_SET_SIZE);
+    if ((t == 0) || (s == 0)) { return DR_ERR_OOM; }
+    dr_fill(t, 0, H264_DB_TAB_SIZE);
+    # Table 8-16: alpha' and beta' for indexA / indexB 16..51 (0..15 are 0)
+    var a = t + H264_DB_ALPHA;
+    dr_fill8(a, 16, 4, 4, 5, 6, 7, 8, 9, 10);
+    dr_fill8(a, 24, 12, 13, 15, 17, 20, 22, 25, 28);
+    dr_fill8(a, 32, 32, 36, 40, 45, 50, 56, 63, 71);
+    dr_fill8(a, 40, 80, 90, 101, 113, 127, 144, 162, 182);
+    dr_fill8(a, 48, 203, 226, 255, 255, 0, 0, 0, 0);
+    var b = t + H264_DB_BETA;
+    dr_fill8(b, 16, 2, 2, 2, 3, 3, 3, 3, 4);
+    dr_fill8(b, 24, 4, 4, 6, 6, 7, 7, 8, 8);
+    dr_fill8(b, 32, 9, 9, 10, 10, 11, 11, 12, 12);
+    dr_fill8(b, 40, 13, 13, 14, 14, 15, 15, 16, 16);
+    dr_fill8(b, 48, 17, 17, 18, 18, 0, 0, 0, 0);
+    # Table 8-17: t'C0 for bS 1 (from indexA 23), 2 (from 21), 3 (from 17)
+    var c1 = t + H264_DB_TC0;
+    dr_fill8(c1, 16, 0, 0, 0, 0, 0, 0, 0, 1);
+    dr_fill8(c1, 24, 1, 1, 1, 1, 1, 1, 1, 1);
+    dr_fill8(c1, 32, 1, 2, 2, 2, 2, 3, 3, 3);
+    dr_fill8(c1, 40, 4, 4, 4, 5, 6, 6, 7, 8);
+    dr_fill8(c1, 48, 9, 10, 11, 13, 0, 0, 0, 0);
+    var c2 = t + H264_DB_TC0 + 416;
+    dr_fill8(c2, 16, 0, 0, 0, 0, 0, 1, 1, 1);
+    dr_fill8(c2, 24, 1, 1, 1, 1, 1, 1, 1, 2);
+    dr_fill8(c2, 32, 2, 2, 2, 3, 3, 3, 4, 4);
+    dr_fill8(c2, 40, 5, 5, 6, 7, 8, 8, 10, 11);
+    dr_fill8(c2, 48, 12, 13, 15, 17, 0, 0, 0, 0);
+    var c3 = t + H264_DB_TC0 + 832;
+    dr_fill8(c3, 16, 0, 1, 1, 1, 1, 1, 1, 1);
+    dr_fill8(c3, 24, 1, 1, 1, 2, 2, 2, 2, 3);
+    dr_fill8(c3, 32, 3, 3, 4, 4, 4, 5, 6, 6);
+    dr_fill8(c3, 40, 7, 8, 9, 10, 11, 13, 14, 16);
+    dr_fill8(c3, 48, 18, 20, 23, 25, 0, 0, 0, 0);
+    H264_DB_TAB = t;
+    H264_DB_SET = s;
+    return DR_OK;
+}
+
+fn h264_db_abs(x): i64 {
+    if (x < 0) { return 0 - x; }
+    return x;
+}
+fn h264_db_clip3(lo, hi, x): i64 {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
+# 8.7.2 from the point bS, FilterOffsetA / B (of q0's slice) and qPp / qPq are known, at ChromaArrayType 1 (so
+# chromaStyleFilteringFlag = chroma): s[ 0..3 ] = p0..p3 and s[ 4..7 ] = q0..q3 in; p'0..2 and q'0..2 written back
+# over p0..p2 and q0..q2. Returns filterSamplesFlag (8-460).
+fn h264_db_filter(s, chroma, bs, offa, offb, qpp, qpq): i64 {
+    var p0 = load64(s);
+    var p1 = load64(s + 8);
+    var p2 = load64(s + 16);
+    var q0 = load64(s + 32);
+    var q1 = load64(s + 40);
+    var q2 = load64(s + 48);
+    # 8.7.2.2
+    var qpav = (qpp + qpq + 1) >> 1;   # (8-453)
+    var ia = h264_db_clip3(0, 51, qpav + offa);   # (8-454)
+    var ib = h264_db_clip3(0, 51, qpav + offb);   # (8-455)
+    var alpha = load64(H264_DB_TAB + H264_DB_ALPHA + (ia * 8));   # (8-456), BitDepth 8
+    var beta = load64(H264_DB_TAB + H264_DB_BETA + (ib * 8));   # (8-457)
+    if (bs == 0) { return 0; }
+    if (h264_db_abs(p0 - q0) >= alpha) { return 0; }
+    if (h264_db_abs(p1 - p0) >= beta) { return 0; }
+    if (h264_db_abs(q1 - q0) >= beta) { return 0; }
+    var ap = h264_db_abs(p2 - p0);   # (8-463)
+    var aq = h264_db_abs(q2 - q0);   # (8-464)
+    if (bs < 4) {   # 8.7.2.3
+        var tc0 = load64(H264_DB_TAB + H264_DB_TC0 + ((((bs - 1) * 52) + ia) * 8));   # (8-461)
+        var tc = tc0 + 1;   # (8-466)
+        if (chroma == 0) {   # (8-465)
+            tc = tc0;
+            if (ap < beta) { tc = tc + 1; }
+            if (aq < beta) { tc = tc + 1; }
+        }
+        var delta = h264_db_clip3(0 - tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >>> 3);   # (8-467)
+        store64(s, dr_clip1(p0 + delta, 8));   # (8-468)
+        store64(s + 32, dr_clip1(q0 - delta, 8));   # (8-469)
+        if ((chroma == 0) && (ap < beta)) {   # (8-470)
+            store64(s + 8, p1 + h264_db_clip3(0 - tc0, tc0, (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >>> 1));
+        }
+        if ((chroma == 0) && (aq < beta)) {   # (8-472)
+            store64(s + 40, q1 + h264_db_clip3(0 - tc0, tc0, (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >>> 1));
+        }
+        return 1;
+    }
+    # 8.7.2.4
+    var p3 = load64(s + 24);
+    var q3 = load64(s + 56);
+    var strong = h264_db_abs(p0 - q0) < ((alpha >> 2) + 2);
+    if ((chroma == 0) && (ap < beta) && strong) {   # (8-476)
+        store64(s, (p2 + (2 * p1) + (2 * p0) + (2 * q0) + q1 + 4) >> 3);   # (8-477)
+        store64(s + 8, (p2 + p1 + p0 + q0 + 2) >> 2);   # (8-478)
+        store64(s + 16, ((2 * p3) + (3 * p2) + p1 + p0 + q0 + 4) >> 3);   # (8-479)
+    } else {
+        store64(s, ((2 * p1) + p0 + q1 + 2) >> 2);   # (8-480)
+    }
+    if ((chroma == 0) && (aq < beta) && strong) {   # (8-483)
+        store64(s + 32, (p1 + (2 * p0) + (2 * q0) + (2 * q1) + q2 + 4) >> 3);   # (8-484)
+        store64(s + 40, (p0 + q0 + q1 + q2 + 2) >> 2);   # (8-485)
+        store64(s + 48, ((2 * q3) + (3 * q2) + q1 + q0 + p0 + 4) >> 3);   # (8-486)
+    } else {
+        store64(s + 32, ((2 * q1) + q0 + p1 + 2) >> 2);   # (8-487)
+    }
+    return 1;
+}
+
+# qPz of 8.7.2 for macroblock record mb: luma QPY (0 for I_PCM); chroma the QPC of that QPY with offset `off`.
+fn h264_db_qp(mb, chroma, off): i64 {
+    var qpy = h264_mb_qp(mb);
+    if (h264_mb_kind(mb) == H264_MB_PCM) { qpy = 0; }
+    if (chroma == 0) { return qpy; }
+    return h264_rc_qpc(qpy, off);
+}
+
+# 8.7.1 for one edge of macroblock `addr` of plane `plane` (0 luma, 1 Cb, 2 Cr): vertical (1) or horizontal (0), at
+# e (xE or yE: 0, 4, 8, 12 in luma, 0 or 4 in chroma). bS: 4 on the macroblock edge (e 0), else 3 (8.7.2.1, intra);
+# a chroma edge's bS is that of the luma edge holding luma sample ( 2 * x, 2 * y ) of its q0 (8.7.2), a macroblock
+# edge for e 0 and luma edge 8 for e 4.
+fn h264_db_edge(p, f, addr, plane, vertical, e): i64 {
+    var w = h264_pic_width(p);
+    var chroma = 0;
+    var unit = 16;
+    var off = 0;
+    if (plane > 0) {
+        chroma = 1;
+        unit = 8;
+        off = load64(p + 56);   # chroma_qp_index_offset
+        if (plane == 2) { off = load64(p + 64); }   # second_chroma_qp_index_offset
+    }
+    var xp = (addr % w) * unit;
+    var yp = (addr / w) * unit;
+    var bs = 3;
+    var addr_p = addr;
+    if (e == 0) {
+        bs = 4;
+        if (vertical) { addr_p = addr - 1; } else { addr_p = addr - w; }
+    }
+    var mbq = h264_pic_mb(p, addr);
+    var qpq = h264_db_qp(mbq, chroma, off);
+    var qpp = h264_db_qp(h264_pic_mb(p, addr_p), chroma, off);
+    var offa = load64(mbq + H264_MB_DB_OFFA);
+    var offb = load64(mbq + H264_MB_DB_OFFB);
+    var stride = dr_frame_plane_stride(f, plane);
+    # q0's address, and the step (bytes) from one sample of the set to the next away from the edge
+    var q0 = dr_frame_plane_ptr(f, plane) + ((((yp + e) * stride) + xp) * 2);
+    var step = stride * 2;
+    var along = 2;
+    if (vertical) {
+        q0 = dr_frame_plane_ptr(f, plane) + (((yp * stride) + xp + e) * 2);
+        step = 2;
+        along = stride * 2;
+    }
+    var s = H264_DB_SET;
+    var k = 0;
+    while (k < unit) {
+        var at = q0 + (k * along);
+        var i = 0;
+        while (i < 4) {
+            store64(s + (i * 8), load16(at - ((i + 1) * step)));   # (8-443) / (8-445)
+            store64(s + 32 + (i * 8), load16(at + (i * step)));   # (8-442) / (8-444)
+            i = i + 1;
+        }
+        if (h264_db_filter(s, chroma, bs, offa, offb, qpp, qpq) != 0) {
+            i = 0;
+            while (i < 3) {
+                store16(at - ((i + 1) * step), load64(s + (i * 8)));   # (8-447) / (8-449)
+                store16(at + (i * step), load64(s + 32 + (i * 8)));   # (8-446) / (8-448)
+                i = i + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# 8.7: deblock the picture p (every macroblock reconstructed into frame f), macroblocks in address order. A
+# macroblock's left / top edge is filtered unless it lies on the picture's edge, the macroblock's slice has
+# disable_deblocking_filter_idc 1, or 2 with the neighbour in another slice; its internal edges unless 1.
+fn h264_deblock_picture(p, f): i64 {
+    var w = h264_pic_width(p);
+    var n = w * h264_pic_height(p);
+    var addr = 0;
+    while (addr < n) {
+        var mb = h264_pic_mb(p, addr);
+        var idc = load64(mb + H264_MB_DB_IDC);
+        if (idc != 1) {
+            var slice = h264_mb_slice(mb);
+            var left = (addr % w) != 0;
+            if (left && (idc == 2) && (h264_mb_slice(h264_pic_mb(p, addr - 1)) != slice)) { left = 0; }
+            var top = addr >= w;
+            if (top && (idc == 2) && (h264_mb_slice(h264_pic_mb(p, addr - w)) != slice)) { top = 0; }
+            if (left) { h264_db_edge(p, f, addr, 0, 1, 0); }
+            h264_db_edge(p, f, addr, 0, 1, 4);
+            h264_db_edge(p, f, addr, 0, 1, 8);
+            h264_db_edge(p, f, addr, 0, 1, 12);
+            if (top) { h264_db_edge(p, f, addr, 0, 0, 0); }
+            h264_db_edge(p, f, addr, 0, 0, 4);
+            h264_db_edge(p, f, addr, 0, 0, 8);
+            h264_db_edge(p, f, addr, 0, 0, 12);
+            var plane = 1;
+            while (plane < 3) {
+                if (left) { h264_db_edge(p, f, addr, plane, 1, 0); }
+                h264_db_edge(p, f, addr, plane, 1, 4);
+                if (top) { h264_db_edge(p, f, addr, plane, 0, 0); }
+                h264_db_edge(p, f, addr, plane, 0, 4);
+                plane = plane + 1;
+            }
+        }
+        addr = addr + 1;
+    }
+    return DR_OK;
+}
+
 # --- h264_dpb.cyr ---
 
 # @public — drishti H.264/AVC pictures in and out, 0.9.0: the decoded picture
@@ -51368,11 +51644,13 @@ fn h264_recon_mb(p, f, addr, slice, cqp_cb, cqp_cr): i64 {
 #   +168 first_mb_in_slice of its last slice (arbitrary slice order)
 #   +176 PicWidthInMbs, +184 FrameHeightInMbs, +192 dpb size of the last picture begun (a change at an IDR)
 #   +200 IdrPicFlag
+#   +208 where the decoder stopped, for a flush after it (h264_dpb_flush_stopped): 0 unknown, 1 at a picture of
+#        PicOrderCnt +216, 2 at a picture every waiting one precedes (an IDR picture, an mmco 5)
 # Slot (H264_DPB_SLOT bytes): +0 frame (DrFrame), +8 view (the cropped DrFrame record, kept), +16 state,
 #   +24 PicOrderCnt, +32 output sequence number.
 
 enum H264DpbConst {
-    H264_DPB_SIZE = 208;   # bytes
+    H264_DPB_SIZE = 224;   # bytes
     H264_DPB_SLOT = 40;    # bytes
     H264_SLOT_EMPTY    = 0;
     H264_SLOT_DECODING = 1;
@@ -51767,6 +52045,52 @@ fn h264_dpb_flush(dpb): i64 {
     return 0;
 }
 
+# Where a decode that cannot go on stopped (h264_dpb_flush_stopped): kind 0 unknown, 1 at a picture of PicOrderCnt
+# poc, 2 at a picture every waiting one precedes in output order.
+fn h264_dpb_set_stop(dpb, kind, poc): i64 {
+    store64(dpb + 208, kind);
+    store64(dpb + 216, poc);
+    return 0;
+}
+
+# PicOrderCnt of the picture being decoded (as h264_dpb_poc derived it).
+fn h264_dpb_cur_poc(dpb): i64 {
+    var top = load64(dpb + 152);
+    var bot = load64(dpb + 160);
+    if (bot < top) { return bot; }
+    return top;
+}
+
+# The end of a decode that stopped before the stream did (a refusal or a failure): only the waiting pictures that
+# precede, in output order, the picture it stopped at become ready — the stream's output order puts that picture
+# (and what the decoder never reached) before any picture of larger PicOrderCnt, so releasing one would claim a
+# place it does not have. A stop at an IDR picture or an mmco 5 releases every waiting picture (C.4.4 outputs them
+# all first); a stop whose picture's order is unknown releases none.
+fn h264_dpb_flush_stopped(dpb): i64 {
+    h264_dpb_release(dpb);
+    var kind = load64(dpb + 208);
+    if (kind == 2) { return h264_dpb_bump_all(dpb); }
+    if (kind != 1) { return 0; }
+    var more = 1;
+    while (more != 0) {
+        more = 0;
+        var best = 0 - 1;
+        var i = 0;
+        while (i < load64(dpb + 16)) {
+            var s = h264_dpb_slot(dpb, i);
+            if (load64(s + 16) == H264_SLOT_WAITING) {
+                if ((best < 0) || (load64(s + 24) < load64(h264_dpb_slot(dpb, best) + 24))) { best = i; }
+            }
+            i = i + 1;
+        }
+        if ((best >= 0) && (load64(h264_dpb_slot(dpb, best) + 24) < load64(dpb + 216))) {
+            h264_dpb_bump(dpb);
+            more = 1;
+        }
+    }
+    return 0;
+}
+
 # --- h264_dec.cyr ---
 
 # @public — drishti H.264/AVC streaming decoder: NAL units in, pictures out.
@@ -51785,10 +52109,10 @@ fn h264_dpb_flush(dpb): i64 {
 # What is in scope but not built yet is refused the same way with
 # H264_REFUSE_NOT_YET, so the conformance gate can hold each stream to exactly
 # how far the decoder gets (roadmap.md § 0.9.x lists the batches that build
-# the rest). 0.9.0 bite 3 DECODES an I slice under CAVLC with the 4x4
-# transform, flat scaling and the deblocking filter off
-# (disable_deblocking_filter_idc 1): parsed (src/h264_mb.cyr), reconstructed
-# (src/h264_recon.cyr), and its picture output in order (src/h264_dpb.cyr).
+# the rest). 0.9.0 DECODES an I slice under CAVLC with the 4x4 transform and
+# flat scaling: parsed (src/h264_mb.cyr), reconstructed (src/h264_recon.cyr),
+# its picture deblocked once whole (src/h264_deblock.cyr, bite 4) and output
+# in order (src/h264_dpb.cyr).
 # Any other CAVLC I slice in scope has its data parsed in full before the
 # refusal, so a malformed one fails instead; every other slice is refused at
 # its header. Picture assembly refuses, beside: a gap in frame_num and an IDR
@@ -51802,12 +52126,15 @@ fn h264_dpb_flush(dpb): i64 {
 # picture's visible extent), each valid until the next call on the decoder;
 # h264_decoder_flush ends the stream (the last picture finishes, every waiting
 # one becomes ready). After a refusal or a failure the stream stops, and a
-# flush still releases what was decoded whole before it.
+# flush releases what was decoded whole before it that precedes, in output
+# order, the picture the decode stopped at (a leading picture decoded after
+# an IDR picture but shown before it keeps the IDR picture back).
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/h264_trace.cyr,
-# src/h264_ps.cyr, src/h264_slice.cyr, src/h264_cavlc.cyr, src/h264_mb.cyr.
-# Every symbol carries the h264_ family prefix (h264_decoder_* / h264_dec_*).
+# src/h264_ps.cyr, src/h264_slice.cyr, src/h264_cavlc.cyr, src/h264_mb.cyr,
+# src/h264_recon.cyr, src/h264_deblock.cyr, src/h264_dpb.cyr. Every symbol
+# carries the h264_ family prefix (h264_decoder_* / h264_dec_*).
 #
 # Spec: ITU-T Rec. H.264 (06/2026) — 7.3.1 / 7.4.1 (NAL units, Table 7-1),
 # 7.4.1.2.1 (parameter-set activation), A.2 (profiles: what each tool
@@ -51865,6 +52192,7 @@ fn h264_decoder_new(): i64 {
     store64(d, st);
     if (h264_cavlc_init() != DR_OK) { return 0; }
     if (h264_recon_init() != DR_OK) { return 0; }
+    if (h264_db_init() != DR_OK) { return 0; }
     var pic = h264_pic_new();
     if (pic == 0) { return 0; }
     store64(d + 48, pic);
@@ -51930,6 +52258,7 @@ fn h264_decoder_push(d, nal, len): i64 {
     var err = load64(d + 8);
     if (err != DR_OK) { return err; }
     store64(d + 24, load64(d + 24) + 1);
+    h264_dpb_set_stop(load64(d + 56), 0, 0);   # a unit that fails before a slice header leaves the stop unknown
     var ref_idc = 0;
     var ntype = 0;
     var rc = h264_nal_hdr_parse(nal, len, &ref_idc, &ntype);
@@ -51980,8 +52309,9 @@ fn h264_decoder_push(d, nal, len): i64 {
     if (newpic && h264_dpb_has_cur(dpb)) {
         # the previous picture is over: it must be whole
         if (h264_pic_complete(pic) == 0) { return h264_dec_fail(d, H264_ERR_MISSING_MB); }
-        h264_dpb_finish(dpb);
+        h264_dec_finish(d);
     }
+    h264_dec_note_stop(d, sps, sh, newpic);
     var why = h264_dec_scope(sps, pps, sh);
     if (why != H264_REFUSE_NONE) { return h264_dec_refuse(d, why); }
     if (h264_dec_decodable(sps, pps, sh) == 0) {
@@ -52010,13 +52340,39 @@ fn h264_decoder_push(d, nal, len): i64 {
 }
 
 # 1 when 0.9.0 decodes the slice whole: one h264_mb_parseable parses (a CAVLC I slice in scope, 4x4 transforms),
-# with flat scaling (no scaling matrix in the SPS or the PPS) and the deblocking filter off for it
-# (disable_deblocking_filter_idc 1). Scaling matrices come with 0.9.3, the deblocking filter with the next bite.
+# with flat scaling (no scaling matrix in the SPS or the PPS). Scaling matrices come with 0.9.3.
 fn h264_dec_decodable(sps, pps, sh): i64 {
     if (h264_mb_parseable(sps, pps, sh) == 0) { return 0; }
     if ((h264_sps_scaling_matrix_flag(sps) != 0) || (h264_pps_scaling_matrix_flag(pps) != 0)) { return 0; }
-    if (h264_sh_disable_deblock(sh) != 1) { return 0; }
     return 1;
+}
+
+# Should this slice stop the decode, where in output order it stopped (h264_dpb_flush_stopped): at a new picture,
+# every waiting picture for an IDR picture (unless no_output_of_prior_pics_flag: C.4.4 then drops what waits) or an
+# mmco 5, else that picture's PicOrderCnt (8.2.1; a field's is left unknown: drishti derives a frame's); within a
+# picture, the picture's own (an mmco 5 picture output every waiting one when it began, so none waits inside it).
+fn h264_dec_note_stop(d, sps, sh, newpic): i64 {
+    var dpb = load64(d + 56);
+    if (newpic) {
+        if (h264_dpb_has_mmco5(sh)) { return h264_dpb_set_stop(dpb, 2, 0); }
+        if (h264_sh_nal_type(sh) == H264_NAL_IDR) {
+            if (h264_sh_no_output_of_prior_pics(sh) != 0) { return h264_dpb_set_stop(dpb, 0, 0); }
+            return h264_dpb_set_stop(dpb, 2, 0);
+        }
+        if (h264_sps_frame_mbs_only(sps) == 0) { return h264_dpb_set_stop(dpb, 0, 0); }
+        return h264_dpb_set_stop(dpb, 1, h264_dpb_poc(dpb, sps, sh));
+    }
+    if (h264_dpb_has_cur(dpb)) { return h264_dpb_set_stop(dpb, 1, h264_dpb_cur_poc(dpb)); }
+    return h264_dpb_set_stop(dpb, 0, 0);
+}
+
+# The picture being decoded is whole: the deblocking filter over it (8.7, src/h264_deblock.cyr), then it waits for
+# output (src/h264_dpb.cyr).
+fn h264_dec_finish(d): i64 {
+    var dpb = load64(d + 56);
+    h264_deblock_picture(load64(d + 48), h264_dpb_cur_frame(dpb));
+    h264_dpb_finish(dpb);
+    return DR_OK;
 }
 
 # The first slice of a picture the decoder decodes: the frame_num check (7.4.3), the pictures an IDR picture or an
@@ -52062,19 +52418,22 @@ fn h264_decoder_output_poc(d): i64 { return h264_dpb_out_poc(load64(d + 56)); }
 
 # End of the stream: the picture being decoded finishes (it must be whole), and every picture waiting for output
 # becomes ready (take them with h264_decoder_output). After a refusal or a failure the unfinished picture is
-# dropped instead and the pictures decoded whole before it are released all the same. Returns DR_OK, the
-# decoder's sticky error, or H264_ERR_MISSING_MB for a last picture that is not whole (which then sticks).
+# dropped instead, and of the pictures decoded whole before it only those that precede, in output order, the
+# picture the decoder stopped at are released (h264_dpb_flush_stopped). Returns DR_OK, the decoder's sticky error,
+# or H264_ERR_MISSING_MB for a last picture that is not whole (which then sticks; the stream has ended, so every
+# whole picture is released).
 fn h264_decoder_flush(d): i64 {
     var dpb = load64(d + 56);
+    var stopped = load64(d + 8) != DR_OK;
     if (h264_dpb_has_cur(dpb)) {
         if ((load64(d + 8) == DR_OK) && h264_pic_complete(load64(d + 48))) {
-            h264_dpb_finish(dpb);
+            h264_dec_finish(d);
         } else {
             h264_dpb_abandon(dpb);
             if (load64(d + 8) == DR_OK) { h264_dec_fail(d, H264_ERR_MISSING_MB); }
         }
     }
-    h264_dpb_flush(dpb);
+    if (stopped) { h264_dpb_flush_stopped(dpb); } else { h264_dpb_flush(dpb); }
     return load64(d + 8);
 }
 

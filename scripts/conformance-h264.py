@@ -785,12 +785,12 @@ GEN_CASES = [
     # (name, encoder, frames, width, height, encoder options, expectation, guard). The GUARD proves the case holds
     # the property it exists for, read from ffmpeg's header trace (not drishti's). x264 codes I pictures below the
     # --qp it is given (its ipratio), and turns deblocking off by itself where the QP makes the filter a no-op.
-    # all-intra Constrained Baseline: CAVLC, Intra_4x4 / Intra_16x16, deblocking on
-    ('x264-intra-qcif', 'x264', 5, 176, 144, '--profile baseline --keyint 1 --qp 26', 'refuse not-yet',
+    # all-intra Constrained Baseline: CAVLC, Intra_4x4 / Intra_16x16, deblocking on (0.9.0 bite 4 decodes them)
+    ('x264-intra-qcif', 'x264', 5, 176, 144, '--profile baseline --keyint 1 --qp 26', 'all',
      lambda f: f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['profile'] == 66 and f['deblock_idc'] == {0}),
     ('x264-intra-qp10', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 10', 'all',
      lambda f: max(f['qp']) <= 10),
-    ('x264-intra-qp45', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 45', 'refuse not-yet',
+    ('x264-intra-qp45', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 45', 'all',
      lambda f: min(f['qp']) >= 40 and f['deblock_idc'] == {0}),
     ('x264-intra-nodeblock', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 30 --no-deblock',
      'all', lambda f: f['deblock_idc'] == {1}),
@@ -808,15 +808,15 @@ GEN_CASES = [
     ('openh264-intra-nodeblock', 'openh264', 5, 176, 144, '-iper 1 -rc -1 -lqp 0 26 -deblockIdc 1', 'all',
      lambda f: f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['deblock_idc'] == {1}),
     ('x264-intra-deblock-offsets', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 34 --deblock -3:2',
-     'refuse not-yet', lambda f: f['alpha'] == {-3} and f['beta'] == {2} and f['deblock_idc'] == {0}),
+     'all', lambda f: f['alpha'] == {-3} and f['beta'] == {2} and f['deblock_idc'] == {0}),
     ('x264-intra-slices', 'x264', 3, 352, 288, '--profile baseline --keyint 1 --qp 28 --slices 4',
-     'refuse not-yet', lambda f: f['slices_per_pic'] == 4),
+     'all', lambda f: f['slices_per_pic'] == 4),
     # cropping: neither dimension a multiple of 16
-    ('x264-intra-crop', 'x264', 3, 200, 120, '--profile baseline --keyint 1 --qp 28', 'refuse not-yet',
+    ('x264-intra-crop', 'x264', 3, 200, 120, '--profile baseline --keyint 1 --qp 28', 'all',
      lambda f: f['crop'] == 1),
-    ('x264-intra-odd', 'x264', 3, 34, 18, '--profile baseline --keyint 1 --qp 28', 'refuse not-yet',
+    ('x264-intra-odd', 'x264', 3, 34, 18, '--profile baseline --keyint 1 --qp 28', 'all',
      lambda f: f['crop'] == 1),
-    ('openh264-intra-qcif', 'openh264', 5, 176, 144, '-iper 1 -rc -1 -lqp 0 26', 'refuse not-yet',
+    ('openh264-intra-qcif', 'openh264', 5, 176, 144, '-iper 1 -rc -1 -lqp 0 26', 'all',
      lambda f: f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['profile'] == 66),
 ]
 

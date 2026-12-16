@@ -1,0 +1,300 @@
+#!/usr/bin/env -S python3 -I
+"""Spec-literal port of the H.264 deblocking filter for pictures of intra macroblocks (ITU-T Rec. H.264 (06/2026)
+8.7), the known answers tests/h264_deblock.tcyr holds drishti's src/h264_deblock.cyr to.
+
+Written from the spec, not from drishti: the spec's names and order, nothing optimised.
+  8.7      the macroblock loop in address order; filterLeftMbEdgeFlag / filterTopMbEdgeFlag /
+           filterInternalEdgesFlag from disable_deblocking_filter_idc (2: a neighbour in another slice is not
+           available); luma edges 0, 4, 8, 12 vertical then horizontal (transform_size_8x8_flag 0), chroma edges 0
+           and 4 at ChromaArrayType 1
+  8.7.1    the eight samples across an edge (8-442 - 8-449), MbaffFrameFlag 0
+  8.7.2    chroma bS from the luma edge, filterOffsetA / B of q0's slice, qPp / qPq (I_PCM: QPY 0), and
+  8.7.2.1  bS for intra macroblocks in frames: 4 on a macroblock edge, else 3 (the inter cases come with 0.9.1)
+  8.7.2.2  qPav, indexA / indexB, alpha / beta (Table 8-16), filterSamplesFlag
+  8.7.2.3  bS < 4 (Table 8-17's tC0, tC, the delta, p'1 / q'1 for luma)
+  8.7.2.4  bS 4 (the strong filter, chroma's p'0 / q'0 only)
+at 8-bit samples. Tables 8-16 and 8-17 are images in the PDF, lost from its text layer: they were read from the
+rendered page (and are checked here for the shape the spec gives them).
+
+  --answers   print the known answers as Cyrius calls
+  --check     run the port's own checks and exit
+"""
+import random
+import sys
+
+BitDepth = 8
+
+
+def Clip3(lo, hi, x):
+    return lo if x < lo else hi if x > hi else x
+
+
+def Clip1(x):
+    return Clip3(0, (1 << BitDepth) - 1, x)
+
+
+# Table 8-16, indexA / indexB 0..51 (0..15 are 0)
+ALPHA = [0] * 16 + [4, 4, 5, 6, 7, 8, 9, 10, 12, 13,
+                    15, 17, 20, 22, 25, 28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203,
+                    226, 255, 255]
+BETA = [0] * 16 + [2, 2, 2, 3, 3, 3, 3, 4, 4, 4,
+                   6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18]
+# Table 8-17, t'C0 for bS 1, 2, 3, indexA 0..51
+TC0 = {
+    1: [0] * 23 + [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13],
+    2: [0] * 21 + [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 10, 11, 12, 13, 15,
+                   17],
+    3: [0] * 17 + [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16,
+                   18, 20, 23, 25],
+}
+
+QPC_TABLE = {30: 29, 31: 30, 32: 31, 33: 32, 34: 32, 35: 33, 36: 34, 37: 34, 38: 35, 39: 35, 40: 36, 41: 36,
+             42: 37, 43: 37, 44: 37, 45: 38, 46: 38, 47: 38, 48: 39, 49: 39, 50: 39, 51: 39}   # Table 8-15
+
+
+def QPC_of(QPY, qPOffset):   # 8.5.8, (8-311), QpBdOffsetC 0
+    qPI = Clip3(0, 51, QPY + qPOffset)
+    return qPI if qPI < 30 else QPC_TABLE[qPI]
+
+
+def filter_set(p, q, chromaEdgeFlag, bS, filterOffsetA, filterOffsetB, qPp, qPq):
+    """8.7.2 from the point bS, filterOffsetA / B and qPp / qPq are known: p[ 0..3 ], q[ 0..3 ] in; (p'[ 0..2 ],
+    q'[ 0..2 ], filterSamplesFlag) out. ChromaArrayType 1 (chromaStyleFilteringFlag = chromaEdgeFlag)."""
+    # 8.7.2.2
+    qPav = (qPp + qPq + 1) >> 1   # (8-453)
+    indexA = Clip3(0, 51, qPav + filterOffsetA)   # (8-454)
+    indexB = Clip3(0, 51, qPav + filterOffsetB)   # (8-455)
+    alpha = ALPHA[indexA] * (1 << (BitDepth - 8))   # (8-456) / (8-458)
+    beta = BETA[indexB] * (1 << (BitDepth - 8))   # (8-457) / (8-459)
+    filterSamplesFlag = (bS != 0 and abs(p[0] - q[0]) < alpha and abs(p[1] - p[0]) < beta and
+                         abs(q[1] - q[0]) < beta)   # (8-460)
+    chromaStyleFilteringFlag = chromaEdgeFlag   # (8-450), ChromaArrayType != 3
+    pp = [p[0], p[1], p[2]]
+    qq = [q[0], q[1], q[2]]
+    if not filterSamplesFlag:   # (8-451), (8-452)
+        return pp, qq, 0
+    ap = abs(p[2] - p[0])   # (8-463)
+    aq = abs(q[2] - q[0])   # (8-464)
+    if bS < 4:   # 8.7.2.3
+        tC0 = TC0[bS][indexA] * (1 << (BitDepth - 8))   # (8-461) / (8-462)
+        if not chromaStyleFilteringFlag:
+            tC = tC0 + (1 if ap < beta else 0) + (1 if aq < beta else 0)   # (8-465)
+        else:
+            tC = tC0 + 1   # (8-466)
+        delta = Clip3(-tC, tC, ((((q[0] - p[0]) << 2) + (p[1] - q[1]) + 4) >> 3))   # (8-467)
+        pp[0] = Clip1(p[0] + delta)   # (8-468)
+        qq[0] = Clip1(q[0] - delta)   # (8-469)
+        if not chromaStyleFilteringFlag and ap < beta:
+            pp[1] = p[1] + Clip3(-tC0, tC0, (p[2] + ((p[0] + q[0] + 1) >> 1) - (p[1] << 1)) >> 1)   # (8-470)
+        if not chromaStyleFilteringFlag and aq < beta:
+            qq[1] = q[1] + Clip3(-tC0, tC0, (q[2] + ((p[0] + q[0] + 1) >> 1) - (q[1] << 1)) >> 1)   # (8-472)
+    else:   # 8.7.2.4
+        if not chromaStyleFilteringFlag and ap < beta and abs(p[0] - q[0]) < ((alpha >> 2) + 2):   # (8-476)
+            pp[0] = (p[2] + 2 * p[1] + 2 * p[0] + 2 * q[0] + q[1] + 4) >> 3   # (8-477)
+            pp[1] = (p[2] + p[1] + p[0] + q[0] + 2) >> 2   # (8-478)
+            pp[2] = (2 * p[3] + 3 * p[2] + p[1] + p[0] + q[0] + 4) >> 3   # (8-479)
+        else:
+            pp[0] = (2 * p[1] + p[0] + q[1] + 2) >> 2   # (8-480)
+        if not chromaStyleFilteringFlag and aq < beta and abs(p[0] - q[0]) < ((alpha >> 2) + 2):   # (8-483)
+            qq[0] = (p[1] + 2 * p[0] + 2 * q[0] + 2 * q[1] + q[2] + 4) >> 3   # (8-484)
+            qq[1] = (p[0] + q[0] + q[1] + q[2] + 2) >> 2   # (8-485)
+            qq[2] = (2 * q[3] + 3 * q[2] + q[1] + q[0] + p[0] + 4) >> 3   # (8-486)
+        else:
+            qq[0] = (2 * q[1] + q[0] + p[1] + 2) >> 2   # (8-487)
+    return pp, qq, 1
+
+
+def deblock_picture(W, H, S, mbs, cqp_cb, cqp_cr):
+    """8.7 on a picture of W x H macroblocks, every one intra: S = [ Y, Cb, Cr ] (lists of rows, modified in place);
+    mbs[ addr ] = dict(slice, idc, offA, offB, qp, pcm) (offA / offB are FilterOffsetA / B: twice the _div2)."""
+    def qPz(addr, chroma, iCbCr):   # 8.7.2
+        qpy = 0 if mbs[addr]['pcm'] else mbs[addr]['qp']
+        if not chroma:
+            return qpy
+        return QPC_of(qpy, cqp_cb if iCbCr == 0 else cqp_cr)
+
+    def edge(CurrMbAddr, chromaEdgeFlag, iCbCr, verticalEdgeFlag, E):
+        """8.7.1 for the nE locations E[ k ] = (xEk, yEk)."""
+        s = S[0] if not chromaEdgeFlag else S[1 + iCbCr]
+        xI, yI = (CurrMbAddr % W) * 16, (CurrMbAddr // W) * 16   # 6.4.1
+        xP, yP = (xI, yI) if not chromaEdgeFlag else (xI // 2, (yI + 2 - 1) // 2)
+        dy = 1   # fieldModeInFrameFilteringFlag 0
+        for (xE, yE) in E:
+            if verticalEdgeFlag:
+                q = [s[yP + dy * yE][xP + xE + i] for i in range(4)]   # (8-442)
+                p = [s[yP + dy * yE][xP + xE - i - 1] for i in range(4)]   # (8-443)
+                pz = (xP + xE - 1, yP + dy * yE)   # where p0 lies
+            else:
+                q = [s[yP + dy * (yE + i) - (yE % 2)][xP + xE] for i in range(4)]   # (8-444)
+                p = [s[yP + dy * (yE - i - 1) - (yE % 2)][xP + xE] for i in range(4)]   # (8-445)
+                pz = (xP + xE, yP + dy * (yE - 1) - (yE % 2))
+            # bS (8.7.2.1, intra, frame macroblocks): 4 on a macroblock edge, else 3; a chroma edge takes the bS of the
+            # luma edge holding luma sample ( 2 * x, 2 * y ) of its q0 (8.7.2): for ChromaArrayType 1 a macroblock
+            # edge maps to a macroblock edge, chroma edge 4 to luma edge 8
+            mb_edge = (xE == 0) if verticalEdgeFlag else (yE == 0)
+            bS = 4 if mb_edge else 3
+            # the macroblocks of p0 and q0 (6.4.1 inverted); filterOffsetA / B are q0's slice's
+            unit = 16 if not chromaEdgeFlag else 8
+            mb_p = (pz[1] // unit) * W + (pz[0] // unit)
+            mb_q = CurrMbAddr
+            pp, qq, _ = filter_set(p, q, chromaEdgeFlag, bS, mbs[mb_q]['offA'], mbs[mb_q]['offB'],
+                                   qPz(mb_p, chromaEdgeFlag, iCbCr), qPz(mb_q, chromaEdgeFlag, iCbCr))
+            for i in range(3):
+                if verticalEdgeFlag:
+                    s[yP + dy * yE][xP + xE + i] = qq[i]   # (8-446)
+                    s[yP + dy * yE][xP + xE - i - 1] = pp[i]   # (8-447)
+                else:
+                    s[yP + dy * (yE + i) - (yE % 2)][xP + xE] = qq[i]   # (8-448)
+                    s[yP + dy * (yE - i - 1) - (yE % 2)][xP + xE] = pp[i]   # (8-449)
+
+    for CurrMbAddr in range(W * H):
+        mb = mbs[CurrMbAddr]
+        # 6.4.11.1 (6.4.8: here every macroblock is decoded; "available" for idc 2 means in the same slice)
+        mbAddrA = CurrMbAddr - 1 if CurrMbAddr % W != 0 else None
+        mbAddrB = CurrMbAddr - W if CurrMbAddr >= W else None
+        availA = mbAddrA is not None and mbs[mbAddrA]['slice'] == mb['slice']
+        availB = mbAddrB is not None and mbs[mbAddrB]['slice'] == mb['slice']
+        filterInternalEdgesFlag = mb['idc'] != 1
+        filterLeftMbEdgeFlag = not (CurrMbAddr % W == 0 or mb['idc'] == 1 or (mb['idc'] == 2 and not availA))
+        filterTopMbEdgeFlag = not (CurrMbAddr < W or mb['idc'] == 1 or (mb['idc'] == 2 and not availB))
+        # luma: vertical edges left to right, then horizontal top to bottom
+        if filterLeftMbEdgeFlag:
+            edge(CurrMbAddr, 0, 0, 1, [(0, k) for k in range(16)])
+        if filterInternalEdgesFlag:
+            for xE in (4, 8, 12):
+                edge(CurrMbAddr, 0, 0, 1, [(xE, k) for k in range(16)])
+        if filterTopMbEdgeFlag:
+            edge(CurrMbAddr, 0, 0, 0, [(k, 0) for k in range(16)])
+        if filterInternalEdgesFlag:
+            for yE in (4, 8, 12):
+                edge(CurrMbAddr, 0, 0, 0, [(k, yE) for k in range(16)])
+        # chroma, Cb then Cr: the left edge, the internal edge 4, the top edge, the internal edge 4
+        for iCbCr in range(2):
+            if filterLeftMbEdgeFlag:
+                edge(CurrMbAddr, 1, iCbCr, 1, [(0, k) for k in range(8)])
+            if filterInternalEdgesFlag:
+                edge(CurrMbAddr, 1, iCbCr, 1, [(4, k) for k in range(8)])
+            if filterTopMbEdgeFlag:
+                edge(CurrMbAddr, 1, iCbCr, 0, [(k, 0) for k in range(8)])
+            if filterInternalEdgesFlag:
+                edge(CurrMbAddr, 1, iCbCr, 0, [(k, 4) for k in range(8)])
+
+
+# ---------------------------------------------------------------------------
+# The test pictures: blocky, so edges filter. An LCG x = ( x * 1103515245 + 12345 ) & 0x7fffffff gives, per plane,
+# first one base per 4x4 block (( x >> 16 ) & 255, blocks in raster order), then each sample in raster order its
+# block's base plus ( ( x >> 16 ) % 7 ) - 3, clipped.
+# ---------------------------------------------------------------------------
+def blocky_planes(W, H, seed):
+    x = seed
+    planes = []
+    for (w, h) in ((W * 16, H * 16), (W * 8, H * 8), (W * 8, H * 8)):
+        bases = []
+        for _ in range((w // 4) * (h // 4)):
+            x = (x * 1103515245 + 12345) & 0x7fffffff
+            bases.append((x >> 16) & 255)
+        pl = [[0] * w for _ in range(h)]
+        for yy in range(h):
+            for xx in range(w):
+                x = (x * 1103515245 + 12345) & 0x7fffffff
+                pl[yy][xx] = Clip1(bases[(yy // 4) * (w // 4) + (xx // 4)] + ((x >> 16) % 7) - 3)
+        planes.append(pl)
+    return planes
+
+
+def digest_of(vals):
+    d = 0
+    for k, v in enumerate(vals):
+        d = (d * 31 + (v & 0xffff) + k) % (1 << 31)
+    return d
+
+
+def answers():
+    rng = random.Random(0x264DEB10)
+    out = []
+    out.append('    # h264_deblock_ref.py --answers: fset(hex p0..p3 q0..q3, chroma, bS, offA, offB, qPp, qPq,')
+    out.append('    # filterSamplesFlag, hex p\'0..2 q\'0..2)')
+    n = 0
+    while n < 320:
+        chroma = n % 2
+        bS = 1 + (n // 2) % 4
+        qPp = rng.randrange(52)
+        qPq = Clip3(0, 51, qPp + rng.randrange(-6, 7))
+        offA = 2 * rng.randrange(-6, 7)
+        offB = 2 * rng.randrange(-6, 7)
+        # samples near an edge: a step of up to the alpha of the QP, slopes within beta often enough
+        base = rng.randrange(256)
+        step = rng.randrange(-40, 41)
+        slope = rng.choice([0, 1, 2, 3, 6, 12])
+        p = [Clip1(base + rng.randrange(-slope, slope + 1) * i + rng.randrange(-1, 2)) for i in range(4)]
+        q = [Clip1(base + step + rng.randrange(-slope, slope + 1) * i + rng.randrange(-1, 2)) for i in range(4)]
+        if rng.random() < 0.15:
+            p = [rng.choice([0, 255]) for _ in range(4)]   # the extremes: Clip1
+        pp, qq, flag = filter_set(p, q, chroma, bS, offA, offB, qPp, qPq)
+        out.append('    fset("%s", %d, %d, %d, %d, %d, %d, %d, "%s");' % (
+            ''.join('%02x' % v for v in p + q), chroma, bS, offA, offB, qPp, qPq, flag,
+            ''.join('%02x' % v for v in pp + qq)))
+        n += 1
+    out.append('    # dtab(table 0 alpha / 1 beta / 2..4 tC0 for bS 1..3, hex: indexA 0..51, a byte each)')
+    for k, t in enumerate((ALPHA, BETA, TC0[1], TC0[2], TC0[3])):
+        h = ''.join('%02x' % v for v in t)
+        out.append('    dtab(%d, "%s");' % (k, h))
+    out.append('    # dmb(hex per macroblock: slice idc offA+12 offB+12 qp pcm, a byte each), then')
+    out.append('    # dpic(W, H, seed, cqp_cb, cqp_cr, digest, Y[ 0 ][ 0 ], Cr[ last ][ last ])')
+    for n in range(32):
+        W, H = rng.choice([(3, 2), (2, 3), (4, 2), (1, 3), (3, 1)])
+        if 4 <= n < 12:
+            W, H = rng.choice([(3, 2), (4, 2), (3, 1)])   # rows of 3 or 4: a slice can start mid-row
+        seed = rng.randrange(1, 1 << 30)
+        cqp_cb = rng.randrange(-12, 13)
+        cqp_cr = rng.randrange(-12, 13)
+        nmb = W * H
+        # slices: contiguous runs in address order, each with its own idc and offsets
+        cuts = sorted(rng.sample(range(1, nmb), rng.randrange(0, min(3, nmb)))) if nmb > 1 else []
+        if 4 <= n < 12:   # every slice idc 2, and one starting mid-row: its left and top edges meet other slices
+            cuts = sorted(set(cuts) | {rng.choice([a for a in range(1, nmb) if a % W != 0])})
+        mbs = []
+        sl = 0
+        params = {}
+        for a in range(nmb):
+            if a in cuts:
+                sl += 1
+            if sl not in params:
+                idc = rng.choice([0, 0, 2, 1]) if n >= 12 else 2 if n >= 4 else 0
+                params[sl] = (idc, 2 * rng.randrange(-6, 7), 2 * rng.randrange(-6, 7))
+            idc, offA, offB = params[sl]
+            mbs.append({'slice': sl, 'idc': idc, 'offA': offA, 'offB': offB,
+                        'qp': rng.choice([rng.randrange(52), rng.randrange(28, 52)]), 'pcm': rng.random() < 0.12})
+        S = blocky_planes(W, H, seed)
+        deblock_picture(W, H, S, mbs, cqp_cb, cqp_cr)
+        flat = [v for row in S[0] for v in row] + [v for row in S[1] for v in row] + [v for row in S[2] for v in row]
+        hexmb = ''.join('%02x%02x%02x%02x%02x%02x' % (m['slice'], m['idc'], m['offA'] + 12, m['offB'] + 12, m['qp'],
+                                                      1 if m['pcm'] else 0) for m in mbs)
+        for i in range(0, len(hexmb), 96):
+            out.append('    dmb("%s");' % hexmb[i:i + 96])
+        out.append('    dpic(%d, %d, %d, %d, %d, %d, %d, %d);' % (W, H, seed, cqp_cb, cqp_cr, digest_of(flat),
+                                                               S[0][0][0], S[2][-1][-1]))
+    print('\n'.join(out))
+
+
+def check():
+    for t in (ALPHA, BETA, TC0[1], TC0[2], TC0[3]):
+        assert len(t) == 52 and t == sorted(t), t
+    assert ALPHA[15] == 0 and ALPHA[16] == 4 and ALPHA[51] == 255 and BETA[16] == 2 and BETA[51] == 18
+    assert TC0[1][51] == 13 and TC0[2][51] == 17 and TC0[3][51] == 25
+    assert all(TC0[1][i] <= TC0[2][i] <= TC0[3][i] for i in range(52))
+    # the filter leaves a flat edge flat, and below indexA 16 changes nothing
+    pp, qq, f = filter_set([90] * 4, [90] * 4, 0, 4, 0, 0, 40, 40)
+    assert pp == [90] * 3 and qq == [90] * 3 and f == 1
+    pp, qq, f = filter_set([90, 91, 92, 93], [94, 95, 96, 97], 0, 4, 0, 0, 10, 10)
+    assert f == 0
+    print('h264_deblock_ref: checks pass')
+
+
+if __name__ == '__main__':
+    if '--check' in sys.argv:
+        check()
+    elif '--answers' in sys.argv:
+        answers()
+    else:
+        print(__doc__)
