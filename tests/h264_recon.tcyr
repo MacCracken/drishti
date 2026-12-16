@@ -10,7 +10,9 @@
 # availability of each 4x4 block's neighbouring samples for every set of
 # available neighbouring macroblocks (6.4.3, 6.4.12, 8.3.1.2). Each answer is
 # checked whole through a position-weighted digest and two values in full.
-# And 32 whole macroblocks, every position on a 2 x 2 picture in both kinds
+# And 36 whole macroblocks, every position on a 2 x 2 picture in both kinds,
+# each run in slice 0 and in slice 1 (four with Diagonal_Down_Left or
+# Vertical_Left in block 5, whose top right comes from mbAddrC)
 # (Intra_4x4 block by block; Intra_16x16 with DC-only blocks; chroma with no
 # residual, a DC only or both; levels large enough to clip; Cb and Cr offsets
 # apart), set up as the parse leaves them and reconstructed whole. Then
@@ -190,7 +192,16 @@ fn mbl(hex): i64 {
 }
 var Mb_Pic = 0;
 var Mb_Frame = 0;
+var Mb_Slice = 0;  # the slice a whole macroblock runs in: each answer runs in 0 and in 1 (a fixed 0 shows)
 fn mbkat(target, kind, modes, i16mode, cmode, qp, cqp_cb, cqp_cr, cbp_c, seed, digest, first, last): i64 {
+    Mb_Slice = 0;
+    mbkat_in(target, kind, modes, i16mode, cmode, qp, cqp_cb, cqp_cr, cbp_c, seed, digest, first, last);
+    Mb_Slice = 1;
+    mbkat_in(target, kind, modes, i16mode, cmode, qp, cqp_cb, cqp_cr, cbp_c, seed, digest, first, last);
+    dr_fill(Mb_Lv, 0, 400 * 8);
+    return 0;
+}
+fn mbkat_in(target, kind, modes, i16mode, cmode, qp, cqp_cb, cqp_cr, cbp_c, seed, digest, first, last): i64 {
     if (Mb_Lv == 0) { mbl(""); }
     if (Mb_Pic == 0) {
         Mb_Pic = h264_pic_new();
@@ -217,13 +228,13 @@ fn mbkat(target, kind, modes, i16mode, cmode, qp, cqp_cb, cqp_cr, cbp_c, seed, d
     }
     var a = 0;
     while (a < 4) {
-        if (a < target) { store64(h264_pic_mb(Mb_Pic, a), 0); }
+        if (a < target) { store64(h264_pic_mb(Mb_Pic, a), Mb_Slice); }
         a = a + 1;
     }
     # the record (h264_mb.cyr's H264Mb layout) and the coefficient scratch (H264MbCoef) as the parse leaves them
     var mb = h264_pic_mb(Mb_Pic, target);
     dr_fill(mb, 0, H264_MB_SIZE);
-    store64(mb, 0);
+    store64(mb, Mb_Slice);
     store64(mb + 8, kind);
     store64(mb + 32, cbp_c);
     store64(mb + 40, qp);
@@ -264,7 +275,7 @@ fn mbkat(target, kind, modes, i16mode, cmode, qp, cqp_cb, cqp_cr, cbp_c, seed, d
         }
         c = c + 1;
     }
-    var rc = h264_recon_mb(Mb_Pic, Mb_Frame, target, 0, cqp_cb, cqp_cr);
+    var rc = h264_recon_mb(Mb_Pic, Mb_Frame, target, Mb_Slice, cqp_cb, cqp_cr);
     # the target's samples: Y 16 x 16, then Cb and Cr 8 x 8, rows in order
     var out = alloc(384 * 8);
     var mx = (target % 2) * 16;
@@ -281,7 +292,6 @@ fn mbkat(target, kind, modes, i16mode, cmode, qp, cqp_cb, cqp_cr, cbp_c, seed, d
     var ok = 1;
     if ((rc != DR_OK) || (kat_digest(out, 384) != digest) || (load64(out) != first)) { ok = 0; }
     if (load64(out + (383 * 8)) != last) { ok = 0; }
-    dr_fill(Mb_Lv, 0, 400 * 8);
     return kat_note(ok, "mbkat", modes);
 }
 
@@ -1208,6 +1218,14 @@ fn test_recon_kats() {
     mbkat(2, 2, "5815006058221452", 0, 2, 5, 11, -8, 1, 163246648, 9636612, 129, 207);
     mbl("0a400020fbffec1000001101fffe103000210b000210e000111300041140001");
     mbkat(3, 2, "7352462481820534", 2, 1, 22, -9, -8, 1, 29922156, 20705312, 131, 13);
+    mbl("002ffea049fffe0bbffff0c6ffe3110fff2112ffff1150002");
+    mbkat(2, 1, "0105636520370804", 2, 0, 9, -8, -5, 1, 829598977, 611872986, 0, 154);
+    mbl("044000211000011140001");
+    mbkat(2, 1, "0734275274352538", 2, 2, 4, 12, -1, 1, 103778742, 384416853, 48, 188);
+    mbl("029000305efffe06a0002087ffff08cfff208f00030ca00030de00020fe0003");
+    mbkat(2, 1, "2773633077324410", 1, 0, 4, 11, 6, 0, 186607291, 485979476, 116, 48);
+    mbl("0080003009000101effff043000105cffff075000207ffff10920001");
+    mbkat(2, 1, "7238576822785251", 1, 2, 46, -9, 0, 0, 984681328, 100868008, 255, 2);
     # qpc(QPY, offset, QPC)
     qpc(0, -12, 0);
     qpc(0, 0, 0);
@@ -1366,7 +1384,7 @@ fn test_recon_kats() {
     qpc(51, 0, 39);
     qpc(51, 12, 39);
     assert_eq(Kat_Bad, 0, "every known answer of h264_intra_ref.py matches");
-    assert_eq(Kat_N, 1024, "1024 known answers checked");
+    assert_eq(Kat_N, 1064, "1064 known answers checked (the 36 whole macroblocks in slice 0 and in slice 1)");
     return 0;
 }
 
@@ -1396,13 +1414,14 @@ fn test_recon_tables() {
 
 # mbAddrC and mbAddrD (6.4.9, frame): on a 3 x 3 picture, decoded macroblocks of slice 0 except where noted.
 fn test_recon_nb_cd() {
+    # a 3 x 2 picture: not square, so a width taken for the height (or the reverse) shows
     var p = h264_pic_new();
-    assert_eq(h264_pic_begin(p, fx_sps_wh(2, 2)), DR_OK, "3 x 3 picture begun");
+    assert_eq(h264_pic_begin(p, fx_sps_wh(2, 1)), DR_OK, "3 x 2 picture begun");
     var i = 0;
-    while (i < 9) { store64(h264_pic_mb(p, i), 0); i = i + 1; }
-    # mb 4 (centre): C = 4 - 3 + 1 = 2, D = 4 - 3 - 1 = 0
-    assert_eq(h264_rc_nb_cd(p, 4, 0, 0), 2, "centre: mbAddrC 2");
-    assert_eq(h264_rc_nb_cd(p, 4, 1, 0), 0, "centre: mbAddrD 0");
+    while (i < 6) { store64(h264_pic_mb(p, i), 0); i = i + 1; }
+    # mb 4 (bottom centre): C = 4 - 3 + 1 = 2, D = 4 - 3 - 1 = 0
+    assert_eq(h264_rc_nb_cd(p, 4, 0, 0), 2, "bottom centre: mbAddrC 2");
+    assert_eq(h264_rc_nb_cd(p, 4, 1, 0), 0, "bottom centre: mbAddrD 0");
     # mb 3 (left column): D not available ((3 % 3) == 0); C = 1
     assert_eq(h264_rc_nb_cd(p, 3, 1, 0), 0 - 1, "left column: no mbAddrD");
     assert_eq(h264_rc_nb_cd(p, 3, 0, 0), 1, "left column: mbAddrC 1");
@@ -1411,7 +1430,7 @@ fn test_recon_nb_cd() {
     assert_eq(h264_rc_nb_cd(p, 5, 1, 0), 1, "right column: mbAddrD 1");
     # top row: neither
     assert_eq(h264_rc_nb_cd(p, 1, 0, 0), 0 - 1, "top row: no mbAddrC");
-    assert_eq(h264_rc_nb_cd(p, 1, 1, 0), 0 - 1, "top row: no mbAddrD");
+    assert_eq(h264_rc_nb_cd(p, 2, 1, 0), 0 - 1, "top row: no mbAddrD");
     # another slice's macroblock is not available (6.4.8): mb 2 in slice 1
     store64(h264_pic_mb(p, 2), 1);
     assert_eq(h264_rc_nb_cd(p, 4, 0, 0), 0 - 1, "mbAddrC of another slice: not available");
@@ -1422,12 +1441,31 @@ fn test_recon_nb_cd() {
     return 0;
 }
 
+# The table fill writes inside its tables only: a guard zone after them stays as it was (0.9.0 review: QPC's last
+# group of eight spilled into the next table).
+fn test_recon_fill_bounds() {
+    var t = alloc(H264_RC_TAB_SIZE + 64);
+    dr_fill(t, 0xA5, H264_RC_TAB_SIZE + 64);
+    h264_rc_fill_tables(t);
+    var bad = 0;
+    var i = 0;
+    while (i < 64) {
+        if (load8(t + H264_RC_TAB_SIZE + i) != 0xA5) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "nothing written past the tables");
+    assert_eq(load64(t + H264_RC_QPC + (51 * 8)), 39, "QPC(51) 39, the last entry");
+    assert_eq(load64(t + H264_RC_LS), 160, "LevelScale4x4(0, 0, 0) still 160 after QPC");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_recon_oom();
     test_recon_kats();
     test_recon_tables();
     test_recon_nb_cd();
+    test_recon_fill_bounds();
     return assert_summary();
 }
 

@@ -37,6 +37,13 @@ var Cfg_CropR = 0;
 var Cfg_CropT = 0;
 var Cfg_CropB = 0;
 var Cfg_MaxDec = 0 - 1; # max_dec_frame_buffering in VUI bitstream_restriction (-1: no VUI)
+var Cfg_Reorder = 0;    # max_num_reorder_frames there (-1 with no VUI)
+var Cfg_PpsTail = 0;    # PPS: the High tail without a scaling matrix (second_chroma_qp_index_offset Cfg_Cqp2)
+var Cfg_Cqp = 0;        # PPS: chroma_qp_index_offset
+var Cfg_Cqp2 = 0;       # PPS: second_chroma_qp_index_offset (with the tail)
+var Cfg_SpsScaling = 0; # High SPS: seq_scaling_matrix_present_flag 1, every list absent (fall-back rule A)
+var Cfg_DepthL = 0;     # High SPS: bit_depth_luma_minus8
+var Cfg_DepthC = 0;     # High SPS: bit_depth_chroma_minus8
 var Cfg_Bfp = 0;        # PPS: bottom_field_pic_order_in_frame_present_flag
 var Cfg_PpsScaling = 0; # PPS: the High tail with pic_scaling_matrix_present_flag 1
 var Cfg_PpsId = 0;      # PPS: pic_parameter_set_id
@@ -60,12 +67,20 @@ var Sl_N = 2;           # macroblocks in the slice
 var Sl_Pcm = 0 - 1;     # -1: empty I_NxN macroblocks; else I_PCM with samples from this base (fx_pcm_y / _c)
 var Sl_Rem0 = 0 - 1;    # -1: block 0 takes its predicted mode too; else rem_intra4x4_pred_mode for block 0 ...
 var Sl_Rem0At = 0;      # ... of the slice's macroblock with this index (0: its first)
+var Sl_I16 = 0 - 1;     # >= 0: that macroblock is Intra_16x16 of this Intra16x16PredMode, no residual
+var Sl_Cmode = 0;       # intra_chroma_pred_mode of that macroblock (every other one: DC)
+var Sl_D1 = 0;          # delta_pic_order_cnt[ 1 ] (type 1, Cfg_Bfp 1)
+var Sl_PcmFlat = 0 - 1; # >= 0: I_PCM macroblock m is flat, every sample Sl_PcmFlat + 4 * m
+var Sl_ChromaDc = 0;    # 1: every I_NxN macroblock codes one chroma DC level +1 in Cb and in Cr
+var Sl_Junk = 0;        # 1: the slice data is 36 zero bits, then ones (an mb_type no exp-Golomb code holds)
 
 fn fx_defaults(): i64 {
     Cfg_Profile = 66; Cfg_CFlags = 0; Cfg_Level = 30; Cfg_Poc = 0; Cfg_LsbM4 = 0; Cfg_P1Az = 0; Cfg_P1NonRef = 0;
     Cfg_P1T2B = 0; Cfg_P1N = 0; Cfg_P1O0 = 0; Cfg_P1O1 = 0; Cfg_Wm1 = 1; Cfg_Hm1 = 0; Cfg_Gaps = 0; Cfg_Crop = 0;
     Cfg_CropL = 0; Cfg_CropR = 0; Cfg_CropT = 0; Cfg_CropB = 0; Cfg_MaxDec = 0 - 1; Cfg_Bfp = 0; Cfg_PpsScaling = 0;
     Cfg_PpsId = 0; Sl_Pps = 0; Cfg_Fmbs = 1; Sl_AlphaDiv2 = 0; Sl_BetaDiv2 = 0;
+    Cfg_Reorder = 0; Cfg_PpsTail = 0; Cfg_Cqp = 0; Cfg_Cqp2 = 0; Sl_I16 = 0 - 1; Sl_Cmode = 0; Sl_D1 = 0;
+    Sl_PcmFlat = 0 - 1; Sl_ChromaDc = 0; Sl_Junk = 0; Cfg_SpsScaling = 0; Cfg_DepthL = 0; Cfg_DepthC = 0;
     Sl_First = 0; Sl_Idr = 1; Sl_Ref = 3; Sl_Fn = 0; Sl_IdrId = 0; Sl_Lsb = 0; Sl_DBot = 0; Sl_D0 = 0; Sl_NoOut = 0;
     Sl_Mmco5 = 0; Sl_Deblock = 1; Sl_N = 2; Sl_Pcm = 0 - 1; Sl_Rem0 = 0 - 1; Sl_Rem0At = 0;
     return 0;
@@ -83,12 +98,13 @@ fn fx_sps(out_len): i64 {
     dr_bw_put_bits(bw, Cfg_CFlags, 8);    # constraint_set0..5_flag, reserved_zero_2bits
     dr_bw_put_bits(bw, Cfg_Level, 8);     # level_idc
     dr_ue_write(bw, 0);                   # seq_parameter_set_id
-    if (Cfg_Profile == 100) {
+    if ((Cfg_Profile == 100) || (Cfg_Profile == 110)) {
         dr_ue_write(bw, 1);               # chroma_format_idc 4:2:0
-        dr_ue_write(bw, 0);               # bit_depth_luma_minus8
-        dr_ue_write(bw, 0);               # bit_depth_chroma_minus8
+        dr_ue_write(bw, Cfg_DepthL);      # bit_depth_luma_minus8
+        dr_ue_write(bw, Cfg_DepthC);      # bit_depth_chroma_minus8
         dr_bw_put_bit(bw, 0);             # qpprime_y_zero_transform_bypass_flag
-        dr_bw_put_bit(bw, 0);             # seq_scaling_matrix_present_flag
+        dr_bw_put_bit(bw, Cfg_SpsScaling);   # seq_scaling_matrix_present_flag
+        if (Cfg_SpsScaling) { dr_bw_put_bits(bw, 0, 8); }   # seq_scaling_list_present_flag[ 0..7 ]: all absent
     }
     dr_ue_write(bw, 0);                   # log2_max_frame_num_minus4: frame_num u(4), MaxFrameNum 16
     dr_ue_write(bw, Cfg_Poc);             # pic_order_cnt_type
@@ -127,7 +143,7 @@ fn fx_sps(out_len): i64 {
         dr_ue_write(bw, 0);               # max_bits_per_mb_denom
         dr_ue_write(bw, 16);              # log2_max_mv_length_horizontal
         dr_ue_write(bw, 16);              # log2_max_mv_length_vertical
-        dr_ue_write(bw, 0);               # max_num_reorder_frames
+        dr_ue_write(bw, Cfg_Reorder);     # max_num_reorder_frames
         dr_ue_write(bw, Cfg_MaxDec);      # max_dec_frame_buffering
     }
     return fx_take(bw, out_len);
@@ -146,22 +162,28 @@ fn fx_pps(out_len): i64 {
     dr_bw_put_bits(bw, 0, 2);             # weighted_bipred_idc
     dr_se_write(bw, 0);                   # pic_init_qp_minus26
     dr_se_write(bw, 0);                   # pic_init_qs_minus26
-    dr_se_write(bw, 0);                   # chroma_qp_index_offset
+    dr_se_write(bw, Cfg_Cqp);             # chroma_qp_index_offset
     dr_bw_put_bit(bw, 1);                 # deblocking_filter_control_present_flag
     dr_bw_put_bit(bw, 0);                 # constrained_intra_pred_flag
     dr_bw_put_bit(bw, 0);                 # redundant_pic_cnt_present_flag
-    if (Cfg_PpsScaling) {
+    if (Cfg_PpsScaling || Cfg_PpsTail) {
         dr_bw_put_bit(bw, 0);             # transform_8x8_mode_flag
-        dr_bw_put_bit(bw, 1);             # pic_scaling_matrix_present_flag
-        dr_bw_put_bits(bw, 0, 6);         # pic_scaling_list_present_flag[ 0..5 ]: all fall back
-        dr_se_write(bw, 0);               # second_chroma_qp_index_offset
+        dr_bw_put_bit(bw, Cfg_PpsScaling);   # pic_scaling_matrix_present_flag
+        if (Cfg_PpsScaling) { dr_bw_put_bits(bw, 0, 6); }   # pic_scaling_list_present_flag[ 0..5 ]: all fall back
+        dr_se_write(bw, Cfg_Cqp2);        # second_chroma_qp_index_offset
     }
     return fx_take(bw, out_len);
 }
 
 # the I_PCM samples of macroblock m: luma i, and chroma i (Cb 0..63, Cr 64..127)
-fn fx_pcm_y(m, i): i64 { return (Sl_Pcm + (m * 37) + i) & 255; }
-fn fx_pcm_c(m, i): i64 { return (Sl_Pcm + (m * 11) + (3 * i) + 128) & 255; }
+fn fx_pcm_y(m, i): i64 {
+    if (Sl_PcmFlat >= 0) { return Sl_PcmFlat + (4 * m); }
+    return (Sl_Pcm + (m * 37) + i) & 255;
+}
+fn fx_pcm_c(m, i): i64 {
+    if (Sl_PcmFlat >= 0) { return Sl_PcmFlat + (4 * m); }
+    return (Sl_Pcm + (m * 11) + (3 * i) + 128) & 255;
+}
 
 # An I slice (slice_type 7) of PPS 0 under the knobs, then Sl_N macroblocks from Sl_First.
 fn fx_slice(out_len): i64 {
@@ -178,7 +200,7 @@ fn fx_slice(out_len): i64 {
     }
     if ((Cfg_Poc == 1) && (Cfg_P1Az == 0)) {
         dr_se_write(bw, Sl_D0);           # delta_pic_order_cnt[ 0 ]
-        if (Cfg_Bfp) { dr_se_write(bw, 0); }   # delta_pic_order_cnt[ 1 ]
+        if (Cfg_Bfp) { dr_se_write(bw, Sl_D1); }   # delta_pic_order_cnt[ 1 ]
     }
     if (Sl_Ref != 0) {                    # dec_ref_pic_marking()
         if (Sl_Idr) {
@@ -198,9 +220,24 @@ fn fx_slice(out_len): i64 {
         dr_se_write(bw, Sl_AlphaDiv2);    # slice_alpha_c0_offset_div2
         dr_se_write(bw, Sl_BetaDiv2);     # slice_beta_offset_div2
     }
+    if (Sl_Junk) {
+        dr_bw_put_bits(bw, 0, 32);        # 36 zero bits: an exp-Golomb prefix past 31 ...
+        dr_bw_put_bits(bw, 0, 4);
+        dr_bw_put_bits(bw, 4294967295, 32);   # ... and enough bits after it that the read is not short
+        dr_bw_put_bits(bw, 4294967295, 32);
+        return fx_take(bw, out_len);
+    }
     var m = 0;
     while (m < Sl_N) {
-        if (Sl_Pcm < 0) {
+        var cm = 0;
+        if (m == Sl_Rem0At) { cm = Sl_Cmode; }
+        if ((Sl_Pcm < 0) && (Sl_I16 >= 0) && (m == Sl_Rem0At)) {
+            dr_ue_write(bw, 1 + Sl_I16);  # mb_type I_16x16_<mode>_0_0 (Table 7-11: coded_block_pattern 0 / 0)
+            dr_ue_write(bw, cm);          # intra_chroma_pred_mode
+            dr_se_write(bw, 0);           # mb_qp_delta
+            dr_bw_put_bit(bw, 1);         # Intra16x16DCLevel: coeff_token 1, TotalCoeff 0 (nC 0, Table 9-5)
+        }
+        if ((Sl_Pcm < 0) && ((Sl_I16 < 0) || (m != Sl_Rem0At))) {
             dr_ue_write(bw, 0);           # mb_type I_NxN
             if ((Sl_Rem0 >= 0) && (m == Sl_Rem0At)) {
                 dr_bw_put_bit(bw, 0);     # prev_intra4x4_pred_mode_flag 0 for block 0
@@ -209,9 +246,19 @@ fn fx_slice(out_len): i64 {
             } else {
                 dr_bw_put_bits(bw, 65535, 16);   # prev_intra4x4_pred_mode_flag x 16: the predicted mode (DC here)
             }
-            dr_ue_write(bw, 0);           # intra_chroma_pred_mode DC
-            dr_ue_write(bw, 3);           # coded_block_pattern codeNum 3 -> 0: no residual
-        } else {
+            dr_ue_write(bw, cm);          # intra_chroma_pred_mode (DC but in the chosen macroblock)
+            if (Sl_ChromaDc) {
+                dr_ue_write(bw, 16);      # coded_block_pattern codeNum 16 -> 16 (Table 9-4): chroma DC only
+                dr_se_write(bw, 0);       # mb_qp_delta
+                # Cb, then Cr: coeff_token 1 (nC -1: TrailingOnes 1, TotalCoeff 1), trailing_ones_sign_flag 0 (+1),
+                # total_zeros 1 (0, Table 9-9 a): ChromaDCLevel { 1, 0, 0, 0 }
+                dr_bw_put_bits(bw, 5, 3);
+                dr_bw_put_bits(bw, 5, 3);
+            } else {
+                dr_ue_write(bw, 3);       # coded_block_pattern codeNum 3 -> 0: no residual
+            }
+        }
+        if (Sl_Pcm >= 0) {
             var mb = Sl_First + m;
             dr_ue_write(bw, 25);          # mb_type I_PCM
             while ((dr_bw_bit_pos(bw) & 7) != 0) { dr_bw_put_bit(bw, 0); }   # pcm_alignment_zero_bit
@@ -494,7 +541,10 @@ fn test_dpb_size() {
     Cfg_Profile = 88;
     assert_eq(fx_size(), 4, "level_idc 11 with constraint_set3 in Extended: level 1b");
     Cfg_Profile = 100;
-    assert_eq(fx_size(), 9, "level_idc 11 with constraint_set3 in High: level 1.1, 9");
+    assert_eq(h264_dpb_max_frames(fx_sps_store()), 9, "level_idc 11 with constraint_set3 in High: level 1.1, 9");
+    assert_eq(fx_size(), 0, "... and its dpb size 0: E.2.1 infers max_dec_frame_buffering 0 for an intra profile");
+    Cfg_CFlags = 0;
+    assert_eq(fx_size(), 9, "High without constraint_set3: MaxDpbFrames, 9");
     Cfg_Profile = 66; Cfg_CFlags = 0;
     Cfg_Level = 9;
     assert_eq(fx_size(), 4, "level_idc 9: level 1b");
@@ -504,6 +554,12 @@ fn test_dpb_size() {
     Cfg_Wm1 = 21; Cfg_Hm1 = 17;
     Cfg_Level = 20;
     assert_eq(fx_size(), 6, "level 2, CIF: 2376 / 396 = 6");
+    Cfg_Level = 12;
+    assert_eq(fx_size(), 6, "level 1.2, CIF: 2376 / 396 = 6");
+    Cfg_Level = 13;
+    assert_eq(fx_size(), 6, "level 1.3, CIF: 6");
+    Cfg_Level = 11;
+    assert_eq(fx_size(), 2, "level 1.1, CIF: 900 / 396 = 2");
     Cfg_Level = 31;
     assert_eq(fx_size(), 16, "level 3.1, CIF: 18000 / 396 = 45 -> 16");
     Cfg_Level = 7;
@@ -599,10 +655,10 @@ fn test_dpb_bumping() {
 # ================================================================
 fn test_dpb_view() {
     fx_defaults();
-    # 2 x 2 macroblocks (32 x 32), cropped left 1, right 2, top 1, bottom 3 (units of 2): 32 - 6 = 26 wide, 32 - 8 =
-    # 24 high, the visible picture starting at luma ( 2, 2 ), chroma ( 1, 1 )
+    # 2 x 2 macroblocks (32 x 32), cropped left 1, right 2, top 2, bottom 2 (units of 2; left and top apart): 32 - 6 =
+    # 26 wide, 32 - 8 = 24 high, the visible picture starting at luma ( 2, 4 ), chroma ( 1, 2 )
     Cfg_Wm1 = 1; Cfg_Hm1 = 1;
-    Cfg_Crop = 1; Cfg_CropL = 1; Cfg_CropR = 2; Cfg_CropT = 1; Cfg_CropB = 3;
+    Cfg_Crop = 1; Cfg_CropL = 1; Cfg_CropR = 2; Cfg_CropT = 2; Cfg_CropB = 2;
     var sps = fx_sps_store();
     var dpb = h264_dpb_new();
     h264_dpb_poc(dpb, sps, fx_sh());
@@ -632,10 +688,10 @@ fn test_dpb_view() {
     assert_eq(dr_frame_plane_height(v, 0), 24, "luma 24");
     assert_eq(dr_frame_plane_width(v, 1), 13, "chroma 13");
     assert_eq(dr_frame_plane_height(v, 2), 12, "chroma 12");
-    assert_eq(dr_frame_get(v, 0, 0, 0), (2 + 6) & 255, "luma ( 0, 0 ) is the frame's ( 2, 2 )");
-    assert_eq(dr_frame_get(v, 0, 25, 23), (27 + 75) & 255, "luma ( 25, 23 ) is the frame's ( 27, 25 )");
-    assert_eq(dr_frame_get(v, 1, 0, 0), (50 + 1 + 3) & 255, "Cb ( 0, 0 ) is the frame's ( 1, 1 )");
-    assert_eq(dr_frame_get(v, 2, 12, 11), (100 + 13 + 36) & 255, "Cr ( 12, 11 ) is the frame's ( 13, 12 )");
+    assert_eq(dr_frame_get(v, 0, 0, 0), (2 + 12) & 255, "luma ( 0, 0 ) is the frame's ( 2, 4 )");
+    assert_eq(dr_frame_get(v, 0, 25, 23), (27 + 81) & 255, "luma ( 25, 23 ) is the frame's ( 27, 27 )");
+    assert_eq(dr_frame_get(v, 1, 0, 0), (50 + 1 + 6) & 255, "Cb ( 0, 0 ) is the frame's ( 1, 2 )");
+    assert_eq(dr_frame_get(v, 2, 12, 11), (100 + 13 + 39) & 255, "Cr ( 12, 11 ) is the frame's ( 13, 13 )");
     assert_eq(dr_frame_plane_stride(v, 0), dr_frame_plane_stride(f, 0), "the same rows");
     return 0;
 }
@@ -707,7 +763,7 @@ fn test_dec_refusals() {
     assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "frame_num 2 after 0: refused");
     assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "a gap: not-yet (0.9.1)");
     assert_eq(h264_decoder_flush(d), DR_ERR_UNSUPPORTED, "flush returns the sticky refusal");
-    assert_eq(fx_drain_pocs(d), 0x01, "and still outputs the IDR picture");
+    assert_eq(fx_drain_pocs(d), 0, "and proves nothing in place (no VUI: max_num_reorder_frames 16)");
     # frame_num equal to PrevRefFrameNum, or one more modulo 16, is no gap: 15 then 0
     fx_defaults();
     Cfg_Poc = 2;
@@ -788,7 +844,7 @@ fn fx_stop_case(lsb, idr, noout, mmco5): i64 {
     Sl_Pps = 1; Sl_Fn = 2; Sl_Lsb = lsb; Sl_Idr = idr; Sl_NoOut = noout; Sl_Mmco5 = mmco5;
     if (idr) { Sl_Fn = 0; Sl_IdrId = 1; }
     if (fx_push_slice(d) != DR_ERR_UNSUPPORTED) { return 0 - 1; }
-    h264_decoder_flush(d);
+    h264_dec_flush(d, 0);   # the stop point (the proof is fx_stop_sound's)
     return fx_drain_pocs(d);
 }
 fn test_dec_stop() {
@@ -813,7 +869,7 @@ fn test_dec_stop() {
     fx_push_pps(d);
     Sl_Pps = 1; Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 12;
     assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "the leading picture refused");
-    h264_decoder_flush(d);
+    h264_dec_flush(d, 0);
     assert_eq(fx_drain_pocs(d), 0, "stopped at POC -4: the IDR picture kept back");
     # a stop inside a picture: the second slice of a picture of POC 4 refused (arbitrary slice order); the IDR
     # picture before it out, the picture itself dropped
@@ -824,7 +880,7 @@ fn test_dec_stop() {
     fx_push_slice(d);
     Sl_First = 0;
     assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "the picture's second slice refused");
-    h264_decoder_flush(d);
+    h264_dec_flush(d, 0);
     assert_eq(fx_drain_pocs(d), 0x01, "stopped inside POC 4: POC 0 out");
     # ... and inside a picture of POC -4 (lsb 12 after (0, 0)): nothing
     fx_defaults();
@@ -834,7 +890,7 @@ fn test_dec_stop() {
     fx_push_slice(d);
     Sl_First = 0;
     fx_push_slice(d);
-    h264_decoder_flush(d);
+    h264_dec_flush(d, 0);
     assert_eq(fx_drain_pocs(d), 0, "stopped inside POC -4: nothing out");
     # a unit that fails before any slice header (a truncated SPS): where it stopped is unknown, nothing out — not
     # the pictures before the last slice's (POC 2: -4 and 0 precede it), nor those below POC 0 (-4)
@@ -849,7 +905,7 @@ fn test_dec_stop() {
     store8(bad, 0x67);
     store8(bad + 1, 0x42);
     assert_eq(h264_decoder_push(d, bad, 2), DR_ERR_TRUNCATED, "a truncated SPS fails");
-    h264_decoder_flush(d);
+    h264_dec_flush(d, 0);
     assert_eq(fx_drain_pocs(d), 0, "stopped at no picture: nothing out");
     # a field-coded picture (an SPS re-sent with frame_mbs_only_flag 0: refused as interlaced): its order is not
     # derived, nothing out
@@ -861,7 +917,7 @@ fn test_dec_stop() {
     Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 4;
     assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "the interlaced picture refused");
     assert_eq(h264_decoder_refusal(d), H264_REFUSE_INTERLACED, "as interlaced");
-    h264_decoder_flush(d);
+    h264_dec_flush(d, 0);
     assert_eq(fx_drain_pocs(d), 0, "stopped at a field-coded picture: nothing out");
     # the end of a stream that did not stop: everything out, in order
     fx_defaults();
@@ -990,7 +1046,7 @@ fn test_dec_frames_kept() {
     fx_push_pps(d);
     Sl_Pps = 1; Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_Pcm = 0 - 1;
     assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "the parsed picture refused");
-    h264_decoder_flush(d);
+    h264_dec_flush(d, 0);
     assert_eq(fx_pcm_ok(h264_decoder_output(d), 5), 1, "the picture before it untouched");
     return 0;
 }
@@ -1055,6 +1111,256 @@ fn test_dec_assembly() {
     assert_eq(fx_push_slice(d), DR_OK, "Vertical below its own slice's macroblock: allowed");
     assert_eq(h264_decoder_flush(d), DR_OK, "the picture whole");
     assert_eq(dr_frame_get(h264_decoder_output(d), 0, 0, 16), 128, "copied down from the 128s above");
+    return 0;
+}
+
+# ================================================================
+# The 0.9.0 review's witnesses
+# ================================================================
+# The flush after a stop releases only pictures PROVEN in place (max_num_reorder_frames, E.2.1); h264_dec_flush with
+# sound 0 releases every picture shown before the stop. An IDR picture (POC 0) and a picture of POC 8 wait, then a
+# refused picture of POC 12 (a scaling matrix in PPS 1).
+fn fx_stop_sound(reorder, maxdec, sound): i64 {
+    fx_defaults();
+    Cfg_Reorder = reorder; Cfg_MaxDec = maxdec;
+    var d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 8;
+    fx_push_slice(d);
+    Cfg_PpsId = 1; Cfg_PpsScaling = 1;
+    fx_push_pps(d);
+    Sl_Pps = 1; Sl_Fn = 2; Sl_Lsb = 12;
+    if (fx_push_slice(d) != DR_ERR_UNSUPPORTED) { return 0 - 1; }
+    h264_dec_flush(d, sound);
+    return fx_drain_pocs(d);
+}
+fn test_dec_review() {
+    # max_num_reorder_frames 2: two waiting and the stop make 3 > 2, so the smallest (0) is in place; then 1 + 1 = 2 is
+    # not more than 2: a picture never reached could still precede 8 (the review's reordered stream did)
+    assert_eq(fx_stop_sound(2, 4, 1), 0x01, "reorder 2: only POC 0 proven in place");
+    assert_eq(fx_stop_sound(2, 4, 0), 0x0109, "best effort: 0 and 8");
+    assert_eq(fx_stop_sound(0, 4, 1), 0x0109, "reorder 0: both proven");
+    assert_eq(fx_stop_sound(0 - 1, 0 - 1, 1), 0, "no VUI: reorder inferred MaxDpbFrames (16): nothing proven");
+    # E.2.1's inference for an intra profile (High with constraint_set3_flag): max_dec_frame_buffering 0, so each
+    # picture leaves as it finishes, before the flush
+    fx_defaults();
+    Cfg_Profile = 100; Cfg_CFlags = 16;
+    assert_eq(fx_size(), 0, "High intra (constraint_set3): dpb size inferred 0");
+    assert_eq(h264_dpb_reorder_of(fx_sps_store()), 0, "and max_num_reorder_frames 0");
+    var d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2;
+    fx_push_slice(d);
+    assert_eq(fx_drain_pocs(d), 0x01, "the IDR picture out before any flush");
+    # mmco 5 resets prevPicOrderCntMsb (8.2.1.1): Msb 16 before it; the mmco 5 picture lsb 4 after (16, 2) is POC 20,
+    # then Top 0; the next, lsb 14 after (0, 0), is 14 > 8 ahead: Msb -16, POC -2 (with Msb left at 16: 14)
+    fx_defaults();
+    var sps = fx_sps_store();
+    var dpb = h264_dpb_new();
+    fx_dpb_pic(dpb, sps);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 6;
+    fx_dpb_pic(dpb, sps);
+    Sl_Fn = 2; Sl_Lsb = 12;
+    fx_dpb_pic(dpb, sps);
+    Sl_Fn = 3; Sl_Lsb = 2;
+    assert_eq(fx_dpb_pic(dpb, sps), 18, "Msb 16: 18");
+    Sl_Fn = 4; Sl_Lsb = 4; Sl_Mmco5 = 1;
+    assert_eq(fx_dpb_pic(dpb, sps), 20, "the mmco 5 picture: 20 before its subtraction");
+    Sl_Mmco5 = 0; Sl_Fn = 1; Sl_Lsb = 14;
+    assert_eq(fx_dpb_pic(dpb, sps), 0 - 2, "after the mmco 5: prevPicOrderCntMsb 0, POC -2");
+    # an IDR picture starts from prev (0, 0) whatever came before (8.2.1.1): after Msb 16, lsb 0 is POC 0
+    fx_defaults();
+    sps = fx_sps_store();
+    dpb = h264_dpb_new();
+    fx_dpb_pic(dpb, sps);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 6;
+    fx_dpb_pic(dpb, sps);
+    Sl_Fn = 2; Sl_Lsb = 12;
+    fx_dpb_pic(dpb, sps);
+    Sl_Fn = 3; Sl_Lsb = 2;
+    fx_dpb_pic(dpb, sps);
+    Sl_Idr = 1; Sl_IdrId = 1; Sl_Fn = 0; Sl_Lsb = 0;
+    assert_eq(fx_dpb_pic(dpb, sps), 0, "an IDR picture after Msb 16: POC 0");
+    # delta_pic_order_cnt[ 1 ] (8-10): type 1, a cycle of one offset 4; frame_num 1: expected 4, Top 4, Bottom 4 + 0
+    # + (-5): POC -1
+    fx_defaults();
+    Cfg_Poc = 1; Cfg_P1N = 1; Cfg_P1O0 = 4; Cfg_Bfp = 1;
+    sps = fx_sps_store();
+    dpb = h264_dpb_new();
+    fx_dpb_pic(dpb, sps);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_D1 = 0 - 5;
+    assert_eq(fx_dpb_pic(dpb, sps), 0 - 1, "type 1: Bottom 4 - 5, POC -1");
+    # pictures bumped but still untaken keep their frames while later pictures are decoded: a size-0 store, three
+    # I_PCM pictures, nothing drained until the end
+    fx_defaults();
+    Cfg_MaxDec = 0;
+    d = fx_dec();
+    Sl_Pcm = 1;
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_Pcm = 2;
+    fx_push_slice(d);
+    Sl_Fn = 2; Sl_Lsb = 4; Sl_Pcm = 3;
+    fx_push_slice(d);
+    h264_decoder_flush(d);
+    assert_eq(fx_pcm_ok(h264_decoder_output(d), 1), 1, "the first, ready since the second began, whole");
+    assert_eq(fx_pcm_ok(h264_decoder_output(d), 2), 1, "the second whole");
+    assert_eq(fx_pcm_ok(h264_decoder_output(d), 3), 1, "the third whole");
+    # ... and taken lazily across an IDR picture they come in output order, not by POC: 0, 6, then the new IDR's 0
+    fx_defaults();
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 6;
+    fx_push_slice(d);
+    Sl_Idr = 1; Sl_IdrId = 1; Sl_Fn = 0; Sl_Lsb = 0;
+    fx_push_slice(d);
+    h264_decoder_flush(d);
+    assert_eq(fx_drain_pocs(d), 0x010701, "drained at the end: 0, 6, then 0");
+    # a new dpb size alone (max_dec_frame_buffering re-sent 2 -> 3) at a non-IDR picture fails like a new picture size
+    fx_defaults();
+    Cfg_MaxDec = 2;
+    d = fx_dec();
+    fx_push_slice(d);
+    Cfg_MaxDec = 3;
+    fx_push_ps(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2;
+    assert_eq(fx_push_slice(d), H264_ERR_BAD_SLICE, "a new dpb size at a non-IDR picture fails");
+    # a stream that begins with a non-IDR picture decodes it (no size to compare with yet)
+    fx_defaults();
+    Sl_Idr = 0;
+    d = fx_dec();
+    assert_eq(fx_push_slice(d), DR_OK, "a first picture that is not IDR decodes");
+    assert_eq(h264_decoder_flush(d), DR_OK, "flushed");
+    assert_eq(fx_drain_pocs(d), 0x01, "and is out");
+    return 0;
+}
+
+# The parsing review's witnesses: refusals nothing else pins, and a parse before a refusal
+fn test_dec_parse_review() {
+    # a scaling matrix in the SPS (fall-back rule A: the default matrices) is refused like one in the PPS (0.9.3)
+    fx_defaults();
+    Cfg_Profile = 100; Cfg_SpsScaling = 1;
+    var d = fx_dec();
+    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "an SPS scaling matrix: refused");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "as not-yet");
+    # each half of the bit-depth test refuses alone (High 10: luma 10 bits, chroma 8; then the reverse)
+    fx_defaults();
+    Cfg_Profile = 110; Cfg_DepthL = 2;
+    d = fx_dec();
+    fx_push_slice(d);
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_BIT_DEPTH, "10-bit luma, 8-bit chroma: bit-depth");
+    fx_defaults();
+    Cfg_Profile = 110; Cfg_DepthC = 2;
+    d = fx_dec();
+    fx_push_slice(d);
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_BIT_DEPTH, "8-bit luma, 10-bit chroma: bit-depth");
+    # a not-yet slice in scope with CAVLC and the 4x4 transform has its data parsed before the refusal: malformed
+    # data under a scaling-matrix PPS fails as the data's error, not as a refusal
+    fx_defaults();
+    Cfg_PpsScaling = 1; Sl_Junk = 1;
+    d = fx_dec();
+    assert_eq(fx_push_slice(d), DR_ERR_BAD_VLC, "malformed data under a not-yet slice fails");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NONE, "and is no refusal");
+    # 7.4.1.2.4: nal_ref_idc going from 0 to non-zero starts a new picture as surely as the reverse. POC type 2: IDR
+    # (POC 0), a non-reference picture frame_num 1 (2 * 1 - 1 = 1), then a reference picture frame_num 1 (2 * 1 = 2):
+    # under type 2 nal_ref_idc alone tells the last two apart
+    fx_defaults();
+    Cfg_Poc = 2;
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Ref = 0;
+    assert_eq(fx_push_slice(d), DR_OK, "the non-reference picture");
+    Sl_Ref = 3;
+    assert_eq(fx_push_slice(d), DR_OK, "the reference picture of the same frame_num: a new picture");
+    assert_eq(h264_decoder_flush(d), DR_OK, "flushed");
+    assert_eq(fx_drain_pocs(d), 0x010203, "three pictures: 0, 1, 2");
+    return 0;
+}
+
+# second_chroma_qp_index_offset reaches Cr (8.5.8, 8.7.2): two flat I_PCM macroblocks (100 and 104 in every plane),
+# the filter on with offsets +12 / +12, chroma_qp_index_offset 12 and second_chroma_qp_index_offset -12. I_PCM's QPY
+# is 0 (8.7.2): luma qPav 0, indexA 12, alpha' 0: no filtering. Cb: QPC( 12 ) = 12, indexA = indexB = 24, alpha' 12 >
+# |100 - 104|, beta' 4 > 0, bS 4: p'0 = ( 2 * 100 + 100 + 104 + 2 ) >> 2 = 101, q'0 = ( 2 * 104 + 104 + 100 + 2 ) >> 2 =
+# 103. Cr: QPC( Clip3( 0, 51, -12 ) ) = 0, indexA 12: no filtering.
+fn test_dec_chroma_offsets() {
+    # ... and in the reconstruction: one macroblock (QP 26, the filter off) with ChromaDCLevel { 1, 0, 0, 0 } in Cb
+    # and Cr. f = [ 1 1 ; 1 1 ] (8-324). Cb: QPC( 26 + 12 ) = 35, LevelScale4x4( 5, 0, 0 ) = 16 * 18 = 288, dcC =
+    # ( 288 << 5 ) >> 5 = 288 (8-326), every r = ( 288 + 32 ) >> 6 = 5 (8-354): 128 + 5. Cr: QPC( 14 ) = 14,
+    # LevelScale4x4( 2, 0, 0 ) = 208, dcC = ( 208 << 2 ) >> 5 = 26, r = ( 26 + 32 ) >> 6 = 0: 128.
+    fx_defaults();
+    Cfg_Wm1 = 0; Cfg_PpsTail = 1; Cfg_Cqp = 12; Cfg_Cqp2 = 0 - 12;
+    Sl_N = 1; Sl_ChromaDc = 1;
+    var d0 = fx_dec();
+    assert_eq(fx_push_slice(d0), DR_OK, "a macroblock with chroma DC levels");
+    assert_eq(h264_decoder_flush(d0), DR_OK, "flushed");
+    var f0 = h264_decoder_output(d0);
+    assert_eq(dr_frame_get(f0, 1, 3, 5), 133, "Cb: 128 + 5 at QPC 35");
+    assert_eq(dr_frame_get(f0, 2, 3, 5), 128, "Cr: 128 + 0 at QPC 14 (second_chroma_qp_index_offset)");
+    assert_eq(dr_frame_get(f0, 0, 9, 9), 128, "luma: no residual");
+    fx_defaults();
+    Cfg_PpsTail = 1; Cfg_Cqp = 12; Cfg_Cqp2 = 0 - 12;
+    Sl_PcmFlat = 100; Sl_Pcm = 0; Sl_Deblock = 0; Sl_AlphaDiv2 = 6; Sl_BetaDiv2 = 6;
+    var d = fx_dec();
+    assert_eq(fx_push_slice(d), DR_OK, "two flat I_PCM macroblocks");
+    assert_eq(h264_decoder_flush(d), DR_OK, "flushed");
+    var f = h264_decoder_output(d);
+    var bad = 0;
+    var y = 0;
+    while (y < 8) {
+        if ((dr_frame_get(f, 1, 7, y) != 101) || (dr_frame_get(f, 1, 8, y) != 103)) { bad = bad + 1; }
+        if ((dr_frame_get(f, 2, 7, y) != 100) || (dr_frame_get(f, 2, 8, y) != 104)) { bad = bad + 1; }
+        if ((dr_frame_get(f, 1, 6, y) != 100) || (dr_frame_get(f, 1, 9, y) != 104)) { bad = bad + 1; }
+        y = y + 1;
+    }
+    y = 0;
+    while (y < 16) {
+        if ((dr_frame_get(f, 0, 15, y) != 100) || (dr_frame_get(f, 0, 16, y) != 104)) { bad = bad + 1; }
+        y = y + 1;
+    }
+    assert_eq(bad, 0, "Cb filtered to 101 / 103 at the edge, Cr and luma untouched");
+    return 0;
+}
+
+# The top-left and left neighbours a mode needs, through slices: a 2 x 2 picture whose macroblock 0 is slice 0 and 1..3
+# slice 1, so macroblock 3 has A (2) and B (1) but not D (0, another slice). Each mode needing p[ -1, -1 ] there is a
+# non-conforming stream; in one slice the same modes decode.
+fn fx_tl_case(one_slice, rem0, i16, cmode): i64 {
+    fx_defaults();
+    Cfg_Wm1 = 1; Cfg_Hm1 = 1;
+    var d = fx_dec();
+    if (one_slice == 0) {
+        Sl_N = 1;
+        fx_push_slice(d);
+        Sl_First = 1; Sl_N = 3;
+    } else {
+        Sl_N = 4;
+    }
+    Sl_Rem0 = rem0; Sl_I16 = i16; Sl_Cmode = cmode;
+    Sl_Rem0At = 2;
+    if (one_slice) { Sl_Rem0At = 3; }
+    return fx_push_slice(d);
+}
+fn test_dec_neighbours() {
+    # Intra_4x4_Diagonal_Down_Right in block 0 (the predicted mode is DC 2: rem 3 is mode 4)
+    assert_eq(fx_tl_case(0, 3, 0 - 1, 0), H264_ERR_BAD_MB, "Diagonal_Down_Right with mbAddrD in another slice");
+    assert_eq(fx_tl_case(1, 3, 0 - 1, 0), DR_OK, "Diagonal_Down_Right with mbAddrD in the slice");
+    # Intra_16x16_Plane
+    assert_eq(fx_tl_case(0, 0 - 1, 3, 0), H264_ERR_BAD_MB, "Intra_16x16_Plane with mbAddrD in another slice");
+    assert_eq(fx_tl_case(1, 0 - 1, 3, 0), DR_OK, "Intra_16x16_Plane with mbAddrD in the slice");
+    # Intra_Chroma_Plane
+    assert_eq(fx_tl_case(0, 0 - 1, 0 - 1, 3), H264_ERR_BAD_MB, "Intra_Chroma_Plane with mbAddrD in another slice");
+    assert_eq(fx_tl_case(1, 0 - 1, 0 - 1, 3), DR_OK, "Intra_Chroma_Plane with mbAddrD in the slice");
+    # the left neighbour of another slice: macroblock 1 of a 2 x 1 picture, Intra_4x4_Horizontal in its block 0 (A
+    # unavailable, so the predicted mode is DC: rem 1 is mode 1)
+    fx_defaults();
+    var d = fx_dec();
+    Sl_N = 1;
+    fx_push_slice(d);
+    Sl_First = 1; Sl_Rem0 = 1;
+    assert_eq(fx_push_slice(d), H264_ERR_BAD_MB, "Horizontal with mbAddrA in another slice");
+    fx_defaults();
+    d = fx_dec();
+    Sl_Rem0 = 1; Sl_Rem0At = 1;
+    assert_eq(fx_push_slice(d), DR_OK, "Horizontal with mbAddrA in the slice");
     return 0;
 }
 
@@ -1377,6 +1683,10 @@ fn main() {
     test_dec_pcm();
     test_dec_frames_kept();
     test_dec_assembly();
+    test_dec_review();
+    test_dec_parse_review();
+    test_dec_chroma_offsets();
+    test_dec_neighbours();
     test_dec_x264();
     test_dec_oom();
     return assert_summary();

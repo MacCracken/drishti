@@ -6,6 +6,22 @@
 
 ## Version
 
+**0.9.0** — cut 2026-12-15. **H.264's first pictures.** The H.264 arc (0.9.x) began at the scope the user set,
+openh264 parity (progressive 8-bit 4:2:0 Constrained Baseline / Main / High; everything else refused with a reason),
+with a budget of about a dozen batches, two dozen at most. Five bites, each committed as it landed (the user tags):
+the gate first and the header layer (`make conformance-h264`: the JVT suite of ITU-T H.264.1 against its own traces,
+ffmpeg's header trace and JM's output, and x264 / openh264 encodes where ffmpeg and openh264 agree); the I-slice
+macroblock layer and CAVLC, held symbol by symbol to JM's decoder traces; intra reconstruction, picture order count
+and cropped output; the deblocking filter; and the cut, three independent reviews in worktrees of their own whose
+findings were repaired (a heap overrun in a table fill, a picture released out of its place after a stop, a gate
+that passed a crashing refusal case, a 910 MB picture from a 32-byte SPS) and whose test gaps were closed. **The
+outcome holds:** every CAVLC intra picture in scope decodes bit-exact to JM (9 JVT vectors every frame, 45 more their
+leading intra pictures, 14 generated encodes); every in-scope stream drishti cannot finish yet is refused `not-yet` at
+the first slice that needs P / B slices, CABAC, the 8x8 transform or a scaling matrix.
+- **Gates at the cut:** make test 68 suites, 44,052 assertions, 267 s; fuzz 7,442; `make conformance-h264` 528 / 0 /
+  0 in 9 minutes; `make conformance` (AV1) 9311 / 0 / 0 / 0 in 45 minutes; bench / build / lint / fmt-check / vet /
+  version-check / dist-check / dup-check exit 0; dist stamped 0.9.0; every program builds.
+
 **0.8.12** — cut 2026-12-13. **Past AV1's dozen, by the user's decision:** a final P(-1) pass over the
 closed AV1 line (the first-party standard's audit, hardening, refactor and optimization sweep) before the H.264 arc.
 The audit: seven auditors in worktrees of their own (stream parse and the decoder API, block decode, reconstruction
@@ -2048,7 +2064,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h264_mb.cyr` | `h264_` (`h264_pic_*` / `h264_mb_*`) | `slice_data()` of CAVLC I slices and `macroblock_layer()` (I_NxN 4x4, Intra_16x16, I_PCM): neighbours, nC, Intra4x4PredMode, QP; the picture's macroblock records and coefficient scratch (0.9.0 bite 2) |
 | `src/h264_recon.cyr` | `h264_` (`h264_recon_*` / `h264_rc_*`) | intra reconstruction of one I macroblock: Intra_4x4 / Intra_16x16 / chroma prediction (8.3), I_PCM, the inverse zig-zag, QPC, flat LevelScale4x4, the DC transforms and the residual scaling and 4x4 transform (8.5), Clip1 into the picture (0.9.0 bite 3) |
 | `src/h264_deblock.cyr` | `h264_` (`h264_deblock_*` / `h264_db_*`) | the deblocking filter of a picture of intra macroblocks (8.7): the edge loop with disable_deblocking_filter_idc 0 / 1 / 2, bS 4 / 3, the thresholds of Tables 8-16 / 8-17, the bS < 4 and bS 4 filters (0.9.0 bite 4) |
-| `src/h264_dpb.cyr` | `h264_` (`h264_dpb_*`) | pictures in and out: picture order count of all three types with mmco 5 (8.2.1), the pictures waiting for output released in C.4's order (bumping by the dpb size of A.3.1 / Table A-1; everything at an IDR picture or an mmco 5), cropped DrFrame views from a DrFramePool; after a stopped decode, only the pictures shown before where it stopped (0.9.0 bites 3-4) |
+| `src/h264_dpb.cyr` | `h264_` (`h264_dpb_*`) | pictures in and out: picture order count of all three types with mmco 5 (8.2.1), the pictures waiting for output released in C.4's order (bumping by the dpb size of A.3.1 / Table A-1; everything at an IDR picture or an mmco 5), cropped DrFrame views from a DrFramePool; after a stopped decode, only the pictures `max_num_reorder_frames` proves in place (the conformance driver's best effort aside) (0.9.0) |
 | `src/h264_dec.cyr` | `h264_` (`h264_decoder_*`) | the streaming decoder: NAL units in, pictures out (`h264_decoder_output`, `h264_decoder_flush`); the 0.9.x scope decided at activation, out-of-scope streams refused with a reason (`h264_decoder_refusal`); a CAVLC I slice with the 4x4 transform and flat scaling DECODED (and its picture deblocked), any other in-scope I slice's data parsed whole and refused `not-yet`, every other in-scope slice refused `not-yet` at its header; picture assembly (a picture whole before the next, arbitrary slice order refused) (0.9.0) |
 | `src/h265_nal.cyr` | `h265_` | strict Annex-B scan, 2-byte NAL hdr, RBSP extract |
 | `src/h265_ps.cyr` | `h265_` | PTL, VPS/SPS/PPS + crop math + the DR_FRAME_MAX_DIM cap |
@@ -2304,29 +2320,28 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.9.0, H.264 first pixels** (roadmap § 0.9.x; planned 2026-12-15). The user set the arc's scope to
-> **openh264 parity** (progressive 8-bit 4:2:0 Constrained Baseline / Main / High; everything else refused on purpose)
-> and its budget to about a dozen batches, two dozen at most. 0.9.0's outcome: CAVLC I slices decode bit-exact on the
-> gate. **Bites 1 to 4 are done** (see the CHANGELOG): `make conformance-h264` holds every JVT vector's headers to
-> its own trace and to ffmpeg's, every slice-data element of the CAVLC I slices drishti parses to JM's decoder traces
-> (with bit positions), its decode to a ratchet expectation frame by frame against JM's YUV, and fourteen x264 /
-> openh264 all-intra encodes to ffmpeg + openh264. 0.9.0's OUTCOME HOLDS (bite 4): every CAVLC I slice in scope
-> decodes bit-exact, deblocked (nine JVT vectors every frame, 45 more their leading intra pictures, all fourteen
-> encodes); pictures leave in output order, cropped; every in-scope vector still refused before a picture needs
-> CABAC or the 8x8 transform, or shows inter pictures first (CVWP2 / CVWP3). The corpus is cached in the gitignored `build/h264-vectors/` (fetched by
-> the gate; the spec PDF is `build/h264-spec/`).
->
-> **0.9.0, the bite still to come:** (5) the cut: a review of bites 1-4 (fresh eyes: an agent in an isolated
-> worktree, per the memory), the docs, the version (0.8.12 -> 0.9.0 through the version-sync checklist). As each bite lands, regenerate `tests/h264/jvt.tsv` (`scripts/h264-jvt-manifest.py`: it seeds
-> each expectation from a decode run and the gate then judges those frames against JM; hand-made decisions go in its
-> MANUAL table) and move GEN_CASES.
+> **NOW: 0.9.1, Constrained Baseline** (roadmap § 0.9.x). 0.9.0 is cut (2026-12-15; see the CHANGELOG and the
+> Version block): CAVLC I slices decode bit-exact, deblocked, in output order, cropped, on a gate that judges every
+> JVT vector against JM. 0.9.1's outcome: every in-scope Baseline vector, and x264 / openh264 Baseline encodes, every
+> frame. Its work: P slices (P_Skip, the P_L0 partitions, P_8x8, motion vector prediction 8.4.1), constrained intra
+> prediction beside inter macroblocks, reference lists (8.2.4), reference marking (8.2.5: the sliding window, MMCO,
+> long-term references, the gaps in frame_num — today refused `not-yet`), C.4's DPB fullness with the reference
+> frames counted and `no_output_of_prior_pics_flag` (today refused `not-yet` while pictures wait), quarter- and
+> eighth-sample prediction (8.4.2), the boundary strengths of inter edges (bS 2 / 1 / 0, 8.7.2.1). Where to start:
+> `src/h264_mb.cyr`'s `h264_mb_parseable` / `h264_slice_data_i` take I slices only; `src/h264_dpb.cyr`'s header says
+> what 0.9.1 adds to the store; `src/h264_deblock.cyr`'s bS is the intra one. The corpus is cached in the gitignored
+> `build/h264-vectors/` (fetched by the gate; the spec PDF is `build/h264-spec/`, text and rendered pages: the
+> formulas of 8.3 / 8.5 / 8.7 and Tables 8-16 / 8-17 are images there). As each bite lands, regenerate
+> `tests/h264/jvt.tsv` (`scripts/h264-jvt-manifest.py`: it seeds each expectation from a decode run and the gate then
+> judges those frames against JM; hand-made decisions go in its MANUAL table) and move GEN_CASES.
 >
 > **WORK TO BE DONE — 2026-12-15.** In order:
 >
-> 1. **0.9.0's bites 3-5** (above).
+> 1. **0.9.1** (above): P slices and reference pictures, the Constrained Baseline corpus whole.
 > 2. **CI:** check it after the user pushes (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`; job
 >    logs need the user). 0.8.12 added the steps `scripts/version-check.sh`, `scripts/dup-check.sh`, the dist check,
->    the smoke run and `make fuzz`; none has run on the runner yet.
+>    the smoke run and `make fuzz`; none has run on the runner yet. 0.9.0 adds the H.264 suites (`h264_recon`,
+>    `h264_deblock`, `h264_dec`) to `make test`; `make conformance-h264` needs the corpus and stays off CI.
 > 3. **The user's decisions the audit left open** (`docs/audit/2026-12-12-audit.md` § Open): `av1_decode_stream`'s
 >    per-call decoder (PARSE-12); 5.6's temporal delimiter forgetting a pending frame header; one process-wide encoder
 >    for the one-shot calls (ENC-4's option a); libaom's "Invalid value of current_frame_id", not probed against dav1d.

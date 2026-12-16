@@ -4,14 +4,80 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### 0.9.0 (in progress) — H.264: first pixels, on a gate that cannot lie
+## [0.9.0] - 2026-12-15
 
-**The H.264 arc begins** (0.9.x), at the scope the user set on 2026-12-15: **openh264 parity**. drishti decodes
-progressive, 8-bit, 4:2:0 streams of the Constrained Baseline, Main and High profiles, and refuses everything else
-on purpose, documented (interlaced coding, other bit depths and chroma formats, lossless, FMO, ASO, redundant slices,
-SP / SI slices, data partitioning); encode is Constrained Baseline. The user's budget for the arc: about a dozen
-batches, two dozen at most. The plan is `docs/development/roadmap.md` § 0.9.x; 0.9.0's outcome is CAVLC I slices
-decoding bit-exact on the gate. Bites, newest first:
+**H.264: first pictures, on a gate that cannot lie.** The H.264 arc (0.9.x) begins at the scope the user set on
+2026-12-15, **openh264 parity**: drishti decodes progressive, 8-bit, 4:2:0 streams of the Constrained Baseline, Main
+and High profiles, and refuses everything else on purpose, with a reason (interlaced coding, other bit depths and
+chroma formats, lossless, FMO, ASO, redundant slices, SP / SI slices, data partitioning); encode will be Constrained
+Baseline. The user's budget for the arc: about a dozen batches, two dozen at most. The plan is
+`docs/development/roadmap.md` § 0.9.x. **0.9.0's outcome holds:** every CAVLC intra picture in scope decodes
+bit-exact to JM: 9 JVT conformance vectors every frame, 45 more their leading intra pictures, and 14 x264 / openh264
+encodes where ffmpeg and openh264 agree; every in-scope stream drishti cannot finish yet is refused `not-yet` at the
+first slice that needs P / B slices, CABAC, the 8x8 transform or a scaling matrix. Bites, newest first:
+
+- **Bite 5, the cut: three independent reviews, their findings repaired, the version.**
+  - **The review:** three reviewers, each in a git worktree of its own at 6a27ada, given the code and the spec but not
+    the author's conclusions — parsing and hostile input; reconstruction and deblocking; pictures, output and the
+    gate's honesty — each told to invent mutants of its own: the parsing review built 146 and fuzzed about 71,000
+    mutated streams, the reconstruction review built 33 and re-encoded or hand-built streams it checked against
+    ffmpeg and openh264, the third re-timed real encodes and rewrote their POCs. No formula or table is wrong in both
+    the code and its reference port, and no parse path crashes, overruns or hangs. They found:
+  - **A heap overrun (repaired):** the deblocking tables' fill wrote its last group of eight 32 bytes past the 2,080-
+    byte table (into the scratch allocated next to it, so harmlessly so far); the reconstruction's QPC fill spilled two
+    zeros into the next table, overwritten after. Both now write inside their tables (`dr_fill4`, new in the core), and
+    a test fills each into a buffer with a guard zone after it.
+  - **A picture out of its place (repaired):** bite 4's rule for the flush after a stop released every waiting picture
+    shown before the picture the decode stopped at, but a picture the decode never reached can come before one of
+    them (the reviewer re-timed an x264 encode: ffmpeg outputs POC 0, 4, 8, 12; drishti released 0 and 8). The public
+    `h264_decoder_flush` now releases only what is PROVEN in place: the smallest waiting picture while the waiting
+    pictures and the stop picture outnumber `max_num_reorder_frames` (E.2.1: no picture is preceded in decoding order
+    and followed in output order by more). The best-effort release stays for the conformance driver alone
+    (`h264_dec_flush(d, 0)`), whose every released picture the gate compares with JM's frame at its place.
+  - **The gate passed a crash (repaired):** a refusal case was MATCHED even when the driver segfaulted after printing
+    its REFUSED line (152 of the 206 decode cases are refusals). Every decode and gen case now needs the driver's
+    SUMMARY line and the exit code its outcome means; a canary (a crash injected into the flush) now fails all four
+    refusal cases it reaches. A `prefix N` past the reference's frame count is unjudgeable; four filter-on generated
+    cases now guard that their filter is on.
+  - **A decompression bomb (repaired):** a 32-byte SPS of 1024 x 1024 macroblocks made the decoder take 910 MB. No
+    level admits a frame over MaxFS = 139,264 macroblocks (Table A-1, levels 6 to 6.2): the SPS parser now refuses one
+    as `DR_ERR_OVERSIZE`, pinned at 1024 x 136 (parses) and 1024 x 137 (refused), frame and field.
+  - **E.2.1's inferences (added):** without bitstream_restriction, `max_dec_frame_buffering` and
+    `max_num_reorder_frames` are inferred 0 for the intra profiles (44, 86, 100, 110, 122, 244 with
+    constraint_set3_flag), else MaxDpbFrames; the store used MaxDpbFrames for both.
+  - **Test gaps closed:** 35 mutants built from the three reviews' findings (their surviving mutants, and the
+    repairs' own guards), 34 now killed by new witnesses, among them: `second_chroma_qp_index_offset` reaching Cr (through the filter, with flat I_PCM macroblocks, and through
+    the reconstruction, with a hand-coded chroma DC level whose expected samples are worked from the spec beside the
+    test); mbAddrD's and mbAddrA's availability through slices (Diagonal_Down_Right, Intra_16x16 and chroma Plane, and
+    Horizontal, refused across a slice boundary and decoded within one); the whole-macroblock answers run in slice 0
+    and in slice 1, four of them forcing block 5's top right through mbAddrC; a non-square picture for mbAddrC /
+    mbAddrD; mmco 5's reset of prevPicOrderCntMsb; draining lazily across an IDR picture; `delta_pic_order_cnt[ 1 ]`;
+    an IDR picture after a later Msb; crop top apart from left; frames bumped but not taken kept from the pool; a new
+    dpb size at a non-IDR picture; a first picture that is not IDR; level 1.2; the SPS half of the scaling-matrix
+    refusal; each half of the bit-depth refusal; a field slice's 33 references refused (a weight table holds 32);
+    `nal_ref_idc` going from 0 to non-zero starting a picture; malformed data under a not-yet slice failing; the
+    deblocking offsets and `dr_br_peek_bits`' width at both bounds. The 35th is equivalent: the QPC spill
+    re-introduced lands where the next fill overwrites it.
+  - **Corrections to the bites below:** bite 2 says the decoder parses "an in-scope I slice's data in full" before a
+    refusal: only one under CAVLC with the 4x4 transform (CABAC and the 8x8 transform are refused at the header). Bite
+    3 says the store's dpb size is "A.3.1 item h"'s and that C.4 "may release a picture EARLIER": the size is
+    `max_dec_frame_buffering`, and a picture may leave earlier or later than under C.4 (whose DPB is MaxDpbFrames
+    big and counts reference frames), the order the same. Bite 4's stop rule is replaced as above. And
+    `src/h264_trace.cyr` no longer says its readers are the only way the parsers read: a few reads go to the core
+    reader and report themselves.
+  - **Left for 0.9.3, the hardening batch (roadmap.md § 0.9.x):** the decoder's memory bound (every NAL unit's RBSP
+    copy and records live as long as the decoder: about a stream's own size over a long stream; now documented in
+    `src/h264_dec.cyr`), and the parse range checks the review found pinned at one end or none, none reaching memory:
+    `log2_max_pic_order_cnt_lsb_minus4`, `colour_plane_id`, `delta_scale`, `pic_init_qs_minus26`,
+    `long_term_frame_idx`, the weights, `slice_group_change_cycle`, the PPS's `seq_parameter_set_id`, the CAVLC level
+    range, a codeword ending exactly at the buffer's end, and the start-code and empty-NAL contracts of the scan.
+  - **The version:** 0.8.12 -> 0.9.0 (`VERSION`, `drishti_version()` 9000, README, state, dist).
+  - **The gate on the cut:** `make conformance-h264` 528 matched / 0 / 0 in 9 minutes (decode 206, fftrace 205, gen
+    14, trace 103); `make conformance` (AV1, run because bite 2 changed the shared bit reader) 9311 matched / 0
+    known-gap / 0 regressed / 0 skipped in 45 minutes; make test 68 suites, 44,052 assertions; fuzz 7,442 (0 oracle
+    failures); bench / build / lint / fmt-check / vet / version-check / dist-check / dup-check exit 0; dist stamped
+    0.9.0; every program builds. The first pass failed lint on three lines of this bite (two over 120 columns, one
+    untracked "not yet"), fixed, then dist regenerated and the light gates run again.
 
 - **Bite 4, the deblocking filter: every CAVLC intra picture in scope decodes bit-exact to JM.**
   - **`src/h264_deblock.cyr`** (new): the deblocking filter of a picture of intra macroblocks (8.7), run once the

@@ -18,9 +18,10 @@
 # flat scaling: parsed (src/h264_mb.cyr), reconstructed (src/h264_recon.cyr),
 # its picture deblocked once whole (src/h264_deblock.cyr, bite 4) and output
 # in order (src/h264_dpb.cyr).
-# Any other CAVLC I slice in scope has its data parsed in full before the
-# refusal, so a malformed one fails instead; every other slice is refused at
-# its header. Picture assembly refuses, beside: a gap in frame_num and an IDR
+# A CAVLC I slice with the 4x4 transform that is in scope but not decoded
+# yet (a scaling matrix: 0.9.3) has its data parsed in full before the
+# refusal, so a malformed one fails instead; every other slice (P / B,
+# CABAC, the 8x8 transform) is refused at its header. Picture assembly refuses, beside: a gap in frame_num and an IDR
 # picture with no_output_of_prior_pics_flag 1 while pictures wait (both
 # need the reference pictures of 0.9.1, src/h264_dpb.cyr), and arbitrary slice
 # order (H264_REFUSE_ASO: a slice that starts before the previous slice of its
@@ -31,9 +32,16 @@
 # picture's visible extent), each valid until the next call on the decoder;
 # h264_decoder_flush ends the stream (the last picture finishes, every waiting
 # one becomes ready). After a refusal or a failure the stream stops, and a
-# flush releases what was decoded whole before it that precedes, in output
-# order, the picture the decode stopped at (a leading picture decoded after
-# an IDR picture but shown before it keeps the IDR picture back).
+# flush releases, of what was decoded whole before it, only the pictures
+# proven to come first in the stream's output order (max_num_reorder_frames
+# bounds what the decode never reached; h264_dpb_flush_stopped).
+#
+# MEMORY: the pictures are pooled (src/h264_dpb.cyr), but each NAL unit's RBSP
+# copy, slice header and bit reader, and every SPS / PPS received, are taken
+# from the global allocator and never given back: a long stream grows the
+# process by about its own size (measured by the 0.9.0 review: ~10 KB a pass
+# of an 8.5 KB stream). The decoder's memory bound (ADR 0002's arena) is
+# roadmap.md § 0.9.x, 0.9.3.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/h264_trace.cyr,
@@ -323,11 +331,16 @@ fn h264_decoder_output_poc(d): i64 { return h264_dpb_out_poc(load64(d + 56)); }
 
 # End of the stream: the picture being decoded finishes (it must be whole), and every picture waiting for output
 # becomes ready (take them with h264_decoder_output). After a refusal or a failure the unfinished picture is
-# dropped instead, and of the pictures decoded whole before it only those that precede, in output order, the
-# picture the decoder stopped at are released (h264_dpb_flush_stopped). Returns DR_OK, the decoder's sticky error,
-# or H264_ERR_MISSING_MB for a last picture that is not whole (which then sticks; the stream has ended, so every
-# whole picture is released).
-fn h264_decoder_flush(d): i64 {
+# dropped instead, and of the pictures decoded whole before it only those PROVEN to come first in the stream's
+# output order are released (h264_dpb_flush_stopped's sound rule, max_num_reorder_frames). Returns DR_OK, the
+# decoder's sticky error, or H264_ERR_MISSING_MB for a last picture that is not whole (which then sticks; the
+# stream has ended, so every whole picture is released).
+fn h264_decoder_flush(d): i64 { return h264_dec_flush(d, 1); }
+
+# h264_decoder_flush with the stop rule chosen: `sound` 0 releases, after a stop, every whole picture shown before
+# the picture the decode stopped at — best effort, not proven in place. For the conformance gate, which judges each
+# such picture against JM's frame at its place (programs/h264-conformance.cyr); a player wants h264_decoder_flush.
+fn h264_dec_flush(d, sound): i64 {
     var dpb = load64(d + 56);
     var stopped = load64(d + 8) != DR_OK;
     if (h264_dpb_has_cur(dpb)) {
@@ -338,7 +351,7 @@ fn h264_decoder_flush(d): i64 {
             if (load64(d + 8) == DR_OK) { h264_dec_fail(d, H264_ERR_MISSING_MB); }
         }
     }
-    if (stopped) { h264_dpb_flush_stopped(dpb); } else { h264_dpb_flush(dpb); }
+    if (stopped) { h264_dpb_flush_stopped(dpb, sound); } else { h264_dpb_flush(dpb); }
     return load64(d + 8);
 }
 

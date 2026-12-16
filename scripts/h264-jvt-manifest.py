@@ -68,7 +68,8 @@ MANUAL = {
                    960, 544, 'chroma-format'),
                   # the combined stream's PRIMARY pictures are the foreground stream's: ffmpeg's decode of it is a byte
                   # prefix of test8b43.yuv (its first 40 frames of 43; checked 0.9.0 bite 4), so JM's foreground YUV
-                  # judges them frame by frame
+                  # judges them frame by frame. The ratchet's `all` cannot hold for it (40 pictures, 43 reference frames):
+                  # when it decodes whole (CABAC, 0.9.2), the gate needs a way to name a reference's first 40 frames
                   ('combined', 'alphaconformanceG/alphaconformanceG.264', 'alphaconformanceG/test8b43.yuv', '-', 960,
                    544, 'in (the primary pictures; their auxiliary pictures are ignored, 7.4.1.2.3)')]},
 }

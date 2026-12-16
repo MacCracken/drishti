@@ -7,11 +7,13 @@
 #
 # WHAT 0.9.1 ADDS (roadmap.md § 0.9.x): 0.9.0 decodes I slices only, so no picture is a
 # reference for another and the store holds only pictures waiting for
-# output. C.4 counts the reference frames too ("DPB fullness"), so it may
-# release a picture EARLIER than this store does; the order is the same for
-# a stream whose output order is increasing PicOrderCnt between IDR pictures
-# (the order C.4 produces for every conforming stream drishti has met: the
-# JVT suite holds the decoder to JM's output). Reference marking (8.2.5), the
+# output. Its TIMING is not C.4's: C.4's output-order DPB holds MaxDpbFrames
+# frames and counts the reference frames ("DPB fullness"), where this store
+# bumps when more than max_dec_frame_buffering pictures wait (so a picture may
+# leave earlier or later than under C.4). The ORDER is the same, smallest
+# PicOrderCnt first, for every conforming stream: E.2.1 bounds the reordering
+# by max_num_reorder_frames <= max_dec_frame_buffering (the JVT suite holds
+# the decoder to JM's output). Reference marking (8.2.5), the
 # gaps in frame_num (8.2.5.2) and C.4's exact fullness come with inter
 # prediction (roadmap.md § 0.9.x, 0.9.1); until then src/h264_dec.cyr refuses
 # a gap in frame_num, and an IDR picture with no_output_of_prior_pics_flag 1
@@ -24,8 +26,8 @@
 # family prefix (h264_dpb_*).
 #
 # MEMORY: the pictures come from the store's own DrFramePool. A picture
-# waits (at most `size` of them, the dpb size of A.3.1 item h: the SPS's
-# max_dec_frame_buffering when it has one, else MaxDpbFrames from Table A-1),
+# waits (at most `size` of them: max_dec_frame_buffering, coded in the SPS or
+# inferred by E.2.1, h264_dpb_size_of),
 # becomes ready when bumped, and stays until handed out by h264_dpb_output; the
 # one handed out stays valid until the next h264_dpb_output, h264_dpb_start or
 # h264_dpb_flush. A caller that never takes its output holds every picture
@@ -53,11 +55,12 @@
 #   +200 IdrPicFlag
 #   +208 where the decoder stopped, for a flush after it (h264_dpb_flush_stopped): 0 unknown, 1 at a picture of
 #        PicOrderCnt +216, 2 at a picture every waiting one precedes (an IDR picture, an mmco 5)
+#   +224 max_num_reorder_frames of the last picture begun (h264_dpb_reorder_of)
 # Slot (H264_DPB_SLOT bytes): +0 frame (DrFrame), +8 view (the cropped DrFrame record, kept), +16 state,
 #   +24 PicOrderCnt, +32 output sequence number.
 
 enum H264DpbConst {
-    H264_DPB_SIZE = 224;   # bytes
+    H264_DPB_SIZE = 232;   # bytes
     H264_DPB_SLOT = 40;    # bytes
     H264_SLOT_EMPTY    = 0;
     H264_SLOT_DECODING = 1;
@@ -103,12 +106,10 @@ fn h264_dpb_count(dpb, state): i64 {
     return n;
 }
 
-# The dpb size for a picture under `sps` (A.3.1 item h): max_dec_frame_buffering when the SPS carries
-# bitstream_restriction, else MaxDpbFrames = Min( MaxDpbMbs / ( PicWidthInMbs * FrameHeightInMbs ), 16 ) with
-# MaxDpbMbs from Table A-1 (level 1b: level_idc 9, or 11 with constraint_set3_flag in profiles 66 / 77 / 88). An
+# MaxDpbFrames (A.3.1 item h) for a picture under `sps`: Min( MaxDpbMbs / ( PicWidthInMbs * FrameHeightInMbs ), 16 )
+# with MaxDpbMbs from Table A-1 (level 1b: level_idc 9, or 11 with constraint_set3_flag in profiles 66 / 77 / 88). An
 # unknown level_idc gets 16: the most a conforming stream may need, so the order is safe at the cost of memory.
-fn h264_dpb_size_of(sps): i64 {
-    if (h264_sps_bitstream_restriction(sps) != 0) { return h264_sps_max_dec_frame_buffering(sps); }
+fn h264_dpb_max_frames(sps): i64 {
     var lv = h264_sps_level_idc(sps);
     var prof = h264_sps_profile_idc(sps);
     var cs3 = (h264_sps_constraint_flags(sps) >> 3) & 1;   # bit i = constraint_set{i}_flag
@@ -134,6 +135,32 @@ fn h264_dpb_size_of(sps): i64 {
     var n = mbs / (w * h);
     if (n > 16) { n = 16; }
     return n;
+}
+
+# 1 for the intra profiles whose SPS infers max_dec_frame_buffering and max_num_reorder_frames 0 (E.2.1: profile_idc
+# 44, 86, 100, 110, 122 or 244 with constraint_set3_flag)
+fn h264_dpb_intra_profile(sps): i64 {
+    var prof = h264_sps_profile_idc(sps);
+    if (((h264_sps_constraint_flags(sps) >> 3) & 1) == 0) { return 0; }
+    return (prof == 44) || (prof == 86) || (prof == 100) || (prof == 110) || (prof == 122) || (prof == 244);
+}
+
+# The dpb size this store bumps by: max_dec_frame_buffering (E.2.1: coded in the SPS's bitstream_restriction, else
+# inferred 0 for the intra profiles and MaxDpbFrames for the rest). C.4's output-order DPB is MaxDpbFrames big, so a
+# smaller max_dec_frame_buffering releases a picture EARLIER than C.4 (and counting no reference frame, LATER); the
+# order is the same, as E.2.1 bounds the reordering by max_num_reorder_frames <= max_dec_frame_buffering.
+fn h264_dpb_size_of(sps): i64 {
+    if (h264_sps_bitstream_restriction(sps) != 0) { return h264_sps_max_dec_frame_buffering(sps); }
+    if (h264_dpb_intra_profile(sps)) { return 0; }
+    return h264_dpb_max_frames(sps);
+}
+
+# max_num_reorder_frames (E.2.1): coded, else inferred 0 for the intra profiles and MaxDpbFrames for the rest. No
+# picture is preceded in decoding order and followed in output order by more than this many frames.
+fn h264_dpb_reorder_of(sps): i64 {
+    if (h264_sps_bitstream_restriction(sps) != 0) { return h264_sps_max_num_reorder_frames(sps); }
+    if (h264_dpb_intra_profile(sps)) { return 0; }
+    return h264_dpb_max_frames(sps);
 }
 
 # ================================================================
@@ -377,6 +404,7 @@ fn h264_dpb_start(dpb, sps): i64 {
     store64(sl + 16, H264_SLOT_DECODING);
     store64(dpb + 40, slot);
     store64(dpb + 24, h264_dpb_size_of(sps));
+    store64(dpb + 224, h264_dpb_reorder_of(sps));
     store64(dpb + 176, w / 16);
     store64(dpb + 184, h / 16);
     store64(dpb + 192, h264_dpb_size_of(sps));
@@ -468,12 +496,17 @@ fn h264_dpb_cur_poc(dpb): i64 {
     return top;
 }
 
-# The end of a decode that stopped before the stream did (a refusal or a failure): only the waiting pictures that
-# precede, in output order, the picture it stopped at become ready — the stream's output order puts that picture
-# (and what the decoder never reached) before any picture of larger PicOrderCnt, so releasing one would claim a
-# place it does not have. A stop at an IDR picture or an mmco 5 releases every waiting picture (C.4.4 outputs them
-# all first); a stop whose picture's order is unknown releases none.
-fn h264_dpb_flush_stopped(dpb): i64 {
+# The end of a decode that stopped before the stream did (a refusal or a failure). A stop at an IDR picture or an
+# mmco 5 releases every waiting picture (C.4.4 outputs them all first); a stop whose picture's order is unknown
+# releases none. Otherwise only a waiting picture W shown before the picture X the decode stopped at can be released,
+# and W is in its place only if no picture the decoder never reached comes before it. `sound` 1 releases only what is
+# PROVEN in place: such a picture U would follow every waiting picture and X in decoding order and precede them in
+# output order, which E.2.1 allows only while their count is at most max_num_reorder_frames; so the smallest waiting
+# picture is released while the waiting pictures and X number more than that (and each released one leaves the
+# count). `sound` 0 releases every waiting picture shown before X, best effort: what the conformance gate judges,
+# frame by frame against JM's output, to see the leading pictures of streams drishti cannot finish yet (a picture
+# out of its place there fails the case).
+fn h264_dpb_flush_stopped(dpb, sound): i64 {
     h264_dpb_release(dpb);
     var kind = load64(dpb + 208);
     if (kind == 2) { return h264_dpb_bump_all(dpb); }
@@ -490,7 +523,8 @@ fn h264_dpb_flush_stopped(dpb): i64 {
             }
             i = i + 1;
         }
-        if ((best >= 0) && (load64(h264_dpb_slot(dpb, best) + 24) < load64(dpb + 216))) {
+        var room = (h264_dpb_count(dpb, H264_SLOT_WAITING) + 1) > load64(dpb + 224);
+        if ((best >= 0) && (load64(h264_dpb_slot(dpb, best) + 24) < load64(dpb + 216)) && ((sound == 0) || room)) {
             h264_dpb_bump(dpb);
             more = 1;
         }

@@ -135,7 +135,10 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   from its text layer (8-118 - 8-120, 8-126 / 8-127, 8-132 - 8-141, 8-148 / 8-149, 8-304, 8-315, 8-320, 8-324,
   Figures 8-6 / 8-7): they were read from the pages rendered to PNG (PyMuPDF `get_pixmap`), never from memory.
   Bite 4 added 8.7 / 8.7.1 / 8.7.2 / 8.7.2.1 - 8.7.2.4 (the deblocking filter) and 7.4.3's FilterOffsetA / B
-  (7-34, 7-35); Tables 8-16 and 8-17 are images too, read from the rendered page.
+  (7-34, 7-35); Tables 8-16 and 8-17 are images too, read from the rendered page. The cut added E.2.1
+  (`max_num_reorder_frames` and `max_dec_frame_buffering`, and what they are inferred to be when absent: the bound
+  the flush after a stop proves a picture's place with), C.4's introduction (the output-order DPB is MaxDpbFrames
+  big) and Table A-1's MaxFS (139,264 macroblocks at levels 6 - 6.2: the largest frame the SPS parser accepts).
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the

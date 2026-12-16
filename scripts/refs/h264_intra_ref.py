@@ -691,14 +691,19 @@ def answers():
     out.append('    # mbl(hex: entries of 3 hex digits index + 4 hex digits level), then mbkat(target, kind 1 I4 / 2 I16,')
     out.append('    # modes hex, i16 mode, chroma mode, QPY, cqp_cb, cqp_cr, cbp chroma, seed, digest, first, last)')
     nmb = 0
-    while nmb < 32:
+    while nmb < 36:
         target = nmb % 4
         kind = 'I4' if (nmb // 4) % 2 == 0 else 'I16'
+        if nmb >= 32:   # block 5's top right comes from mbAddrC: target 2, Diagonal_Down_Left or Vertical_Left there
+            target = 2
+            kind = 'I4'
         seed = rng.randrange(1, 1 << 30)
         QPY = rng.randrange(52)
         cqp_cb = rng.randrange(-12, 13)
         cqp_cr = rng.randrange(-12, 13)
         modes = [rng.randrange(9) for _ in range(16)]
+        if nmb >= 32:
+            modes[5] = 3 if nmb % 2 == 0 else 7
         i16mode = rng.randrange(4)
         cmode = rng.randrange(4)
         levels = {}

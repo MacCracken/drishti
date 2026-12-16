@@ -1493,6 +1493,60 @@ fn test_sh_reject() {
     dr_se_write(bw, 0);
     dr_ue_write(bw, 1);
     assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), DR_OK, "16 frame references parse");
+    # slice_alpha_c0_offset_div2 and slice_beta_offset_div2: -6..6 (7.4.3), each pinned at both ends (an I slice of
+    # PPS 3, disable_deblocking_filter_idc 0)
+    var dv = 0 - 7;
+    while (dv <= 7) {
+        var which = 0;
+        while (which < 2) {
+            bw = dr_bw_init(64);
+            fx_sh_head(bw, 2, 3);         # ... its last se(0) is delta_pic_order_cnt_bottom (PPS 3: bfp 1)
+            dr_se_write(bw, 0);           # slice_qp_delta (nal_ref_idc 0: no marking)
+            dr_ue_write(bw, 0);           # disable_deblocking_filter_idc 0
+            if (which == 0) {
+                dr_se_write(bw, dv);      # slice_alpha_c0_offset_div2
+                dr_se_write(bw, 0);       # slice_beta_offset_div2
+            } else {
+                dr_se_write(bw, 0);
+                dr_se_write(bw, dv);
+            }
+            var want = DR_OK;
+            if ((dv < (0 - 6)) || (dv > 6)) { want = H264_ERR_BAD_SLICE; }
+            if ((dv == (0 - 7)) || (dv == (0 - 6)) || (dv == 6) || (dv == 7)) {
+                assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), want, "a deblocking offset at its bound");
+            }
+            which = which + 1;
+        }
+        dv = dv + 1;
+    }
+    # a field picture takes up to 32 (7.4.3: 0..31): SPS 2 frame_mbs_only 0, 11 x 5 map units, PPS 7 -> SPS 2; a P
+    # field slice with num_ref_idx_l0_active_minus1 31 parses, 32 is refused (a weight table holds 32 entries a list)
+    var fsb = fx_sps(66, 2, 1, 0, 0, 0, 0, 0, 10, 4, 0, 0, &n);
+    h264_ps_store_add_sps(st, fsb, n);
+    fsb = fx_pps(7, 2, 0, 0, 0, 0, &n);
+    h264_ps_store_add_pps(st, fsb, n);
+    var refs = 31;
+    while (refs <= 32) {
+        bw = dr_bw_init(64);
+        dr_ue_write(bw, 0);               # first_mb_in_slice
+        dr_ue_write(bw, 0);               # slice_type P
+        dr_ue_write(bw, 7);               # pic_parameter_set_id 7
+        dr_bw_put_bits(bw, 1, 4);         # frame_num 1
+        dr_bw_put_bit(bw, 1);             # field_pic_flag 1
+        dr_bw_put_bit(bw, 0);             # bottom_field_flag 0
+        dr_bw_put_bits(bw, 2, 6);         # pic_order_cnt_lsb 2
+        dr_bw_put_bit(bw, 1);             # num_ref_idx_active_override_flag 1
+        dr_ue_write(bw, refs);            # num_ref_idx_l0_active_minus1
+        dr_bw_put_bit(bw, 0);             # ref_pic_list_modification_flag_l0 0
+        dr_se_write(bw, 0);               # slice_qp_delta (nal_ref_idc 0: no marking)
+        dr_ue_write(bw, 1);               # disable_deblocking_filter_idc 1
+        if (refs == 31) {
+            assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), DR_OK, "32 field references parse");
+        } else {
+            assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), H264_ERR_BAD_SLICE, "33 field references refused");
+        }
+        refs = refs + 1;
+    }
     # an MVC modification (idc 4) in a base slice
     bw = dr_bw_init(64);
     fx_sh_head(bw, 0, 3);

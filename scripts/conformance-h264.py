@@ -560,6 +560,19 @@ def run_drishti(wd, stream_bytes, trace):
     return r, None
 
 
+def driver_finished(r):
+    """None when the decode-mode driver ran to its end: a SUMMARY line, and the exit code its outcome means (0 for a
+    whole stream, 1 after a refusal or a failure). Else why not: a crash after a REFUSED line must not pass as the
+    refusal (0.9.0 review: 152 of the decode cases are refusals, and a segfault in the flush still matched them)."""
+    frames, refusal, failure = parse_decode(r.stdout)
+    if not any(line.startswith('SUMMARY ') for line in r.stdout.splitlines()):
+        return 'the driver printed no SUMMARY (exit %d): it did not finish' % r.returncode
+    want = 1 if (refusal or failure) else 0
+    if r.returncode != want:
+        return 'the driver exited %d, not %d' % (r.returncode, want)
+    return None
+
+
 def parse_decode(stdout):
     """(frames, refusal reason or None, failure text or None) from decode mode."""
     frames = 0
@@ -611,6 +624,8 @@ def judge_frames(wd, ref_bytes, w, h, expect, frames, refusal, failure):
             first_bad = k
             break
     kind, n, reason = expect
+    if kind == 'prefix' and n > nref:
+        return 'REGRESSED', 'cannot judge: the expectation names %d frames, the reference holds %d' % (n, nref)
     if first_bad is not None:
         return 'REGRESSED', 'frame %d differs from the reference (%d frames out, %d in the reference)' % (
             first_bad, nout, nref)
@@ -748,6 +763,9 @@ def jvt_case(v, section):
         r, err = run_drishti(wd, stream, False)
         if r is None:
             return (section, v.name, 'REGRESSED', err)
+        why = driver_finished(r)
+        if why:
+            return (section, v.name, 'REGRESSED', why)
         frames, refusal, failure = parse_decode(r.stdout)
         expect = parse_expect(v.expect)
         if v.yuv == '-' and (expect[0] != 'prefix' or expect[1] != 0):
@@ -794,8 +812,8 @@ GEN_CASES = [
      lambda f: min(f['qp']) >= 40 and f['deblock_idc'] == {0}),
     ('x264-intra-nodeblock', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 30 --no-deblock',
      'all', lambda f: f['deblock_idc'] == {1}),
-    # 0.9.0 bite 3, the deblocking filter off: cropping (neither dimension a multiple of 16; an odd number of
-    # macroblocks each way), slices (the neighbours a slice boundary takes away), a QP whose residual clips, and
+    # 0.9.0 bite 3, the deblocking filter off: cropping (neither dimension a multiple of 16: 13 x 8 and 3 x 2
+    # macroblocks), slices (the neighbours a slice boundary takes away), a QP whose residual clips, and
     # openh264's encoder
     ('x264-intra-crop-nodeblock', 'x264', 3, 200, 120, '--profile baseline --keyint 1 --qp 24 --no-deblock', 'all',
      lambda f: f['crop'] == 1 and f['deblock_idc'] == {1}),
@@ -810,14 +828,15 @@ GEN_CASES = [
     ('x264-intra-deblock-offsets', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 34 --deblock -3:2',
      'all', lambda f: f['alpha'] == {-3} and f['beta'] == {2} and f['deblock_idc'] == {0}),
     ('x264-intra-slices', 'x264', 3, 352, 288, '--profile baseline --keyint 1 --qp 28 --slices 4',
-     'all', lambda f: f['slices_per_pic'] == 4),
+     'all', lambda f: f['slices_per_pic'] == 4 and f['deblock_idc'] == {0}),
     # cropping: neither dimension a multiple of 16
     ('x264-intra-crop', 'x264', 3, 200, 120, '--profile baseline --keyint 1 --qp 28', 'all',
-     lambda f: f['crop'] == 1),
+     lambda f: f['crop'] == 1 and f['deblock_idc'] == {0}),
     ('x264-intra-odd', 'x264', 3, 34, 18, '--profile baseline --keyint 1 --qp 28', 'all',
-     lambda f: f['crop'] == 1),
+     lambda f: f['crop'] == 1 and f['deblock_idc'] == {0}),
     ('openh264-intra-qcif', 'openh264', 5, 176, 144, '-iper 1 -rc -1 -lqp 0 26', 'all',
-     lambda f: f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['profile'] == 66),
+     lambda f: (f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['profile'] == 66
+                and f['deblock_idc'] == {0})),
 ]
 
 
@@ -934,6 +953,9 @@ def gen_case(c):
         r, err = run_drishti(wd, stream, False)
         if r is None:
             return ('gen', name, 'REGRESSED', err)
+        why = driver_finished(r)
+        if why:
+            return ('gen', name, 'REGRESSED', why)
         nf, refusal, failure = parse_decode(r.stdout)
         verdict, detail = judge_frames(wd, ref, w, h, parse_expect(expect), nf, refusal, failure)
         return ('gen', name, verdict, detail)
