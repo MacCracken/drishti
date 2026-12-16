@@ -339,11 +339,36 @@ def stream_facts(elements):
     """Facts a generated case exists for, read from a header trace: pictures, slices per picture, the slices' QPs
     (SliceQPY, 7-32), slice types, deblocking settings (an absent element is 0), cropping, profile, entropy coder."""
     f = {'pictures': 0, 'slices_per_pic': 0, 'qp': set(), 'slice_type': set(), 'deblock_idc': set(),
-         'alpha': set(), 'beta': set(), 'crop': 0, 'profile': None, 'entropy': set()}
+         'alpha': set(), 'beta': set(), 'crop': 0, 'profile': None, 'entropy': set(), 'max_refs': 0,
+         'num_ref_active': 0, 'rplm': 0, 'mmco': 0, 'long_term': 0, 'cip': 0}
     init_qp = 0
+    l0_default = 0
     slices = []
     n_in_pic = 0
     for name, v in elements:
+        # the reference facts (0.9.1): max_num_ref_frames, the largest list 0 a slice uses, a list modification,
+        # adaptive marking, a long-term reference, constrained_intra_pred_flag
+        if name == 'max_num_ref_frames':
+            f['max_refs'] = max(f['max_refs'], v)
+        elif name == 'num_ref_idx_l0_default_active_minus1':
+            l0_default = v
+        elif name == 'num_ref_idx_active_override_flag' and slices:
+            slices[-1]['override'] = v
+        elif name == 'num_ref_idx_l0_active_minus1' and slices:
+            slices[-1]['l0'] = v
+        elif name == 'modification_of_pic_nums_idc' and v != 3:
+            f['rplm'] = 1
+        elif name == 'memory_management_control_operation' and v != 0:
+            f['mmco'] = 1
+            if v in (3, 6):
+                f['long_term'] = 1
+        elif name == 'long_term_reference_flag' and v:
+            f['long_term'] = 1
+        elif name == 'constrained_intra_pred_flag':
+            f['cip'] = max(f['cip'], v)
+        if name == 'slice_type' and slices and v % 5 in (0, 3):
+            slices[-1]['p'] = 1
+            slices[-1]['l0_default'] = l0_default
         if name == 'profile_idc':
             f['profile'] = v
         elif name == 'frame_cropping_flag':
@@ -370,6 +395,9 @@ def stream_facts(elements):
         elif slices and name == 'slice_beta_offset_div2':
             slices[-1]['beta'] = v
     for sl in slices:
+        if sl.get('p'):
+            n = (sl['l0'] if sl.get('override') else sl['l0_default']) + 1
+            f['num_ref_active'] = max(f['num_ref_active'], n)
         f['deblock_idc'].add(sl['deblock_idc'])
         f['alpha'].add(sl['alpha'])
         f['beta'].add(sl['beta'])
@@ -657,9 +685,11 @@ def refs_case(v, wd, stream):
     verdict = refs_against_ffmpeg(v, port, ours, mine, state_changes(ff_mmco_states(sp)))
     if verdict[2] == 'MATCHED':
         return verdict
-    # one more reading: a reading once took in the stream-info probe's states (ff_mmco_states now splits at the
-    # decoder thread). A port fault differs in every reading; a reading that differs from the one before is
-    # ffmpeg's, so only a second reading that matches passes (said so)
+    # one more reading: under the gate's parallel load ffmpeg's states for the two Sony streams that mix I, P and B
+    # slices in a picture (CABAST3_Sony_E, CABASTBR3_Sony_B) now and then come out with long-term frames neither
+    # stream marks (its readme: no long-term references, no MMCO), never in isolation, with or without the decoder-
+    # thread split. A port fault differs in every reading; a reading that differs from the one before is ffmpeg's,
+    # so only a second reading that matches passes (said so)
     second = refs_against_ffmpeg(v, port, ours, mine, state_changes(ff_mmco_states(sp)))
     if second[2] == 'MATCHED':
         return second[:3] + (second[3] + '; the first ffmpeg reading differed: ' + verdict[3],)
@@ -788,6 +818,10 @@ def parse_expect(text):
     p = text.split()
     if p == ['all']:
         return ('all', None, None)
+    if len(p) == 2 and p[0] == 'first':
+        # decoded whole, exactly N frames, each the reference's frame at its place: a stream that codes fewer
+        # pictures than its reference holds (the generator's MANUAL table names N, with the reason)
+        return ('first', int(p[1]), None)
     if len(p) == 3 and p[0] == 'prefix':
         return ('prefix', int(p[1]), p[2])
     if len(p) == 2 and p[0] == 'refuse':
@@ -818,11 +852,18 @@ def judge_frames(wd, ref_bytes, w, h, expect, frames, refusal, failure):
             first_bad = k
             break
     kind, n, reason = expect
-    if kind == 'prefix' and n > nref:
+    if kind in ('prefix', 'first') and n > nref:
         return 'REGRESSED', 'cannot judge: the expectation names %d frames, the reference holds %d' % (n, nref)
     if first_bad is not None:
         return 'REGRESSED', 'frame %d differs from the reference (%d frames out, %d in the reference)' % (
             first_bad, nout, nref)
+    if kind == 'first':
+        if failure or refusal:
+            return 'REGRESSED', 'expected %d frames whole; got %d, then %s' % (
+                n, nout, failure or ('refused: ' + refusal))
+        if nout != n:
+            return 'REGRESSED', 'expected %d frames, got %d' % (n, nout)
+        return 'MATCHED', '%d frames (the reference\'s first %d of %d)' % (nout, n, nref)
     if kind == 'all':
         if failure or refusal:
             return 'REGRESSED', 'expected every frame; got %d of %d, then %s' % (
@@ -1033,6 +1074,41 @@ GEN_CASES = [
     ('openh264-intra-qcif', 'openh264', 5, 176, 144, '-iper 1 -rc -1 -lqp 0 26', 'all',
      lambda f: (f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['profile'] == 66
                 and f['deblock_idc'] == {0})),
+    # 0.9.1 bite 3, P pictures (Constrained Baseline): motion vectors, quarter- and eighth-sample prediction, the
+    # inter edges' bS, several reference frames, long-term ones (openh264's LTR), constrained intra prediction,
+    # cropping and odd sizes (prediction reaching past the picture's edges), slices
+    ('x264-p-qcif', 'x264', 12, 176, 144, '--profile baseline --keyint 60 --qp 26', 'all',
+     lambda f: f['slice_type'] & {0, 5} and f['profile'] == 66 and f['deblock_idc'] == {0}),
+    ('x264-p-refs', 'x264', 12, 176, 144, '--profile baseline --keyint 60 --qp 28 --ref 4 --partitions all '
+     '--subme 7', 'all', lambda f: f['max_refs'] >= 4 and f['num_ref_active'] >= 2),
+    ('x264-p-motion', 'x264', 10, 352, 288, '--profile baseline --keyint 60 --qp 27 --ref 3 --partitions all '
+     '--me umh --merange 32', 'all', lambda f: f['slice_type'] & {0, 5} and f['max_refs'] >= 3),
+    ('x264-p-nodeblock', 'x264', 10, 176, 144, '--profile baseline --keyint 60 --qp 30 --no-deblock', 'all',
+     lambda f: f['slice_type'] & {0, 5} and f['deblock_idc'] == {1}),
+    ('x264-p-deblock-offsets', 'x264', 10, 176, 144, '--profile baseline --keyint 60 --qp 34 --deblock -2:3', 'all',
+     lambda f: f['slice_type'] & {0, 5} and f['alpha'] == {-2} and f['beta'] == {3}),
+    ('x264-p-crop', 'x264', 10, 200, 120, '--profile baseline --keyint 60 --qp 28 --partitions all', 'all',
+     lambda f: f['slice_type'] & {0, 5} and f['crop'] == 1),
+    ('x264-p-odd', 'x264', 10, 34, 18, '--profile baseline --keyint 60 --qp 24 --partitions all', 'all',
+     lambda f: f['slice_type'] & {0, 5} and f['crop'] == 1),
+    ('x264-p-slices', 'x264', 8, 352, 288, '--profile baseline --keyint 60 --qp 28 --slices 4', 'all',
+     lambda f: f['slice_type'] & {0, 5} and f['slices_per_pic'] == 4),
+    ('x264-p-cip', 'x264', 10, 176, 144, '--profile baseline --keyint 60 --qp 28 --constrained-intra', 'all',
+     lambda f: f['slice_type'] & {0, 5} and f['cip'] == 1),
+    ('x264-p-qp45', 'x264', 10, 176, 144, '--profile baseline --keyint 60 --qp 45', 'all',
+     lambda f: f['slice_type'] & {0, 5} and min(f['qp']) >= 40),
+    ('x264-p-qp10', 'x264', 6, 176, 144, '--profile baseline --keyint 60 --qp 10', 'all',
+     lambda f: f['slice_type'] & {0, 5} and max(f['qp']) <= 10),
+    ('x264-p-idr', 'x264', 12, 176, 144, '--profile baseline --keyint 4 --min-keyint 4 --scenecut 0 --qp 28 --ref 2',
+     'all', lambda f: f['slice_type'] & {0, 5} and f['pictures'] == 12),
+    ('openh264-p-qcif', 'openh264', 12, 176, 144, '-iper 60 -rc -1 -lqp 0 26', 'all',
+     lambda f: f['slice_type'] & {0, 5} and f['profile'] == 66),
+    ('openh264-p-refs', 'openh264', 16, 176, 144, '-iper 60 -rc -1 -lqp 0 28 cfg:TemporalLayerNum=4 '
+     'cfg:NumRefFrame=4', 'all', lambda f: f['slice_type'] & {0, 5} and f['max_refs'] >= 2),
+    ('openh264-p-ltr', 'openh264', 16, 176, 144, '-iper 60 -rc -1 -lqp 0 28 -ltr 1 -ltrnum 2 -ltrper 4', 'all',
+     lambda f: f['slice_type'] & {0, 5} and f['long_term'] == 1),
+    ('openh264-p-nodeblock', 'openh264', 10, 176, 144, '-iper 60 -rc -1 -lqp 0 30 -deblockIdc 1', 'all',
+     lambda f: f['slice_type'] & {0, 5} and f['deblock_idc'] == {1}),
 ]
 
 
@@ -1079,11 +1155,13 @@ def encode(wd, enc, frames, w, h, opts, out):
         cmd += opts.split() + ['-o', out, src]
         r = subprocess.run(cmd, cwd=wd, capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
     else:
+        # "cfg:Key=Value" options go into enc.cfg (keys the command line does not take, e.g. NumRefFrame)
+        extra = ''.join('%s %s\n' % tuple(o[4:].split('=', 1)) for o in opts.split() if o.startswith('cfg:'))
         with open(os.path.join(wd, 'enc.cfg'), 'w') as f:
-            f.write(OPENH264_CFG.format(w=w, h=h, src=src, out=out, n=frames))
+            f.write(OPENH264_CFG.format(w=w, h=h, src=src, out=out, n=frames) + extra)
         with open(os.path.join(wd, 'layer0.cfg'), 'w') as f:
             f.write(OPENH264_LAYER.format(w=w, h=h))
-        cmd = ['h264enc', 'enc.cfg'] + opts.split()
+        cmd = ['h264enc', 'enc.cfg'] + [o for o in opts.split() if not o.startswith('cfg:')]
         r = subprocess.run(cmd, cwd=wd, capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
     if r.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) == 0:
         return '%s failed (exit %d): %s' % (enc, r.returncode, r.stderr[-300:])

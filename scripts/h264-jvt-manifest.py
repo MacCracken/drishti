@@ -68,10 +68,10 @@ MANUAL = {
                    960, 544, 'chroma-format'),
                   # the combined stream's PRIMARY pictures are the foreground stream's: ffmpeg's decode of it is a byte
                   # prefix of test8b43.yuv (its first 40 frames of 43; checked 0.9.0 bite 4), so JM's foreground YUV
-                  # judges them frame by frame. The ratchet's `all` cannot hold for it (40 pictures, 43 reference frames):
-                  # when it decodes whole (CABAC, 0.9.2), the gate needs a way to name a reference's first 40 frames
+                  # judges them frame by frame. It codes 40 pictures against a reference of 43, so decoded whole its
+                  # expectation is `first 40` (0.9.1 bite 3), not `all`
                   ('combined', 'alphaconformanceG/alphaconformanceG.264', 'alphaconformanceG/test8b43.yuv', '-', 960,
-                   544, 'in (the primary pictures; their auxiliary pictures are ignored, 7.4.1.2.3)')]},
+                   544, 'in (the primary pictures; their auxiliary pictures are ignored, 7.4.1.2.3)', 40)]},
 }
 
 
@@ -216,7 +216,7 @@ def main():
     print('# tests/h264/jvt.tsv — the JVT conformance vectors (ITU-T H.264.1) scripts/conformance-h264.py gates.')
     print('# Made by scripts/h264-jvt-manifest.py, then reviewed by hand; edit the expect column as the decoder grows.')
     print('# Columns (tab-separated): name folder sha256 stream yuv trace width height expect scope')
-    print('#   expect: all | prefix N REASON | refuse REASON   (the ratchet: see conformance-h264.py)')
+    print('#   expect: all | first N | prefix N REASON | refuse REASON   (the ratchet: see conformance-h264.py)')
     print('#   scope:  in, or the out-of-scope reasons (from ffprobe and the readme, not from drishti)')
     for zn in sorted(os.listdir(zipdir), key=str.lower):
         if not zn.endswith('.zip'):
@@ -307,10 +307,17 @@ def main():
         h = man.get('h', fp.get('height', 0))
         digest = sha256(path)
         print('\t'.join([name, folder.get(zn, '?'), digest, streams[0], yuv, trace, str(w), str(h), expect, scope_s]))
-        for (variant, xs, xy, xt, xw, xh, xscope) in man.get('extra', []):
+        for extra in man.get('extra', []):
+            (variant, xs, xy, xt, xw, xh, xscope) = extra[:7]
+            first = extra[7] if len(extra) > 7 else None   # the stream codes the reference's first N frames only
             frames, reason, failure = drishti_decode(z.read(xs))
             if failure:
                 xexpect = 'FAILED'
+            elif reason is None and first is not None:
+                xexpect = 'first %d' % first
+                if frames != first:
+                    print('%s:%s: decoded %d frames whole, the MANUAL table says %d' % (name, variant, frames, first),
+                          file=sys.stderr)
             elif reason is None:
                 xexpect = 'all'
             elif frames == 0:

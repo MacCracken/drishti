@@ -636,12 +636,117 @@ fn test_deblock_fill_bounds() {
     return 0;
 }
 
+# ================================================================
+# bS of inter edges (8.7.2.1, 0.9.1 bite 3), on macroblock records set by hand
+# ================================================================
+fn fx_bsmb(kind): i64 {
+    var mb = alloc(H264_MB_SIZE);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb + 8, kind);
+    var q = 0;
+    while (q < 4) { store64(mb + H264_MB_REFPIC + (q * 8), 5); q = q + 1; }   # every quarter from picture 5
+    return mb;
+}
+fn fx_bsmv(mb, blk, x, y): i64 {
+    store16(mb + H264_MB_MV + (blk * 4), x & 65535);
+    store16(mb + H264_MB_MV + (blk * 4) + 2, y & 65535);
+    return 0;
+}
+# The edge loop's choice of blocks (8.7.2.1 / 8.7.2): 2 x 1 P macroblocks, QPY 30, every reference and vector the
+# same; luma 100 left of x 16 and 104 right of it, so only the macroblock edge has a step. MB 0's block 5 (x 12 ..
+# 15, y 0 .. 3) holds coefficients: the edge's rows 0 .. 3 get bS 2 from p0's block (in MB 0, x 15) and are filtered;
+# rows 4 .. 15 get bS 0. Chroma: Cb of MB 1 is 100 left of its x 4 and 104 right of it, and MB 1's block 4 (luma x 8,
+# y 0 .. 3) holds coefficients: chroma edge 4 takes luma edge 8's bS (rows 0, 1: bS 2), so Cb ( 12, 0 ) moves and
+# ( 12, 2 ) does not
+fn test_db_inter_edge() {
+    var p = h264_pic_new();
+    h264_pic_begin(p, fx_sps_wh(1, 0));
+    var e = 0;
+    var f = dr_frame_new(32, 16, 3, 1, 1, 8, 0, &e);
+    h264_pic_set_frame(p, f, 0, 0);
+    var y = 0;
+    while (y < 16) {
+        var x = 0;
+        while (x < 32) {
+            var v = 100;
+            if (x >= 16) { v = 104; }
+            dr_frame_set(f, 0, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    y = 0;
+    while (y < 8) {
+        var xc = 0;
+        while (xc < 16) {
+            var vc = 100;
+            if (xc >= 12) { vc = 104; }
+            dr_frame_set(f, 1, xc, y, vc);
+            dr_frame_set(f, 2, xc, y, 100);
+            xc = xc + 1;
+        }
+        y = y + 1;
+    }
+    var a = 0;
+    while (a < 2) {
+        var mb = h264_pic_mb(p, a);
+        store64(mb, 0);                          # slice 0
+        store64(mb + 8, H264_MB_P);
+        store64(mb + 40, 30);                    # QPY
+        var q = 0;
+        while (q < 4) { store64(mb + H264_MB_REFPIC + (q * 8), 3); q = q + 1; }
+        a = a + 1;
+    }
+    store8(h264_pic_mb(p, 0) + 80 + 5, 2);   # MB 0 block 5: TotalCoeff 2
+    store8(h264_pic_mb(p, 1) + 80 + 4, 1);   # MB 1 block 4: TotalCoeff 1
+    h264_deblock_picture(p, f);
+    assert_eq(dr_frame_get(f, 0, 16, 0) != 104, 1, "luma row 0 of the macroblock edge: bS 2 from p0's block, filtered");
+    assert_eq(dr_frame_get(f, 0, 15, 3) != 100, 1, "row 3 too");
+    assert_eq(dr_frame_get(f, 0, 16, 4), 104, "row 4: bS 0, untouched");
+    assert_eq(dr_frame_get(f, 0, 15, 15), 100, "row 15: untouched");
+    assert_eq(dr_frame_get(f, 1, 12, 0) != 104, 1, "Cb edge 4 of MB 1, row 0: luma edge 8's bS 2, filtered");
+    assert_eq(dr_frame_get(f, 1, 12, 2), 104, "row 2 (luma rows 4 .. 7): bS 0, untouched");
+    return 0;
+}
+
+fn test_db_bs() {
+    var p = fx_bsmb(H264_MB_P);
+    var q = fx_bsmb(H264_MB_P_SKIP);
+    assert_eq(h264_db_bs(p, 5, q, 0, 1), 0, "inter both, same picture and vectors, no coefficients: 0");
+    assert_eq(h264_db_bs(fx_bsmb(H264_MB_I4X4), 5, q, 0, 1), 4, "Intra p on a macroblock edge: 4");
+    assert_eq(h264_db_bs(p, 5, fx_bsmb(H264_MB_PCM), 0, 1), 4, "Intra q (I_PCM) on a macroblock edge: 4");
+    assert_eq(h264_db_bs(fx_bsmb(H264_MB_I16X16), 1, fx_bsmb(H264_MB_I16X16), 4, 0), 3, "Intra inside: 3");
+    assert_eq(h264_db_bs(p, 5, fx_bsmb(H264_MB_I4X4), 0, 0), 3, "Intra q inside: 3");
+    store8(p + 80 + 5, 1);   # TotalCoeff of p's block 5
+    assert_eq(h264_db_bs(p, 5, q, 0, 1), 2, "coefficients in p's block: 2");
+    assert_eq(h264_db_bs(p, 4, q, 0, 1), 0, "in another block of p: not this edge's");
+    store8(p + 80 + 5, 0);
+    store8(q + 80 + 0, 3);
+    assert_eq(h264_db_bs(p, 5, q, 0, 1), 2, "coefficients in q's block: 2");
+    store8(q + 80 + 0, 0);
+    store64(q + H264_MB_REFPIC, 6);   # q's quarter 0 from picture 6
+    assert_eq(h264_db_bs(p, 5, q, 0, 1), 1, "different reference pictures: 1");
+    assert_eq(h264_db_bs(p, 5, q, 4, 1), 0, "q's quarter 1 still from 5: 0");
+    store64(q + H264_MB_REFPIC, 5);
+    fx_bsmv(p, 5, 3, 0);
+    assert_eq(h264_db_bs(p, 5, q, 0, 1), 0, "horizontal 3 quarter samples apart: 0");
+    fx_bsmv(p, 5, 4, 0);
+    assert_eq(h264_db_bs(p, 5, q, 0, 1), 1, "horizontal 4 apart: 1");
+    fx_bsmv(p, 5, 0, 0 - 4);
+    assert_eq(h264_db_bs(p, 5, q, 0, 1), 1, "vertical -4 apart: 1");
+    fx_bsmv(q, 0, 0, 0 - 1);
+    assert_eq(h264_db_bs(p, 5, q, 0, 1), 0, "vertical 3 apart: 0");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_deblock_oom();
     test_deblock_kats();
     test_deblock_tables();
     test_deblock_fill_bounds();
+    test_db_bs();
+    test_db_inter_edge();
     return assert_summary();
 }
 

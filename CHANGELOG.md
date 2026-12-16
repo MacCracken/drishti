@@ -9,6 +9,49 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 **0.9.1's outcome:** every in-scope Constrained Baseline vector, and x264 / openh264 Baseline encodes, decode every
 frame bit-exact. Its bites, newest first:
 
+- **Bite 3, P pictures decode: every in-scope Baseline vector bit-exact to JM, every frame.**
+  - **Motion vectors** (`src/h264_mb.cyr`, 8.4.1): each partition's vector derived as its mvd is read, from the
+    neighbouring partitions of 6.4.11.7 with 6.4.12 (A, B, C, and D for a C not available; a partition of the
+    current macroblock not decoded yet is not available), the directional predictions of 16x8 and 8x16 (8-203 -
+    8-206), the median with its single-match rule (8.4.1.3.1), and P_Skip's zero rule (8.4.1.1). The record keeps
+    each 4x4 block's vector and each quarter's reference picture id. A vector outside every level's range (A.3.1,
+    -8192 .. 8191.75 samples) fails `H264_ERR_BAD_MB`; an index naming "no reference picture" or a frame without
+    samples fails `H264_ERR_BAD_REF`.
+  - **Inter prediction** (`src/h264_recon.cyr`, 8.4.2.2): quarter-sample luma (the 6-tap filter, Table 8-12) per
+    4x4 block from a clamped 9x9 window, eighth-sample chroma (8-270) per sample, the residual added as an
+    Intra_4x4 macroblock's; under `constrained_intra_pred_flag` an Intra macroblock no longer predicts from an Inter
+    neighbour's samples (8.3.1.2, 8.3.3, 8.3.4).
+  - **The deblocking filter** (`src/h264_deblock.cyr`, 8.7.2.1) derives bS per 4-sample segment: 4 / 3 with an
+    Intra side, 2 for coefficients in either 4x4 block, 1 for different reference pictures (by picture) or vectors
+    4 quarter samples apart, else 0; a chroma set takes the bS of the luma set at twice its place.
+  - **The decoder** decodes CAVLC P slices, each with its RefPicList0 (src/h264_dpb.cyr); explicit weighted
+    prediction stays `not-yet` (0.9.2).
+  - **On the gate:** 31 JVT vectors more decode every frame bit-exact to JM's output — BA2_Sony_F, the MR
+    multiple-reference vectors (long-term references, gaps, list modifications), CI1_FT_B (constrained intra),
+    CVSE2_Sony_B, LS_SVA_D's 1,700 frames and more — 40 `all` in all, the decode section 206 / 206; FM1_FT_E (119
+    frames) and SP1_BT_A / sp2_bt_b (10) bit-exact up to their first FMO or SP picture; CVWP2 / 3_TOSHIBA_E (3) up to
+    their weighted prediction. The new expectation `first N` holds alphaconformanceG's combined stream, which codes
+    40 pictures against a 43-frame reference, to those 40 (0.9.0 left it for 0.9.3). 16 generated P encodes (x264:
+    several references, every partition, wide motion search, cropping and odd sizes, slices, constrained intra,
+    QP 10 and 45, IDR periods, deblocking off and offset; openh264: temporal layers, long-term references,
+    deblocking off) match ffmpeg and openh264 bit for bit.
+  - **Tests:** `scripts/refs/h264_inter_ref.py` (new), a spec-literal port of the interpolation under the spec's own
+    sample names (both j formulas, 8-245 and 8-246, checked equal), and its 314 known answers in
+    `tests/h264_recon.tcyr` (every luma and chroma fraction, inside the picture and past each edge); hand-worked
+    vector witnesses in `tests/h264_mb.tcyr` (16x8 / 8x16 directional against the median, P_Skip's zero rule, a
+    4x4 block whose C is not decoded yet); bS witnesses in `tests/h264_deblock.tcyr`; a P_Skip copy and weighted
+    prediction's refusal in `tests/h264_dec.tcyr`; the fuzz suite gains a three-picture P stream (746 pictures out
+    of its mutants, was 276; 0 oracle failures). 41 mutants: 27 killed at first; the corpus covered the other 14 but
+    CI never runs it, so 13 got unit witnesses written for them (directional prediction from B and from A, an Intra
+    neighbour that is available, B and C taking A's motion data, the median's largest third, P_Skip with B missing,
+    an index naming "no reference picture", an 8x16 picture's chroma checked against the shifted reference with a
+    poisoned coefficient scratch, constrained intra prediction's samples, the picture ids the macroblocks see, and an
+    inter edge's bS taken from p0's own block and a chroma edge from luma edge 8); 1 equivalent (a location below
+    the macroblock, which no prediction asks for).
+  - **The gate on the bite:** `make conformance-h264` 673 matched / 0 / 0 in 10 minutes (trace 103, fftrace 205,
+    refs 129, decode 206, gen 30); make test 68 suites, 44,305 assertions; fuzz 7,442; build / lint / fmt-check /
+    vet / version-check / dist-check / dup-check exit 0; dist regenerated; every program builds.
+
 - **Bite 2, the reference pictures: marking, list 0 and C.4's buffer, held to ffmpeg and to a port.**
   - **`src/h264_dpb.cyr`** is now the whole decoded picture buffer: reference picture marking (8.2.5: the sliding
     window, all six memory management control operations, long-term references, MaxLongTermFrameIdx), the gaps in
@@ -33,11 +76,11 @@ frame bit-exact. Its bites, newest first:
     and ffmpeg, and drishti must equal it event for event; ffmpeg's own decoder (`-debug mmco`) must state the
     port's marking. Two findings on ffmpeg's side, documented in the gate: it infers at most `max_num_ref_frames`
     frames of a gap (the same references after it, other frames between; those streams are judged by order), and
-    it does not implement FMO (FM1_BT_B is held to the port alone). Under full parallel load one vector's reading
-    (CABAST3_Sony_E) twice showed long-term frames the stream never marks, never in isolation: the reader now takes
-    only the lines after ffmpeg's decoder thread starts (its stream-info probe decodes the first pictures before,
-    in a context whose address the decode's can reuse), and a mismatch still takes a second reading, said so when
-    it passes (none did in the runs since).
+    it does not implement FMO (FM1_BT_B is held to the port alone). Under full parallel load ffmpeg's reading of
+    the two Sony streams that mix slice types in a picture (CABAST3_Sony_E, CABASTBR3_Sony_B) now and then shows
+    long-term frames neither stream marks, never in isolation: the reader takes only the lines after ffmpeg's
+    decoder thread starts (its stream-info probe decodes the first pictures before it), and a mismatch takes a
+    second reading, said so when it passes (bite 3's gate run needed it once, for CABASTBR3_Sony_B).
   - **Tests:** `tests/h264_dec.tcyr` gains the marking and the lists through the store directly, every answer
     worked from its clause: the sliding window (and FrameNumWrap deciding across a frame_num wrap), each mmco
     (8.2.4.2.1's own example list built with them), an IDR picture's long-term flag, every modification form

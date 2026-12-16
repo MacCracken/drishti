@@ -7,8 +7,10 @@
 # (9.2.1), Intra4x4PredMode (8.3.1.1) and the macroblock QP (7.4.5, 7-37).
 # B slices, CABAC and the 8x8 transform are later batches (roadmap.md §
 # 0.9.x): the caller decides which slices reach this module
-# (h264_mb_parseable). Motion vectors are not derived here: an inter
-# macroblock's record holds what its syntax coded (reference indices, mvds).
+# (h264_mb_parseable). Each inter partition's motion vector is derived as
+# its mvd is read (8.4.1: the neighbouring partitions of 6.4.11.7, the
+# median and directional predictions, P_Skip's 8.4.1.1; 0.9.1 bite 3), with
+# the id of the reference picture its index names in the slice's list.
 
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr (H264_ERR_BAD_MB),
@@ -34,7 +36,9 @@
 #   the slice being parsed (h264_slice_data):
 #   +72 slice type class (H264_SLICE_I / _P)   +80 num_ref_idx_l0_active_minus1
 #   +88 constrained_intra_pred_flag (its PPS)
-# H264Mb (H264_MB_SIZE = 208 bytes), one per macroblock of the picture:
+#   +96 RefPicList0 of the slice (h264_pic_set_refs: per entry the reference picture's id and DrFrame, 16 bytes; id
+#       -1 for "no reference picture"), 0 when the slice is parsed without one; +104 its length
+# H264Mb (H264_MB_SIZE = 304 bytes), one per macroblock of the picture:
 #   +0  slice number, -1 until decoded in this picture (6.4.8 availability)
 #   +8  kind: H264_MB_I4X4 / H264_MB_I16X16 / H264_MB_PCM (Intra), H264_MB_P_SKIP / H264_MB_P (Inter)
 #   +16 mb_type (as coded: in a P slice an Intra macroblock's is 5..30, Table 7-13; P_Skip's 0)
@@ -51,6 +55,9 @@
 #   +140 sub_mb_type of each 8x8 quarter (bytes; P_8x8 / P_8x8ref0, Table 7-17)
 #   +144 mvd_l0 of each 4x4 block, x then y (16-bit two's complement, 4 bytes a block; quarter samples, the
 #        partition's pair spread over the blocks it covers; 0 where none was coded)
+#   +208 mvL0 of each 4x4 block, x then y (8.4.1; the same layout; inside every level's range, A.3.1)
+#   +272 the id of the reference picture of each 8x8 quarter (i64 each; -1 when the slice had no list, 0.9.1
+#        bite 3: the conformance driver's trace mode)
 # H264MbCoef (H264_COEF_SIZE bytes, i64 each): the macroblock just parsed —
 #   +0     luma[ 16 ][ 16 ]: LumaLevel4x4, or Intra16x16ACLevel in [ 0..14 ]
 #   +2048  Intra16x16DCLevel[ 16 ]
@@ -64,14 +71,18 @@ enum H264MbConst {
     H264_MB_PCM    = 3;
     H264_MB_P_SKIP = 4;
     H264_MB_P      = 5;       # P_L0_16x16, P_L0_L0_16x8, P_L0_L0_8x16, P_8x8, P_8x8ref0 (mb_type 0..4)
-    H264_PIC_SIZE  = 96;      # bytes
+    H264_PIC_SIZE  = 112;     # bytes
     H264_PIC_CLS   = 72;
     H264_PIC_NREF  = 80;
     H264_PIC_CIP   = 88;
-    H264_MB_SIZE   = 208;     # bytes
+    H264_PIC_REFS  = 96;
+    H264_PIC_NREFS = 104;
+    H264_MB_SIZE   = 304;     # bytes
     H264_MB_REF    = 136;
     H264_MB_SUB    = 140;
     H264_MB_MVD    = 144;
+    H264_MB_MV     = 208;
+    H264_MB_REFPIC = 272;
     H264_MB_DB_IDC  = 112;
     H264_MB_DB_OFFA = 120;
     H264_MB_DB_OFFB = 128;
@@ -114,6 +125,8 @@ fn h264_pic_begin(p, sps): i64 {
     store64(p + 8, h);
     store64(p + 24, 0);
     store64(p + 48, 0);
+    store64(p + H264_PIC_REFS, 0);
+    store64(p + H264_PIC_NREFS, 0);
     var mbs = load64(p + 16);
     var i = 0;
     while (i < n) {
@@ -129,6 +142,14 @@ fn h264_pic_mb(p, addr): i64 { return load64(p + 16) + (addr * H264_MB_SIZE); }
 fn h264_pic_coef(p): i64 { return load64(p + 40); }
 fn h264_pic_slices(p): i64 { return load64(p + 24); }
 fn h264_pic_frame(p): i64 { return load64(p + 48); }
+
+# The slice's RefPicList0 for the macroblocks parsed next: n entries of 16 bytes at refs (the reference picture's id
+# and DrFrame; id -1 for "no reference picture"), or refs 0 for a parse without one.
+fn h264_pic_set_refs(p, refs, n): i64 {
+    store64(p + H264_PIC_REFS, refs);
+    store64(p + H264_PIC_NREFS, n);
+    return 0;
+}
 
 # Reconstruct the picture's macroblocks into frame f (0: parse only) with the PPS's chroma QP offsets, from the
 # next slice parsed on (h264_pic_begin clears it).
@@ -165,6 +186,10 @@ fn h264_mb_ref(mb, q): i64 { return load8(mb + H264_MB_REF + q); }
 fn h264_mb_sub(mb, q): i64 { return load8(mb + H264_MB_SUB + q); }
 # mvd_l0 component `comp` (0 x, 1 y) of 4x4 block `blk`, sign-extended from its 16 bits.
 fn h264_mb_mvd(mb, blk, comp): i64 { return (load16(mb + H264_MB_MVD + (blk * 4) + (comp * 2)) ^ 32768) - 32768; }
+# mvL0 component `comp` of 4x4 block `blk` (8.4.1), sign-extended.
+fn h264_mb_mv(mb, blk, comp): i64 { return (load16(mb + H264_MB_MV + (blk * 4) + (comp * 2)) ^ 32768) - 32768; }
+# the id of the reference picture 8x8 quarter q is predicted from
+fn h264_mb_refpic(mb, q): i64 { return load64(mb + H264_MB_REFPIC + (q * 8)); }
 # 1 when the macroblock is coded in an Inter prediction mode (P_Skip or a P macroblock type of Table 7-13).
 fn h264_mb_is_inter(mb): i64 {
     var k = load64(mb + 8);
@@ -392,6 +417,177 @@ fn h264_mb_residual(p, br, addr, slice, mb, kind): i64 {
 }
 
 # ================================================================
+# Motion vectors (8.4.1, list 0, frames): the neighbouring partitions (6.4.11.7 with 6.4.12), their motion data
+# (8.4.1.3.2), the prediction (8.4.1.3, 8.4.1.3.1) and P_Skip's (8.4.1.1)
+# ================================================================
+
+# 6.4.12 for a frame without MBAFF: the macroblock holding luma location ( xn, yn ) relative to the upper-left sample
+# of macroblock addr (decoding in slice `slice`): A, B, C, D or addr itself, -1 when not available (outside the
+# picture, in another slice or not decoded, or right of / below the current macroblock); ( xw, yw ) inside it.
+fn h264_mb_loc(p, addr, slice, xn, yn, out_xw, out_yw): i64 {
+    var n = 0 - 1;
+    if (yn > 15) { return n; }
+    if (xn < 0) {
+        if (yn < 0) { n = h264_rc_nb_cd(p, addr, 1, slice); } else { n = h264_mb_neighbour(p, addr, 0, slice); }
+    } else {
+        if (xn <= 15) {
+            if (yn < 0) { n = h264_mb_neighbour(p, addr, 1, slice); } else { n = addr; }
+        } else {
+            if (yn < 0) { n = h264_rc_nb_cd(p, addr, 0, slice); }
+        }
+    }
+    store64(out_xw, (xn + 16) & 15);
+    store64(out_yw, (yn + 16) & 15);
+    return n;
+}
+
+# 8.4.1.3.2's motion data of the partition holding luma location ( xn, yn ) relative to macroblock addr, whose 4x4
+# blocks with a bit set in `done` have their motion vectors: out[ 0 ] refIdxL0N, out[ 1 ], out[ 2 ] mvL0N (i64);
+# refIdx -1 and mv 0 for a partition not available, or in an Intra macroblock. Returns 1 when the partition is
+# available (6.4.11.7: its macroblock available, and the partition decoded: a 4x4 block of the current macroblock
+# without its motion vector yet is not).
+fn h264_mv_nb(p, addr, slice, done, xn, yn, out): i64 {
+    store64(out, 0 - 1);
+    store64(out + 8, 0);
+    store64(out + 16, 0);
+    var xw = 0;
+    var yw = 0;
+    var n = h264_mb_loc(p, addr, slice, xn, yn, &xw, &yw);
+    if (n < 0) { return 0; }
+    var blk = h264_blk_at(xw, yw);
+    if ((n == addr) && (((done >> blk) & 1) == 0)) { return 0; }
+    var mb = h264_pic_mb(p, n);
+    if (h264_mb_is_inter(mb) == 0) { return 1; }
+    store64(out, h264_mb_ref(mb, blk >> 2));   # the 8x8 quarter holding the block: its 6.4.3 index over 4
+    store64(out + 8, h264_mb_mv(mb, blk, 0));
+    store64(out + 16, h264_mb_mv(mb, blk, 1));
+    return 1;
+}
+
+fn h264_mv_median(a, b, c): i64 {
+    var lo = a;
+    var hi = b;
+    if (b < a) { lo = b; hi = a; }
+    if (c < lo) { return lo; }
+    if (c > hi) { return hi; }
+    return c;
+}
+
+# 8.4.1.3: mvpL0 of the partition whose upper-left luma sample is ( x, y ) in macroblock addr, predPartWidth w, with
+# reference index ref; shape 1 for P_L0_L0_16x8, 2 for P_L0_L0_8x16 (part: its mbPartIdx), else 0. Neighbours A
+# ( x - 1, y ), B ( x, y - 1 ), C ( x + w, y - 1 ), D ( x - 1, y - 1 ) for a C not available (8-214 - 8-216).
+# Writes mvpL0 to out[ 0 ], out[ 1 ].
+fn h264_mv_pred(p, addr, slice, done, x, y, w, shape, part, ref, out): i64 {
+    var na[24];   # 24 bytes: refIdxL0A, mvL0A x, y (i64 each)
+    var nb[24];
+    var nc[24];
+    var av_a = h264_mv_nb(p, addr, slice, done, x - 1, y, &na);
+    var av_b = h264_mv_nb(p, addr, slice, done, x, y - 1, &nb);
+    var av_c = h264_mv_nb(p, addr, slice, done, x + w, y - 1, &nc);
+    if (av_c == 0) { av_c = h264_mv_nb(p, addr, slice, done, x - 1, y - 1, &nc); }
+    # the directional predictions (8-203 - 8-206)
+    var pick = 0;
+    if ((shape == 1) && (part == 0) && (load64(&nb) == ref)) { pick = &nb; }
+    if ((shape == 1) && (part == 1) && (load64(&na) == ref)) { pick = &na; }
+    if ((shape == 2) && (part == 0) && (load64(&na) == ref)) { pick = &na; }
+    if ((shape == 2) && (part == 1) && (load64(&nc) == ref)) { pick = &nc; }
+    if (pick != 0) {
+        store64(out, load64(pick + 8));
+        store64(out + 8, load64(pick + 16));
+        return 0;
+    }
+    # 8.4.1.3.1: B and C not available but A is: both take A's (8-207 - 8-210)
+    if ((av_b == 0) && (av_c == 0) && (av_a != 0)) {
+        dr_copy(&nb, &na, 24);
+        dr_copy(&nc, &na, 24);
+    }
+    var hits = 0;
+    if (load64(&na) == ref) { hits = hits + 1; pick = &na; }
+    if (load64(&nb) == ref) { hits = hits + 1; pick = &nb; }
+    if (load64(&nc) == ref) { hits = hits + 1; pick = &nc; }
+    if (hits == 1) {   # (8-211)
+        store64(out, load64(pick + 8));
+        store64(out + 8, load64(pick + 16));
+        return 0;
+    }
+    store64(out, h264_mv_median(load64(&na + 8), load64(&nb + 8), load64(&nc + 8)));   # (8-212)
+    store64(out + 8, h264_mv_median(load64(&na + 16), load64(&nb + 16), load64(&nc + 16)));   # (8-213)
+    return 0;
+}
+
+# The motion vector (mx, my) and reference index ref of the partition at ( x, y ), w x h luma samples, onto its 4x4
+# blocks, with the id of the picture RefPicList0[ ref ] names (-1 with no list: a parse without one). Returns
+# DR_OK, H264_ERR_BAD_MB for a component outside every level's range (A.3.1 items k and l at levels 6 - 6.2:
+# -8192 .. 8191.75 samples, -32768 .. 32767 in quarter samples, the record's 16 bits), or H264_ERR_BAD_REF for an
+# index naming "no reference picture" or a frame without samples.
+fn h264_mv_set(p, mb, x, y, w, h, ref, mx, my): i64 {
+    if ((mx < (0 - 32768)) || (mx > 32767) || (my < (0 - 32768)) || (my > 32767)) { return H264_ERR_BAD_MB; }
+    var id = 0 - 1;
+    var refs = load64(p + H264_PIC_REFS);
+    if (refs != 0) {
+        if (ref >= load64(p + H264_PIC_NREFS)) { return H264_ERR_BAD_REF; }
+        id = load64(refs + (ref * 16));
+        if ((id < 0) || (load64(refs + (ref * 16) + 8) == 0)) { return H264_ERR_BAD_REF; }
+    }
+    var blk = 0;
+    while (blk < 16) {
+        var bx = h264_blk_x(blk);
+        var by = h264_blk_y(blk);
+        if ((bx >= x) && (bx < (x + w)) && (by >= y) && (by < (y + h))) {
+            store16(mb + H264_MB_MV + (blk * 4), mx & 65535);
+            store16(mb + H264_MB_MV + (blk * 4) + 2, my & 65535);
+            store64(mb + H264_MB_REFPIC + ((blk >> 2) * 8), id);
+        }
+        blk = blk + 1;
+    }
+    return DR_OK;
+}
+
+# The 4x4 blocks of the rectangle ( x, y, w, h ) as a bit set (bit blk), for `done`
+fn h264_mv_blocks(x, y, w, h): i64 {
+    var m = 0;
+    var blk = 0;
+    while (blk < 16) {
+        var bx = h264_blk_x(blk);
+        var by = h264_blk_y(blk);
+        if ((bx >= x) && (bx < (x + w)) && (by >= y) && (by < (y + h))) { m = m | (1 << blk); }
+        blk = blk + 1;
+    }
+    return m;
+}
+
+# One partition of a P macroblock: its mvpL0 (8.4.1.3), plus the mvd already in the record (8-172, 8-173), set on
+# its blocks; *done gains them. w is predPartWidth (the partition's width: 6.4.11.7 step 3 for P types).
+fn h264_mv_part(p, addr, slice, mb, done, x, y, w, h, shape, part): i64 {
+    var mvp[16];   # 16 bytes: mvpL0 x, y
+    var ref = h264_mb_ref(mb, ((y >> 3) * 2) + (x >> 3));
+    h264_mv_pred(p, addr, slice, load64(done), x, y, w, shape, part, ref, &mvp);
+    var blk = h264_blk_at(x, y);
+    var rc = h264_mv_set(p, mb, x, y, w, h, ref, load64(&mvp) + h264_mb_mvd(mb, blk, 0),
+      load64(&mvp + 8) + h264_mb_mvd(mb, blk, 1));
+    store64(done, load64(done) | h264_mv_blocks(x, y, w, h));
+    return rc;
+}
+
+# 8.4.1.1: a P_Skip macroblock's mvL0 (refIdxL0 0): 0 when A or B is not available or holds reference index 0 with
+# a zero vector, else the 16x16 prediction. The record's kind and reference indices are already a P_Skip's.
+fn h264_mv_skip(p, addr, slice, mb): i64 {
+    var na[24];
+    var nb[24];
+    var av_a = h264_mv_nb(p, addr, slice, 0, 0 - 1, 0, &na);
+    var av_b = h264_mv_nb(p, addr, slice, 0, 0, 0 - 1, &nb);
+    var zero = 0;
+    if ((av_a == 0) || (av_b == 0)) { zero = 1; }
+    if ((load64(&na) == 0) && (load64(&na + 8) == 0) && (load64(&na + 16) == 0)) { zero = 1; }
+    if ((load64(&nb) == 0) && (load64(&nb + 8) == 0) && (load64(&nb + 16) == 0)) { zero = 1; }
+    var mvp[16];
+    store64(&mvp, 0);
+    store64(&mvp + 8, 0);
+    if (zero == 0) { h264_mv_pred(p, addr, slice, 0, 0, 0, 16, 0, 0, 0, &mvp); }
+    return h264_mv_set(p, mb, 0, 0, 16, 16, 0, load64(&mvp), load64(&mvp + 8));
+}
+
+# ================================================================
 # macroblock_layer() (7.3.5): an I slice's (Table 7-11), a P slice's (Tables 7-13 and 7-11)
 # ================================================================
 
@@ -548,6 +744,7 @@ fn h264_mb_mvd_part(br, mb, x, y, w, h): i64 {
 fn h264_mb_parse_p(p, br, addr, slice, mb, mbt, qp_pred, out_qp): i64 {
     store64(mb + 8, H264_MB_P);
     var r = load64(p + H264_PIC_NREF);
+    var done = 0;   # the 4x4 blocks whose motion vectors are derived (6.4.11.7 step 7c)
     var rc = DR_OK;
     var v = 0;
     var i = 0;
@@ -573,9 +770,14 @@ fn h264_mb_parse_p(p, br, addr, slice, mb, mbt, qp_pred, out_qp): i64 {
         }
         i = 0;
         while (i < np) {
+            # each partition's mvd, then its motion vector (8.4.1: the next partition predicts from it)
             if (mbt == 0) { rc = h264_mb_mvd_part(br, mb, 0, 0, 16, 16); }
             if (mbt == 1) { rc = h264_mb_mvd_part(br, mb, 0, 8 * i, 16, 8); }
             if (mbt == 2) { rc = h264_mb_mvd_part(br, mb, 8 * i, 0, 8, 16); }
+            if (rc != DR_OK) { return rc; }
+            if (mbt == 0) { rc = h264_mv_part(p, addr, slice, mb, &done, 0, 0, 16, 16, 0, 0); }
+            if (mbt == 1) { rc = h264_mv_part(p, addr, slice, mb, &done, 0, 8 * i, 16, 8, 1, i); }
+            if (mbt == 2) { rc = h264_mv_part(p, addr, slice, mb, &done, 8 * i, 0, 8, 16, 2, i); }
             if (rc != DR_OK) { return rc; }
             i = i + 1;
         }
@@ -604,21 +806,27 @@ fn h264_mb_parse_p(p, br, addr, slice, mb, mbt, qp_pred, out_qp): i64 {
             var ox = (i & 1) * 8;
             var oy = (i >> 1) * 8;
             var sub = load8(mb + H264_MB_SUB + i);
-            if (sub == 0) { rc = h264_mb_mvd_part(br, mb, ox, oy, 8, 8); }
-            if (sub == 1) {   # 8x4: top, bottom
-                rc = h264_mb_mvd_part(br, mb, ox, oy, 8, 4);
-                if (rc == DR_OK) { rc = h264_mb_mvd_part(br, mb, ox, oy + 4, 8, 4); }
-            }
-            if (sub == 2) {   # 4x8: left, right
-                rc = h264_mb_mvd_part(br, mb, ox, oy, 4, 8);
-                if (rc == DR_OK) { rc = h264_mb_mvd_part(br, mb, ox + 4, oy, 4, 8); }
-            }
+            # the sub-macroblock partitions in order (Table 7-17: 8x8; 8x4 top, bottom; 4x8 left, right; 4x4 raster),
+            # each's mvd then its motion vector (predPartWidth: the partition's width, 6.4.11.7)
+            var sw = 8;
+            var sh = 8;
+            var n = 1;
+            if (sub == 1) { sh = 4; n = 2; }
+            if (sub == 2) { sw = 4; n = 2; }
+            if (sub == 3) { sw = 4; sh = 4; n = 4; }
             var k = 0;
-            while ((sub == 3) && (k < 4) && (rc == DR_OK)) {   # 4x4, in raster order
-                rc = h264_mb_mvd_part(br, mb, ox + ((k & 1) * 4), oy + ((k >> 1) * 4), 4, 4);
+            while (k < n) {
+                var sx = ox;
+                var sy = oy;
+                if (sub == 1) { sy = oy + (4 * k); }
+                if (sub == 2) { sx = ox + (4 * k); }
+                if (sub == 3) { sx = ox + ((k & 1) * 4); sy = oy + ((k >> 1) * 4); }
+                rc = h264_mb_mvd_part(br, mb, sx, sy, sw, sh);
+                if (rc != DR_OK) { return rc; }
+                rc = h264_mv_part(p, addr, slice, mb, &done, sx, sy, sw, sh, 0, 0);
+                if (rc != DR_OK) { return rc; }
                 k = k + 1;
             }
-            if (rc != DR_OK) { return rc; }
             i = i + 1;
         }
     }
@@ -628,12 +836,16 @@ fn h264_mb_parse_p(p, br, addr, slice, mb, mbt, qp_pred, out_qp): i64 {
 }
 
 # A macroblock mb_skip_run skipped (7.3.4): P_Skip, no syntax, its QPY the predicted one (7.4.5: mb_qp_delta
-# inferred 0), decoded in slice `slice`.
+# inferred 0), refIdxL0 0 and its motion vector (8.4.1.1), decoded in slice `slice` once whole. Returns DR_OK or
+# h264_mv_set's error.
 fn h264_mb_skip(p, addr, slice, qp): i64 {
     var mb = h264_pic_mb(p, addr);
     dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb, 0 - 1);
     store64(mb + 8, H264_MB_P_SKIP);
     store64(mb + 40, qp);
+    var rc = h264_mv_skip(p, addr, slice, mb);
+    if (rc != DR_OK) { return rc; }
     store64(mb, slice);
     return DR_OK;
 }
@@ -721,7 +933,8 @@ fn h264_slice_data(p, br, pps, sh, rbsp, len): i64 {
                     rc = h264_slice_mb_free(p, addr);
                     if (rc != DR_OK) { return rc; }
                     if (H264_TR_ON != 0) { h264_tr_mark("# mb"); }
-                    h264_mb_skip(p, addr, slice, qp);
+                    rc = h264_mb_skip(p, addr, slice, qp);
+                    if (rc != DR_OK) { return rc; }
                     rc = h264_slice_mb_done(p, sh, addr, slice);
                     if (rc != DR_OK) { return rc; }
                     addr = addr + 1;

@@ -48,6 +48,14 @@ var Cfg_Bfp = 0;        # PPS: bottom_field_pic_order_in_frame_present_flag
 var Cfg_PpsScaling = 0; # PPS: the High tail with pic_scaling_matrix_present_flag 1
 var Cfg_PpsId = 0;      # PPS: pic_parameter_set_id
 var Cfg_Refs = 1;       # max_num_ref_frames
+var Cfg_Wp = 0;         # PPS: weighted_pred_flag (a P slice then codes pred_weight_table(), every flag 0)
+var Cfg_Cip = 0;        # PPS: constrained_intra_pred_flag
+# Sl_PData, a P slice's data (Sl_P 1): 0 one mb_skip_run over its Sl_N macroblocks; 1 two references (override
+# num_ref_idx_l0_active_minus1 1), MB 0 P_L0_16x16 of ref_idx_l0 Sl_PRef with a zero vector, the rest skipped;
+# 2 MB 0 P_L0_L0_8x16 with vectors (0, 0) and (16, 0), the rest skipped; 3 MB 0 skipped, MB 1 I_16x16_2_0_0 (DC,
+# no residual: Intra16x16DCLevel empty)
+var Sl_PData = 0;
+var Sl_PRef = 0;
 var Cfg_Fmbs = 1;       # frame_mbs_only_flag (0: mb_adaptive_frame_field_flag 0, and slices code field_pic_flag 0)
 
 var Sl_First = 0;       # first_mb_in_slice
@@ -82,7 +90,8 @@ fn fx_defaults(): i64 {
     Cfg_Profile = 66; Cfg_CFlags = 0; Cfg_Level = 30; Cfg_Poc = 0; Cfg_LsbM4 = 0; Cfg_P1Az = 0; Cfg_P1NonRef = 0;
     Cfg_P1T2B = 0; Cfg_P1N = 0; Cfg_P1O0 = 0; Cfg_P1O1 = 0; Cfg_Wm1 = 1; Cfg_Hm1 = 0; Cfg_Gaps = 0; Cfg_Crop = 0;
     Cfg_CropL = 0; Cfg_CropR = 0; Cfg_CropT = 0; Cfg_CropB = 0; Cfg_MaxDec = 0 - 1; Cfg_Bfp = 0; Cfg_PpsScaling = 0;
-    Cfg_PpsId = 0; Sl_Pps = 0; Cfg_Fmbs = 1; Cfg_Refs = 1; Sl_AlphaDiv2 = 0; Sl_BetaDiv2 = 0;
+    Cfg_PpsId = 0; Sl_Pps = 0; Cfg_Fmbs = 1; Cfg_Refs = 1; Cfg_Wp = 0; Cfg_Cip = 0; Sl_PData = 0; Sl_PRef = 0;
+    Sl_AlphaDiv2 = 0; Sl_BetaDiv2 = 0;
     Cfg_Reorder = 0; Cfg_PpsTail = 0; Cfg_Cqp = 0; Cfg_Cqp2 = 0; Sl_I16 = 0 - 1; Sl_Cmode = 0; Sl_D1 = 0;
     Sl_PcmFlat = 0 - 1; Sl_ChromaDc = 0; Sl_Junk = 0; Sl_P = 0; Sl_Mmco1 = 0 - 1; Cfg_SpsScaling = 0;
     Cfg_DepthL = 0; Cfg_DepthC = 0;
@@ -163,13 +172,13 @@ fn fx_pps(out_len): i64 {
     dr_ue_write(bw, 0);                   # num_slice_groups_minus1
     dr_ue_write(bw, 0);                   # num_ref_idx_l0_default_active_minus1
     dr_ue_write(bw, 0);                   # num_ref_idx_l1_default_active_minus1
-    dr_bw_put_bit(bw, 0);                 # weighted_pred_flag
+    dr_bw_put_bit(bw, Cfg_Wp);            # weighted_pred_flag
     dr_bw_put_bits(bw, 0, 2);             # weighted_bipred_idc
     dr_se_write(bw, 0);                   # pic_init_qp_minus26
     dr_se_write(bw, 0);                   # pic_init_qs_minus26
     dr_se_write(bw, Cfg_Cqp);             # chroma_qp_index_offset
     dr_bw_put_bit(bw, 1);                 # deblocking_filter_control_present_flag
-    dr_bw_put_bit(bw, 0);                 # constrained_intra_pred_flag
+    dr_bw_put_bit(bw, Cfg_Cip);           # constrained_intra_pred_flag
     dr_bw_put_bit(bw, 0);                 # redundant_pic_cnt_present_flag
     if (Cfg_PpsScaling || Cfg_PpsTail) {
         dr_bw_put_bit(bw, 0);             # transform_8x8_mode_flag
@@ -212,8 +221,19 @@ fn fx_slice(out_len): i64 {
         if (Cfg_Bfp) { dr_se_write(bw, Sl_D1); }   # delta_pic_order_cnt[ 1 ]
     }
     if (Sl_P) {
-        dr_bw_put_bit(bw, 0);             # num_ref_idx_active_override_flag
+        if (Sl_PData == 1) {
+            dr_bw_put_bit(bw, 1);         # num_ref_idx_active_override_flag
+            dr_ue_write(bw, 1);           # num_ref_idx_l0_active_minus1 1
+        } else {
+            dr_bw_put_bit(bw, 0);         # num_ref_idx_active_override_flag
+        }
         dr_bw_put_bit(bw, 0);             # ref_pic_list_modification_flag_l0
+        if (Cfg_Wp) {                     # pred_weight_table(): one reference
+            dr_ue_write(bw, 0);           # luma_log2_weight_denom
+            dr_ue_write(bw, 0);           # chroma_log2_weight_denom
+            dr_bw_put_bit(bw, 0);         # luma_weight_l0_flag[ 0 ]
+            dr_bw_put_bit(bw, 0);         # chroma_weight_l0_flag[ 0 ]
+        }
     }
     if (Sl_Ref != 0) {                    # dec_ref_pic_marking()
         if (Sl_Idr) {
@@ -245,8 +265,34 @@ fn fx_slice(out_len): i64 {
         dr_bw_put_bits(bw, 4294967295, 32);
         return fx_take(bw, out_len);
     }
-    if (Sl_P) {
+    if (Sl_P && (Sl_PData == 0)) {
         dr_ue_write(bw, Sl_N);            # mb_skip_run: every macroblock P_Skip
+        return fx_take(bw, out_len);
+    }
+    if (Sl_P && (Sl_PData < 3)) {
+        dr_ue_write(bw, 0);               # mb_skip_run 0
+        if (Sl_PData == 1) {
+            dr_ue_write(bw, 0);           # P_L0_16x16
+            dr_bw_put_bit(bw, 1 - Sl_PRef);   # ref_idx_l0, te(v) of one inverted bit
+            dr_se_write(bw, 0);
+            dr_se_write(bw, 0);
+        } else {
+            dr_ue_write(bw, 2);           # P_L0_L0_8x16
+            dr_se_write(bw, 0);           #   left (0, 0)
+            dr_se_write(bw, 0);
+            dr_se_write(bw, 16);          #   right: prediction A's (0, 0), mvd (16, 0): 4 luma, 2 chroma samples right
+            dr_se_write(bw, 0);
+        }
+        dr_ue_write(bw, 0);               # coded_block_pattern codeNum 0
+        if (Sl_N > 1) { dr_ue_write(bw, Sl_N - 1); }   # mb_skip_run: the rest
+        return fx_take(bw, out_len);
+    }
+    if (Sl_P) {
+        dr_ue_write(bw, 1);               # mb_skip_run 1: MB 0
+        dr_ue_write(bw, 8);               # MB 1 mb_type 8: I_16x16_2_0_0 (Table 7-11's 3)
+        dr_ue_write(bw, 0);               #   intra_chroma_pred_mode DC
+        dr_se_write(bw, 0);               #   mb_qp_delta
+        dr_bw_put_bit(bw, 1);             #   Intra16x16DCLevel coeff_token 1 (nC 0: A is P_Skip's 0)
         return fx_take(bw, out_len);
     }
     var m = 0;
@@ -1295,19 +1341,68 @@ fn test_dec_review() {
     return 0;
 }
 
-# 0.9.1 bite 1: a P slice in scope has its data parsed (src/h264_mb.cyr), then is refused not-yet until P
-# pictures are predicted from reference pictures (roadmap.md § 0.9.1)
+# 0.9.1: a P slice in scope decodes (bite 3); one with explicit weighted prediction is parsed, then refused not-yet
+# (roadmap.md § 0.9.2)
 fn test_dec_p_parse() {
+    # an I_PCM IDR picture, then a P picture of two P_Skip macroblocks: A and B not available for macroblock 0, so a
+    # zero vector (8.4.1.1); macroblock 1's B not available: zero too. Each is a copy of the IDR picture's samples
     fx_defaults();
+    Sl_Pcm = 5;
     var d = fx_dec();
-    assert_eq(fx_push_slice(d), DR_OK, "the IDR picture");
+    assert_eq(fx_push_slice(d), DR_OK, "the I_PCM IDR picture");
     Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1;
-    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "a P picture: refused");
-    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "as not-yet");
+    assert_eq(fx_push_slice(d), DR_OK, "a P picture of two P_Skip macroblocks: decoded");
     var pic = h264_decoder_pic(d);
-    assert_eq(h264_mb_kind(h264_pic_mb(pic, 0)), H264_MB_P_SKIP, "its data parsed first: MB 0 P_Skip");
-    assert_eq(h264_mb_kind(h264_pic_mb(pic, 1)), H264_MB_P_SKIP, "MB 1 P_Skip");
-    # malformed P data fails as the data's error, not as a refusal
+    assert_eq(h264_mb_kind(h264_pic_mb(pic, 0)), H264_MB_P_SKIP, "MB 0 P_Skip");
+    assert_eq(h264_mb_mv(h264_pic_mb(pic, 1), 0, 0) | h264_mb_mv(h264_pic_mb(pic, 1), 0, 1), 0, "a zero vector");
+    assert_eq(h264_decoder_flush(d), DR_OK, "flushed");
+    var f0 = h264_decoder_output(d);
+    assert_eq(f0 != 0, 1, "the IDR picture out");
+    var a = alloc(3 * 32 * 16);
+    var plane = 0;
+    var bad = 0;
+    while (plane < 3) {   # the first picture's samples, kept (the output is valid until the next call)
+        var ww = 32;
+        var hh = 16;
+        if (plane > 0) { ww = 16; hh = 8; }
+        var y = 0;
+        while (y < hh) {
+            var x = 0;
+            while (x < ww) { store8(a + (plane * 512) + (y * 32) + x, dr_frame_get(f0, plane, x, y)); x = x + 1; }
+            y = y + 1;
+        }
+        plane = plane + 1;
+    }
+    var f1 = h264_decoder_output(d);
+    assert_eq(f1 != 0, 1, "the P picture out");
+    plane = 0;
+    while (plane < 3) {
+        var w2 = 32;
+        var h2 = 16;
+        if (plane > 0) { w2 = 16; h2 = 8; }
+        var y2 = 0;
+        while (y2 < h2) {
+            var x2 = 0;
+            while (x2 < w2) {
+                if (dr_frame_get(f1, plane, x2, y2) != load8(a + (plane * 512) + (y2 * 32) + x2)) { bad = bad + 1; }
+                x2 = x2 + 1;
+            }
+            y2 = y2 + 1;
+        }
+        plane = plane + 1;
+    }
+    assert_eq(bad, 0, "P_Skip with a zero vector: every sample the reference's");
+    # explicit weighted prediction: parsed, then refused not-yet
+    fx_defaults();
+    Cfg_Wp = 1;
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1;
+    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "weighted_pred_flag: refused");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "as not-yet");
+    pic = h264_decoder_pic(d);
+    assert_eq(h264_mb_kind(h264_pic_mb(pic, 1)), H264_MB_P_SKIP, "its data parsed first");
+    # malformed P data fails as the data's error
     fx_defaults();
     d = fx_dec();
     fx_push_slice(d);
@@ -1320,18 +1415,17 @@ fn test_dec_p_parse() {
     fx_push_slice(d);
     Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1; Sl_N = 3;
     assert_eq(fx_push_slice(d), H264_ERR_BAD_MB, "a skip run past the 2 macroblocks fails");
-    # a P slice after an I slice of the same picture: the I slice reconstructed into the picture's frame, the P
-    # slice parsed with none (no samples written past the refusal)
+    # a P slice after an I slice of the same picture: both decoded into the picture's frame
     fx_defaults();
     d = fx_dec();
     fx_push_slice(d);
     Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_N = 1;
     assert_eq(fx_push_slice(d), DR_OK, "an I slice: MB 0 of picture 1");
     Sl_First = 1; Sl_P = 1;
-    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "a P slice of the same picture: refused");
+    assert_eq(fx_push_slice(d), DR_OK, "a P slice of the same picture: decoded");
     pic = h264_decoder_pic(d);
-    assert_eq(h264_pic_frame(pic), 0, "its picture's frame let go before the parse");
-    assert_eq(h264_mb_kind(h264_pic_mb(pic, 1)), H264_MB_P_SKIP, "MB 1 parsed: P_Skip");
+    assert_eq(h264_pic_frame(pic) != 0, 1, "into the picture's frame");
+    assert_eq(h264_mb_kind(h264_pic_mb(pic, 1)), H264_MB_P_SKIP, "MB 1 P_Skip");
     assert_eq(h264_mb_kind(h264_pic_mb(pic, 0)), H264_MB_I4X4, "MB 0 the I slice's");
     return 0;
 }
@@ -1808,6 +1902,151 @@ fn test_refs_errors() {
     return 0;
 }
 
+# the samples of output frame f (32 x 16, 4:2:0), Y then Cb then Cr, into buf (bytes)
+fn fx_keep(f, buf): i64 {
+    var plane = 0;
+    while (plane < 3) {
+        var ww = 32;
+        var hh = 16;
+        if (plane > 0) { ww = 16; hh = 8; }
+        var y = 0;
+        while (y < hh) {
+            var x = 0;
+            while (x < ww) { store8(buf + (plane * 512) + (y * 32) + x, dr_frame_get(f, plane, x, y)); x = x + 1; }
+            y = y + 1;
+        }
+        plane = plane + 1;
+    }
+    return 0;
+}
+
+# Inter reconstruction against hand-computable answers (integer vectors copy): an I_PCM IDR picture R, then a P
+# picture: MB 0 P_L0_L0_8x16, left (0, 0), right (16, 0) quarter samples: luma x 8 .. 15 of MB 0 from R's x + 4,
+# chroma x 4 .. 7 from R's x + 2 (the chroma vector of a chroma sample is the vector of the luma block over it,
+# 8.4.2.2); MB 1 P_Skip, B missing: zero, a copy. Its macroblocks code no residual: a stale coefficient scratch must
+# add nothing (poisoned before the P slice)
+fn test_dec_inter_recon() {
+    fx_defaults();
+    Sl_Pcm = 9;
+    var d = fx_dec();
+    fx_push_slice(d);
+    var co = h264_pic_coef(h264_decoder_pic(d));
+    var k = 0;
+    while (k < 256) { store64(co + (k * 8), 40); k = k + 1; }
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1; Sl_PData = 2;
+    assert_eq(fx_push_slice(d), DR_OK, "the 8x16 P picture");
+    h264_decoder_flush(d);
+    var r = alloc(3 * 512);
+    var q = alloc(3 * 512);
+    fx_keep(h264_decoder_output(d), r);
+    fx_keep(h264_decoder_output(d), q);
+    var bad_y = 0;
+    var y = 0;
+    while (y < 16) {
+        var x = 0;
+        while (x < 32) {
+            var sx = x;
+            if ((x >= 8) && (x < 16)) { sx = x + 4; }
+            if (load8(q + (y * 32) + x) != load8(r + (y * 32) + sx)) { bad_y = bad_y + 1; }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    assert_eq(bad_y, 0, "luma: the right partition 4 samples over, the rest copied");
+    var bad_c = 0;
+    var pl = 1;
+    while (pl < 3) {
+        y = 0;
+        while (y < 8) {
+            var xc = 0;
+            while (xc < 16) {
+                var sc = xc;
+                if ((xc >= 4) && (xc < 8)) { sc = xc + 2; }
+                var row = (pl * 512) + (y * 32);
+                if (load8(q + row + xc) != load8(r + row + sc)) { bad_c = bad_c + 1; }
+                xc = xc + 1;
+            }
+            y = y + 1;
+        }
+        pl = pl + 1;
+    }
+    assert_eq(bad_c, 0, "chroma: columns 4 .. 7 two samples over (the right partition's vector), the rest copied");
+    return 0;
+}
+
+# constrained_intra_pred_flag in the samples (8.3.3): an I_PCM IDR picture, then a P picture: MB 0 P_Skip (a copy),
+# MB 1 Intra_16x16 DC with no residual. Under the flag its left neighbour (Inter) is not available and it has no
+# top: DC 128 everywhere, chroma too; without it the DC of MB 0's right column, ( 20 .. 244 step 16, then 4: sum
+# 1984 + 8 ) >> 4 = 124 (Sl_Pcm 5; with 9 the column sums to 2048 and the DC is 128 by chance)
+fn test_dec_cip_samples() {
+    var cip = 0;
+    while (cip < 2) {
+        fx_defaults();
+        Sl_Pcm = 5; Cfg_Cip = cip;
+        var d = fx_dec();
+        fx_push_slice(d);
+        Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1; Sl_PData = 3;
+        assert_eq(fx_push_slice(d), DR_OK, "P_Skip then Intra_16x16");
+        h264_decoder_flush(d);
+        h264_decoder_output(d);
+        var f = h264_decoder_output(d);
+        var flat = 0;
+        var y = 0;
+        while (y < 16) {
+            var x = 16;
+            while (x < 32) {
+                if (dr_frame_get(f, 0, x, y) == 128) { flat = flat + 1; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        var cflat = 0;
+        y = 0;
+        while (y < 8) {
+            var xc = 8;
+            while (xc < 16) {
+                if (dr_frame_get(f, 1, xc, y) == 128) { cflat = cflat + 1; }
+                xc = xc + 1;
+            }
+            y = y + 1;
+        }
+        if (cip == 1) {
+            assert_eq(flat, 256, "constrained: MB 1 luma all DC 128");
+            assert_eq(cflat, 64, "constrained: MB 1 Cb all 128");
+        } else {
+            assert_eq(flat, 0, "unconstrained: MB 1 predicts from MB 0's samples");
+            assert_eq(dr_frame_get(f, 0, 16, 0), 124, "the DC of MB 0's right column: 124");
+        }
+        cip = cip + 1;
+    }
+    return 0;
+}
+
+# A reference index naming "no reference picture" (8.4.2.1 has none to select): two active references, one frame
+fn test_dec_no_ref() {
+    fx_defaults();
+    var d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1; Sl_PData = 1; Sl_PRef = 1;
+    assert_eq(fx_push_slice(d), H264_ERR_BAD_REF, "ref_idx_l0 1 of a list [ IDR, none ]: BAD_REF");
+    fx_defaults();
+    Cfg_Refs = 2;   # two reference frames held
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1; Sl_PData = 1; Sl_PRef = 0;
+    assert_eq(fx_push_slice(d), DR_OK, "ref_idx_l0 0: the IDR picture");
+    # the macroblocks see each entry's picture id, not its index: list [ P (id 1), IDR (id 0) ] after two pictures
+    Sl_Fn = 2; Sl_Lsb = 4; Sl_PRef = 1;
+    assert_eq(fx_push_slice(d), DR_OK, "a third picture, ref_idx_l0 1");
+    var dpb = h264_decoder_dpb(d);
+    var pic = h264_decoder_pic(d);
+    assert_eq(h264_mb_refpic(h264_pic_mb(pic, 0), 0), h264_dpb_slot_id(dpb, h264_dpb_list0_at(dpb, 1)),
+      "MB 0's reference: the id of RefPicList0[ 1 ]");
+    assert_eq(h264_mb_refpic(h264_pic_mb(pic, 0), 0), 0, "the IDR picture's id 0, not the index 1");
+    assert_eq(h264_mb_refpic(h264_pic_mb(pic, 1), 0), 1, "MB 1 (P_Skip, refIdx 0): picture 1");
+    return 0;
+}
+
 # The parsing review's witnesses: refusals nothing else pins, and a parse before a refusal
 fn test_dec_parse_review() {
     # a scaling matrix in the SPS (fall-back rule A: the default matrices) is refused like one in the PPS (0.9.3)
@@ -2262,6 +2501,9 @@ fn main() {
     test_dec_p_parse();
     test_dec_gaps();
     test_dec_no_output();
+    test_dec_inter_recon();
+    test_dec_cip_samples();
+    test_dec_no_ref();
     test_group("h264 reference marking and lists (8.2.4, 8.2.5)");
     test_refs_marking();
     test_refs_mmco();

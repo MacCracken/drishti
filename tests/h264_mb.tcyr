@@ -1160,6 +1160,245 @@ fn test_p_intra() {
     return 0;
 }
 
+# ================================================================
+# Motion vectors (8.4.1): one reference, so every refIdxL0 0 and an Intra or missing neighbour -1. Each answer is
+# worked from 8.4.1.3 beside it; where the directional rule applies, the median would give another
+# ================================================================
+fn fx_mv(pic, addr, blk): i64 {
+    var mb = h264_pic_mb(pic, addr);
+    return fx_pack(h264_mb_mv(mb, blk, 0), h264_mb_mv(mb, blk, 1));
+}
+
+# 2 x 1 MBs. MB 0 P_L0_L0_16x8: top, no neighbour (A B C D missing: three refIdx -1, the median of zeros) mvd (4, 8)
+# -> (4, 8); bottom: B the top (4, 8) the only refIdx 0 (A missing, C (16, 7) missing and D (-1, 7) too) -> (4, 8),
+# mvd (-12, 4) -> (-8, 12). MB 1 P_L0_L0_16x8: top, A = MB 0 ( 15, 0 ) (4, 8), B and C missing: both take A (8-207 -
+# 8-210) -> (4, 8), mvd (10, -6) -> (14, 2); bottom, refIdxA 0: A = MB 0 ( 15, 8 ) (-8, 12) (8-204), where the
+# median of A, B (14, 2) and D (4, 8) would be (4, 8); mvd 0
+fn test_mv_16x8() {
+    var st = fx_store(1, 0, 0);
+    var pic = h264_pic_new();
+    var bw = dr_bw_init(128);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    dr_ue_write(bw, 0);                          # mb_skip_run 0
+    dr_ue_write(bw, 1);                          # MB 0 P_L0_L0_16x8
+    dr_se_write(bw, 4); dr_se_write(bw, 8);
+    dr_se_write(bw, 0 - 12); dr_se_write(bw, 4);
+    dr_ue_write(bw, 0);                          #   coded_block_pattern codeNum 0
+    dr_ue_write(bw, 0);                          # mb_skip_run 0
+    dr_ue_write(bw, 1);                          # MB 1 P_L0_L0_16x8
+    dr_se_write(bw, 10); dr_se_write(bw, 0 - 6);
+    dr_se_write(bw, 0); dr_se_write(bw, 0);
+    dr_ue_write(bw, 0);
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "two 16x8 macroblocks");
+    assert_eq(fx_mv(pic, 0, 0), fx_pack(4, 8), "MB 0 top: (4, 8)");
+    assert_eq(fx_mv(pic, 0, 8), fx_pack(0 - 8, 12), "MB 0 bottom: B's (4, 8) + (-12, 4)");
+    assert_eq(fx_mv(pic, 1, 0), fx_pack(14, 2), "MB 1 top: A's (4, 8) + (10, -6)");
+    assert_eq(fx_mv(pic, 1, 15), fx_pack(0 - 8, 12), "MB 1 bottom: A's (-8, 12) by 8-204, not the median (4, 8)");
+    return 0;
+}
+
+# 2 x 2 MBs. MB 0 P_L0_16x16 mvd (4, 8) -> (4, 8). MB 1 P_L0_16x16: A only -> (4, 8), mvd (-6, 2) -> (-2, 10).
+# MB 2 P_L0_L0_8x16: left, A missing, B = MB 0 ( 0, 15 ) and C = MB 0 ( 8, 15 ) both (4, 8) refIdx 0: two matches,
+# the median of (0, 0), (4, 8), (4, 8) -> (4, 8), mvd (1, 1) -> (5, 9); right, refIdxC 0: C = MB 1 ( 0, 15 )
+# (-2, 10) (8-206), where the median of A (5, 9), B (4, 8), C would be (4, 9); mvd 0.
+# MB 3 P_Skip: A = MB 2 ( 15, 0 ) (-2, 10) and B = MB 1 (-2, 10) not zero; C (16, -1) past the picture: D = MB 0
+# (4, 8); the median (-2, 10)
+fn test_mv_8x16() {
+    var st = fx_store(1, 1, 0);
+    var pic = h264_pic_new();
+    var bw = dr_bw_init(128);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    dr_ue_write(bw, 0);                          # mb_skip_run 0
+    dr_ue_write(bw, 0);                          # MB 0 P_L0_16x16
+    dr_se_write(bw, 4); dr_se_write(bw, 8);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);                          # mb_skip_run 0
+    dr_ue_write(bw, 0);                          # MB 1 P_L0_16x16
+    dr_se_write(bw, 0 - 6); dr_se_write(bw, 2);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);                          # mb_skip_run 0
+    dr_ue_write(bw, 2);                          # MB 2 P_L0_L0_8x16
+    dr_se_write(bw, 1); dr_se_write(bw, 1);
+    dr_se_write(bw, 0); dr_se_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 1);                          # mb_skip_run 1: MB 3
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "2 x 2 macroblocks");
+    assert_eq(fx_mv(pic, 1, 0), fx_pack(0 - 2, 10), "MB 1: A's (4, 8) + (-6, 2)");
+    assert_eq(fx_mv(pic, 2, 0), fx_pack(5, 9), "MB 2 left: the median (4, 8) + (1, 1)");
+    assert_eq(fx_mv(pic, 2, 15), fx_pack(0 - 2, 10), "MB 2 right: C's (-2, 10) by 8-206, not the median (4, 9)");
+    assert_eq(fx_mv(pic, 3, 0), fx_pack(0 - 2, 10), "MB 3 P_Skip: the median of A, B, D");
+    return 0;
+}
+
+# P_Skip's zero rule (8.4.1.1), 2 x 2 MBs: MB 0 mvd (8, 8) -> (8, 8); MB 1: A -> (8, 8), mvd 0; MB 2: B and C both
+# (8, 8) -> median (8, 8), mvd (-8, -8) -> (0, 0); MB 3 P_Skip: A (MB 2) refIdx 0 with a zero vector -> (0, 0), where
+# the median of A, B (8, 8) and D (8, 8) would be (8, 8)
+fn test_mv_skip_zero() {
+    var st = fx_store(1, 1, 0);
+    var pic = h264_pic_new();
+    var bw = dr_bw_init(128);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    var a = 0;
+    while (a < 3) {
+        dr_ue_write(bw, 0);                      # mb_skip_run 0
+        dr_ue_write(bw, 0);                      # P_L0_16x16
+        if (a == 0) { dr_se_write(bw, 8); dr_se_write(bw, 8); }
+        if (a == 1) { dr_se_write(bw, 0); dr_se_write(bw, 0); }
+        if (a == 2) { dr_se_write(bw, 0 - 8); dr_se_write(bw, 0 - 8); }
+        dr_ue_write(bw, 0);
+        a = a + 1;
+    }
+    dr_ue_write(bw, 1);                          # mb_skip_run 1: MB 3
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "the zero-rule slice");
+    assert_eq(fx_mv(pic, 2, 0), fx_pack(0, 0), "MB 2: (8, 8) - (8, 8)");
+    assert_eq(fx_mv(pic, 3, 5), fx_pack(0, 0), "MB 3 P_Skip: A refIdx 0 and zero -> zero, not the median (8, 8)");
+    # the first macroblock of a slice skipped: A and B missing -> zero
+    st = fx_store(0, 0, 0);
+    bw = dr_bw_init(64);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    dr_ue_write(bw, 1);                          # mb_skip_run 1
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "one P_Skip macroblock");
+    assert_eq(fx_mv(pic, 0, 0), fx_pack(0, 0), "no neighbour: zero");
+    return 0;
+}
+
+# Inside a P_8x8 of one macroblock, quarter 0 in 4x4 blocks: block 0 no neighbour, mvd (-8, 0) -> (-8, 0); block 1:
+# A only (B, C, D missing) -> (-8, 0), mvd (0, 8) -> (-8, 8); block 2: A missing, B block 0, C ( 4, 3 ) = block 1,
+# decoded: two matches, the median of (0, 0), (-8, 0), (-8, 8) -> (-8, 0), mvd (4, 4) -> (-4, 4); block 3: C ( 8, 3 )
+# lies in quarter 1, not decoded yet (6.4.11.7 step 7c), so D ( 3, 3 ) = block 0: the median of A (-4, 4), B (-8, 8),
+# D (-8, 0) -> (-8, 4), mvd 0. Taking C as decoded (its zero vector) would give (-4, 4)
+fn test_mv_sub_c() {
+    var st = fx_store(0, 0, 0);
+    var pic = h264_pic_new();
+    var bw = dr_bw_init(128);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    dr_ue_write(bw, 0);                          # mb_skip_run 0
+    dr_ue_write(bw, 3);                          # P_8x8
+    dr_ue_write(bw, 3);                          #   sub_mb_type[ 0 ] P_L0_4x4
+    dr_ue_write(bw, 0); dr_ue_write(bw, 0); dr_ue_write(bw, 0);   # the others P_L0_8x8
+    dr_se_write(bw, 0 - 8); dr_se_write(bw, 0);  #   block 0
+    dr_se_write(bw, 0); dr_se_write(bw, 8);      #   block 1
+    dr_se_write(bw, 4); dr_se_write(bw, 4);      #   block 2
+    dr_se_write(bw, 0); dr_se_write(bw, 0);      #   block 3
+    var k = 0;
+    while (k < 6) { dr_se_write(bw, 0); k = k + 1; }   # quarters 1 .. 3: mvd 0
+    dr_ue_write(bw, 0);                          #   coded_block_pattern codeNum 0
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "the 4x4 sub-blocks");
+    assert_eq(fx_mv(pic, 0, 1), fx_pack(0 - 8, 8), "block 1: A's");
+    assert_eq(fx_mv(pic, 0, 2), fx_pack(0 - 4, 4), "block 2: C block 1, decoded");
+    assert_eq(fx_mv(pic, 0, 3), fx_pack(0 - 8, 4), "block 3: C not decoded yet, D instead");
+    return 0;
+}
+
+# 2 x 2 MBs, the directional predictions from B and from A. MB 0 P_L0_16x16 mvd (4, 8) -> (4, 8); MB 1 A only, mvd
+# (-6, 2) -> (-2, 10). MB 2 P_L0_L0_16x8: top, refIdxB 0: B = MB 0 (4, 8) (8-203), where the median of A missing,
+# B, C = MB 1 (-2, 10) would be (0, 8); bottom: B the top (4, 8) alone -> (4, 8). MB 3 P_L0_L0_8x16: left, refIdxA
+# 0: A = MB 2 ( 15, 0 ) (4, 8) (8-205), where the median of A, B = MB 1 (-2, 10), C = MB 1 (-2, 10) would be
+# (-2, 10); right: C ( 16, -1 ) past the picture, D = MB 1 ( 7, 15 ) (-2, 10) as C (8-206). Every mvd after MB 1 0
+fn test_mv_directional() {
+    var st = fx_store(1, 1, 0);
+    var pic = h264_pic_new();
+    var bw = dr_bw_init(128);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);                          # MB 0 P_L0_16x16
+    dr_se_write(bw, 4); dr_se_write(bw, 8);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);                          # MB 1 P_L0_16x16
+    dr_se_write(bw, 0 - 6); dr_se_write(bw, 2);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 1);                          # MB 2 P_L0_L0_16x8
+    var k = 0;
+    while (k < 4) { dr_se_write(bw, 0); k = k + 1; }
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 2);                          # MB 3 P_L0_L0_8x16
+    k = 0;
+    while (k < 4) { dr_se_write(bw, 0); k = k + 1; }
+    dr_ue_write(bw, 0);
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "the directional slice");
+    assert_eq(fx_mv(pic, 2, 0), fx_pack(4, 8), "MB 2 top: B's (4, 8) by 8-203, not the median (0, 8)");
+    assert_eq(fx_mv(pic, 3, 0), fx_pack(4, 8), "MB 3 left: A's (4, 8) by 8-205, not the median (-2, 10)");
+    assert_eq(fx_mv(pic, 3, 5), fx_pack(0 - 2, 10), "MB 3 right: D as C, (-2, 10)");
+    return 0;
+}
+
+# More of 8.4.1.3 and 8.4.1.1:
+#  - an Intra neighbour is AVAILABLE (refIdx -1): 2 x 2, MB 0 I_NxN, MB 1 P_L0_16x16 mvd (8, 8) -> (8, 8), MB 2
+#    I_NxN, MB 3 P_Skip: A (MB 2, Intra) and B available, neither refIdx 0 with a zero vector, so the median of A
+#    (-1), B (8, 8), D = MB 0 (-1): one match -> (8, 8) (taking an Intra A as missing would force zero)
+#  - B and C missing take A (8-207 - 8-210) even when A's reference index differs: two references, MB 0 refIdx 1
+#    mvd (8, 8); MB 1 refIdx 0: A, B, C all refIdx 1, no match, the median of three (8, 8) (without the copy, the
+#    median of (8, 8), (0, 0), (0, 0): zero)
+#  - the median when C is the largest: 2 x 2, MB 0 (10, 10), MB 1 A's, mvd (-4, -4) -> (6, 6), MB 2 the median of
+#    0, (10, 10), (6, 6) = (6, 6), mvd (-4, -4) -> (2, 2), MB 3 P_Skip: A (2, 2), B (6, 6), D (10, 10) -> (6, 6)
+#  - P_Skip with B missing is zero though A is not: 2 x 1, MB 0 (8, 8), MB 1 P_Skip -> (0, 0)
+fn test_mv_rules() {
+    var st = fx_store(1, 1, 0);
+    var pic = h264_pic_new();
+    var bw = dr_bw_init(256);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 5);                          # MB 0 I_NxN
+    dr_bw_put_bits(bw, 65535, 16);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 3);                          #   coded_block_pattern codeNum 3 (Intra: 0)
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);                          # MB 1 P_L0_16x16
+    dr_se_write(bw, 8); dr_se_write(bw, 8);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 5);                          # MB 2 I_NxN
+    dr_bw_put_bits(bw, 65535, 16);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 3);
+    dr_ue_write(bw, 1);                          # mb_skip_run 1: MB 3
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "Intra neighbours slice");
+    assert_eq(fx_mv(pic, 3, 0), fx_pack(8, 8), "P_Skip beside an Intra A: available, the median B's (8, 8)");
+    var st2 = fx_store(1, 0, 0);
+    bw = dr_bw_init(128);
+    fx_phead(bw, 0, 0, 1, 0);                    # two references: ref_idx_l0 one inverted bit
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);                          # MB 0 P_L0_16x16
+    dr_bw_put_bit(bw, 0);                        #   ref_idx_l0 1
+    dr_se_write(bw, 8); dr_se_write(bw, 8);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);                          # MB 1 P_L0_16x16
+    dr_bw_put_bit(bw, 1);                        #   ref_idx_l0 0
+    dr_se_write(bw, 0); dr_se_write(bw, 0);
+    dr_ue_write(bw, 0);
+    assert_eq(fx_pslice(st2, pic, bw, 1), DR_OK, "two references");
+    assert_eq(fx_mv(pic, 1, 0), fx_pack(8, 8), "B and C take A's: the median of three (8, 8), not zero");
+    bw = dr_bw_init(128);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    var a = 0;
+    while (a < 3) {
+        dr_ue_write(bw, 0);
+        dr_ue_write(bw, 0);                      # P_L0_16x16
+        if (a == 0) { dr_se_write(bw, 10); dr_se_write(bw, 10); }
+        if (a > 0) { dr_se_write(bw, 0 - 4); dr_se_write(bw, 0 - 4); }
+        dr_ue_write(bw, 0);
+        a = a + 1;
+    }
+    dr_ue_write(bw, 1);                          # mb_skip_run 1: MB 3
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "the median slice");
+    assert_eq(fx_mv(pic, 2, 0), fx_pack(2, 2), "MB 2: (6, 6) - (4, 4)");
+    assert_eq(fx_mv(pic, 3, 0), fx_pack(6, 6), "MB 3: the median of 2, 6, 10 is 6");
+    bw = dr_bw_init(64);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 0);                          # MB 0 P_L0_16x16
+    dr_se_write(bw, 8); dr_se_write(bw, 8);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 1);                          # mb_skip_run 1: MB 1
+    assert_eq(fx_pslice(st2, pic, bw, 1), DR_OK, "a skip in the top row");
+    assert_eq(fx_mv(pic, 1, 0), fx_pack(0, 0), "P_Skip with B missing: zero, not A's (8, 8)");
+    return 0;
+}
+
 # The values a P slice must refuse, and every cut of a P slice.
 fn fx_p_one(bw, l0_m1, sub, ref, mvx): i64 {
     fx_phead(bw, 0, 0, l0_m1, 0);
@@ -1183,23 +1422,52 @@ fn fx_p_one(bw, l0_m1, sub, ref, mvx): i64 {
     dr_ue_write(bw, 0);                          # coded_block_pattern codeNum 0
     return 0;
 }
+# A P_L0_16x16 slice of one macroblock: mvd ( mx, my ), coded_block_pattern codeNum 0
+fn fx_p_16(bw, mx, my): i64 {
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    dr_ue_write(bw, 0);                          # mb_skip_run 0
+    dr_ue_write(bw, 0);                          # P_L0_16x16
+    dr_se_write(bw, mx);                         #   mvd x
+    dr_se_write(bw, my);                         #   mvd y
+    dr_ue_write(bw, 0);                          #   coded_block_pattern codeNum 0
+    return 0;
+}
 fn test_p_reject() {
     var st = fx_store(0, 0, 0);                  # 1 MB
     var pic = h264_pic_new();
     var bw = dr_bw_init(256);
-    fx_p_one(bw, 2, 3, 2, 32767);
-    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "sub_mb_type 3, ref_idx 2 of 0..2, mvd 32767: in range");
-    assert_eq(h264_mb_mvd(h264_pic_mb(pic, 0), 15, 0), 32767, "mvd 32767 kept");
+    fx_p_one(bw, 2, 3, 2, 3);
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "sub_mb_type 3, ref_idx 2 of 0..2: in range");
+    # the mvd's own range (7.4.5.1: -8192 .. 8191.75 samples) on one 16x16 partition, whose prediction in a picture of
+    # one macroblock is 0 (A, B, C, D all unavailable: refIdx -1, the median of three zeros)
     bw = dr_bw_init(256);
-    fx_p_one(bw, 2, 0, 0, 0 - 32768);
+    fx_p_16(bw, 32767, 0);
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "mvd 32767: in range");
+    assert_eq(h264_mb_mvd(h264_pic_mb(pic, 0), 15, 0), 32767, "mvd 32767 kept");
+    assert_eq(h264_mb_mv(h264_pic_mb(pic, 0), 15, 0), 32767, "mvL0 32767 (prediction 0)");
+    bw = dr_bw_init(256);
+    fx_p_16(bw, 0 - 32768, 0 - 32768);
     assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "mvd -32768 (-8192 samples): in range");
     assert_eq(h264_mb_mvd(h264_pic_mb(pic, 0), 0, 0), 0 - 32768, "mvd -32768 kept, sign extended");
+    assert_eq(h264_mb_mv(h264_pic_mb(pic, 0), 0, 1), 0 - 32768, "mvL0 -32768, sign extended");
     bw = dr_bw_init(256);
-    fx_p_one(bw, 2, 0, 0, 32768);
+    fx_p_16(bw, 32768, 0);
     assert_eq(fx_pslice(st, pic, bw, 1), H264_ERR_BAD_MB, "mvd 32768 (8192 samples): BAD_MB");
     bw = dr_bw_init(256);
-    fx_p_one(bw, 2, 0, 0, 0 - 32769);
+    fx_p_16(bw, 0, 0 - 32769);
     assert_eq(fx_pslice(st, pic, bw, 1), H264_ERR_BAD_MB, "mvd -32769: BAD_MB");
+    # the motion vector's range (A.3.1 at level 6: the same -32768 .. 32767): a 16x8 whose bottom half predicts
+    # from the top's 32767 (8.4.1.3.1: B the only neighbour of reference index 0) and adds 1
+    bw = dr_bw_init(256);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    dr_ue_write(bw, 0);                          # mb_skip_run 0
+    dr_ue_write(bw, 1);                          # P_L0_L0_16x8
+    dr_se_write(bw, 32767);                      #   top mvd x: mvL0 32767
+    dr_se_write(bw, 0);
+    dr_se_write(bw, 1);                          #   bottom mvd x 1: 32767 + 1
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 0);                          #   coded_block_pattern codeNum 0
+    assert_eq(fx_pslice(st, pic, bw, 1), H264_ERR_BAD_MB, "mvL0 32768: past every level's range, BAD_MB");
     bw = dr_bw_init(256);
     fx_p_one(bw, 2, 4, 0, 0);                    # parses whole if sub_mb_type 4 were taken: refused at the type
     assert_eq(fx_pslice(st, pic, bw, 1), H264_ERR_BAD_MB, "sub_mb_type 4 (a B type): BAD_MB");
@@ -1429,6 +1697,13 @@ fn main() {
     test_p_qp();
     test_p_intra();
     test_p_reject();
+    test_group("h264 motion vectors (8.4.1)");
+    test_mv_16x8();
+    test_mv_8x16();
+    test_mv_skip_zero();
+    test_mv_sub_c();
+    test_mv_directional();
+    test_mv_rules();
     test_group("h264 macroblock refusals");
     test_mb_reject();
     test_group("h264 picture boundaries (7.4.1.2.4)");

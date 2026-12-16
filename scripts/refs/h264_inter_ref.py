@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""A spec-literal port of H.264's fractional sample interpolation for a frame (8.4.2.2.1, luma, Figure 8-4, Tables
+8-11 / 8-12, Equations 8-239 - 8-261; 8.4.2.2.2, chroma at ChromaArrayType 1, 8-227 - 8-230 and 8-262 - 8-270),
+8 bits. Written from the spec text, sample by sample under the spec's own names, not from drishti's
+src/h264_recon.cyr: the known answers of tests/h264_recon.tcyr (the corpus of 0.9.1 bite 3 holds the whole inter
+path to JM's output; these hold the interpolation alone, in CI).
+
+The reference picture is the LCG picture of scripts/refs/h264_intra_ref.py: 32 x 32 luma and 16 x 16 Cb, Cr, from
+x = ( x * 1103515245 + 12345 ) & 0x7fffffff, each sample ( x >> 16 ) & 255, Y then Cb then Cr, rows in order.
+
+Usage: h264_inter_ref.py --answers   (print the known answers as Cyrius calls)
+       h264_inter_ref.py --check     (self-checks)
+"""
+import sys
+
+W, H = 32, 32            # PicWidthInSamplesL, PicHeightInSamplesL (refPicHeightEffectiveL: a frame)
+WC, HC = 16, 16          # PicWidthInSamplesC, PicHeightInSamplesC
+
+
+def lcg_planes(seed):
+    x = seed
+    planes = []
+    for (w, h) in ((W, H), (WC, HC), (WC, HC)):
+        pl = [[0] * w for _ in range(h)]
+        for y in range(h):
+            for xx in range(w):
+                x = (x * 1103515245 + 12345) & 0x7fffffff
+                pl[y][xx] = (x >> 16) & 255
+        planes.append(pl)
+    return planes
+
+
+def Clip3(lo, hi, v):
+    return lo if v < lo else hi if v > hi else v
+
+
+def Clip1Y(v):
+    return Clip3(0, 255, v)
+
+
+# Table 8-11: ( xDZL, yDZL ) of each integer sample Z
+DZ = {'A': (0, -2), 'B': (1, -2), 'C': (0, -1), 'D': (1, -1), 'E': (-2, 0), 'F': (-1, 0), 'G': (0, 0), 'H': (1, 0),
+      'I': (2, 0), 'J': (3, 0), 'K': (-2, 1), 'L': (-1, 1), 'M': (0, 1), 'N': (1, 1), 'P': (2, 1), 'Q': (3, 1),
+      'R': (0, 2), 'S': (1, 2), 'T': (0, 3), 'U': (1, 3)}
+
+
+def luma_sample(refY, xIntL, yIntL, xFracL, yFracL):
+    """8.4.2.2.1 for one sample."""
+    def at(dx, dy):   # (8-239), (8-240)
+        return refY[Clip3(0, H - 1, yIntL + dy)][Clip3(0, W - 1, xIntL + dx)]
+    Z = {k: at(*d) for k, d in DZ.items()}
+    tap = lambda a, b, c, d, e, f: a - 5 * b + 20 * c + 20 * d - 5 * e + f
+    # b1 / h1 (8-241, 8-242); s1 the b1 of the row below (through K L M N P Q), m1 the h1 of the column right
+    # (through B D H N S U)
+    b1 = tap(Z['E'], Z['F'], Z['G'], Z['H'], Z['I'], Z['J'])
+    h1 = tap(Z['A'], Z['C'], Z['G'], Z['M'], Z['R'], Z['T'])
+    s1 = tap(Z['K'], Z['L'], Z['M'], Z['N'], Z['P'], Z['Q'])
+    m1 = tap(Z['B'], Z['D'], Z['H'], Z['N'], Z['S'], Z['U'])
+    # j1 (8-245) from the vertical intermediates cc, dd, h1, m1, ee, ff of the columns -2 .. 3 (each a vertical
+    # 6-tap over rows -2 .. 3, as h1 is)
+    vert = lambda dx: tap(at(dx, -2), at(dx, -1), at(dx, 0), at(dx, 1), at(dx, 2), at(dx, 3))
+    cc, dd, ee, ff = vert(-2), vert(-1), vert(2), vert(3)
+    j1 = tap(cc, dd, h1, m1, ee, ff)
+    # the same j1 by 8-246 (rows -2 .. 3 of horizontal intermediates): "these yield an equal result"
+    horiz = lambda dy: tap(at(-2, dy), at(-1, dy), at(0, dy), at(1, dy), at(2, dy), at(3, dy))
+    assert j1 == tap(horiz(-2), horiz(-1), b1, s1, horiz(2), horiz(3))
+    b = Clip1Y((b1 + 16) >> 5)       # (8-243)
+    h = Clip1Y((h1 + 16) >> 5)       # (8-244)
+    j = Clip1Y((j1 + 512) >> 10)     # (8-247)
+    s = Clip1Y((s1 + 16) >> 5)       # (8-248)
+    m = Clip1Y((m1 + 16) >> 5)       # (8-249)
+    G, H_, M = Z['G'], Z['H'], Z['M']
+    a = (G + b + 1) >> 1             # (8-250)
+    c = (H_ + b + 1) >> 1            # (8-251)
+    d = (G + h + 1) >> 1             # (8-252)
+    n = (M + h + 1) >> 1             # (8-253)
+    f = (b + j + 1) >> 1             # (8-254)
+    i = (h + j + 1) >> 1             # (8-255)
+    k = (j + m + 1) >> 1             # (8-256)
+    q = (j + s + 1) >> 1             # (8-257)
+    e = (b + h + 1) >> 1             # (8-258)
+    g = (b + m + 1) >> 1             # (8-259)
+    p = (h + s + 1) >> 1             # (8-260)
+    r = (m + s + 1) >> 1             # (8-261)
+    table = {(0, 0): G, (0, 1): d, (0, 2): h, (0, 3): n, (1, 0): a, (1, 1): e, (1, 2): i, (1, 3): p,
+             (2, 0): b, (2, 1): f, (2, 2): j, (2, 3): q, (3, 0): c, (3, 1): g, (3, 2): k, (3, 3): r}   # Table 8-12
+    return table[(xFracL, yFracL)]
+
+
+def luma_block(refY, xAL, yAL, mv, w=4, h=4):
+    """8.4.2.2's luma loop for a w x h block at ( xAL, yAL ) with motion vector mv (quarter samples)."""
+    out = []
+    for yL in range(h):
+        for xL in range(w):
+            xIntL = xAL + (mv[0] >> 2) + xL    # (8-223); Python's >> is arithmetic, as the spec's
+            yIntL = yAL + (mv[1] >> 2) + yL    # (8-224)
+            out.append(luma_sample(refY, xIntL, yIntL, mv[0] & 3, mv[1] & 3))   # (8-225), (8-226)
+    return out
+
+
+def chroma_sample(refC, xC_pic, yC_pic, mvC):
+    """8.4.2.2 then 8.4.2.2.2 for the chroma sample whose picture location is ( xC_pic, yC_pic ) = ( xAL / 2 + xC,
+    yAL / 2 + yC ): ChromaArrayType 1, a frame (mvCLX = mvLX, 8-221 / 8-222)."""
+    xIntC = xC_pic + (mvC[0] >> 3)     # (8-227)
+    yIntC = yC_pic + (mvC[1] >> 3)     # (8-228)
+    xFracC = mvC[0] & 7                # (8-229)
+    yFracC = mvC[1] & 7                # (8-230)
+    xA = Clip3(0, WC - 1, xIntC)       # (8-262)
+    xB = Clip3(0, WC - 1, xIntC + 1)   # (8-263)
+    yA = Clip3(0, HC - 1, yIntC)       # (8-266)
+    yC = Clip3(0, HC - 1, yIntC + 1)   # (8-268)
+    A, B, C, D = refC[yA][xA], refC[yA][xB], refC[yC][xA], refC[yC][xB]
+    return ((8 - xFracC) * (8 - yFracC) * A + xFracC * (8 - yFracC) * B + (8 - xFracC) * yFracC * C
+            + xFracC * yFracC * D + 32) >> 6   # (8-270)
+
+
+def cases():
+    """Luma: every one of the 16 fractions at blocks inside the picture, at its corners, and reaching past each
+    edge (clamped), with negative and positive vectors; chroma: every one of the 64 fractions at a few places."""
+    luma = []
+    places = [(8, 8), (0, 0), (28, 28), (0, 28), (28, 0), (12, 4)]
+    ints = [(0, 0), (-3, 2), (5, -4), (-40, -40), (40, 40), (1, 1)]
+    seed = 7
+    for pi, (xa, ya) in enumerate(places):
+        for ii, (ix, iy) in enumerate(ints):
+            for xf in range(4):
+                for yf in range(4):
+                    if (xf + yf + pi + ii) % 3 == 0 or (pi == 0 and ii == 0):   # a spread, every fraction at (8, 8)
+                        luma.append((seed, xa, ya, ix * 4 + xf, iy * 4 + yf))
+    chroma = []
+    cplaces = [(4, 4), (0, 0), (15, 15), (7, 0)]
+    for ci, (xc, yc) in enumerate(cplaces):
+        for xf in range(8):
+            for yf in range(8):
+                if ci == 0 or (xf + yf + ci) % 4 == 0:
+                    ix, iy = [(0, 0), (-2, -3), (3, 2), (-9, 11)][ci]
+                    chroma.append((seed, 1 + (xf + yf) % 2, xc, yc, ix * 8 + xf, iy * 8 + yf))
+    return luma, chroma
+
+
+def answers():
+    out = []
+    planes = lcg_planes(7)
+    luma, chroma = cases()
+    out.append('    # h264_inter_ref.py --answers: lumakat(seed, xAL, yAL, mvx, mvy, hex of the 16 samples)')
+    for (seed, xa, ya, mx, my) in luma:
+        v = luma_block(planes[0], xa, ya, (mx, my))
+        out.append('    lumakat(%d, %d, %d, %d, %d, "%s");' % (seed, xa, ya, mx, my, ''.join('%02x' % t for t in v)))
+    out.append('    # chromakat(seed, plane, x, y, mvx, mvy, sample)')
+    for (seed, pl, xc, yc, mx, my) in chroma:
+        out.append('    chromakat(%d, %d, %d, %d, %d, %d, %d);' % (seed, pl, xc, yc, mx, my,
+                                                                   chroma_sample(planes[pl], xc, yc, (mx, my))))
+    return out
+
+
+def check():
+    planes = lcg_planes(7)
+    Y = planes[0]
+    # an integer vector copies; a vector far outside reads the clamped corner
+    assert luma_block(Y, 8, 8, (0, 0)) == [Y[8 + y][8 + x] for y in range(4) for x in range(4)]
+    assert luma_block(Y, 0, 0, (-400, -400)) == [Y[0][0]] * 16
+    assert chroma_sample(planes[1], 3, 5, (0, 0)) == planes[1][5][3]
+    # a constant picture stays constant at every fraction
+    flat = [[77] * W for _ in range(H)]
+    for xf in range(4):
+        for yf in range(4):
+            assert luma_block(flat, 4, 4, (xf, yf)) == [77] * 16
+    print('h264_inter_ref: checks pass')
+
+
+if __name__ == '__main__':
+    if '--answers' in sys.argv:
+        print('\n'.join(answers()))
+    else:
+        check()

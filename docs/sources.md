@@ -149,6 +149,12 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   no_output_of_prior_pics_flag). Its known answers: `scripts/refs/h264_refs_ref.py` (a spec-literal port) and
   ffmpeg's decoder states (`-debug mmco`); ffmpeg infers at most `max_num_ref_frames` frames of a long gap in
   frame_num (h264_slice.c), equal references after it but not frame by frame, and implements no FMO.
+  Bite 3 added 8.4.1 / 8.4.1.1 / 8.4.1.3 / 8.4.1.3.1 / 8.4.1.3.2 with 6.4.11.7 and 6.4.12 (motion vectors), 8.4.2 /
+  8.4.2.1 / 8.4.2.2 / 8.4.2.2.1 / 8.4.2.2.2 with Figure 8-4 and Tables 8-11 / 8-12 (interpolation, 8-223 - 8-270, in
+  the text layer this time), 8.4.2.3.1 (one list, no weights), 8.7.2.1's bS of inter edges, A.3.1 items k and l
+  (the motion vector ranges; level 6's -8192 .. 8191.75 samples bounds every stream), and 8.3.1.2 / 8.3.3 / 8.3.4's
+  constrained_intra_pred_flag. Known answers: JM's output (the corpus), `scripts/refs/h264_inter_ref.py` (the
+  interpolation), x264 / openh264 encodes where ffmpeg and openh264 agree.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the
