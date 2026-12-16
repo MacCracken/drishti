@@ -139,6 +139,10 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   (`max_num_reorder_frames` and `max_dec_frame_buffering`, and what they are inferred to be when absent: the bound
   the flush after a stop proves a picture's place with), C.4's introduction (the output-order DPB is MaxDpbFrames
   big) and Table A-1's MaxFS (139,264 macroblocks at levels 6 - 6.2: the largest frame the SPS parser accepts).
+  0.9.1 bite 1 added 7.3.4's skip runs (`mb_skip_run`, a slice ending on one), 7.3.5.1's inter half and 7.3.5.2
+  (`mb_pred()` / `sub_mb_pred()` for list 0), 7.4.5 / 7.4.5.1 / 7.4.5.2 (Tables 7-13 and 7-17, `ref_idx_l0`'s and
+  `mvd_l0`'s ranges, P_Skip's inferred `mb_qp_delta`), 9.1.2 (te(v); Table 9-4's Inter column) and 8.3.1.1's
+  `constrained_intra_pred_flag` conditions; JM's decoder traces again the known answer, element by element.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the

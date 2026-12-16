@@ -382,7 +382,7 @@ def stream_facts(elements):
 MB_ELEMENTS = set('''
 mb_type pcm_alignment_zero_bit pcm_sample_luma pcm_sample_chroma prev_intra4x4_pred_mode_flag
 rem_intra4x4_pred_mode intra_chroma_pred_mode coded_block_pattern mb_qp_delta coeff_token trailing_ones_sign_flag
-coeff_level total_zeros run_before most_probable_mode intra4x4_pred_mode
+coeff_level total_zeros run_before most_probable_mode intra4x4_pred_mode mb_skip_run sub_mb_type ref_idx mvd
 '''.split())
 UNPOSITIONED = {'most_probable_mode', 'intra4x4_pred_mode'}
 # Table 9-4(a), the Intra_4x4 / Intra_8x8 column (codeNum 0..47), as scripts/refs/h264_cavlc_ref.py reads it from
@@ -391,6 +391,10 @@ UNPOSITIONED = {'most_probable_mode', 'intra4x4_pred_mode'}
 CBP_INTRA = [47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28, 35, 37,
              42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41]
 CBP_INTRA_CODE = {v: k for k, v in enumerate(CBP_INTRA)}
+# Table 9-4(a)'s Inter column, read the same way: an Inter macroblock's coded_block_pattern (P slices, 0.9.1)
+CBP_INTER = [0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39,
+             43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41]
+CBP_INTER_CODE = {v: k for k, v in enumerate(CBP_INTER)}
 
 
 def ue_of(bits):
@@ -452,11 +456,14 @@ def ours_mb_units(path):
     """Per NAL unit of drishti's trace: whether its slice data was parsed, and its slice-data elements."""
     units = []
     cur = None
+    p_slice = False   # the unit's slice_type is a P one (slice_type % 5 == 0, Table 7-6)
+    mb_type = 0
     with open(path) as f:
         for line in f:
             if line.startswith('# nal'):
                 cur = [False, []]
                 units.append(cur)
+                p_slice = False
                 continue
             if line.startswith('# data'):
                 cur[0] = True
@@ -464,9 +471,14 @@ def ours_mb_units(path):
             if line.startswith('#'):
                 continue
             p = line.split()
+            if p[1] == 'slice_type':
+                p_slice = int(p[2]) % 5 == 0
+            if p[1] == 'mb_type':
+                mb_type = int(p[2])
             if p[1] == 'coded_block_pattern':
-                # I slices: the Intra column (P and B slices' Inter macroblocks arrive with 0.9.1)
-                cur[1].append((int(p[0]), 'coded_block_pattern_codenum', CBP_INTRA_CODE[int(p[2])]))
+                # Table 9-4's Inter column for a P slice's mb_type 0..4 (Table 7-13), else the Intra one
+                code = CBP_INTER_CODE if p_slice and mb_type < 5 else CBP_INTRA_CODE
+                cur[1].append((int(p[0]), 'coded_block_pattern_codenum', code[int(p[2])]))
             elif p[1] in MB_ELEMENTS:
                 cur[1].append((None if p[1] in UNPOSITIONED else int(p[0]), p[1], int(p[2])))
     return units

@@ -73,6 +73,7 @@ var Sl_D1 = 0;          # delta_pic_order_cnt[ 1 ] (type 1, Cfg_Bfp 1)
 var Sl_PcmFlat = 0 - 1; # >= 0: I_PCM macroblock m is flat, every sample Sl_PcmFlat + 4 * m
 var Sl_ChromaDc = 0;    # 1: every I_NxN macroblock codes one chroma DC level +1 in Cb and in Cr
 var Sl_Junk = 0;        # 1: the slice data is 36 zero bits, then ones (an mb_type no exp-Golomb code holds)
+var Sl_P = 0;           # 1: a P slice (slice_type 5), its data one mb_skip_run over its Sl_N macroblocks
 
 fn fx_defaults(): i64 {
     Cfg_Profile = 66; Cfg_CFlags = 0; Cfg_Level = 30; Cfg_Poc = 0; Cfg_LsbM4 = 0; Cfg_P1Az = 0; Cfg_P1NonRef = 0;
@@ -80,7 +81,7 @@ fn fx_defaults(): i64 {
     Cfg_CropL = 0; Cfg_CropR = 0; Cfg_CropT = 0; Cfg_CropB = 0; Cfg_MaxDec = 0 - 1; Cfg_Bfp = 0; Cfg_PpsScaling = 0;
     Cfg_PpsId = 0; Sl_Pps = 0; Cfg_Fmbs = 1; Sl_AlphaDiv2 = 0; Sl_BetaDiv2 = 0;
     Cfg_Reorder = 0; Cfg_PpsTail = 0; Cfg_Cqp = 0; Cfg_Cqp2 = 0; Sl_I16 = 0 - 1; Sl_Cmode = 0; Sl_D1 = 0;
-    Sl_PcmFlat = 0 - 1; Sl_ChromaDc = 0; Sl_Junk = 0; Cfg_SpsScaling = 0; Cfg_DepthL = 0; Cfg_DepthC = 0;
+    Sl_PcmFlat = 0 - 1; Sl_ChromaDc = 0; Sl_Junk = 0; Sl_P = 0; Cfg_SpsScaling = 0; Cfg_DepthL = 0; Cfg_DepthC = 0;
     Sl_First = 0; Sl_Idr = 1; Sl_Ref = 3; Sl_Fn = 0; Sl_IdrId = 0; Sl_Lsb = 0; Sl_DBot = 0; Sl_D0 = 0; Sl_NoOut = 0;
     Sl_Mmco5 = 0; Sl_Deblock = 1; Sl_N = 2; Sl_Pcm = 0 - 1; Sl_Rem0 = 0 - 1; Sl_Rem0At = 0;
     return 0;
@@ -189,7 +190,11 @@ fn fx_pcm_c(m, i): i64 {
 fn fx_slice(out_len): i64 {
     var bw = dr_bw_init(2048);
     dr_ue_write(bw, Sl_First);            # first_mb_in_slice
-    dr_ue_write(bw, 7);                   # slice_type: I (all slices of the picture)
+    if (Sl_P) {
+        dr_ue_write(bw, 5);               # slice_type: P (all slices of the picture)
+    } else {
+        dr_ue_write(bw, 7);               # slice_type: I (all slices of the picture)
+    }
     dr_ue_write(bw, Sl_Pps);              # pic_parameter_set_id
     dr_bw_put_bits(bw, Sl_Fn, 4);         # frame_num
     if (Cfg_Fmbs == 0) { dr_bw_put_bit(bw, 0); }   # field_pic_flag
@@ -201,6 +206,10 @@ fn fx_slice(out_len): i64 {
     if ((Cfg_Poc == 1) && (Cfg_P1Az == 0)) {
         dr_se_write(bw, Sl_D0);           # delta_pic_order_cnt[ 0 ]
         if (Cfg_Bfp) { dr_se_write(bw, Sl_D1); }   # delta_pic_order_cnt[ 1 ]
+    }
+    if (Sl_P) {
+        dr_bw_put_bit(bw, 0);             # num_ref_idx_active_override_flag
+        dr_bw_put_bit(bw, 0);             # ref_pic_list_modification_flag_l0
     }
     if (Sl_Ref != 0) {                    # dec_ref_pic_marking()
         if (Sl_Idr) {
@@ -225,6 +234,10 @@ fn fx_slice(out_len): i64 {
         dr_bw_put_bits(bw, 0, 4);
         dr_bw_put_bits(bw, 4294967295, 32);   # ... and enough bits after it that the read is not short
         dr_bw_put_bits(bw, 4294967295, 32);
+        return fx_take(bw, out_len);
+    }
+    if (Sl_P) {
+        dr_ue_write(bw, Sl_N);            # mb_skip_run: every macroblock P_Skip
         return fx_take(bw, out_len);
     }
     var m = 0;
@@ -1234,6 +1247,47 @@ fn test_dec_review() {
     return 0;
 }
 
+# 0.9.1 bite 1: a P slice in scope has its data parsed (src/h264_mb.cyr), then is refused not-yet until P
+# pictures are predicted from reference pictures (roadmap.md § 0.9.1)
+fn test_dec_p_parse() {
+    fx_defaults();
+    var d = fx_dec();
+    assert_eq(fx_push_slice(d), DR_OK, "the IDR picture");
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1;
+    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "a P picture: refused");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "as not-yet");
+    var pic = h264_decoder_pic(d);
+    assert_eq(h264_mb_kind(h264_pic_mb(pic, 0)), H264_MB_P_SKIP, "its data parsed first: MB 0 P_Skip");
+    assert_eq(h264_mb_kind(h264_pic_mb(pic, 1)), H264_MB_P_SKIP, "MB 1 P_Skip");
+    # malformed P data fails as the data's error, not as a refusal
+    fx_defaults();
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1; Sl_Junk = 1;
+    assert_eq(fx_push_slice(d), DR_ERR_BAD_VLC, "malformed P data fails");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NONE, "and is no refusal");
+    # a run past the picture: the data's BAD_MB
+    fx_defaults();
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1; Sl_N = 3;
+    assert_eq(fx_push_slice(d), H264_ERR_BAD_MB, "a skip run past the 2 macroblocks fails");
+    # a P slice after an I slice of the same picture: the I slice reconstructed into the picture's frame, the P
+    # slice parsed with none (no samples written past the refusal)
+    fx_defaults();
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_N = 1;
+    assert_eq(fx_push_slice(d), DR_OK, "an I slice: MB 0 of picture 1");
+    Sl_First = 1; Sl_P = 1;
+    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "a P slice of the same picture: refused");
+    pic = h264_decoder_pic(d);
+    assert_eq(h264_pic_frame(pic), 0, "its picture's frame let go before the parse");
+    assert_eq(h264_mb_kind(h264_pic_mb(pic, 1)), H264_MB_P_SKIP, "MB 1 parsed: P_Skip");
+    assert_eq(h264_mb_kind(h264_pic_mb(pic, 0)), H264_MB_I4X4, "MB 0 the I slice's");
+    return 0;
+}
+
 # The parsing review's witnesses: refusals nothing else pins, and a parse before a refusal
 fn test_dec_parse_review() {
     # a scaling matrix in the SPS (fall-back rule A: the default matrices) is refused like one in the PPS (0.9.3)
@@ -1685,6 +1739,7 @@ fn main() {
     test_dec_assembly();
     test_dec_review();
     test_dec_parse_review();
+    test_dec_p_parse();
     test_dec_chroma_offsets();
     test_dec_neighbours();
     test_dec_x264();

@@ -4,6 +4,41 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### 0.9.1 (in progress) — H.264: Constrained Baseline, P slices and reference pictures
+
+**0.9.1's outcome:** every in-scope Constrained Baseline vector, and x264 / openh264 Baseline encodes, decode every
+frame bit-exact. Its bites, newest first:
+
+- **Bite 1, the macroblock layer of P slices, held symbol by symbol to JM.**
+  - **`src/h264_mb.cyr`:** `slice_data()` (7.3.4) now reads P slices: `mb_skip_run` and the P_Skip macroblocks it
+    covers (their QPY the predicted one, 7.4.5), including a slice that ends on a run; Table 7-13's types —
+    P_L0_16x16, P_L0_L0_16x8, P_L0_L0_8x16, P_8x8 and P_8x8ref0 — with `mb_pred()` and `sub_mb_pred()` for list 0
+    (7.3.5.1, 7.3.5.2; the four sub-macroblock types of Table 7-17); `ref_idx_l0` as te(v) (9.1.2: one inverted bit
+    under two references, ue(v) above) held to `num_ref_idx_l0_active_minus1`; `mvd_l0` held to 7.4.5.1's range;
+    Table 9-4's Inter column for `coded_block_pattern`; the Intra types inside a P slice (mb_type 5..30); and
+    `constrained_intra_pred_flag` in 8.3.1.1 (an Inter neighbour makes the mode DC under it, and counts as not
+    Intra_4x4 without it). The record keeps each 8x8 quarter's reference index and sub-macroblock type and each 4x4
+    block's mvd (CABAC's contexts will read them in 0.9.2); motion vectors come with bite 3.
+    `h264_slice_data_i` is now `h264_slice_data` (it takes the slice's PPS).
+  - **The decoder** parses an in-scope P slice whole, then refuses it `not-yet`: its pictures need reference
+    pictures (bites 2 and 3), so a malformed P slice now FAILS. A parse-only slice gets no frame to write into.
+  - **The gate:** the trace section's JM comparison now covers P slices: `mb_skip_run`, `sub_mb_type`, `ref_idx`,
+    `mvd`, and the Inter `coded_block_pattern` column.
+  - **Tests:** `tests/h264_mb.tcyr` (P slices: a picture skipped whole and in two slices; every P type with each
+    partition's mvd on its blocks; te(v) both ways and the PPS's default count; the QP through a skipped
+    macroblock; Intra types in a P slice; `constrained_intra_pred_flag` with an Inter neighbour above and to the
+    left; every refusal and every cut); `tests/h264_dec.tcyr` (a P picture parsed then refused, malformed P data
+    failing, a P slice after an I slice of the same picture); the fuzz oracle checks the P records too. 40 mutants,
+    all killed — one only after its witness was rebuilt (a refusal stream that failed later anyway could not show
+    where it failed); two canaries (a decoder reading the Inter CBP through the Intra column, a gate without the
+    Inter column) turn the trace section red.
+  - **The gate on the bite:** `make conformance-h264` 528 matched / 0 / 0 in 9 minutes: the trace section holds
+    5,365,648 slice-data elements in 1,455 slices of 37 vectors to JM's decoder traces (bite 2 of 0.9.0: 2,034,765 in
+    204), and the fftrace section parses 9,215 in-scope slices' data whole (was 587); the decode expectations are
+    unchanged (a P slice is still refused `not-yet`, now after its parse). make test 68 suites, 44,131 assertions;
+    fuzz 7,442; build / lint / fmt-check / vet / version-check / dist-check / dup-check exit 0; dist regenerated;
+    every program builds.
+
 ## [0.9.0] - 2026-12-15
 
 **H.264: first pictures, on a gate that cannot lie.** The H.264 arc (0.9.x) begins at the scope the user set on

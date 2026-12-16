@@ -2061,7 +2061,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h264_ps.cyr` | `h264_` | SPS (7.3.2.1.1) and PPS (7.3.2.2) in full, every branch: the High fields with their scaling lists kept as coded, all three POC types, VUI with HRD (Annex E), the slice group map syntax, the High tail by `more_rbsp_data()`; faithful, not scoped (crop math, the 16384 cap) |
 | `src/h264_slice.cyr` | `h264_` (`h264_ps_store_*` / `h264_sh_*`) | the parameter-set store (7.4.1.2.1) and `slice_header()` (7.3.3) in full: list modification, the weight table with its inferred weights, reference marking, every 7.4.3 range (0.9.0) |
 | `src/h264_cavlc.cyr` | `h264_` (`h264_cavlc_*`) | CAVLC (9.2): `residual_block_cavlc()` with its refusals, the me(v) `coded_block_pattern` map; tables generated from the spec's text by `scripts/refs/h264_cavlc_ref.py --emit` (0.9.0 bite 2) |
-| `src/h264_mb.cyr` | `h264_` (`h264_pic_*` / `h264_mb_*`) | `slice_data()` of CAVLC I slices and `macroblock_layer()` (I_NxN 4x4, Intra_16x16, I_PCM): neighbours, nC, Intra4x4PredMode, QP; the picture's macroblock records and coefficient scratch (0.9.0 bite 2) |
+| `src/h264_mb.cyr` | `h264_` (`h264_pic_*` / `h264_mb_*`) | `slice_data()` of CAVLC I and P slices and `macroblock_layer()` (I_NxN 4x4, Intra_16x16, I_PCM; P_Skip, the P_L0 partitions, P_8x8 / P_8x8ref0 with list 0's reference indices and mvds): neighbours, nC, Intra4x4PredMode (with constrained intra prediction), QP; the picture's macroblock records and coefficient scratch (0.9.0 bite 2; P slices 0.9.1 bite 1) |
 | `src/h264_recon.cyr` | `h264_` (`h264_recon_*` / `h264_rc_*`) | intra reconstruction of one I macroblock: Intra_4x4 / Intra_16x16 / chroma prediction (8.3), I_PCM, the inverse zig-zag, QPC, flat LevelScale4x4, the DC transforms and the residual scaling and 4x4 transform (8.5), Clip1 into the picture (0.9.0 bite 3) |
 | `src/h264_deblock.cyr` | `h264_` (`h264_deblock_*` / `h264_db_*`) | the deblocking filter of a picture of intra macroblocks (8.7): the edge loop with disable_deblocking_filter_idc 0 / 1 / 2, bS 4 / 3, the thresholds of Tables 8-16 / 8-17, the bS < 4 and bS 4 filters (0.9.0 bite 4) |
 | `src/h264_dpb.cyr` | `h264_` (`h264_dpb_*`) | pictures in and out: picture order count of all three types with mmco 5 (8.2.1), the pictures waiting for output released in C.4's order (bumping by the dpb size of A.3.1 / Table A-1; everything at an IDR picture or an mmco 5), cropped DrFrame views from a DrFramePool; after a stopped decode, only the pictures `max_num_reorder_frames` proves in place (the conformance driver's best effort aside) (0.9.0) |
@@ -2327,9 +2327,13 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > prediction beside inter macroblocks, reference lists (8.2.4), reference marking (8.2.5: the sliding window, MMCO,
 > long-term references, the gaps in frame_num — today refused `not-yet`), C.4's DPB fullness with the reference
 > frames counted and `no_output_of_prior_pics_flag` (today refused `not-yet` while pictures wait), quarter- and
-> eighth-sample prediction (8.4.2), the boundary strengths of inter edges (bS 2 / 1 / 0, 8.7.2.1). Where to start:
-> `src/h264_mb.cyr`'s `h264_mb_parseable` / `h264_slice_data_i` take I slices only; `src/h264_dpb.cyr`'s header says
-> what 0.9.1 adds to the store; `src/h264_deblock.cyr`'s bS is the intra one. The corpus is cached in the gitignored
+> eighth-sample prediction (8.4.2), the boundary strengths of inter edges (bS 2 / 1 / 0, 8.7.2.1). Its bites: **1**
+> the P macroblock layer (DONE: `src/h264_mb.cyr` parses CAVLC P slices whole, held to JM's traces; the decoder
+> refuses them `not-yet` after the parse); **2** reference pictures: marking (8.2.5, with the gaps in frame_num and
+> long-term references), the lists and their modification (8.2.4), C.4's fullness and `no_output_of_prior_pics_flag`
+> (`src/h264_dpb.cyr`'s header says what the store lacks); **3** motion vectors (8.4.1), inter prediction (8.4.2),
+> P reconstruction with constrained intra prediction's samples, and the inter edges' bS (`src/h264_deblock.cyr`'s is
+> the intra one) — the Baseline corpus bit-exact; **4** the cut. The corpus is cached in the gitignored
 > `build/h264-vectors/` (fetched by the gate; the spec PDF is `build/h264-spec/`, text and rendered pages: the
 > formulas of 8.3 / 8.5 / 8.7 and Tables 8-16 / 8-17 are images there). As each bite lands, regenerate
 > `tests/h264/jvt.tsv` (`scripts/h264-jvt-manifest.py`: it seeds each expectation from a decode run and the gate then
