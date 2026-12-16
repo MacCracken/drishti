@@ -9,6 +9,53 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 **0.9.1's outcome:** every in-scope Constrained Baseline vector, and x264 / openh264 Baseline encodes, decode every
 frame bit-exact. Its bites, newest first:
 
+- **Bite 2, the reference pictures: marking, list 0 and C.4's buffer, held to ffmpeg and to a port.**
+  - **`src/h264_dpb.cyr`** is now the whole decoded picture buffer: reference picture marking (8.2.5: the sliding
+    window, all six memory management control operations, long-term references, MaxLongTermFrameIdx), the gaps in
+    frame_num (8.2.5.2, C.4.2: the "non-existing" frames, with their order counts under POC types 1 and 2, and
+    7.4.3's PrevRefFrameNum), RefPicList0 for P slices (8.2.4.1, 8.2.4.2.1, 8.2.4.3, every modification), and C.4's
+    output-order DPB exactly: Max( 1, max_dec_frame_buffering ) frame buffers whose fullness counts reference
+    pictures too, bumping only when a buffer is needed, C.4.5.2's direct output of a non-reference picture, and an
+    IDR picture's `no_output_of_prior_pics_flag` dropping what C.4 has not output. New: `h264_dpb_begin` (gaps,
+    the IDR / mmco 5 output, the order count, the slot), `h264_dpb_finish(dpb, sh)` (marking, storage),
+    `h264_dpb_list0`; a picture may begin without samples. A stream asking for a reference that is not there
+    fails the new `H264_ERR_BAD_REF` (37): a gap in frame_num without `gaps_in_frame_num_value_allowed_flag`, a
+    modification or an mmco naming no such picture (or a "non-existing" one where 8.2.5.2 forbids it), an index
+    past MaxLongTermFrameIdx, more reference frames than `max_num_ref_frames`, a P slice with nothing to refer to,
+    a DPB that bumping cannot empty.
+  - **The decoder** no longer refuses a gap in frame_num or an IDR picture with `no_output_of_prior_pics_flag`
+    (0.9.0's two `not-yet`s): it decodes past both. Pictures now leave when C.4 bumps them, so a reference picture
+    waits until its frame buffer is needed (0.9.0 counted only the pictures waiting for output); the order is
+    unchanged.
+  - **The gate's new `refs` section**, on every progressive JVT vector: the driver's trace mode runs the buffer's
+    bookkeeping without samples and traces each marking state and each P slice's list; a spec-literal port,
+    `scripts/refs/h264_refs_ref.py` (new), computes both from the header elements the other sections hold to JM
+    and ffmpeg, and drishti must equal it event for event; ffmpeg's own decoder (`-debug mmco`) must state the
+    port's marking. Two findings on ffmpeg's side, documented in the gate: it infers at most `max_num_ref_frames`
+    frames of a gap (the same references after it, other frames between; those streams are judged by order), and
+    it does not implement FMO (FM1_BT_B is held to the port alone). Under full parallel load one vector's reading
+    (CABAST3_Sony_E) twice showed long-term frames the stream never marks, never in isolation: the reader now takes
+    only the lines after ffmpeg's decoder thread starts (its stream-info probe decodes the first pictures before,
+    in a context whose address the decode's can reuse), and a mismatch still takes a second reading, said so when
+    it passes (none did in the runs since).
+  - **Tests:** `tests/h264_dec.tcyr` gains the marking and the lists through the store directly, every answer
+    worked from its clause: the sliding window (and FrameNumWrap deciding across a frame_num wrap), each mmco
+    (8.2.4.2.1's own example list built with them), an IDR picture's long-term flag, every modification form
+    (8-34 - 8-38: wraps, a picture put twice, old copies dropped, short- and long-term), every `H264_ERR_BAD_REF`,
+    the gaps (not allowed: a failure; allowed: inferred frames never output, their POCs under types 1 and 2 across
+    a wrap, PrevRefFrameNum from the last one), `no_output_of_prior_pics_flag` (what C.4's timing has not output is
+    dropped), and C.4's buffer (a reference picture holding its buffer after output, direct output, equal POCs).
+    0.9.0's bumping tests were re-derived from C.4. 41 mutants: 31 killed at first, 8 more by witnesses written for
+    them, 2 equivalent on every conforming stream (FrameNumWrap at the current frame_num; the inferred frames'
+    previous-picture update, which no single gap can tell apart). Two canaries (a marking bug in drishti; the same
+    bug in drishti and the port) turn the refs section red.
+  - **The gate on the bite:** `make conformance-h264` 657 matched / 0 / 0 in 9 minutes (trace 103, fftrace 205, the
+    new refs 129, decode 206, gen 14): the refs section holds 17,718 marking states and 13,691 P-slice lists of 129
+    progressive vectors to the port (586 "non-existing" frames in 3 of them) and, through it, to ffmpeg; the decode
+    expectations are unchanged (C.4 moves when a picture leaves, not the order). make test 68 suites, 44,226
+    assertions; fuzz 7,442; build / lint / fmt-check / vet / version-check / dist-check / dup-check exit 0; dist
+    regenerated; every program builds.
+
 - **Bite 1, the macroblock layer of P slices, held symbol by symbol to JM.**
   - **`src/h264_mb.cyr`:** `slice_data()` (7.3.4) now reads P slices: `mb_skip_run` and the P_Skip macroblocks it
     covers (their QPY the predicted one, 7.4.5), including a slice that ends on a run; Table 7-13's types —

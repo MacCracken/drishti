@@ -18,14 +18,17 @@
 # flat scaling: parsed (src/h264_mb.cyr), reconstructed (src/h264_recon.cyr),
 # its picture deblocked once whole (src/h264_deblock.cyr, bite 4) and output
 # in order (src/h264_dpb.cyr).
-# A CAVLC I slice with the 4x4 transform that is in scope but not decoded
-# yet (a scaling matrix: 0.9.3) has its data parsed in full before the
-# refusal, so a malformed one fails instead; every other slice (P / B,
-# CABAC, the 8x8 transform) is refused at its header. Picture assembly refuses, beside: a gap in frame_num and an IDR
-# picture with no_output_of_prior_pics_flag 1 while pictures wait (both
-# need the reference pictures of 0.9.1, src/h264_dpb.cyr), and arbitrary slice
-# order (H264_REFUSE_ASO: a slice that starts before the previous slice of its
-# picture, which the Main and High profiles do not allow).
+# A CAVLC I or P slice with the 4x4 transform that is in scope but not
+# decoded yet (a P slice: predicted from its reference pictures in 0.9.1
+# bite 3; a scaling matrix: 0.9.3) has its data parsed in full before the
+# refusal, so a malformed one fails instead; every other slice (B, CABAC,
+# the 8x8 transform) is refused at its header. Picture assembly refuses,
+# beside, arbitrary slice order (H264_REFUSE_ASO: a slice that starts before
+# the previous slice of its picture, which the Main and High profiles do not
+# allow). The reference pictures (src/h264_dpb.cyr, 0.9.1 bite 2) are
+# marked as each picture finishes, the gaps in frame_num inferred, and an IDR
+# picture's no_output_of_prior_pics_flag honoured; a stream asking for a
+# reference that is not there fails H264_ERR_BAD_REF.
 #
 # OUTPUT: after each push, h264_decoder_output hands out the pictures ready
 # for output in output order, cropped (a DrFrame view: 16-bit samples, the
@@ -222,7 +225,8 @@ fn h264_decoder_push(d, nal, len): i64 {
     if (newpic && h264_dpb_has_cur(dpb)) {
         # the previous picture is over: it must be whole
         if (h264_pic_complete(pic) == 0) { return h264_dec_fail(d, H264_ERR_MISSING_MB); }
-        h264_dec_finish(d);
+        rc = h264_dec_finish(d, prev);
+        if (rc != DR_OK) { return rc; }
     }
     h264_dec_note_stop(d, sps, sh, newpic);
     var why = h264_dec_scope(sps, pps, sh);
@@ -283,42 +287,26 @@ fn h264_dec_note_stop(d, sps, sh, newpic): i64 {
     return h264_dpb_set_stop(dpb, 0, 0);
 }
 
-# The picture being decoded is whole: the deblocking filter over it (8.7, src/h264_deblock.cyr), then it waits for
-# output (src/h264_dpb.cyr).
-fn h264_dec_finish(d): i64 {
+# The picture being decoded is whole: the deblocking filter over it (8.7, src/h264_deblock.cyr), then its reference
+# marking and storage (src/h264_dpb.cyr; sh is one of its slice headers). Returns DR_OK or the decoder's sticky error.
+fn h264_dec_finish(d, sh): i64 {
     var dpb = load64(d + 56);
     h264_deblock_picture(load64(d + 48), h264_dpb_cur_frame(dpb));
-    h264_dpb_finish(dpb);
+    var rc = h264_dpb_finish(dpb, sh);
+    if (rc != DR_OK) { return h264_dec_fail(d, rc); }
     return DR_OK;
 }
 
-# The first slice of a picture the decoder decodes: the frame_num check (7.4.3), the pictures an IDR picture or an
-# mmco 5 outputs first (C.4.4), its picture order count (8.2.1), and its frame. Returns DR_OK or the decoder's
-# sticky error (a refusal or a failure).
+# The first slice of a picture the decoder decodes: no change of picture size or dpb size but at an IDR picture,
+# then h264_dpb_begin (the gaps in frame_num, the pictures an IDR picture or an mmco 5 outputs or drops first, the
+# picture order count, its frame) and the picture's macroblock state. Returns DR_OK or the decoder's sticky error.
 fn h264_dec_picture_start(d, sps, pps, sh): i64 {
     var dpb = load64(d + 56);
     var pic = load64(d + 48);
-    var idr = 0;
-    if (h264_sh_nal_type(sh) == H264_NAL_IDR) { idr = 1; }
-    if ((idr == 0) && h264_dpb_have_prev(dpb)) {
-        # a gap in frame_num (8.2.5.2) infers "non-existing" reference frames: the reference pictures of 0.9.1
-        var max_fn = 1 << (h264_sps_log2_max_frame_num_minus4(sps) + 4);
-        var prf = h264_dpb_prev_ref_frame_num(dpb);
-        var fnum = h264_sh_frame_num(sh);
-        if ((fnum != prf) && (fnum != ((prf + 1) % max_fn))) { return h264_dec_refuse(d, H264_REFUSE_NOT_YET); }
+    if ((h264_sh_nal_type(sh) != H264_NAL_IDR) && h264_dpb_size_changes(dpb, sps)) {
+        return h264_dec_fail(d, H264_ERR_BAD_SLICE);
     }
-    if (idr != 0) {
-        if (h264_sh_no_output_of_prior_pics(sh) != 0) {
-            # C.4.4 drops the prior pictures C.4 has not output yet; until 0.9.1 tracks C.4's fullness the store
-            # cannot tell which those are
-            if (h264_dpb_count(dpb, H264_SLOT_WAITING) > 0) { return h264_dec_refuse(d, H264_REFUSE_NOT_YET); }
-        }
-        h264_dpb_bump_all(dpb);   # C.4.4 (and a size change, C.4.4 item 2 with its NOTE 3: output, not dropped)
-    }
-    if (h264_dpb_has_mmco5(sh)) { h264_dpb_bump_all(dpb); }
-    if ((idr == 0) && h264_dpb_size_changes(dpb, sps)) { return h264_dec_fail(d, H264_ERR_BAD_SLICE); }
-    h264_dpb_poc(dpb, sps, sh);
-    var rc = h264_dpb_start(dpb, sps);
+    var rc = h264_dpb_begin(dpb, sps, sh, 1);
     if (rc != DR_OK) { return h264_dec_fail(d, rc); }
     rc = h264_pic_begin(pic, sps);
     if (rc != DR_OK) { h264_dpb_abandon(dpb); return h264_dec_fail(d, rc); }
@@ -346,16 +334,16 @@ fn h264_decoder_flush(d): i64 { return h264_dec_flush(d, 1); }
 # such picture against JM's frame at its place (programs/h264-conformance.cyr); a player wants h264_decoder_flush.
 fn h264_dec_flush(d, sound): i64 {
     var dpb = load64(d + 56);
-    var stopped = load64(d + 8) != DR_OK;
     if (h264_dpb_has_cur(dpb)) {
         if ((load64(d + 8) == DR_OK) && h264_pic_complete(load64(d + 48))) {
-            h264_dec_finish(d);
+            h264_dec_finish(d, load64(d + 40));
         } else {
             h264_dpb_abandon(dpb);
             if (load64(d + 8) == DR_OK) { h264_dec_fail(d, H264_ERR_MISSING_MB); }
         }
     }
-    if (stopped) { h264_dpb_flush_stopped(dpb, sound); } else { h264_dpb_flush(dpb); }
+    # a stop before the end, or the last picture's marking failing (H264_ERR_BAD_REF): the stop rule
+    if (load64(d + 8) != DR_OK) { h264_dpb_flush_stopped(dpb, sound); } else { h264_dpb_flush(dpb); }
     return load64(d + 8);
 }
 

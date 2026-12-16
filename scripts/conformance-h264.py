@@ -75,7 +75,7 @@ PROG = os.path.join(ROOT, 'build', 'drishti-h264-conformance')
 MANIFEST = os.path.join(ROOT, 'tests', 'h264', 'jvt.tsv')
 JVT_BASE = os.environ.get('H264_CONF_JVT_BASE', 'https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance')
 ONLY = re.compile(os.environ.get('H264_CONF_ONLY', ''))
-SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', 'trace,fftrace,decode,gen').split(','))
+SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', 'trace,fftrace,refs,decode,gen').split(','))
 JOBS = int(os.environ.get('H264_CONF_JOBS', str(os.cpu_count() or 4)))
 KEEP = os.environ.get('H264_CONF_KEEP') == '1'
 ALLOW_SKIP = os.environ.get('H264_CONF_ALLOW_SKIP') == '1'
@@ -511,6 +511,188 @@ class Vector:
         self.zip = self.name.split(':')[0] + '.zip'
 
 
+# ---------------------------------------------------------------------------
+# The refs section (0.9.1): reference picture marking (8.2.5) and P-slice list 0 (8.2.4) on every progressive vector.
+# drishti's driver traces its own ("# refs" after each picture's marking and each "non-existing" frame, "# list0" for
+# each P slice); scripts/refs/h264_refs_ref.py, a spec-literal port, computes the same from the header elements the
+# trace and fftrace sections hold to JM and ffmpeg; and ffmpeg's decoder states its marking (-debug mmco). drishti's
+# events must equal the port's one for one, the "non-existing" frames' states included; the port's state after each
+# picture's marking must be ffmpeg's (repeats dropped) — but across a gap in frame_num ffmpeg infers at most
+# max_num_ref_frames frames (h264_slice.c: the same references at the end, other frames between), so in a stream
+# with gaps the port's states must appear in ffmpeg's sequence, in order.
+# ---------------------------------------------------------------------------
+REFS_PORT = os.path.join(ROOT, 'scripts', 'refs', 'h264_refs_ref.py')
+# vectors ffmpeg cannot decode: their marking is held to the port alone. name -> why
+REFS_FF_EXCEPTIONS = {
+    'FM1_BT_B': 'ffmpeg does not implement flexible macroblock ordering ("FMO is not implemented" on 22 slices) and '
+                'decodes no picture whole',
+}
+
+
+def refs_state(shorts, longs):
+    return ('refs', tuple(sorted(shorts)), tuple(sorted(longs)))
+
+
+def ours_ref_events(path):
+    """drishti's reference events from its trace: refs / list0 / off / error."""
+    ev = []
+    with open(path) as f:
+        for line in f:
+            if not line.startswith('# refs') and not line.startswith('# list0') and not line.startswith('# gaprefs'):
+                continue
+            w = line.split()
+            if w[1] == 'refs-off':
+                ev.append(('off',))
+            elif w[1] == 'refs-error':
+                ev.append(('error', w[2] if len(w) > 2 else '?'))
+            elif w[1] in ('refs', 'gaprefs'):
+                ev.append((w[1],) + refs_state([int(x[1:]) for x in w[2:] if x[0] == 's'],
+                                               [tuple(int(y) for y in x[1:].split(':')) for x in w[2:]
+                                                if x[0] == 'l'])[1:])
+            else:
+                ev.append(('list0', tuple(w[2:])))
+    return ev
+
+
+def port_ref_events(path):
+    """The port's events for the same trace."""
+    r = subprocess.run([sys.executable, '-I', REFS_PORT, path], capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError('the refs port failed: ' + r.stderr[-300:])
+    ev = []
+    for line in r.stdout.splitlines():
+        w = line.split()
+        if w[0] in ('refs', 'gaprefs'):
+            a, b = line[len(w[0]) + 1:].split('|')
+            ev.append((w[0],) + refs_state([int(x) for x in a.split()],
+                                           [tuple(int(y) for y in x.split(':')) for x in b.split()])[1:])
+        elif w[0] == 'list0':
+            ev.append(('list0', tuple(w[1:])))
+        elif w[0] == 'off':
+            ev.append(('off',))
+        else:
+            ev.append(('error', line[6:]))
+    return ev
+
+
+def ff_mmco_states(stream_path):
+    """ffmpeg's reference states (its short- and long-term lists, -debug mmco) through its decode of the stream, one
+    thread. The stream-info probe decodes the first pictures before the decoder thread starts, in a context of its
+    own whose address the decode's may reuse (CABAST3_Sony_E's first reading under load once merged the two): only
+    the lines after the decoder thread's "Starting thread..." count."""
+    r = subprocess.run(['ffmpeg', '-hide_banner', '-threads', '1', '-debug', 'mmco', '-i', stream_path, '-f', 'null',
+                        '-'], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
+    lines = r.stderr.splitlines()
+    start = [k for k, line in enumerate(lines) if re.search(r'\[dec:h264 @ 0x[0-9a-f]+\] Starting thread', line)]
+    if not start:
+        raise RuntimeError('cannot judge: ffmpeg printed no decoder thread start')
+    states = []
+    cur = None
+    mode = 0
+    for line in lines[start[0] + 1:]:
+        m = re.match(r'^\[h264 @ (0x[0-9a-f]+)\] ', line)
+        if not m:
+            continue
+        line = line[m.end():]
+        if line.startswith('short term list:'):
+            cur = [[], []]
+            mode = 0
+            continue
+        if line.startswith('long term list:'):
+            mode = 1
+            continue
+        e = re.match(r'^(\d+) fn:(\d+) poc:(-?\d+)', line)
+        if e and cur is not None:
+            if mode == 0:
+                cur[0].append(int(e.group(2)))
+            else:
+                cur[1].append((int(e.group(1)), int(e.group(2))))
+            continue
+        if cur is not None and mode == 1:
+            states.append(refs_state(cur[0], cur[1]))
+            cur = None
+    if cur is not None:
+        states.append(refs_state(cur[0], cur[1]))
+    return states
+
+
+def state_changes(events):
+    """The marking states in order, each repeat of the one before dropped, the empty one dropped."""
+    out = []
+    for e in events:
+        if e[0] != 'refs' or (not e[1] and not e[2]):
+            continue
+        if not out or out[-1] != e:
+            out.append(e)
+    return out
+
+
+def refs_case(v, wd, stream):
+    """The refs section's verdict on one vector."""
+    r, err = run_drishti(wd, stream, True)
+    if r is None:
+        return ('refs', v.name, 'REGRESSED', err)
+    if r.returncode != 0:
+        return ('refs', v.name, 'REGRESSED', 'trace run exit %d' % r.returncode)
+    trace = os.path.join(wd, 'build', 'h264-trace.txt')
+    ours = ours_ref_events(trace)
+    if not ours or ours[0] == ('off',):
+        return None   # fields from the first slice on: past the 0.9.x scope, no frame to judge
+    port = port_ref_events(trace)
+    for k, (a, b) in enumerate(zip(ours, port)):
+        if a != b:
+            return ('refs', v.name, 'REGRESSED', 'event %d: drishti %s, the port %s' % (k, a, b))
+    if len(ours) != len(port):
+        return ('refs', v.name, 'REGRESSED', 'drishti %d events, the port %d' % (len(ours), len(port)))
+    bad = [e for e in ours if e[0] == 'error']
+    if bad:
+        return ('refs', v.name, 'REGRESSED', 'a conformance stream refused: %s' % (bad[0],))
+    detail = '%d marking states, %d P-slice lists' % (sum(1 for e in ours if e[0] in ('refs', 'gaprefs')),
+                                                    sum(1 for e in ours if e[0] == 'list0'))
+    why = FFTRACE_EXCEPTIONS.get(v.name) or REFS_FF_EXCEPTIONS.get(v.name)
+    if why:
+        return ('refs', v.name, 'MATCHED', detail + ' (no ffmpeg reading: ' + why + ')')
+    sp = os.path.join(wd, 'build', 'h264-input.264')
+    mine = state_changes(port)
+    verdict = refs_against_ffmpeg(v, port, ours, mine, state_changes(ff_mmco_states(sp)))
+    if verdict[2] == 'MATCHED':
+        return verdict
+    # one more reading: a reading once took in the stream-info probe's states (ff_mmco_states now splits at the
+    # decoder thread). A port fault differs in every reading; a reading that differs from the one before is
+    # ffmpeg's, so only a second reading that matches passes (said so)
+    second = refs_against_ffmpeg(v, port, ours, mine, state_changes(ff_mmco_states(sp)))
+    if second[2] == 'MATCHED':
+        return second[:3] + (second[3] + '; the first ffmpeg reading differed: ' + verdict[3],)
+    return verdict
+
+
+def refs_against_ffmpeg(v, port, ours, mine, ff):
+    """The port's marking states against one ffmpeg reading of them."""
+    detail = '%d marking states, %d P-slice lists' % (sum(1 for e in ours if e[0] in ('refs', 'gaprefs')),
+                                                    sum(1 for e in ours if e[0] == 'list0'))
+    gaps = sum(1 for e in port if e[0] == 'gaprefs')
+    if gaps:
+        # the port's states in ffmpeg's sequence, in order (ffmpeg's own between them: its frames for the gaps)
+        j = 0
+        for k, a in enumerate(mine):
+            while j < len(ff) and ff[j] != a:
+                j += 1
+            if j == len(ff):
+                return ('refs', v.name, 'REGRESSED', 'marking state %d %s: not in ffmpeg\'s states after the last '
+                        'matched' % (k, a[1:]))
+            j += 1
+        return ('refs', v.name, 'MATCHED', detail + ', %d states in ffmpeg\'s order (%d "non-existing" frames)' % (
+            len(mine), gaps))
+    if ours[-1] == ('off',):
+        ff = ff[:len(mine)]   # fields after a progressive start: judged as far as the frames go
+    for k, (a, b) in enumerate(zip(mine, ff)):
+        if a != b:
+            return ('refs', v.name, 'REGRESSED', 'marking state %d: the port %s, ffmpeg %s' % (k, a[1:], b[1:]))
+    if len(mine) != len(ff):
+        return ('refs', v.name, 'REGRESSED', 'the port %d marking states, ffmpeg %d' % (len(mine), len(ff)))
+    return ('refs', v.name, 'MATCHED', detail + ', %d states as ffmpeg' % len(ff))
+
+
 def load_manifest():
     vecs = []
     with open(MANIFEST) as f:
@@ -737,6 +919,8 @@ def jvt_case(v, section):
                     n_el += len(mine)
                 detail += ', %d slice-data elements in %d slices' % (n_el, n_sl)
             return (section, v.name, 'MATCHED', detail)
+        if section == 'refs':
+            return refs_case(v, wd, stream)
         if section == 'fftrace' and v.name in FFTRACE_EXCEPTIONS:
             return None
         if section == 'fftrace':
@@ -985,7 +1169,7 @@ def main():
         return 1
     vecs = load_manifest()
     jobs = []
-    for sec in ('trace', 'fftrace', 'decode'):
+    for sec in ('trace', 'fftrace', 'refs', 'decode'):
         if sec in SECTIONS:
             jobs += [(jvt_case, (v, sec)) for v in vecs]
     if 'gen' in SECTIONS:

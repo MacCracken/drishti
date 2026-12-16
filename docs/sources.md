@@ -143,6 +143,12 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   (`mb_pred()` / `sub_mb_pred()` for list 0), 7.4.5 / 7.4.5.1 / 7.4.5.2 (Tables 7-13 and 7-17, `ref_idx_l0`'s and
   `mvd_l0`'s ranges, P_Skip's inferred `mb_qp_delta`), 9.1.2 (te(v); Table 9-4's Inter column) and 8.3.1.1's
   `constrained_intra_pred_flag` conditions; JM's decoder traces again the known answer, element by element.
+  Bite 2 added 8.2.4.1 / 8.2.4.2.1 / 8.2.4.3 (picture numbers, list 0 of a P slice, its modification, 8-27 - 8-38),
+  8.2.5 / 8.2.5.1 - 8.2.5.4.6 (marking), 8.2.5.2 with 7.4.3's PrevRefFrameNum and 7-26 (the gaps in frame_num),
+  C.2's DPB size and C.4.1 - C.4.5.3 (the output-order DPB: fullness, bumping, direct output, C.4.4's
+  no_output_of_prior_pics_flag). Its known answers: `scripts/refs/h264_refs_ref.py` (a spec-literal port) and
+  ffmpeg's decoder states (`-debug mmco`); ffmpeg infers at most `max_num_ref_frames` frames of a long gap in
+  frame_num (h264_slice.c), equal references after it but not frame by frame, and implements no FMO.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the

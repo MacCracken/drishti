@@ -53,6 +53,35 @@ fn h264c_putn(n): i64 {
     return print(o, i);
 }
 
+# The reference bookkeeping for slice sh (of a new picture when newpic; last: the slice before it): the previous
+# picture finished (marked and stored), this one begun (the gaps before it, its order count), and a P or SP slice's
+# RefPicList0. Returns 1 while it goes on, 0 once it stops (a field-capable SPS, or an error, traced).
+fn h264c_refs(dpb, sps, sh, last, newpic): i64 {
+    if (h264_sps_frame_mbs_only(sps) == 0) {
+        h264_tr_mark("# refs-off fields");
+        return 0;
+    }
+    var rc = DR_OK;
+    if (newpic) {
+        if (h264_dpb_has_cur(dpb)) { rc = h264_dpb_finish(dpb, last); }
+        if (rc == DR_OK) { rc = h264_dpb_begin(dpb, sps, sh, 0); }
+    }
+    var t = h264_sh_type(sh);
+    if ((rc == DR_OK) && ((t == H264_SLICE_P) || (t == H264_SLICE_SP))) {
+        rc = h264_dpb_list0(dpb, sh);
+        if (rc == DR_OK) { h264_dpb_trace_list0(dpb); }
+    }
+    while (h264_dpb_output(dpb) != 0) { }   # nothing to show: the slots go back
+    return h264c_refs_end(rc);
+}
+fn h264c_refs_end(rc): i64 {
+    if (rc == DR_OK) { return 1; }
+    h264_tr_text("# refs-error ");
+    h264_tr_num(rc);
+    h264_tr_text("\n");
+    return 0;
+}
+
 # TRACE mode: returns the process exit code.
 fn h264c_trace(buf, n): i64 {
     if (h264_tr_enable(1048576) != DR_OK) { h264c_puts("SUMMARY oom\n"); return 1; }
@@ -67,6 +96,12 @@ fn h264c_trace(buf, n): i64 {
     var k = 0;
     var failed = 0;
     var mark = alloc(64);
+    # the reference bookkeeping (src/h264_dpb.cyr without samples) over a progressive stream: "# refs" after each
+    # picture's marking (and each "non-existing" frame), "# list0" for each P slice; off at the first field-capable
+    # SPS or the first error ("# refs-error <code>")
+    var dpb = h264_dpb_new();
+    if (dpb == 0) { h264c_puts("SUMMARY oom\n"); return 1; }
+    var refs_on = 1;
     while (1) {
         var nal = 0;
         var nsize = 0;
@@ -126,6 +161,7 @@ fn h264c_trace(buf, n): i64 {
                         var pps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
                         var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
                         var newpic = h264_sh_new_picture(prev, sh, sps);
+                        if (refs_on != 0) { refs_on = h264c_refs(dpb, sps, sh, prev, newpic); }
                         prev = sh;
                         if (h264_mb_parseable(sps, pps, sh)) {
                             if (newpic) { rc = h264_pic_begin(pic, sps); }
@@ -152,6 +188,7 @@ fn h264c_trace(buf, n): i64 {
         }
         k = k + 1;
     }
+    if ((refs_on != 0) && h264_dpb_has_cur(dpb)) { h264c_refs_end(h264_dpb_finish(dpb, prev)); }
     if (h264_tr_err() != DR_OK) { h264c_puts("SUMMARY trace-oom\n"); return 1; }
     if (file_write_all("build/h264-trace.txt", h264_tr_buf(), h264_tr_len()) < 0) {
         h264c_puts("SUMMARY cannot-write-trace\n");
