@@ -13,6 +13,55 @@ SP / SI slices, data partitioning); encode is Constrained Baseline. The user's b
 batches, two dozen at most. The plan is `docs/development/roadmap.md` § 0.9.x; 0.9.0's outcome is CAVLC I slices
 decoding bit-exact on the gate. Bites, newest first:
 
+- **Bite 3, first pixels: intra reconstruction, picture order and cropped output, bit-exact to JM.**
+  - **`src/h264_recon.cyr`** (new): one I macroblock reconstructed as the parse leaves it — Intra_4x4 block by
+    block (8.3.1.2: the 13 neighbours, the substitution of p[ 3, -1 ], the nine modes), Intra_16x16 (8.3.3), chroma
+    at ChromaArrayType 1 (8.3.4, DC's per-block rules among them), I_PCM (8.3.5); the inverse zig-zag (8.5.6), QPC
+    (Table 8-15), LevelScale4x4 at flat weights (8.5.9), the Intra_16x16 luma DC and 2x2 chroma DC transforms
+    (8.5.10, 8.5.11), the residual scaling with the DC bypass and the 4x4 inverse transform (8.5.12), Clip1 and the
+    picture construction (8.5.14). A mode used without the samples its clause says it "shall be used only when"
+    available is a non-conforming stream: `H264_ERR_BAD_MB`, and the macroblock is left undecoded.
+  - **`src/h264_dpb.cyr`** (new): picture order count of all three types (8.2.1) with mmco 5's subtraction and its
+    effect on the next picture's prev values; the pictures waiting for output, released in C.4's ORDER (C.4.5.3's
+    bumping by the dpb size of A.3.1 item h: max_dec_frame_buffering, else MaxDpbFrames from Table A-1, level 1b
+    included; everything at an IDR picture or an mmco 5, and at a size change, which C.4.4's NOTE 3 asks a decoder
+    to output rather than drop, as JM does); each picture handed out as a CROPPED DrFrame view (7.4.2.1.1), its
+    frame from the store's DrFramePool. Until 0.9.1 counts the reference frames C.4 counts, a picture may leave
+    later than C.4 would let it; the order is the same.
+  - **The decoder** (`src/h264_dec.cyr`) DECODES an in-scope CAVLC I slice with the 4x4 transform, flat scaling and
+    the deblocking filter off (`disable_deblocking_filter_idc` 1); `h264_decoder_output` hands out the pictures in
+    output order (with `h264_decoder_output_poc`), `h264_decoder_flush` ends the stream, and after a refusal or a
+    failure still releases what was decoded whole before it. Picture assembly: a new picture finishes the last,
+    which must be whole (`H264_ERR_MISSING_MB`, new, 36); arbitrary slice order is refused (`aso`, a scope reason
+    since bite 1, now detected); a gap in frame_num, an IDR picture with `no_output_of_prior_pics_flag` while
+    pictures wait, the deblocking filter on, and a scaling matrix are refused `not-yet` (0.9.1, bite 4, 0.9.3).
+  - **The reference port** `scripts/refs/h264_intra_ref.py` (new): every piece above, spec-literal, the formulas the
+    PDF's text layer loses (they are images) read from the rendered pages; the availability of each 4x4 block's
+    neighbours derived from 6.4.3 and 6.4.12 for every set of available neighbouring macroblocks; and 32 WHOLE
+    macroblocks (every position on a 2 x 2 picture, both kinds, DC-only blocks, chroma DC alone, clipping, Cb and
+    Cr offsets apart) reconstructed from an LCG-filled picture. 1,024 known answers in all.
+  - **The gate:** 12 JVT vectors move: NL1_Sony_D, NLMQ1_JVC_C, SVA_NL1_B, CVPCMNL1_SVA_C and CVPCMNL2_SVA_C (1280
+    x 720, I_PCM) now decode EVERY frame bit-exact to JM (`all`); AUD_MW_E, NL2_Sony_H, NL3_SVA_E, NLMQ2_JVC_C,
+    SVA_CL1_E, SVA_NL2_E and SP1_BT_A their leading intra picture (`prefix 1`). POC types 0, 1 and 2 are among them.
+    `x264-intra-nodeblock` and `x264-intra-qp10` decode, and five generated cases are new, every one matching ffmpeg
+    and openh264: cropping (200 x 120; 34 x 18), four slices a picture (the neighbours a slice boundary takes away),
+    QP 45, and openh264's own encoder with its filter off. The conformance driver writes every output picture.
+  - **Tests:** `tests/h264_recon.tcyr` (new; the port's 1,024 answers, the tables by absolute index, mbAddrC /
+    mbAddrD); `tests/h264_dec.tcyr` (new; picture order count of every type, each answer worked by hand beside it,
+    the half-cycle boundaries both ways; the dpb size where Table A-1's levels and the picture size make it differ; the bumping order; the cropped
+    view; output order through an IDR picture and an mmco 5; every refusal and error of picture assembly; a picture
+    left whole when the next is only parsed; I_PCM pictures, whose samples are known by construction; a real x264
+    stream, every sample against ffmpeg's decode, which openh264's matched; every allocation of a decode failing as
+    `DR_ERR_OOM`); `tests/h264_hdr.tcyr`'s in-scope slices now decode, the stream test checking its picture (every
+    sample 128, by construction); `tests/families.fcyr` flushes every run and checks each picture out, with a seed
+    that decodes. 93 mutants: 91 killed, 2 equivalent (Table 8-15 maps qPI 50 and 51 alike; block 4's top right
+    never has xO + 4 = 15); the first run's 15 survivors each earned a witness: the whole-macroblock answers, the
+    level 1b and level 3 sizes, a reference-only prev, frames kept while waiting, and four decoder paths.
+  - **The gate on the bite:** `make conformance-h264` 528 matched / 0 / 0 in 8.7 minutes (decode 206, fftrace 205,
+    gen 14, trace 103); make test 67 suites, 43,924 assertions; fuzz 7,441 (136 pictures out of 55,200 mutated
+    inputs, 0 oracle failures); build / lint / fmt-check / vet / version-check / dist-check / dup-check exit 0; dist
+    regenerated; every program builds.
+
 - **Bite 2, the macroblock layer of I slices and CAVLC, held symbol by symbol to JM.**
   - **`src/h264_cavlc.cyr`** (new): `residual_block_cavlc()` (7.3.5.3.2 with 9.2: coeff_token, the level escapes,
     total_zeros, run_before) and the me(v) `coded_block_pattern` map (9.1.2). Its tables are GENERATED:

@@ -10,7 +10,8 @@
 #   IN   build/h264-input.trace    when present: TRACE mode
 #   OUT  build/h264-out.yuv        decode mode: every output picture, in
 #                                  output order, cropped, planes Y U V, one
-#                                  byte per sample (the JM / ffmpeg layout)
+#                                  byte per sample (the JM / ffmpeg layout),
+#                                  written as the decoder outputs it
 #   OUT  build/h264-trace.txt      trace mode: every syntax element the
 #                                  header parsers read (src/h264_trace.cyr),
 #                                  one "# nal <k> <type>" line before each
@@ -164,14 +165,58 @@ fn h264c_trace(buf, n): i64 {
     return 0;
 }
 
+var H264C_OUT_FD = 0 - 1;   # build/h264-out.yuv
+var H264C_ROW = 0;          # one row of 8-bit samples (H264C_ROW_CAP bytes)
+var H264C_ROW_CAP = 0;
+var H264C_FRAMES = 0;       # pictures written
+
+# Write one output picture: planes Y, U, V, each row's 16-bit samples as bytes. Returns 0, or -1 when the write fails.
+fn h264c_write(f): i64 {
+    var p = 0;
+    while (p < 3) {
+        var w = dr_frame_plane_width(f, p);
+        var h = dr_frame_plane_height(f, p);
+        var stride = dr_frame_plane_stride(f, p);
+        var base = dr_frame_plane_ptr(f, p);
+        if (w > H264C_ROW_CAP) {
+            H264C_ROW = alloc(w);
+            H264C_ROW_CAP = w;
+        }
+        var y = 0;
+        while (y < h) {
+            var row = base + ((y * stride) * 2);
+            var x = 0;
+            while (x < w) { store8(H264C_ROW + x, load16(row + (x * 2))); x = x + 1; }
+            if (file_write(H264C_OUT_FD, H264C_ROW, w) != w) { return 0 - 1; }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    H264C_FRAMES = H264C_FRAMES + 1;
+    return 0;
+}
+
+# Write every picture the decoder has ready. Returns 0 or -1.
+fn h264c_drain(d): i64 {
+    var f = h264_decoder_output(d);
+    while (f != 0) {
+        if (h264c_write(f) != 0) { return 0 - 1; }
+        f = h264_decoder_output(d);
+    }
+    return 0;
+}
+
 # DECODE mode: returns the process exit code (0 only when the whole stream
-# decoded with no failure or refusal).
+# decoded with no failure or refusal). Every picture the decoder outputs is
+# written as it comes; after a refusal or a failure the decoder is flushed, so
+# the pictures decoded whole before it are written too.
 fn h264c_decode(buf, n): i64 {
     var d = h264_decoder_new();
     var s = h264_scan_init(buf, n);
     if ((d == 0) || (s == 0)) { h264c_puts("SUMMARY oom\n"); return 1; }
+    H264C_OUT_FD = file_open("build/h264-out.yuv", 577, 420);   # O_WRONLY | O_CREAT | O_TRUNC, 0644
+    if (H264C_OUT_FD < 0) { h264c_puts("SUMMARY cannot-write-output\n"); return 1; }
     var k = 0;
-    var frames = 0;
     var status = DR_OK;
     while (1) {
         var nal = 0;
@@ -212,10 +257,22 @@ fn h264c_decode(buf, n): i64 {
             status = rc;
             break;
         }
+        if (h264c_drain(d) != 0) { h264c_puts("SUMMARY cannot-write-output\n"); return 1; }
         k = k + 1;
     }
+    var frc = h264_decoder_flush(d);
+    if ((status == DR_OK) && (frc != DR_OK)) {
+        h264c_puts("FAILED at the end of the stream err=");
+        h264c_putn(frc);
+        h264c_puts(" (");
+        h264c_puts(dr_err_name(frc));
+        h264c_puts(")\n");
+        status = frc;
+    }
+    if (h264c_drain(d) != 0) { h264c_puts("SUMMARY cannot-write-output\n"); return 1; }
+    file_close(H264C_OUT_FD);
     h264c_puts("SUMMARY frames=");
-    h264c_putn(frames);
+    h264c_putn(H264C_FRAMES);
     h264c_puts(" units=");
     h264c_putn(k);
     h264c_puts(" refusal=");

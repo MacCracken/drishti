@@ -25,6 +25,8 @@
 #   +24 slices begun in this picture (the next slice's number)
 #   +32 records allocated (macroblocks)
 #   +40 the current macroblock's coefficients (H264MbCoef)
+#   +48 the DrFrame the macroblocks are reconstructed into (0: parse only; src/h264_recon.cyr)
+#   +56 chroma_qp_index_offset             +64 second_chroma_qp_index_offset (the picture's PPS)
 # H264Mb (H264_MB_SIZE = 112 bytes), one per macroblock of the picture:
 #   +0  slice number, -1 until decoded in this picture (6.4.8 availability)
 #   +8  kind: H264_MB_I4X4 / H264_MB_I16X16 / H264_MB_PCM
@@ -47,7 +49,7 @@ enum H264MbConst {
     H264_MB_I4X4   = 1;
     H264_MB_I16X16 = 2;
     H264_MB_PCM    = 3;
-    H264_PIC_SIZE  = 48;      # bytes
+    H264_PIC_SIZE  = 72;      # bytes
     H264_MB_SIZE   = 112;     # bytes
     H264_COEF_SIZE = 6336;    # bytes
     H264_COEF_DC   = 2048;
@@ -87,6 +89,7 @@ fn h264_pic_begin(p, sps): i64 {
     store64(p, w);
     store64(p + 8, h);
     store64(p + 24, 0);
+    store64(p + 48, 0);
     var mbs = load64(p + 16);
     var i = 0;
     while (i < n) {
@@ -101,6 +104,27 @@ fn h264_pic_height(p): i64 { return load64(p + 8); }
 fn h264_pic_mb(p, addr): i64 { return load64(p + 16) + (addr * H264_MB_SIZE); }
 fn h264_pic_coef(p): i64 { return load64(p + 40); }
 fn h264_pic_slices(p): i64 { return load64(p + 24); }
+fn h264_pic_frame(p): i64 { return load64(p + 48); }
+
+# Reconstruct the picture's macroblocks into frame f (0: parse only) with the PPS's chroma QP offsets, from the
+# next slice parsed on (h264_pic_begin clears it).
+fn h264_pic_set_frame(p, f, cqp_cb, cqp_cr): i64 {
+    store64(p + 48, f);
+    store64(p + 56, cqp_cb);
+    store64(p + 64, cqp_cr);
+    return 0;
+}
+
+# 1 when every macroblock of the picture has been decoded.
+fn h264_pic_complete(p): i64 {
+    var n = load64(p) * load64(p + 8);
+    var i = 0;
+    while (i < n) {
+        if (load64(h264_pic_mb(p, i)) < 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
 
 fn h264_mb_slice(mb): i64 { return load64(mb); }
 fn h264_mb_kind(mb): i64 { return load64(mb + 8); }
@@ -452,9 +476,11 @@ fn h264_rbsp_stop_pos(rbsp, len): i64 {
 
 # Parse slice_data() of a slice h264_mb_parseable accepts, from `br` (left by
 # the header at the data's first bit) over rbsp[0..len), into the picture `p`
-# (begun for this slice's picture). Returns DR_OK, the reader's error, or
-# H264_ERR_BAD_MB: a macroblock past the picture or already decoded in it, a
-# value outside its range, or no stop bit after the last macroblock.
+# (begun for this slice's picture), and reconstruct each macroblock into the
+# picture's frame when it has one (src/h264_recon.cyr). Returns DR_OK, the
+# reader's error, or H264_ERR_BAD_MB: a macroblock past the picture or
+# already decoded in it, a value outside its range, a prediction mode its
+# neighbours do not allow, or no stop bit after the last macroblock.
 fn h264_slice_data_i(p, br, sh, rbsp, len): i64 {
     var slice = load64(p + 24);
     store64(p + 24, slice + 1);
@@ -470,6 +496,13 @@ fn h264_slice_data_i(p, br, sh, rbsp, len): i64 {
         var nqp = 0;
         var rc = h264_mb_parse_i(p, br, addr, slice, qp, &nqp);
         if (rc != DR_OK) { return rc; }
+        if (load64(p + 48) != 0) {
+            rc = h264_recon_mb(p, load64(p + 48), addr, slice, load64(p + 56), load64(p + 64));
+            if (rc != DR_OK) {
+                store64(h264_pic_mb(p, addr), 0 - 1);   # not decoded: its samples are not whole
+                return rc;
+            }
+        }
         qp = nqp;
         # more_rbsp_data() (7.2): the stop bit still ahead
         more = 0;

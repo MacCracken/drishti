@@ -1,0 +1,1435 @@
+# tests/h264_recon.tcyr — H.264 intra reconstruction (src/h264_recon.cyr), 0.9.0
+# bite 3: every piece held to the spec-literal port scripts/refs/h264_intra_ref.py
+# --answers, which reads the spec's formulas (the ones the PDF's text layer
+# loses were read from the rendered pages): the nine Intra_4x4 modes with every
+# availability mask (the p[ 3, -1 ] substitution, and the refusal of a mode
+# whose samples are missing), the four Intra_16x16 and four chroma modes with
+# every mask (chroma DC's per-block rules among them), the residual scaling and
+# 4x4 inverse transform at every qP with and without the DC bypass, the
+# Intra_16x16 luma DC and 2x2 chroma DC transforms, QPC (Table 8-15), and the
+# availability of each 4x4 block's neighbouring samples for every set of
+# available neighbouring macroblocks (6.4.3, 6.4.12, 8.3.1.2). Each answer is
+# checked whole through a position-weighted digest and two values in full.
+# And 32 whole macroblocks, every position on a 2 x 2 picture in both kinds
+# (Intra_4x4 block by block; Intra_16x16 with DC-only blocks; chroma with no
+# residual, a DC only or both; levels large enough to clip; Cb and Cr offsets
+# apart), set up as the parse leaves them and reconstructed whole. Then
+# mbAddrC / mbAddrD (6.4.9) on a small picture, and the tables' OOM.
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 6.4.3, 6.4.9, 6.4.12, 8.3.1.2, 8.3.3,
+# 8.3.4, 8.5.6, 8.5.8 - 8.5.12.
+include "src/main.cyr"
+
+var Kat_Bad = 0;
+var Kat_N = 0;
+
+fn kat_hex(c): i64 {
+    if ((c >= 48) && (c <= 57)) { return c - 48; }
+    return c - 87;
+}
+# n samples of 2 hex digits each into a fresh i64 array
+fn kat_u8s(hex, n): i64 {
+    var a = alloc(n * 8);
+    var i = 0;
+    while (i < n) {
+        store64(a + (i * 8), (kat_hex(load8(hex + (2 * i))) << 4) + kat_hex(load8(hex + (2 * i) + 1)));
+        i = i + 1;
+    }
+    return a;
+}
+# n signed 16-bit values of 4 hex digits each (two's complement) into a fresh i64 array
+fn kat_s16s(hex, n): i64 {
+    var a = alloc(n * 8);
+    var i = 0;
+    while (i < n) {
+        var v = 0;
+        var k = 0;
+        while (k < 4) { v = (v << 4) + kat_hex(load8(hex + (4 * i) + k)); k = k + 1; }
+        if (v >= 32768) { v = v - 65536; }
+        store64(a + (i * 8), v);
+        i = i + 1;
+    }
+    return a;
+}
+fn kat_digest(a, n): i64 {
+    var d = 0;
+    var i = 0;
+    while (i < n) {
+        d = ((d * 31) + (load64(a + (i * 8)) & 65535) + i) % 2147483648;
+        i = i + 1;
+    }
+    return d;
+}
+fn kat_note(ok, what, hex): i64 {
+    if (ok == 0) {
+        Kat_Bad = Kat_Bad + 1;
+        if (Kat_Bad <= 8) {
+            print("  kat mismatch: ", 16);
+            print(what, strlen(what));
+            print(" ", 1);
+            print(hex, strlen(hex));
+            print("\n", 1);
+        }
+    }
+    Kat_N = Kat_N + 1;
+    return 0;
+}
+# a prediction known answer: digest -1 is a refusal (H264_ERR_BAD_MB)
+fn kat_pred(rc, out, n, digest, v0, vl, what, hex): i64 {
+    var ok = 1;
+    if (digest < 0) {
+        if (rc != H264_ERR_BAD_MB) { ok = 0; }
+    } else {
+        if (rc != DR_OK) { ok = 0; }
+        if ((ok == 1) && (kat_digest(out, n) != digest)) { ok = 0; }
+        if ((ok == 1) && (load64(out) != v0)) { ok = 0; }
+        if ((ok == 1) && (load64(out + ((n - 1) * 8)) != vl)) { ok = 0; }
+    }
+    return kat_note(ok, what, hex);
+}
+fn pred4(hex, flags, mode, digest, v00, v33): i64 {
+    var out = alloc(16 * 8);
+    var rc = h264_rc_pred4(kat_u8s(hex, 13), flags, mode, out);
+    return kat_pred(rc, out, 16, digest, v00, v33, "pred4", hex);
+}
+fn pred16(hex, flags, mode, digest, v00, vl): i64 {
+    var out = alloc(256 * 8);
+    var rc = h264_rc_pred16(kat_u8s(hex, 33), flags, mode, out);
+    return kat_pred(rc, out, 256, digest, v00, vl, "pred16", hex);
+}
+fn predc(hex, flags, mode, digest, v00, vl): i64 {
+    var out = alloc(64 * 8);
+    var rc = h264_rc_predc(kat_u8s(hex, 17), flags, mode, out);
+    return kat_pred(rc, out, 64, digest, v00, vl, "predc", hex);
+}
+fn resid(hex, qp, bypass, digest, r00, r33): i64 {
+    var r = alloc(16 * 8);
+    h264_rc_resid(kat_s16s(hex, 16), qp, bypass, r);
+    var ok = 1;
+    if ((kat_digest(r, 16) != digest) || (load64(r) != r00) || (load64(r + 120) != r33)) { ok = 0; }
+    return kat_note(ok, "resid", hex);
+}
+fn ldc(hex, qp, digest, dc00, dc33): i64 {
+    var dc = alloc(16 * 8);
+    h264_rc_luma_dc(kat_s16s(hex, 16), qp, dc);
+    var ok = 1;
+    if ((kat_digest(dc, 16) != digest) || (load64(dc) != dc00) || (load64(dc + 120) != dc33)) { ok = 0; }
+    return kat_note(ok, "ldc", hex);
+}
+fn cdc(hex, qp, d00, d01, d10, d11): i64 {
+    var dc = alloc(4 * 8);
+    h264_rc_chroma_dc(kat_s16s(hex, 4), qp, dc);
+    var ok = 1;
+    if ((load64(dc) != d00) || (load64(dc + 8) != d01) || (load64(dc + 16) != d10) || (load64(dc + 24) != d11)) {
+        ok = 0;
+    }
+    return kat_note(ok, "cdc", hex);
+}
+fn avail4(mask, hex): i64 {
+    var a = (mask & 1) != 0;
+    var b = (mask & 2) != 0;
+    var c = (mask & 4) != 0;
+    var d = (mask & 8) != 0;
+    var ok = 1;
+    var blk = 0;
+    while (blk < 16) {
+        if (h264_rc_flags4(blk, a, b, c, d) != kat_hex(load8(hex + blk))) { ok = 0; }
+        blk = blk + 1;
+    }
+    return kat_note(ok, "avail4", hex);
+}
+fn qpc(qpy, off, want): i64 {
+    var ok = 1;
+    if (h264_rc_qpc(qpy, off) != want) { ok = 0; }
+    return kat_note(ok, "qpc", "-");
+}
+
+# A Baseline SPS of (w_m1 + 1) x (h_m1 + 1) macroblocks (level 30, poc type 2, no cropping, no VUI), parsed.
+fn fx_sps_wh(w_m1, h_m1): i64 {
+    var bw = dr_bw_init(64);
+    dr_bw_put_bits(bw, 66, 8);        # profile_idc
+    dr_bw_put_bits(bw, 0, 8);         # constraint flags, reserved bits
+    dr_bw_put_bits(bw, 30, 8);        # level_idc
+    dr_ue_write(bw, 0);               # seq_parameter_set_id
+    dr_ue_write(bw, 0);               # log2_max_frame_num_minus4
+    dr_ue_write(bw, 2);               # pic_order_cnt_type
+    dr_ue_write(bw, 1);               # max_num_ref_frames
+    dr_bw_put_bit(bw, 0);             # gaps_in_frame_num_value_allowed_flag
+    dr_ue_write(bw, w_m1);            # pic_width_in_mbs_minus1
+    dr_ue_write(bw, h_m1);            # pic_height_in_map_units_minus1
+    dr_bw_put_bit(bw, 1);             # frame_mbs_only_flag
+    dr_bw_put_bit(bw, 1);             # direct_8x8_inference_flag
+    dr_bw_put_bit(bw, 0);             # frame_cropping_flag
+    dr_bw_put_bit(bw, 0);             # vui_parameters_present_flag
+    dr_bw_put_bit(bw, 1);             # rbsp_stop_one_bit
+    var n = dr_bw_flush(bw);
+    var e = 0;
+    return h264_sps_parse(dr_bw_buf(bw), n, &e);
+}
+
+# A whole macroblock (h264_intra_ref.py recon_mb): a picture of 2 x 2 macroblocks filled from the LCG
+# x = ( x * 1103515245 + 12345 ) & 0x7fffffff, sample ( x >> 16 ) & 255 (Y 32 x 32, then Cb and Cr 16 x 16, rows in
+# order), the macroblocks before `target` decoded in slice 0, `target` set up as the parse leaves it (its record and
+# the coefficient scratch, TotalCoeff counted from its levels) and reconstructed by h264_recon_mb.
+var Mb_Lv = 0;     # the pending levels: [ 400 ] i64, by flat index (h264_intra_ref.py)
+fn mbl(hex): i64 {
+    if (Mb_Lv == 0) { Mb_Lv = alloc(400 * 8); dr_fill(Mb_Lv, 0, 400 * 8); }
+    var n = strlen(hex) / 7;
+    var i = 0;
+    while (i < n) {
+        var e = hex + (i * 7);
+        var idx = (kat_hex(load8(e)) << 8) + (kat_hex(load8(e + 1)) << 4) + kat_hex(load8(e + 2));
+        var v = 0;
+        var k = 0;
+        while (k < 4) { v = (v << 4) + kat_hex(load8(e + 3 + k)); k = k + 1; }
+        if (v >= 32768) { v = v - 65536; }
+        store64(Mb_Lv + (idx * 8), v);
+        i = i + 1;
+    }
+    return 0;
+}
+var Mb_Pic = 0;
+var Mb_Frame = 0;
+fn mbkat(target, kind, modes, i16mode, cmode, qp, cqp_cb, cqp_cr, cbp_c, seed, digest, first, last): i64 {
+    if (Mb_Lv == 0) { mbl(""); }
+    if (Mb_Pic == 0) {
+        Mb_Pic = h264_pic_new();
+        var e = 0;
+        Mb_Frame = dr_frame_new(32, 32, 3, 1, 1, 8, 0, &e);
+    }
+    h264_pic_begin(Mb_Pic, fx_sps_wh(1, 1));
+    var x = seed;
+    var pl = 0;
+    while (pl < 3) {
+        var n = 32;
+        if (pl > 0) { n = 16; }
+        var yy = 0;
+        while (yy < n) {
+            var xx = 0;
+            while (xx < n) {
+                x = ((x * 1103515245) + 12345) & 2147483647;
+                dr_frame_set(Mb_Frame, pl, xx, yy, (x >> 16) & 255);
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+        pl = pl + 1;
+    }
+    var a = 0;
+    while (a < 4) {
+        if (a < target) { store64(h264_pic_mb(Mb_Pic, a), 0); }
+        a = a + 1;
+    }
+    # the record (h264_mb.cyr's H264Mb layout) and the coefficient scratch (H264MbCoef) as the parse leaves them
+    var mb = h264_pic_mb(Mb_Pic, target);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb, 0);
+    store64(mb + 8, kind);
+    store64(mb + 32, cbp_c);
+    store64(mb + 40, qp);
+    store64(mb + 48, i16mode);
+    store64(mb + 56, cmode);
+    var co = h264_pic_coef(Mb_Pic);
+    dr_fill(co, 0, H264_COEF_PCMY);
+    var b = 0;
+    while (b < 16) {
+        store8(mb + 64 + b, kat_hex(load8(modes + b)));
+        var k = 0;
+        var tc = 0;
+        while (k < 16) {
+            var lv = load64(Mb_Lv + (((b * 16) + k) * 8));
+            store64(co + (b * 128) + (k * 8), lv);
+            if (lv != 0) { tc = tc + 1; }
+            k = k + 1;
+        }
+        store8(mb + 80 + b, tc);
+        store64(co + H264_COEF_DC + (b * 8), load64(Mb_Lv + ((256 + b) * 8)));
+        b = b + 1;
+    }
+    var c = 0;
+    while (c < 2) {
+        var k2 = 0;
+        while (k2 < 4) {
+            store64(co + H264_COEF_CDC + (c * 32) + (k2 * 8), load64(Mb_Lv + ((272 + (c * 4) + k2) * 8)));
+            var tcc = 0;
+            var k3 = 0;
+            while (k3 < 15) {
+                var lv2 = load64(Mb_Lv + ((280 + (c * 60) + (k2 * 15) + k3) * 8));
+                store64(co + H264_COEF_CAC + ((((c * 4) + k2) * 128)) + (k3 * 8), lv2);
+                if (lv2 != 0) { tcc = tcc + 1; }
+                k3 = k3 + 1;
+            }
+            store8(mb + 96 + (c * 4) + k2, tcc);
+            k2 = k2 + 1;
+        }
+        c = c + 1;
+    }
+    var rc = h264_recon_mb(Mb_Pic, Mb_Frame, target, 0, cqp_cb, cqp_cr);
+    # the target's samples: Y 16 x 16, then Cb and Cr 8 x 8, rows in order
+    var out = alloc(384 * 8);
+    var mx = (target % 2) * 16;
+    var my = (target / 2) * 16;
+    var i = 0;
+    while (i < 256) { store64(out + (i * 8), dr_frame_get(Mb_Frame, 0, mx + (i & 15), my + (i >> 4))); i = i + 1; }
+    i = 0;
+    while (i < 128) {
+        var cc = 1 + (i >> 6);
+        var j = i & 63;
+        store64(out + ((256 + i) * 8), dr_frame_get(Mb_Frame, cc, (mx >> 1) + (j & 7), (my >> 1) + (j >> 3)));
+        i = i + 1;
+    }
+    var ok = 1;
+    if ((rc != DR_OK) || (kat_digest(out, 384) != digest) || (load64(out) != first)) { ok = 0; }
+    if (load64(out + (383 * 8)) != last) { ok = 0; }
+    dr_fill(Mb_Lv, 0, 400 * 8);
+    return kat_note(ok, "mbkat", modes);
+}
+
+fn test_recon_oom() {
+    # the tables are built once: a failure on either allocation leaves nothing built, and a later call builds them
+    dr_alloc_fail_at(1);
+    assert_eq(h264_recon_init(), DR_ERR_OOM, "the tables' first allocation fails: OOM");
+    dr_alloc_fail_at(2);
+    assert_eq(h264_recon_init(), DR_ERR_OOM, "the scratch's allocation fails: OOM");
+    dr_alloc_fail_at(0);
+    assert_eq(H264_RC_TAB, 0, "nothing built after a failure");
+    assert_eq(h264_recon_init(), DR_OK, "built");
+    assert_eq(h264_recon_init(), DR_OK, "built once");
+    return 0;
+}
+
+fn test_recon_kats() {
+    # h264_intra_ref.py --answers: pred4(hex13, flags, mode, digest, v00, v33)
+    pred4("ffffff00ffffffffffffff0000", 0, 0, -1, 0, 0);
+    pred4("7e50b2cd7a1108cf979302e504", 0, 0, -1, 0, 0);
+    pred4("038b3b35182c1111c5a07d8f34", 1, 0, -1, 0, 0);
+    pred4("a375e1cceb510a9bbef942acf3", 1, 0, -1, 0, 0);
+    pred4("bde11e959fe0ecadfe6cc0aa9b", 2, 0, 1235629604, 225, 159);
+    pred4("ffff00ffff00ff000000ffff00", 2, 0, 263628556, 255, 255);
+    pred4("020f60fcc952eb8d57513417f7", 3, 0, 984021760, 15, 201);
+    pred4("4fd791365668ded817585c9d00", 3, 0, 945663472, 215, 86);
+    pred4("7d7b807b7a7d7a7e807a7e7d7c", 4, 0, -1, 0, 0);
+    pred4("1f1e1f2024212124201e232124", 4, 0, -1, 0, 0);
+    pred4("528ce38b41be5e124ec1fd2994", 5, 0, -1, 0, 0);
+    pred4("70767376757170747074707672", 5, 0, -1, 0, 0);
+    pred4("bfbf50426d2ff72196f058db48", 6, 0, 1864727160, 191, 109);
+    pred4("f790957a38a00427c4ce87c5e6", 6, 0, 1192797716, 144, 56);
+    pred4("929c9c26b86eb6a74cea8985a0", 7, 0, 619904336, 156, 184);
+    pred4("8693e209738a3775674311ab43", 7, 0, 1386522348, 147, 115);
+    pred4("08ae7a53d07905018339c64508", 8, 0, -1, 0, 0);
+    pred4("4344fcdcfd17f83ee4e67fbc4b", 8, 0, -1, 0, 0);
+    pred4("00ff00ff00ff0000ff00ff0000", 9, 0, -1, 0, 0);
+    pred4("02010307040302070705060506", 9, 0, -1, 0, 0);
+    pred4("7d1e3c99dc68450c628d028dfb", 10, 0, 875371532, 30, 220);
+    pred4("a6a3a3a5a2a4a2a7a3a2a2a7a3", 10, 0, 777456892, 163, 162);
+    pred4("b86038fb443110d38f39941f20", 11, 0, 77254412, 96, 68);
+    pred4("b778bcddb860c68c2752e57f39", 11, 0, 2128038404, 120, 184);
+    pred4("9d0ef77d76b94c563bb862fb0d", 12, 0, -1, 0, 0);
+    pred4("0d0a1010100a0e0e0b0d0e0a0d", 12, 0, -1, 0, 0);
+    pred4("b8ca22dd2fbf54b11d7976fe34", 13, 0, -1, 0, 0);
+    pred4("f84c4d5cd7431c0b0f6e0ee21f", 13, 0, -1, 0, 0);
+    pred4("ffff0000ff00ff00ffff00ffff", 14, 0, 192888456, 255, 255);
+    pred4("213fd5a927227d10e7730bd9cd", 14, 0, 1965576792, 63, 39);
+    pred4("004c63c97249f5adc81828417d", 15, 0, 67695240, 76, 114);
+    pred4("c6c9c7c9c8c6c7c5cbcbc7c5c8", 15, 0, 65344508, 201, 200);
+    pred4("ebce8a7c25f092d0436453a122", 0, 1, -1, 0, 0);
+    pred4("0af19a6b72e685444c514a2c60", 0, 1, -1, 0, 0);
+    pred4("d8b44b7a3346368d282577e032", 1, 1, 378325896, 37, 50);
+    pred4("3c35ed3d8b75fa95500860e6af", 1, 1, 560711496, 8, 175);
+    pred4("cf68d87102e8f12c671431ea60", 2, 1, -1, 0, 0);
+    pred4("f724a565d962148381f5f2c2ae", 2, 1, -1, 0, 0);
+    pred4("b984aad63d505fb2885bc7e1fd", 3, 1, 1312894984, 91, 253);
+    pred4("0000000000ffff0000ffff00ff", 3, 1, 647915336, 255, 255);
+    pred4("1da5c7277d668869e42063510d", 4, 1, -1, 0, 0);
+    pred4("00000000ff0000ffff000000ff", 4, 1, -1, 0, 0);
+    pred4("a9a3a6a4a5a5a4a5a6a7a8a4a6", 5, 1, 149794376, 167, 166);
+    pred4("0ff608891b3d73d9fe835b0a62", 5, 1, 1421103752, 131, 98);
+    pred4("7a871a4d5ab87d422dc4df6ac8", 6, 1, -1, 0, 0);
+    pred4("8a3f97967ded3b6b1889f82360", 6, 1, -1, 0, 0);
+    pred4("000000000000ffff0000ff0000", 7, 1, 1675392968, 0, 0);
+    pred4("ace8aedd8b6a419e1b2466bcd2", 7, 1, 1210955272, 36, 210);
+    pred4("e94a5e65dbdedc9affe6e8d1ce", 8, 1, -1, 0, 0);
+    pred4("0000ff00ffff00ffffffffff00", 8, 1, -1, 0, 0);
+    pred4("ff00ff000000ff00ff000000ff", 9, 1, 1698707400, 0, 255);
+    pred4("3beb058ca3b5a08d0a357f83be", 9, 1, 1687143752, 53, 190);
+    pred4("4348570401968dc8b30078b0c7", 10, 1, -1, 0, 0);
+    pred4("75e2bef2110080d4748a673a2c", 10, 1, -1, 0, 0);
+    pred4("1b1c1c1e1e191c181d181c1919", 11, 1, 194984328, 24, 25);
+    pred4("4d19d140da285d970bff2350ad", 11, 1, 1184047048, 255, 173);
+    pred4("7174717174706f727373736f6f", 12, 1, -1, 0, 0);
+    pred4("9909fa80232cd38d8eb3b5653a", 12, 1, -1, 0, 0);
+    pred4("8aa61802b9d942a4b31fdc381f", 13, 1, 1815057544, 31, 31);
+    pred4("6d772a6cae88fb6d8f295d5767", 13, 1, 673653000, 41, 103);
+    pred4("1f1a1be9a891b019e962439ed5", 14, 1, -1, 0, 0);
+    pred4("0000ffffffff00ffff00ff00ff", 14, 1, -1, 0, 0);
+    pred4("53fe8aef7b80e86a9c98059fa2", 15, 1, 420796296, 152, 162);
+    pred4("43434245434543434245464344", 15, 1, 965829768, 69, 68);
+    pred4("0ae62dcbd31743d7a975207dfa", 0, 2, 593031176, 128, 128);
+    pred4("ffff00ff0000000000ff0000ff", 0, 2, 593031176, 128, 128);
+    pred4("a3cf5bb6a3beccbb6c9ade8c59", 1, 2, 1201071880, 151, 151);
+    pred4("ff00ffffffff00ff00ffff00ff", 1, 2, 858001160, 191, 191);
+    pred4("c3c1c8cd8540cd210fa10bd5c8", 2, 2, 926615304, 183, 183);
+    pred4("c1d5832196f5396134dc809d0f", 2, 2, 1632465928, 132, 132);
+    pred4("b04328c88d43575e7979ff3944", 3, 2, 1475528456, 119, 119);
+    pred4("51525050535452515551505453", 3, 2, 1524433416, 82, 82);
+    pred4("2e997a2d7001120290f94df4bc", 4, 2, 593031176, 128, 128);
+    pred4("ecffd94acf0850cb31047b9db6", 4, 2, 593031176, 128, 128);
+    pred4("000000ffffffff00ff00000000", 5, 2, 1690857480, 0, 0);
+    pred4("bfbcbbbcbcbcbebdc1bec0bbbb", 5, 2, 338283784, 189, 189);
+    pred4("989c9c979d999b989b9a989d9d", 6, 2, 93022984, 155, 155);
+    pred4("a1d51bf16992d8df03a1390c48", 6, 2, 161637128, 147, 147);
+    pred4("535a7882f4deff69e8e0f94058", 7, 2, 1201071880, 151, 151);
+    pred4("00ff00ffffff00000000ff00ff", 7, 2, 1132457736, 159, 159);
+    pred4("b7412f23b050420dc1845ede47", 8, 2, 593031176, 128, 128);
+    pred4("2cf9d86f970637785e23423cfa", 8, 2, 593031176, 128, 128);
+    pred4("aeb4b1b3b1b3aeb2b4b3b1afaf", 9, 2, 1514946824, 177, 177);
+    pred4("1d201c1c1c1d1f1e1e201b2020", 9, 2, 82800392, 31, 31);
+    pred4("dedee2e1dde0e0e1dce1dce2e2", 10, 2, 1917145096, 224, 224);
+    pred4("b52970d0b32abfea19993ff6e7", 10, 2, 1338300168, 135, 135);
+    pred4("61c0406d85e50fa1cc9921b25b", 11, 2, 1475528456, 119, 119);
+    pred4("0000ffff00ff00000000ffff00", 11, 2, 593031176, 128, 128);
+    pred4("6b36b12dd81546b5184ea96e09", 12, 2, 593031176, 128, 128);
+    pred4("fd78cb108d9b8effaab21acc54", 12, 2, 593031176, 128, 128);
+    pred4("efecedecebefeae9eee9efece9", 13, 2, 1554365192, 235, 235);
+    pred4("f2488751c02f58233a24e8223f", 13, 2, 641936136, 91, 91);
+    pred4("f1f0edf1eeefecebebeff0ebed", 14, 2, 446316296, 239, 239);
+    pred4("eca0cfa62448c9f97c54f8c303", 14, 2, 2083569160, 142, 142);
+    pred4("00ffffffff0000ffff00ffff00", 15, 2, 858001160, 191, 191);
+    pred4("0000ffff0000ff00ffff000000", 15, 2, 867487752, 96, 96);
+    pred4("e6073456df20e0363a968b7402", 0, 3, -1, 0, 0);
+    pred4("e19e644465e095441af1262f19", 0, 3, -1, 0, 0);
+    pred4("611b84b1d865983079cc8de5a1", 1, 3, -1, 0, 0);
+    pred4("cbcccbcccdcecdcdcbd0cfcbce", 1, 3, -1, 0, 0);
+    pred4("2d94905acdfabee7d3f5e55efd", 2, 3, 799012782, 132, 205);
+    pred4("86c9725476695b6550c55ad84a", 2, 3, 119532934, 128, 118);
+    pred4("80847f7f7f8183838483818381", 3, 3, 896380135, 128, 127);
+    pred4("ffff00ff000000000000ffff00", 3, 3, 489258824, 128, 0);
+    pred4("b09b415a20e140bf9fba043d7b", 4, 3, -1, 0, 0);
+    pred4("121011110e12110e0e0f11120f", 4, 3, -1, 0, 0);
+    pred4("ffff00ff0000ff0000ffff0000", 5, 3, -1, 0, 0);
+    pred4("f2ab9bc30f0fcb58138c7a4d8c", 5, 3, -1, 0, 0);
+    pred4("ae6109457f0681115aff3285d7", 6, 3, 768331719, 46, 127);
+    pred4("7ed658aad75c35e9da008b0445", 6, 3, 1817810238, 140, 215);
+    pred4("dbdddddbdfdddbdbe0dbdde1df", 7, 3, 1038527179, 221, 223);
+    pred4("d9d8ddddd9daddd9d7daddddd9", 7, 3, 1842993860, 220, 217);
+    pred4("f78521f0ac743595dedcf118ea", 8, 3, -1, 0, 0);
+    pred4("ffff00ffffffffff00ff00ffff", 8, 3, -1, 0, 0);
+    pred4("26262528282728262725282327", 9, 3, -1, 0, 0);
+    pred4("60169de58a143f131139e17d86", 9, 3, -1, 0, 0);
+    pred4("b84fd7c643bf2260608bc4eda4", 10, 3, 1809649325, 177, 96);
+    pred4("21f7ffdecd9b79469b02b1000f", 10, 3, 13188297, 245, 134);
+    pred4("3f0b747eda621fea4225b305d1", 11, 3, 1183410550, 92, 108);
+    pred4("5402c7262913a2d2e1f86fbd5f", 11, 3, 1306277438, 110, 221);
+    pred4("1d1f1c191f1f191c1b1e1a1a1d", 12, 3, -1, 0, 0);
+    pred4("ffffffffffffff00ff00ffffff", 12, 3, -1, 0, 0);
+    pred4("ff00ff00ff00000000ffff0000", 13, 3, -1, 0, 0);
+    pred4("a9c526d0e2cb7a35ea82625e30", 13, 3, -1, 0, 0);
+    pred4("ffffff00ffff000000ffffff00", 14, 3, 1077751914, 191, 0);
+    pred4("21124e76b834f4177530a69ef1", 14, 3, 831449283, 73, 94);
+    pred4("5965d4dedc59e20808adb6f339", 15, 3, 1430207586, 187, 8);
+    pred4("00000000ff00ff0000ff00ff00", 15, 3, 1939877896, 0, 0);
+    pred4("b900d33504d5c9af9bea9a8794", 0, 4, -1, 0, 0);
+    pred4("534425544920ac4b22a4c2c012", 0, 4, -1, 0, 0);
+    pred4("b068f81656114e64c7f0ef5eba", 1, 4, -1, 0, 0);
+    pred4("f4bf1f8bd5c7a76cf5d84bb009", 1, 4, -1, 0, 0);
+    pred4("fc6abc16618aec149195f6e918", 2, 4, -1, 0, 0);
+    pred4("00ffffff00ffffff0000000000", 2, 4, -1, 0, 0);
+    pred4("ff0000ffffffffff0000ffffff", 3, 4, -1, 0, 0);
+    pred4("7b4a1767ec2cf526f4504214ed", 3, 4, -1, 0, 0);
+    pred4("ecf1ebedeeeceeedecefecf0eb", 4, 4, -1, 0, 0);
+    pred4("b4b8b6b4b6bab5b8b8b6bab8b6", 4, 4, -1, 0, 0);
+    pred4("06647002f8b05768da2ddb2896", 5, 4, -1, 0, 0);
+    pred4("6b6d6c6a6e6e6f6d6a6c6c696a", 5, 4, -1, 0, 0);
+    pred4("20d8f01bea91272e299b5abb8c", 6, 4, -1, 0, 0);
+    pred4("c0bfc0bec0c1c2c0bdbdc0c0bc", 6, 4, -1, 0, 0);
+    pred4("7db66a5e3cbccf98b9d54966ba", 7, 4, 1250149542, 161, 161);
+    pred4("8ae33ef9d3951d3ccde7902942", 7, 4, 991286410, 184, 184);
+    pred4("94027f107fb18af564f175f884", 8, 4, -1, 0, 0);
+    pred4("c7c8c6cbcccbccc9c7c9c7c6c6", 8, 4, -1, 0, 0);
+    pred4("0ffc4bc173f12698cd4e0338fe", 9, 4, -1, 0, 0);
+    pred4("ff00ffffff000000ffffffffff", 9, 4, -1, 0, 0);
+    pred4("88e6d8fef18a577a76ab1f1076", 10, 4, -1, 0, 0);
+    pred4("585c585b5a5b5b5a5b56595b5b", 10, 4, -1, 0, 0);
+    pred4("4f5d421305abb1f03bd90d0c75", 11, 4, -1, 0, 0);
+    pred4("10f5eb83bc4ad72c3320efa3ef", 11, 4, -1, 0, 0);
+    pred4("1b3625211100c9a13824a03753", 12, 4, -1, 0, 0);
+    pred4("ff00ffffff0000ffff00ffffff", 12, 4, -1, 0, 0);
+    pred4("000000ff00ffff00ff00000000", 13, 4, -1, 0, 0);
+    pred4("0000ff0000ffff000000ff0000", 13, 4, -1, 0, 0);
+    pred4("f7910b722befc85fab3ac316db", 14, 4, -1, 0, 0);
+    pred4("ff0000ff0000ff00ff00ff0000", 14, 4, -1, 0, 0);
+    pred4("b68d2a3e551aa55409b761547e", 15, 4, 519169987, 172, 172);
+    pred4("00ff00ffffffffff00ffffff00", 15, 4, 1204525961, 128, 128);
+    pred4("1a82e34723e2911f3794e007b9", 0, 5, -1, 0, 0);
+    pred4("00ffff0000ffff00ffff00ff00", 0, 5, -1, 0, 0);
+    pred4("e5419377412716f7a4041bde71", 1, 5, -1, 0, 0);
+    pred4("60eda7653fc6ffe2bc21f0ef03", 1, 5, -1, 0, 0);
+    pred4("a8b1391f6ba1117dbbd694652b", 2, 5, -1, 0, 0);
+    pred4("00ffff00ffff00ffff00ff00ff", 2, 5, -1, 0, 0);
+    pred4("4d0147ef6462a8f99248271132", 3, 5, -1, 0, 0);
+    pred4("04e18f95a0cd270556db7f528d", 3, 5, -1, 0, 0);
+    pred4("af5aa12719e199cf0407d60e3c", 4, 5, -1, 0, 0);
+    pred4("d4dad6d7d5d8d4d9d9d5d8d6d9", 4, 5, -1, 0, 0);
+    pred4("ff00000000ffffff00ffffff00", 5, 5, -1, 0, 0);
+    pred4("a9ff20c84cccbbb6c3f956f810", 5, 5, -1, 0, 0);
+    pred4("4ef9509e035122fd98f9083063", 6, 5, -1, 0, 0);
+    pred4("6c6e6c6f706d6e6b6b6f6f716b", 6, 5, -1, 0, 0);
+    pred4("fcf01381212c75a88f22e71d9d", 7, 5, 1998093914, 246, 102);
+    pred4("c5c8c6c8c5c9c7c7c4c6c5cac8", 7, 5, 1064976649, 199, 199);
+    pred4("ff0000ff00ffff00ff00000000", 8, 5, -1, 0, 0);
+    pred4("59f09a494517cec293790733e4", 8, 5, -1, 0, 0);
+    pred4("d0cdcecdd3cfd3d2d3d1d0cfd2", 9, 5, -1, 0, 0);
+    pred4("000000ffffff00ffffffffff00", 9, 5, -1, 0, 0);
+    pred4("3a3a403b3a3e3d403b3c3f3e3f", 10, 5, -1, 0, 0);
+    pred4("bebebfbdbebdbebdbdbec0bdc0", 10, 5, -1, 0, 0);
+    pred4("93e1b56ad9fcaf300ccb4f2a82", 11, 5, -1, 0, 0);
+    pred4("3a38363a373436383536393a37", 11, 5, -1, 0, 0);
+    pred4("cbdbda1828640e19e06776cbf0", 12, 5, -1, 0, 0);
+    pred4("ffffffffffff000000ff000000", 12, 5, -1, 0, 0);
+    pred4("0b4f9689645dde5fd68f780f83", 13, 5, -1, 0, 0);
+    pred4("ffffffff0000ffff000000ff00", 13, 5, -1, 0, 0);
+    pred4("ff71322f353bfebbb493ac57e3", 14, 5, -1, 0, 0);
+    pred4("ada9acaba8a9a8adaca7aaadaa", 14, 5, -1, 0, 0);
+    pred4("e4460a5e16ed359e94cfb45a16", 15, 5, 1293144743, 149, 46);
+    pred4("b295f43403fe5b870203ff0cb8", 15, 5, 809141803, 164, 172);
+    pred4("60412c3ae80c877f45bd2a32f9", 0, 6, -1, 0, 0);
+    pred4("53af5ac23aa589628e92024308", 0, 6, -1, 0, 0);
+    pred4("c3e3d9c9df643cbcd69d7c767b", 1, 6, -1, 0, 0);
+    pred4("2858f27873a0482b590802f282", 1, 6, -1, 0, 0);
+    pred4("6e7ff42004b0bb821590a725cc", 2, 6, -1, 0, 0);
+    pred4("ff0000ff00ffffffff0000ffff", 2, 6, -1, 0, 0);
+    pred4("35333836383236333435363733", 3, 6, -1, 0, 0);
+    pred4("bababbbbbbbbbfbebabcbdbeb9", 3, 6, -1, 0, 0);
+    pred4("0000ff00ff0000ffff00ff0000", 4, 6, -1, 0, 0);
+    pred4("966fc97170857b6778e9bd2781", 4, 6, -1, 0, 0);
+    pred4("d50aae5225d1bf0a48a16db320", 5, 6, -1, 0, 0);
+    pred4("00ff00ffffff0000ffffff0000", 5, 6, -1, 0, 0);
+    pred4("4d2c020e568a5f913efd0d1771", 6, 6, -1, 0, 0);
+    pred4("a1a1a1a1a1a1a39da29da29f9e", 6, 6, -1, 0, 0);
+    pred4("00ffffffff0000ff00000000ff", 7, 6, 100059240, 0, 0);
+    pred4("e4ab589f9eb20d2c54def56ffb", 7, 6, 350482229, 225, 206);
+    pred4("0909fccae2335dd8ff30461af3", 8, 6, -1, 0, 0);
+    pred4("ff000000ffffffffffffff0000", 8, 6, -1, 0, 0);
+    pred4("59bae9864d5e8a6fa7d1ccf8fc", 9, 6, -1, 0, 0);
+    pred4("464ed31def21b6dba2320c7360", 9, 6, -1, 0, 0);
+    pred4("5724a744394c312c008bed1f42", 10, 6, -1, 0, 0);
+    pred4("8779821894e5f894ab59f45a97", 10, 6, -1, 0, 0);
+    pred4("6887551b5e949c23faafafd58d", 11, 6, -1, 0, 0);
+    pred4("ffffff0000ff00ffff00ff0000", 11, 6, -1, 0, 0);
+    pred4("d6df4411d34dd1c3c8ac275c27", 12, 6, -1, 0, 0);
+    pred4("1515161516161b151815181a15", 12, 6, -1, 0, 0);
+    pred4("babbbdc0bfbebcbdc0bbbcbfbf", 13, 6, -1, 0, 0);
+    pred4("a31896a975994e8bd745e5a8bb", 13, 6, -1, 0, 0);
+    pred4("ffff00ff00ffffff00ff00ffff", 14, 6, -1, 0, 0);
+    pred4("6050ff177641e8f126099f56bf", 14, 6, -1, 0, 0);
+    pred4("34227f3203df2f6f9843f54d12", 15, 6, 441763233, 60, 159);
+    pred4("7a78a40d5e21489d11c3ee8aa8", 15, 6, 1847484901, 159, 202);
+    pred4("32098d8131077afda94398ec81", 0, 7, -1, 0, 0);
+    pred4("7a6a05d191dfa89e1dcd06db40", 0, 7, -1, 0, 0);
+    pred4("f47b420a765194291eefbf339c", 1, 7, -1, 0, 0);
+    pred4("00ff000000ff00ffffffffff00", 1, 7, -1, 0, 0);
+    pred4("b6babab5b5b9b8b6b5b5bbb5bb", 2, 7, 2029755487, 186, 181);
+    pred4("ffffffff00ff00ff00ffff0000", 2, 7, 1161464970, 255, 0);
+    pred4("05090606090a080a0a09040a05", 3, 7, 1160504075, 8, 9);
+    pred4("00ff00000000ff00ff00000000", 3, 7, 438351688, 128, 0);
+    pred4("c139187a601443402ff02eacc5", 4, 7, -1, 0, 0);
+    pred4("ffff0000ffff00ff0000ffff00", 4, 7, -1, 0, 0);
+    pred4("ff00ffffffff0000000000ffff", 5, 7, -1, 0, 0);
+    pred4("d9261759797dd41f76e966a8e2", 5, 7, -1, 0, 0);
+    pred4("ff00ffffff0000ffff000000ff", 6, 7, 1051059623, 128, 255);
+    pred4("6d639cb090f7166690db28d0b3", 6, 7, 1524951893, 128, 144);
+    pred4("44e9abb12fc5d33be60698086d", 7, 7, 77978880, 202, 47);
+    pred4("a9a9a6a8a9a6aaa8a6a9a7aba8", 7, 7, 1427094283, 168, 169);
+    pred4("ffffffff0000ff0000ffff0000", 8, 7, -1, 0, 0);
+    pred4("038d437fe337d05923a7f66be8", 8, 7, -1, 0, 0);
+    pred4("b4826a7153e254d687197046bc", 9, 7, -1, 0, 0);
+    pred4("f1410207ec9d44625b7f168645", 9, 7, -1, 0, 0);
+    pred4("48494a4a464a4849474a484b46", 10, 7, 1060215430, 74, 73);
+    pred4("ffffff00ff0000000000000000", 10, 7, 1464216330, 255, 0);
+    pred4("a80e374f0c9468feb5d701b1bb", 11, 7, 2144631081, 35, 153);
+    pred4("3ac0aff7dbbb0ebe0d2d6fa708", 11, 7, 133287381, 184, 101);
+    pred4("bf8435345e060c18303cc90987", 12, 7, -1, 0, 0);
+    pred4("00ff00000000ff00ff0000ffff", 12, 7, -1, 0, 0);
+    pred4("a9d36a7c083cad14bea8f68fcf", 13, 7, -1, 0, 0);
+    pred4("e963d0c34f8b2a6cc443bd66ee", 13, 7, -1, 0, 0);
+    pred4("000000ff0000ff0000ffffff00", 14, 7, 781719752, 0, 128);
+    pred4("0000ff0000ffffffffffff0000", 14, 7, 2038727270, 128, 255);
+    pred4("55922113fdf63e70aa913f1f77", 15, 7, 444993223, 90, 121);
+    pred4("000000ffff00ff00ff00000000", 15, 7, 2075621352, 0, 128);
+    pred4("0000ff000000ff00ff0000ffff", 0, 8, -1, 0, 0);
+    pred4("7e22256d2d6944dbeecf60b73e", 0, 8, -1, 0, 0);
+    pred4("801af2d44a9d6c1a1e95d8d779", 1, 8, 1592569402, 183, 121);
+    pred4("ffffff00ff0000000000ffffff", 1, 8, 875867431, 128, 255);
+    pred4("75bf54137cac4bb576c0b9e933", 2, 8, -1, 0, 0);
+    pred4("e5ca74bd2e6dfe273907bbb2a9", 2, 8, -1, 0, 0);
+    pred4("948120a58513c94c0423f07411", 3, 8, 908086042, 138, 17);
+    pred4("ea38815209077c0590169741fb", 3, 8, 452156322, 87, 251);
+    pred4("3c581cf85fe8fb6c392c2c380f", 4, 8, -1, 0, 0);
+    pred4("91bc733591620cbd402c145d87", 4, 8, -1, 0, 0);
+    pred4("fffffffefefffdfcfefcfffdff", 5, 8, 232603818, 254, 255);
+    pred4("cc6d151c816d6ea50314955847", 5, 8, 879747303, 85, 71);
+    pred4("a58c10ff36804c01dbcc72a82e", 6, 8, -1, 0, 0);
+    pred4("21803dcc3a896ac8f3c565f079", 6, 8, -1, 0, 0);
+    pred4("ffff00ff00ff00ff00000000ff", 7, 8, 746569318, 0, 255);
+    pred4("0e100f0b0c0b0e0e0f0d0f0c0d", 7, 8, 320853030, 14, 13);
+    pred4("000000000000ff00ff00ffffff", 8, 8, -1, 0, 0);
+    pred4("89c41f1599b5ab0ee010e686c7", 8, 8, -1, 0, 0);
+    pred4("76e776fb108ea5d0fba7d05454", 9, 8, 965290549, 188, 84);
+    pred4("56c0796f5077cd93920a004bcc", 9, 8, 2108380702, 5, 204);
+    pred4("ff00ff00000000000000000000", 10, 8, -1, 0, 0);
+    pred4("7c827e7d7d827d807c7e7f817c", 10, 8, -1, 0, 0);
+    pred4("00ff0000ffffff00ffff00ffff", 11, 8, 1595877030, 128, 255);
+    pred4("2ce30f110e26919d56c1e4596b", 11, 8, 2024555642, 211, 107);
+    pred4("655303a911f3a377a5f7490036", 12, 8, -1, 0, 0);
+    pred4("b457730f681ad438d2d4dfcafc", 12, 8, -1, 0, 0);
+    pred4("74737171746e6f727371706e74", 13, 8, 1648463149, 113, 116);
+    pred4("01d61b05e3ab3609bf6fa3b8ca", 13, 8, 698714070, 137, 202);
+    pred4("a6d511d55f5359585446519734", 14, 8, -1, 0, 0);
+    pred4("14171516121418131216161317", 14, 8, -1, 0, 0);
+    pred4("ffff00ff0000ff00ff00ffffff", 15, 8, 875867431, 128, 255);
+    pred4("ae6dc145bd3817d5ce64da3aa4", 15, 8, 1689683386, 159, 164);
+    # pred16(hex33, flags, mode, digest, v00, v_15_15): p[ -1, -1 ], p[ 0..15, -1 ], p[ -1, 0..15 ]
+    pred16("00ffff00ffffff0000ff00ff000000000000ffffff00ffffffffffff0000ff00ff", 0, 0, -1, 0, 0);
+    pred16("d9325ca3173374d667e1afc3d5a2bf2a91f674233a9867ad50ad30cc5d7fbd27dd", 0, 0, -1, 0, 0);
+    pred16("79f2d16feecb2fec7dc5d88bd5781adb55fb1ca13b1fc86afbd3965f01d1b6c241", 0, 0, -1, 0, 0);
+    pred16("ff00ff00ffff00ffffff00000000ffffff0000ff0000ff000000ff00000000ffff", 1, 0, -1, 0, 0);
+    pred16("130eedfb7528da5609d80f0f8506b18f1d9db6b850534f2bed1acb9d81e1d0c462", 1, 0, -1, 0, 0);
+    pred16("568d291449f0cae26a64179731a8006e318c17aebf24cf34d9be305a0b71a4e3fd", 1, 0, -1, 0, 0);
+    pred16("52055eb9b5371dfc821006d9e170385c5f7119338e8cf0e6be06957e6f6b31ba87", 2, 0, 1375602976, 5, 95);
+    pred16("6fb5b01466957df7e88ab538dad7bf106e1a63c77c08219d1d2d6234454a7989f7", 2, 0, 1519360016, 181, 110);
+    pred16("7981ea0d273a8b9437d0a740cd07fc415ea31862811ebb8d3b8e9fd64b1c159a9c", 2, 0, 2068092752, 129, 94);
+    pred16("f6b607aed8f2241e9f7219e1626dc22ee0ede32a23a719cd0be7094d747b82cef9", 3, 0, 1014715984, 182, 224);
+    pred16("4a0a79a94f140bc6b840869eea00e429e6fd87d3523113c437e9f8f041097b5a41", 3, 0, 202146704, 10, 230);
+    pred16("0332c2680d8fca2cd8e5948e317a8c740fb30b16a5ffd0eaffc6a07fbfb5fffe1a", 3, 0, 1179153968, 50, 15);
+    pred16("00ff00ffff00ffffffffff00ff00ffff0000ff000000ffffffffffffffffffffff", 4, 0, -1, 0, 0);
+    pred16("974566513e8c8fc6168a325ce1bfc25d8622559f303cfd42c5feafe31aa43dfdaf", 4, 0, -1, 0, 0);
+    pred16("03f8ee3028ed9ad9dc93997d15052ae8674761e06bf5e902ec8dfd7696070214b8", 4, 0, -1, 0, 0);
+    pred16("ff0000ff0000ff00ffffff00ff00ff00ff00ff0000ffff0000ffff00000000ffff", 5, 0, -1, 0, 0);
+    pred16("000000ff000000000000000000ffffff000000000000000000ffff00000000ff00", 5, 0, -1, 0, 0);
+    pred16("9f454b047f5dc362515f5bbb902a628790c648680a37f9f97cba7e30b675ea60b6", 5, 0, -1, 0, 0);
+    pred16("af7085404719191021a4d665dae7ea9fd094add7593f0554306f517637fb8d1d51", 6, 0, 748376320, 112, 208);
+    pred16("24bcd7ee95a48e9b162ed25e08df87a538c2ded0ea3a796a6737728bf80330b05c", 6, 0, 1984326016, 188, 56);
+    pred16("373435373734373238343733333835323537373633373733343337333332323536", 6, 0, 566576464, 52, 53);
+    pred16("1a88e9b900d74c82d7c95a859c2f2d243cf3ec687315eb3dcb99dd2f4106618b13", 7, 0, 34731392, 136, 60);
+    pred16("b7f666565b73b0417956d6a53d99778b470aa71c7b05415883abef958604d111be", 7, 0, 63243328, 246, 71);
+    pred16("f9a160eef7774000c364d7cc80ce9c74f6dbc2c67b7d39f0442e9353b4f748d377", 7, 0, 1656590640, 161, 246);
+    pred16("0000ff00ffffff0000ff00000000ffffffff000000ff00ffff00ffffff00000000", 0, 1, -1, 0, 0);
+    pred16("5ed70822fb2a3688b723887ae26975e6947c7dd7798802124b786be85221a62317", 0, 1, -1, 0, 0);
+    pred16("ff0000000000ff00ffff000000ffff00ff0000ff00ffffff0000ffffff000000ff", 0, 1, -1, 0, 0);
+    pred16("1ec06316995e629a366a76f0b67d8e897ce432ef50f9fb4f251f0f37c0ed37783c", 1, 1, 1909717632, 228, 60);
+    pred16("150ba0bc309bfc7210668c4561eef492dd47e2eac508e91dfa4221504389a6065c", 1, 1, 1401964416, 71, 92);
+    pred16("ff00ffffffffffff00ffffff000000000000ffff00ffffffffffffffffffffffff", 1, 1, 1938764416, 0, 255);
+    pred16("f3931675bba6514d2c211013e0e79776190225fc6694041928faf4ca817c8d33ac", 2, 1, -1, 0, 0);
+    pred16("5503c496e05e3f64d85fead478df61a38d4243013cc629749ca427e9993bef5cdc", 2, 1, -1, 0, 0);
+    pred16("00000000ff00ffff00ffffffff0000ff00000000ffff00ffffff00ffff0000ff00", 2, 1, -1, 0, 0);
+    pred16("ea06f271f77bd5f35d63aa181d1c3cdfd24212207c1969ae6cc46d50c8e17c26a0", 3, 1, 2120022144, 66, 160);
+    pred16("2e3ed456442ce42360b14092da4567900cb7d5f7b0fb58d6ae0a8b149bbed18a4e", 3, 1, 1641174400, 183, 78);
+    pred16("94a0ad5a24aecbd226d827d25395ee6a661b3c114543bfa006b392cb4839e5c8c8", 3, 1, 203209600, 27, 200);
+    pred16("98a557e5934bfa9f55ab544eadf090eef60893badd0a191d035f4054051cf1b2ea", 4, 1, -1, 0, 0);
+    pred16("ff00ff00ff0000ffffff00ff00000000ffff00ffff00ffff0000ff000000ffffff", 4, 1, -1, 0, 0);
+    pred16("cd3501a5a15c2f3917fb8e8b3af67226cb4066f6b7b5a5cc3520feff4680906ac7", 4, 1, -1, 0, 0);
+    pred16("56234670e383a6463becb48d808ce12324dedbda3e46044370c548969ce1b5eba9", 5, 1, 348264320, 222, 169);
+    pred16("5df17c52bb1e9f8e9185f7a87f5f0eb2afc180beac599363efbbf015a7bea1c85d", 5, 1, 1644778624, 193, 93);
+    pred16("cedfc016cf6f1f134d34719cce8fe407d3379de5da46ad3924ebd273ce064d62ed", 5, 1, 1612243840, 55, 237);
+    pred16("00ff00ffffffffffffff00ffffff00ff00ffffffff00ffffff0000ff000000ffff", 6, 1, -1, 0, 0);
+    pred16("5b7b3f89961377d5ab8b7942ea8c51c74bc654c445e6dc0dbc1800abb41c3c7191", 6, 1, -1, 0, 0);
+    pred16("37d5b2758c17cc9a63e19d153421a4aaf913bb778da49ba609f2c5bed67c8b2e7c", 6, 1, -1, 0, 0);
+    pred16("141011161012161410141113131013111116131515121315151216151216121114", 7, 1, 839253632, 22, 20);
+    pred16("cb53156c589c39aed9b50d9acb2c17f89f5793cf90346c28fd117fd65447509d7e", 7, 1, 1578220160, 87, 126);
+    pred16("906c1f8d6c12aeed3c14ae97cad62e8202fd4c9e0157104926317f9ceb1522c423", 7, 1, 2063102848, 253, 35);
+    pred16("0000000000000000ffff0000ff00ffffffffffff000000000000ffff0000ffff00", 0, 2, 201785472, 128, 128);
+    pred16("6c6332ab45ed9a8418d3e9462161944f5985694843e5d3e25635fd2c91dda92802", 0, 2, 201785472, 128, 128);
+    pred16("78380e88a0f1eb7343971aa4f315570587c40b51fa78d1feb383fe62a8ca965c1b", 0, 2, 201785472, 128, 128);
+    pred16("ec2635503cdd281b4af90286291a48c19fabbf4dea371e71dda04de5bc533e9011", 1, 2, 201785472, 128, 128);
+    pred16("9e680909d7fec4a40f4f87ee917163b56cd3d8e4216772a8990818de0e7fbc08b9", 1, 2, 241225856, 125, 125);
+    pred16("1fd31fb10511504e1f165325a3f053a0b850d771a6b916763d91f0fc312a93a74a", 1, 2, 1607147648, 130, 130);
+    pred16("0e4fd3d36645339e322e6c9856cb3fa9aa523059d5ade2b9e600eab1951890834c", 2, 2, 1725468800, 121, 121);
+    pred16("00ff00ff000000ff00000000ffff00ff0000000000ffff0000ffff00ff00000000", 2, 2, 1338310784, 96, 96);
+    pred16("00000000ff000000ff0000000000000000ff0000ff00ff000000ffff00ff00ff00", 2, 2, 1463877760, 32, 32);
+    pred16("0000000000ffffff00ff00ffff00ff0000ff0000000000ff00ff00000000000000", 3, 2, 832831616, 80, 80);
+    pred16("00ff0000ff0000ffff00ffffff0000ffffff00ff000000000000ffffffff0000ff", 3, 2, 201785472, 128, 128);
+    pred16("f05ae0b96b15d7fb3fb3aead02f787a32de4ce7e6b05b3ed53881a3b1e0374cfc2", 3, 2, 865026176, 132, 132);
+    pred16("ff000000ffff000000ff00ffff0000ff00ffffffffffffff00ff00ffffff00ff00", 4, 2, 201785472, 128, 128);
+    pred16("2cc5a99f552c26961907773f54aa6a22e6096c95d1de9389e486463c875540f44d", 4, 2, 201785472, 128, 128);
+    pred16("0000ffff00ffff000000ff00ff00ff00ffffff00ff0000ffffff00ff00ff00ffff", 4, 2, 201785472, 128, 128);
+    pred16("bc7cc0a2627a049c10aa6d1f3027f01b22d712ba75b96ba7fcd68a328943e44060", 5, 2, 44023936, 140, 140);
+    pred16("ffffff00ffffff00ffffffff00000000ff00ffff0000ffff0000ff00ff00000000", 5, 2, 1338310784, 96, 96);
+    pred16("ffff00ffff00ffffff00ff00ff00ffffff00ff000000ffffffffff00ff00ffffff", 5, 2, 510062720, 159, 159);
+    pred16("214f0d5956dc20861aea8d4e229ff504b25254768ecd18b46a90c2dd93f52183b0", 6, 2, 438427776, 110, 110);
+    pred16("acaaaaaaa7a8a6a8a8aaaba7a9abaaa9aba7a7abaaa8a6aaaaaca6a7a7a9aaa6a9", 6, 2, 1094422656, 169, 169);
+    pred16("878889898885898687858987898888868784878685888387868484898683878785", 6, 2, 1528266880, 136, 136);
+    pred16("5d6385ba52ad3d4d29e3030f8ed53dd4d4130c56dfe1fde84357cd0f209b2fcbe3", 7, 2, 943906944, 126, 126);
+    pred16("3c9c2a039d27ca80a4a1fef025e5a25f5d4042706047e3638758b9e52d37253a4a", 7, 2, 320106624, 119, 119);
+    pred16("a6b4a72e0aef21c64020e0bd714f809b2aee55c3d87505882b1b9b80f6695cdd31", 7, 2, 1686028416, 124, 124);
+    pred16("532cfbb6cbfa75a20290d3963ed73279eae5eef33afb205c32f1e7ee512fd95a6c", 0, 3, -1, 0, 0);
+    pred16("8fb0c2c53fab0e0d34bed46d7c80caedf82b49165210478faa93bdf09821f231a9", 0, 3, -1, 0, 0);
+    pred16("32d10899eec69649f9345a9be74c9285d241298e04232d8fe8a6aadd454645328f", 0, 3, -1, 0, 0);
+    pred16("9d5ad19ae1ef5a234e309b5cf1a80480deb875c1239f3ab5a713bb2e2eb3c36b23", 1, 3, -1, 0, 0);
+    pred16("cb541da6cf124db51aab892639128bc99055abb97b154a73202d9e6ec9e71c6dee", 1, 3, -1, 0, 0);
+    pred16("00ff00ff00ffffffffff00ffff00ffffff00000000ffff0000000000ff00ff0000", 1, 3, -1, 0, 0);
+    pred16("a7995e5f102f6235a1a287babf0e8479f619e2caf39ab00398660882c356812195", 2, 3, -1, 0, 0);
+    pred16("0000ff000000ff00ffffffffff00ffffffff000000ff0000ff00ffff0000ffff00", 2, 3, -1, 0, 0);
+    pred16("6e3a3ba42c1ff4f361383d2a185cd2e4325cf7fa2145d9a90c05d631c54c9d74cc", 2, 3, -1, 0, 0);
+    pred16("ffffff00ffff00ffffffff000000ffffffffffff00ffffff00000000ff00ff0000", 3, 3, -1, 0, 0);
+    pred16("7a05fa871ee02b6df4d78e51393e229c49ed0f6a32c8d1da2f0829c707d44128c6", 3, 3, -1, 0, 0);
+    pred16("c7d0d76cbfc183e87f68782002712252c4631563d4d40577fb1ae0d95d18eed193", 3, 3, -1, 0, 0);
+    pred16("07346d1e5031dd7e84003863f0d85a7bfecf8d152f21223fb514ed2d99ad2668f9", 4, 3, -1, 0, 0);
+    pred16("0b0b0a0d0e0c0f0a100e0e100e0d100b0e0c0d0e0c0f0a0a0a100d0d0b0d100d0e", 4, 3, -1, 0, 0);
+    pred16("ffffffffffff00ffff00ffffffffff0000ffff0000ffffffff0000ff0000ffffff", 4, 3, -1, 0, 0);
+    pred16("e61187bf23e0c247cbe3e5ba208a80050f6b0487592477dc61ac2c36e9f92c5585", 5, 3, -1, 0, 0);
+    pred16("0000ffffff0000ffffff00ffff00ffff00000000000000ffff00ffff00ffffff00", 5, 3, -1, 0, 0);
+    pred16("92eda82cac9eb8f0ecb3f4beb506697e4f4a917102379d580749ec2be281e8c373", 5, 3, -1, 0, 0);
+    pred16("2f5e4af36d531d107e786564500ea1b72795f11a0601bbf3fea54a493556259293", 6, 3, -1, 0, 0);
+    pred16("00ffffffff00ffffffff00ffffffff0000ffffff0000ffffff00ff0000000000ff", 6, 3, -1, 0, 0);
+    pred16("e62e5b724e4911411a8139b2a01e568bd45b817bff7993e376be86be73070f7605", 6, 3, -1, 0, 0);
+    pred16("cf4238a0320fab74221cc241f61a6b66baeaafc33f7c38c909385540526800a169", 7, 3, 1418180416, 187, 99);
+    pred16("ff0000ffffff00ffff0000ff000000000000ff00ffffffffffff0000ff00ffffff", 7, 3, 197598440, 197, 48);
+    pred16("08637b1856dee925657544d082c62e64e6e1300dc169cfe7f1451fae0694c3656e", 7, 3, 1322175496, 127, 219);
+    # predc(hex17, flags, mode, digest, v00, v77): p[ -1, -1 ], p[ 0..7, -1 ], p[ -1, 0..7 ]
+    predc("f3fcf96a702f49e3992b83c7b1c181bd3b", 0, 0, 1424605216, 128, 128);
+    predc("5755565258585457575452585555585854", 0, 0, 1424605216, 128, 128);
+    predc("e21cb9505ec8e5a09161a7c32b4f1f82ca", 0, 0, 1424605216, 128, 128);
+    predc("9b86d4e354014f81c38ff2cb859161c5d9", 1, 0, 698380320, 180, 164);
+    predc("b533d6991b01f08840ff7135f304649bbe", 1, 0, 1137667104, 166, 112);
+    predc("4c4f494a4a4d4b4f4d4e4b4d4a4b4d4c49", 1, 0, 1813425696, 76, 75);
+    predc("fa30dc100ce62f1715e2a89a1d5f0bb454", 2, 0, 1659532320, 74, 80);
+    predc("056e0d52abd630d2279536ab31c26d74ba", 2, 0, 838466592, 94, 128);
+    predc("000000ffff00ffffff00ff00000000ffff", 2, 0, 841842208, 128, 191);
+    predc("f3a8b30ff52f171739db3c0f15b2222013", 3, 0, 1145040672, 115, 52);
+    predc("00db4827d3f199c9ac4e0af6b2120b2822", 3, 0, 1617865504, 132, 109);
+    predc("7875737873767374757473767577777376", 3, 0, 1198257440, 117, 117);
+    predc("922ae4c3df96d37f6919b00128813fa944", 4, 0, 1424605216, 128, 128);
+    predc("167420ceaf8eac76e6d508037395974308", 4, 0, 1424605216, 128, 128);
+    predc("8b908d91908f8f90908b8e8c908c8d8e8d", 4, 0, 1424605216, 128, 128);
+    predc("42134d78a250d08af4ff85816216de606e", 5, 0, 1101305376, 154, 113);
+    predc("631f8f9f8c7fb4173ecfbdb7195321493e", 5, 0, 1958145056, 151, 63);
+    predc("bcbcbbb8bcbcb7b9b9bcb9b9b9b9bbbabb", 5, 0, 1226287136, 186, 186);
+    predc("b6d70900fcc4d9a7f124d41d6706c14f4f", 6, 0, 830883872, 119, 205);
+    predc("b4f9b13d5972cc96f1648606f07a9eeefc", 6, 0, 1794572832, 144, 177);
+    predc("d32de3f0e5cb9fabe9a4b304744e932d46", 6, 0, 115896864, 185, 192);
+    predc("447886928a5d8a43a58648974f45376d58", 7, 0, 716726304, 122, 98);
+    predc("176af7422d316c00312a8119e667a75577", 7, 0, 302763808, 111, 85);
+    predc("57c2770a5851b0bbc781cd362095b7c47a", 7, 0, 15060512, 104, 162);
+    predc("8df4a3753c937a4cb2c37d337a11309f17", 0, 1, -1, 0, 0);
+    predc("ae16f29c6d4dee6dab44f79f8a7992e8b1", 0, 1, -1, 0, 0);
+    predc("0708040707080804050708020704050702", 0, 1, -1, 0, 0);
+    predc("f1b22f40576589815f800fb87be2a13d09", 1, 1, 2146366880, 128, 9);
+    predc("b1da444ddd9eb3e0db9fc1c2c0efa0aea4", 1, 1, 1315246496, 159, 164);
+    predc("54534e4f4e54504e534e544f514e505053", 1, 1, 1009250720, 78, 83);
+    predc("e501af4b4ab522bf39cc07ee60af13030d", 2, 1, -1, 0, 0);
+    predc("1340948935a7a794d20ff63c6516a87115", 2, 1, -1, 0, 0);
+    predc("3337393639353538343336333835343734", 2, 1, -1, 0, 0);
+    predc("562345a2d7c5caed14a0013c9fe3b66135", 3, 1, 791709088, 160, 53);
+    predc("124e19a670de8c5694f13dee3318a2b761", 3, 1, 1803657376, 241, 97);
+    predc("01f27fbb473f1df2f56dd6a4f733218c29", 3, 1, 2005951392, 109, 41);
+    predc("e182da7146f05df8406e16e992cc386a9b", 4, 1, -1, 0, 0);
+    predc("892a16adde24db660fedcf75e71cc77f8b", 4, 1, -1, 0, 0);
+    predc("1417191916151616171414151913191814", 4, 1, -1, 0, 0);
+    predc("3c3d403e3d3e3d3e3b403b3d3c3b3b3b3c", 5, 1, 45023392, 64, 60);
+    predc("f84fa4222b44b180f077a52c09eb312c38", 5, 1, 1201010848, 119, 56);
+    predc("eb93110ef5794b6b04384796d7e7e15dc3", 5, 1, 1589013024, 56, 195);
+    predc("daaa9b39e1d6ba34ba1a0b8c0e836cbf2f", 6, 1, -1, 0, 0);
+    predc("a879cfa04dd4cf254236b3c7db92f3e628", 6, 1, -1, 0, 0);
+    predc("1b50e916cbfb2f2d50a20afdf8b25086d8", 6, 1, -1, 0, 0);
+    predc("75207db461e2b07cc6cf1926145bbf50d3", 7, 1, 107388832, 207, 211);
+    predc("779ca67b98996ef25e630117f70879c595", 7, 1, 2115335840, 99, 149);
+    predc("ea5d33f62f5edb0925f28c576ba5c76ff6", 7, 1, 2034342048, 242, 246);
+    predc("b2284ed1ba34bc514a841b2dffc9bebfcd", 0, 2, -1, 0, 0);
+    predc("00ff00ff000000000000ff00ff0000ff00", 0, 2, -1, 0, 0);
+    predc("f5aa14d8699f5937f89ce20eaff753e4b5", 0, 2, -1, 0, 0);
+    predc("c1c0c0c5c6c4c6c1c5c3c1c1c4c1c3c4c1", 1, 2, -1, 0, 0);
+    predc("7bb169f3e3396394c46608809ff15359b3", 1, 2, -1, 0, 0);
+    predc("7571727777777673767775767375717575", 1, 2, -1, 0, 0);
+    predc("2097c385b47b7aec04a63dc329e6e017f5", 2, 2, 317465776, 151, 4);
+    predc("218a1ccbfa98888b255e0b5f9a6d94f5b1", 2, 2, 1163310712, 138, 37);
+    predc("4a1e9a5b3bad07fed2e24dea284a4e033b", 2, 2, 777301104, 30, 210);
+    predc("a9a01d8a074c84226d27124daef6fdd888", 3, 2, 1919530504, 160, 109);
+    predc("06f422faac3212bd595b89f1539e636649", 3, 2, 1355392000, 244, 89);
+    predc("f4b1e07240f29b315e7c93c4e2c753a98f", 3, 2, 363498680, 177, 94);
+    predc("2f8dbc9ee6db43d9d90e3f72a0d0e72cba", 4, 2, -1, 0, 0);
+    predc("e4f34a724c37787e4d5938ac813a05ee71", 4, 2, -1, 0, 0);
+    predc("9f2700d89380626a92536cf742a7811bd8", 4, 2, -1, 0, 0);
+    predc("d72f01758f3db460b8fa4314376d054259", 5, 2, -1, 0, 0);
+    predc("ff00ffffffff00000000ff0000ff000000", 5, 2, -1, 0, 0);
+    predc("6c4a51fefc12a3e073254b0d860a5de57a", 5, 2, -1, 0, 0);
+    predc("000000ffffffff000000ffff00ffff00ff", 6, 2, 1864728096, 0, 0);
+    predc("198e1cdbeb312476ed85b73eed2e713c7c", 6, 2, 606393952, 142, 237);
+    predc("4f33bef9c735c869568211c00ab53269d1", 6, 2, 778499304, 51, 86);
+    predc("33cd8df4e4f1ac928adc4cad213e405fbf", 7, 2, 288724280, 205, 138);
+    predc("034ac84fe0646858634446f0943ddb726e", 7, 2, 969152016, 74, 99);
+    predc("191c1a181b1b1c1d1d181a18191a1a1e18", 7, 2, 1977635376, 28, 29);
+    predc("1110b452d4fc0219d8422b3dccd24a5417", 0, 3, -1, 0, 0);
+    predc("f17793f780c51246348e2480a1a28e6aa8", 0, 3, -1, 0, 0);
+    predc("7b380eea8d0436ebdab69f04b1949cd8dc", 0, 3, -1, 0, 0);
+    predc("24760ab05ee61eb25724ed57ac9e5b1238", 1, 3, -1, 0, 0);
+    predc("5fd1abc65fc551ec36c5b938dcc6a79920", 1, 3, -1, 0, 0);
+    predc("1f12030ea1dc575a7533662f9576e397b4", 1, 3, -1, 0, 0);
+    predc("ff0000ff00ff00ff0000ff00ff00ffffff", 2, 3, -1, 0, 0);
+    predc("2c4ed006aeabf03983056093b2b3efbfd9", 2, 3, -1, 0, 0);
+    predc("8dc020f3c4a9d71ded4bcc68f0dcd35393", 2, 3, -1, 0, 0);
+    predc("dadcdbdbdadad8d7dbd9dcd9dcdddad9db", 3, 3, -1, 0, 0);
+    predc("79e3e8c9370be123a088d05b394af8c216", 3, 3, -1, 0, 0);
+    predc("7372726e716e726f71716e717073707170", 3, 3, -1, 0, 0);
+    predc("c5720894b8fbd18a9848acbe25e6e701cd", 4, 3, -1, 0, 0);
+    predc("0000000000ffff0000ff00ffff00ff0000", 4, 3, -1, 0, 0);
+    predc("8d114ed96aea57ccd9c51a2fbac47e7fcd", 4, 3, -1, 0, 0);
+    predc("c757fd9f47934cae3a6020fed41063bc48", 5, 3, -1, 0, 0);
+    predc("5cf25364d7eab52d6be29cd6e821459393", 5, 3, -1, 0, 0);
+    predc("000000ffff0000ff0000ff00000000ff00", 5, 3, -1, 0, 0);
+    predc("9b4744f0f424f2dc86c6e13772ad7e1633", 6, 3, -1, 0, 0);
+    predc("3f3e3f3f3e3e423e3f3d40434242403d42", 6, 3, -1, 0, 0);
+    predc("977148b552247041877b45413c0b823ef3", 6, 3, -1, 0, 0);
+    predc("79d0859708335f1c496207d9484751987f", 7, 3, 890837120, 136, 52);
+    predc("552d685c4ece5d2ea8995625da2179aac5", 7, 3, 1796989508, 133, 248);
+    predc("ff00ffffff00ffff00ff00ff0000ffff00", 7, 3, 763105589, 63, 0);
+    # resid(hex16x16, qP, bypass, digest, r00, r33): 16 levels in scan order -> r[ i ][ j ]
+    resid("0000000000000000000000000000000000000000000000000021000000000000", 0, 0, 1596054024, 4, 4);
+    resid("007d000000020000000000000000000006790000ffe900000000000000020000", 1, 0, 2129657768, 381, -345);
+    resid("00000000000000020000fffdfffd000000ae0001ffff0000fe920002ffff0349", 2, 0, 1122833424, 52, -35);
+    resid("00000000ffff0000ffff00000002fef100000000000100000000000000000000", 3, 0, 1275653056, -76, 76);
+    resid("000000000000ffff000000000018ffeefffd0002000100000000000000000001", 4, 0, 1014001838, -2, 3);
+    resid("00010000000000000000000000000000000203600000fff60000fffc00000000", 5, 0, 1687295559, 153, -158);
+    resid("00000001000000000000fffd0000000200000000000000000000000000010000", 6, 0, 1842048520, 0, -2);
+    resid("00040000000000000000011b0000000000000000000000000000000000000000", 7, 0, 2102477960, 99, 99);
+    resid("0000000007b4fff80000f9c30000000000000001000000000001000000000000", 8, 0, 1350470152, 335, -1638);
+    resid("0000000000000002000000020000000000010000000000000000000000000000", 9, 0, 999926152, 2, 1);
+    resid("001d0000fd190000000000010000000000010000000000000000ffff000000a2", 10, 0, 731258760, -417, 511);
+    resid("0001ffff000000000000000600000008fffffffd0000fd9d00000000ffff0000", 11, 0, 2021238699, -337, -343);
+    resid("ffff000000000000000000000000000000000000000000000000000000000000", 12, 0, 910905096, -1, -1);
+    resid("0000000000090000000000000000ffff00000000000000000000000200000000", 13, 0, 2083432325, 8, -8);
+    resid("00000000000000000000000000000000fa37000000000000fffd002100000000", 14, 0, 2101296904, -1466, 1463);
+    resid("0000000000000000ffea0000000000000000001b001400000000050400000002", 15, 0, 1506202120, 721, -754);
+    resid("0000000000000000000100000000000000000000000000000000000000000000", 16, 0, 849146888, 2, 2);
+    resid("0000000000000001f9ab000000000000000000000000ffff0000000000000000", 17, 0, 271060648, -2938, -2938);
+    resid("0000000000000000fffdfffd00000000000100160002fffdfffdffea06e6ff72", 18, 0, 952004873, 1351, -1522);
+    resid("0001fffd00000000000000000002000000000000000000000000000000000000", 19, 0, 1573566448, -2, 5);
+    resid("0000000000000000000000000000000000020000000000000000000000000000", 20, 0, 484864008, 4, -4);
+    resid("0000000000000000fffd00020000ff8b0000000200000000ffe0000005a903f1", 21, 0, 1767488648, 2043, -695);
+    resid("000000000000000000020000000000000000000000000000ffff000000000000", 22, 0, 1676930056, 5, 5);
+    resid("0000000000000000000000000000000000000000fffd00000000000000000000", 23, 0, 1891135496, -5, -5);
+    resid("0000000000000000000000000000000000000001000000000000000000000000", 24, 0, 420876296, 2, -2);
+    resid("0624000000000000000000000000000000000000000000000000000000000000", 25, 0, 852275976, 4323, 4323);
+    resid("0000000000000000000000000000ffe800000000000000000000000000000000", 26, 0, 224161800, -96, 96);
+    resid("000005adfffd00020000fffd0000ffff0000f969fff70000000000000001fffd", 27, 0, 110869950, 2693, -2761);
+    resid("0000000000020000000000000000000000000000000000000000000000000000", 28, 0, 1280446472, 10, -10);
+    resid("0002000000000000ffff0000000000000000ff1e000003bf0000000000010000", 29, 0, 58236199, 3670, 4964);
+    resid("0000000000020000000000000000000000000000000000000000000000000000", 30, 0, 460916808, 13, -13);
+    resid("ffff0002000000010000fff20001fe740000000200000014fffffe9d00200001", 31, 0, 1505323772, -3847, 3909);
+    resid("0000ffd900000000000000000000000000000001000000000000000000000000", 32, 0, 1063985896, -308, 308);
+    resid("000000000000000000000000fffd00000000ff2f0000000000d600000000ffff", 33, 0, 842299244, 274, 2182);
+    resid("000000000002000000000000ffff000000000003000000000000000000000000", 34, 0, 481865728, 30, -30);
+    resid("0000000100000000fffd0000fffd00000000000000000000fffdffff00000000", 35, 0, 1001507257, -77, -54);
+    resid("ffe500000002000000000000000000000000000200010002fffd000000010002", 36, 0, 255683144, -212, -303);
+    resid("0001f991f8b40000ffff00000002fffd000000000000fd7c0001ffa4ffff0002", 37, 0, 1045744576, -56962, 42816);
+    resid("0000000000000000000000000000000000000000000000000025000000000000", 38, 0, 576142600, 370, 370);
+    resid("0000000000000000000000000000000000000000000000050000000000000000", 39, 0, 1724411912, 70, 70);
+    resid("0000fffd00000000000000020000000000000000000100000000000000000000", 40, 0, 1452203832, -15, 105);
+    resid("000000000000000100000000fa4b000000000000000000000000000000000000", 41, 0, 358667820, -16783, 16820);
+    resid("000000000000067f000000000000000000000000000000000000000000000000", 42, 0, 315125768, 33260, 33260);
+    resid("0000000000000000000000000001000000000000000000000000000000000000", 43, 0, 1275775416, 14, -14);
+    resid("00000000000000000000000000000000fffd0000000000000000000000000001", 44, 0, 230182408, -86, 106);
+    resid("0000000000000000000000000000000000000000000200000000000000000000", 45, 0, 356345608, 46, 46);
+    resid("0000fcd400000000000000000000ffff000000000000000000000000fffd0000", 46, 0, 1615831944, -32580, 32580);
+    resid("059f000000000000000000000000000000000000000000000000000000000006", 47, 0, 376828168, 51891, 51891);
+    resid("0000000000000000000000000000faa800000001000000000000000000000000", 48, 0, 1120743432, -71110, 71110);
+    resid("0000000000000000000000000000000000000000fffd00000000000000000000", 49, 0, 242055688, -108, -108);
+    resid("00000002016902a1fffd0025000000000001fb380002fffd000000010000ffff", 50, 0, 1738645000, 20744, 52424);
+    resid("fffdffff00000000000000000000000000000000000000020000000000000000", 51, 0, 1112800040, -128, 16);
+    resid("0ce50000fff40000000000000000000000000000000000000000000000000000", 0, 1, 990622600, 49, 54);
+    resid("0df2000000000000000000000000000000000000000000000000000000000000", 1, 1, 1210558472, 56, 56);
+    resid("ff2afffd00000000000000000000000000000000000000000000000000000000", 2, 1, 579177608, -4, -3);
+    resid("0aab000000000000000000000287feba00000000000000000000000000000000", 3, 1, 414492833, 42, 43);
+    resid("03140000000000000000000000000000fffd0000000000000002000000000000", 4, 1, 92831945, 12, 14);
+    resid("fe11000200020000fffd00010002fa66000100000000fffd0001ffef00000000", 5, 1, 126930206, -526, 507);
+    resid("ff87000000000000000000020000000000000000000000000000000000000003", 6, 1, 786722824, -1, -1);
+    resid("0ae00000000000000001000000000000fffd0000000000000000000000000000", 7, 1, 600531686, 43, 45);
+    resid("fef1000000000002000000000000000000000000000000000139000000000000", 8, 1, 995288520, 94, 94);
+    resid("0c05000100000000000000000000000000010000000000000000ffff00000000", 9, 1, 759814598, 49, 47);
+    resid("f242000000000000f9ce0002f8590000000100020000fffdffff000200020001", 10, 1, 922947339, -1904, -685);
+    resid("086d00000000000000000000fffd00000000fffd000000000000000000000000", 11, 1, 1922964611, 32, 36);
+    resid("0d2f00000000000000000000000100000000f8ff000100020001000000000000", 12, 1, 1829951422, -673, 783);
+    resid("0907000200000000000200000000000000000000fc0a00000000000000000000", 13, 1, 1924682368, -530, -534);
+    resid("0d070685fffd0000fffd000000000000ffe8fffd00000002fffd00020000ffff", 14, 1, 1629231540, 1689, -1594);
+    resid("03fd000000000000000200000000000000010000000000000000000000000000", 15, 1, 774213546, 20, 18);
+    resid("0ed4000000000000000000000000000000000000fffd0000000000000000ffff", 16, 1, 2034203272, 57, 57);
+    resid("f7050000ffff000000020000000200000000fe93000100000000000000000000", 17, 1, 1519009382, -294, 231);
+    resid("fe8c0000ffff00010000000000000001001d0000000000000000000000020000", 18, 1, 1160401480, 44, -53);
+    resid("021300000000fffd0000ffff000000000000fffd000000000000000000000000", 19, 1, 1624485192, 0, 5);
+    resid("f78affff00000000000000000000000000000000000000000000000000000000", 20, 1, 247502480, -36, -32);
+    resid("0d5000dc00000000000200000001000000000000fffffff2000000000000fe9d", 21, 1, 1467818993, 274, -718);
+    resid("0c440000000000000000000000000000000000000000ffff0000000000000000", 22, 1, 2067513608, 47, 47);
+    resid("073100000000fd09000000000000000000000000000000000000000000000000", 23, 1, 1089809672, -1679, -1679);
+    resid("f1fe000000000000000000000000000000000000000000000000000000000000", 24, 1, 577320968, -56, -56);
+    resid("f27b00000000000000000000000000000000000000000000ffff000000000000", 25, 1, 681113512, -56, -56);
+    resid("0f15fffd00000000000000000000000200000000000000000000000000000000", 26, 1, 1011638072, 56, 64);
+    resid("fd6afffdfa53ffff0000000000000000fffd0000000000020000000000000001", 27, 1, 1450108512, -6571, 6560);
+    resid("fd6afffd0000000000000000000000000000ffff000000000000000000000001", 28, 1, 1009741476, -26, 9);
+    resid("089cfffd00000000000000000000000000000000000000000000000000000000", 29, 1, 1014832976, 17, 52);
+    resid("fa99ffff00010000fffffffffffdfff00002000000000000fffd00000000ffff", 30, 1, 1099336620, -149, 52);
+    resid("f1e9000000000000000000000002000000000000000100000000000000000000", 31, 1, 1487778368, -45, -59);
+    resid("fc9c0000fffd0000000000000000000000160000fbdc00000002000000000000", 32, 1, 274272520, -5152, -5456);
+    resid("0aab000000000000000000000000f95b00000000000000000000000000000000", 33, 1, 2099974856, -15266, 15352);
+    resid("fc4efffd000000000000ffff0001f8a700000000000000000000000000000000", 34, 1, 175722760, -18858, 18812);
+    resid("09a8000000000000000100000000000000000000000000000000000000000000", 35, 1, 927932296, 53, 53);
+    resid("fa26000100000000000000000000000000000000000000000000000000000000", 36, 1, 1249298900, -10, -36);
+    resid("fa01000000000000000000000000000000000000ffff00000000000000000000", 37, 1, 839016296, -33, -33);
+    resid("fd2c000000000000ffff00000002001700190000fffd00000002ffff00000000", 38, 1, 361040776, 735, -817);
+    resid("00140000078d0000000000000000000000000000000000000000000000000000", 39, 1, 92278792, 34794, -34794);
+    resid("0d19000000000000f90500020000000200000000000000000000001400000000", 40, 1, 1006842536, -44351, -44831);
+    resid("f9ff0000000000000000000000000001000000000000000000000000ffe50000", 41, 1, 1137723272, -312, 263);
+    resid("f95700000000000000000000000000000000ffff0000000000000000ffff0002", 42, 1, 1669924104, -37, 15);
+    resid("f98e000000000000000000000000ffe20000000000000000fdb8000000000000", 43, 1, 224259592, -11378, -9698);
+    resid("fd980000000000000000000000000000000000020000000003150000fffd0000", 44, 1, 793747464, 15754, 15786);
+    resid("ff1e0000000000000000000000000000078e0000000000000000000000000000", 45, 1, 1612180488, 69620, -69628);
+    resid("f43c00000000ffff000a0002fffdfe710002fffd0000ffe0fd0d0022ffdf0000", 46, 1, 238183368, -35394, -3434);
+    resid("0a6dfffd00000000000000000000000000000000000000000002000000000000", 47, 1, 1162880944, -38, 238);
+    resid("0065000000000000000000000000000000000000000000000000000000000002", 48, 1, 51319304, 34, 34);
+    resid("09b70000000000000635000005e0000000000000ffe70000fffd000000030000", 49, 1, 459272456, 155635, 71243);
+    resid("f3d600000000f9430001ffff000000010000009d0001fffd0000fffffcf70000", 50, 1, 502814472, -109645, -70029);
+    resid("0f88000000000000000000000000000000000000000000000001000000000000", 51, 1, 2126164232, 108, 108);
+    resid("00000001000000000000000000000000000000000000ffff0000000000000000", 0, 0, 1690857480, 0, 0);
+    resid("00000000000000000000000000000000fffd0000ffff00000000000000000000", 1, 0, 644176554, -1, 1);
+    resid("00000000000000000000000000000000000000000000ffff0001fcb800000000", 2, 0, 1131494760, -105, 105);
+    resid("0000000100000000000200000000ffff00000000000000000000fffd00000000", 3, 0, 1803764936, 0, 1);
+    resid("0000000000000002000000000001000200000000000000000000000000000000", 4, 0, 791306535, 1, 0);
+    resid("000000000000000200000000ffff00000000000000000000000000000000ffed", 5, 0, 673616683, -2, -1);
+    resid("000000000000000000000000000000000000000000000000000000000000ffff", 6, 0, 234364008, 0, 0);
+    resid("00000001000200000001ff2f0283fffd0002ffff00020000fb58fffffffd0000", 7, 0, 357051127, -266, -546);
+    resid("0000ffe7ffff00000000fffd0000fffd000000000000ffe4fffd00000000fffd", 8, 0, 1354371577, -28, 1);
+    resid("0000000000000000fffd000000000000000000000000fffd0000000000000000", 9, 0, 702177448, -3, -3);
+    resid("0000000000000000000000000000000000000000000000000000000100000000", 10, 0, 2018996232, 0, 0);
+    resid("0000000000000000000003ea0000000000000000000100060000000000000002", 11, 0, 301231528, 568, 568);
+    resid("0000000000000000000000000000000000000000fffd00000000000000000000", 12, 0, 529643592, -1, -1);
+    resid("00000000000000000000000000000000fd48000000000000046f000000000000", 13, 0, 1786035464, 29, 1247);
+    resid("000000000000000000000000000000000000000000000000000000000000ffe7", 14, 0, 410990344, -8, -8);
+    resid("000000000000ffff000000000000000000000000000000000000000000000000", 15, 0, 757624840, -1, -1);
+    resid("0000051d00000000000000000000000000000000000000000000000100000000", 16, 0, 1965455668, 1637, -1637);
+    resid("0000000000000000000000000000000000000000000000000000000000000001", 17, 0, 262434824, 0, 0);
+    resid("000200010000000000020000000000000000fff1000000000000000003070000", 18, 0, 1643493632, 626, -613);
+    resid("0000000000000000002600000000000000000000000000000000000000000000", 19, 0, 516776424, 86, 86);
+    resid("fffdfffd0002fffd0002fbf105f1001101a20002f8d50000fffd0000ffff0001", 20, 0, 1071181736, -1600, -6380);
+    resid("0000000100010002fffd0000fffffffffff300000001fffdffffffffffff0000", 21, 0, 536591802, -41, 20);
+    resid("00000000000000ca00000000fffd000000000000002600000000000000000000", 22, 0, 1191275489, 460, 467);
+    resid("fff50000000b001e00000001ffe80000ffe3fffffffd000000020001fffd0000", 23, 0, 993933346, -47, 134);
+    resid("033f0002ffe50002faff0000ffff000200000000f8660002fffd00000000fffd", 24, 0, 461463892, -7014, -6861);
+    resid("00000000ff87ffff000000000000ffdb000000000000000000000000fffd0000", 25, 0, 1670624360, -561, 556);
+    resid("ffffffff00000001ffff000000020000047400020017fffd0002000000020000", 26, 0, 1570669784, 4616, -4520);
+    resid("0002ffff00000002000100020002fffd00010002000000000000f9d400000697", 27, 0, 70585837, -1108, 6011);
+    resid("0000000000000000000000000000000000f60000000000000000000000000000", 28, 0, 1267822600, 1230, -1230);
+    resid("00000000000000000000000100000000000000000000fb270000000000000002", 29, 0, 1824305256, -5576, -5576);
+    resid("0000000000010002000000000000000000000000000000000000000000000000", 30, 0, 754313288, 17, 4);
+    resid("000000000667fff9000000000002fd5d00000000000100000000ffe900110000", 31, 0, 129142752, 6700, -6768);
+    resid("ffe0fffd0002000200000000ffff0000001afd5100000000ffee00000002000d", 32, 0, 2029836712, -2796, 2292);
+    resid("00020000ffff00000000000000000000fffd000100000000000000000000ffe8", 33, 0, 2000668616, -86, -23);
+    resid("00000000fde10000000000000000000000000000000000000000000000000000", 34, 0, 1474170888, -5430, 5430);
+    resid("0000000000000000ffff0000000000000000000000000000000000000004ffff", 35, 0, 1043991560, 5, -41);
+    resid("0000000000000000000000000000000000000000000200000000000000000000", 36, 0, 473528328, 16, 16);
+    resid("0000fffd00000000000000000000000000000000000000000000000000000000", 37, 0, 1419879216, -42, 42);
+    resid("00000000ffff0000000000000000000000000000fffd01e60000000000000000", 38, 0, 370901256, 6272, 6304);
+    resid("0000000000000000000000000000000000000000000200010000000000000000", 39, 0, 822052712, 37, 37);
+    resid("000000000000000000000000000000000000049b000000000000000000000000", 40, 0, 670216200, 11790, -11790);
+    resid("000000000000000000000000000000000000ffff000000000000000000000000", 41, 0, 1799759944, -11, 12);
+    resid("00000000000000000000000000000000000000000000fc3e0000000000000000", 42, 0, 726167560, -19240, -19240);
+    resid("0000000000000000000000000000000000000000000000000000000100000000", 43, 0, 1295937544, 14, -14);
+    resid("0000000000000000000000000000000000000000000000000000000000020000", 44, 0, 1673555976, 32, -32);
+    resid("0000000000000000000000000000000000000000000000000000000000020000", 45, 0, 697266184, 36, -36);
+    resid("00000000058100000000000000000000000000000000fff80000000000000000", 46, 0, 623833096, 56104, -56616);
+    resid("fc08000000000000000000000000000000010000000000000000000000000000", 47, 0, 395743240, -36530, -36622);
+    resid("00000000000000000000ffed0000000000000000000000000000000000000000", 48, 0, 1900314632, -760, -760);
+    resid("00000000000000000000fffdffef000000000000000200000000000000000000", 49, 0, 708518568, -536, 416);
+    resid("ffff0000043e00000001fc45fffdfffdfffd0001fffd00000002000000000014", 50, 0, 267756808, 19784, -118328);
+    resid("000000000000ffff000000000000000000000000000000000000000200000000", 51, 0, 82866184, 16, -128);
+    # ldc(hex16x16, qP, digest, dc00, dc33)
+    ldc("ffff000000000000000000000000000000000000000000000000000000000000", 0, 1724788232, -2, -2);
+    ldc("ffff0000fcb400000000000000000000000000000000fff0f8c2000000000000", 1, 1434864008, -7466, -2824);
+    ldc("000000000000ffd70001000000000000ffff07e600000001f89700000000ffff", 2, 851149128, 273, -12863);
+    ldc("000000000000000000000038000000000000ffec00000000000000000000fffb", 3, 1922695816, 109, 249);
+    ldc("00000000000000000001000000000000000000000000000000000000f65e0000", 4, 1569484808, -9860, 9868);
+    ldc("000000010000fe85000000000000000000000000ffff00000000000000000000", 5, 271020168, -1705, -1714);
+    ldc("00000000010a0000000000000000000000000000094e00000000000000000000", 6, 858746888, 13240, 10580);
+    ldc("00000000000000000000000000000000000000000000ffff0000000000000000", 7, 598147208, -5, -5);
+    ldc("00000000ffe90000000000000001000100010000000000000000000000000000", 8, 1241198880, -130, 130);
+    ldc("000000000000000000000000fedb000000000000000000000000000000000000", 9, 1790509880, -2051, 2051);
+    ldc("00000001ffff000000000000000000050000000000000000000000000000ff03", 10, 236965896, -1984, -2064);
+    ldc("0000000305ccffff00000000feb2000000000000ffff03c10000000c0000ffff", 11, 1175684584, 19107, -1863);
+    ldc("0000000000000000000000000001000000000000000000000000000000000000", 12, 1728415080, 10, -10);
+    ldc("fd94000000000000000000000000000000000000000000000000000000000016", 13, 813831176, -6578, -6578);
+    ldc("0000000000000000000000000000000000000001000000000000000000000000", 14, 1491677192, 13, -13);
+    ldc("00000addffff000000010001fba5fff9fe13ffc70000ffff0000ffff0000ffff", 15, 1990409640, 15498, -15498);
+    ldc("0000000000000000000000000000000000000000000100000000000000000000", 16, 365457416, 16, 16);
+    ldc("00000000ffd90001000000000000fcec000000000000000000000000ffff0000", 17, 643330056, -14886, 14922);
+    ldc("084efe15ffffffcbffff00010000ffff0000ffdd000000010000000000010001", 18, 1507819528, 30960, 52040);
+    ldc("000000000ae80000000000000000000000000000000000000000000000000000", 19, 382758920, 61424, -61424);
+    ldc("00000000000000000000ffff0000000000000001000000000000000000000000", 20, 2022915080, 0, -52);
+    ldc("0000000000000001000000000000000000000000f45200000000000000000000", 21, 277377032, -83692, -83692);
+    ldc("f47a000100000000000000000000000100f20000000000000000000000000000", 22, 647737352, -86592, -102208);
+    ldc("000000000000000000000000000000000000f9d5f90600010000f71900000000", 23, 898854920, -203148, 74628);
+    ldc("ffd5001e000100000000000000000001ffff0000f9e1ffff0000f66f0001ffff", 24, 319297544, -161160, 32200);
+    ldc("000000000001000000000000ffcf000000000549000000000000000100000000", 25, 567452360, 57464, -57464);
+    ldc("0000000000000000000000000000000100000000000000000000000000000000", 26, 1666478088, 52, -52);
+    ldc("000000000000ffffffe7fc6e00000000ffff00010000ffc4fff2000100380001", 27, 1064497160, -53536, -59920);
+    ldc("0000000000000001000000000000000100000000000000000033000000000000", 28, 1781428232, 3392, 3264);
+    ldc("000000000000000000000000000000000000000003eb00000000000000000000", 29, 1980264456, 72216, 72216);
+    ldc("0000ffff000100010013000100000000ffea00010000002e00010000000109ea", 30, 447483912, 206880, 210080);
+    ldc("000000000000000000000000000000000000fff4000000000000000000000000", 31, 1607495688, -1056, 1056);
+    ldc("000000000000000000000000ffff00000000fd6cffb900000000ffff00000000", 32, 1287151240, -76232, 61464);
+    ldc("ffff000002bdfff4fa1503cbffff0000ffc700000000ffff0000ffd000000620", 33, 1329338120, 179760, 46480);
+    ldc("0000000000000000000000000001ffff00100000000300000000000000000000", 34, 1550837768, 2432, -1664);
+    ldc("07590001000000000000fff80000000000000000000000010000000000000000", 35, 811696136, 270000, 269712);
+    ldc("000000000000000000000000000000000000000000000000000000000000ffff", 36, 720760840, -160, -160);
+    ldc("00000001fee10000000000000000000000000001000100000000000000000000", 37, 978219016, -49984, 50336);
+    ldc("00000000000000000000ffe10000000000000000000000000000000000000000", 38, 1095372808, -6448, -6448);
+    ldc("00000000000000000000000000000000ffff0000000000000000000000000000", 39, 1967681544, -224, 224);
+    ldc("0000fef00000fc38000000150000000000000000000000000000000000000000", 40, 884109320, -312064, -172800);
+    ldc("000000010000000000000000000000000000000000000000ffca000000000000", 41, 666791944, -15264, -15840);
+    ldc("0000000000000001000000000000000000000000000000000000000000000000", 42, 491286536, 320, 320);
+    ldc("000efaa50000001e0001ffff0001000000010000fffeffff0000000100000000", 43, 2140764680, -467104, 495968);
+    ldc("0000fffffbf00000000000000000000000000000ffff00010000000000000000", 44, 591163400, -433056, 433056);
+    ldc("0001ffefffff0000fffbffce0030ffe400000000ffd10000ffff00010000ffca", 45, 204402696, -68544, -71232);
+    ldc("0000000000000001000000000000000000000000000000000000000000000000", 46, 893939720, 512, 512);
+    ldc("000000000000ffffffff00000000000000000000000000000000000000000000", 47, 1091072008, -1152, -1152);
+    ldc("002e0000f557ffff0001034e00000000ffffffffffff0000ffff000000000000", 48, 36532232, -1178240, 2317440);
+    ldc("0000000000000000000000000000000000000000000000000000000000010000", 49, 837316616, 704, -704);
+    ldc("ffff0937003cffffffff0000000000010000ffd9ffff0000ffff001b00000000", 50, 1482305544, 1999296, -2007616);
+    ldc("00000000000000000000ffe80000000000000000000000000000000000000000", 51, 547385352, -21504, -21504);
+    ldc("0000000000000000000000000000000000010000000000000000000000010000", 0, 608907272, 5, -5);
+    ldc("00010000000000000001000000000000f7670000000000270000000000000000", 1, 1531450120, -5940, 6166);
+    ldc("00000033ffff00010000041fffff00010001000100000001fdef000000010000", 2, 257750780, 1888, 1544);
+    ldc("fd36003b00000000000000000000000000000000000000000000ffff00000000", 3, 210074888, -2296, -2702);
+    ldc("0001000100000000fffff9dd000100660001f6e7ffff00000000ffffffff0000", 4, 1308661704, -15192, 2616);
+    ldc("ffffffe9000005b706580000ffff003c0004ffff002100000000fb5dffd1ffd1", 5, 1171180240, 8447, 19202);
+    ldc("00000000ffd20000000000000000ffff0b450000f9db00000000000000000000", 6, 595095560, 6325, -22055);
+    ldc("0000000000000000ffff00000000000000000000000000000000000000000000", 7, 1991180424, -5, -5);
+    ldc("fffd0000ffff0000000000040001000000000000000000000000000000000000", 8, 2021224992, 7, 7);
+    ldc("0000000000000000000000000000000000000000000000000000054bffff0000", 9, 1174007816, 9478, -9478);
+    ldc("0000000000000000000000000000000000000000000000000000053e0000f8ac", 10, 2133717000, -4272, -25744);
+    ldc("0000000000000000ffff0000fa70f949ffff0001000100000001000000000000", 11, 513452296, -28278, 28296);
+    ldc("0000000000000000000000000000ffff00000000000000000000000000000000", 12, 1530032136, -10, 10);
+    ldc("0000000000000000ffff00000000000000000000000100000000000000000000", 13, 1185968136, 0, 0);
+    ldc("00000000000000000000000000000000fba6000000000000ffffffffffcb0000", 14, 350586888, -15197, 15171);
+    ldc("0000000000000000000000000000000000000000000000010000000000000000", 15, 1489530888, 14, 14);
+    ldc("0000000000000000000000000000000000010000000000000000000000000000", 16, 893939720, 16, -16);
+    ldc("0000ffffffff00000000000000000000000000000000000000000000ffd1ffff", 17, 1398630408, -900, 864);
+    ldc("0000000000000000000000000000000000000000000000000000000000000b02", 18, 667750408, 56360, 56360);
+    ldc("06610000ffff00000000f596ffff00000000ffff0001000000010001fbdf0001", 19, 868289896, -45958, 638);
+    ldc("00000005000000000000000000000000073b0000000000010031000000000000", 20, 311296008, 49556, -46956);
+    ldc("07fcffff08ab000000000000ffe30000ffffffe300120001001d000a00010000", 21, 1611103944, 119336, -2184);
+    ldc("0001000000000000000000000000000000000000000000000000000000000000", 22, 1416400904, 32, 32);
+    ldc("0000000000000000000000000000fff0fc4100000001000000000000ffff0000", 23, 874147848, -35100, 35172);
+    ldc("0000000006e3ffff0000000000000001000000000000ffff0000000000000000", 24, 497315848, 70480, -70640);
+    ldc("ffff000000000000000000000000000000000000000100320001000000000000", 25, 1649681416, 2244, 2244);
+    ldc("00000000000000000000000000000000ffff0001000000000000000000000000", 26, 462123016, 0, 0);
+    ldc("0000000000000000000000000000000000000000000000000000ffe600000000", 27, 1655205896, -1456, 1456);
+    ldc("000004d7fff30000f6910000000000000000ffe3ff380001000104e900000001", 28, 643985416, -10112, -324224);
+    ldc("00000000000000000000000000000000000000000000fb310000000000000000", 29, 1732800520, -88632, -88632);
+    ldc("0047fff5000000010000000100dbffff0000001bfdc700010597fffc00000013", 30, 670222600, 94800, 58000);
+    ldc("00010000fff20000000000000000000000000000000000000000000000000000", 31, 1983105032, -1144, 1320);
+    ldc("000000000000000000000000ffff00000000000000000000000000000000fec5", 32, 1445232264, -32864, -32656);
+    ldc("0009000000000000000000000000000000000000000000000000000000000001", 33, 62136328, 1120, 1120);
+    ldc("020500010000ffff00000012025900e8fffc00000000ffff0000fd7dffe30000", 34, 869640200, 88448, 48000);
+    ldc("0000000000000000000000010000000000000000000000000000000000000000", 35, 401444872, 144, 144);
+    ldc("0000ffbf0001ffff00000000f9610000f673002a000100000723ffce040effff", 36, 462194184, -215680, 800000);
+    ldc("000000000000000000000000000000000000fff6000000000000000000000000", 37, 293629960, -1760, 1760);
+    ldc("0000000000000011000000000000000000000000f44affff0000000000000000", 38, 474509320, -620256, -620256);
+    ldc("0000000100000000000000000001000000000000000000000000000000000001", 39, 1481179656, 672, -224);
+    ldc("000000000000000000000000000000000000fffb000000000000000000000000", 40, 1384673288, -1280, 1280);
+    ldc("0000000000000000000000000000000100000000000000000000ffff00000000", 41, 1680371720, 0, 0);
+    ldc("09a3000000010000f516000000010000ffd4000100010035000100010000ffff", 42, 744741896, -100160, -74560);
+    ldc("0000000000000000000000000000000000000000ffff00000000000000000001", 43, 1698557960, 0, 0);
+    ldc("0000000000000000000000000000000000000001000000000000000000130000", 44, 1425043464, 8320, -8320);
+    ldc("0000000000000000ffff00000000000000000000000000000000000000000000", 45, 1497919496, -448, -448);
+    ldc("ffffffd800000000ffff0000f853ffffffe7fd250000010f0000000000010000", 46, 77533192, -1275904, 1551360);
+    ldc("0000000000000000000000010000000000000000000000000000000000000000", 47, 1658646536, 576, 576);
+    ldc("0001000000000000ffff000000000000000000000000000000000000ffff0000", 48, 1528492040, -640, 640);
+    ldc("000000000000000000000000ffff000000000000000000000000000000000000", 49, 774331400, -704, 704);
+    ldc("00000000000000000000000000000000000000000000ffff0000000000000000", 50, 625504264, -832, -832);
+    ldc("00000000000000000000000001fd047900000000000000000000000000000000", 51, 1846253576, 1481984, -1481984);
+    # cdc(hex4x16, qP, dc00, dc01, dc10, dc11)
+    cdc("0000ff0a0000ffff", 0, -1235, 1235, -1225, 1225);
+    cdc("00000000fc090000", 1, -5583, -5583, 5582, 5582);
+    cdc("000000010000ffff", 2, 0, 0, 13, -13);
+    cdc("ffff0000ffcf0000", 3, -350, -350, 336, 336);
+    cdc("0000000000010000", 4, 8, 8, -8, -8);
+    cdc("ffffffb100000000", 5, -720, 702, -720, 702);
+    cdc("ffff0038ffff0049", 6, 1270, -1310, -170, 170);
+    cdc("0000000dfeed0000", 7, -2882, -3168, 3168, 2882);
+    cdc("0000000000000001", 8, 13, -13, -13, 13);
+    cdc("ffe0000100010001", 9, -406, -462, -462, -462);
+    cdc("00000001f4d70016", 10, -45344, -46080, 45376, 46048);
+    cdc("0000000000040001", 11, 90, 54, -90, -54);
+    cdc("0000000000010000", 12, 20, 20, -20, -20);
+    cdc("fd7d0041ffff0000", 13, -12738, -15598, -12694, -15554);
+    cdc("000000010000ffff", 14, 0, 0, 52, -52);
+    cdc("0000002900000000", 15, 1148, -1148, 1148, -1148);
+    cdc("ffff000000350000", 16, 1664, 1664, -1728, -1728);
+    cdc("0000ffff0001ffd3", 17, -1620, 1692, 1548, -1620);
+    cdc("0000000000010000", 18, 40, 40, -40, -40);
+    cdc("000000000123004f", 19, 16280, 9328, -16280, -9328);
+    cdc("058106e2ffb00000", 20, 160732, -22516, 169052, -14196);
+    cdc("0000000100000000", 21, 56, -56, 56, -56);
+    cdc("fcf9000000000001", 22, -49536, -49664, -49664, -49536);
+    cdc("0001ffb200000000", 23, -5544, 5688, -5544, 5688);
+    cdc("0000ffff00120000", 24, 1360, 1520, -1520, -1360);
+    cdc("0000ffff00010000", 25, 0, 176, -176, 0);
+    cdc("07c4ffff00000000", 26, 206648, 206856, 206648, 206856);
+    cdc("001a000003dc0000", 27, 113568, 113568, -107744, -107744);
+    cdc("ffff00000000ffff", 28, -256, 0, 0, -256);
+    cdc("ffff000000000001", 29, 0, -288, -288, 0);
+    cdc("000000000044004f", 30, 23520, -1760, -23520, 1760);
+    cdc("0000000000000000", 31, 0, 0, 0, 0);
+    cdc("0000ffd8003fffff", 32, 4576, 21632, -21216, -4992);
+    cdc("0000000004d30001", 33, 276864, 276416, -276864, -276416);
+    cdc("0000000000000001", 34, 256, -256, -256, 256);
+    cdc("0000ffff029104dc", 35, 547200, -168768, -547776, 169344);
+    cdc("0006ffe6002cffff", 36, 7360, 24640, -20160, -4160);
+    cdc("0034fdc500010001", 37, -181984, 219296, -183392, 219296);
+    cdc("0037000000000001", 38, 23296, 22464, 22464, 23296);
+    cdc("ffff002afe04ffdd", 39, -224896, -231168, 261632, 192640);
+    cdc("fffdffffffff0038", 0, 255, -295, -295, 275);
+    cdc("00010001ffff0000", 1, 5, -6, 16, 5);
+    cdc("fe120000fc49fc82", 2, -15204, -3582, 8781, -2841);
+    cdc("0000000000000000", 3, 0, 0, 0, 0);
+    cdc("0001f849092d0000", 4, 3000, 34600, -34584, -2984);
+    cdc("ffffffffff8a0000", 5, -1080, -1062, 1044, 1062);
+    cdc("0037fff10001ffff", 6, 400, 720, 400, 680);
+    cdc("fffffffffdf80001", 7, -5731, -5731, 5687, 5731);
+    cdc("00010001ffff0000", 8, 13, -13, 39, 13);
+    cdc("ffdaffff0001ffff", 9, -546, -490, -546, -546);
+    cdc("f46700000000ffc5", 10, -48448, -46560, -46560, -48448);
+    cdc("000007bcffff04f0", 11, 58374, -58410, 12906, -12870);
+    cdc("ffb100000021ffff", 12, -940, -900, -2220, -2260);
+    cdc("00000001fb660000", 13, -25894, -25938, 25938, 25894);
+    cdc("0001000200000001", 14, 104, -52, 52, 0);
+    cdc("ffff0001ffd30000", 15, -1260, -1316, 1260, 1204);
+    cdc("f772000000010001", 16, -70016, -70080, -70144, -70080);
+    cdc("00010977ffffffff", 17, 87192, -87192, 87336, -87192);
+    cdc("004b000000010001", 18, 3080, 3000, 2920, 3000);
+    cdc("ffff00000000ffff", 19, -88, 0, 0, -88);
+    cdc("f823ffffffe7ffff", 20, -106080, -105872, -103376, -103376);
+    cdc("00010000001b0000", 21, 1568, 1568, -1456, -1456);
+    cdc("ffffffff0001ffff", 22, -128, 128, -128, -128);
+    cdc("f567000000010011", 23, -194040, -196488, -196632, -194184);
+    cdc("0025000000000000", 24, 2960, 2960, 2960, 2960);
+    cdc("00010000f8380013", 25, -173536, -176880, 173712, 177056);
+    cdc("fff3ffff0000f725", 26, -237224, 234520, 234312, -237016);
+    cdc("0017000c086d0000", 27, 245504, 242816, -237664, -240352);
+    cdc("ffc4003300010001", 28, -896, -14208, -1408, -14208);
+    cdc("001effff0000ffff", 29, 4032, 4608, 4320, 4320);
+    cdc("ffff000000000771", 30, 304640, -304960, -304960, 304640);
+    cdc("0000000000000001", 31, 176, -176, -176, 176);
+    cdc("0000ffff0001feb4", 32, -69056, 69472, 68640, -69056);
+    cdc("ffc4088bffb10000", 33, 458752, -521024, 494144, -485632);
+    cdc("00000001ffffffff", 34, -256, -256, 768, -256);
+    cdc("ffff00000000ffb0", 35, -23328, 22752, 22752, -23328);
+    cdc("0ae2000100000001", 36, 892160, 890880, 891520, 891520);
+    cdc("00390000ffff0001", 37, 20064, 19360, 20064, 20768);
+    cdc("ffb80001ffff0000", 38, -29952, -30784, -29120, -29952);
+    cdc("0001000000000000", 39, 448, 448, 448, 448);
+    # avail4(neighbour mask, 16 hex digits: blocks 0..15, L 1 / T 2 / TL 4 / TR 8)
+    avail4(0, "01a711f7afa7f7f7");
+    avail4(1, "11f711f7fff7f7f7");
+    avail4(2, "afa7f7f7afa7f7f7");
+    avail4(3, "bff7f7f7fff7f7f7");
+    avail4(4, "01a719f7afa7f7f7");
+    avail4(5, "11f719f7fff7f7f7");
+    avail4(6, "afa7fff7afa7f7f7");
+    avail4(7, "bff7fff7fff7f7f7");
+    avail4(8, "41a711f7afa7f7f7");
+    avail4(9, "51f711f7fff7f7f7");
+    avail4(10, "efa7f7f7afa7f7f7");
+    avail4(11, "fff7f7f7fff7f7f7");
+    avail4(12, "41a719f7afa7f7f7");
+    avail4(13, "51f719f7fff7f7f7");
+    avail4(14, "efa7fff7afa7f7f7");
+    avail4(15, "fff7fff7fff7f7f7");
+    # mbl(hex: entries of 3 hex digits index + 4 hex digits level), then mbkat(target, kind 1 I4 / 2 I16,
+    # modes hex, i16 mode, chroma mode, QPY, cqp_cb, cqp_cr, cbp chroma, seed, digest, first, last)
+    mbl("000fffe0210001024fffe0450002075fff00afffff0c5ffef0e3000111400031150001144001c");
+    mbkat(0, 1, "2820281237706783", 0, 0, 49, 8, 10, 2, 939708883, 584646132, 40, 142);
+    mbl("00300020360003");
+    mbkat(1, 1, "2887127378061353", 0, 0, 18, -12, 4, 0, 1011328179, 1634257372, 115, 65);
+    mbl("01c0001040fff706bfe3308ffffe09800010beffff0ccffff0e800031150008139ffff13d000114bfffe18c0003");
+    mbkat(2, 1, "3628077703253386", 1, 2, 30, -5, 11, 2, 821579032, 446702731, 111, 164);
+    mbl("0b800010ecffff112ffe813d000316f00031850001");
+    mbkat(3, 1, "0661107088730468", 0, 2, 22, -10, -12, 2, 124434940, 1126772530, 41, 71);
+    mbl("056fffe07cffff0c2ffea10000031020002105000210c000110effff");
+    mbkat(0, 2, "8372748467182764", 2, 0, 32, -6, -9, 0, 1001968532, 356327488, 139, 128);
+    mbl("0a90001109ffb010a000110d0277");
+    mbkat(1, 2, "0042141777626227", 2, 1, 44, -3, 9, 0, 1052238502, 114614464, 255, 113);
+    mbl("01a000105c00010aeffea104000110b000310e000310f0001111fff31120001117fffe");
+    mbkat(2, 2, "1470275113283370", 0, 0, 7, -1, 1, 1, 465213354, 1311102736, 101, 135);
+    mbl("041ffff06900031030001107001e10c0003");
+    mbkat(3, 2, "7287155216462607", 3, 0, 25, -1, 7, 0, 1014199161, 1039497276, 142, 198);
+    mbl("023fffe02e000103cfffe0540003062000207600010a200150cf00030e500031140001");
+    mbkat(0, 1, "2227180076246872", 0, 0, 42, -6, -4, 1, 105806309, 1610583818, 128, 133);
+    mbl("0d30003110fffe11300011140003");
+    mbkat(1, 1, "8886224542252443", 2, 0, 15, -7, -10, 1, 555507915, 410046261, 78, 124);
+    mbl("020feb80b0fff10b7fffe1160001117000312dffff130035813d001c183000c");
+    mbkat(2, 1, "2207653306070104", 3, 2, 22, -6, -7, 2, 688958090, 1890878409, 70, 45);
+    mbl("1120002");
+    mbkat(3, 1, "2151671258125514", 1, 1, 0, -9, -4, 1, 945766415, 79124420, 132, 100);
+    mbl("04002fa057fca80c300011020003106fd84110fe9f11200011130001118ffff1360002140fe1c15dfffb18bfffe");
+    mbkat(0, 2, "7861688035034023", 2, 0, 4, 7, 11, 2, 471356362, 1141147780, 88, 126);
+    mbl("0330001072ffed101fffe117fffe11d00031400003153000115e0002");
+    mbkat(1, 2, "6173558044175545", 1, 1, 34, -6, 5, 2, 850534649, 61439471, 220, 37);
+    mbl("03c0002100000110f0003");
+    mbkat(2, 2, "4303363072442807", 2, 2, 46, 10, -3, 0, 882233830, 1769015168, 186, 33);
+    mbl("10100021080001");
+    mbkat(3, 2, "0308318542654027", 3, 1, 46, -9, -3, 0, 507095382, 2088034648, 114, 222);
+    mbl("0c301c7");
+    mbkat(0, 1, "2170282231367411", 1, 0, 40, 0, 11, 0, 167306152, 2006941792, 128, 128);
+    mbl("05dfffe06efff90bf00010d900030de00010ecfffe0f5ffff0fcfffe");
+    mbkat(1, 1, "1158218282118832", 0, 0, 41, -4, 3, 0, 1000548691, 612296984, 25, 147);
+    mbl("080fffe09400010a2fffe0d3000211000011140001115000214bffff163010517cffe317f01c7184ff0a");
+    mbkat(2, 1, "7303706320273813", 3, 2, 38, -1, -1, 2, 1005706591, 799067432, 88, 0);
+    mbl("02bffff032000304fffff097ffff0b0ffff0e5fffe0f80018116ffec13afffe");
+    mbkat(3, 1, "5156881247420212", 2, 0, 34, 5, -11, 2, 58968218, 1649016350, 65, 188);
+    mbl("1020002106000310affff10e000310fffff");
+    mbkat(0, 2, "3105135205848734", 2, 0, 45, -7, 8, 0, 969857159, 592871616, 170, 128);
+    mbl("0cc000110a000310cfff51160002");
+    mbkat(1, 2, "4216228601771253", 2, 1, 47, -8, -2, 1, 1009296853, 673806720, 80, 218);
+    mbl("056ffff064000108b0001106fff510b000610cffff");
+    mbkat(2, 2, "0764322462135815", 2, 2, 20, -12, 4, 0, 136687785, 1086570952, 126, 58);
+    mbl("04900081050015108fffe11101a214fffff155000116dfffe17d000118cfea5");
+    mbkat(3, 2, "8321540503746776", 0, 1, 20, 9, 2, 2, 419046775, 1810230730, 216, 0);
+    mbl("07efffe0a6fffe1160002119000215d000316dffff");
+    mbkat(0, 1, "2801811431707157", 2, 0, 1, 0, 12, 2, 118471860, 1603158688, 128, 127);
+    mbl("026ffed069fffe086fffe0bf001b0d2fceb0e4ff7a0e8fffe0f3fd98110000111fffee168fe1017b0001");
+    mbkat(1, 1, "1106213625626866", 0, 0, 27, 3, -3, 2, 76492012, 953783303, 45, 137);
+    mbl("00f0004056ffff080000309300010a5ffff0ccffff0d3ffff0e6fcd50f7ffff11301cc1380003166000317dfcb8184fcc6");
+    mbkat(2, 1, "2577136673723876", 0, 0, 34, -3, 7, 2, 711752545, 1186944703, 175, 0);
+    mbl("033000205100030530001");
+    mbkat(3, 1, "3243838543736783", 2, 1, 28, 8, 5, 0, 419002147, 454932450, 162, 171);
+    mbl("0280003055fff8091fffe100fffe101ffe6104fffe10b0003");
+    mbkat(0, 2, "2364772686070600", 2, 0, 37, -5, 1, 0, 1017693480, 1087394584, 54, 128);
+    mbl("002ffff017ffff0de0003102000210c0003111ffe81130001116ffff12c000312f0002138000314300031540001");
+    mbkat(1, 2, "8305220624016378", 1, 1, 45, -11, -4, 2, 999542399, 1565409559, 10, 57);
+    mbl("01000030500002075fffe1040003108000210b0003112ffff1140001115fffe");
+    mbkat(2, 2, "5815006058221452", 0, 2, 5, 11, -8, 1, 163246648, 9636612, 129, 207);
+    mbl("0a400020fbffec1000001101fffe103000210b000210e000111300041140001");
+    mbkat(3, 2, "7352462481820534", 2, 1, 22, -9, -8, 1, 29922156, 20705312, 131, 13);
+    # qpc(QPY, offset, QPC)
+    qpc(0, -12, 0);
+    qpc(0, 0, 0);
+    qpc(0, 12, 12);
+    qpc(1, -12, 0);
+    qpc(1, 0, 1);
+    qpc(1, 12, 13);
+    qpc(2, -12, 0);
+    qpc(2, 0, 2);
+    qpc(2, 12, 14);
+    qpc(3, -12, 0);
+    qpc(3, 0, 3);
+    qpc(3, 12, 15);
+    qpc(4, -12, 0);
+    qpc(4, 0, 4);
+    qpc(4, 12, 16);
+    qpc(5, -12, 0);
+    qpc(5, 0, 5);
+    qpc(5, 12, 17);
+    qpc(6, -12, 0);
+    qpc(6, 0, 6);
+    qpc(6, 12, 18);
+    qpc(7, -12, 0);
+    qpc(7, 0, 7);
+    qpc(7, 12, 19);
+    qpc(8, -12, 0);
+    qpc(8, 0, 8);
+    qpc(8, 12, 20);
+    qpc(9, -12, 0);
+    qpc(9, 0, 9);
+    qpc(9, 12, 21);
+    qpc(10, -12, 0);
+    qpc(10, 0, 10);
+    qpc(10, 12, 22);
+    qpc(11, -12, 0);
+    qpc(11, 0, 11);
+    qpc(11, 12, 23);
+    qpc(12, -12, 0);
+    qpc(12, 0, 12);
+    qpc(12, 12, 24);
+    qpc(13, -12, 1);
+    qpc(13, 0, 13);
+    qpc(13, 12, 25);
+    qpc(14, -12, 2);
+    qpc(14, 0, 14);
+    qpc(14, 12, 26);
+    qpc(15, -12, 3);
+    qpc(15, 0, 15);
+    qpc(15, 12, 27);
+    qpc(16, -12, 4);
+    qpc(16, 0, 16);
+    qpc(16, 12, 28);
+    qpc(17, -12, 5);
+    qpc(17, 0, 17);
+    qpc(17, 12, 29);
+    qpc(18, -12, 6);
+    qpc(18, 0, 18);
+    qpc(18, 12, 29);
+    qpc(19, -12, 7);
+    qpc(19, 0, 19);
+    qpc(19, 12, 30);
+    qpc(20, -12, 8);
+    qpc(20, 0, 20);
+    qpc(20, 12, 31);
+    qpc(21, -12, 9);
+    qpc(21, 0, 21);
+    qpc(21, 12, 32);
+    qpc(22, -12, 10);
+    qpc(22, 0, 22);
+    qpc(22, 12, 32);
+    qpc(23, -12, 11);
+    qpc(23, 0, 23);
+    qpc(23, 12, 33);
+    qpc(24, -12, 12);
+    qpc(24, 0, 24);
+    qpc(24, 12, 34);
+    qpc(25, -12, 13);
+    qpc(25, 0, 25);
+    qpc(25, 12, 34);
+    qpc(26, -12, 14);
+    qpc(26, 0, 26);
+    qpc(26, 12, 35);
+    qpc(27, -12, 15);
+    qpc(27, 0, 27);
+    qpc(27, 12, 35);
+    qpc(28, -12, 16);
+    qpc(28, 0, 28);
+    qpc(28, 12, 36);
+    qpc(29, -12, 17);
+    qpc(29, 0, 29);
+    qpc(29, 12, 36);
+    qpc(30, -12, 18);
+    qpc(30, 0, 29);
+    qpc(30, 12, 37);
+    qpc(31, -12, 19);
+    qpc(31, 0, 30);
+    qpc(31, 12, 37);
+    qpc(32, -12, 20);
+    qpc(32, 0, 31);
+    qpc(32, 12, 37);
+    qpc(33, -12, 21);
+    qpc(33, 0, 32);
+    qpc(33, 12, 38);
+    qpc(34, -12, 22);
+    qpc(34, 0, 32);
+    qpc(34, 12, 38);
+    qpc(35, -12, 23);
+    qpc(35, 0, 33);
+    qpc(35, 12, 38);
+    qpc(36, -12, 24);
+    qpc(36, 0, 34);
+    qpc(36, 12, 39);
+    qpc(37, -12, 25);
+    qpc(37, 0, 34);
+    qpc(37, 12, 39);
+    qpc(38, -12, 26);
+    qpc(38, 0, 35);
+    qpc(38, 12, 39);
+    qpc(39, -12, 27);
+    qpc(39, 0, 35);
+    qpc(39, 12, 39);
+    qpc(40, -12, 28);
+    qpc(40, 0, 36);
+    qpc(40, 12, 39);
+    qpc(41, -12, 29);
+    qpc(41, 0, 36);
+    qpc(41, 12, 39);
+    qpc(42, -12, 29);
+    qpc(42, 0, 37);
+    qpc(42, 12, 39);
+    qpc(43, -12, 30);
+    qpc(43, 0, 37);
+    qpc(43, 12, 39);
+    qpc(44, -12, 31);
+    qpc(44, 0, 37);
+    qpc(44, 12, 39);
+    qpc(45, -12, 32);
+    qpc(45, 0, 38);
+    qpc(45, 12, 39);
+    qpc(46, -12, 32);
+    qpc(46, 0, 38);
+    qpc(46, 12, 39);
+    qpc(47, -12, 33);
+    qpc(47, 0, 38);
+    qpc(47, 12, 39);
+    qpc(48, -12, 34);
+    qpc(48, 0, 39);
+    qpc(48, 12, 39);
+    qpc(49, -12, 34);
+    qpc(49, 0, 39);
+    qpc(49, 12, 39);
+    qpc(50, -12, 35);
+    qpc(50, 0, 39);
+    qpc(50, 12, 39);
+    qpc(51, -12, 35);
+    qpc(51, 0, 39);
+    qpc(51, 12, 39);
+    assert_eq(Kat_Bad, 0, "every known answer of h264_intra_ref.py matches");
+    assert_eq(Kat_N, 1024, "1024 known answers checked");
+    return 0;
+}
+
+# The pieces' fixed points, beside the port: the table layout pinned by absolute index (a fill and a reader that
+# shared a wrong offset would agree), and the refusal of a mode past the spec's range.
+fn test_recon_tables() {
+    # Table 8-13 at absolute offsets: scan 2 -> c10 (raster 4), scan 3 -> c20 (8), scan 5 -> c02 (2), scan 15 -> 15
+    assert_eq(load64(H264_RC_TAB + 16), 4, "zig-zag 2 is c10");
+    assert_eq(load64(H264_RC_TAB + 24), 8, "zig-zag 3 is c20");
+    assert_eq(load64(H264_RC_TAB + 40), 2, "zig-zag 5 is c02");
+    assert_eq(load64(H264_RC_TAB + 120), 15, "zig-zag 15 is c33");
+    # QPC at absolute offsets: qPI 29 -> 29, 30 -> 29, 51 -> 39
+    assert_eq(load64(H264_RC_TAB + 128 + (29 * 8)), 29, "QPC(29)");
+    assert_eq(load64(H264_RC_TAB + 128 + (30 * 8)), 29, "QPC(30)");
+    assert_eq(load64(H264_RC_TAB + 128 + (51 * 8)), 39, "QPC(51)");
+    # LevelScale4x4 at absolute offsets: m 0 (0,0) 160, m 0 (1,1) 256, m 5 (0,1) 368
+    assert_eq(load64(H264_RC_TAB + 544), 160, "LevelScale4x4(0, 0, 0) = 16 * 10");
+    assert_eq(load64(H264_RC_TAB + 544 + (5 * 8)), 256, "LevelScale4x4(0, 1, 1) = 16 * 16");
+    assert_eq(load64(H264_RC_TAB + 544 + (((5 * 16) + 1) * 8)), 368, "LevelScale4x4(5, 0, 1) = 16 * 23");
+    var p = alloc(33 * 8);
+    var out = alloc(256 * 8);
+    assert_eq(h264_rc_pred4(p, 15, 9, out), H264_ERR_BAD_MB, "Intra4x4PredMode 9 refused");
+    assert_eq(h264_rc_pred16(p, 7, 4, out), H264_ERR_BAD_MB, "Intra16x16PredMode 4 refused");
+    assert_eq(h264_rc_predc(p, 7, 4, out), H264_ERR_BAD_MB, "intra_chroma_pred_mode 4 refused");
+    return 0;
+}
+
+# mbAddrC and mbAddrD (6.4.9, frame): on a 3 x 3 picture, decoded macroblocks of slice 0 except where noted.
+fn test_recon_nb_cd() {
+    var p = h264_pic_new();
+    assert_eq(h264_pic_begin(p, fx_sps_wh(2, 2)), DR_OK, "3 x 3 picture begun");
+    var i = 0;
+    while (i < 9) { store64(h264_pic_mb(p, i), 0); i = i + 1; }
+    # mb 4 (centre): C = 4 - 3 + 1 = 2, D = 4 - 3 - 1 = 0
+    assert_eq(h264_rc_nb_cd(p, 4, 0, 0), 2, "centre: mbAddrC 2");
+    assert_eq(h264_rc_nb_cd(p, 4, 1, 0), 0, "centre: mbAddrD 0");
+    # mb 3 (left column): D not available ((3 % 3) == 0); C = 1
+    assert_eq(h264_rc_nb_cd(p, 3, 1, 0), 0 - 1, "left column: no mbAddrD");
+    assert_eq(h264_rc_nb_cd(p, 3, 0, 0), 1, "left column: mbAddrC 1");
+    # mb 5 (right column): C not available ((5 + 1) % 3 == 0); D = 1
+    assert_eq(h264_rc_nb_cd(p, 5, 0, 0), 0 - 1, "right column: no mbAddrC");
+    assert_eq(h264_rc_nb_cd(p, 5, 1, 0), 1, "right column: mbAddrD 1");
+    # top row: neither
+    assert_eq(h264_rc_nb_cd(p, 1, 0, 0), 0 - 1, "top row: no mbAddrC");
+    assert_eq(h264_rc_nb_cd(p, 1, 1, 0), 0 - 1, "top row: no mbAddrD");
+    # another slice's macroblock is not available (6.4.8): mb 2 in slice 1
+    store64(h264_pic_mb(p, 2), 1);
+    assert_eq(h264_rc_nb_cd(p, 4, 0, 0), 0 - 1, "mbAddrC of another slice: not available");
+    assert_eq(h264_rc_nb_cd(p, 4, 0, 1), 2, "mbAddrC of the same slice 1");
+    # an undecoded one (-1) is not available either
+    store64(h264_pic_mb(p, 0), 0 - 1);
+    assert_eq(h264_rc_nb_cd(p, 4, 1, 0), 0 - 1, "undecoded mbAddrD: not available");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_recon_oom();
+    test_recon_kats();
+    test_recon_tables();
+    test_recon_nb_cd();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

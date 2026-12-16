@@ -1,0 +1,451 @@
+# @public — drishti H.264/AVC pictures in and out, 0.9.0: the decoded picture
+# store a streaming decoder outputs from. Picture order count (8.2.1, all three
+# types, with memory_management_control_operation 5), the pictures waiting
+# for output, released in C.4's output ORDER (the "bumping" of C.4.5.3: the
+# smallest PicOrderCnt first, everything at an IDR picture or an mmco 5), and
+# each picture handed out as a CROPPED view (7.4.2.1.1, frame_crop_*).
+#
+# WHAT 0.9.1 ADDS (roadmap.md § 0.9.x): 0.9.0 decodes I slices only, so no picture is a
+# reference for another and the store holds only pictures waiting for
+# output. C.4 counts the reference frames too ("DPB fullness"), so it may
+# release a picture EARLIER than this store does; the order is the same for
+# a stream whose output order is increasing PicOrderCnt between IDR pictures
+# (the order C.4 produces for every conforming stream drishti has met: the
+# JVT suite holds the decoder to JM's output). Reference marking (8.2.5), the
+# gaps in frame_num (8.2.5.2) and C.4's exact fullness come with inter
+# prediction (roadmap.md § 0.9.x, 0.9.1); until then src/h264_dec.cyr refuses
+# a gap in frame_num, and an IDR picture with no_output_of_prior_pics_flag 1
+# while pictures wait (C.4.4 drops what C.4 has not output; this store cannot
+# tell which those are).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on
+# src/drishti.cyr, src/frame.cyr (DrFrame, DrFramePool), src/h264_nal.cyr,
+# src/h264_ps.cyr and src/h264_slice.cyr. Every symbol carries the h264_
+# family prefix (h264_dpb_*).
+#
+# MEMORY: the pictures come from the store's own DrFramePool. A picture
+# waits (at most `size` of them, the dpb size of A.3.1 item h: the SPS's
+# max_dec_frame_buffering when it has one, else MaxDpbFrames from Table A-1),
+# becomes ready when bumped, and stays until handed out by h264_dpb_output; the
+# one handed out stays valid until the next h264_dpb_output, h264_dpb_start or
+# h264_dpb_flush. A caller that never takes its output holds every picture
+# decoded since.
+#
+# H264Dpb (H264_DPB_SIZE bytes, heap, kept):
+#   +0   pool        the DrFramePool
+#   +8   slots       the slot array (cap entries of H264_DPB_SLOT bytes)
+#   +16  cap         slots allocated
+#   +24  size        pictures that may wait for output (the dpb size)
+#   +32  seq         the next output sequence number
+#   +40  cur         the slot being decoded, -1 when none
+#   +48  taken       the slot last handed out, -1 when none
+#   +56  have_prev   1 once a picture has finished (the prev* values are set)
+#   +64  prevPicOrderCntMsb   +72 prevPicOrderCntLsb   (8.2.1.1: of the previous reference picture)
+#   +80  prevFrameNumOffset   +88 prevFrameNum         (8.2.1.2 / 8.2.1.3: of the previous picture)
+#   +96  PrevRefFrameNum (7.4.3)
+#   the current picture (h264_dpb_poc):
+#   +104 is a reference picture        +112 has an mmco 5
+#   +120 PicOrderCntMsb                 +128 pic_order_cnt_lsb
+#   +136 FrameNumOffset                 +144 frame_num
+#   +152 TopFieldOrderCnt               +160 BottomFieldOrderCnt
+#   +168 first_mb_in_slice of its last slice (arbitrary slice order)
+#   +176 PicWidthInMbs, +184 FrameHeightInMbs, +192 dpb size of the last picture begun (a change at an IDR)
+#   +200 IdrPicFlag
+# Slot (H264_DPB_SLOT bytes): +0 frame (DrFrame), +8 view (the cropped DrFrame record, kept), +16 state,
+#   +24 PicOrderCnt, +32 output sequence number.
+
+enum H264DpbConst {
+    H264_DPB_SIZE = 208;   # bytes
+    H264_DPB_SLOT = 40;    # bytes
+    H264_SLOT_EMPTY    = 0;
+    H264_SLOT_DECODING = 1;
+    H264_SLOT_WAITING  = 2;   # decoded, needed for output, waiting to be bumped
+    H264_SLOT_READY    = 3;   # bumped: output, in sequence order
+    H264_SLOT_TAKEN    = 4;   # handed out by h264_dpb_output
+}
+
+fn h264_dpb_new(): i64 {
+    var dpb = dr_alloc_keep(H264_DPB_SIZE);
+    if (dpb == 0) { return 0; }
+    dr_fill(dpb, 0, H264_DPB_SIZE);
+    var pool = dr_frame_pool_new();
+    if (pool == 0) { return 0; }
+    store64(dpb, pool);
+    store64(dpb + 40, 0 - 1);
+    store64(dpb + 48, 0 - 1);
+    return dpb;
+}
+
+fn h264_dpb_slot(dpb, i): i64 { return load64(dpb + 8) + (i * H264_DPB_SLOT); }
+fn h264_dpb_pool(dpb): i64 { return load64(dpb); }
+fn h264_dpb_size(dpb): i64 { return load64(dpb + 24); }
+fn h264_dpb_cur_frame(dpb): i64 {
+    var c = load64(dpb + 40);
+    if (c < 0) { return 0; }
+    return load64(h264_dpb_slot(dpb, c));
+}
+fn h264_dpb_has_cur(dpb): i64 { return load64(dpb + 40) >= 0; }
+fn h264_dpb_cur_last_first_mb(dpb): i64 { return load64(dpb + 168); }
+fn h264_dpb_set_last_first_mb(dpb, v): i64 { store64(dpb + 168, v); return 0; }
+fn h264_dpb_prev_ref_frame_num(dpb): i64 { return load64(dpb + 96); }
+fn h264_dpb_have_prev(dpb): i64 { return load64(dpb + 56); }
+
+# pictures in a state
+fn h264_dpb_count(dpb, state): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < load64(dpb + 16)) {
+        if (load64(h264_dpb_slot(dpb, i) + 16) == state) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# The dpb size for a picture under `sps` (A.3.1 item h): max_dec_frame_buffering when the SPS carries
+# bitstream_restriction, else MaxDpbFrames = Min( MaxDpbMbs / ( PicWidthInMbs * FrameHeightInMbs ), 16 ) with
+# MaxDpbMbs from Table A-1 (level 1b: level_idc 9, or 11 with constraint_set3_flag in profiles 66 / 77 / 88). An
+# unknown level_idc gets 16: the most a conforming stream may need, so the order is safe at the cost of memory.
+fn h264_dpb_size_of(sps): i64 {
+    if (h264_sps_bitstream_restriction(sps) != 0) { return h264_sps_max_dec_frame_buffering(sps); }
+    var lv = h264_sps_level_idc(sps);
+    var prof = h264_sps_profile_idc(sps);
+    var cs3 = (h264_sps_constraint_flags(sps) >> 3) & 1;   # bit i = constraint_set{i}_flag
+    var mbs = 0;
+    if ((lv == 9) || (lv == 10)) { mbs = 396; }
+    if (lv == 11) {
+        mbs = 900;
+        if ((cs3 != 0) && ((prof == 66) || (prof == 77) || (prof == 88))) { mbs = 396; }
+    }
+    if ((lv == 12) || (lv == 13) || (lv == 20)) { mbs = 2376; }
+    if (lv == 21) { mbs = 4752; }
+    if ((lv == 22) || (lv == 30)) { mbs = 8100; }
+    if (lv == 31) { mbs = 18000; }
+    if (lv == 32) { mbs = 20480; }
+    if ((lv == 40) || (lv == 41)) { mbs = 32768; }
+    if (lv == 42) { mbs = 34816; }
+    if (lv == 50) { mbs = 110400; }
+    if ((lv == 51) || (lv == 52)) { mbs = 184320; }
+    if ((lv == 60) || (lv == 61) || (lv == 62)) { mbs = 696320; }
+    if (mbs == 0) { return 16; }
+    var w = h264_sps_pic_width_in_mbs_minus1(sps) + 1;
+    var h = (2 - h264_sps_frame_mbs_only(sps)) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1);
+    var n = mbs / (w * h);
+    if (n > 16) { n = 16; }
+    return n;
+}
+
+# ================================================================
+# Picture order count (8.2.1) for a frame (field_pic_flag 0: the 0.9.x scope)
+# ================================================================
+
+# 1 when the slice's dec_ref_pic_marking() carries memory_management_control_operation 5
+fn h264_dpb_has_mmco5(sh): i64 {
+    var k = 0;
+    while (k < h264_sh_mmco_count(sh)) {
+        if (h264_sh_mmco(sh, k, 0) == 5) { return 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Derive TopFieldOrderCnt and BottomFieldOrderCnt (8.2.1.1 - 8.2.1.3) of the picture whose first slice is sh, under
+# sps, into the current-picture fields. Returns PicOrderCnt (8-1: the smaller of the two).
+fn h264_dpb_poc(dpb, sps, sh): i64 {
+    var idr = 0;
+    if (h264_sh_nal_type(sh) == H264_NAL_IDR) { idr = 1; }
+    var ref = 0;
+    if (h264_sh_nal_ref_idc(sh) != 0) { ref = 1; }
+    var fnum = h264_sh_frame_num(sh);
+    var max_fn = 1 << (h264_sps_log2_max_frame_num_minus4(sps) + 4);
+    var t = h264_sps_pic_order_cnt_type(sps);
+    var top = 0;
+    var bot = 0;
+    var msb = 0;
+    var lsb = 0;
+    var fno = 0;
+    if (t == 0) {   # 8.2.1.1
+        var max_lsb = 1 << (h264_sps_log2_max_poc_lsb_minus4(sps) + 4);
+        var pmsb = 0;
+        var plsb = 0;
+        if (idr == 0) { pmsb = load64(dpb + 64); plsb = load64(dpb + 72); }
+        lsb = h264_sh_poc_lsb(sh);
+        msb = pmsb;   # (8-3)
+        if ((lsb < plsb) && ((plsb - lsb) >= (max_lsb / 2))) { msb = pmsb + max_lsb; }
+        if ((lsb > plsb) && ((lsb - plsb) > (max_lsb / 2))) { msb = pmsb - max_lsb; }
+        top = msb + lsb;   # (8-4)
+        bot = top + h264_sh_delta_poc_bottom(sh);   # (8-5)
+    } else {   # FrameNumOffset (8-6, 8-11)
+        if (idr == 0) {
+            fno = load64(dpb + 80);
+            if (load64(dpb + 88) > fnum) { fno = fno + max_fn; }
+        }
+        if (t == 1) {   # 8.2.1.2
+            var n = h264_sps_poc_cycle_length(sps);
+            var abs = 0;
+            if (n != 0) { abs = fno + fnum; }   # (8-7)
+            if ((ref == 0) && (abs > 0)) { abs = abs - 1; }
+            var expected = 0;
+            if (abs > 0) {   # (8-8), (8-9)
+                var cycles = (abs - 1) / n;
+                var in_cycle = (abs - 1) % n;
+                expected = cycles * h264_sps_expected_delta_per_poc_cycle(sps);
+                var i = 0;
+                while (i <= in_cycle) { expected = expected + h264_sps_offset_for_ref_frame(sps, i); i = i + 1; }
+            }
+            if (ref == 0) { expected = expected + h264_sps_offset_for_non_ref_pic(sps); }
+            top = expected + h264_sh_delta_poc0(sh);   # (8-10)
+            bot = top + h264_sps_offset_for_top_to_bottom_field(sps) + h264_sh_delta_poc1(sh);
+        } else {   # 8.2.1.3, (8-12), (8-13)
+            var tmp = 2 * (fno + fnum);
+            if (idr != 0) { tmp = 0; }
+            if ((idr == 0) && (ref == 0)) { tmp = tmp - 1; }
+            top = tmp;
+            bot = tmp;
+        }
+    }
+    store64(dpb + 104, ref);
+    store64(dpb + 112, h264_dpb_has_mmco5(sh));
+    store64(dpb + 120, msb);
+    store64(dpb + 128, lsb);
+    store64(dpb + 136, fno);
+    store64(dpb + 144, fnum);
+    store64(dpb + 152, top);
+    store64(dpb + 160, bot);
+    store64(dpb + 200, idr);
+    if (bot < top) { return bot; }
+    return top;
+}
+
+# ================================================================
+# Output
+# ================================================================
+
+# C.4.5.3: the waiting picture with the smallest PicOrderCnt becomes ready, next in output order. 1, or 0 when none
+# waits.
+fn h264_dpb_bump(dpb): i64 {
+    var best = 0 - 1;
+    var i = 0;
+    while (i < load64(dpb + 16)) {
+        var s = h264_dpb_slot(dpb, i);
+        if (load64(s + 16) == H264_SLOT_WAITING) {
+            if ((best < 0) || (load64(s + 24) < load64(h264_dpb_slot(dpb, best) + 24))) { best = i; }
+        }
+        i = i + 1;
+    }
+    if (best < 0) { return 0; }
+    var b = h264_dpb_slot(dpb, best);
+    store64(b + 16, H264_SLOT_READY);
+    store64(b + 32, load64(dpb + 32));
+    store64(dpb + 32, load64(dpb + 32) + 1);
+    return 1;
+}
+
+fn h264_dpb_bump_all(dpb): i64 {
+    var more = 1;
+    while (more != 0) { more = h264_dpb_bump(dpb); }
+    return 0;
+}
+
+# the picture handed out last is no longer the caller's
+fn h264_dpb_release(dpb): i64 {
+    var t = load64(dpb + 48);
+    if (t >= 0) {
+        store64(h264_dpb_slot(dpb, t) + 16, H264_SLOT_EMPTY);
+        store64(dpb + 48, 0 - 1);
+    }
+    return 0;
+}
+
+# The next picture in output order, as its cropped DrFrame, or 0 when none is ready. The picture stays valid
+# until the next h264_dpb_output, h264_dpb_start or h264_dpb_flush.
+fn h264_dpb_output(dpb): i64 {
+    h264_dpb_release(dpb);
+    var best = 0 - 1;
+    var i = 0;
+    while (i < load64(dpb + 16)) {
+        var s = h264_dpb_slot(dpb, i);
+        if (load64(s + 16) == H264_SLOT_READY) {
+            if ((best < 0) || (load64(s + 32) < load64(h264_dpb_slot(dpb, best) + 32))) { best = i; }
+        }
+        i = i + 1;
+    }
+    if (best < 0) { return 0; }
+    var b = h264_dpb_slot(dpb, best);
+    store64(b + 16, H264_SLOT_TAKEN);
+    store64(dpb + 48, best);
+    return load64(b + 8);
+}
+
+# PicOrderCnt of the picture h264_dpb_output handed out last (0 when none is out).
+fn h264_dpb_out_poc(dpb): i64 {
+    var t = load64(dpb + 48);
+    if (t < 0) { return 0; }
+    return load64(h264_dpb_slot(dpb, t) + 24);
+}
+
+# ================================================================
+# The picture being decoded
+# ================================================================
+
+# An empty slot (the array doubled when none is), or -1 on OOM. Each slot's view record is kept for its life.
+fn h264_dpb_free_slot(dpb): i64 {
+    var cap = load64(dpb + 16);
+    var i = 0;
+    while (i < cap) {
+        if (load64(h264_dpb_slot(dpb, i) + 16) == H264_SLOT_EMPTY) { return i; }
+        i = i + 1;
+    }
+    var ncap = cap * 2;
+    if (ncap < 4) { ncap = 4; }
+    var ns = dr_alloc_keep(ncap * H264_DPB_SLOT);
+    if (ns == 0) { return 0 - 1; }
+    dr_fill(ns, 0, ncap * H264_DPB_SLOT);
+    if (cap > 0) { dr_copy(ns, load64(dpb + 8), cap * H264_DPB_SLOT); }
+    var k = cap;
+    while (k < ncap) {
+        var v = dr_alloc_keep(DR_FRAME_SIZE);
+        if (v == 0) { return 0 - 1; }
+        dr_fill(v, 0, DR_FRAME_SIZE);
+        store64(ns + (k * H264_DPB_SLOT) + 8, v);
+        k = k + 1;
+    }
+    store64(dpb + 8, ns);
+    store64(dpb + 16, ncap);
+    return cap;
+}
+
+# Lay the view of frame f cropped as `sps` says (7-19 - 7-22 at ChromaArrayType 1, frame_mbs_only_flag 1:
+# CropUnitX = CropUnitY = 2) into the record v: the same samples, its origin moved and its extent cut.
+fn h264_dpb_view(v, f, sps): i64 {
+    dr_copy(v, f, DR_FRAME_SIZE);
+    var left = 0;
+    var top = 0;
+    if (h264_sps_cropping_flag(sps) != 0) {
+        left = h264_sps_crop_left(sps);
+        top = h264_sps_crop_top(sps);
+    }
+    var w = h264_sps_width(sps);
+    var h = h264_sps_height(sps);
+    store64(v + DR_FRAME_WIDTH, w);
+    store64(v + DR_FRAME_HEIGHT, h);
+    var p = 0;
+    while (p < 3) {
+        var sub = 0;
+        if (p > 0) { sub = 1; }
+        var stride = dr_frame_plane_stride(f, p);
+        # crop offsets in this plane's samples: 2 * offset in luma, the offset itself in 4:2:0 chroma
+        var ox = (2 * left) >> sub;
+        var oy = (2 * top) >> sub;
+        store64(v + DR_FRAME_PLANE_PTR + (p * 8), dr_frame_plane_ptr(f, p) + (((oy * stride) + ox) * 2));
+        store64(v + DR_FRAME_PLANE_W + (p * 8), w >> sub);
+        store64(v + DR_FRAME_PLANE_H + (p * 8), h >> sub);
+        store64(v + DR_FRAME_PLANE_AW + (p * 8), w >> sub);
+        store64(v + DR_FRAME_PLANE_AH + (p * 8), h >> sub);
+        p = p + 1;
+    }
+    return 0;
+}
+
+# Begin a picture under sps (its POC already derived by h264_dpb_poc): a slot and a frame of PicWidthInMbs * 16 x
+# FrameHeightInMbs * 16 samples from the pool, and its cropped view. The dpb size becomes the SPS's. Returns DR_OK,
+# DR_ERR_OOM, or the frame allocation's error.
+fn h264_dpb_start(dpb, sps): i64 {
+    h264_dpb_release(dpb);
+    var slot = h264_dpb_free_slot(dpb);
+    if (slot < 0) { return DR_ERR_OOM; }
+    var pool = load64(dpb);
+    # every frame no slot holds goes back to the pool before the new one is taken
+    dr_frame_pool_sweep(pool);
+    var i = 0;
+    while (i < load64(dpb + 16)) {
+        var s = h264_dpb_slot(dpb, i);
+        if (load64(s + 16) != H264_SLOT_EMPTY) { dr_frame_pool_root(pool, load64(s)); }
+        i = i + 1;
+    }
+    var w = (h264_sps_pic_width_in_mbs_minus1(sps) + 1) * 16;
+    var h = (2 - h264_sps_frame_mbs_only(sps)) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1) * 16;
+    var err = 0;
+    var prev = dr_frame_pool_use(pool);
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
+    dr_frame_pool_use(prev);
+    if (f == 0) { return err; }
+    var sl = h264_dpb_slot(dpb, slot);
+    store64(sl, f);
+    h264_dpb_view(load64(sl + 8), f, sps);
+    store64(sl + 16, H264_SLOT_DECODING);
+    store64(dpb + 40, slot);
+    store64(dpb + 24, h264_dpb_size_of(sps));
+    store64(dpb + 176, w / 16);
+    store64(dpb + 184, h / 16);
+    store64(dpb + 192, h264_dpb_size_of(sps));
+    return DR_OK;
+}
+
+# 1 when a picture under sps would change PicWidthInMbs, FrameHeightInMbs or the dpb size from the last picture
+# begun (C.4.4 item 2: no_output_of_prior_pics_flag is then inferred 1 by the HRD; drishti outputs the prior
+# pictures instead, as C.4.4's NOTE 3 asks of a decoder and as JM does).
+fn h264_dpb_size_changes(dpb, sps): i64 {
+    if (load64(dpb + 56) == 0) { return 0; }
+    var w = h264_sps_pic_width_in_mbs_minus1(sps) + 1;
+    var h = (2 - h264_sps_frame_mbs_only(sps)) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1);
+    if ((w != load64(dpb + 176)) || (h != load64(dpb + 184))) { return 1; }
+    if (h264_dpb_size_of(sps) != load64(dpb + 192)) { return 1; }
+    return 0;
+}
+
+# Drop the picture being decoded (an incomplete one when the stream stops).
+fn h264_dpb_abandon(dpb): i64 {
+    var c = load64(dpb + 40);
+    if (c >= 0) {
+        store64(h264_dpb_slot(dpb, c) + 16, H264_SLOT_EMPTY);
+        store64(dpb + 40, 0 - 1);
+    }
+    return 0;
+}
+
+# The picture being decoded is whole: apply mmco 5 to its order counts (8.2.1: after decoding, both less
+# tempPicOrderCnt), carry its values into the prev* state the next picture's POC and frame_num checks read, and
+# store it waiting for output (C.4.5.1 / C.4.5.2), bumping while more than `size` wait.
+fn h264_dpb_finish(dpb): i64 {
+    var c = load64(dpb + 40);
+    if (c < 0) { return 0; }
+    var top = load64(dpb + 152);
+    var bot = load64(dpb + 160);
+    var mmco5 = load64(dpb + 112);
+    if (mmco5 != 0) {
+        var tmp = top;
+        if (bot < tmp) { tmp = bot; }
+        top = top - tmp;
+        bot = bot - tmp;
+    }
+    var poc = top;
+    if (bot < poc) { poc = bot; }
+    if (load64(dpb + 104) != 0) {   # a reference picture: 8.2.1.1's and 7.4.3's "previous reference picture"
+        store64(dpb + 64, load64(dpb + 120));
+        store64(dpb + 72, load64(dpb + 128));
+        store64(dpb + 96, load64(dpb + 144));
+        if (mmco5 != 0) {
+            store64(dpb + 64, 0);
+            store64(dpb + 72, top);
+            store64(dpb + 96, 0);
+        }
+    }
+    store64(dpb + 80, load64(dpb + 136));   # 8.2.1.2 / 8.2.1.3's "previous picture"
+    store64(dpb + 88, load64(dpb + 144));
+    if (mmco5 != 0) { store64(dpb + 80, 0); store64(dpb + 88, 0); }
+    store64(dpb + 56, 1);
+    var s = h264_dpb_slot(dpb, c);
+    store64(s + 24, poc);
+    store64(s + 16, H264_SLOT_WAITING);
+    store64(dpb + 40, 0 - 1);
+    while (h264_dpb_count(dpb, H264_SLOT_WAITING) > load64(dpb + 24)) { h264_dpb_bump(dpb); }
+    return 0;
+}
+
+# End of stream: every waiting picture becomes ready, in output order (the picture being decoded is the caller's
+# to finish or abandon first).
+fn h264_dpb_flush(dpb): i64 {
+    h264_dpb_release(dpb);
+    h264_dpb_bump_all(dpb);
+    return 0;
+}

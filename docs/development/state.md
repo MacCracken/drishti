@@ -1988,7 +1988,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (60 `[lib]` modules, in `[lib]` dependency order)
+## Source (62 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2046,14 +2046,16 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h264_slice.cyr` | `h264_` (`h264_ps_store_*` / `h264_sh_*`) | the parameter-set store (7.4.1.2.1) and `slice_header()` (7.3.3) in full: list modification, the weight table with its inferred weights, reference marking, every 7.4.3 range (0.9.0) |
 | `src/h264_cavlc.cyr` | `h264_` (`h264_cavlc_*`) | CAVLC (9.2): `residual_block_cavlc()` with its refusals, the me(v) `coded_block_pattern` map; tables generated from the spec's text by `scripts/refs/h264_cavlc_ref.py --emit` (0.9.0 bite 2) |
 | `src/h264_mb.cyr` | `h264_` (`h264_pic_*` / `h264_mb_*`) | `slice_data()` of CAVLC I slices and `macroblock_layer()` (I_NxN 4x4, Intra_16x16, I_PCM): neighbours, nC, Intra4x4PredMode, QP; the picture's macroblock records and coefficient scratch (0.9.0 bite 2) |
-| `src/h264_dec.cyr` | `h264_` (`h264_decoder_*`) | the streaming decoder: NAL units in; the 0.9.x scope decided at activation, out-of-scope streams refused with a reason (`h264_decoder_refusal`), an in-scope I slice's data parsed whole and then refused `not-yet` until reconstruction is built, every other in-scope slice refused `not-yet` at its header (0.9.0) |
+| `src/h264_recon.cyr` | `h264_` (`h264_recon_*` / `h264_rc_*`) | intra reconstruction of one I macroblock: Intra_4x4 / Intra_16x16 / chroma prediction (8.3), I_PCM, the inverse zig-zag, QPC, flat LevelScale4x4, the DC transforms and the residual scaling and 4x4 transform (8.5), Clip1 into the picture (0.9.0 bite 3) |
+| `src/h264_dpb.cyr` | `h264_` (`h264_dpb_*`) | pictures in and out: picture order count of all three types with mmco 5 (8.2.1), the pictures waiting for output released in C.4's order (bumping by the dpb size of A.3.1 / Table A-1; everything at an IDR picture or an mmco 5), cropped DrFrame views from a DrFramePool (0.9.0 bite 3) |
+| `src/h264_dec.cyr` | `h264_` (`h264_decoder_*`) | the streaming decoder: NAL units in, pictures out (`h264_decoder_output`, `h264_decoder_flush`); the 0.9.x scope decided at activation, out-of-scope streams refused with a reason (`h264_decoder_refusal`); a CAVLC I slice with the 4x4 transform, flat scaling and the deblocking filter off DECODED, any other in-scope I slice's data parsed whole and refused `not-yet`, every other in-scope slice refused `not-yet` at its header; picture assembly (a picture whole before the next, arbitrary slice order refused) (0.9.0) |
 | `src/h265_nal.cyr` | `h265_` | strict Annex-B scan, 2-byte NAL hdr, RBSP extract |
 | `src/h265_ps.cyr` | `h265_` | PTL, VPS/SPS/PPS + crop math + the DR_FRAME_MAX_DIM cap |
 | `src/vpx_bool.cyr` | `vbool_` | RFC 6386 boolean coder, decoder + encoder; the end of buffer at VP9 9.2's BoolMaxBits |
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 60 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 62 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2061,8 +2063,8 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 - `make conformance-h264` (0.9.0) — the H.264 arc's gate: the JVT vectors (`tests/h264/jvt.tsv`, cached in the
   gitignored `build/h264-vectors/`, fetched and sha256-checked by the script) against their own syntax traces,
   ffmpeg's header trace and the JM reference YUV under a ratchet expectation per vector, and x264 / openh264
-  encodes against ffmpeg + openh264. Exit 0 / 1 / 2. About 8.5 minutes on 16 threads (bite 2's slice-data
-  comparison reads JM's largest traces). At 0.9.0 bite 2: 523 / 0 / 0.
+  encodes against ffmpeg + openh264. Exit 0 / 1 / 2. About 9 minutes on 16 threads (bite 2's slice-data
+  comparison reads JM's largest traces). At 0.9.0 bite 3: 528 / 0 / 0.
 - `make build` — smoke exercises one real operation per family, exit 0
 - `make test` — per-suite counts are NOT duplicated here; the current totals live in the newest version entry above, which is refreshed every cut (run `make test` for the current
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
@@ -2304,20 +2306,22 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > **NOW: 0.9.0, H.264 first pixels** (roadmap § 0.9.x; planned 2026-12-15). The user set the arc's scope to
 > **openh264 parity** (progressive 8-bit 4:2:0 Constrained Baseline / Main / High; everything else refused on purpose)
 > and its budget to about a dozen batches, two dozen at most. 0.9.0's outcome: CAVLC I slices decode bit-exact on the
-> gate. **Bites 1 and 2 are done** (see the CHANGELOG): `make conformance-h264` holds every JVT vector's headers to its
-> own trace and to ffmpeg's, every slice-data element of the CAVLC I slices drishti parses to JM's decoder traces
-> (with bit positions), its decode to a ratchet expectation, and nine x264 / openh264 all-intra encodes to ffmpeg +
-> openh264. Every in-scope stream still decodes no picture: an I slice's data is parsed whole, then refused
-> `not-yet`. The corpus is cached in the gitignored `build/h264-vectors/` (fetched by the gate; the spec PDF is
-> `build/h264-spec/`).
+> gate. **Bites 1, 2 and 3 are done** (see the CHANGELOG): `make conformance-h264` holds every JVT vector's headers to
+> its own trace and to ffmpeg's, every slice-data element of the CAVLC I slices drishti parses to JM's decoder traces
+> (with bit positions), its decode to a ratchet expectation frame by frame against JM's YUV, and fourteen x264 /
+> openh264 all-intra encodes to ffmpeg + openh264. FIRST PIXELS (bite 3): a CAVLC I slice with the deblocking filter
+> off decodes bit-exact (five JVT vectors every frame, seven more their leading intra picture, seven encodes);
+> pictures leave in output order, cropped. The corpus is cached in the gitignored `build/h264-vectors/` (fetched by
+> the gate; the spec PDF is `build/h264-spec/`).
 >
-> **0.9.0, the bites still to come:** (3) intra prediction (8.3.1.2, 8.3.3, 8.3.4), scaling and the inverse
-> transforms (8.5), reconstruction into a DrFrame and cropped output, so the no-deblocking cases match
-> (`x264-intra-nodeblock`, `x264-intra-qp10`, `CVFC1_Sony_C`'s I frames — its readme says loop filter off); the
-> coefficients wait in the H264MbCoef scratch of `src/h264_mb.cyr`, parse and reconstruction to interleave per
-> macroblock; (4) deblocking of intra edges (8.7), the outcome; (5) the cut (review, docs, version). As each bite
-> lands, move the expectations it changes in `tests/h264/jvt.tsv` (through `scripts/h264-jvt-manifest.py`'s MANUAL
-> table where a decision is hand-made) and in GEN_CASES.
+> **0.9.0, the bites still to come:** (4) the deblocking filter of intra edges (8.7), the outcome: today
+> `h264_dec_decodable` refuses `not-yet` every slice with `disable_deblocking_filter_idc` other than 1 (BA1_Sony_D,
+> BAMQ1_JVC_C, BASQP1_Sony_C, SVA_BA1_B, CVFC1_Sony_C's I frames — despite an older note, ffmpeg's trace shows its
+> filter ON — and every leading I picture of the deblocked CAVLC vectors wait on it; the reconstructed picture is
+> the filter's input, the MB records hold the QPs and kinds its boundary strengths read); (5) the cut (review,
+> docs, version). As each bite lands, regenerate `tests/h264/jvt.tsv` (`scripts/h264-jvt-manifest.py`: it seeds
+> each expectation from a decode run and the gate then judges those frames against JM; hand-made decisions go in its
+> MANUAL table) and move GEN_CASES.
 >
 > **WORK TO BE DONE — 2026-12-15.** In order:
 >

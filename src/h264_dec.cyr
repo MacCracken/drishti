@@ -14,9 +14,24 @@
 # What is in scope but not built yet is refused the same way with
 # H264_REFUSE_NOT_YET, so the conformance gate can hold each stream to exactly
 # how far the decoder gets (roadmap.md § 0.9.x lists the batches that build
-# the rest). 0.9.0 bite 2: an I slice under CAVLC has its data parsed in full
-# (src/h264_mb.cyr) before the refusal, so a malformed one fails instead; every
-# other slice is refused at its header.
+# the rest). 0.9.0 bite 3 DECODES an I slice under CAVLC with the 4x4
+# transform, flat scaling and the deblocking filter off
+# (disable_deblocking_filter_idc 1): parsed (src/h264_mb.cyr), reconstructed
+# (src/h264_recon.cyr), and its picture output in order (src/h264_dpb.cyr).
+# Any other CAVLC I slice in scope has its data parsed in full before the
+# refusal, so a malformed one fails instead; every other slice is refused at
+# its header. Picture assembly refuses, beside: a gap in frame_num and an IDR
+# picture with no_output_of_prior_pics_flag 1 while pictures wait (both
+# need the reference pictures of 0.9.1, src/h264_dpb.cyr), and arbitrary slice
+# order (H264_REFUSE_ASO: a slice that starts before the previous slice of its
+# picture, which the Main and High profiles do not allow).
+#
+# OUTPUT: after each push, h264_decoder_output hands out the pictures ready
+# for output in output order, cropped (a DrFrame view: 16-bit samples, the
+# picture's visible extent), each valid until the next call on the decoder;
+# h264_decoder_flush ends the stream (the last picture finishes, every waiting
+# one becomes ready). After a refusal or a failure the stream stops, and a
+# flush still releases what was decoded whole before it.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/h264_trace.cyr,
@@ -35,7 +50,7 @@
 #   +32: slices  — slice NAL units parsed
 #   +40: last    — the last slice's H264SliceHdr (0 before the first)
 #   +48: pic     — the H264Pic the current picture's slices parse into
-#   +56: reserved
+#   +56: dpb     — the H264Dpb: picture order count, output (src/h264_dpb.cyr)
 
 enum H264Refuse {
     H264_REFUSE_NONE           = 0;
@@ -78,9 +93,13 @@ fn h264_decoder_new(): i64 {
     if (st == 0) { return 0; }
     store64(d, st);
     if (h264_cavlc_init() != DR_OK) { return 0; }
+    if (h264_recon_init() != DR_OK) { return 0; }
     var pic = h264_pic_new();
     if (pic == 0) { return 0; }
     store64(d + 48, pic);
+    var dpb = h264_dpb_new();
+    if (dpb == 0) { return 0; }
+    store64(d + 56, dpb);
     return d;
 }
 
@@ -90,6 +109,7 @@ fn h264_decoder_units(d): i64 { return load64(d + 24); }
 fn h264_decoder_slices(d): i64 { return load64(d + 32); }
 fn h264_decoder_last_slice(d): i64 { return load64(d + 40); }
 fn h264_decoder_ps(d): i64 { return load64(d); }
+fn h264_decoder_dpb(d): i64 { return load64(d + 56); }
 
 fn h264_dec_fail(d, code): i64 {
     if (load64(d + 8) == DR_OK) { store64(d + 8, code); }
@@ -126,8 +146,10 @@ fn h264_dec_scope(sps, pps, sh): i64 {
 # decoder's sticky error: once a unit fails or is refused, every later push
 # returns the same code (h264_decoder_refusal says why a refusal happened).
 #   SPS / PPS        — parsed and kept (7.4.1.2.1); a parse error fails the unit
-#   slices (1, 5)    — the header parsed, the scope checked, then (bite 1)
-#                      H264_REFUSE_NOT_YET for the slice data
+#   slices (1, 5)    — the header parsed; a slice that begins a new picture
+#                      finishes the previous one (whole, or H264_ERR_MISSING_MB);
+#                      the scope checked; then decoded (h264_dec_decodable),
+#                      or its data parsed and H264_REFUSE_NOT_YET
 #   partitions 2-4   — H264_REFUSE_DATA_PARTITION
 #   everything else  — ignored: SEI, AUD, end of sequence / stream, filler,
 #                      SPS extension and auxiliary slices (7.4.1.2.3: a decoder
@@ -181,18 +203,108 @@ fn h264_decoder_push(d, nal, len): i64 {
     store64(d + 40, sh);
     var pps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
     var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
+    var newpic = h264_sh_new_picture(prev, sh, sps);
+    var dpb = load64(d + 56);
+    var pic = load64(d + 48);
+    if (newpic && h264_dpb_has_cur(dpb)) {
+        # the previous picture is over: it must be whole
+        if (h264_pic_complete(pic) == 0) { return h264_dec_fail(d, H264_ERR_MISSING_MB); }
+        h264_dpb_finish(dpb);
+    }
     var why = h264_dec_scope(sps, pps, sh);
     if (why != H264_REFUSE_NONE) { return h264_dec_refuse(d, why); }
-    if (h264_mb_parseable(sps, pps, sh)) {
-        var pic = load64(d + 48);
-        if (h264_sh_new_picture(prev, sh, sps)) {
-            rc = h264_pic_begin(pic, sps);
+    if (h264_dec_decodable(sps, pps, sh) == 0) {
+        if (h264_mb_parseable(sps, pps, sh)) {
+            if (newpic) {
+                rc = h264_pic_begin(pic, sps);
+                if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+            }
+            rc = h264_slice_data_i(pic, br, sh, rb, rlen);
             if (rc != DR_OK) { return h264_dec_fail(d, rc); }
         }
-        rc = h264_slice_data_i(pic, br, sh, rb, rlen);
-        if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+        return h264_dec_refuse(d, H264_REFUSE_NOT_YET);
     }
-    return h264_dec_refuse(d, H264_REFUSE_NOT_YET);
+    if (newpic) {
+        rc = h264_dec_picture_start(d, sps, pps, sh);
+        if (rc != DR_OK) { return rc; }
+    } else {
+        if (h264_dpb_has_cur(dpb) == 0) { return h264_dec_fail(d, H264_ERR_BAD_SLICE); }
+        # arbitrary slice order: a slice starting before the previous one of its picture (A.2.2: not in Main / High)
+        if (h264_sh_first_mb(sh) < h264_dpb_cur_last_first_mb(dpb)) { return h264_dec_refuse(d, H264_REFUSE_ASO); }
+    }
+    h264_dpb_set_last_first_mb(dpb, h264_sh_first_mb(sh));
+    rc = h264_slice_data_i(pic, br, sh, rb, rlen);
+    if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+    return DR_OK;
+}
+
+# 1 when 0.9.0 decodes the slice whole: one h264_mb_parseable parses (a CAVLC I slice in scope, 4x4 transforms),
+# with flat scaling (no scaling matrix in the SPS or the PPS) and the deblocking filter off for it
+# (disable_deblocking_filter_idc 1). Scaling matrices come with 0.9.3, the deblocking filter with the next bite.
+fn h264_dec_decodable(sps, pps, sh): i64 {
+    if (h264_mb_parseable(sps, pps, sh) == 0) { return 0; }
+    if ((h264_sps_scaling_matrix_flag(sps) != 0) || (h264_pps_scaling_matrix_flag(pps) != 0)) { return 0; }
+    if (h264_sh_disable_deblock(sh) != 1) { return 0; }
+    return 1;
+}
+
+# The first slice of a picture the decoder decodes: the frame_num check (7.4.3), the pictures an IDR picture or an
+# mmco 5 outputs first (C.4.4), its picture order count (8.2.1), and its frame. Returns DR_OK or the decoder's
+# sticky error (a refusal or a failure).
+fn h264_dec_picture_start(d, sps, pps, sh): i64 {
+    var dpb = load64(d + 56);
+    var pic = load64(d + 48);
+    var idr = 0;
+    if (h264_sh_nal_type(sh) == H264_NAL_IDR) { idr = 1; }
+    if ((idr == 0) && h264_dpb_have_prev(dpb)) {
+        # a gap in frame_num (8.2.5.2) infers "non-existing" reference frames: the reference pictures of 0.9.1
+        var max_fn = 1 << (h264_sps_log2_max_frame_num_minus4(sps) + 4);
+        var prf = h264_dpb_prev_ref_frame_num(dpb);
+        var fnum = h264_sh_frame_num(sh);
+        if ((fnum != prf) && (fnum != ((prf + 1) % max_fn))) { return h264_dec_refuse(d, H264_REFUSE_NOT_YET); }
+    }
+    if (idr != 0) {
+        if (h264_sh_no_output_of_prior_pics(sh) != 0) {
+            # C.4.4 drops the prior pictures C.4 has not output yet; until 0.9.1 tracks C.4's fullness the store
+            # cannot tell which those are
+            if (h264_dpb_count(dpb, H264_SLOT_WAITING) > 0) { return h264_dec_refuse(d, H264_REFUSE_NOT_YET); }
+        }
+        h264_dpb_bump_all(dpb);   # C.4.4 (and a size change, C.4.4 item 2 with its NOTE 3: output, not dropped)
+    }
+    if (h264_dpb_has_mmco5(sh)) { h264_dpb_bump_all(dpb); }
+    if ((idr == 0) && h264_dpb_size_changes(dpb, sps)) { return h264_dec_fail(d, H264_ERR_BAD_SLICE); }
+    h264_dpb_poc(dpb, sps, sh);
+    var rc = h264_dpb_start(dpb, sps);
+    if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+    rc = h264_pic_begin(pic, sps);
+    if (rc != DR_OK) { h264_dpb_abandon(dpb); return h264_dec_fail(d, rc); }
+    h264_pic_set_frame(pic, h264_dpb_cur_frame(dpb), h264_pps_chroma_qp_index_offset(pps),
+      h264_pps_second_chroma_qp_index_offset(pps));
+    return DR_OK;
+}
+
+# The next picture in output order (a cropped DrFrame of 16-bit samples) or 0 when none is ready; valid until the
+# next call on the decoder.
+fn h264_decoder_output(d): i64 { return h264_dpb_output(load64(d + 56)); }
+# PicOrderCnt (8.2.1, relative to the last IDR picture or mmco 5) of the picture h264_decoder_output handed out last.
+fn h264_decoder_output_poc(d): i64 { return h264_dpb_out_poc(load64(d + 56)); }
+
+# End of the stream: the picture being decoded finishes (it must be whole), and every picture waiting for output
+# becomes ready (take them with h264_decoder_output). After a refusal or a failure the unfinished picture is
+# dropped instead and the pictures decoded whole before it are released all the same. Returns DR_OK, the
+# decoder's sticky error, or H264_ERR_MISSING_MB for a last picture that is not whole (which then sticks).
+fn h264_decoder_flush(d): i64 {
+    var dpb = load64(d + 56);
+    if (h264_dpb_has_cur(dpb)) {
+        if ((load64(d + 8) == DR_OK) && h264_pic_complete(load64(d + 48))) {
+            h264_dpb_finish(dpb);
+        } else {
+            h264_dpb_abandon(dpb);
+            if (load64(d + 8) == DR_OK) { h264_dec_fail(d, H264_ERR_MISSING_MB); }
+        }
+    }
+    h264_dpb_flush(dpb);
+    return load64(d + 8);
 }
 
 fn h264_decoder_pic(d): i64 { return load64(d + 48); }

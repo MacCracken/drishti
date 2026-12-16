@@ -337,10 +337,13 @@ fn fam_h264_nal(buf, len): i64 {
     return fam_mix(x, fam_epb_roundtrip(rb, rl));
 }
 # The whole stream through the H.264 decoder (0.9.0): its parameter-set store, slice header parse and scope
-# refusals. Every outcome is a documented code; a refusal carries a reason and only a refusal does; the decoder's
-# error is sticky (one more unit returns it again).
+# refusals, and (bite 3) the pictures it decodes. Every outcome is a documented code; a refusal carries a reason and
+# only a refusal does; the decoder's error is sticky (one more unit returns it again); the flush that ends the stream
+# returns a documented code too, and every picture it then hands out is inside the coded picture's extent with 8-bit
+# samples (its corners and centre read).
 var Fam_H264Headers = 0;   # decoder runs that parsed a slice header
 var Fam_H264NotYet = 0;    # ...and refused it as not built yet (in scope; an I slice's data parsed whole first)
+var Fam_H264Pics = 0;      # pictures the decoder output
 fn fam_h264_dec(buf, len): i64 {
     var d = h264_decoder_new();
     if (d == 0) { return 0; }
@@ -349,8 +352,8 @@ fn fam_h264_dec(buf, len): i64 {
     fam_check((rc == DR_OK) || (rc == DR_ERR_UNSUPPORTED) || (rc == DR_ERR_TRUNCATED) || (rc == DR_ERR_BAD_VLC)
       || (rc == DR_ERR_FORBIDDEN_BIT) || (rc == DR_ERR_OVERSIZE) || (rc == DR_ERR_OOM)
       || (rc == H264_ERR_NO_START_CODE) || (rc == H264_ERR_BAD_SPS) || (rc == H264_ERR_BAD_PPS)
-      || (rc == H264_ERR_BAD_SLICE) || (rc == H264_ERR_MISSING_PS) || (rc == H264_ERR_BAD_MB),
-      "h264 decoder outcome is a documented code");
+      || (rc == H264_ERR_BAD_SLICE) || (rc == H264_ERR_MISSING_PS) || (rc == H264_ERR_BAD_MB)
+      || (rc == H264_ERR_MISSING_MB), "h264 decoder outcome is a documented code");
     if (rc == DR_ERR_UNSUPPORTED) {
         fam_check((why >= H264_REFUSE_INTERLACED) && (why <= H264_REFUSE_NOT_YET), "a refusal names its reason");
     } else {
@@ -400,6 +403,38 @@ fn fam_h264_dec(buf, len): i64 {
         a = a + 1;
     }
     fam_check(bad == 0, "every parsed h264 macroblock inside its ranges");
+    # the end of the stream: a documented code (the sticky one, or the last picture found incomplete), then every
+    # picture out within the coded picture, its samples 8 bits
+    var frc = h264_decoder_flush(d);
+    fam_check((frc == rc) || ((rc == DR_OK) && ((frc == H264_ERR_MISSING_MB) || (frc == DR_ERR_OOM))),
+      "the h264 flush returns the sticky code, or the last picture incomplete");
+    var f = h264_decoder_output(d);
+    var nout = 0;
+    while ((f != 0) && (nout < 64)) {
+        var fw = dr_frame_width(f);
+        var fh = dr_frame_height(f);
+        fam_check((fw > 0) && (fh > 0) && (fw <= (h264_pic_width(pic) * 16)) && (fh <= (h264_pic_height(pic) * 16)),
+          "an output h264 picture is inside the coded picture");
+        var cs = 0;
+        var cy = 0;
+        while (cy < 3) {
+            var sy = (cy * (fh - 1)) / 2;
+            var cx = 0;
+            while (cx < 3) {
+                var sv = dr_frame_get(f, 0, (cx * (fw - 1)) / 2, sy);
+                if ((sv < 0) || (sv > 255)) { cs = cs + 1; }
+                x = fam_mix(x, sv);
+                cx = cx + 1;
+            }
+            cy = cy + 1;
+        }
+        var cv = dr_frame_get(f, 2, (fw - 1) >> 1, (fh - 1) >> 1);
+        if ((cv < 0) || (cv > 255)) { cs = cs + 1; }
+        fam_check(cs == 0, "an output h264 picture's samples are 8 bits");
+        Fam_H264Pics = Fam_H264Pics + 1;
+        nout = nout + 1;
+        f = h264_decoder_output(d);
+    }
     return x;
 }
 fn fam_h264_ab(buf, len): i64 {
@@ -918,8 +953,19 @@ fn test_families_fuzz() {
     fam_hex_part("dbd072b7ffb92eec8ed9cdfcb2ce029c651e1bc71ffce24bd24c9cffefc80063843f0d7b7fcf78880288105937b9c957");
     fam_hex_part("b92401c12e3c2c0703825c38580be3c18287a67f77ffef7f0d100486901f9e555d370b426099b83a1310");
     fam_hex_done(FAM_H264_AB);
+    # 0.9.0 bite 3: the same picture with the deblocking filter off (disable_deblocking_filter_idc 1, x264
+    # --no-deblock), which the decoder DECODES: mutants reach the reconstruction, the picture assembly and the output
+    fam_hex_part("000000016742c00adc9684000003000400000300ca3c489e0000000168ce0212c8000000016588843ac4222a00c0843f");
+    fam_hex_part("01d48007d9996640005accd228d07c9dfe0e843322a1119771565b9f05b23725387d9dfec0ea748e9a2bfe85ab8d0a91");
+    fam_hex_part("fcebad58b2f3ed5e8947b727a7a87a4a983f3fbe48b4ed85bb6f81000100c716140cc0800556491a088791e7835c2a38");
+    fam_hex_part("fc3cffe70a791434540bd6e8192dbd46194ffe0879782d0dfffb8e0acc7654697588c20d7614e3c000401f01644a955d");
+    fam_hex_part("cb48cb37c7ffe17f99915088cb004117229c3eddfe9d4c245515aeec332b468d6af50dd1283a5bfdb3a4b4c7907506b9");
+    fam_hex_part("4ddea56e1e4546fad3b4e4c9a0ea91a742a48f36030001a40008060678d01bd104ffdec55c24b984b4d4814957f7d674");
+    fam_hex_part("dbd072b7ffb92eec8ed9cdfcb2ce029c651e1bc71ffce24bd24c9cffefc80063843f0d7b7fcf78880288105937b9c957");
+    fam_hex_part("b92401c12e3c2c0703825c38580be3c18287a67f77ffef7f0d100486901f9e555d370b426099b83a1310");
+    fam_hex_done(FAM_H264_AB);
     var nreal = Fam_NSeed;
-    assert_eq(nreal, 28, "28 seeds: 24 real headers, 2 Annex-B streams of them, two real H.264 streams");
+    assert_eq(nreal, 29, "29 seeds: 24 real headers, 2 Annex-B streams of them, three real H.264 streams");
     # every clean seed parses (the parsers accept what the real encoders made)
     var i = 0;
     var seeds_ok = 1;
@@ -985,11 +1031,14 @@ fn test_families_fuzz() {
     print_num(Fam_H264Headers);
     print(" H.264 slice headers parsed (", 29);
     print_num(Fam_H264NotYet);
-    print(" refused not-yet), ", 19);
+    print(" refused not-yet, ", 18);
+    print_num(Fam_H264Pics);
+    print(" pictures out), ", 16);
     print_num(Fam_Bad);
     print(" oracle failures\n", 17);
     assert_gt(accepted, 10, "structured VP9 headers reach the accepted path");
     assert_gt(Fam_H264NotYet, 100, "H.264 mutants reach the slice header and the scope checks");
+    assert_gt(Fam_H264Pics, 50, "H.264 mutants reach the reconstruction and the output");
     assert_eq(Fam_Bad, 0,
       "no crash or hang; documented sticky codes; spans inside; records in range and the cap; round trips hold");
     return 0;

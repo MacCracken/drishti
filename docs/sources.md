@@ -127,7 +127,13 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   exact-division `slice_group_change_cycle` width), 7.3.3.1 / 7.4.3.1 (`ref_pic_list_modification()`), 7.3.3.2 /
   7.4.3.2 (`pred_weight_table()` and its inferred weights), 7.3.3.3 / 7.4.3.3 (`dec_ref_pic_marking()`), Table 7-6
   (slice_type), E.1.1 / E.1.2 / E.2.1 (VUI, HRD, their defaults), 7.4.1.2.1 (parameter-set activation and
-  replacement), A.2 (which profile each tool belongs to: the 0.9.x scope refuses by feature).
+  replacement), A.2 (which profile each tool belongs to: the 0.9.x scope refuses by feature). Bite 3 added 6.4.3 /
+  6.4.9 / 6.4.12 (block positions and neighbouring locations), 8.2.1 (picture order count, all three types, mmco 5),
+  8.3.1.2 / 8.3.3 / 8.3.4 / 8.3.5 (intra prediction, I_PCM), 8.5.1 / 8.5.2 / 8.5.4 / 8.5.6 / 8.5.8 - 8.5.12 /
+  8.5.14 (transform decoding, Tables 8-13 and 8-15), 7.4.2.1.1's cropping (7-19 - 7-22), A.3.1 item h and Table A-1
+  (MaxDpbMbs, level 1b), C.4.4 / C.4.5 (output order). Many of those clauses' formulas are IMAGES in the PDF, lost
+  from its text layer (8-118 - 8-120, 8-126 / 8-127, 8-132 - 8-141, 8-148 / 8-149, 8-304, 8-315, 8-320, 8-324,
+  Figures 8-6 / 8-7): they were read from the pages rendered to PNG (PyMuPDF `get_pixmap`), never from memory.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the

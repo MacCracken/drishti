@@ -1767,7 +1767,9 @@ fn fx_idr_slice(pps, poc, red, slice_type, out_len): i64 {
 }
 
 # One decoder, one SPS (`sps_b`), a PPS 0 -> SPS 0, one IDR slice of
-# `slice_type`: the refusal reason.
+# `slice_type`: the refusal reason, or H264_REFUSE_NONE when the slice decoded
+# (0.9.0 bite 3: an in-scope CAVLC I slice with the deblocking filter off, as
+# fx_idr_slice_n writes it).
 # `red`: 0 no redundant_pic_cnt_present_flag; 1 the flag with redundant_pic_cnt 0
 # (a primary slice); 2 the flag with redundant_pic_cnt 1 (a redundant slice).
 fn fx_scope(sps_b, sps_n, red, slice_type): i64 {
@@ -1785,21 +1787,22 @@ fn fx_scope(sps_b, sps_n, red, slice_type): i64 {
     var sb = fx_idr_slice_n(0, poc, red, slice_type, h264_sps_frame_mbs_only(sps),
       h264_sps_separate_colour_plane(sps), nmbs, &sn);
     var rc = fx_push(d, sps_b, sps_n, pb, pn, H264_NAL_IDR, 3, sb, sn);
+    if (rc == DR_OK) { return H264_REFUSE_NONE; }
     if (rc != DR_ERR_UNSUPPORTED) { return 100 + rc; }
     return h264_decoder_refusal(d);
 }
 
 fn test_dec_scope() {
     var n = 0;
-    # in scope (Baseline 4:2:0 8-bit progressive): refused only as not built yet
+    # in scope (Baseline 4:2:0 8-bit progressive): the I slice decodes
     var b = fx_sps(66, 0, 1, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
-    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_NOT_YET, "Baseline I: refused not-yet");
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_NONE, "Baseline I: decoded");
     # High with 4:2:0 8-bit is in scope too
     b = fx_sps(100, 0, 1, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
-    assert_eq(fx_scope(b, n, 0, 7), H264_REFUSE_NOT_YET, "High 4:2:0 8-bit: refused not-yet");
+    assert_eq(fx_scope(b, n, 0, 7), H264_REFUSE_NONE, "High 4:2:0 8-bit: decoded");
     # a wider profile using only in-scope features decodes: refusal is by feature
     b = fx_sps(122, 0, 1, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
-    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_NOT_YET, "High 4:2:2 profile at 4:2:0 8-bit: refused not-yet");
+    assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_NONE, "High 4:2:2 profile at 4:2:0 8-bit: decoded");
     b = fx_sps(66, 0, 1, 0, 0, 0, 0, 0, 10, 4, 0, 0, &n);
     assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_INTERLACED, "frame_mbs_only 0: interlaced");
     b = fx_sps(77, 0, 1, 0, 0, 0, 0, 0, 10, 4, 0, 1, &n);
@@ -1818,7 +1821,7 @@ fn test_dec_scope() {
     assert_eq(fx_scope(b, n, 0, 2), H264_REFUSE_LOSSLESS, "qpprime bypass: lossless");
     b = fx_sps(66, 0, 1, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
     # redundant_pic_cnt_present_flag 1: a primary slice (cnt 0) is in scope, a redundant one is not
-    assert_eq(fx_scope(b, n, 1, 2), H264_REFUSE_NOT_YET, "primary slice with the flag: refused not-yet");
+    assert_eq(fx_scope(b, n, 1, 2), H264_REFUSE_NONE, "primary slice with the flag: decoded");
     assert_eq(fx_scope(b, n, 2, 2), H264_REFUSE_REDUNDANT, "redundant_pic_cnt 1: redundant");
     assert_eq(fx_scope(b, n, 0, 9), H264_REFUSE_SP_SI, "SI slice: sp-si");
     # FMO: PPS with two slice groups
@@ -1914,7 +1917,7 @@ fn test_dec_stream() {
     d = h264_decoder_new();
     store8(fb, 0x67);                 # SPS header, one payload byte
     assert_eq(h264_decoder_push(d, fb, 2), DR_ERR_TRUNCATED, "truncated SPS fails");
-    # the whole of an Annex-B stream: SPS, PPS, IDR slice -> refused not-yet, after three units
+    # the whole of an Annex-B stream: SPS, PPS, IDR slice -> decoded (0.9.0 bite 3), three units
     d = h264_decoder_new();
     var s1 = 0;
     var s2 = 0;
@@ -1935,11 +1938,36 @@ fn test_dec_stream() {
     memcpy(all, w1, l1);
     memcpy(all + l1, w2, l2);
     memcpy(all + l1 + l2, w3, l3);
-    assert_eq(h264_decoder_push_annexb(d, all, l1 + l2 + l3), DR_ERR_UNSUPPORTED, "stream: refused");
-    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "stream: refused not-yet");
+    assert_eq(h264_decoder_push_annexb(d, all, l1 + l2 + l3), DR_OK, "stream: decoded");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NONE, "stream: no refusal");
     assert_eq(h264_decoder_units(d), 3, "stream: three units");
     assert_eq(h264_decoder_slices(d), 1, "stream: one slice parsed");
     assert_eq(h264_sh_slice_type(h264_decoder_last_slice(d)), 7, "stream: the slice's header kept");
+    # its picture: 99 I_NxN macroblocks, every block Intra_4x4_DC (each prev_intra4x4_pred_mode_flag 1 takes the
+    # predicted mode, DC where a neighbour is missing and DC from DC neighbours after), chroma DC, no residual: the
+    # first block has no neighbours (8-51: 1 << 7) and every later one averages 128s, so every sample is 128
+    assert_eq(h264_decoder_output(d), 0, "stream: nothing output before the end");
+    assert_eq(h264_decoder_flush(d), DR_OK, "stream: flushed");
+    var f = h264_decoder_output(d);
+    assert_eq(f != 0, 1, "stream: one picture out");
+    assert_eq(dr_frame_width(f), 176, "stream: 176 wide");
+    assert_eq(dr_frame_height(f), 144, "stream: 144 high");
+    var bad = 0;
+    var pl = 0;
+    while (pl < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, pl)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, pl)) {
+                if (dr_frame_get(f, pl, x, y) != 128) { bad = bad + 1; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        pl = pl + 1;
+    }
+    assert_eq(bad, 0, "stream: every sample 128");
+    assert_eq(h264_decoder_output(d), 0, "stream: one picture only");
     return 0;
 }
 

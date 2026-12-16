@@ -788,12 +788,25 @@ GEN_CASES = [
     # all-intra Constrained Baseline: CAVLC, Intra_4x4 / Intra_16x16, deblocking on
     ('x264-intra-qcif', 'x264', 5, 176, 144, '--profile baseline --keyint 1 --qp 26', 'refuse not-yet',
      lambda f: f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['profile'] == 66 and f['deblock_idc'] == {0}),
-    ('x264-intra-qp10', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 10', 'refuse not-yet',
+    ('x264-intra-qp10', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 10', 'all',
      lambda f: max(f['qp']) <= 10),
     ('x264-intra-qp45', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 45', 'refuse not-yet',
      lambda f: min(f['qp']) >= 40 and f['deblock_idc'] == {0}),
     ('x264-intra-nodeblock', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 30 --no-deblock',
-     'refuse not-yet', lambda f: f['deblock_idc'] == {1}),
+     'all', lambda f: f['deblock_idc'] == {1}),
+    # 0.9.0 bite 3, the deblocking filter off: cropping (neither dimension a multiple of 16; an odd number of
+    # macroblocks each way), slices (the neighbours a slice boundary takes away), a QP whose residual clips, and
+    # openh264's encoder
+    ('x264-intra-crop-nodeblock', 'x264', 3, 200, 120, '--profile baseline --keyint 1 --qp 24 --no-deblock', 'all',
+     lambda f: f['crop'] == 1 and f['deblock_idc'] == {1}),
+    ('x264-intra-odd-nodeblock', 'x264', 3, 34, 18, '--profile baseline --keyint 1 --qp 20 --no-deblock', 'all',
+     lambda f: f['crop'] == 1 and f['deblock_idc'] == {1}),
+    ('x264-intra-slices-nodeblock', 'x264', 3, 352, 288, '--profile baseline --keyint 1 --qp 28 --slices 4 '
+     '--no-deblock', 'all', lambda f: f['slices_per_pic'] == 4 and f['deblock_idc'] == {1}),
+    ('x264-intra-qp45-nodeblock', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 45 --no-deblock', 'all',
+     lambda f: min(f['qp']) >= 40 and f['deblock_idc'] == {1}),
+    ('openh264-intra-nodeblock', 'openh264', 5, 176, 144, '-iper 1 -rc -1 -lqp 0 26 -deblockIdc 1', 'all',
+     lambda f: f['pictures'] == 5 and f['slice_type'] <= {2, 7} and f['deblock_idc'] == {1}),
     ('x264-intra-deblock-offsets', 'x264', 3, 176, 144, '--profile baseline --keyint 1 --qp 34 --deblock -3:2',
      'refuse not-yet', lambda f: f['alpha'] == {-3} and f['beta'] == {2} and f['deblock_idc'] == {0}),
     ('x264-intra-slices', 'x264', 3, 352, 288, '--profile baseline --keyint 1 --qp 28 --slices 4',
