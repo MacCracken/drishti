@@ -154,6 +154,35 @@ def answers():
     return out
 
 
+def weighted_one_list(v, w, o, logWD):
+    """8.4.2.3.2, a prediction from one list (8-270 .. 8-272 at BitDepth 8: o * ( 1 << ( BitDepth - 8 ) ) is o):
+    Clip1( ( ( v * w + 2^( logWD - 1 ) ) >> logWD ) + o ) when logWD >= 1, else Clip1( v * w + o ). The spec's >> of
+    a negative product is arithmetic, as Python's is."""
+    if logWD >= 1:
+        return Clip1Y(((v * w + (1 << (logWD - 1))) >> logWD) + o)
+    return Clip1Y(v * w + o)
+
+
+# weights / offsets / denominators to answer for: the defaults (identity), the ends of 7.4.3.2's ranges (-128 ..
+# 127), logWD 0 (no rounding) and 7, negative weights (the arithmetic shift), clipping at both ends
+WP_CASES = [(1, 0, 0), (32, 0, 5), (128 // 2, 0, 6), (-128, 127, 7), (127, -128, 7), (-3, 200, 0), (5, -9, 0),
+            (40, -7, 5), (-40, 255, 5), (13, 3, 3), (127, 127, 1), (-128, -128, 1), (0, 64, 4), (77, 0, 6)]
+
+
+def wp_answers():
+    """wpkat( w, o, logWD, digest, v of 0, v of 128, v of 255 ): the digest over v = 0..255 of ( d * 31 + out + v )
+    mod 2^31."""
+    out = ['    # h264_inter_ref.py --wp: wpkat(w, o, logWD, digest over v 0..255, at v 0, 128, 255)']
+    for (w, o, ld) in WP_CASES:
+        d = 0
+        for v in range(256):
+            d = (d * 31 + weighted_one_list(v, w, o, ld) + v) % 2147483648
+        out.append('    wpkat(%d, %d, %d, %d, %d, %d, %d);' % (w, o, ld, d, weighted_one_list(0, w, o, ld),
+                                                              weighted_one_list(128, w, o, ld),
+                                                              weighted_one_list(255, w, o, ld)))
+    return out
+
+
 def check():
     planes = lcg_planes(7)
     Y = planes[0]
@@ -172,5 +201,7 @@ def check():
 if __name__ == '__main__':
     if '--answers' in sys.argv:
         print('\n'.join(answers()))
+    elif '--wp' in sys.argv:
+        print('\n'.join(wp_answers()))
     else:
         check()

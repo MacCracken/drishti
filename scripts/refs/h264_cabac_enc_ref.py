@@ -213,7 +213,7 @@ def inc_chroma(pic, addr):
     t = 0
     for w in (0, 1):
         n = pic.nb_mb(addr, w)
-        if n is not None and pic.mbs[n]['kind'] != 'PCM' and pic.mbs[n]['cmode'] != 0:
+        if n is not None and pic.mbs[n]['kind'] in ('I4', 'I16') and pic.mbs[n]['cmode'] != 0:
             t += 1
     return t
 
@@ -224,7 +224,7 @@ def inc_qpd(pic, addr):
     if prev is None or prev not in pic.mbs or pic.mbs[prev]['slice'] != pic.mbs[addr]['slice']:
         return 0
     m = pic.mbs[prev]
-    if m['kind'] == 'PCM':
+    if m['kind'] in ('PCM', 'PSKIP'):
         return 0
     if m['kind'] != 'I16' and m['cbp_l'] == 0 and m['cbp_c'] == 0:
         return 0
@@ -241,7 +241,7 @@ def inc_cbp_luma(pic, addr, b8, bins):
         m = pic.mbs[n]
         if m['kind'] == 'PCM':
             return 0
-        if (m['cbp_l'] >> b) & 1:
+        if m['kind'] != 'PSKIP' and (m['cbp_l'] >> b) & 1:
             return 0
         return 1
     xa, ya = (b8 % 2) * 8 - 1, (b8 // 2) * 8
@@ -260,7 +260,7 @@ def inc_cbp_chroma(pic, addr, binidx):
         n = pic.nb_mb(addr, w)
         if n is not None and pic.mbs[n]['kind'] == 'PCM':
             t.append(1)
-        elif n is None:
+        elif n is None or pic.mbs[n]['kind'] == 'PSKIP':
             t.append(0)
         elif binidx == 0 and pic.mbs[n]['cbp_c'] == 0:
             t.append(0)
@@ -272,7 +272,9 @@ def inc_cbp_chroma(pic, addr, binidx):
 
 
 def inc_cbf(pic, addr, cat, blk=0, c=0):
-    """9.3.3.1.1.9 for ctxBlockCat 0..4 (the current macroblock is Intra: an unavailable mbAddrN counts 1)."""
+    """9.3.3.1.1.9 for ctxBlockCat 0..4: an unavailable mbAddrN counts 1 for an Intra current macroblock, 0 for an
+    Inter one; a skipped neighbour codes no transform block (transBlockN not available: 0)."""
+    intra = pic.mbs[addr]['kind'] in ('I4', 'I16', 'PCM')
     t = []
     for w in (0, 1):
         if cat in (0, 3):
@@ -282,24 +284,24 @@ def inc_cbf(pic, addr, cat, blk=0, c=0):
                 m = pic.mbs[n]
                 if cat == 0 and m['kind'] == 'I16':
                     trans = m['dc'][0]
-                if cat == 3 and m['kind'] != 'PCM' and m['cbp_c'] != 0:
+                if cat == 3 and m['kind'] not in ('PCM', 'PSKIP') and m['cbp_c'] != 0:
                     trans = m['dc'][1 + c]
         elif cat == 4:
             n, bn = pic.nb_chroma(addr, blk, w)
             trans = None
             if n is not None:
                 m = pic.mbs[n]
-                if m['kind'] != 'PCM' and m['cbp_c'] == 2:
+                if m['kind'] not in ('PCM', 'PSKIP') and m['cbp_c'] == 2:
                     trans = 1 if m['cac'][c][bn] else 0
         else:
             n, bn = pic.nb_luma(addr, blk, w)
             trans = None
             if n is not None:
                 m = pic.mbs[n]
-                if m['kind'] != 'PCM' and (m['cbp_l'] >> (bn >> 2)) & 1:
+                if m['kind'] not in ('PCM', 'PSKIP') and (m['cbp_l'] >> (bn >> 2)) & 1:
                     trans = 1 if m['luma'][bn] else 0
         if n is None:
-            t.append(1)
+            t.append(1 if intra else 0)
         elif pic.mbs[n]['kind'] == 'PCM':
             t.append(1)
         elif trans is None:
@@ -307,6 +309,61 @@ def inc_cbf(pic, addr, cat, blk=0, c=0):
         else:
             t.append(trans)
     return t[0] + 2 * t[1]
+
+
+def loc(pic, addr, xn, yn):
+    """6.4.12 for a frame: the macroblock holding luma location ( xn, yn ) relative to macroblock addr (None when not
+    available; only A, B and the current macroblock are asked for) and ( xW, yW ) inside it."""
+    if xn < 0 and 0 <= yn <= 15:
+        n = pic.nb_mb(addr, 0)
+    elif yn < 0 and 0 <= xn <= 15:
+        n = pic.nb_mb(addr, 1)
+    elif 0 <= xn <= 15 and 0 <= yn <= 15:
+        n = addr
+    else:
+        n = None
+    return n, xn % 16, yn % 16
+
+
+def inc_skip(pic, addr):
+    """9.3.3.1.1.1: condTermFlagN 0 when mbAddrN is not available or mb_skip_flag of it is 1."""
+    return sum(1 for w in (0, 1) if pic.nb_mb(addr, w) is not None and pic.mbs[pic.nb_mb(addr, w)]['kind'] != 'PSKIP')
+
+
+def inc_ref(pic, addr, x, y):
+    """9.3.3.1.1.6 for the partition whose top-left luma sample is ( x, y ): A ( x - 1, y ), B ( x, y - 1 ); 0 when
+    not available, skipped, Intra, or refIdxZeroFlagN ( ref_idx_l0 of it not past 0 ); a partition of the current
+    macroblock not coded yet is not available (6.4.11.7)."""
+    t = []
+    for (xn, yn) in ((x - 1, y), (x, y - 1)):
+        n, xw, yw = loc(pic, addr, xn, yn)
+        if n is None or pic.mbs[n]['kind'] != 'P':
+            t.append(0)
+            continue
+        q = 2 * (yw // 8) + xw // 8
+        r = pic.mbs[n]['ref'][q]
+        t.append(1 if r is not None and r > 0 else 0)
+    return t[0] + 2 * t[1]
+
+
+def inc_mvd(pic, addr, x, y, comp):
+    """9.3.3.1.1.7: absMvdComp of A and B (0 when not available, skipped, Intra, or not coded yet in the current
+    macroblock); ctxIdxInc 0 for a sum below 3, 1 up to 32, 2 past (either one past 32 is the sum past 32)."""
+    a = []
+    for (xn, yn) in ((x - 1, y), (x, y - 1)):
+        n, xw, yw = loc(pic, addr, xn, yn)
+        if n is None or pic.mbs[n]['kind'] != 'P':
+            a.append(0)
+            continue
+        v = pic.mbs[n]['mvd'][blk_at(xw, yw)]
+        a.append(abs(v[comp]) if v is not None else 0)
+    SUMS[a[0] + a[1]] = SUMS.get(a[0] + a[1], 0) + 1
+    if a[0] > 32 or a[1] > 32 or a[0] + a[1] > 32:
+        return 2
+    return 1 if a[0] + a[1] > 2 else 0
+
+
+SUMS = {}   # the absMvdComp sums met (the thresholds 2 | 3 and 32 | 33 are what a context mistake shows at)
 
 
 # ---------------------------------------------------------------------------
@@ -369,21 +426,32 @@ def random_levels(rng, n, start, end, big):
     return lv
 
 
-def code_mb(pic, e, bw, ctx, addr, rng, qp_pred, opts):
-    """One macroblock of an I slice, its choices random within what decoders must accept; returns its QPY."""
+def code_mb(pic, e, bw, ctx, addr, rng, qp_pred, opts, pslice=False):
+    """One Intra macroblock (of an I slice, or of a P slice with `pslice`: mb_type's prefix 1, then Table 9-36's string
+    under ctxIdxOffset 17), its choices random within what decoders must accept; returns its QPY."""
     m = pic.mbs[addr]
+    # mb_type's bins 0.. by Table 9-39: ctxIdxOffset 3 (bin 0 by 9.3.3.1.1.3; 2, 3 3, 4; 4 b3 ? 5 : 6; 5 b3 ? 6 : 7;
+    # 6 7) or 17 (bin 0 0; 2, 3 1, 2; 4 b3 ? 2 : 3; 5, 6 3); bin 1 DecodeTerminate
+    def tctx(k, b3):
+        if not pslice:
+            return 3 + [None, None, 3, 4, 5 if b3 else 6, 6 if b3 else 7, 7][k]
+        return 17 + [None, None, 1, 2, 2 if b3 else 3, 3, 3][k]
+    b0ctx = 17 if pslice else 3 + inc_mb_type(pic, addr)
     x, y = addr % pic.w, addr // pic.w
     a = pic.nb_mb(addr, 0)
     b = pic.nb_mb(addr, 1)
     d = (addr - pic.w - 1) if (x > 0 and y > 0) else None
     d = d if pic.avail(d, addr) else None
     kind = rng.choices(['PCM', 'I16', 'I4'], weights=[opts['pcm'], 35, 50])[0]
-    m.update(kind=kind, cbp_l=0, cbp_c=0, cmode=0, qpd=0, dc=[0, 0, 0], luma=[0] * 16, cac=[[0] * 4, [0] * 4])
-    # mb_type: bin 0 (ctxIdx 3 + inc), then the rest (Table 9-36, ctxIdxInc as Table 9-39)
+    m.update(kind=kind, cbp_l=0, cbp_c=0, cmode=0, qpd=0, dc=[0, 0, 0], luma=[0] * 16, cac=[[0] * 4, [0] * 4],
+             ref=[None] * 4, mvd=[None] * 16)
+    if pslice:
+        e.decision(ctx[14], 1)   # the P mb_type prefix of an Intra macroblock (Table 9-37)
+    # mb_type: bin 0, then the rest (Table 9-36, ctxIdxInc as Table 9-39)
     if kind == 'I4':
-        e.decision(ctx[3 + inc_mb_type(pic, addr)], 0)
+        e.decision(ctx[b0ctx], 0)
     elif kind == 'PCM':
-        e.decision(ctx[3 + inc_mb_type(pic, addr)], 1)
+        e.decision(ctx[b0ctx], 1)
         e.terminate(1)
         while not bw.aligned():
             bw.u(1, 0)   # pcm_alignment_zero_bit
@@ -400,14 +468,17 @@ def code_mb(pic, e, bw, ctx, addr, rng, qp_pred, opts):
         if opts.get('level') is not None:
             cc = max(cc, 1)   # the level goes in a chroma DC block
         m['cbp_l'], m['cbp_c'] = cl, cc
-        e.decision(ctx[3 + inc_mb_type(pic, addr)], 1)
+        e.decision(ctx[b0ctx], 1)
         e.terminate(0)
-        e.decision(ctx[3 + 3], 1 if cl else 0)
-        e.decision(ctx[3 + 4], 1 if cc else 0)
+        e.decision(ctx[tctx(2, 0)], 1 if cl else 0)
+        e.decision(ctx[tctx(3, 0)], 1 if cc else 0)
+        b3 = 1 if cc else 0
+        k = 4
         if cc:
-            e.decision(ctx[3 + 5], 1 if cc == 2 else 0)
-        e.decision(ctx[3 + 6], mode >> 1)
-        e.decision(ctx[3 + 7], mode & 1)
+            e.decision(ctx[tctx(4, 1)], 1 if cc == 2 else 0)
+            k = 5
+        e.decision(ctx[tctx(k, b3)], mode >> 1)
+        e.decision(ctx[tctx(k + 1, b3)], mode & 1)
     if kind == 'I4':
         modes4 = [0] * 16
         for blk in range(16):
@@ -442,20 +513,33 @@ def code_mb(pic, e, bw, ctx, addr, rng, qp_pred, opts):
     if cm < 3:
         e.decision(ctx[64 + (inc if cm == 0 else 3)], 0)
     m['cmode'] = cm
-    if kind == 'I4':
-        cl = rng.randrange(16) if rng.random() < 0.85 else 0
-        cc = rng.choice([0, 1, 2])
-        if opts.get('level') is not None:
-            cc = max(cc, 1)
-        bins = [0, 0, 0, 0]
-        for b8 in range(4):
-            bins[b8] = (cl >> b8) & 1
-            e.decision(ctx[73 + inc_cbp_luma(pic, addr, b8, bins)], bins[b8])
-        m['cbp_l'] = cl   # (the prior bins of this macroblock were read from `bins` above)
-        e.decision(ctx[77 + inc_cbp_chroma(pic, addr, 0)], 1 if cc else 0)
-        if cc:
-            e.decision(ctx[77 + inc_cbp_chroma(pic, addr, 1)], 1 if cc == 2 else 0)
-        m['cbp_c'] = cc
+    return code_tail(pic, e, ctx, addr, rng, qp_pred, opts)
+
+
+def code_cbp(pic, e, ctx, addr, rng, opts):
+    """coded_block_pattern (9.3.2.6) of an Intra_4x4 or Inter macroblock, random."""
+    m = pic.mbs[addr]
+    cl = rng.randrange(16) if rng.random() < 0.85 else 0
+    cc = rng.choice([0, 1, 2])
+    if opts.get('level') is not None:
+        cc = max(cc, 1)
+    bins = [0, 0, 0, 0]
+    for b8 in range(4):
+        bins[b8] = (cl >> b8) & 1
+        e.decision(ctx[73 + inc_cbp_luma(pic, addr, b8, bins)], bins[b8])
+    m['cbp_l'] = cl   # (the prior bins of this macroblock were read from `bins` above)
+    e.decision(ctx[77 + inc_cbp_chroma(pic, addr, 0)], 1 if cc else 0)
+    if cc:
+        e.decision(ctx[77 + inc_cbp_chroma(pic, addr, 1)], 1 if cc == 2 else 0)
+    m['cbp_c'] = cc
+
+
+def code_tail(pic, e, ctx, addr, rng, qp_pred, opts):
+    """The rest of a coded macroblock: coded_block_pattern (Intra_4x4, Inter), mb_qp_delta, residual(); its QPY."""
+    m = pic.mbs[addr]
+    kind = m['kind']
+    if kind in ('I4', 'P'):
+        code_cbp(pic, e, ctx, addr, rng, opts)
     qp = qp_pred
     if kind == 'I16' or m['cbp_l'] or m['cbp_c']:
         dq = rng.choice([0, 0, 0, 1, -1, 2, -3, 4]) if opts['qpd'] else 0
@@ -494,6 +578,126 @@ def code_mb(pic, e, bw, ctx, addr, rng, qp_pred, opts):
     return qp
 
 
+def enc_mvd(e, ctx, comp, inc, v):
+    """mvd_l0[ ][ ][ comp ] = v: UEG3, signedValFlag 1, uCoff 9 (9.3.2.3); prefix contexts by Table 9-39 (bin 0
+    `inc`, bins 1, 2, 3 3, 4, 5, bins >= 4 6), suffix and sign by EncodeBypass."""
+    off = 40 if comp == 0 else 47
+    a = abs(v)
+    for i in range(min(a, 9)):
+        e.decision(ctx[off + (inc if i == 0 else min(i + 2, 6))], 1)
+    if a < 9:
+        e.decision(ctx[off + (inc if a == 0 else min(a + 2, 6))], 0)
+    else:
+        suf = a - 9
+        k = 3
+        while suf >= (1 << k):
+            e.bypass(1)
+            suf -= 1 << k
+            k += 1
+        e.bypass(0)
+        while k > 0:
+            k -= 1
+            e.bypass((suf >> k) & 1)
+    if v != 0:
+        e.bypass(1 if v < 0 else 0)
+
+
+def enc_ref(e, ctx, inc, r):
+    """ref_idx_l0 = r: U, bin 0 ctxIdxInc `inc`, bin 1 4, bins >= 2 5."""
+    for i in range(r):
+        e.decision(ctx[54 + (inc if i == 0 else (4 if i == 1 else 5))], 1)
+    e.decision(ctx[54 + (inc if r == 0 else (4 if r == 1 else 5))], 0)
+
+
+def rand_mvd(rng):
+    k = rng.random()
+    if k < 0.3:
+        a = 0
+    elif k < 0.55:
+        a = rng.randrange(1, 5)
+    elif k < 0.9:
+        a = rng.randrange(5, 41)
+    else:
+        a = rng.randrange(41, 160)
+    return a if rng.random() < 0.5 else -a
+
+
+def code_pmb(pic, e, bw, ctx, addr, rng, qp_pred, opts, nref):
+    """One macroblock of a P slice: mb_skip_flag, then P_Skip, an Intra macroblock (prefix 1), or a P type with its
+    reference indices (all partitions first) and mvds (7.3.5.1, 7.3.5.2), then the tail; returns its QPY."""
+    m = pic.mbs[addr]
+    m.update(cbp_l=0, cbp_c=0, cmode=0, qpd=0, dc=[0, 0, 0], luma=[0] * 16, cac=[[0] * 4, [0] * 4],
+             ref=[None] * 4, mvd=[None] * 16, kind=None)
+    skip = rng.random() < opts['pskip']
+    e.decision(ctx[11 + inc_skip(pic, addr)], 1 if skip else 0)
+    if skip:
+        m.update(kind='PSKIP', ref=[0] * 4, mvd=[(0, 0)] * 16)
+        return qp_pred
+    if rng.random() < opts['pintra']:
+        return code_mb(pic, e, bw, ctx, addr, rng, qp_pred, opts, pslice=True)
+    m['kind'] = 'P'
+    mbt = rng.choice([0, 1, 2, 3, 3])
+    b1, b2 = {0: (0, 0), 1: (1, 1), 2: (1, 0), 3: (0, 1)}[mbt]
+    e.decision(ctx[14], 0)
+    e.decision(ctx[15], b1)
+    e.decision(ctx[16 if b1 == 0 else 17], b2)
+    PCOUNT[mbt] = PCOUNT.get(mbt, 0) + 1
+    if mbt < 3:
+        parts = {0: [(0, 0, 16, 16)], 1: [(0, 0, 16, 8), (0, 8, 16, 8)], 2: [(0, 0, 8, 16), (8, 0, 8, 16)]}[mbt]
+        for (x, y, pw, ph) in parts:
+            r = rng.randrange(nref)
+            if opts.get('badref') and nref > 1 and not opts.get('badref_done'):
+                r = nref   # one past num_ref_idx_l0_active_minus1: a stream to refuse
+                opts['badref_done'] = True
+            if nref > 1:
+                enc_ref(e, ctx, inc_ref(pic, addr, x, y), r)
+            for q in range(4):
+                if x <= (q % 2) * 8 < x + pw and y <= (q // 2) * 8 < y + ph:
+                    m['ref'][q] = r
+        for (x, y, pw, ph) in parts:
+            v = (rand_mvd(rng), rand_mvd(rng))
+            for comp in (0, 1):
+                enc_mvd(e, ctx, comp, inc_mvd(pic, addr, x, y, comp), v[comp])
+            for blk in range(16):
+                bx, by = blk_xy(blk)
+                if x <= bx < x + pw and y <= by < y + ph:
+                    m['mvd'][blk] = v
+    else:
+        subs = [rng.randrange(4) for _ in range(4)]
+        for st in subs:
+            # Table 9-38: 1 P_L0_8x8, 00 P_L0_8x4, 011 P_L0_4x8, 010 P_L0_4x4 (ctxIdx 21, 22, 23)
+            if st == 0:
+                e.decision(ctx[21], 1)
+            else:
+                e.decision(ctx[21], 0)
+                e.decision(ctx[22], 0 if st == 1 else 1)
+                if st != 1:
+                    e.decision(ctx[23], 1 if st == 2 else 0)
+        for i in range(4):
+            r = rng.randrange(nref)
+            if nref > 1:
+                enc_ref(e, ctx, inc_ref(pic, addr, (i % 2) * 8, (i // 2) * 8), r)
+            m['ref'][i] = r
+        for i in range(4):
+            ox, oy = (i % 2) * 8, (i // 2) * 8
+            st = subs[i]
+            sw, sh = {0: (8, 8), 1: (8, 4), 2: (4, 8), 3: (4, 4)}[st]
+            for k in range({0: 1, 1: 2, 2: 2, 3: 4}[st]):
+                sx = ox + ((k % 2) * 4 if st == 3 else (k * 4 if st == 2 else 0))
+                sy = oy + ((k // 2) * 4 if st == 3 else (k * 4 if st == 1 else 0))
+                v = (rand_mvd(rng), rand_mvd(rng))
+                for comp in (0, 1):
+                    enc_mvd(e, ctx, comp, inc_mvd(pic, addr, sx, sy, comp), v[comp])
+                for blk in range(16):
+                    bx, by = blk_xy(blk)
+                    if sx <= bx < sx + sw and sy <= by < sy + sh:
+                        m['mvd'][blk] = v
+    return code_tail(pic, e, ctx, addr, rng, qp_pred, opts)
+
+
+PCOUNT = {}   # the P mb_types coded
+
+
 def stream(seed, w, h, nslices, opts):
     """One IDR picture of w x h macroblocks in nslices slices: SPS, PPS, the slices. Returns ( bytes, notes )."""
     rng = random.Random(seed)
@@ -508,7 +712,7 @@ def stream(seed, w, h, nslices, opts):
     s.ue(0)                    # seq_parameter_set_id
     s.ue(0)                    # log2_max_frame_num_minus4
     s.ue(2)                    # pic_order_cnt_type 2: output order = decoding order
-    s.ue(1)                    # max_num_ref_frames
+    s.ue(4 if opts.get('npics', 1) > 1 else 1)   # max_num_ref_frames (the P pictures' references)
     s.u(1, 0)                  # gaps_in_frame_num_value_allowed_flag
     s.ue(w - 1)                # pic_width_in_mbs_minus1
     s.ue(h - 1)                # pic_height_in_map_units_minus1
@@ -579,6 +783,8 @@ def stream(seed, w, h, nslices, opts):
         while not bw.aligned():
             bw.u(1, 0)
         out += nal(3, 5, bw.to_bytes())
+    for k in range(1, opts.get('npics', 1)):
+        out += p_picture(rng, mn, tabs, w, h, k, nslices, opts)
     kinds = [pic.mbs[a]['kind'] for a in range(n)]
     notes = {'pcm': kinds.count('PCM'), 'i16': kinds.count('I16'), 'i4': kinds.count('I4'),
              'qpd': sum(1 for a in range(n) if pic.mbs[a]['qpd']),
@@ -586,6 +792,50 @@ def stream(seed, w, h, nslices, opts):
              'slices': nslices,
              'qpd_at_slice_end': sum(1 for s0 in starts[1:] if pic.mbs[s0 - 1]['qpd'])}
     return out, notes
+
+
+def p_picture(rng, mn, tabs, w, h, k, nslices, opts):
+    """P picture k (frame_num k; POC type 2, every picture a reference, the sliding window over 4), in nslices
+    slices, each with its own num_ref_idx_l0_active (1 .. the references there are) and cabac_init_idc."""
+    pic = Pic(w, h)
+    n = w * h
+    cuts = sorted(rng.sample(range(1, n), nslices - 1)) if nslices > 1 else []
+    starts = [0] + cuts
+    out = b''
+    for si, first in enumerate(starts):
+        last = (starts[si + 1] if si + 1 < len(starts) else n) - 1
+        nref = rng.randrange(1, min(k, 4) + 1)
+        if opts.get('badref') and k >= 2:
+            nref = 2   # two references there, and one ref_idx_l0 of 2 coded (code_pmb): past the range only
+        idc = rng.randrange(3)
+        sqp = opts['qp'] + rng.choice([0, -2, 3])
+        bw = BitWriter()
+        bw.ue(first)               # first_mb_in_slice
+        bw.ue(5)                   # slice_type: P (every slice of the picture)
+        bw.ue(0)                   # pic_parameter_set_id
+        bw.u(4, k)                 # frame_num
+        bw.u(1, 1)                 # num_ref_idx_active_override_flag
+        bw.ue(nref - 1)            # num_ref_idx_l0_active_minus1
+        bw.u(1, 0)                 # ref_pic_list_modification_flag_l0
+        bw.u(1, 0)                 # adaptive_ref_pic_marking_mode_flag (nal_ref_idc 3): the sliding window
+        bw.ue(idc)                 # cabac_init_idc
+        bw.se(sqp - opts['qp'])    # slice_qp_delta
+        bw.ue(0)                   # disable_deblocking_filter_idc 0
+        bw.se(0)                   # slice_alpha_c0_offset_div2
+        bw.se(opts['beta'])        # slice_beta_offset_div2
+        while not bw.aligned():
+            bw.u(1, 1)             # cabac_alignment_one_bit
+        ctx = R.init_ctx(mn, 1 + idc, sqp)
+        e = Encoder(bw, tabs)
+        qp = sqp
+        for addr in range(first, last + 1):
+            pic.mbs[addr] = {'slice': si}
+            qp = code_pmb(pic, e, bw, ctx, addr, rng, qp, opts, nref)
+            e.terminate(1 if addr == last else 0)   # end_of_slice_flag
+        while not bw.aligned():
+            bw.u(1, 0)
+        out += nal(3, 1, bw.to_bytes())
+    return out
 
 
 CRAFTED = [
@@ -598,6 +848,13 @@ CRAFTED = [
                              'big': False}),
     ('craft-c', 37, 4, 4, 1, {'qp': 20, 'cqp': -2, 'beta': 1, 'pcm': 25, 'qpd': True, 'qpmin': 14, 'qpmax': 30,
                              'big': True}),
+    # CABAC P pictures (0.9.2 bite 2): an IDR picture then P pictures over up to four references, two slices each:
+    # skipped macroblocks, every P partition and sub-partition, reference indices, mvds drawn so neighbour sums meet
+    # 9.3.3.1.1.7's thresholds, Intra macroblocks (PCM among them) inside P slices
+    ('craft-p-a', 101, 5, 4, 2, {'qp': 24, 'cqp': 0, 'beta': 0, 'pcm': 10, 'qpd': True, 'qpmin': 18, 'qpmax': 30,
+                                'big': False, 'npics': 5, 'pskip': 0.2, 'pintra': 0.15}),
+    ('craft-p-b', 202, 6, 4, 2, {'qp': 22, 'cqp': 1, 'beta': 0, 'pcm': 10, 'qpd': True, 'qpmin': 16, 'qpmax': 28,
+                                'big': False, 'npics': 6, 'pskip': 0.1, 'pintra': 0.1}),
 ]
 REFUSE = [
     ('refuse-align0', 5, 2, 2, 1, {'qp': 26, 'cqp': 0, 'beta': 0, 'pcm': 0, 'qpd': False, 'qpmin': 26, 'qpmax': 26,
@@ -606,6 +863,8 @@ REFUSE = [
                                        'qpmax': 26, 'big': False, 'level': 32768}),
     ('refuse-stop0', 3, 2, 1, 1, {'qp': 26, 'cqp': 0, 'beta': 0, 'pcm': 0, 'qpd': False, 'qpmin': 26, 'qpmax': 26,
                                   'big': False, 'stop0': True}),
+    ('refuse-refidx', 9, 2, 2, 1, {'qp': 26, 'cqp': 0, 'beta': 0, 'pcm': 0, 'qpd': False, 'qpmin': 26, 'qpmax': 26,
+                                   'big': False, 'npics': 3, 'pskip': 0.0, 'pintra': 0.0, 'badref': True}),
 ]
 
 
@@ -625,6 +884,8 @@ def main():
             continue
         open(os.path.join(d, name + '.264'), 'wb').write(data)
         print(name, len(data), notes)
+    print('P mb_types', dict(sorted(PCOUNT.items())), 'mvd sums at the thresholds',
+          dict((k, SUMS.get(k, 0)) for k in (2, 3, 32, 33)), 'past 32', sum(v for k, v in SUMS.items() if k > 32))
 
 
 if __name__ == '__main__':

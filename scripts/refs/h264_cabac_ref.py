@@ -510,6 +510,83 @@ def dec_rem4x4(e, ctx):
     return v
 
 
+def dec_mb_skip(e, ctx, inc):
+    """mb_skip_flag of a P / SP slice (ctxIdxOffset 11): FL cMax 1, ctxIdxInc the caller's (9.3.3.1.1.1)."""
+    return e.decision(ctx[11 + inc])
+
+
+def dec_mbtype_p(e, ctx, table_i):
+    """mb_type of a P / SP slice (Table 9-37): the prefix by ctxIdxOffset 14 (bin 0 ctxIdxInc 0, bin 1 1, bin 2
+    ( b1 != 1 ) ? 2 : 3, Tables 9-39 / 9-41) — 000 P_L0_16x16, 011 P_L0_L0_16x8, 010 P_L0_L0_8x16, 001 P_8x8 — or 1
+    and the suffix, Table 9-36's string by ctxIdxOffset 17 (bin 0 ctxIdxInc 0, bin 1 DecodeTerminate, bins 2, 3 1, 2,
+    bin 4 ( b3 != 0 ) ? 2 : 3, bins >= 5 3), the value 5 + the Intra one."""
+    if e.decision(ctx[14]) == 0:
+        b1 = e.decision(ctx[15])
+        b2 = e.decision(ctx[14 + (2 if b1 != 1 else 3)])
+        return {(0, 0): 0, (1, 1): 1, (1, 0): 2, (0, 1): 3}[(b1, b2)]
+    s = ''
+    while True:
+        k = len(s)
+        if k == 0:
+            b = e.decision(ctx[17])
+        elif k == 1:
+            b = e.terminate()
+        elif k == 2:
+            b = e.decision(ctx[17 + 1])
+        elif k == 3:
+            b = e.decision(ctx[17 + 2])
+        elif k == 4:
+            b = e.decision(ctx[17 + (2 if s[3] != '0' else 3)])
+        else:
+            b = e.decision(ctx[17 + 3])
+        s += str(b)
+        for v, bs in table_i.items():
+            if bs == s:
+                return 5 + v
+
+
+def dec_sub_mb_type_p(e, ctx):
+    """sub_mb_type of a P / SP slice (Table 9-38, ctxIdxOffset 21, bins 0, 1, 2 ctxIdxInc 0, 1, 2): 1 P_L0_8x8,
+    00 P_L0_8x4, 011 P_L0_4x8, 010 P_L0_4x4."""
+    if e.decision(ctx[21]) == 1:
+        return 0
+    if e.decision(ctx[22]) == 0:
+        return 1
+    return 2 if e.decision(ctx[23]) == 1 else 3
+
+
+def dec_ref_idx(e, ctx, inc0):
+    """ref_idx_lX (ctxIdxOffset 54): U, bin 0 ctxIdxInc the caller's (9.3.3.1.1.6), bin 1 4, bins >= 2 5; None past
+    32 1 bins."""
+    return dec_unary_capped(e, lambda i: ctx[54 + (inc0 if i == 0 else (4 if i == 1 else 5))], 32)
+
+
+def dec_mvd(e, ctx, comp, inc0):
+    """mvd_lX[ ][ ][ comp ] (ctxIdxOffset 40 / 47): UEG3, signedValFlag 1, uCoff 9 (9.3.2.3): the TU prefix of cMax 9
+    (bin 0 ctxIdxInc the caller's, 9.3.3.1.1.7; bins 1, 2, 3 3, 4, 5; bins >= 4 6), then the EG3 suffix and the sign
+    by DecodeBypass. None past the range -2^15 .. 2^15 - 1 or a suffix of more than 16 unary bins."""
+    off = 40 if comp == 0 else 47
+    p = 0
+    while p < 9 and e.decision(ctx[off + (inc0 if p == 0 else min(p + 2, 6))]) == 1:
+        p += 1
+    v = p
+    if p == 9:
+        k = 3
+        while e.bypass() == 1:
+            v += 1 << k
+            k += 1
+            if k > 19:
+                return None
+        while k > 0:
+            k -= 1
+            v += e.bypass() << k
+    if v != 0 and e.bypass() == 1:
+        v = -v
+    if v < -32768 or v > 32767:
+        return None
+    return v
+
+
 # Table 9-40's ctxIdxBlockCatOffset, ctxBlockCat 0..4
 CBF_CAT = [0, 4, 8, 12, 16]
 SIG_CAT = [0, 15, 29, 44, 47]
@@ -700,6 +777,62 @@ def answers(mn, R, LPS, MPS, mbt):
             continue
         print('bin %d %s %d %d %d %d %d %d' % (what, data.hex(), qp, inc if what != 1 else inc % 2, v, e.range,
                                               e.offset, e.pos))
+    # the P slice's binarizations (0.9.2 bite 2): contexts of a P slice (cabac_init_idc 0..2) at a random QP; what 4
+    # mb_skip_flag, 5 mb_type, 6 sub_mb_type, 7 ref_idx, 8 mvd x, 9 mvd y; per kind a quota: mb_type 6 P and 6 Intra,
+    # sub_mb_type 3 of each, ref_idx 6 of 0 / 1 and 6 past 1, each mvd 6 of |v| < 9 and 6 through the EG3 suffix
+    def kind_of(what, v):
+        if what == 5:
+            return 'intra' if v >= 5 else 'p'
+        if what == 6:
+            return 'sub%d' % v
+        if what == 7:
+            return 'small' if v <= 1 else 'big'
+        if what >= 8:
+            return 'short' if abs(v) < 9 else 'escape'
+        return 'any'
+    quota = {4: {'any': 12}, 5: {'p': 6, 'intra': 6}, 6: {'sub0': 3, 'sub1': 3, 'sub2': 3, 'sub3': 3},
+             7: {'small': 6, 'big': 6}, 8: {'short': 6, 'escape': 6}, 9: {'short': 6, 'escape': 6}}
+    for what in range(4, 10):
+        have = dict((k, 0) for k in quota[what])
+        tries = 0
+        while any(have[k] < quota[what][k] for k in have):
+            tries += 1
+            if tries > 400000:
+                raise SystemExit('P binarization %d: quota not met' % what)
+            n = 14
+            t = 1 + rng.next(3)
+            qp = rng.next(52)
+            ctx = init_ctx(mn, t, qp)
+            if what in (7, 8, 9) and rng.next(2):
+                # contexts leaning to 1 bins, so long prefixes occur
+                for c in range(40, 60):
+                    ctx[c] = [rng.next(20) + 40, 1]
+            data = bytes(rng.next(256) for _ in range(n))
+            # the states the decode starts from (it adapts them)
+            states = ' '.join('%d' % (ctx[c][0] * 2 + ctx[c][1]) for c in range(40, 60)) if what >= 7 else '-'
+            e = Engine(data, 0, R, LPS, MPS)
+            e.init_engine()
+            inc = rng.next(3 if what in (4, 8, 9) else 4)
+            if what == 4:
+                v = dec_mb_skip(e, ctx, inc)
+            elif what == 5:
+                v = dec_mbtype_p(e, ctx, mbt)
+                inc = 0
+            elif what == 6:
+                v = dec_sub_mb_type_p(e, ctx)
+                inc = 0
+            elif what == 7:
+                v = dec_ref_idx(e, ctx, inc)
+            else:
+                v = dec_mvd(e, ctx, what - 8, inc)
+            if v is None or e.err:
+                continue
+            k = kind_of(what, v)
+            if have[k] >= quota[what][k]:
+                continue
+            have[k] += 1
+            print('pbin %d %s %d %d %d %d %d %d %d | %s' % (what, data.hex(), t, qp, inc, v, e.range, e.offset, e.pos,
+                                                          states))
     # residual_block_cabac: each ctxBlockCat with its list bounds, random type / QP / coded_block_flag ctxIdxInc; per
     # ctxBlockCat 2 uncoded blocks, 8 coding at least two coefficients and 2 with a level past 14 (the UEG0 suffix)
     bounds = {0: (0, 15, 16), 1: (0, 14, 15), 2: (0, 15, 16), 3: (0, 3, 4), 4: (0, 14, 15)}

@@ -492,25 +492,27 @@ fn h264_cabac_tr(pos, name, v): i64 {
 # ( b3 != 0 ) ? 2 : 3, bins 5, 6 3. The string is b0 = 0 for I_NxN (0); b0 1,
 # b1 1 for I_PCM (25); else b2 the luma flag, b3 chroma != 0, then (when b3)
 # chroma == 2, then the prediction mode's two bins: 1 + mode + 4 * chroma +
-# 12 * luma. Traced as mb_type, the value Table 7-11 gives (the caller's slice
-# type adds the P / B offset), at the position AFTER bin 0, and bin 0 as
+# 12 * luma. In an I slice traced as mb_type, the value Table 7-11 gives, at
+# the position AFTER bin 0, and bin 0 as
 # "intra_16x16_decision" at its own, as newer JM builds' traces print them
 # (older builds print mb_type at bin 0's position and no intra_16x16_decision:
-# the gate reads either). Returns the value; check the reader's error.
+# the gate reads either); as a P / B slice's suffix not traced (its caller
+# traces the whole mb_type, from the prefix's start, as every JM build does).
+# Returns the value; check the reader's error.
 fn h264_cabac_mb_type_i(cab, off, inc0): i64 {
     var v = 0;
     var i_slice = 0;
     if (off == 3) { i_slice = 1; }
     var pos0 = dr_br_bit_pos(load64(cab + 16));
     var b0 = h264_cabac_decision(cab, off + inc0);
-    h264_cabac_tr(pos0, "intra_16x16_decision", b0);
+    if (i_slice) { h264_cabac_tr(pos0, "intra_16x16_decision", b0); }
     var pos = dr_br_bit_pos(load64(cab + 16));
     if (b0 == 0) {
-        h264_cabac_tr(pos, "mb_type", 0);
+        if (i_slice) { h264_cabac_tr(pos, "mb_type", 0); }
         return 0;
     }
     if (h264_cabac_terminate(cab) == 1) {
-        h264_cabac_tr(pos, "mb_type", 25);
+        if (i_slice) { h264_cabac_tr(pos, "mb_type", 25); }
         return 25;
     }
     var c2 = 1;
@@ -530,7 +532,7 @@ fn h264_cabac_mb_type_i(cab, off, inc0): i64 {
     var mode = h264_cabac_decision(cab, off + cm0) * 2;
     mode = mode + h264_cabac_decision(cab, off + cm1);
     v = 1 + mode + (4 * chroma) + (12 * luma);
-    h264_cabac_tr(pos, "mb_type", v);
+    if (i_slice) { h264_cabac_tr(pos, "mb_type", v); }
     return v;
 }
 
@@ -588,6 +590,106 @@ fn h264_cabac_rem4x4(cab): i64 {
     v = v | (h264_cabac_decision(cab, 69) << 2);
     h264_cabac_tr(pos, "rem_intra4x4_pred_mode", v);
     return v;
+}
+
+# mb_skip_flag (FL cMax 1; ctxIdx `ctx` = 11 + ctxIdxInc in a P slice, 24 + ctxIdxInc in a B slice: 9.3.3.1.1.1).
+fn h264_cabac_mb_skip(cab, ctx): i64 {
+    var pos = dr_br_bit_pos(load64(cab + 16));
+    var v = h264_cabac_decision(cab, ctx);
+    h264_cabac_tr(pos, "mb_skip_flag", v);
+    return v;
+}
+
+# mb_type of a P / SP slice (Table 9-37): the prefix by ctxIdxOffset 14 — bin 0 ctxIdxInc 0, bin 1 1, bin 2
+# ( b1 != 1 ) ? 2 : 3 (Tables 9-39, 9-41) — 000 P_L0_16x16 (0), 011 P_L0_L0_16x8 (1), 010 P_L0_L0_8x16 (2), 001
+# P_8x8 (3) (P_8x8ref0 has no bin string); a prefix 1 is an Intra macroblock, the suffix Table 9-36's under
+# ctxIdxOffset 17: 5 + its value (Table 7-13). Traced as mb_type from the prefix's start. Returns the value.
+fn h264_cabac_mb_type_p(cab): i64 {
+    var pos = dr_br_bit_pos(load64(cab + 16));
+    var v = 0;
+    if (h264_cabac_decision(cab, 14) == 0) {
+        var b1 = h264_cabac_decision(cab, 15);
+        var c2 = 16;
+        if (b1 == 1) { c2 = 17; }
+        var b2 = h264_cabac_decision(cab, c2);
+        if (b1 == 0) { v = 3 * b2; } else { v = 2 - b2; }
+    } else {
+        v = 5 + h264_cabac_mb_type_i(cab, 17, 0);
+    }
+    h264_cabac_tr(pos, "mb_type", v);
+    return v;
+}
+
+# sub_mb_type of a P / SP slice (Table 9-38, ctxIdxOffset 21, bins 0, 1, 2 ctxIdxInc 0, 1, 2): 1 P_L0_8x8 (0), 00
+# P_L0_8x4 (1), 011 P_L0_4x8 (2), 010 P_L0_4x4 (3).
+fn h264_cabac_sub_mb_type_p(cab): i64 {
+    var pos = dr_br_bit_pos(load64(cab + 16));
+    var v = 0;
+    if (h264_cabac_decision(cab, 21) == 0) {
+        v = 1;
+        if (h264_cabac_decision(cab, 22) == 1) { v = 3 - h264_cabac_decision(cab, 23); }
+    }
+    h264_cabac_tr(pos, "sub_mb_type", v);
+    return v;
+}
+
+# ref_idx_lX (ctxIdxOffset 54): U, bin 0 ctxIdxInc `inc0` (9.3.3.1.1.6), bin 1 4, bins >= 2 5. Into *out; returns
+# DR_OK, the reader's error, or H264_ERR_BAD_MB for a value past `r` (num_ref_idx_lX_active_minus1, 7.4.5.1).
+fn h264_cabac_ref_idx(cab, inc0, r, out): i64 {
+    var br = load64(cab + 16);
+    var pos = dr_br_bit_pos(br);
+    var v = 0;
+    var c = 54 + inc0;
+    while (h264_cabac_decision(cab, c) == 1) {
+        v = v + 1;
+        if (v > r) { return H264_ERR_BAD_MB; }
+        if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+        c = 59;
+        if (v == 1) { c = 58; }
+    }
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    h264_cabac_tr(pos, "ref_idx", v);
+    store64(out, v);
+    return DR_OK;
+}
+
+# mvd_lX[ ][ ][ comp ] (ctxIdxOffset 40 for comp 0, 47 for 1): UEG3, signedValFlag 1, uCoff 9 (9.3.2.3) — the TU
+# prefix of cMax 9 (bin 0 ctxIdxInc `inc0`, 9.3.3.1.1.7; bins 1, 2, 3 3, 4, 5; bins >= 4 6), then the EG3 suffix
+# and, for a value not 0, the sign, by DecodeBypass. Into *out; returns DR_OK, the reader's error, or
+# H264_ERR_BAD_MB past 7.4.5.1's range (-8192 .. 8191.75 samples: -32768 .. 32767) or for a suffix of more than 16
+# unary bins.
+fn h264_cabac_mvd(cab, comp, inc0, out): i64 {
+    var br = load64(cab + 16);
+    var pos = dr_br_bit_pos(br);
+    var off = 40;
+    if (comp == 1) { off = 47; }
+    var v = 0;
+    var c = off + inc0;
+    while ((v < 9) && (h264_cabac_decision(cab, c) == 1)) {
+        v = v + 1;
+        var inc = v + 2;
+        if (inc > 6) { inc = 6; }
+        c = off + inc;
+    }
+    if (v == 9) {
+        var k = 3;
+        while (h264_cabac_bypass(cab) == 1) {
+            v = v + (1 << k);
+            k = k + 1;
+            if (k > 19) { return H264_ERR_BAD_MB; }
+            if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+        }
+        while (k > 0) {
+            k = k - 1;
+            v = v + (h264_cabac_bypass(cab) << k);
+        }
+    }
+    if ((v != 0) && (h264_cabac_bypass(cab) == 1)) { v = 0 - v; }
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    if ((v < (0 - 32768)) || (v > 32767)) { return H264_ERR_BAD_MB; }
+    h264_cabac_tr(pos, "mvd", v);
+    store64(out, v);
+    return DR_OK;
 }
 
 # end_of_slice_flag (DecodeTerminate).

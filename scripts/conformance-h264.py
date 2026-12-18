@@ -341,7 +341,7 @@ def stream_facts(elements):
     f = {'pictures': 0, 'slices_per_pic': 0, 'qp': set(), 'slice_type': set(), 'deblock_idc': set(),
          'alpha': set(), 'beta': set(), 'crop': 0, 'profile': None, 'entropy': set(), 'max_refs': 0,
          'num_ref_active': 0, 'rplm': 0, 'rplm_long': 0, 'mmco': 0, 'long_term': 0, 'cip': 0, 'idrs': 0,
-         'nonref': 0}
+         'nonref': 0, 'weighted': 0}
 
     init_qp = 0
     l0_default = 0
@@ -355,6 +355,8 @@ def stream_facts(elements):
             slices[-1]['idr'] = 1
         elif name in ('long_term_reference_flag', 'adaptive_ref_pic_marking_mode_flag') and slices:
             slices[-1]['ref'] = 1
+        elif name == 'luma_weight_l0_flag' and v == 1:
+            f['weighted'] = 1   # a luma weight coded: explicit weighted prediction with something to weigh
         elif name == 'max_num_ref_frames':
             f['max_refs'] = max(f['max_refs'], v)
         elif name == 'num_ref_idx_l0_default_active_minus1':
@@ -434,6 +436,11 @@ coeff_abs_level_minus1 coeff_sign_flag intra_16x16_decision pcm_sample
 # traces the newer form, and for a trace of the older the comparison moves its mb_type back (ours_mb_units). An
 # I_PCM macroblock's samples compare under one name (JM builds print pcm_sample_luma / _chroma or
 # pcm_coding_pixel), its alignment bits on neither side (one line or one a bit; the samples' positions pin them).
+# And in a CABAC P (or B) slice some JM builds print no mb_type for an Intra macroblock: its next element
+# (prev_intra4x4_pred_mode_flag, intra_chroma_pred_mode; for I_PCM its alignment line when it has alignment bits,
+# else its first sample) takes mb_type's position, its own value (0.9.2 bite 2: CABA2_Sony_E, 531 times). jm_hides_p_intra_type tells that style by an mb_skip_flag of 0 followed
+# directly by such an element; for it, ours_mb_units folds drishti's trace the same way.
+P_INTRA_FIRST = {'prev_intra4x4_pred_mode_flag', 'intra_chroma_pred_mode', 'pcm_sample'}
 PCM_SAMPLE_NAMES = {'pcm_sample_luma', 'pcm_sample_chroma', 'pcm_coding_pixel'}
 PCM_ALIGN_NAMES = {'pcm_alignment_zero_bit', 'pcm_alignment_bits'}
 UNPOSITIONED = {'most_probable_mode', 'intra4x4_pred_mode'}
@@ -515,16 +522,27 @@ def jmdec_mb_units(lines):
     return units
 
 
-def ours_mb_units(path, i16_decision=True):
+def jm_hides_p_intra_type(jmu):
+    """True for a JM trace that prints no mb_type for an Intra macroblock of a CABAC P / B slice (P_INTRA_FIRST)."""
+    for unit in jmu:
+        for a, b in zip(unit, unit[1:]):
+            if a[1] == 'mb_skip_flag' and a[2] == 0 and b[1] in P_INTRA_FIRST:
+                return True
+    return False
+
+
+def ours_mb_units(path, i16_decision=True, p_intra_hidden=False):
     """Per NAL unit of drishti's trace: whether its slice data was parsed, and its slice-data elements. Without
     `i16_decision` (a JM build whose trace prints none), each intra_16x16_decision is dropped and the mb_type after it
-    takes its position."""
+    takes its position. With `p_intra_hidden`, an Intra mb_type of a CABAC P slice (5 and up, Table 7-13) is dropped
+    and the next element takes its position."""
     units = []
     cur = None
     p_slice = False   # the unit's slice_type is a P one (slice_type % 5 == 0, Table 7-6)
     cabac = False     # the unit's slice data is CABAC ("# cabac")
     mb_type = 0
     pos0 = None       # an intra_16x16_decision's position, for the mb_type after it
+    hidden = None     # a hidden Intra mb_type's position, for the element after it
     with open(path) as f:
         for line in f:
             if line.startswith('# nal'):
@@ -545,6 +563,9 @@ def ours_mb_units(path, i16_decision=True):
             if p[1] in PCM_SAMPLE_NAMES:
                 p[1] = 'pcm_sample'
             if p[1] in PCM_ALIGN_NAMES:
+                # (an I_PCM's alignment bits, when there are any, are what takes a hidden mb_type's position in JM's
+                # trace: the samples keep their own; CAPM3_Sony_D)
+                hidden = None
                 continue
             if p[1] == 'intra_16x16_decision' and not i16_decision:
                 pos0 = int(p[0])
@@ -552,6 +573,12 @@ def ours_mb_units(path, i16_decision=True):
             if p[1] == 'mb_type' and not i16_decision and pos0 is not None:
                 p[0] = str(pos0)
                 pos0 = None
+            if p_intra_hidden and cabac and p_slice and p[1] == 'mb_type' and int(p[2]) >= 5:
+                hidden = int(p[0])
+                continue
+            if hidden is not None and p[1] in P_INTRA_FIRST:
+                p[0] = str(hidden)
+                hidden = None
             if p[1] == 'slice_type':
                 p_slice = int(p[2]) % 5 == 0
             if p[1] == 'mb_type':
@@ -1030,7 +1057,7 @@ def jvt_case(v, section):
                 with z.open(member) as f:
                     jmu = jmdec_mb_units(l.decode('latin-1') for l in f)
                 style = any(e[1] == 'intra_16x16_decision' for unit in jmu for e in unit)
-                ou = ours_mb_units(os.path.join(wd, 'build', 'h264-trace.txt'), style)
+                ou = ours_mb_units(os.path.join(wd, 'build', 'h264-trace.txt'), style, jm_hides_p_intra_type(jmu))
                 if len(jmu) != len(ou):
                     return (section, v.name, 'REGRESSED', 'the trace has %d NAL units, drishti %d' % (len(jmu), len(ou)))
                 n_el = 0
@@ -1183,6 +1210,17 @@ GEN_CASES = [
      lambda f: f['entropy'] == {1} and f['crop'] == 1 and f['slices_per_pic'] == 3),
     ('openh264-cabac-intra', 'openh264', 5, 176, 144, '-iper 1 -rc -1 -lqp 0 26 -cabac 1 -dprofile 0 77', 'all',
      lambda f: f['entropy'] == {1} and f['slice_type'] <= {2, 7}),
+    # CABAC P slices and explicit weighted P prediction (0.9.2 bite 2): x264 Main without B frames, many references
+    # and every partition; weights from a fade (x264 --weightp 2), under CABAC and under CAVLC; openh264's CABAC
+    ('x264-cabac-p', 'x264', 12, 176, 144, '--profile main --bframes 0 --keyint 60 --qp 26 --ref 3 --partitions all '
+     '--subme 7 --weightp 0', 'all', lambda f: f['entropy'] == {1} and 0 in {t % 5 for t in f['slice_type']}
+                                     and f['num_ref_active'] >= 2),
+    ('x264-cabac-p-weighted', 'x264', 12, 176, 144, '--profile main --bframes 0 --keyint 60 --qp 26 --weightp 2 '
+     'src:fade=t=out:st=0.04:d=0.4', 'all', lambda f: f['entropy'] == {1} and f['weighted'] == 1),
+    ('x264-cavlc-p-weighted', 'x264', 12, 176, 144, '--profile main --no-cabac --bframes 0 --keyint 60 --qp 26 '
+     '--weightp 2 src:fade=t=in:st=0:d=0.4', 'all', lambda f: f['entropy'] == {0} and f['weighted'] == 1),
+    ('openh264-cabac-p', 'openh264', 16, 176, 144, '-iper 60 -rc -1 -lqp 0 28 -cabac 1 -dprofile 0 77', 'all',
+     lambda f: f['entropy'] == {1} and 0 in {t % 5 for t in f['slice_type']}),
     ('x264-p-qcif', 'x264', 12, 176, 144, '--profile baseline --keyint 60 --qp 26', 'all',
      lambda f: f['slice_type'] & {0, 5} and f['profile'] == 66 and f['deblock_idc'] == {0}),
     ('x264-p-refs', 'x264', 12, 176, 144, '--profile baseline --keyint 60 --qp 28 --ref 4 --partitions all '
@@ -1219,10 +1257,12 @@ GEN_CASES = [
 ]
 
 
-def make_source(wd, frames, w, h):
+def make_source(wd, frames, w, h, vf=None):
+    """testsrc2 at w x h, through the filter `vf` when a case names one ("src:FILTER", e.g. a fade, for weighted
+    prediction to have something to weigh)."""
     src = os.path.join(wd, 'src.yuv')
-    r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
-                        'testsrc2=size=%dx%d:rate=25' % (w, h), '-frames:v', str(frames),
+    lavfi = 'testsrc2=size=%dx%d:rate=25' % (w, h) + ((',' + vf) if vf else '')
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', lavfi, '-frames:v', str(frames),
                         '-pix_fmt', 'yuv420p', '-f', 'rawvideo', src],
                        capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
     if r.returncode != 0 or not os.path.exists(src):
@@ -1254,7 +1294,9 @@ SliceMode 0
 
 
 def encode(wd, enc, frames, w, h, opts, out):
-    src = make_source(wd, frames, w, h)
+    vf = [o[4:] for o in opts.split() if o.startswith('src:')]
+    opts = ' '.join(o for o in opts.split() if not o.startswith('src:'))
+    src = make_source(wd, frames, w, h, vf[0] if vf else None)
     if src is None:
         return 'ffmpeg could not make the source'
     if enc == 'x264':

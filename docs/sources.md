@@ -178,6 +178,12 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   (x264_cabac_encode_flush) with a few bits of slack before its stop bit, where 9.3.4.5's EncodeFlush ends on it and
   every JVT slice does: JM, ffmpeg and openh264 accept it, so drishti refuses only a slice whose engine read past
   the stop bit.
+  0.9.2 bite 2 added Tables 9-37 / 9-38's P rows, 9.3.3.1.1.1 / .6 / .7 (mb_skip_flag, ref_idx, mvd contexts, with
+  6.4.11.7), 9.3.2.3's UEG3 for mvd, and 8.4.2.3 / 8.4.2.3.2 (explicit weighted sample prediction, one list, 8-270 ..
+  8-272). Known answers: the ports (`h264_cabac_ref.py` P binarizations, `h264_inter_ref.py --wp`), JM's traces and
+  output, x264 / openh264 encodes. A JM trace quirk: in a CABAC P slice, JM (the Sony vectors' build) prints no
+  mb_type line for an Intra macroblock; its next element appears at mb_type's position with mb_type's bits. x264
+  codes weights (`--weightp 2`) only where its analysis finds a brightness change: the generated cases use a fade.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the

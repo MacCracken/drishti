@@ -9,6 +9,43 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 **0.9.2's outcome:** every in-scope Main vector of the JVT suite (39: CABAC, B slices, weighted prediction, alone and
 together), and x264 / openh264 Main encodes, decode every frame bit-exact. Its bites, newest first:
 
+- **Bite 2, CABAC P slices and explicit weighted prediction: 9 more JVT vectors bit-exact to JM, every frame.**
+  - **CABAC P slices:** mb_skip_flag (9.3.3.1.1.1), the P mb_type prefix and sub_mb_type (Tables 9-37, 9-38;
+    ctxIdxOffset 14 with bin 2 by bin 1, 17 for an Intra macroblock's suffix, 21), ref_idx_l0 (U; 9.3.3.1.1.6:
+    refIdxZeroFlagN of the partitions A and B, 6.4.11.7) and mvd_l0 (UEG3, signedValFlag 1, uCoff 9; 9.3.3.1.1.7:
+    absMvdComp of A and B). A partition of the current macroblock not parsed yet holds ref_idx and mvd 0 in its
+    record, as one not available counts; the Inter coded_block_pattern and coded_block_flag reuse bite 1's rules
+    (an Inter macroblock's unavailable neighbour counts 0). CABA2 / CANL2 (Sony, SVA) and CABA3_TOSHIBA_E decode
+    every frame bit-exact to JM.
+  - **Explicit weighted prediction** (8.4.2.3.2, weighted_pred_flag 1 in a P slice): each prediction sample by
+    its partition's refIdxL0 entry of pred_weight_table, Clip1( ( ( v * w + 2^( logWD - 1 ) ) >> logWD ) + o ) (an
+    arithmetic shift: weights may be negative), P_Skip included. CVWP1 / CVWP5 (CAVLC) and CAWP1 / CAWP5 (CABAC)
+    decode every frame bit-exact. The pred_weight_table now lives in one kept scratch, the slice being parsed's
+    (a weighted slice would otherwise have kept a 4 KB table each, without bound).
+  - **The gate:** this JM build prints no mb_type for an Intra macroblock of a CABAC P slice — its next element
+    (prev_intra4x4_pred_mode_flag, intra_chroma_pred_mode) takes mb_type's position (531 times in CABA2_Sony_E);
+    the gate tells that trace style by an mb_skip_flag of 0 followed directly by such an element and folds
+    drishti's trace the same way. Four generated cases: x264 Main CABAC P with three references and every
+    partition, x264 weighted P over a fade under CABAC and under CAVLC (the guard proves a luma weight coded;
+    `src:` options give a case a source filter), openh264's CABAC P.
+  - **Tests:** `tests/h264_cabac.tcyr` the P binarizations to 72 more port answers by quota (Intra mb_types, every
+    sub_mb_type, ref_idx to 30, mvd through the EG3 suffix to -1016; the port first printed the contexts' states
+    AFTER the decode, which the Cyrius caught); `tests/h264_recon.tcyr` the weighted sample formula over every value
+    0..255 of every component for 14 weight / offset / denominator triples (`scripts/refs/h264_inter_ref.py
+    --wp`); `tests/h264_dec.tcyr` a weighted P_Skip picture (different Cb and Cr weights), four small P streams
+    ffmpeg and openh264 agree on (x264 CABAC with references and partitions, x264 weighted under CABAC and CAVLC,
+    openh264 CABAC), and, because those four left every ref_idx / mvd context rule unwitnessed (their mvds too small,
+    their ref_idx rarely past 0: ten mutants lived), two P sequences crafted by `scripts/refs/h264_cabac_enc_ref.py`
+    (extended to P slices: skipped, P and Intra macroblocks, every partition and sub-partition, up to four
+    references, mvds drawn so neighbour sums hit 2, 3, 32 and 33; ffmpeg, openh264 and drishti alike) and a
+    ref_idx_l0 one past the active count, refused; the families fuzz a CABAC P seed with weighted_pred_flag 1.
+  - **The gate on the bite:** `make conformance-h264` 681 matched / 1 REGRESSED in 11 minutes, the one in the gate's
+    reading of JM's trace (an I_PCM macroblock in a CABAC P slice: JM gives the hidden mb_type's position to the
+    alignment line when there are alignment bits, else to the first sample), repaired and CAPM3_Sony_D re-run:
+    682 / 0 / 0 (trace 103, fftrace 205, refs 129, decode 206, gen 39); make test 69 suites, 44,443 assertions; fuzz
+    7,442; version / dup / build / lint / fmt / vet exit 0. Mutation: 34 mutants, all killed (ten of them only once
+    the crafted P sequences were in).
+
 - **Bite 1, CABAC: the engine, its contexts and I slices; every CABAC intra picture in scope bit-exact to JM.**
   - **The tables, read from the spec** (`scripts/refs/h264_cabac_ref.py`): m and n of all 1,024 context
     variables for the four initialisation types (Tables 9-12 .. 9-33), rangeTabLPS (Table 9-44), the state

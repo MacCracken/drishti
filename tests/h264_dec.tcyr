@@ -48,7 +48,19 @@ var Cfg_Bfp = 0;        # PPS: bottom_field_pic_order_in_frame_present_flag
 var Cfg_PpsScaling = 0; # PPS: the High tail with pic_scaling_matrix_present_flag 1
 var Cfg_PpsId = 0;      # PPS: pic_parameter_set_id
 var Cfg_Refs = 1;       # max_num_ref_frames
-var Cfg_Wp = 0;         # PPS: weighted_pred_flag (a P slice then codes pred_weight_table(), every flag 0)
+var Cfg_Wp = 0;         # PPS: weighted_pred_flag (a P slice then codes pred_weight_table())
+# pred_weight_table() of reference 0 (0.9.2 bite 2): the denominators; a luma flag with its weight and offset; a
+# chroma flag with Cb's and Cr's (all 0: every flag 0, the inferred weights)
+var Sl_WpLd = 0;
+var Sl_WpCd = 0;
+var Sl_WpLf = 0;
+var Sl_WpLw = 0;
+var Sl_WpLo = 0;
+var Sl_WpCf = 0;
+var Sl_WpCbw = 0;
+var Sl_WpCbo = 0;
+var Sl_WpCrw = 0;
+var Sl_WpCro = 0;
 var Cfg_Cip = 0;        # PPS: constrained_intra_pred_flag
 # Sl_PData, a P slice's data (Sl_P 1): 0 one mb_skip_run over its Sl_N macroblocks; 1 two references (override
 # num_ref_idx_l0_active_minus1 1), MB 0 P_L0_16x16 of ref_idx_l0 Sl_PRef with a zero vector, the rest skipped;
@@ -93,6 +105,8 @@ fn fx_defaults(): i64 {
     Cfg_P1T2B = 0; Cfg_P1N = 0; Cfg_P1O0 = 0; Cfg_P1O1 = 0; Cfg_Wm1 = 1; Cfg_Hm1 = 0; Cfg_Gaps = 0; Cfg_Crop = 0;
     Cfg_CropL = 0; Cfg_CropR = 0; Cfg_CropT = 0; Cfg_CropB = 0; Cfg_MaxDec = 0 - 1; Cfg_Bfp = 0; Cfg_PpsScaling = 0;
     Cfg_PpsId = 0; Sl_Pps = 0; Cfg_Fmbs = 1; Cfg_Refs = 1; Cfg_Wp = 0; Cfg_Cip = 0; Sl_PData = 0; Sl_PRef = 0;
+    Sl_WpLd = 0; Sl_WpCd = 0; Sl_WpLf = 0; Sl_WpLw = 0; Sl_WpLo = 0; Sl_WpCf = 0;
+    Sl_WpCbw = 0; Sl_WpCbo = 0; Sl_WpCrw = 0; Sl_WpCro = 0;
     Sl_AlphaDiv2 = 0; Sl_BetaDiv2 = 0;
     Cfg_Reorder = 0; Cfg_PpsTail = 0; Cfg_Cqp = 0; Cfg_Cqp2 = 0; Sl_I16 = 0 - 1; Sl_Cmode = 0; Sl_D1 = 0;
     Sl_PcmFlat = 0 - 1; Sl_ChromaDc = 0; Sl_Junk = 0; Sl_P = 0; Sl_Mmco1 = 0 - 1; Cfg_SpsScaling = 0;
@@ -231,10 +245,20 @@ fn fx_slice(out_len): i64 {
         }
         dr_bw_put_bit(bw, 0);             # ref_pic_list_modification_flag_l0
         if (Cfg_Wp) {                     # pred_weight_table(): one reference
-            dr_ue_write(bw, 0);           # luma_log2_weight_denom
-            dr_ue_write(bw, 0);           # chroma_log2_weight_denom
-            dr_bw_put_bit(bw, 0);         # luma_weight_l0_flag[ 0 ]
-            dr_bw_put_bit(bw, 0);         # chroma_weight_l0_flag[ 0 ]
+            dr_ue_write(bw, Sl_WpLd);     # luma_log2_weight_denom
+            dr_ue_write(bw, Sl_WpCd);     # chroma_log2_weight_denom
+            dr_bw_put_bit(bw, Sl_WpLf);   # luma_weight_l0_flag[ 0 ]
+            if (Sl_WpLf) {
+                dr_se_write(bw, Sl_WpLw); # luma_weight_l0[ 0 ]
+                dr_se_write(bw, Sl_WpLo); # luma_offset_l0[ 0 ]
+            }
+            dr_bw_put_bit(bw, Sl_WpCf);   # chroma_weight_l0_flag[ 0 ]
+            if (Sl_WpCf) {
+                dr_se_write(bw, Sl_WpCbw);   # chroma_weight_l0[ 0 ][ 0 ]
+                dr_se_write(bw, Sl_WpCbo);   # chroma_offset_l0[ 0 ][ 0 ]
+                dr_se_write(bw, Sl_WpCrw);   # chroma_weight_l0[ 0 ][ 1 ]
+                dr_se_write(bw, Sl_WpCro);   # chroma_offset_l0[ 0 ][ 1 ]
+            }
         }
     }
     if (Sl_Ref != 0) {                    # dec_ref_pic_marking()
@@ -1452,16 +1476,52 @@ fn test_dec_p_parse() {
         plane = plane + 1;
     }
     assert_eq(bad, 0, "P_Skip with a zero vector: every sample the reference's");
-    # explicit weighted prediction: parsed, then refused not-yet
+    # explicit weighted prediction (0.9.2 bite 2): the same I_PCM picture, then P_Skip with a zero vector under
+    # luma weight 40, offset -7, logWD 5 and chroma logWD 2 with Cb weight -3, offset 50 and Cr weight 6, offset -20
+    # (different, so a component mixed up shows): each sample the weighted reference sample, by h264_rc_wp, which
+    # tests/h264_recon.tcyr holds to the port (scripts/refs/h264_inter_ref.py --wp) for every value and component
     fx_defaults();
+    Sl_Pcm = 5;
     Cfg_Wp = 1;
     d = fx_dec();
-    fx_push_slice(d);
+    assert_eq(fx_push_slice(d), DR_OK, "the I_PCM IDR picture, weighted_pred_flag 1");
     Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_P = 1;
-    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "weighted_pred_flag: refused");
-    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "as not-yet");
-    pic = h264_decoder_pic(d);
-    assert_eq(h264_mb_kind(h264_pic_mb(pic, 1)), H264_MB_P_SKIP, "its data parsed first");
+    Sl_WpLd = 5; Sl_WpLf = 1; Sl_WpLw = 40; Sl_WpLo = 0 - 7;
+    Sl_WpCd = 2; Sl_WpCf = 1; Sl_WpCbw = 0 - 3; Sl_WpCbo = 50; Sl_WpCrw = 6; Sl_WpCro = 0 - 20;
+    assert_eq(fx_push_slice(d), DR_OK, "a weighted P picture of two P_Skip macroblocks: decoded");
+    assert_eq(h264_decoder_flush(d), DR_OK, "flushed");
+    h264_decoder_output(d);
+    var fw = h264_decoder_output(d);
+    assert_eq(fw != 0, 1, "the weighted P picture out");
+    var pwt = alloc(H264_PWT_SIZE);
+    dr_fill(pwt, 0, H264_PWT_SIZE);
+    store64(pwt, 5);
+    store64(pwt + 8, 2);
+    store64(pwt + 16 + 8, 40);
+    store64(pwt + 16 + 16, 0 - 7);
+    store64(pwt + 16 + 32, 0 - 3);
+    store64(pwt + 16 + 40, 50);
+    store64(pwt + 16 + 48, 6);
+    store64(pwt + 16 + 56, 0 - 20);
+    bad = 0;
+    plane = 0;
+    while (plane < 3) {
+        var w3 = 32;
+        var h3 = 16;
+        if (plane > 0) { w3 = 16; h3 = 8; }
+        var y3 = 0;
+        while (y3 < h3) {
+            var x3 = 0;
+            while (x3 < w3) {
+                var want = h264_rc_wp(pwt, 0, plane, load8(a + (plane * 512) + (y3 * 32) + x3));
+                if (dr_frame_get(fw, plane, x3, y3) != want) { bad = bad + 1; }
+                x3 = x3 + 1;
+            }
+            y3 = y3 + 1;
+        }
+        plane = plane + 1;
+    }
+    assert_eq(bad, 0, "weighted P_Skip: every sample the weighted reference sample");
     # malformed P data fails as the data's error
     fx_defaults();
     d = fx_dec();
@@ -2978,6 +3038,450 @@ fn test_dec_cabac_crafted() {
     return 0;
 }
 
+# CABAC P pictures crafted by scripts/refs/h264_cabac_enc_ref.py (0.9.2 bite 2): an IDR picture then P pictures over
+# up to four references, two slices each, every P partition and sub-partition, skipped and Intra macroblocks inside
+# P slices, reference indices, and mvds drawn so the neighbour sums of 9.3.3.1.1.7 meet its thresholds (sums of
+# exactly 2, 3, 32 and 33, 16 to 69 times each); each kept because ffmpeg and openh264 decode it alike and without
+# error. And a stream to refuse: a ref_idx_l0 one past num_ref_idx_l0_active_minus1.
+fn test_dec_cabac_p_crafted() {
+    var b = 0;
+    # craft-p-a: 4450 bytes; its YUV 38400 bytes, digest 58436964
+    b = fx_buf(4466);
+    fx_hx(b, "00000001674d001ed94526400000000168ee0bc800000001658884ffaeda893ed5bcaf65b492b89f887ab62c");
+    fx_hx(b, "d832ea3031dbfbce0c98c94ae3689bee93e08cdfcd6d44280af4f20aa9cca589803f8741efe6a52e379fe073");
+    fx_hx(b, "9655128b1346e5410cc4192b74b69c00cd9f37d2777d46a434e1918ab45b6fdba7439fe09a05b0df2bea9048");
+    fx_hx(b, "bb9f00f0896011ae92802d8a72a9c5fa159bc0c0c83bb009f14d3f0945229a56058bf157e33ef88502f55f55");
+    fx_hx(b, "8e676a7cc2977a9ee8c3f6ba697bc603020be9a7eb883c7a0907b96dd622d8c391995cd0570d635168a865f4");
+    fx_hx(b, "447687a11471a56367197b7b1fae30ff1fcf08568b4a355499fc19032fe6160ffa301fdccbdc25fd3e01514c");
+    fx_hx(b, "448a9c3a5ad1d332628cc81d515488dc97025aabcae8a1eb8e6daad23b545305e14eb25078aea2f2ecb6241f");
+    fx_hx(b, "52658b654c909d4d277701e37c1ddf17f38813050d5e5a405fc605302887b9df1eadaa65973172f335c519b1");
+    fx_hx(b, "0c42563e20e03ed53fd6854e9fb841d169e6b3b7f911cf0e2449e8cd9057680de078d72ad26a57b5a581f08b");
+    fx_hx(b, "488499f7bcee7383831ff4b35626f503ce193971d0dc4980b9c8ec88f2ba6f8559bc5cc14580ccd8cad5cbd5");
+    fx_hx(b, "adf9cc3f9460aa3db2c8677b0a7edf40e32e53886fc51d5fef1314f36f2b0790dd44b3fbc6b09468b00de8d3");
+    fx_hx(b, "17c046281e31793d1333a4ba9c7fb9d1d48f11560b5d7282867eb7aa5616f07089137e48aeedea5abe2be4fa");
+    fx_hx(b, "2fba1c66070d9a73bb30328e9b0236769877fcf3e0eb47aa10d53feb896b580473c484c4ea185b12695f53f6");
+    fx_hx(b, "8e2729d784f985bacd668d99ec4957f07aab5a8b01dfba1fb459f7fb0e6fdc9fc6f2e650253a447abddfae9e");
+    fx_hx(b, "1a550ac8f8c8b97561aa79e12bea4bf61e1864f0e0c70d5ff67ebd5fc527f6d3fec6ffb332bbeb07ad43e27f");
+    fx_hx(b, "6b27dc0bf967469002607e071922fc6ddd94a7eada2c5bf3d2a872106efa243ea94394acb3ab50212c62d0fe");
+    fx_hx(b, "0e4b09c58bf9aebc64defde95232ed119e2c195e0f6bc959cd8feb3d82bed5ef5d583f93a70835d747886c1a");
+    fx_hx(b, "a1089f4ef3fe7cedd13f39b66efcdd920dda99a9cdfc519e01831fd74f445b3204cb9916a747345e6ac7a05c");
+    fx_hx(b, "1795d6368d34c61d362ba58689eb4770c6375e55cf28163b02340f27daf1d87202944e85cf5ba798be76ac60");
+    fx_hx(b, "bd9b225d301eb101c00ae63d18a79e2a886a29bb75e7af3be90deab7f281c8a73d50a2f2c989b5e6394ba934");
+    fx_hx(b, "e4811fed21f75e86d0b7ee5585db228051ab788c9897ef183dc152dd48059186d5f531a429581cd601b5c553");
+    fx_hx(b, "fe73d410a35ab6080e562e64639d1498e5f035d68e7b5aa8c3ccd72795dafb511d76dacd2fde695bb46dc076");
+    fx_hx(b, "3a45ba053b2eb4b2ee5c2879ba67e9aae9aa3b1b506024c3fd61c14d9216540d12a80901bcafdb4f05318e78");
+    fx_hx(b, "cd31291ae9141bf03271eccace7182d6b06f1e542c640dbdfcdf0648cbe26ca82a2294a27898e79c70e974fe");
+    fx_hx(b, "db7db9942e171b1043e111fda3af217c0721ac776ecbbeaecb62ac0f413012b184ab7f11ef6ecc0b20834504");
+    fx_hx(b, "483bd166202d73f8d525ecbbf872701e3ac6e0681676a4417459c8a6f3c7644c599eb5b75a35e7440a7a8327");
+    fx_hx(b, "4d299ee256ae9de83c1595b463cd5597761913e646eec3d8e199b7b55626edc56bb0f40657b4b6b9fd98d884");
+    fx_hx(b, "53df3abf63fa23834a8243c6c055ec64152ab350b5d2625bdfbe5fd2d21fe60502b98ff77cbc9c43468fde03");
+    fx_hx(b, "338f84ce7bf971163d1518df16f38395cbc01631ce57a3c9b4242206cadf18d9cec728677529c8680690b5e7");
+    fx_hx(b, "2339541b2634802e040507b5204e67b9b4b2ba4b21ddf82d6ae0d485e848c2bd82636f5fa760368dc0d38eba");
+    fx_hx(b, "206da5abe93be4c928257692b990dd5767bfa0f4f7b3af791cc0589a2188fa373cc899d01b862e8693a5390d");
+    fx_hx(b, "240cb32c28cbb59bb5ca7fae56f55b2407fcaa495fe905a1b729584167646c117a8a487d6dd1ea0a66e87944");
+    fx_hx(b, "90a53d18d4a33644eba3f2ab7c85b7a3c2aace2c9fd9895e936260ab2df3892ffe7a6588e00de45c00000001");
+    fx_hx(b, "650a08842ffd40ab3f73b67f1a5523d96dad269b48e511e6c682c7d95ec8afb34724d1a52350cf5cdfe9d42c");
+    fx_hx(b, "99bf9d21c98aa69a16fc2dd5e71498e95fa1cffa0fe000000001619a388bffafdfe92ba457509084ed081cbc");
+    fx_hx(b, "3a2033c1461db8b136b3715875fd0aba2c9f664dd419cd78e907df4140a296a16c8d91d783a33c5d66d5ed3d");
+    fx_hx(b, "098cd106d0aae8e18e3ba3a7fc3e063adad4f30fe47be9034695ebb755d568b4f7b4ea34479cf56c66fb9f7b");
+    fx_hx(b, "2d7a8f9d7485d78398d99e2317df08d3fea7e4774db8e59b6d9eeda0a8c8fe8405d3d47670be43b09583e7c2");
+    fx_hx(b, "1a089f04cee4fb3a4a6fec8c5634bf800306aec47a5f1b3120c9895d9f95644439f431ad5aefd9daf3f5dab1");
+    fx_hx(b, "ca909cd9bad8c95044e60dab9b3fba8b3583eea7fa3ab004685553c5b5158b49cc555ecc062ad47a0bb4ed80");
+    fx_hx(b, "5770840a4763de28ac88df70527b77ffdf78024ae290eb1a32d32884263a322aa484260cc881cf274ab66e7f");
+    fx_hx(b, "037e695d4e3414522253ac7e2b4fb8550a8e4659e161b937de044f40ffcf02c440253ad769d68e6c35c24263");
+    fx_hx(b, "f7e1c2ea120061235e00000001611a68e3ff984c422e6efc753632967018fb392a80557b6d956217c932d454");
+    fx_hx(b, "4a795f3f22b96d6ac0477cff40194b59b414a396b312fc70b70f416ffd347103d8da193a6a140c205936ac20");
+    fx_hx(b, "69930e3c4ed3f9f08cd6abce6769b01928409470bdfd2dae55194a8929d15bd9adee492eb806cc14abc0b2ce");
+    fx_hx(b, "f500f1dc634b5473a0dd78f70bb7ad8ff3b7f1884ff2ed56382a81852004746bf2dd375a788b88805c7b3174");
+    fx_hx(b, "9e7a4f17d58ca58cc5d955f83ef21fb01fe0917631237cb435d972bfdaf79b3cb1100f9f42732a2a02dbea27");
+    fx_hx(b, "724c9f5a2e0bd3e10ab27817c000000001619a5937e3c4a769b00092c7daeadc856385b4299b871f5e899a12");
+    fx_hx(b, "138915ef9a684cff8a9e02baf315baa9a26e709efcab02d59fe99039207c18181983db28adba0ef40aead749");
+    fx_hx(b, "b2b83cc17ff36fb04fc66c4973436e0ea6c1fe826e85dde07fb1b684a1803cb1e87b99ed1c49b15bd767dcc7");
+    fx_hx(b, "fbf49076d3c85bd57e886eff74d4251fe5d19923b902dae25a0668a05475273b9f44d228e442362abee4f56e");
+    fx_hx(b, "23bffeadb726b9ceaae9e7af05bf4479a4900e7c3e254388906dda929f63a1bfb5c9dcf79ad13a2846f54756");
+    fx_hx(b, "86653029de25f30b4d3231b2c63c86a9c5673cc5015d0000f4ae2ff733bc25f0740c5dfbc9d08d0527a17655");
+    fx_hx(b, "b842d0baf3931cad0ac663600621e07da5164afac5d8d5244b9f7c138dd3e9bd5f912a8ba735321d623533f6");
+    fx_hx(b, "36479964cce358cbdd6692de666d9ebbe7ac14e9b8a8e8a556bff0fa29232fa68674c538ffea00f810183c01");
+    fx_hx(b, "f596f92519fa0d7c7464c898897aaff17478856bcc24100b7cabeca6151670dd98c45e4b60703f6e81f2d21e");
+    fx_hx(b, "8e14aac0038ad683cae3f2d93e907a50127220709cd7a365f17afa12e1c04c6dddab1a118c0d8118f1c48080");
+    fx_hx(b, "cbebb2be4eb2622d90c06323ecb85b3df482f262175575fb9b2617684a34f4404168fd95cc50620bedc2bf9f");
+    fx_hx(b, "7936758cd477077524a0dd132b723a772a1b22d5e64cb350ac74484f3b395d47dac6e0e704dffb3a8eed2469");
+    fx_hx(b, "30b7f433f4f5477ada6206f4171498a34ca264b46618e7a9d1800f954bd2d2fc94b484708e29e0fe1cac6e5c");
+    fx_hx(b, "7cdc1eb43b8e2272234b5fb26bf751b3b46d3962ac3eeacde60f888c162701e95dcf61a1c8407292d30f2086");
+    fx_hx(b, "22e6bb08852b7e7a5a5ac50a999e79c7ebbf0de58e4db299c3029560a3a2ea7a9e5dbcb50e505378ebe592ac");
+    fx_hx(b, "900c17f6ee5b2ac9245842996aae235dcc984945461ac6bac6e65a07439fb7edfa57a81616d44ae88170a383");
+    fx_hx(b, "1d0e682804a2ae73c46c871ab5ef239396536b0d9a8287ee45c67750a52ee3acb322e86d42fcf38421d5da0e");
+    fx_hx(b, "ec5d708b78666a2d15e70e5d5ada755daba32f43b663ef6e0fe66321c96d1ac42de5400000000161091a543f");
+    fx_hx(b, "3f95930a40b075a33986e8ad96bc61ab48cae6d4c768186c58bf8cbddf31ea7e90511570e0cf7aa05723976e");
+    fx_hx(b, "d1bffab078d8f677b6336100dfee3379dab6c6b09f0571c0aa959f8b70f7beb0950bbbfbdfb93dcccce61a3f");
+    fx_hx(b, "cd791cb81717095fb95cda6ae761c29c894ac94d3f9374b728b05c95fef9253b42e6dd055b59d257755dd3d7");
+    fx_hx(b, "46713cf468935585e000000001619a743f4d74a12fcec12249795a3381387216324496b6ca7a13b410f97dc7");
+    fx_hx(b, "c638e5d3fb8d7035d5b2ffcfcea0b428f4baf2e892e92c5aace31aafcbb7e487bcbeffe067ff35e0b5251d76");
+    fx_hx(b, "bb9b7f0277800840fc2d9919704e1bd2fb11e749454ad0ce6dc76ea46ed306a032c02bb22cf170b214dc1b0e");
+    fx_hx(b, "5cd12b524ccce09ea36930684e43d76fc0000000016129a74337dfa30ab283a5a3b055206d087f97c68c3d6c");
+    fx_hx(b, "5edba8fb76c2c941a4c5289c9a311a4ea01f4f82d9e6fcbf50e41d3ff361a53736d3accfd6a1eea6254aedfa");
+    fx_hx(b, "1e083b1abc7fbe060d76f2615ffd39c6170077ef95a33eace7444acd6788b32e0bff5cf5b6dcb12991581d73");
+    fx_hx(b, "65ee0a7adc42afd068f371d33f802eea9ee12a6e0cd6dbfe5f4e7fd51739766e35e467bbc83372a5a6144cc8");
+    fx_hx(b, "55f2bee3f29c765057daea73b21bb45ddb6e4d8f27de0b5c3dc6f83725b1f9233dff803982dc378a52f52cda");
+    fx_hx(b, "2fc136ffd6f70b42d2ccb1549f11a04af15b63fd2d419728315ddcb8c095bfba0c31ea579dfe325fb2cc6c76");
+    fx_hx(b, "9e97601ed7fe28d04912d1ef8cda545c3feb41a4d2dc7a978703f4cfce9f2a686185d1c55477b6d960e19479");
+    fx_hx(b, "04dddda978fead2477e39a3d0f8f3c76afc3fb317ea48ea8a5750c4b2890bec6d62698d5d2e17514218fb780");
+    fx_hx(b, "5b513177aece42bafd30c76fa2512305719c5660f86b3bea1e3d4455311dc631f162c6521167cd1de82424f2");
+    fx_hx(b, "6902600eae4636a4cd4df1805ef01978902d352ff27a9d2de3cdd1144d40378ce81765e1e2c08b20842bbd40");
+    fx_hx(b, "4b33c6fd5d1954e9d43dda8aa5a579c130e2f648f63ed97c6157723b42e84620090a18750bb17edc069e23f4");
+    fx_hx(b, "20673b8dbc38796b9abd84301ba0caaf7837318ebf7328c898a47ad306a54fd40f268a7c735e636a4ed79b93");
+    fx_hx(b, "c94a9d5233f81f5139ca97bb0dda310c523c9e91851a1750eb33666faf926c94947755de8da1b74a97a241dd");
+    fx_hx(b, "9d263de1ef9bd793e75ad4fca2493c2f49425fe4a42f170db46d1993fad9f265b697b490e61901730c802977");
+    fx_hx(b, "dbf64805d109fc851e02945120571879c103c2384025d4bdc86954a6cc8d4aa735e4f72a7df441f7bd1e6eec");
+    fx_hx(b, "b73f3bd8912b2f3664680c6a4ff0fa7951da50cc2569ad05ff381efb069551d546f1940873e6c7b5944f7339");
+    fx_hx(b, "45bd4e913cef7d1573899804963f7bdb67128bade56624ffce9899f07eb9c5d7f0929fa46dafe86800000001");
+    fx_hx(b, "619a920cdfe27f4c2c3e4a7c66f06672436fffde3dda5e45f3fc177f06fd831b494cea552bc7dd0f979d9c9c");
+    fx_hx(b, "39fc74ffffffb8027a255ee3d328375bff75a7c4f89b3a7be6f6a13f7a7c9f7ed2ce95a94ad9c6402c7f97d9");
+    fx_hx(b, "cd0164acc4ef315f55466500f10d0f2e61554c345fc17b39a857db0e1df3b78df13b191b62e34fdac234784f");
+    fx_hx(b, "91a3fcc49c1d0c7a57bb8df0cf27cb7104363dde6503fbe0c34a244eecf5c3432e26640226e8e18127b0d1c6");
+    fx_hx(b, "1b65bd49f4dcc014c7d42510db3f408af73d5a40cd39171fcc128beff3ba97cbfef76d147e876dca7ecc4de6");
+    fx_hx(b, "790efbb59ef062d6fbe817a1ebffbcf82b87ec28f4a6346b912527af41d0d51eb100ee5151f9f1f33f0372bf");
+    fx_hx(b, "c34679a6c6777d83a81a1717d3c0653471765ce4c12aa0b5fd6fd0f870e00d02686cd365de1a3bfd138f35c0");
+    fx_hx(b, "f469f4d454d0c47f6b925436320199fe9175f4bcb91eaca2c5c0bbc27b161d4f651b617642f756bfdac87832");
+    fx_hx(b, "baa82ac5469da89db3cc5c9fc795125a997c03b4c4892a904aeda39b88ff8627530516b427d92082674446f7");
+    fx_hx(b, "f550a9324f0269c23f095999a4441d20be306512f67c179aa1a18f6f8000000001611e6a50bf7dee46cf83d2");
+    fx_hx(b, "4b44e9cb310e12f18022ed83f7e26b625c0d73943ae9c5ad2a0079318d48e7f083bebfbb5a6c87c18c911cd8");
+    fx_hx(b, "b567c47c75409c30208ac32a97cbd8ee7fff13f236bf349d0f8978e915efc58ac12613d03018ae39576f986b");
+    fx_hx(b, "345e0490b3a3b554bc39ee181c0608e0302c01fd827ab6c5c0a0398e3575260a6bb37fc5aa98dc0bf889fdde");
+    fx_hx(b, "de87ff7fef80");
+    fx_review_case(b, 4450, 38400, 58436964, "craft-p-a");
+    # craft-p-b: 5749 bytes; its YUV 55296 bytes, digest 76359806
+    b = fx_buf(5765);
+    fx_hx(b, "00000001674d001ed94626400000000168ee04d4800000000165888437fe003f18694ca6b21912c8e8e48ccd");
+    fx_hx(b, "83222ec56e5f7138b5491f393bbabd112715795ffe59f267e43dfc1f7df5defa935b35e4fa0f486ef2fa4140");
+    fx_hx(b, "9f8dab2b5cc950a1fc2788a4f5ec6e396051bf22f7d9340ad9544305a0bffc3b5655f930d9d1be5a5122be35");
+    fx_hx(b, "7a71f9ac1fa8168390477a952e0c6c471371630a58f208f50543b5a564a9c97de99fa2a0bf65deefbd2210bb");
+    fx_hx(b, "8133d0259d9aca84a0c89c74267d7127652f799b0afae992bdcd6c3acb8aebb234a2f26e286edf3f11355a26");
+    fx_hx(b, "3f49a82fa69eb3aae1e34fa4fb2cffe3ec87e0a37ce8bf89b607cda3eee9c430df4c72135cc4c512a4622f7c");
+    fx_hx(b, "7d867f9cdd6ac89d951cc9ab09eeee7001183ad139f5345aebc50796b83e7c6ce19acb0154366055d8e75cb6");
+    fx_hx(b, "aa98e512215645607071937292b28b87deab6d8a068c980b3af983f4d656f289cbb93b237743b7bcb50c1bb9");
+    fx_hx(b, "755c03312676569d147c01ed7da8e37912b89c0b42e228d4d7b217522a5922b7ca3e38760186616efec85176");
+    fx_hx(b, "2a2041e2a3d33572b12a817b6b31517e835cad9e9c1e9be64c1f3c3a62a16f858f36ea417e15b4ab298958a2");
+    fx_hx(b, "966f463a363b56bf92284804301744b5fa526860cf24347641b4428959486fd751295d16a4ab42067387d007");
+    fx_hx(b, "0250de89af8ccf8d7ebba4fccbb59f4ade8fa3322d055686e6cef7db9c8d3612ecd60244cb916b61eef93ca1");
+    fx_hx(b, "d68e69cbb8db851c1dc251f9259eca2a09d7bf0ae97b4ffd4db33072f0594a5160fd97375a311cebd855ddda");
+    fx_hx(b, "c245dd333dcf47aeea4558f030f6a493ab3f2d13e1be57f660e3741044d926e106fb3e299f4c7182220ba902");
+    fx_hx(b, "26eaea41b4022ef46d6cd2fadfffdb472e6325f9e088c70dcb857b0b51dd7df5c85f0918b1639d4919f4cdc2");
+    fx_hx(b, "76be124222315bc7fb4cce39417f53163c442c414296ad90c7ea242e65b4fd765866f4c4a115de673444f562");
+    fx_hx(b, "c1f0788e2128a04c3f241b6e420987ef97368f1f4228737b91dcc1c6551b47aa6a41b68149c37de5922fcaa9");
+    fx_hx(b, "5765b3a213c82202ce49059cd576c6c349d1e556b3f14f64ff7851ffb6350a890c7822066ddc207a2fb1c8af");
+    fx_hx(b, "3ddea59b8428d29a439b78c4a9da531cd11cdd4727cb289f611e763cc7a6a68bacea420cd89e6e14e13f995e");
+    fx_hx(b, "081d3bbf84b5fe13282cd5880524e85263fbf2469aca3d8b9eec755643e000000001651c2210bffeeef4f259");
+    fx_hx(b, "f32e0b73c321705d77ffffb038c35fe4e555f075f80895c90fa558e59c876cb428cc09b6dfb7228aa52576b6");
+    fx_hx(b, "780e160602d2585047960df84dfe7e7ffa01e01636abd46cf6b6f7fb5a4434f5377fa64f6438fb1687a7be54");
+    fx_hx(b, "4fee5c61c2d32257afb7abda61326484ee4785791644ca2ffcc771287d7dafa23ef36f6392a8c8ea5f15c86f");
+    fx_hx(b, "54a77a4fc0cfacec8479e4fec9f2c34b2aef665f505152cb3bf3b15305e933c28a0a6608a884b4452f3af55b");
+    fx_hx(b, "be411e3724bcc2b7fa3c90ec16430a0845f9fe2e7f197e2502d1789916d614d452426837b787d6e42e97b57e");
+    fx_hx(b, "25a4424ecdd75e07b9ee4c1636e2957ae4762fab49ab2698e31aa2fb3246e21bbfad3523e000000001619a39");
+    fx_hx(b, "37f13ac943017d8a37389436df7d387b9833f63d3747d7d5bc70a82c66942d6a61d8aa1e34a57f91466e97b9");
+    fx_hx(b, "1f851dfb86a40b5429c3d642e8b8fe97938553f5352327a7a0fba46ff9368333362fe341585885a6e2fa3ab1");
+    fx_hx(b, "d634fb9db8bd9005457483b22a7c2c9dcbdabfb197a96ff6a04a13fc3cf029e231275df61bb6302bf1ba3b1d");
+    fx_hx(b, "e26c8d7b02c5f8e21d5133c8b96251e8b29c5d597409519c9635291d0f86c39d77c17d0f13d4eac3ee78a707");
+    fx_hx(b, "cca9d4798d539b6d2999313b698ce02dea36ee1238c214247498a3e8ff6131c0bebff8f0b02598f3c7ef6b1b");
+    fx_hx(b, "da50801b77d22732e64b4a5794f7ea6e5ff7dfb8fceb7d23b61dcd4cfbc78c112ea9165598f83522400538d2");
+    fx_hx(b, "4881a795c980c70d6a7e9270d6ae38737a28161b503a9fdff5a1d38dada3b1582872d5e59c478939facf8041");
+    fx_hx(b, "9a858855f2f8c9126c0b24283465922b6d0a3a9f65baff86d174604067020b19f75cd910da1b847211bf90e3");
+    fx_hx(b, "f01c01d11f604f52f63a97a6b52bdef3bb18b0f66c411983da15bc74f7129ffef10144e0be82eb3be9efb5d4");
+    fx_hx(b, "0ab4e4bc9d0d5e7b9f6e23ddf3e834e02aa029e0780c4d5449aa9564e3e4d955fc50808f6702283585e926bd");
+    fx_hx(b, "0e10fb993ff05ddc7a39bb1a7311413d97ba458f08549ba7b8eb0acf8873e6070457b3d6792f6b8703f77247");
+    fx_hx(b, "f7ccfcdcaa4057c157fb3f6d550b5da7efe90011aa7c3b3c0a8c5f6fdc3fd123ab0a20784838876d2f7be973");
+    fx_hx(b, "38d376ee026422809ca3c2fedfd37d90a6b72d7fee39dc925e7dfb0117605b18e8311fa852d6df0c452e40d8");
+    fx_hx(b, "57e8f4cf8c38fef5c6ea9125f3fb7859c766f2c5dd677534d5870ceec2a38020ac7938a28aaeb1e1ada2cfa6");
+    fx_hx(b, "1fa2d520cac204ec685e2275a89e8c4187365507934c81e958992c4536e2c563b2ee432c2006fc41fc1eed5d");
+    fx_hx(b, "de943e2b3c0cfa4ed8f00f27bd04fc2d6be65c70d766c46fa40b5f855a53fabf62ac35f4eee329271bbe2f8d");
+    fx_hx(b, "c1deba4160b3ebf52660bca9e6e23d463fa0cdb329fcd953dd284165d6aeb4707ae3601472d9eec50367f8de");
+    fx_hx(b, "6274c36b861d7be3b47927a9f4e2cb9b0652aa8ea803cf0fc0b972980231e0c6ba066d05addfa03ade04d085");
+    fx_hx(b, "c5c76d640f44044363420b0fd0eb8d60d144ab8035a84a90e493a84dba8a1f5685fb2c14a262d2c7ecc81dce");
+    fx_hx(b, "12d3a7db77dafd752bf581ebe892923d245c4907e14c9ca5c6d60bedf8083a68c84aa6ef46673f08c5d4bf65");
+    fx_hx(b, "2b6cf5da092f6b3f2c6791ef13b424c866dab45f9b724c6f529c165f2eb154657347f37e5dcfd137486216c7");
+    fx_hx(b, "362c3d4ad171705ba3bae471738833968b841e60db168cd61ada96e8704d349b86432a6b11c87bd6b6a49990");
+    fx_hx(b, "512f30a731aa69b42eb0a7cd792f60dfb60a1255546955fe0b429aa1125db83c75b519b3fdf800000001610b");
+    fx_hx(b, "9a388bff1a5a6f58059650b09636e53cb71512a9d3c89d21772330faa1b227fb93e8f20d8ebc69a7ca2e7a3e");
+    fx_hx(b, "55a071f72b9f70bc7c92f058fbfbf0fd902c5781dc5400000001619a588dff683dd2ce6ffa3f1608d104f5f6");
+    fx_hx(b, "5a2e62f94c5fbed79e2ef032441732cd8808de3bacc5f7889dc6a258a92e448bfd668782e825b5006792b622");
+    fx_hx(b, "d79654cb670b685b9603e89943bde8541d22c389726f0f5ee3b6af9363a08e6d464e21b603e667f149428e8f");
+    fx_hx(b, "3d99e7afeb9cf219245c0dc7f72c2b22c09846dda0984fdbf75e7d4bce949b924b2b99cdaf285d5601e88c54");
+    fx_hx(b, "4f462767cd1fe3579a54c7b891e99d500b7988a260e5f48795be99afbf88c7e71e3888da53234933de0efb3c");
+    fx_hx(b, "6bdd54facb072e6b1d14266aa2ebe06753d2a70a65459c1534acc7362b6d9cb9fef5eb07645783b1a66c5410");
+    fx_hx(b, "8ef39671481161592293a286dc98226aa2131f336f44377c8f78b59b526985da8985f90090cd727b5709b1e2");
+    fx_hx(b, "8cf352b2bf7fcd3f82ad6a4662dcccf6dc37ee300f4ba14c02765ab4e06d2a34dfedbdb0412df0eedeb8f327");
+    fx_hx(b, "17c08750c5057d2c4539b39c3a1e87ab8336380203ff1d5a44dfd93a14684a0b4ab30898e0afb1f9f93aad78");
+    fx_hx(b, "95be6823feba152419246991397a3ee2114ca7fc0a35b1202313ef9269c1f3265c9f74b5b267a1e16217ad36");
+    fx_hx(b, "0ba6f40b0cf1ca3067e73abf5baad583b8c8c29d643bb314ba0fbd52a6e173b76d73b30e4bcf783d80701ea1");
+    fx_hx(b, "750afaf30020ba3ea3c99353b5c00260927d7f9ac9e22ff672d12e876420a664dd2dab983f109f2e4bc00000");
+    fx_hx(b, "0001610a1a59ffa8db5cbc3a4703159a97d98677517687dd2085a75ffff588be72527af94bd7f9376dc23c24");
+    fx_hx(b, "1bebeac7879a7f76d76a881836ece36cf69d10803c3b1a5eb83b8fae8ab1e4572cf84961f5a0bbb851ba3717");
+    fx_hx(b, "5fd61a363c312b5c8d05f884bd9b9de1608057505d1bd3c8f27b4e83d1fc921b5e99de6cb01af9ea67a94228");
+    fx_hx(b, "54f84e093eef7e0b5115d71aaec44096a4ee4d0505d3fdd39e2a5147f6067125240aebbd407891b9ab3e4c00");
+    fx_hx(b, "000001619a74337faccf44c08c56efc3681535962ac6b99ff1efbc5f3386216984cb4903002f802409f502fe");
+    fx_hx(b, "513ecce6aeb7e850951099a1c6a8c73598ff000000016121a747ffe41b6e4d8aa7686d3318d9734cdb7163ca");
+    fx_hx(b, "9bd49789e7d185f3715b4cb1a8d9e2e683a2ee04ab3d2238975ceef1d4fd52745f15b7e8d3d7fee1dfbed155");
+    fx_hx(b, "6986ff36e7493c7fd9863b877b44099a63decc002e52862f263b0990b453dcbc3b89932a05010fed160df4d9");
+    fx_hx(b, "6dc1fb7b817c39d50236816d28103a9275eddf128e79a6e74d657c6011ad10a6b530d28cb10ec6f255e3e951");
+    fx_hx(b, "884c0d731bf0c3e3ecae2e07d281ea0e71873fa1239a0e00e3424c1d5c3d219a719b6cd6dcc9f5dd523cefd0");
+    fx_hx(b, "467d4daba04f5b662b0bb8a32f332eee391757b04ac678fbda6b68fda111ae6fc91bbdc9e67e75329500042f");
+    fx_hx(b, "f65ae31c6ce12b043162ee05f1d5f3690ff404f825b32661cd3e037a7596a00c901200670a998927c93cf00f");
+    fx_hx(b, "0722ced08f9ca1ac42dc1ca567833d5680e40359ad881cd25fb3a72e9352fed21dd3325e46e9d81d142b2a0e");
+    fx_hx(b, "57ede6345f779af649441803604ba6f4ae231ab088c04e06a4152dff261241484263c6f8b2e3c27661c289ef");
+    fx_hx(b, "82ac85e9cb4392075d015cf462bdac8550990010df6e8621c4de50d48ec224ef3154a0e79e230857dadb8552");
+    fx_hx(b, "12b4f698838e3eca65f50bed2660c1645f4130d86951043d19a3a12d845f92caa2f51af0869650089a041087");
+    fx_hx(b, "33450698c95508cf1f8d9c6f426f360519c56414e1bf774860df2fc78294966e77a1f1d9ae12539ca1d9ba66");
+    fx_hx(b, "cf49527975afea7a6a169ac7847d2df056368cf7d820c42fbb414b4b356707df9070d2b56c630ac45f9a961f");
+    fx_hx(b, "e57c4cfb502412b366f703568db33f5460c4036c14a22b188f12d545bd9bb389678d7ab51c20d829e68676f0");
+    fx_hx(b, "0608eea795e1cffc0ad20f8c23bbb34cdf0931ba835c332385226215b5551c6da528eb102c7574ef293a73de");
+    fx_hx(b, "d969a949a2fef6c02b15f70288666daf9fa058e39a6519fb843db693691d65af4bbddfb290f73871ba2e2455");
+    fx_hx(b, "469b26a055f1ead4dd93b242964b18653d2ca284d5fde7c1af5673949776a02c8903f73a2e9b2f38c4f31ed0");
+    fx_hx(b, "50f3e44406a076c8aa4565213be63482bfaaef5bf5913c2204d23e01117d74123efa4783220f3898ebd74288");
+    fx_hx(b, "634fd7a53fa3f56a430942be8e2d19beed236b7b01a6032fd22bc6852a9e3f7e11a2a13a837b8bb90be08170");
+    fx_hx(b, "02083a9ce70ffa777acc0b7315cb77e04301e71f628770a832f2371edc1f3921fbe9a8984d4bab50e0dc2c67");
+    fx_hx(b, "1e42404a7c447b381298ea6daf51bc68ab5dc18dacf0596f90b813b885401f2bbfc90b51f0f7758ab4d2381e");
+    fx_hx(b, "525371a5eca0562701778bc8597130da4a1ecde3115cbd72eba0a64641b6c9c10f5b700b3dcca1ace6f8018c");
+    fx_hx(b, "d6a18abf881efcc35732527085bce1331c2189dd98a35ee2d79036775164690f997d7d7fc77dafb66cfdfda2");
+    fx_hx(b, "bb2fb2550fb132e4c9e269c431876bdcef612c456292f1557cc44ab1f8e9b5cc601ae1bd52d3ea09b13a32ae");
+    fx_hx(b, "6a49c25c74fb9218abdefe35e711a425796ee42ff35b2763b82ba7b14df871025768baa8fb556a80021e3f51");
+    fx_hx(b, "02145b2740652d89de7bf937034953d6951451c52384b3db2365ee81321263728c4094ef66fe3ba3e11e0854");
+    fx_hx(b, "3cba07ad58ed20208f533027918a861d7d4dfbccb2904673b6496a712ad779cb2eb0f7c5f9ef9df1c265cb18");
+    fx_hx(b, "1b8a537863d2e5d9b5e47dbf558babf8813f4b04fa8348e734113971015aa331afbfde8cce96c5095f6afaea");
+    fx_hx(b, "423ce8e5011f1746d5384dca362cccee7da8d8439407cbee996c8ea7ece3a521525ea39d2e171fe9a0150ed7");
+    fx_hx(b, "d36119fd9c1b379d7cd22c4ae40bb442275a4776e88a202f63d2be50dacd4db974d1ec58b469358d6a43c0f9");
+    fx_hx(b, "d97920bee26d5e79b3351b8f68352284c287660a86434547a21ad228115eb2aaab4ba2dd3cdc632cb20e6e18");
+    fx_hx(b, "56ea05a289e919b71046720590acd1963aea3a4ab9b0f7fd4949db7c22da14bb9b990406a17a9ba5e27bd40e");
+    fx_hx(b, "8d17cc9f6a06684f7017c9b2dcd0054ce13bab7f11e71ef9b86e813b7ccda0452b722a87b6ed32b9803b22bb");
+    fx_hx(b, "a442e4a2886f75f085f46ee108c1f3f001fe03e56838b154decc176bb4a7d239b870bc8ed9ae6a7f895b28a4");
+    fx_hx(b, "4ecde499da9e8dee691da8a586ebafff537f0cb7fd7c72b8f800000001619a94237f4f16f5e6850efff5be13");
+    fx_hx(b, "e7c1fbbf0422da029e7fed582f02cb2f477fffe22e2b50f4f0a5188bbc57c37886e8f9b338fff016cab56748");
+    fx_hx(b, "90ee64b025512b783fefb2e7caefb8b14b1b31d5ffdc1216714b2951b3a81e1033a8b2cba71171bb7f74eb66");
+    fx_hx(b, "35926a82280cb0ff063237670b7a34f2cb8372479ec764e401feb07804d12e8f13912a7f519f87ad97eaa0ce");
+    fx_hx(b, "c765668c13198a0bd925bbecaead8ff91419697fc0000000016131a98cbfd07723e887eb55971ed4e4435679");
+    fx_hx(b, "35bd1496733eba6eb10e920a924c3478cd64070ebca206cf38ffa9ece3b77bfdff933f572ddf063424e76a27");
+    fx_hx(b, "c102e910a73d55de30dcea9477cf4073774d5988e3dfaf1f53b237e54aef1b812376bcdb4edde8fee5ba7ba0");
+    fx_hx(b, "c2dfe730d9de86c1d1d5a257a87163b7e251c595825c91b993856286cf8cf12b6b1eb708d59dff242d8501a2");
+    fx_hx(b, "02105c373656f148bc34caed0604e57f190090ad33c711feeb36f1575c3826bbafeb789be6446e1b535a2efb");
+    fx_hx(b, "60aab6b7955382bd8559dd389b42a648d387a5a3c599666b89c7baf367f6a3e51d6978d2b9989814aecadc62");
+    fx_hx(b, "bd234e14de367e1dcc6d19bf41ad5043c8cd6e8a7139220c4801836f76dcf2e698221006649af96972cd28f8");
+    fx_hx(b, "f4950114c5d08615e33bfc5f1e5eb1544bb7da6c4fa3cec496a30c6ba985723dcf6e24e456e6cfce09ab0e78");
+    fx_hx(b, "b3187f17ffdfeb32cac7a781aeca9f434593fc9e4d1acc65e7b9ece67f897f541d20519ebadc81896b7adea5");
+    fx_hx(b, "bac755ab8297637fd0d92ac3f74265806f67d96cb5ac0ceb75a2bb3894f1ca5e2be29ffd3349580ea0d587da");
+    fx_hx(b, "faf04009dc37cf3d9baf86f107ad6b0f32ec7fd3d601c7cdc38e7fd8acbe3378f223069b805fd574889af67d");
+    fx_hx(b, "071cccf1e8002752c58280233ca0f2f80ec807303747157ba6adf95494f1e7cda834e038a8f1746afad29656");
+    fx_hx(b, "daafe9c0ca48f102b52c9cc6b25f241990e06023aea7e204d60de928a92b37810ec9433973440bf984a57477");
+    fx_hx(b, "fc68757e9853c000000001619ab20cbf9059f401feac878bd4f338f06c20beb0040ac1da6120b25e386d15cb");
+    fx_hx(b, "82885c1732ef3d4bb0d0d9fb65b4a03c87214055df1490e82a4d2b3b715fa8e7de141fa913e5ecba8906930e");
+    fx_hx(b, "06a4ba5f9467e86021069db155f5ab92c0267535b3f281fd031d65c62f1ba38cbdc3675f0cb18fcf7c4b0d48");
+    fx_hx(b, "e20a160d44a690f194e6e78dbe090dd2628ed6420ad0231ffcaa0df6d243a3e4cb7c89df176c50106b2b1358");
+    fx_hx(b, "fe2150ae27c7ad7a08c794d8692de36adea724d4abaaa45564c3c97d378ed40ae5d41d6efceadbadd6c86afb");
+    fx_hx(b, "2dd2bba0682e4028b31b106974185455cde0bf374ea0fc6f9558abd95b0db9c2e2c672de8ea657e722dd3e5c");
+    fx_hx(b, "ba8ecd851e5d331aa00a982e08067a50bd9b00e1dc47306aa5da1cddadfa4f8591295953b4c7e343b9074964");
+    fx_hx(b, "e5d9f85b4faab806ef70646e2adbbb2c5607fb2a5cdf7ccb47379e4ee7b214400be609365f60aba76f07ea34");
+    fx_hx(b, "adcb381acc650d6fc970a26242c0dc0db5935221b9a8ce2f0f7f208c9f884408930701f6d800c673b1b04f53");
+    fx_hx(b, "834e936f5c21559ea1bc2560b478c41e056ebfa267c8becc5c9980e7a738de715b70aa227e4bb24488813ff4");
+    fx_hx(b, "5e33da22bdfa30643e548f3135c9a5f5c2447eb7dcacc65448a62d76f000000001610b9ab44dfffef5d991f7");
+    fx_hx(b, "084037f65e7c22e987ce15efffc72933b8c95e94a014db90d9324db43a0712375ccc7e9fc3875ad3031400df");
+    fx_hx(b, "7cb2d8fd4af8b55c58d8bda333871a06cc0521cd4de60ff29c77201fe0");
+    fx_review_case(b, 5749, 55296, 76359806, "craft-p-b");
+    # refuse-refidx: 543 bytes; a ref_idx_l0 of 2 where num_ref_idx_l0_active_minus1 is 1 (7.4.5.1)
+    b = fx_buf(559);
+    fx_hx(b, "00000001674d001ed949640000000168ee3c80000000016588842fe59d216d62d25d5f0bba1bfd5a7bf6f27c");
+    fx_hx(b, "988b7b90e4d4bd4445396bc0d8902cfbb404a7f4fe9167d5336953ff356ce8884fcef32827144133d5867fe5");
+    fx_hx(b, "8b9290cb33bb2ee4cfe722cc84de32ab95bb6c13176a39cb434d38322c289b97b878adbb29d4f2eeed8b6ede");
+    fx_hx(b, "a9a207a648f6ee09bf828f00fa5f1b9a7c45ae7b98e2d1f63cf16fc85f68b9c094b7264d38e8f33232580915");
+    fx_hx(b, "eb043c82231b839feb13a7ffc3f09bfee86060a0d092f9cb5f30bfbb8000000001619a388dffb3371f599656");
+    fx_hx(b, "069cbb04088fbfed4c27d64c783821d324e858744a43367b859dccfc985ff060324bc708a6391a2d109b8938");
+    fx_hx(b, "f57738c53f77451276e660e92a8d3678fd2c2b7fffba322bf77fff9fae0849df1bd931c4784812f3f52ec89a");
+    fx_hx(b, "ff07b4fab16e6a633009d096bc2a7e41d049d269319631d1300eb25be387b94bbe1a3e43889cfb8ad3132bd4");
+    fx_hx(b, "b429cd0e7000000001619a5422ff81cccab714c93bcbc45fa23ea41285c46a4a54afeaa2397fdea4730b4f42");
+    fx_hx(b, "8c4713f7610b79601a95b07687b25b9f4127a6cc97547bd7fe128a2cecc2f91d13964e25395155d6afb70ab2");
+    fx_hx(b, "3a0c7bb1e4038da444b2fbe1c85b99d07bc12d453afe797a71252dc326d5c87d0d985d5749e2fe7faf2e040b");
+    fx_hx(b, "8d84ca41744e6a3708f8c5f7356fd9698637a2d65aaecde8a344c673d5dfbcf9d8517b754bb99a656a404a28");
+    fx_hx(b, "a6e7b0597accfe73f4876d2a91b780");
+    fx_refuse_case(b, 543, H264_ERR_BAD_MB, "refuse-refidx");
+    return 0;
+}
+
+# CABAC P slices and explicit weighted P prediction (0.9.2 bite 2), the corpus's verdict carried into the unit suite:
+# four small streams, each kept only where ffmpeg and openh264 agree on every byte of its YUV — x264 CABAC with three
+# references and every partition (ref_idx and the sub-macroblock mvds under CABAC), x264 with weights from a fade
+# under CABAC and under CAVLC (luma_weight_l0_flag 1 six times in each), and openh264's CABAC encoder.
+fn test_dec_cabac_p_streams() {
+    var b = 0;
+    # cabac-p:
+    #   x264 --profile main --bframes 0 --keyint 60 --qp 24 --ref 3 --partitions all --subme 7 --weightp 0,
+    #   64x48, 5 frames
+    #   1826 bytes; its YUV 23040 bytes, digest 400499186
+    b = fx_buf(1842);
+    fx_hx(b, "00000001674d400ad9047a1000000300100000030328f12264800000000168eb82cb200000010605ffff2edc");
+    fx_hx(b, "45e9bde6d948b7962cd820d923eeef78323634202d20636f7265203136352072333232322062333536303561");
+    fx_hx(b, "202d20482e3236342f4d5045472d342041564320636f646563202d20436f70796c65667420323030332d3230");
+    fx_hx(b, "3235202d20687474703a2f2f7777772e766964656f6c616e2e6f72672f783236342e68746d6c202d206f7074");
+    fx_hx(b, "696f6e733a2063616261633d31207265663d33206465626c6f636b3d313a303a3020616e616c7973653d3078");
+    fx_hx(b, "313a3078313331206d653d686578207375626d653d37207073793d31207073795f72643d312e30303a302e30");
+    fx_hx(b, "30206d697865645f7265663d31206d655f72616e67653d3136206368726f6d615f6d653d31207472656c6c69");
+    fx_hx(b, "733d31203878386463743d302063716d3d3020646561647a6f6e653d32312c313120666173745f70736b6970");
+    fx_hx(b, "3d31206368726f6d615f71705f6f66667365743d2d3220746872656164733d31206c6f6f6b61686561645f74");
+    fx_hx(b, "6872656164733d3120736c696365645f746872656164733d30206e723d3020646563696d6174653d3120696e");
+    fx_hx(b, "7465726c616365643d3020626c757261795f636f6d7061743d3020636f6e73747261696e65645f696e747261");
+    fx_hx(b, "3d3020626672616d65733d3020776569676874703d30206b6579696e743d3630206b6579696e745f6d696e3d");
+    fx_hx(b, "36207363656e656375743d343020696e7472615f726566726573683d302072633d637170206d62747265653d");
+    fx_hx(b, "302071703d32342069705f726174696f3d312e34302061713d3000800000016588843fb32257bac06a7723d9");
+    fx_hx(b, "c6cde53335353ed3f1e752008238578ef3415e6f59be64aa2d80067ed731838b999759b2a05e4a607fe949bf");
+    fx_hx(b, "58f3d3910a34b45bbfae47fb90fcc9d40cb78cce739f2533e6402422aacdec351db7250b819e8c4dfa12fcaa");
+    fx_hx(b, "9eada1090439ea581f35501a695d8404e91c20077e882009f06752be36495dd97e5dbf3366c668c99cdcd805");
+    fx_hx(b, "5f291551242da457bcb45d31c1056a246d0221f9e12e5175ba1557863ab1a261a8db1acb9c51a3fcbb1718b5");
+    fx_hx(b, "8ebd56db7a9fd599d9cfdf29b067e1c531792f259af90fe73736bf39340aa13cfeba65f0954fae1a34a681b2");
+    fx_hx(b, "ded3d6e99f910a7a01257cc0c2a61af9665577c405da53c38bf177601e3e6a106997632c06069264d987dff8");
+    fx_hx(b, "610e7e1a78003be25820a8a3be972e7f3dd729c050a2b0798a7a16c11a330b3316a36c9d18facac9729787a2");
+    fx_hx(b, "275bd81cfb4f9c64ecb21aa22aa8d72749850b71f2fc77c8034d3eaf36afbb8edd12a0bceebcb4165e390243");
+    fx_hx(b, "a7ffbba544acb629e281a4761b961bb487947b6e2e6631261b86fdb9034cb26d528b77c262326eabbc7d32e4");
+    fx_hx(b, "7969a270eed96f81fcb10928a5b39a3e060e29bd48ad6a072a896f5578db597ae4f91e4cb5e184792f3d53b4");
+    fx_hx(b, "2b3ec03833f4eb257c9e2aff2773d6b1ce73d5e57b281cfe24b2345cb3c60c43bddf59b4eee9c0e6612f936a");
+    fx_hx(b, "525a3258ad6145450910ee74c2caed788613971cad80a1b6a84ef1d59726b8773bcb02ae430f449a245cf09c");
+    fx_hx(b, "1a152d8bf42657005a04c95f9285f61406e7e705872e85e28b8968d9e1e03f4144250d23482001c17ba623fb");
+    fx_hx(b, "da8f726f2699539d9b6f5b80ac11ef6b34ab90ba7fe3faa93de322ff7966e74277e2a9a12d2b4408388ca193");
+    fx_hx(b, "113e4d28d7f09492a6f67643bcc45b11e1150d2031cd5a218400c3f53a1b9aa1dcd26e5a38a4194829f2210c");
+    fx_hx(b, "dab0bfd09deaea5fd3964497488bc4a7094ebb0696d5d4ae20e60fed9f077b53e315dcdac5e3df0a4bff51cb");
+    fx_hx(b, "983c834b53c1602d985a273879290154bab1f07a418276672cf282980810e86b66824ea6b9bbc2317b83bf49");
+    fx_hx(b, "fc9f96f8efa007f249f37c777566bbfe20fdcfe6f429efef18ec8f55b264d14a349b8992f627ebf6a891ed67");
+    fx_hx(b, "426ebf279eab743e8e1ccdba97aa5703beff2e1fcbca0174164809b6378bb775a884a171b899f7393bc4943c");
+    fx_hx(b, "841da97a94d02733cb65d4fc453c05cbae618045e78ff7d163f897f0435151b113d2f4eff62131ca8883c83c");
+    fx_hx(b, "07eeabdf6e0f160bf33beff85f6e45037f2caaafcbe5456cf8f1fb6f1188e96e860aea3b08d9ca66b916a5d6");
+    fx_hx(b, "b0a1dc8f0b4db2b8b00bd92357b2450030740f41fc0b6d2747a9d2c2d910f22dffa372a622060ad8543dda89");
+    fx_hx(b, "9a648c4c482c3c40ceb788e6565d6ee9dd09ed96cb9604574a32625a02207d2f08e8fd9cc79b8481ff71f8f6");
+    fx_hx(b, "673df69dcc5c0f7d847f7ae7be2576a643b6673b917bfe66335798835f6fe983cbea1058f7eb06ff0893cde9");
+    fx_hx(b, "52cbc96bd777f913bd858f078f94d7af5e5efd7a8b5ab65912cb5ff77fd8f8e61027a7526565ce1dfd35b580");
+    fx_hx(b, "ceff00000001419a39ff023600000001419a547f023700000001419a63ffacf71d1ff8896807cc9cf3c93ee3");
+    fx_hx(b, "dfb9b0371ffc94211cb42af305b238ae91bb29de327c088d5ad45fbb427cfaaf7e920102f920256be5b92202");
+    fx_hx(b, "8a6363f5764652ad2810e28200000001419a83ff0237");
+    fx_review_case(b, 1826, 23040, 400499186, "cabac-p");
+    # cabac-p-wp:
+    #   x264 --profile main --bframes 0 --keyint 60 --qp 26 --weightp 2 src:fade=t=out:st=0.04:d=0.2,
+    #   64x48, 5 frames
+    #   1769 bytes; its YUV 23040 bytes, digest 667308517
+    b = fx_buf(1785);
+    fx_hx(b, "00000001674d400ad9047a1000000300100000030328f12264800000000168ebccb20000010605ffff2edc45");
+    fx_hx(b, "e9bde6d948b7962cd820d923eeef78323634202d20636f726520313635207233323232206233353630356120");
+    fx_hx(b, "2d20482e3236342f4d5045472d342041564320636f646563202d20436f70796c65667420323030332d323032");
+    fx_hx(b, "35202d20687474703a2f2f7777772e766964656f6c616e2e6f72672f783236342e68746d6c202d206f707469");
+    fx_hx(b, "6f6e733a2063616261633d31207265663d33206465626c6f636b3d313a303a3020616e616c7973653d307831");
+    fx_hx(b, "3a3078313131206d653d686578207375626d653d37207073793d31207073795f72643d312e30303a302e3030");
+    fx_hx(b, "206d697865645f7265663d31206d655f72616e67653d3136206368726f6d615f6d653d31207472656c6c6973");
+    fx_hx(b, "3d31203878386463743d302063716d3d3020646561647a6f6e653d32312c313120666173745f70736b69703d");
+    fx_hx(b, "31206368726f6d615f71705f6f66667365743d2d3220746872656164733d31206c6f6f6b61686561645f7468");
+    fx_hx(b, "72656164733d3120736c696365645f746872656164733d30206e723d3020646563696d6174653d3120696e74");
+    fx_hx(b, "65726c616365643d3020626c757261795f636f6d7061743d3020636f6e73747261696e65645f696e7472613d");
+    fx_hx(b, "3020626672616d65733d3020776569676874703d32206b6579696e743d3630206b6579696e745f6d696e3d36");
+    fx_hx(b, "207363656e656375743d343020696e7472615f726566726573683d302072633d637170206d62747265653d30");
+    fx_hx(b, "2071703d32362069705f726174696f3d312e34302061713d3000800000016588843fad6ed88faeef4b01eb6a");
+    fx_hx(b, "b9db4c1555b4e679031c24a451ee41e1c84f5f0a513d09b6c68bf6ebe28fd2e477d9fa20cd22cafd430c8a3f");
+    fx_hx(b, "c83c7ae2cab756fe66154658770e7c3858de857913d5fa256c95f094954a45efff97c35b4ad3f77f3f0fa7d7");
+    fx_hx(b, "7d72936b18e02ddf361b51a15502f401d42e619194b739b7a2ae354130e27590d3cecdbb99d09d4fd16c6bdf");
+    fx_hx(b, "8383233fddbf9c0d2dc4c256f9e62fb7b532451a827655cb4cb46522c840c72581e419233b58e02795bd3dd7");
+    fx_hx(b, "8a2d365cfd9bb3ca48eb9adeeb6fbe216fbe7e55affa0844e1fe22adf16f7930c50cc54f0b2cda0fbeca5ddb");
+    fx_hx(b, "c396031b16f104fb406df89642603928c4642fb81a5b1b37f7d5887bd9d3918b13ac8a744b5fd7ec2b49dd80");
+    fx_hx(b, "244c8cec926866452756a62480886cd8da6455b32e68de0eb9d463c383f84c12b71cf8b098d66440e7dad35b");
+    fx_hx(b, "bc21867943097bb212a699b151ed2e5cfd09ecf32459f3a940463e71cc8b144b777fc6940fe74414f255432b");
+    fx_hx(b, "db2f95ba5ccbb278babe8417ec3ebc2d37732ddc21982f332709bc74d09e50ee1a1e472983f1c77528bd9aae");
+    fx_hx(b, "e323d1508f5631b6b3b80205734eaa968b482874d8c36adacf31905172a346dc633d05c5376ddc129289c9b7");
+    fx_hx(b, "e5bc969b28f94b287e55bd4622d0399a3142df3d6c44287cc169981916f767c5be6903fabf2277d798515c19");
+    fx_hx(b, "7628f05bd01e9ae1728fd6d619ea904706336f33383406633ffbbb1bc3aa0051dc75c588d13bebb38d1fee7b");
+    fx_hx(b, "71d47a4ab6dfd1b48a86b2a9e45edd1037ce1f8d1ee0fe116a75288e8bd26cf61799fb09c101494c16426f80");
+    fx_hx(b, "8e52c1d7d664211845e90787bb13d5e7f8daeae3b553d17bd82d682980d213ec7c3bafb161f64171ca1aaf30");
+    fx_hx(b, "f6e5ea7d419fffacbb393a3158a4f39c55b07c41eb459c2447013997e692839d3930af15496d5711e51712cb");
+    fx_hx(b, "90511d0743ab4a723b02a885ae3d54aa227bba01c12ed67f6ddef352fa9eaa16bf8cc1070f8a501c0880837d");
+    fx_hx(b, "a9a683dc65ccd114050197ed9b617d01db671e23863188be34b2f98ccea61593e42a26bee6ede40907db58c3");
+    fx_hx(b, "925b7d21c2f7c877c1111d72078d17c1cf4bd91792d3d382b5d788c767ee6da2672526624d26420a2a6842cd");
+    fx_hx(b, "2ed6dbcc8eafe919d783e1cf9ec4821350633e70ee03d298e0ba2731e282700111a1bb281a8c7d25ff0f28ba");
+    fx_hx(b, "1a5a3043da950c40779355773cccd3424d0ed101d9f47975c159c9409499bbddd9a1561c545a4ef9a19b46b7");
+    fx_hx(b, "79f23d935ff0975dd16389b6d141ec52da9e3c781681850e7a272767e3dd8d536294bc0cec994111e6e5c2ab");
+    fx_hx(b, "17296fb505d7365f8a2678e123bfee1136542597c92c866f38fda74e067cc75b7acf39d6f2cc33e0c8324207");
+    fx_hx(b, "1fb9b169b322c4b522e03dc1f2b7bdcdf3adb2a7f4076868d96423ffbf8df96145818e1b74103920c3fdf385");
+    fx_hx(b, "f553e694c08654246bf100000001419a3b1f043c00000001419a52784210c820f019c681981a01981a406710");
+    fx_hx(b, "0fff043d00000001419a72f84210f231130880be02100c207d31803fbc8c72dfa16d972ea2e3f29bff8a9613");
+    fx_hx(b, "494268354586228731e8f9f6804d34fe2b4f458771c0e1545000000001419a92f84210f21cf02b0a81580a80");
+    fx_hx(b, "5602a40ac2003f043d");
+    fx_review_case(b, 1769, 23040, 667308517, "cabac-p-wp");
+    # cavlc-p-wp:
+    #   x264 --profile main --no-cabac --bframes 0 --keyint 60 --qp 26 --weightp 2
+    #   src:fade=t=in:st=0:d=0.2, 64x48, 5 frames
+    #   1744 bytes; its YUV 23040 bytes, digest 263541175
+    b = fx_buf(1760);
+    fx_hx(b, "00000001674d400ad9047a1000000300100000030328f12264800000000168cbccb20000010605ffff2edc45");
+    fx_hx(b, "e9bde6d948b7962cd820d923eeef78323634202d20636f726520313635207233323232206233353630356120");
+    fx_hx(b, "2d20482e3236342f4d5045472d342041564320636f646563202d20436f70796c65667420323030332d323032");
+    fx_hx(b, "35202d20687474703a2f2f7777772e766964656f6c616e2e6f72672f783236342e68746d6c202d206f707469");
+    fx_hx(b, "6f6e733a2063616261633d30207265663d33206465626c6f636b3d313a303a3020616e616c7973653d307831");
+    fx_hx(b, "3a3078313131206d653d686578207375626d653d37207073793d31207073795f72643d312e30303a302e3030");
+    fx_hx(b, "206d697865645f7265663d31206d655f72616e67653d3136206368726f6d615f6d653d31207472656c6c6973");
+    fx_hx(b, "3d31203878386463743d302063716d3d3020646561647a6f6e653d32312c313120666173745f70736b69703d");
+    fx_hx(b, "31206368726f6d615f71705f6f66667365743d2d3220746872656164733d31206c6f6f6b61686561645f7468");
+    fx_hx(b, "72656164733d3120736c696365645f746872656164733d30206e723d3020646563696d6174653d3120696e74");
+    fx_hx(b, "65726c616365643d3020626c757261795f636f6d7061743d3020636f6e73747261696e65645f696e7472613d");
+    fx_hx(b, "3020626672616d65733d3020776569676874703d32206b6579696e743d3630206b6579696e745f6d696e3d36");
+    fx_hx(b, "207363656e656375743d343020696e7472615f726566726573683d302072633d637170206d62747265653d30");
+    fx_hx(b, "2071703d32362069705f726174696f3d312e34302061713d3000800000016588843f26280008b6c9c9c9d75d");
+    fx_hx(b, "75d75d75e000000001418888ff1088a8030210fc380002077dfe0063cb9e57da0d899446effe018f5cf57da3");
+    fx_hx(b, "15d72e7d8b591ef5bdef3a3cadacbf6fcd8e9d9ed3336568df4082623862805009b38887046c14ae888ac892");
+    fx_hx(b, "026b2b15d20f4ae55183644454047f76a7c165741fcffa3fb60d404ddebee06fbce8f49f767e6cf3b3db31e6");
+    fx_hx(b, "5584e655c96ab33ae57d053410c0a1236178f645cbd587311b53cf1c049bfe71fbce35639beb2f06f100004f");
+    fx_hx(b, "221aed3cdff9097a5cf15f6481a44ca22bfffaf1b99e7479e465971e326c77a37d23cd8a546fa3d99e6a3cdb");
+    fx_hx(b, "ed47a3d8f3dc3d377bb750180d021c41bb82953a12b9c4f91434546068adc7bf02ccb0b33a99288acafadfc4");
+    fx_hx(b, "6c22aafa17f82cdd026f3d7d6fdbea026ef5f71137cbebae92dc7e50e2aaa50f6d1bef6a3cf2d6b8f44e79de");
+    fx_hx(b, "bd7f3959d96090e111b1e0b2acb26d2df668df3813e4a1a2a0cb9cd44adf953d8e54d3471f2625b678d15400");
+    fx_hx(b, "3e10fb0d7cffce340310876b109ac42927dc527dc0c6bc74cfbbff7bf8aa061bfeb0db08b5ba0007d3010000");
+    fx_hx(b, "620cfffeee1855e2699f77ffef7f18307022ffc9773c9773861807c386b86bdf06226407306126266f45a32f");
+    fx_hx(b, "009aa4d026b6c262a031c1046380601fffc155777b5476f84c23850f90a2a5944a5ba198dad307c848773f0c");
+    fx_hx(b, "3fec35cd9e0c1132038030102e7159cb1b75197c1277d4786c700c03e1b1ff055bb054df81c502080709e4cc");
+    fx_hx(b, "b6eba18145fa9bb861296410c9738000000001419a52784210c86c0fc1f90020240080c0fc0840ff872559f7");
+    fx_hx(b, "2ee095e3f7e1fff9f0cff041e37fbfd5ff0bf20f9016dc7bfc975944ff827d6b5a9aacd049ad7f5eadfac597");
+    fx_hx(b, "d4ff5efd4f6000000001419a72f84210f21cf017c3e02f80fa0308042c05f04403fe3640f5074411f06b1307");
+    fx_hx(b, "20be9f7b13040b1345741f2879707ec20011d6b0889b000805192195857b45e3a884ee75b91a1730008ee8d9");
+    fx_hx(b, "1641104c9e7fc6bf7b8bb70ff9ffd0be1eb8eba021e3bcfde41e1885b875bf6558611688ebe52f92c6d0d51f");
+    fx_hx(b, "bcfdfbfeddb73ad350dff1bc4af606d3fb4831f0193f743fdbe47ccd3bb3e7983f650f323e669d2d038c3b17");
+    fx_hx(b, "c6a196942e0da29c9d4369d1308db8ffbfc3b98aaa287caf20bc82ac36e1271c16e39e382f30bc7d61251c4a");
+    fx_hx(b, "f59301dda9e43229d626a0d3ff9e99ff6b12b0bc39bddc1e49ea343fd688dff05fb681908bdfe129a2bf4d17");
+    fx_hx(b, "dfff0c5dddddddf31e3d70da96f77fe0b3bbd37bbdf2c000000001419a92f84210f218d02b0d81500a205602");
+    fx_hx(b, "cc0ac3c03fe149caf9d0660306a0c44683e311b71c56c05e3a1e4c5f820cf98c06768fbc1ed088d0b470f2c0");
+    fx_hx(b, "4fa6198f2915b3d593a22f4c8bb3f0ffb6617b701c33b0477498e867f4e981311370dbebf3d2a0e5271b16f8");
+    fx_hx(b, "db93ca04e1d80768a0c67acc06da60fa3876ee0905be3d608f6cfffdff0d1e13c831b9780f10b45458a8a2a2");
+    fx_hx(b, "8a8aa47d8f99eaf6272e0ab7bdbbbbbbbcce5f96c13deddddddd9f8662a29c3481afd80f327173fe0c3c65d0");
+    fx_hx(b, "eeee022fbb06d7fc35abd4c68bbffe19ee42ac0d095f04de3df6d35e");
+    fx_review_case(b, 1744, 23040, 263541175, "cavlc-p-wp");
+    # cabac-p-openh264:
+    #   openh264 -iper 60 -rc -1 -lqp 0 26 -cabac 1 -dprofile 0 77, 64x48, 5 frames
+    #   1047 bytes; its YUV 23040 bytes, digest 1992681428
+    b = fx_buf(1063);
+    fx_hx(b, "00000001674d4c0a8c6847201e1108d40000000168ee3c800000000165b800047f9d7c007096a359446292a8");
+    fx_hx(b, "981d0036812156124d8578982e060956c55be8f57037c0615c233981dcf33b078412f218b87ab230cd8a7aff");
+    fx_hx(b, "70bb2d3d39897cbcb2905a504db3b1c24d51d477004c42f296e993c0e63d7ac47c7abc3ac23568f208e08ad0");
+    fx_hx(b, "afd0060284ac717d511b5e88a1533a4249ed6cbd4f317f192d87f9563472fee7faecdc9eaeda1fffcb87d335");
+    fx_hx(b, "af9850947e284f5e8dc4289e4b6afc2f08dde0657a26ad836a9f7fc842d021be472908260fd6828ebc23550f");
+    fx_hx(b, "db11c965a87081e0e699682b3e1ef1f2254121ea332c2aad530aaf49a256dee4823661073eb93d96e9bb73b5");
+    fx_hx(b, "8890016ae3a7e9eb39377e4f564c68c7c5c359b83903da2ec8d6c4154e49e6f649f28c5fc257f7e17e10d6f7");
+    fx_hx(b, "295c87f4dba5bdddefb13c45345eb75625fc204d9f643fbbf20193d1df10ac3bd2e84423bb46466df2638bc1");
+    fx_hx(b, "78eebd7601f927b8ef8be4720bb3858538cabc838227a31a4ef34e5938c3b24fc3e3b5cc9b94559781fe90eb");
+    fx_hx(b, "47c1c9a3289948746f445b3609f85e3187a58adc98a574c5192720c02887558d46544811ee5a32d39f5341f9");
+    fx_hx(b, "cdfaa266cc824692c439ec169e00f22858a204719600b2cd149b994666d794454b141918d8353f58f4325ae4");
+    fx_hx(b, "e5207a6ae98bccd12f726e2ed9892fb6b8be5a116e13e59a6d2948dd7550e5fa77ff0ea84989e94219ffc4d3");
+    fx_hx(b, "a0d3c6bb5d32e282ce8d116aded587ec6694517dca6ce8307deb4a96d842c6fa2633f559d0fb87439dc95e99");
+    fx_hx(b, "63de5bcf015a94e5cb6b3acb5ca63f8dfe8880ac2cce1add2b98c99707bfe9ef6224b8fd981f59e37be0a369");
+    fx_hx(b, "02ff37cfb4c82c39de6bd45b494166feb26d64fc39bb41ce341d5dd93e29056dd4e6914c07181d992cb79a8a");
+    fx_hx(b, "8ae827dff8690ce585466a997655e8016731e8f5e8a650ed2d74d60c648ce8850fd700e9e7d0137dfa506e3c");
+    fx_hx(b, "7a7301dbe407dda43cb84c1a0ec43ba9fe88cb66d1193aab175cb244170b3c3fd97b9e0e79dcdb1998d1bae0");
+    fx_hx(b, "3c151be0af927504b6de36181b42a5124e2573afff3f2c8a18a5905caa5ab7aac6d6677e3c071410b0643f37");
+    fx_hx(b, "591db45d526aa2944fd1a4e8a5ad3af543d599aec4c86f72d380370188948e08a2d90896a5483fc45c96805d");
+    fx_hx(b, "d25ae9a9f704d58c8ae8471dd4197b7136693c50539fec39bd80a41ed10b6e8844761dce06d88e69bc2e88b4");
+    fx_hx(b, "6ef78e5787d1d61cd5fef97ea0421b91a709886f7e9dcacaf228681756832e647a2653bf6f082a847a02c5b9");
+    fx_hx(b, "36161d522b8a28c2db6f969aa07be3ea9c3053ee8b36a8870000000161e0007e47ff043c0000000161e000be");
+    fx_hx(b, "47ff043c0000000161e000fe47ffc61802449aeb7fc152467728a689d3d8f6fd9408cf16da8a4bd6f0193aa0");
+    fx_hx(b, "7cbc398311aaf96eba51d9ead25f74e3ba3a8b838faf0b0000000161e0013e47ff043c");
+    fx_review_case(b, 1047, 23040, 1992681428, "cabac-p-openh264");
+    return 0;
+}
+
 # CABAC I slices (0.9.2 bite 1), the corpus's verdict carried into the unit suite (CI never runs the corpus): four
 # small all-intra streams, each kept only where ffmpeg and openh264 agree on every byte of its YUV, checked by the
 # digest of that YUV. Chosen for what CABAC's contexts depend on: x264 at QP 10 (dense blocks, levels through the
@@ -3516,6 +4020,8 @@ fn main() {
     test_dec_review_streams();
     test_dec_cabac_streams();
     test_dec_cabac_crafted();
+    test_dec_cabac_p_streams();
+    test_dec_cabac_p_crafted();
     test_dec_oom();
     return assert_summary();
 }

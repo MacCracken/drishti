@@ -784,11 +784,32 @@ fn h264_rc_chroma_put(f, mb, co, ci, qp, off, mx, my, pred): i64 {
 # blocks of 8.5.12 at QPY, as an Intra_4x4 macroblock's); the chroma predicted sample by sample with the motion
 # vector of the luma block over it, then its residual (8.5.11). Returns DR_OK, or H264_ERR_BAD_REF when the slice
 # has no list (a parse-only slice never reconstructs).
+# Explicit weighted sample prediction from one list (8.4.2.3.2; 8.4.2.3: weighted_pred_flag 1 in a P slice) of the
+# prediction sample v of reference index ri (refIdxL0WP = refIdxL0 for a frame) in component c (0 luma, 1 Cb, 2 Cr),
+# by the slice's pred_weight_table `pwt` (src/h264_slice.cyr: weights and offsets with 7.4.3.2's inferred values
+# where a flag is 0): Clip1( ( ( v * w + 2^( logWD - 1 ) ) >> logWD ) + o ) for logWD >= 1, else Clip1( v * w + o ),
+# the offset o scaled by ( 1 << ( BitDepth - 8 ) ), 1 at 8 bits. A weight may be negative: the shift is arithmetic.
+fn h264_rc_wp(pwt, ri, c, v): i64 {
+    var ent = pwt + 16 + (ri * 64);
+    var logwd = load64(pwt);
+    var w = load64(ent + 8);
+    var o = load64(ent + 16);
+    if (c > 0) {
+        logwd = load64(pwt + 8);
+        w = load64(ent + 32 + ((c - 1) * 16));
+        o = load64(ent + 40 + ((c - 1) * 16));
+    }
+    var x = (v * w) + o;
+    if (logwd >= 1) { x = (((v * w) + (1 << (logwd - 1))) >>> logwd) + o; }
+    return dr_clip1(x, 8);
+}
+
 fn h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr): i64 {
     var mb = h264_pic_mb(p, addr);
     var co = h264_pic_coef(p);
     var refs = load64(p + H264_PIC_REFS);
     if (refs == 0) { return H264_ERR_BAD_REF; }
+    var pwt = load64(p + H264_PIC_PWT);
     var w = h264_pic_width(p);
     var pw = w * 16;
     var ph = h264_pic_height(p) * 16;
@@ -802,8 +823,16 @@ fn h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr): i64 {
     while (blk < 16) {
         var bx = h264_blk_x(blk);
         var by = h264_blk_y(blk);
-        var ref = load64(refs + (h264_mb_ref(mb, blk >> 2) * 16) + 8);
+        var ri = h264_mb_ref(mb, blk >> 2);
+        var ref = load64(refs + (ri * 16) + 8);
         h264_rc_inter_luma4(ref, pw, ph, mx + bx, my + by, h264_mb_mv(mb, blk, 0), h264_mb_mv(mb, blk, 1), pred, 4);
+        if (pwt != 0) {
+            var k = 0;
+            while (k < 16) {
+                store64(pred + (k * 8), h264_rc_wp(pwt, ri, 0, load64(pred + (k * 8))));
+                k = k + 1;
+            }
+        }
         var rr = 0;
         if (h264_mb_tc_luma(mb, blk) != 0) {
             h264_rc_resid(co + (blk * 128), qp, 0, r);
@@ -819,9 +848,11 @@ fn h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr): i64 {
             var cx = 0;
             while (cx < 8) {
                 var lb = h264_blk_at(2 * cx, 2 * cy);
-                var cref = load64(refs + (h264_mb_ref(mb, lb >> 2) * 16) + 8);
+                var cri = h264_mb_ref(mb, lb >> 2);
+                var cref = load64(refs + (cri * 16) + 8);
                 var v = h264_rc_chroma_sample(cref, 1 + ci, pw >> 1, ph >> 1, (mx >> 1) + cx, (my >> 1) + cy,
                   h264_mb_mv(mb, lb, 0), h264_mb_mv(mb, lb, 1));
+                if (pwt != 0) { v = h264_rc_wp(pwt, cri, 1 + ci, v); }
                 store64(pred + (((cy * 8) + cx) * 8), v);
                 cx = cx + 1;
             }
