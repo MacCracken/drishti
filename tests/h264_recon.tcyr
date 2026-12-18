@@ -1984,11 +1984,80 @@ fn test_recon_wp() {
     return 0;
 }
 
+# Default weighted sample prediction (8.4.2.3.1, 0.9.2 bite 4) through h264_rc_inter_mb: a 1 x 1 picture, flat
+# reference frames A (Y 100, Cb 50, Cr 200) and B (Y 103, Cb 53, Cr 201); RefPicList0 [ A, B ], RefPicList1 [ B ];
+# zero vectors, no residual. Quarter 0 list 0 index 0 alone -> A; quarter 1 list 1 alone -> B; quarter 2 both, A and
+# B -> ( 100 + 103 + 1 ) >> 1 = 102, Cb ( 50 + 53 + 1 ) >> 1 = 52, Cr ( 200 + 201 + 1 ) >> 1 = 201 (the rounding:
+# 101, 51, 200 without the + 1); quarter 3 both, list 0 index 1 -> B twice: 103, 53, 201
+fn fx_flat(y, cb, cr): i64 {
+    var e = 0;
+    var f = dr_frame_new(16, 16, 3, 1, 1, 8, 0, &e);
+    var j = 0;
+    while (j < 16) {
+        var i = 0;
+        while (i < 16) {
+            dr_frame_set(f, 0, i, j, y);
+            if ((i < 8) && (j < 8)) {
+                dr_frame_set(f, 1, i, j, cb);
+                dr_frame_set(f, 2, i, j, cr);
+            }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    return f;
+}
+fn test_recon_bipred() {
+    assert_eq(h264_recon_init(), DR_OK, "tables");
+    var pic = h264_pic_new();
+    assert_eq(h264_pic_begin(pic, fx_sps_wh(0, 0)), DR_OK, "1 x 1 picture");
+    var fa = fx_flat(100, 50, 200);
+    var fb = fx_flat(103, 53, 201);
+    var e = 0;
+    var f = dr_frame_new(16, 16, 3, 1, 1, 8, 0, &e);
+    var r0 = alloc(2 * H264_REF_ENT);
+    var r1 = alloc(H264_REF_ENT);
+    store64(r0, 1);
+    store64(r0 + 8, fa);
+    store64(r0 + H264_REF_ENT, 2);
+    store64(r0 + H264_REF_ENT + 8, fb);
+    store64(r1, 2);
+    store64(r1 + 8, fb);
+    h264_pic_set_refs(pic, r0, 2);
+    h264_pic_set_refs1(pic, r1, 1);
+    var mb = h264_pic_mb(pic, 0);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb + 8, H264_MB_B);
+    store64(mb + 40, 26);
+    store8(mb + H264_MB_PFLAG, 1);
+    store8(mb + H264_MB_PFLAG + 1, 2);
+    store8(mb + H264_MB_PFLAG + 2, 3);
+    store8(mb + H264_MB_PFLAG + 3, 3);
+    store8(mb + H264_MB_REF + 3, 1);
+    assert_eq(h264_rc_inter_mb(pic, f, 0, 0, 0), DR_OK, "reconstructed");
+    assert_eq(dr_frame_get(f, 0, 3, 3), 100, "quarter 0 luma: A");
+    assert_eq(dr_frame_get(f, 0, 12, 4), 103, "quarter 1 luma: B");
+    assert_eq(dr_frame_get(f, 0, 5, 13), 102, "quarter 2 luma: ( A + B + 1 ) >> 1");
+    assert_eq(dr_frame_get(f, 0, 15, 15), 103, "quarter 3 luma: B twice");
+    assert_eq(dr_frame_get(f, 1, 1, 1), 50, "quarter 0 Cb");
+    assert_eq(dr_frame_get(f, 2, 6, 2), 201, "quarter 1 Cr");
+    assert_eq(dr_frame_get(f, 1, 2, 7), 52, "quarter 2 Cb rounded");
+    assert_eq(dr_frame_get(f, 2, 0, 4), 201, "quarter 2 Cr rounded");
+    assert_eq(dr_frame_get(f, 1, 7, 7), 53, "quarter 3 Cb");
+    store8(mb + H264_MB_PFLAG + 1, 0);
+    assert_eq(h264_rc_inter_mb(pic, f, 0, 0, 0), H264_ERR_BAD_REF, "a quarter predicting from no list: refused");
+    store8(mb + H264_MB_PFLAG + 1, 2);
+    h264_pic_set_refs1(pic, 0, 0);
+    assert_eq(h264_rc_inter_mb(pic, f, 0, 0, 0), H264_ERR_BAD_REF, "list 1 used without one: refused");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_recon_oom();
     test_inter_kats();
     test_recon_wp();
+    test_recon_bipred();
     test_recon_kats();
     test_recon_tables();
     test_recon_nb_cd();

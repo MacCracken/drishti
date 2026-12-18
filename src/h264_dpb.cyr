@@ -64,13 +64,14 @@
 #   +264 MaxFrameNum and +272 max_num_ref_frames of the last picture begun
 # Slot (H264_DPB_SLOT bytes): +0 frame (DrFrame; 0 for a "non-existing" frame), +8 view (the cropped DrFrame record,
 #   kept), +16 output state, +24 PicOrderCnt, +32 output sequence number, +40 reference marking (H264_REF_*),
-#   +48 FrameNum, +56 LongTermFrameIdx, +64 1 for a "non-existing" frame (8.2.5.2), +72 picture id.
+#   +48 FrameNum, +56 LongTermFrameIdx, +64 1 for a "non-existing" frame (8.2.5.2), +72 picture id, +80 the motion
+#   kept for B pictures' direct prediction (src/h264_mb.cyr h264_pic_save_motion's; kept, reused), +88 its bytes.
 # A slot is FREE when its output state is H264_SLOT_EMPTY and it is unused for reference. C.4's frame buffers are the
 # slots WAITING or marked for reference (the DPB fullness counts them); a READY or TAKEN picture has been output.
 
 enum H264DpbConst {
     H264_DPB_SIZE = 296;   # bytes
-    H264_DPB_SLOT = 80;    # bytes
+    H264_DPB_SLOT = 96;    # bytes
     H264_DPB_LIST = 32;    # RefPicList0 entries at most (num_ref_idx_l0_active_minus1 <= 31)
     H264_SLOT_EMPTY    = 0;   # not needed for output (nor with the caller)
     H264_SLOT_DECODING = 1;
@@ -124,6 +125,30 @@ fn h264_dpb_slot_frame_num(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i) + 
 fn h264_dpb_slot_long_idx(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i) + 56); }
 fn h264_dpb_slot_nonexisting(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i) + 64); }
 fn h264_dpb_slot_id(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i) + 72); }
+# The motion buffer of slot i, at least nbytes (allocated or grown, kept), or 0 out of memory.
+fn h264_dpb_motion_for(dpb, i, nbytes): i64 {
+    var s = h264_dpb_slot(dpb, i);
+    if (load64(s + 88) < nbytes) {
+        var b = dr_alloc_keep(nbytes);
+        if (b == 0) { return 0; }
+        store64(s + 80, b);
+        store64(s + 88, nbytes);
+    }
+    return load64(s + 80);
+}
+# The motion slot i's picture left (h264_pic_save_motion), or 0: none kept for it — its buffer holds another
+# picture's, by the id in its header (a "non-existing" frame among them: its id is its own, and nothing saves one).
+fn h264_dpb_motion(dpb, i): i64 {
+    var s = h264_dpb_slot(dpb, i);
+    var b = load64(s + 80);
+    if (b == 0) { return 0; }
+    if (load64(b) != load64(s + 72)) { return 0; }
+    return b;
+}
+fn h264_dpb_cur_slot(dpb): i64 { return load64(dpb + 40); }
+
+# 1 when slot i holds a long-term reference frame
+fn h264_dpb_slot_long(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i) + 40) == H264_REF_LONG; }
 fn h264_dpb_slot_frame(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i)); }
 # RefPicList0[ i ] of the last P slice h264_dpb_list0 built: a slot index, or -1 ("no reference picture")
 fn h264_dpb_list0_len(dpb): i64 { return load64(dpb + 248); }

@@ -341,7 +341,7 @@ def stream_facts(elements):
     f = {'pictures': 0, 'slices_per_pic': 0, 'qp': set(), 'slice_type': set(), 'deblock_idc': set(),
          'alpha': set(), 'beta': set(), 'crop': 0, 'profile': None, 'entropy': set(), 'max_refs': 0,
          'num_ref_active': 0, 'rplm': 0, 'rplm_long': 0, 'mmco': 0, 'long_term': 0, 'cip': 0, 'idrs': 0,
-         'nonref': 0, 'weighted': 0}
+         'nonref': 0, 'weighted': 0, 'direct': set(), 'bref': 0, 'bipred': set()}
 
     init_qp = 0
     l0_default = 0
@@ -377,9 +377,15 @@ def stream_facts(elements):
             f['long_term'] = 1
         elif name == 'constrained_intra_pred_flag':
             f['cip'] = max(f['cip'], v)
+        elif name == 'direct_spatial_mv_pred_flag':
+            f['direct'].add(v)   # (0.9.2 bite 4: B slices, by direct prediction mode)
+        elif name == 'weighted_bipred_idc':
+            f['bipred'].add(v)
         if name == 'slice_type' and slices and v % 5 in (0, 3):
             slices[-1]['p'] = 1
             slices[-1]['l0_default'] = l0_default
+        if name == 'slice_type' and slices and v % 5 == 1:
+            slices[-1]['b'] = 1
         if name == 'profile_idc':
             f['profile'] = v
         elif name == 'frame_cropping_flag':
@@ -409,6 +415,8 @@ def stream_facts(elements):
         if sl.get('first'):
             f['idrs'] += sl.get('idr', 0)
             f['nonref'] += 1 - sl.get('ref', 0)
+            if sl.get('b') and sl.get('ref'):
+                f['bref'] += 1   # a B picture kept for reference (a co-located picture with two lists' motion)
         if sl.get('p'):
             n = (sl['l0'] if sl.get('override') else sl['l0_default']) + 1
             f['num_ref_active'] = max(f['num_ref_active'], n)
@@ -1258,6 +1266,30 @@ GEN_CASES = [
      lambda f: f['slice_type'] & {0, 5} and f['long_term'] == 1 and f['mmco'] == 1 and f['rplm_long'] == 1),
     ('openh264-p-nodeblock', 'openh264', 10, 176, 144, '-iper 60 -rc -1 -lqp 0 30 -deblockIdc 1', 'all',
      lambda f: f['slice_type'] & {0, 5} and f['deblock_idc'] == {1}),
+    # B pictures without weighted prediction (0.9.2 bite 4): spatial and temporal direct, under CABAC and CAVLC, B
+    # pictures kept for reference (b-pyramid: a co-located picture whose motion holds both lists and direct
+    # derivations), several references, every partition, slices and cropping (x264's --direct temporal still codes
+    # some slices spatial, so a temporal case asks for one temporal slice). Judged by ffmpeg and GStreamer's
+    # Vulkan decoder (judge:vulkan): openh264's decoder does not decode B pictures as the spec says
+    ('x264-cabac-b-spatial', 'x264', 16, 176, 144, '--profile main --keyint 60 --qp 26 --bframes 3 --b-adapt 0 '
+     '--b-pyramid none --direct spatial --no-weightb --weightp 0 --ref 3 --partitions all judge:vulkan', 'all',
+     lambda f: f['entropy'] == {1} and 1 in {t % 5 for t in f['slice_type']} and f['direct'] == {1}
+     and f['bipred'] == {0}),
+    ('x264-cabac-b-temporal', 'x264', 16, 176, 144, '--profile main --keyint 60 --qp 26 --bframes 3 --b-adapt 0 '
+     '--b-pyramid normal --direct temporal --no-weightb --weightp 0 --ref 3 --partitions all judge:vulkan', 'all',
+     lambda f: f['entropy'] == {1} and 0 in f['direct'] and f['bref'] >= 1 and f['bipred'] == {0}),
+    ('x264-cavlc-b-temporal', 'x264', 16, 176, 144, '--profile main --no-cabac --keyint 60 --qp 28 --bframes 2 '
+     '--b-adapt 0 --b-pyramid none --direct temporal --no-weightb --weightp 0 --ref 2 judge:vulkan', 'all',
+     lambda f: f['entropy'] == {0} and f['direct'] == {0} and f['bipred'] == {0}),
+    ('x264-cavlc-b-spatial-pyramid', 'x264', 16, 176, 144, '--profile main --no-cabac --keyint 60 --qp 28 '
+     '--bframes 3 --b-adapt 0 --b-pyramid normal --direct spatial --no-weightb --weightp 0 --ref 3 judge:vulkan',
+     'all', lambda f: f['entropy'] == {0} and f['direct'] == {1} and f['bref'] >= 1 and f['bipred'] == {0}),
+    ('x264-b-motion', 'x264', 12, 352, 288, '--profile main --keyint 60 --qp 27 --bframes 3 --b-adapt 2 '
+     '--direct auto --no-weightb --weightp 0 --ref 4 --partitions all --me umh --merange 32 --subme 9 judge:vulkan',
+     'all', lambda f: 1 in {t % 5 for t in f['slice_type']} and f['bipred'] == {0} and f['num_ref_active'] >= 2),
+    ('x264-b-crop-slices', 'x264', 12, 200, 120, '--profile main --keyint 60 --qp 28 --bframes 2 --b-adapt 0 '
+     '--direct temporal --no-weightb --weightp 0 --slices 3 judge:vulkan', 'all',
+     lambda f: f['crop'] == 1 and f['slices_per_pic'] == 3 and 0 in f['direct'] and f['bipred'] == {0}),
 ]
 
 
@@ -1321,13 +1353,28 @@ def encode(wd, enc, frames, w, h, opts, out):
     return None
 
 
+def vulkan_decoder():
+    """1 when GStreamer's Vulkan H.264 decoder (a hardware decoder, independent of ffmpeg's code) is present."""
+    if shutil.which('gst-launch-1.0') is None or shutil.which('gst-inspect-1.0') is None:
+        return 0
+    r = subprocess.run(['gst-inspect-1.0', 'vulkanh264dec'], capture_output=True, stdin=subprocess.DEVNULL,
+                       timeout=60)
+    return 1 if r.returncode == 0 else 0
+
+
 def gen_case(c):
     name, enc, frames, w, h, opts, expect, guard = c
     if not ONLY.search(name):
         return None
-    for tool in ('ffmpeg', 'h264dec', 'x264' if enc == 'x264' else 'h264enc'):
+    # the second judge: openh264's decoder, or (judge:vulkan) the Vulkan one, for B pictures openh264 does not
+    # decode as the spec says (0.9.2 bite 4: it differs from ffmpeg, the Vulkan decoder and JM's YUV on them)
+    vulkan = 'judge:vulkan' in opts.split()
+    opts = ' '.join(o for o in opts.split() if o != 'judge:vulkan')
+    for tool in ('ffmpeg', 'gst-launch-1.0' if vulkan else 'h264dec', 'x264' if enc == 'x264' else 'h264enc'):
         if shutil.which(tool) is None:
             return ('gen', name, 'SKIPPED', 'no ' + tool)
+    if vulkan and not vulkan_decoder():
+        return ('gen', name, 'SKIPPED', 'no GStreamer vulkanh264dec')
     wd = os.path.join(WORK, 'gen', name)
     shutil.rmtree(wd, ignore_errors=True)
     os.makedirs(wd)
@@ -1337,21 +1384,32 @@ def gen_case(c):
         if err:
             return ('gen', name, 'REGRESSED', 'cannot judge: ' + err)
         ff = os.path.join(wd, 'ref-ffmpeg.yuv')
-        r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', out, '-f', 'rawvideo', '-pix_fmt', 'yuv420p', ff],
-                           capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
+        # one thread: ffmpeg's frame threading mis-decoded a temporal-direct B picture whose co-located picture had
+        # slices with different lists (0.9.2 bite 4; single-threaded it matched the Vulkan decoder and drishti)
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-threads', '1', '-y', '-i', out, '-f', 'rawvideo', '-pix_fmt',
+                            'yuv420p', ff], capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
         if r.returncode != 0:
             return ('gen', name, 'REGRESSED', 'cannot judge: ffmpeg failed to decode')
         oh = os.path.join(wd, 'ref-openh264.yuv')
-        r = subprocess.run(['h264dec', out, oh], capture_output=True, stdin=subprocess.DEVNULL, timeout=300, cwd=wd)
+        judge2 = 'openh264'
+        if vulkan:
+            judge2 = 'the Vulkan decoder'
+            r = subprocess.run(['gst-launch-1.0', '-q', 'filesrc', 'location=' + out, '!', 'h264parse', '!',
+                                'vulkanh264dec', '!', 'vulkandownload', '!', 'videoconvert', '!',
+                                'video/x-raw,format=I420', '!', 'filesink', 'location=' + oh], capture_output=True,
+                               stdin=subprocess.DEVNULL, timeout=300, cwd=wd)
+        else:
+            r = subprocess.run(['h264dec', out, oh], capture_output=True, stdin=subprocess.DEVNULL, timeout=300,
+                               cwd=wd)
         if not os.path.exists(oh):
-            return ('gen', name, 'REGRESSED', 'cannot judge: openh264 wrote nothing')
+            return ('gen', name, 'REGRESSED', 'cannot judge: %s wrote nothing' % judge2)
         with open(ff, 'rb') as f:
             ref = f.read()
         with open(oh, 'rb') as f:
             ref2 = f.read()
         if ref != ref2:
-            return ('gen', name, 'REGRESSED', 'cannot judge: ffmpeg and openh264 disagree (%d / %d bytes)' % (
-                len(ref), len(ref2)))
+            return ('gen', name, 'REGRESSED', 'cannot judge: ffmpeg and %s disagree (%d / %d bytes)' % (
+                judge2, len(ref), len(ref2)))
         fsize = w * h + 2 * ((w // 2) * (h // 2))
         if len(ref) != frames * fsize:
             return ('gen', name, 'REGRESSED', 'cannot judge: the references hold %d bytes, not %d frames' % (

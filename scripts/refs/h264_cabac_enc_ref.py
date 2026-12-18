@@ -761,6 +761,7 @@ def code_bmb(pic, e, bw, ctx, addr, rng, qp_pred, opts, nref):
     e.decision(ctx[24 + inc_skip(pic, addr)], 1 if skip else 0)
     if skip:
         m.update(kind='BSKIP', pred=[4] * 4)
+        DCOUNT[(SPATIAL[0], 'B_Skip')] = DCOUNT.get((SPATIAL[0], 'B_Skip'), 0) + 1
         return qp_pred
     if rng.random() < opts['pintra']:
         return code_mb(pic, e, bw, ctx, addr, rng, qp_pred, opts, bslice=True)
@@ -770,6 +771,7 @@ def code_bmb(pic, e, bw, ctx, addr, rng, qp_pred, opts, nref):
     BCOUNT[mbt] = BCOUNT.get(mbt, 0) + 1
     if mbt == 0:
         m['pred'] = [4] * 4
+        DCOUNT[(SPATIAL[0], 'B_Direct_16x16')] = DCOUNT.get((SPATIAL[0], 'B_Direct_16x16'), 0) + 1
     elif mbt <= 21:
         preds = B_PRED[mbt]
         if len(preds) == 1:
@@ -805,6 +807,10 @@ def code_bmb(pic, e, bw, ctx, addr, rng, qp_pred, opts, nref):
     else:
         subs = [rng.randrange(13) for _ in range(4)]
         m['subs'] = subs
+        for st in subs:
+            SUBCOUNT[st] = SUBCOUNT.get(st, 0) + 1
+            if st == 0:
+                DCOUNT[(SPATIAL[0], 'B_Direct_8x8')] = DCOUNT.get((SPATIAL[0], 'B_Direct_8x8'), 0) + 1
         for i, st in enumerate(subs):
             enc_bins(e, ctx, BTAB[1][st], 1)
             m['pred'][i] = B_SUB[st][0]
@@ -836,6 +842,9 @@ def code_bmb(pic, e, bw, ctx, addr, rng, qp_pred, opts, nref):
 
 
 BCOUNT = {}   # the B mb_types coded
+SUBCOUNT = {}   # the B sub_mb_types coded
+DCOUNT = {}   # direct predictions coded: ( direct_spatial_mv_pred_flag, B_Skip / B_Direct_16x16 / B_Direct_8x8 )
+SPATIAL = [0]   # the direct_spatial_mv_pred_flag of the slice being coded
 
 
 def record_digest(pic, addrs, base):
@@ -1028,12 +1037,21 @@ def b_picture(rng, mn, tabs, w, h, k, nslices, opts):
         nref = (rng.randrange(1, avail + 1), rng.randrange(1, avail + 1))
         idc = rng.randrange(3)
         sqp = opts['qp'] + rng.choice([0, -2, 3])
+        spatial = rng.randrange(2)
+        if 'direct' in opts:
+            spatial = opts['direct'][si % len(opts['direct'])]   # (0.9.2 bite 4: each mode in every B picture)
+        if spatial == 0:
+            # temporal direct (8.4.1.2.3): "RefPicList0 shall contain" the picture the co-located block referred to,
+            # any reference of RefPicList1[ 0 ]: the whole of list 0 (0.9.2 bite 4: a shorter one made the stream
+            # non-conforming, which drishti refuses)
+            nref = (avail, nref[1])
         bw = BitWriter()
         bw.ue(first)               # first_mb_in_slice
         bw.ue(6)                   # slice_type: B (every slice of the picture)
         bw.ue(0)                   # pic_parameter_set_id
         bw.u(4, k)                 # frame_num
-        bw.u(1, rng.randrange(2))  # direct_spatial_mv_pred_flag
+        bw.u(1, spatial)           # direct_spatial_mv_pred_flag
+        SPATIAL[0] = spatial
         bw.u(1, 1)                 # num_ref_idx_active_override_flag
         bw.ue(nref[0] - 1)         # num_ref_idx_l0_active_minus1
         bw.ue(nref[1] - 1)         # num_ref_idx_l1_active_minus1
@@ -1078,10 +1096,12 @@ CRAFTED = [
                                 'big': False, 'npics': 6, 'pskip': 0.1, 'pintra': 0.1}),
     # a CABAC B picture after an IDR picture and P pictures (0.9.2 bite 3): every B mb_type and sub_mb_type, both
     # lists' reference indices and mvds, B_Skip and Intra macroblocks; the parse held to what was coded (bdigest)
-    ('craft-b-a', 303, 8, 6, 2, {'qp': 24, 'cqp': 0, 'beta': 0, 'pcm': 8, 'qpd': True, 'qpmin': 18, 'qpmax': 30,
-                                'big': False, 'npics': 4, 'pskip': 0.1, 'pintra': 0.1, 'bpic': True, 'bskip': 0.1}),
-    ('craft-b-b', 404, 9, 6, 1, {'qp': 22, 'cqp': 1, 'beta': 0, 'pcm': 8, 'qpd': True, 'qpmin': 16, 'qpmax': 28,
-                                'big': False, 'npics': 3, 'pskip': 0.1, 'pintra': 0.08, 'bpic': True, 'bskip': 0.08}),
+    ('craft-b-a', 1303, 8, 6, 2, {'qp': 24, 'cqp': 0, 'beta': 0, 'pcm': 8, 'qpd': True, 'qpmin': 18, 'qpmax': 30,
+                                'big': False, 'npics': 4, 'pskip': 0.1, 'pintra': 0.1, 'bpic': True, 'bskip': 0.1,
+                                'direct': [1, 0]}),
+    ('craft-b-b', 3404, 9, 6, 2, {'qp': 22, 'cqp': 1, 'beta': 0, 'pcm': 8, 'qpd': True, 'qpmin': 16, 'qpmax': 28,
+                                'big': False, 'npics': 3, 'pskip': 0.1, 'pintra': 0.08, 'bpic': True, 'bskip': 0.08,
+                                'direct': [0, 1]}),
 ]
 REFUSE = [
     ('refuse-align0', 5, 2, 2, 1, {'qp': 26, 'cqp': 0, 'beta': 0, 'pcm': 0, 'qpd': False, 'qpmin': 26, 'qpmax': 26,
@@ -1112,6 +1132,8 @@ def main():
         open(os.path.join(d, name + '.264'), 'wb').write(data)
         print(name, len(data), notes)
     print('B mb_types', dict(sorted(BCOUNT.items())))
+    print('B sub_mb_types', dict(sorted(SUBCOUNT.items())))
+    print('direct predictions (spatial, kind)', dict(sorted(DCOUNT.items())))
     print('P mb_types', dict(sorted(PCOUNT.items())), 'mvd sums at the thresholds',
           dict((k, SUMS.get(k, 0)) for k in (2, 3, 32, 33)), 'past 32', sum(v for k, v in SUMS.items() if k > 32))
 

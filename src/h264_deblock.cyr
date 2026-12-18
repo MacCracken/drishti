@@ -174,18 +174,56 @@ fn h264_db_qp(mb, chroma, off): i64 {
     return h264_rc_qpc(qpy, off);
 }
 
+# 1 when list lp's motion vector of block bp of mp and list lq's of block bq of mq differ by 4 or more (quarter
+# samples) in either component (8.7.2.1).
+fn h264_db_mvfar(mp, bp, lp, mq, bq, lq): i64 {
+    var c = 0;
+    while (c < 2) {
+        var a = h264_mb_mv(mp, bp, c);
+        if (lp == 1) { a = h264_mb_mv1(mp, bp, c); }
+        var b = h264_mb_mv(mq, bq, c);
+        if (lq == 1) { b = h264_mb_mv1(mq, bq, c); }
+        if (h264_db_abs(a - b) >= 4) { return 1; }
+        c = c + 1;
+    }
+    return 0;
+}
+
 # 8.7.2.1 for the luma samples p0 in 4x4 block bp of macroblock record mp and q0 in block bq of mq, on a macroblock
-# edge when mb_edge (frame macroblocks, mixedModeEdgeFlag 0, one motion vector a partition: P)
+# edge when mb_edge (frame macroblocks: mixedModeEdgeFlag 0). The partitions' reference pictures are compared as
+# pictures (NOTE 1: by id, whichever list or index names them), their number of motion vectors by the derived
+# prediction flags (NOTE 2); bS 1 for different pictures or counts, else for one motion vector each far apart, for two
+# different pictures the vectors of each picture compared, for one picture twice both pairings far apart.
 fn h264_db_bs(mp, bp, mq, bq, mb_edge): i64 {
     if ((h264_mb_is_inter(mp) == 0) || (h264_mb_is_inter(mq) == 0)) {
         if (mb_edge) { return 4; }
         return 3;
     }
     if ((h264_mb_tc_luma(mp, bp) != 0) || (h264_mb_tc_luma(mq, bq) != 0)) { return 2; }
-    if (h264_mb_refpic(mp, bp >> 2) != h264_mb_refpic(mq, bq >> 2)) { return 1; }
-    if (h264_db_abs(h264_mb_mv(mp, bp, 0) - h264_mb_mv(mq, bq, 0)) >= 4) { return 1; }
-    if (h264_db_abs(h264_mb_mv(mp, bp, 1) - h264_mb_mv(mq, bq, 1)) >= 4) { return 1; }
-    return 0;
+    var fp = h264_mb_pflag(mp, bp >> 2);
+    var fq = h264_mb_pflag(mq, bq >> 2);
+    if (((fp & 1) + (fp >> 1)) != ((fq & 1) + (fq >> 1))) { return 1; }
+    var p0 = h264_mb_refpic(mp, bp >> 2);
+    var p1 = h264_mb_refpic1(mp, bp >> 2);
+    var q0 = h264_mb_refpic(mq, bq >> 2);
+    var q1 = h264_mb_refpic1(mq, bq >> 2);
+    if (fp != 3) {   # one motion vector each
+        var lp = fp >> 1;   # its list: 0 for predFlagL0, 1 for predFlagL1 alone
+        var lq = fq >> 1;
+        var rp = p0;
+        if (lp == 1) { rp = p1; }
+        var rq = q0;
+        if (lq == 1) { rq = q1; }
+        if (rp != rq) { return 1; }
+        return h264_db_mvfar(mp, bp, lp, mq, bq, lq);
+    }
+    if (((p0 != q0) || (p1 != q1)) && ((p0 != q1) || (p1 != q0))) { return 1; }
+    if (p0 != p1) {
+        if (p0 == q0) { return h264_db_mvfar(mp, bp, 0, mq, bq, 0) || h264_db_mvfar(mp, bp, 1, mq, bq, 1); }
+        return h264_db_mvfar(mp, bp, 0, mq, bq, 1) || h264_db_mvfar(mp, bp, 1, mq, bq, 0);
+    }
+    return (h264_db_mvfar(mp, bp, 0, mq, bq, 0) || h264_db_mvfar(mp, bp, 1, mq, bq, 1)) &&
+    (h264_db_mvfar(mp, bp, 0, mq, bq, 1) || h264_db_mvfar(mp, bp, 1, mq, bq, 0));
 }
 
 # 8.7.1 for one edge of macroblock `addr` of plane `plane` (0 luma, 1 Cb, 2 Cr): vertical (1) or horizontal (0), at

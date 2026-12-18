@@ -9,6 +9,81 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 **0.9.2's outcome:** every in-scope Main vector of the JVT suite (39: CABAC, B slices, weighted prediction, alone and
 together), and x264 / openh264 Main encodes, decode every frame bit-exact. Its bites, newest first:
 
+- **Bite 4a, B pictures decode: every unweighted B vector of the corpus bit-exact to JM, every frame.**
+  - **Direct prediction** (`src/h264_mb.cyr`, 8.4.1.2): the co-located 4x4 block in RefPicList1[ 0 ] (8.4.1.2.1,
+    Table 8-8's frame row; with direct_8x8_inference_flag the corner block 5 * mbPartIdx of each quarter), its
+    vector and reference index from list 0 where it predicts from list 0, else list 1, none in an Intra macroblock.
+    Spatial (8.4.1.2.2): refIdxL0 / L1 by MinPositive over the macroblock's neighbours A, B, C (D for C) as one
+    16x16 partition — a B_Direct_8x8 sub-macroblock too (6.4.11.7: predPartWidth 16) — directZeroPredictionFlag when
+    both are negative, mvpLX by 8.4.1.3, zeroed for an index-0 list beside a still co-located block (colZeroFlag:
+    RefPicList1[ 0 ] short-term, refIdxCol 0, the vector within ±1). Temporal (8.4.1.2.3): refIdxL0 the lowest index
+    of list 0 naming the picture the co-located block referred to (by picture, not index; absent: refused, as
+    "RefPicList0 shall contain refPicCol" makes it non-conforming), DistScaleFactor from tb / td (clipped to -128 ..
+    127, "/" truncating toward zero) and mvL0 / mvL1 from it, or mvCol and zero for a long-term pic0 or equal order
+    counts.
+  - **The co-located picture's motion:** each reference picture, at its finish, leaves its per-4x4 vectors, its
+    quarters' reference indices, the pictures those named and its prediction flags in a buffer kept with its DPB
+    slot (`h264_pic_save_motion`, `h264_dpb_motion`; reused, keyed by the picture's id, none for a "non-existing"
+    frame). A B slice's lists now carry each entry's PicOrderCnt and long-term flag (32-byte entries).
+  - **Both lists' motion vectors:** the prediction of 8.4.1.3 takes a list, its neighbours' data by their DERIVED
+    prediction flags (a new byte per quarter, so a direct partition counts as what 8.4.1.2 made it, while CABAC's
+    contexts keep reading the syntax), and a B macroblock's vectors are derived after its parse in two passes, list 0
+    then list 1, each over the partitions in order, a direct sub-macroblock derived (both lists) when the list-0 pass
+    reaches it and counted decoded by both passes.
+  - **Bi-prediction** (`src/h264_recon.cyr`, 8.4.2.3.1): each 4x4 block (each chroma sample) from list 0, list 1
+    or both, averaged ( a + b + 1 ) >> 1. **Deblocking** (`src/h264_deblock.cyr`, 8.7.2.1): bS 1 or 0 between two
+    inter partitions by the number of vectors and the SET of pictures they use (NOTE 1: whichever list), one vector
+    each compared, two vectors of two pictures compared picture by picture, one picture twice compared both ways.
+  - **Found by the corpus:** the decoder handed the slice header where the sequence parameter set belonged, so
+    direct_8x8_inference_flag read as 0: three Sony CAVLC vectors and two spatial ones differed from their first B
+    picture, the rest matched. Now an argument of `h264_dec_slice_refs`; a mutant of it dies in the unit suite.
+  - **Found in review of the bite's own diff:** a P slice walked list 1 too, the DPB's list 1 being the last B
+    slice's; after an IDR picture of another size it named a waiting frame of the old size, and the frame-size check
+    refused the valid P slice (BAD_REF). A P slice now reads list 0 alone; a decoder test (IDR, B, IDR of a new size,
+    P) failed without the fix. And a new picture began with list 1 and the co-located motion of the B picture before
+    it: a weighted B picture after a temporal one (parsed, refused not-yet until bite 4b) derived its direct motion
+    from them against an empty list 0, BAD_REF; `h264_pic_begin` now clears both (a decoder test failed without).
+  - **The judges:** openh264's decoder does not decode B pictures as the spec says (it differs from JM's YUV and
+    from ffmpeg on x264's), so B is judged by ffmpeg and GStreamer's **Vulkan H.264 decoder** (`vulkanh264dec`, AMD
+    VCN hardware: no code shared with ffmpeg), which matched JM bit-exact on six B vectors first. They disagreed once:
+    ffmpeg's FRAME THREADING mis-decoded the temporal slice of a crafted B picture whose co-located picture had slices
+    of different list lengths; one thread matches Vulkan and drishti, and the gate now runs ffmpeg with one thread.
+    Six generated B cases (`judge:vulkan`): x264 CABAC spatial, CABAC temporal with B pictures as references
+    (b-pyramid), CAVLC temporal, CAVLC spatial with b-pyramid, `--direct auto` with four references, every partition
+    and a wide search at CIF, temporal with three slices cropped; x264's 8x8 transform off (0.9.3). Weighted B
+    (weighted_bipred_idc 1 or 2) stays refused `not-yet`: bite 4b.
+  - **The crafted B pictures** (`scripts/refs/h264_cabac_enc_ref.py`): a temporal slice with a short list 0 broke
+    "RefPicList0 shall contain refPicCol" (drishti refused them, rightly); now a temporal slice codes list 0 whole,
+    and each crafted B picture codes one spatial and one temporal slice (the old seeds had coded no spatial slice at
+    all), seeds chosen so the two pictures cover every B mb_type, every sub_mb_type and B_Skip / B_Direct_16x16 /
+    B_Direct_8x8 under both modes; decoded whole and held to the YUV ffmpeg (one thread) and Vulkan give.
+  - **Tests:** `tests/h264_mb.tcyr` B motion on records set by hand: the 22 temporal cases of
+    `scripts/refs/h264_inter_ref.py --temporal` (between, before, after, clipped tb / td and DistScaleFactor, a
+    long-term pic0, equal order counts, odd and negative vectors, a vector past 16 bits refused, and four boundaries
+    the mutation run asked for: tb 128, an odd td, a negative td's half, DistScaleFactor saturated under a vector of
+    256), MapColToList0's lowest index and list-1 fallback, the corner blocks with and without
+    direct_8x8_inference_flag, refPicCol absent, directZeroPredictionFlag, MinPositive with colZeroFlag per quarter
+    (a list-1 co-located block beside an unused list-0 index) and a long-term RefPicList1[ 0 ], neighbour D standing
+    for C, one list, a B_Direct_8x8's neighbours, the list-1 pass over direct quarters (each answer worked beside
+    it), and a slot's kept motion not read once the slot holds another picture;
+    `tests/h264_deblock.tcyr` 171 pairs of B partitions from `scripts/refs/h264_deblock_ref.py --bs-b` (a list a
+    partition does not use carries garbage that must not count); `tests/h264_recon.tcyr` bi-prediction's rounding in
+    luma and chroma; `tests/h264_dec.tcyr` the crafted B pictures decoded, the CAVLC B_Skip picture equal to its IDR
+    reference, a weighted B slice refused, the two review findings, and a frame_num gap under POC type 2 whose
+    non-existing frame heads list 1 (the lists read the SPS: handed the slice header, as they once were, they left
+    it out).
+  - **Mutation:** 57 mutants over the bite's code: 52 killed by the unit suites, 3 equivalent (an explicit Intra test
+    the prediction flags already make; mvpLX skipped under directZeroPredictionFlag, whose vectors are zero anyway;
+    a partition not using a list counted decoded or not, for 16x8 / 8x16, where C never falls inside it), 2 whose
+    lines were removed as redundant (the co-located motion's "non-existing" test, which its id test covers; clearing
+    the co-located pointer at a new picture, which every B slice sets). The first run left 8 to witness — seven
+    living through every suite and the gate, one killed only by the corpus (neighbour D) — now each killed by a
+    witness above. An identity mutant opened the run and survived the suites and the gate's 27 B cases; the canary
+    (mvL0's rounding) died.
+  - **The gate on the bite:** `make conformance-h264` 688 matched / 0 / 0 (trace 103, fftrace 205, refs 129, decode
+    206 — the 19 unweighted B vectors `all`, 77 vectors every frame — gen 45 with the six B cases); make test 69
+    suites, 44,582 assertions; fuzz 7,442; version / dup / build / lint / fmt / vet exit 0.
+
 - **Bite 3, B slices parsed and their reference lists: every B slice of the corpus held to JM symbol by symbol.**
   - **The B macroblock layer** (`src/h264_mb.cyr`): mb_type 0..22 (Table 7-14: B_Direct_16x16, the 16x16 and
     16x8 / 8x16 partitions over L0 / L1 / Bi, B_8x8) and 23..48 Intra, sub_mb_type 0..12 (Table 7-18), mb_pred's

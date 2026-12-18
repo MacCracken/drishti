@@ -16,7 +16,11 @@ Written from the spec, not from drishti: the spec's names and order, nothing opt
 at 8-bit samples. Tables 8-16 and 8-17 are images in the PDF, lost from its text layer: they were read from the
 rendered page (and are checked here for the shape the spec gives them).
 
+  8.7.2.1  for B partitions (0.9.2 bite 4, bS_b): the reference pictures and motion vectors of two inter
+           partitions, either list, one or two vectors each
+
   --answers   print the known answers as Cyrius calls
+  --bs-b      print 8.7.2.1's bS for pairs of B partitions as Cyrius calls
   --check     run the port's own checks and exit
 """
 import random
@@ -356,7 +360,95 @@ def answers():
     print('\n'.join(out))
 
 
+def bS_b(P, Q):
+    """8.7.2.1 between two inter partitions of a frame (mixedModeEdgeFlag 0) whose transform blocks hold no
+    coefficients — the cases of bS 1 or 0, for any prediction. A partition is ( predFlagL0, predFlagL1, the picture
+    each list refers to, each list's motion vector ); a list it does not use holds anything (it must not count).
+    The spec's wording, condition by condition: NOTE 1, pictures compared as pictures, whichever list; NOTE 2, the
+    number of motion vectors PredFlagL0 + PredFlagL1."""
+    def used(X):
+        return [(X['ref'][k], X['mv'][k]) for k in (0, 1) if X['pf'][k]]
+    up, uq = used(P), used(Q)
+    # "different reference pictures or a different number of motion vectors"
+    if len(up) != len(uq) or sorted(r for r, _ in up) != sorted(r for r, _ in uq):
+        return 1
+    far = lambda a, b: abs(a[0] - b[0]) >= 4 or abs(a[1] - b[1]) >= 4
+    if len(up) == 1:   # "one motion vector ... and one motion vector"
+        return 1 if far(up[0][1], uq[0][1]) else 0
+    (rp0, mp0), (rp1, mp1) = up   # list 0's, then list 1's
+    (rq0, mq0), (rq1, mq1) = uq
+    if rp0 != rp1:   # "two motion vectors and two different reference pictures": each picture's vectors compared
+        for pic in (rp0, rp1):
+            vp = mp0 if rp0 == pic else mp1
+            vq = mq0 if rq0 == pic else mq1
+            if far(vp, vq):
+                return 1
+        return 0
+    # "two motion vectors for the same reference picture" each: both conditions
+    same = far(mp0, mq0) or far(mp1, mq1)
+    cross = far(mp0, mq1) or far(mp1, mq0)
+    return 1 if (same and cross) else 0
+
+
+def bs_b_answers():
+    """bsbkat( pfP, pfQ, P's pictures L0 L1, Q's, P's vectors L0 x y L1 x y, Q's, bS ): hand-picked pairs for each
+    condition, then pairs drawn over two pictures and vectors about the threshold of 4. A list a partition does not
+    use is given picture 99 and vector ( 999, -999 ): it must not count."""
+    def part(pf, r0, r1, m0, m1):
+        return {'pf': pf, 'ref': (r0 if pf[0] else 99, r1 if pf[1] else 99),
+                'mv': (m0 if pf[0] else (999, -999), m1 if pf[1] else (999, -999))}
+    cases = [
+        ((1, 0), 5, 0, (0, 0), (0, 0), (1, 0), 5, 0, (3, -3), (0, 0)),     # one each, same picture, near: 0
+        ((1, 0), 5, 0, (0, 0), (0, 0), (0, 1), 0, 5, (0, 0), (0, 4)),      # L0 against L1, the same picture: by picture
+        ((1, 0), 5, 0, (0, 0), (0, 0), (0, 1), 0, 6, (0, 0), (0, 0)),      # one each, other pictures: 1
+        ((1, 1), 5, 6, (0, 0), (0, 0), (1, 0), 5, 0, (0, 0), (0, 0)),      # two against one: 1
+        ((1, 1), 5, 6, (1, 2), (3, 4), (1, 1), 6, 5, (3, 4), (1, 2)),      # the pictures swapped between lists: 0
+        ((1, 1), 5, 6, (0, 0), (8, 0), (1, 1), 6, 5, (0, 0), (8, 0)),      # swapped: near per list, far per picture
+        ((1, 1), 5, 6, (0, 0), (0, 0), (1, 1), 5, 5, (0, 0), (0, 0)),      # {5, 6} against {5, 5}: 1
+        ((1, 1), 5, 5, (0, 0), (8, 0), (1, 1), 5, 5, (8, 0), (0, 0)),      # one picture twice: crossed, near: 0
+        ((1, 1), 5, 5, (0, 0), (8, 0), (1, 1), 5, 5, (0, 0), (8, 0)),      # straight near: 0
+        ((1, 1), 5, 5, (0, 0), (8, 0), (1, 1), 5, 5, (4, 0), (4, 0)),      # far both ways: 1
+        ((0, 1), 6, 6, (0, 0), (-2, 5), (0, 1), 0, 6, (0, 0), (-2, 1)),    # L1 alone each, vertical 4: 1
+    ]
+    rnd = random.Random(42)
+    for _ in range(160):
+        pfs = [(1, 0), (0, 1), (1, 1)]
+        pp = rnd.choice(pfs)
+        pq = pp if rnd.random() < 0.7 else rnd.choice(pfs)
+        pics = lambda: rnd.choice([5, 6])
+        vec = lambda: (rnd.randint(-5, 5), rnd.randint(-5, 5))
+        rp0, rp1 = pics(), pics()
+        if rnd.random() < 0.85:   # mostly Q from P's pictures, maybe swapped, its vectors P's nudged
+            rq0, rq1 = (rp0, rp1) if rnd.random() < 0.5 else (rp1, rp0)
+        else:
+            rq0, rq1 = pics(), pics()
+        mp0, mp1 = vec(), vec()
+        nudge = lambda v: (v[0] + rnd.choice([-4, -3, 0, 0, 0, 3, 4]), v[1] + rnd.choice([-4, -3, 0, 0, 0, 3, 4]))
+        mq0, mq1 = nudge(mp0), nudge(mp1)
+        if rnd.random() < 0.5:
+            mq0, mq1 = mq1, mq0
+        cases.append((pp, rp0, rp1, mp0, mp1, pq, rq0, rq1, mq0, mq1))
+    print('    # h264_deblock_ref.py --bs-b: bsbkat(pfP, pfQ, picP L0, L1, picQ L0, L1, mvP L0 x, y, L1 x, y,')
+    print('    #   mvQ L0 x, y, L1 x, y, bS); pf: bit 0 predFlagL0, bit 1 predFlagL1')
+    tally = {0: 0, 1: 0}
+    for (pp, rp0, rp1, mp0, mp1, pq, rq0, rq1, mq0, mq1) in cases:
+        P, Q = part(pp, rp0, rp1, mp0, mp1), part(pq, rq0, rq1, mq0, mq1)
+        b = bS_b(P, Q)
+        tally[b] += 1
+        f = lambda X: X['pf'][0] + 2 * X['pf'][1]
+        print('    bsbkat(%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d);' % (
+            f(P), f(Q), P['ref'][0], P['ref'][1], Q['ref'][0], Q['ref'][1], P['mv'][0][0], P['mv'][0][1],
+            P['mv'][1][0], P['mv'][1][1], Q['mv'][0][0], Q['mv'][0][1], Q['mv'][1][0], Q['mv'][1][1], b))
+    print('    # %d pairs: bS 0 x %d, bS 1 x %d' % (len(cases), tally[0], tally[1]))
+
+
 def check():
+    # 8.7.2.1 for B partitions, by the hand-picked conditions of bs_b_answers
+    P = {'pf': (1, 1), 'ref': (5, 5), 'mv': ((0, 0), (8, 0))}
+    assert bS_b(P, {'pf': (1, 1), 'ref': (5, 5), 'mv': ((8, 0), (0, 0))}) == 0
+    assert bS_b(P, {'pf': (1, 1), 'ref': (5, 5), 'mv': ((4, 0), (4, 0))}) == 1
+    assert bS_b({'pf': (1, 0), 'ref': (5, 9), 'mv': ((0, 0), (99, 9))},
+                {'pf': (0, 1), 'ref': (9, 5), 'mv': ((99, 9), (3, 3))}) == 0
     for t in (ALPHA, BETA, TC0[1], TC0[2], TC0[3]):
         assert len(t) == 52 and t == sorted(t), t
     assert ALPHA[15] == 0 and ALPHA[16] == 4 and ALPHA[51] == 255 and BETA[16] == 2 and BETA[51] == 18
@@ -375,5 +467,7 @@ if __name__ == '__main__':
         check()
     elif '--answers' in sys.argv:
         answers()
+    elif '--bs-b' in sys.argv:
+        bs_b_answers()
     else:
         print(__doc__)

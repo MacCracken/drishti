@@ -10,6 +10,8 @@ must show): 48 x 32 luma and 24 x 16 Cb, Cr, from x = ( x * 1103515245 + 12345 )
 ( x >> 16 ) & 255, Y then Cb then Cr, rows in order.
 
 Usage: h264_inter_ref.py --answers   (print the known answers as Cyrius calls)
+       h264_inter_ref.py --wp        (8.4.2.3.2's explicit weighting, one list)
+       h264_inter_ref.py --temporal  (8.4.1.2.3's temporal direct vectors, frames; 0.9.2 bite 4)
        h264_inter_ref.py --check     (self-checks)
 """
 import sys
@@ -183,7 +185,65 @@ def wp_answers():
     return out
 
 
+def Abs(x):
+    return -x if x < 0 else x
+
+
+def div(a, b):
+    """The spec's "/": integer division with truncation toward zero (5.7: 7 / 4 and -7 / -4 are 1, -7 / 4 is -1)."""
+    q = Abs(a) // Abs(b)
+    return q if (a < 0) == (b < 0) else -q
+
+
+def DiffPicOrderCnt(picA, picB):   # (8-207 of 8.2.1, frames: PicOrderCnt( picA ) - PicOrderCnt( picB ))
+    return picA - picB
+
+
+def temporal(currPicOrField, pic0, pic1, long0, mvCol):
+    """8.4.1.2.3 for a frame macroblock, given the PicOrderCnt of the current picture, of pic0 = RefPicList0[ refIdxL0 ]
+    and of pic1 = RefPicList1[ 0 ], whether refIdxL0 refers to a long-term reference picture, and mvCol: ( mvL0, mvL1 ).
+    The spec's >> is arithmetic, as Python's is."""
+    if long0 or DiffPicOrderCnt(pic1, pic0) == 0:
+        return (mvCol, (0, 0))   # (8-195), (8-196)
+    tb = Clip3(-128, 127, DiffPicOrderCnt(currPicOrField, pic0))   # (8-201)
+    td = Clip3(-128, 127, DiffPicOrderCnt(pic1, pic0))   # (8-202)
+    tx = div(16384 + Abs(div(td, 2)), td)   # (8-197)
+    DistScaleFactor = Clip3(-1024, 1023, (tb * tx + 32) >> 6)   # (8-198)
+    mvL0 = tuple((DistScaleFactor * c + 128) >> 8 for c in mvCol)   # (8-199)
+    mvL1 = tuple(a - c for a, c in zip(mvL0, mvCol))   # (8-200)
+    return (mvL0, mvL1)
+
+
+# ( current POC, pic0's, pic1's, long-term, mvCol ): between the two (the usual), both before or both after the
+# current picture (tb past td), negative and odd vectors (the arithmetic shift, the rounding), td odd (Abs( td / 2 )
+# truncated), tb and td past -128 .. 127 (clipped), DistScaleFactor past -1024 .. 1023 (clipped), a long-term pic0
+# and DiffPicOrderCnt( pic1, pic0 ) 0 (mvCol and 0), the ends of the vector range
+TEMPORAL_CASES = [(2, 0, 6, 0, (30, -18)), (7, 2, 4, 0, (69, -28)), (7, 0, 4, 0, (2, 0)), (1, 0, 3, 0, (-5, 7)),
+                  (10, 4, 6, 0, (13, -13)), (-3, -8, 5, 0, (-101, 64)), (5, 6, 9, 0, (40, 40)),
+                  (300, 0, 2, 0, (17, -3)), (0, 200, -100, 0, (9, 9)), (127, 0, 1, 0, (3, -3)),
+                  (-128, 0, 1, 0, (-3, 3)), (4, 0, 8, 1, (-7, 5)), (4, 6, 6, 0, (11, -12)), (4, 2, 2, 1, (1, 1)),
+                  (3, 0, 7, 0, (-2048, 2047)), (1, 0, 2, 0, (-1, 1)), (6, 0, 5, 0, (-32768, 32767)),
+                  (2, 1, 0, 0, (8, -8)),
+                  # (0.9.2 bite 4, from its mutation run) tb 128, one past its clip; td 33, odd ( Abs( td / 2 ) 16 );
+                  # td -128 (Abs of a negative half); DistScaleFactor at 1023 with a vector of 256 (the clip shows)
+                  (128, 0, -130, 0, (256, -256)), (-140, 0, 33, 0, (256, -256)), (-140, 0, -130, 0, (256, -256)),
+                  (-140, 0, -32, 0, (256, -256))]
+
+
+def temporal_answers():
+    out = ['    # h264_inter_ref.py --temporal: tdkat(cur poc, pic0 poc, pic1 poc, pic0 long-term, mvCol x, y, '
+           'mvL0 x, y, mvL1 x, y)']
+    for (cur, p0, p1, lt, mv) in TEMPORAL_CASES:
+        a, b = temporal(cur, p0, p1, lt, mv)
+        out.append('    tdkat(%d, %d, %d, %d, %d, %d, %d, %d, %d, %d);' % (cur, p0, p1, lt, mv[0], mv[1], a[0], a[1],
+                                                                          b[0], b[1]))
+    return out
+
+
 def check():
+    # the worked examples of 8.4.1.2.3 by hand: tb 2, td 6 -> tx 2731, DistScaleFactor ( 5462 + 32 ) >> 6 = 85
+    assert temporal(2, 0, 6, 0, (30, -18)) == ((10, -6), (-20, 12))
+    assert div(-7, 4) == -1 and div(-7, -4) == 1 and div(7, 4) == 1
     planes = lcg_planes(7)
     Y = planes[0]
     # an integer vector copies; a vector far outside reads the clamped corner
@@ -203,5 +263,7 @@ if __name__ == '__main__':
         print('\n'.join(answers()))
     elif '--wp' in sys.argv:
         print('\n'.join(wp_answers()))
+    elif '--temporal' in sys.argv:
+        print('\n'.join(temporal_answers()))
     else:
         check()

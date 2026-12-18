@@ -48,14 +48,16 @@ enum H264ReconConst {
     H264_RC_QPC = 128;
     H264_RC_LS  = 544;
     H264_RC_TAB_SIZE = 1312;   # bytes
-    # the scratch (H264_RC_SCR, kept): P[ 33 ], PRED[ 256 ], LST[ 16 ], R[ 16 ], DC[ 16 ], CDC[ 4 ] (i64 each)
+    # the scratch (H264_RC_SCR, kept): P[ 33 ], PRED[ 256 ], LST[ 16 ], R[ 16 ], DC[ 16 ], CDC[ 4 ], PRED1[ 16 ] (a 4x4
+    # block's list-1 prediction; i64 each)
     H264_RC_P    = 0;
     H264_RC_PRED = 272;
     H264_RC_LST  = 2320;
     H264_RC_R    = 2448;
     H264_RC_DC   = 2576;
     H264_RC_CDC  = 2704;
-    H264_RC_SCR_SIZE = 2736;   # bytes
+    H264_RC_PRED1 = 2736;
+    H264_RC_SCR_SIZE = 2864;   # bytes
 }
 
 var H264_RC_TAB = 0;   # the tables (h264_recon_init)
@@ -808,6 +810,7 @@ fn h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr): i64 {
     var mb = h264_pic_mb(p, addr);
     var co = h264_pic_coef(p);
     var refs = load64(p + H264_PIC_REFS);
+    var refs1 = load64(p + H264_PIC_REFS1);
     if (refs == 0) { return H264_ERR_BAD_REF; }
     var pwt = load64(p + H264_PIC_PWT);
     var w = h264_pic_width(p);
@@ -817,20 +820,39 @@ fn h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr): i64 {
     var my = (addr / w) * 16;
     var s = H264_RC_SCR;
     var pred = s + H264_RC_PRED;
+    var pred1 = s + H264_RC_PRED1;
     var r = s + H264_RC_R;
     var qp = h264_mb_qp(mb);
     var blk = 0;
     while (blk < 16) {
         var bx = h264_blk_x(blk);
         var by = h264_blk_y(blk);
-        var ri = h264_mb_ref(mb, blk >> 2);
-        var ref = load64(refs + (ri * 16) + 8);
-        h264_rc_inter_luma4(ref, pw, ph, mx + bx, my + by, h264_mb_mv(mb, blk, 0), h264_mb_mv(mb, blk, 1), pred, 4);
-        if (pwt != 0) {
-            var k = 0;
-            while (k < 16) {
-                store64(pred + (k * 8), h264_rc_wp(pwt, ri, 0, load64(pred + (k * 8))));
-                k = k + 1;
+        var pf = h264_mb_pflag(mb, blk >> 2);
+        if ((pf == 0) || (((pf & 2) != 0) && (refs1 == 0))) { return H264_ERR_BAD_REF; }
+        var k = 0;
+        if ((pf & 1) != 0) {
+            var ri = h264_mb_ref(mb, blk >> 2);
+            var ref = load64(refs + (ri * H264_REF_ENT) + 8);
+            h264_rc_inter_luma4(ref, pw, ph, mx + bx, my + by, h264_mb_mv(mb, blk, 0), h264_mb_mv(mb, blk, 1), pred, 4);
+            if (pwt != 0) {
+                while (k < 16) {
+                    store64(pred + (k * 8), h264_rc_wp(pwt, ri, 0, load64(pred + (k * 8))));
+                    k = k + 1;
+                }
+            }
+        }
+        if ((pf & 2) != 0) {
+            var ref1 = load64(refs1 + (h264_mb_ref1(mb, blk >> 2) * H264_REF_ENT) + 8);
+            var dst = pred;
+            if (pf == 3) { dst = pred1; }
+            h264_rc_inter_luma4(ref1, pw, ph, mx + bx, my + by, h264_mb_mv1(mb, blk, 0), h264_mb_mv1(mb, blk, 1), dst,
+              4);
+            if (pf == 3) {   # default weighted sample prediction (8-273)
+                k = 0;
+                while (k < 16) {
+                    store64(pred + (k * 8), (load64(pred + (k * 8)) + load64(pred1 + (k * 8)) + 1) >> 1);
+                    k = k + 1;
+                }
             }
         }
         var rr = 0;
@@ -848,11 +870,21 @@ fn h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr): i64 {
             var cx = 0;
             while (cx < 8) {
                 var lb = h264_blk_at(2 * cx, 2 * cy);
-                var cri = h264_mb_ref(mb, lb >> 2);
-                var cref = load64(refs + (cri * 16) + 8);
-                var v = h264_rc_chroma_sample(cref, 1 + ci, pw >> 1, ph >> 1, (mx >> 1) + cx, (my >> 1) + cy,
-                  h264_mb_mv(mb, lb, 0), h264_mb_mv(mb, lb, 1));
-                if (pwt != 0) { v = h264_rc_wp(pwt, cri, 1 + ci, v); }
+                var cpf = h264_mb_pflag(mb, lb >> 2);
+                var v = 0;
+                if ((cpf & 1) != 0) {
+                    var cri = h264_mb_ref(mb, lb >> 2);
+                    var cref = load64(refs + (cri * H264_REF_ENT) + 8);
+                    v = h264_rc_chroma_sample(cref, 1 + ci, pw >> 1, ph >> 1, (mx >> 1) + cx, (my >> 1) + cy,
+                      h264_mb_mv(mb, lb, 0), h264_mb_mv(mb, lb, 1));
+                    if (pwt != 0) { v = h264_rc_wp(pwt, cri, 1 + ci, v); }
+                }
+                if ((cpf & 2) != 0) {
+                    var cref1 = load64(refs1 + (h264_mb_ref1(mb, lb >> 2) * H264_REF_ENT) + 8);
+                    var v1 = h264_rc_chroma_sample(cref1, 1 + ci, pw >> 1, ph >> 1, (mx >> 1) + cx, (my >> 1) + cy,
+                      h264_mb_mv1(mb, lb, 0), h264_mb_mv1(mb, lb, 1));
+                    if (cpf == 3) { v = (v + v1 + 1) >> 1; } else { v = v1; }   # (8-273)
+                }
                 store64(pred + (((cy * 8) + cx) * 8), v);
                 cx = cx + 1;
             }
@@ -877,7 +909,7 @@ fn h264_recon_mb(p, f, addr, slice, cqp_cb, cqp_cr): i64 {
     var my = (addr / w) * 16;
     var kind = h264_mb_kind(mb);
     var k = 0;
-    if ((kind == H264_MB_P) || (kind == H264_MB_P_SKIP)) { return h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr); }
+    if (h264_mb_is_inter(mb)) { return h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr); }
     if (kind == H264_MB_PCM) {   # 8.3.5
         var y = 0;
         var lp = dr_frame_plane_ptr(f, 0);

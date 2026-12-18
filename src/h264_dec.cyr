@@ -69,8 +69,8 @@
 #   +40: last    — the last slice's H264SliceHdr (0 before the first)
 #   +48: pic     — the H264Pic the current picture's slices parse into
 #   +56: dpb     — the H264Dpb: picture order count, output (src/h264_dpb.cyr)
-#   +64: refs    — the current P slice's RefPicList0 for the macroblocks (h264_pic_set_refs): H264_DPB_LIST + 1
-#                  entries of (picture id, DrFrame), 16 bytes each, kept
+#   +64: refs    — the current slice's RefPicList0, then RefPicList1, for the macroblocks (h264_pic_set_refs,
+#                  h264_pic_set_refs1): H264_DPB_LIST + 1 entries of H264_REF_ENT bytes each a list, kept
 
 enum H264Refuse {
     H264_REFUSE_NONE           = 0;
@@ -122,7 +122,7 @@ fn h264_decoder_new(): i64 {
     var dpb = h264_dpb_new();
     if (dpb == 0) { return 0; }
     store64(d + 56, dpb);
-    var refs = dr_alloc_keep((H264_DPB_LIST + 1) * 16);
+    var refs = dr_alloc_keep((H264_DPB_LIST + 1) * H264_REF_ENT * 2);   # RefPicList0, then RefPicList1
     if (refs == 0) { return 0; }
     store64(d + 64, refs);
     return d;
@@ -252,7 +252,9 @@ fn h264_decoder_push(d, nal, len): i64 {
                 rc = h264_pic_begin(pic, sps);
                 if (rc != DR_OK) { return h264_dec_fail(d, rc); }
             }
-            # parsed only: no samples (the refusal below ends the picture, which an earlier slice may have begun)
+            # parsed only: no samples (the refusal below ends the picture, which an earlier slice may have begun).
+            # No lists either: a new picture begins without them (h264_pic_begin), and within a picture, whose slices
+            # share a PPS (7.4.1.2.4), only a weighted B slice is parsed after decoded ones: I or P, no list 1
             h264_pic_set_frame(pic, 0, 0, 0);
             rc = h264_slice_data(pic, br, pps, sh, rb, rlen);
             if (rc != DR_OK) { return h264_dec_fail(d, rc); }
@@ -268,48 +270,77 @@ fn h264_decoder_push(d, nal, len): i64 {
         if (h264_sh_first_mb(sh) < h264_dpb_cur_last_first_mb(dpb)) { return h264_dec_refuse(d, H264_REFUSE_ASO); }
     }
     h264_dpb_set_last_first_mb(dpb, h264_sh_first_mb(sh));
-    rc = h264_dec_slice_refs(d, sh);
+    rc = h264_dec_slice_refs(d, sps, sh);
     if (rc != DR_OK) { return h264_dec_fail(d, rc); }
     rc = h264_slice_data(pic, br, pps, sh, rb, rlen);
     if (rc != DR_OK) { return h264_dec_fail(d, rc); }
     return DR_OK;
 }
 
-# The reference pictures of slice sh for its macroblocks: a P slice's RefPicList0 (8.2.4, src/h264_dpb.cyr) as
-# (picture id, DrFrame) pairs, id -1 for "no reference picture" (a "non-existing" frame's DrFrame is 0); an I slice
-# none. A reference frame whose size is not the picture's fails (a reference cannot outlive an IDR picture, and only
-# an IDR picture changes the size; this keeps the prediction inside every frame it reads whatever else holds).
-# Returns DR_OK or H264_ERR_BAD_REF.
-fn h264_dec_slice_refs(d, sh): i64 {
+# The reference pictures of slice sh (of sequence sps) for its macroblocks: a P slice's RefPicList0, a B slice's
+# RefPicList0 and RefPicList1 (8.2.4, src/h264_dpb.cyr), as h264_pic_set_refs's entries (id -1 for "no reference
+# picture"; a "non-existing" frame's DrFrame is 0), and a B slice's direct prediction context (h264_pic_set_direct:
+# RefPicList1[ 0 ]'s kept motion the co-located picture's); an I slice none. A reference frame whose size is not
+# the picture's fails (a reference cannot outlive an IDR picture, and only an IDR picture changes the size; this
+# keeps the prediction inside every frame it reads whatever else holds). Returns DR_OK or H264_ERR_BAD_REF.
+fn h264_dec_slice_refs(d, sps, sh): i64 {
     var pic = load64(d + 48);
-    if (h264_sh_type(sh) != H264_SLICE_P) {
+    var t = h264_sh_type(sh);
+    h264_pic_set_refs1(pic, 0, 0);
+    if ((t != H264_SLICE_P) && (t != H264_SLICE_B)) {
         h264_pic_set_refs(pic, 0, 0);
         return DR_OK;
     }
     var dpb = load64(d + 56);
-    var rc = h264_dpb_list0(dpb, sh);
-    if (rc != DR_OK) { return rc; }
-    var refs = load64(d + 64);
-    var n = h264_dpb_list0_len(dpb);
-    var i = 0;
-    while (i < n) {
-        var e = h264_dpb_list0_at(dpb, i);
-        store64(refs + (i * 16), 0 - 1);
-        store64(refs + (i * 16) + 8, 0);
-        if (e >= 0) {
-            var rf = h264_dpb_slot_frame(dpb, e);
-            var cf = h264_dpb_cur_frame(dpb);
-            if ((rf != 0) && (cf != 0)) {
-                if ((dr_frame_width(rf) != dr_frame_width(cf)) || (dr_frame_height(rf) != dr_frame_height(cf))) {
-                    return H264_ERR_BAD_REF;
-                }
-            }
-            store64(refs + (i * 16), h264_dpb_slot_id(dpb, e));
-            store64(refs + (i * 16) + 8, rf);
-        }
-        i = i + 1;
+    var rc = DR_OK;
+    if (t == H264_SLICE_P) {
+        rc = h264_dpb_list0(dpb, sh);
+    } else {
+        rc = h264_dpb_lists_b(dpb, sps, sh);
     }
-    h264_pic_set_refs(pic, refs, n);
+    if (rc != DR_OK) { return rc; }
+    var nlists = 1;   # (a P slice: list 0 alone; the DPB's list 1 is the last B slice's, stale)
+    if (t == H264_SLICE_B) { nlists = 2; }
+    var x = 0;
+    while (x < nlists) {
+        var refs = load64(d + 64) + (x * (H264_DPB_LIST + 1) * H264_REF_ENT);
+        var n = h264_dpb_list0_len(dpb);
+        if (x == 1) { n = h264_dpb_list1_len(dpb); }
+        var i = 0;
+        while (i < n) {
+            var e = h264_dpb_list0_at(dpb, i);
+            if (x == 1) { e = h264_dpb_list1_at(dpb, i); }
+            store64(refs + (i * H264_REF_ENT), 0 - 1);
+            store64(refs + (i * H264_REF_ENT) + 8, 0);
+            store64(refs + (i * H264_REF_ENT) + 16, 0);
+            store64(refs + (i * H264_REF_ENT) + 24, 0);
+            if (e >= 0) {
+                var rf = h264_dpb_slot_frame(dpb, e);
+                var cf = h264_dpb_cur_frame(dpb);
+                if ((rf != 0) && (cf != 0)) {
+                    if ((dr_frame_width(rf) != dr_frame_width(cf)) || (dr_frame_height(rf) != dr_frame_height(cf))) {
+                        return H264_ERR_BAD_REF;
+                    }
+                }
+                store64(refs + (i * H264_REF_ENT), h264_dpb_slot_id(dpb, e));
+                store64(refs + (i * H264_REF_ENT) + 8, rf);
+                store64(refs + (i * H264_REF_ENT) + 16, h264_dpb_slot_poc(dpb, e));
+                store64(refs + (i * H264_REF_ENT) + 24, h264_dpb_slot_long(dpb, e));
+            }
+            i = i + 1;
+        }
+        if (x == 0) { h264_pic_set_refs(pic, refs, n); }
+        if (x == 1) {
+            h264_pic_set_refs1(pic, refs, n);
+            # direct prediction's context: RefPicList1[ 0 ]'s kept motion is the co-located picture's (8.4.1.2.1)
+            var col = 0;
+            var e1 = h264_dpb_list1_at(dpb, 0);
+            if (e1 >= 0) { col = h264_dpb_motion(dpb, e1); }
+            h264_pic_set_direct(pic, h264_sh_direct_spatial(sh), h264_sps_direct_8x8(sps),
+              h264_dpb_cur_poc(dpb), col);
+        }
+        x = x + 1;
+    }
     return DR_OK;
 }
 
@@ -318,7 +349,9 @@ fn h264_dec_slice_refs(d, sh): i64 {
 # matrix in the SPS or the PPS); scaling matrices come with 0.9.3.
 fn h264_dec_decodable(sps, pps, sh): i64 {
     if (h264_mb_parseable(sps, pps, sh) == 0) { return 0; }
-    if (h264_sh_type(sh) == H264_SLICE_B) { return 0; }   # parsed, not decoded: 0.9.2 bite 4
+    if ((h264_sh_type(sh) == H264_SLICE_B) && (h264_pps_weighted_bipred_idc(pps) != 0)) {
+        return 0;   # weighted B prediction (explicit, implicit): 0.9.2 bite 4b
+    }
     if ((h264_sps_scaling_matrix_flag(sps) != 0) || (h264_pps_scaling_matrix_flag(pps) != 0)) { return 0; }
     return 1;
 }
@@ -346,7 +379,15 @@ fn h264_dec_note_stop(d, sps, sh, newpic): i64 {
 # marking and storage (src/h264_dpb.cyr; sh is one of its slice headers). Returns DR_OK or the decoder's sticky error.
 fn h264_dec_finish(d, sh): i64 {
     var dpb = load64(d + 56);
-    h264_deblock_picture(load64(d + 48), h264_dpb_cur_frame(dpb));
+    var pic = load64(d + 48);
+    h264_deblock_picture(pic, h264_dpb_cur_frame(dpb));
+    if (h264_sh_nal_ref_idc(sh) != 0) {
+        # a reference picture's motion, for the B pictures whose co-located picture it may be (8.4.1.2.1)
+        var c = h264_dpb_cur_slot(dpb);
+        var mb = h264_dpb_motion_for(dpb, c, h264_mot_size(h264_pic_width(pic) * h264_pic_height(pic)));
+        if (mb == 0) { return h264_dec_fail(d, DR_ERR_OOM); }
+        h264_pic_save_motion(pic, mb, h264_dpb_slot_id(dpb, c));
+    }
     var rc = h264_dpb_finish(dpb, sh);
     if (rc != DR_OK) { return h264_dec_fail(d, rc); }
     return DR_OK;

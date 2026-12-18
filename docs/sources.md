@@ -191,6 +191,21 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   ( b1 != 0 ) ? 4 : 5 — read the other way at first, in the port and the Cyrius alike, and caught only by JM's
   traces. JM names both lists' elements `ref_idx` and `mvd`. openh264's decoder drops the B picture of the crafted
   CABAC streams (it outputs the I and P pictures only), so it cannot judge B there.
+  0.9.2 bite 4 (B pictures decode) added 8.4.1.2.1 - 8.4.1.2.3 (direct prediction: the co-located 4x4 block by
+  Table 8-8's frame row, direct_8x8_inference_flag's corner blocks 5 * mbPartIdx, MapColToList0 by the picture —
+  the lowest index naming it, "RefPicList0 shall contain refPicCol" — spatial MinPositive, directZeroPredictionFlag
+  and colZeroFlag, temporal DistScaleFactor with "/" truncating toward zero), 6.4.11.7's predPartWidth for B (16 for
+  direct, a direct sub-macroblock included), 8.4.1.3.2's neighbour data by predFlagLX, 8.4.2.3.1's default
+  bi-prediction and 8.7.2.1's bS for one or two motion vectors (NOTE 1: by picture). The temporal arithmetic is
+  held to `scripts/refs/h264_inter_ref.py --temporal`, the bS to `scripts/refs/h264_deblock_ref.py --bs-b`.
+- **GStreamer `vulkanh264dec`** (the Vulkan Video H.264 decoder; here AMD VCN hardware through Mesa's RADV) — a
+  decoder sharing no code with ffmpeg, used from 0.9.2 bite 4 as the second judge of B pictures: it matched JM's
+  YUV bit-exact on six JVT B vectors (CABA3_SVA_B, CVBS3_Sony_C, CAPM3_Sony_D, HCMP1_HHI_A, MV1_BRCM_D,
+  CABAST3_Sony_E) before it judged anything. The gate's generated B cases (`judge:vulkan`) and the crafted B pictures
+  of `tests/h264_dec.tcyr` are evidence where it and ffmpeg agree; openh264's decoder differs from both, and from
+  drishti, on x264's B pictures. **ffmpeg's frame threading** mis-decoded the temporal-direct slice of a crafted B
+  picture whose co-located picture had slices with different list lengths; one thread (`-threads 1`) matches the
+  Vulkan decoder and drishti, and the gate now decodes with one thread.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the

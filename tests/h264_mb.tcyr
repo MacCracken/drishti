@@ -1803,6 +1803,434 @@ fn test_mb_lists_b() {
     return 0;
 }
 
+# A reference picture's kept motion (h264_dpb_motion, 0.9.2 bite 4): its slot's buffer, saved under its id. A slot
+# given another picture (reused, or a "non-existing" frame put there) holds a stale buffer that must not be read as
+# the co-located picture's motion
+fn test_mb_dpb_motion() {
+    var dpb = lb_dpb(8);
+    var i = lb_ref(dpb, 4, 1, H264_REF_SHORT, 0, 0);
+    assert_eq(h264_dpb_motion(dpb, i), 0, "no buffer yet: none");
+    var b = h264_dpb_motion_for(dpb, i, h264_mot_size(2));
+    assert_eq(b != 0, 1, "a buffer");
+    store64(b, h264_dpb_slot_id(dpb, i));   # what h264_pic_save_motion writes first
+    assert_eq(h264_dpb_motion(dpb, i), b, "saved under its id: found");
+    assert_eq(h264_dpb_motion_for(dpb, i, h264_mot_size(1)), b, "a smaller picture's reuses it");
+    store64(h264_dpb_slot(dpb, i) + 72, 99);   # the slot given a "non-existing" frame of its own id
+    store64(h264_dpb_slot(dpb, i) + 64, 1);
+    assert_eq(h264_dpb_motion(dpb, i), 0, "another picture's slot: the stale buffer not read");
+    return 0;
+}
+
+# ================================================================
+# B motion (0.9.2 bite 4): direct prediction (8.4.1.2) and B motion vector prediction, on macroblock records set by
+# hand: lists of picture ids, PicOrderCnts and long-term flags (no frames: nothing here predicts samples), and a
+# co-located motion buffer laid out as h264_pic_save_motion's
+# ================================================================
+var Fxb_Refs0 = 0;   # RefPicList0's entries (H264_REF_ENT bytes each)
+var Fxb_Refs1 = 0;
+var Fxb_Col = 0;     # the co-located picture's motion
+# A B picture of (w_m1 + 1) x (h_m1 + 1) macroblocks begun for the motion code: empty lists (fx_bref), the direct
+# context, and co-located motion whose macroblocks are all Intra until fx_colq makes one inter
+fn fx_bpic(w_m1, h_m1, spatial, d8x8, poc): i64 {
+    var pic = h264_pic_new();
+    h264_pic_begin(pic, h264_ps_store_sps(fx_store(w_m1, h_m1, 0), 0));
+    Fxb_Refs0 = alloc(33 * H264_REF_ENT);
+    Fxb_Refs1 = alloc(33 * H264_REF_ENT);
+    var n = (w_m1 + 1) * (h_m1 + 1);
+    Fxb_Col = alloc(h264_mot_size(n));
+    dr_fill(Fxb_Col, 0, h264_mot_size(n));
+    var a = 0;
+    while (a < n) {
+        store8(Fxb_Col + 8 + (a * 208) + 204, 1);
+        a = a + 1;
+    }
+    h264_pic_set_refs(pic, Fxb_Refs0, 0);
+    h264_pic_set_refs1(pic, Fxb_Refs1, 0);
+    h264_pic_set_direct(pic, spatial, d8x8, poc, Fxb_Col);
+    return pic;
+}
+# entry i (the next) of list x: the picture's id, PicOrderCnt, long-term flag; its DrFrame a non-zero stand-in
+fn fx_bref(pic, x, i, id, poc, lt): i64 {
+    var refs = Fxb_Refs0;
+    if (x == 1) { refs = Fxb_Refs1; }
+    store64(refs + (i * H264_REF_ENT), id);
+    store64(refs + (i * H264_REF_ENT) + 8, 1);
+    store64(refs + (i * H264_REF_ENT) + 16, poc);
+    store64(refs + (i * H264_REF_ENT) + 24, lt);
+    if (x == 0) { h264_pic_set_refs(pic, refs, i + 1); } else { h264_pic_set_refs1(pic, refs, i + 1); }
+    return 0;
+}
+# co-located macroblock addr made inter; its quarter q's prediction flags, reference indices and the ids they named
+fn fx_colq(addr, q, pf, r0, r1, id0, id1): i64 {
+    var m = Fxb_Col + 8 + (addr * 208);
+    store8(m + 204, 0);
+    store8(m + 192 + q, pf);
+    store8(m + 196 + q, r0);
+    store8(m + 200 + q, r1);
+    store64(m + 128 + (q * 8), id0);
+    store64(m + 160 + (q * 8), id1);
+    return 0;
+}
+# the co-located macroblock's list-x vector of block blk
+fn fx_colmv(addr, blk, x, mx, my): i64 {
+    var m = Fxb_Col + 8 + (addr * 208) + (x * 64) + (blk * 4);
+    store16(m, mx & 65535);
+    store16(m + 2, my & 65535);
+    return 0;
+}
+# a B macroblock as the parse leaves it before its motion: zeroed, kind B, mb_type mbt, slice -1 meanwhile
+fn fx_bmb(pic, addr, mbt): i64 {
+    var mb = h264_pic_mb(pic, addr);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb, 0 - 1);
+    store64(mb + 8, H264_MB_B);
+    store64(mb + 16, mbt);
+    return mb;
+}
+# a neighbour whose motion is already derived: list x's reference index and vector over the whole macroblock, in
+# slice 0 (h264_mv_set writes the derived prediction flags with them)
+fn fx_bnb(pic, addr, x, r, mx, my): i64 {
+    var mb = h264_pic_mb(pic, addr);
+    if (load64(mb + 8) != H264_MB_B) {
+        dr_fill(mb, 0, H264_MB_SIZE);
+        store64(mb + 8, H264_MB_B);
+        store64(mb + 16, 1);
+    }
+    h264_mv_set(pic, mb, 0, 0, 16, 16, r, mx, my, x);
+    store64(mb, 0);
+    return 0;
+}
+fn fx_mv1(pic, addr, blk): i64 {
+    var mb = h264_pic_mb(pic, addr);
+    return fx_pack(h264_mb_mv1(mb, blk, 0), h264_mb_mv1(mb, blk, 1));
+}
+
+# 8.4.1.2.3's vectors for a B_Skip macroblock under temporal direct, a 1 x 1 picture: RefPicList0 [ id 7 ] at pic0's
+# PicOrderCnt (long-term or not), RefPicList1 [ id 8 ] at pic1's; the co-located macroblock list 0 everywhere,
+# refIdxCol 0 naming id 7, mvCol in every block. The known answers are scripts/refs/h264_inter_ref.py --temporal's;
+# a vector past the 16 bits drishti keeps (NOTE 4: a conforming stream has none) refuses the macroblock (BAD_MB)
+var Td_Bad = 0;
+fn tdkat(cur, p0, p1, lt, cx, cy, ax, ay, bx, by): i64 {
+    var pic = fx_bpic(0, 0, 0, 0, cur);
+    fx_bref(pic, 0, 0, 7, p0, lt);
+    fx_bref(pic, 1, 0, 8, p1, 0);
+    var q = 0;
+    while (q < 4) {
+        fx_colq(0, q, 1, 0, 0, 7, 0 - 1);
+        q = q + 1;
+    }
+    var blk = 0;
+    while (blk < 16) {
+        fx_colmv(0, blk, 0, cx, cy);
+        blk = blk + 1;
+    }
+    var rc = h264_mb_bskip(pic, 0, 0, 26);
+    var big = 0;
+    if ((ax < (0 - 32768)) || (ax > 32767) || (ay < (0 - 32768)) || (ay > 32767)) { big = 1; }
+    if ((bx < (0 - 32768)) || (bx > 32767) || (by < (0 - 32768)) || (by > 32767)) { big = 1; }
+    if (big) {
+        if (rc != H264_ERR_BAD_MB) { Td_Bad = Td_Bad + 1; }
+        return 0;
+    }
+    var mb = h264_pic_mb(pic, 0);
+    var bad = 0;
+    if (rc != DR_OK) { bad = 1; }
+    blk = 0;
+    while (blk < 16) {
+        if (fx_mv(pic, 0, blk) != fx_pack(ax, ay)) { bad = 1; }
+        if (fx_mv1(pic, 0, blk) != fx_pack(bx, by)) { bad = 1; }
+        blk = blk + 1;
+    }
+    q = 0;
+    while (q < 4) {
+        if ((h264_mb_pflag(mb, q) != 3) || (h264_mb_ref(mb, q) != 0) || (h264_mb_ref1(mb, q) != 0)) { bad = 1; }
+        q = q + 1;
+    }
+    if (bad) {
+        Td_Bad = Td_Bad + 1;
+        assert_eq(fx_mv(pic, 0, 0), fx_pack(ax, ay), "temporal mvL0");
+        assert_eq(fx_mv1(pic, 0, 0), fx_pack(bx, by), "temporal mvL1");
+    }
+    return 0;
+}
+fn test_b_temporal() {
+    # h264_inter_ref.py --temporal: tdkat(cur poc, pic0 poc, pic1 poc, pic0 long-term, mvCol x, y, mvL0 x, y, mvL1 x, y)
+    tdkat(2, 0, 6, 0, 30, -18, 10, -6, -20, 12);
+    tdkat(7, 2, 4, 0, 69, -28, 173, -70, 104, -42);
+    tdkat(7, 0, 4, 0, 2, 0, 4, 0, 2, 0);
+    tdkat(1, 0, 3, 0, -5, 7, -2, 2, 3, -5);
+    tdkat(10, 4, 6, 0, 13, -13, 39, -39, 26, -26);
+    tdkat(-3, -8, 5, 0, -101, 64, -39, 25, 62, -39);
+    tdkat(5, 6, 9, 0, 40, 40, -13, -13, -53, -53);
+    tdkat(300, 0, 2, 0, 17, -3, 68, -12, 51, -9);
+    tdkat(0, 200, -100, 0, 9, 9, 9, 9, 0, 0);
+    tdkat(127, 0, 1, 0, 3, -3, 12, -12, 9, -9);
+    tdkat(-128, 0, 1, 0, -3, 3, 12, -12, 15, -15);
+    tdkat(4, 0, 8, 1, -7, 5, -7, 5, 0, 0);
+    tdkat(4, 6, 6, 0, 11, -12, 11, -12, 0, 0);
+    tdkat(4, 2, 2, 1, 1, 1, 1, 1, 0, 0);
+    tdkat(3, 0, 7, 0, -2048, 2047, -880, 880, 1168, -1167);
+    tdkat(1, 0, 2, 0, -1, 1, 0, 1, 1, 0);
+    tdkat(6, 0, 5, 0, -32768, 32767, -39296, 39295, -6528, 6528);
+    tdkat(2, 1, 0, 0, 8, -8, -8, 8, -16, 16);
+    tdkat(128, 0, -130, 0, 256, -256, -254, 254, -510, 510);
+    tdkat(-140, 0, 33, 0, 256, -256, -992, 992, -1248, 1248);
+    tdkat(-140, 0, -130, 0, 256, -256, 256, -256, 0, 0);
+    tdkat(-140, 0, -32, 0, 256, -256, 1023, -1023, 767, -767);
+    assert_eq(Td_Bad, 0, "every temporal direct case of the port");
+    return 0;
+}
+
+# MapColToList0 and the co-located block (8.4.1.2.1, 8.4.1.2.3), a 1 x 1 picture at PicOrderCnt 4, temporal, with
+# direct_8x8_inference_flag 1. RefPicList0 [ 7 @ 0, 9 @ 2, 9 @ 2, 11 @ 3 ] (a picture twice, as a list modification
+# can put it), RefPicList1 [ 12 @ 8 ]. Co-located quarter 0 list 0 naming id 9 -> refIdxL0 1, the LOWEST index
+# naming it (not 2); quarter 1 list 1 only, naming 11 -> mvCol and refIdxCol from list 1, refIdxL0 3; quarter 2 both
+# lists -> list 0's (id 7: refIdxL0 0), not list 1's; quarter 3 an Intra-like quarter (no list) -> refIdxL0 0, mvCol
+# zero. The vectors sit in the corner blocks 0, 5, 10, 15 only (the others hold (100, 100), which must not be read);
+# scaled by the port: temporal( 4, 2, 8, 0, (30, -18) ) = (10, -6), (-20, 12); temporal( 4, 3, 8, 0, (64, 0) ) = (13,
+# 0), (-51, 0); temporal( 4, 0, 8, 0, (5, 9) ) = (3, 5), (-2, -4); quarter 3: tb 4, td 8, mvCol 0 -> 0, 0
+fn test_b_temporal_col() {
+    var pic = fx_bpic(0, 0, 0, 1, 4);
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    fx_bref(pic, 0, 1, 9, 2, 0);
+    fx_bref(pic, 0, 2, 9, 2, 0);
+    fx_bref(pic, 0, 3, 11, 3, 0);
+    fx_bref(pic, 1, 0, 12, 8, 0);
+    var blk = 0;
+    while (blk < 16) {
+        fx_colmv(0, blk, 0, 100, 100);
+        fx_colmv(0, blk, 1, 100, 100);
+        blk = blk + 1;
+    }
+    fx_colq(0, 0, 1, 2, 0, 9, 0 - 1);
+    fx_colmv(0, 0, 0, 30, 0 - 18);
+    fx_colq(0, 1, 2, 0, 0, 0 - 1, 11);
+    fx_colmv(0, 5, 1, 64, 0);
+    fx_colq(0, 2, 3, 0, 0, 7, 12);
+    fx_colmv(0, 10, 0, 5, 9);
+    fx_colmv(0, 10, 1, 0 - 50, 50);
+    fx_colq(0, 3, 0, 0, 0, 0 - 1, 0 - 1);
+    assert_eq(h264_mb_bskip(pic, 0, 0, 26), DR_OK, "the B_Skip macroblock");
+    var mb = h264_pic_mb(pic, 0);
+    assert_eq(h264_mb_ref(mb, 0), 1, "quarter 0: id 9 at its lowest index, 1");
+    assert_eq(h264_mb_ref(mb, 1), 3, "quarter 1: list 1's id 11, index 3");
+    assert_eq(h264_mb_ref(mb, 2), 0, "quarter 2: list 0's id 7");
+    assert_eq(h264_mb_ref(mb, 3), 0, "quarter 3: no list, index 0");
+    assert_eq(h264_mb_refpic(mb, 1), 11, "the picture it names");
+    assert_eq(h264_mb_refpic1(mb, 1), 12, "list 1: RefPicList1[ 0 ]");
+    assert_eq(fx_mv(pic, 0, 3), fx_pack(10, 0 - 6), "quarter 0, block 3: corner 0's (30, -18) scaled");
+    assert_eq(fx_mv1(pic, 0, 3), fx_pack(0 - 20, 12), "its mvL1");
+    assert_eq(fx_mv(pic, 0, 4), fx_pack(13, 0), "quarter 1, block 4: corner 5's list-1 (64, 0) scaled");
+    assert_eq(fx_mv1(pic, 0, 4), fx_pack(0 - 51, 0), "its mvL1");
+    assert_eq(fx_mv(pic, 0, 11), fx_pack(3, 5), "quarter 2, block 11: corner 10's list-0 (5, 9)");
+    assert_eq(fx_mv1(pic, 0, 11), fx_pack(0 - 2, 0 - 4), "its mvL1");
+    assert_eq(fx_mv(pic, 0, 12), fx_pack(0, 0), "quarter 3: zero");
+    assert_eq(fx_mv1(pic, 0, 12), fx_pack(0, 0), "quarter 3 mvL1: zero");
+    # direct_8x8_inference_flag 0: each block its own co-located block — block 1 of quarter 0 reads block 1's
+    pic = fx_bpic(0, 0, 0, 0, 4);
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    fx_bref(pic, 1, 0, 12, 8, 0);
+    var q = 0;
+    while (q < 4) {
+        fx_colq(0, q, 1, 0, 0, 7, 0 - 1);
+        q = q + 1;
+    }
+    fx_colmv(0, 0, 0, 1, 2);
+    fx_colmv(0, 1, 0, 3, 0 - 5);
+    fx_colmv(0, 15, 0, 0 - 7, 11);
+    assert_eq(h264_mb_bskip(pic, 0, 0, 26), DR_OK, "per block");
+    assert_eq(fx_mv(pic, 0, 0), fx_pack(1, 1), "block 0: temporal( 4, 0, 8, 0, (1, 2) )");
+    assert_eq(fx_mv(pic, 0, 1), fx_pack(2, 0 - 2), "block 1: its own (3, -5), not the corner's");
+    assert_eq(fx_mv1(pic, 0, 1), fx_pack(0 - 1, 3), "block 1 mvL1");
+    assert_eq(fx_mv(pic, 0, 15), fx_pack(0 - 3, 6), "block 15: (-7, 11)");
+    # refPicCol absent from RefPicList0 ("RefPicList0 shall contain refPicCol"), and no co-located motion: refused
+    pic = fx_bpic(0, 0, 0, 1, 4);
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    fx_bref(pic, 1, 0, 12, 8, 0);
+    fx_colq(0, 0, 1, 0, 0, 13, 0 - 1);
+    assert_eq(h264_mb_bskip(pic, 0, 0, 26), H264_ERR_BAD_REF, "refPicCol (id 13) not in list 0: refused");
+    h264_pic_set_direct(pic, 0, 1, 4, 0);
+    assert_eq(h264_mb_bskip(pic, 0, 0, 26), H264_ERR_BAD_REF, "no co-located motion: refused");
+    return 0;
+}
+
+# 8.4.1.2.2, spatial direct. A 1 x 1 picture: no neighbour has a reference index, so directZeroPredictionFlag: both
+# indices 0 and both vectors zero, even beside a co-located block that moves (40, 40) (no colZeroFlag needed)
+fn test_b_spatial_zero() {
+    var pic = fx_bpic(0, 0, 1, 1, 4);
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    fx_bref(pic, 1, 0, 12, 8, 0);
+    fx_colq(0, 0, 1, 0, 0, 7, 0 - 1);
+    fx_colmv(0, 0, 0, 40, 40);
+    assert_eq(h264_mb_bskip(pic, 0, 0, 26), DR_OK, "B_Skip alone");
+    var mb = h264_pic_mb(pic, 0);
+    var bad = 0;
+    var q = 0;
+    while (q < 4) {
+        if ((h264_mb_pflag(mb, q) != 3) || (h264_mb_ref(mb, q) != 0) || (h264_mb_ref1(mb, q) != 0)) { bad = 1; }
+        q = q + 1;
+    }
+    assert_eq(bad, 0, "both lists, both indices 0");
+    assert_eq(fx_mv(pic, 0, 0), fx_pack(0, 0), "mvL0 zero");
+    assert_eq(fx_mv1(pic, 0, 0), fx_pack(0, 0), "mvL1 zero");
+    return 0;
+}
+
+# 2 x 2 macroblocks at PicOrderCnt 4, spatial, direct_8x8_inference_flag 1; RefPicList0 [ 7, 9 ], RefPicList1 [ 12 ].
+# MB 0 list 0 index 1 (12, -4); MB 1 list 1 index 0 (-6, 2); MB 2 both, index 0 each, (20, 8) and (-2, -2). MB 3
+# B_Skip: A = MB 2, B = MB 1, C ( 16, -1 ) past the picture so D = MB 0. refIdxL0 = MinPositive( 0, MinPositive( -1,
+# 1 ) ) = 0, refIdxL1 = MinPositive( 0, MinPositive( 0, -1 ) ) = 0 (8-184, 8-185). mvpL0, index 0: A alone matches
+# (8-204) -> (20, 8); mvpL1: A and B match -> the median of (-2, -2), (-6, 2), D's (0, 0) -> (-2, 0). The
+# co-located macroblock: quarters 0, 1 refIdxCol 0 (quarter 1's from list 1, beside an unused list-0 index of 5)
+# and (1, -1) at their corners -> colZeroFlag, both vectors zero;
+# quarter 2's corner (2, 0) -> no colZeroFlag; quarter 3 refIdxCol 1 -> none. Then RefPicList1[ 0 ] long-term: no
+# colZeroFlag anywhere
+fn test_b_spatial() {
+    var lt = 0;
+    while (lt < 2) {
+        var pic = fx_bpic(1, 1, 1, 1, 4);
+        fx_bref(pic, 0, 0, 7, 2, 0);
+        fx_bref(pic, 0, 1, 9, 0, 0);
+        fx_bref(pic, 1, 0, 12, 8, lt);
+        fx_bnb(pic, 0, 0, 1, 12, 0 - 4);
+        fx_bnb(pic, 1, 1, 0, 0 - 6, 2);
+        fx_bnb(pic, 2, 0, 0, 20, 8);
+        fx_bnb(pic, 2, 1, 0, 0 - 2, 0 - 2);
+        fx_colq(3, 0, 1, 0, 0, 7, 0 - 1);
+        fx_colmv(3, 0, 0, 1, 0 - 1);
+        fx_colq(3, 1, 2, 5, 0, 0 - 1, 12);   # (list 0's index byte 5: unused, it must not be refIdxCol)
+        fx_colmv(3, 5, 1, 0 - 1, 1);
+        fx_colq(3, 2, 1, 0, 0, 7, 0 - 1);
+        fx_colmv(3, 10, 0, 2, 0);
+        fx_colq(3, 3, 1, 1, 0, 9, 0 - 1);
+        assert_eq(h264_mb_bskip(pic, 3, 0, 26), DR_OK, "MB 3 B_Skip");
+        var mb = h264_pic_mb(pic, 3);
+        assert_eq((h264_mb_ref(mb, 2) * 10) + h264_mb_ref1(mb, 2), 0, "both indices 0");
+        assert_eq(h264_mb_pflag(mb, 1), 3, "both lists");
+        if (lt == 0) {
+            assert_eq(fx_mv(pic, 3, 0), fx_pack(0, 0), "quarter 0: colZeroFlag, mvL0 zero");
+            assert_eq(fx_mv1(pic, 3, 0), fx_pack(0, 0), "quarter 0: mvL1 zero");
+            assert_eq(fx_mv1(pic, 3, 7), fx_pack(0, 0), "quarter 1: refIdxCol 0 from list 1, (-1, 1): zero");
+        } else {
+            assert_eq(fx_mv(pic, 3, 0), fx_pack(20, 8), "RefPicList1[ 0 ] long-term: no colZeroFlag, mvpL0");
+            assert_eq(fx_mv1(pic, 3, 7), fx_pack(0 - 2, 0), "and mvpL1");
+        }
+        assert_eq(fx_mv(pic, 3, 8), fx_pack(20, 8), "quarter 2: (2, 0) moves, mvpL0 = A's");
+        assert_eq(fx_mv1(pic, 3, 8), fx_pack(0 - 2, 0), "quarter 2: mvpL1 the median");
+        assert_eq(fx_mv(pic, 3, 15), fx_pack(20, 8), "quarter 3: refIdxCol 1, no colZeroFlag");
+        lt = lt + 1;
+    }
+    return 0;
+}
+
+# Spatial direct's neighbour D (8.4.1.2.2 by 8.4.1.3.2): 2 x 2 macroblocks, MB 0 list 0 index 0 (5, 5), MBs 1 and 2
+# Intra (available, no reference index). MB 3 B_Skip: A = MB 2 and B = MB 1 give -1, C ( 16, -1 ) lies past the
+# picture, so D = MB 0: refIdxL0 = MinPositive( -1, MinPositive( -1, 0 ) ) = 0, refIdxL1 -1 -> list 0 alone, mvpL0 C's
+# (D's) (5, 5). Without D both indices would be -1: directZeroPredictionFlag, both lists and zero vectors
+fn test_b_spatial_d() {
+    var pic = fx_bpic(1, 1, 1, 1, 4);
+    fx_bref(pic, 0, 0, 7, 2, 0);
+    fx_bref(pic, 1, 0, 12, 8, 0);
+    fx_bnb(pic, 0, 0, 0, 5, 5);
+    var a = 1;
+    while (a < 3) {
+        var mb = h264_pic_mb(pic, a);
+        dr_fill(mb, 0, H264_MB_SIZE);
+        store64(mb + 8, H264_MB_I16X16);
+        a = a + 1;
+    }
+    assert_eq(h264_mb_bskip(pic, 3, 0, 26), DR_OK, "MB 3 B_Skip");
+    var m3 = h264_pic_mb(pic, 3);
+    assert_eq(h264_mb_pflag(m3, 0), 1, "list 0 alone, from D");
+    assert_eq(fx_mv(pic, 3, 0), fx_pack(5, 5), "mvpL0 D's");
+    return 0;
+}
+
+# Spatial direct with one list (8.4.1.2.2): 2 x 1 macroblocks, MB 0 list 0 alone, index 1, (8, 8). MB 1 B_Skip: A =
+# MB 0, B, C and D missing: refIdxL0 = MinPositive( 1, -1 ) = 1, refIdxL1 = -1 -> predFlagL1 0 (a list-0
+# prediction), and mvpL0 with index 1: A alone matches -> (8, 8); colZeroFlag only ever zeroes an index-0 list
+fn test_b_spatial_one_list() {
+    var pic = fx_bpic(1, 0, 1, 1, 4);
+    fx_bref(pic, 0, 0, 7, 2, 0);
+    fx_bref(pic, 0, 1, 9, 0, 0);
+    fx_bref(pic, 1, 0, 12, 8, 0);
+    fx_bnb(pic, 0, 0, 1, 8, 8);
+    fx_colq(1, 0, 1, 0, 0, 7, 0 - 1);
+    assert_eq(h264_mb_bskip(pic, 1, 0, 26), DR_OK, "MB 1 B_Skip");
+    var mb = h264_pic_mb(pic, 1);
+    assert_eq(h264_mb_pflag(mb, 0), 1, "list 0 alone");
+    assert_eq(h264_mb_ref(mb, 0), 1, "refIdxL0 1");
+    assert_eq(fx_mv(pic, 1, 0), fx_pack(8, 8), "mvpL0 A's");
+    assert_eq(fx_mv1(pic, 1, 0), fx_pack(0, 0), "list 1 untouched");
+    return 0;
+}
+
+# A B_Direct_8x8 sub-macroblock under spatial direct takes the macroblock's neighbours (6.4.11.7: predPartWidth 16,
+# NOTE 1), C at ( 16, -1 ). 2 x 2: MB 0 list 0 index 1 (4, 4), MB 1 list 0 index 0 (-8, 12). MB 2 B_8x8, quarter 0
+# B_Direct_8x8 (the others B_L0_8x8, mvd 0): A missing, B = MB 0, C = MB 1: refIdxL0 = MinPositive( -1,
+# MinPositive( 1, 0 ) ) = 0, C alone matching -> (-8, 12); refIdxL1 -1. C at ( 8, -1 ) (MB 0) would give index 1
+fn test_b_direct8x8_width() {
+    var pic = fx_bpic(1, 1, 1, 1, 4);
+    fx_bref(pic, 0, 0, 7, 2, 0);
+    fx_bref(pic, 0, 1, 9, 0, 0);
+    fx_bref(pic, 1, 0, 12, 8, 0);
+    fx_bnb(pic, 0, 0, 1, 4, 4);
+    fx_bnb(pic, 1, 0, 0, 0 - 8, 12);
+    var mb = fx_bmb(pic, 2, 22);
+    store8(mb + H264_MB_SUB, 0);
+    store8(mb + H264_MB_SUB + 1, 1);
+    store8(mb + H264_MB_SUB + 2, 1);
+    store8(mb + H264_MB_SUB + 3, 1);
+    assert_eq(h264_mv_b(pic, 2, 0, mb), DR_OK, "MB 2's motion");
+    store64(mb, 0);
+    assert_eq(h264_mb_ref(mb, 0), 0, "refIdxL0 0, from C = MB 1");
+    assert_eq(h264_mb_pflag(mb, 0), 1, "list 0 alone");
+    assert_eq(fx_mv(pic, 2, 3), fx_pack(0 - 8, 12), "C's vector");
+    return 0;
+}
+
+# The order of B motion vector prediction inside a macroblock (8.4.1, 6.4.11.7): a 1 x 1 picture at PicOrderCnt 4,
+# temporal, RefPicList0 [ 7 @ 0 ], RefPicList1 [ 8 @ 8 ] (tb 4, td 8). B_8x8: quarter 0 B_L0_8x8 mvd (4, 4), quarters
+# 1 and 2 B_Direct_8x8 (co-located corners (-10, 6) and (-20, 14): temporal( 4, 0, 8, 0, . ) gives mvL1 (5, -3) and
+# (10, -7)), quarter 3 B_L1_8x8 mvd (1, 1). Quarter 0: no neighbour, mvp zero -> (4, 4). Quarter 3's mvpL1, index
+# 0: A ( 7, 8 ) in quarter 2 and B ( 8, 7 ) in quarter 1 are decoded (direct sub-macroblocks before it, their list-1
+# vectors derived), C ( 16, 7 ) is not available, so D ( 7, 7 ) in quarter 0, which predicts from list 0 alone:
+# refIdxL1 -1. Two match: the median of (10, -7), (5, -3), (0, 0) = (5, -3), + (1, 1) -> (6, -2). Taking the direct
+# quarters as not decoded would leave every neighbour -1: (0, 0) + (1, 1)
+fn test_b_mv_order() {
+    var pic = fx_bpic(0, 0, 0, 1, 4);
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    fx_bref(pic, 1, 0, 8, 8, 0);
+    var q = 0;
+    while (q < 4) {
+        fx_colq(0, q, 1, 0, 0, 7, 0 - 1);
+        q = q + 1;
+    }
+    fx_colmv(0, 5, 0, 0 - 10, 6);
+    fx_colmv(0, 10, 0, 0 - 20, 14);
+    var mb = fx_bmb(pic, 0, 22);
+    store8(mb + H264_MB_SUB, 1);
+    store8(mb + H264_MB_SUB + 1, 0);
+    store8(mb + H264_MB_SUB + 2, 0);
+    store8(mb + H264_MB_SUB + 3, 2);
+    var blk = 0;
+    while (blk < 4) {
+        store16(mb + H264_MB_MVD + (blk * 4), 4);
+        store16(mb + H264_MB_MVD + (blk * 4) + 2, 4);
+        store16(mb + H264_MB_MVD1 + ((12 + blk) * 4), 1);
+        store16(mb + H264_MB_MVD1 + ((12 + blk) * 4) + 2, 1);
+        blk = blk + 1;
+    }
+    assert_eq(h264_mv_b(pic, 0, 0, mb), DR_OK, "the motion");
+    assert_eq(fx_mv(pic, 0, 0), fx_pack(4, 4), "quarter 0 mvL0");
+    assert_eq(h264_mb_pflag(mb, 0), 1, "quarter 0 list 0 alone");
+    assert_eq(fx_mv1(pic, 0, 6), fx_pack(5, 0 - 3), "quarter 1 direct mvL1");
+    assert_eq(fx_mv1(pic, 0, 9), fx_pack(10, 0 - 7), "quarter 2 direct mvL1");
+    assert_eq(fx_mv1(pic, 0, 12), fx_pack(6, 0 - 2), "quarter 3: the median of the direct quarters + (1, 1)");
+    assert_eq(h264_mb_pflag(mb, 3), 2, "quarter 3 list 1 alone");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     assert_eq(h264_cavlc_init(), DR_OK, "CAVLC tables");
@@ -1821,6 +2249,7 @@ fn main() {
     test_mb_cbp_blocks();
     test_mb_parseable();
     test_mb_lists_b();
+    test_mb_dpb_motion();
     test_group("h264 P slices (0.9.1)");
     test_p_skip_all();
     test_p_types();
@@ -1835,6 +2264,15 @@ fn main() {
     test_mv_sub_c();
     test_mv_directional();
     test_mv_rules();
+    test_group("h264 B motion (0.9.2 bite 4)");
+    test_b_temporal();
+    test_b_temporal_col();
+    test_b_spatial_zero();
+    test_b_spatial();
+    test_b_spatial_one_list();
+    test_b_spatial_d();
+    test_b_direct8x8_width();
+    test_b_mv_order();
     test_group("h264 macroblock refusals");
     test_mb_reject();
     test_group("h264 picture boundaries (7.4.1.2.4)");
