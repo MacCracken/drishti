@@ -420,10 +420,22 @@ def stream_facts(elements):
 # the macroblock layer's syntax elements, and three values JM prints that are derived (most_probable_mode and
 # intra4x4_pred_mode per 4x4 block, without a position; coeff_level, each level's value at its level_prefix).
 MB_ELEMENTS = set('''
-mb_type pcm_alignment_zero_bit pcm_sample_luma pcm_sample_chroma prev_intra4x4_pred_mode_flag
+mb_type prev_intra4x4_pred_mode_flag
 rem_intra4x4_pred_mode intra_chroma_pred_mode coded_block_pattern mb_qp_delta coeff_token trailing_ones_sign_flag
 coeff_level total_zeros run_before most_probable_mode intra4x4_pred_mode mb_skip_run sub_mb_type ref_idx mvd
+mb_skip_flag end_of_slice_flag coded_block_flag significant_coeff_flag last_significant_coeff_flag
+coeff_abs_level_minus1 coeff_sign_flag intra_16x16_decision pcm_sample
 '''.split())
+# Under CABAC (0.9.2) JM's trace prints a bin string, not a codeword, for coded_block_pattern (compared by value:
+# CodedBlockPatternLuma + 16 * CodedBlockPatternChroma), "+++ end_of_slice_flag of MB n" for end_of_slice_flag, and
+# no most_probable_mode / intra4x4_pred_mode lines. Each element's position is the engine's bitstream pointer,
+# which reads one bit at a time in JM as in 9.3.3.2.2. JM builds differ: newer ones print an Intra mb_type's bin 0
+# as "intra_16x16_decision" and mb_type at the position after it, older ones mb_type at bin 0's position; drishti
+# traces the newer form, and for a trace of the older the comparison moves its mb_type back (ours_mb_units). An
+# I_PCM macroblock's samples compare under one name (JM builds print pcm_sample_luma / _chroma or
+# pcm_coding_pixel), its alignment bits on neither side (one line or one a bit; the samples' positions pin them).
+PCM_SAMPLE_NAMES = {'pcm_sample_luma', 'pcm_sample_chroma', 'pcm_coding_pixel'}
+PCM_ALIGN_NAMES = {'pcm_alignment_zero_bit', 'pcm_alignment_bits'}
 UNPOSITIONED = {'most_probable_mode', 'intra4x4_pred_mode'}
 # Table 9-4(a), the Intra_4x4 / Intra_8x8 column (codeNum 0..47), as scripts/refs/h264_cavlc_ref.py reads it from
 # the spec. JM builds differ in what they print for coded_block_pattern (some the mapped value, older ones the
@@ -459,6 +471,7 @@ def jmdec_mb_units(lines):
         if line.startswith('<<< Begin Nal Unit'):
             cur = []
             units.append(cur)
+            cabac = False
             continue
         if cur is None:
             continue
@@ -468,8 +481,18 @@ def jmdec_mb_units(lines):
             name = m.group(2).strip()
             val = m.group(3)
             t = re.match(r'coeff_token \(total_coeff =\s*(\d+) / t1s =\s*(\d+)\)', name)
-            if name == 'coded_block_pattern':
-                cur.append((pos, 'coded_block_pattern_codenum', ue_of(m.group(4))))   # None under CABAC
+            if name == 'initialize':
+                cabac = True   # the arithmetic decoding engine's start (9.3.1.2): a CABAC slice
+            if name.startswith('+++ end_of_slice_flag'):
+                name = 'end_of_slice_flag'
+            if name in PCM_SAMPLE_NAMES:
+                name = 'pcm_sample'
+            if name in PCM_ALIGN_NAMES:
+                continue
+            if name == 'coded_block_pattern' and cabac:
+                cur.append((pos, 'coded_block_pattern', int(val)))
+            elif name == 'coded_block_pattern':
+                cur.append((pos, 'coded_block_pattern_codenum', ue_of(m.group(4))))
             elif t:
                 cur.append((pos, 'coeff_token', int(t.group(1)) * 4 + int(t.group(2))))
                 adjust_next = int(t.group(2)) < 3
@@ -492,18 +515,26 @@ def jmdec_mb_units(lines):
     return units
 
 
-def ours_mb_units(path):
-    """Per NAL unit of drishti's trace: whether its slice data was parsed, and its slice-data elements."""
+def ours_mb_units(path, i16_decision=True):
+    """Per NAL unit of drishti's trace: whether its slice data was parsed, and its slice-data elements. Without
+    `i16_decision` (a JM build whose trace prints none), each intra_16x16_decision is dropped and the mb_type after it
+    takes its position."""
     units = []
     cur = None
     p_slice = False   # the unit's slice_type is a P one (slice_type % 5 == 0, Table 7-6)
+    cabac = False     # the unit's slice data is CABAC ("# cabac")
     mb_type = 0
+    pos0 = None       # an intra_16x16_decision's position, for the mb_type after it
     with open(path) as f:
         for line in f:
             if line.startswith('# nal'):
                 cur = [False, []]
                 units.append(cur)
                 p_slice = False
+                cabac = False
+                continue
+            if line.startswith('# cabac'):
+                cabac = True
                 continue
             if line.startswith('# data'):
                 cur[0] = True
@@ -511,11 +542,25 @@ def ours_mb_units(path):
             if line.startswith('#'):
                 continue
             p = line.split()
+            if p[1] in PCM_SAMPLE_NAMES:
+                p[1] = 'pcm_sample'
+            if p[1] in PCM_ALIGN_NAMES:
+                continue
+            if p[1] == 'intra_16x16_decision' and not i16_decision:
+                pos0 = int(p[0])
+                continue
+            if p[1] == 'mb_type' and not i16_decision and pos0 is not None:
+                p[0] = str(pos0)
+                pos0 = None
             if p[1] == 'slice_type':
                 p_slice = int(p[2]) % 5 == 0
             if p[1] == 'mb_type':
                 mb_type = int(p[2])
-            if p[1] == 'coded_block_pattern':
+            if p[1] == 'coded_block_pattern' and cabac:
+                cur[1].append((int(p[0]), 'coded_block_pattern', int(p[2])))
+            elif cabac and p[1] in UNPOSITIONED:
+                continue   # JM prints no derived Intra4x4PredMode lines for a CABAC slice
+            elif p[1] == 'coded_block_pattern':
                 # Table 9-4's Inter column for a P slice's mb_type 0..4 (Table 7-13), else the Intra one
                 code = CBP_INTER_CODE if p_slice and mb_type < 5 else CBP_INTRA_CODE
                 cur[1].append((int(p[0]), 'coded_block_pattern_codenum', code[int(p[2])]))
@@ -984,7 +1029,8 @@ def jvt_case(v, section):
             if re.search(rb'@[0-9A-Fa-f]+\s*: mb_type', head) or b'<<< Begin Nal Unit' in head:
                 with z.open(member) as f:
                     jmu = jmdec_mb_units(l.decode('latin-1') for l in f)
-                ou = ours_mb_units(os.path.join(wd, 'build', 'h264-trace.txt'))
+                style = any(e[1] == 'intra_16x16_decision' for unit in jmu for e in unit)
+                ou = ours_mb_units(os.path.join(wd, 'build', 'h264-trace.txt'), style)
                 if len(jmu) != len(ou):
                     return (section, v.name, 'REGRESSED', 'the trace has %d NAL units, drishti %d' % (len(jmu), len(ou)))
                 n_el = 0
@@ -1126,6 +1172,17 @@ GEN_CASES = [
     # 0.9.1 bite 3, P pictures (Constrained Baseline): motion vectors, quarter- and eighth-sample prediction, the
     # inter edges' bS, several reference frames, long-term ones (openh264's LTR), constrained intra prediction,
     # cropping and odd sizes (prediction reaching past the picture's edges), slices
+    # CABAC I slices (0.9.2 bite 1): Main, all-intra
+    ('x264-cabac-intra', 'x264', 5, 176, 144, '--profile main --keyint 1 --qp 26', 'all',
+     lambda f: f['entropy'] == {1} and f['slice_type'] <= {2, 7} and f['profile'] == 77),
+    ('x264-cabac-intra-qp10', 'x264', 3, 176, 144, '--profile main --keyint 1 --qp 10', 'all',
+     lambda f: f['entropy'] == {1} and f['slice_type'] <= {2, 7} and max(f['qp']) <= 10),
+    ('x264-cabac-intra-qp45', 'x264', 3, 176, 144, '--profile main --keyint 1 --qp 45', 'all',
+     lambda f: f['entropy'] == {1} and f['slice_type'] <= {2, 7} and min(f['qp']) >= 40),
+    ('x264-cabac-intra-crop-slices', 'x264', 3, 200, 120, '--profile main --keyint 1 --qp 28 --slices 3', 'all',
+     lambda f: f['entropy'] == {1} and f['crop'] == 1 and f['slices_per_pic'] == 3),
+    ('openh264-cabac-intra', 'openh264', 5, 176, 144, '-iper 1 -rc -1 -lqp 0 26 -cabac 1 -dprofile 0 77', 'all',
+     lambda f: f['entropy'] == {1} and f['slice_type'] <= {2, 7}),
     ('x264-p-qcif', 'x264', 12, 176, 144, '--profile baseline --keyint 60 --qp 26', 'all',
      lambda f: f['slice_type'] & {0, 5} and f['profile'] == 66 and f['deblock_idc'] == {0}),
     ('x264-p-refs', 'x264', 12, 176, 144, '--profile baseline --keyint 60 --qp 28 --ref 4 --partitions all '

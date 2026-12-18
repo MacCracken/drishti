@@ -4,6 +4,64 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### 0.9.2 (in progress) — H.264: Main (CABAC, B slices, weighted prediction)
+
+**0.9.2's outcome:** every in-scope Main vector of the JVT suite (39: CABAC, B slices, weighted prediction, alone and
+together), and x264 / openh264 Main encodes, decode every frame bit-exact. Its bites, newest first:
+
+- **Bite 1, CABAC: the engine, its contexts and I slices; every CABAC intra picture in scope bit-exact to JM.**
+  - **The tables, read from the spec** (`scripts/refs/h264_cabac_ref.py`): m and n of all 1,024 context
+    variables for the four initialisation types (Tables 9-12 .. 9-33), rangeTabLPS (Table 9-44), the state
+    transitions (Table 9-45) and Table 9-36's bin strings, each checked for structure (every ctxIdx of a table's
+    range once, Table 9-11's pattern of which slice types initialise which contexts, every pStateIdx once, the bin
+    strings prefix-free). The narrow Tables 9-12 .. 9-17 wrap a two-digit negative value inside its cell ("-4" over
+    "6" for -46), which the PDF's text layer gives as two cells, so the port reads them from the page by the
+    words' positions; Table 9-26 prints ctxIdx 541 as "641" (a typo of the 06/2026 edition, on the page itself),
+    applied as a named erratum only where the row sits between 540 and 542. Every value then agrees with ffmpeg's
+    tables (4,043 ( m, n ) pairs, rangeTabLPS, both transitions; `--check-ffmpeg`).
+  - **`src/h264_cabac.cyr`** (new module, 11 H.264 modules): the context initialisation (9.3.1.1, 9-5: an
+    arithmetic shift of m * SliceQPY), the engine (9.3.1.2; DecodeDecision, DecodeBypass, DecodeTerminate and the
+    renormalisation, 9.3.3.2), reading one bit at a time as 9.3.3.2.2 does, so the reader's position is the spec's
+    bitstream pointer; the binarizations whose contexts need no neighbour (mb_type of an Intra macroblock under
+    ctxIdxOffset 3 / 17 / 32, mb_qp_delta, intra_chroma_pred_mode, the Intra_4x4 mode pair, end_of_slice_flag) and
+    residual_block_cabac() (7.3.5.3.3, 9.3.3.1.3: significance map, levels by numDecodAbsLevelEq1 / Gt1, the UEG0
+    escape by bypass). Refused: codIOffset 510 or 511 at initialisation, an mb_qp_delta bin string past its
+    range, a level outside the 8-bit range or with an Exp-Golomb suffix longer than 16 bins.
+  - **The macroblock layer** (`src/h264_mb.cyr`): each element's reader follows the slice's entropy coder; the
+    ctxIdxInc the neighbours decide (9.3.3.1.1.3 mb_type, .4 coded_block_pattern with its prior bins, .5
+    mb_qp_delta, .8 intra_chroma_pred_mode, .9 coded_block_flag for ctxBlockCat 0..4) in one section; one dispatch
+    for a residual block (CAVLC's nC, CABAC's coded_block_flag context); the slice loop with
+    cabac_alignment_one_bit, the engine's start at SliceQPY, end_of_slice_flag, and I_PCM restarting the engine. The
+    engine's last read at end_of_slice_flag is the rbsp_stop_one_bit in every JVT slice; x264 flushes with a few
+    bits of slack before its stop bit (streams JM, ffmpeg and openh264 decode), so what is refused is an engine that
+    read PAST the stop bit. The records grow: H264Pic +112 the engine, +120 the engine while a CABAC slice is
+    parsed; H264Mb +304 the DC blocks' coded_block_flags and mb_qp_delta != 0.
+  - **The gate:** the slice-data comparison takes CABAC's elements (coded_block_flag, significant /
+    last_significant_coeff_flag, coeff_abs_level_minus1, coeff_sign_flag, end_of_slice_flag) with JM's positions,
+    the engine's bitstream pointer, and coded_block_pattern as a value (CodedBlockPatternLuma + 16 *
+    CodedBlockPatternChroma). JM builds differ: newer ones print an Intra mb_type's bin 0 as "intra_16x16_decision"
+    and mb_type after it (drishti traces that form), older ones mb_type at bin 0's position (the gate moves drishti's
+    back for such a trace); one prints an I_PCM macroblock's samples as pcm_coding_pixel (compared under one name). Five generated cases: x264 Main all-intra at QP 26, 10 (the level escapes) and 45, cropped with three
+    slices, and openh264's own CABAC encoder (`-cabac 1`).
+  - **Tests:** `tests/h264_cabac.tcyr` (new suite) holds the tables at absolute positions, the context
+    initialisation at six QPs for every type, 24 runs of the engine over random data, 48 binarizations and 60
+    residual blocks (every ctxBlockCat: uncoded, several coefficients, the escape) to the port's 158 known answers;
+    `tests/h264_dec.tcyr` four small CABAC streams (QP 10, adaptive quantisation's mb_qp_delta, slices with
+    cropping, openh264's encoder) by the digest of the YUV ffmpeg and openh264 agree on, and six crafted by
+    `scripts/refs/h264_cabac_enc_ref.py` (new: the arithmetic encoder of 9.3.4 and an I macroblock layer whose
+    ctxIdxInc rules are transcribed from 9.3.3.1.1 independently of drishti's), for what no encoder makes on demand:
+    three pictures with I_PCM macroblocks beside coded ones, chroma DC blocks coded in one component only and
+    mb_qp_delta at a slice's end (each kept because ffmpeg and openh264 decode it alike and without error), and three
+    to refuse (a cabac_alignment_one_bit of 0, a level of +32768, a slice whose stop bit is gone); the families fuzz
+    a CABAC seed the decoder decodes. The crafting found its own limit: levels past 14 at QP 34 took the inverse
+    transform past the range 8.5.12.1 bounds a conforming stream to, where ffmpeg and openh264 (16-bit) and drishti
+    differ legitimately; the crafted pictures keep such levels below QP 26.
+  - **The gate on the bite:** `make conformance-h264` 678 matched / 0 / 0 in 10 minutes (trace 103, fftrace 205,
+    refs 129, decode 206, gen 35); make test 69 suites, 44,419 assertions; fuzz 7,442; version / dup / build / lint /
+    fmt / vet exit 0. Mutation: 58 mutants, 51 killed, 7 equivalent (two under 4:2:0's four chroma DC coefficients,
+    five under record invariants: a PCM or uncoded neighbour's counts and modes are 0, only Intra_16x16 sets the
+    luma DC flag).
+
 ## [0.9.1] - 2026-12-16
 
 **H.264: Constrained Baseline decodes.** P pictures with their reference pictures: the P macroblock layer, reference

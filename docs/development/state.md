@@ -2024,7 +2024,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (63 `[lib]` modules, in `[lib]` dependency order)
+## Source (64 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2081,7 +2081,8 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h264_ps.cyr` | `h264_` | SPS (7.3.2.1.1) and PPS (7.3.2.2) in full, every branch: the High fields with their scaling lists kept as coded, all three POC types, VUI with HRD (Annex E), the slice group map syntax, the High tail by `more_rbsp_data()`; faithful, not scoped (crop math, the 16384 cap) |
 | `src/h264_slice.cyr` | `h264_` (`h264_ps_store_*` / `h264_sh_*`) | the parameter-set store (7.4.1.2.1) and `slice_header()` (7.3.3) in full: list modification, the weight table with its inferred weights, reference marking, every 7.4.3 range (0.9.0) |
 | `src/h264_cavlc.cyr` | `h264_` (`h264_cavlc_*`) | CAVLC (9.2): `residual_block_cavlc()` with its refusals, the me(v) `coded_block_pattern` map; tables generated from the spec's text by `scripts/refs/h264_cavlc_ref.py --emit` (0.9.0 bite 2) |
-| `src/h264_mb.cyr` | `h264_` (`h264_pic_*` / `h264_mb_*`) | `slice_data()` of CAVLC I and P slices and `macroblock_layer()` (I_NxN 4x4, Intra_16x16, I_PCM; P_Skip, the P_L0 partitions, P_8x8 / P_8x8ref0 with list 0's reference indices and mvds): neighbours, nC, Intra4x4PredMode (with constrained intra prediction), QP, motion vectors (8.4.1); the picture's macroblock records and coefficient scratch (0.9.0 bite 2; P slices 0.9.1 bites 1 and 3) |
+| `src/h264_cabac.cyr` | `h264_` (`h264_cabac_*`) | CABAC (9.3): the context variables' initialisation (9.3.1.1), the arithmetic decoding engine (9.3.1.2, 9.3.3.2: DecodeDecision / Bypass / Terminate, one bit at a time), the binarizations whose contexts need no neighbour (an Intra mb_type, mb_qp_delta, intra_chroma_pred_mode, the Intra_4x4 mode pair, end_of_slice_flag) and `residual_block_cabac()`; tables generated from the spec by `scripts/refs/h264_cabac_ref.py`, checked against ffmpeg's (0.9.2 bite 1) |
+| `src/h264_mb.cyr` | `h264_` (`h264_pic_*` / `h264_mb_*` / `h264_mbc_*`) | `slice_data()` of CAVLC I and P slices and CABAC I slices (CABAC's ctxIdxInc from the neighbours, 9.3.3.1.1: 0.9.2 bite 1) and `macroblock_layer()` (I_NxN 4x4, Intra_16x16, I_PCM; P_Skip, the P_L0 partitions, P_8x8 / P_8x8ref0 with list 0's reference indices and mvds): neighbours, nC, Intra4x4PredMode (with constrained intra prediction), QP, motion vectors (8.4.1); the picture's macroblock records and coefficient scratch (0.9.0 bite 2; P slices 0.9.1 bites 1 and 3) |
 | `src/h264_recon.cyr` | `h264_` (`h264_recon_*` / `h264_rc_*`) | reconstruction of one macroblock: Intra_4x4 / Intra_16x16 / chroma prediction (8.3, with constrained intra prediction), I_PCM, inter prediction (8.4.2.2: quarter-sample luma, eighth-sample chroma, list 0), the inverse zig-zag, QPC, flat LevelScale4x4, the DC transforms and the residual scaling and 4x4 transform (8.5), Clip1 into the picture (0.9.0 bite 3; inter 0.9.1 bite 3) |
 | `src/h264_deblock.cyr` | `h264_` (`h264_deblock_*` / `h264_db_*`) | the deblocking filter of a picture (8.7): the edge loop with disable_deblocking_filter_idc 0 / 1 / 2, bS per segment (4 / 3 intra; 2 coefficients, 1 references or vectors, 0 for P), the thresholds of Tables 8-16 / 8-17, the bS < 4 and bS 4 filters (0.9.0 bite 4; inter edges 0.9.1 bite 3) |
 | `src/h264_dpb.cyr` | `h264_` (`h264_dpb_*`) | the decoded picture buffer: picture order count of all three types with mmco 5 (8.2.1); reference marking (8.2.5: sliding window, mmco 1-6, long-term, the gaps in frame_num and their "non-existing" frames); RefPicList0 of P slices (8.2.4); C.4's output-order DPB (Max( 1, max_dec_frame_buffering ) buffers counting references, bumping, direct output, `no_output_of_prior_pics_flag`); cropped DrFrame views from a DrFramePool; after a stopped decode, only the pictures `max_num_reorder_frames` proves in place (the conformance driver's best effort aside) (0.9.0; references 0.9.1 bite 2) |
@@ -2092,7 +2093,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 63 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 64 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2345,11 +2346,16 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >
 > **NOW: 0.9.2, Main** (roadmap § 0.9.x). 0.9.1 is cut (2026-12-16; see the CHANGELOG and the Version block):
 > Constrained Baseline decodes, every in-scope Baseline vector bit-exact to JM, every frame, the reference pictures
-> held to a port and ffmpeg. 0.9.2's work, per the roadmap: CABAC (9.3: the arithmetic decoder, context
-> initialisation, every binarization), B slices (direct spatial / temporal, RefPicList1, bi-prediction, the B
-> partitions and sub-partitions), weighted prediction (explicit and implicit), and the Main vectors' bS / deblocking
-> follow-ons. Plan its bites from the roadmap row first (the user's budget is about a dozen batches for the whole
-> arc, two dozen at most; 0.9.0 and 0.9.1 are two). Known limits carried forward: inter prediction is slow (3.4 s
+> held to a port and ffmpeg. 0.9.2's target is the 39 in-scope Main / Extended vectors of AVCv1 (the 22 FRExt
+> vectors not-yet also need the 8x8 transform: 0.9.3). Its bites: **1** CABAC and I slices (DONE: new module
+> `src/h264_cabac.cyr`, its tables generated by `scripts/refs/h264_cabac_ref.py` from the spec and checked against
+> ffmpeg's; the 9 CABAC intra vectors bit-exact every frame; crafted streams from the spec-literal encoder
+> `scripts/refs/h264_cabac_enc_ref.py`); **2** CABAC P slices (mb_skip_flag, the P mb_type / sub_mb_type prefixes,
+> ref_idx and mvd contexts) and explicit weighted P prediction (CVWP1 / 5, CAWP1 / 5, CABA2 / 3, CANL2 / 3); **3** B
+> slices parsed (Tables 7-14 / 7-18, RefPicList1 8.2.4.2.3 / .4, both coders); **4** B pictures decode (direct
+> spatial and temporal 8.4.1.2 with the co-located picture's motion, bi-prediction, implicit and explicit weights,
+> B's bS); **5** the cut. The user's budget is about a dozen batches for the whole arc, two dozen at most; 0.9.0
+> and 0.9.1 are two. Known limits carried forward: inter prediction is slow (3.4 s
 > for 30 P frames of 640 x 368, ffmpeg 0.08 s; roadmap § 0.9.3); the DPB's size is a policy (max_dec_frame_buffering
 > as JM; `src/h264_dpb.cyr` h264_dpb_size_of says what it changes); POC types 1 and 2 with non-reference pictures are
 > held by unit tests only (no decodable vector or generated case has them, and openh264 outputs such a stream in

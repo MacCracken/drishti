@@ -38,6 +38,8 @@
 #   +88 constrained_intra_pred_flag (its PPS)
 #   +96 RefPicList0 of the slice (h264_pic_set_refs: per entry the reference picture's id and DrFrame, 16 bytes; id
 #       -1 for "no reference picture"), 0 when the slice is parsed without one; +104 its length
+#   +112 the CABAC decoding engine (src/h264_cabac.cyr; made with the record, kept)
+#   +120 the engine while a CABAC slice is parsed, 0 under CAVLC (each element's reader follows it)
 # H264Mb (H264_MB_SIZE = 304 bytes), one per macroblock of the picture:
 #   +0  slice number, -1 until decoded in this picture (6.4.8 availability)
 #   +8  kind: H264_MB_I4X4 / H264_MB_I16X16 / H264_MB_PCM (Intra), H264_MB_P_SKIP / H264_MB_P (Inter)
@@ -58,6 +60,8 @@
 #   +208 mvL0 of each 4x4 block, x then y (8.4.1; the same layout; inside every level's range, A.3.1)
 #   +272 the id of the reference picture of each 8x8 quarter (i64 each; -1 when the slice had no list, 0.9.1
 #        bite 3: the conformance driver's trace mode)
+#   +304 CABAC's flags (0.9.2): bit 0 the coded_block_flag of the Intra16x16DCLevel block, bits 1 and 2 of the Cb
+#        and Cr DC blocks, bit 3 mb_qp_delta != 0 (9.3.3.1.1.5, 9.3.3.1.1.9)
 # H264MbCoef (H264_COEF_SIZE bytes, i64 each): the macroblock just parsed —
 #   +0     luma[ 16 ][ 16 ]: LumaLevel4x4, or Intra16x16ACLevel in [ 0..14 ]
 #   +2048  Intra16x16DCLevel[ 16 ]
@@ -71,18 +75,21 @@ enum H264MbConst {
     H264_MB_PCM    = 3;
     H264_MB_P_SKIP = 4;
     H264_MB_P      = 5;       # P_L0_16x16, P_L0_L0_16x8, P_L0_L0_8x16, P_8x8, P_8x8ref0 (mb_type 0..4)
-    H264_PIC_SIZE  = 112;     # bytes
+    H264_PIC_SIZE  = 128;     # bytes
     H264_PIC_CLS   = 72;
     H264_PIC_NREF  = 80;
     H264_PIC_CIP   = 88;
     H264_PIC_REFS  = 96;
     H264_PIC_NREFS = 104;
-    H264_MB_SIZE   = 304;     # bytes
+    H264_PIC_CAB   = 112;
+    H264_PIC_CABON = 120;
+    H264_MB_SIZE   = 312;     # bytes
     H264_MB_REF    = 136;
     H264_MB_SUB    = 140;
     H264_MB_MVD    = 144;
     H264_MB_MV     = 208;
     H264_MB_REFPIC = 272;
+    H264_MB_CABAC  = 304;
     H264_MB_DB_IDC  = 112;
     H264_MB_DB_OFFA = 120;
     H264_MB_DB_OFFB = 128;
@@ -105,6 +112,9 @@ fn h264_pic_new(): i64 {
     var c = dr_alloc_keep(H264_COEF_SIZE);
     if (c == 0) { return 0; }
     store64(p + 40, c);
+    var cab = h264_cabac_new();
+    if (cab == 0) { return 0; }
+    store64(p + H264_PIC_CAB, cab);
     return p;
 }
 
@@ -293,6 +303,214 @@ fn h264_mb_nc(p, addr, blk, plane, slice): i64 {
 }
 
 # ================================================================
+# CABAC: the ctxIdxInc its neighbours decide (9.3.3.1.1), frames without MBAFF
+# ================================================================
+
+# The engine of the slice being parsed, or 0 under CAVLC.
+fn h264_mb_cab(p): i64 { return load64(p + H264_PIC_CABON); }
+
+# 9.3.3.1.1.3, ctxIdxOffset 3 (an I slice's mb_type): condTermFlagN 0 when mbAddrN is not available or is I_NxN.
+fn h264_mbc_type_inc(p, addr, slice): i64 {
+    var inc = 0;
+    var which = 0;
+    while (which < 2) {
+        var n = h264_mb_neighbour(p, addr, which, slice);
+        if ((n >= 0) && (load64(h264_pic_mb(p, n) + 8) != H264_MB_I4X4)) { inc = inc + 1; }
+        which = which + 1;
+    }
+    return inc;
+}
+
+# 9.3.3.1.1.8, intra_chroma_pred_mode: condTermFlagN 0 when mbAddrN is not available, Inter, I_PCM, or its
+# intra_chroma_pred_mode is 0.
+fn h264_mbc_chroma_inc(p, addr, slice): i64 {
+    var inc = 0;
+    var which = 0;
+    while (which < 2) {
+        var n = h264_mb_neighbour(p, addr, which, slice);
+        if (n >= 0) {
+            var mb = h264_pic_mb(p, n);
+            if ((h264_mb_is_inter(mb) == 0) && (load64(mb + 8) != H264_MB_PCM) && (load64(mb + 56) != 0)) {
+                inc = inc + 1;
+            }
+        }
+        which = which + 1;
+    }
+    return inc;
+}
+
+# 9.3.3.1.1.5, mb_qp_delta: 1 unless prevMbAddr (the macroblock before in decoding order: addr - 1 in the same slice,
+# one slice group and no MBAFF) is not available, P_Skip, I_PCM, codes no coefficient and is not Intra_16x16, or
+# has mb_qp_delta 0.
+fn h264_mbc_qpd_inc(p, addr, slice): i64 {
+    if (addr == 0) { return 0; }
+    var mb = h264_pic_mb(p, addr - 1);
+    if (load64(mb) != slice) { return 0; }
+    var k = load64(mb + 8);
+    if ((k == H264_MB_P_SKIP) || (k == H264_MB_PCM)) { return 0; }
+    if ((k != H264_MB_I16X16) && (load64(mb + 24) == 0) && (load64(mb + 32) == 0)) { return 0; }
+    if ((load64(mb + H264_MB_CABAC) & 8) == 0) { return 0; }
+    return 1;
+}
+
+# 9.3.3.1.1.4 for a neighbouring macroblock n (-1 not available) and its 8x8 block b: condTermFlagN 0 when n is
+# not available, I_PCM, or (not P_Skip and) codes the block (CodedBlockPatternLuma bit b); else 1.
+fn h264_mbc_cbp_nb(p, n, b): i64 {
+    if (n < 0) { return 0; }
+    var mb = h264_pic_mb(p, n);
+    var k = load64(mb + 8);
+    if (k == H264_MB_PCM) { return 0; }
+    if ((k != H264_MB_P_SKIP) && (((load64(mb + 24) >> b) & 1) != 0)) { return 0; }
+    return 1;
+}
+
+# 9.3.3.1.1.4, coded_block_pattern's prefix bin b8 (luma8x8BlkIdx; 6.4.11.2's neighbours): A is block b8 - 1 of the
+# current macroblock for b8 1, 3 (its prior bin in `cur`), else block b8 + 1 of the macroblock to the left; B is
+# b8 - 2 of the current one for b8 2, 3, else b8 + 2 of the one above. ctxIdxInc condTermFlagA + 2 condTermFlagB.
+fn h264_mbc_cbp_luma_inc(p, addr, slice, b8, cur): i64 {
+    var inc = 0;
+    if ((b8 & 1) != 0) {
+        if (((cur >> (b8 - 1)) & 1) == 0) { inc = 1; }
+    } else {
+        inc = h264_mbc_cbp_nb(p, h264_mb_neighbour(p, addr, 0, slice), b8 + 1);
+    }
+    if ((b8 & 2) != 0) {
+        if (((cur >> (b8 - 2)) & 1) == 0) { inc = inc + 2; }
+    } else {
+        inc = inc + (2 * h264_mbc_cbp_nb(p, h264_mb_neighbour(p, addr, 1, slice), b8 + 2));
+    }
+    return inc;
+}
+
+# 9.3.3.1.1.4, coded_block_pattern's suffix bin `bin`: condTermFlagN 1 when mbAddrN is I_PCM; 0 when it is not
+# available or P_Skip, or (bin 0) its CodedBlockPatternChroma is 0, or (bin 1) not 2; else 1.
+fn h264_mbc_cbp_chroma_inc(p, addr, slice, bin): i64 {
+    var inc = 0;
+    var which = 0;
+    while (which < 2) {
+        var n = h264_mb_neighbour(p, addr, which, slice);
+        var t = 0;
+        if (n >= 0) {
+            var mb = h264_pic_mb(p, n);
+            var k = load64(mb + 8);
+            var cc = load64(mb + 32);
+            if (k == H264_MB_PCM) {
+                t = 1;
+            } else {
+                if ((k != H264_MB_P_SKIP) && (((bin == 0) && (cc != 0)) || ((bin == 1) && (cc == 2)))) { t = 1; }
+            }
+        }
+        inc = inc + (t * (which + 1));
+        which = which + 1;
+    }
+    if (bin == 1) { inc = inc + 4; }
+    return inc;
+}
+
+# coded_block_pattern under CABAC (9.3.2.6: the FL prefix, CodedBlockPatternLuma, its bin k luma8x8BlkIdx k; the TU
+# suffix of cMax 2, CodedBlockPatternChroma) into the record. Traced as JM prints it, luma + 16 * chroma.
+fn h264_mbc_cbp(p, cab, addr, slice, mb): i64 {
+    var br = h264_cabac_reader(cab);
+    var pos = dr_br_bit_pos(br);
+    var luma = 0;
+    var b8 = 0;
+    while (b8 < 4) {
+        var bin = h264_cabac_decision(cab, 73 + h264_mbc_cbp_luma_inc(p, addr, slice, b8, luma));
+        luma = luma | (bin << b8);
+        b8 = b8 + 1;
+    }
+    var chroma = 0;
+    if (h264_cabac_decision(cab, 77 + h264_mbc_cbp_chroma_inc(p, addr, slice, 0)) != 0) {
+        chroma = 1 + h264_cabac_decision(cab, 77 + h264_mbc_cbp_chroma_inc(p, addr, slice, 1));
+    }
+    if (H264_TR_ON != 0) { h264_tr_emit(H264_TR_BASE + pos, "coded_block_pattern", luma + (16 * chroma)); }
+    store64(mb + 24, luma);
+    store64(mb + 32, chroma);
+    return dr_br_err(br);
+}
+
+# 9.3.3.1.1.9's condTermFlagN, for a neighbouring macroblock n (-1 not available), whether its transform block
+# transBlockN is available, and that block's coded_block_flag: 1 for n not available and the current macroblock
+# Intra (`intra`), 0 for it Inter; 1 for an I_PCM n; 0 for no transBlockN; else the flag.
+fn h264_mbc_cbf_term(p, n, avail, flag, intra): i64 {
+    if (n < 0) { return intra; }
+    if (load64(h264_pic_mb(p, n) + 8) == H264_MB_PCM) { return 1; }
+    if (avail == 0) { return 0; }
+    return flag;
+}
+
+# 1 when macroblock n codes transform blocks: available, neither P_Skip nor I_PCM.
+fn h264_mbc_codes(p, n): i64 {
+    if (n < 0) { return 0; }
+    var k = load64(h264_pic_mb(p, n) + 8);
+    if ((k == H264_MB_P_SKIP) || (k == H264_MB_PCM)) { return 0; }
+    return 1;
+}
+
+# 9.3.3.1.1.9, coded_block_flag's ctxIdxInc for ctxBlockCat `cat` (0 Intra16x16DC; 1, 2 the luma 4x4 block `blk`; 3
+# the chroma DC block of component `c`; 4 its chroma 4x4 block `blk`) of the macroblock `addr`: condTermFlagA + 2
+# condTermFlagB. The current macroblock's own earlier blocks count (6.4.11.4 and 6.4.11.5 can name it).
+fn h264_mbc_cbf_inc(p, addr, slice, cat, blk, c): i64 {
+    var intra = 1 - h264_mb_is_inter(h264_pic_mb(p, addr));
+    var inc = 0;
+    var which = 0;
+    while (which < 2) {
+        var n = 0 - 1;
+        var avail = 0;
+        var flag = 0;
+        if ((cat == 0) || (cat == 3)) {
+            n = h264_mb_neighbour(p, addr, which, slice);
+            if (n >= 0) {
+                var mb = h264_pic_mb(p, n);
+                if (cat == 0) {
+                    avail = load64(mb + 8) == H264_MB_I16X16;
+                    flag = load64(mb + H264_MB_CABAC) & 1;
+                } else {
+                    avail = h264_mbc_codes(p, n) && (load64(mb + 32) != 0);
+                    flag = (load64(mb + H264_MB_CABAC) >> (1 + c)) & 1;
+                }
+            }
+        } else {
+            var bn = 0;
+            if (cat == 4) {
+                bn = h264_mb_nb_chroma(p, addr, blk, which, slice, &n);
+                if (n >= 0) {
+                    var mc = h264_pic_mb(p, n);
+                    avail = h264_mbc_codes(p, n) && (load64(mc + 32) == 2);
+                    flag = load8(mc + 96 + (c * 4) + bn) != 0;
+                }
+            } else {
+                bn = h264_mb_nb_luma(p, addr, blk, which, slice, &n);
+                if (n >= 0) {
+                    var ml = h264_pic_mb(p, n);
+                    avail = h264_mbc_codes(p, n) && (((load64(ml + 24) >> (bn >> 2)) & 1) != 0);
+                    flag = load8(ml + 80 + bn) != 0;
+                }
+            }
+        }
+        inc = inc + ((which + 1) * h264_mbc_cbf_term(p, n, avail, flag, intra));
+        which = which + 1;
+    }
+    return inc;
+}
+
+# One residual block of macroblock `addr` from either entropy coder: ctxBlockCat `cat` (as 9.3.3.1.3 numbers the
+# blocks; under CAVLC it picks nC: Intra16x16DC from luma block 0's neighbours, a luma block its own, chroma DC -1, a
+# chroma 4x4 block its component's), block `blk`, chroma component `c`, the list bounds, into `coeff`; *out_n the
+# block's TotalCoeff (CAVLC) or number of non-zero levels (CABAC).
+fn h264_mb_block(p, br, addr, slice, cat, blk, c, start_idx, end_idx, max_num, coeff, out_n): i64 {
+    var cab = load64(p + H264_PIC_CABON);
+    if (cab != 0) {
+        var inc = h264_mbc_cbf_inc(p, addr, slice, cat, blk, c);
+        return h264_cabac_block(cab, cat, inc, start_idx, end_idx, max_num, coeff, out_n);
+    }
+    var nc = 0 - 1;
+    if ((cat == 0) || (cat == 1) || (cat == 2)) { nc = h264_mb_nc(p, addr, blk, 0, slice); }
+    if (cat == 4) { nc = h264_mb_nc(p, addr, blk, c + 1, slice); }
+    return h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_n);
+}
+
+# ================================================================
 # mb_pred() for Intra_4x4, with Intra4x4PredMode (8.3.1.1)
 # ================================================================
 
@@ -313,9 +531,16 @@ fn h264_mb_pred_mode_n(p, n_mb, n_blk, dc_flag): i64 {
 fn h264_mb_intra4x4(p, br, addr, slice, mb): i64 {
     var blk = 0;
     while (blk < 16) {
-        var flag = h264_tr_flag(br, "prev_intra4x4_pred_mode_flag");
+        var cab = load64(p + H264_PIC_CABON);
+        var flag = 0;
         var rem = 0;
-        if (flag == 0) { rem = h264_tr_u(br, 3, "rem_intra4x4_pred_mode"); }
+        if (cab != 0) {
+            flag = h264_cabac_prev_flag(cab);
+            if (flag == 0) { rem = h264_cabac_rem4x4(cab); }
+        } else {
+            flag = h264_tr_flag(br, "prev_intra4x4_pred_mode_flag");
+            if (flag == 0) { rem = h264_tr_u(br, 3, "rem_intra4x4_pred_mode"); }
+        }
         var e = dr_br_err(br);
         if (e != DR_OK) { return e; }
         var ma = 0;
@@ -366,10 +591,13 @@ fn h264_mb_residual(p, br, addr, slice, mb, kind): i64 {
     i = 0;
     while (i < 8) { store8(mb + 96 + i, 0); i = i + 1; }
     dr_fill(co, 0, H264_COEF_PCMY);
+    var flags = load64(mb + H264_MB_CABAC) & 8;   # the DC blocks' flags are this residual's
+    store64(mb + H264_MB_CABAC, flags);
     if (kind == H264_MB_I16X16) {
-        # Intra16x16DCLevel, nC from luma block 0's neighbours (9.2.1 step 1)
-        rc = h264_cavlc_block(br, h264_mb_nc(p, addr, 0, 0, slice), 0, 15, 16, co + H264_COEF_DC, &tc);
+        # Intra16x16DCLevel (ctxBlockCat 0)
+        rc = h264_mb_block(p, br, addr, slice, 0, 0, 0, 0, 15, 16, co + H264_COEF_DC, &tc);
         if (rc != DR_OK) { return rc; }
+        if (tc != 0) { store64(mb + H264_MB_CABAC, load64(mb + H264_MB_CABAC) | 1); }
     }
     var i8 = 0;
     while (i8 < 4) {
@@ -377,11 +605,12 @@ fn h264_mb_residual(p, br, addr, slice, mb, kind): i64 {
         while (i4 < 4) {
             var blk = (i8 * 4) + i4;
             if ((cbp_l & (1 << i8)) != 0) {
-                var nc = h264_mb_nc(p, addr, blk, 0, slice);
                 if (kind == H264_MB_I16X16) {
-                    rc = h264_cavlc_block(br, nc, 0, 14, 15, co + (blk * 128), &tc);
+                    # Intra16x16ACLevel (ctxBlockCat 1): Max( 0, startIdx - 1 ), endIdx - 1, 15
+                    rc = h264_mb_block(p, br, addr, slice, 1, blk, 0, 0, 14, 15, co + (blk * 128), &tc);
                 } else {
-                    rc = h264_cavlc_block(br, nc, 0, 15, 16, co + (blk * 128), &tc);
+                    # LumaLevel4x4 (ctxBlockCat 2)
+                    rc = h264_mb_block(p, br, addr, slice, 2, blk, 0, 0, 15, 16, co + (blk * 128), &tc);
                 }
                 if (rc != DR_OK) { return rc; }
                 store8(mb + 80 + blk, tc);
@@ -390,12 +619,13 @@ fn h264_mb_residual(p, br, addr, slice, mb, kind): i64 {
         }
         i8 = i8 + 1;
     }
-    # chroma (4:2:0: NumC8x8 = 1): both DC blocks, then the AC blocks of Cb, then of Cr
+    # chroma (4:2:0: NumC8x8 = 1): both DC blocks (ctxBlockCat 3), then the AC blocks of Cb, then of Cr (4)
     var c = 0;
     if ((cbp_c & 3) != 0) {
         while (c < 2) {
-            rc = h264_cavlc_block(br, 0 - 1, 0, 3, 4, co + H264_COEF_CDC + (c * 32), &tc);
+            rc = h264_mb_block(p, br, addr, slice, 3, 0, c, 0, 3, 4, co + H264_COEF_CDC + (c * 32), &tc);
             if (rc != DR_OK) { return rc; }
+            if (tc != 0) { store64(mb + H264_MB_CABAC, load64(mb + H264_MB_CABAC) | (2 << c)); }
             c = c + 1;
         }
     }
@@ -404,8 +634,8 @@ fn h264_mb_residual(p, br, addr, slice, mb, kind): i64 {
         while (c < 2) {
             var b4 = 0;
             while (b4 < 4) {
-                var ncc = h264_mb_nc(p, addr, b4, c + 1, slice);
-                rc = h264_cavlc_block(br, ncc, 0, 14, 15, co + H264_COEF_CAC + (((c * 4) + b4) * 128), &tc);
+                var dst = co + H264_COEF_CAC + (((c * 4) + b4) * 128);
+                rc = h264_mb_block(p, br, addr, slice, 4, b4, c, 0, 14, 15, dst, &tc);
                 if (rc != DR_OK) { return rc; }
                 store8(mb + 96 + (c * 4) + b4, tc);
                 b4 = b4 + 1;
@@ -610,8 +840,16 @@ fn h264_mb_parse_sym(p, br, addr, slice, qp_pred, out_qp): i64 {
     store64(out_qp, qp_pred);
     store64(mb + 40, qp_pred);
     var mbt = 0;
-    var rc = h264_tr_ue(br, "mb_type", &mbt);
-    if (rc != DR_OK) { return rc; }
+    var rc = DR_OK;
+    var cab = load64(p + H264_PIC_CABON);
+    if (cab != 0) {
+        # an I slice's (P slices under CABAC: 0.9.2 bite 2)
+        mbt = h264_cabac_mb_type_i(cab, 3, h264_mbc_type_inc(p, addr, slice));
+        if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    } else {
+        rc = h264_tr_ue(br, "mb_type", &mbt);
+        if (rc != DR_OK) { return rc; }
+    }
     store64(mb + 16, mbt);
     var it = mbt;   # the Intra mb_type of Table 7-11
     if (load64(p + H264_PIC_CLS) == H264_SLICE_P) {
@@ -639,7 +877,10 @@ fn h264_mb_parse_sym(p, br, addr, slice, qp_pred, out_qp): i64 {
             store64(co + H264_COEF_PCMC + (i * 8), h264_tr_u(br, 8, "pcm_sample_chroma"));
             i = i + 1;
         }
-        return dr_br_err(br);
+        if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+        # under CABAC the engine starts again after the samples (9.3.1.2)
+        if (cab != 0) { return h264_cabac_init_engine(cab, br); }
+        return DR_OK;
     }
     var kind = H264_MB_I4X4;
     if (it > 0) {
@@ -655,12 +896,21 @@ fn h264_mb_parse_sym(p, br, addr, slice, qp_pred, out_qp): i64 {
         if (rc != DR_OK) { return rc; }
     }
     var cm = 0;
-    rc = h264_tr_ue(br, "intra_chroma_pred_mode", &cm);
-    if (rc != DR_OK) { return rc; }
+    if (cab != 0) {
+        cm = h264_cabac_chroma_mode(cab, h264_mbc_chroma_inc(p, addr, slice));
+        if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    } else {
+        rc = h264_tr_ue(br, "intra_chroma_pred_mode", &cm);
+        if (rc != DR_OK) { return rc; }
+    }
     if (cm > 3) { return H264_ERR_BAD_MB; }
     store64(mb + 56, cm);
     if (kind == H264_MB_I4X4) {
-        rc = h264_mb_cbp(br, mb, 1);
+        if (cab != 0) {
+            rc = h264_mbc_cbp(p, cab, addr, slice, mb);
+        } else {
+            rc = h264_mb_cbp(br, mb, 1);
+        }
         if (rc != DR_OK) { return rc; }
     }
     return h264_mb_qp_residual(p, br, addr, slice, mb, kind, qp_pred, out_qp);
@@ -684,7 +934,14 @@ fn h264_mb_cbp(br, mb, intra): i64 {
 fn h264_mb_qp_residual(p, br, addr, slice, mb, kind, qp_pred, out_qp): i64 {
     if ((load64(mb + 24) > 0) || (load64(mb + 32) > 0) || (kind == H264_MB_I16X16)) {
         var dqp = 0;
-        var rc = h264_tr_se(br, "mb_qp_delta", &dqp);
+        var rc = DR_OK;
+        var cab = load64(p + H264_PIC_CABON);
+        if (cab != 0) {
+            rc = h264_cabac_mb_qp_delta(cab, h264_mbc_qpd_inc(p, addr, slice), &dqp);
+            if (dqp != 0) { store64(mb + H264_MB_CABAC, load64(mb + H264_MB_CABAC) | 8); }
+        } else {
+            rc = h264_tr_se(br, "mb_qp_delta", &dqp);
+        }
         if (rc != DR_OK) { return rc; }
         # 7.4.5: -( 26 + QpBdOffsetY / 2 ) .. 25 + QpBdOffsetY / 2, QpBdOffsetY 0 at 8 bits
         if ((dqp < (0 - 26)) || (dqp > 25)) { return H264_ERR_BAD_MB; }
@@ -858,7 +1115,8 @@ fn h264_mb_skip(p, addr, slice, qp): i64 {
 # transform, one slice group, a progressive 4:2:0 8-bit sequence.
 fn h264_mb_parseable(sps, pps, sh): i64 {
     if ((h264_sh_type(sh) != H264_SLICE_I) && (h264_sh_type(sh) != H264_SLICE_P)) { return 0; }
-    if (h264_pps_entropy_coding_mode(pps) != 0) { return 0; }
+    # CABAC: I slices (0.9.2 bite 1); P slices with bite 2
+    if ((h264_pps_entropy_coding_mode(pps) != 0) && (h264_sh_type(sh) != H264_SLICE_I)) { return 0; }
     if (h264_pps_transform_8x8_mode(pps) != 0) { return 0; }
     if (h264_pps_num_slice_groups_minus1(pps) != 0) { return 0; }
     if (h264_sps_frame_mbs_only(sps) == 0) { return 0; }
@@ -922,6 +1180,8 @@ fn h264_slice_data(p, br, pps, sh, rbsp, len): i64 {
     var stop = h264_rbsp_stop_pos(rbsp, len);
     var qp = h264_sh_qp(sh);
     var rc = DR_OK;
+    store64(p + H264_PIC_CABON, 0);
+    if (h264_pps_entropy_coding_mode(pps) != 0) { return h264_slice_data_cabac(p, br, sh, slice, stop); }
     var more = 1;
     while (more != 0) {
         if (cls == H264_SLICE_P) {
@@ -961,5 +1221,47 @@ fn h264_slice_data(p, br, pps, sh, rbsp, len): i64 {
         }
     }
     if (dr_br_bit_pos(br) != stop) { return H264_ERR_BAD_MB; }
+    return DR_OK;
+}
+
+# slice_data() under CABAC (7.3.4; an I slice, 0.9.2 bite 1): cabac_alignment_one_bit until byte aligned (each 1),
+# the contexts initialised for the slice type (9.3.1.1: an I slice's; a P slice's by its cabac_init_idc) at SliceQPY
+# and the engine started (9.3.1.2), then each macroblock followed by end_of_slice_flag (DecodeTerminate). The last
+# bit the engine reads, at an end_of_slice_flag of 1, is the rbsp_stop_one_bit (9.3.3.2.4), in every JVT vector;
+# x264's encoder flushes with a few bits of slack before its stop bit (x264_cabac_encode_flush), streams JM, ffmpeg
+# and openh264 decode, so what is refused (H264_ERR_BAD_MB) is an engine that read PAST the stop bit: slice data
+# running into the trailing bits. "# cabac" marks such a slice in the trace.
+fn h264_slice_data_cabac(p, br, sh, slice, stop): i64 {
+    while (dr_br_is_aligned(br) == 0) {
+        if (h264_tr_flag(br, "cabac_alignment_one_bit") != 1) {
+            if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+            return H264_ERR_BAD_MB;
+        }
+    }
+    var cab = load64(p + H264_PIC_CAB);
+    var t = 0;
+    if (h264_sh_type(sh) != H264_SLICE_I) { t = 1 + h264_sh_cabac_init_idc(sh); }
+    var rc = h264_cabac_start(cab, br, t, h264_sh_qp(sh));
+    if (rc != DR_OK) { return rc; }
+    if (H264_TR_ON != 0) { h264_tr_mark("# cabac"); }
+    store64(p + H264_PIC_CABON, cab);
+    var addr = h264_sh_first_mb(sh);
+    var qp = h264_sh_qp(sh);
+    var more = 1;
+    while (more != 0) {
+        rc = h264_slice_mb_free(p, addr);
+        if (rc != DR_OK) { return rc; }
+        if (H264_TR_ON != 0) { h264_tr_mark("# mb"); }
+        var nqp = 0;
+        rc = h264_mb_parse(p, br, addr, slice, qp, &nqp);
+        if (rc != DR_OK) { return rc; }
+        rc = h264_slice_mb_done(p, sh, addr, slice);
+        if (rc != DR_OK) { return rc; }
+        qp = nqp;
+        more = 1 - h264_cabac_end_of_slice(cab);
+        if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+        addr = addr + 1;
+    }
+    if (dr_br_bit_pos(br) > (stop + 1)) { return H264_ERR_BAD_MB; }
     return DR_OK;
 }

@@ -162,6 +162,22 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   with only the gap's last Max( max_num_ref_frames, 1 ) frames, as ffmpeg (h264_slice.c) does; JM infers every one.
   openh264's decoder departs from the spec on an I_PCM macroblock's chroma qPp with a chroma QP offset and on bS
   between slices with different lists: the gen harness's agreement rule cannot judge those, and no case has them.
+  0.9.2 bite 1 (CABAC) added 7.3.4's CABAC branch (cabac_alignment_one_bit, end_of_slice_flag), 7.3.5.3.3
+  (residual_block_cabac), 9.3.1.1 with Tables 9-11 .. 9-33 (m and n of ctxIdx 0..1023), 9.3.1.2, 9.3.2.1 - 9.3.2.7
+  (Tables 9-34 .. 9-36), 9.3.3.1.1.3 - .9, 9.3.3.1.2 (Table 9-41), 9.3.3.1.3 (Tables 9-40, 9-42), 9.3.3.2.1 -
+  9.3.3.2.4 (Tables 9-44, 9-45) and, for crafted test streams, the encoder of 9.3.4.1 - 9.3.4.5. The tables come
+  from the spec by `scripts/refs/h264_cabac_ref.py`: Tables 9-12 .. 9-17 from the PDF page by word position (their
+  narrow cells wrap "-46" as "-4" over "6", two cells in the text layer), Table 9-26's ctxIdx 541 printed "641" (a
+  typo on the page itself, a named erratum in the port), Table 9-33's header printing one "n" as "N". Second source:
+  **ffmpeg** `libavcodec/h264_cabac.c` (cabac_context_init_I / _PB) and `libavcodec/cabac.c` (ff_h264_cabac_tables,
+  rangeTabLPS as [ q ][ 2 * pStateIdx + valMPS ], 128 written as -128 in a uint8_t array), fetched from the FFmpeg
+  repository on 2026-12-16 for the cross-check only: 4,043 ( m, n ) pairs, rangeTabLPS and both transitions agree.
+  Known answers: JM's decoder traces (CABAC prints each element at the engine's bitstream pointer, mb_type after its
+  bin 0, which JM decodes as "intra_16x16_decision"); JM's output; x264 / openh264 Main encodes where ffmpeg and
+  openh264 agree; pictures crafted by `scripts/refs/h264_cabac_enc_ref.py`. **x264** flushes CABAC
+  (x264_cabac_encode_flush) with a few bits of slack before its stop bit, where 9.3.4.5's EncodeFlush ends on it and
+  every JVT slice does: JM, ffmpeg and openh264 accept it, so drishti refuses only a slice whose engine read past
+  the stop bit.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the
