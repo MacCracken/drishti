@@ -9,6 +9,49 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 **0.9.2's outcome:** every in-scope Main vector of the JVT suite (39: CABAC, B slices, weighted prediction, alone and
 together), and x264 / openh264 Main encodes, decode every frame bit-exact. Its bites, newest first:
 
+- **Bite 4b, weighted B prediction: CVWP2 and CVWP3 bit-exact to JM, every frame; every in-scope Main vector decodes.**
+  - **Implicit weights** (weighted_bipred_idc 2; 8.4.2.3, 8.4.3): a bi-predicted partition weighted by its OWN
+    pair — pic0 = RefPicList0[ refIdxL0 ], pic1 = RefPicList1[ refIdxL1 ] — w1 = DistScaleFactor >> 2 (an arithmetic
+    shift), w0 = 64 - w1, logWD 5, no offsets; 32 / 32 for equal order counts, a long-term picture on either side, or
+    DistScaleFactor >> 2 outside -64 .. 128; a single-list partition unweighted. DistScaleFactor (8-197, 8-198) is
+    now one function, temporal direct prediction's and the weights' (`h264_mv_dsf`), and each macroblock works its
+    quarters' weights out once.
+  - **Explicit weights** (weighted_bipred_idc 1): either list's entry of the slice's pred_weight_table for a
+    single-list partition (8-274, 8-275), both for a bi-predicted one (8-276: ( ( v0 w0 + v1 w1 + 2^logWD ) >>
+    ( logWD + 1 ) ) + ( ( o0 + o1 + 1 ) >> 1 ), arithmetic shifts). One function (`h264_rc_weigh`) weighs every inter
+    sample, luma and chroma, P and B; weighted B is no longer refused.
+  - **ffmpeg departs from the spec in temporal direct prediction** where the co-located picture's slices have list
+    0s of different lengths: it keeps one list per picture, the last slice's (`h264_direct.c`
+    ff_h264_direct_ref_list_init, `ref_poc`), and maps a reference it cannot find there to index 0 (fill_colmap,
+    "bogus; fills in for missing frames"), where 8.4.1.2.3 maps the picture the co-located block's own slice
+    referred to. Found on a crafted explicitly weighted B picture (the weights made the wrong reference show in
+    chroma; its luma clipped to 0 either way): ffmpeg alone, the Vulkan decoder and drishti agreeing, and no single
+    change of vector, reference or weight entry reproducing ffmpeg until its source was read. The same per-picture
+    store, written only before `setup_finished`, is bite 4a's frame-threading departure. JM, which would settle such
+    cases directly, could not be built here.
+  - **The crafted B pictures:** `h264_cabac_enc_ref.py` writes weighted_bipred_idc and, for 1, pred_weight_table()
+    for both lists (denominators 0 .. 6 and coded weights within ±64, so every pair obeys 8-298). craft-b-w1
+    (explicit, list 1's weights coded — no JVT vector in scope codes one) and craft-b-w2 (implicit, four references:
+    pairs at every distance, the 32 / 32 fallbacks) are held to the YUV ffmpeg and the Vulkan decoder agree on;
+    craft-b-w1-split (the departure above, kept on purpose: per-slice MapColToList0 at the decoder level) to the
+    Vulkan decoder's.
+  - **Tests:** `tests/h264_mb.tcyr` the 17 implicit weight cases of `scripts/refs/h264_inter_ref.py --implicit` (the
+    current picture between, beside and past its references, negative weights, both fallback ranges, equal order
+    counts, either side long-term, clipped tb and td) and a partition's own list-1 entry, not RefPicList1[ 0 ];
+    `tests/h264_recon.tcyr` the bi-predicted weighted sample over every pair 0..255 for 14 cases of `--wp2`, the
+    choice of entries by list and component, and an implicitly weighted macroblock (101, not the default 102);
+    `tests/h264_dec.tcyr` the three crafted weighted B pictures and an implicit B picture over one reference
+    (32 / 32); x264's implicit weighted B under CABAC (b-pyramid) and under CAVLC beside weighted P over a fade, as
+    generated cases.
+  - **Mutation:** 24 mutants over the bite's code, all killed by the unit suites. Two lived through the first run:
+    dropping either long-term test of the implicit weights, because the port's long-term cases sat at a pair whose
+    computed weight is 32 anyway; the cases moved to a pair whose weight is 16. An identity mutant opened the run and
+    survived the suites and the gate's 35 cases; the canary (8-276's rounding) died.
+  - **The gate on the bite:** `make conformance-h264` 690 matched / 0 / 0 (trace 103, fftrace 205, refs 129, decode
+    206 — CVWP2 / CVWP3 `all`, 79 vectors every frame, the in-scope vectors left the 22 FRExt ones that need the 8x8
+    transform — gen 47); make test 69 suites, 44,614 assertions; fuzz 7,442; version / dup / build / lint / fmt / vet
+    exit 0.
+
 - **Bite 4a, B pictures decode: every unweighted B vector of the corpus bit-exact to JM, every frame.**
   - **Direct prediction** (`src/h264_mb.cyr`, 8.4.1.2): the co-located 4x4 block in RefPicList1[ 0 ] (8.4.1.2.1,
     Table 8-8's frame row; with direct_8x8_inference_flag the corner block 5 * mbPartIdx of each quarter), its

@@ -12,6 +12,8 @@ must show): 48 x 32 luma and 24 x 16 Cb, Cr, from x = ( x * 1103515245 + 12345 )
 Usage: h264_inter_ref.py --answers   (print the known answers as Cyrius calls)
        h264_inter_ref.py --wp        (8.4.2.3.2's explicit weighting, one list)
        h264_inter_ref.py --temporal  (8.4.1.2.3's temporal direct vectors, frames; 0.9.2 bite 4)
+       h264_inter_ref.py --implicit  (8.4.3's implicit weights, frames; 0.9.2 bite 4b)
+       h264_inter_ref.py --wp2       (8-276: a bi-predicted sample under explicit or implicit weights; bite 4b)
        h264_inter_ref.py --check     (self-checks)
 """
 import sys
@@ -240,7 +242,72 @@ def temporal_answers():
     return out
 
 
+def implicit_weights(currPicOrField, pic0, pic1, long0, long1):
+    """8.4.3 for implicitModeFlag 1 (weighted_bipred_idc 2, a bi-predicted partition) in a frame, given the
+    PicOrderCnt of the current picture, of pic0 = RefPicList0[ refIdxL0 ] and of pic1 = RefPicList1[ refIdxL1 ], and
+    whether each is long-term: ( w0C, w1C ) (logWDC 5, o0C = o1C = 0 by 8-277 - 8-279, for every component)."""
+    if DiffPicOrderCnt(pic1, pic0) == 0 or long0 or long1:
+        return (32, 32)   # (8-280), (8-281)
+    tb = Clip3(-128, 127, DiffPicOrderCnt(currPicOrField, pic0))   # (8-201)
+    td = Clip3(-128, 127, DiffPicOrderCnt(pic1, pic0))   # (8-202)
+    tx = div(16384 + Abs(div(td, 2)), td)   # (8-197)
+    DistScaleFactor = Clip3(-1024, 1023, (tb * tx + 32) >> 6)   # (8-198)
+    if (DistScaleFactor >> 2) < -64 or (DistScaleFactor >> 2) > 128:
+        return (32, 32)
+    return (64 - (DistScaleFactor >> 2), DistScaleFactor >> 2)   # (8-282), (8-283)
+
+
+def weighted_bi(p0, p1, w0, w1, o0, o1, logWD):
+    """(8-276) at 8 bits: Clip1( ( ( p0 * w0 + p1 * w1 + 2^logWD ) >> ( logWD + 1 ) ) + ( ( o0 + o1 + 1 ) >> 1 ) )."""
+    return Clip1Y(((p0 * w0 + p1 * w1 + (1 << logWD)) >> (logWD + 1)) + ((o0 + o1 + 1) >> 1))
+
+
+# ( current POC, pic0's, pic1's, pic0 long-term, pic1 long-term ): the current picture between them, both before it
+# (pic1 the nearer, then the farther), both after, a negative DistScaleFactor, DistScaleFactor >> 2 past 128 and below
+# -64 (32 / 32), equal order counts, each long-term (beside the same pair short-term, whose w1 is 16, not 32: the
+# mutation run of 0.9.2 bite 4b found the first long-term cases at a pair whose computed weight IS 32), td odd, tb and
+# td clipped
+IMPLICIT_CASES = [(2, 0, 4, 0, 0), (7, 6, 4, 0, 0), (7, 0, 6, 0, 0), (7, 4, 6, 0, 0), (7, 6, 0, 0, 0),
+                  (7, 0, 2, 0, 0), (1, 0, 3, 0, 0), (5, 8, 12, 0, 0), (9, 4, 2, 0, 0), (3, 3, 3, 0, 0),
+                  (2, 0, 8, 0, 0), (2, 0, 8, 1, 0), (2, 0, 8, 0, 1), (300, 0, 200, 0, 0), (-50, 100, -100, 0, 0), (4, 0, 9, 0, 0),
+                  (-3, 1, 2, 0, 0), (10, 9, 8, 0, 0)]
+
+# ( w0, w1, o0, o1, logWD ): implicit's ( 64 - w, w ) at logWD 5, explicit pairs at the ends of 8-298 (-128 and 128;
+# 127 at logWD 7), negative weights (the arithmetic shift), odd and negative offset sums ( o0 + o1 + 1 ) >> 1,
+# logWD 0 (2^0 added, >> 1) and 7, clipping at both ends
+WP2_CASES = [(32, 32, 0, 0, 5), (96, -32, 0, 0, 5), (-10, 74, 0, 0, 5), (128, 0, 0, 0, 6), (-20, 90, 0, 0, 6),
+             (64, 64, 0, 0, 6), (100, 27, -128, 127, 7), (-128, 0, 127, 127, 7), (1, 1, 0, 0, 0), (3, -2, 7, 0, 0),
+             (40, -7, -9, -4, 4), (13, 50, 127, 127, 2), (-50, 30, 100, 127, 5), (17, 17, 1, 0, 1)]
+
+
+def implicit_answers():
+    out = ['    # h264_inter_ref.py --implicit: ikat(cur poc, pic0 poc, pic1 poc, pic0 long-term, pic1 long-term, w0, w1)']
+    for c in IMPLICIT_CASES:
+        out.append('    ikat(%d, %d, %d, %d, %d, %d, %d);' % (c + implicit_weights(*c)))
+    return out
+
+
+def wp2_answers():
+    """w2kat( w0, w1, o0, o1, logWD, digest, at (0, 0), (255, 255), (200, 31) ): the digest over p0, p1 = 0..255 of
+    ( d * 31 + out + p0 + p1 ) mod 2^31, p0 outer."""
+    out = ['    # h264_inter_ref.py --wp2: w2kat(w0, w1, o0, o1, logWD, digest over p0, p1 0..255, at (0, 0), (255, 255),'
+           ' (200, 31))']
+    for (w0, w1, o0, o1, ld) in WP2_CASES:
+        d = 0
+        for a in range(256):
+            for b in range(256):
+                d = (d * 31 + weighted_bi(a, b, w0, w1, o0, o1, ld) + a + b) % 2147483648
+        out.append('    w2kat(%d, %d, %d, %d, %d, %d, %d, %d, %d);' % (
+            w0, w1, o0, o1, ld, d, weighted_bi(0, 0, w0, w1, o0, o1, ld), weighted_bi(255, 255, w0, w1, o0, o1, ld),
+            weighted_bi(200, 31, w0, w1, o0, o1, ld)))
+    return out
+
+
 def check():
+    # 8.4.3 by hand: current 7 between nothing, pic0 6, pic1 4: tb 1, td -2, tx -8192, DistScaleFactor -128 -> w1 -32
+    assert implicit_weights(7, 6, 4, 0, 0) == (96, -32)
+    # equal weights are the default prediction, ( a + b + 1 ) >> 1
+    assert all(weighted_bi(a, b, 32, 32, 0, 0, 5) == (a + b + 1) >> 1 for a in range(0, 256, 5) for b in range(256))
     # the worked examples of 8.4.1.2.3 by hand: tb 2, td 6 -> tx 2731, DistScaleFactor ( 5462 + 32 ) >> 6 = 85
     assert temporal(2, 0, 6, 0, (30, -18)) == ((10, -6), (-20, 12))
     assert div(-7, 4) == -1 and div(-7, -4) == 1 and div(7, 4) == 1
@@ -265,5 +332,9 @@ if __name__ == '__main__':
         print('\n'.join(wp_answers()))
     elif '--temporal' in sys.argv:
         print('\n'.join(temporal_answers()))
+    elif '--implicit' in sys.argv:
+        print('\n'.join(implicit_answers()))
+    elif '--wp2' in sys.argv:
+        print('\n'.join(wp2_answers()))
     else:
         check()

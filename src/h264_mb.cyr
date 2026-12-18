@@ -46,7 +46,8 @@
 #   +136 num_ref_idx_l1_active_minus1 of a B slice
 #   B slices (0.9.2 bite 4): +144 RefPicList1 (entries as +96's), +152 its length; +160 direct_spatial_mv_pred_flag,
 #   +168 direct_8x8_inference_flag; +176 the current picture's PicOrderCnt; +184 the co-located picture's motion
-#   (RefPicList1[ 0 ]'s, src/h264_dpb.cyr h264_dpb_motion; 0 without one)
+#   (RefPicList1[ 0 ]'s, src/h264_dpb.cyr h264_dpb_motion; 0 without one); +192 the slice's weighted_bipred_idc (0
+#   outside B slices; 1 with +128 its explicit table, 2 implicit weights: 0.9.2 bite 4b)
 # H264Mb (H264_MB_SIZE = 304 bytes), one per macroblock of the picture:
 #   +0  slice number, -1 until decoded in this picture (6.4.8 availability)
 #   +8  kind: H264_MB_I4X4 / H264_MB_I16X16 / H264_MB_PCM (Intra), H264_MB_P_SKIP / H264_MB_P / H264_MB_B_SKIP /
@@ -95,7 +96,7 @@ enum H264MbConst {
     H264_MB_P      = 5;       # P_L0_16x16, P_L0_L0_16x8, P_L0_L0_8x16, P_8x8, P_8x8ref0 (mb_type 0..4)
     H264_MB_B_SKIP = 6;
     H264_MB_B      = 7;       # mb_type 0..22 of a B slice (Table 7-14: B_Direct_16x16 .. B_8x8)
-    H264_PIC_SIZE  = 192;     # bytes
+    H264_PIC_SIZE  = 200;     # bytes
     H264_REF_ENT   = 32;      # bytes a list entry: id, DrFrame, PicOrderCnt, long-term
     H264_PIC_CLS   = 72;
     H264_PIC_NREF  = 80;
@@ -112,6 +113,7 @@ enum H264MbConst {
     H264_PIC_D8X8  = 168;
     H264_PIC_POC   = 176;
     H264_PIC_COL   = 184;
+    H264_PIC_WBI   = 192;
     H264_MB_SIZE   = 488;     # bytes
     H264_MB_REF    = 136;
     H264_MB_SUB    = 140;
@@ -1418,6 +1420,38 @@ fn h264_mv_spatial(p, addr, slice, out): i64 {
     return 0;
 }
 
+# DistScaleFactor (8-197, 8-198 with tb and td of 8-201, 8-202) of the current picture's PicOrderCnt cur between
+# pic0's poc0 and pic1's poc1, poc1 != poc0: tb, td clipped to -128 .. 127, tx = ( 16384 + Abs( td / 2 ) ) / td, the
+# result clipped to -1024 .. 1023. Temporal direct prediction (8.4.1.2.3) and implicit weights (8.4.3) share it.
+fn h264_mv_dsf(cur, poc0, poc1): i64 {
+    var tb = cur - poc0;
+    if (tb < (0 - 128)) { tb = 0 - 128; }
+    if (tb > 127) { tb = 127; }
+    var td = poc1 - poc0;
+    if (td < (0 - 128)) { td = 0 - 128; }
+    if (td > 127) { td = 127; }
+    var ah = td / 2;
+    if (ah < 0) { ah = 0 - ah; }
+    var tx = (16384 + ah) / td;   # (8-197): "/" truncates toward zero, as Cyrius's does
+    var dsf = ((tb * tx) + 32) >>> 6;   # (8-198)
+    if (dsf < (0 - 1024)) { dsf = 0 - 1024; }
+    if (dsf > 1023) { dsf = 1023; }
+    return dsf;
+}
+
+# 8.4.3's implicit weight w1C of a bi-predicted partition of a B slice under weighted_bipred_idc 2 (w0C = 64 - w1C,
+# logWDC 5, no offsets, every component): pic0 = RefPicList0[ r0 ], pic1 = RefPicList1[ r1 ] (the partition's own
+# pair, not RefPicList1[ 0 ]); 32 when their order counts are equal, either is long-term, or DistScaleFactor >> 2 lies
+# outside -64 .. 128 (8-280, 8-281), else DistScaleFactor >> 2 (8-283; an arithmetic shift, as the spec's >>).
+fn h264_mv_implicit_w1(p, r0, r1): i64 {
+    var poc0 = h264_mv_ref_poc(p, 0, r0);
+    var poc1 = h264_mv_ref_poc(p, 1, r1);
+    if ((poc1 == poc0) || (h264_mv_ref_long(p, 0, r0) != 0) || (h264_mv_ref_long(p, 1, r1) != 0)) { return 32; }
+    var w1 = h264_mv_dsf(load64(p + H264_PIC_POC), poc0, poc1) >>> 2;
+    if ((w1 < (0 - 64)) || (w1 > 128)) { return 32; }
+    return w1;
+}
+
 # A list entry's PicOrderCnt and long-term flag (h264_pic_set_refs's entries).
 fn h264_mv_ref_poc(p, list, i): i64 {
     var refs = load64(p + H264_PIC_REFS);
@@ -1491,18 +1525,7 @@ fn h264_mv_direct(p, addr, slice, mb, blocks, sp): i64 {
                 var poc0 = h264_mv_ref_poc(p, 0, r0);
                 var poc1 = h264_mv_ref_poc(p, 1, 0);
                 if ((h264_mv_ref_long(p, 0, r0) == 0) && ((poc1 - poc0) != 0)) {
-                    var tb = load64(p + H264_PIC_POC) - poc0;
-                    if (tb < (0 - 128)) { tb = 0 - 128; }
-                    if (tb > 127) { tb = 127; }
-                    var td = poc1 - poc0;
-                    if (td < (0 - 128)) { td = 0 - 128; }
-                    if (td > 127) { td = 127; }
-                    var ah = td / 2;
-                    if (ah < 0) { ah = 0 - ah; }
-                    var tx = (16384 + ah) / td;   # (8-197): "/" truncates toward zero, as Cyrius's does
-                    var dsf = ((tb * tx) + 32) >>> 6;   # (8-198)
-                    if (dsf < (0 - 1024)) { dsf = 0 - 1024; }
-                    if (dsf > 1023) { dsf = 1023; }
+                    var dsf = h264_mv_dsf(load64(p + H264_PIC_POC), poc0, poc1);
                     m0x = ((dsf * cx) + 128) >>> 8;   # (8-199)
                     m0y = ((dsf * cy) + 128) >>> 8;
                     m1x = m0x - cx;   # (8-200)
@@ -1910,8 +1933,13 @@ fn h264_slice_data(p, br, pps, sh, rbsp, len): i64 {
     var rc = DR_OK;
     store64(p + H264_PIC_CABON, 0);
     store64(p + H264_PIC_PWT, 0);
+    store64(p + H264_PIC_WBI, 0);
     if ((cls == H264_SLICE_P) && (h264_pps_weighted_pred_flag(pps) != 0)) {
         store64(p + H264_PIC_PWT, h264_sh_pwt(sh));   # explicit weighted prediction (8.4.2.3)
+    }
+    if (cls == H264_SLICE_B) {
+        store64(p + H264_PIC_WBI, h264_pps_weighted_bipred_idc(pps));   # (8.4.2.3, 8.4.3: 0.9.2 bite 4b)
+        if (h264_pps_weighted_bipred_idc(pps) == 1) { store64(p + H264_PIC_PWT, h264_sh_pwt(sh)); }
     }
     if (h264_pps_entropy_coding_mode(pps) != 0) { return h264_slice_data_cabac(p, br, sh, slice, stop); }
     var more = 1;

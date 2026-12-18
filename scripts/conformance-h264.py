@@ -1290,6 +1290,15 @@ GEN_CASES = [
     ('x264-b-crop-slices', 'x264', 12, 200, 120, '--profile main --keyint 60 --qp 28 --bframes 2 --b-adapt 0 '
      '--direct temporal --no-weightb --weightp 0 --slices 3 judge:vulkan', 'all',
      lambda f: f['crop'] == 1 and f['slices_per_pic'] == 3 and 0 in f['direct'] and f['bipred'] == {0}),
+    # weighted B prediction (0.9.2 bite 4b): x264's --weightb is implicit (weighted_bipred_idc 2), here with B
+    # pictures as references (b-pyramid: pairs at uneven distances), and under CAVLC beside explicitly weighted P
+    # pictures over a fade. x264 codes no explicit B weights: the crafted streams and CVWP2 hold weighted_bipred_idc 1
+    ('x264-cabac-b-implicit', 'x264', 16, 176, 144, '--profile main --keyint 60 --qp 26 --bframes 3 --b-adapt 0 '
+     '--b-pyramid normal --direct auto --weightb --weightp 0 --ref 3 --partitions all judge:vulkan', 'all',
+     lambda f: f['entropy'] == {1} and f['bipred'] == {2} and f['bref'] >= 1),
+    ('x264-cavlc-b-implicit-fade', 'x264', 16, 176, 144, '--profile main --no-cabac --keyint 60 --qp 26 --bframes 2 '
+     '--b-adapt 0 --weightb --weightp 2 src:fade=t=out:st=0.04:d=0.6 judge:vulkan', 'all',
+     lambda f: f['entropy'] == {0} and f['bipred'] == {2} and f['weighted'] == 1),
 ]
 
 

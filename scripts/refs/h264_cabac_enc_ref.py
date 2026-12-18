@@ -845,6 +845,7 @@ BCOUNT = {}   # the B mb_types coded
 SUBCOUNT = {}   # the B sub_mb_types coded
 DCOUNT = {}   # direct predictions coded: ( direct_spatial_mv_pred_flag, B_Skip / B_Direct_16x16 / B_Direct_8x8 )
 SPATIAL = [0]   # the direct_spatial_mv_pred_flag of the slice being coded
+WCOUNT = {}   # explicit weights coded, by list (0.9.2 bite 4b)
 
 
 def record_digest(pic, addrs, base):
@@ -906,7 +907,7 @@ def stream(seed, w, h, nslices, opts):
     p.ue(0)                    # num_ref_idx_l0_default_active_minus1
     p.ue(0)                    # num_ref_idx_l1_default_active_minus1
     p.u(1, 0)                  # weighted_pred_flag
-    p.u(2, 0)                  # weighted_bipred_idc
+    p.u(2, opts.get('wbi', 0))  # weighted_bipred_idc (0.9.2 bite 4b: 1 explicit, 2 implicit)
     p.se(opts['qp'] - 26)      # pic_init_qp_minus26
     p.se(0)                    # pic_init_qs_minus26
     p.se(opts['cqp'])          # chroma_qp_index_offset
@@ -1057,6 +1058,27 @@ def b_picture(rng, mn, tabs, w, h, k, nslices, opts):
         bw.ue(nref[1] - 1)         # num_ref_idx_l1_active_minus1
         bw.u(1, 0)                 # ref_pic_list_modification_flag_l0
         bw.u(1, 0)                 # ref_pic_list_modification_flag_l1
+        if opts.get('wbi') == 1:
+            # pred_weight_table() (7.3.3.2) for both lists. 8-298 bounds w0 + w1 of a bi-predicted partition to -128 ..
+            # 128 (127 at logWD 7): denominators 0 .. 6 keep an inferred weight ( 2^logWD ) at 64 or less, and coded
+            # weights in -64 .. 64, so every pair of entries obeys it; offsets over their whole range
+            lwd, cwd = rng.randrange(7), rng.randrange(7)
+            bw.ue(lwd)             # luma_log2_weight_denom
+            bw.ue(cwd)             # chroma_log2_weight_denom
+            for X in (0, 1):
+                for i in range(nref[X]):
+                    lf = 1 if rng.random() < 0.75 else 0
+                    bw.u(1, lf)    # luma_weight_lX_flag
+                    if lf:
+                        bw.se(rng.randint(-64, 64))     # luma_weight_lX
+                        bw.se(rng.randint(-128, 127))   # luma_offset_lX
+                    cf = 1 if rng.random() < 0.75 else 0
+                    bw.u(1, cf)    # chroma_weight_lX_flag
+                    if cf:
+                        for j in (0, 1):
+                            bw.se(rng.randint(-64, 64))     # chroma_weight_lX
+                            bw.se(rng.randint(-128, 127))   # chroma_offset_lX
+                    WCOUNT['l1' if X else 'l0'] = WCOUNT.get('l1' if X else 'l0', 0) + lf + cf
         bw.ue(idc)                 # cabac_init_idc (nal_ref_idc 0: no dec_ref_pic_marking)
         bw.se(sqp - opts['qp'])    # slice_qp_delta
         bw.ue(0)                   # disable_deblocking_filter_idc 0
@@ -1102,6 +1124,22 @@ CRAFTED = [
     ('craft-b-b', 3404, 9, 6, 2, {'qp': 22, 'cqp': 1, 'beta': 0, 'pcm': 8, 'qpd': True, 'qpmin': 16, 'qpmax': 28,
                                 'big': False, 'npics': 3, 'pskip': 0.1, 'pintra': 0.08, 'bpic': True, 'bskip': 0.08,
                                 'direct': [0, 1]}),
+    # weighted B prediction (0.9.2 bite 4b): explicit tables for both lists (list 1's weights, which no JVT vector
+    # in scope codes) and implicit weights over four references (pairs of every distance, the 32 / 32 fallbacks)
+    ('craft-b-w1', 2505, 6, 4, 2, {'qp': 26, 'cqp': 0, 'beta': 0, 'pcm': 5, 'qpd': True, 'qpmin': 20, 'qpmax': 32,
+                                  'big': False, 'npics': 4, 'pskip': 0.1, 'pintra': 0.08, 'bpic': True, 'bskip': 0.1,
+                                  'direct': [1, 0], 'wbi': 1}),
+    # the same at seed 505: RefPicList1[ 0 ] is a P picture whose first slice has two references and whose last has
+    # one, and the temporal slice's co-located blocks in that first slice name its second (8.4.1.2.3: MapColToList0 of
+    # the picture THAT slice referred to). ffmpeg keeps one list per picture, the last slice's (h264_direct.c
+    # ff_h264_direct_ref_list_init, ref_poc), and maps what it cannot find there to index 0 (fill_colmap, "bogus"):
+    # it departs here, where the Vulkan decoder and drishti agree
+    ('craft-b-w1-split', 505, 6, 4, 2, {'qp': 26, 'cqp': 0, 'beta': 0, 'pcm': 5, 'qpd': True, 'qpmin': 20,
+                                       'qpmax': 32, 'big': False, 'npics': 4, 'pskip': 0.1, 'pintra': 0.08,
+                                       'bpic': True, 'bskip': 0.1, 'direct': [1, 0], 'wbi': 1}),
+    ('craft-b-w2', 606, 6, 4, 2, {'qp': 24, 'cqp': -1, 'beta': 0, 'pcm': 5, 'qpd': True, 'qpmin': 18, 'qpmax': 30,
+                                 'big': False, 'npics': 4, 'pskip': 0.1, 'pintra': 0.08, 'bpic': True, 'bskip': 0.1,
+                                 'direct': [0, 1], 'wbi': 2}),
 ]
 REFUSE = [
     ('refuse-align0', 5, 2, 2, 1, {'qp': 26, 'cqp': 0, 'beta': 0, 'pcm': 0, 'qpd': False, 'qpmin': 26, 'qpmax': 26,
@@ -1134,6 +1172,7 @@ def main():
     print('B mb_types', dict(sorted(BCOUNT.items())))
     print('B sub_mb_types', dict(sorted(SUBCOUNT.items())))
     print('direct predictions (spatial, kind)', dict(sorted(DCOUNT.items())))
+    print('explicit B weights coded (luma + chroma flags set)', dict(sorted(WCOUNT.items())))
     print('P mb_types', dict(sorted(PCOUNT.items())), 'mvd sums at the thresholds',
           dict((k, SUMS.get(k, 0)) for k in (2, 3, 32, 33)), 'past 32', sum(v for k, v in SUMS.items() if k > 32))
 

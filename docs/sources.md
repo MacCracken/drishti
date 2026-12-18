@@ -206,6 +206,18 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   drishti, on x264's B pictures. **ffmpeg's frame threading** mis-decoded the temporal-direct slice of a crafted B
   picture whose co-located picture had slices with different list lengths; one thread (`-threads 1`) matches the
   Vulkan decoder and drishti, and the gate now decodes with one thread.
+  **ffmpeg's temporal direct prediction** (0.9.2 bite 4b, read in `libavcodec/h264_direct.c` of n9.1, fetched from
+  the FFmpeg GitHub tree): `ff_h264_direct_ref_list_init` keeps ONE list per picture (`ref_count`, `ref_poc`), each
+  slice overwriting the last's, and `fill_colmap` maps a co-located reference index it cannot find in it to 0
+  ("bogus; fills in for missing frames"). Where a co-located picture's slices have list 0s of different lengths,
+  ffmpeg so predicts a direct block from the wrong picture; 8.4.1.2.3 maps the picture the co-located block's own
+  slice referred to, as drishti and the Vulkan decoder do. A crafted stream that shows it (`craft-b-w1-split`) is
+  held to the Vulkan decoder alone; the frame-threading departure of bite 4a is the same store, written only before
+  `setup_finished`. ffmpeg's weighting itself (`h264_mb.c` mc_part_weighted, `h264_parse.c`
+  ff_h264_pred_weight_table) follows 8.4.2.3: its bi-weighting folds the offsets in as ( ( o0 + o1 + 1 ) | 1 ) <<
+  logWD before the shift, exactly equal to 8-276. 0.9.2 bite 4b added 8.4.2.3 (which process for which slice and
+  flags), 8.4.2.3.2 (8-274 - 8-276) and 8.4.3 (implicit weights, 8-277 - 8-283, and explicit ones, 8-284 - 8-297);
+  the implicit weights and the bi-weighted sample are held to `scripts/refs/h264_inter_ref.py --implicit` / `--wp2`.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the
