@@ -184,6 +184,13 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   output, x264 / openh264 encodes. A JM trace quirk: in a CABAC P slice, JM (the Sony vectors' build) prints no
   mb_type line for an Intra macroblock; its next element appears at mb_type's position with mb_type's bits. x264
   codes weights (`--weightp 2`) only where its analysis finds a brightness change: the generated cases use a fade.
+  0.9.2 bite 3 added Tables 7-14 / 7-18 (B macroblock and sub-macroblock types), 7.3.5.1 / 7.3.5.2's B branches,
+  Tables 9-37 / 9-38's B rows (read from the spec by `h264_cabac_ref.py --emit-b`), 9.3.3.1.1.3's offset 27 and
+  9.3.3.1.1.6 / .7's predModeEqualFlag, 8.2.4.2.3 (the B lists in frames) and, in the refs port, 8.2.1.1 - 8.2.1.3
+  (picture order count) with 8.2.5.2's order count of the inferred frames. Table 9-41's row for ctxIdxOffset 27 is
+  ( b1 != 0 ) ? 4 : 5 — read the other way at first, in the port and the Cyrius alike, and caught only by JM's
+  traces. JM names both lists' elements `ref_idx` and `mvd`. openh264's decoder drops the B picture of the crafted
+  CABAC streams (it outputs the I and P pictures only), so it cannot judge B there.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the

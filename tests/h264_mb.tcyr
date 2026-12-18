@@ -617,7 +617,7 @@ fn test_mb_cbp_blocks() {
     return 0;
 }
 
-# Which slices this module parses: I and P slices under either coder, of a
+# Which slices this module parses: I, P and B slices under either coder, of a
 # progressive 4:2:0 8-bit sequence with one slice group and no 8x8 transform.
 fn test_mb_parseable() {
     var st = fx_store(0, 0, 0);
@@ -630,7 +630,7 @@ fn test_mb_parseable() {
     store64(sh + 16, H264_SLICE_P);
     assert_eq(h264_mb_parseable(sps, pps, sh), 1, "a CAVLC P slice: parsed (0.9.1)");
     store64(sh + 16, H264_SLICE_B);
-    assert_eq(h264_mb_parseable(sps, pps, sh), 0, "a B slice: refused not-yet");
+    assert_eq(h264_mb_parseable(sps, pps, sh), 1, "a B slice: parsed (0.9.2 bite 3)");
     store64(sh + 16, H264_SLICE_SP);
     assert_eq(h264_mb_parseable(sps, pps, sh), 0, "an SP slice: no");
     store64(sh + 16, H264_SLICE_I);
@@ -639,7 +639,7 @@ fn test_mb_parseable() {
     store64(sh + 16, H264_SLICE_P);
     assert_eq(h264_mb_parseable(sps, pps, sh), 1, "a CABAC P slice: parsed (0.9.2 bite 2)");
     store64(sh + 16, H264_SLICE_B);
-    assert_eq(h264_mb_parseable(sps, pps, sh), 0, "a CABAC B slice: refused not-yet");
+    assert_eq(h264_mb_parseable(sps, pps, sh), 1, "a CABAC B slice: parsed (0.9.2 bite 3)");
     store64(sh + 16, H264_SLICE_I);
     store64(pps + 16, 0);
     store64(pps + 120, 1);
@@ -1678,6 +1678,131 @@ fn test_mb_oom() {
     return 0;
 }
 
+# RefPicList0 / RefPicList1 of a B slice (8.2.4.2.3, 0.9.2 bite 3) on a DPB whose reference frames are set by hand,
+# each answer by the clause: list 0 the short-term frames below the current PicOrderCnt descending, then the rest
+# ascending, then the long-term ones by LongTermPicNum; list 1 those above ascending, then the rest descending, then
+# the long-term ones; list 1's first two switched when it has more than one entry and equals list 0; under POC type
+# 0 no "non-existing" frame. Each list packed a byte an entry: FrameNum + 1 of a short-term frame, 100 +
+# LongTermFrameIdx of a long-term one, 0 for "no reference picture".
+fn lb_dpb(cur_poc): i64 {
+    var dpb = h264_dpb_new();
+    store64(dpb + 264, 16);   # MaxFrameNum
+    var c = h264_dpb_free_slot(dpb);
+    store64(h264_dpb_slot(dpb, c) + 16, H264_SLOT_DECODING);
+    store64(dpb + 40, c);
+    store64(dpb + 152, cur_poc);
+    store64(dpb + 160, cur_poc);
+    return dpb;
+}
+fn lb_ref(dpb, poc, frame_num, kind, lt, nonex): i64 {
+    var i = h264_dpb_free_slot(dpb);
+    var s = h264_dpb_slot(dpb, i);
+    store64(s + 16, H264_SLOT_EMPTY);
+    store64(s + 24, poc);
+    store64(s + 40, kind);
+    store64(s + 48, frame_num);
+    store64(s + 56, lt);
+    store64(s + 64, nonex);
+    store64(s + 72, i + 1);
+    return i;
+}
+fn lb_sh(frame_num, n0, n1): i64 {
+    var sh = alloc(H264_SH_SIZE);
+    dr_fill(sh, 0, H264_SH_SIZE);
+    store64(sh + 40, frame_num);
+    store64(sh + 128, n0 - 1);
+    store64(sh + 136, n1 - 1);
+    var ops = alloc(H264_SH_MAX_RPLM * 32);
+    dr_fill(ops, 0, H264_SH_MAX_RPLM * 32);
+    store64(sh + 176, ops);
+    return sh;
+}
+fn lb_pack(dpb, x): i64 {
+    var n = h264_dpb_list0_len(dpb);
+    if (x == 1) { n = h264_dpb_list1_len(dpb); }
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        var e = h264_dpb_list0_at(dpb, i);
+        if (x == 1) { e = h264_dpb_list1_at(dpb, i); }
+        var b = 0;
+        if (e >= 0) {
+            var s = h264_dpb_slot(dpb, e);
+            b = load64(s + 48) + 1;
+            if (load64(s + 40) == H264_REF_LONG) { b = 100 + load64(s + 56); }
+        }
+        v = (v * 256) + b;
+        i = i + 1;
+    }
+    return v;
+}
+fn test_mb_lists_b() {
+    var st = fx_store(0, 0, 0);
+    var sps = h264_ps_store_sps(st, 0);
+    store64(sps + 88, 2);   # pic_order_cnt_type 2 (keeps "non-existing" frames)
+    # A: POCs 0 4 8 12 (FrameNum 0..3) around the current 6
+    var dpb = lb_dpb(6);
+    lb_ref(dpb, 8, 2, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 0, 0, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 12, 3, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 4, 1, H264_REF_SHORT, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(4, 4, 4)), DR_OK, "A: built");
+    assert_eq(lb_pack(dpb, 0), (((((2 * 256) + 1) * 256) + 3) * 256) + 4, "A: list 0 = 4 0 8 12 (FrameNum 1 0 2 3)");
+    assert_eq(lb_pack(dpb, 1), (((((3 * 256) + 4) * 256) + 2) * 256) + 1, "A: list 1 = 8 12 4 0 (FrameNum 2 3 1 0)");
+    # B: two frames, both before the current one: list 1 as initialised equals list 0, so its two entries switch
+    dpb = lb_dpb(4);
+    lb_ref(dpb, 0, 0, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 2, 1, H264_REF_SHORT, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(2, 2, 2)), DR_OK, "B: built");
+    assert_eq(lb_pack(dpb, 0), (2 * 256) + 1, "B: list 0 = 2 0");
+    assert_eq(lb_pack(dpb, 1), (1 * 256) + 2, "B: list 1 switched = 0 2");
+    # C: a "non-existing" frame (FrameNum 1): kept under POC type 2, left out under type 0
+    dpb = lb_dpb(6);
+    lb_ref(dpb, 0, 0, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 2, 1, H264_REF_SHORT, 0, 1);
+    lb_ref(dpb, 4, 2, H264_REF_SHORT, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(3, 3, 3)), DR_OK, "C type 2: built");
+    assert_eq(lb_pack(dpb, 0), (((3 * 256) + 2) * 256) + 1, "C type 2: list 0 = 4 2 0, the non-existing one in it");
+    store64(sps + 88, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(3, 3, 3)), DR_OK, "C type 0: built");
+    assert_eq(lb_pack(dpb, 0), (((3 * 256) + 1) * 256) + 0, "C type 0: list 0 = 4 0, none for the third");
+    assert_eq(lb_pack(dpb, 1), (((1 * 256) + 3) * 256) + 0, "C type 0: list 1 switched = 0 4");
+    store64(sps + 88, 2);
+    # D: long-term frames after the short-term ones, by LongTermPicNum ascending
+    dpb = lb_dpb(6);
+    lb_ref(dpb, 0, 0, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 4, 1, H264_REF_LONG, 1, 0);
+    lb_ref(dpb, 8, 2, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 12, 3, H264_REF_LONG, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(4, 4, 4)), DR_OK, "D: built");
+    assert_eq(lb_pack(dpb, 0), (((((1 * 256) + 3) * 256) + 100) * 256) + 101, "D: list 0 = s0 s2 l0 l1");
+    assert_eq(lb_pack(dpb, 1), (((((3 * 256) + 1) * 256) + 100) * 256) + 101, "D: list 1 = s2 s0 l0 l1");
+    # F: a frame of the current PicOrderCnt (no conforming stream has one): each list's "remaining" holds it — list
+    # 0 after the frames below (ascending: it leads), list 1 after the frames above (descending: it leads)
+    dpb = lb_dpb(6);
+    lb_ref(dpb, 2, 0, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 6, 1, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 10, 2, H264_REF_SHORT, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(3, 3, 3)), DR_OK, "F: built");
+    assert_eq(lb_pack(dpb, 0), (((1 * 256) + 2) * 256) + 3, "F: list 0 = 2, then 6 10");
+    assert_eq(lb_pack(dpb, 1), (((3 * 256) + 2) * 256) + 1, "F: list 1 = 10, then 6 2");
+    # E: list 1 modified alone (abs_diff_pic_num_minus1 0 from CurrPicNum 4: FrameNum 3 to its front), list 0 not
+    dpb = lb_dpb(6);
+    lb_ref(dpb, 0, 0, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 4, 1, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 8, 2, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 12, 3, H264_REF_SHORT, 0, 0);
+    var sh = lb_sh(4, 2, 2);
+    store64(sh + 152, 1);   # ref_pic_list_modification_flag_l1
+    store64(sh + 168, 1);   # one modification of list 1
+    store64(load64(sh + 176) + (H264_SH_MAX_RPLM * 16), 0);       # modification_of_pic_nums_idc 0
+    store64(load64(sh + 176) + (H264_SH_MAX_RPLM * 16) + 8, 0);   # abs_diff_pic_num_minus1 0
+    assert_eq(h264_dpb_lists_b(dpb, sps, sh), DR_OK, "E: built");
+    assert_eq(lb_pack(dpb, 0), (2 * 256) + 1, "E: list 0 unmodified = 4 0");
+    assert_eq(lb_pack(dpb, 1), (4 * 256) + 3, "E: list 1 = FrameNum 3 then 2 (8 moved down)");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     assert_eq(h264_cavlc_init(), DR_OK, "CAVLC tables");
@@ -1695,6 +1820,7 @@ fn main() {
     test_mb_chroma();
     test_mb_cbp_blocks();
     test_mb_parseable();
+    test_mb_lists_b();
     test_group("h264 P slices (0.9.1)");
     test_p_skip_all();
     test_p_types();

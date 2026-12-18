@@ -2353,7 +2353,8 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > `scripts/refs/h264_cabac_enc_ref.py`); **2** CABAC P slices (mb_skip_flag, the P mb_type / sub_mb_type prefixes,
 > ref_idx and mvd contexts) and explicit weighted P prediction (DONE: CVWP1 / 5, CAWP1 / 5, CABA2 / 3, CANL2 / 3
 > bit-exact every frame; the pred_weight_table in a kept scratch); **3** B
-> slices parsed (Tables 7-14 / 7-18, RefPicList1 8.2.4.2.3 / .4, both coders); **4** B pictures decode (direct
+> slices parsed (DONE: Tables 7-14 / 7-18, RefPicList1 8.2.4.2.3, both coders, every B slice of the corpus held to
+> JM's traces, B lists to the refs port); **4** B pictures decode (direct
 > spatial and temporal 8.4.1.2 with the co-located picture's motion, bi-prediction, implicit and explicit weights,
 > B's bS); **5** the cut. The user's budget is about a dozen batches for the whole arc, two dozen at most; 0.9.0
 > and 0.9.1 are two. Known limits carried forward: inter prediction is slow (3.4 s

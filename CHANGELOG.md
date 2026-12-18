@@ -9,6 +9,51 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 **0.9.2's outcome:** every in-scope Main vector of the JVT suite (39: CABAC, B slices, weighted prediction, alone and
 together), and x264 / openh264 Main encodes, decode every frame bit-exact. Its bites, newest first:
 
+- **Bite 3, B slices parsed and their reference lists: every B slice of the corpus held to JM symbol by symbol.**
+  - **The B macroblock layer** (`src/h264_mb.cyr`): mb_type 0..22 (Table 7-14: B_Direct_16x16, the 16x16 and
+    16x8 / 8x16 partitions over L0 / L1 / Bi, B_8x8) and 23..48 Intra, sub_mb_type 0..12 (Table 7-18), mb_pred's
+    reference indices of both lists then mvds of both (7.3.5.1), sub_mb_pred with B_Direct_8x8 (7.3.5.2), B_Skip by
+    mb_skip_run or mb_skip_flag, under CAVLC and CABAC; the record keeps list 1's indices and mvds and each quarter's
+    prediction (direct or the lists it uses). Under CABAC: mb_skip_flag at ctxIdxOffset 24, mb_type's prefix (27,
+    bin 0 by 9.3.3.1.1.3: not B_Skip or B_Direct_16x16) and the Intra suffix (32), sub_mb_type (36), and the
+    ref_idx / mvd contexts of either list with predModeEqualFlag (direct partitions count 0). Table 9-37's and
+    9-38's B bin strings are read from the spec by the port (`--emit-b`, prefix-free and complete) and decoded bin by
+    bin against them, as 9.3.3 describes. B slices are parsed, then refused `not-yet`: their motion and pictures
+    come with bite 4.
+  - **The reference lists of B slices** (`src/h264_dpb.cyr`, 8.2.4.2.3): list 0 the short-term frames before the
+    current picture in output order (PicOrderCnt descending), then the later ones ascending, then the long-term
+    ones; list 1 the mirror; list 1's first two entries switched when it has more than one and equals list 0 (both
+    as initialised, before they are cut: JM and ffmpeg compare them so); under POC type 0 no "non-existing" frame
+    (its order count is not inferred); both lists modified (8.2.4.3, now one function for either). The trace driver
+    traces both; `scripts/refs/h264_refs_ref.py` now derives PicOrderCnt itself (8.2.1, all three types, mmco 5's
+    adjustment, the inferred frames' counts under types 1 and 2: 8.2.5.2) and builds both lists, and the gate's
+    refs section holds drishti's to it on every progressive vector (129).
+  - **The gate:** a B slice's CAVLC coded_block_pattern reads Table 9-4's Inter column below mb_type 23; the JM
+    style that hides an Intra mb_type in P slices hides it in B slices too (23 and up). Every B slice of the corpus
+    parses as JM's traces say: CVBS3 / CVSE3 / CVSEFDFT3 (CAVLC; 816,003, 732,382 and 510,420 slice-data elements),
+    CABA3 / CANL3 / CABACI3 / CABAST3 / CABASTBR3 / CACQP3 / CAPM3 (CABAC; CABAST3_Sony_E alone 3,363,357).
+  - **Found by JM's traces:** B mb_type's bin 2 context, Table 9-41's ( b1 != 0 ) ? 4 : 5, was read the other way
+    round — in the port as in the Cyrius, so the port's answers agreed with the mistake (B_8x8 still decoded right,
+    the engine's state not: the next sub_mb_type differed). A port written from the same reading is no witness for
+    that reading; the corpus was.
+  - **Tests:** `tests/h264_cabac.tcyr` the B binarizations to 48 more port answers (every mb_type 0..22 and Intra,
+    every sub_mb_type; contexts leaning, so long strings occur); `tests/h264_dec.tcyr` two B pictures crafted by
+    `scripts/refs/h264_cabac_enc_ref.py` (extended to B slices: every B mb_type and sub_mb_type, both lists,
+    B_Skip, B_Direct_16x16, Intra macroblocks) whose parse must recover exactly what was coded (a digest of kinds,
+    types, both lists' indices and mvds; ffmpeg decodes both without error, openh264 drops their B picture) and a
+    CAVLC B slice of B_Skip; `tests/h264_mb.tcyr` the B lists on a DPB set by hand, six cases answered from the clause
+    (both sides of the current picture, the identical-lists switch, a "non-existing" frame under POC types 0 and 2,
+    long-term frames, a list-1-only modification, a frame of the current PicOrderCnt — which showed list 1 holding it
+    on the wrong side of 8.2.4.2.3's "remaining", repaired); the families fuzz a CABAC seed with B slices, its oracle
+    given B's ranges (kinds, mb_type 48, sub_mb_type 12, list 1).
+  - **Mutation:** 29 mutants, 26 killed, 3 equivalent (a direct quarter's prediction bits carry no list bit, and no
+    rule reads a skipped macroblock's). The first run read 29 of 29 killed: 23 of those "kills" came from a suite
+    that failed unmutated (an assertion still expecting B slices refused). An identity mutant, which must survive,
+    now opens every run.
+  - **The gate on the bite:** `make conformance-h264` 682 matched / 0 / 0 in 11 minutes (trace 103 — every B slice
+    of the corpus among them — fftrace 205, refs 129 with both B lists, decode 206, gen 39); make test 69 suites,
+    44,475 assertions; fuzz 7,442; version / dup / build / lint / fmt / vet exit 0.
+
 - **Bite 2, CABAC P slices and explicit weighted prediction: 9 more JVT vectors bit-exact to JM, every frame.**
   - **CABAC P slices:** mb_skip_flag (9.3.3.1.1.1), the P mb_type prefix and sub_mb_type (Tables 9-37, 9-38;
     ctxIdxOffset 14 with bin 2 by bin 1, 17 for an Intra macroblock's suffix, 21), ref_idx_l0 (U; 9.3.3.1.1.6:

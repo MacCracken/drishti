@@ -60,6 +60,7 @@
 #   +232 MaxLongTermFrameIdx (-1: "no long-term frame indices")
 #   +240 RefPicList0: H264_DPB_LIST + 1 slot indices (i64; -1 "no reference picture"), +248 its length
 #   +256 the next picture id (decoding order, "non-existing" frames counted)
+#   +280 RefPicList1 of a B slice: H264_DPB_LIST + 1 slot indices, as RefPicList0's; +288 its length (0.9.2 bite 3)
 #   +264 MaxFrameNum and +272 max_num_ref_frames of the last picture begun
 # Slot (H264_DPB_SLOT bytes): +0 frame (DrFrame; 0 for a "non-existing" frame), +8 view (the cropped DrFrame record,
 #   kept), +16 output state, +24 PicOrderCnt, +32 output sequence number, +40 reference marking (H264_REF_*),
@@ -68,7 +69,7 @@
 # slots WAITING or marked for reference (the DPB fullness counts them); a READY or TAKEN picture has been output.
 
 enum H264DpbConst {
-    H264_DPB_SIZE = 280;   # bytes
+    H264_DPB_SIZE = 296;   # bytes
     H264_DPB_SLOT = 80;    # bytes
     H264_DPB_LIST = 32;    # RefPicList0 entries at most (num_ref_idx_l0_active_minus1 <= 31)
     H264_SLOT_EMPTY    = 0;   # not needed for output (nor with the caller)
@@ -92,8 +93,10 @@ fn h264_dpb_new(): i64 {
     store64(dpb + 48, 0 - 1);
     store64(dpb + 232, 0 - 1);
     var list = dr_alloc_keep((H264_DPB_LIST + 1) * 8);
-    if (list == 0) { return 0; }
+    var list1 = dr_alloc_keep((H264_DPB_LIST + 1) * 8);
+    if ((list == 0) || (list1 == 0)) { return 0; }
     store64(dpb + 240, list);
+    store64(dpb + 280, list1);
     return dpb;
 }
 
@@ -125,6 +128,8 @@ fn h264_dpb_slot_frame(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i)); }
 # RefPicList0[ i ] of the last P slice h264_dpb_list0 built: a slot index, or -1 ("no reference picture")
 fn h264_dpb_list0_len(dpb): i64 { return load64(dpb + 248); }
 fn h264_dpb_list0_at(dpb, i): i64 { return load64(load64(dpb + 240) + (i * 8)); }
+fn h264_dpb_list1_len(dpb): i64 { return load64(dpb + 288); }
+fn h264_dpb_list1_at(dpb, i): i64 { return load64(load64(dpb + 280) + (i * 8)); }
 
 # 1 when slot s is free: not needed for output, not with the caller, not decoding, unused for reference
 fn h264_dpb_slot_free(s): i64 {
@@ -1008,13 +1013,23 @@ fn h264_dpb_list0(dpb, sh): i64 {
         k = k + 1;
     }
     store64(dpb + 248, n);
-    if (h264_sh_rplm_flag(sh, 0) == 0) { return DR_OK; }
+    return h264_dpb_modify(dpb, sh, 0, list, n);
+}
+
+# The modification of list x (0 or 1) of the slice sh, its n entries at `list` (one more slot used while shifting)
+# (8.2.4.3, frames): each modification_of_pic_nums_idc 0 / 1 a short-term frame by picNumLXPred and
+# abs_diff_pic_num_minus1 (8-34 .. 8-36), 2 a long-term one by long_term_pic_num, put at refIdxLX and its later copies
+# dropped (8-37 / 8-38). Returns DR_OK, or H264_ERR_BAD_REF for a picture not there (or a "non-existing" one).
+fn h264_dpb_modify(dpb, sh, x, list, n): i64 {
+    if (h264_sh_rplm_flag(sh, x) == 0) { return DR_OK; }
+    var cur_fn = h264_sh_frame_num(sh);
+    var max_fn = load64(dpb + 264);
     var idx = 0;
-    var pred = cur_fn;   # picNumL0Pred starts at CurrPicNum
+    var pred = cur_fn;   # picNumLXPred starts at CurrPicNum
     var m = 0;
-    while (m < h264_sh_rplm_count(sh, 0)) {
-        var idc = h264_sh_rplm_idc(sh, 0, m);
-        var v = h264_sh_rplm_value(sh, 0, m);
+    while (m < h264_sh_rplm_count(sh, x)) {
+        var idc = h264_sh_rplm_idc(sh, x, m);
+        var v = h264_sh_rplm_value(sh, x, m);
         if (idc < 2) {   # 8.2.4.3.1
             var nw = 0;
             if (idc == 0) {
@@ -1027,16 +1042,143 @@ fn h264_dpb_list0(dpb, sh): i64 {
             pred = nw;
             var pn = nw;
             if (pn > cur_fn) { pn = pn - max_fn; }   # (8-36)
-            var x = h264_dpb_find_short(dpb, pn, cur_fn);
-            if (x < 0) { return H264_ERR_BAD_REF; }
-            if (load64(h264_dpb_slot(dpb, x) + 64) != 0) { return H264_ERR_BAD_REF; }   # 8.2.5.2 c)
-            h264_dpb_list_put(dpb, list, n, &idx, x, H264_REF_SHORT, pn, cur_fn);
+            var f = h264_dpb_find_short(dpb, pn, cur_fn);
+            if (f < 0) { return H264_ERR_BAD_REF; }
+            if (load64(h264_dpb_slot(dpb, f) + 64) != 0) { return H264_ERR_BAD_REF; }   # 8.2.5.2 c)
+            h264_dpb_list_put(dpb, list, n, &idx, f, H264_REF_SHORT, pn, cur_fn);
         } else {   # 8.2.4.3.2
             var y = h264_dpb_find_long(dpb, v);
             if (y < 0) { return H264_ERR_BAD_REF; }
             h264_dpb_list_put(dpb, list, n, &idx, y, H264_REF_LONG, v, cur_fn);
         }
         m = m + 1;
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# RefPicList0 and RefPicList1 of a B slice (8.2.4.2.3, frames)
+# ================================================================
+
+# Into out[ 0.. ) the reference slots of `kind` (H264_REF_SHORT / _LONG) that 8.2.4.2.3 lists — the frames marked
+# so, not the picture being decoded, and under pic_order_cnt_type 0 no "non-existing" frame (its PicOrderCnt is not
+# inferred) — sorted by PicOrderCnt (short-term) or LongTermPicNum = LongTermFrameIdx (long-term), ascending, ties
+# by picture id (a conforming stream has none). Returns how many, or -1 past 40 (the marking keeps at most
+# max_num_ref_frames, 16, so never: out is a caller's 40 entries).
+fn h264_dpb_gather(dpb, kind, poc0, out): i64 {
+    var k = 0;
+    var i = 0;
+    while (i < load64(dpb + 16)) {
+        var s = h264_dpb_slot(dpb, i);
+        if ((load64(s + 16) != H264_SLOT_DECODING) && (load64(s + 40) == kind)) {
+            if ((poc0 == 0) || (load64(s + 64) == 0)) {
+                if (k >= 40) { return 0 - 1; }
+                var key = load64(s + 24);
+                if (kind == H264_REF_LONG) { key = load64(s + 56); }
+                var j = k;
+                # insertion: after every entry whose (key, id) is smaller
+                while (j > 0) {
+                    var t = h264_dpb_slot(dpb, load64(out + ((j - 1) * 8)));
+                    var tk = load64(t + 24);
+                    if (kind == H264_REF_LONG) { tk = load64(t + 56); }
+                    if ((tk < key) || ((tk == key) && (load64(t + 72) < load64(s + 72)))) { j = 0 - j; } else {
+                        store64(out + (j * 8), load64(out + ((j - 1) * 8)));
+                        j = j - 1;
+                    }
+                }
+                if (j < 0) { j = 0 - j; }
+                store64(out + (j * 8), i);
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return k;
+}
+
+# RefPicList0 (+240) and RefPicList1 (+280) of the B slice sh under sps (8.2.4.2.3, frames): list 0 the short-term
+# frames of PicOrderCnt below the current picture's, descending, then the rest ascending, then the long-term ones by
+# LongTermPicNum ascending; list 1 those above, ascending, then the rest descending, then the long-term ones; list 1
+# with its first two entries switched when it has more than one and equals list 0 (both as initialised, before they
+# are cut: JM and ffmpeg compare them so); each cut or padded with "no reference picture" to its
+# num_ref_idx_lX_active_minus1 + 1 (8.2.4.2), then modified (8.2.4.3). Returns DR_OK, or H264_ERR_BAD_REF: no
+# reference frame that exists (8.2.4.2.3), or a modification naming none.
+fn h264_dpb_lists_b(dpb, sps, sh): i64 {
+    var st[320];   # bytes: up to 40 slot indices (i64), the short-term frames by PicOrderCnt
+    var lt[320];   # the long-term ones by LongTermPicNum
+    var i0[648];   # list 0 as initialised (81 i64)
+    var i1[648];
+    var poc0 = 0;
+    if (h264_sps_pic_order_cnt_type(sps) == 0) { poc0 = 1; }
+    var ns = h264_dpb_gather(dpb, H264_REF_SHORT, poc0, &st);
+    var nl = h264_dpb_gather(dpb, H264_REF_LONG, 0, &lt);
+    if ((ns < 0) || (nl < 0) || ((ns + nl) == 0)) { return H264_ERR_BAD_REF; }
+    var exists = nl;
+    var cur = h264_dpb_cur_poc(dpb);
+    # how many short-term frames lie below the current PicOrderCnt, and how many not above it (8.2.4.2.3's "remaining"
+    # holds a frame of the current PicOrderCnt in either list: a conforming stream has none)
+    var below = 0;
+    var notabove = 0;
+    var i = 0;
+    while (i < ns) {
+        var s = h264_dpb_slot(dpb, load64(&st + (i * 8)));
+        if (load64(s + 24) < cur) { below = below + 1; }
+        if (load64(s + 24) <= cur) { notabove = notabove + 1; }
+        if (load64(s + 64) == 0) { exists = 1; }
+        i = i + 1;
+    }
+    if (exists == 0) { return H264_ERR_BAD_REF; }
+    var k = 0;
+    i = below - 1;
+    while (i >= 0) { store64(&i0 + (k * 8), load64(&st + (i * 8))); k = k + 1; i = i - 1; }
+    i = below;
+    while (i < ns) { store64(&i0 + (k * 8), load64(&st + (i * 8))); k = k + 1; i = i + 1; }
+    k = 0;
+    i = notabove;
+    while (i < ns) { store64(&i1 + (k * 8), load64(&st + (i * 8))); k = k + 1; i = i + 1; }
+    i = notabove - 1;
+    while (i >= 0) { store64(&i1 + (k * 8), load64(&st + (i * 8))); k = k + 1; i = i - 1; }
+    i = 0;
+    while (i < nl) {
+        store64(&i0 + ((ns + i) * 8), load64(&lt + (i * 8)));
+        store64(&i1 + ((ns + i) * 8), load64(&lt + (i * 8)));
+        i = i + 1;
+    }
+    var tot = ns + nl;
+    if (tot > 1) {
+        var same = 1;
+        i = 0;
+        while (i < tot) {
+            if (load64(&i0 + (i * 8)) != load64(&i1 + (i * 8))) { same = 0; }
+            i = i + 1;
+        }
+        if (same) {
+            var t0 = load64(&i1);
+            store64(&i1, load64(&i1 + 8));
+            store64(&i1 + 8, t0);
+        }
+    }
+    var x = 0;
+    while (x < 2) {
+        var n = h264_sh_num_ref_l0_minus1(sh) + 1;
+        var list = load64(dpb + 240);
+        var init = &i0;
+        if (x == 1) {
+            n = h264_sh_num_ref_l1_minus1(sh) + 1;
+            list = load64(dpb + 280);
+            init = &i1;
+        }
+        if (n > H264_DPB_LIST) { return H264_ERR_BAD_SLICE; }
+        i = 0;
+        while (i < (n + 1)) {
+            store64(list + (i * 8), 0 - 1);
+            if (i < tot) { store64(list + (i * 8), load64(init + (i * 8))); }
+            i = i + 1;
+        }
+        if (x == 0) { store64(dpb + 248, n); } else { store64(dpb + 288, n); }
+        var rc = h264_dpb_modify(dpb, sh, x, list, n);
+        if (rc != DR_OK) { return rc; }
+        x = x + 1;
     }
     return DR_OK;
 }
@@ -1074,12 +1216,17 @@ fn h264_dpb_trace_refs(dpb, gap): i64 {
 
 # "# list0" then each RefPicList0 entry: s<FrameNum> for a short-term frame, l<LongTermFrameIdx> for a long-term one,
 # - for "no reference picture"
-fn h264_dpb_trace_list0(dpb): i64 {
+fn h264_dpb_trace_list0(dpb): i64 { return h264_dpb_trace_list(dpb, 0); }
+# "# list0" / "# list1" (x) the same way
+fn h264_dpb_trace_list(dpb, x): i64 {
     if (H264_TR_ON == 0) { return 0; }
-    h264_tr_text("# list0");
+    if (x == 0) { h264_tr_text("# list0"); } else { h264_tr_text("# list1"); }
+    var n = load64(dpb + 248);
+    if (x == 1) { n = load64(dpb + 288); }
     var i = 0;
-    while (i < load64(dpb + 248)) {
+    while (i < n) {
         var e = h264_dpb_list0_at(dpb, i);
+        if (x == 1) { e = h264_dpb_list1_at(dpb, i); }
         if (e < 0) {
             h264_tr_text(" -");
         } else {

@@ -387,7 +387,10 @@ fn fam_h264_dec(buf, len): i64 {
         Fam_H264Headers = Fam_H264Headers + 1;
         if (why == H264_REFUSE_NOT_YET) { Fam_H264NotYet = Fam_H264NotYet + 1; }
     }
-    # every macroblock the decoder parsed (0.9.0 bite 2; P slices 0.9.1) holds values inside their ranges
+    # every macroblock the decoder parsed (0.9.0 bite 2; P slices 0.9.1; B slices 0.9.2 bite 3) holds values inside
+    # their ranges: a kind of its own; mb_type up to 48 (a B slice's Intra ones, Table 7-14), a P one's up to 4, a B
+    # one's up to 22; sub_mb_type up to 12 (Table 7-18), a P one's up to 3; ref_idx of either list up to 31; the
+    # prediction bits up to 4; mvd only in an Inter macroblock that codes them, list 1's only in a B one
     var pic = h264_decoder_pic(d);
     var nmb = h264_pic_width(pic) * h264_pic_height(pic);
     var a = 0;
@@ -396,22 +399,31 @@ fn fam_h264_dec(buf, len): i64 {
         var mb = h264_pic_mb(pic, a);
         if (h264_mb_slice(mb) >= 0) {
             var kind = h264_mb_kind(mb);
-            if ((kind < H264_MB_I4X4) || (kind > H264_MB_P)) { bad = bad + 1; }
+            if ((kind < H264_MB_I4X4) || (kind > H264_MB_B)) { bad = bad + 1; }
             if ((h264_mb_qp(mb) < 0) || (h264_mb_qp(mb) > 51)) { bad = bad + 1; }
             if ((h264_mb_cbp_luma(mb) > 15) || (h264_mb_cbp_chroma(mb) > 2)) { bad = bad + 1; }
-            if ((h264_mb_type(mb) > 30) || (h264_mb_chroma_mode(mb) > 3) || (h264_mb_i16_mode(mb) > 3)) {
+            if ((h264_mb_type(mb) > 48) || (h264_mb_chroma_mode(mb) > 3) || (h264_mb_i16_mode(mb) > 3)) {
                 bad = bad + 1;
             }
             if ((kind == H264_MB_P) && (h264_mb_type(mb) > 4)) { bad = bad + 1; }
+            if ((kind == H264_MB_B) && (h264_mb_type(mb) > 22)) { bad = bad + 1; }
             var q = 0;
             while (q < 4) {
-                if ((h264_mb_ref(mb, q) > 15) || (h264_mb_sub(mb, q) > 3)) { bad = bad + 1; }
+                if ((h264_mb_ref(mb, q) > 31) || (h264_mb_ref1(mb, q) > 31) || (h264_mb_sub(mb, q) > 12)) {
+                    bad = bad + 1;
+                }
+                if ((kind == H264_MB_P) && (h264_mb_sub(mb, q) > 3)) { bad = bad + 1; }
+                if (h264_mb_pred(mb, q) > 4) { bad = bad + 1; }
                 q = q + 1;
             }
             var k = 0;
             while (k < 16) {
                 if ((h264_mb_i4_mode(mb, k) > 8) || (h264_mb_tc_luma(mb, k) > 16)) { bad = bad + 1; }
-                if ((kind != H264_MB_P) && ((h264_mb_mvd(mb, k, 0) != 0) || (h264_mb_mvd(mb, k, 1) != 0))) {
+                if ((kind != H264_MB_P) && (kind != H264_MB_B) &&
+                  ((h264_mb_mvd(mb, k, 0) != 0) || (h264_mb_mvd(mb, k, 1) != 0))) {
+                    bad = bad + 1;
+                }
+                if ((kind != H264_MB_B) && ((h264_mb_mvd1(mb, k, 0) != 0) || (h264_mb_mvd1(mb, k, 1) != 0))) {
                     bad = bad + 1;
                 }
                 k = k + 1;
@@ -1026,8 +1038,22 @@ fn test_families_fuzz() {
     fam_hex_part("a99455d1007e5d523317431fcd6dca05d13231f2d5f1b6413a85c5d95883cc7cf8d87b2790dcf920da9524a41197325a");
     fam_hex_part("7735c100000001419a3b1f554000000001419a52784210c820f019c681981a01981a4067100fff5541");
     fam_hex_done(FAM_H264_AB);
+    # 0.9.2 bite 3: a four-picture CABAC stream with B slices (x264 0.165, Main 32x32, --bframes 2 --b-adapt 0,
+    # keyint 60, qp 32, --ref 2; its SEI dropped): I, P, then two B pictures the decoder parses and refuses not-yet,
+    # so mutants reach the B binarizations, both lists' contexts and the B reference lists
+    fam_hex_part("00000001674d400aeca4b420000003002000000651e244b2c00000000168eae192c800000165888400ff5f7e78c37bb4");
+    fam_hex_part("fbc9309f487aab0c947cbc22d2c23769f9f48c56aceb489aa054a1a5f4daf385e3eefb837ac85b81b5608d4584d4b49e");
+    fam_hex_part("cbe9f6caafc7d69a956f5c5d92922dd0c9793c1e606e80b74608b32810f59a55123cfd287ee9b83abb04092ddc726a6e");
+    fam_hex_part("1234125b1cffa8f3e087b6dfefc6ea1c60227bb286ff5d08863d62b98bfca46587e33e384cea3250f6c74ee604fecac2");
+    fam_hex_part("689142f74784e955be365404c11adbdf338ec03c8ccd3e9fe889c588ad3fb79a0ba9f76393da3caa39bcbafc42b9b93f");
+    fam_hex_part("0e07fc3dfa9a9d4a6b25d196d7dcaa94bac0584fbdc9f6489e2766f7c38789f60155b770fb7c00ca4544b0257e080713");
+    fam_hex_part("d1d94c303898f65aed0b46da08d9ca153f1b2dccb9cdca412ee83a0aecd44eefedad72c2a091c1150d465f9b5161ec50");
+    fam_hex_part("bdbe0646d32e9d44be551533248f1c2fe684bd8a8f01b82cb66f6462faadff688dda602d86bb13a815ec29a7a729bff6");
+    fam_hex_part("16a198f5f5617fc794ee4245e8150dff00000001419a236c7f634000000001419e4178afbe8100000001019e62449fc1");
+    fam_hex_part("80");
+    fam_hex_done(FAM_H264_AB);
     var nreal = Fam_NSeed;
-    assert_eq(nreal, 32, "32 seeds: 24 real headers, 2 Annex-B streams of them, six real H.264 streams");
+    assert_eq(nreal, 33, "33 seeds: 24 real headers, 2 Annex-B streams of them, seven real H.264 streams");
     # every clean seed parses (the parsers accept what the real encoders made)
     var i = 0;
     var seeds_ok = 1;

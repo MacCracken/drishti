@@ -358,6 +358,99 @@ def read_mbtype_i(lines):
     return bins
 
 
+def read_b_bins(lines, title_re, end_re, nvals):
+    """The B-slice rows of Table 9-37 (mb_type, values 0..22 and the Intra prefix) or 9-38 (sub_mb_type, 0..12):
+    value -> bin string; checked prefix-free (the Intra prefix, value -1, among them) and complete."""
+    cells = table_cells(lines, title_re, end_re)
+    i = cells.index('B slice') + 1
+    bins = {}
+    cur = None
+    while i < len(cells) and cells[i] != 'binIdx':
+        c = cells[i]
+        m = re.match(r'^(\d+) \((B_\w+)\)$', c)
+        if m:
+            cur = int(m.group(1))
+            bins[cur] = ''
+        elif c.startswith('23 to 48'):
+            cur = -1
+            bins[cur] = ''
+        elif cur is not None and c in ('0', '1'):
+            bins[cur] += c
+        i += 1
+    want = set(range(nvals)) | ({-1} if nvals == 23 else set())
+    if set(bins) != want:
+        raise SystemExit('%s: values %s' % (title_re, sorted(bins)))
+    strs = list(bins.values())
+    for a in strs:
+        for b in strs:
+            if a != b and b.startswith(a):
+                raise SystemExit('%s: %s is a prefix of %s' % (title_re, a, b))
+    return bins
+
+
+def dec_bins_table(e, ctx_of_bin, table):
+    """Decode bins one by one, compared after each with every string of `table` (9.3.3): the value matched."""
+    s = ''
+    while True:
+        s += str(e.decision(ctx_of_bin(len(s), s)))
+        for v, bs in table.items():
+            if bs == s:
+                return v
+        if len(s) > 8:
+            raise SystemExit('bins %s match nothing' % s)
+
+
+def dec_mbtype_b(e, ctx, inc0, table_b, table_i):
+    """mb_type of a B slice (Table 9-37's B rows): the prefix by ctxIdxOffset 27 (bin 0 ctxIdxInc the caller's,
+    9.3.3.1.1.3; bin 1 3; bin 2 ( b1 != 0 ) ? 4 : 5; bins >= 3 5: Tables 9-39, 9-41), then for the Intra prefix
+    Table 9-36's string under ctxIdxOffset 32 (as 17's: bin 0 0, bin 1 DecodeTerminate, bins 2, 3 1, 2, bin 4
+    ( b3 != 0 ) ? 2 : 3, bins >= 5 3), the value 23 + the Intra one."""
+    def cb(k, s):
+        if k == 0:
+            return ctx[27 + inc0]
+        if k == 1:
+            return ctx[27 + 3]
+        if k == 2:
+            return ctx[27 + (4 if s[1] != '0' else 5)]   # Table 9-41: ( b1 != 0 ) ? 4 : 5
+        return ctx[27 + 5]
+    v = dec_bins_table(e, cb, table_b)
+    if v != -1:
+        return v
+    s = ''
+    while True:
+        k = len(s)
+        if k == 0:
+            b = e.decision(ctx[32])
+        elif k == 1:
+            b = e.terminate()
+        elif k == 2:
+            b = e.decision(ctx[32 + 1])
+        elif k == 3:
+            b = e.decision(ctx[32 + 2])
+        elif k == 4:
+            b = e.decision(ctx[32 + (2 if s[3] != '0' else 3)])
+        else:
+            b = e.decision(ctx[32 + 3])
+        s += str(b)
+        for v, bs in table_i.items():
+            if bs == s:
+                return 23 + v
+
+
+def dec_sub_mb_type_b(e, ctx, table):
+    """sub_mb_type of a B slice (Table 9-38's B rows, ctxIdxOffset 36: bin 0 0, bin 1 1, bin 2 ( b1 != 0 ) ? 2 : 3,
+    bins 3, 4, 5 3)."""
+    def cb(k, s):
+        if k == 0:
+            return ctx[36]
+        if k == 1:
+            return ctx[37]
+        if k == 2:
+            return ctx[36 + (2 if s[1] != '0' else 3)]
+        return ctx[39]
+    return dec_bins_table(e, cb, table)
+
+
 # ---------------------------------------------------------------------------
 # The engine (9.3.1.2, 9.3.3.2), over a bit string
 # ---------------------------------------------------------------------------
@@ -671,6 +764,28 @@ def packed_state(R, LPS, MPS, s):
     return R[s][0] | (R[s][1] << 8) | (R[s][2] << 16) | (R[s][3] << 24) | (LPS[s] << 32) | (MPS[s] << 40)
 
 
+def b_tables(lines):
+    tb = read_b_bins(lines, r'^Table 9-37 – Binarization for macroblock types in P, SP, and B slices',
+                     r'^(Table 9-38|For P, SP, and B slices the specification)', 23)
+    ts = read_b_bins(lines, r'^Table 9-38 – Binarization for sub-macroblock types', r'^(9\.3\.2\.6|Table 9-39)', 13)
+    return tb, ts
+
+
+def emit_b(tb, ts):
+    """The B rows of Tables 9-37 and 9-38 as entries value | ( length << 16 ) | ( bits << 24 ), the bits MSB first
+    (value -1, the Intra prefix, as 255): mb_type at 0..23, sub_mb_type at 24..36."""
+    print('    # B slices: mb_type (Table 9-37, the Intra prefix as 255) at 0..23, sub_mb_type (Table 9-38) at 24..36')
+    ents = [(v, b) for v, b in sorted(tb.items(), key=lambda x: (x[0] < 0, x[0]))] + sorted(ts.items())
+    vals = ['%d' % ((v & 255) | (len(b) << 16) | (int(b, 2) << 24)) for v, b in ents]
+    for off in range(0, len(vals), 4):
+        chunk = vals[off:off + 4]
+        if len(chunk) == 4:
+            print('    dr_fill4(bt, %d, %s);' % (off, ', '.join(chunk)))
+        else:
+            for k, v in enumerate(chunk):
+                print('    store64(bt + (%d * 8), %s);' % (off + k, v))
+
+
 def emit(mn, R, LPS, MPS):
     # four a line (dr_fill4): a line of eight would pass lint's 120 columns
     print('    # m / n of ctxIdx 0..1023 (Tables 9-12 .. 9-33), 4 initialisation types packed per i64')
@@ -833,6 +948,46 @@ def answers(mn, R, LPS, MPS, mbt):
             have[k] += 1
             print('pbin %d %s %d %d %d %d %d %d %d | %s' % (what, data.hex(), t, qp, inc, v, e.range, e.offset, e.pos,
                                                           states))
+    # the B slice's binarizations (0.9.2 bite 3): contexts of a B slice; what 10 mb_skip_flag (ctxIdx 24 + inc), 11
+    # mb_type (inc 0..2), 12 sub_mb_type; by quota: every mb_type 0..22 at least once and Intra ones, every
+    # sub_mb_type
+    tb, ts = b_tables(spec_lines())
+    quota = {10: {'any': 8}, 11: dict([('v%d' % v, 1) for v in range(23)] + [('intra', 4)]),
+             12: dict(('v%d' % v, 1) for v in range(13))}
+    for what in (10, 11, 12):
+        have = dict((k, 0) for k in quota[what])
+        tries = 0
+        while any(have[k] < quota[what][k] for k in have):
+            tries += 1
+            if tries > 400000:
+                raise SystemExit('B binarization %d: quota %s' % (what, have))
+            t = 1 + rng.next(3)
+            qp = rng.next(52)
+            ctx = init_ctx(mn, t, qp)
+            if rng.next(2):
+                # contexts leaning one way, so long strings occur
+                for c in range(24, 40):
+                    ctx[c] = [rng.next(30) + 20, rng.next(2)]
+            states = ' '.join('%d' % (ctx[c][0] * 2 + ctx[c][1]) for c in range(24, 40))
+            data = bytes(rng.next(256) for _ in range(14))
+            e = Engine(data, 0, R, LPS, MPS)
+            e.init_engine()
+            inc = rng.next(3)
+            if what == 10:
+                v = e.decision(ctx[24 + inc])
+                k = 'any'
+            elif what == 11:
+                v = dec_mbtype_b(e, ctx, inc, tb, mbt)
+                k = 'intra' if v >= 23 else 'v%d' % v
+            else:
+                inc = 0
+                v = dec_sub_mb_type_b(e, ctx, ts)
+                k = 'v%d' % v
+            if e.err or have[k] >= quota[what][k]:
+                continue
+            have[k] += 1
+            print('bbin %d %s %d %d %d %d %d %d %d | %s' % (what, data.hex(), t, qp, inc, v, e.range, e.offset, e.pos,
+                                                          states))
     # residual_block_cabac: each ctxBlockCat with its list bounds, random type / QP / coded_block_flag ctxIdxInc; per
     # ctxBlockCat 2 uncoded blocks, 8 coding at least two coefficients and 2 with a level past 14 (the UEG0 suffix)
     bounds = {0: (0, 15, 16), 1: (0, 14, 15), 2: (0, 15, 16), 3: (0, 3, 4), 4: (0, 14, 15)}
@@ -933,7 +1088,7 @@ def answers_cyr(text):
         kind, rest = line.split(' ', 1)
         for k in range(0, len(rest), 100):
             print('    kt("%s");' % rest[k:k + 100])
-        print('    kat_%s();' % ('sum' if kind == 'sum' else kind))
+        print('    kat_%s();' % kind)
 
 
 def main():
@@ -944,6 +1099,8 @@ def main():
     mbt = read_mbtype_i(lines)
     if '--emit' in sys.argv:
         emit(mn, R, LPS, MPS)
+    if '--emit-b' in sys.argv:
+        emit_b(*b_tables(lines))
     if '--answers' in sys.argv:
         answers(mn, R, LPS, MPS, mbt)
     if '--answers-cyr' in sys.argv:

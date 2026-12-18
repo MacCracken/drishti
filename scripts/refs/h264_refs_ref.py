@@ -14,6 +14,7 @@ traces its own:
         after each picture's marking (every picture)
     gaprefs <the same>         after each "non-existing" frame (8.2.5.2)
     list0 <entries>            for each P or SP slice: s<FrameNum>, l<LongTermFrameIdx>, - ("no reference picture")
+    list0 / list1 <entries>    for each B slice (8.2.4.2.3, by PicOrderCnt, which this port derives itself, 8.2.1)
     off                        at the first slice of a field-capable SPS (frame_mbs_only_flag 0): frames only
     error <why>                a stream asking for what is not there; nothing follows
 Usage: h264_refs_ref.py TRACE
@@ -76,6 +77,7 @@ class Slice:
         self.delta_pic_order_cnt = (d + [0, 0])[:2]
         self.override = first(el, 'num_ref_idx_active_override_flag', 0)
         self.l0_m1 = first(el, 'num_ref_idx_l0_active_minus1') if self.override else None
+        self.l1_m1 = first(el, 'num_ref_idx_l1_active_minus1') if self.override else None
         self.long_term_reference_flag = first(el, 'long_term_reference_flag', 0)
         self.adaptive = first(el, 'adaptive_ref_pic_marking_mode_flag', 0)
         self.rplm = {0: [], 1: []}
@@ -129,6 +131,7 @@ def new_picture(prev, sh, sps):
 
 class Frame:
     def __init__(self, frame_num, nonexisting=False):
+        self.poc = None                # PicOrderCnt( ) (8.2.1), None for a "non-existing" frame under type 0
         self.FrameNum = frame_num
         self.marking = 'short'         # "used for short-term reference" / "used for long-term reference" / None
         self.LongTermFrameIdx = None
@@ -143,6 +146,70 @@ class Refs:
         self.have_prev = False
         self.sps = None
         self.events = []
+        # 8.2.1's state: prevPicOrderCntMsb / Lsb (type 0, of the previous reference picture), prevFrameNumOffset and
+        # prevFrameNum (types 1 and 2, of the previous picture), and the current picture's values
+        self.prevMsb = 0
+        self.prevLsb = 0
+        self.prevFrameNumOffset = 0
+        self.prevFrameNum = 0
+        self.cur = None
+
+    # ---- 8.2.1 for a frame ----
+    def order_count(self, frame_num, nal_ref_idc, idr, lsb, dbottom, d0, d1):
+        """( TopFieldOrderCnt, BottomFieldOrderCnt, PicOrderCntMsb, FrameNumOffset ) of a frame."""
+        sps = self.sps
+        t = sps['pic_order_cnt_type']
+        if t == 0:   # 8.2.1.1
+            pMsb, pLsb = (0, 0) if idr else (self.prevMsb, self.prevLsb)
+            MaxLsb = 1 << (sps['log2_max_pic_order_cnt_lsb_minus4'] + 4)
+            if lsb < pLsb and pLsb - lsb >= MaxLsb // 2:
+                msb = pMsb + MaxLsb                                           # (8-3)
+            elif lsb > pLsb and lsb - pLsb > MaxLsb // 2:
+                msb = pMsb - MaxLsb
+            else:
+                msb = pMsb
+            top = msb + lsb                                                   # (8-4)
+            return top, top + dbottom, msb, 0                                 # (8-5)
+        if idr:
+            fno = 0
+        elif self.prevFrameNum > frame_num:
+            fno = self.prevFrameNumOffset + self.MaxFrameNum                  # (8-6), (8-11)
+        else:
+            fno = self.prevFrameNumOffset
+        if t == 1:   # 8.2.1.2
+            cyc = sps['offset_for_ref_frame']
+            absFrameNum = fno + frame_num if len(cyc) else 0                  # (8-7)
+            if nal_ref_idc == 0 and absFrameNum > 0:
+                absFrameNum -= 1
+            if absFrameNum > 0:
+                cnt = (absFrameNum - 1) // len(cyc)                           # (8-8)
+                inCycle = (absFrameNum - 1) % len(cyc)
+                expected = cnt * sum(cyc) + sum(cyc[:inCycle + 1])            # (8-9), (8-10)
+            else:
+                expected = 0
+            if nal_ref_idc == 0:
+                expected += sps['offset_for_non_ref_pic']
+            top = expected + d0
+            return top, top + sps['offset_for_top_to_bottom_field'] + d1, 0, fno
+        # 8.2.1.3
+        if idr:
+            temp = 0
+        elif nal_ref_idc == 0:
+            temp = 2 * (fno + frame_num) - 1                                  # (8-12)
+        else:
+            temp = 2 * (fno + frame_num)
+        return temp, temp, 0, fno
+
+    def after_picture(self, frame_num, ref, has5, top, bot, msb, lsb, fno):
+        """The "previous picture" state 8.2.1 reads, after each picture (a "non-existing" frame too)."""
+        if has5:
+            temp = min(top, bot)                                              # 8.2.1, after an mmco 5
+            top, bot = top - temp, bot - temp
+        self.prevFrameNumOffset = 0 if has5 else fno
+        self.prevFrameNum = 0 if has5 else frame_num
+        if ref and self.sps['pic_order_cnt_type'] == 0:
+            self.prevMsb, self.prevLsb = (0, top) if has5 else (msb, lsb)
+        return min(top, bot)
 
     # ---- 8.2.4.1 ----
     def FrameNumWrap(self, f, frame_num):
@@ -231,8 +298,12 @@ class Refs:
 
     # ---- 8.2.5.1 for the picture whose slice is sh ----
     def finish(self, sh):
+        top, bot, msb, fno = self.cur
+        has5 = any(op['op'] == 5 for op in sh.mmco)
+        poc = self.after_picture(sh.frame_num, sh.nal_ref_idc != 0, has5, top, bot, msb, sh.pic_order_cnt_lsb, fno)
         if sh.nal_ref_idc != 0:
             cur = Frame(sh.frame_num)
+            cur.poc = poc
             if sh.idr:
                 for f in list(self.frames):
                     self.unmark(f)
@@ -257,8 +328,13 @@ class Refs:
         self.have_prev = True
         self.trace()
 
-    # ---- 8.2.5.2 before the picture whose first slice is sh ----
+    # ---- 8.2.5.2 before the picture whose first slice is sh, then its order count (8.2.1) ----
     def begin(self, sh):
+        self.gaps(sh)
+        self.cur = self.order_count(sh.frame_num, sh.nal_ref_idc, sh.idr, sh.pic_order_cnt_lsb,
+                                    sh.delta_pic_order_cnt_bottom, sh.delta_pic_order_cnt[0], sh.delta_pic_order_cnt[1])
+
+    def gaps(self, sh):
         if sh.idr or not self.have_prev:
             return
         if sh.frame_num == self.PrevRefFrameNum or sh.frame_num == (self.PrevRefFrameNum + 1) % self.MaxFrameNum:
@@ -268,7 +344,12 @@ class Refs:
         UnusedShortTermFrameNum = (self.PrevRefFrameNum + 1) % self.MaxFrameNum   # (7-26)
         while UnusedShortTermFrameNum != sh.frame_num:
             self.sliding_window(UnusedShortTermFrameNum)
-            self.frames.append(Frame(UnusedShortTermFrameNum, nonexisting=True))
+            g = Frame(UnusedShortTermFrameNum, nonexisting=True)
+            if self.sps['pic_order_cnt_type'] != 0:
+                # 8.2.5.2: its order count by 8.2.1, nal_ref_idc not 0, delta_pic_order_cnt[ 0 / 1 ] inferred 0
+                top, bot, msb, fno = self.order_count(UnusedShortTermFrameNum, 1, False, 0, 0, 0, 0)
+                g.poc = self.after_picture(UnusedShortTermFrameNum, True, False, top, bot, msb, 0, fno)
+            self.frames.append(g)
             self.PrevRefFrameNum = UnusedShortTermFrameNum
             self.trace('gaprefs')
             UnusedShortTermFrameNum = (UnusedShortTermFrameNum + 1) % self.MaxFrameNum
@@ -280,30 +361,35 @@ class Refs:
         PicNum = lambda f: self.FrameNumWrap(f, sh.frame_num)                 # (8-28)
         LongTermPicNum = lambda f: f.LongTermFrameIdx                          # (8-29)
         init = sorted(self.short(), key=PicNum, reverse=True) + sorted(self.long(), key=LongTermPicNum)
-        n = num_ref_idx_l0_active_minus1 + 1
+        self.events.append('list0 ' + ' '.join(self.modify(sh, 0, init, num_ref_idx_l0_active_minus1 + 1)))
+
+    # ---- 8.2.4.3, list X of n entries from the initial list `init` ----
+    def modify(self, sh, X, init, n):
+        PicNum = lambda f: self.FrameNumWrap(f, sh.frame_num)                 # (8-28)
+        LongTermPicNum = lambda f: f.LongTermFrameIdx                          # (8-29)
         L = (init + [None] * n)[:n] + [None]   # one longer while modifying (8.2.4.3.1 NOTE 2)
         MaxPicNum = self.MaxFrameNum
         CurrPicNum = sh.frame_num
-        refIdxL0 = 0
-        picNumL0Pred = CurrPicNum
-        for idc, v in sh.rplm[0]:
+        refIdxLX = 0
+        picNumLXPred = CurrPicNum
+        for idc, v in sh.rplm[X]:
             if idc in (0, 1):
                 if idc == 0:
-                    picNumL0NoWrap = picNumL0Pred - (v + 1)                    # (8-34)
-                    if picNumL0NoWrap < 0:
-                        picNumL0NoWrap += MaxPicNum
+                    picNumLXNoWrap = picNumLXPred - (v + 1)                    # (8-34)
+                    if picNumLXNoWrap < 0:
+                        picNumLXNoWrap += MaxPicNum
                 else:
-                    picNumL0NoWrap = picNumL0Pred + (v + 1)                    # (8-35)
-                    if picNumL0NoWrap >= MaxPicNum:
-                        picNumL0NoWrap -= MaxPicNum
-                picNumL0Pred = picNumL0NoWrap
-                picNumL0 = picNumL0NoWrap - MaxPicNum if picNumL0NoWrap > CurrPicNum else picNumL0NoWrap   # (8-36)
-                xs = [f for f in self.short() if PicNum(f) == picNumL0 and not f.nonexisting]
+                    picNumLXNoWrap = picNumLXPred + (v + 1)                    # (8-35)
+                    if picNumLXNoWrap >= MaxPicNum:
+                        picNumLXNoWrap -= MaxPicNum
+                picNumLXPred = picNumLXNoWrap
+                picNumLX = picNumLXNoWrap - MaxPicNum if picNumLXNoWrap > CurrPicNum else picNumLXNoWrap   # (8-36)
+                xs = [f for f in self.short() if PicNum(f) == picNumLX and not f.nonexisting]
                 if not xs:
-                    raise Bad('a modification names no short-term frame (picNumL0 %d)' % picNumL0)
+                    raise Bad('a modification names no short-term frame (picNumL%d %d)' % (X, picNumLX))
                 pic = xs[0]
                 F = lambda e: PicNum(e) if (e is not None and e.marking == 'short') else MaxPicNum
-                target = picNumL0
+                target = picNumLX
             else:
                 xs = [f for f in self.long() if LongTermPicNum(f) == v]
                 if not xs:
@@ -312,12 +398,12 @@ class Refs:
                 MaxLT = -1 if self.MaxLongTermFrameIdx is None else self.MaxLongTermFrameIdx
                 F = lambda e: LongTermPicNum(e) if (e is not None and e.marking == 'long') else 2 * (MaxLT + 1)
                 target = v
-            for cIdx in range(n, refIdxL0, -1):                               # (8-37) / (8-38)
+            for cIdx in range(n, refIdxLX, -1):                               # (8-37) / (8-38)
                 L[cIdx] = L[cIdx - 1]
-            L[refIdxL0] = pic
-            refIdxL0 += 1
-            nIdx = refIdxL0
-            for cIdx in range(refIdxL0, n + 1):
+            L[refIdxLX] = pic
+            refIdxLX += 1
+            nIdx = refIdxLX
+            for cIdx in range(refIdxLX, n + 1):
                 if F(L[cIdx]) != target:
                     L[nIdx] = L[cIdx]
                     nIdx += 1
@@ -329,7 +415,27 @@ class Refs:
                 words.append('l%d' % e.LongTermFrameIdx)
             else:
                 words.append('s%d' % e.FrameNum)
-        self.events.append('list0 ' + ' '.join(words))
+        return words
+
+    # ---- 8.2.4.2.3 and 8.2.4.3 for a B slice ----
+    def lists_b(self, sh, n0, n1):
+        if not [f for f in self.frames if not f.nonexisting]:
+            raise Bad('a B slice with no reference frame')
+        cur = min(self.cur[0], self.cur[1])                                  # PicOrderCnt( CurrPic )
+        type0 = self.sps['pic_order_cnt_type'] == 0
+        st = [f for f in self.short() if not (type0 and f.nonexisting)]
+        poc = lambda f: f.poc
+        L0 = sorted([f for f in st if f.poc < cur], key=poc, reverse=True) + \
+            sorted([f for f in st if f.poc >= cur], key=poc)
+        L1 = sorted([f for f in st if f.poc > cur], key=poc) + \
+            sorted([f for f in st if f.poc <= cur], key=poc, reverse=True)
+        lt = sorted(self.long(), key=lambda f: f.LongTermFrameIdx)
+        L0 += lt
+        L1 += lt
+        if len(L1) > 1 and L1 == L0:
+            L1[0], L1[1] = L1[1], L1[0]
+        self.events.append('list0 ' + ' '.join(self.modify(sh, 0, L0, n0)))
+        self.events.append('list1 ' + ' '.join(self.modify(sh, 1, L1, n1)))
 
 
 def run(path):
@@ -343,15 +449,19 @@ def run(path):
                 sid = first(el, 'seq_parameter_set_id')
                 spss[sid] = {n: first(el, n, 0) for n in ('log2_max_frame_num_minus4', 'pic_order_cnt_type',
                                                           'max_num_ref_frames', 'gaps_in_frame_num_value_allowed_flag',
-                                                          'frame_mbs_only_flag')}
+                                                          'frame_mbs_only_flag', 'log2_max_pic_order_cnt_lsb_minus4',
+                                                          'offset_for_non_ref_pic',
+                                                          'offset_for_top_to_bottom_field')}
+                spss[sid]['offset_for_ref_frame'] = [v for n, v in el if n == 'offset_for_ref_frame']
             elif t == 8:
                 ppss[first(el, 'pic_parameter_set_id')] = (first(el, 'seq_parameter_set_id'),
-                                                           first(el, 'num_ref_idx_l0_default_active_minus1'))
+                                                           first(el, 'num_ref_idx_l0_default_active_minus1'),
+                                                           first(el, 'num_ref_idx_l1_default_active_minus1'))
             elif t in (1, 5):
                 if first(el, 'slice_type') is None:
                     continue   # a header drishti could not read whole
                 sh = Slice(el)
-                sid, l0_default = ppss[sh.pps_id]
+                sid, l0_default, l1_default = ppss[sh.pps_id]
                 sps = spss[sid]
                 if not sps['frame_mbs_only_flag']:
                     r.events.append('off')
@@ -364,6 +474,9 @@ def run(path):
                     r.begin(sh)
                 if sh.slice_type in (0, 3):
                     r.list0(sh, sh.l0_m1 if sh.override else l0_default)
+                if sh.slice_type == 1:
+                    r.lists_b(sh, (sh.l0_m1 if sh.override else l0_default) + 1,
+                              (sh.l1_m1 if sh.override else l1_default) + 1)
                 prev = sh
         if prev is not None:
             r.finish(prev)

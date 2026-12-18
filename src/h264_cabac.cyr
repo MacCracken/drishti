@@ -47,6 +47,7 @@ enum H264CabacConst {
 
 var H264_CABAC_MN = 0;   # m / n, 1024 i64 (kept; 0 until built)
 var H264_CABAC_ST = 0;   # per pStateIdx, 64 i64 (kept)
+var H264_CABAC_BT = 0;   # B slices' bin strings, 37 i64 (kept; h264_cabac_fill_b)
 
 # The fill: scripts/refs/h264_cabac_ref.py --emit, unchanged.
 fn h264_cabac_fill(mn, st): i64 {
@@ -327,15 +328,36 @@ fn h264_cabac_fill(mn, st): i64 {
     return 0;
 }
 
+# The B rows of Tables 9-37 and 9-38, read from the spec by `scripts/refs/h264_cabac_ref.py --emit-b` (prefix-free
+# and complete there), unchanged: each entry value | ( length << 16 ) | ( bins << 24 ), the first bin the most
+# significant; the Intra prefix of mb_type as value 255.
+fn h264_cabac_fill_b(bt): i64 {
+    # B slices: mb_type (Table 9-37, the Intra prefix as 255) at 0..23, sub_mb_type (Table 9-38) at 24..36
+    dr_fill4(bt, 0, 65536, 67305473, 84082690, 805699587);
+    dr_fill4(bt, 4, 822476804, 839254021, 856031238, 872808455);
+    dr_fill4(bt, 8, 889585672, 906362889, 923140106, 1040580619);
+    dr_fill4(bt, 12, 1879506956, 1896284173, 1913061390, 1929838607);
+    dr_fill4(bt, 16, 1946615824, 1963393041, 1980170258, 1996947475);
+    dr_fill4(bt, 20, 2013724692, 2030501909, 1057357846, 1023803647);
+    dr_fill4(bt, 24, 65536, 67305473, 84082690, 402980867);
+    dr_fill4(bt, 28, 419758084, 436535301, 453312518, 939917319);
+    dr_fill4(bt, 32, 956694536, 973471753, 990248970, 503644171);
+    store64(bt + (36 * 8), 520421388);
+    return 0;
+}
+
 # Build the tables once. Returns DR_OK, or DR_ERR_OOM (nothing kept: a later
 # call tries again).
 fn h264_cabac_init(): i64 {
     if (H264_CABAC_MN != 0) { return DR_OK; }
     var mn = dr_alloc_keep(H264_CABAC_NCTX * 8);
     var st = dr_alloc_keep(64 * 8);
-    if ((mn == 0) || (st == 0)) { return DR_ERR_OOM; }
+    var bt = dr_alloc_keep(37 * 8);
+    if ((mn == 0) || (st == 0) || (bt == 0)) { return DR_ERR_OOM; }
     h264_cabac_fill(mn, st);
+    h264_cabac_fill_b(bt);
     H264_CABAC_ST = st;
+    H264_CABAC_BT = bt;
     H264_CABAC_MN = mn;
     return DR_OK;
 }
@@ -690,6 +712,61 @@ fn h264_cabac_mvd(cab, comp, inc0, out): i64 {
     h264_cabac_tr(pos, "mvd", v);
     store64(out, v);
     return DR_OK;
+}
+
+# Bins decoded one by one and compared, after each, with the entries [first, first + n) of the B table (9.3.3):
+# the matched entry's value (255 for mb_type's Intra prefix), or -1 when 8 bins match none (no string is longer
+# than 7). The contexts by Tables 9-39 / 9-41: `kind` 0, mb_type's prefix (ctxIdxOffset 27): bin 0 27 + inc0, bin 1
+# 30, bin 2 ( b1 != 0 ) ? 31 : 32, bins >= 3 32; kind 1, sub_mb_type (36): bin 0 36, bin 1 37, bin 2 ( b1 != 0 ) ?
+# 38 : 39, bins >= 3 39.
+fn h264_cabac_btab(cab, first, n, kind, inc0): i64 {
+    var bins = 0;
+    var len = 0;
+    var b1 = 0;
+    while (len < 8) {
+        var c = 0;
+        if (kind == 0) {
+            c = 32;
+            if (len == 0) { c = 27 + inc0; }
+            if (len == 1) { c = 30; }
+            if ((len == 2) && (b1 != 0)) { c = 31; }
+        } else {
+            c = 39;
+            if (len == 0) { c = 36; }
+            if (len == 1) { c = 37; }
+            if ((len == 2) && (b1 != 0)) { c = 38; }
+        }
+        var b = h264_cabac_decision(cab, c);
+        if (len == 1) { b1 = b; }
+        bins = (bins << 1) | b;
+        len = len + 1;
+        var k = 0;
+        while (k < n) {
+            var e = load64(H264_CABAC_BT + ((first + k) * 8));
+            if ((((e >> 16) & 255) == len) && ((e >> 24) == bins)) { return e & 255; }
+            k = k + 1;
+        }
+    }
+    return 0 - 1;
+}
+
+# mb_type of a B slice (Table 9-37's B rows; bin 0's ctxIdxInc `inc0` by 9.3.3.1.1.3): 0..22, or for the Intra
+# prefix 23 + Table 9-36's value under ctxIdxOffset 32. Traced as mb_type from the prefix's start. Returns the value,
+# or -1 for a bin string the table does not hold (the caller's H264_ERR_BAD_MB).
+fn h264_cabac_mb_type_b(cab, inc0): i64 {
+    var pos = dr_br_bit_pos(load64(cab + 16));
+    var v = h264_cabac_btab(cab, 0, 24, 0, inc0);
+    if (v == 255) { v = 23 + h264_cabac_mb_type_i(cab, 32, 0); }
+    if (v >= 0) { h264_cabac_tr(pos, "mb_type", v); }
+    return v;
+}
+
+# sub_mb_type of a B slice (Table 9-38's B rows): 0..12, or -1 as h264_cabac_mb_type_b.
+fn h264_cabac_sub_mb_type_b(cab): i64 {
+    var pos = dr_br_bit_pos(load64(cab + 16));
+    var v = h264_cabac_btab(cab, 24, 13, 1, 0);
+    if (v >= 0) { h264_cabac_tr(pos, "sub_mb_type", v); }
+    return v;
 }
 
 # end_of_slice_flag (DecodeTerminate).

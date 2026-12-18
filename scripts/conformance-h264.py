@@ -539,6 +539,7 @@ def ours_mb_units(path, i16_decision=True, p_intra_hidden=False):
     units = []
     cur = None
     p_slice = False   # the unit's slice_type is a P one (slice_type % 5 == 0, Table 7-6)
+    b_slice = False   # a B one (slice_type % 5 == 1)
     cabac = False     # the unit's slice data is CABAC ("# cabac")
     mb_type = 0
     pos0 = None       # an intra_16x16_decision's position, for the mb_type after it
@@ -549,6 +550,7 @@ def ours_mb_units(path, i16_decision=True, p_intra_hidden=False):
                 cur = [False, []]
                 units.append(cur)
                 p_slice = False
+                b_slice = False
                 cabac = False
                 continue
             if line.startswith('# cabac'):
@@ -573,7 +575,8 @@ def ours_mb_units(path, i16_decision=True, p_intra_hidden=False):
             if p[1] == 'mb_type' and not i16_decision and pos0 is not None:
                 p[0] = str(pos0)
                 pos0 = None
-            if p_intra_hidden and cabac and p_slice and p[1] == 'mb_type' and int(p[2]) >= 5:
+            if p_intra_hidden and cabac and p[1] == 'mb_type' and (
+                    (p_slice and int(p[2]) >= 5) or (b_slice and int(p[2]) >= 23)):
                 hidden = int(p[0])
                 continue
             if hidden is not None and p[1] in P_INTRA_FIRST:
@@ -581,6 +584,7 @@ def ours_mb_units(path, i16_decision=True, p_intra_hidden=False):
                 hidden = None
             if p[1] == 'slice_type':
                 p_slice = int(p[2]) % 5 == 0
+                b_slice = int(p[2]) % 5 == 1
             if p[1] == 'mb_type':
                 mb_type = int(p[2])
             if p[1] == 'coded_block_pattern' and cabac:
@@ -589,7 +593,7 @@ def ours_mb_units(path, i16_decision=True, p_intra_hidden=False):
                 continue   # JM prints no derived Intra4x4PredMode lines for a CABAC slice
             elif p[1] == 'coded_block_pattern':
                 # Table 9-4's Inter column for a P slice's mb_type 0..4 (Table 7-13), else the Intra one
-                code = CBP_INTER_CODE if p_slice and mb_type < 5 else CBP_INTRA_CODE
+                code = CBP_INTER_CODE if (p_slice and mb_type < 5) or (b_slice and mb_type < 23) else CBP_INTRA_CODE
                 cur[1].append((int(p[0]), 'coded_block_pattern_codenum', code[int(p[2])]))
             elif p[1] in MB_ELEMENTS:
                 cur[1].append((None if p[1] in UNPOSITIONED else int(p[0]), p[1], int(p[2])))
@@ -650,7 +654,7 @@ def ours_ref_events(path):
     ev = []
     with open(path) as f:
         for line in f:
-            if not line.startswith('# refs') and not line.startswith('# list0') and not line.startswith('# gaprefs'):
+            if not line.startswith(('# refs', '# list0', '# list1', '# gaprefs')):
                 continue
             w = line.split()
             if w[1] == 'refs-off':
@@ -662,7 +666,7 @@ def ours_ref_events(path):
                                                [tuple(int(y) for y in x[1:].split(':')) for x in w[2:]
                                                 if x[0] == 'l'])[1:])
             else:
-                ev.append(('list0', tuple(w[2:])))
+                ev.append((w[1], tuple(w[2:])))
     return ev
 
 
@@ -678,8 +682,8 @@ def port_ref_events(path):
             a, b = line[len(w[0]) + 1:].split('|')
             ev.append((w[0],) + refs_state([int(x) for x in a.split()],
                                            [tuple(int(y) for y in x.split(':')) for x in b.split()])[1:])
-        elif w[0] == 'list0':
-            ev.append(('list0', tuple(w[1:])))
+        elif w[0] in ('list0', 'list1'):
+            ev.append((w[0], tuple(w[1:])))
         elif w[0] == 'off':
             ev.append(('off',))
         else:
@@ -791,8 +795,8 @@ def refs_case(v, wd, stream):
     bad = [e for e in ours if e[0] == 'error']
     if bad:
         return ('refs', v.name, 'REGRESSED', 'a conformance stream refused: %s' % (bad[0],))
-    detail = '%d marking states, %d P-slice lists' % (sum(1 for e in ours if e[0] in ('refs', 'gaprefs')),
-                                                    sum(1 for e in ours if e[0] == 'list0'))
+    detail = '%d marking states, %d lists' % (sum(1 for e in ours if e[0] in ('refs', 'gaprefs')),
+                                              sum(1 for e in ours if e[0] in ('list0', 'list1')))
     why = FFTRACE_EXCEPTIONS.get(v.name) or REFS_FF_EXCEPTIONS.get(v.name)
     if why:
         return ('refs', v.name, 'MATCHED', detail + ' (no ffmpeg reading: ' + why + ')')
@@ -814,8 +818,8 @@ def refs_case(v, wd, stream):
 
 def refs_against_ffmpeg(v, port, ours, mine, ff):
     """The port's marking states against one ffmpeg reading of them."""
-    detail = '%d marking states, %d P-slice lists' % (sum(1 for e in ours if e[0] in ('refs', 'gaprefs')),
-                                                    sum(1 for e in ours if e[0] == 'list0'))
+    detail = '%d marking states, %d lists' % (sum(1 for e in ours if e[0] in ('refs', 'gaprefs')),
+                                              sum(1 for e in ours if e[0] in ('list0', 'list1')))
     gaps = sum(1 for e in port if e[0] == 'gaprefs')
     if gaps:
         # the port's states in ffmpeg's sequence, in order (ffmpeg's own between them: its frames for the gaps)
