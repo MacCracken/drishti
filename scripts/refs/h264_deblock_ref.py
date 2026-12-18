@@ -393,10 +393,13 @@ def bS_b(P, Q):
 def bs_b_answers():
     """bsbkat( pfP, pfQ, P's pictures L0 L1, Q's, P's vectors L0 x y L1 x y, Q's, bS ): hand-picked pairs for each
     condition, then pairs drawn over two pictures and vectors about the threshold of 4. A list a partition does not
-    use is given picture 99 and vector ( 999, -999 ): it must not count."""
-    def part(pf, r0, r1, m0, m1):
-        return {'pf': pf, 'ref': (r0 if pf[0] else 99, r1 if pf[1] else 99),
-                'mv': (m0 if pf[0] else (999, -999), m1 if pf[1] else (999, -999))}
+    use is given a poison of its own side's (P picture 99, ( 999, -999 ); Q 98, ( -777, 555 )): it must not count."""
+    def part(pf, r0, r1, m0, m1, side):
+        # a list not used holds a poison of its own on each side (P: picture 99, (999, -999); Q: 98, (-777, 555)): the
+        # same poison on both sides would hide a mutant that reads the unused list of both (the 0.9.2 cut's review)
+        bad_r, bad_m = (99, (999, -999)) if side == 0 else (98, (-777, 555))
+        return {'pf': pf, 'ref': (r0 if pf[0] else bad_r, r1 if pf[1] else bad_r),
+                'mv': (m0 if pf[0] else bad_m, m1 if pf[1] else bad_m)}
     cases = [
         ((1, 0), 5, 0, (0, 0), (0, 0), (1, 0), 5, 0, (3, -3), (0, 0)),     # one each, same picture, near: 0
         ((1, 0), 5, 0, (0, 0), (0, 0), (0, 1), 0, 5, (0, 0), (0, 4)),      # L0 against L1, the same picture: by picture
@@ -409,6 +412,7 @@ def bs_b_answers():
         ((1, 1), 5, 5, (0, 0), (8, 0), (1, 1), 5, 5, (0, 0), (8, 0)),      # straight near: 0
         ((1, 1), 5, 5, (0, 0), (8, 0), (1, 1), 5, 5, (4, 0), (4, 0)),      # far both ways: 1
         ((0, 1), 6, 6, (0, 0), (-2, 5), (0, 1), 0, 6, (0, 0), (-2, 1)),    # L1 alone each, vertical 4: 1
+        ((1, 0), 5, 0, (2, 2), (0, 0), (0, 1), 0, 5, (0, 0), (3, 1)),      # L0 alone beside L1 alone, one picture, near: 0
     ]
     rnd = random.Random(42)
     for _ in range(160):
@@ -432,7 +436,7 @@ def bs_b_answers():
     print('    #   mvQ L0 x, y, L1 x, y, bS); pf: bit 0 predFlagL0, bit 1 predFlagL1')
     tally = {0: 0, 1: 0}
     for (pp, rp0, rp1, mp0, mp1, pq, rq0, rq1, mq0, mq1) in cases:
-        P, Q = part(pp, rp0, rp1, mp0, mp1), part(pq, rq0, rq1, mq0, mq1)
+        P, Q = part(pp, rp0, rp1, mp0, mp1, 0), part(pq, rq0, rq1, mq0, mq1, 1)
         b = bS_b(P, Q)
         tally[b] += 1
         f = lambda X: X['pf'][0] + 2 * X['pf'][1]

@@ -1318,12 +1318,70 @@ fn test_cabac_qp_delta_bound() {
     return 0;
 }
 
+# The edges of three ranges (0.9.2 cut; the review found each last valid value unpinned in the unit suites): each
+# value encoded alone by scripts/refs/h264_cabac_enc_ref.py --bounds (the spec-literal 9.3.4 encoder) from contexts of
+# initialisation type t at QP 26, then flushed. mb_qp_delta 25 and -26 read back, 26 and -27 refused (7.4.5); mvd
+# 32767 and -32768 read back, 32768 and -32769 refused (7.4.5.1); a luma 4x4 block's first level 32767 and -32768 read
+# back, 32768 and -32769 refused (8.5.12's 8-bit level range). mb_qp_delta 26 is a complete bin string (Table 9-3's
+# 51, the U string read to 52) the macroblock layer refuses by 7.4.5's range: read back here
+var Bnd_Bad = 0;
+fn bnd(kind, t, v, valid, hex): i64 {
+    Kt_len = 0;
+    Kt_pos = 0;
+    kt(hex);
+    var n = 0;
+    var data = kt_hex(&n);
+    var cab = h264_cabac_new();
+    var br = dr_br_init(data, n);
+    var rc = h264_cabac_start(cab, br, t, 26);
+    var got = 0 - 1000000;
+    if (rc == DR_OK) {
+        if (kind == 0) { rc = h264_cabac_mb_qp_delta(cab, 0, &got); }
+        if (kind == 1) { rc = h264_cabac_mvd(cab, 0, 0, &got); }
+        if (kind == 2) {
+            var coeff = alloc(16 * 8);
+            var nz = 0;
+            rc = h264_cabac_block(cab, 2, 0, 0, 15, 16, coeff, &nz);
+            got = load64(coeff);
+        }
+    }
+    var ok = 0;
+    if ((valid != 0) && (rc == DR_OK) && (got == v)) { ok = 1; }   # (valid 2: read back; the caller refuses it)
+    if ((valid == 0) && (rc == H264_ERR_BAD_MB)) { ok = 1; }
+    if (ok == 0) {
+        Bnd_Bad = Bnd_Bad + 1;
+        assert_eq((kind * 1000000) + got, (kind * 1000000) + v, "a range edge (kind * 1000000 + value)");
+        assert_eq(rc * 10 + valid, 0 - 1, "its result * 10 + valid (forced to show)");
+    }
+    return 0;
+}
+fn test_cabac_bounds() {
+    # h264_cabac_enc_ref.py --bounds: bnd(kind 0 mb_qp_delta / 1 mvd / 2 level, init type, value, valid, HEX);
+    #   valid 1 in range, 0 refused where read, 2 a complete bin string out of range (the caller refuses it)
+    bnd(0, 0, 25, 1, "f7000a9f80");
+    bnd(0, 0, -26, 1, "f7000947c0");
+    bnd(0, 0, 26, 2, "f70009a7c0");
+    bnd(0, 0, -27, 0, "f7000897c0");
+    bnd(1, 1, 32767, 1, "168e96f786");
+    bnd(1, 1, -32768, 1, "168e96fffe");
+    bnd(1, 1, 32768, 0, "168e96fd2a");
+    bnd(1, 1, -32769, 0, "168e97016880");
+    bnd(2, 0, 32767, 1, "767fc179fd0b54b4");
+    bnd(2, 0, -32768, 1, "767fc179fd0b666c");
+    bnd(2, 0, 32768, 0, "767fc179fd0b6084");
+    bnd(2, 0, -32769, 0, "767fc179fd0b723c");
+
+    assert_eq(Bnd_Bad, 0, "the range edges: the last valid values read back, the first invalid refused");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_cabac_kats();
     test_cabac_layout();
     test_cabac_engine_edges();
     test_cabac_qp_delta_bound();
+    test_cabac_bounds();
     var r = assert_summary();
     if (r > 255) { r = 255; }
     return r;

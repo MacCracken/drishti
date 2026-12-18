@@ -4,10 +4,69 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### 0.9.2 (in progress) — H.264: Main (CABAC, B slices, weighted prediction)
+## [0.9.2] - 2026-12-18
 
-**0.9.2's outcome:** every in-scope Main vector of the JVT suite (39: CABAC, B slices, weighted prediction, alone and
-together), and x264 / openh264 Main encodes, decode every frame bit-exact. Its bites, newest first:
+**H.264: Main decodes.** CABAC (its engine, every context's initialisation, every binarization of I, P and B slices),
+explicit weighted prediction of P slices, and B slices — their macroblock layer under both entropy coders, reference
+list 1, direct prediction spatial and temporal over each reference picture's kept motion, motion vector prediction
+of both lists, bi-prediction, implicit and explicit weights, and the deblocking strength of B edges. **0.9.2's outcome
+holds:** every in-scope Main vector of the JVT suite decodes every frame bit-exact to JM (79 vectors `all`; the
+in-scope vectors left are the 22 FRExt ones that need the 8x8 transform, 0.9.3), every CABAC and B slice of the
+corpus is held symbol by symbol to JM's traces, and x264 / openh264 Main encodes match their judges — ffmpeg (one
+thread) with openh264 for P, with GStreamer's Vulkan decoder for B, openh264 not decoding B pictures as the spec says.
+Bites, newest first:
+
+- **Bite 5, the cut: three independent reviews, their findings repaired, the version.**
+  - **The review:** three reviewers, each in a git worktree of its own at ead86b0, given the code and the spec but
+    not the author's conclusions: CABAC and the parse under hostile input; B motion and inter reconstruction; the
+    picture buffer, decoder state and the gate's honesty. Each invented its own mutants (146, 143 and 73) and
+    streams: the parse review fuzzed 31,464 mutated streams and probed every in-scope vector for values at their
+    ranges' edges; the motion review crafted about 200 streams (long-term references, chosen POCs, a B reference
+    picture as the co-located one, weights at 8-298's extremes) and matched the Vulkan decoder on every one; the
+    buffer review crafted 138 (long-term RefPicList1[ 0 ], bottom-field order counts, mmco 5 on B references, size
+    changes at IDR pictures) and recomputed all 22 crafted-stream digests from ffmpeg and the Vulkan decoder. None
+    found a pixel-level spec deviation or a reachable crash; all found evidence missing.
+  - **Repaired — code:** an I_PCM pcm_alignment_zero_bit of 1 is refused (7.3.5: "a bit equal to 0"), as a
+    cabac_alignment_one_bit of 0 already was; ffmpeg skips it. Comments fixed: the record's picture ids of a list a
+    partition does not use hold 0 (the first picture's id), valid only under its prediction flags; the decoder's and
+    the DPB's module headers still described CAVLC I / P only.
+  - **Repaired — evidence (each with the mutant it now kills, run before and after):**
+    - **No test held list 1's size limit** (num_ref_idx_l1_active_minus1 0..15 in a frame): without the check a B
+      slice's pred_weight_table writes 64 bytes a reference past a 4 KB table (2,001 references: about 130 KB, no
+      error). Now 16 is refused with and without weights, 15 parses.
+    - **Range edges** no unit test held: mb_qp_delta -26, mvd 32767 / -32768, a coefficient level 32767 / -32768
+      read back and the first value past each refused — encoded alone by `scripts/refs/h264_cabac_enc_ref.py
+      --bounds` (the spec-literal 9.3.4 encoder); chroma_log2_weight_denom 8, a weight offset of -129 and CAVLC
+      sub_mb_type 13 refused; a derived vector of -32769 refused (it would have wrapped to 32767).
+    - **The co-located picture's kept motion:** list 1's picture ids, vectors and reference indices copied from
+      list 0 survived every suite and the gate; a co-located picture predicting from list 1 alone, saved and read
+      back under both direct modes, now shows each. The buffer growing for a larger picture after an IDR picture has
+      a test (kept at the old size, the larger picture's motion overruns it: the review's stream corrupted the heap
+      and a valid unit was refused as `chroma-format`).
+    - **direct_8x8_inference_flag 0** (bite 4a's bug class): no unit stream had it; `craft-b-d0`, crafted at level
+      2 (Table A-4 requires 1 from level 3), decodes as ffmpeg and the Vulkan decoder do.
+    - **A long-term RefPicList1[ 0 ]**: the lists' long-term flags were unwitnessed in CI and corpus alike;
+      `craft-b-lt` / `craft-b-lt-w1` (the generator's new `lt`: mmco 4 and 3 on a P picture, list 1 modified by
+      long_term_pic_num) hold implicit weights' and colZeroFlag's long-term rules.
+    - **A frame's PicOrderCnt as Min( top, bottom )** for B lists and weights: a decoder test with
+      delta_pic_order_cnt_bottom -2 whose implicitly weighted samples (62, 65; the top field's would give 84, 86)
+      are worked by the port.
+    - **Port cases at the boundaries the mutants found:** td -9 (truncating Abs( td / 2 )), DistScaleFactor
+      clipped at -1024 and its + 32, implicit w1 of -65 and 129; the bS port's poison for a list a partition does not
+      use now differs between its two sides (the same poison on both hid a mutant), and an L0-alone partition beside
+      an L1-alone one on one picture; spatial direct's mvp with refIdxLX 1; colZeroFlag's window at -2 and 2; B lists
+      with long-term frames placed out of POC order, six short-term frames, long-term frames alone, "non-existing"
+      frames alone; delta_pic_order_cnt[ 0 ] / [ 1 ] beginning a picture under POC type 1.
+  - **Documented, not changed:** a second ffmpeg departure (MMCO_RESET leaves a B reference's order count
+    unadjusted, `h264_refs.c`) beside its per-picture `ref_poc`, and its SIMD weighting departing from its own C path
+    at an inferred weight of 128 (docs/sources.md); the kept motion's memory and the MaxDpbMbs bound, for 0.9.3's
+    memory bound (roadmap); the driver's trace mode holding a 1.5 GB trace for MV1_BRCM_D (state.md). Every review
+    survivor not repaired is equivalent: the reviewers listed why (an Intra record's cleared prediction flags, a list
+    the header parse caps, a fallback a directZero vector reaches anyway, and the like).
+  - **Gates at the cut:** make test 69 suites, 44,687 assertions; fuzz 7,442 (14,988 H.264 slice headers, 1,216
+    pictures, 0 oracle failures); `make conformance-h264` 690 / 0 / 0 in 12.1 minutes (trace 103, fftrace 205, refs
+    129, decode 206, gen 47); `make conformance` (AV1) 9311 / 0 / 0 / 0 in 43 minutes; bench / build / lint /
+    fmt-check / vet / version-check / dist-check / dup-check exit 0; dist stamped 0.9.2; every program builds.
 
 - **Bite 4b, weighted B prediction: CVWP2 and CVWP3 bit-exact to JM, every frame; every in-scope Main vector decodes.**
   - **Implicit weights** (weighted_bipred_idc 2; 8.4.2.3, 8.4.3): a bi-predicted partition weighted by its OWN

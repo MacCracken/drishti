@@ -213,9 +213,15 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   ffmpeg so predicts a direct block from the wrong picture; 8.4.1.2.3 maps the picture the co-located block's own
   slice referred to, as drishti and the Vulkan decoder do. A crafted stream that shows it (`craft-b-w1-split`) is
   held to the Vulkan decoder alone; the frame-threading departure of bite 4a is the same store, written only before
-  `setup_finished`. ffmpeg's weighting itself (`h264_mb.c` mc_part_weighted, `h264_parse.c`
+  `setup_finished`. **A second ffmpeg departure** (the 0.9.2 cut's review, read in n9.1 `h264_refs.c`, MMCO_RESET):
+  after a memory_management_control_operation 5 ffmpeg sets frame_num to 0 but does not subtract the picture's
+  tempPicOrderCnt from its order counts (8.2.1 and its NOTE 1), so a B reference picture carrying an mmco 5, later
+  a pic0 / pic1 of implicit weights, is weighted from the wrong count: ffmpeg differs from the Vulkan decoder and
+  drishti there (16 crafted streams), and the gate's agreement rule reports such a case as "cannot judge". ffmpeg's weighting itself (`h264_mb.c` mc_part_weighted, `h264_parse.c`
   ff_h264_pred_weight_table) follows 8.4.2.3: its bi-weighting folds the offsets in as ( ( o0 + o1 + 1 ) | 1 ) <<
-  logWD before the shift, exactly equal to 8-276. 0.9.2 bite 4b added 8.4.2.3 (which process for which slice and
+  logWD before the shift, exactly equal to 8-276 — but its x86 SIMD path departs from its own C path (`-cpuflags 0`
+  matches drishti and the Vulkan decoder) on an explicitly weighted B stream with an inferred weight of 128 at logWD
+  7 (the 0.9.2 cut's review), so the crafted explicit streams keep their denominators at 6 or less. 0.9.2 bite 4b added 8.4.2.3 (which process for which slice and
   flags), 8.4.2.3.2 (8-274 - 8-276) and 8.4.3 (implicit weights, 8-277 - 8-283, and explicit ones, 8-284 - 8-297);
   the implicit weights and the bi-weighted sample are held to `scripts/refs/h264_inter_ref.py --implicit` / `--wp2`.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,

@@ -1638,6 +1638,18 @@ fn test_new_picture() {
     var i0 = fx_sh(0, 0, 3, 1, 5, 0, 0);
     assert_eq(h264_sh_new_picture(i0, fx_sh(0, 0, 3, 1, 5, 0, 0), sps), 0, "IDR, same idr_pic_id");
     assert_eq(h264_sh_new_picture(i0, fx_sh(0, 0, 3, 1, 6, 0, 0), sps), 1, "IDR, idr_pic_id differs");
+    # pic_order_cnt_type 1 (the 0.9.2 cut's review: neither delta was witnessed): delta_pic_order_cnt[ 0 ] or [ 1 ]
+    # differing begins a picture — two non-reference pictures in a row share everything else; lsb ignored there
+    store64(sps + 88, 1);
+    var t1 = fx_sh(3, 0, 0, 0, 0, 0, 0);
+    var t2 = fx_sh(3, 0, 0, 0, 0, 0, 0);
+    store64(t2 + 88, 0 - 2);
+    assert_eq(h264_sh_new_picture(t1, t2, sps), 1, "type 1: delta_pic_order_cnt[ 0 ] differs");
+    var t3 = fx_sh(3, 0, 0, 0, 0, 0, 0);
+    store64(t3 + 96, 1);
+    assert_eq(h264_sh_new_picture(t1, t3, sps), 1, "type 1: delta_pic_order_cnt[ 1 ] differs");
+    assert_eq(h264_sh_new_picture(t1, fx_sh(3, 0, 0, 0, 0, 9, 0), sps), 0, "type 1: the lsb field is no matter");
+    store64(sps + 88, 0);
     return 0;
 }
 
@@ -1800,6 +1812,44 @@ fn test_mb_lists_b() {
     assert_eq(h264_dpb_lists_b(dpb, sps, sh), DR_OK, "E: built");
     assert_eq(lb_pack(dpb, 0), (2 * 256) + 1, "E: list 0 unmodified = 4 0");
     assert_eq(lb_pack(dpb, 1), (4 * 256) + 3, "E: list 1 = FrameNum 3 then 2 (8 moved down)");
+    # (the 0.9.2 cut's review) G: long-term frames by LongTermPicNum, not PicOrderCnt, with the frame of the larger
+    # index and the smaller order count placed first (each comparison by index: a mutant comparing the placed one's
+    # order count with the new one's index put it first)
+    dpb = lb_dpb(6);
+    lb_ref(dpb, 0, 0, H264_REF_LONG, 2, 0);
+    lb_ref(dpb, 8, 1, H264_REF_LONG, 1, 0);
+    lb_ref(dpb, 4, 2, H264_REF_SHORT, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(3, 3, 3)), DR_OK, "G: built");
+    assert_eq(lb_pack(dpb, 0), (((3 * 256) + 101) * 256) + 102, "G: list 0 = s2 l1 l2");
+    # H: six short-term frames (the lists hold up to 32; a gather capped low refused them)
+    dpb = lb_dpb(10);
+    lb_ref(dpb, 2, 0, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 4, 1, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 6, 2, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 12, 3, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 14, 4, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 16, 5, H264_REF_SHORT, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(6, 4, 4)), DR_OK, "H: six frames built");
+    assert_eq(lb_pack(dpb, 0), (((((3 * 256) + 2) * 256) + 1) * 256) + 4, "H: list 0 = 6 4 2 12");
+    assert_eq(lb_pack(dpb, 1), (((((4 * 256) + 5) * 256) + 6) * 256) + 3, "H: list 1 = 12 14 16 6");
+    # I: long-term frames alone: lists of them (no short-term frame is needed)
+    dpb = lb_dpb(6);
+    lb_ref(dpb, 2, 0, H264_REF_LONG, 0, 0);
+    lb_ref(dpb, 8, 1, H264_REF_LONG, 1, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(2, 2, 2)), DR_OK, "I: long-term frames alone built");
+    assert_eq(lb_pack(dpb, 0), (100 * 256) + 101, "I: list 0 = l0 l1");
+    # J: "non-existing" short-term frames alone (POC type 2 keeps them in the lists): no frame that exists, refused
+    dpb = lb_dpb(6);
+    lb_ref(dpb, 2, 0, H264_REF_SHORT, 0, 1);
+    lb_ref(dpb, 4, 1, H264_REF_SHORT, 0, 1);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(2, 2, 2)), H264_ERR_BAD_REF, "J: no frame that exists: refused");
+    # the current picture's PicOrderCnt is Min( TopFieldOrderCnt, BottomFieldOrderCnt ) (8-1), either the smaller
+    dpb = lb_dpb(6);
+    store64(dpb + 152, 10);
+    store64(dpb + 160, 7);
+    assert_eq(h264_dpb_cur_poc(dpb), 7, "the bottom field's, the smaller");
+    store64(dpb + 152, 3);
+    assert_eq(h264_dpb_cur_poc(dpb), 3, "the top field's, the smaller");
     return 0;
 }
 
@@ -1815,6 +1865,12 @@ fn test_mb_dpb_motion() {
     store64(b, h264_dpb_slot_id(dpb, i));   # what h264_pic_save_motion writes first
     assert_eq(h264_dpb_motion(dpb, i), b, "saved under its id: found");
     assert_eq(h264_dpb_motion_for(dpb, i, h264_mot_size(1)), b, "a smaller picture's reuses it");
+    # a larger picture's (after an IDR picture of another size): the buffer grows, never a smaller one reused
+    var big = h264_dpb_motion_for(dpb, i, h264_mot_size(500));
+    assert_eq(load64(h264_dpb_slot(dpb, i) + 88) >= h264_mot_size(500), 1, "grown to the larger picture's size");
+    assert_eq(big != b, 1, "a new buffer");
+    store64(big, h264_dpb_slot_id(dpb, i));
+    assert_eq(h264_dpb_motion(dpb, i), big, "the grown buffer found");
     store64(h264_dpb_slot(dpb, i) + 72, 99);   # the slot given a "non-existing" frame of its own id
     store64(h264_dpb_slot(dpb, i) + 64, 1);
     assert_eq(h264_dpb_motion(dpb, i), 0, "another picture's slot: the stale buffer not read");
@@ -1977,6 +2033,9 @@ fn test_b_temporal() {
     tdkat(-140, 0, 33, 0, 256, -256, -992, 992, -1248, 1248);
     tdkat(-140, 0, -130, 0, 256, -256, 256, -256, 0, 0);
     tdkat(-140, 0, -32, 0, 256, -256, 1023, -1023, 767, -767);
+    tdkat(8, 0, -9, 0, 256, -256, -227, 227, -483, 483);
+    tdkat(-128, 0, 1, 0, 256, -256, -1024, 1024, -1280, 1280);
+    tdkat(8, 0, 9, 0, 256, -256, 228, -228, -28, 28);
     assert_eq(Td_Bad, 0, "every temporal direct case of the port");
     return 0;
 }
@@ -2011,12 +2070,13 @@ fn test_b_implicit() {
     ikat(2, 0, 8, 0, 0, 48, 16);
     ikat(2, 0, 8, 1, 0, 32, 32);
     ikat(2, 0, 8, 0, 1, 32, 32);
+    ikat(-55, 0, 54, 0, 0, 32, 32);
+    ikat(67, 0, 33, 0, 0, 32, 32);
     ikat(300, 0, 200, 0, 0, 0, 64);
     ikat(-50, 100, -100, 0, 0, 0, 64);
     ikat(4, 0, 9, 0, 0, 36, 28);
     ikat(-3, 1, 2, 0, 0, 32, 32);
     ikat(10, 9, 8, 0, 0, 128, -64);
-
     assert_eq(Ik_Bad, 0, "every implicit weight case of the port");
     # the partition's OWN pair: list 1 index 1 (12 @ 6) beside index 0 (8 @ 2), current 4, pic0 0 @ 0: tb 4, td 6 ->
     # tx 2731, DistScaleFactor ( 10924 + 32 ) >> 6 = 171, w1 42; index 0 (td 2: DistScaleFactor 512, w1 128)
@@ -2026,6 +2086,122 @@ fn test_b_implicit() {
     fx_bref(pic, 1, 1, 12, 6, 0);
     assert_eq(h264_mv_implicit_w1(pic, 0, 1), 42, "RefPicList1[ refIdxL1 ], not RefPicList1[ 0 ]");
     assert_eq(h264_mv_implicit_w1(pic, 0, 0), 128, "index 0: w1 128, the top of the range");
+    return 0;
+}
+
+# A co-located picture's motion as h264_pic_save_motion keeps it (the 0.9.2 cut's review: copying list 0's
+# picture ids, vectors or reference indices where list 1's belong survived every suite). The co-located picture,
+# 2 x 1: lists [ 20 ] and [ 21, 22 ]; MB 0 predicts from list 1 alone, index 1 (picture 22), (40, 24); MB 1 from list
+# 1 alone, index 1, (1, 0). Temporal: a B picture at PicOrderCnt 4, RefPicList0 [ 7 @ 0, 22 @ 2 ], RefPicList1
+# [ 30 @ 8 ]: MB 0's co-located block names picture 22 -> refIdxL0 1, and temporal( 4, 2, 8, 0, (40, 24) ) = (13, 8),
+# (-27, -16) (scripts/refs/h264_inter_ref.py). Spatial: MB 0 list 0 index 0 (8, 8) beside MB 1 (B_Skip): refIdxL0 0,
+# mvpL0 (8, 8); the co-located block's refIdxCol is its list-1 index 1, so no colZeroFlag: (8, 8), not zero
+fn test_b_saved_motion() {
+    var cp = h264_pic_new();
+    h264_pic_begin(cp, h264_ps_store_sps(fx_store(1, 0, 0), 0));
+    var c0 = alloc(H264_REF_ENT);
+    var c1 = alloc(2 * H264_REF_ENT);
+    dr_fill(c0, 0, H264_REF_ENT);
+    dr_fill(c1, 0, 2 * H264_REF_ENT);
+    store64(c0, 20); store64(c0 + 8, 1);
+    store64(c1, 21); store64(c1 + 8, 1);
+    store64(c1 + H264_REF_ENT, 22); store64(c1 + H264_REF_ENT + 8, 1);
+    h264_pic_set_refs(cp, c0, 1);
+    h264_pic_set_refs1(cp, c1, 2);
+    var a = 0;
+    while (a < 2) {
+        var cm = h264_pic_mb(cp, a);
+        dr_fill(cm, 0, H264_MB_SIZE);
+        store64(cm + 8, H264_MB_B);
+        store64(cm + 16, 2);   # B_L1_16x16
+        a = a + 1;
+    }
+    assert_eq(h264_mv_set(cp, h264_pic_mb(cp, 0), 0, 0, 16, 16, 1, 40, 24, 1), DR_OK, "MB 0: list 1 index 1");
+    assert_eq(h264_mv_set(cp, h264_pic_mb(cp, 1), 0, 0, 16, 16, 1, 1, 0, 1), DR_OK, "MB 1: list 1 index 1");
+    var buf = alloc(h264_mot_size(2));
+    h264_pic_save_motion(cp, buf, 5);
+    assert_eq(load64(buf), 5, "the picture's id first");
+    # temporal
+    var pic = fx_bpic(1, 0, 0, 1, 4);
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    fx_bref(pic, 0, 1, 22, 2, 0);
+    fx_bref(pic, 1, 0, 30, 8, 0);
+    h264_pic_set_direct(pic, 0, 1, 4, buf);
+    assert_eq(h264_mb_bskip(pic, 0, 0, 26), DR_OK, "temporal over the saved motion");
+    assert_eq(h264_mb_ref(h264_pic_mb(pic, 0), 0), 1, "refPicCol 22 (list 1's) -> refIdxL0 1");
+    assert_eq(fx_mv(pic, 0, 5), fx_pack(13, 8), "mvL0 from mvCol (40, 24), list 1's");
+    assert_eq(fx_mv1(pic, 0, 5), fx_pack(0 - 27, 0 - 16), "mvL1");
+    # spatial
+    pic = fx_bpic(1, 0, 1, 1, 4);
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    fx_bref(pic, 1, 0, 30, 8, 0);
+    h264_pic_set_direct(pic, 1, 1, 4, buf);
+    fx_bnb(pic, 0, 0, 0, 8, 8);
+    assert_eq(h264_mb_bskip(pic, 1, 0, 26), DR_OK, "spatial over the saved motion");
+    assert_eq(fx_mv(pic, 1, 0), fx_pack(8, 8), "refIdxCol 1 (list 1's index): no colZeroFlag");
+    return 0;
+}
+
+# Spatial direct's mvpLX takes refIdxLX (8.4.1.2.2 step 5 by 8.4.1.3; the 0.9.2 cut's review: index 0 in its place
+# survived). 2 x 2, RefPicList0 [ 7, 9, 11, 13 ]: MB 2 list 0 index 1 (30, 30), MB 1 index 2 (-4, 12), MB 0 index 3
+# (2, -6), each alone. MB 3 B_Skip: A = MB 2, B = MB 1, C past the picture, D = MB 0: refIdxL0 MinPositive( 1,
+# MinPositive( 2, 3 ) ) = 1, refIdxL1 -1. mvpL0 with index 1: A alone matches -> (30, 30); with index 0 none would,
+# and the median of the three is (2, 12)
+fn test_b_spatial_refidx_mvp() {
+    var pic = fx_bpic(1, 1, 1, 1, 4);
+    fx_bref(pic, 0, 0, 7, 2, 0);
+    fx_bref(pic, 0, 1, 9, 1, 0);
+    fx_bref(pic, 0, 2, 11, 0, 0);
+    fx_bref(pic, 0, 3, 13, 0 - 1, 0);
+    fx_bref(pic, 1, 0, 12, 8, 0);
+    fx_bnb(pic, 2, 0, 1, 30, 30);
+    fx_bnb(pic, 1, 0, 2, 0 - 4, 12);
+    fx_bnb(pic, 0, 0, 3, 2, 0 - 6);
+    assert_eq(h264_mb_bskip(pic, 3, 0, 26), DR_OK, "MB 3 B_Skip");
+    var mb = h264_pic_mb(pic, 3);
+    assert_eq(h264_mb_ref(mb, 0), 1, "refIdxL0 1");
+    assert_eq(h264_mb_pflag(mb, 0), 1, "list 0 alone");
+    assert_eq(fx_mv(pic, 3, 0), fx_pack(30, 30), "mvpL0 with index 1: A's");
+    return 0;
+}
+
+# colZeroFlag's window (8.4.1.2.2: both mvCol components within -1 .. 1; the 0.9.2 cut's review: -2 and +2 accepted
+# survived). 2 x 1: MB 0 list 0 index 0 (8, 8); MB 1 B_Skip: refIdxL0 0, mvpL0 (8, 8), refIdxL1 -1. The co-located
+# MB 1's corners (direct_8x8_inference_flag 1): quarter 0 (-2, 0), 1 (0, -2), 2 (0, 2) -> no colZeroFlag, (8, 8);
+# quarter 3 (1, 1) -> colZeroFlag, zero
+fn test_b_colzero_window() {
+    var pic = fx_bpic(1, 0, 1, 1, 4);
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    fx_bref(pic, 1, 0, 30, 8, 0);
+    fx_bnb(pic, 0, 0, 0, 8, 8);
+    var q = 0;
+    while (q < 4) {
+        fx_colq(1, q, 1, 0, 0, 7, 0 - 1);
+        q = q + 1;
+    }
+    fx_colmv(1, 0, 0, 0 - 2, 0);
+    fx_colmv(1, 5, 0, 0, 0 - 2);
+    fx_colmv(1, 10, 0, 0, 2);
+    fx_colmv(1, 15, 0, 1, 1);
+    assert_eq(h264_mb_bskip(pic, 1, 0, 26), DR_OK, "MB 1 B_Skip");
+    assert_eq(fx_mv(pic, 1, 0), fx_pack(8, 8), "(-2, 0): no colZeroFlag");
+    assert_eq(fx_mv(pic, 1, 5), fx_pack(8, 8), "(0, -2): no colZeroFlag");
+    assert_eq(fx_mv(pic, 1, 10), fx_pack(8, 8), "(0, 2): no colZeroFlag");
+    assert_eq(fx_mv(pic, 1, 15), fx_pack(0, 0), "(1, 1): colZeroFlag");
+    return 0;
+}
+
+# A derived vector past the 16 bits a record keeps is refused, both components at both ends (h264_mv_set; the 0.9.2
+# cut's review: -32769 vertically accepted, which would wrap to 32767, survived): -32768 and 32767 kept
+fn test_mv_set_bounds() {
+    var pic = fx_bpic(0, 0, 1, 1, 4);
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    var mb = fx_bmb(pic, 0, 1);
+    assert_eq(h264_mv_set(pic, mb, 0, 0, 16, 16, 0, 0, 0 - 32769, 0), H264_ERR_BAD_MB, "mvy -32769 refused");
+    assert_eq(h264_mv_set(pic, mb, 0, 0, 16, 16, 0, 0, 32768, 0), H264_ERR_BAD_MB, "mvy 32768 refused");
+    assert_eq(h264_mv_set(pic, mb, 0, 0, 16, 16, 0, 0 - 32769, 0, 0), H264_ERR_BAD_MB, "mvx -32769 refused");
+    assert_eq(h264_mv_set(pic, mb, 0, 0, 16, 16, 0, 0 - 32768, 32767, 0), DR_OK, "-32768, 32767 kept");
+    assert_eq(fx_mv(pic, 0, 9), fx_pack(0 - 32768, 32767), "as stored");
     return 0;
 }
 
@@ -2322,6 +2498,10 @@ fn main() {
     test_b_spatial_d();
     test_b_direct8x8_width();
     test_b_mv_order();
+    test_b_saved_motion();
+    test_b_spatial_refidx_mvp();
+    test_b_colzero_window();
+    test_mv_set_bounds();
     test_group("h264 macroblock refusals");
     test_mb_reject();
     test_group("h264 picture boundaries (7.4.1.2.4)");

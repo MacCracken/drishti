@@ -229,7 +229,10 @@ TEMPORAL_CASES = [(2, 0, 6, 0, (30, -18)), (7, 2, 4, 0, (69, -28)), (7, 0, 4, 0,
                   # (0.9.2 bite 4, from its mutation run) tb 128, one past its clip; td 33, odd ( Abs( td / 2 ) 16 );
                   # td -128 (Abs of a negative half); DistScaleFactor at 1023 with a vector of 256 (the clip shows)
                   (128, 0, -130, 0, (256, -256)), (-140, 0, 33, 0, (256, -256)), (-140, 0, -130, 0, (256, -256)),
-                  (-140, 0, -32, 0, (256, -256))]
+                  (-140, 0, -32, 0, (256, -256)),
+                  # (the 0.9.2 cut's review) td -9: Abs( td / 2 ) 4 (truncation, not td >> 1); DistScaleFactor clipped
+                  # at -1024 with a vector that shows it; the + 32 of 8-198 deciding a step
+                  (8, 0, -9, 0, (256, -256)), (-128, 0, 1, 0, (256, -256)), (8, 0, 9, 0, (256, -256))]
 
 
 def temporal_answers():
@@ -265,11 +268,12 @@ def weighted_bi(p0, p1, w0, w1, o0, o1, logWD):
 # ( current POC, pic0's, pic1's, pic0 long-term, pic1 long-term ): the current picture between them, both before it
 # (pic1 the nearer, then the farther), both after, a negative DistScaleFactor, DistScaleFactor >> 2 past 128 and below
 # -64 (32 / 32), equal order counts, each long-term (beside the same pair short-term, whose w1 is 16, not 32: the
-# mutation run of 0.9.2 bite 4b found the first long-term cases at a pair whose computed weight IS 32), td odd, tb and
-# td clipped
+# mutation run of 0.9.2 bite 4b found the first long-term cases at a pair whose computed weight IS 32), w1 of -65 and
+# 129, one past each end of the range kept (the 0.9.2 cut's review), td odd, tb and td clipped
 IMPLICIT_CASES = [(2, 0, 4, 0, 0), (7, 6, 4, 0, 0), (7, 0, 6, 0, 0), (7, 4, 6, 0, 0), (7, 6, 0, 0, 0),
                   (7, 0, 2, 0, 0), (1, 0, 3, 0, 0), (5, 8, 12, 0, 0), (9, 4, 2, 0, 0), (3, 3, 3, 0, 0),
-                  (2, 0, 8, 0, 0), (2, 0, 8, 1, 0), (2, 0, 8, 0, 1), (300, 0, 200, 0, 0), (-50, 100, -100, 0, 0), (4, 0, 9, 0, 0),
+                  (2, 0, 8, 0, 0), (2, 0, 8, 1, 0), (2, 0, 8, 0, 1),
+                  (-55, 0, 54, 0, 0), (67, 0, 33, 0, 0), (300, 0, 200, 0, 0), (-50, 100, -100, 0, 0), (4, 0, 9, 0, 0),
                   (-3, 1, 2, 0, 0), (10, 9, 8, 0, 0)]
 
 # ( w0, w1, o0, o1, logWD ): implicit's ( 64 - w, w ) at logWD 5, explicit pairs at the ends of 8-298 (-128 and 128;

@@ -10,6 +10,10 @@ three that must be REFUSED: a cabac_alignment_one_bit of 0, a level of +32768, a
 not its stop bit.
 
   scripts/refs/h264_cabac_enc_ref.py OUTDIR      write the streams to OUTDIR (one .264 each) and list them
+  scripts/refs/h264_cabac_enc_ref.py --bounds    (0.9.2 cut) the edges of mb_qp_delta's, mvd's and a coefficient
+                                                 level's ranges, each encoded alone as Cyrius calls of
+                                                 tests/h264_cabac.tcyr: the decoder must read the last valid value
+                                                 back and refuse the first invalid one
 
 A crafted stream is evidence only where ffmpeg and openh264 decode it alike (the caller checks: a mistake here would
 show as their disagreement or their errors); a refusal witness only where the spec says so.
@@ -882,7 +886,7 @@ def stream(seed, w, h, nslices, opts):
     s = BitWriter()
     s.u(8, 77)                 # profile_idc: Main
     s.u(8, 0)                  # constraint_set0..5_flag, reserved_zero_2bits
-    s.u(8, 30)                 # level_idc
+    s.u(8, 30 if opts.get('d8x8', 1) else 20)   # level_idc (Table A-4: direct_8x8_inference_flag 0 only below 3)
     s.ue(0)                    # seq_parameter_set_id
     s.ue(0)                    # log2_max_frame_num_minus4
     s.ue(2)                    # pic_order_cnt_type 2: output order = decoding order
@@ -891,7 +895,7 @@ def stream(seed, w, h, nslices, opts):
     s.ue(w - 1)                # pic_width_in_mbs_minus1
     s.ue(h - 1)                # pic_height_in_map_units_minus1
     s.u(1, 1)                  # frame_mbs_only_flag
-    s.u(1, 1)                  # direct_8x8_inference_flag
+    s.u(1, opts.get('d8x8', 1))   # direct_8x8_inference_flag (0.9.2 cut: 0 makes direct motion per 4x4 block)
     s.u(1, 0)                  # frame_cropping_flag
     s.u(1, 0)                  # vui_parameters_present_flag
     s.u(1, 1)                  # rbsp_stop_one_bit
@@ -1002,7 +1006,18 @@ def p_picture(rng, mn, tabs, w, h, k, nslices, opts):
         bw.u(1, 1)                 # num_ref_idx_active_override_flag
         bw.ue(nref - 1)            # num_ref_idx_l0_active_minus1
         bw.u(1, 0)                 # ref_pic_list_modification_flag_l0
-        bw.u(1, 0)                 # adaptive_ref_pic_marking_mode_flag (nal_ref_idc 3): the sliding window
+        if opts.get('lt') and k == 2:
+            # (0.9.2 cut, 'lt') P picture 1 made long-term: adaptive marking, mmco 4 (max_long_term_frame_idx_plus1 1)
+            # then mmco 3 (difference_of_pic_nums_minus1 0: picNumX = 2 - 1, P picture 1, to long_term_frame_idx 0)
+            bw.u(1, 1)             # adaptive_ref_pic_marking_mode_flag
+            bw.ue(4)
+            bw.ue(1)
+            bw.ue(3)
+            bw.ue(0)
+            bw.ue(0)
+            bw.ue(0)               # end
+        else:
+            bw.u(1, 0)             # adaptive_ref_pic_marking_mode_flag (nal_ref_idc 3): the sliding window
         bw.ue(idc)                 # cabac_init_idc
         bw.se(sqp - opts['qp'])    # slice_qp_delta
         bw.ue(0)                   # disable_deblocking_filter_idc 0
@@ -1026,7 +1041,10 @@ def p_picture(rng, mn, tabs, w, h, k, nslices, opts):
 def b_picture(rng, mn, tabs, w, h, k, nslices, opts):
     """A non-reference B picture after the reference frames 0 .. k - 1 (frame_num k; POC type 2 puts it after them),
     in nslices slices, each with its own direct_spatial_mv_pred_flag, list sizes (1 .. the references there are)
-    and cabac_init_idc. Returns ( its NAL units, its Pic, its slices' first addresses )."""
+    and cabac_init_idc. Returns ( its NAL units, its Pic, its slices' first addresses ). A temporal slice is
+    conforming only while list 0 holds every picture the co-located P picture referred to: with the sliding window
+    over max_num_ref_frames 4, at most 4 pictures before it (npics <= 4; at 5 the window drops one, and a decoder
+    rightly refuses the slice: the 0.9.2 cut's review)."""
     pic = Pic(w, h)
     n = w * h
     cuts = sorted(rng.sample(range(1, n), nslices - 1)) if nslices > 1 else []
@@ -1057,7 +1075,13 @@ def b_picture(rng, mn, tabs, w, h, k, nslices, opts):
         bw.ue(nref[0] - 1)         # num_ref_idx_l0_active_minus1
         bw.ue(nref[1] - 1)         # num_ref_idx_l1_active_minus1
         bw.u(1, 0)                 # ref_pic_list_modification_flag_l0
-        bw.u(1, 0)                 # ref_pic_list_modification_flag_l1
+        if opts.get('lt'):
+            bw.u(1, 1)             # ref_pic_list_modification_flag_l1: the long-term picture to RefPicList1[ 0 ]
+            bw.ue(2)               # modification_of_pic_nums_idc 2
+            bw.ue(0)               # long_term_pic_num 0
+            bw.ue(3)
+        else:
+            bw.u(1, 0)             # ref_pic_list_modification_flag_l1
         if opts.get('wbi') == 1:
             # pred_weight_table() (7.3.3.2) for both lists. 8-298 bounds w0 + w1 of a bi-predicted partition to -128 ..
             # 128 (127 at logWD 7): denominators 0 .. 6 keep an inferred weight ( 2^logWD ) at 64 or less, and coded
@@ -1126,6 +1150,20 @@ CRAFTED = [
                                 'direct': [0, 1]}),
     # weighted B prediction (0.9.2 bite 4b): explicit tables for both lists (list 1's weights, which no JVT vector
     # in scope codes) and implicit weights over four references (pairs of every distance, the 32 / 32 fallbacks)
+    # direct_8x8_inference_flag 0 (0.9.2 cut): every 4x4 block of a direct partition its own co-located block, at level
+    # 2 (Table A-4 requires 1 from level 3); both direct modes, P pictures with every sub-partition before it
+    ('craft-b-d0', 707, 6, 4, 2, {'qp': 24, 'cqp': 0, 'beta': 0, 'pcm': 5, 'qpd': True, 'qpmin': 18, 'qpmax': 30,
+                                 'big': False, 'npics': 4, 'pskip': 0.05, 'pintra': 0.05, 'bpic': True, 'bskip': 0.2,
+                                 'direct': [0, 1], 'd8x8': 0}),
+    # a long-term reference in RefPicList1[ 0 ] (0.9.2 cut, 'lt'): P picture 2 makes P picture 1 long-term (mmco 4,
+    # mmco 3), each B slice moves it to list 1's front (modification_of_pic_nums_idc 2): implicit weights fall back to
+    # 32 / 32 (8.4.3), spatial direct's colZeroFlag needs a short-term RefPicList1[ 0 ] (8.4.1.2.2)
+    ('craft-b-lt', 71, 6, 4, 2, {'qp': 26, 'cqp': 0, 'beta': 0, 'pcm': 5, 'qpd': True, 'qpmin': 20, 'qpmax': 32,
+                                'big': False, 'npics': 3, 'pskip': 0.1, 'pintra': 0.05, 'bpic': True, 'bskip': 0.15,
+                                'lt': True, 'direct': [0, 1], 'wbi': 2}),
+    ('craft-b-lt-w1', 71, 6, 4, 2, {'qp': 26, 'cqp': 0, 'beta': 0, 'pcm': 5, 'qpd': True, 'qpmin': 20, 'qpmax': 32,
+                                   'big': False, 'npics': 3, 'pskip': 0.1, 'pintra': 0.05, 'bpic': True,
+                                   'bskip': 0.15, 'lt': True, 'direct': [1, 0], 'wbi': 1}),
     ('craft-b-w1', 2505, 6, 4, 2, {'qp': 26, 'cqp': 0, 'beta': 0, 'pcm': 5, 'qpd': True, 'qpmin': 20, 'qpmax': 32,
                                   'big': False, 'npics': 4, 'pskip': 0.1, 'pintra': 0.08, 'bpic': True, 'bskip': 0.1,
                                   'direct': [1, 0], 'wbi': 1}),
@@ -1153,7 +1191,46 @@ REFUSE = [
 ]
 
 
+def bounds():
+    """Each value encoded alone from contexts of initialisation type t at QP 26 (bin 0's ctxIdxInc 0), then
+    EncodeFlush: mb_qp_delta 25 and -26 (7.4.5: -( 26 + QpBdOffsetY / 2 ) .. +( 25 + QpBdOffsetY / 2 ), 8 bits) and
+    26, -27 past them; mvd_l0[ ][ ][ 0 ] 32767 and -32768 (7.4.5.1's range in quarter samples) and 32768, -32769;
+    the first coefficient of a luma 4x4 block (ctxBlockCat 2) at 32767 and -32768 and 32768, -32769 (8-bit
+    levels within -2^( 7 + bitDepth ) .. 2^( 7 + bitDepth ) - 1: 8.5.12's constraint). Prints bnd( kind, t, value,
+    valid, HEX ): kind 0 mb_qp_delta, 1 mvd, 2 level; valid 1 in range, 0 out of range and its bin string refused
+    where it is read, 2 out of range but a complete bin string of the binarization (mb_qp_delta 26 is Table 9-3's
+    51: drishti reads U strings to 52, the range is the macroblock layer's check)."""
+    lines = R.spec_lines()
+    mn = R.read_mn(lines)
+    tabs = (R.read_range_lps(lines),) + R.read_trans(lines)
+    print('    # h264_cabac_enc_ref.py --bounds: bnd(kind 0 mb_qp_delta / 1 mvd / 2 level, init type, value, valid, HEX);')
+    print('    #   valid 1 in range, 0 refused where read, 2 a complete bin string out of range (the caller refuses it)')
+    cases = [(0, 0, 25, 1), (0, 0, -26, 1), (0, 0, 26, 2), (0, 0, -27, 0),
+             (1, 1, 32767, 1), (1, 1, -32768, 1), (1, 1, 32768, 0), (1, 1, -32769, 0),
+             (2, 0, 32767, 1), (2, 0, -32768, 1), (2, 0, 32768, 0), (2, 0, -32769, 0)]
+    for kind, t, v, valid in cases:
+        bw = BitWriter()
+        e = Encoder(bw, tabs)
+        ctx = R.init_ctx(mn, t, 26)
+        if kind == 0:
+            k = 2 * v - 1 if v > 0 else -2 * v   # Table 9-3's mapping
+            for i in range(k):
+                e.decision(ctx[60 + (0 if i == 0 else (2 if i == 1 else 3))], 1)
+            e.decision(ctx[60 + (0 if k == 0 else (2 if k == 1 else 3))], 0)
+        elif kind == 1:
+            enc_mvd(e, ctx, 0, 0, v)
+        else:
+            enc_residual(e, ctx, 2, 0, [v] + [0] * 15, 0, 15)
+        e.terminate(1)
+        while not bw.aligned():
+            bw.u(1, 0)
+        print('    bnd(%d, %d, %d, %d, "%s");' % (kind, t, v, valid, bw.to_bytes().hex()))
+
+
 def main():
+    if '--bounds' in sys.argv:
+        bounds()
+        return
     d = sys.argv[1]
     os.makedirs(d, exist_ok=True)
     for name, seed, w, h, ns, opts in CRAFTED + REFUSE:
