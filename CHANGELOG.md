@@ -6,6 +6,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 **0.9.4 in progress: H.264's encoder, its first pictures.** Bites, newest first:
 
+- **Bite 3, speed: the encoder in 29% fewer instructions, intra decoding in 12% fewer, every bit as before.** The primitives
+  both lanes share do the same arithmetic with less work: Intra_4x4 prediction computes each distinct value once, the
+  inverse transform passes over rows of zeros and takes a short way for a lone DC, the quantiser and the block's bit
+  count call nothing per coefficient. In the search the residual and its squared error are one pass, and the best mode's
+  buffers change places with the tried one's instead of being copied. Six CIF pictures at QP 27: 9.29 G instructions to
+  6.57 G encoding, 0.90 G to 0.80 G decoding. Held by the same 22 streams of the independent port, the 1,024 intra answers,
+  and the gate's `decode` and `enc` sections (237 of 237). About 14 times x264's C code at its medium preset: what is
+  left is how many candidates are tried, a trade against quality that comes with 0.9.5's motion search.
 - **Bite 2: the encoder, Constrained Baseline intra pictures that ffmpeg, openh264 and drishti decode to its reconstruction.**
   - **The forward transforms and the quantiser** (`src/h264_ftx.cyr`, new). The spec defines only the decoder's half, so
     these are derived from it: `scripts/refs/h264_fwd_ref.py --check` proves in exact fractions that the transform inverts

@@ -294,6 +294,9 @@ fn test_level(): i64 {
     assert_eq(h264_enc_level(1055, 132, 1, 1), 60, "1055 x 132: 139260, the widest");
     assert_eq(h264_enc_level(1056, 1, 1, 1), 0, "1056 macroblocks in a row: no level");
     assert_eq(h264_enc_level(374, 373, 1, 1), 0, "139502 macroblocks: none");
+    assert_eq(h264_enc_level(256, 1, 1, 1), 40, "256 in a row: exactly Sqrt( 8 * 8192 ), so level 4");
+    assert_eq(h264_enc_level(1, 256, 1, 1), 40, "and in a column");
+    assert_eq(h264_enc_level(257, 1, 1, 1), 42, "257: past it");
     var rows = alloc(32);
     var sum = 0;
     var k = 0;
@@ -391,6 +394,7 @@ fn test_headers(): i64 {
     sh = fx_header(e, st, 32, 32);
     assert_eq(h264_sh_qp(sh), 0, "follows");
     assert_eq(h264_sh_idr_pic_id(sh), 1, "idr_pic_id 1");
+    assert_eq(h264_sh_disable_deblock(sh), 0, "the loop filter still on, across every edge");
     assert_eq(h264_sh_alpha_offset_div2(sh), 0 - 6, "alpha");
     assert_eq(h264_sh_beta_offset_div2(sh), 6, "beta");
     assert_eq(h264_encoder_set_deblock(e, 0, 3, 3), DR_OK, "off");
@@ -444,6 +448,14 @@ fn test_refusals(): i64 {
     assert_eq(h264_encoder_set_deblock(e, 1, 0, 7), DR_ERR_BOUNDS, "beta 7");
     assert_eq(h264_encoder_set_deblock(e, 1, 0, 0 - 7), DR_ERR_BOUNDS, "beta -7");
     assert_eq(h264_encoder_set_deblock(0, 1, 0, 0), DR_ERR_BOUNDS, "no encoder");
+    # the last value each setter takes, at either end
+    assert_eq(h264_encoder_set_qp(e, 51), DR_OK, "QP 51");
+    assert_eq(h264_encoder_set_qp(e, 24), DR_OK, "and back");
+    assert_eq(h264_encoder_set_deblock(e, 1, 6, 0 - 6), DR_OK, "alpha 6, beta -6");
+    assert_eq(h264_encoder_set_deblock(e, 1, 0, 0), DR_OK, "and back");
+    var rated = h264_encoder_new(24, 0, &err);
+    assert_eq(h264_encoder_set_frame_rate(rated, 2147483647, 2147483647), DR_OK, "2^31 - 1 over itself");
+    assert_eq(h264_encoder_set_frame_rate(rated, 1, 1), DR_OK, "one picture a second");
     # pictures it does not take, before the first and after it: the encoder codes on as if they had not come
     var k = 0;
     var first = 0;
@@ -533,6 +545,28 @@ fn test_memory(): i64 {
     return 0;
 }
 
+# An encoder made inside a caller's allocation scope is not the scope's: it outlives the scope's memory.
+fn test_scope(): i64 {
+    var err = 0;
+    var src = fx_source(12, 32, 32, 0);
+    var plain = h264_encoder_new(22, 7, &err);
+    var a = dr_arena_new(4096);
+    var was = dr_alloc_scope(a);
+    var e = h264_encoder_new(22, 7, &err);
+    dr_alloc_scope(was);
+    dr_alloc_set_poison(1);
+    dr_arena_reset(a);   # everything the scope served is garbage now
+    dr_alloc_set_poison(0);
+    var len = 0;
+    var len2 = 0;
+    var au = h264_encoder_encode(e, src, &len, 0, &err);
+    var au2 = h264_encoder_encode(plain, src, &len2, 0, &err);
+    assert(au != 0, "it codes");
+    assert_eq(len, len2, "as many bytes");
+    assert_eq(digest(au, len), digest(au2, len2), "and the same ones as an encoder made outside");
+    return 0;
+}
+
 # Every failed allocation: DR_ERR_OOM from the call it fails in, and from every later one once a picture was begun.
 fn enc_oom_op(src): i64 {
     H264_FQ_TAB = 0;
@@ -583,6 +617,7 @@ fn main() {
     test_load();
     test_group("h264 encoder: memory");
     test_memory();
+    test_scope();
     test_oom();
     return assert_summary();
 }

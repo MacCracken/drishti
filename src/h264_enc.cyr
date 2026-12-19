@@ -92,10 +92,11 @@ enum H264EncScr {
     H264ES_R    = 2568;    # r[ 16 ]: the residual they give back
     H264ES_DC   = 2696;    # dc[ 16 ]: the DC coefficients of a macroblock's blocks, then their scaled values
     H264ES_W    = 2824;    # w[ 16 ][ 16 ]: the 16 blocks' transforms (Intra_16x16; 4 + 4 of them chroma)
-    H264ES_BP   = 4872;    # the best mode's pred[ 16 ], lev[ 16 ], r[ 16 ] of an Intra_4x4 block
+    H264ES_BP   = 4872;    # the best mode's pred[ 16 ], lev[ 16 ], r[ 16 ] of an Intra_4x4 block (or the one tried)
     H264ES_COEF = 5256;    # the best luma candidate's levels: luma[ 16 ][ 16 ], Intra16x16DCLevel[ 16 ]
     H264ES_CC   = 7432;    # the best chroma mode's: ChromaDCLevel[ 2 ][ 4 ], ChromaACLevel[ 2 ][ 4 ][ 16 ]
-    H264ES_SIZE = 8520;
+    H264ES_TRY4 = 8520;    # the mode tried's, as H264ES_BP
+    H264ES_SIZE = 8904;
 }
 
 # ================================================================
@@ -341,47 +342,55 @@ fn h264_enc_lambda(qp): i64 {
 fn h264_enc_cost(e, dist, bits): i64 { return (dist << 8) + (load64(e + H264E_LAM) * bits); }
 
 # The residual of the 4x4 block at plane origin ( x, y ): x4[ i * 4 + j ] = source - pred, pred a prediction pw wide at
-# the block.
+# the block. Returns its sum of squares, the block's squared error with no levels.
 fn h264_enc_residual(src, plane, x, y, pred, pw, x4): i64 {
     var ss = dr_frame_plane_stride(src, plane) * 2;
     var row = dr_frame_plane_ptr(src, plane) + (y * ss) + (x * 2);
-    var i = 0;
-    while (i < 4) {
-        store64(x4, load16(row) - load64(pred));
-        store64(x4 + 8, load16(row + 2) - load64(pred + 8));
-        store64(x4 + 16, load16(row + 4) - load64(pred + 16));
-        store64(x4 + 24, load16(row + 6) - load64(pred + 24));
+    var end = x4 + 128;
+    var s = 0;
+    while (x4 < end) {
+        var v = load64(row);   # four samples, 16 bits each
+        var a = (v & 65535) - load64(pred);
+        var b = ((v >> 16) & 65535) - load64(pred + 8);
+        var c = ((v >> 32) & 65535) - load64(pred + 16);
+        var d = (v >> 48) - load64(pred + 24);
+        store64(x4, a);
+        store64(x4 + 8, b);
+        store64(x4 + 16, c);
+        store64(x4 + 24, d);
+        s = s + (a * a) + (b * b) + (c * c) + (d * d);
         row = row + ss;
         pred = pred + (pw * 8);
         x4 = x4 + 32;
-        i = i + 1;
     }
-    return 0;
+    return s;
 }
-# The squared error of the 4x4 block at ( x, y ) reconstructed as Clip1( pred + r ) (r 0: the prediction alone).
+# The squared error of the 4x4 block at ( x, y ) reconstructed as Clip1( pred + r ).
 fn h264_enc_sse4(src, plane, x, y, pred, pw, r): i64 {
     var ss = dr_frame_plane_stride(src, plane) * 2;
     var row = dr_frame_plane_ptr(src, plane) + (y * ss) + (x * 2);
+    var end = r + 128;
     var s = 0;
-    var i = 0;
-    while (i < 4) {
-        var j = 0;
-        while (j < 4) {
-            var v = load64(pred + (j * 8));
-            if (r != 0) {
-                v = v + load64(r + (j * 8));
-                if ((v >> 8) != 0) {
-                    if (v < 0) { v = 0; } else { v = 255; }
-                }
-            }
-            var d = load16(row + (j * 2)) - v;
-            s = s + (d * d);
-            j = j + 1;
+    while (r < end) {
+        var v = load64(row);   # four samples, 16 bits each
+        var a = load64(pred) + load64(r);
+        var b = load64(pred + 8) + load64(r + 8);
+        var c = load64(pred + 16) + load64(r + 16);
+        var d = load64(pred + 24) + load64(r + 24);
+        if (((a | b | c | d) >> 8) != 0) {   # one of them outside 0 .. 255 (a negative one has its high bits set)
+            a = dr_clip1(a, 8);
+            b = dr_clip1(b, 8);
+            c = dr_clip1(c, 8);
+            d = dr_clip1(d, 8);
         }
+        a = a - (v & 65535);
+        b = b - ((v >> 16) & 65535);
+        c = c - ((v >> 32) & 65535);
+        d = d - (v >> 48);
+        s = s + (a * a) + (b * b) + (c * c) + (d * d);
         row = row + ss;
         pred = pred + (pw * 8);
-        if (r != 0) { r = r + 32; }
-        i = i + 1;
+        r = r + 32;
     }
     return s;
 }
@@ -584,64 +593,64 @@ fn h264_enc_i4_block(e, p, addr, slice, blk, fl, out_sse): i64 {
     var qp = h264_mb_qp(mb);
     var nc = h264_mb_nc(p, addr, blk, 0, slice);
     var mpm = h264_mb_pred_mode(p, addr, blk, slice);
-    var bpred = s + H264ES_BP;
-    var blev = bpred + 128;
-    var br = bpred + 256;
+    # the mode being tried and the best so far, each a pred[ 16 ], lev[ 16 ], r[ 16 ]: they change places when it wins
+    var cur = s + H264ES_TRY4;
+    var bst = s + H264ES_BP;
     var best = H264ENC_J_MAX;
     var best_mode = 2;
     var best_tc = 0;
     var best_d = 0;
     var tc = 0;
     h264_rc_gather(rec, 0, x, y, 4, 8, 9, fl, s + H264ES_P);
-    dr_fill(s + H264ES_R, 0, 128);
-    var none = h264_cavlc_block_write(0, nc, 0, 15, 16, s + H264ES_R, &tc);   # the bits of a block that codes nothing
+    var none = h264_cavlc_code_of(h264_cavlc_column(nc), 0) >> 20;   # the bits of a block that codes nothing
+    var flat = H264_RC_TAB + H264_RC_FLAT;
     var mode = 0;
     while (mode < 9) {
-        var pred = s + H264ES_PRED;
-        if (h264_rc_pred4(s + H264ES_P, fl, mode, pred) == DR_OK) {
+        if (h264_rc_pred4(s + H264ES_P, fl, mode, cur) == DR_OK) {
             var mbits = 4;
             if (mode == mpm) { mbits = 1; }
-            h264_enc_residual(src, 0, x, y, pred, 4, s + H264ES_X);
-            h264_ftx4(s + H264ES_X, s + H264ES_X);
-            var lev = s + H264ES_LEV;
-            var nz = h264_fq4(s + H264ES_X, qp, H264ENC_ROUND_INTRA, 0, lev);
-            var d = h264_enc_sse4(src, 0, x, y, pred, 4, 0);
+            var won = 0;
+            var d = h264_enc_residual(src, 0, x, y, cur, 4, s + H264ES_X);
             var j = h264_enc_cost(e, d, mbits + none);
             if (j < best) {
                 best = j;
                 best_mode = mode;
                 best_tc = 0;
                 best_d = d;
-                dr_copy(bpred, pred, 128);
+                won = 1;
             }
-            if (nz != 0) {
-                var bits = h264_cavlc_block_write(0, nc, 0, 15, 16, lev, &tc);
-                h264_rc_resid(lev, qp, 0, s + H264ES_R, H264_RC_TAB + H264_RC_FLAT);
-                d = h264_enc_sse4(src, 0, x, y, pred, 4, s + H264ES_R);
+            h264_ftx4(s + H264ES_X, s + H264ES_X);
+            if (h264_fq4(s + H264ES_X, qp, H264ENC_ROUND_INTRA, 0, cur + 128) != 0) {
+                var bits = h264_cavlc_block_write(0, nc, 0, 15, 16, cur + 128, &tc);
+                h264_rc_resid(cur + 128, qp, 0, cur + 256, flat);
+                d = h264_enc_sse4(src, 0, x, y, cur, 4, cur + 256);
                 j = h264_enc_cost(e, d, mbits + bits);
                 if (j < best) {
                     best = j;
                     best_mode = mode;
                     best_tc = tc;
                     best_d = d;
-                    dr_copy(bpred, pred, 128);
-                    dr_copy(blev, lev, 128);
-                    dr_copy(br, s + H264ES_R, 128);
+                    won = 1;
                 }
+            }
+            if (won) {
+                var t = cur;
+                cur = bst;
+                bst = t;
             }
         }
         mode = mode + 1;
     }
     store8(mb + 64 + blk, best_mode);
     store8(mb + 80 + blk, best_tc);
-    var r = br;
+    var r = bst + 256;
     if (best_tc == 0) {
         dr_fill(co + (blk * 128), 0, 128);
         r = 0;
     } else {
-        dr_copy(co + (blk * 128), blev, 128);
+        dr_copy(co + (blk * 128), bst + 128, 128);
     }
-    h264_rc_put(rec, 0, x, y, 4, bpred, 4, r);
+    h264_rc_put(rec, 0, x, y, 4, bst, 4, r);
     store64(out_sse, load64(out_sse) + best_d);
     return best;
 }
