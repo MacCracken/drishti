@@ -6,6 +6,23 @@
 
 ## Version
 
+**0.9.4** — cut 2026-12-19. **H.264: drishti emits streams others decode.** Four bites, each committed as it landed (the
+user tags): the writers (`src/h264_hdrw.cyr`, `src/h264_mbw.cyr`, the CAVLC block writer), each the exact inverse of its
+parser on the whole JVT corpus; the forward transforms, the quantiser and the encoder (`src/h264_ftx.cyr`,
+`src/h264_enc.cyr`): Constrained Baseline intra pictures, every choice by rate and distortion; 29% fewer instructions for
+the same bits; and the cut, three independent reviews. They found no crash in valid use, but a picture at QP 49 to 51 whose
+saturated blocks broke 8.5.12's 16-bit rule, so that ffmpeg and openh264 showed another sample than the reconstruction; a
+level that ignored A.3.1's shortest time between pictures; a search that stopped too early; the last reconstruction, given
+back as a source, coding a black picture; and writers that took records they promise to refuse. All repaired, each with a
+witness. **The outcome holds:** every stream of the gate decodes to the encoder's reconstruction in ffmpeg, openh264 and
+drishti, and every decision equals an independent Python encoder's, bit for bit. Not promised before 0.9.6's rate control:
+a level's limits on bits.
+- **Gates at the cut:** make test 74 suites, 46,130 assertions; fuzz 7,448; `make conformance-h264` 1070 / 0 / 0
+  (trace 109, fftrace 205, refs 129, rewrite 206, decode 206, memory 102, gen 57, enc 43, invalid 13; the memory section
+  over every in-scope vector); `make conformance` (AV1) 9311 / 0 / 0 / 0 on e1f187b (no AV1 or shared source has changed
+  since but the version number); bench / build / lint / fmt-check / vet / version-check / dist-check / dup-check exit 0;
+  dist stamped 0.9.4; every program builds.
+
 **0.9.3** — cut 2026-12-19. **H.264: High decodes, and the decoder is hardened.** Six bites, each committed as it
 landed (the user tags): the 8x8 transform's syntax under both coders, held to six FRExt traces; Intra_8x8, the 8x8
 transform, scaling matrices and the 8x8 deblocking edges; the memory bound and every parse range held at both ends;
@@ -2116,7 +2133,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h264_ps.cyr` | `h264_` | SPS (7.3.2.1.1) and PPS (7.3.2.2) in full, every branch: the High fields with their scaling lists kept as coded, all three POC types, VUI with HRD (Annex E), the slice group map syntax, the High tail by `more_rbsp_data()`; faithful, not scoped (crop math, the 16384 cap) |
 | `src/h264_slice.cyr` | `h264_` (`h264_ps_store_*` / `h264_sh_*`) | the parameter-set store (7.4.1.2.1) and `slice_header()` (7.3.3) in full: list modification, the weight table with its inferred weights, reference marking, every 7.4.3 range (0.9.0) |
 | `src/h264_hdrw.cyr` | `h264_` (`h264_hdrw_*`, `h264_*_write`, `h264_*_same`) | the header writers (0.9.4): SPS with scaling lists, VUI and HRD, PPS with the High tail, slice headers of every type, each the inverse of its parser; each reads back what it wrote and refuses a record that would return as another (a PPS with slice groups is `DR_ERR_UNSUPPORTED`) |
-| `src/h264_cavlc.cyr` | `h264_` (`h264_cavlc_*`) | CAVLC (9.2): `residual_block_cavlc()` with its refusals, the me(v) `coded_block_pattern` map; tables generated from the spec's text by `scripts/refs/h264_cavlc_ref.py --emit` (0.9.0 bite 2) |
+| `src/h264_cavlc.cyr` | `h264_` (`h264_cavlc_*`) | CAVLC (9.2): `residual_block_cavlc()` with its refusals, and its writer (0.9.4: the same tables looked up by value, or the bits only measured), the me(v) `coded_block_pattern` map both ways; tables generated from the spec's text by `scripts/refs/h264_cavlc_ref.py --emit` (0.9.0 bite 2) |
 | `src/h264_cabac.cyr` | `h264_` (`h264_cabac_*`) | CABAC (9.3): the context variables' initialisation (9.3.1.1), the arithmetic decoding engine (9.3.1.2, 9.3.3.2: DecodeDecision / Bypass / Terminate, one bit at a time), the binarizations whose contexts need no neighbour (an Intra mb_type, mb_qp_delta, intra_chroma_pred_mode, the Intra_4x4 mode pair, end_of_slice_flag) and `residual_block_cabac()`; tables generated from the spec by `scripts/refs/h264_cabac_ref.py`, checked against ffmpeg's (0.9.2 bite 1); 8x8 blocks (ctxBlockCat 5, Table 9-43) and transform_size_8x8_flag (0.9.3 bite 1) |
 | `src/h264_mb.cyr` | `h264_` (`h264_pic_*` / `h264_mb_*` / `h264_mbc_*` / `h264_mv_*` / `h264_mot_*`) | `slice_data()` of I, P and B slices under CAVLC and CABAC (CABAC's ctxIdxInc from the neighbours, 9.3.3.1.1) and `macroblock_layer()` (I_NxN 4x4, Intra_16x16, I_PCM; P_Skip, the P_L0 partitions, P_8x8 / P_8x8ref0; B_Skip, B_Direct_16x16, the B partitions over L0 / L1 / Bi, B_8x8 with B_Direct_8x8): neighbours, nC, Intra4x4PredMode (with constrained intra prediction), QP; motion vectors (8.4.1) of both lists, direct prediction spatial and temporal (8.4.1.2) over the co-located picture's kept motion (`h264_pic_save_motion`); the picture's macroblock records and coefficient scratch (0.9.0 bite 2; P 0.9.1 bites 1 and 3; CABAC 0.9.2 bites 1 and 2; B parsed bite 3, their motion bite 4; transform_size_8x8_flag, Intra8x8PredMode and LumaLevel8x8 0.9.3 bite 1) |
 | `src/h264_mbw.cyr` | `h264_` (`h264_mbw_*`) | the macroblock layer writer (0.9.4): `macroblock_layer()` of Intra macroblocks under CAVLC (I_NxN 4x4 and 8x8, Intra_16x16, I_PCM) from the parser's own record and coefficients; P macroblocks come with 0.9.5 |
@@ -2390,11 +2407,13 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.9.4, the H.264 encoder's first pictures** (roadmap § 0.9.x): Constrained Baseline intra pictures that
-> ffmpeg and openh264 decode to drishti's reconstruction — forward transforms and the quantiser, the CAVLC writer, SPS
-> / PPS / slice header writers, each the exact inverse of its parser, intra decisions by RD. 0.9.3 is cut (2026-12-19;
-> see the CHANGELOG and the Version block): decode is done. The user's budget is about a dozen batches for the whole
-> arc, two dozen at most; 0.9.0 to 0.9.3 are four.
+> **NOW: 0.9.5, inter frames others decode, measured against openh264's encoder** (roadmap § 0.9.x): P slices with
+> motion search, P_Skip, inter partitions, reference selection and the deblocking settings by RD, BD-rate against
+> `h264enc` gated. 0.9.4 is cut (2026-12-19; see the CHANGELOG and the Version block): the encoder's intra pictures. The
+> user's budget is about a dozen batches for the whole arc, two dozen at most; 0.9.0 to 0.9.4 are five.
+> The encoder's limits: intra pictures at a fixed QP, every one an IDR; no limit on bits (0.9.6); 12 to 14 times the
+> instructions of x264's C code at medium (0.9.4 bite 3: what is left is how many candidates are tried, a trade against
+> quality to make with the motion search); levels not optimised (x264 veryslow's trellis is its 1.5% lead).
 > Known limits carried forward: the decoder is scalar and single-threaded (0.9.3 bite 5: 31 P frames of 640 x 368 in
 > 0.40 s of CPU, ffmpeg 0.07 s on one thread); the DPB's size is a policy (max_dec_frame_buffering as JM;
 > `src/h264_dpb.cyr` h264_dpb_size_of says what it changes), held to 696,320 macroblocks whatever the level; each DPB
@@ -2409,6 +2428,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > in the gitignored `build/h264-vectors/` (the spec PDF in `build/h264-spec/`). As each bite lands, regenerate
 > `tests/h264/jvt.tsv` (`scripts/h264-jvt-manifest.py`; hand-made decisions go in its MANUAL table) and move
 > GEN_CASES; crafted streams come from `scripts/refs/h264_cabac_enc_ref.py` (its CRAFTED table and options).
+> The 0.9.4 cut's reviewers left theirs in the gitignored `build/h264-review-094/`: `A` a stream checker in C and a replay
+> of every encoder decision, `B` random API use between unreadable pages, `C` attacks on the gate and planted faults; and
+> the author's runners: `mut2.py` (mutants), `recheck.py` (given mutants again), `expose.py` (the same over random
+> pictures), `attacks.py` (the gate's attacks again), `regen.py` (the port's answers into `tests/h264_enc.tcyr`).
 > The 0.9.3 cut's reviewers left their tools in the gitignored `build/h264-review-093/`: a random stream generator for
 > the whole decoder (`A/rnd3.py`, run by `A/run.py` against ffmpeg), worth making a gate of its own, a builder of a
 > decoder whose every buffer lies between unreadable pages (`B/mkguard.py`), and witnesses (`C/`).
@@ -2418,7 +2441,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > `src/h264_ftx.cyr` and `src/h264_enc.cyr`, `programs/h264-enc.cyr`, held by the gate's `enc` section to three
 > decoders and, for its choices, to `scripts/refs/h264_enc_ref.py`. Measured against other encoders' intra coding
 > (five clips, QP 22 to 37, luma BD-rate): 3.6% fewer bits than openh264 at its highest complexity, 1.4% fewer than
-> x264 medium, 1.5% more than x264 veryslow (which optimises its levels; drishti does not yet).
+> x264 medium, 1.5% more than x264 veryslow (which optimises its levels; drishti does not yet): `scripts/h264-bd.py`.
+> Bite 3 = **speed**: the same bits in 29% fewer instructions, intra decoding in 12% fewer (CIF footage at QP 27). Bite 4
+> = **the cut**: three reviews, their findings repaired, the gate no longer believing the programs it judges.
 >
 > **0.9.3, bite by bite:** bite 1 = **the 8x8 transform's syntax** in both entropy coders, every slice of the 22 High
 > vectors parsed whole and six of their traces held element by element (two contributors' formats the gate now reads);

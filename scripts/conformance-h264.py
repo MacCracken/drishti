@@ -83,6 +83,7 @@ ENVIRONMENT:
   H264_CONF_JVT_BASE  where the JVT folders are fetched from (the ITU site by default)
 """
 import hashlib
+import importlib.util
 import math
 import os
 import random
@@ -112,7 +113,7 @@ MEMORY_YUV = 1 << 62 if os.environ.get('H264_CONF_MEMORY') == 'all' else 5702400
 ALLOW_SKIP = os.environ.get('H264_CONF_ALLOW_SKIP') == '1'
 # The cases each section has, run whole: a case that quietly stops existing (a vector whose check returns nothing) would
 # otherwise leave a run that still says "0 REGRESSED" (the 0.9.3 cut's review). Change a number here with the case.
-CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'rewrite': 206, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 57, 'enc': 31,
+CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'rewrite': 206, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 57, 'enc': 43,
          'invalid': 13}
 TIMEOUT = 900   # seconds per drishti run
 
@@ -1112,6 +1113,44 @@ def refs_against_ffmpeg(v, port, ours, mine, ff):
 # refuses (its vectors are out of scope for it). The whole section's totals are pinned, so units that quietly stop being
 # compared show.
 # ---------------------------------------------------------------------------
+# The driver's word is not taken for any of it (0.9.4's review blinded its comparison, and the section passed): it hands
+# over the bits it wrote (build/h264-rewrite.bin), and they are compared here with the stream's, taken apart here.
+def rbsp_of(unit):
+    """The RBSP of a NAL unit after its header byte (7.3.1), and the bits up to and with its stop bit."""
+    r = re.sub(b'\x00\x00\x03', b'\x00\x00', bytes(unit[1:]))
+    t = r.rstrip(b'\x00')
+    return r, len(t) * 8 - (len(bin(t[-1])) - len(bin(t[-1]).rstrip('0'))) if t else 0
+
+
+def rewrite_bits(path, stream):
+    """( {kind: units whose written bits are the stream's}, {kind: units written}, units of types 7, 8 and 1 / 5 in the
+    stream, the first difference ) from the driver's output."""
+    us = nal_units(stream)
+    same, n, first = {}, {}, None
+    with open(path, 'rb') as f:
+        d = f.read()
+    at = 0
+    while at < len(d):
+        k, kind, bits = (int.from_bytes(d[at + 4 * i:at + 4 * i + 4], 'little') for i in range(3))
+        got = d[at + 12:at + 12 + (bits + 7) // 8]
+        at += 12 + (bits + 7) // 8
+        r, stop = rbsp_of(us[k])
+        n[kind] = n.get(kind, 0) + 1
+        whole, rest = bits // 8, bits % 8
+        ok = len(got) == (bits + 7) // 8 and bits > 0 and got[:whole] == r[:whole] and (
+            rest == 0 or (len(r) > whole and (got[whole] ^ r[whole]) >> (8 - rest) == 0))
+        if kind != 3 and bits != stop:
+            ok = False
+        if (us[k][0] & 31) not in {1: (7,), 2: (8,), 3: (1, 5), 4: (1, 5)}[kind]:
+            ok = False
+        if ok:
+            same[kind] = same.get(kind, 0) + 1
+        elif first is None and kind != 2:
+            first = 'unit %d, kind %d: %d bits written are not the stream\'s' % (k, kind, bits)
+    types = [u[0] & 31 for u in us if u]
+    return same, n, (types.count(7), types.count(8), types.count(1) + types.count(5)), first
+
+
 REWRITE_EQUIV = {'FRExt1_Panasonic_D': 3, 'FRExt2_Panasonic_C': 13, 'FRExt3_Panasonic_E': 7, 'FRExt4_Panasonic_B': 5}
 REWRITE_TOTALS = {'sps': 622, 'pps': 6490, 'headers': 29029, 'data': 638, 'mbs': 99579, 'fmo': 16}
 
@@ -1135,6 +1174,15 @@ def rewrite_case(v, wd, stream):
         return ('rewrite', v.name, 'REGRESSED', 'the writer refused %d parameter sets of an in-scope stream' % fmo)
     if sps != nsps or pps + equiv + fmo != npps or hd != nhd or da != nda or nsps == 0 or nhd == 0:
         return ('rewrite', v.name, 'REGRESSED', 'counts do not add up: ' + m.group(0))
+    same, n, inside, first = rewrite_bits(os.path.join(wd, 'build', 'h264-rewrite.bin'), stream)
+    if first:
+        return ('rewrite', v.name, 'REGRESSED', first)
+    if (same.get(1, 0), same.get(2, 0), same.get(3, 0), same.get(4, 0)) != (sps, pps, hd, da) or n.get(2, 0) != pps + equiv:
+        return ('rewrite', v.name, 'REGRESSED', 'the driver counts %s identical, the bits it wrote are %s of %s' % (
+            (sps, pps, hd, da), same, n))
+    if inside != (nsps, npps, nhd):
+        return ('rewrite', v.name, 'REGRESSED', 'the stream holds %s SPS, PPS and slices, the driver saw %s' % (
+            inside, (nsps, npps, nhd)))
     return ('rewrite', v.name, 'MATCHED', 'sps=%d pps=%d headers=%d data=%d mbs=%d fmo=%d bit-identical%s' % (
         nsps, npps, nhd, nda, mbs, fmo, ', %d PPS another coding' % equiv if equiv else ''))
 
@@ -1814,9 +1862,10 @@ def gen_case(c):
 
 
 # ---------------------------------------------------------------------------
-# The encoder (0.9.4). Each case: ( name, source, W, H, frames, QP, decide, more config, the kinds of macroblock its
-# stream must hold, the least luma PSNR ). The source is a filter graph of ffmpeg's, deterministic; QP -1 codes picture k
-# at QP k % 52; decide is H264ENC_DECIDE_*: 1 the Intra_16x16 mode, 2 Intra_4x4, 4 the chroma mode.
+# The encoder (0.9.4). Each case: ( name, source, W, H, frames, QP, decide, more config, what its stream must hold ): the
+# kinds of macroblock ("16", "4", "pcm") and "m16" / "mc", a prediction mode other than DC. The source is a filter graph of
+# ffmpeg's, deterministic; QP -1 codes picture k at QP k % 52; decide is H264ENC_DECIDE_*: 1 the Intra_16x16 mode, 2
+# Intra_4x4, 4 the chroma mode; more config is FPSN FPSD [ DEBLOCK ALPHA BETA ].
 #
 # WHAT EACH CASE ASKS:
 #   * ffmpeg (one thread, -err_detect explode -xerror, and not one message at warning level), openh264's h264dec and
@@ -1827,8 +1876,16 @@ def gen_case(c):
 #   * the three rules no decoder complains of, read in drishti's trace of the stream (which the trace section holds to
 #     JM's): no level a level_prefix of 15 cannot code (A.2.1), no I_PCM sample of 0 (A.2.1), no macroblock_layer( ) of
 #     more than 3200 bits (A.3.1);
-#   * the case holds the kinds of macroblock it exists for, the reconstruction is within its PSNR of the source, and no
-#     picture after the second takes memory from the global allocator (QP -1 aside: a lower QP needs a longer buffer).
+#   * the encoder did what it was told: each slice's QP and loop filter controls, and no mode its decide does not allow;
+#   * the case holds what it exists for, and no picture after the second takes memory from the global allocator (QP -1
+#     aside: a lower QP needs a longer buffer);
+#   * the stream is as small and the reconstruction as near the source, in luma and in chroma, as ENC_QUALITY says they
+#     were, within 3% and 0.2 dB. The errors are measured HERE, between the source made here and the pictures the three
+#     decoders agree on (0.9.4's review: a program that coded the negative of every picture and said its error was 0
+#     passed when its own figure was believed).
+# The cases named p-... are judged by scripts/refs/h264_enc_ref.py instead, a whole encoder of its own: the slice drishti
+# codes of a 96 x 80 piece of real footage (a picture of a JVT vector's output) must be the port's, bit for bit.
+# A source "raw:NAME" is tests/h264/enc/NAME.yuv.
 # ---------------------------------------------------------------------------
 TEST2 = 'testsrc2=size=%dx%d:rate=30'
 NOISE = "nullsrc=size=%dx%d:rate=30,format=yuv420p,geq=lum='random(1)*256':cb='random(2)*256':cr='random(3)*256'"
@@ -1836,38 +1893,63 @@ ZERO = "color=size=%dx%d:rate=30,format=yuv420p,geq=lum='if(mod(X+Y*3+N,7),0,255
 FRACTAL = 'mandelbrot=size=%dx%d:rate=30:start_scale=0.4,format=yuv420p'
 FLAT = 'color=c=0x406080:size=%dx%d:rate=30,format=yuv420p'
 ENC_CASES = [
-    ('e-plain', TEST2, 176, 144, 3, 28, 0, '', '16', 33),
-    ('e-i16', TEST2, 176, 144, 3, 28, 1, '', '16', 33),
-    ('e-i4', TEST2, 176, 144, 3, 28, 2, '', '16 4', 33),
-    ('e-chroma', TEST2, 176, 144, 3, 28, 4, '', '16', 33),
-    ('e-all-q0', TEST2, 176, 144, 3, 0, 7, '', '16 4', 56),
-    ('e-all-q10', FRACTAL, 176, 144, 3, 10, 7, '', '16 4', 47),
-    ('e-all-q20', FRACTAL, 352, 288, 3, 20, 7, '', '16 4', 40),
-    ('e-all-q30', FRACTAL, 352, 288, 3, 30, 7, '', '16 4', 32),
-    ('e-all-q40', TEST2, 352, 288, 3, 40, 7, '', '16 4', 25),
-    ('e-all-q51', TEST2, 352, 288, 3, 51, 7, '', '16 4', 18),
-    ('e-every-qp', TEST2, 64, 48, 104, -1, 7, '', '16 4 pcm', 20),
-    ('e-noise-q0', NOISE, 80, 64, 3, 0, 7, '', 'pcm', 60),
-    ('e-noise-q17', NOISE, 80, 64, 3, 17, 7, '', '16 4 pcm', 46),
-    ('e-noise-plain', NOISE, 80, 64, 3, 4, 0, '', 'pcm', 46),
-    ('e-noise-q30', NOISE, 80, 64, 3, 30, 7, '', '4', 26),
-    ('e-zero-samples', ZERO, 64, 64, 3, 0, 7, '', 'pcm', 45),
-    ('e-flat', FLAT, 128, 96, 3, 24, 7, '', '16', 45),
-    ('e-2x2', TEST2, 2, 2, 3, 20, 7, '', '', 30),
-    ('e-16x16', TEST2, 16, 16, 3, 20, 7, '', '', 30),
-    ('e-crop-34x18', TEST2, 34, 18, 3, 24, 7, '', '', 30),
-    ('e-crop-354x290', TEST2, 354, 290, 3, 26, 7, '', '16 4', 34),
-    ('e-tall-18x400', TEST2, 18, 400, 3, 24, 7, '', '', 30),
-    ('e-wide-1022x30', TEST2, 1022, 30, 3, 24, 7, '', '', 30),
-    ('e-no-deblock', TEST2, 176, 144, 3, 36, 7, '0 0 0', '16 4', 26),
-    ('e-deblock-strong', TEST2, 176, 144, 3, 36, 7, '0 1 1 6 6', '16 4', 26),
-    ('e-deblock-weak', TEST2, 176, 144, 3, 36, 7, '0 1 1 -6 -5', '16 4', 26),
-    ('e-25fps', TEST2, 352, 288, 3, 34, 7, '25 1', '16 4', 28),
-    ('e-ntsc', TEST2, 720, 480, 2, 34, 7, '30000 1001', '16 4', 28),
-    ('e-120fps', TEST2, 176, 144, 3, 34, 7, '120 1', '16 4', 28),
-    ('e-1080p', TEST2, 1920, 1080, 2, 34, 7, '60 1', '16 4', 28),
-    ('e-4096x2176', TEST2, 4096, 2176, 1, 40, 0, '', '16', 26),
+    ('e-plain', TEST2, 176, 144, 3, 28, 0, '', '16'),
+    ('e-i16', TEST2, 176, 144, 3, 28, 1, '', '16 m16'),
+    ('e-i4', TEST2, 176, 144, 3, 28, 2, '', '16 4'),
+    ('e-chroma', TEST2, 176, 144, 3, 28, 4, '', '16 mc'),
+    ('e-all-q0', TEST2, 176, 144, 3, 0, 7, '', '16 4'),
+    ('e-all-q10', FRACTAL, 176, 144, 3, 10, 7, '', '16 4'),
+    ('e-all-q20', FRACTAL, 352, 288, 3, 20, 7, '', '16 4 m16 mc'),
+    ('e-all-q30', FRACTAL, 352, 288, 3, 30, 7, '', '16 4 m16 mc'),
+    ('e-all-q40', TEST2, 352, 288, 3, 40, 7, '', '16 4'),
+    ('e-all-q51', TEST2, 352, 288, 3, 51, 7, '', '16 4'),
+    ('e-every-qp', TEST2, 64, 48, 104, -1, 7, '', '16 4 pcm'),
+    ('e-noise-q0', NOISE, 80, 64, 3, 0, 7, '', 'pcm'),
+    ('e-noise-q17', NOISE, 80, 64, 3, 17, 7, '', '16 4 pcm'),
+    ('e-noise-plain', NOISE, 80, 64, 3, 4, 0, '', 'pcm'),
+    ('e-noise-q30', NOISE, 80, 64, 3, 30, 7, '', '4'),
+    ('e-zero-samples', ZERO, 64, 64, 3, 0, 7, '', 'pcm'),
+    ('e-flat', FLAT, 128, 96, 3, 24, 7, '', '16'),
+    ('e-2x2', TEST2, 2, 2, 3, 20, 7, '', ''),
+    ('e-16x16', TEST2, 16, 16, 3, 20, 7, '', ''),
+    ('e-crop-34x18', TEST2, 34, 18, 3, 24, 7, '', ''),
+    ('e-crop-354x290', TEST2, 354, 290, 3, 26, 7, '', '16 4'),
+    ('e-tall-18x400', TEST2, 18, 400, 3, 24, 7, '', ''),
+    ('e-wide-1022x30', TEST2, 1022, 30, 3, 24, 7, '', ''),
+    ('e-no-deblock', TEST2, 176, 144, 3, 36, 7, '0 0 0', '16 4'),
+    ('e-deblock-strong', TEST2, 176, 144, 3, 36, 7, '0 1 1 6 6', '16 4'),
+    ('e-deblock-weak', TEST2, 176, 144, 3, 36, 7, '0 1 1 -6 -5', '16 4'),
+    ('e-25fps', TEST2, 352, 288, 3, 34, 7, '25 1', '16 4'),
+    ('e-ntsc', TEST2, 720, 480, 2, 34, 7, '30000 1001', '16 4'),
+    ('e-120fps', TEST2, 176, 144, 3, 34, 7, '120 1', '16 4'),
+    ('e-240fps', TEST2, 176, 144, 3, 34, 7, '240 1', '16 4'),
+    ('e-1080p', TEST2, 1920, 1080, 2, 34, 7, '60 1', '16 4 m16 mc'),
+    ('e-4096x2176', TEST2, 4096, 2176, 1, 40, 0, '', '16'),
+    # pictures whose saturated blocks, rounded up, leave 16 bits inside the inverse transform (8.5.12.2's h): decoders
+    # that compute in 16 bits, as that rule lets them, then show another sample than the reconstruction (0.9.4's review)
+    ('e-range-q51', 'raw:range-32x16-qp51', 32, 16, 1, 51, 7, '', ''),
+    ('e-range-q50', 'raw:range-32x16-qp50', 32, 16, 1, 50, 7, '0 0 0', ''),
+    ('e-range-q50-plain', 'raw:range-32x16-qp50', 32, 16, 1, 50, 0, '0 0 0', ''),
+    ('e-range-q49', 'raw:range-32x16-qp49', 32, 16, 1, 49, 7, '0 0 0', ''),
+    ('e-range-q49-plain', 'raw:range-32x16-qp49', 32, 16, 1, 49, 0, '0 0 0', ''),
 ]
+# of each case: the stream's bytes, the luma and the chroma PSNR
+ENC_QUALITY = {
+    'e-plain': (12230, 43.10, 39.36), 'e-i16': (11063, 43.08, 39.36), 'e-i4': (10168, 43.17, 39.36),
+    'e-chroma': (10813, 43.10, 39.54), 'e-all-q0': (26407, 85.80, 72.53), 'e-all-q10': (27631, 53.59, 52.95),
+    'e-all-q20': (48087, 48.06, 46.80), 'e-all-q30': (26560, 39.85, 39.06), 'e-all-q40': (7479, 34.05, 34.44),
+    'e-all-q51': (4445, 26.29, 32.10), 'e-every-qp': (119238, 27.72, 32.24), 'e-noise-q0': (23254, 77.95, 99.00),
+    'e-noise-q17': (22398, 50.29, 50.84), 'e-noise-plain': (23254, 77.95, 99.00),
+    'e-noise-q30': (12815, 32.24, 33.93), 'e-zero-samples': (18622, 48.80, 49.59), 'e-flat': (234, 99.00, 99.00),
+    'e-2x2': (138, 99.00, 99.00), 'e-16x16': (768, 44.34, 41.99), 'e-crop-34x18': (1578, 40.82, 38.14),
+    'e-crop-354x290': (18790, 47.60, 43.94), 'e-tall-18x400': (2817, 45.82, 42.59),
+    'e-wide-1022x30': (4292, 52.16, 48.99), 'e-no-deblock': (5286, 35.03, 33.60),
+    'e-deblock-strong': (5289, 31.27, 33.34), 'e-deblock-weak': (5289, 35.17, 33.70),
+    'e-25fps': (11476, 39.55, 38.31), 'e-ntsc': (16696, 40.31, 39.53), 'e-120fps': (6178, 36.74, 35.72),
+    'e-240fps': (6175, 36.74, 35.72), 'e-1080p': (68716, 41.03, 40.84), 'e-4096x2176': (100132, 37.74, 37.26),
+    'e-range-q51': (37, 17.12, 99.00), 'e-range-q50': (84, 16.18, 99.00), 'e-range-q50-plain': (420, 57.16, 99.00),
+    'e-range-q49': (92, 15.77, 99.00), 'e-range-q49-plain': (445, 25.87, 99.00),
+}
 # Table A-1: level_idc, MaxMBPS, MaxFS
 LEVELS = [(10, 1485, 99), (11, 3000, 396), (12, 6000, 396), (13, 11880, 396), (20, 11880, 396), (21, 19800, 792),
           (22, 20250, 1620), (30, 40500, 1620), (31, 108000, 3600), (32, 216000, 5120), (40, 245760, 8192),
@@ -1876,23 +1958,32 @@ LEVELS = [(10, 1485, 99), (11, 3000, 396), (12, 6000, 396), (13, 11880, 396), (2
 
 
 def lowest_level(w, h, num, den):
+    """A.3.1 a, b, e and f: the frame size, each side, and between pictures Max( PicSizeInMbs / MaxMBPS, fR ), fR 1 / 172 s
+    and from level 6 on 1 / 300."""
     wm, hm = (w + 15) // 16, (h + 15) // 16
     for idc, mbps, fs in LEVELS:
-        if wm * hm <= fs and max(wm, hm) ** 2 <= 8 * fs and wm * hm * num <= mbps * den:
+        if (wm * hm <= fs and max(wm, hm) ** 2 <= 8 * fs and wm * hm * num <= mbps * den
+                and num <= (300 if idc >= 60 else 172) * den):
             return idc
     return None
 
 
 def enc_rules(path):
-    """A.2.1 and A.3.1 over drishti's trace of a stream: None, or the rule broken."""
+    """A.2.1 and A.3.1 over drishti's trace of a stream: ( what its macroblocks are, None ), or ( None, the rule broken ).
+    What they are: the number of each kind, and the prediction modes seen, Intra_16x16's and chroma's."""
     mb_at = None      # where the macroblock being read begins
-    end = None
-    pcm = 0
-    kinds = {'16': 0, '4': 0, 'pcm': 0}
+    kinds = {'16': 0, '4': 0, 'pcm': 0, 'i16 modes': set(), 'chroma modes': set()}
+    slices = ended = 0
     with open(path) as f:
         for line in f:
             if line.startswith('#'):
-                if line.startswith('# nal'):
+                if line.startswith('# data'):
+                    slices += 1
+                if line.startswith('# end'):
+                    # the stop bit: where the slice's last macroblock ends
+                    ended += 1
+                    if mb_at is not None and int(line.split()[2]) - mb_at > 3200:
+                        return None, 'a last macroblock of %d bits' % (int(line.split()[2]) - mb_at)
                     mb_at = None
                 continue
             pos, name, val = line.split()
@@ -1902,20 +1993,39 @@ def enc_rules(path):
                     return None, 'a macroblock of %d bits' % (pos - mb_at)
                 mb_at = pos
                 kinds['4' if val == 0 else 'pcm' if val == 25 else '16'] += 1
+                if 0 < val < 25:
+                    kinds['i16 modes'].add((val - 1) % 4)
+            elif name == 'intra_chroma_pred_mode':
+                kinds['chroma modes'].add(val)
             elif name == 'coeff_level' and abs(val) > 2063:
                 return None, 'a level of %d, past level_prefix 15' % val
-            elif name in ('pcm_sample_luma', 'pcm_sample_chroma'):
-                pcm += 1
-                if val == 0:
-                    return None, 'an I_PCM sample of 0'
-            end = pos
-            if mb_at is not None and end - mb_at > 3200:
-                return None, 'a macroblock of over %d bits' % (end - mb_at)
+            elif name in ('pcm_sample_luma', 'pcm_sample_chroma') and val == 0:
+                return None, 'an I_PCM sample of 0'
+    if slices == 0 or ended != slices:
+        return None, '%d of %d slices read to their end' % (ended, slices)
     return kinds, None
 
 
+SQUARE = [i * i for i in range(256)] + [(i - 511) ** 2 for i in range(256, 511)]   # of -255 .. 255, as a list index
+
+
+def plane_psnr(a, b, frames, w, h):
+    """( the luma PSNR, the chroma PSNR, the squared errors of Y, U and V ) of two raw 4:2:0 clips, measured here."""
+    ysize, csize = w * h, (w // 2) * (h // 2)
+    err = [0, 0, 0]
+    at = 0
+    for _ in range(frames):
+        for p, n in ((0, ysize), (1, csize), (2, csize)):
+            err[p] += sum(map(SQUARE.__getitem__, map(int.__sub__, a[at:at + n], b[at:at + n])))
+            at += n
+
+    def db(e, n):
+        return 99.0 if e == 0 else 10 * math.log10(65025 * n / e)
+    return db(err[0], frames * ysize), db(err[1] + err[2], 2 * frames * csize), err
+
+
 def enc_case(c):
-    name, source, w, h, frames, qp, decide, more, want, floor = c
+    name, source, w, h, frames, qp, decide, more, want = c
     if not ONLY.search(name):
         return None
     for tool in ('ffmpeg', 'h264dec'):
@@ -1926,11 +2036,15 @@ def enc_case(c):
     os.makedirs(os.path.join(wd, 'build'))
     try:
         yuv = os.path.join(wd, 'build', 'h264-enc.yuv')
-        r = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', source % (w, h), '-frames:v', str(frames), '-pix_fmt',
-                            'yuv420p', '-f', 'rawvideo', '-y', yuv], capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
         fsize = w * h * 3 // 2
-        if r.returncode != 0 or os.path.getsize(yuv) != frames * fsize:
-            return ('enc', name, 'REGRESSED', 'cannot judge: ffmpeg made no source: %s' % r.stderr[-200:])
+        if source.startswith('raw:'):
+            shutil.copy(os.path.join(ROOT, 'tests', 'h264', 'enc', source[4:] + '.yuv'), yuv)
+        else:
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', source % (w, h), '-frames:v', str(frames),
+                            '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-y', yuv], capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=300)
+        if not os.path.exists(yuv) or os.path.getsize(yuv) != frames * fsize:
+            return ('enc', name, 'REGRESSED', 'cannot judge: no source of %d pictures' % frames)
         with open(os.path.join(wd, 'build', 'h264-enc.cfg'), 'w') as f:
             f.write('%d %d %d %d %d %s\n' % (w, h, frames, qp, decide, more))
         r = subprocess.run([ENC_PROG], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
@@ -1938,7 +2052,9 @@ def enc_case(c):
                       r'kept=(\d+)$', r.stdout, re.M)
         if r.returncode != 0 or not m:
             return ('enc', name, 'REGRESSED', 'the encoder exits %d: %s' % (r.returncode, r.stdout[-200:]))
-        nf, nbytes, n16, n4, npcm, sse_y, _, _, kept = [int(x) for x in m.groups()]
+        _, nbytes, n16, n4, npcm, sse_y, sse_u, sse_v, kept = [int(x) for x in m.groups()]
+        with open(yuv, 'rb') as f:
+            src = f.read()
         out = os.path.join(wd, 'build', 'h264-enc.264')
         with open(out, 'rb') as f:
             stream = f.read()
@@ -1957,11 +2073,16 @@ def enc_case(c):
                 len(r.stdout), len(rec)))
         oh = os.path.join(wd, 'openh264.yuv')
         subprocess.run(['h264dec', out, oh], capture_output=True, stdin=subprocess.DEVNULL, timeout=300, cwd=wd)
-        if not os.path.exists(oh):
-            return ('enc', name, 'REGRESSED', 'openh264 decodes nothing')
-        with open(oh, 'rb') as f:
-            if f.read() != rec:
-                return ('enc', name, 'REGRESSED', 'openh264 decodes other pictures than the reconstruction')
+        judges = 'ffmpeg, openh264 and drishti decode'
+        if not os.path.exists(oh) or os.path.getsize(oh) == 0:
+            # openh264 2.7 decodes no stream of level 6 or above (the same stream relabelled 5.2 it does)
+            if stream[7] < 60:
+                return ('enc', name, 'REGRESSED', 'openh264 decodes nothing')
+            judges = 'ffmpeg and drishti decode (openh264 takes no level %d)' % stream[7]
+        else:
+            with open(oh, 'rb') as f:
+                if f.read() != rec:
+                    return ('enc', name, 'REGRESSED', 'openh264 decodes other pictures than the reconstruction')
         r, err = run_drishti(os.path.join(wd, 'd'), stream, False)
         if r is None:
             return ('enc', name, 'REGRESSED', err)
@@ -1986,7 +2107,8 @@ def enc_case(c):
         vals = {}
         for el, v in ff:
             vals.setdefault(el, []).append(v)
-        num, den = [int(x) for x in more.split()[:2]] if more else (0, 1)
+        told_more = [int(x) for x in more.split()] + [0, 1, 1, 0, 0][len(more.split()):]
+        num, den = told_more[:2]
         if num == 0:
             den = 1   # (no rate given: 30 a second)
         told = dict(profile_idc={66}, constraint_set0_flag={1}, constraint_set1_flag={1}, entropy_coding_mode_flag={0},
@@ -2000,25 +2122,99 @@ def enc_case(c):
         ids = vals.get('idr_pic_id', [])
         if len(ids) != frames or any(a == b for a, b in zip(ids, ids[1:])):
             return ('enc', name, 'REGRESSED', 'idr_pic_id %s over %d IDR pictures' % (ids[:8], frames))
+        # each picture as it was asked for: its QP, and the loop filter's controls
+        on, alpha, beta = told_more[2:]
+        asked = dict(slice_qp_delta=[(qp if qp >= 0 else k % 52) - 26 for k in range(frames)],
+                     disable_deblocking_filter_idc=[1 - on] * frames,
+                     slice_alpha_c0_offset_div2=[alpha] * frames if on else [], slice_beta_offset_div2=[beta] * frames if on else [])
+        for el, v in asked.items():
+            if vals.get(el, []) != v:
+                return ('enc', name, 'REGRESSED', '%s is %s, not the %s asked for' % (el, vals.get(el, [])[:60], v[:60]))
         # what no decoder complains of
         kinds, broken = enc_rules(trace)
         if broken:
             return ('enc', name, 'REGRESSED', broken)
+        # nothing decided that was not to be
+        if ((decide & 1 == 0 and not kinds['i16 modes'] <= {2}) or (decide & 2 == 0 and kinds['4'])
+                or (decide & 4 == 0 and not kinds['chroma modes'] <= {0})):
+            return ('enc', name, 'REGRESSED', 'decide %d, yet %s' % (decide, kinds))
         mbs = frames * ((w + 15) // 16) * ((h + 15) // 16)
         if (kinds['16'], kinds['4'], kinds['pcm']) != (n16, n4, npcm) or n16 + n4 + npcm != mbs:
             return ('enc', name, 'REGRESSED', 'the encoder counts %s macroblocks, the stream holds %s of %d' % (
                 (n16, n4, npcm), kinds, mbs))
         for k in want.split():
-            if kinds[k] == 0:
+            if (kinds[k] == 0 if k in kinds else not (kinds['i16 modes'] - {2} if k == 'm16' else kinds['chroma modes'] - {0})):
                 return ('enc', name, 'REGRESSED', 'no macroblock of the kind the case exists for (%s): %s' % (k, kinds))
-        mse = sse_y / (frames * w * h)
-        psnr = 99.0 if mse == 0 else 10 * math.log10(255 * 255 / mse)
-        if psnr < floor:
-            return ('enc', name, 'REGRESSED', 'luma PSNR %.2f, below %d' % (psnr, floor))
+        psnr, cpsnr, err = plane_psnr(src, rec, frames, w, h)
+        if err != [sse_y, sse_u, sse_v]:
+            return ('enc', name, 'REGRESSED', 'the encoder says its squared errors are %s; they are %s' % (
+                [sse_y, sse_u, sse_v], err))
+        if name not in ENC_QUALITY:
+            return ('enc', name, 'REGRESSED', 'cannot judge: no pinned quality (%d bytes, %.2f dB, %.2f dB)' % (
+                nbytes, psnr, cpsnr))
+        pb, py, pc = ENC_QUALITY[name]
+        if nbytes > pb * 1.03 or psnr < py - 0.2 or cpsnr < pc - 0.2:
+            return ('enc', name, 'REGRESSED', '%d bytes, luma %.2f dB, chroma %.2f dB; it was %d, %.2f, %.2f' % (
+                nbytes, psnr, cpsnr, pb, py, pc))
         if kept != 0 and qp >= 0:
             return ('enc', name, 'REGRESSED', '%d bytes taken from the global allocator after the second picture' % kept)
-        return ('enc', name, 'MATCHED', '%d frames, %d bytes, %.2f dB; i16 %d i4 %d pcm %d: ffmpeg, openh264 and drishti '
-                'decode the reconstruction' % (frames, nbytes, psnr, n16, n4, npcm))
+        return ('enc', name, 'MATCHED', '%d frames, %d bytes, %.2f dB, chroma %.2f; i16 %d i4 %d pcm %d: %s the '
+                'reconstruction' % (frames, nbytes, psnr, cpsnr, n16, n4, npcm, judges))
+    finally:
+        if not KEEP:
+            shutil.rmtree(wd, ignore_errors=True)
+
+
+# ( name, vector, its picture, the piece's corner, QP )
+PORT_CASES = [
+    # (the first two: an Intra_4x4 search that stops too early, as it did, codes these pieces otherwise)
+    ('p-ba1-q40', 'BA1_Sony_D', 0, 16, 40, 40), ('p-cimw-q36', 'CI_MW_D', 0, 0, 32, 36),
+    ('p-ci1-q24', 'CI1_FT_B', 40, 128, 64, 24), ('p-cvwp1-q28', 'CVWP1_TOSHIBA_E', 15, 160, 128, 28),
+    ('p-hcbp2-q36', 'HCBP2_HHI_A', 40, 64, 160, 36), ('p-pcm720-q18', 'CVPCMNL2_SVA_C', 0, 480, 320, 18),
+]
+SPEC_TEXT = os.path.join(ROOT, 'build', 'h264-spec', 'h264-202606.txt')
+
+
+def port_case(name, vec, k, x, y, qp):
+    if not ONLY.search(name):
+        return None
+    if not os.path.exists(SPEC_TEXT):
+        return ('enc', name, 'SKIPPED', 'no build/h264-spec/h264-202606.txt (the port reads its tables from the spec)')
+    v = next(v for v in load_manifest() if v.name == vec)
+    path, why = fetch(v)
+    if path is None:
+        return ('enc', name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+    with zipfile.ZipFile(path) as z, z.open(v.yuv) as f:
+        f.read(k * (v.w * v.h * 3 // 2))
+        d = f.read(v.w * v.h * 3 // 2)
+    planes, at = [], 0
+    for c, (w, h) in enumerate(((v.w, v.h), (v.w // 2, v.h // 2), (v.w // 2, v.h // 2))):
+        s = 2 if c else 1
+        planes.append([list(d[at + (y // s + r) * w + x // s:][:96 // s]) for r in range(80 // s)])
+        at += w * h
+    wd = os.path.join(WORK, 'enc', name)
+    shutil.rmtree(wd, ignore_errors=True)
+    os.makedirs(os.path.join(wd, 'build'))
+    try:
+        with open(os.path.join(wd, 'build', 'h264-enc.yuv'), 'wb') as f:
+            f.write(b''.join(bytes(r) for p in planes for r in p))
+        with open(os.path.join(wd, 'build', 'h264-enc.cfg'), 'w') as f:
+            f.write('96 80 1 %d 7\n' % qp)
+        r = subprocess.run([ENC_PROG], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+        if r.returncode != 0:
+            return ('enc', name, 'REGRESSED', 'the encoder exits %d: %s' % (r.returncode, r.stdout[-200:]))
+        with open(os.path.join(wd, 'build', 'h264-enc.264'), 'rb') as f:
+            us = [u for u in nal_units(f.read()) if u[0] & 31 == 5]
+        spec = importlib.util.spec_from_file_location('h264_enc_ref', os.path.join(ROOT, 'scripts', 'refs', 'h264_enc_ref.py'))
+        port = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(port)
+        pic = port.Picture(planes, 6, 5, qp, 7)
+        want = pic.slice_rbsp(0)
+        if len(us) != 1 or rbsp_of(us[0])[0] != want:
+            return ('enc', name, 'REGRESSED', 'the port codes %d bytes, drishti %s, and not the same' % (
+                len(want), [len(u) for u in us]))
+        return ('enc', name, 'MATCHED', '%d bytes of %s\'s picture %d, the port\'s bit for bit; i16 %d i4 %d pcm %d' % (
+            len(want), vec, k, *[sum(m.kind == t for m in pic.mbs) for t in ('16', '4', 'pcm')]))
     finally:
         if not KEEP:
             shutil.rmtree(wd, ignore_errors=True)
@@ -2244,7 +2440,8 @@ def run_job(i):
         return fn(*args)
     except Exception as ex:   # noqa: BLE001 — the harness reports, never hides, a broken case
         name = args[0] if isinstance(args[0], str) else args[0].name if hasattr(args[0], 'name') else args[0][0]
-        return (args[1] if len(args) > 1 else 'invalid' if isinstance(args[0], str) else fn.__name__[:-5], name, 'REGRESSED', 'cannot judge: %s: %s' % (type(ex).__name__, ex))
+        sec = {enc_case: 'enc', port_case: 'enc', gen_case: 'gen', invalid_case: 'invalid'}.get(fn) or args[1]
+        return (sec, name, 'REGRESSED', 'cannot judge: %s: %s' % (type(ex).__name__, ex))
 
 
 def main():
@@ -2270,7 +2467,7 @@ def main():
         if b.returncode != 0:
             print('h264 conformance: encode driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
             return 1
-        jobs += [(enc_case, (c,)) for c in ENC_CASES]
+        jobs += [(enc_case, (c,)) for c in ENC_CASES] + [(port_case, c) for c in PORT_CASES]
     if 'invalid' in SECTIONS:
         seeds = os.listdir(os.path.join(ROOT, 'tests', 'h264', 'seeds'))
         jobs += [(invalid_case, (s[:-4],)) for s in sorted(seeds) if s.endswith('.264')]
@@ -2300,6 +2497,9 @@ def main():
                     print('REGRESSED rewrite the section compared %s, not %s' % (got, REWRITE_TOTALS))
     print('h264 conformance: %d matched, %d REGRESSED, %d skipped' % (
         counts['MATCHED'], counts['REGRESSED'], counts['SKIPPED']))
+    if counts['MATCHED'] == 0 and counts['REGRESSED'] == 0 and counts['SKIPPED'] > 0:
+        print('h264 conformance: EVERY CASE WAS SKIPPED: nothing was judged')
+        return 2
     if sum(counts.values()) == 0:
         print('h264 conformance: NO CASE RAN (H264_CONF_ONLY matches none): nothing was judged')
         return 1

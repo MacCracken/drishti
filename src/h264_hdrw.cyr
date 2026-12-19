@@ -345,10 +345,11 @@ fn h264_hdrw_sps_data(bw, sps): i64 {
         dr_se_write(bw, h264_sps_offset_for_non_ref_pic(sps));
         dr_se_write(bw, h264_sps_offset_for_top_to_bottom_field(sps));
         var nc = h264_sps_poc_cycle_length(sps);
-        dr_ue_write(bw, nc);
+        if ((nc < 0) || (nc > 255)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }   # (before any is read)
         if ((nc > 0) && (load64(sps + 256) == 0)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+        dr_ue_write(bw, nc);
         i = 0;
-        while ((i < nc) && (i < 255)) {   # (a longer cycle is refused: the count reads back, or not at all)
+        while (i < nc) {
             dr_se_write(bw, h264_sps_offset_for_ref_frame(sps, i));
             i = i + 1;
         }
@@ -621,6 +622,9 @@ fn h264_slice_header_write(bw, sh, st): i64 {
     if ((h264_pps_num_slice_groups_minus1(pps) > 0) && (mt >= 3) && (mt <= 5)) {
         var units = (h264_sps_pic_width_in_mbs_minus1(sps) + 1) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1);
         var rate = h264_pps_slice_group_change_rate_minus1(pps) + 1;
+        if ((rate < 1) || (rate > H264_PS_MAX_MAP_UNITS)) {   # (the parser's range: a rate of 0 would not end the loop)
+            return dr_bw_set_err(bw, DR_ERR_BOUNDS);
+        }
         var b = 0;
         while (((1 << b) * rate) < (units + rate)) { b = b + 1; }
         dr_bw_put_bits(bw, h264_sh_change_cycle(sh), b);
@@ -629,14 +633,19 @@ fn h264_slice_header_write(bw, sh, st): i64 {
     return h264_hdrw_sh_check(bw, sh, st, from, pwt, wp);
 }
 
-# The slice header's read-back: the parser over the bits written from `from`, its record compared with sh. The weight
-# table is the parser's one kept table (src/h264_slice.cyr): the parse rewrites it, so it is kept aside and put back.
+# The slice header's read-back: the parser over the bits written from `from`, its record compared with sh. The parser
+# keeps one weight table (src/h264_slice.cyr), which the read-back rewrites and which may be sh's own or an earlier
+# header's still held: it is kept aside and put back, whichever it is.
 fn h264_hdrw_sh_check(bw, sh, st, from, pwt, wp): i64 {
     var saved = 0;
+    var kept = 0;
+    var given = pwt;                       # sh's table as it was before the read-back
     if (wp) {
+        kept = h264_sh_pwt_scratch();
         saved = dr_alloc(H264_PWT_SIZE);
-        if (saved == 0) { return dr_bw_set_err(bw, DR_ERR_OOM); }
-        dr_copy(saved, pwt, H264_PWT_SIZE);
+        if ((kept == 0) || (saved == 0)) { return dr_bw_set_err(bw, DR_ERR_OOM); }
+        dr_copy(saved, kept, H264_PWT_SIZE);
+        if (pwt == kept) { given = saved; }
     }
     var br = h264_hdrw_reader(bw, from);
     if (br == 0) { return dr_bw_set_err(bw, DR_ERR_OOM); }
@@ -648,11 +657,11 @@ fn h264_hdrw_sh_check(bw, sh, st, from, pwt, wp): i64 {
     var same = 0;
     if (back != 0) {
         if (wp) {
-            # the parse's table (h264_sh_pwt( back ), the kept one) against the caller's, kept aside
+            # the parse's table (h264_sh_pwt( back ), the kept one) against the caller's
             if (h264_sh_pwt(back) != 0) {
                 var nl = 1;
                 if (h264_sh_type(sh) == H264_SLICE_B) { nl = 2; }
-                same = h264_hdrw_pwt_same(saved, h264_sh_pwt(back), h264_sh_num_ref_l0_minus1(sh) + 1,
+                same = h264_hdrw_pwt_same(given, h264_sh_pwt(back), h264_sh_num_ref_l0_minus1(sh) + 1,
                   h264_sh_num_ref_l1_minus1(sh) + 1, nl);
             }
             store64(back + 184, 0);
@@ -664,7 +673,7 @@ fn h264_hdrw_sh_check(bw, sh, st, from, pwt, wp): i64 {
             same = h264_sh_same(sh, back);
         }
     }
-    if (wp) { dr_copy(pwt, saved, H264_PWT_SIZE); }
+    if (wp) { dr_copy(kept, saved, H264_PWT_SIZE); }
     if (back == 0) {
         if (e == DR_ERR_OOM) { return dr_bw_set_err(bw, DR_ERR_OOM); }
         return dr_bw_set_err(bw, DR_ERR_BOUNDS);

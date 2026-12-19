@@ -4,15 +4,69 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-**0.9.4 in progress: H.264's encoder, its first pictures.** Bites, newest first:
+## [0.9.4] - 2026-12-19
 
+**H.264: drishti emits streams others decode.** Constrained Baseline intra pictures, every choice by rate and
+distortion, which ffmpeg, openh264 and drishti all decode to the encoder's own reconstruction; and the writers under them,
+each the exact inverse of its parser on the whole JVT corpus. Bites, newest first:
+
+- **Bite 4, the cut: three independent reviews, their findings repaired, the version.** Three reviewers, each on a copy of
+  its own and given the code and the spec but not the author's conclusions:
+  - **The streams against the spec** (a checker of its own in C over 710 streams, 571,000 macroblocks, with a replay of every
+    decision): the syntax legal everywhere, but four faults no gate here could see. Repaired, each with a test:
+    - **At QP 49 to 51 a saturated block could break 8.5.12's range rule, and real decoders then show another picture.** The
+      rule keeps every step of the inverse transform in 16 bits so that decoders may compute in 16 bits; ffmpeg's and
+      openh264's do, and wrapped where drishti's 64-bit arithmetic did not (one luma sample of a 32x16 picture, 255 or 0).
+      Levels that leave the range are no candidate now. `h264_fwd_ref.py --check` works out that none can below QP 43, nor
+      in chroma at all, so it costs nothing at the QPs that matter.
+    - **The level ignored A.3.1's shortest time between pictures:** 1/172 of a second below level 6, 1/300 from it on. A rate
+      past 300 is refused, and so is a size no level holds at its rate. The gate had copied the same misreading.
+    - **The Intra_4x4 search stopped too early:** it counted the coeff_token of blocks that coded_block_pattern leaves out,
+      and gave up macroblocks that would have won (30 of 7,200 at worst). The independent port, which never stops early,
+      had no picture that showed it.
+    - **I_PCM was weighed at its longest alignment,** not its own, where the header promised no estimates.
+    - Said now, not promised: the level's limits on BITS (MaxBR, MaxCPB, MinCR) wait for 0.9.6's rate control.
+  - **The evidence** (361 faults planted, the gate attacked, every claim checked): 278 faults caught by the suites, and one
+    of the others was the search's early stop. Repaired:
+    - **The gate believed the programs it judges.** A driver that coded the negative of every picture and said its error was 0
+      passed all 31 cases of `enc`; so did one that ignored the loop filter settings or coded at another QP. Now the gate
+      measures the errors itself, luma and chroma, against sizes and qualities pinned case by case, reads each slice's QP
+      and filter controls and what `decide` allows in the stream, measures a slice's last macroblock to its end, and
+      compares the bits `rewrite` writes itself. Six pieces of real footage are coded by the independent port beside
+      drishti and must be equal bit for bit. Of 18 attacks planted again, each ends as it should.
+    - A run in which every case was skipped no longer exits 0, whatever it was allowed to skip.
+    - The suites take the review's own checks: every block's last level and largest, the read-backs untraced, a stored
+      SPS's HRDs, Table A-1 number by number, a CAVLC slice after a CABAC one, and pictures whose macroblocks take just
+      under and just over 3200 bits or where Intra_4x4 only just wins.
+  - **Callers and memory** (1,335 encodes of random sizes, settings and contents with every allocation between unreadable
+    pages; every allocation failed at 7 sizes; 90,000 header, 235,979 macroblock and 400,000 block records): no crash,
+    leak or wrong stream through valid use. Found and repaired, each with a test that fails without the repair:
+    - **The last reconstruction given back as the source coded a black picture and said `DR_OK`:** it lies in the pool the
+      call takes its frames from. It is kept for the call now, and codes as a copy of it does.
+    - **The writers took records they promise to refuse:** a coded_block_pattern out of range that combined into a legal
+      one, an 8x8 block's mode not on all four of its entries, fields a macroblock type does not code. A block of more than
+      16 levels ran over the scratch into the CAVLC tables; a slice group change rate of 0 never returned; writing a
+      weighted slice header changed the weights of one parsed before it; the parameter-set store took any id.
+    - The accessors take a null encoder, as the setters did; the contract says which out-of-memory errors stay.
+  - **Faults planted by the author** beside the reviews: 1,827 in the encoder and the rewritten primitives. 1,610 were caught
+    at once. Each of the 217 others was run over 1,200 random pictures beside the sound encoder, or through the decoder's
+    own suite: those that changed anything are caught now, by sixteen more pictures of the independent port (50 in all,
+    with the twelve made after the reviews) and by tests of what had only been refused, never accepted: the last legal value of each
+    setter, an encoder made inside a caller's memory scope, an error that stays, every macroblock record word for word as
+    the parser leaves it.
+  - **The gates at the cut:** make test 74 suites, 46,130 assertions; fuzz 7,448; `make conformance-h264` 1070 matched
+    / 0 / 0 (trace 109, fftrace 205, refs 129, rewrite 206, decode 206, memory 102, gen 57, enc 43, invalid 13; the memory
+    section over every in-scope vector); bench, build, lint, fmt-check, vet, version-check, dist-check and dup-check exit
+    0; every program builds. `make conformance` (AV1) 9311 / 0 / 0 / 0 on e1f187b (no AV1 or shared source has
+    changed since but the version number), in parts, since a restart of the machine's session cut one off: every case is
+    counted once, and each has the count it had in 0.9.2's run in one piece.
 - **Bite 3, speed: the encoder in 29% fewer instructions, intra decoding in 12% fewer, every bit as before.** The primitives
   both lanes share do the same arithmetic with less work: Intra_4x4 prediction computes each distinct value once, the
   inverse transform passes over rows of zeros and takes a short way for a lone DC, the quantiser and the block's bit
   count call nothing per coefficient. In the search the residual and its squared error are one pass, and the best mode's
   buffers change places with the tried one's instead of being copied. Six CIF pictures at QP 27: 9.29 G instructions to
-  6.57 G encoding, 0.90 G to 0.80 G decoding. Held by the same 22 streams of the independent port, the 1,024 intra answers,
-  and the gate's `decode` and `enc` sections (237 of 237). About 14 times x264's C code at its medium preset: what is
+  6.57 G encoding, 0.90 G to 0.80 G decoding. Held by the independent port's streams, the 1,024 intra answers,
+  and the gate's `decode` and `enc` sections (237 of 237). Some 12 to 14 times x264's C code at its medium preset: what is
   left is how many candidates are tried, a trade against quality that comes with 0.9.5's motion search.
 - **Bite 2: the encoder, Constrained Baseline intra pictures that ffmpeg, openh264 and drishti decode to its reconstruction.**
   - **The forward transforms and the quantiser** (`src/h264_ftx.cyr`, new). The spec defines only the decoder's half, so
@@ -28,12 +82,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - **Held by** `make conformance-h264`'s new `enc` section: 31 streams (every QP; 2 x 2 to 4096 x 2176; cropping, noise,
     zero samples, the loop filter's ends, frame rates), each decoded to the encoder's reconstruction by ffmpeg told to
     stop at anything, by openh264 and by drishti, and read for the three Baseline rules no decoder complains of: no
-    level past level_prefix 15, no I_PCM sample of 0, no macroblock over 3200 bits. And the choices, which no decoder can
-    judge, by `scripts/refs/h264_enc_ref.py`: a whole intra encoder in Python over the spec-literal ports, whose 22
-    streams drishti's must equal bit for bit, and did at the first comparison.
+    level past level_prefix 15, no I_PCM sample of 0, no macroblock over 3200 bits (a slice's last one only since bite
+    4). And the choices, which no decoder can judge, by `scripts/refs/h264_enc_ref.py`: a whole intra encoder in Python
+    over the spec-literal ports, whose 22 streams drishti's must equal bit for bit, and did at the first comparison.
   - **Measured** against other encoders' intra pictures (luma BD-rate over QP 22, 27, 32 and 37; four clips of the JVT
     corpus's own footage and testsrc2): 3.6% fewer bits than openh264 at its highest complexity, 1.4% fewer than x264
-    medium, 1.5% more than x264 veryslow, which also optimises its levels.
+    medium, 1.5% more than x264 veryslow, which also optimises its levels (`scripts/h264-bd.py` makes the figures again).
   - **The suite found two faults before the gate ran:** the reconstruction of a picture whose last allocation failed came
     back beside its error, and lambda was one off at 18 QPs.
 - **Bite 1: the writers, each the exact inverse of its parser, proved on every stream of the JVT corpus.**

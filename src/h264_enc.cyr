@@ -23,11 +23,16 @@
 # block is weighed by its mode's bits and its residual block's, over the reconstruction of the blocks before it, and
 # each mode with its levels all dropped too (a block that codes nothing costs its coeff_token alone).
 #
-# WHAT A BASELINE STREAM MAY NOT HOLD, and no decoder here would complain of, is the encoder's to keep (A.2.1, A.3.1):
-# level_prefix past 15 (the quantiser's cap: src/h264_ftx.cyr), an I_PCM sample of 0 (coded as 1), a macroblock past
-# 3200 bits (above). The gate reads the streams for all three. level_idc is the lowest whose frame size and macroblock
-# rate (at the frame rate given, 30 pictures a second when none is) hold the picture; a QP says nothing of the
-# bitrate, so the level's MaxBR is not promised before 0.9.6's rate control.
+# WHAT A STREAM MAY NOT HOLD, and no decoder here would complain of, is the encoder's to keep:
+#   * level_prefix past 15 (A.2.1; the quantiser's cap: src/h264_ftx.cyr), an I_PCM sample of 0 (A.2.1; coded as 1), a
+#     macroblock past 3200 bits (A.3.1; above): the gate reads the streams for all three;
+#   * levels whose scaling or inverse transform leaves 16 bits at any step (8.5.12). Decoders compute in 16 bits because
+#     of that rule, and show other samples where it is broken: a saturated block's coefficients, rounded up together at
+#     the highest QPs, broke it. A candidate that would is no candidate (h264_enc_fits);
+#   * a level its size and rate break: level_idc is the lowest that holds the frame size, the macroblocks a second and
+#     the time between pictures (A.3.1 a, b, e, f) at the frame rate given, 30 a second when none is.
+# NOT PROMISED before 0.9.6's rate control: the level's limits on BITS (MaxBR, MaxCPB, and MinCR's on an access unit's
+# bytes, A.3.1 c and d). A QP says nothing of how many it takes, and a detailed picture at a low one takes more.
 #
 # THE STREAM: every access unit an SPS, a PPS and one IDR slice (nal_unit_type 5), each with the 4-byte start code B.1.2
 # asks for or the 3-byte one; idr_pic_id alternating (7.4.3: consecutive IDR pictures differ in it); picture order
@@ -141,11 +146,12 @@ fn h264_encoder_set_qp(e, qp): i64 {
     store64(e + H264E_QP, qp);
     return DR_OK;
 }
-# The frame rate, num / den pictures a second (each 1 .. 2^31 - 1): the level is chosen for it, and the VUI says it
-# (timing_info: num_units_in_tick den, time_scale 2 num, fixed_frame_rate_flag 1). Before the first picture only.
-# DR_OK or DR_ERR_BOUNDS.
+# The frame rate, num / den pictures a second (each 1 .. 2^31 - 1, the rate at most 300: A.3.1's fR, which no level
+# exceeds): the level is chosen for it, and the VUI says it (timing_info: num_units_in_tick den, time_scale 2 num,
+# fixed_frame_rate_flag 1). Before the first picture only. DR_OK or DR_ERR_BOUNDS.
 fn h264_encoder_set_frame_rate(e, num, den): i64 {
     if ((e == 0) || (num < 1) || (den < 1) || (num > 2147483647) || (den > 2147483647)) { return DR_ERR_BOUNDS; }
+    if (num > (300 * den)) { return DR_ERR_BOUNDS; }
     if (load64(e + H264E_W) != 0) { return DR_ERR_BOUNDS; }
     store64(e + H264E_FPSN, num);
     store64(e + H264E_FPSD, den);
@@ -162,10 +168,21 @@ fn h264_encoder_set_deblock(e, on, alpha, beta): i64 {
     store64(e + H264E_DBB, beta * on);
     return DR_OK;
 }
-fn h264_encoder_err(e): i64 { return load64(e + H264E_ERR); }
-fn h264_encoder_count(e): i64 { return load64(e + H264E_COUNT); }
-# the last picture's macroblocks coded Intra_16x16 (k 0), I_NxN (1), I_PCM (2)
-fn h264_encoder_mbs(e, k): i64 { return load64(e + H264E_STATS + (k * 8)); }
+# The error that stays (h264_encoder_encode), DR_OK until there is one; DR_ERR_BOUNDS for no encoder.
+fn h264_encoder_err(e): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return load64(e + H264E_ERR);
+}
+# The pictures coded (0 for no encoder).
+fn h264_encoder_count(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + H264E_COUNT);
+}
+# The last picture's macroblocks coded Intra_16x16 (k 0), I_NxN (1), I_PCM (2); 0 for any other k, or no encoder.
+fn h264_encoder_mbs(e, k): i64 {
+    if ((e == 0) || (k < 0) || (k > 2)) { return 0; }
+    return load64(e + H264E_STATS + (k * 8));
+}
 
 # ================================================================
 # The parameter sets
@@ -195,26 +212,26 @@ fn h264_enc_level_row(k, out): i64 {
     return dr_fill4(out, 0, 62, 16711680, 139264, 0);
 }
 # The lowest level_idc that holds frames of w x h macroblocks at num / den a second (A.3.1): w * h <= MaxFS, neither
-# side past Sqrt( MaxFS * 8 ), and w * h * num / den <= MaxMBPS. A rate past every level's is level 6.2's; 0 for a frame
-# past every level's.
+# side past Sqrt( MaxFS * 8 ), and the time between pictures at least Max( w * h / MaxMBPS, fR ), fR 1 / 172 of a second
+# and from level 6 on 1 / 300. 0 when none does.
 fn h264_enc_level(w, h, num, den): i64 {
     var row[32];   # 32 bytes: level_idc, MaxMBPS, MaxFS (i64), one spare
-    var last = 0;
     var k = 0;
     while (k < 19) {
         h264_enc_level_row(k, &row);
         var fs = load64(&row + 16);
+        var most = 172;   # 1 / fR
+        if (load64(&row) >= 60) { most = 300; }
         if (((w * h) <= fs) && ((w * w) <= (fs * 8)) && ((h * h) <= (fs * 8))) {
-            last = load64(&row);
-            if ((w * h * num) <= (load64(&row + 8) * den)) { return last; }
+            if (((w * h * num) <= (load64(&row + 8) * den)) && (num <= (most * den))) { return load64(&row); }
         }
         k = k + 1;
     }
-    return last;
+    return 0;
 }
 
 # The SPS of pictures w x h (even, at least 2), into rec (H264_SPS_SIZE bytes): Constrained Baseline. Returns DR_OK, or
-# DR_ERR_OVERSIZE for a picture no level holds.
+# DR_ERR_OVERSIZE for a picture no level holds at the frame rate.
 fn h264_enc_sps(e, rec, w, h): i64 {
     var wm = (w + 15) / 16;
     var hm = (h + 15) / 16;
@@ -395,6 +412,69 @@ fn h264_enc_sse4(src, plane, x, y, pred, pw, r): i64 {
     return s;
 }
 
+# 1 when v is in the range 8.5.12 allows a step of the scaling and the inverse transform at 8 bits, [ -2^15, 2^15 - 1 ].
+fn h264_enc_in16(v): i64 { return ((v + 32768) >> 16) == 0; }
+# 1 when a 4x4 block's levels, as h264_rc_resid takes them (lst[ 0 ] with bypass 1 the scaled DC), keep every step of
+# the decoding in the range 8.5.12.1 and 8.5.12.2 allow a bitstream: d, e, f, g within 16 bits, h at most 2^15 - 33.
+# Every step's value is a sum of the d with factors of at most 1, so a small enough sum of their magnitudes settles it.
+# At QP 42 or below none can leave it, nor any chroma block (QPC 39 at most), nor a DC transform (8.5.10, 8.5.11) at any
+# QP: what samples within +-255 make of each step, and what the quantiser's error can add, worked out exactly by
+# scripts/refs/h264_fwd_ref.py --check (check_ranges). So it looks from QP 41 on.
+fn h264_enc_fits(lst, qp, bypass): i64 {
+    if (qp <= 40) { return 1; }
+    var d[128];   # 128 bytes: the scaled coefficients (16 i64), then each step in place
+    var ls = H264_RC_TAB + H264_RC_FLAT + ((qp % 6) * 128);
+    var shl = (qp / 6) - 4;   # (8-336): QP is past 24
+    var sum = 0;
+    var k = 0;
+    while (k < 16) {
+        var pos = load64(H264_RC_TAB + H264_RC_ZZ + (k * 8)) * 8;
+        var v = load64(lst + (k * 8));
+        if ((k > 0) || (bypass == 0)) { v = (v * load64(ls + pos)) << shl; }
+        store64(&d + pos, v);
+        if (v < 0) { v = 0 - v; }
+        sum = sum + v;
+        k = k + 1;
+    }
+    if (sum <= 32735) { return 1; }
+    var pass = 0;
+    while (pass < 2) {   # rows (8-338 - 8-345), then columns (8-346 - 8-353)
+        var step = 8;
+        var line = 32;
+        var top = 0;     # h_ij: 2^15 - 33 at most (8-354 adds 32)
+        if (pass == 1) { step = 32; line = 8; top = 32; }
+        k = 0;
+        while (k < 4) {
+            var p = &d + (k * line);
+            var d0 = load64(p);
+            var d1 = load64(p + step);
+            var d2 = load64(p + (2 * step));
+            var d3 = load64(p + (3 * step));
+            var e0 = d0 + d2;
+            var e1 = d0 - d2;
+            var e2 = (d1 >>> 1) - d3;
+            var e3 = d1 + (d3 >>> 1);
+            var ok = h264_enc_in16(d0) && h264_enc_in16(d1) && h264_enc_in16(d2) && h264_enc_in16(d3);
+            ok = ok && h264_enc_in16(e0) && h264_enc_in16(e1) && h264_enc_in16(e2) && h264_enc_in16(e3);
+            d0 = e0 + e3;
+            d1 = e1 + e2;
+            d2 = e1 - e2;
+            d3 = e0 - e3;
+            ok = ok && h264_enc_in16(d0) && h264_enc_in16(d1) && h264_enc_in16(d2) && h264_enc_in16(d3);
+            var most = 32767 - top;
+            ok = ok && (d0 <= most) && (d1 <= most) && (d2 <= most) && (d3 <= most);
+            if (ok == 0) { return 0; }
+            store64(p, d0);
+            store64(p + step, d1);
+            store64(p + (2 * step), d2);
+            store64(p + (3 * step), d3);
+            k = k + 1;
+        }
+        pass = pass + 1;
+    }
+    return 1;
+}
+
 # The bits macroblock_layer( ) of `addr` takes as its record and the picture's coefficients stand, or H264ENC_J_MAX when
 # the writer refuses them (no candidate does). It leaves the record's TotalCoeff as the macroblock would.
 fn h264_enc_mb_bits(e, p, addr, slice, qp): i64 {
@@ -405,7 +485,8 @@ fn h264_enc_mb_bits(e, p, addr, slice, qp): i64 {
 }
 
 # ================================================================
-# The macroblock's candidates. Each fills the record and the picture's coefficients as the parser would
+# The macroblock's candidates. Each fills the record and the picture's coefficients as the parser would (the flags only
+# CABAC reads aside)
 # ================================================================
 
 # The prediction flags of a macroblock's whole block (8.3.3, 8.3.4) from its neighbours' addresses.
@@ -528,7 +609,8 @@ fn h264_enc_chroma_search(e, p, addr, slice, fl): i64 {
 }
 
 # Intra_16x16 with mode `mode`: predicted, transformed, quantised, its levels into the picture's coefficients and its
-# syntax into the record. Returns the squared error, or -1 for a mode the neighbours do not allow.
+# syntax into the record. Returns the squared error, or -1 for a mode the neighbours do not allow or whose levels the
+# bitstream may not hold (h264_enc_fits).
 fn h264_enc_i16(e, p, addr, fl, mode): i64 {
     var s = load64(e + H264E_SCR);
     var src = load64(e + H264E_SRC);
@@ -571,6 +653,7 @@ fn h264_enc_i16(e, p, addr, fl, mode): i64 {
         var lev = s + H264ES_LEV;
         store64(lev, load64(s + H264ES_DC + ((by + (bx >> 2)) * 8)));
         dr_copy(lev + 8, co + (b * 128), 120);
+        if (h264_enc_fits(lev, qp, 1) == 0) { return 0 - 1; }
         h264_rc_resid(lev, qp, 1, s + H264ES_R, flat);
         sse = sse + h264_enc_sse4(src, 0, mx + bx, my + by, pred + (((by * 16) + bx) * 8), 16, s + H264ES_R);
         b = b + 1;
@@ -578,9 +661,11 @@ fn h264_enc_i16(e, p, addr, fl, mode): i64 {
     return sse;
 }
 
-# One Intra_4x4 block: each mode its samples allow, weighed with its levels and with none; the best one's mode, levels
-# and TotalCoeff into the record and the coefficients, its samples into the reconstruction (the next blocks predict
-# from them). Returns its cost; its squared error added to *out_sse.
+# One Intra_4x4 block: each mode its samples allow, weighed with its levels (when the bitstream may hold them:
+# h264_enc_fits) and with none; the best one's mode, levels and TotalCoeff into the record and the coefficients, its
+# samples into the reconstruction (the next blocks predict from them). Returns what it adds to the macroblock's cost at
+# least: its own, less the coeff_token of a block that codes nothing, which the macroblock leaves out where
+# coded_block_pattern leaves out its quarter. Its squared error is added to *out_sse.
 fn h264_enc_i4_block(e, p, addr, slice, blk, fl, out_sse): i64 {
     var s = load64(e + H264E_SCR);
     var src = load64(e + H264E_SRC);
@@ -620,7 +705,8 @@ fn h264_enc_i4_block(e, p, addr, slice, blk, fl, out_sse): i64 {
                 won = 1;
             }
             h264_ftx4(s + H264ES_X, s + H264ES_X);
-            if (h264_fq4(s + H264ES_X, qp, H264ENC_ROUND_INTRA, 0, cur + 128) != 0) {
+            var nz = h264_fq4(s + H264ES_X, qp, H264ENC_ROUND_INTRA, 0, cur + 128);
+            if ((nz != 0) && h264_enc_fits(cur + 128, qp, 0)) {
                 var bits = h264_cavlc_block_write(0, nc, 0, 15, 16, cur + 128, &tc);
                 h264_rc_resid(cur + 128, qp, 0, cur + 256, flat);
                 d = h264_enc_sse4(src, 0, x, y, cur, 4, cur + 256);
@@ -652,12 +738,13 @@ fn h264_enc_i4_block(e, p, addr, slice, blk, fl, out_sse): i64 {
     }
     h264_rc_put(rec, 0, x, y, 4, bst, 4, r);
     store64(out_sse, load64(out_sse) + best_d);
+    if (best_tc == 0) { best = best - h264_enc_cost(e, 0, none); }
     return best;
 }
 
 # I_NxN with Intra_4x4: the sixteen blocks in order, each decided over the ones before it. Fills the record and the
-# coefficients; returns the squared error, or -1 once the blocks alone cost more than `limit` (the macroblock cannot
-# win: what its blocks cost is part of what it costs).
+# coefficients; returns the squared error, or -1 once what its blocks cost at least reaches `limit`: the macroblock
+# costs that and more, so it cannot win.
 fn h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, limit): i64 {
     var co = h264_pic_coef(p);
     var mb = h264_pic_mb(p, addr);
@@ -765,9 +852,10 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
             }
         }
     }
-    # I_PCM: mb_type ue(25), 9 bits, at most 7 to the byte, and 384 samples
+    # I_PCM: mb_type ue(25), 9 bits, pcm_alignment_zero_bits to the byte from where the macroblock begins, 384 samples
     var dp = h264_enc_pcm(e, p, addr);
-    if (h264_enc_cost(e, dp, 9 + 7 + 3072) >= best) {
+    var align = (0 - (dr_bw_bit_pos(bw) + 9)) & 7;
+    if (h264_enc_cost(e, dp, 9 + align + 3072) >= best) {
         dr_copy(mb + 8, &keep, 96);
         dr_copy(co, s + H264ES_COEF, H264_COEF_CDC);
     }
@@ -786,8 +874,9 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
 # Code src as the next picture: returns its access unit (Annex B bytes, *out_len of them) and its reconstruction, a
 # DrFrame of the picture's size, at *out_recon (0 for out_recon: not wanted); both valid until the next call on e. 0 on
 # an error, at *out_err: DR_ERR_BOUNDS for a picture the encoder does not take (h264_enc_source_ok, or another size than
-# the first's), DR_ERR_OVERSIZE for one no level holds — neither changes the encoder — and DR_ERR_OOM or a writer's
-# error, which stay: the encoder codes no more.
+# the first's), DR_ERR_OVERSIZE for one no level holds, and DR_ERR_OOM before the first picture is begun (its parameter
+# sets): none of these changes the encoder, and a later call may code; and DR_ERR_OOM or a writer's error once a picture
+# is begun, which stays: the encoder codes no more. src may be the reconstruction the last call returned.
 fn h264_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
     store64(out_len, 0);
     if (out_recon != 0) { store64(out_recon, 0); }
@@ -802,6 +891,7 @@ fn h264_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
     }
     # the call's memory: everything the last one returned is dead
     dr_frame_pool_sweep(load64(e + H264E_POOL));
+    dr_frame_pool_root(load64(e + H264E_POOL), src);   # (but the source: it may be the last call's reconstruction)
     dr_frame_pool_poison_free(load64(e + H264E_POOL));
     dr_arena_reset(load64(e + H264E_ARENA));
     var prev_arena = dr_alloc_scope(load64(e + H264E_ARENA));

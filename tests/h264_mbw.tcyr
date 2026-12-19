@@ -355,6 +355,80 @@ fn test_refusals(): i64 {
     store64(mb + 48, 0 - 1);
     store64(mb + 16, 4);
     assert_eq(fx_write(), DR_ERR_BOUNDS, "nor mode -1 under 4");
+    # every block's every level is looked at, in range or not (0.9.4's review planted faults in each of these)
+    mb = fx_one(H264_MB_I16X16, 3, 0);
+    store64(mb + 16, 1);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "CodedBlockPatternLuma 3 of an Intra_16x16 macroblock under mb_type 1 too");
+    mb = fx_one(H264_MB_I4X4, 5, 1);
+    assert_eq(fx_bad((7 * 128) + 120, 1), DR_ERR_BOUNDS, "the last level of a quarter left uncoded");
+    assert_eq(fx_bad(H264_COEF_DC + 120, 1), DR_ERR_BOUNDS, "the last Intra16x16DCLevel of an I_NxN macroblock");
+    mb = fx_one(H264_MB_I16X16, 0, 0);
+    assert_eq(fx_bad(H264_COEF_DC, 32768), DR_ERR_BOUNDS, "an Intra16x16DCLevel of 32768");
+    mb = fx_one(H264_MB_I4X4, 0, 1);
+    assert_eq(fx_bad(H264_COEF_CDC, 32768), DR_ERR_BOUNDS, "a ChromaDCLevel");
+    mb = fx_one(H264_MB_I4X4, 0, 2);
+    assert_eq(fx_bad(H264_COEF_CAC, 32768), DR_ERR_BOUNDS, "a ChromaACLevel");
+    mb = fx_one(H264_MB_I4X4, 1, 0);
+    store64(Fx_P + H264_PIC_T8MODE, 1);
+    store8(mb + H264_MB_T8, 1);
+    assert_eq(fx_write(), DR_OK, "an 8x8 macroblock");
+    assert_eq(fx_bad(0, 32768), DR_ERR_BOUNDS, "a LumaLevel8x8");
+    mb = fx_one(H264_MB_I16X16, 15, 0);
+    store64(Fx_P + H264_PIC_T8MODE, 1);
+    store8(mb + H264_MB_T8, 1);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "transform_size_8x8_flag of an Intra_16x16 macroblock");
+    mb = fx_one(H264_MB_I16X16, 0, 0);
+    store64(Fx_P + H264_PIC_CLS, H264_SLICE_P);
+    store64(mb + 48, 0 - 1);
+    store64(mb + 16, 4);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "Intra16x16PredMode -1 under a P slice's mb_type 4");
+    assert_eq(h264_cavlc_put_vlc(0, 0, 1), 0 - DR_ERR_BOUNDS, "a coeff_token no table has");
+    # a slice begins with the last one's entropy coder, weights and all forgotten
+    store64(Fx_P + H264_PIC_CABON, 5);
+    store64(Fx_P + H264_PIC_PWT, 5);
+    store64(Fx_P + H264_PIC_WBI, 5);
+    h264_slice_begin(Fx_P, fx_pps(0), fx_sh(0, 30));
+    assert_eq(load64(Fx_P + H264_PIC_CABON), 0, "a CAVLC slice after a CABAC one reads no CABAC");
+    assert_eq(load64(Fx_P + H264_PIC_PWT) + load64(Fx_P + H264_PIC_WBI), 0, "nor weighs by the last one's table");
+    # each field's range before two are combined: -16 and 1 << 4 made a coded_block_pattern of 0 (0.9.4's review)
+    mb = fx_one(H264_MB_I4X4, 0 - 16, 1);
+    store64(h264_pic_coef(Fx_P) + H264_COEF_CDC, 5);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "CodedBlockPatternLuma -16 beside Chroma 1");
+    mb = fx_one(H264_MB_I4X4, 0, 4611686018427387904);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "CodedBlockPatternChroma 2^62");
+    # what a type does not code is 0, as the parser leaves it
+    mb = fx_one(H264_MB_I4X4, 1, 0);
+    store64(mb + 48, 2);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "an Intra16x16PredMode on I_NxN");
+    mb = fx_one(H264_MB_PCM, 0, 0);
+    store64(mb + 24, 1);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "a CodedBlockPatternLuma on I_PCM");
+    store64(mb + 24, 0);
+    store64(mb + 56, 1);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "a chroma mode");
+    store64(mb + 56, 0);
+    store8(mb + H264_MB_T8, 1);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "an 8x8 transform");
+    # an 8x8 block's mode on each of its quarter's four entries: the blocks after it are predicted from them all
+    mb = fx_one(H264_MB_I4X4, 1, 0);
+    store64(Fx_P + H264_PIC_T8MODE, 1);
+    store8(mb + H264_MB_T8, 1);
+    dr_fill(mb + 64, 2, 16);
+    assert_eq(fx_write(), DR_OK, "four 8x8 blocks of mode 2");
+    store8(mb + 64 + 1, 1);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "one of whose entries says 1");
+    store8(mb + 64 + 1, 2);
+    store8(mb + 64 + 15, 3);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "or the last says 3");
+    store8(mb + 64 + 15, 2);
+    store8(mb + H264_MB_T8, 2);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "a transform_size_8x8_flag of 2");
+    # an address the picture does not have
+    mb = fx_one(H264_MB_I16X16, 0, 0);
+    var abw = dr_bw_init(64);
+    assert_eq(h264_mbw_intra(Fx_P, abw, 1, 0, 30), DR_ERR_BOUNDS, "address 1 of a picture of one macroblock");
+    abw = dr_bw_init(64);
+    assert_eq(h264_mbw_intra(Fx_P, abw, 0 - 1, 0, 30), DR_ERR_BOUNDS, "address -1");
     # TotalCoeff is the writer's: whatever the record held goes, where nothing is coded and where I_PCM is
     mb = fx_one(H264_MB_I4X4, 0, 0);
     dr_fill(mb + 80, 7, 24);

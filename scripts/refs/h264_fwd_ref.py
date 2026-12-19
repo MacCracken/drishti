@@ -119,7 +119,98 @@ def chroma_dc(wd, qP, rnd):
     return [quant(y[i][j], MF(qP % 6, 0, 0), qP, 16, rnd) for i in range(2) for j in range(2)]
 
 
+def fits(lst, qP, dc_bypass):
+    """8.5.12.1 and 8.5.12.2's ranges at 8 bits: whether a bitstream may hold these 16 levels (scan order; with
+    dc_bypass lst[ 0 ] is the scaled DC): no d, e, f or g outside -2^15 .. 2^15 - 1, no h outside -2^15 .. 2^15 - 33."""
+    d = dec.scale4x4(dec.inverse_scan4x4(lst), qP, dc_bypass)
+    lo, hi = -(1 << 15), (1 << 15) - 1
+    steps = [(v, hi) for row in d for v in row]
+    f = []
+    for a in d:
+        e = [a[0] + a[2], a[0] - a[2], (a[1] >> 1) - a[3], a[1] + (a[3] >> 1)]
+        f.append([e[0] + e[3], e[1] + e[2], e[1] - e[2], e[0] - e[3]])
+        steps += [(v, hi) for v in e + f[-1]]
+    for a in zip(*f):
+        g = [a[0] + a[2], a[0] - a[2], (a[1] >> 1) - a[3], a[1] + (a[3] >> 1)]
+        steps += [(v, hi) for v in g]
+        steps += [(v, hi - 32) for v in (g[0] + g[3], g[1] + g[2], g[1] - g[2], g[0] - g[3])]
+    return all(lo <= v <= top for v, top in steps)
+
+
+def step_forms():
+    """Every value of e, f, g and h of 8.5.12.2 as a linear form in the 16 d_ij (the >> 1 exact halves), with h marked."""
+    half = Fraction(1, 2)
+
+    def unit(k):
+        return [Fraction(int(i == k)) for i in range(16)]
+
+    def add(a, b, s=1):
+        return [x + s * y for x, y in zip(a, b)]
+
+    def mulh(a):
+        return [half * x for x in a]
+
+    def one(p):
+        e = [add(p[0], p[2]), add(p[0], p[2], -1), add(mulh(p[1]), p[3], -1), add(p[1], mulh(p[3]))]
+        return e, [add(e[0], e[3]), add(e[1], e[2]), add(e[1], e[2], -1), add(e[0], e[3], -1)]
+    out, rows = [], []
+    for i in range(4):
+        e, f = one([unit(4 * i + j) for j in range(4)])
+        rows.append(f)
+        out += [(v, False) for v in e + f]
+    for j in range(4):
+        g, h = one([rows[i][j] for i in range(4)])
+        out += [(v, False) for v in g] + [(v, True) for v in h]
+    return out
+
+
+def range_bound(qP, dc):
+    """The most any step of the decoding can reach, for a residual of samples within +-255 coded by this quantiser at any
+    rounding offset from 21/64 to 1/2: what the residual itself makes of the step, and what the quantiser's error, under
+    43/64 of a step a coefficient, can add. dc None: the DC is a level of the block; 16 or 4: it is one of so many
+    transformed again (Intra_16x16 luma; chroma). Returns ( the bound with h's 32 added, the DC transform's own f, dcY or
+    dcC )."""
+    m, per = qP % 6, 2 ** (qP // 6)
+    err = [Fraction(43, 64) * dec.normAdjust4x4(m, i, j) * per for i in range(4) for j in range(4)]   # of d
+    fbound = scaled = 0
+    if dc:
+        # c = the DC levels: the second transform of 16 (4) values within +-4080, so their length (the root of the sum
+        # of squares) is C at most; a level past the cap loses the excess, k of them together at most C sqrt( k ) - k CAP
+        v0 = dec.normAdjust4x4(m, 0, 0) * per
+        C = (16 * 4080 if dc == 16 else 8 * 4080) / v0
+        lost = max([0] + [C * k ** 0.5 - k * CAP for k in range(1, dc + 1)])
+        cerr = dc * 43 / 64 + lost
+        unit = Fraction(v0, 4 if dc == 16 else 2)   # dcY = f * unit, dcC likewise
+        fbound = float(4 * 4080 / unit) + cerr
+        scaled = 4 * 4080 + float(unit) * cerr + 1
+        err[0] = Fraction(int(unit * Fraction(cerr)) + 2)
+    # the residual's own part: d = 64 W / ( n_i n_j ), a linear form in the 16 samples
+    from_x = [[64 * Fraction(Cf[i][a] * Cf[j][b], N[i] * N[j]) for a in range(4) for b in range(4)]
+              for i in range(4) for j in range(4)]
+    worst = 0
+    for form, is_h in step_forms():
+        own = 255 * sum(abs(sum(form[k] * from_x[k][s] for k in range(16))) for s in range(16))
+        worst = max(worst, float(own + sum(abs(c) * e for c, e in zip(form, err))) + 8 + (32 if is_h else 0))
+    return worst, fbound, scaled
+
+
+def check_ranges():
+    top = {None: [], 16: [], 4: []}
+    for qP in range(52):
+        for dc in top:
+            if dc == 4 and qP > 39:
+                continue
+            b, f, s = range_bound(qP, dc)
+            assert f <= 32767 and s <= 32767, (qP, dc, f, s)   # 8.5.10, 8.5.11, at every QP
+            if b > 32767:
+                top[dc].append(qP)
+    print('a step of the inverse transform can leave 16 bits from QP %s (Intra_4x4), %s (Intra_16x16), %s (chroma)' % tuple(
+        min(top[dc]) if top[dc] else 'none' for dc in (None, 16, 4)))
+    assert not top[4] and min(top[None]) > 40 and min(top[16]) > 40   # src/h264_enc.cyr h264_enc_fits looks from 41
+
+
 def check():
+    check_ranges()
     ti = Ti()
     inv_n = [[Fraction(int(i == j), N[i]) for j in range(4)] for i in range(4)]
     eye = mul(mul(ti, inv_n), Cf)

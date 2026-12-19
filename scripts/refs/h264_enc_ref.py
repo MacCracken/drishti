@@ -18,10 +18,14 @@ only when it costs strictly less. A macroblock is decided in this order:
   2. Intra_16x16: Intra16x16PredMode 0..3 (2 alone without decide bit 1), R the whole macroblock's bits;
   3. with decide bit 2, Intra_4x4: each block in turn, modes 0..8, for each mode first no levels at all, then its
      quantised levels when there are any, R the mode's bits (1 or 4) and the block's; then the macroblock's whole R;
-  4. I_PCM, R 3088 bits; it wins when it costs strictly less, or when nothing above fits in 3200 bits.
-The rounding offset is 21/64.
+  4. I_PCM, R its mb_type (9 bits), the zero bits to the next byte of the slice, and 3072; it wins when it costs strictly
+     less, or when nothing above may be coded.
+What may not be coded is no candidate: a macroblock of more than 3200 bits (A.3.1), and levels whose decoding leaves
+the ranges of 8.5.12 at any step (h264_fwd_ref.py fits). The rounding offset is 21/64.
 
   --answers   the known answers, as Cyrius calls
+  --lambda    the multiplier at every QP
+  --fits      12,000 sets of levels around the edge of 8.5.12's ranges: how many are refused, and the answers' digest
 """
 import importlib.util
 import os
@@ -256,6 +260,7 @@ class Picture:
                 dc = fwd.chroma_dc([w[:2], w[2:]], self.qpc, ROUND)
                 dcc = dec.chroma_dc([dc[:2], dc[2:]], self.qpc)
                 for b in range(4):
+                    assert fwd.fits([dcc[b // 2][b % 2]] + ac[b], self.qpc, True)   # (h264_fwd_ref.py check_ranges)
                     r = dec.residual4x4([dcc[b // 2][b % 2]] + ac[b], self.qpc, True)
                     d += self.sse(1 + c, *at[b], sub[b], r)
                     rec.append((1 + c, at[b], sub[b], r))
@@ -294,6 +299,8 @@ class Picture:
         d, rec = 0, []
         for b in range(16):
             x, y = dec.luma4x4_xy(b)
+            if not fwd.fits([dcy[y // 4][x // 4]] + mb.luma[b], self.qp, True):
+                return None
             r = dec.residual4x4([dcy[y // 4][x // 4]] + mb.luma[b], self.qp, True)
             d += self.sse(0, *at[b], sub[b], r)
             rec.append((0, at[b], sub[b], r))
@@ -328,7 +335,7 @@ class Picture:
                 mbits = 1 if mode == mpm else 4
                 lv, _ = fwd.block4x4(self.resid(0, *at, pred), self.qp, ROUND, False)
                 for cand in ([0] * 16, lv):
-                    if cand is lv and not any(lv):
+                    if cand is lv and (not any(lv) or not fwd.fits(lv, self.qp, False)):
                         continue
                     r = dec.residual4x4(cand, self.qp, False) if any(cand) else None
                     d = self.sse(0, *at, pred, r)
@@ -373,7 +380,7 @@ class Picture:
                     pcm.append(max(v, 1))
                     prec.append((plane, X + x, Y + y, max(v, 1)))
                     d += v == 0
-        if best is None or 256 * d + self.L * 3088 < best[0]:
+        if best is None or 256 * d + self.L * (9 + -(pos + 9) % 8 + 3072) < best[0]:
             mb = MB()
             mb.kind = 'pcm'
             self.mbs.append(mb)
@@ -434,7 +441,61 @@ CASES = [   # seed, kind, wm, hm, QP, decide
     (21, 2, 3, 3, 36, 7), (22, 1, 2, 2, 30, 7), (23, 1, 3, 2, 17, 7), (24, 1, 2, 2, 4, 1), (25, 3, 2, 2, 8, 7),
     (26, 3, 3, 2, 24, 7), (27, 0, 1, 4, 22, 7), (28, 0, 4, 1, 22, 7), (29, 0, 1, 1, 26, 7), (30, 1, 3, 2, 20, 3),
     (31, 0, 5, 3, 33, 7), (32, 2, 4, 3, 12, 6),
+    # pictures where the chroma modes' ue(v) decides: one costed a step wrong changes the stream
+    (206, 2, 3, 2, 30, 4), (208, 0, 3, 2, 38, 4), (210, 0, 3, 2, 38, 4), (210, 0, 3, 2, 30, 4),    # where the chroma blocks' neighbour counts do (dropped; the other component's; another block's), and a tie
+    (301, 0, 3, 2, 16, 4), (302, 1, 3, 2, 26, 4), (300, 2, 3, 2, 40, 4),
+    # each of these shows a fault planted in the encoder that every picture above let through (of 1,200 tried): the
+    # rate's chroma counts and lists, the corner sample of a macroblock below the first, the search's early end, the
+    # cost of an I_PCM macroblock's zeros
+    (2024, 0, 3, 2, 28, 7), (2010, 3, 3, 2, 19, 7), (2039, 1, 3, 2, 22, 6), (2047, 3, 3, 2, 51, 6),
+    (2044, 2, 3, 2, 4, 7), (2045, 3, 3, 2, 25, 2), (2108, 0, 3, 2, 28, 7), (2082, 3, 3, 2, 19, 7), (2001, 0, 3, 2, 16, 4),
 ]
+
+
+RAW = [   # tests/h264/enc/<name>.yuv (0.9.4's review: pictures built to break a rule), wm, hm, QP, decide
+    ('range-32x16-qp51', 2, 1, 51, 7), ('range-32x16-qp50', 2, 1, 50, 7), ('range-32x16-qp50', 2, 1, 50, 0),
+    ('range-32x16-qp49', 2, 1, 49, 7), ('range-32x16-qp49', 2, 1, 49, 0), ('range-32x16-qp49', 2, 1, 51, 2),
+    ('i4cut-16x16-qp35', 1, 1, 35, 7), ('pcmest-16x16-qp19', 1, 1, 19, 7),
+    # macroblocks of just under and just over 3200 bits; Intra_4x4 that only just wins
+    ('under3200-16x16-qp0', 1, 1, 0, 7),
+    ('over3200-16x16-qp4', 1, 1, 4, 7),
+    ('close-16x16-qp16', 1, 1, 16, 7),
+    ('close-16x16-qp12', 1, 1, 12, 7),
+]
+
+
+def raw_source(name, wm, hm):
+    d = open(os.path.join(HERE, '..', '..', 'tests', 'h264', 'enc', name + '.yuv'), 'rb').read()
+    assert len(d) == wm * hm * 384
+    out, at = [], 0
+    for n in (16, 8, 8):
+        out.append([list(d[at + y * wm * n:at + (y + 1) * wm * n]) for y in range(hm * n)])
+        at += wm * hm * n * n
+    return out
+
+
+def fits_digest(n=12000):
+    """h264_fwd_ref.py's fits over n sets of levels around the edge of the range, QP 41 to 51: how many it refuses, and
+    the digest of every answer."""
+    x, d, no = 4242, 0, 0
+
+    def rnd():
+        nonlocal x
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        return x >> 8
+    for k in range(n):
+        qp, bypass = 41 + k % 11, k // 11 & 1
+        amp = 1 + 160 // 2 ** ((qp - 41) // 2) // (1 + k % 5)
+        lst = [0] * 16
+        for _ in range(1 + rnd() % 6):
+            at = rnd() % 16
+            lst[at] = rnd() % (2 * amp + 1) - amp
+        if bypass:
+            lst[0] = rnd() % 70001 - 35000
+        ok = fwd.fits(lst, qp, bool(bypass))
+        no += not ok
+        d = (d * 31 + ok + k) % (1 << 40)
+    return no, d
 
 
 def digest(b):
@@ -452,10 +513,18 @@ def answers():
         b = pic.slice_rbsp(0)
         n = [sum(m.kind == k for m in pic.mbs) for k in ('16', '4', 'pcm')]
         print('    kat(%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d);' % (seed, kind, wm, hm, qp, decide, len(b), digest(b), *n))
+    for name, wm, hm, qp, decide in RAW:
+        pic = Picture(raw_source(name, wm, hm), wm, hm, qp, decide)
+        b = pic.slice_rbsp(0)
+        n = [sum(m.kind == k for m in pic.mbs) for k in ('16', '4', 'pcm')]
+        print('    kat_raw("tests/h264/enc/%s.yuv", %d, %d, %d, %d, %d, %d, %d, %d, %d);' % (
+            name, wm, hm, qp, decide, len(b), digest(b), *n))
 
 
 if __name__ == '__main__':
     if '--lambda' in sys.argv:
         print([lam(q) for q in range(52)])
+    elif '--fits' in sys.argv:
+        print('%d %d' % fits_digest())
     else:
         answers()

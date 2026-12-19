@@ -11,12 +11,16 @@
 # WHAT IT KEEPS FOR THE NEXT BLOCKS is what the parser keeps: TotalCoeff of every 4x4 block goes into the record as it
 # is written (+80, +96), because nC of a later block reads it (9.2.1); coded blocks' alone, the others 0.
 #
-# WHAT IT REFUSES (DR_ERR_BOUNDS, the writer's sticky error then set): a record whose syntax would read back as another
-# — an mb_type that does not match its kind, modes and coded_block_pattern; a mode outside its range; a QP step past
-# mb_qp_delta's range; an Intra_16x16 CodedBlockPatternLuma neither 0 nor 15; a coefficient in a block its
-# coded_block_pattern leaves uncoded (the decoder would read 0 there, and reconstruct something else); a pcm sample
-# past 8 bits. An inter macroblock, and any macroblock of a CABAC slice, is DR_ERR_UNSUPPORTED (P macroblocks come
-# with 0.9.5: roadmap.md).
+# WHAT IT REFUSES (DR_ERR_BOUNDS, the writer's sticky error then set): a record whose syntax would read back as another:
+#   * an mb_type that does not match its kind, modes and coded_block_pattern;
+#   * a mode, a coded_block_pattern or a transform_size_8x8_flag outside its range, or not 0 where the type codes none;
+#     an 8x8 block whose mode is not on all four of its 4x4 entries;
+#   * an Intra_16x16 CodedBlockPatternLuma neither 0 nor 15;
+#   * a QP step past mb_qp_delta's range, or any where the macroblock codes no mb_qp_delta;
+#   * a coefficient in a block its coded_block_pattern leaves uncoded (the decoder would read 0 there, and reconstruct
+#     something else); a pcm sample past 8 bits; an address outside the picture.
+# The motion an inter macroblock would have (+136 on) is no part of an Intra one, and is not looked at. An inter
+# macroblock, and any macroblock of a CABAC slice, is DR_ERR_UNSUPPORTED (P macroblocks come with 0.9.5: roadmap.md).
 #
 # FLAT module (no includes) — wiring in src/main.cyr, after src/h264_mb.cyr and src/h264_cavlc.cyr. Every symbol
 # carries the h264_ family prefix (h264_mbw_*).
@@ -90,6 +94,8 @@ fn h264_mbw_modes(p, bw, addr, slice, mb): i64 {
     while (blk < 16) {
         var mode = h264_mb_i4_mode(mb, blk);
         if (mode > 8) { return h264_mbw_fail(bw); }
+        # an 8x8 block's mode lies on its quarter's four entries, and later blocks are predicted from them all
+        if ((step == 4) && (load32(mb + 64 + blk) != (mode * 16843009))) { return h264_mbw_fail(bw); }
         var pred = h264_mb_pred_mode(p, addr, blk, slice);
         if (mode == pred) {
             dr_bw_put_bit(bw, 1);
@@ -133,9 +139,8 @@ fn h264_mbw_luma8x8(p, bw, addr, slice, mb, i8, co): i64 {
 # coded_block_pattern leaves out must hold no level.
 fn h264_mbw_residual(p, bw, addr, slice, mb, kind): i64 {
     var co = h264_pic_coef(p);
-    var cbp_l = h264_mb_cbp_luma(mb);
+    var cbp_l = h264_mb_cbp_luma(mb);     # (their ranges: h264_mbw_intra)
     var cbp_c = h264_mb_cbp_chroma(mb);
-    if ((cbp_l < 0) || (cbp_l > 15) || (cbp_c < 0) || (cbp_c > 2)) { return h264_mbw_fail(bw); }
     dr_fill(mb + 80, 0, 24);   # TotalCoeff of every luma and chroma block
     var tc = 0;
     var n = 0;
@@ -203,6 +208,7 @@ fn h264_mbw_residual(p, bw, addr, slice, mb, kind): i64 {
 # writer's error.
 fn h264_mbw_intra(p, bw, addr, slice, qp_pred): i64 {
     if (dr_bw_err(bw) != DR_OK) { return dr_bw_err(bw); }
+    if ((addr < 0) || (addr >= (h264_pic_width(p) * h264_pic_height(p)))) { return h264_mbw_fail(bw); }
     var mb = h264_pic_mb(p, addr);
     var kind = h264_mb_kind(mb);
     if ((load64(p + H264_PIC_CABON) != 0) || h264_mb_is_inter(mb)) { return dr_bw_set_err(bw, DR_ERR_UNSUPPORTED); }
@@ -212,27 +218,28 @@ fn h264_mbw_intra(p, bw, addr, slice, qp_pred): i64 {
     if (load64(p + H264_PIC_CLS) == H264_SLICE_P) { mbt = it + 5; }
     if (load64(p + H264_PIC_CLS) == H264_SLICE_B) { mbt = it + 23; }
     if (h264_mb_type(mb) != mbt) { return h264_mbw_fail(bw); }
+    # each field in its range before any two are combined, and 0 where the macroblock's type codes none
+    var t8 = h264_mb_t8(mb);
+    var cm = h264_mb_chroma_mode(mb);
+    var cl = h264_mb_cbp_luma(mb);
+    var cc = h264_mb_cbp_chroma(mb);
+    if ((t8 > 1) || (cm < 0) || (cm > 3) || (cl < 0) || (cl > 15) || (cc < 0) || (cc > 2)) { return h264_mbw_fail(bw); }
+    if (t8 && ((kind != H264_MB_I4X4) || (load64(p + H264_PIC_T8MODE) == 0))) { return h264_mbw_fail(bw); }
+    if ((kind != H264_MB_I16X16) && (h264_mb_i16_mode(mb) != 0)) { return h264_mbw_fail(bw); }
+    if ((kind == H264_MB_PCM) && ((cm + cl + cc) != 0)) { return h264_mbw_fail(bw); }
     dr_ue_write(bw, mbt);
     if (kind == H264_MB_PCM) {
         dr_fill(mb + 80, 0, 24);
         if (h264_mb_qp(mb) != qp_pred) { return h264_mbw_fail(bw); }   # no mb_qp_delta: the QP stays
         return h264_mbw_pcm(p, bw);
     }
-    var t8 = h264_mb_t8(mb);
-    if (t8 && ((kind != H264_MB_I4X4) || (load64(p + H264_PIC_T8MODE) == 0))) { return h264_mbw_fail(bw); }
     if (kind == H264_MB_I4X4) {
         if (load64(p + H264_PIC_T8MODE) != 0) { dr_bw_put_bit(bw, t8); }   # transform_size_8x8_flag
         h264_mbw_modes(p, bw, addr, slice, mb);
     }
-    var cm = h264_mb_chroma_mode(mb);
-    if ((cm < 0) || (cm > 3)) { return h264_mbw_fail(bw); }
     dr_ue_write(bw, cm);
-    var cbp = (h264_mb_cbp_chroma(mb) * 16) + h264_mb_cbp_luma(mb);
-    if (kind == H264_MB_I4X4) {
-        var code = h264_cavlc_cbp_code(cbp, 1);
-        if (code < 0) { return h264_mbw_fail(bw); }
-        dr_ue_write(bw, code);
-    }
+    var cbp = (cc * 16) + cl;
+    if (kind == H264_MB_I4X4) { dr_ue_write(bw, h264_cavlc_cbp_code(cbp, 1)); }
     if ((cbp != 0) || (kind == H264_MB_I16X16)) {
         h264_mbw_qp_delta(bw, h264_mb_qp(mb), qp_pred);
         return h264_mbw_residual(p, bw, addr, slice, mb, kind);

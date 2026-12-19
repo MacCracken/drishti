@@ -411,6 +411,30 @@ fn test_sh_side(): i64 {
     assert_eq(h264_tr_on(), 1, "the trace still on");
     h264_tr_disable();
     assert_eq(load64(h264_sh_pwt(r) + 16 + (5 * 64)), 12345, "and the kept table is as it was");
+    # the parameter sets' read-backs likewise: no trace, and the trace as it was
+    h264_tr_enable(256);
+    var b3 = dr_bw_init(512);
+    assert_eq(h264_sps_write(b3, fx_sps()), DR_OK, "an SPS");
+    assert_eq(h264_pps_write(b3, fx_pps(), 0), DR_OK, "a PPS");
+    assert_eq(h264_tr_len(), 0, "neither traced");
+    assert_eq(h264_tr_on(), 1, "the trace still on");
+    h264_tr_disable();
+    # a stored SPS keeps both HRDs, its own copies of them
+    var kept_st = h264_ps_store_new();
+    var given = fx_sps();
+    h264_ps_store_put_sps(kept_st, given);
+    var held = h264_ps_store_sps(kept_st, 7);
+    assert(h264_sps_nal_hrd(held) != h264_sps_nal_hrd(given), "the NAL HRD is the store's own");
+    assert(h264_sps_vcl_hrd(held) != h264_sps_vcl_hrd(given), "and the VCL one");
+    assert_eq(h264_sps_same(given, held), 1, "and the SPS the one given");
+    # ...also when the header written has a table of its own: the one parsed before it still holds its weights
+    var other = fx_sh();
+    store64(load64(other + 184) + 16 + 8, 0 - 77);
+    assert_eq(load64(h264_sh_pwt(r) + 16 + 8), 0 - 128, "the parsed header's first weight");
+    var b4 = dr_bw_init(512);
+    assert_eq(h264_slice_header_write(b4, other, st), DR_OK, "another header is written");
+    assert_eq(load64(h264_sh_pwt(r) + 16 + 8), 0 - 128, "and it is the same still");
+    assert_eq(load64(load64(other + 184) + 16 + 8), 0 - 77, "as is the other's own");
     return 0;
 }
 
@@ -550,6 +574,39 @@ fn test_corners(): i64 {
     assert_eq(sh_group(2, 10, 8, 0, 1), 0, "so holds none");
     assert_eq(sh_group(6, 10, 8, 0, 1), 0, "nor does type 6");
     assert_eq(sh_group(6, 10, 8, 0, 0), 1, "and its header ends with no bit more");
+    assert_eq(sh_group(3, 10, 8, 0 - 1, 0), 0, "a change rate of 0, which no width holds: refused, and at once");
+    assert_eq(sh_group(3, 10, 8, 4611686018427387903, 0), 0, "nor one past every picture");
+    # an id no parameter set has is not stored over another's
+    var ids = h264_ps_store_new();
+    var bads = fx_sps();
+    store64(bads + 24, 32);
+    assert_eq(h264_ps_store_put_sps(ids, bads), DR_ERR_BOUNDS, "SPS 32");
+    store64(bads + 24, 0 - 1);
+    assert_eq(h264_ps_store_put_sps(ids, bads), DR_ERR_BOUNDS, "SPS -1");
+    var badp = fx_pps();
+    store64(badp, 256);
+    assert_eq(h264_ps_store_put_pps(ids, badp), DR_ERR_BOUNDS, "PPS 256");
+    store64(badp, 0 - 1);
+    assert_eq(h264_ps_store_put_pps(ids, badp), DR_ERR_BOUNDS, "PPS -1");
+    assert_eq(h264_ps_store_pps(ids, 0), 0, "and none landed in PPS 0's place");
+    # a monochrome P slice's weights: no chroma denominator and no chroma flags (7.3.3.2)
+    var mst = h264_ps_store_new();
+    var ms = alloc(H264_SPS_SIZE);
+    dr_fill(ms, 0, H264_SPS_SIZE);
+    store64(ms, 100); store64(ms + 120, 3); store64(ms + 128, 3); store64(ms + 136, 1);   # chroma_format_idc 0
+    h264_ps_store_put_sps(mst, ms);
+    var mp = alloc(H264_PPS_SIZE);
+    dr_fill(mp, 0, H264_PPS_SIZE);
+    store64(mp + 56, 1);
+    h264_ps_store_put_pps(mst, mp);
+    var mw = alloc(H264_PWT_SIZE);
+    dr_fill(mw, 0, H264_PWT_SIZE);
+    store64(mw, 2); store64(mw + 16, 1); store64(mw + 24, 5); store64(mw + 32, 0 - 3);
+    store64(mw + 48, 1); store64(mw + 64, 1);       # the chroma weights the parser infers: 2^0
+    var mh = alloc(H264_SH_SIZE);
+    dr_fill(mh, 0, H264_SH_SIZE);
+    store64(mh + 296, H264_NAL_SLICE); store64(mh + 304, 26); store64(mh + 184, mw);
+    assert_eq(sh_trip(mh, mst), 1, "a monochrome P slice with explicit weights");
     # a PPS whose SPS the store lacks
     var lone = h264_ps_store_new();
     h264_ps_store_put_pps(lone, fx_pps());
@@ -698,6 +755,8 @@ fn test_same(): i64 {
     store64(s + 248, 256);
     store64(s + 264, 256);
     assert_eq(sps_trip(s), 0, "not one of 256");
+    store64(s + 248, 0 - 1);
+    assert_eq(sps_trip(s), 0, "nor one of -1");
     return 0;
 }
 
