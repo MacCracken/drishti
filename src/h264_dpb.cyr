@@ -67,7 +67,8 @@
 # Slot (H264_DPB_SLOT bytes): +0 frame (DrFrame; 0 for a "non-existing" frame), +8 view (the cropped DrFrame record,
 #   kept), +16 output state, +24 PicOrderCnt, +32 output sequence number, +40 reference marking (H264_REF_*),
 #   +48 FrameNum, +56 LongTermFrameIdx, +64 1 for a "non-existing" frame (8.2.5.2), +72 picture id, +80 the motion
-#   kept for B pictures' direct prediction (src/h264_mb.cyr h264_pic_save_motion's; kept, reused), +88 its bytes.
+#   kept for B pictures' direct prediction (src/h264_mb.cyr h264_pic_save_motion's; kept, reused), +88 the macroblocks
+#   it has room for.
 # A slot is FREE when its output state is H264_SLOT_EMPTY and it is unused for reference. C.4's frame buffers are the
 # slots WAITING or marked for reference (the DPB fullness counts them); a READY or TAKEN picture has been output.
 
@@ -127,14 +128,16 @@ fn h264_dpb_slot_frame_num(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i) + 
 fn h264_dpb_slot_long_idx(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i) + 56); }
 fn h264_dpb_slot_nonexisting(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i) + 64); }
 fn h264_dpb_slot_id(dpb, i): i64 { return load64(h264_dpb_slot(dpb, i) + 72); }
-# The motion buffer of slot i, at least nbytes (allocated or grown, kept), or 0 out of memory.
-fn h264_dpb_motion_for(dpb, i, nbytes): i64 {
+# The motion buffer of slot i, for nmbs macroblocks at least (allocated or grown as h264_grow grows, kept), or 0 out of
+# memory.
+fn h264_dpb_motion_for(dpb, i, nmbs): i64 {
     var s = h264_dpb_slot(dpb, i);
-    if (load64(s + 88) < nbytes) {
-        var b = dr_alloc_keep(nbytes);
+    if (load64(s + 88) < nmbs) {
+        var cap = h264_grow(load64(s + 88), nmbs);
+        var b = dr_alloc_keep(h264_mot_size(cap));
         if (b == 0) { return 0; }
         store64(s + 80, b);
-        store64(s + 88, nbytes);
+        store64(s + 88, cap);
     }
     return load64(s + 80);
 }
@@ -236,7 +239,7 @@ fn h264_dpb_max_frames(sps): i64 {
     if (lv == 50) { mbs = 110400; }
     if ((lv == 51) || (lv == 52)) { mbs = 184320; }
     if ((lv == 60) || (lv == 61) || (lv == 62)) { mbs = 696320; }
-    if (mbs == 0) { return 16; }
+    if (mbs == 0) { mbs = H264_PS_MAX_DPB_MBS; }   # a level Table A-1 does not list: the most any level holds (0.9.3)
     var w = h264_sps_pic_width_in_mbs_minus1(sps) + 1;
     var h = (2 - h264_sps_frame_mbs_only(sps)) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1);
     var n = mbs / (w * h);
@@ -260,7 +263,13 @@ fn h264_dpb_intra_profile(sps): i64 {
 # frames) and which pictures an IDR picture with no_output_of_prior_pics_flag 1 drops (more under MaxDpbFrames: the
 # 0.9.1 cut's review; no conformance vector sets the flag at an IDR picture after its first).
 fn h264_dpb_size_of(sps): i64 {
-    if (h264_sps_bitstream_restriction(sps) != 0) { return h264_sps_max_dec_frame_buffering(sps); }
+    if (h264_sps_bitstream_restriction(sps) != 0) {
+        # ... and no more frames than the largest level's MaxDpbMbs holds (A.3.1 h; 0.9.3)
+        var most = H264_PS_MAX_DPB_MBS / ((h264_sps_pic_width_in_mbs_minus1(sps) + 1)
+            * (2 - h264_sps_frame_mbs_only(sps)) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1));
+        if (h264_sps_max_dec_frame_buffering(sps) > most) { return most; }
+        return h264_sps_max_dec_frame_buffering(sps);
+    }
     if (h264_dpb_intra_profile(sps)) { return 0; }
     return h264_dpb_max_frames(sps);
 }

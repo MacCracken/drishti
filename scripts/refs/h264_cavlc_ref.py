@@ -55,7 +55,7 @@ THE REFUSALS (what a conforming stream cannot hold; each an error here and in
 the Cyrius): a codeword in no table; TotalCoeff above maxNumCoeff (9.2.1: and
 not 16 when maxNumCoeff is 15); total_zeros above endIdx - startIdx + 1 -
 TotalCoeff (a coefficient past the block); run_before above zerosLeft;
-level_prefix above 31 (no suffix of more than 28 bits; the level range below
+level_prefix above 19 (11 + bitDepth, 9.2.2.1's NOTE; the level range below
 binds long before); a level outside the 8-bit coefficient range
 [-2^15, 2^15 - 1] (8.5.12's "range of integer values from -2^(7 + bitDepth)").
 
@@ -387,8 +387,8 @@ def residual_block_cavlc(bits, nC, startIdx, endIdx, maxNumCoeff, T):
         level_prefix = 0
         while bits.u(1) == 0:
             level_prefix += 1
-            if level_prefix > 31:
-                raise ValueError('level_prefix above 31')
+            if level_prefix > 19:
+                raise ValueError('level_prefix above 11 + bitDepth')
         if level_prefix == 14 and suffixLength == 0:
             size = 4
         elif level_prefix >= 15:

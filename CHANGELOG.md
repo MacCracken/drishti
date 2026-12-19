@@ -6,6 +6,34 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 **H.264: High (0.9.3, in progress).** Bites, newest first:
 
+- **Bite 3, the decoder's memory is bounded, and every parse range is held at both ends.**
+  - **The bound** (`src/h264_dec.cyr`, MEMORY; ADR 0002's amendment): a decoder settles at what its largest picture and
+    unit need, however long the stream. A unit's working memory comes from one of two arenas rewound in turn (only the
+    last slice's header outlives its unit, and only until the next slice); the parameter-set store owns a buffer an
+    id, so a repeated set takes nothing; the macroblock records and each slot's kept motion grow to at least twice
+    their size, where a stream of pictures growing a macroblock at a time had kept the sum of every size.
+  - **What a stream may ask to keep:** max_num_ref_frames, max_dec_frame_buffering and a level Table A-1 does not list
+    are held to 696,320 macroblocks, the largest MaxDpbMbs of any level (16 references of the largest picture asked
+    for 1.7 GB). Not to the declared level's: a stream that understates its level still decodes. Pictures ready that
+    the caller does not take are capped by the same number, beside the 64.
+  - **Found on the way:** after `h264_decoder_flush`, a stream whose first slice header repeats the last one's (a
+    single-picture stream played again) failed `BAD_SLICE`, taken for more of the picture the flush had ended. A flush,
+    an end of sequence and an end of stream unit now end the picture (7.4.1.2.3).
+  - **Proof:** every stream the decoder suite embeds runs three times through one decoder with all it frees poisoned:
+    the same pictures each time, and nothing from the global allocator on the third. The gate's new `memory` section
+    does it with real vectors, the third pass against JM's output: all 102 in-scope vectors once, the 50 of up to
+    5.7 MB of output by default (`H264_CONF_MEMORY=all` for every one).
+  - **Ranges:** a sweep loosened and tightened every range check of the parsers by one (104 mutants): 33 ends were held
+    by no test, most of them beyond the 0.9.0 review's list. 31 now are; the other two are equivalent (an idc handled
+    before its check; a level_prefix past which every level is out of range). level_prefix is refused past 19, 11 +
+    bitDepth (9.2.2.1's NOTE), where it was 31: four of the CAVLC port's 434 answers change their outcome with it,
+    from truncated to refused. Also held: a codeword ending at the buffer's last bit, the CAVLC level range's four
+    edges, an empty NAL unit.
+  - **Mutation:** 30 mutants over the memory work: 28 killed at once, 2 after a witness was added for each (the
+    allocator's scope after a push; an SPS's coded scaling lists copied into the store).
+  - **The gate on the bite:** `make conformance-h264` 756 matched / 0 / 0 (trace 109, fftrace 205, refs 129, decode 206,
+    memory 50, gen 57) in 13 minutes; make test 69 suites, 45,259 assertions; fuzz 7,442; version / dup / build / fmt /
+    vet exit 0. Lint failed on one line over 120 columns in a test, shortened and linted again: 0.
 - **Bite 2, High decodes: every in-scope JVT vector, every frame, bit-exact to JM.** The 22 FRExt vectors left decode
   whole (3,119 frames), so all 102 in-scope streams of the suite do: 101 every frame, and the combined alpha stream
   the 40 pictures it codes. Nothing in scope is refused any more, and the reason `not-yet` (10) is retired from the
@@ -61,6 +89,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     with it (16 without), which its old bound of 16 refused.
   - **Mutation:** 34 mutants. The first run left 1 alive and 3 dead only at the corpus gate, which CI does not run; a
     test was added for each, and all 34 now die in the unit suites. The identity control survived.
+  - **The gate on the bite:** `make conformance-h264` 696 matched / 0 / 0 (trace 109, fftrace 205, refs 129, decode 206,
+    gen 47); its first pass failed one case, the Sony trace, whose reader dropped the bit strings JM cuts short with
+    "..."; repaired and run again. make test 69 suites, 44,770 assertions; fuzz 7,442 (its first pass found the
+    oracle above); version / dup / build / lint / fmt / vet exit 0.
 
 - **CI: the workflow actions at their latest stable releases**, each still pinned by its commit: `actions/checkout` v4
   to v7.0.1, `softprops/action-gh-release` v2 to v3.0.6. Both now run on Node 24, which GitHub's hosted runners carry;

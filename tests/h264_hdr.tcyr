@@ -1832,6 +1832,173 @@ fn test_sh_reject() {
 # ================================================================
 # The decoder's scope refusals (h264_dec_scope) and stream handling
 # ================================================================
+# ================================================================
+# Both ends of each parse range (0.9.3): a sweep that loosened and tightened every range check of the parsers by one
+# found these ends held by no test. Each builder writes one valid header but for the field named.
+# ================================================================
+fn rg_sps(field, v): i64 {
+    var bw = dr_bw_init(128);
+    var lists = field == 5;
+    dr_bw_put_bits(bw, 110, 8);       # High 10: the bit depths are coded
+    dr_bw_put_bits(bw, 0, 8);
+    dr_bw_put_bits(bw, 62, 8);
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 1);               # 4:2:0
+    if (field == 0) { dr_ue_write(bw, v); } else { dr_ue_write(bw, 0); }   # bit_depth_luma_minus8
+    if (field == 1) { dr_ue_write(bw, v); } else { dr_ue_write(bw, 0); }   # bit_depth_chroma_minus8
+    dr_bw_put_bit(bw, 0);
+    dr_bw_put_bit(bw, lists);         # seq_scaling_matrix_present_flag
+    if (lists) {
+        dr_bw_put_bit(bw, 1);         # list 0: delta_scale v, then 0 fifteen times (or none: nextScale 0)
+        dr_se_write(bw, v);
+        if (((8 + v + 256) & 255) != 0) { dr_bw_put_bits(bw, 32767, 15); }
+        dr_bw_put_bits(bw, 0, 7);     # lists 1..7 absent
+    }
+    if (field == 2) { dr_ue_write(bw, v); } else { dr_ue_write(bw, 0); }   # log2_max_frame_num_minus4
+    dr_ue_write(bw, 0);               # pic_order_cnt_type
+    if (field == 3) { dr_ue_write(bw, v); } else { dr_ue_write(bw, 0); }   # log2_max_pic_order_cnt_lsb_minus4
+    if (field == 4) { dr_ue_write(bw, v); } else { dr_ue_write(bw, 1); }   # max_num_ref_frames
+    dr_bw_put_bit(bw, 0);
+    dr_ue_write(bw, 1);
+    dr_ue_write(bw, 1);
+    dr_bw_put_bits(bw, 12, 4);        # frames only, direct_8x8_inference_flag, no cropping, no VUI
+    var n = 0;
+    var b = fx_take(bw, &n);
+    var e = DR_OK;
+    if (h264_sps_parse(b, n, &e) != 0) { return DR_OK; }
+    return e;
+}
+fn rg_pps(field, v): i64 {
+    var bw = dr_bw_init(128);
+    dr_ue_write(bw, 0);
+    if (field == 0) { dr_ue_write(bw, v); } else { dr_ue_write(bw, 0); }   # seq_parameter_set_id
+    dr_bw_put_bits(bw, 0, 2);
+    dr_ue_write(bw, 0);
+    if (field == 1) { dr_ue_write(bw, v); } else { dr_ue_write(bw, 0); }   # num_ref_idx_l0_default_active_minus1
+    if (field == 2) { dr_ue_write(bw, v); } else { dr_ue_write(bw, 0); }   # num_ref_idx_l1_default_active_minus1
+    dr_bw_put_bits(bw, 0, 3);
+    if (field == 3) { dr_se_write(bw, v); } else { dr_se_write(bw, 0); }   # pic_init_qp_minus26
+    if (field == 4) { dr_se_write(bw, v); } else { dr_se_write(bw, 0); }   # pic_init_qs_minus26
+    if (field == 5) { dr_se_write(bw, v); } else { dr_se_write(bw, 0); }   # chroma_qp_index_offset
+    dr_bw_put_bits(bw, 4, 3);
+    dr_bw_put_bits(bw, 0, 2);         # no 8x8 transform, no scaling matrix
+    if (field == 6) { dr_se_write(bw, v); } else { dr_se_write(bw, 0); }   # second_chroma_qp_index_offset
+    var n = 0;
+    var b = fx_take(bw, &n);
+    var e = DR_OK;
+    if (h264_pps_parse(b, n, 0, &e) != 0) { return DR_OK; }
+    return e;
+}
+# The last value in range parses, the first past it is `bad`.
+fn rg(sps, field, last, first, name): i64 {
+    if (sps) {
+        assert_eq(rg_sps(field, last), DR_OK, name);
+        assert_eq(rg_sps(field, first), H264_ERR_BAD_SPS, name);
+        return 0;
+    }
+    assert_eq(rg_pps(field, last), DR_OK, name);
+    assert_eq(rg_pps(field, first), H264_ERR_BAD_PPS, name);
+    return 0;
+}
+fn test_ranges() {
+    rg(1, 0, 6, 7, "bit_depth_luma_minus8 0..6");
+    rg(1, 1, 6, 7, "bit_depth_chroma_minus8 0..6");
+    rg(1, 2, 12, 13, "log2_max_frame_num_minus4 0..12");
+    rg(1, 3, 12, 13, "log2_max_pic_order_cnt_lsb_minus4 0..12");
+    rg(1, 4, 16, 17, "max_num_ref_frames up to 16");
+    rg(1, 5, 127, 128, "delta_scale up to 127");
+    rg(1, 5, 0 - 128, 0 - 129, "delta_scale from -128");
+    rg(0, 0, 31, 32, "a PPS's seq_parameter_set_id 0..31");
+    rg(0, 1, 31, 32, "num_ref_idx_l0_default_active_minus1 0..31");
+    rg(0, 2, 31, 32, "num_ref_idx_l1_default_active_minus1 0..31");
+    rg(0, 3, 25, 26, "pic_init_qp_minus26 up to 25");
+    rg(0, 3, 0 - 62, 0 - 63, "pic_init_qp_minus26 from -( 26 + 36 ), the deepest QpBdOffsetY");
+    rg(0, 4, 25, 26, "pic_init_qs_minus26 up to 25");
+    rg(0, 4, 0 - 26, 0 - 27, "pic_init_qs_minus26 from -26");
+    rg(0, 5, 12, 13, "chroma_qp_index_offset up to 12");
+    rg(0, 5, 0 - 12, 0 - 13, "chroma_qp_index_offset from -12");
+    rg(0, 6, 12, 13, "second_chroma_qp_index_offset up to 12");
+    rg(0, 6, 0 - 12, 0 - 13, "second_chroma_qp_index_offset from -12");
+    # the slice header's, on fx_store's sets and three more: an SPS of separate colour planes (id 5) with a PPS (id
+    # 20) and PPSs of CABAC (21) and explicit weights (22)
+    var st = fx_store();
+    var n = 0;
+    var b = fx_sps(244, 5, 3, 1, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(fx_store_add_sps(st, b, n), DR_OK, "SPS 5: separate planes");
+    b = fx_pps(20, 5, 0, 0, 0, 0, &n);
+    assert_eq(h264_ps_store_add_pps(st, b, n), DR_OK, "its PPS");
+    b = fx_pps(21, 0, 0, 0, 0, 0, &n);
+    assert_eq(h264_ps_store_add_pps(st, b, n), DR_OK, "PPS 21");
+    store64(h264_ps_store_pps(st, 21) + 16, 1);   # entropy_coding_mode_flag
+    b = fx_pps(22, 0, 0, 1, 0, 0, &n);
+    assert_eq(h264_ps_store_add_pps(st, b, n), DR_OK, "PPS 22");
+    var k = 0;
+    while (k < 2) {
+        var want = DR_OK;
+        if (k == 1) { want = H264_ERR_BAD_SLICE; }
+        var bw = dr_bw_init(64);
+        dr_ue_write(bw, 0); dr_ue_write(bw, 2); dr_ue_write(bw, 20);
+        dr_bw_put_bits(bw, 2 + k, 2);             # colour_plane_id 2, then 3
+        dr_bw_put_bits(bw, 1, 4); dr_bw_put_bits(bw, 2, 6); dr_se_write(bw, 0); dr_ue_write(bw, 1);
+        assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), want, "colour_plane_id 0..2");
+        bw = dr_bw_init(64);
+        dr_ue_write(bw, 0); dr_ue_write(bw, 2); dr_ue_write(bw, 3);
+        dr_bw_put_bits(bw, 0, 4);
+        dr_ue_write(bw, 65535 + k);               # idr_pic_id 65535, then 65536
+        dr_bw_put_bits(bw, 2, 6); dr_se_write(bw, 0);   # pic_order_cnt_lsb, delta_pic_order_cnt_bottom (PPS 3)
+        dr_bw_put_bits(bw, 0, 2); dr_se_write(bw, 0); dr_ue_write(bw, 1);
+        assert_eq(fx_sh_err(bw, H264_NAL_IDR, 3, st), want, "idr_pic_id 0..65535");
+        bw = dr_bw_init(64);
+        dr_ue_write(bw, 0); dr_ue_write(bw, 0); dr_ue_write(bw, 21);
+        dr_bw_put_bits(bw, 1, 4); dr_bw_put_bits(bw, 2, 6); dr_bw_put_bits(bw, 0, 2);
+        dr_ue_write(bw, 2 + k);                   # cabac_init_idc 2, then 3
+        dr_se_write(bw, 0); dr_ue_write(bw, 1);
+        assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), want, "cabac_init_idc 0..2");
+        var c = 0;
+        while (c < 2) {                           # luma_log2_weight_denom, then chroma's: 7, then 8
+            bw = dr_bw_init(64);
+            dr_ue_write(bw, 0); dr_ue_write(bw, 0); dr_ue_write(bw, 22);
+            dr_bw_put_bits(bw, 1, 4); dr_bw_put_bits(bw, 2, 6);
+            dr_bw_put_bit(bw, 1); dr_ue_write(bw, 0);   # one reference
+            dr_bw_put_bit(bw, 0);
+            dr_ue_write(bw, (7 + k) * (1 - c)); dr_ue_write(bw, (7 + k) * c);
+            dr_bw_put_bits(bw, 0, 2); dr_se_write(bw, 0); dr_ue_write(bw, 1);
+            assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), want, "the weights' log2 denominators 0..7");
+            c = c + 1;
+        }
+        bw = dr_bw_init(64);
+        fx_sh_head(bw, 3, 3);                     # an SP slice
+        dr_bw_put_bits(bw, 0, 2); dr_se_write(bw, 0); dr_bw_put_bit(bw, 0);
+        dr_se_write(bw, 25 + k);                  # QSY 26 + 25 = 51, then 52
+        dr_ue_write(bw, 1);
+        assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 0, st), want, "QSY up to 51");
+        bw = dr_bw_init(64);
+        fx_sh_head(bw, 0, 3);
+        dr_bw_put_bits(bw, 1, 3);                 # no override, no modification, adaptive marking
+        dr_ue_write(bw, 6); dr_ue_write(bw, 15 + k); dr_ue_write(bw, 0);   # mmco 6: long_term_frame_idx 15, then 16
+        dr_se_write(bw, 0); dr_ue_write(bw, 1);
+        assert_eq(fx_sh_err(bw, H264_NAL_SLICE, 1, st), want, "long_term_frame_idx below 16");
+        k = k + 1;
+    }
+    var pw = dr_bw_init(64);
+    dr_ue_write(pw, 0); dr_ue_write(pw, 2); dr_ue_write(pw, 255);
+    assert_eq(fx_sh_err(pw, H264_NAL_SLICE, 0, st), H264_ERR_MISSING_PS, "pic_parameter_set_id 255: not held");
+    return 0;
+}
+
+# An Annex-B span of no bytes between two start codes is a unit of size 0 to the scan (tests/h264.tcyr), and no NAL
+# unit to the decoder: it fails, truncated.
+fn test_dec_empty_unit() {
+    var d = h264_decoder_new();
+    var b = alloc(8);
+    store64(b, 0);
+    store8(b + 2, 1); store8(b + 5, 1); store8(b + 6, 9); store8(b + 7, 16);   # 000001, 000001 and a delimiter
+    var used = 0;
+    assert_eq(h264_decoder_push_annexb(d, b, 8, &used), DR_ERR_TRUNCATED, "an empty unit");
+    assert_eq(h264_decoder_units(d), 1, "at the first");
+    return 0;
+}
+
 # Push an SPS, a PPS and one slice built by the caller; return the push's result.
 fn fx_push(d, sps_b, sps_n, pps_b, pps_n, ntype, ref_idc, sl_b, sl_n): i64 {
     var n = 0;
@@ -2303,6 +2470,8 @@ fn main() {
     test_sh_branches();
     test_sh_gaps();
     test_sh_reject();
+    test_ranges();
+    test_dec_empty_unit();
     test_group("h264 decoder: scope and stream");
     test_dec_scope();
     test_dec_stream();

@@ -54,6 +54,18 @@ Outside those calls nothing changes: `dr_alloc` is the stdlib allocator, as it a
 entry points (`av1_decode_frame`, `av1_decode_obus`) — `av1_decode_obus` runs the decoder's walk over a decoder with no
 arena or pool (`av1_decoder_new_unbounded`, 0.8.12).
 
+**The H.264 decoder (0.9.3)** works the same way a NAL unit at a time. While `h264_decoder_push` runs, every `dr_alloc`
+is served from the one of its two arenas that does not hold the last slice's header, rewound first. So:
+
+| It is... | It lives |
+|---|---|
+| a unit's RBSP, its bit reader, a parameter set's parse | until the next SPS, PPS or slice unit |
+| a slice's header (`h264_decoder_last_slice`), with its mmco and list-modification tables | until the second such unit after it |
+| an SPS or PPS from the store | until its id is sent again: the buffer is the store's, overwritten in place |
+| anything a picture, the DPB or a later slice needs | allocate it with `dr_alloc_keep`, once, and reuse it |
+
+`h264_decoder_flush` opens no arena: it must allocate nothing that is not kept.
+
 **How a mistake shows up.** `make conformance` poisons the arena at every reset: after it the whole arena reads 0xA5
 (the reset fills what was handed out since the last one; the rest still reads 0xA5 from that one). It then
 checks every output against its reference, including the memory-bound section, which feeds each committed

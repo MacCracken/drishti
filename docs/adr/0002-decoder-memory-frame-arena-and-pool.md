@@ -82,4 +82,22 @@ The 0.8.12 audit found four ways a stream could still grow a decoder for ever. E
 
 The decision stands. "A long stream settles at a fixed footprint" now means: the footprint its largest frames need (under twice that while sizes keep growing), whatever number of OBUs, tiles or tile groups its frames carry.
 
+## Amendment (0.9.3): the H.264 decoder
+
+`h264_decoder_*` follows the decision, with three differences its stream allows.
+
+- **Two arenas, alternating per unit.** Rejected above for AV1, where one call can span several frames. An H.264 push is
+  one NAL unit, and exactly one thing outlives it: the last slice's header, which the next slice's picture boundary and
+  the finished picture's marking read. So the arena that does not hold that header is always free to rewind. A unit
+  that is not a slice uses the same spare arena and leaves the header where it is.
+- **The parameter-set store owns its sets.** 32 SPS and 256 PPS buffers of a fixed size, each made at its id's first
+  set and overwritten by later ones; a set is parsed in the arena and copied, with its scaling lists and
+  offset_for_ref_frame, only once it parsed whole.
+- **The pool's size is bounded by the standard, not by slots.** The DPB holds what the SPS asks, at most 696,320
+  macroblocks (Table A-1's largest MaxDpbMbs). It is not held to the declared level's: streams that understate it exist.
+
+What grows (the macroblock records, a slot's motion) grows to at least twice its size, up to the largest picture. The
+gate is `make conformance-h264`'s `memory` section and `fx_passes` in `tests/h264_dec.tcyr`: three passes through one
+decoder, poisoned, the third equal to the reference and taking no memory.
+
 The one-shot entry points: `av1_decode_frame` and `av1_decode_obus` take from the global allocator. `av1_decode_obus` is the streaming decoder's walk over `av1_decoder_new_unbounded`, a decoder with no arena or pool. `av1_decode_stream` builds a whole (bounded) decoder per call and abandons it. Each keeps everything it took, for good: they are for tests and one-off decodes.

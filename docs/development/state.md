@@ -2389,7 +2389,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > vectors parsed whole and six of their traces held element by element (two contributors' formats the gate now reads);
 > a slice of an 8x8-transform PPS was parsed, then refused. Bite 2 = **High decodes**: Intra_8x8, the 8x8 transform,
 > scaling matrices with their fall-back rules, the deblocking edges; the 22 FRExt vectors bit-exact to JM, so every
-> in-scope JVT vector decodes every frame, and the refusal `not-yet` is retired. Next: the hardening (bite 3 on).
+> in-scope JVT vector decodes every frame, and the refusal `not-yet` is retired. Bite 3 = **the memory
+> bound** (two arenas a decoder, a store that owns its sets, geometric growth, the DPB held to Table A-1's largest) and
+> every parse range held at both ends. Next: bite 4, invalid streams, corpus-guided fuzzing and OOM injection; bite 5,
+> the speed of inter prediction; then the cut.
 >
 > **WORK TO BE DONE — 2026-12-18.** In order:
 >

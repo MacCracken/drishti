@@ -17,7 +17,7 @@
 # ffmpeg h264_slice.c / h264_parse.c, openh264 decoder_core.cpp
 # ParseSliceHeaderSyntaxs.
 #
-# H264PsStore (H264_PS_STORE_SIZE = 2304 bytes, heap): the SPS (+0, 32
+# H264PsStore (H264_PS_STORE_SIZE = 4608 bytes, heap; what it holds it owns: h264_ps_store_own): the SPS (+0, 32
 # pointers) and PPS (+256, 256 pointers) received so far, 0 where none.
 # A new set with an id already held REPLACES it (7.4.1.2.1); a PPS is
 # parsed against the SPS it names as held at that moment.
@@ -89,7 +89,10 @@ enum H264SliceConst {
     H264_SLICE_I  = 2;
     H264_SLICE_SP = 3;
     H264_SLICE_SI = 4;
-    H264_PS_STORE_SIZE = 2304;   # bytes: 32 + 256 pointers
+    H264_PS_STORE_SIZE = 4608;   # bytes: 32 + 256 pointers to the sets held, then to the buffers the store owns
+    H264_PS_OWN = 2304;          # where the owned buffers' pointers start
+    H264_SPS_OWN_SIZE = 2960;    # bytes an SPS: the record, its H264Scaling, 255 offset_for_ref_frame (i64)
+    H264_PPS_OWN_SIZE = 688;     # bytes a PPS: the record, its H264Scaling
     H264_SH_SIZE  = 320;         # bytes
     H264_PWT_SIZE = 4112;        # bytes
     H264_SH_MAX_RPLM = 32;       # entries per list: num_ref_idx_lX_active_minus1 + 1 <= 32 (7.4.3.1)
@@ -114,13 +117,48 @@ fn h264_ps_store_pps(st, id): i64 {
     if ((id < 0) || (id > 255)) { return 0; }
     return load64(st + 256 + (id * 8));
 }
+# The store owns what it holds (0.9.3): one kept buffer an id, made at the id's first set and overwritten by each later
+# one, so a stream that repeats its parameter sets takes no more memory, and a parsed record may die with the unit it
+# came in. `off` is the id's pointer in the store, `n` the buffer's bytes. 0 out of memory.
+fn h264_ps_store_own(st, off, n): i64 {
+    var b = load64(st + H264_PS_OWN + off);
+    if (b == 0) {
+        b = dr_alloc_keep(n);
+        if (b == 0) { return 0; }
+        store64(st + H264_PS_OWN + off, b);
+    }
+    return b;
+}
+# Keep a copy of the parsed SPS (PPS), with what it points at: its scaling lists, and an SPS's offset_for_ref_frame.
+# Returns DR_OK, or DR_ERR_OOM with the set held before under its id still there.
 fn h264_ps_store_put_sps(st, sps): i64 {
-    store64(st + (h264_sps_id(sps) * 8), sps);
-    return 0;
+    var off = h264_sps_id(sps) * 8;
+    var b = h264_ps_store_own(st, off, H264_SPS_OWN_SIZE);
+    if (b == 0) { return DR_ERR_OOM; }
+    dr_copy(b, sps, H264_SPS_SIZE);
+    if (h264_sps_scaling(sps) != 0) {
+        dr_copy(b + H264_SPS_SIZE, h264_sps_scaling(sps), H264_SCALING_SIZE);
+        store64(b + 272, b + H264_SPS_SIZE);
+    }
+    var cyc = load64(sps + 256);   # offset_for_ref_frame[ ], num_ref_frames_in_pic_order_cnt_cycle (<= 255) of them
+    if (cyc != 0) {
+        dr_copy(b + H264_SPS_SIZE + H264_SCALING_SIZE, cyc, load64(sps + 248) * 8);
+        store64(b + 256, b + H264_SPS_SIZE + H264_SCALING_SIZE);
+    }
+    store64(st + off, b);
+    return DR_OK;
 }
 fn h264_ps_store_put_pps(st, pps): i64 {
-    store64(st + 256 + (h264_pps_id(pps) * 8), pps);
-    return 0;
+    var off = 256 + (h264_pps_id(pps) * 8);
+    var b = h264_ps_store_own(st, off, H264_PPS_OWN_SIZE);
+    if (b == 0) { return DR_ERR_OOM; }
+    dr_copy(b, pps, H264_PPS_SIZE);
+    if (h264_pps_scaling(pps) != 0) {
+        dr_copy(b + H264_PPS_SIZE, h264_pps_scaling(pps), H264_SCALING_SIZE);
+        store64(b + 136, b + H264_PPS_SIZE);
+    }
+    store64(st + off, b);
+    return DR_OK;
 }
 
 # Parse an SPS RBSP and keep it. Returns DR_OK or the parse error (nothing is
@@ -129,8 +167,7 @@ fn h264_ps_store_add_sps(st, rbsp, len): i64 {
     var e = 0;
     var sps = h264_sps_parse(rbsp, len, &e);
     if (sps == 0) { return e; }
-    h264_ps_store_put_sps(st, sps);
-    return DR_OK;
+    return h264_ps_store_put_sps(st, sps);
 }
 
 # Parse a PPS RBSP against the SPS it names (as held now) and keep it.
@@ -148,8 +185,7 @@ fn h264_ps_store_add_pps(st, rbsp, len): i64 {
     var e = 0;
     var pps = h264_pps_parse(rbsp, len, sps, &e);
     if (pps == 0) { return e; }
-    h264_ps_store_put_pps(st, pps);
-    return DR_OK;
+    return h264_ps_store_put_pps(st, pps);
 }
 
 # ================================================================

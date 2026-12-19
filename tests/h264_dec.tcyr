@@ -465,16 +465,25 @@ fn fx_nal(ref_idc, ntype, rbsp, len, out_len): i64 {
     return nal;
 }
 # push the knobs' SPS and PPS
+# One unit pushed; what the decoder itself took from the global allocator meanwhile is added to Fx_Dec_Bytes (the
+# fixtures build their units with the same allocator).
+var Fx_Dec_Bytes = 0;
+fn fx_push_unit(d, nal, nn): i64 {
+    var g = dr_alloc_global_bytes();
+    var rc = h264_decoder_push(d, nal, nn);
+    Fx_Dec_Bytes = Fx_Dec_Bytes + (dr_alloc_global_bytes() - g);
+    return rc;
+}
 fn fx_push_ps(d): i64 {
     var n = 0;
     var b = fx_sps(&n);
     var nn = 0;
     var nal = fx_nal(3, H264_NAL_SPS, b, n, &nn);
-    var rc = h264_decoder_push(d, nal, nn);
+    var rc = fx_push_unit(d, nal, nn);
     if (rc != DR_OK) { return rc; }
     b = fx_pps(&n);
     nal = fx_nal(3, H264_NAL_PPS, b, n, &nn);
-    return h264_decoder_push(d, nal, nn);
+    return fx_push_unit(d, nal, nn);
 }
 # push the knobs' PPS alone
 fn fx_push_pps(d): i64 {
@@ -492,7 +501,7 @@ fn fx_push_slice(d): i64 {
     if (Sl_Idr) { ntype = H264_NAL_IDR; }
     var nn = 0;
     var nal = fx_nal(Sl_Ref, ntype, b, n, &nn);
-    return h264_decoder_push(d, nal, nn);
+    return fx_push_unit(d, nal, nn);
 }
 # a decoder holding the knobs' parameter sets
 fn fx_dec(): i64 {
@@ -1342,7 +1351,8 @@ fn test_dec_assembly() {
     h264_decoder_flush(d);
     f = h264_decoder_output(d);
     assert_eq(dr_frame_width(f), 48, "then the new one, 48 wide");
-    # a slice of a picture already finished (by the flush): no picture is being decoded
+    # a slice of a picture already finished (by the flush): it begins a picture of its own, which lacks macroblock 0, so
+    # the stream's end fails and nothing of it comes out (0.9.3; refused at once before, as was a stream played again)
     fx_defaults();
     d = fx_dec();
     Sl_N = 1;
@@ -1350,7 +1360,10 @@ fn test_dec_assembly() {
     Sl_First = 1;
     fx_push_slice(d);
     assert_eq(h264_decoder_flush(d), DR_OK, "a whole picture, flushed");
-    assert_eq(fx_push_slice(d), H264_ERR_BAD_SLICE, "one more slice of it: no picture to continue");
+    assert_eq(h264_decoder_output(d) != 0, 1, "and shown");
+    assert_eq(fx_push_slice(d), DR_OK, "one more slice of it: another picture's");
+    assert_eq(h264_decoder_flush(d), H264_ERR_MISSING_MB, "which is not whole");
+    assert_eq(h264_decoder_output(d), 0, "and not shown");
     # a prediction mode the neighbours do not allow: Intra_4x4_Vertical in the first block of the picture (no
     # macroblock above; rem_intra4x4_pred_mode 0 below the predicted DC 2 is mode 0) fails, the macroblock undecoded
     fx_defaults();
@@ -2917,6 +2930,220 @@ fn fx_x264_take(d, out, o, out_n): i64 {
     }
     store64(out_n, n);
     return o;
+}
+
+# The stream st three times through ONE decoder, everything it frees poisoned (0xA5: an arena at its rewind): every
+# pass's samples (`ylen` bytes) hold `digest`, and the third takes nothing from the global allocator (0.9.3: the
+# memory bound; src/h264_dec.cyr, MEMORY).
+fn fx_passes(st, ylen, digest, name): i64 {
+    dr_alloc_set_poison(1);
+    var d = h264_decoder_new();
+    var out = alloc(ylen + 64);
+    var before = 0;
+    var after = 0;
+    var pass = 0;
+    while (pass < 3) {
+        before = dr_alloc_global_bytes();
+        var n = 0;
+        var o = 0;
+        var off = 0;
+        var rc = DR_OK;
+        while ((rc == DR_OK) && (off < load64(st + 8))) {
+            var used = 0;
+            rc = h264_decoder_push_annexb(d, load64(st) + off, load64(st + 8) - off, &used);
+            off = off + used;
+            o = fx_x264_take(d, out, o, &n);
+        }
+        assert_eq(h264_decoder_flush(d), DR_OK, name);
+        o = fx_x264_take(d, out, o, &n);
+        after = dr_alloc_global_bytes();
+        assert_eq(o, ylen, name);
+        var g = 0;
+        var i = 0;
+        while (i < ylen) { g = ((g * 31) + load8(out + i) + i) % 2147483648; i = i + 1; }
+        assert_eq(g, digest, name);
+        pass = pass + 1;
+    }
+    assert_eq(after - before, 0, "the third pass takes no more memory");
+    dr_alloc_set_poison(0);
+    return 0;
+}
+
+# The memory bound under hostile streams (0.9.3), everything freed poisoned.
+# One IDR picture of w x 1 macroblocks through d, its output taken: DR_OK, or the first error.
+fn fx_one_size(d, w): i64 {
+    Cfg_Wm1 = w - 1; Sl_N = w;
+    var rc = fx_push_ps(d);
+    if (rc == DR_OK) { rc = fx_push_slice(d); }
+    Sl_IdrId = 1 - Sl_IdrId;
+    while (h264_decoder_output(d) != 0) { }
+    return rc;
+}
+# A picture is over at a flush, and at an end of sequence (10) or end of stream (11) unit (7.4.1.2.3), so an IDR picture
+# whose header repeats the last one's is another picture there; without one it is more of the same picture, and its
+# macroblocks are decoded already.
+fn test_dec_ended() {
+    var kind = 0;
+    while (kind < 4) {
+        fx_defaults();
+        var d = fx_dec();
+        assert_eq(fx_push_slice(d), DR_OK, "an IDR picture");
+        var end = alloc(1);
+        if (kind == 1) { store8(end, 10); h264_decoder_push(d, end, 1); }
+        if (kind == 2) { store8(end, 11); h264_decoder_push(d, end, 1); }
+        if (kind == 3) { assert_eq(h264_decoder_flush(d), DR_OK, "a flush"); }
+        var want = DR_OK;
+        if (kind == 0) { want = H264_ERR_BAD_MB; }
+        assert_eq(fx_push_slice(d), want, "the same slice again: none, 10, 11, a flush between");
+        if (kind != 0) {
+            assert_eq(h264_decoder_flush(d), DR_OK, "flushed");
+            var n = 0;
+            while (h264_decoder_output(d) != 0) { n = n + 1; }
+            assert_eq(n, 2, "two pictures");
+        }
+        kind = kind + 1;
+    }
+    return 0;
+}
+
+fn test_dec_memory() {
+    dr_alloc_set_poison(1);
+    # the parameter sets repeated, with a picture of P_Skip after each pair: nothing after the first few
+    fx_defaults();
+    Cfg_Profile = 100; Cfg_SpsScaling = 1; Cfg_PpsScaling = 1;   # (with scaling lists: the largest records)
+    var d = fx_dec();
+    assert_eq(fx_push_slice(d), DR_OK, "the IDR picture");
+    Sl_Idr = 0; Sl_P = 1;
+    var k = 1;
+    var bad = 0;
+    var base = 0;
+    while (k < 600) {
+        if (k == 20) { base = Fx_Dec_Bytes; }
+        Sl_Fn = k & 15; Sl_Lsb = (2 * k) & 15;
+        if (fx_push_ps(d) != DR_OK) { bad = bad + 1; }
+        if (fx_push_slice(d) != DR_OK) { bad = bad + 1; }
+        while (h264_decoder_output(d) != 0) { }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "599 pictures, each after its parameter sets again");
+    # a push leaves the allocator as it found it, when it fails too: the caller's dr_alloc is not the decoder's arena
+    assert_eq(dr_alloc_arena(), 0, "no arena open after a push");
+    Sl_Junk = 1; Sl_P = 0; Sl_Fn = 600 & 15; Sl_Lsb = (2 * 600) & 15;
+    assert_eq(fx_push_slice(d) != DR_OK, 1, "a malformed slice");
+    assert_eq(dr_alloc_arena(), 0, "nor after one that fails");
+    assert_eq(Fx_Dec_Bytes - base, 0, "the last 580 take no memory");
+    # pictures growing a macroblock at a time: what growth abandons is under what one decoder of the last size takes
+    fx_defaults();
+    d = h264_decoder_new();
+    var g0 = Fx_Dec_Bytes;
+    k = 1;
+    while (k <= 40) { if (fx_one_size(d, k) != DR_OK) { bad = bad + 1; } k = k + 1; }
+    var grown = Fx_Dec_Bytes - g0;
+    k = 1;
+    g0 = Fx_Dec_Bytes;
+    while (k <= 40) { if (fx_one_size(d, k) != DR_OK) { bad = bad + 1; } k = k + 1; }
+    assert_eq(Fx_Dec_Bytes - g0, 0, "the same sizes again take nothing");
+    fx_defaults();
+    d = h264_decoder_new();
+    g0 = Fx_Dec_Bytes;
+    k = 0;
+    while (k < 40) { if (fx_one_size(d, 40) != DR_OK) { bad = bad + 1; } k = k + 1; }
+    var flat = Fx_Dec_Bytes - g0;
+    assert_eq(bad, 0, "every picture decodes");
+    assert_lt(grown, 4 * flat, "40 growing sizes cost under four times one decoder's of the last size");
+    dr_alloc_set_poison(0);
+    return 0;
+}
+
+# What a sequence may ask the picture buffer to hold (A.3.1, Table A-1's largest MaxDpbMbs, 696,320; 0.9.3): five
+# frames of 1024 x 136 macroblocks, the largest there are, and never 16.
+fn test_dec_dpb_bound() {
+    fx_defaults();
+    Cfg_Wm1 = 1023; Cfg_Hm1 = 135; Cfg_Level = 62; Cfg_Refs = 5;
+    var n = 0;
+    var e = 0;
+    var b = fx_sps(&n);
+    assert_gt(h264_sps_parse(b, n, &e), 0, "five reference frames of 139,264 macroblocks: the most level 6.2 holds");
+    Cfg_Refs = 6;
+    b = fx_sps(&n);
+    assert_eq(h264_sps_parse(b, n, &e), 0, "six: refused");
+    assert_eq(e, DR_ERR_OVERSIZE, "as too large");
+    Cfg_Refs = 1; Cfg_MaxDec = 16;
+    assert_eq(fx_size(), 5, "max_dec_frame_buffering 16 at that size: five frames");
+    Cfg_MaxDec = 4;
+    assert_eq(fx_size(), 4, "4: as coded");
+    Cfg_MaxDec = 0 - 1; Cfg_Level = 99;
+    assert_eq(fx_size(), 5, "a level Table A-1 does not list: five too");
+    Cfg_Wm1 = 1; Cfg_Hm1 = 0;
+    assert_eq(fx_size(), 16, "and 16 of a small picture");
+    # pictures ready and not taken: past 64, or past as many macroblocks as that buffer, a push is refused
+    fx_defaults();
+    var d = fx_dec();
+    var k = 0;
+    while (k < 6) { fx_push_slice(d); Sl_IdrId = 1 - Sl_IdrId; k = k + 1; }
+    assert_eq(h264_dpb_count(h264_decoder_dpb(d), H264_SLOT_READY), 5, "five pictures wait to be taken");
+    var pic = h264_decoder_pic(d);
+    store64(pic, 1024);          # as if each had MaxFS macroblocks, less one row
+    store64(pic + 8, 135);
+    var aud = alloc(2);
+    store8(aud, 9); store8(aud + 1, 16);
+    assert_eq(h264_decoder_push(d, aud, 2), DR_OK, "691,200 macroblocks waiting: the push goes on");
+    store64(pic + 8, 136);
+    assert_eq(h264_decoder_push(d, aud, 2), DR_ERR_OVERSIZE, "696,320: refused until they are taken");
+    return 0;
+}
+
+# The store owns its parameter sets (0.9.3): a set repeated under its id lands in the same buffer, what it points at
+# inside it; one that fails to parse leaves the held one; out of memory too.
+fn test_dec_store_owns() {
+    fx_defaults();
+    Cfg_Profile = 100; Cfg_SpsScaling = 1; Cfg_PpsScaling = 1; Cfg_Poc = 1; Cfg_P1N = 2; Cfg_P1O0 = 3; Cfg_P1O1 = 0 - 4;
+    var st = h264_ps_store_new();
+    var n = 0;
+    var b = fx_sps(&n);
+    assert_eq(h264_ps_store_add_sps(st, b, n), DR_OK, "an SPS with lists and two offsets");
+    var sps = h264_ps_store_sps(st, 0);
+    assert_eq(h264_sps_scaling(sps), sps + H264_SPS_SIZE, "its lists in the store's buffer");
+    var cyc = load64(sps + 256);
+    assert_eq(cyc, sps + H264_SPS_SIZE + H264_SCALING_SIZE, "its offsets after them");
+    assert_eq((load64(cyc) * 100) + load64(cyc + 8), 296, "3 and -4");
+    var sn = n;
+    var pb = fx_pps(&n);
+    assert_eq(h264_ps_store_add_pps(st, pb, n), DR_OK, "a PPS with lists");
+    var pps = h264_ps_store_pps(st, 0);
+    assert_eq(h264_pps_scaling(pps), pps + H264_PPS_SIZE, "its lists in the store's buffer");
+    # the lists themselves are copied, not only named: a parsed SPS given a coded list 2, kept, its own record then lost
+    var e0 = 0;
+    var coded = h264_sps_parse(b, sn, &e0);
+    assert_gt(coded, 0, "the SPS again");
+    var rec = alloc(H264_SCALING_SIZE);
+    dr_fill(rec, 0, H264_SCALING_SIZE);
+    store64(rec, 4);
+    store8(rec + 16 + 32, 77);
+    store64(coded + 272, rec);
+    assert_eq(h264_ps_store_put_sps(st, coded), DR_OK, "an SPS with a coded list");
+    dr_fill(rec, 0xA5, H264_SCALING_SIZE);
+    var kept = h264_sps_scaling(h264_ps_store_sps(st, 0));
+    assert_eq(h264_scaling_present_mask(kept), 4, "its mask, after its record is gone");
+    assert_eq(h264_scaling_4x4(kept, 2, 0), 77, "its list");
+    Cfg_SpsScaling = 0; Cfg_Wm1 = 4;
+    b = fx_sps(&n);
+    assert_eq(h264_ps_store_add_sps(st, b, n), DR_OK, "another SPS 0");
+    assert_eq(h264_ps_store_sps(st, 0), sps, "in the same buffer");
+    assert_eq(h264_sps_pic_width_in_mbs_minus1(sps), 4, "its own width");
+    assert_eq(h264_sps_scaling(sps), 0, "no lists");
+    assert_eq(h264_ps_store_add_sps(st, b, 3), DR_ERR_TRUNCATED, "a truncated SPS 0");
+    assert_eq(h264_sps_pic_width_in_mbs_minus1(h264_ps_store_sps(st, 0)), 4, "leaves the one held");
+    # out of memory for an id's first buffer: the error, and nothing held
+    st = h264_ps_store_new();
+    var e = 0;
+    var parsed = h264_sps_parse(fx_sps(&n), n, &e);
+    dr_alloc_fail_at(1);
+    var rc = h264_ps_store_put_sps(st, parsed);
+    dr_alloc_fail_at(0);
+    assert_eq(rc, DR_ERR_OOM, "no buffer: DR_ERR_OOM");
+    assert_eq(h264_ps_store_sps(st, 0), 0, "nothing held");
+    return 0;
 }
 
 # A stream the decoder must refuse: decoded as fx_review_case does, its error `want`.
@@ -5204,6 +5431,7 @@ fn fx_review_case(st, len, ylen, digest, name): i64 {
         i = i + 1;
     }
     assert_eq(d, digest, name);
+    fx_passes(st, ylen, digest, name);
     return 0;
 }
 fn test_dec_review_streams() {
@@ -5585,6 +5813,10 @@ fn main() {
     test_dec_p_after_b_resize();
     test_dec_begin_clears();
     test_dec_scaling();
+    test_dec_ended();
+    test_dec_memory();
+    test_dec_dpb_bound();
+    test_dec_store_owns();
     test_dec_b_lists_poc2_gap();
     test_dec_oom();
     return assert_summary();

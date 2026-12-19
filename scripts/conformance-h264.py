@@ -8,7 +8,7 @@ judges drishti against the JM reference decoder's output and syntax traces (the
 JVT conformance vectors of ITU-T H.264.1), and against ffmpeg and openh264 where
 both agree (streams x264 and openh264 encode here).
 
-FOUR SECTIONS:
+SIX SECTIONS (refs: see REFS_PORT below):
   trace    every vector whose zip carries a syntax trace with header elements:
            drishti's trace mode (every SPS / PPS / slice header element it reads)
            against the trace, element by element, name and value; and where the
@@ -27,6 +27,11 @@ FOUR SECTIONS:
            trace and the only one for vectors that ship none.
   decode   every vector: drishti's decoder against the reference YUV in the zip,
            held to the EXPECTATION its manifest line states (below).
+  memory   the in-scope vectors of up to MEMORY_YUV bytes of output (every one
+           with H264_CONF_MEMORY=all, for a release cut), three times through
+           ONE decoder whose freed memory is poisoned (0.9.3): the third pass must equal the reference
+           YUV frame for frame and take nothing from the global allocator (the
+           memory bound: src/h264_dec.cyr, MEMORY; ADR 0002).
   gen      x264 and openh264 encodes made here, judged against ffmpeg's decode,
            which must first equal openh264's (h264dec) — else the case cannot be
            judged, and that is a failure, not a pass. Each case's header elements
@@ -55,8 +60,9 @@ printed INCOMPLETE).
 
 ENVIRONMENT:
   H264_CONF_ONLY      a regex: run only the cases whose name matches
-  H264_CONF_SECTIONS  comma list of trace,fftrace,refs,decode,gen (default all five)
+  H264_CONF_SECTIONS  comma list of trace,fftrace,refs,decode,memory,gen (default all)
   H264_CONF_JOBS      parallel cases (default: the CPU count)
+  H264_CONF_MEMORY    all: the memory section over every in-scope vector
   H264_CONF_VECTORS   where the JVT zips are cached (default build/h264-vectors)
   H264_CONF_KEEP=1    keep the work directories (build/h264-conformance/)
   H264_CONF_JVT_BASE  where the JVT folders are fetched from (the ITU site by default)
@@ -78,9 +84,12 @@ PROG = os.path.join(ROOT, 'build', 'drishti-h264-conformance')
 MANIFEST = os.path.join(ROOT, 'tests', 'h264', 'jvt.tsv')
 JVT_BASE = os.environ.get('H264_CONF_JVT_BASE', 'https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance')
 ONLY = re.compile(os.environ.get('H264_CONF_ONLY', ''))
-SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', 'trace,fftrace,refs,decode,gen').split(','))
+SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', 'trace,fftrace,refs,decode,memory,gen').split(','))
 JOBS = int(os.environ.get('H264_CONF_JOBS', str(os.cpu_count() or 4)))
 KEEP = os.environ.get('H264_CONF_KEEP') == '1'
+# the memory section decodes a vector three times: by default only those whose reference holds at most this many bytes
+# (up to 150 QCIF or 37 CIF pictures)
+MEMORY_YUV = 1 << 62 if os.environ.get('H264_CONF_MEMORY') == 'all' else 5702400
 ALLOW_SKIP = os.environ.get('H264_CONF_ALLOW_SKIP') == '1'
 TIMEOUT = 900   # seconds per drishti run
 
@@ -1101,12 +1110,14 @@ def fetch(v):
     return None, 'bad: %s has sha256 %s twice, the manifest pins %s' % (v.zip, got, v.sha256)
 
 
-def run_drishti(wd, stream_bytes, trace):
+def run_drishti(wd, stream_bytes, trace, loop=False):
     os.makedirs(os.path.join(wd, 'build'), exist_ok=True)
     with open(os.path.join(wd, 'build', 'h264-input.264'), 'wb') as f:
         f.write(stream_bytes)
     if trace:
         open(os.path.join(wd, 'build', 'h264-input.trace'), 'w').close()
+    if loop:
+        open(os.path.join(wd, 'build', 'h264-input.loop'), 'w').close()
     try:
         r = subprocess.run([PROG], cwd=wd, capture_output=True, text=True, timeout=TIMEOUT,
                            stdin=subprocess.DEVNULL)
@@ -1335,6 +1346,24 @@ def jvt_case(v, section):
             with open(os.path.join(wd, 'd', 'build', 'h264-trace.txt')) as f:
                 nd = sum(1 for line in f if line.startswith('# data'))
             return (section, v.name, 'MATCHED', '%d header elements, %d slices\' data parsed' % (len(ours), nd))
+        if section == 'memory':
+            expect = parse_expect(v.expect)
+            if expect[0] == 'prefix':
+                return None   # a stream drishti refuses: no second pass
+            if z.getinfo(v.yuv).file_size > MEMORY_YUV:
+                return None
+            r, err = run_drishti(wd, stream, False, loop=True)
+            if r is None:
+                return (section, v.name, 'REGRESSED', err)
+            why = driver_finished(r)
+            took = [int(m.group(1)) for m in re.finditer(r'^PASS \d bytes=(\d+)$', r.stdout, re.M)]
+            if why or len(took) != 3:
+                return (section, v.name, 'REGRESSED', why or 'the driver finished %d passes of 3' % len(took))
+            if took[2] != took[1]:
+                return (section, v.name, 'REGRESSED', 'the third pass took %d bytes more (%s)' % (took[2] - took[1], took))
+            verdict, detail = judge_frames(wd, z.read(v.yuv), v.w, v.h, expect, parse_decode(r.stdout)[0], None, None)
+            return (section, v.name, verdict, detail + (', %.1f MB held, none taken by the third pass' % (took[2] / 1e6)
+                                                        if verdict == 'MATCHED' else ''))
         # decode
         r, err = run_drishti(wd, stream, False)
         if r is None:
@@ -1718,7 +1747,7 @@ def main():
         return 1
     vecs = load_manifest()
     jobs = []
-    for sec in ('trace', 'fftrace', 'refs', 'decode'):
+    for sec in ('trace', 'fftrace', 'refs', 'decode', 'memory'):
         if sec in SECTIONS:
             jobs += [(jvt_case, (v, sec)) for v in vecs]
     if 'gen' in SECTIONS:
