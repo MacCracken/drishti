@@ -11,20 +11,15 @@
 # roadmap.md). The refusal is by feature, not by profile_idc: a stream
 # that declares a wider profile but uses only in-scope features decodes.
 #
-# What is in scope but not built yet is refused the same way with
-# H264_REFUSE_NOT_YET, so the conformance gate can hold each stream to exactly
-# how far the decoder gets (roadmap.md § 0.9.x lists the batches that build
-# the rest). The decoder DECODES an I, P or B slice under CAVLC or CABAC with
-# the 4x4 transform and flat scaling (P slices from 0.9.1, CABAC, weighted
-# prediction and B slices from 0.9.2), each with its reference lists: parsed
+# Everything in scope is built (0.9.3: the reason "not-yet", 10, is retired):
+# the decoder decodes I, P and B slices under CAVLC or CABAC, either transform
+# size, any scaling matrix (P slices since 0.9.1, CABAC, weighted prediction
+# and B slices since 0.9.2), each with its reference lists: parsed
 # (src/h264_mb.cyr), reconstructed (src/h264_recon.cyr), its picture
 # deblocked once whole (src/h264_deblock.cyr) and output in order
-# (src/h264_dpb.cyr). A slice in scope but not decoded yet because of a
-# scaling matrix or an 8x8-transform PPS (0.9.3, roadmap.md) has its data
-# parsed in full before the refusal, so a malformed one fails instead.
-# Picture assembly refuses, beside, arbitrary slice order (H264_REFUSE_ASO: a slice that starts before
-# the previous slice of its picture, which the Main and High profiles do not
-# allow). The reference pictures (src/h264_dpb.cyr, 0.9.1 bite 2) are
+# (src/h264_dpb.cyr). Picture assembly refuses, beside, arbitrary slice order
+# (H264_REFUSE_ASO: a slice that starts before the previous slice of its
+# picture, which the Main and High profiles do not allow). The reference pictures (src/h264_dpb.cyr, 0.9.1 bite 2) are
 # marked as each picture finishes, the gaps in frame_num inferred, and an IDR
 # picture's no_output_of_prior_pics_flag honoured; a stream asking for a
 # reference that is not there fails H264_ERR_BAD_REF.
@@ -82,7 +77,6 @@ enum H264Refuse {
     H264_REFUSE_REDUNDANT      = 7;    # a redundant coded slice (redundant_pic_cnt > 0)
     H264_REFUSE_SP_SI          = 8;    # SP / SI slices (Extended)
     H264_REFUSE_DATA_PARTITION = 9;    # slice data partitions A / B / C (Extended)
-    H264_REFUSE_NOT_YET        = 10;   # in scope, not built yet (roadmap.md § 0.9.x)
     H264_DEC_SIZE = 72;   # bytes
     H264_DEC_MAX_READY = 64;   # pictures ready for output that a push still accepts beside (h264_decoder_push)
 }
@@ -98,7 +92,6 @@ fn h264_refusal_name(r): i64 {
     if (r == H264_REFUSE_REDUNDANT)      { return "redundant"; }
     if (r == H264_REFUSE_SP_SI)          { return "sp-si"; }
     if (r == H264_REFUSE_DATA_PARTITION) { return "data-partition"; }
-    if (r == H264_REFUSE_NOT_YET)        { return "not-yet"; }
     return "unknown";
 }
 
@@ -172,8 +165,7 @@ fn h264_dec_scope(sps, pps, sh): i64 {
 #   SPS / PPS        — parsed and kept (7.4.1.2.1); a parse error fails the unit
 #   slices (1, 5)    — the header parsed; a slice that begins a new picture
 #                      finishes the previous one (whole, or H264_ERR_MISSING_MB);
-#                      the scope checked; then decoded (h264_dec_decodable),
-#                      or its data parsed and H264_REFUSE_NOT_YET
+#                      the scope checked; then decoded
 #   partitions 2-4   — H264_REFUSE_DATA_PARTITION
 #   everything else  — ignored: SEI, AUD, end of sequence / stream, filler,
 #                      SPS extension and auxiliary slices (7.4.1.2.3: a decoder
@@ -245,21 +237,6 @@ fn h264_decoder_push(d, nal, len): i64 {
     h264_dec_note_stop(d, sps, sh, newpic);
     var why = h264_dec_scope(sps, pps, sh);
     if (why != H264_REFUSE_NONE) { return h264_dec_refuse(d, why); }
-    if (h264_dec_decodable(sps, pps, sh) == 0) {
-        if (h264_mb_parseable(sps, pps, sh)) {
-            if (newpic) {
-                rc = h264_pic_begin(pic, sps);
-                if (rc != DR_OK) { return h264_dec_fail(d, rc); }
-            }
-            # parsed only: no samples (the refusal below ends the picture, which an earlier slice may have begun).
-            # No lists either: a new picture begins without them (h264_pic_begin), and a picture's slices share a PPS
-            # and SPS (7.4.1.2.4), so none of them is parsed only after a decoded one
-            h264_pic_set_frame(pic, 0, 0, 0);
-            rc = h264_slice_data(pic, br, pps, sh, rb, rlen);
-            if (rc != DR_OK) { return h264_dec_fail(d, rc); }
-        }
-        return h264_dec_refuse(d, H264_REFUSE_NOT_YET);
-    }
     if (newpic) {
         rc = h264_dec_picture_start(d, sps, pps, sh);
         if (rc != DR_OK) { return rc; }
@@ -343,16 +320,6 @@ fn h264_dec_slice_refs(d, sps, sh): i64 {
     return DR_OK;
 }
 
-# 1 when the decoder decodes the slice whole: an I, P or B slice h264_mb_parseable parses (either entropy coder, in
-# scope, 4x4 transforms; P's explicit weighted prediction since 0.9.2 bite 2, B's explicit and implicit since bite
-# 4b), with flat scaling (no scaling matrix in the SPS or the PPS); scaling matrices come with 0.9.3.
-fn h264_dec_decodable(sps, pps, sh): i64 {
-    if (h264_mb_parseable(sps, pps, sh) == 0) { return 0; }
-    if (h264_pps_transform_8x8_mode(pps) != 0) { return 0; }   # (parsed only: 0.9.3 bite 1)
-    if ((h264_sps_scaling_matrix_flag(sps) != 0) || (h264_pps_scaling_matrix_flag(pps) != 0)) { return 0; }
-    return 1;
-}
-
 # Should this slice stop the decode, where in output order it stopped (h264_dpb_flush_stopped): at a new picture,
 # every waiting picture for an IDR picture (unless no_output_of_prior_pics_flag: C.4.4 then drops what waits) or an
 # mmco 5, else that picture's PicOrderCnt (8.2.1; a field's is left unknown: drishti derives a frame's); within a
@@ -392,7 +359,8 @@ fn h264_dec_finish(d, sh): i64 {
 
 # The first slice of a picture the decoder decodes: no change of picture size or dpb size but at an IDR picture,
 # then h264_dpb_begin (the gaps in frame_num, the pictures an IDR picture or an mmco 5 outputs or drops first, the
-# picture order count, its frame) and the picture's macroblock state. Returns DR_OK or the decoder's sticky error.
+# picture order count, its frame), the picture's macroblock state and its level scales under the scaling lists in force
+# (h264_rc_set_scale). Returns DR_OK or the decoder's sticky error.
 fn h264_dec_picture_start(d, sps, pps, sh): i64 {
     var dpb = load64(d + 56);
     var pic = load64(d + 48);
@@ -402,6 +370,7 @@ fn h264_dec_picture_start(d, sps, pps, sh): i64 {
     var rc = h264_dpb_begin(dpb, sps, sh, 1);
     if (rc != DR_OK) { return h264_dec_fail(d, rc); }
     rc = h264_pic_begin(pic, sps);
+    if (rc == DR_OK) { rc = h264_rc_set_scale(pic, sps, pps); }
     if (rc != DR_OK) { h264_dpb_abandon(dpb); return h264_dec_fail(d, rc); }
     h264_pic_set_frame(pic, h264_dpb_cur_frame(dpb), h264_pps_chroma_qp_index_offset(pps),
       h264_pps_second_chroma_qp_index_offset(pps));

@@ -39,8 +39,8 @@ EXPECTATIONS (tests/h264/jvt.tsv, and the GEN_CASES table below) are a RATCHET:
                    refuses the stream for REASON (an h264_refusal_name)
   refuse REASON    the same with N = 0: refused before any picture
 A case that does BETTER than its expectation fails too, so an expectation cannot
-go stale: each bite that teaches the decoder something moves the lines it
-affects. `not-yet` is the reason for what is in scope but not built.
+go stale. Since 0.9.3 every in-scope case is `all` (or `first N`): the refusals
+left are the out-of-scope vectors', each held to its reason.
 
 A CASE THAT DID NOT RUN IS NOT A PASS. Every case ends MATCHED, REGRESSED or
 SKIPPED, and a case that ran but could not be judged (a vector whose bytes are
@@ -68,7 +68,8 @@ import shutil
 import subprocess
 import sys
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 WORK = os.path.join(ROOT, 'build', 'h264-conformance')
@@ -350,7 +351,8 @@ def stream_facts(elements):
     f = {'pictures': 0, 'slices_per_pic': 0, 'qp': set(), 'slice_type': set(), 'deblock_idc': set(),
          'alpha': set(), 'beta': set(), 'crop': 0, 'profile': None, 'entropy': set(), 'max_refs': 0,
          'num_ref_active': 0, 'rplm': 0, 'rplm_long': 0, 'mmco': 0, 'long_term': 0, 'cip': 0, 'idrs': 0,
-         'nonref': 0, 'weighted': 0, 'direct': set(), 'bref': 0, 'bipred': set()}
+         'nonref': 0, 'weighted': 0, 'direct': set(), 'bref': 0, 'bipred': set(), 't8': set(), 'scaling': 0,
+         'lists': set(), 'cqp': set()}
 
     init_qp = 0
     l0_default = 0
@@ -390,6 +392,14 @@ def stream_facts(elements):
             f['direct'].add(v)   # (0.9.2 bite 4: B slices, by direct prediction mode)
         elif name == 'weighted_bipred_idc':
             f['bipred'].add(v)
+        elif name == 'transform_8x8_mode_flag':
+            f['t8'].add(v)
+        elif name in ('seq_scaling_matrix_present_flag', 'pic_scaling_matrix_present_flag') and v:
+            f['scaling'] = 1
+        elif name in ('seq_scaling_list_present_flag', 'pic_scaling_list_present_flag'):
+            f['lists'].add(v)   # coded lists, absent ones (Table 7-2's fall-back), or both
+        elif name == 'chroma_qp_index_offset':
+            f['cqp'].add(v)
         if name == 'slice_type' and slices and v % 5 in (0, 3):
             slices[-1]['p'] = 1
             slices[-1]['l0_default'] = l0_default
@@ -1499,6 +1509,34 @@ GEN_CASES = [
     ('x264-cavlc-b-implicit-fade', 'x264', 16, 176, 144, '--profile main --no-cabac --keyint 60 --qp 26 --bframes 2 '
      '--b-adapt 0 --weightb --weightp 2 src:fade=t=out:st=0.04:d=0.6 judge:vulkan', 'all',
      lambda f: f['entropy'] == {0} and f['bipred'] == {2} and f['weighted'] == 1),
+    # High (0.9.3 bite 2): the 8x8 transform with Intra_8x8, under CABAC and CAVLC, I, P and B pictures; scaling
+    # matrices (x264's JVT preset, and lists of its own); quantisers whose residual clips and whose is coarse; cropping,
+    # slices, constrained intra prediction, a chroma QP offset
+    ('x264-high-intra', 'x264', 5, 176, 144, '--profile high --keyint 1 --qp 26', 'all',
+     lambda f: f['profile'] == 100 and f['t8'] == {1} and f['entropy'] == {1} and f['scaling'] == 0),
+    ('x264-high-intra-cavlc-qp12', 'x264', 3, 200, 120, '--profile high --no-cabac --keyint 1 --qp 12', 'all',
+     lambda f: f['t8'] == {1} and f['entropy'] == {0} and f['crop'] == 1 and max(f['qp']) <= 12),
+    ('x264-high-intra-cqm-qp44', 'x264', 3, 176, 144, '--profile high --keyint 1 --qp 44 --cqm jvt', 'all',
+     lambda f: f['t8'] == {1} and f['scaling'] == 1 and min(f['qp']) >= 38),
+    ('x264-high-p', 'x264', 12, 176, 144, '--profile high --bframes 0 --keyint 60 --qp 26 --ref 3 --partitions all '
+     '--subme 7 --weightp 0', 'all', lambda f: f['t8'] == {1} and f['entropy'] == {1} and f['num_ref_active'] >= 2),
+    ('x264-high-p-cavlc-cqm', 'x264', 12, 176, 144, '--profile high --no-cabac --bframes 0 --keyint 60 --qp 28 --ref 2 '
+     '--partitions all --cqm jvt', 'all', lambda f: f['t8'] == {1} and f['entropy'] == {0} and f['scaling'] == 1),
+    ('x264-high-p-cqm-own', 'x264', 10, 176, 144, '--profile high --bframes 0 --keyint 60 --qp 27 '
+     '--cqm4 10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40 --cqm8 ' + ','.join(str(9 + k) for k in range(64)),
+     'all', lambda f: f['t8'] == {1} and f['scaling'] == 1 and 1 in f['lists']),
+    ('x264-high-p-cip-slices', 'x264', 10, 352, 288, '--profile high --bframes 0 --keyint 60 --qp 28 --slices 3 '
+     '--constrained-intra --chroma-qp-offset -6', 'all',
+     lambda f: f['t8'] == {1} and f['cip'] == 1 and f['slices_per_pic'] == 3 and f['cqp'] != {0}),
+    ('x264-high-b', 'x264', 16, 176, 144, '--profile high --keyint 60 --qp 26 --bframes 3 --b-adapt 0 --b-pyramid '
+     'normal --direct auto --weightb --weightp 0 --ref 3 --partitions all judge:vulkan', 'all',
+     lambda f: f['t8'] == {1} and f['entropy'] == {1} and f['bref'] >= 1 and 1 in {t % 5 for t in f['slice_type']}),
+    ('x264-high-b-cqm', 'x264', 16, 200, 120, '--profile high --keyint 60 --qp 30 --bframes 2 --b-adapt 0 --direct '
+     'temporal --cqm jvt --weightp 0 --ref 2 judge:vulkan', 'all',
+     lambda f: f['t8'] == {1} and f['scaling'] == 1 and 0 in f['direct'] and f['crop'] == 1),
+    ('x264-high-b-cavlc-cqm', 'x264', 12, 176, 144, '--profile high --no-cabac --keyint 60 --qp 24 --bframes 3 '
+     '--b-adapt 0 --direct spatial --cqm jvt --weightp 0 --partitions all judge:vulkan', 'all',
+     lambda f: f['t8'] == {1} and f['entropy'] == {0} and f['scaling'] == 1 and f['direct'] == {1}),
 ]
 
 
@@ -1658,6 +1696,19 @@ def gen_case(c):
             shutil.rmtree(wd, ignore_errors=True)
 
 
+JOB_LIST = []
+
+
+def run_job(i):
+    """Job i of JOB_LIST; one that raises cannot be judged: it is REGRESSED with the exception, and the run goes on."""
+    fn, args = JOB_LIST[i]
+    try:
+        return fn(*args)
+    except Exception as ex:   # noqa: BLE001 — the harness reports, never hides, a broken case
+        name = args[0].name if hasattr(args[0], 'name') else args[0][0]
+        return (args[1] if len(args) > 1 else 'gen', name, 'REGRESSED', 'cannot judge: %s: %s' % (type(ex).__name__, ex))
+
+
 def main():
     os.chdir(ROOT)
     os.makedirs(WORK, exist_ok=True)
@@ -1672,16 +1723,11 @@ def main():
             jobs += [(jvt_case, (v, sec)) for v in vecs]
     if 'gen' in SECTIONS:
         jobs += [(gen_case, (c,)) for c in GEN_CASES]
-    def run(j):
-        # a case that raises cannot be judged: it is REGRESSED with the exception, and the run goes on
-        try:
-            return j[0](*j[1])
-        except Exception as ex:   # noqa: BLE001 — the harness reports, never hides, a broken case
-            name = j[1][0].name if hasattr(j[1][0], 'name') else j[1][0][0]
-            sec = j[1][1] if len(j[1]) > 1 else 'gen'
-            return (sec, name, 'REGRESSED', 'cannot judge: %s: %s' % (type(ex).__name__, ex))
-    with ThreadPoolExecutor(max_workers=JOBS) as ex:
-        results = list(ex.map(run, jobs))
+    # worker PROCESSES, forked once the job list is made (a job's lambda guard does not pickle: each gets an index).
+    # With threads every trace was compared under one interpreter lock, most of the gate's time (0.9.3)
+    JOB_LIST.extend(jobs)
+    with ProcessPoolExecutor(max_workers=JOBS, mp_context=multiprocessing.get_context('fork')) as ex:
+        results = list(ex.map(run_job, range(len(jobs))))
     counts = {'MATCHED': 0, 'REGRESSED': 0, 'SKIPPED': 0}
     for res in results:
         if res is None:

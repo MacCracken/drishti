@@ -45,6 +45,7 @@ var Cfg_SpsScaling = 0; # High SPS: seq_scaling_matrix_present_flag 1, every lis
 var Cfg_DepthL = 0;     # High SPS: bit_depth_luma_minus8
 var Cfg_DepthC = 0;     # High SPS: bit_depth_chroma_minus8
 var Cfg_Bfp = 0;        # PPS: bottom_field_pic_order_in_frame_present_flag
+var Cfg_PpsFmo = 0;     # PPS: two slice groups, dispersed (slice_group_map_type 1): refused, fmo
 var Cfg_PpsScaling = 0; # PPS: the High tail with pic_scaling_matrix_present_flag 1
 var Cfg_PpsId = 0;      # PPS: pic_parameter_set_id
 var Cfg_Refs = 1;       # max_num_ref_frames
@@ -110,7 +111,7 @@ fn fx_defaults(): i64 {
     Cfg_P1T2B = 0; Cfg_P1N = 0; Cfg_P1O0 = 0; Cfg_P1O1 = 0; Cfg_Wm1 = 1; Cfg_Hm1 = 0; Cfg_Gaps = 0; Cfg_Crop = 0;
     Cfg_CropL = 0; Cfg_CropR = 0; Cfg_CropT = 0; Cfg_CropB = 0; Cfg_MaxDec = 0 - 1; Cfg_Bfp = 0; Cfg_PpsScaling = 0;
     Cfg_PpsId = 0; Sl_Pps = 0; Cfg_Fmbs = 1; Cfg_Refs = 1; Cfg_Wp = 0; Cfg_Cip = 0; Sl_PData = 0; Sl_PRef = 0;
-    Cfg_Wbi = 0;
+    Cfg_Wbi = 0; Cfg_PpsFmo = 0;
     Sl_WpLd = 0; Sl_WpCd = 0; Sl_WpLf = 0; Sl_WpLw = 0; Sl_WpLo = 0; Sl_WpCf = 0;
     Sl_WpCbw = 0; Sl_WpCbo = 0; Sl_WpCrw = 0; Sl_WpCro = 0;
     Sl_AlphaDiv2 = 0; Sl_BetaDiv2 = 0;
@@ -192,7 +193,8 @@ fn fx_pps(out_len): i64 {
     dr_ue_write(bw, 0);                   # seq_parameter_set_id
     dr_bw_put_bit(bw, 0);                 # entropy_coding_mode_flag: CAVLC
     dr_bw_put_bit(bw, Cfg_Bfp);           # bottom_field_pic_order_in_frame_present_flag
-    dr_ue_write(bw, 0);                   # num_slice_groups_minus1
+    dr_ue_write(bw, Cfg_PpsFmo);          # num_slice_groups_minus1
+    if (Cfg_PpsFmo) { dr_ue_write(bw, 1); }   # slice_group_map_type 1: no further field
     dr_ue_write(bw, 0);                   # num_ref_idx_l0_default_active_minus1
     dr_ue_write(bw, 0);                   # num_ref_idx_l1_default_active_minus1
     dr_bw_put_bit(bw, Cfg_Wp);            # weighted_pred_flag
@@ -1034,25 +1036,73 @@ fn test_dec_refusals() {
     assert_eq(load64(rec + H264_MB_DB_IDC), 0, "the record's disable_deblocking_filter_idc 0");
     assert_eq(load64(rec + H264_MB_DB_OFFA), 6, "FilterOffsetA 6");
     assert_eq(load64(rec + H264_MB_DB_OFFB), 0 - 4, "FilterOffsetB -4");
-    # a scaling matrix (the PPS's High tail): 0.9.3
+    # two slice groups: refused
+    fx_defaults();
+    Cfg_PpsFmo = 1;
+    d = fx_dec();
+    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "two slice groups: refused");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_FMO, "as fmo");
+    return 0;
+}
+
+# The scaling lists reach the samples (0.9.3), from the SPS and from the PPS, every list absent: fall-back rule set A
+# both times (7.4.2.2: the PPS's without sequence-level lists), so Cb's and Cr's Default_4x4_Intra. Every macroblock
+# codes a chroma DC level of +1: at QPY 26, QP'C 26, f = 1 everywhere and dcC = ( ( w * 13 ) << 4 ) >> 5, 104 for the
+# flat w 16 and 39 for Default_4x4_Intra[ 0 ] 6; ( dcC + 32 ) >> 6 is 2 and 1, beside macroblock 0's DC prediction of
+# 128. A picture after it on a flat PPS is flat again.
+fn fx_scaled(sps, pps): i64 {
+    fx_defaults();
+    Sl_ChromaDc = 1;
+    if (sps) { Cfg_Profile = 100; Cfg_SpsScaling = 1; }
+    Cfg_PpsScaling = pps;
+    var d = fx_dec();
+    if (fx_push_slice(d) != DR_OK) { return 0 - 1; }
+    if (sps == 0) {
+        Cfg_PpsId = 1; Cfg_PpsScaling = 1 - pps;   # the next picture on a PPS of the other kind
+        fx_push_pps(d);
+        Sl_Pps = 1; Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 4;
+        if (fx_push_slice(d) != DR_OK) { return 0 - 2; }
+    }
+    if (h264_decoder_flush(d) != DR_OK) { return 0 - 3; }
+    var v = 0;
+    var f = h264_decoder_output(d);
+    while (f != 0) {
+        v = (v * 1000000) + (dr_frame_get(f, 1, 0, 0) * 1000) + dr_frame_get(f, 2, 7, 7);
+        f = h264_decoder_output(d);
+    }
+    return v;
+}
+fn test_dec_scaling() {
+    assert_eq(fx_scaled(0, 0), 130130129129, "flat, then a PPS's lists: 130, then 129");
+    assert_eq(fx_scaled(0, 1), 129129130130, "a PPS's lists, then flat: 129, then 130");
+    assert_eq(fx_scaled(1, 0), 129129, "the SPS's lists");
+    assert_eq(fx_scaled(1, 1), 129129, "both: rule set B, the SPS's lists again");
+    # out of memory for the level scales: the decoder says so, and the picture is dropped
     fx_defaults();
     Cfg_PpsScaling = 1;
-    d = fx_dec();
-    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "a scaling matrix: refused");
-    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "scaling matrix: not-yet");
+    var d = fx_dec();
+    var pic = h264_decoder_pic(d);
+    assert_eq(load64(pic + H264_PIC_LSBUF), 0, "no buffer until a picture needs one");
+    dr_alloc_fail_at(1);
+    var rc = h264_rc_set_scale(pic, h264_ps_store_sps(h264_decoder_ps(d), 0), h264_ps_store_pps(h264_decoder_ps(d), 0));
+    dr_alloc_fail_at(0);
+    assert_eq(rc, DR_ERR_OOM, "DR_ERR_OOM");
+    assert_eq(h264_rc_scales(pic), H264_RC_TAB + H264_RC_FLAT, "the flat scales stay");
+    assert_eq(fx_push_slice(d), DR_OK, "a later picture builds them");
+    assert_gt(load64(pic + H264_PIC_LSBUF), 0, "in the picture's buffer");
     return 0;
 }
 
 # Where a stopped decode leaves its pictures (h264_dpb_flush_stopped): only those shown before the picture it stopped
 # at are released. Each case: an IDR picture (POC 0) and a second picture (POC 8) wait, then a picture the decoder
-# refuses (a scaling matrix in PPS 1: 0.9.3); MaxPicOrderCntLsb 16, so after prev (0, 8) every lsb is its own POC.
+# refuses (two slice groups in PPS 1); MaxPicOrderCntLsb 16, so after prev (0, 8) every lsb is its own POC.
 fn fx_stop_case(lsb, idr, noout, mmco5): i64 {
     fx_defaults();
     var d = fx_dec();
     fx_push_slice(d);
     Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 8;
     fx_push_slice(d);
-    Cfg_PpsId = 1; Cfg_PpsScaling = 1;
+    Cfg_PpsId = 1; Cfg_PpsFmo = 1;
     fx_push_pps(d);
     Sl_Pps = 1; Sl_Fn = 2; Sl_Lsb = lsb; Sl_Idr = idr; Sl_NoOut = noout; Sl_Mmco5 = mmco5;
     if (idr) { Sl_Fn = 0; Sl_IdrId = 1; }
@@ -1078,7 +1128,7 @@ fn test_dec_stop() {
     fx_defaults();
     var d = fx_dec();
     fx_push_slice(d);
-    Cfg_PpsId = 1; Cfg_PpsScaling = 1;
+    Cfg_PpsId = 1; Cfg_PpsFmo = 1;
     fx_push_pps(d);
     Sl_Pps = 1; Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 12;
     assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "the leading picture refused");
@@ -1255,7 +1305,7 @@ fn test_dec_frames_kept() {
     d = fx_dec();
     Sl_Pcm = 5;
     fx_push_slice(d);
-    Cfg_PpsId = 1; Cfg_PpsScaling = 1;
+    Cfg_PpsId = 1; Cfg_PpsFmo = 1;
     fx_push_pps(d);
     Sl_Pps = 1; Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2; Sl_Pcm = 0 - 1;
     assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "the parsed picture refused");
@@ -1340,7 +1390,7 @@ fn fx_stop_sound(reorder, maxdec, sound): i64 {
     fx_push_slice(d);
     Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 8;
     fx_push_slice(d);
-    Cfg_PpsId = 1; Cfg_PpsScaling = 1;
+    Cfg_PpsId = 1; Cfg_PpsFmo = 1;
     fx_push_pps(d);
     Sl_Pps = 1; Sl_Fn = 2; Sl_Lsb = 12;
     if (fx_push_slice(d) != DR_ERR_UNSUPPORTED) { return 0 - 1; }
@@ -2482,16 +2532,10 @@ fn test_dec_no_ref() {
 
 # The parsing review's witnesses: refusals nothing else pins, and a parse before a refusal
 fn test_dec_parse_review() {
-    # a scaling matrix in the SPS (fall-back rule A: the default matrices) is refused like one in the PPS (0.9.3)
-    fx_defaults();
-    Cfg_Profile = 100; Cfg_SpsScaling = 1;
-    var d = fx_dec();
-    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "an SPS scaling matrix: refused");
-    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "as not-yet");
     # each half of the bit-depth test refuses alone (High 10: luma 10 bits, chroma 8; then the reverse)
     fx_defaults();
     Cfg_Profile = 110; Cfg_DepthL = 2;
-    d = fx_dec();
+    var d = fx_dec();
     fx_push_slice(d);
     assert_eq(h264_decoder_refusal(d), H264_REFUSE_BIT_DEPTH, "10-bit luma, 8-bit chroma: bit-depth");
     fx_defaults();
@@ -2499,12 +2543,11 @@ fn test_dec_parse_review() {
     d = fx_dec();
     fx_push_slice(d);
     assert_eq(h264_decoder_refusal(d), H264_REFUSE_BIT_DEPTH, "8-bit luma, 10-bit chroma: bit-depth");
-    # a not-yet slice in scope with CAVLC and the 4x4 transform has its data parsed before the refusal: malformed
-    # data under a scaling-matrix PPS fails as the data's error, not as a refusal
+    # malformed data under a scaling-matrix PPS fails as the data's error
     fx_defaults();
     Cfg_PpsScaling = 1; Sl_Junk = 1;
     d = fx_dec();
-    assert_eq(fx_push_slice(d), DR_ERR_BAD_VLC, "malformed data under a not-yet slice fails");
+    assert_eq(fx_push_slice(d), DR_ERR_BAD_VLC, "malformed slice data fails");
     assert_eq(h264_decoder_refusal(d), H264_REFUSE_NONE, "and is no refusal");
     # 7.4.1.2.4: nal_ref_idc going from 0 to non-zero starts a new picture as surely as the reverse. POC type 2: IDR
     # (POC 0), a non-reference picture frame_num 1 (2 * 1 - 1 = 1), then a reference picture frame_num 1 (2 * 1 = 2):
@@ -3934,25 +3977,23 @@ fn test_dec_b_sub_mb_type_13() {
     return 0;
 }
 
-# A slice parsed but not decoded (0.9.2 bite 4) parses without lists or a co-located picture. IDR (POC 0), P of
-# P_Skip (POC 4), a temporal B picture between them (POC 2: list 1 the P picture, decoded), then a B picture on a
-# scaling-matrix PPS (0.9.3: parsed, refused). The picture record still held list 1 and the co-located motion
-# of the B before it, and its direct macroblocks were derived from them: the P picture's blocks name the IDR
-# picture, which the new picture's empty list 0 lacked — BAD_REF, where the stream is to be refused not-yet
-fn test_dec_parse_only_no_lists() {
+# A picture begins without reference lists, a co-located picture or level scales (h264_pic_begin): what parses without
+# a decoder (the conformance driver's trace mode) must not derive direct motion from the picture before it, as a slice
+# only parsed once did (0.9.2 bite 4: a temporal B picture's list 1 and kept motion, stale in the record).
+fn test_dec_begin_clears() {
     fx_defaults();
-    Cfg_Refs = 2;   # (one would drop the IDR picture at the P's marking: then no list 0 could hold what P names)
-    var d = fx_dec();
-    assert_eq(fx_push_slice(d), DR_OK, "the IDR picture");
-    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 4; Sl_P = 1;
-    assert_eq(fx_push_slice(d), DR_OK, "a P picture of P_Skip, POC 4");
-    Sl_P = 0; Sl_B = 1; Sl_BSpatial = 0; Sl_Fn = 2; Sl_Lsb = 2; Sl_Ref = 0;
-    assert_eq(fx_push_slice(d), DR_OK, "a temporal B picture between them, decoded");
-    Cfg_PpsId = 1; Cfg_PpsScaling = 1;
-    fx_push_pps(d);
-    Sl_Pps = 1; Sl_Lsb = 6;
-    assert_eq(fx_push_slice(d), DR_ERR_UNSUPPORTED, "a temporal B picture on a scaling matrix: refused");
-    assert_eq(h264_decoder_refusal(d), H264_REFUSE_NOT_YET, "not-yet, not a reference error");
+    var pic = h264_pic_new();
+    var one = alloc(H264_REF_ENT);
+    h264_pic_set_refs(pic, one, 1);
+    h264_pic_set_refs1(pic, one, 1);
+    h264_pic_set_frame(pic, one, 0, 0);
+    store64(pic + H264_PIC_LS, one);
+    assert_eq(h264_pic_begin(pic, fx_sps_store()), DR_OK, "a picture begins");
+    assert_eq(load64(pic + H264_PIC_REFS), 0, "no RefPicList0");
+    assert_eq(load64(pic + H264_PIC_REFS1), 0, "no RefPicList1");
+    assert_eq(load64(pic + H264_PIC_NREFS1), 0, "of no entries");
+    assert_eq(h264_pic_frame(pic), 0, "no frame");
+    assert_eq(load64(pic + H264_PIC_LS), 0, "the flat level scales");
     return 0;
 }
 
@@ -5283,6 +5324,154 @@ fn test_dec_review_streams() {
     return 0;
 }
 
+# High streams (0.9.3), decoded whole: x264 r3222 over ffmpeg's testsrc2, their SEI units dropped, each kept because two
+# decoders drishti had no hand in agree on it byte for byte — ffmpeg (one thread) and openh264, or for B pictures
+# GStreamer's Vulkan decoder. Between them: Intra_8x8 and the 8x8 transform in I, P and B macroblocks, beside 4x4
+# ones, under CAVLC and CABAC; direct prediction both ways; the JVT scaling matrices and lists of their own. The
+# corpus (make conformance-h264: 22 JVT vectors) is not in CI: this is.
+fn test_dec_high_streams() {
+    var b = 0;
+    # high-cavlc-p: 4 frames of 48 x 32, --profile high --no-cabac --bframes 0 --keyint 60 --qp 27 --ref 2
+    #   --partitions all --cqm jvt
+    b = fx_buf(723);
+    fx_hx(b, "0000016764000aacb66b42000003000200000300651e244dc000000168cac52cc00b0000016588843fa21115");
+    fx_hx(b, "706042fc0429844000104dad430446148010bccd10a1500ad015ffe0e8008000407997bc1499635540036ff0");
+    fx_hx(b, "1444d1143c0ab011dfe38fc52748790e31d7fd82fb8d401381affb6ad4c2629c050cd5eaccc3621c043f57a8");
+    fx_hx(b, "7a44a183ad5fdf287346b183285ff7c0800040f800040f800040380a840007000040ec000c034005562463a0");
+    fx_hx(b, "0830f17c80cb2a77c1f9072b7ffe8c5c40a51b530043c50b605a807e500146d4e77ac10863ffbf18053942dd");
+    fx_hx(b, "0da98630006036103c28505447c8e96b6631414c1c040004010c8e02000200867382a659b00c9dfe0cf0993c");
+    fx_hx(b, "266001cbcc791a1500ed7ffa756247283d57866564321eabd23a4a8c0196fdf1925918341d415f9208c21155");
+    fx_hx(b, "e95e30321850caaf3098f10a11075483191ac301197ef8100008158000806000081b80d0401030801c103e80");
+    fx_hx(b, "181eec0dc0e95cc006e0783035158fdf730d46cf2034bc37efa2d914ae30bc81a8fb0330cf63b61bf7d9b294");
+    fx_hx(b, "c2f21ff7c18c007640180a4048718f8d9b93a273780e0740008c8e800119de4c918aba83a9ffedca668851d0");
+    fx_hx(b, "1d6fff0e08006323820018ce704932c7c3a3bfc1ca68c1314e03d57a578c1b10e03557a41c8894302aefdf24");
+    fx_hx(b, "18c8d63022afdf2756133940f55e1994c4e416abd23a4943054dfbe324989c541d410001e09a001e1000080e");
+    fx_hx(b, "0050001036f3481de0030da986d765002707980ae204ab1b53c2b4d48169c7fdf2af0041a54c3501d629c00b");
+    fx_hx(b, "c0f30db1d836a787c69ec0fdc13f7d0007c21f82c9e0002005fc40003e00020791000040f000041564c41dcf");
+    fx_hx(b, "2a20ee640461d73c38461d733e58000849001784000610000409c01c1200020320002019c232c000408c000f");
+    fx_hx(b, "c2020002008783820003600a000e76000001419a3b1e78000001419a57e10c994c3cf0000001419a77e10c99");
+    fx_hx(b, "4c3cf0");
+    fx_review_case(b, 707, 9216, 532567328, "high-cavlc-p");
+    # high-cabac-b: 4 frames of 80 x 64, --profile high --bframes 2 --b-adapt 0 --keyint 60 --qp 32 --ref 2
+    #   --partitions all --direct spatial --weightp 0
+    b = fx_buf(1515);
+    fx_hx(b, "0000016764000aacd9452684000003000400000300ca3c48965800000168eaa192c8b000000165888400ffcc");
+    fx_hx(b, "ff9e8b49437f09988854a1eaac3251f2f08b4b08dda7e7db83ea329bd08460adff888775935c2f953343655f");
+    fx_hx(b, "e6103fd6bbb558387000cc0feff34c82ec2da0b54f39b53bda8833d0f1ef1eba2a65f68ff053d69ba57406af");
+    fx_hx(b, "ea7a3fc1d9f38dc5d947b1281424c4159d3b7fdb0d5cc9c7773a89c04e600825d247dabe01a6ccb97f44a566");
+    fx_hx(b, "2ddf7cdfe63d7298f1d8c34dd01873d627cd6177d89c64ee459e1e790cd0c204af0a050700dd63c2dcb731ea");
+    fx_hx(b, "7db352e568778b48339b913df2261d4ea4914a5de3c9cdec4f5cf404339d4a649cda0a03385a4dadf9d1bff1");
+    fx_hx(b, "948ccd6a75ba513125ab88ed8b3afde55c414949492a6957788753a0496dbb76bac120476eb5d046ee9d80b1");
+    fx_hx(b, "d9b5472025b8cd07a14292b570931a3a05bf85c3b32fae45752354bffaad4318d77a2232d52b8697d0ef6fe4");
+    fx_hx(b, "ba0acd8a4c33c83680ecec5e2fa2519bce25becc3d6966d1b41c160596e21b3926bb7b73f7352275fadfa639");
+    fx_hx(b, "1c699f8ff7d7c05b379237f0d6936d88abc63677533eba0f4819416df429c94cba92b16d6af6cb7906b9f4fe");
+    fx_hx(b, "cc93a6b1e7c57fec64ff8116baff8068954dabeafb1a810c4b8e20c071c1863de33ee38e5591831c7bf31b41");
+    fx_hx(b, "0d1e2e712f909e66cf332662b28fc44fe74a49443ff9f9e5d43e06eb5f6006a325e2c11f4c1105176d403397");
+    fx_hx(b, "bd9f4b3d806c4d24d633d8ae82e919a51f1d1965862ed8e3f74c1199bf3a1cc665b1675b7d268a5e295828bc");
+    fx_hx(b, "c08fa2447e0ed95115cfc8d3b87ea1420a1f32f1041e0fdf3fd1cd73e8187bf027b9199b150237b2f932dafc");
+    fx_hx(b, "6f9657298437e28b4092a832b0470bdd8cf5b69b57924caab2439eef9b5a44b2a65dc2c7dc34046078d48850");
+    fx_hx(b, "74c8947a4730eae25e6f28ba63e3f305db35c854df684acaf913c6afd1be6be76cb2040972ecbf11e8ff5fd3");
+    fx_hx(b, "e028a38a12549bb31f270b8f175715b5bafccb406dc9f3a8b7b85aae83fe343d39aa42291f7b9c91cfd75756");
+    fx_hx(b, "4cc37a1a51d5cf36418ece982f6ad534dd9daa0a3d344e52e96058212f56b1cd1a94618a4b9b1ad6edb193ad");
+    fx_hx(b, "bd32d82fca649ef11c1b2639fefa9339c4b5d1cb2ede23b1358a245f34db85bff2404e75c86edfcbdded3bd2");
+    fx_hx(b, "c6c6808bc1fdf1095cf975e14d0aba751c2883eb92566a06bc6ece08b9ab9d6412031e6d7f020075fbe25513");
+    fx_hx(b, "76ccc8d113081e6a320088307229376834ec35a7911e9762e730c9a4c01d380fbf9e2c87d5dba00c5de3e3b2");
+    fx_hx(b, "2ef007dcbe69d184f3f83d7ee19ba98a4fa053d8883a3345b05200cf1906d11406f319562985129cc3220cb4");
+    fx_hx(b, "252bceabf3eaf03ad22bc34b27cc1ddd7fb3bab807fda87a5ac184528f97416f161d14916b6df2a3558a9af8");
+    fx_hx(b, "39df137a7366010ecb79de11ce8620cb7d3409211b37a57f8e91536b37d4a97fff5df3114e00498d7cc93536");
+    fx_hx(b, "e8480fdf460e04ef1ca41e0f7185495a1f16e73e38877d0043958e1ad1cf2650c600d0d59facfd2e79629d77");
+    fx_hx(b, "c1478abf82d7bcef2cdcad62e075e3c2934ff1278d0d9000f1dca99f8eb1a00e8fd60234ba578869b930b27c");
+    fx_hx(b, "87670d806001ac41000001419a2367ffca7075809e29dc5b015a97fca0b6d016a9efd367fe54edf90e5bb8c3");
+    fx_hx(b, "a4f637109e9bfbf1f891af3d6b749f2c3cbcf6fe5ef6d003a4662e7a0a6c7804dbaadc06f85324ea8b8a2d19");
+    fx_hx(b, "0ba4f466c5b9270f6354ee7caed19f089e13474d7f8e3588865b47852a1ac2110ea0d1ffa355e4eb5e62051b");
+    fx_hx(b, "133b743baaaac51e074431f16ed7846afe59444535d0931cb15e7145aaf99828c2d33f852703f2d334b7e334");
+    fx_hx(b, "5795dffda83d8add98fa0522290d45fa15e221123fa5c092f31179b7a78ca47e9b4ae41cab0ecedde376b4fd");
+    fx_hx(b, "48e5715c000001419e4178aff86ae74d97646fc0b332a88f6c931ab803a51178bd6249cbf6894686b07590d2");
+    fx_hx(b, "291cf328dcc7381aafc1000001019e62449ffeed82df2c47f617aa36ed1d46e47d5037db717e273fabbc8635");
+    fx_hx(b, "9f9d46fc809334c0cbfa2dcb47278657e974fd93de93c416ccb7d7bee370b520ea2e16b9546823c67e545030");
+    fx_hx(b, "0a466e");
+    fx_review_case(b, 1499, 30720, 1218366697, "high-cabac-b");
+    # high-cabac-i-own: 2 frames of 48 x 32, --profile high --keyint 1 --qp 24 --cqm4 10,12..40 --cqm8 9,10..72
+    b = fx_buf(1563);
+    fx_hx(b, "0000016764100aacb9ad08000003000800000301942000000168ee0b2ce420c080d1a4183061068d080c2121");
+    fx_hx(b, "0604068d20c18308346840610a438203c7a1c38704078f1e3d0e1c3870e080f1e3c78f1e870e1c3870e1c878");
+    fx_hx(b, "f1e3c78f080e1c3870e43c78f1e101c38721e3c2039521c101e3d0e1c38203c78f1e870e1c38704078f1e3c7");
+    fx_hx(b, "8f43870e1c3870e43c78f1e3c784070e1c38721e3c78f080e1c390f1e101c8b00000016588843f635372df56");
+    fx_hx(b, "396942e09c4a09609867fa3bfb0eadfe3ffac51a1d1f359358f62881944d784a4ec108caeea9f04eed9fc910");
+    fx_hx(b, "dc182effd42ec91bbe456a432deaa5a521efb8aa3198b9153e15313c212e1b5ba0fe6057fb7bc4aefe1b2c4f");
+    fx_hx(b, "776dc06903c4e40bab86cf87115b23ab6c6fc6799197ac96d354e07a41822f9f1c3ed8271dad8588e6764e66");
+    fx_hx(b, "b74d8b39cc8ef19e054aca4a75ce4901537840a98a2d5c36da8aa0e238a322f8d54aa632600f30c5957b29f5");
+    fx_hx(b, "8a7a9c4aa9f481f39de6030f280dc1a7137977cb7d866ceeb6cf69506eb868f527b8696868033f90ff9ffabf");
+    fx_hx(b, "7cb5f35c0a1f7b939afa4f963fad8b4413a45ada87963ddb622e18c6262b0a2883af5b66a35ee97f901dd41c");
+    fx_hx(b, "a1594651ec53b938f89a293eac797c4597f70c8e6bce07d59afc9a93c60761d4e1f32de0cd0942a6979071b9");
+    fx_hx(b, "0ea2ea3f52efda7957bb797ab0683c84ebf623976611ab2f218e6a3b090acb363d4a9f440877956491d38fb5");
+    fx_hx(b, "3bca8b93e11e792e03170f958f631984fc71345261f3b49c10aaeda652a0befbfe74bb48747d2351b2cc68ad");
+    fx_hx(b, "e4fe888cb6cfd1fa9fec01a7aef6581afcdba0401e158317a0cda9083b4e9b4450b22a93df10625d46b0ddf5");
+    fx_hx(b, "db47dc11cb8fd43791ca247fa5769c220108b8b27425e12e8aba0ca89067492363d7f631a12092e9e543a7c9");
+    fx_hx(b, "173edb997419fa8aaae9ad0c7df51429ba5019e4c54927b7b73cf88503351dc856e58efa1fa7d1cf2c5a71a8");
+    fx_hx(b, "e0d1c734077e1a290377f79a600983395178ff0bc67c484e0f43b86bc825b862feed39c4951a6f192cffc0a4");
+    fx_hx(b, "4f210e43251471f4eabecca606c73284bdd1d49e53573a47f10000016764100aacb9ad080000030008000003");
+    fx_hx(b, "01942000000168ee0b2ce420c080d1a4183061068d080c21210604068d20c18308346840610a438203c7a1c3");
+    fx_hx(b, "8704078f1e3d0e1c3870e080f1e3c78f1e870e1c3870e1c878f1e3c78f080e1c3870e43c78f1e101c38721e3");
+    fx_hx(b, "c2039521c101e3d0e1c38203c78f1e870e1c38704078f1e3c78f43870e1c3870e43c78f1e3c784070e1c3872");
+    fx_hx(b, "1e3c78f080e1c390f1e101c8b00000016588820fff635372df56396942e09c4a09609867fa3bfb0eadfe3ffa");
+    fx_hx(b, "c51a1d1f359358f62881944d784a4ec108caeea9f04eed9fc910dc182effd42ec91bbe456a432deaa5a521ef");
+    fx_hx(b, "b8aa3198b9153e15313c212e1b5ba0fe6057fb7bc4aefe1b2c4f776dc06903c4e40bab86cf87115b23ab6c6f");
+    fx_hx(b, "c6799197ac96d354e07a41822f9f1c3ed8271dad8588e6764e66b74d8b39cc8ef19e054aca4a75ce49015378");
+    fx_hx(b, "40a98a2d5c36da8aa0e238a322f8d54aa632600f30c5957b29f58a7a9c4aa9f481f39de6030f280dc1a71379");
+    fx_hx(b, "77cb7d866ceeb6cf69506eb868f527b8696868033f90ff9ffabf7cb5f35c0a1f7b939afa4f963fad8b4413a4");
+    fx_hx(b, "5ada87963ddb622e18c6262b0a2883af5b66a35ee97f901dd41ca1594651ec53b938f89a293eac797c4597f7");
+    fx_hx(b, "0c8e6bce07d59afc9a93c60761d4e1f32de0cd0942a6979071b90ea2ea3f52efda7957bb797ab0683c84ebf6");
+    fx_hx(b, "23976611ab2f218e6a3b090acb363d4a9f440877956491d38fb53bca8b93e11e792e03170f958f631984fc71");
+    fx_hx(b, "345261f3b49c10aaeda652a0befbfe74bb48747d2351b2cc68ade4fe888cb6cfd1fa9fec01a7aef6581afcdb");
+    fx_hx(b, "a0401e158317a0cda9083b4e9b4450b22a93df10625d46b0ddf5db47dc11cb8fd43791ca247fa5769c220108");
+    fx_hx(b, "b8b27425e12e8aba0ca89067492363d7f631a12092e9e543a7c9173edb997419fa8aaae9ad0c7df51429ba50");
+    fx_hx(b, "19e4c54927b7b73cf88503351dc856e58efa1fa7d1cf2c5a71a8e0d1c734077e1a290377f79a600983395178");
+    fx_hx(b, "ff0bc67c484e0f43b86bc825b862feed39c4951a6f192cffc0a44f210e43251471f4eabecca606c73284bdd1");
+    fx_hx(b, "d49e53573a47f0");
+    fx_review_case(b, 1547, 4608, 1036053324, "high-cabac-i-own");
+    # high-cavlc-b: 4 frames of 80 x 64, --profile high --no-cabac --bframes 2 --b-adapt 0 --keyint 60 --qp 33
+    #   --direct temporal --weightp 0 --cqm jvt
+    b = fx_buf(1526);
+    fx_hx(b, "0000016764000aacd9452684000003000400000300ca3c48965800000168cba1d2cc00b000000165888400fe");
+    fx_hx(b, "884455c1810bf0368000409fb623b29009792701a8097d8bc062430434d8cf000bffa031ea60d425fc2cc61c");
+    fx_hx(b, "e3200bfb5190685c4979b3dd33031a3cf2a4c11e3cfccc1a9d9ed8f330b151be810000804000080400a3e100");
+    fx_hx(b, "207e000c006732380421e2f81a81342839e254a1a2a04c6bd042c68c4c8279252409bf1fa27d234a11511184");
+    fx_hx(b, "185d813bbb2c6467f011f5f0680400cca021e9c1f0d7d9ee9b0668f36968c028f37a7867bd6f3d330683a862");
+    fx_hx(b, "ab383d34a90c320b4f6c984883aa7be2609dfde822a308001314f3805eec4c09db621547fbf23af237d8e373");
+    fx_hx(b, "601e1cf2de31f6a3cef849f7277ac906ffef2115089810fb0fe3233f823e831e9c1f0d7d81e00020a39836d4");
+    fx_hx(b, "d679c77faf7ba6c1923cf2a4c11e3d3ccc39f36da7ccc298adb68a4918c2d53c2ae8c451a9e9f1a1f0b6f367");
+    fx_hx(b, "4ad30c741d4100008018003000d05040002e08d9013cb014f68800b81c6b531ae799f50a4a5fdf1d5a4ea836");
+    fx_hx(b, "c8d93d0d73333be24fb908e22aeed4722f80b24186aa804bd27037012fb754322b7b821fc12f49c0d41afb0a");
+    fx_hx(b, "7298e4bfd673a62043be76b9308541d514d1302cead3d0ae418fa8d8288c043d3cfccc1a9d9ed8f330482a37");
+    fx_hx(b, "d024100807840020c163cef7900267447b0050533f78ec097f714f2141a2a32f2e07efc480925ceb65cdef70");
+    fx_hx(b, "2db67eb2e508a808ff634f0681003320c8adee10feff0031e4e0d412fb47428cc066a7be79a606b5b7c6b28c");
+    fx_hx(b, "c28f5a8510c1aab4191afd22d1dc5855d582e50400048000401c200fc9302b9f250b6d8187d48963fff2fada");
+    fx_hx(b, "35417afc13058b81aea4c3c8c01fb23a9f60116faf5e64fc3f5fa0008880843ec77c59e0033ce07e975e14c0");
+    fx_hx(b, "3000100c070002400f780618b0700c1903f401b71b0b94005ae5c047afe877cf1d5effe2801848bb040105a5");
+    fx_hx(b, "f1ebf354b6e58df062faffc7e86ff9d6c7dde2bda50d001800121200545ef5e4ea8e3ffc2a2d86586f8447fe");
+    fx_hx(b, "23a1d3c6c212d283cff3c9ebcae10454504054a00d77e7876f48ef8e417af65ba2203f8623061d79e3f16832");
+    fx_hx(b, "f06000781c2218020300b87eb16fe1260c2b1a65048e8707418601f0d8ee03cc82e24b2f01931821ade10800");
+    fx_hx(b, "260014204001580020cccac252d895c25dc009ed103e2e028be94cd0d8210c7b840471972c0300861df92597");
+    fx_hx(b, "c180200664580013fce1000080b8802854200010093818f28214b07e6054f9e16088c496048c591f6b2c8006");
+    fx_hx(b, "c500c21ff05f059003e2c63a2cd570800040a0000408c000404c058200413a888c6961d10597faed5ec0300f");
+    fx_hx(b, "0c50ef0148dc25560e921f0e8596881ee1000810a0d080004018000400c02c049d51274188ae600607e4998e");
+    fx_hx(b, "87c86e9e408205b98bac020121c22a4f074167c40e1fcc50001024be20001220423968ac1000218142a10100");
+    fx_hx(b, "041b80bdd8152b870b720e083952dd0a856d0229b0060082bb500cea175a8c38774ce283edfe01fb0497bc20");
+    fx_hx(b, "00101000181a7c2000101c000100001e3a9d314e28e5ff35a1c3ff60aa2000150d1000040980004046c6c907");
+    fx_hx(b, "718ca90773c802050eb90e040a1d72000001419a2367f8d564fc238fe5b3e6bf17c20002a14b684131180080");
+    fx_hx(b, "34c79c5681eea2770a6f4500223a130c3710feaf65fc4f0b8f0e604658d2e30dacec94e6a3892402201ff86c");
+    fx_hx(b, "9d597f0b7c12e2fbade7471f567094348871e7c09fc790abff935aebd5b58442fac6439ba96b44113320adae");
+    fx_hx(b, "07e77388163c388a0e2838401394c10011dacf120058e0e80262fc348938b261046abc2ecbfcbe0863a13850");
+    fx_hx(b, "221f6e230e0594d2f6fd18ff0097adc26663440b1e0bfd54b485a785fc641895f8244ec006bf9e8dbeb61d63");
+    fx_hx(b, "61aea5ad104246410a6a1ecee788163f0d22838a0e10026390200119acc48016383a0098dbc295ec00000141");
+    fx_hx(b, "9e41385eb917309c23e7e403f03c95ce07915c9b19c584f824def6313103020a64c5ff3c0580b8792b9e1e45");
+    fx_hx(b, "73b5e0000001019e626a13e78b9c404dd86820df1a48778405e1f7d1e45e65fa9501f6c2fdca1b783af72fd9");
+    fx_hx(b, "004da7befff5fa804804b31c2380");
+    fx_review_case(b, 1510, 30720, 154566643, "high-cavlc-b");
+    return 0;
+}
+
 fn test_dec_x264() {
     fx_x264_data();
     assert_eq(load64(Fx_Stream + 8), 1461, "the stream: 1461 bytes");
@@ -5378,6 +5567,7 @@ fn main() {
     test_dec_chroma_offsets();
     test_dec_neighbours();
     test_dec_x264();
+    test_dec_high_streams();
     test_dec_review_streams();
     test_dec_cabac_streams();
     test_dec_cabac_crafted();
@@ -5393,7 +5583,8 @@ fn main() {
     test_dec_b_implicit_bottom_poc();
     test_dec_pcm_align_one();
     test_dec_p_after_b_resize();
-    test_dec_parse_only_no_lists();
+    test_dec_begin_clears();
+    test_dec_scaling();
     test_dec_b_lists_poc2_gap();
     test_dec_oom();
     return assert_summary();

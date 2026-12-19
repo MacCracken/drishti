@@ -63,8 +63,8 @@ with their modifications), picture order count of all three types, C.4's output-
 cropped, through a streaming API (`h264_decoder_push`, `_output`, `_flush`). It is judged by `make conformance-h264`
 against the JVT conformance suite of ITU-T H.264.1 (JM's traces and output), against a spec-literal port and ffmpeg
 for its reference pictures, and against x264 and openh264 encodes where two decoders agree (ffmpeg with openh264, or
-for B pictures with GStreamer's Vulkan decoder); every in-scope stream it cannot finish yet is refused `not-yet` at
-the first slice that needs the 8x8 transform or a scaling matrix (0.9.3). There is no H.264 encoder yet (0.9.4 on).
+for B pictures with GStreamer's Vulkan decoder); every in-scope vector of the suite, High's 8x8 transform and scaling
+matrices included, decodes every frame bit-exact to JM. There is no H.264 encoder yet (0.9.4 on).
 
 **Gates at 0.9.2:** `make test` 69 suites, 44,687 assertions; `make fuzz` 7,442 assertions over six harnesses;
 `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 690 matched / 0 regressed / 0 skipped.

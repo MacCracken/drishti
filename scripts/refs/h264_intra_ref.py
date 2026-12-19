@@ -18,15 +18,22 @@ read from the rendered pages.
            Horizontal, Vertical, Plane)
   8.5.6    the inverse zig-zag scan (Table 8-13, frame macroblocks)
   8.5.8    QPC from qPI (Table 8-15)
-  8.5.9    LevelScale4x4 with flat weightScale4x4 (Flat_4x4_16: no scaling
-           matrices, the only case 0.9.0 reconstructs)
+  8.5.9    LevelScale4x4 with flat weightScale4x4 (Flat_4x4_16) or a scaling
+           list's (0.9.3), LevelScale8x8 (8-316 to 8-318, from the page)
   8.5.10   the Intra_16x16 luma DC transform and scaling
   8.5.11   the 2x2 chroma DC transform and scaling (ChromaArrayType 1)
   8.5.12   scaling (8.5.12.1, with the DC bypass of Intra_16x16 and chroma
            blocks) and the 4x4 inverse transform (8.5.12.2)
+  8.3.2.2  Intra_8x8 sample prediction (0.9.3): the 25 neighbours, the
+           reference sample filtering (8.3.2.2.1) and the nine modes
+  8.5.7    the inverse 8x8 zig-zag scan (Table 8-14)
+  8.5.13   scaling and the 8x8 inverse transform
+  7.4.2.1.1, 7.4.2.2  the scaling lists in force: Table 7-2's fall-back rule
+           sets A and B, Tables 7-3 and 7-4 (Default_*)
 at 8-bit samples (BitDepth 8, QpBdOffset 0), which is all of 0.9.x's scope.
 
   --answers   print the known answers as Cyrius calls (tests/h264_recon.tcyr)
+  --answers-8x8  the High profile's (0.9.3), apart: the ones above never move
   --check     run the port's own consistency checks and exit
 """
 import random
@@ -318,9 +325,12 @@ def normAdjust4x4(m, i, j):   # (8-314)
     return v[m][2]
 
 
-def LevelScale4x4(m, i, j):   # (8-313), weightScale4x4 = Flat_4x4_16
-    weightScale4x4 = 16
-    return weightScale4x4 * normAdjust4x4(m, i, j)
+FLAT4 = [16] * 16   # Flat_4x4_16 (7-8)
+FLAT8 = [16] * 64   # Flat_8x8_16 (7-9)
+
+
+def LevelScale4x4(m, i, j, sl=FLAT4):   # (8-313): weightScale4x4 the scaling list through the inverse zig-zag scan
+    return inverse_scan4x4(sl)[i][j] * normAdjust4x4(m, i, j)
 
 
 # ---------------------------------------------------------------------------
@@ -330,36 +340,36 @@ def matmul(A, B):
     return [[sum(A[i][k] * B[k][j] for k in range(len(B))) for j in range(len(B[0]))] for i in range(len(A))]
 
 
-def luma_dc(c, qP):
+def luma_dc(c, qP, sl=FLAT4):
     A = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]]
     f = matmul(matmul(A, c), A)   # (8-320)
     dcY = [[0] * 4 for _ in range(4)]
     for i in range(4):
         for j in range(4):
             if qP >= 36:
-                dcY[i][j] = (f[i][j] * LevelScale4x4(qP % 6, 0, 0)) << (qP // 6 - 6)   # (8-321)
+                dcY[i][j] = (f[i][j] * LevelScale4x4(qP % 6, 0, 0, sl)) << (qP // 6 - 6)   # (8-321)
             else:
-                dcY[i][j] = (f[i][j] * LevelScale4x4(qP % 6, 0, 0) + (1 << (5 - qP // 6))) >> (6 - qP // 6)   # (8-322)
+                dcY[i][j] = (f[i][j] * LevelScale4x4(qP % 6, 0, 0, sl) + (1 << (5 - qP // 6))) >> (6 - qP // 6)   # (8-322)
     return dcY
 
 
-def chroma_dc(c, qP):
+def chroma_dc(c, qP, sl=FLAT4):
     A = [[1, 1], [1, -1]]
     f = matmul(matmul(A, c), A)   # (8-324)
     # (8-326)
-    return [[((f[i][j] * LevelScale4x4(qP % 6, 0, 0)) << (qP // 6)) >> 5 for j in range(2)] for i in range(2)]
+    return [[((f[i][j] * LevelScale4x4(qP % 6, 0, 0, sl)) << (qP // 6)) >> 5 for j in range(2)] for i in range(2)]
 
 
-def scale4x4(c, qP, dc_bypass):   # 8.5.12.1
+def scale4x4(c, qP, dc_bypass, sl=FLAT4):   # 8.5.12.1
     d = [[0] * 4 for _ in range(4)]
     for i in range(4):
         for j in range(4):
             if i == 0 and j == 0 and dc_bypass:
                 d[0][0] = c[0][0]   # (8-335)
             elif qP >= 24:
-                d[i][j] = (c[i][j] * LevelScale4x4(qP % 6, i, j)) << (qP // 6 - 4)   # (8-336)
+                d[i][j] = (c[i][j] * LevelScale4x4(qP % 6, i, j, sl)) << (qP // 6 - 4)   # (8-336)
             else:
-                d[i][j] = (c[i][j] * LevelScale4x4(qP % 6, i, j) + (1 << (3 - qP // 6))) >> (4 - qP // 6)   # (8-337)
+                d[i][j] = (c[i][j] * LevelScale4x4(qP % 6, i, j, sl) + (1 << (3 - qP // 6))) >> (4 - qP // 6)   # (8-337)
     return d
 
 
@@ -391,10 +401,231 @@ def transform4x4(d):   # 8.5.12.2
     return [[(h[i][j] + (1 << 5)) >> 6 for j in range(4)] for i in range(4)]   # (8-354)
 
 
-def residual4x4(lst, qP, dc_bypass):
+def residual4x4(lst, qP, dc_bypass, sl=FLAT4):
     """8.5.6 then 8.5.12: the 16 levels in scan order (for a bypassed block, lst[0] is the already-scaled DC) to the
     residual r[ i ][ j ] (row i, column j)."""
-    return transform4x4(scale4x4(inverse_scan4x4(lst), qP, dc_bypass))
+    return transform4x4(scale4x4(inverse_scan4x4(lst), qP, dc_bypass, sl))
+
+
+# ---------------------------------------------------------------------------
+# The High profile (0.9.3): the 8x8 scan, scaling and transform (8.5.7, 8.5.9, 8.5.13)
+# ---------------------------------------------------------------------------
+ZIGZAG8 = ('c00 c01 c10 c20 c11 c02 c03 c12 c21 c30 c40 c31 c22 c13 c04 c05 c14 c23 c32 c41 c50 c60 c51 c42 c33 c24 '
+           'c15 c06 c07 c16 c25 c34 c43 c52 c61 c70 c71 c62 c53 c44 c35 c26 c17 c27 c36 c45 c54 c63 c72 c73 c64 c55 '
+           'c46 c37 c47 c56 c65 c74 c75 c66 c57 c67 c76 c77').split()   # Table 8-14, zig-zag, as printed
+
+
+def inverse_scan8x8(lst):
+    c = [[0] * 8 for _ in range(8)]
+    for idx in range(64):
+        c[int(ZIGZAG8[idx][1])][int(ZIGZAG8[idx][2])] = lst[idx]
+    return c
+
+
+v8 = [[20, 18, 32, 19, 25, 24], [22, 19, 35, 21, 28, 26], [26, 23, 42, 24, 33, 31], [28, 25, 45, 26, 35, 33],
+      [32, 28, 51, 30, 40, 38], [36, 32, 58, 34, 46, 43]]   # (8-318)
+
+
+def normAdjust8x8(m, i, j):   # (8-317)
+    if (i % 4, j % 4) == (0, 0):
+        return v8[m][0]
+    if (i % 2, j % 2) == (1, 1):
+        return v8[m][1]
+    if (i % 4, j % 4) == (2, 2):
+        return v8[m][2]
+    if (i % 4, j % 2) == (0, 1) or (i % 2, j % 4) == (1, 0):
+        return v8[m][3]
+    if (i % 4, j % 4) == (0, 2) or (i % 4, j % 4) == (2, 0):
+        return v8[m][4]
+    return v8[m][5]
+
+
+def LevelScale8x8(m, i, j, sl):   # (8-316)
+    return inverse_scan8x8(sl)[i][j] * normAdjust8x8(m, i, j)
+
+
+def transform8x8_1d(a):
+    """8.5.13.2's one-dimensional inverse transform of eight values: e (8-358 - 8-365), f (8-366 - 8-373), g (8-374 -
+    8-381); the columns' h, k, m (8-382 on) are the same."""
+    e = [a[0] + a[4], -a[3] + a[5] - a[7] - (a[7] >> 1), a[0] - a[4], a[1] + a[7] - a[3] - (a[3] >> 1),
+         (a[2] >> 1) - a[6], -a[1] + a[7] + a[5] + (a[5] >> 1), a[2] + (a[6] >> 1), a[3] + a[5] + a[1] + (a[1] >> 1)]
+    f = [e[0] + e[6], e[1] + (e[7] >> 2), e[2] + e[4], e[3] + (e[5] >> 2), e[2] - e[4], (e[3] >> 2) - e[5],
+         e[0] - e[6], e[7] - (e[1] >> 2)]
+    return [f[0] + f[7], f[2] + f[5], f[4] + f[3], f[6] + f[1], f[6] - f[1], f[4] - f[3], f[2] - f[5], f[0] - f[7]]
+
+
+def residual8x8(lst, qP, sl=FLAT8):
+    """8.5.7 then 8.5.13: 64 levels in scan order at qP under the scaling list sl to r[ i ][ j ]."""
+    c = inverse_scan8x8(lst)
+    ws = inverse_scan8x8(sl)
+    d = [[0] * 8 for _ in range(8)]
+    for i in range(8):
+        for j in range(8):
+            ls = ws[i][j] * normAdjust8x8(qP % 6, i, j)
+            if qP >= 36:
+                d[i][j] = (c[i][j] * ls) << (qP // 6 - 6)   # (8-356)
+            else:
+                d[i][j] = (c[i][j] * ls + (1 << (5 - qP // 6))) >> (6 - qP // 6)   # (8-357)
+    g = [transform8x8_1d(row) for row in d]
+    m = [transform8x8_1d([g[i][j] for i in range(8)]) for j in range(8)]   # m[ j ][ i ]: column j
+    return [[(m[j][i] + (1 << 5)) >> 6 for j in range(8)] for i in range(8)]
+
+
+# ---------------------------------------------------------------------------
+# The scaling lists in force (7.4.2.1.1, 7.4.2.2, Table 7-2), lists 0..7 (chroma_format_idc 1)
+# ---------------------------------------------------------------------------
+Default_4x4_Intra = [6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42]   # Table 7-3
+Default_4x4_Inter = [10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34]
+Default_8x8_Intra = [6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23, 23, 23, 23, 23, 23, 25, 25, 25, 25, 25,
+                     25, 25, 27, 27, 27, 27, 27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31, 31, 33, 33,
+                     33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42]   # Table 7-4
+Default_8x8_Inter = [9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22,
+                     22, 22, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27, 27, 28, 28,
+                     28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35]
+# Table 7-2's last column, by scaling list index
+DEFAULT = [Default_4x4_Intra] * 3 + [Default_4x4_Inter] * 3 + [Default_8x8_Intra, Default_8x8_Inter]
+
+
+def scaling_level(lists, n, seq_level):
+    """One parameter set's scaling lists 0..n-1: lists[ i ] None (scaling_list_present_flag[ i ] 0), 'default'
+    (useDefaultScalingMatrixFlag 1) or the coded list. Absent: lists 1, 2, 4, 5 take the list before (both rule sets);
+    0, 3, 6, 7 the default list (set A, seq_level None) or the sequence-level one (set B)."""
+    out = []
+    for i in range(n):
+        if lists[i] == 'default':
+            out.append(DEFAULT[i])
+        elif lists[i] is not None:
+            out.append(lists[i])
+        elif i in (1, 2, 4, 5):
+            out.append(out[i - 1])
+        elif seq_level is None:
+            out.append(DEFAULT[i])
+        else:
+            out.append(seq_level[i])
+    return out
+
+
+def scaling_in_force(sps, pps, transform_8x8_mode_flag):
+    """The eight lists a picture uses: sps / pps None for *_scaling_matrix_present_flag 0, else eight entries."""
+    seq = [FLAT4] * 6 + [FLAT8] * 2 if sps is None else scaling_level(sps, 8, None)
+    if pps is None:
+        return seq
+    n = 8 if transform_8x8_mode_flag else 6   # (7.3.2.2: 6 + 2 * transform_8x8_mode_flag lists)
+    return scaling_level(pps, n, None if sps is None else seq) + seq[n:]
+
+
+# ---------------------------------------------------------------------------
+# 8.3.2.2 Intra_8x8. p as intra4x4_pred's: p[ -1, -1 ], p[ 0..15, -1 ], p[ -1, 0..7 ]; groups 'L' (y = 0..7), 'T' (x =
+# 0..7), 'TL', 'TR' (x = 8..15).
+# ---------------------------------------------------------------------------
+def intra8x8_pred(mode, p_in, avail_in):
+    p = dict(p_in)
+    avail = set(avail_in)
+    if 'TR' not in avail and 'T' in avail:
+        for x in range(8, 16):
+            p[(x, -1)] = p[(7, -1)]
+        avail.add('TR')
+    q = {}   # p' (8.3.2.2.1)
+    if 'T' in avail:
+        if 'TL' in avail:
+            q[(0, -1)] = (p[(-1, -1)] + 2 * p[(0, -1)] + p[(1, -1)] + 2) >> 2   # (8-78)
+        else:
+            q[(0, -1)] = (3 * p[(0, -1)] + p[(1, -1)] + 2) >> 2   # (8-79)
+        for x in range(1, 15):
+            q[(x, -1)] = (p[(x - 1, -1)] + 2 * p[(x, -1)] + p[(x + 1, -1)] + 2) >> 2   # (8-80)
+        q[(15, -1)] = (p[(14, -1)] + 3 * p[(15, -1)] + 2) >> 2   # (8-81)
+    if 'TL' in avail:
+        if 'T' not in avail or 'L' not in avail:
+            if 'T' in avail:
+                q[(-1, -1)] = (3 * p[(-1, -1)] + p[(0, -1)] + 2) >> 2   # (8-82)
+            elif 'L' in avail:
+                q[(-1, -1)] = (3 * p[(-1, -1)] + p[(-1, 0)] + 2) >> 2   # (8-83)
+            else:
+                q[(-1, -1)] = p[(-1, -1)]
+        else:
+            q[(-1, -1)] = (p[(0, -1)] + 2 * p[(-1, -1)] + p[(-1, 0)] + 2) >> 2   # (8-84)
+    if 'L' in avail:
+        if 'TL' in avail:
+            q[(-1, 0)] = (p[(-1, -1)] + 2 * p[(-1, 0)] + p[(-1, 1)] + 2) >> 2   # (8-85)
+        else:
+            q[(-1, 0)] = (3 * p[(-1, 0)] + p[(-1, 1)] + 2) >> 2   # (8-86)
+        for y in range(1, 7):
+            q[(-1, y)] = (p[(-1, y - 1)] + 2 * p[(-1, y)] + p[(-1, y + 1)] + 2) >> 2   # (8-87)
+        q[(-1, 7)] = (p[(-1, 6)] + 3 * p[(-1, 7)] + 2) >> 2   # (8-88)
+    need = {0: 'T', 1: 'L', 2: '', 3: 'T', 4: 'T L TL', 5: 'T L TL', 6: 'T L TL', 7: 'T', 8: 'L'}[mode].split()
+    if not set(need) <= avail:
+        return None   # "shall be used only when"
+    pred = [[0] * 8 for _ in range(8)]
+    for y in range(8):
+        for x in range(8):
+            if mode == 0:
+                r = q[(x, -1)]   # (8-89)
+            elif mode == 1:
+                r = q[(-1, y)]   # (8-90)
+            elif mode == 2:
+                st = sum(q[(k, -1)] for k in range(8)) if 'T' in avail else None
+                sl = sum(q[(-1, k)] for k in range(8)) if 'L' in avail else None
+                if st is not None and sl is not None:
+                    r = (st + sl + 8) >> 4   # (8-91)
+                elif sl is not None:
+                    r = (sl + 4) >> 3   # (8-92)
+                elif st is not None:
+                    r = (st + 4) >> 3   # (8-93)
+                else:
+                    r = 1 << (BitDepth - 1)   # (8-94)
+            elif mode == 3:
+                if x == 7 and y == 7:
+                    r = (q[(14, -1)] + 3 * q[(15, -1)] + 2) >> 2   # (8-95)
+                else:
+                    r = (q[(x + y, -1)] + 2 * q[(x + y + 1, -1)] + q[(x + y + 2, -1)] + 2) >> 2   # (8-96)
+            elif mode == 4:
+                if x > y:
+                    r = (q[(x - y - 2, -1)] + 2 * q[(x - y - 1, -1)] + q[(x - y, -1)] + 2) >> 2   # (8-97)
+                elif x < y:
+                    r = (q[(-1, y - x - 2)] + 2 * q[(-1, y - x - 1)] + q[(-1, y - x)] + 2) >> 2   # (8-98)
+                else:
+                    r = (q[(0, -1)] + 2 * q[(-1, -1)] + q[(-1, 0)] + 2) >> 2   # (8-99)
+            elif mode == 5:
+                zVR = 2 * x - y
+                h = x - (y >> 1)
+                if zVR >= 0 and zVR % 2 == 0:
+                    r = (q[(h - 1, -1)] + q[(h, -1)] + 1) >> 1   # (8-100)
+                elif zVR >= 0:
+                    r = (q[(h - 2, -1)] + 2 * q[(h - 1, -1)] + q[(h, -1)] + 2) >> 2   # (8-101)
+                elif zVR == -1:
+                    r = (q[(-1, 0)] + 2 * q[(-1, -1)] + q[(0, -1)] + 2) >> 2   # (8-102)
+                else:   # (8-103)
+                    r = (q[(-1, y - 2 * x - 1)] + 2 * q[(-1, y - 2 * x - 2)] + q[(-1, y - 2 * x - 3)] + 2) >> 2
+            elif mode == 6:
+                zHD = 2 * y - x
+                h = y - (x >> 1)
+                if zHD >= 0 and zHD % 2 == 0:
+                    r = (q[(-1, h - 1)] + q[(-1, h)] + 1) >> 1   # (8-104)
+                elif zHD >= 0:
+                    r = (q[(-1, h - 2)] + 2 * q[(-1, h - 1)] + q[(-1, h)] + 2) >> 2   # (8-105)
+                elif zHD == -1:
+                    r = (q[(-1, 0)] + 2 * q[(-1, -1)] + q[(0, -1)] + 2) >> 2   # (8-106)
+                else:   # (8-107)
+                    r = (q[(x - 2 * y - 1, -1)] + 2 * q[(x - 2 * y - 2, -1)] + q[(x - 2 * y - 3, -1)] + 2) >> 2
+            elif mode == 7:
+                h = x + (y >> 1)
+                if y % 2 == 0:
+                    r = (q[(h, -1)] + q[(h + 1, -1)] + 1) >> 1   # (8-108)
+                else:
+                    r = (q[(h, -1)] + 2 * q[(h + 1, -1)] + q[(h + 2, -1)] + 2) >> 2   # (8-109)
+            else:
+                zHU = x + 2 * y
+                h = y + (x >> 1)
+                if zHU <= 12 and zHU % 2 == 0:
+                    r = (q[(-1, h)] + q[(-1, h + 1)] + 1) >> 1   # (8-110)
+                elif zHU <= 11:
+                    r = (q[(-1, h)] + 2 * q[(-1, h + 1)] + q[(-1, h + 2)] + 2) >> 2   # (8-111)
+                elif zHU == 13:
+                    r = (q[(-1, 6)] + 3 * q[(-1, 7)] + 2) >> 2   # (8-112)
+                else:
+                    r = q[(-1, 7)]   # (8-113)
+            pred[y][x] = r
+    return pred
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +675,19 @@ def intra4x4_avail(luma4x4BlkIdx, avail_mbs):
     return out
 
 
+def intra8x8_avail(luma8x8BlkIdx, avail_mbs):
+    """8.3.2.2 steps 1 - 3 with 6.4.5 and 6.4.12 (constrained_intra_pred_flag 0)."""
+    xO, yO = (luma8x8BlkIdx % 2) * 8, (luma8x8BlkIdx // 2) * 8
+    groups = {'L': [(-1, y) for y in range(8)], 'T': [(x, -1) for x in range(8)], 'TL': [(-1, -1)],
+              'TR': [(x, -1) for x in range(8, 16)]}
+    out = set()
+    for g, samples in groups.items():
+        ns = [mbAddrN_of(xO + x, yO + y) for x, y in samples]
+        if all(n is not None and (n == 'Curr' or n in avail_mbs) for n in ns):
+            out.add(g)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # A whole macroblock (8.3.1.2 / 8.3.3 / 8.3.4 with 8.5.1 / 8.5.2 / 8.5.4 and 8.5.14), on a picture of 2 x 2
 # macroblocks whose samples come from an LCG (so the answers need no picture data): macroblock `target` is
@@ -465,8 +709,11 @@ def lcg_planes(seed):
     return planes
 
 
-def recon_mb(target, kind, modes, i16mode, cmode, QPY, cqp_cb, cqp_cr, levels, seed):
-    """kind 'I4' (modes: 16 Intra4x4PredMode) or 'I16'. Returns the target's 256 + 64 + 64 samples, or None when a
+def recon_mb(target, kind, modes, i16mode, cmode, QPY, cqp_cb, cqp_cr, levels, seed, sl=None):
+    """kind 'I4' (modes: 16 Intra4x4PredMode) or 'I16'; with 0.9.3 'I8' (modes[ 4 * b ] Intra8x8PredMode[ b ], levels
+    0..255 LumaLevel8x8[ b ][ k ] at b * 64 + k), and 'P4' / 'P8': an Inter macroblock without / with
+    transform_size_8x8_flag, predicted from the samples at its own place (a motion vector of 0) in the picture of
+    lcg_planes( seed + 1 ). sl: the eight scaling lists in force (8.5.9 picks by prediction and component). Returns the target's 256 + 64 + 64 samples, or None when a
     mode is not allowed."""
     S = lcg_planes(seed)
     W = 2
@@ -477,7 +724,37 @@ def recon_mb(target, kind, modes, i16mode, cmode, QPY, cqp_cb, cqp_cr, levels, s
     D = target - W - 1 if (target >= W and target % W != 0) else None
     avail_mbs = {n for n, a in (('A', A), ('B', B), ('C', C), ('D', D)) if a is not None and a < target}
     L = lambda i: levels.get(i, 0)
-    if kind == 'I4':
+    sl = sl or [FLAT4] * 6 + [FLAT8] * 2
+    inter = 3 if kind in ('P4', 'P8') else 0   # ScalingList4x4[ iYCbCr + 3 * mbIsInterFlag ]
+    if inter:
+        R = lcg_planes(seed + 1)
+        for pl, n in ((0, 16), (1, 8), (2, 8)):
+            for y in range(n):
+                for x in range(n):
+                    S[pl][mby * n // 16 + y][mbx * n // 16 + x] = R[pl][mby * n // 16 + y][mbx * n // 16 + x]
+    if kind in ('I8', 'P8', 'P4'):
+        for b in range(4 if kind != 'P4' else 16):
+            n = 8 if kind != 'P4' else 4
+            xO, yO = ((b % 2) * 8, (b // 2) * 8) if n == 8 else luma4x4_xy(b)
+            if kind == 'I8':
+                avail = intra8x8_avail(b, avail_mbs)
+                p = {}
+                for (x, y) in [(-1, yy) for yy in range(-1, 8)] + [(xx, -1) for xx in range(16)]:
+                    g = 'TL' if (x, y) == (-1, -1) else 'L' if x == -1 else 'T' if x < 8 else 'TR'
+                    p[(x, y)] = S[0][mby + yO + y][mbx + xO + x] if g in avail else 0
+                pred = intra8x8_pred(modes[4 * b], p, avail)
+                if pred is None:
+                    return None
+            else:
+                pred = [[S[0][mby + yO + y][mbx + xO + x] for x in range(n)] for y in range(n)]
+            if n == 8:
+                r = residual8x8([L(b * 64 + k) for k in range(64)], QPY, sl[7 if inter else 6])
+            else:
+                r = residual4x4([L(b * 16 + k) for k in range(16)], QPY, False, sl[3])
+            for y in range(n):
+                for x in range(n):
+                    S[0][mby + yO + y][mbx + xO + x] = Clip1(pred[y][x] + r[y][x])
+    elif kind == 'I4':
         for blk in range(16):
             xO, yO = luma4x4_xy(blk)
             avail = intra4x4_avail(blk, avail_mbs)
@@ -491,7 +768,7 @@ def recon_mb(target, kind, modes, i16mode, cmode, QPY, cqp_cb, cqp_cr, levels, s
             pred = intra4x4_pred(modes[blk], p, avail)
             if pred is None:
                 return None
-            r = residual4x4([L(blk * 16 + k) for k in range(16)], QPY, False)
+            r = residual4x4([L(blk * 16 + k) for k in range(16)], QPY, False, sl[0])
             for y in range(4):
                 for x in range(4):
                     S[0][mby + yO + y][mbx + xO + x] = Clip1(pred[y][x] + r[y][x])
@@ -510,11 +787,11 @@ def recon_mb(target, kind, modes, i16mode, cmode, QPY, cqp_cb, cqp_cr, levels, s
         pred = intra16x16_pred(i16mode, p, avail)
         if pred is None:
             return None
-        dcY = luma_dc(inverse_scan4x4([L(256 + k) for k in range(16)]), QPY)
+        dcY = luma_dc(inverse_scan4x4([L(256 + k) for k in range(16)]), QPY, sl[0])
         for blk in range(16):
             xO, yO = luma4x4_xy(blk)
             lumaList = [dcY[yO // 4][xO // 4]] + [L(blk * 16 + k) for k in range(15)]   # Figure 8-6, (8-300)
-            r = residual4x4(lumaList, QPY, True)
+            r = residual4x4(lumaList, QPY, True, sl[0])
             for y in range(4):
                 for x in range(4):
                     S[0][mby + yO + y][mbx + xO + x] = Clip1(pred[yO + y][xO + x] + r[y][x])
@@ -532,16 +809,20 @@ def recon_mb(target, kind, modes, i16mode, cmode, QPY, cqp_cb, cqp_cr, levels, s
         for (x, y) in [(-1, yy) for yy in range(-1, 8)] + [(xx, -1) for xx in range(8)]:
             g = 'TL' if (x, y) == (-1, -1) else 'L' if x == -1 else 'T'
             p[(x, y)] = Pl[cy + y][cx + x] if g in cav else 0
-        pred = intra_chroma_pred(cmode, p, cav)
+        if inter:
+            pred = [[Pl[cy + y][cx + x] for x in range(8)] for y in range(8)]
+        else:
+            pred = intra_chroma_pred(cmode, p, cav)
         if pred is None:
             return None
+        csl = sl[1 + c + inter]
         QPc = QPC_of(QPY, cqp_cb if c == 0 else cqp_cr)
         dc = [L(272 + c * 4 + k) for k in range(4)]
-        dcC = chroma_dc([[dc[0], dc[1]], [dc[2], dc[3]]], QPc)   # (8-304)
+        dcC = chroma_dc([[dc[0], dc[1]], [dc[2], dc[3]]], QPc, csl)   # (8-304)
         for blk in range(4):
             xO, yO = (blk % 2) * 4, (blk // 2) * 4
             chromaList = [dcC[blk // 2][blk % 2]] + [L(280 + c * 60 + blk * 15 + k) for k in range(15)]   # Fig 8-7
-            r = residual4x4(chromaList, QPc, True)
+            r = residual4x4(chromaList, QPc, True, csl)
             for y in range(4):
                 for x in range(4):
                     Pl[cy + yO + y][cx + xO + x] = Clip1(pred[yO + y][xO + x] + r[y][x])
@@ -748,6 +1029,131 @@ def answers():
     print('\n'.join(out))
 
 
+def lcg_lists(seed, n=8):
+    """n scaling lists (six of 16, then of 64 entries) of 1..255 from the LCG lcg_planes uses."""
+    x = seed
+    out = []
+    for i in range(n):
+        lst = []
+        for _ in range(16 if i < 6 else 64):
+            x = (x * 1103515245 + 12345) & 0x7fffffff
+            lst.append(1 + (x >> 16) % 255)
+        out.append(lst)
+    return out, x
+
+
+def answers_8x8():
+    rng = random.Random(0x26488A11)
+    out = []
+    out.append('    # h264_intra_ref.py --answers-8x8: pred8(hex25, flags, mode, digest, v00, v77): p[ -1, -1 ],')
+    out.append('    # p[ 0..15, -1 ], p[ -1, 0..7 ]')
+    for mode in range(9):
+        for flags in range(16):
+            for rep in range(2):
+                s = sample_set(rng, 25)
+                p = {(-1, -1): s[0]}
+                for x in range(16):
+                    p[(x, -1)] = s[1 + x]
+                for y in range(8):
+                    p[(-1, y)] = s[17 + y]
+                pr = intra8x8_pred(mode, p, avail_of(flags, ('L', 'T', 'TL', 'TR')))
+                if pr is None:
+                    out.append('    pred8("%s", %d, %d, -1, 0, 0);' % (hex8(s), flags, mode))
+                else:
+                    flat = [pr[y][x] for y in range(8) for x in range(8)]
+                    out.append('    pred8("%s", %d, %d, %d, %d, %d);' % (hex8(s), flags, mode, digest_of(flat),
+                                                                        flat[0], flat[63]))
+    out.append('    # avail8(neighbour mask, 4 hex digits: 8x8 blocks 0..3, L 1 / T 2 / TL 4 / TR 8)')
+    for mask in range(16):
+        mbs = {n for n, bit in (('A', 1), ('B', 2), ('C', 4), ('D', 8)) if mask & bit}
+        out.append('    avail8(%d, "%s");' % (mask, ''.join('%x' % flags_of(intra8x8_avail(b, mbs)) for b in range(4))))
+    out.append('    # resid8(entries of 2 hex digits index + 4 hex digits level, qP, list seed (0 flat), digest, r00, r77)')
+    for k in range(156):
+        qP = k % 52
+        seed = 0 if k < 52 else rng.randrange(1, 1 << 30)
+        lv = {}
+        for _ in range(rng.choice([1, 1, 2, 4, 8, 14])):
+            lv[rng.randrange(64)] = rng.choice([1, -1, 2, -3, rng.randrange(-40, 41), rng.randrange(-2000, 2001)])
+        lv = {a: b for a, b in lv.items() if b}
+        if not lv:
+            lv = {0: 1}
+        sl = FLAT8 if seed == 0 else lcg_lists(seed)[0][6]
+        r = residual8x8([lv.get(a, 0) for a in range(64)], qP, sl)
+        flat = [r[i][j] for i in range(8) for j in range(8)]
+        out.append('    resid8("%s", %d, %d, %d, %d, %d);' % (
+            ''.join('%02x%04x' % (a, b & 0xffff) for a, b in sorted(lv.items())), qP, seed, digest_of(flat), flat[0],
+            flat[63]))
+    # the scaling lists in force: the SPS's and the PPS's lists from lcg_lists( seed ) and its continuation
+    out.append('    # skat(sps flag, present mask, default mask, pps flag, present mask, default mask, transform_8x8_mode_flag,')
+    out.append('    # seed, digest of LevelScale4x4 of lists 0..5 then LevelScale8x8 of lists 6, 7, m 0..5 each, raster)')
+    cases = [(0, 0, 0, 0, 0, 0, 1), (1, 0, 0, 0, 0, 0, 1), (0, 0, 0, 1, 0, 0, 1), (1, 255, 0, 0, 0, 0, 1),
+             (1, 255, 0, 1, 0, 0, 1), (1, 255, 0, 1, 255, 0, 1), (1, 255, 255, 0, 0, 0, 1), (1, 255, 0, 1, 255, 255, 1),
+             (1, 73, 0, 1, 0, 0, 1), (1, 73, 0, 1, 146, 0, 1), (0, 0, 0, 1, 73, 8, 1), (1, 255, 0, 1, 63, 0, 0),
+             (1, 255, 0, 1, 0, 0, 0), (0, 0, 0, 1, 2, 0, 0)]
+    while len(cases) < 40:
+        a, b = rng.randrange(256), rng.randrange(256)
+        t8 = rng.randrange(2)
+        pm = rng.randrange(256) & (255 if t8 else 63)
+        cases.append((rng.choice([0, 1, 1]), a, a & b & rng.randrange(256), rng.choice([0, 1, 1]), pm,
+                      pm & rng.randrange(256), t8))
+    for (sf, sp, sd, pf, pp, pd, t8) in cases:
+        seed = rng.randrange(1, 1 << 30)
+        sl, x = lcg_lists(seed)
+        pl, _ = lcg_lists(x)
+        pick = lambda f, pm, dm, l: None if not f else ['default' if (dm >> i) & 1 else l[i] if (pm >> i) & 1 else None
+                                                        for i in range(8)]
+        force = scaling_in_force(pick(sf, sp, sd, sl), pick(pf, pp, pd, pl), t8)
+        vals = [LevelScale4x4(m, i, j, force[k]) for k in range(6) for m in range(6) for i in range(4) for j in range(4)]
+        for k in (6, 7):
+            ws = inverse_scan8x8(force[k])
+            vals += [ws[i][j] * normAdjust8x8(m, i, j) for m in range(6) for i in range(8) for j in range(8)]
+        out.append('    skat(%d, %d, %d, %d, %d, %d, %d, %d, %d);' % (sf, sp, sd, pf, pp, pd, t8, seed, digest_of(vals)))
+    # whole macroblocks: Intra_8x8 flat and scaled; Intra_4x4, Intra_16x16 and Inter (both transforms) scaled
+    out.append('    # mbl(...), then mbkatw(target, kind 1 I4 / 2 I16 / 3 I8 / 4 P4 / 5 P8, modes hex, i16 mode, chroma mode,')
+    out.append('    # QPY, cqp_cb, cqp_cr, cbp chroma, seed, scaling seed (0 flat), digest, first, last)')
+    nmb = 0
+    while nmb < 60:
+        target = nmb % 4
+        kind = ('I8', 'I8', 'I8', 'P8', 'P4', 'I4', 'I16', 'I8', 'P8', 'I16')[(nmb // 4) % 10]
+        sseed = 0 if nmb < 8 else rng.randrange(1, 1 << 30)
+        seed = rng.randrange(1, 1 << 30)
+        QPY = rng.randrange(8, 52)
+        cqp_cb, cqp_cr = rng.randrange(-12, 13), rng.randrange(-12, 13)
+        modes = [rng.randrange(9) for _ in range(16)]
+        if kind == 'I8':
+            modes = [modes[4 * (k // 4)] for k in range(16)]
+        i16mode, cmode = rng.randrange(4), rng.randrange(4)
+        lv = lambda: rng.choice([1, -1, 2, -2, 3, rng.randrange(-12, 13)])
+        levels = {}
+        if kind == 'I16':
+            for _ in range(rng.randrange(1, 5)):
+                levels[256 + rng.randrange(16)] = lv()
+            for blk in rng.sample(range(16), 3):
+                levels[blk * 16 + rng.randrange(15)] = lv()
+        else:
+            for _ in range(rng.randrange(2, 12)):
+                levels[rng.randrange(256)] = lv()
+        for _ in range(rng.randrange(1, 4)):
+            levels[272 + rng.randrange(8)] = lv()
+        for _ in range(rng.randrange(1, 5)):
+            levels[280 + rng.randrange(120)] = lv()
+        levels = {k: v for k, v in levels.items() if v != 0}
+        if not any(280 <= k < 400 for k in levels):
+            continue
+        force = lcg_lists(sseed)[0] if sseed else None
+        res = recon_mb(target, kind, modes, i16mode, cmode, QPY, cqp_cb, cqp_cr, levels, seed, force)
+        if res is None:
+            continue
+        ent = ''.join('%03x%04x' % (k, v & 0xffff) for k, v in sorted(levels.items()))
+        for i in range(0, len(ent), 98):
+            out.append('    mbl("%s");' % ent[i:i + 98])
+        out.append('    mbkatw(%d, %d, "%s", %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d);' % (
+            target, {'I4': 1, 'I16': 2, 'I8': 3, 'P4': 4, 'P8': 5}[kind], ''.join('%x' % m for m in modes), i16mode, cmode,
+            QPY, cqp_cb, cqp_cr, 2, seed, sseed, digest_of(res), res[0], res[-1]))
+        nmb += 1
+    print('\n'.join(out))
+
+
 def check():
     # every refusal is exactly the mode's "shall be used only when" condition, and DC never refuses
     for mode in range(9):
@@ -775,6 +1181,16 @@ def check():
     assert len({r[i][j] for i in range(4) for j in range(4)}) == 1
     q = [QPC_of(x, 0) for x in range(52)]
     assert q == sorted(q) and max(q) == 39
+    # 0.9.3: Table 8-14 a permutation whose first 10 entries are the 4x4 zig-zag's; a flat neighbourhood predicts
+    # itself through the filter; a lone DC gives a flat block, as the 4x4 transform of it does
+    assert sorted(ZIGZAG8) == sorted('c%d%d' % (i, j) for i in range(8) for j in range(8)) and ZIGZAG8[:10] == ZIGZAG[:10]
+    for mode in range(9):
+        p = {(x, y): 77 for x in range(-1, 16) for y in range(-1, 8)}
+        pr = intra8x8_pred(mode, p, {'L', 'T', 'TL', 'TR'})
+        assert all(pr[y][x] == 77 for y in range(8) for x in range(8)), mode
+    r = residual8x8([64] + [0] * 63, 30)
+    assert len({r[i][j] for i in range(8) for j in range(8)}) == 1 and r[0][0] > 0
+    assert [len(x) for x in DEFAULT] == [16] * 6 + [64] * 2
     print('h264_intra_ref: checks pass')
 
 
@@ -783,5 +1199,7 @@ if __name__ == '__main__':
         check()
     elif '--answers' in sys.argv:
         answers()
+    elif '--answers-8x8' in sys.argv:
+        answers_8x8()
     else:
         print(__doc__)

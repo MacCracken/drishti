@@ -117,6 +117,7 @@ enum FamKind {
     FAM_H264_AB  = 5;      # an H.264 Annex-B byte stream
     FAM_H265_AB  = 6;      # an H.265 Annex-B byte stream
     FAM_VBOOL    = 7;      # bool-coded bytes
+    FAM_HEX_CAP  = 8192;   # the hex stage's size (0.9.3: a 1,499-byte seed overran its 1,024)
 }
 var Fam_NSeed = 0;
 var Fam_SeedBuf = 0;    # [96] seed pointers
@@ -146,10 +147,14 @@ fn fam_add_hex(kind, hex): i64 {
     return fam_add(kind, b, n);
 }
 # A seed too long for one source line: its hex in parts, then the kind.
-var Fam_HexStage = 0;   # bytes [1024]: the parts' hex, joined
+var Fam_HexStage = 0;   # bytes [FAM_HEX_CAP]: the parts' hex, joined
 var Fam_HexLen = 0;
 fn fam_hex_part(hex): i64 {
     var n = strlen(hex);
+    if ((Fam_HexLen + n) >= FAM_HEX_CAP) {
+        assert_eq(Fam_HexLen + n, 0, "a seed's hex fits the stage (FAM_HEX_CAP)");
+        return Fam_HexLen;
+    }
     memcpy(Fam_HexStage + Fam_HexLen, hex, n);
     Fam_HexLen = Fam_HexLen + n;
     store8(Fam_HexStage + Fam_HexLen, 0);
@@ -342,7 +347,7 @@ fn fam_h264_nal(buf, len): i64 {
 # returns a documented code too, and every picture it then hands out is inside the coded picture's extent with 8-bit
 # samples (its corners and centre read).
 var Fam_H264Headers = 0;   # decoder runs that parsed a slice header
-var Fam_H264NotYet = 0;    # ...and refused it as not built yet (in scope; an I slice's data parsed whole first)
+var Fam_H264Refused = 0;   # ...and refused it (a feature h264_dec_scope names, or slice order)
 var Fam_H264Pics = 0;      # pictures the decoder output
 fn fam_h264_dec(buf, len): i64 {
     var d = h264_decoder_new();
@@ -364,7 +369,7 @@ fn fam_h264_dec(buf, len): i64 {
       || (rc == H264_ERR_BAD_SLICE) || (rc == H264_ERR_MISSING_PS) || (rc == H264_ERR_BAD_MB)
       || (rc == H264_ERR_MISSING_MB) || (rc == H264_ERR_BAD_REF), "h264 decoder outcome is a documented code");
     if (rc == DR_ERR_UNSUPPORTED) {
-        fam_check((why >= H264_REFUSE_INTERLACED) && (why <= H264_REFUSE_NOT_YET), "a refusal names its reason");
+        fam_check((why >= H264_REFUSE_INTERLACED) && (why <= H264_REFUSE_DATA_PARTITION), "a refusal names its reason");
     } else {
         fam_check(why == H264_REFUSE_NONE, "only a refusal has a reason");
     }
@@ -385,7 +390,7 @@ fn fam_h264_dec(buf, len): i64 {
           "an accepted h264 slice header is inside its 7.4.3 ranges");
         x = fam_mix(fam_mix(x, h264_sh_slice_type(sh)), h264_sh_first_mb(sh));
         Fam_H264Headers = Fam_H264Headers + 1;
-        if (why == H264_REFUSE_NOT_YET) { Fam_H264NotYet = Fam_H264NotYet + 1; }
+        if (why != H264_REFUSE_NONE) { Fam_H264Refused = Fam_H264Refused + 1; }
     }
     # every macroblock the decoder parsed (0.9.0 bite 2; P slices 0.9.1; B slices 0.9.2 bite 3) holds values inside
     # their ranges: a kind of its own; mb_type up to 48 (a B slice's Intra ones, Table 7-14), a P one's up to 4, a B
@@ -439,11 +444,13 @@ fn fam_h264_dec(buf, len): i64 {
         a = a + 1;
     }
     fam_check(bad == 0, "every parsed h264 macroblock inside its ranges");
-    # the end of the stream: a documented code (the sticky one, or the last picture found incomplete), then every
+    # the end of the stream: a documented code (the sticky one, or the last picture found incomplete, or its reference
+    # marking failing: a High seed's mutant reached that in 0.9.3), then every
     # picture out within the coded picture, its samples 8 bits
     var frc = h264_decoder_flush(d);
-    fam_check((frc == rc) || ((rc == DR_OK) && ((frc == H264_ERR_MISSING_MB) || (frc == DR_ERR_OOM))),
-      "the h264 flush returns the sticky code, or the last picture incomplete");
+    fam_check((frc == rc) || ((rc == DR_OK)
+        && ((frc == H264_ERR_MISSING_MB) || (frc == H264_ERR_BAD_REF) || (frc == DR_ERR_OOM))),
+      "the h264 flush returns the sticky code, or the last picture's own failure");
     var f = h264_decoder_output(d);
     var nout = 0;
     while ((f != 0) && (nout < 64)) {
@@ -967,7 +974,7 @@ fn test_families_fuzz() {
     Fam_SeedBuf = alloc(96 * 8);
     Fam_SeedLen = alloc(96 * 8);
     Fam_SeedKind = alloc(96 * 8);
-    Fam_HexStage = alloc(1024);   # bytes
+    Fam_HexStage = alloc(FAM_HEX_CAP);   # bytes
     Fam_Arena = dr_arena_new(65536);
     dr_alloc_set_poison(1);
     fam_seed_real();
@@ -1045,7 +1052,7 @@ fn test_families_fuzz() {
     fam_hex_part("7735c100000001419a3b1f554000000001419a52784210c820f019c681981a01981a4067100fff5541");
     fam_hex_done(FAM_H264_AB);
     # 0.9.2 bite 3: a four-picture CABAC stream with B slices (x264 0.165, Main 32x32, --bframes 2 --b-adapt 0,
-    # keyint 60, qp 32, --ref 2; its SEI dropped): I, P, then two B pictures the decoder parses and refuses not-yet,
+    # keyint 60, qp 32, --ref 2; its SEI dropped): I, P, then two B pictures,
     # so mutants reach the B binarizations, both lists' contexts and the B reference lists
     fam_hex_part("00000001674d400aeca4b420000003002000000651e244b2c00000000168eae192c800000165888400ff5f7e78c37bb4");
     fam_hex_part("fbc9309f487aab0c947cbc22d2c23769f9f48c56aceb489aa054a1a5f4daf385e3eefb837ac85b81b5608d4584d4b49e");
@@ -1058,8 +1065,61 @@ fn test_families_fuzz() {
     fam_hex_part("16a198f5f5617fc794ee4245e8150dff00000001419a236c7f634000000001419e4178afbe8100000001019e62449fc1");
     fam_hex_part("80");
     fam_hex_done(FAM_H264_AB);
+    # 0.9.3: high-cavlc-p of tests/h264_dec.tcyr (High, the 8x8 transform and scaling matrices), so mutants reach
+    # transform_size_8x8_flag, Intra_8x8, the 8x8 blocks of CAVLC and the scaling lists
+    fam_hex_part("0000016764000aacb66b42000003000200000300651e244dc000000168cac52cc00b0000016588843fa21115706042fc");
+    fam_hex_part("0429844000104dad430446148010bccd10a1500ad015ffe0e8008000407997bc1499635540036ff01444d1143c0ab011");
+    fam_hex_part("dfe38fc52748790e31d7fd82fb8d401381affb6ad4c2629c050cd5eaccc3621c043f57a87a44a183ad5fdf287346b183");
+    fam_hex_part("285ff7c0800040f800040f800040380a840007000040ec000c034005562463a00830f17c80cb2a77c1f9072b7ffe8c5c");
+    fam_hex_part("40a51b530043c50b605a807e500146d4e77ac10863ffbf18053942dd0da98630006036103c28505447c8e96b6631414c");
+    fam_hex_part("1c040004010c8e02000200867382a659b00c9dfe0cf0993c266001cbcc791a1500ed7ffa756247283d57866564321eab");
+    fam_hex_part("d23a4a8c0196fdf1925918341d415f9208c21155e95e30321850caaf3098f10a11075483191ac301197ef81000081580");
+    fam_hex_part("00806000081b80d0401030801c103e80181eec0dc0e95cc006e0783035158fdf730d46cf2034bc37efa2d914ae30bc81");
+    fam_hex_part("a8fb0330cf63b61bf7d9b294c2f21ff7c18c007640180a4048718f8d9b93a273780e0740008c8e800119de4c918aba83");
+    fam_hex_part("a9ffedca668851d01d6fff0e08006323820018ce704932c7c3a3bfc1ca68c1314e03d57a578c1b10e03557a41c889430");
+    fam_hex_part("2aefdf2418c8d63022afdf2756133940f55e1994c4e416abd23a4943054dfbe324989c541d410001e09a001e1000080e");
+    fam_hex_part("0050001036f3481de0030da986d765002707980ae204ab1b53c2b4d48169c7fdf2af0041a54c3501d629c00bc0f30db1");
+    fam_hex_part("d836a787c69ec0fdc13f7d0007c21f82c9e0002005fc40003e00020791000040f000041564c41dcf2a20ee640461d73c");
+    fam_hex_part("38461d733e58000849001784000610000409c01c1200020320002019c232c000408c000fc2020002008783820003600a");
+    fam_hex_part("000e76000001419a3b1e78000001419a57e10c994c3cf0000001419a77e10c994c3cf0");
+    fam_hex_done(FAM_H264_AB);
+    # 0.9.3: high-cabac-b of tests/h264_dec.tcyr (High, the 8x8 transform and B pictures), so mutants reach
+    # transform_size_8x8_flag, Intra_8x8, the 8x8 blocks of CABAC and their motion
+    fam_hex_part("0000016764000aacd9452684000003000400000300ca3c48965800000168eaa192c8b000000165888400ffccff9e8b49");
+    fam_hex_part("437f09988854a1eaac3251f2f08b4b08dda7e7db83ea329bd08460adff888775935c2f953343655fe6103fd6bbb55838");
+    fam_hex_part("7000cc0feff34c82ec2da0b54f39b53bda8833d0f1ef1eba2a65f68ff053d69ba57406afea7a3fc1d9f38dc5d947b128");
+    fam_hex_part("1424c4159d3b7fdb0d5cc9c7773a89c04e600825d247dabe01a6ccb97f44a5662ddf7cdfe63d7298f1d8c34dd01873d6");
+    fam_hex_part("27cd6177d89c64ee459e1e790cd0c204af0a050700dd63c2dcb731ea7db352e568778b48339b913df2261d4ea4914a5d");
+    fam_hex_part("e3c9cdec4f5cf404339d4a649cda0a03385a4dadf9d1bff1948ccd6a75ba513125ab88ed8b3afde55c414949492a6957");
+    fam_hex_part("788753a0496dbb76bac120476eb5d046ee9d80b1d9b5472025b8cd07a14292b570931a3a05bf85c3b32fae45752354bf");
+    fam_hex_part("faad4318d77a2232d52b8697d0ef6fe4ba0acd8a4c33c83680ecec5e2fa2519bce25becc3d6966d1b41c160596e21b39");
+    fam_hex_part("26bb7b73f7352275fadfa6391c699f8ff7d7c05b379237f0d6936d88abc63677533eba0f4819416df429c94cba92b16d");
+    fam_hex_part("6af6cb7906b9f4fecc93a6b1e7c57fec64ff8116baff8068954dabeafb1a810c4b8e20c071c1863de33ee38e5591831c");
+    fam_hex_part("7bf31b410d1e2e712f909e66cf332662b28fc44fe74a49443ff9f9e5d43e06eb5f6006a325e2c11f4c1105176d403397");
+    fam_hex_part("bd9f4b3d806c4d24d633d8ae82e919a51f1d1965862ed8e3f74c1199bf3a1cc665b1675b7d268a5e295828bcc08fa244");
+    fam_hex_part("7e0ed95115cfc8d3b87ea1420a1f32f1041e0fdf3fd1cd73e8187bf027b9199b150237b2f932dafc6f9657298437e28b");
+    fam_hex_part("4092a832b0470bdd8cf5b69b57924caab2439eef9b5a44b2a65dc2c7dc34046078d4885074c8947a4730eae25e6f28ba");
+    fam_hex_part("63e3f305db35c854df684acaf913c6afd1be6be76cb2040972ecbf11e8ff5fd3e028a38a12549bb31f270b8f175715b5");
+    fam_hex_part("bafccb406dc9f3a8b7b85aae83fe343d39aa42291f7b9c91cfd757564cc37a1a51d5cf36418ece982f6ad534dd9daa0a");
+    fam_hex_part("3d344e52e96058212f56b1cd1a94618a4b9b1ad6edb193adbd32d82fca649ef11c1b2639fefa9339c4b5d1cb2ede23b1");
+    fam_hex_part("358a245f34db85bff2404e75c86edfcbdded3bd2c6c6808bc1fdf1095cf975e14d0aba751c2883eb92566a06bc6ece08");
+    fam_hex_part("b9ab9d6412031e6d7f020075fbe2551376ccc8d113081e6a320088307229376834ec35a7911e9762e730c9a4c01d380f");
+    fam_hex_part("bf9e2c87d5dba00c5de3e3b22ef007dcbe69d184f3f83d7ee19ba98a4fa053d8883a3345b05200cf1906d11406f31956");
+    fam_hex_part("2985129cc3220cb4252bceabf3eaf03ad22bc34b27cc1ddd7fb3bab807fda87a5ac184528f97416f161d14916b6df2a3");
+    fam_hex_part("558a9af839df137a7366010ecb79de11ce8620cb7d3409211b37a57f8e91536b37d4a97fff5df3114e00498d7cc93536");
+    fam_hex_part("e8480fdf460e04ef1ca41e0f7185495a1f16e73e38877d0043958e1ad1cf2650c600d0d59facfd2e79629d77c1478abf");
+    fam_hex_part("82d7bcef2cdcad62e075e3c2934ff1278d0d9000f1dca99f8eb1a00e8fd60234ba578869b930b27c87670d806001ac41");
+    fam_hex_part("000001419a2367ffca7075809e29dc5b015a97fca0b6d016a9efd367fe54edf90e5bb8c3a4f637109e9bfbf1f891af3d");
+    fam_hex_part("6b749f2c3cbcf6fe5ef6d003a4662e7a0a6c7804dbaadc06f85324ea8b8a2d190ba4f466c5b9270f6354ee7caed19f08");
+    fam_hex_part("9e13474d7f8e3588865b47852a1ac2110ea0d1ffa355e4eb5e62051b133b743baaaac51e074431f16ed7846afe594445");
+    fam_hex_part("35d0931cb15e7145aaf99828c2d33f852703f2d334b7e3345795dffda83d8add98fa0522290d45fa15e221123fa5c092");
+    fam_hex_part("f31179b7a78ca47e9b4ae41cab0ecedde376b4fd48e5715c000001419e4178aff86ae74d97646fc0b332a88f6c931ab8");
+    fam_hex_part("03a51178bd6249cbf6894686b07590d2291cf328dcc7381aafc1000001019e62449ffeed82df2c47f617aa36ed1d46e4");
+    fam_hex_part("7d5037db717e273fabbc86359f9d46fc809334c0cbfa2dcb47278657e974fd93de93c416ccb7d7bee370b520ea2e16b9");
+    fam_hex_part("546823c67e5450300a466e");
+    fam_hex_done(FAM_H264_AB);
     var nreal = Fam_NSeed;
-    assert_eq(nreal, 33, "33 seeds: 24 real headers, 2 Annex-B streams of them, seven real H.264 streams");
+    assert_eq(nreal, 35, "35 seeds: 24 real headers, 2 Annex-B streams of them, nine real H.264 streams");
     # every clean seed parses (the parsers accept what the real encoders made)
     var i = 0;
     var seeds_ok = 1;
@@ -1124,17 +1184,15 @@ fn test_families_fuzz() {
     print(" structured VP9 key frames accepted, ", 37);
     print_num(Fam_H264Headers);
     print(" H.264 slice headers parsed (", 29);
-    print_num(Fam_H264NotYet);
-    print(" refused not-yet, ", 18);
+    print_num(Fam_H264Refused);
+    print(" refused, ", 10);
     print_num(Fam_H264Pics);
     print(" pictures out), ", 16);
     print_num(Fam_Bad);
     print(" oracle failures\n", 17);
     assert_gt(accepted, 10, "structured VP9 headers reach the accepted path");
-    # (0.9.0 bite 4: the deblocked seed decodes, so fewer mutants end at a not-yet refusal and more in a picture; 0.9.3
-    # bite 1: a mutant that turns transform_8x8_mode_flag on has its data parsed first, and most fail there)
     assert_gt(Fam_H264Headers, 1000, "H.264 mutants reach the slice header and the scope checks");
-    assert_gt(Fam_H264NotYet, 0, "H.264 mutants reach the not-yet refusals");
+    assert_gt(Fam_H264Refused, 10, "H.264 mutants reach the scope refusals");
     assert_gt(Fam_H264Pics, 150, "H.264 mutants reach the reconstruction, the deblocking filter and the output");
     assert_eq(Fam_Bad, 0,
       "no crash or hang; documented sticky codes; spans inside; records in range and the cap; round trips hold");

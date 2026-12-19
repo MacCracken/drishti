@@ -2387,8 +2387,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >
 > **0.9.3, bite by bite:** bite 1 = **the 8x8 transform's syntax** in both entropy coders, every slice of the 22 High
 > vectors parsed whole and six of their traces held element by element (two contributors' formats the gate now reads);
-> a slice of an 8x8-transform PPS is parsed, then refused `not-yet`. Next: bite 2, its pictures (Intra_8x8, the 8x8
-> transform, scaling matrices, the deblocking edges).
+> a slice of an 8x8-transform PPS was parsed, then refused. Bite 2 = **High decodes**: Intra_8x8, the 8x8 transform,
+> scaling matrices with their fall-back rules, the deblocking edges; the 22 FRExt vectors bit-exact to JM, so every
+> in-scope JVT vector decodes every frame, and the refusal `not-yet` is retired. Next: the hardening (bite 3 on).
 >
 > **WORK TO BE DONE — 2026-12-18.** In order:
 >

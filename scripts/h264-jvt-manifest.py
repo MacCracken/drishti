@@ -302,11 +302,10 @@ def main():
             expect = 'refuse ' + reason
         else:
             expect = 'prefix %d %s' % (frames, reason)
-        if reason not in (None, 'not-yet') and reason not in scope:
+        if reason is None and scope:
+            print('%s: drishti decodes it whole, the independent scope says %s' % (name, sorted(scope)), file=sys.stderr)
+        if reason is not None and reason not in scope:
             print('%s: drishti refuses "%s", the independent scope says %s' % (name, reason, sorted(scope) or 'in'),
-                  file=sys.stderr)
-        if reason == 'not-yet' and scope and not (scope & {'aso', 'redundant', 'sp-si', 'data-partition'}):
-            print('%s: drishti reaches not-yet, the independent scope says %s' % (name, sorted(scope)),
                   file=sys.stderr)
         if 'trace' in man:
             trace = man['trace']

@@ -118,7 +118,7 @@ def bS_luma(W, mbs, xq, yq, xp, yp):
     luma transform block of p0 or of q0 holds non-zero coefficients (transform_size_8x8_flag 0); else 1 when the
     partitions of p0 and q0 use different reference PICTURES (NOTE 1: which picture, not which index) — one motion
     vector each, list 0 — or their vectors differ by 4 or more quarter samples in either component; else 0. The
-    partition holding a sample: its 8x8 quarter's reference picture (ref[ luma8x8BlkIdx ]), its 4x4 block's vector
+    partition holding a sample: with transform_size_8x8_flag (t8) the transform block is the 8x8 one; its 8x8 quarter's reference picture (ref[ luma8x8BlkIdx ]), its 4x4 block's vector
     (mv[ luma4x4BlkIdx ]); an inter macroblock's record gives both, and tc[ luma4x4BlkIdx ] its blocks' counts."""
     mq = (yq // 16) * W + xq // 16
     mp = (yp // 16) * W + xp // 16
@@ -127,7 +127,11 @@ def bS_luma(W, mbs, xq, yq, xp, yp):
         return 4 if mb_edge else 3
     bq = luma4x4BlkIdx(xq % 16, yq % 16)
     bp = luma4x4BlkIdx(xp % 16, yp % 16)
-    if mbs[mq]['tc'][bq] != 0 or mbs[mp]['tc'][bp] != 0:
+    def coded(m, b):
+        if m.get('t8'):
+            return any(m['tc'][4 * (b // 4) + k] != 0 for k in range(4))   # the 8x8 luma transform block
+        return m['tc'][b] != 0
+    if coded(mbs[mq], bq) or coded(mbs[mp], bp):
         return 2
     rq = mbs[mq]['ref'][2 * ((yq % 16) // 8) + (xq % 16) // 8]
     rp = mbs[mp]['ref'][2 * ((yp % 16) // 8) + (xp % 16) // 8]
@@ -201,12 +205,12 @@ def deblock_picture(W, H, S, mbs, cqp_cb, cqp_cr):
         if filterLeftMbEdgeFlag:
             edge(CurrMbAddr, 0, 0, 1, [(0, k) for k in range(16)])
         if filterInternalEdgesFlag:
-            for xE in (4, 8, 12):
+            for xE in (8,) if mb.get('t8') else (4, 8, 12):   # 4 and 12 "when transform_size_8x8_flag is equal to 0"
                 edge(CurrMbAddr, 0, 0, 1, [(xE, k) for k in range(16)])
         if filterTopMbEdgeFlag:
             edge(CurrMbAddr, 0, 0, 0, [(k, 0) for k in range(16)])
         if filterInternalEdgesFlag:
-            for yE in (4, 8, 12):
+            for yE in (8,) if mb.get('t8') else (4, 8, 12):
                 edge(CurrMbAddr, 0, 0, 0, [(k, yE) for k in range(16)])
         # chroma, Cb then Cr: the left edge, the internal edge 4, the top edge, the internal edge 4
         for iCbCr in range(2):
@@ -360,6 +364,41 @@ def answers():
     print('\n'.join(out))
 
 
+def answers_8x8():
+    """0.9.3: P pictures as --answers makes them with transform_size_8x8_flag set on some macroblocks, Intra and Inter:
+    dt8(mask of their addresses) before each dpicp."""
+    rng = random.Random(0x264DEB88)
+    out = ['    # h264_deblock_ref.py --answers-8x8: dmbp(...) as above, dt8(mask: bit a for macroblock a), dpicp(...)']
+    for n in range(24):
+        W, H = rng.choice([(3, 2), (2, 3), (4, 2), (2, 2)])
+        seed = rng.randrange(1, 1 << 30)
+        cqp_cb, cqp_cr = rng.randrange(-12, 13), rng.randrange(-12, 13)
+        mbs = []
+        for a in range(W * H):
+            kind = rng.choice([2, 2, 2, 2, 0, 0, 1])
+            base = (rng.randrange(-8, 9), rng.randrange(-8, 9))
+            mbs.append({'slice': 0, 'idc': 0, 'offA': 2 * rng.randrange(-3, 4), 'offB': 2 * rng.randrange(-3, 4),
+                        'qp': rng.randrange(20, 46), 'pcm': kind == 1, 'kind': kind, 'inter': kind == 2,
+                        't8': kind != 1 and rng.random() < 0.65, 'tc': [rng.choice([0] * 9 + [1]) for _ in range(16)],
+                        'ref': [rng.choice([5, 5, 5, 6]) for _ in range(4)],
+                        'mv': [(base[0] + rng.choice([0, 0, 0, 3, 4]), base[1] + rng.choice([0, 0, 0, -3, 4]))
+                               for _ in range(16)]})
+        S = blocky_planes(W, H, seed)
+        deblock_picture(W, H, S, mbs, cqp_cb, cqp_cr)
+        flat = [v for pl in S for row in pl for v in row]
+        hexmb = ''
+        for m in mbs:
+            hexmb += '%02x%02x%02x%02x%02x%02x' % (m['slice'], m['idc'], m['offA'] + 12, m['offB'] + 12, m['qp'], m['kind'])
+            hexmb += ''.join('%02x' % t for t in m['tc']) + ''.join('%02x' % r for r in m['ref'])
+            hexmb += ''.join('%02x%02x' % (x + 128, y + 128) for (x, y) in m['mv'])
+        for i in range(0, len(hexmb), 96):
+            out.append('    dmbp("%s");' % hexmb[i:i + 96])
+        out.append('    dt8(%d);' % sum(1 << a for a, m in enumerate(mbs) if m['t8']))
+        out.append('    dpicp(%d, %d, %d, %d, %d, %d, %d, %d);' % (W, H, seed, cqp_cb, cqp_cr, digest_of(flat),
+                                                                S[0][0][0], S[2][-1][-1]))
+    print('\n'.join(out))
+
+
 def bS_b(P, Q):
     """8.7.2.1 between two inter partitions of a frame (mixedModeEdgeFlag 0) whose transform blocks hold no
     coefficients — the cases of bS 1 or 0, for any prediction. A partition is ( predFlagL0, predFlagL1, the picture
@@ -471,6 +510,8 @@ if __name__ == '__main__':
         check()
     elif '--answers' in sys.argv:
         answers()
+    elif '--answers-8x8' in sys.argv:
+        answers_8x8()
     elif '--bs-b' in sys.argv:
         bs_b_answers()
     else:

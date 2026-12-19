@@ -6,6 +6,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 **H.264: High (0.9.3, in progress).** Bites, newest first:
 
+- **Bite 2, High decodes: every in-scope JVT vector, every frame, bit-exact to JM.** The 22 FRExt vectors left decode
+  whole (3,119 frames), so all 102 in-scope streams of the suite do: 101 every frame, and the combined alpha stream
+  the 40 pictures it codes. Nothing in scope is refused any more, and the reason `not-yet` (10) is retired from the
+  decoder, the driver and the gate.
+  - **Intra_8x8** (`src/h264_recon.cyr`, 8.3.2.2): the 25 neighbours filtered first (8.3.2.2.1), then the nine modes; a
+    mode without the neighbours its clause asks for is refused, as Intra_4x4's are.
+  - **The 8x8 transform** (8.5.13) over the 8x8 zig-zag scan (Table 8-14), in Intra and Inter macroblocks.
+  - **Scaling matrices** (7.4.2.1.1, 7.4.2.2, 8.5.9): the eight lists in force from the SPS's and the PPS's, Table
+    7-2's fall-back rule sets A and B, the default lists of Tables 7-3 and 7-4, as one table of level scales built at
+    each picture that has a matrix (a stream without one uses the flat table and builds nothing). Each block picks its
+    list by prediction and component, the Intra_16x16 and chroma DC among them.
+  - **Deblocking** (`src/h264_deblock.cyr`): luma edges 4 and 12 left alone in a macroblock with
+    transform_size_8x8_flag, and bS 2 by the 8x8 transform block.
+  - **The tables** were read from the spec (the scan and the default lists from its text, 8-317 and 8-318 from the
+    page) and agree with ffmpeg's, value for value.
+  - **Tests:** 620 known answers of `scripts/refs/h264_intra_ref.py --answers-8x8` (every mode under every
+    availability, every qP flat and scaled, 40 combinations of present, default and absent lists, 60 whole
+    macroblocks of five kinds), 24 pictures of `h264_deblock_ref.py --answers-8x8`, every earlier answer of both ports
+    unchanged; four small x264 High streams decoded in CI, each agreed on by ffmpeg and a second decoder; scaling from
+    the SPS and the PPS reaching the samples, worked by hand; ten generated High cases in the gate, I, P and B, under
+    both coders.
+  - **Fuzz:** two High seeds. They overran the harness's own hex buffer (now sized and bounded), and one mutant reached
+    a flush whose last picture's marking fails, a documented outcome the oracle did not list.
+  - **Mutation:** 50 mutants: 47 killed by the unit suites; the 3 survivors were redundant lines (8-82 and 8-83's
+    values, which no mode reads; a second reset of the level scales), removed.
+  - **The gate on the bite:** `make conformance-h264` 706 matched / 0 / 0 (trace 109, fftrace 205, refs 129, decode 206,
+    gen 57) in 12.3 minutes: its cases now run in processes, where threads had compared every trace under one
+    interpreter lock (25 minutes on bite 1). make test 69 suites, 44,916 assertions; fuzz 7,442; version / dup / build /
+    lint / fmt / vet exit 0.
 - **Bite 1, the 8x8 transform's syntax: every slice of the 22 High vectors parses whole, held to JM's and two
   contributors' traces.**
   - **The syntax** (`src/h264_mb.cyr`, 7.3.5): transform_size_8x8_flag, after mb_type in an I_NxN macroblock (then
@@ -32,10 +61,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     with it (16 without), which its old bound of 16 refused.
   - **Mutation:** 34 mutants. The first run left 1 alive and 3 dead only at the corpus gate, which CI does not run; a
     test was added for each, and all 34 now die in the unit suites. The identity control survived.
-  - **The gate on the bite:** `make conformance-h264` 696 matched / 0 / 0 (trace 109, fftrace 205, refs 129, decode 206,
-    gen 47); its first pass failed one case, the Sony trace, whose reader dropped the bit strings JM cuts short with
-    "..."; repaired and run again. make test 69 suites, 44,770 assertions; fuzz 7,442 (its first pass found the
-    oracle above); version / dup / build / lint / fmt / vet exit 0.
 
 - **CI: the workflow actions at their latest stable releases**, each still pinned by its commit: `actions/checkout` v4
   to v7.0.1, `softprops/action-gh-release` v2 to v3.0.6. Both now run on Node 24, which GitHub's hosted runners carry;

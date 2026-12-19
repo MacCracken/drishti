@@ -1,7 +1,7 @@
 # @public — drishti H.264/AVC deblocking filter (8.7), 0.9.0 bite 4: a picture of
 # intra macroblocks, filtered in place once every one of its macroblocks is
 # reconstructed. The macroblocks in address order (8.7); for each, the luma
-# edges (transform_size_8x8_flag 0: 0, 4, 8, 12) vertical then horizontal,
+# edges (0, 4, 8, 12; 0 and 8 alone with transform_size_8x8_flag 1) vertical then horizontal,
 # then Cb and Cr (ChromaArrayType 1: edges 0 and 4), the left and top
 # macroblock edges as filterLeftMbEdgeFlag / filterTopMbEdgeFlag allow
 # (disable_deblocking_filter_idc 1 filters nothing of the macroblock; 2 no
@@ -13,13 +13,13 @@
 #
 # bS (8.7.2.1 for frame macroblocks, MbaffFrameFlag 0, P pictures) is
 # derived for each 4-sample segment of a luma edge: 4 on a macroblock edge
-# and 3 inside one when either side is Intra; else 2 when either 4x4 block
-# holds non-zero coefficients; else 1 for different reference pictures (by
+# and 3 inside one when either side is Intra; else 2 when either side's
+# transform block (the 4x4 one, or the 8x8 one where its macroblock has
+# transform_size_8x8_flag) holds non-zero coefficients; else 1 for different reference pictures (by
 # picture, not index) or a motion vector component apart by 4 quarter
 # samples or more; else 0 (no filtering). A chroma sample takes the bS of
-# the luma sample at twice its position. The 8x8 transform's edges come with
-# the High profile (roadmap.md § 0.9.x, 0.9.3), B pictures' two motion
-# vectors with 0.9.2.
+# the luma sample at twice its position. (B pictures' two motion vectors since
+# 0.9.2, the 8x8 transform since 0.9.3.)
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/frame.cyr, src/h264_mb.cyr (the macroblock records:
@@ -189,6 +189,13 @@ fn h264_db_mvfar(mp, bp, lp, mq, bq, lq): i64 {
     return 0;
 }
 
+# 1 when the luma transform block holding 4x4 block blk of mb contains non-zero transform coefficient levels: the 4x4
+# block, or with transform_size_8x8_flag the 8x8 one.
+fn h264_db_coded(mb, blk): i64 {
+    if (h264_mb_t8(mb) != 0) { return h264_rc_coded8(mb, blk >> 2); }
+    return h264_mb_tc_luma(mb, blk) != 0;
+}
+
 # 8.7.2.1 for the luma samples p0 in 4x4 block bp of macroblock record mp and q0 in block bq of mq, on a macroblock
 # edge when mb_edge (frame macroblocks: mixedModeEdgeFlag 0). The partitions' reference pictures are compared as
 # pictures (NOTE 1: by id, whichever list or index names them), their number of motion vectors by the derived
@@ -199,7 +206,7 @@ fn h264_db_bs(mp, bp, mq, bq, mb_edge): i64 {
         if (mb_edge) { return 4; }
         return 3;
     }
-    if ((h264_mb_tc_luma(mp, bp) != 0) || (h264_mb_tc_luma(mq, bq) != 0)) { return 2; }
+    if (h264_db_coded(mp, bp) || h264_db_coded(mq, bq)) { return 2; }
     var fp = h264_mb_pflag(mp, bp >> 2);
     var fq = h264_mb_pflag(mq, bq >> 2);
     if (((fp & 1) + (fp >> 1)) != ((fq & 1) + (fq >> 1))) { return 1; }
@@ -297,7 +304,8 @@ fn h264_db_edge(p, f, addr, plane, vertical, e): i64 {
 
 # 8.7: deblock the picture p (every macroblock reconstructed into frame f), macroblocks in address order. A
 # macroblock's left / top edge is filtered unless it lies on the picture's edge, the macroblock's slice has
-# disable_deblocking_filter_idc 1, or 2 with the neighbour in another slice; its internal edges unless 1.
+# disable_deblocking_filter_idc 1, or 2 with the neighbour in another slice; its internal edges unless 1, luma's 4 and
+# 12 only when transform_size_8x8_flag is 0 (4:2:0 chroma's internal edge, at its sample 4, always).
 fn h264_deblock_picture(p, f): i64 {
     var w = h264_pic_width(p);
     var n = w * h264_pic_height(p);
@@ -311,14 +319,15 @@ fn h264_deblock_picture(p, f): i64 {
             if (left && (idc == 2) && (h264_mb_slice(h264_pic_mb(p, addr - 1)) != slice)) { left = 0; }
             var top = addr >= w;
             if (top && (idc == 2) && (h264_mb_slice(h264_pic_mb(p, addr - w)) != slice)) { top = 0; }
+            var t4 = h264_mb_t8(mb) == 0;
             if (left) { h264_db_edge(p, f, addr, 0, 1, 0); }
-            h264_db_edge(p, f, addr, 0, 1, 4);
+            if (t4) { h264_db_edge(p, f, addr, 0, 1, 4); }
             h264_db_edge(p, f, addr, 0, 1, 8);
-            h264_db_edge(p, f, addr, 0, 1, 12);
+            if (t4) { h264_db_edge(p, f, addr, 0, 1, 12); }
             if (top) { h264_db_edge(p, f, addr, 0, 0, 0); }
-            h264_db_edge(p, f, addr, 0, 0, 4);
+            if (t4) { h264_db_edge(p, f, addr, 0, 0, 4); }
             h264_db_edge(p, f, addr, 0, 0, 8);
-            h264_db_edge(p, f, addr, 0, 0, 12);
+            if (t4) { h264_db_edge(p, f, addr, 0, 0, 12); }
             var plane = 1;
             while (plane < 3) {
                 if (left) { h264_db_edge(p, f, addr, plane, 1, 0); }

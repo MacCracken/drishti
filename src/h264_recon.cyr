@@ -9,13 +9,14 @@
 # macroblock does not predict from an Inter neighbour's samples. Intra_4x4 sample
 # prediction (8.3.1.2) block by block, Intra_16x16 (8.3.3), chroma for
 # ChromaArrayType 1 (8.3.4), I_PCM (8.3.5); the inverse zig-zag scan (8.5.6),
-# QPC (8.5.8, Table 8-15), LevelScale4x4 with flat weights (8.5.9), the
+# QPC (8.5.8, Table 8-15), LevelScale4x4 (8.5.9), the
 # Intra_16x16 luma DC (8.5.10) and 2x2 chroma DC (8.5.11) transforms, the
 # residual scaling and 4x4 inverse transform (8.5.12), and the picture
-# construction (8.5.14) for a frame without MBAFF, at 8 bits. Scaling
-# matrices and the 8x8 transform are refused before a slice reaches this
-# module (src/h264_dec.cyr); they come with the High profile (roadmap.md
-# § 0.9.x, 0.9.3).
+# construction (8.5.14) for a frame without MBAFF, at 8 bits. The High
+# profile's (0.9.3): Intra_8x8 prediction over filtered neighbours (8.3.2.2),
+# the 8x8 inverse scan (8.5.7), LevelScale8x8, scaling and transform (8.5.13),
+# and the scaling lists in force (7.4.2.1.1, 7.4.2.2: Table 7-2's fall-back
+# rules, Tables 7-3 and 7-4) as one level-scale table a picture.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/frame.cyr (DrFrame), src/h264_nal.cyr
@@ -29,7 +30,7 @@
 # the neighbouring samples p[ x, y ] as the spec names them, in one array —
 #   P[ 0 ]        p[ -1, -1 ]
 #   P[ 1 + x ]    p[ x, -1 ]  (x = 0..7 for 4x4 and chroma, 0..15 for 16x16)
-#   P[ lb + y ]   p[ -1, y ]  (lb = 9 for 4x4 and chroma, 17 for 16x16)
+#   P[ lb + y ]   p[ -1, y ]  (lb = 9 for 4x4 and chroma, 17 for 16x16 and for 8x8, whose x runs to 15)
 # with the groups marked "available" as flags (H264_RC_L / _T / _TL / _TR).
 # A mode used without the samples its clause says it "shall be used only
 # when" available is a non-conforming stream: H264_ERR_BAD_MB, never a
@@ -42,12 +43,24 @@ enum H264ReconConst {
     H264_RC_L  = 1;    # p[ -1, y ] available
     H264_RC_T  = 2;    # p[ x, -1 ], x = 0..N-1, available
     H264_RC_TL = 4;    # p[ -1, -1 ] available
-    H264_RC_TR = 8;    # p[ x, -1 ], x = 4..7, available (Intra_4x4 only)
-    # the tables (H264_RC_TAB, kept): ZZ[ 16 ] (scan index -> raster i * 4 + j), QPC[ 52 ], LS[ 6 ][ 16 ] (i64 each)
+    H264_RC_TR = 8;    # p[ x, -1 ], x = 4..7 (Intra_4x4) or 8..15 (Intra_8x8), available
+    # the tables (H264_RC_TAB, kept): ZZ[ 16 ] (scan index -> raster i * 4 + j), QPC[ 52 ], NA4[ 6 ][ 16 ]
+    # (normAdjust4x4, raster), ZZ8[ 64 ] (-> i * 8 + j), NA8[ 6 ][ 64 ] (normAdjust8x8, raster), DEF[ 160 ] (Tables 7-3,
+    # 7-4: Default_4x4_Intra, _Inter, Default_8x8_Intra, _Inter, scan order), the flat lists' level scales (i64 each)
     H264_RC_ZZ  = 0;
     H264_RC_QPC = 128;
-    H264_RC_LS  = 544;
-    H264_RC_TAB_SIZE = 1312;   # bytes
+    H264_RC_NA4 = 544;
+    H264_RC_ZZ8 = 1312;
+    H264_RC_NA8 = 1824;
+    H264_RC_DEF = 4896;
+    H264_RC_FLAT = 6176;
+    H264_RC_TAB_SIZE = 16928;   # bytes
+    # a set of level scales (i64 each): LevelScale4x4[ list 0..5 ][ m 0..5 ][ 16 ], then LevelScale8x8[ list 6, 7 ][ m ]
+    # [ 64 ], raster
+    H264_RC_LS4_LIST = 768;    # bytes a 4x4 list
+    H264_RC_LS8 = 4608;        # where list 6 starts
+    H264_RC_LS8_LIST = 3072;   # bytes an 8x8 list
+    H264_RC_LS_SIZE = 10752;   # bytes
     # the scratch (H264_RC_SCR, kept): P[ 33 ], PRED[ 256 ], LST[ 16 ], R[ 16 ], DC[ 16 ], CDC[ 4 ], PRED1[ 16 ] (a 4x4
     # block's list-1 prediction; i64 each)
     H264_RC_P    = 0;
@@ -57,7 +70,9 @@ enum H264ReconConst {
     H264_RC_DC   = 2576;
     H264_RC_CDC  = 2704;
     H264_RC_PRED1 = 2736;
-    H264_RC_SCR_SIZE = 2864;   # bytes
+    H264_RC_PF = 2864;         # P'[ 25 ], Intra_8x8's filtered neighbours
+    H264_RC_R8 = 3064;         # R8[ 64 ], an 8x8 residual
+    H264_RC_SCR_SIZE = 3576;   # bytes
 }
 
 var H264_RC_TAB = 0;   # the tables (h264_recon_init)
@@ -89,7 +104,7 @@ fn h264_rc_fill_tables(t): i64 {
     dr_fill8(qt, 8, 35, 35, 36, 36, 37, 37, 37, 38);
     dr_fill4(qt, 16, 38, 38, 39, 39);   # qPI 46..49
     dr_fill4(qt, 18, 39, 39, 39, 39);   # qPI 48..51
-    # (8-313) - (8-315): LevelScale4x4( m, i, j ) = 16 * normAdjust4x4( m, i, j ) (Flat_4x4_16)
+    # (8-314), (8-315): normAdjust4x4( m, i, j )
     var m = 0;
     while (m < 6) {
         var v0 = 10;
@@ -107,12 +122,204 @@ fn h264_rc_fill_tables(t): i64 {
             var na = v2;
             if (((i & 1) == 0) && ((j & 1) == 0)) { na = v0; }
             if (((i & 1) == 1) && ((j & 1) == 1)) { na = v1; }
-            store64(t + H264_RC_LS + (((m * 16) + k) * 8), 16 * na);
+            store64(t + H264_RC_NA4 + (((m * 16) + k) * 8), na);
             k = k + 1;
         }
         m = m + 1;
     }
+    # Table 8-14, zig-zag, cij as i * 8 + j
+    var z8 = t + H264_RC_ZZ8;
+    dr_fill8(z8, 0, 0, 1, 8, 16, 9, 2, 3, 10);
+    dr_fill8(z8, 8, 17, 24, 32, 25, 18, 11, 4, 5);
+    dr_fill8(z8, 16, 12, 19, 26, 33, 40, 48, 41, 34);
+    dr_fill8(z8, 24, 27, 20, 13, 6, 7, 14, 21, 28);
+    dr_fill8(z8, 32, 35, 42, 49, 56, 57, 50, 43, 36);
+    dr_fill8(z8, 40, 29, 22, 15, 23, 30, 37, 44, 51);
+    dr_fill8(z8, 48, 58, 59, 52, 45, 38, 31, 39, 46);
+    dr_fill8(z8, 56, 53, 60, 61, 54, 47, 55, 62, 63);
+    # (8-317), (8-318): normAdjust8x8( m, i, j )
+    m = 0;
+    while (m < 6) {
+        var w[48];   # 48 bytes: v[ m ][ 0..5 ] (i64)
+        if (m == 0) { h264_rc_six(&w, 20, 18, 32, 19, 25, 24); }
+        if (m == 1) { h264_rc_six(&w, 22, 19, 35, 21, 28, 26); }
+        if (m == 2) { h264_rc_six(&w, 26, 23, 42, 24, 33, 31); }
+        if (m == 3) { h264_rc_six(&w, 28, 25, 45, 26, 35, 33); }
+        if (m == 4) { h264_rc_six(&w, 32, 28, 51, 30, 40, 38); }
+        if (m == 5) { h264_rc_six(&w, 36, 32, 58, 34, 46, 43); }
+        var k8 = 0;
+        while (k8 < 64) {
+            var i4 = (k8 >> 3) & 3;   # i % 4
+            var j4 = k8 & 3;          # j % 4
+            var c8 = 5;
+            if ((i4 == 0) && (j4 == 0)) { c8 = 0; }
+            if (((i4 & 1) == 1) && ((j4 & 1) == 1)) { c8 = 1; }
+            if ((i4 == 2) && (j4 == 2)) { c8 = 2; }
+            if (((i4 == 0) && ((j4 & 1) == 1)) || (((i4 & 1) == 1) && (j4 == 0))) { c8 = 3; }
+            if (((i4 == 0) && (j4 == 2)) || ((i4 == 2) && (j4 == 0))) { c8 = 4; }
+            store64(t + H264_RC_NA8 + (((m * 64) + k8) * 8), load64(&w + (c8 * 8)));
+            k8 = k8 + 1;
+        }
+        m = m + 1;
+    }
+    # Tables 7-3 and 7-4, by idx
+    var df = t + H264_RC_DEF;
+    dr_fill8(df, 0, 6, 13, 13, 20, 20, 20, 28, 28);      # Default_4x4_Intra
+    dr_fill8(df, 8, 28, 28, 32, 32, 32, 37, 37, 42);
+    dr_fill8(df, 16, 10, 14, 14, 20, 20, 20, 24, 24);    # Default_4x4_Inter
+    dr_fill8(df, 24, 24, 24, 27, 27, 27, 30, 30, 34);
+    dr_fill8(df, 32, 6, 10, 10, 13, 11, 13, 16, 16);     # Default_8x8_Intra
+    dr_fill8(df, 40, 16, 16, 18, 18, 18, 18, 18, 23);
+    dr_fill8(df, 48, 23, 23, 23, 23, 23, 25, 25, 25);
+    dr_fill8(df, 56, 25, 25, 25, 25, 27, 27, 27, 27);
+    dr_fill8(df, 64, 27, 27, 27, 27, 29, 29, 29, 29);
+    dr_fill8(df, 72, 29, 29, 29, 31, 31, 31, 31, 31);
+    dr_fill8(df, 80, 31, 33, 33, 33, 33, 33, 36, 36);
+    dr_fill8(df, 88, 36, 36, 38, 38, 38, 40, 40, 42);
+    dr_fill8(df, 96, 9, 13, 13, 15, 13, 15, 17, 17);     # Default_8x8_Inter
+    dr_fill8(df, 104, 17, 17, 19, 19, 19, 19, 19, 21);
+    dr_fill8(df, 112, 21, 21, 21, 21, 21, 22, 22, 22);
+    dr_fill8(df, 120, 22, 22, 22, 22, 24, 24, 24, 24);
+    dr_fill8(df, 128, 24, 24, 24, 24, 25, 25, 25, 25);
+    dr_fill8(df, 136, 25, 25, 25, 27, 27, 27, 27, 27);
+    dr_fill8(df, 144, 27, 28, 28, 28, 28, 28, 30, 30);
+    dr_fill8(df, 152, 30, 30, 32, 32, 32, 33, 33, 35);
+    # Flat_4x4_16, Flat_8x8_16 (7-8, 7-9): every weight 16
+    var sl[224];   # 224 bytes: the eight lists (h264_rc_scaling_level)
+    var k = 0;
+    while (k < 224) { store8(&sl + k, 16); k = k + 1; }
+    h264_rc_scale_fill(t, t + H264_RC_FLAT, &sl);
     return 0;
+}
+fn h264_rc_six(w, a, b, c, d, e, f): i64 {
+    store64(w, a); store64(w + 8, b); store64(w + 16, c); store64(w + 24, d); store64(w + 32, e); store64(w + 40, f);
+    return 0;
+}
+
+# ================================================================
+# The scaling lists in force and their level scales (7.4.2.1.1, 7.4.2.2, 8.5.9)
+# ================================================================
+
+# Where list i (0..7, Table 7-2) starts in a block of eight lists (bytes, scan order): 0..5 of 16 entries, 6, 7 of 64.
+fn h264_rc_list_at(i): i64 {
+    if (i < 6) { return i * 16; }
+    return 96 + ((i - 6) * 64);
+}
+
+# One parameter set's lists 0 .. n-1 into out[ 224 ] (bytes), from its syntax sc (H264Scaling, src/h264_ps.cyr): list
+# i coded; or Table 7-2's default where useDefaultScalingMatrixFlag is 1 (7.4.2.1.1.1); or, absent, its fall-back —
+# lists 1, 2, 4, 5 the list before (either rule set), lists 0, 3, 6, 7 the default (set A: seq 0) or the
+# sequence-level list of the same index (set B: seq those eight lists).
+fn h264_rc_scaling_level(out, sc, n, seq): i64 {
+    var i = 0;
+    while (i < n) {
+        var size = 16;
+        var dfl = H264_RC_TAB + H264_RC_DEF;   # Default_4x4_Intra
+        if (i >= 3) { dfl = dfl + (16 * 8); }  # Default_4x4_Inter
+        if (i >= 6) {
+            size = 64;
+            dfl = H264_RC_TAB + H264_RC_DEF + ((32 + ((i - 6) * 64)) * 8);
+        }
+        var dst = out + h264_rc_list_at(i);
+        var coded = ((h264_scaling_present_mask(sc) >> i) & 1) != 0;
+        var use_default = coded && (((h264_scaling_default_mask(sc) >> i) & 1) != 0);
+        var first = (i == 0) || (i == 3) || (i >= 6);
+        if ((coded == 0) && first && (seq == 0)) { use_default = 1; }
+        var j = 0;
+        while (j < size) {
+            var v = 0;
+            if (use_default) {
+                v = load64(dfl + (j * 8));
+            } else {
+                if (coded) {
+                    if (i < 6) { v = h264_scaling_4x4(sc, i, j); } else { v = h264_scaling_8x8(sc, i - 6, j); }
+                } else {
+                    if (first) { v = load8(seq + h264_rc_list_at(i) + j); } else { v = load8((dst - 16) + j); }
+                }
+            }
+            store8(dst + j, v);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The level scales (H264_RC_LS_SIZE bytes at dst) of eight lists sl (bytes), from the tables tab: LevelScale4x4( m, i,
+# j ) = weightScale4x4( i, j ) * normAdjust4x4( m, i, j ) (8-313), LevelScale8x8 likewise (8-316), each weight the
+# list's entry through the inverse zig-zag scan.
+fn h264_rc_scale_fill(tab, dst, sl): i64 {
+    var i = 0;
+    while (i < 8) {
+        var size = 16;
+        var zz = tab + H264_RC_ZZ;
+        var na = tab + H264_RC_NA4;
+        var d = dst + (i * H264_RC_LS4_LIST);
+        if (i >= 6) {
+            size = 64;
+            zz = tab + H264_RC_ZZ8;
+            na = tab + H264_RC_NA8;
+            d = dst + H264_RC_LS8 + ((i - 6) * H264_RC_LS8_LIST);
+        }
+        var l = sl + h264_rc_list_at(i);
+        var m = 0;
+        while (m < 6) {
+            var k = 0;
+            while (k < size) {
+                var pos = (m * size) + load64(zz + (k * 8));
+                store64(d + (pos * 8), load8(l + k) * load64(na + (pos * 8)));
+                k = k + 1;
+            }
+            m = m + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The eight scaling lists a picture under sps and pps uses (chroma_format_idc 1), into out[ 224 ]: the sequence's
+# (flat without seq_scaling_matrix_present_flag, else its lists with rule set A), then the picture's when
+# pic_scaling_matrix_present_flag is 1 (6 lists, 8 with transform_8x8_mode_flag: the other two, which no macroblock
+# of the picture reads, stay the sequence's), its fall-back rule set A without sequence-level lists, else B.
+fn h264_rc_scaling_lists(out, sps, pps): i64 {
+    var seq[224];   # 224 bytes: the sequence-level lists
+    var k = 0;
+    while (k < 224) { store8(&seq + k, 16); k = k + 1; }
+    var seq_flag = h264_sps_scaling_matrix_flag(sps) != 0;
+    if (seq_flag) { h264_rc_scaling_level(&seq, h264_sps_scaling(sps), 8, 0); }
+    k = 0;
+    while (k < 224) { store8(out + k, load8(&seq + k)); k = k + 1; }
+    if (h264_pps_scaling_matrix_flag(pps) != 0) {
+        var n = 6;
+        if (h264_pps_transform_8x8_mode(pps) != 0) { n = 8; }
+        var from = 0;
+        if (seq_flag) { from = &seq; }
+        h264_rc_scaling_level(out, h264_pps_scaling(pps), n, from);
+    }
+    return 0;
+}
+
+# The level scales for the picture p, just begun (h264_pic_begin leaves it the flat ones), under sps and pps (once a
+# picture: its slices share both, 7.4.1.2.4): the flat table when neither has a scaling matrix, else built into the
+# picture's own (kept) buffer. Returns DR_OK or DR_ERR_OOM.
+fn h264_rc_set_scale(p, sps, pps): i64 {
+    if ((h264_sps_scaling_matrix_flag(sps) == 0) && (h264_pps_scaling_matrix_flag(pps) == 0)) { return DR_OK; }
+    if (load64(p + H264_PIC_LSBUF) == 0) {
+        var b = dr_alloc_keep(H264_RC_LS_SIZE);
+        if (b == 0) { return DR_ERR_OOM; }
+        store64(p + H264_PIC_LSBUF, b);
+    }
+    var sl[224];   # 224 bytes: the lists in force
+    h264_rc_scaling_lists(&sl, sps, pps);
+    h264_rc_scale_fill(H264_RC_TAB, load64(p + H264_PIC_LSBUF), &sl);
+    store64(p + H264_PIC_LS, load64(p + H264_PIC_LSBUF));
+    return DR_OK;
+}
+# The picture's level scales (the flat ones until h264_rc_set_scale: a picture begins with them).
+fn h264_rc_scales(p): i64 {
+    var v = load64(p + H264_PIC_LS);
+    if (v == 0) { return H264_RC_TAB + H264_RC_FLAT; }
+    return v;
 }
 
 # QPC (8.5.8) for luma QP qpy and the component's offset, 8 bits (QpBdOffsetC 0).
@@ -405,15 +612,241 @@ fn h264_rc_predc(p, flags, mode, out): i64 {
     return DR_OK;
 }
 
+# Intra_8x8's reference sample filtering (8.3.2.2.1): P' (the layout of P, lb 17) into q from P and its flags, p[ 8..15,
+# -1 ] already there (available, or p[ 7, -1 ] substituted) whenever p[ 0..7, -1 ] is.
+fn h264_rc_filter8(p, flags, q): i64 {
+    var has_l = (flags & H264_RC_L) != 0;
+    var has_t = (flags & H264_RC_T) != 0;
+    var has_c = (flags & H264_RC_TL) != 0;
+    var c = load64(p);
+    var k = 1;
+    if (has_t) {
+        var t0 = h264_rc_top(p, 0);
+        store64(q + 8, ((3 * t0) + h264_rc_top(p, 1) + 2) >> 2);   # (8-79)
+        if (has_c) { store64(q + 8, (c + (2 * t0) + h264_rc_top(p, 1) + 2) >> 2); }   # (8-78)
+        while (k < 15) {   # (8-80)
+            store64(q + ((1 + k) * 8), h264_rc_121(h264_rc_top(p, k - 1), h264_rc_top(p, k), h264_rc_top(p, k + 1)));
+            k = k + 1;
+        }
+        store64(q + (16 * 8), (h264_rc_top(p, 14) + (3 * h264_rc_top(p, 15)) + 2) >> 2);   # (8-81)
+    }
+    # p'[ -1, -1 ] with all three groups available (8-84): only modes 4, 5 and 6 read it, and they need all three, so
+    # its values beside one group alone (8-82, 8-83) are not made
+    if (has_c && has_t && has_l) { store64(q, h264_rc_121(h264_rc_top(p, 0), c, h264_rc_left(p, 17, 0))); }
+    if (has_l) {
+        var l0 = h264_rc_left(p, 17, 0);
+        store64(q + (17 * 8), ((3 * l0) + h264_rc_left(p, 17, 1) + 2) >> 2);   # (8-86)
+        if (has_c) { store64(q + (17 * 8), (c + (2 * l0) + h264_rc_left(p, 17, 1) + 2) >> 2); }   # (8-85)
+        k = 1;
+        while (k < 7) {   # (8-87)
+            store64(q + ((17 + k) * 8), h264_rc_121(h264_rc_left(p, 17, k - 1), h264_rc_left(p, 17, k),
+                h264_rc_left(p, 17, k + 1)));
+            k = k + 1;
+        }
+        store64(q + (24 * 8), (h264_rc_left(p, 17, 6) + (3 * h264_rc_left(p, 17, 7)) + 2) >> 2);   # (8-88)
+    }
+    return 0;
+}
+
+# a and c of three neighbouring samples weighted ( 1, 2, 1 ), rounded (the directional modes' filter)
+fn h264_rc_121(a, b, c): i64 { return (a + (2 * b) + c + 2) >> 2; }
+
+# Intra_8x8 (8.3.2.2.2 - 8.3.2.2.10): pred8x8L[ x, y ] at out[ y * 8 + x ] for Intra8x8PredMode `mode` from P (25
+# samples) and `flags`, over P' (built at q, 25 i64). p[ 7, -1 ] is substituted into P for p[ 8..15, -1 ] when they are
+# not available and it is. Returns DR_OK, or H264_ERR_BAD_MB for a mode its samples do not allow.
+fn h264_rc_pred8(p, flags, mode, q, out): i64 {
+    var has_l = (flags & H264_RC_L) != 0;
+    var has_t = (flags & H264_RC_T) != 0;
+    var all3 = has_l && has_t && ((flags & H264_RC_TL) != 0);
+    if (mode > 8) { return H264_ERR_BAD_MB; }
+    if (((mode == 0) || (mode == 3) || (mode == 7)) && (has_t == 0)) { return H264_ERR_BAD_MB; }
+    if (((mode == 1) || (mode == 8)) && (has_l == 0)) { return H264_ERR_BAD_MB; }
+    if ((mode >= 4) && (mode <= 6) && (all3 == 0)) { return H264_ERR_BAD_MB; }
+    var k = 0;
+    if (has_t && ((flags & H264_RC_TR) == 0)) {
+        k = 8;
+        while (k < 16) { store64(p + ((1 + k) * 8), h264_rc_top(p, 7)); k = k + 1; }
+    }
+    h264_rc_filter8(p, flags, q);
+    var dc = 128;   # (8-94)
+    if (mode == 2) {
+        var st = 0;
+        var sl = 0;
+        k = 0;
+        while (k < 8) {
+            if (has_t) { st = st + h264_rc_top(q, k); }
+            if (has_l) { sl = sl + h264_rc_left(q, 17, k); }
+            k = k + 1;
+        }
+        if (has_t && has_l) { dc = (st + sl + 8) >> 4; }   # (8-91)
+        if ((has_t == 0) && has_l) { dc = (sl + 4) >> 3; }   # (8-92)
+        if (has_t && (has_l == 0)) { dc = (st + 4) >> 3; }   # (8-93)
+    }
+    # the corner's value of modes 4, 5 and 6 (8-99, 8-102, 8-106)
+    var corner = 0;
+    if (all3) { corner = h264_rc_121(h264_rc_left(q, 17, 0), load64(q), h264_rc_top(q, 0)); }
+    var y = 0;
+    while (y < 8) {
+        var x = 0;
+        while (x < 8) {
+            var v = dc;
+            if (mode == 0) { v = h264_rc_top(q, x); }        # (8-89)
+            if (mode == 1) { v = h264_rc_left(q, 17, y); }   # (8-90)
+            if (mode == 3) {
+                if ((x + y) == 14) {   # (8-95)
+                    v = (h264_rc_top(q, 14) + (3 * h264_rc_top(q, 15)) + 2) >> 2;
+                } else {   # (8-96)
+                    v = h264_rc_121(h264_rc_top(q, x + y), h264_rc_top(q, x + y + 1), h264_rc_top(q, x + y + 2));
+                }
+            }
+            if (mode == 4) {
+                v = corner;
+                if (x > y) {   # (8-97)
+                    v = h264_rc_121(h264_rc_top(q, x - y - 2), h264_rc_top(q, x - y - 1), h264_rc_top(q, x - y));
+                }
+                if (x < y) {   # (8-98)
+                    v = h264_rc_121(h264_rc_left(q, 17, y - x - 2), h264_rc_left(q, 17, y - x - 1),
+                      h264_rc_left(q, 17, y - x));
+                }
+            }
+            if (mode == 5) {
+                var zvr = (2 * x) - y;
+                var a = x - (y >> 1);
+                v = corner;
+                if ((zvr >= 0) && ((zvr & 1) == 0)) {   # (8-100)
+                    v = (h264_rc_top(q, a - 1) + h264_rc_top(q, a) + 1) >> 1;
+                }
+                if ((zvr >= 0) && ((zvr & 1) == 1)) {   # (8-101)
+                    v = h264_rc_121(h264_rc_top(q, a - 2), h264_rc_top(q, a - 1), h264_rc_top(q, a));
+                }
+                if (zvr < (0 - 1)) {   # (8-103)
+                    var b = y - (2 * x);
+                    v = h264_rc_121(h264_rc_left(q, 17, b - 1), h264_rc_left(q, 17, b - 2), h264_rc_left(q, 17, b - 3));
+                }
+            }
+            if (mode == 6) {
+                var zhd = (2 * y) - x;
+                var e = y - (x >> 1);
+                v = corner;
+                if ((zhd >= 0) && ((zhd & 1) == 0)) {   # (8-104)
+                    v = (h264_rc_left(q, 17, e - 1) + h264_rc_left(q, 17, e) + 1) >> 1;
+                }
+                if ((zhd >= 0) && ((zhd & 1) == 1)) {   # (8-105)
+                    v = h264_rc_121(h264_rc_left(q, 17, e - 2), h264_rc_left(q, 17, e - 1), h264_rc_left(q, 17, e));
+                }
+                if (zhd < (0 - 1)) {   # (8-107)
+                    var g = x - (2 * y);
+                    v = h264_rc_121(h264_rc_top(q, g - 1), h264_rc_top(q, g - 2), h264_rc_top(q, g - 3));
+                }
+            }
+            if (mode == 7) {
+                var h = x + (y >> 1);
+                if ((y & 1) == 0) {   # (8-108)
+                    v = (h264_rc_top(q, h) + h264_rc_top(q, h + 1) + 1) >> 1;
+                } else {   # (8-109)
+                    v = h264_rc_121(h264_rc_top(q, h), h264_rc_top(q, h + 1), h264_rc_top(q, h + 2));
+                }
+            }
+            if (mode == 8) {
+                var zhu = x + (2 * y);
+                var u = y + (x >> 1);
+                v = h264_rc_left(q, 17, 7);   # (8-113)
+                if ((zhu <= 12) && ((zhu & 1) == 0)) {   # (8-110)
+                    v = (h264_rc_left(q, 17, u) + h264_rc_left(q, 17, u + 1) + 1) >> 1;
+                }
+                if ((zhu <= 11) && ((zhu & 1) == 1)) {   # (8-111)
+                    v = h264_rc_121(h264_rc_left(q, 17, u), h264_rc_left(q, 17, u + 1), h264_rc_left(q, 17, u + 2));
+                }
+                if (zhu == 13) {   # (8-112)
+                    v = (h264_rc_left(q, 17, 6) + (3 * h264_rc_left(q, 17, 7)) + 2) >> 2;
+                }
+            }
+            store64(out + (((y * 8) + x) * 8), v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return DR_OK;
+}
+
 # ================================================================
 # Transform decoding (8.5)
 # ================================================================
 
-# 8.5.6 then 8.5.12: the 16 levels lst[ 0..15 ] in zig-zag order (with bypass 1, lst[ 0 ] is a DC already scaled by
-# 8.5.10 / 8.5.11 and kept as d00, 8-335) at qP to the residual r[ i * 4 + j ] (row i, column j).
-fn h264_rc_resid(lst, qp, bypass, r): i64 {
+# 8.5.13.2's one-dimensional transform of the eight values at a, `step` bytes apart, in place: e (8-358 - 8-365), f
+# (8-366 - 8-373), g (8-374 - 8-381); the columns' h, k, m are the same formulas.
+fn h264_rc_itx8(a, step): i64 {
+    var a0 = load64(a);
+    var a1 = load64(a + step);
+    var a2 = load64(a + (2 * step));
+    var a3 = load64(a + (3 * step));
+    var a4 = load64(a + (4 * step));
+    var a5 = load64(a + (5 * step));
+    var a6 = load64(a + (6 * step));
+    var a7 = load64(a + (7 * step));
+    var e0 = a0 + a4;
+    var e1 = (a5 - a3) - a7 - (a7 >>> 1);
+    var e2 = a0 - a4;
+    var e3 = (a1 + a7) - a3 - (a3 >>> 1);
+    var e4 = (a2 >>> 1) - a6;
+    var e5 = (a7 - a1) + a5 + (a5 >>> 1);
+    var e6 = a2 + (a6 >>> 1);
+    var e7 = a3 + a5 + a1 + (a1 >>> 1);
+    var f0 = e0 + e6;
+    var f1 = e1 + (e7 >>> 2);
+    var f2 = e2 + e4;
+    var f3 = e3 + (e5 >>> 2);
+    var f4 = e2 - e4;
+    var f5 = (e3 >>> 2) - e5;
+    var f6 = e0 - e6;
+    var f7 = e7 - (e1 >>> 2);
+    store64(a, f0 + f7);
+    store64(a + step, f2 + f5);
+    store64(a + (2 * step), f4 + f3);
+    store64(a + (3 * step), f6 + f1);
+    store64(a + (4 * step), f6 - f1);
+    store64(a + (5 * step), f4 - f3);
+    store64(a + (6 * step), f2 - f5);
+    store64(a + (7 * step), f0 - f7);
+    return 0;
+}
+
+# 8.5.7 then 8.5.13: the 64 levels lst in zig-zag order at qP, under the 8x8 list's level scales ls8 (H264_RC_LS8_LIST
+# bytes: [ m ][ 64 ]), to the residual r[ i * 8 + j ].
+fn h264_rc_resid8(lst, qp, r, ls8): i64 {
     var qd = qp / 6;
-    var ls = H264_RC_TAB + H264_RC_LS + ((qp % 6) * 128);
+    var ls = ls8 + ((qp % 6) * 512);
+    var zz = H264_RC_TAB + H264_RC_ZZ8;
+    var k = 0;
+    while (k < 64) {
+        var c = load64(lst + (k * 8));
+        var pos = load64(zz + (k * 8)) * 8;
+        var d = 0;
+        if (c != 0) {
+            if (qp >= 36) {
+                d = (c * load64(ls + pos)) << (qd - 6);   # (8-356)
+            } else {
+                d = ((c * load64(ls + pos)) + (1 << (5 - qd))) >>> (6 - qd);   # (8-357)
+            }
+        }
+        store64(r + pos, d);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 8) { h264_rc_itx8(r + (k * 64), 8); k = k + 1; }   # rows
+    k = 0;
+    while (k < 8) { h264_rc_itx8(r + (k * 8), 64); k = k + 1; }   # columns
+    k = 0;
+    while (k < 64) { store64(r + (k * 8), (load64(r + (k * 8)) + 32) >>> 6); k = k + 1; }
+    return 0;
+}
+
+# 8.5.6 then 8.5.12: the 16 levels lst[ 0..15 ] in zig-zag order (with bypass 1, lst[ 0 ] is a DC already scaled by
+# 8.5.10 / 8.5.11 and kept as d00, 8-335) at qP, under the 4x4 list's level scales ls4 (H264_RC_LS4_LIST bytes: [ m ]
+# [ 16 ]), to the residual r[ i * 4 + j ] (row i, column j).
+fn h264_rc_resid(lst, qp, bypass, r, ls4): i64 {
+    var qd = qp / 6;
+    var ls = ls4 + ((qp % 6) * 128);
     var d = r;   # d, e, f, g, h computed in place in r
     var k = 0;
     while (k < 16) { store64(d + (k * 8), 0); k = k + 1; }
@@ -475,8 +908,9 @@ fn h264_rc_resid(lst, qp, bypass, r): i64 {
     return 0;
 }
 
-# 8.5.10: Intra16x16DCLevel lst[ 0..15 ] (zig-zag order) at qP to dcY[ i * 4 + j ].
-fn h264_rc_luma_dc(lst, qp, dc): i64 {
+# 8.5.10: Intra16x16DCLevel lst[ 0..15 ] (zig-zag order) at qP, under list ls4 (as h264_rc_resid's), to
+# dcY[ i * 4 + j ].
+fn h264_rc_luma_dc(lst, qp, dc, ls4): i64 {
     var k = 0;
     while (k < 16) { store64(dc + (load64(H264_RC_TAB + H264_RC_ZZ + (k * 8)) * 8), load64(lst + (k * 8))); k = k + 1; }
     # f = A * c * A, A = [ 1 1 1 1 ; 1 1 -1 -1 ; 1 -1 -1 1 ; 1 -1 1 -1 ] (8-320): rows, then columns
@@ -493,7 +927,7 @@ fn h264_rc_luma_dc(lst, qp, dc): i64 {
         store64(row + 24, (c0 - c1) + c2 - c3);
         i = i + 1;
     }
-    var ls = load64(H264_RC_TAB + H264_RC_LS + ((qp % 6) * 128));   # LevelScale4x4( qP % 6, 0, 0 )
+    var ls = load64(ls4 + ((qp % 6) * 128));   # LevelScale4x4( qP % 6, 0, 0 )
     var qd = qp / 6;
     var j = 0;
     while (j < 4) {
@@ -521,13 +955,14 @@ fn h264_rc_luma_dc(lst, qp, dc): i64 {
     return 0;
 }
 
-# 8.5.11 at ChromaArrayType 1: ChromaDCLevel c[ 0..3 ] (raster, 8-304) at qP (QP'C) to dcC[ i * 2 + j ].
-fn h264_rc_chroma_dc(c, qp, dc): i64 {
+# 8.5.11 at ChromaArrayType 1: ChromaDCLevel c[ 0..3 ] (raster, 8-304) at qP (QP'C), under list ls4, to
+# dcC[ i * 2 + j ].
+fn h264_rc_chroma_dc(c, qp, dc, ls4): i64 {
     var c0 = load64(c);
     var c1 = load64(c + 8);
     var c2 = load64(c + 16);
     var c3 = load64(c + 24);
-    var ls = load64(H264_RC_TAB + H264_RC_LS + ((qp % 6) * 128));
+    var ls = load64(ls4 + ((qp % 6) * 128));
     var qd = qp / 6;
     # f = [ 1 1 ; 1 -1 ] * c * [ 1 1 ; 1 -1 ] (8-324), then (8-326)
     store64(dc, (((c0 + c1 + c2 + c3) * ls) << qd) >>> 5);
@@ -582,9 +1017,22 @@ fn h264_rc_flags4(blk, a, b, c, d): i64 {
     return fl;
 }
 
+# The same for Intra_8x8 and luma8x8BlkIdx b8 (8.3.2.2): p[ 8..15, -1 ] of block 0 lie in mbAddrB, of block 1 in
+# mbAddrC, of block 2 in block 1, and of block 3 nowhere (right of the macroblock, not above it).
+fn h264_rc_flags8(b8, a, b, c, d): i64 {
+    var left = (b8 & 1) == 0;
+    var top = b8 < 2;
+    var fl = 0;
+    if ((left == 0) || a) { fl = fl | H264_RC_L; }
+    if ((top == 0) || b) { fl = fl | H264_RC_T; }
+    if ((b8 == 3) || ((b8 == 0) && d) || ((b8 == 1) && b) || ((b8 == 2) && a)) { fl = fl | H264_RC_TL; }
+    if ((b8 == 2) || ((b8 == 0) && b) || ((b8 == 1) && c)) { fl = fl | H264_RC_TR; }
+    return fl;
+}
+
 # Gather P for a block at plane origin ( bx, by ) (absolute samples) of plane `plane` of frame `f`: n top samples
-# (and, for Intra_4x4, 4 more top right), n left ones and the corner, each group read only when its flag is set (a
-# sample of a missing neighbour may lie outside the plane). lb is the index of p[ -1, 0 ].
+# (and, for Intra_4x4, 4 more top right, for Intra_8x8 8), n left ones and the corner, each group read only when its
+# flag is set (a sample of a missing neighbour may lie outside the plane). lb is the index of p[ -1, 0 ].
 fn h264_rc_gather(f, plane, bx, by, n, ntop, lb, flags, p): i64 {
     var base = dr_frame_plane_ptr(f, plane);
     var stride = dr_frame_plane_stride(f, plane);
@@ -609,7 +1057,7 @@ fn h264_rc_gather(f, plane, bx, by, n, ntop, lb, flags, p): i64 {
 }
 
 # u = Clip1( pred + r ) for an n x n block at plane origin ( bx, by ): pred[ y * pw + x ] (pred at the block) of a
-# prediction pw wide, r[ y * 4 + x ] when r != 0 (n 4) else no residual.
+# prediction pw wide, r[ y * n + x ] when r != 0 else no residual.
 fn h264_rc_put(f, plane, bx, by, n, pred, pw, r): i64 {
     var base = dr_frame_plane_ptr(f, plane);
     var stride = dr_frame_plane_stride(f, plane);
@@ -619,7 +1067,7 @@ fn h264_rc_put(f, plane, bx, by, n, pred, pw, r): i64 {
         var x = 0;
         while (x < n) {
             var v = load64(pred + (((y * pw) + x) * 8));
-            if (r != 0) { v = v + load64(r + (((y * 4) + x) * 8)); }
+            if (r != 0) { v = v + load64(r + (((y * n) + x) * 8)); }
             store16(row + (x * 2), dr_clip1(v, 8));
             x = x + 1;
         }
@@ -627,6 +1075,23 @@ fn h264_rc_put(f, plane, bx, by, n, pred, pw, r): i64 {
     }
     return 0;
 }
+
+# The 8x8 residual r added to the luma samples at ( bx, by ) of frame f, where the prediction lies (uij of 8-303).
+fn h264_rc_add8(f, bx, by, r): i64 {
+    var stride = dr_frame_plane_stride(f, 0);
+    var row = dr_frame_plane_ptr(f, 0) + (((by * stride) + bx) * 2);
+    var k = 0;
+    while (k < 64) {
+        var at = row + ((((k >> 3) * stride) + (k & 7)) * 2);
+        store16(at, dr_clip1(load16(at) + load64(r + (k * 8)), 8));
+        k = k + 1;
+    }
+    return 0;
+}
+
+# 1 when 8x8 luma block b8 of mb (transform_size_8x8_flag 1) holds a non-zero level: under CAVLC its levels are
+# counted on its four 4x4 blocks apart, under CABAC together on each (src/h264_mb.cyr).
+fn h264_rc_coded8(mb, b8): i64 { return load32(mb + 80 + (b8 * 4)) != 0; }
 
 # A neighbouring macroblock n (-1: not available) as an Intra macroblock's prediction sees it: under
 # constrained_intra_pred_flag an Inter macroblock's samples are "not available for Intra prediction" (8.3.1.2,
@@ -751,8 +1216,10 @@ fn h264_rc_chroma_sample(ref, plane, cw, ch, xc, yc, mvx, mvy): i64 {
 }
 
 # The chroma residual of plane 1 + ci added to the prediction pred[ 8 x 8 ] and put (8.5.11, 8.5.12, 8.5.14): the
-# 2x2 DC (when coded_block_pattern codes chroma), then each 4x4 block with its DC and AC levels.
-fn h264_rc_chroma_put(f, mb, co, ci, qp, off, mx, my, pred): i64 {
+# 2x2 DC (when coded_block_pattern codes chroma), then each 4x4 block with its DC and AC levels, under the component's
+# scaling list: ScalingList4x4[ 1 + ci ], or [ 4 + ci ] for an Inter macroblock (8.5.9), of the level scales `scales`.
+fn h264_rc_chroma_put(f, mb, co, ci, qp, off, mx, my, pred, scales): i64 {
+    var ls4 = scales + ((1 + ci + (3 * h264_mb_is_inter(mb))) * H264_RC_LS4_LIST);
     var s = H264_RC_SCR;
     var lst = s + H264_RC_LST;
     var r = s + H264_RC_R;
@@ -760,7 +1227,7 @@ fn h264_rc_chroma_put(f, mb, co, ci, qp, off, mx, my, pred): i64 {
     var qpc = h264_rc_qpc(qp, off);
     var k = 0;
     while (k < 4) { store64(cdc + (k * 8), 0); k = k + 1; }
-    if (h264_mb_cbp_chroma(mb) != 0) { h264_rc_chroma_dc(co + H264_COEF_CDC + (ci * 32), qpc, cdc); }
+    if (h264_mb_cbp_chroma(mb) != 0) { h264_rc_chroma_dc(co + H264_COEF_CDC + (ci * 32), qpc, cdc, ls4); }
     var cb = 0;
     while (cb < 4) {
         var cx = (cb & 1) * 4;
@@ -772,7 +1239,7 @@ fn h264_rc_chroma_put(f, mb, co, ci, qp, off, mx, my, pred): i64 {
             k = 0;
             var acp = co + H264_COEF_CAC + (((ci * 4) + cb) * 128);
             while (k < 15) { store64(lst + ((k + 1) * 8), load64(acp + (k * 8))); k = k + 1; }
-            h264_rc_resid(lst, qpc, 1, r);
+            h264_rc_resid(lst, qpc, 1, r, ls4);
             rrc = r;
         }
         h264_rc_put(f, 1 + ci, (mx >> 1) + cx, (my >> 1) + cy, 4, pred + (((cy * 8) + cx) * 8), 8, rrc);
@@ -841,7 +1308,8 @@ fn h264_rc_weigh(pwt, wbi, iw1, pf, r0, r1, c, v0, v1): i64 {
 # An inter macroblock (P_Skip, a P type of Table 7-13, B_Skip, a B type of Table 7-14) into frame f: each 4x4 luma
 # block predicted from the reference frame each list it uses names (its 8x8 quarter's derived prediction flags and
 # reference indices) with its motion vectors, weighted (h264_rc_weigh), its residual added (the 4x4 blocks of 8.5.12
-# at QPY, as an Intra_4x4 macroblock's); the chroma predicted sample by sample with the vectors of the luma block over
+# at QPY, as an Intra_4x4 macroblock's; with transform_size_8x8_flag the 8x8 blocks of 8.5.13 once the luma is
+# predicted); the chroma predicted sample by sample with the vectors of the luma block over
 # it, weighted the same way, then its residual (8.5.11). Returns DR_OK, or H264_ERR_BAD_REF for a quarter predicting
 # from no list or from a list the slice lacks (a parse-only slice never reconstructs).
 fn h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr): i64 {
@@ -862,6 +1330,8 @@ fn h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr): i64 {
     var pred1 = s + H264_RC_PRED1;
     var r = s + H264_RC_R;
     var qp = h264_mb_qp(mb);
+    var t8 = h264_mb_t8(mb);
+    var scales = h264_rc_scales(p);
     var iw[32];   # 32 bytes: each quarter's implicit weight w1 (i64; weighted_bipred_idc 2, both lists)
     var q = 0;
     while (q < 4) {
@@ -897,12 +1367,21 @@ fn h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr): i64 {
             k = k + 1;
         }
         var rr = 0;
-        if (h264_mb_tc_luma(mb, blk) != 0) {
-            h264_rc_resid(co + (blk * 128), qp, 0, r);
+        if ((t8 == 0) && (h264_mb_tc_luma(mb, blk) != 0)) {
+            h264_rc_resid(co + (blk * 128), qp, 0, r, scales + (3 * H264_RC_LS4_LIST));   # Sl_4x4_Inter_Y
             rr = r;
         }
         h264_rc_put(f, 0, mx + bx, my + by, 4, pred, 4, rr);
         blk = blk + 1;
+    }
+    var b8 = 0;
+    while ((t8 != 0) && (b8 < 4)) {
+        if (h264_rc_coded8(mb, b8)) {
+            # Sl_8x8_Inter_Y
+            h264_rc_resid8(co + (b8 * 512), qp, s + H264_RC_R8, scales + H264_RC_LS8 + H264_RC_LS8_LIST);
+            h264_rc_add8(f, mx + ((b8 & 1) * 8), my + ((b8 >> 1) * 8), s + H264_RC_R8);
+        }
+        b8 = b8 + 1;
     }
     var ci = 0;
     while (ci < 2) {
@@ -935,7 +1414,7 @@ fn h264_rc_inter_mb(p, f, addr, cqp_cb, cqp_cr): i64 {
         }
         var off = cqp_cb;
         if (ci == 1) { off = cqp_cr; }
-        h264_rc_chroma_put(f, mb, co, ci, qp, off, mx, my, pred);
+        h264_rc_chroma_put(f, mb, co, ci, qp, off, mx, my, pred, scales);
         ci = ci + 1;
     }
     return DR_OK;
@@ -986,8 +1465,27 @@ fn h264_recon_mb(p, f, addr, slice, cqp_cb, cqp_cr): i64 {
     var nc = h264_rc_nb_intra(p, h264_rc_nb_cd(p, addr, 0, slice));
     var nd = h264_rc_nb_intra(p, h264_rc_nb_cd(p, addr, 1, slice));
     var qp = h264_mb_qp(mb);
+    var scales = h264_rc_scales(p);
     var rc = DR_OK;
-    if (kind == H264_MB_I4X4) {   # 8.3.1.2 then 8.5.1, block by block
+    if ((kind == H264_MB_I4X4) && (h264_mb_t8(mb) != 0)) {   # Intra_8x8: 8.3.2.2 then 8.5.3, block by block
+        var b8 = 0;
+        while (b8 < 4) {
+            var x8 = mx + ((b8 & 1) * 8);
+            var y8 = my + ((b8 >> 1) * 8);
+            var fl8 = h264_rc_flags8(b8, na >= 0, nb >= 0, nc >= 0, nd >= 0);
+            h264_rc_gather(f, 0, x8, y8, 8, 16, 17, fl8, pp);
+            rc = h264_rc_pred8(pp, fl8, h264_mb_i4_mode(mb, b8 * 4), s + H264_RC_PF, pred);
+            if (rc != DR_OK) { return rc; }
+            var r8 = 0;
+            if (h264_rc_coded8(mb, b8)) {
+                r8 = s + H264_RC_R8;
+                h264_rc_resid8(co + (b8 * 512), qp, r8, scales + H264_RC_LS8);   # Sl_8x8_Intra_Y
+            }
+            h264_rc_put(f, 0, x8, y8, 8, pred, 8, r8);
+            b8 = b8 + 1;
+        }
+    }
+    if ((kind == H264_MB_I4X4) && (h264_mb_t8(mb) == 0)) {   # Intra_4x4: 8.3.1.2 then 8.5.1, block by block
         var blk = 0;
         while (blk < 16) {
             var xo = h264_blk_x(blk);
@@ -998,13 +1496,14 @@ fn h264_recon_mb(p, f, addr, slice, cqp_cb, cqp_cr): i64 {
             if (rc != DR_OK) { return rc; }
             var rr = 0;
             if (h264_mb_tc_luma(mb, blk) != 0) {
-                h264_rc_resid(co + (blk * 128), qp, 0, r);
+                h264_rc_resid(co + (blk * 128), qp, 0, r, scales);   # Sl_4x4_Intra_Y
                 rr = r;
             }
             h264_rc_put(f, 0, mx + xo, my + yo, 4, pred, 4, rr);
             blk = blk + 1;
         }
-    } else {   # Intra_16x16: 8.3.3 then 8.5.2
+    }
+    if (kind == H264_MB_I16X16) {   # 8.3.3 then 8.5.2
         var fl16 = 0;
         if (na >= 0) { fl16 = fl16 | H264_RC_L; }
         if (nb >= 0) { fl16 = fl16 | H264_RC_T; }
@@ -1013,7 +1512,7 @@ fn h264_recon_mb(p, f, addr, slice, cqp_cb, cqp_cr): i64 {
         rc = h264_rc_pred16(pp, fl16, h264_mb_i16_mode(mb), pred);
         if (rc != DR_OK) { return rc; }
         var dc = s + H264_RC_DC;
-        h264_rc_luma_dc(co + H264_COEF_DC, qp, dc);
+        h264_rc_luma_dc(co + H264_COEF_DC, qp, dc, scales);
         var b16 = 0;
         while (b16 < 16) {
             var bx = h264_blk_x(b16);
@@ -1024,7 +1523,7 @@ fn h264_recon_mb(p, f, addr, slice, cqp_cb, cqp_cr): i64 {
                 store64(lst, dcv);   # lumaList[ 0 ]; [ 1..15 ] = Intra16x16ACLevel (8-300)
                 k = 0;
                 while (k < 15) { store64(lst + ((k + 1) * 8), load64(co + (b16 * 128) + (k * 8))); k = k + 1; }
-                h264_rc_resid(lst, qp, 1, r);
+                h264_rc_resid(lst, qp, 1, r, scales);
                 rr16 = r;
             }
             h264_rc_put(f, 0, mx + bx, my + by, 4, pred + (((by * 16) + bx) * 8), 16, rr16);
@@ -1043,7 +1542,7 @@ fn h264_recon_mb(p, f, addr, slice, cqp_cb, cqp_cr): i64 {
         if (rc != DR_OK) { return rc; }
         var off = cqp_cb;
         if (ci == 1) { off = cqp_cr; }
-        h264_rc_chroma_put(f, mb, co, ci, qp, off, mx, my, pred);
+        h264_rc_chroma_put(f, mb, co, ci, qp, off, mx, my, pred, scales);
         ci = ci + 1;
     }
     return DR_OK;
