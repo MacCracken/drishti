@@ -1,0 +1,591 @@
+# tests/h264_enc.tcyr — H.264: the encoder (0.9.4, src/h264_enc.cyr).
+#
+# That its streams are H.264 and decode to its reconstruction is judged by ffmpeg and openh264 in `make
+# conformance-h264` (section enc). What no decoder can judge is whether it chose well: a stream coded with the worse of
+# two modes decodes as perfectly. So the decisions are held here, bit for bit, to scripts/refs/h264_enc_ref.py, a whole
+# intra encoder written from this one's stated rules over the spec-literal ports: 22 pictures, every decide bit, QP 0
+# to 51, sources that bring out each kind of macroblock. Beside them: what the API refuses and that a refusal changes
+# nothing, the level of every picture size and rate, the padding, the round trip through drishti's own decoder with
+# freed memory poisoned, the memory bound, and every failed allocation.
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — A.2.1, A.2.1.1, A.3.1 (Table A-1), 7.4.3, 8.2.1.3.
+include "src/main.cyr"
+
+var Lcg = 0;
+fn lcg(): i64 {
+    Lcg = ((Lcg * 1103515245) + 12345) & 2147483647;
+    return Lcg >> 8;
+}
+
+# A picture w x h from the generator, over whole macroblocks as the port makes it (its source( ), the same integers):
+# kind 0 ramps and edges with a little noise, 1 noise, 2 smooth, 3 zeros and noise. The visible w x h of it.
+fn fx_source(seed, w, h, kind): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 0, &e);
+    Lcg = seed;
+    var p = 0;
+    while (p < 3) {
+        var n = 16;
+        if (p > 0) { n = 8; }
+        var wn = ((w + 15) / 16) * n;
+        var hn = ((h + 15) / 16) * n;
+        var a = (lcg() % 7) + 1;
+        var b = (lcg() % 5) + 1;
+        var edge = lcg() % wn;
+        var y = 0;
+        while (y < hn) {
+            var x = 0;
+            while (x < wn) {
+                var r = lcg();
+                var v = 40 + (x * a) + (y * b) + (r % 5);
+                if ((x + (y >> 1)) > edge) { v = v + 90; }
+                if (kind == 1) { v = r & 255; }
+                if (kind == 2) { v = 60 + (((x * a) + (y * b)) >> 2); }
+                if (kind == 3) {
+                    v = (r >> 3) & 255;
+                    if ((r & 3) != 0) { v = 0; }
+                }
+                if (v > 255) { v = 255; }
+                if ((x < dr_frame_plane_width(f, p)) && (y < dr_frame_plane_height(f, p))) {
+                    dr_frame_set(f, p, x, y, v);
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+
+fn digest(at, n): i64 {
+    var d = 0;
+    var k = 0;
+    while (k < n) {
+        d = ((d * 31) + load8(at + k) + k) & 1099511627775;
+        k = k + 1;
+    }
+    return d;
+}
+
+# NAL unit k of the access unit au[ 0 .. len ): its RBSP and length; its type returned, -1 for none
+fn fx_unit(au, len, k, out_rb, out_n): i64 {
+    var s = h264_scan_init(au, len);
+    var nal = 0;
+    var n = 0;
+    var i = 0;
+    while (i <= k) {
+        if (h264_scan_next(s, &nal, &n) != DR_OK) { return 0 - 1; }
+        i = i + 1;
+    }
+    if (h264_rbsp_extract(nal + 1, n - 1, out_rb, out_n) != DR_OK) { return 0 - 1; }
+    return load8(nal) & 31;
+}
+
+var Kat_N = 0;
+var Kat_Bad = 0;
+fn kat(seed, kind, wm, hm, qp, decide, bytes, dig, n16, n4, npcm): i64 {
+    var err = 0;
+    var e = h264_encoder_new(qp, decide, &err);
+    var src = fx_source(seed, wm * 16, hm * 16, kind);
+    var len = 0;
+    var au = h264_encoder_encode(e, src, &len, 0, &err);
+    var rb = 0;
+    var n = 0;
+    var ok = au != 0;
+    if (ok) { ok = fx_unit(au, len, 2, &rb, &n) == H264_NAL_IDR; }
+    if (ok) { ok = (n == bytes) && (digest(rb, n) == dig); }
+    if ((h264_encoder_mbs(e, 0) != n16) || (h264_encoder_mbs(e, 1) != n4)) { ok = 0; }
+    if (h264_encoder_mbs(e, 2) != npcm) { ok = 0; }
+    if (ok == 0) {
+        Kat_Bad = Kat_Bad + 1;
+        print("  seed ", 7);
+        print_num(seed);
+        print(" bytes ", 7);
+        print_num(n);
+        print(" err ", 5);
+        print_num(err);
+        print("\n", 1);
+    }
+    Kat_N = Kat_N + 1;
+    return 0;
+}
+fn test_kats(): i64 {
+    # h264_enc_ref.py --answers: (seed, source kind, macroblocks wide, high, QP, decide) -> the slice RBSP's
+    # bytes and digest, the macroblocks coded Intra_16x16, I_NxN, I_PCM
+    kat(11, 0, 3, 3, 28, 0, 389, 826947172889, 9, 0, 0);
+    kat(12, 0, 3, 3, 28, 1, 333, 344649629112, 9, 0, 0);
+    kat(13, 0, 3, 3, 28, 2, 339, 662779162391, 2, 7, 0);
+    kat(14, 0, 3, 3, 28, 4, 255, 93151821211, 9, 0, 0);
+    kat(15, 0, 3, 3, 28, 7, 210, 508444415982, 5, 4, 0);
+    kat(16, 0, 4, 2, 10, 7, 1049, 190233484495, 2, 6, 0);
+    kat(17, 0, 2, 4, 40, 7, 129, 485429230657, 6, 2, 0);
+    kat(18, 0, 3, 3, 51, 7, 97, 234537483074, 9, 0, 0);
+    kat(19, 0, 3, 2, 0, 7, 1509, 187562618111, 0, 6, 0);
+    kat(20, 2, 3, 3, 20, 7, 116, 487166152684, 6, 3, 0);
+    kat(21, 2, 3, 3, 36, 7, 53, 155510481018, 9, 0, 0);
+    kat(22, 1, 2, 2, 30, 7, 913, 548288243025, 0, 4, 0);
+    kat(23, 1, 3, 2, 17, 7, 2320, 995523122476, 0, 0, 6);
+    kat(24, 1, 2, 2, 4, 1, 1548, 1033005529059, 0, 0, 4);
+    kat(25, 3, 2, 2, 8, 7, 1548, 503235119591, 0, 0, 4);
+    kat(26, 3, 3, 2, 24, 7, 1611, 206556932482, 0, 6, 0);
+    kat(27, 0, 1, 4, 22, 7, 236, 233722731122, 2, 2, 0);
+    kat(28, 0, 4, 1, 22, 7, 188, 743527321817, 2, 2, 0);
+    kat(29, 0, 1, 1, 26, 7, 97, 148359016998, 0, 1, 0);
+    kat(30, 1, 3, 2, 20, 3, 2027, 765002594869, 0, 6, 0);
+    kat(31, 0, 5, 3, 33, 7, 194, 268747962415, 11, 4, 0);
+    kat(32, 2, 4, 3, 12, 6, 324, 716544502319, 2, 10, 0);
+    assert_eq(Kat_N, 22, "22 pictures");
+    assert_eq(Kat_Bad, 0, "each coded as the port codes it, bit for bit");
+    return 0;
+}
+
+fn test_lambda(): i64 {
+    var t = alloc(52 * 8);
+    # h264_enc_ref.py --lambda: Round( 256 * 0.85 * 2^( ( QP - 12 ) / 3 ) ), QP 0..51
+    dr_fill4(t, 0, 14, 17, 22, 27);
+    dr_fill4(t, 4, 34, 43, 54, 69);
+    dr_fill4(t, 8, 86, 109, 137, 173);
+    dr_fill4(t, 12, 218, 274, 345, 435);
+    dr_fill4(t, 16, 548, 691, 870, 1097);
+    dr_fill4(t, 20, 1382, 1741, 2193, 2763);
+    dr_fill4(t, 24, 3482, 4387, 5527, 6963);
+    dr_fill4(t, 28, 8773, 11053, 13926, 17546);
+    dr_fill4(t, 32, 22107, 27853, 35092, 44214);
+    dr_fill4(t, 36, 55706, 70185, 88427, 111411);
+    dr_fill4(t, 40, 140369, 176854, 222822, 280739);
+    dr_fill4(t, 44, 353709, 445645, 561477, 707417);
+    dr_fill4(t, 48, 891290, 1122955, 1414834, 1782579);
+    var bad = 0;
+    var q = 0;
+    while (q < 52) {
+        var d = h264_enc_lambda(q) - load64(t + (q * 8));
+        if (d != 0) { bad = bad + 1; }
+        q = q + 1;
+    }
+    assert_eq(bad, 0, "lambda at every QP");
+    return 0;
+}
+
+# ================================================================
+# The stream through drishti's own decoder
+# ================================================================
+
+# 1 when the visible samples of frames a and b are the same
+fn same(a, b): i64 {
+    if ((dr_frame_width(a) != dr_frame_width(b)) || (dr_frame_height(a) != dr_frame_height(b))) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+
+# n pictures w x h at QP qp (moving by dq), decided by `decide`, each decoded as it comes: the pictures that come back
+# as reconstructed, each straight away (no reordering)
+fn trip(w, h, n, kind, qp, dq, decide): i64 {
+    var err = 0;
+    var e = h264_encoder_new(qp, decide, &err);
+    var d = h264_decoder_new();
+    var good = 0;
+    var k = 0;
+    while (k < n) {
+        var src = fx_source(1000 + k, w, h, kind);
+        h264_encoder_set_qp(e, qp + (k * dq));
+        var len = 0;
+        var rec = 0;
+        var au = h264_encoder_encode(e, src, &len, &rec, &err);
+        if (au == 0) { return 0 - err; }
+        var used = 0;
+        if (h264_decoder_push_annexb(d, au, len, &used) != DR_OK) { return 0 - 1000; }
+        if (used != len) { return 0 - 1001; }
+        # the last slice's picture is whole at once, but nothing says so before the next access unit: ask for it
+        if (h264_decoder_flush(d) != DR_OK) { return 0 - 1002; }
+        var f = h264_decoder_output(d);
+        if (f == 0) { return 0 - 1003; }
+        good = good + same(f, rec);
+        if (h264_decoder_output(d) != 0) { return 0 - 1004; }
+        k = k + 1;
+    }
+    return good;
+}
+fn test_round_trip(): i64 {
+    dr_alloc_set_poison(1);
+    assert_eq(trip(48, 32, 4, 0, 20, 5, 7), 4, "48 x 32");
+    assert_eq(trip(2, 2, 3, 0, 24, 0, 7), 3, "2 x 2");
+    assert_eq(trip(34, 18, 3, 0, 24, 6, 7), 3, "34 x 18: cropped on both sides");
+    assert_eq(trip(16, 50, 3, 1, 14, 4, 7), 3, "16 x 50, noise about the 3200-bit limit");
+    assert_eq(trip(62, 16, 3, 3, 0, 1, 7), 3, "62 x 16, zero samples at the lowest QPs");
+    assert_eq(trip(48, 48, 2, 1, 51, 0 - 51, 0), 2, "QP 51, then 0, deciding nothing");
+    dr_alloc_set_poison(0);
+    return 0;
+}
+
+# I_PCM: exact but for a sample of 0, which A.2.1 does not allow: it comes back as 1.
+fn test_pcm(): i64 {
+    var err = 0;
+    var e = h264_encoder_new(0, 0, &err);
+    assert_eq(h264_encoder_set_deblock(e, 0, 0, 0), DR_OK, "no loop filter");
+    var src = fx_source(5, 32, 16, 3);
+    var len = 0;
+    var rec = 0;
+    assert(h264_encoder_encode(e, src, &len, &rec, &err) != 0, "zeros and noise at QP 0");
+    assert_eq(h264_encoder_mbs(e, 2), 2, "two I_PCM macroblocks");
+    var bad = 0;
+    var zeros = 0;
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(src, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(src, p)) {
+                var want = dr_frame_get(src, p, x, y);
+                if (want == 0) { want = 1; zeros = zeros + 1; }
+                if (dr_frame_get(rec, p, x, y) != want) { bad = bad + 1; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    assert_eq(bad, 0, "every sample its own, a 0 coded as 1");
+    assert_gt(zeros, 300, "and there were zeros");
+    return 0;
+}
+
+# ================================================================
+# The parameter sets
+# ================================================================
+
+fn test_level(): i64 {
+    # the smallest picture, then each level at its frame size and at its rate, and one past either
+    assert_eq(h264_enc_level(1, 1, 30, 1), 10, "16 x 16 at 30");
+    assert_eq(h264_enc_level(11, 9, 15, 1), 10, "QCIF at 15: 1485 macroblocks a second, level 1's all");
+    assert_eq(h264_enc_level(11, 9, 16, 1), 11, "at 16");
+    assert_eq(h264_enc_level(10, 10, 1, 1), 11, "100 macroblocks: past level 1's 99");
+    assert_eq(h264_enc_level(22, 18, 30, 1), 13, "CIF at 30");
+    assert_eq(h264_enc_level(45, 30, 30, 1), 30, "720 x 480 at 30: 40500");
+    assert_eq(h264_enc_level(45, 30, 30000, 1001), 30, "at 30000 / 1001");
+    assert_eq(h264_enc_level(45, 36, 25, 1), 30, "720 x 576 at 25: 40500");
+    assert_eq(h264_enc_level(45, 36, 26, 1), 31, "at 26");
+    assert_eq(h264_enc_level(80, 45, 30, 1), 31, "720p at 30: 108000");
+    assert_eq(h264_enc_level(80, 45, 60, 1), 32, "at 60");
+    assert_eq(h264_enc_level(120, 68, 30, 1), 40, "1080p at 30");
+    assert_eq(h264_enc_level(120, 68, 60, 1), 42, "at 60");
+    assert_eq(h264_enc_level(120, 68, 240, 1), 52, "at 240: past level 5.1's rate");
+    assert_eq(h264_enc_level(240, 135, 30, 1), 51, "2160p at 30");
+    assert_eq(h264_enc_level(240, 135, 60, 1), 52, "at 60");
+    assert_eq(h264_enc_level(480, 270, 30, 1), 60, "4320p at 30");
+    assert_eq(h264_enc_level(480, 270, 60, 1), 61, "at 60");
+    assert_eq(h264_enc_level(480, 270, 120, 1), 62, "at 120");
+    assert_eq(h264_enc_level(480, 270, 1000, 1), 62, "a rate past every level's is the highest's");
+    assert_eq(h264_enc_level(28, 1, 1, 1), 10, "28 macroblocks in a row: 784 <= 8 * 99");
+    assert_eq(h264_enc_level(29, 1, 1, 1), 11, "29: 841 is past it");
+    assert_eq(h264_enc_level(1, 29, 1, 1), 11, "and 29 high");
+    assert_eq(h264_enc_level(1055, 132, 1, 1), 60, "1055 x 132: 139260, the widest");
+    assert_eq(h264_enc_level(1056, 1, 1, 1), 0, "1056 macroblocks in a row: no level");
+    assert_eq(h264_enc_level(374, 373, 1, 1), 0, "139502 macroblocks: none");
+    var rows = alloc(32);
+    var sum = 0;
+    var k = 0;
+    while (k < 19) {
+        h264_enc_level_row(k, rows);
+        sum = sum + load64(rows) + (3 * load64(rows + 8)) + (7 * load64(rows + 16));
+        k = k + 1;
+    }
+    assert_eq(sum, 106905899, "Table A-1's 19 rows, summed");
+    return 0;
+}
+
+# What the stream says of itself, read back by the parsers.
+fn fx_sets(e, w, h, out_sps, out_pps): i64 {
+    var err = 0;
+    var len = 0;
+    var au = h264_encoder_encode(e, fx_source(3, w, h, 2), &len, 0, &err);
+    if (au == 0) { return err; }
+    var rb = 0;
+    var n = 0;
+    assert_eq(load8(au) + load8(au + 1) + load8(au + 2), 0, "a 4-byte start code first");
+    assert_eq(fx_unit(au, len, 0, &rb, &n), H264_NAL_SPS, "the SPS");
+    store64(out_sps, h264_sps_parse(rb, n, &err));
+    assert_eq(fx_unit(au, len, 1, &rb, &n), H264_NAL_PPS, "the PPS");
+    store64(out_pps, h264_pps_parse(rb, n, 0, &err));
+    assert_eq(fx_unit(au, len, 2, &rb, &n), H264_NAL_IDR, "the IDR slice");
+    assert_eq(fx_unit(au, len, 3, &rb, &n), 0 - 1, "and nothing more");
+    return DR_OK;
+}
+fn test_sets(): i64 {
+    var err = 0;
+    var e = h264_encoder_new(26, 0, &err);
+    var s = 0;
+    var p = 0;
+    assert_eq(h264_encoder_set_frame_rate(e, 30000, 1001), DR_OK, "29.97 pictures a second");
+    assert_eq(fx_sets(e, 38, 20, &s, &p), DR_OK, "38 x 20");
+    assert_eq(h264_sps_profile_idc(s), 66, "Baseline");
+    assert_eq(h264_sps_constraint_flags(s), 3, "constraint_set0_flag and _set1_flag: Constrained Baseline");
+    assert_eq(h264_sps_level_idc(s), 10, "level 1");
+    assert_eq(h264_sps_width(s), 38, "its width");
+    assert_eq(h264_sps_height(s), 20, "and height");
+    assert_eq(h264_sps_crop_right(s), 5, "ten samples cropped right, in twos");
+    assert_eq(h264_sps_crop_bottom(s), 6, "twelve below");
+    assert_eq(h264_sps_pic_order_cnt_type(s), 2, "output order is decoding order");
+    assert_eq(h264_sps_max_num_ref_frames(s), 0, "no reference frame");
+    assert_eq(h264_sps_max_num_reorder_frames(s), 0, "no reordering");
+    assert_eq(h264_sps_max_dec_frame_buffering(s), 0, "no buffering");
+    assert_eq(h264_sps_num_units_in_tick(s), 1001, "the tick: a field");
+    assert_eq(h264_sps_time_scale(s), 60000, "two of them a frame");
+    assert_eq(h264_sps_fixed_frame_rate(s), 1, "at a fixed rate");
+    assert_eq(h264_pps_entropy_coding_mode(p), 0, "CAVLC");
+    assert_eq(h264_pps_deblocking_flag(p), 1, "each slice controls its loop filter");
+    e = h264_encoder_new(26, 0, &err);
+    assert_eq(fx_sets(e, 64, 32, &s, &p), DR_OK, "64 x 32");
+    assert_eq(h264_sps_cropping_flag(s), 0, "whole macroblocks: no cropping");
+    assert_eq(h264_sps_timing_info_flag(s), 0, "no rate given: none said");
+    e = h264_encoder_new(26, 0, &err);
+    assert_eq(fx_sets(e, 64, 30, &s, &p), DR_OK, "64 x 30");
+    assert_eq(h264_sps_cropping_flag(s), 1, "cropped below alone");
+    e = h264_encoder_new(26, 0, &err);
+    assert_eq(fx_sets(e, 62, 32, &s, &p), DR_OK, "62 x 32");
+    assert_eq(h264_sps_cropping_flag(s), 1, "cropped right alone");
+    var rec = alloc(H264_SPS_SIZE);
+    assert_eq(h264_enc_sps(e, rec, 16384, 2192), DR_ERR_OVERSIZE, "1024 x 137 macroblocks: no level holds it");
+    assert_eq(h264_enc_sps(e, rec, 16384, 2176), DR_OK, "1024 x 136: the largest");
+    return 0;
+}
+
+# The slice header of each picture: its QP, idr_pic_id, the loop filter's controls.
+fn fx_header(e, st, w, h): i64 {
+    var err = 0;
+    var len = 0;
+    var au = h264_encoder_encode(e, fx_source(4, w, h, 2), &len, 0, &err);
+    var rb = 0;
+    var n = 0;
+    fx_unit(au, len, 0, &rb, &n);
+    h264_ps_store_add_sps(st, rb, n);
+    fx_unit(au, len, 1, &rb, &n);
+    h264_ps_store_add_pps(st, rb, n);
+    fx_unit(au, len, 2, &rb, &n);
+    var br = dr_br_init(rb, n);
+    return h264_slice_header_parse(br, H264_NAL_IDR, 3, st, &err);
+}
+fn test_headers(): i64 {
+    var err = 0;
+    var st = h264_ps_store_new();
+    var e = h264_encoder_new(33, 0, &err);
+    var sh = fx_header(e, st, 32, 32);
+    assert_eq(h264_sh_qp(sh), 33, "SliceQPY");
+    assert_eq(h264_sh_idr_pic_id(sh), 0, "idr_pic_id 0");
+    assert_eq(h264_sh_slice_type(sh), 7, "every slice I");
+    assert_eq(h264_sh_disable_deblock(sh), 0, "the loop filter on");
+    assert_eq(h264_encoder_set_qp(e, 0), DR_OK, "QP 0");
+    assert_eq(h264_encoder_set_deblock(e, 1, 0 - 6, 6), DR_OK, "offsets at both ends");
+    sh = fx_header(e, st, 32, 32);
+    assert_eq(h264_sh_qp(sh), 0, "follows");
+    assert_eq(h264_sh_idr_pic_id(sh), 1, "idr_pic_id 1");
+    assert_eq(h264_sh_alpha_offset_div2(sh), 0 - 6, "alpha");
+    assert_eq(h264_sh_beta_offset_div2(sh), 6, "beta");
+    assert_eq(h264_encoder_set_deblock(e, 0, 3, 3), DR_OK, "off");
+    sh = fx_header(e, st, 32, 32);
+    assert_eq(h264_sh_disable_deblock(sh), 1, "says so");
+    assert_eq(h264_sh_idr_pic_id(sh), 0, "idr_pic_id 0 again: two in a row differ");
+    assert_eq(h264_encoder_count(e), 3, "three pictures coded");
+    return 0;
+}
+
+# ================================================================
+# Refusals
+# ================================================================
+
+fn fx_frame(w, h, np, sx, sy, bd): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, np, sx, sy, bd, 0, &e);
+    var p = 0;
+    while (p < np) { dr_frame_fill(f, p, 100); p = p + 1; }
+    return f;
+}
+fn refused(e, src): i64 {   # the error, and that nothing comes back with it
+    var len = 5;
+    var rec = 5;
+    var err = 0;
+    var au = h264_encoder_encode(e, src, &len, &rec, &err);
+    if ((au != 0) || (len != 0) || (rec != 0)) { return 0; }
+    return err;
+}
+fn test_refusals(): i64 {
+    var err = 0;
+    assert_eq(h264_encoder_new(0 - 1, 0, &err), 0, "QP -1");
+    assert_eq(err, DR_ERR_BOUNDS, "is out of range");
+    assert_eq(h264_encoder_new(52, 0, &err), 0, "QP 52");
+    assert_eq(h264_encoder_new(20, 8, &err), 0, "decide 8: no such bit");
+    assert_eq(h264_encoder_new(20, 0 - 1, &err), 0, "decide -1");
+    assert(h264_encoder_new(51, 7, &err) != 0, "QP 51, deciding all");
+    assert_eq(err, DR_OK, "no error");
+    var e = h264_encoder_new(24, 7, &err);
+    assert_eq(h264_encoder_set_qp(e, 52), DR_ERR_BOUNDS, "set_qp 52");
+    assert_eq(h264_encoder_set_qp(e, 0 - 1), DR_ERR_BOUNDS, "set_qp -1");
+    assert_eq(h264_encoder_set_qp(0, 5), DR_ERR_BOUNDS, "no encoder");
+    assert_eq(h264_encoder_set_frame_rate(e, 0, 1), DR_ERR_BOUNDS, "no pictures a second");
+    assert_eq(h264_encoder_set_frame_rate(e, 1, 0), DR_ERR_BOUNDS, "a denominator of 0");
+    assert_eq(h264_encoder_set_frame_rate(e, 2147483648, 1), DR_ERR_BOUNDS, "time_scale would not fit 32 bits");
+    assert_eq(h264_encoder_set_frame_rate(e, 1, 2147483648), DR_ERR_BOUNDS, "nor the tick");
+    assert_eq(h264_encoder_set_frame_rate(0, 1, 1), DR_ERR_BOUNDS, "no encoder");
+    assert_eq(h264_encoder_set_deblock(e, 2, 0, 0), DR_ERR_BOUNDS, "on 2");
+    assert_eq(h264_encoder_set_deblock(e, 1, 7, 0), DR_ERR_BOUNDS, "alpha 7");
+    assert_eq(h264_encoder_set_deblock(e, 1, 0 - 7, 0), DR_ERR_BOUNDS, "alpha -7");
+    assert_eq(h264_encoder_set_deblock(e, 1, 0, 7), DR_ERR_BOUNDS, "beta 7");
+    assert_eq(h264_encoder_set_deblock(e, 1, 0, 0 - 7), DR_ERR_BOUNDS, "beta -7");
+    assert_eq(h264_encoder_set_deblock(0, 1, 0, 0), DR_ERR_BOUNDS, "no encoder");
+    # pictures it does not take, before the first and after it: the encoder codes on as if they had not come
+    var k = 0;
+    var first = 0;
+    var flen = 0;
+    var src = fx_source(6, 48, 32, 0);
+    var plain = h264_encoder_new(24, 7, &err);
+    while (k < 2) {
+        assert_eq(refused(e, fx_frame(48, 32, 1, 1, 1, 8)), DR_ERR_BOUNDS, "monochrome");
+        assert_eq(refused(e, fx_frame(48, 32, 3, 1, 0, 8)), DR_ERR_BOUNDS, "4:2:2");
+        assert_eq(refused(e, fx_frame(48, 32, 3, 0, 0, 8)), DR_ERR_BOUNDS, "4:4:4");
+        assert_eq(refused(e, fx_frame(48, 32, 3, 1, 1, 10)), DR_ERR_BOUNDS, "10 bits");
+        assert_eq(refused(e, fx_frame(47, 32, 3, 1, 1, 8)), DR_ERR_BOUNDS, "an odd width");
+        assert_eq(refused(e, fx_frame(48, 31, 3, 1, 1, 8)), DR_ERR_BOUNDS, "an odd height");
+        var hot = fx_frame(48, 32, 3, 1, 1, 8);
+        dr_frame_set(hot, 2, 23, 15, 256);
+        assert_eq(refused(e, hot), DR_ERR_BOUNDS, "a sample of 256");
+        assert_eq(refused(e, 0), DR_ERR_BOUNDS, "no picture");
+        assert_eq(refused(0, src), DR_ERR_BOUNDS, "no encoder");
+        if (k == 1) {
+            assert_eq(refused(e, fx_frame(48, 30, 3, 1, 1, 8)), DR_ERR_BOUNDS, "another height");
+            assert_eq(refused(e, fx_frame(46, 32, 3, 1, 1, 8)), DR_ERR_BOUNDS, "another width");
+            assert_eq(h264_encoder_set_frame_rate(e, 25, 1), DR_ERR_BOUNDS, "a rate after the first picture");
+        }
+        var len = 0;
+        var len2 = 0;
+        var au = h264_encoder_encode(e, src, &len, 0, &err);
+        var au2 = h264_encoder_encode(plain, src, &len2, 0, &err);
+        assert_eq(len, len2, "the next picture as long");
+        assert_eq(digest(au, len), digest(au2, len2), "and the same as an encoder that refused nothing");
+        k = k + 1;
+    }
+    assert_eq(h264_encoder_err(e), DR_OK, "no refusal stays");
+    return 0;
+}
+
+# The padding: what lies past the picture's edge is its last column and row, whatever the source's own buffer holds.
+fn test_load(): i64 {
+    var e = 0;
+    var src = fx_source(9, 18, 34, 1);
+    var pad = dr_frame_new(32, 48, 3, 1, 1, 8, 0, &e);
+    h264_enc_load(src, pad);
+    var bad = 0;
+    var p = 0;
+    while (p < 3) {
+        var w = dr_frame_plane_width(src, p);
+        var h = dr_frame_plane_height(src, p);
+        var y = 0;
+        while (y < dr_frame_plane_height(pad, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(pad, p)) {
+                var sx = x;
+                var sy = y;
+                if (sx >= w) { sx = w - 1; }
+                if (sy >= h) { sy = h - 1; }
+                if (dr_frame_get(pad, p, x, y) != dr_frame_get(src, p, sx, sy)) { bad = bad + 1; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    assert_eq(bad, 0, "every sample of the padded picture");
+    return 0;
+}
+
+# ================================================================
+# Memory
+# ================================================================
+
+# A picture size's encoder settles: after the second picture, eight more take nothing from the global allocator.
+fn test_memory(): i64 {
+    var err = 0;
+    var srcs = alloc(8 * 8);
+    var k = 0;
+    while (k < 8) { store64(srcs + (k * 8), fx_source(50 + k, 64, 48, k & 1)); k = k + 1; }
+    var e = h264_encoder_new(12, 7, &err);
+    var len = 0;
+    h264_encoder_encode(e, load64(srcs + 8), &len, 0, &err);   # noise: the longest
+    h264_encoder_encode(e, load64(srcs + 24), &len, 0, &err);
+    var held = dr_alloc_global_bytes();
+    k = 0;
+    while (k < 8) {
+        assert(h264_encoder_encode(e, load64(srcs + (k * 8)), &len, 0, &err) != 0, "coded");
+        k = k + 1;
+    }
+    assert_eq(dr_alloc_global_bytes(), held, "eight pictures from the memory of two");
+    return 0;
+}
+
+# Every failed allocation: DR_ERR_OOM from the call it fails in, and from every later one once a picture was begun.
+fn enc_oom_op(src): i64 {
+    H264_FQ_TAB = 0;
+    H264_CAVLC_T = 0;
+    var err = 0;
+    var e = h264_encoder_new(20, 7, &err);
+    if (e == 0) { return err; }
+    var len = 0;
+    var rec = 0;
+    var k = 0;
+    while (k < 2) {
+        if (h264_encoder_encode(e, src, &len, &rec, &err) == 0) {
+            var was = err;
+            if ((len != 0) || (rec != 0)) { return 1000; }
+            if (h264_encoder_err(e) != DR_OK) {
+                h264_encoder_encode(e, src, &len, &rec, &err);
+                if (err != was) { return 1001; }
+            }
+            return was;
+        }
+        k = k + 1;
+    }
+    return DR_OK;
+}
+fn test_oom(): i64 {
+    var src = fx_source(8, 32, 16, 0);
+    assert_eq(enc_oom_op(src), DR_OK, "two pictures");
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&enc_oom_op, src, &n), 0, "every failed allocation -> OOM");
+    assert_gt(n, 40, "...over every allocation");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("h264 encoder: its decisions, against the port");
+    test_kats();
+    test_lambda();
+    test_group("h264 encoder: through drishti's decoder");
+    test_round_trip();
+    test_pcm();
+    test_group("h264 encoder: the parameter sets and headers");
+    test_level();
+    test_sets();
+    test_headers();
+    test_group("h264 encoder: refusals");
+    test_refusals();
+    test_load();
+    test_group("h264 encoder: memory");
+    test_memory();
+    test_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

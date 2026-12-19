@@ -2115,14 +2115,18 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h264_trace.cyr` | `h264_` (`h264_tr_*`) | the syntax trace: every element the H.264 parsers read, as "position name value" lines comparable with JM's traces; the traced readers are the parsers' only readers (0.9.0) |
 | `src/h264_ps.cyr` | `h264_` | SPS (7.3.2.1.1) and PPS (7.3.2.2) in full, every branch: the High fields with their scaling lists kept as coded, all three POC types, VUI with HRD (Annex E), the slice group map syntax, the High tail by `more_rbsp_data()`; faithful, not scoped (crop math, the 16384 cap) |
 | `src/h264_slice.cyr` | `h264_` (`h264_ps_store_*` / `h264_sh_*`) | the parameter-set store (7.4.1.2.1) and `slice_header()` (7.3.3) in full: list modification, the weight table with its inferred weights, reference marking, every 7.4.3 range (0.9.0) |
+| `src/h264_hdrw.cyr` | `h264_` (`h264_hdrw_*`, `h264_*_write`, `h264_*_same`) | the header writers (0.9.4): SPS with scaling lists, VUI and HRD, PPS with the High tail, slice headers of every type, each the inverse of its parser; each reads back what it wrote and refuses a record that would return as another (a PPS with slice groups is `DR_ERR_UNSUPPORTED`) |
 | `src/h264_cavlc.cyr` | `h264_` (`h264_cavlc_*`) | CAVLC (9.2): `residual_block_cavlc()` with its refusals, the me(v) `coded_block_pattern` map; tables generated from the spec's text by `scripts/refs/h264_cavlc_ref.py --emit` (0.9.0 bite 2) |
 | `src/h264_cabac.cyr` | `h264_` (`h264_cabac_*`) | CABAC (9.3): the context variables' initialisation (9.3.1.1), the arithmetic decoding engine (9.3.1.2, 9.3.3.2: DecodeDecision / Bypass / Terminate, one bit at a time), the binarizations whose contexts need no neighbour (an Intra mb_type, mb_qp_delta, intra_chroma_pred_mode, the Intra_4x4 mode pair, end_of_slice_flag) and `residual_block_cabac()`; tables generated from the spec by `scripts/refs/h264_cabac_ref.py`, checked against ffmpeg's (0.9.2 bite 1); 8x8 blocks (ctxBlockCat 5, Table 9-43) and transform_size_8x8_flag (0.9.3 bite 1) |
 | `src/h264_mb.cyr` | `h264_` (`h264_pic_*` / `h264_mb_*` / `h264_mbc_*` / `h264_mv_*` / `h264_mot_*`) | `slice_data()` of I, P and B slices under CAVLC and CABAC (CABAC's ctxIdxInc from the neighbours, 9.3.3.1.1) and `macroblock_layer()` (I_NxN 4x4, Intra_16x16, I_PCM; P_Skip, the P_L0 partitions, P_8x8 / P_8x8ref0; B_Skip, B_Direct_16x16, the B partitions over L0 / L1 / Bi, B_8x8 with B_Direct_8x8): neighbours, nC, Intra4x4PredMode (with constrained intra prediction), QP; motion vectors (8.4.1) of both lists, direct prediction spatial and temporal (8.4.1.2) over the co-located picture's kept motion (`h264_pic_save_motion`); the picture's macroblock records and coefficient scratch (0.9.0 bite 2; P 0.9.1 bites 1 and 3; CABAC 0.9.2 bites 1 and 2; B parsed bite 3, their motion bite 4; transform_size_8x8_flag, Intra8x8PredMode and LumaLevel8x8 0.9.3 bite 1) |
+| `src/h264_mbw.cyr` | `h264_` (`h264_mbw_*`) | the macroblock layer writer (0.9.4): `macroblock_layer()` of Intra macroblocks under CAVLC (I_NxN 4x4 and 8x8, Intra_16x16, I_PCM) from the parser's own record and coefficients; P macroblocks come with 0.9.5 |
 | `src/h264_inter.cyr` | `h264_` (`h264_mc_*`) | inter sample prediction of a rectangle of one motion vector (8.4.2.2: quarter-sample luma, eighth-sample chroma, four samples at a time in 64-bit words) and the weighted combination of one or two (8.4.2.3: default, explicit, implicit) (0.9.3 bite 5; sample by sample in `h264_recon` before) |
 | `src/h264_recon.cyr` | `h264_` (`h264_recon_*` / `h264_rc_*`) | reconstruction of one macroblock: Intra_4x4 / Intra_8x8 / Intra_16x16 / chroma prediction (8.3, with constrained intra prediction), I_PCM, an Inter macroblock cut into the largest rectangles that predict alike, the inverse scans, QPC, the level scales of the scaling lists in force (Table 7-2's fall-back rules), the DC transforms, the residual scaling and the 4x4 and 8x8 transforms (8.5), Clip1 into the picture (0.9.0 bite 3; inter 0.9.1 bite 3; High 0.9.3 bite 2) |
+| `src/h264_ftx.cyr` | `h264_` (`h264_ftx_*` / `h264_fq_*`) | the forward 4x4 transform, the DC transforms and the quantiser (0.9.4), derived from the decoder's scaling by `scripts/refs/h264_fwd_ref.py`; levels capped at +-2063 (A.2.1) |
 | `src/h264_deblock.cyr` | `h264_` (`h264_deblock_*` / `h264_db_*`) | the deblocking filter of a picture (8.7): the edge loop with disable_deblocking_filter_idc 0 / 1 / 2, bS per segment (4 / 3 intra; 2 coefficients; 1 or 0 by the partitions' reference pictures and one or two motion vectors, P and B), the thresholds of Tables 8-16 / 8-17, the bS < 4 and bS 4 filters, the 8x8 transform's edges (0.9.0 bite 4; inter edges 0.9.1 bite 3; B edges 0.9.2 bite 4; 8x8 0.9.3 bite 2; bS once a segment, thresholds once an edge, bite 5) |
 | `src/h264_dpb.cyr` | `h264_` (`h264_dpb_*`) | the decoded picture buffer: picture order count of all three types with mmco 5 (8.2.1); reference marking (8.2.5: sliding window, mmco 1-6, long-term, the gaps in frame_num and their "non-existing" frames); RefPicList0 of P slices and both lists of B slices (8.2.4); each reference picture's motion kept for direct prediction (`h264_dpb_motion`); C.4's output-order DPB (Max( 1, max_dec_frame_buffering ) buffers counting references, bumping, direct output, `no_output_of_prior_pics_flag`); cropped DrFrame views from a DrFramePool; after a stopped decode, only the pictures `max_num_reorder_frames` proves in place (the conformance driver's best effort aside) (0.9.0; references 0.9.1 bite 2; B lists 0.9.2 bite 3, kept motion bite 4) |
 | `src/h264_dec.cyr` | `h264_` (`h264_decoder_*`) | the streaming decoder: NAL units in, pictures out (`h264_decoder_output`, `h264_decoder_flush`); the 0.9.x scope decided at activation, out-of-scope streams refused with a reason (`h264_decoder_refusal`); I, P and B slices under CAVLC and CABAC decoded, Constrained Baseline, Main and High, and each picture deblocked; picture assembly (a picture whole before the next, arbitrary slice order refused); memory bounded by two arenas and kept buffers (MEMORY there); `h264_decoder_reset`, `h264_decoder_set_frame_size_limit` (0.9.0; P 0.9.1; Main 0.9.2; High 0.9.3) |
+| `src/h264_enc.cyr` | `h264_` (`h264_encoder_*` / `h264_enc_*`) | the encoder (0.9.4): pictures in, an Annex B access unit and the reconstruction out; Constrained Baseline, every picture IDR; Intra_16x16, Intra_4x4, chroma modes and I_PCM by rate and distortion (H264ENC_DECIDE_*); memory bounded by an arena and a frame pool (ADR 0003) |
 | `src/h265_nal.cyr` | `h265_` | strict Annex-B scan, 2-byte NAL hdr, RBSP extract |
 | `src/h265_ps.cyr` | `h265_` | PTL, VPS/SPS/PPS + crop math + the DR_FRAME_MAX_DIM cap |
 | `src/vpx_bool.cyr` | `vbool_` | RFC 6386 boolean coder, decoder + encoder; the end of buffer at VP9 9.2's BoolMaxBits |
@@ -2145,6 +2149,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   judged by ffmpeg with one thread and GStreamer's Vulkan decoder (`judge:vulkan`; skipped where it is missing).
   The driver's trace mode holds the whole trace in memory: `MV1_BRCM_D` peaks at 3.6 GB (a 1.5 GB trace; 30 MB in
   decode mode), so `H264_CONF_JOBS` at the CPU count can exhaust a small host (the 0.9.2 cut's review).
+  Since 0.9.4 two sections hold the encode lane: `rewrite` (every vector's headers and CAVLC I slices parsed and
+  written back, its totals pinned) and `enc` (drishti's streams through ffmpeg, openh264 and drishti, and the three
+  Baseline rules no decoder complains of).
 - `make build` — smoke exercises one real operation per family, exit 0
 - `make test` — per-suite counts are NOT duplicated here; the current totals live in the newest version entry above, which is refreshed every cut (run `make test` for the current
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
@@ -2393,7 +2400,8 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > `src/h264_dpb.cyr` h264_dpb_size_of says what it changes), held to 696,320 macroblocks whatever the level; each DPB
 > slot that held a reference picture keeps its motion (208 bytes a macroblock); pictures that grow can take up to
 > about four times what the largest size alone needs (a model's worst; 2.8 GB measured against 1.0), because a pool
-> frame freed at a size change is not regrown at once (`src/frame.cyr`, shared with AV1); POC types 1 and 2 with non-reference pictures are held by unit tests only. B pictures are judged by
+> frame freed at a size change is not regrown at once (`src/frame.cyr`, shared with AV1); POC types 1 and 2 with non-reference pictures are held by
+> unit tests only. B pictures are judged by
 > ffmpeg (one thread) and GStreamer's Vulkan decoder (`judge:vulkan`; this machine's AMD VCN): openh264 does not
 > decode them as the spec says, and ffmpeg departs from the spec in two documented places (docs/sources.md: its
 > per-picture `ref_poc` in temporal direct prediction, and MMCO_RESET's order counts). JM's decoder, which would
@@ -2404,6 +2412,13 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > The 0.9.3 cut's reviewers left their tools in the gitignored `build/h264-review-093/`: a random stream generator for
 > the whole decoder (`A/rnd3.py`, run by `A/run.py` against ffmpeg), worth making a gate of its own, a builder of a
 > decoder whose every buffer lies between unreadable pages (`B/mkguard.py`), and witnesses (`C/`).
+>
+> **0.9.4, bite by bite:** bite 1 = **the writers**: `src/h264_hdrw.cyr`, `src/h264_mbw.cyr` and the CAVLC block
+> writer, held by the gate's `rewrite` section to the JVT corpus bit for bit. Bite 2 = **the encoder**:
+> `src/h264_ftx.cyr` and `src/h264_enc.cyr`, `programs/h264-enc.cyr`, held by the gate's `enc` section to three
+> decoders and, for its choices, to `scripts/refs/h264_enc_ref.py`. Measured against other encoders' intra coding
+> (five clips, QP 22 to 37, luma BD-rate): 3.6% fewer bits than openh264 at its highest complexity, 1.4% fewer than
+> x264 medium, 1.5% more than x264 veryslow (which optimises its levels; drishti does not yet).
 >
 > **0.9.3, bite by bite:** bite 1 = **the 8x8 transform's syntax** in both entropy coders, every slice of the 22 High
 > vectors parsed whole and six of their traces held element by element (two contributors' formats the gate now reads);

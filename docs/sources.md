@@ -261,6 +261,13 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   property guard.
 - **openh264 `h264dec`** — with ffmpeg, the second reference decoder for generated streams: a case is judged only
   where both decode it to the same bytes.
+  0.9.4 (the encode lane) added A.2.1 and A.2.1.1 (what a Constrained Baseline stream may hold: level_prefix 15 at
+  most, no I_PCM sample of 0), A.3.1 with Table A-1 (a macroblock's 3200 bits; the level of a size and rate), E.2.1's
+  bitstream restriction and B.1.2 (start codes), and wrote back what 7.3.2.1.1, 7.3.2.2, 7.3.3, 7.3.5 and 9.2 parse.
+  The forward transforms and the quantiser are in no clause: `scripts/refs/h264_fwd_ref.py` derives them from 8.5.10 -
+  8.5.12 and checks the multipliers against the table **JM** (lencod `q_matrix.c`), **x264** (`common/set.c`) and
+  **openh264** (`encode_mb_aux.cpp`) print. The mode cost's lambda, 0.85 * 2^((QP - 12) / 3), is JM's (lencod
+  `rdopt.c`). The decisions are drishti's own, held to `scripts/refs/h264_enc_ref.py`.
 
 ## H.265/HEVC
 

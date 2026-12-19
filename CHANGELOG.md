@@ -6,6 +6,28 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 **0.9.4 in progress: H.264's encoder, its first pictures.** Bites, newest first:
 
+- **Bite 2: the encoder, Constrained Baseline intra pictures that ffmpeg, openh264 and drishti decode to its reconstruction.**
+  - **The forward transforms and the quantiser** (`src/h264_ftx.cyr`, new). The spec defines only the decoder's half, so
+    these are derived from it: `scripts/refs/h264_fwd_ref.py --check` proves in exact fractions that the transform inverts
+    the decoder's and that the multipliers follow from its scaling (they come out as the table JM, x264 and openh264
+    print, which no line copies). Levels stop at +-2063, the most a Baseline stream may code (A.2.1: level_prefix 15).
+    156 known answers; 277 of 286 mutants killed, the other 9 equivalent.
+  - **The encoder** (`src/h264_enc.cyr`, new; `h264_encoder_new`, `_encode`, `_set_qp`, `_set_frame_rate`,
+    `_set_deblock`): every picture an IDR picture of one CAVLC slice, in SPS, PPS and slice, the lowest level that holds
+    the picture size at its rate, output order the decoding order. Each choice is made by rate and distortion, the rate
+    the writer's own bit count: Intra_16x16's four modes, Intra_4x4's nine for each block, the four chroma modes, I_PCM.
+    The reconstruction is the decoder's own code on the decoder's own records.
+  - **Held by** `make conformance-h264`'s new `enc` section: 31 streams (every QP; 2 x 2 to 4096 x 2176; cropping, noise,
+    zero samples, the loop filter's ends, frame rates), each decoded to the encoder's reconstruction by ffmpeg told to
+    stop at anything, by openh264 and by drishti, and read for the three Baseline rules no decoder complains of: no
+    level past level_prefix 15, no I_PCM sample of 0, no macroblock over 3200 bits. And the choices, which no decoder can
+    judge, by `scripts/refs/h264_enc_ref.py`: a whole intra encoder in Python over the spec-literal ports, whose 22
+    streams drishti's must equal bit for bit, and did at the first comparison.
+  - **Measured** against other encoders' intra pictures (luma BD-rate over QP 22, 27, 32 and 37; four clips of the JVT
+    corpus's own footage and testsrc2): 3.6% fewer bits than openh264 at its highest complexity, 1.4% fewer than x264
+    medium, 1.5% more than x264 veryslow, which also optimises its levels.
+  - **The suite found two faults before the gate ran:** the reconstruction of a picture whose last allocation failed came
+    back beside its error, and lambda was one off at 18 QPs.
 - **Bite 1: the writers, each the exact inverse of its parser, proved on every stream of the JVT corpus.**
   - **SPS, PPS and slice headers** (`src/h264_hdrw.cyr`, new), in full: every profile's SPS with scaling lists, VUI and
     HRD, the PPS's High tail, every slice type. Each writer reads back what it wrote with the parser and refuses a record

@@ -1,0 +1,184 @@
+# drishti H.264 encode driver (0.9.4) — raw 4:2:0 pictures in, the Annex B stream and the encoder's reconstruction out,
+# for scripts/conformance-h264.py (section enc) to decode with ffmpeg, openh264 and drishti, and for measurements.
+#
+# I/O contract (fixed paths, relative to the working directory, as programs/h264-conformance.cyr):
+#   IN   build/h264-enc.cfg   ASCII numbers, space separated: W H FRAMES QP DECIDE [FPSN FPSD [DEBLOCK ALPHA BETA]]
+#                             (FPSN 0, the default: no frame rate; DEBLOCK 1, ALPHA 0, BETA 0 the defaults:
+#                             h264_encoder_set_deblock). QP -1: picture k at QP k % 52 (h264_encoder_set_qp)
+#   IN   build/h264-enc.yuv   the pictures: planes Y U V, one byte a sample
+#   OUT  build/h264-enc.264   the stream
+#   OUT  build/h264-enc-recon.yuv   the reconstructions, as the pictures
+#   stdout: "SUMMARY frames=<n> bytes=<n> i16=<n> i4=<n> pcm=<n> sse_y=<n> sse_u=<n> sse_v=<n> kept=<n>" (the
+#   macroblocks of each kind, the squared error of each plane over every picture; kept: the bytes taken from the global
+#   allocator after the second picture, the memory bound: 0)
+#
+# Build: cyrius build programs/h264-enc.cyr build/drishti-h264-enc
+
+include "src/main.cyr"
+
+enum H264EConst {
+    H264E_MAX_YUV = 2147483648;   # bytes: the largest input
+}
+
+fn he_puts(s): i64 { return print(s, strlen(s)); }
+fn he_putn(n): i64 {
+    if (n == 0) { return he_puts("0"); }
+    var d = alloc(24);
+    var i = 24;
+    var v = n;
+    if (v < 0) { he_puts("-"); v = 0 - v; }
+    while (v > 0) { i = i - 1; store8(d + i, 48 + (v % 10)); v = v / 10; }
+    return print(d + i, 24 - i);
+}
+fn he_field(name, v): i64 { he_puts(name); return he_putn(v); }
+
+# the k-th number of the config, or dflt when there are fewer
+fn he_cfg(buf, n, k, dflt): i64 {
+    var i = 0;
+    while (i < n) {
+        while ((i < n) && (load8(buf + i) <= 32)) { i = i + 1; }
+        if (i >= n) { return dflt; }
+        var neg = 0;
+        if (load8(buf + i) == 45) { neg = 1; i = i + 1; }
+        var v = 0;
+        while ((i < n) && (load8(buf + i) > 32)) { v = (v * 10) + (load8(buf + i) - 48); i = i + 1; }
+        if (k == 0) {
+            if (neg) { return 0 - v; }
+            return v;
+        }
+        k = k - 1;
+    }
+    return dflt;
+}
+
+# one plane of f against the 8-bit samples at from: its squared error; out 1 writes f's samples over the bytes at to
+fn he_sse(f, p, from): i64 {
+    var w = dr_frame_plane_width(f, p);
+    var h = dr_frame_plane_height(f, p);
+    var row = dr_frame_plane_ptr(f, p);
+    var s = 0;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var d = load16(row + (x * 2)) - load8(from + x);
+            s = s + (d * d);
+            x = x + 1;
+        }
+        from = from + w;
+        row = row + (dr_frame_plane_stride(f, p) * 2);
+        y = y + 1;
+    }
+    return s;
+}
+fn he_load(f, p, from, put): i64 {   # put 0: the bytes at from into plane p; 1: the plane into the bytes
+    var w = dr_frame_plane_width(f, p);
+    var h = dr_frame_plane_height(f, p);
+    var row = dr_frame_plane_ptr(f, p);
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            if (put) { store8(from + x, load16(row + (x * 2))); } else { store16(row + (x * 2), load8(from + x)); }
+            x = x + 1;
+        }
+        from = from + w;
+        row = row + (dr_frame_plane_stride(f, p) * 2);
+        y = y + 1;
+    }
+    return w * h;
+}
+
+fn main() {
+    alloc_init();
+    dr_alloc_set_poison(1);   # what a call returned is dead at the next: a stale pointer reads garbage
+    var cfg = alloc(256);
+    var cn = file_read_all("build/h264-enc.cfg", cfg, 255);
+    if (cn <= 0) { he_puts("SUMMARY cannot-read-config\n"); return 1; }
+    var w = he_cfg(cfg, cn, 0, 0);
+    var h = he_cfg(cfg, cn, 1, 0);
+    var frames = he_cfg(cfg, cn, 2, 1);
+    var qp = he_cfg(cfg, cn, 3, 26);
+    var decide = he_cfg(cfg, cn, 4, H264ENC_DECIDE_ALL);
+    var fpsn = he_cfg(cfg, cn, 5, 0);
+    var db = he_cfg(cfg, cn, 7, 1);
+    var err = 0;
+    var size = (w * h) + (2 * (((w + 1) / 2) * ((h + 1) / 2)));
+    if ((w < 1) || (h < 1) || (frames < 1) || ((size * frames) > H264E_MAX_YUV)) {
+        he_puts("SUMMARY bad-config\n");
+        return 1;
+    }
+    var yuv = alloc((size * frames) + 1);
+    if (yuv == 0) { he_puts("SUMMARY oom\n"); return 1; }
+    if (file_read_all("build/h264-enc.yuv", yuv, (size * frames) + 1) != (size * frames)) {
+        he_puts("SUMMARY input-size\n");
+        return 1;
+    }
+    var first = qp;
+    if (qp < 0) { first = 0; }
+    var e = h264_encoder_new(first, decide, &err);
+    if (e == 0) { he_field("SUMMARY encoder-error ", err); he_puts("\n"); return 1; }
+    if (fpsn > 0) { err = h264_encoder_set_frame_rate(e, fpsn, he_cfg(cfg, cn, 6, 1)); }
+    if (err == DR_OK) { err = h264_encoder_set_deblock(e, db, he_cfg(cfg, cn, 8, 0), he_cfg(cfg, cn, 9, 0)); }
+    if (err != DR_OK) { he_field("SUMMARY setting-error ", err); he_puts("\n"); return 1; }
+    var src = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
+    if (src == 0) { he_field("SUMMARY frame-error ", err); he_puts("\n"); return 1; }
+    var out = file_open("build/h264-enc.264", 577, 420);         # O_WRONLY | O_CREAT | O_TRUNC, 0644
+    var rout = file_open("build/h264-enc-recon.yuv", 577, 420);
+    if ((out < 0) || (rout < 0)) { he_puts("SUMMARY cannot-write\n"); return 1; }
+    var row = alloc(size);
+    var tot = alloc(80);
+    dr_fill(tot, 0, 80);
+    var held = 0;
+    var bytes = 0;
+    var k = 0;
+    while (k < frames) {
+        var at = yuv + (k * size);
+        var p = 0;
+        while (p < 3) { at = at + he_load(src, p, at, 0); p = p + 1; }
+        if (qp < 0) { h264_encoder_set_qp(e, k % 52); }
+        var len = 0;
+        var rec = 0;
+        var au = h264_encoder_encode(e, src, &len, &rec, &err);
+        if (au == 0) {
+            he_field("SUMMARY picture ", k);
+            he_field(" error ", err);
+            he_puts("\n");
+            return 1;
+        }
+        if (file_write(out, au, len) != len) { he_puts("SUMMARY cannot-write\n"); return 1; }
+        bytes = bytes + len;
+        at = yuv + (k * size);
+        var to = row;
+        p = 0;
+        while (p < 3) {
+            store64(tot + (p * 8), load64(tot + (p * 8)) + he_sse(rec, p, at));
+            store64(tot + 24 + (p * 8), load64(tot + 24 + (p * 8)) + h264_encoder_mbs(e, p));
+            var n = he_load(rec, p, to, 1);
+            at = at + n;
+            to = to + n;
+            p = p + 1;
+        }
+        if (file_write(rout, row, size) != size) { he_puts("SUMMARY cannot-write\n"); return 1; }
+        k = k + 1;
+        if (k == 2) { held = dr_alloc_global_bytes(); }
+    }
+    if (frames < 2) { held = dr_alloc_global_bytes(); }
+    var kept = dr_alloc_global_bytes() - held;
+    file_close(out);
+    file_close(rout);
+    he_field("SUMMARY frames=", frames);
+    he_field(" bytes=", bytes);
+    he_field(" i16=", load64(tot + 24));
+    he_field(" i4=", load64(tot + 32));
+    he_field(" pcm=", load64(tot + 40));
+    he_field(" sse_y=", load64(tot));
+    he_field(" sse_u=", load64(tot + 8));
+    he_field(" sse_v=", load64(tot + 16));
+    he_field(" kept=", kept);
+    he_puts("\n");
+    return 0;
+}
+
+var exit_code = main();
+syscall(60, exit_code);

@@ -1,0 +1,182 @@
+# @public — drishti H.264/AVC: the FORWARD TRANSFORMS and the QUANTISER (0.9.4, the encode lane) — a residual block to
+# the levels the decoder scales and transforms back (8.5.10 - 8.5.12, src/h264_recon.cyr h264_rc_resid /
+# h264_rc_luma_dc / h264_rc_chroma_dc).
+#
+# The spec defines the decoder's half alone; an encoder's is its own choice, and this one is derived from it
+# (scripts/refs/h264_fwd_ref.py --check proves each step in exact fractions):
+#   * the 4x4 transform W = Cf * x * Cf^T, Cf = [ 1 1 1 1 ; 2 1 -1 -2 ; 1 -1 -1 1 ; 1 -2 2 -1 ], whose rows are the
+#     inverse transform's columns up to scale: Ti * diag( 1 / n ) * Cf = I, n = 4, 5, 4, 5. So the level that gives a
+#     coefficient back is W * 64 / ( n_i * n_j * v * 2^( qP / 6 ) ), v = normAdjust4x4( qP % 6, i, j ) (8-314);
+#   * the DC coefficients' second transforms are their own inverses up to scale: 4x4 for Intra_16x16 luma, levels
+#     ( H W H ) / ( v * 2^( qP / 6 ) ), and 2x2 for chroma, 2 ( H W H ) / ( v * 2^( qP / 6 ) ), v that of ( 0, 0 );
+#   * the division is a multiplication by MF = Round( 2^21 / ( n_i * n_j * v ) ) and a shift, as JM, x264 and openh264
+#     do it: |level| = ( |W| * MF + f ) >> ( 15 + qP / 6 ), 17 for the luma DC and 16 for the chroma DC (their
+#     transforms left unscaled). These MF are the three encoders' table (13107, 5243, 8066, ...), computed here.
+# f = round / 64 of a step: the rounding offset, 32 to the nearest level; less makes a wider dead zone, which costs
+# distortion and saves rate (JM's are 1/3 for Intra and 1/6 for Inter blocks, x264's 21/64 and 11/64).
+#
+# THE CAP: no level leaves here past +-H264_FQ_MAX = 2063. A.2.1 allows a Baseline stream level_prefix 15 at most
+# (9.2.2.1), which codes levelCode up to 30 + 4095 with suffixLength 0 or 1: 2063 is the largest magnitude codable at
+# any place of any block. Only a DC level at QP 0 - 19 or so ever meets it; the reconstruction follows the capped level.
+#
+# FLAT module (no includes) — wiring in src/main.cyr, after src/h264_recon.cyr (its zig-zag and normAdjust4x4 tables:
+# h264_recon_init must have run). Every symbol carries the h264_ family prefix (h264_ftx_* / h264_fq_*). Known answers:
+# scripts/refs/h264_fwd_ref.py --answers (tests/h264_ftx.tcyr).
+
+enum H264FtxConst {
+    H264_FQ_MAX = 2063;      # the largest level magnitude (THE CAP, above)
+    H264_FQ_SH4 = 15;        # the shift past MF of a 4x4 coefficient, before + qP / 6
+    H264_FQ_SHC = 16;        # ...of a chroma DC one
+    H264_FQ_SHY = 17;        # ...of an Intra_16x16 luma DC one
+    H264_FQ_TAB_SIZE = 768;  # bytes: MF[ m 0..5 ][ 16 ], raster (i64)
+}
+
+var H264_FQ_TAB = 0;   # MF (h264_ftx_init)
+
+# Build MF once (after h264_recon_init). Returns DR_OK or DR_ERR_OOM.
+fn h264_ftx_init(): i64 {
+    if (H264_FQ_TAB != 0) { return DR_OK; }
+    var t = dr_alloc_keep(H264_FQ_TAB_SIZE);
+    if (t == 0) { return DR_ERR_OOM; }
+    var k = 0;
+    while (k < 96) {
+        var ni = 4 + ((k >> 2) & 1);     # n of row i = ( k % 16 ) / 4 and column j = k % 4: 4, 5, 4, 5
+        var nj = 4 + (k & 1);
+        var d = ni * nj * load64(H264_RC_TAB + H264_RC_NA4 + (k * 8));
+        store64(t + (k * 8), (2097152 + (d >> 1)) / d);
+        k = k + 1;
+    }
+    H264_FQ_TAB = t;
+    return DR_OK;
+}
+
+# W = Cf * x * Cf^T of the residual x[ i * 4 + j ] (row i, column j) into w (i64 each; w may be x).
+fn h264_ftx4(x, w): i64 {
+    var i = 0;
+    while (i < 4) {   # rows
+        var r = x + (i * 32);
+        var o = w + (i * 32);
+        var x0 = load64(r);
+        var x1 = load64(r + 8);
+        var x2 = load64(r + 16);
+        var x3 = load64(r + 24);
+        var a = x0 + x3;
+        var b = x1 + x2;
+        var c = x1 - x2;
+        var d = x0 - x3;
+        store64(o, a + b);
+        store64(o + 8, (d << 1) + c);
+        store64(o + 16, a - b);
+        store64(o + 24, d - (c << 1));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {   # columns
+        var p = w + (i * 8);
+        var y0 = load64(p);
+        var y1 = load64(p + 32);
+        var y2 = load64(p + 64);
+        var y3 = load64(p + 96);
+        var e = y0 + y3;
+        var f = y1 + y2;
+        var g = y1 - y2;
+        var h = y0 - y3;
+        store64(p, e + f);
+        store64(p + 32, (h << 1) + g);
+        store64(p + 64, e - f);
+        store64(p + 96, h - (g << 1));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# One level: w quantised by mf with the shift sh and the offset f (0 <= f < 1 << sh), capped.
+fn h264_fq_level(w, mf, f, sh): i64 {
+    if (w < 0) {
+        var n = (((0 - w) * mf) + f) >> sh;
+        if (n > H264_FQ_MAX) { n = H264_FQ_MAX; }
+        return 0 - n;
+    }
+    var v = ((w * mf) + f) >> sh;
+    if (v > H264_FQ_MAX) { v = H264_FQ_MAX; }
+    return v;
+}
+
+# The 4x4 coefficients w (raster) at qP to levels in zig-zag order (8.5.6 inverted), rounding offset round / 64.
+# first 0: all 16 at lev[ 0..15 ] (LumaLevel4x4); first 1: the 15 AC ones at lev[ 0..14 ] (Intra16x16ACLevel,
+# ChromaACLevel), lev[ 15 ] 0, w[ 0 ] left to the DC transform. Returns how many are not 0.
+fn h264_fq4(w, qp, round, first, lev): i64 {
+    var sh = H264_FQ_SH4 + (qp / 6);
+    var f = (round << sh) >> 6;
+    var mf = H264_FQ_TAB + ((qp % 6) * 128);
+    var zz = H264_RC_TAB + H264_RC_ZZ;
+    var nz = 0;
+    var k = first;
+    while (k < 16) {
+        var pos = load64(zz + (k * 8)) * 8;
+        var v = h264_fq_level(load64(w + pos), load64(mf + pos), f, sh);
+        store64(lev + ((k - first) * 8), v);
+        if (v != 0) { nz = nz + 1; }
+        k = k + 1;
+    }
+    if (first) { store64(lev + 120, 0); }
+    return nz;
+}
+
+# The Intra_16x16 luma DC: dc[ i * 4 + j ] the 16 blocks' W_00 (block at column j, row i of blocks), transformed in
+# place and quantised to Intra16x16DCLevel in zig-zag order. Returns how many are not 0.
+fn h264_fq_luma_dc(dc, qp, round, lev): i64 {
+    var pass = 0;
+    while (pass < 2) {   # rows, then columns: H = [ 1 1 1 1 ; 1 1 -1 -1 ; 1 -1 -1 1 ; 1 -1 1 -1 ]
+        var step = 8;    # between a line's entries
+        var line = 32;   # between lines
+        if (pass == 1) { step = 32; line = 8; }
+        var i = 0;
+        while (i < 4) {
+            var p = dc + (i * line);
+            var a = load64(p) + load64(p + step);
+            var b = load64(p) - load64(p + step);
+            var c = load64(p + (2 * step)) + load64(p + (3 * step));
+            var d = load64(p + (2 * step)) - load64(p + (3 * step));
+            store64(p, a + c);
+            store64(p + step, a - c);
+            store64(p + (2 * step), b - d);
+            store64(p + (3 * step), b + d);
+            i = i + 1;
+        }
+        pass = pass + 1;
+    }
+    var sh = H264_FQ_SHY + (qp / 6);
+    var f = (round << sh) >> 6;
+    var mf = load64(H264_FQ_TAB + ((qp % 6) * 128));
+    var nz = 0;
+    var k = 0;
+    while (k < 16) {
+        var v = h264_fq_level(load64(dc + (load64(H264_RC_TAB + H264_RC_ZZ + (k * 8)) * 8)), mf, f, sh);
+        store64(lev + (k * 8), v);
+        if (v != 0) { nz = nz + 1; }
+        k = k + 1;
+    }
+    return nz;
+}
+
+# The chroma DC of one component: dc[ 0..3 ] its blocks' W_00 (raster), to ChromaDCLevel[ 0..3 ] (8-304's order). qp is
+# QPC. Returns how many are not 0.
+fn h264_fq_chroma_dc(dc, qp, round, lev): i64 {
+    var d0 = load64(dc);
+    var d1 = load64(dc + 8);
+    var d2 = load64(dc + 16);
+    var d3 = load64(dc + 24);
+    var sh = H264_FQ_SHC + (qp / 6);
+    var f = (round << sh) >> 6;
+    var mf = load64(H264_FQ_TAB + ((qp % 6) * 128));
+    var a = h264_fq_level(d0 + d1 + d2 + d3, mf, f, sh);
+    var b = h264_fq_level((d0 - d1) + d2 - d3, mf, f, sh);
+    var c = h264_fq_level((d0 + d1) - d2 - d3, mf, f, sh);
+    var d = h264_fq_level((d0 - d1) - d2 + d3, mf, f, sh);
+    store64(lev, a);
+    store64(lev + 8, b);
+    store64(lev + 16, c);
+    store64(lev + 24, d);
+    return (a != 0) + (b != 0) + (c != 0) + (d != 0);
+}
