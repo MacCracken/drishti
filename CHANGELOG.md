@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- **CI: the workflow actions at their latest stable releases**, each still pinned by its commit: `actions/checkout` v4
+  to v7.0.1, `softprops/action-gh-release` v2 to v3.0.6. Both now run on Node 24, which GitHub's hosted runners carry;
+  every input the workflows pass still exists; checkout v7's new refusal (a fork's pull request under
+  `pull_request_target` or `workflow_run`) meets no trigger used here. Not run on a runner yet: the next push does.
+
 ## [0.9.2] - 2026-12-18
 
 **H.264: Main decodes.** CABAC (its engine, every context's initialisation, every binarization of I, P and B slices),
