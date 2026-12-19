@@ -2391,8 +2391,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > scaling matrices with their fall-back rules, the deblocking edges; the 22 FRExt vectors bit-exact to JM, so every
 > in-scope JVT vector decodes every frame, and the refusal `not-yet` is retired. Bite 3 = **the memory
 > bound** (two arenas a decoder, a store that owns its sets, geometric growth, the DPB held to Table A-1's largest) and
-> every parse range held at both ends. Next: bite 4, invalid streams, corpus-guided fuzzing and OOM injection; bite 5,
-> the speed of inter prediction; then the cut.
+> every parse range held at both ends. Bite 4 = **hostile streams**: 13 judged seeds,
+> corpus-guided fuzzing, 520 invalid streams against ffmpeg, every allocation failed in turn; `h264_decoder_reset` and
+> `h264_decoder_set_frame_size_limit`. Next: bite 5, the speed of inter prediction; then the cut.
 >
 > **WORK TO BE DONE — 2026-12-18.** In order:
 >

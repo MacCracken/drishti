@@ -1,0 +1,583 @@
+# tests/h264_corpus.fcyr — CORPUS-GUIDED fuzzing of the streaming H.264 decoder (0.9.3), as tests/av1_corpus.fcyr does
+# for AV1 (the fence, the guidance and the two runs of a mutant are that harness's).
+#
+# The seeds are the 13 streams of tests/h264/seeds/ (scripts/h264-seeds.py), x264's, openh264's and crafted ones: CAVLC
+# and CABAC, I, P and B slices, several references, list modification and every kind of marking, weights, both direct
+# modes, I_PCM, slices, cropping, the 8x8 transform and scaling matrices. Every mutant goes through h264_decoder_push
+# one NAL unit at a time, its pictures taken as they come, then h264_decoder_flush.
+#
+# MUTATIONS (1 to 3 per mutant): a bit flip; a byte set to an interesting value, weighted toward the first twelve of a
+# unit (its header, and the parameter set's or slice header's first fields); the unit's type or nal_ref_idc rewritten;
+# a unit truncated, dropped, duplicated, swapped, or SPLICED in from another stream (a slice under another stream's
+# parameter sets and references); random bytes inserted.
+#
+# GUIDANCE: a mutant whose outcome is new — the unit that failed, its code, the pictures shown, and which kinds of
+# macroblock its last picture held and how many — joins the pool later mutants are bred from.
+#
+# THE ORACLES:
+#   * it comes back: no crash, no hang (a SIGALRM after 60 s kills the run, x86_64 Linux), every unit FENCED;
+#   * every error is a documented code, and sticky; a refusal names its reason, and only a refusal does;
+#   * every picture is inside the coded one, 4:2:0, its samples 8 bits;
+#   * the SAME outcome twice: once with everything the decoder frees poisoned (its arenas at each rewind, its pool's
+#     free frames), once without: a pointer into reclaimed memory reads different garbage in the two;
+#   * a decoder survives anything: one decoder, h264_decoder_reset between runs, and the clean seeds it decodes again
+#     later still hold the digest of seeds.tsv, which two decoders drishti had no hand in agreed on.
+#
+# `make fuzz` runs a short fixed campaign; `scripts/fuzz-campaign.sh` with FUZZ_HARNESS=h264 runs long ones (a
+# fuzz.cfg of "seed iterations save"; with save = 1 each mutant is written to fuzz-cur.264, as Annex B, before it is
+# decoded).
+include "src/main.cyr"
+
+var Fz_Seed = 0x9264;
+var Fz_Iters = 1500;
+var Fz_Save = 0;
+fn fz_rand(): i64 {
+    var s = Fz_Seed;
+    s = s ^ (s << 13);
+    s = s ^ (s >> 7);
+    s = s ^ (s << 17);
+    s = s & 0x7FFFFFFFFFFFFFFF;
+    Fz_Seed = s;
+    return s;
+}
+fn fz_below(n): i64 {
+    if (n <= 0) { return 0; }
+    return fz_rand() % n;
+}
+
+# ---- the seeds: each stream split into NAL units (at most 64) ----
+var Fz_NSeed = 0;
+var Fz_SeedTu = 0;    # [32 seeds] -> u64 pointer to [64] unit pointers
+var Fz_SeedLen = 0;   # [32 seeds] -> [64] unit lengths
+var Fz_SeedN = 0;     # [32] unit counts
+var Fz_SeedDig = 0;   # [32] the digest of its YUV (seeds.tsv)
+var Fz_SeedPics = 0;  # [32] its pictures
+fn fz_load(path, pics, dig): i64 {
+    var buf = alloc(16384);   # bytes; the seeds are under 16 KB
+    var n = file_read_all(path, buf, 16384);
+    if (n <= 16) { return 0; }
+    var s = h264_scan_init(buf, n);
+    var tus = alloc(64 * 8);
+    var lens = alloc(64 * 8);
+    var k = 0;
+    var pp = 0;
+    var ps = 0;
+    while ((k < 64) && (h264_scan_next(s, &pp, &ps) == DR_OK)) {
+        store64(tus + (k * 8), pp);
+        store64(lens + (k * 8), ps);
+        k = k + 1;
+    }
+    var i = Fz_NSeed;
+    store64(Fz_SeedTu + (i * 8), tus);
+    store64(Fz_SeedLen + (i * 8), lens);
+    store64(Fz_SeedN + (i * 8), k);
+    store64(Fz_SeedDig + (i * 8), dig);
+    store64(Fz_SeedPics + (i * 8), pics);
+    Fz_NSeed = Fz_NSeed + 1;
+    return k;
+}
+# every line of seeds.tsv that is not a comment: name, pictures, w, h, digest (tab-separated)
+fn fz_load_all(): i64 {
+    var t = alloc(16384);
+    var n = file_read_all("tests/h264/seeds/seeds.tsv", t, 16383);
+    if (n <= 0) { return 0; }
+    var path = alloc(256);
+    var i = 0;
+    while (i < n) {
+        if ((load8(t + i) != 35) && (load8(t + i) != 10)) {
+            var pre = "tests/h264/seeds/";
+            var p = strlen(pre);
+            memcpy(path, pre, p);
+            while ((i < n) && (load8(t + i) != 9)) { store8(path + p, load8(t + i)); p = p + 1; i = i + 1; }
+            memcpy(path + p, ".264", 5);   # (with its terminating zero)
+            var f = 0;
+            var v = 0;
+            var pics = 0;
+            while ((f < 4) && (i < n)) {   # pictures, w, h, digest
+                i = i + 1;
+                v = 0;
+                while ((i < n) && (load8(t + i) >= 48) && (load8(t + i) <= 57)) {
+                    v = (v * 10) + (load8(t + i) - 48);
+                    i = i + 1;
+                }
+                if (f == 0) { pics = v; }
+                f = f + 1;
+            }
+            fz_load(path, pics, v);
+        }
+        while ((i < n) && (load8(t + i) != 10)) { i = i + 1; }
+        i = i + 1;
+    }
+    return Fz_NSeed;
+}
+
+# ---- a mutant: up to 64 units, each its own buffer (from the per-mutant scratch arena) ----
+var Fz_Arena = 0;      # the mutation scratch, reset per mutant (a DrArena used directly, not as a scope)
+var Fz_MTu = 0;        # [64] unit pointers
+var Fz_MLen = 0;       # [64] unit lengths
+var Fz_MN = 0;
+fn fz_copy_in(src, n): i64 {   # a fresh scratch copy of n bytes (+64 of slack for insertions)
+    var b = dr_arena_alloc(Fz_Arena, n + 64);
+    var i = 0;
+    while (i < n) { store8(b + i, load8(src + i)); i = i + 1; }
+    return b;
+}
+fn fz_mutant_from_seed(si): i64 {
+    Fz_MN = load64(Fz_SeedN + (si * 8));
+    var i = 0;
+    while (i < Fz_MN) {
+        var n = load64(load64(Fz_SeedLen + (si * 8)) + (i * 8));
+        store64(Fz_MTu + (i * 8), fz_copy_in(load64(load64(Fz_SeedTu + (si * 8)) + (i * 8)), n));
+        store64(Fz_MLen + (i * 8), n);
+        i = i + 1;
+    }
+    return 0;
+}
+# the guidance pool: mutants kept because their outcome was new (raw copies, at most 96)
+var Fz_PoolTu = 0;     # [96] -> [64] unit pointers
+var Fz_PoolLen = 0;    # [96] -> [64] lengths
+var Fz_PoolN = 0;      # [96] unit counts
+var Fz_NPool = 0;
+fn fz_pool_add(): i64 {
+    var slot = Fz_NPool;
+    if (slot >= 96) { slot = fz_below(96); } else { Fz_NPool = Fz_NPool + 1; }
+    var tus = alloc(64 * 8);
+    var lens = alloc(64 * 8);
+    var i = 0;
+    while (i < Fz_MN) {
+        var n = load64(Fz_MLen + (i * 8));
+        var b = alloc(n + 1);
+        var j = 0;
+        while (j < n) { store8(b + j, load8(load64(Fz_MTu + (i * 8)) + j)); j = j + 1; }
+        store64(tus + (i * 8), b);
+        store64(lens + (i * 8), n);
+        i = i + 1;
+    }
+    store64(Fz_PoolTu + (slot * 8), tus);
+    store64(Fz_PoolLen + (slot * 8), lens);
+    store64(Fz_PoolN + (slot * 8), Fz_MN);
+    return 0;
+}
+fn fz_mutant_from_pool(pi): i64 {
+    Fz_MN = load64(Fz_PoolN + (pi * 8));
+    var i = 0;
+    while (i < Fz_MN) {
+        var n = load64(load64(Fz_PoolLen + (pi * 8)) + (i * 8));
+        store64(Fz_MTu + (i * 8), fz_copy_in(load64(load64(Fz_PoolTu + (pi * 8)) + (i * 8)), n));
+        store64(Fz_MLen + (i * 8), n);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn fz_interesting(): i64 {
+    var r = fz_below(9);
+    if (r == 0) { return 0; }
+    if (r == 1) { return 1; }
+    if (r == 2) { return 0x7F; }
+    if (r == 3) { return 0x80; }
+    if (r == 4) { return 0xFF; }
+    if (r == 5) { return 0x10; }
+    if (r == 6) { return 0x40; }
+    return fz_below(256);
+}
+fn fz_mutate_once(): i64 {
+    if (Fz_MN == 0) { return 0 - 1; }
+    var t = fz_below(Fz_MN);
+    var b = load64(Fz_MTu + (t * 8));
+    var len = load64(Fz_MLen + (t * 8));
+    var op = fz_below(10);
+    if ((op == 0) && (len > 0)) {   # bit flip
+        var bp = fz_below(len * 8);
+        store8(b + (bp >> 3), load8(b + (bp >> 3)) ^ (1 << (bp & 7)));
+    }
+    if (((op == 1) || (op == 2)) && (len > 0)) {   # one of its first twelve bytes (twice as likely), interesting value
+        var hi = len;
+        if (hi > 12) { hi = 12; }
+        store8(b + fz_below(hi), fz_interesting());
+    }
+    if ((op == 3) && (len > 0)) {   # any byte, interesting value
+        store8(b + fz_below(len), fz_interesting());
+    }
+    if ((op == 4) && (len > 0)) {   # its nal_unit_type (often a type the decoder acts on) or its nal_ref_idc
+        var t4 = fz_below(32);
+        if (fz_below(2) == 0) { t4 = load8("\x01\x05\x07\x08\x0a\x0b\x01\x05" + fz_below(8)); }
+        var h4 = load8(b);
+        if (fz_below(3) == 0) { store8(b, (h4 & 0x9F) | (fz_below(4) << 5)); } else { store8(b, (h4 & 0xE0) | t4); }
+    }
+    if (op == 5) {   # truncation
+        store64(Fz_MLen + (t * 8), fz_below(len + 1));
+    }
+    if ((op == 6) && (Fz_MN > 1)) {   # drop a unit
+        var i = t;
+        while (i < (Fz_MN - 1)) {
+            store64(Fz_MTu + (i * 8), load64(Fz_MTu + ((i + 1) * 8)));
+            store64(Fz_MLen + (i * 8), load64(Fz_MLen + ((i + 1) * 8)));
+            i = i + 1;
+        }
+        Fz_MN = Fz_MN - 1;
+    }
+    if ((op == 7) && (Fz_MN < 64)) {   # duplicate a unit (in place: the copy follows it)
+        var j = Fz_MN;
+        while (j > t) {
+            store64(Fz_MTu + (j * 8), load64(Fz_MTu + ((j - 1) * 8)));
+            store64(Fz_MLen + (j * 8), load64(Fz_MLen + ((j - 1) * 8)));
+            j = j - 1;
+        }
+        store64(Fz_MTu + ((t + 1) * 8), fz_copy_in(b, len));
+        Fz_MN = Fz_MN + 1;
+    }
+    if (op == 8) {   # swap two units, or splice one in from another seed
+        if (fz_below(2) == 0) {
+            var u = fz_below(Fz_MN);
+            var tb = load64(Fz_MTu + (u * 8));
+            var tl = load64(Fz_MLen + (u * 8));
+            store64(Fz_MTu + (u * 8), b);
+            store64(Fz_MLen + (u * 8), len);
+            store64(Fz_MTu + (t * 8), tb);
+            store64(Fz_MLen + (t * 8), tl);
+        } else {
+            var si = fz_below(Fz_NSeed);
+            var sn = load64(Fz_SeedN + (si * 8));
+            if (sn > 0) {
+                var su = fz_below(sn);
+                var sl = load64(load64(Fz_SeedLen + (si * 8)) + (su * 8));
+                store64(Fz_MTu + (t * 8), fz_copy_in(load64(load64(Fz_SeedTu + (si * 8)) + (su * 8)), sl));
+                store64(Fz_MLen + (t * 8), sl);
+            }
+        }
+    }
+    if (op == 9) {   # insert 1..16 random bytes (the copy's slack holds them)
+        var nb = fz_below(16) + 1;
+        var nbuf = dr_arena_alloc(Fz_Arena, len + nb + 64);
+        var at = fz_below(len + 1);
+        var x = 0;
+        while (x < at) { store8(nbuf + x, load8(b + x)); x = x + 1; }
+        var y = 0;
+        while (y < nb) { store8(nbuf + at + y, fz_below(256)); y = y + 1; }
+        while (x < len) { store8(nbuf + x + nb, load8(b + x)); x = x + 1; }
+        store64(Fz_MTu + (t * 8), nbuf);
+        store64(Fz_MLen + (t * 8), len + nb);
+    }
+    return op;
+}
+
+# ---- FENCED input: each unit copied into its own mapping, against an unreadable guard page ----
+# Cyrius has no address sanitizer, and a read outside the input lands in mapped heap: no crash, and the same garbage
+# in both runs, so the other oracles cannot see it. With the unit against a PROT_NONE page, the first byte read past
+# it faults and the run dies with SIGSEGV (the electric-fence technique). side 0 puts the unit's LAST byte against a
+# trailing guard (an over-read faults), side 1 its FIRST byte after a leading guard (an under-read faults); the two
+# runs of a mutant use one side each. x86_64 Linux syscalls.
+var Fz_FTu = 0;      # [65] fenced copies
+var Fz_FMap = 0;     # [65] their mappings
+var Fz_FMapLen = 0;  # [65] mapping lengths
+fn fz_fence_all(tus, lens, n, side): i64 {
+    var i = 0;
+    while (i < n) {
+        var len = load64(lens + (i * 8));
+        var data_pages = (len + 4095) >> 12;
+        if ((side == 1) && (data_pages == 0)) { data_pages = 1; }   # the unit's (empty) data inside the mapping
+        var maplen = (data_pages + 1) << 12;
+        var m = syscall(9, 0, maplen, 3, 0x22, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, PRIVATE | ANONYMOUS)
+        var dst = m + 4096;                                  # side 1: after a leading guard page
+        if (side == 0) {
+            syscall(10, m + (data_pages << 12), 4096, 0);    # mprotect(the last page, PROT_NONE)
+            dst = m + (data_pages << 12) - len;
+        } else {
+            syscall(10, m, 4096, 0);                         # mprotect(the first page, PROT_NONE)
+        }
+        var src = load64(tus + (i * 8));
+        var j = 0;
+        while (j < len) { store8(dst + j, load8(src + j)); j = j + 1; }
+        store64(Fz_FTu + (i * 8), dst);
+        store64(Fz_FMap + (i * 8), m);
+        store64(Fz_FMapLen + (i * 8), maplen);
+        i = i + 1;
+    }
+    return 0;
+}
+fn fz_unfence_all(n): i64 {
+    var i = 0;
+    while (i < n) { syscall(11, load64(Fz_FMap + (i * 8)), load64(Fz_FMapLen + (i * 8))); i = i + 1; }
+    return 0;
+}
+
+# ---- running a mutant through the decoder ----
+var Fz_Dec = 0;
+var Fz_LIMIT = 524288;   # the frame size limit: 2^19 luma samples, above every seed's picture
+var Fz_Codes = 0;        # [65] per-unit results of the last run, then the flush's
+var Fz_Frames = 0;       # pictures shown in the last run
+var Fz_Yuv = 0;          # the digest of their samples, as seeds.tsv's
+var Fz_YuvN = 0;         # samples in it
+# its last picture's macroblocks: a bit a kind, bit 8 the 8x8 transform, then log2 of their number
+var Fz_Kinds = 0;
+var Fz_Bad = 0;          # oracle failures (kept going so a campaign reports them all)
+fn fz_fail(what, n): i64 {
+    Fz_Bad = Fz_Bad + 1;
+    print("FZBAD ", 6);
+    print(what, n);
+    print("\n", 1);
+    return 0;
+}
+fn fz_known(e): i64 {
+    if ((e >= DR_OK) && (e <= DR_ERR_OOM)) { return 1; }
+    if ((e >= H264_ERR_NO_START_CODE) && (e <= H264_ERR_BAD_REF)) { return 1; }
+    return 0;
+}
+# every picture ready: sane, and its samples into both digests; returns the running digest
+fn fz_drain(d): i64 {
+    var f = h264_decoder_output(Fz_Dec);
+    while (f != 0) {
+        var w = dr_frame_width(f);
+        var h = dr_frame_height(f);
+        if ((w <= 0) || (h <= 0) || ((w * h) > Fz_LIMIT) || (dr_frame_num_planes(f) != 3)
+          || (dr_frame_bit_depth(f) != 8)) {
+            fz_fail("insane picture", 14);
+            return d;
+        }
+        var over = 0;
+        var p = 0;
+        while (p < 3) {
+            var y = 0;
+            while (y < dr_frame_plane_height(f, p)) {
+                var x = 0;
+                while (x < dr_frame_plane_width(f, p)) {
+                    var v = dr_frame_get(f, p, x, y);
+                    if ((v < 0) || (v > 255)) { over = 1; }
+                    Fz_Yuv = ((Fz_Yuv * 31) + v + Fz_YuvN) % 2147483648;
+                    Fz_YuvN = Fz_YuvN + 1;
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            p = p + 1;
+        }
+        if (over != 0) { fz_fail("a sample past 8 bits", 20); }
+        d = ((d * 131) + Fz_Yuv + (w * 65536) + h) & 0xFFFFFFFFFFFF;
+        Fz_Frames = Fz_Frames + 1;
+        f = h264_decoder_output(Fz_Dec);
+    }
+    return d;
+}
+# decode n units once (a mutant's, or a seed's); returns the run's digest, its results folded in
+fn fz_run(tus, lens, n, poison): i64 {
+    dr_alloc_set_poison(poison);
+    h264_decoder_reset(Fz_Dec);
+    var d = 7;
+    Fz_Frames = 0;
+    Fz_Yuv = 0;
+    Fz_YuvN = 0;
+    var rc = DR_OK;
+    var i = 0;
+    while (i < n) {
+        if (rc == DR_OK) {
+            rc = h264_decoder_push(Fz_Dec, load64(tus + (i * 8)), load64(lens + (i * 8)));
+            if (fz_known(rc) == 0) { fz_fail("unknown code", 12); }
+            if ((rc == DR_ERR_UNSUPPORTED) != (h264_decoder_refusal(Fz_Dec) != H264_REFUSE_NONE)) {
+                fz_fail("a refusal without its reason, or the reverse", 44);
+            }
+            if (rc != DR_OK) {
+                if (h264_decoder_push(Fz_Dec, load64(tus + (i * 8)), load64(lens + (i * 8))) != rc) {
+                    fz_fail("not sticky", 10);
+                }
+            }
+            d = fz_drain(d);
+            d = ((d * 131) + rc + 1) & 0xFFFFFFFFFFFF;
+        }
+        store64(Fz_Codes + (i * 8), rc);
+        i = i + 1;
+    }
+    var pic = h264_decoder_pic(Fz_Dec);
+    Fz_Kinds = 0;
+    var mbs = 0;
+    var a = 0;
+    while (a < (h264_pic_width(pic) * h264_pic_height(pic))) {
+        var mb = h264_pic_mb(pic, a);
+        if (h264_mb_slice(mb) >= 0) {
+            Fz_Kinds = Fz_Kinds | (1 << h264_mb_kind(mb)) | (h264_mb_t8(mb) << 8);
+            mbs = mbs + 1;
+        }
+        a = a + 1;
+    }
+    while (mbs > 0) { Fz_Kinds = Fz_Kinds + 512; mbs = mbs >> 1; }
+    var frc = h264_decoder_flush(Fz_Dec);
+    store64(Fz_Codes + (n * 8), frc);
+    if (fz_known(frc) == 0) { fz_fail("unknown code at the flush", 25); }
+    if ((rc != DR_OK) && (frc != rc)) { fz_fail("the flush lost the error", 24); }
+    d = fz_drain(d);
+    dr_alloc_set_poison(0);
+    return ((d * 131) + frc + 1) & 0xFFFFFFFFFFFF;
+}
+# a clean seed through Fz_Dec, its units fenced: every unit decodes, its pictures and samples are seeds.tsv's. 1 or 0.
+fn fz_seed_ok(s, side): i64 {
+    var n = load64(Fz_SeedN + (s * 8));
+    fz_fence_all(load64(Fz_SeedTu + (s * 8)), load64(Fz_SeedLen + (s * 8)), n, side);
+    fz_run(Fz_FTu, load64(Fz_SeedLen + (s * 8)), n, side);
+    fz_unfence_all(n);
+    if (load64(Fz_Codes + (n * 8)) != DR_OK) { return 0; }
+    if (Fz_Frames != load64(Fz_SeedPics + (s * 8))) { return 0; }
+    return Fz_Yuv == load64(Fz_SeedDig + (s * 8));
+}
+# the outcome signature guidance keys on: where it first failed and how, pictures shown, its last picture's macroblocks
+fn fz_signature(n): i64 {
+    var first = n;
+    var i = 0;
+    while (i < n) {
+        if ((first == n) && (load64(Fz_Codes + (i * 8)) != DR_OK)) { first = i; }
+        i = i + 1;
+    }
+    return (((((first * 64) + load64(Fz_Codes + (first * 8))) * 64) + (Fz_Frames & 63)) * 16384) + Fz_Kinds;
+}
+var Fz_Sigs = 0;    # an open-addressed set of seen signatures, 4096 slots
+var Fz_NSigs = 0;   # how many distinct signatures were seen
+fn fz_sig_new(sig): i64 {
+    var h = (sig * 2654435761) & 4095;
+    var k = 0;
+    while (k < 4096) {
+        var s = load64(Fz_Sigs + (((h + k) & 4095) * 8));
+        if (s == 0) { store64(Fz_Sigs + (((h + k) & 4095) * 8), sig + 1); Fz_NSigs = Fz_NSigs + 1; return 1; }
+        if (s == (sig + 1)) { return 0; }
+        k = k + 1;
+    }
+    return 0;
+}
+# the current mutant as an Annex B file (campaign mode), so the input that kills a worker is on disk
+var Fz_Out = 0;      # [1 MiB]
+fn fz_save(path): i64 {
+    var off = 0;
+    var i = 0;
+    while (i < Fz_MN) {
+        var n = load64(Fz_MLen + (i * 8));
+        if ((off + 3 + n) > 1048576) { return 0; }
+        store8(Fz_Out + off, 0); store8(Fz_Out + off + 1, 0); store8(Fz_Out + off + 2, 1);
+        memcpy(Fz_Out + off + 3, load64(Fz_MTu + (i * 8)), n);
+        off = off + 3 + n;
+        i = i + 1;
+    }
+    file_write_all(path, Fz_Out, off);
+    return off;
+}
+
+fn fz_config(): i64 {
+    var b = alloc(256);   # bytes
+    var n = file_read_all("fuzz.cfg", b, 255);
+    if (n <= 0) { return 0; }
+    var vals = alloc(3 * 8);
+    var vi = 0;
+    var cur = 0;
+    var have = 0;
+    var i = 0;
+    while ((i <= n) && (vi < 3)) {
+        var c = 32;
+        if (i < n) { c = load8(b + i); }
+        if ((c >= 48) && (c <= 57)) { cur = (cur * 10) + (c - 48); have = 1; }
+        else { if (have != 0) { store64(vals + (vi * 8), cur); vi = vi + 1; cur = 0; have = 0; } }
+        i = i + 1;
+    }
+    if (vi >= 1) { Fz_Seed = load64(vals) + 1; }
+    if (vi >= 2) { Fz_Iters = load64(vals + 8); }
+    if (vi >= 3) { Fz_Save = load64(vals + 16); }
+    return vi;
+}
+
+fn test_corpus_fuzz() {
+    Fz_SeedTu = alloc(32 * 8);
+    Fz_SeedLen = alloc(32 * 8);
+    Fz_SeedN = alloc(32 * 8);
+    Fz_SeedDig = alloc(32 * 8);
+    Fz_SeedPics = alloc(32 * 8);
+    Fz_MTu = alloc(65 * 8);
+    Fz_MLen = alloc(65 * 8);
+    Fz_PoolTu = alloc(96 * 8);
+    Fz_PoolLen = alloc(96 * 8);
+    Fz_PoolN = alloc(96 * 8);
+    Fz_Codes = alloc(66 * 8);
+    Fz_FTu = alloc(65 * 8);
+    Fz_FMap = alloc(65 * 8);
+    Fz_FMapLen = alloc(65 * 8);
+    Fz_Sigs = alloc(4096 * 8);
+    memset(Fz_Sigs, 0, 4096 * 8);
+    Fz_Out = alloc(1048576);   # bytes: the saved mutant
+    Fz_Arena = dr_arena_new(1 << 16);
+    fz_config();
+    assert_eq(fz_load_all(), 13, "the 13 seeds of seeds.tsv load");
+    Fz_Dec = h264_decoder_new();
+    h264_decoder_set_frame_size_limit(Fz_Dec, Fz_LIMIT);
+    var seed_fail = 0;
+    var s = 0;
+    while (s < Fz_NSeed) {
+        if ((fz_seed_ok(s, 0) == 0) || (fz_seed_ok(s, 1) == 0)) { seed_fail = seed_fail + 1; }
+        s = s + 1;
+    }
+    assert_eq(seed_fail, 0, "every clean seed decodes whole to the YUV two other decoders agree on,
+      fenced on each side");
+    var it = 0;
+    var differ = 0;
+    var reseed_bad = 0;
+    var ops = 0;
+    var bad0 = 0;
+    var all_ok = 0;      # mutants that decoded to the end
+    var shown = 0;       # pictures shown across all mutants (first runs)
+    while (it < Fz_Iters) {
+        syscall(37, 60);   # alarm(60): a hang kills the run
+        dr_arena_reset(Fz_Arena);
+        if ((Fz_NPool > 0) && (fz_below(3) == 0)) { fz_mutant_from_pool(fz_below(Fz_NPool)); }
+        else { fz_mutant_from_seed(fz_below(Fz_NSeed)); }
+        var k = fz_below(3) + 1;
+        while (k > 0) { fz_mutate_once(); ops = ops + 1; k = k - 1; }
+        if (Fz_Save != 0) { fz_save("fuzz-cur.264"); }
+        fz_fence_all(Fz_MTu, Fz_MLen, Fz_MN, 0);
+        var d1 = fz_run(Fz_FTu, Fz_MLen, Fz_MN, 1);
+        fz_unfence_all(Fz_MN);
+        var sig = fz_signature(Fz_MN);
+        shown = shown + Fz_Frames;
+        if (load64(Fz_Codes + (Fz_MN * 8)) == DR_OK) { all_ok = all_ok + 1; }
+        fz_fence_all(Fz_MTu, Fz_MLen, Fz_MN, 1);
+        var d2 = fz_run(Fz_FTu, Fz_MLen, Fz_MN, 0);
+        fz_unfence_all(Fz_MN);
+        if ((Fz_Save != 0) && ((Fz_Bad > bad0) || (d1 != d2))) { fz_save("fuzz-bad.264"); }
+        bad0 = Fz_Bad;
+        if (d1 != d2) {
+            differ = differ + 1;
+            print("FZBAD poisoned and plain runs differ at iteration ", 50);
+            print_num(it);
+            print("\n", 1);
+        }
+        if (fz_sig_new(sig) != 0) { fz_pool_add(); }
+        # every 32 mutants, a clean seed through the same decoder
+        if ((it % 32) == 31) {
+            if (fz_seed_ok(fz_below(Fz_NSeed), (it >> 5) & 1) == 0) {
+                reseed_bad = reseed_bad + 1;
+                print("FZBAD seed after reset\n", 23);
+            }
+        }
+        syscall(37, 0);
+        it = it + 1;
+    }
+    print("corpus fuzz: ", 13);
+    print_num(it);
+    print(" mutants, ", 10);
+    print_num(ops);
+    print(" mutations; ", 12);
+    print_num(Fz_NSigs);
+    print(" distinct outcomes; ", 20);
+    print_num(all_ok);
+    print(" decoded to the end; ", 21);
+    print_num(shown);
+    print(" pictures shown\n", 16);
+    assert_eq(Fz_Bad, 0, "every error a documented, sticky code; every picture sane");
+    assert_eq(differ, 0, "poisoned and plain runs agree on every mutant (no use of reclaimed memory)");
+    assert_eq(reseed_bad, 0, "the same decoder still reproduces every clean seed");
+    assert_gt(Fz_NPool, 4, "guidance: some mutants reached new outcomes");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("corpus-guided fuzzing of the H.264 decoder");
+    test_corpus_fuzz();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

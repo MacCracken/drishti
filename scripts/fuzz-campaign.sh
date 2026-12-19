@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # scripts/fuzz-campaign.sh WORKERS ITERATIONS [FIRST_SEED] — a long corpus-guided fuzzing campaign (0.8.5).
 #
-# Builds tests/av1_corpus.fcyr once and runs WORKERS copies in parallel, each in its own directory under
+# FUZZ_HARNESS=av1 (the default) fuzzes the AV1 decoder, FUZZ_HARNESS=h264 the H.264 one (0.9.3).
+# Builds tests/<harness>_corpus.fcyr once and runs WORKERS copies in parallel, each in its own directory under
 # build/fuzz/ with a fuzz.cfg of "seed iterations 1": worker i fuzzes from seed FIRST_SEED + i. In save mode every
-# mutant is written to the worker's fuzz-cur.ivf before it is decoded, and one that fails an oracle to fuzz-bad.ivf,
+# mutant is written to the worker's fuzz-cur.ivf (.264) before it is decoded, and one that fails an oracle to fuzz-bad.*,
 # so whatever kills a worker (a crash, a SIGALRM hang) or trips an oracle is on disk. A worker that does not end
 # cleanly keeps its directory and has its input copied to build/fuzz/found-<seed>.ivf. Exit 0 iff every worker ended
 # cleanly. `make fuzz` runs the same harness for a short fixed campaign; this is the long one.
@@ -12,7 +13,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 W=${1:-4} N=${2:-1000} S0=${3:-1}
 mkdir -p build/fuzz
-cyrius build tests/av1_corpus.fcyr build/fuzz/corpus-fuzz > build/fuzz/build.log 2>&1 || {
+H=${FUZZ_HARNESS:-av1}
+case "$H" in av1) EXT=ivf ;; h264) EXT=264 ;; *) echo "fuzz-campaign: no harness $H"; exit 2 ;; esac
+export EXT
+cyrius build "tests/${H}_corpus.fcyr" build/fuzz/corpus-fuzz > build/fuzz/build.log 2>&1 || {
     echo "fuzz-campaign: the harness did not build (build/fuzz/build.log)"; exit 2; }
 work() {
     local s=$1 n=$2 d="build/fuzz/w$1" rc
@@ -24,9 +28,9 @@ work() {
         echo "worker seed=$s: ok ($(grep -o 'corpus fuzz: .*' "$d/log"))"; rm -rf "${d:?}"
     else
         local what="rc=$rc"; [ "$rc" -eq 142 ] && what="HANG (SIGALRM)"; [ "$rc" -eq 139 ] && what="CRASH (SIGSEGV)"
-        if [ -f "$d/fuzz-bad.ivf" ]; then cp "$d/fuzz-bad.ivf" "build/fuzz/found-$s.ivf"
-        else cp "$d/fuzz-cur.ivf" "build/fuzz/found-$s.ivf" 2>/dev/null; fi
-        echo "worker seed=$s: FOUND $what $(grep -m3 FZBAD "$d/log" | tr '\n' ' ') -> build/fuzz/found-$s.ivf"
+        if [ -f "$d/fuzz-bad.$EXT" ]; then cp "$d/fuzz-bad.$EXT" "build/fuzz/found-$s.$EXT"
+        else cp "$d/fuzz-cur.$EXT" "build/fuzz/found-$s.$EXT" 2>/dev/null; fi
+        echo "worker seed=$s: FOUND $what $(grep -m3 FZBAD "$d/log" | tr '\n' ' ') -> build/fuzz/found-$s.$EXT"
     fi
 }
 export -f work; export ROOT

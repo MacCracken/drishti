@@ -2969,6 +2969,136 @@ fn fx_passes(st, ylen, digest, name): i64 {
     return 0;
 }
 
+# h264_decoder_reset (0.9.3): whatever a decoder went through, the next stream decodes as in a new one, and the reset
+# takes no memory. Left behind each time: nothing; a refusal (two slice groups); a failure inside a picture; a
+# picture begun, with others waiting for output and marked for reference (one of them handed out and still held).
+fn test_dec_reset() {
+    var kind = 0;
+    while (kind < 4) {
+        fx_defaults();
+        Cfg_Refs = 2;
+        var d = fx_dec();
+        if (kind == 1) { Cfg_PpsFmo = 1; fx_push_pps(d); fx_push_slice(d); Cfg_PpsFmo = 0; }
+        if (kind == 2) { Sl_Junk = 1; fx_push_slice(d); Sl_Junk = 0; }
+        if (kind == 3) {
+            fx_push_slice(d);
+            Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 4;
+            fx_push_slice(d);
+            Sl_Fn = 2; Sl_Lsb = 8; Sl_N = 1;   # macroblock 0 alone: the picture stays begun
+            fx_push_slice(d);
+            h264_decoder_output(d);
+        }
+        var stopped = h264_decoder_err(d);
+        assert_eq((stopped != DR_OK), (kind == 1) || (kind == 2), "stopped, or not");
+        var g = dr_alloc_global_bytes();
+        assert_eq(h264_decoder_reset(d), DR_OK, "reset");
+        assert_eq(dr_alloc_global_bytes() - g, 0, "taking no memory");
+        assert_eq(h264_decoder_err(d), DR_OK, "no error");
+        assert_eq(h264_decoder_refusal(d), H264_REFUSE_NONE, "no refusal");
+        assert_eq(h264_decoder_last_slice(d), 0, "no slice");
+        assert_eq(h264_decoder_output(d), 0, "no picture");
+        fx_defaults();
+        Cfg_Refs = 2;
+        assert_eq(fx_push_slice(d), H264_ERR_MISSING_PS, "no parameter sets: a slice names one never received");
+        h264_decoder_reset(d);
+        # a whole sequence: an IDR picture, then two more; frame_num 1 and 2 follow PrevRefFrameNum 0 only if it was
+        # forgotten, and the three orders come out 0, 4, 8
+        assert_eq(fx_push_ps(d), DR_OK, "parameter sets");
+        assert_eq(fx_push_slice(d), DR_OK, "an IDR picture");
+        Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 4;
+        assert_eq(fx_push_slice(d), DR_OK, "a second");
+        Sl_Fn = 2; Sl_Lsb = 8;
+        assert_eq(fx_push_slice(d), DR_OK, "a third");
+        assert_eq(h264_decoder_flush(d), DR_OK, "flushed");
+        assert_eq(fx_drain_pocs(d), 0x010509, "three pictures: 0, 4, 8");
+        kind = kind + 1;
+    }
+    return 0;
+}
+
+# A reset decoder's state is a new one's, word for word: every carried word of the decoder and of its DPB is dirtied
+# first, so one the reset forgot shows whether or not an IDR picture would have written over it. Left out: what the
+# reset keeps (pointers, the slots' capacity, the arena in use, the size limit) and the two counters that go on
+# (output sequence numbers, picture ids).
+fn test_dec_reset_state() {
+    fx_defaults();
+    Cfg_Refs = 2;
+    var d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 4;
+    fx_push_slice(d);
+    Sl_Fn = 2; Sl_Lsb = 8;
+    fx_push_slice(d);   # (the second picture is marked once the third begins)
+    var dpb = load64(d + 56);
+    var used = 0;
+    var i = 0;
+    while (i < load64(dpb + 16)) {
+        if (load64(h264_dpb_slot(dpb, i) + 40) != H264_REF_UNUSED) { used = used + 1; }
+        i = i + 1;
+    }
+    assert_eq(used, 2, "two pictures marked for reference");
+    var f = h264_decoder_new();
+    var fdpb = load64(f + 56);
+    var o = 0;
+    while (o < H264_DEC_SIZE) {
+        if (((o >= 8) && (o <= 40)) || (o == 104)) { store64(d + o, 0x5A5A); }
+        o = o + 8;
+    }
+    o = 24;
+    while (o < H264_DPB_SIZE) {
+        if ((o != 32) && (o != 240) && (o != 256) && (o != 280)) { store64(dpb + o, 0x5A5A); }
+        o = o + 8;
+    }
+    h264_decoder_reset(d);
+    o = 0;
+    while (o < H264_DEC_SIZE) {
+        if (((o >= 8) && (o <= 40)) || (o == 104)) {
+            assert_eq(load64(d + o), load64(f + o), "a decoder word as in a new one");
+        }
+        o = o + 8;
+    }
+    o = 24;
+    while (o < H264_DPB_SIZE) {
+        if ((o != 32) && (o != 240) && (o != 256) && (o != 280)) {
+            assert_eq(load64(dpb + o), load64(fdpb + o), "a DPB word as in a new one");
+        }
+        o = o + 8;
+    }
+    i = 0;
+    while (i < load64(dpb + 16)) {
+        var slot = h264_dpb_slot(dpb, i);
+        assert_eq(load64(slot + 16), H264_SLOT_EMPTY, "every slot empty");
+        assert_eq(load64(slot + 40), H264_REF_UNUSED, "and unused for reference");
+        i = i + 1;
+    }
+    return 0;
+}
+
+# h264_decoder_set_frame_size_limit (0.9.3): a picture of exactly the limit decodes, one macroblock more is refused as
+# oversize before it takes memory, and the limit outlives a reset.
+fn test_dec_size_limit() {
+    fx_defaults();   # 2 x 1 macroblocks: 512 luma samples as coded
+    var d = fx_dec();
+    h264_decoder_set_frame_size_limit(d, 512);
+    assert_eq(fx_push_slice(d), DR_OK, "512 of 512");
+    h264_decoder_reset(d);
+    Cfg_Wm1 = 2; Sl_N = 3;
+    assert_eq(fx_push_ps(d), DR_OK, "an SPS of three macroblocks parses");
+    var g = Fx_Dec_Bytes;
+    assert_eq(fx_push_slice(d), DR_ERR_OVERSIZE, "768 of 512, after a reset: oversize");
+    assert_eq(Fx_Dec_Bytes - g, 0, "before anything is allocated");
+    h264_decoder_reset(d);
+    Cfg_Wm1 = 0; Cfg_Hm1 = 2;
+    fx_push_ps(d);
+    assert_eq(fx_push_slice(d), DR_ERR_OVERSIZE, "one macroblock wide, three high: the height counts");
+    h264_decoder_reset(d);
+    h264_decoder_set_frame_size_limit(d, 0);
+    Cfg_Wm1 = 2; Cfg_Hm1 = 0;
+    fx_push_ps(d);
+    assert_eq(fx_push_slice(d), DR_OK, "no limit");
+    return 0;
+}
+
 # The memory bound under hostile streams (0.9.3), everything freed poisoned.
 # One IDR picture of w x 1 macroblocks through d, its output taken: DR_OK, or the first error.
 fn fx_one_size(d, w): i64 {
@@ -5814,6 +5944,9 @@ fn main() {
     test_dec_begin_clears();
     test_dec_scaling();
     test_dec_ended();
+    test_dec_reset();
+    test_dec_reset_state();
+    test_dec_size_limit();
     test_dec_memory();
     test_dec_dpb_bound();
     test_dec_store_owns();

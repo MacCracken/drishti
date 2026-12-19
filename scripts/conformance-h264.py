@@ -8,7 +8,7 @@ judges drishti against the JM reference decoder's output and syntax traces (the
 JVT conformance vectors of ITU-T H.264.1), and against ffmpeg and openh264 where
 both agree (streams x264 and openh264 encode here).
 
-SIX SECTIONS (refs: see REFS_PORT below):
+EIGHT SECTIONS (refs: see REFS_PORT below):
   trace    every vector whose zip carries a syntax trace with header elements:
            drishti's trace mode (every SPS / PPS / slice header element it reads)
            against the trace, element by element, name and value; and where the
@@ -38,6 +38,10 @@ SIX SECTIONS (refs: see REFS_PORT below):
            are also checked against ffmpeg's own header trace (trace_headers), and
            each case proves, on ffmpeg's reading, the property it exists for.
 
+  invalid  mutants of the seed streams (tests/h264/seeds/; the same ones every
+           run), drishti against ffmpeg told to stop at any error (0.9.3):
+           see invalid_case.
+
 EXPECTATIONS (tests/h264/jvt.tsv, and the GEN_CASES table below) are a RATCHET:
   all              every frame of the reference decodes, and no more frames
   prefix N REASON  exactly the reference's first N frames decode, then the decoder
@@ -60,7 +64,7 @@ printed INCOMPLETE).
 
 ENVIRONMENT:
   H264_CONF_ONLY      a regex: run only the cases whose name matches
-  H264_CONF_SECTIONS  comma list of trace,fftrace,refs,decode,memory,gen (default all)
+  H264_CONF_SECTIONS  comma list of trace,fftrace,refs,decode,memory,gen,invalid (default all)
   H264_CONF_JOBS      parallel cases (default: the CPU count)
   H264_CONF_MEMORY    all: the memory section over every in-scope vector
   H264_CONF_VECTORS   where the JVT zips are cached (default build/h264-vectors)
@@ -69,6 +73,7 @@ ENVIRONMENT:
 """
 import hashlib
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -84,7 +89,7 @@ PROG = os.path.join(ROOT, 'build', 'drishti-h264-conformance')
 MANIFEST = os.path.join(ROOT, 'tests', 'h264', 'jvt.tsv')
 JVT_BASE = os.environ.get('H264_CONF_JVT_BASE', 'https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance')
 ONLY = re.compile(os.environ.get('H264_CONF_ONLY', ''))
-SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', 'trace,fftrace,refs,decode,memory,gen').split(','))
+SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', 'trace,fftrace,refs,decode,memory,gen,invalid').split(','))
 JOBS = int(os.environ.get('H264_CONF_JOBS', str(os.cpu_count() or 4)))
 KEEP = os.environ.get('H264_CONF_KEEP') == '1'
 # the memory section decodes a vector three times: by default only those whose reference holds at most this many bytes
@@ -1110,7 +1115,7 @@ def fetch(v):
     return None, 'bad: %s has sha256 %s twice, the manifest pins %s' % (v.zip, got, v.sha256)
 
 
-def run_drishti(wd, stream_bytes, trace, loop=False):
+def run_drishti(wd, stream_bytes, trace, loop=False, sound=False):
     os.makedirs(os.path.join(wd, 'build'), exist_ok=True)
     with open(os.path.join(wd, 'build', 'h264-input.264'), 'wb') as f:
         f.write(stream_bytes)
@@ -1118,6 +1123,8 @@ def run_drishti(wd, stream_bytes, trace, loop=False):
         open(os.path.join(wd, 'build', 'h264-input.trace'), 'w').close()
     if loop:
         open(os.path.join(wd, 'build', 'h264-input.loop'), 'w').close()
+    if sound:
+        open(os.path.join(wd, 'build', 'h264-input.sound'), 'w').close()
     try:
         r = subprocess.run([PROG], cwd=wd, capture_output=True, text=True, timeout=TIMEOUT,
                            stdin=subprocess.DEVNULL)
@@ -1725,6 +1732,173 @@ def gen_case(c):
             shutil.rmtree(wd, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# Invalid streams (0.9.3): INVALID_PER mutants of each seed, made by a generator seeded with its name, so the same every
+# run. Each is decoded by drishti and by ffmpeg (one thread, -err_detect explode, any message at warning level a
+# complaint). What the gate asks:
+#   * the driver finishes: a SUMMARY line and the exit code its outcome means (no crash, no hang);
+#   * both decode it without complaint: the same pictures, byte for byte;
+#   * drishti stops and ffmpeg does not: allowed (drishti refuses what breaks the syntax or loses a reference, where
+#     ffmpeg conceals it: a frame_num gap without gaps_in_frame_num_value_allowed_flag, a slice sent twice, slice data
+#     running past the picture's last macroblock, a Main stream's PPS with a High tail), but the pictures drishti showed
+#     before it stopped must be ffmpeg's first ones: those h264_decoder_flush releases, proven to come first in the
+#     stream's output order (the decode section's best effort is not: with units swapped, a picture can be missing
+#     between two it holds);
+#   * drishti alone decodes it: REGRESSED, a stream the decoder should have refused and decoded silently instead —
+#     unless it is in INVALID_LENIENT, with why drishti is right to.
+# Two of ffmpeg's habits are not complaints about the stream. It says "no frame!" of an access unit without a picture
+# (parameter sets or an end unit alone). And it drops a PPS that comes before its SPS, where the standard asks for the
+# two only once a slice uses them (7.4.1.2.1): such a mutant is judged on ffmpeg's decode of the same units with each
+# run of parameter sets in the order SPS, PPS.
+# ---------------------------------------------------------------------------
+INVALID_PER = 40
+INVALID_LENIENT = {
+}
+
+
+def nal_units(d):
+    at = [(m.start(), m.end()) for m in re.finditer(b'\x00\x00\x01', d)]
+    return [bytearray(d[b:(at[k + 1][0] if k + 1 < len(at) else len(d))]) for k, (_, b) in enumerate(at)]
+
+
+def mutant(rng, seed):
+    """One or two mutations of a seed's NAL units: ( units, what was done )."""
+    us = [bytearray(u) for u in seed]
+    what = []
+    for _ in range(rng.choice([1, 1, 2])):
+        t = rng.randrange(len(us))
+        u = us[t]
+        op = rng.randrange(8)
+        if op == 0:
+            k = rng.randrange(len(u) * 8)
+            u[k >> 3] ^= 1 << (k & 7)
+            what.append('bit %d of unit %d flipped' % (k, t))
+        elif op == 1:
+            k = rng.randrange(min(12, len(u)))
+            v = rng.choice([0, 1, 127, 128, 255, 16, 64, rng.randrange(256)])
+            u[k] = v
+            what.append('byte %d of unit %d set to %d' % (k, t, v))
+        elif op == 2:
+            v = rng.choice([1, 5, 7, 8, 9, 10, 11, 12, 6])
+            u[0] = (u[0] & 0xe0) | v
+            what.append('unit %d made type %d' % (t, v))
+        elif op == 3:
+            v = rng.randrange(4)
+            u[0] = (u[0] & 0x9f) | (v << 5)
+            what.append('unit %d given nal_ref_idc %d' % (t, v))
+        elif op == 4:
+            n = rng.randrange(1, len(u) + 1)
+            del u[n:]
+            what.append('unit %d cut to %d bytes' % (t, n))
+        elif op == 5 and len(us) > 1:
+            del us[t]
+            what.append('unit %d dropped' % t)
+        elif op == 6:
+            us.insert(t, bytearray(u))
+            what.append('unit %d repeated' % t)
+        elif op == 7 and len(us) > 1:
+            v = rng.randrange(len(us))
+            us[t], us[v] = us[v], us[t]
+            what.append('units %d and %d swapped' % (t, v))
+    return us, '; '.join(what) or 'nothing'
+
+
+def ffmpeg_strict(wd, path):
+    """( its first complaint or None, its YUV )."""
+    out = os.path.join(wd, 'ff.yuv')
+    if os.path.exists(out):
+        os.remove(out)
+    r = subprocess.run(['ffmpeg', '-v', 'warning', '-threads', '1', '-y', '-f', 'h264', '-err_detect', 'explode', '-i', path,
+                        '-f', 'rawvideo', '-pix_fmt', 'yuv420p', out], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=120)
+    said = [re.sub(r'^(\[[^\]]*\] )+', '', l) for l in r.stderr.splitlines() if l.strip()
+            and 'Estimating duration' not in l and 'missing picture in access unit' not in l]   # (the demuxer's remarks)
+    remark = bool(said) and all(l == 'no frame!' or 'Error submitting packet to decoder' in l for l in said)
+    if remark:
+        said = []
+    y = b''
+    if os.path.exists(out):
+        with open(out, 'rb') as f:
+            y = f.read()
+    if said or not y or (r.returncode != 0 and not remark):
+        return (said or ['no output'])[0], y
+    return None, y
+
+
+def sets_in_order(us):
+    """The units with each run of parameter sets reordered, SPSs (type 7) before PPSs (8)."""
+    out, run = [], []
+    for u in us + [None]:
+        if u is not None and len(u) > 0 and u[0] & 31 in (7, 8):
+            run.append(u)
+            continue
+        out += sorted(run, key=lambda x: x[0] & 31)
+        run = []
+        if u is not None:
+            out.append(u)
+    return out
+
+
+def invalid_case(name):
+    if not ONLY.search(name):
+        return None
+    if shutil.which('ffmpeg') is None:
+        return ('invalid', name, 'SKIPPED', 'no ffmpeg')
+    wd = os.path.join(WORK, 'invalid', name)
+    shutil.rmtree(wd, ignore_errors=True)
+    os.makedirs(wd)
+    try:
+        with open(os.path.join(ROOT, 'tests', 'h264', 'seeds', name + '.264'), 'rb') as f:
+            seed = nal_units(f.read())
+        rng = random.Random('0.9.3 ' + name)
+        n = dict.fromkeys(('same', 'both', 'stopped', 'lenient'), 0)
+        for k in range(INVALID_PER):
+            us, what = mutant(rng, seed)
+            data = b''.join(b'\x00\x00\x01' + bytes(u) for u in us)
+            at = 'mutant %d (%s): ' % (k, what)
+            p = os.path.join(wd, 'm.264')
+            with open(p, 'wb') as f:
+                f.write(data)
+            out = os.path.join(wd, 'build', 'h264-out.yuv')
+            if os.path.exists(out):
+                os.remove(out)
+            r, err = run_drishti(wd, data, False, sound=True)
+            if r is None:
+                return ('invalid', name, 'REGRESSED', at + err)
+            why = driver_finished(r)
+            if why:
+                return ('invalid', name, 'REGRESSED', at + why)
+            ours = b''
+            if os.path.exists(out):
+                with open(out, 'rb') as f:
+                    ours = f.read()
+            stopped = r.returncode != 0
+            said, theirs = ffmpeg_strict(wd, p)
+            if said is not None and re.match(r'sps_id \d+ out of range', said):
+                with open(p, 'wb') as f:
+                    f.write(b''.join(b'\x00\x00\x01' + bytes(u) for u in sets_in_order(us)))
+                said, theirs = ffmpeg_strict(wd, p)
+            if not stopped and said is None:
+                if ours != theirs:
+                    return ('invalid', name, 'REGRESSED', at + 'both decode it, to different pictures')
+                n['same'] += 1
+            elif stopped and said is None:
+                if theirs[:len(ours)] != ours:
+                    return ('invalid', name, 'REGRESSED', at + 'the pictures shown before the stop are not ffmpeg\'s first')
+                n['stopped'] += 1
+            elif stopped:
+                n['both'] += 1
+            elif (name, k) in INVALID_LENIENT:
+                n['lenient'] += 1
+            else:
+                return ('invalid', name, 'REGRESSED', at + 'decoded whole; ffmpeg: ' + said)
+        return ('invalid', name, 'MATCHED', '%d mutants: %d decode as in ffmpeg, %d stop in both, %d in drishti alone, %d '
+                'decode in drishti alone' % (INVALID_PER, n['same'], n['both'], n['stopped'], n['lenient']))
+    finally:
+        if not KEEP:
+            shutil.rmtree(wd, ignore_errors=True)
+
+
 JOB_LIST = []
 
 
@@ -1734,8 +1908,8 @@ def run_job(i):
     try:
         return fn(*args)
     except Exception as ex:   # noqa: BLE001 — the harness reports, never hides, a broken case
-        name = args[0].name if hasattr(args[0], 'name') else args[0][0]
-        return (args[1] if len(args) > 1 else 'gen', name, 'REGRESSED', 'cannot judge: %s: %s' % (type(ex).__name__, ex))
+        name = args[0] if isinstance(args[0], str) else args[0].name if hasattr(args[0], 'name') else args[0][0]
+        return (args[1] if len(args) > 1 else 'invalid' if isinstance(args[0], str) else 'gen', name, 'REGRESSED', 'cannot judge: %s: %s' % (type(ex).__name__, ex))
 
 
 def main():
@@ -1752,6 +1926,9 @@ def main():
             jobs += [(jvt_case, (v, sec)) for v in vecs]
     if 'gen' in SECTIONS:
         jobs += [(gen_case, (c,)) for c in GEN_CASES]
+    if 'invalid' in SECTIONS:
+        seeds = os.listdir(os.path.join(ROOT, 'tests', 'h264', 'seeds'))
+        jobs += [(invalid_case, (s[:-4],)) for s in sorted(seeds) if s.endswith('.264')]
     # worker PROCESSES, forked once the job list is made (a job's lambda guard does not pickle: each gets an index).
     # With threads every trace was compared under one interpreter lock, most of the gate's time (0.9.3)
     JOB_LIST.extend(jobs)

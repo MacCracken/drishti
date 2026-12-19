@@ -60,7 +60,7 @@ inter prediction (motion vectors of both lists, direct prediction spatial and te
 eighth-sample interpolation, explicit and implicit weights), the transforms, the deblocking filter, reference
 pictures (marking with every memory management operation, long-term references, the gaps in frame_num, both lists
 with their modifications), picture order count of all three types, C.4's output-order buffer, output in order and
-cropped, through a streaming API (`h264_decoder_push`, `_output`, `_flush`). It is judged by `make conformance-h264`
+cropped, through a streaming API (`h264_decoder_push`, `_output`, `_flush`, `_reset`, `_set_frame_size_limit`). It is judged by `make conformance-h264`
 against the JVT conformance suite of ITU-T H.264.1 (JM's traces and output), against a spec-literal port and ffmpeg
 for its reference pictures, and against x264 and openh264 encodes where two decoders agree (ffmpeg with openh264, or
 for B pictures with GStreamer's Vulkan decoder); every in-scope vector of the suite, High's 8x8 transform and scaling
@@ -117,7 +117,8 @@ via a `[deps.drishti]` entry pointing at a git tag.
   tables), [`NOTICE.md`](NOTICE.md) says so. Citations: [`docs/sources.md`](docs/sources.md).
 - **Trust no input byte** — encoded video is hostile data: every length checked, lying headers refused, sticky
   errors throughout. Fuzzed: the container and VLC layer (`tests/drishti.fcyr`), the AV1 decode path
-  (`tests/av1_decode.fcyr`, and mutated real streams in `tests/av1_corpus.fcyr`), the header writers
+  (`tests/av1_decode.fcyr`, and mutated real streams in `tests/av1_corpus.fcyr`), the H.264 decoder (mutated real
+  streams in `tests/h264_corpus.fcyr`), the header writers
   (`tests/av1_hdrw.fcyr`) and the encoder (`tests/av1_enc.fcyr`). Fault-injected since 0.8.5: any allocation can be
   made to fail, and the call must stop with `DR_ERR_OOM` (`scripts/oom-sweep.sh`, `dr_alloc_sweep`). Memory-bounded:
   a streaming decoder or encoder serves each frame from an arena and a frame pool, so a long stream settles at a

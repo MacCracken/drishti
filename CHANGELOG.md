@@ -6,6 +6,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 **H.264: High (0.9.3, in progress).** Bites, newest first:
 
+- **Bite 4, hostile streams: corpus-guided fuzzing, invalid streams against ffmpeg, every allocation failed.**
+  - **The seeds** (`tests/h264/seeds/`, made by `scripts/h264-seeds.py`): 13 small streams, x264's, openh264's and
+    crafted ones, that between them use every tool the decoder has. Each is kept only because two decoders drishti had
+    no hand in agree on it byte for byte, and its digest is committed beside it.
+  - **Corpus-guided fuzzing** (`tests/h264_corpus.fcyr`, in `make fuzz`): mutants bred from the seeds and from earlier
+    mutants that got somewhere new, every unit fenced against an unreadable page on each side in turn, each mutant
+    decoded twice, poisoned and not, through one decoder that must still reproduce the clean seeds afterwards.
+    `FUZZ_HARNESS=h264 scripts/fuzz-campaign.sh` runs long campaigns. Nine faults planted to try it: it caught the
+    eight that touch memory, state or error codes; the ninth (a macroblock decoded twice) harms none of them and is the
+    unit suites'.
+  - **Invalid streams** (the gate's `invalid` section): 520 mutants of the seeds, the same ones every run, against
+    ffmpeg told to stop at any error. Where both decode, the same pictures; no stream that drishti alone decodes; and
+    where drishti stops and ffmpeg conceals (a lost reference, a slice sent twice, slice data running past the
+    picture), the pictures `h264_decoder_flush` released are ffmpeg's first ones.
+  - **OOM injection** (`tests/h264_oom.tcyr`): for six whole streams, every allocation failed in turn: DR_ERR_OOM and
+    nothing else, and the decoder that failed, reset, then decodes the stream whole.
+  - **API:** `h264_decoder_reset` (the decoder begins again and keeps its memory: after a refusal, or to seek) and
+    `h264_decoder_set_frame_size_limit` (a picture of more luma samples is refused before anything is allocated for
+    it: a stream of a few hundred bytes may ask for 139,264 macroblocks a picture), as the AV1 decoder has.
+  - The picture pool's free frames are poisoned too when the diagnostic is on, so a stale reference picture shows.
+  - **Mutation:** 23 mutants of the reset and the limit: 10 were killed at once; the rest, lines an IDR picture
+    would have written over and the limit's height, by a test that a reset decoder's state is a new one's, word for
+    word, and by one of a picture three macroblocks high.
+  - **The campaign:** 400,000 mutants from four seeds, no crash, hang or oracle failure. Each worker reached the
+    harness's cap of 4,096 distinct outcomes, so past that point it bred from the pool it had.
+  - **The gate on the bite:** `make conformance-h264` 769 matched / 0 / 0 (trace 109, fftrace 205, refs 129, decode 206,
+    memory 50, gen 57, invalid 13: of the 520 mutants 105 decode as in ffmpeg, 352 stop in both, 63 in drishti alone);
+    make test 70 suites, 45,390 assertions; fuzz 7,448; version / dup / build / lint / fmt / vet exit 0.
+
 - **Bite 3, the decoder's memory is bounded, and every parse range is held at both ends.**
   - **The bound** (`src/h264_dec.cyr`, MEMORY; ADR 0002's amendment): a decoder settles at what its largest picture and
     unit need, however long the stream. A unit's working memory comes from one of two arenas rewound in turn (only the

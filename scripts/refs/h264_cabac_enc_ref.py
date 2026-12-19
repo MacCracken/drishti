@@ -10,6 +10,7 @@ three that must be REFUSED: a cabac_alignment_one_bit of 0, a level of +32768, a
 not its stop bit.
 
   scripts/refs/h264_cabac_enc_ref.py OUTDIR      write the streams to OUTDIR (one .264 each) and list them
+                                                 (--only NAME,NAME: those alone; 0.9.3)
   scripts/refs/h264_cabac_enc_ref.py --bounds    (0.9.2 cut) the edges of mb_qp_delta's, mvd's and a coefficient
                                                  level's ranges, each encoded alone as Cyrius calls of
                                                  tests/h264_cabac.tcyr: the decoder must read the last valid value
@@ -1233,7 +1234,10 @@ def main():
         return
     d = sys.argv[1]
     os.makedirs(d, exist_ok=True)
+    only = sys.argv[sys.argv.index('--only') + 1].split(',') if '--only' in sys.argv else None
     for name, seed, w, h, ns, opts in CRAFTED + REFUSE:
+        if only is not None and name not in only:
+            continue
         data, notes = stream(seed, w, h, ns, opts)
         tries = 0
         while data is None and tries < 50:

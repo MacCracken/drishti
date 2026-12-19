@@ -53,7 +53,7 @@
 # 7.4.1.2.1 (parameter-set activation), A.2 (profiles: what each tool
 # belongs to).
 #
-# H264Decoder (H264_DEC_SIZE = 112 bytes, heap):
+# H264Decoder (H264_DEC_SIZE = 120 bytes, heap):
 #   +0:  ps      — the H264PsStore
 #   +8:  err     — sticky error (DR_OK until the first failed unit)
 #   +16: refusal — H264_REFUSE_* of the refused unit (0 = none)
@@ -69,6 +69,7 @@
 #                  header (MEMORY, above)
 #   +104: ended  — 1 once the last slice's picture is over whatever comes next: a flush, or an end of sequence / end of
 #                  stream unit (7.4.1.2.3). The next slice begins a picture even when its header repeats that one's
+#   +112: limit  — the most luma samples a coded picture may have (h264_decoder_set_frame_size_limit; 0 no limit)
 
 enum H264Refuse {
     H264_REFUSE_NONE           = 0;
@@ -81,7 +82,7 @@ enum H264Refuse {
     H264_REFUSE_REDUNDANT      = 7;    # a redundant coded slice (redundant_pic_cnt > 0)
     H264_REFUSE_SP_SI          = 8;    # SP / SI slices (Extended)
     H264_REFUSE_DATA_PARTITION = 9;    # slice data partitions A / B / C (Extended)
-    H264_DEC_SIZE = 112;   # bytes
+    H264_DEC_SIZE = 120;   # bytes
     H264_DEC_MAX_READY = 64;   # pictures ready for output that a push still accepts beside (h264_decoder_push)
 }
 
@@ -126,6 +127,29 @@ fn h264_decoder_new(): i64 {
     store64(d + 88, dr_arena_new(4096));
     if ((load64(d + 72) == 0) || (load64(d + 80) == 0) || (load64(d + 88) == 0)) { return 0; }
     return d;
+}
+
+# Forget the stream and begin again, as a decoder just made: no parameter sets, no pictures, no error or refusal. A
+# stopped decoder can be used again this way, and a player can seek with it. It keeps its memory (MEMORY, above) and
+# takes none; a picture h264_decoder_output handed out is no longer valid.
+fn h264_decoder_reset(d): i64 {
+    store64(d + 8, DR_OK);
+    store64(d + 16, H264_REFUSE_NONE);
+    store64(d + 24, 0);
+    store64(d + 32, 0);
+    store64(d + 40, 0);
+    store64(d + 104, 0);
+    h264_ps_store_clear(load64(d));
+    h264_dpb_reset(load64(d + 56));
+    return DR_OK;
+}
+
+# Refuse pictures of more than `samples` luma samples as coded (PicSizeInMbs * 256): DR_ERR_OVERSIZE at the slice that
+# begins one, before anything is allocated for it. 0: no limit but the standard's (H264_PS_MAX_FS), which a hostile
+# stream of a few hundred bytes can ask for, picture after picture. Kept by h264_decoder_reset.
+fn h264_decoder_set_frame_size_limit(d, samples): i64 {
+    store64(d + 112, samples);
+    return DR_OK;
 }
 
 fn h264_decoder_err(d): i64 { return load64(d + 8); }
@@ -387,6 +411,10 @@ fn h264_dec_finish(d, sh): i64 {
 fn h264_dec_picture_start(d, sps, pps, sh): i64 {
     var dpb = load64(d + 56);
     var pic = load64(d + 48);
+    # a map unit is a macroblock: frame_mbs_only_flag is 1 in scope
+    var samples = (h264_sps_pic_width_in_mbs_minus1(sps) + 1) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1)
+    * 256;
+    if ((load64(d + 112) != 0) && (samples > load64(d + 112))) { return h264_dec_fail(d, DR_ERR_OVERSIZE); }
     if ((h264_sh_nal_type(sh) != H264_NAL_IDR) && h264_dpb_size_changes(dpb, sps)) {
         return h264_dec_fail(d, H264_ERR_BAD_SLICE);
     }

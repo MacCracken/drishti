@@ -1,0 +1,74 @@
+# tests/h264_oom.tcyr — OOM fault injection over whole H.264 streams (0.9.3). Every allocation the decoder makes goes
+# through dr_alloc or dr_alloc_keep (src/drishti.cyr). For each seed stream of tests/h264/seeds/ (both coders, I / P
+# / B, long-term references, weights, the 8x8 transform, scaling matrices), a decoder is made and the stream decoded
+# to its flush with the k-th allocation failing, for every k. Each such decode must stop with DR_ERR_OOM and nothing
+# else: not a crash, not another code, not a decode that went on without what it asked for (dr_alloc_sweep). And the
+# decoder that failed, reset, must then decode the stream whole: a failure leaves nothing half-made behind.
+include "src/main.cyr"
+
+var Om_Buf = 0;    # [16384] the stream
+var Om_Len = 0;
+var Om_Dec = 0;    # the last decoder made (0 when making it failed)
+var Om_Pics = 0;
+
+# The stream through d, a picture at a time, to its flush: DR_OK or the first error; Om_Pics its pictures.
+fn om_decode(d): i64 {
+    var off = 0;
+    Om_Pics = 0;
+    var rc = DR_OK;
+    while (off < Om_Len) {
+        var used = 0;
+        rc = h264_decoder_push_annexb(d, Om_Buf + off, Om_Len - off, &used);
+        if (rc != DR_OK) { return rc; }
+        off = off + used;
+        while (h264_decoder_output(d) != 0) { Om_Pics = Om_Pics + 1; }
+    }
+    rc = h264_decoder_flush(d);
+    while (h264_decoder_output(d) != 0) { Om_Pics = Om_Pics + 1; }
+    return rc;
+}
+fn h264_oom_op(arg): i64 {
+    Om_Dec = h264_decoder_new();
+    if (Om_Dec == 0) { return DR_ERR_OOM; }
+    return om_decode(Om_Dec);
+}
+
+fn om_seed(name, pics): i64 {
+    Om_Buf = alloc(16384);
+    Om_Len = file_read_all(name, Om_Buf, 16384);
+    assert_gt(Om_Len, 16, name);
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&h264_oom_op, 0, &n), 0, "every allocation's failure is DR_ERR_OOM, then whole again");
+    assert_gt(n, 30, "the sweep covered the decode's allocations");
+    # the decoder that met each failure, reset, decodes the stream whole
+    var bad = 0;
+    var k = 1;
+    while (k <= n) {
+        dr_alloc_fail_at(k);
+        var rc = h264_oom_op(0);
+        dr_alloc_fail_at(0);
+        if (rc != DR_ERR_OOM) { bad = bad + 1; }
+        if (Om_Dec != 0) {
+            h264_decoder_reset(Om_Dec);
+            if ((om_decode(Om_Dec) != DR_OK) || (Om_Pics != pics)) { bad = bad + 1; }
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "and the decoder that failed, reset, decodes every picture");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("H.264 OOM fault injection over whole streams");
+    om_seed("tests/h264/seeds/cavlc-i.264", 2);
+    om_seed("tests/h264/seeds/cavlc-p-ltr.264", 8);
+    om_seed("tests/h264/seeds/cabac-p-weighted.264", 6);
+    om_seed("tests/h264/seeds/high-cavlc-p-crop.264", 4);
+    om_seed("tests/h264/seeds/high-cabac-b-cqm.264", 5);
+    om_seed("tests/h264/seeds/craft-b-lt.264", 4);
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);
