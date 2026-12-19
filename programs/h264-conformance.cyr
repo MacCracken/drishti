@@ -18,6 +18,12 @@
 #                                  flushes as a player does (0.9.3:
 #                                  h264_decoder_flush, the pictures proven to
 #                                  come first), not by best effort
+#   IN   build/h264-input.rewrite  when present: REWRITE mode (0.9.4), the
+#                                  encode lane's writers: every SPS, PPS and
+#                                  slice header parsed, written back
+#                                  (src/h264_hdrw.cyr) and compared bit for
+#                                  bit, and every macroblock of each CAVLC I
+#                                  slice likewise (src/h264_mbw.cyr)
 #   OUT  build/h264-out.yuv        decode mode: every output picture, in
 #                                  output order, cropped, planes Y U V, one
 #                                  byte per sample (the JM / ffmpeg layout),
@@ -36,6 +42,12 @@
 # after a "# data" line; any other slice gets "# no-data". DECODE mode runs the
 # decoder (src/h264_dec.cyr), which refuses what lies past the 0.9.x scope (roadmap.md) and stops
 # at the first failed or refused unit.
+#
+# REWRITE mode prints a line for each unit that is not bit-identical ("EQUIV pps <nal>": another coding of the same
+# record, which only a scaling list ending in a run of one value has; "DIFF ..." otherwise; "FMO pps <nal>" for the
+# one thing the writers refuse), then "SUMMARY sps=<same>/<n> pps=<same>/<n> headers=<same>/<n> data=<same>/<n>
+# mbs=<n> equiv=<n> fmo=<n> diff=<n>":
+# data counts the CAVLC I slices, mbs their macroblocks. Exit 0 when nothing differs.
 #
 # Build: cyrius build programs/h264-conformance.cyr build/drishti-h264-conformance
 
@@ -391,6 +403,217 @@ fn h264c_loop(buf, n): i64 {
     return 0;
 }
 
+# ================================================================
+# REWRITE mode
+# ================================================================
+
+var H264C_RW = 0;   # the counts (12 i64): sps same, sps, pps same, pps, headers same, headers, data same, data, mbs,
+# equiv, fmo, diff
+fn h264c_rw_add(k, v): i64 { store64(H264C_RW + (k * 8), load64(H264C_RW + (k * 8)) + v); return 0; }
+
+# The first bit at which the first nbits of a and b differ, or -1.
+fn h264c_first_diff(a, b, nbits): i64 {
+    var k = 0;
+    while (k < nbits) {
+        if ((k & 7) == 0) {
+            # whole bytes first
+            while (((k + 8) <= nbits) && (load8(a + (k >> 3)) == load8(b + (k >> 3)))) { k = k + 8; }
+            if (k >= nbits) { return 0 - 1; }
+        }
+        var x = (load8(a + (k >> 3)) >> (7 - (k & 7))) & 1;
+        var y = (load8(b + (k >> 3)) >> (7 - (k & 7))) & 1;
+        if (x != y) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+# "DIFF <what> nal <k> <detail> <v>"
+fn h264c_rw_diff(what, k, detail, v): i64 {
+    h264c_puts("DIFF ");
+    h264c_puts(what);
+    h264c_puts(" nal ");
+    h264c_putn(k);
+    h264c_puts(" ");
+    h264c_puts(detail);
+    h264c_puts(" ");
+    h264c_putn(v);
+    h264c_puts("\n");
+    h264c_rw_add(11, 1);
+    return 0;
+}
+
+# A parameter set's RBSP rb[0 .. len) against what its writer wrote in bw (return code wrc): its counts at kc, kc + 1.
+fn h264c_rw_ps(bw, wrc, rb, len, what, k, kc): i64 {
+    h264c_rw_add(kc + 1, 1);
+    if (wrc == DR_ERR_UNSUPPORTED) {
+        h264c_puts("FMO ");
+        h264c_puts(what);
+        h264c_puts(" nal ");
+        h264c_putn(k);
+        h264c_puts("\n");
+        h264c_rw_add(10, 1);
+        return 0;
+    }
+    if (wrc != DR_OK) { return h264c_rw_diff(what, k, "writer error", wrc); }
+    var stop = h264_rbsp_stop_pos(rb, len);
+    var mine = h264_rbsp_stop_pos(dr_bw_buf(bw), dr_bw_bytes(bw));
+    var at = 0 - 1;
+    if (stop == mine) { at = h264c_first_diff(dr_bw_buf(bw), rb, stop + 1); }
+    if ((stop != mine) || (at >= 0)) {
+        # the writer checked that the record reads back as itself: another coding of the same record
+        h264c_puts("EQUIV ");
+        h264c_puts(what);
+        h264c_puts(" nal ");
+        h264c_putn(k);
+        h264c_puts(" bits ");
+        h264c_putn(stop);
+        h264c_puts(" written ");
+        h264c_putn(mine);
+        h264c_puts("\n");
+        return h264c_rw_add(9, 1);
+    }
+    return h264c_rw_add(kc, 1);
+}
+
+# One CAVLC I slice's data, each macroblock parsed and written back, after the header bw already holds; the whole RBSP
+# then compared with rb[0 .. len).
+fn h264c_rw_data(pic, br, bw, pps, sh, rb, len, k): i64 {
+    h264c_rw_add(7, 1);
+    var slice = h264_slice_begin(pic, pps, sh);
+    var stop = h264_rbsp_stop_pos(rb, len);
+    var addr = h264_sh_first_mb(sh);
+    var qp = h264_sh_qp(sh);
+    var rc = DR_OK;
+    var more = 1;
+    while (more != 0) {
+        rc = h264_slice_mb_free(pic, addr);
+        if (rc != DR_OK) { return h264c_rw_diff("data", k, "macroblock not free, err", rc); }
+        var nqp = 0;
+        rc = h264_mb_parse(pic, br, addr, slice, qp, &nqp);
+        if (rc != DR_OK) { return h264c_rw_diff("data", k, "parse err", rc); }
+        rc = h264_mbw_intra(pic, bw, addr, slice, qp);
+        if (rc != DR_OK) { return h264c_rw_diff("data", k, "writer error", rc); }
+        h264c_rw_add(8, 1);
+        qp = nqp;
+        addr = addr + 1;
+        more = dr_br_bit_pos(br) < stop;
+    }
+    h264_rbsp_trailing_write(bw);
+    if (dr_bw_err(bw) != DR_OK) { return h264c_rw_diff("data", k, "writer error", dr_bw_err(bw)); }
+    var at = h264c_first_diff(dr_bw_buf(bw), rb, stop + 1);
+    if (at >= 0) { return h264c_rw_diff("data", k, "first differing bit", at); }
+    if (dr_bw_bytes(bw) != ((stop >> 3) + 1)) { return h264c_rw_diff("data", k, "bytes written", dr_bw_bytes(bw)); }
+    return h264c_rw_add(6, 1);
+}
+
+fn h264c_rewrite(buf, n): i64 {
+    var st = h264_ps_store_new();
+    var s = h264_scan_init(buf, n);
+    var pic = h264_pic_new();
+    H264C_RW = alloc(96);
+    if ((st == 0) || (s == 0) || (pic == 0) || (H264C_RW == 0) || (h264_cavlc_init() != DR_OK)) {
+        h264c_puts("SUMMARY oom\n");
+        return 1;
+    }
+    dr_fill(H264C_RW, 0, 96);
+    var prev = 0;
+    var k = 0 - 1;
+    while (1) {
+        var nal = 0;
+        var nsize = 0;
+        var rc = h264_scan_next(s, &nal, &nsize);
+        if (rc == H264_NAL_END) { break; }
+        if (rc != DR_OK) { h264c_rw_diff("scan", k, "err", rc); break; }
+        k = k + 1;
+        var ref_idc = 0;
+        var ntype = 0;
+        if (h264_nal_hdr_parse(nal, nsize, &ref_idc, &ntype) != DR_OK) { continue; }
+        var ps = (ntype == H264_NAL_SPS) || (ntype == H264_NAL_PPS);
+        if ((ps == 0) && (ntype != H264_NAL_SLICE) && (ntype != H264_NAL_IDR)) { continue; }
+        var rb = 0;
+        var rlen = 0;
+        if (h264_rbsp_extract(nal + 1, nsize - 1, &rb, &rlen) != DR_OK) {
+            h264c_rw_diff("rbsp", k, "err", 0);
+            continue;
+        }
+        var bw = dr_bw_init(rlen + 64);
+        var e = 0;
+        if (ntype == H264_NAL_SPS) {
+            if (h264_ps_store_add_sps(st, rb, rlen) != DR_OK) { h264c_rw_diff("sps", k, "parse err", 0); continue; }
+            var sps = h264_sps_parse(rb, rlen, &e);
+            h264c_rw_ps(bw, h264_sps_write(bw, sps), rb, rlen, "sps", k, 0);
+        }
+        if (ntype == H264_NAL_PPS) {
+            if (h264_ps_store_add_pps(st, rb, rlen) != DR_OK) { h264c_rw_diff("pps", k, "parse err", 0); continue; }
+            # the stored copy, and its SPS as the store held it (what the parse was given)
+            var pbr = dr_br_init(rb, rlen);
+            var pid = 0;
+            dr_ue_read(pbr, &pid);
+            var pps = h264_ps_store_pps(st, pid);
+            var its = h264_ps_store_sps(st, h264_pps_sps_id(pps));
+            h264c_rw_ps(bw, h264_pps_write(bw, pps, its), rb, rlen, "pps", k, 2);
+        }
+        if (ps == 0) {
+            var br = dr_br_init(rb, rlen);
+            var sh = h264_slice_header_parse(br, ntype, ref_idc, st, &e);
+            if (sh == 0) { h264c_rw_diff("header", k, "parse err", e); continue; }
+            var spps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
+            var ssps = h264_ps_store_sps(st, h264_pps_sps_id(spps));
+            h264c_rw_add(5, 1);
+            rc = h264_slice_header_write(bw, sh, st);
+            var same = 0;
+            if (rc != DR_OK) {
+                h264c_rw_diff("header", k, "writer error", rc);
+            } else {
+                var hb = h264_sh_data_bit_offset(sh);
+                var at = h264c_first_diff(dr_bw_buf(bw), rb, hb);
+                if ((dr_bw_bit_pos(bw) != hb) || (at >= 0)) {
+                    h264c_rw_diff("header", k, "first differing bit", at);
+                } else {
+                    same = 1;
+                    h264c_rw_add(4, 1);
+                }
+            }
+            if (h264_sh_new_picture(prev, sh, ssps)) {
+                if (h264_pic_begin(pic, ssps) != DR_OK) { h264c_puts("SUMMARY oom\n"); return 1; }
+            }
+            prev = sh;
+            if (same && (h264_sh_type(sh) == H264_SLICE_I) && (h264_pps_entropy_coding_mode(spps) == 0)
+              && h264_mb_parseable(ssps, spps, sh)) {
+                h264c_rw_data(pic, br, bw, spps, sh, rb, rlen, k);
+            }
+        }
+    }
+    h264c_puts("SUMMARY sps=");
+    h264c_putn(load64(H264C_RW));
+    h264c_puts("/");
+    h264c_putn(load64(H264C_RW + 8));
+    h264c_puts(" pps=");
+    h264c_putn(load64(H264C_RW + 16));
+    h264c_puts("/");
+    h264c_putn(load64(H264C_RW + 24));
+    h264c_puts(" headers=");
+    h264c_putn(load64(H264C_RW + 32));
+    h264c_puts("/");
+    h264c_putn(load64(H264C_RW + 40));
+    h264c_puts(" data=");
+    h264c_putn(load64(H264C_RW + 48));
+    h264c_puts("/");
+    h264c_putn(load64(H264C_RW + 56));
+    h264c_puts(" mbs=");
+    h264c_putn(load64(H264C_RW + 64));
+    h264c_puts(" equiv=");
+    h264c_putn(load64(H264C_RW + 72));
+    h264c_puts(" fmo=");
+    h264c_putn(load64(H264C_RW + 80));
+    h264c_puts(" diff=");
+    h264c_putn(load64(H264C_RW + 88));
+    h264c_puts("\n");
+    if (load64(H264C_RW + 88) != 0) { return 1; }
+    return 0;
+}
+
 fn main() {
     alloc_init();
     var buf = alloc(H264C_MAX_INPUT);
@@ -406,6 +629,7 @@ fn main() {
     }
     if (file_exists("build/h264-input.trace")) { return h264c_trace(buf, n); }
     if (file_exists("build/h264-input.loop")) { return h264c_loop(buf, n); }
+    if (file_exists("build/h264-input.rewrite")) { return h264c_rewrite(buf, n); }
     return h264c_decode(buf, n);
 }
 

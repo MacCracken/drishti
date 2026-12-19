@@ -1,0 +1,413 @@
+# tests/h264_mbw.tcyr — H.264: the macroblock layer writer (0.9.4, src/h264_mbw.cyr). Its syntax is held by the JVT
+# corpus: every macroblock of the 638 CAVLC I slices drishti parses, written back bit for bit (make conformance-h264,
+# section rewrite). Here: what that corpus cannot show — random macroblocks of every Intra kind at the sizes and slice
+# shapes it lacks, levels up to the parser's limits, every QP step — read back by the parser as they were written; and
+# every record the writer must refuse.
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 7.3.5, 7.3.5.1, 7.3.5.3, 7.4.5, 9.1.2, 9.2.
+include "src/main.cyr"
+
+var Rng = 1;
+fn rnd(n): i64 {   # 0 .. n - 1, from a 48-bit linear congruential generator
+    Rng = ((Rng * 25214903917) + 11) & 281474976710655;
+    return (Rng >> 17) % n;
+}
+
+# An SPS record: 4:2:0 8-bit progressive, w x h macroblocks, High (for transform_8x8_mode_flag) or Baseline.
+fn fx_sps(w, h): i64 {
+    var s = alloc(H264_SPS_SIZE);
+    dr_fill(s, 0, H264_SPS_SIZE);
+    store64(s, 100);
+    store64(s + 32, 1); store64(s + 416, 1);
+    store64(s + 120, w - 1);
+    store64(s + 128, h - 1);
+    store64(s + 136, 1);
+    return s;
+}
+fn fx_pps(t8): i64 {
+    var p = alloc(H264_PPS_SIZE);
+    dr_fill(p, 0, H264_PPS_SIZE);
+    store64(p + 120, t8);
+    return p;
+}
+# a slice header record as far as the slice data reads it
+fn fx_sh(first, qp): i64 {
+    var h = alloc(H264_SH_SIZE);
+    dr_fill(h, 0, H264_SH_SIZE);
+    store64(h, first);
+    store64(h + 8, H264_SLICE_I);
+    store64(h + 16, H264_SLICE_I);
+    store64(h + 304, qp);
+    return h;
+}
+
+# n levels at at[ 0 .. n ): mostly 0, a few small, now and then one near the parser's limits. 1 when any is not 0.
+fn rnd_levels(at, n, dense): i64 {
+    var any = 0;
+    var i = 0;
+    while (i < n) {
+        var v = 0;
+        if (rnd(100) < dense) {
+            v = 1 + rnd(3);
+            if (rnd(4) == 0) { v = 1; }
+            if (rnd(12) == 0) { v = 1 + rnd(40); }
+            if (rnd(60) == 0) { v = 1 + rnd(32767); }
+            if (rnd(2) == 0) { v = 0 - v; }
+            any = 1;
+        }
+        store64(at + (i * 8), v);
+        i = i + 1;
+    }
+    return any;
+}
+
+# A random Intra macroblock into record mb and coefficients co: its QP after qp.
+fn rnd_mb(mb, co, qp, t8mode): i64 {
+    dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb, 0 - 1);
+    dr_fill(co, 0, H264_COEF_SIZE);
+    store64(mb + 40, qp);
+    var dense = rnd(90);
+    var k = rnd(20);
+    var i = 0;
+    if (k == 0) {
+        store64(mb + 8, H264_MB_PCM);
+        store64(mb + 16, 25);
+        while (i < 384) { store64(co + H264_COEF_PCMY + (i * 8), rnd(256)); i = i + 1; }
+        return 0;
+    }
+    store64(mb + 56, rnd(4));
+    var cc = rnd(3);
+    var cl = rnd(16);
+    if (k < 8) {
+        store64(mb + 8, H264_MB_I16X16);
+        store64(mb + 48, rnd(4));
+        cl = 15 * rnd(2);
+        rnd_levels(co + H264_COEF_DC, 16, dense);
+    } else {
+        store64(mb + 8, H264_MB_I4X4);
+        var t8 = t8mode * rnd(2);
+        store8(mb + H264_MB_T8, t8);
+        while (i < 16) {
+            var m = load8(mb + 63 + i);   # (an 8x8 block's mode on each of its four)
+            if ((t8 == 0) || ((i & 3) == 0)) { m = rnd(9); }
+            store8(mb + 64 + i, m);
+            i = i + 1;
+        }
+    }
+    store64(mb + 24, cl);
+    store64(mb + 32, cc);
+    store64(mb + 16, h264_mbw_i_type(mb));
+    i = 0;
+    while (i < 16) {
+        if (((cl >> (i >> 2)) & 1) != 0) {
+            rnd_levels(co + (i * 128), 16 - (load64(mb + 8) == H264_MB_I16X16), dense);
+        }
+        i = i + 1;
+    }
+    if (cc > 0) { rnd_levels(co + H264_COEF_CDC, 8, dense); }
+    i = 0;
+    while ((i < 8) && (cc == 2)) { rnd_levels(co + H264_COEF_CAC + (i * 128), 15, dense); i = i + 1; }
+    if ((cl != 0) || (cc != 0) || (k < 8)) { store64(mb + 40, rnd(52)); }
+    return 0;
+}
+
+# Copy what the parser must give back of a record: all of it but the slice number and CABAC's flags.
+fn mb_same(a, b): i64 {
+    var i = 8;
+    while (i < H264_MB_SIZE) {
+        if ((i != H264_MB_CABAC) && (load64(a + i) != load64(b + i))) { return 0; }
+        i = i + 8;
+    }
+    return 1;
+}
+
+# One picture of w x h macroblocks in slices of random length: each macroblock random, written, then the whole picture
+# parsed back. Returns the macroblocks that came back different (or 1000 + the error).
+fn picture(w, h, t8): i64 {
+    var sps = fx_sps(w, h);
+    var pps = fx_pps(t8);
+    var pw = h264_pic_new();
+    h264_pic_begin(pw, sps);
+    var n = w * h;
+    var recs = alloc(n * H264_MB_SIZE);
+    var coefs = alloc(n * H264_COEF_SIZE);
+    var bws = alloc(n * 8);
+    var firsts = alloc(n * 8);
+    var qps = alloc(n * 8);
+    var ns = 0;
+    var addr = 0;
+    while (addr < n) {
+        var len = 1 + rnd(n - addr);
+        var qp = rnd(52);
+        var sh = fx_sh(addr, qp);
+        var slice = h264_slice_begin(pw, pps, sh);
+        var bw = dr_bw_init(4096);
+        dr_bw_put_bits(bw, 0, rnd(8));   # slice data begins at any bit
+        store64(qps + (ns * 8), qp | (dr_bw_bit_pos(bw) << 8));
+        store64(firsts + (ns * 8), addr);
+        store64(bws + (ns * 8), bw);
+        ns = ns + 1;
+        while (len > 0) {
+            var mb = h264_pic_mb(pw, addr);
+            rnd_mb(mb, h264_pic_coef(pw), qp, t8);
+            var rc = h264_mbw_intra(pw, bw, addr, slice, qp);
+            if (rc != DR_OK) { return 1000 + rc; }
+            qp = h264_mb_qp(mb);
+            store64(mb, slice);
+            dr_copy(recs + (addr * H264_MB_SIZE), mb, H264_MB_SIZE);
+            dr_copy(coefs + (addr * H264_COEF_SIZE), h264_pic_coef(pw), H264_COEF_SIZE);
+            addr = addr + 1;
+            len = len - 1;
+        }
+        h264_rbsp_trailing_write(bw);
+    }
+    var pr = h264_pic_new();
+    h264_pic_begin(pr, sps);
+    var bad = 0;
+    var k = 0;
+    while (k < ns) {
+        var b = load64(bws + (k * 8));
+        var br = dr_br_init(dr_bw_buf(b), dr_bw_bytes(b));
+        dr_br_skip(br, load64(qps + (k * 8)) >> 8);
+        var q = load64(qps + (k * 8)) & 255;
+        var a = load64(firsts + (k * 8));
+        var sh2 = fx_sh(a, q);
+        var sl = h264_slice_begin(pr, pps, sh2);
+        var last = n;
+        if ((k + 1) < ns) { last = load64(firsts + ((k + 1) * 8)); }
+        while (a < last) {
+            var nq = 0;
+            var rc2 = h264_mb_parse(pr, br, a, sl, q, &nq);
+            if (rc2 != DR_OK) { return 1000 + rc2; }
+            var m = h264_pic_mb(pr, a);
+            var ok = mb_same(m, recs + (a * H264_MB_SIZE));
+            # the coefficients: a PCM macroblock's samples, else every level (nothing is read when nothing is coded)
+            var co = h264_pic_coef(pr);
+            var want = coefs + (a * H264_COEF_SIZE);
+            var from = 0;
+            var to = H264_COEF_PCMY;
+            if (h264_mb_kind(m) == H264_MB_PCM) { from = H264_COEF_PCMY; to = H264_COEF_SIZE; }
+            if ((h264_mb_kind(m) == H264_MB_I4X4) && ((h264_mb_cbp_luma(m) + h264_mb_cbp_chroma(m)) == 0)) { to = 0; }
+            while (from < to) {
+                if (load64(co + from) != load64(want + from)) { ok = 0; }
+                from = from + 8;
+            }
+            if (ok == 0) { bad = bad + 1; }
+            q = nq;
+            a = a + 1;
+        }
+        if (dr_br_bit_pos(br) != h264_rbsp_stop_pos(dr_bw_buf(b), dr_bw_bytes(b))) { bad = bad + 100; }
+        k = k + 1;
+    }
+    return bad;
+}
+
+fn test_round_trip(): i64 {
+    var seed = 1;
+    var bad = 0;
+    var mbs = 0;
+    while (seed <= 60) {
+        Rng = seed * 7919;
+        var w = 1 + rnd(6);
+        var h = 1 + rnd(5);
+        bad = bad + picture(w, h, seed & 1);
+        mbs = mbs + (w * h);
+        seed = seed + 1;
+    }
+    assert_eq(bad, 0, "random pictures of every size read back as written");
+    assert_gt(mbs, 500, "over 500 macroblocks");
+    return 0;
+}
+
+# Every step of the QP, from every QPY,PRED (7-37): 52 x 52.
+fn test_qp(): i64 {
+    var bad = 0;
+    var p = 0;
+    while (p < 52) {
+        var q = 0;
+        while (q < 52) {
+            var bw = dr_bw_init(16);
+            h264_mbw_qp_delta(bw, q, p);
+            dr_bw_put_bits(bw, 0, 32);
+            var br = dr_br_init(dr_bw_buf(bw), dr_bw_bytes(bw));
+            var d = 0;
+            dr_se_read(br, &d);
+            if ((d < (0 - 26)) || (d > 25) || (((p + d + 52) % 52) != q)) { bad = bad + 1; }
+            q = q + 1;
+        }
+        p = p + 1;
+    }
+    assert_eq(bad, 0, "every mb_qp_delta in -26 .. 25 and to the QP it says");
+    var b2 = dr_bw_init(16);
+    assert_eq(h264_mbw_qp_delta(b2, 52, 0), DR_ERR_BOUNDS, "QP 52 is none");
+    b2 = dr_bw_init(16);
+    assert_eq(h264_mbw_qp_delta(b2, 0 - 1, 0), DR_ERR_BOUNDS, "nor is -1");
+    b2 = dr_bw_init(16);
+    assert_eq(h264_mbw_qp_delta(b2, 30, 52), DR_ERR_BOUNDS, "nor may QPY,PRED be 52");
+    b2 = dr_bw_init(16);
+    assert_eq(h264_mbw_qp_delta(b2, 30, 0 - 1), DR_ERR_BOUNDS, "or -1");
+    return 0;
+}
+
+# A whole macroblock the writer takes, then one word changed at a time: what it must refuse.
+var Fx_P = 0;
+fn fx_one(kind, cl, cc): i64 {   # a 1 x 1 picture's macroblock of that kind and coded_block_pattern, no level set
+    var p = h264_pic_new();
+    h264_pic_begin(p, fx_sps(1, 1));
+    h264_slice_begin(p, fx_pps(0), fx_sh(0, 30));
+    Fx_P = p;
+    var mb = h264_pic_mb(p, 0);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    dr_fill(h264_pic_coef(p), 0, H264_COEF_SIZE);
+    store64(mb + 8, kind);
+    store64(mb + 24, cl);
+    store64(mb + 32, cc);
+    store64(mb + 40, 30);
+    store64(mb + 16, h264_mbw_i_type(mb));
+    return mb;
+}
+fn fx_write(): i64 {
+    var bw = dr_bw_init(1024);
+    return h264_mbw_intra(Fx_P, bw, 0, 0, 30);
+}
+fn fx_bad(off, v): i64 {   # coefficient word at byte offset off set to v, written, put back
+    var at = h264_pic_coef(Fx_P) + off;
+    var was = load64(at);
+    store64(at, v);
+    var rc = fx_write();
+    store64(at, was);
+    return rc;
+}
+fn test_refusals(): i64 {
+    var mb = fx_one(H264_MB_I4X4, 5, 1);
+    assert_eq(fx_write(), DR_OK, "an I_NxN macroblock");
+    assert_eq(fx_bad((4 * 128) + 8, 1), DR_ERR_BOUNDS, "a level in a luma quarter coded_block_pattern leaves out");
+    assert_eq(fx_bad((8 * 128) + 8, 1), DR_OK, "one in a quarter it codes");
+    assert_eq(fx_bad(H264_COEF_DC, 1), DR_ERR_BOUNDS, "an Intra16x16DCLevel of an I_NxN macroblock");
+    assert_eq(fx_bad(H264_COEF_CAC + 128, 1), DR_ERR_BOUNDS, "a chroma AC level under CodedBlockPatternChroma 1");
+    assert_eq(fx_bad(H264_COEF_CDC + 56, 3), DR_OK, "a chroma DC level under it");
+    assert_eq(fx_bad((8 * 128), 32768), DR_ERR_BOUNDS, "a level past 2^15 - 1");
+    store8(mb + 64 + 3, 9);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "Intra4x4PredMode 9");
+    store8(mb + 64 + 3, 8);
+    assert_eq(fx_write(), DR_OK, "8");
+    store64(mb + 56, 4);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "intra_chroma_pred_mode 4");
+    store64(mb + 56, 3);
+    store64(mb + 16, 1);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "an mb_type that is not the kind's");
+    store64(mb + 16, 0);
+    store8(mb + H264_MB_T8, 1);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "an 8x8 transform the PPS does not allow");
+    store8(mb + H264_MB_T8, 0);
+    store64(mb + 24, 16);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "a coded_block_pattern past its range");
+    mb = fx_one(H264_MB_I4X4, 0, 0);
+    assert_eq(fx_bad(8, 5), DR_OK, "with nothing coded, the coefficients are whatever they were, as the parser's");
+    assert_eq(h264_mb_tc_luma(mb, 0), 0, "and none is counted");
+    store64(mb + 40, 31);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "a QP step with no mb_qp_delta to code it");
+    mb = fx_one(H264_MB_I4X4, 0, 1);
+    assert_eq(fx_bad(H264_COEF_CAC, 2), DR_ERR_BOUNDS, "a chroma AC level under CodedBlockPatternChroma 1 alone");
+    mb = fx_one(H264_MB_I4X4, 1, 0);
+    assert_eq(fx_bad(H264_COEF_CDC, 2), DR_ERR_BOUNDS, "a chroma DC level under CodedBlockPatternChroma 0");
+    mb = fx_one(H264_MB_I16X16, 15, 2);
+    assert_eq(fx_write(), DR_OK, "an Intra_16x16 macroblock");
+    assert_eq(fx_bad(120, 1), DR_ERR_BOUNDS, "Intra16x16ACLevel[ 15 ]: an AC block holds 15");
+    assert_eq(fx_bad(112, 1), DR_OK, "its last");
+    assert_eq(fx_bad(H264_COEF_CAC + 120, 1), DR_ERR_BOUNDS, "ChromaACLevel[ 15 ]");
+    store64(mb + 24, 3);
+    store64(mb + 16, 13);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "CodedBlockPatternLuma 3 of an Intra_16x16 macroblock");
+    mb = fx_one(H264_MB_I16X16, 0, 0);
+    store64(mb + 48, 4);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "Intra16x16PredMode 4");
+    mb = fx_one(H264_MB_PCM, 0, 0);
+    assert_eq(fx_write(), DR_OK, "an I_PCM macroblock");
+    assert_eq(fx_bad(H264_COEF_PCMY + (255 * 8), 256), DR_ERR_BOUNDS, "a luma sample of 256");
+    assert_eq(fx_bad(H264_COEF_PCMC + (127 * 8), 0 - 1), DR_ERR_BOUNDS, "a chroma sample of -1");
+    assert_eq(fx_bad(H264_COEF_PCMC, 256), DR_ERR_BOUNDS, "one of 256");
+    store64(mb + 40, 29);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "an I_PCM macroblock that changes the QP");
+    mb = fx_one(H264_MB_I16X16, 0, 0);
+    store64(mb + 8, H264_MB_P);
+    assert_eq(fx_write(), DR_ERR_UNSUPPORTED, "a P macroblock comes with 0.9.5");
+    mb = fx_one(H264_MB_I16X16, 0, 0);
+    store64(Fx_P + H264_PIC_CABON, 1);
+    assert_eq(fx_write(), DR_ERR_UNSUPPORTED, "a CABAC slice is not written");
+    store64(Fx_P + H264_PIC_CABON, 0);
+    # an invalid Intra_16x16 record is no I_NxN one, whatever mb_type it claims
+    mb = fx_one(H264_MB_I16X16, 0, 0);
+    store64(mb + 48, 4);
+    store64(mb + 16, 0);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "Intra16x16PredMode 4 under mb_type 0");
+    mb = fx_one(H264_MB_I16X16, 0, 3);
+    store64(mb + 16, 0);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "CodedBlockPatternChroma 3 likewise");
+    store64(mb + 16, 13);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "nor under 13, the mb_type its own formula would give");
+    mb = fx_one(H264_MB_I16X16, 0, 0);
+    store64(mb + 48, 4);
+    store64(mb + 16, 5);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "nor mode 4 under 5");
+    mb = fx_one(H264_MB_I16X16, 0, 1);
+    store64(mb + 48, 0 - 1);
+    store64(mb + 16, 4);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "nor mode -1 under 4");
+    # TotalCoeff is the writer's: whatever the record held goes, where nothing is coded and where I_PCM is
+    mb = fx_one(H264_MB_I4X4, 0, 0);
+    dr_fill(mb + 80, 7, 24);
+    assert_eq(fx_write(), DR_OK, "a record with counts left over");
+    assert_eq(load64(mb + 80) + load64(mb + 88) + load64(mb + 96), 0, "which nothing coded clears");
+    mb = fx_one(H264_MB_I4X4, 1, 0);
+    dr_fill(mb + 80, 7, 24);
+    store64(h264_pic_coef(Fx_P), 3);
+    assert_eq(fx_write(), DR_OK, "one quarter coded");
+    assert_eq(load64(mb + 80), 1, "counts its one level");
+    assert_eq(load64(mb + 88) + load64(mb + 96), 0, "and clears the rest");
+    mb = fx_one(H264_MB_I4X4, 2, 0);
+    dr_fill(mb + 80, 7, 24);
+    assert_eq(fx_write(), DR_OK, "the second quarter coded alone");
+    assert_eq(load64(mb + 80), 0, "clears the first's counts and writes its own, all 0");
+    mb = fx_one(H264_MB_PCM, 0, 0);
+    dr_fill(mb + 80, 7, 24);
+    assert_eq(fx_write(), DR_OK, "an I_PCM one");
+    assert_eq(load64(mb + 80) + load64(mb + 88) + load64(mb + 96), 0, "clears them all");
+    mb = fx_one(H264_MB_I16X16, 0, 0);
+    store64(Fx_P + H264_PIC_CABON, 0);
+    # in a P or B slice the Intra types come after the slice's own (Tables 7-13, 7-14)
+    store64(Fx_P + H264_PIC_CLS, H264_SLICE_P);
+    assert_eq(fx_write(), DR_ERR_BOUNDS, "mb_type 3 is a P type there");
+    store64(mb + 16, 5 + 3);
+    store64(mb + 48, 2);
+    assert_eq(fx_write(), DR_OK, "mb_type 8 of a P slice");
+    store64(Fx_P + H264_PIC_CLS, H264_SLICE_B);
+    store64(mb + 16, 23 + 3);
+    assert_eq(fx_write(), DR_OK, "mb_type 26 of a B slice");
+    # a writer that has failed stays failed, and ends
+    var bw = dr_bw_init(16);
+    dr_bw_set_err(bw, DR_ERR_OOM);
+    assert_eq(h264_mbw_intra(Fx_P, bw, 0, 0, 30), DR_ERR_OOM, "the first error stays");
+    mb = fx_one(H264_MB_PCM, 0, 0);
+    bw = dr_bw_init(16);
+    dr_bw_put_bit(bw, 1);
+    dr_bw_set_err(bw, DR_ERR_OOM);
+    assert_eq(h264_mbw_pcm(Fx_P, bw), DR_ERR_OOM, "and the alignment ends");
+    assert_eq(h264_rbsp_trailing_write(bw), DR_ERR_OOM, "the trailing bits' too");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    h264_cavlc_init();
+    test_group("h264 macroblock writer: round trips");
+    test_round_trip();
+    test_qp();
+    test_group("h264 macroblock writer: refusals");
+    test_refusals();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

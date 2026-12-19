@@ -117,6 +117,59 @@ fn fx_pps(id, sps_id, bfp, wp, wbi, red, out_len): i64 {
     return fx_take(bw, out_len);
 }
 
+# THE WRITERS (0.9.4, src/h264_hdrw.cyr): every hand-packed parameter set and slice header below that parses must
+# write back to the same bits. The fixtures pack each field by hand from the syntax tables, so they are no reading of
+# the writers' own. Fx_Back counts the units written back, Fx_Back_Bad the ones that differ.
+enum FxBack { FX_BACK_N = 85; }   # how many units the suite writes back
+var Fx_Back = 0;
+var Fx_Back_Bad = 0;
+var Fx_Back_Equiv = 0;   # written in another coding of the same record: one SPS's scaling list that stops early
+fn fx_back(bw, rc, rbsp, nbits, what, lists): i64 {
+    Fx_Back = Fx_Back + 1;
+    var ok = (rc == DR_OK) && (dr_bw_bit_pos(bw) >= nbits);
+    var i = 0;
+    while (ok && (i < nbits)) {
+        var x = (load8(rbsp + (i >> 3)) >> (7 - (i & 7))) & 1;
+        if (x != ((load8(dr_bw_buf(bw) + (i >> 3)) >> (7 - (i & 7))) & 1)) { ok = 0; }
+        i = i + 1;
+    }
+    if ((ok == 0) && (rc == DR_OK) && (lists != 0)) {
+        Fx_Back_Equiv = Fx_Back_Equiv + 1;
+        return 0;
+    }
+    if (ok == 0) {
+        Fx_Back_Bad = Fx_Back_Bad + 1;
+        print("  not written back: ", 20);
+        print(what, strlen(what));
+        print(" rc ", 4);
+        print_num(rc);
+        print("\n", 1);
+    }
+    return 0;
+}
+fn fx_sps_parse(rbsp, len, out_err): i64 {
+    var sps = h264_sps_parse(rbsp, len, out_err);
+    if (sps != 0) {
+        var bw = dr_bw_init(64);
+        fx_back(bw, h264_sps_write(bw, sps), rbsp, h264_rbsp_stop_pos(rbsp, len) + 1, "sps", h264_sps_scaling(sps));
+    }
+    return sps;
+}
+# (a PPS with slice groups is one the writer refuses)
+fn fx_pps_parse(rbsp, len, sps, out_err): i64 {
+    var pps = h264_pps_parse(rbsp, len, sps, out_err);
+    if (pps != 0) {
+        var bw = dr_bw_init(64);
+        var rc = h264_pps_write(bw, pps, sps);
+        if (h264_pps_num_slice_groups_minus1(pps) != 0) {
+            assert_eq(rc, DR_ERR_UNSUPPORTED, "a PPS with slice groups is not written");
+        } else {
+            fx_back(bw, rc, rbsp, h264_rbsp_stop_pos(rbsp, len) + 1, "pps", 0);
+        }
+    }
+    return pps;
+}
+
 fn fx_store_add_sps(st, rbsp, len): i64 { return h264_ps_store_add_sps(st, rbsp, len); }
 
 # A store holding the simple SPS 0 and PPS 3 (bfp 1, no weights, no redundancy).
@@ -137,7 +190,17 @@ fn fx_parse_sh(bw, ntype, ref_idc, st, out_err, out_bits): i64 {
     var n = 0;
     var b = fx_take(bw, &n);
     var br = dr_br_init(b, n);
-    return h264_slice_header_parse(br, ntype, ref_idc, st, out_err);
+    var sh = h264_slice_header_parse(br, ntype, ref_idc, st, out_err);
+    if (sh != 0) {
+        # the header after 3 other bits, as it may follow anything
+        var w = dr_bw_init(64);
+        fx_back(w, h264_slice_header_write(w, sh, st), b, h264_sh_data_bit_offset(sh), "slice header", 0);
+        var w3 = dr_bw_init(64);
+        dr_bw_put_bits(w3, 5, 3);
+        assert_eq(h264_slice_header_write(w3, sh, st), DR_OK, "written from any bit");
+        assert_eq(dr_bw_bit_pos(w3), dr_bw_bit_pos(w) + 3, "as many bits");
+    }
+    return sh;
 }
 
 # A NAL unit (header byte + payload with emulation prevention) for rbsp[0..len).
@@ -188,7 +251,7 @@ fn test_sps_poc1() {
     var n = 0;
     var e = 0;
     var b = fx_sps_poc1(3, 4, -9, 2147483647, &n);
-    var sps = h264_sps_parse(b, n, &e);
+    var sps = fx_sps_parse(b, n, &e);
     assert(sps != 0, "poc type 1 parses");
     assert_eq(e, DR_OK, "poc type 1: no error");
     assert_eq(h264_sps_id(sps), 5, "poc1 sps id");
@@ -207,24 +270,24 @@ fn test_sps_poc1() {
     assert_eq(h264_sps_log2_max_poc_lsb_minus4(sps), 0, "no lsb field for type 1");
     # The largest cycle, 255 entries, parses; 256 is past 7.4.2.1.1's range.
     b = fx_sps_poc1(255, 1, 1, 1, &n);
-    sps = h264_sps_parse(b, n, &e);
+    sps = fx_sps_parse(b, n, &e);
     assert(sps != 0, "cycle of 255 parses");
     assert_eq(h264_sps_expected_delta_per_poc_cycle(sps), 255, "255 ones sum to 255");
     b = fx_sps_poc1(256, 1, 1, 1, &n);
-    assert_eq(h264_sps_parse(b, n, &e), 0, "cycle of 256 rejected");
+    assert_eq(fx_sps_parse(b, n, &e), 0, "cycle of 256 rejected");
     assert_eq(e, H264_ERR_BAD_SPS, "cycle of 256 -> bad sps");
     # An empty cycle has no array and a zero sum.
     b = fx_sps_poc1(0, 0, 0, 0, &n);
-    sps = h264_sps_parse(b, n, &e);
+    sps = fx_sps_parse(b, n, &e);
     assert(sps != 0, "empty cycle parses");
     assert_eq(h264_sps_expected_delta_per_poc_cycle(sps), 0, "empty cycle sums to 0");
     # Cut inside the cycle: truncated.
     b = fx_sps_poc1(3, 4, -9, 5, &n);
-    assert_eq(h264_sps_parse(b, 12, &e), 0, "cut inside the cycle rejected");
+    assert_eq(fx_sps_parse(b, 12, &e), 0, "cut inside the cycle rejected");
     assert_eq(e, DR_ERR_TRUNCATED, "cut inside the cycle -> truncated");
     # Every other SPS has the type 1 fields zero (not stale).
     b = fx_sps_simple(0, &n);
-    sps = h264_sps_parse(b, n, &e);
+    sps = fx_sps_parse(b, n, &e);
     assert_eq(h264_sps_poc_cycle_length(sps), 0, "poc type 0: no cycle");
     assert_eq(h264_sps_offset_for_non_ref_pic(sps), 0, "poc type 0: offset 0");
     return 0;
@@ -308,7 +371,7 @@ fn test_sps_vui() {
     var n = 0;
     var e = 0;
     var b = fx_sps_vui(1, 2, 4, &n);
-    var sps = h264_sps_parse(b, n, &e);
+    var sps = fx_sps_parse(b, n, &e);
     assert(sps != 0, "VUI SPS parses");
     assert_eq(e, DR_OK, "VUI: no error");
     assert_eq(h264_sps_vui_flag(sps), 1, "vui flag");
@@ -332,7 +395,7 @@ fn test_sps_vui() {
     # Without the VUI, E.2.1's defaults: unspecified colour (2), reorder and
     # max_dec inferred later (-1 here).
     b = fx_sps_simple(0, &n);
-    sps = h264_sps_parse(b, n, &e);
+    sps = fx_sps_parse(b, n, &e);
     assert_eq(h264_sps_colour_primaries(sps), 2, "default colour primaries 2");
     assert_eq(h264_sps_transfer_characteristics(sps), 2, "default transfer 2");
     assert_eq(h264_sps_matrix_coefficients(sps), 2, "default matrix 2");
@@ -341,28 +404,28 @@ fn test_sps_vui() {
     assert_eq(h264_sps_aspect_ratio_idc(sps), 0, "default aspect 0");
     # cpb_cnt_minus1 31 parses (32 entries); 32 is past E.2.2's range.
     b = fx_sps_vui(31, 2, 4, &n);
-    assert(h264_sps_parse(b, n, &e) != 0, "cpb_cnt_minus1 31 parses");
+    assert(fx_sps_parse(b, n, &e) != 0, "cpb_cnt_minus1 31 parses");
     b = fx_sps_vui(32, 2, 4, &n);
-    assert_eq(h264_sps_parse(b, n, &e), 0, "cpb_cnt_minus1 32 rejected");
+    assert_eq(fx_sps_parse(b, n, &e), 0, "cpb_cnt_minus1 32 rejected");
     assert_eq(e, H264_ERR_BAD_SPS, "cpb_cnt_minus1 32 -> bad sps");
     # 16 is the most either count may be (MaxDpbFrames).
     b = fx_sps_vui(0, 16, 16, &n);
-    assert(h264_sps_parse(b, n, &e) != 0, "reorder 16 / max dec 16 parse");
+    assert(fx_sps_parse(b, n, &e) != 0, "reorder 16 / max dec 16 parse");
     b = fx_sps_vui(0, 17, 16, &n);
-    assert_eq(h264_sps_parse(b, n, &e), 0, "reorder 17 rejected");
+    assert_eq(fx_sps_parse(b, n, &e), 0, "reorder 17 rejected");
     assert_eq(e, H264_ERR_BAD_SPS, "reorder 17 -> bad sps");
     b = fx_sps_vui(0, 2, 17, &n);
-    assert_eq(h264_sps_parse(b, n, &e), 0, "max dec 17 rejected");
+    assert_eq(fx_sps_parse(b, n, &e), 0, "max dec 17 rejected");
     assert_eq(e, H264_ERR_BAD_SPS, "max dec 17 -> bad sps");
     # Not enforced (neither ffmpeg nor openh264 refuses): reorder above max dec,
     # max dec below max_num_ref_frames (2).
     b = fx_sps_vui(0, 3, 1, &n);
-    sps = h264_sps_parse(b, n, &e);
+    sps = fx_sps_parse(b, n, &e);
     assert(sps != 0, "reorder 3 > max dec 1 < refs 2 still parses");
     assert_eq(h264_sps_max_dec_frame_buffering(sps), 1, "max dec kept as coded");
     # A VUI cut short: truncated.
     b = fx_sps_vui(1, 2, 4, &n);
-    assert_eq(h264_sps_parse(b, n - 3, &e), 0, "VUI cut short rejected");
+    assert_eq(fx_sps_parse(b, n - 3, &e), 0, "VUI cut short rejected");
     assert_eq(e, DR_ERR_TRUNCATED, "VUI cut short -> truncated");
     return 0;
 }
@@ -426,7 +489,7 @@ fn test_sps_scaling_lists() {
     var n = 0;
     var b = fx_take(bw, &n);
     var e = 0;
-    var sps = h264_sps_parse(b, n, &e);
+    var sps = fx_sps_parse(b, n, &e);
     assert(sps != 0, "scaling-list SPS parses");
     var sc = h264_sps_scaling(sps);
     assert(sc != 0, "scaling lists kept");
@@ -462,7 +525,7 @@ fn test_sps_scaling_lists() {
     dr_bw_put_bit(bw, 1);             # list 0 present
     dr_se_write(bw, 128);             # delta_scale 128: out of range
     b = fx_take(bw, &n);
-    assert_eq(h264_sps_parse(b, n, &e), 0, "delta_scale 128 rejected");
+    assert_eq(fx_sps_parse(b, n, &e), 0, "delta_scale 128 rejected");
     assert_eq(e, H264_ERR_BAD_SPS, "delta_scale 128 -> bad sps");
     return 0;
 }
@@ -537,7 +600,7 @@ fn test_pps_tail() {
     var n = 0;
     var e = 0;
     var b = fx_pps_tail(1, 1, -3, &n);
-    var pps = h264_pps_parse(b, n, 0, &e);
+    var pps = fx_pps_parse(b, n, 0, &e);
     assert(pps != 0, "tail PPS parses");
     assert_eq(e, DR_OK, "tail: no error");
     assert_eq(h264_pps_tail_present(pps), 1, "tail present");
@@ -565,7 +628,7 @@ fn test_pps_tail() {
     dr_bw_put_bit(bw, 0);
     dr_bw_put_bit(bw, 0);
     b = fx_take(bw, &n);
-    pps = h264_pps_parse(b, n, 0, &e);
+    pps = fx_pps_parse(b, n, 0, &e);
     assert(pps != 0, "tail-less PPS parses");
     assert_eq(h264_pps_tail_present(pps), 0, "no tail");
     assert_eq(h264_pps_transform_8x8_mode(pps), 0, "no tail: 8x8 off");
@@ -577,28 +640,28 @@ fn test_pps_tail() {
     while (i < n) { store8(z + i, load8(b + i)); i = i + 1; }
     store8(z + n, 0);
     store8(z + n + 1, 0);
-    pps = h264_pps_parse(z, n + 2, 0, &e);
+    pps = fx_pps_parse(z, n + 2, 0, &e);
     assert_eq(h264_pps_tail_present(pps), 0, "trailing zero bytes: still no tail");
     # transform_8x8_mode_flag 0: only six list flags are read.
     b = fx_pps_tail(0, 1, 2, &n);
-    pps = h264_pps_parse(b, n, 0, &e);
+    pps = fx_pps_parse(b, n, 0, &e);
     assert(pps != 0, "six-list tail parses");
     assert_eq(h264_pps_second_chroma_qp_index_offset(pps), 2, "six lists, then the offset in step");
     # A 4:4:4 SPS makes the count 6 + 6 * transform_8x8_mode_flag: written for
     # 4:2:0 (8 flags) and read against a 4:4:4 SPS (12), the offset misreads.
     var sb = fx_sps(244, 0, 3, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
-    var sps444 = h264_sps_parse(sb, n, &e);
+    var sps444 = fx_sps_parse(sb, n, &e);
     assert(sps444 != 0, "4:4:4 SPS parses");
     b = fx_pps_tail(1, 1, -3, &n);
-    pps = h264_pps_parse(b, n, sps444, &e);
+    pps = fx_pps_parse(b, n, sps444, &e);
     assert((pps == 0) || (h264_pps_second_chroma_qp_index_offset(pps) != -3),
       "4:4:4: twelve list flags read, not eight");
     # second_chroma_qp_index_offset 13 is past [-12, 12].
     b = fx_pps_tail(0, 0, 13, &n);
-    assert_eq(h264_pps_parse(b, n, 0, &e), 0, "second offset 13 rejected");
+    assert_eq(fx_pps_parse(b, n, 0, &e), 0, "second offset 13 rejected");
     assert_eq(e, H264_ERR_BAD_PPS, "second offset 13 -> bad pps");
     b = fx_pps_tail(0, 0, -12, &n);
-    assert(h264_pps_parse(b, n, 0, &e) != 0, "second offset -12 parses");
+    assert(fx_pps_parse(b, n, 0, &e) != 0, "second offset -12 parses");
     return 0;
 }
 
@@ -655,7 +718,7 @@ fn test_pps_fmo() {
     var t = 0;
     while (t <= 6) {
         var b = fx_pps_fmo(3, t, &n);
-        var pps = h264_pps_parse(b, n, 0, &e);
+        var pps = fx_pps_parse(b, n, 0, &e);
         assert(pps != 0, "FMO map type parses");
         assert_eq(h264_pps_num_slice_groups_minus1(pps), 3, "four slice groups");
         assert_eq(h264_pps_slice_group_map_type(pps), t, "map type kept");
@@ -664,21 +727,21 @@ fn test_pps_fmo() {
         t = t + 1;
     }
     var b2 = fx_pps_fmo(3, 4, &n);
-    var p2 = h264_pps_parse(b2, n, 0, &e);
+    var p2 = fx_pps_parse(b2, n, 0, &e);
     assert_eq(h264_pps_slice_group_change_direction(p2), 1, "change direction 1");
     assert_eq(h264_pps_slice_group_change_rate_minus1(p2), 6, "change rate minus1 6");
     b2 = fx_pps_fmo(1, 6, &n);
-    p2 = h264_pps_parse(b2, n, 0, &e);
+    p2 = fx_pps_parse(b2, n, 0, &e);
     assert(p2 != 0, "type 6 with 1-bit ids parses");
     assert_eq(h264_pps_pic_size_in_map_units_minus1(p2), 4, "type 6 map units");
     assert_eq(h264_pps_constrained_intra_pred(p2), 1, "1-bit ids: in step");
     b2 = fx_pps_fmo(7, 6, &n);
-    p2 = h264_pps_parse(b2, n, 0, &e);
+    p2 = fx_pps_parse(b2, n, 0, &e);
     assert(p2 != 0, "type 6 with 3-bit ids parses");
     assert_eq(h264_pps_constrained_intra_pred(p2), 1, "3-bit ids: in step");
     # map type 7 is past [0, 6]
     b2 = fx_pps_fmo(3, 7, &n);
-    assert_eq(h264_pps_parse(b2, n, 0, &e), 0, "map type 7 rejected");
+    assert_eq(fx_pps_parse(b2, n, 0, &e), 0, "map type 7 rejected");
     assert_eq(e, H264_ERR_BAD_PPS, "map type 7 -> bad pps");
     # a slice_group_id above num_slice_groups_minus1: groups 0..2 with 2-bit ids, id 3
     var bw = dr_bw_init(64);
@@ -691,7 +754,7 @@ fn test_pps_fmo() {
     dr_ue_write(bw, 0);               # one map unit
     dr_bw_put_bits(bw, 3, 2);         # slice_group_id 3 > 2
     b2 = fx_take(bw, &n);
-    assert_eq(h264_pps_parse(b2, n, 0, &e), 0, "slice_group_id past the groups rejected");
+    assert_eq(fx_pps_parse(b2, n, 0, &e), 0, "slice_group_id past the groups rejected");
     assert_eq(e, H264_ERR_BAD_PPS, "slice_group_id 3 of 3 groups -> bad pps");
     return 0;
 }
@@ -1353,7 +1416,7 @@ fn test_sh_gaps() {
     dr_ue_write(bw6, 3);              # max_num_reorder_frames 3
     dr_ue_write(bw6, 5);              # max_dec_frame_buffering 5
     b = fx_take(bw6, &n);
-    var sv = h264_sps_parse(b, n, &e);
+    var sv = fx_sps_parse(b, n, &e);
     assert(sv != 0, "VCL-only HRD parses");
     assert_eq(h264_sps_vcl_hrd_flag(sv), 1, "vcl hrd present");
     assert_eq(h264_sps_pic_struct_present(sv), 0, "pic_struct after low_delay in step");
@@ -1382,7 +1445,7 @@ fn test_sh_gaps() {
     dr_bw_put_bit(bw7, 0);
     dr_bw_put_bit(bw7, 0);
     b = fx_take(bw7, &n);
-    var s422 = h264_sps_parse(b, n, &e);
+    var s422 = fx_sps_parse(b, n, &e);
     assert(s422 != 0, "4:2:2 with scaling lists parses");
     assert_eq(h264_sps_max_num_ref_frames(s422), 1, "4:2:2: eight list flags, then in step");
     assert_eq(h264_sps_width(s422), 352, "4:2:2: width in step");
@@ -1865,7 +1928,7 @@ fn rg_sps(field, v): i64 {
     var n = 0;
     var b = fx_take(bw, &n);
     var e = DR_OK;
-    if (h264_sps_parse(b, n, &e) != 0) { return DR_OK; }
+    if (fx_sps_parse(b, n, &e) != 0) { return DR_OK; }
     return e;
 }
 fn rg_pps(field, v): i64 {
@@ -1886,7 +1949,7 @@ fn rg_pps(field, v): i64 {
     var n = 0;
     var b = fx_take(bw, &n);
     var e = DR_OK;
-    if (h264_pps_parse(b, n, 0, &e) != 0) { return DR_OK; }
+    if (fx_pps_parse(b, n, 0, &e) != 0) { return DR_OK; }
     return e;
 }
 # The last value in range parses, the first past it is `bad`.
@@ -2058,7 +2121,7 @@ fn fx_idr_slice(pps, poc, red, slice_type, out_len): i64 {
 fn fx_scope(sps_b, sps_n, red, slice_type): i64 {
     var d = h264_decoder_new();
     var e = 0;
-    var sps = h264_sps_parse(sps_b, sps_n, &e);
+    var sps = fx_sps_parse(sps_b, sps_n, &e);
     var poc = h264_sps_pic_order_cnt_type(sps);
     var flag = 0;
     if (red > 0) { flag = 1; }
@@ -2475,6 +2538,13 @@ fn main() {
     test_group("h264 decoder: scope and stream");
     test_dec_scope();
     test_dec_stream();
+    test_group("h264 header writers (0.9.4)");
+    print("units written back ", 19);
+    print_num(Fx_Back);
+    print("\n", 1);
+    assert_eq(Fx_Back_Bad, 0, "every hand-packed unit above writes back bit for bit");
+    assert_eq(Fx_Back_Equiv, 1, "but the SPS whose scaling list stops early, the same record in another coding");
+    assert_eq(Fx_Back, FX_BACK_N, "the units written back");
     test_group("h264 syntax trace");
     test_trace();
     test_group("OOM fault injection");

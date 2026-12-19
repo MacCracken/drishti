@@ -1,0 +1,745 @@
+# tests/h264_hdrw.tcyr — H.264: the header writers' refusals (0.9.4, src/h264_hdrw.cyr). What they write is held
+# elsewhere by readings that are not drishti's own: the JVT corpus bit for bit (make conformance-h264, section
+# rewrite) and the hand-packed headers of tests/h264_hdr.tcyr. Here: a record holding every branch of the syntax
+# survives the round trip, and no record is ever written as a header that means another one — every word of every
+# record, set wrong in four ways, is either refused or reads back as it stands, field by field.
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 7.3.2.1.1, 7.3.2.2, 7.3.3, E.1.1, E.1.2.
+include "src/main.cyr"
+
+# An SPS record of every branch: High 4:4:4 Predictive (244), separate planes off, three scaling lists coded and one
+# default, picture order count type 1 with a cycle of 3, cropping, interlaced, the whole VUI with both HRDs.
+fn fx_sps(): i64 {
+    var s = alloc(H264_SPS_SIZE);
+    dr_fill(s, 0, H264_SPS_SIZE);
+    store64(s, 244);                  # profile_idc
+    store64(s + 8, 8);                # constraint_set3_flag
+    store64(s + 16, 31);              # level_idc
+    store64(s + 24, 7);               # seq_parameter_set_id
+    store64(s + 32, 3);               # chroma_format_idc: 4:4:4
+    store64(s + 48, 2);               # bit_depth_luma_minus8
+    store64(s + 56, 1);               # bit_depth_chroma_minus8
+    store64(s + 64, 1);               # qpprime_y_zero_transform_bypass_flag
+    store64(s + 72, 1);               # seq_scaling_matrix_present_flag
+    store64(s + 80, 5);               # log2_max_frame_num_minus4
+    store64(s + 88, 1);               # pic_order_cnt_type
+    store64(s + 104, 2);              # max_num_ref_frames
+    store64(s + 112, 1);              # gaps_in_frame_num_value_allowed_flag
+    store64(s + 120, 10);             # 11 macroblocks wide
+    store64(s + 128, 8);              # 9 map units: 18 macroblocks high (frame_mbs_only_flag 0)
+    store64(s + 144, 1);              # mb_adaptive_frame_field_flag
+    store64(s + 152, 1);              # direct_8x8_inference_flag
+    store64(s + 160, 1);              # frame_cropping_flag
+    store64(s + 168, 1); store64(s + 176, 2); store64(s + 184, 3); store64(s + 192, 4);   # left right top bottom
+    store64(s + 200, 1);              # vui_parameters_present_flag
+    store64(s + 208, 176 - 3);        # width: CropUnitX 1 at 4:4:4
+    store64(s + 216, 288 - 14);       # height: CropUnitY 2 (fields)
+    store64(s + 232, 0 - 2);          # offset_for_non_ref_pic
+    store64(s + 240, 7);              # offset_for_top_to_bottom_field
+    store64(s + 248, 3);              # num_ref_frames_in_pic_order_cnt_cycle
+    var cyc = alloc(24);
+    store64(cyc, 4); store64(cyc + 8, 0 - 1); store64(cyc + 16, 2);
+    store64(s + 256, cyc);
+    store64(s + 264, 5);              # ExpectedDeltaPerPicOrderCntCycle
+    var sc = alloc(H264_SCALING_SIZE);
+    dr_fill(sc, 0, H264_SCALING_SIZE);
+    store64(sc, 1 | 2 | (1 << 6) | (1 << 11));   # lists 0, 1, 6, 11 present
+    store64(sc + 8, 2);                          # list 1: the default matrix
+    var i = 0;
+    while (i < 16) { store8(sc + 16 + i, 8 + (3 * i)); store8(sc + 32 + i, 8); i = i + 1; }
+    i = 0;
+    while (i < 64) {
+        store8(sc + 112 + i, 255 - i);                  # list 6: first delta wraps (8 -> 255 is -9)
+        store8(sc + 112 + (5 * 64) + i, 1 + (i / 8));   # list 11
+        i = i + 1;
+    }
+    store64(s + 272, sc);
+    store64(s + 280, 255);            # Extended_SAR
+    store64(s + 288, 40); store64(s + 296, 33);
+    store64(s + 304, 1);              # video_full_range_flag
+    store64(s + 312, 9); store64(s + 320, 16); store64(s + 328, 10);
+    store64(s + 336, 1); store64(s + 344, 1001); store64(s + 352, 4294967295); store64(s + 360, 1);
+    store64(s + 368, 1);              # bitstream_restriction_flag
+    store64(s + 376, 1); store64(s + 384, 3);
+    store64(s + 392, 1); store64(s + 400, 1); store64(s + 408, 1);
+    store64(s + 416, 3);              # ChromaArrayType
+    store64(s + 424, 1); store64(s + 432, 1); store64(s + 440, 1);
+    store64(s + 448, 1); store64(s + 456, 2); store64(s + 464, 1);
+    store64(s + 472, 1); store64(s + 480, 2); store64(s + 488, 5);
+    store64(s + 496, 1);              # low_delay_hrd_flag
+    store64(s + 504, 0); store64(s + 512, 4); store64(s + 520, 0); store64(s + 528, 11); store64(s + 536, 9);
+    store64(s + 544, 3);              # reserved_zero_2bits
+    i = 0;
+    while (i < 2) {
+        var h = alloc(H264_HRD_SIZE);
+        dr_fill(h, 0, H264_HRD_SIZE);
+        store64(h, i + 1);            # cpb_cnt_minus1 1, 2
+        store64(h + 8, 3); store64(h + 16, 15 - i);
+        store64(h + 24, 23); store64(h + 32, 24); store64(h + 40, 25); store64(h + 48, 26 + i);
+        var k = 0;
+        while (k <= (i + 1)) {
+            store64(h + 56 + (k * 24), 1000 + k);
+            store64(h + 64 + (k * 24), 4294967294 - k);
+            store64(h + 72 + (k * 24), k & 1);
+            k = k + 1;
+        }
+        store64(s + 552 + (i * 8), h);
+        i = i + 1;
+    }
+    return s;
+}
+
+# Write the record, parse what was written (no check of the writer's own), and compare: 1 when it reads back as rec;
+# 0 when the writer refused it; -1 when it was written as another record.
+fn sps_trip(rec): i64 {
+    var bw = dr_bw_init(512);
+    if (h264_sps_write(bw, rec) != DR_OK) { return 0; }
+    var e = 0;
+    var back = h264_sps_parse(dr_bw_buf(bw), dr_bw_bytes(bw), &e);
+    if (back == 0) { return 0 - 1; }
+    if (words_same(rec, back, H264_SPS_SIZE / 8, 3) == 0) { return 0 - 1; }
+    return h264_sps_same(rec, back) + h264_sps_same(back, rec) - 1;
+}
+# 1 when the n words at a and b agree but at the pointers of an SPS (kind 3), a PPS (2) or a slice header (1), where
+# both must be pointers or both 0.
+fn words_same(a, b, n, kind): i64 {
+    var i = 0;
+    while (i < n) {
+        var off = i * 8;
+        var ptr = 0;
+        if ((kind == 3) && ((off == 256) || (off == 272) || (off == 552) || (off == 560))) { ptr = 1; }
+        if ((kind == 2) && (off == 136)) { ptr = 1; }
+        if ((kind == 1) && ((off == 176) || (off == 184) || (off == 224))) { ptr = 1; }
+        var x = load64(a + off);
+        var y = load64(b + off);
+        if (ptr) {
+            if ((x == 0) != (y == 0)) { return 0; }
+        } else {
+            if ((x != y) && ((kind != 1) || (off != 312))) { return 0; }
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+fn pps_trip(rec, sps): i64 {
+    var bw = dr_bw_init(512);
+    if (h264_pps_write(bw, rec, sps) != DR_OK) { return 0; }
+    var e = 0;
+    var back = h264_pps_parse(dr_bw_buf(bw), dr_bw_bytes(bw), sps, &e);
+    if (back == 0) { return 0 - 1; }
+    if (words_same(rec, back, H264_PPS_SIZE / 8, 2) == 0) { return 0 - 1; }
+    return h264_pps_same(rec, back) + h264_pps_same(back, rec) - 1;
+}
+fn sh_trip(rec, st): i64 {
+    var bw = dr_bw_init(512);
+    if (h264_slice_header_write(bw, rec, st) != DR_OK) { return 0; }
+    dr_bw_put_bits(bw, 0, 32);
+    var br = dr_br_init(dr_bw_buf(bw), dr_bw_bytes(bw));
+    var e = 0;
+    # (the weight table of rec stays its own: fx_sh copies it out of the parser's kept one)
+    var back = h264_slice_header_parse(br, h264_sh_nal_type(rec), h264_sh_nal_ref_idc(rec), st, &e);
+    if (back == 0) { return 0 - 1; }
+    if (words_same(rec, back, H264_SH_SIZE / 8, 1) == 0) { return 0 - 1; }
+    return h264_sh_same(rec, back) + h264_sh_same(back, rec) - 1;
+}
+
+# Every word of the record at rec (n words) set wrong, one at a time, in four ways; `trip` writes it and reads it back
+# (kind as words_same's; a2 its second argument). Returns the cases written as another record; *out_refused counts the
+# refusals.
+fn sweep(rec, n, kind, a2, out_refused, out_kept): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        var was = load64(rec + (i * 8));
+        var k = 0;
+        while (k < 4) {
+            var v = was + 1;
+            if (k == 1) { v = was - 1; }
+            if (k == 2) { v = 0 - 5; }
+            if (k == 3) { v = 4294967296 + was; }
+            var off = i * 8;
+            var ptr = 0;
+            if ((kind == 3) && ((off == 256) || (off == 272) || (off == 552) || (off == 560))) { ptr = 1; }
+            if ((kind == 2) && (off == 136)) { ptr = 1; }
+            if ((kind == 1) && ((off == 176) || (off == 184) || (off == 224))) { ptr = 1; }
+            if (ptr) { v = 0; }   # a pointer is only ever absent
+            store64(rec + (i * 8), v);
+            var r = 0;
+            if (kind == 3) { r = sps_trip(rec); }
+            if (kind == 2) { r = pps_trip(rec, a2); }
+            if (kind == 1) { r = sh_trip(rec, a2); }
+            store64(rec + (i * 8), was);
+            if (r < 0) {
+                bad = bad + 1;
+                print("  written as another: word ", 26);
+                print_num(i * 8);
+                print(" way ", 5);
+                print_num(k);
+                print("\n", 1);
+            }
+            var to = out_kept;
+            if (r == 0) { to = out_refused; }
+            store64(to, load64(to) + 1);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# One word set to v: 1 written and read back, 0 refused, -1 written as another.
+fn sps_with(off, v): i64 {
+    var s = fx_sps();
+    store64(s + off, v);
+    return sps_trip(s);
+}
+
+fn test_sps(): i64 {
+    var s = fx_sps();
+    assert_eq(sps_trip(s), 1, "an SPS of every branch reads back");
+    var refused = 0;
+    var kept = 0;
+    assert_eq(sweep(s, H264_SPS_SIZE / 8, 3, 0, &refused, &kept), 0, "no SPS is written as another");
+    assert_eq(refused, 222, "of 284 wrong words, these are refused");
+    assert_eq(kept, 62, "and these, each making another legal SPS, are written as they stand");
+    # what the syntax derives or does not code
+    assert_eq(sps_with(208, 172), 0, "a width that does not follow from the macroblocks and the cropping");
+    assert_eq(sps_with(216, 273), 0, "a height likewise");
+    assert_eq(sps_with(264, 6), 0, "an ExpectedDeltaPerPicOrderCntCycle that is not the cycle's sum");
+    assert_eq(sps_with(416, 1), 0, "a ChromaArrayType that is not the format's");
+    assert_eq(sps_with(96, 3), 0, "log2_max_pic_order_cnt_lsb_minus4 under type 1, which does not code it");
+    assert_eq(sps_with(0, 77), 0, "Main has no chroma_format_idc, bit depth or scaling lists to hold");
+    assert_eq(sps_with(8, 64), 0, "a seventh constraint flag");
+    assert_eq(sps_with(280, 1), 0, "a sample aspect ratio that is not Extended_SAR's with a width and height");
+    assert_eq(sps_with(392, 0), 0, "an HRD its flag denies");
+    assert_eq(sps_with(512, 17), 1, "a value the parser keeps though its range says 0..16 is written");
+    # lists and the cycle
+    s = fx_sps();
+    store8(load64(s + 272) + 16 + 5, 0);
+    assert_eq(sps_trip(s), 0, "a scaling list entry of 0 is no list's");
+    s = fx_sps();
+    store64(load64(s + 272) + 8, 4);   # UseDefault on list 2, which is not present
+    assert_eq(sps_trip(s), 0, "a default flag on a list not coded");
+    s = fx_sps();
+    store64(load64(s + 256) + 8, 0 - 2);   # the sum no longer 5
+    assert_eq(sps_trip(s), 0, "a cycle whose sum the record does not hold");
+    # where it may begin
+    var bw = dr_bw_init(64);
+    dr_bw_put_bit(bw, 1);
+    assert_eq(h264_sps_write(bw, fx_sps()), DR_ERR_BOUNDS, "an RBSP begins at a byte");
+    assert_eq(h264_sps_write(bw, fx_sps()), DR_ERR_BOUNDS, "and the error stays");
+    return 0;
+}
+
+# A PPS with the High tail: an 8x8 transform, its lists (8 of them, under a 4:2:0 SPS or none).
+fn fx_pps(): i64 {
+    var p = alloc(H264_PPS_SIZE);
+    dr_fill(p, 0, H264_PPS_SIZE);
+    store64(p, 200);                  # pic_parameter_set_id
+    store64(p + 8, 7);                # seq_parameter_set_id
+    store64(p + 16, 1);               # CABAC
+    store64(p + 24, 1);               # bottom_field_pic_order_in_frame_present_flag
+    store64(p + 40, 3); store64(p + 48, 1);
+    store64(p + 56, 1); store64(p + 64, 2);
+    store64(p + 72, 0 - 12); store64(p + 80, 4); store64(p + 88, 0 - 3);
+    store64(p + 96, 1); store64(p + 104, 1); store64(p + 112, 1);
+    store64(p + 120, 1); store64(p + 128, 1);
+    var sc = alloc(H264_SCALING_SIZE);
+    dr_fill(sc, 0, H264_SCALING_SIZE);
+    store64(sc, 1 | (1 << 7));
+    var i = 0;
+    while (i < 16) { store8(sc + 16 + i, 16 + i); i = i + 1; }
+    i = 0;
+    while (i < 64) { store8(sc + 176 + i, 20); i = i + 1; }
+    store64(p + 136, sc);
+    store64(p + 144, 5);              # second_chroma_qp_index_offset
+    store64(p + 184, 1);              # the tail
+    return p;
+}
+fn pps_with(off, v): i64 {
+    var p = fx_pps();
+    store64(p + off, v);
+    return pps_trip(p, 0);
+}
+fn test_pps(): i64 {
+    var p = fx_pps();
+    assert_eq(pps_trip(p, 0), 1, "a PPS with the tail reads back");
+    var refused = 0;
+    var kept = 0;
+    assert_eq(sweep(p, H264_PPS_SIZE / 8, 2, 0, &refused, &kept), 0, "no PPS is written as another");
+    assert_eq(refused, 69, "of 96 wrong words, these are refused");
+    assert_eq(kept, 27, "the rest written as they stand");
+    assert_eq(pps_with(184, 0), 0, "no tail, so no 8x8 transform, lists or second offset of its own");
+    assert_eq(pps_with(120, 0), 0, "without the 8x8 transform, list 7 is not coded");
+    assert_eq(pps_with(152, 3), 0, "a slice group map without slice groups");
+    var bw = dr_bw_init(64);
+    store64(p + 32, 1);
+    assert_eq(h264_pps_write(bw, p, 0), DR_ERR_UNSUPPORTED, "two slice groups are not written");
+    # under a 4:4:4 SPS the tail codes 12 lists
+    p = fx_pps();
+    store64(load64(p + 136), 1 | (1 << 11));
+    var i = 0;
+    while (i < 64) { store8(load64(p + 136) + 176 + i, 0); store8(load64(p + 136) + 432 + i, 9); i = i + 1; }
+    assert_eq(pps_trip(p, 0), 0, "list 11 without a 4:4:4 SPS is not coded");
+    assert_eq(pps_trip(p, fx_sps()), 1, "with one it is");
+    return 0;
+}
+
+# Slice headers: a store holding fx_sps / fx_pps, and a 4:2:0 progressive pair, and headers of each kind.
+fn fx_store(): i64 {
+    var st = h264_ps_store_new();
+    h264_ps_store_put_sps(st, fx_sps());
+    var p = fx_pps();
+    store64(p + 64, 1);               # explicit weights for B
+    h264_ps_store_put_pps(st, p);
+    return st;
+}
+# A B field slice under them: every element of 7.3.3 but the IDR's and the slice groups'.
+fn fx_sh(): i64 {
+    var h = alloc(H264_SH_SIZE);
+    dr_fill(h, 0, H264_SH_SIZE);
+    store64(h, 5);                    # first_mb_in_slice
+    store64(h + 8, 6); store64(h + 16, H264_SLICE_B);
+    store64(h + 24, 200);
+    store64(h + 40, 300);             # frame_num u(9)
+    store64(h + 48, 1); store64(h + 56, 1);   # a bottom field
+    store64(h + 88, 0 - 4);           # delta_pic_order_cnt[ 0 ]
+    store64(h + 104, 3);              # redundant_pic_cnt
+    store64(h + 112, 1);              # direct_spatial_mv_pred_flag
+    store64(h + 120, 1); store64(h + 128, 1); store64(h + 136, 2);   # 2 and 3 references
+    store64(h + 144, 1); store64(h + 152, 1); store64(h + 160, 2); store64(h + 168, 1);
+    var m = alloc(H264_SH_MAX_RPLM * 32);
+    dr_fill(m, 0, H264_SH_MAX_RPLM * 32);
+    store64(m, 0); store64(m + 8, 4); store64(m + 16, 2); store64(m + 24, 1);
+    store64(m + (H264_SH_MAX_RPLM * 16), 1); store64(m + (H264_SH_MAX_RPLM * 16) + 8, 6);
+    store64(h + 176, m);
+    var w = alloc(H264_PWT_SIZE);
+    dr_fill(w, 0, H264_PWT_SIZE);
+    store64(w, 5); store64(w + 8, 3);
+    var l = 0;
+    while (l < 2) {
+        var i = 0;
+        while (i < 32) {
+            var ent = w + 16 + (((l * 32) + i) * 64);
+            store64(ent + 8, 32); store64(ent + 32, 8); store64(ent + 48, 8);   # the inferred 2^denom
+            i = i + 1;
+        }
+        l = l + 1;
+    }
+    var e0 = w + 16;
+    store64(e0, 1); store64(e0 + 8, 0 - 128); store64(e0 + 16, 127);
+    store64(e0 + 24, 1); store64(e0 + 32, 1); store64(e0 + 40, 2); store64(e0 + 48, 3); store64(e0 + 56, 0 - 4);
+    var e1 = w + 16 + ((32 + 2) * 64);
+    store64(e1 + 24, 1); store64(e1 + 32, 9); store64(e1 + 40, 0); store64(e1 + 48, 0 - 7); store64(e1 + 56, 1);
+    store64(h + 184, w);
+    store64(h + 208, 1); store64(h + 216, 5);
+    var o = alloc(160);
+    dr_fill(o, 0, 160);
+    store64(o, 1); store64(o + 8, 2);                      # mmco 1: difference 2
+    store64(o + 32, 3); store64(o + 40, 1); store64(o + 56, 1);   # 3: difference 1, long-term index 1
+    store64(o + 64, 2); store64(o + 80, 7);                # 2: long-term picture 7
+    store64(o + 96, 4); store64(o + 120, 2);               # 4: at most 2 long-term indices
+    store64(o + 128, 6); store64(o + 152, 0);              # 6: this picture, index 0
+    store64(h + 224, o);
+    store64(h + 232, 2);              # cabac_init_idc
+    store64(h + 240, 0 - 3);          # slice_qp_delta
+    store64(h + 264, 2); store64(h + 272, 0 - 6); store64(h + 280, 6);
+    store64(h + 296, H264_NAL_SLICE | (1 << 8));
+    store64(h + 304, 26 - 12 - 3);    # SliceQPY
+    return h;
+}
+fn sh_with(st, off, v): i64 {
+    var h = fx_sh();
+    store64(h + off, v);
+    return sh_trip(h, st);
+}
+fn test_sh(): i64 {
+    var st = fx_store();
+    var h = fx_sh();
+    assert_eq(sh_trip(h, st), 1, "a B field slice header of every branch reads back");
+    var refused = 0;
+    var kept = 0;
+    assert_eq(sweep(h, (H264_SH_SIZE / 8) - 1, 1, st, &refused, &kept), 0, "no slice header is written as another");
+    assert_eq(refused, 131, "of 156 wrong words, these are refused");
+    assert_eq(kept, 25, "the rest written as they stand");
+    assert_eq(sh_with(st, 304, 12), 0, "a SliceQPY that does not follow from the PPS and slice_qp_delta");
+    assert_eq(sh_with(st, 72, 1), 0, "a pic_order_cnt_lsb under type 1");
+    assert_eq(sh_with(st, 64, 1), 0, "an idr_pic_id outside an IDR picture");
+    assert_eq(sh_with(st, 24, 199), 0, "a PPS the store lacks");
+    var bw = dr_bw_init(64);
+    h = fx_sh();
+    store64(h + 24, 199);
+    assert_eq(h264_slice_header_write(bw, h, st), H264_ERR_MISSING_PS, "named so");
+    # wrong weights and operations inside the tables
+    h = fx_sh();
+    store64(load64(h + 184) + 16 + 64 + 8, 31);   # entry 1 of list 0: no flag, so its weight must be 2^5
+    assert_eq(sh_trip(h, st), 0, "a weight its flag denies");
+    h = fx_sh();
+    store64(load64(h + 184) + 16 + 8, 128);
+    assert_eq(sh_trip(h, st), 0, "a weight of 128");
+    h = fx_sh();
+    store64(load64(h + 224) + 16, 1);   # mmco 1 has no long_term_pic_num
+    assert_eq(sh_trip(h, st), 0, "an operand its operation does not code");
+    h = fx_sh();
+    store64(load64(h + 224), 7);
+    assert_eq(sh_trip(h, st), 0, "operation 7");
+    h = fx_sh();
+    store64(load64(h + 176), 3);
+    assert_eq(sh_trip(h, st), 0, "a modification of 3, which ends the list");
+    # entries the slice does not use are not its own
+    h = fx_sh();
+    store64(load64(h + 184) + 16 + (2 * 64) + 8, 77);
+    assert_eq(sh_trip(h, st), 1, "a third entry of list 0, where the slice has two");
+    return 0;
+}
+
+# The write leaves the caller's weight table as it was, whichever table that is, and traces nothing.
+fn test_sh_side(): i64 {
+    var st = fx_store();
+    var h = fx_sh();
+    var bw = dr_bw_init(512);
+    h264_slice_header_write(bw, h, st);
+    dr_bw_put_bits(bw, 0, 32);
+    var br = dr_br_init(dr_bw_buf(bw), dr_bw_bytes(bw));
+    var e = 0;
+    var r = h264_slice_header_parse(br, H264_NAL_SLICE, 1, st, &e);   # its table: the parser's kept one
+    store64(h264_sh_pwt(r) + 16 + (5 * 64), 12345);                   # a word the slice does not use
+    var b2 = dr_bw_init(512);
+    h264_tr_enable(256);
+    assert_eq(h264_slice_header_write(b2, r, st), DR_OK, "a parsed header is written");
+    assert_eq(h264_tr_len(), 0, "without a trace of the read-back");
+    assert_eq(h264_tr_on(), 1, "the trace still on");
+    h264_tr_disable();
+    assert_eq(load64(h264_sh_pwt(r) + 16 + (5 * 64)), 12345, "and the kept table is as it was");
+    return 0;
+}
+
+# Where no hand-packed header and no stream of the corpus goes: each presence flag of the VUI alone (its neighbours
+# off), a set written further on in a writer, lists at their full length, the weighted slice types one by one, and
+# slice_group_change_cycle for each map type that codes it.
+fn vui_alone(off): i64 {
+    var s = fx_sps();
+    var k = 0;
+    while (k < 8) {   # every presence flag and what it governs as the parser leaves it when absent
+        store64(s + 424 + (k * 8), 0);
+        k = k + 1;
+    }
+    store64(s + 456, 5);
+    store64(s + 280, 0); store64(s + 288, 0); store64(s + 296, 0); store64(s + 304, 0);
+    store64(s + 312, 2); store64(s + 320, 2); store64(s + 328, 2);
+    store64(s + 336, 0); store64(s + 344, 0); store64(s + 352, 0); store64(s + 360, 0);
+    store64(s + 368, 0); store64(s + 376, 0 - 1); store64(s + 384, 0 - 1);
+    store64(s + 504, 1); store64(s + 512, 2); store64(s + 520, 1); store64(s + 528, 15); store64(s + 536, 15);
+    store64(s + 392, 0); store64(s + 400, 0); store64(s + 408, 0); store64(s + 496, 0);
+    store64(s + 480, 0); store64(s + 488, 0);
+    if (off == 0) { return sps_trip(s); }
+    store64(s + off, 1);
+    if ((off == 392) || (off == 400)) { store64(s + 552 + (off - 392), load64(fx_sps() + 552)); }
+    if (off != 392) { store64(s + 552, 0); }
+    if (off != 400) { store64(s + 560, 0); }
+    if (off == 464) { store64(s + 448, 1); }   # the colour description lies inside the video signal type
+    if (off == 368) { store64(s + 376, 0); store64(s + 384, 0); }
+    return sps_trip(s);
+}
+fn sh_group(mt, w_m1, h_m1, rate_m1, cycle): i64 {
+    var st = h264_ps_store_new();
+    var s = alloc(H264_SPS_SIZE);
+    dr_fill(s, 0, H264_SPS_SIZE);
+    store64(s + 120, w_m1);
+    store64(s + 128, h_m1);
+    store64(s + 136, 1);
+    h264_ps_store_put_sps(st, s);
+    var p = alloc(H264_PPS_SIZE);
+    dr_fill(p, 0, H264_PPS_SIZE);
+    store64(p + 32, 1);
+    store64(p + 152, mt);
+    store64(p + 168, rate_m1);
+    h264_ps_store_put_pps(st, p);
+    var h = alloc(H264_SH_SIZE);
+    dr_fill(h, 0, H264_SH_SIZE);
+    store64(h + 8, 2); store64(h + 16, H264_SLICE_I);
+    store64(h + 288, cycle);
+    store64(h + 296, H264_NAL_SLICE);
+    store64(h + 304, 26);
+    return sh_trip(h, st);
+}
+# an I, P or SP slice header under fx_store's PPS, which weighs P and SP slices
+fn sh_typed(st, t): i64 {
+    var h = fx_sh();
+    store64(h + 8, t); store64(h + 16, t);
+    store64(h + 112, 0);                          # what only a B slice codes
+    store64(h + 136, 0); store64(h + 152, 0); store64(h + 168, 0);
+    if (t == H264_SLICE_SP) { store64(h + 256, 1); }
+    if (t == H264_SLICE_I) {
+        store64(h + 120, 0); store64(h + 128, 0); store64(h + 144, 0); store64(h + 160, 0);
+        store64(h + 176, 0); store64(h + 184, 0); store64(h + 232, 0);
+    }
+    return sh_trip(h, st);
+}
+fn test_corners(): i64 {
+    var offs = alloc(80);
+    dr_fill8(offs, 0, 424, 432, 448, 464, 472, 336, 392, 400);
+    store64(offs + 64, 408); store64(offs + 72, 368);
+    var bad = 0;
+    var k = 0;
+    while (k < 10) {
+        var o = load64(offs + (k * 8));
+        if (o == 424) {
+            bad = bad + (vui_alone(o) != 1);      # aspect_ratio_idc 0: unspecified, present
+        } else {
+            bad = bad + (vui_alone(o) != 1);
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "each of the VUI's ten presence flags alone");
+    # two sets in one writer: the second reads back from where it begins, not from the first
+    var bw = dr_bw_init(64);
+    dr_bw_put_bits(bw, 171, 8);
+    assert_eq(h264_sps_write(bw, fx_sps()), DR_OK, "an SPS one byte in");
+    dr_bw_put_bits(bw, 171, 8);
+    assert_eq(h264_pps_write(bw, fx_pps(), 0), DR_OK, "a PPS further on");
+    assert_eq(h264_sps_write(bw, fx_sps()), DR_OK, "another SPS after it");
+    # lists at their full length: 32 fields, 32 modifications, 66 marking operations
+    var st = fx_store();
+    var h = fx_sh();
+    store64(h + 128, 31); store64(h + 136, 31);
+    var m = alloc(H264_SH_MAX_RPLM * 32);
+    k = 0;
+    while (k < 64) { store64(m + (k * 16), k & 1); store64(m + (k * 16) + 8, k); k = k + 1; }
+    store64(h + 176, m);
+    store64(h + 160, 32); store64(h + 168, 32);
+    var ops = alloc(H264_SH_MAX_MMCO * 32);
+    dr_fill(ops, 0, H264_SH_MAX_MMCO * 32);
+    k = 0;
+    while (k < 66) { store64(ops + (k * 32), 1); store64(ops + (k * 32) + 8, k); k = k + 1; }
+    store64(h + 224, ops);
+    store64(h + 216, 66);
+    assert_eq(sh_trip(h, st), 1, "32 references a list, 32 modifications, 66 operations");
+    store64(h + 128, 32);
+    assert_eq(sh_trip(h, st), 0, "not 33 references of list 0");
+    store64(h + 128, 31); store64(h + 136, 32);
+    assert_eq(sh_trip(h, st), 0, "nor of list 1");
+    h = fx_sh();
+    store64(h + 216, 0); store64(h + 224, 0);
+    assert_eq(sh_trip(h, st), 1, "adaptive marking with no operation");
+    h = fx_sh();
+    store64(h + 160, 0); store64(h + 168, 0);
+    assert_eq(sh_trip(h, st), 1, "lists modified by nothing");
+    store64(h + 160, 1); store64(h + 176, 0);
+    assert_eq(sh_trip(h, st), 0, "one modification, and nowhere to read it");
+    h = fx_sh();
+    store64(h + 216, 1); store64(h + 224, 0);
+    assert_eq(sh_trip(h, st), 0, "one operation likewise");
+    assert_eq(sh_typed(st, H264_SLICE_I), 1, "an I slice has no weights whatever the PPS says");
+    assert_eq(sh_typed(st, H264_SLICE_P), 1, "a P slice has");
+    assert_eq(sh_typed(st, H264_SLICE_SP), 1, "an SP slice too");
+    # slice_group_change_cycle u(v), v = Ceil( Log2( units / rate + 1 ) ), over its whole range
+    bad = 0;
+    var mt = 3;
+    while (mt <= 5) {
+        bad = bad + (sh_group(mt, 10, 8, 0, 99) != 1);     # 99 units, a rate of 1: u(7), up to 99
+        bad = bad + (sh_group(mt, 10, 8, 0, 100) != 0);
+        bad = bad + (sh_group(mt, 10, 8, 98, 1) != 1);     # a rate of 99: u(1)
+        bad = bad + (sh_group(mt, 10, 8, 32, 3) != 1);     # 33: 99 / 33 + 1 = 4, u(2)
+        bad = bad + (sh_group(mt, 15, 0, 0, 16) != 1);     # 16 units: u(5) holds 16
+        bad = bad + (sh_group(mt, 0, 0, 0, 1) != 1);
+        mt = mt + 1;
+    }
+    assert_eq(bad, 0, "the change cycle of map types 3, 4 and 5");
+    assert_eq(sh_group(2, 10, 8, 0, 0), 1, "type 2 codes none");
+    assert_eq(sh_group(2, 10, 8, 0, 1), 0, "so holds none");
+    assert_eq(sh_group(6, 10, 8, 0, 1), 0, "nor does type 6");
+    assert_eq(sh_group(6, 10, 8, 0, 0), 1, "and its header ends with no bit more");
+    # a PPS whose SPS the store lacks
+    var lone = h264_ps_store_new();
+    h264_ps_store_put_pps(lone, fx_pps());
+    bw = dr_bw_init(64);
+    assert_eq(h264_slice_header_write(bw, fx_sh(), lone), H264_ERR_MISSING_PS, "a PPS without its SPS");
+    return 0;
+}
+
+# THE COMPARISON is what the writers refuse by, so it is tested alone: two records equal in every word, one word (or
+# byte) of what a pointer points at changed, or one pointer absent, are not the same record, either way round.
+var Cmp_Bad = 0;
+var Cmp_N = 0;
+fn cmp_is(kind, a, b, want): i64 {
+    var r = 0;
+    var q = 0;
+    if (kind == 3) { r = h264_sps_same(a, b); q = h264_sps_same(b, a); }
+    if (kind == 2) { r = h264_pps_same(a, b); q = h264_pps_same(b, a); }
+    if (kind == 1) { r = h264_sh_same(a, b); q = h264_sh_same(b, a); }
+    Cmp_N = Cmp_N + 1;
+    if (((r != 0) != want) || ((q != 0) != want)) {
+        Cmp_Bad = Cmp_Bad + 1;
+        print("  comparison ", 13);
+        print_num(Cmp_N);
+        print(" of kind ", 9);
+        print_num(kind);
+        print("\n", 1);
+    }
+    return 0;
+}
+# a and b of `kind`, b's pointer at `ptr`: the word at byte `at` of what it points at (a byte with size 1) changed
+fn cmp_deep(kind, a, b, ptr, at, size): i64 {
+    var p = load64(b + ptr) + at;
+    if (size == 1) {
+        store8(p, load8(p) ^ 1);
+        cmp_is(kind, a, b, 0);
+        return store8(p, load8(p) ^ 1);
+    }
+    store64(p, load64(p) + 1);
+    cmp_is(kind, a, b, 0);
+    return store64(p, load64(p) - 1);
+}
+fn cmp_absent(kind, a, b, ptr): i64 {
+    var was = load64(b + ptr);
+    store64(b + ptr, 0);
+    cmp_is(kind, a, b, 0);
+    return store64(b + ptr, was);
+}
+fn cmp_words(kind, a, b, n): i64 {   # every word that is no pointer (nor a slice header's data offset)
+    var i = 0;
+    while (i < n) {
+        var off = i * 8;
+        var skip = (kind == 2) && (off == 136);
+        if ((kind == 3) && ((off == 256) || (off == 272) || (off == 552) || (off == 560))) { skip = 1; }
+        if ((kind == 1) && ((off == 176) || (off == 184) || (off == 224) || (off == 312))) { skip = 1; }
+        # (a count its list is read by must not grow past what the pointer holds: it shrinks)
+        if (skip == 0) {
+            store64(b + off, load64(b + off) - 1);
+            cmp_is(kind, a, b, 0);
+            store64(b + off, load64(b + off) + 1);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn test_same(): i64 {
+    var a = fx_sps();
+    var b = fx_sps();
+    cmp_is(3, a, b, 1);
+    cmp_words(3, a, b, H264_SPS_SIZE / 8);
+    cmp_deep(3, a, b, 256, 0, 8); cmp_deep(3, a, b, 256, 8, 8); cmp_deep(3, a, b, 256, 16, 8);
+    cmp_deep(3, a, b, 272, 0, 8); cmp_deep(3, a, b, 272, 8, 8); cmp_deep(3, a, b, 272, 16, 1);
+    cmp_deep(3, a, b, 272, 17, 1); cmp_deep(3, a, b, 272, H264_SCALING_SIZE - 1, 1);
+    cmp_deep(3, a, b, 552, 0, 8); cmp_deep(3, a, b, 552, H264_HRD_SIZE - 8, 8);
+    cmp_deep(3, a, b, 560, 0, 8); cmp_deep(3, a, b, 560, 64, 8);
+    cmp_absent(3, a, b, 256); cmp_absent(3, a, b, 272); cmp_absent(3, a, b, 552); cmp_absent(3, a, b, 560);
+    store64(a + 248, 1); store64(b + 248, 1);    # a cycle of one
+    cmp_is(3, a, b, 1);
+    cmp_deep(3, a, b, 256, 0, 8);
+    cmp_absent(3, a, b, 256);
+    store64(a + 248, 0); store64(b + 248, 0);    # none: the offsets are nobody's
+    store64(load64(b + 256), 99);
+    cmp_is(3, a, b, 1);
+    store64(a + 256, 0);
+    cmp_is(3, a, b, 1);
+    a = fx_pps();
+    b = fx_pps();
+    cmp_is(2, a, b, 1);
+    cmp_words(2, a, b, H264_PPS_SIZE / 8);
+    cmp_deep(2, a, b, 136, 0, 8); cmp_deep(2, a, b, 136, 16, 1); cmp_deep(2, a, b, 136, H264_SCALING_SIZE - 1, 1);
+    cmp_absent(2, a, b, 136);
+    a = fx_sh();
+    b = fx_sh();
+    cmp_is(1, a, b, 1);
+    cmp_words(1, a, b, H264_SH_SIZE / 8);
+    store64(b + 312, 99);                        # where its data begins is no field of the header
+    cmp_is(1, a, b, 1);
+    cmp_deep(1, a, b, 176, 0, 8); cmp_deep(1, a, b, 176, 8, 8); cmp_deep(1, a, b, 176, 24, 8);   # list 0's two
+    cmp_deep(1, a, b, 176, H264_SH_MAX_RPLM * 16, 8);               # list 1's
+    cmp_deep(1, a, b, 176, (H264_SH_MAX_RPLM * 16) + 8, 8);
+    cmp_deep(1, a, b, 184, 0, 8); cmp_deep(1, a, b, 184, 8, 8);            # the denominators
+    cmp_deep(1, a, b, 184, 16, 8); cmp_deep(1, a, b, 184, 16 + 127, 1);    # list 0's first word and second entry's last
+    cmp_deep(1, a, b, 184, 16 + (32 * 64), 8);                             # list 1's first
+    cmp_deep(1, a, b, 184, 16 + (32 * 64) + (3 * 64) - 8, 8);              # and its third entry's last
+    cmp_deep(1, a, b, 224, 0, 8); cmp_deep(1, a, b, 224, 24, 8); cmp_deep(1, a, b, 224, 152, 8);
+    cmp_absent(1, a, b, 176); cmp_absent(1, a, b, 184); cmp_absent(1, a, b, 224);
+    store64(a + 216, 1); store64(b + 216, 1);    # one operation
+    cmp_is(1, a, b, 1);
+    cmp_deep(1, a, b, 224, 24, 8);
+    cmp_absent(1, a, b, 224);
+    store64(a + 160, 1); store64(b + 160, 1);    # one modification of list 0, none of list 1
+    store64(a + 168, 0); store64(b + 168, 0);
+    cmp_is(1, a, b, 1);
+    cmp_deep(1, a, b, 176, 8, 8);
+    cmp_absent(1, a, b, 176);
+    store64(a + 16, H264_SLICE_P); store64(b + 16, H264_SLICE_P);   # a P slice has no list 1 to weigh
+    store64(load64(b + 184) + 16 + (32 * 64), 5);
+    cmp_is(1, a, b, 1);
+    store64(a + 184, 0); store64(b + 184, 0);
+    cmp_is(1, a, b, 1);
+    assert_eq(Cmp_Bad, 0, "equal records are the same, and any one difference tells them apart");
+    assert_gt(Cmp_N, 160, "over 160 comparisons");
+    # both ends of the counts a writer loops to
+    var s = fx_sps();
+    store64(load64(s + 552), 32);
+    assert_eq(sps_trip(s), 0, "an HRD of 33 schedules");
+    store64(load64(s + 552), 31);
+    var k = 0;
+    while (k < 32) {
+        store64(load64(s + 552) + 56 + (k * 24), k);
+        store64(load64(s + 552) + 72 + (k * 24), 1);
+        k = k + 1;
+    }
+    assert_eq(sps_trip(s), 1, "one of 32");
+    k = 0;
+    var ok = 1;
+    while (k < 64) { ok = ok & (sps_with(8, k) == 1); k = k + 1; }
+    assert_eq(ok, 1, "each constraint flag its own bit");
+    s = fx_sps();
+    var cyc = alloc(256 * 8);
+    k = 0;
+    while (k < 256) { store64(cyc + (k * 8), 1); k = k + 1; }
+    store64(s + 256, cyc);
+    store64(s + 248, 255);
+    store64(s + 264, 255);
+    assert_eq(sps_trip(s), 1, "a cycle of 255");
+    store64(s + 248, 256);
+    store64(s + 264, 256);
+    assert_eq(sps_trip(s), 0, "not one of 256");
+    return 0;
+}
+
+# ---- OOM: every failed allocation of the three writers is reported (the fixtures are built before the sweep) ----
+fn hdrw_oom_op(fx): i64 {
+    var bw = dr_bw_init(512);
+    if (bw == 0) { return DR_ERR_OOM; }
+    var rc = h264_sps_write(bw, load64(fx));
+    if (rc != DR_OK) { return rc; }
+    rc = h264_pps_write(bw, load64(fx + 8), 0);
+    if (rc != DR_OK) { return rc; }
+    return h264_slice_header_write(bw, load64(fx + 16), load64(fx + 24));
+}
+fn test_oom(): i64 {
+    var fx = alloc(32);
+    store64(fx, fx_sps());
+    store64(fx + 8, fx_pps());
+    store64(fx + 16, fx_sh());
+    store64(fx + 24, fx_store());
+    assert_eq(hdrw_oom_op(fx), DR_OK, "the three write");
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&hdrw_oom_op, fx, &n), 0, "every failed allocation -> OOM");
+    assert_gt(n, 8, "...over every allocation");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("h264_sps_write");
+    test_sps();
+    test_group("h264_pps_write");
+    test_pps();
+    test_group("h264_slice_header_write");
+    test_sh();
+    test_sh_side();
+    test_corners();
+    test_group("the records' comparison");
+    test_same();
+    test_group("OOM fault injection");
+    test_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

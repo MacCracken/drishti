@@ -4,6 +4,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**0.9.4 in progress: H.264's encoder, its first pictures.** Bites, newest first:
+
+- **Bite 1: the writers, each the exact inverse of its parser, proved on every stream of the JVT corpus.**
+  - **SPS, PPS and slice headers** (`src/h264_hdrw.cyr`, new), in full: every profile's SPS with scaling lists, VUI and
+    HRD, the PPS's High tail, every slice type. Each writer reads back what it wrote with the parser and refuses a record
+    that would come back as another, so no header is written that means something else. The SPS record keeps the VUI and
+    HRD elements it used to drop.
+  - **The CAVLC block and the Intra macroblock layer** (`src/h264_cavlc.cyr`, `src/h264_mbw.cyr`, new).
+  - **Held by** the gate's new `rewrite` section: 206 vectors parsed and written back. All 622 SPS, all 29,029 slice
+    headers, and all 638 CAVLC I slices drishti parses (99,579 macroblocks) come out bit for bit; so do the PPS but the 28
+    that stop a scaling list early, a choice the record does not keep, and the 16 with slice groups, which the writer
+    refuses. Two endless loops on a writer that had failed, and a read past a scaling list, were found by the refusal
+    sweep (every word of every record set wrong in four ways) before anything else ran.
+
 ## [0.9.3] - 2026-12-19
 
 **H.264: High decodes, and the decoder is hardened.** The 8x8 transform and Intra_8x8 under both entropy coders,

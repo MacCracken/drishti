@@ -33,7 +33,7 @@
 # x264_sps_init serialization order, JM reference InterpretSPS /
 # InterpretPPS, ffmpeg h264_ps.c; and JM's trace of every JVT vector.
 #
-# H264Sps record layout (H264_SPS_SIZE = 424 bytes, heap) — raw spec field
+# H264Sps record layout (H264_SPS_SIZE = 568 bytes, heap) — raw spec field
 # values (spec names, spec units) plus the COMPUTED fields marked so:
 #   +0:   profile_idc
 #   +8:   constraint_flags — bit i = constraint_set{i}_flag, i in 0..5
@@ -93,6 +93,26 @@
 #   +400: vcl_hrd_parameters_present_flag
 #   +408: pic_struct_present_flag
 #   +416: ChromaArrayType — COMPUTED (0 when separate_colour_plane_flag)
+#   VUI elements as coded (0.9.4: the SPS writer, src/h264_hdrw.cyr, writes the record back bit for bit; the decoder
+#   reads none of them), each its E.2.1 inferred value when absent:
+#   +424: aspect_ratio_info_present_flag
+#   +432: overscan_info_present_flag        +440: overscan_appropriate_flag
+#   +448: video_signal_type_present_flag    +456: video_format (5 when absent)
+#   +464: colour_description_present_flag
+#   +472: chroma_loc_info_present_flag      +480: chroma_sample_loc_type_top_field, +488 _bottom_field (0 when absent)
+#   +496: low_delay_hrd_flag (0 unless an HRD is present)
+#   +504: motion_vectors_over_pic_boundaries_flag (1 when absent)
+#   +512: max_bytes_per_pic_denom (2)       +520: max_bits_per_mb_denom (1)
+#   +528: log2_max_mv_length_horizontal (15) +536: log2_max_mv_length_vertical (15)
+#   +544: reserved_zero_2bits as coded (7.4.2.1.1: decoders ignore it)
+#   +552: the NAL hrd_parameters( ) (an H264Hrd) when nal_hrd_parameters_present_flag, else 0
+#   +560: the VCL hrd_parameters( ) likewise
+#
+# H264Hrd record layout (H264_HRD_SIZE = 824 bytes, heap): hrd_parameters( ) (E.1.2) as coded —
+#   +0: cpb_cnt_minus1   +8: bit_rate_scale   +16: cpb_size_scale
+#   +24: initial_cpb_removal_delay_length_minus1   +32: cpb_removal_delay_length_minus1
+#   +40: dpb_output_delay_length_minus1   +48: time_offset_length
+#   +56: per SchedSelIdx 0..31, three i64: bit_rate_value_minus1, cpb_size_value_minus1, cbr_flag
 #
 # H264Pps record layout (H264_PPS_SIZE = 192 bytes, heap) — raw spec values:
 #   +0:   pps_id (pic_parameter_set_id)
@@ -146,7 +166,8 @@ enum H264PsLimits {
     H264_PS_MAX_MAP_UNITS  = 1048576;   # 1024 x 1024 map units: the largest picture a DrFrame holds
     H264_PS_MAX_FS         = 139264;    # MaxFS of levels 6 - 6.2 (Table A-1): the largest frame any level admits
     H264_PS_MAX_DPB_MBS    = 696320;    # MaxDpbMbs of levels 6 - 6.2 (Table A-1): the most any level's DPB holds
-    H264_SPS_SIZE          = 424;       # bytes
+    H264_SPS_SIZE          = 568;       # bytes
+    H264_HRD_SIZE          = 824;       # bytes
     H264_PPS_SIZE          = 192;       # bytes
     H264_SCALING_SIZE      = 496;       # bytes
 }
@@ -289,31 +310,40 @@ fn h264_more_rbsp_data(br, rbsp, len): i64 {
 }
 
 # ================================================================
-# hrd_parameters() — E.1.2. Read for its length; nothing in it is kept
-# but the caller's present flag. cpb_cnt_minus1 is in [0, 31] (E.2.2).
+# hrd_parameters() — E.1.2, into a new H264Hrd (kept by the SPS record, for its writer; the decoder reads none of it).
+# cpb_cnt_minus1 is in [0, 31] (E.2.2). Returns the record, or 0 with the error at *out_err.
 # ================================================================
-fn h264_ps_hrd(br): i64 {
+fn h264_ps_hrd(br, out_err): i64 {
+    var hrd = dr_alloc(H264_HRD_SIZE);
+    if (hrd == 0) { return h264_ps_fail(out_err, DR_ERR_OOM); }
+    dr_fill(hrd, 0, H264_HRD_SIZE);
     var cpb_cnt_m1 = 0;
     var rc = h264_tr_ue(br, "cpb_cnt_minus1", &cpb_cnt_m1);
-    if (rc != DR_OK) { return rc; }
-    if (cpb_cnt_m1 > 31) { return H264_ERR_BAD_SPS; }
-    h264_tr_u(br, 4, "bit_rate_scale");
-    h264_tr_u(br, 4, "cpb_size_scale");
+    if (rc != DR_OK) { return h264_ps_fail(out_err, rc); }
+    if (cpb_cnt_m1 > 31) { return h264_ps_fail(out_err, H264_ERR_BAD_SPS); }
+    store64(hrd, cpb_cnt_m1);
+    store64(hrd + 8, h264_tr_u(br, 4, "bit_rate_scale"));
+    store64(hrd + 16, h264_tr_u(br, 4, "cpb_size_scale"));
     var i = 0;
     while (i <= cpb_cnt_m1) {
+        var ent = hrd + 56 + (i * 24);
         var v = 0;
         rc = h264_tr_ue(br, "bit_rate_value_minus1", &v);
-        if (rc != DR_OK) { return rc; }
+        if (rc != DR_OK) { return h264_ps_fail(out_err, rc); }
+        store64(ent, v);
         rc = h264_tr_ue(br, "cpb_size_value_minus1", &v);
-        if (rc != DR_OK) { return rc; }
-        h264_tr_flag(br, "cbr_flag");
+        if (rc != DR_OK) { return h264_ps_fail(out_err, rc); }
+        store64(ent + 8, v);
+        store64(ent + 16, h264_tr_flag(br, "cbr_flag"));
         i = i + 1;
     }
-    h264_tr_u(br, 5, "initial_cpb_removal_delay_length_minus1");
-    h264_tr_u(br, 5, "cpb_removal_delay_length_minus1");
-    h264_tr_u(br, 5, "dpb_output_delay_length_minus1");
-    h264_tr_u(br, 5, "time_offset_length");
-    return dr_br_err(br);
+    store64(hrd + 24, h264_tr_u(br, 5, "initial_cpb_removal_delay_length_minus1"));
+    store64(hrd + 32, h264_tr_u(br, 5, "cpb_removal_delay_length_minus1"));
+    store64(hrd + 40, h264_tr_u(br, 5, "dpb_output_delay_length_minus1"));
+    store64(hrd + 48, h264_tr_u(br, 5, "time_offset_length"));
+    var e = dr_br_err(br);
+    if (e != DR_OK) { return h264_ps_fail(out_err, e); }
+    return hrd;
 }
 
 # ================================================================
@@ -329,7 +359,10 @@ fn h264_ps_hrd(br): i64 {
 fn h264_ps_vui(br, sps): i64 {
     var v = 0;
     var rc = DR_OK;
-    if (h264_tr_flag(br, "aspect_ratio_info_present_flag")) {
+    var e = DR_OK;
+    var ar = h264_tr_flag(br, "aspect_ratio_info_present_flag");
+    store64(sps + 424, ar);
+    if (ar) {
         var idc = h264_tr_u(br, 8, "aspect_ratio_idc");
         store64(sps + 280, idc);
         if (idc == 255) {                       # Extended_SAR (Table E-1)
@@ -337,23 +370,33 @@ fn h264_ps_vui(br, sps): i64 {
             store64(sps + 296, h264_tr_u(br, 16, "sar_height"));
         }
     }
-    if (h264_tr_flag(br, "overscan_info_present_flag")) {
-        h264_tr_flag(br, "overscan_appropriate_flag");
+    var ov = h264_tr_flag(br, "overscan_info_present_flag");
+    store64(sps + 432, ov);
+    if (ov) {
+        store64(sps + 440, h264_tr_flag(br, "overscan_appropriate_flag"));
     }
-    if (h264_tr_flag(br, "video_signal_type_present_flag")) {
-        h264_tr_u(br, 3, "video_format");
+    var vs = h264_tr_flag(br, "video_signal_type_present_flag");
+    store64(sps + 448, vs);
+    if (vs) {
+        store64(sps + 456, h264_tr_u(br, 3, "video_format"));
         store64(sps + 304, h264_tr_flag(br, "video_full_range_flag"));
-        if (h264_tr_flag(br, "colour_description_present_flag")) {
+        var cd = h264_tr_flag(br, "colour_description_present_flag");
+        store64(sps + 464, cd);
+        if (cd) {
             store64(sps + 312, h264_tr_u(br, 8, "colour_primaries"));
             store64(sps + 320, h264_tr_u(br, 8, "transfer_characteristics"));
             store64(sps + 328, h264_tr_u(br, 8, "matrix_coefficients"));
         }
     }
-    if (h264_tr_flag(br, "chroma_loc_info_present_flag")) {
+    var cl = h264_tr_flag(br, "chroma_loc_info_present_flag");
+    store64(sps + 472, cl);
+    if (cl) {
         rc = h264_tr_ue(br, "chroma_sample_loc_type_top_field", &v);
         if (rc != DR_OK) { return rc; }
+        store64(sps + 480, v);
         rc = h264_tr_ue(br, "chroma_sample_loc_type_bottom_field", &v);
         if (rc != DR_OK) { return rc; }
+        store64(sps + 488, v);
     }
     var timing = h264_tr_flag(br, "timing_info_present_flag");
     store64(sps + 336, timing);
@@ -365,31 +408,37 @@ fn h264_ps_vui(br, sps): i64 {
     var nal_hrd = h264_tr_flag(br, "nal_hrd_parameters_present_flag");
     store64(sps + 392, nal_hrd);
     if (nal_hrd) {
-        rc = h264_ps_hrd(br);
-        if (rc != DR_OK) { return rc; }
+        var hn = h264_ps_hrd(br, &e);
+        if (hn == 0) { return e; }
+        store64(sps + 552, hn);
     }
     var vcl_hrd = h264_tr_flag(br, "vcl_hrd_parameters_present_flag");
     store64(sps + 400, vcl_hrd);
     if (vcl_hrd) {
-        rc = h264_ps_hrd(br);
-        if (rc != DR_OK) { return rc; }
+        var hv = h264_ps_hrd(br, &e);
+        if (hv == 0) { return e; }
+        store64(sps + 560, hv);
     }
     if (nal_hrd || vcl_hrd) {
-        h264_tr_flag(br, "low_delay_hrd_flag");
+        store64(sps + 496, h264_tr_flag(br, "low_delay_hrd_flag"));
     }
     store64(sps + 408, h264_tr_flag(br, "pic_struct_present_flag"));
     var restrict = h264_tr_flag(br, "bitstream_restriction_flag");
     store64(sps + 368, restrict);
     if (restrict) {
-        h264_tr_flag(br, "motion_vectors_over_pic_boundaries_flag");
+        store64(sps + 504, h264_tr_flag(br, "motion_vectors_over_pic_boundaries_flag"));
         rc = h264_tr_ue(br, "max_bytes_per_pic_denom", &v);
         if (rc != DR_OK) { return rc; }
+        store64(sps + 512, v);
         rc = h264_tr_ue(br, "max_bits_per_mb_denom", &v);
         if (rc != DR_OK) { return rc; }
+        store64(sps + 520, v);
         rc = h264_tr_ue(br, "log2_max_mv_length_horizontal", &v);
         if (rc != DR_OK) { return rc; }
+        store64(sps + 528, v);
         rc = h264_tr_ue(br, "log2_max_mv_length_vertical", &v);
         if (rc != DR_OK) { return rc; }
+        store64(sps + 536, v);
         var reorder = 0;
         rc = h264_tr_ue(br, "max_num_reorder_frames", &reorder);
         if (rc != DR_OK) { return rc; }
@@ -439,6 +488,12 @@ fn h264_sps_parse(rbsp, len, out_err): i64 {
     store64(sps + 328, 2);                 # matrix_coefficients
     store64(sps + 376, 0 - 1);             # max_num_reorder_frames: inferred
     store64(sps + 384, 0 - 1);             # max_dec_frame_buffering: inferred
+    store64(sps + 456, 5);                 # video_format: unspecified
+    store64(sps + 504, 1);                 # motion_vectors_over_pic_boundaries_flag
+    store64(sps + 512, 2);                 # max_bytes_per_pic_denom
+    store64(sps + 520, 1);                 # max_bits_per_mb_denom
+    store64(sps + 528, 15);                # log2_max_mv_length_horizontal
+    store64(sps + 536, 15);                # log2_max_mv_length_vertical
 
     # profile_idc u(8), constraint_set0..5_flag u(1) x 6, reserved_zero_2bits
     # u(2), level_idc u(8). The reserved bits are IGNORED per 7.4.2.1.1
@@ -451,7 +506,7 @@ fn h264_sps_parse(rbsp, len, out_err): i64 {
     if (h264_tr_flag(br, "constraint_set3_flag")) { cflags = cflags + 8; }
     if (h264_tr_flag(br, "constraint_set4_flag")) { cflags = cflags + 16; }
     if (h264_tr_flag(br, "constraint_set5_flag")) { cflags = cflags + 32; }
-    h264_tr_u(br, 2, "reserved_zero_2bits");
+    store64(sps + 544, h264_tr_u(br, 2, "reserved_zero_2bits"));
     var level_idc = h264_tr_u(br, 8, "level_idc");
     var e = dr_br_err(br);
     if (e != DR_OK) { return h264_ps_fail(out_err, e); }
@@ -751,6 +806,9 @@ fn h264_sps_nal_hrd_flag(sps): i64 { return load64(sps + 392); }
 fn h264_sps_vcl_hrd_flag(sps): i64 { return load64(sps + 400); }
 fn h264_sps_pic_struct_present(sps): i64 { return load64(sps + 408); }
 fn h264_sps_chroma_array_type(sps): i64 { return load64(sps + 416); }
+# the VUI's as-coded elements and the HRD (0.9.4; see the layout)
+fn h264_sps_nal_hrd(sps): i64 { return load64(sps + 552); }
+fn h264_sps_vcl_hrd(sps): i64 { return load64(sps + 560); }
 
 # ================================================================
 # PPS parse — spec 7.3.2.2 pic_parameter_set_rbsp(), every branch.

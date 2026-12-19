@@ -8,7 +8,7 @@ judges drishti against the JM reference decoder's output and syntax traces (the
 JVT conformance vectors of ITU-T H.264.1), and against ffmpeg and openh264 where
 both agree (streams x264 and openh264 encode here).
 
-SEVEN SECTIONS (refs: see REFS_PORT below):
+EIGHT SECTIONS (refs: see REFS_PORT below):
   trace    every vector whose zip carries a syntax trace with header elements:
            drishti's trace mode (every SPS / PPS / slice header element it reads)
            against the trace, element by element, name and value; and where the
@@ -25,6 +25,10 @@ SEVEN SECTIONS (refs: see REFS_PORT below):
   fftrace  every vector: the same comparison against ffmpeg's own header trace
            (trace_headers, its CBS parser), a second reference beside the vector's
            trace and the only one for vectors that ship none.
+  rewrite  every vector (0.9.4, the encode lane's writers): each SPS, PPS and
+           slice header parsed, written back by drishti and compared with the
+           stream's own bits, and each macroblock of every CAVLC I slice in
+           scope likewise: see rewrite_case.
   decode   every vector: drishti's decoder against the reference YUV in the zip,
            held to the EXPECTATION its manifest line states (below).
   memory   the in-scope vectors of up to MEMORY_YUV bytes of output (every one
@@ -66,7 +70,7 @@ printed INCOMPLETE).
 
 ENVIRONMENT:
   H264_CONF_ONLY      a regex: run only the cases whose name matches
-  H264_CONF_SECTIONS  comma list of trace,fftrace,refs,decode,memory,gen,invalid (default all)
+  H264_CONF_SECTIONS  comma list of trace,fftrace,refs,rewrite,decode,memory,gen,invalid (default all)
   H264_CONF_JOBS      parallel cases (default: the CPU count)
   H264_CONF_MEMORY    all: the memory section over every in-scope vector
   H264_CONF_VECTORS   where the JVT zips are cached (default build/h264-vectors)
@@ -91,7 +95,7 @@ PROG = os.path.join(ROOT, 'build', 'drishti-h264-conformance')
 MANIFEST = os.path.join(ROOT, 'tests', 'h264', 'jvt.tsv')
 JVT_BASE = os.environ.get('H264_CONF_JVT_BASE', 'https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance')
 ONLY = re.compile(os.environ.get('H264_CONF_ONLY', ''))
-ALL_SECTIONS = ('trace', 'fftrace', 'refs', 'decode', 'memory', 'gen', 'invalid')
+ALL_SECTIONS = ('trace', 'fftrace', 'refs', 'rewrite', 'decode', 'memory', 'gen', 'invalid')
 SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', ','.join(ALL_SECTIONS)).split(','))
 JOBS = int(os.environ.get('H264_CONF_JOBS', str(os.cpu_count() or 4)))
 KEEP = os.environ.get('H264_CONF_KEEP') == '1'
@@ -101,7 +105,7 @@ MEMORY_YUV = 1 << 62 if os.environ.get('H264_CONF_MEMORY') == 'all' else 5702400
 ALLOW_SKIP = os.environ.get('H264_CONF_ALLOW_SKIP') == '1'
 # The cases each section has, run whole: a case that quietly stops existing (a vector whose check returns nothing) would
 # otherwise leave a run that still says "0 REGRESSED" (the 0.9.3 cut's review). Change a number here with the case.
-CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 57,
+CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'rewrite': 206, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 57,
          'invalid': 13}
 TIMEOUT = 900   # seconds per drishti run
 
@@ -1092,6 +1096,42 @@ def refs_against_ffmpeg(v, port, ours, mine, ff):
     return ('refs', v.name, 'MATCHED', detail + ', %d states as ffmpeg' % len(ff))
 
 
+# ---------------------------------------------------------------------------
+# The rewrite section (0.9.4): the writers of the encode lane (src/h264_hdrw.cyr, src/h264_mbw.cyr,
+# src/h264_cavlc.cyr) against streams other encoders wrote. The driver's REWRITE mode parses each SPS, PPS and slice
+# header, writes the record back and compares the bits with the stream's; then the same for each macroblock of every
+# CAVLC I slice drishti parses. Two things may differ, each where it is known to: a PPS whose scaling list ends early
+# (the record does not say that it did: REWRITE_EQUIV, by vector), and a PPS with slice groups, which the writer
+# refuses (its vectors are out of scope for it). The whole section's totals are pinned, so units that quietly stop being
+# compared show.
+# ---------------------------------------------------------------------------
+REWRITE_EQUIV = {'FRExt1_Panasonic_D': 3, 'FRExt2_Panasonic_C': 13, 'FRExt3_Panasonic_E': 7, 'FRExt4_Panasonic_B': 5}
+REWRITE_TOTALS = {'sps': 622, 'pps': 6490, 'headers': 29029, 'data': 638, 'mbs': 99579, 'fmo': 16}
+
+
+def rewrite_case(v, wd, stream):
+    r, err = run_drishti(wd, stream, False, rewrite=True)
+    if r is None:
+        return ('rewrite', v.name, 'REGRESSED', err)
+    m = re.search(r'^SUMMARY sps=(\d+)/(\d+) pps=(\d+)/(\d+) headers=(\d+)/(\d+) data=(\d+)/(\d+) mbs=(\d+) equiv=(\d+) '
+                  r'fmo=(\d+) diff=(\d+)$', r.stdout, re.M)
+    if not m:
+        return ('rewrite', v.name, 'REGRESSED', 'the driver printed no SUMMARY (exit %d)' % r.returncode)
+    sps, nsps, pps, npps, hd, nhd, da, nda, mbs, equiv, fmo, diff = [int(x) for x in m.groups()]
+    bad = [l for l in r.stdout.splitlines() if l.startswith('DIFF')]
+    if diff or r.returncode != 0 or bad:
+        return ('rewrite', v.name, 'REGRESSED', bad[0] if bad else 'exit %d, %d differ' % (r.returncode, diff))
+    if equiv != REWRITE_EQUIV.get(v.name, 0) or any(l.startswith('EQUIV sps') for l in r.stdout.splitlines()):
+        return ('rewrite', v.name, 'REGRESSED', '%d units in another coding of the same record, not %d' % (
+            equiv, REWRITE_EQUIV.get(v.name, 0)))
+    if fmo and v.in_scope:
+        return ('rewrite', v.name, 'REGRESSED', 'the writer refused %d parameter sets of an in-scope stream' % fmo)
+    if sps != nsps or pps + equiv + fmo != npps or hd != nhd or da != nda or nsps == 0 or nhd == 0:
+        return ('rewrite', v.name, 'REGRESSED', 'counts do not add up: ' + m.group(0))
+    return ('rewrite', v.name, 'MATCHED', 'sps=%d pps=%d headers=%d data=%d mbs=%d fmo=%d bit-identical%s' % (
+        nsps, npps, nhd, nda, mbs, fmo, ', %d PPS another coding' % equiv if equiv else ''))
+
+
 def load_manifest():
     vecs = []
     with open(MANIFEST) as f:
@@ -1139,7 +1179,7 @@ def fetch(v):
     return None, 'bad: %s has sha256 %s twice, the manifest pins %s' % (v.zip, got, v.sha256)
 
 
-def run_drishti(wd, stream_bytes, trace, loop=False, sound=False):
+def run_drishti(wd, stream_bytes, trace, loop=False, sound=False, rewrite=False):
     os.makedirs(os.path.join(wd, 'build'), exist_ok=True)
     with open(os.path.join(wd, 'build', 'h264-input.264'), 'wb') as f:
         f.write(stream_bytes)
@@ -1149,6 +1189,8 @@ def run_drishti(wd, stream_bytes, trace, loop=False, sound=False):
         open(os.path.join(wd, 'build', 'h264-input.loop'), 'w').close()
     if sound:
         open(os.path.join(wd, 'build', 'h264-input.sound'), 'w').close()
+    if rewrite:
+        open(os.path.join(wd, 'build', 'h264-input.rewrite'), 'w').close()
     try:
         r = subprocess.run([PROG], cwd=wd, capture_output=True, text=True, timeout=TIMEOUT,
                            stdin=subprocess.DEVNULL)
@@ -1346,6 +1388,8 @@ def jvt_case(v, section):
             return (section, v.name, 'MATCHED', detail)
         if section == 'refs':
             return refs_case(v, wd, stream)
+        if section == 'rewrite':
+            return rewrite_case(v, wd, stream)
         if section == 'fftrace' and v.name in FFTRACE_EXCEPTIONS:
             return None
         if section == 'fftrace':
@@ -1998,7 +2042,7 @@ def main():
         return 1
     vecs = load_manifest()
     jobs = []
-    for sec in ('trace', 'fftrace', 'refs', 'decode', 'memory'):
+    for sec in ('trace', 'fftrace', 'refs', 'rewrite', 'decode', 'memory'):
         if sec in SECTIONS:
             jobs += [(jvt_case, (v, sec)) for v in vecs]
     if 'gen' in SECTIONS:
@@ -2025,6 +2069,11 @@ def main():
             if len(mine) != CASES[sec] and not any(res[2] == 'SKIPPED' for res in mine):
                 counts['REGRESSED'] += 1
                 print('REGRESSED %-7s the section ran %d cases, not its %d' % (sec, len(mine), CASES[sec]))
+            if sec == 'rewrite' and all(res[2] == 'MATCHED' for res in mine):
+                got = {k: sum(int(re.search(r'\b%s=(\d+)' % k, res[3]).group(1)) for res in mine) for k in REWRITE_TOTALS}
+                if got != REWRITE_TOTALS:
+                    counts['REGRESSED'] += 1
+                    print('REGRESSED rewrite the section compared %s, not %s' % (got, REWRITE_TOTALS))
     print('h264 conformance: %d matched, %d REGRESSED, %d skipped' % (
         counts['MATCHED'], counts['REGRESSED'], counts['SKIPPED']))
     if sum(counts.values()) == 0:

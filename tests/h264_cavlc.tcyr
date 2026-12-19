@@ -18,6 +18,8 @@ include "src/main.cyr"
 
 var Kat_Bad = 0;
 var Kat_N = 0;
+enum KatN { KAT_WRITTEN = 315; }   # the port decodes 315 of its 434 (its stderr: outcome 0)
+var Kat_Written = 0;   # answers the writer reproduced the bits of
 
 fn kat_hex(c): i64 {
     if ((c >= 48) && (c <= 57)) { return c - 48; }
@@ -57,6 +59,19 @@ fn kat(hex, nbits, nc, start_idx, end_idx, max_num, err, used, digest, c0, c1, c
         if (load64(coeff + 8) != c1) { ok = 0; }
         if ((max_num > 2) && (load64(coeff + 16) != c2)) { ok = 0; }
         if ((max_num > 3) && (load64(coeff + 24) != c3)) { ok = 0; }
+        # the writer (0.9.4) codes the coefficients back to the very bits, and measures them right
+        var bw = dr_bw_init(64);
+        var wtc = 0 - 1;
+        var n = h264_cavlc_block_write(bw, nc, start_idx, end_idx, max_num, coeff, &wtc);
+        if ((n != used) || (dr_bw_bit_pos(bw) != used) || (wtc != tc)) { ok = 0; }
+        i = 0;
+        while ((ok == 1) && (i < used)) {
+            var wb = load8(dr_bw_buf(bw) + (i >> 3)) >> (7 - (i & 7));
+            if (((load8(b + (i >> 3)) >> (7 - (i & 7))) & 1) != (wb & 1)) { ok = 0; }
+            i = i + 1;
+        }
+        if (h264_cavlc_block_write(0, nc, start_idx, end_idx, max_num, coeff, &wtc) != used) { ok = 0; }
+        Kat_Written = Kat_Written + 1;
     }
     if (ok == 0) {
         Kat_Bad = Kat_Bad + 1;
@@ -510,7 +525,8 @@ fn test_cavlc_kats() {
     kat("fe2a2e93f480dd8d2148a680f6d4c0dd971e40", 152, 8, 0, 14, 15, 3, 0, 1994206439, 0, 0, 0, 0);
     kat("fee9a953b468dd13e39497ffbcfcd56dfc2cc0", 152, 8, 0, 15, 16, 0, 39, 64252825, 2, -1, 1, -2);
     assert_eq(Kat_N, 434, "434 known answers run");
-    assert_eq(Kat_Bad, 0, "every known answer: outcome, bits used, coefficients");
+    assert_eq(Kat_Bad, 0, "every known answer: outcome, bits used, coefficients, and those decoded written back");
+    assert_eq(Kat_Written, KAT_WRITTEN, "the answers written back");
     return 0;
 }
 
@@ -658,6 +674,69 @@ fn cavlc_edge(lp, suffix, out): i64 {
     store64(out, load64(coeff));
     return rc;
 }
+# The writer's edges (0.9.4): every level from -2^15 to 2^15 - 1 alone in a 4x4 block, from both starting suffix
+# lengths, reads back as itself; one past either end is refused; and coded_block_pattern's codeNum inverts both columns.
+fn cavlc_back(coeff, nc): i64 {
+    var bw = dr_bw_init(64);
+    var tc = 0;
+    var n = h264_cavlc_block_write(bw, nc, 0, 15, 16, coeff, &tc);
+    if (n < 0) { return 0 - n; }
+    dr_bw_put_bits(bw, 0, 32);
+    var br = dr_br_init(dr_bw_buf(bw), dr_bw_bytes(bw));
+    var back = alloc(128);
+    var rtc = 0;
+    if (h264_cavlc_block(br, nc, 0, 15, 16, back, &rtc) != DR_OK) { return 1000; }
+    if ((dr_br_bit_pos(br) != n) || (rtc != tc)) { return 1001; }
+    var i = 0;
+    while (i < 16) {
+        if (load64(coeff + (i * 8)) != load64(back + (i * 8))) { return 1002; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn test_cavlc_writer(): i64 {
+    var c = alloc(128);
+    dr_fill(c, 0, 128);
+    var bad = 0;
+    var v = 0 - 32768;
+    while (v <= 32767) {
+        store64(c + 24, v);              # alone (suffixLength 0)
+        if (cavlc_back(c, 0) != 0) { bad = bad + 1; }
+        v = v + 1;
+        if ((v > 2200) && (v < 30000)) { v = v + 97; }   # every value where the escapes change, then a stride
+        if ((v > (0 - 30000)) && (v < (0 - 2200))) { v = v + 97; }
+    }
+    assert_eq(bad, 0, "every level alone reads back");
+    var k = 0;
+    while (k < 12) { store64(c + (k * 8), 2 + k); k = k + 1; }   # 12 levels, none +-1: suffixLength 1 at the start
+    v = 0 - 5000;
+    while (v <= 5000) {
+        store64(c + (11 * 8), v);
+        if ((v < (0 - 1)) || (v > 1)) {
+            if (cavlc_back(c, 5) != 0) { bad = bad + 1; }
+        }
+        v = v + 1;
+    }
+    assert_eq(bad, 0, "every first level from suffixLength 1 reads back");
+    dr_fill(c, 0, 128);
+    store64(c, 32768);
+    assert_eq(cavlc_back(c, 0), DR_ERR_BOUNDS, "32768 is no level");
+    store64(c, 0 - 32769);
+    assert_eq(cavlc_back(c, 0), DR_ERR_BOUNDS, "nor is -32769");
+    k = 0;
+    bad = 0;
+    while (k < 48) {
+        if (h264_cavlc_cbp_code(h264_cavlc_cbp_of(k, 1), 1) != k) { bad = bad + 1; }
+        if (h264_cavlc_cbp_code(h264_cavlc_cbp_of(k, 0), 0) != k) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "coded_block_pattern's codeNum inverts both columns");
+    assert_eq(h264_cavlc_cbp_code(48, 1), 0 - 1, "48 is no coded_block_pattern");
+    assert_eq(h264_cavlc_cbp_code(0 - 1, 0), 0 - 1, "nor is -1");
+    assert_eq(h264_cavlc_code_of(0, 68), 0, "no table codes a value of 68");
+    return 0;
+}
+
 # The edges of a level's range under CAVLC (9.2.2.1, 8.5.12: -2^15 .. 2^15 - 1 at 8 bits; 0.9.3). The first level of a
 # block, suffixLength 0: levelCode = 15 + suffix + 15 + ( 2^16 - 4096 ) + 2 at level_prefix 19, so suffix 4060 gives
 # 65532 and the level ( 65532 + 2 ) >> 1 = 32767, 4063 gives 65535 and -32768; the codes between and past them step
@@ -711,6 +790,7 @@ fn main() {
     test_cavlc_buffer_end();
     test_group("h264 residual_block_cavlc known answers");
     test_cavlc_kats();
+    test_cavlc_writer();
     test_group("OOM fault injection");
     test_cavlc_oom();
     return assert_summary();

@@ -1,0 +1,677 @@
+# @public — drishti H.264/AVC: the header WRITERS (0.9.4, the encode lane) — seq_parameter_set_rbsp( ) (7.3.2.1.1,
+# with vui_parameters( ) and hrd_parameters( ) of E.1.1 / E.1.2), pic_parameter_set_rbsp( ) (7.3.2.2) and
+# slice_header( ) (7.3.3, with ref_pic_list_modification( ), pred_weight_table( ) and dec_ref_pic_marking( )), each the
+# exact inverse of the parser that reads it, writing from the SAME record:
+#   h264_sps_write           <- h264_sps_parse               (src/h264_ps.cyr,    H264Sps)
+#   h264_pps_write           <- h264_pps_parse               (src/h264_ps.cyr,    H264Pps)
+#   h264_slice_header_write  <- h264_slice_header_parse      (src/h264_slice.cyr, H264SliceHdr)
+# So a record a parser produced writes back to the bits it was parsed from, but for the one choice a record does not
+# keep (a scaling list's early stop: h264_hdrw_scaling_list), and a record the encoder fills writes a header its parser
+# reads back as that record. `make conformance-h264`'s rewrite section holds it on the JVT corpus: every SPS and slice
+# header bit for bit, every PPS too but the 28 of four vectors that stop a list early and the 16 with slice groups
+# (programs/h264-conformance.cyr's REWRITE mode).
+#
+# THE GUARANTEE IS CHECKED, NOT ASSUMED: each writer, having written, reads its bits back with the parser and compares
+# the record it gets with the one it was given (h264_sps_same, h264_pps_same, h264_sh_same: every field, and what the
+# pointers point at). A record the syntax cannot carry — a value past its field, a derived value that does not follow
+# from the coded ones, a field the syntax does not code holding anything but what the parser leaves there — reads back
+# as another record, and the writer refuses it with DR_ERR_BOUNDS (the bits stay in the writer: the caller discards
+# them). So for every record R a writer accepts, parsing what it wrote gives R back, and no range is checked twice: a
+# u(n) field is written in its low n bits, whatever it holds, and one it does not fit reads back as another value. What
+# is checked as it is written is what the writing itself relies on: a count a loop runs to, a pointer it follows.
+#
+# NOT WRITTEN (DR_ERR_UNSUPPORTED): a PPS with more than one slice group — its parser keeps the map type and its
+# change parameters, not run_length_minus1, top_left / bottom_right or slice_group_id, so the record cannot be written
+# back (FMO is out of drishti's scope, decode and encode). Everything else the parsers read is written: every profile's
+# SPS with its scaling lists, all three picture order count types, the whole VUI with both HRDs, the PPS's High tail,
+# and slice headers of every slice type, field or frame.
+#
+# FLAT module (no includes) — wiring in src/main.cyr, after src/h264_slice.cyr (the records and their parsers). Every
+# symbol carries the h264_ family prefix (h264_hdrw_* / h264_*_write / h264_*_same).
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 7.3.2.1.1, 7.3.2.1.1.1, 7.3.2.2, 7.3.2.11 (rbsp_trailing_bits), 7.3.3,
+# 7.3.3.1 - 7.3.3.3, E.1.1, E.1.2; the parsers' range checks (7.4.2.1.1, 7.4.2.2, 7.4.3) are the writers' by the
+# read-back. Cross-checks: x264 encoder/set.c x264_sps_write / x264_pps_write and encoder/encoder.c
+# x264_slice_header_write; openh264 codec/encoder/core/src/au_set.cpp WelsWriteSpsNal / WelsWritePpsSyntax and
+# svc_encode_slice / encoder_ext WriteSliceHeader; JM lencod/src/parset.c GenerateSeq_parameter_set_rbsp.
+
+# ================================================================
+# The ends of an RBSP, and the read-back's reader
+# ================================================================
+
+# rbsp_trailing_bits( ) (7.3.2.11): rbsp_stop_one_bit, then rbsp_alignment_zero_bit until byte aligned.
+fn h264_rbsp_trailing_write(bw): i64 {
+    dr_bw_put_bit(bw, 1);
+    dr_bw_flush(bw);   # zero bits to the next byte (none once the writer has failed)
+    return dr_bw_err(bw);
+}
+
+# A reader over what bw holds from bit `from` on (its bytes as they stand: the bits past the cursor in the last byte
+# are whatever they were), or 0 out of memory.
+fn h264_hdrw_reader(bw, from): i64 {
+    var first = from >> 3;
+    var br = dr_br_init(dr_bw_buf(bw) + first, dr_bw_bytes(bw) - first);
+    if (br == 0) { return 0; }
+    dr_br_skip(br, from & 7);
+    return br;
+}
+
+# ================================================================
+# Record comparison: every field, and what each pointer points at
+# ================================================================
+
+# 1 when the n i64 at a and b are equal.
+fn h264_hdrw_words_same(a, b, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load64(a + (i * 8)) != load64(b + (i * 8))) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# 1 when the n bytes at a and b are equal.
+fn h264_hdrw_bytes_same(a, b, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# 1 when two records of n bytes are equal word for word except at the pointer offsets in skip[ 0 .. nskip ) (i64).
+fn h264_hdrw_record_same(a, b, n, skip, nskip): i64 {
+    var off = 0;
+    while (off < n) {
+        var is_ptr = 0;
+        var k = 0;
+        while (k < nskip) {
+            if (load64(skip + (k * 8)) == off) { is_ptr = 1; }
+            k = k + 1;
+        }
+        if ((is_ptr == 0) && (load64(a + off) != load64(b + off))) { return 0; }
+        off = off + 8;
+    }
+    return 1;
+}
+# Two pointers to blocks of n bytes: both 0, or both blocks equal.
+fn h264_hdrw_ptr_same(pa, pb, n): i64 {
+    if ((pa == 0) || (pb == 0)) { return pa == pb; }
+    return h264_hdrw_bytes_same(pa, pb, n);
+}
+
+# 1 when SPS records a and b are the same SPS: every field, the offset_for_ref_frame values, the scaling lists and the
+# HRDs.
+fn h264_sps_same(a, b): i64 {
+    var skip[32];   # 32 bytes: the four pointer offsets (i64)
+    store64(&skip, 256);
+    store64(&skip + 8, 272);
+    store64(&skip + 16, 552);
+    store64(&skip + 24, 560);
+    if (h264_hdrw_record_same(a, b, H264_SPS_SIZE, &skip, 4) == 0) { return 0; }
+    var n = h264_sps_poc_cycle_length(a);   # (equal in both: compared above)
+    if ((n > 0) && ((load64(a + 256) == 0) || (load64(b + 256) == 0))) { return 0; }
+    if ((n > 0) && (h264_hdrw_words_same(load64(a + 256), load64(b + 256), n) == 0)) { return 0; }
+    if (h264_hdrw_ptr_same(h264_sps_scaling(a), h264_sps_scaling(b), H264_SCALING_SIZE) == 0) { return 0; }
+    if (h264_hdrw_ptr_same(h264_sps_nal_hrd(a), h264_sps_nal_hrd(b), H264_HRD_SIZE) == 0) { return 0; }
+    return h264_hdrw_ptr_same(h264_sps_vcl_hrd(a), h264_sps_vcl_hrd(b), H264_HRD_SIZE);
+}
+
+# 1 when PPS records a and b are the same PPS: every field and the scaling lists.
+fn h264_pps_same(a, b): i64 {
+    var skip[8];   # 8 bytes: the scaling pointer's offset (i64)
+    store64(&skip, 136);
+    if (h264_hdrw_record_same(a, b, H264_PPS_SIZE, &skip, 1) == 0) { return 0; }
+    return h264_hdrw_ptr_same(h264_pps_scaling(a), h264_pps_scaling(b), H264_SCALING_SIZE);
+}
+
+# 1 when the pred_weight_table entries of lists 0 .. nlists - 1 (n0, n1 entries) and both denominators agree.
+fn h264_hdrw_pwt_same(a, b, n0, n1, nlists): i64 {
+    if ((load64(a) != load64(b)) || (load64(a + 8) != load64(b + 8))) { return 0; }
+    var list = 0;
+    while (list < nlists) {
+        var n = n0;
+        if (list == 1) { n = n1; }
+        var off = 16 + (list * 32 * 64);
+        if (h264_hdrw_words_same(a + off, b + off, n * 8) == 0) { return 0; }
+        list = list + 1;
+    }
+    return 1;
+}
+
+# 1 when slice header records a and b are the same header: every field but the slice data's bit offset (where the
+# header ended in the bits it was read from), each list's modifications, the weight table's entries the slice uses,
+# and the marking operations.
+fn h264_sh_same(a, b): i64 {
+    var skip[32];   # 32 bytes: the pointer offsets and the data offset (i64)
+    store64(&skip, 176);
+    store64(&skip + 8, 184);
+    store64(&skip + 16, 224);
+    store64(&skip + 24, 312);
+    if (h264_hdrw_record_same(a, b, H264_SH_SIZE, &skip, 4) == 0) { return 0; }
+    var list = 0;
+    while (list < 2) {
+        var n = h264_sh_rplm_count(a, list);
+        if (n > 0) {
+            if ((load64(a + 176) == 0) || (load64(b + 176) == 0)) { return 0; }
+            var off = list * H264_SH_MAX_RPLM * 16;
+            if (h264_hdrw_words_same(load64(a + 176) + off, load64(b + 176) + off, n * 2) == 0) { return 0; }
+        }
+        list = list + 1;
+    }
+    var pa = h264_sh_pwt(a);
+    var pb = h264_sh_pwt(b);
+    if ((pa == 0) || (pb == 0)) {
+        if (pa != pb) { return 0; }
+    } else {
+        var nl = 1;
+        if (h264_sh_type(a) == H264_SLICE_B) { nl = 2; }
+        if (h264_hdrw_pwt_same(pa, pb, h264_sh_num_ref_l0_minus1(a) + 1, h264_sh_num_ref_l1_minus1(a) + 1, nl) == 0) {
+            return 0;
+        }
+    }
+    var m = h264_sh_mmco_count(a);
+    if (m > 0) {
+        if ((load64(a + 224) == 0) || (load64(b + 224) == 0)) { return 0; }
+        if (h264_hdrw_words_same(load64(a + 224), load64(b + 224), m * 4) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# ================================================================
+# seq_parameter_set_rbsp( ) — 7.3.2.1.1, E.1.1, E.1.2
+# ================================================================
+
+# One scaling_list( ) (7.3.2.1.1.1) of `size` entries (16 or 64, bytes in the coded order at src), or its
+# useDefaultScalingMatrixFlag when use_default (delta_scale -8 at j 0: nextScale 0). Every entry is coded, as its
+# delta from the last, wrapped into [-128, 127], as JM's encoder codes it. The syntax also lets a delta making
+# nextScale 0 stand for a run of one value to the end (four FRExt vectors of the JVT corpus use it): the record is the
+# same, and does not say which. An entry of 0 is no list's (nextScale 0 repeats the last).
+fn h264_hdrw_scaling_list(bw, src, size, use_default): i64 {
+    if (use_default) { return dr_se_write(bw, 0 - 8); }
+    var last_scale = 8;
+    var j = 0;
+    while (j < size) {
+        var v = load8(src + j);
+        if (v == 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+        dr_se_write(bw, (((v - last_scale) + 128) & 255) - 128);
+        last_scale = v;
+        j = j + 1;
+    }
+    return dr_bw_err(bw);
+}
+
+# The n scaling lists of an H264Scaling, each with its *_list_present_flag.
+fn h264_hdrw_scaling_lists(bw, sc, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var present = (h264_scaling_present_mask(sc) >> i) & 1;
+        dr_bw_put_bit(bw, present);
+        if (present) {
+            var dflt = (h264_scaling_default_mask(sc) >> i) & 1;
+            if (i < 6) {
+                h264_hdrw_scaling_list(bw, sc + 16 + (i * 16), 16, dflt);
+            } else {
+                h264_hdrw_scaling_list(bw, sc + 112 + ((i - 6) * 64), 64, dflt);
+            }
+        }
+        i = i + 1;
+    }
+    return dr_bw_err(bw);
+}
+
+# hrd_parameters( ) — E.1.2, from an H264Hrd.
+fn h264_hdrw_hrd(bw, hrd): i64 {
+    var n = load64(hrd);
+    if ((n < 0) || (n > 31)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+    dr_ue_write(bw, n);
+    dr_bw_put_bits(bw, load64(hrd + 8), 4);
+    dr_bw_put_bits(bw, load64(hrd + 16), 4);
+    var i = 0;
+    while (i <= n) {
+        var ent = hrd + 56 + (i * 24);
+        dr_ue_write(bw, load64(ent));
+        dr_ue_write(bw, load64(ent + 8));
+        dr_bw_put_bit(bw, load64(ent + 16));
+        i = i + 1;
+    }
+    dr_bw_put_bits(bw, load64(hrd + 24), 5);
+    dr_bw_put_bits(bw, load64(hrd + 32), 5);
+    dr_bw_put_bits(bw, load64(hrd + 40), 5);
+    dr_bw_put_bits(bw, load64(hrd + 48), 5);
+    return dr_bw_err(bw);
+}
+
+# vui_parameters( ) — E.1.1, from the SPS record's VUI fields.
+fn h264_hdrw_vui(bw, sps): i64 {
+    var ar = load64(sps + 424);
+    dr_bw_put_bit(bw, ar);
+    if (ar) {
+        var idc = h264_sps_aspect_ratio_idc(sps);
+        dr_bw_put_bits(bw, idc, 8);
+        if (idc == 255) {
+            dr_bw_put_bits(bw, h264_sps_sar_width(sps), 16);
+            dr_bw_put_bits(bw, h264_sps_sar_height(sps), 16);
+        }
+    }
+    var ov = load64(sps + 432);
+    dr_bw_put_bit(bw, ov);
+    if (ov) { dr_bw_put_bit(bw, load64(sps + 440)); }
+    var vs = load64(sps + 448);
+    dr_bw_put_bit(bw, vs);
+    if (vs) {
+        dr_bw_put_bits(bw, load64(sps + 456), 3);
+        dr_bw_put_bit(bw, h264_sps_video_full_range(sps));
+        var cd = load64(sps + 464);
+        dr_bw_put_bit(bw, cd);
+        if (cd) {
+            dr_bw_put_bits(bw, h264_sps_colour_primaries(sps), 8);
+            dr_bw_put_bits(bw, h264_sps_transfer_characteristics(sps), 8);
+            dr_bw_put_bits(bw, h264_sps_matrix_coefficients(sps), 8);
+        }
+    }
+    var cl = load64(sps + 472);
+    dr_bw_put_bit(bw, cl);
+    if (cl) {
+        dr_ue_write(bw, load64(sps + 480));
+        dr_ue_write(bw, load64(sps + 488));
+    }
+    var timing = h264_sps_timing_info_flag(sps);
+    dr_bw_put_bit(bw, timing);
+    if (timing) {
+        dr_bw_put_bits(bw, h264_sps_num_units_in_tick(sps), 32);
+        dr_bw_put_bits(bw, h264_sps_time_scale(sps), 32);
+        dr_bw_put_bit(bw, h264_sps_fixed_frame_rate(sps));
+    }
+    var nal_hrd = h264_sps_nal_hrd_flag(sps);
+    dr_bw_put_bit(bw, nal_hrd);
+    if (nal_hrd) {
+        if (h264_sps_nal_hrd(sps) == 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+        h264_hdrw_hrd(bw, h264_sps_nal_hrd(sps));
+    }
+    var vcl_hrd = h264_sps_vcl_hrd_flag(sps);
+    dr_bw_put_bit(bw, vcl_hrd);
+    if (vcl_hrd) {
+        if (h264_sps_vcl_hrd(sps) == 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+        h264_hdrw_hrd(bw, h264_sps_vcl_hrd(sps));
+    }
+    if (nal_hrd || vcl_hrd) { dr_bw_put_bit(bw, load64(sps + 496)); }
+    dr_bw_put_bit(bw, h264_sps_pic_struct_present(sps));
+    var restrict = h264_sps_bitstream_restriction(sps);
+    dr_bw_put_bit(bw, restrict);
+    if (restrict) {
+        dr_bw_put_bit(bw, load64(sps + 504));
+        dr_ue_write(bw, load64(sps + 512));
+        dr_ue_write(bw, load64(sps + 520));
+        dr_ue_write(bw, load64(sps + 528));
+        dr_ue_write(bw, load64(sps + 536));
+        dr_ue_write(bw, h264_sps_max_num_reorder_frames(sps));
+        dr_ue_write(bw, h264_sps_max_dec_frame_buffering(sps));
+    }
+    return dr_bw_err(bw);
+}
+
+# seq_parameter_set_data( ) — 7.3.2.1.1, the elements alone.
+fn h264_hdrw_sps_data(bw, sps): i64 {
+    var profile = h264_sps_profile_idc(sps);
+    dr_bw_put_bits(bw, profile, 8);
+    var cf = h264_sps_constraint_flags(sps);
+    var i = 0;
+    while (i < 6) { dr_bw_put_bit(bw, (cf >> i) & 1); i = i + 1; }   # constraint_set0_flag .. constraint_set5_flag
+    dr_bw_put_bits(bw, load64(sps + 544), 2);                        # reserved_zero_2bits, as the record holds them
+    dr_bw_put_bits(bw, h264_sps_level_idc(sps), 8);
+    dr_ue_write(bw, h264_sps_id(sps));
+    if (h264_ps_is_high_profile(profile)) {
+        var cfi = h264_sps_chroma_format_idc(sps);
+        dr_ue_write(bw, cfi);
+        if (cfi == 3) { dr_bw_put_bit(bw, h264_sps_separate_colour_plane(sps)); }
+        dr_ue_write(bw, h264_sps_bit_depth_luma_minus8(sps));
+        dr_ue_write(bw, h264_sps_bit_depth_chroma_minus8(sps));
+        dr_bw_put_bit(bw, h264_sps_qpprime_flag(sps));
+        var smf = h264_sps_scaling_matrix_flag(sps);
+        dr_bw_put_bit(bw, smf);
+        if (smf) {
+            if (h264_sps_scaling(sps) == 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+            var n = 8;
+            if (cfi == 3) { n = 12; }
+            h264_hdrw_scaling_lists(bw, h264_sps_scaling(sps), n);
+        }
+    }
+    dr_ue_write(bw, h264_sps_log2_max_frame_num_minus4(sps));
+    var poc = h264_sps_pic_order_cnt_type(sps);
+    dr_ue_write(bw, poc);
+    if (poc == 0) { dr_ue_write(bw, h264_sps_log2_max_poc_lsb_minus4(sps)); }
+    if (poc == 1) {
+        dr_bw_put_bit(bw, h264_sps_delta_poc_always_zero(sps));
+        dr_se_write(bw, h264_sps_offset_for_non_ref_pic(sps));
+        dr_se_write(bw, h264_sps_offset_for_top_to_bottom_field(sps));
+        var nc = h264_sps_poc_cycle_length(sps);
+        dr_ue_write(bw, nc);
+        if ((nc > 0) && (load64(sps + 256) == 0)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+        i = 0;
+        while ((i < nc) && (i < 255)) {   # (a longer cycle is refused: the count reads back, or not at all)
+            dr_se_write(bw, h264_sps_offset_for_ref_frame(sps, i));
+            i = i + 1;
+        }
+    }
+    dr_ue_write(bw, h264_sps_max_num_ref_frames(sps));
+    dr_bw_put_bit(bw, h264_sps_gaps_flag(sps));
+    dr_ue_write(bw, h264_sps_pic_width_in_mbs_minus1(sps));
+    dr_ue_write(bw, h264_sps_pic_height_in_map_units_minus1(sps));
+    var fmo = h264_sps_frame_mbs_only(sps);
+    dr_bw_put_bit(bw, fmo);
+    if (fmo == 0) { dr_bw_put_bit(bw, h264_sps_mbaff(sps)); }
+    dr_bw_put_bit(bw, h264_sps_direct_8x8(sps));
+    var crop = h264_sps_cropping_flag(sps);
+    dr_bw_put_bit(bw, crop);
+    if (crop) {
+        dr_ue_write(bw, h264_sps_crop_left(sps));
+        dr_ue_write(bw, h264_sps_crop_right(sps));
+        dr_ue_write(bw, h264_sps_crop_top(sps));
+        dr_ue_write(bw, h264_sps_crop_bottom(sps));
+    }
+    var vui = h264_sps_vui_flag(sps);
+    dr_bw_put_bit(bw, vui);
+    if (vui) { h264_hdrw_vui(bw, sps); }
+    return dr_bw_err(bw);
+}
+
+# Write the SPS record as a whole seq_parameter_set_rbsp( ) (its data, then rbsp_trailing_bits) at bw, which must be
+# byte aligned (DR_ERR_BOUNDS otherwise: an RBSP begins at a byte). Returns DR_OK; DR_ERR_BOUNDS for a record its
+# parser would not read back (above); the writer's errors (DR_ERR_BAD_VLC, DR_ERR_OVERSIZE, DR_ERR_OOM). On an error
+# the writer's sticky error is set.
+fn h264_sps_write(bw, sps): i64 {
+    if (dr_bw_err(bw) != DR_OK) { return dr_bw_err(bw); }
+    var from = dr_bw_bit_pos(bw);
+    if ((from & 7) != 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+    h264_hdrw_sps_data(bw, sps);
+    h264_rbsp_trailing_write(bw);
+    if (dr_bw_err(bw) != DR_OK) { return dr_bw_err(bw); }
+    var tr = H264_TR_ON;   # the read-back is no element of any stream: never traced
+    H264_TR_ON = 0;
+    var e = 0;
+    var back = h264_sps_parse(dr_bw_buf(bw) + (from >> 3), dr_bw_bytes(bw) - (from >> 3), &e);
+    H264_TR_ON = tr;
+    if (back == 0) {
+        if (e == DR_ERR_OOM) { return dr_bw_set_err(bw, DR_ERR_OOM); }
+        return dr_bw_set_err(bw, DR_ERR_BOUNDS);
+    }
+    if (h264_sps_same(sps, back) == 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+    return DR_OK;
+}
+
+# ================================================================
+# pic_parameter_set_rbsp( ) — 7.3.2.2
+# ================================================================
+
+# Write the PPS record as a whole pic_parameter_set_rbsp( ) at bw (byte aligned), read back against `sps` — the SPS it
+# names, as its parser is given it (0: none, the tail's lists then counted for 4:2:0). Returns DR_OK; DR_ERR_UNSUPPORTED
+# for more than one slice group (the header); DR_ERR_BOUNDS for a record its parser would not read back; the writer's
+# errors.
+fn h264_pps_write(bw, pps, sps): i64 {
+    if (dr_bw_err(bw) != DR_OK) { return dr_bw_err(bw); }
+    var from = dr_bw_bit_pos(bw);
+    if ((from & 7) != 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+    if (h264_pps_num_slice_groups_minus1(pps) != 0) { return dr_bw_set_err(bw, DR_ERR_UNSUPPORTED); }
+    dr_ue_write(bw, h264_pps_id(pps));
+    dr_ue_write(bw, h264_pps_sps_id(pps));
+    dr_bw_put_bit(bw, h264_pps_entropy_coding_mode(pps));
+    dr_bw_put_bit(bw, h264_pps_bottom_field_poc_flag(pps));
+    dr_ue_write(bw, 0);                                     # num_slice_groups_minus1
+    dr_ue_write(bw, h264_pps_ref_idx_l0_default_minus1(pps));
+    dr_ue_write(bw, h264_pps_ref_idx_l1_default_minus1(pps));
+    dr_bw_put_bit(bw, h264_pps_weighted_pred_flag(pps));
+    dr_bw_put_bits(bw, h264_pps_weighted_bipred_idc(pps), 2);
+    dr_se_write(bw, h264_pps_init_qp_minus26(pps));
+    dr_se_write(bw, h264_pps_init_qs_minus26(pps));
+    dr_se_write(bw, h264_pps_chroma_qp_index_offset(pps));
+    dr_bw_put_bit(bw, h264_pps_deblocking_flag(pps));
+    dr_bw_put_bit(bw, h264_pps_constrained_intra_pred(pps));
+    dr_bw_put_bit(bw, h264_pps_redundant_pic_cnt_flag(pps));
+    if (h264_pps_tail_present(pps)) {
+        var t8 = h264_pps_transform_8x8_mode(pps);
+        dr_bw_put_bit(bw, t8);
+        var psm = h264_pps_scaling_matrix_flag(pps);
+        dr_bw_put_bit(bw, psm);
+        if ((t8 != 0) && (t8 != 1)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }   # (it counts the lists below)
+        if (psm) {
+            if (h264_pps_scaling(pps) == 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+            var n8 = 2;
+            if ((sps != 0) && (h264_sps_chroma_format_idc(sps) == 3)) { n8 = 6; }
+            h264_hdrw_scaling_lists(bw, h264_pps_scaling(pps), 6 + (n8 * t8));
+        }
+        dr_se_write(bw, h264_pps_second_chroma_qp_index_offset(pps));
+    }
+    h264_rbsp_trailing_write(bw);
+    if (dr_bw_err(bw) != DR_OK) { return dr_bw_err(bw); }
+    var tr = H264_TR_ON;
+    H264_TR_ON = 0;
+    var e = 0;
+    var back = h264_pps_parse(dr_bw_buf(bw) + (from >> 3), dr_bw_bytes(bw) - (from >> 3), sps, &e);
+    H264_TR_ON = tr;
+    if (back == 0) {
+        if (e == DR_ERR_OOM) { return dr_bw_set_err(bw, DR_ERR_OOM); }
+        return dr_bw_set_err(bw, DR_ERR_BOUNDS);
+    }
+    if (h264_pps_same(pps, back) == 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+    return DR_OK;
+}
+
+# ================================================================
+# slice_header( ) — 7.3.3, 7.3.3.1 - 7.3.3.3
+# ================================================================
+
+# ref_pic_list_modification( ) entries of one list (7.3.3.1), then the terminating 3.
+fn h264_hdrw_rplm(bw, sh, list): i64 {
+    var n = h264_sh_rplm_count(sh, list);
+    if ((n < 0) || (n > H264_SH_MAX_RPLM)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+    if ((n > 0) && (load64(sh + 176) == 0)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+    var k = 0;
+    while (k < n) {
+        var idc = h264_sh_rplm_idc(sh, list, k);
+        if ((idc < 0) || (idc > 2)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+        dr_ue_write(bw, idc);
+        dr_ue_write(bw, h264_sh_rplm_value(sh, list, k));
+        k = k + 1;
+    }
+    return dr_ue_write(bw, 3);
+}
+
+# One list of pred_weight_table( ) (7.3.3.2): nref entries of the H264Pwt.
+fn h264_hdrw_pwt_list(bw, pwt, list, nref, chroma): i64 {
+    var i = 0;
+    while (i < nref) {
+        var ent = pwt + 16 + (((list * 32) + i) * 64);
+        var lf = load64(ent);
+        dr_bw_put_bit(bw, lf);
+        if (lf) {
+            dr_se_write(bw, load64(ent + 8));
+            dr_se_write(bw, load64(ent + 16));
+        }
+        if (chroma) {
+            var cf = load64(ent + 24);
+            dr_bw_put_bit(bw, cf);
+            if (cf) {
+                dr_se_write(bw, load64(ent + 32));
+                dr_se_write(bw, load64(ent + 40));
+                dr_se_write(bw, load64(ent + 48));
+                dr_se_write(bw, load64(ent + 56));
+            }
+        }
+        i = i + 1;
+    }
+    return dr_bw_err(bw);
+}
+
+# dec_ref_pic_marking( ) (7.3.3.3).
+fn h264_hdrw_marking(bw, sh, idr): i64 {
+    if (idr) {
+        dr_bw_put_bit(bw, h264_sh_no_output_of_prior_pics(sh));
+        return dr_bw_put_bit(bw, h264_sh_long_term_reference(sh));
+    }
+    var adaptive = h264_sh_adaptive_marking(sh);
+    dr_bw_put_bit(bw, adaptive);
+    if (adaptive == 0) { return dr_bw_err(bw); }
+    var n = h264_sh_mmco_count(sh);
+    if ((n < 0) || (n > H264_SH_MAX_MMCO)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+    if ((n > 0) && (load64(sh + 224) == 0)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+    var k = 0;
+    while (k < n) {
+        var op = h264_sh_mmco(sh, k, 0);
+        if ((op < 1) || (op > 6)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+        dr_ue_write(bw, op);
+        if ((op == 1) || (op == 3)) { dr_ue_write(bw, h264_sh_mmco(sh, k, 1)); }
+        if (op == 2) { dr_ue_write(bw, h264_sh_mmco(sh, k, 2)); }
+        if ((op == 3) || (op == 6) || (op == 4)) { dr_ue_write(bw, h264_sh_mmco(sh, k, 3)); }
+        k = k + 1;
+    }
+    return dr_ue_write(bw, 0);
+}
+
+# Write the slice header record at bw (anywhere: a slice header follows the NAL header byte, slice data follows it),
+# against the parameter sets in `st` (the PPS the record names and its SPS, as the parser looks them up). The NAL
+# unit's nal_unit_type and nal_ref_idc are the record's (+296). Returns DR_OK; H264_ERR_MISSING_PS when `st` lacks the
+# PPS or its SPS; DR_ERR_BOUNDS for a record its parser would not read back; the writer's errors. The record's slice
+# data offset (+312) is where the parser would leave the reader, so it is no field here.
+fn h264_slice_header_write(bw, sh, st): i64 {
+    if (dr_bw_err(bw) != DR_OK) { return dr_bw_err(bw); }
+    var from = dr_bw_bit_pos(bw);
+    var pps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
+    if (pps == 0) { return dr_bw_set_err(bw, H264_ERR_MISSING_PS); }
+    var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
+    if (sps == 0) { return dr_bw_set_err(bw, H264_ERR_MISSING_PS); }
+    var ntype = h264_sh_nal_type(sh);
+    var ref_idc = h264_sh_nal_ref_idc(sh);
+    var idr = ntype == H264_NAL_IDR;
+    var cls = h264_sh_type(sh);
+    dr_ue_write(bw, h264_sh_first_mb(sh));
+    dr_ue_write(bw, h264_sh_slice_type(sh));
+    dr_ue_write(bw, h264_sh_pps_id(sh));
+    if (h264_sps_separate_colour_plane(sps)) { dr_bw_put_bits(bw, h264_sh_colour_plane_id(sh), 2); }
+    dr_bw_put_bits(bw, h264_sh_frame_num(sh), h264_sps_log2_max_frame_num_minus4(sps) + 4);
+    var field = 0;
+    if (h264_sps_frame_mbs_only(sps) == 0) {
+        field = h264_sh_field_pic(sh);
+        dr_bw_put_bit(bw, field);
+        if (field) { dr_bw_put_bit(bw, h264_sh_bottom_field(sh)); }
+    }
+    if (idr) { dr_ue_write(bw, h264_sh_idr_pic_id(sh)); }
+    var poc = h264_sps_pic_order_cnt_type(sps);
+    var bfp = h264_pps_bottom_field_poc_flag(pps);
+    if (poc == 0) {
+        dr_bw_put_bits(bw, h264_sh_poc_lsb(sh), h264_sps_log2_max_poc_lsb_minus4(sps) + 4);
+        if ((bfp != 0) && (field == 0)) { dr_se_write(bw, h264_sh_delta_poc_bottom(sh)); }
+    }
+    if ((poc == 1) && (h264_sps_delta_poc_always_zero(sps) == 0)) {
+        dr_se_write(bw, h264_sh_delta_poc0(sh));
+        if ((bfp != 0) && (field == 0)) { dr_se_write(bw, h264_sh_delta_poc1(sh)); }
+    }
+    if (h264_pps_redundant_pic_cnt_flag(pps)) { dr_ue_write(bw, h264_sh_redundant_pic_cnt(sh)); }
+    if (cls == H264_SLICE_B) { dr_bw_put_bit(bw, h264_sh_direct_spatial(sh)); }
+    if ((cls == H264_SLICE_P) || (cls == H264_SLICE_SP) || (cls == H264_SLICE_B)) {
+        var ovr = h264_sh_override_flag(sh);
+        dr_bw_put_bit(bw, ovr);
+        if (ovr) {
+            dr_ue_write(bw, h264_sh_num_ref_l0_minus1(sh));
+            if (cls == H264_SLICE_B) { dr_ue_write(bw, h264_sh_num_ref_l1_minus1(sh)); }
+        }
+    }
+    if ((cls != H264_SLICE_I) && (cls != H264_SLICE_SI)) {
+        var f0 = h264_sh_rplm_flag(sh, 0);
+        dr_bw_put_bit(bw, f0);
+        if (f0) { h264_hdrw_rplm(bw, sh, 0); }
+        if (cls == H264_SLICE_B) {
+            var f1 = h264_sh_rplm_flag(sh, 1);
+            dr_bw_put_bit(bw, f1);
+            if (f1) { h264_hdrw_rplm(bw, sh, 1); }
+        }
+    }
+    var wp = 0;
+    if ((h264_pps_weighted_pred_flag(pps) != 0) && ((cls == H264_SLICE_P) || (cls == H264_SLICE_SP))) { wp = 1; }
+    if ((h264_pps_weighted_bipred_idc(pps) == 1) && (cls == H264_SLICE_B)) { wp = 1; }
+    var pwt = h264_sh_pwt(sh);
+    if (wp) {
+        if (pwt == 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+        var chroma = h264_sps_chroma_array_type(sps) != 0;
+        dr_ue_write(bw, h264_pwt_luma_denom(pwt));
+        if (chroma) { dr_ue_write(bw, h264_pwt_chroma_denom(pwt)); }
+        var n0 = h264_sh_num_ref_l0_minus1(sh) + 1;
+        var n1 = h264_sh_num_ref_l1_minus1(sh) + 1;
+        if ((n0 < 1) || (n0 > 32) || (n1 < 1) || (n1 > 32)) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+        h264_hdrw_pwt_list(bw, pwt, 0, n0, chroma);
+        if (cls == H264_SLICE_B) { h264_hdrw_pwt_list(bw, pwt, 1, n1, chroma); }
+    }
+    if (ref_idc != 0) { h264_hdrw_marking(bw, sh, idr); }
+    if ((h264_pps_entropy_coding_mode(pps) != 0) && (cls != H264_SLICE_I) && (cls != H264_SLICE_SI)) {
+        dr_ue_write(bw, h264_sh_cabac_init_idc(sh));
+    }
+    dr_se_write(bw, h264_sh_qp_delta(sh));
+    if ((cls == H264_SLICE_SP) || (cls == H264_SLICE_SI)) {
+        if (cls == H264_SLICE_SP) { dr_bw_put_bit(bw, h264_sh_sp_for_switch(sh)); }
+        dr_se_write(bw, h264_sh_qs_delta(sh));
+    }
+    if (h264_pps_deblocking_flag(pps)) {
+        var idc = h264_sh_disable_deblock(sh);
+        dr_ue_write(bw, idc);
+        if (idc != 1) {
+            dr_se_write(bw, h264_sh_alpha_offset_div2(sh));
+            dr_se_write(bw, h264_sh_beta_offset_div2(sh));
+        }
+    }
+    var mt = h264_pps_slice_group_map_type(pps);
+    if ((h264_pps_num_slice_groups_minus1(pps) > 0) && (mt >= 3) && (mt <= 5)) {
+        var units = (h264_sps_pic_width_in_mbs_minus1(sps) + 1) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1);
+        var rate = h264_pps_slice_group_change_rate_minus1(pps) + 1;
+        var b = 0;
+        while (((1 << b) * rate) < (units + rate)) { b = b + 1; }
+        dr_bw_put_bits(bw, h264_sh_change_cycle(sh), b);
+    }
+    if (dr_bw_err(bw) != DR_OK) { return dr_bw_err(bw); }
+    return h264_hdrw_sh_check(bw, sh, st, from, pwt, wp);
+}
+
+# The slice header's read-back: the parser over the bits written from `from`, its record compared with sh. The weight
+# table is the parser's one kept table (src/h264_slice.cyr): the parse rewrites it, so it is kept aside and put back.
+fn h264_hdrw_sh_check(bw, sh, st, from, pwt, wp): i64 {
+    var saved = 0;
+    if (wp) {
+        saved = dr_alloc(H264_PWT_SIZE);
+        if (saved == 0) { return dr_bw_set_err(bw, DR_ERR_OOM); }
+        dr_copy(saved, pwt, H264_PWT_SIZE);
+    }
+    var br = h264_hdrw_reader(bw, from);
+    if (br == 0) { return dr_bw_set_err(bw, DR_ERR_OOM); }
+    var tr = H264_TR_ON;
+    H264_TR_ON = 0;
+    var e = 0;
+    var back = h264_slice_header_parse(br, h264_sh_nal_type(sh), h264_sh_nal_ref_idc(sh), st, &e);
+    H264_TR_ON = tr;
+    var same = 0;
+    if (back != 0) {
+        if (wp) {
+            # the parse's table (h264_sh_pwt( back ), the kept one) against the caller's, kept aside
+            if (h264_sh_pwt(back) != 0) {
+                var nl = 1;
+                if (h264_sh_type(sh) == H264_SLICE_B) { nl = 2; }
+                same = h264_hdrw_pwt_same(saved, h264_sh_pwt(back), h264_sh_num_ref_l0_minus1(sh) + 1,
+                  h264_sh_num_ref_l1_minus1(sh) + 1, nl);
+            }
+            store64(back + 184, 0);
+            var mine = load64(sh + 184);
+            store64(sh + 184, 0);
+            if (same) { same = h264_sh_same(sh, back); }
+            store64(sh + 184, mine);
+        } else {
+            same = h264_sh_same(sh, back);
+        }
+    }
+    if (wp) { dr_copy(pwt, saved, H264_PWT_SIZE); }
+    if (back == 0) {
+        if (e == DR_ERR_OOM) { return dr_bw_set_err(bw, DR_ERR_OOM); }
+        return dr_bw_set_err(bw, DR_ERR_BOUNDS);
+    }
+    # ...and the parser ended where the writer did: a bit too many would pass for slice data (its offset counts from the
+    # byte the header begins in)
+    if (h264_sh_data_bit_offset(back) != (dr_bw_bit_pos(bw) - (from & (0 - 8)))) { same = 0; }
+    if (same == 0) { return dr_bw_set_err(bw, DR_ERR_BOUNDS); }
+    return DR_OK;
+}

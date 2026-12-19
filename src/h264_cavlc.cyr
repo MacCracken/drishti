@@ -31,11 +31,19 @@
 # block is DR_ERR_TRUNCATED. Known answers: scripts/refs/h264_cavlc_ref.py
 # --answers, asserted by tests/h264_cavlc.tcyr.
 #
+# THE WRITER (0.9.4, the encode lane): h264_cavlc_block_write codes one block, the exact inverse of h264_cavlc_block,
+# from the same tables looked up by value (the index +32 below). Every level the parser accepts has exactly one
+# coding (9.2.2.1's level_prefix and level_suffix follow from the level and suffixLength), so the writer makes no
+# choice; `make conformance-h264`'s rewrite section holds it to every CAVLC I slice of the JVT corpus, bit for bit.
+#
 # H264CavlcTables (heap, built once, kept): +0 the entries (H264_CAVLC_MAX
 # i64), +8 the table index (38 x (start, count), i64), +16 the entry count,
-# +24 the 48 coded_block_pattern values (Intra | Inter << 8, i64). Two kept
-# 16-entry i64 scratch arrays hold one block's levels and runs (one block is
-# read at a time).
+# +24 the 48 coded_block_pattern values (Intra | Inter << 8, i64), +32 the
+# tables by value (the writer's: table id * H264_CAVLC_VALS + value -> code |
+# (length << 20), i64, 0 for a value the table does not code), +40 the
+# codeNum of each coded_block_pattern (Intra at cbp, Inter at 48 + cbp,
+# i64). Two kept 16-entry i64 scratch arrays hold one block's levels and
+# runs (one block is read or written at a time).
 
 enum H264CavlcConst {
     H264_CAVLC_MAX     = 600;   # entries (the tables hold 513)
@@ -44,6 +52,7 @@ enum H264CavlcConst {
     H264_CAVLC_TZ22    = 20;    # + tzVlcIndex: chroma DC 2x2
     H264_CAVLC_TZ24    = 23;    # + tzVlcIndex: chroma DC 2x4
     H264_CAVLC_RUN     = 30;    # + Min( zerosLeft, 7 ): run_before
+    H264_CAVLC_VALS    = 68;    # values a table can hold: coeff_token's TotalCoeff * 4 + TrailingOnes, at most 67
     H264_CAVLC_LEVEL_MIN = -32768;
     H264_CAVLC_LEVEL_MAX = 32767;
 }
@@ -319,14 +328,18 @@ fn h264_cavlc_fill(): i64 {
 # call tries again).
 fn h264_cavlc_init(): i64 {
     if (H264_CAVLC_T != 0) { return DR_OK; }
-    var t = dr_alloc_keep(32);
+    var t = dr_alloc_keep(48);
     if (t == 0) { return DR_ERR_OOM; }
     var ents = dr_alloc_keep(H264_CAVLC_MAX * 8);
     var idx = dr_alloc_keep(H264_CAVLC_TABLES * 16);
     var cbp = dr_alloc_keep(48 * 8);
     var lv = dr_alloc_keep(16 * 8);
     var rv = dr_alloc_keep(16 * 8);
-    if ((ents == 0) || (idx == 0) || (cbp == 0) || (lv == 0) || (rv == 0)) { return DR_ERR_OOM; }
+    var byval = dr_alloc_keep(H264_CAVLC_TABLES * H264_CAVLC_VALS * 8);
+    var cbpn = dr_alloc_keep(96 * 8);
+    if ((ents == 0) || (idx == 0) || (cbp == 0) || (lv == 0) || (rv == 0) || (byval == 0) || (cbpn == 0)) {
+        return DR_ERR_OOM;
+    }
     H264_CAVLC_LEVELS = lv;
     H264_CAVLC_RUNS = rv;
     dr_fill(idx, 0, H264_CAVLC_TABLES * 16);
@@ -334,10 +347,38 @@ fn h264_cavlc_init(): i64 {
     store64(t + 8, idx);
     store64(t + 16, 0);
     store64(t + 24, cbp);
+    store64(t + 32, byval);
+    store64(t + 40, cbpn);
     H264_CAVLC_BUILD = t;
     h264_cavlc_fill();
     H264_CAVLC_T = t;
+    h264_cavlc_by_value(t);
     return DR_OK;
+}
+
+# The writer's tables: each table's entries filed by value, and the codeNum of each coded_block_pattern (Table 9-4(a)
+# is a permutation of 0..47 in either column: h264_cavlc_ref.py).
+fn h264_cavlc_by_value(t): i64 {
+    var byval = load64(t + 32);
+    dr_fill(byval, 0, H264_CAVLC_TABLES * H264_CAVLC_VALS * 8);
+    var id = 0;
+    while (id < H264_CAVLC_TABLES) {
+        var i = h264_cavlc_start(id);
+        var last = i + h264_cavlc_count(id);
+        while (i < last) {
+            var e = h264_cavlc_entry(i);
+            store64(byval + (((id * H264_CAVLC_VALS) + (e >> 32)) * 8), e & 4294967295);
+            i = i + 1;
+        }
+        id = id + 1;
+    }
+    var k = 0;
+    while (k < 48) {
+        store64(load64(t + 40) + (h264_cavlc_cbp_of(k, 1) * 8), k);
+        store64(load64(t + 40) + ((48 + h264_cavlc_cbp_of(k, 0)) * 8), k);
+        k = k + 1;
+    }
+    return 0;
 }
 
 # Table `id`'s first entry index and its entry count.
@@ -520,4 +561,148 @@ fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
         i = i - 1;
     }
     return DR_OK;
+}
+
+# ================================================================
+# The writer (0.9.4)
+# ================================================================
+
+# The codeword of `value` in table `id`: code | (length << 20), or 0 when the table codes no such value.
+fn h264_cavlc_code_of(id, value): i64 {
+    if ((value < 0) || (value >= H264_CAVLC_VALS)) { return 0; }
+    return load64(load64(H264_CAVLC_T + 32) + (((id * H264_CAVLC_VALS) + value) * 8));
+}
+# The codeNum of a coded_block_pattern value (CodedBlockPatternChroma * 16 + CodedBlockPatternLuma) as me(v) codes it
+# (Table 9-4(a); `intra` as h264_cavlc_cbp_of), or -1 for a value past 47.
+fn h264_cavlc_cbp_code(cbp, intra): i64 {
+    if ((cbp < 0) || (cbp > 47)) { return 0 - 1; }
+    var at = cbp;
+    if (intra == 0) { at = 48 + cbp; }
+    return load64(load64(H264_CAVLC_T + 40) + (at * 8));
+}
+
+# Write (bw != 0) or only measure (bw 0) the codeword of `value` in table `id`. Returns its length in bits, or
+# -DR_ERR_BOUNDS when the table has none.
+fn h264_cavlc_put_vlc(bw, id, value): i64 {
+    var c = h264_cavlc_code_of(id, value);
+    if (c == 0) { return 0 - DR_ERR_BOUNDS; }
+    var len = c >> 20;
+    if (bw != 0) { dr_bw_put_bits(bw, c & 1048575, len); }
+    return len;
+}
+
+# One level (9.2.2.1 inverted): levelCode, then level_prefix zeros, a 1, and level_suffix. `first` 1 for the first level
+# after the trailing ones when there are fewer than three of them (its levelCode is then 2 less). Returns its length in
+# bits. The level is in the parser's range [-2^15, 2^15 - 1] (the caller checks), so level_prefix is at most 19.
+fn h264_cavlc_put_level(bw, level, suffix_len, first): i64 {
+    var code = 0;
+    if (level > 0) { code = (2 * level) - 2; } else { code = (0 - (2 * level)) - 1; }
+    if (first) { code = code - 2; }
+    var prefix = 0;
+    var size = suffix_len;
+    var suffix = 0;
+    if (suffix_len == 0) {
+        # prefixes 0..13 alone; 14 with 4 bits for 14..29
+        if (code < 14) {
+            prefix = code;
+        } else {
+            if (code < 30) {
+                prefix = 14;
+                size = 4;
+                suffix = code - 14;
+            } else {
+                prefix = 15;
+            }
+        }
+    } else {
+        if (code < (15 << suffix_len)) {
+            prefix = code >> suffix_len;
+            suffix = code & ((1 << suffix_len) - 1);
+        } else {
+            prefix = 15;
+        }
+    }
+    if (prefix >= 15) {
+        # the escapes: level_prefix p of 15 and up carries p - 3 suffix bits past base + 2^( p - 3 ) - 4096 (p 15: base)
+        var base = 15 << suffix_len;
+        if (suffix_len == 0) { base = 30; }
+        while ((code - base) >= (((1 << (prefix - 3)) - 4096) + (1 << (prefix - 3)))) { prefix = prefix + 1; }
+        size = prefix - 3;
+        suffix = code - base - ((1 << (prefix - 3)) - 4096);
+    }
+    if (bw != 0) {
+        dr_bw_put_bits(bw, 1, prefix + 1);
+        if (size > 0) { dr_bw_put_bits(bw, suffix, size); }
+    }
+    return prefix + 1 + size;
+}
+
+# residual_block_cavlc( coeffLevel, startIdx, endIdx, maxNumCoeff ) (7.3.5.3.2) from coeff[ startIdx .. endIdx ] (i64),
+# nC as h264_cavlc_block's: written at bw, or only measured when bw is 0 (the rate of a choice the encoder weighs). The
+# block's TotalCoeff goes to *out_tc. Returns the bits it takes, or -DR_ERR_BOUNDS for a level outside the range the
+# parser accepts, [-2^15, 2^15 - 1] (a writer fault stays in bw's sticky error).
+fn h264_cavlc_block_write(bw, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
+    var level = H264_CAVLC_LEVELS;   # levelVal[ 16 ], the highest frequency first
+    var run = H264_CAVLC_RUNS;       # runVal[ 16 ]: the zeros just below each level
+    var tc = 0;
+    var t1 = 0;
+    var ones = 1;                    # 1 while every level so far is +-1
+    var zeros = 0;                   # the zeros below the last level found
+    var total_zeros = 0;
+    var i = end_idx;
+    while (i >= start_idx) {
+        var v = load64(coeff + (i * 8));
+        if (v == 0) {
+            if (tc > 0) { zeros = zeros + 1; total_zeros = total_zeros + 1; }
+        } else {
+            if ((v < H264_CAVLC_LEVEL_MIN) || (v > H264_CAVLC_LEVEL_MAX)) { return 0 - DR_ERR_BOUNDS; }
+            if (tc > 0) { store64(run + ((tc - 1) * 8), zeros); }
+            zeros = 0;
+            store64(level + (tc * 8), v);
+            if ((v != 1) && (v != (0 - 1))) { ones = 0; }
+            if ((ones != 0) && (t1 < 3)) { t1 = t1 + 1; }
+            tc = tc + 1;
+        }
+        i = i - 1;
+    }
+    store64(out_tc, tc);
+    var bits = h264_cavlc_put_vlc(bw, h264_cavlc_column(nc), (tc * 4) + t1);
+    if (bits < 0) { return bits; }
+    if (tc == 0) { return bits; }
+    var suffix_len = 0;
+    if ((tc > 10) && (t1 < 3)) { suffix_len = 1; }
+    i = 0;
+    while (i < tc) {
+        var lv = load64(level + (i * 8));
+        if (i < t1) {
+            if (bw != 0) { dr_bw_put_bit(bw, lv < 0); }   # trailing_ones_sign_flag
+            bits = bits + 1;
+        } else {
+            bits = bits + h264_cavlc_put_level(bw, lv, suffix_len, (i == t1) && (t1 < 3));
+            if (suffix_len == 0) { suffix_len = 1; }
+            var a = lv;
+            if (a < 0) { a = 0 - a; }
+            if ((a > (3 << (suffix_len - 1))) && (suffix_len < 6)) { suffix_len = suffix_len + 1; }
+        }
+        i = i + 1;
+    }
+    if (tc < (end_idx - start_idx + 1)) {
+        var tid = H264_CAVLC_TZ4 + tc;
+        if (max_num == 4) { tid = H264_CAVLC_TZ22 + tc; }
+        if (max_num == 8) { tid = H264_CAVLC_TZ24 + tc; }
+        var z = h264_cavlc_put_vlc(bw, tid, total_zeros);
+        if (z < 0) { return z; }
+        bits = bits + z;
+    }
+    var zeros_left = total_zeros;
+    i = 0;
+    while ((i < (tc - 1)) && (zeros_left > 0)) {
+        var zl = zeros_left;
+        if (zl > 7) { zl = 7; }
+        var r = load64(run + (i * 8));
+        bits = bits + h264_cavlc_put_vlc(bw, H264_CAVLC_RUN + zl, r);
+        zeros_left = zeros_left - r;
+        i = i + 1;
+    }
+    return bits;
 }
