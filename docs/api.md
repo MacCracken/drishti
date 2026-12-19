@@ -4,7 +4,9 @@ This is drishti's public AV1 surface as of 0.8.12: what a consumer (tarang, taza
 AV1 and to encode it. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source comment
 on each one is the full contract, and this page points at it.
 
-H.264, H.265, VP8 and VP9 are later arcs (0.9.x to 0.11.x). Their parsers exist, but nothing here covers them.
+Nothing here covers the other families. H.264 decodes since 0.9.3 (`h264_decoder_*`: the header of `src/h264_dec.cyr`
+is its contract until this page takes it in, at the arc's close); H.265, VP8 and VP9 are later arcs (0.10.x, 0.11.x)
+whose parsers alone exist.
 
 ## Conventions
 

@@ -4,11 +4,12 @@
 # comment beside it; the dpb size (A.3.1 item h, Table A-1); C.4's output order
 # (the bumping of C.4.5.3, an IDR picture, an mmco 5); the cropped view
 # (7.4.2.1.1); the decoder's refusals at picture assembly (a gap in frame_num, an
-# IDR picture dropping waiting pictures, arbitrary slice order, the deblocking
-# filter, a scaling matrix) and its errors (a picture left with macroblocks no
-# slice decoded); an I_PCM picture, whose samples are known by construction; a
-# real x264 stream held to ffmpeg's decode (which openh264's matched: see the
-# comment at its data); and every allocation of a decode failing cleanly.
+# IDR picture dropping waiting pictures, arbitrary slice order) and its errors
+# (a picture left with macroblocks no slice decoded); an I_PCM picture, whose
+# samples are known by construction; x264's, openh264's and crafted streams, I, P
+# and B, up to High, each held to two decoders that agree (see the comment at
+# its data) and played three times through one decoder; the memory bound, the
+# reset, the size limit; and every allocation of a decode failing cleanly.
 #
 # Spec: ITU-T Rec. H.264 (06/2026) — 7.3.3, 7.4.3, 7.4.2.1.1, 8.2.1, 8.3.5,
 # A.3.1, C.4.4, C.4.5.
@@ -1720,6 +1721,29 @@ fn test_dec_gaps() {
         f = h264_decoder_output(d);
     }
     assert_eq(last, 36, "the reference picture last: 36 (the non-reference one 2 * 18 - 1 = 35 before it)");
+    # gaps longer than the two reference frames held, POC type 2: only the last two frames are inferred, at the order
+    # counts the whole gap gives them. After 0, frame_num 13: 11 and 12 at 22 and 24. Then frame_num 10, past the wrap
+    # in the frames skipped (14, 15, 0 .. 7): 8 and 9 at 2 * ( 16 + 8 ) = 48 and 50. After a non-reference picture of
+    # frame_num 11 (prevFrameNum one more than PrevRefFrameNum 10), frame_num 8: 6 and 7 at 2 * ( 32 + 6 ) = 76 and 78
+    fx_defaults();
+    Cfg_Gaps = 1; Cfg_Refs = 2; Cfg_Poc = 2;
+    d = fx_dec();
+    fx_push_slice(d);
+    Sl_Idr = 0; Sl_Fn = 13;
+    assert_eq(fx_push_slice(d), DR_OK, "frame_num 13 after 0: decoded");
+    dpb = h264_decoder_dpb(d);
+    assert_eq(fx_ne_poc(dpb, 11), 22, "frame 11: POC 22");
+    assert_eq(fx_ne_poc(dpb, 12), 24, "frame 12: POC 24");
+    Sl_Fn = 10;
+    assert_eq(fx_push_slice(d), DR_OK, "frame_num 10 after 13: decoded");
+    assert_eq(fx_ne_poc(dpb, 8), 48, "frame 8, past the wrap: POC 48");
+    assert_eq(fx_ne_poc(dpb, 9), 50, "frame 9: POC 50");
+    Sl_Fn = 11; Sl_Ref = 0;
+    assert_eq(fx_push_slice(d), DR_OK, "a non-reference picture of frame_num 11");
+    Sl_Fn = 8; Sl_Ref = 3;
+    assert_eq(fx_push_slice(d), DR_OK, "frame_num 8 after it: decoded");
+    assert_eq(fx_ne_poc(dpb, 6), 76, "frame 6, past the next wrap: POC 76");
+    assert_eq(fx_ne_poc(dpb, 7), 78, "frame 7: POC 78");
     # POC type 1 (8.2.1.2) for the inferred frames: one offset_for_ref_frame of 2 in the cycle, no deltas: a
     # reference frame of frame_num f (FrameNumOffset 0) has absFrameNum f, (f - 1) cycles of 2 plus offset 2: POC 2f
     fx_defaults();
@@ -2468,6 +2492,72 @@ fn test_dec_flush_partial() {
     return 0;
 }
 
+# Zero bytes Annex B allows around the NAL units (B.1: leading_zero_8bits, trailing_zero_8bits), through the loop
+# h264_decoder_push_annexb documents (the 0.9.3 cut's review: a stream ending in zeros whose last unit left a picture
+# ready failed on them, and its last picture was lost): `lead` and `trail` zeros around three I pictures, one frame
+# buffer, so that the last slice itself leaves a picture ready. The pictures that came out, or -1 - the error.
+var Fx_Pushes = 0;   # the pushes it took
+fn fx_annexb_zeros(lead, trail): i64 {
+    fx_defaults();
+    Cfg_MaxDec = 0;
+    if (Fx_Ab == 0) { Fx_Ab = alloc(16384); }
+    dr_fill(Fx_Ab, 0, lead);
+    Fx_AbLen = lead;
+    var n = 0;
+    var nn = 0;
+    var b = fx_sps(&n);
+    fx_annexb_add(fx_nal(3, H264_NAL_SPS, b, n, &nn), nn);
+    b = fx_pps(&n);
+    fx_annexb_add(fx_nal(3, H264_NAL_PPS, b, n, &nn), nn);
+    var k = 0;
+    while (k < 3) {
+        if (k > 0) { Sl_Idr = 0; Sl_Fn = k; Sl_Lsb = 2 * k; }
+        fx_annexb_slice();
+        k = k + 1;
+    }
+    dr_fill(Fx_Ab + Fx_AbLen, 0, trail);
+    Fx_AbLen = Fx_AbLen + trail;
+    var d = h264_decoder_new();
+    var at = 0;
+    var got = 0;
+    var rc = DR_OK;
+    Fx_Pushes = 0;
+    while ((rc == DR_OK) && (at < Fx_AbLen)) {
+        var used = 0;
+        rc = h264_decoder_push_annexb(d, Fx_Ab + at, Fx_AbLen - at, &used);
+        at = at + used;
+        Fx_Pushes = Fx_Pushes + 1;
+        while (h264_decoder_output(d) != 0) { got = got + 1; }
+    }
+    if (rc == DR_OK) { rc = h264_decoder_flush(d); }
+    while (h264_decoder_output(d) != 0) { got = got + 1; }
+    if (rc != DR_OK) { return (0 - 1) - rc; }
+    return got;
+}
+fn test_dec_annexb_zeros() {
+    assert_eq(fx_annexb_zeros(0, 0), 3, "no zeros: three pictures");
+    assert_eq(fx_annexb_zeros(0, 1), 3, "one trailing zero");
+    assert_eq(fx_annexb_zeros(0, 4), 3, "four trailing zeros");
+    assert_eq(fx_annexb_zeros(5, 0), 3, "five leading zeros");
+    fx_annexb_zeros(0, 4);
+    assert_eq(Fx_Pushes, 1, "the push that ends with the last unit uses the zeros after it too");
+    # a buffer of zeros alone carries no unit and is no error, whether first or between a stream's pieces
+    var z = alloc(8);
+    dr_fill(z, 0, 8);
+    var d = h264_decoder_new();
+    var used = 0;
+    assert_eq(h264_decoder_push_annexb(d, z, 8, &used), DR_OK, "eight zeros, nothing else: no error");
+    assert_eq(used, 8, "all used");
+    assert_eq(h264_decoder_units(d), 0, "no unit");
+    store8(z + 7, 0x40);
+    assert_eq(h264_decoder_push_annexb(d, z, 8, &used), H264_ERR_NO_START_CODE, "a byte not zero, no start code");
+    # a negative length: refused, nothing used
+    d = h264_decoder_new();
+    assert_eq(h264_decoder_push_annexb(d, z, 0 - 5, &used), DR_ERR_BOUNDS, "a negative length: BOUNDS");
+    assert_eq(used, 0, "nothing used");
+    return 0;
+}
+
 # The output a push may leave the caller (the 0.9.1 cut's review: a whole stream pushed at once held 1.2 GB):
 # h264_decoder_push_annexb stops after the unit that leaves a picture ready, and a decoder holding H264_DEC_MAX_READY
 # pictures its caller has not taken refuses the next push
@@ -3051,6 +3141,19 @@ fn test_dec_reset_state() {
         o = o + 8;
     }
     h264_decoder_reset(d);
+    # (the store's buffers are kept: the same sets and slice after a reset take no memory)
+    var d2 = fx_dec();
+    fx_defaults();
+    var base = 0;
+    var r = 0;
+    while (r < 8) {
+        h264_decoder_reset(d2);
+        if (r == 2) { base = Fx_Dec_Bytes; }   # (each of the two arenas has had its first block by then)
+        fx_push_ps(d2);
+        assert_eq(fx_push_slice(d2), DR_OK, "a picture after a reset");
+        r = r + 1;
+    }
+    assert_eq(Fx_Dec_Bytes - base, 0, "the last six take none");
     o = 0;
     while (o < H264_DEC_SIZE) {
         if (((o >= 8) && (o <= 40)) || (o == 104)) {
@@ -3221,6 +3324,145 @@ fn test_dec_dpb_bound() {
     assert_eq(h264_decoder_push(d, aud, 2), DR_OK, "691,200 macroblocks waiting: the push goes on");
     store64(pic + 8, 136);
     assert_eq(h264_decoder_push(d, aud, 2), DR_ERR_OVERSIZE, "696,320: refused until they are taken");
+    return 0;
+}
+
+# The longest SPS the store keeps (the 0.9.3 cut's review: no test had stored more than two offsets, and one vector of
+# the corpus has more): 255 offset_for_ref_frame values, 1 .. 255, all kept, and nothing written past the buffer they
+# land in: what is allocated right after it stays as it was when the set is stored again.
+fn test_dec_store_cycle() {
+    var st = h264_ps_store_new();
+    var bw = dr_bw_init(4096);
+    dr_bw_put_bits(bw, 66, 8);   # profile_idc
+    dr_bw_put_bits(bw, 0, 8);    # constraint flags
+    dr_bw_put_bits(bw, 30, 8);   # level_idc
+    dr_ue_write(bw, 0);          # seq_parameter_set_id
+    dr_ue_write(bw, 0);          # log2_max_frame_num_minus4
+    dr_ue_write(bw, 1);          # pic_order_cnt_type
+    dr_bw_put_bit(bw, 1);        # delta_pic_order_always_zero_flag
+    dr_se_write(bw, 0);          # offset_for_non_ref_pic
+    dr_se_write(bw, 0);          # offset_for_top_to_bottom_field
+    dr_ue_write(bw, 255);        # num_ref_frames_in_pic_order_cnt_cycle
+    var i = 0;
+    while (i < 255) { dr_se_write(bw, i + 1); i = i + 1; }
+    dr_ue_write(bw, 1);          # max_num_ref_frames
+    dr_bw_put_bit(bw, 0);        # gaps_in_frame_num_value_allowed_flag
+    dr_ue_write(bw, 1);          # pic_width_in_mbs_minus1
+    dr_ue_write(bw, 0);          # pic_height_in_map_units_minus1
+    dr_bw_put_bit(bw, 1);        # frame_mbs_only_flag
+    dr_bw_put_bit(bw, 1);        # direct_8x8_inference_flag
+    dr_bw_put_bit(bw, 0);        # frame_cropping_flag
+    dr_bw_put_bit(bw, 0);        # vui_parameters_present_flag
+    var n = 0;
+    var b = fx_take(bw, &n);
+    var e = 0;
+    var sps = h264_sps_parse(b, n, &e);
+    assert_gt(sps, 0, "an SPS of 255 offsets");
+    assert_eq(h264_ps_store_put_sps(st, sps), DR_OK, "stored");
+    var after = dr_alloc_keep(2048);
+    dr_fill(after, 0x11, 2048);
+    assert_eq(h264_ps_store_put_sps(st, sps), DR_OK, "and again");
+    var bad = 0;
+    i = 0;
+    while (i < 2048) { if (load8(after + i) != 0x11) { bad = bad + 1; } i = i + 1; }
+    assert_eq(bad, 0, "nothing written past the store's buffer");
+    var kept = h264_ps_store_sps(st, 0);
+    i = 0;
+    while (i < 255) { if (h264_sps_offset_for_ref_frame(kept, i) != (i + 1)) { bad = bad + 1; } i = i + 1; }
+    assert_eq(bad, 0, "every offset kept");
+    return 0;
+}
+
+# What outlives a slice's arena (0.9.3 cut's review), everything freed poisoned: a picture of three slices under a
+# scaling matrix, the third rewinding the arena the first was parsed in, keeps its level scales; and a pool frame
+# nothing holds any more is poisoned when the next picture starts (the diagnostic itself, dr_frame_pool_poison_free).
+fn test_dec_kept_and_poisoned() {
+    fx_defaults();
+    Cfg_Profile = 100; Cfg_SpsScaling = 1; Cfg_Wm1 = 2; Sl_N = 1;
+    dr_alloc_set_poison(1);
+    var d = fx_dec();
+    assert_eq(fx_push_slice(d), DR_OK, "macroblock 0 under a scaling matrix");
+    var ls = load64(h264_decoder_pic(d) + H264_PIC_LS);
+    var was = load64(ls);
+    Sl_First = 1;
+    assert_eq(fx_push_slice(d), DR_OK, "macroblock 1, a second slice");
+    Sl_First = 2;
+    assert_eq(fx_push_slice(d), DR_OK, "macroblock 2, a third");
+    assert_eq(load64(ls), was, "the picture's level scales as they were");
+    # four references held, then an IDR picture that drops them all and the one after it: frames free at its start
+    fx_defaults();
+    Cfg_Refs = 4;
+    d = fx_dec();
+    var k = 0;
+    while (k < 5) {
+        Sl_Idr = k == 0; Sl_Fn = k; Sl_Lsb = 2 * k;
+        assert_eq(fx_push_slice(d), DR_OK, "a reference picture");
+        k = k + 1;
+    }
+    Sl_Idr = 1; Sl_IdrId = 1; Sl_Fn = 0; Sl_Lsb = 0;
+    fx_push_slice(d);
+    while (h264_decoder_output(d) != 0) { k = k + 1; }
+    Sl_Idr = 0; Sl_Fn = 1; Sl_Lsb = 2;
+    fx_push_slice(d);
+    var pool = load64(h264_decoder_dpb(d));
+    var spare = 0;
+    var stale = 0;
+    k = 0;
+    while (k < load64(pool + DR_FPOOL_N)) {
+        var ent = load64(pool + DR_FPOOL_ENT) + (k * DR_FPENT_SIZE);
+        if (load64(ent + DR_FPENT_INUSE) == 0) {
+            spare = spare + 1;
+            if (load64(load64(ent + DR_FPENT_BUF)) != 0xA5A5A5A5A5A5A5A5) { stale = stale + 1; }
+        }
+        k = k + 1;
+    }
+    assert_gt(spare, 0, "frames nothing holds");
+    assert_eq(stale, 0, "every one of them poisoned");
+    dr_alloc_set_poison(0);
+    return 0;
+}
+
+# Picture ids go on counting (they name a picture in a slot's kept motion and in each macroblock's record, after its
+# slot has been given to another): ids 0, 1, 2 .. in decoding order through two slots, inferred frames counted too.
+fn test_dpb_ids() {
+    fx_defaults();
+    Cfg_MaxDec = 1;
+    var d = fx_dec();
+    var dpb = h264_decoder_dpb(d);
+    var bad = 0;
+    var k = 0;
+    while (k < 8) {
+        Sl_Idr = k == 0; Sl_Fn = k; Sl_Lsb = 2 * k;
+        fx_push_slice(d);
+        while (h264_decoder_output(d) != 0) { }
+        if (load64(h264_dpb_slot(dpb, load64(dpb + 40)) + 72) != k) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "eight pictures: ids 0 .. 7");
+    assert_eq(load64(dpb + 16) < 8, 1, "in fewer slots");
+    fx_defaults();
+    Cfg_Gaps = 1; Cfg_Refs = 2; Cfg_MaxDec = 2;
+    d = fx_dec();
+    dpb = h264_decoder_dpb(d);
+    k = 0;
+    while (k < 9) {
+        Sl_Idr = k == 0; Sl_Fn = k; Sl_Lsb = (2 * k) % 16;
+        assert_eq(fx_push_slice(d), DR_OK, "nine pictures: ids 0 .. 8");
+        while (h264_decoder_output(d) != 0) { }
+        k = k + 1;
+    }
+    Sl_Fn = 11; Sl_Lsb = 6;
+    assert_eq(fx_push_slice(d), DR_OK, "frame_num 11 after 8: frames 9 and 10 inferred");
+    assert_eq(load64(dpb + 16) <= 9, 1, "in slots numbered under 9");
+    assert_eq(load64(h264_dpb_slot(dpb, load64(dpb + 40)) + 72), 11, "they took ids 9 and 10");
+    var ids = 0;
+    k = 0;
+    while (k < load64(dpb + 16)) {
+        var s = h264_dpb_slot(dpb, k);
+        if (load64(s + 64) == 1) { ids = ids | (1 << load64(s + 72)); }
+        k = k + 1;
+    }
+    assert_eq(ids, 1536, "one each");
     return 0;
 }
 
@@ -3533,6 +3775,7 @@ fn fx_b_decode_case(st, len, nmb, digest, nframes, ylen, ydigest, name): i64 {
         a = a + 1;
     }
     assert_eq(dg, digest, name);
+    fx_passes(st, ylen, ydigest, name);
     return 0;
 }
 
@@ -5565,6 +5808,13 @@ fn fx_review_case(st, len, ylen, digest, name): i64 {
     fx_passes(st, ylen, digest, name);
     return 0;
 }
+# the digest fx_passes compares, of n bytes
+fn fx_digest(b, n): i64 {
+    var d = 0;
+    var i = 0;
+    while (i < n) { d = ((d * 31) + load8(b + i) + i) % 2147483648; i = i + 1; }
+    return d;
+}
 fn test_dec_review_streams() {
     var b = 0;
     # s3039: 553 bytes; its YUV 5376 bytes, digest 13075721
@@ -5851,6 +6101,7 @@ fn test_dec_x264() {
     }
     assert_eq(first, 0 - 1, "no sample differs from ffmpeg's (the first that does, by index)");
     assert_eq(bad, 0, "every sample is ffmpeg's");
+    fx_passes(Fx_Stream, 1836, fx_digest(load64(Fx_Want), 1836), "three passes");
     # the deblocked stream
     fx_x264_data2();
     assert_eq(load64(Fx_Stream2 + 8), 962, "the deblocked stream: 962 bytes");
@@ -5870,6 +6121,7 @@ fn test_dec_x264() {
     }
     assert_eq(first, 0 - 1, "deblocked: no sample differs from ffmpeg's (the first that does, by index)");
     assert_eq(bad, 0, "deblocked: every sample is ffmpeg's");
+    fx_passes(Fx_Stream2, 2880, fx_digest(load64(Fx_Want2), 2880), "deblocked, three passes");
     return 0;
 }
 
@@ -5915,6 +6167,7 @@ fn main() {
     test_dec_cip_c();
     test_dec_cip_d();
     test_dec_cut_review();
+    test_dec_annexb_zeros();
     test_dec_output_bounds();
     test_dec_flush_partial();
     test_dec_no_ref();
@@ -5951,6 +6204,9 @@ fn main() {
     test_dec_memory();
     test_dec_dpb_bound();
     test_dec_store_owns();
+    test_dec_store_cycle();
+    test_dec_kept_and_poisoned();
+    test_dpb_ids();
     test_dec_b_lists_poc2_gap();
     test_dec_oom();
     return assert_summary();

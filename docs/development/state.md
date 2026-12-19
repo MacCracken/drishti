@@ -6,6 +6,22 @@
 
 ## Version
 
+**0.9.3** — cut 2026-12-19. **H.264: High decodes, and the decoder is hardened.** Six bites, each committed as it
+landed (the user tags): the 8x8 transform's syntax under both coders, held to six FRExt traces; Intra_8x8, the 8x8
+transform, scaling matrices and the 8x8 deblocking edges; the memory bound and every parse range held at both ends;
+hostile streams (13 judged seeds, corpus-guided fuzzing, 520 invalid streams against ffmpeg, every allocation failed
+in turn; `h264_decoder_reset`, `h264_decoder_set_frame_size_limit`); speed (new module `src/h264_inter.cyr`; P
+pictures in 10.3 times fewer instructions, B in 8.3); and the cut, three independent reviews. The reviews found no
+decoding defect and no reachable crash, but a legal stream ending in zero bytes losing its last picture, a memory
+claim too strong for pictures that grow, 14 mutants no suite killed and a gate that passed runs judging nothing; all
+repaired, each with a witness. **The outcome holds: decode is done.** Every in-scope vector of the JVT suite decodes
+every frame bit-exact to JM (102 streams), and every other one is refused with its reason.
+- **Gates at the cut:** make test 70 suites, 45,575 assertions; fuzz 7,448; `make conformance-h264` 821 / 0 / 0 in 10
+  minutes (trace 109, fftrace 205, refs 129, decode 206, memory 102, gen 57, invalid 13, the memory section over every
+  in-scope vector); `make conformance` (AV1) 9311 / 0 / 0 / 0, in two runs (the CHANGELOG says which part ran on which
+  tree); bench / build / lint / fmt-check / vet / version-check / dist-check / dup-check exit 0; dist stamped 0.9.3;
+  every program builds.
+
 **0.9.2** — cut 2026-12-18. **H.264: Main decodes.** Six bites, each committed as it landed (the user tags): CABAC
 and I slices (new module `src/h264_cabac.cyr`, its tables read from the spec by `scripts/refs/h264_cabac_ref.py` and
 checked against ffmpeg's); CABAC P slices and explicit weighted P prediction; B slices parsed under both coders with
@@ -2113,7 +2129,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 64 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 65 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2367,17 +2383,17 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.9.3, High** (roadmap § 0.9.x). 0.9.2 is cut (2026-12-18; see the CHANGELOG and the Version block): Main
-> decodes — CABAC, P slices' explicit weights, B slices with direct prediction, bi-prediction and implicit / explicit
-> weights — every in-scope Main vector bit-exact to JM, every frame (79 vectors `all`), every CABAC and B slice of the
-> corpus held to JM's traces. 0.9.3's target is the 22 FRExt vectors still `not-yet` (the 8x8 transform and
-> Intra_8x8 in both entropy coders, scaling matrices with their fall-back rules) and the decoder's hardening
-> (roadmap § 0.9.3: invalid streams, corpus fuzzing, OOM injection, the memory bound, the speed of inter prediction).
-> The user's budget is about a dozen batches for the whole arc, two dozen at most; 0.9.0, 0.9.1 and 0.9.2 are three.
+> **NOW: 0.9.4, the H.264 encoder's first pictures** (roadmap § 0.9.x): Constrained Baseline intra pictures that
+> ffmpeg and openh264 decode to drishti's reconstruction — forward transforms and the quantiser, the CAVLC writer, SPS
+> / PPS / slice header writers, each the exact inverse of its parser, intra decisions by RD. 0.9.3 is cut (2026-12-19;
+> see the CHANGELOG and the Version block): decode is done. The user's budget is about a dozen batches for the whole
+> arc, two dozen at most; 0.9.0 to 0.9.3 are four.
 > Known limits carried forward: the decoder is scalar and single-threaded (0.9.3 bite 5: 31 P frames of 640 x 368 in
 > 0.40 s of CPU, ffmpeg 0.07 s on one thread); the DPB's size is a policy (max_dec_frame_buffering as JM;
 > `src/h264_dpb.cyr` h264_dpb_size_of says what it changes), held to 696,320 macroblocks whatever the level; each DPB
-> slot that held a reference picture keeps its motion (208 bytes a macroblock); POC types 1 and 2 with non-reference pictures are held by unit tests only. B pictures are judged by
+> slot that held a reference picture keeps its motion (208 bytes a macroblock); pictures that grow can take up to
+> about four times what the largest size alone needs (a model's worst; 2.8 GB measured against 1.0), because a pool
+> frame freed at a size change is not regrown at once (`src/frame.cyr`, shared with AV1); POC types 1 and 2 with non-reference pictures are held by unit tests only. B pictures are judged by
 > ffmpeg (one thread) and GStreamer's Vulkan decoder (`judge:vulkan`; this machine's AMD VCN): openh264 does not
 > decode them as the spec says, and ffmpeg departs from the spec in two documented places (docs/sources.md: its
 > per-picture `ref_poc` in temporal direct prediction, and MMCO_RESET's order counts). JM's decoder, which would
@@ -2385,6 +2401,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > in the gitignored `build/h264-vectors/` (the spec PDF in `build/h264-spec/`). As each bite lands, regenerate
 > `tests/h264/jvt.tsv` (`scripts/h264-jvt-manifest.py`; hand-made decisions go in its MANUAL table) and move
 > GEN_CASES; crafted streams come from `scripts/refs/h264_cabac_enc_ref.py` (its CRAFTED table and options).
+> The 0.9.3 cut's reviewers left their tools in the gitignored `build/h264-review-093/`: a random stream generator for
+> the whole decoder (`A/rnd3.py`, run by `A/run.py` against ffmpeg), worth making a gate of its own, a builder of a
+> decoder whose every buffer lies between unreadable pages (`B/mkguard.py`), and witnesses (`C/`).
 >
 > **0.9.3, bite by bite:** bite 1 = **the 8x8 transform's syntax** in both entropy coders, every slice of the 22 High
 > vectors parsed whole and six of their traces held element by element (two contributors' formats the gate now reads);
@@ -2395,11 +2414,11 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > every parse range held at both ends. Bite 4 = **hostile streams**: 13 judged seeds,
 > corpus-guided fuzzing, 520 invalid streams against ffmpeg, every allocation failed in turn; `h264_decoder_reset` and
 > `h264_decoder_set_frame_size_limit`. Bite 5 = **speed**: P pictures decode in 10.3 times fewer instructions, B in
-> 8.3, intra in 1.7 (the deblocking filter cost more than inter prediction). Next: the cut.
+> 8.3, intra in 1.7 (the deblocking filter cost more than inter prediction). Bite 6 = the cut.
 >
 > **WORK TO BE DONE — 2026-12-18.** In order:
 >
-> 1. **0.9.3** (above): High — the 8x8 transform, scaling matrices — and the decoder's hardening.
+> 1. **0.9.4** (above): drishti emits an H.264 stream others decode, Constrained Baseline intra pictures.
 > 2. **CI:** check it after the user pushes (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`; job
 >    logs need the user). 0.8.12 added the steps `scripts/version-check.sh`, `scripts/dup-check.sh`, the dist check,
 >    the smoke run and `make fuzz`; none has run on the runner yet. 0.9.0 adds the H.264 suites (`h264_recon`,

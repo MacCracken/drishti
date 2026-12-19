@@ -853,8 +853,10 @@ fn h264_dpb_finish(dpb, sh): i64 {
 # A gap can be MaxFrameNum - 1 frames (65535) long, so only its last Max( max_num_ref_frames, 1 ) frames take the
 # store's work: by then every older short-term frame has slid out (the window holds no more), and each further frame
 # would add one and drop one inferred frame. The marking, the bumping (only the older frames' sliding out can need
-# a bump) and PrevRefFrameNum come out as from the whole gap; the frames before the suffix leave only their
-# FrameNumOffset (types 1 and 2), carried across a wrap one value at a time. ffmpeg shortens a gap the same way.
+# a bump) and PrevRefFrameNum come out as from the whole gap. So does FrameNumOffset (types 1 and 2): prevFrameNum is
+# PrevRefFrameNum or one more (any other frame_num is a gap, filled before its picture), and a gap is shorter than a
+# cycle, so the suffix's first frame_num is under prevFrameNum exactly when the frames skipped went past the wrap.
+# ffmpeg shortens a gap the same way. (Walking the skipped frames cost a 9-byte picture 0.3 ms: the 0.9.3 cut's review.)
 fn h264_dpb_gaps(dpb, sps, fnum): i64 {
     var max_fn = 1 << (h264_sps_log2_max_frame_num_minus4(sps) + 4);
     store64(dpb + 264, max_fn);
@@ -864,15 +866,7 @@ fn h264_dpb_gaps(dpb, sps, fnum): i64 {
     var n = (fnum - u + max_fn) % max_fn;   # the gap's length (7-26)
     var keep = h264_sps_max_num_ref_frames(sps);
     if (keep < 1) { keep = 1; }
-    var poc_t = h264_sps_pic_order_cnt_type(sps);
-    while (n > keep) {   # a frame of the prefix: only "the previous picture" for 8.2.1.2 / 8.2.1.3
-        if (poc_t != 0) {
-            if (load64(dpb + 88) > u) { store64(dpb + 80, load64(dpb + 80) + max_fn); }
-            store64(dpb + 88, u);
-        }
-        u = (u + 1) % max_fn;
-        n = n - 1;
-    }
+    if (n > keep) { u = (u + (n - keep)) % max_fn; }
     while (u != fnum) {
         var rc = h264_dpb_sliding(dpb, u);
         if (rc != DR_OK) { return rc; }

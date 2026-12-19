@@ -4,8 +4,56 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-**H.264: High (0.9.3, in progress).** Bites, newest first:
+## [0.9.3] - 2026-12-19
 
+**H.264: High decodes, and the decoder is hardened.** The 8x8 transform and Intra_8x8 under both entropy coders,
+scaling matrices with their fall-back rules, a memory bound, every parse range held at both ends, corpus-guided
+fuzzing, invalid streams against ffmpeg, every allocation failed in turn, and P pictures in a tenth of the
+instructions. **0.9.3's outcome holds: decode is done.** Every in-scope vector of the JVT suite decodes every frame
+bit-exact to JM (102 streams; 101 whole, the combined alpha stream the 40 pictures it codes), and every other vector
+is refused with its reason. Bites, newest first:
+
+- **Bite 6, the cut: three independent reviews, their findings repaired, the version.** Three reviewers, each on a copy of
+  its own and given the code and the spec but not the author's conclusions:
+  - **Decoding against the spec:** no defect found. A random stream generator written for the review from the spec (I, P
+    and B slices, both coders, every macroblock type, the 8x8 transform with every scaling fall-back, all weighting and
+    direct modes, marking, gaps): 3,099 streams identical to ffmpeg, and 164 of the kinds ffmpeg gets wrong identical to
+    the Vulkan decoder (docs/sources.md lists them); the block predictor against a per-sample one over 180,000 blocks;
+    16 faults planted, 16 caught.
+  - **Hostile input:** no crash, hang or out-of-bounds access found, with every allocation, arena block and frame plane
+    of a guarded build on its own mapping between unreadable pages: 120,000 corpus mutants, 96,000 generated streams,
+    4,802 failed allocations, 5.09 million block predictions around planes of one to six macroblocks. Found and repaired:
+    - **A legal stream ending in zero bytes lost its last picture.** Annex B allows them (B.1), and when the last unit
+      left a picture ready, `h264_decoder_push_annexb` told its caller to resume at them, then failed for want of a
+      start code. `*out_used` now runs to the next start code or the end, and a buffer of zeros alone carries no unit
+      and is no error. (0.9.1's API change had brought it in.)
+    - A negative length returned `DR_ERR_OOM` and moved the caller's cursor back: now `DR_ERR_BOUNDS`, nothing used.
+    - A gap in frame_num walked each frame it skipped, up to 65,535 for a 9-byte picture (0.3 ms): the walk changed
+      nothing (3,360 of 3,360 cases at MaxFrameNum 16), and is gone.
+    - **The memory claim was too strong.** Picture sizes that grow can take more than the largest one needs (2.8 GB
+      against 1.0 for three sizes up to 544 x 256 macroblocks), though still bounded. The header and ADR 0002 say so
+      now; `h264_decoder_set_frame_size_limit` is what a caller with untrusted streams should set.
+  - **The evidence:** no decoder fault, but 14 of 226 mutants survived every suite, and the gate passed runs that judged
+    nothing. Repaired, each of the 14 now killed:
+    - **The gate** passed a decoder that refuses every stream in its `invalid` section (the split was printed, never
+      checked), a trace without slice data, an empty one in `refs`, a misspelt section and a filter matching nothing.
+      Now each seed's split and the pictures shown before a stop are pinned, those pictures are always compared (with
+      ffmpeg's or the seed's own), an in-scope slice without data is a regression, each whole section must run its known
+      number of cases, and a run of no case fails. `scripts/fuzz-campaign.sh` fails unless every worker asked for ended.
+    - **Memory:** the level scales of a scaling matrix may not move into a slice's arena (three slices in one picture,
+      poisoned); an SPS of 255 offsets is stored whole, nothing past its buffer; a reset keeps the store's buffers;
+      picture ids count on past their slots; the freed-frame poison is seen to act.
+    - **OOM:** the tables built once are now among the allocations that fail (nothing had failed CABAC's), and the
+      decode after a failure is compared sample by sample, not counted.
+    - **Claims corrected:** the streams played three times (now all of them), the seeds' coverage, the number of intra
+      answers, where the lane arithmetic is proved (`scripts/refs/h264_inter_ref.py --check` now), and stale headers.
+  - **The gates at the cut:** make test 70 suites, 45,575 assertions; fuzz 7,448; `make conformance-h264` 821 matched
+    / 0 / 0 in 10 minutes (trace 109, fftrace 205, refs 129, decode 206, memory 102, gen 57, invalid 13; the memory
+    section over every in-scope vector); 300,000 fuzzed streams through the final decoder, no failure; bench, build,
+    lint, fmt-check, vet, version-check, dist-check and dup-check exit 0. `make conformance` (AV1) 9311 / 0 / 0 / 0,
+    in two runs, no check counted twice: the encoder half on 0967ed5 (no AV1 or shared source has changed
+    since but the version number), and the decode half, with the 48 encoder cases that need libaom's sources, on the
+    final tree: the first run's copy of the repository lacked them, and said so.
 - **Bite 5, speed: P pictures decode in 10.3 times fewer instructions, B pictures in 8.3, every picture as before.**
   - **Inter prediction** (`src/h264_inter.cyr`, new; 8.4.2.2, 8.4.2.3): a rectangle of one motion vector at a time,
     where every sample had recomputed its five half-sample intermediates. An Inter macroblock is cut into the largest
@@ -32,7 +80,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     assertions; fuzz 7,448; version / dup / build / lint / fmt / vet exit 0.
 - **Bite 4, hostile streams: corpus-guided fuzzing, invalid streams against ffmpeg, every allocation failed.**
   - **The seeds** (`tests/h264/seeds/`, made by `scripts/h264-seeds.py`): 13 small streams, x264's, openh264's and
-    crafted ones, that between them use every tool the decoder has. Each is kept only because two decoders drishti had
+    crafted ones: both coders, all three slice types, the 8x8 transform, weights, long-term references, I_PCM. (Not in
+    them: order count type 1, mmco 2 and 5, deblocking off or offset, coded scaling lists, end units.) Each is kept only because two decoders drishti had
     no hand in agree on it byte for byte, and its digest is committed beside it.
   - **Corpus-guided fuzzing** (`tests/h264_corpus.fcyr`, in `make fuzz`): mutants bred from the seeds and from earlier
     mutants that got somewhere new, every unit fenced against an unreadable page on each side in turn, each mutant
@@ -44,8 +93,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     ffmpeg told to stop at any error. Where both decode, the same pictures; no stream that drishti alone decodes; and
     where drishti stops and ffmpeg conceals (a lost reference, a slice sent twice, slice data running past the
     picture), the pictures `h264_decoder_flush` released are ffmpeg's first ones.
-  - **OOM injection** (`tests/h264_oom.tcyr`): for six whole streams, every allocation failed in turn: DR_ERR_OOM and
-    nothing else, and the decoder that failed, reset, then decodes the stream whole.
+  - **OOM injection** (`tests/h264_oom.tcyr`): for six whole streams, every allocation failed in turn (the tables built
+    once among them since the cut): DR_ERR_OOM and nothing else, and the decoder that failed, reset, then decodes the
+    stream whole.
   - **API:** `h264_decoder_reset` (the decoder begins again and keeps its memory: after a refusal, or to seek) and
     `h264_decoder_set_frame_size_limit` (a picture of more luma samples is refused before anything is allocated for
     it: a stream of a few hundred bytes may ask for 139,264 macroblocks a picture), as the AV1 decoder has.
@@ -72,7 +122,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - **Found on the way:** after `h264_decoder_flush`, a stream whose first slice header repeats the last one's (a
     single-picture stream played again) failed `BAD_SLICE`, taken for more of the picture the flush had ended. A flush,
     an end of sequence and an end of stream unit now end the picture (7.4.1.2.3).
-  - **Proof:** every stream the decoder suite embeds runs three times through one decoder with all it frees poisoned:
+  - **Proof:** every stream the decoder suite embeds (since the cut; 21 before it) runs three times through one decoder
+    with all it frees poisoned:
     the same pictures each time, and nothing from the global allocator on the third. The gate's new `memory` section
     does it with real vectors, the third pass against JM's output: all 102 in-scope vectors once, the 50 of up to
     5.7 MB of output by default (`H264_CONF_MEMORY=all` for every one).
@@ -102,7 +153,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     transform_size_8x8_flag, and bS 2 by the 8x8 transform block.
   - **The tables** were read from the spec (the scan and the default lists from its text, 8-317 and 8-318 from the
     page) and agree with ffmpeg's, value for value.
-  - **Tests:** 620 known answers of `scripts/refs/h264_intra_ref.py --answers-8x8` (every mode under every
+  - **Tests:** 560 known answers of `scripts/refs/h264_intra_ref.py --answers-8x8` (every mode under every
     availability, every qP flat and scaled, 40 combinations of present, default and absent lists, 60 whole
     macroblocks of five kinds), 24 pictures of `h264_deblock_ref.py --answers-8x8`, every earlier answer of both ports
     unchanged; four small x264 High streams decoded in CI, each agreed on by ffmpeg and a second decoder; scaling from

@@ -131,7 +131,7 @@ fmt-check:
 
 .PHONY: vet
 # the library's own include chain (0.8.12: programs/smoke.cyr now includes dist/drishti.cyr, which vet reads as an
-# untrusted, non-source dependency; the 55 modules src/main.cyr wires are what vet audits)
+# untrusted, non-source dependency; the modules src/main.cyr wires are what vet audits)
 vet:
 	$(CYRIUS) vet src/main.cyr
 

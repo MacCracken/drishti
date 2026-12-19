@@ -6,12 +6,15 @@
 # build/fuzz/ with a fuzz.cfg of "seed iterations 1": worker i fuzzes from seed FIRST_SEED + i. In save mode every
 # mutant is written to the worker's fuzz-cur.ivf (.264) before it is decoded, and one that fails an oracle to fuzz-bad.*,
 # so whatever kills a worker (a crash, a SIGALRM hang) or trips an oracle is on disk. A worker that does not end
-# cleanly keeps its directory and has its input copied to build/fuzz/found-<seed>.ivf. Exit 0 iff every worker ended
-# cleanly. `make fuzz` runs the same harness for a short fixed campaign; this is the long one.
+# cleanly keeps its directory and has its input copied to build/fuzz/found-<seed>.ivf. Exit 0 iff every one of the
+# WORKERS ended cleanly. `make fuzz` runs the same harness for a short fixed campaign; this is the long one.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 W=${1:-4} N=${2:-1000} S0=${3:-1}
+for a in "$W" "$N" "$S0"; do
+    case "$a" in '' | *[!0-9]* | 0) echo "fuzz-campaign: '$a' is not a count from 1 up"; exit 2 ;; esac
+done
 mkdir -p build/fuzz
 H=${FUZZ_HARNESS:-av1}
 case "$H" in av1) EXT=ivf ;; h264) EXT=264 ;; *) echo "fuzz-campaign: no harness $H"; exit 2 ;; esac
@@ -35,4 +38,5 @@ work() {
 }
 export -f work; export ROOT
 seq "$S0" $((S0 + W - 1)) | xargs -P "$W" -I{} bash -c "work {} $N" | tee build/fuzz/campaign.log
-! grep -q FOUND build/fuzz/campaign.log
+ENDED=$(grep -c '^worker seed=[0-9]*: ok' build/fuzz/campaign.log)
+[ "$ENDED" -eq "$W" ] || { echo "fuzz-campaign: $ENDED of $W workers ended cleanly"; exit 1; }

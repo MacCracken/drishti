@@ -369,7 +369,31 @@ def wp2_answers():
     return out
 
 
+def lanes():
+    """src/h264_inter.cyr's four-lane arithmetic, written out on Python's integers, over every value b1 / h1 and j1 can
+    take (every lane at once: the value, both ends, and one more): the biased sums, the shifts and THE CLIP."""
+    M64, ONE = (1 << 64) - 1, 0x0001000100010001
+
+    def clip(v, bias):
+        v = ((v | 0x8000800080008000) - bias * ONE) & M64
+        v &= (((v >> 15) & ONE) * 0x7FFF) & M64
+        return (v | ((((v >> 8) & ONE) * 255) & M64)) & 0x00FF00FF00FF00FF
+
+    for t in range(-2550, 10711):
+        ts = [t, -2550, 10710, (t * 7) % 13261 - 2550]
+        v = sum((x + 2560 + 16) << (16 * i) for i, x in enumerate(ts))
+        assert clip((v >> 5) & 0x07FF07FF07FF07FF, 80) == sum(Clip1Y((x + 16) >> 5) << (16 * i) for i, x in enumerate(ts))
+    lo, hi = -214200, 475320
+    for j in range(lo, hi + 1):
+        js = [j, lo, hi, (j * 7 - lo) % (hi - lo + 1) + lo]
+        b = [x + 81920 + (256 << 10) + 512 for x in js]
+        assert min(b) >= 0 and max(b) < 1 << 32
+        v = (((b[0] | b[2] << 32) >> 10) & 0x000003FF000003FF) | ((((b[1] | b[3] << 32) >> 10) & 0x000003FF000003FF) << 16)
+        assert clip(v, 336) == sum(Clip1Y((x + 512) >> 10) << (16 * i) for i, x in enumerate(js))
+
+
 def check():
+    lanes()
     # 8.4.3 by hand: current 7 between nothing, pic0 6, pic1 4: tb 1, td -2, tx -8192, DistScaleFactor -128 -> w1 -32
     assert implicit_weights(7, 6, 4, 0, 0) == (96, -32)
     # equal weights are the default prediction, ( a + b + 1 ) >> 1

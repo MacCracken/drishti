@@ -3,7 +3,7 @@
 
 Usage: scripts/h264-seeds.py [OUTDIR]     (default tests/h264/seeds)
 
-Between them they use every tool the decoder has: CAVLC and CABAC, I, P and B slices, several references with list
+Between them they use most of the decoder's tools: CAVLC and CABAC, I, P and B slices, several references with list
 modification and memory management, long-term references, explicit and implicit weights, both direct modes, I_PCM,
 several slices, constrained intra prediction, cropping, the 8x8 transform and scaling matrices. x264 and openh264 encode
 ffmpeg's testsrc2; three more are crafted by scripts/refs/h264_cabac_enc_ref.py (tools neither encoder uses).

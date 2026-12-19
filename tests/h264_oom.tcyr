@@ -3,37 +3,80 @@
 # / B, long-term references, weights, the 8x8 transform, scaling matrices), a decoder is made and the stream decoded
 # to its flush with the k-th allocation failing, for every k. Each such decode must stop with DR_ERR_OOM and nothing
 # else: not a crash, not another code, not a decode that went on without what it asked for (dr_alloc_sweep). And the
-# decoder that failed, reset, must then decode the stream whole: a failure leaves nothing half-made behind.
+# decoder that failed, reset, must then decode the stream whole, every sample (the digest of seeds.tsv): a failure
+# leaves nothing half-made or spoilt behind. The tables and scratch built once for every decoder are forgotten before
+# each run, so their allocations are among those that fail (the 0.9.3 cut's review: they had been built before the
+# sweep began, and nothing failed CABAC's).
 include "src/main.cyr"
 
 var Om_Buf = 0;    # [16384] the stream
 var Om_Len = 0;
 var Om_Dec = 0;    # the last decoder made (0 when making it failed)
 var Om_Pics = 0;
+var Om_Yuv = 0;    # the digest of its samples, as seeds.tsv's (tests/h264_corpus.fcyr's fz_drain)
+var Om_YuvN = 0;
+
+# every table and scratch the modules build once, forgotten: the next decoder builds them again
+fn om_forget_tables(): i64 {
+    H264_CAVLC_T = 0;
+    H264_CABAC_MN = 0;
+    H264_MC_SCR = 0;
+    H264_RC_TAB = 0;
+    H264_DB_TAB = 0;
+    H264_SH_SCR = 0;
+    H264_SH_PWT = 0;
+    return 0;
+}
+# every picture ready, counted and digested
+fn om_take(d): i64 {
+    var f = h264_decoder_output(d);
+    while (f != 0) {
+        var p = 0;
+        while (p < 3) {
+            var y = 0;
+            while (y < dr_frame_plane_height(f, p)) {
+                var x = 0;
+                while (x < dr_frame_plane_width(f, p)) {
+                    Om_Yuv = ((Om_Yuv * 31) + dr_frame_get(f, p, x, y) + Om_YuvN) % 2147483648;
+                    Om_YuvN = Om_YuvN + 1;
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            p = p + 1;
+        }
+        Om_Pics = Om_Pics + 1;
+        f = h264_decoder_output(d);
+    }
+    return 0;
+}
 
 # The stream through d, a picture at a time, to its flush: DR_OK or the first error; Om_Pics its pictures.
 fn om_decode(d): i64 {
     var off = 0;
     Om_Pics = 0;
+    Om_Yuv = 0;
+    Om_YuvN = 0;
     var rc = DR_OK;
     while (off < Om_Len) {
         var used = 0;
         rc = h264_decoder_push_annexb(d, Om_Buf + off, Om_Len - off, &used);
         if (rc != DR_OK) { return rc; }
         off = off + used;
-        while (h264_decoder_output(d) != 0) { Om_Pics = Om_Pics + 1; }
+        om_take(d);
     }
     rc = h264_decoder_flush(d);
-    while (h264_decoder_output(d) != 0) { Om_Pics = Om_Pics + 1; }
+    om_take(d);
     return rc;
 }
 fn h264_oom_op(arg): i64 {
+    om_forget_tables();
     Om_Dec = h264_decoder_new();
     if (Om_Dec == 0) { return DR_ERR_OOM; }
     return om_decode(Om_Dec);
 }
 
-fn om_seed(name, pics): i64 {
+fn om_seed(name, pics, digest): i64 {
     Om_Buf = alloc(16384);
     Om_Len = file_read_all(name, Om_Buf, 16384);
     assert_gt(Om_Len, 16, name);
@@ -50,23 +93,23 @@ fn om_seed(name, pics): i64 {
         if (rc != DR_ERR_OOM) { bad = bad + 1; }
         if (Om_Dec != 0) {
             h264_decoder_reset(Om_Dec);
-            if ((om_decode(Om_Dec) != DR_OK) || (Om_Pics != pics)) { bad = bad + 1; }
+            if ((om_decode(Om_Dec) != DR_OK) || (Om_Pics != pics) || (Om_Yuv != digest)) { bad = bad + 1; }
         }
         k = k + 1;
     }
-    assert_eq(bad, 0, "and the decoder that failed, reset, decodes every picture");
+    assert_eq(bad, 0, "and the decoder that failed, reset, decodes every picture, every sample");
     return 0;
 }
 
 fn main() {
     alloc_init();
     test_group("H.264 OOM fault injection over whole streams");
-    om_seed("tests/h264/seeds/cavlc-i.264", 2);
-    om_seed("tests/h264/seeds/cavlc-p-ltr.264", 8);
-    om_seed("tests/h264/seeds/cabac-p-weighted.264", 6);
-    om_seed("tests/h264/seeds/high-cavlc-p-crop.264", 4);
-    om_seed("tests/h264/seeds/high-cabac-b-cqm.264", 5);
-    om_seed("tests/h264/seeds/craft-b-lt.264", 4);
+    om_seed("tests/h264/seeds/cavlc-i.264", 2, 1008568640);
+    om_seed("tests/h264/seeds/cavlc-p-ltr.264", 8, 2063897300);
+    om_seed("tests/h264/seeds/cabac-p-weighted.264", 6, 1615424932);
+    om_seed("tests/h264/seeds/high-cavlc-p-crop.264", 4, 1473027448);
+    om_seed("tests/h264/seeds/high-cabac-b-cqm.264", 5, 1334565430);
+    om_seed("tests/h264/seeds/craft-b-lt.264", 4, 608277684);
     return assert_summary();
 }
 

@@ -8,7 +8,7 @@ judges drishti against the JM reference decoder's output and syntax traces (the
 JVT conformance vectors of ITU-T H.264.1), and against ffmpeg and openh264 where
 both agree (streams x264 and openh264 encode here).
 
-EIGHT SECTIONS (refs: see REFS_PORT below):
+SEVEN SECTIONS (refs: see REFS_PORT below):
   trace    every vector whose zip carries a syntax trace with header elements:
            drishti's trace mode (every SPS / PPS / slice header element it reads)
            against the trace, element by element, name and value; and where the
@@ -51,7 +51,9 @@ A case that does BETTER than its expectation fails too, so an expectation cannot
 go stale. Since 0.9.3 every in-scope case is `all` (or `first N`): the refusals
 left are the out-of-scope vectors', each held to its reason.
 
-A CASE THAT DID NOT RUN IS NOT A PASS. Every case ends MATCHED, REGRESSED or
+A CASE THAT DID NOT RUN IS NOT A PASS. A section named wrongly, a run of no
+case at all, and a whole section with other than its known number of cases
+(CASES) fail. Every case ends MATCHED, REGRESSED or
 SKIPPED, and a case that ran but could not be judged (a vector whose bytes are
 not the pinned ones, a reference of the wrong size, two reference decoders that
 disagree) is REGRESSED. Nothing is scored from an earlier run's files: each case
@@ -89,13 +91,18 @@ PROG = os.path.join(ROOT, 'build', 'drishti-h264-conformance')
 MANIFEST = os.path.join(ROOT, 'tests', 'h264', 'jvt.tsv')
 JVT_BASE = os.environ.get('H264_CONF_JVT_BASE', 'https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance')
 ONLY = re.compile(os.environ.get('H264_CONF_ONLY', ''))
-SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', 'trace,fftrace,refs,decode,memory,gen,invalid').split(','))
+ALL_SECTIONS = ('trace', 'fftrace', 'refs', 'decode', 'memory', 'gen', 'invalid')
+SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', ','.join(ALL_SECTIONS)).split(','))
 JOBS = int(os.environ.get('H264_CONF_JOBS', str(os.cpu_count() or 4)))
 KEEP = os.environ.get('H264_CONF_KEEP') == '1'
 # the memory section decodes a vector three times: by default only those whose reference holds at most this many bytes
 # (up to 150 QCIF or 37 CIF pictures)
 MEMORY_YUV = 1 << 62 if os.environ.get('H264_CONF_MEMORY') == 'all' else 5702400
 ALLOW_SKIP = os.environ.get('H264_CONF_ALLOW_SKIP') == '1'
+# The cases each section has, run whole: a case that quietly stops existing (a vector whose check returns nothing) would
+# otherwise leave a run that still says "0 REGRESSED" (the 0.9.3 cut's review). Change a number here with the case.
+CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 57,
+         'invalid': 13}
 TIMEOUT = 900   # seconds per drishti run
 
 # ---------------------------------------------------------------------------
@@ -825,6 +832,18 @@ def foreign_trace_case(v, z, member, kind, trace_path):
         'transform_size_8x8_flag 1' % (h, n_el, n_sl, n_8x8)
 
 
+def unparsed(v, path):
+    """Why drishti's trace of an in-scope vector is no evidence: a slice whose data it did not parse ("# no-data"), or no
+    slice at all; or None. (The comparisons skip a slice without data, as an out-of-scope stream's must be.)"""
+    if not v.in_scope:
+        return None
+    with open(path) as f:
+        marks = [line.split()[1] for line in f if line.startswith(('# data', '# no-data'))]
+    if not marks or 'no-data' in marks:
+        return '%d of %d slices of an in-scope stream were not parsed' % (marks.count('no-data'), len(marks))
+    return None
+
+
 def ours_elements(path):
     out = []
     with open(path) as f:
@@ -846,6 +865,7 @@ class Vector:
         (self.name, self.folder, self.sha256, self.stream, self.yuv, self.trace, self.w, self.h,
          self.expect) = fields[:9]
         self.scope = fields[9] if len(fields) > 9 else 'in'   # documentation: what the final expectation is
+        self.in_scope = self.scope.split()[0] == 'in'         # ("in", or "in (a note)"; not "interlaced")
         # "zip:variant" names one of several streams in a zip (alphaconformanceG holds three)
         self.w = int(self.w)
         self.h = int(self.h)
@@ -991,6 +1011,10 @@ def refs_case(v, wd, stream):
         return ('refs', v.name, 'REGRESSED', 'trace run exit %d: %s' % (
             r.returncode, r.stdout.strip().splitlines()[-1:] if r.stdout else ''))
     trace = os.path.join(wd, 'build', 'h264-trace.txt')
+    # (the port derives its events from the headers in this same trace: an empty one would leave both with nothing)
+    why = 'drishti traced no header element' if not ours_elements(trace) else unparsed(v, trace)
+    if why:
+        return ('refs', v.name, 'REGRESSED', why)
     ours = ours_ref_events(trace)
     port = port_ref_events(trace)
     if not port or port[0] == ('off',):
@@ -1254,6 +1278,9 @@ def jvt_case(v, section):
                 return (section, v.name, 'REGRESSED', 'trace run exit %d: %s' % (
                     r.returncode, r.stdout.strip().splitlines()[-1:] if r.stdout else ''))
             fails = [l for l in r.stdout.splitlines() if 'FAILED' in l]
+            why = unparsed(v, os.path.join(wd, 'build', 'h264-trace.txt'))
+            if why:
+                return (section, v.name, 'REGRESSED', why)
             ours = ours_elements(os.path.join(wd, 'build', 'h264-trace.txt'))
             member, _, mode = v.trace.partition('#')
             mode = set(mode.split(',')) if mode else set()
@@ -1341,6 +1368,9 @@ def jvt_case(v, section):
             failed = [l for l in r.stdout.splitlines() if 'FAILED' in l]
             if failed:
                 return (section, v.name, 'REGRESSED', failed[0])
+            why = unparsed(v, os.path.join(wd, 'd', 'build', 'h264-trace.txt'))
+            if why:
+                return (section, v.name, 'REGRESSED', why)
             ours = ours_elements(os.path.join(wd, 'd', 'build', 'h264-trace.txt'))
             for k, (a, b) in enumerate(zip(ours, ff)):
                 if a != b:
@@ -1389,7 +1419,7 @@ def jvt_case(v, section):
                 return (section, v.name, 'REGRESSED', 'expected refusal "%s"; got %d frames then %s' % (
                     expect[2], frames, failure or ('refusal "%s"' % refusal if refusal else 'no refusal')))
             if v.scope.startswith('in') and v.yuv != '-':
-                # an in-scope vector's reference must already be whole 4:2:0 8-bit frames of the manifest's size, so
+                # an in-scope vector's reference (and an interlaced one's) must already be whole 4:2:0 8-bit frames of the manifest's size, so
                 # a wrong member or size shows now, not when its pictures first decode
                 fsize = v.w * v.h + 2 * ((v.w // 2) * (v.h // 2))
                 n = z.getinfo(v.yuv).file_size
@@ -1744,6 +1774,10 @@ def gen_case(c):
 #     before it stopped must be ffmpeg's first ones: those h264_decoder_flush releases, proven to come first in the
 #     stream's output order (the decode section's best effort is not: with units swapped, a picture can be missing
 #     between two it holds);
+#   * both stop: the pictures drishti showed before must be ffmpeg's first ones or the undamaged seed's (ffmpeg drops or
+#     damages a picture in 6 of them where drishti shows the seed's own);
+#   * the split of each seed's mutants over these outcomes is INVALID_SPLIT's: a decoder that refuses more than it did,
+#     or a flush that shows less, changes it;
 #   * drishti alone decodes it: REGRESSED, a stream the decoder should have refused and decoded silently instead —
 #     unless it is in INVALID_LENIENT, with why drishti is right to.
 # Two of ffmpeg's habits are not complaints about the stream. It says "no frame!" of an access unit without a picture
@@ -1753,6 +1787,23 @@ def gen_case(c):
 # ---------------------------------------------------------------------------
 INVALID_PER = 40
 INVALID_LENIENT = {
+}
+# of each seed's mutants: those both decode, those both stop at, those drishti alone stops at; and the pictures shown
+# before a stop, in both together
+INVALID_SPLIT = {
+    'cabac-b-pyramid': (9, 21, 10, 32),
+    'cabac-p-weighted': (7, 23, 10, 29),
+    'cavlc-b-spatial': (12, 25, 3, 22),
+    'cavlc-i': (15, 24, 1, 2),
+    'cavlc-p-layers': (10, 25, 5, 70),
+    'cavlc-p-ltr': (6, 27, 7, 61),
+    'cavlc-p-slices': (4, 35, 1, 23),
+    'craft-a': (7, 32, 1, 0),
+    'craft-b-lt': (3, 36, 1, 9),
+    'craft-b-w1': (3, 37, 0, 12),
+    'high-cabac-b-cqm': (6, 22, 12, 15),
+    'high-cabac-i': (17, 18, 5, 3),
+    'high-cavlc-p-crop': (6, 27, 7, 10),
 }
 
 
@@ -1839,6 +1890,13 @@ def sets_in_order(us):
     return out
 
 
+def seed_frame_size(name):
+    """The bytes of one 4:2:0 picture of a seed, from tests/h264/seeds/seeds.tsv."""
+    with open(os.path.join(ROOT, 'tests', 'h264', 'seeds', 'seeds.tsv'), encoding='utf-8') as f:
+        w, h = next(map(int, l.split('\t')[2:4]) for l in f if l.split('\t')[0] == name)
+    return w * h + 2 * (((w + 1) // 2) * ((h + 1) // 2))
+
+
 def invalid_case(name):
     if not ONLY.search(name):
         return None
@@ -1851,12 +1909,18 @@ def invalid_case(name):
         with open(os.path.join(ROOT, 'tests', 'h264', 'seeds', name + '.264'), 'rb') as f:
             seed = nal_units(f.read())
         rng = random.Random('0.9.3 ' + name)
-        n = dict.fromkeys(('same', 'both', 'stopped', 'lenient'), 0)
+        n = dict.fromkeys(('same', 'both', 'stopped', 'lenient', 'shown'), 0)
+        p = os.path.join(wd, 'm.264')
+        with open(p, 'wb') as f:
+            f.write(b''.join(b'\x00\x00\x01' + bytes(u) for u in seed))
+        said, clean = ffmpeg_strict(wd, p)
+        if said is not None:
+            return ('invalid', name, 'REGRESSED', 'cannot judge: ffmpeg says of the undamaged seed: ' + said)
+        fsize = seed_frame_size(name)
         for k in range(INVALID_PER):
             us, what = mutant(rng, seed)
             data = b''.join(b'\x00\x00\x01' + bytes(u) for u in us)
             at = 'mutant %d (%s): ' % (k, what)
-            p = os.path.join(wd, 'm.264')
             with open(p, 'wb') as f:
                 f.write(data)
             out = os.path.join(wd, 'build', 'h264-out.yuv')
@@ -1873,6 +1937,8 @@ def invalid_case(name):
                 with open(out, 'rb') as f:
                     ours = f.read()
             stopped = r.returncode != 0
+            if stopped:
+                n['shown'] += len(ours) // fsize
             said, theirs = ffmpeg_strict(wd, p)
             if said is not None and re.match(r'sps_id \d+ out of range', said):
                 with open(p, 'wb') as f:
@@ -1887,13 +1953,20 @@ def invalid_case(name):
                     return ('invalid', name, 'REGRESSED', at + 'the pictures shown before the stop are not ffmpeg\'s first')
                 n['stopped'] += 1
             elif stopped:
+                if theirs[:len(ours)] != ours and clean[:len(ours)] != ours:
+                    return ('invalid', name, 'REGRESSED', at + 'the pictures shown before the stop are neither ffmpeg\'s '
+                            'first nor the seed\'s')
                 n['both'] += 1
             elif (name, k) in INVALID_LENIENT:
                 n['lenient'] += 1
             else:
                 return ('invalid', name, 'REGRESSED', at + 'decoded whole; ffmpeg: ' + said)
-        return ('invalid', name, 'MATCHED', '%d mutants: %d decode as in ffmpeg, %d stop in both, %d in drishti alone, %d '
-                'decode in drishti alone' % (INVALID_PER, n['same'], n['both'], n['stopped'], n['lenient']))
+        got = (n['same'], n['both'], n['stopped'], n['shown'])
+        detail = '%d mutants: %d decode as in ffmpeg, %d stop in both, %d in drishti alone, %d decode in drishti alone; ' \
+            '%d pictures shown before a stop' % (INVALID_PER, n['same'], n['both'], n['stopped'], n['lenient'], n['shown'])
+        if got != INVALID_SPLIT.get(name):
+            return ('invalid', name, 'REGRESSED', 'the split is not %s: %s' % (INVALID_SPLIT.get(name), detail))
+        return ('invalid', name, 'MATCHED', detail)
     finally:
         if not KEEP:
             shutil.rmtree(wd, ignore_errors=True)
@@ -1913,6 +1986,10 @@ def run_job(i):
 
 
 def main():
+    unknown = SECTIONS - set(ALL_SECTIONS)
+    if unknown:
+        print('h264 conformance: no section %s (there are %s)' % (', '.join(sorted(unknown)), ', '.join(ALL_SECTIONS)))
+        return 1
     os.chdir(ROOT)
     os.makedirs(WORK, exist_ok=True)
     b = subprocess.run(['cyrius', 'build', 'programs/h264-conformance.cyr', PROG], capture_output=True, text=True)
@@ -1941,8 +2018,18 @@ def main():
         sec, name, verdict, detail = res
         counts[verdict] += 1
         print('%-9s %-7s %-34s %s' % (verdict, sec, name, detail))
+    # whole sections have the cases they are known to have (one with a skip cannot be counted: it ends 2 below)
+    if not ONLY.pattern:
+        for sec in [x for x in ALL_SECTIONS if x in SECTIONS]:
+            mine = [res for res in results if res is not None and res[0] == sec]
+            if len(mine) != CASES[sec] and not any(res[2] == 'SKIPPED' for res in mine):
+                counts['REGRESSED'] += 1
+                print('REGRESSED %-7s the section ran %d cases, not its %d' % (sec, len(mine), CASES[sec]))
     print('h264 conformance: %d matched, %d REGRESSED, %d skipped' % (
         counts['MATCHED'], counts['REGRESSED'], counts['SKIPPED']))
+    if sum(counts.values()) == 0:
+        print('h264 conformance: NO CASE RAN (H264_CONF_ONLY matches none): nothing was judged')
+        return 1
     if counts['REGRESSED'] > 0:
         return 1
     if counts['SKIPPED'] > 0:

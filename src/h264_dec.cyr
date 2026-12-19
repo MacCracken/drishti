@@ -33,9 +33,13 @@
 # proven to come first in the stream's output order (max_num_reorder_frames
 # bounds what the decode never reached; h264_dpb_flush_stopped).
 #
-# MEMORY (0.9.3; ADR 0002's model): a decoder settles at what its largest picture and unit need, however long the
-# stream. The pictures are pooled (src/h264_dpb.cyr): no more of them than Table A-1's largest MaxDpbMbs holds, the
-# picture being decoded, and those ready that the caller has not taken (capped: H264_DEC_MAX_READY). A unit's working
+# MEMORY (0.9.3; ADR 0002's model): a decoder's memory is bounded by the pictures and units it has seen, however long
+# the stream, and one whose picture size stays the same settles at what that size needs. The pictures are pooled
+# (src/h264_dpb.cyr): no more of them held than Table A-1's largest MaxDpbMbs, the picture being decoded, and those
+# ready that the caller has not taken (capped: H264_DEC_MAX_READY). Sizes that GROW cost more than the largest alone:
+# a pool frame regrows to at least twice its planes, and a frame freed at the change is not regrown at once but has a
+# new one beside it (src/frame.cyr dr_frame_pool_take), so three growing sizes took 2.8 GB where the largest, 544 x 256
+# macroblocks, takes 1.0 (the 0.9.3 cut's review). h264_decoder_set_frame_size_limit bounds it all. A unit's working
 # memory — its RBSP, the bit reader, the parse of a header or a parameter set — comes from one of two arenas,
 # rewound in turn: only the last slice's header outlives its unit, and only until the next slice (its picture's
 # boundary and marking read it), so the arena without it is always free to rewind. What lives on is kept and reused:
@@ -470,23 +474,31 @@ fn h264_decoder_pic(d): i64 { return load64(d + 48); }
 
 # Push the NAL units of an Annex-B byte stream buf[0..len) in order until one leaves a picture ready for output, or
 # the buffer ends: *out_used is the bytes pushed, so the caller takes its pictures (h264_decoder_output) and resumes
-# at buf + *out_used (len once the buffer is done, or after an error). A picture P_Skip codes can cost a few bytes, so
-# a whole stream pushed at once would hold every picture until the call returned (the 0.9.1 review: 1.2 GB from a
-# 10 KB stream). Returns DR_OK, the scan's error, or the decoder's sticky error.
+# at buf + *out_used (the next unit's start code; len once the buffer is done, the zero bytes B.1 allows after a unit
+# included, or after an error). A picture P_Skip codes can cost a few bytes, so a whole stream pushed at once would hold
+# every picture until the call returned (the 0.9.1 review: 1.2 GB from a 10 KB stream). A buffer of zero bytes alone
+# carries no unit and is no error. Returns DR_OK, the scan's error, DR_ERR_BOUNDS (a negative len, nothing used), or the
+# decoder's sticky error.
 fn h264_decoder_push_annexb(d, buf, len, out_used): i64 {
+    store64(out_used, 0);
+    if (len < 0) { return h264_dec_fail(d, DR_ERR_BOUNDS); }
     store64(out_used, len);
-    if (len < 0) { return h264_dec_fail(d, DR_ERR_OOM); }
     var s = h264_scan_start(load64(d + 72), buf, len);
     while (1) {
         var nal = 0;
         var nsize = 0;
         var rc = h264_scan_next(s, &nal, &nsize);
         if (rc == H264_NAL_END) { return load64(d + 8); }
-        if (rc != DR_OK) { return h264_dec_fail(d, rc); }
+        if (rc != DR_OK) {   # no start code in the buffer
+            var z = 0;
+            while ((z < len) && (load8(buf + z) == 0)) { z = z + 1; }
+            if (z == len) { return load64(d + 8); }
+            return h264_dec_fail(d, rc);
+        }
         rc = h264_decoder_push(d, nal, nsize);
         if (rc != DR_OK) { return rc; }
         if (h264_dpb_count(load64(d + 56), H264_SLOT_READY) > 0) {
-            store64(out_used, (nal + nsize) - buf);
+            store64(out_used, h264_scan_pos(s));
             return DR_OK;
         }
     }

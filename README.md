@@ -9,7 +9,7 @@ repo, codec families as flat modules behind a single distlib bundle.
 | Family | Lanes | Replaces | Modules |
 |--------|-------|----------|---------|
 | **AV1** | decode + encode | dav1d + rav1e | 44 × `src/av1_*.cyr` — **closed at 0.8.11, audited and optimized at 0.8.12.** **`make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped** over both lanes. Decode: every gated frame bit-exact against libaom's `aomdec` (its lightfield decoder for tile lists), with dav1d as a tie-break. Encode: every picture and clip drishti codes decodes in `aomdec` and dav1d to exactly drishti's reconstruction |
-| **H.264/AVC** | decode + encode | openh264 | 11 × `src/h264_*.cyr` — **0.9.2: Main decodes bit-exact to JM.** **`make conformance-h264` 690 matched / 0 regressed / 0 skipped**: every JVT conformance vector's headers held to its own trace and to ffmpeg's; the CAVLC and CABAC slices (I, P and B) symbol by symbol to JM's decoder traces; every progressive vector's reference marking and both lists to a spec-literal port and to ffmpeg; 79 vectors every frame bit-exact to JM's output, the in-scope vectors left the 22 FRExt ones that need the 8x8 transform, every other vector refused with its reason; 47 x264 / openh264 encodes where two decoders agree |
+| **H.264/AVC** | decode + encode | openh264 | 12 × `src/h264_*.cyr` — **0.9.3: decode is done: Constrained Baseline, Main and High bit-exact to JM.** **`make conformance-h264` 821 matched / 0 regressed / 0 skipped**: every JVT conformance vector's headers held to its own trace and to ffmpeg's; the CAVLC and CABAC slices (I, P and B) symbol by symbol to JM's decoder traces; every progressive vector's reference marking and both lists to a spec-literal port and to ffmpeg; all 102 in-scope streams bit-exact to JM's output, every other vector refused with its reason; 57 x264 / openh264 encodes where two decoders agree; 520 invalid streams held to ffmpeg |
 | **H.265/HEVC** | decode only | libde265 | `src/h265_nal.cyr`, `src/h265_ps.cyr` — bitstream/header layer |
 | **VP8/VP9** | decode + encode | libvpx | `src/vpx_bool.cyr`, `src/vp8.cyr`, `src/vp9.cyr` — bitstream/header layer |
 
@@ -21,7 +21,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/ivf.cyr`, `src/frame.cyr`):
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 and the shared YUV frame buffer.
 
-## Status — 0.9.2: AV1 closed; H.264 decodes Main
+## Status — 0.9.3: AV1 closed; H.264 decodes
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -55,19 +55,22 @@ STATUS** in [`docs/development/roadmap.md`](docs/development/roadmap.md), which 
 
 **H.264 (0.9.x, at openh264 parity: progressive 8-bit 4:2:0 Constrained Baseline, Main and High; interlaced coding,
 other bit depths and chroma formats, FMO, ASO, redundant slices, SP / SI and data partitioning refused on purpose).**
-It decodes I, P and B slices under CAVLC and CABAC with the 4x4 transform (Constrained Baseline and Main): intra and
-inter prediction (motion vectors of both lists, direct prediction spatial and temporal, bi-prediction, quarter- and
-eighth-sample interpolation, explicit and implicit weights), the transforms, the deblocking filter, reference
-pictures (marking with every memory management operation, long-term references, the gaps in frame_num, both lists
-with their modifications), picture order count of all three types, C.4's output-order buffer, output in order and
-cropped, through a streaming API (`h264_decoder_push`, `_output`, `_flush`, `_reset`, `_set_frame_size_limit`). It is judged by `make conformance-h264`
-against the JVT conformance suite of ITU-T H.264.1 (JM's traces and output), against a spec-literal port and ffmpeg
-for its reference pictures, and against x264 and openh264 encodes where two decoders agree (ffmpeg with openh264, or
-for B pictures with GStreamer's Vulkan decoder); every in-scope vector of the suite, High's 8x8 transform and scaling
-matrices included, decodes every frame bit-exact to JM. There is no H.264 encoder yet (0.9.4 on).
+It decodes I, P and B slices under CAVLC and CABAC: intra prediction, inter prediction (motion vectors of both lists,
+direct prediction spatial and temporal, bi-prediction, quarter- and eighth-sample interpolation, explicit and implicit
+weights), the 4x4 and 8x8 transforms under scaling matrices, the deblocking filter, reference pictures (marking with
+every memory management operation, long-term references, the gaps in frame_num, both lists with their modifications),
+picture order count of all three types and C.4's output-order buffer, output in order and cropped, through a streaming
+API (`h264_decoder_push`, `_output`, `_flush`, `_reset`, `_set_frame_size_limit`). It is judged by `make
+conformance-h264` against the JVT conformance suite of ITU-T H.264.1 (JM's traces and output), against a spec-literal
+port and ffmpeg for its reference pictures, and against x264 and openh264 encodes where two decoders agree (ffmpeg
+with openh264, or for B pictures with GStreamer's Vulkan decoder): every in-scope vector of the suite decodes every
+frame bit-exact to JM. Its memory is bounded however long the stream, it is fuzzed with mutated real streams and
+fault-injected, and it is scalar and single-threaded: on 640x368 x264 streams it takes 6 to 9 times ffmpeg's CPU time
+on one thread. There is no H.264 encoder yet (0.9.4 on).
 
-**Gates at 0.9.2:** `make test` 69 suites, 44,687 assertions; `make fuzz` 7,442 assertions over six harnesses;
-`make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 690 matched / 0 regressed / 0 skipped.
+**Gates at 0.9.3:** `make test` 70 suites, 45,575 assertions; `make fuzz` 7,448 assertions over seven
+harnesses; `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 821
+matched / 0 regressed / 0 skipped.
 
 The other two families are at their 0.7.0 baseline, the bitstream and header layer:
 - **H.265** — Annex-B scan, two-byte NAL headers, profile_tier_level, VPS / SPS / PPS with crop math and the
@@ -77,7 +80,8 @@ The other two families are at their 0.7.0 baseline, the bitstream and header lay
 
 The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0.7.x** (a conformance-clean decoder)
 and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
-audit and optimization pass). **0.9.x** is H.264 (0.9.0, its first pictures, 0.9.1, Constrained Baseline, and 0.9.2, Main, are out; about a dozen batches in all,
+audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.3 are out: first pictures, Constrained Baseline, Main,
+High, so its decoder is done; the encoder is next; about a dozen batches in all,
 two dozen at most), then **0.10.x** H.265 and **0.11.x** VP8/VP9, a cross-family **audit** arc (0.12.x) and a
 **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full plan:
 [`docs/development/roadmap.md`](docs/development/roadmap.md).
@@ -124,7 +128,9 @@ via a `[deps.drishti]` entry pointing at a git tag.
   a streaming decoder or encoder serves each frame from an arena and a frame pool, so a long stream settles at a
   fixed footprint ([ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md),
   [ADR 0003](docs/adr/0003-encoder-memory-the-decoders-arena-and-pool.md)); what a call returns is valid until the
-  next call on the same instance.
+  next call on the same instance. A caller with untrusted streams should also set the largest frame it will accept
+  (`av1_decoder_set_frame_size_limit`, `h264_decoder_set_frame_size_limit`): a few hundred bytes may otherwise ask for
+  the largest picture the format allows.
 
 ## License
 

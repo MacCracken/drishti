@@ -217,7 +217,14 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   after a memory_management_control_operation 5 ffmpeg sets frame_num to 0 but does not subtract the picture's
   tempPicOrderCnt from its order counts (8.2.1 and its NOTE 1), so a B reference picture carrying an mmco 5, later
   a pic0 / pic1 of implicit weights, is weighted from the wrong count: ffmpeg differs from the Vulkan decoder and
-  drishti there (16 crafted streams), and the gate's agreement rule reports such a case as "cannot judge". ffmpeg's weighting itself (`h264_mb.c` mc_part_weighted, `h264_parse.c`
+  drishti there (16 crafted streams), and the gate's agreement rule reports such a case as "cannot judge".
+  **More departures of the judges**, found by the 0.9.3 cut's review with some 3,000 streams from a random generator of
+  its own (seen in the output, ffmpeg's source not read for them); drishti equals the Vulkan decoder in each of
+  ffmpeg's: with one reference picture a list at equal distances over 127, ffmpeg weights both by a half where 8.4.3's
+  clip of tb and td does not (one stream); it deblocks otherwise where P and B slices of one picture meet (12 of 60);
+  it drops or reorders some pictures after gaps in frame_num (19 of 299). And GStreamer's Vulkan decoder changes its
+  output when an explicit scaling list spells out the flat one, so it cannot judge scaling matrices: ffmpeg and JM do.
+  ffmpeg's weighting itself (`h264_mb.c` mc_part_weighted, `h264_parse.c`
   ff_h264_pred_weight_table) follows 8.4.2.3: its bi-weighting folds the offsets in as ( ( o0 + o1 + 1 ) | 1 ) <<
   logWD before the shift, exactly equal to 8-276 — but its x86 SIMD path departs from its own C path (`-cpuflags 0`
   matches drishti and the Vulkan decoder) on an explicitly weighted B stream with an inferred weight of 128 at logWD
@@ -228,8 +235,9 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the
   manifest `tests/h264/jvt.tsv` pins each zip by sha256, and `scripts/h264-jvt-manifest.py` checks each against the
-  CRC32 the H.264.1 (2010) readme lists. The traces come in five formats (JM's decoder and encoder traces, and SVA's,
-  Toshiba's and VTC's own); `scripts/conformance-h264.py` reads all five and compares every SPS / PPS / slice header
+  CRC32 the H.264.1 (2010) readme lists. The traces come in seven formats (JM's decoder and encoder traces, SVA's,
+  Toshiba's and VTC's own, and from FRExt, 0.9.3, Broadcom's "SAND VIDEO" and Panasonic's); `scripts/conformance-h264.py`
+  reads all seven and compares every SPS / PPS / slice header
   element drishti reads. Errors IN the traces, each checked against the stream's own bytes: the Toshiba trace of
   CANL1_TOSHIBA_G shows `constraint_set1_flag` 0 in its fourth SPS where every SPS of the stream codes 1; JM labels
   `log2_max_mv_length_horizontal` / `_vertical` in swapped order (the values are equal in every vector); the SVA
@@ -241,6 +249,13 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   `coeff_level` — JM prints a block's first non-trailing-one level (when TrailingOnes < 3) as its VLC function reads
   it, before 9.2.2 step 7's `levelCode + 2`, which ldecod applies afterwards as one step away from zero
   (`level += (level > 0) ? 1 : -1`); the comparator turns that printed value into 9.2.2's levelVal.
+- **High (0.9.3)** — 7.3.5 and 7.3.5.3 with transform_size_8x8_flag, 8.3.2.1 (Intra8x8PredMode), 8.3.2.2 (Intra_8x8
+  and 8.3.2.2.1's reference filtering), 8.5.7 (the 8x8 inverse scan), 8.5.9 (LevelScale8x8), 8.5.13 (the 8x8
+  transform), 7.4.2.1.1 / 7.4.2.2 with Table 7-2 (the scaling lists' fall-back rule sets A and B) and Tables 7-3 / 7-4
+  (the default lists), Table 9-43 (ctxBlockCat 5's ctxIdxInc), 9.3.3.1.1.10 (transform_size_8x8_flag), 8.7's 8x8
+  transform edges. The tables are read from the spec's text, (8-317) and (8-318) from its page (they are an image),
+  and equal ffmpeg's value for value (n7.1: `h264data.c`, `h264_ps.c`, `mathtables.c`, `cabac.c`; ffmpeg keeps its
+  default lists in raster order). Memory: A.3.1's MaxDpbMbs of Table A-1, the largest of any level, 696,320.
 - **ffmpeg `trace_headers`** (`libavcodec/cbs_h264_syntax_template.c`) — a third reading of every header, used by
   the gate on the streams it generates (x264 and openh264 encodes), and the source of each generated case's
   property guard.

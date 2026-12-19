@@ -97,6 +97,10 @@ The decision stands. "A long stream settles at a fixed footprint" now means: the
   macroblocks (Table A-1's largest MaxDpbMbs). It is not held to the declared level's: streams that understate it exist.
 
 What grows (the macroblock records, a slot's motion) grows to at least twice its size, up to the largest picture. The
+pool's frames do too, without that cap, and a frame freed at a size change is not regrown at once but has a new one
+beside it: a stream whose pictures grow can take more than its largest size alone needs (2.8 GB against 1.0 for three
+sizes up to 544 x 256 macroblocks, the worst the 0.9.3 cut's review measured), still bounded.
+`h264_decoder_set_frame_size_limit` is the caller's bound, and a caller with untrusted streams should set it. The
 gate is `make conformance-h264`'s `memory` section and `fx_passes` in `tests/h264_dec.tcyr`: three passes through one
 decoder, poisoned, the third equal to the reference and taking no memory.
 
