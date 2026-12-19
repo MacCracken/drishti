@@ -19,7 +19,8 @@
 # 541, printed "641", as a named erratum), rangeTabLPS (Table 9-44) and
 # transIdxLPS / transIdxMPS (Table 9-45) out of the spec, checks each table's
 # structure, and agrees with ffmpeg's tables value for value (--check-ffmpeg);
-# the fill below is its output, unchanged. Per ctxIdx one i64: bytes 2t and
+# the fill below is its output, unchanged (Table 9-43, an 8x8 block's
+# ctxIdxInc, by --emit-8x8; 0.9.3). Per ctxIdx one i64: bytes 2t and
 # 2t + 1 are m and n (two's complement) of initialisation type t (0 I slices,
 # 1 + cabac_init_idc), ( 0, 0 ) where Table 9-11 initialises none. Per
 # pStateIdx one i64: bytes 0..3 rangeTabLPS[ pStateIdx ][ 0..3 ], byte 4
@@ -48,6 +49,7 @@ enum H264CabacConst {
 var H264_CABAC_MN = 0;   # m / n, 1024 i64 (kept; 0 until built)
 var H264_CABAC_ST = 0;   # per pStateIdx, 64 i64 (kept)
 var H264_CABAC_BT = 0;   # B slices' bin strings, 37 i64 (kept; h264_cabac_fill_b)
+var H264_CABAC_T8 = 0;   # Table 9-43, 64 i64 (kept; h264_cabac_fill_8x8)
 
 # The fill: scripts/refs/h264_cabac_ref.py --emit, unchanged.
 fn h264_cabac_fill(mn, st): i64 {
@@ -346,6 +348,21 @@ fn h264_cabac_fill_b(bt): i64 {
     return 0;
 }
 
+# Table 9-43 (ctxBlockCat 5, frame coded macroblocks), read from the spec by `scripts/refs/h264_cabac_ref.py
+# --emit-8x8`, unchanged: per levelListIdx 0..62 significant_coeff_flag's ctxIdxInc | ( last_significant_coeff_flag's
+# << 8 ); entry 63 is not in the table and never read (a block's last coefficient codes neither flag).
+fn h264_cabac_fill_8x8(t8): i64 {
+    dr_fill8(t8, 0, 0, 257, 258, 259, 260, 261, 261, 260);
+    dr_fill8(t8, 8, 260, 259, 259, 260, 260, 260, 261, 261);
+    dr_fill8(t8, 16, 516, 516, 516, 516, 515, 515, 518, 519);
+    dr_fill8(t8, 24, 519, 519, 520, 521, 522, 521, 520, 519);
+    dr_fill8(t8, 32, 775, 774, 779, 780, 781, 779, 774, 775);
+    dr_fill8(t8, 40, 1032, 1033, 1038, 1034, 1033, 1032, 1030, 1035);
+    dr_fill8(t8, 48, 1292, 1293, 1291, 1286, 1545, 1550, 1546, 1545);
+    dr_fill8(t8, 56, 1803, 1804, 1805, 1803, 2062, 2058, 2060, 0);
+    return 0;
+}
+
 # Build the tables once. Returns DR_OK, or DR_ERR_OOM (nothing kept: a later
 # call tries again).
 fn h264_cabac_init(): i64 {
@@ -353,9 +370,12 @@ fn h264_cabac_init(): i64 {
     var mn = dr_alloc_keep(H264_CABAC_NCTX * 8);
     var st = dr_alloc_keep(64 * 8);
     var bt = dr_alloc_keep(37 * 8);
-    if ((mn == 0) || (st == 0) || (bt == 0)) { return DR_ERR_OOM; }
+    var t8 = dr_alloc_keep(64 * 8);
+    if ((mn == 0) || (st == 0) || (bt == 0) || (t8 == 0)) { return DR_ERR_OOM; }
     h264_cabac_fill(mn, st);
     h264_cabac_fill_b(bt);
+    h264_cabac_fill_8x8(t8);
+    H264_CABAC_T8 = t8;
     H264_CABAC_ST = st;
     H264_CABAC_BT = bt;
     H264_CABAC_MN = mn;
@@ -597,20 +617,37 @@ fn h264_cabac_chroma_mode(cab, inc0): i64 {
     return v;
 }
 
-# prev_intra4x4_pred_mode_flag (ctxIdx 68) and rem_intra4x4_pred_mode (ctxIdx
-# 69, FL cMax 7: three bins, the first the least significant, 9.3.2.4).
-fn h264_cabac_prev_flag(cab): i64 {
+# prev_intra4x4_pred_mode_flag / prev_intra8x8_pred_mode_flag (both ctxIdx 68) and rem_intra4x4_pred_mode /
+# rem_intra8x8_pred_mode (both ctxIdx 69, FL cMax 7: three bins, the first the least significant, 9.3.2.4); t8 1
+# for the Intra_8x8 pair (the trace's names).
+fn h264_cabac_prev_flag(cab, t8): i64 {
     var pos = dr_br_bit_pos(load64(cab + 16));
     var v = h264_cabac_decision(cab, 68);
-    h264_cabac_tr(pos, "prev_intra4x4_pred_mode_flag", v);
+    if (t8 != 0) {
+        h264_cabac_tr(pos, "prev_intra8x8_pred_mode_flag", v);
+    } else {
+        h264_cabac_tr(pos, "prev_intra4x4_pred_mode_flag", v);
+    }
     return v;
 }
-fn h264_cabac_rem4x4(cab): i64 {
+fn h264_cabac_rem_mode(cab, t8): i64 {
     var pos = dr_br_bit_pos(load64(cab + 16));
     var v = h264_cabac_decision(cab, 69);
     v = v | (h264_cabac_decision(cab, 69) << 1);
     v = v | (h264_cabac_decision(cab, 69) << 2);
-    h264_cabac_tr(pos, "rem_intra4x4_pred_mode", v);
+    if (t8 != 0) {
+        h264_cabac_tr(pos, "rem_intra8x8_pred_mode", v);
+    } else {
+        h264_cabac_tr(pos, "rem_intra4x4_pred_mode", v);
+    }
+    return v;
+}
+
+# transform_size_8x8_flag (FL cMax 1; ctxIdxOffset 399, ctxIdxInc `inc`: 9.3.3.1.1.10).
+fn h264_cabac_t8_flag(cab, inc): i64 {
+    var pos = dr_br_bit_pos(load64(cab + 16));
+    var v = h264_cabac_decision(cab, 399 + inc);
+    h264_cabac_tr(pos, "transform_size_8x8_flag", v);
     return v;
 }
 
@@ -778,32 +815,42 @@ fn h264_cabac_end_of_slice(cab): i64 {
 }
 
 # ================================================================
-# residual_block_cabac() (7.3.5.3.3), frame macroblocks, ctxBlockCat 0..4
+# residual_block_cabac() (7.3.5.3.3), frame macroblocks, ctxBlockCat 0..5
 # ================================================================
 
-# Table 9-40's ctxIdxBlockCatOffset of ctxBlockCat 0..4: coded_block_flag
-# (cat * 4), significant / last_significant_coeff_flag, coeff_abs_level_minus1.
-fn h264_cabac_sig_cat(cat): i64 {
-    if (cat == 0) { return 0; }
-    if (cat == 1) { return 15; }
-    if (cat == 2) { return 29; }
-    if (cat == 3) { return 44; }
-    return 47;
-}
-fn h264_cabac_abs_cat(cat): i64 {
-    if (cat == 4) { return 39; }
-    return cat * 10;
+# The first ctxIdx of a frame block's significant_coeff_flag (`which` 0), last_significant_coeff_flag (1) and
+# coeff_abs_level_minus1 (2): Table 9-34's ctxIdxOffset 105, 166, 227 plus Table 9-40's ctxIdxBlockCatOffset for
+# ctxBlockCat 0..4; 402, 417, 426 (offset 0) for ctxBlockCat 5. (coded_block_flag: 85 + cat * 4.)
+fn h264_cabac_block_ctx(cat, which): i64 {
+    if (cat == 5) {
+        if (which == 0) { return 402; }
+        if (which == 1) { return 417; }
+        return 426;
+    }
+    if (which == 2) {
+        if (cat == 4) { return 227 + 39; }
+        return 227 + (cat * 10);
+    }
+    var co = 47;
+    if (cat == 0) { co = 0; }
+    if (cat == 1) { co = 15; }
+    if (cat == 2) { co = 29; }
+    if (cat == 3) { co = 44; }
+    if (which == 0) { return 105 + co; }
+    return 166 + co;
 }
 
 # residual_block_cabac( coeffLevel, startIdx, endIdx, maxNumCoeff ) for
 # ctxBlockCat `cat` (Table 9-42: 0 Intra16x16DCLevel, 1 Intra16x16ACLevel, 2
-# LumaLevel4x4, 3 ChromaDCLevel, 4 ChromaACLevel; ChromaArrayType 1). `cbf_inc`
-# is coded_block_flag's ctxIdxInc (9.3.3.1.1.9, the caller's). `coeff`
+# LumaLevel4x4, 3 ChromaDCLevel, 4 ChromaACLevel, 5 LumaLevel8x8;
+# ChromaArrayType 1). `cbf_inc` is coded_block_flag's ctxIdxInc
+# (9.3.3.1.1.9, the caller's); an 8x8 block (maxNumCoeff 64) codes none, it
+# is inferred 1 (7.4.5.3.3; "# cbf8x8" marks it in the trace). `coeff`
 # receives coeffLevel[ 0 .. maxNumCoeff ) (i64), *out_n the number of non-zero
 # levels (0 when coded_block_flag is 0; the CAVLC TotalCoeff's place in the
 # record). significant_coeff_flag and last_significant_coeff_flag take
 # ctxIdxInc levelListIdx (9-21; Min( levelListIdx, 2 ) for ctxBlockCat 3, 9-22,
-# NumC8x8 1), coeff_abs_level_minus1 bin 0 ( ( numDecodAbsLevelGt1 != 0 ) ? 0
+# NumC8x8 1; Table 9-43 for 5), coeff_abs_level_minus1 bin 0 ( ( numDecodAbsLevelGt1 != 0 ) ? 0
 # : Min( 4, 1 + numDecodAbsLevelEq1 ) ) (9-23) and later bins 5 + Min( 4 -
 # ( ctxBlockCat == 3 ), numDecodAbsLevelGt1 ) (9-24): a TU prefix of cMax 14,
 # then the EG0 suffix by DecodeBypass (UEG0, uCoff 14, 9.3.2.3). Returns DR_OK,
@@ -814,26 +861,37 @@ fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n
     while (i < max_num) { store64(coeff + (i * 8), 0); i = i + 1; }
     store64(out_n, 0);
     var pos = dr_br_bit_pos(br);
-    var cbf = h264_cabac_decision(cab, 85 + (cat * 4) + cbf_inc);
-    h264_cabac_tr(pos, "coded_block_flag", cbf);
-    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
-    if (cbf == 0) { return DR_OK; }
-    var sig[16];   # significant_coeff_flag[ 0..15 ] (bytes)
+    if (max_num == 64) {
+        if (H264_TR_ON != 0) { h264_tr_mark("# cbf8x8"); }
+    } else {
+        var cbf = h264_cabac_decision(cab, 85 + (cat * 4) + cbf_inc);
+        h264_cabac_tr(pos, "coded_block_flag", cbf);
+        if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+        if (cbf == 0) { return DR_OK; }
+    }
+    var sig[64];   # significant_coeff_flag[ 0..63 ] (64 bytes: one per coefficient, maxNumCoeff at most 64)
     i = 0;
-    while (i < 16) { store8(&sig + i, 0); i = i + 1; }
-    var so = h264_cabac_sig_cat(cat);
+    while (i < max_num) { store8(&sig + i, 0); i = i + 1; }
+    var so = h264_cabac_block_ctx(cat, 0);
+    var lo = h264_cabac_block_ctx(cat, 1);
     var num = end_idx + 1;
     i = start_idx;
     while (i < (num - 1)) {
         var inc = i;
-        if ((cat == 3) && (inc > 2)) { inc = 2; }
+        var linc = i;
+        if ((cat == 3) && (i > 2)) { inc = 2; linc = 2; }
+        if (cat == 5) {
+            linc = load64(H264_CABAC_T8 + (i * 8));
+            inc = linc & 255;
+            linc = linc >> 8;
+        }
         pos = dr_br_bit_pos(br);
-        var s = h264_cabac_decision(cab, 105 + so + inc);
+        var s = h264_cabac_decision(cab, so + inc);
         h264_cabac_tr(pos, "significant_coeff_flag", s);
         store8(&sig + i, s);
         if (s != 0) {
             pos = dr_br_bit_pos(br);
-            var last = h264_cabac_decision(cab, 166 + so + inc);
+            var last = h264_cabac_decision(cab, lo + linc);
             h264_cabac_tr(pos, "last_significant_coeff_flag", last);
             if (last != 0) { num = i + 1; }
         }
@@ -841,7 +899,7 @@ fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n
     }
     if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
     store8(&sig + (num - 1), 1);
-    var ao = 227 + h264_cabac_abs_cat(cat);
+    var ao = h264_cabac_block_ctx(cat, 2);
     var cap = 4;
     if (cat == 3) { cap = 3; }
     var eq1 = 0;

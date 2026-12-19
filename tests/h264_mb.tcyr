@@ -618,7 +618,7 @@ fn test_mb_cbp_blocks() {
 }
 
 # Which slices this module parses: I, P and B slices under either coder, of a
-# progressive 4:2:0 8-bit sequence with one slice group and no 8x8 transform.
+# progressive 4:2:0 8-bit sequence with one slice group, the 8x8 transform allowed or not.
 fn test_mb_parseable() {
     var st = fx_store(0, 0, 0);
     var sps = h264_ps_store_sps(st, 0);
@@ -643,7 +643,7 @@ fn test_mb_parseable() {
     store64(sh + 16, H264_SLICE_I);
     store64(pps + 16, 0);
     store64(pps + 120, 1);
-    assert_eq(h264_mb_parseable(sps, pps, sh), 0, "transform_8x8_mode_flag: refused not-yet");
+    assert_eq(h264_mb_parseable(sps, pps, sh), 1, "transform_8x8_mode_flag: parsed (0.9.3)");
     store64(pps + 120, 0);
     store64(pps + 32, 1);
     assert_eq(h264_mb_parseable(sps, pps, sh), 0, "slice groups: no");
@@ -2455,6 +2455,300 @@ fn test_b_mv_order() {
     return 0;
 }
 
+# ================================================================
+# transform_size_8x8_flag, Intra_8x8 and LumaLevel8x8 (0.9.3 bite 1)
+# ================================================================
+
+# PPS 0 of fx_store with the High tail: transform_8x8_mode_flag 1, no scaling matrix, second_chroma_qp_index_offset 0.
+fn fx_pps8(st): i64 {
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);               # pic_parameter_set_id
+    dr_ue_write(bw, 0);               # seq_parameter_set_id
+    dr_bw_put_bit(bw, 0);             # CAVLC
+    dr_bw_put_bit(bw, 0);             # bottom field poc flag
+    dr_ue_write(bw, 0);               # one slice group
+    dr_ue_write(bw, 0);               # l0 default
+    dr_ue_write(bw, 0);               # l1 default
+    dr_bw_put_bit(bw, 0);             # weighted_pred_flag
+    dr_bw_put_bits(bw, 0, 2);         # weighted_bipred_idc
+    dr_se_write(bw, 0);               # pic_init_qp_minus26
+    dr_se_write(bw, 0);               # pic_init_qs_minus26
+    dr_se_write(bw, 0);               # chroma_qp_index_offset
+    dr_bw_put_bit(bw, 1);             # deblocking_filter_control_present_flag
+    dr_bw_put_bit(bw, 0);             # constrained_intra_pred_flag
+    dr_bw_put_bit(bw, 0);             # redundant_pic_cnt_present_flag
+    dr_bw_put_bit(bw, 1);             # transform_8x8_mode_flag
+    dr_bw_put_bit(bw, 0);             # pic_scaling_matrix_present_flag
+    dr_se_write(bw, 0);               # second_chroma_qp_index_offset
+    var n = 0;
+    var b = fx_take(bw, &n);
+    return h264_ps_store_add_pps(st, b, n);
+}
+
+# An Intra_8x8 macroblock under CAVLC (7.3.5, 7.3.5.1, 7.3.5.3.1): the flag between mb_type and the four mode
+# pairs, then four 4x4 blocks of one 8x8 block interleaved: block i4's level i is level8x8[ 4 * i + i4 ]. Each
+# block's nC by its own 4x4 neighbours (9.2.1), each TotalCoeff kept.
+fn test_t8_cavlc() {
+    var st = fx_store(0, 0, 0);
+    assert_eq(fx_pps8(st), DR_OK, "the High PPS");
+    var pic = h264_pic_new();
+    var bw = dr_bw_init(256);
+    fx_head(bw, 0, 0);
+    dr_ue_write(bw, 0);               # mb_type I_NxN
+    dr_bw_put_bit(bw, 1);             # transform_size_8x8_flag
+    dr_bw_put_bits(bw, 15, 4);        # prev_intra8x8_pred_mode_flag x 4
+    dr_ue_write(bw, 0);               # intra_chroma_pred_mode
+    dr_ue_write(bw, 29);              # coded_block_pattern 1 (Table 9-4, the Intra_4x4 / Intra_8x8 column)
+    dr_se_write(bw, 0);               # mb_qp_delta
+    dr_bw_put_bits(bw, 1, 2);         # blk 0, nC 0: coeff_token 01 (1 trailing one, TotalCoeff 1)
+    dr_bw_put_bit(bw, 0);             #   +1
+    dr_bw_put_bit(bw, 1);             #   total_zeros 0: level 0 -> level8x8[ 0 ]
+    dr_bw_put_bits(bw, 1, 2);         # blk 1, nC 1 (A: blk 0): 01
+    dr_bw_put_bit(bw, 1);             #   -1
+    dr_bw_put_bits(bw, 3, 3);         #   total_zeros 1 (011): level 1 -> level8x8[ 5 ]
+    dr_bw_put_bit(bw, 1);             # blk 2, nC 1 (B: blk 0): TotalCoeff 0
+    dr_bw_put_bits(bw, 1, 2);         # blk 3, nC ( 0 + 1 + 1 ) >> 1 = 1: 01
+    dr_bw_put_bit(bw, 0);             #   +1
+    dr_bw_put_bits(bw, 1, 9);         #   total_zeros 15 (000000001): level 15 -> level8x8[ 63 ]
+    assert_eq(fx_slice(st, pic, bw, 1), DR_OK, "an Intra_8x8 macroblock of three coefficients parses whole");
+    var mb = h264_pic_mb(pic, 0);
+    assert_eq(h264_mb_t8(mb), 1, "transform_size_8x8_flag kept");
+    assert_eq(h264_mb_kind(mb), H264_MB_I4X4, "its kind I_NxN");
+    var co = h264_pic_coef(pic);
+    assert_eq(load64(co), 1, "level8x8[ 0 ] (block 0's level 0)");
+    assert_eq(load64(co + (5 * 8)), 0 - 1, "level8x8[ 5 ] (block 1's level 1)");
+    assert_eq(load64(co + (63 * 8)), 1, "level8x8[ 63 ] (block 3's level 15)");
+    var nz = 0;
+    var i = 0;
+    while (i < 256) { if (load64(co + (i * 8)) != 0) { nz = nz + 1; } i = i + 1; }
+    assert_eq(nz, 3, "no other luma level");
+    assert_eq(load32(mb + 80), 16777473, "TotalCoeff 1, 1, 0, 1 of blocks 0..3 (0x01000101)");
+    i = 0;
+    while (i < 16) { assert_eq(h264_mb_i4_mode(mb, i), 2, "DC predicted, on every 4x4 block"); i = i + 1; }
+    # without the flag the same macroblock is Intra_4x4: 16 mode pairs
+    bw = dr_bw_init(256);
+    fx_head(bw, 0, 0);
+    dr_ue_write(bw, 0);
+    dr_bw_put_bit(bw, 0);             # transform_size_8x8_flag 0
+    dr_bw_put_bits(bw, 65535, 16);    # prev_intra4x4_pred_mode_flag x 16
+    dr_ue_write(bw, 0);
+    dr_ue_write(bw, 3);               # coded_block_pattern 0
+    assert_eq(fx_slice(st, pic, bw, 1), DR_OK, "the flag 0: Intra_4x4");
+    assert_eq(h264_mb_t8(h264_pic_mb(pic, 0)), 0, "its flag 0");
+    return 0;
+}
+
+# A macroblock's record at `addr` set by hand: decoded in slice 0, I_NxN with transform_size_8x8_flag t8, every mode m.
+fn fx_inxn(pic, addr, t8, m): i64 {
+    var mb = h264_pic_mb(pic, addr);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb + 8, H264_MB_I4X4);
+    store8(mb + H264_MB_T8, t8);
+    var i = 0;
+    while (i < 16) { store8(mb + 64 + i, m); i = i + 1; }
+    return mb;
+}
+
+# The four (or sixteen) modes of macroblock 3 of a 2 x 2 picture with every prev flag 1, from the hand-set
+# macroblocks 1 (above) and 2 (left), packed 4 bits a 4x4 block, block 0 lowest.
+fn fx_modes3(pic, t8): i64 {
+    var mb = fx_inxn(pic, 3, t8, 0);
+    store64(mb, 0 - 1);
+    var b = alloc(8);
+    store64(b, 0 - 1);                # all ones
+    assert_eq(h264_mb_intra_modes(pic, dr_br_init(b, 8), 3, 0, mb), DR_OK, "the modes parse");
+    var v = 0;
+    var i = 0;
+    while (i < 15) { v = v | (h264_mb_i4_mode(mb, i) << (4 * i)); i = i + 1; }   # (block 15 apart: bit 63 is a sign)
+    return v;
+}
+
+# Intra8x8PredMode (8.3.2.1) beside Intra_4x4 neighbours: (8-72) reads 4x4 block luma8x8BlkIdxN * 4 + n, n 1 for A
+# and 2 for B, every other mode being a trap of 0; and Intra4x4PredMode (8.3.1.1) beside Intra_8x8 ones.
+fn test_t8_pred_modes() {
+    var st = fx_store(1, 1, 0);
+    var pic = h264_pic_new();
+    assert_eq(h264_pic_begin(pic, h264_ps_store_sps(st, 0)), DR_OK, "a 2 x 2 picture");
+    fx_inxn(pic, 0, 0, 0);
+    var mb_b = fx_inxn(pic, 1, 0, 0);
+    var mb_a = fx_inxn(pic, 2, 0, 0);
+    store8(mb_a + 64 + 5, 7);         # A of 8x8 block 0: the left macroblock's 8x8 block 1, n 1
+    store8(mb_a + 64 + 13, 4);        # A of block 2: its 8x8 block 3, n 1
+    store8(mb_b + 64 + 10, 6);        # B of block 0: the upper macroblock's 8x8 block 2, n 2
+    store8(mb_b + 64 + 14, 5);        # B of block 1: its 8x8 block 3, n 2
+    # block 0 Min( 7, 6 ) = 6; block 1 Min( 6, 5 ) = 5; block 2 Min( 4, 6 ) = 4; block 3 Min( 4, 5 ) = 4
+    var want = 26214 + (21845 << 16) + (17476 << 32) + (1092 << 48);   # 0x6666, 0x5555, 0x4444, 0x444
+    assert_eq(fx_modes3(pic, 1), want, "Intra8x8PredMode 6, 5, 4, 4, on every 4x4 block of each");
+    assert_eq(h264_mb_i4_mode(h264_pic_mb(pic, 3), 15), 4, "block 15 too");
+    # Intra_4x4 beside Intra_8x8: A's quarters 1 and 3 modes 3 and 8, B's quarters 2 and 3 modes 7 and 5
+    mb_b = fx_inxn(pic, 1, 1, 0);
+    mb_a = fx_inxn(pic, 2, 1, 0);
+    store32(mb_a + 64 + 4, 50529027);      # 3 x 4
+    store32(mb_a + 64 + 12, 134744072);    # 8 x 4
+    store32(mb_b + 64 + 8, 117901063);     # 7 x 4
+    store32(mb_b + 64 + 12, 84215045);     # 5 x 4
+    # block 0 Min( 3, 7 ) = 3 and every later block's minimum goes through an earlier 3
+    assert_eq(fx_modes3(pic, 0) & 4095, 819, "Intra4x4PredMode of blocks 0, 1, 2: 3 (0x333)");
+    store32(mb_a + 64 + 4, 134744072);     # A's quarter 1 mode 8: block 0 Min( 8, 7 ) = 7, block 4 Min( 7, 5 ) = 5
+    var v = fx_modes3(pic, 0);
+    assert_eq(v & 15, 7, "block 0: B's quarter 2");
+    assert_eq((v >> 16) & 15, 5, "block 4: B's quarter 3");
+    return 0;
+}
+
+# 1 when an Inter macroblock of kind k, mb_type mbt, sub_mb_type s0..s3 and CodedBlockPatternLuma cbp codes the flag.
+fn fx_t8_coded(pic, k, mbt, cbp, s0, s1, s2, s3): i64 {
+    var mb = h264_pic_mb(pic, 0);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb + 8, k);
+    store64(mb + 16, mbt);
+    store64(mb + 24, cbp);
+    store8(mb + H264_MB_SUB, s0);
+    store8(mb + H264_MB_SUB + 1, s1);
+    store8(mb + H264_MB_SUB + 2, s2);
+    store8(mb + H264_MB_SUB + 3, s3);
+    return h264_mb_t8_coded(pic, mb);
+}
+
+# When an Inter macroblock codes transform_size_8x8_flag (7.3.5), case by case.
+fn test_t8_presence() {
+    var st = fx_store(0, 0, 0);
+    var pic = h264_pic_new();
+    assert_eq(h264_pic_begin(pic, h264_ps_store_sps(st, 0)), DR_OK, "a picture");
+    assert_eq(load64(pic + H264_PIC_D8X8), 1, "direct_8x8_inference_flag, from the SPS at the picture's start");
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 0, 15, 0, 0, 0, 0), 0, "transform_8x8_mode_flag 0: never");
+    store64(pic + H264_PIC_T8MODE, 1);
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 0, 1, 0, 0, 0, 0), 1, "P_L0_16x16 with a luma coefficient");
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 0, 0, 0, 0, 0, 0), 0, "CodedBlockPatternLuma 0");
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 1, 8, 0, 0, 0, 0), 1, "P_L0_L0_16x8");
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 2, 8, 0, 0, 0, 0), 1, "P_L0_L0_8x16");
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 3, 15, 0, 0, 0, 0), 1, "P_8x8, four P_L0_8x8");
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 3, 15, 1, 0, 0, 0), 0, "P_8x8 with a P_L0_8x4 first");
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 3, 15, 0, 0, 0, 2), 0, "P_8x8 with a P_L0_4x8 last");
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 4, 15, 0, 0, 0, 0), 1, "P_8x8ref0");
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 4, 15, 0, 3, 0, 0), 0, "P_8x8ref0 with a P_L0_4x4");
+    assert_eq(fx_t8_coded(pic, H264_MB_B, 0, 15, 0, 0, 0, 0), 1, "B_Direct_16x16, direct_8x8_inference_flag 1");
+    assert_eq(fx_t8_coded(pic, H264_MB_B, 1, 15, 4, 4, 4, 4), 1, "B_L0_16x16 (it codes no sub_mb_type)");
+    assert_eq(fx_t8_coded(pic, H264_MB_B, 21, 15, 4, 4, 4, 4), 1, "B_Bi_Bi_8x16");
+    assert_eq(fx_t8_coded(pic, H264_MB_B, 22, 15, 0, 1, 2, 3), 1, "B_8x8: direct, L0, L1, Bi, all 8x8");
+    assert_eq(fx_t8_coded(pic, H264_MB_B, 22, 15, 0, 1, 2, 4), 0, "B_8x8 with a B_L0_8x4 last");
+    assert_eq(fx_t8_coded(pic, H264_MB_B, 22, 15, 12, 1, 2, 3), 0, "B_8x8 with a B_Bi_4x4 first");
+    store64(pic + H264_PIC_D8X8, 0);
+    assert_eq(fx_t8_coded(pic, H264_MB_B, 0, 15, 0, 0, 0, 0), 0, "B_Direct_16x16 without direct_8x8_inference_flag");
+    assert_eq(fx_t8_coded(pic, H264_MB_B, 22, 15, 1, 1, 0, 1), 0, "a B_Direct_8x8 without it");
+    assert_eq(fx_t8_coded(pic, H264_MB_B, 22, 15, 1, 2, 3, 1), 1, "B_8x8 without a direct sub-macroblock");
+    assert_eq(fx_t8_coded(pic, H264_MB_P, 3, 15, 0, 0, 0, 0), 1, "P_8x8 whatever the flag");
+    return 0;
+}
+
+# The flag in a P macroblock, after coded_block_pattern and before mb_qp_delta; and its CABAC context (9.3.3.1.1.10).
+fn test_t8_inter() {
+    var st = fx_store(1, 1, 0);
+    assert_eq(fx_pps8(st), DR_OK, "the High PPS");
+    var pic = h264_pic_new();
+    var bw = dr_bw_init(256);
+    fx_phead(bw, 0, 0, 0 - 1, 0);
+    dr_ue_write(bw, 0);               # mb_skip_run
+    dr_ue_write(bw, 0);               # mb_type P_L0_16x16
+    dr_se_write(bw, 0);               # mvd x
+    dr_se_write(bw, 0);               # mvd y
+    dr_ue_write(bw, 2);               # coded_block_pattern 1 (the Inter column)
+    dr_bw_put_bit(bw, 1);             # transform_size_8x8_flag
+    dr_se_write(bw, 3);               # mb_qp_delta 3
+    dr_bw_put_bits(bw, 7, 3);         # blocks 0, 1, 2: TotalCoeff 0
+    dr_bw_put_bits(bw, 1, 2);         # block 3: one trailing one
+    dr_bw_put_bit(bw, 1);             #   -1
+    dr_bw_put_bit(bw, 1);             #   total_zeros 0: level 0 -> level8x8[ 3 ]
+    dr_ue_write(bw, 0);               # mb_skip_run
+    dr_ue_write(bw, 0);               # mb_type P_L0_16x16
+    dr_se_write(bw, 0);
+    dr_se_write(bw, 0);
+    dr_ue_write(bw, 1);               # coded_block_pattern 16: chroma DC alone, so no flag
+    dr_se_write(bw, 0);               # mb_qp_delta
+    dr_bw_put_bits(bw, 1, 2);         # Cb DC: TotalCoeff 0 (nC -1: 01)
+    dr_bw_put_bits(bw, 1, 2);         # Cr DC
+    dr_ue_write(bw, 2);               # mb_skip_run 2: the picture's end
+    assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "a P slice with the flag in one macroblock");
+    var mb = h264_pic_mb(pic, 0);
+    assert_eq(h264_mb_t8(mb), 1, "the flag");
+    assert_eq(h264_mb_qp(mb), 29, "mb_qp_delta after it");
+    assert_eq(h264_mb_tc_luma(mb, 3), 1, "block 3's TotalCoeff");
+    assert_eq(h264_mb_t8(h264_pic_mb(pic, 1)), 0, "none with CodedBlockPatternLuma 0");
+    # ctxIdxInc of macroblock 3: condTermFlagA + condTermFlagB over macroblocks 2 and 1
+    fx_inxn(pic, 1, 0, 2);
+    fx_inxn(pic, 2, 0, 2);
+    assert_eq(h264_mbc_t8_inc(pic, 3, 0), 0, "neither neighbour");
+    fx_inxn(pic, 1, 1, 2);
+    assert_eq(h264_mbc_t8_inc(pic, 3, 0), 1, "B alone");
+    fx_inxn(pic, 2, 1, 2);
+    assert_eq(h264_mbc_t8_inc(pic, 3, 0), 2, "both");
+    fx_inxn(pic, 1, 0, 2);
+    assert_eq(h264_mbc_t8_inc(pic, 3, 0), 1, "A alone");
+    assert_eq(h264_mbc_t8_inc(pic, 3, 1), 0, "neighbours of another slice: not available");
+    return 0;
+}
+
+# A B macroblock codes the flag too (B_Direct_16x16 here, parsed alone), its one coefficient in 8x8 block 2; and under
+# CABAC an 8x8 block's levels go to its own 64 entries, their number to each of its quarter's four 4x4 blocks (what a
+# neighbour's coded_block_flag context and the deblocking filter read). The levels expected are residual_block_cabac's
+# own (held to the port's answers in tests/h264_cabac.tcyr): what is tested here is where they land.
+fn test_t8_blocks() {
+    var st = fx_store(0, 0, 0);
+    var pic = h264_pic_new();
+    assert_eq(h264_pic_begin(pic, h264_ps_store_sps(st, 0)), DR_OK, "a picture");
+    store64(pic + H264_PIC_T8MODE, 1);
+    store64(pic + H264_PIC_CLS, H264_SLICE_B);
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);               # mb_type B_Direct_16x16
+    dr_ue_write(bw, 4);               # coded_block_pattern 4 (the Inter column: codeNum 4)
+    dr_bw_put_bit(bw, 1);             # transform_size_8x8_flag
+    dr_se_write(bw, 0);               # mb_qp_delta
+    dr_bw_put_bit(bw, 1);             # block 8: TotalCoeff 0
+    dr_bw_put_bits(bw, 1, 2);         # block 9: one trailing one
+    dr_bw_put_bit(bw, 1);             #   -1
+    dr_bw_put_bit(bw, 1);             #   total_zeros 0: level 0 -> level8x8[ 1 ]
+    dr_bw_put_bits(bw, 3, 2);         # blocks 10 (nC 0), 11 (nC 1): TotalCoeff 0
+    var n = 0;
+    var b = fx_take(bw, &n);
+    var qp = 0;
+    assert_eq(h264_mb_parse(pic, dr_br_init(b, n), 0, 0, 26, &qp), DR_OK, "a B_Direct_16x16 macroblock with the flag");
+    var mb = h264_pic_mb(pic, 0);
+    assert_eq(h264_mb_t8(mb), 1, "its flag");
+    assert_eq(load64(h264_pic_coef(pic) + (2 * 512) + 8), 0 - 1, "LumaLevel8x8[ 2 ][ 1 ]");
+    assert_eq(load32(mb + 88), 256, "TotalCoeff 0, 1, 0, 0 of blocks 8..11");
+    # CABAC: the block alone, then through the macroblock layer as 8x8 block 2
+    var data = alloc(64);
+    var i = 0;
+    while (i < 64) { store8(data + i, ((i * 37) + 11) & 127); i = i + 1; }
+    var want = alloc(512);
+    var nz = 0;
+    var cab = h264_cabac_new();
+    assert_eq(h264_cabac_start(cab, dr_br_init(data, 64), 0, 26), DR_OK, "the engine starts");
+    assert_eq(h264_cabac_block(cab, 5, 0, 0, 63, 64, want, &nz), DR_OK, "an 8x8 block");
+    assert_gt(nz, 1, "of several levels");
+    var br = dr_br_init(data, 64);
+    assert_eq(h264_cabac_start(cab, br, 0, 26), DR_OK, "again");
+    store64(pic + H264_PIC_CABON, cab);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    var co = h264_pic_coef(pic);
+    dr_fill(co, 0, H264_COEF_PCMY);
+    assert_eq(h264_mb_luma8x8(pic, br, 0, 0, mb, 2, co), DR_OK, "as 8x8 block 2");
+    store64(pic + H264_PIC_CABON, 0);
+    var bad = 0;
+    i = 0;
+    while (i < 256) {
+        var w = 0;
+        if ((i >> 6) == 2) { w = load64(want + ((i & 63) * 8)); }
+        if (load64(co + (i * 8)) != w) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "its levels in LumaLevel8x8[ 2 ], none elsewhere");
+    assert_eq(load32(mb + 88), nz * 16843009, "their number on blocks 8..11");
+    assert_eq(load64(mb + 80), 0, "and not on blocks 0..7");
+    assert_eq(load32(mb + 92), 0, "nor 12..15");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     assert_eq(h264_cavlc_init(), DR_OK, "CAVLC tables");
@@ -2502,6 +2796,12 @@ fn main() {
     test_b_spatial_refidx_mvp();
     test_b_colzero_window();
     test_mv_set_bounds();
+    test_group("h264 transform_size_8x8_flag (0.9.3)");
+    test_t8_cavlc();
+    test_t8_pred_modes();
+    test_t8_presence();
+    test_t8_inter();
+    test_t8_blocks();
     test_group("h264 macroblock refusals");
     test_mb_reject();
     test_group("h264 picture boundaries (7.4.1.2.4)");

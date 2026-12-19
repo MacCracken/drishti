@@ -390,7 +390,9 @@ fn fam_h264_dec(buf, len): i64 {
     # every macroblock the decoder parsed (0.9.0 bite 2; P slices 0.9.1; B slices 0.9.2 bite 3) holds values inside
     # their ranges: a kind of its own; mb_type up to 48 (a B slice's Intra ones, Table 7-14), a P one's up to 4, a B
     # one's up to 22; sub_mb_type up to 12 (Table 7-18), a P one's up to 3; ref_idx of either list up to 31; the
-    # prediction bits up to 4; mvd only in an Inter macroblock that codes them, list 1's only in a B one
+    # prediction bits up to 4; mvd only in an Inter macroblock that codes them, list 1's only in a B one;
+    # transform_size_8x8_flag (0.9.3) 0 or 1, 1 only in an I_NxN, P or B one that codes it (an I_NxN, or with a luma
+    # coefficient), and TotalCoeff up to 16, or 64 with it (a CABAC 8x8 block's number of levels)
     var pic = h264_decoder_pic(d);
     var nmb = h264_pic_width(pic) * h264_pic_height(pic);
     var a = 0;
@@ -416,9 +418,13 @@ fn fam_h264_dec(buf, len): i64 {
                 if (h264_mb_pred(mb, q) > 4) { bad = bad + 1; }
                 q = q + 1;
             }
+            var t8 = h264_mb_t8(mb);
+            if (t8 > 1) { bad = bad + 1; }
+            if ((t8 == 1) && (kind != H264_MB_I4X4) && (kind != H264_MB_P) && (kind != H264_MB_B)) { bad = bad + 1; }
+            if ((t8 == 1) && (kind != H264_MB_I4X4) && (h264_mb_cbp_luma(mb) == 0)) { bad = bad + 1; }
             var k = 0;
             while (k < 16) {
-                if ((h264_mb_i4_mode(mb, k) > 8) || (h264_mb_tc_luma(mb, k) > 16)) { bad = bad + 1; }
+                if ((h264_mb_i4_mode(mb, k) > 8) || (h264_mb_tc_luma(mb, k) > (16 + (48 * t8)))) { bad = bad + 1; }
                 if ((kind != H264_MB_P) && (kind != H264_MB_B) &&
                   ((h264_mb_mvd(mb, k, 0) != 0) || (h264_mb_mvd(mb, k, 1) != 0))) {
                     bad = bad + 1;
@@ -1125,9 +1131,10 @@ fn test_families_fuzz() {
     print_num(Fam_Bad);
     print(" oracle failures\n", 17);
     assert_gt(accepted, 10, "structured VP9 headers reach the accepted path");
-    # (0.9.0 bite 4: the deblocked seed decodes, so fewer mutants end at a not-yet refusal and more in a picture)
+    # (0.9.0 bite 4: the deblocked seed decodes, so fewer mutants end at a not-yet refusal and more in a picture; 0.9.3
+    # bite 1: a mutant that turns transform_8x8_mode_flag on has its data parsed first, and most fail there)
     assert_gt(Fam_H264Headers, 1000, "H.264 mutants reach the slice header and the scope checks");
-    assert_gt(Fam_H264NotYet, 10, "H.264 mutants reach the not-yet refusals");
+    assert_gt(Fam_H264NotYet, 0, "H.264 mutants reach the not-yet refusals");
     assert_gt(Fam_H264Pics, 150, "H.264 mutants reach the reconstruction, the deblocking filter and the output");
     assert_eq(Fam_Bad, 0,
       "no crash or hang; documented sticky codes; spans inside; records in range and the cap; round trips hold");

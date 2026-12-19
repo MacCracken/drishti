@@ -4,6 +4,39 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**H.264: High (0.9.3, in progress).** Bites, newest first:
+
+- **Bite 1, the 8x8 transform's syntax: every slice of the 22 High vectors parses whole, held to JM's and two
+  contributors' traces.**
+  - **The syntax** (`src/h264_mb.cyr`, 7.3.5): transform_size_8x8_flag, after mb_type in an I_NxN macroblock (then
+    Intra_8x8) and after coded_block_pattern in an Inter one — only with a luma coefficient, no sub-macroblock
+    partition under 8x8, and a direct prediction only with direct_8x8_inference_flag; prev_intra8x8_pred_mode_flag /
+    rem_intra8x8_pred_mode and Intra8x8PredMode (8.3.2.1), one neighbour rule serving both transform sizes, since
+    (8-72)'s n of 1 and 2 names the 4x4 block beside the 8x8 block's first one; LumaLevel8x8 (7.3.5.3.1): under CAVLC
+    four interleaved blocks, each with its own nC and TotalCoeff, under CABAC one block of 64.
+  - **CABAC** (`src/h264_cabac.cyr`): ctxBlockCat 5 — no coded_block_flag (inferred 1), contexts 402, 417 and 426,
+    and Table 9-43's ctxIdxInc, read from the spec by `scripts/refs/h264_cabac_ref.py --emit-8x8` and equal to
+    ffmpeg's — and transform_size_8x8_flag's context (399 + both neighbours' flags, 9.3.3.1.1.10).
+  - **The traces:** FRExt's zips carry traces the gate did not read. Two formats of contributors' own (Broadcom's
+    "SAND VIDEO", Panasonic's) and Sony's JM log are now compared element by element, streamed unit by unit: six High
+    vectors, CAVLC and CABAC, direct_8x8_inference_flag 0 and 1. Their own errors are written beside the reader, each
+    checked against the stream: Broadcom's omits a nonzero intra_chroma_pred_mode under CABAC and prints ref_idx's
+    te(v) bit uninverted, Panasonic's ends in a NAL unit its stream does not hold, Sony's runs each
+    memory_management_control_operation into its operand.
+  - **Not yet:** a slice of an 8x8-transform PPS is parsed, then refused `not-yet`: its pictures are bite 2.
+  - **Tests:** `tests/h264_cabac.tcyr` 18 more known answers of the port (the flag; 8x8 blocks whose last coefficient
+    is the 64th, and levels past 14), the 278 before unchanged; `tests/h264_mb.tcyr` an Intra_8x8 and an Inter
+    macroblock written bit by bit, both neighbour rules over records whose every other mode is a trap, the flag's
+    presence case by case, its context, and where an 8x8 block's levels and their number land.
+  - **Fuzz:** the oracle over every parsed macroblock knows the flag: where it may be 1, and a count of up to 64 levels
+    with it (16 without), which its old bound of 16 refused.
+  - **Mutation:** 34 mutants. The first run left 1 alive and 3 dead only at the corpus gate, which CI does not run; a
+    test was added for each, and all 34 now die in the unit suites. The identity control survived.
+  - **The gate on the bite:** `make conformance-h264` 696 matched / 0 / 0 (trace 109, fftrace 205, refs 129, decode 206,
+    gen 47); its first pass failed one case, the Sony trace, whose reader dropped the bit strings JM cuts short with
+    "..."; repaired and run again. make test 69 suites, 44,770 assertions; fuzz 7,442 (its first pass found the
+    oracle above); version / dup / build / lint / fmt / vet exit 0.
+
 - **CI: the workflow actions at their latest stable releases**, each still pinned by its commit: `actions/checkout` v4
   to v7.0.1, `softprops/action-gh-release` v2 to v3.0.6. Both now run on Node 24, which GitHub's hosted runners carry;
   every input the workflows pass still exists; checkout v7's new refusal (a fork's pull request under

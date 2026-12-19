@@ -5,6 +5,8 @@ Every table is read from the spec's own text (build/h264-spec/h264-202606.txt, e
   Tables 9-12 .. 9-33   m and n of every context variable (9.3.1.1), per initialisation type: I (and SI) slices,
                         cabac_init_idc 0, 1, 2
   Table 9-36            the bin strings of mb_type in I slices (9.3.2.5)
+  Table 9-43            ctxIdxInc of significant_coeff_flag (frame) and last_significant_coeff_flag of an 8x8 block
+                        (ctxBlockCat 5; 0.9.3)
   Table 9-44            rangeTabLPS (9.3.3.2.1)
   Table 9-45            transIdxLPS / transIdxMPS (9.3.3.2.1.1)
 and checked for structure (every ctxIdx of a table's range exactly once, every pStateIdx once, Table 9-36 prefix-free
@@ -13,6 +15,7 @@ exercise and residual_block_cabac() (7.3.5.3.3 with 9.3.3.1.3) are transcribed f
 implementation; ffmpeg's tables (libavcodec/h264_cabac.c, cabac.c) are a cross-check of the text's reading only.
 
   scripts/refs/h264_cabac_ref.py --emit               the Cyrius table fill for src/h264_cabac.cyr
+  scripts/refs/h264_cabac_ref.py --emit-8x8           the same for Table 9-43 (ctxBlockCat 5, 0.9.3)
   scripts/refs/h264_cabac_ref.py --answers            the known answers, as text
   scripts/refs/h264_cabac_ref.py --answers-cyr        the same as the Cyrius calls tests/h264_cabac.tcyr embeds
   scripts/refs/h264_cabac_ref.py --check-ffmpeg DIR   the tables against ffmpeg's h264_cabac.c and cabac.c in DIR
@@ -388,6 +391,37 @@ def read_b_bins(lines, title_re, end_re, nvals):
     return bins
 
 
+def read_sig8(lines):
+    """Table 9-43: levelListIdx 0..62 -> ( significant_coeff_flag ctxIdxInc of a frame macroblock, of a field one,
+    last_significant_coeff_flag ctxIdxInc ). The table prints two groups of four cells a row and runs over a page
+    break (a second title): every title's cells, in fours, each levelListIdx exactly once."""
+    starts = [i for i, l in enumerate(lines) if i > 3000 and l.strip().startswith('Table 9-43 – Mapping of scanning')]
+    if len(starts) != 2:
+        raise SystemExit('Table 9-43: %d titles, not 2' % len(starts))
+    out = {}
+    for start in starts:
+        cells = []
+        for l in lines[start + 1:]:
+            t = l.strip()
+            if not t:
+                continue
+            if re.fullmatch(r'\d+', t):
+                cells.append(int(t))
+            elif cells:
+                break   # past the body (the page marker, or the clause after the table)
+        if len(cells) % 4:
+            raise SystemExit('Table 9-43: %d cells under one title' % len(cells))
+        for k in range(0, len(cells), 4):
+            if cells[k] in out:
+                raise SystemExit('Table 9-43: levelListIdx %d twice' % cells[k])
+            out[cells[k]] = tuple(cells[k + 1:k + 4])
+    if sorted(out) != list(range(63)):
+        raise SystemExit('Table 9-43: levelListIdx %s' % sorted(out))
+    if max(v[0] for v in out.values()) > 14 or max(v[2] for v in out.values()) > 8:
+        raise SystemExit('Table 9-43: a ctxIdxInc past its contexts (402..416, 417..425)')
+    return [out[i] for i in range(63)]
+
+
 def dec_bins_table(e, ctx_of_bin, table):
     """Decode bins one by one, compared after each with every string of `table` (9.3.3): the value matched."""
     s = ''
@@ -684,26 +718,48 @@ def dec_mvd(e, ctx, comp, inc0):
 CBF_CAT = [0, 4, 8, 12, 16]
 SIG_CAT = [0, 15, 29, 44, 47]
 ABS_CAT = [0, 10, 20, 30, 39]
+SIG8 = None   # Table 9-43 (read_sig8), for ctxBlockCat 5
+
+
+def residual_ctx(cat):
+    """The first ctxIdx (ctxIdxOffset + ctxIdxBlockCatOffset) of a frame block's significant_coeff_flag,
+    last_significant_coeff_flag and coeff_abs_level_minus1: Table 9-34's ctxIdxOffset 105, 166, 227 for ctxBlockCat
+    below 5 with Table 9-40's offsets; 402, 417, 426 for ctxBlockCat 5 (offset 0)."""
+    if cat == 5:
+        return 402, 417, 426
+    return 105 + SIG_CAT[cat], 166 + SIG_CAT[cat], 227 + ABS_CAT[cat]
+
+
+def sig_last_inc(cat, i):
+    """9.3.3.1.3: ctxIdxInc of significant_coeff_flag[ i ] and last_significant_coeff_flag[ i ]."""
+    if cat == 5:
+        return SIG8[i][0], SIG8[i][2]   # Table 9-43, frame coded
+    if cat == 3:
+        return min(i, 2), min(i, 2)     # (9-22), NumC8x8 1
+    return i, i                         # (9-21)
 
 
 def dec_residual(e, ctx, cat, cbf_inc, start, end, max_num):
-    """residual_block_cabac( coeffLevel, startIdx, endIdx, maxNumCoeff ) (7.3.5.3.3) for ctxBlockCat 0..4, frame
-    coded, ChromaArrayType 1 (NumC8x8 1). coded_block_flag's ctxIdxInc is the caller's (9.3.3.1.1.9); the rest by
-    9.3.3.1.3: significant / last ctxIdxInc levelListIdx (Min( levelListIdx, 2 ) for ctxBlockCat 3), and
-    coeff_abs_level_minus1 by numDecodAbsLevelEq1 / Gt1 (9-23, 9-24), its UEG0 suffix (uCoff 14) bypass-coded.
+    """residual_block_cabac( coeffLevel, startIdx, endIdx, maxNumCoeff ) (7.3.5.3.3) for ctxBlockCat 0..5, frame
+    coded, ChromaArrayType 1 (NumC8x8 1). coded_block_flag is coded unless maxNumCoeff is 64 (then inferred 1,
+    7.4.5.3.3), its ctxIdxInc the caller's (9.3.3.1.1.9); the rest by 9.3.3.1.3: significant / last ctxIdxInc
+    levelListIdx (Min( levelListIdx, 2 ) for ctxBlockCat 3, Table 9-43 for 5), and coeff_abs_level_minus1 by
+    numDecodAbsLevelEq1 / Gt1 (9-23, 9-24), its UEG0 suffix (uCoff 14) bypass-coded.
     Returns ( coded_block_flag, coeffLevel ) or ( None, reason )."""
     level = [0] * max_num
-    cbf = e.decision(ctx[85 + CBF_CAT[cat] + cbf_inc])
-    if not cbf:
-        return 0, level
+    csig, clast, cabs = residual_ctx(cat)
+    if max_num != 64:
+        cbf = e.decision(ctx[85 + CBF_CAT[cat] + cbf_inc])
+        if not cbf:
+            return 0, level
     sig = [0] * max_num
     num_coeff = end + 1
     i = start
     while i < num_coeff - 1:
-        inc = min(i, 2) if cat == 3 else i
-        sig[i] = e.decision(ctx[105 + SIG_CAT[cat] + inc])
+        isig, ilast = sig_last_inc(cat, i)
+        sig[i] = e.decision(ctx[csig + isig])
         if sig[i]:
-            if e.decision(ctx[166 + SIG_CAT[cat] + inc]):
+            if e.decision(ctx[clast + ilast]):
                 num_coeff = i + 1
         i += 1
     sig[num_coeff - 1] = 1
@@ -716,7 +772,7 @@ def dec_residual(e, ctx, cat, cbf_inc, start, end, max_num):
         inc0 = 0 if gt1 else min(4, 1 + eq1)
         incn = 5 + min(4 - (1 if cat == 3 else 0), gt1)
         p = 0
-        while p < 14 and e.decision(ctx[227 + ABS_CAT[cat] + (inc0 if p == 0 else incn)]) == 1:
+        while p < 14 and e.decision(ctx[cabs + (inc0 if p == 0 else incn)]) == 1:
             p += 1
         v = p
         if p == 14:
@@ -784,6 +840,15 @@ def emit_b(tb, ts):
         else:
             for k, v in enumerate(chunk):
                 print('    store64(bt + (%d * 8), %s);' % (off + k, v))
+
+
+def emit_8x8(sig8):
+    """Table 9-43 as 64 entries significant (frame) | ( last << 8 ) by levelListIdx, entry 63 (not in the table: the
+    last coefficient's significance is inferred) 0."""
+    vals = ['%d' % (f | (l << 8)) for f, _fld, l in sig8] + ['0']
+    print('    # ctxBlockCat 5 (Table 9-43): significant_coeff_flag ctxIdxInc (frame) | ( last_ ... ctxIdxInc << 8 )')
+    for off in range(0, 64, 8):
+        print('    dr_fill8(t8, %d, %s);' % (off, ', '.join(vals[off:off + 8])))
 
 
 def emit(mn, R, LPS, MPS):
@@ -1021,6 +1086,58 @@ def answers(mn, R, LPS, MPS, mbt):
             have[kind] += 1
             print('resid %d %d %d %d %s | %s | %d %d %d' % (cat, t, qp, inc, data.hex(),
                                                            ' '.join(str(x) for x in level), e.range, e.offset, e.pos))
+    answers_8x8(mn, R, LPS, MPS)
+
+
+def answers_8x8(mn, R, LPS, MPS):
+    """0.9.3: transform_size_8x8_flag (ctxIdx 399 + ctxIdxInc 0..2, a bbin-style line `t8`) and ctxBlockCat 5 blocks
+    (64 coefficients, no coded_block_flag). The blocks by quota: 6 of at least 8 coefficients, 3 whose last
+    coefficient is levelListIdx 63 (inferred: every significant_coeff_flag up to 62 read), 3 with a level past 14.
+    Context states lean to significant and not last, so that long blocks occur."""
+    rng = Rng(0x26408080)
+    for inc in (0, 1, 2, 0, 1, 2):
+        data = bytes(rng.next(256) for _ in range(4))
+        t = rng.next(4)
+        qp = rng.next(52)
+        ctx = init_ctx(mn, t, qp)
+        e = Engine(data, 0, R, LPS, MPS)
+        e.init_engine()
+        if e.err:
+            raise SystemExit('transform_size_8x8_flag: an engine error')
+        v = e.decision(ctx[399 + inc])
+        print('t8 %s %d %d %d %d %d %d %d' % (data.hex(), t, qp, inc, v, e.range, e.offset, e.pos))
+    want = {'some': 6, 'full': 3, 'escape': 3}
+    have = dict((k, 0) for k in want)
+    tries = 0
+    while any(have[k] < want[k] for k in want):
+        tries += 1
+        if tries > 200000:
+            raise SystemExit('ctxBlockCat 5: quota %s' % have)
+        data = bytes(rng.next(256) for _ in range(60 + rng.next(60)))
+        t = rng.next(4)
+        qp = rng.next(52)
+        ctx = init_ctx(mn, t, qp)
+        lean = rng.next(2)
+        if lean:
+            for c in range(402, 417):
+                ctx[c] = [rng.next(30), 1]
+            for c in range(417, 426):
+                ctx[c] = [40 + rng.next(20), 0]
+        e = Engine(data, 0, R, LPS, MPS)
+        e.init_engine()
+        if e.err:
+            continue
+        states = ' '.join('%d' % (ctx[c][0] * 2 + ctx[c][1]) for c in range(402, 436))
+        cbf, level = dec_residual(e, ctx, 5, 0, 0, 63, 64)
+        if cbf is None or e.err:
+            continue
+        nz = sum(1 for x in level if x)
+        kind = 'full' if level[63] else ('escape' if max(abs(x) for x in level) > 15 else ('some' if nz >= 8 else None))
+        if kind is None or have[kind] >= want[kind]:
+            continue
+        have[kind] += 1
+        print('resid8 %d %d %s | %s | %s | %d %d %d' % (t, qp, data.hex(), states, ' '.join(str(x) for x in level),
+                                                       e.range, e.offset, e.pos))
 
 
 # ---------------------------------------------------------------------------
@@ -1078,7 +1195,12 @@ def check_ffmpeg(d, mn, R, LPS, MPS):
             if got_mps != want_mps or got_lps != want_lps:
                 raise SystemExit('state %d valMPS %d: the spec MPS %d LPS %d, ffmpeg %d %d' % (
                     s, mps, want_mps, want_lps, got_mps, got_lps))
-    print('ffmpeg agrees: %d ( m, n ) pairs, rangeTabLPS, transIdxLPS / transIdxMPS' % n)
+    # Table 9-43: [ MB_FIELD ][ 63 ] and [ 63 ]
+    so = c_array(src, 'significant_coeff_flag_offset_8x8[2][63]')
+    lo = tab[512 + 4 * 2 * 64 + 4 * 64:]   # cabac.c's last table, after the state transitions
+    if so[:63] != [v[0] for v in SIG8] or so[63:126] != [v[1] for v in SIG8] or lo[:63] != [v[2] for v in SIG8]:
+        raise SystemExit('Table 9-43: the spec and ffmpeg differ')
+    print('ffmpeg agrees: %d ( m, n ) pairs, rangeTabLPS, transIdxLPS / transIdxMPS, Table 9-43' % n)
 
 
 def answers_cyr(text):
@@ -1097,6 +1219,10 @@ def main():
     R = read_range_lps(lines)
     LPS, MPS = read_trans(lines)
     mbt = read_mbtype_i(lines)
+    global SIG8
+    SIG8 = read_sig8(lines)
+    if '--emit-8x8' in sys.argv:
+        emit_8x8(SIG8)
     if '--emit' in sys.argv:
         emit(mn, R, LPS, MPS)
     if '--emit-b' in sys.argv:

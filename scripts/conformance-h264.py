@@ -13,12 +13,14 @@ FOUR SECTIONS:
            drishti's trace mode (every SPS / PPS / slice header element it reads)
            against the trace, element by element, name and value; and where the
            trace is a JM DECODER trace, every slice-data element of each slice
-           drishti parses (0.9.0: CAVLC I slices) with its bit position too. Five trace
-           formats occur in the corpus (JM decoder and encoder traces, and three
-           contributors' own); a trace with no header elements has no case. Where
+           drishti parses (0.9.0: CAVLC I slices) with its bit position too. Seven trace
+           formats are read (JM decoder and encoder traces, and five
+           contributors' own, two of them FRExt's, `member#sand` and `member#pana`,
+           which print every slice-data element without its position: 0.9.3); a trace with no header elements has no case. Where
            a trace prints a codeword, the value is decoded from it. A manifest
            trace entry `member#prefix` declares a trace that prints only the first
-           picture's headers, `member#novui` one that prints no VUI; TRACE_EXCEPTIONS lists elements a trace gets wrong,
+           picture's headers, `member#novui` one that prints no VUI, `member#nopos` one whose bit positions are not
+           the stream's; TRACE_EXCEPTIONS lists elements a trace gets wrong,
            each checked against the stream's own bytes.
   fftrace  every vector: the same comparison against ffmpeg's own header trace
            (trace_headers, its CBS parser), a second reference beside the vector's
@@ -173,6 +175,9 @@ SYNONYMS = {
     'abs_diff_pic_num_minus1_l1': 'abs_diff_pic_num_minus1',
     'long_term_pic_num_l0': 'long_term_pic_num',
     'long_term_pic_num_l1': 'long_term_pic_num',
+    'entropy_coding_flag': 'entropy_coding_mode_flag',                                  # Sand Video (Broadcom)
+    'lossless_qpprime_matrix_present_flag': 'qpprime_y_zero_transform_bypass_flag',
+    'qpprime_y_0_transform_bypass_flag': 'qpprime_y_zero_transform_bypass_flag',        # Sony's FRExt JM
     'deblocking_filter_variables_present_flag': 'deblocking_filter_control_present_flag',   # VTC
     'chroma_weight_l0_u': 'chroma_weight_l0', 'chroma_weight_l0_v': 'chroma_weight_l0',   # Toshiba
     'chroma_offset_l0_u': 'chroma_offset_l0', 'chroma_offset_l0_v': 'chroma_offset_l0',
@@ -242,6 +247,10 @@ TRACE_EXCEPTIONS = {
     ('CANL1_TOSHIBA_G', 'constraint_set1_flag'):
         "the trace shows constraint_set1_flag 0 in picture 3's SPS; every SPS NAL of the stream is 27 4d 40 0c ..., "
         "constraint_set1_flag 1",
+    ('FRExt_MMCO4_Sony_B', 'memory_management_control_operation'):
+        "the trace prints no memory_management_control_operation but runs its codeword into its operand's (0010100100: "
+        "operation 4, then max_long_term_frame_idx_plus1 3); the operands compare here, the operations with ffmpeg's "
+        "trace (fftrace)",
 }
 
 LINE_FORMATS = [
@@ -435,6 +444,7 @@ rem_intra4x4_pred_mode intra_chroma_pred_mode coded_block_pattern mb_qp_delta co
 coeff_level total_zeros run_before most_probable_mode intra4x4_pred_mode mb_skip_run sub_mb_type ref_idx mvd
 mb_skip_flag end_of_slice_flag coded_block_flag significant_coeff_flag last_significant_coeff_flag
 coeff_abs_level_minus1 coeff_sign_flag intra_16x16_decision pcm_sample
+transform_size_8x8_flag prev_intra8x8_pred_mode_flag rem_intra8x8_pred_mode intra8x8_pred_mode
 '''.split())
 # Under CABAC (0.9.2) JM's trace prints a bin string, not a codeword, for coded_block_pattern (compared by value:
 # CodedBlockPatternLuma + 16 * CodedBlockPatternChroma), "+++ end_of_slice_flag of MB n" for end_of_slice_flag, and
@@ -448,10 +458,10 @@ coeff_abs_level_minus1 coeff_sign_flag intra_16x16_decision pcm_sample
 # (prev_intra4x4_pred_mode_flag, intra_chroma_pred_mode; for I_PCM its alignment line when it has alignment bits,
 # else its first sample) takes mb_type's position, its own value (0.9.2 bite 2: CABA2_Sony_E, 531 times). jm_hides_p_intra_type tells that style by an mb_skip_flag of 0 followed
 # directly by such an element; for it, ours_mb_units folds drishti's trace the same way.
-P_INTRA_FIRST = {'prev_intra4x4_pred_mode_flag', 'intra_chroma_pred_mode', 'pcm_sample'}
+P_INTRA_FIRST = {'prev_intra4x4_pred_mode_flag', 'intra_chroma_pred_mode', 'pcm_sample', 'transform_size_8x8_flag'}
 PCM_SAMPLE_NAMES = {'pcm_sample_luma', 'pcm_sample_chroma', 'pcm_coding_pixel'}
 PCM_ALIGN_NAMES = {'pcm_alignment_zero_bit', 'pcm_alignment_bits'}
-UNPOSITIONED = {'most_probable_mode', 'intra4x4_pred_mode'}
+UNPOSITIONED = {'most_probable_mode', 'intra4x4_pred_mode', 'intra8x8_pred_mode'}
 # Table 9-4(a), the Intra_4x4 / Intra_8x8 column (codeNum 0..47), as scripts/refs/h264_cavlc_ref.py reads it from
 # the spec. JM builds differ in what they print for coded_block_pattern (some the mapped value, older ones the
 # codeNum), so both sides compare its codeNum: JM's decoded from the codeword it prints, drishti's mapped back.
@@ -478,10 +488,17 @@ def jmdec_mb_units(lines):
     # by its VLC function — BEFORE 9.2.2 step 7 (levelCode + 2), which JM's decoder applies afterwards as one
     # step away from zero (ldecod's `level += (level > 0) ? 1 : -1`). That printed value is turned into the
     # level 9.2.2 gives (levelVal), which is what drishti traces.
+    # Sony's FRExt JM (0.9.3) prints no "initialize" line: a CABAC slice is known there by its PPS's
+    # entropy_coding_mode_flag. Its positions are its own engine's (the 9 bits of codIOffset not counted, and each
+    # renormalisation put off to the next bin), so its manifest line says `nopos`: names and values alone compare.
     units = []
     cur = None
     adjust_next = False
+    ecm = 0
+    cabac = False
     for raw in lines:
+        if raw.startswith('+'):
+            continue   # (that build's engine log, a line a bin)
         line = raw.rstrip('\r\n')
         if line.startswith('<<< Begin Nal Unit'):
             cur = []
@@ -490,11 +507,16 @@ def jmdec_mb_units(lines):
             continue
         if cur is None:
             continue
-        m = re.match(r'^@([0-9A-Fa-f]+)\s*:\s*(.+?)\s*:\s*(-?\d*)\s*:\s*\(\s*\d+\s*\)\s*:\s*\[([01]*)\]', line)
+        # (a bit string past 32 is cut short: "[0111...]")
+        m = re.match(r'^@([0-9A-Fa-f]+)\s*:\s*(.+?)\s*:\s*(-?\d*)\s*:\s*\(\s*\d+\s*\)\s*:\s*\[([01]*)(?:\.\.\.)?\]', line)
         if m:
-            pos = int(m.group(1), 16)
             name = m.group(2).strip()
             val = m.group(3)
+            if name == 'entropy_coding_mode_flag':
+                ecm = int(val)
+            if name in ('mb_type', 'mb_skip_flag') and ecm == 1:
+                cabac = True
+            pos = int(m.group(1), 16)
             t = re.match(r'coeff_token \(total_coeff =\s*(\d+) / t1s =\s*(\d+)\)', name)
             if name == 'initialize':
                 cabac = True   # the arithmetic decoding engine's start (9.3.1.2): a CABAC slice
@@ -504,6 +526,8 @@ def jmdec_mb_units(lines):
                 name = 'pcm_sample'
             if name in PCM_ALIGN_NAMES:
                 continue
+            if name == 'mb_transform_size_8x8_flag':
+                name = 'transform_size_8x8_flag'
             if name == 'coded_block_pattern' and cabac:
                 cur.append((pos, 'coded_block_pattern', int(val)))
             elif name == 'coded_block_pattern':
@@ -524,9 +548,9 @@ def jmdec_mb_units(lines):
                 cur.append((pos, name, int(val)))
             continue
         m = re.match(r'^\s*most_probable_mode (\d+) / intra(\d)x\d_pred_mode : (\d+)', line)
-        if m and m.group(2) == '4':
+        if m:
             cur.append((None, 'most_probable_mode', int(m.group(1))))
-            cur.append((None, 'intra4x4_pred_mode', int(m.group(3))))
+            cur.append((None, 'intra%sx%s_pred_mode' % (m.group(2), m.group(2)), int(m.group(3))))
     return units
 
 
@@ -539,13 +563,19 @@ def jm_hides_p_intra_type(jmu):
     return False
 
 
-def ours_mb_units(path, i16_decision=True, p_intra_hidden=False):
+def ours_mb_units(path, i16_decision=True, p_intra_hidden=False, cbf8x8=True):
+    """iter_mb_units as a list."""
+    return list(iter_mb_units(path, i16_decision, p_intra_hidden, cbf8x8))
+
+
+def iter_mb_units(path, i16_decision=True, p_intra_hidden=False, cbf8x8=True):
     """Per NAL unit of drishti's trace: whether its slice data was parsed, and its slice-data elements. Without
     `i16_decision` (a JM build whose trace prints none), each intra_16x16_decision is dropped and the mb_type after it
     takes its position. With `p_intra_hidden`, an Intra mb_type of a CABAC P slice (5 and up, Table 7-13) is dropped
-    and the next element takes its position."""
-    units = []
+    and the next element takes its position. An 8x8 block codes no coded_block_flag under CABAC ("# cbf8x8"); JM
+    prints the inferred 1 at the position of the block's first element, so `cbf8x8` adds it."""
     cur = None
+    infer = False     # an 8x8 block begins: its inferred coded_block_flag goes before the next element
     p_slice = False   # the unit's slice_type is a P one (slice_type % 5 == 0, Table 7-6)
     b_slice = False   # a B one (slice_type % 5 == 1)
     cabac = False     # the unit's slice data is CABAC ("# cabac")
@@ -555,8 +585,9 @@ def ours_mb_units(path, i16_decision=True, p_intra_hidden=False):
     with open(path) as f:
         for line in f:
             if line.startswith('# nal'):
+                if cur is not None:
+                    yield cur
                 cur = [False, []]
-                units.append(cur)
                 p_slice = False
                 b_slice = False
                 cabac = False
@@ -567,9 +598,15 @@ def ours_mb_units(path, i16_decision=True, p_intra_hidden=False):
             if line.startswith('# data'):
                 cur[0] = True
                 continue
+            if line.startswith('# cbf8x8'):
+                infer = cbf8x8
+                continue
             if line.startswith('#'):
                 continue
             p = line.split()
+            if infer:
+                cur[1].append((int(p[0]), 'coded_block_flag', 1))
+                infer = False
             if p[1] in PCM_SAMPLE_NAMES:
                 p[1] = 'pcm_sample'
             if p[1] in PCM_ALIGN_NAMES:
@@ -605,7 +642,163 @@ def ours_mb_units(path, i16_decision=True, p_intra_hidden=False):
                 cur[1].append((int(p[0]), 'coded_block_pattern_codenum', code[int(p[2])]))
             elif p[1] in MB_ELEMENTS:
                 cur[1].append((None if p[1] in UNPOSITIONED else int(p[0]), p[1], int(p[2])))
-    return units
+    if cur is not None:
+        yield cur
+
+
+# Two contributors' own trace formats in the FRExt folder (0.9.3), each printing every slice-data element's value.
+# "SAND VIDEO" (Broadcom): `name : value : length` (a codeword's value, then for CAVLC the derived value on a line of
+# its own), no positions and no end_of_slice_flag. Panasonic: `@position  name: value  [ bits ]`, the position
+# counting the whole file. What they get wrong, each checked against the streams: SAND VIDEO prints a CABAC
+# intra_chroma_pred_mode only when it is 0 (brcm_freh3: 8,090 lines, every one 0), so a nonzero one is dropped from
+# drishti's side (its bins are still held: every element after it must line up), and ref_idx's te(v) codeword as it
+# stands, a range of 1 coding ref_idx as one INVERTED bit (9.1.2; freh1_b: every ref_idx line has length 1);
+# Panasonic's traces end in one NAL unit more than their streams hold (21 and 25 start codes), empty. Each generator yields, per NAL unit, its header elements and its slice-data elements, both
+# as ( name, value ), so a trace of hundreds of megabytes is compared without being held.
+SAND_NAMES = {
+    'VLC Coded Block Pattern': 'coded_block_pattern_codenum', 'level value': 'coeff_level',
+    'total_zero value': 'total_zeros', 'run_before value': 'run_before', 'mvd_l0': 'mvd', 'mvd_l1': 'mvd',
+    'ref_idx_l0': 'ref_idx', 'ref_idx_l1': 'ref_idx',
+}
+SAND_CODEWORDS = {'coeff_token', 'total_zeros', 'run_before', 'level_prefix', 'level_suffix'}
+PANA_NAMES = {
+    'mb type': 'mb_type', 'cbp': 'coded_block_pattern_codenum', 'Total zeros': 'total_zeros',
+    'run before': 'run_before', 'Intra Chroma Pred': 'intra_chroma_pred_mode', 'Sub Mb Type': 'sub_mb_type',
+    'MB skip flag': 'mb_skip_flag', 'coeff_abs_val_minus1': 'coeff_abs_level_minus1', 'Ref Idx L0': 'ref_idx',
+    'Ref Idx L1': 'ref_idx', 'ref_idx_L0': 'ref_idx', 'ref_idx_L1': 'ref_idx', 'ref_idx_l0': 'ref_idx',
+    'ref_idx_l1': 'ref_idx', 'trailing_ones_sign': 'trailing_ones_sign_flag',
+    'SPS profile': 'profile_idc', 'SPS level': 'level_idc', 'SPS Seq Param Set Id': 'seq_parameter_set_id',
+    'PPS Seq Param Set Id': 'seq_parameter_set_id', 'PPS Pic Param Set Id': 'pic_parameter_set_id',
+    'PPS slice_init_qp_minus26': 'pic_init_qp_minus26', 'PPS slice_init_qp_s_minus26': 'pic_init_qs_minus26',
+    'PPS deblocking_flr_para_present_flag': 'deblocking_filter_control_present_flag',
+    'lossless_qp0_flag': 'qpprime_y_zero_transform_bypass_flag',
+}
+
+
+def sand_units(lines):
+    """A SAND VIDEO trace's NAL units: ( header elements, slice-data elements )."""
+    cur = None
+    for raw in lines:
+        if ':' not in raw:
+            if raw.startswith('<<< Begin NAL Unit'):
+                if cur is not None:
+                    yield cur
+                cur = ([], [])
+            continue
+        if cur is None:
+            continue
+        if raw.startswith('VLC tab'):
+            m = re.match(r'VLC tab: \d+, TC: (\d+), T1: (\d+)', raw)
+            cur[1].append(('coeff_token', int(m.group(1)) * 4 + int(m.group(2))))
+            continue
+        parts = [x.strip() for x in raw.split(':')]
+        name = parts[0]
+        if name in SAND_CODEWORDS:
+            continue
+        val = next((x for x in parts[1:] if x), '')
+        if not re.fullmatch(r'-?\d+', val):
+            continue
+        name = SAND_NAMES.get(name, name)
+        if name == 'ref_idx' and parts[2] == '1':
+            cur[1].append((name, 1 - int(val)))   # te(v), range 1: the bit printed, inverted (9.1.2)
+            continue
+        if name in MB_ELEMENTS or name == 'coded_block_pattern_codenum':
+            cur[1].append((name, int(val)))
+            continue
+        name = SYNONYMS.get(name, name)
+        if name in HEADER_ELEMENTS:
+            cur[0].append((name, int(val)))
+    if cur is not None:
+        yield cur
+
+
+def pana_units(lines):
+    """A Panasonic trace's NAL units: ( header elements, slice-data elements )."""
+    cur = None
+    for raw in lines:
+        if raw.startswith('**** *** Decoding NAL unit'):
+            if cur is not None:
+                yield cur
+            cur = ([], [])
+            continue
+        if cur is None or not raw.startswith('@'):
+            continue
+        line = re.sub(r'^@\d+\s*', '', raw.rstrip('\r\n'))
+        line = re.sub(r'\s*\[[01 .]*\]?\s*$', '', line)   # the bits (cut short in a long line)
+        m = re.match(r'(?:VLC\d\s+NumCoeff=\s*(\d+)\s+T1s=\s*(\d+)|CHR_DC: total coeff:\s*(\d+) t1s:\s*(\d+))$', line)
+        if m:
+            tc, t1 = (m.group(1), m.group(2)) if m.group(1) is not None else (m.group(3), m.group(4))
+            cur[1].append(('coeff_token', int(tc) * 4 + int(t1)))
+            continue
+        m = re.match(r'LEVVLC\d\s+Level\s*:\s*(-?\d+)$', line)
+        if m:
+            cur[1].append(('coeff_level', int(m.group(1))))
+            continue
+        m = re.match(r'(.+?)\s*:\s*(-?\d+)$', line)
+        if not m:
+            continue
+        name = re.sub(r'(\[\d+\])+$', '', m.group(1))
+        val = int(m.group(2))
+        if re.match(r'mvd(_l[01] \([01]\))?$', name):
+            name = 'mvd'
+        name = PANA_NAMES.get(name, name)
+        name = re.sub(r'^(SPS|PPS|SH) ', '', name)
+        if name in MB_ELEMENTS or name == 'coded_block_pattern_codenum':
+            cur[1].append((name, val))
+            continue
+        name = SYNONYMS.get(name, name)
+        if name in HEADER_ELEMENTS:
+            cur[0].append((name, val))
+    if cur is not None:
+        yield cur
+
+
+FOREIGN = {'sand': sand_units, 'pana': pana_units}
+
+
+def foreign_trace_case(v, z, member, kind, trace_path):
+    """The trace section for a trace in one of FOREIGN's formats: the header elements of the whole stream and every
+    slice-data element of every slice drishti parses, names and values. ( verdict, detail )."""
+    ours_h = ours_elements(trace_path)
+    h = 0
+    n_el = 0
+    n_sl = 0
+    n_8x8 = 0
+    ours = iter_mb_units(trace_path, False, False, False)
+    with z.open(member) as f:
+        k = -1
+        for k, (head, theirs) in enumerate(FOREIGN[kind](l.decode('latin-1') for l in f)):
+            if ours_h[h:h + len(head)] != head:
+                q = next((i for i, (a, b) in enumerate(zip(ours_h[h:], head)) if a != b), len(ours_h) - h)
+                return 'REGRESSED', 'NAL %d header element %d: drishti %s, trace %s' % (
+                    k, q, ours_h[h + q:h + q + 1], head[q:q + 1])
+            h += len(head)
+            unit = next(ours, None)
+            if unit is None and not head and not theirs:
+                continue   # (an empty unit past the stream's end: Panasonic's)
+            if unit is None:
+                return 'REGRESSED', 'drishti traced %d NAL units, the trace more' % k
+            if not unit[0]:
+                continue
+            n_sl += 1
+            mine = [(name, val) for _, name, val in unit[1] if name not in UNPOSITIONED]
+            if kind == 'sand':
+                # (this format prints no end_of_slice_flag, and no nonzero intra_chroma_pred_mode under CABAC)
+                cabac = any(e[0] == 'end_of_slice_flag' for e in mine)
+                mine = [e for e in mine if e[0] != 'end_of_slice_flag' and
+                        not (cabac and e[0] == 'intra_chroma_pred_mode' and e[1] != 0)]
+            if mine != theirs:
+                q = next((i for i, (a, b) in enumerate(zip(mine, theirs)) if a != b), min(len(mine), len(theirs)))
+                return 'REGRESSED', 'NAL %d slice-data element %d: drishti %s, trace %s (after %s)' % (
+                    k, q, mine[q:q + 1], theirs[q:q + 1], mine[max(q - 4, 0):q])
+            n_el += len(mine)
+            n_8x8 += sum(1 for name, val in mine if name == 'transform_size_8x8_flag' and val == 1)
+    if next(ours, None) is not None:
+        return 'REGRESSED', 'the trace has %d NAL units, drishti more' % (k + 1)
+    if h != len(ours_h) or h == 0:
+        return 'REGRESSED', 'the trace has %d header elements, drishti %d' % (h, len(ours_h))
+    return 'MATCHED', '%d header elements, %d slice-data elements in %d slices, %d macroblocks with ' \
+        'transform_size_8x8_flag 1' % (h, n_el, n_sl, n_8x8)
 
 
 def ours_elements(path):
@@ -1036,6 +1229,12 @@ def jvt_case(v, section):
             ours = ours_elements(os.path.join(wd, 'build', 'h264-trace.txt'))
             member, _, mode = v.trace.partition('#')
             mode = set(mode.split(',')) if mode else set()
+            if mode & set(FOREIGN):
+                verdict, detail = foreign_trace_case(v, z, member, (mode & set(FOREIGN)).pop(),
+                                                     os.path.join(wd, 'build', 'h264-trace.txt'))
+                if verdict == 'MATCHED' and fails:
+                    verdict, detail = 'REGRESSED', fails[0]
+                return (section, v.name, verdict, detail)
             with z.open(member) as f:
                 jm = trace_elements(l.decode('latin-1') for l in f)
             if not jm:
@@ -1080,7 +1279,8 @@ def jvt_case(v, section):
                     n_sl += 1
                     theirs = jmu[k]
                     for q, (a, b) in enumerate(zip(mine, theirs)):
-                        if a[1] != b[1] or a[2] != b[2] or (a[0] is not None and b[0] is not None and a[0] != b[0]):
+                        if a[1] != b[1] or a[2] != b[2] or ('nopos' not in mode and a[0] is not None
+                                                            and b[0] is not None and a[0] != b[0]):
                             return (section, v.name, 'REGRESSED', 'NAL %d slice-data element %d: drishti %s, '
                                     'trace %s' % (k, q, a, b))
                     if len(mine) != len(theirs):

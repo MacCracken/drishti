@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.join(ROOT, 'scripts'))
 
 
 # REVIEWED DECISIONS, applied over what the script derives; each with its reason. Fields: trace_mode (appended
-# to the trace member as "#mode"), scope, w / h (the output size), stream / yuv (members), extra (more lines for one
+# to the trace member as "#mode"), trace (the member, or '-'), scope, w / h (the output size), stream / yuv (members), extra (more lines for one
 # zip, as (variant, stream, yuv, trace, w, h, scope) — named "zip:variant").
 MANUAL = {
     'CVPCMNL1_SVA_C': {'trace_mode': 'prefix', 'why': "SVA's trace prints the first picture's headers only"},
@@ -56,6 +56,16 @@ MANUAL = {
     'sp2_bt_b': {'trace_mode': 'novui', 'why': "BT's encoder trace prints no VUI (the SPS codes about 40 bits of it)"},
     'MR2_MW_A': {'trace': '-', 'why': "the Mcubeworks encoder trace logs picture 15 twice (an encoder retry), the first "
                  "time without the MMCO the stream codes; ffmpeg and drishti read the stream alike (fftrace)"},
+    # FRExt traces in two contributors' own formats (scripts/conformance-h264.py FOREIGN) and Sony's (0.9.3): the High
+    # vectors whose 8x8 syntax they hold element by element. The other Broadcom zips carry traces in the same format,
+    # up to 1.4 GB each: not gated, the pictures of those vectors are
+    'FRExt1_Panasonic_D': {'trace': 'FRExt1_Panasonic_trace.txt', 'trace_mode': 'pana', 'why': 'CAVLC, the 8x8 transform'},
+    'FRExt3_Panasonic_E': {'trace': 'FRExt3_Panasonic_trace.txt', 'trace_mode': 'pana', 'why': 'CABAC, both transforms'},
+    'brcm_freh3': {'trace': 'Freh3.trc', 'trace_mode': 'sand', 'why': 'CABAC, the 8x8 transform'},
+    'freh1_b': {'trace': 'Freh1_B.trc', 'trace_mode': 'sand', 'why': 'CAVLC, direct_8x8_inference_flag 0'},
+    'freh12_b': {'trace': 'Freh12_B.trc', 'trace_mode': 'sand', 'why': 'CABAC, direct_8x8_inference_flag 0'},
+    'FRExt_MMCO4_Sony_B': {'trace': 'FRExt_MMCO4_Sony_B/FRExt_MMCO4_Sony_B.log', 'trace_mode': 'nopos', 'why': "a JM "
+                           "decoder trace named .log, its CABAC positions its own engine's, not the stream's"},
     'FM1_BT_B': {'scope': 'fmo', 'why': 'flexible macroblock ordering; its zip carries no readme'},
     'FM2_SVA_C': {'w': 176, 'h': 144, 'why': 'ffprobe cannot open an FMO stream; QCIF per its readme (17 frames of '
                   '38016 bytes in its YUV)'},
