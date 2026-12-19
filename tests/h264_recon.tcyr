@@ -1083,11 +1083,13 @@ fn test_recon_kats_high() {
 }
 
 fn test_recon_oom() {
-    # the tables are built once: a failure on either allocation leaves nothing built, and a later call builds them
+    # the tables are built once: a failure on any allocation leaves them unbuilt, and a later call builds them
     dr_alloc_fail_at(1);
-    assert_eq(h264_recon_init(), DR_ERR_OOM, "the tables' first allocation fails: OOM");
+    assert_eq(h264_recon_init(), DR_ERR_OOM, "the inter scratch's allocation fails: OOM");
     dr_alloc_fail_at(2);
-    assert_eq(h264_recon_init(), DR_ERR_OOM, "the scratch's allocation fails: OOM");
+    assert_eq(h264_recon_init(), DR_ERR_OOM, "the tables' allocation, the one after it, fails: OOM");
+    dr_alloc_fail_at(2);
+    assert_eq(h264_recon_init(), DR_ERR_OOM, "the scratch's (the inter one is kept) fails: OOM");
     dr_alloc_fail_at(0);
     assert_eq(H264_RC_TAB, 0, "nothing built after a failure");
     assert_eq(h264_recon_init(), DR_OK, "built");
@@ -2268,15 +2270,33 @@ fn test_recon_fill_bounds() {
 }
 
 # ================================================================
-# Inter prediction (8.4.2.2): every luma fraction (Table 8-12) and chroma fraction (8-270) against
-# scripts/refs/h264_inter_ref.py, on its LCG reference picture (48 x 32 luma, 24 x 16 chroma: not square, so a
-# width / height mix-up shows), blocks inside it, at
-# its corners and reaching past each edge (the samples clamped, 8-239 / 8-240, 8-262 - 8-269)
+# Inter prediction (src/h264_inter.cyr, 8.4.2.2): every luma fraction (Table 8-12) and chroma fraction (8-270) against
+# scripts/refs/h264_inter_ref.py, on its LCG reference picture (48 x 32 luma, 24 x 16 chroma: not square, so a width /
+# height mix-up shows), blocks inside it, at its corners and reaching past each edge (the samples clamped, 8-239 /
+# 8-240, 8-262 - 8-269); every block size, on its patterns too, which take the filters to both ends of their range.
+# A block is written into a field of a value no sample has, and nothing around it may change.
 # ================================================================
 var Ik_Ref = 0;
 var Ik_Seed = 0 - 1;
 var Ik_N = 0;
 var Ik_Bad = 0;
+# the port's patterns (pattern_planes): 1 where the two filters' signs centred on 8 agree 255, 2 its inverse, 3 all 255
+fn ik_neg(t): i64 { return ((t % 6) == 1) || ((t % 6) == 4); }   # ( t - 8 + 2 ) mod 6: the -5 taps
+fn ik_pattern(k): i64 {
+    var pl = 0;
+    while (pl < 3) {
+        var i = 0;
+        while (i < (1536 >> (2 * (pl > 0)))) {
+            var pw = 48 >> (pl > 0);
+            var v = 255;
+            if ((k < 3) && ((ik_neg(i % pw) ^ ik_neg(i / pw)) == (k == 1))) { v = 0; }
+            dr_frame_set(Ik_Ref, pl, i % pw, i / pw, v);
+            i = i + 1;
+        }
+        pl = pl + 1;
+    }
+    return 0;
+}
 fn ik_ref(seed): i64 {
     if (Ik_Seed == seed) { return Ik_Ref; }
     if (Ik_Ref == 0) {
@@ -2285,6 +2305,7 @@ fn ik_ref(seed): i64 {
     }
     var x = seed;
     var pl = 0;
+    if (seed <= 3) { ik_pattern(seed); pl = 3; }
     while (pl < 3) {
         var pw = 48;
         var ph = 32;
@@ -2304,20 +2325,85 @@ fn ik_ref(seed): i64 {
     Ik_Seed = seed;
     return Ik_Ref;
 }
+# the field blocks are written into: 24 x 20 u16, the block at ( 4, 2 ) of it
+var Ik_Field = 0;
+fn ik_at(): i64 { return Ik_Field + (2 * 48) + 8; }
+fn ik_clear(): i64 {
+    if (Ik_Field == 0) { Ik_Field = alloc(960); }   # bytes
+    var k = 0;
+    while (k < 480) { store16(Ik_Field + (k * 2), 0x7777); k = k + 1; }
+    return 0;
+}
+# the field outside the w x h block is as ik_clear left it
+fn ik_around(w, h): i64 {
+    var k = 0;
+    while (k < 480) {
+        var x = (k % 24) - 4;
+        var y = (k / 24) - 2;
+        var inside = (x >= 0) && (x < w) && (y >= 0) && (y < h);
+        if ((inside == 0) && (load16(Ik_Field + (k * 2)) != 0x7777)) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+fn ik_digest(d, w, h): i64 {
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            d = ((d * 31) + load16(ik_at() + (y * 48) + (x * 2))) % 2147483648;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return d;
+}
 fn lumakat(seed, xa, ya, mvx, mvy, hex): i64 {
-    var out = alloc(16 * 8);
-    h264_rc_inter_luma4(ik_ref(seed), 48, 32, xa, ya, mvx, mvy, out, 4);
+    ik_clear();
+    h264_mc_luma(ik_ref(seed), 48, 32, xa, ya, 4, 4, mvx, mvy, ik_at(), 48);
     var k = 0;
     while (k < 16) {
         var want = (kat_hex(load8(hex + (2 * k))) << 4) + kat_hex(load8(hex + (2 * k) + 1));
-        if (load64(out + (k * 8)) != want) { Ik_Bad = Ik_Bad + 1; }
+        if (load16(ik_at() + ((k >> 2) * 48) + ((k & 3) * 2)) != want) { Ik_Bad = Ik_Bad + 1; }
         k = k + 1;
     }
     Ik_N = Ik_N + 1;
     return 0;
 }
 fn chromakat(seed, plane, x, y, mvx, mvy, want): i64 {
-    if (h264_rc_chroma_sample(ik_ref(seed), plane, 24, 16, x, y, mvx, mvy) != want) { Ik_Bad = Ik_Bad + 1; }
+    ik_clear();
+    h264_mc_chroma(ik_ref(seed), plane, 24, 16, x, y, 2, 2, mvx, mvy, ik_at(), 48);
+    if (load16(ik_at()) != want) { Ik_Bad = Ik_Bad + 1; }
+    Ik_N = Ik_N + 1;
+    return 0;
+}
+fn lumablk(seed, w, h, xa, ya, ix, iy, digest): i64 {
+    var d = 0;
+    var fr = 0;
+    var clean = 1;
+    while (fr < 16) {
+        ik_clear();
+        h264_mc_luma(ik_ref(seed), 48, 32, xa, ya, w, h, (ix * 4) + (fr >> 2), (iy * 4) + (fr & 3), ik_at(), 48);
+        d = ik_digest(d, w, h);
+        clean = clean & ik_around(w, h);
+        fr = fr + 1;
+    }
+    if ((d != digest) || (clean == 0)) { Ik_Bad = Ik_Bad + 1; }
+    Ik_N = Ik_N + 1;
+    return 0;
+}
+fn chromablk(seed, plane, w, h, x, y, ix, iy, digest): i64 {
+    var d = 0;
+    var fr = 0;
+    var clean = 1;
+    while (fr < 64) {
+        ik_clear();
+        h264_mc_chroma(ik_ref(seed), plane, 24, 16, x, y, w, h, (ix * 8) + (fr >> 3), (iy * 8) + (fr & 7), ik_at(), 48);
+        d = ik_digest(d, w, h);
+        clean = clean & ik_around(w, h);
+        fr = fr + 1;
+    }
+    if ((d != digest) || (clean == 0)) { Ik_Bad = Ik_Bad + 1; }
     Ik_N = Ik_N + 1;
     return 0;
 }
@@ -2738,8 +2824,267 @@ fn test_inter_kats() {
     assert_eq(Ik_N, 410, "266 luma blocks and 144 chroma samples checked");
     return 0;
 }
+fn test_inter_blocks() {
+    Ik_N = 0;
+    Ik_Bad = 0;
+    # h264_inter_ref.py --blocks: lumablk(seed or pattern, w, h, xAL, yAL, the vector in whole samples x, y,
+    # digest of the samples in raster order at the 16 fractions, yFracL within xFracL)
+    lumablk(7, 4, 4, 20, 12, -12, -4, 484731685);
+    lumablk(7, 4, 4, 20, 12, -18, -10, 1673270829);
+    lumablk(7, 4, 4, 20, 12, -19, -10, 226030855);
+    lumablk(7, 4, 4, 20, 12, -18, -11, 999142749);
+    lumablk(7, 4, 4, 20, 12, 18, 13, 509349166);
+    lumablk(7, 4, 4, 20, 12, 19, 13, 791782509);
+    lumablk(7, 4, 4, 20, 12, 21, 14, 1051938964);
+    lumablk(7, 4, 4, 20, 12, -320, -212, 727629824);
+    lumablk(7, 4, 4, 20, 12, 280, 188, 1390870528);
+    lumablk(7, 4, 4, 20, 12, -25, -7, 1684833954);
+    lumablk(7, 4, 4, 20, 12, 26, 19, 354243212);
+    lumablk(1, 4, 4, 20, 12, -12, -4, 1698377948);
+    lumablk(2, 4, 4, 20, 12, -12, -4, 840183972);
+    lumablk(3, 4, 4, 20, 12, -12, -4, 942534656);
+    lumablk(7, 4, 8, 20, 12, -12, -4, 640033076);
+    lumablk(7, 4, 8, 20, 12, -18, -10, 821360574);
+    lumablk(7, 4, 8, 20, 12, -19, -10, 1626623571);
+    lumablk(7, 4, 8, 20, 12, -18, -11, 1780932907);
+    lumablk(7, 4, 8, 20, 12, 18, 9, 2145933646);
+    lumablk(7, 4, 8, 20, 12, 19, 9, 477884533);
+    lumablk(7, 4, 8, 20, 12, 21, 10, 596533361);
+    lumablk(7, 4, 8, 20, 12, -320, -212, 2126348288);
+    lumablk(7, 4, 8, 20, 12, 280, 188, 1171128320);
+    lumablk(7, 4, 8, 20, 12, -25, -7, 1726884078);
+    lumablk(7, 4, 8, 20, 12, 26, 19, 1219433372);
+    lumablk(1, 4, 8, 20, 12, -12, -4, 1245948477);
+    lumablk(2, 4, 8, 20, 12, -12, -4, 2043826947);
+    lumablk(3, 4, 8, 20, 12, -12, -4, 1381752832);
+    lumablk(7, 4, 16, 20, 12, -12, -4, 123820579);
+    lumablk(7, 4, 16, 20, 12, -18, -10, 1816109934);
+    lumablk(7, 4, 16, 20, 12, -19, -10, 1442534991);
+    lumablk(7, 4, 16, 20, 12, -18, -11, 444690766);
+    lumablk(7, 4, 16, 20, 12, 18, 1, 297745383);
+    lumablk(7, 4, 16, 20, 12, 19, 1, 1036995149);
+    lumablk(7, 4, 16, 20, 12, 21, 2, 442286537);
+    lumablk(7, 4, 16, 20, 12, -320, -212, 494600192);
+    lumablk(7, 4, 16, 20, 12, 280, 188, 194772992);
+    lumablk(7, 4, 16, 20, 12, -25, -7, 1435951224);
+    lumablk(7, 4, 16, 20, 12, 26, 19, 1387402684);
+    lumablk(1, 4, 16, 20, 12, -12, -4, 2478940);
+    lumablk(2, 4, 16, 20, 12, -12, -4, 180242212);
+    lumablk(3, 4, 16, 20, 12, -12, -4, 750239744);
+    lumablk(7, 8, 4, 20, 12, -12, -4, 736742740);
+    lumablk(7, 8, 4, 20, 12, -18, -10, 2049597551);
+    lumablk(7, 8, 4, 20, 12, -19, -10, 505573652);
+    lumablk(7, 8, 4, 20, 12, -18, -11, 1739232052);
+    lumablk(7, 8, 4, 20, 12, 14, 13, 991033159);
+    lumablk(7, 8, 4, 20, 12, 15, 13, 1721786773);
+    lumablk(7, 8, 4, 20, 12, 17, 14, 490459575);
+    lumablk(7, 8, 4, 20, 12, -320, -212, 2126348288);
+    lumablk(7, 8, 4, 20, 12, 280, 188, 1171128320);
+    lumablk(7, 8, 4, 20, 12, -29, -7, 1102122402);
+    lumablk(7, 8, 4, 20, 12, 26, 19, 1125886476);
+    lumablk(1, 8, 4, 20, 12, -12, -4, 1712570431);
+    lumablk(2, 8, 4, 20, 12, -12, -4, 1010234317);
+    lumablk(3, 8, 4, 20, 12, -12, -4, 1381752832);
+    lumablk(7, 8, 8, 20, 12, -12, -4, 1484803538);
+    lumablk(7, 8, 8, 20, 12, -18, -10, 1903643073);
+    lumablk(7, 8, 8, 20, 12, -19, -10, 1092876701);
+    lumablk(7, 8, 8, 20, 12, -18, -11, 271409586);
+    lumablk(7, 8, 8, 20, 12, 14, 9, 1801078772);
+    lumablk(7, 8, 8, 20, 12, 15, 9, 1324178287);
+    lumablk(7, 8, 8, 20, 12, 17, 10, 1124967703);
+    lumablk(7, 8, 8, 20, 12, -320, -212, 494600192);
+    lumablk(7, 8, 8, 20, 12, 280, 188, 194772992);
+    lumablk(7, 8, 8, 20, 12, -29, -7, 1881641582);
+    lumablk(7, 8, 8, 20, 12, 26, 19, 1716258588);
+    lumablk(1, 8, 8, 20, 12, -12, -4, 2048922540);
+    lumablk(2, 8, 8, 20, 12, -12, -4, 63515494);
+    lumablk(3, 8, 8, 20, 12, -12, -4, 750239744);
+    lumablk(7, 8, 16, 20, 12, -12, -4, 316270240);
+    lumablk(7, 8, 16, 20, 12, -18, -10, 2018109447);
+    lumablk(7, 8, 16, 20, 12, -19, -10, 1736747111);
+    lumablk(7, 8, 16, 20, 12, -18, -11, 763026666);
+    lumablk(7, 8, 16, 20, 12, 14, 1, 193141795);
+    lumablk(7, 8, 16, 20, 12, 15, 1, 673368701);
+    lumablk(7, 8, 16, 20, 12, 17, 2, 232207839);
+    lumablk(7, 8, 16, 20, 12, -320, -212, 989200384);
+    lumablk(7, 8, 16, 20, 12, 280, 188, 389545984);
+    lumablk(7, 8, 16, 20, 12, -29, -7, 1484276088);
+    lumablk(7, 8, 16, 20, 12, 26, 19, 788250940);
+    lumablk(1, 8, 16, 20, 12, -12, -4, 1227523891);
+    lumablk(2, 8, 16, 20, 12, -12, -4, 137582833);
+    lumablk(3, 8, 16, 20, 12, -12, -4, 2037350400);
+    lumablk(7, 16, 4, 16, 8, -8, 0, 814013260);
+    lumablk(7, 16, 4, 16, 8, -14, -6, 558417827);
+    lumablk(7, 16, 4, 16, 8, -15, -6, 1124590186);
+    lumablk(7, 16, 4, 16, 8, -14, -7, 1136402221);
+    lumablk(7, 16, 4, 16, 8, 10, 17, 1893388931);
+    lumablk(7, 16, 4, 16, 8, 11, 17, 1925883695);
+    lumablk(7, 16, 4, 16, 8, 13, 18, 1243884845);
+    lumablk(7, 16, 4, 16, 8, -316, -208, 494600192);
+    lumablk(7, 16, 4, 16, 8, 284, 192, 194772992);
+    lumablk(7, 16, 4, 16, 8, -33, -3, 1354898338);
+    lumablk(7, 16, 4, 16, 8, 30, 23, 1310955788);
+    lumablk(1, 16, 4, 16, 8, -8, 0, 303989852);
+    lumablk(2, 16, 4, 16, 8, -8, 0, 60003876);
+    lumablk(3, 16, 4, 16, 8, -8, 0, 750239744);
+    lumablk(7, 16, 8, 16, 8, -8, 0, 146713611);
+    lumablk(7, 16, 8, 16, 8, -14, -6, 1556550666);
+    lumablk(7, 16, 8, 16, 8, -15, -6, 803179177);
+    lumablk(7, 16, 8, 16, 8, -14, -7, 752936926);
+    lumablk(7, 16, 8, 16, 8, 10, 13, 821460005);
+    lumablk(7, 16, 8, 16, 8, 11, 13, 101361478);
+    lumablk(7, 16, 8, 16, 8, 13, 14, 934768601);
+    lumablk(7, 16, 8, 16, 8, -316, -208, 989200384);
+    lumablk(7, 16, 8, 16, 8, 284, 192, 389545984);
+    lumablk(7, 16, 8, 16, 8, -33, -3, 1006380398);
+    lumablk(7, 16, 8, 16, 8, 30, 23, 913780252);
+    lumablk(1, 16, 8, 16, 8, -8, 0, 942906621);
+    lumablk(2, 16, 8, 16, 8, -8, 0, 888583875);
+    lumablk(3, 16, 8, 16, 8, -8, 0, 2037350400);
+    lumablk(7, 16, 16, 16, 8, -8, 0, 1066265781);
+    lumablk(7, 16, 16, 16, 8, -14, -6, 400586855);
+    lumablk(7, 16, 16, 16, 8, -15, -6, 2081632893);
+    lumablk(7, 16, 16, 16, 8, -14, -7, 30948928);
+    lumablk(7, 16, 16, 16, 8, 10, 5, 615619081);
+    lumablk(7, 16, 16, 16, 8, 11, 5, 504014698);
+    lumablk(7, 16, 16, 16, 8, 13, 6, 1372409171);
+    lumablk(7, 16, 16, 16, 8, -316, -208, 1978400768);
+    lumablk(7, 16, 16, 16, 8, 284, 192, 779091968);
+    lumablk(7, 16, 16, 16, 8, -33, -3, 1327137656);
+    lumablk(7, 16, 16, 16, 8, 30, 23, 1039947836);
+    lumablk(1, 16, 16, 16, 8, -8, 0, 369039580);
+    lumablk(2, 16, 16, 16, 8, -8, 0, 587402916);
+    lumablk(3, 16, 16, 16, 8, -8, 0, 1927217152);
+    # chromablk(seed or pattern, plane, w, h, x, y, the vector in whole samples x, y, digest at the 64 fractions)
+    chromablk(7, 2, 2, 2, 8, 4, -3, 0, 366060117);
+    chromablk(7, 1, 2, 2, 8, 4, -8, -4, 487442863);
+    chromablk(7, 2, 2, 2, 8, 4, -9, -4, 1925312212);
+    chromablk(7, 1, 2, 2, 8, 4, -8, -5, 1646554910);
+    chromablk(7, 2, 2, 2, 8, 4, 13, 9, 898469775);
+    chromablk(7, 1, 2, 2, 8, 4, 14, 9, 1524976882);
+    chromablk(7, 2, 2, 2, 8, 4, 13, 10, 1231645650);
+    chromablk(7, 1, 2, 2, 8, 4, -108, 86, 845950976);
+    chromablk(7, 1, 2, 2, 8, 4, 92, -94, 1684656128);
+    chromablk(1, 2, 2, 2, 8, 4, -1, 2, 1805825113);
+    chromablk(3, 2, 2, 2, 8, 4, -1, 2, 942534656);
+    chromablk(7, 2, 2, 4, 8, 4, -3, 0, 180949885);
+    chromablk(7, 1, 2, 4, 8, 4, -8, -4, 1621125073);
+    chromablk(7, 2, 2, 4, 8, 4, -9, -4, 218735270);
+    chromablk(7, 1, 2, 4, 8, 4, -8, -5, 2061223824);
+    chromablk(7, 2, 2, 4, 8, 4, 13, 7, 1189715320);
+    chromablk(7, 1, 2, 4, 8, 4, 14, 7, 1351042219);
+    chromablk(7, 2, 2, 4, 8, 4, 13, 8, 877021088);
+    chromablk(7, 1, 2, 4, 8, 4, -108, 86, 2128109568);
+    chromablk(7, 1, 2, 4, 8, 4, 92, -94, 1859362816);
+    chromablk(1, 2, 2, 4, 8, 4, -1, 2, 49361577);
+    chromablk(3, 2, 2, 4, 8, 4, -1, 2, 1381752832);
+    chromablk(7, 2, 2, 8, 8, 4, -3, 0, 1898008347);
+    chromablk(7, 1, 2, 8, 8, 4, -8, -4, 2054013032);
+    chromablk(7, 2, 2, 8, 8, 4, -9, -4, 89036709);
+    chromablk(7, 1, 2, 8, 8, 4, -8, -5, 839269616);
+    chromablk(7, 2, 2, 8, 8, 4, 13, 3, 805808125);
+    chromablk(7, 1, 2, 8, 8, 4, 14, 3, 1435878976);
+    chromablk(7, 2, 2, 8, 8, 4, 13, 4, 611032570);
+    chromablk(7, 1, 2, 8, 8, 4, -108, 86, 1706082304);
+    chromablk(7, 1, 2, 8, 8, 4, 92, -94, 1973895168);
+    chromablk(1, 2, 2, 8, 8, 4, -1, 2, 1317612795);
+    chromablk(3, 2, 2, 8, 8, 4, -1, 2, 750239744);
+    chromablk(7, 2, 4, 2, 8, 4, -3, 0, 629193132);
+    chromablk(7, 1, 4, 2, 8, 4, -8, -4, 1513002256);
+    chromablk(7, 2, 4, 2, 8, 4, -9, -4, 686615949);
+    chromablk(7, 1, 4, 2, 8, 4, -8, -5, 1505568208);
+    chromablk(7, 2, 4, 2, 8, 4, 11, 9, 1223707811);
+    chromablk(7, 1, 4, 2, 8, 4, 12, 9, 1891457612);
+    chromablk(7, 2, 4, 2, 8, 4, 11, 10, 807614891);
+    chromablk(7, 1, 4, 2, 8, 4, -108, 86, 2128109568);
+    chromablk(7, 1, 4, 2, 8, 4, 92, -94, 1859362816);
+    chromablk(1, 2, 4, 2, 8, 4, -1, 2, 1376837113);
+    chromablk(3, 2, 4, 2, 8, 4, -1, 2, 1381752832);
+    chromablk(7, 2, 4, 4, 8, 4, -3, 0, 1945506926);
+    chromablk(7, 1, 4, 4, 8, 4, -8, -4, 698165174);
+    chromablk(7, 2, 4, 4, 8, 4, -9, -4, 208711246);
+    chromablk(7, 1, 4, 4, 8, 4, -8, -5, 32347151);
+    chromablk(7, 2, 4, 4, 8, 4, 11, 7, 1365341692);
+    chromablk(7, 1, 4, 4, 8, 4, 12, 7, 97437465);
+    chromablk(7, 2, 4, 4, 8, 4, 11, 8, 1172374668);
+    chromablk(7, 1, 4, 4, 8, 4, -108, 86, 1706082304);
+    chromablk(7, 1, 4, 4, 8, 4, 92, -94, 1973895168);
+    chromablk(1, 2, 4, 4, 8, 4, -1, 2, 453476914);
+    chromablk(3, 2, 4, 4, 8, 4, -1, 2, 750239744);
+    chromablk(7, 2, 4, 8, 8, 4, -3, 0, 1990797218);
+    chromablk(7, 1, 4, 8, 8, 4, -8, -4, 2124937084);
+    chromablk(7, 2, 4, 8, 8, 4, -9, -4, 1209052028);
+    chromablk(7, 1, 4, 8, 8, 4, -8, -5, 517735336);
+    chromablk(7, 2, 4, 8, 8, 4, 11, 3, 537149577);
+    chromablk(7, 1, 4, 8, 8, 4, 12, 3, 126929763);
+    chromablk(7, 2, 4, 8, 8, 4, 11, 4, 1940978026);
+    chromablk(7, 1, 4, 8, 8, 4, -108, 86, 1801551872);
+    chromablk(7, 1, 4, 8, 8, 4, 92, -94, 1263435776);
+    chromablk(1, 2, 4, 8, 8, 4, -1, 2, 323852331);
+    chromablk(3, 2, 4, 8, 8, 4, -1, 2, 2037350400);
+    chromablk(7, 2, 8, 2, 8, 4, -3, 0, 1861003776);
+    chromablk(7, 1, 8, 2, 8, 4, -8, -4, 1265814685);
+    chromablk(7, 2, 8, 2, 8, 4, -9, -4, 1851908238);
+    chromablk(7, 1, 8, 2, 8, 4, -8, -5, 528025775);
+    chromablk(7, 2, 8, 2, 8, 4, 7, 9, 1526190729);
+    chromablk(7, 1, 8, 2, 8, 4, 8, 9, 1777587910);
+    chromablk(7, 2, 8, 2, 8, 4, 7, 10, 1015142373);
+    chromablk(7, 1, 8, 2, 8, 4, -108, 86, 1706082304);
+    chromablk(7, 1, 8, 2, 8, 4, 92, -94, 1973895168);
+    chromablk(1, 2, 8, 2, 8, 4, -1, 2, 1015845913);
+    chromablk(3, 2, 8, 2, 8, 4, -1, 2, 750239744);
+    chromablk(7, 2, 8, 4, 8, 4, -3, 0, 1623729911);
+    chromablk(7, 1, 8, 4, 8, 4, -8, -4, 901561618);
+    chromablk(7, 2, 8, 4, 8, 4, -9, -4, 550209087);
+    chromablk(7, 1, 8, 4, 8, 4, -8, -5, 718476893);
+    chromablk(7, 2, 8, 4, 8, 4, 7, 7, 327191999);
+    chromablk(7, 1, 8, 4, 8, 4, 8, 7, 406746186);
+    chromablk(7, 2, 8, 4, 8, 4, 7, 8, 932060045);
+    chromablk(7, 1, 8, 4, 8, 4, -108, 86, 1801551872);
+    chromablk(7, 1, 8, 4, 8, 4, 92, -94, 1263435776);
+    chromablk(1, 2, 8, 4, 8, 4, -1, 2, 38278921);
+    chromablk(3, 2, 8, 4, 8, 4, -1, 2, 2037350400);
+    chromablk(7, 2, 8, 8, 8, 4, -3, 0, 1959422213);
+    chromablk(7, 1, 8, 8, 8, 4, -8, -4, 624612776);
+    chromablk(7, 2, 8, 8, 8, 4, -9, -4, 1161192480);
+    chromablk(7, 1, 8, 8, 8, 4, -8, -5, 1187012946);
+    chromablk(7, 2, 8, 8, 8, 4, 7, 3, 2058526111);
+    chromablk(7, 1, 8, 8, 8, 4, 8, 3, 1046805145);
+    chromablk(7, 2, 8, 8, 8, 4, 7, 4, 1276408865);
+    chromablk(7, 1, 8, 8, 8, 4, -108, 86, 1455620096);
+    chromablk(7, 1, 8, 8, 8, 4, 92, -94, 379387904);
+    chromablk(1, 2, 8, 8, 8, 4, -1, 2, 1797463291);
+    chromablk(3, 2, 8, 8, 8, 4, -1, 2, 1927217152);
+    assert_eq(Ik_Bad, 0, "whole blocks: every size at every fraction as the port, and nothing written around one");
+    assert_eq(Ik_N, 225, "126 luma and 99 chroma blocks checked");
+    return 0;
+}
 
-# Explicit weighted sample prediction from one list (8.4.2.3.2, 0.9.2 bite 2): h264_rc_wp against
+# One sample through h264_mc_weigh_one and h264_mc_weigh_two, and a pair of them through h264_mc_weigh's choice
+var Wt_Cell = 0;
+fn wt_one(pwt, list, ri, c, v): i64 {
+    if (Wt_Cell == 0) { Wt_Cell = alloc(32); }   # bytes: four samples, then four of list 1
+    store16(Wt_Cell, v);
+    h264_mc_weigh_one(Wt_Cell, 0, 1, 1, pwt, list, ri, c);
+    return load16(Wt_Cell);
+}
+fn wt_two(v0, v1, w0, w1, o0, o1, ld): i64 {
+    store16(Wt_Cell, v0);
+    store16(Wt_Cell + 16, v1);
+    h264_mc_weigh_two(Wt_Cell, 0, Wt_Cell + 16, 0, 1, 1, w0, w1, o0, o1, ld);
+    return load16(Wt_Cell);
+}
+# pf 1, 2: the one prediction is v0 or v1; 3: both
+fn wt_choice(pwt, wbi, iw1, pf, r0, r1, c, v0, v1): i64 {
+    store32(Wt_Cell, v0 * 0x10001);
+    if (pf == 2) { store32(Wt_Cell, v1 * 0x10001); }
+    store32(Wt_Cell + 16, v1 * 0x10001);
+    h264_mc_weigh(Wt_Cell, 0, Wt_Cell + 16, 0, 2, 1, pwt, wbi, iw1, pf, r0, r1, c);
+    assert_eq(load16(Wt_Cell + 2), load16(Wt_Cell), "both samples weighted alike");
+    return load16(Wt_Cell);
+}
+
+# Explicit weighted sample prediction from one list (8.4.2.3.2, 0.9.2 bite 2): h264_mc_weigh_one against
 # scripts/refs/h264_inter_ref.py --wp, every sample value 0..255 by a position-weighted digest, for each component
 # (the luma weight and the Cb and Cr ones at their H264Pwt offsets, src/h264_slice.cyr) and the reference index 3
 # (an entry other than the first), over the identity, both ends of the weight and offset ranges, logWD 0 and 7,
@@ -2762,12 +3107,12 @@ fn wpkat(w, o, ld, digest, a0, a128, a255): i64 {
         var d = 0;
         var v = 0;
         while (v < 256) {
-            d = ((d * 31) + h264_rc_wp(pwt, 0, 3, c, v) + v) % 2147483648;
+            d = ((d * 31) + wt_one(pwt, 0, 3, c, v) + v) % 2147483648;
             v = v + 1;
         }
         if (d != digest) { Wp_Bad = Wp_Bad + 1; }
-        if ((h264_rc_wp(pwt, 0, 3, c, 0) != a0) || (h264_rc_wp(pwt, 0, 3, c, 128) != a128)) { Wp_Bad = Wp_Bad + 1; }
-        if (h264_rc_wp(pwt, 0, 3, c, 255) != a255) { Wp_Bad = Wp_Bad + 1; }
+        if ((wt_one(pwt, 0, 3, c, 0) != a0) || (wt_one(pwt, 0, 3, c, 128) != a128)) { Wp_Bad = Wp_Bad + 1; }
+        if (wt_one(pwt, 0, 3, c, 255) != a255) { Wp_Bad = Wp_Bad + 1; }
         c = c + 1;
     }
     return 0;
@@ -2792,7 +3137,7 @@ fn test_recon_wp() {
     return 0;
 }
 
-# A bi-predicted sample under weights (8-276, 0.9.2 bite 4b): h264_rc_wbi over every pair p0, p1 = 0..255 against
+# A bi-predicted sample under weights (8-276, 0.9.2 bite 4b): h264_mc_weigh_two over every pair p0, p1 = 0..255 against
 # scripts/refs/h264_inter_ref.py --wp2 (implicit pairs at logWD 5, explicit ones at the ends of 8-298, negative weights,
 # odd and negative offset sums, logWD 0 and 7, clipping)
 var W2_Bad = 0;
@@ -2802,15 +3147,15 @@ fn w2kat(w0, w1, o0, o1, ld, digest, a00, a255, a20031): i64 {
     while (a < 256) {
         var b = 0;
         while (b < 256) {
-            d = ((d * 31) + h264_rc_wbi(a, b, w0, w1, o0, o1, ld) + a + b) % 2147483648;
+            d = ((d * 31) + wt_two(a, b, w0, w1, o0, o1, ld) + a + b) % 2147483648;
             b = b + 1;
         }
         a = a + 1;
     }
     if (d != digest) { W2_Bad = W2_Bad + 1; }
-    if (h264_rc_wbi(0, 0, w0, w1, o0, o1, ld) != a00) { W2_Bad = W2_Bad + 1; }
-    if (h264_rc_wbi(255, 255, w0, w1, o0, o1, ld) != a255) { W2_Bad = W2_Bad + 1; }
-    if (h264_rc_wbi(200, 31, w0, w1, o0, o1, ld) != a20031) { W2_Bad = W2_Bad + 1; }
+    if (wt_two(0, 0, w0, w1, o0, o1, ld) != a00) { W2_Bad = W2_Bad + 1; }
+    if (wt_two(255, 255, w0, w1, o0, o1, ld) != a255) { W2_Bad = W2_Bad + 1; }
+    if (wt_two(200, 31, w0, w1, o0, o1, ld) != a20031) { W2_Bad = W2_Bad + 1; }
     return 0;
 }
 fn test_recon_wbi() {
@@ -2833,7 +3178,7 @@ fn test_recon_wbi() {
     return 0;
 }
 
-# 8.4.2.3's choice of weights (h264_rc_weigh, 0.9.2 bite 4b) on a table set by hand: luma denominator 3, chroma 2;
+# 8.4.2.3's choice of weights (h264_mc_weigh, 0.9.2 bite 4b) on a table set by hand: luma denominator 3, chroma 2;
 # list 0 entry 1: luma (5, 7), Cb (3, -2), Cr (6, 9); list 1 entry 2: luma (-4, 20), Cb (2, 11), Cr (1, -5). Each answer
 # by 8-274 / 8-275 / 8-276 beside it
 fn test_recon_weigh() {
@@ -2848,19 +3193,19 @@ fn test_recon_weigh() {
     store64(e1 + 8, 0 - 4); store64(e1 + 16, 20); store64(e1 + 32, 2); store64(e1 + 40, 11); store64(e1 + 48, 1);
     store64(e1 + 56, 0 - 5);
     # list 0 alone, luma: ( ( 100 * 5 + 4 ) >> 3 ) + 7 = 63 + 7 = 70; the list-1 sample ignored
-    assert_eq(h264_rc_weigh(pwt, 1, 32, 1, 1, 2, 0, 100, 250), 70, "explicit, list 0, luma");
+    assert_eq(wt_choice(pwt, 1, 32, 1, 1, 2, 0, 100, 250), 70, "explicit, list 0, luma");
     # list 1 alone, luma: ( ( 50 * -4 + 4 ) >> 3 ) + 20 = -25 + 20 -> Clip1 0; Cr: ( ( 80 * 1 + 2 ) >> 2 ) - 5 = 15
-    assert_eq(h264_rc_weigh(pwt, 1, 32, 2, 1, 2, 0, 9, 50), 0, "explicit, list 1, luma: its own entry, clipped");
-    assert_eq(h264_rc_weigh(pwt, 1, 32, 2, 1, 2, 2, 9, 80), 15, "explicit, list 1, Cr");
+    assert_eq(wt_choice(pwt, 1, 32, 2, 1, 2, 0, 9, 50), 0, "explicit, list 1, luma: its own entry, clipped");
+    assert_eq(wt_choice(pwt, 1, 32, 2, 1, 2, 2, 9, 80), 15, "explicit, list 1, Cr");
     # both, Cb: ( ( 100 * 3 + 120 * 2 + 4 ) >> 3 ) + ( ( -2 + 11 + 1 ) >> 1 ) = 68 + 5 = 73
-    assert_eq(h264_rc_weigh(pwt, 1, 32, 3, 1, 2, 1, 100, 120), 73, "explicit, both, Cb");
+    assert_eq(wt_choice(pwt, 1, 32, 3, 1, 2, 1, 100, 120), 73, "explicit, both, Cb");
     # both, luma: ( ( 100 * 5 + 120 * -4 + 8 ) >> 4 ) + ( ( 7 + 20 + 1 ) >> 1 ) = 1 + 14 = 15
-    assert_eq(h264_rc_weigh(pwt, 1, 32, 3, 1, 2, 0, 100, 120), 15, "explicit, both, luma");
+    assert_eq(wt_choice(pwt, 1, 32, 3, 1, 2, 0, 100, 120), 15, "explicit, both, luma");
     # implicit (no table), both, w1 48: ( 100 * 16 + 120 * 48 + 32 ) >> 6 = 115; one list: the sample itself
-    assert_eq(h264_rc_weigh(0, 2, 48, 3, 0, 0, 0, 100, 120), 115, "implicit, both");
-    assert_eq(h264_rc_weigh(0, 2, 48, 2, 0, 0, 0, 100, 120), 120, "implicit, one list: default");
+    assert_eq(wt_choice(0, 2, 48, 3, 0, 0, 0, 100, 120), 115, "implicit, both");
+    assert_eq(wt_choice(0, 2, 48, 2, 0, 0, 0, 100, 120), 120, "implicit, one list: default");
     # neither: ( 100 + 121 + 1 ) >> 1 = 111
-    assert_eq(h264_rc_weigh(0, 0, 48, 3, 0, 0, 0, 100, 121), 111, "default, both");
+    assert_eq(wt_choice(0, 0, 48, 3, 0, 0, 0, 100, 121), 111, "default, both");
     return 0;
 }
 
@@ -2937,6 +3282,25 @@ fn test_recon_bipred() {
     assert_eq(dr_frame_get(f, 0, 15, 15), 103, "quarter 3 luma: equal order counts, 32 / 32");
     assert_eq(dr_frame_get(f, 0, 3, 3), 100, "quarter 0 luma: one list, unweighted");
     store64(pic + H264_PIC_WBI, 0);
+    # quarters alike but for list 1's reference index are not predicted as one (h264_rc_alike): all four from list 1
+    # alone, zero vectors, RefPicList1 [ B, A ]: quarters 0, 1, 2 index 0 -> B, quarter 3 index 1 -> A
+    var r2 = alloc(2 * H264_REF_ENT);
+    store64(r2, 2);
+    store64(r2 + 8, fb);
+    store64(r2 + H264_REF_ENT, 1);
+    store64(r2 + H264_REF_ENT + 8, fa);
+    h264_pic_set_refs1(pic, r2, 2);
+    store32(mb + H264_MB_PFLAG, 0x02020202);
+    store8(mb + H264_MB_REF1 + 3, 1);
+    assert_eq(h264_rc_inter_mb(pic, f, 0, 0, 0), DR_OK, "four quarters from list 1");
+    assert_eq(dr_frame_get(f, 0, 0, 0), 103, "quarter 0: B");
+    assert_eq(dr_frame_get(f, 0, 15, 7), 103, "quarter 1: B");
+    assert_eq(dr_frame_get(f, 0, 7, 15), 103, "quarter 2: B");
+    assert_eq(dr_frame_get(f, 0, 8, 8), 100, "quarter 3: A");
+    assert_eq(dr_frame_get(f, 2, 7, 7), 200, "its Cr: A");
+    store8(mb + H264_MB_REF1 + 3, 0);
+    store32(mb + H264_MB_PFLAG, 0x03030201);
+    h264_pic_set_refs1(pic, r1, 1);
     store8(mb + H264_MB_PFLAG + 1, 0);
     assert_eq(h264_rc_inter_mb(pic, f, 0, 0, 0), H264_ERR_BAD_REF, "a quarter predicting from no list: refused");
     store8(mb + H264_MB_PFLAG + 1, 2);
@@ -2949,6 +3313,7 @@ fn main() {
     alloc_init();
     test_recon_oom();
     test_inter_kats();
+    test_inter_blocks();
     test_recon_wp();
     test_recon_bipred();
     test_recon_wbi();

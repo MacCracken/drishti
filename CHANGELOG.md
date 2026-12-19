@@ -6,6 +6,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 **H.264: High (0.9.3, in progress).** Bites, newest first:
 
+- **Bite 5, speed: P pictures decode in 10.3 times fewer instructions, B pictures in 8.3, every picture as before.**
+  - **Inter prediction** (`src/h264_inter.cyr`, new; 8.4.2.2, 8.4.2.3): a rectangle of one motion vector at a time,
+    where every sample had recomputed its five half-sample intermediates. An Inter macroblock is cut into the largest
+    rectangles that predict alike (its partitions, or larger), predicted straight into the picture, four samples at a
+    time in 64-bit words. The lane sums are exact (bounds in the module's header): checked over every value the 6-tap
+    filter and its second pass can give.
+  - **The deblocking filter** (`src/h264_deblock.cyr`): profiled once inter prediction was fast, it was 84% of what was
+    left. It had derived bS and both thresholds for every sample of every plane; now bS once for each 4-sample segment,
+    shared by the three planes, and the thresholds once an edge.
+  - **Motion vectors** (`src/h264_mb.cyr`): a vector is stored on the blocks it covers, where all sixteen had been
+    tried for each.
+  - **Measured** (instructions retired, `scripts/icount.py`; 31 pictures of 640 x 368 from x264 at QP 28): Baseline P
+    26.61 -> 2.59 G (3.59 -> 0.40 s of CPU; ffmpeg 0.07 s on one thread), High with three B pictures 35.52 -> 4.28 G
+    (4.95 -> 0.64 s; ffmpeg 0.07 s), High all-intra 15.39 -> 8.91 G (1.87 -> 0.86 s; ffmpeg 0.10 s).
+    `programs/bench-h264.cyr` is the program measured.
+  - **Known answers:** 225 whole blocks of `scripts/refs/h264_inter_ref.py --blocks` (every size, every fraction, on and
+    past each border, nothing written outside the block), some on pictures built so that the filters reach both ends of
+    their range, which the port's own check confirms; the earlier 410 unchanged; the deblocking port's 320 sample sets
+    each on an edge's third segment, the others' samples left alone, vertical and horizontal.
+  - **Mutation:** 50 mutants over the prediction: 49 killed at once, 1 (merging quarters that differ in list 1's index)
+    after a witness; 54 over the deblocking: 53 killed, 1 equivalent (the skip of an edge whose threshold is 0 saves
+    work alone).
+  - **The gate on the bite:** `make conformance-h264` 769 matched / 0 / 0 in 13 minutes; make test 70 suites, 45,405
+    assertions; fuzz 7,448; version / dup / build / lint / fmt / vet exit 0.
 - **Bite 4, hostile streams: corpus-guided fuzzing, invalid streams against ffmpeg, every allocation failed.**
   - **The seeds** (`tests/h264/seeds/`, made by `scripts/h264-seeds.py`): 13 small streams, x264's, openh264's and
     crafted ones, that between them use every tool the decoder has. Each is kept only because two decoders drishti had

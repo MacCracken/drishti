@@ -1,0 +1,387 @@
+# @public — drishti H.264/AVC inter sample prediction (8.4.2.2, 8.4.2.3): a rectangle of one motion vector predicted
+# from a reference frame, in place in the picture, and the weighted combination of two such predictions. Frames,
+# 4:2:0, 8 bits (the 0.9.x scope). src/h264_recon.cyr drives it, macroblock by macroblock.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr (DrFrame: a sample is a
+# u16, strides count samples), src/h264_deblock.cyr (h264_db_clip3) and the layout of the slice header's weight table
+# (src/h264_slice.cyr). Every symbol carries the h264_ family prefix (h264_mc_*).
+#
+# FOUR SAMPLES AT A TIME (0.9.3 bite 5). A 64-bit word read from a row of samples holds four of them, each in a 16-bit
+# lane, and the spec's sums are done on the four at once. That is exact only while no lane borrows from or carries into
+# the next, so every sum here carries a bias that keeps its lanes positive, and the bounds are:
+#   b1, h1 (8-241, 8-242): -2550 .. 10710 for samples of 0 .. 255. With 2560 + 16 added before anything is subtracted
+#     a lane stays within 0 .. 13286, and ( x + 2560 + 16 ) >> 5 = ( ( x + 16 ) >> 5 ) + 80.
+#   j1 (8-245) from six h1, each kept biased by 2560: the taps sum to 32, so the biases add 81920 = 80 << 10; j1 is
+#     -214200 .. 475320, summed in 32-bit lanes (two words of two) with 256 << 10 more and the rounding 512:
+#     ( sum ) >> 10 = ( ( j1 + 512 ) >> 10 ) + 336.
+#   the chroma sum (8-270): at most 64 * 255 + 32.
+# h264_mc_h, _v and _j then take the bias off and clip to 0 .. 255 lane by lane (THE CLIP, below). The proof of the
+# arithmetic over every value of both ranges is in CHANGELOG 0.9.3 bite 5; tests/h264_recon.tcyr holds the functions to
+# scripts/refs/h264_inter_ref.py at the extremes too (reference pictures of 0 and 255 that reach both ends).
+#
+# THE CLIP. A lane v = t + K (K the bias left, t the value): ( v | 0x8000 ) - K leaves bit 15 set where t >= 0, t below
+# it; a lane whose bit 15 is clear becomes 0; then t < 512, so bit 8 set means t > 255, and the lane's low byte is
+# filled with ones before everything above it is masked away.
+#
+# READING PAST A BLOCK: the filters read whole words, up to three samples past the columns they need, so a block is
+# filtered straight from the reference only when that fits inside the picture; otherwise, and wherever the vector
+# points outside, h264_mc_edge gathers the samples first, each clamped into the picture (8-239, 8-240).
+
+enum H264McConst {
+    H264_MC_ONE  = 0x0001000100010001;   # 1 in each lane
+    H264_MC_TOP  = 0x8000800080008000;   # bit 15 of each lane
+    H264_MC_FF   = 0x00FF00FF00FF00FF;
+    H264_MC_7FF  = 0x07FF07FF07FF07FF;
+    H264_MC_80   = 0x0050005000500050;   # the 6-tap bias left after >> 5
+    H264_MC_336  = 0x0150015001500150;   # j's after >> 10
+    H264_MC_BIAS = 0x0A000A000A000A00;   # 2560
+    H264_MC_B16  = 0x0A100A100A100A10;   # 2560 + 16
+    H264_MC_LO   = 0x0000FFFF0000FFFF;   # the even lanes, as 32-bit ones
+    H264_MC_3FF  = 0x000003FF000003FF;
+    H264_MC_JK   = 0x0004020000040200;   # ( 256 << 10 ) + 512 in each 32-bit lane
+    H264_MC_C32  = 0x0020002000200020;   # 32, the chroma rounding
+    # the scratch (H264_MC_SCR, kept), u16 samples. EDGE: 24 columns x 21 rows gathered from around a block (16 + 8
+    # columns, 16 + 5 rows). J1: h1 + 2560 for the columns -2 .. 21 of one row of a block. SECOND: the second of the two
+    # predictions a quarter sample averages, 16 x 16. LIST1: the list-1 prediction of a block predicted from both lists
+    # (h264_rc_inter_part), 16 x 16.
+    H264_MC_EDGE = 0;
+    H264_MC_J1 = 1008;
+    H264_MC_SECOND = 1056;
+    H264_MC_LIST1 = 1568;
+    H264_MC_SCR_SIZE = 2080;   # bytes
+    H264_MC_WIDE = 48;         # bytes a row of EDGE
+    H264_MC_ROW = 32;          # bytes a row of SECOND and LIST1
+}
+
+var H264_MC_SCR = 0;   # the scratch (h264_mc_init)
+
+fn h264_mc_init(): i64 {
+    if (H264_MC_SCR != 0) { return DR_OK; }
+    var s = dr_alloc_keep(H264_MC_SCR_SIZE);
+    if (s == 0) { return DR_ERR_OOM; }
+    H264_MC_SCR = s;
+    return DR_OK;
+}
+
+# cols x rows samples of a plane (base, ss bytes a row, pw x ph samples) from ( x0, y0 ), each coordinate clamped into
+# the plane, into the scratch's EDGE, H264_MC_WIDE bytes a row.
+fn h264_mc_edge(base, ss, pw, ph, x0, y0, cols, rows): i64 {
+    var out = H264_MC_SCR + H264_MC_EDGE;
+    var r = 0;
+    while (r < rows) {
+        var row = base + (h264_db_clip3(0, ph - 1, y0 + r) * ss);
+        var to = out + (r * H264_MC_WIDE);
+        var c = 0;
+        while (c < cols) {
+            store16(to + (c * 2), load16(row + (h264_db_clip3(0, pw - 1, x0 + c) * 2)));
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return out;
+}
+
+# w x h samples copied (w a multiple of 4, or 2: a chroma block of a 4x4 luma one)
+fn h264_mc_copy(src, ss, dst, ds, w, h): i64 {
+    var y = 0;
+    while (y < h) {
+        if (w == 2) {
+            store32(dst, load32(src));
+        } else {
+            var x = 0;
+            while (x < (w * 2)) {
+                store64(dst + x, load64(src + x));
+                x = x + 8;
+            }
+        }
+        src = src + ss;
+        dst = dst + ds;
+        y = y + 1;
+    }
+    return 0;
+}
+
+# dst = ( dst + src + 1 ) >> 1, w x h samples: a quarter sample's average (8-250 - 8-261) and the default weighted
+# prediction from both lists (8-273)
+fn h264_mc_avg(dst, ds, src, ss, w, h): i64 {
+    var y = 0;
+    while (y < h) {
+        if (w == 2) {
+            store32(dst, ((load32(dst) + load32(src) + H264_MC_ONE) >> 1) & H264_MC_FF);
+        } else {
+            var x = 0;
+            while (x < (w * 2)) {
+                store64(dst + x, ((load64(dst + x) + load64(src + x) + H264_MC_ONE) >> 1) & H264_MC_FF);
+                x = x + 8;
+            }
+        }
+        src = src + ss;
+        dst = dst + ds;
+        y = y + 1;
+    }
+    return 0;
+}
+
+# b (8-241, 8-243): the half samples right of w x h integer samples, src the first of them (s is the b of the row
+# below, 8-248: src a row on)
+fn h264_mc_h(src, ss, dst, ds, w, h): i64 {
+    var y = 0;
+    while (y < h) {
+        var s = src;
+        var d = dst;
+        var e = dst + (w * 2);
+        while (d < e) {
+            var v = load64(s - 4) + load64(s + 6) + (20 * (load64(s) + load64(s + 2))) + H264_MC_B16;
+            v = ((v - (5 * (load64(s - 2) + load64(s + 4)))) >> 5) & H264_MC_7FF;
+            v = (v | H264_MC_TOP) - H264_MC_80;
+            v = v & (((v >> 15) & H264_MC_ONE) * 0x7FFF);
+            store64(d, (v | (((v >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF);
+            s = s + 8;
+            d = d + 8;
+        }
+        src = src + ss;
+        dst = dst + ds;
+        y = y + 1;
+    }
+    return 0;
+}
+
+# h (8-242, 8-244): the half samples below w x h integer samples (m is the h of the column right, 8-249: src a sample
+# on)
+fn h264_mc_v(src, ss, dst, ds, w, h): i64 {
+    var y = 0;
+    var s2 = ss * 2;
+    while (y < h) {
+        var s = src;
+        var d = dst;
+        var e = dst + (w * 2);
+        while (d < e) {
+            var v = load64(s - s2) + load64(s + s2 + ss) + (20 * (load64(s) + load64(s + ss))) + H264_MC_B16;
+            v = ((v - (5 * (load64(s - ss) + load64(s + s2)))) >> 5) & H264_MC_7FF;
+            v = (v | H264_MC_TOP) - H264_MC_80;
+            v = v & (((v >> 15) & H264_MC_ONE) * 0x7FFF);
+            store64(d, (v | (((v >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF);
+            s = s + 8;
+            d = d + 8;
+        }
+        src = src + ss;
+        dst = dst + ds;
+        y = y + 1;
+    }
+    return 0;
+}
+
+# j (8-245, 8-247): the samples at the centre of four integer ones. First h1 of the columns -2 .. w + 2 (biased, no
+# rounding, no clip), then the filter across them.
+fn h264_mc_j(src, ss, dst, ds, w, h): i64 {
+    var j1 = H264_MC_SCR + H264_MC_J1;
+    var s2 = ss * 2;
+    var y = 0;
+    while (y < h) {
+        var s = src - 4;
+        var t = j1;
+        var te = j1 + (w * 2) + 10;
+        while (t < te) {
+            var a = load64(s - s2) + load64(s + s2 + ss) + (20 * (load64(s) + load64(s + ss))) + H264_MC_BIAS;
+            store64(t, a - (5 * (load64(s - ss) + load64(s + s2))));
+            s = s + 8;
+            t = t + 8;
+        }
+        t = j1 + 4;   # column 0
+        var d = dst;
+        var e = dst + (w * 2);
+        while (d < e) {
+            var af = load64(t - 4) + load64(t + 6);   # (each at most 2 * 13270: within its lane)
+            var cd = load64(t) + load64(t + 2);
+            var be = load64(t - 2) + load64(t + 4);
+            var v = (af & H264_MC_LO) + (20 * (cd & H264_MC_LO)) + H264_MC_JK - (5 * (be & H264_MC_LO));
+            var o = ((af >> 16) & H264_MC_LO) + (20 * ((cd >> 16) & H264_MC_LO)) + H264_MC_JK;
+            o = o - (5 * ((be >> 16) & H264_MC_LO));
+            v = ((v >> 10) & H264_MC_3FF) | (((o >> 10) & H264_MC_3FF) << 16);
+            v = (v | H264_MC_TOP) - H264_MC_336;
+            v = v & (((v >> 15) & H264_MC_ONE) * 0x7FFF);
+            store64(d, (v | (((v >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF);
+            t = t + 8;
+            d = d + 8;
+        }
+        src = src + ss;
+        dst = dst + ds;
+        y = y + 1;
+    }
+    return 0;
+}
+
+# 8.4.2.2.1 for the w x h luma samples (4, 8 or 16 each) whose upper-left one is ( xa, ya ) in the picture, motion
+# vector ( mvx, mvy ) in quarter samples, from reference frame ref (pw x ph luma samples), into dst (ds bytes a row).
+fn h264_mc_luma(ref, pw, ph, xa, ya, w, h, mvx, mvy, dst, ds): i64 {
+    var xi = xa + (mvx >>> 2);   # (8-223)
+    var yi = ya + (mvy >>> 2);   # (8-224)
+    var xf = mvx & 3;   # (8-225)
+    var yf = mvy & 3;   # (8-226)
+    var ss = dr_frame_plane_stride(ref, 0) * 2;
+    var src = dr_frame_plane_ptr(ref, 0);
+    if ((xi >= 2) && (yi >= 2) && ((xi + w + 6) <= pw) && ((yi + h + 3) <= ph)) {
+        src = src + (yi * ss) + (xi * 2);
+    } else {
+        src = h264_mc_edge(src, ss, pw, ph, xi - 2, yi - 2, w + 8, h + 5) + (2 * H264_MC_WIDE) + 4;
+        ss = H264_MC_WIDE;
+    }
+    # Table 8-12: xFracL 3 takes the sample, or the m, of the column right, yFracL 3 the sample, or the s, of the row
+    # below
+    var right = src;
+    var below = src;
+    if (xf == 3) { right = src + 2; }
+    if (yf == 3) { below = src + ss; }
+    if (yf == 0) {
+        if (xf == 0) { return h264_mc_copy(src, ss, dst, ds, w, h); }        # G
+        h264_mc_h(src, ss, dst, ds, w, h);                                   # b
+        if (xf != 2) { h264_mc_avg(dst, ds, right, ss, w, h); }              # a (8-250), c (8-251)
+        return 0;
+    }
+    if (xf == 0) {
+        h264_mc_v(src, ss, dst, ds, w, h);                                   # h
+        if (yf != 2) { h264_mc_avg(dst, ds, below, ss, w, h); }              # d (8-252), n (8-253)
+        return 0;
+    }
+    var two = H264_MC_SCR + H264_MC_SECOND;
+    if ((xf == 2) || (yf == 2)) {
+        h264_mc_j(src, ss, dst, ds, w, h);                                   # j
+        if (yf != 2) { h264_mc_h(below, ss, two, H264_MC_ROW, w, h); }       # f (8-254: b), q (8-257: s)
+        if (xf != 2) { h264_mc_v(right, ss, two, H264_MC_ROW, w, h); }       # i (8-255: h), k (8-256: m)
+        if (xf == yf) { return 0; }
+    } else {
+        h264_mc_h(below, ss, dst, ds, w, h);                                 # e, g: b; p, r: s (8-258 - 8-261)
+        h264_mc_v(right, ss, two, H264_MC_ROW, w, h);                        # e, p: h; g, r: m
+    }
+    return h264_mc_avg(dst, ds, two, H264_MC_ROW, w, h);
+}
+
+# 8.4.2.2.2 (ChromaArrayType 1, a frame: mvCLX = mvLX, 8-221 / 8-222) for the w x h chroma samples (2, 4 or 8 each)
+# whose upper-left one is ( xc, yc ) in plane `plane` of reference frame ref (cw x ch samples), into dst.
+fn h264_mc_chroma(ref, plane, cw, ch, xc, yc, w, h, mvx, mvy, dst, ds): i64 {
+    var xi = xc + (mvx >>> 3);   # (8-227)
+    var yi = yc + (mvy >>> 3);   # (8-228)
+    var xf = mvx & 7;   # (8-229)
+    var yf = mvy & 7;   # (8-230)
+    var ss = dr_frame_plane_stride(ref, plane) * 2;
+    var src = dr_frame_plane_ptr(ref, plane);
+    if ((xi >= 0) && (yi >= 0) && ((xi + w) < cw) && ((yi + h) < ch)) {
+        src = src + (yi * ss) + (xi * 2);
+    } else {
+        src = h264_mc_edge(src, ss, cw, ch, xi, yi, w + 1, h + 1);   # (8-262) - (8-269)
+        ss = H264_MC_WIDE;
+    }
+    if ((xf | yf) == 0) { return h264_mc_copy(src, ss, dst, ds, w, h); }
+    var wa = (8 - xf) * (8 - yf);
+    var wb = xf * (8 - yf);
+    var wc = (8 - xf) * yf;
+    var wd = xf * yf;
+    var y = 0;
+    while (y < h) {
+        var below = src + ss;
+        var v = 0;
+        if (w == 2) {
+            v = (wa * load32(src)) + (wb * load32(src + 2)) + (wc * load32(below)) + (wd * load32(below + 2));
+            store32(dst, ((v + H264_MC_C32) >> 6) & H264_MC_FF);   # (8-270)
+        } else {
+            var x = 0;
+            while (x < (w * 2)) {
+                v = (wa * load64(src + x)) + (wb * load64(src + x + 2)) + (wc * load64(below + x));
+                v = v + (wd * load64(below + x + 2)) + H264_MC_C32;
+                store64(dst + x, (v >> 6) & H264_MC_FF);
+                x = x + 8;
+            }
+        }
+        src = below;
+        dst = dst + ds;
+        y = y + 1;
+    }
+    return 0;
+}
+
+# Explicit weighted sample prediction from one list (8.4.2.3.2, 8-274 / 8-275: weighted_pred_flag 1 in a P slice,
+# weighted_bipred_idc 1 in a B slice) of the w x h prediction samples at dst, in place, from list `list`'s reference
+# index ri (refIdxLXWP = refIdxLX for a frame), component c (0 luma, 1 Cb, 2 Cr), by the slice's pred_weight_table
+# `pwt` (src/h264_slice.cyr: weights and offsets with 7.4.3.2's inferred values where a flag is 0): Clip1( ( ( v * w +
+# 2^( logWD - 1 ) ) >> logWD ) + o ) for logWD >= 1, else Clip1( v * w + o ), the offset o scaled by ( 1 << (
+# BitDepth - 8 ) ), 1 at 8 bits. A weight may be negative: the shift is arithmetic.
+fn h264_mc_weigh_one(dst, ds, w, h, pwt, list, ri, c): i64 {
+    var ent = pwt + 16 + (((list * 32) + ri) * 64);
+    var logwd = load64(pwt);
+    var wt = load64(ent + 8);
+    var o = load64(ent + 16);
+    if (c > 0) {
+        logwd = load64(pwt + 8);
+        wt = load64(ent + 32 + ((c - 1) * 16));
+        o = load64(ent + 40 + ((c - 1) * 16));
+    }
+    var round = 0;
+    if (logwd >= 1) { round = 1 << (logwd - 1); }
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < (w * 2)) {
+            var v = (((load16(dst + x) * wt) + round) >>> logwd) + o;
+            if ((v >> 8) != 0) {
+                if (v < 0) { v = 0; } else { v = 255; }
+            }
+            store16(dst + x, v);
+            x = x + 2;
+        }
+        dst = dst + ds;
+        y = y + 1;
+    }
+    return 0;
+}
+
+# w x h bi-predicted samples under weights (8-276), dst the list-0 prediction and the result, src the list-1 one:
+# Clip1( ( ( v0 * w0 + v1 * w1 + 2^logWD ) >> ( logWD + 1 ) ) + ( ( o0 + o1 + 1 ) >> 1 ) ), arithmetic shifts (weights
+# and offsets may be negative).
+fn h264_mc_weigh_two(dst, ds, src, ss, w, h, w0, w1, o0, o1, logwd): i64 {
+    var round = 1 << logwd;
+    var sh = logwd + 1;
+    var o = (o0 + o1 + 1) >>> 1;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < (w * 2)) {
+            var v = (((load16(dst + x) * w0) + (load16(src + x) * w1) + round) >>> sh) + o;
+            if ((v >> 8) != 0) {
+                if (v < 0) { v = 0; } else { v = 255; }
+            }
+            store16(dst + x, v);
+            x = x + 2;
+        }
+        src = src + ss;
+        dst = dst + ds;
+        y = y + 1;
+    }
+    return 0;
+}
+
+# The weighted sample prediction of 8.4.2.3 for component c of a w x h partition predicting from the lists in `pf` (bit
+# 0 list 0, bit 1 list 1) with reference indices r0, r1, in a slice whose explicit table is `pwt` (0: none) and
+# weighted_bipred_idc `wbi` (0 outside B slices); iw1 the implicit weight w1 of the partition's pair
+# (h264_mv_implicit_w1) when wbi is 2. dst holds the one prediction, or list 0's with list 1's at src, and gets the
+# result. One list: explicit (8-274, 8-275) with a table, else the samples as they are (8-271, 8-272). Both: explicit by
+# both entries, implicit by ( 64 - iw1, iw1 ) at logWD 5 without offsets (8.4.3), else ( v0 + v1 + 1 ) >> 1 (8-273).
+fn h264_mc_weigh(dst, ds, src, ss, w, h, pwt, wbi, iw1, pf, r0, r1, c): i64 {
+    if (pf != 3) {
+        if (pwt == 0) { return 0; }
+        if (pf == 1) { return h264_mc_weigh_one(dst, ds, w, h, pwt, 0, r0, c); }
+        return h264_mc_weigh_one(dst, ds, w, h, pwt, 1, r1, c);
+    }
+    if (pwt != 0) {
+        var e0 = pwt + 16 + (r0 * 64) + 8;
+        var e1 = pwt + 16 + ((32 + r1) * 64) + 8;
+        var lw = load64(pwt);
+        if (c > 0) {
+            e0 = e0 + 24 + ((c - 1) * 16);
+            e1 = e1 + 24 + ((c - 1) * 16);
+            lw = load64(pwt + 8);
+        }
+        return h264_mc_weigh_two(dst, ds, src, ss, w, h, load64(e0), load64(e1), load64(e0 + 8), load64(e1 + 8), lw);
+    }
+    if ((wbi == 2) && (iw1 != 32)) { return h264_mc_weigh_two(dst, ds, src, ss, w, h, 64 - iw1, iw1, 0, 0, 5); }
+    return h264_mc_avg(dst, ds, src, ss, w, h);   # (8-273); (8-276) at 32 and 32 is the same sum
+}

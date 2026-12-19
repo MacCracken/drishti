@@ -38,19 +38,43 @@ fn kat_note(ok, what, hex): i64 {
     return 0;
 }
 
-# one set across an edge: p0..p3 q0..q3 in, filterSamplesFlag and p'0..2 q'0..2 out
+# one set across an edge: p0..p3 q0..q3 in, filterSamplesFlag and p'0..2 q'0..2 out. The set is every row of a field 8
+# samples wide, the edge down its middle, and only the edge's third segment has the bS: its rows (8 .. 11 in luma, 4 and
+# 5 in chroma) must come out as the answer and every other row as it went in; then the same turned on its side.
+var Fs_F = 0;
 fn fset(hex, chroma, bs, offa, offb, qpp, qpq, flag, want): i64 {
-    var s = alloc(64);
-    var i = 0;
-    while (i < 8) { store64(s + (i * 8), kat_byte(hex, i)); i = i + 1; }
-    var got = h264_db_filter(s, chroma, bs, offa, offb, qpp, qpq);
+    var str[32];   # 32 bytes: the four strengths (i64)
+    dr_fill(&str, 0, 32);
+    store64(&str + 16, bs);
+    if (Fs_F == 0) { Fs_F = alloc(256); }   # bytes: 8 x 16 samples
+    var n = 4 >> chroma;   # sets a segment
     var ok = 1;
-    if (got != flag) { ok = 0; }
-    i = 0;
-    while (i < 3) {
-        if (load64(s + (i * 8)) != kat_byte(want, i)) { ok = 0; }
-        if (load64(s + 32 + (i * 8)) != kat_byte(want, 3 + i)) { ok = 0; }
-        i = i + 1;
+    var turned = 0;
+    while (turned < 2) {
+        var step = 2;      # bytes from one sample of a set to the next (order p3 p2 p1 p0 q0 q1 q2 q3)
+        var along = 16;
+        if (turned) { step = 32; along = 2; }
+        var i = 0;
+        while (i < 128) {
+            var c = i & 7;
+            var v = kat_byte(hex, c);
+            if (c < 4) { v = kat_byte(hex, 3 - c); }
+            store16(Fs_F + ((i >> 3) * along) + (c * step), v);
+            i = i + 1;
+        }
+        h264_db_edge(Fs_F + (4 * step), step, along, chroma, &str, offa, offb, qpp, qpq);
+        i = 0;
+        while (i < 128) {
+            var c2 = i & 7;
+            var k = c2;   # the sample's place in hex, and in want
+            if (c2 < 4) { k = 3 - c2; }
+            var x = kat_byte(hex, k);
+            if (((i >> 3) / n == 2) && (c2 != 0) && (c2 != 7)) { x = kat_byte(want, k - (c2 > 3)); }
+            if (load16(Fs_F + ((i >> 3) * along) + (c2 * step)) != x) { ok = 0; }
+            if ((flag == 0) && (x != kat_byte(hex, k))) { ok = 0; }
+            i = i + 1;
+        }
+        turned = turned + 1;
     }
     return kat_note(ok, "fset", hex);
 }
@@ -707,11 +731,9 @@ fn test_deblock_p_kats() {
 }
 
 fn test_deblock_oom() {
-    # the tables are built once: a failure on either allocation leaves nothing built, and a later call builds them
+    # the tables are built once: a failure leaves nothing built, and a later call builds them
     dr_alloc_fail_at(1);
     assert_eq(h264_db_init(), DR_ERR_OOM, "the tables' allocation fails: OOM");
-    dr_alloc_fail_at(2);
-    assert_eq(h264_db_init(), DR_ERR_OOM, "the sample set's allocation fails: OOM");
     dr_alloc_fail_at(0);
     assert_eq(H264_DB_TAB, 0, "nothing built after a failure");
     assert_eq(h264_db_init(), DR_OK, "built");
@@ -1139,11 +1161,6 @@ fn test_deblock_tables() {
     assert_eq(load64(t + 832 + 832 + (17 * 8)), 1, "tC0'(17, bS 3) 1");
     assert_eq(load64(t + 832 + 832 + (45 * 8)), 13, "tC0'(45, bS 3) 13");
     assert_eq(load64(t + 832 + 832 + (51 * 8)), 25, "tC0'(51, bS 3) 25");
-    # bS 0 never filters (8-460), whatever the samples
-    var s = alloc(64);
-    var i = 0;
-    while (i < 8) { store64(s + (i * 8), 100); i = i + 1; }
-    assert_eq(h264_db_filter(s, 0, 0, 0, 0, 51, 51), 0, "bS 0: no filtering");
     return 0;
 }
 

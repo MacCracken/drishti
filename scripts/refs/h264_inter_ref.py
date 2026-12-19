@@ -9,7 +9,13 @@ The reference picture is filled by the LCG of scripts/refs/h264_intra_ref.py, bu
 must show): 48 x 32 luma and 24 x 16 Cb, Cr, from x = ( x * 1103515245 + 12345 ) & 0x7fffffff, each sample
 ( x >> 16 ) & 255, Y then Cb then Cr, rows in order.
 
+The same planes are also filled with PATTERNS that take the filters to both ends of their range, which samples at
+random do not reach: pattern 1 is 255 where the product of the two 6-tap filters' signs, centred on column 8 and row 8
+(and every 6th from there), is positive and 0 elsewhere, so b1, h1 and j1 reach their greatest values there and their
+least ones beside it; pattern 2 is its inverse, so j1 reaches its least; pattern 3 is 255 everywhere.
+
 Usage: h264_inter_ref.py --answers   (print the known answers as Cyrius calls)
+       h264_inter_ref.py --blocks    (whole blocks of every size, every fraction digested together; 0.9.3 bite 5)
        h264_inter_ref.py --wp        (8.4.2.3.2's explicit weighting, one list)
        h264_inter_ref.py --temporal  (8.4.1.2.3's temporal direct vectors, frames; 0.9.2 bite 4)
        h264_inter_ref.py --implicit  (8.4.3's implicit weights, frames; 0.9.2 bite 4b)
@@ -155,6 +161,62 @@ def answers():
     for (seed, pl, xc, yc, mx, my) in chroma:
         out.append('    chromakat(%d, %d, %d, %d, %d, %d, %d);' % (seed, pl, xc, yc, mx, my,
                                                                    chroma_sample(planes[pl], xc, yc, (mx, my))))
+    return out
+
+
+def pattern_planes(k):
+    neg = lambda t: (t - 8 + 2) % 6 in (1, 4)     # the -5 taps of ( 1, -5, 20, 20, -5, 1 ) centred at 8
+    val = {1: lambda x, y: 0 if neg(x) != neg(y) else 255, 2: lambda x, y: 255 if neg(x) != neg(y) else 0,
+           3: lambda x, y: 255}[k]
+    return [[[val(x, y) for x in range(w)] for y in range(h)] for (w, h) in ((W, H), (WC, HC), (WC, HC))]
+
+
+def block_cases():
+    """Luma blocks of 4, 8 and 16 samples each way and chroma ones of 2, 4 and 8: inside the picture; with the samples
+    the filters read (two before the block, three after it) ending exactly on each border and one past it; and far
+    outside. ( seed or pattern, w, h, xAL, yAL, the vector's integer part )."""
+    luma, chroma = [], []
+    for w in (4, 8, 16):
+        for h in (4, 8, 16):
+            xa, ya = (16, 8) if w == 16 else (20, 12)
+            at = [(7, 8, 8), (7, 2, 2), (7, 1, 2), (7, 2, 1), (7, W - w - 6, H - h - 3), (7, W - w - 5, H - h - 3),
+                  (7, W - w - 3, H - h - 2), (7, -300, -200), (7, 300, 200), (7, -w - 1, 5), (7, W - 2, H - 1),
+                  (1, 8, 8), (2, 8, 8), (3, 8, 8)]
+            luma += [(s, w, h, xa, ya, x - xa, y - ya) for (s, x, y) in at]
+    for w in (2, 4, 8):
+        for h in (2, 4, 8):
+            at = [(7, 5, 4), (7, 0, 0), (7, -1, 0), (7, 0, -1), (7, WC - w - 1, HC - h - 1), (7, WC - w, HC - h - 1),
+                  (7, WC - w - 1, HC - h), (7, -100, 90), (7, 100, -90), (1, 7, 6), (3, 7, 6)]
+            chroma += [(s, 1 + (w + h + x) % 2, w, h, 8, 4, x - 8, y - 4) for (s, x, y) in at]
+    return luma, chroma
+
+
+def digest(d, v):
+    for t in v:
+        d = (d * 31 + t) % 2147483648
+    return d
+
+
+def blocks():
+    planes = {7: lcg_planes(7), 1: pattern_planes(1), 2: pattern_planes(2), 3: pattern_planes(3)}
+    luma, chroma = block_cases()
+    out = ['    # h264_inter_ref.py --blocks: lumablk(seed or pattern, w, h, xAL, yAL, the vector in whole samples x, y,',
+           '    # digest of the samples in raster order at the 16 fractions, yFracL within xFracL)']
+    for (s, w, h, xa, ya, ix, iy) in luma:
+        d = 0
+        for xf in range(4):
+            for yf in range(4):
+                d = digest(d, luma_block(planes[s][0], xa, ya, (ix * 4 + xf, iy * 4 + yf), w, h))
+        out.append('    lumablk(%d, %d, %d, %d, %d, %d, %d, %d);' % (s, w, h, xa, ya, ix, iy, d))
+    out.append('    # chromablk(seed or pattern, plane, w, h, x, y, the vector in whole samples x, y, digest at the 64'
+               ' fractions)')
+    for (s, pl, w, h, xc, yc, ix, iy) in chroma:
+        d = 0
+        for xf in range(8):
+            for yf in range(8):
+                d = digest(d, [chroma_sample(planes[s][pl], xc + x, yc + y, (ix * 8 + xf, iy * 8 + yf))
+                               for y in range(h) for x in range(w)])
+        out.append('    chromablk(%d, %d, %d, %d, %d, %d, %d, %d, %d);' % (s, pl, w, h, xc, yc, ix, iy, d))
     return out
 
 
@@ -321,6 +383,14 @@ def check():
     assert luma_block(Y, 8, 8, (0, 0)) == [Y[8 + y][8 + x] for y in range(4) for x in range(4)]
     assert luma_block(Y, 0, 0, (-400, -400)) == [Y[0][0]] * 16
     assert chroma_sample(planes[1], 3, 5, (0, 0)) == planes[1][5][3]
+    # the patterns reach both ends of b1, h1 and j1 (-2550 .. 10710; -214200 .. 475320)
+    tap = lambda v: v[0] - 5 * v[1] + 20 * v[2] + 20 * v[3] - 5 * v[4] + v[5]
+    b1 = lambda p, x, y: tap([p[y][x + t] for t in range(-2, 4)])
+    j1 = lambda p, x, y: tap([b1(p, x, y + t) for t in range(-2, 4)])
+    p1, p2 = pattern_planes(1)[0], pattern_planes(2)[0]
+    b1s = [b1(p1, x, y) for y in range(8, 24) for x in range(8, 24)]
+    j1s = [j1(p, x, y) for p in (p1, p2) for y in range(8, 24) for x in range(8, 24)]
+    assert (min(b1s), max(b1s)) == (-2550, 10710) and (min(j1s), max(j1s)) == (-214200, 475320)
     # a constant picture stays constant at every fraction
     flat = [[77] * W for _ in range(H)]
     for xf in range(4):
@@ -332,6 +402,8 @@ def check():
 if __name__ == '__main__':
     if '--answers' in sys.argv:
         print('\n'.join(answers()))
+    elif '--blocks' in sys.argv:
+        print('\n'.join(blocks()))
     elif '--wp' in sys.argv:
         print('\n'.join(wp_answers()))
     elif '--temporal' in sys.argv:

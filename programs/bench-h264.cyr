@@ -1,0 +1,77 @@
+# drishti H.264 decode benchmark (0.9.3) — decode an Annex B stream as fast as drishti can, writing nothing, as
+# programs/bench-decode.cyr does for AV1. Whether drishti decodes the stream correctly is not this program's question:
+# programs/h264-conformance.cyr and scripts/conformance-h264.py answer it.
+#
+# I/O contract (fixed paths, relative to the working directory, as the other harness programs):
+#   IN   build/bench-input.264
+#   stdout: "DECODE bytes=<n> frames=<shown> setup_ns=<t> decode_ns=<t>", then "SUMMARY ok" or "SUMMARY <why>".
+#     setup_ns is the file read and the decoder with its tables; decode_ns the h264_decoder_* calls alone.
+#
+# Build: cyrius build programs/bench-h264.cyr build/drishti-bench-h264
+
+include "src/main.cyr"
+
+enum BenchH264Const {
+    BH264_MAX_INPUT = 67108864;   # 64 MiB
+}
+
+fn bh264_puts(s): i64 { return print(s, strlen(s)); }
+fn bh264_putn(n): i64 {
+    if (n == 0) { return bh264_puts("0"); }
+    var d = alloc(24);   # bytes
+    var i = 0;
+    var v = n;
+    if (v < 0) { bh264_puts("-"); v = 0 - v; }
+    while (v > 0) {
+        store8(d + i, 48 + (v % 10));
+        v = v / 10;
+        i = i + 1;
+    }
+    var o = alloc(24);   # bytes
+    var j = 0;
+    while (j < i) { store8(o + j, load8((d + i - 1) - j)); j = j + 1; }
+    return print(o, i);
+}
+# CLOCK_MONOTONIC in nanoseconds (clock_gettime, Linux syscall 228)
+fn bh264_now(): i64 {
+    var ts[16];   # 16 bytes: a timespec
+    syscall(228, 1, &ts);
+    return (load64(&ts) * 1000000000) + load64(&ts + 8);
+}
+
+fn main(): i64 {
+    alloc_init();
+    var t0 = bh264_now();
+    var buf = alloc(BH264_MAX_INPUT);
+    if (buf == 0) { bh264_puts("SUMMARY oom\n"); return 1; }
+    var n = file_read_all("build/bench-input.264", buf, BH264_MAX_INPUT);
+    if (n <= 0) { bh264_puts("SUMMARY cannot-read-input\n"); return 1; }
+    if (n >= BH264_MAX_INPUT) { bh264_puts("SUMMARY input-too-large\n"); return 1; }
+    var d = h264_decoder_new();
+    if (d == 0) { bh264_puts("SUMMARY oom\n"); return 1; }
+    var t1 = bh264_now();
+    var shown = 0;
+    var at = 0;
+    var used = 0;
+    var rc = DR_OK;
+    while ((rc == DR_OK) && (at < n)) {
+        rc = h264_decoder_push_annexb(d, buf + at, n - at, &used);
+        at = at + used;
+        while (h264_decoder_output(d) != 0) { shown = shown + 1; }
+    }
+    if (rc == DR_OK) { rc = h264_decoder_flush(d); }
+    while (h264_decoder_output(d) != 0) { shown = shown + 1; }
+    var t2 = bh264_now();
+    bh264_puts("DECODE bytes=");
+    bh264_putn(n);
+    bh264_puts(" frames=");
+    bh264_putn(shown);
+    bh264_puts(" setup_ns=");
+    bh264_putn(t1 - t0);
+    bh264_puts(" decode_ns=");
+    bh264_putn(t2 - t1);
+    bh264_puts("\n");
+    if (rc != DR_OK) { bh264_puts("SUMMARY decode-error err="); bh264_putn(rc); bh264_puts("\n"); return 1; }
+    bh264_puts("SUMMARY ok\n");
+    return 0;
+}
