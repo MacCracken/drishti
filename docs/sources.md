@@ -271,7 +271,8 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   **openh264** (`encode_mb_aux.cpp`) print. The mode cost's lambda, 0.85 * 2^((QP - 12) / 3), is JM's (lencod
   `rdopt.c`). The decisions are drishti's own, held to `scripts/refs/h264_enc_ref.py`.
   0.9.5 (P pictures) reads 7.3.4, 7.3.5.1, 7.3.5.2, 8.4.1 and 8.4.2.2 as an encoder, and adds A.3.1 h, k, l and m with
-  Table A-1's MaxDpbMbs, MaxVmvR and MaxMvsPer2Mb, and A.3.3 f with Table A-3's MaxSubMbRectSize. Lambda in P pictures,
+  Table A-1's MaxDpbMbs, MaxVmvR and MaxMvsPer2Mb, A.3.3 f with Table A-3's MaxSubMbRectSize, and E.2.1's advice on
+  vector lengths from level 6 on. Lambda in P pictures,
   0.68 for 0.85, is JM's too. The search (a hexagon, then half and quarter sample rings by SATD, over a reference filtered
   beforehand) has the shape common to encoders; no encoder's source was read for it.
 

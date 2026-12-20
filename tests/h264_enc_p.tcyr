@@ -146,6 +146,73 @@ fn pkat(seed, kind, wm, hm, n, vx, vy, split, qp, decide, keyint, refs, fps, byt
     return 0;
 }
 
+# The same of what the port was not asked at first (0.9.5's review): a size cropped from its macroblocks, a QP moving by
+# dq a picture, a key frame forced, the loop filter's settings.
+fn pkat2(seed, kind, w, h, n, vx, vy, split, qp, dq, decide, keyint, force, refs, fps, on, alpha, beta, bytes,
+  dig): i64 {
+    var err = 0;
+    var big = fx_source(seed, ((w + 15) / 16) + 4, ((h + 15) / 16) + 4, kind);
+    var e = h264_encoder_new(qp, decide, &err);
+    h264_encoder_set_key_interval(e, keyint);
+    h264_encoder_set_refs(e, refs);
+    h264_encoder_set_frame_rate(e, fps, 1);
+    h264_encoder_set_deblock(e, on, alpha, beta);
+    Dig = 0;
+    var total = 0;
+    var k = 0;
+    while (k < n) {
+        var len = 0;
+        h264_encoder_set_qp(e, (qp + (k * dq)) % 52);
+        if ((force > 0) && (k == force)) { h264_encoder_force_key(e); }
+        var au = h264_encoder_encode(e, fx_moving(big, w, h, vx, vy, split, k), &len, 0, &err);
+        if (au != 0) { total = total + fx_slice(au, len); }
+        k = k + 1;
+    }
+    return fx_judge(seed, total, bytes, dig);
+}
+fn fx_judge(seed, total, bytes, dig): i64 {
+    if ((total != bytes) || (Dig != dig)) {
+        Kat_Bad = Kat_Bad + 1;
+        print("  differs from the port: seed ", 30);
+        print_num(seed);
+        print("\n", 1);
+    }
+    Kat_N = Kat_N + 1;
+    return 0;
+}
+# And of pictures kept in a file (planes Y U V, a byte a sample), built to break a rule.
+fn pkat_raw(path, wm, hm, n, qp, dq, decide, bytes, dig): i64 {
+    var err = 0;
+    var size = n * wm * hm * 384;
+    var buf = alloc(size + 1);
+    if (file_read_all(path, buf, size + 1) != size) { Kat_Bad = Kat_Bad + 1; return 0; }
+    var e = h264_encoder_new(qp, decide, &err);
+    h264_encoder_set_frame_rate(e, 30, 1);
+    Dig = 0;
+    var total = 0;
+    var k = 0;
+    while (k < n) {
+        var f = dr_frame_new(wm * 16, hm * 16, 3, 1, 1, 8, 0, &err);
+        var p = 0;
+        while (p < 3) {
+            var w = dr_frame_plane_width(f, p);
+            var i = 0;
+            while (i < (w * dr_frame_plane_height(f, p))) {
+                dr_frame_set(f, p, i % w, i / w, load8(buf));
+                buf = buf + 1;
+                i = i + 1;
+            }
+            p = p + 1;
+        }
+        var len = 0;
+        h264_encoder_set_qp(e, (qp + (k * dq)) % 52);
+        var au = h264_encoder_encode(e, f, &len, 0, &err);
+        if (au != 0) { total = total + fx_slice(au, len); }
+        k = k + 1;
+    }
+    return fx_judge(qp + dq, total, bytes, dig);
+}
+
 fn test_kats(): i64 {
     # h264_enc_ref.py --p-answers: (seed, source kind, macroblocks wide, high, pictures, motion x, y, split, QP,
     # decide, key interval, references, pictures a second) -> the slices' RBSPs, all bytes and digest; then the P
@@ -250,7 +317,34 @@ fn test_kats(): i64 {
       268, 878167761058, 5, 0, 0, 0, 0, 0, 0, 7);
     pkat(5742, 3, 4, 2, 4, 2, 2, 4, 49, 63, 0, 2, 30,
       633, 501128369679, 0, 0, 0, 3, 12, 2, 5, 2);
-    assert_eq(Kat_N, 50, "50 sequences");
+    # (seed, source kind, w, h, pictures, motion x, y, split, QP, its step, decide, key interval, forced key
+    # frame, references, pictures a second, the loop filter on, alpha, beta) -> bytes, digest
+    pkat2(801, 0, 48, 32, 6, 3, 1, 1, 24, 0, 63, 0, 2, 3, 30, 1, 0, 0, 427, 198746803286);
+    pkat2(802, 1, 32, 32, 7, 2, 0 - 2, 3, 28, 5, 63, 3, 2, 2, 30, 1, 2, 0 - 1, 5625, 349272743105);
+    pkat2(803, 2, 34, 18, 5, 4, 3, 2, 30, 50, 31, 0, 1, 8, 30, 0, 0, 0, 202, 72799053472);
+    pkat2(804, 3, 18, 46, 6, 1, 2, 4, 22, 3, 63, 4, 3, 3, 60, 1, 0 - 6, 6, 4651, 381201097060);
+    pkat2(60695, 3, 16, 4, 4, 0 - 3, 4, 2, 44, 2, 63, 0, 0, 2, 30, 1, 0 - 2, 0 - 5, 130, 115512924137);
+    pkat2(60218, 2, 6, 18, 4, 5, 0 - 7, 0, 46, 24, 63, 0, 0, 2, 30, 1, 0, 0 - 5, 80, 1005400839512);
+    pkat2(60052, 3, 32, 16, 4, 2, 0 - 1, 4, 21, 0, 63, 0, 0, 2, 200, 1, 0, 0, 2323, 458695436208);
+    pkat2(60364, 3, 48, 32, 4, 8, 0, 4, 17, 0, 63, 0, 0, 3, 200, 1, 0, 0, 7793, 206756155128);
+    pkat2(60560, 2, 20, 32, 3, 4, 6, 1, 19, 29, 63, 0, 0, 3, 30, 1, 3, 5, 115, 807428899323);
+    pkat2(60132, 2, 48, 48, 3, 10, 11, 4, 12, 0, 63, 0, 0, 1, 172, 1, 0, 0, 1554, 1027917656365);
+    pkat2(60306, 2, 48, 48, 3, 26, 2, 4, 8, 0, 63, 0, 0, 1, 172, 1, 0, 0, 2274, 116970185638);
+    pkat2(60481, 1, 48, 32, 4, 0 - 6, 0 - 1, 4, 19, 0, 63, 0, 0, 2, 200, 1, 0, 0, 8403, 280959363144);
+    pkat2(60424, 3, 16, 32, 4, 0 - 2, 3, 4, 19, 0, 63, 0, 0, 3, 200, 1, 0, 0, 2365, 360576813106);
+    pkat2(60665, 2, 6, 2, 3, 3, 8, 1, 48, 20, 63, 0, 0, 3, 30, 0, 0, 0, 40, 900059544004);
+    pkat2(60872, 2, 4, 4, 4, 3, 5, 1, 24, 17, 63, 0, 0, 2, 30, 1, 0 - 5, 0 - 5, 83, 62000775394);
+    pkat2(60436, 3, 16, 16, 4, 8, 2, 4, 23, 0, 63, 0, 0, 1, 200, 1, 0, 0, 1173, 581545107150);
+    pkat2(60199, 0, 32, 16, 4, 1, 0 - 7, 4, 17, 0, 63, 0, 0, 1, 200, 1, 0, 0, 225, 189698208217);
+    pkat2(60217, 3, 32, 32, 4, 8, 8, 4, 23, 0, 63, 0, 0, 1, 200, 1, 0, 0, 3832, 305117520315);
+    pkat2(805, 3, 256, 240, 2, 8, 2, 4, 23, 0, 63, 0, 0, 1, 172, 1, 0, 0, 118236, 4207240535);
+    pkat2(903, 2, 80, 64, 2, 63, 0, 0, 24, 0, 63, 0, 0, 1, 30, 1, 0, 0, 163, 986392392581);
+    # (a file of pictures, macroblocks wide, high, pictures, QP, its step, decide) -> bytes, digest
+    pkat_raw("tests/h264/enc/range-p-16x16-q51.yuv", 1, 1, 2, 0, 51, 8, 394, 1014587072047);
+    pkat_raw("tests/h264/enc/range-p-16x16-q51.yuv", 1, 1, 2, 0, 51, 63, 399, 247224712344);
+    pkat_raw("tests/h264/enc/range-p-16x16-q50.yuv", 1, 1, 2, 0, 50, 8, 394, 269185179102);
+    pkat_raw("tests/h264/enc/range-p-16x16-q50.yuv", 1, 1, 2, 0, 50, 63, 402, 488083728162);
+    assert_eq(Kat_N, 74, "74 sequences");
     assert_eq(Kat_Bad, 0, "every P picture's slice is the port's, bit for bit");
     return 0;
 }
@@ -649,6 +743,95 @@ fn test_limits(): i64 {
     return 0;
 }
 
+# Two choices of one cost: the one that codes less stands ("strictly less" replaces it). lambda is set here to what
+# makes the costs of a chosen residual equal, 256 * the errors' difference / the bits' difference, where that is whole.
+fn fx_tie(e, p, what, amp, lam, out_d): i64 {
+    # the residual: over a prediction of 100, `what` 0: luma block 0 off by amp; 1: block 0 by 90 and block 3 by amp; 2:
+    # Cb off by amp; 3: Cb by noise of 20 to 80, amp its seed
+    Lcg = amp * 7919;
+    var src = load64(e + H264E_SRC);
+    var scr = load64(e + H264E_SCR);
+    var i = 0;
+    while (i < 384) { store16(scr + H264ES_PY + (i * 2), 100); i = i + 1; }
+    i = 0;
+    while (i < 256) {
+        var x = i & 15;
+        var y = i >> 4;
+        var v = 100;
+        if ((x < 4) && (y < 4) && (what < 2)) { v = 100 + amp; if (what == 1) { v = 190; } }
+        if ((what == 1) && (x >= 4) && (x < 8) && (y >= 4) && (y < 8)) { v = 100 + amp; }
+        dr_frame_set(src, 0, x, y, v);
+        if (i < 64) {
+            v = 100;
+            if (what == 2) { v = 100 + amp; }
+            if (what == 3) { v = 120 + (lcg() % 61); }
+            dr_frame_set(src, 1, i & 7, i >> 3, v);
+            dr_frame_set(src, 2, i & 7, i >> 3, 100);
+        }
+        i = i + 1;
+    }
+    store64(e + H264E_LAM, lam);
+    var mb = h264_pic_mb(p, 0);
+    h264_enc_p_record(mb, 0, 28);
+    var d0 = 0;
+    if (what < 2) {
+        store64(out_d, h264_enc_p_luma(e, p, 0, 0, mb, 0, 0, 28, &d0));
+        if (what == 0) { return h264_mb_cbp_luma(mb); }
+        return h264_mb_tc_luma(mb, 3) + (100 * h264_mb_cbp_luma(mb));
+    }
+    store64(out_d, h264_enc_p_chroma(e, p, 0, 0, mb, 0, 0, 28, &d0));
+    return h264_mb_cbp_chroma(mb);
+}
+fn test_ties(): i64 {
+    var err = 0;
+    var len = 0;
+    var e = h264_encoder_new(28, 8, &err);
+    var big = fx_source(48, 1, 1, 2);
+    h264_encoder_encode(e, big, &len, 0, &err);
+    h264_encoder_encode(e, big, &len, 0, &err);   # a P picture of one macroblock: its state stays till the next call
+    var p = load64(e + H264E_PIC);
+    var what = 0;
+    while (what < 4) {
+        var ties = 0;
+        var bad = 0;
+        var amp = 6;
+        while (amp < (80 + (220 * (what == 3)))) {
+            # at lambda 0 everything that helps is coded; at a large one it is not: where between the choice turns
+            var d = 0;
+            var lo = 0;
+            var rich = fx_tie(e, p, what, amp, 0, &d);
+            var hi = 1 << 24;
+            while ((hi - lo) > 1) {
+                var mid = (lo + hi) >> 1;
+                if (fx_tie(e, p, what, amp, mid, &d) == rich) { lo = mid; } else { hi = mid; }
+            }
+            # hi is the least lambda that turns it; the costs there, from what each choice says of itself
+            var d_poor = 0;
+            var d_rich = 0;
+            var poor = fx_tie(e, p, what, amp, hi, &d_poor);
+            fx_tie(e, p, what, amp, lo, &d_rich);
+            var co = h264_pic_coef(p);
+            var tc = 0;
+            var bits = 0;
+            if (what == 0) { bits = h264_cavlc_block_write(0, 0, 0, 15, 16, co, &tc) + 3; }   # and three blocks of none
+            if (what == 1) { bits = h264_cavlc_block_write(0, 0, 0, 15, 16, co + 384, &tc) - 1; }
+            if (what == 2) { bits = h264_enc_chroma_levels(p, 0, 0, 1); }
+            if (what == 3) { bits = h264_enc_chroma_levels(p, 0, 0, 2) - h264_enc_chroma_levels(p, 0, 0, 1); }
+            if ((poor != rich) && (bits > 0)) {
+                var gain = 256 * (d_poor - d_rich);
+                # where gain / bits is whole, it turns AT the tie; where not, at the next lambda up
+                if ((gain % bits) == 0) { ties = ties + 1; }
+                if (hi != ((gain + bits - 1) / bits)) { bad = bad + 1; }
+            }
+            amp = amp + 1;
+        }
+        assert_eq(bad, 0, "the choice turns where the two cost the same, a 4x4 block, a quarter, chroma DC, chroma AC");
+        assert_gt(ties, 0, "some of them exactly");
+        what = what + 1;
+    }
+    return 0;
+}
+
 # The vectors a type needs against what is left: 1, 2, 2 and 4. And the window a macroblock is searched in: its own, at
 # its level (a QCIF picture at 15 a second is level 1's, 64 samples up or down).
 fn test_budget(): i64 {
@@ -665,6 +848,19 @@ fn test_budget(): i64 {
     assert_eq(load64(m + H264_ME_HX), (24 * 4) - 1, "23.75 past the right one");
     assert_eq(load64(m + H264_ME_LY), 0 - 256, "64 up, the level's, not the 152 to the top's 24 more");
     assert_eq(load64(m + H264_ME_HY), (24 * 4) - 1, "23.75 past the bottom");
+    # level 6 (200 pictures a second): 512 samples across, 128 down, in a wide picture and in a tall one
+    var six = h264_encoder_new(40, 8, &err);
+    h264_encoder_set_frame_rate(six, 200, 1);
+    var flat = fx_source(46, 64, 1, 2);
+    h264_encoder_encode(six, flat, &len, 0, &err);
+    h264_encoder_encode(six, flat, &len, 0, &err);
+    assert_eq(load64(load64(six + H264E_ME) + H264_ME_LX), 0 - 2048, "512 to the left, of the 1008 there are");
+    six = h264_encoder_new(40, 8, &err);
+    h264_encoder_set_frame_rate(six, 200, 1);
+    flat = fx_source(47, 1, 20, 2);
+    h264_encoder_encode(six, flat, &len, 0, &err);
+    h264_encoder_encode(six, flat, &len, 0, &err);
+    assert_eq(load64(load64(six + H264E_ME) + H264_ME_LY), 0 - 512, "128 up, of the 304");
     var p = load64(e + H264E_PIC);
     var mb = h264_pic_mb(p, 0);
     var took = 0;
@@ -713,7 +909,23 @@ fn test_sets(): i64 {
     assert_eq(h264_enc_vmv(10) + h264_enc_vmv(11), 64 + 128, "MaxVmvR: 64 at level 1, 128 from 1.1");
     assert_eq(h264_enc_vmv(20) + h264_enc_vmv(21), 128 + 256, "to 2, 256 from 2.1");
     assert_eq(h264_enc_vmv(30) + h264_enc_vmv(31), 256 + 512, "to 3, 512 from 3.1");
-    assert_eq(h264_enc_vmv(52) + h264_enc_vmv(60), 512 + 8192, "to 5.2, 8192 from 6");
+    assert_eq(h264_enc_vmv(52) + h264_enc_vmv(60), 512 + 128, "to 5.2; from 6 the 128 E.2.1 suggests, not 8192");
+    assert_eq(h264_enc_hmv(10) + h264_enc_hmv(52), 2048 + 2048, "across 2048 to level 5.2");
+    assert_eq(h264_enc_hmv(60), 512, "from 6 E.2.1's 512");
+    # and the VUI says so there, where there are vectors
+    var k6 = 0;
+    while (k6 < 4) {
+        e = h264_encoder_new(26, 8 * (k6 & 1), &err);
+        h264_encoder_set_frame_rate(e, 172 + (k6 >> 1), 1);
+        h264_enc_sps(e, rec, 176, 144);
+        var lens = (load64(rec + 528) * 100) + load64(rec + 536);
+        if (k6 == 3) {
+            assert_eq(lens, 1109, "level 6 with P pictures: 2^11 and 2^9 quarter samples");
+        } else {
+            assert_eq(lens, 1515, "else no limit but the level's");
+        }
+        k6 = k6 + 1;
+    }
     return 0;
 }
 
@@ -756,6 +968,51 @@ fn test_memory(): i64 {
     return 0;
 }
 
+# No more sets of planes than references searched at once, however key frames fall: of 8 allowed, 2 with a key frame in
+# three; and once there is room for more, as many as there come to be.
+fn fx_sets_held(e): i64 {
+    var n = 0;
+    var k = 0;
+    while (k < H264ENC_REFS_MAX) {
+        var r = load64(load64(e + H264E_REFS) + (k * H264ER_SIZE) + H264ER_PLANES);
+        n = n + (load64(r + H264_MER_CAP) != 0);
+        k = k + 1;
+    }
+    return n;
+}
+fn test_planes_kept(): i64 {
+    var err = 0;
+    var len = 0;
+    var src = fx_source(49, 2, 2, 0);
+    var e = h264_encoder_new(40, 8, &err);
+    h264_encoder_set_refs(e, 8);
+    h264_encoder_set_key_interval(e, 3);
+    var k = 0;
+    while (k < 12) { h264_encoder_encode(e, src, &len, 0, &err); k = k + 1; }
+    assert_eq(fx_sets_held(e), 2, "two sets of planes over four intervals of three pictures");
+    h264_encoder_set_key_interval(e, 0);
+    while (k < 16) { h264_encoder_encode(e, src, &len, 0, &err); k = k + 1; }
+    assert_eq(fx_sets_held(e), 6, "the last is the sixth after its key frame, and searches six");
+    h264_encoder_force_key(e);
+    h264_encoder_encode(e, src, &len, 0, &err);
+    h264_encoder_encode(e, src, &len, 0, &err);
+    assert_eq(fx_sets_held(e), 6, "a forced key frame takes none");
+    # each record still has its own set
+    var a = 0;
+    var twice = 0;
+    while (a < H264ENC_REFS_MAX) {
+        var b = a + 1;
+        while (b < H264ENC_REFS_MAX) {
+            var refs = load64(e + H264E_REFS) + H264ER_PLANES;
+            twice = twice + (load64(refs + (a * H264ER_SIZE)) == load64(refs + (b * H264ER_SIZE)));
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    assert_eq(twice, 0, "no two places the same one");
+    return 0;
+}
+
 # The last reconstruction as the next source, which is then the reference too: coded as a copy of it is.
 fn test_own_recon(): i64 {
     dr_alloc_set_poison(1);
@@ -786,6 +1043,38 @@ fn test_own_recon(): i64 {
     dr_alloc_set_poison(0);
     assert_eq(bad, 0, "four pictures");
     assert_eq(h264_encoder_mbs(a, 3), 6, "the last all skipped: nothing moves and nothing is left to code");
+    return 0;
+}
+
+# A picture that fails leaves every count as the last whole one had it, wherever it fails.
+fn test_failed_counts(): i64 {
+    var big = fx_source(45, 7, 6, 0);
+    var err = 0;
+    var bad = 0;
+    var failed = 0;
+    var n = 1;
+    while (n < 14) {
+        var e = h264_encoder_new(24, 63, &err);
+        var len = 0;
+        h264_encoder_encode(e, fx_moving(big, 48, 32, 3, 1, 1, 0), &len, 0, &err);
+        h264_encoder_encode(e, fx_moving(big, 48, 32, 3, 1, 1, 1), &len, 0, &err);
+        var was[64];   # 64 bytes: h264_encoder_mbs's eight
+        var k = 0;
+        while (k < 8) { store64(&was + (k * 8), h264_encoder_mbs(e, k)); k = k + 1; }
+        var src = fx_moving(big, 48, 32, 3, 1, 1, 2);
+        dr_alloc_fail_at(n);
+        var au = h264_encoder_encode(e, src, &len, 0, &err);
+        dr_alloc_fail_at(0);
+        if (au == 0) {
+            failed = failed + 1;
+            k = 0;
+            while (k < 8) { bad = bad + (h264_encoder_mbs(e, k) != load64(&was + (k * 8))); k = k + 1; }
+            if ((h264_encoder_count(e) != 2) || (h264_encoder_last_key(e) != 0)) { bad = bad + 1; }
+        }
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "the macroblocks, the pictures and the key frame are the last whole picture's");
+    assert_gt(failed, 6, "over every allocation of a picture");
     return 0;
 }
 
@@ -839,9 +1128,12 @@ fn main() {
     test_sets();
     test_limits();
     test_budget();
+    test_ties();
     test_group("h264 encoder, P pictures: memory");
     test_memory();
+    test_planes_kept();
     test_own_recon();
+    test_failed_counts();
     test_oom();
     return assert_summary();
 }

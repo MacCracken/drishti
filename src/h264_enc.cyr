@@ -36,7 +36,7 @@
 #     of that rule, and show other samples where it is broken: a saturated block's coefficients, rounded up together at
 #     the highest QPs, broke it. A candidate that would is no candidate (h264_enc_fits);
 #   * a level its size and rate break: level_idc is the lowest that holds the frame size, the macroblocks a second, the
-#     time between pictures and the reference pictures (A.3.1 a, b, e, f, h) at the frame rate given, 30 a second when
+#     time between pictures and the reference pictures (A.3.1 a, b, e to h) at the frame rate given, 30 a second when
 #     none is;
 #   * motion vectors the level does not allow (A.3.1 k to m, A.3.3 f: src/h264_enc_p.cyr).
 # NOT PROMISED before 0.9.6's rate control: the level's limits on BITS (MaxBR, MaxCPB, and MinCR's on an access unit's
@@ -51,8 +51,10 @@
 #
 # MEMORY (ADR 0003's model): the encoder's record, tables, parameter sets and macroblock records are kept; each call's
 # working memory — the bits, the NAL units, the access unit it returns — comes from its own arena, rewound as the
-# next call starts, and the padded source and the reconstruction from its own frame pool. So an encoder settles at what
-# its picture size needs, and what a call returned is valid until the next call on the same encoder.
+# next call starts, and the padded source and the reconstructions from its own frame pool; a reference picture's planes
+# (src/h264_me.cyr) are kept, taken when a picture first searches that many references. So an encoder settles: at its
+# references' frames and planes, and at the working memory of the longest access unit it has coded (a lower QP or harder
+# pictures can still need more of that). What a call returned is valid until the next call on the same encoder.
 #
 # FLAT module (no includes) — wiring in src/main.cyr, after src/h264_dec.cyr. Every symbol carries the h264_ family
 # prefix (h264_encoder_* the API, h264_enc_* the rest).
@@ -118,7 +120,8 @@ enum H264EncOff {
     H264E_LEVEL  = 320;    # level_idc
     H264E_RUN    = 328;    # mb_skip_run as it stands
     H264E_MVS    = 336;    # the last macroblock's motion vectors (h264_enc_p_budget)
-    H264E_SIZE   = 344;
+    H264E_TALLY  = 344;    # the picture being coded's macroblocks by kind: H264E_STATS once it is whole
+    H264E_SIZE   = 408;
 }
 # a reference picture held (H264ER_SIZE bytes)
 enum H264EncRef {
@@ -328,13 +331,19 @@ fn h264_enc_level(w, h, num, den, nref): i64 {
     }
     return 0;
 }
-# Table A-1's MaxVmvR at level_idc level: how far, in luma samples, a motion vector may point down or up (A.3.1 k).
+# How far, in luma samples, a motion vector may point down or up at level_idc level: Table A-1's MaxVmvR (A.3.1 k). And
+# across (A.3.1 l): 2048. From level 6 on the table allows 8192 both ways, but E.2.1 reports decoders that fail past 128
+# and 512 there and suggests keeping within them, so the encoder does, and the VUI says so.
 fn h264_enc_vmv(level): i64 {
     if (level <= 10) { return 64; }
     if (level <= 20) { return 128; }
     if (level <= 30) { return 256; }
     if (level <= 52) { return 512; }
-    return 8192;
+    return 128;
+}
+fn h264_enc_hmv(level): i64 {
+    if (level <= 52) { return 2048; }
+    return 512;
 }
 
 # The SPS of pictures w x h (even, at least 2), into rec (H264_SPS_SIZE bytes): Constrained Baseline. Returns DR_OK, or
@@ -382,8 +391,12 @@ fn h264_enc_sps(e, rec, w, h): i64 {
     }
     store64(rec + 368, 1);                         # bitstream_restriction_flag
     store64(rec + 504, 1);                         # motion vectors may point past the picture's edges
-    store64(rec + 528, 15);
+    store64(rec + 528, 15);                        # log2_max_mv_length_horizontal, _vertical: no limit of its own...
     store64(rec + 536, 15);
+    if ((nref > 0) && (level >= 60)) {             # ...but at level 6: 2^11 and 2^9 quarter samples (h264_enc_vmv)
+        store64(rec + 528, 11);
+        store64(rec + 536, 9);
+    }
     store64(rec + 376, 0);                         # max_num_reorder_frames, max_dec_frame_buffering
     store64(rec + 384, nref);
     return DR_OK;
@@ -990,7 +1003,7 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
         if (at > 7) { at = 7; }
     }
     store64(e + H264E_MVS, h264_enc_p_count(mb));
-    at = e + H264E_STATS + (at * 8);
+    at = e + H264E_TALLY + (at * 8);
     store64(at, load64(at) + 1);
     return h264_mbw_mb(p, bw, addr, slice, qp, e + H264E_RUN);
 }
@@ -1090,7 +1103,7 @@ fn h264_enc_picture(e, src, w, h, out_au, out_len, out_recon): i64 {
     store64(e + H264E_REC, rec);
     store64(e + H264E_LEVEL, h264_sps_level_idc(sps));
     store64(e + H264E_RUN, 0);
-    dr_fill(e + H264E_STATS, 0, H264ENC_KINDS * 8);
+    dr_fill(e + H264E_TALLY, 0, H264ENC_KINDS * 8);
     var key = h264_enc_key_due(e);
     store64(e + H264E_LAM, h264_enc_lambda(qp, key));
     store64(e + H264E_LAMM, h264_enc_lambda_me(qp));
@@ -1160,8 +1173,19 @@ fn h264_enc_hold(e, rec, fnum, key): i64 {
     var count = load64(e + H264E_COUNT);
     var n = load64(e + H264E_HELD) + 1;
     if (n > load64(e + H264E_NREF)) { n = load64(e + H264E_NREF); }
-    var planes = load64(refs + ((n - 1) * H264ER_SIZE) + H264ER_PLANES);   # the last one's, to be made again
-    var k = n - 1;
+    # its planes: of a place no reference has now (the last one's, when one goes), one with memory if there is any,
+    # so that no more sets are ever taken than references have been searched at once
+    var at = n - 1;
+    var k = at;
+    while (k < H264ENC_REFS_MAX) {
+        var set = load64(refs + (k * H264ER_SIZE) + H264ER_PLANES);
+        if (load64(set + H264_MER_CAP) != 0) { at = k; k = H264ENC_REFS_MAX; }
+        k = k + 1;
+    }
+    var planes = load64(refs + (at * H264ER_SIZE) + H264ER_PLANES);
+    var other = load64(refs + ((n - 1) * H264ER_SIZE) + H264ER_PLANES);
+    store64(refs + (at * H264ER_SIZE) + H264ER_PLANES, other);   # (they change places)
+    k = n - 1;
     while (k > 0) {
         dr_copy(refs + (k * H264ER_SIZE), refs + ((k - 1) * H264ER_SIZE), H264ER_SIZE);
         k = k - 1;
@@ -1172,6 +1196,7 @@ fn h264_enc_hold(e, rec, fnum, key): i64 {
     store64(e + H264E_HELD, n);
     store64(e + H264E_FNUM, fnum);
     store64(e + H264E_ISKEY, key);
+    dr_copy(e + H264E_STATS, e + H264E_TALLY, H264ENC_KINDS * 8);
     if (key) {
         store64(e + H264E_KPOS, count);
         store64(e + H264E_KEYS, load64(e + H264E_KEYS) + 1);

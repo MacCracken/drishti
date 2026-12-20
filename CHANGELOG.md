@@ -4,8 +4,57 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-**Towards 0.9.5: inter frames others decode, measured against openh264's encoder.** Bites, newest first:
+## [0.9.5] - 2026-12-20
 
+**H.264: inter frames others decode, smaller than openh264's.** The encoder codes P pictures: motion search to quarter
+samples, every partition down to 4x4, one to eight references, every choice by rate and distortion and within the level's
+limits on motion vectors. ffmpeg, openh264 and drishti all decode them to the encoder's own reconstruction, and at equal
+quality they need 21.8% fewer bits than openh264's encoder at its highest complexity, which the gate now measures. Bites,
+newest first:
+
+- **Bite 3, the cut: three independent reviews, their findings repaired, the version.** Three reviewers, each on a copy of
+  its own, given the code and the standard but not the author's conclusions:
+  - **The streams against the standard** (8,940 random streams, 58,535 pictures, 2,178,320 macroblocks, through a parser and
+    decoder written for it from the text, with every decision made a second time from the comments): no stream that breaks
+    the standard, no reconstruction ffmpeg does not give, no macroblock decided otherwise than the comments say. Vectors
+    of exactly the level's reach, 16 in two macroblocks, 576 samples and 3200 bits were all met and none passed. Taken up:
+    - **At level 6 vectors stay within 512 samples across and 128 down, and the VUI says so** (E.2.1's note: decoders are
+      reported that fail past them). Only pictures past 36,864 macroblocks or rates past 172 a second reach that level.
+    - A choice between two equal costs was held by no test; four now are, at the exact lambda that makes them equal.
+    - The encode driver took its memory baseline too early when a key frame was forced among several references, and
+      reported growth where there was none.
+  - **Callers and memory** (5,800 random API sequences, 124,000 pictures, 3,228 of the sequences with every allocation
+    between unreadable pages; 1,586 allocations failed one by one; 1.4 million hostile records into the writers): nothing
+    wrong through the encoder's API. Repaired, each with a test that fails without the repair:
+    - **The macroblock writers took four kinds of record they promise to refuse:** Intra4x4PredModes on an Intra_16x16 or
+      I_PCM macroblock, a P_Skip that claims a prediction, a reference index whose list entry holds no picture, and a
+      count of skipped macroblocks below 0 (the skipped ones were then lost without an error).
+    - `h264_encoder_mbs` after a picture that failed counted the failed one; it is the last whole picture's now.
+  - **The evidence itself** (148 faults planted to break what the tests promise to hold, and the gate judged with false
+    programs): the encoder broke no rule, the suites caught 117 and the gate 4 more, 10 change nothing, and **17 got
+    past everything**. Five mattered, each now seen by the suites:
+    - MaxSubMbRectSize could be dropped whole: no stream came near 576 samples. Some now do.
+    - **So could 8.5.12's range check for Inter blocks, and then ffmpeg and openh264 show other pictures**, by up to 255
+      at QP 50 and 51. Bite 2 had called it unreachable from samples of 0 and 255; samples in between reach it. The two
+      residuals found by climbing are in `tests/h264/enc/`.
+    - Level 3.1 (720p at 30) taken for level 3, and the 16 vectors forgotten from one picture to the next.
+    - The motion search's lambda left at an earlier picture's QP, which costs 6% on foreman when the QP moves: no sequence
+      moved it. Nor did one force a key frame, crop, or set the loop filter; the independent encoder now does all four,
+      and 74 sequences equal it (50 before). 450 more at random did too.
+  - **And the gate no longer takes the encoder's word, or its own:**
+    - The source is read before the encoder runs and must be the same after: a program that rewrote its input to match
+      what it had coded passed.
+    - Each long case runs in the memory it needs and 4 MB: a program that leaked a megabyte a picture and reported none
+      passed.
+    - `bd` was blind to chroma (an encoder that codes none in P macroblocks scored better), to a gain, and to which
+      openh264 it measured. It now holds all three planes' BD-rate too, from both sides, and openh264's own curve.
+    - 18 more cases come up to each limit of the level, force key frames among references, or move the QP and set the
+      loop filter, three of them real footage held to the independent encoder.
+  - **Found by that memory bound:** with references and a key interval the encoder took more filtered planes than it ever
+    searches at once, up to a set for every reference allowed. It now takes the planes it has.
+  - Gates: `make test` 76 suites, 46,420 assertions; `make fuzz` 7,448; `make conformance-h264` 1135 matched, 0 regressed,
+    0 skipped; `make conformance` 9311 / 0 / 0 / 0 on bite 2's tree (AV1's sources and the shared ones have not changed
+    since, the version number aside).
 - **Bite 2: P pictures, which ffmpeg, openh264 and drishti decode to the encoder's reconstruction: 21.8% fewer bits than
   openh264's.** With the new decide bit `H264ENC_DECIDE_P` every picture but the key frames is a P picture. Without it
   nothing changes: 0.9.4's streams come out bit for bit.
@@ -32,23 +81,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     drishti at the first comparison, with 16x16 motion alone and again with partitions and references.
   - **Measured** (`scripts/h264-bd.py --inter`, new: 30 pictures of five clips, one key frame, QP 22 to 37, luma BD-rate).
     With one reference: 21.8% fewer bits than openh264 at its highest complexity, 6.9% fewer than x264 at medium, 0.2%
-    fewer than x264 at veryslow. With three: 28.1%, 5.7% and 0.5% fewer (openh264 uses one). Every one of the five clips
+    fewer than x264 at veryslow. With three: 28.1%, 5.7% and 0.5% fewer (openh264 uses one;
+    three references help the clip that repeats itself, and cost 0.5 to 1.1% on foreman and studio). Counting chroma too,
+    x264 at veryslow is ahead, by 0.9% and 0.8%. Every one of the five clips
     is smaller than openh264's, by 12.7% to 29.8%.
   - **And gated:** `make conformance-h264` has a new section, `bd`, that measures eleven of those BD-rates against
-    openh264's encoder itself (five clips intra, five P, one with three references) and fails when one is more than a
-    point worse than it was. A build with the Inter rounding set wrong fails it.
-  - **What was set by measurement:** a rounding offset of 18/64 for Inter levels (-1.4% against the usual 1/6: the choice
+    openh264's encoder itself (five clips intra, five P, one with three references) and fails when one moves more than a
+    point from what it was. A build with the Inter rounding set wrong fails it.
+  - **What was set by measurement:** a rounding offset of 18/64 for Inter levels (-1.6% against 11/64, x264's: the choice
     between levels and none already is the dead zone); a smaller lambda in P pictures, 0.68 where key frames have 0.85
-    (15% less gained 0.6%, 30% less 0.9%, unevenly); the loop filter's offsets left at 0 (of seven other pairs the best
+    (0.2 to 0.3% on average, with gains on natural clips and 1.1% lost on studio and testsrc2); the loop filter's offsets left at 0 (of seven other pairs the best
     gains 0.15%, and each that helps one clip costs another).
-  - **Speed:** 2.4 to 2.7 G instructions for a CIF picture of real footage, an intra one 1.1 G. What could save more was tried and
-    left out, each costing bits: taking P_Skip where nothing is left to code (+0.9%), partitions only where 8x8 searches
+  - **Speed:** 2.3 to 3.9 G instructions for a CIF P picture, 0.9 to 1.8 G for a key frame (three clips at QP 22, 27
+    and 37). What could save more was tried and left out, each costing bits: taking P_Skip where nothing is left to code (+0.9%), partitions only where 8x8 searches
     better than 16x16 (+0.8 to 2.4%), Intra only where its SATD comes near (+0.6 to 1.8%).
   - 2,604 faults planted in the final code: 2,319 caught, after each one left was run over 3,500 random sequences beside
     the sound encoder, the 60 that showed given a sequence of the independent encoder's each (15 of them), and the rest
     read. Of the 285 nothing caught, nearly all change nothing (scratch sizes, results no one reads, an early end that
     only costs time); the others did not show in any sequence: ties between two choices, and the range check of 8.5.12
-    for Inter blocks, which no residual of samples of 0 and 255 sets off at this rounding.
+    for Inter blocks, which bite 3's review then found a sequence for.
 - **Bite 1: the P macroblock writer, the exact inverse of the parser on the whole JVT corpus.** `src/h264_mbw.cyr` writes
   P macroblocks (`h264_mbw_inter`: every type of Table 7-13 with its sub-macroblock types, reference indices and motion
   vector differences) and the slice data around them (`h264_mbw_mb`, `h264_mbw_end`: `mb_skip_run`). A record is given

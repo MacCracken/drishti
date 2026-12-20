@@ -553,6 +553,20 @@ fn test_refusals(): i64 {
     store64(mb + 56, 0);
     store8(mb + H264_MB_T8, 1);
     assert_eq(fx_write(), DR_ERR_BOUNDS, "an 8x8 transform");
+    # the sixteen Intra4x4PredModes, which Intra_16x16 and I_PCM code none of
+    var kd = 0;
+    while (kd < 2) {
+        mb = fx_one(H264_MB_I16X16, 0, 0);
+        if (kd == 1) { mb = fx_one(H264_MB_PCM, 0, 0); }
+        store8(mb + 64, 7);
+        assert_eq(fx_write(), DR_ERR_BOUNDS, "the first mode 7");
+        store8(mb + 64, 0);
+        store8(mb + 79, 1);
+        assert_eq(fx_write(), DR_ERR_BOUNDS, "the last 1");
+        store8(mb + 79, 0);
+        assert_eq(fx_write(), DR_OK, "none");
+        kd = kd + 1;
+    }
     # an 8x8 block's mode on each of its quarter's four entries: the blocks after it are predicted from them all
     mb = fx_one(H264_MB_I4X4, 1, 0);
     store64(Fx_P + H264_PIC_T8MODE, 1);
@@ -690,6 +704,7 @@ fn fx_shared(s): i64 {
 
 fn test_p_refusals(): i64 {
     var mb = 0;
+    var b = 0;
     var t = 0;
     var bad = 0;
     while (t < 5) {
@@ -741,7 +756,7 @@ fn test_p_refusals(): i64 {
     t = 0;
     while (t < 3) {
         mb = fx_p(t, 0, 0);
-        var b = 0;
+        b = 0;
         var n = 0;
         while (b < 16) {
             if (fx_pbyte(mb, H264_MB_MV + (b * 4), 99) == DR_ERR_BOUNDS) { n = n + 1; }
@@ -826,10 +841,30 @@ fn test_p_refusals(): i64 {
     store64(mb + 32, 1);
     assert_eq(fx_pword(mb, 24, 0 - 16), DR_ERR_BOUNDS, "-16 beside Chroma 1, which is 0's");
     store64(mb + 32, 0);
-    # a list shorter than its header's count
-    store64(Fx_P + H264_PIC_NREFS, 0);
-    assert_eq(fx_pwrite(), DR_ERR_BOUNDS, "a reference index past the list");
-    store64(Fx_P + H264_PIC_NREFS, 2);
+    # a list shorter than its header's count, or with nothing in the entry the index names (the parser's
+    # H264_ERR_BAD_REF), for a P macroblock and for a P_Skip
+    var list = load64(Fx_P + H264_PIC_REFS);
+    t = 0;
+    while (t < 2) {
+        if (t == 1) { h264_mb_skip(Fx_P, 3, 0, 30); store64(mb, 0 - 1); }
+        assert_eq(fx_pwrite(), DR_OK, "a sound list");
+        store64(Fx_P + H264_PIC_NREFS, 0);
+        assert_eq(fx_pwrite(), DR_ERR_BOUNDS, "a reference index past the list");
+        store64(Fx_P + H264_PIC_NREFS, 2);
+        store64(list + 8, 0);
+        assert_eq(fx_pwrite(), DR_ERR_BOUNDS, "a picture without samples");
+        store64(list + 8, 1);
+        store64(list, 0 - 1);
+        b = 0;
+        while (b < 4) { store64(mb + H264_MB_REFPIC + (b * 8), 0 - 1); b = b + 1; }
+        assert_eq(fx_pwrite(), DR_ERR_BOUNDS, "no reference picture, though the record names none either");
+        store64(Fx_P + H264_PIC_NREFS, 0);
+        assert_eq(fx_pwrite(), DR_ERR_BOUNDS, "nor past the list");
+        store64(Fx_P + H264_PIC_NREFS, 2);
+        store64(list, 70);
+        t = t + 1;
+    }
+    mb = fx_p(0, 0, 0);
     # in a slice of one reference no index is coded, so none but 0 may be in the record
     store64(Fx_P + H264_PIC_NREF, 0);
     h264_mv_set(Fx_P, mb, 0, 0, 16, 16, 1, 3, 3, 0);
@@ -887,7 +922,7 @@ fn test_skip(): i64 {
     var k = 16;
     while (k < H264_MB_SIZE) {
         # every byte but the deblocking controls, CABAC's flags and what list 1 and the coder keep
-        var other = ((k >= 104) && (k < 136)) || ((k >= 304) && (k < 480)) || (k > 484);
+        var other = ((k >= 104) && (k < 136)) || ((k >= 304) && (k < 480) && ((k >> 2) != 79)) || (k > 484);
         var rc = fx_pbyte(mb, k, load8(mb + k) ^ 1);
         if ((other == 0) && (rc != DR_ERR_BOUNDS)) { bad = bad + 1; }
         if (other && (rc != DR_OK)) { bad = bad + 1000; }
@@ -913,6 +948,25 @@ fn test_skip(): i64 {
     bw = dr_bw_init(64);
     h264_mbw_end(bw, &run);
     assert_eq(load8(dr_bw_buf(bw)), 128, "no run of 0 at the end");
+    # a count no slice has: below 0, for a skipped macroblock, a coded one and the end; any at all in an I slice
+    mb = fx_p(0, 0, 0);
+    h264_mb_skip(Fx_P, 3, 0, 30);
+    store64(mb, 0 - 1);
+    bw = dr_bw_init(64);
+    run = 0 - 1;
+    assert_eq(h264_mbw_mb(Fx_P, bw, 3, 0, 30, &run), DR_ERR_BOUNDS, "a run of -1 before a skipped macroblock");
+    mb = fx_p(0, 0, 0);
+    bw = dr_bw_init(64);
+    assert_eq(h264_mbw_mb(Fx_P, bw, 3, 0, 30, &run), DR_ERR_BOUNDS, "before a coded one");
+    bw = dr_bw_init(64);
+    assert_eq(h264_mbw_end(bw, &run), DR_ERR_BOUNDS, "at the end");
+    fx_one(H264_MB_I16X16, 0, 0);
+    bw = dr_bw_init(64);
+    run = 1;
+    assert_eq(h264_mbw_mb(Fx_P, bw, 0, 0, 30, &run), DR_ERR_BOUNDS, "one skipped in an I slice");
+    run = 0;
+    bw = dr_bw_init(64);
+    assert_eq(h264_mbw_mb(Fx_P, bw, 0, 0, 30, &run), DR_OK, "none");
     mb = fx_p(0, 0, 0);
     bw = dr_bw_init(64);
     run = 2;

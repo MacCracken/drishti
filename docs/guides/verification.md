@@ -272,6 +272,19 @@ the shared component between the port and the code.
 > disagree with an external decoder, **fix the port first**, regenerate the KATs from it, and
 > say in the commit which source broke the tie.
 
+### A limit no input comes near is not tested
+
+The H.264 encoder keeps three limits on motion vectors that no decoder checks (0.9.5). The gate worked every vector out
+again from the stream and held it to all three; the suite tested the function that knows each limit. A reviewer deleted
+the call to one, and everything stayed green: the largest rectangle in any case was 459 samples where 576 is allowed, so
+the sound encoder and the broken one wrote the same streams. Four more such faults passed the same way. An independent
+port says as much as the settings it is run with: 50 sequences bit for bit, and not one moved its QP, so a lambda
+stuck at the first picture's was invisible.
+
+> **Do:** for each limit, print how near the inputs come to it, and keep one that reaches it. For each setting, a
+> compared sequence that changes it midway. Then delete the check and watch something go red. And mutate the *gate*: a
+> program that rewrites its own input, leaks, or reports numbers it made up must be refused.
+
 ### Instrument the reference, not just your own decoder
 
 Every hypothesis formed from drishti's own output in 0.7.129 was wrong — motion-mode gating,

@@ -38,7 +38,7 @@ skipped):
      for SAD: that vector, then rings of eight at two quarter samples and at one, each at most twice and until nothing
      improves. In a hexagon or a ring every point is taken from the centre it began with.
      The window: the macroblock at most 24 samples outside the picture (at the far ends a quarter less), the vector in
-     the level's range.
+     the level's range (A.3.1 k and l; from level 6 on 512 samples across and 128 down, E.2.1's suggestion).
      Every reference held is searched, lambdaME * the bits of its ref_idx_l0 (te(v)) added, the first of the cheapest
      taken. For the second and later references of P_L0_16x16 the first one's vector, times the reference's age in
      pictures, joins what the search starts from. Any other partition's search starts from its prediction, 0 and the
@@ -176,8 +176,8 @@ class Picture:
     after = 0    # what an Intra macroblock's mb_type and bits gain in a P slice (PPicture)
     itype = 0
 
-    def __init__(self, src, wm, hm, qp, decide):
-        self.src, self.wm, self.hm, self.qp, self.decide = src, wm, hm, qp, decide
+    def __init__(self, src, wm, hm, qp, decide, db=(1, 0, 0)):
+        self.src, self.wm, self.hm, self.qp, self.decide, self.db = src, wm, hm, qp, decide, db
         self.rec = [[[0] * (wm * 16) for _ in range(hm * 16)]] + [[[0] * (wm * 8) for _ in range(hm * 8)] for _ in range(2)]
         self.mbs = []
         self.L = lam(qp)
@@ -456,11 +456,17 @@ class Picture:
     def flush_run(self):
         return ''
 
+    def db_bits(self):
+        """disable_deblocking_filter_idc and the two offsets (7.3.3), db ( on, slice_alpha_c0_offset_div2, _beta_ )."""
+        on, a, b = self.db
+        return ue(0) + se(a) + se(b) if on else ue(1)
+
     def deblocked(self):
-        """The picture as the next one refers to it: filtered (8.7), slice_alpha_c0_offset_div2 and _beta_ 0."""
+        """The picture as the next one refers to it: filtered (8.7)."""
+        on, a, b = self.db
         mbs = []
         for m in self.mbs:
-            mbs.append(dict(slice=0, idc=0, offA=0, offB=0, qp=self.qp, pcm=m.kind == 'pcm', inter=m.kind in ('P', 'skip'),
+            mbs.append(dict(slice=0, idc=1 - on, offA=2 * a, offB=2 * b, qp=self.qp, pcm=m.kind == 'pcm', inter=m.kind in ('P', 'skip'),
                             tc=m.tc, ref=[self.ids[r] if m.kind in ('P', 'skip') else None for r in m.ref], mv=m.mv))
         S = [[row[:] for row in p] for p in self.rec]
         loop.deblock_picture(self.wm, self.hm, S, mbs, 0, 0)
@@ -470,7 +476,7 @@ class Picture:
 
     def slice_rbsp(self, idr_pic_id):
         """The IDR slice's RBSP: the header h264_enc.cyr's parameter sets ask for (7.3.3), the data, the trailing bits."""
-        s = ue(0) + ue(7) + ue(0) + '0000' + ue(idr_pic_id) + '00' + se(self.qp - 26) + ue(0) + se(0) + se(0)
+        s = ue(0) + ue(7) + ue(0) + '0000' + ue(idr_pic_id) + '00' + se(self.qp - 26) + self.db_bits()
         for addr in range(self.wm * self.hm):
             s += self.code_mb(addr, len(s))
         s += '1'
@@ -516,19 +522,20 @@ class Reference:
         return [[inter.chroma_sample(self.p[c], x + i, y + j, (vx, vy)) for i in range(w)] for j in range(h)]
 
 
-VMAX = [(10, 64), (20, 128), (30, 256), (52, 512), (62, 8192)]   # Table A-1: MaxVmvR up to each level
+# Table A-1's MaxVmvR up to each level, and what A.3.1 l allows across; from level 6 on the 128 and 512 of E.2.1's note
+VMAX = [(10, 2048, 64), (20, 2048, 128), (30, 2048, 256), (52, 2048, 512), (62, 512, 128)]
 
 
 class PPicture(Picture):
     after, itype = 1, 5
 
-    def __init__(self, src, wm, hm, qp, decide, refs, last, level, nref):
-        super().__init__(src, wm, hm, qp, decide)
+    def __init__(self, src, wm, hm, qp, decide, refs, last, level, nref, db=(1, 0, 0)):
+        super().__init__(src, wm, hm, qp, decide, db)
         self.refs, self.last, self.run = refs, last, 0   # refs: the newest first; last: the last picture's macroblocks
         self.ids = [r.id for r in refs]
         self.level, self.nref = level, nref
         self.L, self.Lme = lam(qp, 0.68), lam_me(qp)
-        self.vmax = next(v for top, v in VMAX if level <= top)
+        self.hmax, self.vmax = next((h, v) for top, h, v in VMAX if level <= top)
 
     def run_bits(self):
         return ue(self.run)
@@ -624,8 +631,8 @@ class PPicture(Picture):
         mx, my = addr % self.wm * 16, addr // self.wm * 16
         src = [row[mx + x:mx + x + w] for row in self.src[0][my + y:my + y + h]]
         W, H = self.wm * 16, self.hm * 16
-        lo = (max(-8192, -4 * (mx + 24)), max(-4 * self.vmax, -4 * (my + 24)))
-        hi = (min(8191, 4 * (W - 16 - mx + 24) - 1), min(4 * self.vmax - 1, 4 * (H - 16 - my + 24) - 1))
+        lo = (max(-4 * self.hmax, -4 * (mx + 24)), max(-4 * self.vmax, -4 * (my + 24)))
+        hi = (min(4 * self.hmax - 1, 4 * (W - 16 - mx + 24) - 1), min(4 * self.vmax - 1, 4 * (H - 16 - my + 24) - 1))
         best = [None, None]
 
         def weigh(v, dist):
@@ -862,7 +869,7 @@ class PPicture(Picture):
         """A P picture's slice: nal_ref_idc 2, every reference held in its list as it comes, the sliding window."""
         n = len(self.refs)   # (num_ref_idx_active_override_flag where that is fewer than the PPS says)
         s = ue(0) + ue(5) + ue(0) + format(frame_num, '04b') + ('0' if n == self.nref else '1' + ue(n - 1)) + '0' + '0'
-        s += se(self.qp - 26) + ue(0) + se(0) + se(0)
+        s += se(self.qp - 26) + self.db_bits()
         for addr in range(self.wm * self.hm):
             s += self.code_mb(addr, len(s))
         if self.run:
@@ -872,18 +879,19 @@ class PPicture(Picture):
         return bytes(int(s[i:i + 8], 2) for i in range(0, len(s), 8))
 
 
-def encode(srcs, wm, hm, qps, decide, level, keyint=0, nref=1):
-    """The pictures one after another: the first an IDR picture, so is every keyint-th after one, the others P pictures of
-    the nref pictures before them, back to the last IDR one. ( the slices' RBSPs, the Picture of each )."""
+def encode(srcs, wm, hm, qps, decide, level, keyint=0, nref=1, force=0, db=(1, 0, 0)):
+    """The pictures one after another: the first an IDR picture, so is every keyint-th after one, and number force (0: none);
+    the others P pictures of the nref pictures before them, back to the last IDR one. ( the slices' RBSPs, the Picture
+    of each )."""
     out, pics, refs, keys, fnum = [], [], [], 0, 0
     for k, src in enumerate(srcs):
-        if k == 0 or (keyint and since == keyint):
-            pic, fnum, since, refs = Picture(src, wm, hm, qps[k], decide), 0, 0, []
+        if k == 0 or (keyint and since >= keyint) or (force and k == force):
+            pic, fnum, since, refs = Picture(src, wm, hm, qps[k], decide, db), 0, 0, []
             out.append(pic.slice_rbsp(keys % 2))
             keys += 1
         else:
             fnum += 1
-            pic = PPicture(src, wm, hm, qps[k], decide, refs, pics[-1].mbs, level, nref)
+            pic = PPicture(src, wm, hm, qps[k], decide, refs, pics[-1].mbs, level, nref, db)
             out.append(pic.slice_rbsp(fnum % 16))
         since += 1
         pics.append(pic)
@@ -952,13 +960,21 @@ def moving(seed, wm, hm, kind, n, vx, vy, split):
     return out
 
 
+def cropped(pics, w, h):
+    """The pictures with only their first w x h luma samples their own, the last column and row repeated past them."""
+    return [[[[p[min(y, h // s - 1)][min(x, w // s - 1)] for x in range(len(p[0]))] for y in range(len(p))]
+             for s, p in zip((1, 2, 2), pic)] for pic in pics]
+
+
 def level_of(wm, hm, fps, nref):
     """Table A-1's lowest level for wm x hm macroblocks at fps pictures a second, nref of them held: the small ones, and
     level 6, the first that has more than 172 a second."""
     if fps > 172:
         return 60
     return next(idc for idc, mbps, fs, dpb in ((10, 1485, 99, 396), (11, 3000, 396, 900), (12, 6000, 396, 2376),
-                                               (13, 11880, 396, 2376))
+                                               (13, 11880, 396, 2376), (21, 19800, 792, 4752),
+                                               (22, 20250, 1620, 8100), (30, 40500, 1620, 8100),
+                                               (31, 108000, 3600, 18000))
                 if wm * hm <= fs and max(wm, hm) ** 2 <= 8 * fs and wm * hm * fps <= mbps and nref * wm * hm <= dpb)
 
 
@@ -982,7 +998,7 @@ P_CASES = [   # seed, kind, wm, hm, pictures, motion in half samples, split, QP,
     (753, 2, 3, 3, 4, 5, -5, 1, 20, 31, 0, 3, 30), (754, 1, 3, 1, 10, 1, 1, 4, 32, 63, 4, 2, 30),
     (755, 3, 2, 2, 10, 1, -1, 2, 26, 63, 0, 8, 30), (756, 0, 2, 2, 6, 0, 0, 0, 24, 63, 0, 4, 30),
     (757, 1, 2, 3, 4, 4, 4, 3, 36, 15, 0, 2, 30),
-    # level 6, where two macroblocks hold 16 vectors at most
+    # level 6: two macroblocks hold 16 vectors at most (from level 3.1 on, Table A-1)
     (761, 1, 4, 2, 3, 6, 4, 4, 18, 63, 0, 1, 200), (762, 1, 3, 3, 3, 8, -4, 4, 24, 63, 0, 2, 200),
     (763, 1, 4, 2, 3, 2, 4, 3, 22, 31, 0, 1, 200), (764, 0, 3, 3, 4, 6, 2, 4, 12, 63, 0, 1, 173),
     # each of these shows a fault planted in the encoder that every sequence above let through (of 3,500 tried)
@@ -1093,11 +1109,79 @@ def p_answer(c):
     rb, pics = encode(srcs, wm, hm, [qp] * n, decide, level_of(wm, hm, fps, nref), keyint, nref)
     mbs = [m for p in pics if isinstance(p, PPicture) for m in p.mbs]
     kinds = [sum((m.kind, min(m.mbt, 3) if m.kind == 'P' else 0) == k for m in mbs) for k in KINDS]
+    return sum(map(len, rb)), digest_of(rb), kinds
+
+
+P_MORE = [   # seed, kind, w, h (samples), pictures, motion in half samples, split, QP and its step a picture (modulo
+    # 52), decide, key interval, forced key frame, references, rate, the loop filter's on, alpha, beta
+    # key frames forced, alone and between an interval's; then what shows the faults 0.9.5's review found no test for, and
+    # more of meaning rather than of a token: a limit not kept, or not across pictures, a lambda left at the last key
+    # frame's, settings dropped in P pictures, references not searched
+    (801, 0, 48, 32, 6, 3, 1, 1, 24, 0, 63, 0, 2, 3, 30, 1, 0, 0),
+    (802, 1, 32, 32, 7, 2, -2, 3, 28, 5, 63, 3, 2, 2, 30, 1, 2, -1),
+    (803, 2, 34, 18, 5, 4, 3, 2, 30, 50, 31, 0, 1, 8, 30, 0, 0, 0),
+    (804, 3, 18, 46, 6, 1, 2, 4, 22, 3, 63, 4, 3, 3, 60, 1, -6, 6),
+    (60695, 3, 16, 4, 4, -3, 4, 2, 44, 2, 63, 0, 0, 2, 30, 1, -2, -5),
+    (60218, 2, 6, 18, 4, 5, -7, 0, 46, 24, 63, 0, 0, 2, 30, 1, 0, -5),
+    (60052, 3, 32, 16, 4, 2, -1, 4, 21, 0, 63, 0, 0, 2, 200, 1, 0, 0),
+    (60364, 3, 48, 32, 4, 8, 0, 4, 17, 0, 63, 0, 0, 3, 200, 1, 0, 0),
+    (60560, 2, 20, 32, 3, 4, 6, 1, 19, 29, 63, 0, 0, 3, 30, 1, 3, 5),
+    (60132, 2, 48, 48, 3, 10, 11, 4, 12, 0, 63, 0, 0, 1, 172, 1, 0, 0),
+    (60306, 2, 48, 48, 3, 26, 2, 4, 8, 0, 63, 0, 0, 1, 172, 1, 0, 0),
+    (60481, 1, 48, 32, 4, -6, -1, 4, 19, 0, 63, 0, 0, 2, 200, 1, 0, 0),
+    (60424, 3, 16, 32, 4, -2, 3, 4, 19, 0, 63, 0, 0, 3, 200, 1, 0, 0),
+    (60665, 2, 6, 2, 3, 3, 8, 1, 48, 20, 63, 0, 0, 3, 30, 0, 0, 0),
+    (60872, 2, 4, 4, 4, 3, 5, 1, 24, 17, 63, 0, 0, 2, 30, 1, -5, -5),
+    (60436, 3, 16, 16, 4, 8, 2, 4, 23, 0, 63, 0, 0, 1, 200, 1, 0, 0),
+    (60199, 0, 32, 16, 4, 1, -7, 4, 17, 0, 63, 0, 0, 1, 200, 1, 0, 0),
+    (60217, 3, 32, 32, 4, 8, 8, 4, 23, 0, 63, 0, 0, 1, 200, 1, 0, 0),
+    # 240 macroblocks at 172 a second: level 3.1, the first to limit the vectors of two macroblocks and the last that a
+    # fault could take for level 3
+    (805, 3, 256, 240, 2, 8, 2, 4, 23, 0, 63, 0, 0, 1, 172, 1, 0, 0),
+    # a motion of 31.5 samples over a smooth picture, 16 moves of the hexagon: a search that stops after 14, 15 or 17
+    # chooses otherwise
+    (903, 2, 80, 64, 2, 63, 0, 0, 24, 0, 63, 0, 0, 1, 30, 1, 0, 0),
+]
+
+
+def p_more_answer(c):
+    seed, kind, w, h, n, vx, vy, split, qp, dq, decide, keyint, force, nref, fps, on, a, b = c
+    wm, hm = (w + 15) // 16, (h + 15) // 16
+    srcs = cropped(moving(seed, wm, hm, kind, n, vx, vy, split), w, h)
+    rb, _ = encode(srcs, wm, hm, [(qp + k * dq) % 52 for k in range(n)], decide, level_of(wm, hm, fps, nref), keyint, nref,
+                   force, (on, a, b))
+    return sum(map(len, rb)), digest_of(rb)
+
+
+P_RAW = [   # tests/h264/enc/<name>.yuv, wm, hm, pictures, QP and its step, decide
+    # a picture of 1 and 255 coded exactly, then one 4x4 block of it moved by up to 254 each way, whose levels at QP 50 and
+    # 51 would leave 16 bits (8.5.12): 0.9.5's review found them by climbing, no random residual comes near
+    ('range-p-16x16-q51', 1, 1, 2, 0, 51, 8), ('range-p-16x16-q51', 1, 1, 2, 0, 51, 63),
+    ('range-p-16x16-q50', 1, 1, 2, 0, 50, 8), ('range-p-16x16-q50', 1, 1, 2, 0, 50, 63),
+]
+
+
+def p_raw_answer(c):
+    name, wm, hm, n, qp, dq, decide = c
+    d = open(os.path.join(HERE, '..', '..', 'tests', 'h264', 'enc', name + '.yuv'), 'rb').read()
+    assert len(d) == n * wm * hm * 384
+    srcs, at = [], 0
+    for _ in range(n):
+        pic = []
+        for s in (16, 8, 8):
+            pic.append([list(d[at + y * wm * s:at + (y + 1) * wm * s]) for y in range(hm * s)])
+            at += wm * hm * s * s
+        srcs.append(pic)
+    rb, _ = encode(srcs, wm, hm, [(qp + k * dq) % 52 for k in range(n)], decide, level_of(wm, hm, 30, 1))
+    return sum(map(len, rb)), digest_of(rb)
+
+
+def digest_of(rb):
     d = 0
     for b in rb:
         for k, v in enumerate(b):
             d = (d * 31 + v + k) % (1 << 40)
-    return sum(map(len, rb)), d, kinds
+    return d
 
 
 def p_answers():
@@ -1108,6 +1192,13 @@ def p_answers():
         for c, (size, d, kinds) in zip(P_CASES, ex.map(p_answer, P_CASES)):
             args = ', '.join(str(v) if v >= 0 else '0 - %d' % -v for v in c)
             print('    pkat(%s,\n      %d, %d, %s);' % (args, size, d, ', '.join(map(str, kinds))))
+        print('    # (seed, source kind, w, h, pictures, motion x, y, split, QP, its step, decide, key interval, forced key')
+        print('    # frame, references, pictures a second, the loop filter on, alpha, beta) -> bytes, digest')
+        for c, (size, d) in zip(P_MORE, ex.map(p_more_answer, P_MORE)):
+            print('    pkat2(%s, %d, %d);' % (', '.join(str(v) if v >= 0 else '0 - %d' % -v for v in c), size, d))
+        print('    # (a file of pictures, macroblocks wide, high, pictures, QP, its step, decide) -> bytes, digest')
+        for c, (size, d) in zip(P_RAW, ex.map(p_raw_answer, P_RAW)):
+            print('    pkat_raw("tests/h264/enc/%s.yuv", %s);' % (c[0], ', '.join(map(str, c[1:] + (size, d)))))
 
 
 if __name__ == '__main__':

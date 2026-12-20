@@ -5,7 +5,7 @@ AV1 and to encode it. Every function named here is a plain Cyrius function in `d
 on each one is the full contract, and this page points at it.
 
 Nothing here covers the other families. H.264 decodes since 0.9.3 (`h264_decoder_*`: the header of `src/h264_dec.cyr`
-is its contract until this page takes it in, at the arc's close) and encodes intra pictures since 0.9.4
+is its contract until this page takes it in, at the arc's close) and encodes since 0.9.4 (P pictures since 0.9.5)
 (`h264_encoder_*`: `src/h264_enc.cyr`); H.265, VP8 and VP9 are later arcs (0.10.x, 0.11.x)
 whose parsers alone exist.
 

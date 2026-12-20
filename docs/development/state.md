@@ -6,6 +6,21 @@
 
 ## Version
 
+**0.9.5** — cut 2026-12-20. **H.264: inter frames others decode, smaller than openh264's.** Three bites, each committed as
+it landed (the user tags): the P macroblock writer (`src/h264_mbw.cyr`), the parser's inverse on all 8,817 CAVLC P slices
+of the corpus; P pictures (`src/h264_me.cyr`, `src/h264_enc_p.cyr`): key frames at an interval or on demand, 1 to 8
+references, a motion search to quarter samples, every partition, all by rate and distortion within the level's limits on
+motion vectors; and the cut, three independent reviews. They found no illegal stream and no reconstruction a decoder does
+not give, but macroblock writers that took four kinds of record they promise to refuse, vectors at level 6 longer than
+E.2.1 advises, and evidence with holes: 17 planted faults that every test and the gate let through, five of which broke a
+limit or a decoder's picture. All repaired, each with a witness. **The outcome holds:** every stream of the gate decodes to
+the encoder's reconstruction in ffmpeg, openh264 and drishti, every decision equals the independent Python encoder's, and
+the gate measures the compression: 21.8% fewer bits than openh264 at its highest complexity over five clips (one
+reference; luma BD-rate), 6.9% fewer than x264 medium. Not promised before 0.9.6's rate control: a level's limits on bits.
+- **Gates at the cut:** make test 76 suites, 46,420 assertions; fuzz 7,448; `make conformance-h264` 1135 / 0 / 0
+  (with every decode case in bounded memory); `make conformance` 9311 / 0 / 0 / 0 on bite 2's tree, whose AV1 and shared
+  sources the cut leaves alone but for the version number.
+
 **0.9.4** — cut 2026-12-19. **H.264: drishti emits streams others decode.** Four bites, each committed as it landed (the
 user tags): the writers (`src/h264_hdrw.cyr`, `src/h264_mbw.cyr`, the CAVLC block writer), each the exact inverse of its
 parser on the whole JVT corpus; the forward transforms, the quantiser and the encoder (`src/h264_ftx.cyr`,
@@ -2412,13 +2427,14 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.9.5, inter frames others decode, measured against openh264's encoder** (roadmap § 0.9.x): P slices with
-> motion search, P_Skip, inter partitions, reference selection and the deblocking settings by RD, BD-rate against
-> `h264enc` gated. 0.9.4 is cut (2026-12-19; see the CHANGELOG and the Version block): the encoder's intra pictures. The
-> user's budget is about a dozen batches for the whole arc, two dozen at most; 0.9.0 to 0.9.4 are five.
-> The encoder's limits: intra pictures at a fixed QP, every one an IDR; no limit on bits (0.9.6); 12 to 14 times the
-> instructions of x264's C code at medium (0.9.4 bite 3: what is left is how many candidates are tried, a trade against
-> quality to make with the motion search); levels not optimised (x264 veryslow's trellis is its 1.5% lead).
+> **NOW: 0.9.6, H.264 closes** (roadmap § 0.9.x): rate control with the level's limits on bits (MaxBR, MaxCPB, MinCR),
+> the encode lane's conformance matrix, encode fuzzing, `docs/api.md` for H.264, benchmarks against ffmpeg and openh264,
+> the arc-end audit. 0.9.5 is cut (2026-12-20; see the CHANGELOG and the Version block): P pictures. The user's budget is
+> about a dozen batches for the whole arc, two dozen at most; 0.9.0 to 0.9.5 are six.
+> The encoder's limits: a fixed QP, the same for key frames and P pictures (a lower one for key frames would help: rate
+> control's to decide); no limit on bits; no scene cuts of its own (a picture of a new scene is a P picture of Intra
+> macroblocks until the caller forces a key frame); levels not optimised (no trellis); 2.3 to 3.9 G instructions for a
+> CIF P picture (0.15 to 0.26 s), and the shortcuts that would save some were measured and left out (CHANGELOG, 0.9.5 bite 2).
 > Known limits carried forward: the decoder is scalar and single-threaded (0.9.3 bite 5: 31 P frames of 640 x 368 in
 > 0.40 s of CPU, ffmpeg 0.07 s on one thread); the DPB's size is a policy (max_dec_frame_buffering as JM;
 > `src/h264_dpb.cyr` h264_dpb_size_of says what it changes), held to 696,320 macroblocks whatever the level; each DPB
@@ -2433,6 +2449,11 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > in the gitignored `build/h264-vectors/` (the spec PDF in `build/h264-spec/`). As each bite lands, regenerate
 > `tests/h264/jvt.tsv` (`scripts/h264-jvt-manifest.py`; hand-made decisions go in its MANUAL table) and move
 > GEN_CASES; crafted streams come from `scripts/refs/h264_cabac_enc_ref.py` (its CRAFTED table and options).
+> 0.9.5's tools are in the gitignored `build/h264-review-095/`: the reviewers' in `A`, `B` and `C`; `gates.sh` and
+> `commit.sh` (gate a snapshot, commit the files it holds), `mut2.py`, `recheck.py`, `expose.py` with `zz_find.cyr` (mutants;
+> the same over random sequences), `pport.py` (the port against drishti), `variants.sh` (the BD-rate of a change),
+> `samebits.sh` (two builds, the same streams?), `meaning2.py` (33 faults of meaning: which does no suite catch?),
+> `bulk.py` (the port against drishti over random sequences with every setting), `mem.py` and `pin.py` (the gate's pins).
 > The 0.9.4 cut's reviewers left theirs in the gitignored `build/h264-review-094/`: `A` a stream checker in C and a replay
 > of every encoder decision, `B` random API use between unreadable pages, `C` attacks on the gate and planted faults; and
 > the author's runners: `mut2.py` (mutants), `recheck.py` (given mutants again), `expose.py` (the same over random
@@ -2440,6 +2461,11 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > The 0.9.3 cut's reviewers left their tools in the gitignored `build/h264-review-093/`: a random stream generator for
 > the whole decoder (`A/rnd3.py`, run by `A/run.py` against ffmpeg), worth making a gate of its own, a builder of a
 > decoder whose every buffer lies between unreadable pages (`B/mkguard.py`), and witnesses (`C/`).
+>
+> **0.9.5, bite by bite:** bite 1 = **the P macroblock writer**, held by the gate's `rewrite` section. Bite 2 = **P
+> pictures**: the search, the partitions, the references, the choices, held by `enc` (with every motion vector worked out
+> again for the level's limits), by `scripts/refs/h264_enc_ref.py`'s P half, and by the new `bd` section, the compression
+> against openh264's encoder. Bite 3 = **the cut**.
 >
 > **0.9.4, bite by bite:** bite 1 = **the writers**: `src/h264_hdrw.cyr`, `src/h264_mbw.cyr` and the CAVLC block
 > writer, held by the gate's `rewrite` section to the JVT corpus bit for bit. Bite 2 = **the encoder**:

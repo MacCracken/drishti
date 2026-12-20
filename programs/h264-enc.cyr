@@ -3,18 +3,19 @@
 #
 # I/O contract (fixed paths, relative to the working directory, as programs/h264-conformance.cyr):
 #   IN   build/h264-enc.cfg   ASCII numbers, space separated: W H FRAMES QP DECIDE [FPSN FPSD [DEBLOCK ALPHA BETA
-#                             [KEYINT FORCE [REFS]]]] (FPSN 0, the default: no frame rate; DEBLOCK 1, ALPHA 0, BETA 0
-#                             the defaults: h264_encoder_set_deblock; KEYINT 0: h264_encoder_set_key_interval; FORCE the
-#                             number of a picture h264_encoder_force_key makes a key frame, 0 none; REFS 0: the
-#                             default, else h264_encoder_set_refs). QP -1: picture k
-#                             at QP k % 52 (h264_encoder_set_qp). DECIDE 255: everything (H264ENC_DECIDE_ALL)
+#                             [KEYINT FORCE [REFS [QPSTEP]]]]] (FPSN 0, the default: no frame rate; DEBLOCK 1, ALPHA 0,
+#                             BETA 0 the defaults: h264_encoder_set_deblock; KEYINT 0: h264_encoder_set_key_interval;
+#                             FORCE the number of a picture h264_encoder_force_key makes a key frame, 0 none; REFS 0:
+#                             the default, else h264_encoder_set_refs). Picture k is coded at QP ( QP + k * QPSTEP ) %
+#                             52 (h264_encoder_set_qp; QPSTEP 0 by default; QP -1: QP 0 and QPSTEP 1). DECIDE 255:
+#                             everything (H264ENC_DECIDE_ALL)
 #   IN   build/h264-enc.yuv   the pictures: planes Y U V, one byte a sample
 #   OUT  build/h264-enc.264   the stream
 #   OUT  build/h264-enc-recon.yuv   the reconstructions, as the pictures
 #   stdout: "SUMMARY frames=<n> bytes=<n> i16=<n> i4=<n> pcm=<n> skip=<n> p16x16=<n> p16x8=<n> p8x16=<n> p8x8=<n>
 #   keys=<n> sse_y=<n> sse_u=<n> sse_v=<n> kept=<n>" (the macroblocks of each kind, the key frames, the squared error of
-#   each plane over every picture; kept: the bytes taken from the global allocator after picture REFS + 2, the memory
-#   bound: 0)
+#   each plane over every picture; kept: the bytes taken from the global allocator once every reference the stream uses
+#   has been searched, the memory bound: 0)
 #
 # Build: cyrius build programs/h264-enc.cyr build/drishti-h264-enc
 
@@ -119,9 +120,9 @@ fn main() {
         he_puts("SUMMARY input-size\n");
         return 1;
     }
-    var first = qp;
-    if (qp < 0) { first = 0; }
-    var e = h264_encoder_new(first, decide, &err);
+    var step = he_cfg(cfg, cn, 13, 0);
+    if (qp < 0) { qp = 0; step = 1; }
+    var e = h264_encoder_new(qp, decide, &err);
     if (e == 0) { he_field("SUMMARY encoder-error ", err); he_puts("\n"); return 1; }
     if (fpsn > 0) { err = h264_encoder_set_frame_rate(e, fpsn, he_cfg(cfg, cn, 6, 1)); }
     if (err == DR_OK) { err = h264_encoder_set_deblock(e, db, he_cfg(cfg, cn, 8, 0), he_cfg(cfg, cn, 9, 0)); }
@@ -129,8 +130,14 @@ fn main() {
     if ((err == DR_OK) && (he_cfg(cfg, cn, 12, 0) != 0)) { err = h264_encoder_set_refs(e, he_cfg(cfg, cn, 12, 0)); }
     if (err != DR_OK) { he_field("SUMMARY setting-error ", err); he_puts("\n"); return 1; }
     var force = he_cfg(cfg, cn, 11, 0);
-    var settled = he_cfg(cfg, cn, 12, 0) + 2;   # every reference held once, and one of them given back
-    if (settled < 3) { settled = 3; }
+    # the memory has settled when a P picture has searched as many references as this stream ever does (REFS, or what a
+    # key frame every KEYINT pictures leaves room for; a forced one starts the count again) and the next has come
+    var most = he_cfg(cfg, cn, 12, 0);
+    if (most < 1) { most = 1; }
+    var keyint = he_cfg(cfg, cn, 10, 0);
+    if ((keyint > 0) && (keyint <= most)) { most = keyint - 1; }
+    var since = 0;     # the P pictures since the last key frame
+    var settled = 0;   # the pictures coded then, 0 until it is so
     var src = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
     if (src == 0) { he_field("SUMMARY frame-error ", err); he_puts("\n"); return 1; }
     var out = file_open("build/h264-enc.264", 577, 420);         # O_WRONLY | O_CREAT | O_TRUNC, 0644
@@ -146,7 +153,7 @@ fn main() {
         var at = yuv + (k * size);
         var p = 0;
         while (p < 3) { at = at + he_load(src, p, at, 0); p = p + 1; }
-        if (qp < 0) { h264_encoder_set_qp(e, k % 52); }
+        if (step != 0) { h264_encoder_set_qp(e, (qp + (k * step)) % 52); }
         if ((force > 0) && (k == force)) { h264_encoder_force_key(e); }
         var len = 0;
         var rec = 0;
@@ -177,9 +184,14 @@ fn main() {
         }
         store64(tot + 88, load64(tot + 88) + h264_encoder_last_key(e));
         k = k + 1;
-        if (k == settled) { held = dr_alloc_global_bytes(); }
+        since = since + 1;
+        if (h264_encoder_last_key(e)) { since = 0; }
+        if ((settled != 0) && (k == (settled + 1))) { held = dr_alloc_global_bytes(); }
+        if ((settled == 0) && (k > 1) && (since >= most)) { settled = k; }
+        # (without P pictures no picture refers to another: two settle it)
+        if ((settled == 0) && (k == 2) && ((decide & H264ENC_DECIDE_P) == 0)) { settled = k; }
     }
-    if (frames < settled) { held = dr_alloc_global_bytes(); }
+    if ((settled == 0) || (frames <= settled)) { held = dr_alloc_global_bytes(); }
     var kept = dr_alloc_global_bytes() - held;
     file_close(out);
     file_close(rout);
