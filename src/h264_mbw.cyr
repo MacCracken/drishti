@@ -1,15 +1,18 @@
 # @public — drishti H.264/AVC: the macroblock layer WRITER (0.9.4, the encode lane) — macroblock_layer( ) (7.3.5) of an
-# Intra macroblock under CAVLC: mb_type, I_PCM's samples, transform_size_8x8_flag, mb_pred( )'s Intra modes
-# (7.3.5.1), coded_block_pattern, mb_qp_delta and residual( ) (7.3.5.3, 7.3.5.3.1). The exact inverse of
-# h264_mb_parse (src/h264_mb.cyr) over the same two records: the macroblock's (H264Mb, its fields as the parser leaves
-# them) and the picture's coefficients (H264MbCoef).
+# Intra macroblock (h264_mbw_intra) or a P one (h264_mbw_inter, 0.9.5) under CAVLC: mb_type, I_PCM's samples,
+# transform_size_8x8_flag, mb_pred( ) (7.3.5.1) and sub_mb_pred( ) (7.3.5.2), coded_block_pattern, mb_qp_delta and
+# residual( ) (7.3.5.3, 7.3.5.3.1); and slice_data( )'s own syntax around it, mb_skip_run (7.3.4: h264_mbw_mb,
+# h264_mbw_end). The exact inverse of h264_mb_parse and h264_mb_skip (src/h264_mb.cyr) over the same two records: the
+# macroblock's (H264Mb, its fields as the parser leaves them) and the picture's coefficients (H264MbCoef).
 #
 # The syntax leaves no choice that the record does not hold: a macroblock record has one coding. So
-# `make conformance-h264`'s rewrite section, which parses every CAVLC I slice of the JVT corpus and writes each
+# `make conformance-h264`'s rewrite section, which parses every CAVLC I and P slice of the JVT corpus and writes each
 # macroblock back as it comes, must get the stream's own bits, and does (programs/h264-conformance.cyr, REWRITE mode).
 #
 # WHAT IT KEEPS FOR THE NEXT BLOCKS is what the parser keeps: TotalCoeff of every 4x4 block goes into the record as it
-# is written (+80, +96), because nC of a later block reads it (9.2.1); coded blocks' alone, the others 0.
+# is written (+80, +96), because nC of a later block reads it (9.2.1); coded blocks' alone, the others 0. And mvd_l0
+# (+144): a P record is given its motion vectors (h264_mv_set), and the writer takes each partition's prediction from
+# them (8.4.1.3), codes the difference and leaves it in the record.
 #
 # WHAT IT REFUSES (DR_ERR_BOUNDS, the writer's sticky error then set): a record whose syntax would read back as another:
 #   * an mb_type that does not match its kind, modes and coded_block_pattern;
@@ -18,14 +21,20 @@
 #   * an Intra_16x16 CodedBlockPatternLuma neither 0 nor 15;
 #   * a QP step past mb_qp_delta's range, or any where the macroblock codes no mb_qp_delta;
 #   * a coefficient in a block its coded_block_pattern leaves uncoded (the decoder would read 0 there, and reconstruct
-#     something else); a pcm sample past 8 bits; an address outside the picture.
-# The motion an inter macroblock would have (+136 on) is no part of an Intra one, and is not looked at. An inter
-# macroblock, and any macroblock of a CABAC slice, is DR_ERR_UNSUPPORTED (P macroblocks come with 0.9.5: roadmap.md).
+#     something else); a pcm sample past 8 bits; an address outside the picture;
+#   * of a P macroblock: a sub_mb_type past 3, or where no sub_mb_pred( ) is; a reference index past the slice's, not 0
+#     in a P_8x8ref0, not the same over its partition, or whose picture is not the one the record names; a motion vector
+#     not the same over its partition, or further from its prediction than mvd_l0 reaches; a quarter that does not
+#     predict from list 0 alone;
+#   * a P_Skip whose motion is not the one 8.4.1.1 infers, or that claims anything coded.
+# The motion an inter macroblock would have (+136 on) is no part of an Intra one, and is not looked at; nor is list 1's
+# in a P one. A B macroblock, and any macroblock of a CABAC slice, is DR_ERR_UNSUPPORTED.
 #
 # FLAT module (no includes) — wiring in src/main.cyr, after src/h264_mb.cyr and src/h264_cavlc.cyr. Every symbol
 # carries the h264_ family prefix (h264_mbw_*).
 #
-# Spec: ITU-T Rec. H.264 (06/2026) — 7.3.5, 7.3.5.1, 7.3.5.3, 7.3.5.3.1, 7.4.5 (Table 7-11), 8.3.1.1, 9.1.2, 9.2.1.
+# Spec: ITU-T Rec. H.264 (06/2026) — 7.3.4, 7.3.5, 7.3.5.1, 7.3.5.2, 7.3.5.3, 7.3.5.3.1, 7.4.5 (Tables 7-11, 7-13 and
+# 7-17), 8.3.1.1, 8.4.1.1, 8.4.1.3, 9.1, 9.1.2, 9.2.1.
 
 # The bits a block takes with the records as they stand: nC from its neighbours (9.2.1), written at bw (or only
 # measured, bw 0). The same block numbering as h264_mb_block's: ctxBlockCat `cat` 0 Intra16x16DCLevel, 1
@@ -249,4 +258,209 @@ fn h264_mbw_intra(p, bw, addr, slice, qp_pred): i64 {
     if (h264_mb_qp(mb) != qp_pred) { return h264_mbw_fail(bw); }
     dr_fill(mb + 80, 0, 24);
     return dr_bw_err(bw);
+}
+
+# ================================================================
+# P macroblocks (0.9.5)
+# ================================================================
+
+# ref_idx_l0 te(v) (9.1) against r = num_ref_idx_l0_active_minus1 (> 0): the bit inverted when r is 1, else ue(v).
+fn h264_mbw_te(bw, r, v): i64 {
+    if (r == 1) { return dr_bw_put_bit(bw, 1 - v); }
+    return dr_ue_write(bw, v);
+}
+
+# One partition of a P macroblock ( x, y, w, h luma samples; shape and part as h264_mv_pred's): its motion vector, the
+# same on each of its blocks, less its prediction (8-172, 8-173) at bw, and the pair into the record. *done (the blocks
+# before it, 6.4.11.7) gains it.
+fn h264_mbw_mvd(p, bw, addr, slice, mb, done, x, y, w, h, shape, part): i64 {
+    var mvp[16];   # 16 bytes: mvpL0 x, y
+    var blk = h264_blk_at(x, y);
+    var mv = load32(mb + H264_MB_MV + (blk * 4));
+    var all = h264_mv_blocks(x, y, w, h);
+    var k = 0;
+    while (k < 16) {
+        if (((all >> k) & 1) && (load32(mb + H264_MB_MV + (k * 4)) != mv)) { return h264_mbw_fail(bw); }
+        k = k + 1;
+    }
+    h264_mv_pred(p, addr, slice, load64(done), x, y, w, shape, part, h264_mb_ref(mb, blk >> 2), &mvp, 0);
+    var dx = h264_mb_mv(mb, blk, 0) - load64(&mvp);
+    var dy = h264_mb_mv(mb, blk, 1) - load64(&mvp + 8);
+    if ((dx < (0 - 32768)) || (dx > 32767) || (dy < (0 - 32768)) || (dy > 32767)) { return h264_mbw_fail(bw); }
+    dr_se_write(bw, dx);
+    dr_se_write(bw, dy);
+    var pair = (dx & 65535) | ((dy & 65535) << 16);
+    k = 0;
+    while (k < 16) {
+        if ((all >> k) & 1) { store32(mb + H264_MB_MVD + (k * 4), pair); }
+        k = k + 1;
+    }
+    store64(done, load64(done) | all);
+    return dr_bw_err(bw);
+}
+
+# 1 when every quarter of the record at mb predicts from list 0 alone, by a reference index the slice has, and names
+# the picture that index does (-1 in a slice parsed without a list: h264_mv_set).
+fn h264_mbw_refs_ok(p, mb): i64 {
+    if ((load32(mb + H264_MB_PRED) != 16843009) || (load32(mb + H264_MB_PFLAG) != 16843009)) { return 0; }   # 1 x 4
+    var refs = load64(p + H264_PIC_REFS);
+    var q = 0;
+    while (q < 4) {
+        var ref = h264_mb_ref(mb, q);
+        if (ref > load64(p + H264_PIC_NREF)) { return 0; }
+        var id = 0 - 1;
+        if (refs != 0) {
+            if (ref >= load64(p + H264_PIC_NREFS)) { return 0; }
+            id = load64(refs + (ref * H264_REF_ENT));
+        }
+        if (h264_mb_refpic(mb, q) != id) { return 0; }
+        q = q + 1;
+    }
+    return 1;
+}
+
+# mb_pred( ) (7.3.5.1) and sub_mb_pred( ) (7.3.5.2) of mb_type mbt (Table 7-13, 0..4): sub_mb_type, ref_idx_l0, then
+# the motion vector differences.
+fn h264_mbw_motion(p, bw, addr, slice, mb, mbt): i64 {
+    var r = load64(p + H264_PIC_NREF);
+    var refs = load32(mb + H264_MB_REF);       # a byte a quarter
+    var subs = load32(mb + H264_MB_SUB);
+    var done = 0;
+    var i = 0;
+    if (mbt <= 2) {
+        var r0 = refs & 255;                   # the first partition's, and the second's (quarter 2 or 1)
+        var r1 = r0;
+        if (mbt == 1) { r1 = (refs >> 16) & 255; }
+        if (mbt == 2) { r1 = (refs >> 8) & 255; }
+        var want = r0 * 16843009;
+        if (mbt == 1) { want = (r0 * 257) | ((r1 * 257) << 16); }
+        if (mbt == 2) { want = (r0 | (r1 << 8)) * 65537; }
+        if ((refs != want) || (subs != 0)) { return h264_mbw_fail(bw); }
+        if (r > 0) {
+            h264_mbw_te(bw, r, r0);
+            if (mbt != 0) { h264_mbw_te(bw, r, r1); }
+        }
+        if (mbt == 0) { return h264_mbw_mvd(p, bw, addr, slice, mb, &done, 0, 0, 16, 16, 0, 0); }
+        while (i < 2) {
+            if (mbt == 1) { h264_mbw_mvd(p, bw, addr, slice, mb, &done, 0, 8 * i, 16, 8, 1, i); }
+            if (mbt == 2) { h264_mbw_mvd(p, bw, addr, slice, mb, &done, 8 * i, 0, 8, 16, 2, i); }
+            i = i + 1;
+        }
+        return dr_bw_err(bw);
+    }
+    if ((subs & 0xFCFCFCFC) != 0) { return h264_mbw_fail(bw); }   # Table 7-17: 0..3
+    if ((mbt == 4) && (refs != 0)) { return h264_mbw_fail(bw); }   # P_8x8ref0: every index inferred 0
+    while (i < 4) { dr_ue_write(bw, h264_mb_sub(mb, i)); i = i + 1; }
+    i = 0;
+    while ((i < 4) && (r > 0) && (mbt == 3)) { h264_mbw_te(bw, r, h264_mb_ref(mb, i)); i = i + 1; }
+    i = 0;
+    while (i < 4) {
+        var sub = h264_mb_sub(mb, i);
+        var sw = 8 - ((sub >> 1) * 4);         # 8x8, 8x4, 4x8, 4x4
+        var sh = 8 - ((sub & 1) * 4);
+        var y = 0;
+        while (y < 8) {
+            var x = 0;
+            while (x < 8) {
+                h264_mbw_mvd(p, bw, addr, slice, mb, &done, ((i & 1) * 8) + x, ((i >> 1) * 8) + y, sw, sh, 0, 0);
+                x = x + sw;
+            }
+            y = y + sh;
+        }
+        i = i + 1;
+    }
+    return dr_bw_err(bw);
+}
+
+# macroblock_layer( ) of the P macroblock at `addr` (mb_type 0..4, Table 7-13) of slice `slice`, as h264_mbw_intra
+# writes an Intra one: from its record and the picture's coefficients, at QPY,PRED qp_pred; TotalCoeff and mvd_l0 into
+# the record. Returns as h264_mbw_intra does.
+fn h264_mbw_inter(p, bw, addr, slice, qp_pred): i64 {
+    if (dr_bw_err(bw) != DR_OK) { return dr_bw_err(bw); }
+    if ((addr < 0) || (addr >= (h264_pic_width(p) * h264_pic_height(p)))) { return h264_mbw_fail(bw); }
+    var mb = h264_pic_mb(p, addr);
+    if ((load64(p + H264_PIC_CABON) != 0) || (h264_mb_kind(mb) != H264_MB_P)) {
+        return dr_bw_set_err(bw, DR_ERR_UNSUPPORTED);
+    }
+    if (load64(p + H264_PIC_CLS) != H264_SLICE_P) { return h264_mbw_fail(bw); }
+    var mbt = h264_mb_type(mb);
+    var cl = h264_mb_cbp_luma(mb);
+    var cc = h264_mb_cbp_chroma(mb);
+    var t8 = h264_mb_t8(mb);
+    if ((mbt < 0) || (mbt > 4) || (t8 > 1)) { return h264_mbw_fail(bw); }
+    if ((cl < 0) || (cl > 15) || (cc < 0) || (cc > 2)) { return h264_mbw_fail(bw); }
+    if (h264_mbw_zero(mb + 48, 4) == 0) { return h264_mbw_fail(bw); }   # no Intra mode of any kind
+    if (h264_mbw_refs_ok(p, mb) == 0) { return h264_mbw_fail(bw); }
+    dr_ue_write(bw, mbt);
+    h264_mbw_motion(p, bw, addr, slice, mb, mbt);
+    var cbp = (cc * 16) + cl;
+    dr_ue_write(bw, h264_cavlc_cbp_code(cbp, 0));
+    if (h264_mb_t8_coded(p, mb)) {
+        dr_bw_put_bit(bw, t8);
+    } else {
+        if (t8 != 0) { return h264_mbw_fail(bw); }
+    }
+    if (cbp != 0) {
+        h264_mbw_qp_delta(bw, h264_mb_qp(mb), qp_pred);
+        return h264_mbw_residual(p, bw, addr, slice, mb, H264_MB_P);
+    }
+    if (h264_mb_qp(mb) != qp_pred) { return h264_mbw_fail(bw); }   # no mb_qp_delta: the QP stays
+    dr_fill(mb + 80, 0, 24);
+    return dr_bw_err(bw);
+}
+
+# 1 when the record at mb is the P_Skip the parser would infer at `addr` (h264_mb_skip): QPY,PRED, nothing coded, and
+# 8.4.1.1's motion from the neighbours.
+fn h264_mbw_skip_ok(p, addr, slice, mb, qp_pred): i64 {
+    if (load64(p + H264_PIC_CLS) != H264_SLICE_P) { return 0; }
+    var want[16];   # 16 bytes: mvL0 x, y
+    h264_mv_skip_pred(p, addr, slice, &want);
+    if ((h264_mbw_zero(mb + 16, 3) == 0) || (h264_mbw_zero(mb + 48, 7) == 0)) { return 0; }
+    if (h264_mb_qp(mb) != qp_pred) { return 0; }
+    var mv = (load64(&want) & 65535) | ((load64(&want + 8) & 65535) << 16);
+    mv = mv | (mv << 32);
+    var k = 0;
+    while (k < 64) {
+        if ((load64(mb + H264_MB_MVD + k) != 0) || (load64(mb + H264_MB_MV + k) != mv)) { return 0; }
+        k = k + 8;
+    }
+    if (load64(mb + H264_MB_REF) != 0) { return 0; }   # every ref_idx_l0, every sub_mb_type
+    var id = 0 - 1;
+    if (load64(p + H264_PIC_REFS) != 0) { id = load64(load64(p + H264_PIC_REFS)); }
+    k = 0;
+    while (k < 4) {
+        if (h264_mb_refpic(mb, k) != id) { return 0; }
+        k = k + 1;
+    }
+    return (load32(mb + H264_MB_PFLAG) == 16843009) && (h264_mb_t8(mb) == 0);
+}
+
+# ================================================================
+# slice_data( ) (7.3.4, CAVLC)
+# ================================================================
+
+# The macroblock at `addr` in its slice's data: *run counts the skipped ones before it (0 as the slice begins). A P_Skip
+# adds one; any other is written after mb_skip_run (an I slice has none), by its kind, and *run is 0 again.
+# h264_mbw_end ends the slice. Returns as h264_mbw_intra does.
+fn h264_mbw_mb(p, bw, addr, slice, qp_pred, run): i64 {
+    if (dr_bw_err(bw) != DR_OK) { return dr_bw_err(bw); }
+    if ((addr < 0) || (addr >= (h264_pic_width(p) * h264_pic_height(p)))) { return h264_mbw_fail(bw); }
+    var mb = h264_pic_mb(p, addr);
+    if (h264_mb_kind(mb) == H264_MB_P_SKIP) {
+        if (load64(p + H264_PIC_CABON) != 0) { return dr_bw_set_err(bw, DR_ERR_UNSUPPORTED); }
+        if (h264_mbw_skip_ok(p, addr, slice, mb, qp_pred) == 0) { return h264_mbw_fail(bw); }
+        store64(run, load64(run) + 1);
+        return DR_OK;
+    }
+    if (load64(p + H264_PIC_CLS) != H264_SLICE_I) { dr_ue_write(bw, load64(run)); }
+    store64(run, 0);
+    if (h264_mb_is_inter(mb)) { return h264_mbw_inter(p, bw, addr, slice, qp_pred); }
+    return h264_mbw_intra(p, bw, addr, slice, qp_pred);
+}
+
+# The end of a slice's data: the macroblocks skipped last, when there are any, and rbsp_slice_trailing_bits( ).
+fn h264_mbw_end(bw, run): i64 {
+    if (load64(run) > 0) { dr_ue_write(bw, load64(run)); }
+    store64(run, 0);
+    return h264_rbsp_trailing_write(bw);
 }

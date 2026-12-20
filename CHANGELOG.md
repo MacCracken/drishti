@@ -4,6 +4,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**Towards 0.9.5: inter frames others decode, measured against openh264's encoder.** Bites, newest first:
+
+- **Bite 1: the P macroblock writer, the exact inverse of the parser on the whole JVT corpus.** `src/h264_mbw.cyr` writes
+  P macroblocks (`h264_mbw_inter`: every type of Table 7-13 with its sub-macroblock types, reference indices and motion
+  vector differences) and the slice data around them (`h264_mbw_mb`, `h264_mbw_end`: `mb_skip_run`). A record is given
+  its motion vectors; the writer works out each partition's prediction (8.4.1.3), codes the difference and leaves it in
+  the record. It refuses a record that would read back as another: a partition whose blocks disagree, a reference index
+  the slice lacks or whose picture is not the one the record names, a difference past `mvd_l0`'s range, a P_Skip that is
+  not the one 8.4.1.1 infers.
+  - **Held by** the gate's `rewrite` section: all 8,817 CAVLC P slices drishti parses (52 vectors, 1.4 million
+    macroblocks: 258,717 skipped, 569,589 of 16x16, 228,819 of 16x8 and 8x16, 221,528 of 8x8, 124,753 Intra) come out
+    bit for bit, at the first run; their totals are pinned, by type. And by `tests/h264_mbw.tcyr` for what the corpus
+    lacks: 200 random pictures of mixed slices, and every field of each P type refused when it alone is wrong.
+  - 463 faults planted: 430 caught, after three more witnesses (a coded_block_pattern of 16 that is another's code, a
+    P_Skip record past the picture's end, neighbours that moved by one sample one way); the other 33 change nothing.
+
 ## [0.9.4] - 2026-12-19
 
 **H.264: drishti emits streams others decode.** Constrained Baseline intra pictures, every choice by rate and

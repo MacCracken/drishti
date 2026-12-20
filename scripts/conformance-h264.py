@@ -27,8 +27,8 @@ NINE SECTIONS (refs: see REFS_PORT below):
            trace and the only one for vectors that ship none.
   rewrite  every vector (0.9.4, the encode lane's writers): each SPS, PPS and
            slice header parsed, written back by drishti and compared with the
-           stream's own bits, and each macroblock of every CAVLC I slice in
-           scope likewise: see rewrite_case.
+           stream's own bits, and each macroblock of every CAVLC I and P slice
+           in scope likewise: see rewrite_case.
   decode   every vector: drishti's decoder against the reference YUV in the zip,
            held to the EXPECTATION its manifest line states (below).
   memory   the in-scope vectors of up to MEMORY_YUV bytes of output (every one
@@ -1108,7 +1108,7 @@ def refs_against_ffmpeg(v, port, ours, mine, ff):
 # The rewrite section (0.9.4): the writers of the encode lane (src/h264_hdrw.cyr, src/h264_mbw.cyr,
 # src/h264_cavlc.cyr) against streams other encoders wrote. The driver's REWRITE mode parses each SPS, PPS and slice
 # header, writes the record back and compares the bits with the stream's; then the same for each macroblock of every
-# CAVLC I slice drishti parses. Two things may differ, each where it is known to: a PPS whose scaling list ends early
+# CAVLC I and P (0.9.5) slice drishti parses. Two things may differ, each where it is known to: a PPS whose scaling list ends early
 # (the record does not say that it did: REWRITE_EQUIV, by vector), and a PPS with slice groups, which the writer
 # refuses (its vectors are out of scope for it). The whole section's totals are pinned, so units that quietly stop being
 # compared show.
@@ -1141,7 +1141,7 @@ def rewrite_bits(path, stream):
             rest == 0 or (len(r) > whole and (got[whole] ^ r[whole]) >> (8 - rest) == 0))
         if kind != 3 and bits != stop:
             ok = False
-        if (us[k][0] & 31) not in {1: (7,), 2: (8,), 3: (1, 5), 4: (1, 5)}[kind]:
+        if (us[k][0] & 31) not in {1: (7,), 2: (8,), 3: (1, 5), 4: (1, 5), 5: (1,)}[kind]:
             ok = False
         if ok:
             same[kind] = same.get(kind, 0) + 1
@@ -1152,7 +1152,9 @@ def rewrite_bits(path, stream):
 
 
 REWRITE_EQUIV = {'FRExt1_Panasonic_D': 3, 'FRExt2_Panasonic_C': 13, 'FRExt3_Panasonic_E': 7, 'FRExt4_Panasonic_B': 5}
-REWRITE_TOTALS = {'sps': 622, 'pps': 6490, 'headers': 29029, 'data': 638, 'mbs': 99579, 'fmo': 16}
+REWRITE_TOTALS = {'sps': 622, 'pps': 6490, 'headers': 29029, 'data': 638, 'mbs': 99579, 'fmo': 16, 'pdata': 8817,
+                  'skip': 258717, 'p16x16': 569589, 'p16x8': 108485, 'p8x16': 120334, 'p8x8': 129105,
+                  'p8x8ref0': 92423, 'pintra': 124753}
 
 
 def rewrite_case(v, wd, stream):
@@ -1160,10 +1162,11 @@ def rewrite_case(v, wd, stream):
     if r is None:
         return ('rewrite', v.name, 'REGRESSED', err)
     m = re.search(r'^SUMMARY sps=(\d+)/(\d+) pps=(\d+)/(\d+) headers=(\d+)/(\d+) data=(\d+)/(\d+) mbs=(\d+) equiv=(\d+) '
-                  r'fmo=(\d+) diff=(\d+)$', r.stdout, re.M)
+                  r'fmo=(\d+) diff=(\d+) pdata=(\d+)/(\d+) skip=(\d+) p16x16=(\d+) p16x8=(\d+) p8x16=(\d+) p8x8=(\d+) '
+                  r'p8x8ref0=(\d+) pintra=(\d+)$', r.stdout, re.M)
     if not m:
         return ('rewrite', v.name, 'REGRESSED', 'the driver printed no SUMMARY (exit %d)' % r.returncode)
-    sps, nsps, pps, npps, hd, nhd, da, nda, mbs, equiv, fmo, diff = [int(x) for x in m.groups()]
+    sps, nsps, pps, npps, hd, nhd, da, nda, mbs, equiv, fmo, diff, pd, npd, *pmbs = [int(x) for x in m.groups()]
     bad = [l for l in r.stdout.splitlines() if l.startswith('DIFF')]
     if diff or r.returncode != 0 or bad:
         return ('rewrite', v.name, 'REGRESSED', bad[0] if bad else 'exit %d, %d differ' % (r.returncode, diff))
@@ -1172,19 +1175,20 @@ def rewrite_case(v, wd, stream):
             equiv, REWRITE_EQUIV.get(v.name, 0)))
     if fmo and v.in_scope:
         return ('rewrite', v.name, 'REGRESSED', 'the writer refused %d parameter sets of an in-scope stream' % fmo)
-    if sps != nsps or pps + equiv + fmo != npps or hd != nhd or da != nda or nsps == 0 or nhd == 0:
+    if sps != nsps or pps + equiv + fmo != npps or hd != nhd or da != nda or pd != npd or nsps == 0 or nhd == 0:
         return ('rewrite', v.name, 'REGRESSED', 'counts do not add up: ' + m.group(0))
     same, n, inside, first = rewrite_bits(os.path.join(wd, 'build', 'h264-rewrite.bin'), stream)
     if first:
         return ('rewrite', v.name, 'REGRESSED', first)
-    if (same.get(1, 0), same.get(2, 0), same.get(3, 0), same.get(4, 0)) != (sps, pps, hd, da) or n.get(2, 0) != pps + equiv:
+    if tuple(same.get(k, 0) for k in range(1, 6)) != (sps, pps, hd, da, pd) or n.get(2, 0) != pps + equiv:
         return ('rewrite', v.name, 'REGRESSED', 'the driver counts %s identical, the bits it wrote are %s of %s' % (
-            (sps, pps, hd, da), same, n))
+            (sps, pps, hd, da, pd), same, n))
     if inside != (nsps, npps, nhd):
         return ('rewrite', v.name, 'REGRESSED', 'the stream holds %s SPS, PPS and slices, the driver saw %s' % (
             inside, (nsps, npps, nhd)))
-    return ('rewrite', v.name, 'MATCHED', 'sps=%d pps=%d headers=%d data=%d mbs=%d fmo=%d bit-identical%s' % (
-        nsps, npps, nhd, nda, mbs, fmo, ', %d PPS another coding' % equiv if equiv else ''))
+    return ('rewrite', v.name, 'MATCHED', 'sps=%d pps=%d headers=%d data=%d mbs=%d fmo=%d pdata=%d skip=%d p16x16=%d '
+            'p16x8=%d p8x16=%d p8x8=%d p8x8ref0=%d pintra=%d bit-identical%s' % (
+                nsps, npps, nhd, nda, mbs, fmo, npd, *pmbs, ', %d PPS another coding' % equiv if equiv else ''))
 
 
 def load_manifest():
