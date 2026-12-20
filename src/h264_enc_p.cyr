@@ -1,0 +1,674 @@
+# @public — drishti H.264/AVC encoder: P MACROBLOCKS (0.9.5). What src/h264_enc.cyr tries for a macroblock of a P
+# slice before its Intra choices: P_Skip, P_L0_16x16, and with H264ENC_DECIDE_PART 16x8, 8x16 and 8x8, each partition
+# with the vector and the reference a motion search finds it (src/h264_me.cyr). Which reference, and how a quarter of
+# 8x8 is cut (H264ENC_DECIDE_SUB), the searches' own costs decide; which type the macroblock is, the cost every choice
+# of the encoder has, the squared error of its samples and the bits the writer itself counts.
+#
+# A candidate is a record and a set of levels in the decoder's own layout (src/h264_mb.cyr), as an Intra one's is: its
+# motion set as a decoder keeps it (h264_mv_set), predicted by the decoder's own interpolation (h264_mc_luma,
+# h264_mc_chroma, unfiltered planes), so that the squared error is the one the picture will have before deblocking.
+#
+# THE RESIDUAL is decided piece by piece (h264_enc_p_luma, h264_enc_p_chroma), each piece by its own J = D * 256 +
+# lambda * R under the neighbours' counts as they stand: a 4x4 luma block keeps its levels or codes none; an 8x8 quarter
+# keeps its blocks or leaves coded_block_pattern; chroma codes its DC and AC, its DC alone, or nothing. Then the whole
+# macroblock is weighed with what was kept, and with nothing coded at all.
+#
+# THE BITS of a macroblock in a P slice are what it adds to the slice, mb_skip_run included (7.3.4): one that is not
+# skipped takes its macroblock_layer( ) and the 1 bit of the mb_skip_run of 0 that follows it; a skipped one, what ue(v)
+# grows by when the run before it does. (What follows may be skipped in turn, or nothing: neither is known yet.)
+#
+# FLAT module (no includes) — wiring in src/main.cyr, after src/h264_me.cyr and before src/h264_enc.cyr (whose record
+# and scratch it works in). Every symbol carries the h264_ family prefix (h264_enc_p_*).
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 7.3.4, 7.3.5, 8.4.1, 8.4.2.2, 8.5.12. The decisions are no part of the spec; they
+# are held to scripts/refs/h264_enc_ref.py, bit for bit.
+
+# The bits of ue(v).
+fn h264_enc_ue(v): i64 { return (2 * dr_floor_log2(v + 1)) + 1; }
+
+# ================================================================
+# Distortion over 16-bit predictions
+# ================================================================
+
+# The residual of a 4x4 block of u16 samples, x4[ i * 4 + j ] = src - pred (ss and ps bytes a row): its sum of squares.
+fn h264_enc_p_residual(src, ss, pred, ps, x4): i64 {
+    var end = x4 + 128;
+    var s = 0;
+    while (x4 < end) {
+        var v = load64(src);
+        var q = load64(pred);
+        var a = (v & 65535) - (q & 65535);
+        var b = ((v >> 16) & 65535) - ((q >> 16) & 65535);
+        var c = ((v >> 32) & 65535) - ((q >> 32) & 65535);
+        var d = (v >> 48) - (q >> 48);
+        store64(x4, a);
+        store64(x4 + 8, b);
+        store64(x4 + 16, c);
+        store64(x4 + 24, d);
+        s = s + (a * a) + (b * b) + (c * c) + (d * d);
+        src = src + ss;
+        pred = pred + ps;
+        x4 = x4 + 32;
+    }
+    return s;
+}
+# The squared error of the block reconstructed as Clip1( pred + r ).
+fn h264_enc_p_sse(src, ss, pred, ps, r): i64 {
+    var end = r + 128;
+    var s = 0;
+    while (r < end) {
+        var v = load64(src);
+        var q = load64(pred);
+        var a = (q & 65535) + load64(r);
+        var b = ((q >> 16) & 65535) + load64(r + 8);
+        var c = ((q >> 32) & 65535) + load64(r + 16);
+        var d = (q >> 48) + load64(r + 24);
+        if (((a | b | c | d) >> 8) != 0) {   # one of them outside 0 .. 255
+            a = dr_clip1(a, 8);
+            b = dr_clip1(b, 8);
+            c = dr_clip1(c, 8);
+            d = dr_clip1(d, 8);
+        }
+        a = a - (v & 65535);
+        b = b - ((v >> 16) & 65535);
+        c = c - ((v >> 32) & 65535);
+        d = d - (v >> 48);
+        s = s + (a * a) + (b * b) + (c * c) + (d * d);
+        src = src + ss;
+        pred = pred + ps;
+        r = r + 32;
+    }
+    return s;
+}
+
+# ================================================================
+# The prediction
+# ================================================================
+
+# The rectangle ( x, y, w, h ) of the macroblock at mb (luma samples), predicted as its 4x4 block there is, into the
+# scratch's H264ES_PY, _PCB and _PCR; `mx`, `my` the macroblock's place in the picture.
+fn h264_enc_p_part(e, p, mb, mx, my, x, y, w, h): i64 {
+    var s = load64(e + H264E_SCR);
+    var blk = h264_blk_at(x, y);
+    var ref = load64(load64(p + H264_PIC_REFS) + (h264_mb_ref(mb, blk >> 2) * H264_REF_ENT) + 8);
+    var pw = h264_pic_width(p) * 16;
+    var ph = h264_pic_height(p) * 16;
+    var vx = h264_mb_mv(mb, blk, 0);
+    var vy = h264_mb_mv(mb, blk, 1);
+    h264_mc_luma(ref, pw, ph, mx + x, my + y, w, h, vx, vy, s + H264ES_PY + (y * 32) + (x * 2), 32);
+    x = x >> 1;
+    y = y >> 1;
+    var at = s + H264ES_PCB + (y * 16) + (x * 2);
+    var c = 1;
+    while (c < 3) {
+        h264_mc_chroma(ref, c, pw >> 1, ph >> 1, (mx >> 1) + x, (my >> 1) + y, w >> 1, h >> 1, vx, vy, at, 16);
+        at = at + (H264ES_PCR - H264ES_PCB);
+        c = c + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# The residual
+# ================================================================
+
+# The luma residual of the macroblock over H264ES_PY, decided as above: its levels into the picture's coefficients,
+# CodedBlockPatternLuma and TotalCoeff into the record. Returns the squared error it leaves; *out_d0 what coding nothing
+# would.
+fn h264_enc_p_luma(e, p, addr, slice, mb, mx, my, qp, out_d0): i64 {
+    var s = load64(e + H264E_SCR);
+    var src = load64(e + H264E_SRC);
+    var ss = dr_frame_plane_stride(src, 0) * 2;
+    var from = dr_frame_plane_ptr(src, 0) + (my * ss) + (mx * 2);
+    var co = h264_pic_coef(p);
+    var flat = H264_RC_TAB + H264_RC_FLAT;
+    var x4 = s + H264ES_X;
+    var r = s + H264ES_R;
+    dr_fill(mb + 80, 0, 16);
+    var cl = 0;
+    var total = 0;
+    var bare = 0;
+    var q = 0;
+    while (q < 4) {
+        var dq = 0;      # the quarter's error as its blocks are decided, with nothing coded, and its bits
+        var d0q = 0;
+        var bits = 0;
+        var any = 0;
+        var blk = q * 4;
+        while (blk < ((q * 4) + 4)) {
+            var bx = h264_blk_x(blk);
+            var by = h264_blk_y(blk);
+            var at = from + (by * ss) + (bx * 2);
+            var pred = s + H264ES_PY + (by * 32) + (bx * 2);
+            var lev = co + (blk * 128);
+            var nc = h264_mb_nc(p, addr, blk, 0, slice);
+            var none = h264_cavlc_code_of(h264_cavlc_column(nc), 0) >> 20;
+            var d0 = h264_enc_p_residual(at, ss, pred, 32, x4);
+            var best_d = d0;
+            var best_bits = none;
+            var tc = 0;
+            h264_ftx4(x4, x4);
+            var nz = h264_fq4(x4, qp, H264ENC_ROUND_INTER, 0, lev);
+            if (nz != 0) {
+                var keep = h264_enc_fits(lev, qp, 0);
+                if (keep) {
+                    var b = h264_cavlc_block_write(0, nc, 0, 15, 16, lev, &tc);
+                    h264_rc_resid(lev, qp, 0, r, flat);
+                    var d = h264_enc_p_sse(at, ss, pred, 32, r);
+                    keep = h264_enc_cost(e, d, b) < h264_enc_cost(e, d0, none);
+                    if (keep) { best_d = d; best_bits = b; any = 1; }
+                }
+                if (keep == 0) { tc = 0; dr_fill(lev, 0, 128); }
+            }
+            store8(mb + 80 + blk, tc);
+            dq = dq + best_d;
+            d0q = d0q + d0;
+            bits = bits + best_bits;
+            blk = blk + 1;
+        }
+        if (any && (h264_enc_cost(e, dq, bits) < h264_enc_cost(e, d0q, 0))) {
+            cl = cl | (1 << q);
+        } else {
+            if (any) { dr_fill(co + (q * 512), 0, 512); }
+            store32(mb + 80 + (q * 4), 0);
+            dq = d0q;
+        }
+        total = total + dq;
+        bare = bare + d0q;
+        q = q + 1;
+    }
+    store64(mb + 24, cl);
+    store64(out_d0, bare);
+    return total;
+}
+
+# The bits the chroma levels in the picture's coefficients take under CodedBlockPatternChroma cc: the two DC blocks,
+# then the AC blocks at their nC. The record's chroma TotalCoeff are left as written (0 but for cc 2).
+fn h264_enc_chroma_levels(p, addr, slice, cc): i64 {
+    var mb = h264_pic_mb(p, addr);
+    var co = h264_pic_coef(p);
+    var bits = 0;
+    var tc = 0;
+    var c = 0;
+    store64(mb + 96, 0);
+    while ((c < 2) && (cc != 0)) {
+        bits = bits + h264_mbw_block(p, 0, addr, slice, 3, 0, c, 0, 3, 4, co + H264_COEF_CDC + (c * 32), &tc);
+        c = c + 1;
+    }
+    c = 0;
+    while ((c < 8) && (cc == 2)) {
+        var at = co + H264_COEF_CAC + (c * 128);
+        bits = bits + h264_mbw_block(p, 0, addr, slice, 4, c & 3, c >> 2, 0, 14, 15, at, &tc);
+        store8(mb + 96 + c, tc);
+        c = c + 1;
+    }
+    return bits;
+}
+
+# The chroma residual over H264ES_PCB and _PCR likewise: CodedBlockPatternChroma 2, 1 or 0, the least J (a tie to the
+# least coded).
+fn h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, out_d0): i64 {
+    var s = load64(e + H264E_SCR);
+    var src = load64(e + H264E_SRC);
+    var co = h264_pic_coef(p);
+    var flat = H264_RC_TAB + H264_RC_FLAT;
+    var qpc = h264_rc_qpc(qp, 0);
+    var lev = s + H264ES_LEV;
+    var d0 = 0;      # the squared error with nothing coded, the DC alone, all
+    var d1 = 0;
+    var d2 = 0;
+    var any_ac = 0;
+    var any_dc = 0;
+    var c = 0;
+    while (c < 2) {
+        var ss = dr_frame_plane_stride(src, 1 + c) * 2;
+        var from = dr_frame_plane_ptr(src, 1 + c) + ((my >> 1) * ss) + mx;
+        var base = s + H264ES_PCB + (c * (H264ES_PCR - H264ES_PCB));
+        var cdc = co + H264_COEF_CDC + (c * 32);
+        var b = 0;
+        while (b < 4) {
+            var top = (b >> 1) * 4;
+            var left = (b & 1) * 8;   # (bytes)
+            var w = s + H264ES_W;
+            d0 = d0 + h264_enc_p_residual(from + (top * ss) + left, ss, base + (top * 16) + left, 16, w);
+            h264_ftx4(w, w);
+            store64(s + H264ES_DC + (b * 8), load64(w));
+            any_ac = any_ac + h264_fq4(w, qpc, H264ENC_ROUND_INTER, 1, co + H264_COEF_CAC + (((c * 4) + b) * 128));
+            b = b + 1;
+        }
+        any_dc = any_dc + h264_fq_chroma_dc(s + H264ES_DC, qpc, H264ENC_ROUND_INTER, cdc);
+        h264_rc_chroma_dc(cdc, qpc, s + H264ES_DC, flat);
+        b = 0;
+        while (b < 4) {
+            var offy = (b >> 1) * 4;
+            var at = from + (offy * ss) + ((b & 1) * 8);
+            var pred = base + (offy * 16) + ((b & 1) * 8);
+            dr_fill(lev, 0, 128);
+            store64(lev, load64(s + H264ES_DC + (b * 8)));
+            h264_rc_resid(lev, qpc, 1, s + H264ES_R, flat);
+            d1 = d1 + h264_enc_p_sse(at, ss, pred, 16, s + H264ES_R);
+            dr_copy(lev + 8, co + H264_COEF_CAC + (((c * 4) + b) * 128), 120);
+            h264_rc_resid(lev, qpc, 1, s + H264ES_R, flat);
+            d2 = d2 + h264_enc_p_sse(at, ss, pred, 16, s + H264ES_R);
+            b = b + 1;
+        }
+        c = c + 1;
+    }
+    var cc = 0;
+    var d = d0;
+    var best = h264_enc_cost(e, d0, 0);
+    var j = 0;
+    if (any_dc != 0) {
+        j = h264_enc_cost(e, d1, h264_enc_chroma_levels(p, addr, slice, 1));
+        if (j < best) { best = j; cc = 1; d = d1; }
+    }
+    if (any_ac != 0) {
+        j = h264_enc_cost(e, d2, h264_enc_chroma_levels(p, addr, slice, 2));
+        if (j < best) { cc = 2; d = d2; }
+    }
+    if (cc != 2) {
+        store64(mb + 96, 0);
+        dr_fill(co + H264_COEF_CAC, 0, 1024);
+    }
+    if (cc == 0) { dr_fill(co + H264_COEF_CDC, 0, 64); }
+    store64(mb + 32, cc);
+    store64(out_d0, d0);
+    return d;
+}
+
+# ================================================================
+# The candidates
+# ================================================================
+
+# Keep the macroblock as its record and the picture's coefficients stand: the best so far.
+fn h264_enc_keep(e, mb, co): i64 {
+    var s = load64(e + H264E_SCR);
+    dr_copy(s + H264ES_KMB, mb, H264_MB_SIZE);
+    dr_copy(s + H264ES_KCO, co, H264_COEF_PCMY);
+    return 0;
+}
+# ... and back.
+fn h264_enc_unkeep(e, mb, co): i64 {
+    var s = load64(e + H264E_SCR);
+    dr_copy(mb, s + H264ES_KMB, H264_MB_SIZE);
+    dr_copy(co, s + H264ES_KCO, H264_COEF_PCMY);
+    return 0;
+}
+
+# A P macroblock's record begun at mb: mb_type mbt, nothing coded, every quarter from list 0.
+fn h264_enc_p_record(mb, mbt, qp): i64 {
+    dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb, 0 - 1);
+    store64(mb + 8, H264_MB_P);
+    store64(mb + 16, mbt);
+    store64(mb + 40, qp);
+    store32(mb + H264_MB_PRED, 16843009);
+    return 0;
+}
+
+# The bits macroblock_layer( ) of the P record at addr takes, or H264ENC_J_MAX when the writer refuses it or A.3.1 does
+# (more than 3200).
+fn h264_enc_p_bits(e, p, addr, slice, qp): i64 {
+    var bw = load64(e + H264E_TRY);
+    dr_bw_reset(bw);
+    if (h264_mbw_inter(p, bw, addr, slice, qp) != DR_OK) { return H264ENC_J_MAX; }
+    var n = dr_bw_bit_pos(bw);
+    if (n > H264ENC_MB_BITS_MAX) { return H264ENC_J_MAX; }
+    return n;
+}
+
+# Weigh the P record at addr, its motion set and predicted (H264ES_PY ...), against the best so far: its residual as
+# decided, then nothing coded. Returns the least J, kept when it is under `best`.
+fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best): i64 {
+    var co = h264_pic_coef(p);
+    var d0 = 0;
+    var d0c = 0;
+    dr_fill(co + H264_COEF_DC, 0, 128);
+    var d = h264_enc_p_luma(e, p, addr, slice, mb, mx, my, qp, &d0);
+    d = d + h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, &d0c);
+    var bits = 0;
+    if ((h264_mb_cbp_luma(mb) + h264_mb_cbp_chroma(mb)) != 0) {
+        bits = h264_enc_p_bits(e, p, addr, slice, qp);
+        if (bits != H264ENC_J_MAX) {
+            var j = h264_enc_cost(e, d, bits + 1);
+            if (j < best) { best = j; h264_enc_keep(e, mb, co); }
+        }
+    }
+    store64(mb + 24, 0);
+    store64(mb + 32, 0);
+    bits = h264_enc_p_bits(e, p, addr, slice, qp);
+    if (bits != H264ENC_J_MAX) {
+        var j0 = h264_enc_cost(e, d0 + d0c, bits + 1);
+        if (j0 < best) { best = j0; h264_enc_keep(e, mb, co); }
+    }
+    return best;
+}
+
+# ================================================================
+# Motion
+# ================================================================
+
+# The bits of ref_idx_l0 ref in this slice (te(v), 9.1; none where it has one reference).
+fn h264_enc_p_refbits(p, ref): i64 {
+    var r = load64(p + H264_PIC_NREF);
+    if (r < 2) { return r; }
+    return h264_enc_ue(ref);
+}
+
+# How many motion vectors the macroblock at hand may have: at level 3.1 and up two macroblocks one after another have 16
+# at most (A.3.1 m; the last macroblock had H264E_MVS, whichever picture it was in), and one is always left for the
+# next, which a P_Skip has too; below, a macroblock's own 16 is the limit.
+fn h264_enc_p_budget(e): i64 {
+    if (load64(e + H264E_LEVEL) < 31) { return 16; }
+    var n = 16 - load64(e + H264E_MVS);
+    if (n > 15) { return 15; }
+    return n;
+}
+# The motion vectors of the macroblock at mb (8.4.1's MvCnt): a P_Skip's one, one a partition, none of an Intra one.
+fn h264_enc_p_count(mb): i64 {
+    if (h264_mb_kind(mb) == H264_MB_P_SKIP) { return 1; }
+    if (h264_mb_kind(mb) != H264_MB_P) { return 0; }
+    var t = h264_mb_type(mb);
+    if (t == 0) { return 1; }
+    if (t < 3) { return 2; }
+    var n = 0;
+    var q = 0;
+    while (q < 4) {
+        var sub = h264_mb_sub(mb, q);
+        n = n + 1 + (sub > 0) + (2 * (sub == 3));
+        q = q + 1;
+    }
+    return n;
+}
+
+# The vectors a search of the whole macroblock at addr starts from, besides its prediction: its neighbours' (A, B, then
+# C or, without it, D), and those the last picture had here, to the right and below (its records are still there, a
+# macroblock's until it is coded again). The search takes them whatever reference they were for.
+fn h264_enc_p_hints(e, p, addr, slice, m): i64 {
+    var nb[24];   # 24 bytes: refIdx, mv x, y
+    store64(m + H264_ME_NB, 0);
+    if (h264_mv_nb(p, addr, slice, 0, 0 - 1, 0, &nb, 0) && (load64(&nb) >= 0)) {
+        h264_me_hint(m, load64(&nb + 8), load64(&nb + 16));
+    }
+    if (h264_mv_nb(p, addr, slice, 0, 0, 0 - 1, &nb, 0) && (load64(&nb) >= 0)) {
+        h264_me_hint(m, load64(&nb + 8), load64(&nb + 16));
+    }
+    if (h264_mv_nb(p, addr, slice, 0, 16, 0 - 1, &nb, 0) == 0) { h264_mv_nb(p, addr, slice, 0, 0 - 1, 0 - 1, &nb, 0); }
+    if (load64(&nb) >= 0) { h264_me_hint(m, load64(&nb + 8), load64(&nb + 16)); }
+    var w = h264_pic_width(p);
+    var k = 0;
+    while (k < 3) {
+        var at = addr;
+        if (k == 1) { at = addr + 1; }
+        if (k == 2) { at = addr + w; }
+        if ((at < (w * h264_pic_height(p))) && ((k != 1) || ((at % w) != 0))) {
+            var was = h264_pic_mb(p, at);
+            if (h264_mb_is_inter(was)) { h264_me_hint(m, h264_mb_mv(was, 0, 0), h264_mb_mv(was, 0, 1)); }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Search the rectangle ( x, y, w, h ) of the macroblock at addr, whose blocks in `done` have their vectors, from
+# reference ref: h264_me_search's cost, its vector in the H264Me, the prediction 8.4.1.3's (shape and part as
+# h264_mv_pred's).
+fn h264_enc_p_search(e, p, addr, slice, done, x, y, w, h, shape, part, ref): i64 {
+    var m = load64(e + H264E_ME);
+    var src = load64(e + H264E_SRC);
+    var pw = h264_pic_width(p);
+    var mx = (addr % pw) * 16;
+    var my = (addr / pw) * 16;
+    var ss = dr_frame_plane_stride(src, 0) * 2;
+    store64(m + H264_ME_CUR, dr_frame_plane_ptr(src, 0) + ((my + y) * ss) + ((mx + x) * 2));
+    store64(m + H264_ME_CS, ss);
+    store64(m + H264_ME_REF, load64(load64(e + H264E_REFS) + (ref * H264ER_SIZE) + H264ER_PLANES));
+    store64(m + H264_ME_X, mx + x);
+    store64(m + H264_ME_Y, my + y);
+    store64(m + H264_ME_W, w);
+    store64(m + H264_ME_H, h);
+    h264_mv_pred(p, addr, slice, done, x, y, w, shape, part, ref, m + H264_ME_PX, 0);
+    return h264_me_search(m);
+}
+
+# The best vector and reference of a partition: every reference held searched, its index's bits with the vector's, the
+# first of the cheapest set in the record at mb. The whole macroblock (w and h 16) starts from the hints the H264Me
+# holds, and from the second reference on from the first one's vector, as much longer as that reference is older; it
+# leaves each reference's vector at H264ES_V16, which any other partition starts from. Returns the cost.
+fn h264_enc_p_part_search(e, p, addr, slice, mb, done, x, y, w, h, shape, part): i64 {
+    var m = load64(e + H264E_ME);
+    var v16 = load64(e + H264E_SCR) + H264ES_V16;
+    var whole = (w + h) == 32;
+    var hints = load64(m + H264_ME_NB);
+    var best = H264ENC_J_MAX;
+    var ref = 0;
+    var vx = 0;
+    var vy = 0;
+    var r = 0;
+    while (r < load64(e + H264E_HELD)) {
+        if (whole) {
+            store64(m + H264_ME_NB, hints);
+            if (r > 0) { h264_me_hint(m, load64(v16) * (r + 1), load64(v16 + 8) * (r + 1)); }
+        } else {
+            store64(m + H264_ME_NB, 0);
+            h264_me_hint(m, load64(v16 + (r * 16)), load64(v16 + (r * 16) + 8));
+        }
+        var j = h264_enc_p_search(e, p, addr, slice, done, x, y, w, h, shape, part, r);
+        j = j + (load64(e + H264E_LAMM) * h264_enc_p_refbits(p, r));
+        if (whole) {
+            store64(v16 + (r * 16), load64(m + H264_ME_BX));
+            store64(v16 + (r * 16) + 8, load64(m + H264_ME_BY));
+        }
+        if (j < best) {
+            best = j;
+            ref = r;
+            vx = load64(m + H264_ME_BX);
+            vy = load64(m + H264_ME_BY);
+        }
+        r = r + 1;
+    }
+    h264_mv_set(p, mb, x, y, w, h, ref, vx, vy, 0);   # (the window lies within every vector a record holds)
+    return best;
+}
+
+# 1 when the 8x8 quarter q of the record at mb, cut as sub_mb_type `sub`, reads no more of the reference than
+# MaxSubMbRectSize allows (A.3.3 f, Table A-3: 576 up to level 3, no limit past it).
+fn h264_enc_p_rect_ok(e, mb, q, sub): i64 {
+    if (load64(e + H264E_LEVEL) > 30) { return 1; }
+    var x0 = 1 << 30;
+    var x1 = 0 - x0;
+    var y0 = x0;
+    var y1 = x1;
+    var sw = 8 - ((sub >> 1) * 4);   # the partition each 4x4 block lies in: its width and height
+    var sh = 8 - ((sub & 1) * 4);
+    var k = 0;
+    while (k < 4) {
+        var bx = (k & 1) * 4;
+        var by = (k >> 1) * 4;
+        if (((bx % sw) == 0) && ((by % sh) == 0)) {   # (each partition once, by its first block)
+            var ix = bx + (h264_mb_mv(mb, (q * 4) + k, 0) >>> 2);
+            var iy = by + (h264_mb_mv(mb, (q * 4) + k, 1) >>> 2);
+            if (ix < x0) { x0 = ix; }
+            if (iy < y0) { y0 = iy; }
+            if ((ix + sw - 1) > x1) { x1 = ix + sw - 1; }
+            if ((iy + sh - 1) > y1) { y1 = iy + sh - 1; }
+        }
+        k = k + 1;
+    }
+    return (((x1 - x0) + 6) * ((y1 - y0) + 6)) <= 576;
+}
+
+# The 8x8 quarter q of a P_8x8 macroblock: P_L0_8x8 from its best reference, then, from that one, 8x4, 4x8 and 4x4
+# (H264ENC_DECIDE_SUB; those of no more than `left` vectors, and that the level lets read what they read), each
+# partition searched from the 8x8's vector; the first of the cheapest by the searches' costs and sub_mb_type's bits
+# stays in the record.
+fn h264_enc_p_quarter(e, p, addr, slice, mb, done, q, left): i64 {
+    var m = load64(e + H264E_ME);
+    var lam = load64(e + H264E_LAMM);
+    var x = (q & 1) * 8;
+    var y = (q >> 1) * 8;
+    var at = mb + H264_MB_MV + (q * 16);   # the quarter's four vectors
+    var best = h264_enc_p_part_search(e, p, addr, slice, mb, done, x, y, 8, 8, 0, 0) + lam;   # ue( 0 ): 1 bit
+    var kind = 0;
+    if ((load64(e + H264E_DECIDE) & H264ENC_DECIDE_SUB) == 0) { return 0; }
+    var v0 = load64(at);                   # the best cut's
+    var v1 = load64(at + 8);
+    var ref = h264_mb_ref(mb, q);
+    var vx = h264_mb_mv(mb, q * 4, 0);
+    var vy = h264_mb_mv(mb, q * 4, 1);
+    var sub = 1;
+    while (sub < 4) {
+        var sw = 8 - ((sub >> 1) * 4);
+        var sh = 8 - ((sub & 1) * 4);
+        if ((64 / (sw * sh)) <= left) {
+            var j = lam * (h264_enc_ue(sub) + h264_enc_p_refbits(p, ref));
+            var now = done;
+            var oy = 0;
+            while (oy < 8) {
+                var ox = 0;
+                while (ox < 8) {
+                    store64(m + H264_ME_NB, 0);
+                    h264_me_hint(m, vx, vy);
+                    j = j + h264_enc_p_search(e, p, addr, slice, now, x + ox, y + oy, sw, sh, 0, 0, ref);
+                    h264_mv_set(p, mb, x + ox, y + oy, sw, sh, ref, load64(m + H264_ME_BX), load64(m + H264_ME_BY), 0);
+                    now = now | h264_mv_blocks(x + ox, y + oy, sw, sh);
+                    ox = ox + sw;
+                }
+                oy = oy + sh;
+            }
+            if ((j < best) && h264_enc_p_rect_ok(e, mb, q, sub)) {
+                best = j;
+                kind = sub;
+                v0 = load64(at);
+                v1 = load64(at + 8);
+            }
+        }
+        sub = sub + 1;
+    }
+    store64(at, v0);
+    store64(at + 8, v1);
+    store8(mb + H264_MB_SUB + q, kind);
+    return 0;
+}
+
+# The record's motion for mb_type mbt: 0 P_L0_16x16, 1 P_L0_L0_16x8, 2 P_L0_L0_8x16, 3 P_8x8 (which becomes P_8x8ref0
+# where the slice has several references and every quarter takes the first: its indices need no bits). 1, or 0 for a
+# type of more vectors than `budget`.
+fn h264_enc_p_motion(e, p, addr, slice, mb, mbt, qp, budget): i64 {
+    if (((mbt > 0) && (budget < 2)) || ((mbt == 3) && (budget < 4))) { return 0; }
+    h264_enc_p_record(mb, mbt, qp);
+    if (mbt == 0) { h264_enc_p_part_search(e, p, addr, slice, mb, 0, 0, 0, 16, 16, 0, 0); }
+    if (mbt == 1) {
+        h264_enc_p_part_search(e, p, addr, slice, mb, 0, 0, 0, 16, 8, 1, 0);
+        h264_enc_p_part_search(e, p, addr, slice, mb, h264_mv_blocks(0, 0, 16, 8), 0, 8, 16, 8, 1, 1);
+    }
+    if (mbt == 2) {
+        h264_enc_p_part_search(e, p, addr, slice, mb, 0, 0, 0, 8, 16, 2, 0);
+        h264_enc_p_part_search(e, p, addr, slice, mb, h264_mv_blocks(0, 0, 8, 16), 8, 0, 8, 16, 2, 1);
+    }
+    var done = 0;
+    var q = 0;
+    while ((mbt == 3) && (q < 4)) {
+        # (a quarter may have what leaves each one after it a vector)
+        h264_enc_p_quarter(e, p, addr, slice, mb, done, q, budget - (3 - q));
+        budget = budget - 1 - (h264_mb_sub(mb, q) > 0) - (2 * (h264_mb_sub(mb, q) == 3));
+        done = done | (15 << (q * 4));
+        q = q + 1;
+    }
+    if ((mbt == 3) && (load64(p + H264_PIC_NREF) > 0) && (load32(mb + H264_MB_REF) == 0)) { store64(mb + 16, 4); }
+    return 1;
+}
+
+# The whole macroblock predicted, partition by partition, as the record at mb moves it.
+fn h264_enc_p_predict(e, p, mb, mx, my): i64 {
+    var t = h264_mb_type(mb);
+    if (t == 0) { return h264_enc_p_part(e, p, mb, mx, my, 0, 0, 16, 16); }
+    if (t == 1) {
+        h264_enc_p_part(e, p, mb, mx, my, 0, 0, 16, 8);
+        return h264_enc_p_part(e, p, mb, mx, my, 0, 8, 16, 8);
+    }
+    if (t == 2) {
+        h264_enc_p_part(e, p, mb, mx, my, 0, 0, 8, 16);
+        return h264_enc_p_part(e, p, mb, mx, my, 8, 0, 8, 16);
+    }
+    var q = 0;
+    while (q < 4) {
+        var sw = 8 - ((h264_mb_sub(mb, q) >> 1) * 4);
+        var sh = 8 - ((h264_mb_sub(mb, q) & 1) * 4);
+        var y = 0;
+        while (y < 8) {
+            var x = 0;
+            while (x < 8) {
+                h264_enc_p_part(e, p, mb, mx, my, ((q & 1) * 8) + x, ((q >> 1) * 8) + y, sw, sh);
+                x = x + sw;
+            }
+            y = y + sh;
+        }
+        q = q + 1;
+    }
+    return 0;
+}
+
+# P_Skip and the P types of the macroblock at addr, weighed in that order: the best one's cost, its record and levels
+# kept (h264_enc_keep). The record at addr is still the last picture's as this begins (h264_enc_p_hints).
+fn h264_enc_p_mb(e, p, addr, slice, qp, run): i64 {
+    var mb = h264_pic_mb(p, addr);
+    var co = h264_pic_coef(p);
+    var m = load64(e + H264E_ME);
+    var w = h264_pic_width(p);
+    var mx = (addr % w) * 16;
+    var my = (addr / w) * 16;
+    var best = H264ENC_J_MAX;
+    h264_enc_p_hints(e, p, addr, slice, m);
+    h264_me_window(m, mx, my, w * 16, h264_pic_height(p) * 16, h264_enc_vmv(load64(e + H264E_LEVEL)));
+    store64(m + H264_ME_LAM, load64(e + H264E_LAMM));
+    # P_Skip
+    h264_enc_p_record(mb, 0, qp);
+    store64(mb + 8, H264_MB_P_SKIP);
+    store32(mb + H264_MB_PRED, 0);
+    if (h264_mv_skip(p, addr, slice, mb) == DR_OK) {
+        h264_enc_p_part(e, p, mb, mx, my, 0, 0, 16, 16);
+        best = h264_enc_cost(e, h264_enc_p_error(e, mx, my), h264_enc_ue(run + 1) - h264_enc_ue(run));
+        h264_enc_keep(e, mb, co);
+    }
+    var budget = h264_enc_p_budget(e);
+    var last = 0;
+    if ((load64(e + H264E_DECIDE) & H264ENC_DECIDE_PART) != 0) { last = 3; }
+    var mbt = 0;
+    while (mbt <= last) {
+        if (h264_enc_p_motion(e, p, addr, slice, mb, mbt, qp, budget)) {
+            h264_enc_p_predict(e, p, mb, mx, my);
+            best = h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best);
+        }
+        mbt = mbt + 1;
+    }
+    return best;
+}
+
+# The squared error of the whole prediction (H264ES_PY, _PCB, _PCR) of the macroblock at ( mx, my ).
+fn h264_enc_p_error(e, mx, my): i64 {
+    var s = load64(e + H264E_SCR);
+    var src = load64(e + H264E_SRC);
+    var sum = 0;
+    var c = 0;
+    var pred = s + H264ES_PY;
+    while (c < 3) {
+        var sc = c > 0;
+        var ss = dr_frame_plane_stride(src, c) * 2;
+        var from = dr_frame_plane_ptr(src, c) + ((my >> sc) * ss) + ((mx >> sc) * 2);
+        var n = 16 >> sc;
+        var y = 0;
+        while (y < n) {
+            var x = 0;
+            while (x < n) {
+                sum = sum + h264_enc_p_residual(from + (y * ss) + (x * 2), ss, pred + (y * n * 2) + (x * 2), n * 2,
+                  s + H264ES_X);
+                x = x + 4;
+            }
+            y = y + 4;
+        }
+        pred = pred + (n * n * 2);
+        c = c + 1;
+    }
+    return sum;
+}

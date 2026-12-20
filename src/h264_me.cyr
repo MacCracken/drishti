@@ -1,0 +1,506 @@
+# @public — drishti H.264/AVC: MOTION ESTIMATION (0.9.5, the encode lane): the motion vector of a luma block against
+# one reference picture. The encoder (src/h264_enc.cyr, src/h264_enc_p.cyr) drives it, partition by partition.
+#
+# THE REFERENCE, FILTERED ONCE. A quarter sample is an integer sample, a half sample, or the average of two of them
+# (8.4.2.2.1, Table 8-12), and there are three kinds of half samples: b (right of an integer sample), h (below one), j
+# (between four). So a reference picture is kept as four planes, G (the picture itself), b, h and j, each filtered once
+# for the whole picture by the decoder's own filters (src/h264_inter.cyr), and a candidate costs a comparison, or an
+# average and a comparison. The planes reach past the picture: the integer samples are repeated H264_ME_PAD to each side
+# as 8-239 and 8-240 clamp them, and the half samples are worked out H264_ME_OUT to each side. tests/h264_me.tcyr holds
+# every fraction, inside the picture and past each edge, to h264_mc_luma's.
+#
+# WHERE A VECTOR MAY POINT (h264_me_window): the macroblock it moves lies no more than H264_ME_OUT samples outside the
+# picture (less a quarter at the far ends), where nothing but repeated edge samples is left to find; and within the
+# level's range (A.3.1 k and l), which the caller gives.
+#
+# THE SEARCH (h264_me_search), each step keeping the best so far, a later candidate only when it costs strictly less:
+#   1. whole samples, by SAD: the vector predicted (rounded), no motion, then the vectors the caller hands over
+#      (its neighbours');
+#   2. a hexagon of six points around the best, ( +-2, 0 ) and ( +-1, +-2 ), moved to its best point until none is
+#      better, at most H264_ME_HEX times; then the eight whole samples around it;
+#   3. by SATD: the best whole sample, the eight half samples around it, the eight quarter samples around the best of
+#      those; each ring again around its new centre while it moved, at most H264_ME_SUB times.
+# The cost is the distortion * 256 + lambda * the bits of the motion vector difference (two se(v)); lambda weighs a bit
+# against a sum of ABSOLUTE differences, so it is about the root of the one that weighs it against squared errors
+# (src/h264_enc.cyr).
+#
+# FLAT module (no includes) — wiring in src/main.cyr, after src/h264_inter.cyr. Every symbol carries the h264_ family
+# prefix (h264_me_*).
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 8.4.2.2.1, Table 8-12, 9.1.1 (se(v)), A.3.1. The search is no part of the spec.
+# Its known answers are scripts/refs/h264_enc_ref.py's, which searches the same way over a spec-literal interpolation.
+
+enum H264MeConst {
+    H264_ME_PAD = 32;       # whole samples kept past each edge of the picture
+    H264_ME_OUT = 24;       # half samples kept past each edge, and how far outside a macroblock may be moved
+    H264_ME_HEX = 16;       # the hexagon's moves at most
+    H264_ME_SUB = 2;        # the half and the quarter sample rings, each at most so many times
+    H264_ME_SEN = 4096;     # se(v)'s codeNums whose length is kept in a table
+    H264_ME_J_MAX = 4611686018427387904;   # 2^62: no candidate yet
+    H264_ME_FAR = 1073741824;              # 2^30: a centre no ring is near
+    H264_ME_BIAS = 0x0400040004000400;     # 1024 in each lane: more than half the magnitude a 4-sample sum reaches
+    H264_ME_100 = 0x0100010001000100;
+    H264_ME_L32 = 0x00000000FFFFFFFF;
+    H264_ME_H32 = 0xFFFFFFFF00000000;
+}
+
+# H264MeRef (H264_MER_SIZE bytes, kept): one reference picture's four planes
+enum H264MeRefOff {
+    H264_MER_BUF = 0;       # the buffer, and its bytes
+    H264_MER_CAP = 8;
+    H264_MER_SS  = 16;      # bytes a row (every plane's)
+    H264_MER_PB  = 24;      # bytes a plane
+    H264_MER_G   = 32;      # the address of sample ( 0, 0 ) of G; b, h and j are 1, 2 and 3 planes on
+    H264_MER_ID  = 40;      # the picture they were made from (the caller's number; -1: none yet)
+    H264_MER_SIZE = 48;
+}
+
+# H264Me (H264_ME_SIZE bytes, kept): one search
+enum H264MeOff {
+    H264_ME_CUR = 0;        # the source block's address and bytes a row
+    H264_ME_CS  = 8;
+    H264_ME_REF = 16;       # the H264MeRef
+    H264_ME_X   = 24;       # the block: its place in the picture, its size (luma samples)
+    H264_ME_Y   = 32;
+    H264_ME_W   = 40;
+    H264_ME_H   = 48;
+    H264_ME_PX  = 56;       # the predicted motion vector (quarter samples)
+    H264_ME_PY  = 64;
+    H264_ME_LX  = 72;       # what a vector may be: LX .. HX, LY .. HY (quarter samples)
+    H264_ME_HX  = 80;
+    H264_ME_LY  = 88;
+    H264_ME_HY  = 96;
+    H264_ME_LAM = 104;      # lambda, 1/256 of an absolute difference a bit
+    H264_ME_BX  = 112;      # the best vector (whole samples in steps 1 and 2, quarter samples from step 3 on), its cost
+    H264_ME_BY  = 120;
+    H264_ME_BC  = 128;
+    H264_ME_NB  = 136;      # the vectors handed over: how many, then x, y of each (quarter samples)
+    H264_ME_NBV = 144;
+    H264_ME_AVG = 400;      # 16 x 16 u16: a quarter sample's average
+    H264_ME_SIZE = 912;
+    H264_ME_NBMAX = 16;
+}
+
+var H264_ME_SE = 0;         # the length of ue(v) for codeNum 0 .. H264_ME_SEN - 1 (bytes)
+
+fn h264_me_init(): i64 {
+    if (h264_mc_init() != DR_OK) { return DR_ERR_OOM; }
+    if (H264_ME_SE != 0) { return DR_OK; }
+    var t = dr_alloc_keep(H264_ME_SEN);
+    if (t == 0) { return DR_ERR_OOM; }
+    var k = 0;
+    while (k < H264_ME_SEN) { store8(t + k, (2 * dr_floor_log2(k + 1)) + 1); k = k + 1; }
+    H264_ME_SE = t;
+    return DR_OK;
+}
+
+# The bits of se(v) (9.1.1: codeNum 2 |v| - ( v > 0 ), ue(v)).
+fn h264_me_se(v): i64 {
+    var k = 0 - (2 * v);
+    if (v > 0) { k = (2 * v) - 1; }
+    if (k < H264_ME_SEN) { return load8(H264_ME_SE + k); }
+    return (2 * dr_floor_log2(k + 1)) + 1;
+}
+
+# ================================================================
+# The reference's planes
+# ================================================================
+
+fn h264_me_ref_new(): i64 {
+    var r = dr_alloc_keep(H264_MER_SIZE);
+    if (r == 0) { return 0; }
+    dr_fill(r, 0, H264_MER_SIZE);
+    store64(r + H264_MER_ID, 0 - 1);
+    return r;
+}
+
+# One row of w samples at src, repeated H264_ME_PAD to each side, around dst (whole words: w is a multiple of 4).
+fn h264_me_row(src, dst, w): i64 {
+    var left = load16(src) * H264_MC_ONE;
+    var right = load16(src + (w * 2) - 2) * H264_MC_ONE;
+    var k = 8;
+    while (k <= (H264_ME_PAD * 2)) {
+        store64(dst - k, left);
+        store64(dst + (w * 2) + k - 8, right);
+        k = k + 8;
+    }
+    dr_copy(dst, src, w * 2);
+    return 0;
+}
+
+# Make r the planes of frame f's luma, w x h samples (whole macroblocks), as picture `id`. DR_OK, or DR_ERR_OOM leaving
+# r without a picture.
+fn h264_me_ref_build(r, f, w, h, id): i64 {
+    store64(r + H264_MER_ID, 0 - 1);
+    var ss = (w + (2 * H264_ME_PAD)) * 2;
+    var pb = ss * (h + (2 * H264_ME_PAD));
+    if (load64(r + H264_MER_CAP) < (4 * pb)) {
+        var buf = dr_alloc_keep(4 * pb);
+        if (buf == 0) { return DR_ERR_OOM; }
+        store64(r + H264_MER_BUF, buf);
+        store64(r + H264_MER_CAP, 4 * pb);
+    }
+    var g = load64(r + H264_MER_BUF) + (H264_ME_PAD * ss) + (H264_ME_PAD * 2);
+    store64(r + H264_MER_SS, ss);
+    store64(r + H264_MER_PB, pb);
+    store64(r + H264_MER_G, g);
+    var fs = dr_frame_plane_stride(f, 0) * 2;
+    var src = dr_frame_plane_ptr(f, 0);
+    var y = 0 - H264_ME_PAD;
+    while (y < (h + H264_ME_PAD)) {
+        h264_me_row(src + (h264_db_clip3(0, h - 1, y) * fs), g + (y * ss), w);
+        y = y + 1;
+    }
+    # from H264_ME_OUT outside: the filters read 2 samples before and 3 past (and whole words), all within the padding
+    var from = g - (H264_ME_OUT * ss) - (H264_ME_OUT * 2);
+    var cols = w + (2 * H264_ME_OUT);
+    var rows = h + (2 * H264_ME_OUT);
+    h264_mc_h(from, ss, from + pb, ss, cols, rows);
+    h264_mc_v(from, ss, from + (2 * pb), ss, cols, rows);
+    var x = 0;
+    while (x < cols) {   # (j's intermediates are kept for 16 columns at a time)
+        h264_mc_j(from + (x * 2), ss, from + (3 * pb) + (x * 2), ss, 16, rows);
+        x = x + 16;
+    }
+    store64(r + H264_MER_ID, id);
+    return DR_OK;
+}
+
+# The w x h samples at ( xq, yq ) quarter samples in r's picture: their address, the bytes a row at *out_ss; averaged
+# into avg (32 bytes a row) where they are the average of two planes'.
+fn h264_me_at(r, xq, yq, w, h, avg, out_ss): i64 {
+    var ss = load64(r + H264_MER_SS);
+    var pb = load64(r + H264_MER_PB);
+    var xf = xq & 3;
+    var yf = yq & 3;
+    var g = load64(r + H264_MER_G) + ((yq >>> 2) * ss) + ((xq >>> 2) * 2);
+    store64(out_ss, ss);
+    if (((xf | yf) & 1) == 0) { return g + (((xf >> 1) + yf) * pb); }   # G, b, h, j
+    # Table 8-12: xFracL 3 takes the sample, or the m, of the column right, yFracL 3 the sample, or the s, of the row
+    # below
+    var right = g + (2 * (xf == 3));
+    var below = g + (ss * (yf == 3));
+    var one = 0;
+    var two = 0;
+    if (yf == 0) {
+        one = right;                           # a, c: G and b
+        two = g + pb;
+    } else {
+        if (xf == 0) {
+            one = below;                       # d, n: G and h
+            two = g + (2 * pb);
+        } else {
+            one = below + pb;                  # e, g, p, r: b or s, h or m
+            two = right + (2 * pb);
+            if (xf == 2) { two = g + (3 * pb); }   # f, q: b or s, and j
+            if (yf == 2) { one = g + (3 * pb); }   # i, k: j, and h or m
+        }
+    }
+    var y = 0;
+    var to = avg;
+    var n = w * 2;
+    while (y < h) {
+        var x = 0;
+        while (x < n) {
+            store64(to + x, ((load64(one + x) + load64(two + x) + H264_MC_ONE) >> 1) & H264_MC_FF);
+            x = x + 8;
+        }
+        one = one + ss;
+        two = two + ss;
+        to = to + H264_MC_ROW;
+        y = y + 1;
+    }
+    store64(out_ss, H264_MC_ROW);
+    return avg;
+}
+
+# ================================================================
+# Distortion
+# ================================================================
+
+# Each distortion is asked for with the least that is too much, `most`: once four rows more bring it there, it stops and
+# returns what it has, which is `most` at least. (A caller that only asks whether a candidate beats the best so far gets
+# the same answer as from the whole sum; one that wants the sum gives a `most` no sum reaches.)
+
+# The sum of absolute differences of two w x h blocks of u16 samples of 0 .. 255 (w and h 4, 8 or 16). Four at a time:
+# t = a + 256 - b in each lane, bit 8 set where a >= b; there t's low byte is the difference, elsewhere 256 - t is. A
+# lane sums 64 of them at most, 16320, and all four 65280.
+fn h264_me_sad(a, as, b, bs, w, h, most): i64 {
+    var acc = 0;
+    var sum = 0;
+    var t = 0;
+    var n = 0;
+    var y = 0;
+    var wide = w * 2;
+    while (y < h) {
+        var x = 0;
+        while (x < wide) {   # a column of four words: rows y .. y + 3
+            var pa = a + x;
+            var pb = b + x;
+            t = (load64(pa) + H264_ME_100) - load64(pb);
+            n = ((t >> 8) & H264_MC_ONE) ^ H264_MC_ONE;
+            acc = acc + ((t ^ (n * 511)) & H264_MC_FF) + n;
+            pa = pa + as;
+            pb = pb + bs;
+            t = (load64(pa) + H264_ME_100) - load64(pb);
+            n = ((t >> 8) & H264_MC_ONE) ^ H264_MC_ONE;
+            acc = acc + ((t ^ (n * 511)) & H264_MC_FF) + n;
+            pa = pa + as;
+            pb = pb + bs;
+            t = (load64(pa) + H264_ME_100) - load64(pb);
+            n = ((t >> 8) & H264_MC_ONE) ^ H264_MC_ONE;
+            acc = acc + ((t ^ (n * 511)) & H264_MC_FF) + n;
+            pa = pa + as;
+            pb = pb + bs;
+            t = (load64(pa) + H264_ME_100) - load64(pb);
+            n = ((t >> 8) & H264_MC_ONE) ^ H264_MC_ONE;
+            acc = acc + ((t ^ (n * 511)) & H264_MC_FF) + n;
+            x = x + 8;
+        }
+        sum = (acc * H264_MC_ONE) >> 48;
+        if (sum >= most) { return sum; }
+        a = a + (4 * as);
+        b = b + (4 * bs);
+        y = y + 4;
+    }
+    return sum;
+}
+
+# The sum of absolute transformed differences of two w x h blocks (as h264_me_sad's): of each 4x4 block the 16 sums H d
+# H, H the 4x4 matrix of +-1 (Hadamard's), their magnitudes; the total halved, rounded down.
+#
+# THE MAGNITUDES of four packed signed lanes (a word whose value is the sum of v_k * 2^( 16 k )): where a lane is
+# negative, so is its bit 15, and adding its 0xFFFF both takes 1 and gives back what it borrowed from the lane above;
+# then every bit of it is turned. s, the 0xFFFF of the negative lanes, makes |v| = ( v + s ) ^ s.
+fn h264_me_satd(a, as, b, bs, w, h, most): i64 {
+    var sum = 0;
+    var y = 0;
+    var wide = w * 2;
+    while (y < h) {
+        var x = 0;
+        while (x < wide) {
+            var pa = a + x;
+            var pb = b + x;
+            # the four rows' differences, each four packed lanes; then down the columns
+            var d0 = load64(pa) - load64(pb);
+            var d1 = load64(pa + as) - load64(pb + bs);
+            pa = pa + (2 * as);
+            pb = pb + (2 * bs);
+            var d2 = load64(pa) - load64(pb);
+            var d3 = load64(pa + as) - load64(pb + bs);
+            var s0 = d0 + d1;
+            var s1 = d0 - d1;
+            var s2 = d2 + d3;
+            var s3 = d2 - d3;
+            d0 = s0 + s2 + H264_ME_BIAS;   # each lane within +-1020, now 4 .. 2044: no borrow left between them
+            d1 = s1 + s3 + H264_ME_BIAS;
+            d2 = (s0 - s2) + H264_ME_BIAS;
+            d3 = (s1 - s3) + H264_ME_BIAS;
+            # columns 0 and 2, and 1 and 3, of rows two by two; their sums and differences
+            s0 = (d0 & H264_MC_LO) | ((d1 & H264_MC_LO) << 16);
+            s1 = ((d0 >> 16) & H264_MC_LO) | (d1 & (H264_MC_LO << 16));
+            s2 = (d2 & H264_MC_LO) | ((d3 & H264_MC_LO) << 16);
+            s3 = ((d2 >> 16) & H264_MC_LO) | (d3 & (H264_MC_LO << 16));
+            d0 = s0 + s1;                          # 2 biases in each lane
+            d1 = (s0 - s1) + (2 * H264_ME_BIAS);   # none, and 2 put back
+            d2 = s2 + s3;
+            d3 = (s2 - s3) + (2 * H264_ME_BIAS);
+            # the low halves hold columns 0 and 1's of two rows, the high ones 2 and 3's
+            s0 = (d0 & H264_ME_L32) | (d2 << 32);
+            s1 = (d0 >> 32) | (d2 & H264_ME_H32);
+            s2 = (d1 & H264_ME_L32) | (d3 << 32);
+            s3 = (d1 >> 32) | (d3 & H264_ME_H32);
+            d0 = (s0 + s1) - (4 * H264_ME_BIAS);
+            d1 = s0 - s1;
+            d2 = (s2 + s3) - (4 * H264_ME_BIAS);
+            d3 = s2 - s3;
+            s0 = ((d0 >> 15) & H264_MC_ONE) * 65535;
+            s1 = ((d1 >> 15) & H264_MC_ONE) * 65535;
+            s2 = ((d2 >> 15) & H264_MC_ONE) * 65535;
+            s3 = ((d3 >> 15) & H264_MC_ONE) * 65535;
+            # each magnitude 4080 at most: the four words' lanes sum within 16 bits
+            d0 = ((d0 + s0) ^ s0) + ((d1 + s1) ^ s1) + ((d2 + s2) ^ s2) + ((d3 + s3) ^ s3);
+            d0 = (d0 & H264_MC_LO) + ((d0 >> 16) & H264_MC_LO);
+            sum = sum + (d0 & H264_ME_L32) + (d0 >> 32);
+            x = x + 8;
+        }
+        if ((sum >> 1) >= most) { return sum >> 1; }
+        a = a + (4 * as);
+        b = b + (4 * bs);
+        y = y + 4;
+    }
+    return sum >> 1;
+}
+
+# ================================================================
+# The search
+# ================================================================
+
+# The vectors the macroblock at ( mx, my ) of a w x h picture may have, into m: it lies within H264_ME_OUT samples of
+# the picture, and the vector within -vmax .. vmax - 0.25 samples down (Table A-1's MaxVmvR) and -2048 .. 2047.75
+# across.
+fn h264_me_window(m, mx, my, w, h, vmax): i64 {
+    store64(m + H264_ME_LX, h264_db_clip3(0 - 8192, 8191, 0 - ((mx + H264_ME_OUT) * 4)));
+    store64(m + H264_ME_HX, h264_db_clip3(0 - 8192, 8191, (((w - 16 - mx) + H264_ME_OUT) * 4) - 1));
+    store64(m + H264_ME_LY, h264_db_clip3(0 - (vmax * 4), (vmax * 4) - 1, 0 - ((my + H264_ME_OUT) * 4)));
+    store64(m + H264_ME_HY, h264_db_clip3(0 - (vmax * 4), (vmax * 4) - 1, (((h - 16 - my) + H264_ME_OUT) * 4) - 1));
+    return 0;
+}
+fn h264_me_inside(m, x, y): i64 {
+    return (x >= load64(m + H264_ME_LX)) && (x <= load64(m + H264_ME_HX)) && (y >= load64(m + H264_ME_LY))
+    && (y <= load64(m + H264_ME_HY));
+}
+
+# lambda times the bits of the vector ( x, y )'s difference from the predicted one.
+fn h264_me_rate(m, x, y): i64 {
+    return load64(m + H264_ME_LAM) * (h264_me_se(x - load64(m + H264_ME_PX)) + h264_me_se(y - load64(m + H264_ME_PY)));
+}
+
+# Weigh the whole-sample vector ( x, y ) by SAD: the best so far when it costs strictly less. Outside the window it is
+# no candidate.
+fn h264_me_try(m, x, y): i64 {
+    if (h264_me_inside(m, x * 4, y * 4) == 0) { return 0; }
+    var j = h264_me_rate(m, x * 4, y * 4);
+    if (j >= load64(m + H264_ME_BC)) { return 0; }
+    var r = load64(m + H264_ME_REF);
+    var ss = load64(r + H264_MER_SS);
+    var at = load64(r + H264_MER_G) + ((load64(m + H264_ME_Y) + y) * ss) + ((load64(m + H264_ME_X) + x) * 2);
+    # the least distortion that costs as much as the best: ( best - the rate ) / 256, rounded up
+    var most = ((load64(m + H264_ME_BC) - j) + 255) >> 8;
+    var sad = h264_me_sad(load64(m + H264_ME_CUR), load64(m + H264_ME_CS), at, ss, load64(m + H264_ME_W),
+      load64(m + H264_ME_H), most);
+    j = j + (sad << 8);
+    if (j >= load64(m + H264_ME_BC)) { return 0; }
+    store64(m + H264_ME_BC, j);
+    store64(m + H264_ME_BX, x);
+    store64(m + H264_ME_BY, y);
+    return 1;
+}
+
+# The quarter-sample vector ( x, y ) likewise, by SATD.
+fn h264_me_try_sub(m, x, y): i64 {
+    if (h264_me_inside(m, x, y) == 0) { return 0; }
+    var j = h264_me_rate(m, x, y);
+    if (j >= load64(m + H264_ME_BC)) { return 0; }
+    var w = load64(m + H264_ME_W);
+    var h = load64(m + H264_ME_H);
+    var ss = 0;
+    var at = h264_me_at(load64(m + H264_ME_REF), (load64(m + H264_ME_X) * 4) + x, (load64(m + H264_ME_Y) * 4) + y, w, h,
+      m + H264_ME_AVG, &ss);
+    var most = ((load64(m + H264_ME_BC) - j) + 255) >> 8;
+    j = j + (h264_me_satd(load64(m + H264_ME_CUR), load64(m + H264_ME_CS), at, ss, w, h, most) << 8);
+    if (j >= load64(m + H264_ME_BC)) { return 0; }
+    store64(m + H264_ME_BC, j);
+    store64(m + H264_ME_BX, x);
+    store64(m + H264_ME_BY, y);
+    return 1;
+}
+
+# The eight points `step` around the best one, weighed by whole samples (sub 0) or quarter samples, row by row. The ring
+# before, of the same step, was around ( px, py ): what lies within a step of that has been weighed and did not beat the
+# best, so it is passed over (a first ring gives a centre far away). 1 when the best moved.
+fn h264_me_ring(m, step, sub, px, py): i64 {
+    var cx = load64(m + H264_ME_BX);
+    var cy = load64(m + H264_ME_BY);
+    var moved = 0;
+    var dy = 0 - step;
+    while (dy <= step) {
+        var dx = 0 - step;
+        while (dx <= step) {
+            var x = cx + dx;
+            var y = cy + dy;
+            var ax = (x - px) + step;   # 0 .. 2 step: within a step of the last centre
+            var ay = (y - py) + step;
+            var seen = (ax >= 0) && (ax <= (2 * step)) && (ay >= 0) && (ay <= (2 * step));
+            if (((dx | dy) != 0) && (seen == 0)) {
+                if (sub) { moved = moved | h264_me_try_sub(m, x, y); } else { moved = moved | h264_me_try(m, x, y); }
+            }
+            dx = dx + step;
+        }
+        dy = dy + step;
+    }
+    return moved;
+}
+
+# One point of the hexagon around ( cx, cy ), ( dx, dy ) from it: passed over when the last hexagon, around ( px, py ),
+# had it, as its centre or one of its six.
+fn h264_me_hex(m, cx, cy, dx, dy, px, py): i64 {
+    var ax = (cx + dx) - px;
+    var ay = (cy + dy) - py;
+    if (ax < 0) { ax = 0 - ax; }
+    if (ay < 0) { ay = 0 - ay; }
+    if (((ax == 1) && (ay == 2)) || ((ay == 0) && ((ax == 0) || (ax == 2)))) { return 0; }
+    return h264_me_try(m, cx + dx, cy + dy);
+}
+
+# The nearest whole-sample vector to quarter-sample component v, kept within lo .. hi (quarter samples).
+fn h264_me_round(v, lo, hi): i64 {
+    return h264_db_clip3((lo + 3) >>> 2, hi >>> 2, (v + 2) >>> 2);
+}
+fn h264_me_start(m, x, y): i64 {
+    return h264_me_try(m, h264_me_round(x, load64(m + H264_ME_LX), load64(m + H264_ME_HX)),
+      h264_me_round(y, load64(m + H264_ME_LY), load64(m + H264_ME_HY)));
+}
+
+# Hand the search a vector to start from (quarter samples; past H264_ME_NBMAX of them, no more are taken).
+fn h264_me_hint(m, x, y): i64 {
+    var n = load64(m + H264_ME_NB);
+    if (n >= H264_ME_NBMAX) { return 0; }
+    store64(m + H264_ME_NBV + (n * 16), x);
+    store64(m + H264_ME_NBV + (n * 16) + 8, y);
+    store64(m + H264_ME_NB, n + 1);
+    return 0;
+}
+
+# THE SEARCH (above) for the block, the reference, the prediction, the window, lambda and the hints m holds: the best
+# vector to H264_ME_BX, _BY, in quarter samples, and its cost returned.
+fn h264_me_search(m): i64 {
+    store64(m + H264_ME_BC, H264_ME_J_MAX);
+    store64(m + H264_ME_BX, 0);
+    store64(m + H264_ME_BY, 0);
+    h264_me_start(m, load64(m + H264_ME_PX), load64(m + H264_ME_PY));
+    h264_me_start(m, 0, 0);
+    var k = 0;
+    while (k < load64(m + H264_ME_NB)) {
+        h264_me_start(m, load64(m + H264_ME_NBV + (k * 16)), load64(m + H264_ME_NBV + (k * 16) + 8));
+        k = k + 1;
+    }
+    var px = H264_ME_FAR;   # the last hexagon's centre, or ring's
+    var py = H264_ME_FAR;
+    k = 0;
+    while (k < H264_ME_HEX) {
+        var cx = load64(m + H264_ME_BX);
+        var cy = load64(m + H264_ME_BY);
+        var moved = h264_me_hex(m, cx, cy, 0 - 2, 0, px, py);
+        moved = moved | h264_me_hex(m, cx, cy, 0 - 1, 0 - 2, px, py);
+        moved = moved | h264_me_hex(m, cx, cy, 1, 0 - 2, px, py);
+        moved = moved | h264_me_hex(m, cx, cy, 2, 0, px, py);
+        moved = moved | h264_me_hex(m, cx, cy, 1, 2, px, py);
+        moved = moved | h264_me_hex(m, cx, cy, 0 - 1, 2, px, py);
+        px = cx;
+        py = cy;
+        k = k + 1;
+        if (moved == 0) { k = H264_ME_HEX; }
+    }
+    h264_me_ring(m, 1, 0, H264_ME_FAR, H264_ME_FAR);
+    var x = load64(m + H264_ME_BX) * 4;
+    var y = load64(m + H264_ME_BY) * 4;
+    store64(m + H264_ME_BC, H264_ME_J_MAX);   # SATD from here on
+    h264_me_try_sub(m, x, y);
+    var step = 2;
+    while (step > 0) {
+        px = H264_ME_FAR;
+        py = H264_ME_FAR;
+        k = 0;
+        while (k < H264_ME_SUB) {
+            x = load64(m + H264_ME_BX);
+            y = load64(m + H264_ME_BY);
+            k = k + 1;
+            if (h264_me_ring(m, step, 1, px, py) == 0) { k = H264_ME_SUB; }
+            px = x;
+            py = y;
+        }
+        step = step - 1;
+    }
+    return load64(m + H264_ME_BC);
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env -S python3 -I
-"""A whole H.264 intra encoder in Python (0.9.4): the known answers tests/h264_enc.tcyr holds src/h264_enc.cyr's
-decisions to, bit for bit.
+"""A whole H.264 encoder in Python (0.9.4 intra pictures, 0.9.5 P pictures): the known answers tests/h264_enc.tcyr and
+tests/h264_enc_p.tcyr hold src/h264_enc.cyr's and src/h264_enc_p.cyr's decisions to, bit for bit.
 
 An encoder's decisions are its own, so no reference decoder can say a wrong one is wrong: a stream coded with the worse
 of two modes decodes perfectly. This is the second opinion. It is written from the RULES src/h264_enc.cyr states (its
@@ -8,6 +8,8 @@ header: what is weighed, in what order, at what cost), over the spec-literal por
   scripts/refs/h264_intra_ref.py   prediction, scaling, the inverse transforms (8.3, 8.5)
   scripts/refs/h264_fwd_ref.py     the forward transforms and the quantiser
   scripts/refs/h264_cavlc_ref.py   the CAVLC tables read from the spec's text (Tables 9-4, 9-5, 9-7 to 9-10)
+  scripts/refs/h264_inter_ref.py   the samples between the reference picture's (8.4.2.2)
+  scripts/refs/h264_deblock_ref.py the loop filter (8.7): a P picture refers to filtered ones
 and the macroblock syntax, the neighbours, nC and the predicted modes transcribed again here (7.3.5, 6.4.11, 9.2.1,
 8.3.1.1). Nothing is optimised, and nothing is cut short: every candidate is coded whole and its bits are counted from
 its bit string.
@@ -23,10 +25,41 @@ only when it costs strictly less. A macroblock is decided in this order:
 What may not be coded is no candidate: a macroblock of more than 3200 bits (A.3.1), and levels whose decoding leaves
 the ranges of 8.5.12 at any step (h264_fwd_ref.py fits). The rounding offset is 21/64.
 
-  --answers   the known answers, as Cyrius calls
+P PICTURES (src/h264_me.cyr, src/h264_enc_p.cyr). Their lambda has 0.68 for 0.85. Their macroblocks are decided in this
+order, before 1 to 4 above (whose R is one bit more there: the mb_skip_run of 0 that follows a macroblock that is not
+skipped):
+  a. P_Skip, R what ue( mb_skip_run ) grows by;
+  b. P_L0_16x16, then with decide bit 16 P_L0_L0_16x8, P_L0_L0_8x16 and P_8x8, each partition at the vector and the
+     reference searches find. A search minimises 256 * SAD + lambdaME * bits( mvd ), lambdaME =
+     Round( 256 * sqrt( 0.68 * 2^( ( QP - 12 ) / 3 ) ) ), over whole samples: the predicted vector rounded, 0, the
+     neighbours A, B and C (D without C), and what the last picture had at this macroblock, the next and the one below,
+     each rounded and held in the window; then a hexagon ( -2, 0 ) ( -1, -2 ) ( 1, -2 ) ( 2, 0 ) ( 1, 2 ) ( -1, 2 )
+     around the best, at most 16 times and until nothing improves; then the eight around it, row by row. Then with SATD
+     for SAD: that vector, then rings of eight at two quarter samples and at one, each at most twice and until nothing
+     improves. In a hexagon or a ring every point is taken from the centre it began with.
+     The window: the macroblock at most 24 samples outside the picture (at the far ends a quarter less), the vector in
+     the level's range.
+     Every reference held is searched, lambdaME * the bits of its ref_idx_l0 (te(v)) added, the first of the cheapest
+     taken. For the second and later references of P_L0_16x16 the first one's vector, times the reference's age in
+     pictures, joins what the search starts from. Any other partition's search starts from its prediction, 0 and the
+     vector P_L0_16x16 found for that reference. With decide bit 32 each quarter of P_8x8 is, after P_L0_8x8 (whose
+     sub_mb_type takes one bit), cut as 8x4, 4x8 and 4x4 from the reference it found, each piece's search starting from
+     its prediction, 0 and the 8x8's vector, the least sum of the searches' costs, the sub_mb_type's bits and the
+     reference's once taken. P_8x8 is P_8x8ref0 where there are several references and every quarter takes the first.
+     What the level does not allow is no candidate: from level 3.1 on more than 16 motion vectors in two macroblocks one
+     after another (a macroblock may have what the last one left of 16, and 15 at most, so that the next can be skipped;
+     a quarter what leaves one to each quarter after it); up to level 3 a cut quarter that reads more than 576 samples
+     of its reference, counted as ( width + 5 + 1 ) * ( height + 5 + 1 ) of the whole samples its pieces span.
+     A type's residual: each 4x4 luma block its levels (rounding offset 18/64) or none, by J; each 8x8 quarter coded or not,
+     by J with the bits of its blocks; chroma DC and AC, DC alone or nothing, by J with the bits of its blocks (a tie to
+     the less coded). Then the macroblock with what was kept, if anything was; then with nothing.
+
+  --answers   the known answers, as Cyrius calls (intra pictures); --p-answers those of P pictures
   --lambda    the multiplier at every QP
   --fits      12,000 sets of levels around the edge of 8.5.12's ranges: how many are refused, and the answers' digest
 """
+import concurrent.futures
+import copy
 import importlib.util
 import os
 import sys
@@ -42,13 +75,20 @@ def port(name):
 
 
 dec, fwd, vlc = port('h264_intra_ref'), port('h264_fwd_ref'), port('h264_cavlc_ref')
+inter, loop = port('h264_inter_ref'), port('h264_deblock_ref')
 CT, TZ4, TZ22, TZ24, RB, CBP, MBT = vlc.tables()
 CBP_CODE = {CBP[k][0]: k for k in range(48)}   # Table 9-4(a), the Intra_4x4 column
+CBP_INTER = {CBP[k][1]: k for k in range(48)}   # its Inter column
 ROUND = 21
+ROUND_P = 18
 
 
-def lam(qp):
-    return int(256 * 0.85 * 2 ** ((qp - 12) / 3) + 0.5)
+def lam(qp, c=0.85):
+    return int(256 * c * 2 ** ((qp - 12) / 3) + 0.5)
+
+
+def lam_me(qp):
+    return int(256 * (0.68 * 2 ** ((qp - 12) / 3)) ** 0.5 + 0.5)
 
 
 # --------------------------------------------------------------------------- bit strings
@@ -125,9 +165,17 @@ class MB:
         self.ctc = [[0] * 4 for _ in range(2)]
         self.cbpl = 0
         self.cbpc = 0
+        # a P macroblock ('P', 'skip'): mb_type, the reference index of each quarter, the vector of each 4x4 block
+        self.mbt = 0
+        self.ref = [0] * 4
+        self.sub = [0] * 4
+        self.mv = [(0, 0)] * 16
 
 
 class Picture:
+    after = 0    # what an Intra macroblock's mb_type and bits gain in a P slice (PPicture)
+    itype = 0
+
     def __init__(self, src, wm, hm, qp, decide):
         self.src, self.wm, self.hm, self.qp, self.decide = src, wm, hm, qp, decide
         self.rec = [[[0] * (wm * 16) for _ in range(hm * 16)]] + [[[0] * (wm * 8) for _ in range(hm * 8)] for _ in range(2)]
@@ -207,9 +255,11 @@ class Picture:
 
     def mb_bits(self, addr, mb):
         if mb.kind == '16':
-            out = ue(1 + mb.i16 + 4 * mb.cbpc + (12 if mb.cbpl else 0)) + ue(mb.cmode)
+            out = ue(self.itype + 1 + mb.i16 + 4 * mb.cbpc + (12 if mb.cbpl else 0)) + ue(mb.cmode)
+        elif mb.kind == 'P':
+            out = ue(mb.mbt) + self.mvd_bits(addr, mb) + ue(CBP_INTER[mb.cbpc * 16 + mb.cbpl])
         else:
-            out = ue(0)
+            out = ue(self.itype)
             for b in range(16):
                 p = self.mpm(addr, mb, b)
                 m = mb.modes[b]
@@ -352,25 +402,24 @@ class Picture:
 
     def code_mb(self, addr, pos):
         """The macroblock's bits, the slice data's bit position (within the RBSP) being pos; its samples into rec."""
-        import copy
         mb = MB()
+        best = self.inter(addr)
         dcd, crec = self.chroma(addr, mb)
-        best = None
         for mode in range(4) if self.decide & 1 else (2,):
             got = self.i16(addr, mb, mode)
             if got is None:
                 continue
             bits = self.mb_bits(addr, mb)
-            j = 256 * (got[0] + dcd) + self.L * len(bits)
+            j = 256 * (got[0] + dcd) + self.L * (len(bits) + self.after)
             if len(bits) <= 3200 and (best is None or j < best[0]):
-                best = (j, copy.deepcopy(mb), bits, got[1])
+                best = (j, copy.deepcopy(mb), bits, got[1] + crec)
         if self.decide & 2:
             mb.luma = [[0] * 16 for _ in range(16)]
             d, rec = self.i4(addr, mb)
             bits = self.mb_bits(addr, mb)
-            j = 256 * (d + dcd) + self.L * len(bits)
+            j = 256 * (d + dcd) + self.L * (len(bits) + self.after)
             if len(bits) <= 3200 and (best is None or j < best[0]):
-                best = (j, copy.deepcopy(mb), bits, rec)
+                best = (j, copy.deepcopy(mb), bits, rec + crec)
         d, pcm, prec = 0, [], []
         for plane, n in ((0, 16), (1, 8), (2, 8)):
             X, Y = addr % self.wm * n, addr // self.wm * n
@@ -380,18 +429,44 @@ class Picture:
                     pcm.append(max(v, 1))
                     prec.append((plane, X + x, Y + y, max(v, 1)))
                     d += v == 0
-        if best is None or 256 * d + self.L * (9 + -(pos + 9) % 8 + 3072) < best[0]:
+        pos += len(self.run_bits())
+        if best is None or 256 * d + self.L * (9 + -(pos + 9) % 8 + 3072 + self.after) < best[0]:
             mb = MB()
             mb.kind = 'pcm'
             self.mbs.append(mb)
             for plane, x, y, v in prec:
                 self.rec[plane][y][x] = v
-            head = ue(25)
+            head = ue(self.itype + 25)
             head += '0' * (-(pos + len(head)) % 8)
-            return head + ''.join(format(v, '08b') for v in pcm)
+            return self.flush_run() + head + ''.join(format(v, '08b') for v in pcm)
         self.mbs.append(best[1])
-        self.put(best[3] + crec)
-        return best[2]
+        self.put(best[3])
+        if best[1].kind == 'skip':
+            self.run += 1
+            return ''
+        return self.flush_run() + best[2]
+
+    # (an I slice's: no mb_skip_run, nothing but Intra)
+    def inter(self, addr):
+        return None
+
+    def run_bits(self):
+        return ''
+
+    def flush_run(self):
+        return ''
+
+    def deblocked(self):
+        """The picture as the next one refers to it: filtered (8.7), slice_alpha_c0_offset_div2 and _beta_ 0."""
+        mbs = []
+        for m in self.mbs:
+            mbs.append(dict(slice=0, idc=0, offA=0, offB=0, qp=self.qp, pcm=m.kind == 'pcm', inter=m.kind in ('P', 'skip'),
+                            tc=m.tc, ref=[self.ids[r] if m.kind in ('P', 'skip') else None for r in m.ref], mv=m.mv))
+        S = [[row[:] for row in p] for p in self.rec]
+        loop.deblock_picture(self.wm, self.hm, S, mbs, 0, 0)
+        return S
+
+    ids = [None]
 
     def slice_rbsp(self, idr_pic_id):
         """The IDR slice's RBSP: the header h264_enc.cyr's parameter sets ask for (7.3.3), the data, the trailing bits."""
@@ -401,6 +476,419 @@ class Picture:
         s += '1'
         s += '0' * (-len(s) % 8)
         return bytes(int(s[i:i + 8], 2) for i in range(0, len(s), 8))
+
+
+SATD_H = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]]   # Hadamard's 4x4 matrix
+
+
+def satd(a, b, w, h):
+    """The magnitudes of H d H over each 4x4 block of the w x h difference d = a - b, summed and halved."""
+    total = 0
+    for y0 in range(0, h, 4):
+        for x0 in range(0, w, 4):
+            d = [[a[y0 + i][x0 + j] - b[y0 + i][x0 + j] for j in range(4)] for i in range(4)]
+            t = dec.matmul(dec.matmul(SATD_H, d), SATD_H)   # (H is its own transpose)
+            total += sum(abs(v) for row in t for v in row)
+    return total // 2
+
+
+class Reference:
+    """A reference picture: its filtered samples, and the predictions made from them (8.4.2.2), each worked out once."""
+    def __init__(self, planes, wm, hm, ident):
+        self.p, self.w, self.h, self.id = planes, wm * 16, hm * 16, ident
+        self.luma = {}
+
+    def at(self, x, y, vx, vy, w, h):
+        inter.W, inter.H = self.w, self.h
+        out = []
+        for j in range(h):
+            row = []
+            for i in range(w):
+                k = (x + i + (vx >> 2), y + j + (vy >> 2), vx & 3, vy & 3)
+                if k not in self.luma:
+                    self.luma[k] = inter.luma_sample(self.p[0], *k)
+                row.append(self.luma[k])
+            out.append(row)
+        return out
+
+    def chroma(self, c, x, y, vx, vy, w, h):
+        inter.WC, inter.HC = self.w // 2, self.h // 2
+        return [[inter.chroma_sample(self.p[c], x + i, y + j, (vx, vy)) for i in range(w)] for j in range(h)]
+
+
+VMAX = [(10, 64), (20, 128), (30, 256), (52, 512), (62, 8192)]   # Table A-1: MaxVmvR up to each level
+
+
+class PPicture(Picture):
+    after, itype = 1, 5
+
+    def __init__(self, src, wm, hm, qp, decide, refs, last, level, nref):
+        super().__init__(src, wm, hm, qp, decide)
+        self.refs, self.last, self.run = refs, last, 0   # refs: the newest first; last: the last picture's macroblocks
+        self.ids = [r.id for r in refs]
+        self.level, self.nref = level, nref
+        self.L, self.Lme = lam(qp, 0.68), lam_me(qp)
+        self.vmax = next(v for top, v in VMAX if level <= top)
+
+    def run_bits(self):
+        return ue(self.run)
+
+    def flush_run(self):
+        b = ue(self.run)
+        self.run = 0
+        return b
+
+    # --------------------------------------------------------- motion vector prediction (8.4.1.3, 6.4.11.7, 6.4.12)
+    def near_mv(self, addr, cur, done, xN, yN):
+        """The partition holding luma location ( xN, yN ): None when not available, else ( refIdxL0, mvL0 ), -1 and 0 for
+        one not predicted from list 0. done: the 4x4 blocks of the current macroblock that have their vectors."""
+        near = self.nb(addr)
+        if yN > 15 or (xN > 15 and yN >= 0):
+            return None
+        who = ('D' if yN < 0 else 'A') if xN < 0 else 'C' if xN > 15 else 'B' if yN < 0 else None
+        if who is None:
+            mb = cur
+        elif who in near:
+            mb = self.mbs[near[who]]
+        else:
+            return None
+        blk = next(b for b in range(16) if dec.luma4x4_xy(b) == (xN % 16 // 4 * 4, yN % 16 // 4 * 4))
+        if who is None and blk not in done:
+            return None
+        if mb.kind not in ('P', 'skip'):
+            return -1, (0, 0)
+        return mb.ref[blk // 4], mb.mv[blk]
+
+    def mvp(self, addr, cur, done, x, y, w, shape, part, ref):
+        """mvpL0 of the partition at ( x, y ), predPartWidth w, its reference index ref (8.4.1.3)."""
+        A, B, C = (self.near_mv(addr, cur, done, *at) for at in ((x - 1, y), (x, y - 1), (x + w, y - 1)))
+        if C is None:
+            C = self.near_mv(addr, cur, done, x - 1, y - 1)
+        got = {n: v if v is not None else (-1, (0, 0)) for n, v in (('A', A), ('B', B), ('C', C))}
+        for name in {('16x8', 0): 'B', ('16x8', 1): 'A', ('8x16', 0): 'A', ('8x16', 1): 'C'}.get((shape, part), ''):
+            if got[name][0] == ref:   # (8-203 - 8-206)
+                return got[name][1]
+        if B is None and C is None and A is not None:   # 8.4.1.3.1, (8-207 - 8-210)
+            got['B'] = got['C'] = got['A']
+        same = [n for n in 'ABC' if got[n][0] == ref]
+        if len(same) == 1:   # (8-211)
+            return got[same[0]][1]
+        return tuple(sorted(got[n][1][k] for n in 'ABC')[1] for k in (0, 1))   # (8-212), (8-213)
+
+    def skip_mv(self, addr, cur):
+        """8.4.1.1."""
+        A, B = self.near_mv(addr, cur, (), -1, 0), self.near_mv(addr, cur, (), 0, -1)
+        if A is None or B is None or A == (0, (0, 0)) or B == (0, (0, 0)):
+            return 0, 0
+        return self.mvp(addr, cur, (), 0, 0, 16, None, 0, 0)
+
+    def te(self, ref):
+        """ref_idx_l0 (9.1): nothing with one reference, the bit inverted with two, else ue(v)."""
+        return '' if len(self.refs) == 1 else '10'[ref] if len(self.refs) == 2 else ue(ref)
+
+    @staticmethod
+    def cut(sub):
+        """The sub-macroblock partitions of Table 7-17: ( x, y, width, height ) in the 8x8 quarter."""
+        return [[(0, 0, 8, 8)], [(0, 0, 8, 4), (0, 4, 8, 4)], [(0, 0, 4, 8), (4, 0, 4, 8)],
+                [(0, 0, 4, 4), (4, 0, 4, 4), (0, 4, 4, 4), (4, 4, 4, 4)]][sub]
+
+    def partitions(self, mb):
+        """( x, y, width, height, shape, mbPartIdx ) of each partition in decoding order."""
+        if mb.mbt < 3:
+            return [[(0, 0, 16, 16, None, 0)], [(0, 0, 16, 8, '16x8', 0), (0, 8, 16, 8, '16x8', 1)],
+                    [(0, 0, 8, 16, '8x16', 0), (8, 0, 8, 16, '8x16', 1)]][mb.mbt]
+        return [(q % 2 * 8 + x, q // 2 * 8 + y, w, h, None, 0) for q in range(4) for x, y, w, h in self.cut(mb.sub[q])]
+
+    @staticmethod
+    def blocks(x, y, w, h):
+        return [b for b in range(16) if x <= dec.luma4x4_xy(b)[0] < x + w and y <= dec.luma4x4_xy(b)[1] < y + h]
+
+    def mvd_bits(self, addr, mb):
+        """mb_pred( ) (7.3.5.1) or sub_mb_pred( ) (7.3.5.2)."""
+        out = ''
+        if mb.mbt < 3:
+            out += ''.join(self.te(mb.ref[self.blocks(x, y, 4, 4)[0] // 4]) for x, y, *_ in self.partitions(mb))
+        else:
+            out += ''.join(ue(t) for t in mb.sub)
+            out += ''.join(self.te(r) for r in mb.ref) if mb.mbt == 3 else ''
+        done = []
+        for x, y, w, h, shape, part in self.partitions(mb):
+            b = self.blocks(x, y, w, h)
+            px, py = self.mvp(addr, mb, done, x, y, w, shape, part, mb.ref[b[0] // 4])
+            out += se(mb.mv[b[0]][0] - px) + se(mb.mv[b[0]][1] - py)
+            done = done + b
+        return out
+
+    # --------------------------------------------------------- the search
+    def search(self, addr, ref, x, y, w, h, pred, hints):
+        mx, my = addr % self.wm * 16, addr // self.wm * 16
+        src = [row[mx + x:mx + x + w] for row in self.src[0][my + y:my + y + h]]
+        W, H = self.wm * 16, self.hm * 16
+        lo = (max(-8192, -4 * (mx + 24)), max(-4 * self.vmax, -4 * (my + 24)))
+        hi = (min(8191, 4 * (W - 16 - mx + 24) - 1), min(4 * self.vmax - 1, 4 * (H - 16 - my + 24) - 1))
+        best = [None, None]
+
+        def weigh(v, dist):
+            if not all(lo[k] <= v[k] <= hi[k] for k in (0, 1)):
+                return False
+            j = 256 * dist(src, ref.at(mx + x, my + y, v[0], v[1], w, h), w, h)
+            j += self.Lme * len(se(v[0] - pred[0]) + se(v[1] - pred[1]))
+            if best[0] is None or j < best[0]:
+                best[:] = [j, v]
+                return True
+            return False
+
+        def sad(a, b, w, h):
+            return sum(abs(a[i][j] - b[i][j]) for i in range(h) for j in range(w))
+
+        def around(points, dist):
+            c = best[1]
+            return any([weigh((c[0] + dx, c[1] + dy), dist) for dx, dy in points])
+        for v in [pred, (0, 0)] + hints:
+            r = tuple(min(max((v[k] + 2) // 4, -(-lo[k] // 4)), hi[k] // 4) * 4 for k in (0, 1))
+            weigh(r, sad)
+        for _ in range(16):
+            if not around([(-8, 0), (-4, -8), (4, -8), (8, 0), (4, 8), (-4, 8)], sad):
+                break
+        ring = [(dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dx, dy) != (0, 0)]
+        around([(4 * dx, 4 * dy) for dx, dy in ring], sad)
+        v = best[1]
+        best[0] = None
+        weigh(v, satd)
+        for step in (2, 1):
+            for _ in range(2):
+                if not around([(step * dx, step * dy) for dx, dy in ring], satd):
+                    break
+        return best
+
+    # --------------------------------------------------------- the candidates
+    def predict(self, addr, mb):
+        """The macroblock's predictions of each 4x4 block, luma in luma4x4BlkIdx order, then Cb's and Cr's four."""
+        mx, my = addr % self.wm * 16, addr // self.wm * 16
+        out = []
+        for b in range(16):
+            x, y = dec.luma4x4_xy(b)
+            r = self.refs[mb.ref[b // 4]]
+            out.append((0, (mx + x, my + y), r.at(mx + x, my + y, *mb.mv[b], 4, 4)))
+        for c in (1, 2):
+            for q in range(4):
+                x, y = mx // 2 + q % 2 * 4, my // 2 + q // 2 * 4
+                rows = [[0] * 4 for _ in range(4)]
+                for k in range(4):   # (each 4x4 luma block's 2x2 chroma samples by its own vector)
+                    dx, dy = k % 2 * 2, k // 2 * 2
+                    got = self.refs[mb.ref[q]].chroma(c, x + dx, y + dy, *mb.mv[4 * q + k], 2, 2)
+                    for j in range(2):
+                        rows[dy + j][dx:dx + 2] = got[j]
+                out.append((c, (x, y), rows))
+        return out
+
+    def inter(self, addr):
+        best = None
+        mb = MB()
+        mb.kind = 'skip'
+        mb.mv = [self.skip_mv(addr, mb)] * 16
+        pred = self.predict(addr, mb)
+        d = sum(self.sse(c, *at, p, None) for c, at, p in pred)
+        j = 256 * d + self.L * (len(ue(self.run + 1)) - len(ue(self.run)))
+        best = (j, mb, '', [(c, at, p, None) for c, at, p in pred])
+        hints = []
+        mb = MB()
+        C = self.near_mv(addr, mb, (), 16, -1)
+        for got in (self.near_mv(addr, mb, (), -1, 0), self.near_mv(addr, mb, (), 0, -1),
+                    C if C is not None else self.near_mv(addr, mb, (), -1, -1)):
+            if got is not None and got[0] >= 0:
+                hints.append(got[1])
+        for a in (addr, addr + 1 if (addr + 1) % self.wm else None, addr + self.wm):
+            if a is not None and a < self.wm * self.hm and self.last[a].kind in ('P', 'skip'):
+                hints.append(self.last[a].mv[0])
+        before = self.vectors(self.mbs[-1] if self.mbs else self.last[-1])
+        budget = 16 if self.level < 31 else min(15, 16 - before)
+        whole = []    # P_L0_16x16's vector from each reference
+        for mbt in range(4) if self.decide & 16 else (0,):
+            if budget < (1, 2, 2, 4)[mbt]:
+                continue
+            mb = MB()
+            mb.kind, mb.mbt, mb.mv = 'P', mbt, [(0, 0)] * 16
+            done = []
+            if mbt < 3:
+                for x, y, w, h, shape, part in self.partitions(mb):
+                    self.best_ref(addr, mb, done, x, y, w, h, shape, part, hints, whole)
+                    done = done + self.blocks(x, y, w, h)
+            else:
+                for q in range(4):
+                    others = sum(len(self.cut(t)) for t in mb.sub[:q]) + 3 - q
+                    self.quarter(addr, mb, done, q, budget - others, whole)
+                    done = done + self.blocks(q % 2 * 8, q // 2 * 8, 8, 8)
+                if len(self.refs) > 1 and mb.ref == [0] * 4:
+                    mb.mbt = 4
+            best = self.weigh(addr, mb, best)
+        return best
+
+    @staticmethod
+    def vectors(mb):
+        """MvCnt (8.4.1)."""
+        if mb.kind not in ('P', 'skip'):
+            return 0
+        return 1 if mb.kind == 'skip' else (1, 2, 2)[mb.mbt] if mb.mbt < 3 else sum((1, 2, 2, 4)[t] for t in mb.sub)
+
+    def put_mv(self, mb, x, y, w, h, ref, mv):
+        mb.mv = list(mb.mv)
+        for b in self.blocks(x, y, w, h):
+            mb.mv[b], mb.ref[b // 4] = mv, ref
+
+    def best_ref(self, addr, mb, done, x, y, w, h, shape, part, hints, whole):
+        """A partition's vector and reference; its cost."""
+        best = None
+        for r, ref in enumerate(self.refs):
+            if (w, h) == (16, 16):
+                start = hints + ([(whole[0][0] * (r + 1), whole[0][1] * (r + 1))] if r else [])
+            else:
+                start = [whole[r]]
+            p = self.mvp(addr, mb, done, x, y, w, shape, part, r)
+            j, v = self.search(addr, ref, x, y, w, h, p, start)
+            j += self.Lme * len(self.te(r))
+            if (w, h) == (16, 16):
+                whole.append(v)
+            if best is None or j < best[0]:
+                best = (j, r, v)
+        self.put_mv(mb, x, y, w, h, best[1], best[2])
+        return best[0]
+
+    def quarter(self, addr, mb, done, q, most, whole):
+        x0, y0 = q % 2 * 8, q // 2 * 8
+        j = self.best_ref(addr, mb, done, x0, y0, 8, 8, None, 0, None, whole) + self.Lme * len(ue(0))
+        ref, v8 = mb.ref[q], mb.mv[4 * q]
+        best = (j, 0, mb.mv[4 * q:4 * q + 4])
+        for sub in (1, 2, 3) if self.decide & 32 else ():
+            if len(self.cut(sub)) > most:
+                continue
+            j, now, xs, ys = self.Lme * len(ue(sub) + self.te(ref)), list(done), [], []
+            for x, y, w, h in self.cut(sub):
+                p = self.mvp(addr, mb, now, x0 + x, y0 + y, w, None, 0, ref)
+                jp, v = self.search(addr, self.refs[ref], x0 + x, y0 + y, w, h, p, [v8])
+                self.put_mv(mb, x0 + x, y0 + y, w, h, ref, v)
+                now += self.blocks(x0 + x, y0 + y, w, h)
+                j += jp
+                xs += [x + (v[0] >> 2), x + w - 1 + (v[0] >> 2)]
+                ys += [y + (v[1] >> 2), y + h - 1 + (v[1] >> 2)]
+            reads = (max(xs) - min(xs) + 6) * (max(ys) - min(ys) + 6)
+            if j < best[0] and (self.level > 30 or reads <= 576):
+                best = (j, sub, mb.mv[4 * q:4 * q + 4])
+        mb.sub[q] = best[1]
+        mb.mv[4 * q:4 * q + 4] = best[2]
+
+    def weigh(self, addr, mb, best):
+        """The macroblock with its motion set: its residual decided, then nothing coded."""
+        pred = self.predict(addr, mb)
+        bare = [self.sse(c, *at, p, None) for c, at, p in pred]
+        kept = [None] * 24
+        total = 0
+        mb.tc, mb.cbpl = [0] * 16, 0
+        for q in range(4):
+            dq = bq = 0
+            for b in range(4 * q, 4 * q + 4):
+                _, at, p = pred[b]
+                nC = self.nC(addr, mb, 0, b)
+                lv, _ = fwd.block4x4(self.resid(0, *at, p), self.qp, ROUND_P, False)
+                d, bits, got = bare[b], len(cavlc([0] * 16, nC, 16)), None
+                if any(lv) and fwd.fits(lv, self.qp, False):
+                    r = dec.residual4x4(lv, self.qp, False)
+                    dr, br = self.sse(0, *at, p, r), len(cavlc(lv, nC, 16))
+                    if 256 * dr + self.L * br < 256 * d + self.L * bits:
+                        d, bits, got = dr, br, r
+                mb.luma[b] = lv if got else [0] * 16
+                mb.tc[b] = sum(v != 0 for v in mb.luma[b])
+                kept[b] = got
+                dq += d
+                bq += bits
+            d0 = sum(bare[4 * q:4 * q + 4])
+            if any(mb.tc[4 * q:4 * q + 4]) and 256 * dq + self.L * bq < 256 * d0:
+                mb.cbpl |= 1 << q
+            else:
+                dq = d0
+                for b in range(4 * q, 4 * q + 4):
+                    mb.luma[b], mb.tc[b], kept[b] = [0] * 16, 0, None
+            total += dq
+        dchroma = self.chroma_residual(addr, mb, pred[16:], bare[16:], kept)
+        if mb.cbpl or mb.cbpc:
+            bits = self.mb_bits(addr, mb)
+            j = 256 * (total + dchroma) + self.L * (len(bits) + 1)
+            if len(bits) <= 3200 and j < best[0]:
+                best = (j, copy.deepcopy(mb), bits, [(c, at, p, r) for (c, at, p), r in zip(pred, kept)])
+        mb = copy.deepcopy(mb)
+        mb.cbpl = mb.cbpc = 0
+        mb.luma, mb.tc = [[0] * 16 for _ in range(16)], [0] * 16
+        mb.cdc, mb.cac = [[0] * 4 for _ in range(2)], [[[0] * 15 for _ in range(4)] for _ in range(2)]
+        bits = self.mb_bits(addr, mb)
+        j = 256 * sum(bare) + self.L * (len(bits) + 1)
+        if j < best[0]:
+            best = (j, mb, bits, [(c, at, p, None) for c, at, p in pred])
+        return best
+
+    def chroma_residual(self, addr, mb, pred, bare, kept):
+        levels = []
+        for c in range(2):
+            got = [fwd.block4x4(self.resid(1 + c, *pred[4 * c + b][1], pred[4 * c + b][2]), self.qpc, ROUND_P, True)
+                   for b in range(4)]
+            w = [g[1] for g in got]
+            levels.append((fwd.chroma_dc([w[:2], w[2:]], self.qpc, ROUND_P), [g[0][1:] for g in got]))
+        none = [0] * 15
+        best = (256 * sum(bare), 0, sum(bare), [None] * 8)
+        for cc in (1, 2):
+            if not any(any(dc) if cc == 1 else any(any(a) for a in ac) for dc, ac in levels):
+                continue
+            mb.cbpc = cc
+            mb.cdc = [dc for dc, _ in levels]
+            mb.cac = [ac if cc == 2 else [none] * 4 for _, ac in levels]
+            d, rs = 0, []
+            for c in range(2):
+                dcc = dec.chroma_dc([mb.cdc[c][:2], mb.cdc[c][2:]], self.qpc)
+                for b in range(4):
+                    r = dec.residual4x4([dcc[b // 2][b % 2]] + mb.cac[c][b], self.qpc, True)
+                    d += self.sse(1 + c, *pred[4 * c + b][1], pred[4 * c + b][2], r)
+                    rs.append(r)
+            j = 256 * d + self.L * len(self.chroma_bits(addr, mb))
+            if j < best[0]:
+                best = (j, cc, d, rs)
+        _, mb.cbpc, d, rs = best
+        if mb.cbpc == 0:
+            mb.cdc = [[0] * 4 for _ in range(2)]
+        if mb.cbpc < 2:
+            mb.cac = [[none] * 4 for _ in range(2)]
+        kept[16:] = rs
+        return d
+
+    def slice_rbsp(self, frame_num):
+        """A P picture's slice: nal_ref_idc 2, every reference held in its list as it comes, the sliding window."""
+        n = len(self.refs)   # (num_ref_idx_active_override_flag where that is fewer than the PPS says)
+        s = ue(0) + ue(5) + ue(0) + format(frame_num, '04b') + ('0' if n == self.nref else '1' + ue(n - 1)) + '0' + '0'
+        s += se(self.qp - 26) + ue(0) + se(0) + se(0)
+        for addr in range(self.wm * self.hm):
+            s += self.code_mb(addr, len(s))
+        if self.run:
+            s += self.flush_run()
+        s += '1'
+        s += '0' * (-len(s) % 8)
+        return bytes(int(s[i:i + 8], 2) for i in range(0, len(s), 8))
+
+
+def encode(srcs, wm, hm, qps, decide, level, keyint=0, nref=1):
+    """The pictures one after another: the first an IDR picture, so is every keyint-th after one, the others P pictures of
+    the nref pictures before them, back to the last IDR one. ( the slices' RBSPs, the Picture of each )."""
+    out, pics, refs, keys, fnum = [], [], [], 0, 0
+    for k, src in enumerate(srcs):
+        if k == 0 or (keyint and since == keyint):
+            pic, fnum, since, refs = Picture(src, wm, hm, qps[k], decide), 0, 0, []
+            out.append(pic.slice_rbsp(keys % 2))
+            keys += 1
+        else:
+            fnum += 1
+            pic = PPicture(src, wm, hm, qps[k], decide, refs, pics[-1].mbs, level, nref)
+            out.append(pic.slice_rbsp(fnum % 16))
+        since += 1
+        pics.append(pic)
+        refs = ([Reference(pic.deblocked(), wm, hm, k)] + refs)[:nref]
+    return out, pics
 
 
 def source(seed, wm, hm, kind):
@@ -433,6 +921,80 @@ def source(seed, wm, hm, kind):
             rows.append(row)
         out.append(rows)
     return out
+
+
+def moving(seed, wm, hm, kind, n, vx, vy, split):
+    """n pictures of a source( ) four macroblocks larger each way, seen through a window that starts 32 samples in and
+    moves by ( vx, vy ) half samples a picture (tests/h264_enc_p.tcyr fx_moving, the same integers); chroma by as many
+    half samples of its own, rounded down to whole ones after the luma's. A half sample across is the mean of two.
+    split: which luma samples move the other way, ( -vx, -vy ): 1 every other 8 rows, 2 every other 8 columns, 3 a
+    checkerboard of 8x8, 4 of 4x4; 0 none."""
+    big = source(seed, wm + 4, hm + 4, kind)
+    out = []
+    for k in range(n):
+        pic = []
+        for p in range(3):
+            s = 8 if p else 16
+            rows = []
+            for y in range(hm * s):
+                row = []
+                for x in range(wm * s):
+                    lx, ly = x * 16 // s, y * 16 // s
+                    other = (0, ly >> 3, lx >> 3, (lx ^ ly) >> 3, (lx ^ ly) >> 2)[split] & 1
+                    mx, my = (-vx * k, -vy * k) if other else (vx * k, vy * k)
+                    ox, oy = 32 + (mx >> 1), 32 + (my >> 1)
+                    if p:
+                        ox, oy = ox >> 1, oy >> 1
+                    row.append((big[p][y + oy][x + ox] + big[p][y + oy][x + ox + (mx & 1)] + 1) >> 1)
+                rows.append(row)
+            pic.append(rows)
+        out.append(pic)
+    return out
+
+
+def level_of(wm, hm, fps, nref):
+    """Table A-1's lowest level for wm x hm macroblocks at fps pictures a second, nref of them held: the small ones, and
+    level 6, the first that has more than 172 a second."""
+    if fps > 172:
+        return 60
+    return next(idc for idc, mbps, fs, dpb in ((10, 1485, 99, 396), (11, 3000, 396, 900), (12, 6000, 396, 2376),
+                                               (13, 11880, 396, 2376))
+                if wm * hm <= fs and max(wm, hm) ** 2 <= 8 * fs and wm * hm * fps <= mbps and nref * wm * hm <= dpb)
+
+
+P_CASES = [   # seed, kind, wm, hm, pictures, motion in half samples, split, QP, decide, key interval, references, rate
+    # motion alone, then each more the encoder may decide
+    (711, 0, 3, 3, 3, 12, 12, 0, 22, 8, 0, 1, 30), (719, 0, 3, 2, 18, 1, 0, 0, 36, 8, 0, 1, 30),
+    (701, 0, 3, 2, 3, 3, -1, 0, 28, 15, 0, 1, 30), (702, 2, 4, 3, 3, 5, 4, 0, 24, 15, 0, 1, 30),
+    (706, 1, 3, 1, 3, 1, 0, 0, 12, 15, 0, 1, 30), (714, 1, 2, 2, 2, 2, 0, 0, 0, 15, 0, 1, 30),
+    (713, 0, 2, 2, 3, 6, -2, 0, 51, 15, 0, 1, 30), (712, 3, 2, 2, 3, -3, -3, 0, 4, 15, 0, 1, 30),
+    (715, 2, 4, 2, 4, 17, -8, 0, 32, 15, 3, 1, 30), (717, 0, 5, 2, 2, 28, 3, 0, 27, 15, 0, 1, 30),
+    (718, 2, 3, 3, 3, -30, 30, 0, 16, 15, 0, 1, 30), (721, 1, 2, 2, 3, 0, 0, 0, 24, 10, 0, 1, 30),
+    # partitions: the halves, the quarters, the quarters cut
+    (731, 0, 3, 2, 3, 6, 2, 1, 26, 24, 0, 1, 30), (732, 0, 3, 2, 3, 4, -6, 2, 26, 31, 0, 1, 30),
+    (733, 0, 3, 3, 3, 8, 4, 3, 22, 31, 0, 1, 30), (734, 1, 2, 2, 3, 6, 2, 3, 30, 31, 0, 1, 30),
+    (735, 1, 3, 2, 3, 2, 2, 4, 26, 63, 0, 1, 30), (736, 1, 3, 2, 3, 12, -8, 4, 20, 63, 0, 1, 30),
+    (737, 0, 3, 3, 3, 4, 6, 4, 16, 63, 0, 1, 30), (738, 2, 4, 2, 3, 10, 10, 3, 18, 63, 0, 1, 30),
+    (739, 3, 3, 2, 3, 6, -4, 1, 34, 63, 0, 1, 30), (740, 3, 2, 3, 3, -5, 7, 2, 28, 56, 0, 1, 30),
+    (741, 1, 3, 2, 3, 24, 20, 4, 24, 63, 0, 1, 30), (742, 1, 2, 2, 2, 30, -30, 4, 14, 63, 0, 1, 30),
+    # several references: more held than there are yet, key frames between
+    (751, 0, 3, 2, 5, 3, 3, 0, 28, 63, 0, 2, 30), (752, 1, 2, 2, 5, 2, 6, 3, 30, 63, 0, 3, 30),
+    (753, 2, 3, 3, 4, 5, -5, 1, 20, 31, 0, 3, 30), (754, 1, 3, 1, 10, 1, 1, 4, 32, 63, 4, 2, 30),
+    (755, 3, 2, 2, 10, 1, -1, 2, 26, 63, 0, 8, 30), (756, 0, 2, 2, 6, 0, 0, 0, 24, 63, 0, 4, 30),
+    (757, 1, 2, 3, 4, 4, 4, 3, 36, 15, 0, 2, 30),
+    # level 6, where two macroblocks hold 16 vectors at most
+    (761, 1, 4, 2, 3, 6, 4, 4, 18, 63, 0, 1, 200), (762, 1, 3, 3, 3, 8, -4, 4, 24, 63, 0, 2, 200),
+    (763, 1, 4, 2, 3, 2, 4, 3, 22, 31, 0, 1, 200), (764, 0, 3, 3, 4, 6, 2, 4, 12, 63, 0, 1, 173),
+    # each of these shows a fault planted in the encoder that every sequence above let through (of 3,500 tried)
+    (21304, 2, 1, 2, 2, 2, 1, 3, 3, 63, 2, 3, 30),
+    (5516, 1, 4, 3, 3, -4, -11, 3, 48, 63, 0, 3, 200), (5676, 3, 2, 2, 3, 0, 6, 3, 50, 63, 0, 1, 30),
+    (5137, 1, 2, 2, 2, -4, -3, 2, 26, 63, 0, 2, 200), (5823, 2, 1, 2, 4, 0, -1, 1, 0, 63, 0, 1, 30),
+    (5226, 3, 4, 2, 4, -2, -8, 1, 47, 63, 0, 1, 200), (5638, 2, 1, 2, 3, -8, -10, 3, 10, 63, 0, 2, 30),
+    (5871, 3, 2, 3, 4, -3, 1, 1, 29, 63, 0, 3, 200), (5057, 2, 3, 3, 3, 1, -2, 3, 11, 61, 0, 3, 30),
+    (5626, 2, 3, 3, 3, -4, -3, 2, 30, 63, 0, 1, 30), (5603, 0, 3, 2, 3, -10, 12, 1, 1, 63, 0, 3, 30),
+    (5738, 3, 4, 2, 3, 3, -1, 0, 15, 63, 0, 3, 200), (5612, 3, 2, 1, 4, 2, -2, 2, 50, 63, 2, 3, 30),
+    (5447, 2, 2, 3, 3, 10, 8, 3, 22, 63, 0, 3, 30), (5742, 3, 4, 2, 4, 2, 2, 4, 49, 63, 0, 2, 30),
+]
 
 
 CASES = [   # seed, kind, wm, hm, QP, decide
@@ -521,9 +1083,40 @@ def answers():
             name, wm, hm, qp, decide, len(b), digest(b), *n))
 
 
+KINDS = (('16', 0), ('4', 0), ('pcm', 0), ('skip', 0), ('P', 0), ('P', 1), ('P', 2), ('P', 3))   # h264_encoder_mbs's
+
+
+def p_answer(c):
+    """One case: the slices' bytes and digest, and the P pictures' macroblocks by kind."""
+    seed, kind, wm, hm, n, vx, vy, split, qp, decide, keyint, nref, fps = c
+    srcs = moving(seed, wm, hm, kind, n, vx, vy, split)
+    rb, pics = encode(srcs, wm, hm, [qp] * n, decide, level_of(wm, hm, fps, nref), keyint, nref)
+    mbs = [m for p in pics if isinstance(p, PPicture) for m in p.mbs]
+    kinds = [sum((m.kind, min(m.mbt, 3) if m.kind == 'P' else 0) == k for m in mbs) for k in KINDS]
+    d = 0
+    for b in rb:
+        for k, v in enumerate(b):
+            d = (d * 31 + v + k) % (1 << 40)
+    return sum(map(len, rb)), d, kinds
+
+
+def p_answers():
+    print('    # h264_enc_ref.py --p-answers: (seed, source kind, macroblocks wide, high, pictures, motion x, y, split, QP,')
+    print('    # decide, key interval, references, pictures a second) -> the slices\' RBSPs, all bytes and digest; then the P')
+    print('    # pictures\' macroblocks: Intra_16x16, I_NxN, I_PCM, P_Skip, P_L0_16x16, 16x8, 8x16, 8x8')
+    with concurrent.futures.ProcessPoolExecutor(int(os.environ.get('JOBS', os.cpu_count() or 4))) as ex:
+        for c, (size, d, kinds) in zip(P_CASES, ex.map(p_answer, P_CASES)):
+            args = ', '.join(str(v) if v >= 0 else '0 - %d' % -v for v in c)
+            print('    pkat(%s,\n      %d, %d, %s);' % (args, size, d, ', '.join(map(str, kinds))))
+
+
 if __name__ == '__main__':
-    if '--lambda' in sys.argv:
+    if '--p-answers' in sys.argv:
+        p_answers()
+    elif '--lambda' in sys.argv:
         print([lam(q) for q in range(52)])
+        print([lam(q, 0.68) for q in range(52)])
+        print([lam_me(q) for q in range(52)])
     elif '--fits' in sys.argv:
         print('%d %d' % fits_digest())
     else:

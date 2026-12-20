@@ -1,0 +1,850 @@
+# tests/h264_enc_p.tcyr — H.264: the encoder's P pictures (0.9.5, src/h264_enc.cyr, src/h264_enc_p.cyr).
+#
+# That its streams are H.264 and decode to its reconstruction is judged by ffmpeg and openh264 in `make
+# conformance-h264` (section enc). What no decoder can judge is whether it chose well, so the choices are held here, bit
+# for bit, to scripts/refs/h264_enc_ref.py: a second encoder, written from this one's stated rules over spec-literal
+# ports, that searches, predicts, filters and codes the same moving pictures. Beside them: when a picture is a key frame
+# and what the headers then say, the level the reference asks for, the round trip through drishti's own decoder with
+# freed memory poisoned, the memory bound, and every failed allocation.
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 7.3.3, 7.4.3, 8.2.1.3, 8.2.5.3, A.3.1 (Table A-1).
+include "src/main.cyr"
+
+var Lcg = 0;
+fn lcg(): i64 {
+    Lcg = ((Lcg * 1103515245) + 12345) & 2147483647;
+    return Lcg >> 8;
+}
+
+# The port's source( ) over wm x hm macroblocks (as tests/h264_enc.tcyr's fx_source: kind 0 ramps and edges with a
+# little noise, 1 noise, 2 smooth, 3 zeros and noise).
+fn fx_source(seed, wm, hm, kind): i64 {
+    var e = 0;
+    var f = dr_frame_new(wm * 16, hm * 16, 3, 1, 1, 8, 0, &e);
+    Lcg = seed;
+    var p = 0;
+    while (p < 3) {
+        var n = 16;
+        if (p > 0) { n = 8; }
+        var a = (lcg() % 7) + 1;
+        var b = (lcg() % 5) + 1;
+        var edge = lcg() % (wm * n);
+        var y = 0;
+        while (y < (hm * n)) {
+            var x = 0;
+            while (x < (wm * n)) {
+                var r = lcg();
+                var v = 40 + (x * a) + (y * b) + (r % 5);
+                if ((x + (y >> 1)) > edge) { v = v + 90; }
+                if (kind == 1) { v = r & 255; }
+                if (kind == 2) { v = 60 + (((x * a) + (y * b)) >> 2); }
+                if (kind == 3) {
+                    v = (r >> 3) & 255;
+                    if ((r & 3) != 0) { v = 0; }
+                }
+                if (v > 255) { v = 255; }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+
+# The port's moving( ): picture k of a w x h window (samples) over a source four macroblocks larger each way, moving by
+# ( vx, vy ) half samples a picture; a half sample across is the mean of two. split: which luma samples move the other
+# way: 1 every other 8 rows, 2 every other 8 columns, 3 a checkerboard of 8x8, 4 of 4x4; 0 none.
+fn fx_moving(big, w, h, vx, vy, split, k): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 0, &e);
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var lx = x << (p > 0);
+                var ly = y << (p > 0);
+                var other = 0;
+                if (split == 1) { other = (ly >> 3) & 1; }
+                if (split == 2) { other = (lx >> 3) & 1; }
+                if (split == 3) { other = ((lx ^ ly) >> 3) & 1; }
+                if (split == 4) { other = ((lx ^ ly) >> 2) & 1; }
+                var mx = vx * k;
+                var my = vy * k;
+                if (other) { mx = 0 - mx; my = 0 - my; }
+                var ox = x + ((32 + (mx >>> 1)) >>> (p > 0));
+                var oy = y + ((32 + (my >>> 1)) >>> (p > 0));
+                var v = dr_frame_get(big, p, ox, oy) + dr_frame_get(big, p, ox + (mx & 1), oy) + 1;
+                dr_frame_set(f, p, x, y, v >> 1);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+
+# The slice of the access unit au[ 0 .. len ): its RBSP's bytes into the running digest; returns them.
+var Dig = 0;
+fn fx_slice(au, len): i64 {
+    var s = h264_scan_init(au, len);
+    var nal = 0;
+    var n = 0;
+    while (1) {
+        if (h264_scan_next(s, &nal, &n) != DR_OK) { return 0; }
+        var t = load8(nal) & 31;
+        if ((t == H264_NAL_IDR) || (t == H264_NAL_SLICE)) { break; }
+    }
+    var rb = 0;
+    var rn = 0;
+    if (h264_rbsp_extract(nal + 1, n - 1, &rb, &rn) != DR_OK) { return 0; }
+    var k = 0;
+    while (k < rn) { Dig = ((Dig * 31) + load8(rb + k) + k) & 1099511627775; k = k + 1; }
+    return rn;
+}
+
+var Kat_N = 0;
+var Kat_Bad = 0;
+fn pkat(seed, kind, wm, hm, n, vx, vy, split, qp, decide, keyint, refs, fps, bytes, dig, n16, n4, npcm, nskip, np, nw,
+  nt, nq): i64 {
+    var err = 0;
+    var big = fx_source(seed, wm + 4, hm + 4, kind);
+    var e = h264_encoder_new(qp, decide, &err);
+    h264_encoder_set_key_interval(e, keyint);
+    h264_encoder_set_refs(e, refs);
+    h264_encoder_set_frame_rate(e, fps, 1);
+    var got[64];   # 64 bytes: the P pictures' macroblocks of each kind (8 i64)
+    dr_fill(&got, 0, 64);
+    Dig = 0;
+    var total = 0;
+    var k = 0;
+    while (k < n) {
+        var len = 0;
+        var au = h264_encoder_encode(e, fx_moving(big, wm * 16, hm * 16, vx, vy, split, k), &len, 0, &err);
+        if (au != 0) { total = total + fx_slice(au, len); }
+        var i = 0;
+        while ((i < 8) && (h264_encoder_last_key(e) == 0)) {
+            store64(&got + (i * 8), load64(&got + (i * 8)) + h264_encoder_mbs(e, i));
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    var ok = (total == bytes) && (Dig == dig) && (load64(&got) == n16) && (load64(&got + 8) == n4);
+    ok = ok && (load64(&got + 16) == npcm) && (load64(&got + 24) == nskip) && (load64(&got + 32) == np);
+    ok = ok && (load64(&got + 40) == nw) && (load64(&got + 48) == nt) && (load64(&got + 56) == nq);
+    if (ok == 0) {
+        Kat_Bad = Kat_Bad + 1;
+        print("  differs from the port: seed ", 30);
+        print_num(seed);
+        print("\n", 1);
+    }
+    Kat_N = Kat_N + 1;
+    return 0;
+}
+
+fn test_kats(): i64 {
+    # h264_enc_ref.py --p-answers: (seed, source kind, macroblocks wide, high, pictures, motion x, y, split, QP,
+    # decide, key interval, references, pictures a second) -> the slices' RBSPs, all bytes and digest; then the P
+    # pictures' macroblocks: Intra_16x16, I_NxN, I_PCM, P_Skip, P_L0_16x16, 16x8, 8x16, 8x8
+    pkat(711, 0, 3, 3, 3, 12, 12, 0, 22, 8, 0, 1, 30,
+      110, 211149458743, 4, 0, 0, 12, 2, 0, 0, 0);
+    pkat(719, 0, 3, 2, 18, 1, 0, 0, 36, 8, 0, 1, 30,
+      345, 218597146088, 3, 0, 0, 70, 29, 0, 0, 0);
+    pkat(701, 0, 3, 2, 3, 3, 0 - 1, 0, 28, 15, 0, 1, 30,
+      108, 851503374455, 0, 0, 0, 8, 4, 0, 0, 0);
+    pkat(702, 2, 4, 3, 3, 5, 4, 0, 24, 15, 0, 1, 30,
+      138, 1094071766913, 9, 0, 0, 3, 12, 0, 0, 0);
+    pkat(706, 1, 3, 1, 3, 1, 0, 0, 12, 15, 0, 1, 30,
+      3255, 994270168343, 0, 0, 3, 0, 3, 0, 0, 0);
+    pkat(714, 1, 2, 2, 2, 2, 0, 0, 0, 15, 0, 1, 30,
+      2756, 755608776563, 0, 0, 1, 0, 3, 0, 0, 0);
+    pkat(713, 0, 2, 2, 3, 6, 0 - 2, 0, 51, 15, 0, 1, 30,
+      32, 933800646420, 0, 0, 0, 8, 0, 0, 0, 0);
+    pkat(712, 3, 2, 2, 3, 0 - 3, 0 - 3, 0, 4, 15, 0, 1, 30,
+      4623, 629372878370, 0, 0, 5, 0, 3, 0, 0, 0);
+    pkat(715, 2, 4, 2, 4, 17, 0 - 8, 0, 32, 15, 3, 1, 30,
+      119, 203647180738, 2, 0, 0, 4, 10, 0, 0, 0);
+    pkat(717, 0, 5, 2, 2, 28, 3, 0, 27, 15, 0, 1, 30,
+      111, 484592416731, 7, 0, 0, 0, 3, 0, 0, 0);
+    pkat(718, 2, 3, 3, 3, 0 - 30, 30, 0, 16, 15, 0, 1, 30,
+      283, 449975826037, 5, 0, 0, 0, 13, 0, 0, 0);
+    pkat(721, 1, 2, 2, 3, 0, 0, 0, 24, 10, 0, 1, 30,
+      1136, 706647877638, 0, 0, 0, 8, 0, 0, 0, 0);
+    pkat(731, 0, 3, 2, 3, 6, 2, 1, 26, 24, 0, 1, 30,
+      111, 351171828419, 1, 0, 0, 4, 7, 0, 0, 0);
+    pkat(732, 0, 3, 2, 3, 4, 0 - 6, 2, 26, 31, 0, 1, 30,
+      38, 604616155936, 0, 0, 0, 12, 0, 0, 0, 0);
+    pkat(733, 0, 3, 3, 3, 8, 4, 3, 22, 31, 0, 1, 30,
+      132, 212188981514, 0, 0, 0, 12, 6, 0, 0, 0);
+    pkat(734, 1, 2, 2, 3, 6, 2, 3, 30, 31, 0, 1, 30,
+      2428, 457073176785, 0, 4, 0, 0, 2, 0, 0, 2);
+    pkat(735, 1, 3, 2, 3, 2, 2, 4, 26, 63, 0, 1, 30,
+      4366, 1026631292967, 1, 5, 0, 0, 3, 0, 0, 3);
+    pkat(736, 1, 3, 2, 3, 12, 0 - 8, 4, 20, 63, 0, 1, 30,
+      6079, 550178253959, 0, 11, 1, 0, 0, 0, 0, 0);
+    pkat(737, 0, 3, 3, 3, 4, 6, 4, 16, 63, 0, 1, 30,
+      160, 84793062434, 0, 0, 0, 12, 6, 0, 0, 0);
+    pkat(738, 2, 4, 2, 3, 10, 10, 3, 18, 63, 0, 1, 30,
+      522, 483789191259, 8, 0, 0, 0, 0, 0, 0, 8);
+    pkat(739, 3, 3, 2, 3, 6, 0 - 4, 1, 34, 63, 0, 1, 30,
+      2724, 380384896952, 0, 0, 0, 0, 1, 9, 0, 2);
+    pkat(740, 3, 2, 3, 3, 0 - 5, 7, 2, 28, 56, 0, 1, 30,
+      3699, 227987605481, 4, 0, 0, 0, 2, 0, 4, 2);
+    pkat(741, 1, 3, 2, 3, 24, 20, 4, 24, 63, 0, 1, 30,
+      5080, 824432108512, 0, 12, 0, 0, 0, 0, 0, 0);
+    pkat(742, 1, 2, 2, 2, 30, 0 - 30, 4, 14, 63, 0, 1, 30,
+      3096, 93700690491, 0, 0, 4, 0, 0, 0, 0, 0);
+    pkat(751, 0, 3, 2, 5, 3, 3, 0, 28, 63, 0, 2, 30,
+      124, 819378838135, 0, 0, 0, 11, 9, 2, 1, 1);
+    pkat(752, 1, 2, 2, 5, 2, 6, 3, 30, 63, 0, 3, 30,
+      4366, 102490378873, 0, 11, 0, 0, 1, 0, 0, 4);
+    pkat(753, 2, 3, 3, 4, 5, 0 - 5, 1, 20, 31, 0, 3, 30,
+      247, 121334634024, 4, 0, 0, 0, 0, 23, 0, 0);
+    pkat(754, 1, 3, 1, 10, 1, 1, 4, 32, 63, 4, 2, 30,
+      5557, 191989763705, 1, 12, 0, 0, 4, 1, 0, 3);
+    pkat(755, 3, 2, 2, 10, 1, 0 - 1, 2, 26, 63, 0, 8, 30,
+      6135, 340457762482, 0, 0, 0, 0, 0, 0, 19, 17);
+    pkat(756, 0, 2, 2, 6, 0, 0, 0, 24, 63, 0, 4, 30,
+      74, 549323251894, 0, 0, 0, 20, 0, 0, 0, 0);
+    pkat(757, 1, 2, 3, 4, 4, 4, 3, 36, 15, 0, 2, 30,
+      4008, 663672834730, 1, 13, 0, 0, 4, 0, 0, 0);
+    pkat(761, 1, 4, 2, 3, 6, 4, 4, 18, 63, 0, 1, 200,
+      8454, 479390029239, 0, 0, 8, 0, 5, 0, 0, 3);
+    pkat(762, 1, 3, 3, 3, 8, 0 - 4, 4, 24, 63, 0, 2, 200,
+      7226, 219895879738, 0, 9, 0, 0, 4, 1, 1, 3);
+    pkat(763, 1, 4, 2, 3, 2, 4, 3, 22, 31, 0, 1, 200,
+      6110, 65749716899, 0, 2, 0, 0, 0, 0, 0, 14);
+    pkat(764, 0, 3, 3, 4, 6, 2, 4, 12, 63, 0, 1, 173,
+      1240, 369382307691, 2, 0, 0, 0, 25, 0, 0, 0);
+    pkat(21304, 2, 1, 2, 2, 2, 1, 3, 3, 63, 2, 3, 30,
+      285, 499866724028, 0, 0, 0, 0, 0, 0, 0, 2);
+    pkat(5516, 1, 4, 3, 3, 0 - 4, 0 - 11, 3, 48, 63, 0, 3, 200,
+      1357, 1076724141546, 0, 0, 0, 0, 5, 7, 2, 10);
+    pkat(5676, 3, 2, 2, 3, 0, 6, 3, 50, 63, 0, 1, 30,
+      260, 344985272695, 0, 0, 0, 0, 4, 2, 0, 2);
+    pkat(5137, 1, 2, 2, 2, 0 - 4, 0 - 3, 2, 26, 63, 0, 2, 200,
+      1798, 451199177351, 0, 0, 0, 0, 0, 1, 2, 1);
+    pkat(5823, 2, 1, 2, 4, 0, 0 - 1, 1, 0, 63, 0, 1, 30,
+      300, 241474653643, 0, 0, 0, 0, 2, 4, 0, 0);
+    pkat(5226, 3, 4, 2, 4, 0 - 2, 0 - 8, 1, 47, 63, 0, 1, 200,
+      1424, 597237980007, 1, 0, 0, 0, 4, 10, 2, 7);
+    pkat(5638, 2, 1, 2, 3, 0 - 8, 0 - 10, 3, 10, 63, 0, 2, 30,
+      282, 177040970053, 1, 0, 0, 0, 0, 0, 0, 3);
+    pkat(5871, 3, 2, 3, 4, 0 - 3, 1, 1, 29, 63, 0, 3, 200,
+      3637, 687198715213, 0, 0, 0, 0, 2, 8, 1, 7);
+    pkat(5057, 2, 3, 3, 3, 1, 0 - 2, 3, 11, 61, 0, 3, 30,
+      523, 93323121958, 0, 0, 0, 0, 0, 0, 0, 18);
+    pkat(5626, 2, 3, 3, 3, 0 - 4, 0 - 3, 2, 30, 63, 0, 1, 30,
+      129, 229554146596, 4, 0, 0, 0, 0, 0, 11, 3);
+    pkat(5603, 0, 3, 2, 3, 0 - 10, 12, 1, 1, 63, 0, 3, 30,
+      923, 1047129385922, 0, 2, 0, 6, 2, 1, 0, 1);
+    pkat(5738, 3, 4, 2, 3, 3, 0 - 1, 0, 15, 63, 0, 3, 200,
+      6610, 288879297878, 0, 0, 0, 0, 15, 1, 0, 0);
+    pkat(5612, 3, 2, 1, 4, 2, 0 - 2, 2, 50, 63, 2, 3, 30,
+      208, 337392522464, 0, 0, 0, 0, 2, 2, 0, 0);
+    pkat(5447, 2, 2, 3, 3, 10, 8, 3, 22, 63, 0, 3, 30,
+      268, 878167761058, 5, 0, 0, 0, 0, 0, 0, 7);
+    pkat(5742, 3, 4, 2, 4, 2, 2, 4, 49, 63, 0, 2, 30,
+      633, 501128369679, 0, 0, 0, 3, 12, 2, 5, 2);
+    assert_eq(Kat_N, 50, "50 sequences");
+    assert_eq(Kat_Bad, 0, "every P picture's slice is the port's, bit for bit");
+    return 0;
+}
+
+# ================================================================
+# Through the decoder
+# ================================================================
+
+fn same(a, b): i64 {
+    if ((dr_frame_width(a) != dr_frame_width(b)) || (dr_frame_height(a) != dr_frame_height(b))) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+# The words of the encoder's macroblock records that are not the decoder's own (CABAC's flags aside, +304): what a later
+# macroblock and the loop filter read of them is then what the decoder reads.
+fn records_bad(e, d): i64 {
+    var mine = load64(e + H264E_PIC);
+    var theirs = h264_decoder_pic(d);
+    var n = h264_pic_width(mine) * h264_pic_height(mine);
+    var bad = 0;
+    var k = 0;
+    while (k < n) {
+        var off = 0;
+        while (off < H264_MB_SIZE) {
+            var alike = load64(h264_pic_mb(mine, k) + off) == load64(h264_pic_mb(theirs, k) + off);
+            if ((alike == 0) && (off != H264_MB_CABAC)) { bad = bad + 1; }
+            off = off + 8;
+        }
+        k = k + 1;
+    }
+    return bad;
+}
+
+# n pictures of a w x h window moving by ( vx, vy ) half samples, at QP qp (moving by dq), a key frame every keyint,
+# each decoded as it comes: how many come back as reconstructed, with the encoder's own records in the decoder
+fn trip(seed, kind, w, h, n, vx, vy, split, qp, dq, decide, keyint, refs): i64 {
+    var err = 0;
+    var big = fx_source(seed, ((w + 15) / 16) + 4, ((h + 15) / 16) + 4, kind);
+    var e = h264_encoder_new(qp, decide, &err);
+    h264_encoder_set_key_interval(e, keyint);
+    h264_encoder_set_refs(e, refs);
+    var d = h264_decoder_new();
+    var good = 0;
+    var k = 0;
+    while (k < n) {
+        h264_encoder_set_qp(e, qp + (k * dq));
+        var len = 0;
+        var rec = 0;
+        var used = 0;
+        var au = h264_encoder_encode(e, fx_moving(big, w, h, vx, vy, split, k), &len, &rec, &err);
+        if (au == 0) { return 0 - err; }
+        if (h264_decoder_push_annexb(d, au, len, &used) != DR_OK) { return 0 - 1000; }
+        if (used != len) { return 0 - 1001; }
+        # the picture is whole, but nothing says so before the next access unit: ask for it (its references stay)
+        if (h264_decoder_flush(d) != DR_OK) { return 0 - 1002; }
+        var f = h264_decoder_output(d);
+        if (f == 0) { return 0 - 1003; }
+        if (records_bad(e, d) != 0) { return 0 - 1004; }
+        good = good + same(f, rec);
+        if (h264_decoder_output(d) != 0) { return 0 - 1005; }
+        k = k + 1;
+    }
+    return good;
+}
+
+fn test_round_trip(): i64 {
+    dr_alloc_set_poison(1);
+    assert_eq(trip(21, 0, 48, 32, 6, 3, 2, 0, 20, 4, 63, 0, 1), 6, "48 x 32, QP 20 to 40");
+    assert_eq(trip(22, 0, 2, 2, 5, 1, 1, 0, 24, 0, 63, 0, 1), 5, "2 x 2");
+    assert_eq(trip(23, 2, 34, 18, 5, 5, 0 - 3, 1, 24, 6, 63, 2, 1), 5, "34 x 18, cropped, a key frame in two");
+    assert_eq(trip(24, 1, 16, 50, 4, 2, 4, 2, 14, 4, 63, 0, 2), 4, "16 x 50, noise about the 3200-bit limit");
+    assert_eq(trip(25, 3, 62, 16, 4, 0 - 4, 1, 3, 0, 1, 63, 0, 1), 4, "62 x 16, zero samples at the lowest QPs");
+    assert_eq(trip(26, 1, 48, 48, 4, 0, 0, 0, 51, 0 - 17, 15, 0, 1), 4, "noise standing still, QP 51 down to 0");
+    assert_eq(trip(27, 0, 64, 48, 20, 2, 1, 0, 33, 0, 8, 0, 3), 20, "20 pictures, past frame_num's 16, motion alone");
+    assert_eq(trip(28, 2, 80, 48, 3, 31, 0 - 25, 0, 28, 0, 15, 0, 1), 3, "15.5 samples a picture, to the edges");
+    assert_eq(trip(29, 1, 64, 48, 5, 6, 4, 4, 22, 2, 63, 0, 3), 5, "4 x 4 areas moving against each other");
+    assert_eq(trip(30, 1, 48, 48, 12, 1, 2, 3, 30, 0, 63, 5, 8), 12, "eight references, a key frame in five");
+    dr_alloc_set_poison(0);
+    return 0;
+}
+
+# ================================================================
+# Key frames and headers
+# ================================================================
+
+# What access unit au says: its NAL units' types one after another, a digit each, first unit the highest; its slice
+# header, parsed with st, at *out_sh (its parameter sets stored first when it has any)
+fn fx_unit_types(au, len, st, out_sh): i64 {
+    var s = h264_scan_init(au, len);
+    var types = 0;
+    var nal = 0;
+    var n = 0;
+    var err = 0;
+    while (h264_scan_next(s, &nal, &n) == DR_OK) {
+        var t = load8(nal) & 31;
+        var rb = 0;
+        var rn = 0;
+        h264_rbsp_extract(nal + 1, n - 1, &rb, &rn);
+        types = (types * 10) + t;
+        if (t == H264_NAL_SPS) { h264_ps_store_add_sps(st, rb, rn); }
+        if (t == H264_NAL_PPS) { h264_ps_store_add_pps(st, rb, rn); }
+        if ((t == H264_NAL_IDR) || (t == H264_NAL_SLICE)) {
+            store64(out_sh, h264_slice_header_parse(dr_br_init(rb, rn), t, (load8(nal) >> 5) & 3, st, &err));
+        }
+    }
+    return types;
+}
+
+fn test_keys(): i64 {
+    var err = 0;
+    var st = h264_ps_store_new();
+    var big = fx_source(31, 6, 6, 2);
+    var e = h264_encoder_new(28, 15, &err);
+    assert_eq(h264_encoder_set_key_interval(e, 5), DR_OK, "a key frame in five");
+    assert_eq(h264_encoder_last_key(e), 0, "no picture yet, no key frame");
+    var k = 0;
+    var keys = 0;          # bit k: picture k was one
+    var ids = 0;           # idr_pic_id of each, a bit each
+    var nkeys = 0;
+    var bad = 0;
+    var since = 0;         # the pictures since the last one
+    while (k < 23) {
+        if (k == 8) { h264_encoder_force_key(e); }
+        var len = 0;
+        var sh = 0;
+        var au = h264_encoder_encode(e, fx_moving(big, 32, 32, 1, 0, 0, k), &len, 0, &err);
+        var types = fx_unit_types(au, len, st, &sh);
+        # B.1.2: the first NAL unit of an access unit, an SPS and a PPS after 4 bytes
+        if ((load32(au) != 16777216) || (sh == 0)) { bad = bad + 1; }
+        if (h264_encoder_last_key(e)) {
+            keys = keys | (1 << k);
+            ids = ids | (h264_sh_idr_pic_id(sh) << nkeys);
+            nkeys = nkeys + 1;
+            since = 0;
+            if ((types != 785) || (h264_sh_frame_num(sh) != 0) || (h264_sh_slice_type(sh) != 7)) { bad = bad + 1; }
+            if (h264_sh_nal_ref_idc(sh) != 3) { bad = bad + 1; }
+        } else {
+            since = since + 1;
+            if ((types != 1) || (h264_sh_frame_num(sh) != since) || (h264_sh_slice_type(sh) != 5)) { bad = bad + 1; }
+            if ((h264_sh_nal_ref_idc(sh) != 2) || (h264_sh_num_ref_l0_minus1(sh) != 0)) { bad = bad + 1; }
+            if ((h264_sh_override_flag(sh) != 0) || (h264_sh_rplm_flag(sh, 0) != 0)) { bad = bad + 1; }
+        }
+        if (h264_sh_qp(sh) != 28) { bad = bad + 1; }
+        k = k + 1;
+    }
+    # 0, 5, forced at 8, then 13, 18
+    assert_eq(keys, 1 + 32 + 256 + 8192 + 262144, "the first, each fifth, the one asked for, and each fifth after it");
+    assert_eq(ids, 2 + 8, "idr_pic_id 0, 1, 0, 1, 0");
+    assert_eq(bad, 0, "each access unit its units and its header");
+    # frame_num over a long run: modulo 16, and no key frame without an interval
+    e = h264_encoder_new(40, 8, &err);
+    k = 0;
+    while (k < 40) {
+        var l2 = 0;
+        var sh2 = 0;
+        var a2 = h264_encoder_encode(e, fx_moving(big, 16, 16, 0, 0, 0, 0), &l2, 0, &err);
+        fx_unit_types(a2, l2, st, &sh2);
+        if ((h264_sh_frame_num(sh2) != (k & 15)) || (h264_encoder_last_key(e) != (k == 0))) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "frame_num modulo 16 over 40 pictures, the first alone a key frame");
+    # without H264ENC_DECIDE_P every picture is one, whatever the interval
+    e = h264_encoder_new(40, 7, &err);
+    h264_encoder_set_key_interval(e, 9);
+    k = 0;
+    while (k < 3) {
+        var l3 = 0;
+        h264_encoder_encode(e, fx_moving(big, 16, 16, 0, 0, 0, 0), &l3, 0, &err);
+        bad = bad + (1 - h264_encoder_last_key(e));
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "every picture a key frame without P pictures");
+    # a picture refused leaves a forced key frame waiting
+    e = h264_encoder_new(40, 8, &err);
+    var l4 = 0;
+    h264_encoder_encode(e, fx_moving(big, 16, 16, 0, 0, 0, 0), &l4, 0, &err);
+    h264_encoder_force_key(e);
+    assert_eq(h264_encoder_encode(e, 0, &l4, 0, &err), 0, "no picture");
+    h264_encoder_encode(e, fx_moving(big, 16, 16, 0, 0, 0, 0), &l4, 0, &err);
+    assert_eq(h264_encoder_last_key(e), 1, "the next one is the key frame asked for");
+    h264_encoder_encode(e, fx_moving(big, 16, 16, 0, 0, 0, 0), &l4, 0, &err);
+    assert_eq(h264_encoder_last_key(e), 0, "and the one after it is not");
+    assert_eq(h264_encoder_set_key_interval(e, 0), DR_OK, "an interval of 0: none");
+    assert_eq(h264_encoder_set_key_interval(e, 0 - 1), DR_ERR_BOUNDS, "one of -1");
+    assert_eq(h264_encoder_set_key_interval(0, 1), DR_ERR_BOUNDS, "no encoder");
+    assert_eq(h264_encoder_force_key(0), DR_ERR_BOUNDS, "none to force");
+    assert_eq(h264_encoder_last_key(0), 0, "and none that coded one");
+    h264_encoder_set_key_interval(e, 1);
+    var ku = h264_encoder_encode(e, fx_moving(big, 16, 16, 0, 0, 0, 0), &l4, 0, &err);
+    assert_eq(h264_encoder_last_key(e), 1, "an interval of 1: every picture");
+    # B.1.2: zero_byte before an SPS, a PPS and an access unit's first NAL unit; the IDR slice needs none
+    var i = 0;
+    var long = 0;
+    var starts = 0;
+    while (i < (l4 - 3)) {
+        if (((load32(ku + i) & 16777215) == 65536)) {   # 00 00 01
+            starts = starts + 1;
+            if ((i > 0) && (load8(ku + i - 1) == 0)) { long = long + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq((starts * 10) + long, 32, "three start codes, two of them of four bytes");
+    assert_eq(h264_encoder_mbs(e, 0 - 1) + h264_encoder_mbs(e, 8), 0, "no kind -1, none past the last");
+    assert_eq(h264_encoder_mbs(0, 4), 0, "and no encoder's");
+    return 0;
+}
+
+# The references asked for: in the SPS, the PPS and the level, and in each slice's list as many as there are yet.
+fn test_refs(): i64 {
+    var err = 0;
+    var st = h264_ps_store_new();
+    var big = fx_source(32, 6, 6, 0);
+    var e = h264_encoder_new(28, 8, &err);
+    assert_eq(h264_encoder_set_refs(e, 0), DR_ERR_BOUNDS, "no reference");
+    assert_eq(h264_encoder_set_refs(e, 9), DR_ERR_BOUNDS, "nine");
+    assert_eq(h264_encoder_set_refs(0, 1), DR_ERR_BOUNDS, "no encoder");
+    assert_eq(h264_encoder_set_refs(e, 8), DR_OK, "eight");
+    assert_eq(h264_encoder_set_refs(e, 1), DR_OK, "one");
+    assert_eq(h264_encoder_set_refs(e, 3), DR_OK, "three");
+    h264_encoder_set_key_interval(e, 6);
+    var k = 0;
+    var bad = 0;
+    while (k < 12) {
+        var len = 0;
+        var sh = 0;
+        var au = h264_encoder_encode(e, fx_moving(big, 32, 32, 2, 1, 0, k), &len, 0, &err);
+        fx_unit_types(au, len, st, &sh);
+        var held = k % 6;   # the pictures since the key frame, three at most
+        if (held > 3) { held = 3; }
+        if (held > 0) {
+            if (h264_sh_num_ref_l0_minus1(sh) != (held - 1)) { bad = bad + 1; }
+            if (h264_sh_override_flag(sh) != (held != 3)) { bad = bad + 1; }
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "each P picture's list: what the key frame left, then three");
+    assert_eq(h264_encoder_set_refs(e, 2), DR_ERR_BOUNDS, "not once a picture is coded");
+    var sps = h264_ps_store_sps(st, 0);
+    assert_eq(h264_sps_max_num_ref_frames(sps), 3, "max_num_ref_frames 3");
+    assert_eq(load64(sps + 384), 3, "max_dec_frame_buffering 3");
+    assert_eq(h264_pps_ref_idx_l0_default_minus1(h264_ps_store_pps(st, 0)), 2, "the PPS's default list: three");
+    # without P pictures none, whatever was asked for
+    var i = h264_encoder_new(28, 7, &err);
+    h264_encoder_set_refs(i, 4);
+    var l2 = 0;
+    var s2 = 0;
+    fx_unit_types(h264_encoder_encode(i, fx_moving(big, 32, 32, 0, 0, 0, 0), &l2, 0, &err), l2, st, &s2);
+    assert_eq(h264_sps_max_num_ref_frames(h264_ps_store_sps(st, 0)), 0, "none for key frames alone");
+    assert_eq(h264_pps_ref_idx_l0_default_minus1(h264_ps_store_pps(st, 0)), 0, "nor in the PPS");
+    # the level holds them: 99 macroblocks, 4 of them level 1's 396, 8 level 1.1's 792 of 900
+    var rec = alloc(H264_SPS_SIZE);
+    e = h264_encoder_new(28, 8, &err);
+    h264_encoder_set_frame_rate(e, 15, 1);
+    h264_encoder_set_refs(e, 4);
+    h264_enc_sps(e, rec, 176, 144);
+    assert_eq(h264_sps_level_idc(rec), 10, "four QCIF references at 15: level 1");
+    h264_encoder_set_refs(e, 5);
+    h264_enc_sps(e, rec, 176, 144);
+    assert_eq(h264_sps_level_idc(rec), 11, "five: level 1.1");
+    return 0;
+}
+
+# The level's limits on motion vectors, which the writer does not know (A.3.1 m, A.3.3 f).
+fn test_limits(): i64 {
+    var err = 0;
+    var e = h264_encoder_new(28, 8, &err);
+    var bad = 0;
+    var k = 0;
+    while (k <= 16) {
+        store64(e + H264E_MVS, k);
+        store64(e + H264E_LEVEL, 30);
+        if (h264_enc_p_budget(e) != 16) { bad = bad + 1; }
+        store64(e + H264E_LEVEL, 31);
+        var want = 16 - k;
+        if (want > 15) { want = 15; }
+        if (h264_enc_p_budget(e) != want) { bad = bad + 100; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "16 vectors up to level 3; from 3.1 what the last macroblock left of 16, 15 at most");
+    var mb = alloc(H264_MB_SIZE);
+    h264_enc_p_record(mb, 0, 20);
+    assert_eq(h264_enc_p_count(mb), 1, "P_L0_16x16 has one");
+    store64(mb + 16, 1);
+    assert_eq(h264_enc_p_count(mb), 2, "16x8 two");
+    store64(mb + 16, 2);
+    assert_eq(h264_enc_p_count(mb), 2, "8x16 two");
+    store64(mb + 16, 3);
+    assert_eq(h264_enc_p_count(mb), 4, "8x8 four");
+    store32(mb + H264_MB_SUB, 50462976);   # 0, 1, 2, 3
+    assert_eq(h264_enc_p_count(mb), 1 + 2 + 2 + 4, "a quarter 1, 2, 2 or 4");
+    store64(mb + 16, 4);
+    assert_eq(h264_enc_p_count(mb), 9, "in P_8x8ref0 too");
+    store64(mb + 8, H264_MB_P_SKIP);
+    assert_eq(h264_enc_p_count(mb), 1, "P_Skip one");
+    store64(mb + 8, H264_MB_I16X16);
+    assert_eq(h264_enc_p_count(mb), 0, "an Intra one none");
+    # quarter 1 in two halves, the second moved by v: what they span, and 5 more each way
+    var p = h264_pic_new();
+    store64(p, 2);
+    h264_enc_p_record(mb, 3, 20);
+    store64(e + H264E_LEVEL, 30);
+    var most = 0 - 1;
+    k = 0;
+    while (k < 60) {
+        h264_mv_set(p, mb, 8, 0, 8, 4, 0, 5, 3, 0);
+        h264_mv_set(p, mb, 8, 4, 8, 4, 0, 5, 3 + (k * 4), 0);
+        if (h264_enc_p_rect_ok(e, mb, 1, 1)) { most = k; }
+        k = k + 1;
+    }
+    assert_eq(most, 31, "8x4: 13 samples wide, so 44 high at most: 8 + 31 + 5");
+    h264_mv_set(p, mb, 12, 4, 4, 4, 0, 5 + (4 * 11), 3, 0);
+    h264_mv_set(p, mb, 8, 0, 4, 4, 0, 5, 3, 0);
+    h264_mv_set(p, mb, 12, 0, 4, 4, 0, 5, 3, 0);
+    h264_mv_set(p, mb, 8, 4, 4, 4, 0, 5, 3 + (4 * 11), 0);
+    assert_eq(h264_enc_p_rect_ok(e, mb, 1, 3), 1, "4x4: 24 x 24 samples, 576: allowed");
+    h264_mv_set(p, mb, 8, 4, 4, 4, 0, 5, 3 + (4 * 12), 0);
+    assert_eq(h264_enc_p_rect_ok(e, mb, 1, 3), 0, "24 x 25: not");
+    store64(e + H264E_LEVEL, 31);
+    assert_eq(h264_enc_p_rect_ok(e, mb, 1, 3), 1, "but from level 3.1 on, anything");
+    store64(e + H264E_LEVEL, 30);
+    # a last block one row, then one column, past the others, where that one decides: 13 x 44 and 13 x 45
+    var turn = 0;
+    while (turn < 2) {
+        h264_mv_set(p, mb, 8, 0, 8, 8, 0, 0, 0, 0);
+        var down = 4 * (31 - (31 * turn));
+        var over = 4 * 31 * turn;
+        # (across, the two right blocks move; down, the two lower ones)
+        h264_mv_set(p, mb, 8 + (4 * turn), 4 - (4 * turn), 4, 4, 0, over, down, 0);
+        h264_mv_set(p, mb, 12, 4, 4, 4, 0, over, down, 0);
+        assert_eq(h264_enc_p_rect_ok(e, mb, 1, 3), 1, "both blocks at 44: 572");
+        h264_mv_set(p, mb, 12, 4, 4, 4, 0, over + (4 * turn), down + (4 * (1 - turn)), 0);
+        assert_eq(h264_enc_p_rect_ok(e, mb, 1, 3), 0, "the last one at 45: 585");
+        turn = turn + 1;
+    }
+    # every cut, with random vectors about the limit, against the samples its blocks read, one by one
+    Lcg = 4711;
+    var n = 0;
+    var ok = 0;
+    bad = 0;
+    while (n < 3000) {
+        var sub = 1 + (n % 3);
+        var q = (n / 3) % 4;
+        var sw = 8 - ((sub >> 1) * 4);
+        var sh = 8 - ((sub & 1) * 4);
+        var lo_x = 1000;
+        var hi_x = 0 - 1000;
+        var lo_y = 1000;
+        var hi_y = 0 - 1000;
+        var oy = 0;
+        while (oy < 8) {
+            var ox = 0;
+            while (ox < 8) {
+                var vx = (lcg() % 130) - 60;
+                var vy = (lcg() % 130) - 60;
+                if ((lcg() % 3) == 0) { vx = vx >>> 3; }
+                if ((lcg() % 3) == 0) { vy = vy >>> 3; }
+                h264_mv_set(p, mb, ((q & 1) * 8) + ox, ((q >> 1) * 8) + oy, sw, sh, 0, vx, vy, 0);
+                var i = 0;
+                while (i < (sw * sh)) {
+                    var ix = ox + (i % sw) + (vx >>> 2);
+                    var iy = oy + (i / sw) + (vy >>> 2);
+                    if (ix < lo_x) { lo_x = ix; }
+                    if (ix > hi_x) { hi_x = ix; }
+                    if (iy < lo_y) { lo_y = iy; }
+                    if (iy > hi_y) { hi_y = iy; }
+                    i = i + 1;
+                }
+                ox = ox + sw;
+            }
+            oy = oy + sh;
+        }
+        var fine = ((hi_x - lo_x + 6) * (hi_y - lo_y + 6)) <= 576;
+        if (h264_enc_p_rect_ok(e, mb, q, sub) != fine) { bad = bad + 1; }
+        ok = ok + fine;
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "3000 random cuts judged as their samples say");
+    assert((ok > 500) && (ok < 2500), "some within the limit, some past it");
+    h264_mv_set(p, mb, 8, 0, 4, 8, 0, 5, 3, 0);
+    h264_mv_set(p, mb, 12, 0, 4, 8, 0, 5 - (4 * 39), 3, 0);
+    assert_eq(h264_enc_p_rect_ok(e, mb, 1, 2), 1, "4x8, samples -34 .. 4: 44 x 13 = 572");
+    h264_mv_set(p, mb, 12, 0, 4, 8, 0, 5 - (4 * 40), 3, 0);
+    assert_eq(h264_enc_p_rect_ok(e, mb, 1, 2), 0, "from -35: 45 x 13 = 585");
+    return 0;
+}
+
+# The vectors a type needs against what is left: 1, 2, 2 and 4. And the window a macroblock is searched in: its own, at
+# its level (a QCIF picture at 15 a second is level 1's, 64 samples up or down).
+fn test_budget(): i64 {
+    var err = 0;
+    var big = fx_source(44, 15, 13, 0);
+    var e = h264_encoder_new(30, 8, &err);
+    h264_encoder_set_frame_rate(e, 15, 1);
+    var len = 0;
+    h264_encoder_encode(e, fx_moving(big, 176, 144, 2, 2, 0, 0), &len, 0, &err);
+    h264_encoder_encode(e, fx_moving(big, 176, 144, 2, 2, 0, 1), &len, 0, &err);
+    assert_eq(load64(e + H264E_LEVEL), 10, "level 1");
+    var m = load64(e + H264E_ME);   # as the last macroblock, at ( 160, 128 ), left it
+    assert_eq(load64(m + H264_ME_LX), 0 - ((160 + 24) * 4), "24 samples past the left edge");
+    assert_eq(load64(m + H264_ME_HX), (24 * 4) - 1, "23.75 past the right one");
+    assert_eq(load64(m + H264_ME_LY), 0 - 256, "64 up, the level's, not the 152 to the top's 24 more");
+    assert_eq(load64(m + H264_ME_HY), (24 * 4) - 1, "23.75 past the bottom");
+    var p = load64(e + H264E_PIC);
+    var mb = h264_pic_mb(p, 0);
+    var took = 0;
+    var b = 0;
+    while (b < 6) {
+        var t = 0;
+        while (t < 4) {
+            if (h264_enc_p_motion(e, p, 0, 0, mb, t, 30, b)) { took = took | (1 << ((b * 4) + t)); }
+            t = t + 1;
+        }
+        b = b + 1;
+    }
+    # of no vector or one, 16x16 alone; of two or three, the halves too; of four, 8x8
+    assert_eq(took, 1 + (1 << 4) + (7 << 8) + (7 << 12) + (15 << 16) + (15 << 20), "each type from its own count on");
+    return 0;
+}
+
+# The SPS of a stream with P pictures: one reference, its place in the decoder's buffer and in the level.
+fn test_sets(): i64 {
+    var err = 0;
+    var rec = alloc(H264_SPS_SIZE);
+    var e = h264_encoder_new(26, 8, &err);
+    assert_eq(h264_enc_sps(e, rec, 176, 144), DR_OK, "QCIF");
+    assert_eq(h264_sps_max_num_ref_frames(rec), 1, "max_num_ref_frames 1");
+    assert_eq(load64(rec + 384), 1, "max_dec_frame_buffering 1");
+    assert_eq(load64(rec + 376), 0, "max_num_reorder_frames 0: output order is decoding order");
+    assert_eq(h264_sps_pic_order_cnt_type(rec), 2, "which picture order count type 2 says too");
+    var k = 0;
+    var bad = 0;
+    var dg = 0;
+    var row = alloc(32);
+    while (k < 19) {
+        h264_enc_level_row(k, row);
+        dg = ((dg * 31) + load64(row + 24)) & 1099511627775;
+        # one reference never asks for more than the frame size does: MaxDpbMbs is at least MaxFS at every level
+        if (load64(row + 24) < load64(row + 16)) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(dg, 593853166544, "Table A-1's MaxDpbMbs, each level's in its place");
+    assert_eq(bad, 0, "each with room for a picture of its largest size");
+    assert_eq(h264_enc_level(11, 9, 15, 1, 4), 10, "four QCIF pictures: level 1's 396 macroblocks");
+    assert_eq(h264_enc_level(11, 9, 15, 1, 5), 11, "five: 495, past it");
+    assert_eq(h264_enc_level(22, 18, 5, 1, 2), 11, "two CIF ones: 792 of level 1.1's 900");
+    assert_eq(h264_enc_level(22, 18, 5, 1, 3), 12, "three: level 1.2");
+    assert_eq(h264_enc_level(480, 270, 30, 1, 6), 0, "six 4320p ones: none");
+    assert_eq(h264_enc_vmv(10) + h264_enc_vmv(11), 64 + 128, "MaxVmvR: 64 at level 1, 128 from 1.1");
+    assert_eq(h264_enc_vmv(20) + h264_enc_vmv(21), 128 + 256, "to 2, 256 from 2.1");
+    assert_eq(h264_enc_vmv(30) + h264_enc_vmv(31), 256 + 512, "to 3, 512 from 3.1");
+    assert_eq(h264_enc_vmv(52) + h264_enc_vmv(60), 512 + 8192, "to 5.2, 8192 from 6");
+    return 0;
+}
+
+# The search's lambda, and a P picture's: Round( 256 * ( 0.68 * 2^( ( QP - 12 ) / 3 ) )^0.5 ), and without the root.
+fn test_lambda(): i64 {
+    var q = 0;
+    var d = 0;
+    while (q < 52) {
+        d = ((d * 31) + h264_enc_lambda_me(q) + (7 * h264_enc_lambda(q, 0))) & 1099511627775;
+        q = q + 1;
+    }
+    assert_eq(d, 971999657720, "at every QP (h264_enc_ref.py --lambda)");
+    return 0;
+}
+
+# ================================================================
+# Memory
+# ================================================================
+
+# After the third picture (a key frame, then one that searches, then one whose reference is freed), no more is taken.
+fn test_memory(): i64 {
+    var err = 0;
+    var big = fx_source(41, 8, 7, 1);
+    var srcs = alloc(14 * 8);
+    var k = 0;
+    while (k < 14) { store64(srcs + (k * 8), fx_moving(big, 64, 48, 3, 1, 0, k)); k = k + 1; }
+    var e = h264_encoder_new(10, 15, &err);
+    h264_encoder_set_key_interval(e, 4);
+    var len = 0;
+    var held = 0;
+    var coded = 0;
+    k = 0;
+    while (k < 14) {
+        coded = coded + (h264_encoder_encode(e, load64(srcs + (k * 8)), &len, 0, &err) != 0);
+        k = k + 1;
+        if (k == 3) { held = dr_alloc_global_bytes(); }
+    }
+    assert_eq(coded, 14, "14 pictures");
+    assert_eq(dr_alloc_global_bytes(), held, "from the memory of three");
+    return 0;
+}
+
+# The last reconstruction as the next source, which is then the reference too: coded as a copy of it is.
+fn test_own_recon(): i64 {
+    dr_alloc_set_poison(1);
+    var err = 0;
+    var a = h264_encoder_new(20, 15, &err);
+    var b = h264_encoder_new(20, 15, &err);
+    var src = fx_source(13, 3, 2, 0);
+    var ra = 0;
+    var rb = 0;
+    var la = 0;
+    var lb = 0;
+    h264_encoder_encode(a, src, &la, &ra, &err);
+    h264_encoder_encode(b, src, &lb, &rb, &err);
+    var bad = 0;
+    var k = 0;
+    while (k < 4) {
+        var copy = dr_frame_clone(rb, &err);
+        var ua = h264_encoder_encode(a, ra, &la, &ra, &err);
+        var ub = h264_encoder_encode(b, copy, &lb, &rb, &err);
+        Dig = 0;
+        fx_slice(ua, la);
+        var d = Dig;
+        Dig = 0;
+        fx_slice(ub, lb);
+        if ((ua == 0) || (la != lb) || (d != Dig) || (same(ra, rb) == 0)) { bad = bad + 1; }
+        k = k + 1;
+    }
+    dr_alloc_set_poison(0);
+    assert_eq(bad, 0, "four pictures");
+    assert_eq(h264_encoder_mbs(a, 3), 6, "the last all skipped: nothing moves and nothing is left to code");
+    return 0;
+}
+
+# Every failed allocation of three pictures, the second and third P ones: DR_ERR_OOM, which stays once a picture has
+# begun.
+fn enc_oom_op(big): i64 {
+    H264_FQ_TAB = 0;
+    H264_CAVLC_T = 0;
+    H264_ME_SE = 0;
+    var err = 0;
+    var e = h264_encoder_new(20, 15, &err);
+    if (e == 0) { return err; }
+    var len = 0;
+    var rec = 0;
+    var k = 0;
+    while (k < 3) {
+        if (h264_encoder_encode(e, load64(big + (k * 8)), &len, &rec, &err) == 0) {
+            var was = err;
+            if ((len != 0) || (rec != 0)) { return 1000; }
+            if (h264_encoder_err(e) != DR_OK) {
+                h264_encoder_encode(e, load64(big), &len, &rec, &err);
+                if (err != was) { return 1001; }
+            }
+            return was;
+        }
+        k = k + 1;
+    }
+    return DR_OK;
+}
+fn test_oom(): i64 {
+    var big = fx_source(8, 6, 5, 0);
+    var srcs = alloc(24);
+    var k = 0;
+    while (k < 3) { store64(srcs + (k * 8), fx_moving(big, 32, 16, 3, 2, 0, k)); k = k + 1; }
+    assert_eq(enc_oom_op(srcs), DR_OK, "three pictures");
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&enc_oom_op, srcs, &n), 0, "every failed allocation -> OOM");
+    assert_gt(n, 50, "...over every allocation");
+    return 0;
+}
+fn main() {
+    alloc_init();
+    test_group("h264 encoder, P pictures: its decisions, against the port");
+    test_kats();
+    test_lambda();
+    test_group("h264 encoder, P pictures: through drishti's decoder");
+    test_round_trip();
+    test_group("h264 encoder, P pictures: key frames, headers, parameter sets");
+    test_keys();
+    test_refs();
+    test_sets();
+    test_limits();
+    test_budget();
+    test_group("h264 encoder, P pictures: memory");
+    test_memory();
+    test_own_recon();
+    test_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);

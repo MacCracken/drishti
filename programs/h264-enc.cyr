@@ -1,16 +1,20 @@
-# drishti H.264 encode driver (0.9.4) — raw 4:2:0 pictures in, the Annex B stream and the encoder's reconstruction out,
-# for scripts/conformance-h264.py (section enc) to decode with ffmpeg, openh264 and drishti, and for measurements.
+# drishti H.264 encode driver (0.9.4) — raw 4:2:0 pictures in, the Annex B stream and the encoder's reconstruction
+# out, for scripts/conformance-h264.py (section enc) to decode with ffmpeg, openh264 and drishti, and for measurements.
 #
 # I/O contract (fixed paths, relative to the working directory, as programs/h264-conformance.cyr):
-#   IN   build/h264-enc.cfg   ASCII numbers, space separated: W H FRAMES QP DECIDE [FPSN FPSD [DEBLOCK ALPHA BETA]]
-#                             (FPSN 0, the default: no frame rate; DEBLOCK 1, ALPHA 0, BETA 0 the defaults:
-#                             h264_encoder_set_deblock). QP -1: picture k at QP k % 52 (h264_encoder_set_qp)
+#   IN   build/h264-enc.cfg   ASCII numbers, space separated: W H FRAMES QP DECIDE [FPSN FPSD [DEBLOCK ALPHA BETA
+#                             [KEYINT FORCE [REFS]]]] (FPSN 0, the default: no frame rate; DEBLOCK 1, ALPHA 0, BETA 0
+#                             the defaults: h264_encoder_set_deblock; KEYINT 0: h264_encoder_set_key_interval; FORCE the
+#                             number of a picture h264_encoder_force_key makes a key frame, 0 none; REFS 0: the
+#                             default, else h264_encoder_set_refs). QP -1: picture k
+#                             at QP k % 52 (h264_encoder_set_qp). DECIDE 255: everything (H264ENC_DECIDE_ALL)
 #   IN   build/h264-enc.yuv   the pictures: planes Y U V, one byte a sample
 #   OUT  build/h264-enc.264   the stream
 #   OUT  build/h264-enc-recon.yuv   the reconstructions, as the pictures
-#   stdout: "SUMMARY frames=<n> bytes=<n> i16=<n> i4=<n> pcm=<n> sse_y=<n> sse_u=<n> sse_v=<n> kept=<n>" (the
-#   macroblocks of each kind, the squared error of each plane over every picture; kept: the bytes taken from the global
-#   allocator after the second picture, the memory bound: 0)
+#   stdout: "SUMMARY frames=<n> bytes=<n> i16=<n> i4=<n> pcm=<n> skip=<n> p16x16=<n> p16x8=<n> p8x16=<n> p8x8=<n>
+#   keys=<n> sse_y=<n> sse_u=<n> sse_v=<n> kept=<n>" (the macroblocks of each kind, the key frames, the squared error of
+#   each plane over every picture; kept: the bytes taken from the global allocator after picture REFS + 2, the memory
+#   bound: 0)
 #
 # Build: cyrius build programs/h264-enc.cyr build/drishti-h264-enc
 
@@ -100,6 +104,7 @@ fn main() {
     var frames = he_cfg(cfg, cn, 2, 1);
     var qp = he_cfg(cfg, cn, 3, 26);
     var decide = he_cfg(cfg, cn, 4, H264ENC_DECIDE_ALL);
+    if (decide == 255) { decide = H264ENC_DECIDE_ALL; }
     var fpsn = he_cfg(cfg, cn, 5, 0);
     var db = he_cfg(cfg, cn, 7, 1);
     var err = 0;
@@ -120,15 +125,20 @@ fn main() {
     if (e == 0) { he_field("SUMMARY encoder-error ", err); he_puts("\n"); return 1; }
     if (fpsn > 0) { err = h264_encoder_set_frame_rate(e, fpsn, he_cfg(cfg, cn, 6, 1)); }
     if (err == DR_OK) { err = h264_encoder_set_deblock(e, db, he_cfg(cfg, cn, 8, 0), he_cfg(cfg, cn, 9, 0)); }
+    if (err == DR_OK) { err = h264_encoder_set_key_interval(e, he_cfg(cfg, cn, 10, 0)); }
+    if ((err == DR_OK) && (he_cfg(cfg, cn, 12, 0) != 0)) { err = h264_encoder_set_refs(e, he_cfg(cfg, cn, 12, 0)); }
     if (err != DR_OK) { he_field("SUMMARY setting-error ", err); he_puts("\n"); return 1; }
+    var force = he_cfg(cfg, cn, 11, 0);
+    var settled = he_cfg(cfg, cn, 12, 0) + 2;   # every reference held once, and one of them given back
+    if (settled < 3) { settled = 3; }
     var src = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
     if (src == 0) { he_field("SUMMARY frame-error ", err); he_puts("\n"); return 1; }
     var out = file_open("build/h264-enc.264", 577, 420);         # O_WRONLY | O_CREAT | O_TRUNC, 0644
     var rout = file_open("build/h264-enc-recon.yuv", 577, 420);
     if ((out < 0) || (rout < 0)) { he_puts("SUMMARY cannot-write\n"); return 1; }
     var row = alloc(size);
-    var tot = alloc(80);
-    dr_fill(tot, 0, 80);
+    var tot = alloc(96);   # the squared error of each plane, the macroblocks of each kind, the key frames (12 i64)
+    dr_fill(tot, 0, 96);
     var held = 0;
     var bytes = 0;
     var k = 0;
@@ -137,6 +147,7 @@ fn main() {
         var p = 0;
         while (p < 3) { at = at + he_load(src, p, at, 0); p = p + 1; }
         if (qp < 0) { h264_encoder_set_qp(e, k % 52); }
+        if ((force > 0) && (k == force)) { h264_encoder_force_key(e); }
         var len = 0;
         var rec = 0;
         var au = h264_encoder_encode(e, src, &len, &rec, &err);
@@ -153,17 +164,22 @@ fn main() {
         p = 0;
         while (p < 3) {
             store64(tot + (p * 8), load64(tot + (p * 8)) + he_sse(rec, p, at));
-            store64(tot + 24 + (p * 8), load64(tot + 24 + (p * 8)) + h264_encoder_mbs(e, p));
             var n = he_load(rec, p, to, 1);
             at = at + n;
             to = to + n;
             p = p + 1;
         }
         if (file_write(rout, row, size) != size) { he_puts("SUMMARY cannot-write\n"); return 1; }
+        p = 0;
+        while (p < H264ENC_KINDS) {
+            store64(tot + 24 + (p * 8), load64(tot + 24 + (p * 8)) + h264_encoder_mbs(e, p));
+            p = p + 1;
+        }
+        store64(tot + 88, load64(tot + 88) + h264_encoder_last_key(e));
         k = k + 1;
-        if (k == 2) { held = dr_alloc_global_bytes(); }
+        if (k == settled) { held = dr_alloc_global_bytes(); }
     }
-    if (frames < 2) { held = dr_alloc_global_bytes(); }
+    if (frames < settled) { held = dr_alloc_global_bytes(); }
     var kept = dr_alloc_global_bytes() - held;
     file_close(out);
     file_close(rout);
@@ -172,6 +188,12 @@ fn main() {
     he_field(" i16=", load64(tot + 24));
     he_field(" i4=", load64(tot + 32));
     he_field(" pcm=", load64(tot + 40));
+    he_field(" skip=", load64(tot + 48));
+    he_field(" p16x16=", load64(tot + 56));
+    he_field(" p16x8=", load64(tot + 64));
+    he_field(" p8x16=", load64(tot + 72));
+    he_field(" p8x8=", load64(tot + 80));
+    he_field(" keys=", load64(tot + 88));
     he_field(" sse_y=", load64(tot));
     he_field(" sse_u=", load64(tot + 8));
     he_field(" sse_v=", load64(tot + 16));

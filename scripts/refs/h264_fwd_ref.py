@@ -166,12 +166,12 @@ def step_forms():
 
 def range_bound(qP, dc):
     """The most any step of the decoding can reach, for a residual of samples within +-255 coded by this quantiser at any
-    rounding offset from 21/64 to 1/2: what the residual itself makes of the step, and what the quantiser's error, under
-    43/64 of a step a coefficient, can add. dc None: the DC is a level of the block; 16 or 4: it is one of so many
+    rounding offset from 18/64 (Inter blocks'; Intra ones' is 21/64) to 1/2: what the residual itself makes of the step, and
+    what the quantiser's error, under 46/64 of a step a coefficient, can add. dc None: the DC is a level of the block; 16 or 4: it is one of so many
     transformed again (Intra_16x16 luma; chroma). Returns ( the bound with h's 32 added, the DC transform's own f, dcY or
     dcC )."""
     m, per = qP % 6, 2 ** (qP // 6)
-    err = [Fraction(43, 64) * dec.normAdjust4x4(m, i, j) * per for i in range(4) for j in range(4)]   # of d
+    err = [Fraction(46, 64) * dec.normAdjust4x4(m, i, j) * per for i in range(4) for j in range(4)]   # of d
     fbound = scaled = 0
     if dc:
         # c = the DC levels: the second transform of 16 (4) values within +-4080, so their length (the root of the sum
@@ -179,7 +179,7 @@ def range_bound(qP, dc):
         v0 = dec.normAdjust4x4(m, 0, 0) * per
         C = (16 * 4080 if dc == 16 else 8 * 4080) / v0
         lost = max([0] + [C * k ** 0.5 - k * CAP for k in range(1, dc + 1)])
-        cerr = dc * 43 / 64 + lost
+        cerr = dc * 46 / 64 + lost
         unit = Fraction(v0, 4 if dc == 16 else 2)   # dcY = f * unit, dcC likewise
         fbound = float(4 * 4080 / unit) + cerr
         scaled = 4 * 4080 + float(unit) * cerr + 1

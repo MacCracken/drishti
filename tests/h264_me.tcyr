@@ -1,0 +1,406 @@
+# tests/h264_me.tcyr — H.264: motion estimation (0.9.5, src/h264_me.cyr): the reference's four filtered planes, the
+# two distortions, the window a vector may point into, and the search.
+#
+# A prediction taken from the planes must be the decoder's (h264_mc_luma, itself held to a spec-literal port and to the
+# JVT corpus): every fraction, at every place a vector may point to, inside the picture and past each edge. The
+# distortions are held to their definitions, worked out here one sample at a time, at the ends of their range too. What
+# the search finds is held to scripts/refs/h264_enc_ref.py's by tests/h264_enc_p.tcyr; here, that it finds a motion it
+# can, starts where it is told to, and never leaves its window.
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — 8.4.2.2.1 (Table 8-12), 9.1.1, A.3.1 k and l.
+include "src/main.cyr"
+
+var Lcg = 0;
+fn lcg(): i64 {
+    Lcg = ((Lcg * 1103515245) + 12345) & 2147483647;
+    return Lcg >> 8;
+}
+
+# A w x h picture: kind 0 noise, 1 samples of 0 and 255 alone (the filters' extremes), 2 one smooth hill,
+# which a search can climb from wherever it starts.
+fn fx_frame(w, h, kind, seed): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 0, &e);
+    Lcg = seed;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var r = lcg();
+            var v = r & 255;
+            if (kind == 1) { v = 255 * (r & 1); }
+            if (kind == 2) { v = 250 - ((((x - 45) * (x - 45) * 3) + ((y - 37) * (y - 37) * 4)) / 40); }
+            if (v < 0) { v = 0; }
+            dr_frame_set(f, 0, x, y, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return f;
+}
+
+# The blocks of w x h at every place the planes hold, quarter sample by quarter sample in steps of `step`: how many
+# differ from h264_mc_luma's, which clamps each sample of the picture itself.
+fn planes_bad(f, r, pw, ph, w, h, step): i64 {
+    var avg = alloc(512);
+    var want = alloc(512);
+    var bad = 0;
+    var n = 0;
+    var y = 0 - (H264_ME_OUT * 4);
+    while (y <= (((ph + H264_ME_OUT - h) * 4) - 1)) {
+        var x = 0 - (H264_ME_OUT * 4);
+        while (x <= (((pw + H264_ME_OUT - w) * 4) - 1)) {
+            var ss = 0;
+            var at = h264_me_at(r, x, y, w, h, avg, &ss);
+            h264_mc_luma(f, pw, ph, 0, 0, w, h, x, y, want, 32);
+            var j = 0;
+            while (j < h) {
+                var i = 0;
+                while (i < w) {
+                    if (load16(at + (j * ss) + (i * 2)) != load16(want + (j * 32) + (i * 2))) { bad = bad + 1; }
+                    i = i + 1;
+                }
+                j = j + 1;
+            }
+            n = n + 1;
+            x = x + step;
+        }
+        y = y + step;
+    }
+    assert_gt(n, 800, "over 800 blocks compared");
+    return bad;
+}
+
+fn test_planes(): i64 {
+    var r = h264_me_ref_new();
+    assert_eq(load64(r + H264_MER_ID), 0 - 1, "no picture yet");
+    var k = 0;
+    while (k < 2) {
+        # not square: a width taken for a height would show
+        var f = fx_frame(48, 32, k, 11 + k);
+        assert_eq(h264_me_ref_build(r, f, 48, 32, 5 + k), DR_OK, "built");
+        assert_eq(load64(r + H264_MER_ID), 5 + k, "from that picture");
+        assert_eq(planes_bad(f, r, 48, 32, 16, 16, 5), 0, "16 x 16 blocks, every fraction, inside and past each edge");
+        assert_eq(planes_bad(f, r, 48, 32, 8, 8, 7), 0, "8 x 8");
+        assert_eq(planes_bad(f, r, 48, 32, 4, 4, 9), 0, "4 x 4");
+        assert_eq(planes_bad(f, r, 48, 32, 16, 8, 7), 0, "16 x 8");
+        assert_eq(planes_bad(f, r, 48, 32, 8, 16, 7), 0, "8 x 16");
+        k = k + 1;
+    }
+    # another size: a smaller picture in the same memory, then a larger one in more
+    var held = load64(r + H264_MER_BUF);
+    var small = fx_frame(16, 16, 0, 3);
+    assert_eq(h264_me_ref_build(r, small, 16, 16, 9), DR_OK, "a smaller picture");
+    assert_eq(load64(r + H264_MER_BUF), held, "in the same memory");
+    assert_eq(planes_bad(small, r, 16, 16, 16, 16, 3), 0, "its blocks");
+    var tall = fx_frame(32, 96, 0, 4);
+    assert_eq(h264_me_ref_build(r, tall, 32, 96, 10), DR_OK, "a larger one");
+    assert(load64(r + H264_MER_BUF) != held, "in more");
+    assert_eq(planes_bad(tall, r, 32, 96, 16, 16, 7), 0, "its blocks");
+    # the memory failing leaves no picture behind that a search could take for the new one
+    var big = fx_frame(64, 96, 0, 4);
+    dr_alloc_fail_at(1);
+    assert_eq(h264_me_ref_build(r, big, 64, 96, 11), DR_ERR_OOM, "no memory for a larger one");
+    dr_alloc_fail_at(0);
+    assert_eq(load64(r + H264_MER_ID), 0 - 1, "and no picture");
+    assert_eq(h264_me_ref_build(r, big, 64, 96, 11), DR_OK, "until there is");
+    dr_alloc_fail_at(1);
+    assert_eq(h264_me_ref_new(), 0, "nor a record without memory");
+    dr_alloc_fail_at(0);
+    return 0;
+}
+
+# Nothing is written past a build's four planes, and each plane holds what it should at its corners: the samples
+# repeated.
+fn test_padding(): i64 {
+    var f = fx_frame(32, 16, 0, 21);
+    var r = h264_me_ref_new();
+    var ss = (32 + (2 * H264_ME_PAD)) * 2;
+    var pb = ss * (16 + (2 * H264_ME_PAD));
+    var buf = alloc((4 * pb) + 64);
+    var k = 0;
+    while (k < 64) { store8(buf + (4 * pb) + k, 173); k = k + 1; }
+    store64(r + H264_MER_BUF, buf);
+    store64(r + H264_MER_CAP, 4 * pb);
+    h264_me_ref_build(r, f, 32, 16, 1);
+    assert_eq(load64(r + H264_MER_BUF), buf, "enough room is room enough");
+    var bad = 0;
+    k = 0;
+    while (k < 64) { bad = bad + (load8(buf + (4 * pb) + k) != 173); k = k + 1; }
+    assert_eq(bad, 0, "nothing past the last plane");
+    var y = 0 - H264_ME_PAD;
+    while (y < (16 + H264_ME_PAD)) {
+        var x = 0 - H264_ME_PAD;
+        while (x < (32 + H264_ME_PAD)) {
+            var want = dr_frame_get(f, 0, h264_db_clip3(0, 31, x), h264_db_clip3(0, 15, y));
+            if (load16(load64(r + H264_MER_G) + (y * ss) + (x * 2)) != want) { bad = bad + 1; }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    assert_eq(bad, 0, "the whole samples repeated past every edge, to the last of the padding");
+    return 0;
+}
+
+# ================================================================
+# The distortions, by their definitions
+# ================================================================
+
+fn fx_sad(a, b, w, h): i64 {   # 48 bytes a row in a, 32 in b
+    var s = 0;
+    var i = 0;
+    while (i < (w * h)) {
+        var d = load16(a + ((i / w) * 48) + ((i % w) * 2)) - load16(b + ((i / w) * 32) + ((i % w) * 2));
+        if (d < 0) { d = 0 - d; }
+        s = s + d;
+        i = i + 1;
+    }
+    return s;
+}
+fn fx_h(i, j): i64 {   # Hadamard's 4 x 4 matrix: -1 where an odd number of bits of i & j is set
+    var n = (i & j & 1) + ((i & j) >> 1);
+    if (n == 1) { return 0 - 1; }
+    return 1;
+}
+fn fx_satd(a, b, w, h): i64 {
+    var sum = 0;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var u = 0;
+            while (u < 16) {
+                var t = 0;
+                var k = 0;
+                while (k < 16) {
+                    var i = k / 4;
+                    var j = k % 4;
+                    var d = load16(a + ((y + i) * 48) + ((x + j) * 2)) - load16(b + ((y + i) * 32) + ((x + j) * 2));
+                    t = t + (d * fx_h(u / 4, i) * fx_h(u % 4, j));
+                    k = k + 1;
+                }
+                if (t < 0) { t = 0 - t; }
+                sum = sum + t;
+                u = u + 1;
+            }
+            x = x + 4;
+        }
+        y = y + 4;
+    }
+    return sum / 2;
+}
+
+fn test_distortion(): i64 {
+    var a = alloc(48 * 16);
+    var b = alloc(32 * 16);
+    var bad = 0;
+    var t = 0;
+    var top = 0;
+    while (t < 400) {
+        Lcg = 1000 + t;
+        var w = 4 << (t % 3);
+        var h = 4 << ((t / 3) % 3);
+        var kind = (t / 9) % 5;   # noise; 0 and 255; all 255 against 0; a checkerboard; nearly alike
+        var k = 0;
+        while (k < (24 * 16)) { store16(a + (k * 2), lcg() & 255); k = k + 1; }   # (past the block too)
+        k = 0;
+        while (k < (16 * 16)) {
+            store16(b + (k * 2), lcg() & 255);
+            k = k + 1;
+        }
+        k = 0;
+        while (k < (w * h)) {
+            var pa = a + ((k / w) * 48) + ((k % w) * 2);
+            var pb = b + ((k / w) * 32) + ((k % w) * 2);
+            if (kind == 1) { store16(pa, 255 * (lcg() & 1)); store16(pb, 255 * (lcg() & 1)); }
+            if (kind == 2) { store16(pa, 255 * (t & 1)); store16(pb, 255 * (1 - (t & 1))); }
+            if (kind == 3) { store16(pa, 255 * (((k / w) + (k % w)) & 1)); store16(pb, 255 - load16(pa)); }
+            if (kind == 4) { store16(pb, load16(pa) ^ (lcg() & 1)); }
+            k = k + 1;
+        }
+        var sad = h264_me_sad(a, 48, b, 32, w, h, H264_ME_J_MAX);
+        if (sad != fx_sad(a, b, w, h)) { bad = bad + 1; }
+        if (h264_me_satd(a, 48, b, 32, w, h, H264_ME_J_MAX) != fx_satd(a, b, w, h)) { bad = bad + 1000; }
+        if (sad > top) { top = sad; }
+        t = t + 1;
+    }
+    assert_eq(bad, 0, "SAD and SATD of 400 pairs of blocks, every size");
+    assert_eq(top, 65280, "256 differences of 255 among them");
+    var v = 0 - 9000;
+    bad = 0;
+    while (v <= 9000) {
+        var bw = dr_bw_init(16);
+        dr_se_write(bw, v);
+        if (h264_me_se(v) != dr_bw_bit_pos(bw)) { bad = bad + 1; }
+        v = v + 1;
+    }
+    assert_eq(bad, 0, "the length of se(v), 18,001 values: in the table and past it");
+    return 0;
+}
+
+# ================================================================
+# The window
+# ================================================================
+
+fn fx_window(m, mx, my, w, h, vmax, lx, hx, ly, hy): i64 {
+    h264_me_window(m, mx, my, w, h, vmax);
+    return (load64(m + H264_ME_LX) == lx) && (load64(m + H264_ME_HX) == hx) && (load64(m + H264_ME_LY) == ly)
+    && (load64(m + H264_ME_HY) == hy);
+}
+fn test_window(): i64 {
+    var m = alloc(H264_ME_SIZE);
+    assert(fx_window(m, 0, 0, 352, 288, 128, 0 - 96, 1439, 0 - 96, 511), "a corner: 24 out; down the level's 127.75");
+    assert(fx_window(m, 336, 272, 352, 288, 512, 0 - 1440, 95, 0 - 1184, 95), "the other: 23.75 out");
+    assert(fx_window(m, 160, 144, 352, 288, 64, 0 - 736, 799, 0 - 256, 255), "level 1's 64 up, 63.75 down");
+    assert(fx_window(m, 4000, 0, 8000, 64, 512, 0 - 8192, 8191, 0 - 96, 287), "across, 2048 and 2047.75 at any level");
+    assert(h264_me_inside(m, 0 - 8192, 0 - 96) && h264_me_inside(m, 8191, 287), "the window's corners are in it");
+    var out = h264_me_inside(m, 0 - 8193, 0) + h264_me_inside(m, 8192, 0) + h264_me_inside(m, 0, 0 - 97);
+    assert_eq(out + h264_me_inside(m, 0, 288), 0, "a quarter sample past any side is not");
+    # rounding to whole samples never leaves the window
+    assert_eq(h264_me_round(5, 0 - 100, 100), 1, "1.25 samples to 1");
+    assert_eq(h264_me_round(6, 0 - 100, 100), 2, "1.5 to 2");
+    assert_eq(h264_me_round(0 - 6, 0 - 100, 100), 0 - 1, "-1.5 to -1");
+    assert_eq(h264_me_round(0 - 7, 0 - 100, 100), 0 - 2, "-1.75 to -2");
+    assert_eq(h264_me_round(500, 0 - 96, 95), 23, "past the end: the last whole sample in it");
+    assert_eq(h264_me_round(0 - 500, 0 - 96, 95), 0 - 24, "before it: the first");
+    assert_eq(h264_me_round(0 - 500, 0 - 95, 95), 0 - 23, "which lies inside");
+    return 0;
+}
+
+# ================================================================
+# The search
+# ================================================================
+
+# The search of the block ( x, y, w, h ) of cur in r's picture, pw x ph, from predicted vector ( px, py )
+fn fx_search(m, r, cur, pw, ph, x, y, w, h, px, py, lam): i64 {
+    var ss = dr_frame_plane_stride(cur, 0) * 2;
+    store64(m + H264_ME_CUR, dr_frame_plane_ptr(cur, 0) + (y * ss) + (x * 2));
+    store64(m + H264_ME_CS, ss);
+    store64(m + H264_ME_REF, r);
+    store64(m + H264_ME_X, x);
+    store64(m + H264_ME_Y, y);
+    store64(m + H264_ME_W, w);
+    store64(m + H264_ME_H, h);
+    store64(m + H264_ME_PX, px);
+    store64(m + H264_ME_PY, py);
+    store64(m + H264_ME_LAM, lam);
+    h264_me_window(m, x & (0 - 16), y & (0 - 16), pw, ph, 64);
+    return h264_me_search(m);
+}
+
+fn test_search(): i64 {
+    var m = alloc(H264_ME_SIZE);
+    dr_fill(m, 0, H264_ME_SIZE);
+    var f = fx_frame(96, 80, 2, 1);
+    var r = h264_me_ref_new();
+    h264_me_ref_build(r, f, 96, 80, 1);
+    # the picture moved by a known vector, whole, half and quarter samples, from a prediction some way off
+    var e = 0;
+    var bad = 0;
+    var k = 0;
+    while (k < 60) {
+        Lcg = 50 + k;
+        var vx = (lcg() % 25) - 12;
+        var vy = (lcg() % 25) - 12;
+        var cur = dr_frame_new(96, 80, 3, 1, 1, 8, 0, &e);
+        h264_mc_luma(f, 96, 80, 32, 32, 16, 16, vx, vy, dr_frame_plane_ptr(cur, 0)
+          + (32 * dr_frame_plane_stride(cur, 0) * 2) + 64, dr_frame_plane_stride(cur, 0) * 2);
+        store64(m + H264_ME_NB, 0);
+        fx_search(m, r, cur, 96, 80, 32, 32, 16, 16, vx + (lcg() % 41) - 20, vy + (lcg() % 41) - 20, 1);
+        var ss = 0;
+        var qx = 128 + load64(m + H264_ME_BX);
+        var at = h264_me_at(r, qx, 128 + load64(m + H264_ME_BY), 16, 16, m + H264_ME_AVG, &ss);
+        if (h264_me_sad(load64(m + H264_ME_CUR), load64(m + H264_ME_CS), at, ss, 16, 16, 1) != 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "60 motions found exactly, from up to five samples away");
+    bad = 0;
+    # a far one, in noise, where nothing leads: found only from a vector handed over, whichever place in the list
+    var n = fx_frame(96, 80, 0, 8);
+    h264_me_ref_build(r, n, 96, 80, 2);
+    var c2 = dr_frame_new(96, 80, 3, 1, 1, 8, 0, &e);
+    var ds = dr_frame_plane_stride(c2, 0) * 2;
+    h264_mc_luma(n, 96, 80, 48, 32, 8, 8, 81, 0 - 46, dr_frame_plane_ptr(c2, 0) + (32 * ds) + 96, ds);
+    store64(m + H264_ME_NB, 0);
+    fx_search(m, r, c2, 96, 80, 48, 32, 8, 8, 0, 0, 1000);
+    assert(load64(m + H264_ME_BX) != 81, "not found without a hint");
+    k = 0;
+    while (k < H264_ME_NBMAX) {
+        store64(m + H264_ME_NB, 0);
+        var i = 0;
+        while (i < k) { h264_me_hint(m, 12, 12); i = i + 1; }
+        h264_me_hint(m, 80, 0 - 44);
+        fx_search(m, r, c2, 96, 80, 48, 32, 8, 8, 0, 0, 1000);
+        if ((load64(m + H264_ME_BX) != 81) || (load64(m + H264_ME_BY) != (0 - 46))) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "found from a hint near it, the first or the last of the 16");
+    bad = 0;
+    assert_eq(load64(m + H264_ME_NB), H264_ME_NBMAX, "sixteen held");
+    h264_me_hint(m, 1, 1);
+    assert_eq(load64(m + H264_ME_NB), H264_ME_NBMAX, "and no more taken");
+    # the vector returned is in the window wherever the block is, however far the prediction
+    k = 0;
+    while (k < 120) {
+        Lcg = 900 + k;
+        var x = (lcg() % 6) * 16;
+        var y = (lcg() % 5) * 16;
+        store64(m + H264_ME_NB, 0);
+        h264_me_hint(m, (lcg() % 2000) - 1000, (lcg() % 2000) - 1000);
+        fx_search(m, r, n, 96, 80, x, y, 16, 16, (lcg() % 4000) - 2000, (lcg() % 4000) - 2000, 1000);
+        if (h264_me_inside(m, load64(m + H264_ME_BX), load64(m + H264_ME_BY)) == 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "120 searches from far outside end inside the window");
+    # ... and from just outside it, where every step out would bring the vector nearer to its prediction: in a flat
+    # picture, whose every place is as good
+    var flat = fx_frame(96, 80, 1, 5);
+    var fy = 0;
+    while (fy < 80) {
+        var fx = 0;
+        while (fx < 96) { dr_frame_set(flat, 0, fx, fy, 90); fx = fx + 1; }
+        fy = fy + 1;
+    }
+    var fr = h264_me_ref_new();
+    h264_me_ref_build(fr, flat, 96, 80, 3);
+    k = 0;
+    while (k < 108) {
+        # the last macroblock and the first, the prediction 1 to 27 quarter samples past each of their sides
+        var at_end = k & 1;
+        var far = 1 + (k >> 2);
+        store64(m + H264_ME_NB, 0);
+        h264_me_window(m, 80 * at_end, 64 * at_end, 96, 80, 64);
+        var qx = load64(m + H264_ME_LX) - far;
+        var qy = load64(m + H264_ME_LY) - far;
+        if ((k & 2) != 0) { qx = load64(m + H264_ME_HX) + far; qy = load64(m + H264_ME_HY) + far; }
+        fx_search(m, fr, flat, 96, 80, 80 * at_end, 64 * at_end, 16, 16, qx, qy, 1000);
+        if (h264_me_inside(m, load64(m + H264_ME_BX), load64(m + H264_ME_BY)) == 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "108 searches drawn out of the window stay in it");
+    # what it returns is the cost of what it found
+    var ss2 = 0;
+    var got = fx_search(m, r, c2, 96, 80, 48, 32, 8, 8, 3, 0 - 2, 1000);
+    var p = h264_me_at(r, 192 + load64(m + H264_ME_BX), 128 + load64(m + H264_ME_BY), 8, 8, m + H264_ME_AVG, &ss2);
+    var want = h264_me_satd(load64(m + H264_ME_CUR), load64(m + H264_ME_CS), p, ss2, 8, 8, H264_ME_J_MAX) * 256;
+    want = want + (1000 * (h264_me_se(load64(m + H264_ME_BX) - 3) + h264_me_se(load64(m + H264_ME_BY) + 2)));
+    assert_eq(got, want, "SATD * 256 + lambda * the bits of the difference");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    h264_me_init();
+    test_group("h264 motion estimation: the reference's planes");
+    test_planes();
+    test_padding();
+    test_group("h264 motion estimation: distortion and rate");
+    test_distortion();
+    test_group("h264 motion estimation: the window and the search");
+    test_window();
+    test_search();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(60, exit_code);
