@@ -1,0 +1,533 @@
+# tests/caller_heap.tcyr — what drishti keeps survives what a caller does with its heap (0.9.6).
+#
+# drishti keeps two kinds of memory between calls: the process's (constant tables and scratch, built on first use, one
+# set for every instance) and an instance's (a decoder's or encoder's arenas, frames and records). A caller may take
+# the heap from under both: alloc_reset() takes all of it back, and between alloc_push(al) and alloc_pop() (cyrius
+# 6.7.19) every alloc() is served from al, whose memory the caller reuses afterwards. Until 0.9.6 drishti took its
+# tables from alloc(): a first decode inside such a scope left every later one reading the caller's data. Here:
+#   * every builder of the process's own takes nothing from the caller's scope nor from the global heap;
+#   * decodes and encodes first made inside a scope, and again once its memory is overwritten, and again after
+#     alloc_reset();
+#   * decoders and encoders used inside a scope that is overwritten after every call, made on the global heap or in a
+#     scope of their own around it: each grows where it was made, and nowhere else. With sixteen scopes open, the most
+#     cyrius allows, too;
+#   * the writers that grow (bits, IVF, the boolean coder, AV1's symbol coder), written to inside such scopes: every
+#     byte read back is the one written;
+#   * an instance or a writer made inside a scope is that scope's: it takes nothing from the global heap, also when it
+#     is called after the scope has closed.
+# KNOWN ANSWERS. The AV1 digests are of aomdec's output (aomdec --rawvideo) for the same stream, the H.264 ones those of
+# tests/h264/seeds/seeds.tsv (two decoders agreed), all over the samples in stream order, d = (d * 31 + sample + n) mod
+# 2^31. The encoders' digests are of the bytes 0.9.5 wrote, built by cyrius 6.7.18.
+include "src/main.cyr"
+
+enum HpConst {
+    HP_FILE  = 65536;      # the longest stream
+    HP_JUNK  = 1048576;    # bytes a piece of what overwrites the scope's memory
+    HP_NJUNK = 64;         # pieces: more than any run below leaves in it
+}
+var Hp_Al = 0;     # the caller's allocator: a growable arena
+var Hp_D = 0;      # the digest
+var Hp_N = 0;      # the samples (or bytes) in it
+var Hp_Step = 0;   # 1: every call on an instance runs in a scope of its own, overwritten after it
+var Hp_Took = 0;   # bytes those calls took from the scopes: none, when each instance grows where it was made
+var Hp_Heap = 0;   # bytes calls on instances took from the global heap
+var Hp_In = 0;     # the allocator each instance is made in: 0, whatever alloc() goes to
+var Hp_Mark = 0;   # alloc_used() when the scope hp_took watches was opened, or before a call on an instance
+var Hp_Buf: i64[8192];   # the stream (HP_FILE bytes), where no heap call reaches it
+
+fn hp_open(): i64 {
+    reset_via(Hp_Al);
+    return alloc_push(Hp_Al);
+}
+# close the scope and use its memory for something else
+fn hp_close(): i64 {
+    alloc_pop();
+    reset_via(Hp_Al);
+    var k = 0;
+    while (k < HP_NJUNK) {
+        var b = alloc_via(Hp_Al, HP_JUNK);
+        if (b != 0) { dr_fill(b, 0xA5, HP_JUNK); }
+        k = k + 1;
+    }
+    return 0;
+}
+fn hp_step_open(): i64 {
+    if (Hp_Step != 0) { hp_open(); }
+    Hp_Mark = alloc_used();
+    return 0;
+}
+fn hp_step_close(): i64 {
+    Hp_Heap = Hp_Heap + (alloc_used() - Hp_Mark);
+    if (Hp_Step == 0) { return 0; }
+    Hp_Took = Hp_Took + alloc_scope_used();
+    return hp_close();
+}
+# around the making of an instance: with Hp_In set, inside its scope
+fn hp_make_open(): i64 { if (Hp_In != 0) { alloc_push(Hp_In); } return 0; }
+fn hp_make_close(): i64 { if (Hp_In != 0) { alloc_pop(); } return 0; }
+
+fn hp_start(): i64 { Hp_D = 0; Hp_N = 0; return 0; }
+fn hp_add(v): i64 {
+    Hp_D = ((Hp_D * 31) + v + Hp_N) % 2147483648;
+    Hp_N = Hp_N + 1;
+    return 0;
+}
+fn hp_frame(f): i64 {
+    var p = 0;
+    while (p < dr_frame_num_planes(f)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) { hp_add(dr_frame_get(f, p, x, y)); x = x + 1; }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+
+# an .ivf decoded whole: its digest, or the error below 0
+fn hp_av1(name): i64 {
+    hp_start();
+    var n = file_read_all(name, &Hp_Buf, HP_FILE);
+    var e = 0;
+    var r = dr_ivf_reader_init(&Hp_Buf, n, &e);
+    if (r == 0) { return 0 - e; }
+    hp_make_open();
+    var dec = av1_decoder_new(0);
+    hp_make_close();
+    if (dec == 0) { return 0 - DR_ERR_OOM; }
+    var pp = 0;
+    var ps = 0;
+    var pt = 0;
+    while (dr_ivf_next_frame(r, &pp, &ps, &pt) == DR_OK) {
+        hp_step_open();
+        var f = av1_decoder_decode(dec, pp, ps, &e);
+        hp_step_close();
+        if (e != DR_OK) { return 0 - e; }
+        if (f != 0) { hp_frame(f); }
+    }
+    return Hp_D;
+}
+# every picture ready
+fn hp_h264_out(d): i64 {
+    while (1 == 1) {
+        hp_step_open();
+        var f = h264_decoder_output(d);
+        hp_step_close();
+        if (f == 0) { return 0; }
+        hp_frame(f);
+    }
+    return 0;
+}
+# an Annex B stream decoded to its flush: its digest, or the error below 0
+fn hp_h264(name): i64 {
+    hp_start();
+    var n = file_read_all(name, &Hp_Buf, HP_FILE);
+    hp_make_open();
+    var d = h264_decoder_new();
+    hp_make_close();
+    if (d == 0) { return 0 - DR_ERR_OOM; }
+    var off = 0;
+    while (off < n) {
+        var used = 0;
+        hp_step_open();
+        var rc = h264_decoder_push_annexb(d, &Hp_Buf + off, n - off, &used);
+        hp_step_close();
+        if (rc != DR_OK) { return 0 - rc; }
+        off = off + used;
+        hp_h264_out(d);
+    }
+    hp_step_open();
+    var fr = h264_decoder_flush(d);
+    hp_step_close();
+    if (fr != DR_OK) { return 0 - fr; }
+    hp_h264_out(d);
+    return Hp_D;
+}
+# picture k: a gradient moving one sample a picture, a square of noise riding on it
+fn hp_pic(k): i64 {
+    var e = 0;
+    var f = dr_frame_new(64, 48, 3, 1, 1, 8, 0, &e);
+    if (f == 0) { return 0; }
+    var seed = 7;
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var v = ((x * 3) + (k * 253) + (y * 5) + (p * 40)) % 256;
+                if ((p == 0) && (x >= (k + 8)) && (x < (k + 24)) && (y >= 12) && (y < 28)) {
+                    seed = ((seed * 1103515245) + 12345) & 2147483647;
+                    v = (seed >> 8) % 256;
+                }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# n pictures through an AV1 encoder that decides everything: the digest of its temporal units
+fn hp_av1_enc(n): i64 {
+    hp_start();
+    var e = 0;
+    hp_make_open();
+    var enc = av1_encoder_new(120, AV1ENC_BLOCK_8X8, 0, (AV1ENC_DECIDE_GM * 2) - 1, &e);
+    hp_make_close();
+    if (enc == 0) { return 0 - e; }
+    var k = 0;
+    while (k < n) {
+        var src = hp_pic(k);
+        var len = 0;
+        hp_step_open();
+        var rec = 0;
+        var tu = av1_encoder_encode(enc, src, &len, &rec, &e);
+        hp_step_close();
+        if (tu == 0) { return 0 - e; }
+        var i = 0;
+        while (i < len) { hp_add(load8(tu + i)); i = i + 1; }
+        k = k + 1;
+    }
+    return Hp_D;
+}
+# the same through an H.264 encoder, three references
+fn hp_h264_enc(n): i64 {
+    hp_start();
+    var e = 0;
+    hp_make_open();
+    var enc = h264_encoder_new(28, H264ENC_DECIDE_ALL, &e);
+    hp_make_close();
+    if (enc == 0) { return 0 - e; }
+    h264_encoder_set_refs(enc, 3);
+    var k = 0;
+    while (k < n) {
+        var src = hp_pic(k);
+        var len = 0;
+        hp_step_open();
+        var au = h264_encoder_encode(enc, src, &len, 0, &e);
+        hp_step_close();
+        if (au == 0) { return 0 - e; }
+        var i = 0;
+        while (i < len) { hp_add(load8(au + i)); i = i + 1; }
+        k = k + 1;
+    }
+    return Hp_D;
+}
+fn hp_all(): i64 {
+    assert_eq(hp_av1("tests/repro/inter-6frame.ivf"), 1932020429, "AV1, six pictures");
+    assert_eq(hp_av1("tests/repro/fg-b10-422-72x40.ivf"), 485402641, "AV1, film grain, 10 bits, 4:2:2");
+    assert_eq(hp_av1("tests/repro/obmc-edge-96x80.ivf"), 179354668, "AV1, overlapped motion");
+    assert_eq(hp_h264("tests/h264/seeds/high-cabac-b-cqm.264"), 1334565430, "H.264, B pictures, CABAC");
+    assert_eq(hp_h264("tests/h264/seeds/cavlc-p-ltr.264"), 2063897300, "H.264, P pictures, CAVLC");
+    assert_eq(hp_av1_enc(3), 1781956925, "the AV1 encoder, three pictures");
+    assert_eq(hp_h264_enc(5), 520332377, "the H.264 encoder, five pictures");
+    return 0;
+}
+
+# since the scope opened, nothing came from it, and nothing from the global heap
+fn hp_took(what): i64 {
+    assert_eq(alloc_scope_used(), 0, what);
+    assert_eq(alloc_used() - Hp_Mark, 0, "...nor from the global heap");
+    return 0;
+}
+# every builder of the process's own, its first use in this process, inside a caller's scope
+fn t_builders(): i64 {
+    test_group("the process's own takes nothing from the caller");
+    var g0 = dr_alloc_global_bytes();
+    assert_eq(hp_open(), 0, "a scope opens");
+    Hp_Mark = alloc_used();
+    assert_eq(av1_tables_init(), DR_OK, "AV1's tables and scratch");
+    hp_took("...take nothing from the scope");
+    assert_neq(av1_sym_cost_table(), 0, "the symbol costs");
+    hp_took("...the same");
+    assert_neq(av1_etr_scratch(), 0, "the trellis's scratch");
+    hp_took("...the same");
+    assert_neq(av1_warp_model_scratch(), 0, "the warp model");
+    hp_took("...the same");
+    assert_neq(av1_warp_model_scratch2(), 0, "the second warp model");
+    hp_took("...the same");
+    assert_eq(h264_mc_init(), DR_OK, "H.264's interpolation scratch");
+    hp_took("...the same");
+    assert_eq(h264_recon_init(), DR_OK, "its reconstruction tables");
+    hp_took("...the same");
+    assert_eq(h264_cavlc_init(), DR_OK, "its CAVLC tables");
+    hp_took("...the same");
+    assert_eq(h264_cabac_init(), DR_OK, "its CABAC tables");
+    hp_took("...the same");
+    assert_eq(h264_db_init(), DR_OK, "its deblocking tables");
+    hp_took("...the same");
+    assert_eq(h264_ftx_init(), DR_OK, "its quantiser");
+    hp_took("...the same");
+    assert_eq(h264_me_init(), DR_OK, "its vector lengths");
+    hp_took("...the same");
+    assert_neq(h264_sh_scratch(), 0, "its slice header scratch");
+    hp_took("...the same");
+    assert_neq(h264_sh_pwt_scratch(), 0, "its weight table");
+    hp_took("...the same");
+    assert_eq(h264_tr_enable(64), DR_OK, "its trace");
+    var k = 0;
+    while (k < 40) { h264_tr_room(8); H264_TR_LEN = H264_TR_LEN + 8; k = k + 1; }
+    assert_eq(h264_tr_len(), 320, "...grown past its first buffer");
+    assert_eq(h264_tr_err(), DR_OK, "...without an error");
+    h264_tr_disable();
+    hp_took("...the same");
+    hp_close();
+    assert_gt(dr_alloc_global_bytes() - g0, 1000000, "and drishti counts what they took");
+    return 0;
+}
+fn t_scope(): i64 {
+    test_group("first used inside a scope");
+    assert_eq(hp_open(), 0, "a scope opens");
+    hp_all();
+    assert_gt(alloc_scope_used(), 1000000, "the instances were the scope's");
+    hp_close();
+    test_group("used again once the scope's memory is overwritten");
+    hp_all();
+    return 0;
+}
+# an instance made inside a scope takes everything from it: a caller contains what a one-off decode leaves behind. The
+# arena's chunks are the global heap's too, so it is one chunk large enough here.
+fn t_contained(): i64 {
+    test_group("an instance made inside a scope is that scope's");
+    var big = arena_allocator_growable(67108864);
+    var used = alloc_used();
+    assert_eq(alloc_push(big), 0, "a scope opens");
+    assert_eq(hp_av1("tests/repro/inter-6frame.ivf"), 1932020429, "AV1 decodes");
+    assert_eq(hp_h264("tests/h264/seeds/high-cabac-b-cqm.264"), 1334565430, "H.264 decodes");
+    assert_eq(hp_h264_enc(5), 520332377, "H.264 encodes");
+    assert_eq(alloc_pop(), 0, "the scope closes");
+    assert_eq(alloc_used() - used, 0, "nothing came from the global heap");
+    return 0;
+}
+# Made inside one scope and called in a second one inside it, which is overwritten after every call: an arena for a
+# connection and one for each step of it. Then the first scope closed, its memory left alone, and the calls outside any.
+fn t_nested(): i64 {
+    test_group("instances made inside a scope, each call in a further scope of its own");
+    var big = arena_allocator_growable(268435456);
+    assert_eq(alloc_push(big), 0, "a scope opens");
+    Hp_Step = 1;
+    Hp_Took = 0;
+    Hp_Heap = 0;
+    hp_all();
+    hp_writers();
+    Hp_Step = 0;
+    assert_eq(alloc_pop(), 0, "it closes");
+    assert_eq(Hp_Took, 0, "and nothing came from the scopes inside it");
+    assert_eq(Hp_Heap, 0, "...nor from the global heap");
+    test_group("...and called with that scope closed");
+    reset_via(big);
+    Hp_In = big;
+    hp_all();
+    hp_writers();
+    Hp_In = 0;
+    assert_eq(Hp_Heap, 0, "nothing came from the global heap");
+    return 0;
+}
+fn t_steps(): i64 {
+    test_group("instances of the global heap, each call in a scope of its own");
+    Hp_Step = 1;
+    Hp_Took = 0;
+    hp_all();
+    Hp_Step = 0;
+    assert_eq(Hp_Took, 0, "and nothing came from the scopes");
+    # large-scale tile's anchors: the decoder's list of them is made at the first one, outside any decode
+    var e = 0;
+    var dec = av1_decoder_new(0);
+    var f = dr_frame_new(16, 16, 3, 1, 1, 8, 0, &e);
+    hp_open();
+    assert_eq(av1_decoder_set_anchor(dec, 5, f), DR_OK, "an anchor frame set inside a scope");
+    assert_eq(dr_alloc_arena(), 0, "...and dr_alloc is back where it was");
+    hp_close();
+    assert_eq(load64(load64(dec + AV1DEC_ANCH) + (5 * 8)), f, "...is there once the scope's memory is overwritten");
+    assert_eq(load64(load64(dec + AV1DEC_ANCH) + (4 * 8)), 0, "...and only it");
+    return 0;
+}
+# byte i of what the writers are given
+fn hp_byte(i): i64 { return ((i * 37) + (i >> 8)) & 255; }
+fn hp_same(p, n): i64 {
+    if (p == 0) { return 0; }
+    var i = 0;
+    while (i < n) { if (load8(p + i) != hp_byte(i)) { return 0; } i = i + 1; }
+    return 1;
+}
+# n bytes through each writer, 97 a step, and read back: 1 for each that gave every byte back, else 0
+enum HpW { HP_WN = 9700; HP_WSTEP = 97; }
+fn hp_bits(): i64 {
+    hp_make_open();
+    var bw = dr_bw_init(16);
+    hp_make_close();
+    var i = 0;
+    while (i < HP_WN) {
+        hp_step_open();
+        var k = 0;
+        while (k < HP_WSTEP) { dr_bw_put_bits(bw, hp_byte(i), 8); i = i + 1; k = k + 1; }
+        hp_step_close();
+    }
+    return (dr_bw_bytes(bw) == HP_WN) && (hp_same(dr_bw_buf(bw), HP_WN) == 1);
+}
+fn hp_ivf(): i64 {
+    hp_make_open();
+    var w = dr_ivf_writer_init(DR_FOURCC_AV01, 64, 48, 1, 30);
+    hp_make_close();
+    var part[104];   # 97 bytes used
+    var i = 0;
+    while (i < HP_WN) {
+        var k = 0;
+        while (k < HP_WSTEP) { store8(&part + k, hp_byte(i)); i = i + 1; k = k + 1; }
+        hp_step_open();
+        dr_ivf_write_frame(w, &part, HP_WSTEP, i);
+        hp_step_close();
+    }
+    var len = 0;
+    var e = 0;
+    var file = dr_ivf_writer_finish(w, &len);
+    var r = dr_ivf_reader_init(file, len, &e);
+    if (r == 0) { return 0; }
+    var pp = 0;
+    var ps = 0;
+    var pt = 0;
+    i = 0;
+    while (dr_ivf_next_frame(r, &pp, &ps, &pt) == DR_OK) {
+        var j = 0;
+        while (j < ps) { if (load8(pp + j) != hp_byte(i)) { return 0; } i = i + 1; j = j + 1; }
+        if (pt != i) { return 0; }
+    }
+    return i == HP_WN;
+}
+fn hp_vbool(): i64 {
+    hp_make_open();
+    var w = vbool_enc_init(16);
+    hp_make_close();
+    var i = 0;
+    while (i < HP_WN) {
+        hp_step_open();
+        var k = 0;
+        while (k < HP_WSTEP) { vbool_enc_literal(w, hp_byte(i), 8); i = i + 1; k = k + 1; }
+        hp_step_close();
+    }
+    vbool_enc_flush(w);
+    var d = vbool_dec_init(vbool_enc_buf(w), vbool_enc_bytes(w));
+    i = 0;
+    while (i < HP_WN) { if (vbool_dec_literal(d, 8) != hp_byte(i)) { return 0; } i = i + 1; }
+    return vbool_dec_err(d) == DR_OK;
+}
+fn hp_sym(): i64 {
+    hp_make_open();
+    var w = av1_sym_enc_init(64, 1);
+    hp_make_close();
+    hp_step_open();
+    av1_sym_enc_log_start(w, 64);
+    av1_sym_enc_mark(w, 5);
+    hp_step_close();
+    var i = 0;
+    while (i < HP_WN) {
+        hp_step_open();
+        var k = 0;
+        while (k < HP_WSTEP) {
+            av1_sym_encode_literal(w, hp_byte(i), 8);
+            av1_sym_enc_mark(w, i);
+            i = i + 1;
+            k = k + 1;
+        }
+        hp_step_close();
+    }
+    var n = 0;
+    var out = av1_sym_enc_finish(w, &n);
+    if (out == 0) { return 0; }
+    var d = av1_sym_dec_init(out, n, 1);
+    i = 0;
+    while (i < HP_WN) {
+        if (av1_sym_read_literal(d, 8) != hp_byte(i)) { return 0; }
+        # the log: a marker, then each byte's eight symbols and the marker with its index
+        if (av1_sym_enc_log_get(w, (i * 9) + 9) != (i | (1 << 60))) { return 0; }
+        i = i + 1;
+    }
+    if (av1_sym_enc_log_get(w, 0) != (5 | (1 << 60))) { return 0; }
+    return (av1_sym_dec_err(d) == DR_OK) && (av1_sym_enc_log_n(w) == ((HP_WN * 9) + 1));
+}
+fn hp_writers(): i64 {
+    assert_eq(hp_bits(), 1, "the bit writer");
+    assert_eq(hp_ivf(), 1, "the IVF writer");
+    assert_eq(hp_vbool(), 1, "the boolean coder");
+    assert_eq(hp_sym(), 1, "AV1's symbol coder and its log");
+    return 0;
+}
+fn t_writers(): i64 {
+    test_group("writers, alone");
+    hp_writers();
+    test_group("writers of the global heap, each step in a scope of its own");
+    Hp_Step = 1;
+    Hp_Took = 0;
+    hp_writers();
+    Hp_Step = 0;
+    assert_eq(Hp_Took, 0, "and nothing came from the scopes");
+    test_group("writers made inside a scope are that scope's");
+    var big = arena_allocator_growable(16777216);
+    var used = alloc_used();
+    assert_eq(alloc_push(big), 0, "a scope opens");
+    hp_writers();
+    alloc_pop();
+    assert_eq(alloc_used() - used, 0, "nothing came from the global heap");
+    # and one served by an instance's arena is the arena's, whatever is open when it grows
+    test_group("a writer made in an arena grows there");
+    var a = dr_arena_new(16777216);
+    dr_arena_alloc(a, 8);
+    used = alloc_used();
+    var prev = dr_alloc_scope(a);
+    hp_writers();
+    dr_alloc_scope(prev);
+    assert_eq(alloc_used() - used, 0, "nothing came from the global heap");
+    return 0;
+}
+# With sixteen scopes open no other opens, and what an instance grows by comes from the caller's: right while that
+# memory is, and the caller's scopes are left as they were.
+fn t_sixteen(): i64 {
+    test_group("sixteen scopes");
+    var dec = av1_decoder_new(0);
+    var n = file_read_all("tests/repro/inter-6frame.ivf", &Hp_Buf, HP_FILE);
+    var e = 0;
+    var r = dr_ivf_reader_init(&Hp_Buf, n, &e);
+    reset_via(Hp_Al);
+    var k = 0;
+    while (k < 16) { assert_eq(alloc_push(Hp_Al), 0, "a scope opens"); k = k + 1; }
+    var pp = 0;
+    var ps = 0;
+    var pt = 0;
+    hp_start();
+    while (dr_ivf_next_frame(r, &pp, &ps, &pt) == DR_OK) { hp_frame(av1_decoder_decode(dec, pp, ps, &e)); }
+    assert_eq(Hp_D, 1932020429, "AV1 decodes");
+    assert_gt(alloc_scope_used(), 0, "...in the innermost scope's memory");
+    k = 0;
+    while (k < 16) { assert_eq(alloc_pop(), 0, "each scope closes"); k = k + 1; }
+    assert_eq(alloc_pop(), 0 - 1, "and there is no other");
+    return 0;
+}
+fn t_reset(): i64 {
+    test_group("after alloc_reset");
+    alloc_reset();
+    var k = 0;
+    while (k < HP_NJUNK) { dr_fill(alloc(HP_JUNK), 0xA5, HP_JUNK); k = k + 1; }
+    hp_all();
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    Hp_Al = arena_allocator_growable(HP_JUNK);
+    t_builders();
+    t_scope();
+    t_contained();
+    t_steps();
+    t_nested();
+    t_writers();
+    t_sixteen();
+    t_reset();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

@@ -4,6 +4,77 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-26
+
+**drishti works inside a caller's allocation scope, on cyrius 6.7.24.** A program may send every `alloc()` to an allocator
+of its own for a while and reuse the memory afterwards. drishti kept its tables, and what a decoder or an encoder grew by,
+in that memory. No decoded picture and no encoded stream changes. H.264's close, planned as 0.9.6, is 0.9.7.
+
+**`dist/drishti.cyr` now needs cyrius 6.7.19 or newer**: it calls the allocation scopes that release added, and an older
+compiler refuses the program (`undefined variable '_alloc_scope'`). It also includes the stdlib's `lib/freelist.cyr`, and
+reads `_alloc_scope`, the stdlib's own variable for the open scope, because no function gives it.
+
+### Fixed
+
+- **A first use inside an allocation scope broke every later one.** drishti builds its constant tables and shared scratch
+  on first use, 2.6 MB for both codecs, and keeps them for the process. They came from `alloc()`, so inside `alloc_push(al)` …
+  `alloc_pop()` they came from the caller's allocator. With 0.9.5's sources on cyrius 6.7.24, once that memory was reused:
+  the next AV1 decode and the next AV1 encode failed with `DR_ERR_OOM`, the next H.264 decode and encode crashed. They now
+  come from the freelist heap, which neither a scope nor `alloc_reset()` touches, in one or two chunks of 2 MiB, agnos's
+  unit of memory. `alloc_reset()` had the same effect, on 0.9.5 with cyrius 6.7.18 too.
+- **A decoder or encoder called inside another scope than it was made in lost what it grew by.** An arena chunk, a pooled
+  frame or a kept buffer taken during the call was that scope's, and gone at the next one. It made no difference whether the
+  instance was made outside any scope, or in one (a connection's) with a further one open inside it at the call (a
+  step's): of the five streams the new suite decodes and the two it encodes either way, 0.9.5 finished none. An instance
+  now remembers the allocator it was made in, and all it takes comes from there, whatever is open at the call. One made
+  inside a scope is still wholly in it, so a program can contain a one-off decode.
+- **So did the four writers whose buffers grow**: the bit writer, the IVF writer, the VP8 / VP9 boolean coder and AV1's
+  symbol coder with its log. An IVF writer that outlives the scope each picture is encoded in lost frames already written.
+- Two calls outside the decode itself did the same: `av1_decoder_set_anchor`, with the decoder's list of anchor frames,
+  and `h264_decoder_flush`, with the last picture's motion.
+
+### Added
+
+- `tests/caller_heap.tcyr`, 172 assertions: every table and scratch builder inside a scope; decodes and encodes first made
+  inside one, again once its memory is overwritten, and again after `alloc_reset()`; instances and writers used in scopes
+  overwritten after every call, made outside any scope, in one around those, and in one that has closed; sixteen scopes
+  open, the most cyrius allows. The AV1 decodes are held to `aomdec`'s output and the H.264 ones to the digests in
+  `tests/h264/seeds`, the encodes to 0.9.5's bytes. Each of the 100 places in the codec modules that take the process's
+  memory, put back on `alloc()` one at a time, fails it. `tests/drishti.tcyr` has the allocators alone.
+- `docs/api.md`, **Your heap**: what a caller may do with its heap around drishti, and what must not outlive a scope.
+  [ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md) has the decision, and why the tables are not static.
+
+### Changed
+
+- **cyrius 6.7.18 → 6.7.24**, `lib/` re-synced with `cyrius lib sync --full`: 124 files, 11 of them new, none gone, 92
+  changed. The twelve bundled libraries that `lib/` carries all moved: bayan 1.11.1 → 1.11.7, ganita 1.2.15 → 1.5.1,
+  mabda 4.2.0 → 4.5.4, niyama 1.1.0 → 1.2.3, patra 1.16.6 → 1.17.3, sakshi 2.5.10 → 2.7.1, sandhi 1.13.7 → 1.14.10,
+  sankoch 2.8.9 → 2.10.2, sigil 3.13.15 → 3.14.9, vani 1.2.10 → 1.3.2, yantra 1.0.11 → 1.3.1, yukti 2.3.18 → 2.5.1.
+  drishti links none of them.
+- **Faster, by the compiler.** Against 0.9.5 built by 6.7.18, in instructions, which other work on the machine does not
+  change: an AV1 decode (two 352x288 pictures) runs 29% fewer (334 to 238 million), an H.264 decode (33 pictures of
+  176x144) 31% fewer (657 to 450 million), an AV1 encode (two 352x288 pictures, 23 of the 25 decisions) 28% fewer (480 to
+  347 billion), its stream byte for byte the same. In time, the least of 120 alternating runs, the decodes take about a
+  quarter less (25.3 to 18.5 ms, 59.2 to 44.1 ms). 0.9.5's sources built by 6.7.24 run the same number of instructions to
+  within 0.01% in all three.
+- The first decoder of a process takes 0.09 ms longer to make for AV1 (1.63 to 1.71 ms) and 0.06 ms for H.264 (0.17 to
+  0.23), against 0.9.5's sources built by 6.7.24: the tables have a chunk of their own to map. It is once a process.
+- The smoke binary is 1,993,264 bytes (2,408,776 at 0.9.5).
+- `scripts/oom-sweep.sh`, which fails every allocation site of a decode in `make conformance`, names the two calls this
+  release adds (`dr_alloc_process`, `dr_alloc_grow`) like the others. Without that it stopped: its trace came up short.
+- The 83 tests, harness programs and fuzzers that exited by a literal 60 use `SYS_EXIT`. 60 is another call on agnos:
+  built for it, a test ran a second time and counted its failures twice. On x86-64 Linux all 83 compile to the same bytes.
+- **The workflows download cyrius's installer, then run it.** Piped into `sh`, a download that failed was an empty script
+  that exited 0, and the job stopped later at `cyrius: not found`.
+- **Comments and guides that said false things of cyrius**: that an enum takes no negative literal, that a global array
+  literal does not initialize, and that a duplicate function name is silent (it warns, and the last definition wins). A
+  file can be `private` too, but `dist/drishti.cyr` is one file, so every name keeps its family's prefix.
+- `docs/development/roadmap.md` no longer lists the arithmetic-shift workaround, resolved in 0.7.7.
+
+Gates: `make test` 77 suites, 46,681 assertions; `make fuzz` 7,448; `make conformance` 9311 matched, 0 known-gap, 0
+regressed, 0 skipped; `make conformance-h264` 1135 matched, 0 regressed, 0 skipped, with every in-scope vector in bounded
+memory. Both ran whole on the final code.
+
 ## [0.9.5] - 2026-12-20
 
 **H.264: inter frames others decode, smaller than openh264's.** The encoder codes P pictures: motion search to quarter

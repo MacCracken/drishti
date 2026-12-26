@@ -18,13 +18,14 @@ Consumers pull the single-file bundle from a tag:
 ```toml
 [deps.drishti]
 git = "https://github.com/MacCracken/drishti.git"
-tag = "0.8.12"   # track the latest release tag
+tag = "0.9.6"   # track the latest release tag
 modules = ["dist/drishti.cyr"]
 ```
 
 The bundle carries all four families; stdlib resolves from YOUR
-manifest's `[deps].stdlib` (string, fmt, alloc, io, vec, str,
-syscalls, assert).
+manifest's `[deps].stdlib` (string, fmt, alloc, freelist, io, vec,
+str, syscalls, assert). It needs cyrius 6.7.19 or newer: drishti
+0.9.6 calls the allocation scopes that release added.
 
 ## Walkthrough: read an IVF file's stream header
 
@@ -83,7 +84,7 @@ hostile input — that's tested, and fuzzed.
    answers from it. This is what keeps the oracle independent of the code.
 4. Keep modules flat (no includes); wire new modules in `src/main.cyr` AND
    `cyrius.cyml [lib].modules`, dependency order; prefix every symbol with the family
-   prefix. Grep for the name first — cyrius silently shadows duplicates.
+   prefix. Grep for the name first — a duplicate only warns.
 5. Test, then **mutation-verify**: break the code on purpose, confirm the suite goes red,
    restore, confirm green and byte-identical. *A test you have not seen fail is not
    evidence.*

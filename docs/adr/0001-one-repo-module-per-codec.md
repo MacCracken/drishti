@@ -58,8 +58,8 @@ keep in sync.
   seed), one IVF module — used by all families on day one. Entropy
   coders (CABAC / adaptive-CDF / boolean) deliberately stay
   per-family until real overlap proves out.
-- **One namespace** — Cyrius has no module-private scoping and
-  silently shadows duplicate fn names, so per-family prefixes are a
+- **One namespace** — the bundle is one file, and a duplicate fn name
+  there only warns (its last definition wins), so per-family prefixes are a
   hard rule (`dr_` core, `av1_`, `h264_`, `h265_`, `vbool_`, `vp8_`,
   `vp9_`) and error codes live in reserved per-family bands
   (`src/drishti.cyr`).

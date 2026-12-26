@@ -109,11 +109,11 @@ the *previous* block's values. Found at 0.7.77.
 > **Do:** default every output field at the top and write it unconditionally. Test by
 > decoding into a deliberately **dirtied** record and asserting a fresh-record result.
 
-### Duplicate names shadow silently
+### A duplicate name only warns
 
-Cyrius has no module-private scoping and **silently shadows duplicate `fn` names**
-(last-def-wins, warn-only). At 0.7.78 a new driver collided with an existing leaf — no
-error. Convention: **leaf = `_sym` suffix, driver = plain name**
+The modules ship as one file, `dist/drishti.cyr`, and one namespace: a file's `private` line does not separate them
+there. Cyrius takes a duplicate `fn` name's **last definition for every use and only warns**. At 0.7.78 a new driver
+collided with an existing leaf — no error. Convention: **leaf = `_sym` suffix, driver = plain name**
 (`av1_read_compound_type_sym` / `av1_read_compound_type`).
 
 ```sh

@@ -56,6 +56,20 @@ whose parsers alone exist.
   cuts reaches it at the first cut trials it meets, which can come late in a clip (ADR 0003's amendment). **What a call returns is valid until the next
   call on the same instance**; copy it with `dr_frame_clone` to keep it. Nothing drishti hands out is freed by the
   caller.
+- **Your heap.** A program may send every `alloc()` to an allocator of its own for a while (`alloc_push(al)` …
+  `alloc_pop()`, cyrius 6.7.19) and reuse that memory afterwards. drishti may be used inside such a scope (0.9.6):
+  - its tables, built on first use, are the process's: they outlast the scope, and `alloc_reset()` too. They take one or
+    two mappings of 2 MiB (one for H.264 alone, two for AV1 or both);
+  - a decoder, an encoder or an IVF writer belongs to the allocator that `alloc()` went to when it was made: the global
+    heap outside any scope, the innermost scope's inside one. All it takes later comes from there, and so do the picture,
+    the temporal unit and the reconstruction a call returns, whatever scope the call is in: none, the same one, or a
+    further one inside it. This needs one of the sixteen scopes cyrius allows to be free;
+  - so one made inside a scope must not be used once that scope's memory is reused;
+  - what a call makes for you is taken where `alloc()` goes during that call: a frame from `dr_frame_new` or
+    `dr_frame_clone`, an IVF reader, the file and the copied reconstructions of `av1_encoder_encode_ivf`, what the
+    one-shot calls return;
+  - `alloc_reset()` takes every decoder, encoder and frame. Make new ones after it.
+  - A reference state of your own (`av1_dpb_new`) and the decoder over it belong in the same scope.
 - **Error records.** `dr_err_new(code, detail)`, `dr_err(code)`, `dr_err_code(e)` and `dr_err_detail(e)` make and read
   the ecosystem's 16-byte error record (chitra's pattern, layout-compatible with mabda's `GpuErr`) for a consumer that
   wants one; drishti itself reports codes, as above.

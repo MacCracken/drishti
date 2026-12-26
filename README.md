@@ -21,7 +21,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/ivf.cyr`, `src/frame.cyr`):
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 and the shared YUV frame buffer.
 
-## Status — 0.9.5: AV1 closed; H.264 decodes, and encodes smaller than openh264
+## Status — 0.9.6: AV1 closed; H.264 decodes, and encodes smaller than openh264
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -77,9 +77,9 @@ reconstruction in ffmpeg, openh264 and drishti, and the choices equal an indepen
 clips at equal quality it needs 21.8% fewer bits than openh264 at its highest complexity and 6.9% fewer than x264 at
 `medium`, all three with one reference (28.1% and 5.7% fewer with three, openh264 still with one); its intra pictures 3.6%
 fewer than openh264's (`scripts/h264-bd.py`; the gate measures it against openh264 every time). It has no rate control
-yet (0.9.6), and it is slow: 0.15 to 0.26 s for a CIF P picture of real footage.
+yet (0.9.7), and it is slow: 0.15 to 0.26 s for a CIF P picture of real footage.
 
-**Gates at 0.9.5:** `make test` 76 suites, 46,420 assertions; `make fuzz` 7,448 assertions over seven
+**Gates at 0.9.6:** `make test` 77 suites, 46,681 assertions; `make fuzz` 7,448 assertions over seven
 harnesses; `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1135
 matched / 0 regressed / 0 skipped.
 
@@ -91,11 +91,11 @@ The other two families are at their 0.7.0 baseline, the bitstream and header lay
 
 The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0.7.x** (a conformance-clean decoder)
 and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
-audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.5 are out: first pictures, Constrained Baseline, Main
-and High, which finished the decoder, then the encoder's intra pictures and its P pictures; about a dozen batches in
-all, two dozen at most), then **0.10.x** H.265 and **0.11.x** VP8/VP9, a cross-family **audit** arc (0.12.x) and a
-**freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full plan:
-[`docs/development/roadmap.md`](docs/development/roadmap.md).
+audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.6 are out: first pictures, Constrained Baseline, Main
+and High, which finished the decoder, then the encoder's intra pictures and its P pictures, then a toolchain and
+memory repair; about a dozen batches in all, two dozen at most), then **0.10.x** H.265 and **0.11.x** VP8/VP9, a
+cross-family **audit** arc (0.12.x) and a **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full
+plan: [`docs/development/roadmap.md`](docs/development/roadmap.md).
 
 ## Build
 

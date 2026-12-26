@@ -12,7 +12,9 @@ So a new allocation that must outlive its frame has to say so:
 
 | It is... | Allocate it with |
 |---|---|
-| a lazily-built table or persistent scratch, cached in a module global | `dr_alloc_keep` |
+| a lazily-built table or persistent scratch, cached in a module global | `dr_alloc_process` (0.9.6): the process's own, out of reach of a caller's allocation scope |
+| one block a decoder or encoder keeps for itself | `dr_alloc_keep`, while the instance's arena is the open one (`dr_alloc_scope`): it then grows where the instance was made |
+| a larger buffer for a record that keeps one (a writer) | `dr_alloc_grow`, with `dr_alloc_home`'s answer from when the record was made |
 | an object graph built by code that calls plain `dr_alloc` (a context, a model) | `dr_persist_begin()` … `dr_persist_end()` |
 | something a reference slot keeps | the slot setters (`av1_ref_set_saved_*`), which copy into the slot's own buffer |
 | something the decoder keeps (a header) | a decoder-owned buffer (`av1_decoder_own_copy`) |
@@ -50,7 +52,7 @@ What an encoder keeps:
 | the block and candidate arenas `av1_enc_new`'s passes rewind | the encoder (`AV1E_BARENA` / `AV1E_CARENA`), passed in |
 | what a reference slot keeps | the slot setters, as in a decoder |
 
-Outside those calls nothing changes: `dr_alloc` is the stdlib allocator, as it always was, and so are the one-shot
+Outside those calls nothing changes: `dr_alloc` is the stdlib's `alloc()`, as it always was, and so are the one-shot
 entry points (`av1_decode_frame`, `av1_decode_obus`) — `av1_decode_obus` runs the decoder's walk over a decoder with no
 arena or pool (`av1_decoder_new_unbounded`, 0.8.12).
 
@@ -64,7 +66,8 @@ is served from the one of its two arenas that does not hold the last slice's hea
 | an SPS or PPS from the store | until its id is sent again: the buffer is the store's, overwritten in place |
 | anything a picture, the DPB or a later slice needs | allocate it with `dr_alloc_keep`, once, and reuse it |
 
-`h264_decoder_flush` opens no arena: it must allocate nothing that is not kept.
+`h264_decoder_flush` rewinds no arena, so it must allocate nothing that is not kept. It opens one all the same (0.9.6),
+so that what it keeps, the last picture's motion, grows where the decoder was made.
 
 **How a mistake shows up.** `make conformance` poisons the arena at every reset: after it the whole arena reads 0xA5
 (the reset fills what was handed out since the last one; the rest still reads 0xA5 from that one). It then

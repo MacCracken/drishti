@@ -9,9 +9,11 @@
 # without it).
 #
 #   scripts/oom-sweep.sh sites                     build the SITE-TAGGED harness: a copy of the tree in which every
-#                                                  dr_alloc / dr_alloc_keep call is dr_alloc_at(site, keep, ...),
-#                                                  served exactly as before, so a trace run lists the
-#                                                  site of every allocation in order (build/oom/sites.txt maps them)
+#                                                  dr_alloc / dr_alloc_keep / dr_alloc_process call is
+#                                                  dr_alloc_at(site, kind, ...) and every dr_alloc_grow call
+#                                                  dr_alloc_grow_at(site, ...), served exactly as before, so a trace
+#                                                  run lists the site of every allocation in order
+#                                                  (build/oom/sites.txt maps them)
 #   scripts/oom-sweep.sh sweep NAME IVF MODE [LST] [MD5]
 #       MODE full   fail every k = 1..N
 #       MODE sites  trace the fault-free decode with the site-tagged harness, then fail each allocation SITE at its
@@ -38,7 +40,8 @@ build_sites() {
     python3 -I - "$d" "$OUT/sites.txt" <<'PY' || return 1
 import re, glob, sys, os
 d, table = sys.argv[1], sys.argv[2]
-pat = re.compile(r'(?<![A-Za-z0-9_])dr_alloc(_keep)?\(')
+pat = re.compile(r'(?<![A-Za-z0-9_])dr_alloc(_keep|_process|_grow)?\(')
+kinds = {None: 0, '_keep': 1, '_process': 2}
 sites = []
 for f in sorted(glob.glob(d + '/src/*.cyr')):
     lines = open(f).read().split('\n')
@@ -49,7 +52,9 @@ for f in sorted(glob.glob(d + '/src/*.cyr')):
         code, com = (l, '') if h < 0 else (l[:h], l[h:])
         def tag(m):
             sites.append('%s:%d' % (os.path.basename(f), i + 1))
-            return 'dr_alloc_at(%d, %d, ' % (len(sites) - 1, 1 if m.group(1) else 0)
+            if m.group(1) == '_grow':
+                return 'dr_alloc_grow_at(%d, ' % (len(sites) - 1)
+            return 'dr_alloc_at(%d, %d, ' % (len(sites) - 1, kinds[m.group(1)])
         nc = pat.sub(tag, code)
         if nc != code:
             lines[i] = nc + com
@@ -60,10 +65,19 @@ anchor = 'fn dr_alloc_fail_at(n): i64 {'
 if s.count(anchor) != 1:
     sys.exit('oom-sweep: dr_alloc_fail_at not found once in src/drishti.cyr')
 s = s.replace(anchor, '''var Dr_Alloc_Trace = 0;
-fn dr_alloc_at(site, keep, size): i64 {
+fn dr_alloc_site(site): i64 {
     if (Dr_Alloc_Trace != 0) { print("T ", 2); print_num(site); print("\\n", 1); }
-    if (dr_alloc_inject() != 0) { print("OOMSITE ", 8); print_num(site); print("\\n", 1); return 0; }
-    return dr_alloc_serve(size, keep);
+    if (dr_alloc_inject() != 0) { print("OOMSITE ", 8); print_num(site); print("\\n", 1); return 1; }
+    return 0;
+}
+fn dr_alloc_at(site, kind, size): i64 {
+    if (dr_alloc_site(site) != 0) { return 0; }
+    if (kind == 2) { return dr_alloc_serve_process(size); }
+    return dr_alloc_serve(size, kind);
+}
+fn dr_alloc_grow_at(site, home, size): i64 {
+    if (dr_alloc_site(site) != 0) { return 0; }
+    return dr_alloc_serve_grow(home, size);
 }
 fn dr_alloc_fail_at(n): i64 {
     if (n == 999999999) { Dr_Alloc_Trace = 1; n = 0; }''', 1)

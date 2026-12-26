@@ -3,8 +3,8 @@
 #
 # This module is FLAT (no includes) — stdlib resolves via cyrius.cyml and
 # the include chain is wired in src/main.cyr. Every symbol carries the dr_
-# prefix (Cyrius has no module-private scoping; duplicate fn names silently
-# shadow).
+# prefix: the modules ship as one file (dist/drishti.cyr), one namespace, where
+# a name defined twice takes its last definition for every use, with a warning.
 #
 # DrErr struct layout (16 bytes, heap; chitra ChitraErr pattern —
 # layout-compatible with mabda's GpuErr):
@@ -74,37 +74,49 @@ enum DrFourcc {
 # ================================================================
 
 fn drishti_version(): i64 {
-    return 9005;
+    return 9006;
 }
 
 # ================================================================
 # dr_alloc — every allocation in src/ goes through here (0.8.5), so an allocation FAILURE can be injected and every
 # DR_ERR_OOM branch exercised, and so a decoder can serve its per-frame work from an arena. dr_alloc_fail_at(n),
-# n >= 1, makes the n-th dr_alloc / dr_alloc_keep from then on return 0 (one failure, as if memory ran out at that
-# call and only that call), then carries on normally; dr_alloc_fail_at(0) turns injection off. dr_alloc_count() is
-# the number of calls since the last dr_alloc_fail_at. Test-only machinery: no decode or encode path calls
-# dr_alloc_fail_at or dr_alloc_sweep.
+# n >= 1, makes the n-th of drishti's allocations from then on return 0 (dr_alloc, dr_alloc_keep, dr_alloc_process or
+# dr_alloc_grow; one failure, as if memory ran out at that call and only that call), then carries on normally;
+# dr_alloc_fail_at(0) turns injection off. dr_alloc_count() is the number of calls since the last dr_alloc_fail_at.
+# Test-only machinery: no decode or encode path calls dr_alloc_fail_at or dr_alloc_sweep.
 #
 # WHERE THE MEMORY COMES FROM. The stdlib allocator is a bump allocator: it never frees. Outside an allocation
 # scope (the default) dr_alloc is that allocator. A streaming decoder opens a scope (dr_alloc_scope) over its own
 # DrArena, and dr_alloc then serves from the arena, which the decoder rewinds at every frame start: a frame's tiles,
 # grids, CDF contexts and per-block records are dead once it is decoded, and served from the bump they grew memory
 # ~35-60 bytes per pixel per frame without bound (measured 0.8.5). What must outlive the frame is taken with
-# dr_alloc_keep, or inside dr_persist_begin / dr_persist_end: the lazily-built tables and persistent scratch, the
-# reference slots' saved state, the decoder's own records and its pooled frames (src/frame.cyr).
+# dr_alloc_keep, or inside dr_persist_begin / dr_persist_end: the reference slots' saved state, the decoder's own
+# records and its pooled frames (src/frame.cyr). What drishti builds once and keeps in a module global, the constant
+# tables and the scratch every instance shares, is the process's and is taken with dr_alloc_process (0.9.6).
+#
+# A CALLER MAY MOVE THE HEAP. Since cyrius 6.7.19 a program can send every alloc() to an allocator of its own for a
+# while (alloc_push .. alloc_pop) and reuse that memory afterwards. Memory drishti still points at must not go with it:
+#   - the process's own comes from the freelist heap, which neither such a scope nor alloc_reset() touches;
+#   - an instance lives in the allocator that alloc() went to when it was made, the global heap or a scope's, and all
+#     it takes later comes from there too, whatever scope its calls run in (DR_ARENA_HOME). One made inside a scope dies
+#     with that scope's memory. A writer that grows (DrBw, DrIvfWriter, VboolEnc, Av1SymEnc) does the same, or grows in
+#     the arena that served it (dr_alloc_home, dr_alloc_grow).
 # ================================================================
 # The largest single allocation drishti asks for: the stdlib allocator's ALLOC_MAX (2 GiB), which the global path
 # enforces itself. The arena enforces the same cap (0.8.12): (size + 7) & -8 wraps for sizes within 7 of 2^63, and the
 # arena then handed out its bump pointer as a ~2^63-byte block where the global path returned 0.
 enum DrAllocLimits {
-    DR_ALLOC_MAX = 2147483648;   # 1 << 31 bytes
+    DR_ALLOC_MAX     = 2147483648;   # 1 << 31 bytes
+    DR_PROCESS_CHUNK = 2097136;      # what dr_alloc_process takes at a time: 2 MiB with the freelist's 16-byte header
 }
 var Dr_Alloc_Fail_Left = 0;   # 0 = off; else the countdown to the failing call
-var Dr_Alloc_Calls = 0;       # dr_alloc / dr_alloc_keep calls since the last dr_alloc_fail_at
+var Dr_Alloc_Calls = 0;       # allocations asked for since the last dr_alloc_fail_at
 var Dr_Alloc_Arena = 0;       # the scope's DrArena (0 = no scope: the global allocator)
 var Dr_Alloc_Persist = 0;     # > 0: inside dr_persist_begin / end, dr_alloc bypasses the arena
 var Dr_Alloc_Poison = 0;      # 1: dr_arena_reset fills what it frees with 0xA5 first (a stale pointer reads garbage)
-var Dr_Alloc_Global = 0;      # bytes drishti has taken from the global allocator (arena chunks included)
+var Dr_Alloc_Global = 0;      # bytes taken from the stdlib's heaps: an arena's chunks whole, all else block by block
+var Dr_Process_Ptr = 0;       # the next free byte of the process's chunk (dr_alloc_process), and its end
+var Dr_Process_End = 0;
 # 1 when this call must fail (counts it)
 fn dr_alloc_inject(): i64 {
     Dr_Alloc_Calls = Dr_Alloc_Calls + 1;
@@ -173,26 +185,96 @@ fn dr_copy(dst, src, n): i64 {
     while (i < n) { store8(dst + i, load8(src + i)); i = i + 1; }
     return dst;
 }
-# the global allocator, counted
+# alloc(), counted
 fn dr_alloc_global(size): i64 {
     var p = alloc(size);
     if (p != 0) { Dr_Alloc_Global = Dr_Alloc_Global + ((size + 7) & (0 - 8)); }
     return p;
 }
+# The Allocator alloc() goes to now: the innermost scope's, or default_alloc(), the global heap's. cyrius 6.7.24 has no
+# function that says which one a scope is, so this reads the stdlib's own word for it (lib/alloc_scope.cyr). Once a
+# thread has started nothing goes to a scope and none opens: the answer may then name one, and alloc() is right anyway.
+fn dr_alloc_here(): i64 {
+    if (_alloc_scope != 0) { return _alloc_scope; }
+    return default_alloc();
+}
+# alloc() from the Allocator home, whatever scope is open. With sixteen scopes open, the most cyrius allows, no further
+# one opens, and a block for another allocator than the innermost scope's is that scope's all the same.
+fn dr_alloc_from(home, size): i64 {
+    if (home == dr_alloc_here()) { return dr_alloc_global(size); }
+    var opened = alloc_push(home);
+    var p = dr_alloc_global(size);
+    if (opened == 0) { alloc_pop(); }
+    return p;
+}
+# the Allocator of what is kept now: the one the instance at work was made in, or with none at work alloc()'s
+fn dr_alloc_keep_home(): i64 {
+    if (Dr_Alloc_Arena == 0) { return dr_alloc_here(); }
+    return load64(Dr_Alloc_Arena + DR_ARENA_HOME);
+}
+# where dr_alloc serves from now, for a record that grows later: an Allocator, or the open arena's address negated
+fn dr_alloc_home(): i64 {
+    if ((Dr_Alloc_Arena != 0) && (Dr_Alloc_Persist == 0)) { return 0 - Dr_Alloc_Arena; }
+    return dr_alloc_keep_home();
+}
 fn dr_alloc_serve(size, keep): i64 {
     if ((keep == 0) && (Dr_Alloc_Arena != 0) && (Dr_Alloc_Persist == 0)) {
         return dr_arena_alloc(Dr_Alloc_Arena, size);
     }
-    return dr_alloc_global(size);
+    return dr_alloc_from(dr_alloc_keep_home(), size);
 }
 fn dr_alloc(size): i64 {
     if (dr_alloc_inject() != 0) { return 0; }
     return dr_alloc_serve(size, 0);
 }
-# an allocation that outlives the current frame: always the global allocator, scope or not
+# dr_alloc for what a record made earlier grows by (a bit writer's buffer, an IVF writer's): from where the record came
+# from (home: dr_alloc_home's answer when it was made), whatever has been opened or closed since
+fn dr_alloc_serve_grow(home, size): i64 {
+    if (home < 0) { return dr_arena_alloc(0 - home, size); }
+    return dr_alloc_from(home, size);
+}
+fn dr_alloc_grow(home, size): i64 {
+    if (dr_alloc_inject() != 0) { return 0; }
+    return dr_alloc_serve_grow(home, size);
+}
+# an allocation that outlives the current frame, an instance's own: never from an arena
 fn dr_alloc_keep(size): i64 {
     if (dr_alloc_inject() != 0) { return 0; }
     return dr_alloc_serve(size, 1);
+}
+# an allocation that outlives everything, the process's own: what is built once, on first use, and kept in a module
+# global. From the freelist heap (lib/freelist.cyr), zeroed as alloc()'s blocks are; until 0.9.6 it was dr_alloc_keep's,
+# and a first use inside a caller's allocation scope left every later one reading memory the caller had reused. Counted
+# with the rest by the failure injection, and in dr_alloc_global_bytes block by block, not by the chunk: scratch taken
+# again at every call must show there at its first repeat, not once two megabytes of it are gone.
+#
+# ONE AFTER ANOTHER IN CHUNKS OF 2 MiB, never given back. The freelist gives each block over 4096 bytes a mapping of its
+# own, and agnos maps memory 2 MiB at a time: a block each, the 33 tables that large would take 66 MiB there. In chunks
+# all the tables and scratch of both codecs, 2,580,456 bytes, take 4 MiB. A request of a chunk's size or more (a long
+# trace's text) is a block of its own.
+fn dr_alloc_serve_process(size): i64 {
+    if ((size <= 0) || (size > DR_ALLOC_MAX)) { return 0; }
+    var sz = (size + 7) & (0 - 8);
+    var p = 0;
+    if (sz >= DR_PROCESS_CHUNK) {
+        p = fl_calloc(sz);
+        if (p == 0) { return 0; }
+    } else {
+        if (sz > (Dr_Process_End - Dr_Process_Ptr)) {
+            var c = fl_calloc(DR_PROCESS_CHUNK);
+            if (c == 0) { return 0; }
+            Dr_Process_Ptr = c;
+            Dr_Process_End = c + DR_PROCESS_CHUNK;
+        }
+        p = Dr_Process_Ptr;
+        Dr_Process_Ptr = p + sz;
+    }
+    Dr_Alloc_Global = Dr_Alloc_Global + sz;
+    return p;
+}
+fn dr_alloc_process(size): i64 {
+    if (dr_alloc_inject() != 0) { return 0; }
+    return dr_alloc_serve_process(size);
 }
 # everything allocated between these (a persistent object graph built by code that calls plain dr_alloc) is kept
 fn dr_persist_begin(): i64 { Dr_Alloc_Persist = Dr_Alloc_Persist + 1; return 0; }
@@ -210,8 +292,8 @@ fn dr_alloc_set_poison(on): i64 { Dr_Alloc_Poison = on; return 0; }
 fn dr_alloc_global_bytes(): i64 { return Dr_Alloc_Global; }
 
 # ================================================================
-# DrArena — a chain of chunks taken from the global allocator, bump-allocated. dr_arena_reset rewinds to the first
-# chunk and KEEPS the chain, so a loop that resets once per frame settles at its high-water mark and then takes no
+# DrArena — a chain of chunks taken from the Allocator it was made in, bump-allocated. dr_arena_reset rewinds to the
+# first chunk and KEEPS the chain, so a loop that resets once per frame settles at its high-water mark and then takes no
 # more memory. Allocations are ZEROED: fresh bump memory always was, and code written against it must see no
 # difference. Chunk: { next, cap, data[ cap ] }. A request larger than the chunk size gets a chunk of its own.
 # A chunk too small for the request that reaches it is REPLACED by one at least twice its size (0.8.12): a loop whose
@@ -226,12 +308,14 @@ enum DrArenaOff {
     DR_ARENA_END   = 24;   # its end
     DR_ARENA_CHUNK = 32;   # the chunk size
     DR_ARENA_CLEAN = 40;   # 1: the last reset poisoned, so the chain past what was used since reads 0xA5
-    DR_ARENA_SIZE  = 48;   # bytes
+    DR_ARENA_HOME  = 48;   # the Allocator it was made in, where it and the instance it serves grow (dr_alloc_keep_home)
+    DR_ARENA_SIZE  = 56;   # bytes
 }
 fn dr_arena_new(chunk_size): i64 {
     var a = dr_alloc_keep(DR_ARENA_SIZE);   # DR_ARENA_SIZE bytes
     if (a == 0) { return 0; }
     memset(a, 0, DR_ARENA_SIZE);
+    store64(a + DR_ARENA_HOME, dr_alloc_keep_home());
     var cs = chunk_size;
     if (cs < 4096) { cs = 4096; }
     store64(a + DR_ARENA_CHUNK, cs);
@@ -260,7 +344,7 @@ fn dr_arena_grow(a, need): i64 {
         after = load64(nxt);
     }
     if (need > cap) { cap = need; }
-    var ch = dr_alloc_global(cap + 16);
+    var ch = dr_alloc_from(load64(a + DR_ARENA_HOME), cap + 16);
     if (ch == 0) { return 0; }
     store64(ch, after);
     store64(ch + 8, cap);

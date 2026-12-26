@@ -55,7 +55,7 @@ cyrius test                          # run [build].test + tests/*.tcyr
 - **Correctness over cleverness** — a codec that mis-parses one field is worse than one that rejects the stream cleanly
 - **Spec-first, multi-source** — derive every parse/coding step from the SPEC (cite the section inline); cross-check against multiple implementations (dav1d+libaom, openh264+x264+JM+ffmpeg, libde265+HM, libvpx), NEVER port from one. Citations live in [`docs/sources.md`](docs/sources.md)
 - **Trust no input byte** — encoded video is hostile: bounds-check every read, reject lying sizes/truncation via sticky error codes (never crash, never OOB, never infinite-loop), cap dimension bombs, fuzz from day one
-- **Family prefixes are a hard rule** — `dr_` core / `av1_` / `h264_` / `h265_` / `vbool_` / `vp8_` / `vp9_` on EVERY symbol incl. helpers; cyrius has no module-private scoping and silently shadows duplicate fn names (last-def-wins, warn-only). Family error codes stay in the reserved bands in `src/drishti.cyr`
+- **Family prefixes are a hard rule** — `dr_` core / `av1_` / `h264_` / `h265_` / `vbool_` / `vp8_` / `vp9_` on EVERY symbol incl. helpers; `dist/drishti.cyr` is one file and one namespace, and a duplicate fn name only warns (last-def-wins). Family error codes stay in the reserved bands in `src/drishti.cyr`
 - **Flat modules** — domain modules (`src/*.cyr` except `main.cyr`) carry ZERO include lines; `src/main.cyr` is the single wiring point, mirrored by `cyrius.cyml [lib].modules` in dependency order. That's what keeps `dist/drishti.cyr` compile-clean
 - **Entropy coders stay per-family** — CABAC / adaptive-CDF / boolean coder do NOT get speculatively unified (roadmap "consolidation watch")
 - Test after every change, not after the feature is "done" — `make test` is cheap
@@ -68,8 +68,8 @@ cyrius test                          # run [build].test + tests/*.tcyr
   projection). `&` is two's-complement, so the spec's `~(x - 1)` transcribes as `(0 - x)`.
   Comparisons yield exactly 0/1, so the spec's arithmetic on booleans (`2 * AboveIntra`,
   `a ^ b`) transcribes directly
-- Cyrius **silently shadows duplicate `fn` names** (last-def-wins, warn-only) — there is no
-  module-private scoping, so grep before naming a driver over an existing leaf; the
+- A duplicate `fn` name **only warns** (last-def-wins). A file's `private` line would hide its names only until
+  `dist/drishti.cyr` puts every module in one file, so grep before naming a driver over an existing leaf; the
   convention is leaf = `_sym` suffix, driver = plain name. `grep -hoE '^fn [a-z0-9_]+'
   src/*.cyr | sort | uniq -d` must be empty. A wrong ARG COUNT, by contrast, IS a hard
   compile error since cyrius 6.7.x (forward and backward calls alike), so a changed

@@ -74,7 +74,7 @@ fn test_dr_err_name() {
 # Known answer by hand: 0*1000000 + 8*1000 + 9 = 8009.
 # ================================================================
 fn test_drishti_version() {
-    assert_eq(drishti_version(), 9005, "version 0.9.5 packs to 9005");
+    assert_eq(drishti_version(), 9006, "version 0.9.6 packs to 9006");
     # Ordering across the 0.8.0 widening: the old form's largest value was
     # 0.7.131 -> 831, so any widened value must sit above it.
     assert(drishti_version() > 831, "widened packing orders above every old-form value");
@@ -437,6 +437,191 @@ fn test_dr_alloc_scope() {
     return 0;
 }
 
+# ---- the process's own memory, and where an instance grows (0.9.6; whole decodes and encodes: caller_heap.tcyr) ----
+fn proc_zero(p, n): i64 {
+    var i = 0;
+    while (i < n) { if (load8(p + i) != 0) { return 0; } i = i + 1; }
+    return 1;
+}
+fn test_dr_alloc_process() {
+    var g0 = dr_alloc_global_bytes();
+    var u0 = alloc_used();
+    var p = dr_alloc_process(100);
+    assert_neq(p, 0, "a first block");
+    assert_eq(proc_zero(p, 100), 1, "...of zeros");
+    assert_eq(dr_alloc_global_bytes() - g0, 104, "counted as the whole words it is");
+    assert_eq(Dr_Process_End - p, DR_PROCESS_CHUNK, "...the first of a chunk");
+    assert_eq(DR_PROCESS_CHUNK + 16, 1 << 21, "...which is 2 MiB with the freelist's header");
+    dr_fill(p, 255, 104);
+    var q = dr_alloc_process(20000);
+    assert_eq(q, p + 104, "the next block follows it, on a whole word");
+    assert_eq(proc_zero(q, 20000), 1, "...of zeros too");
+    # the memory-bound gates (a third pass through one decoder takes 0 bytes) read this count: were it the chunks', a
+    # scratch buffer taken again at every call would pass them until 2 MiB of it are gone
+    assert_eq(dr_alloc_global_bytes() - g0, 104 + 20000, "...and is counted, though it took no chunk");
+    # an arena or a caller's scope that is open makes no difference
+    var a = dr_arena_new(4096);
+    var prev = dr_alloc_scope(a);
+    p = dr_alloc_process(64);
+    dr_alloc_scope(prev);
+    assert_eq(p, q + 20000, "with an arena open: the chunk");
+    assert_eq(dr_arena_capacity(a), 0, "...and nothing from the arena");
+    var al = arena_allocator_growable(4096);
+    u0 = alloc_used() - u0;
+    assert_eq(alloc_push(al), 0, "a caller opens a scope");
+    q = dr_alloc_process(64);
+    assert_eq(alloc_scope_used(), 0, "...and nothing comes from it");
+    alloc_pop();
+    assert_eq(q, p + 64, "with a scope open: the chunk");
+    # refused, and what is refused moves nothing
+    assert_eq(dr_alloc_process(0), 0, "no bytes: refused");
+    assert_eq(dr_alloc_process(0 - 8), 0, "fewer than none: refused");
+    assert_eq(dr_alloc_process(DR_ALLOC_MAX + 1), 0, "past DR_ALLOC_MAX: refused");
+    dr_alloc_fail_at(1);
+    assert_eq(dr_alloc_process(64), 0, "injection fails it like any other");
+    dr_alloc_fail_at(0);
+    p = dr_alloc_process(8);
+    assert_eq(p, q + 64, "and none of these took anything");
+    var five = 104 + 20000 + 64 + 64 + 8;
+    assert_eq(dr_alloc_global_bytes() - g0, five + DR_ARENA_SIZE, "...nor counted: five blocks and the arena's record");
+    # a request of a chunk's size or more has a block of its own and leaves the chunk where it was. The freelist's
+    # poison (0xA5 in what it hands out) shows that the zeros are asked for: a new mapping would have them anyway
+    fl_poison_enable();
+    g0 = dr_alloc_global_bytes();
+    q = dr_alloc_process(DR_PROCESS_CHUNK + 1);
+    assert_eq(dr_alloc_global_bytes() - g0, DR_PROCESS_CHUNK + 8, "one byte more than a chunk: a block of that size");
+    assert_eq(proc_zero(q, DR_PROCESS_CHUNK + 1), 1, "...of zeros");
+    g0 = dr_alloc_global_bytes();
+    q = dr_alloc_process(DR_PROCESS_CHUNK);
+    assert_eq(dr_alloc_global_bytes() - g0, DR_PROCESS_CHUNK, "as many as a chunk: the same");
+    assert_eq(proc_zero(q, DR_PROCESS_CHUNK), 1, "...of zeros");
+    q = dr_alloc_process(8);
+    assert_eq(q, p + 8, "...and the chunk goes on after both");
+    # a word less than a chunk, with less than that left of this one: the next chunk, with room for one word more
+    g0 = dr_alloc_global_bytes();
+    p = dr_alloc_process(DR_PROCESS_CHUNK - 8);
+    assert_eq(dr_alloc_global_bytes() - g0, DR_PROCESS_CHUNK - 8, "a word less than a chunk: counted as that");
+    assert_eq(Dr_Process_End - p, DR_PROCESS_CHUNK, "...the first of another chunk");
+    assert_eq(proc_zero(p, DR_PROCESS_CHUNK - 8), 1, "...of zeros");
+    q = dr_alloc_process(8);
+    assert_eq(q, p + DR_PROCESS_CHUNK - 8, "its last word, without a third chunk");
+    assert_eq(dr_alloc_global_bytes() - g0, DR_PROCESS_CHUNK, "...counted too");
+    g0 = dr_alloc_global_bytes();
+    fl_fail_after(0);
+    assert_eq(dr_alloc_process(8), 0, "no memory for the next chunk: refused");
+    assert_eq(dr_alloc_process(8), 0, "...and refused again");
+    assert_eq(dr_alloc_process(DR_PROCESS_CHUNK + 1), 0, "...nor for a block of its own");
+    # the largest size, without 2 GiB: the freelist's own count of the calls that reach it (_fl_fail_n, while it fails)
+    fl_fail_after(0);
+    assert_eq(dr_alloc_process(DR_ALLOC_MAX), 0, "DR_ALLOC_MAX, and no memory for it");
+    assert_eq(_fl_fail_n, 1, "...is asked of the freelist");
+    assert_eq(dr_alloc_process(DR_ALLOC_MAX + 1), 0, "one byte more");
+    assert_eq(_fl_fail_n, 1, "...is not");
+    fl_fail_after(0 - 1);
+    assert_eq(dr_alloc_global_bytes() - g0, 0, "...and none of these is counted");
+    fl_poison_disable();
+    p = dr_alloc_process(8);
+    assert_neq(p, 0, "once there is memory again: served");
+    assert_eq(Dr_Process_End - p, DR_PROCESS_CHUNK, "...from a third chunk");
+    assert_eq(dr_alloc_global_bytes() - g0, 8, "...and counted");
+    assert_eq(u0, DR_ARENA_SIZE + 4096 + 16 + 56 + 40, "alloc() served the arena's record and the scope's own arena");
+    return 0;
+}
+# what the global heap and the allocator al have given since the last mark
+var Home_U = 0;
+var Home_A = 0;
+fn home_mark(al): i64 { Home_U = alloc_used(); Home_A = arena_used(allocator_state(al)); return 0; }
+fn home_took(al, heap, scope, what): i64 {
+    assert_eq(alloc_used() - Home_U, heap, what);
+    assert_eq(arena_used(allocator_state(al)) - Home_A, scope, "...and from the scope");
+    return home_mark(al);
+}
+fn test_dr_arena_home() {
+    var al = arena_allocator(1 << 20);
+    var inner = arena_allocator(1 << 20);
+    var chunk = 4096 + 16;   # an arena's first
+    var h = dr_arena_new(4096);
+    assert_eq(load64(h + DR_ARENA_HOME), default_alloc(), "made on the global heap");
+    assert_eq(alloc_push(al), 0, "the caller opens a scope");
+    home_mark(al);
+    var s = dr_arena_new(4096);
+    home_took(al, 0, DR_ARENA_SIZE, "an arena made inside it: nothing from the global heap");
+    assert_eq(load64(s + DR_ARENA_HOME), al, "...and it is the scope's");
+    # an arena each, grown inside the scope, then in a second one inside it, then with both closed: always where it was
+    # made
+    dr_arena_alloc(h, 64);
+    home_took(al, chunk, 0, "the first grows on the global heap");
+    dr_arena_alloc(s, 64);
+    home_took(al, 0, chunk, "the second does not");
+    assert_eq(alloc_scope_used(), DR_ARENA_SIZE + chunk, "and the scope counts all it gave");
+    assert_eq(alloc_push(inner), 0, "a second scope opens inside the first");
+    dr_arena_alloc(h, 4096);
+    home_took(al, chunk, 0, "the first again");
+    dr_arena_alloc(s, 4096);
+    home_took(al, 0, chunk, "and the second");
+    # what is kept while an instance works goes where its arena is; with none at work, where alloc() goes
+    var prev = dr_alloc_scope(h);
+    dr_alloc_keep(64);
+    home_took(al, 64, 0, "kept while the first is at work: the global heap");
+    assert_eq(load64(dr_arena_new(4096) + DR_ARENA_HOME), default_alloc(), "...and so is an arena made then");
+    home_took(al, DR_ARENA_SIZE, 0, "...its record from the global heap");
+    dr_alloc_scope(s);
+    dr_alloc_keep(64);
+    home_took(al, 0, 64, "kept while the second is");
+    assert_eq(load64(dr_arena_new(4096) + DR_ARENA_HOME), al, "...and so is an arena made then");
+    home_took(al, 0, DR_ARENA_SIZE, "...its record not from the global heap");
+    dr_alloc_scope(prev);
+    assert_eq(alloc_scope_used(), 0, "nothing so far from the scope inside");
+    dr_alloc_keep(64);
+    home_took(al, 0, 0, "kept with none at work: from neither");
+    assert_eq(alloc_scope_used(), 64, "...but from the scope inside");
+    assert_eq(alloc_pop(), 0, "it closes");
+    assert_eq(alloc_pop(), 0, "the caller's closes");
+    assert_eq(alloc_pop(), 0 - 1, "...and there is no other");
+    dr_arena_alloc(s, 8192);
+    home_took(al, 0, 8192 + 16, "with no scope open the second still grows in its own");
+    # its scope's memory at an end: refused, not taken from elsewhere
+    assert_eq(dr_arena_alloc(s, 1 << 20), 0, "more than the scope has: refused");
+    home_took(al, 0, 0, "...and nothing taken elsewhere");
+    # a caller that sends alloc() back to the global heap for what must stay makes it there
+    alloc_push(al);
+    alloc_push(default_alloc());
+    s = dr_arena_new(4096);
+    alloc_pop();
+    alloc_pop();
+    assert_eq(load64(s + DR_ARENA_HOME), default_alloc(), "made under default_alloc(): the global heap's");
+    return 0;
+}
+# a record that grows is told where it was made: the open arena, what the arena at work keeps, or alloc()'s
+fn test_dr_alloc_home() {
+    var al = arena_allocator(1 << 20);
+    var a = dr_arena_new(4096);
+    var b = dr_arena_new(4096);
+    dr_arena_alloc(b, 8);
+    assert_eq(dr_alloc_home(), default_alloc(), "with nothing open: the global heap");
+    alloc_push(al);
+    assert_eq(dr_alloc_home(), al, "in a scope: the scope");
+    var prev = dr_alloc_scope(a);
+    var home = dr_alloc_home();
+    dr_persist_begin();
+    assert_eq(dr_alloc_home(), default_alloc(), "an arena at work, but what is made is kept: where the arena was made");
+    dr_persist_end();
+    var p = dr_alloc(8);
+    assert_eq(dr_alloc_grow(home, 24), p + 8, "made in an arena: it grows there");
+    dr_alloc_scope(b);
+    assert_eq(dr_alloc_grow(home, 24), p + 32, "...with another arena open too");
+    dr_alloc_scope(prev);
+    assert_eq(dr_alloc_grow(home, 24), p + 56, "...and with none");
+    alloc_pop();
+    home_mark(al);
+    assert_neq(dr_alloc_grow(al, 24), 0, "made in a scope that is closed now");
+    home_took(al, 0, 24, "...it grows there all the same, and takes nothing from the global heap");
+    dr_alloc_fail_at(1);
+    assert_eq(dr_alloc_grow(al, 24), 0, "injection fails it like any other");
+    dr_alloc_fail_at(0);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("error codes");
@@ -463,8 +648,12 @@ fn main() {
     test_dr_arena_regrow();
     test_dr_arena_mark_release();
     test_dr_alloc_scope();
+    test_group("the process's own memory, and where an instance grows");
+    test_dr_alloc_process();
+    test_dr_arena_home();
+    test_dr_alloc_home();
     return assert_summary();
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

@@ -6,6 +6,16 @@
 
 ## Version
 
+**0.9.6** — cut 2026-12-26. **The toolchain (cyrius 6.7.24), and drishti inside a caller's allocation scope.** No H.264
+work: the arc's close moves to 0.9.7. Since cyrius 6.7.19 a program can send every `alloc()` to an allocator of its own
+and reuse the memory; drishti's lazily built tables, and what an instance or a writer grew by, went with it. The tables
+are the process's own now (`dr_alloc_process`: two chunks of the freelist heap), and an instance grows in the allocator
+it was made in, whatever scope is open when it is called (`dr_alloc_home`, `dr_alloc_grow`; ADR 0002's amendment). The
+bundle needs cyrius 6.7.19 or newer. No picture and no stream changes.
+- **Gates at the cut:** make test 77 suites, 46,681 assertions; fuzz 7,448; `make conformance` 9311 / 0 / 0 / 0;
+  `make conformance-h264` 1135 / 0 / 0, with every decode case in bounded memory (`H264_CONF_MEMORY=all`). Both gates whole,
+  on the final code.
+
 **0.9.5** — cut 2026-12-20. **H.264: inter frames others decode, smaller than openh264's.** Three bites, each committed as
 it landed (the user tags): the P macroblock writer (`src/h264_mbw.cyr`), the parser's inverse on all 8,817 CAVLC P slices
 of the corpus; P pictures (`src/h264_me.cyr`, `src/h264_enc_p.cyr`): key frames at an interval or on demand, 1 to 8
@@ -16,7 +26,7 @@ E.2.1 advises, and evidence with holes: 17 planted faults that every test and th
 limit or a decoder's picture. All repaired, each with a witness. **The outcome holds:** every stream of the gate decodes to
 the encoder's reconstruction in ffmpeg, openh264 and drishti, every decision equals the independent Python encoder's, and
 the gate measures the compression: 21.8% fewer bits than openh264 at its highest complexity over five clips (one
-reference; luma BD-rate), 6.9% fewer than x264 medium. Not promised before 0.9.6's rate control: a level's limits on bits.
+reference; luma BD-rate), 6.9% fewer than x264 medium. Not promised before 0.9.7's rate control: a level's limits on bits.
 - **Gates at the cut:** make test 76 suites, 46,420 assertions; fuzz 7,448; `make conformance-h264` 1135 / 0 / 0
   (with every decode case in bounded memory); `make conformance` 9311 / 0 / 0 / 0 on bite 2's tree, whose AV1 and shared
   sources the cut leaves alone but for the version number.
@@ -30,7 +40,7 @@ saturated blocks broke 8.5.12's 16-bit rule, so that ffmpeg and openh264 showed 
 level that ignored A.3.1's shortest time between pictures; a search that stopped too early; the last reconstruction, given
 back as a source, coding a black picture; and writers that took records they promise to refuse. All repaired, each with a
 witness. **The outcome holds:** every stream of the gate decodes to the encoder's reconstruction in ffmpeg, openh264 and
-drishti, and every decision equals an independent Python encoder's, bit for bit. Not promised before 0.9.6's rate control:
+drishti, and every decision equals an independent Python encoder's, bit for bit. Not promised before 0.9.7's rate control:
 a level's limits on bits.
 - **Gates at the cut:** make test 74 suites, 46,130 assertions; fuzz 7,448; `make conformance-h264` 1070 / 0 / 0
   (trace 109, fftrace 205, refs 129, rewrite 206, decode 206, memory 102, gen 57, enc 43, invalid 13; the memory section
@@ -2070,17 +2080,18 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 
 ## Toolchain
 
-- **Cyrius pin**: `6.7.18` (in `cyrius.cyml [package].cyrius`). History:
+- **Cyrius pin**: `6.7.24` (in `cyrius.cyml [package].cyrius`). History:
   6.4.46 at 0.7.7 (when `>>>` landed), 6.4.78 at 0.7.128, 6.6.2 at 0.7.130,
-  6.6.20 at 0.7.131, 6.7.9 at 0.8.0, 6.7.18 at 0.8.1. From 6.7.10 on, a
-  moved pin with a stale `lib/` STOPS the build (`cyrius lib sync --full`
-  fixes it). 6.7.x is a language minor: `const`,
-  `bool`, `elif`, if-expressions, default and named arguments, `dyn`. It also
-  makes a wrong argument count a hard compile error. drishti uses none of the
-  new features. Under the 6.6.x+ wrapper the pin **selects** the
-  toolchain: `cyrius --version` reports `manifest-pin`, and that exact
-  version runs, regardless of the newer wrapper at `~/.cyrius/bin`. Build,
-  test and lint run with no pin-drift or lib-shadow warnings at this pin.
+  6.6.20 at 0.7.131, 6.7.9 at 0.8.0, 6.7.18 at 0.8.1, 6.7.24 at 0.9.6. From
+  6.7.10 on, a moved pin with a stale `lib/` STOPS the build (`cyrius lib
+  sync --full` fixes it), and a wrong argument count is a hard compile
+  error. drishti uses none of the language features 6.7.x added. Since 0.9.6
+  it calls 6.7.19's allocation scopes (`alloc_push`, `alloc_pop`, and the
+  stdlib's own `_alloc_scope`), so the bundle needs 6.7.19 or newer. Under
+  the 6.6.x+ wrapper the pin **selects** the toolchain: `cyrius --version`
+  reports `manifest-pin`, and that exact version runs, regardless of the
+  newer wrapper at `~/.cyrius/bin`. Build, test and lint run with no
+  pin-drift or lib-shadow warnings at this pin.
   - `cyrius fmt <file>` **rewrites in place** in 6.6.x. Use `--check` or
     `--dry` to report only.
   - The 6.6.x formatter's continuation indent is 2 spaces per open paren
@@ -2095,7 +2106,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 
 | Module | Family | Surface |
 |--------|--------|---------|
-| `src/drishti.cyr` | core `dr_` | error record + reserved code bands, `drishti_version()` → 8011 (`MAJOR*1000000 + MINOR*1000 + PATCH`), format sniff (`dr_sniff`) |
+| `src/drishti.cyr` | core `dr_` | error record + reserved code bands, `drishti_version()` (`MAJOR*1000000 + MINOR*1000 + PATCH`), the allocators and the frame arena, format sniff (`dr_sniff`) |
 | `src/bits.cyr` | core `dr_` | MSB-first bitreader / bitwriter with sticky errors; leb128 / uvlc / ue / se / su / ns read + write, FloorLog2, LE / BE byte helpers |
 | `src/ivf.cyr` | core `dr_ivf_` | IVF read / write (AV01 / VP80 / VP90) |
 | `src/frame.cyr` | core `dr_frame_` | shared YUV planar frame (DrFrame): 1 or 3 planes of 16-bit samples, subsampling, border, `dr_clip1`, `dr_frame_block_inside`; the frame pool the decoder's memory bound draws on |
@@ -2427,10 +2438,11 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.9.6, H.264 closes** (roadmap § 0.9.x): rate control with the level's limits on bits (MaxBR, MaxCPB, MinCR),
+> **NOW: 0.9.7, H.264 closes** (roadmap § 0.9.x): rate control with the level's limits on bits (MaxBR, MaxCPB, MinCR),
 > the encode lane's conformance matrix, encode fuzzing, `docs/api.md` for H.264, benchmarks against ffmpeg and openh264,
-> the arc-end audit. 0.9.5 is cut (2026-12-20; see the CHANGELOG and the Version block): P pictures. The user's budget is
-> about a dozen batches for the whole arc, two dozen at most; 0.9.0 to 0.9.5 are six.
+> the arc-end audit. 0.9.5 is cut (2026-12-20; see the CHANGELOG and the Version block): P pictures. 0.9.6 (2026-12-24) is the
+> toolchain and the memory a caller's allocation scope could take, no H.264 work. The user's budget is
+> about a dozen batches for the whole arc, two dozen at most; 0.9.0 to 0.9.6 are seven.
 > The encoder's limits: a fixed QP, the same for key frames and P pictures (a lower one for key frames would help: rate
 > control's to decide); no limit on bits; no scene cuts of its own (a picture of a new scene is a P picture of Intra
 > macroblocks until the caller forces a key frame); levels not optimised (no trellis); 2.3 to 3.9 G instructions for a

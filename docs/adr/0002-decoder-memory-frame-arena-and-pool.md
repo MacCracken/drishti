@@ -105,3 +105,43 @@ gate is `make conformance-h264`'s `memory` section and `fx_passes` in `tests/h26
 decoder, poisoned, the third equal to the reference and taking no memory.
 
 The one-shot entry points: `av1_decode_frame` and `av1_decode_obus` take from the global allocator. `av1_decode_obus` is the streaming decoder's walk over `av1_decoder_new_unbounded`, a decoder with no arena or pool. `av1_decode_stream` builds a whole (bounded) decoder per call and abandons it. Each keeps everything it took, for good: they are for tests and one-off decodes.
+
+## Amendment (0.9.6): a caller that moves the heap
+
+Kept memory came from `alloc()`, on the premise that `alloc()` is the global heap and lives as long as the process.
+Since cyrius 6.7.19 it need not be: between `alloc_push(al)` and `alloc_pop()` a program sends every `alloc()` to an
+allocator of its own, whose memory it reuses afterwards. A decoder first used inside such a scope built the constant
+tables there, and every later decode in the process read whatever the caller had put in their place: an AV1 stream
+refused with an allocation error, an H.264 decode that crashed. `alloc_reset()` always did the same. So kept memory is
+now of two kinds.
+
+- **The process's own** (the lazily built tables, the scratch every instance shares, the H.264 trace's text) is taken
+  with `dr_alloc_process`, from the stdlib's freelist heap (`fl_calloc`), which neither a scope nor `alloc_reset()`
+  touches. It is handed out in order from chunks of 2 MiB. The freelist maps every block over 4096 bytes on its own, 33
+  of the tables are that large, and agnos gives each mapping at least 2 MiB of memory: a block for each table would take
+  66 MiB there. All of both codecs' tables and scratch, 2,580,456 bytes, take two chunks. `dr_alloc_global_bytes`, which
+  the memory-bound gates read, counts each block, not the chunk: were it the chunk, a scratch buffer taken again at every
+  call would pass them until 2 MiB of it were gone.
+- **An instance's own** stays with `dr_alloc_keep` and the arenas, and follows the instance. `dr_arena_new` records the
+  allocator that `alloc()` went to when the instance was made (`DR_ARENA_HOME`): the global heap's, or that of the
+  innermost scope. What the instance takes later comes from there, whatever scope its calls run in: none, the same one,
+  or another inside it (`dr_alloc_keep_home`, `dr_alloc_from`). One made inside a scope dies with that scope's memory, so
+  a caller can still contain a one-off decode. The four writers whose buffers grow (`DrBw`, `DrIvfWriter`, `VboolEnc`,
+  `Av1SymEnc`) record the same when each is made, or the arena it was made in (`dr_alloc_home`, `dr_alloc_grow`): an IVF
+  writer that outlives the scope each frame is encoded in is the plainest use of all.
+
+Remembering only whether an instance was made on the global heap is not enough. A program that has an arena for each
+connection and another for each step inside it makes its decoder in the first and calls it in the second, and the decoder
+would grow in the second.
+
+cyrius 6.7.24 has no function that names the open scope's allocator, so `dr_alloc_here` reads the stdlib's own variable
+(`_alloc_scope`, `lib/alloc_scope.cyr`). That is the one place that does. Should cyrius rename it, the bundle stops
+compiling with an undefined variable, and says so.
+
+Static storage for the tables was considered: it needs no allocator at all. They and the scratch are 2.6 MB, which every
+program that links drishti would carry as zero-filled data whether it decodes or not, with the compiler's
+large-static-data warning in every consumer's build.
+
+The limits: cyrius allows sixteen open scopes, and with all sixteen open an instance grows in the innermost, wherever it
+was made. `alloc_reset()` still takes every instance with it. `tests/caller_heap.tcyr` holds all of this, and
+`tests/drishti.tcyr` the two mechanisms alone.
