@@ -147,8 +147,9 @@ enum DrRcOff {
     DRRC_MKI    = 272;  # an inter frame's scale over a key frame's, before one is measured (Q16 log2)
     DRRC_STEP   = 280;  # Q16 log2: how far an inter frame's step may be from the last frame's
     DRRC_FOR    = 288;  # what the steps were last set for, the family's to use (AV1's bit depth; 0: never set)
-    DRRC_LQ     = 296;  # DRRC_Q_MAX i64: each index's L, the log2 of its quantizer step (Q16)
-    DRRC_SIZE   = 2344;
+    DRRC_LIMIT  = 296;  # the most bits the next picture may take, any mode (dr_rc_set_limit; 0: no limit)
+    DRRC_LQ     = 304;  # DRRC_Q_MAX i64: each index's L, the log2 of its quantizer step (Q16)
+    DRRC_SIZE   = 2352;
 }
 enum DrRcConst {
     DRRC_KEY       = 0;         # frame types: a key frame
@@ -172,6 +173,7 @@ enum DrRcConst {
     # the largest target a picture (2^40; 0.8.12 P(-1)): with DRRC_WIN_MAX, the window's share stays at most 2^60
     DRRC_BPT_MAX   = 1099511627776;
     DRRC_OFF_MAX   = 1152921504606846976;   # the bits off target held within +-2^60: the budget within +-2^61
+    DRRC_ROOM_MAX  = 4611686018427387904;   # 2^62, dr_rc_room's where nothing limits a picture
 }
 # the model's shape for frame type t at index q: B[ t ] * L + C[ t ] * L^2, L the index's step
 fn dr_rc_shape(r, t, q): i64 {
@@ -382,6 +384,22 @@ fn dr_rc_init_bits(r): i64 { return (load64(r + DRRC_BPS) * load64(r + DRRC_INIT
 # CBR's fullness now: the start, plus the bits left unspent (held at the size)
 fn dr_rc_fullness(r): i64 { return dr_rc_init_bits(r) + load64(r + DRRC_OFF); }
 
+# A LIMIT on the next picture's bits beside CBR's buffer, in every mode: what a format's level allows it, at least 1.
+# The encoder sets it before each picture it asks an index for; until it does there is none.
+fn dr_rc_set_limit(r, bits): i64 {
+    if (bits < 1) { bits = 1; }
+    store64(r + DRRC_LIMIT, bits);
+    return 0;
+}
+# The most bits the next picture may take: CBR's fullness, the limit when there is one, the lesser of both;
+# DRRC_ROOM_MAX for neither.
+fn dr_rc_room(r): i64 {
+    var room = DRRC_ROOM_MAX;
+    if (load64(r + DRRC_LIMIT) > 0) { room = load64(r + DRRC_LIMIT); }
+    if ((load64(r + DRRC_MODE) == DRRC_CBR) && (dr_rc_fullness(r) < room)) { room = dr_rc_fullness(r); }
+    return room;
+}
+
 # The bits a frame of type t is predicted at index q (log2 of its pixels lnpix), at most 2^40.
 fn dr_rc_bits(r, t, q, lnpix): i64 {
     var b = dr_rc_exp2(load64(r + DRRC_S + (t * 8)) + lnpix + dr_rc_shape(r, t, q));
@@ -458,24 +476,23 @@ fn dr_rc_pick(r, t, npix): i64 {
             if ((dr_rc_window_bits(r, nk, ni, q - 1, lnpix) - budget) < under) { q = q - 1; }
         }
     }
-    # CBR's hard limit: the frame predicted at most half the buffer's fullness, so one twice its prediction still
-    # fits — past the step clamp's top if it must, to the range's
-    if (load64(r + DRRC_MODE) == DRRC_CBR) {
-        var cap = dr_rc_fullness(r) / 2;
-        while ((q < load64(r + DRRC_QMAX)) && (dr_rc_bits(r, t, q, lnpix) > cap)) { q = q + 1; }
+    # the hard limit: the frame predicted at most half of what it may take (CBR's buffer, the format's limit), so one
+    # twice its prediction still fits — past the step clamp's top if it must, to the range's
+    var room = dr_rc_room(r);
+    if (room != DRRC_ROOM_MAX) {
+        while ((q < load64(r + DRRC_QMAX)) && (dr_rc_bits(r, t, q, lnpix) > (room / 2))) { q = q + 1; }
     }
     return q;
 }
 
-# THE RECODE (CBR): a picture of type t coded at index q in bits bits is kept when the buffer holds it (bits at
-# most the fullness), or when q is the range's top already; otherwise it is coded again at the smallest index above q
-# whose prediction FROM THIS ATTEMPT — log2( bits ) moved along the model's shape from q — is at most half the
-# fullness (the hard limit's margin), the range's top at most. Returns q to keep it, the index to code it again at
-# otherwise. Each attempt's index is higher, so a picture is coded at most qmax - q + 1 times; the encoder stops
-# sooner (AV1ENC_RECODE_MAX, for one).
+# THE RECODE: a picture of type t coded at index q in bits bits is kept when it may take them (dr_rc_room: CBR's buffer
+# holds it, the format allows it), or when q is the range's top already; otherwise it is coded again at the smallest
+# index above q whose prediction FROM THIS ATTEMPT — log2( bits ) moved along the model's shape from q — is at most
+# half of what it may take (the hard limit's margin), the range's top at most. Returns q to keep it, the index to code
+# it again at otherwise. Each attempt's index is higher, so a picture is coded at most qmax - q + 1 times; the encoder
+# stops sooner (AV1ENC_RECODE_MAX, for one).
 fn dr_rc_recode_q(r, t, q, bits): i64 {
-    if (load64(r + DRRC_MODE) != DRRC_CBR) { return q; }
-    var full = dr_rc_fullness(r);
+    var full = dr_rc_room(r);
     if (bits <= full) { return q; }
     var qmax = load64(r + DRRC_QMAX);
     if (q >= qmax) { return q; }
@@ -529,6 +546,11 @@ fn dr_rc_update(r, t, q, npix, bits): i64 {
         store64(r + DRRC_S + 8, s);
     }
     store64(r + DRRC_N + (t * 8), n + 1);
+    return dr_rc_spend(r, t, q, bits);
+}
+# The update's other half, alone for a picture whose size says nothing of the clip (one coded with nothing in it): the
+# bits off target, the pictures left, the last index, the distance from a key frame; nothing learned.
+fn dr_rc_spend(r, t, q, bits): i64 {
     var off = load64(r + DRRC_OFF) + load64(r + DRRC_BPT) - bits;
     if (off > DRRC_OFF_MAX) { off = DRRC_OFF_MAX; }
     if (off < (0 - DRRC_OFF_MAX)) { off = 0 - DRRC_OFF_MAX; }

@@ -231,6 +231,15 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   7 (the 0.9.2 cut's review), so the crafted explicit streams keep their denominators at 6 or less. 0.9.2 bite 4b added 8.4.2.3 (which process for which slice and
   flags), 8.4.2.3.2 (8-274 - 8-276) and 8.4.3 (implicit weights, 8-277 - 8-283, and explicit ones, 8-284 - 8-297);
   the implicit weights and the bi-weighted sample are held to `scripts/refs/h264_inter_ref.py --implicit` / `--wp2`.
+- **H.264 rate control (encode lane, 0.9.7)** — the spec says nothing of how an encoder chooses its QPs, only what a
+  stream may take: A.3.1 c and d (MinCR, on `NumBytesInNALunit`), i and j (MaxBR and MaxCPB, for the VCL and the NAL
+  conformance point) with Table A-1, through the hypothetical reference decoder of C.1.1 (arrival, C-3 to C-6), C.1.2
+  (removal, C-7 to C-11) and C.3 (no overflow, no underflow), the level's own buffer inferred by E.2.2 where the stream
+  codes no HRD parameters, as drishti's does not. The encoder keeps them as a leaky bucket (`src/h264_rate.cyr`); the
+  gate works the times out again from the clauses (`hrd_rules` in `scripts/conformance-h264.py`), and
+  `scripts/refs/rc_ref.py --h264` checks its Table A-1 against the spec's text. The controller is the core's
+  ([ADR 0004](adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md)); **openh264**'s encoder
+  (`codec/encoder/core/src/ratectl.cpp`) was the comparison for what to do with a picture that cannot fit: it skips it.
 - **The JVT conformance suite, ITU-T H.264.1** (`https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/`,
   the AVCv1 and FRExt folders) — THE decode reference from 0.9.0. Each vector's zip holds the bitstream, the JM
   reference decoder's output YUV, a readme of the coding tools it exercises, and (for most) a syntax trace; the

@@ -1,0 +1,945 @@
+# tests/h264_rate.tcyr — H.264: rate control (0.9.7: src/h264_rate.cyr, and h264_enc_rated in src/h264_enc.cyr over
+# src/rc.cyr).
+#
+# Whether a stream's QPs are the controller's, its bits the target's and within the level is judged over real footage
+# by `make conformance-h264` (section rate). Here: the model, the steps and the level's limits on bits, and the
+# encoder's loop over synthetic sizes, against scripts/refs/rc_ref.py --h264 (a second controller, written from the
+# design; its Table A-1 is checked against the spec's text); then real encodes in every mode: each one's QPs are what
+# the controller comes to when run again over its sizes, and the same pictures coded at those QPs are the same bytes,
+# so that nothing of an attempt given up is left; what a bare picture is; what the API refuses; the memory bound and
+# every failed allocation.
+#
+# Spec: ITU-T Rec. H.264 (06/2026) — A.3.1 (Table A-1), C.1.1, C.1.2, C.3, E.2.2.
+include "src/main.cyr"
+
+fn mix(dg, v): i64 {
+    # ( dg * 31 + v ) mod 2^40 of a v that may be below 0
+    return ((dg * 31) + v) & 1099511627775;
+}
+
+fn assert_range(v, lo, hi, what): i64 {
+    assert_gte(v, lo, what);
+    return assert_lte(v, hi, what);
+}
+
+# ================================================================
+# The model and the level's limits
+# ================================================================
+
+fn test_model(): i64 {
+    var qp = 0;
+    var bad = 0;
+    while (qp < 52) {
+        # QP / 6, exactly: six QPs are one doubling, and no QP's step is another's
+        if (h264_rate_lq(qp) != ((qp * 65536) / 6)) { bad = bad + 1; }
+        if ((qp > 5) && ((h264_rate_lq(qp) - h264_rate_lq(qp - 6)) != 65536)) { bad = bad + 1; }
+        qp = qp + 1;
+    }
+    assert_eq(bad, 0, "the step doubles every 6 QPs");
+    var r = h264_rate_new();
+    var ln = dr_rc_log2(176 * 144);
+    assert_eq(dr_rc_bits(r, DRRC_KEY, 12, ln), 52583, "a key frame of 176 x 144 predicted at QP 12");
+    assert_eq(dr_rc_bits(r, DRRC_KEY, 22, ln), 28511, "at 22");
+    assert_eq(dr_rc_bits(r, DRRC_KEY, 26, ln), 21582, "at 26");
+    assert_eq(dr_rc_bits(r, DRRC_KEY, 37, ln), 9090, "at 37");
+    assert_eq(dr_rc_bits(r, DRRC_KEY, 51, ln), 2452, "at 51");
+    assert_eq(dr_rc_bits(r, DRRC_INTER, 12, ln), 24973, "a P picture at 12");
+    assert_eq(dr_rc_bits(r, DRRC_INTER, 22, ln), 8244, "at 22");
+    assert_eq(dr_rc_bits(r, DRRC_INTER, 26, ln), 5004, "at 26");
+    assert_eq(dr_rc_bits(r, DRRC_INTER, 37, ln), 1075, "at 37");
+    assert_eq(dr_rc_bits(r, DRRC_INTER, 51, ln), 107, "at 51");
+    assert_eq(dr_rc_set_range(r, 0, 51), DR_OK, "QPs 0 to 51");
+    assert_eq(dr_rc_set_range(r, 0, 52), DR_ERR_BOUNDS, "and no 52");
+    assert_eq(dr_rc_set_floor(r, 52), DR_ERR_BOUNDS, "nor as a floor");
+    return 0;
+}
+
+var Row = 0;   # h264_enc_level_row's seven (i64)
+var Hrd = 0;   # an H264Hrd
+
+fn limits(k, mbs, num, den, dg): i64 {
+    h264_enc_level_row(k, Row);
+    h264_hrd_set(Hrd, Row, mbs, num, den);
+    dg = mix(dg, load64(Hrd + H264HRD_CPB));
+    dg = mix(dg, load64(Hrd + H264HRD_SHARE));
+    dg = mix(dg, load64(Hrd + H264HRD_FIRST));
+    return mix(dg, load64(Hrd + H264HRD_NEXT));
+}
+fn test_limits(): i64 {
+    var k = 0;
+    var table = 0;
+    var dg = 0;
+    while (k < 19) {
+        h264_enc_level_row(k, Row);
+        table = mix(table, load64(Row + 8));
+        table = mix(table, load64(Row + 32));
+        table = mix(table, load64(Row + 40));
+        table = mix(table, load64(Row + 48));
+        dg = limits(k, 99, 15, 1, dg);
+        dg = limits(k, 396, 30000, 1001, dg);
+        dg = limits(k, 3600, 172, 1, dg);
+        dg = limits(k, 8160, 1, 3, dg);
+        dg = limits(k, 1, 2147483647, 7158279, dg);
+        k = k + 1;
+    }
+    assert_eq(table, 236663051414, "Table A-1's MaxMBPS, MaxBR, MaxCPB and MinCR, level by level");
+    assert_eq(dg, 946817513438, "the limits they make at five sizes and rates");
+    # by hand: QCIF at 15 a second at level 1. MaxBR 64 / 15; 384 / 2 * 1485 / 15 bytes an access unit, and as many for
+    # the first: 99 macroblocks are more than 1485 / 172
+    limits(0, 99, 15, 1, 0);
+    assert_eq(load64(Hrd + H264HRD_CPB), 175000, "level 1's buffer");
+    assert_eq(load64(Hrd + H264HRD_SHARE), 4266, "64000 / 15 bits a picture");
+    assert_eq(load64(Hrd + H264HRD_FIRST), 152064, "19008 bytes at first");
+    assert_eq(load64(Hrd + H264HRD_NEXT), 152064, "and 19008 later");
+    # at level 3.1 MinCR is 4, and 3 macroblocks are fewer than fR * MaxMBPS = 627.9: 96 * 108000 / 172 = 60279 bytes
+    limits(8, 3, 30, 1, 0);
+    assert_eq(load64(Hrd + H264HRD_FIRST), 482232, "level 3.1's first access unit, 60279 bytes");
+    # and at level 6 fR is 1 / 300: 192 * 4177920 / 300 = 2673868.8
+    limits(16, 3, 30, 1, 0);
+    assert_eq(load64(Hrd + H264HRD_FIRST), 21390944, "level 6's, 2673868 bytes");
+    return 0;
+}
+
+# What an access unit may take, and the buffer from one to the next, by hand: level 1 at QCIF and 15 a second.
+fn test_room(): i64 {
+    limits(0, 99, 15, 1, 0);
+    assert_eq(h264_hrd_room(Hrd), 152064, "the first: MinCR's limit, the buffer holds more");
+    h264_hrd_take(Hrd, 152064);
+    assert_eq(load64(Hrd + H264HRD_OVER), 0, "all of it may be taken");
+    assert_eq(load64(Hrd + H264HRD_FULL), 175000 - 152064 + 4266, "the buffer after it");
+    assert_eq(h264_hrd_room(Hrd), 27202, "now the lesser of the two");
+    h264_hrd_take(Hrd, 27202);
+    assert_eq(h264_hrd_room(Hrd), 4266, "emptied: what arrives");
+    assert_eq(load64(Hrd + H264HRD_OVER), 0, "still allowed");
+    h264_hrd_take(Hrd, 4267);
+    assert_eq(load64(Hrd + H264HRD_OVER), 1, "a bit more is not");
+    assert_eq(h264_hrd_room(Hrd), 4265, "and the next has a bit less");
+    h264_hrd_take(Hrd, 14265);
+    assert_eq(load64(Hrd + H264HRD_OVER), 2, "ten thousand more");
+    assert_eq(h264_hrd_room(Hrd), 4266 - 10000, "the buffer owes them");
+    h264_hrd_take(Hrd, 0);
+    h264_hrd_take(Hrd, 0);
+    assert_eq(load64(Hrd + H264HRD_OVER), 4, "while it does, whatever is coded is over");
+    assert_eq(h264_hrd_room(Hrd), 4266 * 3 - 10000, "which the channel fills again");
+    var k = 0;
+    while (k < 60) { h264_hrd_take(Hrd, 0); k = k + 1; }
+    assert_eq(load64(Hrd + H264HRD_FULL), 175000, "to its size and no further");
+    assert_eq(h264_hrd_room(Hrd), 152064, "where MinCR limits it again");
+    # the first access unit's own limit counts once: level 3.1, 3 macroblocks at 172 a second
+    limits(8, 3, 172, 1, 0);
+    assert_eq(h264_hrd_room(Hrd), 482232, "60279 bytes at first");
+    limits(8, 3600, 172, 1, 0);
+    assert_eq(h264_hrd_room(Hrd), 2764800, "of 3600 macroblocks 345600: 96 each");
+    h264_hrd_take(Hrd, 0);
+    assert_eq(h264_hrd_room(Hrd), 482232, "and of any later one 60279, however large it is");
+    return 0;
+}
+
+# ================================================================
+# The encoder's loop over synthetic sizes, against the port
+# ================================================================
+
+fn size_of(kind, k, q): i64 {
+    var st = (16 + (3 * (q % 6))) << (q / 6);
+    var kk = k;
+    if (kk < 0) { kk = 0; }
+    if (kind == 1) {
+        var base = 6000000 + (200000 * kk);
+        if (kk == 0) { base = 24000000; }
+        return (base / (st + 60)) + (37 * ((kk * 7) % 5));
+    }
+    if (kind == 2) {
+        if (kk == 0) { return 12000000 / (st + 40); }
+        if (kk < 8) { return 2000000 / (st + 40); }
+        return 32000000 / (st + 40);
+    }
+    if (kind == 3) { return 40000 + (3000000 / (st + 40)); }
+    if ((kk % 10) == 0) { return 30000000 / (st + 50); }
+    return (5000000 + (90000 * (kk % 10))) / (st + 50);
+}
+
+var Sc_Mode = 0;      # the controller's settings beside the target
+var Sc_Buf = 6000;
+var Sc_Init = 4000;
+var Sc_Floor = 0;
+var Sc_Keyint = 0;
+var Sc_Gave = 0;      # the attempts given up, and their digest
+var Sc_Dg = 0;
+var Got = 0;          # each picture's QP, 100 more for a bare one (i64)
+var Want = 0;
+
+fn gave(k, q, b): i64 {
+    Sc_Gave = Sc_Gave + 1;
+    Sc_Dg = mix(mix(mix(Sc_Dg, k), q), b);
+    return 0;
+}
+# h264_enc_rated's loop with size_of for an encoder: n pictures at level row `row`. Returns the controller, the level's
+# buffer in Hrd.
+fn scenario(row, w, h, bps, num, den, qmax, left, kind, n): i64 {
+    var r = h264_rate_new();
+    assert_eq(dr_rc_set_target(r, bps, num, den), DR_OK, "the scenario's target");
+    dr_rc_set_range(r, 0, qmax);
+    dr_rc_set_left(r, left);
+    dr_rc_set_mode(r, Sc_Mode);
+    dr_rc_set_buffer(r, Sc_Buf, Sc_Init);
+    dr_rc_set_floor(r, Sc_Floor);
+    dr_rc_set_keyint(r, Sc_Keyint);
+    var mbs = ((w + 15) / 16) * ((h + 15) / 16);
+    h264_enc_level_row(row, Row);
+    h264_hrd_set(Hrd, Row, mbs, num, den);
+    Sc_Gave = 0;
+    Sc_Dg = 0;
+    var k = 0;
+    while (k < n) {
+        var key = (k == 0) || ((Sc_Keyint > 0) && ((k % Sc_Keyint) == 0));
+        var t = DRRC_INTER;
+        if (key) { t = DRRC_KEY; }
+        var room = h264_hrd_room(Hrd);
+        dr_rc_set_limit(r, room);
+        var q = dr_rc_pick(r, t, w * h);
+        if (k == 0) {
+            dr_rc_calibrate(r, q, w * h, size_of(kind, 0 - 1, q));
+            q = dr_rc_pick(r, t, w * h);
+        }
+        var b = size_of(kind, k, q);
+        var a = 0;
+        while (a < H264ENC_RECODE_MAX) {
+            var q2 = dr_rc_recode_q(r, t, q, b);
+            if (q2 == q) { break; }
+            gave(k, q, b);
+            q = q2;
+            b = size_of(kind, k, q);
+            a = a + 1;
+        }
+        if (key && (b > room) && (q < 51)) {
+            gave(k, q, b);
+            q = 51;
+            b = size_of(kind, k, q);
+        }
+        var most = room;
+        if (key == 0) { most = dr_rc_room(r); }
+        store64(Got + (k * 8), q);
+        if (b > most) {
+            gave(k, q, b);
+            b = 120;
+            if (key) { b = 8 * mbs; }
+            dr_rc_spend(r, t, q, b);
+            store64(Got + (k * 8), q + 100);
+        } else {
+            dr_rc_update(r, t, q, w * h, b);
+        }
+        h264_hrd_take(Hrd, b);
+        k = k + 1;
+    }
+    Sc_Mode = 0;
+    Sc_Buf = 6000;
+    Sc_Init = 4000;
+    Sc_Floor = 0;
+    Sc_Keyint = 0;
+    return r;
+}
+fn w8(at, a, b, c, d, e, f, g, h): i64 { return dr_fill8(Want, at, a, b, c, d, e, f, g, h); }
+fn same_qps(n, what): i64 {
+    var k = 0;
+    var bad = 0 - 1;
+    while (k < n) {
+        if ((bad < 0) && (load64(Got + (k * 8)) != load64(Want + (k * 8)))) { bad = k; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0 - 1, what);
+    if (bad >= 0) { assert_eq(load64(Got + (bad * 8)), load64(Want + (bad * 8)), "...the first that differs"); }
+    return 0;
+}
+fn after(r, tq, tb, sk, si, off, full, gaves, dg): i64 {
+    assert_eq(load64(r + DRRC_TQ), tq, "...the trial's QP");
+    assert_eq(load64(r + DRRC_TBITS), tb, "...and bits");
+    assert_eq(load64(r + DRRC_S), sk, "...the key scale after");
+    assert_eq(load64(r + DRRC_S + 8), si, "...the inter scale");
+    assert_eq(load64(r + DRRC_OFF), off, "...the bits off target");
+    assert_eq(load64(Hrd + H264HRD_FULL), full, "...the level's buffer");
+    assert_eq(Sc_Gave, gaves, "...the attempts given up");
+    assert_eq(Sc_Dg, dg, "...which, at what, of how many bits");
+    return 0;
+}
+fn test_scenarios(): i64 {
+    var r = scenario(2, 176, 144, 300000, 30, 1, 51, 24, 1, 24);
+    w8(0, 30, 29, 30, 31, 31, 32, 33, 33);
+    w8(8, 33, 33, 34, 34, 34, 35, 35, 35);
+    w8(16, 36, 36, 36, 37, 38, 38, 39, 39);
+    same_qps(24, "A: complexity rising, 300 kb/s, 24 pictures told");
+    after(r, 21, 92307, 214474, 288991, 0 - 1067, 1000000, 0, 0);
+    r = scenario(3, 352, 288, 600000, 30000, 1001, 51, 0, 2, 24);
+    w8(0, 18, 20, 17, 16, 15, 13, 12, 12);
+    w8(8, 12, 18, 24, 30, 36, 42, 43, 43);
+    w8(16, 44, 44, 44, 44, 44, 44, 44, 44);
+    same_qps(24, "B: a scene sixteen times harder at 8, untold: six QPs a picture to it");
+    after(r, 26, 30612, 54728, 294687, 0 - 520712, 1584833, 0, 0);
+    Sc_Mode = DRRC_CBR;
+    Sc_Buf = 300;
+    Sc_Init = 150;
+    r = scenario(3, 352, 288, 600000, 30, 1, 51, 24, 2, 24);
+    w8(0, 17, 21, 17, 17, 15, 14, 13, 12);
+    w8(8, 30, 37, 39, 36, 41, 42, 42, 42);
+    w8(16, 42, 42, 43, 43, 43, 42, 43, 42);
+    same_qps(24, "C: the same through CBR's 300 ms from 150: its first picture coded again");
+    after(r, 35, 11627, 51163, 292924, 0 - 170, 2000000, 3, 958609360252);
+    r = scenario(0, 176, 144, 64000, 15, 1, 40, 16, 3, 16);
+    w8(0, 37, 40, 40, 40, 140, 140, 140, 140);
+    w8(8, 140, 40, 140, 140, 140, 140, 140, 140);
+    same_qps(16, "D: level 1, and pictures of 40000 bits at least: bare until the buffer holds one");
+    after(r, 29, 45597, 269052, 467991, 0 - 142000, 33000, 11, 860810771046);
+    Sc_Keyint = 1;
+    r = scenario(0, 176, 144, 64000, 15, 1, 40, 12, 3, 12);
+    w8(0, 40, 40, 40, 40, 151, 151, 151, 151);
+    w8(8, 151, 40, 151, 151, 0, 0, 0, 0);
+    same_qps(12, "E: the same all key frames: QP 51 past the range's 40, then bare");
+    after(r, 40, 41637, 292041, 267956, 0 - 162537, 12463, 14, 989439994055);
+    Sc_Mode = DRRC_CQ;
+    Sc_Floor = 30;
+    Sc_Keyint = 10;
+    r = scenario(4, 352, 288, 1000000, 25, 1, 51, 30, 4, 30);
+    var k = 0;
+    while (k < 30) { store64(Want + (k * 8), 30); k = k + 1; }
+    same_qps(30, "F: CQ at 30, the target not reached");
+    after(r, 30, 53380, 106167, 81561, 778041, 2000000, 0, 0);
+    return 0;
+}
+
+# dr_rc_set_limit and dr_rc_room, in any mode: the lesser of the two when there are both.
+fn test_limit(): i64 {
+    var r = h264_rate_new();
+    dr_rc_set_target(r, 300000, 30, 1);
+    assert_eq(dr_rc_room(r), DRRC_ROOM_MAX, "VBR with no limit set: none");
+    assert_eq(dr_rc_recode_q(r, DRRC_INTER, 20, 1000000000), 20, "...and nothing is coded again");
+    dr_rc_set_limit(r, 5000);
+    assert_eq(dr_rc_room(r), 5000, "a limit");
+    assert_eq(dr_rc_recode_q(r, DRRC_INTER, 20, 5000), 20, "5000 bits are within it");
+    assert_gt(dr_rc_recode_q(r, DRRC_INTER, 20, 5001), 20, "5001 are not");
+    dr_rc_set_mode(r, DRRC_CBR);
+    dr_rc_set_buffer(r, 1000, 10);
+    assert_eq(dr_rc_room(r), 3000, "CBR's fullness, 10 ms of the target, is less");
+    dr_rc_set_buffer(r, 1000, 500);
+    assert_eq(dr_rc_room(r), 5000, "and now more");
+    dr_rc_set_limit(r, 0 - 7);
+    assert_eq(dr_rc_room(r), 1, "a limit below 1 is 1, not none");
+    return 0;
+}
+
+# ================================================================
+# Real encodes
+# ================================================================
+
+# Picture k of a texture that moves by ( 2, 1 ) a picture, w x h; from picture `cut` on another texture. `noise` 1:
+# noise instead, another in each.
+var Clip_Split = 0;   # 1: in the first macroblock and the last, the right half moves the other way; in every other
+# picture, noise in the macroblocks between them
+fn moving(k, w, h, cut, noise): i64 {
+    var err = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var s = p > 0;
+                var a = x + ((2 * k) >> s);
+                var mb = ((y >> (4 - s)) * ((w + 15) / 16)) + (x >> (4 - s));
+                var ends = (mb == 0) || (mb == (((w / 16) * (h / 16)) - 1));
+                if (Clip_Split && ends && ((x & (15 >> s)) >= (8 >> s))) { a = (x + 300) - ((4 * k) >> s); }
+                var b = y + (k >> s);
+                var v = 90 + ((((a * 7) + (b * 13)) ^ (a * b)) & 31) + ((a >> 3) * 5) + ((b >> 2) * 3);
+                if (k >= cut) { v = (((a * 37) ^ (b * 91)) + (a * b * 5)) & 255; }
+                if (Clip_Split && ends) { v = 40 + ((((a * a * 3) + (b * b * 5) + (a * b)) >> 4) % 160); }
+                if (noise || (Clip_Split && (k & 1) && (ends == 0))) {
+                    v = ((((x + 3) * 7919) ^ ((y + (k * 31)) * 104729)) >> 3) + ((x * y * (k + 1)) >> 2);
+                }
+                dr_frame_set(f, p, x, y, v & 255);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+
+var Aus = 0;      # the access units of the last clip coded: a copy of each, and its length (i64)
+var Lens = 0;
+var Bares = 0;    # how many were bare,
+var Recs = 0;     # and how many attempts were given up
+var Clip_Cut = 1000;
+var Clip_Noise = 0;
+var W = 64;
+var H = 48;
+
+# n pictures through e, as set: each access unit kept, each QP in Got. Returns the bits, or below 0 for an error.
+fn code(e, n): i64 {
+    var k = 0;
+    var bits = 0;
+    Bares = 0;
+    Recs = 0;
+    while (k < n) {
+        var len = 0;
+        var err = 0;
+        var au = h264_encoder_encode(e, moving(k, W, H, Clip_Cut, Clip_Noise), &len, 0, &err);
+        if (au == 0) { return 0 - 1000 - err; }
+        var keep = alloc(len);
+        dr_copy(keep, au, len);
+        store64(Aus + (k * 8), keep);
+        store64(Lens + (k * 8), len);
+        store64(Got + (k * 8), h264_encoder_last_qp(e));
+        Bares = Bares + h264_encoder_last_bare(e);
+        Recs = Recs + h264_encoder_rc_recodes(e);
+        bits = bits + (len * 8);
+        k = k + 1;
+    }
+    return bits;
+}
+# The last clip coded (n pictures, decide) again, at its QPs and with no control but the level its target asks for: how
+# many access units come out the same, byte for byte.
+fn twins(n, decide, bps, keyint, refs, num, den): i64 {
+    var err = 0;
+    var e = h264_encoder_new(0, decide, &err);
+    h264_encoder_set_bitrate(e, bps);
+    h264_encoder_set_key_interval(e, keyint);
+    h264_encoder_set_refs(e, refs);
+    if (num > 0) { h264_encoder_set_frame_rate(e, num, den); }
+    var good = 0;
+    var k = 0;
+    while (k < n) {
+        h264_encoder_set_qp(e, load64(Got + (k * 8)));
+        var len = 0;
+        var au = h264_encoder_encode(e, moving(k, W, H, Clip_Cut, Clip_Noise), &len, 0, &err);
+        if (au == 0) { return 0 - 1; }
+        if (len == load64(Lens + (k * 8))) { good = good + dr_bytes_eq(au, load64(Aus + (k * 8)), len); }
+        k = k + 1;
+    }
+    return good;
+}
+fn dr_bytes_eq(a, b, n): i64 {
+    var k = 0;
+    while (k < n) {
+        if (load8(a + k) != load8(b + k)) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+# The controller of an encoder with these settings run again over the last clip's sizes: 1 when it comes to every QP (a
+# clip nothing of which was given up).
+fn replays(e, n, bps, num, den, left, keyint, mode, floor): i64 {
+    var r = h264_rate_new();
+    var tq = 0;
+    var tb = 0;
+    h264_encoder_rc_trial(e, &tq, &tb);
+    dr_rc_set_target(r, bps, num, den);
+    dr_rc_set_left(r, left);
+    dr_rc_set_keyint(r, keyint);
+    dr_rc_set_mode(r, mode);
+    dr_rc_set_floor(r, floor);
+    var row = 0;
+    h264_enc_level_row(0, Row);
+    while (load64(Row) != h264_encoder_level(e)) { row = row + 1; h264_enc_level_row(row, Row); }
+    h264_hrd_set(Hrd, Row, ((W + 15) / 16) * ((H + 15) / 16), num, den);
+    var k = 0;
+    while (k < n) {
+        var t = DRRC_INTER;
+        if ((k == 0) || ((keyint > 0) && ((k % keyint) == 0))) { t = DRRC_KEY; }
+        dr_rc_set_limit(r, h264_hrd_room(Hrd));
+        var q = dr_rc_pick(r, t, W * H);
+        if (k == 0) {
+            if (q != tq) { return 0; }
+            dr_rc_calibrate(r, tq, W * H, tb);
+            q = dr_rc_pick(r, t, W * H);
+        }
+        if (q != load64(Got + (k * 8))) { return 0 - k; }
+        dr_rc_update(r, t, q, W * H, load64(Lens + (k * 8)) * 8);
+        h264_hrd_take(Hrd, load64(Lens + (k * 8)) * 8);
+        k = k + 1;
+    }
+    return 1;
+}
+# bits over n pictures at num / den a second, in 1/1000 of the target
+fn permille(bits, n, bps, num, den): i64 { return (bits * num * 1000) / (n * den * bps); }
+
+fn rated(mode, qp, decide, bps): i64 {
+    var err = 0;
+    var e = h264_encoder_new(qp, decide, &err);
+    assert_eq(h264_encoder_set_bitrate(e, bps), DR_OK, "the target");
+    assert_eq(h264_encoder_set_rc(e, mode), DR_OK, "the mode");
+    return e;
+}
+fn test_modes(): i64 {
+    dr_alloc_set_poison(1);
+    # VBR, the length told
+    var e = rated(H264ENC_RC_VBR, 26, 63, 120000);
+    assert_eq(h264_encoder_set_frames_left(e, 24), DR_OK, "24 pictures to come");
+    var bits = code(e, 24);
+    assert_range(permille(bits, 24, 120000, 30, 1), 960, 1040, "VBR: 120 kb/s over 24 pictures, within 4%");
+    assert_eq(Bares + Recs + h264_encoder_over_level(e), 0, "nothing coded again, nothing bare, nothing over");
+    assert_eq(replays(e, 24, 120000, 30, 1, 24, 0, DRRC_VBR, 26), 1, "every QP the controller's");
+    assert_gt(load64(Got + 184), 0, "(a QP above 0)");
+    assert_eq(twins(24, 63, 120000, 0, 1, 0, 0), 24, "and the same bytes as coded at those QPs");
+    # a key frame every 7, three references, 25 a second, the length not told
+    e = rated(H264ENC_RC_VBR, 26, 63, 150000);
+    h264_encoder_set_frame_rate(e, 25, 1);         # (after the target: the target is the rate's all the same)
+    h264_encoder_set_key_interval(e, 7);
+    h264_encoder_set_refs(e, 3);
+    code(e, 18);
+    assert_eq(replays(e, 18, 150000, 25, 1, 0, 7, DRRC_VBR, 26), 1, "a key frame every 7: planned for");
+    assert_eq(twins(18, 63, 150000, 7, 3, 25, 1), 18, "the same bytes at the same QPs");
+    # all key frames: the plan's window is all key frames
+    e = rated(H264ENC_RC_VBR, 26, 7, 600000);
+    h264_encoder_set_frames_left(e, 10);
+    bits = code(e, 10);
+    assert_range(permille(bits, 10, 600000, 30, 1), 950, 1050, "all intra: 600 kb/s over 10 pictures, within 5%");
+    assert_eq(replays(e, 10, 600000, 30, 1, 10, 1, DRRC_VBR, 26), 1, "every QP the controller's");
+    assert_eq(twins(10, 7, 600000, 0, 1, 0, 0), 10, "the same bytes at the same QPs");
+    # CQ: the QP given with the encoder is the floor, and so is one set later
+    e = rated(H264ENC_RC_CQ, 33, 63, 4000000);
+    code(e, 5);
+    assert_eq(replays(e, 5, 4000000, 30, 1, 0, 0, DRRC_CQ, 33), 1, "CQ: the encoder's QP the floor");
+    assert_eq(load64(Got), 33, "a target out of reach: the first picture at it");
+    assert_eq(load64(Got + 32), 33, "and the last");
+    h264_encoder_set_qp(e, 20);
+    code(e, 5);
+    assert_eq(load64(Got + 32), 20, "the floor moved: the QPs follow");
+    dr_alloc_set_poison(0);
+    return 0;
+}
+
+# CBR through a buffer a cut would run dry: the picture is coded again, nothing of the attempt left in the stream, and
+# the bits never pass what the buffer holds.
+fn test_recode(): i64 {
+    dr_alloc_set_poison(1);
+    Clip_Cut = 9;
+    var e = rated(H264ENC_RC_CBR, 26, 63, 120000);
+    assert_eq(h264_encoder_set_buffer(e, 200, 160), DR_OK, "a buffer of 200 ms, 160 full");
+    code(e, 16);
+    assert_gt(Recs, 0, "a picture coded again");
+    assert_eq(Bares, 0, "none bare");
+    assert_eq(twins(16, 63, 120000, 0, 1, 0, 0), 16, "the same bytes as coded once at those QPs");
+    var full = 19200;
+    var k = 0;
+    var dry = 0;
+    while (k < 16) {
+        full = full - (load64(Lens + (k * 8)) * 8);
+        if (full < 0) { dry = dry + 1; }
+        full = full + 4000;
+        if (full > 24000) { full = 24000; }
+        k = k + 1;
+    }
+    assert_eq(dry, 0, "the buffer never dry");
+    Clip_Cut = 1000;
+    dr_alloc_set_poison(0);
+    return 0;
+}
+
+# The 16 motion vectors two macroblocks one after another may have at level 3.1 and up, the last of one picture and the
+# first of the next: a picture coded again counts from the last picture's, not from its own attempt before.
+fn count_mb(e, last): i64 {
+    var p = load64(e + H264E_PIC);
+    var at = 0;
+    if (last) { at = (h264_pic_width(p) * h264_pic_height(p)) - 1; }
+    return h264_enc_p_count(h264_pic_mb(p, at));
+}
+fn test_across(): i64 {
+    Clip_Split = 1;
+    var err = 0;
+    var tries = 0;
+    var pass = 0;
+    var firsts = 0;     # the first macroblocks of more than one vector where 15 are left it, and where 1 is
+    var held = 0;
+    var bad = 0;
+    var same = 0;
+    while (pass < 2) {
+        var e = rated(H264ENC_RC_CBR, 26, 63, 14000000);
+        h264_encoder_set_buffer(e, 1, 1);          # 14000 bits, full again at every picture
+        var f = h264_encoder_new(0, 63, &err);
+        h264_encoder_set_bitrate(f, 14000000);
+        var k = 0;
+        while (k < 8) {
+            var len = 0;
+            var len2 = 0;
+            if (k > 0) {
+                if (load64(e + H264E_MVS) != count_mb(e, 1)) { bad = bad + 1; }
+                if (load64(e + H264E_MVS) > 1) { same = same + 1; }
+                if (pass) {                        # as if the last macroblock had 15
+                    store64(e + H264E_MVS, 15);
+                    store64(f + H264E_MVS, 15);
+                }
+            }
+            var au = h264_encoder_encode(e, moving(k, W, H, 1000, 0), &len, 0, &err);
+            if (au == 0) { return assert_eq(err, DR_OK, "a picture coded"); }
+            tries = tries + h264_encoder_rc_recodes(e);
+            h264_encoder_set_qp(f, h264_encoder_last_qp(e));
+            var au2 = h264_encoder_encode(f, moving(k, W, H, 1000, 0), &len2, 0, &err);
+            if ((au2 == 0) || (len != len2) || (dr_bytes_eq(au, au2, len) == 0)) { bad = bad + 1; }
+            if ((k > 0) && (count_mb(e, 0) > 1)) { if (pass) { held = held + 1; } else { firsts = firsts + 1; } }
+            k = k + 1;
+        }
+        assert_eq(h264_encoder_level(e), 31, "level 3.1");
+        pass = pass + 1;
+    }
+    Clip_Split = 0;
+    assert_gt(tries, 3, "pictures coded again");
+    assert_gt(firsts, 3, "first macroblocks that want more than one vector");
+    assert_eq(held, 0, "and have one where the last picture left no more");
+    assert_gt(same, 3, "last macroblocks of more than one");
+    assert_eq(bad, 0, "every picture as coded once at its QP, the count its last macroblock's");
+    return 0;
+}
+
+fn same_frame(a, b): i64 {
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+# A target no QP reaches, through a short buffer: pictures that are the one before them again, as drishti's own decoder
+# shows them, 10 bytes each, and the clip goes on after them.
+fn test_bare(): i64 {
+    dr_alloc_set_poison(1);
+    Clip_Noise = 1;
+    var e = rated(H264ENC_RC_CBR, 26, 63, 4500);
+    h264_encoder_set_buffer(e, 1000, 1000);
+    var d = h264_decoder_new();
+    var last = 0;
+    var k = 0;
+    var bares = 0;
+    var bad = 0;
+    var least = 1000;
+    var plain = 0;
+    while (k < 24) {
+        var len = 0;
+        var err = 0;
+        var rec = 0;
+        var used = 0;
+        var scale = load64(load64(e + H264E_RCS) + DRRC_S + 8);
+        var au = h264_encoder_encode(e, moving(k, W, H, 1000, 1), &len, &rec, &err);
+        if (au == 0) { return assert_eq(err, DR_OK, "a picture coded"); }
+        if (h264_decoder_push_annexb(d, au, len, &used) != DR_OK) { bad = bad + 100; }
+        if (h264_decoder_flush(d) != DR_OK) { bad = bad + 100; }
+        var f = h264_decoder_output(d);
+        if ((f == 0) || (same_frame(f, rec) == 0)) { bad = bad + 1; }
+        if (h264_encoder_last_bare(e)) {
+            bares = bares + 1;
+            if (same_frame(rec, last) == 0) { bad = bad + 1; }
+            if (h264_encoder_mbs(e, 3) != 12) { bad = bad + 1; }
+            if (len < least) { least = len; }
+            if (len > 10) { bad = bad + 1; }
+            if (load64(e + H264E_MVS) != 1) { bad = bad + 1; }
+            if (load64(load64(e + H264E_RCS) + DRRC_S + 8) != scale) { bad = bad + 1; }   # nothing learned of the clip
+        } else {
+            if (k > 0) { plain = plain + 1; }
+        }
+        last = dr_frame_new(W, H, 3, 1, 1, 8, 0, &err);
+        var p = 0;
+        while (p < 3) {
+            var y = 0;
+            while (y < dr_frame_plane_height(rec, p)) {
+                var x = 0;
+                while (x < dr_frame_plane_width(rec, p)) {
+                    dr_frame_set(last, p, x, y, dr_frame_get(rec, p, x, y));
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            p = p + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "each is the last picture again, twelve P_Skip in at most 10 bytes, and decodes so");
+    assert_gt(bares, 3, "several were");
+    assert_gt(plain, 3, "and several between them were not");
+    assert_eq(least, 10, "(the start code's 4, the NAL unit header, the slice header and one mb_skip_run)");
+    Clip_Noise = 0;
+    dr_alloc_set_poison(0);
+    return 0;
+}
+# Noise at level 1's own rate, 120 pictures a second, the QPs held to 40: what is tried for a picture over the level.
+fn test_past_range(decide): i64 {
+    var e = rated(H264ENC_RC_VBR, 26, decide, 64000);
+    h264_encoder_set_frame_rate(e, 120, 1);
+    h264_encoder_set_qp_range(e, 0, 40);
+    var k = 0;
+    var bad = 0;
+    var bares = 0;
+    var at51 = 0;
+    while (k < 40) {
+        var len = 0;
+        var err = 0;
+        if (h264_encoder_encode(e, moving(k, W, H, 1000, 1), &len, 0, &err) == 0) { return assert_eq(err, 0, "coded"); }
+        var n = h264_encoder_rc_recodes(e);
+        var q = 0;
+        var b = 0;
+        var qp = h264_encoder_last_qp(e);
+        h264_encoder_rc_recode(e, n - 1, &q, &b);
+        if (h264_encoder_last_bare(e)) {
+            bares = bares + 1;
+            if (decide == 7) {
+                if ((q != 51) || (qp != 51)) { bad = bad + 1; }       # its last attempt, and its own slice, at 51,
+                h264_encoder_rc_recode(e, n - 2, &q, &b);
+                if (q != 40) { bad = bad + 1; }                      # after one at 40
+            } else {
+                if ((q != 40) || (qp != 40)) { bad = bad + 1; }
+            }
+        } else {
+            if (qp == 51) { at51 = at51 + 1; if (q != 40) { bad = bad + 1; } }
+            if ((qp > 40) && (qp != 51)) { bad = bad + 1; }
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "each attempt where it should be");
+    assert_gt(bares, 3, "bare pictures");
+    if (decide == 7) {
+        assert_gt(at51, 0, "a key frame saved at 51");
+    } else {
+        assert_eq(at51, 0, "no P picture at 51");
+    }
+    assert_eq(h264_encoder_over_level(e), 0, "nothing over the level");
+    return 0;
+}
+# All key frames of noise at level 1's own rate and more pictures a second than it holds bits for: grey ones, 128
+# everywhere, and the level kept.
+fn test_grey(): i64 {
+    Clip_Noise = 1;
+    var e = rated(H264ENC_RC_VBR, 26, 7, 64000);
+    h264_encoder_set_frame_rate(e, 120, 1);
+    var grey = 0;
+    var bad = 0;
+    var k = 0;
+    while (k < 60) {
+        var len = 0;
+        var err = 0;
+        var rec = 0;
+        h264_encoder_encode(e, moving(k, W, H, 1000, 1), &len, &rec, &err);
+        if (rec == 0) { return assert_eq(err, DR_OK, "a picture coded"); }
+        if (h264_encoder_last_bare(e)) {
+            grey = grey + 1;
+            if (h264_encoder_mbs(e, 0) != 12) { bad = bad + 1; }
+            if (h264_encoder_last_qp(e) != 51) { bad = bad + 1; }
+            var y = 0;
+            while (y < H) {
+                if ((dr_frame_get(rec, 0, (y * 5) % W, y) != 128) || (dr_frame_get(rec, 2, y % 32, y >> 1) != 128)) {
+                    bad = bad + 1;
+                }
+                y = y + 1;
+            }
+        }
+        k = k + 1;
+    }
+    assert_eq(h264_encoder_level(e), 10, "level 1");
+    assert_gt(grey, 5, "grey key frames");
+    assert_eq(bad, 0, "twelve Intra_16x16 macroblocks at QP 51, every sample 128");
+    assert_eq(h264_encoder_over_level(e), 0, "and nothing over the level");
+    # a range that ends at 40: a key frame over the level goes on to 51 before it is grey, a P picture does not
+    test_past_range(7);
+    test_past_range(63);
+    # the same pictures at a fixed QP break it, and the encoder says how often
+    var err2 = 0;
+    e = h264_encoder_new(26, 7, &err2);
+    h264_encoder_set_frame_rate(e, 120, 1);
+    Clip_Noise = 1;
+    code(e, 20);
+    assert_eq(h264_encoder_level(e), 10, "level 1 again");
+    assert_gt(h264_encoder_over_level(e), 5, "a fixed QP promises nothing");
+    Clip_Noise = 0;
+    return 0;
+}
+
+# ================================================================
+# The level, and what is refused
+# ================================================================
+
+fn level_at(bps): i64 { return h264_enc_level(1, 1, 30, 1, 1, bps, Row); }
+fn test_level(): i64 {
+    assert_eq(level_at(0), 10, "no target: the smallest picture is level 1's");
+    assert_eq(level_at(64000) * 100 + level_at(64001), 1011, "level 1 to 64 kb/s, then 1.1");
+    assert_eq(level_at(192000) * 100 + level_at(192001), 1112, "1.1 to 192");
+    assert_eq(level_at(384000) * 100 + level_at(384001), 1213, "1.2 to 384");
+    assert_eq(level_at(768000) * 100 + level_at(768001), 1320, "1.3 to 768");
+    assert_eq(level_at(2000000) * 100 + level_at(2000001), 2021, "2 to 2 Mb/s");
+    assert_eq(level_at(4000000) * 100 + level_at(4000001), 2130, "2.1 and 2.2 to 4, so 3 after 2.1");
+    assert_eq(level_at(10000000) * 100 + level_at(10000001), 3031, "3 to 10");
+    assert_eq(level_at(14000000) * 100 + level_at(14000001), 3132, "3.1 to 14");
+    assert_eq(level_at(20000000) * 100 + level_at(20000001), 3241, "3.2 and 4 to 20, so 4.1 after 3.2");
+    assert_eq(level_at(50000000) * 100 + level_at(50000001), 4150, "4.1 and 4.2 to 50");
+    assert_eq(level_at(135000000) * 100 + level_at(135000001), 5051, "5 to 135");
+    assert_eq(level_at(240000000) * 100 + level_at(240000001), 5161, "5.1, 5.2 and 6 to 240");
+    assert_eq(level_at(480000000) * 100 + level_at(480000001), 6162, "6.1 to 480");
+    assert_eq(level_at(800000000) * 100 + level_at(800000001), 6200, "6.2 to 800, and nothing past it");
+    # the encoder's, and the target after the first picture: within the level it was given
+    var e = rated(H264ENC_RC_VBR, 26, 63, 100000);
+    assert_eq(h264_encoder_level(e), 0, "no level before the first picture");
+    code(e, 1);
+    assert_eq(h264_encoder_level(e), 11, "100 kb/s: level 1.1");
+    assert_eq(h264_encoder_set_bitrate(e, 192001), DR_ERR_BOUNDS, "past its MaxBR");
+    assert_eq(load64(e + H264E_BPS), 100000, "the target as it was");
+    assert_eq(h264_encoder_set_bitrate(e, 192000), DR_OK, "up to it");
+    assert_eq(load64(load64(e + H264E_RCS) + DRRC_BPT), 6400, "and the controller has it: 6400 bits a picture");
+    return 0;
+}
+fn test_refusals(): i64 {
+    var err = 0;
+    var e = h264_encoder_new(26, 63, &err);
+    assert_eq(h264_encoder_set_rc(e, H264ENC_RC_VBR), DR_ERR_BOUNDS, "a mode without a target");
+    assert_eq(h264_encoder_set_rc(e, H264ENC_RC_FIXED), DR_OK, "but the fixed QP");
+    assert_eq(h264_encoder_set_bitrate(e, 299), DR_ERR_BOUNDS, "299 bits a second");
+    assert_eq(h264_encoder_set_bitrate(e, 300), DR_OK, "300");
+    assert_eq(h264_encoder_set_bitrate(e, 800000001), DR_ERR_BOUNDS, "past level 6.2");
+    assert_eq(h264_encoder_set_bitrate(e, 800000000), DR_OK, "its MaxBR");
+    assert_eq(h264_encoder_set_rc(e, 0 - 1), DR_ERR_BOUNDS, "no mode -1");
+    assert_eq(h264_encoder_set_rc(e, 4), DR_ERR_BOUNDS, "no mode 4");
+    assert_eq(load64(e + H264E_RC), H264ENC_RC_FIXED, "the mode as it was");
+    assert_eq(h264_encoder_set_rc(e, H264ENC_RC_CQ), DR_OK, "CQ");
+    assert_eq(load64(load64(e + H264E_RCS) + DRRC_MODE), DRRC_CQ, "the controller's too");
+    assert_eq(h264_encoder_set_rc(e, H264ENC_RC_CBR), DR_OK, "CBR");
+    assert_eq(load64(load64(e + H264E_RCS) + DRRC_MODE), DRRC_CBR, "likewise");
+    assert_eq(h264_encoder_set_rc(e, H264ENC_RC_VBR), DR_OK, "VBR");
+    assert_eq(load64(load64(e + H264E_RCS) + DRRC_MODE), DRRC_VBR, "likewise");
+    assert_eq(h264_encoder_set_qp_range(e, 0 - 1, 51), DR_ERR_BOUNDS, "a range from -1");
+    assert_eq(h264_encoder_set_qp_range(e, 30, 29), DR_ERR_BOUNDS, "an empty one");
+    assert_eq(h264_encoder_set_qp_range(e, 0, 52), DR_ERR_BOUNDS, "one to 52");
+    assert_eq(h264_encoder_set_qp_range(e, 30, 30), DR_OK, "one QP");
+    assert_eq(h264_encoder_set_frames_left(e, 0 - 1), DR_ERR_BOUNDS, "-1 pictures to come");
+    assert_eq(h264_encoder_set_buffer(e, 0, 0), DR_ERR_BOUNDS, "no buffer");
+    assert_eq(h264_encoder_set_buffer(e, 100, 101), DR_ERR_BOUNDS, "one more than full");
+    assert_eq(h264_encoder_set_buffer(e, 100, 100), DR_OK, "a full one");
+    var q = 5;
+    var b = 5;
+    assert_eq(h264_encoder_rc_trial(e, &q, &b), DR_OK, "no trial yet");
+    assert_eq(q, 0 - 1, "...-1");
+    assert_eq(b, 0, "...and 0");
+    assert_eq(h264_encoder_rc_recode(e, 0, &q, &b), DR_ERR_BOUNDS, "no attempt given up");
+    assert_eq(h264_encoder_last_qp(e), 0 - 1, "no QP before a picture");
+    # no encoder
+    assert_eq(h264_encoder_set_rc(0, 0), DR_ERR_BOUNDS, "no encoder: set_rc");
+    assert_eq(h264_encoder_set_bitrate(0, 1000), DR_ERR_BOUNDS, "set_bitrate");
+    assert_eq(h264_encoder_set_qp_range(0, 0, 51), DR_ERR_BOUNDS, "set_qp_range");
+    assert_eq(h264_encoder_set_frames_left(0, 1), DR_ERR_BOUNDS, "set_frames_left");
+    assert_eq(h264_encoder_set_buffer(0, 1, 1), DR_ERR_BOUNDS, "set_buffer");
+    assert_eq(h264_encoder_rc_trial(0, &q, &b), DR_ERR_BOUNDS, "rc_trial");
+    assert_eq(h264_encoder_rc_recode(0, 0, &q, &b), DR_ERR_BOUNDS, "rc_recode");
+    assert_eq(h264_encoder_rc_recodes(0) + h264_encoder_last_bare(0) + h264_encoder_level(0)
+      + h264_encoder_over_level(0), 0, "and 0 from the rest");
+    assert_eq(h264_encoder_last_qp(0), 0 - 1, "or -1");
+    # frame rates the controller's terms do not hold: 30000 / 1001 as it is, 2^31 - 1 over what makes it 300 halved
+    e = h264_encoder_new(26, 63, &err);
+    h264_encoder_set_bitrate(e, 1000000);
+    assert_eq(load64(load64(e + H264E_RCS) + DRRC_BPT), 33333, "no rate set: 30 a second");
+    assert_eq(h264_encoder_set_frame_rate(e, 30000, 1001), DR_OK, "30000 / 1001");
+    assert_eq(load64(load64(e + H264E_RCS) + DRRC_BPT), 33366, "33366 bits a picture");
+    assert_eq(h264_encoder_set_frame_rate(e, 2147483647, 7158279), DR_OK, "a rate just under 300");
+    assert_range(load64(load64(e + H264E_RCS) + DRRC_BPT), 3332, 3335, "3333.3 a picture, as near as its terms come");
+    assert_eq(h264_encoder_set_frame_rate(e, 1, 2147483647), DR_OK, "a picture every 68 years");
+    assert_range(load64(load64(e + H264E_RCS) + DRRC_BPT), 1000000000000, 1099511627776, "2^40 bits a picture at most");
+    assert_eq(h264_encoder_set_bitrate(e, 800000000), DR_OK, "at level 6.2's rate, where a share would be past that");
+    assert_range(load64(load64(e + H264E_RCS) + DRRC_BPT), 500000000000, 1099511627776, "likewise");
+    return 0;
+}
+
+# ================================================================
+# Memory
+# ================================================================
+
+# Three clips' worth through one encoder, every picture recoded or bare: nothing taken from the global allocator once
+# the first is through.
+fn test_memory(): i64 {
+    var srcs = alloc(24 * 8);
+    var k = 0;
+    while (k < 24) { store64(srcs + (k * 8), moving(k, W, H, 5, k & 1)); k = k + 1; }
+    var e = rated(H264ENC_RC_CBR, 26, 63, 20000);
+    h264_encoder_set_buffer(e, 250, 250);
+    h264_encoder_set_key_interval(e, 6);
+    var held = 0;
+    var recs = 0;
+    var bares = 0;
+    k = 0;
+    while (k < 72) {
+        if (k == 24) { held = dr_alloc_global_bytes(); }
+        var len = 0;
+        var err = 0;
+        if (h264_encoder_encode(e, load64(srcs + ((k % 24) * 8)), &len, 0, &err) == 0) {
+            return assert_eq(err, 0, "coded");
+        }
+        recs = recs + h264_encoder_rc_recodes(e);
+        bares = bares + h264_encoder_last_bare(e);
+        k = k + 1;
+    }
+    assert_eq(dr_alloc_global_bytes() - held, 0, "no memory taken over the last 48 pictures");
+    assert_gt(recs, 20, "with attempts given up");
+    assert_gt(bares, 5, "and bare pictures");
+    return 0;
+}
+fn oom_op(srcs): i64 {
+    var err = 0;
+    var e = h264_encoder_new(26, 63, &err);
+    if (e == 0) { return err; }
+    h264_encoder_set_bitrate(e, 30000);
+    h264_encoder_set_rc(e, H264ENC_RC_CBR);
+    h264_encoder_set_buffer(e, 100, 100);
+    var k = 0;
+    while (k < 3) {
+        var len = 0;
+        if (h264_encoder_encode(e, load64(srcs + (k * 8)), &len, 0, &err) == 0) {
+            if (h264_encoder_count(e) != k) { return 0 - 77; }
+            return err;
+        }
+        k = k + 1;
+    }
+    return DR_OK;
+}
+fn test_oom(): i64 {
+    var srcs = alloc(24);
+    store64(srcs, moving(0, 32, 32, 1000, 1));
+    store64(srcs + 8, moving(1, 32, 32, 1000, 1));
+    store64(srcs + 16, moving(2, 32, 32, 1000, 1));
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, srcs, &n), 0, "every failed allocation -> OOM");
+    assert_gt(n, 60, "...over every allocation");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    Row = alloc(56);
+    Hrd = alloc(H264HRD_SIZE);
+    Got = alloc(100 * 8);
+    Want = alloc(100 * 8);
+    Aus = alloc(100 * 8);
+    Lens = alloc(100 * 8);
+    test_group("h264 rate: the model and the level's limits on bits");
+    test_model();
+    test_limits();
+    test_room();
+    test_limit();
+    test_group("h264 rate: the encoder's loop, against the port");
+    test_scenarios();
+    test_group("h264 rate: real encodes");
+    test_modes();
+    test_recode();
+    test_across();
+    test_bare();
+    test_grey();
+    test_group("h264 rate: the level, and what is refused");
+    test_level();
+    test_refusals();
+    test_group("h264 rate: memory");
+    test_memory();
+    test_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

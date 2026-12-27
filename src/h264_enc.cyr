@@ -36,11 +36,17 @@
 #     of that rule, and show other samples where it is broken: a saturated block's coefficients, rounded up together at
 #     the highest QPs, broke it. A candidate that would is no candidate (h264_enc_fits);
 #   * a level its size and rate break: level_idc is the lowest that holds the frame size, the macroblocks a second, the
-#     time between pictures and the reference pictures (A.3.1 a, b, e to h) at the frame rate given, 30 a second when
-#     none is;
-#   * motion vectors the level does not allow (A.3.1 k to m, A.3.3 f: src/h264_enc_p.cyr).
-# NOT PROMISED before 0.9.7's rate control: the level's limits on BITS (MaxBR, MaxCPB, and MinCR's on an access unit's
-# bytes, A.3.1 c and d). A QP says nothing of how many it takes, and a detailed picture at a low one takes more.
+#     time between pictures, the reference pictures (A.3.1 a, b, e to h) and the target bitrate (i), at the frame rate
+#     given, 30 a second when none is;
+#   * motion vectors the level does not allow (A.3.1 k to m, A.3.3 f: src/h264_enc_p.cyr);
+#   * more bits than the level allows an access unit (MaxBR, MaxCPB, MinCR: A.3.1 c, d, i, j), with rate control
+#     (h264_encoder_set_rc, src/h264_rate.cyr): h264_enc_rated codes such a picture again, and at the last bare. AT A
+#     FIXED QP THIS IS NOT PROMISED: a QP says nothing of how many bits it takes, and a detailed picture at a low one
+#     takes more. h264_encoder_over_level counts the pictures that did.
+#
+# RATE CONTROL (0.9.7): a picture may be coded several times (h264_enc_attempt), and the last attempt is the one kept.
+# What a picture reads of the one before it is kept apart from what an attempt writes, so an attempt given up leaves no
+# trace: a stream coded with a target is, byte for byte, the one coded at the same QPs without.
 #
 # THE STREAM: a key frame's access unit is an SPS, a PPS and one IDR slice (nal_unit_type 5), a P picture's one slice
 # (nal_unit_type 1), each with the 4-byte start code B.1.2 asks for or the 3-byte one; idr_pic_id alternating (7.4.3:
@@ -49,12 +55,13 @@
 # VUI bitstream_restriction with max_num_reorder_frames 0: a decoder shows each picture as it comes. The picture is
 # coded in whole macroblocks, its edge samples repeated past its visible size, and cropped back by the SPS.
 #
-# MEMORY (ADR 0003's model): the encoder's record, tables, parameter sets and macroblock records are kept; each call's
-# working memory — the bits, the NAL units, the access unit it returns — comes from its own arena, rewound as the
-# next call starts, and the padded source and the reconstructions from its own frame pool; a reference picture's planes
-# (src/h264_me.cyr) are kept, taken when a picture first searches that many references. So an encoder settles: at its
-# references' frames and planes, and at the working memory of the longest access unit it has coded (a lower QP or harder
-# pictures can still need more of that). What a call returned is valid until the next call on the same encoder.
+# MEMORY (ADR 0003's model): the encoder's record, tables, parameter sets, macroblock records and last vectors are
+# kept; each call's working memory — the bits, the NAL units, the access unit it returns — comes from its own
+# arena, rewound as the next call starts, and the padded source and the reconstructions from its own frame pool; a
+# reference picture's planes (src/h264_me.cyr) are kept, taken when a picture first searches that many references. So
+# an encoder settles: at its references' frames and planes, and at the working memory of the longest access unit it has
+# coded (a lower QP or harder pictures can still need more of that). What a call returned is valid until the next call
+# on the same encoder.
 #
 # FLAT module (no includes) — wiring in src/main.cyr, after src/h264_dec.cyr. Every symbol carries the h264_ family
 # prefix (h264_encoder_* the API, h264_enc_* the rest).
@@ -78,6 +85,15 @@ enum H264EncConst {
     H264ENC_LOG2_FN = 4;            # log2_max_frame_num: 16 pictures between two of the same frame_num
     H264ENC_KINDS = 8;              # the kinds of macroblock h264_encoder_mbs counts
     H264ENC_REFS_MAX = 8;           # the most reference pictures
+    H264ENC_RC_FIXED = 0;           # h264_encoder_set_rc: every picture at the encoder's QP (the default)
+    H264ENC_RC_VBR   = 1;           # ...each at one chosen to spend h264_encoder_set_bitrate's target
+    H264ENC_RC_CBR   = 2;           # ...through h264_encoder_set_buffer's buffer, which never runs dry
+    H264ENC_RC_CQ    = 3;           # ...never below the encoder's QP, a quality floor
+    H264ENC_BPS_MIN  = 300;         # the least target: a bit a picture at the highest frame rate,
+    H264ENC_BPS_MAX  = 800000000;   # and the most: level 6.2's MaxBR
+    H264ENC_RECODE_MAX = 8;         # the most attempts dr_rc_recode_q asks for; h264_enc_picture may add one at QP 51
+    H264ENC_ATTEMPTS = 10;          # the attempts given up there is room for
+    H264ENC_NO_HINT  = 65536;       # no vector's x
 }
 
 # H264Encoder (H264E_SIZE bytes, heap, kept)
@@ -121,7 +137,20 @@ enum H264EncOff {
     H264E_RUN    = 328;    # mb_skip_run as it stands
     H264E_MVS    = 336;    # the last macroblock's motion vectors (h264_enc_p_budget)
     H264E_TALLY  = 344;    # the picture being coded's macroblocks by kind: H264E_STATS once it is whole
-    H264E_SIZE   = 408;
+    # rate control (0.9.7)
+    H264E_RC     = 408;    # H264ENC_RC_*
+    H264E_RCS    = 416;    # the controller (src/rc.cyr, h264_rate_new)
+    H264E_BPS    = 424;    # its target, bits a second (0: none)
+    H264E_HRD    = 432;    # the level's limits on bits, and how the stream stands to them (H264HRD_SIZE bytes)
+    H264E_LASTQP = 488;    # the QP the last picture was coded at (-1 before any),
+    H264E_BARE   = 496;    # and 1 when it was coded with nothing in it (h264_enc_mb_bare)
+    H264E_RECN   = 504;    # the attempts at the last picture that were given up,
+    H264E_RECQ   = 512;    # the QP of each (H264ENC_ATTEMPTS i64)
+    H264E_RECB   = 592;    # and its bits
+    H264E_HINTS  = 672;    # the last picture's vectors, as h264_enc_p_hints reads them: 16 bytes a macroblock, x and y,
+    H264E_HINTN  = 680;    # x H264ENC_NO_HINT for a macroblock without one; the macroblocks there is room for
+    H264E_MVK    = 688;    # an attempt's last macroblock's vectors: H264E_MVS once it is the one kept
+    H264E_SIZE   = 696;
 }
 # a reference picture held (H264ER_SIZE bytes)
 enum H264EncRef {
@@ -185,6 +214,11 @@ fn h264_encoder_new_in(qp, decide): i64 {
     store64(e + H264E_SCR, dr_alloc(H264ES_SIZE));
     if ((load64(e + H264E_ARENA) == 0) || (load64(e + H264E_POOL) == 0) || (load64(e + H264E_STORE) == 0)) { return 0; }
     if ((load64(e + H264E_PIC) == 0) || (load64(e + H264E_SCR) == 0)) { return 0; }
+    store64(e + H264E_RCS, h264_rate_new());
+    if (load64(e + H264E_RCS) == 0) { return 0; }
+    h264_encoder_set_key_interval(e, 0);
+    h264_encoder_set_qp(e, qp);                    # (the controller's floor too: H264ENC_RC_CQ)
+    store64(e + H264E_LASTQP, 0 - 1);
     store64(e + H264E_NREF, 1);
     store64(e + H264E_REFS, dr_alloc(H264ENC_REFS_MAX * H264ER_SIZE));
     store64(e + H264E_LIST, dr_alloc(H264ENC_REFS_MAX * H264_REF_ENT));
@@ -201,11 +235,77 @@ fn h264_encoder_new_in(qp, decide): i64 {
     return e;
 }
 
-# The QP of the pictures coded after the call (0..51). DR_OK, or DR_ERR_BOUNDS leaving it as it was.
+# The QP of the pictures coded after the call (0..51); with H264ENC_RC_CQ the lowest they may take, and unused with
+# H264ENC_RC_VBR and _CBR. DR_OK, or DR_ERR_BOUNDS leaving it as it was.
 fn h264_encoder_set_qp(e, qp): i64 {
     if ((e == 0) || (qp < 0) || (qp > 51)) { return DR_ERR_BOUNDS; }
     store64(e + H264E_QP, qp);
+    dr_rc_set_floor(load64(e + H264E_RCS), qp);
     return DR_OK;
+}
+# RATE CONTROL, as av1_encoder_*'s (the controller is src/rc.cyr's, docs/adr/0004): how the pictures coded after the
+# call get their QPs. H264ENC_RC_FIXED (the default): the encoder's (h264_encoder_set_qp). H264ENC_RC_VBR: chosen so
+# the clip spends h264_encoder_set_bitrate's target. H264ENC_RC_CBR: the same through h264_encoder_set_buffer's buffer,
+# which never runs dry but at a key frame no QP of the range makes small enough. H264ENC_RC_CQ: VBR, never below the
+# encoder's QP. IN THE LAST THREE THE LEVEL'S LIMITS ON BITS HOLD (A.3.1 c, d, i, j: src/h264_rate.cyr): a picture that
+# would break one is coded again at a higher QP, and one that still would at the highest is coded bare
+# (h264_encoder_last_bare). DR_OK, or DR_ERR_BOUNDS (none of the four, or one of the last three with no target) leaving
+# the encoder as it was.
+fn h264_encoder_set_rc(e, mode): i64 {
+    if ((e == 0) || (mode < H264ENC_RC_FIXED) || (mode > H264ENC_RC_CQ)) { return DR_ERR_BOUNDS; }
+    if ((mode != H264ENC_RC_FIXED) && (load64(e + H264E_BPS) == 0)) { return DR_ERR_BOUNDS; }
+    var rcs = load64(e + H264E_RCS);
+    if (mode == H264ENC_RC_VBR) { dr_rc_set_mode(rcs, DRRC_VBR); }
+    if (mode == H264ENC_RC_CBR) { dr_rc_set_mode(rcs, DRRC_CBR); }
+    if (mode == H264ENC_RC_CQ) { dr_rc_set_mode(rcs, DRRC_CQ); }
+    store64(e + H264E_RC, mode);
+    return DR_OK;
+}
+# The target, bps bits a second (H264ENC_BPS_MIN .. H264ENC_BPS_MAX) at the encoder's frame rate
+# (h264_encoder_set_frame_ rate; 30 a second when none is set). Before the first picture the level is chosen to allow
+# it; after, one past the level's MaxBR is refused. DR_OK, or DR_ERR_BOUNDS leaving the encoder as it was.
+fn h264_encoder_set_bitrate(e, bps): i64 {
+    if ((e == 0) || (bps < H264ENC_BPS_MIN) || (bps > H264ENC_BPS_MAX)) { return DR_ERR_BOUNDS; }
+    if (load64(e + H264E_W) != 0) {
+        var row[56];   # 56 bytes: h264_enc_level_row's seven (i64)
+        var k = 0;
+        h264_enc_level_row(0, &row);
+        while (load64(&row) != h264_encoder_level(e)) { k = k + 1; h264_enc_level_row(k, &row); }
+        if (bps > (load64(&row + 32) * 1000)) { return DR_ERR_BOUNDS; }
+    }
+    store64(e + H264E_BPS, bps);
+    return h264_enc_target(e);
+}
+# The controller's target from the encoder's: its frame rate in the terms the controller takes.
+fn h264_enc_target(e): i64 {
+    if (load64(e + H264E_BPS) == 0) { return DR_OK; }
+    var num = load64(e + H264E_FPSN);
+    var den = load64(e + H264E_FPSD);
+    if (num == 0) { num = 30; den = 1; }
+    while ((num > DRRC_FPS_MAX) || (den > DRRC_FPS_MAX)) {   # (within some 2^-12 of the rate)
+        num = (num + 1) >> 1;
+        den = (den + 1) >> 1;
+    }
+    # pictures so far apart that one's share is past what the controller counts in, and a thousand times any level's
+    # buffer: as many bits as it does
+    while (((load64(e + H264E_BPS) * den) / num) > DRRC_BPT_MAX) { den = den >> 1; }
+    return dr_rc_set_target(load64(e + H264E_RCS), load64(e + H264E_BPS), num, den);
+}
+# The QPs the controller may choose, 0 <= qmin <= qmax <= 51 (all of them until set); the pictures still to come, the
+# next one included (0, the default: not known), over which it plans; H264ENC_RC_CBR's buffer, size_ms milliseconds of
+# the target (1..1000000) starting initial_ms full (0..size_ms), 6000 and 4000 until set (libaom's defaults). Each
+# returns DR_OK, or DR_ERR_BOUNDS leaving the encoder as it was.
+fn h264_encoder_set_qp_range(e, qmin, qmax): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return dr_rc_set_range(load64(e + H264E_RCS), qmin, qmax);
+}
+fn h264_encoder_set_frames_left(e, n): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return dr_rc_set_left(load64(e + H264E_RCS), n);
+}
+fn h264_encoder_set_buffer(e, size_ms, initial_ms): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return dr_rc_set_buffer(load64(e + H264E_RCS), size_ms, initial_ms);
 }
 # The frame rate, num / den pictures a second (each 1 .. 2^31 - 1, the rate at most 300: A.3.1's fR, which no level
 # exceeds): the level is chosen for it, and the VUI says it (timing_info: num_units_in_tick den, time_scale 2 num,
@@ -216,7 +316,7 @@ fn h264_encoder_set_frame_rate(e, num, den): i64 {
     if (load64(e + H264E_W) != 0) { return DR_ERR_BOUNDS; }
     store64(e + H264E_FPSN, num);
     store64(e + H264E_FPSD, den);
-    return DR_OK;
+    return h264_enc_target(e);
 }
 # The loop filter of the pictures coded after the call: on 0 turns it off (disable_deblocking_filter_idc 1); on 1 runs
 # it with slice_alpha_c0_offset_div2 alpha and slice_beta_offset_div2 beta, each -6 .. 6 (7.4.3). On with 0, 0
@@ -248,7 +348,8 @@ fn h264_encoder_count(e): i64 {
 fn h264_encoder_set_key_interval(e, n): i64 {
     if ((e == 0) || (n < 0)) { return DR_ERR_BOUNDS; }
     store64(e + H264E_KEYINT, n);
-    return DR_OK;
+    if ((load64(e + H264E_DECIDE) & H264ENC_DECIDE_P) == 0) { n = 1; }
+    return dr_rc_set_keyint(load64(e + H264E_RCS), n);   # (the plan counts the key frames ahead)
 }
 fn h264_encoder_force_key(e): i64 {
     if (e == 0) { return DR_ERR_BOUNDS; }
@@ -269,6 +370,54 @@ fn h264_encoder_last_key(e): i64 {
     if (e == 0) { return 0; }
     return load64(e + H264E_ISKEY);
 }
+# The QP the last picture was coded at (its slice's; -1 before any, or for no encoder).
+fn h264_encoder_last_qp(e): i64 {
+    if (e == 0) { return 0 - 1; }
+    return load64(e + H264E_LASTQP);
+}
+# 1 when the last picture was coded bare: no QP the encoder tried made it fit the level's limits, or H264ENC_RC_CBR's
+# buffer. A bare P picture is all P_Skip, the picture before it again, in some 10 bytes; a bare key frame, which only a
+# level's limits force, is grey, a byte a macroblock.
+fn h264_encoder_last_bare(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + H264E_BARE);
+}
+# The stream's level_idc (10 .. 62; 0 before the first picture, or for no encoder).
+fn h264_encoder_level(e): i64 {
+    if ((e == 0) || (load64(e + H264E_W) == 0)) { return 0; }
+    return h264_sps_level_idc(h264_ps_store_sps(load64(e + H264E_STORE), 0));
+}
+# How many of the pictures coded took more bits than the level allows them at the frame rate (A.3.1 c, d, i, j;
+# src/h264_rate.cyr). Always 0 for a stream coded with a target; at a fixed QP it says whether the stream is what its
+# level_idc claims.
+fn h264_encoder_over_level(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + H264E_HRD + H264HRD_OVER);
+}
+# What a stream does not show and a replay of the controller needs, as av1_encoder_rc_*'s. The trial, the first picture
+# coded once to measure the clip: its QP and its bits (-1 and 0 before it). The attempts at the last picture that were
+# given up, each larger than what it could take: how many, and attempt i's (0 the first) QP and bits (DR_ERR_BOUNDS, -1
+# and 0 for no such attempt).
+fn h264_encoder_rc_trial(e, out_qp, out_bits): i64 {
+    store64(out_qp, 0 - 1);
+    store64(out_bits, 0);
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    store64(out_qp, load64(load64(e + H264E_RCS) + DRRC_TQ));
+    store64(out_bits, load64(load64(e + H264E_RCS) + DRRC_TBITS));
+    return DR_OK;
+}
+fn h264_encoder_rc_recodes(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + H264E_RECN);
+}
+fn h264_encoder_rc_recode(e, i, out_qp, out_bits): i64 {
+    store64(out_qp, 0 - 1);
+    store64(out_bits, 0);
+    if ((e == 0) || (i < 0) || (i >= load64(e + H264E_RECN))) { return DR_ERR_BOUNDS; }
+    store64(out_qp, load64(e + H264E_RECQ + (i * 8)));
+    store64(out_bits, load64(e + H264E_RECB + (i * 8)));
+    return DR_OK;
+}
 # 1 when the next picture is to be a key frame.
 fn h264_enc_key_due(e): i64 {
     var count = load64(e + H264E_COUNT);
@@ -288,44 +437,51 @@ fn h264_encoder_mbs(e, k): i64 {
 # The parameter sets
 # ================================================================
 
-# Table A-1's row k (0..18): level_idc, MaxMBPS, MaxFS, MaxDpbMbs into out[ 0..3 ] (i64). Level 1b is not used: it
-# differs from level 1 in its bitrate and its buffer alone.
+# Table A-1's row k (0..18) into out[ 0..6 ] (i64): level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR, MaxCPB, MinCR. Level 1b
+# is not used: it differs from level 1 in its bitrate and its buffer alone, and level 1.1 holds more of both.
+fn h264_enc_level_put(out, level, mbps, fs, dpb, br, cpb, cr): i64 {
+    dr_fill4(out, 0, level, mbps, fs, dpb);
+    store64(out + 32, br);
+    store64(out + 40, cpb);
+    store64(out + 48, cr);
+    return 0;
+}
 fn h264_enc_level_row(k, out): i64 {
-    if (k == 0)  { return dr_fill4(out, 0, 10, 1485, 99, 396); }
-    if (k == 1)  { return dr_fill4(out, 0, 11, 3000, 396, 900); }
-    if (k == 2)  { return dr_fill4(out, 0, 12, 6000, 396, 2376); }
-    if (k == 3)  { return dr_fill4(out, 0, 13, 11880, 396, 2376); }
-    if (k == 4)  { return dr_fill4(out, 0, 20, 11880, 396, 2376); }
-    if (k == 5)  { return dr_fill4(out, 0, 21, 19800, 792, 4752); }
-    if (k == 6)  { return dr_fill4(out, 0, 22, 20250, 1620, 8100); }
-    if (k == 7)  { return dr_fill4(out, 0, 30, 40500, 1620, 8100); }
-    if (k == 8)  { return dr_fill4(out, 0, 31, 108000, 3600, 18000); }
-    if (k == 9)  { return dr_fill4(out, 0, 32, 216000, 5120, 20480); }
-    if (k == 10) { return dr_fill4(out, 0, 40, 245760, 8192, 32768); }
-    if (k == 11) { return dr_fill4(out, 0, 41, 245760, 8192, 32768); }
-    if (k == 12) { return dr_fill4(out, 0, 42, 522240, 8704, 34816); }
-    if (k == 13) { return dr_fill4(out, 0, 50, 589824, 22080, 110400); }
-    if (k == 14) { return dr_fill4(out, 0, 51, 983040, 36864, 184320); }
-    if (k == 15) { return dr_fill4(out, 0, 52, 2073600, 36864, 184320); }
-    if (k == 16) { return dr_fill4(out, 0, 60, 4177920, 139264, 696320); }
-    if (k == 17) { return dr_fill4(out, 0, 61, 8355840, 139264, 696320); }
-    return dr_fill4(out, 0, 62, 16711680, 139264, 696320);
+    if (k == 0)  { return h264_enc_level_put(out, 10, 1485, 99, 396, 64, 175, 2); }
+    if (k == 1)  { return h264_enc_level_put(out, 11, 3000, 396, 900, 192, 500, 2); }
+    if (k == 2)  { return h264_enc_level_put(out, 12, 6000, 396, 2376, 384, 1000, 2); }
+    if (k == 3)  { return h264_enc_level_put(out, 13, 11880, 396, 2376, 768, 2000, 2); }
+    if (k == 4)  { return h264_enc_level_put(out, 20, 11880, 396, 2376, 2000, 2000, 2); }
+    if (k == 5)  { return h264_enc_level_put(out, 21, 19800, 792, 4752, 4000, 4000, 2); }
+    if (k == 6)  { return h264_enc_level_put(out, 22, 20250, 1620, 8100, 4000, 4000, 2); }
+    if (k == 7)  { return h264_enc_level_put(out, 30, 40500, 1620, 8100, 10000, 10000, 2); }
+    if (k == 8)  { return h264_enc_level_put(out, 31, 108000, 3600, 18000, 14000, 14000, 4); }
+    if (k == 9)  { return h264_enc_level_put(out, 32, 216000, 5120, 20480, 20000, 20000, 4); }
+    if (k == 10) { return h264_enc_level_put(out, 40, 245760, 8192, 32768, 20000, 25000, 4); }
+    if (k == 11) { return h264_enc_level_put(out, 41, 245760, 8192, 32768, 50000, 62500, 2); }
+    if (k == 12) { return h264_enc_level_put(out, 42, 522240, 8704, 34816, 50000, 62500, 2); }
+    if (k == 13) { return h264_enc_level_put(out, 50, 589824, 22080, 110400, 135000, 135000, 2); }
+    if (k == 14) { return h264_enc_level_put(out, 51, 983040, 36864, 184320, 240000, 240000, 2); }
+    if (k == 15) { return h264_enc_level_put(out, 52, 2073600, 36864, 184320, 240000, 240000, 2); }
+    if (k == 16) { return h264_enc_level_put(out, 60, 4177920, 139264, 696320, 240000, 240000, 2); }
+    if (k == 17) { return h264_enc_level_put(out, 61, 8355840, 139264, 696320, 480000, 480000, 2); }
+    return h264_enc_level_put(out, 62, 16711680, 139264, 696320, 800000, 800000, 2);
 }
 # The lowest level_idc that holds frames of w x h macroblocks at num / den a second, and nref of them decoded (A.3.1):
-# w * h <= MaxFS, neither side past Sqrt( MaxFS * 8 ), the time between pictures at least Max( w * h / MaxMBPS, fR ), fR
-# 1 / 172 of a second and from level 6 on 1 / 300, and nref * w * h <= MaxDpbMbs (max_dec_frame_buffering: item h). 0
-# when none does.
-fn h264_enc_level(w, h, num, den, nref): i64 {
-    var row[32];   # 32 bytes: level_idc, MaxMBPS, MaxFS, MaxDpbMbs (i64)
+# w * h <= MaxFS, neither side past Sqrt( MaxFS * 8 ), the time between pictures at least Max( w * h / MaxMBPS, fR ),
+# fR 1 / 172 of a second and from level 6 on 1 / 300, nref * w * h <= MaxDpbMbs (max_dec_frame_buffering: item h), and
+# whose MaxBR is at least bps, the target bitrate (0: none; item i). Its row at out (h264_enc_level_row). 0 when none
+# does.
+fn h264_enc_level(w, h, num, den, nref, bps, row): i64 {
     var k = 0;
     while (k < 19) {
-        h264_enc_level_row(k, &row);
-        var fs = load64(&row + 16);
+        h264_enc_level_row(k, row);
+        var fs = load64(row + 16);
         var most = 172;   # 1 / fR
-        if (load64(&row) >= 60) { most = 300; }
-        var held = (nref * w * h) <= load64(&row + 24);
+        if (load64(row) >= 60) { most = 300; }
+        var held = ((nref * w * h) <= load64(row + 24)) && (bps <= (load64(row + 32) * 1000));
         if (held && ((w * h) <= fs) && ((w * w) <= (fs * 8)) && ((h * h) <= (fs * 8))) {
-            if (((w * h * num) <= (load64(&row + 8) * den)) && (num <= (most * den))) { return load64(&row); }
+            if (((w * h * num) <= (load64(row + 8) * den)) && (num <= (most * den))) { return load64(row); }
         }
         k = k + 1;
     }
@@ -356,8 +512,10 @@ fn h264_enc_sps(e, rec, w, h): i64 {
     if (num == 0) { num = 30; den = 1; }
     var nref = 0;                                  # the reference pictures: none when every picture is an IDR one
     if ((load64(e + H264E_DECIDE) & H264ENC_DECIDE_P) != 0) { nref = load64(e + H264E_NREF); }
-    var level = h264_enc_level(wm, hm, num, den, nref);
+    var row[56];   # 56 bytes: h264_enc_level_row's seven (i64)
+    var level = h264_enc_level(wm, hm, num, den, nref, load64(e + H264E_BPS), &row);
     if (level == 0) { return DR_ERR_OVERSIZE; }
+    h264_hrd_set(e + H264E_HRD, &row, wm * hm, num, den);
     dr_fill(rec, 0, H264_SPS_SIZE);
     store64(rec, 66);                              # profile_idc: Baseline
     store64(rec + 8, 3);                           # constraint_set0_flag and _set1_flag: Constrained Baseline (A.2.1.1)
@@ -1008,6 +1166,34 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     return h264_mbw_mb(p, bw, addr, slice, qp, e + H264E_RUN);
 }
 
+# The macroblock at addr with nothing coded: P_Skip in a P slice, Intra_16x16 of DC prediction and no level in an I
+# one. In a picture of nothing else every vector is ( 0, 0 ), so a P picture is its first reference again (and the loop
+# filter finds no edge in it, 8.7.2.1), and a key frame is all 128, 8 bits a macroblock.
+fn h264_enc_mb_bare(e, p, bw, addr, slice, qp): i64 {
+    var mb = h264_pic_mb(p, addr);
+    dr_fill(h264_pic_coef(p), 0, H264_COEF_PCMY);
+    var at = 0;
+    if (load64(p + H264_PIC_CLS) == H264_SLICE_P) {
+        at = 3;
+        h264_enc_p_record(mb, 0, qp);
+        store64(mb + 8, H264_MB_P_SKIP);
+        store32(mb + H264_MB_PRED, 0);
+        var rc = h264_mv_skip(p, addr, slice, mb);
+        if (rc != DR_OK) { return rc; }
+    } else {
+        dr_fill(mb, 0, H264_MB_SIZE);              # chroma prediction DC (0)
+        store64(mb, 0 - 1);
+        store64(mb + 40, qp);
+        store64(mb + 8, H264_MB_I16X16);
+        store64(mb + 48, 2);                       # Intra_16x16_DC
+        store64(mb + 16, h264_enc_itype(p, h264_mbw_i_type(mb)));
+    }
+    store64(e + H264E_MVS, h264_enc_p_count(mb));
+    at = e + H264E_TALLY + (at * 8);
+    store64(at, load64(at) + 1);
+    return h264_mbw_mb(p, bw, addr, slice, qp, e + H264E_RUN);
+}
+
 # ================================================================
 # The picture
 # ================================================================
@@ -1084,16 +1270,10 @@ fn h264_enc_first(e, w, h): i64 {
 }
 
 fn h264_enc_picture(e, src, w, h, out_au, out_len, out_recon): i64 {
-    var st = load64(e + H264E_STORE);
-    var sps = h264_ps_store_sps(st, 0);
-    var pps = h264_ps_store_pps(st, 0);
-    var p = load64(e + H264E_PIC);
-    var qp = load64(e + H264E_QP);
+    var sps = h264_ps_store_sps(load64(e + H264E_STORE), 0);
     var wm = h264_sps_pic_width_in_mbs_minus1(sps) + 1;
     var hm = h264_sps_pic_height_in_map_units_minus1(sps) + 1;
     var err = DR_OK;
-    var rc = h264_pic_begin(p, sps);
-    if (rc != DR_OK) { return rc; }
     var pad = dr_frame_new(wm * 16, hm * 16, 3, 1, 1, 8, 0, &err);
     if (pad == 0) { return err; }
     var rec = dr_frame_new_ext(w, h, wm * 16, hm * 16, 3, 1, 1, 8, 0, &err);
@@ -1102,29 +1282,66 @@ fn h264_enc_picture(e, src, w, h, out_au, out_len, out_recon): i64 {
     store64(e + H264E_SRC, pad);
     store64(e + H264E_REC, rec);
     store64(e + H264E_LEVEL, h264_sps_level_idc(sps));
-    store64(e + H264E_RUN, 0);
-    dr_fill(e + H264E_TALLY, 0, H264ENC_KINDS * 8);
+    var rc = h264_enc_hints_room(e, wm * hm);
+    if (rc != DR_OK) { return rc; }
     var key = h264_enc_key_due(e);
-    store64(e + H264E_LAM, h264_enc_lambda(qp, key));
-    store64(e + H264E_LAMM, h264_enc_lambda_me(qp));
     if (key) { store64(e + H264E_HELD, 0); }   # an IDR picture: no reference before it is one after it
     var sh = dr_alloc(H264_SH_SIZE);
     var bw = dr_bw_init(4096);
     var trial = dr_bw_init(8192);
     if ((sh == 0) || (bw == 0) || (trial == 0)) { return DR_ERR_OOM; }
     store64(e + H264E_TRY, trial);
+    var bare = 0;
+    if (load64(e + H264E_RC) == H264ENC_RC_FIXED) {
+        rc = h264_enc_attempt(e, sh, bw, load64(e + H264E_QP), key, 0, out_au, out_len);
+    } else {
+        rc = h264_enc_rated(e, sh, bw, w * h, key, &bare, out_au, out_len);
+    }
+    if (rc != DR_OK) { return rc; }
+    rc = h264_deblock_picture(load64(e + H264E_PIC), rec);
+    if (rc != DR_OK) { return rc; }
+    if (out_recon != 0) { store64(out_recon, rec); }
+    h264_hrd_take(e + H264E_HRD, load64(out_len) * 8);
+    store64(e + H264E_BARE, bare);
+    store64(e + H264E_LASTQP, h264_sh_qp(sh));
+    h264_enc_hints_put(e, wm * hm);
+    h264_enc_hold(e, rec, h264_sh_frame_num(sh), key);
+    return DR_OK;
+}
+
+# The picture coded at QP qp (bare 1: with nothing in it), before its loop filter: its access unit, and its samples in
+# the reconstruction. It may be coded again: nothing an attempt leaves is read by the next one, or by a later picture
+# unless the attempt is the one kept, the last.
+fn h264_enc_attempt(e, sh, bw, qp, key, bare, out_au, out_len): i64 {
+    var st = load64(e + H264E_STORE);
+    var sps = h264_ps_store_sps(st, 0);
+    var pps = h264_ps_store_pps(st, 0);
+    var p = load64(e + H264E_PIC);
+    var rc = h264_pic_begin(p, sps);
+    if (rc != DR_OK) { return rc; }
+    var w = h264_pic_width(p);
+    var h = h264_pic_height(p);
+    var mvs = load64(e + H264E_MVS);           # the last macroblock's of the last picture
+    dr_fill(e + H264E_TALLY, 0, H264ENC_KINDS * 8);
+    store64(e + H264E_LAM, h264_enc_lambda(qp, key));
+    store64(e + H264E_LAMM, h264_enc_lambda_me(qp));
+    dr_bw_reset(bw);
     h264_enc_sh(e, sh, qp, key);
     rc = h264_slice_header_write(bw, sh, st);
     if (rc != DR_OK) { return rc; }
-    h264_pic_set_frame(p, rec, 0, 0);
+    h264_pic_set_frame(p, load64(e + H264E_REC), 0, 0);
     var slice = h264_slice_begin(p, pps, sh);
     if (key == 0) {
-        rc = h264_enc_refs(e, p, wm * 16, hm * 16);
+        rc = h264_enc_refs(e, p, w * 16, h * 16);
         if (rc != DR_OK) { return rc; }
     }
     var addr = 0;
-    while (addr < (wm * hm)) {
-        rc = h264_enc_mb(e, p, bw, addr, slice, qp);
+    while (addr < (w * h)) {
+        if (bare) {
+            rc = h264_enc_mb_bare(e, p, bw, addr, slice, qp);
+        } else {
+            rc = h264_enc_mb(e, p, bw, addr, slice, qp);
+        }
         if (rc != DR_OK) { return rc; }
         store64(h264_pic_mb(p, addr), slice);   # decoded: the next macroblocks may read it
         rc = h264_slice_mb_done(p, sh, addr, slice);
@@ -1133,13 +1350,101 @@ fn h264_enc_picture(e, src, w, h, out_au, out_len, out_recon): i64 {
     }
     rc = h264_mbw_end(bw, e + H264E_RUN);
     if (rc != DR_OK) { return rc; }
-    rc = h264_deblock_picture(p, rec);
+    store64(e + H264E_MVK, load64(e + H264E_MVS));   # the kept attempt's, for the next picture;
+    store64(e + H264E_MVS, mvs);                     # another attempt begins as this one did
+    return h264_enc_unit(sps, pps, bw, key, out_au, out_len);
+}
+
+# An attempt of `bits` bits at QP qp given up.
+fn h264_enc_give_up(e, qp, bits): i64 {
+    var n = load64(e + H264E_RECN);
+    store64(e + H264E_RECQ + (n * 8), qp);
+    store64(e + H264E_RECB + (n * 8), bits);
+    store64(e + H264E_RECN, n + 1);
+    return 0;
+}
+
+# The picture (npix samples of luma) at the QP the controller chooses. The clip's first is coded once more, a trial
+# that measures it (src/rc.cyr). One that takes more bits than it may — the level's limits, H264ENC_RC_CBR's buffer
+# — is coded again at a higher QP; at the range's top still over the level's, a key frame is coded at QP 51; and a
+# picture still over is coded bare: any over the level's limits, a P picture over the buffer's. (A key frame the buffer
+# cannot hold is kept: grey would be the worse of the two, and the pictures after it pay the debt.)
+fn h264_enc_rated(e, sh, bw, npix, key, out_bare, out_au, out_len): i64 {
+    var rcs = load64(e + H264E_RCS);
+    var room = h264_hrd_room(e + H264E_HRD);
+    var t = DRRC_INTER;
+    if (key) { t = DRRC_KEY; }
+    store64(e + H264E_RECN, 0);
+    dr_rc_set_limit(rcs, room);
+    var qp = dr_rc_pick(rcs, t, npix);
+    var rc = h264_enc_attempt(e, sh, bw, qp, key, 0, out_au, out_len);
     if (rc != DR_OK) { return rc; }
-    if (out_recon != 0) { store64(out_recon, rec); }
-    rc = h264_enc_unit(sps, pps, bw, key, out_au, out_len);
-    if (rc != DR_OK) { return rc; }
-    h264_enc_hold(e, rec, h264_sh_frame_num(sh), key);
+    if (load64(e + H264E_COUNT) == 0) {
+        dr_rc_calibrate(rcs, qp, npix, load64(out_len) * 8);
+        var q2 = dr_rc_pick(rcs, t, npix);
+        if (q2 != qp) {
+            qp = q2;
+            rc = h264_enc_attempt(e, sh, bw, qp, key, 0, out_au, out_len);
+            if (rc != DR_OK) { return rc; }
+        }
+    }
+    var bits = load64(out_len) * 8;
+    while (load64(e + H264E_RECN) < H264ENC_RECODE_MAX) {
+        var next = dr_rc_recode_q(rcs, t, qp, bits);
+        if (next == qp) { break; }
+        h264_enc_give_up(e, qp, bits);
+        qp = next;
+        rc = h264_enc_attempt(e, sh, bw, qp, key, 0, out_au, out_len);
+        if (rc != DR_OK) { return rc; }
+        bits = load64(out_len) * 8;
+    }
+    if (key && (bits > room) && (qp < 51)) {
+        h264_enc_give_up(e, qp, bits);
+        qp = 51;
+        rc = h264_enc_attempt(e, sh, bw, qp, key, 0, out_au, out_len);
+        if (rc != DR_OK) { return rc; }
+        bits = load64(out_len) * 8;
+    }
+    var most = room;
+    if (key == 0) { most = dr_rc_room(rcs); }
+    if (bits > most) {
+        h264_enc_give_up(e, qp, bits);
+        store64(out_bare, 1);
+        rc = h264_enc_attempt(e, sh, bw, qp, key, 1, out_au, out_len);
+        if (rc != DR_OK) { return rc; }
+        dr_rc_spend(rcs, t, qp, load64(out_len) * 8);
+        return DR_OK;
+    }
+    dr_rc_update(rcs, t, qp, npix, bits);
     return DR_OK;
+}
+
+# Room for the last picture's vectors, n macroblocks of them: taken with the first picture, whose size every other has.
+fn h264_enc_hints_room(e, n): i64 {
+    if (n <= load64(e + H264E_HINTN)) { return DR_OK; }
+    var at = dr_alloc_keep(n * 16);
+    if (at == 0) { return DR_ERR_OOM; }
+    store64(e + H264E_HINTS, at);
+    store64(e + H264E_HINTN, n);
+    return DR_OK;
+}
+# The kept picture's vectors, each macroblock's first block's, for the next picture's searches (h264_enc_p_hints).
+fn h264_enc_hints_put(e, n): i64 {
+    var p = load64(e + H264E_PIC);
+    var at = load64(e + H264E_HINTS);
+    var k = 0;
+    while (k < n) {
+        var mb = h264_pic_mb(p, k);
+        store64(at, H264ENC_NO_HINT);
+        if (h264_mb_is_inter(mb)) {
+            store64(at, h264_mb_mv(mb, 0, 0));
+            store64(at + 8, h264_mb_mv(mb, 0, 1));
+        }
+        at = at + 16;
+        k = k + 1;
+    }
+    store64(e + H264E_MVS, load64(e + H264E_MVK));
+    return 0;
 }
 
 # A P picture's references, the newest first (RefPicList0 as 8.2.4.2.1 has it: every picture a short-term reference, the

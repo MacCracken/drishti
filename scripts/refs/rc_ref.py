@@ -17,6 +17,7 @@ drishti's are the spec's, so agreement cross-checks the two.
 
 Usage:
   python3 scripts/refs/rc_ref.py           # the fixed-point checks, then the suite's known answers
+  python3 scripts/refs/rc_ref.py --h264    # H.264's (0.9.7): its model, its levels' limits on bits, its scenarios
   python3 scripts/refs/rc_ref.py --replay BPS FPSN FPSD QMIN QMAX W H BD TRIAL_BITS IVF
                                            # the controller over a stream's sizes: the trial's qindex, each picture's,
                                            # the stream's bits (three lines): what make conformance expects
@@ -25,6 +26,7 @@ The source is ref/aom/av1/common/quant_common.c, relative to the repository root
 import math
 import os
 import random
+import re
 import sys
 from decimal import Decimal, getcontext
 
@@ -284,7 +286,9 @@ class Controller:
         self.fpsn, self.fpsd = fps_num, fps_den
         self.qmin, self.qmax = qmin, qmax
         self.left = left
-        self.S = [MODEL_S0, MODEL_S0 + MODEL_KI]
+        self.C, self.B, s0, self.ki, self.step_max = self.model()
+        self.S = [s0, s0 + self.ki]
+        self.limit = None       # the most bits the next picture may take beside CBR's buffer (0.9.7: H.264's levels)
         self.n = [0, 0]
         self.off = 0
         self.qprev = -1
@@ -308,8 +312,17 @@ class Controller:
     def fullness(self):
         return self.init_bits() + self.off
 
+    def model(self):
+        """the family's: C, B (per frame type), S0, KI, the step an inter frame may take; AV1's here"""
+        return MODEL_C, MODEL_B, MODEL_S0, MODEL_KI, STEP_MAX
+
+    def room(self):
+        """what the next picture may take: CBR's fullness, the format's limit, the lesser of both; None for neither"""
+        rooms = [r for r in (self.fullness() if self.mode == CBR else None, self.limit) if r is not None]
+        return min(rooms) if rooms else None
+
     def shape(self, t, L):
-        return ((MODEL_B[t] * L) >> 16) + ((MODEL_C[t] * ((L * L) >> 16)) >> 16)
+        return ((self.B[t] * L) >> 16) + ((self.C[t] * ((L * L) >> 16)) >> 16)
 
     def lq(self, q):
         return lq(self.ac, q, self.bd)
@@ -346,9 +359,9 @@ class Controller:
             lo = min(self.floor, hi)
         if t == INTER and self.n[INTER] > 0:
             l0 = self.lq(self.qprev)
-            while lo < hi and self.lq(lo) < l0 - STEP_MAX:
+            while lo < hi and self.lq(lo) < l0 - self.step_max:
                 lo += 1
-            while hi > lo and self.lq(hi) > l0 + STEP_MAX:
+            while hi > lo and self.lq(hi) > l0 + self.step_max:
                 hi -= 1
 
         def tot(q):
@@ -365,9 +378,9 @@ class Controller:
             under = budget - tot(q)
             if under >= 0 and tot(q - 1) - budget < under:
                 q -= 1
-        if self.mode == CBR:
-            # the hard limit: the frame predicted at most half the fullness, past the clamp to the range's top
-            cap = tdiv(self.fullness(), 2)
+        if self.room() is not None:
+            # the hard limit: the frame predicted at most half of what it may take, past the clamp to the range's top
+            cap = tdiv(self.room(), 2)
             while q < self.qmax and self.bits(t, q, lnpix) > cap:
                 q += 1
         return q
@@ -376,10 +389,8 @@ class Controller:
         """THE RECODE (CBR, bite 5): q to keep an attempt of bits bits at q (the buffer holds it, or q is the range's
         top), else the smallest qindex above q whose prediction from the attempt — log2( bits ) moved along the model's
         shape — is at most half the fullness, the range's top at most."""
-        if self.mode != CBR:
-            return q
-        full = self.fullness()
-        if bits <= full or q >= self.qmax:
+        full = self.room()
+        if full is None or bits <= full or q >= self.qmax:
             return q
         cap = tdiv(full, 2)
         if cap < 1:
@@ -396,7 +407,7 @@ class Controller:
 
     def calibrate(self, q, bits):
         m = self.measure(KEY, q, bits)
-        self.S = [m, m + MODEL_KI]
+        self.S = [m, m + self.ki]
 
     def step(self, x):
         c0, c1, g = self.c
@@ -412,7 +423,7 @@ class Controller:
             if n == 0:
                 self.S[KEY] = m
                 if self.n[INTER] == 0:
-                    self.S[INTER] = m + MODEL_KI
+                    self.S[INTER] = m + self.ki
             else:
                 self.S[KEY] += ((m - self.S[KEY]) * GAIN_KEY) >> 16
         else:
@@ -430,6 +441,10 @@ class Controller:
                 s = self.step(m << 8) >> 8
             self.S[INTER] = s
         self.n[t] = n + 1
+        self.spend(t, q, bits)
+
+    def spend(self, t, q, bits):
+        """the accounts alone: what a picture that says nothing of the clip (H.264's bare one) goes through"""
         self.off += self.bpt - bits
         self.off = max(-2**60, min(2**60, self.off))      # held within +-DRRC_OFF_MAX (0.8.12), so the budget cannot wrap
         if self.mode == CBR:
@@ -438,6 +453,308 @@ class Controller:
             self.left -= 1
         self.qprev = q
         self.since = 1 if t == KEY else self.since + 1
+
+
+# ---------------------------------------------------------------- H.264 (0.9.7)
+# Table A-1 (ITU-T H.264 06/2026, A.3.1): level_idc: MaxMBPS, MaxBR, MaxCPB, MinCR
+H264_LEVELS = {10: (1485, 64, 175, 2), 11: (3000, 192, 500, 2), 12: (6000, 384, 1000, 2), 13: (11880, 768, 2000, 2),
+               20: (11880, 2000, 2000, 2), 21: (19800, 4000, 4000, 2), 22: (20250, 4000, 4000, 2),
+               30: (40500, 10000, 10000, 2), 31: (108000, 14000, 14000, 4), 32: (216000, 20000, 20000, 4),
+               40: (245760, 20000, 25000, 4), 41: (245760, 50000, 62500, 2), 42: (522240, 50000, 62500, 2),
+               50: (589824, 135000, 135000, 2), 51: (983040, 240000, 240000, 2), 52: (2073600, 240000, 240000, 2),
+               60: (4177920, 240000, 240000, 2), 61: (8355840, 480000, 480000, 2), 62: (16711680, 800000, 800000, 2)}
+# THE MEASURED H.264 RATE CURVES (0.9.7): programs/h264-enc.cyr over the first 8 pictures of five clips (scripts/h264-bd.py's
+# INTER_CLIPS) at a fixed QP, per ( clip, decide, pixels ): ( QP, the key frame's bits, the mean of the seven P pictures' ).
+# decide 8 the 16x16 motion search alone, 15 every Intra choice with it, 63 everything. Below QP 12 the clips part ways (the
+# fit's RMS there 0.63 log2 for P pictures against 0.46) and few targets lead: left out.
+H264_CURVES = [
+    ('foreman', 8, 101376, [(12, 239616, 71157.7), (15, 197448, 52478.9), (18, 162120, 38373.7),
+        (21, 132616, 27818.3), (24, 106752, 19970.3), (27, 86768, 14330.3), (30, 68312, 10105.1),
+        (33, 54512, 7174.9), (36, 41784, 4784), (39, 31432, 3217.1), (42, 22760, 2189.7), (45, 16880, 1525.7),
+        (48, 11416, 936), (51, 8512, 637.7)]),
+    ('foreman', 15, 101376, [(12, 174088, 63286.9), (15, 138104, 45868.6), (18, 109520, 33390.9),
+        (21, 86800, 24242.3), (24, 68600, 17939.4), (27, 53952, 13614.9), (30, 41776, 9954.3), (33, 32352, 6875.4),
+        (36, 24424, 4625.1), (39, 18624, 3067.4), (42, 14256, 2106.3), (45, 11208, 1561.1), (48, 8632, 1084.6),
+        (51, 6128, 625.1)]),
+    ('foreman', 63, 101376, [(12, 174088, 62594.3), (15, 138104, 45385.1), (18, 109520, 32804.6),
+        (21, 86800, 23635.4), (24, 68600, 17562.3), (27, 53952, 13224), (30, 41776, 9710.9), (33, 32352, 6675.4),
+        (36, 24424, 4533.7), (39, 18624, 3057.1), (42, 14256, 2173.7), (45, 11208, 1539.4), (48, 8632, 1060.6),
+        (51, 6128, 622.9)]),
+    ('mobile', 8, 101376, [(12, 538680, 365165.7), (15, 483632, 298316.6), (18, 413088, 237656),
+        (21, 358040, 181870.9), (24, 309152, 130649.1), (27, 266208, 87101.7), (30, 198064, 53517.7),
+        (33, 163568, 28801.1), (36, 125504, 14146.3), (39, 94592, 7193.1), (42, 70608, 4021.7), (45, 50040, 2446.9),
+        (48, 35296, 1668.6), (51, 25792, 1276.6)]),
+    ('mobile', 15, 101376, [(12, 463760, 365177.1), (15, 421904, 301941.7), (18, 359312, 241176),
+        (21, 314640, 182883.4), (24, 273960, 131958.9), (27, 234736, 87275.4), (30, 168640, 53227.4),
+        (33, 138384, 28683.4), (36, 103144, 14181.7), (39, 75368, 7090.3), (42, 55448, 4050.3), (45, 39672, 2534.9),
+        (48, 29296, 1674.3), (51, 22048, 1286.9)]),
+    ('mobile', 63, 101376, [(12, 463760, 355021.7), (15, 421904, 292448), (18, 359312, 233693.7),
+        (21, 314640, 176845.7), (24, 273960, 126682.3), (27, 234736, 83270.9), (30, 168640, 50492.6),
+        (33, 138384, 26706.3), (36, 103144, 13088), (39, 75368, 6530.3), (42, 55448, 3811.4), (45, 39672, 2448),
+        (48, 29296, 1656), (51, 22048, 1290.3)]),
+    ('mobile2', 8, 101376, [(12, 502840, 211802.3), (15, 419312, 166561.1), (18, 354704, 128051.4),
+        (21, 298896, 95833.1), (24, 257664, 69156.6), (27, 218432, 47728), (30, 180024, 31587.4),
+        (33, 155664, 19606.9), (36, 124256, 11992), (39, 84432, 7004.6), (42, 63016, 4267.4), (45, 43600, 2585.1),
+        (48, 30720, 1674.3), (51, 21744, 1160)]),
+    ('mobile2', 15, 101376, [(12, 430256, 210644.6), (15, 346872, 166029.7), (18, 293528, 127505.1),
+        (21, 241496, 95057.1), (24, 214832, 68553.1), (27, 183728, 46453.7), (30, 151720, 31242.3),
+        (33, 136368, 18748.6), (36, 99104, 11941.7), (39, 67960, 7016), (42, 47816, 4253.7), (45, 34512, 2548.6),
+        (48, 24800, 1697.1), (51, 18008, 1117.7)]),
+    ('mobile2', 63, 101376, [(12, 430256, 189609.1), (15, 346872, 146813.7), (18, 293528, 110381.7),
+        (21, 241496, 80221.7), (24, 214832, 56429.7), (27, 183728, 36849.1), (30, 151720, 24302.9),
+        (33, 136368, 14289.1), (36, 99104, 9602.3), (39, 67960, 5940.6), (42, 47816, 3784), (45, 34512, 2419.4),
+        (48, 24800, 1697.1), (51, 18008, 1154.3)]),
+    ('studio', 8, 522240, [(12, 1064552, 223905.1), (15, 752560, 103342.9), (18, 593752, 53798.9),
+        (21, 460112, 32341.7), (24, 358136, 18988.6), (27, 278872, 11448), (30, 214096, 7158.9),
+        (33, 161832, 4497.1), (36, 120136, 2857.1), (39, 91400, 1781.7), (42, 67120, 1150.9), (45, 49504, 665.1),
+        (48, 37232, 372.6), (51, 31416, 224)]),
+    ('studio', 15, 522240, [(12, 841208, 214158.9), (15, 585808, 98746.3), (18, 446448, 52443.4),
+        (21, 330808, 31084.6), (24, 249816, 18381.7), (27, 188368, 11289.1), (30, 140400, 7070.9),
+        (33, 104016, 4514.3), (36, 76808, 2868.6), (39, 59224, 1852.6), (42, 44200, 1120), (45, 33216, 674.3),
+        (48, 24912, 368), (51, 20840, 176)]),
+    ('studio', 63, 522240, [(12, 841208, 207236.6), (15, 585808, 93369.1), (18, 446448, 48518.9),
+        (21, 330808, 28248), (24, 249816, 16917.7), (27, 188368, 10402.3), (30, 140400, 6812.6),
+        (33, 104016, 4409.1), (36, 76808, 2848), (39, 59224, 1849.1), (42, 44200, 1105.1), (45, 33216, 676.6),
+        (48, 24912, 386.3), (51, 20840, 178.3)]),
+    ('testsrc2', 8, 101376, [(12, 141024, 56587.4), (15, 126240, 48456), (18, 109440, 41165.7), (21, 95472, 34950.9),
+        (24, 81584, 29000), (27, 70512, 23690.3), (30, 60336, 19132.6), (33, 50336, 14232), (36, 42536, 8962.3),
+        (39, 36168, 4971.4), (42, 29568, 2733.7), (45, 24864, 1656), (48, 21408, 1098.3), (51, 19208, 696)]),
+    ('testsrc2', 15, 101376, [(12, 87392, 55019.4), (15, 78296, 47364.6), (18, 68672, 40675.4), (21, 60176, 34497.1),
+        (24, 52120, 28763.4), (27, 44520, 23798.9), (30, 38296, 19139.4), (33, 30936, 13973.7), (36, 24816, 8750.9),
+        (39, 21128, 5110.9), (42, 17296, 2558.9), (45, 14424, 1603.4), (48, 12464, 1388.6), (51, 11504, 733.7)]),
+    ('testsrc2', 63, 101376, [(12, 87392, 46482.3), (15, 78296, 39865.1), (18, 68672, 33746.3), (21, 60176, 28715.4),
+        (24, 52120, 23891.4), (27, 44520, 19338.3), (30, 38296, 15637.7), (33, 30936, 11678.9), (36, 24816, 7206.9),
+        (39, 21128, 3891.4), (42, 17296, 2257.1), (45, 14424, 1349.7), (48, 12464, 1298.3), (51, 11504, 707.4)]),
+]
+# the model's constants, h264_model_fit's from H264_CURVES (asserted in h264_main)
+H264_C, H264_B, H264_S0, H264_KI = (-2042, -3403), (-23152, -43588), 123478, -24085
+
+
+class H264Controller(Controller):
+    """src/h264_rate.cyr's: QPs for indices, QP / 6 their log2 step, 6 QPs at most from one inter frame to the next."""
+    def __init__(self, w, h, bps, num, den, qmin=0, qmax=51, **kw):
+        while num > 1 << 20 or den > 1 << 20:
+            num, den = (num + 1) >> 1, (den + 1) >> 1
+        super().__init__(None, 8, w, h, bps, num, den, qmin, qmax, **kw)
+
+    def model(self):
+        return H264_C, H264_B, H264_S0, H264_KI, (6 << 16) // 6
+
+    def lq(self, q):
+        return (q << 16) // 6
+
+
+class H264Limits:
+    """The level's limits on bits as the encoder keeps them (src/h264_rate.cyr's header): a bucket of 1000 MaxCPB bits
+    full at the start, 1000 MaxBR a second into it, and A.3.1 c and d in bits, each division rounded down."""
+    def __init__(self, level, mbs, num, den):
+        mbps, br, cpb, cr = H264_LEVELS[level]
+        self.cpb = self.full = cpb * 1000
+        self.share = br * 1000 * den // num
+        most = 300 if level >= 60 else 172
+        self.first = (384 // cr) * max(mbs * most, mbps) // most * 8
+        self.next = (384 // cr) * mbps * min(den, num) // num * 8
+        self.n = 0
+
+    def room(self):
+        return min(self.full, self.next if self.n else self.first)
+
+    def take(self, bits):
+        self.full = min(self.full - bits + self.share, self.cpb)
+        self.n += 1
+
+
+def h264_replay(ctl, lim, sizes, keys, trial, recodes, bares):
+    """The encoder's loop (src/h264_enc.cyr h264_enc_rated) over what a stream and its driver show: each picture's bits and
+    whether it is a key frame, the trial's (qp, bits), {picture: [(qp, bits) given up]}, the pictures coded bare. Returns
+    each picture's QP and what is wrong ('' for nothing): an attempt at another QP than the controller had come to, one
+    given up that it would have kept, a picture kept that it would have coded again or bare, or a bare one it would not."""
+    qps = []
+    for k, (bits, key) in enumerate(zip(sizes, keys)):
+        t = KEY if key else INTER
+        room = lim.room()
+        ctl.limit = max(room, 1)
+        q = ctl.pick(t)
+        if k == 0:
+            if q != trial[0]:
+                return qps, 'the trial at %d, not %d' % (trial[0], q)
+            ctl.calibrate(*trial)
+            q = ctl.pick(t)
+        given = list(recodes.get(k, []))
+        n = 0
+        b = given[0][1] if given else bits
+        while n < RECODE_MAX:
+            q2 = ctl.recode_q(t, q, b)
+            if q2 == q:
+                break
+            if n >= len(given) or given[n] != (q, b):
+                return qps, 'picture %d kept at %d (%d bits, %d allowed): it would be coded again at %d' % (k, q, b, room, q2)
+            n, q = n + 1, q2
+            b = given[n][1] if n < len(given) else bits
+        if key and b > room and q < 51:
+            if n >= len(given) or given[n] != (q, b):
+                return qps, 'key frame %d kept at %d over the level' % (k, q)
+            n, q = n + 1, 51
+            b = given[n][1] if n < len(given) else bits
+        most = room if key else ctl.room()
+        bare = b > most
+        if bare:
+            if n >= len(given) or given[n] != (q, b):
+                return qps, 'picture %d kept at %d, %d bits of %d' % (k, q, b, most)
+            n += 1
+        if n != len(given) or bare != (k in bares):
+            return qps, 'picture %d: %d attempts given up and bare %d, not %d and %d' % (k, len(given), k in bares, n, bare)
+        if bare:
+            ctl.spend(t, q, bits)
+        else:
+            ctl.update(t, q, bits)
+        lim.take(bits)
+        qps.append(q)
+    return qps, ''
+
+
+def h264_model_fit():
+    """model_fit's least squares over H264_CURVES, L = QP / 6: S0 and KI from the sets that decide the Intra choices."""
+    out, offs = [], []
+    for col in (1, 2):
+        a, y = [], []
+        for si, (_, _, npix, rows) in enumerate(H264_CURVES):
+            for row in rows:
+                L = row[0] / 6
+                a.append([L * L, L] + [1.0 if j == si else 0.0 for j in range(len(H264_CURVES))])
+                y.append(math.log2(row[col] / npix))
+        x = solve(a, y)
+        out.append((round(x[0] * 65536), round(x[1] * 65536)))
+        offs.append(x[2:])
+    m = [i for i, c in enumerate(H264_CURVES) if c[1] != 8]
+    s0 = round(sum(offs[0][i] for i in m) / len(m) * 65536)
+    ki = round(sum(offs[1][i] - offs[0][i] for i in m) / len(m) * 65536)
+    return (out[0][0], out[1][0]), (out[0][1], out[1][1]), s0, ki
+
+
+def h264_table_a1(path):
+    """Table A-1 as the spec's text prints it, a value a line: level_idc: ( MaxMBPS, MaxBR, MaxCPB, MinCR )."""
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    at = text.index('consecutive MBs', text.index('ratio MinCR'))
+    cells = [c.replace(' ', '') for c in text[at:at + 4000].split('\n')]
+    cells = [c for c in cells if re.fullmatch(r'\d[\d.b]*|[-\u2212]', c)]
+    out = {}
+    for i in range(20):                             # twenty rows of nine: the level, eight columns
+        lev, mbps, _, _, br, cpb, _, cr, _ = cells[i * 9:i * 9 + 9]
+        if lev != '1b':
+            out[int(lev.replace('.', '')) if '.' in lev else int(lev) * 10] = tuple(int(x) for x in (mbps, br, cpb, cr))
+    return out
+
+
+def h264_size(kind, k, q):
+    """a synthetic picture's bits: k -1 the trial's; the step 2^( q / 6 ) roughly, in integers"""
+    st = (16 + 3 * (q % 6)) << (q // 6)
+    kk = max(k, 0)
+    if kind == 1:                                   # complexity rising
+        return (24000000 if kk == 0 else 6000000 + 200000 * kk) // (st + 60) + 37 * ((kk * 7) % 5)
+    if kind == 2:                                   # a scene sixteen times harder from picture 8 on
+        return (12000000 if kk == 0 else 2000000 if kk < 8 else 32000000) // (st + 40)
+    if kind == 3:                                   # nothing at any QP but a floor the level has no room for
+        return 40000 + 3000000 // (st + 40)
+    return (30000000 if kk % 10 == 0 else 5000000 + 90000 * (kk % 10)) // (st + 50)   # a key frame every ten
+
+
+H264_SCENARIOS = [
+    # ( name, level_idc, w, h, bps, num, den, qmin, qmax, left, kind, types, the controller's other settings )
+    ('A rising, 176x144, 300 kb/s at 30, 24 pictures told, level 1.2', 12, 176, 144, 300000, 30, 1, 0, 51, 24, 1,
+     [KEY] + [INTER] * 23, {}),
+    ('B a harder scene at 8, 352x288, 600 kb/s at 30000/1001, untold, level 1.3', 13, 352, 288, 600000, 30000, 1001, 0,
+     51, 0, 2, [KEY] + [INTER] * 23, {}),
+    ('C CBR, the same through 300 ms from 150: coded again', 13, 352, 288, 600000, 30, 1, 0, 51, 24, 2,
+     [KEY] + [INTER] * 23, dict(mode=CBR, buf_ms=300, init_ms=150)),
+    ('D level 1 and pictures of 40000 bits at least: bare', 10, 176, 144, 64000, 15, 1, 0, 40, 16, 3,
+     [KEY] + [INTER] * 15, {}),
+    ('E the same all intra: at 51, then grey', 10, 176, 144, 64000, 15, 1, 0, 40, 12, 3, [KEY] * 12, dict(keyint=1)),
+    ('F CQ, a floor of 30, a key frame every 10', 20, 352, 288, 1000000, 25, 1, 0, 51, 30, 4,
+     [KEY if k % 10 == 0 else INTER for k in range(30)], dict(mode=CQ, floor=30, keyint=10)),
+]
+
+
+def h264_encode_like(ctl, lim, sizes_of, types):
+    """h264_enc_rated's loop over synthetic sizes: a bare picture 120 bits, or 8 a macroblock for a key frame. Each
+    picture's QP (100 more when bare), the trial, the attempts given up."""
+    qs, trial, gave = [], None, []
+    for k, t in enumerate(types):
+        room = lim.room()
+        ctl.limit = max(room, 1)
+        q = ctl.pick(t)
+        if k == 0:
+            trial = (q, sizes_of(-1, q))
+            ctl.calibrate(*trial)
+            q = ctl.pick(t)
+        b = sizes_of(k, q)
+        n = 0
+        while n < RECODE_MAX:
+            q2 = ctl.recode_q(t, q, b)
+            if q2 == q:
+                break
+            gave.append((k, q, b))
+            q, b, n = q2, sizes_of(k, q2), n + 1
+        if t == KEY and b > room and q < 51:
+            gave.append((k, q, b))
+            q, b = 51, sizes_of(k, 51)
+        if b > (room if t == KEY else ctl.room()):
+            gave.append((k, q, b))
+            b = 8 * lim.mbs if t == KEY else 120
+            ctl.spend(t, q, b)
+            q += 100
+        else:
+            ctl.update(t, q, b)
+        lim.take(b)
+        qs.append(q)
+    return qs, trial, gave
+
+
+def h264_main():
+    """--h264: the known answers tests/h264_rate.tcyr asserts."""
+    fit = h264_model_fit()
+    assert fit == (H264_C, H264_B, H264_S0, H264_KI), fit
+    print('the model of %d curves: C %s, B %s, S0 %d, KI %d' % (len(H264_CURVES), *fit))
+    spec = os.path.join(ROOT, 'build', 'h264-spec', 'h264-202606.txt')
+    if os.path.exists(spec):
+        table = h264_table_a1(spec)
+        assert table == H264_LEVELS, [(k, table.get(k), v) for k, v in H264_LEVELS.items() if table.get(k) != v]
+        print('Table A-1: MaxMBPS, MaxBR, MaxCPB and MinCR of 19 levels as the spec prints them')
+    else:
+        print('Table A-1: NOT CHECKED (no %s)' % spec)
+    dg = 0
+    for lev in H264_LEVELS:
+        for v in H264_LEVELS[lev]:
+            dg = (dg * 31 + v) % (1 << 40)
+    print('Table A-1 digest %d' % dg)
+    dg = 0
+    for lev in H264_LEVELS:
+        for mbs, num, den in ((99, 15, 1), (396, 30000, 1001), (3600, 172, 1), (8160, 1, 3), (1, 2147483647, 7158279)):
+            lim = H264Limits(lev, mbs, num, den)
+            for v in (lim.cpb, lim.share, lim.first, lim.next):
+                dg = (dg * 31 + v) % (1 << 40)
+    print('the limits of 19 levels at 5 sizes and rates, digest %d' % dg)
+    ctl = H264Controller(176, 144, 300000, 30, 1)
+    ln = log2_q16(176 * 144)
+    print('predicted bits at QP 12 22 26 37 51: key %s, inter %s' % tuple(
+        [ctl.bits(t, q, ln) for q in (12, 22, 26, 37, 51)] for t in (KEY, INTER)))
+    for name, lev, w, h, bps, num, den, qmin, qmax, left, kind, types, extra in H264_SCENARIOS:
+        ctl = H264Controller(w, h, bps, num, den, qmin, qmax, left=left, **extra)
+        lim = H264Limits(lev, ((w + 15) // 16) * ((h + 15) // 16), num, den)
+        lim.mbs = ((w + 15) // 16) * ((h + 15) // 16)
+        qs, trial, gave = h264_encode_like(ctl, lim, lambda k, q: h264_size(kind, k, q), types)
+        print('scenario %s\n  trial qp %d bits %d\n  qp %s\n  after: scales %d %d, off %d, the level\'s buffer %d' % (
+            name, *trial, ' '.join(map(str, qs)), ctl.S[0], ctl.S[1], ctl.off, lim.full))
+        print('  given up: %d, digest %d; the first %s' % (
+            len(gave), digest31([v for g in gave for v in g]), gave[:3]))
+
+
+def digest31(vs):
+    dg = 0
+    for v in vs:
+        dg = (dg * 31 + v) % (1 << 40)
+    return dg
 
 
 def encode_like(ctl, sizes_of, types):
@@ -696,6 +1013,8 @@ def replay(ac, args):
 
 
 def main():
+    if '--h264' in sys.argv:
+        return h264_main()
     src = os.path.join(ROOT, 'ref', 'aom', 'av1', 'common', 'quant_common.c')
     if '--src' in sys.argv:
         i = sys.argv.index('--src')

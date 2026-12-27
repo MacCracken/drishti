@@ -3,19 +3,28 @@
 #
 # I/O contract (fixed paths, relative to the working directory, as programs/h264-conformance.cyr):
 #   IN   build/h264-enc.cfg   ASCII numbers, space separated: W H FRAMES QP DECIDE [FPSN FPSD [DEBLOCK ALPHA BETA
-#                             [KEYINT FORCE [REFS [QPSTEP]]]]] (FPSN 0, the default: no frame rate; DEBLOCK 1, ALPHA 0,
-#                             BETA 0 the defaults: h264_encoder_set_deblock; KEYINT 0: h264_encoder_set_key_interval;
+#                             [KEYINT FORCE [REFS [QPSTEP [RC BPS BUFMS INITMS QMIN QMAX LEFT]]]]]]
+#                             (FPSN 0, the default: no frame rate; DEBLOCK 1, ALPHA 0, BETA 0 the defaults:
+#                             h264_encoder_set_deblock; KEYINT 0: h264_encoder_set_key_interval;
 #                             FORCE the number of a picture h264_encoder_force_key makes a key frame, 0 none; REFS 0:
 #                             the default, else h264_encoder_set_refs). Picture k is coded at QP ( QP + k * QPSTEP ) %
-#                             52 (h264_encoder_set_qp; QPSTEP 0 by default; QP -1: QP 0 and QPSTEP 1). DECIDE 255:
-#                             everything (H264ENC_DECIDE_ALL)
+#                             52 (h264_encoder_set_qp; QPSTEP 0 by default; QP -1: QP 0 and QPSTEP 1; QP -2: at the
+#                             k-th byte of build/h264-enc.qps). DECIDE 255: everything (H264ENC_DECIDE_ALL).
+#                             RC (0.9.7) H264ENC_RC_*, at BPS bits a second (h264_encoder_set_bitrate, which the level
+#                             is chosen to allow, so with RC 0 too; 0: none), H264ENC_RC_CBR
+#                             through a buffer of BUFMS ms starting INITMS full (h264_encoder_set_buffer; 0 0: the
+#                             defaults), QPs of QMIN .. QMAX (0 51 when not given); LEFT 1: the controller is told how
+#                             many pictures come (h264_encoder_set_frames_left)
+#   IN   build/h264-enc.qps   with QP -2: a byte a picture, its QP
 #   IN   build/h264-enc.yuv   the pictures: planes Y U V, one byte a sample
 #   OUT  build/h264-enc.264   the stream
 #   OUT  build/h264-enc-recon.yuv   the reconstructions, as the pictures
-#   stdout: "SUMMARY frames=<n> bytes=<n> i16=<n> i4=<n> pcm=<n> skip=<n> p16x16=<n> p16x8=<n> p8x16=<n> p8x8=<n>
-#   keys=<n> sse_y=<n> sse_u=<n> sse_v=<n> kept=<n>" (the macroblocks of each kind, the key frames, the squared error of
-#   each plane over every picture; kept: the bytes taken from the global allocator once every reference the stream uses
-#   has been searched, the memory bound: 0)
+#   stdout: with RC "RC trial qp=<n> bits=<n>", then as each picture is coded "RC recode pic=<k> qp=<n> bits=<n>" for
+#   every attempt at it given up and "RC bare pic=<k>" when it was coded bare; and
+#   "SUMMARY frames=<n> bytes=<n> i16=<n> i4=<n> pcm=<n> skip=<n> p16x16=<n> p16x8=<n> p8x16=<n> p8x8=<n> keys=<n>
+#   sse_y=<n> sse_u=<n> sse_v=<n> kept=<n> level=<n> over=<n>" (the macroblocks of each kind, the key frames, the
+#   squared error of each plane over every picture; kept: the bytes taken from the global allocator once every reference the stream uses
+#   has been searched, the memory bound: 0; level_idc, and the pictures of more bits than the level allows)
 #
 # Build: cyrius build programs/h264-enc.cyr build/drishti-h264-enc
 
@@ -94,6 +103,29 @@ fn he_load(f, p, from, put): i64 {   # put 0: the bytes at from into plane p; 1:
     return w * h;
 }
 
+# what no stream shows of picture k's rate control
+fn he_rated(e, k): i64 {
+    var q = 0;
+    var b = 0;
+    if (k == 0) {
+        h264_encoder_rc_trial(e, &q, &b);
+        he_field("RC trial qp=", q);
+        he_field(" bits=", b);
+        he_puts("\n");
+    }
+    var i = 0;
+    while (i < h264_encoder_rc_recodes(e)) {
+        h264_encoder_rc_recode(e, i, &q, &b);
+        he_field("RC recode pic=", k);
+        he_field(" qp=", q);
+        he_field(" bits=", b);
+        he_puts("\n");
+        i = i + 1;
+    }
+    if (h264_encoder_last_bare(e)) { he_field("RC bare pic=", k); he_puts("\n"); }
+    return 0;
+}
+
 fn main() {
     alloc_init();
     dr_alloc_set_poison(1);   # what a call returned is dead at the next: a stale pointer reads garbage
@@ -121,6 +153,12 @@ fn main() {
         return 1;
     }
     var step = he_cfg(cfg, cn, 13, 0);
+    var qps = 0;       # QP -2: the pictures' QPs
+    if (qp == (0 - 2)) {
+        qps = alloc(frames + 1);
+        if (qps == 0) { he_puts("SUMMARY oom\n"); return 1; }
+        if (file_read_all("build/h264-enc.qps", qps, frames + 1) != frames) { he_puts("SUMMARY qps-size\n"); return 1; }
+    }
     if (qp < 0) { qp = 0; step = 1; }
     var e = h264_encoder_new(qp, decide, &err);
     if (e == 0) { he_field("SUMMARY encoder-error ", err); he_puts("\n"); return 1; }
@@ -129,6 +167,18 @@ fn main() {
     if (err == DR_OK) { err = h264_encoder_set_key_interval(e, he_cfg(cfg, cn, 10, 0)); }
     if ((err == DR_OK) && (he_cfg(cfg, cn, 12, 0) != 0)) { err = h264_encoder_set_refs(e, he_cfg(cfg, cn, 12, 0)); }
     if (err != DR_OK) { he_field("SUMMARY setting-error ", err); he_puts("\n"); return 1; }
+    var mode = he_cfg(cfg, cn, 14, 0);
+    if (he_cfg(cfg, cn, 15, 0) != 0) { err = h264_encoder_set_bitrate(e, he_cfg(cfg, cn, 15, 0)); }
+    if (err != DR_OK) { he_field("SUMMARY setting-error ", err); he_puts("\n"); return 1; }
+    if (mode != H264ENC_RC_FIXED) {
+        if (err == DR_OK) { err = h264_encoder_set_rc(e, mode); }
+        if ((err == DR_OK) && (he_cfg(cfg, cn, 16, 0) != 0)) {
+            err = h264_encoder_set_buffer(e, he_cfg(cfg, cn, 16, 0), he_cfg(cfg, cn, 17, 0));
+        }
+        if (err == DR_OK) { err = h264_encoder_set_qp_range(e, he_cfg(cfg, cn, 18, 0), he_cfg(cfg, cn, 19, 51)); }
+        if ((err == DR_OK) && (he_cfg(cfg, cn, 20, 0) != 0)) { err = h264_encoder_set_frames_left(e, frames); }
+        if (err != DR_OK) { he_field("SUMMARY setting-error ", err); he_puts("\n"); return 1; }
+    }
     var force = he_cfg(cfg, cn, 11, 0);
     # the memory has settled when a P picture has searched as many references as this stream ever does (REFS, or what a
     # key frame every KEYINT pictures leaves room for; a forced one starts the count again) and the next has come
@@ -154,6 +204,7 @@ fn main() {
         var p = 0;
         while (p < 3) { at = at + he_load(src, p, at, 0); p = p + 1; }
         if (step != 0) { h264_encoder_set_qp(e, (qp + (k * step)) % 52); }
+        if ((qps != 0) && (h264_encoder_set_qp(e, load8(qps + k)) != DR_OK)) { he_puts("SUMMARY bad-qp\n"); return 1; }
         if ((force > 0) && (k == force)) { h264_encoder_force_key(e); }
         var len = 0;
         var rec = 0;
@@ -166,6 +217,7 @@ fn main() {
         }
         if (file_write(out, au, len) != len) { he_puts("SUMMARY cannot-write\n"); return 1; }
         bytes = bytes + len;
+        if (mode != H264ENC_RC_FIXED) { he_rated(e, k); }
         at = yuv + (k * size);
         var to = row;
         p = 0;
@@ -210,6 +262,8 @@ fn main() {
     he_field(" sse_u=", load64(tot + 8));
     he_field(" sse_v=", load64(tot + 16));
     he_field(" kept=", kept);
+    he_field(" level=", h264_encoder_level(e));
+    he_field(" over=", h264_encoder_over_level(e));
     he_puts("\n");
     return 0;
 }

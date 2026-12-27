@@ -159,3 +159,22 @@ of being written a second time. What differs is data: the log2 step of each quan
 step an inter frame may take (`dr_rc_set_step`, `dr_rc_set_model`). AV1's stay in `src/av1_rc.cyr`, whose functions with a
 bit depth bind them. ADR 0001 keeps the entropy coders apart because their overlap was never proved; here it was the
 whole of the code.
+
+Three things were added for H.264:
+
+- **A limit on the next picture's bits, in any mode** (`dr_rc_set_limit`): what the level allows it. It works as CBR's
+  buffer does, and with it when there are both: the pick keeps the prediction under half of it, the recode codes a
+  picture past it again. AV1's encoder sets none.
+- **An account without a lesson** (`dr_rc_spend`): a picture coded bare spends its bits, and its size says nothing of
+  the clip, so the model does not learn it.
+- **The step per family.** rav1e's 5/4 is 2 QPs here and answers a cut slowly: over a montage of four unlike scenes
+  the rate came 14% to 39% over the target with 2, 0% to 9% with 3, within 1.1% (7% at the lowest rate) with 6, and no
+  better with 10 or 51. On steady footage all are equal, so H.264 has 6, a doubling. AV1 keeps 5/4: its encoder answers a
+  cut with a key frame (ADR 0005), and its figures were measured with it.
+
+**Why the level's limits have a way out that always works.** They are part of what `level_idc` claims (A.3.1), and a
+higher QP alone cannot promise them: noise at level 1's own bitrate does not fit at QP 51. So the last resort codes
+nothing: a P picture of P_Skip alone is its reference again, a key frame of DC prediction alone is 8 bits a macroblock,
+under every level's share. openh264's encoder answers the same case by leaving the picture out; a repeated one keeps the
+picture count, so a caller's timestamps stay its own.
+

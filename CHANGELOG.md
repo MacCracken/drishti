@@ -4,6 +4,43 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**H.264 encodes to a target bitrate, within its level's limits on bits.**
+
+### Added
+
+- **Rate control for the H.264 encoder** (0.9.7 bite 2), with AV1's names and modes: `h264_encoder_set_bitrate` (300 bits
+  to 800 Mb/s, the frame rate the encoder's) and `h264_encoder_set_rc`: `H264ENC_RC_FIXED` (the default, as before),
+  `_VBR` (the target over the clip), `_CBR` (through `h264_encoder_set_buffer`'s buffer, which never runs dry but at a
+  key frame no QP makes small enough), `_CQ` (never below the encoder's QP). `h264_encoder_set_qp_range` and
+  `_set_frames_left` bound it and tell it the clip's length. The controller is `src/rc.cyr`; H.264's model is fitted to
+  15 rate curves of its own (`scripts/refs/rc_ref.py --h264`). Measured over 60 pictures of 352x288, the length told:
+  every reachable target from 150 kb/s to 3 Mb/s met within 0.6% on four clips. A montage of the four, a cut every 5
+  to 15 pictures, comes 1% to 9% over: a cut near the end leaves no pictures to pay for it. Untold, a clip carries the debt of its
+  key frame for its first seconds: 6% over 5 seconds of footage at 300 kb/s.
+  - A P picture's QP may move 6 from the last one's, a doubling of the quantizer. rav1e's 5/4, 2 QPs here, left a montage
+    of four unlike scenes, 48 pictures of it, 14% to 39% over its target; with 6 the same comes within 1.1% at 400 kb/s
+    and 1 Mb/s (7% over at 150 kb/s), and at 2.4 and 3.6 dB more. On footage without cuts the two are equal.
+  - One QP for key frames and P pictures alike. Key frames 2 to 6 QPs finer were measured over 30 pictures: 2.0% to 3.7%
+    more bits at equal PSNR on the mean of five clips (from 6.5% fewer on one to 21% more on another).
+- **The level's limits on bits hold in those three modes** (A.3.1 c, d, i, j: `src/h264_rate.cyr`). The level is chosen to
+  allow the target; each access unit then fits MaxCPB's buffer filled at MaxBR, and MinCR's bytes. One that would not is
+  coded again at a higher QP (up to eight times); a key frame then at QP 51 whatever the range; and one that still would
+  not is coded **bare**: a P picture as its reference again, 10 bytes, a key frame grey. CBR's own buffer has the same way
+  out for P pictures. `h264_encoder_last_bare` tells. At a fixed QP nothing is promised, and `h264_encoder_over_level`
+  counts the pictures that took more.
+- `h264_encoder_last_qp`, `_level`, `_rc_trial`, `_rc_recodes`, `_rc_recode`: what a stream does not show, or not simply.
+- **`make conformance-h264` has a `rate` section**, 18 streams, 12 of real footage: judged as every encode is, by ffmpeg,
+  openh264 and drishti, and then: the controller, written a second time in Python, comes to every QP, every attempt given
+  up and every bare picture; the same pictures at the same QPs without a target are the same bytes; the target is met;
+  and the level's limits hold by Annex C's own times in exact fractions, for its VCL and its NAL conformance. A false
+  encoder with a buffer 30% too large, MinCR's limit ten times too high, no limit at all, or QPs one off is refused.
+- `tests/h264_rate.tcyr`, 255 assertions; 76 faults planted in the new code, all seen.
+
+### Fixed
+
+- Nothing in a released version. (On the way: the QP given to `h264_encoder_new` was not CQ's floor until
+  `h264_encoder_set_qp` said it again. The gate's replay found it at its first run.)
+
 ### Changed
 
 - **The rate controller is the core's, `src/rc.cyr`** (0.9.7 bite 1), for every family that encodes: `dr_rc_*`, once
