@@ -1,0 +1,451 @@
+# tests/h264_enc.fcyr — H.264 ENCODE-PATH fuzz harness (0.9.7), as tests/av1_enc.fcyr is AV1's. The suites and the
+# gate choose their configurations; this harness chooses them at random, and what is done to the encoder between
+# pictures.
+#
+# THE CONTRACT UNDER FUZZ. For any configuration the encoder accepts — an even size from 2x2, any QP, any set of
+# decisions, one to eight references, any frame rate, any rate control, key frames at any interval and forced at any
+# picture, the settings changed between pictures — and any picture content (noise, flat, ramps, the extremes, a
+# checker, texture that moves, the reconstruction just returned):
+#   - every call comes back: no crash, no hang, and no stray access that crashes a child or changes a compared sample
+#     (memory poisoned: a stale pointer reads 0xA5);
+#   - every access unit decodes in drishti's own streaming decoder to exactly the reconstruction the encoder returned;
+#   - with rate control nothing is over the level; a bare P picture is the last picture again; the QP stays in its
+#     range, but for a bare key frame's 51;
+#   - a stream whose settings were left alone and which has no bare picture is the one a second encoder makes at those
+#     QPs, byte for byte;
+#   - what must be refused is, with DR_ERR_BOUNDS, and the encoder codes on as if the refusal never happened.
+# That ffmpeg and openh264 decode drishti's streams to its reconstruction is `make conformance-h264`'s (enc, rate,
+# matrix).
+#
+# Configurations run in forked children, FZ_BATCH to a child: each configuration's encoders and decoder live for the
+# rest of their process, and a crash in a child is reported with its configuration instead of ending the harness.
+# Deterministic: the configurations come from a fixed seed, so any failure reproduces (FZ_ONLY = its number runs it
+# alone).
+include "src/main.cyr"
+
+enum FzConst {
+    FZ_CONFIGS = 320;   # random configurations
+    FZ_BATCH = 16;      # configurations a child runs
+    FZ_ALARM = 120;     # seconds a child may take
+    FZ_PICS = 40;       # the most pictures of one
+}
+var FZ_ONLY = 0 - 1;    # >= 0 (set here): only that configuration, to reproduce a failure
+
+var Fz_X = 1;
+fn fz_seed(s): i64 { Fz_X = (s * 2654435761) & 0x7FFFFFFF; if (Fz_X == 0) { Fz_X = 1; } return 0; }
+fn fz_rand(): i64 {
+    Fz_X = ((Fz_X * 1103515245) + 12345) & 0x7FFFFFFF;
+    return Fz_X >> 8;
+}
+fn fz_below(n): i64 { return fz_rand() % n; }
+
+# the shared page a child reports through: [0] configurations run, [8] checks made, [16] checks failed, [24] the first
+# failing configuration (-1 none), [32] what failed there (FZ_W_*), [40] 1 once the child finished; and what the
+# configurations met: [48] bare pictures, [56] pictures coded again, [64] streams compared with their twins
+var Fz_Page = 0;
+enum FzWhat {
+    FZ_W_NEW = 1;        # h264_encoder_new refused a valid configuration
+    FZ_W_SET = 2;        # a valid setter refused
+    FZ_W_ENCODE = 3;     # a valid picture refused or failed
+    FZ_W_DECODE = 4;     # drishti's decoder refused an access unit, or showed no picture for it
+    FZ_W_RECON = 5;      # the decoded picture is not the reconstruction
+    FZ_W_LEVEL = 6;      # a picture over the level with rate control on
+    FZ_W_REFUSE = 7;     # an invalid argument or picture accepted, or refused with another code
+    FZ_W_AFTER = 8;      # after a refusal, the next valid picture failed
+    FZ_W_BARE = 9;       # a bare P picture that is not the last picture again
+    FZ_W_QP = 10;        # a QP outside its range
+    FZ_W_TWIN = 11;      # another stream at the same QPs
+    FZ_W_KEY = 12;       # a key frame where none was due, or none where one was
+    FZ_W_SOURCE = 13;    # a source written to: the last call's reconstruction given back
+}
+fn fz_check(cfg, ok, what): i64 {
+    store64(Fz_Page + 8, load64(Fz_Page + 8) + 1);
+    if (ok == 0) {
+        store64(Fz_Page + 16, load64(Fz_Page + 16) + 1);
+        if (load64(Fz_Page + 24) < 0) {
+            store64(Fz_Page + 24, cfg);
+            store64(Fz_Page + 32, what);
+        }
+    }
+    return ok;
+}
+fn fz_count(at, n): i64 { return store64(Fz_Page + at, load64(Fz_Page + at) + n); }
+
+# a picture w x h of samples up to `top` (255 for a valid one), its content one of six kinds
+fn fz_pic(w, h, top, kind, salt): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 0, &e);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var v = 0;
+                if (kind == 0) { v = fz_rand() & 255; }                                      # noise
+                if (kind == 1) { v = ((salt * 37) + (p * 50)) & 255; }                        # flat
+                if (kind == 2) { v = ((x * 9) + (y * 5) + (salt * 3)) & 255; }                 # ramps
+                if (kind == 3) { if (((x + y + salt) & 1) == 0) { v = 255; } }                 # the extremes
+                if (kind == 4) { if ((((x >> 2) + (y >> 2) + salt) & 1) == 0) { v = 255; } }   # a checker
+                if (kind == 5) { v = 40 + (((((x + salt) * (x + salt) * 3) + (y * y * 5)) >> 4) % 160); }   # texture
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    if (top > 255) { dr_frame_set(f, fz_below(3), 0, 0, top); }
+    return f;
+}
+fn fz_same(a, b): i64 {
+    if ((a == 0) || (b == 0)) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        if ((dr_frame_plane_width(a, p) != dr_frame_plane_width(b, p))
+          || (dr_frame_plane_height(a, p) != dr_frame_plane_height(b, p))) {
+            return 0;
+        }
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+fn fz_copy(f): i64 {
+    var e = 0;
+    var g = dr_frame_new(dr_frame_width(f), dr_frame_height(f), 3, 1, 1, 8, 0, &e);
+    var p = 0;
+    while ((g != 0) && (p < 3)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                dr_frame_set(g, p, x, y, dr_frame_get(f, p, x, y));
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return g;
+}
+
+# what a configuration's twin needs of it: the sources, QPs, key frames forced, access units and their lengths
+var Fz_Src[40];    # (FZ_PICS u64 each: module globals)
+var Fz_Qp[40];
+var Fz_Force[40];
+var Fz_Au[40];
+var Fz_Len[40];
+var Fz_Rec[40];    # copies of the reconstructions
+# the settings both have: each step's draws come from the same seed, so two encoders set by it are set alike
+fn fz_setup(cfg, e, seed, refs, keyint, fps, bps): i64 {
+    fz_seed(seed);
+    fz_check(cfg, h264_encoder_set_refs(e, refs) == DR_OK, FZ_W_SET);
+    fz_check(cfg, h264_encoder_set_key_interval(e, keyint) == DR_OK, FZ_W_SET);
+    if (fps == 1) { fz_check(cfg, h264_encoder_set_frame_rate(e, 1 + fz_below(300), 1) == DR_OK, FZ_W_SET); }
+    if (fps == 2) { fz_check(cfg, h264_encoder_set_frame_rate(e, 30000, 1001) == DR_OK, FZ_W_SET); }
+    if (fps == 3) { fz_check(cfg, h264_encoder_set_frame_rate(e, 1, 1 + fz_below(100)) == DR_OK, FZ_W_SET); }
+    if (bps > 0) { fz_check(cfg, h264_encoder_set_bitrate(e, bps) == DR_OK, FZ_W_SET); }
+    if (fz_below(3) == 0) {
+        fz_check(cfg, h264_encoder_set_deblock(e, fz_below(2), fz_below(13) - 6, fz_below(13) - 6) == DR_OK, FZ_W_SET);
+    }
+    return 0;
+}
+
+# the pictures decoder d has ready, each against its reconstruction, the first the shown-th: how many
+fn fz_taken(cfg, d, shown): i64 {
+    var n = 0;
+    var out = h264_decoder_output(d);
+    while (out != 0) {
+        fz_check(cfg, fz_same(out, load64(&Fz_Rec + ((shown + n) * 8))), FZ_W_RECON);
+        n = n + 1;
+        out = h264_decoder_output(d);
+    }
+    return n;
+}
+
+# one configuration: its encoder, pictures, decoder and checks
+fn fz_config(cfg): i64 {
+    fz_seed(5000 + cfg);
+    var w = 2 + (2 * fz_below(28));
+    var h = 2 + (2 * fz_below(28));
+    if (fz_below(12) == 0) { w = 2 + (2 * fz_below(200)); h = 2 + (2 * fz_below(6)); }
+    if (fz_below(12) == 0) { h = 2 + (2 * fz_below(200)); w = 2 + (2 * fz_below(6)); }
+    var decide = fz_below(64);
+    if (fz_below(3) == 0) { decide = H264ENC_DECIDE_ALL; }
+    if (fz_below(3) == 0) { decide = decide | H264ENC_DECIDE_P; }
+    var qp = fz_below(52);
+    var pics = 2 + fz_below(7);
+    if (((w * h) < 400) && (fz_below(3) == 0)) { pics = FZ_PICS; }     # past frame_num's 16, twice
+    var refs = 1 + (fz_below(2) * fz_below(8));
+    var keyint = 0;
+    if (fz_below(3) == 0) { keyint = 1 + fz_below(5); }
+    var fps = fz_below(5);
+    var mode = fz_below(6);          # fixed, VBR, CBR, CQ; 4 and 5 CBR through a buffer too small
+    var bps = 0;
+    if (mode > 0) { bps = 300 + (fz_rand() % (1 << (9 + fz_below(14)))); }
+    var level = fz_below(6) == 0;    # noise at level 1's own rate, many pictures a second: the level's limits bind
+    if (level && (mode > 0)) { bps = 64000; fps = 1; }
+    var whole = fz_below(2);         # 1: the decoder is given the stream as one, no flush between the pictures
+    var changes = fz_below(2);       # 1: the settings change between pictures
+    var kinds = fz_below(8);         # 6, 7: each picture's content drawn anew
+    if (level) { kinds = 0; }
+    var qmin = 0;
+    var qmax = 51;
+    var seed = 900000 + cfg;
+    var draw = 700000 + (cfg * 64);
+    var err = 0;
+    var e = h264_encoder_new(qp, decide, &err);
+    if (fz_check(cfg, (e != 0) && (err == DR_OK), FZ_W_NEW) == 0) { return 0; }
+    fz_setup(cfg, e, seed, refs, keyint, fps, bps);
+    if (mode > 0) {
+        if (fz_below(3) == 0) {
+            qmin = fz_below(40);
+            qmax = qmin + fz_below(52 - qmin);
+            fz_check(cfg, h264_encoder_set_qp_range(e, qmin, qmax) == DR_OK, FZ_W_SET);
+        }
+        if (fz_below(2) == 0) { fz_check(cfg, h264_encoder_set_frames_left(e, pics) == DR_OK, FZ_W_SET); }
+        if (mode == 2) {
+            var size = 1 + fz_below(6000);
+            fz_check(cfg, h264_encoder_set_buffer(e, size, fz_below(size + 1)) == DR_OK, FZ_W_SET);
+        }
+        if (mode > 3) { fz_check(cfg, h264_encoder_set_buffer(e, 20, 10) == DR_OK, FZ_W_SET); mode = 2; }
+        fz_check(cfg, h264_encoder_set_rc(e, mode) == DR_OK, FZ_W_SET);
+    }
+    var d = h264_decoder_new();
+    if (d == 0) { return 0; }
+    var since = 0;                   # the pictures since the last key frame
+    var last = 0;                    # the last reconstruction, a copy
+    var rec = 0;
+    var bares = 0;
+    var shown = 0;                   # the pictures the decoder has given
+    var k = 0;
+    while (k < pics) {
+        fz_seed(draw + k);
+        var force = (k > 0) && (fz_below(8) == 0);
+        if (force) { fz_check(cfg, h264_encoder_force_key(e) == DR_OK, FZ_W_SET); }
+        var after = 0;
+        if (fz_below(4) == 0) {
+            # pictures it must refuse, and settings: the encoder as it was
+            var bad = 0;
+            var what = fz_below(4);
+            if (what == 0) { bad = fz_pic(w, h, 256 + fz_below(60000), 2, k); }        # a sample past 255
+            if (what == 1) { bad = fz_pic(w + 1, h, 255, 1, k); }                      # an odd side
+            if ((what == 2) && (k > 0)) { bad = fz_pic(w, h + 2, 255, 1, k); }         # another size than the first's
+            if (what == 3) { bad = dr_frame_new(w, h, 1, 1, 1, 8, 0, &err); }          # no chroma
+            var bl = 7;
+            var br = 7;
+            if ((bad != 0) || (what != 2)) {
+                var bau = h264_encoder_encode(e, bad, &bl, &br, &err);
+                fz_check(cfg, (bau == 0) && (err == DR_ERR_BOUNDS) && (bl == 0) && (br == 0), FZ_W_REFUSE);
+            }
+            fz_check(cfg, h264_encoder_set_qp(e, 52) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+            fz_check(cfg, h264_encoder_set_bitrate(e, 299) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+            fz_check(cfg, h264_encoder_set_rc(e, 4) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+            if (k > 0) { fz_check(cfg, h264_encoder_set_frame_rate(e, 25, 1) == DR_ERR_BOUNDS, FZ_W_REFUSE); }
+            if (k > 0) { fz_check(cfg, h264_encoder_set_refs(e, 1) == DR_ERR_BOUNDS, FZ_W_REFUSE); }
+            after = 1;
+        }
+        if (changes && (k > 0)) {
+            var c = fz_below(6);
+            if (c == 0) { qp = fz_below(52); fz_check(cfg, h264_encoder_set_qp(e, qp) == DR_OK, FZ_W_SET); }
+            if (c == 1) { h264_encoder_set_deblock(e, 1, fz_below(13) - 6, fz_below(13) - 6); }
+            if ((c == 2) && (bps > 0)) { h264_encoder_set_bitrate(e, 300 + fz_below(bps)); }   # (or refused)
+            if ((c == 3) && (bps > 0)) {
+                mode = fz_below(4);
+                fz_check(cfg, h264_encoder_set_rc(e, mode) == DR_OK, FZ_W_SET);
+            }
+            if (c == 4) { h264_encoder_set_buffer(e, 1 + fz_below(500), 1); }
+        }
+        var kind = kinds;
+        if (kinds > 5) { kind = fz_below(6); }
+        var src = fz_pic(w, h, 255, kind, k);
+        var own = (k > 0) && changes && (fz_below(5) == 0);
+        if (own) { src = rec; }                                                        # what the last call returned
+        if (src == 0) { return 0; }
+        var over = h264_encoder_over_level(e);
+        var len = 0;
+        var au = h264_encoder_encode(e, src, &len, &rec, &err);
+        var how = FZ_W_ENCODE;
+        if (after) { how = FZ_W_AFTER; }
+        if (fz_check(cfg, (au != 0) && (err == DR_OK) && (rec != 0), how) == 0) { return 0; }
+        var due = (k == 0) || force || ((decide & H264ENC_DECIDE_P) == 0) || ((keyint > 0) && (since >= keyint));
+        fz_check(cfg, h264_encoder_last_key(e) == due, FZ_W_KEY);
+        if (due) { since = 0; }
+        since = since + 1;
+        if (own) { fz_check(cfg, fz_same(src, last), FZ_W_SOURCE); }
+        store64(&Fz_Rec + (k * 8), fz_copy(rec));
+        var used = 0;
+        var at = 0;
+        var rc = DR_OK;
+        # (a push may stop at a picture ready for output: the rest goes in once it is taken)
+        while ((rc == DR_OK) && (at < len)) {
+            rc = h264_decoder_push_annexb(d, au + at, len - at, &used);
+            at = at + used;
+            var took = fz_taken(cfg, d, shown);
+            shown = shown + took;
+            if ((used == 0) && (took == 0)) { rc = DR_ERR_BOUNDS; }   # neither forward nor back
+        }
+        if ((rc == DR_OK) && ((whole == 0) || (k == (pics - 1)))) {
+            rc = h264_decoder_flush(d);
+            shown = shown + fz_taken(cfg, d, shown);
+        }
+        # each picture at its flush; without one in between, all of them by the last (C.4.5.3 may keep one back until
+        # the decoded picture buffer is full)
+        var all = (whole && (k < (pics - 1))) || (shown == (k + 1));
+        if (fz_check(cfg, (rc == DR_OK) && (at == len) && all, FZ_W_DECODE) == 0) { return 0; }
+        var q = h264_encoder_last_qp(e);
+        if (mode == H264ENC_RC_FIXED) {
+            fz_check(cfg, q == qp, FZ_W_QP);
+        } else {
+            fz_check(cfg, h264_encoder_over_level(e) == over, FZ_W_LEVEL);
+            fz_check(cfg, ((q >= qmin) && (q <= qmax)) || (due && (q == 51)), FZ_W_QP);
+            fz_count(56, h264_encoder_rc_recodes(e));
+        }
+        if (h264_encoder_last_bare(e)) {
+            bares = bares + 1;
+            if (due == 0) { fz_check(cfg, fz_same(rec, last), FZ_W_BARE); }
+        }
+        last = load64(&Fz_Rec + (k * 8));
+        store64(&Fz_Src + (k * 8), src);
+        store64(&Fz_Qp + (k * 8), q);
+        store64(&Fz_Force + (k * 8), force);
+        var keep = alloc(len);
+        dr_copy(keep, au, len);
+        store64(&Fz_Au + (k * 8), keep);
+        store64(&Fz_Len + (k * 8), len);
+        k = k + 1;
+    }
+    fz_count(48, bares);
+    if ((changes == 0) && (bares == 0)) {
+        var t = h264_encoder_new(0, decide, &err);
+        if (fz_check(cfg, t != 0, FZ_W_NEW) == 0) { return 0; }
+        fz_setup(cfg, t, seed, refs, keyint, fps, bps);
+        k = 0;
+        while (k < pics) {
+            h264_encoder_set_qp(t, load64(&Fz_Qp + (k * 8)));
+            if (load64(&Fz_Force + (k * 8))) { h264_encoder_force_key(t); }
+            var tl = 0;
+            var tau = h264_encoder_encode(t, load64(&Fz_Src + (k * 8)), &tl, 0, &err);
+            var same = (tau != 0) && (tl == load64(&Fz_Len + (k * 8)));
+            var i = 0;
+            while (same && (i < tl)) {
+                if (load8(tau + i) != load8(load64(&Fz_Au + (k * 8)) + i)) { same = 0; }
+                i = i + 1;
+            }
+            fz_check(cfg, same, FZ_W_TWIN);
+            k = k + 1;
+        }
+        fz_count(64, 1);
+    }
+    store64(Fz_Page, load64(Fz_Page) + 1);
+    return 0;
+}
+
+# arguments every encoder must refuse with DR_ERR_BOUNDS
+fn fz_refusals(): i64 {
+    var err = 0;
+    fz_check(9000, (h264_encoder_new(0 - 1, 63, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9001, (h264_encoder_new(52, 63, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9002, (h264_encoder_new(26, 0 - 1, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9003, (h264_encoder_new(26, 64, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    var len = 0;
+    var rec = 0;
+    var e = h264_encoder_new(26, 63, &err);
+    if (e == 0) { return 0; }
+    fz_check(9004, (h264_encoder_encode(e, 0, &len, &rec, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9005, (h264_encoder_encode(0, 0, &len, &rec, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9006, h264_encoder_set_rc(e, H264ENC_RC_VBR) == DR_ERR_BOUNDS, FZ_W_REFUSE);   # no target yet
+    fz_check(9007, h264_encoder_set_refs(e, 9) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    fz_check(9008, h264_encoder_set_frame_rate(e, 301, 1) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    fz_check(9009, h264_encoder_set_deblock(e, 1, 7, 0) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    fz_check(9010, h264_encoder_set_key_interval(e, 0 - 1) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    fz_check(9011, h264_encoder_set_frames_left(e, 0 - 1) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+    return 0;
+}
+
+fn fz_child(c0, c1): i64 {
+    var page = Fz_Page;
+    store64(page + 40, 0);
+    var pid = sys_fork();
+    if (pid < 0) { return 0 - 1; }
+    if (pid == 0) {
+        syscall(37, FZ_ALARM);   # alarm( ): SIGALRM ends a stuck child, and the parent reports it
+        var c = c0;
+        while (c < c1) {
+            if ((FZ_ONLY < 0) || (FZ_ONLY == c)) { fz_config(c); }
+            c = c + 1;
+        }
+        if (c0 == 0) { fz_refusals(); }
+        store64(page + 40, 1);
+        syscall(SYS_EXIT, 0);
+    }
+    var st = 0;
+    if (sys_waitpid(pid, &st, 0) != pid) { return 0 - 1; }
+    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0) || (load64(page + 40) != 1)) { return 0 - 1; }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_poison(1);
+    var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
+    assert(pg > 0, "a shared page");
+    if (pg <= 0) { return assert_summary(); }
+    Fz_Page = pg;
+    store64(Fz_Page + 24, 0 - 1);
+    test_group("random configurations: every access unit decodes to its reconstruction, refusals change nothing");
+    var died = 0 - 1;
+    var c = 0;
+    while (c < FZ_CONFIGS) {
+        if (fz_child(c, av1_min(c + FZ_BATCH, FZ_CONFIGS)) != 0) {
+            if (died < 0) { died = c; }
+        }
+        c = c + FZ_BATCH;
+    }
+    if (died >= 0) {
+        print("  a child died or hung in the batch from configuration ", 55);
+        print_num(died);
+        println(" (FZ_ONLY reproduces one)");
+    }
+    assert_eq(died, 0 - 1, "every batch of configurations came back (no crash, no hang)");
+    var first = load64(Fz_Page + 24);
+    if (first >= 0) {
+        print("  first failure: configuration ", 31);
+        print_num(first);
+        print(", check kind ", 13);
+        print_num(load64(Fz_Page + 32));
+        println("");
+    }
+    print("  ", 2);
+    print_num(load64(Fz_Page));
+    print(" configurations run, ", 21);
+    print_num(load64(Fz_Page + 8));
+    print(" checks made; ", 14);
+    print_num(load64(Fz_Page + 48));
+    print(" bare pictures, ", 16);
+    print_num(load64(Fz_Page + 56));
+    print(" attempts given up, ", 20);
+    print_num(load64(Fz_Page + 64));
+    println(" streams compared with their twins");
+    assert_eq(load64(Fz_Page + 16), 0, "every check held");
+    var want = FZ_CONFIGS;   # configurations to run: all, or the one FZ_ONLY names
+    if (FZ_ONLY >= 0) { want = 1; }
+    assert(load64(Fz_Page) == want, "every configuration ran to its end");
+    assert(load64(Fz_Page + 8) > (want * 20), "the configurations made their checks");
+    if (FZ_ONLY < 0) {
+        assert(load64(Fz_Page + 48) > 20, "bare pictures among them");
+        assert(load64(Fz_Page + 56) > 40, "attempts given up");
+        assert(load64(Fz_Page + 64) > 80, "and streams compared with their twins");
+    }
+    return assert_summary();
+}

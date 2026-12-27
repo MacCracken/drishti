@@ -35,6 +35,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and the level's limits hold by Annex C's own times in exact fractions, for its VCL and its NAL conformance. A false
   encoder with a buffer 30% too large, MinCR's limit ten times too high, no limit at all, or QPs one off is refused.
 - `tests/h264_rate.tcyr`, 255 assertions; 76 faults planted in the new code, all seen.
+- **`make conformance-h264` has a `matrix` section** (0.9.7 bite 3): twelve widths by eight heights, from 2x2 to 354x290, on
+  and off whole macroblocks and one macroblock wide or high, each of the 96 with settings of its own: decisions, one to
+  eight references, key frames at an interval or forced, the QP and its step, the loop filter, the frame rate, and in
+  every fourth a target in one of the three modes. Each is decoded to the encoder's reconstruction by ffmpeg, drishti and
+  (but for the streams of level 6, which it does not take) openh264.
+- **`tests/h264_enc.fcyr` fuzzes the encoder**, as `tests/av1_enc.fcyr` does AV1's: 320 random configurations in `make
+  fuzz`, the settings changed and refused calls made between pictures. Every access unit must decode in drishti's decoder
+  to the reconstruction, fed one at a time or as one stream; nothing may be over the level with a target set; a bare
+  picture is the last one again; and a stream left alone is what a second encoder makes at its QPs, byte for byte. 38,400
+  more configurations at other seeds, 1.85 million checks: no failure. Of 23 planted faults it sees 17; the others cost
+  quality or memory, which the suites and the gate hold.
 
 ### Fixed
 

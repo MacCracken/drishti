@@ -8,7 +8,7 @@ judges drishti against the JM reference decoder's output and syntax traces (the
 JVT conformance vectors of ITU-T H.264.1), and against ffmpeg and openh264 where
 both agree (streams x264 and openh264 encode here).
 
-ELEVEN SECTIONS (refs: see REFS_PORT below):
+TWELVE SECTIONS (refs: see REFS_PORT below):
   trace    every vector whose zip carries a syntax trace with header elements:
            drishti's trace mode (every SPS / PPS / slice header element it reads)
            against the trace, element by element, name and value; and where the
@@ -49,6 +49,8 @@ ELEVEN SECTIONS (refs: see REFS_PORT below):
   rate     its rate control (0.9.7): streams with a target, judged as enc's are
            and then held to it: every QP is the replayed controller's, the bits
            meet the target and the level's limits: see RATE_CASES.
+  matrix   its pictures from 2 x 2 samples to 354 x 290 (0.9.7), each size with
+           settings of its own, judged as enc's and rate's are: see MATRIX_W.
   bd       its compression (0.9.5): eleven BD-rates against openh264's encoder, of
            real footage and testsrc2, measured here and held to pinned figures: see
            BD_CASES.
@@ -81,7 +83,7 @@ printed INCOMPLETE).
 
 ENVIRONMENT:
   H264_CONF_ONLY      a regex: run only the cases whose name matches
-  H264_CONF_SECTIONS  comma list of trace,fftrace,refs,rewrite,decode,memory,gen,enc,rate,bd,invalid (default all)
+  H264_CONF_SECTIONS  comma list of trace,fftrace,refs,rewrite,decode,memory,gen,enc,rate,matrix,bd,invalid (default all)
   H264_CONF_JOBS      parallel cases (default: the CPU count)
   H264_CONF_MEMORY    all: the memory section over every in-scope vector
   H264_CONF_VECTORS   where the JVT zips are cached (default build/h264-vectors)
@@ -111,7 +113,7 @@ ENC_PROG = os.path.join(ROOT, 'build', 'drishti-h264-enc')
 MANIFEST = os.path.join(ROOT, 'tests', 'h264', 'jvt.tsv')
 JVT_BASE = os.environ.get('H264_CONF_JVT_BASE', 'https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance')
 ONLY = re.compile(os.environ.get('H264_CONF_ONLY', ''))
-ALL_SECTIONS = ('trace', 'fftrace', 'refs', 'rewrite', 'decode', 'memory', 'gen', 'enc', 'rate', 'bd', 'invalid')
+ALL_SECTIONS = ('trace', 'fftrace', 'refs', 'rewrite', 'decode', 'memory', 'gen', 'enc', 'rate', 'matrix', 'bd', 'invalid')
 SECTIONS = set(os.environ.get('H264_CONF_SECTIONS', ','.join(ALL_SECTIONS)).split(','))
 JOBS = int(os.environ.get('H264_CONF_JOBS', str(os.cpu_count() or 4)))
 KEEP = os.environ.get('H264_CONF_KEEP') == '1'
@@ -121,7 +123,7 @@ MEMORY_YUV = 1 << 62 if os.environ.get('H264_CONF_MEMORY') == 'all' else 5702400
 ALLOW_SKIP = os.environ.get('H264_CONF_ALLOW_SKIP') == '1'
 # The cases each section has, run whole: a case that quietly stops existing (a vector whose check returns nothing) would
 # otherwise leave a run that still says "0 REGRESSED" (the 0.9.3 cut's review). Change a number here with the case.
-CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'rewrite': 206, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 57, 'enc': 97, 'rate': 18, 'bd': 11,
+CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'rewrite': 206, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 57, 'enc': 97, 'rate': 18, 'matrix': 96, 'bd': 11,
          'invalid': 13}
 TIMEOUT = 900   # seconds per drishti run
 
@@ -2302,6 +2304,21 @@ def run_bounded(cmd, cwd, most):
                           preexec_fn=bound)
 
 
+def ffmpeg_complaints(said):
+    """What ffmpeg says at -v warning of a stream it decodes to raw pictures, but for two warnings about its own output, not
+    the stream: the raw encoder's of a bitrate a few samples a second make, and the raw muxer's of timestamps two pictures
+    share in its time base at 120 pictures a second and more."""
+    out, own = [], False
+    for line in said.strip().splitlines():
+        if re.match(r'\s*Last message repeated \d+ times', line) and own:
+            continue
+        own = re.match(r'\[vost#0:0/rawvideo @ \w+\] \[enc:rawvideo @ \w+\] The bitrate parameter is set too low\.', line) or re.match(
+            r'\[rawvideo @ \w+\] Application provided invalid, non monotonically increasing dts to muxer in stream 0: ', line)
+        if not own:
+            out.append(line)
+    return '\n'.join(out)
+
+
 def load_port():
     """scripts/refs/h264_enc_ref.py, the second encoder."""
     spec = importlib.util.spec_from_file_location('h264_enc_ref', os.path.join(ROOT, 'scripts', 'refs', 'h264_enc_ref.py'))
@@ -2318,7 +2335,7 @@ def load_port():
 #   * the same pictures coded at those QPs, with no target, give the same bytes: nothing of an attempt given up is left in
 #     the stream (a stream with a bare picture has no such twin);
 #   * the level's limits on bits hold, by hrd_rules: the spec's times in exact fractions, not the encoder's bucket;
-#   * H264ENC_RC_CBR's buffer never runs dry; H264ENC_RC_CQ codes nothing below its floor; no QP leaves the range;
+#   * H264ENC_RC_CBR's buffer never runs dry, but at a key frame at the highest QP and the bare pictures that pay for it; H264ENC_RC_CQ codes nothing below its floor; no QP leaves the range;
 #   * the target is met within the case's own limit, or, where the case says it is out of reach, the QP says so;
 #   * the case does what it is there for (`want`: recode, bare, grey, a scene of each).
 # ( name, source, w, h, frames, qp, decide, more, want as an enc case's, how far the bits may be from the target in %, what
@@ -2461,6 +2478,49 @@ def hrd_rules(stream, level, mbs, num, den):
     return None
 
 
+# ---------------------------------------------------------------------------
+# The geometry matrix (0.9.7): twelve widths by eight heights, from 2 samples to past CIF, on and off whole macroblocks and
+# one macroblock wide or high, every one with settings of its own: which decisions, how many references, key frames at an
+# interval or forced, the QP and its step, the loop filter, the frame rate, and in every fourth rate control in one of its
+# modes. The draws are fixed by the seed; each setting meets every width and every height. A case is judged as enc's and
+# rate's are, but for a pinned quality.
+# ---------------------------------------------------------------------------
+MATRIX_W = (2, 4, 14, 16, 18, 30, 32, 34, 62, 98, 130, 354)
+MATRIX_H = (2, 6, 16, 18, 48, 50, 66, 290)
+MATRIX_SOURCES = ('testsrc2=size=400x320:rate=30,crop=%d:%d:20:12', 'mandelbrot=size=400x320:rate=30:start_scale=0.4,'
+                  'format=yuv420p,crop=%d:%d:22:14', "nullsrc=size=%dx%d:rate=30,format=yuv420p,geq=lum='random(1)*256':"
+                  "cb='random(2)*256':cr='random(3)*256'", 'cut:CI1_FT_B 100 0 0', 'cut:HCBP2_HHI_A 60 0 0')
+
+
+def matrix_cases():
+    out = []
+    rng = random.Random(907)
+    for i, w in enumerate(MATRIX_W):
+        for j, h in enumerate(MATRIX_H):
+            n = i * len(MATRIX_H) + j
+            source = MATRIX_SOURCES[(i + j) % 5]
+            if source.startswith('cut:') and (w > 352 or h > 288):
+                source = MATRIX_SOURCES[0]
+            decide = (63, 63, 15, 7, 31, 8, 24, 0, 63, 62, 57)[n % 11]
+            frames, refs = 3 + rng.randrange(4), (1, 1, 2, 3, 4, 8)[(i + 2 * j) % 6]
+            keyint, force = (0, 0, 2, 3)[(2 * i + j) % 4], (0, 0, 2)[(i + j) % 3]
+            on, a, b = ((1, 0, 0), (1, 0, 0), (0, 0, 0), (1, 6, 6), (1, -6, -6), (1, 3, -5))[(3 * i + j) % 6]
+            num, den = ((0, 1), (25, 1), (30000, 1001), (60, 1), (120, 1), (240, 1), (1, 5))[(i + 3 * j) % 7]
+            qp, step = rng.randrange(52), (0, 0, 5, 11)[rng.randrange(4)]
+            opts = [num, den, on, a, b, keyint, force if force < frames else 0, refs, step]
+            name = 'm-%dx%d' % (w, h)
+            if (i + j) % 4 == 3 and num:
+                # a target of between a fiftieth and three bits a sample
+                bps = max(300, int(w * h * num / den * math.exp(rng.uniform(math.log(0.02), math.log(3)))))
+                mode = (RC_VBR, RC_CBR, RC_CQ)[rng.randrange(3)]
+                opts[8] = opts[6] = 0
+                opts += [mode, bps] + ([rng.choice((100, 500, 3000))] * 2 if mode == RC_CBR else [0, 0]) + [0, 51, rng.randrange(2)]
+                out.append((rate_case, ((name, source, w, h, frames, qp, decide, ' '.join(map(str, opts)), '', None, ''),)))
+            else:
+                out.append((enc_case, ((name, source, w, h, frames, qp, decide, ' '.join(map(str, opts)), ''),)))
+    return out
+
+
 def rate_case(c):
     name, source, w, h, frames, qp, decide, more, want, most, must = c
     if not ONLY.search(name):
@@ -2500,7 +2560,8 @@ def rate_case(c):
             full, size = bps * buf[1] // 1000, bps * buf[0] // 1000
             for k, b in enumerate(bits):
                 lowest = full - b if lowest is None else min(lowest, full - b)
-                if b > full:
+                # (but by a key frame no QP makes small enough, and a bare picture while the channel makes that up)
+                if b > full and not (k in keys and qps[k] == qmax) and k not in bares:
                     return qps, 'picture %d takes %d bits of the %d in the buffer' % (k, b, full), ''
                 full = min(full - b + bps * den // num, size)
         miss = 100.0 * (sum(bits) * num / den / frames / bps - 1)
@@ -2549,7 +2610,8 @@ ENC_MEMORY = {
 def enc_case(c, rated=None):
     """One stream of drishti's encoder, judged as the section's header says; rated: a rate-controlled one's judge
     (rate_case), asked for its QPs and for what else is wrong with it."""
-    sec = 'rate' if rated else 'enc'
+    name = c[0]
+    sec = 'matrix' if name.startswith('m-') else 'rate' if rated else 'enc'
     name, source, w, h, frames, qp, decide, more, want = c
     if not ONLY.search(name):
         return None
@@ -2609,8 +2671,9 @@ def enc_case(c, rated=None):
         r = subprocess.run(['ffmpeg', '-v', 'warning', '-threads', '1', '-err_detect', 'explode', '-xerror', '-i', out, '-f',
                             'rawvideo', '-pix_fmt', 'yuv420p', '-fps_mode', 'passthrough', '-'], capture_output=True,
                            stdin=subprocess.DEVNULL, timeout=300)
-        if r.returncode != 0 or r.stderr.strip():
-            return (sec, name, 'REGRESSED', 'ffmpeg complains: %s' % r.stderr.decode('latin-1').strip()[:200])
+        told = ffmpeg_complaints(r.stderr.decode('latin-1'))
+        if r.returncode != 0 or told:
+            return (sec, name, 'REGRESSED', 'ffmpeg complains (exit %d): %s' % (r.returncode, told[:200]))
         if r.stdout != rec:
             return (sec, name, 'REGRESSED', 'ffmpeg decodes other pictures than the reconstruction (%d / %d bytes)' % (
                 len(r.stdout), len(rec)))
@@ -2727,10 +2790,10 @@ def enc_case(c, rated=None):
         if err != [sse_y, sse_u, sse_v]:
             return (sec, name, 'REGRESSED', 'the encoder says its squared errors are %s; they are %s' % (
                 [sse_y, sse_u, sse_v], err))
-        if name not in ENC_QUALITY:
+        if name not in ENC_QUALITY and sec != 'matrix':
             return (sec, name, 'REGRESSED', 'cannot judge: no pinned quality (%d bytes, %.2f dB, %.2f dB)' % (
                 nbytes, psnr, cpsnr))
-        pb, py, pc = ENC_QUALITY[name]
+        pb, py, pc = ENC_QUALITY.get(name, (nbytes, psnr, cpsnr))   # (the matrix asks for no quality)
         if nbytes > pb * 1.03 or psnr < py - 0.2 or cpsnr < pc - 0.2:
             return (sec, name, 'REGRESSED', '%d bytes, luma %.2f dB, chroma %.2f dB; it was %d, %.2f, %.2f' % (
                 nbytes, psnr, cpsnr, pb, py, pc))
@@ -3127,6 +3190,7 @@ def run_job(i):
     except Exception as ex:   # noqa: BLE001 — the harness reports, never hides, a broken case
         name = args[0] if isinstance(args[0], str) else args[0].name if hasattr(args[0], 'name') else args[0][0]
         sec = {enc_case: 'enc', rate_case: 'rate', port_case: 'enc', bd_case: 'bd', gen_case: 'gen', invalid_case: 'invalid'}.get(fn) or args[1]
+        sec = 'matrix' if name.startswith('m-') else sec
         return (sec, name, 'REGRESSED', 'cannot judge: %s: %s' % (type(ex).__name__, ex))
 
 
@@ -3148,7 +3212,7 @@ def main():
             jobs += [(jvt_case, (v, sec)) for v in vecs]
     if 'gen' in SECTIONS:
         jobs += [(gen_case, (c,)) for c in GEN_CASES]
-    if SECTIONS & {'enc', 'rate', 'bd'}:
+    if SECTIONS & {'enc', 'rate', 'matrix', 'bd'}:
         b = subprocess.run(['cyrius', 'build', 'programs/h264-enc.cyr', ENC_PROG], capture_output=True, text=True)
         if b.returncode != 0:
             print('h264 conformance: encode driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
@@ -3157,6 +3221,8 @@ def main():
         jobs += [(bd_case, c) for c in BD_CASES]   # (first: the longest cases)
     if 'rate' in SECTIONS:
         jobs += [(rate_case, (c,)) for c in RATE_CASES]
+    if 'matrix' in SECTIONS:
+        jobs += matrix_cases()
     if 'enc' in SECTIONS:
         jobs += [(enc_case, (c,)) for c in ENC_CASES] + [(port_case, c) for c in PORT_CASES]
         jobs += [(port_case, (name, vec, k, x, y, qp, step, 3, 64, 48, refs, dq, db))
