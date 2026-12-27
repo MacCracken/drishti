@@ -149,3 +149,13 @@ by 5.35%, now 2.50%. `rc_ref.py --replay` replays both.
 - **A second adaptive parameter (the slope).** Too noisy to track from one measurement a frame.
 - **Repaying debt over a minimum span** (not the clip's rest). On 64 pictures it cut the end spike at a cost of up to
   2% in rate. On 17 pictures it cost 12%.
+
+## Amendment (0.9.7): the controller is every family's
+
+H.264's encoder needed the same thing AV1's had: a one-pass plan with no lookahead over a model of its own rate curves.
+Its curves were measured (five clips, eighteen QPs, three decide levels) and the quadratic fits them too, with other
+coefficients. So the controller moved to the core as `src/rc.cyr` (`dr_rc_*`, where this record says `av1_rc_*`), instead
+of being written a second time. What differs is data: the log2 step of each quantizer index, the model's constants and the
+step an inter frame may take (`dr_rc_set_step`, `dr_rc_set_model`). AV1's stay in `src/av1_rc.cyr`, whose functions with a
+bit depth bind them. ADR 0001 keeps the entropy coders apart because their overlap was never proved; here it was the
+whole of the code.

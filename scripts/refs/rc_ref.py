@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""rc_ref.py — drishti's RATE CONTROLLER (0.8.10 bite 3), transcribed from its design (src/av1_rc.cyr's header,
+"""rc_ref.py — drishti's RATE CONTROLLER (0.8.10 bite 3), transcribed from its design (src/rc.cyr's header,
 docs/adr/0004): every known answer tests/av1_enc_rc.tcyr asserts for it, and the per-frame qindex `make conformance`
 holds a rate-controlled stream's headers to (--replay).
 
 The spec defines no encoder decision, and no implementation's controller is ported whole (ADR 0004 says what is
 taken from libaom's and from rav1e's). What makes this file a check and not a copy:
-  * the FIXED POINT is checked against floating point here: av1_rc_log2 never above log2 and short of it by less
+  * the FIXED POINT is checked against floating point here: dr_rc_log2 never above log2 and short of it by less
     than 1.001 units of the last place,
-    av1_rc_exp2 within its integer rounding of 2^y, its sixteen factors derived to 60 digits;
+    dr_rc_exp2 within its integer rounding of 2^y, its sixteen factors derived to 60 digits;
   * the controller is the design written out again, apart from the Cyrius: it is integer-only too, so the two agree
     exactly or not at all — and --replay reruns it over a stream's own frame sizes, so the qindex of every frame of a
     stream drishti coded is predicted from the sizes alone.
@@ -46,7 +46,7 @@ EXP2_K = exp2_factors()
 
 
 def log2_q16(x):
-    """av1_rc_log2: 0 for x < 1; else the top bit's index n, and sixteen fraction bits by squaring the Q30 mantissa,
+    """dr_rc_log2: 0 for x < 1; else the top bit's index n, and sixteen fraction bits by squaring the Q30 mantissa,
     each product truncated."""
     if x < 1:
         return 0
@@ -62,7 +62,7 @@ def log2_q16(x):
 
 
 def exp2_q16(y):
-    """av1_rc_exp2: round(2^(y / 65536)); 0 below -1.0; y held below 61.0."""
+    """dr_rc_exp2: round(2^(y / 65536)); 0 below -1.0; y held below 61.0."""
     if y >= (61 << 16):
         y = (61 << 16) - 1
     if y < -65536:
@@ -250,8 +250,8 @@ def model_fit(ac):
 
 def follower_params(delay):
     """rav1e's iir_bessel2_get_parameters (src/rate.rs): (c0, c1, g), Q24. Transcribed from rav1e (BSD 2-Clause,
-    Copyright (c) 2017-2023, the rav1e contributors; the license's full text is in src/av1_rc.cyr above
-    av1_rc_tan)."""
+    Copyright (c) 2017-2023, the rav1e contributors; the license's full text is in src/rc.cyr above
+    dr_rc_tan)."""
     alpha = (1 << 24) // delay
     i = min((alpha * 36) >> 24, 16)
     t0, t1 = TAN[i], TAN[i + 1]
@@ -280,7 +280,7 @@ class Controller:
         self.npix = w * h
         self.bpt = bps * fps_den // fps_num
         assert self.bpt >= 1
-        assert self.bpt <= 2**40                          # av1_rc_set_target refuses more (0.8.12: AV1RC_BPT_MAX)
+        assert self.bpt <= 2**40                          # dr_rc_set_target refuses more (0.8.12: DRRC_BPT_MAX)
         self.fpsn, self.fpsd = fps_num, fps_den
         self.qmin, self.qmax = qmin, qmax
         self.left = left
@@ -431,7 +431,7 @@ class Controller:
             self.S[INTER] = s
         self.n[t] = n + 1
         self.off += self.bpt - bits
-        self.off = max(-2**60, min(2**60, self.off))      # held within +-AV1RC_OFF_MAX (0.8.12), so the budget cannot wrap
+        self.off = max(-2**60, min(2**60, self.off))      # held within +-DRRC_OFF_MAX (0.8.12), so the budget cannot wrap
         if self.mode == CBR:
             self.off = min(self.off, self.buf_bits() - self.init_bits())
         if self.left > 0:
@@ -653,7 +653,7 @@ def replay(ac, args):
         t = types[k]
         # bite 6: a key frame nothing scheduled (not the first, not the interval's) is a scene cut the encoder coded as
         # an inter frame first: to the controller the inter frame it chose for — picked, recoded and learned as one —
-        # with the interval counted from it (av1_rc_key_restart)
+        # with the interval counted from it (dr_rc_key_restart)
         scheduled = k == 0 or (keyint > 0 and k - last_key >= keyint)
         cut = t == KEY and not scheduled
         if t == KEY:

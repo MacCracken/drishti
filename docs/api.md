@@ -238,5 +238,5 @@ rav1e at its default speed and is within a few percent of `aomenc --good`, at 55
 | the streaming decoder, its memory | `src/av1_dpb.cyr` (MEMORY), ADR 0002 |
 | large-scale tile | `src/av1_lst.cyr` |
 | the encoder, its decisions, rate control, key frames, memory | `src/av1_enc.cyr` (the header and THE ENCODER), ADR 0003, 0004, 0005 |
-| the rate controller | `src/av1_rc.cyr` |
+| the rate controller, shared by the families; AV1's steps and model | `src/rc.cyr`; `src/av1_rc.cyr` |
 | global motion | `src/av1_enc_gm.cyr`, ADR 0006 |

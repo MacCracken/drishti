@@ -88,7 +88,7 @@ FAST-9's score search and its non-maximum suppression are adapted.
 
 ## rav1e — rate control
 
-Copyright (c) 2017-2023, the rav1e contributors. BSD 2-Clause License, its full text kept in `src/av1_rc.cyr`, where
+Copyright (c) 2017-2023, the rav1e contributors. BSD 2-Clause License, its full text kept in `src/rc.cyr`, where
 rav1e's second-order Bessel follower (`src/rate.rs` `IIRBessel2`) is adapted; `scripts/refs/rc_ref.py` transcribes it
 too. The rate controller's design also
 follows rav1e's reservoir plan ([ADR 0004](docs/adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md)).

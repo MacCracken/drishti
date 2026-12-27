@@ -4,6 +4,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The rate controller is the core's, `src/rc.cyr`** (0.9.7 bite 1), for every family that encodes: `dr_rc_*`, once
+  `av1_rc_*`. A family gives it the steps of its quantizer indices and a model fitted to its own rate curves;
+  `src/av1_rc.cyr` keeps AV1's, and libaom's qindex ladder. No AV1 stream changes: the suite's 1,885 assertions hold with
+  the answers they had, and 32 rate-controlled encodes (VBR, CBR through two buffers, CQ, 8 and 10 bits, with and without a
+  key frame interval) equal the last build's byte for byte.
+
 ## [0.9.6] - 2026-12-26
 
 **drishti works inside a caller's allocation scope, on cyrius 6.7.24.** A program may send every `alloc()` to an allocator
