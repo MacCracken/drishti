@@ -1,13 +1,12 @@
-# drishti — the AV1 API
+# drishti — the API
 
-This is drishti's public AV1 surface as of 0.8.12: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode
-AV1 and to encode it. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source comment
-on each one is the full contract, and this page points at it.
+This is drishti's public surface as of 0.9.7: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
+and H.264 and to encode them. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source
+comment on each one is the full contract, and this page points at it.
 
-Nothing here covers the other families. H.264 decodes since 0.9.3 (`h264_decoder_*`: the header of `src/h264_dec.cyr`
-is its contract until this page takes it in, at the arc's close) and encodes since 0.9.4 (P pictures since 0.9.5)
-(`h264_encoder_*`: `src/h264_enc.cyr`); H.265, VP8 and VP9 are later arcs (0.10.x, 0.11.x)
-whose parsers alone exist.
+H.265, VP8 and VP9 are later arcs (0.10.x, 0.11.x) whose parsers alone exist. What follows is shared by both families
+unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
+[encoder](#encoding-av1-srcav1_enccyr), and [H.264's](#decoding-h264-srch264_deccyr) [two](#encoding-h264-srch264_enccyr).
 
 ## Conventions
 
@@ -24,17 +23,17 @@ whose parsers alone exist.
   | `DR_OK` | 0 | |
   | `DR_ERR_TRUNCATED` | 1 | the input ends before a field or payload completes |
   | `DR_ERR_BOUNDS` | 2 | a bad argument, or a field outside its range |
-  | `DR_ERR_FORBIDDEN_BIT` | 3 | a forbidden or reserved bit set (an OBU header's `obu_forbidden_bit`) |
+  | `DR_ERR_FORBIDDEN_BIT` | 3 | a forbidden or reserved bit set (an OBU header's `obu_forbidden_bit`, a NAL unit's `forbidden_zero_bit`) |
   | `DR_ERR_BAD_LEB128` | 4 | a leb128 longer than 8 bytes or past 32 bits (4.10.5) |
-  | `DR_ERR_BAD_VLC` | 5 | a malformed variable-length code (a uvlc overflow) |
-  | `DR_ERR_BAD_HEADER` | 6 | a malformed container or OBU header: magic, sizes, ordering |
+  | `DR_ERR_BAD_VLC` | 5 | a malformed variable-length code (a uvlc or Exp-Golomb overflow, no such codeword) |
+  | `DR_ERR_BAD_HEADER` | 6 | a malformed container, OBU or NAL unit header: magic, sizes, ordering |
   | `DR_ERR_UNSUPPORTED` | 7 | a valid stream using something outside drishti's scope |
   | `DR_ERR_OVERSIZE` | 8 | a size past a sanity cap (a decompression bomb) |
   | `DR_ERR_OOM` | 9 | an allocation failed |
   | `DR_ERR_OTHER` | 99 | anything else |
 
-  Each family has its own band of codes for errors that only it reports (`AV1_ERR_*` for AV1); the bands are listed
-  in `src/drishti.cyr`.
+  Each family has its own band of codes for errors that only it reports (`AV1_ERR_*`, `H264_ERR_*`); the bands are
+  listed in `src/drishti.cyr`.
 - **Hostile input.** Every byte of a stream is checked before it is used. A stream that lies about a size, is
   truncated, or declares a huge frame is refused with an error, and never read out of bounds, crashed on or looped
   on. `make conformance` decodes libaom's invalid-stream corpus unit for unit as libaom does (one stream, where libaom
@@ -43,7 +42,8 @@ whose parsers alone exist.
   `AV1_ERR_BAD_FRAME`: an inter frame whose reference slots hold no frame, or a frame of another bit depth or chroma
   format; mismatched frame ids; a `show_existing_frame` of a frame that is not showable (0.8.12). Where the two
   decoders disagree, drishti decodes as dav1d does: a golomb prefix longer than 20 bits, a motion vector of 1 << 14,
-  a frame larger than the sequence's maximum.
+  a frame larger than the sequence's maximum. For H.264 `make conformance-h264` holds 520 mutated streams to ffmpeg told
+  to stop at any error. Neither decoder conceals: a damaged picture is an error, not a guess.
 - **Threads.** None, and not thread-safe: besides its tables, drishti keeps process-wide state (the arena and frame
   pool the current call allocates from, the encoder's trace counters), so every call into drishti comes from one
   thread at a time. Instances on that thread interleave freely: each decoder and encoder call switches to its own
@@ -106,7 +106,7 @@ temporal unit) behind a 12-byte header.
 
 The frame count in an IVF header is advisory: the reader reads to the end of the buffer.
 
-## Decoding (`src/av1_dpb.cyr`)
+## Decoding AV1 (`src/av1_dpb.cyr`)
 
 ```
 var err = 0;
@@ -142,7 +142,7 @@ superres, scaled references, scalable streams at every operating point, and larg
 published libaom vectors, bit-exact against `aomdec` (`make conformance`). It is slow: on one thread it takes 36 to 40
 times dav1d's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
 
-## Encoding (`src/av1_enc.cyr`)
+## Encoding AV1 (`src/av1_enc.cyr`)
 
 ```
 var err = 0;
@@ -228,6 +228,116 @@ order (no hierarchical GOP, no lookahead). Deciding everything but intra block c
 rav1e at its default speed and is within a few percent of `aomenc --good`, at 550 to 1,400 times aomenc's CPU time
 ([`docs/benchmarks.md`](benchmarks.md)).
 
+## Decoding H.264 (`src/h264_dec.cyr`)
+
+```
+var err = 0;
+var dec = h264_decoder_new();
+var at = 0; var used = 0; var rc = DR_OK;
+while ((rc == DR_OK) && (at < len)) {              # buf[0..len): an Annex B byte stream, or any whole NAL units of one
+    rc = h264_decoder_push_annexb(dec, buf + at, len - at, &used);
+    at = at + used;                                # it stops where pictures are ready: take them, then go on
+    var pic = h264_decoder_output(dec);
+    while (pic != 0) { consume(pic); pic = h264_decoder_output(dec); }
+}
+h264_decoder_flush(dec);                           # the end of the stream: the last picture finishes, the waiting ones come
+var last = h264_decoder_output(dec);
+while (last != 0) { consume(last); last = h264_decoder_output(dec); }
+```
+
+| function | |
+|---|---|
+| `h264_decoder_new()` | a streaming decoder, or 0 when memory runs out |
+| `h264_decoder_push_annexb(dec, buf, len, &used)` | the NAL units of an Annex B buffer in order, until one leaves a picture ready or the buffer ends: `used` is how far it came, always a whole unit. A buffer ends on a unit's end: a unit cut in two is two damaged ones |
+| `h264_decoder_push(dec, nal, len)` | one NAL unit, its header byte first, no start code, emulation prevention bytes still in (an MP4 sample's units, their length fields taken off; its parameter sets pushed first the same way) |
+| `h264_decoder_output(dec)` | the next picture in output order, cropped, or 0. Valid until the next push, flush or reset |
+| `h264_decoder_output_poc(dec)` | its picture order count |
+| `h264_decoder_flush(dec)` | the stream ends here: the last picture is finished and every waiting one is ready. After it a new stream may be pushed |
+| `h264_decoder_reset(dec)` | a decoder as new, for a seek or after an error, keeping its memory and its size limit |
+| `h264_decoder_set_frame_size_limit(dec, samples)` | refuse a picture of more luma samples as coded, `DR_ERR_OVERSIZE` (0, the default: the standard's own limit, 139,264 macroblocks) |
+| `h264_decoder_err(dec)`, `h264_decoder_refusal(dec)`, `h264_refusal_name(r)` | the error that stopped it, and for `DR_ERR_UNSUPPORTED` which feature: a number and its name |
+
+**What it decodes** (0.9.3): progressive, 8-bit, 4:2:0 streams of Constrained Baseline, Main and High: I, P and B
+slices, CAVLC and CABAC, both transform sizes, scaling matrices, weighted prediction, long-term references. Every
+picture of the 102 JVT conformance streams within that is JM's, bit for bit. **What it refuses**, on purpose, with
+`DR_ERR_UNSUPPORTED` at the first slice that needs it, and a name: `interlaced`, `bit-depth` (above 8), `chroma-format`
+(anything but 4:2:0), `lossless`, `fmo`, `aso`, `redundant`, `sp-si`, `data-partition`. It goes by the feature, not by
+`profile_idc`. Of an MVC or SVC stream it decodes the base layer.
+
+**When a picture comes.** In output order, by the standard's bumping (C.4.5.3): a picture is finished when the next one's
+first slice arrives, and comes out once the decoded picture buffer is full, or at a flush. So after n access units the
+first n - 1 - `max_dec_frame_buffering` pictures are out (n - 2 with one reference), whatever `max_num_reorder_frames`
+says. `h264_decoder_flush` after each access unit gives each picture at once and keeps the references: right for a stream
+without reordering, such as drishti's own encoder's, and for no other.
+
+**Errors stay.** A unit that fails or is refused stops the decoder: every later push returns the same code. A flush then
+gives the pictures proven to come before the stop, and `h264_decoder_reset` begins again. A caller that never takes its
+pictures is stopped with `DR_ERR_OVERSIZE` when 64 are ready (sooner for the largest). Memory settles with the picture
+size (the MEMORY paragraph of `src/h264_dec.cyr`). A hostile stream of a few hundred bytes may ask for the standard's
+largest pictures: set a limit where that matters.
+
+## Encoding H.264 (`src/h264_enc.cyr`)
+
+```
+var err = 0;
+var enc = h264_encoder_new(26, H264ENC_DECIDE_ALL, &err);     # QP 26, every decision
+h264_encoder_set_frame_rate(enc, 30, 1);                       # before the first picture
+h264_encoder_set_key_interval(enc, 120);
+h264_encoder_set_bitrate(enc, 2000000);                        # a target: leave both lines out for a fixed QP
+h264_encoder_set_rc(enc, H264ENC_RC_VBR);
+var k = 0;
+while (k < count) {
+    var au_len = 0; var recon = 0;
+    var au = h264_encoder_encode(enc, pictures[k], &au_len, &recon, &err);
+    if (au == 0) { break; }                                    # err says why; a failure while coding is sticky
+    write_access_unit(au, au_len);                             # au and recon are valid until the next call
+    k = k + 1;
+}
+```
+
+`h264_encoder_new(qp, decide, &err)`: `qp` is 0..51, `decide` what the encoder weighs, by rate and distortion, bits of:
+
+| bit | decision |
+|---|---|
+| `H264ENC_DECIDE_I16` 1, `_I4` 2, `_CHROMA` 4 | the Intra_16x16 mode; Intra_4x4 with each block's mode; the chroma mode |
+| `H264ENC_DECIDE_P` 8 | P pictures between the key frames: skip, or a motion search to quarter samples over whole macroblocks. Without it every picture is a key frame |
+| `H264ENC_DECIDE_PART` 16, `_SUB` 32 | 16x8, 8x16 and 8x8 partitions (needs 8), and those cut to 4x4 (needs 16) |
+
+0 decides nothing: the plainest intra stream. **`H264ENC_DECIDE_ALL` (63) decides everything**, and takes about five times
+the time of 8.
+
+`h264_encoder_encode(enc, src, &len, &recon, &err)` codes the next picture: 8-bit, 4:2:0, both sides even, every one the
+size of the first. It returns the access unit, Annex B, a key frame's with its SPS and PPS in front, and at `*recon`
+(pass 0 when it is not wanted) the picture any conforming decoder shows for it. `src` may be the last call's `recon`.
+
+| function | |
+|---|---|
+| `h264_encoder_set_frame_rate(enc, num, den)` | pictures a second, at most 300: the level is chosen for it, the VUI says it, a target is counted by it. Before the first picture; 30 for the level and a target when never called |
+| `h264_encoder_set_refs(enc, n)` | reference pictures, 1 (the default) to 8, each searched. Before the first picture |
+| `h264_encoder_set_qp(enc, qp)`, `h264_encoder_set_deblock(enc, on, alpha, beta)` | from the next picture on: the QP, and the loop filter with its two offsets (-6..6) |
+| `h264_encoder_set_key_interval(enc, n)`, `h264_encoder_force_key(enc)`, `h264_encoder_last_key(enc)` | key frames, as AV1's: an interval (0, none after the first), one forced, and whether the last picture was one |
+| `h264_encoder_set_bitrate(enc, bps)`, `h264_encoder_set_rc(enc, mode)` | rate control (0.9.7): a target of 300 bits to 800 Mb/s a second, then the mode: `H264ENC_RC_FIXED` (the default), `_VBR` (the target over the clip), `_CBR` (through a buffer), `_CQ` (the target, never below the encoder's QP) |
+| `h264_encoder_set_qp_range(enc, qmin, qmax)`, `h264_encoder_set_frames_left(enc, n)`, `h264_encoder_set_buffer(enc, size_ms, initial_ms)` | the QPs it may choose; how many pictures are to come, told once (it counts down itself), which makes a short clip meet its target; CBR's buffer (6000 and 4000 until set) |
+| `h264_encoder_level(enc)`, `h264_encoder_last_qp(enc)`, `h264_encoder_mbs(enc, k)`, `h264_encoder_count(enc)`, `h264_encoder_err(enc)` | the stream's `level_idc`; the last picture's QP and its macroblocks by kind; the pictures coded; the sticky error |
+| `h264_encoder_over_level(enc)`, `h264_encoder_last_bare(enc)` | the pictures that took more bits than the level allows; whether the last one was coded with nothing in it (below) |
+| `h264_encoder_rc_trial(...)`, `h264_encoder_rc_recodes(enc)`, `h264_encoder_rc_recode(...)` | what rate control tried that no stream shows |
+
+**The stream** is Constrained Baseline: one CAVLC slice a picture, every picture a reference, output in coding order.
+`level_idc` is the lowest that holds the picture size, the frame rate, the references and the target. ffmpeg, openh264 and
+drishti decode it to the reconstruction, sample for sample (`make conformance-h264`; openh264 takes no level 6).
+
+**The level's limits on bits** (A.3.1: MaxBR, MaxCPB, MinCR) hold whenever a target is set. A picture that would break one
+is coded again at a higher QP, and one that still would at the highest is coded *bare*: a P picture as the one before it
+again, a key frame grey. `_CBR` treats its own buffer the same way for P pictures, and keeps a key frame that does not
+fit. At a fixed QP nothing is promised: `h264_encoder_over_level` says how many pictures broke a limit. The stream
+carries no HRD parameters or SEI messages.
+
+**What it does not do**: B pictures, CABAC and the 8x8 transform (Constrained Baseline has none), scene cuts of its own (a
+new scene is a P picture of Intra macroblocks until `h264_encoder_force_key`), lookahead, a QP for each macroblock,
+several slices or threads. Refused calls leave the encoder as it was, `DR_ERR_BOUNDS`; a picture no level holds is
+`DR_ERR_OVERSIZE`; a failure while a picture is coded is sticky. At equal quality it needs about a quarter fewer bits than
+openh264's encoder and 4% to 12% fewer than x264 at `medium`, at 75 times x264's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
+
 ## Where the contracts live
 
 | topic | file |
@@ -240,3 +350,7 @@ rav1e at its default speed and is within a few percent of `aomenc --good`, at 55
 | the encoder, its decisions, rate control, key frames, memory | `src/av1_enc.cyr` (the header and THE ENCODER), ADR 0003, 0004, 0005 |
 | the rate controller, shared by the families; AV1's steps and model | `src/rc.cyr`; `src/av1_rc.cyr` |
 | global motion | `src/av1_enc_gm.cyr`, ADR 0006 |
+| H.264's decoder: scope, output, memory | `src/h264_dec.cyr`; `src/h264_dpb.cyr` (references, output order) |
+| H.264's encoder: what a stream may not hold, the costs, the stream, memory | `src/h264_enc.cyr`; `src/h264_enc_p.cyr`, `src/h264_me.cyr` (P pictures, the search) |
+| H.264's rate control and the level's limits on bits | `src/h264_rate.cyr`, ADR 0004 |
+| the parsers and writers of H.264's NAL units, parameter sets and slice headers | `src/h264_nal.cyr`, `src/h264_ps.cyr`, `src/h264_slice.cyr`, `src/h264_hdrw.cyr` |

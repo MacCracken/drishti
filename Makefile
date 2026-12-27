@@ -9,6 +9,7 @@
 #   make build          — build and run programs/smoke.cyr, a consumer of dist/drishti.cyr
 #   make bench          — run tests/*.bcyr benchmarks
 #   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
+#   make bench-h264     — drishti against ffmpeg, x264 and openh264 (docs/benchmarks.md)
 #   make conformance-h264 — the H.264 gate: JVT vectors vs JM, x264 / openh264 encodes vs ffmpeg + openh264
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
@@ -71,6 +72,12 @@ bench: check-lib-wiring
 # published vectors in build/vectors (make conformance fetches them).
 bench-codecs:
 	@scripts/bench.py
+
+.PHONY: bench-h264
+# the H.264 half of docs/benchmarks.md, three minutes: needs ffmpeg, x264, h264enc, h264dec and the JVT vectors in
+# build/h264-vectors (make conformance-h264 fetches them); BENCH_ONLY=decode|encode|target for one part
+bench-h264:
+	@scripts/h264-bench.py
 
 .PHONY: fuzz
 # .fcyr harnesses are plain exit-0 programs — run them through

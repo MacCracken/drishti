@@ -106,6 +106,7 @@ make test                                            # every tests/*.tcyr suite
 make fuzz                                            # fuzz harness (tests/*.fcyr)
 make bench                                           # benchmarks (tests/*.bcyr)
 make bench-codecs                                    # drishti against dav1d, aomdec, aomenc, rav1e (docs/benchmarks.md)
+make bench-h264                                      # drishti against ffmpeg, x264, openh264 (docs/benchmarks.md)
 make dist                                            # regenerate dist/drishti.cyr
 make dist-check                                      # dist/drishti.cyr is current with src/ (writes nothing)
 make conformance                                     # the external gate (needs aomenc/aomdec/ffmpeg/dav1d)

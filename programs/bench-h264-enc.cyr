@@ -1,0 +1,123 @@
+# drishti H.264 encode benchmark (0.9.7) — code raw pictures as fast as drishti can, as programs/bench-encode.cyr does
+# for AV1: no memory poisoned, no error measured, nothing compared. Whether the stream is right is not this program's
+# question: programs/h264-enc.cyr and scripts/conformance-h264.py answer it, and scripts/h264-bench.py, which runs this,
+# decodes every stream with ffmpeg.
+#
+# I/O contract (fixed paths, relative to the working directory, as the other harness programs):
+#   IN   build/h264-enc.cfg   ASCII numbers: W H FRAMES QP DECIDE [RC BPS] (DECIDE 255: everything; RC an H264ENC_RC_*
+#                             mode, 0 by default, at BPS bits a second, 30 pictures a second, the clip's length told)
+#   IN   build/h264-enc.yuv   the pictures: planes Y U V, one byte a sample
+#   OUT  build/h264-enc.264   the stream
+#   stdout: "ENCODE bytes=<n> frames=<n> setup_ns=<t> encode_ns=<t>", then "SUMMARY ok" or "SUMMARY <why>". setup_ns is
+#     the file read and the encoder with its tables; encode_ns the pictures copied into frames and h264_encoder_encode.
+#
+# Build: cyrius build programs/bench-h264-enc.cyr build/drishti-bench-h264-enc
+
+include "src/main.cyr"
+
+enum BenchH264EncConst {
+    BH264E_MAX_YUV = 2147483648;   # bytes: the largest input
+}
+
+fn bh264e_puts(s): i64 { return print(s, strlen(s)); }
+fn bh264e_field(name, n): i64 {
+    bh264e_puts(name);
+    if (n == 0) { return bh264e_puts("0"); }
+    var d = alloc(24);   # bytes
+    var i = 24;
+    while (n > 0) { i = i - 1; store8(d + i, 48 + (n % 10)); n = n / 10; }
+    return print(d + i, 24 - i);
+}
+# CLOCK_MONOTONIC in nanoseconds (clock_gettime, Linux syscall 228)
+fn bh264e_now(): i64 {
+    var ts[16];   # 16 bytes: a timespec
+    syscall(228, 1, &ts);
+    return (load64(&ts) * 1000000000) + load64(&ts + 8);
+}
+# the k-th number of the config, 0 when there are fewer
+fn bh264e_cfg(buf, n, k): i64 {
+    var i = 0;
+    while (i < n) {
+        while ((i < n) && (load8(buf + i) <= 32)) { i = i + 1; }
+        var v = 0;
+        while ((i < n) && (load8(buf + i) > 32)) { v = (v * 10) + (load8(buf + i) - 48); i = i + 1; }
+        if (k == 0) { return v; }
+        k = k - 1;
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var t0 = bh264e_now();
+    var cfg = alloc(256);
+    var cn = file_read_all("build/h264-enc.cfg", cfg, 255);
+    if (cn <= 0) { bh264e_puts("SUMMARY cannot-read-config\n"); return 1; }
+    var w = bh264e_cfg(cfg, cn, 0);
+    var h = bh264e_cfg(cfg, cn, 1);
+    var frames = bh264e_cfg(cfg, cn, 2);
+    var decide = bh264e_cfg(cfg, cn, 4);
+    var mode = bh264e_cfg(cfg, cn, 5);
+    if (decide == 255) { decide = H264ENC_DECIDE_ALL; }
+    var size = (w * h * 3) / 2;
+    if ((size < 1) || (frames < 1) || ((size * frames) > BH264E_MAX_YUV)) {
+        bh264e_puts("SUMMARY bad-config\n");
+        return 1;
+    }
+    var yuv = alloc((size * frames) + 1);
+    if (yuv == 0) { bh264e_puts("SUMMARY oom\n"); return 1; }
+    if (file_read_all("build/h264-enc.yuv", yuv, (size * frames) + 1) != (size * frames)) {
+        bh264e_puts("SUMMARY input-size\n");
+        return 1;
+    }
+    var err = 0;
+    var e = h264_encoder_new(bh264e_cfg(cfg, cn, 3), decide, &err);
+    var src = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
+    if ((e == 0) || (src == 0)) { bh264e_puts("SUMMARY encoder-error\n"); return 1; }
+    if (mode != H264ENC_RC_FIXED) {
+        h264_encoder_set_bitrate(e, bh264e_cfg(cfg, cn, 6));
+        h264_encoder_set_frames_left(e, frames);
+        if (h264_encoder_set_rc(e, mode) != DR_OK) { bh264e_puts("SUMMARY bad-config\n"); return 1; }
+    }
+    var out = file_open("build/h264-enc.264", 577, 420);   # O_WRONLY | O_CREAT | O_TRUNC, 0644
+    if (out < 0) { bh264e_puts("SUMMARY cannot-write\n"); return 1; }
+    var t1 = bh264e_now();
+    var spent = 0;
+    var bytes = 0;
+    var at = yuv;
+    var k = 0;
+    while (k < frames) {
+        var t = bh264e_now();
+        var p = 0;
+        while (p < 3) {
+            var row = dr_frame_plane_ptr(src, p);
+            var pw = dr_frame_plane_width(src, p);
+            var y = dr_frame_plane_height(src, p);
+            while (y > 0) {
+                var x = 0;
+                while (x < pw) { store16(row + (x * 2), load8(at + x)); x = x + 1; }
+                at = at + pw;
+                row = row + (dr_frame_plane_stride(src, p) * 2);
+                y = y - 1;
+            }
+            p = p + 1;
+        }
+        var len = 0;
+        var au = h264_encoder_encode(e, src, &len, 0, &err);
+        spent = spent + (bh264e_now() - t);
+        if (au == 0) { bh264e_field("SUMMARY encode-error err=", err); bh264e_puts("\n"); return 1; }
+        if (file_write(out, au, len) != len) { bh264e_puts("SUMMARY cannot-write\n"); return 1; }
+        bytes = bytes + len;
+        k = k + 1;
+    }
+    file_close(out);
+    bh264e_field("ENCODE bytes=", bytes);
+    bh264e_field(" frames=", frames);
+    bh264e_field(" setup_ns=", t1 - t0);
+    bh264e_field(" encode_ns=", spent);
+    bh264e_puts("\nSUMMARY ok\n");
+    return 0;
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

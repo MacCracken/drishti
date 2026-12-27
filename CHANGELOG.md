@@ -47,6 +47,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   more configurations at other seeds, 1.85 million checks: no failure. Of 23 planted faults it sees 17; the others cost
   quality or memory, which the suites and the gate hold.
 
+- **`docs/api.md` covers H.264** (0.9.7 bite 4): the decoder and the encoder, call by call, what each refuses and what
+  each promises. Both examples were compiled against the bundle and run.
+- **`docs/benchmarks.md` covers H.264**, and `scripts/h264-bench.py` measures it again: decoding at 5 to 9 times ffmpeg's
+  CPU time; encoding at 20% to 30% fewer bits than openh264 and 4% to 12% fewer than x264 `medium`, at 75 times
+  `medium`'s; and a target met within 0.5%, as openh264 meets it, at 1.3 to 2.9 dB more. `programs/bench-h264-enc.cyr` is the
+  encoder it times.
+
 ### Fixed
 
 - Nothing in a released version. (On the way: the QP given to `h264_encoder_new` was not CQ's floor until
