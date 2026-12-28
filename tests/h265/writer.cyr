@@ -68,17 +68,31 @@ fn wb(v, n): i64 { return dr_bw_put_bits(W, v, n); }
 fn wue(v): i64 { return dr_ue_write(W, v); }
 fn wse(v): i64 { return dr_se_write(W, v); }
 
+var S_Space = 0;        # general_profile_space
+var S_SubPtl = 0;       # of each sub-layer: 2 its profile is present, 1 its level
 # profile_tier_level( 1, sub ): Main at level 3, no sub-layer data
 fn w_ptl(sub): i64 {
-    wb(1, 8);              # profile space 0, tier 0, profile_idc 1
+    wb(S_Space, 2);        # general_profile_space
+    wb(1, 6);              # tier 0, profile_idc 1
     wb(0x60000000, 32);    # compatible with 1 and 2
     wb(9, 4);              # progressive, frame only
     wb(0xA5000001, 32);    # 43 bits of constraints, then general_inbld_flag
     wb(0x803, 12);
     wb(90, 8);
     var i = 0;
-    while (i < sub) { wb(0, 2); i = i + 1; }
+    while (i < sub) { wb(S_SubPtl, 2); i = i + 1; }
     if (sub > 0) { while (i < 8) { wb(0, 2); i = i + 1; } }
+    i = 0;
+    while (i < sub) {
+        if (S_SubPtl & 2) {   # sub_layer_profile_space to sub_layer_inbld_flag, 88 bits
+            wb(1, 2); wb(1, 1); wb(17 + i, 5);
+            wb(0x80000001, 32);
+            wb(6, 4);
+            wb(0x40000000, 32); wb(5, 11); wb(1, 1);
+        }
+        if (S_SubPtl & 1) { wb(30 + i, 8); }
+        i = i + 1;
+    }
     return 0;
 }
 
@@ -114,12 +128,16 @@ var S_PcmDiff = 2;
 var S_Scaling = 0;      # scaling_list_enabled_flag
 var S_Sets = 0;         # num_short_term_ref_pic_sets, the first of S_Neg pictures, the others of none
 var S_Neg = 0;
+var S_Grow = 0;         # 1: the second is predicted, the first and its picture
 var S_Lts = 0 - 1;      # num_long_term_ref_pics_sps; -1: long_term_ref_pics_present_flag 0
-var S_Vui = 0;          # 1: aspect_ratio_idc S_Sar and nothing more
+var S_Vui = 0;          # 1: aspect_ratio_idc S_Sar and nothing more; 2: all but HRD parameters
 var S_Sar = 0;
+var S_SarW = 1000;      # of aspect_ratio_idc 255
+var S_SarH = 999;
 var S_Ext = 0 - 1;      # the eight extension bits; -1: sps_extension_present_flag 0
 var S_Sao = 0;          # sample_adaptive_offset_enabled_flag
 var S_Tmvp = 1;         # sps_temporal_mvp_enabled_flag
+var S_Scc = 0;          # sps_scc_extension( )'s switches: current picture 16, palette 8, vectors 6, boundary 1
 var S_Range = 0;        # sps_range_extension( )'s nine flags
 fn w_sps(out_n): i64 {
     W = dr_bw_init(256);
@@ -156,6 +174,13 @@ fn w_sps(out_n): i64 {
     wue(S_Sets);
     i = 0;
     while (i < S_Sets) {
+        if ((i == 1) && S_Grow) {
+            wb(1, 1); wb(1, 1); wue(0);
+            var j = 0;
+            while (j <= S_Neg) { wb(1, 1); j = j + 1; }
+            i = i + 1;
+            continue;
+        }
         if (i > 0) { wb(0, 1); }
         var pics = 0;
         if (i == 0) { pics = S_Neg; }
@@ -172,15 +197,31 @@ fn w_sps(out_n): i64 {
     }
     wb(S_Tmvp, 1);
     wb(0, 1);   # strong_intra_smoothing_enabled_flag
-    wb(S_Vui, 1);
+    wb(S_Vui != 0, 1);
     if (S_Vui) {
         wb(1, 1);
         wb(S_Sar, 8);
-        if (S_Sar == 255) { wb(1000, 16); wb(999, 16); }
-        wb(0, 9);   # no overscan, signal type, chroma location; no fields; no window, timing, restriction
+        if (S_Sar == 255) { wb(S_SarW, 16); wb(S_SarH, 16); }
+        if (S_Vui == 1) {
+            wb(0, 9);   # no overscan, signal type, chroma location; no fields; no window, timing, restriction
+        } else {        # everything, each value another
+            wb(3, 2);
+            wb(1, 1); wb(5, 3); wb(1, 1); wb(1, 1); wb(9, 8); wb(16, 8); wb(10, 8);
+            wb(1, 1); wue(2); wue(3);
+            wb(2, 3);   # neutral_chroma_indication_flag 0, field_seq_flag 1, frame_field_info_present_flag 0
+            wb(1, 1); wue(21); wue(22); wue(23); wue(24);
+            wb(1, 1); wb(1001, 32); wb(60000, 32); wb(1, 1); wue(6);
+            wb(0, 1);   # vui_hrd_parameters_present_flag
+            wb(1, 1); wb(5, 3); wue(31); wue(32); wue(33); wue(34); wue(35);
+        }
     }
     wb(S_Ext >= 0, 1);
-    if (S_Ext >= 0) { wb(S_Ext, 8); if (S_Ext & 128) { wb(S_Range, 9); } }
+    if (S_Ext >= 0) {
+        wb(S_Ext, 8);
+        if (S_Ext & 128) { wb(S_Range, 9); }
+        if (S_Ext & 64) { wb(1, 1); }   # sps_multilayer_extension( )
+        if ((S_Ext & 48) == 16) { wb(S_Scc, 5); }
+    }
     wb(1, 1);
     store64(out_n, dr_bw_bytes(W));
     return dr_bw_buf(W);
@@ -221,6 +262,7 @@ var P_Lists = 0;        # lists_modification_present_flag
 var P_HdrExt = 0;       # slice_segment_header_extension_present_flag
 var P_Ext = 0 - 1;
 var P_ExtCross = 1;     # cross_component_prediction_enabled_flag
+var P_Scc = 0;          # pps_scc_extension( ): current picture 2, colour transform 1; no palette
 var P_ExtSize = 0;      # pps_range_extension( )'s fields
 var P_ExtDepth = 0;
 var P_ExtLen = 0 - 1;   # chroma_qp_offset_list_len_minus1; -1: the list off
@@ -291,6 +333,7 @@ fn w_pps(out_n): i64 {
             wue(P_ExtSaoY);
             wue(P_ExtSaoC);
         }
+        if ((P_Ext & 112) == 16) { wb(P_Scc, 2); wb(0, 1); }
     }
     wb(1, 1);
     store64(out_n, dr_bw_bytes(W));

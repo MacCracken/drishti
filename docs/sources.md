@@ -315,14 +315,19 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 - **ITU-T Rec. H.265 (V11) (01/2026)** — authoritative; free of charge from https://www.itu.int/rec/T-REC-H.265, kept
   in the gitignored `build/h265-spec/` as the PDF and its text (`scripts/refs/h265_hm.py` says how). Clause numbers
   moved between editions (the picture hash SEI message is D.3.20 here, rangeTabLps Table 9-52): cite this one. Read so
-  far: 7.3.1.2 / 7.4.2.2 (the unit's header), Annex B, 7.3.1.1 / 7.4.2.1, 7.3.2.1 to 7.3.2.3 with 7.4.3.1 to 7.4.3.3
-  (VPS, SPS, PPS, the range extensions), 7.3.3 / 7.4.4, 7.3.4 / 7.4.5 with Tables 7-5 and 7-6, 7.3.7 / 7.4.8, E.2 and
-  E.3, Table 6-1, A.3 and A.4.
+  far: 7.3.1.2 / 7.4.2.2 (the unit's header), Annex B, 7.3.1.1 / 7.4.2.1, 7.4.2.4 (which sets a picture is under, the
+  order of units), 7.3.2.1 to 7.3.2.3 with 7.4.3.1 to 7.4.3.3 (VPS, SPS, PPS, the range and screen content extensions),
+  7.3.3 / 7.4.4, 7.3.4 / 7.4.5 with Tables 7-5 and 7-6, 7.3.6 / 7.4.7 (slice segment headers), 7.3.7 / 7.4.8, 7.3.5 with
+  D.2.20 / D.3.20 (the picture hash), E.2 and E.3, Table 6-1 and 6.5.1 (the tile scan), 8.1.3 and 8.3.1 to 8.3.4 (order
+  counts, reference pictures), C.5.2, A.3 and A.4.
 - **HM 20.0**, the reference decoder (BSD, https://vcgit.hhi.fraunhofer.de/jvet/HM) — the arc's judge, built from a
   pinned commit in the gitignored `ref/` by `scripts/refs/h265_hm.py`, with a trace of every bin and header element.
-  Nothing of it is in this repository. It decodes all 147 streams of the suite to their published MD5.
+  Nothing of it is in this repository. It decodes all 147 streams of the suite to their published MD5. Where it is no
+  judge: a predicted reference picture set with an entry of difference 0, which (7-61) and (7-62) leave out and HM counts
+  among the pictures behind (no stream of the suite has one); extended precision; screen content.
 - **The conformance streams** of ITU-T H.265.1, version 1: the JCT-VC folder `HEVC_v1`, 147 zips pinned in
-  `tests/h265/hevc_v1.tsv` (`scripts/h265-manifest.py`).
+  `tests/h265/hevc_v1.tsv` (`scripts/h265-manifest.py`). Beside it the folders of the later versions, `RExt`, `SCC`,
+  `MV-HEVC`, `SHVC` and `3D-HEVC`: 170 zips in `tests/h265/beyond.tsv`, with what becomes of each.
 - **ffmpeg** (`trace_headers`, its CBS parser) — a second reading of every header, independent of HM, with bit
   positions; it wants each PPS behind the SPS it names, which 7.4.2.4.2 does not ask (two streams are given to it in
   that order). As a decoder it reproduces 145 of the 147, and refuses unequal luma and chroma depths.

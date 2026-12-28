@@ -78,7 +78,7 @@ class Tree:
 
     def run(self, *cmd, env=None, timeout=120):
         """( exit code, what it printed )."""
-        e = {k: v for k, v in os.environ.items() if not k.startswith(('H264_CONF_', 'CONFORMANCE_', 'BENCH_'))}
+        e = {k: v for k, v in os.environ.items() if not k.startswith(('H264_CONF_', 'H265_CONF_', 'CONFORMANCE_', 'BENCH_'))}
         e.update(PATH=self.bin + os.pathsep + e['PATH'], **(env or {}))
         r = subprocess.run(cmd, cwd=self.at, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=timeout)
@@ -558,6 +558,165 @@ def gate_without_ffmpeg(at):
         return g.jvt_case(v, 'fftrace')
     expect(driver(0)[2] == 'MATCHED', 'fftrace: %s' % (driver(0),))
     expect(driver(-11)[2] == 'REGRESSED', 'fftrace, the driver crashed: %s' % (driver(-11),))
+
+
+# a stand-in for one H.265 stream: an SPS and a slice, as HM's and ffmpeg's readings and drishti's trace have them
+SPS265 = [('sps_video_parameter_set_id', 4, 0), ('log2_max_pic_order_cnt_lsb_minus4', 1, 0), ('sps_extension_4bits', 4, 0)]
+SLICE265 = [('first_slice_segment_in_pic_flag', 1, 1), ('slice_pic_parameter_set_id', 1, 0), ('slice_qp_delta', 5, -3)]
+
+
+def judged_h265(at, hm=None, ff=None, mine=None, code=None):
+    """the verdicts of conformance-h265.py's sections hm and ff on that stream, some reading of it changed"""
+    g = load('conformance-h265.py')
+    g.WORK = at
+    v = g.Vector('v\t0\tv.bit\t0\t9\t2')
+    v.stream = lambda: (b'\0\0\1\x42\1x\0\0\1\x26\1x', None)
+    whole = [list(SPS265), list(SLICE265)]
+
+    def placed(unit, end):
+        out, pos = [], 16
+        for name, n, value in unit:
+            out.append((pos, name, n, value))
+            pos += n
+        return out + ([(pos, end, 1, 1)] if end else [])
+    theirs = [placed(SPS265, None), placed(SLICE265, g.ALIGNMENT)]
+    own = [[33, [e[:2] + e[3:] for e in theirs[0]], None, [], 0], [19, [e[:2] + e[3:] for e in theirs[1]], code, [], 0]]
+    g.hm_units = lambda v, stream: (hm(whole) if hm else whole, None)
+    g.ff_units = lambda path: ff(list(zip(('SPS', 'slice'), theirs))) if ff else list(zip(('SPS', 'slice'), theirs))
+    g.ours = lambda v, stream, sec: (mine(own) if mine else own, None)
+    return [g.case(v, sec)[2:] for sec in ('hm', 'ff')]
+
+
+@case
+def gate_h265_judges(at):
+    """conformance-h265.py: drishti's reading equal to both judges' matches, and one that differs from one of them in a
+    name, a value, a length, a place, a unit or an error does not; nor does a run in which nothing was compared."""
+    os.makedirs(os.path.join(at, 'x'))
+    got = judged_h265(at)
+    expect([v for v, _ in got] == ['MATCHED', 'MATCHED'], 'the sound reading: %s' % got)
+
+    def changed(u, e, k, value):
+        def f(units):
+            units = [list(x) for x in units]
+            row = list(units[u][1] if isinstance(units[u][0], int) else units[u])
+            row[e] = row[e][:k] + (value,) + row[e][k + 1:]
+            if isinstance(units[u][0], int):
+                units[u][1] = row
+            else:
+                units[u] = row
+            return units
+        return f
+    for what, sections, args in (
+            ('a value HM reads otherwise', 'hm', dict(hm=changed(1, 2, 2, -4))),
+            ('a length', 'hm', dict(hm=changed(1, 1, 1, 3))),
+            ("the length of a slice's last element", 'hm', dict(hm=changed(1, 2, 1, 6))),
+            ('a name', 'hm', dict(hm=changed(0, 1, 0, 'x'))),
+            ('a unit HM does not have', 'hm', dict(hm=lambda u: u[:1])),
+            ('nothing read by HM', 'hm', dict(hm=lambda u: [])),
+            ('nothing read by ffmpeg', 'ff', dict(ff=lambda u: [])),
+            ('nothing read by anyone', 'hm ff', dict(hm=lambda u: [], ff=lambda u: [], mine=lambda u: [])),
+            ("a value of drishti's", 'hm ff', dict(mine=changed(1, 2, 2, -4))),
+            ('a place', 'ff', dict(mine=changed(1, 1, 0, 18))),
+            ("where a slice's data begin", 'ff', dict(mine=changed(1, 3, 0, 24))),
+            ('a unit drishti does not have', 'hm ff', dict(mine=lambda u: u[:1])),
+            ('a unit that does not parse', 'hm ff', dict(code=54))):
+        got = dict(zip(('hm', 'ff'), judged_h265(at, **args)))
+        for sec in sections.split():
+            expect(got[sec][0] == 'REGRESSED', '%s passes in %s: %s' % (what, sec, got[sec]))
+    # what is evened out is the judges' ways, and no more: HM's second reading of a picture's first segment, SEI units
+    # it keeps back, its hashes byte by byte
+    g = load('conformance-h265.py')
+    one, two = ('slice', SLICE265), ('slice', SLICE265[:1] + [('slice_pic_parameter_set_id', 3, 1)])
+    expect(g.once([one, one, one, two[:1] + (two[1][:1],), two]) == [one, one, two], 'pictures read twice')
+    expect(g.once([one, two, one]) == [one, two, one], 'pictures read once')
+    expect(g.apart(SLICE265 + [('payload_type', 8, 132)]) == [SLICE265, [('payload_type', 8, 132)]], 'SEI kept back')
+    crc = [('hash_type', 8, 1)] + [('picture_crc', 8, b) for b in (1, 2, 3, 4, 5, 6)]
+    expect(g.whole_hashes(crc) == [('hash_type', 8, 1)] + [('picture_crc', 16, x) for x in (0x102, 0x304, 0x506)], 'CRCs')
+
+
+@case
+def gate_h265_scope(at):
+    """conformance-h265.py: a stream outside the scope matches when each segment is refused for the reason its sets give
+    and the table names, and not when one is read, refused for another, or the table says otherwise."""
+    g = load('conformance-h265.py')
+    g.load('h265_slice_ref', 'scripts', 'refs', 'h265_slice_ref.py')
+    g.WORK = at
+    unit = sys.modules['h265_slice_ref'].Unit
+    stream = b'\0\0\1\x42\1s\0\0\1\x44\1p' + b'\0\0\1\x26\1\xAF\1\1\1\1\1\1\1\1'   # first, no_output 0, PPS 0
+
+    def told(expect_, chroma=2, said='chroma-format', error=7):
+        v = g.Beyond('RExt\tv\t0\tv.bit\t%s' % expect_)
+        v.stream = lambda: (stream, None)
+        sps = unit([(0, 'sps_seq_parameter_set_id', 0), (0, 'chroma_format_idc', chroma)])
+        known = dict(zip(g.raw_units(stream), (sps, unit([(0, 'pps_seq_parameter_set_id', 0)]))))
+        g.sets_ff = lambda stream, path: known
+        g.ours = lambda v, s, sec: ([[33, [], None, [], 0], [34, [], None, [], 0],
+                                     [19, [], error, ['# refused ' + said] if error == 7 else [], 0]], None)
+        return g.scope_case(v)[2]
+    expect(told('chroma-format') == 'MATCHED', 'the sound refusal')
+    for what, args in (('another name', dict(said='bit-depth')), ('a slice that is read', dict(error=None)),
+                       ('a slice that is broken', dict(error=54)), ('sets that give no reason', dict(chroma=1))):
+        expect(told('chroma-format', **args) == 'REGRESSED', what + ' passes')
+    expect(told('screen-content') == 'REGRESSED', 'a table of another reason passes')
+    expect(told('nothing') == 'REGRESSED', 'a table that says there is nothing passes')
+    g.sets_ff = lambda stream, path: None
+    v = g.Beyond('RExt\tv\t0\tv.bit\tchroma-format')
+    v.stream = lambda: (stream, None)
+    expect(g.scope_case(v)[2] == 'SKIPPED', 'without ffmpeg')
+    off = unit([(0, 'chroma_format_idc', 1), (0, 'sps_scc_extension_flag', 1), (0, 'palette_mode_enabled_flag', 0)])
+    expect(g.refusal(off, unit([])) is None, 'an extension with its tools off')
+
+
+@case
+def gate_h265_one_reading(at):
+    """conformance-h265.py: the sections of one stream, side by side on an empty cache, read it with HM once and whole; an
+    HM that dies is a failure at once, and leaves nothing behind that a later run would take for a reading."""
+    t = Tree(at, 'scripts/conformance-h265.py', 'scripts/conflib.py')
+    hm = 'echo run >> %s; printf "e 3 16 0\\nh a 1 1\\n" > "$HM_BINS"; sleep 0.3; printf "h b 2 3\\n" > "$HM_BINS"'
+    t.write('ref/hm/bin/TAppDecoderAnalyserStatic', '#!/bin/sh\n' + hm % t.path('asked') + '\n')
+    os.chmod(t.path('ref/hm/bin/TAppDecoderAnalyserStatic'), 0o755)
+    t.write('ask.py', '''
+import importlib.util, os, sys, types
+spec = importlib.util.spec_from_file_location('gate', 'scripts/conformance-h265.py')
+g = sys.modules['gate'] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+os.makedirs(g.WORK, exist_ok=True)
+print(g.hm_units(types.SimpleNamespace(name='v'), b'x'))
+''')
+    ask = 'python3 -I ask.py'
+    out = t.green('sh', '-c', '%s & %s & %s & wait' % (ask, ask, ask), timeout=60)
+    expect(out.count("([[('a', 1, 1), ('b', 2, 3)]], None)") == 3, 'three asked, and got: ' + out)
+    expect(t.read('asked') == 'run\n', 'HM ran %d times' % t.read('asked').count('run'))
+    t.write('ref/hm/bin/TAppDecoderAnalyserStatic', '#!/bin/sh\nprintf "e 3 16 0\\n" > "$HM_BINS"; kill -9 $$\n')
+    out = t.green('sh', '-c', ask, timeout=60)   # (another HM, another key)
+    expect('HM stopped with exit -9' in out, 'an HM that died: ' + out)
+    left = [x for x in os.listdir(t.path('build/h265-hm')) if x != '.locks']
+    expect(len(left) == 1 and left[0].endswith('.gz'), 'left: %s' % left)
+
+
+@case
+def verdict_of_nothing(at):
+    """conflib.py: a section short of its cases, a case twice, nothing judged and skips alone are no pass; a filtered run
+    says what it was; a case that throws is a regression that names its stream."""
+    load('conformance-h265.py')
+    lib = sys.modules['conflib']
+
+    def told(results, partial=None, allow=False):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            return lib.verdict('t', results, {'s': 2}, partial, allow), out.getvalue()
+    a, b, skip = ('s', 'a', 'MATCHED', ''), ('s', 'b', 'MATCHED', ''), ('s', 'b', 'SKIPPED', '')
+    expect(told([a, b])[0] == 0, 'the sound run')
+    for what, results, want in (('a case lost', [a], 1), ('a case twice', [a, a], 1), ('nothing', [], 1), ('a skip', [a, skip], 2)):
+        expect(told(results)[0] == want, '%s: exit %d' % (what, told(results)[0]))
+    expect(told([a, skip], None, True)[0] == 0 and 'INCOMPLETE' in told([a, skip], None, True)[1], 'a skip accepted')
+    expect(told([('s', 'a', 'SKIPPED', ''), skip], None, True)[0] == 2, 'skips alone, accepted')
+    expect(told([a], 'ONLY=a')[0] == 0 and '(ONLY=a alone)' in told([a], 'ONLY=a')[1], 'a filtered run')
+
+    def broken(v, sec):
+        raise ValueError('x')
+    lib._JOBS[:] = [(broken, (types.SimpleNamespace(name='AMP_A'), 'hm'))]
+    r = lib._run(0)
+    expect(r[2] == 'REGRESSED' and 'AMP_A hm' in r[1], 'a case that throws: %s' % (r,))
 
 
 @case

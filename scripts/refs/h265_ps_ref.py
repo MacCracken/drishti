@@ -4,7 +4,7 @@
   h265_ps_ref.py tables     Table 7-6, read from build/h265-spec/h265-202601.txt (scripts/refs/h265_hm.py says how that
                             is made), as the little-endian words h265_sl_default_8x8 stores
   h265_ps_ref.py rps        random chains of short-term reference picture sets: each coded as st_ref_pic_set( ) (7.3.7),
-                            its derivation by (7-59) to (7-68) written out as they stand, and a sum over all of them,
+                            its derivation by (7-59) to (7-70) written out as they stand, and a sum over all of them,
                             for tests/h265_ps.tcyr. The bits are written here, so the parser reads what drishti did not
                             write.
   h265_ps_ref.py sets       parameter sets out of the conformance streams, as few as hold every syntax element that any
@@ -31,7 +31,7 @@ The equations, 7.4.8:
              UsedByCurrPicS0[ stRpsIdx ][ i++ ] = used_by_curr_pic_flag[ j ] } }
          NumNegativePics[ stRpsIdx ] = i
   (7-62) the same for S1 with S0 and S1 changed over, dPoc > 0 and deltaRps > 0
-  (7-65) to (7-68) DeltaPocS0[ stRpsIdx ][ i ] = -( delta_poc_s0_minus1[ i ] + 1 ), or less than the entry before by
+  (7-65) to (7-70) DeltaPocS0[ stRpsIdx ][ i ] = -( delta_poc_s0_minus1[ i ] + 1 ), or less than the entry before by
          that; DeltaPocS1 likewise above 0"""
 import importlib.util
 import os

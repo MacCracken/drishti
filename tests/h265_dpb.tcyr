@@ -622,6 +622,11 @@ fn test_poc(): i64 {   # MaxPicOrderCntLsb 16
         t = t + 1;
     }
     assert(ok, "TRAIL_R, TSA_R and STSA_R alone are prevTid0Pic");
+    begin(4);   # a RASL picture that is decoded, behind a CRA picture within the stream
+    poc(H265_NAL_IDR_W_RADL, 0, 0);
+    assert_eq(poc(H265_NAL_CRA_NUT, 0, 8), 8, "a CRA picture");
+    assert_eq(poc(H265_NAL_RASL_R, 0, 1), 1, "its RASL picture");
+    assert_eq(poc(1, 0, 12), 12, "is no prevTid0Pic: 12 is 4 ahead of 8, not 11 of 1");
     # the end of the counts' range
     begin(16);
     poc(H265_NAL_IDR_W_RADL, 0, 0);
@@ -745,9 +750,17 @@ fn test_marks(): i64 {
     hdr(1, 0, 10);
     lt(10, 1, 0, 0);
     assert_eq(go(), H265_ERR_BAD_SLICE, "no picture refers to one of its own count");
+    assert_eq(load64(D + H265DPB_DROPPED), 1, "it is dropped");
     hdr(1, 0, 10);
     lt(10, 0, 0, 0);
     assert_eq(go(), DR_OK, "(one that is only kept is no matter)");
+    begin(4);
+    poc(H265_NAL_IDR_W_RADL, 0, 0);
+    poc(1, 1, 7);         # (a sub-layer above: no prevTid0Pic)
+    hdr(1, 0, 7);
+    lt(7, 1, 0, 0);
+    assert_eq(go(), H265_ERR_BAD_SLICE, "one that refers to its own count");
+    assert_eq(poc(1, 0, 15), 0 - 1, "is no prevTid0Pic: 15 is 15 ahead of 0, not 8 of 7");
     dr_tr_clear();
     # a full buffer: 15 to refer to and the picture itself, in 16 of 17 slots, each picture in a free one
     begin(8);
@@ -767,6 +780,70 @@ fn test_marks(): i64 {
         k = k + 1;
     }
     assert_eq(bad, 0, "15 pictures to refer to, 60 pictures long");
+    return 0;
+}
+
+fn test_sequences(): i64 {   # one SPS a sequence, by the sum of its content
+    begin(8);
+    store64(A + H265ACT_SPS_SUM, 5);
+    assert_eq(poc(H265_NAL_CRA_NUT, 0, 40), 40, "a sequence under one SPS");
+    assert_eq(poc(1, 0, 41), 41, "goes on");
+    store64(A + H265ACT_SPS_SUM, 6);
+    hdr(1, 0, 42);
+    assert_eq(go(), H265_ERR_SPS_CHANGED, "not under another");
+    assert_eq(load64(D + H265DPB_DROPPED), 1, "the picture is dropped");
+    assert_eq(poc(H265_NAL_IDR_N_LP, 0, 0), 0, "an IDR picture may bring one");
+    assert_eq(poc(1, 0, 250), 0 - 6, "and what follows is under it");
+    assert_eq(poc(H265_NAL_CRA_NUT, 0, 252), 0 - 4, "a CRA picture under the same goes on");
+    assert_eq(poc(H265_NAL_RASL_N, 0, 251), 0 - 5, "with its RASL pictures");
+    dr_tr_clear();
+    store64(A + H265ACT_SPS_SUM, 7);
+    hdr(H265_NAL_CRA_NUT, 0, 253);
+    st(0 - 1, 0);
+    go();
+    said("# pic 253 short long before after lt\n", "one under another begins a sequence");
+    assert_eq(poc(H265_NAL_RASL_N, 0, 252), 0 - 999, "and its RASL pictures are not decoded");
+    dr_tr_clear();
+    # a slice's lists in a picture that is dropped
+    hdr(H265_NAL_RASL_R, 0, 8);
+    st(0 - 1, 1);
+    store64(H + H265SH_REFS0, 3);
+    store64(H + H265SH_REFS1, 1);
+    assert_eq(go(), DR_OK, "a RASL picture where decoding begins");
+    h265_dpb_lists(D, H);
+    dr_tr_clear();
+    say_lists();
+    said("# lists l0 - - - l1 -\n", "names no picture");
+    assert_eq(poc(1, 0, 254), 254, "a picture that is decoded");
+    hdr(1, 0, 255);
+    st(0 - 1, 1);
+    assert_eq(go(), DR_OK, "one that refers to it");
+    store64(H + H265SH_REFS0, 15);
+    store64(H + H265SH_REFS1, 15);
+    h265_dpb_lists(D, H);
+    var i = 0;
+    var named = 0;
+    while (i < 15) {
+        named = named + (load64(D + H265DPB_LIST0 + (i * 8)) >= 0) + (load64(D + H265DPB_LIST1 + (i * 8)) >= 0);
+        i = i + 1;
+    }
+    assert_eq(named, 30, "in every entry");
+    h265_dpb_end_of_sequence(D);
+    store64(D + H265DPB_LIST0 + 120, 5);
+    store64(D + H265DPB_LIST1 + 120, 6);
+    assert_eq(go(), DR_OK, "and one behind an end of sequence");
+    h265_dpb_lists(D, H);
+    i = 0;
+    named = 0;
+    while (i < 15) {
+        named = named + (load64(D + H265DPB_LIST0 + (i * 8)) != H265DPB_NO_PICTURE);
+        named = named + (load64(D + H265DPB_LIST1 + (i * 8)) != H265DPB_NO_PICTURE);
+        i = i + 1;
+    }
+    assert_eq(named, 0, "in none, though the sets are still the last one's");
+    assert((load64(D + H265DPB_LIST0 + 120) == 5) && (load64(D + H265DPB_LIST1 + 120) == 6), "and no more than 15");
+    dr_tr_clear();
+    store64(A + H265ACT_SPS_SUM, 0);
     return 0;
 }
 
@@ -829,6 +906,7 @@ fn main(): i64 {
     test_group("marks and lists");
     test_marks();
     test_lists();
+    test_sequences();
     dr_alloc_fail_at(1);
     assert_eq(h265_dpb_new(), 0, "no memory for a buffer");
     dr_alloc_fail_at(0);

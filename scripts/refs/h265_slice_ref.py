@@ -161,7 +161,7 @@ def derived(sh, sps, pps):
     for x in '01':
         entries = sh.all('list_entry_l' + x)
         v += [sh.get('ref_pic_list_modification_flag_l' + x)] + entries
-    v += [sh.get('mvd_l1_zero_flag'), sh.get('cabac_init_flag'), sh.get('collocated_from_l0_flag', 1) if inter else 0,
+    v += [sh.get('mvd_l1_zero_flag'), sh.get('cabac_init_flag'), sh.get('collocated_from_l0_flag', 1),
           sh.get('collocated_ref_idx'), 5 - sh.get('five_minus_max_num_merge_cand') if inter else 0]
     v += [26 + pps.get('init_qp_minus26') + sh.get('slice_qp_delta'), sh.get('slice_cb_qp_offset'), sh.get('slice_cr_qp_offset')]
     v += [dbf_off, sh.get('slice_beta_offset_div2', pps.get('pps_beta_offset_div2')),

@@ -4,19 +4,21 @@ hand in: HM, the reference decoder (scripts/refs/h265_hm.py builds it in ref/), 
 
 The streams are the 147 of the JCT-VC folder HEVC_v1 (ITU-T H.265.1, version 1), every one in drishti's scope:
 tests/h265/hevc_v1.tsv pins each zip, names the stream in it and the MD5 of its pictures, and says which 0.10.x release
-must decode it. And the 170 of the later versions' folders, RExt, SCC, MV-HEVC, SHVC and 3D-HEVC: tests/h265/beyond.tsv
-says of each why drishti refuses it, or that it does not (scripts/h265-manifest.py made both, and says what each column
-is).
+must decode it (both wait for pictures to judge). And the 170 of the later versions' folders, RExt, SCC, MV-HEVC, SHVC
+and 3D-HEVC: tests/h265/beyond.tsv says of each why drishti refuses it, or that it does not (scripts/h265-manifest.py
+made both, and says what each column is).
 
 SECTIONS:
   hm       every stream: each header element drishti reads (its trace, src/trace.cyr) against HM's own reading: the
-           same units, and in each the same elements in the same order, names, values and lengths in bits.
+           same units, and in each the same elements in the same order, names, values and lengths in bits (but the last
+           of a parameter set, whose length nothing of drishti's says).
   ff       every stream: the same against ffmpeg's trace_headers (its CBS parser), a second reading independent of HM,
-           which also gives each element's bit position in its unit.
+           which also gives each element's bit position in its unit, to the alignment bit a slice's data begin behind.
   refs     every stream: each picture's order count, which pictures are marked as references and which it refers to, and
            each slice's two lists (8.3.1, 8.3.2, 8.3.4), against a port of those clauses (scripts/refs/h265_refs_ref.py)
            over HM's reading of the headers; and the port against HM's own log: the pictures it decodes, in order, with
-           their counts, sub-layers and lists.
+           their counts, sub-layers and lists. (No outside reader says which pictures are marked: the marks rest on the
+           port, and show in HM's log where a later picture refers to one.)
   scope    every stream of the later versions: each slice segment is refused, by the name of the first reason of
            `refusal` that its SPS and PPS give as ffmpeg reads them, and the names are the table's; or, where the table
            says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff and refs hold for it, and
@@ -45,6 +47,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
@@ -85,7 +88,8 @@ OTHER_NAMES = {
 HASHES = {'hash_type', 'picture_md5', 'picture_crc', 'picture_checksum'}   # what is compared of an SEI unit
 # not compared: the end of a unit, and what no decoder of this version reads (7.4.3.2.1, 7.4.3.3.1)
 DROPPED = {'rbsp_stop_one_bit', 'rbsp_alignment_zero_bit', 'sps_extension_data_flag', 'pps_extension_data_flag',
-           'extension_data', 'alignment_bit_equal_to_one', 'alignment_bit_equal_to_zero'}
+           'extension_data', 'alignment_bit_equal_to_zero'}
+ALIGNMENT = 'alignment_bit_equal_to_one'   # of a slice's header: ffmpeg gives it, HM does not
 # the kinds of unit, by the first element of HM's reading and by ffmpeg's title
 KINDS = {'vps_video_parameter_set_id': 'VPS', 'sps_video_parameter_set_id': 'SPS', 'pps_pic_parameter_set_id': 'PPS',
          'first_slice_segment_in_pic_flag': 'slice', 'payload_type': 'SEI'}
@@ -175,6 +179,31 @@ def extension_bits(unit):
     return out
 
 
+def hm_read(stream, kept):
+    """the elements of a stream as HM reads them, one a line and "n" before each unit's, into the file `kept`; why not, or
+    None. The trace comes through a pipe that ends when HM does, whatever becomes of it."""
+    r, w = os.pipe()
+    part = kept + '.part.%d' % os.getpid()
+    with tempfile.NamedTemporaryFile(suffix='.265', dir=WORK) as f:
+        f.write(stream)
+        f.flush()
+        p = subprocess.Popen([HM, '-b', f.name, '-d', '0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, env={'HM_BINS': '/dev/fd/%d' % w}, pass_fds=(w,))
+        os.close(w)
+        with open(r) as t, gzip.open(part, 'wt', compresslevel=1) as g:
+            for line in t:
+                if line[0] == 'h':
+                    g.write(line[2:])
+                elif line.startswith('e 3 '):   # NAL_UNIT_HEADER_BITS: a unit begins
+                    g.write('n\n')
+        code = p.wait(timeout=TIMEOUT)
+    if code != 0:
+        os.remove(part)
+        return 'HM stopped with exit %d' % code
+    os.replace(part, kept)
+    return None
+
+
 def hm_units(v, stream):
     """(the units HM read, each a list of (name, length, value), None) or (None, why not)"""
     if not os.path.exists(HM):
@@ -182,29 +211,10 @@ def hm_units(v, stream):
     key = hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12]
     kept = os.path.join(HM_KEPT, key + '.gz')
     if not os.path.exists(kept):
-        wd = os.path.join(WORK, 'hm-' + v.name)
-        shutil.rmtree(wd, ignore_errors=True)
-        os.makedirs(wd)
-        os.makedirs(HM_KEPT, exist_ok=True)
-        with open(os.path.join(wd, 's.265'), 'wb') as f:
-            f.write(stream)
-        fifo = os.path.join(wd, 'bins')
-        os.mkfifo(fifo)
-        p = subprocess.Popen([HM, '-b', os.path.join(wd, 's.265'), '-d', '0'], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env={'HM_BINS': fifo})
-        part = kept + '.part.%d' % os.getpid()
-        with open(fifo) as f, gzip.open(part, 'wt', compresslevel=1) as g:
-            for line in f:
-                if line[0] == 'h':
-                    g.write(line[2:])
-                elif line.startswith('e 3 '):   # NAL_UNIT_HEADER_BITS: a unit begins
-                    g.write('n\n')
-        if p.wait(timeout=TIMEOUT) != 0:
-            os.remove(part)
-            return None, 'HM stopped with exit %d' % p.returncode
-        os.replace(part, kept)
-        if os.environ.get('H265_CONF_KEEP') != '1':
-            shutil.rmtree(wd, ignore_errors=True)
+        with lib.held(HM_KEPT, key + '.gz'):   # (the sections of a stream want it at once)
+            why = None if os.path.exists(kept) else hm_read(stream, kept)
+        if why is not None:
+            return None, why
     out = []
     with gzip.open(kept, 'rt') as f:
         for line in f:
@@ -429,8 +439,8 @@ def case(v, sec):
             return (sec, v.name, 'REGRESSED', 'cannot judge: no picture')
         return done(sec, v, '%d lines' % n)
     mine = [(kind(u[0]), u[1]) for u in mine if kind(u[0]) and u[1]]
-    if v.folder in LAYERED:
-        mine = [u for u in mine if u[0] != 'VPS']
+    if v.folder in LAYERED:   # (what sps_multilayer_extension( ) and pps_multilayer_extension( ) say is for layers)
+        mine = [(t, to_extensions(u)) for t, u in mine if t != 'VPS']
     if sec == 'hm':
         theirs, why = hm_units(v, judged(v, stream))
         if theirs is None:
@@ -452,7 +462,7 @@ def case(v, sec):
         if theirs is None:
             return (sec, v.name, 'SKIPPED', 'no ffmpeg')
         theirs = [(t, compared(t, positioned(u), 1)) for t, u in theirs]
-        if v.folder in LAYERED:   # (what sps_multilayer_extension( ) and pps_multilayer_extension( ) say is for layers)
+        if v.folder in LAYERED:
             theirs = [(t, to_extensions(u)) for t, u in theirs]
         theirs = [(t, u) for t, u in theirs if u]
         pairs = [(t, u, m[1], m[0]) for (t, u), m in zip(theirs, mine)]
@@ -480,9 +490,18 @@ RANGE_TOOLS = {
             'chroma_qp_offset_list_enabled_flag', 'log2_sao_offset_scale_luma', 'log2_sao_offset_scale_chroma')}
 
 
+SCREEN_TOOLS = {
+    'SPS': ('sps_curr_pic_ref_enabled_flag', 'palette_mode_enabled_flag', 'motion_vector_resolution_control_idc',
+            'intra_boundary_filtering_disabled_flag', 'intra_boundary_filtering_disable_flag'),
+    'PPS': ('pps_curr_pic_ref_enabled_flag', 'residual_adaptive_colour_transform_enabled_flag')}
+
+
 def refusal(sps, pps):
-    """why a picture under these sets is outside Main, Main Still Picture and Main 10, None when it is not"""
-    if sps.get('sps_scc_extension_flag') or pps.get('pps_scc_extension_flag'):
+    """why a picture under these sets is outside Main, Main Still Picture and Main 10, None when it is not: by the tools
+    that are on, not by an extension being there (A.3.2, A.3.3)"""
+    if sps.get('general_profile_space'):
+        return 'profile-space'
+    if any(sps.get(x) for x in SCREEN_TOOLS['SPS']) or any(pps.get(x) for x in SCREEN_TOOLS['PPS']):
         return 'screen-content'
     if sps.get('chroma_format_idc') != 1:
         return 'chroma-format'
@@ -648,7 +667,7 @@ def measured(unit, theirs):
     """drishti's elements (position, name, value) as HM's are, (name, length, value): a length is the way to the next
     position. Nothing stands behind the last to measure it by: it is given the length HM's has."""
     ends = [e[0] for e in unit[1:]] + ([unit[-1][0] + theirs[-1][1]] if unit and theirs else [0])
-    return [(name, end - pos, value) for (pos, name, value), end in zip(unit, ends)]
+    return [(name, end - pos, value) for (pos, name, value), end in zip(unit, ends) if name != ALIGNMENT]
 
 
 def positioned(unit):
@@ -694,7 +713,7 @@ def main():
     if set(sections) != set(CASES):
         partial = 'sections ' + ','.join(sections)
     if only:
-        partial = 'H265_CONF_ONLY=' + only
+        partial = 'H265_CONF_ONLY=' + only + (', ' + partial if partial else '')
     return lib.verdict('h265 conformance', results, {s: CASES[s] for s in sections}, partial,
                        os.environ.get('H265_CONF_ALLOW_SKIP') == '1')
 

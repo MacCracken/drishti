@@ -3,6 +3,7 @@ and a verdict that cannot call nothing a pass. Used by scripts/conformance-h265.
 
 A CASE is a function and its arguments; it returns (section, name, verdict, detail) with verdict MATCHED, REGRESSED or
 SKIPPED, or None where the section has no such case. What ran but could not be judged is REGRESSED."""
+import contextlib
 import fcntl
 import hashlib
 import multiprocessing
@@ -20,6 +21,16 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+@contextlib.contextmanager
+def held(folder, name):
+    """one process at a time inside, of all that make folder/name: cases side by side, and other runs"""
+    locks = os.path.join(folder, '.locks')   # (they stay: to delete one is to take it from under who waits for it)
+    os.makedirs(locks, exist_ok=True)
+    with open(os.path.join(locks, name), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def fetch(folder, name, sha256, url):
     """folder/name, its bytes the pinned ones, downloaded where it is missing: (path, None), or (None, 'skip: ...') when
     it cannot be fetched, or (None, 'bad: ...') when what came is something else. Cases side by side, and other runs,
@@ -28,10 +39,7 @@ def fetch(folder, name, sha256, url):
     path = os.path.join(folder, name)
     if os.path.exists(path) and sha256_file(path) == sha256:
         return path, None
-    locks = os.path.join(folder, '.locks')   # (they stay: to delete one is to take it from under who waits for it)
-    os.makedirs(locks, exist_ok=True)
-    with open(os.path.join(locks, name), 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with held(folder, name):
         if os.path.exists(path):
             if sha256_file(path) == sha256:
                 return path, None
@@ -65,7 +73,7 @@ def _run(i):
     try:
         return fn(*args)
     except Exception:
-        return ('?', '%s%r' % (fn.__name__, args[:1]), 'REGRESSED', 'the case itself failed: ' + traceback.format_exc()[-300:])
+        return ('?', ' '.join([fn.__name__] + [str(getattr(a, 'name', a)) for a in args]), 'REGRESSED', 'the case itself failed: ' + traceback.format_exc()[-300:])
 
 
 def run(jobs, workers):

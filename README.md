@@ -85,10 +85,11 @@ reachable target within 0.6% on steady footage, at 1.3 to 2.9 dB more than openh
 harnesses; `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263
 matched / 0 regressed / 0 skipped.
 
-The other two families are at their 0.7.0 baseline, the bitstream and header layer:
-- **H.265** — Annex-B scan, two-byte NAL headers, profile_tier_level, VPS / SPS / PPS with crop math and the
-  DR_FRAME_MAX_DIM dimension cap;
-- **VP8/VP9** — the RFC 6386 boolean arithmetic coder (decoder and encoder, bounds-hardened), VP8 frame framing and
+The other two families do not decode pictures yet:
+- **H.265** — every header is read and held to the reference decoder's reading: parameter sets, slice segment headers,
+  picture hashes; order counts, reference picture sets and reference lists as numbers; what is out of scope refused by
+  name;
+- **VP8/VP9** — at the 0.7.0 baseline, the bitstream and header layer: the RFC 6386 boolean arithmetic coder (decoder and encoder, bounds-hardened), VP8 frame framing and
   a byte-exact writer, the VP9 uncompressed header.
 
 The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0.7.x** (a conformance-clean decoder)

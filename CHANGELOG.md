@@ -21,6 +21,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   RASL pictures where decoding begins and whatever comes before a stream's first random access point (8.1.3). As numbers
   still: the samples come next. Over the 147 streams they equal a port of those clauses written from the standard's text,
   and the port equals HM's own log, picture by picture.
+- **Three fresh reviews of the release** found no element of a 4:2:0 stream read wrongly and nothing that stream bytes
+  can crash, and these, all repaired, each with a test:
+  - conforming streams refused whole: Main with a screen content extension whose tools are all off (A.3.2: the tools
+    refuse a stream now, not the extension), and an SPS with a predicted reference picture set larger than the picture
+    buffer, which 7.4.8 bounds by nothing (16 pictures are kept);
+  - streams read under the wrong sets: an SPS or PPS that is refused, for its size say, leaves none under its id, where
+    the one before was taken for it; a picture within a sequence under another SPS is `H265_ERR_SPS_CHANGED`, but a CRA
+    picture under one begins a sequence, so that streams joined end to end decode;
+  - damaged streams believed: an IRAP picture with a TemporalId, a sub-layer the SPS does not have, segments of a
+    picture out of the tile scan's order (7.4.2.4.5);
+  - for a caller: the store of parameter sets, the `H265Act` and the picture buffer are kept wherever they are made, and
+    the store grows where it was made; the lists of a picture that is not decoded name no picture (they divided by
+    zero); a failed first segment leaves the `H265Act` as it was; a failed one inside a picture no longer loses the rest
+    of it; a set's timing where the VPS alone has it is in the `H265Vps`; `dr_annexb_find` asked to begin before the
+    buffer read the byte before it;
+  - and evidence with holes: 20 planted faults that neither the suites nor the gate saw, two of which a conformance
+    stream would have met with pixels (tiles whose widths do not divide evenly, luma weights under a denominator of
+    their own). All red now, as are the elements no conformance stream has (the VUI's colours among them). The gate's
+    sections no longer fill one reading of HM's at once, which failed on an empty cache; where a slice's data begin is
+    judged; and `make tools-test` runs its failure paths.
 - **The streams of H.265's later versions are refused by name, or read** (bite 5): of the 170 of the range extension,
   screen content, multiview, scalable and 3D suites, 68 are refused for the reason their parameter sets give as ffmpeg
   reads them, 98 are held to HM on their base layer, two have no picture there, and two range extension streams turn out
