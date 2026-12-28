@@ -65168,6 +65168,234 @@ fn h265_sei_hash_read(br, size, out): i64 {
     return DR_OK;
 }
 
+# --- h265_dpb.cyr ---
+
+# @public — drishti H.265/HEVC decoded picture buffer, as numbers (0.10.0): each picture's order count (8.3.1), which
+# pictures it and those behind it may refer to (the reference picture set, 8.3.2), each slice's two reference picture
+# lists (8.3.4), and which pictures are not decoded at all (8.1.3). The samples and the output come with the pictures.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc), src/h265_nal.cyr
+# (the unit types), src/h265_ps.cyr (H265RPS_*) and src/h265_slice.cyr (H265Act, H265Sh). Every symbol carries the
+# h265_ prefix.
+#
+# WHAT HOLDS after h265_dpb_begin gave DR_OK and the picture is not dropped: every slot a list names holds a picture
+# marked as a reference, and its order count is not the current picture's, so no distance between two pictures is 0
+# (8.5.3.2.7 divides by one). A list's entry may be H265DPB_NO_PICTURE all the same: a picture that never came.
+#
+# Spec, ITU-T H.265 (V11) (01/2026): 8.1.3, 8.3.1 to 8.3.4, 7.4.2.2 (the picture types).
+
+enum H265Mark {
+    H265_MARK_NONE  = 0;   # unused for reference
+    H265_MARK_SHORT = 1;   # used for short-term reference
+    H265_MARK_LONG  = 2;
+}
+
+enum H265DpbConst {
+    H265DPB_SLOTS      = 17;   # sps_max_dec_pic_buffering_minus1 <= 15 pictures to refer to, the current one, and one
+    H265DPB_NO_PICTURE = -1;   # "no reference picture" in a list
+}
+
+# A slot: a picture and its mark. An unmarked one is free.
+enum H265PicRec {
+    H265PIC_POC  = 0;     # PicOrderCntVal
+    H265PIC_MARK = 8;     # H265Mark
+    H265PIC_SIZE = 16;
+}
+
+enum H265DpbRec {
+    H265DPB_FRESH    = 0;     # 1 where a sequence must begin: at first, and behind an end of sequence
+    H265DPB_NO_RASL  = 8;     # NoRaslOutputFlag of the last IRAP picture: its RASL pictures are not decoded
+    H265DPB_TID0_POC = 16;    # PicOrderCntVal of prevTid0Pic (8.3.1)
+    H265DPB_DROPPED  = 24;    # 1 when the last picture begun is not to be decoded
+    H265DPB_CUR      = 32;    # the current picture's slot
+    H265DPB_MISSING  = 40;    # how many pictures the current one refers to never came
+    H265DPB_BEFORE   = 48;    # the slots of RefPicSetStCurrBefore, StCurrAfter and LtCurr: how many, then 16 of them
+    H265DPB_AFTER    = 184;
+    H265DPB_LONG     = 320;
+    H265DPB_LIST0    = 456;   # the slots of RefPicList0[ 0..15 ] and RefPicList1[ 0..15 ] (8.3.4)
+    H265DPB_LIST1    = 584;
+    H265DPB_PICS     = 712;   # H265DPB_SLOTS slots
+    H265DPB_SIZE     = 984;
+}
+
+fn h265_dpb_new(): i64 {
+    var d = dr_alloc(H265DPB_SIZE);
+    if (d == 0) { return 0; }
+    dr_fill(d, 0, H265DPB_SIZE);
+    store64(d + H265DPB_FRESH, 1);
+    store64(d + H265DPB_DROPPED, 1);
+    return d;
+}
+# An end of sequence or of bitstream unit came: the next picture begins a sequence (7.4.2.4.4, 8.1.3).
+fn h265_dpb_end_of_sequence(d): i64 {
+    store64(d + H265DPB_FRESH, 1);
+    return DR_OK;
+}
+fn h265_dpb_pic(d, slot): i64 { return d + H265DPB_PICS + (slot * H265PIC_SIZE); }
+
+# A sub-layer non-reference picture's type (7.4.2.2): of the types this version defines, TRAIL_N to RASL_N
+fn h265_nal_is_slnr(t): i64 { return (t <= H265_NAL_RASL_N) && ((t & 1) == 0); }
+fn h265_nal_is_rasl(t): i64 { return (t == H265_NAL_RASL_N) || (t == H265_NAL_RASL_R); }
+fn h265_nal_is_radl(t): i64 { return (t == H265_NAL_RADL_N) || (t == H265_NAL_RADL_R); }
+
+# The slot of a reference picture whose PicOrderCntVal, of the bits in mask, is poc; of short-term ones alone when
+# `short` is 1. H265DPB_NO_PICTURE for none.
+fn h265_dpb_find(d, poc, mask, short): i64 {
+    var i = 0;
+    while (i < H265DPB_SLOTS) {
+        var p = h265_dpb_pic(d, i);
+        var mark = load64(p + H265PIC_MARK);
+        if ((mark == H265_MARK_SHORT) || ((mark == H265_MARK_LONG) && (short == 0))) {
+            if ((load64(p + H265PIC_POC) & mask) == poc) { return i; }
+        }
+        i = i + 1;
+    }
+    return H265DPB_NO_PICTURE;
+}
+
+# A slot into the set at `at` (H265DPB_BEFORE, _AFTER, _LONG)
+fn h265_dpb_put(d, at, slot): i64 {
+    var n = load64(d + at);
+    store64(d + at + 8 + (n * 8), slot);
+    store64(d + at, n + 1);
+    if (slot == H265DPB_NO_PICTURE) { store64(d + H265DPB_MISSING, load64(d + H265DPB_MISSING) + 1); }
+    return DR_OK;
+}
+
+# 8.3.2 for the picture of order count poc, whose first segment's header is sh: who may be referred to, and every mark.
+# DR_OK, or H265_ERR_BAD_SLICE when the picture would refer to one of its own order count, the marks then as they came
+# out.
+fn h265_dpb_rps(d, sh, poc, lsb_mask): i64 {
+    var keep = 0;   # the slots in one of the five lists, at bit slot
+    store64(d + H265DPB_MISSING, 0);
+    store64(d + H265DPB_BEFORE, 0);
+    store64(d + H265DPB_AFTER, 0);
+    store64(d + H265DPB_LONG, 0);
+    var own = 0;
+    var i = 0;
+    while (i < load64(sh + H265SH_NUM_LT)) {   # the long-term pictures first: from short-term ones or long (8-6)
+        var lt = load64(sh + H265SH_LT_POC + (i * 8));
+        var mask = lsb_mask;
+        if (((load64(sh + H265SH_LT_MSB) >> i) & 1) != 0) {
+            lt = lt + poc - (load64(sh + H265SH_LT_CYCLE + (i * 8)) * (lsb_mask + 1)) - (poc & lsb_mask);
+            mask = 0 - 1;
+        }
+        var s = h265_dpb_find(d, lt, mask, 0);
+        if (s >= 0) { keep = keep | (1 << s); }
+        if (((load64(sh + H265SH_LT_USED) >> i) & 1) != 0) {
+            h265_dpb_put(d, H265DPB_LONG, s);
+            if (s >= 0) { own = own | (load64(h265_dpb_pic(d, s) + H265PIC_POC) == poc); }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < H265DPB_SLOTS) {
+        if (((keep >> i) & 1) != 0) { store64(h265_dpb_pic(d, i) + H265PIC_MARK, H265_MARK_LONG); }
+        i = i + 1;
+    }
+    var r = sh + H265SH_RPS;   # then the short-term ones, from those still so (8-7)
+    keep = keep | h265_dpb_rps_side(d, poc, r + H265RPS_DELTA0, load64(r + H265RPS_NEG), load64(r + H265RPS_USED0),
+      H265DPB_BEFORE);
+    keep = keep | h265_dpb_rps_side(d, poc, r + H265RPS_DELTA1, load64(r + H265RPS_POS), load64(r + H265RPS_USED1),
+      H265DPB_AFTER);
+    i = 0;
+    while (i < H265DPB_SLOTS) {
+        if (((keep >> i) & 1) == 0) { store64(h265_dpb_pic(d, i) + H265PIC_MARK, H265_MARK_NONE); }
+        i = i + 1;
+    }
+    if (own != 0) { return H265_ERR_BAD_SLICE; }
+    return DR_OK;
+}
+# one side of the short-term set, n pictures deltas[ ] away: those used now into the set at `at`. The slots found.
+fn h265_dpb_rps_side(d, poc, deltas, n, used, at): i64 {
+    var keep = 0;
+    var i = 0;
+    while (i < n) {
+        var s = h265_dpb_find(d, poc + load64(deltas + (i * 8)), 0 - 1, 1);
+        if (s >= 0) { keep = keep | (1 << s); }
+        if (((used >> i) & 1) != 0) { h265_dpb_put(d, at, s); }
+        i = i + 1;
+    }
+    return keep;
+}
+
+# A picture begins: its first segment's header sh, parsed under the sets in a. Its order count, the marks of all others,
+# its slot (H265DPB_CUR, marked a short-term reference picture as it is once decoded: nothing asks before the next
+# picture). H265DPB_DROPPED is 1 for a picture that is not decoded: one before the first IRAP picture of the stream or
+# behind an end of sequence, and a RASL picture of an IRAP picture where decoding began (8.1.3); it changes nothing.
+# DR_OK, or H265_ERR_BAD_SLICE: an order count past 32 bits (8.3.1), or h265_dpb_rps's; the picture is then dropped.
+fn h265_dpb_begin(d, a, sh): i64 {
+    var t = load64(sh + H265SH_NAL_TYPE);
+    var irap = h265_nal_is_irap(t);
+    store64(d + H265DPB_DROPPED, 1);
+    if (irap != 0) {
+        var alone = (t != H265_NAL_CRA_NUT) || (load64(d + H265DPB_FRESH) != 0);   # NoRaslOutputFlag
+        store64(d + H265DPB_NO_RASL, alone);
+        store64(d + H265DPB_FRESH, 0);
+    }
+    if (load64(d + H265DPB_FRESH) != 0) { return DR_OK; }
+    var no_rasl = load64(d + H265DPB_NO_RASL);
+    if ((h265_nal_is_rasl(t) != 0) && (no_rasl != 0)) { return DR_OK; }
+    var most = 1 << load64(a + H265ACT_SPS + H265SPS_POC_BITS);   # MaxPicOrderCntLsb
+    var lsb = load64(sh + H265SH_POC_LSB);
+    var poc = lsb;
+    if ((irap != 0) && (no_rasl != 0)) {
+        var i = 0;
+        while (i < H265DPB_SLOTS) {
+            store64(h265_dpb_pic(d, i) + H265PIC_MARK, H265_MARK_NONE);
+            i = i + 1;
+        }
+    } else {
+        var prev = load64(d + H265DPB_TID0_POC);
+        var prev_lsb = prev & (most - 1);
+        var msb = prev - prev_lsb;   # (8-1)
+        if ((lsb < prev_lsb) && ((prev_lsb - lsb) >= (most / 2))) {
+            msb = msb + most;
+        } elif ((lsb > prev_lsb) && ((lsb - prev_lsb) > (most / 2))) {
+            msb = msb - most;
+        }
+        poc = msb + lsb;
+        if ((poc < (0 - 2147483648)) || (poc > 2147483647)) { return H265_ERR_BAD_SLICE; }
+    }
+    var e = h265_dpb_rps(d, sh, poc, most - 1);
+    if (e != DR_OK) { return e; }
+    if ((load64(sh + H265SH_TID) == 0) && (h265_nal_is_slnr(t) == 0) && (h265_nal_is_rasl(t) == 0)
+      && (h265_nal_is_radl(t) == 0)) {
+        store64(d + H265DPB_TID0_POC, poc);
+    }
+    var s = 0;   # (15 slots at most are marked: the set is no larger, 7.4.8)
+    while (load64(h265_dpb_pic(d, s) + H265PIC_MARK) != H265_MARK_NONE) { s = s + 1; }
+    store64(h265_dpb_pic(d, s) + H265PIC_POC, poc);
+    store64(h265_dpb_pic(d, s) + H265PIC_MARK, H265_MARK_SHORT);
+    store64(d + H265DPB_CUR, s);
+    store64(d + H265DPB_DROPPED, 0);
+    return DR_OK;
+}
+
+# RefPicList0, and RefPicList1 of a B slice, of the slice of header sh in the picture begun last (8.3.4). An I slice
+# has none.
+fn h265_dpb_lists(d, sh): i64 {
+    h265_dpb_list(d, sh, 0, H265DPB_BEFORE, H265DPB_AFTER);
+    h265_dpb_list(d, sh, 1, H265DPB_AFTER, H265DPB_BEFORE);
+    return DR_OK;
+}
+fn h265_dpb_list(d, sh, x, first, second): i64 {
+    var n1 = load64(d + first);
+    var n2 = load64(d + second);
+    var total = n1 + n2 + load64(d + H265DPB_LONG);   # NumPicTotalCurr, above 0 where a list has entries (7.4.7.2)
+    var i = 0;
+    while (i < load64(sh + H265SH_REFS0 + (x * 8))) {
+        var k = i % total;   # RefPicListTempX[ ] goes round the three sets (8-8), (8-10)
+        if (load64(sh + H265SH_MOD0 + (x * 8)) != 0) { k = load8(sh + H265SH_LIST + (x * 16) + i); }
+        var from = d + first + 8 + (k * 8);
+        if (k >= n1) { from = d + second + 8 + ((k - n1) * 8); }
+        if (k >= (n1 + n2)) { from = d + H265DPB_LONG + 8 + ((k - n1 - n2) * 8); }
+        store64(d + H265DPB_LIST0 + (x * 128) + (i * 8), load64(from));
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
 # --- vpx_bool.cyr ---
 
 # @public — drishti VP8/VP9: the boolean arithmetic coder (bounds-checked

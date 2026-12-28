@@ -76,6 +76,7 @@ from it.
 | `superres_long_rows_ref.py` | superres's long rows (7.16): five rows past the interior fast path's edges, through `superres_upscale_ref.spec_row` | `tests/av1_superres.tcyr` (`test_superres_upscale_long_rows`) |
 | `h265_ps_ref.py` | H.265's parameter sets: Table 7-6 read from the standard's text (`tables`), chains of short-term reference picture sets with (7-59) to (7-68) written out (`rps`), and real sets that hold every element any conformance stream's sets hold, with sums over ffmpeg's reading and over the scaling lists by (7-42) and (7-43) (`sets`) | `src/h265_ps.cyr`'s constants; `tests/h265_ps.tcyr` (`test_rps_chains`, `test_real_sets`) |
 | `h265_slice_ref.py` | H.265's slice segment headers: real ones that hold every element and flag value of the 147 streams, with ffmpeg's reading and what 7.4.7 derives from it (reference picture sets, long-term pictures, NumPicTotalCurr, SliceQpY, weights and offsets) written out from the text | `tests/h265_slice.tcyr` (`test_real_slices`) |
+| `h265_refs_ref.py` | H.265's picture order count (8.3.1), reference picture set (8.3.2) and lists (8.3.4), with the pictures 8.1.3 leaves out, over a stream's header elements; ASSERTED equal to HM's own log of its pictures on the 147 streams by the gate; `chains` draws random ones | `make conformance-h265` (`refs`); `tests/h265_dpb.tcyr` (`test_chains`) |
 
 ## Why these live in the repo
 

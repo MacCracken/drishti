@@ -16,6 +16,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   drishti will not decode is refused by name (`h265_refusal_name`): other chroma formats than 4:2:0, more than 10
   bits, the range extensions' tools, screen content. **The picture hash** each stream may carry (`src/h265_sei.cyr`,
   D.3.20) is read in its three kinds. With the parameter sets, 1,473,536 elements equal HM's reading.
+- **Which pictures H.265's refer to** (bite 4, `src/h265_dpb.cyr`): each picture's order count (8.3.1), the reference
+  picture set and every picture's mark (8.3.2), each slice's two lists (8.3.4), and the pictures that are not decoded,
+  RASL pictures where decoding begins and whatever comes before a stream's first random access point (8.1.3). As numbers
+  still: the samples come next. Over the 147 streams they equal a port of those clauses written from the standard's text,
+  and the port equals HM's own log, picture by picture.
 - **`make conformance-h265`** (`scripts/conformance-h265.py`): the gate of the 0.10.x arc, over the 147 streams of the
   JCT-VC suite for version 1, each pinned by its sum in `tests/h265/hevc_v1.tsv` with the MD5 of its pictures, which HM
   confirms for all of them.

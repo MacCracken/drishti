@@ -108,20 +108,20 @@ def weights(sh, x, refs, dy, dc):
     return out
 
 
-def derived(sh, sps, pps):
-    """what 7.4.7 makes of an independent segment's header, in the order of slice_values( ) in the suite"""
-    t = sh.get('slice_type')
-    b, inter = t == B, t != I
-    sets = sps_sets(sps)
-    rps, idx = ([], [], [], []), 0
+def short_term(sh, sps, sets):
+    """(the picture's short-term set, CurrRpsIdx) (7.4.7.1)"""
     names = [n for n, _ in sh.e]
-    if 'short_term_ref_pic_set_sps_flag' in names:
-        if sh.get('short_term_ref_pic_set_sps_flag'):
-            idx = sh.get('short_term_ref_pic_set_idx')
-            rps = sets[idx]
-        else:
-            idx = len(sets)
-            rps = st_ref_pic_set(sh.e, names.index('short_term_ref_pic_set_sps_flag') + 1, idx, idx, sets)[0]
+    if 'short_term_ref_pic_set_sps_flag' not in names:   # an IDR picture
+        return ([], [], [], []), 0
+    if sh.get('short_term_ref_pic_set_sps_flag'):
+        idx = sh.get('short_term_ref_pic_set_idx')
+        return sets[idx], idx
+    idx = len(sets)
+    return st_ref_pic_set(sh.e, names.index('short_term_ref_pic_set_sps_flag') + 1, idx, idx, sets)[0], idx
+
+
+def long_term(sh, sps):
+    """[(PocLsbLt, UsedByCurrPicLt, delta_poc_msb_present_flag, DeltaPocMsbCycleLt)] (7.4.7.1)"""
     lt_sps, lt_own = sh.get('num_long_term_sps'), sh.get('num_long_term_pics')
     lt = []
     it = iter([(n, v) for n, v in sh.e if n in ('lt_idx_sps', 'poc_lsb_lt', 'used_by_curr_pic_lt_flag',
@@ -137,6 +137,16 @@ def derived(sh, sps, pps):
         if i not in (0, lt_sps):
             cycle += lt[-1][3]
         lt.append((poc, used, there, cycle))
+    return lt
+
+
+def derived(sh, sps, pps):
+    """what 7.4.7 makes of an independent segment's header, in the order of slice_values( ) in the suite"""
+    t = sh.get('slice_type')
+    b, inter = t == B, t != I
+    rps, idx = short_term(sh, sps, sps_sets(sps))
+    lt = long_term(sh, sps)
+    names = [n for n, _ in sh.e]
     total = sum(rps[1]) + sum(rps[3]) + sum(x[1] for x in lt)
     r0 = sh.get('num_ref_idx_l0_active_minus1', pps.get('num_ref_idx_l0_default_active_minus1')) + 1 if inter else 0
     r1 = sh.get('num_ref_idx_l1_active_minus1', pps.get('num_ref_idx_l1_default_active_minus1')) + 1 if b else 0

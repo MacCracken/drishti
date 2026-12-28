@@ -11,18 +11,22 @@ SECTIONS:
            same units, and in each the same elements in the same order, names, values and lengths in bits.
   ff       every stream: the same against ffmpeg's trace_headers (its CBS parser), a second reading independent of HM,
            which also gives each element's bit position in its unit.
+  refs     every stream: each picture's order count, which pictures are marked as references and which it refers to, and
+           each slice's two lists (8.3.1, 8.3.2, 8.3.4), against a port of those clauses (scripts/refs/h265_refs_ref.py)
+           over HM's reading of the headers; and the port against HM's own log: the pictures it decodes, in order, with
+           their counts, sub-layers and lists.
 What is compared: every VPS, SPS and PPS, every slice segment's header and every picture hash, whole.
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, each ends MATCHED, REGRESSED or
 SKIPPED, and one that could not be judged is REGRESSED. Nothing is scored from an earlier run's files but HM's header
-elements, kept under build/h265-hm by the sum of the stream and of the HM that read it.
+elements and log, kept under build/h265-hm by the sum of the stream and of the HM that read it.
 
 EXIT: 0 = every case ran and matched; 1 = a regression or an unjudgeable case; 2 = no regression, but something was
 skipped (no network for a zip, no HM, no ffmpeg). H265_CONF_ALLOW_SKIP=1 accepts a partial run (exit 0).
 
 ENVIRONMENT:
   H265_CONF_ONLY      a regex: run only the streams whose name matches
-  H265_CONF_SECTIONS  comma list of hm,ff (default all)
+  H265_CONF_SECTIONS  comma list of hm,ff,refs (default all)
   H265_CONF_JOBS      parallel cases (default: the CPU count)
   H265_CONF_VECTORS   where the zips are cached (default build/h265-vectors/zips)
   H265_CONF_KEEP=1    keep the work directories (build/h265-conformance/)
@@ -41,6 +45,8 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 
 
 def load(name, *path):
+    if name in sys.modules:   # (the ports load this script too: one conflib for all, whose jobs the workers look up)
+        return sys.modules[name]
     sp = importlib.util.spec_from_file_location(name, os.path.join(ROOT, *path))
     m = importlib.util.module_from_spec(sp)
     sys.modules[name] = m   # (the worker processes look a function up by its module)
@@ -53,10 +59,11 @@ WORK = os.path.join(ROOT, 'build', 'h265-conformance')
 VDIR = os.environ.get('H265_CONF_VECTORS', os.path.join(ROOT, 'build', 'h265-vectors', 'zips'))
 PROG = os.path.join(ROOT, 'build', 'drishti-h265-conformance')
 HM = os.path.join(ROOT, 'ref', 'hm', 'bin', 'TAppDecoderAnalyserStatic')
+HM_PLAIN = os.path.join(ROOT, 'ref', 'hm', 'bin', 'TAppDecoderStatic')
 HM_KEPT = os.path.join(ROOT, 'build', 'h265-hm')
 MANIFEST = os.path.join(ROOT, 'tests', 'h265', 'hevc_v1.tsv')
 URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/%s.zip'
-CASES = {'hm': 147, 'ff': 147}
+CASES = {'hm': 147, 'ff': 147, 'refs': 147}
 TIMEOUT = 600   # seconds a program may take over one stream
 
 # HM's and ffmpeg's names for what the standard calls otherwise
@@ -185,6 +192,72 @@ def hm_units(v, stream):
     return out, None
 
 
+def hm_log(v, stream):
+    """(HM's log of the pictures it decodes: [(PicOrderCntVal, TemporalId, list 0, list 1)], None) or (None, why not)"""
+    if not os.path.exists(HM_PLAIN):
+        return None, 'skip: no HM (scripts/refs/h265_hm.py build)'
+    key = hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM_PLAIN)[:12]
+    kept = os.path.join(HM_KEPT, key + '.log.gz')
+    if not os.path.exists(kept):
+        wd = os.path.join(WORK, 'log-' + v.name)
+        shutil.rmtree(wd, ignore_errors=True)
+        os.makedirs(wd)
+        os.makedirs(HM_KEPT, exist_ok=True)
+        with open(os.path.join(wd, 's.265'), 'wb') as f:
+            f.write(stream)
+        r = subprocess.run([HM_PLAIN, '-b', os.path.join(wd, 's.265'), '-d', '0'], capture_output=True, text=True,
+                           errors='replace', stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+        if r.returncode != 0:
+            return None, 'HM stopped with exit %d' % r.returncode
+        part = kept + '.part.%d' % os.getpid()
+        with gzip.open(part, 'wt') as g:
+            g.write(r.stdout)
+        os.replace(part, kept)
+        shutil.rmtree(wd, ignore_errors=True)
+    out = []
+    with gzip.open(kept, 'rt') as f:
+        for m in re.finditer(r'POC +(-?\d+) TId: (\d) \( .-SLICE, QP *-?\d+ \) \[DT[^]]*\] \[L0 ([-\d ]*)\] \[L1 ([-\d ]*)\]', f.read()):
+            out.append((int(m.group(1)), int(m.group(2)), m.group(3).split(), m.group(4).split()))
+    return out, None
+
+
+def refs_case(v, stream, mine, theirs):
+    """why the reference pictures are not what they should be, or None; and how many lines were compared"""
+    slices = sys.modules['h265_slice_ref']
+    port = sys.modules['h265_refs_ref'].Refs(slices)
+    theirs = iter(theirs)
+    log, n = [], 0
+    for k, u in enumerate(raw_units(stream)):
+        t, tid = (u[0] >> 1) & 63, (u[1] & 7) - 1
+        if (u[0] & 1) << 5 | u[1] >> 3:   # nuh_layer_id
+            continue
+        e = []
+        if kind(t) in ('SPS', 'PPS', 'slice'):
+            e = [(0, name, value) for name, _, value in next(theirs)[1]]
+        want = port.unit(t, tid, slices.Unit(e))
+        if want != mine[k][3]:
+            return 'unit %d: %s, drishti %s' % (k, want, mine[k][3]), 0
+        n += len(want)
+        for line in want:
+            w = line.split()
+            if w[1] == 'pic':
+                log.append((int(w[2]), tid, [], []))
+            elif w[1] == 'lists':
+                log[-1] = log[-1][:2] + (w[3:w.index('l1')], w[w.index('l1') + 1:])
+        if not port.drop and slices.I in [value for _, name, value in e if name == 'slice_type']:
+            log[-1] = log[-1][:2] + ([], [])   # (HM's log has the lists of a picture's last slice)
+    hm, why = hm_log(v, stream)
+    if hm is None:
+        return why, 0
+    if hm != log:
+        return 'picture %s' % first_difference(hm, log).replace('element ', '').replace('drishti', 'the port'), 0
+    return None, n + len(log)
+
+
+def raw_units(stream):
+    return [u.rstrip(b'\0') for u in stream.split(b'\0\0\1')[1:]]
+
+
 def apart(unit):
     """HM keeps some SEI units until it has read the slice they stand by, and reads them then: no unit begins there"""
     i = next((i for i, e in enumerate(unit) if e[0] == 'payload_type'), 0)
@@ -218,6 +291,13 @@ def whole_hashes(unit):
             v = (v << 8) | e[2]
         out.append((unit[i][0], 8 * len(unit[i:i + size]), v))
     return out
+
+
+def hm_kinds(units):
+    """HM's reading as [(kind, what of its elements is compared)], a unit once"""
+    units = [(KINDS[u[0][0]], u) for w in units for u in apart(w) if u and u[0][0] in KINDS]
+    units = [(t, compared(t, extension_bits(joined(u)))) for t, u in once(units)]
+    return [(t, whole_hashes(u)) for t, u in units if u]
 
 
 def ff_units(path):
@@ -256,14 +336,14 @@ def ff_units(path):
 
 def sets_first(stream):
     """the stream with its VPSs first, then its SPSs, then its PPSs, then the rest"""
-    units = [u.rstrip(b'\0') for u in stream.split(b'\0\0\1')[1:]]
+    units = raw_units(stream)
     units.sort(key=lambda u: ORDER.get(kind((u[0] >> 1) & 63), 3))
     return b''.join(b'\0\0\0\1' + u for u in units)
 
 
 def ours(v, stream, sec):
-    """drishti's reading: (a list of (NAL unit type, elements as (position, name, value), error or None), None), or
-    (None, why not); the stream lies at .../build/h265-input.265 of the case's directory"""
+    """drishti's reading: (a list of (NAL unit type, elements as (position, name, value), error or None, its lines on
+    reference pictures), None), or (None, why not); the stream lies at .../build/h265-input.265 of the case's directory"""
     wd = os.path.join(WORK, sec + '-' + v.name)
     shutil.rmtree(wd, ignore_errors=True)
     os.makedirs(os.path.join(wd, 'build'))
@@ -278,9 +358,11 @@ def ours(v, stream, sec):
     with open(os.path.join(wd, 'build', 'h265-trace.txt')) as f:
         for line in f:
             if line.startswith('# nal '):
-                out.append([int(line.split()[3]), [], None])
+                out.append([int(line.split()[3]), [], None, []])
             elif line.startswith('# error '):
                 out[-1][2] = int(line.split()[2])
+            elif line.startswith('#'):
+                out[-1][3].append(line.strip())
             else:
                 pos, name, value = line.split()
                 out[-1][1].append((int(pos), name, int(value)))
@@ -304,14 +386,22 @@ def case(v, sec):
     failed = [(k, u[0], u[2]) for k, u in enumerate(mine) if u[2] is not None]
     if failed:
         return (sec, v.name, 'REGRESSED', 'unit %d (type %d) does not parse: error %d' % failed[0])
+    if sec == 'refs':
+        theirs, why = hm_units(v, stream)
+        if theirs is not None:
+            theirs = [u for u in hm_kinds(theirs) if u[0] in ('SPS', 'PPS', 'slice')]
+            why, n = refs_case(v, stream, mine, theirs)
+        if why is not None:
+            return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+        if n == 0:
+            return (sec, v.name, 'REGRESSED', 'cannot judge: no picture')
+        return done(sec, v, '%d lines' % n)
     mine = [(kind(u[0]), u[1]) for u in mine if kind(u[0]) and u[1]]
     if sec == 'hm':
         theirs, why = hm_units(v, stream)
         if theirs is None:
             return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
-        theirs = [(KINDS[u[0][0]], u) for w in theirs for u in apart(w) if u and u[0][0] in KINDS]
-        theirs = [(t, compared(t, extension_bits(joined(u)))) for t, u in once(theirs)]
-        theirs = [(t, whole_hashes(u)) for t, u in theirs if u]
+        theirs = hm_kinds(theirs)
         pairs = [(t, u, measured(m[1], u), m[0]) for (t, u), m in zip(theirs, mine)]
     else:
         path = os.path.join(WORK, sec + '-' + v.name, 'build', 'h265-input.265')
@@ -336,9 +426,13 @@ def case(v, sec):
         if t != mt or u != m:
             return (sec, v.name, 'REGRESSED', 'unit %d (%s, drishti %s), %s' % (k, t, mt, first_difference(u, m)))
         n += len(u)
+    return done(sec, v, '%d units, %d elements' % (len(pairs), n))
+
+
+def done(sec, v, what):
     if os.environ.get('H265_CONF_KEEP') != '1':
         shutil.rmtree(os.path.join(WORK, sec + '-' + v.name), ignore_errors=True)
-    return (sec, v.name, 'MATCHED', '%d units, %d elements' % (len(pairs), n))
+    return (sec, v.name, 'MATCHED', what)
 
 
 def compared(t, unit, at=0):
@@ -385,6 +479,8 @@ def main():
     if b.returncode != 0 or not os.path.exists(PROG):
         print('h265 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
         return 1
+    load('h265_slice_ref', 'scripts', 'refs', 'h265_slice_ref.py')
+    load('h265_refs_ref', 'scripts', 'refs', 'h265_refs_ref.py')
     vectors = [v for v in manifest() if re.search(only, v.name)]
     vectors.sort(key=lambda v: -v.bytes)   # the longest first: the last to end is then a short one
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in vectors]

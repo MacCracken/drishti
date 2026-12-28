@@ -1,0 +1,840 @@
+# tests/h265_dpb.tcyr — H.265's decoded picture buffer as numbers (src/h265_dpb.cyr, 0.10.0): picture order count
+# (8.3.1), reference picture set (8.3.2), reference picture lists (8.3.4), and the pictures that are not decoded
+# (8.1.3).
+#
+# Known answers from outside: random chains of pictures of every type, with long-term and lost ones, run through a port
+# of those clauses written from the standard's text (scripts/refs/h265_refs_ref.py chains), which is held to HM's log on
+# the 147 conformance streams, as this module is to it (make conformance-h265, section refs). The edges are by hand.
+include "src/main.cyr"
+
+var D = 0;
+var A = 0;     # an H265Act, of which only the SPS's log2 of MaxPicOrderCntLsb is asked for
+var H = 0;     # an H265Sh, of which only the reference pictures' fields are
+fn poc_bits(n): i64 { store64(A + H265ACT_SPS + H265SPS_POC_BITS, n); return 0; }
+fn begin(bits): i64 {   # a new buffer, with what looks like one more picture behind its end, which nothing may touch
+    D = alloc(H265DPB_SIZE + H265PIC_SIZE);
+    dr_copy(D, h265_dpb_new(), H265DPB_SIZE);
+    store64(D + H265DPB_SIZE + H265PIC_POC, 1);
+    store64(D + H265DPB_SIZE + H265PIC_MARK, H265_MARK_SHORT);
+    poc_bits(bits);
+    return 0;
+}
+
+# ---- what the module makes of a picture, in the port's words ----
+fn poc_of(s): i64 { return load64(h265_dpb_pic(D, s) + H265PIC_POC); }
+fn say_poc(s): i64 {
+    dr_tr_text(" ");
+    if (s < 0) { return dr_tr_text("-"); }
+    return dr_tr_num(poc_of(s));
+}
+fn say_marked(mark): i64 {
+    var last = 0 - 4294967296;
+    var found = 1;
+    while (found) {
+        found = 0;
+        var next = 4294967296;
+        var i = 0;
+        while (i < H265DPB_SLOTS) {
+            if ((load64(h265_dpb_pic(D, i) + H265PIC_MARK) == mark) && (i != load64(D + H265DPB_CUR))) {
+                if ((poc_of(i) > last) && (poc_of(i) < next)) { next = poc_of(i); found = 1; }
+            }
+            i = i + 1;
+        }
+        if (found) { dr_tr_text(" "); dr_tr_num(next); }
+        last = next;
+    }
+    return 0;
+}
+fn say_slots(name, at, n): i64 {
+    dr_tr_text(name);
+    var i = 0;
+    while (i < n) { say_poc(load64(D + at + (i * 8))); i = i + 1; }
+    return 0;
+}
+fn say_picture(): i64 {
+    if (load64(D + H265DPB_DROPPED)) { return dr_tr_text("# dropped\n"); }
+    dr_tr_text("# pic");
+    say_poc(load64(D + H265DPB_CUR));
+    dr_tr_text(" short");
+    say_marked(H265_MARK_SHORT);
+    dr_tr_text(" long");
+    say_marked(H265_MARK_LONG);
+    say_slots(" before", H265DPB_BEFORE + 8, load64(D + H265DPB_BEFORE));
+    say_slots(" after", H265DPB_AFTER + 8, load64(D + H265DPB_AFTER));
+    say_slots(" lt", H265DPB_LONG + 8, load64(D + H265DPB_LONG));
+    return dr_tr_text("\n");
+}
+fn say_lists(): i64 {
+    say_slots("# lists l0", H265DPB_LIST0, load64(H + H265SH_REFS0));
+    say_slots(" l1", H265DPB_LIST1, load64(H + H265SH_REFS1));
+    return dr_tr_text("\n");
+}
+# the text so far is `want`; then none
+fn said(want, what): i64 {
+    var n = dr_tr_len();
+    store8(dr_tr_buf() + n, 0);
+    assert_streq(dr_tr_buf(), want, what);
+    dr_tr_clear();
+    return 0;
+}
+
+# ---- chains out of the port ----
+var Row = 0;
+fn num(): i64 {   # the next number of the row
+    var neg = load8(Row) == 45;
+    if (neg) { Row = Row + 1; }
+    var v = 0;
+    while (load8(Row) != 32) { v = (v * 10) + load8(Row) - 48; Row = Row + 1; }
+    Row = Row + 1;
+    if (neg) { return 0 - v; }
+    return v;
+}
+fn chain_begin(bits): i64 { begin(bits); dr_tr_clear(); return 0; }
+fn chain_end_of_sequence(): i64 { return h265_dpb_end_of_sequence(D); }
+fn chain_is(want): i64 {
+    var x = 7;
+    var i = 0;
+    while (i < dr_tr_len()) { x = (x * 1000003) ^ load8(dr_tr_buf() + i); i = i + 1; }
+    assert_eq(x, want, "every picture's count, marks and lists as the port has them");
+    dr_tr_clear();
+    return 0;
+}
+fn side(deltas, used, n): i64 {
+    var i = 0;
+    var u = 0;
+    while (i < n) {
+        store64(deltas + (i * 8), num());
+        u = u | (num() << i);
+        i = i + 1;
+    }
+    store64(used, u);
+    return 0;
+}
+fn row(s): i64 {
+    Row = s;
+    dr_fill(H, 0, H265SH_SIZE);
+    store64(H + H265SH_NAL_TYPE, num());
+    store64(H + H265SH_TID, num());
+    store64(H + H265SH_POC_LSB, num());
+    var r = H + H265SH_RPS;
+    store64(r + H265RPS_NEG, num());
+    store64(r + H265RPS_POS, num());
+    side(r + H265RPS_DELTA0, r + H265RPS_USED0, load64(r + H265RPS_NEG));
+    side(r + H265RPS_DELTA1, r + H265RPS_USED1, load64(r + H265RPS_POS));
+    var n = num();
+    store64(H + H265SH_NUM_LT, n);
+    var i = 0;
+    while (i < n) {
+        store64(H + H265SH_LT_POC + (i * 8), num());
+        store64(H + H265SH_LT_USED, load64(H + H265SH_LT_USED) | (num() << i));
+        store64(H + H265SH_LT_MSB, load64(H + H265SH_LT_MSB) | (num() << i));
+        store64(H + H265SH_LT_CYCLE + (i * 8), num());
+        i = i + 1;
+    }
+    store64(H + H265SH_TYPE, num());
+    var x = 0;
+    while (x < 2) {
+        store64(H + H265SH_REFS0 + (x * 8), num());
+        store64(H + H265SH_MOD0 + (x * 8), num());
+        i = 0;
+        while ((load64(H + H265SH_MOD0 + (x * 8)) != 0) && (i < load64(H + H265SH_REFS0 + (x * 8)))) {
+            store8(H + H265SH_LIST + (x * 16) + i, num());
+            i = i + 1;
+        }
+        x = x + 1;
+    }
+    assert_eq(load8(Row), 0, "a row read to its end");
+    assert_eq(h265_dpb_begin(D, A, H), DR_OK, "a picture begins");
+    say_picture();
+    if ((load64(D + H265DPB_DROPPED) == 0) && (load64(H + H265SH_TYPE) != H265_SLICE_I)) {
+        h265_dpb_lists(D, H);
+        say_lists();
+    }
+    return 0;
+}
+fn test_chains(): i64 {
+    chain_begin(4);
+    row("1 1 1 0 0 0 2 0 0 0 0 ");
+    row("1 0 8 0 0 0 2 0 0 0 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 2 4 1 0 -4 1 0 1 1 0 0 0 ");
+    row("9 2 1 1 1 -1 0 3 0 1 12 1 1 0 1 1 0 0 0 ");
+    row("0 0 12 0 1 8 1 0 1 1 0 0 0 ");
+    row("9 2 13 1 1 -1 1 7 1 0 1 4 0 0 0 ");
+    row("1 0 0 1 1 -4 0 4 0 1 4 1 1 1 0 1 0 15 0 ");
+    row("21 0 8 0 2 4 1 8 1 0 2 0 0 0 0 ");
+    row("1 0 3 0 1 5 1 0 0 15 0 3 0 ");
+    row("1 0 11 1 0 -8 1 1 8 1 0 0 1 4 0 0 0 ");
+    chain_end_of_sequence();
+    row("21 0 6 0 2 2 1 3 0 0 2 0 0 0 0 ");
+    row("5 1 14 0 1 7 1 0 0 1 0 2 0 ");
+    row("7 0 0 1 0 -2 1 0 0 2 0 3 0 ");
+    row("8 2 8 0 1 3 1 0 1 3 0 0 0 ");
+    row("4 0 14 0 0 0 2 0 0 0 0 ");
+    row("1 0 11 0 0 1 14 1 1 0 0 2 0 1 0 ");
+    row("5 0 3 0 2 8 0 12 1 0 0 2 0 15 0 ");
+    row("1 0 11 0 1 8 0 0 2 0 0 0 0 ");
+    row("9 1 8 0 2 3 1 9 0 0 0 1 0 2 0 ");
+    row("1 0 10 0 0 1 0 1 1 0 1 3 0 0 0 ");
+    row("1 0 14 1 1 -4 0 7 1 1 8 1 1 3 0 3 1 1 0 0 3 0 ");
+    row("1 0 6 0 1 8 1 0 0 15 0 1 0 ");
+    row("21 0 9 1 1 -3 1 5 0 0 2 0 0 0 0 ");
+    row("1 0 10 2 0 -1 1 -4 1 0 0 2 0 1 1 0 ");
+    row("0 0 11 2 0 -2 0 -5 0 0 2 0 0 0 0 ");
+    row("2 0 3 0 0 4 6 0 0 0 9 0 1 1 11 1 1 1 0 1 1 0 0 4 0 2 0 ");
+    row("1 1 11 2 0 -5 1 -8 0 0 1 1 0 0 0 ");
+    row("5 0 9 1 1 -6 1 2 0 0 0 1 0 1 0 ");
+    chain_end_of_sequence();
+    row("19 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 2 8 0 0 0 2 0 0 0 0 ");
+    row("1 0 9 1 0 -1 0 0 2 0 0 0 0 ");
+    row("6 0 8 0 0 0 2 0 0 0 0 ");
+    row("19 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 0 14 0 0 0 2 0 0 0 0 ");
+    row("0 0 2 1 1 -4 1 5 1 0 0 2 0 1 1 0 ");
+    row("0 0 0 1 0 -2 1 0 0 3 0 1 0 ");
+    chain_end_of_sequence();
+    row("21 0 14 0 1 2 1 1 14 1 1 0 2 0 0 0 0 ");
+    row("0 0 6 0 0 1 14 0 1 1 2 0 0 0 0 ");
+    row("0 0 8 0 0 0 2 0 0 0 0 ");
+    row("5 2 9 0 0 1 8 0 1 0 2 0 0 0 0 ");
+    row("1 0 13 0 0 0 2 0 0 0 0 ");
+    row("1 2 10 0 1 3 1 0 0 1 0 1 0 ");
+    row("1 0 11 0 2 15 1 18 0 0 0 3 0 1 0 ");
+    row("1 0 13 1 0 -2 0 1 4 1 1 1 0 2 0 15 0 ");
+    chain_is(2053241618255733688);
+    chain_begin(4);
+    row("19 0 0 0 0 0 2 0 0 0 0 ");
+    row("5 1 8 1 0 -8 1 0 1 1 0 0 0 ");
+    row("3 0 0 2 0 -8 0 -16 1 0 0 15 0 1 0 ");
+    row("4 1 8 1 0 -8 1 0 0 1 0 3 0 ");
+    row("2 0 9 1 0 -1 0 1 0 0 0 0 2 0 0 0 0 ");
+    row("5 2 6 0 2 3 0 10 0 0 2 0 0 0 0 ");
+    row("1 0 14 1 0 -8 0 0 2 0 0 0 0 ");
+    row("1 1 2 0 0 1 14 1 0 0 1 2 0 0 0 ");
+    row("1 2 1 1 1 -3 0 1 1 0 1 1 0 0 0 ");
+    row("18 0 14 0 0 0 2 0 0 0 0 ");
+    row("17 0 12 0 0 1 14 1 1 0 2 0 0 0 0 ");
+    row("1 0 9 0 1 3 0 0 2 0 0 0 0 ");
+    row("1 0 10 0 1 2 0 0 2 0 0 0 0 ");
+    row("0 0 11 1 0 -1 1 0 0 1 0 15 0 ");
+    row("8 0 15 2 0 -4 1 -5 1 0 0 4 0 1 1 1 ");
+    row("9 1 3 1 0 -9 0 0 2 0 0 0 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("9 1 8 0 1 8 0 0 2 0 0 0 0 ");
+    row("8 0 15 0 1 1 1 0 1 2 0 0 0 ");
+    row("6 0 1 1 0 -1 1 0 0 3 0 2 0 ");
+    row("1 0 15 0 2 1 1 2 1 0 1 2 1 0 1 0 0 ");
+    row("1 2 7 3 0 -6 1 -7 1 -8 0 0 0 3 0 3 1 1 0 1 ");
+    row("9 0 15 2 0 -8 0 -16 1 1 1 1 0 0 0 4 1 1 1 1 0 2 0 ");
+    row("1 0 2 1 0 -1 1 1 15 1 1 1 0 15 1 0 1 1 1 1 1 1 0 0 1 0 0 0 1 1 2 1 1 0 ");
+    row("9 2 3 2 0 -1 1 -4 0 1 1 0 0 0 0 2 0 3 0 ");
+    row("4 0 3 2 0 -1 1 -2 1 1 15 0 0 0 0 2 1 0 0 2 1 0 1 ");
+    row("1 0 11 3 0 -8 0 -10 1 -12 0 0 1 2 0 0 0 ");
+    row("9 0 15 1 0 -4 1 0 0 2 0 3 0 ");
+    row("1 0 13 1 1 -2 1 4 0 0 1 1 0 0 0 ");
+    row("1 2 10 0 3 1 1 3 1 10 1 0 0 15 1 0 2 0 0 1 1 1 2 1 0 2 0 0 1 0 2 0 ");
+    row("4 0 2 3 0 -5 0 -7 1 -8 1 0 1 2 1 0 1 0 0 ");
+    row("1 0 15 2 1 -2 1 -4 0 3 1 1 4 1 1 0 0 2 0 3 0 ");
+    row("1 0 13 1 2 -2 0 2 1 5 1 0 1 4 1 0 1 0 0 0 0 ");
+    row("0 2 5 3 1 -3 1 -6 1 -8 1 8 1 1 11 1 0 0 0 7 1 4 3 0 3 3 1 4 1 0 ");
+    row("18 0 3 2 1 -1 1 -8 1 2 1 1 15 0 0 0 2 0 0 0 0 ");
+    row("0 2 1 0 0 0 2 0 0 0 0 ");
+    row("0 1 9 0 0 2 1 1 1 0 0 1 1 2 0 15 0 15 0 ");
+    row("2 1 7 1 2 -6 1 2 1 4 1 0 0 5 0 2 0 ");
+    row("4 2 10 2 0 -1 1 -3 1 0 1 3 0 0 0 ");
+    row("1 0 2 2 0 -8 1 -9 0 1 7 1 0 0 1 3 0 0 0 ");
+    row("1 0 10 0 0 0 2 0 0 0 0 ");
+    row("0 2 5 0 0 0 2 0 0 0 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("4 0 3 1 0 -3 1 0 0 1 0 2 0 ");
+    row("16 0 5 2 0 -2 0 -5 0 0 2 0 0 0 0 ");
+    chain_is(4207712162055582746);
+    chain_begin(5);
+    row("1 0 1 0 0 0 2 0 0 0 0 ");
+    row("1 0 27 0 0 1 10 1 1 3 1 1 0 0 0 ");
+    row("1 2 29 0 0 0 2 0 0 0 0 ");
+    row("1 0 30 0 0 0 2 0 0 0 0 ");
+    row("21 0 29 0 0 0 2 0 0 0 0 ");
+    row("0 0 26 0 0 1 29 0 1 0 2 0 0 0 0 ");
+    row("1 2 2 0 0 0 2 0 0 0 0 ");
+    row("7 2 0 0 1 2 1 0 1 1 0 0 0 ");
+    row("7 0 30 0 0 0 2 0 0 0 0 ");
+    row("9 0 4 0 0 1 30 1 0 0 0 15 0 2 0 ");
+    row("1 2 7 0 0 0 2 0 0 0 0 ");
+    row("3 0 11 1 0 -4 1 0 0 3 0 2 0 ");
+    row("1 1 12 1 1 -5 1 1 0 1 11 0 1 0 0 15 0 2 0 ");
+    row("0 1 17 0 2 26 1 27 1 0 0 2 1 1 0 3 0 ");
+    row("9 1 18 0 0 1 17 1 1 0 0 3 0 3 0 ");
+    row("9 2 19 0 0 0 2 0 0 0 0 ");
+    row("0 2 1 1 0 -16 1 1 14 1 1 0 0 2 0 1 1 0 ");
+    row("1 0 5 1 1 -4 1 7 0 0 1 1 0 0 0 ");
+    row("2 0 28 0 2 5 1 9 1 0 0 15 0 2 0 ");
+    row("18 0 23 0 2 5 0 14 0 0 2 0 0 0 0 ");
+    chain_end_of_sequence();
+    row("16 0 27 0 0 1 23 1 0 0 2 0 0 0 0 ");
+    row("1 0 28 1 0 -1 1 0 0 1 0 3 0 ");
+    chain_end_of_sequence();
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 0 31 0 0 0 2 0 0 0 0 ");
+    row("5 0 15 1 1 -16 1 8 1 1 31 1 1 2 0 3 1 1 1 1 5 0 ");
+    row("1 1 14 1 1 -15 1 1 1 0 1 15 0 0 0 ");
+    row("1 0 0 1 1 -1 1 14 0 0 0 1 0 2 0 ");
+    row("0 1 29 0 1 2 1 0 0 15 0 3 0 ");
+    row("9 1 28 0 1 3 0 0 2 0 0 0 0 ");
+    row("1 0 26 0 2 3 1 5 0 0 0 3 0 3 0 ");
+    row("1 0 25 0 1 6 1 1 26 0 1 0 0 1 0 1 0 ");
+    row("1 2 28 1 0 -2 0 1 31 0 1 0 2 0 0 0 0 ");
+    row("7 0 26 0 2 2 1 5 1 1 0 1 1 3 1 15 0 0 0 ");
+    row("9 0 30 1 0 -2 0 0 2 0 0 0 0 ");
+    row("1 0 27 1 2 -1 1 1 1 10 0 0 0 1 0 2 0 ");
+    row("8 1 25 0 2 2 1 3 0 1 26 1 0 0 1 1 0 0 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 0 3 0 0 0 2 0 0 0 0 ");
+    row("4 0 11 1 0 -8 1 0 0 1 0 3 0 ");
+    row("7 1 15 2 0 -4 1 -12 1 0 0 2 0 2 1 1 1 ");
+    row("0 0 10 0 0 3 3 0 0 0 11 0 0 0 15 1 0 0 0 3 0 1 0 ");
+    row("2 0 8 1 3 -5 0 2 1 7 1 14 0 0 0 4 1 1 1 0 1 3 1 1 0 0 ");
+    row("0 0 7 0 2 1 1 3 0 1 23 1 1 0 0 2 0 2 0 ");
+    row("9 2 15 1 0 -7 1 2 7 0 0 0 10 0 1 0 0 3 0 3 0 ");
+    row("16 0 23 0 4 16 1 17 1 19 0 28 1 0 2 0 0 0 0 ");
+    chain_is(8485036276459006008);
+    chain_begin(6);
+    row("19 0 0 0 0 0 2 0 0 0 0 ");
+    row("8 2 59 0 1 5 0 0 2 0 0 0 0 ");
+    row("8 2 63 0 0 0 2 0 0 0 0 ");
+    row("0 0 40 0 1 1 1 0 0 3 0 15 0 ");
+    row("1 1 8 0 0 2 40 0 1 0 17 1 1 3 0 3 0 15 0 ");
+    row("7 1 3 0 1 5 1 0 1 1 0 0 0 ");
+    row("9 0 35 0 0 0 2 0 0 0 0 ");
+    row("9 0 27 2 0 -19 1 -24 0 0 1 3 0 0 0 ");
+    row("1 2 0 0 0 0 2 0 0 0 0 ");
+    row("1 0 3 0 0 0 2 0 0 0 0 ");
+    row("0 0 5 0 0 0 2 0 0 0 0 ");
+    row("3 2 4 0 0 1 5 0 0 0 2 0 0 0 0 ");
+    row("0 0 63 0 2 5 1 6 1 0 0 15 0 4 0 ");
+    row("0 2 31 1 0 -32 1 1 4 1 1 0 0 4 1 1 0 0 0 3 0 ");
+    row("3 0 33 1 0 -29 0 3 63 1 0 0 31 0 1 0 27 1 1 3 0 2 0 1 0 ");
+    row("0 0 56 2 0 -23 1 -25 1 0 0 3 0 3 0 ");
+    row("1 0 57 1 0 -24 0 1 56 1 0 0 0 15 0 1 0 ");
+    row("19 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 0 1 0 0 1 0 0 1 0 2 0 0 0 0 ");
+    row("3 2 2 2 1 -1 1 -2 1 9 0 1 14 1 1 2 0 3 0 5 0 ");
+    row("1 0 3 2 0 -1 0 -2 0 0 2 0 0 0 0 ");
+    row("0 1 4 2 0 -1 0 -2 1 1 1 1 1 0 0 1 1 1 1 0 ");
+    row("17 0 12 3 0 -9 1 -10 1 -11 1 0 2 0 0 0 0 ");
+    chain_end_of_sequence();
+    row("21 0 45 1 0 -33 1 0 2 0 0 0 0 ");
+    row("1 0 46 1 0 -1 1 0 1 1 0 0 0 ");
+    row("1 0 14 0 3 31 0 32 1 38 0 0 1 3 0 0 0 ");
+    row("5 2 46 1 0 -32 1 0 1 1 0 0 0 ");
+    row("1 1 43 1 0 -29 1 1 15 1 1 0 0 15 0 15 0 ");
+    row("1 0 44 2 0 -1 1 -30 1 0 0 2 0 15 1 1 1 1 1 1 1 0 1 0 1 0 1 1 0 1 ");
+    row("9 0 42 0 2 1 0 2 1 1 14 1 0 0 0 2 0 4 0 ");
+    row("1 2 47 2 0 -3 1 -33 1 1 43 1 1 0 1 3 0 0 0 ");
+    row("1 1 46 0 0 2 14 1 0 0 47 1 0 0 0 3 1 0 1 0 1 1 1 ");
+    row("1 0 50 2 1 -3 1 -4 1 6 0 0 0 1 1 1 2 1 1 0 ");
+    row("1 1 48 0 1 6 1 0 0 3 0 15 0 ");
+    row("2 0 16 1 0 -32 1 0 0 15 0 3 0 ");
+    row("0 0 24 0 1 6 1 1 16 0 1 0 1 1 0 0 0 ");
+    row("0 1 28 0 0 1 24 1 0 0 1 15 0 0 0 ");
+    row("2 0 27 1 1 -3 1 1 1 0 0 2 0 1 1 0 ");
+    row("2 0 29 1 1 -1 0 3 1 1 27 1 0 0 0 4 0 4 1 1 1 1 0 ");
+    row("4 1 37 2 0 -8 0 -10 1 1 28 1 0 0 1 15 1 0 1 0 1 0 0 0 0 1 0 1 0 0 1 0 0 0 ");
+    row("1 0 32 2 1 -3 0 -4 1 5 0 0 1 1 0 0 0 ");
+    row("0 0 35 2 1 -3 1 -6 0 2 1 0 0 2 0 4 0 ");
+    row("9 0 33 2 1 -1 1 -4 1 2 1 0 0 2 0 2 1 1 0 ");
+    row("1 0 36 2 1 -1 1 -7 1 1 1 0 0 5 1 2 1 1 1 1 3 1 1 0 1 ");
+    chain_end_of_sequence();
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    chain_is(433934268211429138);
+    chain_begin(8);
+    row("19 0 0 0 0 0 2 0 0 0 0 ");
+    row("9 0 1 1 0 -1 1 0 0 2 0 3 0 ");
+    row("4 0 4 1 0 -4 0 0 2 0 0 0 0 ");
+    row("1 0 8 0 1 6 1 1 0 0 0 0 0 2 0 2 0 ");
+    row("1 2 9 1 0 -1 0 0 2 0 0 0 0 ");
+    row("5 1 11 1 0 -3 1 1 9 1 1 0 1 2 0 0 0 ");
+    row("1 0 14 1 0 -5 1 2 8 1 1 0 11 1 1 0 0 5 0 2 1 0 1 ");
+    row("1 0 18 1 0 -7 0 2 8 1 0 0 14 0 1 0 0 3 0 2 0 ");
+    row("6 0 17 2 1 -3 1 -9 1 1 1 0 1 1 0 0 0 ");
+    row("1 1 20 2 0 -2 1 -3 1 0 0 2 1 0 1 3 1 0 0 1 ");
+    row("8 0 28 2 0 -10 0 -11 0 2 20 0 0 0 107 1 1 1 0 3 0 15 0 ");
+    row("9 1 148 1 0 -130 1 1 17 1 0 0 0 1 1 0 3 0 ");
+    row("0 1 148 0 2 125 1 128 1 0 0 2 0 2 1 1 1 ");
+    row("4 0 149 0 2 124 0 127 1 1 148 1 1 0 0 3 0 1 0 ");
+    row("1 0 152 1 0 -3 0 1 148 1 0 0 0 1 0 15 0 ");
+    row("1 0 151 2 0 -2 1 -3 1 1 152 0 1 0 0 15 1 1 0 0 1 1 0 0 1 1 1 0 0 0 0 1 4 0 ");
+    row("8 2 146 0 2 3 1 5 1 0 1 2 0 0 0 ");
+    row("5 0 146 0 1 5 1 1 149 0 0 0 0 3 0 1 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("2 0 251 0 0 0 2 0 0 0 0 ");
+    row("4 0 123 0 0 0 2 0 0 0 0 ");
+    row("1 2 121 0 0 1 123 1 1 0 0 1 0 3 0 ");
+    row("9 0 120 0 1 1 1 0 0 1 0 1 0 ");
+    row("9 2 119 0 0 0 2 0 0 0 0 ");
+    row("1 0 124 1 1 -1 0 3 1 2 121 1 1 0 203 1 1 2 0 5 1 0 0 0 1 0 1 1 2 ");
+    row("0 0 126 0 0 1 124 1 0 0 1 1 0 0 0 ");
+    row("7 1 125 1 1 -1 0 1 1 0 0 2 0 1 0 ");
+    row("1 0 129 1 0 -3 1 0 0 2 0 3 0 ");
+    chain_end_of_sequence();
+    row("21 0 127 0 0 1 129 0 0 0 2 0 0 0 0 ");
+    row("1 0 122 0 0 0 2 0 0 0 0 ");
+    row("1 2 250 1 0 -128 1 0 0 15 0 3 0 ");
+    row("1 0 251 1 0 -1 0 2 122 1 0 0 22 1 1 3 1 4 0 0 0 ");
+    row("1 0 3 0 1 119 0 1 251 1 0 0 0 1 0 2 0 ");
+    row("0 0 1 0 0 2 251 1 1 1 3 0 1 0 0 1 0 2 0 ");
+    row("1 2 254 0 2 3 1 5 0 1 251 0 0 0 0 15 0 1 0 ");
+    row("1 1 126 2 0 -125 1 -131 1 0 0 3 0 4 0 ");
+    row("1 0 153 0 1 229 1 0 1 3 0 0 0 ");
+    row("9 0 154 0 0 0 2 0 0 0 0 ");
+    row("2 1 156 0 1 226 1 1 153 1 1 0 0 1 1 1 2 1 1 0 ");
+    row("1 0 158 2 2 -2 1 -5 1 224 1 231 0 0 0 5 0 1 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 2 251 0 1 5 1 0 1 2 0 0 0 ");
+    row("7 0 254 1 0 -3 1 0 1 15 0 0 0 ");
+    row("9 0 249 0 1 5 1 0 0 3 0 2 0 ");
+    row("2 2 2 2 0 -4 1 -7 0 0 0 2 0 3 0 ");
+    chain_is(1063794146455350740);
+    chain_begin(4);
+    row("21 0 8 0 0 0 2 0 0 0 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 0 1 1 0 -1 0 0 2 0 0 0 0 ");
+    row("1 1 3 0 1 8 0 1 1 0 1 0 2 0 0 0 0 ");
+    row("0 0 5 1 0 -2 0 0 2 0 0 0 0 ");
+    row("1 1 6 2 0 -1 1 -3 1 0 0 4 0 3 1 1 1 1 ");
+    row("0 1 14 0 1 5 1 0 1 1 0 0 0 ");
+    row("0 1 6 0 2 8 0 13 0 0 2 0 0 0 0 ");
+    row("1 0 3 0 1 3 0 0 2 0 0 0 0 ");
+    row("8 0 5 0 1 1 1 2 3 0 0 0 12 1 1 0 0 15 0 3 0 ");
+    row("1 0 11 1 0 -5 0 0 2 0 0 0 0 ");
+    row("3 0 3 2 0 -8 1 -13 0 0 1 1 0 0 0 ");
+    row("9 1 7 3 0 -4 1 -12 0 -17 0 0 0 1 0 1 0 ");
+    row("17 0 4 0 0 3 6 1 0 0 11 1 0 0 3 1 1 0 2 0 0 0 0 ");
+    row("0 0 2 0 1 2 1 0 1 15 0 0 0 ");
+    row("1 0 10 2 0 -6 0 -8 0 0 2 0 0 0 0 ");
+    row("1 0 7 1 0 -3 1 1 13 1 1 1 1 4 0 0 0 ");
+    row("7 2 15 0 1 8 1 0 1 2 0 0 0 ");
+    row("1 1 1 1 0 -2 1 0 0 3 0 1 0 ");
+    row("0 1 12 0 1 5 0 0 2 0 0 0 0 ");
+    row("1 0 13 1 0 -1 1 0 1 3 0 0 0 ");
+    row("6 1 8 0 1 5 1 1 12 1 1 0 1 1 1 0 0 0 ");
+    row("9 2 0 2 0 -3 0 -4 1 1 8 1 0 0 0 4 0 15 0 ");
+    row("9 0 6 0 2 2 1 7 0 1 12 0 0 0 0 3 0 3 0 ");
+    row("1 1 0 1 0 -4 1 2 8 1 0 0 13 1 1 1 0 5 0 15 0 ");
+    row("1 1 8 1 1 -11 1 1 1 0 1 3 0 0 0 ");
+    row("8 0 6 0 0 1 8 0 0 0 2 0 0 0 0 ");
+    row("1 0 12 0 1 7 1 2 8 1 0 0 12 1 1 3 0 1 0 2 0 ");
+    row("4 0 4 0 1 8 1 0 1 2 0 0 0 ");
+    row("3 1 8 1 0 -4 1 0 0 1 0 1 0 ");
+    row("9 1 0 1 0 -8 1 0 1 15 0 0 0 ");
+    row("1 0 5 0 1 3 0 0 2 0 0 0 0 ");
+    row("1 1 7 1 2 -2 1 1 1 3 1 0 0 3 0 3 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 0 8 0 0 1 0 1 0 0 0 2 0 15 0 ");
+    row("1 0 0 0 0 1 8 1 0 0 0 15 0 1 0 ");
+    row("1 2 11 0 2 5 1 6 0 0 0 1 0 1 0 ");
+    row("9 0 10 0 2 1 0 6 1 1 4 1 1 1 0 3 0 2 1 1 0 ");
+    row("9 0 12 1 0 -1 1 0 1 1 0 0 0 ");
+    row("8 0 2 0 0 2 11 1 1 0 7 1 1 0 1 2 0 0 0 ");
+    row("8 0 3 1 0 -8 0 1 0 1 1 0 1 3 0 0 0 ");
+    row("3 0 12 1 1 -1 1 4 1 0 1 3 0 0 0 ");
+    row("1 1 10 0 3 1 1 2 1 6 1 0 0 1 0 2 1 2 2 ");
+    row("1 2 2 0 3 8 0 10 1 14 0 1 11 0 0 0 0 2 0 3 0 ");
+    row("1 0 13 0 1 5 0 1 11 1 1 0 0 1 0 1 0 ");
+    chain_is(8735661375965372709);
+    chain_begin(5);
+    row("1 2 30 0 0 1 9 1 1 3 1 3 0 0 0 ");
+    row("16 0 30 0 0 0 2 0 0 0 0 ");
+    row("21 0 1 1 0 -3 1 0 2 0 0 0 0 ");
+    row("1 1 2 2 0 -1 1 -4 1 0 0 1 0 4 0 ");
+    row("1 1 31 1 1 -1 0 3 0 0 2 0 0 0 0 ");
+    row("1 2 0 2 1 -1 1 -2 1 2 0 0 1 2 0 0 0 ");
+    row("19 0 0 0 0 0 2 0 0 0 0 ");
+    row("0 0 8 1 1 -8 1 8 0 0 1 15 0 0 0 ");
+    row("2 1 7 0 0 0 2 0 0 0 0 ");
+    row("1 0 5 0 1 2 0 0 2 0 0 0 0 ");
+    row("5 1 6 1 1 -1 1 1 1 0 1 3 0 0 0 ");
+    row("1 2 10 3 0 -3 1 -4 0 -5 1 0 0 4 1 1 1 1 1 15 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("2 0 2 0 1 2 1 1 0 1 1 0 1 2 0 0 0 ");
+    row("1 2 29 0 1 5 1 0 1 1 0 0 0 ");
+    row("0 0 27 0 2 2 1 7 1 0 0 3 1 0 0 1 3 1 1 1 1 ");
+    row("1 0 22 0 2 7 1 12 0 1 27 1 0 0 1 2 1 0 0 0 0 ");
+    row("4 1 20 0 3 7 0 9 0 14 0 1 22 1 0 0 0 2 0 15 0 ");
+    row("6 1 8 0 4 12 1 14 0 21 1 26 1 0 1 5 0 0 0 ");
+    row("1 2 12 0 3 17 0 22 0 28 1 3 8 1 0 0 20 1 1 0 14 1 1 3 0 6 0 3 1 0 0 1 ");
+    row("4 0 28 0 2 16 0 38 1 0 1 15 0 0 0 ");
+    row("0 0 6 1 0 -10 1 0 1 1 0 0 0 ");
+    row("1 0 5 0 1 1 1 1 28 1 0 0 0 1 0 4 1 0 0 1 0 ");
+    row("1 2 0 1 2 -4 0 6 1 14 0 0 1 1 0 0 0 ");
+    row("0 2 1 1 1 -1 1 5 0 0 0 2 0 15 0 ");
+    row("9 1 9 2 0 -8 1 -9 1 1 6 0 1 0 1 2 0 0 0 ");
+    row("1 1 17 0 1 21 0 0 2 0 0 0 0 ");
+    row("1 0 21 0 1 2 1 1 17 1 0 0 1 2 0 0 0 ");
+    row("1 0 24 1 0 -7 1 1 21 1 0 0 0 15 0 4 1 0 1 0 1 ");
+    row("0 0 28 1 0 -4 1 2 21 1 1 0 6 1 1 3 1 3 1 1 0 0 0 0 ");
+    row("8 1 25 1 1 -1 0 3 0 0 2 0 0 0 0 ");
+    row("2 0 29 3 0 -1 1 -5 0 -8 1 0 0 4 0 3 0 ");
+    row("1 2 13 1 0 -16 0 0 2 0 0 0 0 ");
+    row("9 0 8 0 2 5 1 10 1 0 0 2 0 2 0 ");
+    row("1 2 21 1 0 -8 0 0 2 0 0 0 0 ");
+    row("1 0 20 1 1 -7 0 1 1 0 0 1 0 15 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 0 16 0 1 16 0 0 2 0 0 0 0 ");
+    row("4 0 24 0 0 2 16 1 0 0 27 1 1 0 0 15 1 0 0 1 1 1 1 1 0 0 1 1 1 1 1 0 1 0 ");
+    row("21 0 26 1 0 -10 1 1 24 1 0 0 2 0 0 0 0 ");
+    row("9 1 21 0 1 3 1 0 1 1 0 0 0 ");
+    row("7 1 16 0 1 5 1 0 1 2 0 0 0 ");
+    row("1 0 19 1 1 -3 1 2 1 0 0 15 1 1 1 1 1 1 0 1 0 1 1 1 0 0 1 0 3 0 ");
+    row("7 0 17 1 1 -1 1 4 1 1 1 1 1 2 0 2 0 3 0 ");
+    row("4 0 1 3 0 -12 0 -16 0 -17 0 0 2 0 0 0 0 ");
+    chain_is(6815132334629738040);
+    chain_begin(16);
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 2 8 1 0 -8 0 1 54810 1 1 0 0 1 0 3 0 ");
+    row("5 0 3 1 2 -3 1 5 1 12 0 0 1 3 0 0 0 ");
+    row("3 2 11 3 0 -3 1 -8 1 -11 0 0 0 3 1 0 0 0 4 1 1 1 1 1 ");
+    row("1 0 13 2 0 -2 1 -10 1 2 0 1 1 0 8 0 0 0 0 1 0 3 0 ");
+    row("1 0 17 3 0 -4 0 -6 1 -9 1 1 0 1 0 0 0 1 1 1 5 1 0 1 2 1 2 ");
+    row("1 1 19 3 0 -2 1 -6 1 -19 1 1 11 0 1 0 0 15 0 5 0 ");
+    row("6 2 18 2 2 -1 1 -7 1 1 1 4 1 1 13 1 1 0 0 7 1 1 4 3 1 2 2 4 3 0 ");
+    row("9 1 16 1 0 -3 1 2 17 1 0 0 18 1 0 0 0 5 1 2 0 2 1 2 3 0 ");
+    row("1 2 32786 1 0 -32773 0 1 19 0 0 0 2 0 0 0 0 ");
+    row("1 0 32784 0 1 2 1 0 0 3 0 1 0 ");
+    row("1 1 32792 1 0 -8 1 0 0 15 0 3 0 ");
+    row("1 0 3572 1 1 -36316 1 7 0 1 32784 0 1 1 0 15 0 2 0 ");
+    row("6 0 3567 0 0 0 2 0 0 0 0 ");
+    row("8 0 3564 0 1 3 1 0 0 3 0 15 0 ");
+    row("3 0 3568 1 0 -1 1 0 0 3 0 1 0 ");
+    row("1 0 36336 2 0 -32768 0 -32769 0 0 2 0 0 0 0 ");
+    row("0 1 36331 2 0 -32763 1 -32764 0 1 36336 1 0 0 0 4 1 0 1 0 0 4 0 ");
+    chain_end_of_sequence();
+    row("16 0 36339 4 0 -3 0 -8 1 -32771 1 -32772 1 0 2 0 0 0 0 ");
+    row("2 2 36337 0 1 2 1 1 31541 1 1 3 0 2 0 1 0 ");
+    row("18 0 36345 2 0 -6 1 -8 1 0 2 0 0 0 0 ");
+    row("1 0 36342 0 1 4 1 0 0 3 0 3 0 ");
+    chain_end_of_sequence();
+    row("1 0 41701 1 0 -5359 1 0 0 1 0 2 0 ");
+    row("21 0 3574 0 1 32768 1 0 2 0 0 0 0 ");
+    row("3 0 26791 0 1 42319 1 0 0 1 0 1 0 ");
+    row("1 0 26792 1 1 -1 1 3 0 1 26446 1 1 2 1 3 0 0 0 ");
+    row("5 2 26796 2 0 -4 1 -5 1 0 0 4 0 2 1 1 1 ");
+    row("1 2 59564 0 2 32763 1 32764 0 0 0 1 0 1 0 ");
+    row("1 1 59565 1 0 -1 0 0 2 0 0 0 0 ");
+    row("9 0 59566 1 0 -2 0 0 2 0 0 0 0 ");
+    row("8 0 59567 2 0 -2 1 -3 1 0 0 1 1 0 2 1 0 1 ");
+    chain_end_of_sequence();
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("20 0 0 0 0 0 2 0 0 0 0 ");
+    row("1 0 2 1 1 -2 1 9 1 0 1 4 1 0 0 0 0 0 0 ");
+    row("1 0 32770 0 1 5 1 1 25990 1 1 0 1 2 1 1 0 0 0 ");
+    chain_end_of_sequence();
+    row("16 0 32774 0 1 4 1 0 2 0 0 0 0 ");
+    row("5 1 32772 0 0 2 32774 1 0 0 61989 1 1 0 0 2 1 1 1 2 1 0 0 ");
+    row("8 2 32780 2 0 -6 0 -8 0 0 2 0 0 0 0 ");
+    row("9 1 32774 1 0 -2 1 1 32774 1 1 0 0 1 1 1 2 1 0 0 ");
+    row("6 0 32773 1 1 -1 0 1 1 0 0 3 0 1 0 ");
+    row("5 0 32777 1 1 -5 1 7 1 1 32773 1 0 0 1 5 1 0 0 2 1 1 0 0 ");
+    row("7 0 32778 2 0 -1 1 -5 1 0 1 3 0 0 0 ");
+    row("9 2 32779 2 0 -1 0 -2 1 0 0 1 0 1 0 ");
+    row("1 0 32780 2 0 -2 1 -3 1 0 1 2 1 0 1 0 0 ");
+    row("1 1 32775 0 1 3 1 1 32780 1 0 0 0 15 0 3 0 ");
+    chain_is(5776807591200684169);
+    return 0;
+}
+
+# ---- the edges, by hand ----
+fn hdr(t, tid, lsb): i64 {   # a picture's header with no picture to refer to
+    dr_fill(H, 0, H265SH_SIZE);
+    store64(H + H265SH_NAL_TYPE, t);
+    store64(H + H265SH_TID, tid);
+    store64(H + H265SH_POC_LSB, lsb);
+    store64(H + H265SH_TYPE, H265_SLICE_I);
+    return 0;
+}
+fn st(delta, used): i64 {   # and one more short-term one, `delta` away
+    var r = H + H265SH_RPS;
+    var n = r + H265RPS_NEG;
+    var u = r + H265RPS_USED0;
+    var d = r + H265RPS_DELTA0;
+    if (delta > 0) { n = r + H265RPS_POS; u = r + H265RPS_USED1; d = r + H265RPS_DELTA1; }
+    var i = load64(n);
+    store64(d + (i * 8), delta);
+    store64(u, load64(u) | (used << i));
+    store64(n, i + 1);
+    return 0;
+}
+fn lt(lsb, used, there, cycle): i64 {   # or long-term one
+    var i = load64(H + H265SH_NUM_LT);
+    store64(H + H265SH_LT_POC + (i * 8), lsb);
+    store64(H + H265SH_LT_USED, load64(H + H265SH_LT_USED) | (used << i));
+    store64(H + H265SH_LT_MSB, load64(H + H265SH_LT_MSB) | (there << i));
+    store64(H + H265SH_LT_CYCLE + (i * 8), cycle);
+    store64(H + H265SH_NUM_LT, i + 1);
+    return 0;
+}
+fn go(): i64 {
+    var e = h265_dpb_begin(D, A, H);
+    if (e != DR_OK) { return e; }
+    say_picture();
+    return DR_OK;
+}
+fn poc(t, tid, lsb): i64 {   # the count of a picture that refers to none
+    hdr(t, tid, lsb);
+    h265_dpb_begin(D, A, H);
+    if (load64(D + H265DPB_DROPPED)) { return 0 - 999; }
+    return poc_of(load64(D + H265DPB_CUR));
+}
+
+fn test_poc(): i64 {   # MaxPicOrderCntLsb 16
+    begin(4);
+    assert_eq(poc(H265_NAL_IDR_W_RADL, 0, 0), 0, "an IDR picture");
+    assert_eq(poc(1, 0, 7), 7, "up to less than half the range ahead");
+    assert_eq(poc(1, 0, 15), 15, "8 ahead is ahead (8-1)");
+    assert_eq(poc(1, 0, 7), 23, "8 behind is a turn on");
+    assert_eq(poc(1, 0, 0), 16, "7 behind is behind");
+    assert_eq(poc(1, 0, 9), 9, "9 ahead is a turn back");
+    assert_eq(poc(1, 0, 1), 17, "8 behind again");
+    begin(4);
+    poc(H265_NAL_IDR_N_LP, 0, 0);
+    assert_eq(poc(1, 0, 9), 0 - 7, "below 0");
+    assert_eq(poc(1, 0, 1), 1, "and back");
+    # prevTid0Pic: TemporalId 0, and no RASL, RADL or sub-layer non-reference picture
+    begin(4);
+    poc(H265_NAL_CRA_NUT, 0, 0);
+    assert_eq(poc(1, 0, 6), 6, "TRAIL_R is one");
+    assert_eq(poc(1, 1, 12), 12, "a higher sub-layer's");
+    assert_eq(poc(1, 0, 14), 14, "is none: 14 is 8 behind 6 or ahead of it");
+    assert_eq(poc(0, 0, 4), 20, "TRAIL_N");
+    assert_eq(poc(1, 0, 3), 19, "is none: 3 would be behind 20 by 1");
+    assert_eq(poc(0, 0, 11), 27, "TRAIL_N at 8 ahead");
+    assert_eq(poc(1, 0, 12), 12, "is none: 12 is 9 ahead of 3");
+    var t = 0;
+    var ok = 1;
+    while (t < 10) {   # each trailing or leading type at +7, then a picture at +8 of the first: 8 ahead or 1 ahead
+        begin(4);
+        poc(H265_NAL_IDR_W_RADL, 0, 0);
+        poc(t, 0, 7);
+        var is_prev = poc(1, 0, 15) == 15;   # from 0 it is 15 ahead: -1
+        var want = (t & 1) && (t < 6);
+        if (load64(D + H265DPB_DROPPED) || (is_prev != want)) { ok = 0; print_num(t); }
+        t = t + 1;
+    }
+    assert(ok, "TRAIL_R, TSA_R and STSA_R alone are prevTid0Pic");
+    # the end of the counts' range
+    begin(16);
+    poc(H265_NAL_IDR_W_RADL, 0, 0);
+    store64(D + H265DPB_TID0_POC, 2147483647 - 32767);
+    assert_eq(poc(1, 0, 65535), 2147483647, "2^31 - 1");
+    hdr(1, 0, 0);
+    assert_eq(go(), H265_ERR_BAD_SLICE, "and no more");
+    assert_eq(load64(D + H265DPB_DROPPED), 1, "a picture dropped");
+    assert_eq(poc(1, 0, 65534), 2147483646, "and nothing changed by it");
+    store64(D + H265DPB_TID0_POC, 0 - 2147483648);
+    assert_eq(poc(1, 0, 0), 0 - 2147483648, "-2^31");
+    hdr(1, 0, 65535);
+    assert_eq(go(), H265_ERR_BAD_SLICE, "and no less");
+    return 0;
+}
+
+fn test_dropped(): i64 {
+    begin(8);
+    assert_eq(poc(1, 0, 5), 0 - 999, "no picture before the first IRAP picture");
+    assert_eq(poc(H265_NAL_RADL_R, 0, 5), 0 - 999, "of any type");
+    assert_eq(poc(H265_NAL_CRA_NUT, 0, 100), 100, "a CRA picture begins a stream");
+    assert_eq(poc(H265_NAL_RASL_R, 0, 98), 0 - 999, "its RASL pictures are not decoded");
+    assert_eq(poc(H265_NAL_RASL_N, 0, 97), 0 - 999, "of either kind");
+    assert_eq(poc(H265_NAL_RADL_N, 0, 99), 99, "its RADL pictures are");
+    assert_eq(poc(1, 0, 104), 104, "and what trails it");
+    assert_eq(poc(H265_NAL_CRA_NUT, 0, 120), 120, "a CRA picture further on");
+    assert_eq(poc(H265_NAL_RASL_R, 0, 118), 118, "has its RASL pictures decoded");
+    var t = H265_NAL_BLA_W_LP;
+    while (t <= H265_NAL_BLA_N_LP) {
+        assert_eq(poc(t, 0, 200), 200, "a BLA picture's count is its lower bits");
+        assert_eq(poc(H265_NAL_RASL_N, 0, 198), 0 - 999, "and it has no RASL picture");
+        t = t + 1;
+    }
+    assert_eq(poc(1, 0, 20), 276, "a turn on");
+    h265_dpb_end_of_sequence(D);
+    assert_eq(poc(1, 0, 21), 0 - 999, "behind an end of sequence nothing before an IRAP picture");
+    assert_eq(poc(H265_NAL_CRA_NUT, 0, 22), 22, "which begins anew: no turn");
+    assert_eq(poc(H265_NAL_RASL_R, 0, 21), 0 - 999, "and its RASL pictures are not decoded");
+    assert_eq(poc(H265_NAL_IDR_N_LP, 0, 0), 0, "an IDR picture");
+    assert_eq(poc(H265_NAL_RASL_R, 0, 21), 0 - 999, "has none");
+    return 0;
+}
+
+fn test_marks(): i64 {
+    begin(4);
+    dr_tr_clear();
+    hdr(H265_NAL_IDR_W_RADL, 0, 0);
+    go();
+    said("# pic 0 short long before after lt\n", "alone");
+    hdr(1, 0, 4);
+    st(0 - 4, 1);
+    go();
+    said("# pic 4 short 0 long before 0 after lt\n", "one before");
+    hdr(1, 0, 2);
+    st(0 - 2, 1);
+    st(2, 1);
+    go();
+    said("# pic 2 short 0 4 long before 0 after 4 lt\n", "one on each side");
+    hdr(1, 0, 3);
+    st(0 - 1, 0);
+    st(0 - 3, 1);
+    st(1, 0);
+    go();
+    said("# pic 3 short 0 2 4 long before 0 after lt\n", "two kept for others");
+    hdr(1, 0, 5);
+    st(0 - 1, 1);
+    st(0 - 4, 1);
+    lt(0, 1, 0, 0);
+    go();
+    said("# pic 5 short 4 long 0 before 4 - after lt 0\n", "0 long-term, 1 never there, 2 and 3 let go");
+    assert_eq(load64(D + H265DPB_MISSING), 1, "one that never came");
+    assert((load64(D + H265DPB_SIZE) == 1) && (load64(D + H265DPB_SIZE + 8) == H265_MARK_SHORT), "none past the 17");
+    hdr(1, 0, 6);
+    st(0 - 6, 1);
+    st(0 - 2, 1);
+    lt(0, 0, 0, 0);
+    go();
+    said("# pic 6 short 4 long 0 before - 4 after lt\n", "a long-term picture is no short-term one again");
+    hdr(1, 0, 7);
+    lt(0, 1, 1, 0);
+    lt(4, 1, 1, 0);
+    go();
+    said("# pic 7 short long 0 4 before after lt 0 4\n", "by their whole counts");
+    hdr(1, 0, 14);
+    lt(4, 1, 0, 0);
+    go();
+    hdr(1, 0, 5);
+    lt(4, 1, 1, 1);
+    go();
+    dr_tr_clear();
+    hdr(1, 0, 6);
+    lt(4, 1, 1, 0);
+    lt(4, 0, 1, 1);
+    go();
+    said("# pic 22 short long 4 before after lt -\n", "4 is one turn back, 20 never came");
+    assert_eq(load64(D + H265DPB_MISSING), 1, "what is only kept is not missed");
+    hdr(1, 0, 7);
+    st(0 - 9, 1);
+    st(3, 1);
+    assert_eq(go(), DR_OK, "two that never came");
+    assert_eq(load64(D + H265DPB_MISSING), 2, "are counted");
+    dr_tr_clear();
+    hdr(1, 0, 7);
+    st(0 - 5, 0);
+    go();
+    said("# pic 23 short long before after lt\n", "none left");
+    assert_eq(load64(D + H265DPB_MISSING), 0, "nor any missed");
+    # an IRAP picture where decoding begins lets go of all; a CRA picture further on of what it does not name
+    hdr(H265_NAL_CRA_NUT, 0, 8);
+    st(0 - 1, 0);
+    go();
+    said("# pic 24 short 23 long before after lt\n", "a CRA picture keeps 23 for its RASL pictures");
+    hdr(H265_NAL_BLA_W_LP, 0, 9);
+    st(0 - 1, 0);
+    go();
+    said("# pic 9 short long before after lt\n", "a BLA picture nothing");
+    # a picture of the current one's count
+    hdr(1, 0, 10);
+    go();
+    dr_tr_clear();
+    hdr(1, 0, 10);
+    lt(10, 1, 0, 0);
+    assert_eq(go(), H265_ERR_BAD_SLICE, "no picture refers to one of its own count");
+    hdr(1, 0, 10);
+    lt(10, 0, 0, 0);
+    assert_eq(go(), DR_OK, "(one that is only kept is no matter)");
+    dr_tr_clear();
+    # a full buffer: 15 to refer to and the picture itself, in 16 of 17 slots, each picture in a free one
+    begin(8);
+    poc(H265_NAL_IDR_W_RADL, 0, 0);
+    var k = 1;
+    var bad = 0;
+    while (k < 60) {
+        hdr(1, 0, k);
+        var j = 1;
+        while ((j <= 15) && (j <= k)) { st(0 - j, 1); j = j + 1; }
+        bad = bad + (h265_dpb_begin(D, A, H) != DR_OK) + load64(D + H265DPB_MISSING);
+        j = 0;
+        while (j < load64(D + H265DPB_BEFORE)) {
+            bad = bad + (poc_of(load64(D + H265DPB_BEFORE + 8 + (j * 8))) != (k - 1 - j));
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "15 pictures to refer to, 60 pictures long");
+    return 0;
+}
+
+fn test_lists(): i64 {
+    begin(8);
+    dr_tr_clear();
+    poc(H265_NAL_IDR_W_RADL, 0, 0);
+    hdr(1, 0, 8);
+    st(0 - 8, 1);
+    h265_dpb_begin(D, A, H);
+    hdr(1, 0, 4);
+    st(0 - 4, 1);
+    st(4, 1);
+    h265_dpb_begin(D, A, H);
+    hdr(1, 0, 6);
+    st(0 - 2, 1);
+    st(2, 1);
+    lt(0, 1, 0, 0);
+    h265_dpb_begin(D, A, H);
+    store64(H + H265SH_REFS0, 5);
+    store64(H + H265SH_REFS1, 4);
+    h265_dpb_lists(D, H);
+    say_lists();
+    said("# lists l0 4 8 0 4 8 l1 8 4 0 8\n", "round the three sets, each list its own way");
+    store64(H + H265SH_REFS1, 0);
+    store64(H + H265SH_REFS0, 1);
+    h265_dpb_lists(D, H);
+    say_lists();
+    said("# lists l0 4 l1\n", "a P slice's, shorter than the sets");
+    store64(H + H265SH_REFS0, 3);
+    store64(H + H265SH_REFS1, 2);
+    store64(H + H265SH_MOD0, 1);
+    store8(H + H265SH_LIST, 2);
+    store8(H + H265SH_LIST + 1, 2);
+    store8(H + H265SH_LIST + 2, 1);
+    h265_dpb_lists(D, H);
+    say_lists();
+    said("# lists l0 0 0 8 l1 8 4\n", "list 0 as list_entry_l0 says");
+    store64(H + H265SH_MOD0, 0);
+    store64(H + H265SH_MOD1, 1);
+    store8(H + H265SH_LIST + 16, 1);
+    store8(H + H265SH_LIST + 17, 0);
+    h265_dpb_lists(D, H);
+    say_lists();
+    said("# lists l0 4 8 0 l1 4 8\n", "list 1 as list_entry_l1 does");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    A = alloc(H265ACT_SIZE);
+    H = alloc(H265SH_SIZE);
+    dr_tr_enable(262144, 0);
+    test_group("chains of pictures out of the port");
+    test_chains();
+    test_group("picture order count");
+    test_poc();
+    test_group("pictures that are not decoded");
+    test_dropped();
+    test_group("marks and lists");
+    test_marks();
+    test_lists();
+    dr_alloc_fail_at(1);
+    assert_eq(h265_dpb_new(), 0, "no memory for a buffer");
+    dr_alloc_fail_at(0);
+    var r = assert_summary();
+    if (r > 100) { return 100; }
+    return r;
+}
+var exit_code = main();
+sys_exit_group(exit_code);
