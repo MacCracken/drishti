@@ -327,7 +327,55 @@ Everything else is refused on purpose, by name, with `DR_ERR_UNSUPPORTED`, as H.
 4:4:4, monochrome, 12 bits and more) come after v1.0: [below](#after-v10--what-the-closed-families-leave-out).
 
 **Budget, the user's (2026-12-27):** about a dozen batches, the closeout audit (a P(-1) pass over the closed line)
-among them. The steps below are the order of the work; the table of releases is written when the arc begins.
+among them. The table holds ten and leaves two for what overruns.
+
+**DRAFT of 2026-12-28, not agreed yet.** The counts are measured: the 147 streams were fetched and probed, not
+estimated.
+
+**What "complete" means here, so it cannot drift.**
+- Every stream of the conformance suite for version 1 (ITU-T H.265.1, the JCT-VC folder `HEVC_v1`: 147 streams, 136 of
+  8 bits and 11 of Main 10, over 9,200 pictures) decodes bit-exactly to its published MD5, every picture in output
+  order. All of them are in scope: there is no known-gap list at the end.
+- x265 encodes of every in-scope shape decode bit-exactly wherever ffmpeg and libde265 agree.
+- The range extension streams (`RExt`, 49), screen content and the layers above the base of MV-HEVC, SHVC and 3D-HEVC
+  streams are refused or passed over by name; the base layer decodes where it is Main or Main 10 (units with
+  nuh_layer_id above 0 are ignored, 7.4.2.2).
+- The decoder is fuzzed, fault-injected and memory-bounded, `docs/api.md` covers it, `docs/benchmarks.md` measures it.
+
+**The references.** The standard is ITU-T H.265 (01/2026), read as H.264's is. What judges a picture:
+- the published MD5 of each stream's whole output, all 147 of them confirmed here: ffmpeg reproduces 145, libde265 138,
+  one of them where ffmpeg refuses (`TSUNEQBD_A`, luma of 10 bits and chroma of 9); `VPSSPSPPS_A` sends PPSs before
+  their SPSs, which stops both until the sets are put in order, and then both reproduce it;
+- the decoded picture hash SEI message (D.3.19), in 100 of the 147: a known answer for each picture, in the stream
+  itself;
+- ffmpeg, libde265 and this machine's Vulkan decoder, picture by picture, to find where a difference begins.
+
+The syntax has a weaker judge than H.264's had: 30 streams ship a trace, of an old test model, which gives the headers
+whole and the slice data only in part. ffmpeg's header trace covers every header. For the slice data a spec-literal
+port in `scripts/refs/` is the known answer, and HM, the reference decoder, if it is built here (open question 1).
+
+| Release | Outcome (the acceptance test) | Batched work |
+|---|---|---|
+| **0.10.0** | **Every header read, on a gate that cannot lie.** Every parameter set, slice segment header and picture hash of the 147 streams equals ffmpeg's trace element by element, or the stream's own or a sorted copy's where ffmpeg stops; every stream outside the scope is refused by name. | **The gate first** (`make conformance-h265`): the suite pinned by name and sha256, each release's expected streams listed, a skipped or unjudged case never a pass; then the slice segment header (7.3.6), the rest of the SPS and PPS (scaling lists, short-term reference picture sets, tiles, the VUI), the store of parameter sets with activation at the picture that uses them (7.4.2.4.2), access unit and picture boundaries, PicOrderCnt (8.3.1) and the reference picture set (8.3.2) as numbers. Moves to the core as H.265 first calls them: the emulation prevention, the trace, the parameter sets' own copies. |
+| **0.10.1** | **Every I slice of the suite parsed to its last bit.** | CABAC with H.265's contexts and initialisation (9.3); the coding quadtree, prediction and transform units, residual_coding( ) with sign data hiding, transform skip, cu_qp_delta, I_PCM, lossless blocks, SAO syntax (7.3.8). Held to the port, and to the traces where they reach. |
+| **0.10.2** | **First pixels: intra pictures bit-exact.** The 13 streams of I slices alone and no tiles match their MD5, and the first picture of every other 8-bit stream without tiles, wavefronts or dependent slices its hash or ffmpeg's. | The 35 intra modes with their reference smoothing and constrained_intra_pred (8.4.4); the transforms of 4 to 32 and the 4x4 DST, scaling lists (8.6); deblocking (8.7.2), SAO (8.7.3); the streaming API's skeleton (`h265_decoder_*`, null handles, refusal reasons, as 0.9.8 left H.264's). |
+| **0.10.3** | **Inter pictures: 84 streams bit-exact.** Every 8-bit stream with short-term references alone and no tiles, wavefronts or dependent slices. | P and B slices, several slices a picture: merge with its parallel level, AMVP, the temporal candidate and the co-located motion store (8.5.3); asymmetric partitions; interpolation to quarter and eighth samples; the DPB with C.5.2's bumping. |
+| **0.10.4** | **References whole: 108 streams.** Every 8-bit stream without tiles, wavefronts or dependent slices. | Long-term pictures; list modification; weighted prediction, uni and bi; CRA and BLA pictures, RASL pictures dropped and missing references made (8.3.3); pic_output_flag, no_output_of_prior_pics_flag, cropping, temporal sub-layers and the choice of the highest one. |
+| **0.10.5** | **Main is conformance-clean: 136 streams.** | Dependent slice segments, tiles, wavefronts with their entry points and context store, filters across their edges, picture sizes to 8440 samples a side; end of sequence and joined streams. |
+| **0.10.6** | **Main 10 too: all 147 streams bit-exact, and x265's.** | 10 bits through every kernel, unequal luma and chroma depths; a matrix of x265 encodes over sizes, presets and tools where ffmpeg and libde265 agree; the base layer of MV-HEVC and SHVC streams. |
+| **0.10.7** | **The decoder is hardened.** No crash, no unbounded work or memory; what is damaged is an error wherever the stream can show it. | Mutated streams against ffmpeg and libde265; the corpus fuzzer, allocation failures one by one, the guard mode, ADR 0002's memory bound with a figure; the flush after a stop; the picture hash checked on request, the first family whose decoder can know a wrong picture; `docs/api.md`. |
+| **0.10.8** | **Fast enough to use, and measured.** Proposed bar: at most three times libde265's CPU time without its SIMD (`dec265 --noaccel`), one thread (itself 2 to 4 times ffmpeg's on the suite's longer streams). | Profile and exact changes, as 0.9.3 and 0.9.8 made for H.264; `docs/benchmarks.md` against ffmpeg and libde265. |
+| **0.10.9** | **H.265 closes: the P(-1) pass over the line.** | Ten surfaces audited, each finding refuted or repaired with a witness, the repairs reviewed afresh (`docs/audit/`); what is left goes on this page. |
+
+**Why in this order.** Parsing comes a release before pixels because CABAC is H.265's only entropy coder: one wrong
+context ruins everything after it, and a picture cannot say where. Tiles, wavefronts and dependent slices wait for
+0.10.5 because 28 of the 8-bit streams use them and the other 108 decode without. Main 10 comes last, over kernels
+that are proven, but they are written for any depth to 10 from the first line.
+
+**Open questions, the user's:**
+1. May HM, the reference decoder (public, BSD), be built here as a judge? It can write a trace of the syntax elements of
+   every stream. Nothing of it enters the repository. Without it the port alone holds the slice data's syntax.
+2. The bar of 0.10.8.
 
 **From 0.9.8's design review**, for whoever begins it:
 - Records are written with enums of offsets from the first line (as AV1's are), not with the raw numbers H.264's decoder
@@ -337,18 +385,6 @@ among them. The steps below are the order of the work; the table of releases is 
   parameter set's own copy and the sum of its content, the gather of a block clamped into the picture
   (`h264_mc_edge`), the syntax trace. The two byte-stream scanners are not the same: H.265's refuses garbage before a
   start code and keeps zeros at the end, so choose first.
-
-- **slice plumbing** — slice_segment_header parse (7.3.6), remaining PPS
-  tail (tiles / deblocking / scaling-list flags), CABAC engine + context
-  init (9.3.2), parameter-set store keyed by vps/sps/pps ids.
-- **intra-only decode — MILESTONE** — CTU quadtree walk (7.3.8), all 35
-  intra prediction modes (8.4), inverse 4/8/16/32 transforms +
-  reconstruction: real Main-profile still-picture streams end to end.
-- **inter + loop filters** — motion compensation (8.5), deblocking
-  (8.7.2), SAO (8.7.3): full Main-profile P/B-frame decode.
-- **Main10 + conformance** — 10-bit code paths, HM conformance-vector
-  battery, fuzz hardening of the slice/CTU layers.
-- **H.265 100%** = Main + Main10 decode conformance-clean → close 0.10.x.
 
 ## 0.11.x — VP8/VP9 → 100% (decode + encode; replaces libvpx)
 
