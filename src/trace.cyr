@@ -1,0 +1,213 @@
+# @public — drishti core: a syntax trace. Every syntax element a parser reads can be reported as one line of text, so
+# that a parse can be held, element by element, to what another decoder read: JM's traces for H.264 (each JVT vector
+# ships its own), HM's for H.265 (scripts/refs/h265_hm.py). Those are independent known answers for every parse step.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc_process, dr_copy)
+# and src/bits.cyr (DrBr, ue / se). (0.10.0: until then src/h264_trace.cyr.)
+#
+# The readers below (dr_tr_u, _flag, _ue, _se) are how the families' parsers read what a trace reports; a few elements
+# are read by the core's readers directly and reported by the parser itself. Each reads exactly as the core reader it
+# wraps, the same values and the same sticky errors, and, while the trace is on, appends
+#
+#     <bit position> <syntax element name> <value>\n
+#
+# where the position is the element's first bit counted from the start of the NAL unit's RBSP with its header (JM's
+# convention: H.264's first_mb_in_slice stands at bit 8), and the value is decimal. A failed read appends nothing. The
+# names are the standards'; the gates' scripts map the other decoders' names onto them.
+#
+# The trace is the process's (one decoder traced at a time: a means of testing). Off, as a decoder in use leaves it, an
+# element costs one load and one branch:
+#   DR_TR_ON    1 while tracing
+#   DR_TR_BUF   the text (bytes, dr_alloc_process'd, grown twofold)
+#   DR_TR_LEN   the bytes used
+#   DR_TR_CAP   the bytes there are
+#   DR_TR_BASE  the bits added to a reader's position: the NAL unit header's, 8 in H.264 and 16 in H.265
+#   DR_TR_ERR   DR_ERR_OOM once it could not grow (the trace is cut there)
+
+var DR_TR_ON = 0;
+var DR_TR_BUF = 0;
+var DR_TR_LEN = 0;
+var DR_TR_CAP = 0;
+var DR_TR_BASE = 0;
+var DR_TR_ERR = 0;
+
+# Turn the trace on, with a buffer of `cap` bytes to begin with (64 at least) and `base` bits before what the readers
+# read (DR_TR_BASE). DR_OK or DR_ERR_OOM.
+fn dr_tr_enable(cap, base): i64 {
+    var c = cap;
+    if (c < 64) { c = 64; }
+    var b = dr_alloc_process(c);   # outlives any frame arena the decoder opens
+    if (b == 0) { return DR_ERR_OOM; }
+    DR_TR_BUF = b;
+    DR_TR_CAP = c;
+    DR_TR_LEN = 0;
+    DR_TR_ERR = DR_OK;
+    DR_TR_BASE = base;
+    DR_TR_ON = 1;
+    return DR_OK;
+}
+
+fn dr_tr_disable(): i64 {
+    DR_TR_ON = 0;
+    return 0;
+}
+
+fn dr_tr_on(): i64 { return DR_TR_ON; }
+fn dr_tr_buf(): i64 { return DR_TR_BUF; }
+fn dr_tr_len(): i64 { return DR_TR_LEN; }
+fn dr_tr_err(): i64 { return DR_TR_ERR; }
+
+# Empty the buffer (after the caller has written it out). The capacity is kept.
+fn dr_tr_clear(): i64 {
+    DR_TR_LEN = 0;
+    return 0;
+}
+
+# Bits added to every reader position: 8 for a reader over a NAL unit's RBSP
+# payload (the header byte precedes it). A caller tracing a reader over some
+# other buffer sets its own base.
+fn dr_tr_set_base(bits): i64 {
+    DR_TR_BASE = bits;
+    return 0;
+}
+
+# Make room for `n` more bytes. Returns 1 when there is room.
+fn dr_tr_room(n): i64 {
+    if (DR_TR_ERR != DR_OK) { return 0; }
+    if ((DR_TR_LEN + n) <= DR_TR_CAP) { return 1; }
+    var c = DR_TR_CAP * 2;
+    while (c < (DR_TR_LEN + n)) { c = c * 2; }
+    var b = dr_alloc_process(c);
+    if (b == 0) {
+        DR_TR_ERR = DR_ERR_OOM;
+        return 0;
+    }
+    dr_copy(b, DR_TR_BUF, DR_TR_LEN);
+    DR_TR_BUF = b;
+    DR_TR_CAP = c;
+    return 1;
+}
+
+fn dr_tr_putc(c): i64 {
+    store8(DR_TR_BUF + DR_TR_LEN, c);
+    DR_TR_LEN = DR_TR_LEN + 1;
+    return 0;
+}
+
+# Append a signed decimal (|v| < 2^62).
+fn dr_tr_putn(v): i64 {
+    var x = v;
+    if (x < 0) {
+        dr_tr_putc(45);
+        x = 0 - x;
+    }
+    var d = 0;
+    var t = x;
+    while (t >= 10) {
+        t = t / 10;
+        d = d + 1;
+    }
+    var p = d;
+    while (p >= 0) {
+        store8(DR_TR_BUF + DR_TR_LEN + p, 48 + (x % 10));
+        x = x / 10;
+        p = p - 1;
+    }
+    DR_TR_LEN = DR_TR_LEN + d + 1;
+    return 0;
+}
+
+# Append one line "<pos> <name> <value>\n". `name` is a NUL-terminated string.
+fn dr_tr_emit(pos, name, value): i64 {
+    var nl = strlen(name);
+    if (dr_tr_room(nl + 48) == 0) { return 0; }
+    dr_tr_putn(pos);
+    dr_tr_putc(32);
+    var i = 0;
+    while (i < nl) {
+        dr_tr_putc(load8(name + i));
+        i = i + 1;
+    }
+    dr_tr_putc(32);
+    dr_tr_putn(value);
+    dr_tr_putc(10);
+    return 0;
+}
+
+# Append a free-form marker line (e.g. "# slice"); markers are not syntax
+# elements, and the comparison skips lines that start with '#'.
+fn dr_tr_mark(text): i64 {
+    if (DR_TR_ON == 0) { return 0; }
+    var nl = strlen(text);
+    if (dr_tr_room(nl + 2) == 0) { return 0; }
+    var i = 0;
+    while (i < nl) {
+        dr_tr_putc(load8(text + i));
+        i = i + 1;
+    }
+    dr_tr_putc(10);
+    return 0;
+}
+
+# A marker line built in pieces: dr_tr_text appends text (a NUL-terminated
+# string, no newline added), dr_tr_num a signed decimal; the line ends with
+# dr_tr_text("\n"). Both append nothing while the trace is off.
+fn dr_tr_text(text): i64 {
+    if (DR_TR_ON == 0) { return 0; }
+    var nl = strlen(text);
+    if (dr_tr_room(nl) == 0) { return 0; }
+    var i = 0;
+    while (i < nl) {
+        dr_tr_putc(load8(text + i));
+        i = i + 1;
+    }
+    return 0;
+}
+fn dr_tr_num(v): i64 {
+    if (DR_TR_ON == 0) { return 0; }
+    if (dr_tr_room(24) == 0) { return 0; }
+    dr_tr_putn(v);
+    return 0;
+}
+
+# ---- The traced readers -------------------------------------------------
+
+# u(n): n bits (0 <= n <= 32). Same value and sticky errors as dr_br_read_bits.
+fn dr_tr_u(br, n, name): i64 {
+    var pos = dr_br_bit_pos(br);
+    var v = dr_br_read_bits(br, n);
+    if ((DR_TR_ON != 0) && (dr_br_err(br) == DR_OK)) {
+        dr_tr_emit(DR_TR_BASE + pos, name, v);
+    }
+    return v;
+}
+
+# u(1).
+fn dr_tr_flag(br, name): i64 {
+    var pos = dr_br_bit_pos(br);
+    var v = dr_br_read_bit(br);
+    if ((DR_TR_ON != 0) && (dr_br_err(br) == DR_OK)) {
+        dr_tr_emit(DR_TR_BASE + pos, name, v);
+    }
+    return v;
+}
+
+# ue(v) into *out. Same return and sticky errors as dr_ue_read.
+fn dr_tr_ue(br, name, out): i64 {
+    var pos = dr_br_bit_pos(br);
+    var rc = dr_ue_read(br, out);
+    if ((DR_TR_ON != 0) && (rc == DR_OK)) {
+        dr_tr_emit(DR_TR_BASE + pos, name, load64(out));
+    }
+    return rc;
+}
+
+# se(v) into *out. Same return and sticky errors as dr_se_read.
+fn dr_tr_se(br, name, out): i64 {
+    var pos = dr_br_bit_pos(br);
+    var rc = dr_se_read(br, out);
+    if ((DR_TR_ON != 0) && (rc == DR_OK)) {
+        dr_tr_emit(DR_TR_BASE + pos, name, load64(out));
+    }
+    return rc;
+}

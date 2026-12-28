@@ -66,17 +66,17 @@ Annex B in, cropped display size out: the classic "what resolution is this strea
 ```cyrius
 # 1, with the display size of an Annex B stream's first SPS, or 0 with a DR_ERR_* or H264_ERR_* code at out_err.
 fn stream_size(buf, len, out_w, out_h, out_err): i64 {
-    var scan = h264_scan_init(buf, len);                        # the NAL units, between 3- and 4-byte start codes
+    var scan = dr_annexb_init(buf, len);                        # the NAL units, between 3- and 4-byte start codes
     if (scan == 0) { store64(out_err, DR_ERR_OOM); return 0; }
     var nal = 0; var nal_len = 0; var ref_idc = 0; var type = 0;
-    var rc = h264_scan_next(scan, &nal, &nal_len);
+    var rc = dr_annexb_next(scan, &nal, &nal_len);
     while (rc == DR_OK) {
         rc = h264_nal_hdr_parse(nal, nal_len, &ref_idc, &type);
         if ((rc == DR_OK) && (type == H264_NAL_SPS)) {
             # nal[0] is the NAL unit's header byte: the SPS begins after it (7.3.1), and its emulation prevention
             # bytes come out before it is read. Left in, that byte gives some streams a wrong size and no error.
             var rbsp = 0; var rbsp_len = 0;
-            rc = h264_rbsp_extract(nal + 1, nal_len - 1, &rbsp, &rbsp_len);
+            rc = dr_rbsp_extract(nal + 1, nal_len - 1, &rbsp, &rbsp_len);
             if (rc != DR_OK) { store64(out_err, rc); return 0; }
             var sps = h264_sps_parse(rbsp, rbsp_len, out_err);
             if (sps == 0) { return 0; }
@@ -84,9 +84,9 @@ fn stream_size(buf, len, out_w, out_h, out_err): i64 {
             store64(out_h, h264_sps_height(sps));
             return 1;
         }
-        if (rc == DR_OK) { rc = h264_scan_next(scan, &nal, &nal_len); }
+        if (rc == DR_OK) { rc = dr_annexb_next(scan, &nal, &nal_len); }
     }
-    if (rc == H264_NAL_END) { rc = H264_ERR_MISSING_PS; }       # no SPS in it
+    if (rc == DR_ANNEXB_END) { rc = H264_ERR_MISSING_PS; }       # no SPS in it
     store64(out_err, rc);
     return 0;
 }
@@ -128,8 +128,8 @@ fn take(dec): i64 {
 
 The other families answer the same question with a parser each, given the unit and not the file: AV1 `av1_seq_parse` over
 a sequence header OBU's payload (`av1_obu_iter_init` and `av1_obu_next` walk the OBUs; `av1_seq_width` and `_height` are
-the largest frame the sequence allows), H.265 `h265_sps_parse` (`h265_ab_init` and `h265_ab_next` find the units, whose
-header is two bytes: `h265_rbsp_extract(nal + 2, ...)`), VP8 `vp8_parse_frame_hdr` and VP9 `vp9_parse_uncompressed_header`
+the largest frame the sequence allows), H.265 `h265_sps_parse` (`dr_annexb_init` and `dr_annexb_next` find the units, whose
+header is two bytes: `dr_rbsp_extract(nal + 2, ...)`), VP8 `vp8_parse_frame_hdr` and VP9 `vp9_parse_uncompressed_header`
 over a frame's data. `tests/docs.tcyr` calls each.
 
 ## Error discipline

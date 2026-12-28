@@ -2,6 +2,26 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `scripts/refs/h265_hm.py` builds HM 20.0, the H.265 reference decoder, in the gitignored `ref/`, and traces every bin
+  it decodes: the judge of the 0.10.x arc. Nothing of HM is in the repository.
+
+### Changed
+
+- **What H.264 and H.265 share is the core's** (0.10.0 bite 1): the Annex B scanner and the emulation prevention
+  (`src/nal.cyr`) and the syntax trace (`src/trace.cyr`). New names, no old ones kept: `dr_annexb_init`, `_start`,
+  `_next`, `_err`, `_pos`, `_count`, `_find` and `DR_ANNEXB_END` for `h264_scan_*`, `h264_find_start_code`, `h265_ab_*`
+  and `H264_NAL_END`; `dr_rbsp_extract` and `dr_epb_insert` for the `h264_` and `h265_` ones; `dr_tr_*` for
+  `h264_tr_*`, whose `dr_tr_enable` takes the bits before the parsers' reach (8 in H.264, 16 in H.265).
+  - A buffer with something in it and no start code is `DR_ERR_BAD_HEADER`; `H264_ERR_NO_START_CODE` is gone. One of
+    zeros alone is a clean end.
+  - H.265 had a second scanner, which refused a stream with a byte that is not zero before its first start code, and
+    left one or two zeros at the end of the last unit. The shared one passes the first over, as ffmpeg does, and takes
+    the zeros off: no unit ends in one (7.4.2.1).
+
 ## [0.9.8] - 2026-12-28
 
 **The P(-1) pass over H.264, closed at 0.9.7, and over the shared core**: ten auditors, independent checkers of each

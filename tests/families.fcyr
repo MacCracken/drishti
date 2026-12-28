@@ -237,7 +237,7 @@ fn fam_seed_streams(nal_kind, ab_kind): i64 {
 fn fam_epb_roundtrip(rb, rl): i64 {
     var eb = 0;
     var el = 0;
-    fam_check(h264_epb_insert(rb, rl, &eb, &el) == DR_OK, "epb_insert ok");
+    fam_check(dr_epb_insert(rb, rl, &eb, &el) == DR_OK, "epb_insert ok");
     var i = 0;
     var clean = 1;
     while ((i + 2) < el) {
@@ -250,7 +250,7 @@ fn fam_epb_roundtrip(rb, rl): i64 {
     }
     var xb = 0;
     var xl = 0;
-    h264_rbsp_extract(eb, el, &xb, &xl);
+    dr_rbsp_extract(eb, el, &xb, &xl);
     fam_check((xl == rl) && (memeq(xb, rb, rl) != 0), "extract(epb_insert(x)) == x");
     # the trailing zero run of the RBSP decides what the composer must do
     var tz = 0;
@@ -265,15 +265,15 @@ fn fam_epb_roundtrip(rb, rl): i64 {
     fam_check(rc == DR_OK, "an RBSP without an odd trailing zero run wraps");
     if (rc != DR_OK) { return rc; }
     fam_check(load8(w + wl - 1) != 0, "a wrapped NAL never ends in 0x00");
-    var s = h264_scan_init(w, wl);
+    var s = dr_annexb_init(w, wl);
     var nal = 0;
     var nsz = 0;
-    fam_check(h264_scan_next(s, &nal, &nsz) == DR_OK, "the wrapped NAL scans");
+    fam_check(dr_annexb_next(s, &nal, &nsz) == DR_OK, "the wrapped NAL scans");
     var yb = 0;
     var yl = 0;
-    h264_rbsp_extract(nal + 1, nsz - 1, &yb, &yl);
+    dr_rbsp_extract(nal + 1, nsz - 1, &yb, &yl);
     fam_check((yl == rl) && (memeq(yb, rb, rl) != 0), "wrap -> scan -> extract gives the RBSP back");
-    fam_check(h264_scan_next(s, &nal, &nsz) == H264_NAL_END, "the wrapped stream holds exactly one NAL");
+    fam_check(dr_annexb_next(s, &nal, &nsz) == DR_ANNEXB_END, "the wrapped stream holds exactly one NAL");
     return rc;
 }
 
@@ -335,7 +335,7 @@ fn fam_h264_nal(buf, len): i64 {
     if (len < 1) { return x; }
     var rb = 0;
     var rl = 0;
-    fam_check(h264_rbsp_extract(buf + 1, len - 1, &rb, &rl) == DR_OK, "h264 extract ok");
+    fam_check(dr_rbsp_extract(buf + 1, len - 1, &rb, &rl) == DR_OK, "h264 extract ok");
     fam_check((rl >= 0) && (rl <= (len - 1)), "h264 RBSP no longer than its payload");
     x = fam_mix_bytes(x, rb, rl);
     x = fam_mix(x, fam_h264_sps(rb, rl));
@@ -366,7 +366,7 @@ fn fam_h264_dec(buf, len): i64 {
     var why = h264_decoder_refusal(d);
     fam_check((rc == DR_OK) || (rc == DR_ERR_UNSUPPORTED) || (rc == DR_ERR_TRUNCATED) || (rc == DR_ERR_BAD_VLC)
       || (rc == DR_ERR_FORBIDDEN_BIT) || (rc == DR_ERR_OVERSIZE) || (rc == DR_ERR_OOM)
-      || (rc == H264_ERR_NO_START_CODE) || (rc == H264_ERR_BAD_SPS) || (rc == H264_ERR_BAD_PPS)
+      || (rc == DR_ERR_BAD_HEADER) || (rc == H264_ERR_BAD_SPS) || (rc == H264_ERR_BAD_PPS)
       || (rc == H264_ERR_BAD_SLICE) || (rc == H264_ERR_MISSING_PS) || (rc == H264_ERR_BAD_MB)
       || (rc == H264_ERR_MISSING_MB) || (rc == H264_ERR_BAD_REF), "h264 decoder outcome is a documented code");
     if (rc == DR_ERR_UNSUPPORTED) {
@@ -374,7 +374,7 @@ fn fam_h264_dec(buf, len): i64 {
     } else {
         fam_check(why == H264_REFUSE_NONE, "only a refusal has a reason");
     }
-    if ((rc != DR_OK) && (rc != H264_ERR_NO_START_CODE)) {
+    if ((rc != DR_OK) && (rc != DR_ERR_BAD_HEADER)) {
         var aud = alloc(2);
         store8(aud, 0x09);   # an access unit delimiter
         store8(aud + 1, 0x10);
@@ -482,24 +482,24 @@ fn fam_h264_dec(buf, len): i64 {
     return x;
 }
 fn fam_h264_ab(buf, len): i64 {
-    var s = h264_scan_init(buf, len);
+    var s = dr_annexb_init(buf, len);
     var x = 6;
     var calls = 0;
     var nal = 0;
     var sz = 0;
     while (calls <= (len + 1)) {
-        var rc = h264_scan_next(s, &nal, &sz);
+        var rc = dr_annexb_next(s, &nal, &sz);
         calls = calls + 1;
         if (rc == DR_OK) {
             fam_check((nal >= buf) && (sz >= 0) && ((nal + sz) <= (buf + len)), "h264 NAL span inside the buffer");
             x = fam_mix(fam_mix(x, nal - buf), sz);
             if (calls <= 4) { x = fam_mix(x, fam_h264_nal(nal, sz)); }
         } else {
-            if (rc == H264_NAL_END) {
-                fam_check(h264_scan_next(s, &nal, &sz) == H264_NAL_END, "h264 end of stream is repeatable");
+            if (rc == DR_ANNEXB_END) {
+                fam_check(dr_annexb_next(s, &nal, &sz) == DR_ANNEXB_END, "h264 end of stream is repeatable");
             } else {
-                fam_check(rc == H264_ERR_NO_START_CODE, "h264 scan error is a documented code");
-                fam_check((h264_scan_next(s, &nal, &sz) == rc) && (h264_scan_err(s) == rc),
+                fam_check(rc == DR_ERR_BAD_HEADER, "h264 scan error is a documented code");
+                fam_check((dr_annexb_next(s, &nal, &sz) == rc) && (dr_annexb_err(s) == rc),
                   "h264 scan error is sticky");
             }
             return fam_mix(fam_mix(x, rc), fam_h264_dec(buf, len));
@@ -562,29 +562,30 @@ fn fam_h265_nal(buf, len): i64 {
     if (len < 2) { return x; }
     var rb = 0;
     var rl = 0;
-    fam_check(h265_rbsp_extract(buf + 2, len - 2, &rb, &rl) == DR_OK, "h265 extract ok");
+    fam_check(dr_rbsp_extract(buf + 2, len - 2, &rb, &rl) == DR_OK, "h265 extract ok");
     fam_check((rl >= 0) && (rl <= (len - 2)), "h265 RBSP no longer than its payload");
     return fam_mix(fam_mix_bytes(x, rb, rl), fam_h265_ps(rb, rl));
 }
 fn fam_h265_ab(buf, len): i64 {
-    var s = h265_ab_init(buf, len);
+    var s = dr_annexb_init(buf, len);
     var x = 9;
     var calls = 0;
     var nal = 0;
     var sz = 0;
     while (calls <= (len + 1)) {
-        var rc = h265_ab_next(s, &nal, &sz);
+        var rc = dr_annexb_next(s, &nal, &sz);
         calls = calls + 1;
         if (rc == DR_OK) {
             fam_check((nal >= buf) && (sz >= 0) && ((nal + sz) <= (buf + len)), "h265 NAL span inside the buffer");
             x = fam_mix(fam_mix(x, nal - buf), sz);
             if (calls <= 4) { x = fam_mix(x, fam_h265_nal(nal, sz)); }
         } else {
-            if (rc == H265_AB_END) {
-                fam_check(h265_ab_next(s, &nal, &sz) == H265_AB_END, "h265 end of stream is repeatable");
+            if (rc == DR_ANNEXB_END) {
+                fam_check(dr_annexb_next(s, &nal, &sz) == DR_ANNEXB_END, "h265 end of stream is repeatable");
             } else {
                 fam_check(rc == DR_ERR_BAD_HEADER, "h265 scan error is a documented code");
-                fam_check((h265_ab_next(s, &nal, &sz) == rc) && (h265_ab_err(s) == rc), "h265 scan error is sticky");
+                fam_check((dr_annexb_next(s, &nal, &sz) == rc) && (dr_annexb_err(s) == rc),
+                  "h265 scan error is sticky");
             }
             return fam_mix(x, rc);
         }
@@ -840,7 +841,7 @@ fn fam_struct_h264_sps(out_len): i64 {
     # the RBSP becomes a NAL payload: emulation prevention on everything after the header byte
     var eb = 0;
     var el = 0;
-    h264_epb_insert(dr_bw_buf(bw) + 1, n - 1, &eb, &el);
+    dr_epb_insert(dr_bw_buf(bw) + 1, n - 1, &eb, &el);
     var out = alloc(el + 1);   # bytes
     store8(out, 0x67);
     memcpy(out + 1, eb, el);

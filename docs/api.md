@@ -128,6 +128,8 @@ side past `DR_FRAME_MAX_DIM` (16384) is `DR_ERR_OVERSIZE`; a border past `DR_FRA
 | function | |
 |---|---|
 | `dr_sniff(buf, len)` | `DR_SNIFF_IVF` for an IVF file (its first four bytes), `DR_SNIFF_ANNEXB` for an Annex B byte stream, H.264's or H.265's (a start code after any number of zero bytes), else `DR_SNIFF_UNKNOWN`. It looks at the front of the buffer only: a start code says nothing about what follows it |
+| `dr_annexb_init(buf, len)`, `dr_annexb_next(scan, &unit, &size)`, `dr_annexb_err(scan)` | the NAL units of an Annex B byte stream, H.264's or H.265's: `DR_OK` and a unit inside `buf`, its header first, less the zeros behind it; `DR_ANNEXB_END` when there is no more; `DR_ERR_BAD_HEADER` for a buffer with something in it and no start code. What stands before the first start code is passed over |
+| `dr_rbsp_extract(buf, len, &rbsp, &rbsp_len)` | a unit's bytes behind its header (1 byte in H.264, 2 in H.265) without the emulation prevention, in a new buffer: what the parsers take |
 | `dr_sniff_fourcc(buf, len)` | an IVF file's codec, its bytes 8 to 11 as a little-endian number: `DR_FOURCC_AV01`, `DR_FOURCC_VP80`, `DR_FOURCC_VP90` or any other; 0 for no IVF file, or one of under 12 bytes. `DR_FOURCC_AV01` is what `dr_ivf_writer_init` takes for AV1 |
 
 ## IVF (`src/ivf.cyr`)
@@ -322,7 +324,7 @@ picture of the 102 JVT conformance streams within that is JM's, bit for bit. **W
 
 **Where a decode starts.** At an IDR picture (`nal_unit_type` 5), after the SPS and the PPS it names: for a new decoder
 and for one reset alike. To seek, reset, push the parameter sets again, then the units from an IDR picture on:
-`h264_scan_init`, `h264_scan_next` and `h264_nal_hdr_parse` walk a stream's units and give their types, as in the
+`dr_annexb_init`, `dr_annexb_next` and `h264_nal_hdr_parse` walk a stream's units and give their types, as in the
 guide's [`stream_size`](guides/getting-started.md#walkthrough-the-size-an-h264-stream-shows). A first slice of another
 type is `H264_ERR_BAD_REF` (0.9.8), and without its parameter sets any slice is `H264_ERR_MISSING_PS`. The recovery
 point of an open GOP, or of a stream refreshed by Intra macroblocks, is therefore no place to start: a stream whose only

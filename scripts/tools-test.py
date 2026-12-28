@@ -133,10 +133,10 @@ def dup_check(at):
     expect(m and min(map(int, m.groups())) > 100, 'it read next to nothing: ' + out)
     sound = t.read('src/ivf.cyr')
     # (the first is as src/h264_trace.cyr has it, which the compiler lets pass without a word)
-    for name, more in (('H264_TR_LEN', 'var H264_TR_LEN = 0;'),
-                       ('H264_TR_LEN', 'private\nvar H264_TR_LEN = 0;'),
-                       ('H264_TR_LEN', 'public var H264_TR_LEN[4];'),
-                       ('H264_TR_LEN', 'var DR_X1 = 0; var H264_TR_LEN = 0;'),
+    for name, more in (('DR_TR_LEN', 'var DR_TR_LEN = 0;'),
+                       ('DR_TR_LEN', 'private\nvar DR_TR_LEN = 0;'),
+                       ('DR_TR_LEN', 'public var DR_TR_LEN[4];'),
+                       ('DR_TR_LEN', 'var DR_X1 = 0; var DR_TR_LEN = 0;'),
                        ('DR_ERR_OOM', 'var DR_ERR_OOM = 9;'),                      # an enum member of src/drishti.cyr
                        ('DR_ERR_OOM', 'enum DrX { DR_X1 = 1; DR_ERR_OOM = 9; }'),
                        ('DR_ERR_OOM', 'const DR_ERR_OOM = 9;'),
@@ -147,7 +147,7 @@ def dup_check(at):
                        ('drishti_version', '#deprecated("x") #pure pub fn drishti_version(): i64 { return 1; }'),
                        ('drishti_version', '#deprecated ("use f(x)") fn drishti_version(): i64 { return 1; }'),
                        ('drishti_version', 'const fn drishti_version(): i64 { return 1; }'),
-                       ('H264_TR_LEN', '#deprecated("use f(x)") var H264_TR_LEN = 0;'),   # (no word from the compiler)
+                       ('DR_TR_LEN', '#deprecated("use f(x)") var DR_TR_LEN = 0;'),   # (no word from the compiler)
                        ('DR_X1', 'fn dr_x(): i64 { return "}{\\"".len; }  # {\nvar DR_X1 = 1;\nvar DR_X1 = 1;')):
         t.write('src/ivf.cyr', sound + '\n' + more + '\n')
         t.red('  %s: ' % name, *dup)

@@ -72,17 +72,17 @@ fn ivf_info(buf, len, out_w, out_h, out_frames, out_err): i64 {
 
 # 1, with the display size of an Annex B stream's first SPS, or 0 with a DR_ERR_* or H264_ERR_* code at out_err.
 fn stream_size(buf, len, out_w, out_h, out_err): i64 {
-    var scan = h264_scan_init(buf, len);                        # the NAL units, between 3- and 4-byte start codes
+    var scan = dr_annexb_init(buf, len);                        # the NAL units, between 3- and 4-byte start codes
     if (scan == 0) { store64(out_err, DR_ERR_OOM); return 0; }
     var nal = 0; var nal_len = 0; var ref_idc = 0; var type = 0;
-    var rc = h264_scan_next(scan, &nal, &nal_len);
+    var rc = dr_annexb_next(scan, &nal, &nal_len);
     while (rc == DR_OK) {
         rc = h264_nal_hdr_parse(nal, nal_len, &ref_idc, &type);
         if ((rc == DR_OK) && (type == H264_NAL_SPS)) {
             # nal[0] is the NAL unit's header byte: the SPS begins after it (7.3.1), and its emulation prevention
             # bytes come out before it is read. Left in, that byte gives some streams a wrong size and no error.
             var rbsp = 0; var rbsp_len = 0;
-            rc = h264_rbsp_extract(nal + 1, nal_len - 1, &rbsp, &rbsp_len);
+            rc = dr_rbsp_extract(nal + 1, nal_len - 1, &rbsp, &rbsp_len);
             if (rc != DR_OK) { store64(out_err, rc); return 0; }
             var sps = h264_sps_parse(rbsp, rbsp_len, out_err);
             if (sps == 0) { return 0; }
@@ -90,9 +90,9 @@ fn stream_size(buf, len, out_w, out_h, out_err): i64 {
             store64(out_h, h264_sps_height(sps));
             return 1;
         }
-        if (rc == DR_OK) { rc = h264_scan_next(scan, &nal, &nal_len); }
+        if (rc == DR_OK) { rc = dr_annexb_next(scan, &nal, &nal_len); }
     }
-    if (rc == H264_NAL_END) { rc = H264_ERR_MISSING_PS; }       # no SPS in it
+    if (rc == DR_ANNEXB_END) { rc = H264_ERR_MISSING_PS; }       # no SPS in it
     store64(out_err, rc);
     return 0;
 }
@@ -363,14 +363,14 @@ fn test_stream_size() {
     # what makes this stream the witness: read from its header byte on, its SPS (25 bytes after the first start code)
     # parses too, to another size
     var rb = 0; var rn = 0;
-    h264_rbsp_extract(s + 3, 25, &rb, &rn);
+    dr_rbsp_extract(s + 3, 25, &rb, &rn);
     var wrong = h264_sps_parse(rb, rn, &e);
     assert((wrong != 0) && (e == DR_OK), "its header byte left in, this SPS parses without an error");
     assert((h264_sps_width(wrong) != 62) || (h264_sps_height(wrong) != 8), "to another size");
     assert_eq(stream_size(s + 28, n - 28, &w, &h, &e), 0, "a stream without an SPS");
     assert_eq(e, H264_ERR_MISSING_PS, "and why");
     assert_eq(stream_size(s + 4, 20, &w, &h, &e), 0, "no byte stream");
-    assert_eq(e, H264_ERR_NO_START_CODE, "and why");
+    assert_eq(e, DR_ERR_BAD_HEADER, "and why");
     var tsv = doc_read("tests/h264/seeds/seeds.tsv", &n);
     var tn = n;
     var path = alloc(256);
@@ -458,10 +458,10 @@ fn test_other_sizes() {
     assert((seq != 0) && (av1_seq_width(seq) == 64) && (av1_seq_height(seq) == 64), "AV1: 64 x 64");
     doc_hex("00000142010102200000030090000003000003001ea0192069f6d96566924caf016808000003000800000300c840");
     var u = doc_hex_done(&n);
-    var ab = h265_ab_init(u, n);
+    var ab = dr_annexb_init(u, n);
     var nal = 0;
-    assert_eq(h265_ab_next(ab, &nal, &size), DR_OK, "H.265: a unit found");
-    h265_rbsp_extract(nal + 2, size - 2, &rb, &rn);
+    assert_eq(dr_annexb_next(ab, &nal, &size), DR_OK, "H.265: a unit found");
+    dr_rbsp_extract(nal + 2, size - 2, &rb, &rn);
     var sps = h265_sps_parse(rb, rn, &e);
     assert((sps != 0) && (h265_sps_width(sps) == 200) && (h265_sps_height(sps) == 100), "H.265: 200 x 100, cropped");
     doc_hex("1008009d012ab000900000070885858885848802020275d5c5f80fe24f2953d7e6bf88ffb0bfdcbe4269dfcafedaff21");
@@ -589,7 +589,7 @@ fn doc_range(at, len): i64 {
 # a slice header read as the decoder will read it: its H264SliceHdr, and the unit's bytes it ends in at out_bytes
 fn doc_slice_header(nal, n, out_bytes): i64 {
     var rb = 0; var rn = 0; var e = 0;
-    h264_rbsp_extract(nal + 1, n - 1, &rb, &rn);
+    dr_rbsp_extract(nal + 1, n - 1, &rb, &rn);
     var br = dr_br_init(rb, rn);
     var sh = h264_slice_header_parse(br, load8(nal) & 31, (load8(nal) >> 5) & 3, h264_decoder_ps(Doc_H264), &e);
     var want = (dr_br_bit_pos(br) + 7) >> 3;   # bytes of the RBSP; then the emulation prevention bytes among them
@@ -608,10 +608,10 @@ fn doc_slice_header(nal, n, out_bytes): i64 {
 fn doc_run_h264(f, n, find): i64 {
     h264_decoder_reset(Doc_H264);
     doc_start();
-    var s = h264_scan_init(f, n);
+    var s = dr_annexb_init(f, n);
     var nal = 0; var len = 0; var used = 0;
     var rc = DR_OK;
-    while ((rc == DR_OK) && (h264_scan_next(s, &nal, &len) == DR_OK)) {
+    while ((rc == DR_OK) && (dr_annexb_next(s, &nal, &len) == DR_OK)) {
         var t = load8(nal) & 31;
         if (find && ((t == H264_NAL_SLICE) || (t == H264_NAL_IDR))) {
             doc_slice_header(nal, len, &used);
@@ -699,11 +699,11 @@ fn test_lost_picture() {
     var g = alloc(n);
     assert_eq(doc_run_h264(f, n, 0), DR_OK, "a stream with B pictures");
     var whole = Doc_Pics;
-    var s = h264_scan_init(f, n);
+    var s = dr_annexb_init(f, n);
     var nal = 0; var len = 0;
     var lost = 0;
     var unsaid = 0;
-    while (h264_scan_next(s, &nal, &len) == DR_OK) {
+    while (dr_annexb_next(s, &nal, &len) == DR_OK) {
         if (load8(nal) == H264_NAL_SLICE) {   # (nal_ref_idc 0: no reference; the stream has a slice a picture)
             var at = nal - f;
             memcpy(g, f, at - 3);
@@ -720,10 +720,10 @@ fn test_lost_picture() {
     assert_eq(doc_run_h264(f, n, 0), DR_OK, "a stream of three layers");
     assert_eq(Doc_Pics, 9, "...nine pictures");
     g = alloc(n);
-    s = h264_scan_init(f, n);
+    s = dr_annexb_init(f, n);
     var m = 0;
     var refs = 0;
-    while (h264_scan_next(s, &nal, &len) == DR_OK) {
+    while (dr_annexb_next(s, &nal, &len) == DR_OK) {
         var t = load8(nal) & 31;
         var idc = load8(nal) >> 5;
         if ((t != H264_NAL_SLICE) || (idc > 1)) {
@@ -762,11 +762,11 @@ fn test_delay() {
         var f = doc_read(path, &n);
         h264_decoder_reset(Doc_H264);
         doc_start();
-        var s = h264_scan_init(f, n);
+        var s = dr_annexb_init(f, n);
         var nal = 0; var len = 0;
         var units = 0;   # access units pushed: a slice at macroblock 0 begins the next one
         var idr = 1;
-        while (h264_scan_next(s, &nal, &len) == DR_OK) {
+        while (dr_annexb_next(s, &nal, &len) == DR_OK) {
             var t = load8(nal) & 31;
             if (((t == H264_NAL_SLICE) || (t == H264_NAL_IDR)) && ((load8(nal + 1) & 128) != 0)) {
                 if (units > 0) {
@@ -869,9 +869,9 @@ fn test_dropped_pictures() {
     assert_eq(doc_run_h264(two, n * 2, 0), DR_OK, "and joined to itself");
     assert_eq(Doc_Pics, whole * 2, "every picture twice");
     # the flag: the bit of the second IDR slice's header whose flip sets it and leaves the header's length
-    var s = h264_scan_init(two + n, n);
+    var s = dr_annexb_init(two + n, n);
     var nal = 0; var len = 0; var hb = 0; var hb2 = 0;
-    while ((h264_scan_next(s, &nal, &len) == DR_OK) && ((load8(nal) & 31) != H264_NAL_IDR)) { hb = 0; }
+    while ((dr_annexb_next(s, &nal, &len) == DR_OK) && ((load8(nal) & 31) != H264_NAL_IDR)) { hb = 0; }
     assert_eq(h264_sh_no_output_of_prior_pics(doc_slice_header(nal, len, &hb)), 0, "the flag is 0 as x264 writes it");
     var b = 8;
     var set = 0;

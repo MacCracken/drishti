@@ -49,7 +49,7 @@
 # of a stream through one decoder takes nothing from the global allocator, with every arena poisoned at its rewind.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
-# src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/h264_trace.cyr,
+# src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/trace.cyr,
 # src/h264_ps.cyr, src/h264_slice.cyr, src/h264_cavlc.cyr, src/h264_mb.cyr,
 # src/h264_recon.cyr, src/h264_deblock.cyr, src/h264_dpb.cyr. Every symbol
 # carries the h264_ family prefix (h264_decoder_* / h264_dec_*).
@@ -136,7 +136,7 @@ fn h264_decoder_new(): i64 {
     if (kept == 0) { return 0; }
     dr_fill(kept, 0, H264_SPS_OWN_SIZE);
     store64(d + 144, kept);
-    store64(d + 72, dr_alloc_keep(H264_SCAN_SIZE));
+    store64(d + 72, dr_alloc_keep(DR_ANNEXB_SIZE));
     store64(d + 80, dr_arena_new(4096));
     store64(d + 88, dr_arena_new(4096));
     if ((load64(d + 72) == 0) || (load64(d + 80) == 0) || (load64(d + 88) == 0)) { return 0; }
@@ -232,7 +232,7 @@ fn h264_dec_scope(sps, pps, sh): i64 {
 }
 
 # Push one NAL unit: nal[0..len) is the header byte and its payload, emulation
-# prevention bytes still in (what h264_scan_next yields). Returns DR_OK, or the
+# prevention bytes still in (what dr_annexb_next yields). Returns DR_OK, or the
 # decoder's sticky error: once a unit fails or is refused, every later push
 # returns the same code (h264_decoder_refusal says why a refusal happened).
 #   SPS / PPS        — parsed and kept (7.4.1.2.1); a parse error fails the unit
@@ -309,7 +309,7 @@ fn h264_dec_sum(p, n): i64 {
 fn h264_dec_unit(d, nal, len, ntype, ref_idc, spare): i64 {
     var rb = 0;
     var rlen = 0;
-    var rc = h264_rbsp_extract(nal + 1, len - 1, &rb, &rlen);
+    var rc = dr_rbsp_extract(nal + 1, len - 1, &rb, &rlen);
     if (rc != DR_OK) { return h264_dec_fail(d, rc); }
     var st = load64(d);
     if (ntype == H264_NAL_SPS) {
@@ -587,22 +587,17 @@ fn h264_decoder_push_annexb(d, buf, len, out_used): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     if (len < 0) { return h264_dec_fail(d, DR_ERR_BOUNDS); }
     store64(out_used, len);
-    var s = h264_scan_start(load64(d + 72), buf, len);
+    var s = dr_annexb_start(load64(d + 72), buf, len);
     while (1) {
         var nal = 0;
         var nsize = 0;
-        var rc = h264_scan_next(s, &nal, &nsize);
-        if (rc == H264_NAL_END) { return load64(d + 8); }
-        if (rc != DR_OK) {   # no start code in the buffer
-            var z = 0;
-            while ((z < len) && (load8(buf + z) == 0)) { z = z + 1; }
-            if (z == len) { return load64(d + 8); }
-            return h264_dec_fail(d, rc);
-        }
+        var rc = dr_annexb_next(s, &nal, &nsize);
+        if (rc == DR_ANNEXB_END) { return load64(d + 8); }
+        if (rc != DR_OK) { return h264_dec_fail(d, rc); }   # no start code in the buffer
         rc = h264_decoder_push(d, nal, nsize);
         if (rc != DR_OK) { return rc; }
         if (h264_dpb_count(load64(d + 56), H264_SLOT_READY) > 0) {
-            store64(out_used, h264_scan_pos(s));
+            store64(out_used, dr_annexb_pos(s));
             return DR_OK;
         }
     }

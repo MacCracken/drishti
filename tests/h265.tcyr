@@ -327,26 +327,26 @@ fn test_h265_annexb_scan() {
     store8(s + 17, 0xBB); store8(s + 18, 0xCC);                      # + 2 payload
     # Core sniff agrees this is Annex-B.
     assert_eq(dr_sniff(s, 19), DR_SNIFF_ANNEXB, "core sniff says Annex-B");
-    var sc = h265_ab_init(s, 19);
+    var sc = dr_annexb_init(s, 19);
     assert(sc != 0, "scanner allocates");
     var nal = 0; var sz = 0;
     # NAL 1: [40 01], ends at the next 00 00 01 boundary.
-    assert_eq(h265_ab_next(sc, &nal, &sz), DR_OK, "NAL 1 found");
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_OK, "NAL 1 found");
     assert_eq(nal, s + 3, "NAL 1 zero-copy ptr past start code");
     assert_eq(sz, 2, "NAL 1 size 2");
     assert_eq(load8(nal), 0x40, "NAL 1 is the VPS header");
     # NAL 2: [42 01 AA], ends at the 00 00 00 of the 4-byte code.
-    assert_eq(h265_ab_next(sc, &nal, &sz), DR_OK, "NAL 2 found");
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_OK, "NAL 2 found");
     assert_eq(nal, s + 8, "NAL 2 ptr");
     assert_eq(sz, 3, "NAL 2 size 3");
     # NAL 3: [44 01 BB CC], runs to end of stream.
-    assert_eq(h265_ab_next(sc, &nal, &sz), DR_OK, "NAL 3 found");
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_OK, "NAL 3 found");
     assert_eq(nal, s + 15, "NAL 3 ptr past 4-byte code");
     assert_eq(sz, 4, "NAL 3 size 4");
     # Clean end, repeatable (not sticky).
-    assert_eq(h265_ab_next(sc, &nal, &sz), H265_AB_END, "clean end");
-    assert_eq(h265_ab_next(sc, &nal, &sz), H265_AB_END, "end repeats");
-    assert_eq(h265_ab_err(sc), DR_OK, "no sticky error after clean end");
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_ANNEXB_END, "clean end");
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_ANNEXB_END, "end repeats");
+    assert_eq(dr_annexb_err(sc), DR_OK, "no sticky error after clean end");
     # Header of each NAL parses (walk + parse smoke).
     var t = 0; var l = 0; var tid = 0;
     assert_eq(h265_nal_hdr_parse(s + 3, 2, &t, &l, &tid), DR_OK, "VPS hdr ok");
@@ -355,59 +355,57 @@ fn test_h265_annexb_scan() {
 }
 
 fn test_h265_annexb_edge() {
-    # Trailing zeros only after the last NAL: 00 00 01 40 01 00 00
-    # B.2.2 step 3: fewer than 3 trailing bytes can't form a boundary,
-    # so they belong to the NAL (callers see them as cabac_zero_word-
-    # style tail; header parse is unaffected).
+    # Trailing zeros after the last NAL, 00 00 01 40 01 00 00, are not the unit's: none ends in 0x00 (7.4.2.1).
+    # (Until 0.10.0 H.265's own scanner left one or two of them in it.)
     var s = alloc(7);
     store8(s, 0); store8(s + 1, 0); store8(s + 2, 1);
     store8(s + 3, 0x40); store8(s + 4, 0x01);
     store8(s + 5, 0); store8(s + 6, 0);
-    var sc = h265_ab_init(s, 7);
+    var sc = dr_annexb_init(s, 7);
     var nal = 0; var sz = 0;
-    assert_eq(h265_ab_next(sc, &nal, &sz), DR_OK, "NAL with 2 trailing zeros");
-    assert_eq(sz, 4, "2 trailing zeros stay in the NAL (no 3-byte boundary)");
-    assert_eq(h265_ab_next(sc, &nal, &sz), H265_AB_END, "then clean end");
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_OK, "NAL with 2 trailing zeros");
+    assert_eq(sz, 2, "2 trailing zeros are trailing_zero_8bits");
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_ANNEXB_END, "then clean end");
     # THREE trailing zeros DO form a 00 00 00 boundary -> trimmed.
     var s3 = alloc(8);
     store8(s3, 0); store8(s3 + 1, 0); store8(s3 + 2, 1);
     store8(s3 + 3, 0x40); store8(s3 + 4, 0x01);
     store8(s3 + 5, 0); store8(s3 + 6, 0); store8(s3 + 7, 0);
-    var sc3 = h265_ab_init(s3, 8);
-    assert_eq(h265_ab_next(sc3, &nal, &sz), DR_OK, "NAL before zero run");
+    var sc3 = dr_annexb_init(s3, 8);
+    assert_eq(dr_annexb_next(sc3, &nal, &sz), DR_OK, "NAL before zero run");
     assert_eq(sz, 2, "3 trailing zeros form a boundary and are trimmed");
-    assert_eq(h265_ab_next(sc3, &nal, &sz), H265_AB_END, "zero run -> clean end");
+    assert_eq(dr_annexb_next(sc3, &nal, &sz), DR_ANNEXB_END, "zero run -> clean end");
     # Empty stream and all-zeros stream are clean ends, not errors.
     var z = alloc(4);
     store8(z, 0); store8(z + 1, 0); store8(z + 2, 0); store8(z + 3, 0);
-    var sc4 = h265_ab_init(z, 0);
-    assert_eq(h265_ab_next(sc4, &nal, &sz), H265_AB_END, "empty stream -> end");
-    var sc5 = h265_ab_init(z, 4);
-    assert_eq(h265_ab_next(sc5, &nal, &sz), H265_AB_END, "all zeros -> end");
+    var sc4 = dr_annexb_init(z, 0);
+    assert_eq(dr_annexb_next(sc4, &nal, &sz), DR_ANNEXB_END, "empty stream -> end");
+    var sc5 = dr_annexb_init(z, 4);
+    assert_eq(dr_annexb_next(sc5, &nal, &sz), DR_ANNEXB_END, "all zeros -> end");
     return 0;
 }
 
 fn test_h265_annexb_reject() {
     var nal = 0; var sz = 0;
-    # Garbage before any start code: B.2.2 allows only 0x00 there.
+    # Garbage before the first start code: B.2.2 allows only 0x00 there; the scanner finds its place again.
     var s = alloc(6);
     store8(s, 0xAA); store8(s + 1, 0x00); store8(s + 2, 0x00);
     store8(s + 3, 0x01); store8(s + 4, 0x40); store8(s + 5, 0x01);
-    var sc = h265_ab_init(s, 6);
-    assert_eq(h265_ab_next(sc, &nal, &sz), DR_ERR_BAD_HEADER,
-      "non-zero byte before start code rejected");
-    assert_eq(h265_ab_err(sc), DR_ERR_BAD_HEADER, "error is sticky");
-    assert_eq(h265_ab_next(sc, &nal, &sz), DR_ERR_BAD_HEADER,
-      "sticky: same error on retry");
+    var sc = dr_annexb_init(s, 6);
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_OK, "past a byte that is not zero");
+    assert((nal == (s + 4)) && (sz == 2), "the unit behind the start code");
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_ANNEXB_END, "and no other");
     # Short prefix: 00 01 is not a start code (needs two zeros).
     var s2 = alloc(4);
     store8(s2, 0x00); store8(s2 + 1, 0x01);
     store8(s2 + 2, 0x42); store8(s2 + 3, 0x01);
-    var sc2 = h265_ab_init(s2, 4);
-    assert_eq(h265_ab_next(sc2, &nal, &sz), DR_ERR_BAD_HEADER,
+    var sc2 = dr_annexb_init(s2, 4);
+    assert_eq(dr_annexb_next(sc2, &nal, &sz), DR_ERR_BAD_HEADER,
       "lone 00 01 rejected (B.2.2 needs 00 00 01)");
+    assert_eq(dr_annexb_err(sc2), DR_ERR_BAD_HEADER, "error is sticky");
+    assert_eq(dr_annexb_next(sc2, &nal, &sz), DR_ERR_BAD_HEADER, "sticky: same error on retry");
     # Negative length refused at init.
-    assert_eq(h265_ab_init(s2, 0 - 1), 0, "negative len -> no scanner");
+    assert_eq(dr_annexb_init(s2, 0 - 1), 0, "negative len -> no scanner");
     return 0;
 }
 
@@ -420,14 +418,14 @@ fn test_h265_epb_strip() {
     # 00 00 03 01 -> 00 00 01 (the classic protected start code).
     var b = alloc(4);
     store8(b, 0); store8(b + 1, 0); store8(b + 2, 3); store8(b + 3, 1);
-    assert_eq(h265_rbsp_extract(b, 4, &rb, &n), DR_OK, "strip ok");
+    assert_eq(dr_rbsp_extract(b, 4, &rb, &n), DR_OK, "strip ok");
     assert_eq(n, 3, "one EPB removed");
     assert_eq(load8(rb), 0, "byte 0");
     assert_eq(load8(rb + 1), 0, "byte 1");
     assert_eq(load8(rb + 2), 1, "the 0x01 survives");
     # 00 00 03 03 -> 00 00 03: first 03 is the EPB, second is payload.
     store8(b + 3, 3);
-    assert_eq(h265_rbsp_extract(b, 4, &rb, &n), DR_OK, "strip ok");
+    assert_eq(dr_rbsp_extract(b, 4, &rb, &n), DR_OK, "strip ok");
     assert_eq(n, 3, "one EPB removed");
     assert_eq(load8(rb + 2), 3, "payload 0x03 survives");
     # Two EPBs back to back: 00 00 03 00 00 03 02 -> 00 00 00 00 02.
@@ -435,7 +433,7 @@ fn test_h265_epb_strip() {
     store8(c, 0); store8(c + 1, 0); store8(c + 2, 3);
     store8(c + 3, 0); store8(c + 4, 0); store8(c + 5, 3);
     store8(c + 6, 2);
-    assert_eq(h265_rbsp_extract(c, 7, &rb, &n), DR_OK, "double strip ok");
+    assert_eq(dr_rbsp_extract(c, 7, &rb, &n), DR_OK, "double strip ok");
     assert_eq(n, 5, "two EPBs removed");
     assert_eq(load8(rb), 0, "b0"); assert_eq(load8(rb + 1), 0, "b1");
     assert_eq(load8(rb + 2), 0, "b2"); assert_eq(load8(rb + 3), 0, "b3");
@@ -447,20 +445,20 @@ fn test_h265_epb_strip() {
     # ffmpeg h2645_parse and libde265 strip it too.
     var d = alloc(3);
     store8(d, 0); store8(d + 1, 0); store8(d + 2, 3);
-    assert_eq(h265_rbsp_extract(d, 3, &rb, &n), DR_OK, "tail case ok");
+    assert_eq(dr_rbsp_extract(d, 3, &rb, &n), DR_OK, "tail case ok");
     assert_eq(n, 2, "trailing 00 00 03 -> trailing EPB stripped");
     assert_eq(load8(rb), 0, "two zeros survive (b0)");
     assert_eq(load8(rb + 1), 0, "two zeros survive (b1)");
     # No EPB: passthrough.
     var e = alloc(4);
     store8(e, 1); store8(e + 1, 2); store8(e + 2, 3); store8(e + 3, 4);
-    assert_eq(h265_rbsp_extract(e, 4, &rb, &n), DR_OK, "passthrough ok");
+    assert_eq(dr_rbsp_extract(e, 4, &rb, &n), DR_OK, "passthrough ok");
     assert_eq(n, 4, "no EPB, same size");
     assert_eq(load8(rb), 1, "payload intact");
     # Empty payload is legal; negative size is not.
-    assert_eq(h265_rbsp_extract(e, 0, &rb, &n), DR_OK, "empty ok");
+    assert_eq(dr_rbsp_extract(e, 0, &rb, &n), DR_OK, "empty ok");
     assert_eq(n, 0, "empty RBSP");
-    assert_eq(h265_rbsp_extract(e, 0 - 1, &rb, &n), DR_ERR_BOUNDS,
+    assert_eq(dr_rbsp_extract(e, 0 - 1, &rb, &n), DR_ERR_BOUNDS,
       "negative size -> bounds");
     return 0;
 }
@@ -1124,12 +1122,12 @@ fn test_h265_integration_sps_pipeline() {
     store8(s + 26, 0x94);
     assert_eq(dr_sniff(s, 27), DR_SNIFF_ANNEXB, "sniffs as Annex-B");
     # Scan: exactly one NAL, EPB runs not mistaken for boundaries.
-    var sc = h265_ab_init(s, 27);
+    var sc = dr_annexb_init(s, 27);
     var nal = 0; var sz = 0;
-    assert_eq(h265_ab_next(sc, &nal, &sz), DR_OK, "SPS NAL found");
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_OK, "SPS NAL found");
     assert_eq(nal, s + 4, "NAL starts after the 4-byte code");
     assert_eq(sz, 23, "NAL spans header + EBSP (EPBs not boundaries)");
-    assert_eq(h265_ab_next(sc, &nal, &sz), H265_AB_END, "single NAL");
+    assert_eq(dr_annexb_next(sc, &nal, &sz), DR_ANNEXB_END, "single NAL");
     # Header: SPS, layer 0, TemporalId 0.
     var t = 0; var l = 0; var tid = 0;
     assert_eq(h265_nal_hdr_parse(nal, sz, &t, &l, &tid), DR_OK, "hdr ok");
@@ -1137,7 +1135,7 @@ fn test_h265_integration_sps_pipeline() {
     assert_eq(h265_nal_is_vcl(t), 0, "SPS is non-VCL");
     # RBSP extraction strips the three EPBs.
     var rb = 0; var n = 0;
-    assert_eq(h265_rbsp_extract(nal + 2, sz - 2, &rb, &n), DR_OK, "strip ok");
+    assert_eq(dr_rbsp_extract(nal + 2, sz - 2, &rb, &n), DR_OK, "strip ok");
     assert_eq(n, 18, "21-byte EBSP -> 18-byte RBSP (3 EPBs)");
     # Byte-exact match against the reference fixture.
     var reflen = 0;
@@ -1172,10 +1170,10 @@ fn h265_oom_op(a): i64 {
     if (h265_sps_parse(sp, l, &e) == 0) { return e; }
     var pp = fx_h265_pps_min(&l);
     if (h265_pps_parse(pp, l, &e) == 0) { return e; }
-    if (h265_ab_init(v, 16) == 0) { return DR_ERR_OOM; }
+    if (dr_annexb_init(v, 16) == 0) { return DR_ERR_OOM; }
     var rb = 0;
     var rl = 0;
-    return h265_rbsp_extract(v, 16, &rb, &rl);
+    return dr_rbsp_extract(v, 16, &rb, &rl);
 }
 fn test_h265_oom() {
     var n = 0;

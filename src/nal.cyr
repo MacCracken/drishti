@@ -1,0 +1,169 @@
+# @public — drishti core: the NAL unit layer H.264 and H.265 share: the Annex B byte stream (its start codes and units)
+# and the emulation prevention inside a unit, taken out for a decoder and put in for an encoder. The two standards word
+# these alike and nothing here knows which one it serves; the headers of the units are the families' own.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc). Every symbol
+# carries the dr_ prefix. (0.10.0: until then src/h264_nal.cyr's, and H.265 had a second scanner and extractor.)
+#
+# Spec, H.264 (06/2026) and H.265 (01/2026):
+#   Annex B    the byte stream: B.1.1 / B.2.1 syntax, B.1.2 / B.2.2 semantics, B.3 / B.4 its decoding
+#   7.3.1      nal_unit( ), H.265 7.3.1.1: emulation_prevention_three_byte
+#   7.4.1      which byte sequences no NAL unit holds, and that none ends in 0x00; H.265 7.4.2.1
+# Cross-checked against openh264, ffmpeg (h2645_parse.c) and libde265.
+
+# DrAnnexb, a scanner over a byte stream (DR_ANNEXB_SIZE bytes)
+enum DrAnnexb {
+    DR_ANNEXB_BUF   = 0;    # the stream (borrowed: the caller keeps it alive, and every unit found points into it)
+    DR_ANNEXB_LEN   = 8;    # its length in bytes
+    DR_ANNEXB_POS   = 16;   # the next byte to look at: where the next start code begins
+    DR_ANNEXB_COUNT = 24;   # the units found so far
+    DR_ANNEXB_ERR   = 32;   # DR_OK, or DR_ERR_BAD_HEADER for good
+    DR_ANNEXB_SIZE  = 40;
+}
+
+# dr_annexb_next's and dr_annexb_find's "no more": not DR_OK and no error code (those are above 0), as DR_IVF_END
+var DR_ANNEXB_END = -1;
+
+# The first start code at or after `from`: the offset of its first byte, the zero_byte with it where one stands before
+# the 00 00 01 (ffmpeg's rule), and its length, 3 or 4, at *out_sc_len. DR_ANNEXB_END when there is none. Never reads
+# outside buf[0..len).
+fn dr_annexb_find(buf, len, from, out_sc_len): i64 {
+    var i = from;
+    if (i < 0) { i = 0; }
+    while ((i + 2) < len) {
+        if ((load8(buf + i) == 0) && (load8(buf + i + 1) == 0) && (load8(buf + i + 2) == 1)) {
+            if ((i > from) && (load8(buf + i - 1) == 0)) {
+                store64(out_sc_len, 4);
+                return i - 1;
+            }
+            store64(out_sc_len, 3);
+            return i;
+        }
+        i = i + 1;
+    }
+    return DR_ANNEXB_END;
+}
+
+# A scanner over buf[0..len), 0 for a negative length or no memory.
+fn dr_annexb_init(buf, len): i64 {
+    if (len < 0) { return 0; }
+    var s = dr_alloc(DR_ANNEXB_SIZE);
+    if (s == 0) { return 0; }
+    return dr_annexb_start(s, buf, len);
+}
+# The same in a record the caller owns (len >= 0): a decoder's, started again for every buffer.
+fn dr_annexb_start(s, buf, len): i64 {
+    store64(s + DR_ANNEXB_BUF, buf);
+    store64(s + DR_ANNEXB_LEN, len);
+    store64(s + DR_ANNEXB_POS, 0);
+    store64(s + DR_ANNEXB_COUNT, 0);
+    store64(s + DR_ANNEXB_ERR, DR_OK);
+    return s;
+}
+
+fn dr_annexb_err(s): i64 { return load64(s + DR_ANNEXB_ERR); }
+fn dr_annexb_pos(s): i64 { return load64(s + DR_ANNEXB_POS); }
+fn dr_annexb_count(s): i64 { return load64(s + DR_ANNEXB_COUNT); }
+
+# The next NAL unit: *out_nal its first byte (the header's, in the stream itself, no copy), *out_size its length.
+#
+# A unit runs from behind its start code to the next one or to the end of the buffer, less the zero bytes there: they
+# are trailing_zero_8bits, for no unit ends in 0x00 (7.4.1; H.265 7.4.2.1). Two start codes with nothing between them
+# give a unit of 0 bytes, which the header's parser refuses. What stands before the first start code is passed over:
+# zeros belong there (leading_zero_8bits), and past anything else a decoder finds its place again, as ffmpeg does.
+#
+# DR_OK; DR_ANNEXB_END when no unit is left, as often as it is asked, an empty buffer and one of zeros alone included;
+# DR_ERR_BAD_HEADER, for good, when the buffer holds something and no start code: it is no byte stream.
+fn dr_annexb_next(s, out_nal, out_size): i64 {
+    var e = load64(s + DR_ANNEXB_ERR);
+    if (e != DR_OK) { return e; }
+    var buf = load64(s + DR_ANNEXB_BUF);
+    var len = load64(s + DR_ANNEXB_LEN);
+    var pos = load64(s + DR_ANNEXB_POS);
+    var sc_len = 0;
+    var sc = dr_annexb_find(buf, len, pos, &sc_len);
+    if (sc < 0) {
+        if (load64(s + DR_ANNEXB_COUNT) == 0) {
+            while ((pos < len) && (load8(buf + pos) == 0)) { pos = pos + 1; }
+            if (pos < len) {
+                store64(s + DR_ANNEXB_ERR, DR_ERR_BAD_HEADER);
+                return DR_ERR_BAD_HEADER;
+            }
+        }
+        store64(s + DR_ANNEXB_POS, len);
+        return DR_ANNEXB_END;
+    }
+    var start = sc + sc_len;
+    var next_len = 0;
+    var next = dr_annexb_find(buf, len, start, &next_len);
+    if (next < 0) { next = len; }
+    var end = next;
+    while ((end > start) && (load8(buf + end - 1) == 0)) { end = end - 1; }
+    store64(out_nal, buf + start);
+    store64(out_size, end - start);
+    store64(s + DR_ANNEXB_POS, next);
+    store64(s + DR_ANNEXB_COUNT, load64(s + DR_ANNEXB_COUNT) + 1);
+    return DR_OK;
+}
+
+# ================================================================
+# Emulation prevention (7.3.1; H.265 7.3.1.1): inside a NAL unit 00 00 00, 00 00 01 and 00 00 02 do not occur; an
+# emulation_prevention_three_byte, 0x03, stands behind every 00 00 that a byte of 0x03 or less would follow.
+# ================================================================
+
+# Take it out: buf[0..len), the bytes behind the unit's header, into a new buffer, at *out_rbsp with its length at
+# *out_len. A 0x03 behind two zeros goes whatever follows it, as in openh264 and ffmpeg; the sequences that shall not
+# occur are copied as they are. DR_OK, DR_ERR_BOUNDS (a negative length), DR_ERR_OOM.
+fn dr_rbsp_extract(buf, len, out_rbsp, out_len): i64 {
+    if (len < 0) { return DR_ERR_BOUNDS; }
+    var dst = dr_alloc(len + 1);
+    if (dst == 0) { return DR_ERR_OOM; }
+    var zeros = 0;
+    var o = 0;
+    var i = 0;
+    while (i < len) {
+        var b = load8(buf + i);
+        if ((zeros >= 2) && (b == 3)) {
+            zeros = 0;
+        } else {
+            store8(dst + o, b);
+            o = o + 1;
+            if (b == 0) { zeros = zeros + 1; } else { zeros = 0; }
+        }
+        i = i + 1;
+    }
+    store64(out_rbsp, dst);
+    store64(out_len, o);
+    return DR_OK;
+}
+
+# Put it in: dr_rbsp_extract's inverse for every input. An input that ends in 00 00, which only a cabac_zero_word does,
+# gets a last 0x03 (7.4.1; H.265 7.4.2.1); one that ends in a single 00 is left so: no RBSP does, and no unit may
+# carry it. At most len + len / 2 + 1 bytes come out. DR_OK, DR_ERR_BOUNDS (a negative length), DR_ERR_OOM.
+fn dr_epb_insert(buf, len, out_buf, out_len): i64 {
+    if (len < 0) { return DR_ERR_BOUNDS; }
+    var dst = dr_alloc(len + (len >> 1) + 4);
+    if (dst == 0) { return DR_ERR_OOM; }
+    var zeros = 0;
+    var o = 0;
+    var i = 0;
+    while (i < len) {
+        var b = load8(buf + i);
+        if ((zeros >= 2) && (b <= 3)) {
+            store8(dst + o, 3);
+            o = o + 1;
+            zeros = 0;
+        }
+        store8(dst + o, b);
+        o = o + 1;
+        if (b == 0) { zeros = zeros + 1; } else { zeros = 0; }
+        i = i + 1;
+    }
+    if (zeros >= 2) {   # (2 at most: a 0x03 begins the count anew)
+        store8(dst + o, 3);
+        o = o + 1;
+    }
+    store64(out_buf, dst);
+    store64(out_len, o);
+    return DR_OK;
+}

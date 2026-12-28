@@ -1,6 +1,5 @@
-# @public — drishti H.265/HEVC NAL layer: Annex-B byte-stream scan,
-# two-byte NAL unit header parse, emulation-prevention (EPB) strip.
-# DECODE-ONLY charter (replaces libde265) — no writers in this family.
+# @public — drishti H.265/HEVC NAL layer: the unit's two-byte header. The byte stream's scanner and the emulation
+# prevention are the core's (src/nal.cyr). DECODE-ONLY charter (replaces libde265): no writers in this family.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr (DR_ERR_* codes) only. Every symbol carries the h265_
@@ -15,8 +14,6 @@
 #   7.4.2.2 header semantics       — forbidden_zero_bit == 0,
 #                                    nuh_temporal_id_plus1 != 0
 #   Table 7-1                      — nal_unit_type codes
-#   7.3.1.1 / 7.4.2                — emulation_prevention_three_byte
-#   Annex B (B.2.2)                — byte-stream NAL unit decoding
 
 # ================================================================
 # H.265 family error band: 50-69 (see src/drishti.cyr). Generic
@@ -65,11 +62,6 @@ enum H265NalType {
     H265_NAL_PREFIX_SEI_NUT = 39;   # SEI, prefix
     H265_NAL_SUFFIX_SEI_NUT = 40;   # SEI, suffix
 }
-
-# h265_ab_next result code: no more NAL units (clean end of stream).
-# Distinct from every DR_ERR_* (> 0) and from DR_OK (0), as DR_IVF_END
-# in src/ivf.cyr is.
-var H265_AB_END = -1;
 
 # ================================================================
 # Family error names — the two minted band codes, falling through to
@@ -138,161 +130,5 @@ fn h265_nal_hdr_parse(buf, len, out_type, out_layer, out_tid): i64 {
     # nuh_layer_id — byte0 bit 0 (MSB) then byte1 bits 7..3.
     store64(out_layer, ((b0 & 1) << 5) + (b1 >> 3));
     store64(out_tid, tid_plus1 - 1);
-    return DR_OK;
-}
-
-# ================================================================
-# Annex-B byte-stream scanner — spec B.2.2 decoding process.
-#
-# A byte-stream NAL unit is: leading_zero_8bits* (0x00 only),
-# [zero_byte] start_code_prefix_one_3bytes (00 00 01), nal_unit(),
-# trailing_zero_8bits* (0x00 only). Per B.2.2 step 3 the NAL unit
-# extends up to (not including) the next byte-aligned three-byte
-# sequence equal to 00 00 00 or 00 00 01, or the end of the stream —
-# this single rule handles 3-byte codes, 4-byte codes (zero_byte +
-# prefix) and trailing zeros uniformly, and is why the scanner never
-# needs to trim trailing bytes.
-#
-# Strictness: only 0x00 bytes may precede a start code (B.2.2 step 1 +
-# leading_zero_8bits semantics "equal to 0x00"). A non-zero byte where
-# a start code prefix is required is DR_ERR_BAD_HEADER (sticky).
-# libde265/ffmpeg resync instead; drishti rejects — adversarial input
-# gets a clean error, not a guess.
-#
-# H265AbScan layout (32 bytes, heap):
-#   +0:  buf — byte-stream buffer (BORROWED, caller keeps it alive)
-#   +8:  len — buffer length in bytes
-#   +16: pos — byte cursor (start of the not-yet-consumed region)
-#   +24: err — sticky error code (DR_OK until first fault)
-# ================================================================
-
-# Create an Annex-B scanner over buf[0..len). Returns the handle, or
-# 0 on negative len / allocation failure.
-fn h265_ab_init(buf, len): i64 {
-    if (len < 0) { return 0; }
-    var sc = dr_alloc(32);
-    if (sc == 0) { return 0; }
-    store64(sc, buf);
-    store64(sc + 8, len);
-    store64(sc + 16, 0);
-    store64(sc + 24, DR_OK);
-    return sc;
-}
-
-# Sticky error code (DR_OK if the scanner has never faulted).
-fn h265_ab_err(sc): i64 {
-    return load64(sc + 24);
-}
-
-# Advance to the next NAL unit. On DR_OK stores a ZERO-COPY pointer to
-# the NAL's first byte (its header byte, PAST the start code) at
-# *out_nal and the NAL length in bytes at *out_size. Returns:
-#   DR_OK             — NAL found (size may be 0 for a degenerate
-#                       start-code-then-boundary stream; the header
-#                       parse rejects it as DR_ERR_TRUNCATED)
-#   H265_AB_END (-1)  — clean end of stream (only zeros / nothing
-#                       left); repeatable, not sticky
-#   DR_ERR_BAD_HEADER — sticky: non-zero byte where a start code
-#                       prefix is required, or a lone 01 with fewer
-#                       than two zero bytes before it (B.2.2)
-fn h265_ab_next(sc, out_nal, out_size): i64 {
-    var e = load64(sc + 24);
-    if (e != DR_OK) { return e; }
-    var buf = load64(sc);
-    var len = load64(sc + 8);
-    var pos = load64(sc + 16);
-    # --- B.2.2 step 1: consume leading/trailing zero bytes up to the
-    # start code. Find the first non-zero byte at or after pos.
-    var i = pos;
-    while ((i < len) && (load8(buf + i) == 0)) {
-        i = i + 1;
-    }
-    if (i >= len) {
-        # Nothing but zeros (or nothing at all) left: clean end.
-        return H265_AB_END;
-    }
-    # The non-zero byte must be the 0x01 of a start code prefix with at
-    # least two zero bytes in front of it (00 00 01; a third zero is
-    # the optional zero_byte / trailing zeros of the previous unit).
-    if (load8(buf + i) != 1) {
-        store64(sc + 24, DR_ERR_BAD_HEADER);
-        return DR_ERR_BAD_HEADER;
-    }
-    if ((i - pos) < 2) {
-        store64(sc + 24, DR_ERR_BAD_HEADER);
-        return DR_ERR_BAD_HEADER;
-    }
-    var start = i + 1;   # first byte of nal_unit()
-    # --- B.2.2 step 3: NumBytesInNalUnit = bytes up to the next
-    # byte-aligned 00 00 00 or 00 00 01, or end of stream.
-    var j = start;
-    var end = len;
-    while ((j + 2) < len) {
-        if ((load8(buf + j) == 0) && (load8(buf + j + 1) == 0)) {
-            var b2 = load8(buf + j + 2);
-            if ((b2 == 0) || (b2 == 1)) {
-                end = j;
-                break;
-            }
-        }
-        j = j + 1;
-    }
-    store64(out_nal, buf + start);
-    store64(out_size, end - start);
-    store64(sc + 16, end);
-    return DR_OK;
-}
-
-# ================================================================
-# EPB strip — RBSP extraction, spec 7.3.1.1 nal_unit():
-#
-#   for (i = 0; i < NumBytes; i++)
-#     if (i + 2 < NumBytes && next_bits(24) == 0x000003) {
-#       rbsp_byte; rbsp_byte;            // the two 0x00s
-#       i += 2;
-#       emulation_prevention_three_byte  // the 0x03, discarded
-#     } else
-#       rbsp_byte
-#
-# 7.4.2 constrains the encoder (00 00 03 must be followed by
-# 00/01/02/03; bare 00 00 00 / 00 00 01 / 00 00 02 never occur inside
-# a NAL). The DECODER algorithm above needs no such check — drishti
-# strips exactly per 7.3.1.1 and stays lenient on encoder-side
-# violations (matching libde265 and ffmpeg h2645_parse behavior).
-# ================================================================
-
-# Extract the RBSP from ebsp[0..size) — the NAL payload AFTER the
-# two-byte header (pass nal + 2, size - 2). Allocates a fresh buffer
-# (never larger than size + 1 bytes), stores its pointer at *out_rbsp
-# and the RBSP byte count at *out_size. Returns:
-#   DR_OK          — extracted (size 0 in -> empty RBSP out, valid ptr)
-#   DR_ERR_BOUNDS  — negative size
-#   DR_ERR_OOM     — allocation failure
-fn h265_rbsp_extract(ebsp, size, out_rbsp, out_size): i64 {
-    if (size < 0) { return DR_ERR_BOUNDS; }
-    # RBSP is never longer than the EBSP; +1 keeps alloc(0) out of play.
-    var rbsp = dr_alloc(size + 1);
-    if (rbsp == 0) { return DR_ERR_OOM; }
-    var i = 0;
-    var n = 0;
-    while (i < size) {
-        # 7.3.1.1 window: bytes i, i+1, i+2 all inside the payload.
-        if ((i + 2) < size) {
-            if ((load8(ebsp + i) == 0) && (load8(ebsp + i + 1) == 0)
-              && (load8(ebsp + i + 2) == 3)) {
-                # Copy the two zeros, discard the 0x03 EPB.
-                store8(rbsp + n, 0);
-                store8(rbsp + n + 1, 0);
-                n = n + 2;
-                i = i + 3;
-                continue;
-            }
-        }
-        store8(rbsp + n, load8(ebsp + i));
-        n = n + 1;
-        i = i + 1;
-    }
-    store64(out_rbsp, rbsp);
-    store64(out_size, n);
     return DR_OK;
 }

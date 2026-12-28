@@ -17,7 +17,8 @@ The API a consumer calls, AV1 and H.264, decode and encode: [`docs/api.md`](docs
 [`docs/benchmarks.md`](docs/benchmarks.md). Per-module surface:
 [`docs/development/state.md`](docs/development/state.md).
 
-Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/ivf.cyr`, `src/frame.cyr`, `src/rc.cyr`): error codes and format sniffing, an
+Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, `src/ivf.cyr`, `src/frame.cyr`,
+`src/rc.cyr`): error codes and format sniffing, an
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 the shared YUV frame buffer, and the encoders' rate controller.
 

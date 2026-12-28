@@ -2135,12 +2135,14 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (73 `[lib]` modules, in `[lib]` dependency order)
+## Source (74 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
 | `src/drishti.cyr` | core `dr_` | error record + reserved code bands, `drishti_version()` (`MAJOR*1000000 + MINOR*1000 + PATCH`), the allocators and the frame arena, format sniff (`dr_sniff`) |
 | `src/bits.cyr` | core `dr_` | MSB-first bitreader / bitwriter with sticky errors; leb128 / uvlc / ue / se / su / ns read + write, FloorLog2, little-endian byte helpers |
+| `src/nal.cyr` | core `dr_` | the NAL layer H.264 and H.265 share (0.10.0): the Annex B scanner (`dr_annexb_*`), emulation prevention out and in |
+| `src/trace.cyr` | core `dr_` (`dr_tr_*`) | the syntax trace (0.10.0, H.264's until then): every element a parser reads, as "position name value" lines, for the gates to hold to JM's and HM's |
 | `src/ivf.cyr` | core `dr_ivf_` | IVF read / write (AV01 / VP80 / VP90) |
 | `src/frame.cyr` | core `dr_frame_` | shared YUV planar frame (DrFrame): 1 or 3 planes of 16-bit samples, subsampling, border, `dr_clip1`, `dr_frame_block_inside`; the frame pool the decoder's memory bound draws on |
 | `src/rc.cyr` | `dr_` (`dr_rc_*`) | the rate controller every encoder shares (0.9.7; AV1's own from 0.8.10): the reservoir plan over a family's fitted rate curves (ADR 0004), the trial, the follower, CBR's buffer, CQ's floor, a format's own limit on a picture's bits, the recode |
@@ -2188,8 +2190,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/av1_enc_ibc.cyr` | `av1_` (`av1_eibc_*`) | intra block copy vector search: the reference DV, an 8x8-window hash search, pattern searches in the above and left regions |
 | `src/av1_enc.cyr` | `av1_` (`av1_enc_*` / `av1_encoder_*`) | the encoder: key and inter frames, each `AV1ENC_DECIDE_*` decision by RD through the decoder's own reconstruction (the deblocking levels by SSE, global motion by libaom's error-advantage test), the reference ring, key frames and scene cuts, the rate-control modes, the filters' symbol-log replay, IVF output |
 | `src/av1_enc_lr.cyr` | `av1_` (`av1_enc_lr_*`) | loop restoration search: libaom's `av1_pick_filter_restoration` at speed 0 (self-guided, Wiener, switchable) through the decoder's own filters |
-| `src/h264_nal.cyr` | `h264_` | Annex-B scan, NAL hdr, EPB strip/insert, composer; the family's error band (30-49) |
-| `src/h264_trace.cyr` | `h264_` (`h264_tr_*`) | the syntax trace: every element the H.264 parsers read, as "position name value" lines comparable with JM's traces; the traced readers are the parsers' only readers (0.9.0) |
+| `src/h264_nal.cyr` | `h264_` | the NAL unit header, read and traced; whole units composed for the byte stream; the family's error band (30-49) |
 | `src/h264_ps.cyr` | `h264_` | SPS (7.3.2.1.1) and PPS (7.3.2.2) in full, every branch: the High fields with their scaling lists kept as coded, all three POC types, VUI with HRD (Annex E), the slice group map syntax, the High tail by `more_rbsp_data()`; faithful, not scoped (crop math, the 16384 cap) |
 | `src/h264_slice.cyr` | `h264_` (`h264_ps_store_*` / `h264_sh_*`) | the parameter-set store (7.4.1.2.1) and `slice_header()` (7.3.3) in full: list modification, the weight table with its inferred weights, reference marking, every 7.4.3 range (0.9.0) |
 | `src/h264_hdrw.cyr` | `h264_` (`h264_hdrw_*`, `h264_*_write`, `h264_*_same`) | the header writers (0.9.4): SPS with scaling lists, VUI and HRD, PPS with the High tail, slice headers of every type, each the inverse of its parser; each reads back what it wrote and refuses a record that would return as another (a PPS with slice groups is `DR_ERR_UNSUPPORTED`) |
