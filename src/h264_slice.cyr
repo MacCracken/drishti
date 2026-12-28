@@ -91,8 +91,9 @@ enum H264SliceConst {
     H264_SLICE_SI = 4;
     H264_PS_STORE_SIZE = 4608;   # bytes: 32 + 256 pointers to the sets held, then to the buffers the store owns
     H264_PS_OWN = 2304;          # where the owned buffers' pointers start
-    H264_SPS_OWN_SIZE = 4752;    # bytes an SPS: the record, its H264Scaling, 255 offset_for_ref_frame, two H264Hrd
-    H264_PPS_OWN_SIZE = 688;     # bytes a PPS: the record, its H264Scaling
+    H264_SPS_OWN_SIZE = 4760;    # bytes an SPS: the record, its H264Scaling, 255 offset_for_ref_frame, two H264Hrd ...
+    H264_PPS_OWN_SIZE = 696;     # bytes a PPS: the record, its H264Scaling ... and last the sum of its content
+    H264_PS_SUM0 = 1469598103934665603;   # h264_ps_sum's start
     H264_SH_SIZE  = 320;         # bytes
     H264_PWT_SIZE = 4112;        # bytes
     H264_SH_MAX_RPLM = 32;       # entries per list: num_ref_idx_lX_active_minus1 + 1 <= 32 (7.4.3.1)
@@ -134,8 +135,60 @@ fn h264_ps_store_own(st, off, n): i64 {
     }
     return b;
 }
-# Keep a copy of the parsed SPS (PPS), with what it points at: its scaling lists, and an SPS's offset_for_ref_frame and
-# hrd_parameters( ).
+# The sum of the set with id `id` held: the same whenever a set of the same content is stored, and another when one
+# word of it differs (h264_ps_sum). 0 for none held.
+fn h264_ps_store_sps_sum(st, id): i64 {
+    var b = h264_ps_store_sps(st, id);
+    if (b == 0) { return 0; }
+    return load64(b + H264_SPS_OWN_SIZE - 8);
+}
+fn h264_ps_store_pps_sum(st, id): i64 {
+    var b = h264_ps_store_pps(st, id);
+    if (b == 0) { return 0; }
+    return load64(b + H264_PPS_OWN_SIZE - 8);
+}
+# FNV-1a over the 64-bit words of p[ 0..n ) (n a multiple of 8), from h on. A change of one word always changes it.
+fn h264_ps_sum(h, p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        h = (h ^ load64(p + i)) * 1099511628211;
+        i = i + 8;
+    }
+    return h;
+}
+# Store in the owned set b what its record points at by the word at `at`: `n` bytes from `from`, put at `to`. Returns
+# the set's sum with them taken in.
+fn h264_ps_store_part(b, at, to, from, n, h): i64 {
+    dr_copy(b + to, from, n);
+    store64(b + at, b + to);
+    return h264_ps_sum(h, b + to, n);
+}
+# Copy an SPS into b (H264_SPS_OWN_SIZE bytes), with what it points at (its scaling lists, offset_for_ref_frame and
+# hrd_parameters( )) and the sum of it all.
+fn h264_sps_copy(b, sps): i64 {
+    dr_copy(b, sps, H264_SPS_SIZE);
+    store64(b + 256, 0);   # the four pointers, whose parts follow; a flag or a count beside each says which there are
+    store64(b + 272, 0);
+    store64(b + 552, 0);
+    store64(b + 560, 0);
+    var h = h264_ps_sum(H264_PS_SUM0, b, H264_SPS_SIZE);
+    var to = H264_SPS_SIZE;
+    if (h264_sps_scaling(sps) != 0) { h = h264_ps_store_part(b, 272, to, h264_sps_scaling(sps), H264_SCALING_SIZE, h); }
+    to = to + H264_SCALING_SIZE;
+    # offset_for_ref_frame[ ], num_ref_frames_in_pic_order_cnt_cycle (<= 255) of them
+    if (load64(sps + 256) != 0) { h = h264_ps_store_part(b, 256, to, load64(sps + 256), load64(sps + 248) * 8, h); }
+    to = to + 2040;
+    var k = 0;   # the NAL and VCL hrd_parameters( ) (0.9.4), after the 255 offsets
+    while (k < 2) {
+        var hrd = load64(sps + 552 + (k * 8));
+        if (hrd != 0) { h = h264_ps_store_part(b, 552 + (k * 8), to, hrd, H264_HRD_SIZE, h); }
+        to = to + H264_HRD_SIZE;
+        k = k + 1;
+    }
+    store64(b + to, h);
+    return DR_OK;
+}
+# Keep a copy of the parsed SPS (PPS), with what it points at and its sum.
 # Returns DR_OK, DR_ERR_BOUNDS for an id no set has (an SPS's past 31, a PPS's past 255), or DR_ERR_OOM with the set
 # held before under its id still there.
 fn h264_ps_store_put_sps(st, sps): i64 {
@@ -143,26 +196,7 @@ fn h264_ps_store_put_sps(st, sps): i64 {
     var off = h264_sps_id(sps) * 8;
     var b = h264_ps_store_own(st, off, H264_SPS_OWN_SIZE);
     if (b == 0) { return DR_ERR_OOM; }
-    dr_copy(b, sps, H264_SPS_SIZE);
-    if (h264_sps_scaling(sps) != 0) {
-        dr_copy(b + H264_SPS_SIZE, h264_sps_scaling(sps), H264_SCALING_SIZE);
-        store64(b + 272, b + H264_SPS_SIZE);
-    }
-    var cyc = load64(sps + 256);   # offset_for_ref_frame[ ], num_ref_frames_in_pic_order_cnt_cycle (<= 255) of them
-    if (cyc != 0) {
-        dr_copy(b + H264_SPS_SIZE + H264_SCALING_SIZE, cyc, load64(sps + 248) * 8);
-        store64(b + 256, b + H264_SPS_SIZE + H264_SCALING_SIZE);
-    }
-    var h = 0;   # the NAL and VCL hrd_parameters( ) (0.9.4), after the 255 offsets
-    while (h < 2) {
-        var hrd = load64(sps + 552 + (h * 8));
-        if (hrd != 0) {
-            var at = b + H264_SPS_SIZE + H264_SCALING_SIZE + 2040 + (h * H264_HRD_SIZE);
-            dr_copy(at, hrd, H264_HRD_SIZE);
-            store64(b + 552 + (h * 8), at);
-        }
-        h = h + 1;
-    }
+    h264_sps_copy(b, sps);
     store64(st + off, b);
     return DR_OK;
 }
@@ -172,10 +206,12 @@ fn h264_ps_store_put_pps(st, pps): i64 {
     var b = h264_ps_store_own(st, off, H264_PPS_OWN_SIZE);
     if (b == 0) { return DR_ERR_OOM; }
     dr_copy(b, pps, H264_PPS_SIZE);
+    store64(b + 136, 0);
+    var h = h264_ps_sum(H264_PS_SUM0, b, H264_PPS_SIZE);
     if (h264_pps_scaling(pps) != 0) {
-        dr_copy(b + H264_PPS_SIZE, h264_pps_scaling(pps), H264_SCALING_SIZE);
-        store64(b + 136, b + H264_PPS_SIZE);
+        h = h264_ps_store_part(b, 136, H264_PPS_SIZE, h264_pps_scaling(pps), H264_SCALING_SIZE, h);
     }
+    store64(b + H264_PPS_SIZE + H264_SCALING_SIZE, h);
     store64(st + off, b);
     return DR_OK;
 }
@@ -214,13 +250,6 @@ fn h264_ps_store_add_pps(st, rbsp, len): i64 {
 fn h264_sh_fail(out_err, code): i64 {
     store64(out_err, code);
     return 0;
-}
-
-# Ceil( Log2( x ) ) for x >= 1.
-fn h264_sh_ceil_log2(x): i64 {
-    var b = 0;
-    while ((1 << b) < x) { b = b + 1; }
-    return b;
 }
 
 # ref_pic_list_modification() for one list (7.3.3.1): reads the
@@ -346,6 +375,7 @@ fn h264_sh_marking(br, sh, idr, max_ref): i64 {
     var ops = h264_sh_scratch();   # parsed here, copied out at their count below
     if (ops == 0) { return DR_ERR_OOM; }
     var n = 0;
+    var idx6 = 0 - 1;   # the current picture's long_term_frame_idx once an mmco 6 has given it one
     while (1) {
         var op = 0;
         rc = h264_tr_ue(br, "memory_management_control_operation", &op);
@@ -383,6 +413,13 @@ fn h264_sh_marking(br, sh, idr, max_ref): i64 {
             if (v > max_ref) { return H264_ERR_BAD_SLICE; }
             store64(ent + 24, v);
         }
+        # 7.4.3.3: a 5 "shall not follow" a 6, and no 2, 3 or 4 after a 6 shall mark the current picture unused: here
+        # a 4 that drops its index and a 3 that takes it (a 2 naming it finds no such picture when it is applied).
+        # What else the clause forbids, such as an operation given twice, decoders read alike, and it passes
+        if (idx6 >= 0) {
+            if ((op == 5) || ((op == 4) && (v <= idx6)) || ((op == 3) && (v == idx6))) { return H264_ERR_BAD_SLICE; }
+        }
+        if (op == 6) { idx6 = v; }
         n = n + 1;
     }
     store64(sh + 216, n);
@@ -745,6 +782,22 @@ fn h264_pwt_luma_denom(pwt): i64 { return load64(pwt); }
 fn h264_pwt_chroma_denom(pwt): i64 { return load64(pwt + 8); }
 # entry field f (0..7, see the layout) of list `list`, reference i
 fn h264_pwt_get(pwt, list, i, f): i64 { return load64(pwt + 16 + (((list * 32) + i) * 64) + (f * 8)); }
+
+# 1 when slices a and b of one picture carry the same dec_ref_pic_marking(), as 7.4.3.3 says all of a picture's shall:
+# the picture is marked by one of them, and output and ordered by another.
+fn h264_sh_same_marking(a, b): i64 {
+    var o = 192;   # no_output_of_prior_pics_flag, long_term_reference_flag, the adaptive flag, the count of operations
+    while (o <= 216) {
+        if (load64(a + o) != load64(b + o)) { return 0; }
+        o = o + 8;
+    }
+    var i = 0;
+    while (i < (h264_sh_mmco_count(a) * 32)) {
+        if (load64(load64(a + 224) + i) != load64(load64(b + 224) + i)) { return 0; }
+        i = i + 8;
+    }
+    return 1;
+}
 
 # 7.4.1.2.4: 1 when slice `sh` is the first of a new primary coded picture after
 # slice `prev` (0: none before it), under the SPS `sps` both use: frame_num,

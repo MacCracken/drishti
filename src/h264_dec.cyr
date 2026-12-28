@@ -35,17 +35,18 @@
 #
 # MEMORY (0.9.3; ADR 0002's model): a decoder's memory is bounded by the pictures and units it has seen, however long
 # the stream, and one whose picture size stays the same settles at what that size needs. The pictures are pooled
-# (src/h264_dpb.cyr): no more of them held than Table A-1's largest MaxDpbMbs, the picture being decoded, and those
-# ready that the caller has not taken (capped: H264_DEC_MAX_READY). Sizes that GROW cost more than the largest alone:
-# a pool frame regrows to at least twice its planes, and a frame freed at the change is not regrown at once but has a
-# new one beside it (src/frame.cyr dr_frame_pool_take), so three growing sizes took 2.8 GB where the largest, 544 x 256
-# macroblocks, takes 1.0 (the 0.9.3 cut's review). h264_decoder_set_frame_size_limit bounds it all. A unit's working
-# memory — its RBSP, the bit reader, the parse of a header or a parameter set — comes from one of two arenas,
-# rewound in turn: only the last slice's header outlives its unit, and only until the next slice (its picture's
-# boundary and marking read it), so the arena without it is always free to rewind. What lives on is kept and reused:
-# the store's copy of each parameter set, one buffer an id (src/h264_slice.cyr), the macroblock records, the kept
-# motion and the level scales, each grown to at least twice its size. tests/h264_dec.tcyr holds it: a second pass of
-# a stream through one decoder takes nothing from the global allocator, with every arena poisoned at its rewind.
+# (src/h264_dpb.cyr): no more of them held, in the DPB or for its output order, than Table A-1's largest MaxDpbMbs,
+# the picture being decoded, and those ready that the caller has not taken (capped: H264_DEC_MAX_READY). Sizes that
+# GROW cost more than the largest alone: a pool frame regrows to at least twice its planes, up to the largest
+# picture's, and a frame freed at the change is not regrown at once but has a new one beside it (src/frame.cyr
+# dr_frame_pool_take): the worst stream found, eleven sizes, takes 5.07 GB where the largest of them, 544 x 256
+# macroblocks, takes 1.02 (0.9.8: bytes allocated; ADR 0002). h264_decoder_set_frame_size_limit bounds it all. A
+# unit's working memory — its RBSP, the bit reader, the parse of a header or a parameter set — comes from one of
+# two arenas, rewound in turn: only the last slice's header outlives its unit, and only until the next slice (its
+# picture's boundary and marking read it), so the arena without it is always free to rewind. What lives on is kept and
+# reused: the store's copy of each parameter set, one buffer an id (src/h264_slice.cyr), the macroblock records, the
+# kept motion and the level scales, each grown to at least twice its size. tests/h264_dec.tcyr holds it: a second pass
+# of a stream through one decoder takes nothing from the global allocator, with every arena poisoned at its rewind.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/h264_trace.cyr,
@@ -57,12 +58,11 @@
 # 7.4.1.2.1 (parameter-set activation), A.2 (profiles: what each tool
 # belongs to).
 #
-# H264Decoder (H264_DEC_SIZE = 120 bytes, heap):
+# H264Decoder (H264_DEC_SIZE = 152 bytes, heap):
 #   +0:  ps      — the H264PsStore
 #   +8:  err     — sticky error (DR_OK until the first failed unit)
 #   +16: refusal — H264_REFUSE_* of the refused unit (0 = none)
-#   +24: units   — NAL units pushed
-#   +32: slices  — slice NAL units parsed
+#   +24, +32: the sums of the SPS's and the PPS's content the current picture's first slice was under (7.4.1.2.1)
 #   +40: last    — the last slice's H264SliceHdr (0 before the first)
 #   +48: pic     — the H264Pic the current picture's slices parse into
 #   +56: dpb     — the H264Dpb: picture order count, output (src/h264_dpb.cyr)
@@ -72,8 +72,14 @@
 #   +80: arenas  — two DrArenas (+80, +88) a unit's working memory comes from, +96 which one holds the last slice's
 #                  header (MEMORY, above)
 #   +104: ended  — 1 once the last slice's picture is over whatever comes next: a flush, or an end of sequence / end of
-#                  stream unit (7.4.1.2.3). The next slice begins a picture even when its header repeats that one's
+#                  stream unit (7.4.1.2.3). The next slice begins a picture even when its header repeats that one's. 2
+#                  after a unit that begins an access unit when no more of the picture follows (6 to 9): the next slice
+#                  begins a picture if it is at macroblock 0
 #   +112: limit  — the most luma samples a coded picture may have (h264_decoder_set_frame_size_limit; 0 no limit)
+#   +120, +128: usum, ulen — the sum (h264_dec_sum) and the bytes of the RBSP the picture's first slice came in, when
+#                  that holds macroblock 0
+#   +136: active — the SPS of the last picture begun (h264_decoder_sps): `kept`, or 0 before the first
+#   +144: kept   — a copy of it (H264_SPS_OWN_SIZE bytes): the store's is overwritten when its id is sent again
 
 enum H264Refuse {
     H264_REFUSE_NONE           = 0;
@@ -86,11 +92,11 @@ enum H264Refuse {
     H264_REFUSE_REDUNDANT      = 7;    # a redundant coded slice (redundant_pic_cnt > 0)
     H264_REFUSE_SP_SI          = 8;    # SP / SI slices (Extended)
     H264_REFUSE_DATA_PARTITION = 9;    # slice data partitions A / B / C (Extended)
-    H264_DEC_SIZE = 120;   # bytes
+    H264_DEC_SIZE = 152;   # bytes
     H264_DEC_MAX_READY = 64;   # pictures ready for output that a push still accepts beside (h264_decoder_push)
 }
 
-fn h264_refusal_name(r): i64 {
+fn h264_refusal_name(r): cstring {
     if (r == H264_REFUSE_NONE)           { return "none"; }
     if (r == H264_REFUSE_INTERLACED)     { return "interlaced"; }
     if (r == H264_REFUSE_BIT_DEPTH)      { return "bit-depth"; }
@@ -126,6 +132,10 @@ fn h264_decoder_new(): i64 {
     var refs = dr_alloc_keep((H264_DPB_LIST + 1) * H264_REF_ENT * 2);   # RefPicList0, then RefPicList1
     if (refs == 0) { return 0; }
     store64(d + 64, refs);
+    var kept = dr_alloc_keep(H264_SPS_OWN_SIZE);
+    if (kept == 0) { return 0; }
+    dr_fill(kept, 0, H264_SPS_OWN_SIZE);
+    store64(d + 144, kept);
     store64(d + 72, dr_alloc_keep(H264_SCAN_SIZE));
     store64(d + 80, dr_arena_new(4096));
     store64(d + 88, dr_arena_new(4096));
@@ -134,15 +144,16 @@ fn h264_decoder_new(): i64 {
 }
 
 # Forget the stream and begin again, as a decoder just made: no parameter sets, no pictures, no error or refusal. A
-# stopped decoder can be used again this way, and a player can seek with it. It keeps its memory (MEMORY, above) and
-# takes none; a picture h264_decoder_output handed out is no longer valid.
+# stopped decoder can be used again this way, and a player can seek with it: the SPS and PPS again, then units from an
+# IDR picture on (anything else first is H264_ERR_BAD_REF). It keeps its memory (MEMORY, above) and takes none; a
+# picture h264_decoder_output handed out is no longer valid.
 fn h264_decoder_reset(d): i64 {
-    store64(d + 8, DR_OK);
-    store64(d + 16, H264_REFUSE_NONE);
-    store64(d + 24, 0);
-    store64(d + 32, 0);
-    store64(d + 40, 0);
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    dr_fill(d + 8, 0, 40);   # err (DR_OK), refusal (H264_REFUSE_NONE) .. last
     store64(d + 104, 0);
+    store64(d + 120, 0);
+    store64(d + 128, 0);
+    store64(d + 136, 0);
     h264_ps_store_clear(load64(d));
     h264_dpb_reset(load64(d + 56));
     return DR_OK;
@@ -152,18 +163,42 @@ fn h264_decoder_reset(d): i64 {
 # begins one, before anything is allocated for it. 0: no limit but the standard's (H264_PS_MAX_FS), which a hostile
 # stream of a few hundred bytes can ask for, picture after picture. Kept by h264_decoder_reset.
 fn h264_decoder_set_frame_size_limit(d, samples): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
     store64(d + 112, samples);
     return DR_OK;
 }
 
-fn h264_decoder_err(d): i64 { return load64(d + 8); }
-fn h264_decoder_refusal(d): i64 { return load64(d + 16); }
-fn h264_decoder_units(d): i64 { return load64(d + 24); }
-fn h264_decoder_slices(d): i64 { return load64(d + 32); }
+# The decoder's error, DR_OK for none. With no decoder (h264_decoder_new gave 0) this and every call that returns a code
+# give DR_ERR_BOUNDS, and the others 0.
+fn h264_decoder_err(d): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    return load64(d + 8);
+}
+fn h264_decoder_refusal(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + 16);
+}
 # the last slice's header, or 0: valid until the SECOND unit pushed after it (its arena is rewound then)
-fn h264_decoder_last_slice(d): i64 { return load64(d + 40); }
-fn h264_decoder_ps(d): i64 { return load64(d); }
-fn h264_decoder_dpb(d): i64 { return load64(d + 56); }
+fn h264_decoder_last_slice(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + 40);
+}
+fn h264_decoder_ps(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d);
+}
+# The sequence parameter set active for the last slice decoded (7.4.1.2.1), 0 before the first: the picture sizes, the
+# frame rate, the aspect ratio and the colours the stream says it has, by the h264_sps_* accessors (src/h264_ps.cyr).
+# Output comes behind decoding, so at a change of sequence it can be ahead of the picture h264_decoder_output gave.
+# Valid until the next push.
+fn h264_decoder_sps(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + 136);
+}
+fn h264_decoder_dpb(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + 56);
+}
 
 fn h264_dec_fail(d, code): i64 {
     if (load64(d + 8) == DR_OK) { store64(d + 8, code); }
@@ -205,23 +240,28 @@ fn h264_dec_scope(sps, pps, sh): i64 {
 #                      the scope checked; then decoded
 #   partitions 2-4   — H264_REFUSE_DATA_PARTITION
 #   end of sequence / stream (10, 11) — the next slice begins a new picture
+#   SEI, SPS, PPS, access unit delimiter (6 to 9) — the next slice does when it holds macroblock 0
 #   everything else  — ignored: SEI, AUD, filler,
 #                      SPS extension and auxiliary slices (7.4.1.2.3: a decoder
 #                      may ignore them), and the MVC / SVC extension units
 #                      (14, 15, 20, 21) a base-spec decoder skips
 fn h264_decoder_push(d, nal, len): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
     var err = load64(d + 8);
     if (err != DR_OK) { return err; }
-    # pictures ready and not taken are the caller's to take: past H264_DEC_MAX_READY the decoder stops (DR_ERR_OVERSIZE)
-    # rather than hold every picture of a stream; and sooner when they are large (as many macroblocks as any level's
-    # DPB holds, which no single push can leave ready: 0.9.3)
-    var ready = h264_dpb_count(load64(d + 56), H264_SLOT_READY);
-    var mbs = h264_pic_width(load64(d + 48)) * h264_pic_height(load64(d + 48));
-    if ((ready >= H264_DEC_MAX_READY) || ((ready * mbs) >= H264_PS_MAX_DPB_MBS)) {
+    # pictures ready and not taken are the caller's to take: past H264_DEC_MAX_READY the decoder stops
+    # (DR_ERR_OVERSIZE) rather than hold every picture of a stream; and sooner when they are large: past the most
+    # macroblocks one push can leave ready, all an IDR picture finds held (no more than any level's DPB) and the
+    # picture its first slice finished. So a caller that takes its pictures after each access unit never meets it,
+    # whatever the sizes (0.9.8)
+    var dpb = load64(d + 56);
+    var most = H264_PS_MAX_DPB_MBS + H264_PS_MAX_FS;
+    if ((h264_dpb_count(dpb, H264_SLOT_READY) >= H264_DEC_MAX_READY) || (h264_dpb_ready_mbs(dpb) > most)) {
         return h264_dec_fail(d, DR_ERR_OVERSIZE);
     }
-    store64(d + 24, load64(d + 24) + 1);
-    h264_dpb_set_stop(load64(d + 56), 0, 0);   # a unit that fails before a slice header leaves the stop unknown
+    # a unit that fails before h264_dec_note_stop stops the decode inside the picture being decoded, or, when none is,
+    # where no order is known
+    h264_dpb_set_stop(dpb, h264_dpb_has_cur(dpb), h264_dpb_cur_poc(dpb));
     var ref_idc = 0;
     var ntype = 0;
     var rc = h264_nal_hdr_parse(nal, len, &ref_idc, &ntype);
@@ -232,6 +272,11 @@ fn h264_decoder_push(d, nal, len): i64 {
         return h264_dec_refuse(d, H264_REFUSE_DATA_PARTITION);
     }
     if ((ntype == H264_NAL_EOSEQ) || (ntype == H264_NAL_EOSTREAM)) { store64(d + 104, 1); }
+    # 7.4.1.2.3: the first of these after a picture's last slice starts an access unit, though the next slice header
+    # may repeat that picture's: streams of two encoders joined end to end, each beginning with idr_pic_id 0. One
+    # inside a picture breaks the clause, and the slices after it still are the picture's. (Of the other types the
+    # clause names, 14 stands before every slice of an SVC or MVC base layer, and 15 to 18 no base layer needs)
+    if ((ntype >= H264_NAL_SEI) && (ntype <= H264_NAL_AUD) && (load64(d + 104) == 0)) { store64(d + 104, 2); }
     if (parsed == 0) { return DR_OK; }
 
     # the unit's working memory: the arena that does not hold the last slice's header, rewound
@@ -242,6 +287,17 @@ fn h264_decoder_push(d, nal, len): i64 {
     rc = h264_dec_unit(d, nal, len, ntype, ref_idc, spare);
     dr_alloc_scope(scope);
     return rc;
+}
+
+# A sum of the n bytes at p: h264_ps_sum over the whole words, then the bytes left.
+fn h264_dec_sum(p, n): i64 {
+    var h = h264_ps_sum(H264_PS_SUM0, p, n & (0 - 8));
+    var i = n & (0 - 8);
+    while (i < n) {
+        h = (h ^ load8(p + i)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
 }
 
 # One SPS, PPS or slice NAL unit of h264_decoder_push, its working memory from the arena `spare` (MEMORY, above): the
@@ -268,17 +324,28 @@ fn h264_dec_unit(d, nal, len, ntype, ref_idc, spare): i64 {
     var e = 0;
     var sh = h264_slice_header_parse(br, ntype, ref_idc, st, &e);
     if (sh == 0) { return h264_dec_fail(d, e); }
-    store64(d + 32, load64(d + 32) + 1);
     var prev = load64(d + 40);   # (in the other arena: alive until the next unit rewinds it)
     store64(d + 40, sh);
     store64(d + 96, spare);
     var pps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
     var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
     var newpic = h264_sh_new_picture(prev, sh, sps);
-    if (load64(d + 104) != 0) { newpic = 1; }
+    if ((load64(d + 104) == 1) || ((load64(d + 104) == 2) && (h264_sh_first_mb(sh) == 0))) { newpic = 1; }
     store64(d + 104, 0);
     var dpb = load64(d + 56);
     var pic = load64(d + 48);
+    # A slice at macroblock 0 when the picture is whole is no more of it, though its header (7.4.1.2.4) says so: the
+    # next picture of a stream that breaks 7.4.3, IDR pictures of one idr_pic_id side by side, as an MP4 track may
+    # have with its parameter sets kept apart. But the picture's first slice unit sent again is not another picture.
+    # (Whether it is whole costs a look at each macroblock, and is asked once a picture: a slice that is not the next
+    # one's fails)
+    var sum = 0;
+    if (h264_sh_first_mb(sh) == 0) {
+        sum = h264_dec_sum(rb, rlen);
+        var again = (sum == load64(d + 120)) && (rlen == load64(d + 128));
+        if ((newpic == 0) && (again == 0)) { newpic = h264_pic_complete(pic); }
+    }
+    if (newpic) { store64(d + 120, sum); store64(d + 128, rlen); }
     if (newpic && h264_dpb_has_cur(dpb)) {
         # the previous picture is over: it must be whole
         if (h264_pic_complete(pic) == 0) { return h264_dec_fail(d, H264_ERR_MISSING_MB); }
@@ -286,15 +353,29 @@ fn h264_dec_unit(d, nal, len, ntype, ref_idc, spare): i64 {
         if (rc != DR_OK) { return rc; }
     }
     h264_dec_note_stop(d, sps, sh, newpic);
+    # 7.4.1.2.1: a parameter set received inside a picture with the active one's id shall have its content. The
+    # picture's scales and frame are the first slice's, so other content would decode it under two sets
+    var ssum = h264_ps_store_sps_sum(st, h264_pps_sps_id(pps));
+    var psum = h264_ps_store_pps_sum(st, h264_sh_pps_id(sh));
+    if (newpic) { store64(d + 24, ssum); store64(d + 32, psum); }
+    if ((ssum != load64(d + 24)) || (psum != load64(d + 32))) { return h264_dec_fail(d, H264_ERR_BAD_SLICE); }
     var why = h264_dec_scope(sps, pps, sh);
     if (why != H264_REFUSE_NONE) { return h264_dec_refuse(d, why); }
+    # 7.4.1.2.1: the first access unit of a coded video sequence is an IDR one. A stream entered elsewhere, at an open
+    # GOP's recovery point say, asks for pictures it never sent, and where its frame_num happened to fit, B pictures
+    # were shown from the wrong ones (0.9.8). Only a new decoder and one reset have had no slice
+    if ((prev == 0) && (h264_sh_nal_type(sh) != H264_NAL_IDR)) { return h264_dec_fail(d, H264_ERR_BAD_REF); }
     if (newpic) {
         rc = h264_dec_picture_start(d, sps, pps, sh);
         if (rc != DR_OK) { return rc; }
+        var kept = load64(d + 144);
+        if (load64(kept + H264_SPS_OWN_SIZE - 8) != ssum) { h264_sps_copy(kept, sps); }
+        store64(d + 136, kept);
     } else {
         # (a picture is being decoded: the first slice, and the one after a flush or an end unit, begin one)
         # arbitrary slice order: a slice starting before the previous one of its picture (A.2.2: not in Main / High)
         if (h264_sh_first_mb(sh) < h264_dpb_cur_last_first_mb(dpb)) { return h264_dec_refuse(d, H264_REFUSE_ASO); }
+        if (h264_sh_same_marking(prev, sh) == 0) { return h264_dec_fail(d, H264_ERR_BAD_SLICE); }   # (7.4.3.3)
     }
     h264_dpb_set_last_first_mb(dpb, h264_sh_first_mb(sh));
     rc = h264_dec_slice_refs(d, sps, sh);
@@ -434,9 +515,15 @@ fn h264_dec_picture_start(d, sps, pps, sh): i64 {
 
 # The next picture in output order (a cropped DrFrame of 16-bit samples) or 0 when none is ready; valid until the
 # next h264_decoder_output, push, flush or reset.
-fn h264_decoder_output(d): i64 { return h264_dpb_output(load64(d + 56)); }
+fn h264_decoder_output(d): i64 {
+    if (d == 0) { return 0; }
+    return h264_dpb_output(load64(d + 56));
+}
 # PicOrderCnt (8.2.1, relative to the last IDR picture or mmco 5) of the picture h264_decoder_output handed out last.
-fn h264_decoder_output_poc(d): i64 { return h264_dpb_out_poc(load64(d + 56)); }
+fn h264_decoder_output_poc(d): i64 {
+    if (d == 0) { return 0; }
+    return h264_dpb_out_poc(load64(d + 56));
+}
 
 # End of the stream: the picture being decoded finishes (it must be whole), and every picture waiting for output
 # becomes ready (take them with h264_decoder_output). After a refusal or a failure BEFORE the flush the unfinished
@@ -453,6 +540,7 @@ fn h264_decoder_flush(d): i64 { return h264_dec_flush(d, 1); }
 # the picture the decode stopped at — best effort, not proven in place. For the conformance gate, which judges each
 # such picture against JM's frame at its place (programs/h264-conformance.cyr); a player wants h264_decoder_flush.
 fn h264_dec_flush(d, sound): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
     var dpb = load64(d + 56);
     # finishing the last picture may keep a buffer for its motion: it grows where the decoder was made. Neither arena is
     # rewound, and nothing here is taken from one.
@@ -474,7 +562,10 @@ fn h264_dec_flush(d, sound): i64 {
     return load64(d + 8);
 }
 
-fn h264_decoder_pic(d): i64 { return load64(d + 48); }
+fn h264_decoder_pic(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + 48);
+}
 
 # Push the NAL units of an Annex-B byte stream buf[0..len) in order until one leaves a picture ready for output, or
 # the buffer ends: *out_used is the bytes pushed, so the caller takes its pictures (h264_decoder_output) and resumes
@@ -485,6 +576,7 @@ fn h264_decoder_pic(d): i64 { return load64(d + 48); }
 # decoder's sticky error.
 fn h264_decoder_push_annexb(d, buf, len, out_used): i64 {
     store64(out_used, 0);
+    if (d == 0) { return DR_ERR_BOUNDS; }
     if (len < 0) { return h264_dec_fail(d, DR_ERR_BOUNDS); }
     store64(out_used, len);
     var s = h264_scan_start(load64(d + 72), buf, len);

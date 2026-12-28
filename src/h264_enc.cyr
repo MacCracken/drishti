@@ -275,10 +275,10 @@ fn h264_encoder_set_rc(e, mode): i64 {
 fn h264_encoder_set_bitrate(e, bps): i64 {
     if ((e == 0) || (bps < H264ENC_BPS_MIN) || (bps > H264ENC_BPS_MAX)) { return DR_ERR_BOUNDS; }
     if (load64(e + H264E_W) != 0) {
-        var row[56];   # 56 bytes: h264_enc_level_row's seven (i64)
+        var row[56];   # 56 bytes: h264_level_row's seven (i64)
         var k = 0;
-        h264_enc_level_row(0, &row);
-        while (load64(&row) != h264_encoder_level(e)) { k = k + 1; h264_enc_level_row(k, &row); }
+        h264_level_row(0, &row);
+        while (load64(&row) != h264_encoder_level(e)) { k = k + 1; h264_level_row(k, &row); }
         if (bps > (load64(&row + 32) * 1000)) { return DR_ERR_BOUNDS; }
     }
     store64(e + H264E_BPS, bps);
@@ -445,45 +445,15 @@ fn h264_encoder_mbs(e, k): i64 {
 # The parameter sets
 # ================================================================
 
-# Table A-1's row k (0..18) into out[ 0..6 ] (i64): level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR, MaxCPB, MinCR. Level 1b
-# is not used: it differs from level 1 in its bitrate and its buffer alone, and level 1.1 holds more of both.
-fn h264_enc_level_put(out, level, mbps, fs, dpb, br, cpb, cr): i64 {
-    dr_fill4(out, 0, level, mbps, fs, dpb);
-    store64(out + 32, br);
-    store64(out + 40, cpb);
-    store64(out + 48, cr);
-    return 0;
-}
-fn h264_enc_level_row(k, out): i64 {
-    if (k == 0)  { return h264_enc_level_put(out, 10, 1485, 99, 396, 64, 175, 2); }
-    if (k == 1)  { return h264_enc_level_put(out, 11, 3000, 396, 900, 192, 500, 2); }
-    if (k == 2)  { return h264_enc_level_put(out, 12, 6000, 396, 2376, 384, 1000, 2); }
-    if (k == 3)  { return h264_enc_level_put(out, 13, 11880, 396, 2376, 768, 2000, 2); }
-    if (k == 4)  { return h264_enc_level_put(out, 20, 11880, 396, 2376, 2000, 2000, 2); }
-    if (k == 5)  { return h264_enc_level_put(out, 21, 19800, 792, 4752, 4000, 4000, 2); }
-    if (k == 6)  { return h264_enc_level_put(out, 22, 20250, 1620, 8100, 4000, 4000, 2); }
-    if (k == 7)  { return h264_enc_level_put(out, 30, 40500, 1620, 8100, 10000, 10000, 2); }
-    if (k == 8)  { return h264_enc_level_put(out, 31, 108000, 3600, 18000, 14000, 14000, 4); }
-    if (k == 9)  { return h264_enc_level_put(out, 32, 216000, 5120, 20480, 20000, 20000, 4); }
-    if (k == 10) { return h264_enc_level_put(out, 40, 245760, 8192, 32768, 20000, 25000, 4); }
-    if (k == 11) { return h264_enc_level_put(out, 41, 245760, 8192, 32768, 50000, 62500, 2); }
-    if (k == 12) { return h264_enc_level_put(out, 42, 522240, 8704, 34816, 50000, 62500, 2); }
-    if (k == 13) { return h264_enc_level_put(out, 50, 589824, 22080, 110400, 135000, 135000, 2); }
-    if (k == 14) { return h264_enc_level_put(out, 51, 983040, 36864, 184320, 240000, 240000, 2); }
-    if (k == 15) { return h264_enc_level_put(out, 52, 2073600, 36864, 184320, 240000, 240000, 2); }
-    if (k == 16) { return h264_enc_level_put(out, 60, 4177920, 139264, 696320, 240000, 240000, 2); }
-    if (k == 17) { return h264_enc_level_put(out, 61, 8355840, 139264, 696320, 480000, 480000, 2); }
-    return h264_enc_level_put(out, 62, 16711680, 139264, 696320, 800000, 800000, 2);
-}
 # The lowest level_idc that holds frames of w x h macroblocks at num / den a second, and nref of them decoded (A.3.1):
 # w * h <= MaxFS, neither side past Sqrt( MaxFS * 8 ), the time between pictures at least Max( w * h / MaxMBPS, fR ),
 # fR 1 / 172 of a second and from level 6 on 1 / 300, nref * w * h <= MaxDpbMbs (max_dec_frame_buffering: item h), and
-# whose MaxBR is at least bps, the target bitrate (0: none; item i). Its row at out (h264_enc_level_row). 0 when none
+# whose MaxBR is at least bps, the target bitrate (0: none; item i). Its row at out (h264_level_row). 0 when none
 # does.
 fn h264_enc_level(w, h, num, den, nref, bps, row): i64 {
     var k = 0;
     while (k < 19) {
-        h264_enc_level_row(k, row);
+        h264_level_row(k, row);
         var fs = load64(row + 16);
         var most = 172;   # 1 / fR
         if (load64(row) >= 60) { most = 300; }
@@ -520,7 +490,7 @@ fn h264_enc_sps(e, rec, w, h): i64 {
     if (num == 0) { num = 30; den = 1; }
     var nref = 0;                                  # the reference pictures: none when every picture is an IDR one
     if ((load64(e + H264E_DECIDE) & H264ENC_DECIDE_P) != 0) { nref = load64(e + H264E_NREF); }
-    var row[56];   # 56 bytes: h264_enc_level_row's seven (i64)
+    var row[56];   # 56 bytes: h264_level_row's seven (i64)
     var level = h264_enc_level(wm, hm, num, den, nref, load64(e + H264E_BPS), &row);
     if (level == 0) { return DR_ERR_OVERSIZE; }
     h264_hrd_set(e + H264E_HRD, &row, wm * hm, num, den);

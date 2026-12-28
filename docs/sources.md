@@ -231,6 +231,13 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   7 (the 0.9.2 cut's review), so the crafted explicit streams keep their denominators at 6 or less. 0.9.2 bite 4b added 8.4.2.3 (which process for which slice and
   flags), 8.4.2.3.2 (8-274 - 8-276) and 8.4.3 (implicit weights, 8-277 - 8-283, and explicit ones, 8-284 - 8-297);
   the implicit weights and the bi-weighted sample are held to `scripts/refs/h264_inter_ref.py --implicit` / `--wp2`.
+  **0.9.8** (the audit's repairs) reads streams the standard forbids, where ffmpeg's and openh264's output says what a
+  viewer expects of them. Added: 7.4.1.2.1 (a sequence begins with an IDR picture; a set received inside a picture has the
+  active one's content), 7.4.1.2.3 (which NAL units begin an access unit), 7.4.3 a) (no short-term frame of the current
+  frame_num: (8-27) and (8-36) are applied with >= where they say >, on purpose: `h264_dpb_fnw`), 7.4.3.3 (one marking a
+  picture; nothing after a memory_management_control_operation 6 unmarks the picture), 8.2.1 with 8.2.4.2.3 (two frames
+  of one PicOrderCnt: output in decoding order, but no B slice's list) and E.2.1's `max_num_reorder_frames` as the count
+  a picture waits for, which is ffmpeg's rule. The streams read this way play the same in ffmpeg, and most of them in openh264.
 - **H.264 rate control (encode lane, 0.9.7)** — the spec says nothing of how an encoder chooses its QPs, only what a
   stream may take: A.3.1 c and d (MinCR, on `NumBytesInNALunit`), i and j (MaxBR and MaxCPB, for the VCL and the NAL
   conformance point) with Table A-1, through the hypothetical reference decoder of C.1.1 (arrival, C-3 to C-6), C.1.2

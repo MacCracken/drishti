@@ -1729,6 +1729,16 @@ fn lb_sh(frame_num, n0, n1): i64 {
     store64(sh + 176, ops);
     return sh;
 }
+# one more modification of list x: modification_of_pic_nums_idc idc, abs_diff_pic_num_minus1 v
+fn lb_mod(sh, x, idc, v): i64 {
+    var n = load64(sh + 160 + (x * 8));
+    var e = load64(sh + 176) + (x * H264_SH_MAX_RPLM * 16) + (n * 16);
+    store64(e, idc);
+    store64(e + 8, v);
+    store64(sh + 144 + (x * 8), 1);
+    store64(sh + 160 + (x * 8), n + 1);
+    return 0;
+}
 fn lb_pack(dpb, x): i64 {
     var n = h264_dpb_list0_len(dpb);
     if (x == 1) { n = h264_dpb_list1_len(dpb); }
@@ -1789,15 +1799,44 @@ fn test_mb_lists_b() {
     assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(4, 4, 4)), DR_OK, "D: built");
     assert_eq(lb_pack(dpb, 0), (((((1 * 256) + 3) * 256) + 100) * 256) + 101, "D: list 0 = s0 s2 l0 l1");
     assert_eq(lb_pack(dpb, 1), (((((3 * 256) + 1) * 256) + 100) * 256) + 101, "D: list 1 = s2 s0 l0 l1");
-    # F: a frame of the current PicOrderCnt (no conforming stream has one): each list's "remaining" holds it — list
-    # 0 after the frames below (ascending: it leads), list 1 after the frames above (descending: it leads)
+    # F: a frame of the current PicOrderCnt beside others (8.2.1 forbids it): it lies neither before nor after the
+    # picture, so the initial lists have no defined order, and the slice is refused (0.9.8: it was built)
     dpb = lb_dpb(6);
     lb_ref(dpb, 2, 0, H264_REF_SHORT, 0, 0);
     lb_ref(dpb, 6, 1, H264_REF_SHORT, 0, 0);
     lb_ref(dpb, 10, 2, H264_REF_SHORT, 0, 0);
-    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(3, 3, 3)), DR_OK, "F: built");
-    assert_eq(lb_pack(dpb, 0), (((1 * 256) + 2) * 256) + 3, "F: list 0 = 2, then 6 10");
-    assert_eq(lb_pack(dpb, 1), (((3 * 256) + 2) * 256) + 1, "F: list 1 = 10, then 6 2");
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(3, 3, 3)), H264_ERR_BAD_REF, "F: one of three has the current count");
+    # ... unless each entry of both lists is given by a modification: 2 6 10 and 10 6 2 by name (FrameNum 0 1 2 under
+    # frame_num 3: abs_diff_pic_num_minus1 2, then up by 1 twice; and 0, then down by 1 twice)
+    var f0 = lb_sh(3, 3, 3);
+    lb_mod(f0, 0, 0, 2);
+    lb_mod(f0, 0, 1, 0);
+    lb_mod(f0, 0, 1, 0);
+    lb_mod(f0, 1, 0, 0);
+    lb_mod(f0, 1, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, f0), H264_ERR_BAD_REF, "F: list 1's third entry still its initial one");
+    lb_mod(f0, 1, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, f0), DR_OK, "F: every entry of both named");
+    assert_eq(lb_pack(dpb, 0), (((1 * 256) + 2) * 256) + 3, "F: list 0 = 2 6 10");
+    assert_eq(lb_pack(dpb, 1), (((3 * 256) + 2) * 256) + 1, "F: list 1 = 10 6 2");
+    store64(f0 + 160, 2);
+    assert_eq(h264_dpb_lists_b(dpb, sps, f0), H264_ERR_BAD_REF, "F: list 0 short of one");
+    # two references of one count, neither the current picture's
+    dpb = lb_dpb(6);
+    lb_ref(dpb, 2, 0, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 10, 1, H264_REF_SHORT, 0, 0);
+    lb_ref(dpb, 2, 2, H264_REF_SHORT, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(3, 3, 3)), H264_ERR_BAD_REF, "F: two share a count");
+    # one frame alone, of the current count: both lists are that frame, a "non-existing" or a long-term one of the same
+    # count beside it or not
+    dpb = lb_dpb(6);
+    lb_ref(dpb, 6, 0, H264_REF_SHORT, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(3, 1, 1)), DR_OK, "F: one frame, of the current count");
+    assert_eq(lb_pack(dpb, 0), 1, "F: list 0 it");
+    assert_eq(lb_pack(dpb, 1), 1, "F: list 1 it");
+    lb_ref(dpb, 6, 1, H264_REF_SHORT, 0, 1);
+    lb_ref(dpb, 6, 2, H264_REF_LONG, 0, 0);
+    assert_eq(h264_dpb_lists_b(dpb, sps, lb_sh(3, 3, 3)), DR_OK, "F: neither of these two counts");
     # E: list 1 modified alone (abs_diff_pic_num_minus1 0 from CurrPicNum 4: FrameNum 3 to its front), list 0 not
     dpb = lb_dpb(6);
     lb_ref(dpb, 0, 0, H264_REF_SHORT, 0, 0);

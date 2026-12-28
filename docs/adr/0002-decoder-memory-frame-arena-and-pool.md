@@ -95,11 +95,16 @@ The decision stands. "A long stream settles at a fixed footprint" now means: the
   offset_for_ref_frame, only once it parsed whole.
 - **The pool's size is bounded by the standard, not by slots.** The DPB holds what the SPS asks, at most 696,320
   macroblocks (Table A-1's largest MaxDpbMbs). It is not held to the declared level's: streams that understate it exist.
+  Since 0.9.8 a picture the DPB gives up may wait a little longer for `max_num_reorder_frames` pictures (16 at most) to
+  gather (`h264_dpb_settle`). Those count too: the DPB and the pictures so held together stay within the same 696,320
+  macroblocks, and the bound is what it was.
 
-What grows (the macroblock records, a slot's motion) grows to at least twice its size, up to the largest picture. The
-pool's frames do too, without that cap, and a frame freed at a size change is not regrown at once but has a new one
-beside it: a stream whose pictures grow can take more than its largest size alone needs (2.8 GB against 1.0 for three
-sizes up to 544 x 256 macroblocks, the worst the 0.9.3 cut's review measured), still bounded.
+What grows (the macroblock records, a slot's motion, and since 0.9.8 the pool's frames: `dr_frame_pool_set_most`) grows to
+at least twice its size, up to the largest picture. But a frame freed at a size change is not regrown at once and has a
+new one beside it, so a stream whose pictures change size can take more than its largest size alone needs. The worst found
+is a stream of eleven sizes up to 544 x 256 macroblocks, 170 pictures: 5.07 GB allocated against 1.02 GB for the largest
+size alone, five times (5.81 GB before the pool's frames had that limit; the 0.9.3 cut's review had seen 2.8 GB from three
+sizes). It is bounded, but no figure here is a proven maximum.
 `h264_decoder_set_frame_size_limit` is the caller's bound, and a caller with untrusted streams should set it. The
 gate is `make conformance-h264`'s `memory` section and `fx_passes` in `tests/h264_dec.tcyr`: three passes through one
 decoder, poisoned, the third equal to the reference and taking no memory.

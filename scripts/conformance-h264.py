@@ -3114,18 +3114,18 @@ INVALID_LENIENT = {
 # before a stop, in both together
 INVALID_SPLIT = {
     'cabac-b-pyramid': (9, 21, 10, 32),
-    'cabac-p-weighted': (7, 23, 10, 29),
-    'cavlc-b-spatial': (12, 25, 3, 22),
+    'cabac-p-weighted': (7, 23, 10, 33),
+    'cavlc-b-spatial': (12, 25, 3, 23),
     'cavlc-i': (15, 24, 1, 2),
-    'cavlc-p-layers': (10, 25, 5, 70),
-    'cavlc-p-ltr': (6, 27, 7, 61),
-    'cavlc-p-slices': (4, 35, 1, 23),
+    'cavlc-p-layers': (10, 25, 5, 78),
+    'cavlc-p-ltr': (6, 27, 7, 65),
+    'cavlc-p-slices': (4, 35, 1, 43),
     'craft-a': (7, 32, 1, 0),
     'craft-b-lt': (3, 36, 1, 9),
     'craft-b-w1': (3, 37, 0, 12),
     'high-cabac-b-cqm': (6, 22, 12, 15),
     'high-cabac-i': (17, 18, 5, 3),
-    'high-cavlc-p-crop': (6, 27, 7, 10),
+    'high-cavlc-p-crop': (6, 27, 7, 20),
 }
 
 

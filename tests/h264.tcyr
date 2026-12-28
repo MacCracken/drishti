@@ -160,6 +160,10 @@ fn test_h264_find_start_code() {
     store8(b, 0); store8(b + 1, 0); store8(b + 2, 1); store8(b + 3, 0x41);
     assert_eq(h264_find_start_code(b, 4, 1, &sc_len), H264_NAL_END,
       "from past sc -> END");
+    # A start code whose 01 is the first byte past the range is not in it: 41 00 00, then 01.
+    store8(b, 0x41); store8(b + 1, 0); store8(b + 2, 0); store8(b + 3, 1);
+    assert_eq(h264_find_start_code(b, 3, 0, &sc_len), H264_NAL_END, "buf[ len ] is not read");
+    assert_eq(h264_find_start_code(b, 4, 0, &sc_len), 1, "with it, a start code");
     return 0;
 }
 
@@ -334,9 +338,6 @@ fn test_h264_nal_hdr() {
     # Empty NAL.
     assert_eq(h264_nal_hdr_parse(b, 0, &ref, &typ), DR_ERR_TRUNCATED,
       "len 0 -> truncated");
-    # Type names never null.
-    assert(h264_nal_type_name(H264_NAL_SPS) != 0, "SPS name non-null");
-    assert(h264_nal_type_name(17) != 0, "reserved type name non-null");
     return 0;
 }
 
@@ -474,6 +475,20 @@ fn test_h264_epb_insert() {
     # Negative length.
     assert_eq(h264_epb_insert(b, -1, &out, &olen), DR_ERR_BOUNDS,
       "negative len -> bounds");
+    # The buffer holds the longest output there is, an emulation_prevention_three_byte after every second byte: zero
+    # bytes, 0 to 200 of them, against what the allocation took.
+    var zeros = alloc(200);
+    dr_fill(zeros, 0, 200);
+    var zn = 0;
+    var short = 0;
+    while (zn <= 200) {
+        var took = dr_alloc_global_bytes();
+        h264_epb_insert(zeros, zn, &out, &olen);
+        took = dr_alloc_global_bytes() - took;
+        if ((took < olen) || (olen < (zn + ((zn - 1) >>> 1)))) { short = short + 1; }
+        zn = zn + 1;
+    }
+    assert_eq(short, 0, "zero bytes: half as many again, inside the buffer taken for them");
 
     # Round-trip: extract(insert(x)) == x on a vector hitting every
     # boundary pattern plus a long zero run.
@@ -558,6 +573,22 @@ fn test_h264_annexb_wrap() {
       DR_ERR_BAD_HEADER, "ref_idc 0 SPS rejected");
     assert_eq(h264_annexb_wrap(0, H264_NAL_IDR, sps, slen, 1, &out, &olen),
       DR_ERR_BAD_HEADER, "ref_idc 0 IDR rejected");
+    assert_eq(h264_annexb_wrap(0, H264_NAL_PPS, sps, slen, 1, &out, &olen),
+      DR_ERR_BAD_HEADER, "ref_idc 0 PPS rejected");
+    assert_eq(h264_annexb_wrap(0, H264_NAL_SPS_EXT, sps, slen, 1, &out, &olen),
+      DR_ERR_BAD_HEADER, "ref_idc 0 SPS extension rejected");
+    assert_eq(h264_annexb_wrap(0, H264_NAL_SUBSET_SPS, sps, slen, 1, &out, &olen),
+      DR_ERR_BAD_HEADER, "ref_idc 0 subset SPS rejected");
+    assert_eq(h264_annexb_wrap(1, H264_NAL_SUBSET_SPS, sps, slen, 1, &out, &olen),
+      DR_OK, "ref_idc 1 subset SPS wraps");
+    assert_eq(h264_annexb_wrap(0, H264_NAL_SLICE, sps, slen, 1, &out, &olen),
+      DR_OK, "ref_idc 0 slice wraps");
+    assert_eq(h264_annexb_wrap(1, H264_NAL_EOSEQ, sps, slen, 1, &out, &olen),
+      DR_ERR_BAD_HEADER, "ref_idc 1 end of sequence rejected");
+    assert_eq(h264_annexb_wrap(1, H264_NAL_EOSTREAM, sps, slen, 1, &out, &olen),
+      DR_ERR_BAD_HEADER, "ref_idc 1 end of stream rejected");
+    assert_eq(h264_annexb_wrap(1, H264_NAL_FILLER, sps, slen, 1, &out, &olen),
+      DR_ERR_BAD_HEADER, "ref_idc 1 filler data rejected");
     assert_eq(h264_annexb_wrap(3, H264_NAL_SEI, sps, slen, 1, &out, &olen),
       DR_ERR_BAD_HEADER, "ref_idc 3 SEI rejected");
     assert_eq(h264_annexb_wrap(1, H264_NAL_AUD, sps, slen, 1, &out, &olen),

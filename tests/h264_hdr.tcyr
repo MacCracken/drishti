@@ -57,7 +57,7 @@ fn fx_sps(profile, id, cfi, sep, depth_m8, qpprime, poc, az, w_m1, h_m1, fmbs, m
     dr_bw_put_bits(bw, 0, 8);         # constraint_set0..5_flag, reserved_zero_2bits
     dr_bw_put_bits(bw, 30, 8);        # level_idc 30
     dr_ue_write(bw, id);              # seq_parameter_set_id
-    if (h264_ps_is_high_profile(profile)) {
+    if ((profile != 66) && (profile != 77) && (profile != 88)) {   # (each of 7.3.2.1.1's thirteen, by no library rule)
         dr_ue_write(bw, cfi);         # chroma_format_idc
         if (cfi == 3) { dr_bw_put_bit(bw, sep); }   # separate_colour_plane_flag
         dr_ue_write(bw, depth_m8);    # bit_depth_luma_minus8
@@ -84,6 +84,55 @@ fn fx_sps(profile, id, cfi, sep, depth_m8, qpprime, poc, az, w_m1, h_m1, fmbs, m
     dr_bw_put_bit(bw, 0);             # frame_cropping_flag
     dr_bw_put_bit(bw, 0);             # vui_parameters_present_flag
     return fx_take(bw, out_len);
+}
+
+# 1 when an SPS of profile_idc `profile`, its High branch written with 4:2:2, both bit depths 10 and the bypass flag,
+# parses to those; -1 when it fails to parse
+fn fx_high_branch(profile): i64 {
+    var n = 0;
+    var e = 0;
+    var b = fx_sps(profile, 0, 2, 0, 2, 1, 0, 0, 10, 8, 1, 0, &n);
+    var sps = fx_sps_parse(b, n, &e);
+    if (sps == 0) { return 0 - 1; }
+    return (h264_sps_profile_idc(sps) == profile) && (h264_sps_chroma_format_idc(sps) == 2)
+    && (h264_sps_bit_depth_luma_minus8(sps) == 2) && (h264_sps_bit_depth_chroma_minus8(sps) == 2)
+    && (h264_sps_qpprime_flag(sps) == 1) && (h264_sps_max_num_ref_frames(sps) == 2)
+    && (h264_sps_width(sps) == 176) && (h264_sps_height(sps) == 144);
+}
+# Width * 1000 + height of an SPS of 11 x 9 map units, chroma_format_idc cfi, frame_mbs_only_flag fmbs, cropped by the
+# four offsets; or minus the error.
+fn fx_cropped(cfi, fmbs, left, right, top, bottom): i64 {
+    var bw = dr_bw_init(64);
+    dr_bw_put_bits(bw, 244, 8);       # profile_idc: High 4:4:4 Predictive, every chroma format
+    dr_bw_put_bits(bw, 0, 8);         # constraint_set0..5_flag, reserved_zero_2bits
+    dr_bw_put_bits(bw, 30, 8);        # level_idc 30
+    dr_ue_write(bw, 0);               # seq_parameter_set_id
+    dr_ue_write(bw, cfi);             # chroma_format_idc
+    if (cfi == 3) { dr_bw_put_bit(bw, 0); }   # separate_colour_plane_flag
+    dr_ue_write(bw, 0);               # bit_depth_luma_minus8
+    dr_ue_write(bw, 0);               # bit_depth_chroma_minus8
+    dr_bw_put_bits(bw, 0, 2);         # qpprime_y_zero_transform_bypass_flag, seq_scaling_matrix_present_flag
+    dr_ue_write(bw, 0);               # log2_max_frame_num_minus4
+    dr_ue_write(bw, 2);               # pic_order_cnt_type
+    dr_ue_write(bw, 1);               # max_num_ref_frames
+    dr_bw_put_bit(bw, 0);             # gaps_in_frame_num_value_allowed_flag
+    dr_ue_write(bw, 10);              # pic_width_in_mbs_minus1: 176 samples
+    dr_ue_write(bw, 8);               # pic_height_in_map_units_minus1: 144, or 288 of two fields
+    dr_bw_put_bit(bw, fmbs);          # frame_mbs_only_flag
+    if (fmbs == 0) { dr_bw_put_bit(bw, 0); }   # mb_adaptive_frame_field_flag
+    dr_bw_put_bit(bw, 1);             # direct_8x8_inference_flag
+    dr_bw_put_bit(bw, 1);             # frame_cropping_flag
+    dr_ue_write(bw, left);
+    dr_ue_write(bw, right);
+    dr_ue_write(bw, top);
+    dr_ue_write(bw, bottom);
+    dr_bw_put_bit(bw, 0);             # vui_parameters_present_flag
+    var n = 0;
+    var e = 0;
+    var b = fx_take(bw, &n);
+    var sps = fx_sps_parse(b, n, &e);
+    if (sps == 0) { return 0 - e; }
+    return (h264_sps_width(sps) * 1000) + h264_sps_height(sps);
 }
 
 fn fx_sps_simple(id, out_len): i64 {
@@ -120,7 +169,7 @@ fn fx_pps(id, sps_id, bfp, wp, wbi, red, out_len): i64 {
 # THE WRITERS (0.9.4, src/h264_hdrw.cyr): every hand-packed parameter set and slice header below that parses must
 # write back to the same bits. The fixtures pack each field by hand from the syntax tables, so they are no reading of
 # the writers' own. Fx_Back counts the units written back, Fx_Back_Bad the ones that differ.
-enum FxBack { FX_BACK_N = 85; }   # how many units the suite writes back
+enum FxBack { FX_BACK_N = 118; }   # how many units the suite writes back
 var Fx_Back = 0;
 var Fx_Back_Bad = 0;
 var Fx_Back_Equiv = 0;   # written in another coding of the same record: one SPS's scaling list that stops early
@@ -214,6 +263,45 @@ fn fx_nal(ref_idc, ntype, rbsp, len, out_len): i64 {
     while (i < el) { store8(nal + 1 + i, load8(eb + i)); i = i + 1; }
     store64(out_len, el + 1);
     return nal;
+}
+
+# ================================================================
+# SPS: the profiles of the High branch (7.3.2.1.1), and the cropping rectangle (7.4.2.1.1, Table 6-1)
+# ================================================================
+fn test_sps_profiles() {
+    assert_eq(fx_high_branch(100), 1, "100");
+    assert_eq(fx_high_branch(110), 1, "110");
+    assert_eq(fx_high_branch(122), 1, "122");
+    assert_eq(fx_high_branch(244), 1, "244");
+    assert_eq(fx_high_branch(44), 1, "44");
+    assert_eq(fx_high_branch(83), 1, "83");
+    assert_eq(fx_high_branch(86), 1, "86");
+    assert_eq(fx_high_branch(118), 1, "118");
+    assert_eq(fx_high_branch(128), 1, "128");
+    assert_eq(fx_high_branch(138), 1, "138");
+    assert_eq(fx_high_branch(139), 1, "139");
+    assert_eq(fx_high_branch(134), 1, "134");
+    assert_eq(fx_high_branch(135), 1, "135");
+    return 0;
+}
+fn test_sps_crop_units() {
+    # offsets 1 + 2 across and 3 + 4 down, of CropUnitX = SubWidthC (1 for 4:0:0) and CropUnitY = SubHeightC times
+    # 2 - frame_mbs_only_flag
+    assert_eq(fx_cropped(0, 1, 1, 2, 3, 4), 173137, "4:0:0: 1 x 1");
+    assert_eq(fx_cropped(1, 1, 1, 2, 3, 4), 170130, "4:2:0: 2 x 2");
+    assert_eq(fx_cropped(2, 1, 1, 2, 3, 4), 170137, "4:2:2: 2 x 1");
+    assert_eq(fx_cropped(3, 1, 1, 2, 3, 4), 173137, "4:4:4: 1 x 1");
+    assert_eq(fx_cropped(0, 0, 1, 2, 3, 4), 173274, "4:0:0 fields: 1 x 2");
+    assert_eq(fx_cropped(1, 0, 1, 2, 3, 4), 170260, "4:2:0 fields: 2 x 4");
+    assert_eq(fx_cropped(2, 0, 1, 2, 3, 4), 170274, "4:2:2 fields: 2 x 2");
+    assert_eq(fx_cropped(3, 0, 1, 2, 3, 4), 173274, "4:4:4 fields: 1 x 2");
+    # each offset up to ( PicWidthInSamplesL / CropUnitX ) - ( the other + 1 ), down likewise: one unit left at least
+    assert_eq(fx_cropped(1, 1, 0, 0, 40, 31), 176002, "one unit of height left");
+    assert_eq(fx_cropped(1, 1, 0, 0, 40, 32), 0 - H264_ERR_BAD_SPS, "none");
+    assert_eq(fx_cropped(1, 1, 0, 0, 0, 72), 0 - H264_ERR_BAD_SPS, "none, all of it from the bottom");
+    assert_eq(fx_cropped(1, 1, 40, 47, 0, 0), 2144, "one unit of width left");
+    assert_eq(fx_cropped(1, 1, 40, 48, 0, 0), 0 - H264_ERR_BAD_SPS, "none");
+    return 0;
 }
 
 # ================================================================
@@ -785,6 +873,72 @@ fn test_ps_store() {
     b = fx_pps(255, 31, 0, 0, 0, 0, &n);
     assert_eq(h264_ps_store_add_pps(st, b, n), DR_OK, "PPS 255 kept");
     assert_eq(h264_pps_sps_id(h264_ps_store_pps(st, 255)), 31, "PPS 255 names SPS 31");
+    # a PPS is read against the SPS it names, not another held (7.3.2.2): twelve list flags under 4:4:4 where SPS 0's
+    # 4:2:0 has eight, all absent, then second_chroma_qp_index_offset -3
+    b = fx_sps_simple(0, &n);
+    h264_ps_store_add_sps(st, b, n);
+    b = fx_sps(244, 1, 3, 0, 0, 0, 0, 0, 10, 8, 1, 0, &n);
+    assert_eq(h264_ps_store_add_sps(st, b, n), DR_OK, "SPS 1, 4:4:4");
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 9);               # pic_parameter_set_id
+    dr_ue_write(bw, 1);               # seq_parameter_set_id
+    dr_bw_put_bits(bw, 0, 2);         # entropy_coding_mode_flag, bottom_field_pic_order_in_frame_present_flag
+    dr_ue_write(bw, 0);               # num_slice_groups_minus1
+    dr_ue_write(bw, 0);               # num_ref_idx_l0_default_active_minus1
+    dr_ue_write(bw, 0);               # num_ref_idx_l1_default_active_minus1
+    dr_bw_put_bits(bw, 0, 3);         # weighted_pred_flag, weighted_bipred_idc
+    dr_se_write(bw, 0);               # pic_init_qp_minus26
+    dr_se_write(bw, 0);               # pic_init_qs_minus26
+    dr_se_write(bw, 2);               # chroma_qp_index_offset
+    dr_bw_put_bits(bw, 0, 3);         # deblocking, constrained intra, redundant_pic_cnt: 0
+    dr_bw_put_bit(bw, 1);             # transform_8x8_mode_flag
+    dr_bw_put_bit(bw, 1);             # pic_scaling_matrix_present_flag
+    dr_bw_put_bits(bw, 0, 12);        # pic_scaling_list_present_flag[ 0..11 ]
+    dr_se_write(bw, 0 - 3);           # second_chroma_qp_index_offset
+    b = fx_take(bw, &n);
+    assert_eq(h264_ps_store_add_pps(st, b, n), DR_OK, "PPS 9 under SPS 1");
+    var p9 = h264_ps_store_pps(st, 9);
+    if (p9 != 0) { assert_eq(h264_pps_second_chroma_qp_index_offset(p9), 0 - 3, "read after twelve flags"); }
+    return 0;
+}
+
+# Each list's modifications are bounded by its own num_ref_idx_lX_active_minus1 + 1 (7.4.3.1): a B slice header of n0
+# and n1 entries whose lists are modified m0 and m1 times. DR_OK or the error.
+fn fx_b_modified(n0, n1, m0, m1): i64 {
+    var bw = dr_bw_init(64);
+    dr_ue_write(bw, 0);               # first_mb_in_slice
+    dr_ue_write(bw, 1);               # slice_type 1 (B)
+    dr_ue_write(bw, 3);               # pic_parameter_set_id 3
+    dr_bw_put_bits(bw, 5, 4);         # frame_num
+    dr_bw_put_bits(bw, 20, 6);        # pic_order_cnt_lsb
+    dr_se_write(bw, 0);               # delta_pic_order_cnt_bottom
+    dr_bw_put_bit(bw, 1);             # direct_spatial_mv_pred_flag
+    dr_bw_put_bit(bw, 1);             # num_ref_idx_active_override_flag
+    dr_ue_write(bw, n0 - 1);
+    dr_ue_write(bw, n1 - 1);
+    var x = 0;
+    while (x < 2) {
+        var m = m0;
+        if (x == 1) { m = m1; }
+        dr_bw_put_bit(bw, 1);         # ref_pic_list_modification_flag_lX
+        while (m > 0) { dr_ue_write(bw, 0); dr_ue_write(bw, m); m = m - 1; }   # idc 0, abs_diff_pic_num_minus1
+        dr_ue_write(bw, 3);           # the end
+        x = x + 1;
+    }
+    dr_se_write(bw, 0);               # slice_qp_delta (nal_ref_idc 0: no marking)
+    dr_ue_write(bw, 1);               # disable_deblocking_filter_idc
+    var e = 0;
+    var bits = 0;
+    var sh = fx_parse_sh(bw, H264_NAL_SLICE, 0, fx_store(), &e, &bits);
+    if (sh == 0) { return e; }
+    assert_eq((h264_sh_rplm_count(sh, 0) * 10) + h264_sh_rplm_count(sh, 1), (m0 * 10) + m1, "the counts");
+    return DR_OK;
+}
+fn test_sh_b_modifications() {
+    assert_eq(fx_b_modified(1, 2, 1, 2), DR_OK, "1 of list 0's one entry, 2 of list 1's two");
+    assert_eq(fx_b_modified(2, 1, 2, 1), DR_OK, "and the other way round");
+    assert_eq(fx_b_modified(2, 1, 1, 2), H264_ERR_BAD_SLICE, "two of list 1's one");
+    assert_eq(fx_b_modified(1, 2, 2, 1), H264_ERR_BAD_SLICE, "two of list 0's one");
     return 0;
 }
 
@@ -835,7 +989,7 @@ fn test_sh_idr_i() {
     return 0;
 }
 
-# A P slice: the override, every modification kind, every mmco.
+# A P slice: the override, every modification kind, every mmco but 5, which may not follow a 6 (test_sh_mmco_after_6).
 fn test_sh_p() {
     var st = fx_store();
     var bw = dr_bw_init(64);
@@ -868,7 +1022,6 @@ fn test_sh_p() {
     dr_ue_write(bw, 2);               #     max_long_term_frame_idx_plus1 2
     dr_ue_write(bw, 6);               #   mmco 6
     dr_ue_write(bw, 0);               #     long_term_frame_idx 0
-    dr_ue_write(bw, 5);               #   mmco 5
     dr_ue_write(bw, 0);               #   end
     dr_se_write(bw, 0);               # slice_qp_delta 0
     dr_ue_write(bw, 1);               # disable_deblocking_filter_idc 1: no offsets follow
@@ -877,6 +1030,7 @@ fn test_sh_p() {
     var sh = fx_parse_sh(bw, H264_NAL_SLICE, 2, st, &e, &bits);
     assert(sh != 0, "P slice header parses");
     assert_eq(e, DR_OK, "P: no error");
+    if (sh == 0) { return 0; }        # (nothing to read below)
     assert_eq(h264_sh_type(sh), H264_SLICE_P, "class P");
     assert_eq(h264_sh_frame_num(sh), 5, "frame_num 5");
     assert_eq(h264_sh_override_flag(sh), 1, "override");
@@ -890,7 +1044,7 @@ fn test_sh_p() {
     assert_eq(h264_sh_rplm_idc(sh, 0, 2), 1, "mod 2 idc 1");
     assert_eq(h264_sh_rplm_value(sh, 0, 2), 0, "mod 2 abs_diff 0");
     assert_eq(h264_sh_adaptive_marking(sh), 1, "adaptive marking");
-    assert_eq(h264_sh_mmco_count(sh), 6, "six mmco operations");
+    assert_eq(h264_sh_mmco_count(sh), 5, "five mmco operations");
     assert_eq(h264_sh_mmco(sh, 0, 0), 1, "mmco 0: op 1");
     assert_eq(h264_sh_mmco(sh, 0, 1), 2, "mmco 0: difference 2");
     assert_eq(h264_sh_mmco(sh, 1, 0), 2, "mmco 1: op 2");
@@ -902,7 +1056,6 @@ fn test_sh_p() {
     assert_eq(h264_sh_mmco(sh, 3, 3), 2, "mmco 3: max_long_term_frame_idx_plus1 2");
     assert_eq(h264_sh_mmco(sh, 4, 0), 6, "mmco 4: op 6");
     assert_eq(h264_sh_mmco(sh, 4, 3), 0, "mmco 4: long_term_frame_idx 0");
-    assert_eq(h264_sh_mmco(sh, 5, 0), 5, "mmco 5: op 5");
     assert_eq(h264_sh_disable_deblock(sh), 1, "deblocking off");
     assert_eq(h264_sh_alpha_offset_div2(sh), 0, "no offsets: alpha 0");
     assert_eq(h264_sh_data_bit_offset(sh), bits, "P: slice_data right after the header");
@@ -1496,6 +1649,50 @@ fn fx_sh_err(bw, ntype, ref_idc, st): i64 {
     return e;
 }
 
+# What an adaptive dec_ref_pic_marking() of up to three operations parses to: operation `o`, and `a` its
+# long_term_frame_idx (3, 6) or max_long_term_frame_idx_plus1 (4); an operation 0 ends it.
+fn fx_marking(st, o0, a0, o1, a1, o2, a2): i64 {
+    var bw = dr_bw_init(64);
+    fx_sh_head(bw, 0, 3);
+    dr_bw_put_bits(bw, 1, 3);         # no override, no modification, adaptive marking
+    var ops[48];                      # three pairs (i64)
+    dr_fill4(&ops, 0, o0, a0, o1, a1);
+    store64(&ops + 32, o2);
+    store64(&ops + 40, a2);
+    var k = 0;
+    while (k < 3) {
+        var o = load64(&ops + (k * 16));
+        if (o != 0) { dr_ue_write(bw, o); }
+        if ((o == 1) || (o == 3)) { dr_ue_write(bw, 0); }   # difference_of_pic_nums_minus1
+        if ((o == 3) || (o == 4) || (o == 6)) { dr_ue_write(bw, load64(&ops + (k * 16) + 8)); }
+        k = k + 1;
+    }
+    dr_ue_write(bw, 0);
+    dr_se_write(bw, 0);               # slice_qp_delta
+    dr_ue_write(bw, 1);               # disable_deblocking_filter_idc
+    return fx_sh_err(bw, H264_NAL_SLICE, 1, st);
+}
+# 7.4.3.3: once an mmco 6 has made the current picture long-term, nothing after it may unmark it (0.9.8): a 5, a 4 that
+# drops its index, a 3 that gives its index away. Decoders then disagree on the references.
+fn test_sh_mmco_after_6() {
+    var st = fx_store();
+    assert_eq(fx_marking(st, 4, 2, 6, 1, 5, 0), H264_ERR_BAD_SLICE, "6, then 5");
+    assert_eq(fx_marking(st, 5, 0, 6, 1, 0, 0), DR_OK, "5, then 6: the marking's to judge");
+    assert_eq(fx_marking(st, 6, 1, 4, 1, 0, 0), H264_ERR_BAD_SLICE, "6 at index 1, then 4 that keeps index 0 alone");
+    assert_eq(fx_marking(st, 6, 0, 4, 0, 0, 0), H264_ERR_BAD_SLICE, "6 at index 0, then 4 that keeps none");
+    assert_eq(fx_marking(st, 6, 1, 4, 2, 0, 0), DR_OK, "6 at index 1, then 4 that keeps it");
+    assert_eq(fx_marking(st, 6, 0, 4, 1, 0, 0), DR_OK, "6 at index 0, then 4 that keeps it");
+    assert_eq(fx_marking(st, 6, 1, 3, 1, 0, 0), H264_ERR_BAD_SLICE, "6 at index 1, then 3 at index 1");
+    assert_eq(fx_marking(st, 6, 1, 3, 0, 0, 0), DR_OK, "6 at index 1, then 3 at index 0");
+    assert_eq(fx_marking(st, 3, 1, 6, 1, 0, 0), DR_OK, "3, then 6 at its index: 7.4.3.3's NOTE 2 allows it");
+    assert_eq(fx_marking(st, 3, 1, 4, 1, 0, 0), DR_OK, "and 3, then 4 that drops it");
+    # an operation given twice, and a 1 beside a 5, break 7.4.3.3 too, and decoders agree on what they do: accepted
+    assert_eq(fx_marking(st, 6, 1, 6, 0, 4, 1), DR_OK, "6 twice: the second index counts");
+    assert_eq(fx_marking(st, 6, 0, 6, 1, 4, 1), H264_ERR_BAD_SLICE, "6 twice, the second index dropped");
+    assert_eq(fx_marking(st, 1, 0, 5, 0, 5, 0), DR_OK, "1, then 5 twice");
+    return 0;
+}
+
 fn test_sh_reject() {
     var st = fx_store();
     var bw = dr_bw_init(64);
@@ -2058,7 +2255,7 @@ fn test_dec_empty_unit() {
     store8(b + 2, 1); store8(b + 5, 1); store8(b + 6, 9); store8(b + 7, 16);   # 000001, 000001 and a delimiter
     var used = 0;
     assert_eq(h264_decoder_push_annexb(d, b, 8, &used), DR_ERR_TRUNCATED, "an empty unit");
-    assert_eq(h264_decoder_units(d), 1, "at the first");
+    assert_eq(h264_scan_count(load64(d + 72)), 1, "at the first");
     return 0;
 }
 
@@ -2215,6 +2412,26 @@ fn test_dec_scope() {
     return 0;
 }
 
+# What println prints of a refusal's name: the text, as the function is declared to return one (0.9.8). Declared i64 its
+# address was printed. The line goes through a pipe in place of the standard output.
+fn test_refusal_name_prints() {
+    var fds[8];     # two file descriptors (i32)
+    var got[64];
+    dr_fill(&got, 0, 64);
+    if (sys_pipe(&fds) < 0) { return assert_eq(0, 1, "a pipe"); }
+    sys_dup2(1, 200);
+    sys_dup2(load32(&fds + 4), 1);
+    println(h264_refusal_name(H264_REFUSE_INTERLACED));
+    sys_dup2(200, 1);
+    var n = sys_read(load32(&fds), &got, 63);
+    sys_close(load32(&fds));
+    sys_close(load32(&fds + 4));
+    sys_close(200);
+    assert_eq(n, 11, "ten letters and a newline");
+    store8(&got + 10, 0);
+    return assert_eq(fx_streq(&got, "interlaced"), 1, "interlaced");
+}
+
 fn test_dec_stream() {
     var d = h264_decoder_new();
     var n = 0;
@@ -2241,7 +2458,6 @@ fn test_dec_stream() {
         i = i + 1;
     }
     assert_eq(ok, 10, "ten ignored unit types pass");
-    assert_eq(h264_decoder_units(d), 10, "ten units counted");
     assert_eq(h264_decoder_refusal(d), H264_REFUSE_NONE, "no refusal");
     # a slice naming a PPS never received: an error, not a refusal
     var sb = fx_idr_slice(0, 0, 0, 2, &n);
@@ -2288,8 +2504,7 @@ fn test_dec_stream() {
     assert_eq(h264_decoder_push_annexb(d, all, l1 + l2 + l3, &used), DR_OK, "stream: decoded");
     assert_eq(used, l1 + l2 + l3, "stream: no picture ready before its end, the whole buffer pushed");
     assert_eq(h264_decoder_refusal(d), H264_REFUSE_NONE, "stream: no refusal");
-    assert_eq(h264_decoder_units(d), 3, "stream: three units");
-    assert_eq(h264_decoder_slices(d), 1, "stream: one slice parsed");
+    assert_eq(h264_scan_count(load64(d + 72)), 3, "stream: three units");
     assert_eq(h264_sh_slice_type(h264_decoder_last_slice(d)), 7, "stream: the slice's header kept");
     # its picture: 99 I_NxN macroblocks, every block Intra_4x4_DC (each prev_intra4x4_pred_mode_flag 1 takes the
     # predicted mode, DC where a neighbour is missing and DC from DC neighbours after), chroma DC, no residual: the
@@ -2517,6 +2732,8 @@ fn test_hdr_oom() {
 fn main() {
     alloc_init();
     test_group("h264 sps: poc type 1, VUI, scaling lists");
+    test_sps_profiles();
+    test_sps_crop_units();
     test_sps_poc1();
     test_sps_vui();
     test_sps_scaling_lists();
@@ -2530,14 +2747,17 @@ fn main() {
     test_sh_idr_i();
     test_sh_p();
     test_sh_b_weights();
+    test_sh_b_modifications();
     test_sh_branches();
     test_sh_gaps();
+    test_sh_mmco_after_6();
     test_sh_reject();
     test_ranges();
     test_dec_empty_unit();
     test_group("h264 decoder: scope and stream");
     test_dec_scope();
     test_dec_stream();
+    test_refusal_name_prints();
     test_group("h264 header writers (0.9.4)");
     print("units written back ", 19);
     print_num(Fx_Back);

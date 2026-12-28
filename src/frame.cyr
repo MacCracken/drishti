@@ -205,8 +205,9 @@ fn dr_frame_lay_plane(f, p, buf, width, height, alloc_w, alloc_h, subx, suby, bo
 # dr_frame_new / dr_frame_new_ext take from it: a frame no root holds whose plane buffers are large enough is laid
 # out again and zeroed (exactly what a fresh one would hold). When no free frame is large enough, an IDLE one with the
 # same plane count — neither taken nor held since DR_FPOOL_IDLE sweeps ago — is REGROWN if there is one (0.8.12; the
-# largest such): each plane buffer too small for the request is replaced by one of at least twice its capacity (the
-# old one is abandoned: the allocator cannot free it). Otherwise a new frame is kept (dr_alloc_keep) and registered.
+# largest such): each plane buffer too small for the request is replaced by one of at least twice its capacity, or as
+# large as the owner's largest frame needs (DR_FPOOL_MOST, 0.9.8), if that is less (the old one is abandoned: the
+# allocator cannot free it). Otherwise a new frame is kept (dr_alloc_keep) and registered.
 # Before 0.8.12 there was no regrowth: a stream of growing frames left every smaller frame free for ever and the pool
 # held the SUM of every size it had seen. Now a frame that has fallen out of use is recycled, so the entry count stays
 # near the most frames held at once and what growth abandons is a doubling series per entry, under twice the entry's
@@ -223,7 +224,8 @@ enum DrFramePoolOff {
     DR_FPOOL_CAP   = 8;    # the entry array's capacity
     DR_FPOOL_ENT   = 16;   # the entry array (DR_FPOOL_CAP * DR_FPENT_SIZE bytes)
     DR_FPOOL_GEN   = 24;   # the generation: sweeps since the pool was made
-    DR_FPOOL_SIZE  = 32;   # bytes
+    DR_FPOOL_MOST  = 32;   # the luma samples of the largest frame its owner will take (0: not told), for a regrowth
+    DR_FPOOL_SIZE  = 40;   # bytes
     DR_FPENT_FRAME = 0;
     DR_FPENT_INUSE = 8;
     DR_FPENT_BUF   = 16;   # [3]
@@ -241,7 +243,14 @@ fn dr_frame_pool_new(): i64 {
     store64(pool + DR_FPOOL_CAP, 16);
     store64(pool + DR_FPOOL_ENT, ent);
     store64(pool + DR_FPOOL_GEN, 0);
+    store64(pool + DR_FPOOL_MOST, 0);
     return pool;
+}
+# The owner's frames never have more than `samples` luma samples as allocated: a regrown plane stops at what that
+# frame's has instead of doubling past it (0.9.8). A frame that asks for more all the same gets it.
+fn dr_frame_pool_set_most(pool, samples): i64 {
+    store64(pool + DR_FPOOL_MOST, samples);
+    return DR_OK;
 }
 # make pool the active one (0: none); returns the previously active pool, to restore it
 fn dr_frame_pool_use(pool): i64 {
@@ -356,8 +365,12 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
                 var need2 = dr_frame_plane_bytes(rp, alloc_w, alloc_h, subx, suby, border);
                 var old = load64(best + DR_FPENT_BCAP + (rp * 8));
                 if (old < need2) {
-                    # at least twice the old capacity; under the DrFrameLimits caps that is below 2 GiB
+                    # at least twice the old capacity, up to the owner's largest frame's (DR_FPOOL_MOST); under the
+                    # DrFrameLimits caps that is below 2 GiB
                     var nc = 2 * old;
+                    var most = load64(pool + DR_FPOOL_MOST) * 2;   # u16 samples
+                    if (rp > 0) { most = (most >> subx) >> suby; }
+                    if ((most > 0) && (nc > most)) { nc = most; }
                     if (nc < need2) { nc = need2; }
                     var nbuf = dr_alloc_keep(nc);   # u16 samples
                     if (nbuf == 0) { store64(out_err, DR_ERR_OOM); return 0; }
