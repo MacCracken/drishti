@@ -1,0 +1,360 @@
+# @public — drishti H.265/HEVC CABAC (0.10.1): the context variables and their initialisation, storage and
+# synchronization (9.3.2.2, 9.3.2.4, 9.3.2.5), and the arithmetic decoder (9.3.2.6, 9.3.4.3): DecodeDecision,
+# DecodeBypass, one bin or several, DecodeTerminate, and what follows a terminating bin of 1. Which context a bin has,
+# and what the bins say, is the syntax's to know (src/h265_cu.cyr, src/h265_residual.cyr).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc_keep,
+# dr_alloc_process, dr_fill, dr_fill4, dr_copy), src/frame.cyr (dr_clip3), src/trace.cyr and src/h265_nal.cyr
+# (H265_ERR_BAD_DATA). Every symbol carries the h265_ prefix.
+#
+# THE TABLES are generated: `scripts/refs/h265_data_ref.py tables` reads initValue of every context variable (Tables 9-5
+# to 9-37), rangeTabLps (Table 9-52) and transIdxLps, transIdxMps (Table 9-53) out of the standard's text and checks
+# that each ctxIdx is one element's of one initType (Table 9-4); the fills below are its output, unchanged. The contexts
+# of the range extensions and of screen content are not there: their tools are refused.
+#
+# THE ENGINE reads ahead. The standard's ivlOffset has 9 bits and takes one more with each renormalization; here VALUE
+# is ivlOffset with the next BITS bits of the data behind it, so that ivlOffset >= ivlCurrRange is VALUE >= RANGE <<
+# BITS and a renormalization by n bits is BITS - n. BITS is 16 to 47 between two calls. Behind the end of the data come
+# zeros, and h265_cabac_pos says how far the bins read have come: whoever decodes asks h265_cabac_over once a CTU, whose
+# bins are bounded, and not at each bin.
+#
+# H265_TRACE_BINS, defined where src/main.cyr is included from (the gate's driver, the suites; `cyrius build -D`), has
+# each bin written to the trace (src/trace.cyr) as a word: the words of HM's slice data trace, but with the context
+# variable's number where that has the element's class (scripts/refs/h265_hm.py). Without it no line of that is
+# compiled.
+#
+# Spec, ITU-T H.265 (V11) (01/2026), clause 9.3.
+
+# The context variables, by the first of each element's, and how many it has
+enum H265Ctx {
+    H265CTX_SAO_MERGE_FLAG                = 0;   # 1: sao_merge_left_flag, sao_merge_up_flag
+    H265CTX_SAO_TYPE_IDX                  = 1;   # 1: sao_type_idx_luma, _chroma: the first bin
+    H265CTX_SPLIT_CU_FLAG                 = 2;   # 3
+    H265CTX_CU_TRANSQUANT_BYPASS_FLAG     = 5;   # 1
+    H265CTX_CU_SKIP_FLAG                  = 6;   # 3: P and B slices
+    H265CTX_PRED_MODE_FLAG                = 9;   # 1: P and B slices
+    H265CTX_PART_MODE                     = 10;  # 4: one of them in I slices
+    H265CTX_PREV_INTRA_LUMA_PRED_FLAG     = 14;  # 1
+    H265CTX_INTRA_CHROMA_PRED_MODE        = 15;  # 1
+    H265CTX_RQT_ROOT_CBF                  = 16;  # 1: P and B slices
+    H265CTX_MERGE_FLAG                    = 17;  # 1: P and B slices
+    H265CTX_MERGE_IDX                     = 18;  # 1: P and B slices
+    H265CTX_INTER_PRED_IDC                = 19;  # 5: P and B slices
+    H265CTX_REF_IDX                       = 24;  # 2: P and B slices: ref_idx_l0, ref_idx_l1
+    H265CTX_MVP_FLAG                      = 26;  # 1: P and B slices: mvp_l0_flag, mvp_l1_flag
+    H265CTX_SPLIT_TRANSFORM_FLAG          = 27;  # 3
+    H265CTX_CBF_LUMA                      = 30;  # 2
+    H265CTX_CBF_CHROMA                    = 32;  # 4: cbf_cb, cbf_cr: by trafoDepth
+    H265CTX_ABS_MVD_GREATER0_FLAG         = 36;  # 1: P and B slices
+    H265CTX_ABS_MVD_GREATER1_FLAG         = 37;  # 1: P and B slices
+    H265CTX_CU_QP_DELTA_ABS               = 38;  # 2: the first bin, the others of the prefix
+    H265CTX_TRANSFORM_SKIP_FLAG_LUMA      = 40;  # 1
+    H265CTX_TRANSFORM_SKIP_FLAG_CHROMA    = 41;  # 1
+    H265CTX_LAST_SIG_COEFF_X_PREFIX       = 42;  # 18
+    H265CTX_LAST_SIG_COEFF_Y_PREFIX       = 60;  # 18
+    H265CTX_CODED_SUB_BLOCK_FLAG          = 78;  # 4
+    H265CTX_SIG_COEFF_FLAG                = 82;  # 42
+    H265CTX_COEFF_ABS_LEVEL_GREATER1_FLAG = 124; # 24
+    H265CTX_COEFF_ABS_LEVEL_GREATER2_FLAG = 148; # 6
+    H265CTX_COUNT                         = 154;
+}
+
+enum H265CabacRec {
+    H265CB_RANGE = 0;      # ivlCurrRange
+    H265CB_VALUE = 8;      # ivlOffset << BITS, and the BITS bits of the data behind it
+    H265CB_BITS  = 16;
+    H265CB_AT    = 24;     # the byte the next ones are read from: a pointer, past END once zeros are
+    H265CB_BASE  = 32;     # the data: pointers to the first byte and behind the last
+    H265CB_END   = 40;
+    H265CB_CTX   = 48;     # the context variables, a byte each: pStateIdx * 2 + valMps
+    H265CB_WPP   = 208;    # TableStateIdxWpp and TableMpsValWpp
+    H265CB_DS    = 368;    # TableStateIdxDs and TableMpsValDs
+    H265CB_SIZE  = 528;
+    H265CB_BANK  = 160;    # the bytes of each of the three: H265CTX_COUNT, and no odd bytes to copy
+}
+
+# Of the process, made once (dr_alloc_process):
+var H265_CABAC_T = 0;       # 128 i64, by a context variable's byte: bytes 0 to 3 rangeTabLps by qRangeIdx, 4 the byte
+# it becomes with valMps decoded, 5 with the other
+var H265_CABAC_SHIFT = 0;   # 256 bytes, by ivlLpsRange: the bits its renormalization shifts by
+var H265_CABAC_INIT = 0;    # 3 times H265CB_BANK bytes: initValue, by initType
+
+fn h265_cabac_fill_init(it): i64 {
+    dr_fill4(it, 0, -7306357443979917159, 4591589808915651226, -7306357456645743974, -8255227264059663718);
+    dr_fill4(it, 4, -7306357456643913122, -7382387715784930421, 8034297968994320253, 9042223571643624527);
+    dr_fill4(it, 8, -8111143953669187188, -6099211471012532353, 6804497572022947206, -7371392595261625220);
+    dr_fill4(it, 12, 7745515930599123837, -5292982465966404227, -8392289093651228490, -8464132266429544337);
+    dr_fill4(it, 16, 6671320446350825612, -5285339696237745269, -6374676451245235316, -7306357456645744488);
+    dr_fill4(it, 20, -5060468737985234535, -7450472644973259319, 2242580749590621775, 8041562558536653209);
+    dr_fill4(it, 24, -7306309138262824043, 5719411403643521931, 6876837675570982781, 7952915476952869982);
+    dr_fill4(it, 28, 8029441421872025439, -8324503158862749841, 8902377913301310013, -7383496868671963269);
+    dr_fill4(it, 32, -6441667505244625254, 8906337319079414967, -5217517503349429381, -6357740605875447924);
+    dr_fill4(it, 36, -8604823393714857830, -6366186989828933223, 8816824776573691802, -7306357456645740693);
+    dr_fill4(it, 40, -5060468737985240935, -7442309870648654135, 2242580749591616079, 8041593471094004121);
+    dr_fill4(it, 44, -7306309013708776299, 6800275443061459851, 8029775737293598589, 7961359726002531407);
+    dr_fill4(it, 48, 9114528560898203231, -8324519651538145425, 8902377913302293053, -7383496868673863813);
+    dr_fill4(it, 52, -6441667505244625254, -8459542844061217609, -5217517503097767286, -6365903380200056948);
+    dr_fill4(it, 56, -8604823393714857830, -6366171596917802599, 7735960866006735002, -7306357456645740693);
+    return 0;
+}
+# by pStateIdx: bytes 0 to 3 rangeTabLps, 4 transIdxLps, 5 transIdxMps
+fn h265_cabac_fill_states(st): i64 {
+    dr_fill4(st, 0, 1103551836288, 2202844637056, 3306466025088, 4410087478907);
+    dr_fill4(st, 4, 5509430742644, 6617363941231, 7716707270761, 8820362345060);
+    dr_fill4(st, 8, 9924034262111, 11027706179162, 12131378096213, 13235066856273);
+    dr_fill4(st, 12, 14334460649037, 15442461153609, 16541871789381, 17645577392194);
+    dr_fill4(st, 16, 18749282995262, 19848710473787, 20956727821624, 22056155300149);
+    dr_fill4(st, 20, 23159894523443, 24259322002224, 25367356258350, 26466800579883);
+    dr_fill4(st, 24, 27570556580393, 28670000902183, 29778052001061, 30877513100067);
+    dr_fill4(st, 28, 31981269166369, 33080730330912, 34184486397214, 35288259306269);
+    dr_fill4(st, 32, 36387720470811, 37491493379866, 38595266289176, 39694744230935);
+    dr_fill4(st, 36, 40798517205782, 41897995147797, 43001768122388, 44105541031699);
+    dr_fill4(st, 40, 45205035816466, 46308808791313, 47408303510544, 48507781518095);
+    dr_fill4(st, 44, 49611571270158, 50715361022222, 51814855806989, 52918645559052);
+    dr_fill4(st, 48, 54018140343820, 55117635128843, 56221424880907, 57320919731210);
+    dr_fill4(st, 52, 58424709483530, 59524204268297, 60623699053321, 61727505648136);
+    dr_fill4(st, 56, 62827000432904, 63926495283463, 65030301812999, 66129796663303);
+    dr_fill4(st, 60, 67229308225542, 68333098043142, 68333081200390, 69539849175554);
+    return 0;
+}
+
+# The tables, once. DR_OK, or DR_ERR_OOM and none is kept: a later call tries again.
+fn h265_cabac_init(): i64 {
+    if (H265_CABAC_T != 0) { return DR_OK; }
+    var t = dr_alloc_process(128 * 8);
+    var shift = dr_alloc_process(256);
+    var it = dr_alloc_process(3 * H265CB_BANK);
+    if ((t == 0) || (shift == 0) || (it == 0)) { return DR_ERR_OOM; }
+    h265_cabac_fill_init(it);
+    var st[512];   # bytes: 64 i64
+    h265_cabac_fill_states(&st);
+    var i = 0;
+    while (i < 128) {   # 9.3.4.3.2.2
+        var e = load64(&st + ((i >> 1) * 8));
+        var mps = i & 1;
+        var up = (((e >> 40) & 255) << 1) | mps;
+        var down = (((e >> 32) & 255) << 1) | mps;
+        if (i < 2) { down = down ^ 1; }   # valMps turns where pStateIdx is 0
+        store64(t + (i * 8), (e & 4294967295) | (up << 32) | (down << 40));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 256) {
+        var n = 0;
+        while ((i != 0) && ((i << n) < 256)) { n = n + 1; }
+        store8(shift + i, n);
+        i = i + 1;
+    }
+    H265_CABAC_SHIFT = shift;
+    H265_CABAC_INIT = it;
+    H265_CABAC_T = t;
+    return DR_OK;
+}
+
+# An engine with its context variables, kept, or 0 out of memory.
+fn h265_cabac_new(): i64 {
+    if (h265_cabac_init() != DR_OK) { return 0; }
+    var cb = dr_alloc_keep(H265CB_SIZE);
+    if (cb != 0) { dr_fill(cb, 0, H265CB_SIZE); }
+    return cb;
+}
+
+# 9.3.2.2: every context variable, for initType 0 (I slices), 1 or 2 (9-7), at SliceQpY qp
+fn h265_cabac_contexts(cb, type, qp): i64 {
+    var q = dr_clip3(0, 51, qp);
+    var iv = H265_CABAC_INIT + (type * H265CB_BANK);
+    var c = 0;
+    while (c < H265CTX_COUNT) {
+        var v = load8(iv + c);
+        var m = ((v >> 4) * 5) - 45;   # (9-4), (9-5)
+        var n = ((v & 15) << 3) - 16;
+        var pre = dr_clip3(1, 126, ((m * q) >>> 4) + n);   # (9-6)
+        var s = (63 - pre) << 1;
+        if (pre > 63) { s = ((pre - 64) << 1) | 1; }
+        store8(cb + H265CB_CTX + c, s);
+        c = c + 1;
+    }
+    return DR_OK;
+}
+# 9.3.2.4, 9.3.2.5: the context variables into a store, and out of it. bank: H265CB_WPP or H265CB_DS
+fn h265_cabac_store(cb, bank): i64 {
+    dr_copy(cb + bank, cb + H265CB_CTX, H265CB_BANK);
+    return DR_OK;
+}
+fn h265_cabac_sync(cb, bank): i64 {
+    dr_copy(cb + H265CB_CTX, cb + bank, H265CB_BANK);
+    return DR_OK;
+}
+
+# What the engine reads: buf[0..len), slice_segment_data( ) and whatever stands in front of it. The buffer is the
+# caller's.
+fn h265_cabac_data(cb, buf, len): i64 {
+    store64(cb + H265CB_BASE, buf);
+    store64(cb + H265CB_END, buf + len);
+    return DR_OK;
+}
+
+# 32 bits more behind VALUE
+fn h265_cabac_refill(cb): i64 {
+    var at = load64(cb + H265CB_AT);
+    var end = load64(cb + H265CB_END);
+    var w = 0;
+    if ((at + 4) <= end) {
+        w = load32(at);   # little-endian, turned round
+        w = ((w & 0x00FF00FF) << 8) | ((w >> 8) & 0x00FF00FF);
+        w = ((w & 65535) << 16) | (w >> 16);
+    } else {
+        var k = 0;
+        while (k < 4) {
+            w = w << 8;
+            if ((at + k) < end) { w = w | load8(at + k); }
+            k = k + 1;
+        }
+    }
+    store64(cb + H265CB_AT, at + 4);
+    store64(cb + H265CB_VALUE, (load64(cb + H265CB_VALUE) << 32) | w);
+    store64(cb + H265CB_BITS, load64(cb + H265CB_BITS) + 32);
+    return 0;
+}
+
+# 9.3.2.6: the engine initialized at byte `at` of its data. DR_OK, or H265_ERR_BAD_DATA for an ivlOffset of 510 or 511:
+# it is 0 then, for an ivlOffset not below ivlCurrRange would let h265_cabac_bypass_n give more bins than it was asked.
+fn h265_cabac_start(cb, at): i64 {
+    store64(cb + H265CB_AT, load64(cb + H265CB_BASE) + at);
+    store64(cb + H265CB_VALUE, 0);
+    store64(cb + H265CB_BITS, 0 - 9);
+    store64(cb + H265CB_RANGE, 510);
+    h265_cabac_refill(cb);
+    #ifdef H265_TRACE_BINS
+    dr_tr_word(2 << 28);
+    #endif
+    if ((load64(cb + H265CB_VALUE) >> 23) >= 510) {
+        store64(cb + H265CB_VALUE, 0);
+        return H265_ERR_BAD_DATA;
+    }
+    return DR_OK;
+}
+
+# The bits of the data read so far: the ones that made ivlOffset, and no more
+fn h265_cabac_pos(cb): i64 {
+    return ((load64(cb + H265CB_AT) - load64(cb + H265CB_BASE)) << 3) - load64(cb + H265CB_BITS);
+}
+# 1 once a bin was read behind the end of the data
+fn h265_cabac_over(cb): i64 {
+    return h265_cabac_pos(cb) > ((load64(cb + H265CB_END) - load64(cb + H265CB_BASE)) << 3);
+}
+
+# DecodeDecision (9.3.4.3.2) with context variable c, its state moved on
+fn h265_cabac_bin(cb, c): i64 {
+    var p = cb + H265CB_CTX + c;
+    var s = load8(p);
+    var e = load64(H265_CABAC_T + (s << 3));
+    var range = load64(cb + H265CB_RANGE);
+    var n = load64(cb + H265CB_BITS);
+    var v = load64(cb + H265CB_VALUE);
+    var bin = s & 1;
+    var lps = (e >> ((range >> 3) & 24)) & 255;   # (9-64), (9-65)
+    #ifdef H265_TRACE_BINS
+    var before = range;
+    #endif
+    range = range - lps;
+    var cut = range << n;
+    if (v < cut) {
+        store8(p, (e >> 32) & 255);
+        #ifdef H265_TRACE_BINS
+        dr_tr_word((1 << 28) | (c << 19) | (before << 10) | (range << 1) | bin);
+        #endif
+        if (range >= 256) {
+            store64(cb + H265CB_RANGE, range);
+            return bin;
+        }
+        range = range << 1;   # 256 or more less 128 at most: one bit is enough
+        n = n - 1;
+    } else {
+        store8(p, (e >> 40) & 255);
+        bin = 1 - bin;
+        #ifdef H265_TRACE_BINS
+        dr_tr_word((1 << 28) | (c << 19) | (before << 10) | (lps << 1) | bin);
+        #endif
+        store64(cb + H265CB_VALUE, v - cut);
+        var shift = load8(H265_CABAC_SHIFT + lps);
+        range = lps << shift;
+        n = n - shift;
+    }
+    store64(cb + H265CB_RANGE, range);
+    store64(cb + H265CB_BITS, n);
+    if (n < 16) { h265_cabac_refill(cb); }
+    return bin;
+}
+
+# DecodeBypass (9.3.4.3.4)
+fn h265_cabac_bypass(cb): i64 {
+    var n = load64(cb + H265CB_BITS) - 1;
+    var v = load64(cb + H265CB_VALUE);
+    var cut = load64(cb + H265CB_RANGE) << n;
+    var bin = 0;
+    if (v >= cut) {
+        store64(cb + H265CB_VALUE, v - cut);
+        bin = 1;
+    }
+    store64(cb + H265CB_BITS, n);
+    #ifdef H265_TRACE_BINS
+    dr_tr_word((3 << 28) | bin);
+    #endif
+    if (n < 16) { h265_cabac_refill(cb); }
+    return bin;
+}
+# n bins of it, 0 to 16, the first the highest: ivlOffset doubled and lessened n times is one division
+fn h265_cabac_bypass_n(cb, n): i64 {
+    var left = load64(cb + H265CB_BITS) - n;
+    var v = load64(cb + H265CB_VALUE);
+    var cut = load64(cb + H265CB_RANGE) << left;
+    var bins = v / cut;
+    store64(cb + H265CB_VALUE, v - (bins * cut));
+    store64(cb + H265CB_BITS, left);
+    #ifdef H265_TRACE_BINS
+    var i = n - 1;
+    while (i >= 0) {
+        dr_tr_word((3 << 28) | ((bins >> i) & 1));
+        i = i - 1;
+    }
+    #endif
+    if (left < 16) { h265_cabac_refill(cb); }
+    return bins;
+}
+
+# DecodeTerminate (9.3.4.3.5). After a 1 the engine is done: h265_cabac_finish.
+fn h265_cabac_terminate(cb): i64 {
+    var range = load64(cb + H265CB_RANGE) - 2;
+    var n = load64(cb + H265CB_BITS);
+    if (load64(cb + H265CB_VALUE) >= (range << n)) {
+        #ifdef H265_TRACE_BINS
+        dr_tr_word((1 << 28) | (H265CTX_COUNT << 19) | ((range + 2) << 10) | (2 << 1) | 1);
+        #endif
+        return 1;
+    }
+    #ifdef H265_TRACE_BINS
+    dr_tr_word((1 << 28) | (H265CTX_COUNT << 19) | ((range + 2) << 10) | (range << 1));
+    #endif
+    if (range < 256) {
+        range = range << 1;
+        n = n - 1;
+    }
+    store64(cb + H265CB_RANGE, range);
+    store64(cb + H265CB_BITS, n);
+    if (n < 16) { h265_cabac_refill(cb); }
+    return 0;
+}
+
+# Behind a terminating bin of 1 the last bit read is a 1, rbsp_stop_one_bit, alignment_bit_equal_to_one or the one in
+# front of PCM samples (9.3.4.3.5), and zeros follow it to the end of its byte. The byte behind that at *out. DR_OK;
+# DR_ERR_TRUNCATED when the bins came from behind the end of the data; H265_ERR_BAD_DATA for other bits.
+fn h265_cabac_finish(cb, out): i64 {
+    if (h265_cabac_over(cb) != 0) { return DR_ERR_TRUNCATED; }
+    var last = h265_cabac_pos(cb) - 1;
+    var at = last >> 3;
+    var rest = 8 - (last & 7);   # the bits of its byte from the last one read on
+    store64(out, at + 1);
+    if ((load8(load64(cb + H265CB_BASE) + at) & ((1 << rest) - 1)) != (1 << (rest - 1))) { return H265_ERR_BAD_DATA; }
+    return DR_OK;
+}

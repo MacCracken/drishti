@@ -1,0 +1,469 @@
+# tests/h265_cu.tcyr — H.265's slice segment data (src/h265_cu.cyr, src/h265_residual.cyr, 0.10.1): what the coding tree
+# units of I slices come to, their SAO, coding units, transform units and levels; tiles, wavefronts and dependent
+# segments; and what is refused. The parser is compiled here as a decoder in use has it, without H265_TRACE_BINS; its
+# bins are tests/h265_cabac.tcyr's.
+#
+# Known answers from outside: small random streams and what they say, by a port of 7.3.8, 7.4.9 and 9.3 written from the
+# standard's text (scripts/refs/h265_data_ref.py), which HM confirms on those streams and on every I slice of the
+# conformance streams. The faulty data are the port's too: it wrote each with one thing the standard forbids, and finds
+# it.
+include "src/main.cyr"
+include "tests/h265/words.cyr"
+include "tests/h265/run.cyr"
+include "tests/h265/streams.cyr"
+
+var Streams = 0;
+var Merged = 0;
+var Fullest = 0;      # the most levels a stream's last CTU has
+var Small = 0;        # streams of one segment and few bytes, copied: what the damage is done to
+var N_Small = 0;
+enum CuConst { SMALL_ROOM = 1024; SMALL_MOST = 32; }
+
+# a CTB's SAO taken from another is that one's
+fn merges_hold(d): i64 {
+    var i = 0;
+    var ok = 1;
+    while (i < load64(d + H265SD_N)) {
+        var o = load64(d + H265SD_SAO) + (i * H265SAO_SIZE);
+        var m = load8(o + H265SAO_MERGE);
+        if (m != 0) {
+            Merged = Merged | m;
+            var from = o - H265SAO_SIZE;
+            if (m == 2) { from = o - (load64(d + H265SD_WC) * H265SAO_SIZE); }
+            var b = 0;
+            while (b < H265SAO_SIZE) {
+                if ((b != H265SAO_MERGE) && (load8(o + b) != load8(from + b))) { ok = 0; }
+                b = b + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn kat_stream(seed, bins, values): i64 {
+    var e = run_stream(0 - 1);
+    if ((e != DR_OK) || (run_sum() != values)) {
+        assert_eq(e, DR_OK, "a random stream parses");
+        assert_eq(run_sum(), values, "and its values are those it was written with");
+        assert_eq(seed, 0 - 1, "(the stream's seed)");
+    }
+    var d = R_Sd;
+    var n = load64(d + H265SD_N);
+    if ((load64(d + H265SD_DONE) != n) || (load64(d + H265SD_NEXT) != n) || (merges_hold(d) == 0)) {
+        assert_eq(seed, 0 - 1, "every CTB is read, and merged SAO is its neighbour's (else: the stream's seed)");
+    }
+    if ((N_Small < SMALL_MOST) && (R_Len < 220) && (load64(R_Prev + H265SH_FIRST) != 0)) {
+        var p = Small + (N_Small * SMALL_ROOM);
+        store64(p, R_Len);
+        dr_copy(p + 8, R_Buf, R_Len);
+        N_Small = N_Small + 1;
+    }
+    if (load64(d + H265SD_NLEVEL) > Fullest) { Fullest = load64(d + H265SD_NLEVEL); }
+    Streams = Streams + 1;
+    R_Len = 0;
+    return 0;
+}
+fn take(k): i64 {   # small stream k is R_Buf's
+    var p = Small + (k * SMALL_ROOM);
+    R_Len = load64(p);
+    dr_copy(R_Buf, p + 8, R_Len);
+    return 0;
+}
+
+# ---- Damage ----
+# one segment's data, rbsp[ 0..n ): its result, and *ok 0 when a record is not sound
+fn data_again(rbsp, n, ok): i64 {
+    var e = h265_sd_begin(R_Sd, R_Act, R_Prev, rbsp, n);
+    while ((e == DR_OK) && (load64(R_Sd + H265SD_ENDED) == 0)) {
+        e = h265_sd_ctu(R_Sd);
+        if (h265w_sound(R_Sd) == 0) { store64(ok, 0); }
+    }
+    return e;
+}
+fn test_damage(): i64 {
+    var k = 0;
+    var cuts = 0;
+    var flips = 0;
+    var past = 0;
+    var copy = alloc(SMALL_ROOM);
+    while (k < N_Small) {
+        take(k);
+        assert_eq(run_stream(0), DR_OK, "a small stream up to its data");
+        var from = load64(R_Prev + H265SH_DATA);
+        # cut short anywhere, it is an error: no CTU before the cut says that it is the last
+        var ok = 1;
+        var bad = 0;
+        var n = from;
+        while (n < R_Size) {
+            var exact = dr_alloc(n);   # (the guard stands behind its last byte)
+            dr_copy(exact, R_Rbsp, n);
+            var e = data_again(exact, n, &ok);
+            if ((e != DR_ERR_TRUNCATED) && (e != H265_ERR_BAD_DATA)) { bad = bad + 1; }
+            if (h265_sd_ctu(R_Sd) != e) { bad = bad + 1; }   # (and it stays)
+            cuts = cuts + 1;
+            n = n + 1;
+        }
+        assert_eq(bad, 0, "data cut short are refused, wherever");
+        # every bit turned, one at a time: whatever the data say then, the records are sound and the end is one of these
+        bad = 0;
+        n = from * 8;
+        while (n < (R_Size * 8)) {
+            dr_copy(copy, R_Rbsp, R_Size);
+            store8(copy + (n >> 3), load8(copy + (n >> 3)) ^ (128 >> (n & 7)));
+            var f = data_again(copy, R_Size, &ok);
+            if ((f != DR_OK) && (f != DR_ERR_TRUNCATED) && (f != H265_ERR_BAD_DATA)) { bad = bad + 1; }
+            flips = flips + 1;
+            n = n + 1;
+        }
+        assert_eq(bad, 0, "a bit turned is another picture or an error");
+        assert_eq(ok, 1, "and every CTU's records are sound");
+        # what stands behind the end: zeros are cabac_zero_words, anything else is no end
+        dr_fill(copy, 0, SMALL_ROOM);
+        dr_copy(copy, R_Rbsp, R_Size);
+        assert_eq(data_again(copy, R_Size + 7, &ok), DR_OK, "zeros behind the end are nothing");
+        store8(copy + R_Size + 6, 1);
+        assert_eq(data_again(copy, R_Size + 7, &ok), H265_ERR_BAD_DATA, "a bit of 1 is something");
+        store8(copy + R_Size + 6, 0);
+        store8(copy + R_Size + 5, 1);
+        assert_eq(data_again(copy, R_Size + 7, &ok), H265_ERR_BAD_DATA, "wherever it is");
+        store8(copy + R_Size + 5, 0);
+        store8(copy + R_Size + 6, 1);
+        assert_eq(data_again(copy, R_Size + 6, &ok), DR_OK, "unless it is behind the data");
+        k = k + 1;
+    }
+    assert(cuts > 1000, "many cuts");
+    assert(flips > 8000, "and more turned bits");
+    assert_eq(dr_alloc_guard_check(&past), 0, "nothing behind any block, of the parser's record and tables too");
+    dr_alloc_set_guard(0);
+    R_Len = 0;
+    return 0;
+}
+
+# ---- The faulty data ----
+fn bad_sps(): i64 {
+    h265_ps_store_clear(R_Store);
+    assert_eq(h265_ps_store_add_sps(R_Store, R_Buf, R_Len), DR_OK, "the picture's SPS");
+    R_Len = 0;
+    return 0;
+}
+fn bad_pps(): i64 {
+    assert_eq(h265_ps_store_add_pps(R_Store, R_Buf, R_Len), DR_OK, "its PPS");
+    assert_eq(h265_act_begin(R_Act, R_Store, 0), DR_OK, "the two together");
+    R_Len = 0;
+    return 0;
+}
+fn bad_run(addr, slice_addr, dependent): i64 {
+    dr_fill(R_Sh, 0, H265SH_SIZE);
+    if ((addr == 0) || (slice_addr == addr)) {   # (one that begins inside the picture is told that the picture begins,
+        # but for its place)
+        store64(R_Sh + H265SH_FIRST, 1);
+    }
+    store64(R_Sh + H265SH_ADDR, addr);
+    store64(R_Sh + H265SH_SLICE_ADDR, slice_addr);
+    store64(R_Sh + H265SH_DEPENDENT, dependent);
+    store64(R_Sh + H265SH_TYPE, H265_SLICE_I);
+    store64(R_Sh + H265SH_QP, 26);
+    R_Prev = R_Sh;
+    var ok = 1;
+    var e = data_again(R_Buf, R_Len, &ok);
+    assert_eq(ok, 1, "sound records");
+    R_Len = 0;
+    return e;
+}
+fn bad_before(): i64 { assert_eq(bad_run(0, 0, 0), DR_OK, "the segment before"); return 0; }
+fn bad_data(addr, slice_addr, dependent, what: cstring): i64 {
+    assert_eq(bad_run(addr, slice_addr, dependent), H265_ERR_BAD_DATA, what);
+    return 0;
+}
+fn test_faulty(): i64 {
+    # delta low: seed 5, CuQpDeltaVal -27
+    hx_add("01040800000090000000000078a020845fd3932820");
+    bad_sps();
+    hx_add("c17287860189");
+    bad_pps();
+    hx_add("193e223d4300");
+    bad_data(0, 0, 0, "delta low");
+    # delta high: seed 5, CuQpDeltaVal 26
+    hx_add("01040800000090000000000078a020845fd3932820");
+    bad_sps();
+    hx_add("c17287860189");
+    bad_pps();
+    hx_add("193e1d694300");
+    bad_data(0, 0, 0, "delta high");
+    # delta low, 10 bits: seed 7, CuQpDeltaVal -33
+    hx_add("01040800000090000000000078a05224d7ebb282");
+    bad_sps();
+    hx_add("e17b16100024");
+    bad_pps();
+    hx_add("1e356fa91f90");
+    bad_data(0, 0, 0, "delta low, 10 bits");
+    # delta high, 10 bits: seed 7, CuQpDeltaVal 32
+    hx_add("01040800000090000000000078a05224d7ebb282");
+    bad_sps();
+    hx_add("e17b16100024");
+    bad_pps();
+    hx_add("1e356e279f90");
+    bad_data(0, 0, 0, "delta high, 10 bits");
+    # delta far: seed 5, CuQpDeltaVal 1000
+    hx_add("01040800000090000000000078a020845fd3932820");
+    bad_sps();
+    hx_add("c17287860189");
+    bad_pps();
+    hx_add("193e6e4dbe50c0");
+    bad_data(0, 0, 0, "delta far");
+    # level high: seed 140, TransCoeffLevel 32768
+    hx_add("01040800000090000000000078a0520c5febb1365c10");
+    bad_sps();
+    hx_add("c161d81714135848");
+    bad_pps();
+    hx_add("916060ffe83e2b4b00");
+    bad_data(0, 0, 0, "level high");
+    # level low: seed 217, TransCoeffLevel -32769
+    hx_add("01040800000090000000000078a088935fabcda349");
+    bad_sps();
+    hx_add("c17c15122448");
+    bad_pps();
+    hx_add("2916fffff61f6abaf8");
+    bad_data(0, 0, 0, "level low");
+    # level far: seed 140, TransCoeffLevel 8388611
+    hx_add("01040800000090000000000078a0520c5febb1365c10");
+    bad_sps();
+    hx_add("c161d81714135848");
+    bad_pps();
+    hx_add("916060ffffe83fff484b00");
+    bad_data(0, 0, 0, "level far");
+    # pcm alignment: seed 88, alignment
+    hx_add("01040800000090000000000078a120a5feae844a9040");
+    bad_sps();
+    hx_add("c1741708855448");
+    bad_pps();
+    hx_add("67fff13d46e8fbffeafeafffd5fc0bcbbbfcb3b3316c9fa34204385ceffe13d1d4424b13ebfdaddd5cfffdafe2435163a4e4");
+    hx_add("3d05e47941c1ebbf23452c8cfd5c3d38a8e400294c341b2b0e69a0572f0b0e43c65431fafe84281200");
+    bad_data(0, 0, 0, "pcm alignment");
+    # subset: seed 197, end_of_subset_one_bit
+    hx_add("01040800000090000000000078a088297fabca48");
+    bad_sps();
+    hx_add("e17e9182b609");
+    bad_pps();
+    hx_add("69467ca8");
+    bad_data(0, 0, 0, "subset");
+    # no end: seed 126, no end of the segment
+    hx_add("01040800000090000000000078a02080813fc927371741");
+    bad_sps();
+    hx_add("c161eb080546a412");
+    bad_pps();
+    hx_add("abb7e09d8dded6b63b36f120d0");
+    bad_data(0, 0, 0, "no end");
+    # row of a segment: seed 164, a segment goes on into another row of CTBs
+    hx_add("01040800000090000000000078a0208217faaa2920");
+    bad_sps();
+    hx_add("e078150a06b448");
+    bad_pps();
+    hx_add("bf8cc47077d62f951e72259bd0ab5f6a5136ff9ea276d98cc1dbcbc4e6a21cfddeb42f4ed845e7e5b510c0e75d8ffda7d0d4");
+    hx_add("e581b0627ff85f5b7645b3640dcfa5ebbe");
+    bad_before();
+    hx_add("f45cdff1be8ac0451052");
+    bad_data(1, 0, 1, "row of a segment");
+    # row of a slice: seed 113, a slice goes on into another row of CTBs
+    hx_add("01040800000090000000000078a0208215fd57147541");
+    bad_sps();
+    hx_add("e17b1c24358240");
+    bad_pps();
+    hx_add("8201f86bf2bf125010b3b6");
+    bad_data(1, 1, 0, "row of a slice");
+    return 0;
+}
+
+# ---- Segments, and what may follow what ----
+var Hold = 0;     # the second segment's H265Sh, its RBSP and size
+var Hold_Rb = 0;
+var Hold_N = 0;
+fn hold(): i64 {
+    dr_copy(Hold, R_Prev, H265SH_SIZE);
+    Hold_Rb = R_Rbsp;
+    Hold_N = R_Size;
+    return 0;
+}
+fn again(sh, rb, n): i64 {
+    var ok = 1;
+    var keep = R_Prev;
+    R_Prev = sh;
+    var e = data_again(rb, n, &ok);
+    R_Prev = keep;
+    return e;
+}
+fn test_segments(): i64 {
+    Hold = alloc(H265SH_SIZE);
+    var d = R_Sd;
+    var ok = 1;
+    # two segments, the second its own slice
+    # (h265_data_ref.py: small stream of seed 87)
+    hx_add("0000000140010c01ffff040800000300900000030000030078f02400000001420101040800000300900000030000030078a0");
+    hx_add("42117f55c208000000014401c17051c00480000000012601af09d02da771f8abeb80000000012601360d608c065bbfc25fff");
+    hx_add("e0");
+    assert_eq(run_stream(1), DR_OK, "a picture of several slices, up to the second's data");
+    hold();
+    assert_eq(load64(Hold + H265SH_DEPENDENT), 0, "which is not dependent");
+    var before = load64(d + H265SD_DONE);
+    assert_eq(before, load64(d + H265SD_NEXT), "the first one's CTBs are read");
+    assert_eq(again(Hold, Hold_Rb, Hold_N), DR_OK, "the second's data");
+    assert(load64(d + H265SD_DONE) > before, "and its CTBs");
+    var done = load64(d + H265SD_DONE);
+    assert_eq(again(Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "a segment sent twice begins inside what was read");
+    assert_eq(load64(d + H265SD_DONE), done, "and nothing of it is");
+    assert_eq(h265_sd_ctu(d), H265_ERR_BAD_DATA, "nor when asked again");
+    # the first one lost: a slice of its own is read, and the count says that not all is there
+    assert_eq(run_stream(0), DR_OK, "the same up to the first");
+    var first = R_Prev;
+    assert_eq(h265_sd_begin(d, R_Act, first, R_Rbsp, R_Size), DR_OK, "the first begins the picture");
+    assert_eq(again(Hold, Hold_Rb, Hold_N), DR_OK, "and the second is read though nothing was of the first");
+    assert_eq(load64(d + H265SD_DONE), done - before, "its own CTBs");
+    assert_eq(load64(d + H265SD_NEXT), done, "behind those that were left out");
+    assert_eq(load32(load64(d + H265SD_SLICE)), 4294967295, "which are in no slice");
+    # a P slice, which is not read yet, may still begin a picture
+    store64(first + H265SH_TYPE, H265_SLICE_P);
+    assert_eq(h265_sd_begin(d, R_Act, first, R_Rbsp, R_Size), DR_ERR_UNSUPPORTED, "a P slice is not read (0.10.3)");
+    assert_eq(load64(d + H265SD_DONE) + load64(d + H265SD_NEXT), 0, "but the picture has begun");
+    assert_eq(h265_sd_ctu(d), DR_ERR_UNSUPPORTED, "and its CTUs are not there");
+    store64(first + H265SH_TYPE, H265_SLICE_I);
+    assert_eq(again(Hold, Hold_Rb, Hold_N), DR_OK, "an I slice behind it is read");
+    assert_eq(h265_sd_ctu(d), DR_ERR_BOUNDS, "no CTU behind a segment's last");
+    # a picture of another size than the one that began: another count of CTBs, or the same in rows of another length
+    var w = load64(R_Act + H265ACT_W);
+    var h = load64(R_Act + H265ACT_H);
+    assert_eq(h265_sd_begin(d, R_Act, first, R_Rbsp, R_Size), DR_OK, "a picture begins once more");
+    store64(d + H265SD_N, (w * h) + 1);
+    assert_eq(h265_sd_begin(d, R_Act, Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "no segment of one with other CTBs");
+    store64(d + H265SD_N, w * h);
+    store64(d + H265SD_WC, w + 1);
+    assert_eq(h265_sd_begin(d, R_Act, Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "nor of one with other rows");
+    store64(d + H265SD_WC, w);
+    assert_eq(h265_sd_begin(d, R_Act, Hold, Hold_Rb, Hold_N), DR_OK, "but of the one that began");
+    # the CTBs of a picture that begins are in no slice, all of them, whatever the last picture left
+    assert_eq(run_stream(0), DR_OK, "the same up to the first");
+    assert_eq(h265_sd_begin(d, R_Act, R_Prev, R_Rbsp, R_Size), DR_OK, "a picture begins");
+    var i = 0;
+    var none = 1;
+    while (i < (w * h)) {
+        none = none && (load32(load64(d + H265SD_SLICE) + (i * 4)) == 4294967295);
+        i = i + 1;
+    }
+    assert(none, "with no CTB in any slice");
+    R_Len = 0;
+    # two segments, the second dependent
+    # (seed 291)
+    hx_add("0000000140010c01ffff040800000300900000030000030078f02400000001420101040800000300900000030000030078a0");
+    hx_add("42113fd6b092000000014401e1731a385090000000012601af8098e3558aa2922b3f436c2d480000000126013ea59b67308b");
+    hx_add("9960");
+    assert_eq(run_stream(1), DR_OK, "a picture of several segments, up to the second's data");
+    hold();
+    assert_eq(load64(Hold + H265SH_DEPENDENT), 1, "which is dependent");
+    assert_eq(again(Hold, Hold_Rb, Hold_N), DR_OK, "it is read behind the first");
+    assert_eq(run_stream(0), DR_OK, "the same up to the first");
+    assert_eq(h265_sd_begin(d, R_Act, R_Prev, R_Rbsp, R_Size), DR_OK, "the first begins");
+    assert_eq(again(Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "and is not read: the second has nothing to go on from");
+    assert_eq(data_again(R_Rbsp, R_Size, &ok), DR_OK, "the first read");
+    store64(d + H265SD_NEXT, load64(d + H265SD_NEXT) - 1);
+    assert_eq(again(Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "a CTB missing between the two");
+    assert_eq(data_again(R_Rbsp, load64(R_Prev + H265SH_DATA) + 1, &ok) != DR_OK, 1, "the first cut short");
+    assert_eq(again(Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "nor behind one that failed");
+    var longer = alloc(R_Size + 2);   # the first with something behind its end: all its CTBs, and an error
+    dr_copy(longer, R_Rbsp, R_Size);
+    store8(longer + R_Size, 0);
+    store8(longer + R_Size + 1, 1);
+    assert_eq(data_again(longer, R_Size + 2, &ok), H265_ERR_BAD_DATA, "the first with a byte too many");
+    var second = h265_act_ts(R_Act, load64(Hold + H265SH_ADDR));
+    assert_eq(load64(d + H265SD_NEXT), second, "though the second's place is next");
+    assert_eq(again(Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "nor behind one that failed at its end");
+    assert_eq(data_again(R_Rbsp, R_Size, &ok), DR_OK, "the first read once more");
+    assert_eq(again(Hold, Hold_Rb, Hold_N), DR_OK, "and the second");
+    R_Len = 0;
+    return 0;
+}
+
+# ---- Memory ----
+fn oom_op(arg): i64 {
+    var d = h265_sd_new();
+    if (d == 0) { return DR_ERR_OOM; }
+    return h265_sd_begin(d, R_Act, R_Prev, R_Rbsp, R_Size);
+}
+fn test_memory(): i64 {
+    take(0);
+    assert_eq(run_stream(0), DR_OK, "a small stream up to its data");
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "every allocation failed is DR_ERR_OOM");
+    assert(n >= 8, "the record, its arrays, the engine and the picture's grids");
+    # a picture that could not begin is none: its next segment does not run over grids that are too small
+    var d = h265_sd_new();
+    assert_eq(h265_sd_ctu(d), DR_ERR_BOUNDS, "a new record has no segment");
+    dr_alloc_fail_at(1);
+    assert_eq(h265_sd_begin(d, R_Act, R_Prev, R_Rbsp, R_Size), DR_ERR_OOM, "no memory for the picture's grids");
+    dr_alloc_fail_at(0);
+    store64(R_Prev + H265SH_FIRST, 0);
+    assert_eq(h265_sd_begin(d, R_Act, R_Prev, R_Rbsp, R_Size), H265_ERR_BAD_DATA, "and no picture");
+    store64(R_Prev + H265SH_FIRST, 1);
+    # kept wherever it is made and grows: the picture's grids are taken inside a frame's arena, which is then rewound
+    var arena = dr_arena_new(65536);
+    dr_alloc_scope(arena);
+    assert_eq(h265_sd_begin(d, R_Act, R_Prev, R_Rbsp, R_Size), DR_OK, "a picture begun inside an arena's scope");
+    dr_arena_reset(arena);
+    dr_fill(dr_alloc(32768), 0x5A, 32768);
+    dr_alloc_scope(0);
+    H265w_Len = 0;
+    var e = DR_OK;
+    while ((e == DR_OK) && (load64(d + H265SD_ENDED) == 0)) {
+        var rs = (load64(d + H265SD_Y) * load64(d + H265SD_WC)) + load64(d + H265SD_X);
+        e = h265_sd_ctu(d);
+        h265w_values(d, rs);
+    }
+    assert_eq(e, DR_OK, "is read when the arena is used again");
+    var x = run_sum();
+    H265w_Len = 0;
+    assert_eq(h265w_segment(R_Sd, R_Act, R_Prev, R_Rbsp, R_Size, 0, 0), DR_OK, "as by another record");
+    assert_eq(x, run_sum(), "to the same values");
+    var used = alloc_used();
+    assert_eq(h265_sd_begin(d, R_Act, R_Prev, R_Rbsp, R_Size), DR_OK, "a second picture of its size");
+    assert_eq(alloc_used(), used, "takes no memory");
+    # a record made where a caller sends alloc() to an allocator of its own grows there
+    var al = arena_allocator_growable(65536);
+    alloc_push(al);
+    var there = h265_sd_new();
+    alloc_pop();
+    used = alloc_used();
+    assert_eq(h265_sd_begin(there, R_Act, R_Prev, R_Rbsp, R_Size), DR_OK, "a record made elsewhere");
+    assert_eq(alloc_used(), used, "takes nothing of the global heap");
+    R_Len = 0;
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    assert_eq(dr_tr_enable(4096, 16), DR_OK, "a trace, which stays empty");
+    DR_TR_ON = 0;
+    dr_alloc_set_guard(1);   # from the first block on, to the end of the damage
+    dr_alloc_fail_at(1);
+    assert_eq(h265_sd_new(), 0, "no record without the tables there is no memory for");
+    dr_alloc_fail_at(0);
+    run_init();
+    Small = alloc(SMALL_ROOM * SMALL_MOST);
+    test_group("the values of small random streams");
+    var n = streams_all();
+    assert_eq(Streams, n, "all of the streams were there");
+    assert_eq(Merged, 3, "SAO taken from the left and from above among them");
+    assert_eq(N_Small, SMALL_MOST, "and small ones to damage");
+    assert_eq(Fullest, H265SD_MOST_LEVELS, "and a CTU with all the levels one can have");
+    test_group("damaged data");
+    test_damage();
+    test_group("what the standard forbids, one thing at a time");
+    test_faulty();
+    test_group("segments behind each other");
+    test_segments();
+    test_group("memory");
+    test_memory();
+    var r = assert_summary();
+    if (r > 100) { return 100; }
+    return r;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

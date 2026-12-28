@@ -1,0 +1,328 @@
+# tests/h265_cabac.tcyr — H.265's arithmetic decoder and context variables (src/h265_cabac.cyr, 0.10.1), every bin of it
+# seen: H265_TRACE_BINS is defined here, as it is for the gate's driver when that is held to HM's bins.
+#
+# Known answers from outside: the context variables' initial states at every SliceQpY and initType, and the bins of
+# small random streams, each with ivlCurrRange before and after it, by a port of clause 9.3 written from the standard's
+# text (scripts/refs/h265_data_ref.py), which HM confirms on those streams and on every I slice of the conformance
+# streams. The engine's edges are by hand: they are where its reading ahead ends.
+#define H265_TRACE_BINS
+include "src/main.cyr"
+include "tests/h265/words.cyr"
+include "tests/h265/run.cyr"
+include "tests/h265/streams.cyr"
+
+var Streams = 0;
+var Bad_Bins = 0;     # the seeds of streams whose bins are others, by the last of them
+fn kat_stream(seed, bins, values): i64 {
+    var e = run_stream(0 - 1);
+    if ((e != DR_OK) || (run_sum() != bins)) {
+        assert_eq(e, DR_OK, "a random stream parses");
+        assert_eq(run_sum(), bins, "and its bins and ranges are those it was written with");
+        Bad_Bins = seed;
+    }
+    Streams = Streams + 1;
+    R_Len = 0;
+    return 0;
+}
+
+fn kat_contexts(type, want): i64 {
+    var cb = h265_cabac_new();
+    var x = 7;
+    var qp = 0 - 12;
+    while (qp < 52) {
+        dr_fill(cb + H265CB_CTX, 0x5A, H265CB_BANK);
+        h265_cabac_contexts(cb, type, qp);
+        var c = 0;
+        while (c < H265CTX_COUNT) {
+            # (the I slices' type has no value for the others' elements, and one of part_mode's four)
+            var other = (c >= H265CTX_CU_SKIP_FLAG) && (c < H265CTX_PART_MODE);
+            other = other || ((c > H265CTX_PART_MODE) && (c < H265CTX_PREV_INTRA_LUMA_PRED_FLAG));
+            other = other || ((c >= H265CTX_RQT_ROOT_CBF) && (c < H265CTX_SPLIT_TRANSFORM_FLAG));
+            other = other || ((c >= H265CTX_ABS_MVD_GREATER0_FLAG) && (c < H265CTX_CU_QP_DELTA_ABS));
+            if ((type != 0) || (other == 0)) { x = mix(x, load8(cb + H265CB_CTX + c)); }
+            c = c + 1;
+        }
+        qp = qp + 1;
+    }
+    assert_eq(x, want, "the context variables of an initType at every SliceQpY");
+    return 0;
+}
+fn test_contexts(): i64 {
+    kat_contexts(0, 8747787811059287424);
+    kat_contexts(1, -6261397126486128515);
+    kat_contexts(2, -7159218863373278902);
+    var cb = h265_cabac_new();
+    h265_cabac_contexts(cb, 1, 0 - 40);
+    var low = dr_sum64(DR_SUM_START, cb + H265CB_CTX, H265CTX_COUNT);
+    h265_cabac_contexts(cb, 1, 0);
+    assert_eq(dr_sum64(DR_SUM_START, cb + H265CB_CTX, H265CTX_COUNT), low, "a QP below 0 counts as 0");
+    h265_cabac_contexts(cb, 1, 51);
+    var high = dr_sum64(DR_SUM_START, cb + H265CB_CTX, H265CTX_COUNT);
+    h265_cabac_contexts(cb, 1, 52);
+    assert_eq(dr_sum64(DR_SUM_START, cb + H265CB_CTX, H265CTX_COUNT), high, "and one above 51 as 51");
+    h265_cabac_contexts(cb, 1, 0);
+    # the stores
+    h265_cabac_store(cb, H265CB_WPP);
+    h265_cabac_contexts(cb, 2, 30);
+    var other = dr_sum64(DR_SUM_START, cb + H265CB_CTX, H265CTX_COUNT);
+    h265_cabac_store(cb, H265CB_DS);
+    h265_cabac_sync(cb, H265CB_WPP);
+    assert_eq(dr_sum64(DR_SUM_START, cb + H265CB_CTX, H265CTX_COUNT), low, "the wavefront's store gives back its own");
+    h265_cabac_sync(cb, H265CB_DS);
+    assert_eq(dr_sum64(DR_SUM_START, cb + H265CB_CTX, H265CTX_COUNT), other, "and the dependent segments' too");
+    return 0;
+}
+
+# 9.3.4.3 as it stands, a bit at a time, over a buffer: what the engine that reads ahead must equal
+var S_Range = 0;
+var S_Offset = 0;
+var S_Pos = 0;
+var S_Buf = 0;
+var S_Len = 0;
+fn slow_bit(): i64 {
+    var b = 0;
+    if ((S_Pos >> 3) < S_Len) { b = (load8(S_Buf + (S_Pos >> 3)) >> (7 - (S_Pos & 7))) & 1; }
+    S_Pos = S_Pos + 1;
+    return b;
+}
+fn slow_start(at): i64 {
+    S_Pos = at * 8;
+    S_Range = 510;
+    S_Offset = 0;
+    var i = 0;
+    while (i < 9) { S_Offset = (S_Offset << 1) | slow_bit(); i = i + 1; }
+    return 0;
+}
+fn slow_bypass(): i64 {
+    S_Offset = (S_Offset << 1) | slow_bit();
+    if (S_Offset < S_Range) { return 0; }
+    S_Offset = S_Offset - S_Range;
+    return 1;
+}
+fn slow_bypass_n(n): i64 {
+    var v = 0;
+    while (n > 0) { v = (v << 1) | slow_bypass(); n = n - 1; }
+    return v;
+}
+fn slow_terminate(): i64 {
+    if (S_Offset >= (S_Range - 2)) { return 1; }
+    S_Range = S_Range - 2;
+    while (S_Range < 256) { S_Range = S_Range << 1; S_Offset = (S_Offset << 1) | slow_bit(); }
+    return 0;
+}
+
+fn test_engine(): i64 {
+    var cb = h265_cabac_new();
+    var buf = alloc(64);
+    S_Buf = buf;
+    dr_tr_clear();
+    DR_TR_ON = 0;
+    # bypass bins one by one and several at once, terminating bins between them, over and behind the end of buffers of
+    # every length: the same bins, and the same place in the data
+    var len = 0;
+    var x = 12345;
+    while (len < 24) {
+        var i = 0;
+        while (i < 64) { x = (x * 1103515245) + 12345; store8(buf + i, (x >> 16) & 255); i = i + 1; }
+        store8(buf, load8(buf) & 127);   # (an ivlOffset below 510)
+        S_Len = len;
+        h265_cabac_data(cb, buf, len);
+        slow_start(0);
+        var same = h265_cabac_start(cb, 0) == DR_OK;
+        same = same && (h265_cabac_pos(cb) == 9) && (h265_cabac_over(cb) == (len < 2));
+        i = 0;
+        while (i < 60) {
+            var n = i % 17;
+            same = same && (h265_cabac_bypass_n(cb, n) == slow_bypass_n(n));
+            same = same && (h265_cabac_bypass(cb) == slow_bypass());
+            var end = slow_terminate();
+            same = same && (h265_cabac_terminate(cb) == end);
+            if (end != 0) { break; }
+            same = same && (load64(cb + H265CB_RANGE) == S_Range) && (h265_cabac_pos(cb) == S_Pos);
+            same = same && (load64(cb + H265CB_BITS) >= 16) && (load64(cb + H265CB_BITS) < 48);   # (16 may be asked
+            # for)
+            same = same && (h265_cabac_over(cb) == (S_Pos > (len * 8)));
+            i = i + 1;
+        }
+        assert(same, "the engine is 9.3.4.3's, whatever the length of its data");
+        len = len + 1;
+    }
+    # a terminating bin at every ivlCurrRange: 258 is the least that needs no renormalization behind it
+    var r = 256;
+    var ends = 1;
+    while (r <= 510) {
+        slow_start(0);
+        h265_cabac_start(cb, 0);
+        S_Range = r;
+        S_Offset = S_Offset & 127;
+        store64(cb + H265CB_RANGE, r);
+        store64(cb + H265CB_VALUE, load64(cb + H265CB_VALUE) & ((1 << (load64(cb + H265CB_BITS) + 7)) - 1));
+        ends = ends && (h265_cabac_terminate(cb) == slow_terminate());
+        ends = ends && (load64(cb + H265CB_RANGE) == S_Range) && (h265_cabac_pos(cb) == S_Pos);
+        ends = ends && (h265_cabac_bypass_n(cb, 7) == slow_bypass_n(7));
+        r = r + 1;
+    }
+    assert(ends, "a terminating bin of 0 at every range");
+    # one that takes the last of the 16 bits there must be: more are read at once
+    h265_cabac_start(cb, 0);
+    h265_cabac_bypass_n(cb, 7);
+    assert_eq(load64(cb + H265CB_BITS), 16, "sixteen bits are left");
+    store64(cb + H265CB_RANGE, 257);
+    store64(cb + H265CB_VALUE, 0);
+    assert_eq(h265_cabac_terminate(cb), 0, "a terminating bin that shifts by one");
+    assert_eq(load64(cb + H265CB_BITS), 47, "and 32 are read");
+    # an ivlOffset of 510 and 511, which no stream has: refused, and no bin of what follows is more than it can be
+    store8(buf, 255);
+    store8(buf + 1, 0);
+    h265_cabac_data(cb, buf, 8);
+    assert_eq(h265_cabac_start(cb, 0), H265_ERR_BAD_DATA, "an ivlOffset of 510 is refused");
+    assert_eq(h265_cabac_bypass_n(cb, 5) >> 5, 0, "and five bins are five");
+    store8(buf + 1, 128);
+    assert_eq(h265_cabac_start(cb, 0), H265_ERR_BAD_DATA, "511 too");
+    store8(buf, 254);
+    assert_eq(h265_cabac_start(cb, 0), DR_OK, "509 is one");
+    assert_eq(h265_cabac_start(cb, 1), DR_OK, "and another byte is where it is asked to begin");
+    assert_eq(h265_cabac_pos(cb), 17, "whose bits are counted from the data's first byte");
+    return 0;
+}
+
+# coeff_abs_level_remaining of every length of prefix and every Rice parameter (9.3.3.11), its bins put into the data as
+# they are: under an ivlCurrRange of 256 ivlOffset is a shift register, whose second bit is the next bypass bin
+# (9.3.4.3.6)
+var P_Buf = 0;
+var P_Pos = 0;
+fn put_bits(v, n): i64 {
+    while (n > 0) {
+        n = n - 1;
+        if (((v >> n) & 1) != 0) { store8(P_Buf + (P_Pos >> 3), load8(P_Buf + (P_Pos >> 3)) | (128 >> (P_Pos & 7))); }
+        P_Pos = P_Pos + 1;
+    }
+    return 0;
+}
+fn test_remaining(): i64 {
+    var cb = h265_cabac_new();
+    P_Buf = alloc(16);
+    var rice = 0;
+    while (rice < 5) {
+        var ones = 0;
+        var ok = 1;
+        while (ones < 24) {
+            var behind = rice;                # the bits behind the prefix, and the value they add to
+            var least = ones << rice;
+            if (ones > 3) {
+                behind = ones - 3 + rice;
+                least = 4 << rice;            # and EGk's own prefix, k = rice + 1 (9-13)
+                var i = 4;
+                while (i < ones) { least = least + (1 << (rice + 1 + i - 4)); i = i + 1; }
+            }
+            var low = 0;
+            while (low < 2) {                 # the bits behind the prefix all 0, and all 1
+                dr_fill(P_Buf, 0, 16);
+                P_Pos = 1;
+                put_bits((1 << (ones + 1)) - 2, ones + 1);
+                var rest = low * ((1 << behind) - 1);
+                put_bits(rest, behind);
+                h265_cabac_data(cb, P_Buf, 16);
+                h265_cabac_start(cb, 0);
+                store64(cb + H265CB_RANGE, 256);
+                var got = h265_remaining(cb, rice);
+                # 32767 more than a base level of 1 at least: a level of -32768 has that much, and none has more
+                if ((least + rest) <= 32767) {
+                    ok = ok && (got == (least + rest)) && (h265_cabac_pos(cb) == (P_Pos + 8));
+                } else {
+                    ok = ok && ((got < 0) || (got == (least + rest)));   # (the level's own limit sees to the rest)
+                    if (least > 32767) { ok = ok && (got == (0 - 1)); }
+                }
+                low = low + 1;
+            }
+            ones = ones + 1;
+        }
+        assert(ok, "coeff_abs_level_remaining of every prefix under a Rice parameter");
+        rice = rice + 1;
+    }
+    return 0;
+}
+
+# Behind a terminating 1: h265_cabac_finish with the engine's last bit at each bit of a byte
+fn test_finish(): i64 {
+    var cb = h265_cabac_new();
+    var buf = alloc(16);
+    var last = 8;
+    while (last < 24) {   # the last bit read is bit `last` of the data
+        dr_fill(buf, 0, 16);
+        store8(buf + (last >> 3), 128 >> (last & 7));
+        h265_cabac_data(cb, buf, (last >> 3) + 1);
+        h265_cabac_start(cb, 0);
+        while (h265_cabac_pos(cb) <= last) { h265_cabac_bypass(cb); }
+        var out = 0;
+        var ok = h265_cabac_finish(cb, &out) == DR_OK;
+        ok = ok && (out == ((last >> 3) + 1));
+        assert(ok, "a 1 and zeros to the byte's end");
+        if ((last & 7) != 7) {   # a bit behind it
+            store8(buf + (last >> 3), (128 >> (last & 7)) | 1);
+            assert_eq(h265_cabac_finish(cb, &out), H265_ERR_BAD_DATA, "no other bit behind the 1");
+        }
+        store8(buf + (last >> 3), 0);
+        assert_eq(h265_cabac_finish(cb, &out), H265_ERR_BAD_DATA, "nor a 0 in its place");
+        h265_cabac_data(cb, buf, last >> 3);
+        h265_cabac_start(cb, 0);
+        while (h265_cabac_pos(cb) <= last) { h265_cabac_bypass(cb); }
+        assert_eq(h265_cabac_finish(cb, &out), DR_ERR_TRUNCATED, "nor one behind the end of the data");
+        last = last + 1;
+    }
+    return 0;
+}
+
+# The tables, made once, by whoever comes first: each allocation failed, then none, and red zones behind them all
+fn test_tables(): i64 {
+    dr_alloc_set_guard(1);
+    var k = 1;
+    while (k <= 3) {
+        dr_alloc_fail_at(k);
+        assert_eq(h265_cabac_init(), DR_ERR_OOM, "a table there is no memory for");
+        dr_alloc_fail_at(k);
+        assert_eq(h265_cabac_new(), 0, "no engine without them");
+        k = k + 1;
+    }
+    dr_alloc_fail_at(4);
+    assert(h265_cabac_new() == 0, "nor without its own record");
+    dr_alloc_fail_at(0);
+    assert_eq(h265_cabac_init(), DR_OK, "the tables");
+    var past = 0;
+    assert_eq(dr_alloc_guard_check(&past), 0, "and nothing behind any of them");
+    var i = 1;
+    var ok = 1;
+    while (i < 256) {   # by ivlLpsRange, what brings it to 256 or more
+        var n = load8(H265_CABAC_SHIFT + i);
+        ok = ok && ((i << n) >= 256) && ((i << n) < 512);
+        i = i + 1;
+    }
+    assert(ok, "the renormalization of every range");
+    dr_alloc_set_guard(0);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_group("the tables");
+    test_tables();
+    assert_eq(dr_tr_enable(1048576, 16), DR_OK, "a trace");
+    DR_TR_ON = 0;
+    run_init();
+    R_Bins = 1;
+    test_group("the context variables");
+    test_contexts();
+    test_group("the engine");
+    test_engine();
+    test_finish();
+    test_remaining();
+    test_group("every bin of small random streams");
+    var n = streams_all();
+    assert_eq(Streams, n, "all of the streams were there");
+    assert_eq(Bad_Bins, 0, "and each has the bins it was written with (else: the last one's seed)");
+    var r = assert_summary();
+    if (r > 100) { return 100; }
+    return r;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

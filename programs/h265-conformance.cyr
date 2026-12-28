@@ -8,19 +8,27 @@
 #                                 unit that did not parse. Behind a picture's first segment what 8.3.1 and 8.3.2 make
 #                                 of it, as order counts (h265c_picture), behind a P or B slice's its lists
 #                                 (h265c_lists); "# refused WHY" behind a segment drishti will not decode
-#   stdout: a SUMMARY line, last: "SUMMARY nals=N vps=N sps=N pps=N slices=N hashes=N errors=N". Exit 0 when the trace
-#   is whole.
+#   OUT  build/h265-data.bin      of each segment of an I slice of a picture that is decoded, what its data say, in the
+#                                 words of HM's slice data trace (scripts/refs/h265_hm.py): PicOrderCntVal and the
+#                                 segment's address, then the values, SAO, transform blocks and coding units, out of the
+#                                 records src/h265_cu.cyr leaves (tests/h265/words.cyr). "# error" stands behind the
+#                                 unit in the trace when they do not parse
+#   stdout: a SUMMARY line, last: "SUMMARY nals=N vps=N sps=N pps=N slices=N hashes=N ctus=N errors=N". Exit 0 when the
+#   trace is whole.
 #
-# It parses every parameter set, slice segment header and picture hash of the stream and carries on past a unit that
-# fails: it checks the parsers.
+# It parses every parameter set, slice segment header and picture hash of the stream, the data of its I slices, and
+# carries on past a unit that fails: it checks the parsers.
 #
 # Build: cyrius build programs/h265-conformance.cyr build/drishti-h265-conformance
+# And with every bin in build/h265-data.bin, those of HM_DATA, where the values are above, and no trace of the headers:
+#        cyrius build -D H265_TRACE_BINS programs/h265-conformance.cyr build/drishti-h265-bins
 
 include "src/main.cyr"
+include "tests/h265/words.cyr"
 
 enum H265ConfConst {
     H265C_MAX_INPUT = 268435456;   # 256 MiB: the largest stream of HEVC_v1 is 10 MB
-    H265C_FLUSH     = 1048576;     # the trace is written out once it holds this many bytes
+    H265C_FLUSH     = 1048576;     # the trace is written out once it holds this many bytes, and so are the words
 }
 
 var H265c_Units = 0;
@@ -37,6 +45,10 @@ var H265c_Dpb = 0;
 var H265c_Sh = 0;      # two H265Sh, taken in turns
 var H265c_Turn = 0;
 var H265c_Prev = 0;    # the segment before in the same picture, 0 for none
+var H265c_Sd = 0;
+var H265c_Ctus = 0;
+var H265c_Fd = 0;      # the trace's file, and the words'
+var H265c_Data = 0;
 
 fn h265c_say(s): i64 { return print(s, strlen(s)); }
 fn h265c_field(name, n): i64 {
@@ -124,6 +136,39 @@ fn h265c_lists(sh): i64 {   # "# lists l0 R.. l1 R.."
     return 0;
 }
 
+# the words so far to their file, when there are many; 0 when they could not be written
+fn h265c_words(): i64 { return h265c_words_out(H265C_FLUSH); }
+fn h265c_words_out(least): i64 {
+    if (H265w_Len < least) { return 1; }
+    var at = 0;
+    while (at < H265w_Len) {
+        var w = file_write(H265c_Data, H265w_Buf + at, H265w_Len - at);
+        if (w <= 0) { return 0; }
+        at = at + w;
+    }
+    H265w_Len = 0;
+    return 1;
+}
+# the data of an I slice's segment; DR_OK, or why they do not parse
+fn h265c_data(sh, rb, n): i64 {
+    h265w_word(0 - 1);
+    h265w_word(load64(h265_dpb_pic(H265c_Dpb, load64(H265c_Dpb + H265DPB_CUR)) + H265PIC_POC));
+    h265w_word(load64(sh + H265SH_ADDR));
+    h265w_word(H265_SLICE_I);
+    var on = DR_TR_ON;
+    var from = load64(H265c_Sd + H265SD_DONE);
+    var bins = 0;
+    #ifdef H265_TRACE_BINS
+    bins = 1;
+    #endif
+    if (bins == 0) { h265c_flush(H265c_Fd, 1); }   # (the words' maker empties the trace)
+    var e = h265w_segment(H265c_Sd, H265c_Act, sh, rb, n, bins, &h265c_words);
+    DR_TR_ON = on;
+    if (load64(sh + H265SH_FIRST) != 0) { from = 0; }
+    H265c_Ctus = H265c_Ctus + load64(H265c_Sd + H265SD_DONE) - from;
+    return e;
+}
+
 # a slice segment; the one before it in its picture is kept, for the segments that build on it
 fn h265c_slice(rb, n, type, tid): i64 {
     H265c_Slices = H265c_Slices + 1;
@@ -147,6 +192,13 @@ fn h265c_slice(rb, n, type, tid): i64 {
     }
     H265c_Prev = sh;
     H265c_Turn = 1 - H265c_Turn;
+    if (load64(H265c_Dpb + H265DPB_DROPPED) != 0) { return 0; }
+    if (load64(sh + H265SH_TYPE) != H265_SLICE_I) {   # its data are not read yet, but it may begin the picture
+        h265_sd_begin(H265c_Sd, H265c_Act, sh, rb, n);
+        return 0;
+    }
+    e = h265c_data(sh, rb, n);
+    if (e != DR_OK) { return h265c_fail(e); }
     return 0;
 }
 
@@ -210,6 +262,17 @@ fn main(): i64 {
     H265c_Hash = alloc(H265HASH_SIZE);
     H265c_Dpb = h265_dpb_new();
     H265c_Sh = alloc(2 * H265SH_SIZE);
+    H265c_Sd = h265_sd_new();
+    h265w_init(H265C_FLUSH * 2);
+    H265c_Fd = fd;
+    H265c_Data = file_open("build/h265-data.bin", 577, 420);
+    if ((H265c_Data < 0) || (H265c_Sd == 0)) {
+        h265c_say("no data file\n");
+        return 2;
+    }
+    #ifdef H265_TRACE_BINS
+    DR_TR_ON = 0;   # (the headers' is the other build's)
+    #endif
     var arena = dr_arena_new(1048576);
     dr_alloc_scope(arena);
     var scan = alloc(DR_ANNEXB_SIZE);
@@ -224,17 +287,20 @@ fn main(): i64 {
         if (h265c_flush(fd, 0) == 0) { return 2; }
         rc = dr_annexb_next(scan, &nal, &size);
     }
-    if ((dr_tr_err() != DR_OK) || (h265c_flush(fd, 1) == 0)) {
+    if ((dr_tr_err() != DR_OK) || (h265c_flush(fd, 1) == 0) || (h265c_words_out(0) == 0)) {
         h265c_say("trace cut\n");
         return 2;
     }
     file_close(fd);
+    file_close(H265c_Data);
+    DR_TR_ON = 1;   # (h265c_field writes with it)
     h265c_field("SUMMARY nals=", H265c_Units);
     h265c_field(" vps=", H265c_Vps);
     h265c_field(" sps=", H265c_Sps);
     h265c_field(" pps=", H265c_Pps);
     h265c_field(" slices=", H265c_Slices);
     h265c_field(" hashes=", H265c_Hashes);
+    h265c_field(" ctus=", H265c_Ctus);
     h265c_field(" errors=", H265c_Errors);
     h265c_say("\n");
     if (rc != DR_ANNEXB_END) { return 1; }

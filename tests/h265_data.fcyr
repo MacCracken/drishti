@@ -1,0 +1,95 @@
+# tests/h265_data.fcyr — the data of H.265's I slices, fuzzed (0.10.1): small whole pictures with everything an I slice
+# of Main 10 may have (tests/h265/streams.cyr), their slices' data turned about, cut, or run together. tests/h265.fcyr
+# does the same with the headers of real streams; tests/families/fuzz.cyr says how, and what must hold: no crash and no
+# hang, no byte read or written outside a buffer, the same outcome twice, errors that are documented and stay, and of
+# each CTU records that are sound (tests/h265/words.cyr), whatever the data.
+include "src/main.cyr"
+include "tests/families/fuzz.cyr"
+include "tests/h265/streams.cyr"
+
+enum DataFuzz {
+    DATA_MUTANTS = 24000;
+    DATA_SEEDS   = 256;
+}
+
+fn hx_add(s: cstring): i64 { return fam_hex_part(s); }
+fn kat_stream(seed, bins, values): i64 { return fam_hex_done(FAM_H265_AB); }
+
+# a start code in b[ 0..n ) at or behind `from`: where its unit begins, or n
+fn data_unit(b, n, from): i64 {
+    while ((from + 3) < n) {
+        if (((load8(b + from) | load8(b + from + 1)) == 0) && (load8(b + from + 2) == 1)) { return from + 3; }
+        from = from + 1;
+    }
+    return n;
+}
+
+# A mutant of the stream src[ 0..len ): one to three turns, all of them behind the parameter sets
+fn data_mutate(src, len, out_len): i64 {
+    var b = alloc(len + 16);
+    dr_copy(b, src, len);
+    var first = data_unit(b, len, data_unit(b, len, data_unit(b, len, data_unit(b, len, 0))));   # the first slice's
+    # unit
+    var n = len;
+    var turns = 1 + fam_below(3);
+    while ((turns > 0) && (n > (first + 4))) {
+        var at = first + 3 + fam_below(n - first - 3);
+        var op = fam_below(8);
+        if (op < 3) { store8(b + at, load8(b + at) ^ (1 << fam_below(8))); }
+        if (op == 3) { store8(b + at, fam_below(256)); }
+        if (op == 4) {   # a run of bytes that are the same: bins that are all the likelier, or all the other
+            var v = 255 * fam_below(2);
+            var k = 1 + fam_below(12);
+            while ((k > 0) && (at < n)) { store8(b + at, v); at = at + 1; k = k - 1; }
+        }
+        if (op == 5) { n = at; }
+        if (op == 6) {   # a byte taken out: everything behind it stands elsewhere
+            while (at < (n - 1)) { store8(b + at, load8(b + at + 1)); at = at + 1; }
+            n = n - 1;
+        }
+        if (op == 7) {   # a segment's address or type, in its first bytes
+            var u = data_unit(b, n, at);
+            if (u < (n - 4)) { store8(b + u + 2 + fam_below(2), fam_below(256)); }
+        }
+        turns = turns - 1;
+    }
+    store64(out_len, n);
+    return b;
+}
+
+fn main() {
+    alloc_init();
+    test_group("the data of H.265's I slices, fuzzed");
+    fam_begin(FAM_OF_H265, DATA_SEEDS);
+    var n = streams_all();
+    assert_eq(Fam_NSeed, n, "every stream is a seed");
+    var i = 0;
+    while (i < n) {
+        Fam_Iter = i;
+        fam_run(FAM_H265_AB, load64(Fam_SeedBuf + (i * 8)), load64(Fam_SeedLen + (i * 8)));
+        i = i + 1;
+    }
+    assert_eq(Fam_Bad, 0, "the streams as they are pass every oracle");
+    assert_eq(Fam_H265Whole, Fam_H265Slices, "and every one of their segments is read to its end");
+    var whole = Fam_H265Whole;
+    var ctus = Fam_H265Ctus;
+    var it = n;
+    while (it < (n + DATA_MUTANTS)) {
+        Fam_Iter = it;
+        var s = fam_below(n);
+        var len = 0;
+        var m = data_mutate(load64(Fam_SeedBuf + (s * 8)), load64(Fam_SeedLen + (s * 8)), &len);
+        fam_run(FAM_H265_AB, m, len);
+        it = it + 1;
+    }
+    fam_say(Fam_H265Slices, " segments parsed\n");
+    fam_say(Fam_H265Ctus, " CTUs of them\n");
+    fam_say(Fam_H265Whole, " read to their end\n");
+    assert_eq(Fam_Bad, 0, "and so does every mutant");
+    assert_gt(Fam_H265Ctus - ctus, DATA_MUTANTS, "the mutants reach the CTUs");
+    assert_gt(Fam_H265Whole - whole, 1000, "and some of their segments' ends");
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

@@ -319,9 +319,12 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   order of units), 7.3.2.1 to 7.3.2.3 with 7.4.3.1 to 7.4.3.3 (VPS, SPS, PPS, the range and screen content extensions),
   7.3.3 / 7.4.4, 7.3.4 / 7.4.5 with Tables 7-5 and 7-6, 7.3.6 / 7.4.7 (slice segment headers), 7.3.7 / 7.4.8, 7.3.5 with
   D.2.20 / D.3.20 (the picture hash), E.2 and E.3, Table 6-1 and 6.5.1 (the tile scan), 8.1.3 and 8.3.1 to 8.3.4 (order
-  counts, reference pictures), C.5.2, A.3 and A.4.
+  counts, reference pictures), C.5.2, A.3 and A.4; and for the slices' data (0.10.1) 7.3.8 / 7.4.9, 9.3 with Tables 9-4 to
+  9-53, 6.4.1 (availability), 6.5.2 to 6.5.5 (the scans), 8.4.2, 8.4.3 and 8.6.1 (the intra modes, QpY). Of 9.3.2.1 the
+  text leaves out that a slice segment which is not dependent begins with initialized context variables: Figure 9-3 has it.
 - **HM 20.0**, the reference decoder (BSD, https://vcgit.hhi.fraunhofer.de/jvet/HM) — the arc's judge, built from a
-  pinned commit in the gitignored `ref/` by `scripts/refs/h265_hm.py`, with a trace of every bin and header element.
+  pinned commit in the gitignored `ref/` by `scripts/refs/h265_hm.py`, with a trace of every bin and header element, and
+  of what the slices' data come to (levels, modes, QpY, SAO, PCM samples).
   Nothing of it is in this repository. It decodes all 147 streams of the suite to their published MD5. Where it is no
   judge: a predicted reference picture set with an entry of difference 0, which (7-61) and (7-62) leave out and HM counts
   among the pictures behind (no stream of the suite has one); extended precision; screen content.

@@ -2,6 +2,27 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **H.265's I slices are read to their last bit** (0.10.1): CABAC with its context variables and their initialisation
+  (`src/h265_cabac.cyr`), residual_coding( ) with sign data hiding (`src/h265_residual.cyr`), and the slice segment data
+  around it (`src/h265_cu.cyr`): sample adaptive offset, the coding quadtree, coding units with their intra prediction
+  modes, I_PCM and lossless blocks, the transform tree, cu_qp_delta and QpY; with tiles, wavefronts and dependent slice
+  segments, which the I slices of 33 of the conformance streams use. All 1,062 segments of I slices in the 147 streams of
+  version 1 are what HM reads: every bin with the arithmetic decoder's range before and after it, every level, mode, QP and
+  PCM sample. What comes out stands in records a CTU at a time, for 0.10.2 to make pictures of. No picture is decoded yet.
+- What no encoder writes is `H265_ERR_BAD_DATA` (57): a level or QP outside its range, a bit that is to be another, data
+  behind a segment's end, a slice that leaves its row of CTBs under wavefronts, a segment that does not follow the one
+  before it.
+- `make conformance-h265` has two sections more: `data`, the above over the 147 streams, and `random`, 400 random streams
+  of small pictures with what those do not have (tiles and wavefronts at once, levels at both ends of 16 bits, and more).
+- `scripts/refs/h265_data_ref.py`: a port of 7.3.8, 7.4.9 and 9.3 written from the standard's text, its tables read out of
+  it, which reads slice data and, over an encoder (9.3.5), writes it at random. HM confirms it on every I slice of the
+  suite, 180 million words, and on every stream it writes. The suites' known answers are its.
+- `tests/h265_data.fcyr` fuzzes the slice data of 210 small whole pictures; `tests/h265.fcyr` reads the I slices of its streams too.
+
 ## [0.10.0] - 2026-12-28
 
 **H.265 begins: every header read, on a gate that cannot lie.** Six bites. Every parameter set, slice segment header and

@@ -4,7 +4,8 @@
 #                             and whole small streams through the decoder: its store, slice headers and refusals
 #   tests/h265.fcyr           the same of H.265: VPS, SPS and PPS; and whole streams from the unit to the reference
 #                             lists: the store, the sets a picture is under, slice segment headers, the picture
-#                             buffer, hashes
+#                             buffer, hashes, and the data of I slices
+#   tests/h265_data.fcyr      small whole pictures of H.265, their slices' data turned about (0.10.1)
 #   tests/vpx.fcyr            the VP8 frame header (parser, builder and writer), the VP9 uncompressed header, and the
 #                             boolean coder, decoder and encoder
 #
@@ -38,6 +39,7 @@
 #     every symbol right, and cleanliness is monotone in L.
 #
 # Each harness includes src/main.cyr and this file, and calls fam_fuzz with its family.
+include "tests/h265/words.cyr"
 
 var Fam_Seed = 0x0812FA3117;
 fn fam_rand(): i64 {
@@ -141,8 +143,9 @@ var Fam_NSeed = 0;
 var Fam_SeedBuf = 0;    # [96] seed pointers
 var Fam_SeedLen = 0;    # [96] seed lengths
 var Fam_SeedKind = 0;   # [96] FamKind
+var Fam_Room = 0;      # how many seeds there may be (fam_begin)
 fn fam_add(kind, buf, len): i64 {   # a seed, where the kind is this harness's
-    if ((fam_of(kind) != Fam_Family) || (Fam_NSeed >= 96)) { return 0; }
+    if ((fam_of(kind) != Fam_Family) || (Fam_NSeed >= Fam_Room)) { return 0; }
     store64(Fam_SeedBuf + (Fam_NSeed * 8), buf);
     store64(Fam_SeedLen + (Fam_NSeed * 8), len);
     store64(Fam_SeedKind + (Fam_NSeed * 8), kind);
@@ -659,7 +662,8 @@ fn fam_h265_refs(d, sh): i64 {
     return fam_mix_bytes(7, d, H265DPB_SIZE);
 }
 # One unit of a stream as a decoder takes it: the parameter sets into the store, a slice under them, its picture into
-# the buffer, a picture's hash. c: the store, the H265Act, the buffer, two H265Sh, an H265Hash, and the segment before.
+# the buffer, a picture's hash. c: the store, the H265Act, the buffer, two H265Sh, an H265Hash, the segment before, and
+# an H265Sd.
 fn fam_h265_unit(c, nal, sz): i64 {
     var t = 0;
     var ly = 0;
@@ -707,23 +711,50 @@ fn fam_h265_unit(c, nal, sz): i64 {
         if (rc != DR_OK) { return rc; }
         Fam_H265Pics = Fam_H265Pics + (load64(d + H265DPB_DROPPED) == 0);
     }
-    if (load64(d + H265DPB_DROPPED) == 0) {
-        h265_dpb_lists(d, sh);
-        x = fam_mix(x, fam_h265_refs(d, sh));
-    }
     store64(c + 48, sh);
-    return x;
+    if (load64(d + H265DPB_DROPPED) != 0) { return x; }
+    h265_dpb_lists(d, sh);
+    x = fam_mix(x, fam_h265_refs(d, sh));
+    return fam_mix(x, fam_h265_data(load64(c + 56), a, sh, rb, rl));
+}
+# The data of a slice segment: an I slice's are read a CTU at a time, and whatever they were each CTU's records are
+# sound
+var Fam_H265Ctus = 0;
+var Fam_H265Whole = 0;    # segments read to their end
+fn fam_h265_data(sd, a, sh, rb, rl): i64 {
+    var rc = h265_sd_begin(sd, a, sh, rb, rl);
+    var inter = load64(sh + H265SH_TYPE) != H265_SLICE_I;
+    fam_check((rc == DR_OK) || (rc == H265_ERR_BAD_DATA) || (inter && (rc == DR_ERR_UNSUPPORTED)),
+      "h265 segment refusal is a documented code");
+    var x = rc;
+    var ctus = 0;
+    var ok = 1;
+    while ((rc == DR_OK) && (load64(sd + H265SD_ENDED) == 0)) {
+        rc = h265_sd_ctu(sd);
+        ok = ok && (h265w_sound(sd) != 0);
+        x = fam_mix(x, (load64(sd + H265SD_NLEVEL) * 256) + load64(sd + H265SD_NTU));
+        ctus = ctus + 1;
+    }
+    fam_check(ok, "h265 CTU records that are sound");
+    fam_check((rc == DR_OK) || (rc == H265_ERR_BAD_DATA) || (rc == DR_ERR_TRUNCATED) || (rc == DR_ERR_UNSUPPORTED),
+      "h265 slice data error is a documented code");
+    fam_check((load64(sd + H265SD_ERR) == rc) && (ctus <= load64(sd + H265SD_N)),
+      "h265 slice data end, and their error stays");
+    Fam_H265Ctus = Fam_H265Ctus + ctus;
+    Fam_H265Whole = Fam_H265Whole + ((rc == DR_OK) && (ctus > 0));
+    return fam_mix(x, fam_mix(rc, ctus));
 }
 var Fam_H265C = 0;     # what fam_h265_unit works on, and its picture buffer as it was new
 var Fam_H265New = 0;
 fn fam_h265_ctx(): i64 {
-    var c = dr_alloc_keep(56);   # (7 i64)
+    var c = dr_alloc_keep(64);   # (8 i64)
     store64(c, h265_ps_store_new());
     store64(c + 8, h265_act_new());
     store64(c + 16, h265_dpb_new());
     store64(c + 24, dr_alloc_keep(H265SH_SIZE));
     store64(c + 32, dr_alloc_keep(H265SH_SIZE));
     store64(c + 40, dr_alloc_keep(H265HASH_SIZE));
+    store64(c + 56, h265_sd_new());
     return c;
 }
 # These records are kept (the library's are, wherever they are made), so a set of them a run is memory that never comes
@@ -1178,17 +1209,23 @@ fn fam_aimed(it, count): i64 {
     }
     return it;
 }
-# Everything of one family: its real seeds clean, mutants of them, structured headers, and for VP8 and VP9 the coder.
-fn fam_fuzz(family, nseeds): i64 {
+# What every harness needs before its first seed; room for `seeds` of them.
+fn fam_begin(family, seeds): i64 {
     Fam_Family = family;
+    Fam_Room = seeds;
     Fam_FMap = alloc(16);       # [2] u64
     Fam_FMapLen = alloc(16);    # [2] u64
-    Fam_SeedBuf = alloc(96 * 8);
-    Fam_SeedLen = alloc(96 * 8);
-    Fam_SeedKind = alloc(96 * 8);
+    Fam_SeedBuf = alloc(seeds * 8);
+    Fam_SeedLen = alloc(seeds * 8);
+    Fam_SeedKind = alloc(seeds * 8);
     Fam_HexStage = alloc(FAM_HEX_CAP);   # bytes
     Fam_Arena = dr_arena_new(65536);
     dr_alloc_set_poison(1);
+    return 0;
+}
+# Everything of one family: its real seeds clean, mutants of them, structured headers, and for VP8 and VP9 the coder.
+fn fam_fuzz(family, nseeds): i64 {
+    fam_begin(family, 96);
     fam_seed_real();
     fam_seed_streams(FAM_H264_NAL, FAM_H264_AB);
     fam_seed_streams(FAM_H265_NAL, FAM_H265_AB);

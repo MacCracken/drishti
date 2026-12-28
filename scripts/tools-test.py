@@ -700,6 +700,68 @@ def gate_h265_scope(at):
 
 
 @case
+def gate_h265_data(at):
+    """conformance-h265.py: the sections of the slices' data match when every word of every I slice's segment is HM's, and
+    not when one differs, a segment is missing, or either build of the driver fails; HM that does not read is no judge."""
+    g = load('conformance-h265.py')
+    ref = g.load('h265_data_ref', 'scripts', 'refs', 'h265_data_ref.py')
+    g.WORK, g.HM_KEPT, g.HM = at, os.path.join(at, 'kept'), os.path.join(at, 'hm')
+    open(g.HM, 'w').close()
+    v = g.Vector('v\t0\tv.bit\t0\t9\t2')
+    v.stream = lambda: (b'x', None)
+    bins, values = [ref.packed([2 << 28, 7]), ref.packed([9])], [ref.packed([5, 6]), ref.packed([8])]
+    hm = [(-1, 0, ref.I, bins[0], values[0]), (-1, 4, ref.P, b'', b''), (0, 0, ref.I, bins[1], values[1])]
+
+    def told(theirs=hm, b=bins, x=values, why=None, segments=2, sec='data'):
+        shutil.rmtree(g.HM_KEPT, ignore_errors=True)
+        heads = [(-1, 0, ref.I), (0, 0, ref.I)][:segments]
+
+        def ours_(stream, wd):
+            os.makedirs(os.path.join(wd, 'build'), exist_ok=True)
+            return ([h + (w,) for h, w in zip(heads, x)], [h + (w,) for h, w in zip(heads, b)], None) if not why else (None, None, why)
+
+        def words(hm_, path):
+            if isinstance(theirs, str):
+                raise ref.Unjudged(theirs)
+            return theirs
+        g.our_words, ref.hm_words = ours_, words
+        return g.case(v, sec)[2:]
+    expect(told() == ('MATCHED', '2 segments, 6 words'), 'the sound reading: %s' % (told(),))
+    for what, args, says in (
+            ('a bin', dict(b=[ref.packed([2 << 28, 8]), bins[1]]), 'bins: word 1 of 2'),
+            ('a value', dict(x=[values[0], ref.packed([7])]), 'values: word 0 of 1'),
+            ('a word less', dict(b=[bins[0][:4], bins[1]]), 'bins: word 1 of 1 (2)'),
+            ('a segment less', dict(segments=1), 'drishti no more'),
+            ('a segment more', dict(theirs=hm[:1]), 'no more, drishti'),
+            ('no I slice at all', dict(theirs=[], segments=0), 'cannot judge'),
+            ('a driver that fails', dict(why='exit 1'), 'exit 1'),
+            ('an HM that dies', dict(theirs='HM stopped'), 'HM stopped')):
+        got = told(**args)
+        expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
+    # (where HM's words begin: a mark of all ones, but not a PicOrderCntVal of -1, nor levels that look like one askew)
+    raw = ref.packed([0xFFFFFFFF, 0xFFFFFFFF, 0, 2, 0xFFFF0001, 0x0001FFFF, 0xFFFFFFFF, 3, 0, 1])
+    expect([s[:3] for s in ref.split(raw)] == [(-1, 0, 2), (3, 0, 1)] and len(ref.split(raw)[0][3]) == 8, 'the segments')
+    os.remove(g.HM)
+    expect(told()[0] == 'SKIPPED', 'without HM: %s' % (told(),))
+    # the random streams: HM must read what was written, too
+    open(g.HM, 'w').close()
+    ref.SPEC, ref.Tables = g.HM, lambda: None
+    wrote = types.SimpleNamespace(words=[2 << 28, 7], values=[5, 6])
+    ref.random_stream = lambda seed, tables: (b'%d' % seed, [(0, wrote)], None, None, None)
+    one = dict(theirs=[(0, 0, ref.I, bins[0], values[0])], segments=1)
+
+    def random_(**args):
+        told(**args)   # (sets the readings up)
+        g.our_words = (lambda f: lambda s, wd: tuple([(0,) + x[1:] for x in y] if y else y for y in f(s, wd)))(g.our_words)
+        return g.case(g.Seeds(0), 'random')[2:]
+    expect(random_(**one) == ('MATCHED', '10 segments, 40 words'), 'random streams: %s' % (random_(**one),))
+    wrote.values = [5, 7]
+    expect(random_(**one) == ('REGRESSED', 'seed 1: HM does not read what was written'), 'written: %s' % (random_(**one),))
+    ref.SPEC = os.path.join(at, 'none')
+    expect(random_(**one)[0] == 'SKIPPED', 'without the standard')
+
+
+@case
 def gate_h265_one_reading(at):
     """conformance-h265.py: the sections of one stream, side by side on an empty cache, read it with HM once and whole; an
     HM that dies is a failure at once, and leaves nothing behind that a later run would take for a reading."""

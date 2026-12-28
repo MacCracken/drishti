@@ -560,7 +560,7 @@ class Picture:
                 elif self.sync and row_first:
                     at = x << self.ctb, y << self.ctb
                     if self.available(at[0], at[1], at[0] + (1 << self.ctb), at[1] - (1 << self.ctb)):
-                        self.saw('wpp', first, bool(dependent), x > 0)
+                        self.saw('wpp', first, bool(dependent), x > 0, x > 0 and slice_addr % self.wc == x)
                         self.ctx = self.copy(self.wpp)
                     else:
                         self.ctx = self.contexts()
@@ -768,6 +768,7 @@ class Picture:
             if xn >= 0 and yn >= 0:
                 at = (yn >> 2) * self.w4 + (xn >> 2)
                 self.saw('cand', yn < y, self.available(x, y, xn, yn), self.is_pcm[at], v == self.mode_y[at], (x if xn < x else y) >> self.ctb << self.ctb == (x if xn < x else y))
+        self.saw('mpm both', a if a == b and (a < 4 or a > 32) else None)
         self.saw('mpm', a == b, a < 2, b < 2, a == 0 or b == 0, a == 1 or b == 1, flag, k if flag else sum(k + i >= m for i, m in enumerate(sorted((a, b)))))
         if a == b:
             if a < 2:
@@ -1226,7 +1227,8 @@ def draw_sets(r, small=False):
     ptl(vps)
     vps.u(1, 'ordering', 1), vps.ue('dpb', 0), vps.ue('reorder', 0), vps.ue('latency', 0)
     vps.u(6, 'max_layer_id', 0), vps.ue('layer_sets', 0), vps.u(1, 'timing', 0), vps.u(1, 'extension', 0)
-    ctb = r.choice((4, 4, 5, 5, 6, 6, 6))
+    both = r.random() < 0.12   # wavefronts within tiles that have a tile to their left: hardly ever drawn otherwise
+    ctb = 4 if both else r.choice((4, 4, 5, 5, 6, 6, 6))
     min_cb = r.choice([k for k in range(3, ctb + 1) for _ in range(7 - k)])
     min_tb = r.randint(2, min(min_cb - 1, 5))
     max_tb = r.randint(min_tb, min(ctb, 5))
@@ -1234,7 +1236,9 @@ def draw_sets(r, small=False):
     unit = 1 << min_cb
     most = {4: 48, 5: 72, 6: 136}[ctb] if small else {4: 80, 5: 128, 6: 200}[ctb]
     w, h = (unit * r.randint(1, max(1, most // unit)) for _ in range(2))
-    depth = r.choice(((8, 8), (8, 8), (8, 8), (10, 10), (9, 9), (10, 9), (8, 10)))
+    if both:
+        w, h = 16 * r.randint(3, 5), 16 * r.randint(2, 3)
+    depth = r.choice(((8, 8), (8, 8), (8, 8), (10, 10), (9, 9), (10, 9), (8, 10), (10, 8)))
     sps.u(4, 'vps', 0), sps.u(3, 'sub_layers', 0), sps.u(1, 'nesting', 1)
     ptl(sps)
     sps.ue('sps_seq_parameter_set_id', 0), sps.ue('chroma_format_idc', 1)
@@ -1271,10 +1275,10 @@ def draw_sets(r, small=False):
     pps.se('pps_cb_qp_offset', r.randint(-12, 12)), pps.se('pps_cr_qp_offset', r.randint(-12, 12))
     pps.u(1, 'pps_slice_chroma_qp_offsets_present_flag', 0), pps.u(2, 'weighted', 0)
     pps.u(1, 'transquant_bypass_enabled_flag', int(r.random() < 0.4))
-    tiles = int(wc * hc > 1 and r.random() < 0.4)
-    pps.u(1, 'tiles_enabled_flag', tiles), pps.u(1, 'entropy_coding_sync_enabled_flag', int(r.random() < 0.35))
+    tiles = int(both or (wc * hc > 1 and r.random() < 0.4))
+    pps.u(1, 'tiles_enabled_flag', tiles), pps.u(1, 'entropy_coding_sync_enabled_flag', int(both or r.random() < 0.35))
     if tiles:
-        cols, rows = r.randint(1, wc), r.randint(1, hc)
+        cols, rows = (2, 1) if both else (r.randint(1, wc), r.randint(1, hc))
         if cols * rows == 1:   # 7.4.3.3.1
             cols, rows = (2, 1) if wc > 1 else (1, 2)
         pps.ue('num_tile_columns_minus1', cols - 1), pps.ue('num_tile_rows_minus1', rows - 1)
@@ -1342,7 +1346,7 @@ def drawn_stream(r, tables, small, dense):
         pic = Picture(tables, sps, pps)
     o = {'split_cu_flag': r.choice((0.3, 0.6, 0.9)), 'cbf_luma': r.choice((0.2, 0.6, 0.95)), 'cbf_chroma': r.choice((0.2, 0.6, 0.95)),
          'sig_coeff_flag': r.choice((0.1, 0.4, 0.9)), 'coded_sub_block_flag': r.choice((0.2, 0.7)), 'part_mode': r.choice((0.3, 0.7)),
-         'split_transform_flag': r.choice((0.2, 0.6)), 'cu_transquant_bypass_flag': 0.3, 'sao_merge_flag': 0.3,
+         'split_transform_flag': r.choice((0.2, 0.6)), 'cu_transquant_bypass_flag': 0.3, 'sao_merge_flag': 0.3, 'sao_offset_abs': r.choice((0.5, 0.9, 0.97)),
          'coeff_abs_level_greater1_flag': r.choice((0.2, 0.6, 0.95)), 'coeff_abs_level_greater2_flag': r.choice((0.3, 0.8)),
          'last_sig_coeff_x_prefix': r.choice((0.4, 0.75, 0.95)), 'last_sig_coeff_y_prefix': r.choice((0.4, 0.75, 0.95)), 'pcm_flag': 0.3}
     if dense:   # every sample has a level, of 1: a CTU of 64x64 with all it can hold
@@ -1619,7 +1623,7 @@ def faulty():
 
 SUITE_HEAD = '''# tests/h265/streams.cyr — small random H.265 streams of one I picture each, for tests/h265_cabac.tcyr,
 # tests/h265_cu.tcyr and tests/h265_data.fcyr (0.10.1). Made by `scripts/refs/h265_data_ref.py suite N`, unchanged: a
-# port of the slice data's syntax written from the standard's text drew and encoded them; HM reads each as it was written.
+# port of the slice data's syntax written from the standard's text drew and encoded them; HM reads each as written.
 # They were chosen to have between them whatever N such streams have: every context variable of an I slice with both
 # values, block sizes and scans, tiles, wavefronts, dependent segments, I_PCM, lossless blocks, bit depths 8 to 10,
 # levels to 16 bits, QPs at both ends. The first, number 0, is one CTU of 64x64 with a level at every sample.

@@ -1,0 +1,814 @@
+# @public — drishti H.265/HEVC slice_segment_data( ) (7.3.8; 0.10.1): the coding tree units of a slice segment out of
+# the arithmetic decoder, with tiles, wavefronts and dependent segments: the sample adaptive offset, the coding
+# quadtree, the coding units with their intra prediction modes and I_PCM, the transform tree and the transform units,
+# QpY. I slices: what P and B slices have besides comes with their pictures (docs/development/roadmap.md, 0.10.3).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc_keep,
+# dr_alloc_grow, dr_fill), src/trace.cyr, src/h265_nal.cyr (H265_ERR_*), src/h265_ps.cyr and src/h265_slice.cyr (the
+# sets, H265Act, H265Sh), src/h265_cabac.cyr and src/h265_residual.cyr. Every symbol carries the h265_ prefix.
+#
+# HOW IT IS USED: h265_sd_begin with a parsed segment, then h265_sd_ctu until H265SD_ENDED is 1 or it fails. What a CTU
+# holds stands in the H265Sd until the next one: H265Cu records, H265Tu records and the levels of their transform
+# blocks, each in the order of the stream, which is the order they are decoded in. No sample is made here.
+#
+# WHAT IS KNOWN OF THE NEIGHBOURS (6.4.1): a block's left and upper neighbours come before it in z-scan order, so they
+# are available when they lie in its own CTU, or in a CTU of the same slice and tile; that is asked once a CTU. What a
+# block asks of them is kept by rows and columns: of all blocks read so far that cover a row of samples the last is the
+# one to the left, of those that cover a column the last is the one above.
+#
+# HOW A PARSE FAILS: H265SD_ERR, the first reason. The arithmetic decoder never fails, it reads zeros behind the end of
+# its data; whether it did is asked behind each CTU, whose bins are bounded. Damaged data end in DR_ERR_TRUNCATED, or in
+# H265_ERR_BAD_DATA where they say what the standard forbids. No index or count depends on a bin beyond the bounds the
+# syntax gives it.
+#
+# Spec, ITU-T H.265 (V11) (01/2026): 7.3.8.1 to 7.3.8.10, 7.3.8.14, 7.4.9, 9.3.1, 9.3.2.1, 6.4.1, 8.4.2, 8.4.3, 8.6.1.
+
+# A coding unit. Fields of 32 bits but where a unit is given.
+enum H265CuRec {
+    H265CU_X      = 0;     # its place, in luma samples of the picture
+    H265CU_Y      = 4;
+    H265CU_LOG2   = 8;     # log2CbSize
+    H265CU_FLAGS  = 12;    # H265CuFlag
+    H265CU_QP     = 16;    # QpY: i64
+    H265CU_MODES  = 24;    # IntraPredModeY of its four quarters, a byte each, the same where it is one prediction block
+    H265CU_MODE_C = 28;    # IntraPredModeC
+    H265CU_PCM    = 32;    # where pcm_sample( ) begins in the RBSP, a byte
+    H265CU_TU     = 36;    # its first transform unit, and how many it has
+    H265CU_TUS    = 40;
+    H265CU_SIZE   = 48;
+}
+enum H265CuFlag {
+    H265CU_INTRA  = 1;     # CuPredMode MODE_INTRA
+    H265CU_NXN    = 2;     # PartMode PART_NxN
+    H265CU_BYPASS = 4;     # cu_transquant_bypass_flag
+    H265CU_IPCM   = 8;     # pcm_flag: neither modes nor transform units
+}
+# A transform unit: a luma block, and the chroma blocks read with it. 32 bits a field.
+enum H265TuRec {
+    H265TU_X      = 0;     # the luma block, in luma samples of the picture
+    H265TU_Y      = 4;
+    H265TU_LOG2   = 8;     # log2TrafoSize
+    H265TU_CU     = 12;    # its coding unit
+    H265TU_MODE_Y = 16;    # IntraPredModeY
+    H265TU_FLAGS  = 20;    # H265TuFlag
+    H265TU_AT     = 24;    # its first level in H265SD_LEVELS: those of luma, then of Cb, then of Cr
+    H265TU_N      = 28;    # how many of each: three fields. 0: no such block, or none but zeros
+    H265TU_SIZE   = 40;
+}
+enum H265TuFlag {
+    H265TU_SKIP_Y  = 1;    # transform_skip_flag of luma, of Cb, of Cr
+    H265TU_SKIP_CB = 2;
+    H265TU_SKIP_CR = 4;
+    H265TU_CHROMA  = 8;    # there are chroma blocks here: half the luma block's side; of the last of four luma blocks
+    # of 4x4 one block of 4x4 for all four, at the first one's place
+}
+# The sample adaptive offset of a CTB, for each colour component 8 bytes
+enum H265SaoRec {
+    H265SAO_TYPE   = 0;    # SaoTypeIdx: 0 none, 1 band, 2 edge
+    H265SAO_AUX    = 1;    # sao_band_position, or SaoEoClass
+    H265SAO_OFFSET = 2;    # SaoOffsetVal[ 1..4 ] / ( 1 << log2OffsetScale ), signed
+    H265SAO_MERGE  = 6;    # of luma's: 1 taken from the CTB to the left, 2 from the one above, 0 read here
+    H265SAO_SIZE   = 24;
+}
+
+enum H265SdRec {
+    H265SD_CABAC      = 0;
+    H265SD_ACT        = 8;     # the picture's H265Act, the segment's H265Sh, its RBSP and the bytes there are: the
+    # caller's
+    H265SD_SH         = 16;
+    H265SD_RBSP       = 24;
+    H265SD_LEN        = 32;
+    H265SD_ERR        = 40;
+    H265SD_ENDED      = 48;    # 1 once the segment's last CTU is read
+    # of the picture:
+    H265SD_SLICE      = 56;    # SliceAddrRs of the slice each CTB is in, 32 bits each by its address, all ones for a
+    # CTB not read
+    H265SD_SAO        = 64;    # H265Sao of each CTB that is read; of the others whatever was there
+    H265SD_DEPTH_UP   = 72;    # CtDepth of the last blocks read over each 8 luma samples of the picture's width, a byte
+    # each
+    H265SD_CTBS       = 80;    # the CTBs those have room for, and the bytes of H265SD_DEPTH_UP
+    H265SD_COLS       = 88;
+    H265SD_DONE       = 96;    # the CTBs read
+    H265SD_NEXT       = 104;   # behind the last CTB read, in the order of the tile scan: where the next segment begins
+    H265SD_HOME       = 112;   # dr_alloc_keep_home's answer where the record was made
+    H265SD_N          = 464;   # its CTBs, 0 when none has begun
+    # what the sets say, once a segment:
+    H265SD_W          = 120;   # the picture, in luma samples and in CTBs
+    H265SD_H          = 128;
+    H265SD_WC         = 136;
+    H265SD_CTB        = 144;   # CtbLog2SizeY, MinCbLog2SizeY, MinTbLog2SizeY, MaxTbLog2SizeY
+    H265SD_MIN_CB     = 152;
+    H265SD_MIN_TB     = 160;
+    H265SD_MAX_TB     = 168;
+    H265SD_MIN_QG     = 176;   # Log2MinCuQpDeltaSize
+    H265SD_QP_BD      = 184;   # QpBdOffsetY
+    H265SD_DEPTH_MAX  = 192;   # max_transform_hierarchy_depth_intra
+    H265SD_QP_ON      = 200;   # cu_qp_delta_enabled_flag
+    H265SD_BYPASS_ON  = 208;   # transquant_bypass_enabled_flag
+    H265SD_SKIP_ON    = 216;   # transform_skip_enabled_flag
+    H265SD_HIDING     = 224;   # sign_data_hiding_enabled_flag
+    H265SD_SYNC       = 232;   # entropy_coding_sync_enabled_flag
+    H265SD_SAO_Y      = 240;   # slice_sao_luma_flag, slice_sao_chroma_flag
+    H265SD_SAO_C      = 248;
+    # where the parse is:
+    H265SD_ADDR       = 256;   # SliceAddrRs
+    H265SD_MID_SEG    = 264;   # 1: the segment, and 1: its slice, began inside a row of CTBs of its tile
+    H265SD_MID_ROW    = 272;
+    H265SD_AT         = 280;   # the byte of the RBSP the next CTU begins at where the engine is initialized for it,
+    # else -1
+    H265SD_DS_OK      = 288;   # 1 when the last segment ended as it should: a dependent one may follow
+    H265SD_X          = 296;   # this CTU in CTBs, and its tile
+    H265SD_Y          = 304;
+    H265SD_TX         = 312;
+    H265SD_TY         = 320;
+    H265SD_QP         = 328;   # QpY of the last coding unit read: qPY_PREV of a quantization group that begins
+    H265SD_QP_PRED    = 336;   # qPY_PRED of the quantization group
+    H265SD_QP_CODED   = 344;   # IsCuQpDeltaCoded
+    H265SD_QP_DELTA   = 352;   # CuQpDeltaVal
+    # of the CTU, by its rows (left) and columns (up): bytes, a value each 4 samples for modes, each 8 for depths and
+    # QPs
+    H265SD_MODE_LEFT  = 360;   # 16: candIntraPredModeA, INTRA_DC where there is none
+    H265SD_MODE_UP    = 376;   # 16
+    H265SD_DEPTH_LEFT = 392;   # 8
+    H265SD_QP_LEFT    = 400;   # 8, + 64
+    H265SD_QP_UP      = 408;   # 8, + 64
+    # what came out:
+    H265SD_CUS        = 416;   # H265Cu[ ], and how many
+    H265SD_NCU        = 424;
+    H265SD_TUS        = 432;   # H265Tu[ ]
+    H265SD_NTU        = 440;
+    H265SD_LEVELS     = 448;   # 32 bits each (src/h265_residual.cyr)
+    H265SD_NLEVEL     = 456;
+    H265SD_SIZE       = 472;
+}
+enum H265SdMost {   # what a CTU of 64x64 can hold: coding units of 8x8, transform units of 4x4, a level a sample
+    H265SD_MOST_CU     = 64;
+    H265SD_MOST_TU     = 256;
+    H265SD_MOST_LEVELS = 6144;
+}
+
+# The parser's record, kept, or 0 out of memory.
+fn h265_sd_new(): i64 {
+    if (h265_residual_init() != DR_OK) { return 0; }
+    var d = dr_alloc_keep(H265SD_SIZE);
+    if (d == 0) { return 0; }
+    dr_fill(d, 0, H265SD_SIZE);
+    var cus = dr_alloc_keep(H265SD_MOST_CU * H265CU_SIZE);
+    var tus = dr_alloc_keep(H265SD_MOST_TU * H265TU_SIZE);
+    var levels = dr_alloc_keep(H265SD_MOST_LEVELS * 4);
+    var cb = h265_cabac_new();
+    if ((cus == 0) || (tus == 0) || (levels == 0) || (cb == 0)) { return 0; }
+    store64(d + H265SD_HOME, dr_alloc_keep_home());
+    store64(d + H265SD_CUS, cus);
+    store64(d + H265SD_TUS, tus);
+    store64(d + H265SD_LEVELS, levels);
+    store64(d + H265SD_CABAC, cb);
+    store64(d + H265SD_ENDED, 1);
+    return d;
+}
+
+# The first error stays.
+fn h265_sd_fail(d, e): i64 {
+    if (load64(d + H265SD_ERR) == DR_OK) { store64(d + H265SD_ERR, e); }
+    return load64(d + H265SD_ERR);
+}
+
+# A picture begins: its CTBs are all to come. DR_OK or DR_ERR_OOM.
+fn h265_sd_picture(d, a): i64 {
+    var n = load64(a + H265ACT_W) * load64(a + H265ACT_H);
+    var cols = (load64(a + H265ACT_W) << load64(a + H265ACT_SPS + H265SPS_CTB)) >> 3;
+    store64(d + H265SD_N, 0);
+    if (n > load64(d + H265SD_CTBS)) {
+        var slices = dr_alloc_grow(load64(d + H265SD_HOME), n * 4);
+        var sao = dr_alloc_grow(load64(d + H265SD_HOME), n * H265SAO_SIZE);
+        if ((slices == 0) || (sao == 0)) { return DR_ERR_OOM; }
+        store64(d + H265SD_SLICE, slices);
+        store64(d + H265SD_SAO, sao);
+        store64(d + H265SD_CTBS, n);
+    }
+    if (cols > load64(d + H265SD_COLS)) {
+        var up = dr_alloc_grow(load64(d + H265SD_HOME), cols);
+        if (up == 0) { return DR_ERR_OOM; }
+        store64(d + H265SD_DEPTH_UP, up);
+        store64(d + H265SD_COLS, cols);
+    }
+    dr_fill(load64(d + H265SD_SLICE), 255, n * 4);   # (the other grids are written before they are read)
+    store64(d + H265SD_DONE, 0);
+    store64(d + H265SD_NEXT, 0);
+    store64(d + H265SD_WC, load64(a + H265ACT_W));
+    store64(d + H265SD_N, n);
+    return DR_OK;
+}
+
+# The slice segment whose header is sh, under the picture's sets a, its data in rbsp[0..len) from sh's H265SH_DATA on:
+# all three stay as they are until the segment is read. A picture's first segment begins the picture. DR_OK; DR_ERR_OOM;
+# DR_ERR_UNSUPPORTED for a P or B slice (roadmap 0.10.3); H265_ERR_BAD_DATA for a segment that begins inside what was
+# read of the picture, a dependent one whose slice was not read up to it, or one of a picture that never began here.
+# That CTBs were left out in front of one that is not dependent is no error here: H265SD_DONE says at the picture's end
+# whether all came.
+fn h265_sd_begin(d, a, sh, rbsp, len): i64 {
+    store64(d + H265SD_ENDED, 1);
+    store64(d + H265SD_ERR, DR_OK);
+    if (load64(sh + H265SH_FIRST) != 0) {
+        var e = h265_sd_picture(d, a);
+        if (e != DR_OK) { return h265_sd_fail(d, e); }
+    }
+    # (the record's grids are of the picture that began)
+    var wc = load64(a + H265ACT_W);
+    if ((load64(d + H265SD_N) != (wc * load64(a + H265ACT_H))) || (load64(d + H265SD_WC) != wc)) {
+        return h265_sd_fail(d, H265_ERR_BAD_DATA);
+    }
+    var dependent = load64(sh + H265SH_DEPENDENT);
+    var ok = load64(d + H265SD_DS_OK);
+    store64(d + H265SD_DS_OK, 0);
+    if (load64(sh + H265SH_TYPE) != H265_SLICE_I) { return h265_sd_fail(d, DR_ERR_UNSUPPORTED); }
+    var addr = load64(sh + H265SH_ADDR);
+    var ts = h265_act_ts(a, addr);
+    if (ts < load64(d + H265SD_NEXT)) { return h265_sd_fail(d, H265_ERR_BAD_DATA); }
+    if (ts != load64(d + H265SD_NEXT)) { ok = 0; }
+    if ((dependent != 0) && (ok == 0)) { return h265_sd_fail(d, H265_ERR_BAD_DATA); }
+    store64(d + H265SD_NEXT, ts);
+    var s = a + H265ACT_SPS;
+    var p = a + H265ACT_PPS;
+    store64(d + H265SD_ACT, a);
+    store64(d + H265SD_SH, sh);
+    store64(d + H265SD_RBSP, rbsp);
+    store64(d + H265SD_LEN, len);
+    store64(d + H265SD_W, load64(s + H265SPS_W));
+    store64(d + H265SD_H, load64(s + H265SPS_H));
+    store64(d + H265SD_CTB, load64(s + H265SPS_CTB));
+    store64(d + H265SD_MIN_CB, load64(s + H265SPS_MIN_CB));
+    store64(d + H265SD_MIN_TB, load64(s + H265SPS_MIN_TB));
+    store64(d + H265SD_MAX_TB, load64(s + H265SPS_MAX_TB));
+    store64(d + H265SD_MIN_QG, load64(s + H265SPS_CTB) - load64(p + H265PPS_CU_QP_DEPTH));
+    store64(d + H265SD_QP_BD, (load64(s + H265SPS_DEPTH_Y) - 8) * 6);
+    store64(d + H265SD_DEPTH_MAX, load64(s + H265SPS_DEPTH_INTRA));
+    store64(d + H265SD_QP_ON, load64(p + H265PPS_CU_QP));
+    store64(d + H265SD_BYPASS_ON, load64(p + H265PPS_BYPASS));
+    store64(d + H265SD_SKIP_ON, load64(p + H265PPS_TSKIP));
+    store64(d + H265SD_HIDING, load64(p + H265PPS_SIGN_HIDING));
+    store64(d + H265SD_SYNC, load64(p + H265PPS_SYNC));
+    store64(d + H265SD_SAO_Y, load64(sh + H265SH_SAO_Y));
+    store64(d + H265SD_SAO_C, load64(sh + H265SH_SAO_C));
+    store64(d + H265SD_ADDR, load64(sh + H265SH_SLICE_ADDR));
+    var x = addr % load64(a + H265ACT_W);
+    var y = addr / load64(a + H265ACT_W);
+    var t = 0;
+    while (load16(a + H265ACT_COL_BD + (t * 2) + 2) <= x) { t = t + 1; }
+    store64(d + H265SD_TX, t);
+    store64(d + H265SD_MID_SEG, x != load16(a + H265ACT_COL_BD + (t * 2)));
+    if (dependent == 0) { store64(d + H265SD_MID_ROW, load64(d + H265SD_MID_SEG)); }
+    t = 0;
+    while (load16(a + H265ACT_ROW_BD + (t * 2) + 2) <= y) { t = t + 1; }
+    store64(d + H265SD_TY, t);
+    store64(d + H265SD_X, x);
+    store64(d + H265SD_Y, y);
+    store64(d + H265SD_AT, load64(sh + H265SH_DATA));
+    h265_cabac_data(load64(d + H265SD_CABAC), rbsp, len);
+    store64(d + H265SD_ENDED, 0);
+    return DR_OK;
+}
+
+# ================================================================
+# The segment, a CTU at a time (7.3.8.1, 9.3.1)
+# ================================================================
+
+# The next CTU: DR_OK, H265SD_ENDED 1 behind the segment's last; or the segment's error, and nothing more is read of it.
+fn h265_sd_ctu(d): i64 {
+    if (load64(d + H265SD_ERR) != DR_OK) { return load64(d + H265SD_ERR); }
+    if (load64(d + H265SD_ENDED) != 0) { return DR_ERR_BOUNDS; }
+    var a = load64(d + H265SD_ACT);
+    var cb = load64(d + H265SD_CABAC);
+    var x = load64(d + H265SD_X);
+    var y = load64(d + H265SD_Y);
+    var wc = load64(d + H265SD_WC);
+    var col = a + H265ACT_COL_BD + (load64(d + H265SD_TX) * 2);   # the tile's first column, and behind it its end
+    var row = a + H265ACT_ROW_BD + (load64(d + H265SD_TY) * 2);
+    var rs = (y * wc) + x;
+    var slices = load64(d + H265SD_SLICE);
+    var addr = load64(d + H265SD_ADDR);
+    store32(slices + (rs * 4), addr);
+    var left = 0;   # 6.4.1: 1 where the CTB on that side is in the same slice and tile
+    var up = 0;
+    if (x > load16(col)) { left = load32(slices + ((rs - 1) * 4)) == addr; }
+    if (y > load16(row)) { up = load32(slices + ((rs - wc) * 4)) == addr; }
+    if (load64(d + H265SD_AT) >= 0) { h265_sd_start(d, a, cb, x, y, load16(col), load16(col + 2), load16(row)); }
+    # what the CTU finds of its neighbours
+    store64(d + H265SD_MODE_UP, 0x0101010101010101);   # 8.4.2: INTRA_DC, whatever is above the CTB
+    store64(d + H265SD_MODE_UP + 8, 0x0101010101010101);
+    if (left == 0) {
+        store64(d + H265SD_MODE_LEFT, 0x0101010101010101);
+        store64(d + H265SD_MODE_LEFT + 8, 0x0101010101010101);
+        store64(d + H265SD_DEPTH_LEFT, 0);
+    }
+    var ctb = load64(d + H265SD_CTB);
+    if (up == 0) { dr_fill(load64(d + H265SD_DEPTH_UP) + (x << (ctb - 3)), 0, 1 << (ctb - 3)); }
+    store64(d + H265SD_NCU, 0);
+    store64(d + H265SD_NTU, 0);
+    store64(d + H265SD_NLEVEL, 0);
+    var o = load64(d + H265SD_SAO) + (rs * H265SAO_SIZE);
+    store64(o, 0);
+    store64(o + 8, 0);
+    store64(o + 16, 0);
+    if ((load64(d + H265SD_SAO_Y) | load64(d + H265SD_SAO_C)) != 0) { h265_sd_sao(d, cb, o, left, up); }
+    h265_sd_quadtree(d, cb, x << ctb, y << ctb, ctb, 0);
+    if (h265_cabac_over(cb) != 0) { return h265_sd_fail(d, DR_ERR_TRUNCATED); }
+    if (load64(d + H265SD_ERR) != DR_OK) { return load64(d + H265SD_ERR); }
+    # 9.3.1: behind the second CTB of a row of its tile. (Behind the first too, where a tile lies to its left; nothing
+    # uses that before the second replaces it: 9.3.2.1 asks for the CTB above and to the right.)
+    if ((load64(d + H265SD_SYNC) != 0) && (x == (load16(col) + 1))) { h265_cabac_store(cb, H265CB_WPP); }
+    return h265_sd_next(d, a, cb, x, y, col, row);
+}
+
+# 9.3.2.1: the context variables and the engine at the start of a segment, a tile, or a row of CTBs under wavefronts
+fn h265_sd_start(d, a, cb, x, y, x0, x1, y0): i64 {
+    var sh = load64(d + H265SD_SH);
+    var qp = load64(sh + H265SH_QP);
+    var fresh = 1;
+    var from = 0;    # the store the context variables come from, 0 for none
+    if ((x == x0) && (y == y0)) {
+        from = 0;
+    } else {
+        if ((x == x0) && (load64(d + H265SD_SYNC) != 0)) {
+            # the CTB above and to the right, available where it is in the same slice and tile (which has a row above)
+            if ((x + 1) < x1) {
+                var t = ((y - 1) * load64(d + H265SD_WC)) + x + 1;
+                if (load32(load64(d + H265SD_SLICE) + (t * 4)) == load64(d + H265SD_ADDR)) { from = H265CB_WPP; }
+            }
+        } else {
+            if (load64(sh + H265SH_DEPENDENT) != 0) {
+                from = H265CB_DS;
+                fresh = 0;
+            }
+        }
+    }
+    if (from != 0) { h265_cabac_sync(cb, from); } else { h265_cabac_contexts(cb, 0, qp); }
+    if (fresh != 0) { store64(d + H265SD_QP, qp); }   # 8.6.1: qPY_PREV at the first quantization group of a slice, a
+    # tile, a row of CTBs under wavefronts; that of a dependent segment goes on from the segment before
+    if (h265_cabac_start(cb, load64(d + H265SD_AT)) != DR_OK) { h265_sd_fail(d, H265_ERR_BAD_DATA); }
+    # 7.4.3.3.1: under wavefronts a slice that begins inside a row of CTBs ends in it, and so does a segment
+    if ((x == x0) && (load64(d + H265SD_SYNC) != 0)) {
+        if ((load64(d + H265SD_MID_ROW) | load64(d + H265SD_MID_SEG)) != 0) { h265_sd_fail(d, H265_ERR_BAD_DATA); }
+    }
+    store64(d + H265SD_AT, 0 - 1);
+    return DR_OK;
+}
+
+# Behind a CTU: end_of_slice_segment_flag, the place of the next one, and end_of_subset_one_bit where a substream ends
+fn h265_sd_next(d, a, cb, x, y, col, row): i64 {
+    store64(d + H265SD_DONE, load64(d + H265SD_DONE) + 1);
+    store64(d + H265SD_NEXT, load64(d + H265SD_NEXT) + 1);
+    var at = 0;
+    if (h265_cabac_terminate(cb) != 0) {
+        var e = h265_cabac_finish(cb, &at);
+        if (e != DR_OK) { return h265_sd_fail(d, e); }
+        var rbsp = load64(d + H265SD_RBSP);   # rbsp_slice_segment_trailing_bits( ): zeros, cabac_zero_words, and
+        # nothing else
+        var len = load64(d + H265SD_LEN);
+        while (at < len) {
+            if (load8(rbsp + at) != 0) { return h265_sd_fail(d, H265_ERR_BAD_DATA); }
+            at = at + 1;
+        }
+        h265_cabac_store(cb, H265CB_DS);
+        store64(d + H265SD_DS_OK, 1);
+        store64(d + H265SD_ENDED, 1);
+        return DR_OK;
+    }
+    x = x + 1;
+    var subset = 0;
+    if (x == load16(col + 2)) {   # the next row of the tile, or the next tile
+        x = load16(col);
+        y = y + 1;
+        subset = load64(d + H265SD_SYNC);
+        if (y == load16(row + 2)) {
+            subset = 1;
+            var tx = load64(d + H265SD_TX) + 1;
+            var ty = load64(d + H265SD_TY);
+            if (tx == load64(a + H265ACT_COLS)) {
+                tx = 0;
+                ty = ty + 1;
+            }
+            if (ty == load64(a + H265ACT_ROWS)) { return h265_sd_fail(d, H265_ERR_BAD_DATA); }   # the picture's end,
+            # and no segment's
+            store64(d + H265SD_TX, tx);
+            store64(d + H265SD_TY, ty);
+            x = load16(a + H265ACT_COL_BD + (tx * 2));
+            y = load16(a + H265ACT_ROW_BD + (ty * 2));
+        }
+    }
+    store64(d + H265SD_X, x);
+    store64(d + H265SD_Y, y);
+    if (subset != 0) {
+        if (h265_cabac_terminate(cb) == 0) { return h265_sd_fail(d, H265_ERR_BAD_DATA); }
+        var bad = h265_cabac_finish(cb, &at);
+        if (bad != DR_OK) { return h265_sd_fail(d, bad); }
+        store64(d + H265SD_AT, at);
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# sao( ) (7.3.8.3, 7.4.9.3)
+# ================================================================
+fn h265_sd_sao(d, cb, o, left, up): i64 {
+    var from = 0;
+    if (left != 0) { from = h265_cabac_bin(cb, H265CTX_SAO_MERGE_FLAG); }
+    if ((from == 0) && (up != 0)) { from = h265_cabac_bin(cb, H265CTX_SAO_MERGE_FLAG) * 2; }
+    if (from != 0) {
+        var other = o - H265SAO_SIZE;
+        if (from == 2) { other = o - (load64(d + H265SD_WC) * H265SAO_SIZE); }
+        store64(o, load64(other));
+        store64(o + 8, load64(other + 8));
+        store64(o + 16, load64(other + 16));
+        store8(o + H265SAO_MERGE, from);
+        return DR_OK;
+    }
+    var type = 0;
+    var c = 0;
+    while (c < 3) {
+        var on = load64(d + H265SD_SAO_Y);
+        if (c > 0) { on = load64(d + H265SD_SAO_C); }
+        if ((on != 0) && (c < 2)) {   # Cr has Cb's type, and its class
+            type = h265_cabac_bin(cb, H265CTX_SAO_TYPE_IDX);
+            if (type != 0) { type = 1 + h265_cabac_bypass(cb); }
+        }
+        if ((on != 0) && (type != 0)) { h265_sd_sao_offsets(d, cb, o + (c * 8), c, type); }
+        c = c + 1;
+    }
+    return DR_OK;
+}
+fn h265_sd_sao_offsets(d, cb, o, c, type): i64 {
+    var depth = load64(load64(d + H265SD_ACT) + H265ACT_SPS + H265SPS_DEPTH_Y);
+    if (c > 0) { depth = load64(load64(d + H265SD_ACT) + H265ACT_SPS + H265SPS_DEPTH_C); }
+    var most = (1 << (depth - 5)) - 1;   # (10 bits at most: Table 9-43)
+    store8(o + H265SAO_TYPE, type);
+    var i = 0;
+    while (i < 4) {
+        var v = 0;
+        while ((v < most) && (h265_cabac_bypass(cb) != 0)) { v = v + 1; }
+        if ((type == 2) && (i > 1)) { v = 0 - v; }
+        store8(o + H265SAO_OFFSET + i, v & 255);
+        i = i + 1;
+    }
+    if (type == 1) {
+        i = 0;
+        while (i < 4) {
+            var b = load8(o + H265SAO_OFFSET + i);
+            if ((b != 0) && (h265_cabac_bypass(cb) != 0)) { store8(o + H265SAO_OFFSET + i, 256 - b); }
+            i = i + 1;
+        }
+        store8(o + H265SAO_AUX, h265_cabac_bypass_n(cb, 5));
+        return DR_OK;
+    }
+    var class = 0;
+    if (c == 2) {   # Cr's is Cb's
+        class = load8(o + H265SAO_AUX - 8);
+    } else {
+        class = h265_cabac_bypass_n(cb, 2);
+    }
+    store8(o + H265SAO_AUX, class);
+    return DR_OK;
+}
+
+# ================================================================
+# coding_quadtree( ) (7.3.8.4)
+# ================================================================
+fn h265_sd_quadtree(d, cb, x0, y0, log2, depth): i64 {
+    var size = 1 << log2;
+    var w = load64(d + H265SD_W);
+    var h = load64(d + H265SD_H);
+    var split = log2 > load64(d + H265SD_MIN_CB);
+    if ((split != 0) && ((x0 + size) <= w) && ((y0 + size) <= h)) {
+        var inside = (1 << load64(d + H265SD_CTB)) - 1;
+        var c = H265CTX_SPLIT_CU_FLAG;   # 9.3.4.2.2
+        c = c + (load8(d + H265SD_DEPTH_LEFT + ((y0 & inside) >> 3)) > depth);
+        c = c + (load8(load64(d + H265SD_DEPTH_UP) + (x0 >> 3)) > depth);
+        split = h265_cabac_bin(cb, c);
+    }
+    if (log2 >= load64(d + H265SD_MIN_QG)) { h265_sd_group(d, x0, y0); }
+    if (split == 0) { return h265_sd_unit(d, cb, x0, y0, log2, depth); }
+    var x1 = x0 + (size >> 1);
+    var y1 = y0 + (size >> 1);
+    h265_sd_quadtree(d, cb, x0, y0, log2 - 1, depth + 1);
+    if (x1 < w) { h265_sd_quadtree(d, cb, x1, y0, log2 - 1, depth + 1); }
+    if (y1 < h) { h265_sd_quadtree(d, cb, x0, y1, log2 - 1, depth + 1); }
+    if ((x1 < w) && (y1 < h)) { h265_sd_quadtree(d, cb, x1, y1, log2 - 1, depth + 1); }
+    return DR_OK;
+}
+
+# A quantization group begins at x0, y0: what is predicted for its coding units' QpY (8.6.1). A neighbour outside this
+# CTB counts as qPY_PREV, and one inside it is always available.
+fn h265_sd_group(d, x0, y0): i64 {
+    store64(d + H265SD_QP_CODED, 0);
+    store64(d + H265SD_QP_DELTA, 0);
+    var inside = (1 << load64(d + H265SD_CTB)) - 1;
+    var a = load64(d + H265SD_QP);
+    var b = a;
+    if ((x0 & inside) != 0) { a = load8(d + H265SD_QP_LEFT + ((y0 & inside) >> 3)) - 64; }
+    if ((y0 & inside) != 0) { b = load8(d + H265SD_QP_UP + ((x0 & inside) >> 3)) - 64; }
+    store64(d + H265SD_QP_PRED, (a + b + 1) >>> 1);   # (8-282)
+    return DR_OK;
+}
+
+# ================================================================
+# coding_unit( ) (7.3.8.5) of an I slice
+# ================================================================
+fn h265_sd_unit(d, cb, x0, y0, log2, depth): i64 {
+    var nth = load64(d + H265SD_NCU);
+    var cu = load64(d + H265SD_CUS) + (nth * H265CU_SIZE);
+    store64(d + H265SD_NCU, nth + 1);
+    store32(cu + H265CU_X, x0);
+    store32(cu + H265CU_Y, y0);
+    store32(cu + H265CU_LOG2, log2);
+    store32(cu + H265CU_TU, load64(d + H265SD_NTU));
+    var flags = H265CU_INTRA;
+    if ((load64(d + H265SD_BYPASS_ON) != 0) && (h265_cabac_bin(cb, H265CTX_CU_TRANSQUANT_BYPASS_FLAG) != 0)) {
+        flags = flags | H265CU_BYPASS;
+    }
+    # part_mode of an intra coding unit: "1" is PART_2Nx2N, "0" PART_NxN (Table 9-45)
+    if ((log2 == load64(d + H265SD_MIN_CB)) && (h265_cabac_bin(cb, H265CTX_PART_MODE) == 0)) {
+        flags = flags | H265CU_NXN;
+    }
+    var s = load64(d + H265SD_ACT) + H265ACT_SPS;
+    if ((load64(s + H265SPS_PCM) != 0) && ((flags & H265CU_NXN) == 0)) {
+        if ((log2 >= load64(s + H265SPS_PCM_MIN)) && (log2 <= load64(s + H265SPS_PCM_MAX))) {
+            if (h265_cabac_terminate(cb) != 0) { flags = flags | H265CU_IPCM; }
+        }
+    }
+    store32(cu + H265CU_FLAGS, flags);
+    var inside = (1 << load64(d + H265SD_CTB)) - 1;
+    var n = 1 << (log2 - 3);   # what it covers, 8 samples a step
+    dr_fill(d + H265SD_DEPTH_LEFT + ((y0 & inside) >> 3), depth, n);
+    dr_fill(load64(d + H265SD_DEPTH_UP) + (x0 >> 3), depth, n);
+    h265_sd_unit_qp(d, cu);
+    if ((flags & H265CU_IPCM) != 0) {
+        h265_sd_pcm(d, cb, cu, s, log2);
+        h265_sd_modes(d, x0, y0, 1 << (log2 - 2), 1);   # 8.4.2: INTRA_DC to its neighbours
+    } else {
+        h265_sd_intra(d, cb, cu, x0, y0, log2, flags);
+        h265_sd_tree(d, cb, cu, x0, y0, 0, log2, 0, 3);
+    }
+    store32(cu + H265CU_TUS, load64(d + H265SD_NTU) - load32(cu + H265CU_TU));
+    var qp = load64(cu + H265CU_QP);
+    store64(d + H265SD_QP, qp);
+    dr_fill(d + H265SD_QP_LEFT + ((y0 & inside) >> 3), qp + 64, n);
+    dr_fill(d + H265SD_QP_UP + ((x0 & inside) >> 3), qp + 64, n);
+    return DR_OK;
+}
+
+# QpY of a coding unit by what is known of CuQpDeltaVal (8-283)
+fn h265_sd_unit_qp(d, cu): i64 {
+    var bd = load64(d + H265SD_QP_BD);
+    var qp = load64(d + H265SD_QP_PRED) + load64(d + H265SD_QP_DELTA) + 52 + (2 * bd);
+    store64(cu + H265CU_QP, (qp % (52 + bd)) - bd);
+    return DR_OK;
+}
+
+# pcm_sample( ) (7.3.8.7), stepped over: where it lies is the unit's to say. The engine begins again behind it (9.3.1).
+fn h265_sd_pcm(d, cb, cu, s, log2): i64 {
+    var at = 0;
+    var e = h265_cabac_finish(cb, &at);
+    # luma, then half as many samples of chroma: 64 or more, so whole bytes
+    var bytes = load64(s + H265SPS_PCM_DEPTH_Y) << ((log2 * 2) - 3);
+    bytes = bytes + (load64(s + H265SPS_PCM_DEPTH_C) << ((log2 * 2) - 4));
+    store32(cu + H265CU_PCM, at);
+    if ((e == DR_OK) && ((at + bytes) > load64(d + H265SD_LEN))) { e = DR_ERR_TRUNCATED; }
+    if (e != DR_OK) {   # (and the engine goes on over whatever it has, to the CTU's end)
+        h265_sd_fail(d, e);
+        return DR_OK;
+    }
+    #ifdef H265_TRACE_BINS
+    h265_sd_pcm_trace(load64(d + H265SD_RBSP) + at, 1 << (log2 * 2), s);
+    #endif
+    if (h265_cabac_start(cb, at + bytes) != DR_OK) { h265_sd_fail(d, H265_ERR_BAD_DATA); }
+    return DR_OK;
+}
+#ifdef H265_TRACE_BINS
+fn h265_sd_pcm_trace(p, n, s): i64 {
+    var pos = 0;
+    var i = 0;
+    while (i < (n + (n >> 1))) {
+        var bits = load64(s + H265SPS_PCM_DEPTH_Y);
+        if (i >= n) { bits = load64(s + H265SPS_PCM_DEPTH_C); }
+        var v = 0;
+        while (bits > 0) {
+            v = (v << 1) | ((load8(p + (pos >> 3)) >> (7 - (pos & 7))) & 1);
+            pos = pos + 1;
+            bits = bits - 1;
+        }
+        dr_tr_word((4 << 28) | v);
+        i = i + 1;
+    }
+    return 0;
+}
+#endif
+
+# IntraPredModeY `mode` for a prediction block of n times 4 samples a side at x, y, to its neighbours
+fn h265_sd_modes(d, x, y, n, mode): i64 {
+    var inside = (1 << load64(d + H265SD_CTB)) - 1;
+    dr_fill(d + H265SD_MODE_LEFT + ((y & inside) >> 2), mode, n);
+    dr_fill(d + H265SD_MODE_UP + ((x & inside) >> 2), mode, n);
+    return 0;
+}
+
+# The intra prediction modes of a coding unit: prev_intra_luma_pred_flag of each prediction block, then mpm_idx or
+# rem_intra_luma_pred_mode of each, then intra_chroma_pred_mode
+fn h265_sd_intra(d, cb, cu, x0, y0, log2, flags): i64 {
+    var blocks = 1;
+    var half = 1 << log2;
+    if ((flags & H265CU_NXN) != 0) {
+        blocks = 4;
+        half = half >> 1;
+    }
+    var prev = 0;   # by block, bit i
+    var i = 0;
+    while (i < blocks) {
+        prev = prev | (h265_cabac_bin(cb, H265CTX_PREV_INTRA_LUMA_PRED_FLAG) << i);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < blocks) {
+        var x = x0 + ((i & 1) * half);
+        var y = y0 + ((i >> 1) * half);
+        var known = (prev >> i) & 1;
+        var k = 0;
+        if (known != 0) {   # mpm_idx: TR of cMax 2
+            if (h265_cabac_bypass(cb) != 0) { k = 1 + h265_cabac_bypass(cb); }
+        } else {
+            k = h265_cabac_bypass_n(cb, 5);
+        }
+        var mode = h265_sd_luma_mode(d, x, y, known, k);
+        h265_sd_modes(d, x, y, half >> 2, mode);
+        store8(cu + H265CU_MODES + i, mode);
+        i = i + 1;
+    }
+    var first = load8(cu + H265CU_MODES);
+    if (blocks == 1) { store32(cu + H265CU_MODES, first * 0x01010101); }
+    var chroma = first;   # intra_chroma_pred_mode 4, "0" (Table 9-46): 8.4.3
+    if (h265_cabac_bin(cb, H265CTX_INTRA_CHROMA_PRED_MODE) != 0) {
+        chroma = (0x010A1A00 >> (h265_cabac_bypass_n(cb, 2) * 8)) & 255;   # Table 8-2: planar, 26, 10, DC
+        if (chroma == first) { chroma = 34; }
+    }
+    store32(cu + H265CU_MODE_C, chroma);
+    return DR_OK;
+}
+
+# IntraPredModeY (8.4.2) of the prediction block at x, y: candModeList[ k ] where `known`, else rem_intra_luma_pred_mode
+# k
+fn h265_sd_luma_mode(d, x, y, known, k): i64 {
+    var inside = (1 << load64(d + H265SD_CTB)) - 1;
+    var a = load8(d + H265SD_MODE_LEFT + ((y & inside) >> 2));
+    var b = load8(d + H265SD_MODE_UP + ((x & inside) >> 2));
+    var c = 26;
+    if (a == b) {
+        if (a < 2) {   # (8-21) to (8-23)
+            a = 0;
+            b = 1;
+        } else {   # (8-24) to (8-26)
+            b = 2 + ((a + 29) & 31);
+            c = 2 + ((a - 1) & 31);
+        }
+    } else {
+        if ((a != 0) && (b != 0)) {
+            c = 0;
+        } else {
+            if ((a != 1) && (b != 1)) { c = 1; }
+        }
+    }
+    if (known != 0) {
+        if (k == 0) { return a; }
+        if (k == 1) { return b; }
+        return c;
+    }
+    var swap = a;   # (8-29) to (8-31): in rising order
+    if (a > b) { a = b; b = swap; }
+    swap = a;
+    if (a > c) { a = c; c = swap; }
+    swap = b;
+    if (b > c) { b = c; c = swap; }
+    if (k >= a) { k = k + 1; }
+    if (k >= b) { k = k + 1; }
+    if (k >= c) { k = k + 1; }
+    return k;
+}
+
+# ================================================================
+# transform_tree( ) (7.3.8.8) and transform_unit( ) (7.3.8.10)
+# ================================================================
+# cbf: cbf_cb and cbf_cr of the block this one is a quarter of, in bits 0 and 1, both 1 at trafoDepth 0. blk: blkIdx.
+fn h265_sd_tree(d, cb, cu, x0, y0, blk, log2, depth, cbf): i64 {
+    var nxn = 0;
+    if ((load32(cu + H265CU_FLAGS) & H265CU_NXN) != 0) { nxn = 1; }   # IntraSplitFlag
+    var split = 0;
+    if (log2 > load64(d + H265SD_MAX_TB)) {
+        split = 1;
+    } else {
+        if ((nxn != 0) && (depth == 0)) {
+            split = 1;
+        } else {
+            if ((log2 > load64(d + H265SD_MIN_TB)) && (depth < (load64(d + H265SD_DEPTH_MAX) + nxn))) {
+                split = h265_cabac_bin(cb, H265CTX_SPLIT_TRANSFORM_FLAG + 5 - log2);
+            }
+        }
+    }
+    if (log2 > 2) {
+        if ((cbf & 1) != 0) { cbf = cbf - 1 + h265_cabac_bin(cb, H265CTX_CBF_CHROMA + depth); }
+        if ((cbf & 2) != 0) { cbf = (cbf & 1) | (h265_cabac_bin(cb, H265CTX_CBF_CHROMA + depth) << 1); }
+    }
+    if (split != 0) {
+        var half = 1 << (log2 - 1);
+        h265_sd_tree(d, cb, cu, x0, y0, 0, log2 - 1, depth + 1, cbf);
+        h265_sd_tree(d, cb, cu, x0 + half, y0, 1, log2 - 1, depth + 1, cbf);
+        h265_sd_tree(d, cb, cu, x0, y0 + half, 2, log2 - 1, depth + 1, cbf);
+        h265_sd_tree(d, cb, cu, x0 + half, y0 + half, 3, log2 - 1, depth + 1, cbf);
+        return DR_OK;
+    }
+    var luma = h265_cabac_bin(cb, H265CTX_CBF_LUMA + (depth == 0));   # (an intra unit's is always sent)
+    return h265_sd_tu(d, cb, cu, x0, y0, blk, log2, luma, cbf);
+}
+
+fn h265_sd_tu(d, cb, cu, x0, y0, blk, log2, luma, cbf): i64 {
+    var nth = load64(d + H265SD_NTU);
+    var tu = load64(d + H265SD_TUS) + (nth * H265TU_SIZE);
+    store64(d + H265SD_NTU, nth + 1);
+    var half = 1 << (load32(cu + H265CU_LOG2) - 1);   # the quarter of the unit the block is in, or begins in
+    var quarter = ((x0 - load32(cu + H265CU_X)) >= half) + (((y0 - load32(cu + H265CU_Y)) >= half) << 1);
+    var mode = load8(cu + H265CU_MODES + quarter);
+    var flags = 0;
+    if ((log2 > 2) || (blk == 3)) { flags = H265TU_CHROMA; }
+    store32(tu + H265TU_X, x0);
+    store32(tu + H265TU_Y, y0);
+    store32(tu + H265TU_LOG2, log2);
+    store32(tu + H265TU_CU, load64(d + H265SD_NCU) - 1);
+    store32(tu + H265TU_MODE_Y, mode);
+    store32(tu + H265TU_AT, load64(d + H265SD_NLEVEL));
+    store64(tu + H265TU_N, 0);
+    store32(tu + H265TU_N + 8, 0);
+    if ((luma | cbf) != 0) {
+        if ((load64(d + H265SD_QP_ON) != 0) && (load64(d + H265SD_QP_CODED) == 0)) { h265_sd_delta_qp(d, cb, cu); }
+        if (luma != 0) { flags = flags | h265_sd_block(d, cb, cu, tu, log2, 0, mode); }
+        if ((flags & H265TU_CHROMA) != 0) {
+            var c = 2;
+            if (log2 > 2) { c = log2 - 1; }
+            mode = load32(cu + H265CU_MODE_C);
+            if ((cbf & 1) != 0) { flags = flags | h265_sd_block(d, cb, cu, tu, c, 1, mode); }
+            if ((cbf & 2) != 0) { flags = flags | h265_sd_block(d, cb, cu, tu, c, 2, mode); }
+        }
+    }
+    store32(tu + H265TU_FLAGS, flags);
+    return DR_OK;
+}
+
+# delta_qp( ) (7.3.8.14): cu_qp_delta_abs (9.3.3.10) and its sign, and QpY of the coding unit by them
+fn h265_sd_delta_qp(d, cb, cu): i64 {
+    store64(d + H265SD_QP_CODED, 1);
+    var v = 0;
+    var c = H265CTX_CU_QP_DELTA_ABS;
+    while ((v < 5) && (h265_cabac_bin(cb, c) != 0)) {
+        v = v + 1;
+        c = H265CTX_CU_QP_DELTA_ABS + 1;
+    }
+    if (v == 5) {   # EG0
+        var k = 0;
+        while ((k < 7) && (h265_cabac_bypass(cb) != 0)) {   # (seven bins of 1 are 127 and more)
+            v = v + (1 << k);
+            k = k + 1;
+        }
+        v = v + h265_cabac_bypass_n(cb, k);
+    }
+    if ((v != 0) && (h265_cabac_bypass(cb) != 0)) { v = 0 - v; }
+    var half = load64(d + H265SD_QP_BD) >> 1;
+    if ((v < (0 - 26 - half)) || (v > (25 + half))) {   # 7.4.9.14
+        h265_sd_fail(d, H265_ERR_BAD_DATA);
+        v = 0;
+    }
+    store64(d + H265SD_QP_DELTA, v);
+    return h265_sd_unit_qp(d, cu);
+}
+
+# residual_coding( ) of the transform unit's block of colour component c, whose intra prediction mode is `mode`: its
+# levels, and their number in the unit's record. Returns the flag of c's transform_skip_flag, or 0.
+fn h265_sd_block(d, cb, cu, tu, log2, c, mode): i64 {
+    var chroma = c > 0;
+    var bypass = load32(cu + H265CU_FLAGS) & H265CU_BYPASS;
+    var skip = 0;
+    if ((log2 == 2) && (load64(d + H265SD_SKIP_ON) != 0) && (bypass == 0)) {
+        if (h265_cabac_bin(cb, H265CTX_TRANSFORM_SKIP_FLAG_LUMA + chroma) != 0) { skip = H265TU_SKIP_Y << c; }
+    }
+    var scan = 0;   # 7.4.9.11: small blocks by their mode, near the horizontal by columns, near the vertical by rows
+    if ((log2 == 2) || ((log2 == 3) && (c == 0))) {
+        if ((mode >= 6) && (mode <= 14)) { scan = 2; }
+        if ((mode >= 22) && (mode <= 30)) { scan = 1; }
+    }
+    var hiding = load64(d + H265SD_HIDING);
+    if (bypass != 0) { hiding = 0; }
+    var at = load64(d + H265SD_NLEVEL);
+    var n = h265_residual(cb, log2, chroma, scan, hiding, load64(d + H265SD_LEVELS) + (at * 4));
+    if (n < 0) {
+        h265_sd_fail(d, H265_ERR_BAD_DATA);
+        n = 0;
+    }
+    store64(d + H265SD_NLEVEL, at + n);
+    store32(tu + H265TU_N + (c * 4), n);
+    return skip;
+}

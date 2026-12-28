@@ -19,22 +19,29 @@ SECTIONS:
            over HM's reading of the headers; and the port against HM's own log: the pictures it decodes, in order, with
            their counts, sub-layers and lists. (No outside reader says which pictures are marked: the marks rest on the
            port, and show in HM's log where a later picture refers to one.)
+  data     every stream: the data of each segment of its I slices (0.10.1) against HM's, word by word: every bin with the
+           arithmetic decoder's range before and after it (one build of the driver has them traced), and out of the build
+           a decoder in use has what they come to, every SAO parameter, transform unit, level, prediction mode, QpY and
+           PCM sample (tests/h265/words.cyr); and the data end where the slice segment does.
+  random   the same over 400 random streams of small pictures, ten a case, for what the suite's do not have: made by a port
+           of the slice data's syntax (scripts/refs/h265_data_ref.py) that says itself what they hold, and so does HM.
   scope    every stream of the later versions: each slice segment is refused, by the name of the first reason of
            `refusal` that its SPS and PPS give as ffmpeg reads them, and the names are the table's; or, where the table
            says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff and refs hold for it, and
            "nothing" (no picture in the base layer) that none was found.
-What is compared: every VPS, SPS and PPS, every slice segment's header and every picture hash, whole.
+What is compared: every VPS, SPS and PPS, every slice segment's header, every picture hash and the I slices' data, whole.
 
-A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, scope 170, each ends MATCHED, REGRESSED or
+A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random 40, scope 170, each ends MATCHED, REGRESSED or
 SKIPPED, and one that could not be judged is REGRESSED. Nothing is scored from an earlier run's files but HM's header
-elements and log, kept under build/h265-hm by the sum of the stream and of the HM that read it.
+elements, log and sums of the slice data's words, kept under build/h265-hm by the sum of the stream and of the HM that
+read it.
 
 EXIT: 0 = every case ran and matched; 1 = a regression or an unjudgeable case; 2 = no regression, but something was
-skipped (no network for a zip, no HM, no ffmpeg). H265_CONF_ALLOW_SKIP=1 accepts a partial run (exit 0).
+skipped (no network for a zip, no HM, no ffmpeg, no text of the standard for the random streams). H265_CONF_ALLOW_SKIP=1 accepts a partial run (exit 0).
 
 ENVIRONMENT:
   H265_CONF_ONLY      a regex: run only the streams whose name matches
-  H265_CONF_SECTIONS  comma list of hm,ff,refs,scope (default all)
+  H265_CONF_SECTIONS  comma list of hm,ff,refs,data,random,scope (default all)
   H265_CONF_JOBS      parallel cases (default: the CPU count)
   H265_CONF_VECTORS   where the zips are cached, a directory for each folder (default build/h265-vectors)
   H265_CONF_KEEP=1    keep the work directories (build/h265-conformance/)
@@ -67,13 +74,15 @@ lib = load('conflib', 'scripts', 'conflib.py')
 WORK = os.path.join(ROOT, 'build', 'h265-conformance')
 VDIR = os.environ.get('H265_CONF_VECTORS', os.path.join(ROOT, 'build', 'h265-vectors'))
 PROG = os.path.join(ROOT, 'build', 'drishti-h265-conformance')
+PROG_BINS = os.path.join(ROOT, 'build', 'drishti-h265-bins')   # the same with H265_TRACE_BINS
 HM = os.path.join(ROOT, 'ref', 'hm', 'bin', 'TAppDecoderAnalyserStatic')
 HM_PLAIN = os.path.join(ROOT, 'ref', 'hm', 'bin', 'TAppDecoderStatic')
 HM_KEPT = os.path.join(ROOT, 'build', 'h265-hm')
 MANIFEST = os.path.join(ROOT, 'tests', 'h265', 'hevc_v1.tsv')
 BEYOND = os.path.join(ROOT, 'tests', 'h265', 'beyond.tsv')
 URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/%s/%s.zip'
-CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'scope': 170}
+CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'data': 147, 'random': 40, 'scope': 170}
+SEEDS = 10   # random streams a case
 TIMEOUT = 600   # seconds a program may take over one stream
 
 # HM's and ffmpeg's names for what the standard calls otherwise
@@ -289,6 +298,111 @@ def refs_case(v, stream, mine, theirs):
     return None, n + len(log)
 
 
+def our_words(stream, wd):
+    """drishti's words for the I slices' data: ([(PicOrderCntVal, segment address, slice_type, values)], the same of the bins,
+    None), or (None, None, why not); the case's directory wd is made anew"""
+    ref = sys.modules['h265_data_ref']
+    shutil.rmtree(wd, ignore_errors=True)
+    os.makedirs(os.path.join(wd, 'build'))
+    with open(os.path.join(wd, 'build', 'h265-input.265'), 'wb') as f:
+        f.write(stream)
+    out = []
+    for prog in (PROG, PROG_BINS):
+        r = subprocess.run([prog], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+        said = r.stdout.strip().split('\n')[-1]
+        if r.returncode != 0 or not re.match(r'SUMMARY nals=\d+ .*errors=\d+$', said):
+            return None, None, '%s ended with exit %d: %s' % (os.path.basename(prog), r.returncode, said[-160:])
+        with open(os.path.join(wd, 'build', 'h265-data.bin'), 'rb') as f:
+            out.append(ref.split(f.read()))
+    return out[0], out[1], None
+
+
+def summed(words):
+    return '%d:%s' % (len(words) // 4, hashlib.sha256(words).hexdigest())
+
+
+def hm_data(stream, path):
+    """([(PicOrderCntVal, segment address, sum of the bins, sum of the values)] of the I slices' segments HM decodes, None) or
+    (None, why not). The stream lies at `path`."""
+    if not os.path.exists(HM):
+        return None, 'skip: no HM (scripts/refs/h265_hm.py build)'
+    ref = sys.modules['h265_data_ref']
+    kept = os.path.join(HM_KEPT, hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12] + '.data')
+    if not os.path.exists(kept):
+        try:
+            read = ref.hm_words(HM, path)
+        except ref.Unjudged as e:
+            return None, str(e)
+        os.makedirs(HM_KEPT, exist_ok=True)
+        part = kept + '.part.%d' % os.getpid()
+        with open(part, 'w') as f:
+            for poc, address, kind_, bins, values in read:
+                if kind_ == ref.I:
+                    f.write('%d %d %s %s\n' % (poc, address, summed(bins), summed(values)))
+        os.replace(part, kept)
+    with open(kept) as f:
+        return [(int(a), int(b), c, d) for a, b, c, d in (x.split() for x in f)], None
+
+
+def data_case(v, stream, judged_, wd):
+    """why the data of the stream's I slices are not what HM reads, or None; and how many segments and words were compared"""
+    ref = sys.modules['h265_data_ref']
+    values, bins, why = our_words(stream, wd)
+    if why:
+        return why, 0, 0
+    path = os.path.join(wd, 'build', 'judged.265')
+    with open(path, 'wb') as f:
+        f.write(judged_)
+    hm, why = hm_data(judged_, path)
+    if hm is None:
+        return why, 0, 0
+    mine = [(b[0], b[1], summed(b[3]), summed(x[3])) for b, x in zip(bins, values)]
+    if len(bins) != len(values) or [b[:3] for b in bins] != [x[:3] for x in values]:
+        return 'the two builds of the driver do not read the same segments', 0, 0
+    if mine != hm:
+        n = next((i for i, (a, b) in enumerate(zip(mine, hm)) if a != b), min(len(mine), len(hm)))
+        if n in (len(mine), len(hm)) or mine[n][:2] != hm[n][:2]:
+            return 'segment %d of the I slices: %s, drishti %s' % (n, hm[n][:2] if n < len(hm) else 'no more',
+                                                                   mine[n][:2] if n < len(mine) else 'no more'), 0, 0
+        read = [s for s in ref.hm_words(HM, path) if s[2] == ref.I][n]   # (once more, for the word)
+        for name, own, theirs in (('bins', bins[n][3], read[3]), ('values', values[n][3], read[4])):
+            d = ref.differ(memoryview(own).cast('I').tolist(), theirs)
+            if d:
+                return 'POC %d, segment %d, %s: %s' % (mine[n][0], mine[n][1], name, d), 0, 0
+        return 'POC %d, segment %d: other sums, the same words' % mine[n][:2], 0, 0
+    return None, len(mine), sum(int(x.split(':')[0]) for m in mine for x in m[2:])
+
+
+class Seeds:
+    """ten random streams"""
+    folder = 'random'
+
+    def __init__(self, k):
+        self.first = 1 + k * SEEDS
+        self.name = 'random-%d' % self.first
+
+
+def random_case(v):
+    ref = sys.modules['h265_data_ref']
+    if not os.path.exists(ref.SPEC):
+        return ('random', v.name, 'SKIPPED', "no text of the standard (scripts/refs/h265_hm.py says what it is)")
+    tables, words, segs = ref.Tables(), 0, 0
+    for seed in range(v.first, v.first + SEEDS):
+        stream, written, _, _, _ = ref.random_stream(seed, tables)
+        wd = os.path.join(WORK, 'random-' + v.name)
+        why, n, w = data_case(v, stream, stream, wd)
+        if why is None:
+            said = [(a, summed(ref.packed(c.words)), summed(ref.packed(c.values))) for a, c, *_ in written]
+            with open(os.path.join(HM_KEPT, hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12] + '.data')) as f:
+                read = [(int(x[1]), x[2], x[3]) for x in (y.split() for y in f)]
+            if said != read:
+                why = 'HM does not read what was written'
+        if why is not None:
+            return ('random', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', 'seed %d: %s' % (seed, why))
+        segs, words = segs + n, words + w
+    return done('random', v, '%d segments, %d words' % (segs, words))
+
+
 def layer(u):
     """nuh_layer_id"""
     return (u[0] & 1) << 5 | u[1] >> 3
@@ -419,9 +533,18 @@ def first_difference(a, b):
 def case(v, sec):
     if sec == 'scope':
         return scope_case(v)
+    if sec == 'random':
+        return random_case(v)
     stream, why = v.stream()
     if stream is None:
         return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+    if sec == 'data':
+        why, n, words = data_case(v, stream, judged(v, stream), os.path.join(WORK, sec + '-' + v.name))
+        if why is not None:
+            return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+        if n == 0:
+            return (sec, v.name, 'REGRESSED', 'cannot judge: no I slice')
+        return done(sec, v, '%d segments, %d words' % (n, words))
     mine, why = ours(v, stream, sec)
     if mine is None:
         return (sec, v.name, 'REGRESSED', why)
@@ -611,7 +734,7 @@ def refusals(stream, known):
 
 def scope_case(v):
     if v.expect == 'decodes':
-        for sec in ('hm', 'refs') if FF_NOT & {v.name, v.folder} else ('hm', 'ff', 'refs'):
+        for sec in ('hm', 'refs', 'data') if FF_NOT & {v.name, v.folder} else ('hm', 'ff', 'refs', 'data'):
             r = case(v, sec)
             if r[2] != 'MATCHED':
                 return ('scope', v.name, r[2], '%s: %s' % (sec, r[3]))
@@ -696,18 +819,22 @@ def main():
         return 1
     only = os.environ.get('H265_CONF_ONLY', '')
     os.makedirs(WORK, exist_ok=True)
-    if os.path.exists(PROG):   # (a build that says it is done and writes nothing must not leave the last one's)
-        os.remove(PROG)
-    b = subprocess.run(['cyrius', 'build', 'programs/h265-conformance.cyr', PROG], cwd=ROOT, capture_output=True, text=True)
-    if b.returncode != 0 or not os.path.exists(PROG):
-        print('h265 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
-        return 1
+    for prog, how in ((PROG, []), (PROG_BINS, ['-D', 'H265_TRACE_BINS'])):
+        if os.path.exists(prog):   # (a build that says it is done and writes nothing must not leave the last one's)
+            os.remove(prog)
+        b = subprocess.run(['cyrius', 'build'] + how + ['programs/h265-conformance.cyr', prog], cwd=ROOT, capture_output=True,
+                           text=True)
+        if b.returncode != 0 or not os.path.exists(prog):
+            print('h265 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
+            return 1
+    load('h265_data_ref', 'scripts', 'refs', 'h265_data_ref.py')
     load('h265_slice_ref', 'scripts', 'refs', 'h265_slice_ref.py')
     load('h265_refs_ref', 'scripts', 'refs', 'h265_refs_ref.py')
     vectors = [v for v in manifest() if re.search(only, v.name)]
     vectors.sort(key=lambda v: -v.size)   # the longest first: the last to end is then a short one
     beyond = [v for v in manifest(BEYOND, Beyond) if re.search(only, v.name)]
-    jobs = [(case, (v, s)) for s in CASES if s in sections for v in (beyond if s == 'scope' else vectors)]
+    of = {'scope': beyond, 'random': [v for v in map(Seeds, range(CASES['random'])) if re.search(only, v.name)]}
+    jobs = [(case, (v, s)) for s in CASES if s in sections for v in of.get(s, vectors)]
     results = lib.run(jobs, int(os.environ.get('H265_CONF_JOBS', str(os.cpu_count() or 4))))
     partial = None
     if set(sections) != set(CASES):

@@ -1,0 +1,88 @@
+# tests/h265/run.cyr — a whole small H.265 stream through the parsers, its slices' data as words (tests/h265/words.cyr),
+# for tests/h265_cabac.tcyr and tests/h265_cu.tcyr. The including suite has src/main.cyr and tests/h265/words.cyr.
+
+enum H265rConst { H265R_ROOM = 262144; }   # the bytes a stream may have
+var R_Buf = 0;      # the stream, and its bytes
+var R_Len = 0;
+var R_Store = 0;
+var R_Act = 0;
+var R_Sd = 0;
+var R_Sh = 0;       # two H265Sh, taken in turns
+var R_Prev = 0;     # the segment before in the picture
+var R_Rbsp = 0;     # the last segment's RBSP, and its bytes
+var R_Size = 0;
+var R_Bins = 0;     # 1: the words are the bins
+
+fn hx_nibble(c): i64 {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+fn hx_add(s: cstring): i64 {
+    var i = 0;
+    while (load8(s + i) != 0) {
+        store8(R_Buf + R_Len, (hx_nibble(load8(s + i)) << 4) | hx_nibble(load8(s + i + 1)));
+        R_Len = R_Len + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+fn run_init(): i64 {
+    R_Buf = alloc(H265R_ROOM);
+    R_Store = h265_ps_store_new();
+    R_Act = h265_act_new();
+    R_Sd = h265_sd_new();
+    R_Sh = alloc(2 * H265SH_SIZE);
+    h265w_init(65536);
+    return 0;
+}
+fn mix(x, v): i64 { return (x * 1000003) ^ v; }
+
+# One segment's header, and its data where `data` is 1: DR_OK, or the first that fails
+fn run_segment(rb, n, type, tid, data): i64 {
+    var sh = R_Sh;
+    if (R_Prev == R_Sh) { sh = R_Sh + H265SH_SIZE; }
+    var e = h265_sh_parse(rb, n, type, tid, R_Store, R_Act, R_Prev, sh);
+    if (e != DR_OK) { return e; }
+    R_Prev = sh;
+    R_Rbsp = rb;
+    R_Size = n;
+    if (data == 0) { return DR_OK; }
+    h265w_word(load64(sh + H265SH_ADDR));
+    return h265w_segment(R_Sd, R_Act, sh, rb, n, R_Bins, 0);
+}
+# The stream R_Buf[ 0..R_Len ), up to its segment number `stop`, whose data are left to the caller (-1: whole). The
+# words are H265w_Buf's. DR_OK, or the first error.
+fn run_stream(stop): i64 {
+    H265w_Len = 0;
+    R_Prev = 0;
+    h265_ps_store_clear(R_Store);
+    var scan = alloc(DR_ANNEXB_SIZE);
+    dr_annexb_start(scan, R_Buf, R_Len);
+    var nal = 0;
+    var size = 0;
+    var k = 0;
+    while (dr_annexb_next(scan, &nal, &size) == DR_OK) {
+        var type = 0;
+        var layer = 0;
+        var tid = 0;
+        var e = h265_nal_hdr_parse(nal, size, &type, &layer, &tid);
+        var rb = 0;
+        var n = 0;
+        if (e == DR_OK) { e = dr_rbsp_extract(nal + 2, size - 2, &rb, &n); }
+        if ((e == DR_OK) && (type == H265_NAL_SPS_NUT)) { e = h265_ps_store_add_sps(R_Store, rb, n); }
+        if ((e == DR_OK) && (type == H265_NAL_PPS_NUT)) { e = h265_ps_store_add_pps(R_Store, rb, n); }
+        if ((e == DR_OK) && (h265_nal_is_slice(type) != 0)) {
+            e = run_segment(rb, n, type, tid, k != stop);
+            if (k == stop) { return e; }
+            k = k + 1;
+        }
+        if (e != DR_OK) { return e; }
+    }
+    return DR_OK;
+}
+fn run_sum(): i64 {
+    var x = 7;
+    var i = 0;
+    while (i < H265w_Len) { x = mix(x, load32(H265w_Buf + i)); i = i + 4; }
+    return x;
+}

@@ -2152,7 +2152,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (77 `[lib]` modules, in `[lib]` dependency order)
+## Source (80 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2230,11 +2230,14 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h265_slice.cyr` | `h265_` (`h265_ps_store_*` / `h265_act_*` / `h265_sh_*`) | the parameter-set store, the sets a picture is under with its tiles (6.5.1) and what is refused by name, `slice_segment_header()` (7.3.6) whole (0.10.0) |
 | `src/h265_sei.cyr` | `h265_` (`h265_sei_*`) | the decoded picture hash message (D.3.20): MD5, CRC or checksum of each component (0.10.0) |
 | `src/h265_dpb.cyr` | `h265_` (`h265_dpb_*`) | the decoded picture buffer as numbers (0.10.0): picture order count (8.3.1), the reference picture set and every mark (8.3.2), both reference picture lists (8.3.4), RASL and other pictures not decoded (8.1.3) |
+| `src/h265_cabac.cyr` | `h265_` (`h265_cabac_*`) | CABAC (0.10.1): the context variables, their initialisation, storage and synchronization (9.3.2), and the arithmetic decoder, which reads ahead 16 to 47 bits; `H265_TRACE_BINS` has every bin traced |
+| `src/h265_residual.cyr` | `h265_` (`h265_residual*`) | residual_coding( ) (7.3.8.11; 0.10.1): a transform block's levels, as words of place and value, with sign data hiding |
+| `src/h265_cu.cyr` | `h265_` (`h265_sd_*`) | slice_segment_data( ) of I slices (7.3.8; 0.10.1), a CTU at a time, with tiles, wavefronts and dependent segments: SAO, coding units with their modes, I_PCM and QpY, transform units, as records |
 | `src/vpx_bool.cyr` | `vbool_` | RFC 6386 boolean coder, decoder + encoder; the end of buffer at VP9 9.2's BoolMaxBits |
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 77 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 80 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2244,10 +2247,12 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
   (`tests/h265/hevc_v1.tsv`, cached in the gitignored `build/h265-vectors/`), every parameter set, slice segment header
   and picture hash element by element against HM's trace (`hm`) and ffmpeg's (`ff`); every order count, reference mark
-  and list against `scripts/refs/h265_refs_ref.py`, and that against HM's log (`refs`); and the 170 streams of the later
-  versions (`tests/h265/beyond.tsv`), refused by the name ffmpeg's reading gives or read like the others (`scope`).
-  Seconds, once HM's readings are
-  kept in `build/h265-hm/`. `H265_CONF_ONLY`, `_SECTIONS`, `_JOBS`. Exit 0 / 1 / 2.
+  and list against `scripts/refs/h265_refs_ref.py`, and that against HM's log (`refs`); the data of every I slice, bin by
+  bin with their ranges and value by value, against HM's (`data`, 0.10.1), and those of 400 random streams (`random`:
+  `scripts/refs/h265_data_ref.py` writes them); and the 170 streams of the later versions (`tests/h265/beyond.tsv`),
+  refused by the name ffmpeg's reading gives or read like the others (`scope`). It builds the driver twice, once with
+  `-D H265_TRACE_BINS`: the values are those of the build without. Under a minute, once HM's readings are kept in
+  `build/h265-hm/`, two minutes before. `H265_CONF_ONLY`, `_SECTIONS`, `_JOBS`. Exit 0 / 1 / 2.
 - `make conformance-h264` (0.9.0) — the H.264 arc's gate: the JVT vectors (`tests/h264/jvt.tsv`, cached in the
   gitignored `build/h264-vectors/`, fetched and sha256-checked by the script) against their own syntax traces,
   ffmpeg's header trace and the JM reference YUV under a ratchet expectation per vector, and x264 / openh264
