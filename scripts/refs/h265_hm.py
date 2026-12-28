@@ -4,6 +4,7 @@ HM is in this repository: it is cloned into the gitignored ref/ (BSD licence, re
 
   h265_hm.py build            clone (or check) ref/hm, add the trace, build both programs
   h265_hm.py trace S OUT      decode stream S with the trace on, into OUT (a file or a fifo)
+  h265_hm.py data S BINS VALUES    the same with the trace of the slice data (HM_DATA and HM_VALUES, below)
   h265_hm.py check S          trace S and hold the trace to 9.3.4.3 (below)
 
 Two programs come out, in ref/hm/bin: TAppDecoderStatic, HM as it is, and TAppDecoderAnalyserStatic, HM's own
@@ -17,6 +18,28 @@ THE TRACE (HM_BINS=OUT):
   c 4 512 510 0               the engine initialized (9.3.2.6): a slice segment, tile or wavefront row begins
   e I N VALUE                 N bits read past the contexts: bypass bins (9.3.4.3.4), PCM samples, alignment
   h NAME N VALUE              a syntax element of a header, by HM's name for it
+
+THE TRACE OF THE SLICE DATA (0.10.1), for a machine: words of 32 bits, the lowest byte first, bits 28 to 31 the kind. What
+drishti's driver writes of its own parse (programs/h265-conformance.cyr), so that the two compare as bytes. In both files
+  F  all ones, then PicOrderCntVal, slice_segment_address, slice_type: a slice segment begins
+HM_DATA=OUT, each bin:
+  1  a bin of the arithmetic decoder: bit 0 the bin, 1 to 9 ivlCurrRange after it, 10 to 18 before it (as `c` above),
+     19 to 26 the element class
+  2  the engine initialized
+  3  a bypass bin in bit 0, one word each
+  4  a PCM sample in bits 0 to 15
+HM_VALUES=OUT, what they come to:
+  5  the sample adaptive offset of a CTU that does not merge, of a component that has one: cIdx in bits 24 to 27,
+     SaoTypeIdx in 16, sao_band_position or SaoEoClass in 0 to 7; then SaoOffsetVal[ 1..4 ] + 64, a byte each
+  8  a transform unit, before anything is read of its blocks: log2TrafoSize in bits 16 to 19, IntraPredModeY in 0 to 7;
+     its place in luma samples of the picture, x and y of 16 bits
+  6  a transform block, once it is read: cIdx in bits 24 to 27, bit 20 transform_skip_flag, its size's log2 in 16 to 19,
+     the number of its levels that are not 0 in 0 to 15; its place in the picture in samples of its component, x and y of 16 bits; then each such level,
+     by rows: xC + yC * size in bits 0 to 15, TransCoeffLevel in 16 to 31
+  7  a coding unit, once it is read: log2CbSize in bits 24 to 27, bit 23 MODE_INTRA, 20 to 22 PartMode, 19
+     cu_transquant_bypass_flag, 18 pcm_flag, 0 to 7 QpY; its place in luma samples as above; of an intra one
+     IntraPredModeY of its four quarters, a byte each, then IntraPredModeC; with pcm_flag instead of
+     these the sum of i * pcm_sample_luma[ i - 1 ], and that of i * pcm_sample_chroma[ i - 1 ], i from 1 on
 
 WHAT `check` HOLDS, with nothing taken from HM: a decision's range must split into its two parts as Table 9-52 allows for
 its quarter (read from the standard's text, build/h265-spec/h265-202601.txt: the PDF of ITU-T H.265 (V11) (01/2026), free
@@ -56,18 +79,135 @@ inline FILE *dr_trace_file()   // (not static: one file for the whole program)
   }
   return f;
 }
+inline FILE *dr_data_file(int which)   // 0 the bins, 1 the values
+{
+  static FILE *f[2] = { 0, 0 };
+  static bool tried = false;
+  if (!tried)
+  {
+    tried = true;
+    for (int i = 0; i < 2; i++)
+    {
+      const char *n = getenv(i ? "HM_VALUES" : "HM_DATA");
+      if (n) { f[i] = fopen(n, "wb"); }
+      if (f[i]) { setvbuf(f[i], 0, _IOFBF, 1 << 20); }
+    }
+  }
+  return f[which];
+}
+inline void dr_word(int which, unsigned w)
+{
+  FILE *f = dr_data_file(which);
+  if (!f) { return; }
+  for (int i = 0; i < 4; i++) { putc_unlocked((w >> (8 * i)) & 255, f); }
+}
+inline void dr_data_ep(int type, int n, int v)   // bypass bins, the first the highest; what lies between substreams is left out
+{
+  if (!dr_data_file(0)) { return; }
+  if (type == STATS__CABAC_PCM_CODE_BITS) { dr_word(0, (4u << 28) | unsigned(v)); return; }
+  if (type == STATS__CABAC_PCM_ALIGN_BITS || type == STATS__BYTE_ALIGNMENT_BITS || type == STATS__TRAILING_BITS || type < STATS__CABAC_INITIALISATION) { return; }
+  for (int i = n - 1; i >= 0; i--) { dr_word(0, (3u << 28) | ((unsigned(v) >> i) & 1)); }
+}
+inline void dr_data_bin(int type, unsigned before, unsigned after, int v)
+{
+  if (before == 512) { dr_word(0, 2u << 28); return; }
+  dr_word(0, (1u << 28) | (unsigned(type) << 19) | (before << 10) | (after << 1) | unsigned(v));
+}
 ''' % MARK
 
 # the start of each counting function's body, and what is printed there
 PRINTS = [
     (r'static Void IncrementStatisticEP\(const TComCodingStatisticsClassType &stat, const Int numBits, const Int value\)\s*\{',
-     ' if (FILE *f = dr_trace_file()) { fprintf(f, "e %d %d %d\\n", int(stat.type), numBits, value); }'),
+     ' dr_data_ep(int(stat.type), numBits, value); if (FILE *f = dr_trace_file()) { fprintf(f, "e %d %d %d\\n", int(stat.type), numBits, value); }'),
     (r'static Void IncrementStatisticEP\(const std::string &str, const Int numBits, const Int value\)\s*\{',
      ' if (FILE *f = dr_trace_file()) { fprintf(f, "h %s %d %d\\n", str.c_str(), numBits, value); }'),
     (r'static Void IncrementStatisticEP\(const TChar \*pKey, const Int numBits, const Int value\)\s*\{',
      ' if (FILE *f = dr_trace_file()) { fprintf(f, "h %s %d %d\\n", pKey, numBits, value); }'),
     (r'static Void UpdateCABACStat\(const TComCodingStatisticsClassType &stat, UInt uiRangeBefore, UInt uiRangeAfter, Int val\)\s*\{',
-     ' if (FILE *f = dr_trace_file()) { fprintf(f, "c %d %u %u %d\\n", int(stat.type), uiRangeBefore, uiRangeAfter, val); }'),
+     ' dr_data_bin(int(stat.type), uiRangeBefore, uiRangeAfter, val); if (FILE *f = dr_trace_file()) { fprintf(f, "c %d %u %u %d\\n", int(stat.type), uiRangeBefore, uiRangeAfter, val); }'),
+]
+
+# the same for the slice data's blocks: a file of HM, the text a line of the trace goes in front of, and the line
+INCLUDE = '#include "TLibCommon/TComCodingStatistics.h"\n'
+BLOCKS = [
+    ('source/Lib/TLibDecoder/TDecSlice.cpp', '#include "TDecSlice.h"\n', INCLUDE),
+    ('source/Lib/TLibDecoder/TDecCu.cpp', '#include "TDecCu.h"\n', INCLUDE),
+    ('source/Lib/TLibDecoder/TDecEntropy.cpp', '#include "TDecEntropy.h"\n', INCLUDE),
+    ('source/Lib/TLibDecoder/TDecSlice.cpp', '  m_pcEntropyDecoder->resetEntropy      (pcSlice);\n',
+     '  for (int i = 0; i < 2; i++) { dr_word(i, ~0u); dr_word(i, pcPic->getPOC()); dr_word(i, startCtuRsAddr); dr_word(i, pcSlice->getSliceType()); }\n'),
+    ('source/Lib/TLibDecoder/TDecSlice.cpp', '    m_pcCuDecoder->decodeCtu     ( pCtu, isLastCtuOfSliceSegment );\n',
+     '''    if (pcSlice->getSPS()->getUseSAO())
+    {
+      SAOBlkParam& p = (pcPic->getPicSym()->getSAOBlkParam())[ctuRsAddr];
+      for (int c = 0; c < 3; c++)
+      {
+        if (p[c].modeIdc != SAO_MODE_NEW) { continue; }
+        const bool band = p[c].typeIdc == SAO_TYPE_START_BO;
+        const int aux = band ? p[c].typeAuxInfo : p[c].typeIdc - SAO_TYPE_START_EO;
+        dr_word(1, (5u << 28) | (unsigned(c) << 24) | ((band ? 1u : 2u) << 16) | unsigned(aux));
+        unsigned w = 0;
+        for (int i = 0; i < 4; i++) { w |= unsigned(p[c].offset[band ? (aux + i) % MAX_NUM_SAO_CLASSES : i + (i > 1)] + 64) << (8 * i); }
+        dr_word(1, w);
+      }
+    }
+'''),
+    ('source/Lib/TLibDecoder/TDecSbac.cpp',
+     '''#if ENVIRONMENT_VARIABLE_DEBUG_AND_TEST
+  printSBACCoeffData(uiPosLastX,''',
+     '''  if (dr_data_file(1))
+  {
+    unsigned n = 0, l = 0;
+    while ((1u << l) < uiWidth) { l++; }
+    for (UInt i = 0; i < uiWidth * uiHeight; i++) { n += pcCoef[i] != 0; }
+    dr_word(1, (6u << 28) | (unsigned(compID) << 24) | (unsigned(pcCU->getTransformSkip(uiAbsPartIdx, compID) != 0) << 20) | (l << 16) | n);
+    const unsigned x = pcCU->getCUPelX() + g_auiRasterToPelX[g_auiZscanToRaster[uiAbsPartIdx]], y = pcCU->getCUPelY() + g_auiRasterToPelY[g_auiZscanToRaster[uiAbsPartIdx]];
+    dr_word(1, (x >> pcCU->getPic()->getComponentScaleX(compID)) | ((y >> pcCU->getPic()->getComponentScaleY(compID)) << 16));
+    for (UInt i = 0; i < uiWidth * uiHeight; i++) { if (pcCoef[i] != 0) { dr_word(1, i | (unsigned(pcCoef[i]) << 16)); } }
+  }
+'''),
+    ('source/Lib/TLibDecoder/TDecEntropy.cpp', '    // transform_unit begin\n    UInt cbf[MAX_NUM_COMPONENT]={0,0,0};\n',
+     '''    if (dr_data_file(1))
+    {
+      dr_word(1, (8u << 28) | (uiLog2TrafoSize << 16) | (pcCU->isIntra(uiAbsPartIdx) ? unsigned(pcCU->getIntraDir(CHANNEL_TYPE_LUMA, uiAbsPartIdx)) : 0));
+      dr_word(1, (pcCU->getCUPelX() + g_auiRasterToPelX[g_auiZscanToRaster[uiAbsPartIdx]]) | ((pcCU->getCUPelY() + g_auiRasterToPelY[g_auiZscanToRaster[uiAbsPartIdx]]) << 16));
+    }
+'''),
+    ('source/Lib/TLibDecoder/TDecCu.cpp', '  isLastCtuOfSliceSegment = xDecodeSliceEnd( pcCU, uiAbsPartIdx );\n',
+     '''  if (dr_data_file(1))
+  {
+    const bool intra = pcCU->isIntra(uiAbsPartIdx);
+    unsigned l = 0;
+    while ((1u << l) < pcCU->getWidth(uiAbsPartIdx)) { l++; }
+    dr_word(1, (7u << 28) | (l << 24) | (unsigned(intra) << 23) | (unsigned(pcCU->getPartitionSize(uiAbsPartIdx)) << 20)
+      | (unsigned(pcCU->getCUTransquantBypass(uiAbsPartIdx)) << 19) | (unsigned(pcCU->getIPCMFlag(uiAbsPartIdx)) << 18) | (unsigned(pcCU->getQP(uiAbsPartIdx)) & 255));
+    dr_word(1, (pcCU->getCUPelX() + g_auiRasterToPelX[g_auiZscanToRaster[uiAbsPartIdx]]) | ((pcCU->getCUPelY() + g_auiRasterToPelY[g_auiZscanToRaster[uiAbsPartIdx]]) << 16));
+    if (intra)
+    {
+      const UInt q = pcCU->getPic()->getNumPartitionsInCtu() >> (2 * uiDepth + 2);
+      unsigned w = 0;
+      for (UInt i = 0; i < 4; i++) { w |= unsigned(pcCU->getIntraDir(CHANNEL_TYPE_LUMA, uiAbsPartIdx + i * q)) << (8 * i); }
+      const unsigned c = pcCU->getIntraDir(CHANNEL_TYPE_CHROMA, uiAbsPartIdx);
+      if (pcCU->getIPCMFlag(uiAbsPartIdx))
+      {
+        unsigned sum[2] = { 0, 0 }, k = 0;
+        for (int i = 0; i < 3; i++)
+        {
+          const Pel *p = pcCU->getPCMSample(ComponentID(i)) + ((pcCU->getPic()->getMinCUWidth() * pcCU->getPic()->getMinCUHeight() * uiAbsPartIdx) >> (i ? 2 : 0));
+          const unsigned n = (1u << (2 * l)) >> (i ? 2 : 0);
+          for (unsigned j = 0; j < n; j++) { sum[i > 0] += (j + 1 + k) * p[j]; }
+          k = i ? n : 0;
+        }
+        dr_word(1, sum[0]);
+        dr_word(1, sum[1]);
+      }
+      else
+      {
+        dr_word(1, w);
+        dr_word(1, c == DM_CHROMA_IDX ? w & 255 : c);
+      }
+    }
+  }
+'''),
 ]
 
 
@@ -91,7 +231,6 @@ def build():
     head = run(['git', '-C', HM, 'rev-parse', 'HEAD'], stdout=subprocess.PIPE).stdout.decode().strip()
     if head != COMMIT:
         raise SystemExit('h265_hm: ref/hm is at %s, not %s (%s)' % (head, COMMIT, TAG))
-    path = os.path.join(HM, HEADER)
     text = run(['git', '-C', HM, 'show', 'HEAD:' + HEADER], stdout=subprocess.PIPE).stdout.decode('latin-1')
     at = text.index('class TComCodingStatisticsClassType')
     text = text[:at] + OPEN + '\n' + text[at:]
@@ -100,8 +239,18 @@ def build():
         if n != 1:
             raise SystemExit('h265_hm: %d places for %s' % (n, head_re[:60]))
     text = text.replace('#include <stdio.h>', '#include <stdio.h>\n#include <stdlib.h>', 1)
-    if open(path, encoding='latin-1').read() != text:   # (left alone when it is so: nothing to build again)
-        open(path, 'w', encoding='latin-1').write(text)
+    files = {HEADER: text}
+    for name, before, line in BLOCKS:
+        if name not in files:
+            files[name] = run(['git', '-C', HM, 'show', 'HEAD:' + name], stdout=subprocess.PIPE).stdout.decode('latin-1').replace('\r\n', '\n')
+        if files[name].count(before) != 1:
+            raise SystemExit('h265_hm: %d places in %s for %s' % (files[name].count(before), name, before[:60]))
+        line = '#if RExt__DECODER_DEBUG_BIT_STATISTICS   %s\n%s#endif\n' % (MARK, line)
+        files[name] = files[name].replace(before, line + before)
+    for name, text in files.items():
+        path = os.path.join(HM, name)
+        if open(path, encoding='latin-1').read() != text:   # (left alone when it is so: nothing to build again)
+            open(path, 'w', encoding='latin-1').write(text)
     run(['cmake', '-S', HM, '-B', BUILD, '-DCMAKE_BUILD_TYPE=Release'], stdout=subprocess.DEVNULL)
     jobs = os.environ.get('HM_JOBS', str(max(1, (os.cpu_count() or 2) // 2)))
     run(['nice', 'make', '-C', BUILD, '-j' + jobs, 'TAppDecoder', 'TAppDecoderAnalyser'], stdout=subprocess.DEVNULL)
@@ -109,9 +258,9 @@ def build():
                                             for n in ('TAppDecoderStatic', 'TAppDecoderAnalyserStatic')))
 
 
-def trace(stream, out):
+def trace(stream, **out):
     run([program('TAppDecoderAnalyserStatic'), '-b', stream, '-d', '0'], stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, env=dict(os.environ, HM_BINS=out))
+        stderr=subprocess.DEVNULL, env=dict(os.environ, **out))
 
 
 def lps_table():
@@ -171,7 +320,7 @@ def check(stream):
         pid = os.fork()
         if pid == 0:
             try:
-                trace(stream, fifo)
+                trace(stream, HM_BINS=fifo)
                 os._exit(0)
             except BaseException:
                 os._exit(1)
@@ -190,7 +339,9 @@ if __name__ == '__main__':
     if a == ['build']:
         build()
     elif len(a) == 3 and a[0] == 'trace':
-        trace(a[1], a[2])
+        trace(a[1], HM_BINS=a[2])
+    elif len(a) == 4 and a[0] == 'data':
+        trace(a[1], HM_DATA=a[2], HM_VALUES=a[3])
     elif len(a) == 2 and a[0] == 'check':
         sys.exit(0 if check(a[1]) else 1)
     else:
