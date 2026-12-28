@@ -334,7 +334,7 @@ estimated.
 
 **What "complete" means here, so it cannot drift.**
 - Every stream of the conformance suite for version 1 (ITU-T H.265.1, the JCT-VC folder `HEVC_v1`: 147 streams, 136 of
-  8 bits and 11 of Main 10, over 9,200 pictures) decodes bit-exactly to its published MD5, every picture in output
+  8 bits and 11 of Main 10, 9,228 pictures) decodes bit-exactly to its published MD5, every picture in output
   order. All of them are in scope: there is no known-gap list at the end.
 - x265 encodes of every in-scope shape decode bit-exactly wherever ffmpeg and libde265 agree.
 - The range extension streams (`RExt`, 49), screen content and the layers above the base of MV-HEVC, SHVC and 3D-HEVC
@@ -342,22 +342,22 @@ estimated.
   nuh_layer_id above 0 are ignored, 7.4.2.2).
 - The decoder is fuzzed, fault-injected and memory-bounded, `docs/api.md` covers it, `docs/benchmarks.md` measures it.
 
-**The references.** The standard is ITU-T H.265 (01/2026), read as H.264's is. What judges a picture:
-- the published MD5 of each stream's whole output, all 147 of them confirmed here: ffmpeg reproduces 145, libde265 138,
-  one of them where ffmpeg refuses (`TSUNEQBD_A`, luma of 10 bits and chroma of 9); `VPSSPSPPS_A` sends PPSs before
-  their SPSs, which stops both until the sets are put in order, and then both reproduce it;
-- the decoded picture hash SEI message (D.3.19), in 100 of the 147: a known answer for each picture, in the stream
-  itself;
-- ffmpeg, libde265 and this machine's Vulkan decoder, picture by picture, to find where a difference begins.
-
-The syntax has a weaker judge than H.264's had: 30 streams ship a trace, of an old test model, which gives the headers
-whole and the slice data only in part. ffmpeg's header trace covers every header. For the slice data a spec-literal
-port in `scripts/refs/` is the known answer, and HM, the reference decoder, if it is built here (open question 1).
+**The references.** The standard is ITU-T H.265 (V11) (01/2026), read as H.264's is, from the gitignored
+`build/h265-spec/`. The judges:
+- **HM 20.0, the reference decoder**, built here by `scripts/refs/h265_hm.py` in the gitignored `ref/` (the user's
+  decision, 2026-12-28; nothing of it is in the repository). It reproduces the published MD5 of all 147 streams. With the
+  script's trace it names and gives every header element and every bin of the slice data, with the arithmetic decoder's
+  range before and after: a known answer for each step of the parse, stronger than H.264's traces were.
+- The published MD5 of each stream's whole output, and the decoded picture hash SEI message (D.3.20) in 100 of the 147:
+  a known answer for each picture, in the stream itself.
+- ffmpeg (145 of the 147) and libde265 (138), independent of HM, for the streams the suite does not have: x265's, damaged
+  ones. ffmpeg refuses `TSUNEQBD_A` (luma of 10 bits, chroma of 9), and both stop at `VPSSPSPPS_A`, whose PPSs come
+  before their SPSs. HM decodes both.
 
 | Release | Outcome (the acceptance test) | Batched work |
 |---|---|---|
-| **0.10.0** | **Every header read, on a gate that cannot lie.** Every parameter set, slice segment header and picture hash of the 147 streams equals ffmpeg's trace element by element, or the stream's own or a sorted copy's where ffmpeg stops; every stream outside the scope is refused by name. | **The gate first** (`make conformance-h265`): the suite pinned by name and sha256, each release's expected streams listed, a skipped or unjudged case never a pass; then the slice segment header (7.3.6), the rest of the SPS and PPS (scaling lists, short-term reference picture sets, tiles, the VUI), the store of parameter sets with activation at the picture that uses them (7.4.2.4.2), access unit and picture boundaries, PicOrderCnt (8.3.1) and the reference picture set (8.3.2) as numbers. Moves to the core as H.265 first calls them: the emulation prevention, the trace, the parameter sets' own copies. |
-| **0.10.1** | **Every I slice of the suite parsed to its last bit.** | CABAC with H.265's contexts and initialisation (9.3); the coding quadtree, prediction and transform units, residual_coding( ) with sign data hiding, transform skip, cu_qp_delta, I_PCM, lossless blocks, SAO syntax (7.3.8). Held to the port, and to the traces where they reach. |
+| **0.10.0** | **Every header read, on a gate that cannot lie.** Every parameter set, slice segment header and picture hash of the 147 streams equals HM's trace element by element, and ffmpeg's where it goes that far; every stream outside the scope is refused by name. | **The gate first** (`make conformance-h265`): the suite pinned by name and sha256, each release's expected streams listed, a skipped or unjudged case never a pass; then the slice segment header (7.3.6), the rest of the SPS and PPS (scaling lists, short-term reference picture sets, tiles, the VUI), the store of parameter sets with activation at the picture that uses them (7.4.2.4.2), access unit and picture boundaries, PicOrderCnt (8.3.1) and the reference picture set (8.3.2) as numbers. Moves to the core as H.265 first calls them: the emulation prevention, the trace, the parameter sets' own copies. |
+| **0.10.1** | **Every I slice of the suite parsed to its last bit**, every bin and range equal to HM's. | CABAC with H.265's contexts and initialisation (9.3); the coding quadtree, prediction and transform units, residual_coding( ) with sign data hiding, transform skip, cu_qp_delta, I_PCM, lossless blocks, SAO syntax (7.3.8). A spec-literal port in `scripts/refs/` gives the unit suites their known answers, held to HM first. |
 | **0.10.2** | **First pixels: intra pictures bit-exact.** The 13 streams of I slices alone and no tiles match their MD5, and the first picture of every other 8-bit stream without tiles, wavefronts or dependent slices its hash or ffmpeg's. | The 35 intra modes with their reference smoothing and constrained_intra_pred (8.4.4); the transforms of 4 to 32 and the 4x4 DST, scaling lists (8.6); deblocking (8.7.2), SAO (8.7.3); the streaming API's skeleton (`h265_decoder_*`, null handles, refusal reasons, as 0.9.8 left H.264's). |
 | **0.10.3** | **Inter pictures: 84 streams bit-exact.** Every 8-bit stream with short-term references alone and no tiles, wavefronts or dependent slices. | P and B slices, several slices a picture: merge with its parallel level, AMVP, the temporal candidate and the co-located motion store (8.5.3); asymmetric partitions; interpolation to quarter and eighth samples; the DPB with C.5.2's bumping. |
 | **0.10.4** | **References whole: 108 streams.** Every 8-bit stream without tiles, wavefronts or dependent slices. | Long-term pictures; list modification; weighted prediction, uni and bi; CRA and BLA pictures, RASL pictures dropped and missing references made (8.3.3); pic_output_flag, no_output_of_prior_pics_flag, cropping, temporal sub-layers and the choice of the highest one. |
@@ -372,10 +372,7 @@ context ruins everything after it, and a picture cannot say where. Tiles, wavefr
 0.10.5 because 28 of the 8-bit streams use them and the other 108 decode without. Main 10 comes last, over kernels
 that are proven, but they are written for any depth to 10 from the first line.
 
-**Open questions, the user's:**
-1. May HM, the reference decoder (public, BSD), be built here as a judge? It can write a trace of the syntax elements of
-   every stream. Nothing of it enters the repository. Without it the port alone holds the slice data's syntax.
-2. The bar of 0.10.8.
+**Open, the user's:** the order and split of this table, and the bar of 0.10.8.
 
 **From 0.9.8's design review**, for whoever begins it:
 - Records are written with enums of offsets from the first line (as AV1's are), not with the raw numbers H.264's decoder

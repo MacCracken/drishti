@@ -14,6 +14,10 @@ python3 scripts/refs/nbctx_ref.py
 Each port's docstring quotes the exact spec pseudocode it transcribes, with the source
 file and section, so it can be re-derived and re-checked against the spec independently.
 
+`h265_hm.py` is not a port: it builds HM, the H.265 reference decoder, in the gitignored `ref/` and traces every bin it
+decodes (its docstring says how the trace reads and what holds it). It judges the port and drishti; nothing is copied
+from it.
+
 | Port | Covers | Asserted by |
 |------|--------|-------------|
 | `warp_samples_ref.py` | `find_warp_samples` / `add_sample` (7.10.4) + `has_overlappable_candidates` | `tests/av1_mv.tcyr` (`test_find_warp_samples`, `test_has_overlappable_candidates`, `test_warp_nonsquare_and_clamp`) |
