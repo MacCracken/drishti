@@ -342,19 +342,20 @@ fn h264_enc_p_bits(e, p, addr, slice, qp): i64 {
 }
 
 # Weigh the P record at addr, its motion set and predicted (H264ES_PY ...), against the best so far: its residual as
-# decided, then nothing coded. Returns the least J, kept when it is under `best`.
-fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best): i64 {
+# decided, then nothing coded; `least` the fewest bits its type takes (h264_enc_p_mb). Returns the least J, kept when it
+# is under `best`.
+fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best, least): i64 {
     var co = h264_pic_coef(p);
     var d0 = 0;
     var d0c = 0;
     dr_fill(co + H264_COEF_DC, 0, 128);
     var d = h264_enc_p_luma(e, p, addr, slice, mb, mx, my, qp, &d0);
     # whatever the chroma, neither can win
-    if ((h264_enc_cost(e, d, 1) >= best) && (h264_enc_cost(e, d0, 1) >= best)) { return best; }
+    if ((h264_enc_cost(e, d, least) >= best) && (h264_enc_cost(e, d0, least) >= best)) { return best; }
     d = d + h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, &d0c);
     var bits = 0;
-    # (either's bits are counted only when its error alone costs less than the best)
-    if (((h264_mb_cbp_luma(mb) + h264_mb_cbp_chroma(mb)) != 0) && (h264_enc_cost(e, d, 1) < best)) {
+    # (either's bits are counted only when its error and the fewest cost less than the best)
+    if (((h264_mb_cbp_luma(mb) + h264_mb_cbp_chroma(mb)) != 0) && (h264_enc_cost(e, d, least) < best)) {
         bits = h264_enc_p_bits(e, p, addr, slice, qp);
         if (bits != H264ENC_J_MAX) {
             var j = h264_enc_cost(e, d, bits + 1);
@@ -364,7 +365,7 @@ fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best): i64 {
     store64(mb + 24, 0);
     store64(mb + 32, 0);
     bits = H264ENC_J_MAX;
-    if (h264_enc_cost(e, d0 + d0c, 1) < best) { bits = h264_enc_p_bits(e, p, addr, slice, qp); }
+    if (h264_enc_cost(e, d0 + d0c, least) < best) { bits = h264_enc_p_bits(e, p, addr, slice, qp); }
     if (bits != H264ENC_J_MAX) {
         var j0 = h264_enc_cost(e, d0 + d0c, bits + 1);
         if (j0 < best) { best = j0; h264_enc_keep(e, mb, co); }
@@ -548,16 +549,19 @@ fn h264_enc_p_quarter(e, p, addr, slice, mb, done, q, left): i64 {
     while (sub < 4) {
         var sw = 8 - ((sub >> 1) * 4);
         var sh = 8 - ((sub & 1) * 4);
-        if ((64 / (sw * sh)) <= left) {
-            var j = lam * (h264_enc_ue(sub) + h264_enc_p_refbits(p, ref));
+        var pieces = 64 / (sw * sh);
+        if (pieces <= left) {
+            # sub_mb_type, ref_idx_l0 and an mvd_l0 of 2 bits a piece, the least there is, in whose place each search's
+            # cost comes: a cut that costs as much as the best before its last piece is given up there
+            var j = lam * (h264_enc_ue(sub) + h264_enc_p_refbits(p, ref) + (2 * pieces));
             var now = done;
             var oy = 0;
-            while (oy < 8) {
+            while ((oy < 8) && (j < best)) {
                 var ox = 0;
-                while (ox < 8) {
+                while ((ox < 8) && (j < best)) {
                     store64(m + H264_ME_NB, 0);
                     h264_me_hint(m, vx, vy);
-                    j = j + h264_enc_p_search(e, p, addr, slice, now, x + ox, y + oy, sw, sh, 0, 0, ref);
+                    j = j + h264_enc_p_search(e, p, addr, slice, now, x + ox, y + oy, sw, sh, 0, 0, ref) - (2 * lam);
                     h264_mv_set(p, mb, x + ox, y + oy, sw, sh, ref, load64(m + H264_ME_BX), load64(m + H264_ME_BY), 0);
                     now = now | h264_mv_blocks(x + ox, y + oy, sw, sh);
                     ox = ox + sw;
@@ -638,7 +642,9 @@ fn h264_enc_p_predict(e, p, mb, mx, my): i64 {
 }
 
 # P_Skip and the P types of the macroblock at addr, weighed in that order: the best one's cost, its record and levels
-# kept (h264_enc_keep).
+# kept (h264_enc_keep). A type is not searched when the best costs no more than its fewest bits would alone (as
+# h264_enc_decide has it): of all, coded_block_pattern 1 and mb_skip_run 1; of P_L0_16x16 mb_type 1 and mvd_l0 2; of the
+# halves mb_type 3 and mvd_l0 4; of P_8x8 and P_8x8ref0 mb_type 5, sub_mb_type 4 and mvd_l0 8 (ref_idx_l0 is more).
 fn h264_enc_p_mb(e, p, addr, slice, qp, run): i64 {
     var mb = h264_pic_mb(p, addr);
     var co = h264_pic_coef(p);
@@ -664,12 +670,15 @@ fn h264_enc_p_mb(e, p, addr, slice, qp, run): i64 {
     var last = 0;
     if ((load64(e + H264E_DECIDE) & H264ENC_DECIDE_PART) != 0) { last = 3; }
     var mbt = 0;
-    while (mbt <= last) {
+    var least = 5;
+    while ((mbt <= last) && (best > h264_enc_cost(e, 0, least))) {
         if (h264_enc_p_motion(e, p, addr, slice, mb, mbt, qp, budget)) {
             h264_enc_p_predict(e, p, mb, mx, my);
-            best = h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best);
+            best = h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best, least);
         }
         mbt = mbt + 1;
+        least = 9;
+        if (mbt == 3) { least = 19; }
     }
     return best;
 }

@@ -14,7 +14,9 @@
 # suffix; for an 8x8 block, ctxBlockCat 5, blocks whose last coefficient is
 # the 64th instead of uncoded ones, 0.9.3) and transform_size_8x8_flag. Every known answer is from the spec-literal port
 # scripts/refs/h264_cabac_ref.py --answers-cyr, which reads the tables from the
-# spec's own text and checks them against ffmpeg's.
+# spec's own text and checks them against ffmpeg's. And two of x264's streams
+# (0.9.8, tests/h264/seeds) decoded whole, for what no answer above reaches:
+# I_PCM between other macroblocks, and the 64th level of an 8x8 block.
 #
 # Spec: ITU-T Rec. H.264 (06/2026) — 7.3.5.3.3, 9.3.1.1 (Tables 9-11 .. 9-33),
 # 9.3.1.2, 9.3.2.1 - 9.3.2.7 (Table 9-36), 9.3.3.1.2, 9.3.3.1.3 (Tables 9-40,
@@ -1529,6 +1531,71 @@ fn test_cabac_oom() {
     return 0;
 }
 
+# A stream of tests/h264/seeds (scripts/h264-seeds.py, which keeps one only where ffmpeg and openh264 agree on every
+# byte) through the whole decoder: `len` bytes, `pics` pictures, the digest of their samples (Y, U, V of each in output
+# order; d = ( 31 d + sample + index ) mod 2^31), as seeds.tsv has them.
+fn seed_case(name, len, pics, digest): i64 {
+    var path = alloc(64);
+    var k = 0;
+    var pre = "tests/h264/seeds/";
+    dr_copy(path, pre, strlen(pre));
+    k = strlen(pre);
+    dr_copy(path + k, name, strlen(name));
+    k = k + strlen(name);
+    dr_copy(path + k, ".264", 5);   # (its terminating zero with it)
+    var buf = alloc(len + 1);
+    assert_eq(file_read_all(path, buf, len + 1), len, name);
+    var d = h264_decoder_new();
+    var off = 0;
+    var rc = DR_OK;
+    var n = 0;
+    var at = 0;
+    var g = 0;
+    var flushed = 0;
+    while ((rc == DR_OK) && (flushed == 0)) {
+        if (off < len) {
+            var used = 0;
+            rc = h264_decoder_push_annexb(d, buf + off, len - off, &used);
+            off = off + used;
+        } else {
+            rc = h264_decoder_flush(d);
+            flushed = 1;
+        }
+        var f = h264_decoder_output(d);
+        while (f != 0) {
+            var p = 0;
+            while (p < 3) {
+                var y = 0;
+                while (y < dr_frame_plane_height(f, p)) {
+                    var x = 0;
+                    while (x < dr_frame_plane_width(f, p)) {
+                        g = ((g * 31) + dr_frame_get(f, p, x, y) + at) % 2147483648;
+                        at = at + 1;
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+                p = p + 1;
+            }
+            n = n + 1;
+            f = h264_decoder_output(d);
+        }
+    }
+    assert_eq(rc, DR_OK, name);
+    assert_eq(n, pics, name);
+    assert_eq(g, digest, name);
+    return 0;
+}
+fn test_cabac_seeds() {
+    # I_PCM in an I and two P slices between Intra_4x4, P_L0_16x16, P_L0_L0_16x8 and P_L0_L0_8x16, four of
+    # their 16 pcm_alignment_zero_bits 1 (7.4.5 has them 0; the value is ignored: they were refused before 0.9.8)
+    seed_case("cabac-pcm", 4170, 3, 1611862335);
+    # Intra_8x8 over noise: two blocks with a level at scan position 63, inferred when no last_significant_coeff_flag
+    # of the 63 positions before it was 1 (7.3.5.3.3 with endIdx 63; read to an endIdx of 62 the slice fails)
+    seed_case("high-cabac-i-noise", 2199, 2, 1576153535);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_cabac_kats();
@@ -1537,6 +1604,7 @@ fn main() {
     test_cabac_qp_delta_bound();
     test_cabac_bounds();
     test_cabac_oom();
+    test_cabac_seeds();
     var r = assert_summary();
     if (r > 255) { r = 255; }
     return r;

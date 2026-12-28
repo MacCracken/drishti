@@ -288,13 +288,17 @@ TEMPORAL_CASES = [(2, 0, 6, 0, (30, -18)), (7, 2, 4, 0, (69, -28)), (7, 0, 4, 0,
                   (-128, 0, 1, 0, (-3, 3)), (4, 0, 8, 1, (-7, 5)), (4, 6, 6, 0, (11, -12)), (4, 2, 2, 1, (1, 1)),
                   (3, 0, 7, 0, (-2048, 2047)), (1, 0, 2, 0, (-1, 1)), (6, 0, 5, 0, (-32768, 32767)),
                   (2, 1, 0, 0, (8, -8)),
-                  # (0.9.2 bite 4, from its mutation run) tb 128, one past its clip; td 33, odd ( Abs( td / 2 ) 16 );
+                  # (0.9.2 bite 4, from its mutation run) tb 128, one past its clip; td 33 with tb clipped at -128;
                   # td -128 (Abs of a negative half); DistScaleFactor at 1023 with a vector of 256 (the clip shows)
                   (128, 0, -130, 0, (256, -256)), (-140, 0, 33, 0, (256, -256)), (-140, 0, -130, 0, (256, -256)),
                   (-140, 0, -32, 0, (256, -256)),
                   # (the 0.9.2 cut's review) td -9: Abs( td / 2 ) 4 (truncation, not td >> 1); DistScaleFactor clipped
                   # at -1024 with a vector that shows it; the + 32 of 8-198 deciding a step
-                  (8, 0, -9, 0, (256, -256)), (-128, 0, 1, 0, (256, -256)), (8, 0, 9, 0, (256, -256))]
+                  (8, 0, -9, 0, (256, -256)), (-128, 0, 1, 0, (256, -256)), (8, 0, 9, 0, (256, -256)),
+                  # (0.9.8) the term Abs( td / 2 ), which no case above and no conformance vector shows: td 34 at tb 26,
+                  # DistScaleFactor 196, and 195 without it; td 31 at tb 17 needs all of its 15, td 11 at tb 9 no more
+                  # than its 5
+                  (26, 0, 34, 0, (256, -256)), (17, 0, 31, 0, (256, -256)), (9, 0, 11, 0, (256, -256))]
 
 
 def temporal_answers():
@@ -331,12 +335,13 @@ def weighted_bi(p0, p1, w0, w1, o0, o1, logWD):
 # (pic1 the nearer, then the farther), both after, a negative DistScaleFactor, DistScaleFactor >> 2 past 128 and below
 # -64 (32 / 32), equal order counts, each long-term (beside the same pair short-term, whose w1 is 16, not 32: the
 # mutation run of 0.9.2 bite 4b found the first long-term cases at a pair whose computed weight IS 32), w1 of -65 and
-# 129, one past each end of the range kept (the 0.9.2 cut's review), td odd, tb and td clipped
+# 129, one past each end of the range kept (the 0.9.2 cut's review), td odd, tb and td clipped; and (0.9.8) td 34, where
+# Abs( td / 2 ) first changes a weight at order counts two a picture (w1 49, and 48 without it)
 IMPLICIT_CASES = [(2, 0, 4, 0, 0), (7, 6, 4, 0, 0), (7, 0, 6, 0, 0), (7, 4, 6, 0, 0), (7, 6, 0, 0, 0),
                   (7, 0, 2, 0, 0), (1, 0, 3, 0, 0), (5, 8, 12, 0, 0), (9, 4, 2, 0, 0), (3, 3, 3, 0, 0),
                   (2, 0, 8, 0, 0), (2, 0, 8, 1, 0), (2, 0, 8, 0, 1),
                   (-55, 0, 54, 0, 0), (67, 0, 33, 0, 0), (300, 0, 200, 0, 0), (-50, 100, -100, 0, 0), (4, 0, 9, 0, 0),
-                  (-3, 1, 2, 0, 0), (10, 9, 8, 0, 0)]
+                  (-3, 1, 2, 0, 0), (10, 9, 8, 0, 0), (26, 0, 34, 0, 0)]
 
 # ( w0, w1, o0, o1, logWD ): implicit's ( 64 - w, w ) at logWD 5, explicit pairs at the ends of 8-298 (-128 and 128;
 # 127 at logWD 7), negative weights (the arithmetic shift), odd and negative offset sums ( o0 + o1 + 1 ) >> 1,
@@ -370,14 +375,21 @@ def wp2_answers():
 
 
 def lanes():
-    """src/h264_inter.cyr's four-lane arithmetic, written out on Python's integers, over every value b1 / h1 and j1 can
-    take (every lane at once: the value, both ends, and one more): the biased sums, the shifts and THE CLIP."""
-    M64, ONE = (1 << 64) - 1, 0x0001000100010001
+    """src/h264_inter.cyr's four-lane arithmetic, written out on Python's integers (a sum past 64 bits, or one below 0,
+    fails), over every value b1 / h1 and j1 can take (every lane at once: the value, both ends, and one more): the
+    biased sums, the shifts and THE CLIP; and h264_mc_weigh_one's, over every sample and weight that takes that path."""
+    ONE = 0x0001000100010001
 
-    def clip(v, bias):
-        v = ((v | 0x8000800080008000) - bias * ONE) & M64
-        v &= (((v >> 15) & ONE) * 0x7FFF) & M64
-        return (v | ((((v >> 8) & ONE) * 255) & M64)) & 0x00FF00FF00FF00FF
+    def word(v):
+        assert 0 <= v < 1 << 64
+        return v
+
+    def pos(v):
+        return v & word(((v >> 15) & ONE) * 0x7FFF)
+
+    def clip(v, bias):   # h264_mc_clip( v + H264_MC_80 ), or _336
+        v = pos(word(v + (0x8000 - bias) * ONE))
+        return (v | word(((v >> 8) & ONE) * 255)) & 0x00FF00FF00FF00FF
 
     for t in range(-2550, 10711):
         ts = [t, -2550, 10710, (t * 7) % 13261 - 2550]
@@ -390,6 +402,19 @@ def lanes():
         assert min(b) >= 0 and max(b) < 1 << 32
         v = (((b[0] | b[2] << 32) >> 10) & 0x000003FF000003FF) | ((((b[1] | b[3] << 32) >> 10) & 0x000003FF000003FF) << 16)
         assert clip(v, 336) == sum(Clip1Y((x + 512) >> 10) << (16 * i) for i, x in enumerate(js))
+    # the weights 0 .. 127 (128 with an offset of 0 is the identity, taken before); the offsets' both ends, 0 and beside
+    for ld in range(8):
+        half = (1 << (ld - 1)) if ld >= 1 else 0
+        mask = (65535 >> ld) * ONE
+        for wt in range(128):
+            for v0 in range(0, 256, 2):
+                vs = [v0, v0 + 1, 255 - v0, 0 if v0 & 2 else 255]
+                q0 = (word(sum(x << (16 * i) for i, x in enumerate(vs)) * wt + half * ONE) >> ld) & mask
+                for o in (-128, -1, 0, 1, 127):
+                    q = pos(word(q0 + (o + 32768) * ONE))
+                    e = pos(word((255 + 32768) * ONE - q))
+                    want = sum(weighted_one_list(x, wt, o, ld) << (16 * i) for i, x in enumerate(vs))
+                    assert word(255 * ONE - e) == want
 
 
 def check():

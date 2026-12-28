@@ -178,6 +178,10 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   (x264_cabac_encode_flush) with a few bits of slack before its stop bit, where 9.3.4.5's EncodeFlush ends on it and
   every JVT slice does: JM, ffmpeg and openh264 accept it, so drishti refuses only a slice whose engine read past
   the stop bit.
+  x264 also leaves 1s among the pcm_alignment_zero_bits of an I_PCM macroblock under CABAC (seen at low QPs without
+  psychovisual decisions: `--tune psnr --crf 4`), where 7.4.5 has each "a bit equal to 0". Nothing is derived from
+  them, and ffmpeg, openh264 and GStreamer's Vulkan decoder decode those streams alike, so drishti reads the bits and
+  ignores their value (0.9.8; from 0.9.2 it refused the stream).
   0.9.2 bite 2 added Tables 9-37 / 9-38's P rows, 9.3.3.1.1.1 / .6 / .7 (mb_skip_flag, ref_idx, mvd contexts, with
   6.4.11.7), 9.3.2.3's UEG3 for mvd, and 8.4.2.3 / 8.4.2.3.2 (explicit weighted sample prediction, one list, 8-270 ..
   8-272). Known answers: the ports (`h264_cabac_ref.py` P binarizations, `h264_inter_ref.py --wp`), JM's traces and

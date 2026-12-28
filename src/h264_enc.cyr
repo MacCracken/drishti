@@ -93,7 +93,7 @@ enum H264EncConst {
     H264ENC_BPS_MIN  = 300;         # the least target: a bit a picture at the highest frame rate,
     H264ENC_BPS_MAX  = 800000000;   # and the most: level 6.2's MaxBR
     H264ENC_RECODE_MAX = 8;         # the most attempts dr_rc_recode_q asks for; h264_enc_rated may add one at QP 51
-    H264ENC_ATTEMPTS = 10;          # the attempts given up there is room for
+    H264ENC_ATTEMPTS = 10;          # room for the attempts given up: those, the one before QP 51 and that at 51
     H264ENC_NO_HINT  = 65536;       # no vector's x
 }
 
@@ -844,8 +844,9 @@ fn h264_enc_chroma_bits(p, addr, slice, mode, cc): i64 {
 }
 
 # Decide the chroma: the best of the modes tried (decide: all four; else DC), its levels kept at H264ES_CC. Writes
-# intra_chroma_pred_mode and CodedBlockPatternChroma into the record; returns the squared error.
-fn h264_enc_chroma_search(e, p, addr, slice, fl): i64 {
+# intra_chroma_pred_mode and CodedBlockPatternChroma into the record; returns the squared error, and at *out_bits the
+# bits of the mode and the levels.
+fn h264_enc_chroma_search(e, p, addr, slice, fl, out_bits): i64 {
     var s = load64(e + H264E_SCR);
     var co = h264_pic_coef(p);
     var mb = h264_pic_mb(p, addr);
@@ -862,10 +863,12 @@ fn h264_enc_chroma_search(e, p, addr, slice, fl): i64 {
         var cc = 0;
         var d = h264_enc_chroma(e, p, mx, my, fl, mode, qpc, &cc);
         if (d >= 0) {
-            var j = h264_enc_cost(e, d, h264_enc_chroma_bits(p, addr, slice, mode, cc));
+            var bits = h264_enc_chroma_bits(p, addr, slice, mode, cc);
+            var j = h264_enc_cost(e, d, bits);
             if (j < best) {
                 best = j;
                 best_d = d;
+                store64(out_bits, bits);
                 store64(mb + 56, mode);
                 store64(mb + 32, cc);
                 dr_copy(s + H264ES_CC, co + H264_COEF_CDC, 1088);   # both DC blocks, then the eight AC blocks
@@ -879,7 +882,7 @@ fn h264_enc_chroma_search(e, p, addr, slice, fl): i64 {
 
 # Intra_16x16 with mode `mode`: predicted, transformed, quantised, its levels into the picture's coefficients and its
 # syntax into the record. Returns the squared error, or -1 for a mode the neighbours do not allow or whose levels the
-# bitstream may not hold (h264_enc_fits), or once 256 times the error reaches `most`: the mode costs more than the best.
+# bitstream may not hold (h264_enc_fits), or once 256 times the error reaches `most`, what the best leaves it.
 fn h264_enc_i16(e, p, addr, fl, mode, most): i64 {
     var s = load64(e + H264E_SCR);
     var src = load64(e + H264E_SRC);
@@ -1019,8 +1022,8 @@ fn h264_enc_i4_block(e, p, addr, slice, blk, fl, out_sse): i64 {
 }
 
 # I_NxN with Intra_4x4: the sixteen blocks in order, each decided over the ones before it. Fills the record and the
-# coefficients; returns the squared error, or -1 once what its blocks cost at least reaches `limit`: the macroblock
-# costs that and more, so it cannot win.
+# coefficients; returns the squared error, or -1 once what its blocks cost at least, those to come a bit each for their
+# modes, reaches `limit`, what the best leaves them.
 fn h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, limit): i64 {
     var co = h264_pic_coef(p);
     var mb = h264_pic_mb(p, addr);
@@ -1036,7 +1039,7 @@ fn h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, limit): i64 {
     while (blk < 16) {
         var fl = h264_rc_flags4(blk, na >= 0, nb >= 0, nc >= 0, nd >= 0);
         cost = cost + h264_enc_i4_block(e, p, addr, slice, blk, fl, &sse);
-        if (cost >= limit) { return 0 - 1; }
+        if (h264_enc_cost(e, 0, 15 - blk) >= (limit - cost)) { return 0 - 1; }
         if (h264_mb_tc_luma(mb, blk) != 0) { cl = cl | (1 << (blk >> 2)); }
         blk = blk + 1;
     }
@@ -1079,9 +1082,14 @@ fn h264_enc_pcm(e, p, addr): i64 {
     return sse;
 }
 
-# Code the macroblock at addr: decide it, leave its record and levels as the parser would, and write it at bw. The
-# caller then reconstructs it (h264_slice_mb_done). DR_OK or the writer's error.
-fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
+# Decide the macroblock at addr, whose bits begin at bit `pos` of the slice: its record and levels are left as the
+# parser would leave them.
+#
+# WHAT CANNOT WIN IS NOT TRIED. A candidate replaces the best only when it costs strictly less, and however small its
+# error it costs lambda a bit for the fewest bits its syntax may take (as src/h264_mbw.cyr writes it: CAVLC, no 8x8
+# transform, one reference). So once the best costs no more than that, it stands: the Intra types here, the P ones in
+# h264_enc_p_mb.
+fn h264_enc_decide(e, p, addr, slice, qp, pos): i64 {
     var co = h264_pic_coef(p);
     var mb = h264_pic_mb(p, addr);
     var decide = load64(e + H264E_DECIDE);
@@ -1092,6 +1100,9 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     if (load64(p + H264_PIC_CLS) == H264_SLICE_P) {
         best = h264_enc_p_mb(e, p, addr, slice, qp, run);
         after = 1;
+        # Intra in a P slice, 9 bits: mb_type 5 (ue(v) of 6 at least), intra_chroma_pred_mode 1, mb_qp_delta 1, the
+        # coeff_token of Intra16x16DCLevel 1, mb_skip_run 1 (I_NxN: 5, 1, 1 and its sixteen modes)
+        if (best <= h264_enc_cost(e, 0, 9)) { return h264_enc_unkeep(e, mb, co); }
     }
     dr_fill(mb, 0, H264_MB_SIZE);
     store64(mb, 0 - 1);
@@ -1102,14 +1113,19 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     var nd = h264_rc_nb_cd(p, addr, 1, slice);
     var fl = h264_enc_flags(na, nb, nd);
     store64(mb + 8, H264_MB_I16X16);
-    var dc = h264_enc_chroma_search(e, p, addr, slice, fl);
+    var cbits = 0;
+    var dc = h264_enc_chroma_search(e, p, addr, slice, fl, &cbits);
     var first = 2;   # DC alone
     var last = 2;
     if ((decide & H264ENC_DECIDE_I16) != 0) { first = 0; last = 3; }
     var mode = first;
     while (mode <= last) {
-        var d = h264_enc_i16(e, p, addr, fl, mode, best - h264_enc_cost(e, dc, after));
-        if ((d >= 0) && (h264_enc_cost(e, d + dc, after) < best)) {   # (its bits are counted only when they can matter)
+        # the chroma's bits, mb_type with CodedBlockPatternLuma 0, mb_qp_delta 1, Intra16x16DCLevel's coeff_token 1
+        var least = cbits + h264_enc_ue(h264_enc_itype(p, 1 + mode + (4 * h264_mb_cbp_chroma(mb)))) + 2 + after;
+        var left = best - h264_enc_cost(e, dc, least);
+        var d = 0 - 1;
+        if (left > 0) { d = h264_enc_i16(e, p, addr, fl, mode, left); }
+        if (d >= 0) {
             var bits = h264_enc_mb_bits(e, p, addr, slice, qp);
             var j = h264_enc_cost(e, d + dc, bits + after);
             if ((bits <= H264ENC_MB_BITS_MAX) && (j < best)) {
@@ -1120,8 +1136,14 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
         mode = mode + 1;
     }
     if ((decide & H264ENC_DECIDE_I4) != 0) {
-        var d4 = h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, best);
-        if ((d4 >= 0) && (h264_enc_cost(e, d4 + dc, after) < best)) {
+        # the chroma's bits, mb_type, coded_block_pattern 1 and mb_qp_delta 1, or 5 where no luma level is coded
+        # (codeNum 3 or more: Table 9-4); the sixteen modes a bit each. h264_enc_i4 counts the modes and the levels
+        var least4 = cbits + h264_enc_ue(h264_enc_itype(p, 0)) + 2 + after;
+        var d4 = 0 - 1;
+        if (h264_enc_cost(e, dc, least4 + 3 + 16) < best) {
+            d4 = h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, best - h264_enc_cost(e, dc, least4));
+        }
+        if (d4 >= 0) {
             var b4 = h264_enc_mb_bits(e, p, addr, slice, qp);
             var j4 = h264_enc_cost(e, d4 + dc, b4 + after);
             if ((b4 <= H264ENC_MB_BITS_MAX) && (j4 < best)) {
@@ -1132,15 +1154,26 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     }
     # I_PCM: mb_type ue(v), 9 bits in either slice, pcm_alignment_zero_bits to the byte from where the macroblock begins
     # (in a P slice after its mb_skip_run), 384 samples
-    var pos = dr_bw_bit_pos(bw);
     if (after) { pos = pos + h264_enc_ue(run); }
     var pbits = 9 + ((0 - (pos + 9)) & 7) + 3072 + after;
     # (its samples are looked at only when its bits alone cost less than the best)
     var pcm = h264_enc_cost(e, 0, pbits) < best;
     if (pcm) { pcm = h264_enc_cost(e, h264_enc_pcm(e, p, addr), pbits) < best; }
     if (pcm == 0) { h264_enc_unkeep(e, mb, co); }
+    return 0;
+}
+
+# Code the macroblock at addr: decided, counted and written at bw. The caller then reconstructs it (h264_slice_mb_done).
+# DR_OK or the writer's error.
+fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
+    h264_enc_decide(e, p, addr, slice, qp, dr_bw_bit_pos(bw));
+    return h264_enc_mb_write(e, p, bw, addr, slice, qp);
+}
+# The record at addr counted by its kind (h264_encoder_mbs's k) and written.
+fn h264_enc_mb_write(e, p, bw, addr, slice, qp): i64 {
+    var mb = h264_pic_mb(p, addr);
     var kind = h264_mb_kind(mb);
-    var at = 0;                                    # h264_encoder_mbs's k
+    var at = 0;
     if (kind == H264_MB_I4X4) { at = 1; }
     if (kind == H264_MB_PCM) { at = 2; }
     if (kind == H264_MB_P_SKIP) { at = 3; }
@@ -1160,9 +1193,7 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
 fn h264_enc_mb_bare(e, p, bw, addr, slice, qp): i64 {
     var mb = h264_pic_mb(p, addr);
     dr_fill(h264_pic_coef(p), 0, H264_COEF_PCMY);
-    var at = 0;
     if (load64(p + H264_PIC_CLS) == H264_SLICE_P) {
-        at = 3;
         h264_enc_p_record(mb, 0, qp);
         store64(mb + 8, H264_MB_P_SKIP);
         store32(mb + H264_MB_PRED, 0);
@@ -1176,10 +1207,7 @@ fn h264_enc_mb_bare(e, p, bw, addr, slice, qp): i64 {
         store64(mb + 48, 2);                       # Intra_16x16_DC
         store64(mb + 16, h264_enc_itype(p, h264_mbw_i_type(mb)));
     }
-    store64(e + H264E_MVS, h264_enc_p_count(mb));
-    at = e + H264E_TALLY + (at * 8);
-    store64(at, load64(at) + 1);
-    return h264_mbw_mb(p, bw, addr, slice, qp, e + H264E_RUN);
+    return h264_enc_mb_write(e, p, bw, addr, slice, qp);
 }
 
 # ================================================================

@@ -9,7 +9,8 @@
 # one to three slices each with its own disable_deblocking_filter_idc 0 / 1 /
 # 2 and offsets — eight with every slice at idc 2 and one starting mid-row —
 # Cb and Cr QP offsets apart), each checked whole through a digest and two
-# samples. Then the tables by absolute index and their OOM.
+# samples. Then the tables by absolute index and their OOM. Since 0.9.8 also the strengths
+# the filter runs on against 8.7.2.1 written out here (test_db_literal).
 #
 # Spec: ITU-T Rec. H.264 (06/2026) — 8.7, 8.7.1, 8.7.2, 8.7.2.1 - 8.7.2.4,
 # Tables 8-16 / 8-17, 7.4.3 (FilterOffsetA / B), 8.5.8 (QPC).
@@ -1255,33 +1256,318 @@ fn test_db_inter_edge() {
     return 0;
 }
 
+# The bS the filter gives the segment ( x, y ) of a vertical edge of the 2 x 1 macroblock picture p, read off what
+# h264_deblock_picture makes of a step there, luma 100 left of x and 140 right of it, every sample else level: with
+# indexA and indexB 38 (qPav 26, both offsets 12: alpha 63, beta 12, tC0 3, 4 and 6) p0 rises by tC0 + 2 for bS 1, 2 and
+# 3, and by 10 for bS 4 (8-480: a step past ( alpha >> 2 ) + 2).
+var Bs_F = 0;
+fn bs_seen(p, x, y): i64 {
+    var e = 0;
+    if (Bs_F == 0) { Bs_F = dr_frame_new(32, 16, 3, 1, 1, 8, 0, &e); }
+    h264_pic_set_frame(p, Bs_F, 0, 0);
+    var i = 0;
+    while (i < 512) { dr_frame_set(Bs_F, 0, i & 31, i >> 5, 100 + (40 * ((i & 31) >= x))); i = i + 1; }
+    h264_deblock_picture(p, Bs_F);
+    var up = dr_frame_get(Bs_F, 0, x - 1, y) - 100;
+    if (up == 0) { return 0; }
+    if (up == 5) { return 1; }
+    if (up == 6) { return 2; }
+    if (up == 8) { return 3; }
+    if (up == 10) { return 4; }
+    return 0 - up;
+}
+# Macroblock a of p begun again: its kind, slice 0, every quarter from picture 5, no level and no motion. QPY 26, but
+# 51 beside an I_PCM macroblock, whose qP is 0 (8.7.2: qPav 26 again) whatever its record says.
+fn bs_mb(p, a, kind): i64 {
+    var mb = h264_pic_mb(p, a);
+    dr_copy(mb, fx_bsmb(kind), H264_MB_SIZE);
+    store64(mb + 40, 26);
+    if (kind == H264_MB_PCM) { store64(mb + 40, 51); store64(h264_pic_mb(p, 1 - a) + 40, 51); }
+    store64(mb + H264_MB_DB_OFFA, 12);
+    store64(mb + H264_MB_DB_OFFB, 12);
+    return mb;
+}
 fn test_db_bs() {
-    var p = fx_bsmb(H264_MB_P);
-    var q = fx_bsmb(H264_MB_P_SKIP);
-    assert_eq(h264_db_bs(p, 5, q, 0, 1), 0, "inter both, same picture and vectors, no coefficients: 0");
-    assert_eq(h264_db_bs(fx_bsmb(H264_MB_I4X4), 5, q, 0, 1), 4, "Intra p on a macroblock edge: 4");
-    assert_eq(h264_db_bs(p, 5, fx_bsmb(H264_MB_PCM), 0, 1), 4, "Intra q (I_PCM) on a macroblock edge: 4");
-    assert_eq(h264_db_bs(fx_bsmb(H264_MB_I16X16), 1, fx_bsmb(H264_MB_I16X16), 4, 0), 3, "Intra inside: 3");
-    assert_eq(h264_db_bs(p, 5, fx_bsmb(H264_MB_I4X4), 0, 0), 3, "Intra q inside: 3");
+    var pic = h264_pic_new();
+    h264_pic_begin(pic, fx_sps_wh(1, 0));
+    var p = bs_mb(pic, 0, H264_MB_P);
+    var q = bs_mb(pic, 1, H264_MB_P_SKIP);
+    # block 5 of p (x 12, y 0) and block 0 of q meet at x 16, y 0; its blocks 1 and 4 at x 24
+    assert_eq(bs_seen(pic, 16, 0), 0, "inter both, same picture and vectors, no coefficients: 0");
+    bs_mb(pic, 0, H264_MB_I4X4);
+    assert_eq(bs_seen(pic, 16, 0), 4, "Intra p on a macroblock edge: 4");
+    bs_mb(pic, 0, H264_MB_PCM);
+    assert_eq(bs_seen(pic, 16, 12), 4, "Intra p (I_PCM) on a macroblock edge: 4, at qPp 0");
+    bs_mb(pic, 0, H264_MB_P);
+    bs_mb(pic, 1, H264_MB_PCM);
+    assert_eq(bs_seen(pic, 16, 0), 4, "Intra q (I_PCM) on a macroblock edge: 4");
+    store64(p + 40, 26);
+    bs_mb(pic, 1, H264_MB_I16X16);
+    assert_eq(bs_seen(pic, 16, 4), 4, "Intra q (Intra_16x16): 4");
+    assert_eq(bs_seen(pic, 24, 0), 3, "Intra inside: 3");
+    assert_eq(bs_seen(pic, 20, 12), 3, "at every edge");
+    bs_mb(pic, 1, H264_MB_P_SKIP);
     store8(p + 80 + 5, 1);   # TotalCoeff of p's block 5
-    assert_eq(h264_db_bs(p, 5, q, 0, 1), 2, "coefficients in p's block: 2");
-    assert_eq(h264_db_bs(p, 4, q, 0, 1), 0, "in another block of p: not this edge's");
+    assert_eq(bs_seen(pic, 16, 0), 2, "coefficients in p's block: 2");
     store8(p + 80 + 5, 0);
+    store8(p + 80 + 4, 1);
+    assert_eq(bs_seen(pic, 16, 0), 0, "in another block of p: not this edge's");
+    store8(p + 80 + 4, 0);
     store8(q + 80 + 0, 3);
-    assert_eq(h264_db_bs(p, 5, q, 0, 1), 2, "coefficients in q's block: 2");
+    assert_eq(bs_seen(pic, 16, 0), 2, "coefficients in q's block: 2");
     store8(q + 80 + 0, 0);
     store64(q + H264_MB_REFPIC, 6);   # q's quarter 0 from picture 6
-    assert_eq(h264_db_bs(p, 5, q, 0, 1), 1, "different reference pictures: 1");
-    assert_eq(h264_db_bs(p, 5, q, 4, 1), 0, "q's quarter 1 still from 5: 0");
+    assert_eq(bs_seen(pic, 16, 0), 1, "different reference pictures: 1");
+    assert_eq(bs_seen(pic, 16, 8), 0, "q's quarter 2 still from 5: 0");
     store64(q + H264_MB_REFPIC, 5);
     fx_bsmv(p, 5, 3, 0);
-    assert_eq(h264_db_bs(p, 5, q, 0, 1), 0, "horizontal 3 quarter samples apart: 0");
+    assert_eq(bs_seen(pic, 16, 0), 0, "horizontal 3 quarter samples apart: 0");
     fx_bsmv(p, 5, 4, 0);
-    assert_eq(h264_db_bs(p, 5, q, 0, 1), 1, "horizontal 4 apart: 1");
+    assert_eq(bs_seen(pic, 16, 0), 1, "horizontal 4 apart: 1");
     fx_bsmv(p, 5, 0, 0 - 4);
-    assert_eq(h264_db_bs(p, 5, q, 0, 1), 1, "vertical -4 apart: 1");
+    assert_eq(bs_seen(pic, 16, 0), 1, "vertical -4 apart: 1");
     fx_bsmv(q, 0, 0, 0 - 1);
-    assert_eq(h264_db_bs(p, 5, q, 0, 1), 0, "vertical 3 apart: 0");
+    assert_eq(bs_seen(pic, 16, 0), 0, "vertical 3 apart: 0");
+    return 0;
+}
+
+# ================================================================
+# The filter against 8.7.2.1 written out (0.9.8): records of every kind, whole pictures
+# ================================================================
+
+var Lb_X = 11;
+var Lb_Seen[5];   # 5 i64: the segments lb_picture gave each bS
+fn lb_rnd(n): i64 { Lb_X = ((Lb_X * 1103515245) + 12345) & 2147483647; return (Lb_X >> 8) % n; }
+
+# the absolute difference of 16-bit components a and b is 4 or more
+fn lb_apart(a, b): i64 {
+    if (a > 32767) { a = a - 65536; }
+    if (b > 32767) { b = b - 65536; }
+    return ((a - b) >= 4) || ((b - a) >= 4);
+}
+fn lb_far(a, b): i64 { return lb_apart(load16(a), load16(b)) || lb_apart(load16(a + 2), load16(b + 2)); }
+# the transform block of mb with luma sample ( x, y ) in it contains non-zero transform coefficient levels
+fn lb_coded(mb, x, y): i64 {
+    var blk = h264_blk_at(x, y);
+    if (load8(mb + H264_MB_T8) == 0) { return load8(mb + 80 + blk) != 0; }
+    blk = blk - (blk & 3);
+    return (load8(mb + 80 + blk) + load8(mb + 81 + blk) + load8(mb + 82 + blk) + load8(mb + 83 + blk)) != 0;
+}
+# bS (8.7.2.1, frame macroblocks of I, P and B slices) of the samples p0 at ( xp, yp ) of macroblock mp and q0 at
+# ( xq, yq ) of mq, condition by condition as the clause has them.
+fn lb_bs(mp, xp, yp, mq, xq, yq): i64 {
+    if ((load64(mp + 8) <= H264_MB_PCM) || (load64(mq + 8) <= H264_MB_PCM)) { return 3 + (mp != mq); }
+    if (lb_coded(mp, xp, yp) || lb_coded(mq, xq, yq)) { return 2; }
+    var bp = h264_blk_at(xp, yp);
+    var bq = h264_blk_at(xq, yq);
+    # each side's motion vectors in use, list 0's first: how many, the picture and the vector of each
+    var n[16];     # i64 a side
+    var pic[32];   # i64 [ 2 ][ 2 ]
+    var mv[32];    # their addresses
+    var side = 0;
+    while (side < 2) {
+        var mb = mp;
+        var b = bp;
+        if (side) { mb = mq; b = bq; }
+        var k = 0;
+        var l = 0;
+        while (l < 2) {
+            if (((load8(mb + H264_MB_PFLAG + (b >> 2)) >> l) & 1) != 0) {
+                store64(&pic + (side * 16) + (k * 8), load64(mb + H264_MB_REFPIC + (l * 176) + ((b >> 2) * 8)));
+                store64(&mv + (side * 16) + (k * 8), mb + H264_MB_MV + (l * 176) + (b * 4));
+                k = k + 1;
+            }
+            l = l + 1;
+        }
+        store64(&n + (side * 8), k);
+        side = side + 1;
+    }
+    if (load64(&n) != load64(&n + 8)) { return 1; }                  # a different number of motion vectors
+    var p0 = load64(&pic);
+    var p1 = load64(&pic + 8);
+    var q0 = load64(&pic + 16);
+    var q1 = load64(&pic + 24);
+    var a0 = load64(&mv);
+    var a1 = load64(&mv + 8);
+    var b0 = load64(&mv + 16);
+    var b1 = load64(&mv + 24);
+    if (load64(&n) == 1) { return (p0 != q0) || lb_far(a0, b0); }
+    if (((p0 == q0) && (p1 == q1)) == 0) {
+        if (((p0 == q1) && (p1 == q0)) == 0) { return 1; }           # different reference pictures
+    }
+    if (p0 != p1) {   # two pictures: the two vectors of each
+        if (p0 == q0) { return lb_far(a0, b0) || lb_far(a1, b1); }
+        return lb_far(a0, b1) || lb_far(a1, b0);
+    }
+    return (lb_far(a0, b0) || lb_far(a1, b1)) && (lb_far(a0, b1) || lb_far(a1, b0));
+}
+
+# 8.7 of picture p into frame f as the clause has it: each macroblock's edges in order, each edge's bS a luma sample at
+# a time (one of a segment's four), each segment filtered alone.
+fn lb_picture(p, f, w, h): i64 {
+    var addr = 0;
+    while (addr < (w * h)) {
+        var mq = h264_pic_mb(p, addr);
+        var idc = load64(mq + H264_MB_DB_IDC);
+        var pass = 0;   # luma vertical, luma horizontal, Cb vertical, ...
+        while ((pass < 6) && (idc != 1)) {
+            var plane = pass >> 1;
+            var chroma = plane > 0;
+            var vertical = (pass & 1) == 0;
+            var ss = dr_frame_plane_stride(f, plane) * 2;
+            var from = dr_frame_plane_ptr(f, plane) + (((addr / w) * (16 >> chroma)) * ss)
+            + ((addr % w) * (16 >> chroma) * 2);
+            var e = 0;
+            while (e < 4) {
+                var on = (load8(mq + H264_MB_T8) == 0) || ((e & 1) == 0);   # transform_size_8x8_flag
+                if (chroma) { on = (e & 1) == 0; }                           # chroma edges 0 and 4 (samples)
+                var mp = mq;
+                if (e == 0) {
+                    var np = addr - 1;
+                    if (vertical == 0) { np = addr - w; }
+                    if (vertical) { on = (addr % w) != 0; } else { on = addr >= w; }
+                    if (on) {
+                        mp = h264_pic_mb(p, np);
+                        if ((idc == 2) && (load64(mp) != load64(mq))) { on = 0; }
+                    }
+                }
+                var k = 0;
+                while (on && (k < 4)) {
+                    var bs[32];   # i64: this segment's alone
+                    dr_fill(&bs, 0, 32);
+                    var b = 0;
+                    if (vertical) {
+                        b = lb_bs(mp, ((e * 4) + 15) & 15, k * 4, mq, e * 4, k * 4);
+                    } else {
+                        b = lb_bs(mp, k * 4, ((e * 4) + 15) & 15, mq, k * 4, e * 4);
+                    }
+                    store64(&bs + (k * 8), b);
+                    store64(&Lb_Seen + (b * 8), load64(&Lb_Seen + (b * 8)) + 1);
+                    var qp = load64(mp + 40);
+                    var qq = load64(mq + 40);
+                    if (load64(mp + 8) == H264_MB_PCM) { qp = 0; }
+                    if (load64(mq + 8) == H264_MB_PCM) { qq = 0; }
+                    if (chroma) {
+                        qp = h264_rc_qpc(qp, load64(p + 48 + (plane * 8)));
+                        qq = h264_rc_qpc(qq, load64(p + 48 + (plane * 8)));
+                    }
+                    var step = ss;
+                    var along = 2;
+                    if (vertical) { step = 2; along = ss; }
+                    h264_db_edge(from + ((e * (4 >> chroma)) * step), step, along, chroma, &bs,
+                      load64(mq + H264_MB_DB_OFFA), load64(mq + H264_MB_DB_OFFB), qp, qq);
+                    k = k + 1;
+                }
+                e = e + 1;
+            }
+            pass = pass + 1;
+        }
+        addr = addr + 1;
+    }
+    return 0;
+}
+
+# A record as a parse may leave one: its kind, a few levels or none, one motion for all of it, or its quarters', its
+# blocks' or its 4x8s' own (the same two in every quarter), from three pictures and vectors near enough that 3 and 4
+# quarter samples apart both come.
+fn lb_mb(mb, b_slice): i64 {
+    dr_fill(mb, 0, H264_MB_SIZE);
+    store64(mb, lb_rnd(2));                                 # slice
+    var kind = lb_rnd(8);
+    store64(mb + 8, H264_MB_P + (2 * b_slice));
+    if (kind == 0) { store64(mb + 8, 1 + lb_rnd(3)); }      # Intra_4x4, Intra_16x16, I_PCM
+    if (kind == 1) { store64(mb + 8, H264_MB_P_SKIP + (2 * b_slice)); }
+    store64(mb + 40, 24 + lb_rnd(28));
+    store64(mb + H264_MB_DB_IDC, 0);
+    if (lb_rnd(5) == 0) { store64(mb + H264_MB_DB_IDC, 1 + lb_rnd(2)); }
+    store64(mb + H264_MB_DB_OFFA, (2 * lb_rnd(13)) - 12);
+    store64(mb + H264_MB_DB_OFFB, (2 * lb_rnd(13)) - 12);
+    store8(mb + H264_MB_T8, lb_rnd(2));
+    var some = lb_rnd(3);                                   # levels: none, few, many
+    var one = lb_rnd(4);                                    # one motion, its quarters', its blocks', its 4x8s'
+    var i = 0;
+    while (i < 16) {
+        if (lb_rnd(6) < (some * 2)) { store8(mb + 80 + i, 1 + lb_rnd(64)); }
+        i = i + 1;
+    }
+    var l = 0;
+    while (l < 2) {
+        var pic = 3 + lb_rnd(3);
+        var x = lb_rnd(9);
+        var y = 65532 + lb_rnd(9);                          # -4 .. 4
+        i = 0;
+        while (i < 16) {
+            if ((i & 3) == 0) {
+                if (one && (one < 3) && (lb_rnd(3) == 0)) { pic = 3 + lb_rnd(3); }
+                store64(mb + H264_MB_REFPIC + (l * 176) + ((i >> 2) * 8), pic);
+            }
+            if ((one == 2) || ((one == 1) && ((i & 3) == 0))) { x = lb_rnd(9); y = 65532 + lb_rnd(9); }
+            store16(mb + H264_MB_MV + (l * 176) + (i * 4), x + (((one == 3) & i) * 5));
+            store16(mb + H264_MB_MV + (l * 176) + (i * 4) + 2, y & 65535);
+            i = i + 1;
+        }
+        l = l + 1;
+    }
+    var fl = 1;
+    if (b_slice) { fl = 1 + lb_rnd(3); }
+    i = 0;
+    while (i < 4) {
+        if (b_slice && (lb_rnd(6) == 0)) { fl = 1 + lb_rnd(3); }
+        store8(mb + H264_MB_PFLAG + i, fl);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# plane pl of a and of b: blocks of nearly one value, the same in both
+fn lb_samples(a, b, pl): i64 {
+    var w = dr_frame_plane_width(a, pl);
+    var bases[96];   # bytes: a block's value less 100, 12 x 8 of them at most
+    var i = 0;
+    while (i < 96) { store8(&bases + i, lb_rnd(24)); i = i + 1; }
+    i = 0;
+    while (i < (w * dr_frame_plane_height(a, pl))) {
+        var v = 100 + load8(&bases + (((i / w) >> 2) * (w >> 2)) + ((i % w) >> 2)) + lb_rnd(4);
+        dr_frame_set(a, pl, i % w, i / w, v);
+        dr_frame_set(b, pl, i % w, i / w, v);
+        i = i + 1;
+    }
+    return 0;
+}
+fn lb_same(a, b, pl): i64 {
+    var w = dr_frame_plane_width(a, pl);
+    var i = 0;
+    while (i < (w * dr_frame_plane_height(a, pl))) {
+        if (dr_frame_get(a, pl, i % w, i / w) != dr_frame_get(b, pl, i % w, i / w)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# 400 pictures of 3 x 2 such macroblocks: the filter's is 8.7's as written out above, sample for sample.
+fn test_db_literal() {
+    var p = h264_pic_new();
+    h264_pic_begin(p, fx_sps_wh(2, 1));
+    var e = 0;
+    var a = dr_frame_new(48, 32, 3, 1, 1, 8, 0, &e);
+    var b = dr_frame_new(48, 32, 3, 1, 1, 8, 0, &e);
+    var bad = 0;
+    var n = 0;
+    var k = 0;
+    while (k < 5) { store64(&Lb_Seen + (k * 8), 0); k = k + 1; }
+    while (n < 400) {
+        k = 0;
+        while (k < 6) { lb_mb(h264_pic_mb(p, k), n & 1); k = k + 1; }
+        k = 0;
+        while (k < 3) { lb_samples(a, b, k); k = k + 1; }
+        h264_pic_set_frame(p, a, lb_rnd(25) - 12, lb_rnd(25) - 12);
+        h264_deblock_picture(p, a);
+        lb_picture(p, b, 3, 2);
+        bad = bad + ((lb_same(a, b, 0) && lb_same(a, b, 1) && lb_same(a, b, 2)) == 0);
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "the filter's pictures are 8.7's written out");
+    k = 0;
+    while (k < 5) { assert_gt(load64(&Lb_Seen + (k * 8)), 2000, "segments of each bS"); k = k + 1; }
     return 0;
 }
 
@@ -1307,9 +1593,12 @@ fn bsbkat(pfp, pfq, rp0, rp1, rq0, rq1, px0, py0, px1, py1, qx0, qy0, qx1, qy1, 
     var q = fx_bsmb(H264_MB_B_SKIP);
     fx_bsbside(p, 1, 5, pfp, rp0, rp1, px0, py0, px1, py1);
     fx_bsbside(q, 0, 0, pfq, rq0, rq1, qx0, qy0, qx1, qy1);
-    var got = h264_db_bs(p, 5, q, 0, 1);
+    # the first segment of a macroblock's left edge, as h264_db_mb asks for it: no level either side
+    var bs[32];   # i64: the edge's four
+    h264_db_strengths(p, q, 1, 0, 0, 0, &bs);
+    var got = load64(&bs);
     Bsb_N = Bsb_N + 1;
-    if (got != want) {
+    if ((got != want) || (lb_bs(p, 15, 0, q, 0, 0) != want)) {   # (and what test_db_literal goes by)
         Bsb_Bad = Bsb_Bad + 1;
         assert_eq(got, want, "bS of a B pair");
     }
@@ -1499,7 +1788,7 @@ fn test_db_bs_b() {
     var b = fx_bsmb(H264_MB_B);
     fx_bsbside(a, 1, 5, 3, 5, 5, 0, 0, 8, 0);
     fx_bsbside(b, 0, 0, 3, 5, 5, 4, 0, 4, 0);
-    assert_eq(h264_db_bs(b, 0, a, 5, 1), 1, "one picture twice, far both ways, from q's side: 1");
+    assert_eq(h264_db_motion(b, 0, a, 5), 1, "one picture twice, far both ways, from q's side: 1");
     return 0;
 }
 
@@ -1513,6 +1802,7 @@ fn main() {
     test_deblock_fill_bounds();
     test_db_bs();
     test_db_bs_b();
+    test_db_literal();
     test_db_inter_edge();
     return assert_summary();
 }

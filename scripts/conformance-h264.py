@@ -125,8 +125,8 @@ MEMORY_YUV = 1 << 62 if os.environ.get('H264_CONF_MEMORY') == 'all' else 5702400
 ALLOW_SKIP = os.environ.get('H264_CONF_ALLOW_SKIP') == '1'
 # The cases each section has, run whole: a case that quietly stops existing (a vector whose check returns nothing) would
 # otherwise leave a run that still says "0 REGRESSED" (the 0.9.3 cut's review). Change a number here with the case.
-CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'rewrite': 206, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 57, 'enc': 97, 'rate': 26, 'matrix': 96, 'bd': 11,
-         'invalid': 13}
+CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'rewrite': 206, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 59, 'enc': 99, 'rate': 26, 'matrix': 96, 'bd': 11,
+         'invalid': 15}
 TIMEOUT = 900   # seconds per drishti run
 
 # ---------------------------------------------------------------------------
@@ -397,7 +397,7 @@ def stream_facts(elements):
          'alpha': set(), 'beta': set(), 'crop': 0, 'profile': None, 'entropy': set(), 'max_refs': 0,
          'num_ref_active': 0, 'rplm': 0, 'rplm_long': 0, 'mmco': 0, 'long_term': 0, 'cip': 0, 'idrs': 0,
          'nonref': 0, 'weighted': 0, 'direct': set(), 'bref': 0, 'bipred': set(), 't8': set(), 'scaling': 0,
-         'lists': set(), 'cqp': set()}
+         'lists': set(), 'cqp': set(), 'b_run': 0}
 
     init_qp = 0
     l0_default = 0
@@ -475,8 +475,11 @@ def stream_facts(elements):
             slices[-1]['alpha'] = v
         elif slices and name == 'slice_beta_offset_div2':
             slices[-1]['beta'] = v
+    run = 0
     for sl in slices:
         if sl.get('first'):
+            run = run + 1 if sl.get('b') else 0
+            f['b_run'] = max(f['b_run'], run)   # B pictures one after another, in decoding order
             f['idrs'] += sl.get('idr', 0)
             f['nonref'] += 1 - sl.get('ref', 0)
             if sl.get('b') and sl.get('ref'):
@@ -1555,7 +1558,8 @@ def jvt_case(v, section):
 # Generated cases: name, encoder, frames, WxH, the encoder's own options, and the
 # expectation. The source is ffmpeg's testsrc2 (deterministic). Every reference
 # is made fresh by ffmpeg AND openh264's h264dec (judge:vulkan: GStreamer's Vulkan
-# decoder, for B pictures), which must agree byte for byte.
+# decoder, for B pictures), which must agree byte for byte. "has:NAME=VALUE" among the options: a slice-data element the
+# stream must hold, which no header shows, read in drishti's trace.
 # ---------------------------------------------------------------------------
 GEN_CASES = [
     # (name, encoder, frames, width, height, encoder options, expectation, guard). The GUARD proves the case holds
@@ -1691,6 +1695,12 @@ GEN_CASES = [
     ('x264-cavlc-b-implicit-fade', 'x264', 16, 176, 144, '--profile main --no-cabac --keyint 60 --qp 26 --bframes 2 '
      '--b-adapt 0 --weightb --weightp 2 src:fade=t=out:st=0.04:d=0.6 judge:vulkan', 'all',
      lambda f: f['entropy'] == {0} and f['bipred'] == {2} and f['weighted'] == 1),
+    # reference pictures 34 order counts apart (0.9.8): DistScaleFactor's Abs( td / 2 ) (8-197) changes its value from
+    # td 17 on, which at two counts a picture is a run of 10 B pictures, and an implicit weight from td 34, a run of 16.
+    # No vector and no other case shows the term
+    ('x264-cabac-b-far', 'x264', 40, 176, 144, '--profile main --keyint 250 --scenecut 0 --qp 30 --bframes 16 '
+     '--b-adapt 0 --b-pyramid none --direct temporal --weightb --weightp 0 --ref 2 judge:vulkan', 'all',
+     lambda f: f['b_run'] == 16 and 0 in f['direct'] and f['bipred'] == {2} and f['bref'] == 0),
     # High (0.9.3 bite 2): the 8x8 transform with Intra_8x8, under CABAC and CAVLC, I, P and B pictures; scaling
     # matrices (x264's JVT preset, and lists of its own); quantisers whose residual clips and whose is coarse; cropping,
     # slices, constrained intra prediction, a chroma QP offset
@@ -1719,6 +1729,10 @@ GEN_CASES = [
     ('x264-high-b-cavlc-cqm', 'x264', 12, 176, 144, '--profile high --no-cabac --keyint 60 --qp 24 --bframes 3 '
      '--b-adapt 0 --direct spatial --cqm jvt --weightp 0 --partitions all judge:vulkan', 'all',
      lambda f: f['t8'] == {1} and f['entropy'] == {0} and f['scaling'] == 1 and f['direct'] == {1}),
+    # I_PCM as x264 codes it under CABAC (0.9.8): without psychovisual decisions at a low QP, some of its
+    # pcm_alignment_zero_bits 1 (7.4.5 has them 0; every decoder here ignores them)
+    ('x264-cabac-pcm-align', 'x264', 30, 176, 144, '--profile high --crf 4 --tune psnr judge:vulkan '
+     'has:pcm_alignment_zero_bit=1', 'all', lambda f: f['entropy'] == {1} and 1 in {t % 5 for t in f['slice_type']}),
 ]
 
 
@@ -1798,7 +1812,8 @@ def gen_case(c):
     # the second judge: openh264's decoder, or (judge:vulkan) the Vulkan one, for B pictures openh264 does not
     # decode as the spec says (0.9.2 bite 4: it differs from ffmpeg, the Vulkan decoder and JM's YUV on them)
     vulkan = 'judge:vulkan' in opts.split()
-    opts = ' '.join(o for o in opts.split() if o != 'judge:vulkan')
+    has = [o[4:].split('=', 1) for o in opts.split() if o.startswith('has:')]
+    opts = ' '.join(o for o in opts.split() if o != 'judge:vulkan' and not o.startswith('has:'))
     for tool in ('ffmpeg', 'gst-launch-1.0' if vulkan else 'h264dec', 'x264' if enc == 'x264' else 'h264enc'):
         if shutil.which(tool) is None:
             return ('gen', name, 'SKIPPED', 'no ' + tool)
@@ -1858,6 +1873,10 @@ def gen_case(c):
         if r is None:
             return ('gen', name, 'REGRESSED', err)
         ours = ours_elements(os.path.join(tw, 'build', 'h264-trace.txt'))
+        for el, v in has:
+            with open(os.path.join(tw, 'build', 'h264-trace.txt'), encoding='utf-8') as f:
+                if not any(line.split()[1:] == [el, v] for line in f):
+                    return ('gen', name, 'REGRESSED', 'the stream lacks the element the case exists for: %s %s' % (el, v))
         for k, (a, b) in enumerate(zip(ours, ff)):
             if a != b:
                 return ('gen', name, 'REGRESSED', 'header element %d: drishti %s=%d, ffmpeg %s=%d' % (
@@ -1969,6 +1988,9 @@ ENC_CASES = [
     ('e-range-q50-plain', 'raw:range-32x16-qp50', 32, 16, 1, 50, 0, '0 0 0', ''),
     ('e-range-q49', 'raw:range-32x16-qp49', 32, 16, 1, 49, 7, '0 0 0', ''),
     ('e-range-q49-plain', 'raw:range-32x16-qp49', 32, 16, 1, 49, 0, '0 0 0', ''),
+    # an Intra_4x4 macroblock and a P one that would win at 3215 and 3256 bits, past A.3.1's 3200: I_PCM each (0.9.8)
+    ('e-over3200-i4', 'raw:over3200-i4-16x16-qp6', 16, 16, 1, 6, 7, '', 'pcm'),
+    ('e-p-over3200', 'raw:over3200-p-16x16-q15-0', 16, 16, 2, 15, 63, '0 1 1 0 0 0 0 1 37', ''),
     # P pictures (0.9.5): motion alone, then each more the encoder may decide
     ('e-p-plain', TEST2, 176, 144, 6, 28, 8, '', '16 skip p16x16'),
     ('e-p-intra', TEST2, 176, 144, 5, 28, 15, '', '16 4 skip p16x16 quarter'),
@@ -2055,6 +2077,7 @@ ENC_QUALITY = {
     'e-p-across': (3884, 38.21, 39.17), 'e-p-across-refs3': (2417, 40.83, 43.14), 'e-p-rect': (1601, 54.14, 51.81),
     'e-p-rect2': (2321, 55.61, 55.48), 'e-p-qp-jumps': (12439, 36.57, 33.72), 'e-p-qp-jumps2': (40181, 38.12, 34.66),
     'e-p-range-q51': (426, 16.30, 99.00), 'e-p-range-q50': (434, 28.40, 99.00),
+    'e-over3200-i4': (416, 49.27, 49.81), 'e-p-over3200': (812, 65.68, 66.19),
     'r-vbr-foreman': (56215, 42.43, 48.67), 'r-vbr-mobile': (180284, 35.04, 39.48),
     'r-vbr-untold': (199340, 36.20, 40.31), 'r-vbr-scenes': (112485, 31.45, 38.00),
     'r-vbr-keyint': (74664, 43.98, 49.23), 'r-vbr-refs3': (36732, 43.48, 45.48),
@@ -3123,6 +3146,8 @@ INVALID_SPLIT = {
     'craft-a': (7, 32, 1, 0),
     'craft-b-lt': (3, 36, 1, 9),
     'craft-b-w1': (3, 37, 0, 12),
+    'cabac-pcm': (12, 26, 2, 10),           # (0.9.8, as the next)
+    'high-cabac-i-noise': (21, 17, 2, 5),
     'high-cabac-b-cqm': (6, 22, 12, 15),
     'high-cabac-i': (17, 18, 5, 3),
     'high-cavlc-p-crop': (6, 27, 7, 20),
@@ -3181,9 +3206,10 @@ def ffmpeg_strict(wd, path):
     out = os.path.join(wd, 'ff.yuv')
     if os.path.exists(out):
         os.remove(out)
+    # (every picture once: a damaged num_units_in_tick is another frame rate, for which ffmpeg would repeat pictures)
     r = subprocess.run(['ffmpeg', '-v', 'warning', '-threads', '1', '-y', '-f', 'h264', '-err_detect', 'explode', '-i', path,
-                        '-f', 'rawvideo', '-pix_fmt', 'yuv420p', out], capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=120)
+                        '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', out], capture_output=True,
+                       text=True, stdin=subprocess.DEVNULL, timeout=120)
     said = [re.sub(r'^(\[[^\]]*\] )+', '', l) for l in r.stderr.splitlines() if l.strip()
             and 'Estimating duration' not in l and 'missing picture in access unit' not in l]   # (the demuxer's remarks)
     remark = bool(said) and all(l == 'no frame!' or 'Error submitting packet to decoder' in l for l in said)

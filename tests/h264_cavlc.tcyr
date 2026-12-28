@@ -658,6 +658,79 @@ fn test_cavlc_vlc() {
     return 0;
 }
 
+# The first level (0.9.8): `bits`, 20 of them, at the end of a reader that has `rem` left (what follows it in memory is
+# 1s), read as a codeword of table id by h264_cavlc_vlc and by the scan alone: 1 when value, place and error agree and
+# are the ones given (want -2: whatever the scan says).
+var Vl_B = 0;   # [8] bytes
+fn vlc_same(id, bits, rem, want, used, err): i64 {
+    var len = (rem + 7) >> 3;
+    var at = (len * 8) - rem;
+    var w = ((bits << (44 - at)) | ((1 << (44 - at)) - 1));   # 64 bits, the reader's first `at` of them 0
+    if (rem < 20) { w = w | ((1 << (64 - (len * 8))) - 1); }
+    var k = 0;
+    while (k < 8) { store8(Vl_B + k, (w >> (56 - (k * 8))) & 255); k = k + 1; }
+    var a = dr_br_init(Vl_B, len);
+    var b = dr_br_init(Vl_B, len);
+    dr_br_skip(a, at);
+    dr_br_skip(b, at);
+    var va = h264_cavlc_vlc(a, id);
+    var vb = h264_cavlc_scan(b, id, dr_br_peek_bits(b, 16));
+    if ((va != vb) || (dr_br_bit_pos(a) != dr_br_bit_pos(b)) || (dr_br_err(a) != dr_br_err(b))) { return 0; }
+    if (want == (0 - 2)) { return 1; }
+    return (va == want) && (dr_br_bit_pos(a) == (at + used)) && (dr_br_err(a) == err);
+}
+# Every codeword of every table followed by 0s and by 1s, and every byte (most begin codewords too long for the first
+# level, some none), with every number of bits left from 0 to 20.
+fn test_cavlc_first() {
+    assert_eq(h264_cavlc_init(), DR_OK, "tables built");
+    Vl_B = alloc(8);
+    var bad = 0;
+    var short = 0;   # the codewords of 8 bits or fewer
+    var first = load64(H264_CAVLC_T + 48);
+    var rem = 0;
+    var id = 0;
+    while (id < 38) {
+        var i = h264_cavlc_start(id);
+        var last = i + h264_cavlc_count(id);
+        while (i < last) {
+            var e = h264_cavlc_entry(i);
+            var len = (e >> 20) & 4095;
+            var bits = (e & 1048575) << (20 - len);
+            if (len <= 8) {   # the first and the last byte that begin with it (the scan would hide a missing one)
+                short = short + 1;
+                var at = first + (((id << 8) + (bits >> 12)) << 1);
+                bad = bad + (load16(at) != ((len << 8) + (e >> 32)));
+                bad = bad + (load16(at + (((1 << (8 - len)) - 1) << 1)) != ((len << 8) + (e >> 32)));
+            }
+            rem = 0;
+            while (rem <= 20) {
+                var v = e >> 32;
+                var used = len;
+                var err = DR_OK;
+                if (rem < len) { v = 0 - 1; used = 0; err = DR_ERR_TRUNCATED; }
+                bad = bad + (vlc_same(id, bits, rem, v, used, err) == 0);
+                bad = bad + (vlc_same(id, bits | ((1 << (20 - len)) - 1), rem, v, used, err) == 0);
+                rem = rem + 1;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 256) {
+            rem = 0;
+            while (rem <= 20) {
+                bad = bad + (vlc_same(id, i << 12, rem, 0 - 2, 0, 0) == 0);
+                bad = bad + (vlc_same(id, (i << 12) | 4095, rem, 0 - 2, 0, 0) == 0);
+                rem = rem + 1;
+            }
+            i = i + 1;
+        }
+        id = id + 1;
+    }
+    assert_eq(bad, 0, "a codeword found by its first byte is the one the scan finds, and is refused where it is");
+    assert_eq(short, 380, "the codewords of 8 bits or fewer");
+    return 0;
+}
+
 # The tables' allocations: every failure is DR_ERR_OOM and nothing half-built is kept.
 # One 4x4 block of a single level coded with level_prefix `lp` and a suffix of lp - 3 bits: coeff_token 000101
 # (TotalCoeff 1, no trailing one, nC 0), the level, total_zeros 0. The level at *out; returns the block's result.
@@ -807,6 +880,7 @@ fn main() {
     test_cavlc_layout();
     test_cavlc_cbp();
     test_cavlc_vlc();
+    test_cavlc_first();
     test_cavlc_level_edges();
     test_cavlc_buffer_end();
     test_group("h264 residual_block_cavlc known answers");

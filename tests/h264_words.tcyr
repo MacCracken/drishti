@@ -39,12 +39,13 @@ fn test_shift_in(): i64 {
     return assert_eq(bad, 0, "dr_br_shift_in is dr_br_read_bit n times");
 }
 
-# h264_db_still: 0 as soon as one vector, picture or flag of either list differs
+# h264_db_still: 0 as soon as one vector, picture or flag of either list differs, or two vectors alternate (45 and 46:
+# four quarters each cut 4x8 with the same pair)
 fn test_still(): i64 {
     var mb = alloc(H264_MB_SIZE);
     var bad = 0;
     var k = 0;
-    while (k < 45) {
+    while (k < 47) {
         dr_fill(mb, 0, H264_MB_SIZE);
         store64(mb + 8, H264_MB_B);
         var i = 0;
@@ -59,13 +60,15 @@ fn test_still(): i64 {
         if (k < 32) { store32(mb + H264_MB_MV + ((k >> 4) * 176) + ((k & 15) * 4), 77); }
         if ((k >= 32) && (k < 40)) { store64(mb + H264_MB_REFPIC + (((k >> 2) & 1) * 176) + ((k & 3) * 8), 8); }
         if ((k >= 40) && (k < 44)) { store8(mb + H264_MB_PFLAG + (k & 3), 1); }
+        i = 1;
+        while ((k >= 45) && (i < 16)) { store32(mb + H264_MB_MV + ((k - 45) * 176) + (i * 4), 77); i = i + 2; }
         if (h264_db_still(mb) != (k == 44)) { bad = bad + 1; }
         k = k + 1;
     }
     return assert_eq(bad, 0, "h264_db_still sees each vector, picture and flag");
 }
 
-# h264_db_nz is h264_db_coded of the sixteen blocks
+# h264_db_nz: each block's transform block, the 4x4 one or the 8x8 one it lies in, holds levels (8.7.2.1)
 fn test_nz(): i64 {
     var mb = alloc(H264_MB_SIZE);
     var bad = 0;
@@ -78,12 +81,85 @@ fn test_nz(): i64 {
         var m = h264_db_nz(mb);
         i = 0;
         while (i < 16) {
-            if (((m >> (h264_blk_y(i) + (h264_blk_x(i) >> 2))) & 1) != h264_db_coded(mb, i)) { bad = bad + 1; }
+            var tc = load8(mb + 80 + i);
+            if (k & 1) { tc = load32(mb + 80 + (i & 12)); }
+            if (((m >> (h264_blk_y(i) + (h264_blk_x(i) >> 2))) & 1) != (tc != 0)) { bad = bad + 1; }
             i = i + 1;
         }
         k = k + 1;
     }
-    return assert_eq(bad, 0, "h264_db_nz is h264_db_coded of each block");
+    return assert_eq(bad, 0, "h264_db_nz: whether each block's transform block holds levels");
+}
+
+# h264_db_luma4 and h264_db_chroma4 are h264_db_luma and h264_db_chroma of the four sets: every alpha and tC0 (indexA),
+# betas over their range, every bS, samples near enough to filter, at the ends of 0 .. 255 and anywhere
+fn test_db4(): i64 {
+    h264_db_init();
+    var a[64];   # 8 rows of 4 samples (u16), the same twice
+    var b[64];
+    var bad = 0;
+    var moved = 0;
+    var ia = 16;
+    while (ia < 52) {
+        var ib = 16;
+        while (ib < 52) {
+            var bs = 1;
+            while (bs < 5) {
+                var alpha = load64(H264_DB_TAB + H264_DB_ALPHA + (ia * 8));
+                var beta = load64(H264_DB_TAB + H264_DB_BETA + (ib * 8));
+                var tc0 = 0;
+                if (bs < 4) { tc0 = load64(H264_DB_TAB + H264_DB_TC0 + ((((bs - 1) * 52) + ia) * 8)); }
+                var rep = 0;
+                while (rep < 12) {
+                    var i = 0;
+                    var base = wt_rnd(256);
+                    if (rep & 1) { base = 255 * wt_rnd(2); }
+                    var step = wt_rnd(alpha + 2);
+                    while (i < 32) {
+                        var v = base + (step * (i >= 16)) + wt_rnd(beta + 2) - (beta >> 1);
+                        if (rep > 9) { v = wt_rnd(256); }
+                        v = dr_clip3(0, 255, v);
+                        store16(&a + (i * 2), v);
+                        store16(&b + (i * 2), v);
+                        i = i + 1;
+                    }
+                    var was = load64(&a + 32) ^ load64(&a + 24);
+                    if (rep & 2) {
+                        h264_db_chroma4(&a + 32, 8, bs, alpha, beta, tc0);
+                        h264_db_chroma(&b + 32, 8, 2, 4, bs, alpha, beta, tc0);
+                    } else {
+                        if (bs < 4) {
+                            h264_db_luma4(&a + 32, 8, alpha, beta, tc0);
+                            h264_db_luma(&b + 32, 8, 2, 4, bs, alpha, beta, tc0);
+                        }
+                    }
+                    moved = moved + (was != (load64(&a + 32) ^ load64(&a + 24)));
+                    i = 0;
+                    while (i < 64) { bad = bad + (load64(&a + i) != load64(&b + i)); i = i + 8; }
+                    rep = rep + 1;
+                }
+                bs = bs + 1;
+            }
+            ib = ib + 5;
+        }
+        ia = ia + 1;
+    }
+    assert_gt(moved, 3000, "sets that are filtered");
+    return assert_eq(bad, 0, "four sets at once are the four one by one");
+}
+
+# A counting writer: dr_bw_reset keeps it one, dr_bw_pass moves its cursor as writing would, grown past its buffer too
+fn test_counts(): i64 {
+    var bw = dr_bw_init(16);
+    assert_eq(dr_bw_counts(bw), 0, "a new writer writes");
+    dr_bw_set_counts(bw, 1);
+    dr_bw_pass(bw, 5000);
+    dr_bw_put_bits(bw, 5, 3);
+    assert_eq(dr_bw_bit_pos(bw), 5003, "bits passed over and written");
+    assert_eq((dr_bw_err(bw) == DR_OK) && (load64(bw + 8) >= 626), 1, "in a buffer that holds them");
+    dr_bw_reset(bw);
+    assert_eq(dr_bw_bit_pos(bw), 0, "begun again");
+    return assert_eq(dr_bw_counts(bw), 1, "it still counts");
 }
 
 fn main(): i64 {
@@ -91,6 +167,8 @@ fn main(): i64 {
     test_shift_in();
     test_still();
     test_nz();
+    test_db4();
+    test_counts();
     var r = assert_summary();
     if (r > 100) { return 100; }
     return r;

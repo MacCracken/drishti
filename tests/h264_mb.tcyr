@@ -112,11 +112,12 @@ fn fx_mb_i4_empty(bw): i64 {
     return 0;
 }
 
-# An I_PCM macroblock: mb_type 25, zero bits to the byte boundary, 256 luma
+# An I_PCM macroblock: mb_type 25, bits of Fx_PcmBit to the byte boundary, 256 luma
 # samples (value (i * 7) & 255) and 128 chroma samples ((i * 3 + 1) & 255).
+var Fx_PcmBit = 0;   # what each pcm_alignment_zero_bit is written as
 fn fx_mb_pcm(bw): i64 {
     dr_ue_write(bw, 25);              # mb_type I_PCM
-    while ((dr_bw_bit_pos(bw) & 7) != 0) { dr_bw_put_bit(bw, 0); }   # pcm_alignment_zero_bit
+    while ((dr_bw_bit_pos(bw) & 7) != 0) { dr_bw_put_bit(bw, Fx_PcmBit); }   # pcm_alignment_zero_bit
     var i = 0;
     while (i < 256) { dr_bw_put_bits(bw, (i * 7) & 255, 8); i = i + 1; }
     i = 0;
@@ -231,6 +232,50 @@ fn test_mb_neighbours() {
     assert_eq(h264_mb_nc(pic, 4, 2, 0, 0), 5, "blk 2: A = MB 3 blk 7 (9), B = blk 0 (1): (9 + 1 + 1) >> 1 = 5");
     store8(m4 + 80 + 0, 2);
     assert_eq(h264_mb_nc(pic, 4, 2, 0, 0), 6, "blk 2 again with blk 0 at 2: an odd sum, (9 + 2 + 1) >> 1 = 6");
+    # 6.4.12 for MB 4, every macroblock in slice 0: each corner of what lies in it, beside it and out of its reach
+    store64(h264_pic_mb(pic, 1), 0);
+    assert_eq(fx_loc(pic, 0 - 1, 0 - 1), 1515, "( -1, -1 ): mbAddrD, MB 0 at ( 15, 15 )");
+    assert_eq(fx_loc(pic, 0, 0 - 1), 10000 + 15, "( 0, -1 ): mbAddrB, MB 1 at ( 0, 15 )");
+    assert_eq(fx_loc(pic, 15, 0 - 1), 10000 + 1515, "( 15, -1 ): MB 1 at ( 15, 15 )");
+    assert_eq(fx_loc(pic, 16, 0 - 1), 20000 + 15, "( 16, -1 ): mbAddrC, MB 2 at ( 0, 15 )");
+    assert_eq(fx_loc(pic, 0 - 1, 0), 30000 + 1500, "( -1, 0 ): mbAddrA, MB 3 at ( 15, 0 )");
+    assert_eq(fx_loc(pic, 0 - 1, 15), 30000 + 1515, "( -1, 15 ): MB 3 at ( 15, 15 )");
+    assert_eq(fx_loc(pic, 0, 0), 40000, "( 0, 0 ): itself");
+    assert_eq(fx_loc(pic, 15, 15), 40000 + 1515, "( 15, 15 ): itself");
+    assert_eq(fx_loc(pic, 16, 0), 0 - 1, "( 16, 0 ): not available");
+    assert_eq(fx_loc(pic, 0, 16), 0 - 1, "( 0, 16 ): not available");
+    assert_eq(fx_loc(pic, 0 - 1, 16), 0 - 1, "( -1, 16 ): not available");
+    return 0;
+}
+# h264_mb_loc of ( xn, yn ) for macroblock 4: the macroblock * 10000 + xW * 100 + yW, or -1
+fn fx_loc(pic, xn, yn): i64 {
+    var xw = 0;
+    var yw = 0;
+    var n = h264_mb_loc(pic, 4, 0, xn, yn, &xw, &yw);
+    if (n < 0) { return n; }
+    return (n * 10000) + (xw * 100) + yw;
+}
+
+# The picture's first macroblock is a neighbour as any other: the contexts (9.3.3.1.1.8, 9.3.3.1.1.10) of the one right
+# of it and of the one below, 2 x 2 MBs.
+fn test_mb_first_neighbour() {
+    var pic = h264_pic_new();
+    h264_pic_begin(pic, h264_ps_store_sps(fx_store(1, 1, 0), 0));
+    var mb = fx_inxn(pic, 0, 0, 2);
+    var a = 1;
+    while (a < 3) {
+        assert_eq(h264_mbc_chroma_inc(pic, a, 0), 0, "intra_chroma_pred_mode 0 in MB 0");
+        assert_eq(h264_mbc_t8_inc(pic, a, 0), 0, "transform_size_8x8_flag 0 in MB 0");
+        a = a + 1;
+    }
+    store64(mb + 56, 3);
+    store8(mb + H264_MB_T8, 1);
+    a = 1;
+    while (a < 3) {
+        assert_eq(h264_mbc_chroma_inc(pic, a, 0), 1, "intra_chroma_pred_mode 3 in MB 0");
+        assert_eq(h264_mbc_t8_inc(pic, a, 0), 1, "transform_size_8x8_flag 1 in MB 0");
+        a = a + 1;
+    }
     return 0;
 }
 
@@ -370,26 +415,46 @@ fn test_mb_pcm() {
     assert_eq(h264_mb_i4_mode(m3, 0), 1, "MB 3 blk 0: I_PCM above counts DC (2); rem 1 -> 1");
     assert_eq(h264_mb_cbp_luma(m3), 1, "MB 3 cbp luma 1");
     assert_eq(h264_mb_nc(pic, 3, 0, 0, 0), 8, "nC under an I_PCM neighbour: (0 + 16 + 1) >> 1");
-    # the I_PCM samples: parse MB 1 alone again into a fresh picture and read the scratch
+    # the I_PCM samples: parse MB 1 alone again into a fresh picture and read the scratch, its alignment bits 0 and
+    # then 1 (7.4.5 says 0; their value is ignored, 0.9.8)
     var st2 = fx_store(0, 0, 0);
     var pic2 = h264_pic_new();
+    while (Fx_PcmBit < 2) {
+        bw = dr_bw_init(1024);
+        fx_head(bw, 0, 0);
+        assert_eq((dr_bw_bit_pos(bw) + 9) & 7, 3, "mb_type's 9 bits end 3 into a byte: five alignment bits");
+        fx_mb_pcm(bw);
+        assert_eq(fx_slice(st2, pic2, bw, 1), DR_OK, "a lone I_PCM macroblock parses, its alignment bits 0 or 1");
+        var co = h264_pic_coef(pic2);
+        var bad = 0;
+        var i = 0;
+        while (i < 256) {
+            if (load64(co + H264_COEF_PCMY + (i * 8)) != ((i * 7) & 255)) { bad = bad + 1; }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 128) {
+            if (load64(co + H264_COEF_PCMC + (i * 8)) != (((i * 3) + 1) & 255)) { bad = bad + 1; }
+            i = i + 1;
+        }
+        assert_eq(bad, 0, "every pcm_sample_luma and pcm_sample_chroma kept");
+        dr_fill(co, 0, H264_COEF_SIZE);
+        Fx_PcmBit = Fx_PcmBit + 1;
+    }
+    Fx_PcmBit = 0;
+    # a stream that ends inside the samples: 26 bits of header and 9 of mb_type, so the samples begin at byte 5
     bw = dr_bw_init(1024);
     fx_head(bw, 0, 0);
     fx_mb_pcm(bw);
-    assert_eq(fx_slice(st2, pic2, bw, 1), DR_OK, "a lone I_PCM macroblock parses");
-    var co = h264_pic_coef(pic2);
-    var bad = 0;
-    var i = 0;
-    while (i < 256) {
-        if (load64(co + H264_COEF_PCMY + (i * 8)) != ((i * 7) & 255)) { bad = bad + 1; }
-        i = i + 1;
-    }
-    i = 0;
-    while (i < 128) {
-        if (load64(co + H264_COEF_PCMC + (i * 8)) != (((i * 3) + 1) & 255)) { bad = bad + 1; }
-        i = i + 1;
-    }
-    assert_eq(bad, 0, "every pcm_sample_luma and pcm_sample_chroma kept");
+    var n = 0;
+    var b = fx_take(bw, &n);
+    var e = 0;
+    var br = dr_br_init(b, 5 + 383);
+    var sh = h264_slice_header_parse(br, H264_NAL_IDR, 3, st2, &e);
+    h264_pic_begin(pic2, h264_ps_store_sps(st2, 0));
+    var rc = h264_slice_data(pic2, br, h264_ps_store_pps(st2, 0), sh, b, 5 + 383);
+    assert_eq(rc, DR_ERR_TRUNCATED, "383 of the 384 samples: truncated");
+    assert_eq(h264_mb_slice(h264_pic_mb(pic2, 0)), 0 - 1, "the macroblock is left undecoded");
     return 0;
 }
 
@@ -1267,6 +1332,46 @@ fn test_mv_skip_zero() {
     return 0;
 }
 
+# The rule asks for reference index 0 as well (8.4.1.1: "refIdxL0A is equal to 0 and both motion vector components of
+# mvL0A are equal to 0"): 2 x 2 MBs, two references, MB 0 index 0 (8, 8) both times, MB 3 P_Skip.
+#   which 1, B with a zero vector and index 1. MB 1 index 1: B and C missing take A's, none has index 1 -> (8, 8), mvd
+#     (-8, -8) -> (0, 0). MB 2 index 0: B = MB 0 alone matches -> (8, 8), mvd (-4, 12) -> (4, 20).
+#   which 0, A with them. MB 1 index 0: (8, 8), mvd (-4, 12) -> (4, 20). MB 2 index 1: A missing, B (8, 8) and C (4, 20)
+#     of index 0: the median (4, 8), mvd (-4, -8) -> (0, 0).
+# Either way MB 3's A, B and D (C missing) are (0, 0) index 1, (4, 20) and (8, 8) index 0: the median (4, 8), not zero
+fn test_mv_skip_zero_ref() {
+    var st = fx_store(1, 1, 0);
+    var pic = h264_pic_new();
+    var which = 0;
+    while (which < 2) {
+        var bw = dr_bw_init(128);
+        fx_phead(bw, 0, 0, 1, 0);                # num_ref_idx_l0_active_minus1 1: ref_idx_l0 one inverted bit
+        var a = 0;
+        while (a < 3) {
+            dr_ue_write(bw, 0);                  # mb_skip_run 0
+            dr_ue_write(bw, 0);                  # P_L0_16x16
+            var zero = a == (2 - which);         # the macroblock of index 1 and a zero vector
+            dr_bw_put_bit(bw, 1 - zero);         # ref_idx_l0
+            var mx = 8;
+            var my = 8;
+            if (a != 0) { mx = 0 - 4; my = 12; }
+            if (zero != 0) { mx = 0 - 4 - (4 * which); my = 0 - 8; }
+            dr_se_write(bw, mx);
+            dr_se_write(bw, my);
+            dr_ue_write(bw, 0);                  # coded_block_pattern codeNum 0
+            a = a + 1;
+        }
+        dr_ue_write(bw, 1);                      # mb_skip_run 1: MB 3
+        assert_eq(fx_pslice(st, pic, bw, 1), DR_OK, "the slice of two references");
+        assert_eq(h264_mb_ref(h264_pic_mb(pic, 2 - which), 0), 1, "index 1");
+        assert_eq(fx_mv(pic, 2 - which, 0), fx_pack(0, 0), "and a zero vector");
+        assert_eq(fx_mv(pic, 1 + which, 0), fx_pack(4, 20), "beside index 0 and (4, 20)");
+        assert_eq(fx_mv(pic, 3, 0), fx_pack(4, 8), "P_Skip: the median, not zero");
+        which = which + 1;
+    }
+    return 0;
+}
+
 # Inside a P_8x8 of one macroblock, quarter 0 in 4x4 blocks: block 0 no neighbour, mvd (-8, 0) -> (-8, 0); block 1:
 # A only (B, C, D missing) -> (-8, 0), mvd (0, 8) -> (-8, 8); block 2: A missing, B block 0, C ( 4, 3 ) = block 1,
 # decoded: two matches, the median of (0, 0), (-8, 0), (-8, 8) -> (-8, 0), mvd (4, 4) -> (-4, 4); block 3: C ( 8, 3 )
@@ -1473,6 +1578,11 @@ fn test_p_reject() {
     dr_se_write(bw, 0);
     dr_ue_write(bw, 0);                          #   coded_block_pattern codeNum 0
     assert_eq(fx_pslice(st, pic, bw, 1), H264_ERR_BAD_MB, "mvL0 32768: past every level's range, BAD_MB");
+    # the same past a sub-macroblock partition: each quarter one 8x8 partition, mvd x 16384: 16384, then quarter 1
+    # predicts from A alone (B, C, D missing: 8-207 - 8-210) -> 32768
+    bw = dr_bw_init(256);
+    fx_p_one(bw, 2, 0, 0, 16384);
+    assert_eq(fx_pslice(st, pic, bw, 1), H264_ERR_BAD_MB, "mvL0 32768 in a P_8x8: BAD_MB");
     bw = dr_bw_init(256);
     fx_p_one(bw, 2, 4, 0, 0);                    # parses whole if sub_mb_type 4 were taken: refused at the type
     assert_eq(fx_pslice(st, pic, bw, 1), H264_ERR_BAD_MB, "sub_mb_type 4 (a B type): BAD_MB");
@@ -1489,6 +1599,25 @@ fn test_p_reject() {
     dr_se_write(bw, 0);
     dr_ue_write(bw, 48);                         # coded_block_pattern codeNum 48
     assert_eq(fx_pslice(st, pic, bw, 1), H264_ERR_BAD_MB, "coded_block_pattern codeNum 48: BAD_MB");
+    # an mb_skip_run of 0 is followed by a macroblock whatever more_rbsp_data( ) says (7.3.4 asks it only after a run
+    # past 0): one that ends the slice, a macroblock short of the picture's end, is refused
+    var st2 = fx_store(1, 0, 0);                 # 2 x 1 MBs
+    bw = dr_bw_init(64);
+    fx_p_16(bw, 0, 0);
+    assert_eq(fx_pslice(st2, pic, bw, 1), DR_OK, "a slice of the first macroblock alone");
+    bw = dr_bw_init(64);
+    fx_p_16(bw, 0, 0);
+    dr_ue_write(bw, 0);                          # mb_skip_run 0
+    assert_eq(fx_pslice(st2, pic, bw, 1) == DR_OK, 0, "the same with an mb_skip_run of 0 at its end");
+    # the stop bit's position (7.2): the last 1 bit, whatever zero bytes follow, the first byte's included
+    var sb = alloc(4);
+    store32(sb, 128);
+    assert_eq(h264_rbsp_stop_pos(sb, 1), 0, "1000 0000");
+    assert_eq(h264_rbsp_stop_pos(sb, 4), 0, "and three zero bytes");
+    store32(sb, 8 + (96 << 8));
+    assert_eq(h264_rbsp_stop_pos(sb, 4), 8 + 2, "0000 1000, 0110 0000, 0, 0");
+    store32(sb, 0);
+    assert_eq(h264_rbsp_stop_pos(sb, 4), 0 - 1, "no 1 bit");
     # every cut of a whole P slice fails
     bw = dr_bw_init(256);
     fx_p_one(bw, 2, 3, 1, 5);
@@ -1933,7 +2062,11 @@ var Fxb_Col = 0;     # the co-located picture's motion
 fn fx_bpic(w_m1, h_m1, spatial, d8x8, poc): i64 {
     var pic = h264_pic_new();
     h264_pic_begin(pic, h264_ps_store_sps(fx_store(w_m1, h_m1, 0), 0));
-    Fxb_Refs0 = alloc(33 * H264_REF_ENT);
+    # (an entry before the first, a sound picture's, that no index names)
+    Fxb_Refs0 = alloc(34 * H264_REF_ENT) + H264_REF_ENT;
+    dr_fill(Fxb_Refs0 - H264_REF_ENT, 0, H264_REF_ENT);
+    store64(Fxb_Refs0 - H264_REF_ENT, 5);
+    store64(Fxb_Refs0 - H264_REF_ENT + 8, 1);
     Fxb_Refs1 = alloc(33 * H264_REF_ENT);
     var n = (w_m1 + 1) * (h_m1 + 1);
     Fxb_Col = alloc(h264_mot_size(n));
@@ -2079,6 +2212,9 @@ fn test_b_temporal() {
     tdkat(8, 0, -9, 0, 256, -256, -227, 227, -483, 483);
     tdkat(-128, 0, 1, 0, 256, -256, -1024, 1024, -1280, 1280);
     tdkat(8, 0, 9, 0, 256, -256, 228, -228, -28, 28);
+    tdkat(26, 0, 34, 0, 256, -256, 196, -196, -60, 60);
+    tdkat(17, 0, 31, 0, 256, -256, 141, -141, -115, 115);
+    tdkat(9, 0, 11, 0, 256, -256, 209, -209, -47, 47);
     assert_eq(Td_Bad, 0, "every temporal direct case of the port");
     return 0;
 }
@@ -2120,6 +2256,7 @@ fn test_b_implicit() {
     ikat(4, 0, 9, 0, 0, 36, 28);
     ikat(-3, 1, 2, 0, 0, 32, 32);
     ikat(10, 9, 8, 0, 0, 128, -64);
+    ikat(26, 0, 34, 0, 0, 15, 49);
     assert_eq(Ik_Bad, 0, "every implicit weight case of the port");
     # the partition's OWN pair: list 1 index 1 (12 @ 6) beside index 0 (8 @ 2), current 4, pic0 0 @ 0: tb 4, td 6 ->
     # tx 2731, DistScaleFactor ( 10924 + 32 ) >> 6 = 171, w1 42; index 0 (td 2: DistScaleFactor 512, w1 128)
@@ -2182,6 +2319,18 @@ fn test_b_saved_motion() {
     fx_bnb(pic, 0, 0, 0, 8, 8);
     assert_eq(h264_mb_bskip(pic, 1, 0, 26), DR_OK, "spatial over the saved motion");
     assert_eq(fx_mv(pic, 1, 0), fx_pack(8, 8), "refIdxCol 1 (list 1's index): no colZeroFlag");
+    # an Intra co-located macroblock of any kind has refIdxCol -1 and mvCol 0 (8.4.1.2.1), whatever its record's zeros
+    # would say: a reference index of 0, so a colZeroFlag
+    var col = alloc(32);
+    var kind = H264_MB_I4X4;
+    while (kind <= H264_MB_PCM) {
+        store64(h264_pic_mb(cp, 1) + 8, kind);
+        h264_pic_save_motion(cp, buf, 5);
+        assert_eq(h264_mv_col(pic, 1, 0, col), DR_OK, "a co-located Intra macroblock");
+        assert_eq(load64(col), 0 - 1, "refIdxCol -1: Intra_NxN, Intra_16x16, I_PCM");
+        kind = kind + 1;
+    }
+    assert_eq(kind, 4, "three kinds");
     return 0;
 }
 
@@ -2245,6 +2394,157 @@ fn test_mv_set_bounds() {
     assert_eq(h264_mv_set(pic, mb, 0, 0, 16, 16, 0, 0 - 32769, 0, 0), H264_ERR_BAD_MB, "mvx -32769 refused");
     assert_eq(h264_mv_set(pic, mb, 0, 0, 16, 16, 0, 0 - 32768, 32767, 0), DR_OK, "-32768, 32767 kept");
     assert_eq(fx_mv(pic, 0, 9), fx_pack(0 - 32768, 32767), "as stored");
+    fx_bref(pic, 0, 1, 9, 1, 0);
+    h264_pic_set_refs(pic, Fxb_Refs0, 1);
+    assert_eq(h264_mv_set(pic, mb, 0, 0, 16, 16, 1, 0, 0, 0), H264_ERR_BAD_REF, "index 1 of a list of one");
+    return 0;
+}
+
+# A macroblock that cannot be decoded stops its slice and stays undecoded (0.9.8: each of these checks could be deleted
+# with every suite green). Two streams of x264 r3222 (--profile main --bframes 1 --b-adapt 0 --direct spatial,
+# under CABAC and CAVLC; the SEI dropped): flat gray pictures of two macroblocks, slice 1 a P and slice 2 a B slice,
+# each of two skipped macroblocks.
+var Sk_Pic = 0;
+var Sk_Br = 0;       # the slice wanted, at its data, with its RBSP, header and PPS
+var Sk_Rb = 0;
+var Sk_Len = 0;
+var Sk_Sh = 0;
+var Sk_Pps = 0;
+fn sk_hexd(c): i64 {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+fn sk_load(cabac, want): i64 {
+    var hex = "000001674d400af21742000003000200000300651e244a2400000168cb8112c8";   # SPS, PPS: CAVLC
+    if (cabac) { hex = "000001674d400af21742000003000200000300651e244a2400000168eb8112c8"; }
+    var data = "00000165888403f262b278000001419a299ee0000001019e45e13b80";       # IDR, P, B
+    if (cabac) { data = "00000165888403fffeb5ceeea781000001419a299f9080000001019e45e49fd981"; }
+    var n0 = strlen(hex);
+    var n = (n0 + strlen(data)) / 2;
+    var b = alloc(n);
+    var i = 0;
+    while (i < (2 * n)) {
+        var d = 0;
+        if (i < n0) { d = sk_hexd(load8(hex + i)); } else { d = sk_hexd(load8(data + i - n0)); }
+        if ((i & 1) == 0) { store8(b + (i >> 1), d << 4); } else { store8(b + (i >> 1), load8(b + (i >> 1)) | d); }
+        i = i + 1;
+    }
+    var st = h264_ps_store_new();
+    var s = h264_scan_init(b, n);
+    var nal = 0;
+    var size = 0;
+    var slices = 0;
+    while (h264_scan_next(s, &nal, &size) == DR_OK) {
+        var ref_idc = 0;
+        var t = 0;
+        var rb = 0;
+        var len = 0;
+        h264_nal_hdr_parse(nal, size, &ref_idc, &t);
+        h264_rbsp_extract(nal + 1, size - 1, &rb, &len);
+        if (t == H264_NAL_SPS) { h264_ps_store_add_sps(st, rb, len); }
+        if (t == H264_NAL_PPS) { h264_ps_store_add_pps(st, rb, len); }
+        if ((t == H264_NAL_SLICE) || (t == H264_NAL_IDR)) {
+            if (slices == want) {
+                var e = 0;
+                Sk_Br = dr_br_init(rb, len);
+                Sk_Rb = rb;
+                Sk_Len = len;
+                Sk_Sh = h264_slice_header_parse(Sk_Br, t, ref_idc, st, &e);
+                Sk_Pps = h264_ps_store_pps(st, 0);
+                return h264_ps_store_sps(st, 0);
+            }
+            slices = slices + 1;
+        }
+    }
+    return 0;
+}
+# slice `want` parsed into a new picture whose lists name one picture each, ids id0 and id1 (-1 "no reference picture"),
+# with co-located motion (all Intra) when `col`; its result
+fn sk_run(cabac, want, id0, id1, col): i64 {
+    Sk_Pic = fx_bpic(1, 0, 1, 1, 4);
+    fx_bref(Sk_Pic, 0, 0, id0, 0, 0);
+    fx_bref(Sk_Pic, 1, 0, id1, 8, 0);
+    if (col == 0) { h264_pic_set_direct(Sk_Pic, 1, 1, 4, 0); }
+    if (sk_load(cabac, want) == 0) { return 1000; }
+    return h264_slice_data(Sk_Pic, Sk_Br, Sk_Pps, Sk_Sh, Sk_Rb, Sk_Len);
+}
+fn sk_left(): i64 { return h264_mb_slice(h264_pic_mb(Sk_Pic, 0)); }
+# A B slice's header (fx_pslice parses it: nal_ref_idc 2), num_ref_idx_l0_active_minus1 l0_m1, one picture in list 1
+fn fx_bhead(bw, l0_m1): i64 {
+    dr_ue_write(bw, 0);               # first_mb_in_slice
+    dr_ue_write(bw, 6);               # slice_type 6 (B)
+    dr_ue_write(bw, 0);               # pic_parameter_set_id
+    dr_bw_put_bits(bw, 1, 4);         # frame_num
+    dr_bw_put_bits(bw, 4, 6);         # pic_order_cnt_lsb
+    dr_bw_put_bit(bw, 1);             # direct_spatial_mv_pred_flag
+    dr_bw_put_bit(bw, 1);             # num_ref_idx_active_override_flag
+    dr_ue_write(bw, l0_m1);           #   num_ref_idx_l0_active_minus1
+    dr_ue_write(bw, 0);               #   num_ref_idx_l1_active_minus1
+    dr_bw_put_bits(bw, 0, 2);         # ref_pic_list_modification_flag_l0, _l1
+    dr_bw_put_bit(bw, 0);             # adaptive_ref_pic_marking_mode_flag
+    dr_se_write(bw, 0);               # slice_qp_delta
+    dr_ue_write(bw, 1);               # disable_deblocking_filter_idc 1
+    return 0;
+}
+fn test_mb_errors() {
+    var c = 0;
+    while (c < 2) {   # CAVLC, CABAC
+        assert_eq(sk_run(c, 1, 7, 8, 1), DR_OK, "a P slice of skipped macroblocks");
+        assert_eq(h264_mb_kind(h264_pic_mb(Sk_Pic, 1)), H264_MB_P_SKIP, "P_Skip");
+        assert_eq(sk_run(c, 1, 0 - 1, 8, 1), H264_ERR_BAD_REF, "P_Skip whose index 0 names no reference picture");
+        assert_eq(sk_left(), 0 - 1, "left undecoded");
+        assert_eq(sk_run(c, 2, 7, 8, 1), DR_OK, "a B slice of skipped macroblocks");
+        assert_eq(h264_mb_kind(h264_pic_mb(Sk_Pic, 1)), H264_MB_B_SKIP, "B_Skip");
+        assert_eq(sk_run(c, 2, 0 - 1, 8, 1), H264_ERR_BAD_REF, "spatial direct: list 0 names none");
+        assert_eq(sk_left(), 0 - 1, "left undecoded");
+        assert_eq(sk_run(c, 2, 7, 0 - 1, 1), H264_ERR_BAD_REF, "spatial direct: list 1 names none");
+        assert_eq(sk_left(), 0 - 1, "left undecoded");
+        assert_eq(sk_run(c, 2, 7, 8, 0), H264_ERR_BAD_REF, "spatial direct without a co-located picture");
+        # the reconstruction's failure: a frame to predict into and no list to predict from
+        var e = 0;
+        Sk_Pic = fx_bpic(1, 0, 1, 1, 4);
+        sk_load(c, 1);
+        h264_pic_set_refs(Sk_Pic, 0, 0);
+        h264_pic_set_frame(Sk_Pic, dr_frame_new(32, 16, 3, 1, 1, 8, 0, &e), 0, 0);
+        var rc = h264_slice_data(Sk_Pic, Sk_Br, Sk_Pps, Sk_Sh, Sk_Rb, Sk_Len);
+        assert_eq(rc, H264_ERR_BAD_REF, "no list 0 to predict from");
+        assert_eq(sk_left(), 0 - 1, "left undecoded");
+        # the slice sent twice
+        assert_eq(sk_run(c, 1, 7, 8, 1), DR_OK, "once");
+        var p = Sk_Pic;
+        sk_load(c, 1);
+        rc = h264_slice_data(p, Sk_Br, Sk_Pps, Sk_Sh, Sk_Rb, Sk_Len);
+        assert_eq(rc, H264_ERR_BAD_MB, "again: its macroblocks are decoded");
+        c = c + 1;
+    }
+    # B macroblocks by h264_mv_b, one kind of motion each: temporal direct without a list 1 picture; B_L1_16x16
+    # likewise; B_8x8 of four B_L0_8x8 without a list 0 picture; B_8x8 of four B_Direct_8x8 without a co-located one
+    var pic = fx_bpic(0, 0, 0, 1, 4);
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    fx_bref(pic, 1, 0, 0 - 1, 8, 0);
+    assert_eq(h264_mb_bskip(pic, 0, 0, 26), H264_ERR_BAD_REF, "temporal direct: list 1 names none");
+    assert_eq(h264_mv_b(pic, 0, 0, fx_bmb(pic, 0, 2)), H264_ERR_BAD_REF, "B_L1_16x16");
+    fx_bref(pic, 0, 0, 0 - 1, 0, 0);
+    fx_bref(pic, 1, 0, 8, 8, 0);
+    var mb = fx_bmb(pic, 0, 22);
+    store32(mb + H264_MB_SUB, 16843009);   # sub_mb_type 1 x 4: B_L0_8x8
+    assert_eq(h264_mv_b(pic, 0, 0, mb), H264_ERR_BAD_REF, "B_8x8 of B_L0_8x8");
+    fx_bref(pic, 0, 0, 7, 0, 0);
+    h264_pic_set_direct(pic, 0, 1, 4, 0);
+    assert_eq(h264_mv_b(pic, 0, 0, fx_bmb(pic, 0, 22)), H264_ERR_BAD_REF, "B_8x8 of B_Direct_8x8");
+    # and one coded in a slice: B_L1_16x16, mvd_l1 (0, 0), coded_block_pattern codeNum 0
+    fx_bref(pic, 1, 0, 0 - 1, 8, 0);
+    var st = fx_store(0, 0, 0);
+    var bw = dr_bw_init(64);
+    fx_bhead(bw, 0);
+    dr_ue_write(bw, 0);               # mb_skip_run 0
+    dr_ue_write(bw, 2);               # mb_type 2: B_L1_16x16
+    dr_se_write(bw, 0);               #   mvd_l1 x
+    dr_se_write(bw, 0);               #   mvd_l1 y
+    dr_ue_write(bw, 0);               #   coded_block_pattern codeNum 0
+    store64(h264_pic_mb(pic, 0), 0 - 1);
+    assert_eq(fx_pslice(st, pic, bw, 0), H264_ERR_BAD_REF, "a coded B macroblock: list 1 names none");
+    assert_eq(h264_mb_slice(h264_pic_mb(pic, 0)), 0 - 1, "left undecoded");
     return 0;
 }
 
@@ -2792,12 +3092,162 @@ fn test_t8_blocks() {
     return 0;
 }
 
+# What is out of range in one element, and in no other: each slice below is one macroblock, whole but for that element,
+# whose bits are all there and are followed by the rest of the macroblock and the stop bit. So only the element's own
+# error refuses it: a parser that dropped the error would find the slice sound (0.9.8, as test_mb_errors).
+fn el_level(bw): i64 {                # a block of one level past -2^15 (its total_zeros left out: never reached)
+    dr_bw_put_bits(bw, 5, 6);         # coeff_token 0001 01: TotalCoeff 1, no trailing one (nC 0, 1)
+    dr_bw_put_bits(bw, 1, 20);        # level_prefix 19
+    dr_bw_put_bits(bw, 65535, 16);    # level_suffix: levelCode 127007, level -63504
+    return 0;
+}
+fn el_zeros(bw): i64 {                # an AC block of one level after 15 zeros, where 14 fit
+    dr_bw_put_bits(bw, 1, 2);         # coeff_token 01: one trailing one (nC 0, 1)
+    dr_bw_put_bit(bw, 0);             #   +1
+    dr_bw_put_bits(bw, 1, 9);         #   total_zeros 15 (Table 9-7, tzVlcIndex 1)
+    return 0;
+}
+fn test_mb_one_element() {
+    var st = fx_store(0, 0, 0);
+    var st8 = fx_store(0, 0, 0);
+    assert_eq(fx_pps8(st8), DR_OK, "a PPS with transform_8x8_mode_flag");
+    var pic = h264_pic_new();
+    var bad = 0;
+    while (bad < 2) {                 # 0: the same slices sound
+        var want = DR_OK;
+        if (bad) { want = H264_ERR_BAD_MB; }
+        # residual blocks, each the last its macroblock codes
+        var bw = dr_bw_init(256);
+        fx_head(bw, 0, 0);
+        dr_ue_write(bw, 0);           # I_NxN
+        dr_bw_put_bit(bw, 1);         #   transform_size_8x8_flag
+        dr_bw_put_bits(bw, 15, 4);    #   prev_intra8x8_pred_mode_flag x 4
+        dr_ue_write(bw, 0);           #   intra_chroma_pred_mode
+        dr_ue_write(bw, 29);          #   coded_block_pattern 1
+        dr_se_write(bw, 0);           #   mb_qp_delta
+        dr_bw_put_bits(bw, 7, 3);     #   blocks 0..2: TotalCoeff 0
+        if (bad) { el_level(bw); } else { dr_bw_put_bit(bw, 1); }
+        assert_eq(fx_slice(st8, pic, bw, 1), want, "Intra_8x8's fourth block of four");
+        bw = dr_bw_init(256);
+        fx_head(bw, 0, 0);
+        dr_ue_write(bw, 1);           # I_16x16_0_0_0
+        dr_ue_write(bw, 0);           #   intra_chroma_pred_mode
+        dr_se_write(bw, 0);           #   mb_qp_delta
+        if (bad) { el_level(bw); } else { dr_bw_put_bit(bw, 1); }
+        assert_eq(fx_slice(st, pic, bw, 1), want, "Intra16x16DCLevel");
+        bw = dr_bw_init(256);
+        fx_head(bw, 0, 0);
+        dr_ue_write(bw, 13);          # I_16x16_0_0_1
+        dr_ue_write(bw, 0);
+        dr_se_write(bw, 0);
+        dr_bw_put_bits(bw, 65535, 16);   # the DC block and AC blocks 0..14: TotalCoeff 0
+        if (bad) { el_zeros(bw); } else { dr_bw_put_bit(bw, 1); }
+        assert_eq(fx_slice(st, pic, bw, 1), want, "Intra16x16ACLevel of block 15");
+        bw = dr_bw_init(256);
+        fx_head(bw, 0, 0);
+        dr_ue_write(bw, 9);           # I_16x16_0_2_0
+        dr_ue_write(bw, 0);
+        dr_se_write(bw, 0);
+        dr_bw_put_bit(bw, 1);         #   the DC block
+        dr_bw_put_bits(bw, 5, 4);     #   chroma DC, Cb and Cr: 01 (nC -1, TotalCoeff 0)
+        dr_bw_put_bits(bw, 127, 7);   #   chroma AC: Cb 0..3, Cr 0..2
+        if (bad) { el_zeros(bw); } else { dr_bw_put_bit(bw, 1); }
+        assert_eq(fx_slice(st, pic, bw, 1), want, "ChromaACLevel of Cr's block 3");
+        # the last ref_idx_l0 of a macroblock 3 of 0..2, or its last mvd_l0's vertical component 32768 (7.4.5.1: 8191.75
+        # samples at most): P_8x8 of P_L0_8x8, P_L0_16x16, B_L0_16x16, B_8x8 of B_L0_8x8
+        var kind = 0;
+        while (kind < 4) {
+            var b = kind >> 1;        # 1 in a B slice
+            var n = 1;                # its partitions
+            if ((kind == 0) || (kind == 3)) { n = 4; }
+            var el = 0;
+            while (el < 2) {
+                bw = dr_bw_init(256);
+                if (b) { fx_bhead(bw, 2); } else { fx_phead(bw, 0, 0, 2, 0); }
+                dr_ue_write(bw, 0);   # mb_skip_run 0
+                var mbt = b;          # P_L0_16x16 0, B_L0_16x16 1
+                if (n == 4) { mbt = 3 + (19 * b); }   # P_8x8 3, B_8x8 22
+                dr_ue_write(bw, mbt);
+                var k = 0;
+                while ((k < 4) && (n == 4)) { dr_ue_write(bw, b); k = k + 1; }   # sub_mb_type P_L0_8x8 0, B_L0_8x8 1
+                k = 1;
+                while (k <= n) {
+                    dr_ue_write(bw, 2 + (bad && (el == 0) && (k == n)));   # ref_idx_l0
+                    k = k + 1;
+                }
+                k = 1;
+                while (k <= n) {
+                    dr_se_write(bw, 0);                                    # mvd_l0
+                    dr_se_write(bw, 32768 * (bad && (el == 1) && (k == n)));
+                    k = k + 1;
+                }
+                dr_ue_write(bw, 0);   # coded_block_pattern codeNum 0
+                assert_eq(fx_pslice(st, pic, bw, 1), want, "one ref_idx_l0 or mvd_l0 of a macroblock");
+                el = el + 1;
+            }
+            kind = kind + 1;
+        }
+        bad = bad + 1;
+    }
+    return 0;
+}
+
+# The same under CABAC, whose readers give the error themselves, asked for one by one: mb_qp_delta past Table 9-3's 52
+# (contexts at pStateIdx 62, MPS 1, over an offset of zeros), mvd 32768 (h264_cabac_enc_ref.py --bounds, P contexts of
+# cabac_init_idc 0 at QP 26), an 8x8 block that ends with the data, and a slice whose codIOffset begins at 511 (9.3.1.2)
+fn test_mb_one_element_cabac() {
+    var pic = h264_pic_new();
+    h264_pic_begin(pic, h264_ps_store_sps(fx_store(0, 0, 0), 0));
+    var cab = h264_cabac_new();
+    store64(pic + H264_PIC_CABON, cab);
+    var z = alloc(64);
+    dr_fill(z, 0, 64);
+    var br = dr_br_init(z, 64);
+    assert_eq(h264_cabac_init_engine(cab, br), DR_OK, "an offset of zeros");
+    var c = 60;
+    while (c < 64) { h264_cabac_set_ctx_state(cab, c, (62 * 2) + 1); c = c + 1; }
+    var qp = 0;
+    var mb = h264_pic_mb(pic, 0);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    var rc = h264_mb_qp_residual(pic, br, 0, 0, mb, H264_MB_I16X16, 26, &qp);
+    assert_eq(rc, H264_ERR_BAD_MB, "mb_qp_delta without an end");
+    var m = alloc(8);
+    store32(m, 4153839126);           # 16 8e 96 f7 ... (h264_cabac_enc_ref.py: mvd 32767, then 32768)
+    store8(m + 4, 134);
+    store64(pic + H264_PIC_CLS, H264_SLICE_P);
+    br = dr_br_init(m, 5);
+    assert_eq(h264_cabac_start(cab, br, 1, 26), DR_OK, "the engine starts");
+    var v = 0;
+    assert_eq(h264_cabac_mvd(cab, 0, 0, &v), DR_OK, "mvd in range");
+    assert_eq(v, 32767, "32767");
+    store32(m, 4254502422);           # 16 8e 96 fd 2a
+    store8(m + 4, 42);
+    br = dr_br_init(m, 5);
+    h264_cabac_start(cab, br, 1, 26);
+    dr_fill(mb, 0, H264_MB_SIZE);
+    assert_eq(h264_mb_mvd_part(pic, br, 0, 0, mb, 0, 0, 16, 16, 0), H264_ERR_BAD_MB, "mvd 32768");
+    br = dr_br_init(z, 2);
+    h264_cabac_start(cab, br, 0, 26);
+    assert_eq(h264_mb_luma8x8(pic, br, 0, 0, mb, 0, h264_pic_coef(pic)), DR_ERR_TRUNCATED, "an 8x8 block cut short");
+    # the P slice of sk_load, its first two bytes of slice data all ones
+    assert_eq(sk_run(1, 1, 7, 8, 1), DR_OK, "the slice as it is");
+    sk_load(1, 1);
+    var at = (dr_br_bit_pos(Sk_Br) + 7) >> 3;
+    store8(Sk_Rb + at, 255);
+    store8(Sk_Rb + at + 1, load8(Sk_Rb + at + 1) | 128);
+    var p = h264_pic_new();
+    h264_pic_begin(p, h264_ps_store_sps(fx_store(1, 0, 0), 0));
+    assert_eq(h264_slice_data(p, Sk_Br, Sk_Pps, Sk_Sh, Sk_Rb, Sk_Len), H264_ERR_BAD_MB, "codIOffset 511");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     assert_eq(h264_cavlc_init(), DR_OK, "CAVLC tables");
     test_group("h264 macroblock geometry and neighbours");
     test_mb_geometry();
     test_mb_neighbours();
+    test_mb_first_neighbour();
     test_group("h264 I slices");
     test_mb_empty_picture();
     test_mb_pred_modes();
@@ -2822,6 +3272,7 @@ fn main() {
     test_mv_16x8();
     test_mv_8x16();
     test_mv_skip_zero();
+    test_mv_skip_zero_ref();
     test_mv_sub_c();
     test_mv_directional();
     test_mv_rules();
@@ -2847,6 +3298,9 @@ fn main() {
     test_t8_blocks();
     test_group("h264 macroblock refusals");
     test_mb_reject();
+    test_mb_errors();
+    test_mb_one_element();
+    test_mb_one_element_cabac();
     test_group("h264 picture boundaries (7.4.1.2.4)");
     test_new_picture();
     test_group("OOM fault injection");

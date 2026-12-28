@@ -39,6 +39,12 @@ SEEDS = [
      'v'),
     ('high-cavlc-p-crop', 'x264', 4, 50, 34, H + '--no-cabac --qp 30 --bframes 0 --cqm jvt --partitions all', 'o'),
     ('high-cabac-i', 'x264', 2, 48, 32, '--profile high --keyint 1 --qp 28', 'o'),
+    # 0.9.8: I_PCM macroblocks between others in I and P slices, 1s among x264's alignment bits; and 8x8 blocks whose
+    # last level is the 64th (tests/h264_cabac.tcyr decodes these two)
+    ('cabac-pcm', 'x264', 3, 32, 32, M + '--bframes 0 --crf 4 --tune psnr --threads 1 '
+     'src:noise=alls=20:allf=t:all_seed=5', 'o'),
+    ('high-cabac-i-noise', 'x264', 2, 48, 32, '--profile high --partitions all --8x8dct --keyint 1 --qp 24 --no-deblock '
+     '--threads 1 src:noise=alls=12:allf=t:all_seed=5', 'o'),
 ]
 CRAFTED = [('craft-a', 'o'), ('craft-b-w1', 'v'), ('craft-b-lt', 'v')]   # I_PCM; explicit B weights; mmco 3 / 4
 

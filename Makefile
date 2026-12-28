@@ -6,7 +6,7 @@
 #
 # Quick reference:
 #   make test           — CPU-only tests (globs ALL tests/*.tcyr suites)
-#   make build          — build and run programs/smoke.cyr, a consumer of dist/drishti.cyr
+#   make build          — build and run programs/smoke.cyr, a consumer of dist/drishti.cyr; no #inline dropped
 #   make bench          — run tests/*.bcyr benchmarks
 #   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
 #   make bench-h264     — drishti against ffmpeg, x264 and openh264 (docs/benchmarks.md)
@@ -44,7 +44,10 @@ check-lib-wiring:
 .PHONY: build
 build: check-lib-wiring
 	@mkdir -p build
-	$(CYRIUS) build programs/smoke.cyr build/drishti-smoke
+	@# an #inline the compiler drops (a body past 64 tokens, an attribute not above its fn) is a call again and only a
+	@# warning: the speed it was put there for is lost, so it fails the build
+	@out=$$($(CYRIUS) build programs/smoke.cyr build/drishti-smoke 2>&1); st=$$?; echo "$$out"; [ $$st -eq 0 ] || exit 1; \
+	if echo "$$out" | grep -qE '#inline (ignored|applies to a fn)'; then echo "build: #inline dropped (above)"; exit 1; fi
 	@echo "smoke: $$(wc -c < build/drishti-smoke) bytes"
 	@# RUN it — building alone never executed a single assertion, so the smoke
 	@# program's stale version check rotted undetected from 0.7.1 to 0.7.125.

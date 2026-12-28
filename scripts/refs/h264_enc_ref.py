@@ -1037,6 +1037,9 @@ RAW = [   # tests/h264/enc/<name>.yuv (0.9.4's review: pictures built to break a
     # macroblocks of just under and just over 3200 bits; Intra_4x4 that only just wins
     ('under3200-16x16-qp0', 1, 1, 0, 7),
     ('over3200-16x16-qp4', 1, 1, 4, 7),
+    # an Intra_4x4 macroblock of 3215 bits that would cost less than I_PCM (0.9.8's audit: many samples of 0, which
+    # I_PCM codes as 1)
+    ('over3200-i4-16x16-qp6', 1, 1, 6, 7),
     ('close-16x16-qp16', 1, 1, 16, 7),
     ('close-16x16-qp12', 1, 1, 12, 7),
 ]
@@ -1141,6 +1144,27 @@ P_MORE = [   # seed, kind, w, h (samples), pictures, motion in half samples, spl
     # a motion of 31.5 samples over a smooth picture, 16 moves of the hexagon: a search that stops after 14, 15 or 17
     # chooses otherwise
     (903, 2, 80, 64, 2, 63, 0, 0, 24, 0, 63, 0, 0, 1, 30, 1, 0, 0),
+    # choices within a bit of the fewest a macroblock can take (0.9.8: the encoder tries nothing that such a floor says
+    # cannot win, and each of these is coded otherwise when one floor is a bit too high): of a P type weighed, of an
+    # Intra_16x16 mode, of Intra_4x4's blocks
+    (8999, 2, 16, 32, 3, -6, -6, 0, 35, 0, 63, 0, 0, 1, 30, 1, 0, 0),
+    (4787, 0, 16, 32, 1, 2, 5, 0, 39, 0, 7, 0, 0, 1, 30, 1, 0, 0),
+    (3771, 2, 16, 16, 1, 1, 4, 2, 9, 29, 7, 0, 0, 1, 30, 1, 0, 0),
+    # and choices within 8 units of squared error of where the encoder stops looking (0.9.8; of 10,000 tried): each of
+    # these is coded otherwise when one of those tests stops that much too early, or a quarter's cut a bit a piece
+    (4698, 2, 16, 16, 3, 5, -1, 2, 0, 0, 63, 0, 0, 1, 30, 1, 0, 0),
+    (6386, 0, 32, 32, 2, -3, -4, 0, 3, 51, 63, 0, 0, 1, 30, 1, 0, 0),
+    (2277, 2, 48, 16, 2, -3, 2, 2, 0, 0, 63, 0, 0, 1, 200, 1, 0, 0),
+    (6220, 0, 16, 16, 1, -4, 5, 4, 19, 28, 7, 0, 0, 1, 30, 1, 0, 0),
+    (372, 0, 16, 16, 2, -2, -5, 3, 35, 0, 29, 0, 0, 1, 30, 1, 0, 0),
+    (734, 2, 16, 16, 2, 0, 2, 0, 10, 0, 63, 0, 0, 1, 30, 1, 0, 0),
+    (3075, 0, 16, 16, 2, -4, -2, 0, 19, 14, 63, 0, 0, 2, 30, 1, 0, 0),
+    (7639, 0, 16, 32, 1, -6, 3, 3, 38, 0, 7, 0, 0, 1, 30, 1, 0, 0),
+    (7786, 0, 16, 16, 3, 3, -6, 3, 34, 25, 63, 0, 0, 1, 30, 1, 0, 0),
+    (177, 0, 16, 32, 2, 6, 4, 3, 1, 0, 63, 0, 0, 1, 30, 1, 0, 0),
+    (561, 0, 48, 16, 2, 4, 1, 0, 2, 16, 63, 0, 0, 1, 30, 1, 0, 0),
+    (1955, 1, 48, 16, 3, 2, 3, 3, 8, 3, 63, 0, 0, 2, 30, 1, 0, 0),
+    (6819, 0, 32, 48, 2, -2, 2, 2, 0, 0, 63, 0, 0, 2, 30, 1, 0, 0),
 ]
 
 
@@ -1158,6 +1182,14 @@ P_RAW = [   # tests/h264/enc/<name>.yuv, wm, hm, pictures, QP and its step, deci
     # 51 would leave 16 bits (8.5.12): 0.9.5's review found them by climbing, no random residual comes near
     ('range-p-16x16-q51', 1, 1, 2, 0, 51, 8), ('range-p-16x16-q51', 1, 1, 2, 0, 51, 63),
     ('range-p-16x16-q50', 1, 1, 2, 0, 50, 8), ('range-p-16x16-q50', 1, 1, 2, 0, 50, 63),
+    # a P macroblock of 3256 bits that would cost less than I_PCM (QP 15, then 0; 0.9.8's audit)
+    ('over3200-p-16x16-q15-0', 1, 1, 2, 15, 37, 63),
+    # floors again (P_MORE), in pictures built for them: a macroblock that a P_L0_16x16 of 5 bits codes exactly, or a
+    # P_8x16 of 9, a P_8x8 of 19, an Intra_16x16 of 9, an Intra_4x4 of 28, its vectors or modes those predicted, while
+    # the best before it costs less than a bit more
+    ('floor-p5-16x48-q4-48', 1, 3, 2, 4, 44, 63), ('floor-p9-16x48-q3-45', 1, 3, 2, 3, 42, 63),
+    ('floor-p19-16x48-q7-49', 1, 3, 2, 7, 42, 63), ('floor-i16-16x32-q6-43', 1, 2, 2, 6, 37, 63),
+    ('floor-i4-32x32-q6-50', 2, 2, 2, 6, 44, 63),
 ]
 
 

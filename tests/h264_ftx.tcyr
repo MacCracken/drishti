@@ -284,6 +284,96 @@ fn test_cap(): i64 {
     return 0;
 }
 
+# h264_fq4 needs no cap: the largest level a residual within +-255 can give at each place, over every rounding offset at
+# QP 0 (the finest step)
+fn test_no_cap(): i64 {
+    var x[128];
+    var w[128];
+    var lev[128];
+    var most0 = 0;      # at ( 0, 0 ), ( 0, 1 ) and ( 1, 1 )'s kind of place
+    var most1 = 0;
+    var most2 = 0;
+    var at = 0;
+    while (at < 16) {
+        # the residual with the signs of the place's own basis picture, row i of Cf times row j (42688: the entries of
+        # Cf below 0, a bit each)
+        var k = 0;
+        while (k < 16) {
+            store64(&x + (k * 8), 255);
+            if (((42688 >> (((at >> 2) * 4) + (k >> 2))) ^ (42688 >> (((at & 3) * 4) + (k & 3)))) & 1) {
+                store64(&x + (k * 8), 0 - 255);
+            }
+            k = k + 1;
+        }
+        h264_ftx4(&x, &w);
+        var round = 0;
+        while (round < 64) {
+            h264_fq4(&w, 0, round, 0, &lev);
+            k = 0;
+            while (k < 16) {
+                var z = load64(H264_RC_TAB + H264_RC_ZZ + (k * 8));   # its raster place
+                var v = load64(&lev + (k * 8));
+                if (v < 0) { v = 0 - v; }
+                var odd = ((z >> 2) & 1) + (z & 1);
+                if ((odd == 0) && (v > most0)) { most0 = v; }
+                if ((odd == 1) && (v > most1)) { most1 = v; }
+                if ((odd == 2) && (v > most2)) { most2 = v; }
+                k = k + 1;
+            }
+            round = round + 1;
+        }
+        at = at + 1;
+    }
+    assert_eq(most0, 1632, "no 4x4 level past 1632 at ( 0, 0 )");
+    assert_eq(most1, 1507, "1507 at ( 0, 1 )");
+    assert_eq(most2, 1469, "1469 at ( 1, 1 )");
+    return 0;
+}
+
+# The greatest w with w * w <= v
+fn root(v): i64 {
+    var lo = 0;
+    var hi = 65536;
+    while ((hi - lo) > 1) {
+        var mid = (lo + hi) >> 1;
+        if ((mid * mid) <= v) { lo = mid; } else { hi = mid; }
+    }
+    return lo;
+}
+# h264_fq_none's bound at every QP and rounding offset: a residual of that error quantises to nothing, its greatest
+# coefficient at each kind of place (its square at most n times the error, n 16, 40 or 100) giving level 0; of an error
+# one more, some place's would not.
+fn test_none(): i64 {
+    var bad = 0;
+    var loose = 0;
+    var qp = 0;
+    while (qp < 52) {
+        var round = 0;
+        while (round < 64) {
+            var none = h264_fq_none(qp, round);
+            var sh = 15 + (qp / 6);
+            var f = (round << sh) >> 6;
+            var past = 0;
+            var k = 0;
+            while (k < 3) {
+                var n = 16;
+                if (k == 1) { n = 40; }
+                if (k == 2) { n = 100; }
+                var m = mf(qp % 6, k > 1, k > 0);
+                bad = bad + (h264_fq_level(root(n * none), m, f, sh) != 0);
+                past = past + (h264_fq_level(root(n * (none + 1)), m, f, sh) != 0);
+                k = k + 1;
+            }
+            loose = loose + (past == 0);
+            round = round + 1;
+        }
+        qp = qp + 1;
+    }
+    assert_eq(bad, 0, "no coefficient of an error within the bound is a level");
+    assert_eq(loose, 0, "and one more of error would be enough for one, at every QP and rounding offset");
+    return 0;
+}
+
 # Through the decoder: each residual sample comes back within the bound the port measured for a block rounded to nearest
 # (its --check), here half a step of the largest coefficient scale and the final rounding.
 fn test_round_trip(): i64 {
@@ -345,6 +435,8 @@ fn main() {
     test_group("h264 quantiser: multipliers, cap, round trip");
     test_mf();
     test_cap();
+    test_no_cap();
+    test_none();
     test_round_trip();
     test_oom();
     return assert_summary();
