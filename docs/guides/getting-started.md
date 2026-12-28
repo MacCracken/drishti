@@ -26,6 +26,8 @@ modules = ["dist/drishti.cyr"]
 bundle needs (`dist/drishti.deps` names them: `alloc`, `freelist`, `string`); your own `[deps].stdlib` lists what your
 program uses besides. The bundle carries all four families. It needs cyrius 6.7.19 or newer: drishti calls the
 allocation scopes that release added (since 0.9.6), and an older compiler refuses it for an undefined `alloc_pop`.
+6.7.23 or newer is better: an older one warns that it ignores 29 `#inline` marks, and what it builds decodes the same
+pictures in more instructions (7% to 9% more with 6.7.22, 60% to 67% with 6.7.19).
 
 **[`docs/api.md`](../api.md) is the contract**: the calls that decode and encode AV1 and H.264, each with its loop, the
 frames and errors they give, and how long what they return is valid. Call `alloc_init()` once before any of them. What

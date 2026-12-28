@@ -645,6 +645,44 @@ fn test_ec_oneshot() {
     assert(kept > 1000000, "...and a whole encoder, over 1 MB (docs/api.md: the call keeps its encoder)");
 }
 
+# A reconstruction nobody wants: 0 for its pointer, as in h264_encoder_encode (0.9.8). The same bytes as with one, from
+# an encoder and from the one-shot calls; a call refused and a picture that fails while it is coded say so as ever.
+fn test_ec_recon_not_wanted() {
+    var err = 0;
+    var n = 0;
+    var m = 0;
+    var rec = 0;
+    var with = av1_encoder_new(60, AV1ENC_BLOCK_8X8, 0, AV1ENC_DECIDE_ALL, &err);
+    var without = av1_encoder_new(60, AV1ENC_BLOCK_8X8, 0, AV1ENC_DECIDE_ALL, &err);
+    var k = 0;
+    var same = 0;
+    while (k < 3) {
+        var src = ec_pic(24, 16, 3, 1, 1, 8, k & 1, 5 + k);
+        var a = av1_encoder_encode(with, src, &n, &rec, &err);
+        var b = av1_encoder_encode(without, src, &m, 0, &err);
+        same = same + ((a != 0) && (rec != 0) && ec_same_bytes(a, n, b, m));
+        k = k + 1;
+    }
+    assert_eq(same, 3, "av1_encoder_encode without a reconstruction: the bytes it gives with one");
+    var one = ec_pic(24, 16, 3, 1, 1, 8, 1, 5);
+    var x = av1_encode_keyframe(one, 60, AV1ENC_BLOCK_8X8, 0, 0, &n, &rec, &err);
+    var y = av1_encode_keyframe(one, 60, AV1ENC_BLOCK_8X8, 0, 0, &m, 0, &err);
+    assert((x != 0) && ec_same_bytes(x, n, y, m), "av1_encode_keyframe too");
+    x = av1_encode_keyframe_ivf(one, 60, AV1ENC_BLOCK_8X8, 0, 0, &n, &rec, &err);
+    y = av1_encode_keyframe_ivf(one, 60, AV1ENC_BLOCK_8X8, 0, 0, &m, 0, &err);
+    assert((x != 0) && ec_same_bytes(x, n, y, m), "and av1_encode_keyframe_ivf");
+    assert_eq(av1_encoder_encode(without, 0, &m, 0, &err), 0, "no picture: refused");
+    assert_eq(err, DR_ERR_BOUNDS, "...BOUNDS");
+    # the last allocation of the fourth picture fails: the frame is coded by then, so the error stays
+    dr_alloc_fail_at(0);
+    av1_encoder_encode(with, one, &n, &rec, &err);
+    dr_alloc_fail_at(dr_alloc_count());
+    assert_eq(av1_encoder_encode(without, one, &m, 0, &err), 0, "a picture lost to memory while it is coded");
+    dr_alloc_fail_at(0);
+    assert((err == DR_ERR_OOM) && (load64(without + AV1E_ERR) == DR_ERR_OOM), "...OOM, latched");
+    return 0;
+}
+
 # 0.8.12 P(-1) ENC-5: THE ONE-TILE LIMIT IS IN SUPERBLOCKS. av1_fh_init_key codes one tile, so it refuses (UNSUPPORTED)
 # a frame wider than MAX_TILE_WIDTH (4096 samples: 64 superblock columns at 64x64, 32 at 128x128) or whose superblocks
 # number more than MAX_TILE_AREA over a superblock's area (5.9.15): 2304 at 64x64, 576 at 128x128. So 4032x2340, fewer
@@ -1538,6 +1576,8 @@ fn main() {
     test_group("0.8.12 P(-1): the one-shot calls refuse before making an encoder; one encoder for many key frames");
     test_ec_oneshot();
     test_ec_clip_refused_whole();
+    test_group("0.9.8: a reconstruction pointer of 0");
+    test_ec_recon_not_wanted();
     test_group("0.8.12 P(-1): the one-tile limit, in superblocks (5.9.15), at its edges");
     test_ec_tile_area();
     test_group("mode decision (0.8.7): decided encodes decode to their reconstruction, lossless to the source");

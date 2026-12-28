@@ -140,11 +140,20 @@ def dup_check(at):
                        ('DR_ERR_OOM', 'var DR_ERR_OOM = 9;'),                      # an enum member of src/drishti.cyr
                        ('DR_ERR_OOM', 'enum DrX { DR_X1 = 1; DR_ERR_OOM = 9; }'),
                        ('DR_ERR_OOM', 'const DR_ERR_OOM = 9;'),
+                       ('DR_ERR_OOM', 'enum DrX { DR_ERR_OOM; DR_X1 = 1; }'),               # (a member without a value)
+                       ('DR_ERR_OOM', 'enum DrX { DR_X1, DR_ERR_OOM }'),
                        ('drishti_version', 'fn drishti_version(): i64 { return 1; }'),
+                       ('drishti_version', '#inline fn drishti_version(): i64 { return 1; }'),
+                       ('drishti_version', '#deprecated("x") #pure pub fn drishti_version(): i64 { return 1; }'),
+                       ('drishti_version', '#deprecated ("use f(x)") fn drishti_version(): i64 { return 1; }'),
+                       ('drishti_version', 'const fn drishti_version(): i64 { return 1; }'),
+                       ('H264_TR_LEN', '#deprecated("use f(x)") var H264_TR_LEN = 0;'),   # (no word from the compiler)
                        ('DR_X1', 'fn dr_x(): i64 { return "}{\\"".len; }  # {\nvar DR_X1 = 1;\nvar DR_X1 = 1;')):
         t.write('src/ivf.cyr', sound + '\n' + more + '\n')
         t.red('  %s: ' % name, *dup)
     t.write('src/ivf.cyr', sound + '\nfn dr_x(): i64 { var DR_ERR_OOM = 1; return 0; }\n')   # a local is no such thing
+    t.green(*dup)
+    t.write('src/ivf.cyr', sound + '\n# fn drishti_version(): i64 { return 1; }\n')   # nor is a comment
     t.green(*dup)
     t.write('src/ivf.cyr', sound + '\nfn dr_x(): i64 { return 0;\n')
     t.red('do not balance', *dup)

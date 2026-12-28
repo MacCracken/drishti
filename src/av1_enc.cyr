@@ -5413,10 +5413,10 @@ fn av1_enc_frame_code(e, src, fh, out_len, out_fdc, out_err): i64 {
     store64(out_fdc, fdc);
     return dr_bw_buf(bw);
 }
-# The decoder's frame end on the attempt kept (fdc, its header fh): the picture a decoder outputs (at *out_recon) —
-# recon when the attempt's filters ran already (av1_frame_dec_filter: THE SCENE CUT compares two attempts' pictures),
-# else 0 to run them here — and the slots' saved state (av1_frame_dec_save); then the reference update the next
-# frame's header and prediction are read against. DR_OK, or the failure (also at *out_err).
+# The decoder's frame end on the attempt kept (fdc, its header fh): the picture a decoder outputs (at *out_recon,
+# unless out_recon is 0) — recon when the attempt's filters ran already (av1_frame_dec_filter: THE SCENE CUT compares
+# two attempts' pictures), else 0 to run them here — and the slots' saved state (av1_frame_dec_save); then the
+# reference update the next frame's header and prediction are read against. DR_OK, or the failure (also at *out_err).
 fn av1_enc_frame_commit(e, fh, fdc, recon, out_recon, out_err): i64 {
     var err = 0;
     if (recon == 0) {
@@ -5427,7 +5427,7 @@ fn av1_enc_frame_commit(e, fh, fdc, recon, out_recon, out_err): i64 {
     if (se != DR_OK) { store64(out_err, se); return se; }
     var ue = av1_dpb_update(load64(e + AV1E_DPB), load64(e + AV1E_REFS), load64(e + AV1E_SEQ), fh, recon);
     if (ue != DR_OK) { store64(out_err, ue); return ue; }
-    store64(out_recon, recon);
+    if (out_recon != 0) { store64(out_recon, recon); }
     return DR_OK;
 }
 
@@ -5977,8 +5977,9 @@ fn av1_enc_ref_structure(fh, e, k): i64 {
 # 4:2:0 / 4:2:2 / 4:4:4, at most 4096 samples wide in one tile; every visible sample within the bit depth, at most
 # ( 1 << BitDepth ) - 1; every picture after the first in the first's format). Returns its temporal unit — temporal
 # delimiter, the sequence header OBU (a key frame's only), the frame OBU — with its byte length at *out_len, and at
-# *out_recon the frame any conforming decoder outputs for it (cropped to src's size). 0 on error, DR_ERR_* at *out_err:
-# BOUNDS for a bad argument, a sample above the bit depth or a picture not in the first one's format, UNSUPPORTED for a
+# *out_recon the frame any conforming decoder outputs for it (cropped to src's size; out_recon 0: not wanted, here and
+# in av1_encode_keyframe and av1_encode_keyframe_ivf). 0 on error, DR_ERR_* at *out_err: BOUNDS for a bad argument, a
+# sample above the bit depth or a picture not in the first one's format, UNSUPPORTED for a
 # frame needing more than one tile (5.9.15, counted in superblocks: wider than 4096 samples, or more superblocks than
 # MAX_TILE_AREA over a superblock's area — 2304 at 64x64, 576 at 128x128 — so 4032 x 2340, 63 x 37 = 2331 superblocks,
 # though fewer samples than 4096 x 2304), OOM. A refused picture — a bad argument, a sample above the bit depth (checked
@@ -5991,7 +5992,7 @@ fn av1_enc_ref_structure(fh, e, k): i64 {
 # valid until the next call on the same encoder (MEMORY above).
 fn av1_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
     store64(out_len, 0);
-    store64(out_recon, 0);
+    if (out_recon != 0) { store64(out_recon, 0); }
     store64(out_err, DR_OK);
     if ((e == 0) || (src == 0)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     if (load64(e + AV1E_ERR) != DR_OK) { store64(out_err, load64(e + AV1E_ERR)); return 0; }
@@ -6296,7 +6297,7 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
         if (load64(out_err) == DR_OK) { store64(out_err, DR_ERR_BOUNDS); }   # every failure has a code
         store64(e + AV1E_ERR, load64(out_err));
         store64(out_len, 0);
-        store64(out_recon, 0);
+        if (out_recon != 0) { store64(out_recon, 0); }
         return 0;
     }
     if (av1_encoder_rc_on(e)) {
@@ -6328,7 +6329,7 @@ fn av1_encoder_encode_in(e, src, out_len, out_recon, out_err): i64 {
 # byte, from one encoder's settled memory (tests/av1_enc.tcyr).
 fn av1_encode_keyframe(src, base_q_idx, block_size, sb128, decide, out_len, out_recon, out_err): i64 {
     store64(out_len, 0);
-    store64(out_recon, 0);
+    if (out_recon != 0) { store64(out_recon, 0); }
     if (src == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
     var e = av1_encoder_new(base_q_idx, block_size, sb128, decide, out_err);
     if (e == 0) { return 0; }
@@ -6407,7 +6408,8 @@ fn av1_enc_clip(e, iw, srcs, count, out_len, out_recons, out_err): i64 {
 # whatever the encoder coded before: an earlier clip, or part of one that failed.
 # A clip refused before a picture of it was coded leaves the encoder as it was. One that fails after that, for want of
 # memory, is lost whole, its coded pictures too: unless the failure latched (av1_encoder_encode), the encoder goes on
-# from there, the pictures to come as many as before the call, and the same call again codes the whole clip.
+# from there, the pictures to come as many as before the call, and the same call again codes the whole clip. The bits of
+# the lost pictures stay counted: under a target the next clip is coded over or under it by as much.
 fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
     store64(out_len, 0);
     store64(out_err, DR_OK);
@@ -6440,7 +6442,7 @@ fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
 
 # av1_encode_keyframe as a standalone IVF file (DKIF, AV01, src's size, a 1 / 30 s timebase, the one frame at pts 0).
 fn av1_encode_keyframe_ivf(src, base_q_idx, block_size, sb128, decide, out_len, out_recon, out_err): i64 {
-    store64(out_recon, 0);
+    if (out_recon != 0) { store64(out_recon, 0); }
     var one[8];   # 8 bytes: the one picture pointer
     store64(&one, src);
     return av1_encode_ivf(&one, 1, base_q_idx, block_size, sb128, decide, out_len, out_recon, out_err);

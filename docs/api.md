@@ -37,7 +37,8 @@ unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
   A null decoder or encoder, what the four `_new` functions give when they fail, is refused and never followed (0.9.8):
   every call on one that returns a code returns `DR_ERR_BOUNDS`, the error accessors (`av1_decoder_error`,
   `h264_decoder_err`, `h264_encoder_err`) included; one that makes something gives 0, with that code at `*out_err` where
-  it has one; every other accessor gives 0. Frames, IVF readers and writers are not checked so.
+  it has one; every other accessor gives 0, but `h264_encoder_last_qp`, which gives -1 as before a first picture (0 is a
+  QP). Frames, IVF readers and writers are not checked so.
 
   Each family has its own band of codes for errors that only it reports (`AV1_ERR_*`, `H264_ERR_*`); the bands are
   listed in `src/drishti.cyr`. `dr_err_name(code)` is a code's name for a log, never 0: "unsupported feature" for 7,
@@ -50,7 +51,7 @@ unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
   `AV1_ERR_BAD_FRAME`: an inter frame whose reference slots hold no frame, or a frame of another bit depth or chroma
   format; mismatched frame ids; a `show_existing_frame` of a frame that is not showable (0.8.12). Where the two
   decoders disagree, drishti decodes as dav1d does: a golomb prefix longer than 20 bits, a motion vector of 1 << 14,
-  a frame larger than the sequence's maximum. For H.264 `make conformance-h264` holds 520 mutated streams to ffmpeg told
+  a frame larger than the sequence's maximum. For H.264 `make conformance-h264` holds 600 mutated streams to ffmpeg told
   to stop at any error.
 - **Damage.** Neither decoder conceals: what breaks the syntax, a range or a rule drishti checks is an error, not a guess.
   But a stream carries no checksum, and damage that leaves it decodable is decoded. One bit flipped in the coded picture
@@ -67,10 +68,11 @@ unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
   for all 193 H.264 cases given to it, and `aomdec` and `dav1d` for all 106 of AV1.
 
   **What the H.264 decoder cannot know of at all**: the loss of pictures that are not references, however many
-  (`frame_num` counts the others), of a whole number of MaxFrameNum reference pictures (16 at least), or of the stream's
-  last pictures; an order count changed to another that is free, an IDR picture's to one that is not 0; a parameter set
-  sent between two pictures that does not describe the slices after it; and a join of two encodes at a picture that is
-  not an IDR picture. A transport that loses or damages bytes must say so itself.
+  (`frame_num` counts the others), of a whole number of MaxFrameNum reference pictures (16 at least), of the stream's
+  last pictures, or, in a stream whose SPS allows gaps in `frame_num`, of reference pictures that nothing after them
+  refers to (a temporal layer taken out: 8.2.5.2); an order count changed to another that is free, an IDR picture's to
+  one that is not 0; a parameter set sent between two pictures that does not describe the slices after it; and a join of
+  two encodes at a picture that is not an IDR picture. A transport that loses or damages bytes must say so itself.
 - **Threads.** None, and not thread-safe: besides its tables, drishti keeps process-wide state (the arena and frame
   pool the current call allocates from, the encoder's trace counters), so every call into drishti comes from one
   thread at a time. Instances on that thread interleave freely: each decoder and encoder call switches to its own
@@ -146,9 +148,9 @@ The frame count in an IVF header is advisory: the reader reads to the end of the
 ```cyrius
 var err = 0;
 var dec = av1_decoder_new(0);                      # 0: a fresh decoder with its own reference state
-var r = dr_ivf_reader_init(file, file_len, &err);
+var r = dr_ivf_reader_init(file, file_len, &err);  # 0: no IVF file, or a header that lies; err says why
 var tu = 0; var tu_len = 0; var pts = 0;
-while (dr_ivf_next_frame(r, &tu, &tu_len, &pts) == DR_OK) {
+while ((r != 0) && (dr_ivf_next_frame(r, &tu, &tu_len, &pts) == DR_OK)) {
     var pic = av1_decoder_decode(dec, tu, tu_len, &err);
     if (err != DR_OK) { break; }                   # refused: the error is latched (av1_decoder_error)
     if (pic != 0) { consume(pic); }                # 0 with DR_OK: this unit showed no picture
@@ -228,7 +230,8 @@ anything changes (0.8.12). Every frame is coded as one tile, so a picture that n
 `DR_ERR_UNSUPPORTED`: one wider than 4096 samples (MAX_TILE_WIDTH), or one with more superblocks than MAX_TILE_AREA
 over a superblock's area (5.9.15): 2304 at 64x64 superblocks, 576 at 128x128. The rule counts whole superblocks, so
 4032 x 2340 (63 x 37 = 2331 superblocks), though it has fewer samples than 4096 x 2304, is refused. `*recon` is the
-picture any conforming decoder outputs for it.
+picture any conforming decoder outputs for it; pass 0 for `&recon` when it is not wanted (0.9.8), here and in the
+one-shot calls.
 
 | function | |
 |---|---|
@@ -250,6 +253,7 @@ refuses for its pictures leaves the encoder as it was, its rate controller not l
 Its first picture is a key frame whatever the encoder coded before, so every clip through one encoder is a file a
 decoder opens (0.9.8). A clip that runs out of memory after pictures of it were coded is lost whole; unless the error
 latched, the encoder goes on: the pictures to come are as many as before the call, and the same call again codes the clip.
+The bits of the lost pictures stay counted: under a target the next clip is coded over or under it by as much.
 A failure while coding a picture is sticky: that call and every later one return it.
 
 Each one-shot call (`av1_encode_keyframe`, `av1_encode_ivf`, `av1_encode_keyframe_ivf`) makes an encoder of its own,
@@ -292,7 +296,7 @@ while (last != 0) { consume(last); last = h264_decoder_output(dec); }
 | `h264_decoder_output_poc(dec)` | its picture order count |
 | `h264_decoder_flush(dec)` | the stream ends here: the last picture is finished and every waiting one is ready. After it a new stream may be pushed |
 | `h264_decoder_reset(dec)` | a decoder as new, for a seek or after an error, keeping its memory and its size limit. It forgets the parameter sets too: see Where a decode starts |
-| `h264_decoder_sps(dec)` | the sequence parameter set the last slice decoded was under, 0 before the first; valid until the next push (0.9.8). What it says is read by the functions below |
+| `h264_decoder_sps(dec)` | the sequence parameter set the last slice decoded was under, 0 before the first; valid until the next push (0.9.8). What it says is read by the functions below, which need one: test for 0 first |
 | `h264_decoder_set_frame_size_limit(dec, samples)` | refuse a picture of more luma samples as coded, `DR_ERR_OVERSIZE` (0, the default: the standard's own limit, 139,264 macroblocks) |
 | `h264_decoder_err(dec)`, `h264_decoder_refusal(dec)`, `h264_refusal_name(r)` | the error that stopped it, and for `DR_ERR_UNSUPPORTED` which feature: a number and its name (a C string, for `println`). With `dec` 0 every call that returns a code gives `DR_ERR_BOUNDS`, `h264_decoder_err` too, and the others 0 (0.9.8) |
 
@@ -300,9 +304,12 @@ while (last != 0) { consume(last); last = h264_decoder_output(dec); }
 |---|---|
 | `h264_sps_width(s)`, `h264_sps_height(s)` | the picture size, cropped: what `h264_decoder_output`'s pictures have |
 | `h264_sps_timing_info_flag(s)`, `h264_sps_time_scale(s)`, `h264_sps_num_units_in_tick(s)`, `h264_sps_fixed_frame_rate(s)` | the frame rate, when the flag is 1: `time_scale / (2 * num_units_in_tick)` pictures a second |
-| `h264_sps_aspect_ratio_idc(s)`, `h264_sps_sar_width(s)`, `h264_sps_sar_height(s)` | the shape of a sample: a row of Table E-1 (1 is square, 14 is 4:3), or 255 and then the two numbers; 0 when the stream does not say |
+| `h264_sps_aspect_ratio_idc(s)`, `h264_sps_sar_width(s)`, `h264_sps_sar_height(s)` | the shape of a sample: a row of Table E-1, listed below, or 255 and then the two numbers (0 otherwise); 0 when the stream does not say |
 | `h264_sps_video_full_range(s)`, `h264_sps_colour_primaries(s)`, `h264_sps_transfer_characteristics(s)`, `h264_sps_matrix_coefficients(s)` | the range (1 full) and the colours, as Tables E-3 to E-5 number them; 0 and 2, 2, 2 (unspecified) when the stream does not say |
 | `h264_sps_profile_idc(s)`, `h264_sps_level_idc(s)`, `h264_sps_max_num_reorder_frames(s)`, `h264_sps_max_dec_frame_buffering(s)` | what it declares; the last two are -1 when it does not |
+
+Table E-1's shapes, width to height: 1 is 1:1, 2 12:11, 3 10:11, 4 16:11, 5 40:33, 6 24:11, 7 20:11, 8 32:11, 9 80:33,
+10 18:11, 11 15:11, 12 64:33, 13 160:99, 14 4:3, 15 3:2, 16 2:1.
 
 Output comes behind decoding: at a change of sequence the SPS can be the new one while pictures of the old one still come.
 
@@ -313,31 +320,38 @@ picture of the 102 JVT conformance streams within that is JM's, bit for bit. **W
 (anything but 4:2:0), `lossless`, `fmo`, `aso`, `redundant`, `sp-si`, `data-partition`. It goes by the feature, not by
 `profile_idc`. Of an MVC or SVC stream it decodes the base layer.
 
-**Where a decode starts.** At an IDR picture (`nal_unit_type` 5), after the SPS and the PPS it names: for a new decoder and
-for one reset alike. To seek, reset, push the parameter sets again, then the units from an IDR picture on. A first slice of
-another type is `H264_ERR_BAD_REF` (0.9.8), and without its parameter sets any slice is `H264_ERR_MISSING_PS`. The
-recovery point of an open GOP, or of a stream refreshed by Intra macroblocks, is therefore no place to start: a stream
-whose only IDR picture is its first can only be played from there. A flush keeps the references, and what follows it may be
-any picture.
+**Where a decode starts.** At an IDR picture (`nal_unit_type` 5), after the SPS and the PPS it names: for a new decoder
+and for one reset alike. To seek, reset, push the parameter sets again, then the units from an IDR picture on:
+`h264_scan_init`, `h264_scan_next` and `h264_nal_hdr_parse` walk a stream's units and give their types, as in the
+guide's [`stream_size`](guides/getting-started.md#walkthrough-the-size-an-h264-stream-shows). A first slice of another
+type is `H264_ERR_BAD_REF` (0.9.8), and without its parameter sets any slice is `H264_ERR_MISSING_PS`. The recovery
+point of an open GOP, or of a stream refreshed by Intra macroblocks, is therefore no place to start: a stream whose only
+IDR picture is its first can only be played from there. A flush keeps the references, and what follows it may be any
+picture.
 
-**When a picture comes.** In output order, by the standard's bumping (C.4.5.3): a picture is finished when the next one's
-first slice arrives, and comes out once the buffer is full, at an IDR picture (or an mmco 5; but see below), or at a
-flush. So after n access units at least the first n - 1 - `max_dec_frame_buffering` pictures are out (n - 2 with one
-reference). Some streams code that number smaller than their reordering needs and `max_num_reorder_frames` right: where an
-SPS codes the second, a picture the buffer gives up waits until more than that many do (0.9.8), as in ffmpeg (count
-with the larger of the two numbers); no conforming stream's order changes. `h264_decoder_flush` after each access unit gives each picture at once and keeps the
-references: right for a stream without reordering, such as drishti's own encoder's, and for no other.
+**When a picture comes.** In output order, by the standard's bumping (C.4.5.3): a picture is finished when the next
+one's first slice arrives, and comes out once the buffer is full, at an IDR picture (or an mmco 5; but see below), or at
+a flush. So after n access units at least the first n - 1 - `max_dec_frame_buffering` pictures are out: n - 2 with one
+reference, and where the number is 0 as well, for the buffer holds a picture all the same (C.2), unless every picture is
+an IDR one. Where it reads -1 the standard infers it (E.2.1): 0 for an intra profile, all IDR pictures, else as many
+frames as the level holds, at most 16. Some streams code a number smaller than their reordering needs and
+`max_num_reorder_frames` right: where an SPS codes the second, a picture the buffer gives up waits until more than that
+many do (0.9.8), as in ffmpeg (count with the larger of the two numbers). A conforming stream's pictures wait as well,
+up to that many access units longer than C.4.5.3 has them, and come in the same order. `h264_decoder_flush` after each
+access unit gives each picture at once and keeps the references: right for a stream without reordering, such as
+drishti's own encoder's, and for no other.
 
 **A picture order count the standard forbids** is no error by itself. Pictures that share one come in decoding order (an
 encoder that never sets it), and pictures whose counts fall below one already shown come in the order the buffer gives. A
 B slice is refused, `H264_ERR_BAD_REF`, when two of its reference frames have the same count, or one has the slice's own,
 and its lists depend on which comes first.
 
-**Streams joined end to end** decode as one (0.9.8): each part begins with its parameter sets, which end the picture before
-them even when the next slice header repeats that picture's, as two encoders' first IDR pictures do. The same holds with
-nothing between the pictures (an MP4 track whose parameter sets are kept apart, every sample an IDR picture of one
-`idr_pic_id`), but for one case: a picture whose first slice unit is byte for byte the one before's is taken for that unit
-sent twice, and refused. Push an access unit delimiter between samples where that can happen.
+**Streams joined end to end** decode as one (0.9.8): each part begins with its parameter sets, which end the picture
+before them even when the next slice header repeats that picture's, as two encoders' first IDR pictures do. The same
+holds with nothing between the pictures (an MP4 track whose parameter sets are kept apart, every sample an IDR picture
+of one `idr_pic_id`), but for one case: a picture whose first slice unit is byte for byte the one before's is taken for
+that unit sent twice, and refused. Push an access unit delimiter between samples where that can happen. (Sent again with
+other bytes, a slice at macroblock 0 after a whole picture is taken for another picture.)
 
 **Errors stay.** A unit that fails or is refused stops the decoder: every later push returns the same code. A flush then
 gives the pictures proven to come before the stop, by the stream's own `max_num_reorder_frames` and
@@ -394,7 +408,7 @@ size of the first. It returns the access unit, Annex B, a key frame's with its S
 | `h264_encoder_set_key_interval(enc, n)`, `h264_encoder_force_key(enc)`, `h264_encoder_last_key(enc)` | key frames, as AV1's: an interval (0, none after the first), one forced, and whether the last picture was one |
 | `h264_encoder_set_bitrate(enc, bps)`, `h264_encoder_set_rc(enc, mode)` | rate control (0.9.7): a target of 300 bits to 800 Mb a second, then the mode: `H264ENC_RC_FIXED` (the default), `_VBR` (the target over the clip: what still pictures save, the next ones may spend), `_CBR` (through a buffer), `_CQ` (the target, never below the encoder's QP). Set the target before the first picture: the level is chosen to allow it, and later one past the level's MaxBR is refused (64 kb/s at level 1). Both may change between pictures; CBR's buffer keeps the bits it holds, up to its new size |
 | `h264_encoder_set_qp_range(enc, qmin, qmax)`, `h264_encoder_set_frames_left(enc, n)`, `h264_encoder_set_buffer(enc, size_ms, initial_ms)` | the QPs it may choose; how many pictures are to come, told once (it counts down itself), which makes a short clip meet its target; CBR's buffer (6000 and 4000 until set) |
-| `h264_encoder_level(enc)`, `h264_encoder_last_qp(enc)`, `h264_encoder_mbs(enc, k)`, `h264_encoder_count(enc)`, `h264_encoder_err(enc)` | the stream's `level_idc`; the last picture's QP and its macroblocks by kind; the pictures coded; the sticky error |
+| `h264_encoder_level(enc)`, `h264_encoder_last_qp(enc)`, `h264_encoder_mbs(enc, k)`, `h264_encoder_count(enc)`, `h264_encoder_err(enc)` | the stream's `level_idc`; the last picture's QP (-1 before the first) and its macroblocks by kind; the pictures coded; the sticky error |
 | `h264_encoder_over_level(enc)`, `h264_encoder_last_bare(enc)` | the pictures that took more bits than the level allows; whether the last one was coded with nothing in it (below) |
 | `h264_encoder_rc_trial(...)`, `h264_encoder_rc_recodes(enc)`, `h264_encoder_rc_recode(...)` | what rate control tried that no stream shows |
 

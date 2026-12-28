@@ -10,11 +10,15 @@ exec python3 -I - src/*.cyr <<'PY'
 import re
 import sys
 
-# What is a string, a character or a comment is dropped, what is left read by brace: a definition starts a statement
-# outside every brace, and an enum member is each `NAME =` inside an enum's. (By line, 0.8.12's first form never saw a
-# member on the header line: five one-line enums went unchecked, the fresh review's REV-ENC-1.)
-TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'|#[^\n]*|[{};\n]|[^"\'#{};\n]+|.', re.S)
-TOP = re.compile(r'\s*(?:(?:pub|public|private)\s+)*(fn|var|const|enum|struct)\s+(\w+)')
+# What is a string, a character, a comment or an attribute before a definition is dropped, what is left read by brace: a
+# definition starts a statement outside every brace, and an enum's members, with a value or without, end at a `;` or a
+# `,`. (By line, 0.8.12's first form never saw a member on the header line: five one-line enums went unchecked, the
+# fresh review's REV-ENC-1.) An attribute's text may hold parentheses, as the standard library's do.
+ATTR = r'#\w+(?:[ \t]*\((?:"(?:\\.|[^"\\\n])*"|[^)"\n])*\))?'
+WORD, KIND = r'(?:pub|public|private|const|async)', r'(fn|var|const|enum|struct)'   # (`const fn` is one of its forms)
+TOKEN = re.compile(ATTR + r'(?=[ \t]+(?:(?:' + WORD + '|' + ATTR + r')[ \t]+)*(?:fn|var|const|enum|struct)\b)|'
+                   r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'|#[^\n]*|[{};\n]|[^"\'#{};\n]+|.', re.S)
+TOP = re.compile(r'\s*(?:' + WORD + r'\s+)*' + KIND + r'\s+(\w+)')
 names, count, rc = {}, {}, 0
 for path in sys.argv[1:]:
     with open(path, encoding='utf-8') as f:
@@ -23,9 +27,11 @@ for path in sys.argv[1:]:
 
     def end():
         """The piece read so far, a whole statement: outside every brace, or of an enum's body."""
-        m = TOP.match(piece) if depth == 0 else re.match(r'\s*(\w+)\s*=', piece) if inside == 'enum' else None
-        if m:
-            kind, name = m.groups() if depth == 0 else ('enum member', m[1])
+        m = TOP.match(piece) if depth == 0 else None
+        found = [m.groups()] if m else []
+        if depth > 0 and inside == 'enum':
+            found = [('enum member', x) for x in re.findall(r'(?:^|,)\s*(\w+)', piece)]
+        for kind, name in found:
             names.setdefault(name, []).append('%s %s:%d' % (kind, path, line))
             count[kind] = count.get(kind, 0) + 1
         return m
