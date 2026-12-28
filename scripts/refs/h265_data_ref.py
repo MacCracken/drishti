@@ -408,6 +408,8 @@ class Writer:
 
     def sample(self, n):
         v = self.rng.getrandbits(n)
+        if self.odds.get('pcm_flat'):   # near the middle
+            v = (1 << (n - 1)) + (v % (2 * self.odds['pcm_flat'] + 1) - self.odds['pcm_flat'] if n > 5 else 0)
         self.bits += [(v >> (n - 1 - i)) & 1 for i in range(n)]
         self.words.append((4 << 28) | v)
         return v
@@ -482,7 +484,11 @@ class Picture:
         self.mode_y = [1] * (m4[0] * m4[1])
         self.is_pcm = [0] * (m4[0] * m4[1])
         self.seen = set()   # what the data had, for the choice of a suite's streams
+        self.sao_ctb = [None] * n   # {cIdx: (SaoTypeIdx, sao_band_position or SaoEoClass, SaoOffsetVal[ 1..4 ])} of a CTB read
         self.qp_y = [0] * (m4[0] * m4[1])
+
+    def begin_slice(self, address, header):
+        """the slice whose SliceAddrRs is `address` has this header: what its pictures want of it"""
 
     def saw(self, *what):
         self.seen.add(what)
@@ -650,17 +656,19 @@ class Picture:
         if rx > 0 and self.rs > self.addr and self.tile[self.ts] == self.tile[self.rs_to_ts[self.rs - 1]]:
             if self.bin('sao_merge_flag'):
                 self.saw('sao left', self.sao_on)
+                self.sao_ctb[self.rs] = self.sao_ctb[self.rs - 1]
                 return
         else:
             self.saw('no sao left', rx > 0, self.rs > self.addr)
         if ry > 0 and self.rs - self.wc >= self.addr and self.tile[self.ts] == self.tile[self.rs_to_ts[self.rs - self.wc]]:
             if self.bin('sao_merge_flag'):
                 self.saw('sao up', self.sao_on)
+                self.sao_ctb[self.rs] = self.sao_ctb[self.rs - self.wc]
                 return
         else:
             self.saw('no sao up', ry > 0, self.rs - self.wc >= self.addr)
         kind = eo = 0
-        out = []
+        out, mine = [], {}
         for c_idx in range(3):
             if not self.sao_on[c_idx > 0]:
                 continue
@@ -689,6 +697,8 @@ class Picture:
             self.saw('sao aux', kind, aux)
             self.saw('sao depth', c_idx, self.depth[0] > self.depth[1], self.depth[0] < self.depth[1], cmax in map(abs, offset))
             out += [(5 << 28) | (c_idx << 24) | (kind << 16) | aux, sum((v + 64) << (8 * i) for i, v in enumerate(offset))]
+            mine[c_idx] = kind, aux, offset
+        self.sao_ctb[self.rs] = mine
         self.c.values += out
 
     # -- 7.3.8.4 ------------------------------------------------------------
@@ -747,6 +757,7 @@ class Picture:
             c.start(' behind pcm')   # 9.3.1
             self.fill(self.mode_y, x0, y0, size, 1)
             sums = [sum((i + 1) * v for i, v in enumerate(q)) & 0xFFFFFFFF for q in (luma, chroma)]
+            self.samples = luma, chroma
         else:
             half = size // 2 if part else size
             at = [(x0 + i, y0 + j) for j in range(0, size, half) for i in range(0, size, half)]
@@ -989,6 +1000,7 @@ class Picture:
                     raise Bad('TransCoeffLevel %d' % v)
                 self.saw('level', v == 32767, v == -32768, abs(v) > 255, hidden and k == len(sig) - 1 and total % 2)
                 level[(ys << 2) + inner[n][1], (xs << 2) + inner[n][0]] = v
+        self.block = skip, level   # (of the transform block read last)
         at = (x0 >> chroma) | ((y0 >> chroma) << 16)
         c.values += [(6 << 28) | (c_idx << 24) | (skip << 20) | (log2 << 16) | len(level), at]
         c.values += [(y << log2) + x | ((level[y, x] & 0xFFFF) << 16) for y, x in sorted(level)]
@@ -1021,6 +1033,8 @@ class Picture:
             v = r.choice((r.randint(0, 3), r.randint(0, 40), r.randint(0, 40), r.randint(0, 600), r.randint(0, 600), r.choice((most, most - 1, most - 1, r.randint(0, most))))) if r.random() < 0.95 else r.randint(0, 40)
             if self.c.odds.get('dense'):
                 v = 0
+            if self.c.odds.get('remaining'):
+                v = r.randint(0, self.c.odds['remaining'])
             v = {'level high': most, 'level low': most + 1, 'level far': 1 << 23}.get(self.c.fault, v)
             self.c.plan(remaining_bins(v, rice))
         v = 0
@@ -1252,8 +1266,33 @@ def ptl(s):
     s.u(4, 'source_flags', 9), s.u(32, 'reserved', 0), s.u(12, 'reserved', 0), s.u(8, 'general_level_idc', 120)
 
 
-def draw_sets(r, small=False, wide=False):
-    """a VPS, an SPS and a PPS of a small picture, with whatever the I slices of Main 10 may have"""
+def draw_lists(x, s):
+    """scaling_list_data( ) (7.3.4) into the set s"""
+    for size in range(4):
+        for matrix in range(0, 6, 3 if size == 3 else 1):
+            if not s.u(1, 'scaling_list_pred_mode_flag', int(x.random() < 0.6)):
+                s.ue('scaling_list_pred_matrix_id_delta', x.randint(0, matrix // (3 if size == 3 else 1)))
+                continue
+            now, flat = 8, x.random() < 0.3
+            if size > 1:
+                now = x.choice((1, 16, 255, x.randint(1, 255)))
+                s.se('scaling_list_dc_coef_minus8', now - 8)
+            for _ in range(16 if size == 0 else 64):
+                want = 16 if flat else x.choice((x.randint(1, 255), x.randint(8, 40), min(255, now + 3)))
+                s.se('scaling_list_delta_coef', (want - now + 128) % 256 - 128)
+                now = want
+
+
+def draw_deblocking(x, s, name):
+    """whether an SPS's pictures, or a slice, is not deblocked, and the offsets if it is"""
+    if not s.u(1, name + '_deblocking_filter_disabled_flag', int(x.random() < 0.25)):
+        for what in ('beta', 'tc'):
+            s.se('%s_%s_offset_div2' % (name, what), x.choice((0, 6, -6, x.randint(-6, 6))))
+
+
+def draw_sets(r, small=False, wide=False, x=None):
+    """a VPS, an SPS and a PPS of a small picture, with whatever the I slices of Main 10 may have. x: where the draws come from
+    of what only the pictures depend on; without it there is none of that"""
     vps, sps, pps = Set(), Set(), Set()
     vps.u(4, 'id', 0), vps.u(2, 'base_layer', 3), vps.u(6, 'layers', 0), vps.u(3, 'sub_layers', 0), vps.u(1, 'nesting', 1)
     vps.u(16, 'reserved', 0xFFFF)
@@ -1284,7 +1323,10 @@ def draw_sets(r, small=False, wide=False):
     sps.ue('log2_min_luma_transform_block_size_minus2', min_tb - 2)
     sps.ue('log2_diff_max_min_luma_transform_block_size', max_tb - min_tb)
     sps.ue('max_transform_hierarchy_depth_inter', 0), sps.ue('max_transform_hierarchy_depth_intra', r.randint(0, ctb - min_tb))
-    sps.u(1, 'scaling_list_enabled_flag', 0), sps.u(1, 'amp_enabled_flag', 0)
+    if sps.u(1, 'scaling_list_enabled_flag', int(bool(x) and x.random() < 0.5)):
+        if sps.u(1, 'sps_scaling_list_data_present_flag', int(x.random() < 0.6)):
+            draw_lists(x, sps)
+    sps.u(1, 'amp_enabled_flag', 0)
     sps.u(1, 'sample_adaptive_offset_enabled_flag', int(r.random() < 0.6))
     if sps.u(1, 'pcm_enabled_flag', int(r.random() < 0.4)):
         sps.u(4, 'pcm_sample_bit_depth_luma_minus1', r.randint(0, depth[0] - 1))
@@ -1308,7 +1350,7 @@ def draw_sets(r, small=False, wide=False):
     if pps.u(1, 'cu_qp_delta_enabled_flag', int(r.random() < 0.6)):
         pps.ue('diff_cu_qp_delta_depth', r.randint(0, ctb - min_cb))
     pps.se('pps_cb_qp_offset', r.randint(-12, 12)), pps.se('pps_cr_qp_offset', r.randint(-12, 12))
-    pps.u(1, 'pps_slice_chroma_qp_offsets_present_flag', 0), pps.u(2, 'weighted', 0)
+    pps.u(1, 'pps_slice_chroma_qp_offsets_present_flag', int(bool(x) and x.random() < 0.5)), pps.u(2, 'weighted', 0)
     pps.u(1, 'transquant_bypass_enabled_flag', int(r.random() < 0.4))
     tiles = int(both or (wc * hc > 1 and r.random() < 0.4))
     pps.u(1, 'tiles_enabled_flag', tiles), pps.u(1, 'entropy_coding_sync_enabled_flag', int(both or r.random() < 0.35))
@@ -1324,7 +1366,11 @@ def draw_sets(r, small=False, wide=False):
                     pps.ue(name, b - a - 1)
         pps.u(1, 'loop_filter_across_tiles_enabled_flag', r.getrandbits(1))
     pps.u(1, 'pps_loop_filter_across_slices_enabled_flag', r.getrandbits(1))
-    pps.u(1, 'deblocking_filter_control_present_flag', 0), pps.u(1, 'pps_scaling_list_data_present_flag', 0)
+    if pps.u(1, 'deblocking_filter_control_present_flag', int(bool(x) and x.random() < 0.7)):
+        pps.u(1, 'deblocking_filter_override_enabled_flag', x.getrandbits(1))
+        draw_deblocking(x, pps, 'pps')
+    if pps.u(1, 'pps_scaling_list_data_present_flag', int(bool(x) and x.random() < 0.4)):
+        draw_lists(x, pps)
     pps.u(1, 'lists_modification_present_flag', 0), pps.ue('log2_parallel_merge_level_minus2', 0)
     pps.u(1, 'slice_segment_header_extension_present_flag', 0), pps.u(1, 'pps_extension_present_flag', 0)
     return vps, sps, pps
@@ -1366,11 +1412,12 @@ def draw_segments(r, pic):
     return out
 
 
-def random_stream(seed, tables, small=False, full=None):
-    """(the byte stream, [(address, its Writer, SliceQpY, SAO flags, SliceAddrRs, dependent, data)], Picture, SPS, PPS)"""
+def random_stream(seed, tables, small=False, full=None, make=None):
+    """(the byte stream, [(address, its Writer, SliceQpY, SAO flags, SliceAddrRs, dependent, data)], Picture, SPS, PPS).
+    make: the Picture's class, for one that decodes: the stream then has what only pictures depend on as well"""
     for go in range(100):   # (one with a level of 32768 in it is drawn again)
         try:
-            return drawn_stream(random.Random(seed * 1000 + go), tables, small, full)
+            return drawn_stream(random.Random(seed * 1000 + go), tables, small, full, make, random.Random('%d %d' % (seed, go)))
         except Bad:
             pass
     raise SystemExit('seed %d: no stream' % seed)
@@ -1393,18 +1440,25 @@ FULL = {
 }
 
 
-def drawn_stream(r, tables, small, full):
-    vps, sps, pps = draw_sets(r, small, full == 'wide')
-    pic = Picture(tables, sps, pps)
+# what makes pictures that a filter finds something to do in: few levels, small ones, samples near the middle
+CALM = dict(cbf_luma=0.25, cbf_chroma=0.25, coded_sub_block_flag=0.1, sig_coeff_flag=0.1, coeff_abs_level_greater1_flag=0.1,
+            last_sig_coeff_x_prefix=0.3, last_sig_coeff_y_prefix=0.3, remaining=2, pcm_flat=3)
+
+
+def drawn_stream(r, tables, small, full, make=None, x=None):
+    make, x = make or Picture, x if make else None
+    vps, sps, pps = draw_sets(r, small, full == 'wide', x)
+    pic = make(tables, sps, pps)
     while full and not FULL[full][0](pic):
-        vps, sps, pps = draw_sets(r, small, full == 'wide')
-        pic = Picture(tables, sps, pps)
+        vps, sps, pps = draw_sets(r, small, full == 'wide', x)
+        pic = make(tables, sps, pps)
     o = {'split_cu_flag': r.choice((0.3, 0.6, 0.9)), 'cbf_luma': r.choice((0.2, 0.6, 0.95)), 'cbf_chroma': r.choice((0.2, 0.6, 0.95)),
          'sig_coeff_flag': r.choice((0.1, 0.4, 0.9)), 'coded_sub_block_flag': r.choice((0.2, 0.7)), 'part_mode': r.choice((0.3, 0.7)),
          'split_transform_flag': r.choice((0.2, 0.6)), 'cu_transquant_bypass_flag': 0.3, 'sao_merge_flag': 0.3, 'sao_offset_abs': r.choice((0.5, 0.9, 0.97)),
          'coeff_abs_level_greater1_flag': r.choice((0.2, 0.6, 0.95)), 'coeff_abs_level_greater2_flag': r.choice((0.3, 0.8)),
          'last_sig_coeff_x_prefix': r.choice((0.4, 0.75, 0.95)), 'last_sig_coeff_y_prefix': r.choice((0.4, 0.75, 0.95)), 'pcm_flag': 0.3}
     o.update(FULL[full][1] if full else {})
+    o.update(CALM if x and x.random() < 0.7 else {})
     units = [b'\x40\x01' + vps.trailing(), b'\x42\x01' + sps.trailing(), b'\x44\x01' + pps.trailing()]
     begin = draw_segments(r, pic)
     out, bits, own = [], 0, None
@@ -1425,9 +1479,18 @@ def drawn_stream(r, tables, small, full):
                    for n in ('slice_sao_luma_flag', 'slice_sao_chroma_flag')]
             base = 26 + pps.get('init_qp_minus26')
             qp = base + sh.se('slice_qp_delta', r.choice((0, r.randint(-pic.qp_bd - base, 51 - base))))
-            if pps.get('pps_loop_filter_across_slices_enabled_flag'):   # (deblocking is on)
+            if pps.get('pps_slice_chroma_qp_offsets_present_flag'):
+                for n in ('cb', 'cr'):
+                    of = pps.get('pps_%s_qp_offset' % n)
+                    sh.se('slice_%s_qp_offset' % n, x.randint(max(-12, -12 - of), min(12, 12 - of)))
+            off = pps.get('pps_deblocking_filter_disabled_flag')
+            if pps.get('deblocking_filter_override_enabled_flag') and sh.u(1, 'deblocking_filter_override_flag', x.getrandbits(1)):
+                draw_deblocking(x, sh, 'slice')
+                off = sh.get('slice_deblocking_filter_disabled_flag')
+            if pps.get('pps_loop_filter_across_slices_enabled_flag') and (sao[0] or sao[1] or not off):
                 sh.u(1, 'slice_loop_filter_across_slices_enabled_flag', r.getrandbits(1))
             own = address, qp, sao
+            pic.begin_slice(address, sh)
         c = Writer(tables, r, o)
         pic.segment(c, address, own[0], dependent, own[1], own[2][0], own[2][1], stop=nxt[0])
         data = c.data()

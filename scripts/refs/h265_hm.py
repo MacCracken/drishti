@@ -5,6 +5,7 @@ HM is in this repository: it is cloned into the gitignored ref/ (BSD licence, re
   h265_hm.py build            clone (or check) ref/hm, add the trace, build both programs
   h265_hm.py trace S OUT      decode stream S with the trace on, into OUT (a file or a fifo)
   h265_hm.py data S BINS VALUES    the same with the trace of the slice data (HM_DATA and HM_VALUES, below)
+  h265_hm.py pictures S OUT   the same with the pictures' hashes (HM_PICS, below)
   h265_hm.py check S          trace S and hold the trace to 9.3.4.3 (below)
 
 Two programs come out, in ref/hm/bin: TAppDecoderStatic, HM as it is, and TAppDecoderAnalyserStatic, HM's own
@@ -40,6 +41,12 @@ HM_VALUES=OUT, what they come to:
      cu_transquant_bypass_flag, 18 pcm_flag, 0 to 7 QpY; its place in luma samples as above; of an intra one
      IntraPredModeY of its four quarters, a byte each, then IntraPredModeC; with pcm_flag instead of
      these the sum of i * pcm_sample_luma[ i - 1 ], and that of i * pcm_sample_chroma[ i - 1 ], i from 1 on
+
+THE PICTURES (0.10.2; HM_PICS=OUT): a line for each picture and each of the three states it goes through, in the order they
+are decoded in:
+  PicOrderCntVal, how many of its slices are no I slices, the state (0 as constructed, before the in-loop filters; 1 after
+  the deblocking filter; 2 after the sample adaptive offset, as it is output and referred to), and the MD5 of its Y, Cb and
+  Cr, each over the samples as D.3.20 arranges them: by rows, one byte each at 8 bits, else two, the lowest first
 
 WHAT `check` HOLDS, with nothing taken from HM: a decision's range must split into its two parts as Table 9-52 allows for
 its quarter (read from the standard's text, build/h265-spec/h265-202601.txt: the PDF of ITU-T H.265 (V11) (01/2026), free
@@ -129,7 +136,31 @@ PRINTS = [
 
 # the same for the slice data's blocks: a file of HM, the text a line of the trace goes in front of, and the line
 INCLUDE = '#include "TLibCommon/TComCodingStatistics.h"\n'
+STATE = '  dr_picture(pcPic, %d);\n'
 BLOCKS = [
+    ('source/Lib/TLibDecoder/TDecGop.cpp', '#include "TDecGop.h"\n', '''#include "TDecGop.h"
+static void dr_picture(TComPic *pic, int state)
+{
+  static FILE *f = 0;
+  static bool tried = false;
+  if (!tried)
+  {
+    tried = true;
+    const char *n = getenv("HM_PICS");
+    if (n) { f = fopen(n, "w"); }
+  }
+  if (!f) { return; }
+  int others = 0;
+  for (UInt i = 0; i <= pic->getCurrSliceIdx(); i++) { others += !pic->getSlice(i)->isIntra(); }
+  TComPictureHash h;
+  const Int n = calcMD5(*pic->getPicYuvRec(), h, pic->getSlice(0)->getSPS()->getBitDepths());
+  fprintf(f, "%d %d %d %s\\n", pic->getPOC(), others, state, hashToString(h, n).c_str());
+  fflush(f);
+}
+'''),
+    ('source/Lib/TLibDecoder/TDecGop.cpp', '  m_pcLoopFilter->loopFilterPic( pcPic );\n', STATE % 0),
+    ('source/Lib/TLibDecoder/TDecGop.cpp', '  if( pcSlice->getSPS()->getUseSAO() )\n', STATE % 1),
+    ('source/Lib/TLibDecoder/TDecGop.cpp', '  pcPic->compressMotion();\n', STATE % 2),
     ('source/Lib/TLibDecoder/TDecSlice.cpp', '#include "TDecSlice.h"\n', INCLUDE),
     ('source/Lib/TLibDecoder/TDecCu.cpp', '#include "TDecCu.h"\n', INCLUDE),
     ('source/Lib/TLibDecoder/TDecEntropy.cpp', '#include "TDecEntropy.h"\n', INCLUDE),
@@ -342,6 +373,8 @@ if __name__ == '__main__':
         trace(a[1], HM_BINS=a[2])
     elif len(a) == 4 and a[0] == 'data':
         trace(a[1], HM_DATA=a[2], HM_VALUES=a[3])
+    elif len(a) == 3 and a[0] == 'pictures':
+        trace(a[1], HM_PICS=a[2])
     elif len(a) == 2 and a[0] == 'check':
         sys.exit(0 if check(a[1]) else 1)
     else:
