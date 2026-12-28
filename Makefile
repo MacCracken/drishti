@@ -10,7 +10,7 @@
 #   make bench          — run tests/*.bcyr benchmarks
 #   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
 #   make bench-h264     — drishti against ffmpeg, x264 and openh264 (docs/benchmarks.md)
-#   make conformance-h264 — the H.264 gate: JVT vectors vs JM, x264 / openh264 encodes vs ffmpeg + openh264
+#   make conformance-h264 — the H.264 gate: JVT vectors vs JM, other encoders' streams and drishti's own vs ffmpeg + openh264
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
 #   make dist-check     — dist/drishti.cyr is current with src/ (`cyrius distlib --check`; writes nothing)
@@ -95,7 +95,9 @@ conformance:
 	@scripts/conformance.sh
 
 # The H.264 arc's gate (0.9.0): the JVT conformance vectors (ITU-T H.264.1) against JM's reference YUV and JM's
-# syntax traces, and x264 / openh264 encodes against ffmpeg and openh264 where both agree. Same exit codes as
+# syntax traces; x264 and openh264 encodes against ffmpeg and openh264 (B pictures: a Vulkan decoder) where both
+# agree; invalid streams against ffmpeg; drishti's own encoder decoded by both, its rate control, 96 geometries, its
+# compression against openh264's. Same exit codes as
 # `make conformance`; H264_CONF_ONLY / _SECTIONS / _JOBS / _ALLOW_SKIP as documented in the script.
 .PHONY: conformance-h264
 conformance-h264:

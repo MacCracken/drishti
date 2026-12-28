@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""Spec-literal port of the H.264 deblocking filter for pictures of intra macroblocks (ITU-T Rec. H.264 (06/2026)
+"""Spec-literal port of the H.264 deblocking filter for frames of I, P and B macroblocks (ITU-T Rec. H.264 (06/2026)
 8.7), the known answers tests/h264_deblock.tcyr holds drishti's src/h264_deblock.cyr to.
 
 Written from the spec, not from drishti: the spec's names and order, nothing optimised.
@@ -9,7 +9,7 @@ Written from the spec, not from drishti: the spec's names and order, nothing opt
            and 4 at ChromaArrayType 1
   8.7.1    the eight samples across an edge (8-442 - 8-449), MbaffFrameFlag 0
   8.7.2    chroma bS from the luma edge, filterOffsetA / B of q0's slice, qPp / qPq (I_PCM: QPY 0), and
-  8.7.2.1  bS for intra macroblocks in frames: 4 on a macroblock edge, else 3 (the inter cases come with 0.9.1)
+  8.7.2.1  bS for intra macroblocks in frames: 4 on a macroblock edge, else 3; and of inter ones: 2, 1 or 0
   8.7.2.2  qPav, indexA / indexB, alpha / beta (Table 8-16), filterSamplesFlag
   8.7.2.3  bS < 4 (Table 8-17's tC0, tC, the delta, p'1 / q'1 for luma)
   8.7.2.4  bS 4 (the strong filter, chroma's p'0 / q'0 only)

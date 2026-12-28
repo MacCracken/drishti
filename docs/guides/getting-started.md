@@ -18,14 +18,14 @@ Consumers pull the single-file bundle from a tag:
 ```toml
 [deps.drishti]
 git = "https://github.com/MacCracken/drishti.git"
-tag = "0.9.6"   # track the latest release tag
+tag = "0.9.7"   # track the latest release tag
 modules = ["dist/drishti.cyr"]
 ```
 
 The bundle carries all four families; stdlib resolves from YOUR
 manifest's `[deps].stdlib` (string, fmt, alloc, freelist, io, vec,
 str, syscalls, assert). It needs cyrius 6.7.19 or newer: drishti
-0.9.6 calls the allocation scopes that release added.
+calls the allocation scopes that release added (since 0.9.6).
 
 ## Walkthrough: read an IVF file's stream header
 

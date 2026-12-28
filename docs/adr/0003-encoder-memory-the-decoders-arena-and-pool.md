@@ -92,3 +92,13 @@ Measured after it, deciding everything (CBR, a key frame every 5, a 32x32 clip w
 poisoned): the encoder still takes chunks at the first scene-cut trials it meets (pictures 7, 14 and 35: 3.7, 4.2 and
 2.1 MB), and the same 42 pictures coded a second time through the same encoder take nothing. The footprint is what the
 largest frame's trials need, reached once; it is not reached by the fifth to eighth picture of every clip.
+
+## Amendment (0.9.4 to 0.9.7): H.264's encoder
+
+The same model, simpler, since H.264's encoder makes a picture in one place. Each call rewinds the encoder's one arena
+(the bits, the NAL units, the access unit returned) and sweeps its frame pool, whose roots are the source given (it may be
+the last call's reconstruction) and the reference pictures held. Kept for good: the encoder's record, its parameter
+sets, the macroblock records, the last picture's vectors, the rate controller, and the filtered planes of as many
+references as have been searched at once. Rate control codes a picture several times in one call (0.9.7): every attempt
+writes the same reconstruction frame and the same bit writer, and its access unit comes from the call's arena, so the
+arena settles at the most attempts' units a call has made. `tests/h264_rate.tcyr` `test_memory` holds that.

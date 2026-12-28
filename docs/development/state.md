@@ -6,6 +6,22 @@
 
 ## Version
 
+**0.9.7** — cut 2026-12-27. **H.264 closes: a target bitrate, within the level's limits on bits.** Four bites, each
+committed as it landed, and the arc-end audit: the rate controller AV1 had is the core's (`src/rc.cyr`); H.264's encoder
+codes to a target (VBR, CBR through a buffer, CQ) with every access unit within what A.3.1 allows its level
+(`src/h264_rate.cyr`), coding a picture again when it must and bare when nothing else fits; its streams are held over 96
+geometries and fuzzed; `docs/api.md` and `docs/benchmarks.md` cover the family. Four independent reviews
+(`docs/audit/2026-12-27-h264-arc-end.md`) found no stream that breaks the standard and no crash, but a buffer's account
+that did not survive a change of target, size or mode (AV1's too), a short CBR buffer stuck at a fifth of its target, a
+debt after fixed-QP pictures that froze the picture for as long, and claims that were not so. All repaired, each with a
+witness; and two old faults of AV1's, an allocation failure that crashed its rate-controlled encoder among them.
+**The outcome holds:** reachable targets are met within 0.6% on steady footage, every stream of the gate decodes to the
+reconstruction in ffmpeg, openh264 (below level 6) and drishti.
+- **Gates at the cut:** make test 78 suites, 47,014 assertions; fuzz 7,456 over eight harnesses; `make conformance` 9311 / 0 / 0 / 0;
+  `make conformance-h264` 1257 / 0 / 0 (trace 109, fftrace 205, refs 129, rewrite 206, decode 206, memory 102, gen 57, enc 97,
+  rate 26, matrix 96, bd 11, invalid 13), every in-scope vector in bounded memory (`H264_CONF_MEMORY=all`). Both gates whole,
+  on the final code; bench / build / lint / fmt-check / vet / version-check / dist-check / dup-check exit 0; every program builds.
+
 **0.9.6** — cut 2026-12-26. **The toolchain (cyrius 6.7.24), and drishti inside a caller's allocation scope.** No H.264
 work: the arc's close moves to 0.9.7. Since cyrius 6.7.19 a program can send every `alloc()` to an allocator of its own
 and reuse the memory; drishti's lazily built tables, and what an instance or a writer grew by, went with it. The tables
@@ -2102,7 +2118,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (64 `[lib]` modules, in `[lib]` dependency order)
+## Source (73 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2110,6 +2126,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/bits.cyr` | core `dr_` | MSB-first bitreader / bitwriter with sticky errors; leb128 / uvlc / ue / se / su / ns read + write, FloorLog2, LE / BE byte helpers |
 | `src/ivf.cyr` | core `dr_ivf_` | IVF read / write (AV01 / VP80 / VP90) |
 | `src/frame.cyr` | core `dr_frame_` | shared YUV planar frame (DrFrame): 1 or 3 planes of 16-bit samples, subsampling, border, `dr_clip1`, `dr_frame_block_inside`; the frame pool the decoder's memory bound draws on |
+| `src/rc.cyr` | `dr_` (`dr_rc_*`) | the rate controller every encoder shares (0.9.7; AV1's own from 0.8.10): the reservoir plan over a family's fitted rate curves (ADR 0004), the trial, the follower, CBR's buffer, CQ's floor, a format's own limit on a picture's bits, the recode |
 | `src/av1_obu.cyr` | `av1_` | OBU header parse, iterator walk and header write (5.3.1–5.3.3); trailing-bits / byte-alignment checks (5.3.4 / 5.3.5); the `drop_obu` operating-point test |
 | `src/av1_seq.cyr` | `av1_` | `sequence_header_obu` (5.5.1–5.5.5) → Av1Seq, every field; `choose_operating_point` |
 | `src/av1_frame.cyr` | `av1_` | uncompressed frame header (5.9.2–5.9.31) for every frame type → Av1FrameHeader; the eight-slot reference state (7.8 `set_frame_refs`, the 7.20 metadata save, the 7.21 loads); `av1_is_scaled` (5.11.27), `av1_seg_feature_active` (5.11.14) |
@@ -2149,7 +2166,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/av1_rd.cyr` | `av1_` (`av1_rd_*`) | rate and distortion: SSE in libaom's units, RDCOST, libaom's key and inter frame multipliers |
 | `src/av1_enc_trellis.cyr` | `av1_` (`av1_etr_*`) | the trellis: libaom's `av1_optimize_txb` at good quality, each symbol costed by the estimator |
 | `src/av1_enc_gm.cyr` | `av1_` (`av1_egm_*`) | global motion estimation: libaom's at good-quality speed 6 (pyramid, FAST-9 corners, DIS flow, RANSAC ROTZOOM, refinement) in IEEE doubles (ADR 0006) |
-| `src/av1_rc.cyr` | `av1_` (`av1_rc_*`) | rate control: libaom's AOM_Q ladder, the VBR reservoir plan over fitted rate curves (ADR 0004), the CBR buffer, the CQ floor, the recode |
+| `src/av1_rc.cyr` | `av1_` (`av1_rc_*`) | rate control, AV1's part: libaom's AOM_Q ladder, the step of each qindex and the model fitted to AV1's rate curves; the controller itself is `src/rc.cyr` (0.9.7) |
 | `src/av1_enc_pal.cyr` | `av1_` (`av1_epal_*`) | palette colour search (libaom's k-means, colour counts, top colours, optimise, dedupe) and the screen-content detector |
 | `src/av1_enc_ibc.cyr` | `av1_` (`av1_eibc_*`) | intra block copy vector search: the reference DV, an 8x8-window hash search, pattern searches in the above and left regions |
 | `src/av1_enc.cyr` | `av1_` (`av1_enc_*` / `av1_encoder_*`) | the encoder: key and inter frames, each `AV1ENC_DECIDE_*` decision by RD through the decoder's own reconstruction (the deblocking levels by SSE, global motion by libaom's error-advantage test), the reference ring, key frames and scene cuts, the rate-control modes, the filters' symbol-log replay, IVF output |
@@ -2170,6 +2187,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h264_deblock.cyr` | `h264_` (`h264_deblock_*` / `h264_db_*`) | the deblocking filter of a picture (8.7): the edge loop with disable_deblocking_filter_idc 0 / 1 / 2, bS per segment (4 / 3 intra; 2 coefficients; 1 or 0 by the partitions' reference pictures and one or two motion vectors, P and B), the thresholds of Tables 8-16 / 8-17, the bS < 4 and bS 4 filters, the 8x8 transform's edges (0.9.0 bite 4; inter edges 0.9.1 bite 3; B edges 0.9.2 bite 4; 8x8 0.9.3 bite 2; bS once a segment, thresholds once an edge, bite 5) |
 | `src/h264_dpb.cyr` | `h264_` (`h264_dpb_*`) | the decoded picture buffer: picture order count of all three types with mmco 5 (8.2.1); reference marking (8.2.5: sliding window, mmco 1-6, long-term, the gaps in frame_num and their "non-existing" frames); RefPicList0 of P slices and both lists of B slices (8.2.4); each reference picture's motion kept for direct prediction (`h264_dpb_motion`); C.4's output-order DPB (Max( 1, max_dec_frame_buffering ) buffers counting references, bumping, direct output, `no_output_of_prior_pics_flag`); cropped DrFrame views from a DrFramePool; after a stopped decode, only the pictures `max_num_reorder_frames` proves in place (the conformance driver's best effort aside) (0.9.0; references 0.9.1 bite 2; B lists 0.9.2 bite 3, kept motion bite 4) |
 | `src/h264_dec.cyr` | `h264_` (`h264_decoder_*`) | the streaming decoder: NAL units in, pictures out (`h264_decoder_output`, `h264_decoder_flush`); the 0.9.x scope decided at activation, out-of-scope streams refused with a reason (`h264_decoder_refusal`); I, P and B slices under CAVLC and CABAC decoded, Constrained Baseline, Main and High, and each picture deblocked; picture assembly (a picture whole before the next, arbitrary slice order refused); memory bounded by two arenas and kept buffers (MEMORY there); `h264_decoder_reset`, `h264_decoder_set_frame_size_limit` (0.9.0; P 0.9.1; Main 0.9.2; High 0.9.3) |
+| `src/h264_rate.cyr` | `h264_` (`h264_rate_*`, `h264_hrd_*`) | rate control, H.264's part (0.9.7): the QPs' steps, the model fitted to H.264's rate curves, and the level's limits on bits (A.3.1 c, d, i, j) as a leaky bucket |
 | `src/h264_enc_p.cyr` | `h264_` (`h264_enc_p_*`) | the encoder's P macroblocks (0.9.5): P_Skip, 16x16, 16x8, 8x16 and 8x8 with its quarters cut, each partition's vector and reference searched, the type by rate and distortion, the Inter residual decided block by block, quarter by quarter, then as a whole; the level's limits on motion vectors |
 | `src/h264_enc.cyr` | `h264_` (`h264_encoder_*` / `h264_enc_*`) | the encoder (0.9.4): pictures in, an Annex B access unit and the reconstruction out; Constrained Baseline, every picture IDR, or (0.9.5, H264ENC_DECIDE_P) P pictures between key frames; Intra_16x16, Intra_4x4, chroma modes and I_PCM by rate and distortion (H264ENC_DECIDE_*); memory bounded by an arena and a frame pool (ADR 0003) |
 | `src/h265_nal.cyr` | `h265_` | strict Annex-B scan, 2-byte NAL hdr, RBSP extract |
@@ -2178,7 +2196,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 71 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 73 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2200,13 +2218,16 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   vectors, each worked out again from the stream). Since 0.9.5 `bd` holds its compression: eleven BD-rates against
   openh264's `h264enc`, measured by the gate (`scripts/h264-bd.py`'s functions) and pinned; openh264 2.7.0's, so a new
   openh264 that moves them all is the first thing to rule out.
+  Since 0.9.7 `rate` holds 18 streams coded with a target (every QP to a second controller's, the same bytes at the same
+  QPs without one, the target, the level's limits on bits by Annex C's times) and `matrix` 96 geometries, each with
+  settings of its own.
 - `make build` — smoke exercises one real operation per family, exit 0
 - `make test` — per-suite counts are NOT duplicated here; the current totals live in the newest version entry above, which is refreshed every cut (run `make test` for the current
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,439 assertions** over six harnesses (the container/VLC layer, the AV1 decode path, mutated
-  real streams, the header writers, the encoder, and the H.264 / H.265 / VP8 / VP9 parsers since 0.8.12), no
+- `make fuzz` — **7,456 assertions** over eight harnesses (the container/VLC layer, the AV1 decode path, mutated
+  real streams of both families, AV1's header writers, both encoders, and the H.264 / H.265 / VP8 / VP9 parsers), no
   crash/hang, all exits known codes
 - `make bench` — bitreader/VLC numbers in CHANGELOG
 - `make bench-codecs` — drishti against dav1d, aomdec, aomenc and rav1e: speed and compression
@@ -2438,13 +2459,12 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.9.7, H.264 closes** (roadmap § 0.9.x): rate control with the level's limits on bits (MaxBR, MaxCPB, MinCR),
-> the encode lane's conformance matrix, encode fuzzing, `docs/api.md` for H.264, benchmarks against ffmpeg and openh264,
-> the arc-end audit. 0.9.5 is cut (2026-12-20; see the CHANGELOG and the Version block): P pictures. 0.9.6 (2026-12-24) is the
-> toolchain and the memory a caller's allocation scope could take, no H.264 work. The user's budget is
-> about a dozen batches for the whole arc, two dozen at most; 0.9.0 to 0.9.6 are seven.
-> The encoder's limits: a fixed QP, the same for key frames and P pictures (a lower one for key frames would help: rate
-> control's to decide); no limit on bits; no scene cuts of its own (a picture of a new scene is a P picture of Intra
+> **NOW: 0.10.0, H.265 begins** (roadmap § 0.10.x): decode only, replacing libde265. Plan its batches first, as 0.9.x's
+> were: the scope with the user, the corpus and its references, the gate before the decoder. H.264 is closed (0.9.7,
+> 2026-12-27; see the CHANGELOG and the Version block): eight releases, one of them toolchain and memory (0.9.6).
+> H.264's figures and limits, for whoever returns to it:
+> The encoder's limits: one QP a picture, the same for key frames and P pictures (finer key frames measured at 0.9.7: no
+> gain on average); no HRD parameters or SEI in the stream; no lookahead; no scene cuts of its own (a picture of a new scene is a P picture of Intra
 > macroblocks until the caller forces a key frame); levels not optimised (no trellis); 2.3 to 3.9 G instructions for a
 > CIF P picture (0.15 to 0.26 s), and the shortcuts that would save some were measured and left out (CHANGELOG, 0.9.5 bite 2).
 > Known limits carried forward: the decoder is scalar and single-threaded (0.9.3 bite 5: 31 P frames of 640 x 368 in
@@ -2461,6 +2481,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > in the gitignored `build/h264-vectors/` (the spec PDF in `build/h264-spec/`). As each bite lands, regenerate
 > `tests/h264/jvt.tsv` (`scripts/h264-jvt-manifest.py`; hand-made decisions go in its MANUAL table) and move
 > GEN_CASES; crafted streams come from `scripts/refs/h264_cabac_enc_ref.py` (its CRAFTED table and options).
+> 0.9.7's tools are in the gitignored `build/h264-review-097/`: the reviewers' in `A` (a stream checker with its own HRD,
+> random campaigns) and `B` (random API sequences between unreadable pages, the controller in a checked 64-bit type);
+> `snap.sh` (a frozen copy to gate), `mut.py` with its lists (planted faults), `pin.py` (the gate's pins), `rate.py` (targets
+> over clips, replayed).
 > 0.9.5's tools are in the gitignored `build/h264-review-095/`: the reviewers' in `A`, `B` and `C`; `gates.sh` and
 > `commit.sh` (gate a snapshot, commit the files it holds), `mut2.py`, `recheck.py`, `expose.py` with `zz_find.cyr` (mutants;
 > the same over random sequences), `pport.py` (the port against drishti), `variants.sh` (the BD-rate of a change),
@@ -2499,9 +2523,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > `h264_decoder_set_frame_size_limit`. Bite 5 = **speed**: P pictures decode in 10.3 times fewer instructions, B in
 > 8.3, intra in 1.7 (the deblocking filter cost more than inter prediction). Bite 6 = the cut.
 >
-> **WORK TO BE DONE — 2026-12-18.** In order:
+> **WORK TO BE DONE — 2026-12-27.** In order:
 >
-> 1. **0.9.4** (above): drishti emits an H.264 stream others decode, Constrained Baseline intra pictures.
+> 1. **0.10.0** (above): H.265's arc planned with the user, then its first pictures.
 > 2. **CI:** check it after the user pushes (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`; job
 >    logs need the user). 0.8.12 added the steps `scripts/version-check.sh`, `scripts/dup-check.sh`, the dist check,
 >    the smoke run and `make fuzz`; none has run on the runner yet. 0.9.0 adds the H.264 suites (`h264_recon`,

@@ -4,8 +4,9 @@
 # THE CONTROLLER spends a target bitrate over a clip: one pass, no lookahead, integers only (logarithms in Q16:
 # dr_rc_log2, dr_rc_exp2). Its design, and what it takes from libaom's one-pass controller and from rav1e's
 # (src/rate.rs), is docs/adr/0004; scripts/refs/rc_ref.py writes it out again from the design, and holds every known
-# answer tests/av1_enc_rc.tcyr asserts. A FAMILY gives it the steps of its quantizer indices (dr_rc_set_step) and a
-# model of its own rate curves (dr_rc_set_model): src/av1_rc.cyr is AV1's.
+# answer tests/av1_enc_rc.tcyr and tests/h264_rate.tcyr assert. A FAMILY gives it the steps of its quantizer indices
+# (dr_rc_set_step) and a model of its own rate curves (dr_rc_set_model): src/av1_rc.cyr is AV1's, src/h264_rate.cyr
+# H.264's.
 #   - THE MODEL. A frame of type t (key, inter) at index q costs
 #       log2( bits ) = S[ t ] + log2( pixels ) + B[ t ] L + C[ t ] L^2,
 #     L the log2 of q's quantizer step. drishti's rates are not a power of the step (libaom's bits ~ 1 / q, rav1e's ~
@@ -41,8 +42,11 @@
 #     So the encoder measures each CBR picture before it keeps it: one that would run the buffer dry is coded again at
 #     dr_rc_recode_q's index — libaom's good-quality recode loop does the same with a frame over its size limit
 #     (encode_with_recode_loop, recode_loop_test); its real-time CBR instead raises the qindex of a scene change its
-#     source detector flags, before coding it (av1_encodedframe_overshoot_cbr). A discarded attempt teaches the
-#     controller nothing.
+#     source detector flags, before coding it (av1_encodedframe_overshoot_cbr). AV1's encoder learns the
+#     attempt it keeps; H.264's, whose steps are five times as coarse, the first one (h264_enc_rated says why).
+#     A buffer whose target or size changes keeps the bits it holds, up to its new size; CBR entered from another mode
+#     begins with it as it starts (0.9.7: until then the bits off the old target were read as the new buffer's, and a
+#     lowered bitrate froze the picture or burst past the buffer).
 #   - CQ (DRRC_CQ) is VBR with a FLOOR, libaom's AOM_CQ: no index below it (held within the range). The target is
 #     a ceiling then: where the floor binds, the clip spends less.
 #
@@ -147,9 +151,10 @@ enum DrRcOff {
     DRRC_MKI    = 272;  # an inter frame's scale over a key frame's, before one is measured (Q16 log2)
     DRRC_STEP   = 280;  # Q16 log2: how far an inter frame's step may be from the last frame's
     DRRC_FOR    = 288;  # what the steps were last set for, the family's to use (AV1's bit depth; 0: never set)
+    DRRC_BUFN   = 2352; # the pictures CBR's buffer has given since it was entered (0: it is as it starts)
     DRRC_LIMIT  = 296;  # the most bits the next picture may take, any mode (dr_rc_set_limit; 0: no limit)
     DRRC_LQ     = 304;  # DRRC_Q_MAX i64: each index's L, the log2 of its quantizer step (Q16)
-    DRRC_SIZE   = 2352;
+    DRRC_SIZE   = 2360;
 }
 enum DrRcConst {
     DRRC_KEY       = 0;         # frame types: a key frame
@@ -322,10 +327,20 @@ fn dr_rc_set_target(r, bps, fps_num, fps_den): i64 {
     }
     var bpt = (bps * fps_den) / fps_num;    # below 2^60: each factor checked above
     if ((bpt < 1) || (bpt > DRRC_BPT_MAX)) { return DR_ERR_BOUNDS; }
+    var held = dr_rc_fullness(r);
     store64(r + DRRC_BPS, bps);
     store64(r + DRRC_FPSN, fps_num);
     store64(r + DRRC_FPSD, fps_den);
     store64(r + DRRC_BPT, bpt);
+    return dr_rc_rebuffer(r, held);
+}
+# CBR's buffer after its target or its size changed: it holds what it held, `held` bits, or its new size when that is
+# less; one no picture has left yet, its new start. (The bits off target are counted from that start, so they move.)
+fn dr_rc_rebuffer(r, held): i64 {
+    if (load64(r + DRRC_MODE) != DRRC_CBR) { return DR_OK; }
+    if (held > dr_rc_buf_bits(r)) { held = dr_rc_buf_bits(r); }
+    if (load64(r + DRRC_BUFN) == 0) { held = dr_rc_init_bits(r); }
+    store64(r + DRRC_OFF, held - dr_rc_init_bits(r));
     return DR_OK;
 }
 # The range of indices, 0 <= qmin <= qmax <= the last (DR_ERR_BOUNDS otherwise, the controller as it was).
@@ -342,9 +357,14 @@ fn dr_rc_set_left(r, n): i64 {
     return DR_OK;
 }
 fn dr_rc_has_target(r): i64 { return load64(r + DRRC_BPS) != 0; }
-# The mode: DRRC_VBR, DRRC_CBR or DRRC_CQ (DR_ERR_BOUNDS otherwise, the controller as it was).
+# The mode: DRRC_VBR, DRRC_CBR or DRRC_CQ (DR_ERR_BOUNDS otherwise, the controller as it was). CBR entered from another
+# mode begins with its buffer as it starts, whatever was off target before.
 fn dr_rc_set_mode(r, mode): i64 {
     if ((r == 0) || (mode < DRRC_VBR) || (mode > DRRC_CQ)) { return DR_ERR_BOUNDS; }
+    if ((mode == DRRC_CBR) && (load64(r + DRRC_MODE) != DRRC_CBR)) {
+        store64(r + DRRC_OFF, 0);
+        store64(r + DRRC_BUFN, 0);
+    }
     store64(r + DRRC_MODE, mode);
     return DR_OK;
 }
@@ -354,9 +374,10 @@ fn dr_rc_set_buffer(r, size_ms, initial_ms): i64 {
     if ((r == 0) || (size_ms < 1) || (size_ms > DRRC_BUFMS_MAX) || (initial_ms < 0) || (initial_ms > size_ms)) {
         return DR_ERR_BOUNDS;
     }
+    var held = dr_rc_fullness(r);
     store64(r + DRRC_BUFMS, size_ms);
     store64(r + DRRC_INITMS, initial_ms);
-    return DR_OK;
+    return dr_rc_rebuffer(r, held);
 }
 # CQ's floor: 0 .. the last index (DR_ERR_BOUNDS otherwise, the controller as it was)
 fn dr_rc_set_floor(r, q): i64 {
@@ -453,7 +474,8 @@ fn dr_rc_pick(r, t, npix): i64 {
         lo = load64(r + DRRC_FLOOR);
         if (lo > hi) { lo = hi; }
     }
-    # an inter frame after the first: its step near the last frame's, either way (rav1e's clamp: within 5/4)
+    # an inter frame after the first: its step near the last frame's, either way (DRRC_STEP; AV1's is rav1e's clamp,
+    # 5/4)
     if ((t == DRRC_INTER) && (load64(r + DRRC_N + 8) > 0)) {
         var lq = r + DRRC_LQ;
         var most = load64(r + DRRC_STEP);
@@ -491,10 +513,11 @@ fn dr_rc_pick(r, t, npix): i64 {
 # half of what it may take (the hard limit's margin), the range's top at most. Returns q to keep it, the index to code
 # it again at otherwise. Each attempt's index is higher, so a picture is coded at most qmax - q + 1 times; the encoder
 # stops sooner (AV1ENC_RECODE_MAX, for one).
-fn dr_rc_recode_q(r, t, q, bits): i64 {
+fn dr_rc_recode_q(r, t, q, bits): i64 { return dr_rc_recode_to(r, t, q, bits, load64(r + DRRC_QMAX)); }
+# ... with index qmax for the range's top.
+fn dr_rc_recode_to(r, t, q, bits, qmax): i64 {
     var full = dr_rc_room(r);
     if (bits <= full) { return q; }
-    var qmax = load64(r + DRRC_QMAX);
     if (q >= qmax) { return q; }
     var cap = full / 2;
     if (cap < 1) { return qmax; }   # nothing fits: the range's top
@@ -523,6 +546,11 @@ fn dr_rc_calibrate(r, q, npix, bits): i64 {
 # THE UPDATE after a frame of type t coded at index q in bits bits: its type's scale, the bits off target (held within
 # +-DRRC_OFF_MAX, so the plan's budget stays representable over any clip), the pictures left, the last index.
 fn dr_rc_update(r, t, q, npix, bits): i64 {
+    dr_rc_learn(r, t, q, npix, bits);
+    return dr_rc_spend(r, t, q, bits);
+}
+# The update's first half: the scale of frame type t, from one coded at index q in bits bits.
+fn dr_rc_learn(r, t, q, npix, bits): i64 {
     var m = dr_rc_measure(r, t, q, npix, bits);
     var n = load64(r + DRRC_N + (t * 8));
     if (t == DRRC_KEY) {
@@ -546,22 +574,28 @@ fn dr_rc_update(r, t, q, npix, bits): i64 {
         store64(r + DRRC_S + 8, s);
     }
     store64(r + DRRC_N + (t * 8), n + 1);
-    return dr_rc_spend(r, t, q, bits);
+    return 0;
 }
-# The update's other half, alone for a picture whose size says nothing of the clip (one coded with nothing in it): the
-# bits off target, the pictures left, the last index, the distance from a key frame; nothing learned.
+# Its other half, what the picture kept leaves in the accounts: the bits off target, the pictures left, the last index,
+# the distance from a key frame.
 fn dr_rc_spend(r, t, q, bits): i64 {
     var off = load64(r + DRRC_OFF) + load64(r + DRRC_BPT) - bits;
     if (off > DRRC_OFF_MAX) { off = DRRC_OFF_MAX; }
     if (off < (0 - DRRC_OFF_MAX)) { off = 0 - DRRC_OFF_MAX; }
     store64(r + DRRC_OFF, off);
     if (load64(r + DRRC_MODE) == DRRC_CBR) {
+        store64(r + DRRC_BUFN, load64(r + DRRC_BUFN) + 1);
         # the buffer holds at most its size: what the channel brings past it is lost
         var room = dr_rc_buf_bits(r) - dr_rc_init_bits(r);
         if (load64(r + DRRC_OFF) > room) { store64(r + DRRC_OFF, room); }
     }
-    if (load64(r + DRRC_LEFT) > 0) { store64(r + DRRC_LEFT, load64(r + DRRC_LEFT) - 1); }
     store64(r + DRRC_QPREV, q);
+    return dr_rc_count(r, t);
+}
+# A picture of type t is coded, by this controller's choice or (an encoder at a quantizer of the caller's) not: the
+# pictures left, and the next one's distance from a key frame.
+fn dr_rc_count(r, t): i64 {
+    if (load64(r + DRRC_LEFT) > 0) { store64(r + DRRC_LEFT, load64(r + DRRC_LEFT) - 1); }
     if (t == DRRC_KEY) { store64(r + DRRC_SINCE, 1); } else { store64(r + DRRC_SINCE, load64(r + DRRC_SINCE) + 1); }
     return 0;
 }

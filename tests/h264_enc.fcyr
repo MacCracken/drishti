@@ -9,8 +9,8 @@
 #   - every call comes back: no crash, no hang, and no stray access that crashes a child or changes a compared sample
 #     (memory poisoned: a stale pointer reads 0xA5);
 #   - every access unit decodes in drishti's own streaming decoder to exactly the reconstruction the encoder returned;
-#   - with rate control nothing is over the level; a bare P picture is the last picture again; the QP stays in its
-#     range, but for a bare key frame's 51;
+#   - with rate control nothing is over the level; a bare P picture is the last picture again; the QP leaves
+#     its range only for a picture the range's top did not make small enough;
 #   - a stream whose settings were left alone and which has no bare picture is the one a second encoder makes at those
 #     QPs, byte for byte;
 #   - what must be refused is, with DR_ERR_BOUNDS, and the encoder codes on as if the refusal never happened.
@@ -56,6 +56,7 @@ enum FzWhat {
     FZ_W_QP = 10;        # a QP outside its range
     FZ_W_TWIN = 11;      # another stream at the same QPs
     FZ_W_KEY = 12;       # a key frame where none was due, or none where one was
+    FZ_W_COUNT = 14;     # another number of pictures over the level than their lengths give
     FZ_W_SOURCE = 13;    # a source written to: the last call's reconstruction given back
 }
 fn fz_check(cfg, ok, what): i64 {
@@ -151,9 +152,14 @@ fn fz_setup(cfg, e, seed, refs, keyint, fps, bps): i64 {
     fz_seed(seed);
     fz_check(cfg, h264_encoder_set_refs(e, refs) == DR_OK, FZ_W_SET);
     fz_check(cfg, h264_encoder_set_key_interval(e, keyint) == DR_OK, FZ_W_SET);
-    if (fps == 1) { fz_check(cfg, h264_encoder_set_frame_rate(e, 1 + fz_below(300), 1) == DR_OK, FZ_W_SET); }
-    if (fps == 2) { fz_check(cfg, h264_encoder_set_frame_rate(e, 30000, 1001) == DR_OK, FZ_W_SET); }
-    if (fps == 3) { fz_check(cfg, h264_encoder_set_frame_rate(e, 1, 1 + fz_below(100)) == DR_OK, FZ_W_SET); }
+    Fz_Num = 30;
+    Fz_Den = 1;
+    if (fps == 1) { Fz_Num = 1 + fz_below(300); }
+    if (fps == 2) { Fz_Num = 30000; Fz_Den = 1001; }
+    if (fps == 3) { Fz_Num = 1; Fz_Den = 1 + fz_below(100); }
+    if (fps == 5) { Fz_Num = 172; }                # level 1's fastest, and past it level 6's
+    if (fps == 6) { Fz_Num = 299; }
+    if ((fps > 0) && (fps != 4)) { fz_check(cfg, h264_encoder_set_frame_rate(e, Fz_Num, Fz_Den) == DR_OK, FZ_W_SET); }
     if (bps > 0) { fz_check(cfg, h264_encoder_set_bitrate(e, bps) == DR_OK, FZ_W_SET); }
     if (fz_below(3) == 0) {
         fz_check(cfg, h264_encoder_set_deblock(e, fz_below(2), fz_below(13) - 6, fz_below(13) - 6) == DR_OK, FZ_W_SET);
@@ -171,6 +177,63 @@ fn fz_taken(cfg, d, shown): i64 {
         out = h264_decoder_output(d);
     }
     return n;
+}
+
+# THE LEVEL'S COUNT, apart from the encoder's own (src/h264_rate.cyr): how many access units so far were larger than
+# A.3.1 lets them be, from their lengths, the frame rate and Table A-1's row alone.
+var Fz_Num = 0;
+var Fz_Den = 0;
+var Fz_Row[8];     # h264_enc_level_row's
+var Fz_Full[2];
+var Fz_Units = 0;
+var Fz_Over = 0;
+fn fz_level_take(e, w, h, au, len): i64 {
+    if (Fz_Units == 0) {
+        var k = 0;
+        h264_enc_level_row(0, &Fz_Row);
+        while (load64(&Fz_Row) != h264_encoder_level(e)) { k = k + 1; h264_enc_level_row(k, &Fz_Row); }
+        Fz_Over = 0;
+        # (90 kHz: the longest whole initial_cpb_removal_delay)
+        var delay = (90000 * load64(&Fz_Row + 40)) / load64(&Fz_Row + 32);
+        store64(&Fz_Full, (delay * load64(&Fz_Row + 32) * 1000) / 90000);
+        store64(&Fz_Full + 8, (delay * load64(&Fz_Row + 32) * 1200) / 90000);
+    }
+    var s = h264_scan_init(au, len);
+    var nal = 0;
+    var n = 0;
+    var units = 0;
+    while (h264_scan_next(s, &nal, &n) == DR_OK) { units = units + 1; }
+    var sc = 4;                                    # the slice, the last unit, with its start code
+    if (units > 1) { sc = 3; }
+    var mbs = ((w + 15) / 16) * ((h + 15) / 16);
+    var fr = 172;
+    if (load64(&Fz_Row) >= 60) { fr = 300; }
+    var most = (384 * load64(&Fz_Row + 8) * fz_least(Fz_Den, Fz_Num)) / (Fz_Num * load64(&Fz_Row + 48));
+    if (Fz_Units == 0) {
+        most = (384 * load64(&Fz_Row + 8)) / (fr * load64(&Fz_Row + 48));
+        if (most < ((384 * mbs) / load64(&Fz_Row + 48))) { most = (384 * mbs) / load64(&Fz_Row + 48); }
+    }
+    var over = len > most;
+    var c = 0;
+    while (c < 2) {
+        var bits = len * 8;
+        if (c == 0) { bits = (n + sc) * 8; }
+        var unit = 1000 + (200 * c);
+        var full = load64(&Fz_Full + (c * 8));
+        if (bits > full) { over = 1; full = bits; }
+        full = (full - bits) + ((load64(&Fz_Row + 32) * unit * Fz_Den) / Fz_Num);
+        var size = ((90000 * load64(&Fz_Row + 40)) / load64(&Fz_Row + 32)) * load64(&Fz_Row + 32) * unit / 90000;
+        if (full > size) { full = size; }
+        store64(&Fz_Full + (c * 8), full);
+        c = c + 1;
+    }
+    Fz_Units = Fz_Units + 1;
+    Fz_Over = Fz_Over + over;
+    return Fz_Over;
+}
+fn fz_least(a, b): i64 {
+    if (a < b) { return a; }
+    return b;
 }
 
 # one configuration: its encoder, pictures, decoder and checks
@@ -193,8 +256,19 @@ fn fz_config(cfg): i64 {
     var mode = fz_below(6);          # fixed, VBR, CBR, CQ; 4 and 5 CBR through a buffer too small
     var bps = 0;
     if (mode > 0) { bps = 300 + (fz_rand() % (1 << (9 + fz_below(14)))); }
-    var level = fz_below(6) == 0;    # noise at level 1's own rate, many pictures a second: the level's limits bind
-    if (level && (mode > 0)) { bps = 64000; fps = 1; }
+    # noise, many pictures a second or few, at a fixed QP or level 1's own rate, the smallest pictures key frames whose
+    # parameter sets outweigh them: the level's limits bind, and the pictures over them are counted
+    var level = fz_below(4) == 0;
+    if (level) {
+        if (mode > 0) { bps = 64000; }
+        fps = 1 + (2 * (fz_below(4) == 0));
+        if (fz_below(3) == 0) { fps = 5 + fz_below(2); }
+        pics = FZ_PICS;
+        w = 2 + (2 * fz_below(20));
+        h = 2 + (2 * fz_below(20));
+        if (fz_below(3) == 0) { w = 16; h = 16; keyint = 1; qp = 51; }
+        if (fz_below(8) == 0) { w = 130; h = 98; pics = 6; }
+    }
     var whole = fz_below(2);         # 1: the decoder is given the stream as one, no flush between the pictures
     var changes = fz_below(2);       # 1: the settings change between pictures
     var kinds = fz_below(8);         # 6, 7: each picture's content drawn anew
@@ -273,6 +347,7 @@ fn fz_config(cfg): i64 {
         if (own) { src = rec; }                                                        # what the last call returned
         if (src == 0) { return 0; }
         var over = h264_encoder_over_level(e);
+        if (k == 0) { Fz_Units = 0; }
         var len = 0;
         var au = h264_encoder_encode(e, src, &len, &rec, &err);
         var how = FZ_W_ENCODE;
@@ -303,12 +378,23 @@ fn fz_config(cfg): i64 {
         # the decoded picture buffer is full)
         var all = (whole && (k < (pics - 1))) || (shown == (k + 1));
         if (fz_check(cfg, (rc == DR_OK) && (at == len) && all, FZ_W_DECODE) == 0) { return 0; }
+        fz_check(cfg, fz_level_take(e, w, h, au, len) == h264_encoder_over_level(e), FZ_W_COUNT);
         var q = h264_encoder_last_qp(e);
         if (mode == H264ENC_RC_FIXED) {
             fz_check(cfg, q == qp, FZ_W_QP);
         } else {
             fz_check(cfg, h264_encoder_over_level(e) == over, FZ_W_LEVEL);
-            fz_check(cfg, ((q >= qmin) && (q <= qmax)) || (due && (q == 51)), FZ_W_QP);
+            # past the range's top only once the top did not make it fit
+            var past = 0;
+            var i = 0;
+            while (i < h264_encoder_rc_recodes(e)) {
+                var gq = 0;
+                var gb = 0;
+                h264_encoder_rc_recode(e, i, &gq, &gb);
+                if (gq == qmax) { past = 1; }
+                i = i + 1;
+            }
+            fz_check(cfg, (q >= qmin) && ((q <= qmax) || past), FZ_W_QP);
             fz_count(56, h264_encoder_rc_recodes(e));
         }
         if (h264_encoder_last_bare(e)) {

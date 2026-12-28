@@ -1,6 +1,6 @@
 # @public — drishti H.264/AVC: RATE — the rate control of the encoder (src/h264_enc.cyr): what is H.264's of the
-# shared controller (src/rc.cyr), and THE LEVEL'S LIMITS ON BITS, which a fixed QP does not promise and every other
-# mode keeps.
+# shared controller (src/rc.cyr), and THE LEVEL'S LIMITS ON BITS, which a fixed QP does not promise and rate
+# control keeps.
 #
 # THE CONTROLLER'S STEPS are the QPs, 0 .. 51: Qstep doubles every 6 (8.5.9's scaling), so a QP's log2 step is QP / 6
 # up to a constant the model's scale takes in. THE MODEL is fitted to drishti's own H.264 rate curves
@@ -8,7 +8,7 @@
 # pictures). An inter frame's step may be 6 QPs from the last frame's, a doubling of the quantizer: 2 (rav1e's 5/4)
 # left a montage of unlike scenes 14% to 39% over its target, and 6 loses nothing where scenes last (CHANGELOG 0.9.7).
 #
-# THE LEVEL'S LIMITS ON BITS (A.3.1), as a leaky bucket and a cap on each access unit:
+# THE LEVEL'S LIMITS ON BITS (A.3.1), as two leaky buckets and a cap on each access unit:
 #   - i, j: the stream passes through a coded picture buffer of MaxCPB at MaxBR (C.1.1, C.1.2, C.3: with no HRD
 #     parameters in the stream, E.2.2 infers the level's own). The buffer is full when the first access unit leaves it,
 #     the longest initial_cpb_removal_delay the size allows; one leaves every 1 / frame rate of a second; it must be
@@ -16,9 +16,11 @@
 #     waits, so no overflow).
 #   - c, d: an access unit's NumBytesInNALunit are at most 384 * MaxMBPS * ( tr( n ) - tr( n - 1 ) ) / MinCR; the first
 #     one's, 384 * Max( PicSizeInMbs, fR * MaxMBPS ) / MinCR.
-# Item i counts the VCL NAL units' bits against 1000 * MaxBR and MaxCPB, item j the whole stream's against 1200 times
-# them. The bits counted here are the whole access unit's, start codes and parameter sets too, against the 1000: within
-# both, and within c and d, whose count leaves the start codes out. Every division rounds against the encoder.
+# Items i and j are two buffers: i counts the VCL NAL units' bits against 1000 * MaxBR and MaxCPB, j the whole stream's,
+# start codes and parameter sets too, against 1200 times them. Both are kept; an access unit's bits that are none of the
+# first's are called `over` here, a key frame's parameter sets. The slice's own start code counts in both, though a Type
+# I stream (C.1) has none, and start codes count in items c and d, which leave them out: 3 to 11 bytes, for no doubt.
+# Every division rounds against the encoder.
 #
 # FLAT module (no includes) — wiring in src/main.cyr, before src/h264_enc_p.cyr. Every symbol carries the h264_ family
 # prefix (h264_rate_* the controller's, h264_hrd_* the level's).
@@ -47,14 +49,17 @@ fn h264_rate_new(): i64 {
 # ================================================================
 
 enum H264HrdOff {
-    H264HRD_CPB   = 0;    # the buffer's size, bits (1000 * MaxCPB)
-    H264HRD_SHARE = 8;    # what arrives between two access units
-    H264HRD_FULL  = 16;   # how full it is as the next access unit is due: what that one may take
-    H264HRD_FIRST = 24;   # A.3.1 c: the most bits of the first access unit
-    H264HRD_NEXT  = 32;   # A.3.1 d: ... of any other
-    H264HRD_COUNT = 40;   # the access units taken
-    H264HRD_OVER  = 48;   # how many of them were larger than allowed
-    H264HRD_SIZE  = 56;
+    H264HRD_SIZEV  = 0;    # item i's buffer, bits (1000 * MaxCPB),
+    H264HRD_SHAREV = 8;    # what arrives between two access units,
+    H264HRD_FULLV  = 16;   # and how full it is as the next access unit is due
+    H264HRD_SIZEN  = 24;   # item j's, likewise (1200 times)
+    H264HRD_SHAREN = 32;
+    H264HRD_FULLN  = 40;
+    H264HRD_FIRST  = 48;   # A.3.1 c: the most bits of the first access unit
+    H264HRD_NEXT   = 56;   # A.3.1 d: ... of any other
+    H264HRD_COUNT  = 64;   # the access units taken
+    H264HRD_OVER   = 72;   # how many of them were larger than allowed
+    H264HRD_SIZE   = 80;
 }
 # The limits of a stream at the level of Table A-1's row `row` (h264_enc_level_row's), of pictures of mbs macroblocks at
 # num / den a second (each 1 .. 2^31 - 1).
@@ -62,9 +67,19 @@ fn h264_hrd_set(h, row, mbs, num, den): i64 {
     var maxmbps = load64(row + 8);
     var least = 384 / load64(row + 48);            # 384 / MinCR: 192 or 96
     dr_fill(h, 0, H264HRD_SIZE);
-    store64(h + H264HRD_CPB, load64(row + 40) * 1000);
-    store64(h + H264HRD_FULL, load64(row + 40) * 1000);
-    store64(h + H264HRD_SHARE, (load64(row + 32) * 1000 * den) / num);
+    var k = 0;
+    while (k < 2) {
+        var at = h + (k * (H264HRD_SIZEN - H264HRD_SIZEV));
+        var unit = 1000 + (200 * k);
+        # (the longest initial_cpb_removal_delay the size allows, in whole ticks of 90 kHz: a bit short of it at level
+        # 1)
+        var delay = (90000 * load64(row + 40)) / load64(row + 32);
+        var size = (delay * load64(row + 32) * unit) / 90000;
+        store64(at + H264HRD_SIZEV, size);
+        store64(at + H264HRD_SHAREV, (load64(row + 32) * unit * den) / num);
+        store64(at + H264HRD_FULLV, size);
+        k = k + 1;
+    }
     var most = 172;                                # 1 / fR
     if (load64(row) >= 60) { most = 300; }
     var first = mbs * most;                        # Max( PicSizeInMbs, fR * MaxMBPS ), times 1 / fR
@@ -75,20 +90,30 @@ fn h264_hrd_set(h, row, mbs, num, den): i64 {
     store64(h + H264HRD_NEXT, ((least * maxmbps * den) / num) * 8);
     return 0;
 }
-# The most bits the next access unit may take.
-fn h264_hrd_room(h): i64 {
+# The most bits the next access unit may take, `over` of them its parameter sets'.
+fn h264_hrd_room(h, over): i64 {
     var most = load64(h + H264HRD_NEXT);
     if (load64(h + H264HRD_COUNT) == 0) { most = load64(h + H264HRD_FIRST); }
-    if (load64(h + H264HRD_FULL) < most) { most = load64(h + H264HRD_FULL); }
+    if (load64(h + H264HRD_FULLN) < most) { most = load64(h + H264HRD_FULLN); }
+    if ((load64(h + H264HRD_FULLV) + over) < most) { most = load64(h + H264HRD_FULLV) + over; }
     return most;
 }
-# An access unit of `bits` bits leaves the buffer, which fills until the next one is due. (After one larger than what
-# was there the buffer owes the rest: it stays below empty until the channel has made it up.)
-fn h264_hrd_take(h, bits): i64 {
-    if (bits > h264_hrd_room(h)) { store64(h + H264HRD_OVER, load64(h + H264HRD_OVER) + 1); }
-    var full = (load64(h + H264HRD_FULL) - bits) + load64(h + H264HRD_SHARE);
-    if (full > load64(h + H264HRD_CPB)) { full = load64(h + H264HRD_CPB); }
-    store64(h + H264HRD_FULL, full);
+# An access unit of `bits` bits, `over` of them its parameter sets', leaves the buffers, which fill until the next one
+# is due. After one larger than what was there the standard is broken once, and the rest is counted anew from it: the
+# decoder waited, and the next access unit has the usual time. (Were the debt carried, a stream coded at a fixed QP and
+# then given a target would be bare pictures until it was paid, and no more conforming for it.)
+fn h264_hrd_take(h, bits, over): i64 {
+    if (bits > h264_hrd_room(h, over)) { store64(h + H264HRD_OVER, load64(h + H264HRD_OVER) + 1); }
+    var k = 0;
+    while (k < 2) {
+        var at = h + (k * (H264HRD_SIZEN - H264HRD_SIZEV));
+        var full = load64(at + H264HRD_FULLV) - bits + load64(at + H264HRD_SHAREV);
+        if (k == 0) { full = full + over; }
+        if (full < load64(at + H264HRD_SHAREV)) { full = load64(at + H264HRD_SHAREV); }
+        if (full > load64(at + H264HRD_SIZEV)) { full = load64(at + H264HRD_SIZEV); }
+        store64(at + H264HRD_FULLV, full);
+        k = k + 1;
+    }
     store64(h + H264HRD_COUNT, load64(h + H264HRD_COUNT) + 1);
     return 0;
 }

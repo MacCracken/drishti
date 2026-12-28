@@ -62,9 +62,9 @@ Every arc after AV1 moved one minor later when AV1's close-out moved into 0.8.x 
 - [ ] Security audit pass (`docs/audit/YYYY-MM-DD-audit.md`) — arc 0.12.x
 - [ ] Public API frozen — `docs/api.md`, every exported symbol
       documented and tested — arc 0.13.x (AV1's surface documented
-      since 0.8.11)
+      since 0.8.11, H.264's since 0.9.7)
 - [ ] Benchmarks captured (`docs/benchmarks.md`) — arc 0.13.x (AV1's
-      since 0.8.11)
+      since 0.8.11, H.264's since 0.9.7)
 - [ ] At least one downstream consumer green (tarang / tazama / jalwa /
       aethersafta) — arc 0.13.x
 - [ ] CHANGELOG complete from 0.7.0 onward
@@ -288,16 +288,17 @@ bit depths above 8, every chroma format but 4:2:0 (monochrome included), FMO, AS
 profile's SP / SI slices and data partitioning, and the MVC / SVC extensions. Encode is Constrained Baseline, as
 openh264's encoder is.
 
-**Budget, the user's (2026-12-15):** about a dozen batches, two dozen at most if needed. The table holds seven. A
+**Budget, the user's (2026-12-15):** about a dozen batches, two dozen at most if needed. The table holds eight, one of
+them (0.9.6) with no H.264 work. A
 batch that overruns moves its overflow to a later one.
 
 **What "complete" means here, so it cannot drift.**
 - DECODE: every in-scope vector of the JVT conformance suite (ITU-T H.264.1, its AVCv1 and FRExt folders) decodes
   every frame bit-exactly against the JM reference YUV it ships with; x264 and openh264 encodes of every in-scope
-  shape decode bit-exactly wherever ffmpeg and openh264 agree; every out-of-scope vector is refused with its
+  shape decode bit-exactly wherever ffmpeg and openh264 (for B pictures, a Vulkan decoder) agree; every out-of-scope vector is refused with its
   documented code; the decode path is fuzzed, fault-injected and memory-bounded.
-- ENCODE: drishti emits Constrained Baseline streams that ffmpeg and openh264 decode bit-exactly to drishti's
-  reconstruction, that round-trip through drishti's own decoder, and that hit a target bitrate.
+- ENCODE: drishti emits Constrained Baseline streams that ffmpeg and openh264 (which takes no level 6) decode
+  bit-exactly to drishti's reconstruction, that round-trip through drishti's own decoder, and that hit a target bitrate.
 
 **The references.** The spec is ITU-T H.264 (06/2026), fetched as a PDF into the gitignored `build/h264-spec/`. Every
 JVT vector ships JM's decoded YUV and JM's syntax trace. The trace gives every syntax element's bit position, value
@@ -312,7 +313,7 @@ and length, an independent known answer for each parse step on the whole corpus.
 | **0.9.4** (released 2026-12-19) | **drishti emits an H.264 stream others decode**: Constrained Baseline intra pictures that ffmpeg and openh264 decode to drishti's reconstruction. | ~~The CAVLC writer; SPS / PPS / slice header writers, each the exact inverse of its parser~~ (bite 1: every SPS, 29,029 slice headers and 638 CAVLC I slices of the JVT corpus written back bit for bit, the gate's `rewrite` section); ~~forward transforms and the quantiser; intra mode and block decisions by RD~~ (bite 2: Intra_16x16, Intra_4x4, the chroma modes and I_PCM by RD with the writer's own bit counts; 31 streams decode to the reconstruction in ffmpeg, openh264 and drishti, the gate's `enc` section, and 46 equal an independent Python encoder's bit for bit). Bite 3 is speed (29% fewer instructions, the same bits). The cut (bite 4): three independent reviews in copies of their own; repaired: blocks at QP 49 - 51 whose inverse transform left 16 bits, which the spec forbids and real decoders show as another picture; A.3.1's shortest time between pictures in the level; a search that stopped too early; the last reconstruction as a source; writers that took records they promise to refuse. |
 | **0.9.5** (released 2026-12-20) | **Inter frames others decode, measured against openh264's encoder**: P slices, with BD-rate against `h264enc` gated. | ~~The P macroblock writer~~ (bite 1: all 8,817 CAVLC P slices of the corpus written back bit for bit); ~~motion search, P_Skip, inter partitions, reference selection, RD mode decision~~ (bite 2: 30 more streams of the gate decode to the reconstruction in ffmpeg, openh264 and drishti, 50 sequences and six pieces of footage equal the independent Python encoder's bit for bit; 21.8% fewer bits than openh264 at its highest complexity, 6.9% fewer than x264 medium; the gate's `bd` section measures eleven BD-rates against `h264enc` and holds them); ~~the deblocking settings~~ (measured: no fixed pair of offsets is worth more than 0.15% over 0, 0, so they stay the caller's); the cut, three independent reviews, whose 17 unseen faults now each turn something red. |
 | **0.9.6** (2026-12-24, toolchain and memory; no H.264 work) | **drishti works inside a caller's allocation scope.** | cyrius 6.7.24; the lazily built tables out of a scope's reach, and decoders, encoders and writers growing where they were made (ADR 0002's amendment). H.264's close moved to 0.9.7. |
-| **0.9.7** | **H.264 CLOSES: a target bitrate hit, round-trip clean over the geometry matrix, documented, benchmarked, audited.** | Rate control, with the level's limits on bits (MaxBR, MaxCPB, MinCR: A.3.1 c and d), which a fixed QP cannot promise; the encode-lane conformance matrix; encode fuzzing; `docs/api.md` for the H.264 surface; benchmarks against ffmpeg and openh264; the arc-end audit. |
+| **0.9.7** (released 2026-12-27) | **H.264 CLOSES: a target bitrate hit, round-trip clean over the geometry matrix, documented, benchmarked, audited.** | ~~Rate control, with the level's limits on bits~~ (bite 1: AV1's controller becomes the core's, `src/rc.cyr`; bite 2: VBR, CBR and CQ over H.264's own fitted curves, each access unit within MaxBR, MaxCPB and MinCR, the gate's `rate` section replaying every QP and working Annex C's times out in exact fractions); ~~the encode-lane conformance matrix; encode fuzzing~~ (bite 3: 96 geometries, each with settings of its own; `tests/h264_enc.fcyr`); ~~`docs/api.md` for the H.264 surface; benchmarks against ffmpeg and openh264~~ (bite 4, x264 too); ~~the arc-end audit~~ (bite 5: four independent reviews, `docs/audit/2026-12-27-h264-arc-end.md`: no stream breaks the standard and no call crashes, but settings changed in mid-stream froze the picture or burst past CBR's buffer, a short buffer could stick at a fifth of its target, and the documents claimed more than was so; all repaired). |
 
 ## 0.10.x — H.265/HEVC → 100% (decode only; replaces libde265)
 

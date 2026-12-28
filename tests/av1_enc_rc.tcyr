@@ -1,11 +1,12 @@
-# tests/av1_enc_rc.tcyr — RATE CONTROL (src/av1_rc.cyr, and each picture's qindex in src/av1_enc.cyr; 0.8.10)
+# tests/av1_enc_rc.tcyr — RATE CONTROL (0.8.10: src/rc.cyr, src/av1_rc.cyr, each picture's qindex in src/av1_enc.cyr)
 #
 # Bite 2: THE QINDEX OF EACH PICTURE, and the frame-level ladder (libaom's one-pass AOM_Q rule).
 #   * the ladder's arithmetic against scripts/refs/qladder_ref.py's known answers, which it computes from LIBAOM's AC
 #     tables (drishti's are the spec's) and holds equal to libaom's double arithmetic: per bit depth and factor, a
 #     position-weighted digest over every level; the cases where the scaled step lands exactly on a table entry, where
 #     only >= gives the answer; and whole ladders over 17 pictures;
-#   * an encoder in either mode: every picture's base_q_idx, as a decoder reads its header, is the one the mode gives —
+#   * an encoder in either mode: every picture's base_q_idx, as a decoder reads its header, is the one the mode gives
+#   —
 #     AV1ENC_RC_FIXED's the qindex in force when it was encoded, AV1ENC_RC_Q's the ladder's around it — with
 #     av1_encoder_set_qindex and av1_encoder_set_rc between pictures, and every picture decodes to the encoder's
 #     reconstruction: a lossless picture among lossy ones too, exactly its source;
@@ -276,7 +277,8 @@ fn test_rc_digests() {
     assert_eq(rct_digest(1, 1, 12), 5592320, "12-bit, the whole step");
 }
 # (2) where den * ac[ i ] == num * ac[ cq ] exactly, the answer is i: libaom's search stops at the first step that
-# REACHES the target. A strict comparison would give i + 1 — at 8 bits, level 9's intra frame lossy instead of lossless.
+# REACHES the target. A strict comparison would give i + 1 — at 8 bits, level 9's intra frame lossy instead of
+# lossless.
 fn test_rc_boundary() {
     assert_eq(av1_rc_qindex_scaled(9, 1, 4, 8), 0, "8-bit level 9, 1/4: ac[ 0 ] is exactly a quarter of ac[ 9 ]");
     assert_eq(av1_rc_qindex_scaled(25, 1, 4, 8), 1, "8-bit level 25, 1/4: 1");
@@ -1630,6 +1632,49 @@ fn test_rc_vbr_refusals() {
     assert_eq(av1_encoder_set_rc(e, AV1ENC_RC_FIXED), DR_OK, "...and back to FIXED");
 }
 
+# 0.9.7's review. An allocation that fails while a rate-controlled encoder is made is reported there: the quantizer
+# table its first choice reads, built by nothing before it in a fresh process, was read at address 0 instead. A key
+# interval's count, and the pictures to come, go on through pictures at the caller's qindex; CBR entered after them
+# begins anew.
+fn test_rc_fresh() {
+    var kept = Av1_AcQ;
+    var k = 1;
+    var bad = 0;
+    while (k < 3) {
+        Av1_AcQ = 0;                       # as in a process that has decoded and coded nothing
+        dr_alloc_fail_at(k);
+        if (av1_rc_new() != 0) { bad = bad + 1; }
+        dr_alloc_fail_at(0);
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "the table or the record not had: no controller");
+    Av1_AcQ = 0;
+    assert(av1_rc_new() != 0, "both had: one");
+    assert(Av1_AcQ != 0, "and the table is there before the first choice");
+    Av1_AcQ = kept;
+    assert_eq(av1_dr_intra_derivative(90), 0, "the angle a vertical prediction asks for: its own entry, 0");
+    var err = 0;
+    var e = av1_encoder_new(120, AV1ENC_BLOCK_8X8, 0, 32, &err);
+    assert_eq(av1_encoder_set_bitrate(e, 100000, 25, 1), DR_OK, "a target");
+    av1_encoder_set_buffer(e, 1000, 500);
+    av1_encoder_set_frames_left(e, 9);
+    av1_encoder_set_rc(e, AV1ENC_RC_CBR);
+    var r = load64(e + AV1E_RCS);
+    var len = 0;
+    var rec = 0;
+    var src = dr_frame_new(32, 32, 3, 1, 1, 8, 0, &err);
+    k = 0;
+    while (k < 3) { av1_encoder_encode(e, src, &len, &rec, &err); k = k + 1; }
+    assert(dr_rc_fullness(r) != 50000, "three pictures through the buffer");
+    av1_encoder_set_rc(e, AV1ENC_RC_FIXED);
+    av1_encoder_encode(e, src, &len, &rec, &err);
+    av1_encoder_encode(e, src, &len, &rec, &err);
+    assert_eq(load64(r + DRRC_LEFT), 4, "five pictures coded, four to come");
+    assert_eq(load64(r + DRRC_SINCE), 5, "the next is five from the key frame");
+    av1_encoder_set_rc(e, AV1ENC_RC_CBR);
+    assert_eq(dr_rc_fullness(r), 50000, "CBR again: its buffer as it starts");
+}
+
 fn main() {
     alloc_init();
     # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
@@ -1665,6 +1710,7 @@ fn main() {
     Rct_Got = dr_alloc(64 * 8);
     Rct_W = dr_alloc(64 * 8);
     test_rc_follower();
+    test_rc_fresh();
     test_rc_scenarios();
     test_rc_absurd();
     test_rc_constants();

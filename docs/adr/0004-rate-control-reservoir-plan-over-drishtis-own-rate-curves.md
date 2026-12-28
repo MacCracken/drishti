@@ -165,16 +165,29 @@ Three things were added for H.264:
 - **A limit on the next picture's bits, in any mode** (`dr_rc_set_limit`): what the level allows it. It works as CBR's
   buffer does, and with it when there are both: the pick keeps the prediction under half of it, the recode codes a
   picture past it again. AV1's encoder sets none.
-- **An account without a lesson** (`dr_rc_spend`): a picture coded bare spends its bits, and its size says nothing of
-  the clip, so the model does not learn it.
+- **The lesson apart from the account** (`dr_rc_learn`, `dr_rc_spend`; `dr_rc_update` is both). AV1's encoder learns the
+  attempt it keeps. H.264's learned that too at first, and a review found CBR through a tenth of a second stuck at a
+  fifth of its target for good: the attempt kept is coarser than its reference, comes out far smaller than its QP says
+  of the clip, and the next picture's QP was then too low again, every picture coded twice. H.264's now learns the first
+  attempt and spends the last. AV1's does not have the fault (the same clips through the same buffers: 88% to 99% of
+  the target, at most 4 pictures of 48 recoded), its indices being finer, and stays as it was measured.
+- **A buffer that survives a change** (0.9.7's reviews; AV1's too). The bits off target are a buffer's fullness only
+  against the start they are counted from. A new target or size moved that start: at a tenth of the bitrate a full buffer
+  read as deep in debt (191 pictures frozen) or as twenty times its size (a picture of five seconds' bits). Now it
+  keeps the bits it holds, up to its new size, and CBR entered from another mode begins as it starts.
 - **The step per family.** rav1e's 5/4 is 2 QPs here and answers a cut slowly: over a montage of four unlike scenes
   the rate came 14% to 39% over the target with 2, 0% to 9% with 3, within 1.1% (7% at the lowest rate) with 6, and no
   better with 10 or 51. On steady footage all are equal, so H.264 has 6, a doubling. AV1 keeps 5/4: its encoder answers a
   cut with a key frame (ADR 0005), and its figures were measured with it.
 
 **Why the level's limits have a way out that always works.** They are part of what `level_idc` claims (A.3.1), and a
-higher QP alone cannot promise them: noise at level 1's own bitrate does not fit at QP 51. So the last resort codes
-nothing: a P picture of P_Skip alone is its reference again, a key frame of DC prediction alone is 8 bits a macroblock,
-under every level's share. openh264's encoder answers the same case by leaving the picture out; a repeated one keeps the
+higher QP alone cannot promise them: all-intra noise at level 1's own bitrate does not fit at QP 51. So the last resort
+codes nothing: a P picture of P_Skip alone is its reference again, a key frame of DC prediction alone is 8 bits a
+macroblock and some 40 bytes of parameter sets and headers. That fits what arrives between two pictures at every size
+of level 1 at its fastest rate, where it is tightest (3,648 sizes and rates, 46 bits to spare at the least), if A.3.1's
+two buffers are kept apart: the parameter sets count in the whole stream's (1200 MaxBR), not in the slices' (1000). openh264's encoder answers the same case by leaving the picture out; a repeated one keeps the
 picture count, so a caller's timestamps stay its own.
 
+**A picture over the level at a fixed QP is no debt.** The buffer was first carried below empty after one, so a target
+set later froze the picture until the channel had made up whatever the fixed QP had spent, 20 seconds in a review's
+case. The standard was broken by that picture and freezing does not mend it; the count begins anew after it.

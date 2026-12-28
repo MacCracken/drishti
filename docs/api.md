@@ -51,8 +51,9 @@ unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 - **Memory.** Decoders and encoders allocate from arenas and frame pools of their own, sized by what they decode or
   code and reused from frame to frame ([ADR 0002](adr/0002-decoder-memory-frame-arena-and-pool.md),
   [ADR 0003](adr/0003-encoder-memory-the-decoders-arena-and-pool.md)). Nothing is freed one object at a time: an
-  instance settles at a fixed footprint after its first few pictures: what its largest pictures need (under twice that
-  while picture sizes keep growing), however many OBUs, tiles or tile groups they carry; an encoder deciding scene
+  instance settles at a fixed footprint after its first few pictures: what its largest pictures need (while picture
+  sizes keep growing, under twice that for AV1, up to about four times for an H.264 decoder: ADR 0002; an encoder's
+  output buffer grows with its longest unit), however many OBUs, tiles or tile groups they carry; an encoder deciding scene
   cuts reaches it at the first cut trials it meets, which can come late in a clip (ADR 0003's amendment). **What a call returns is valid until the next
   call on the same instance**; copy it with `dr_frame_clone` to keep it. Nothing drishti hands out is freed by the
   caller.
@@ -250,7 +251,7 @@ while (last != 0) { consume(last); last = h264_decoder_output(dec); }
 | `h264_decoder_new()` | a streaming decoder, or 0 when memory runs out |
 | `h264_decoder_push_annexb(dec, buf, len, &used)` | the NAL units of an Annex B buffer in order, until one leaves a picture ready or the buffer ends: `used` is how far it came, always a whole unit. A buffer ends on a unit's end: a unit cut in two is two damaged ones |
 | `h264_decoder_push(dec, nal, len)` | one NAL unit, its header byte first, no start code, emulation prevention bytes still in (an MP4 sample's units, their length fields taken off; its parameter sets pushed first the same way) |
-| `h264_decoder_output(dec)` | the next picture in output order, cropped, or 0. Valid until the next push, flush or reset |
+| `h264_decoder_output(dec)` | the next picture in output order, cropped, or 0. Valid until the next `h264_decoder_output`, push, flush or reset |
 | `h264_decoder_output_poc(dec)` | its picture order count |
 | `h264_decoder_flush(dec)` | the stream ends here: the last picture is finished and every waiting one is ready. After it a new stream may be pushed |
 | `h264_decoder_reset(dec)` | a decoder as new, for a seek or after an error, keeping its memory and its size limit |
@@ -265,9 +266,9 @@ picture of the 102 JVT conformance streams within that is JM's, bit for bit. **W
 `profile_idc`. Of an MVC or SVC stream it decodes the base layer.
 
 **When a picture comes.** In output order, by the standard's bumping (C.4.5.3): a picture is finished when the next one's
-first slice arrives, and comes out once the decoded picture buffer is full, or at a flush. So after n access units the
-first n - 1 - `max_dec_frame_buffering` pictures are out (n - 2 with one reference), whatever `max_num_reorder_frames`
-says. `h264_decoder_flush` after each access unit gives each picture at once and keeps the references: right for a stream
+first slice arrives, and comes out once the decoded picture buffer is full, at an IDR picture (or an mmco 5), or at a
+flush. So after n access units at least the first n - 1 - `max_dec_frame_buffering` pictures are out (n - 2 with one
+reference), whatever `max_num_reorder_frames` says. `h264_decoder_flush` after each access unit gives each picture at once and keeps the references: right for a stream
 without reordering, such as drishti's own encoder's, and for no other.
 
 **Errors stay.** A unit that fails or is refused stops the decoder: every later push returns the same code. A flush then
@@ -316,7 +317,7 @@ size of the first. It returns the access unit, Annex B, a key frame's with its S
 | `h264_encoder_set_refs(enc, n)` | reference pictures, 1 (the default) to 8, each searched. Before the first picture |
 | `h264_encoder_set_qp(enc, qp)`, `h264_encoder_set_deblock(enc, on, alpha, beta)` | from the next picture on: the QP, and the loop filter with its two offsets (-6..6) |
 | `h264_encoder_set_key_interval(enc, n)`, `h264_encoder_force_key(enc)`, `h264_encoder_last_key(enc)` | key frames, as AV1's: an interval (0, none after the first), one forced, and whether the last picture was one |
-| `h264_encoder_set_bitrate(enc, bps)`, `h264_encoder_set_rc(enc, mode)` | rate control (0.9.7): a target of 300 bits to 800 Mb/s a second, then the mode: `H264ENC_RC_FIXED` (the default), `_VBR` (the target over the clip), `_CBR` (through a buffer), `_CQ` (the target, never below the encoder's QP) |
+| `h264_encoder_set_bitrate(enc, bps)`, `h264_encoder_set_rc(enc, mode)` | rate control (0.9.7): a target of 300 bits to 800 Mb a second, then the mode: `H264ENC_RC_FIXED` (the default), `_VBR` (the target over the clip: what still pictures save, the next ones may spend), `_CBR` (through a buffer), `_CQ` (the target, never below the encoder's QP). Set the target before the first picture: the level is chosen to allow it, and later one past the level's MaxBR is refused (64 kb/s at level 1). Both may change between pictures; CBR's buffer keeps the bits it holds, up to its new size |
 | `h264_encoder_set_qp_range(enc, qmin, qmax)`, `h264_encoder_set_frames_left(enc, n)`, `h264_encoder_set_buffer(enc, size_ms, initial_ms)` | the QPs it may choose; how many pictures are to come, told once (it counts down itself), which makes a short clip meet its target; CBR's buffer (6000 and 4000 until set) |
 | `h264_encoder_level(enc)`, `h264_encoder_last_qp(enc)`, `h264_encoder_mbs(enc, k)`, `h264_encoder_count(enc)`, `h264_encoder_err(enc)` | the stream's `level_idc`; the last picture's QP and its macroblocks by kind; the pictures coded; the sticky error |
 | `h264_encoder_over_level(enc)`, `h264_encoder_last_bare(enc)` | the pictures that took more bits than the level allows; whether the last one was coded with nothing in it (below) |
@@ -326,10 +327,12 @@ size of the first. It returns the access unit, Annex B, a key frame's with its S
 `level_idc` is the lowest that holds the picture size, the frame rate, the references and the target. ffmpeg, openh264 and
 drishti decode it to the reconstruction, sample for sample (`make conformance-h264`; openh264 takes no level 6).
 
-**The level's limits on bits** (A.3.1: MaxBR, MaxCPB, MinCR) hold whenever a target is set. A picture that would break one
-is coded again at a higher QP, and one that still would at the highest is coded *bare*: a P picture as the one before it
-again, a key frame grey. `_CBR` treats its own buffer the same way for P pictures, and keeps a key frame that does not
-fit. At a fixed QP nothing is promised: `h264_encoder_over_level` says how many pictures broke a limit. The stream
+**The level's limits on bits** (A.3.1: MaxBR, MaxCPB, MinCR) hold for every picture rate control codes, and for the whole
+stream when it codes from the first. A picture that would break one is coded again at a higher QP, past `qmax` when the
+range has none that fits; and one that still would at QP 51 is coded *bare*: a P picture as the one before it again, a
+key frame grey. `_CBR` treats its own buffer the same way for P pictures; a key frame that fits the level and not the
+buffer is kept, and the pictures after it pay. At a fixed QP, a target set or not, nothing is promised:
+`h264_encoder_over_level` says how many pictures broke a limit. The stream
 carries no HRD parameters or SEI messages.
 
 **What it does not do**: B pictures, CABAC and the 8x8 transform (Constrained Baseline has none), scene cuts of its own (a

@@ -34,6 +34,8 @@ follows libaom's good-quality encoder: its code transcribed, or its rules and co
   - the deblocking level search: `av1/encoder/picklpf.c` `search_filter_level`, `try_filter_frame`;
   - the CDEF search: `av1/encoder/pickcdef.c` `search_one_dual`, `joint_strength_search_dual`;
 - `src/av1_rc.cyr` — the AOM_Q frame qindex ladder: `av1/encoder/ratectrl.c`;
+- `src/rc.cyr` — CBR's buffer (`ratectrl.c` `update_buffer_level`), its default size and start, and the nearer of two
+  quantizers (`find_closest_qindex_by_rate`): the rules, not the code;
 - `src/av1_fquant.cyr` — the quantizer's rounding and dead zone: `av1/encoder/av1_quantize.c`
   `av1_build_quantizer`, `aom_dsp/quantize.c` `aom_highbd_quantize_b_helper_c`, and libaom's default factors;
 - `src/av1_rd.cyr` — the RD cost and multipliers: `av1/encoder/rd.h` `RDCOST`, `rd.c`

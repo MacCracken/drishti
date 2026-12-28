@@ -385,20 +385,21 @@ class Controller:
                 q += 1
         return q
 
-    def recode_q(self, t, q, bits):
+    def recode_q(self, t, q, bits, qmax=None):
         """THE RECODE (CBR, bite 5): q to keep an attempt of bits bits at q (the buffer holds it, or q is the range's
         top), else the smallest qindex above q whose prediction from the attempt — log2( bits ) moved along the model's
         shape — is at most half the fullness, the range's top at most."""
         full = self.room()
-        if full is None or bits <= full or q >= self.qmax:
+        qmax = self.qmax if qmax is None else qmax
+        if full is None or bits <= full or q >= qmax:
             return q
         cap = tdiv(full, 2)
         if cap < 1:
-            return self.qmax
+            return qmax
         lb = log2_q16(bits) - self.shape(t, self.lq(q))
         lc = log2_q16(cap)
         q2 = q + 1
-        while q2 < self.qmax and lb + self.shape(t, self.lq(q2)) > lc:
+        while q2 < qmax and lb + self.shape(t, self.lq(q2)) > lc:
             q2 += 1
         return q2
 
@@ -417,6 +418,10 @@ class Controller:
         return ya
 
     def update(self, t, q, bits):
+        self.learn(t, q, bits)
+        self.spend(t, q, bits)
+
+    def learn(self, t, q, bits):
         m = self.measure(t, q, bits)
         n = self.n[t]
         if t == KEY:
@@ -441,10 +446,9 @@ class Controller:
                 s = self.step(m << 8) >> 8
             self.S[INTER] = s
         self.n[t] = n + 1
-        self.spend(t, q, bits)
 
     def spend(self, t, q, bits):
-        """the accounts alone: what a picture that says nothing of the clip (H.264's bare one) goes through"""
+        """the accounts, of the picture kept"""
         self.off += self.bpt - bits
         self.off = max(-2**60, min(2**60, self.off))      # held within +-DRRC_OFF_MAX (0.8.12), so the budget cannot wrap
         if self.mode == CBR:
@@ -545,34 +549,39 @@ class H264Controller(Controller):
 
 
 class H264Limits:
-    """The level's limits on bits as the encoder keeps them (src/h264_rate.cyr's header): a bucket of 1000 MaxCPB bits
-    full at the start, 1000 MaxBR a second into it, and A.3.1 c and d in bits, each division rounded down."""
+    """The level's limits on bits as the encoder keeps them (src/h264_rate.cyr's header): for its VCL NAL units a bucket of
+    1000 MaxCPB bits, full at the start, 1000 MaxBR a second into it; for the whole stream one of 1200 times them; and
+    A.3.1 c and d in bits. Each division rounded down. over: an access unit's bits that are not its slice's, a key
+    frame's parameter sets with their start codes; the slice's own start code counts as its."""
     def __init__(self, level, mbs, num, den):
         mbps, br, cpb, cr = H264_LEVELS[level]
-        self.cpb = self.full = cpb * 1000
-        self.share = br * 1000 * den // num
+        # the longest initial_cpb_removal_delay the size allows, in whole ticks of 90 kHz (D.2)
+        self.size = [90000 * cpb // br * br * unit // 90000 for unit in (1000, 1200)]
+        self.full = list(self.size)
+        self.share = [br * unit * den // num for unit in (1000, 1200)]
         most = 300 if level >= 60 else 172
         self.first = (384 // cr) * max(mbs * most, mbps) // most * 8
         self.next = (384 // cr) * mbps * min(den, num) // num * 8
         self.n = 0
 
-    def room(self):
-        return min(self.full, self.next if self.n else self.first)
+    def room(self, over):
+        return min(self.full[0] + over, self.full[1], self.next if self.n else self.first)
 
-    def take(self, bits):
-        self.full = min(self.full - bits + self.share, self.cpb)
+    def take(self, bits, over):
+        # (after one larger than the buffer held, the next has the usual time: counted anew)
+        self.full = [min(max(self.full[k] - (bits - over, bits)[k], 0) + self.share[k], self.size[k]) for k in (0, 1)]
         self.n += 1
 
 
-def h264_replay(ctl, lim, sizes, keys, trial, recodes, bares):
-    """The encoder's loop (src/h264_enc.cyr h264_enc_rated) over what a stream and its driver show: each picture's bits and
-    whether it is a key frame, the trial's (qp, bits), {picture: [(qp, bits) given up]}, the pictures coded bare. Returns
+def h264_replay(ctl, lim, sizes, overs, keys, trial, recodes, bares):
+    """The encoder's loop (src/h264_enc.cyr h264_enc_rated) over what a stream and its driver show: each picture's bits, those
+    of its parameter sets, whether it is a key frame, the trial's (qp, bits), {picture: [(qp, bits) given up]}, the pictures coded bare. Returns
     each picture's QP and what is wrong ('' for nothing): an attempt at another QP than the controller had come to, one
     given up that it would have kept, a picture kept that it would have coded again or bare, or a bare one it would not."""
     qps = []
-    for k, (bits, key) in enumerate(zip(sizes, keys)):
+    for k, (bits, over, key) in enumerate(zip(sizes, overs, keys)):
         t = KEY if key else INTER
-        room = lim.room()
+        room = lim.room(over)
         ctl.limit = max(room, 1)
         q = ctl.pick(t)
         if k == 0:
@@ -583,20 +592,22 @@ def h264_replay(ctl, lim, sizes, keys, trial, recodes, bares):
         given = list(recodes.get(k, []))
         n = 0
         b = given[0][1] if given else bits
-        while n < RECODE_MAX:
-            q2 = ctl.recode_q(t, q, b)
+        ctl.learn(t, q, b)                          # the first attempt's size: a later one's is not the clip's
+        most = room if key else ctl.room()
+        top = ctl.qmax
+        while True:
+            q2 = ctl.recode_q(t, q, b, top)
             if q2 == q:
-                break
+                if b <= most or top == 51:
+                    break
+                top = 51
+                continue
+            if n >= RECODE_MAX:
+                q2 = 51
             if n >= len(given) or given[n] != (q, b):
                 return qps, 'picture %d kept at %d (%d bits, %d allowed): it would be coded again at %d' % (k, q, b, room, q2)
             n, q = n + 1, q2
             b = given[n][1] if n < len(given) else bits
-        if key and b > room and q < 51:
-            if n >= len(given) or given[n] != (q, b):
-                return qps, 'key frame %d kept at %d over the level' % (k, q)
-            n, q = n + 1, 51
-            b = given[n][1] if n < len(given) else bits
-        most = room if key else ctl.room()
         bare = b > most
         if bare:
             if n >= len(given) or given[n] != (q, b):
@@ -604,11 +615,8 @@ def h264_replay(ctl, lim, sizes, keys, trial, recodes, bares):
             n += 1
         if n != len(given) or bare != (k in bares):
             return qps, 'picture %d: %d attempts given up and bare %d, not %d and %d' % (k, len(given), k in bares, n, bare)
-        if bare:
-            ctl.spend(t, q, bits)
-        else:
-            ctl.update(t, q, bits)
-        lim.take(bits)
+        ctl.spend(t, q, bits)
+        lim.take(bits, over)
         qps.append(q)
     return qps, ''
 
@@ -670,18 +678,20 @@ H264_SCENARIOS = [
      [KEY] + [INTER] * 23, dict(mode=CBR, buf_ms=300, init_ms=150)),
     ('D level 1 and pictures of 40000 bits at least: bare', 10, 176, 144, 64000, 15, 1, 0, 40, 16, 3,
      [KEY] + [INTER] * 15, {}),
-    ('E the same all intra: at 51, then grey', 10, 176, 144, 64000, 15, 1, 0, 40, 12, 3, [KEY] * 12, dict(keyint=1)),
+    ('E the same all intra: past 40 to 51, then grey', 10, 176, 144, 64000, 15, 1, 0, 40, 12, 3, [KEY] * 12, dict(keyint=1)),
     ('F CQ, a floor of 30, a key frame every 10', 20, 352, 288, 1000000, 25, 1, 0, 51, 30, 4,
      [KEY if k % 10 == 0 else INTER for k in range(30)], dict(mode=CQ, floor=30, keyint=10)),
 ]
 
 
 def h264_encode_like(ctl, lim, sizes_of, types):
-    """h264_enc_rated's loop over synthetic sizes: a bare picture 120 bits, or 8 a macroblock for a key frame. Each
+    """h264_enc_rated's loop over synthetic sizes: a bare picture 120 bits, or for a key frame 8 a
+    macroblock and 40 bytes. Each
     picture's QP (100 more when bare), the trial, the attempts given up."""
     qs, trial, gave = [], None, []
     for k, t in enumerate(types):
-        room = lim.room()
+        over = 320 if t == KEY else 0               # (parameter sets of 40 bytes with their start codes)
+        room = lim.room(over)
         ctl.limit = max(room, 1)
         q = ctl.pick(t)
         if k == 0:
@@ -689,24 +699,28 @@ def h264_encode_like(ctl, lim, sizes_of, types):
             ctl.calibrate(*trial)
             q = ctl.pick(t)
         b = sizes_of(k, q)
-        n = 0
-        while n < RECODE_MAX:
-            q2 = ctl.recode_q(t, q, b)
+        ctl.learn(t, q, b)
+        most = room if t == KEY else ctl.room()
+        top, n = ctl.qmax, 0
+        while True:
+            q2 = ctl.recode_q(t, q, b, top)
             if q2 == q:
-                break
+                if b <= most or top == 51:
+                    break
+                top = 51
+                continue
+            if n >= RECODE_MAX:
+                q2 = 51
             gave.append((k, q, b))
             q, b, n = q2, sizes_of(k, q2), n + 1
-        if t == KEY and b > room and q < 51:
+        if b > most:
             gave.append((k, q, b))
-            q, b = 51, sizes_of(k, 51)
-        if b > (room if t == KEY else ctl.room()):
-            gave.append((k, q, b))
-            b = 8 * lim.mbs if t == KEY else 120
+            b = 8 * lim.mbs + 320 if t == KEY else 120
             ctl.spend(t, q, b)
             q += 100
         else:
-            ctl.update(t, q, b)
-        lim.take(b)
+            ctl.spend(t, q, b)
+        lim.take(b, over)
         qs.append(q)
     return qs, trial, gave
 
@@ -732,7 +746,7 @@ def h264_main():
     for lev in H264_LEVELS:
         for mbs, num, den in ((99, 15, 1), (396, 30000, 1001), (3600, 172, 1), (8160, 1, 3), (1, 2147483647, 7158279)):
             lim = H264Limits(lev, mbs, num, den)
-            for v in (lim.cpb, lim.share, lim.first, lim.next):
+            for v in (*lim.size, *lim.share, lim.first, lim.next):
                 dg = (dg * 31 + v) % (1 << 40)
     print('the limits of 19 levels at 5 sizes and rates, digest %d' % dg)
     ctl = H264Controller(176, 144, 300000, 30, 1)
@@ -744,8 +758,8 @@ def h264_main():
         lim = H264Limits(lev, ((w + 15) // 16) * ((h + 15) // 16), num, den)
         lim.mbs = ((w + 15) // 16) * ((h + 15) // 16)
         qs, trial, gave = h264_encode_like(ctl, lim, lambda k, q: h264_size(kind, k, q), types)
-        print('scenario %s\n  trial qp %d bits %d\n  qp %s\n  after: scales %d %d, off %d, the level\'s buffer %d' % (
-            name, *trial, ' '.join(map(str, qs)), ctl.S[0], ctl.S[1], ctl.off, lim.full))
+        print('scenario %s\n  trial qp %d bits %d\n  qp %s\n  after: scales %d %d, off %d, the level\'s buffers %d %d' % (
+            name, *trial, ' '.join(map(str, qs)), ctl.S[0], ctl.S[1], ctl.off, *lim.full))
         print('  given up: %d, digest %d; the first %s' % (
             len(gave), digest31([v for g in gave for v in g]), gave[:3]))
 

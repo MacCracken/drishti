@@ -19,7 +19,7 @@ openh264's -rc 1: how far the bits are from the target, and the PSNR.
 TIME is CPU seconds (user + system) of each process, from wait4. What takes under a second runs five times and keeps the
 least; drishti's encodes run side by side (BENCH_JOBS, default 8), after everything else has run alone.
 
-Usage: scripts/h264-bench.py            (about two minutes on 16 threads)
+Usage: scripts/h264-bench.py            (about three minutes on 16 threads)
        BENCH_ONLY=decode|encode|target  (one part)
 Needs ffmpeg, x264, h264enc, h264dec and the JVT vectors in build/h264-vectors (make conformance-h264 fetches them).
 Exit 0: every measurement was made and every check held; 1 otherwise.

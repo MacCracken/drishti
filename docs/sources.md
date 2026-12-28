@@ -266,10 +266,10 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   and equal ffmpeg's value for value (n7.1: `h264data.c`, `h264_ps.c`, `mathtables.c`, `cabac.c`; ffmpeg keeps its
   default lists in raster order). Memory: A.3.1's MaxDpbMbs of Table A-1, the largest of any level, 696,320.
 - **ffmpeg `trace_headers`** (`libavcodec/cbs_h264_syntax_template.c`) — a third reading of every header, used by
-  the gate on the streams it generates (x264 and openh264 encodes), and the source of each generated case's
+  the gate on every JVT vector (its `fftrace` section) and on the streams made for it, and the source of each generated case's
   property guard.
-- **openh264 `h264dec`** — with ffmpeg, the second reference decoder for generated streams: a case is judged only
-  where both decode it to the same bytes.
+- **openh264 `h264dec`** — with ffmpeg, the second reference decoder for generated streams, but for those with B
+  pictures (GStreamer's Vulkan decoder, below): a case is judged only where both decode it to the same bytes.
   0.9.4 (the encode lane) added A.2.1 and A.2.1.1 (what a Constrained Baseline stream may hold: level_prefix 15 at
   most, no I_PCM sample of 0), A.3.1 with Table A-1 (a macroblock's 3200 bits; the level of a size and rate, with fR, the
   shortest time between pictures), 8.5.10 - 8.5.12's ranges (what keeps 16-bit decoders exact: ffmpeg's and openh264's

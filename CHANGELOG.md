@@ -4,7 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-**H.264 encodes to a target bitrate, within its level's limits on bits.**
+## [0.9.7] - 2026-12-27
+
+**H.264 closes: the encoder meets a target bitrate within its level's limits on bits.** What the arc set out to do is
+done: every in-scope stream of the JVT suite decodes bit-exact, and the encoder's streams, now of any even size and
+under rate control, decode to its reconstruction in ffmpeg, openh264 and drishti. The family is documented,
+benchmarked and audited. Four bites and the audit:
 
 ### Added
 
@@ -22,42 +27,63 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     and 1 Mb/s (7% over at 150 kb/s), and at 2.4 and 3.6 dB more. On footage without cuts the two are equal.
   - One QP for key frames and P pictures alike. Key frames 2 to 6 QPs finer were measured over 30 pictures: 2.0% to 3.7%
     more bits at equal PSNR on the mean of five clips (from 6.5% fewer on one to 21% more on another).
-- **The level's limits on bits hold in those three modes** (A.3.1 c, d, i, j: `src/h264_rate.cyr`). The level is chosen to
-  allow the target; each access unit then fits MaxCPB's buffer filled at MaxBR, and MinCR's bytes. One that would not is
-  coded again at a higher QP (up to eight times); a key frame then at QP 51 whatever the range; and one that still would
-  not is coded **bare**: a P picture as its reference again, 10 bytes, a key frame grey. CBR's own buffer has the same way
-  out for P pictures. `h264_encoder_last_bare` tells. At a fixed QP nothing is promised, and `h264_encoder_over_level`
+- **The level's limits on bits hold in those three modes** (A.3.1 c, d, i, j: `src/h264_rate.cyr`), for the whole stream
+  when one of them codes it from the first picture. The level is chosen to allow the target; each access unit then fits
+  the level's two buffers (the slices' bits at MaxBR, the whole stream's at 1.2 times that) and MinCR's bytes. One that
+  would not is coded again at a higher QP, past the range when nothing in it fits, and one that still would not at 51 is
+  coded **bare**: a P picture as its reference again, 10 bytes, a key frame grey. CBR's own buffer has the same way out
+  for P pictures. `h264_encoder_last_bare` tells. At a fixed QP nothing is promised, and `h264_encoder_over_level`
   counts the pictures that took more.
+- `programs/h264-enc.cyr` takes the settings (RC, BPS, the buffer, the QP range, the length) and a QP for each picture.
 - `h264_encoder_last_qp`, `_level`, `_rc_trial`, `_rc_recodes`, `_rc_recode`: what a stream does not show, or not simply.
-- **`make conformance-h264` has a `rate` section**, 18 streams, 12 of real footage: judged as every encode is, by ffmpeg,
+- **`make conformance-h264` has a `rate` section**, 25 streams, 17 of real footage: judged as every encode is, by ffmpeg,
   openh264 and drishti, and then: the controller, written a second time in Python, comes to every QP, every attempt given
-  up and every bare picture; the same pictures at the same QPs without a target are the same bytes; the target is met;
-  and the level's limits hold by Annex C's own times in exact fractions, for its VCL and its NAL conformance. A false
-  encoder with a buffer 30% too large, MinCR's limit ten times too high, no limit at all, or QPs one off is refused.
-- `tests/h264_rate.tcyr`, 255 assertions; 76 faults planted in the new code, all seen.
+  up and every bare picture; the same pictures at the same QPs, the mode fixed, are the same bytes, up to the first bare
+  one; the trial and the attempts are coded again and measured, not believed; the target is met; and the level's limits
+  hold by Annex C's own times in exact fractions, for its VCL and its NAL conformance. A 26th case holds the second
+  controller itself to the spec's text (Table A-1), to the curves its model comes from, and to the suite's answers.
+- `tests/h264_rate.tcyr`, 324 assertions; 102 faults planted in the new code, all seen but the removal of the cap on
+  attempts, which nothing comes near.
 - **`make conformance-h264` has a `matrix` section** (0.9.7 bite 3): twelve widths by eight heights, from 2x2 to 354x290, on
   and off whole macroblocks and one macroblock wide or high, each of the 96 with settings of its own: decisions, one to
   eight references, key frames at an interval or forced, the QP and its step, the loop filter, the frame rate, and in
-  every fourth a target in one of the three modes. Each is decoded to the encoder's reconstruction by ffmpeg, drishti and
+  every fourth a target in one of the three modes, each setting at every width and every height. Each is decoded to the encoder's reconstruction by ffmpeg, drishti and
   (but for the streams of level 6, which it does not take) openh264.
 - **`tests/h264_enc.fcyr` fuzzes the encoder**, as `tests/av1_enc.fcyr` does AV1's: 320 random configurations in `make
   fuzz`, the settings changed and refused calls made between pictures. Every access unit must decode in drishti's decoder
-  to the reconstruction, fed one at a time or as one stream; nothing may be over the level with a target set; a bare
-  picture is the last one again; and a stream left alone is what a second encoder makes at its QPs, byte for byte. 38,400
-  more configurations at other seeds, 1.85 million checks: no failure. Of 23 planted faults it sees 17; the others cost
-  quality or memory, which the suites and the gate hold.
-
+  to the reconstruction, fed one at a time or as one stream; nothing may be over the level with a target set, and the
+  encoder's count of what is over it is the harness's own, from the units' lengths; a bare picture is the last one again;
+  and a stream left alone is what a second encoder makes at its QPs, byte for byte. 22,400 more configurations at other
+  seeds, 3.4 million checks: no failure.
 - **`docs/api.md` covers H.264** (0.9.7 bite 4): the decoder and the encoder, call by call, what each refuses and what
   each promises. Both examples were compiled against the bundle and run.
-- **`docs/benchmarks.md` covers H.264**, and `scripts/h264-bench.py` measures it again: decoding at 5 to 9 times ffmpeg's
+- **`docs/benchmarks.md` covers H.264**, and `scripts/h264-bench.py` (`make bench-h264`) measures it again: decoding at 5 to 9 times ffmpeg's
   CPU time; encoding at 20% to 30% fewer bits than openh264 and 4% to 12% fewer than x264 `medium`, at 75 times
   `medium`'s; and a target met within 0.5%, as openh264 meets it, at 1.3 to 2.9 dB more. `programs/bench-h264-enc.cyr` is the
   encoder it times.
 
 ### Fixed
 
-- Nothing in a released version. (On the way: the QP given to `h264_encoder_new` was not CQ's floor until
-  `h264_encoder_set_qp` said it again. The gate's replay found it at its first run.)
+Found by the arc-end audit (0.9.7 bite 5, [`docs/audit/2026-12-27-h264-arc-end.md`](docs/audit/2026-12-27-h264-arc-end.md)),
+four independent reviews of the arc. In releases before this one, all in AV1:
+
+- **A bitrate or buffer changed in mid-stream broke CBR's buffer** (`av1_encoder_set_bitrate`, `_set_buffer`, or CBR set
+  after another mode; since 0.8.10). The bits off target were read against the new buffer's start: a target lowered
+  tenfold froze the picture for seconds, or let one of five seconds' bits through. The buffer now keeps the bits it
+  holds, up to its new size, and begins as it starts when CBR is entered from another mode. Streams whose settings stay
+  the same do not change.
+- **An allocation that failed crashed a rate-controlled encoder** in a process that had decoded and coded nothing: the
+  quantizer table its first choice reads was read at address 0. `av1_encoder_new` returns `DR_ERR_OOM` now.
+- Pictures coded at the caller's qindex were not counted for a target set after them: the pictures to come, the distance
+  from the key frame.
+- A vertical prediction read one entry past `Dr_Intra_Derivative`'s 90, its value unused; the table has 91.
+
+And in this release's own code, before it shipped: CBR through a tenth of a second stuck at a fifth of its target (the
+controller learned the coarse attempt it kept; it learns the first now); a target set after fixed-QP pictures that broke
+the level froze the picture until their debt was paid; small key frames at level 1's fastest rates were held to the
+stricter of A.3.1's two buffers and went grey; P pictures froze where a QP past the caller's range would have fitted;
+CQ's floor was not the QP the encoder was made with; and 41 statements in documents and comments that were not so. The
+gate had believed its encode driver in five ways, each of which is now measured or refused.
 
 ### Changed
 
@@ -66,6 +92,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `src/av1_rc.cyr` keeps AV1's, and libaom's qindex ladder. No AV1 stream changes: the suite's 1,885 assertions hold with
   the answers they had, and 32 rate-controlled encodes (VBR, CBR through two buffers, CQ, 8 and 10 bits, with and without a
   key frame interval) equal the last build's byte for byte.
+
+Gates: `make test` 78 suites, 47,014 assertions; `make fuzz` 7,456 over eight harnesses; `make conformance` 9311 matched, 0
+known-gap, 0 regressed, 0 skipped; `make conformance-h264` 1257 matched, 0 regressed, 0 skipped, with every in-scope vector in
+bounded memory. All ran whole on the final code.
 
 ## [0.9.6] - 2026-12-26
 

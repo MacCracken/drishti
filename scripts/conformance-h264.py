@@ -13,7 +13,7 @@ TWELVE SECTIONS (refs: see REFS_PORT below):
            drishti's trace mode (every SPS / PPS / slice header element it reads)
            against the trace, element by element, name and value; and where the
            trace is a JM DECODER trace, every slice-data element of each slice
-           drishti parses (0.9.0: CAVLC I slices) with its bit position too. Seven trace
+           drishti parses (I, P and B, CAVLC and CABAC) with its bit position too. Seven trace
            formats are read (JM decoder and encoder traces, and five
            contributors' own, two of them FRExt's, `member#sand` and `member#pana`,
            which print every slice-data element without its position: 0.9.3); a trace with no header elements has no case. Where
@@ -37,8 +37,8 @@ TWELVE SECTIONS (refs: see REFS_PORT below):
            YUV frame for frame and take nothing from the global allocator (the
            memory bound: src/h264_dec.cyr, MEMORY; ADR 0002).
   gen      x264 and openh264 encodes made here, judged against ffmpeg's decode,
-           which must first equal openh264's (h264dec) — else the case cannot be
-           judged, and that is a failure, not a pass. Each case's header elements
+           which must first equal openh264's (h264dec), or for B pictures GStreamer's
+           Vulkan decoder's — else the case cannot be judged, and that is a failure, not a pass. Each case's header elements
            are also checked against ffmpeg's own header trace (trace_headers), and
            each case proves, on ffmpeg's reading, the property it exists for.
 
@@ -64,6 +64,8 @@ EXPECTATIONS (tests/h264/jvt.tsv, and the GEN_CASES table below) are a RATCHET:
   prefix N REASON  exactly the reference's first N frames decode, then the decoder
                    refuses the stream for REASON (an h264_refusal_name)
   refuse REASON    the same with N = 0: refused before any picture
+  first N          every frame decodes, and the reference's first N are they (a
+                   vector whose reference holds more pictures than its stream)
 A case that does BETTER than its expectation fails too, so an expectation cannot
 go stale. Since 0.9.3 every in-scope case is `all` (or `first N`): the refusals
 left are the out-of-scope vectors', each held to its reason.
@@ -123,7 +125,7 @@ MEMORY_YUV = 1 << 62 if os.environ.get('H264_CONF_MEMORY') == 'all' else 5702400
 ALLOW_SKIP = os.environ.get('H264_CONF_ALLOW_SKIP') == '1'
 # The cases each section has, run whole: a case that quietly stops existing (a vector whose check returns nothing) would
 # otherwise leave a run that still says "0 REGRESSED" (the 0.9.3 cut's review). Change a number here with the case.
-CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'rewrite': 206, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 57, 'enc': 97, 'rate': 18, 'matrix': 96, 'bd': 11,
+CASES = {'trace': 109, 'fftrace': 205, 'refs': 129, 'rewrite': 206, 'decode': 206, 'memory': 102 if MEMORY_YUV == 1 << 62 else 50, 'gen': 57, 'enc': 97, 'rate': 26, 'matrix': 96, 'bd': 11,
          'invalid': 13}
 TIMEOUT = 900   # seconds per drishti run
 
@@ -1552,7 +1554,8 @@ def jvt_case(v, section):
 # ---------------------------------------------------------------------------
 # Generated cases: name, encoder, frames, WxH, the encoder's own options, and the
 # expectation. The source is ffmpeg's testsrc2 (deterministic). Every reference
-# is made fresh by ffmpeg AND openh264's h264dec, which must agree byte for byte.
+# is made fresh by ffmpeg AND openh264's h264dec (judge:vulkan: GStreamer's Vulkan
+# decoder, for B pictures), which must agree byte for byte.
 # ---------------------------------------------------------------------------
 GEN_CASES = [
     # (name, encoder, frames, width, height, encoder options, expectation, guard). The GUARD proves the case holds
@@ -2056,10 +2059,45 @@ ENC_QUALITY = {
     'r-vbr-untold': (199340, 36.20, 40.31), 'r-vbr-scenes': (112485, 31.45, 38.00),
     'r-vbr-keyint': (74664, 43.98, 49.23), 'r-vbr-refs3': (36732, 43.48, 45.48),
     'r-vbr-intra': (187582, 35.28, 39.88), 'r-vbr-range': (11455, 29.61, 31.93),
-    'r-vbr-plenty': (59062, 54.14, 50.69), 'r-cbr': (56215, 42.43, 48.67), 'r-cbr-scenes': (108657, 32.35, 38.54),
+    'r-vbr-plenty': (59062, 54.14, 50.69), 'r-cbr': (58278, 42.80, 49.01), 'r-cbr-scenes': (108653, 32.45, 38.60),
     'r-cbr-starved': (2745, 13.01, 24.77), 'r-cbr-keyint': (226000, 36.12, 40.44), 'r-cq': (20554, 39.62, 45.57),
-    'r-cq-bound': (49948, 32.20, 37.47), 'r-level1-noise': (28813, 8.31, 8.21),
-    'r-level1-grey': (40129, 10.80, 11.57), 'r-level31-burst': (846412, 42.76, 41.55),
+    'r-cq-bound': (49948, 32.20, 37.47), 'r-level1-noise': (37331, 11.08, 10.80),
+    'r-level1-grey': (40030, 10.80, 11.56), 'r-level31-burst': (846412, 42.76, 41.55),
+    'r-cbr-short': (15725, 29.31, 34.31), 'r-level1-tight': (43257, 10.90, 11.76), 'r-cbr-key': (71653, 30.08, 38.07),
+    'r-cbr-key-top': (36799, 28.84, 36.74), 'r-level1-cq': (37331, 11.08, 10.80),
+    'r-level1-cbr': (37331, 11.08, 10.80), 'r-level1-first': (31259, 13.27, 12.79), 'm-2x2': (107, 99.00, 99.00),
+    'm-2x6': (192, 38.82, 37.18), 'm-2x16': (228, 22.60, 46.37), 'm-2x18': (83, 21.57, 38.59),
+    'm-2x48': (552, 60.75, 50.92), 'm-2x50': (346, 49.64, 45.59), 'm-2x66': (782, 30.69, 34.99),
+    'm-2x290': (3359, 13.27, 15.82), 'm-4x2': (145, 50.93, 55.12), 'm-4x6': (498, 53.18, 57.16),
+    'm-4x16': (119, 23.01, 29.02), 'm-4x18': (306, 52.44, 47.46), 'm-4x48': (461, 40.08, 40.55),
+    'm-4x50': (196, 31.34, 30.51), 'm-4x66': (733, 10.87, 11.59), 'm-4x290': (308, 46.36, 45.90),
+    'm-14x2': (513, 39.75, 39.45), 'm-14x6': (91, 15.80, 29.19), 'm-14x16': (708, 51.84, 51.46),
+    'm-14x18': (147, 22.10, 28.94), 'm-14x48': (1464, 29.69, 32.08), 'm-14x50': (256, 10.44, 7.97),
+    'm-14x66': (2394, 53.76, 56.97), 'm-14x290': (285, 51.19, 46.48), 'm-16x2': (75, 34.65, 31.44),
+    'm-16x6': (1031, 54.49, 54.53), 'm-16x16': (146, 25.00, 31.74), 'm-16x18': (413, 33.13, 33.17),
+    'm-16x48': (552, 11.79, 11.63), 'm-16x50': (1542, 33.67, 38.92), 'm-16x66': (2031, 26.07, 33.90),
+    'm-16x290': (106, 27.00, 35.33), 'm-18x2': (1090, 51.84, 60.68), 'm-18x6': (289, 30.11, 31.52),
+    'm-18x16': (1045, 37.50, 35.31), 'm-18x18': (1249, 48.15, 50.14), 'm-18x48': (815, 39.64, 44.43),
+    'm-18x50': (2081, 36.27, 41.19), 'm-18x66': (456, 28.70, 32.89), 'm-18x290': (1864, 44.36, 43.38),
+    'm-30x2': (504, 39.88, 44.91), 'm-30x6': (776, 31.90, 32.53), 'm-30x16': (469, 16.22, 16.79),
+    'm-30x18': (369, 21.18, 31.33), 'm-30x48': (1959, 32.01, 38.83), 'm-30x50': (336, 35.16, 34.77),
+    'm-30x66': (401, 21.38, 25.51), 'm-30x290': (43807, 72.75, 73.72), 'm-32x2': (326, 33.32, 39.60),
+    'm-32x6': (215, 10.27, 8.63), 'm-32x16': (987, 26.03, 33.78), 'm-32x18': (1456, 27.45, 35.87),
+    'm-32x48': (2069, 29.56, 33.75), 'm-32x50': (285, 22.93, 26.65), 'm-32x66': (10475, 69.62, 99.00),
+    'm-32x290': (1452, 35.52, 37.81), 'm-34x2': (524, 17.07, 17.83), 'm-34x6': (1330, 35.14, 39.99),
+    'm-34x16': (1000, 32.68, 39.53), 'm-34x18': (144, 20.17, 27.09), 'm-34x48': (418, 22.10, 24.94),
+    'm-34x50': (9737, 25.47, 31.88), 'm-34x66': (366, 30.34, 38.71), 'm-34x290': (2495, 55.38, 49.61),
+    'm-62x2': (144, 29.80, 33.76), 'm-62x6': (1178, 44.76, 47.37), 'm-62x16': (489, 21.59, 28.01),
+    'm-62x18': (2128, 47.60, 46.57), 'm-62x48': (1169, 11.39, 10.90), 'm-62x50': (204, 21.91, 33.26),
+    'm-62x66': (10517, 34.73, 37.01), 'm-62x290': (2561, 53.14, 47.09), 'm-98x2': (185, 20.01, 30.77),
+    'm-98x6': (536, 31.94, 29.34), 'm-98x16': (274, 25.50, 25.86), 'm-98x18': (9062, 42.60, 46.69),
+    'm-98x48': (4725, 52.70, 58.82), 'm-98x50': (11825, 28.16, 36.80), 'm-98x66': (599, 26.51, 26.87),
+    'm-98x290': (34780, 40.84, 40.75), 'm-130x2': (1154, 22.54, 33.08), 'm-130x6': (140, 25.52, 28.13),
+    'm-130x16': (1135, 23.69, 31.45), 'm-130x18': (3154, 49.58, 51.83), 'm-130x48': (13361, 25.23, 33.49),
+    'm-130x50': (622, 26.64, 26.41), 'm-130x66': (12110, 29.47, 32.07), 'm-130x290': (152184, 27.56, 29.37),
+    'm-354x2': (520, 28.56, 33.28), 'm-354x6': (6625, 32.45, 35.36), 'm-354x16': (658, 29.79, 30.10),
+    'm-354x18': (4645, 42.59, 38.34), 'm-354x48': (3443, 37.36, 35.24), 'm-354x50': (15852, 27.57, 31.09),
+    'm-354x66': (110313, 29.45, 31.06), 'm-354x290': (43445, 57.17, 53.78),
 }
 # Table A-1: level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxVmvR, MaxMvsPer2Mb (0: none); and Table A-3's MaxSubMbRectSize, 576
 # up to level 3, none after
@@ -2335,7 +2373,7 @@ def load_port():
 #   * the same pictures coded at those QPs, with no target, give the same bytes: nothing of an attempt given up is left in
 #     the stream (a stream with a bare picture has no such twin);
 #   * the level's limits on bits hold, by hrd_rules: the spec's times in exact fractions, not the encoder's bucket;
-#   * H264ENC_RC_CBR's buffer never runs dry, but at a key frame at the highest QP and the bare pictures that pay for it; H264ENC_RC_CQ codes nothing below its floor; no QP leaves the range;
+#   * H264ENC_RC_CBR's buffer never runs dry, but at a key frame at the range's top and the bare pictures that pay for it; H264ENC_RC_CQ codes nothing below its floor; no QP leaves the range;
 #   * the target is met within the case's own limit, or, where the case says it is out of reach, the QP says so;
 #   * the case does what it is there for (`want`: recode, bare, grey, a scene of each).
 # ( name, source, w, h, frames, qp, decide, more, want as an enc case's, how far the bits may be from the target in %, what
@@ -2352,16 +2390,29 @@ RATE_CASES = [
     ('r-vbr-intra', 'cut:HCBP2_HHI_A 0 80 48', 176, 144, 30, 26, 7, '10 1 1 0 0 0 0 0 0 1 500000 0 0 0 51 1', '4', 2.0, ''),
     ('r-vbr-range', 'cut:CVWP1_TOSHIBA_E 30 32 32', 96, 80, 40, 26, 255, '30 1 1 0 0 0 0 0 0 1 60000 0 0 20 34 1', 'P', None, 'top'),
     ('r-vbr-plenty', TEST2, 96, 80, 40, 26, 255, '30 1 1 0 0 0 0 0 0 1 1900000 0 0 12 51 1', 'P', None, 'bottom'),
-    ('r-cbr', 'cut:CI1_FT_B 0 96 64', 176, 144, 90, 26, 255, '30 1 1 0 0 0 0 0 0 2 150000 0 0 0 51 1', 'P', 1.0, ''),
+    # (untold, so that its plan is the buffer's length and its stream none of VBR's)
+    ('r-cbr', 'cut:CI1_FT_B 0 96 64', 176, 144, 90, 26, 255, '30 1 1 0 0 0 0 0 0 2 150000 1500 1000 0 51 0', 'P', 12.0, ''),
+    # (key frames the buffer cannot hold: coded again up to the range's top, and there kept)
+    ('r-cbr-key', 'scenes', 176, 144, 60, 26, 255, '30 1 1 0 0 12 0 0 0 2 300000 250 200 0 51 1', 'P', None, 'recode keycode'),
+    ('r-cbr-key-top', 'scenes', 176, 144, 60, 26, 255, '30 1 1 0 0 12 0 0 0 2 150000 250 200 0 40 1', 'P', None, 'recode keylate'),
     ('r-cbr-scenes', 'scenes', 176, 144, 90, 26, 255, '30 1 1 0 0 0 0 0 0 2 300000 250 200 0 51 1', 'P', 8.0, 'recode'),
     ('r-cbr-starved', 'scenes', 176, 144, 60, 26, 255, '30 1 1 0 0 0 0 0 0 2 9000 500 500 0 51 0', 'P', None, 'recode bare top'),
     ('r-cbr-keyint', 'cut:CVWP1_TOSHIBA_E 0 96 64', 176, 144, 90, 26, 255, '25 1 1 0 0 25 0 0 0 2 500000 1000 500 0 51 0', 'P', 8.0, ''),
+    # (a tenth of a second: learning a recoded picture's own size, this one stuck at a fifth of its target, 0.9.7's review)
+    ('r-cbr-short', 'cut:CVWP1_TOSHIBA_E 0 96 64', 96, 80, 60, 26, 255, '30 1 1 0 0 0 0 0 0 2 64000 100 100 0 51 0', 'P', 8.0, ''),
     ('r-cq', 'cut:CI1_FT_B 0 96 64', 176, 144, 60, 30, 255, '30 1 1 0 0 0 0 0 0 3 2000000 0 0 0 51 1', 'P', None, 'floor'),
     ('r-cq-bound', 'cut:HCBP2_HHI_A 0 80 48', 176, 144, 60, 24, 255, '30 1 1 0 0 0 0 0 0 3 200000 0 0 0 51 1', 'P', 2.0, ''),
     # the level's limits: noise at level 1's MaxBR, P pictures and all intra; a burst of it after flat pictures, whose
     # unspent bits the plan would give it, past MinCR's limit at 60 pictures a second
-    ('r-level1-noise', NOISE, 176, 144, 40, 26, 255, '15 1 1 0 0 0 0 0 0 1 64000 0 0 0 40 1', '', None, 'recode bare'),
+    ('r-level1-noise', NOISE, 176, 144, 40, 26, 255, '15 1 1 0 0 0 0 0 0 1 64000 0 0 0 40 1', '', None, 'recode past'),
+    # (in the other two modes as well)
+    ('r-level1-cq', NOISE, 176, 144, 40, 20, 255, '15 1 1 0 0 0 0 0 0 3 64000 0 0 0 40 1', '', None, 'recode past'),
+    ('r-level1-cbr', NOISE, 176, 144, 40, 20, 255, '15 1 1 0 0 0 0 0 0 2 64000 0 0 0 40 1', '', None, 'recode past'),
+    # (the first access unit's own limit, A.3.1 c)
+    ('r-level1-first', NOISE, 80, 64, 20, 26, 255, '15 1 1 0 0 0 0 0 0 1 64000 0 0 0 20 1', '', None, 'recode'),
     ('r-level1-grey', NOISE, 176, 144, 40, 26, 7, '15 1 1 0 0 0 0 0 0 1 64000 0 0 0 51 1', '', None, 'recode bare'),
+    # (bare key frames of 400 bits, most of them parameter sets, where item i's share is 387 and item j's 465)
+    ('r-level1-tight', NOISE, 48, 48, 300, 26, 7, '165 1 1 0 0 0 0 0 0 1 300 0 0 0 51 1', '', None, 'bare'),
     ('r-level31-burst', 'burst:1 40', 640, 240, 46, 26, 255, '60 1 1 0 0 0 0 0 0 1 13000000 0 0 0 51 1', '', None, 'recode mincr'),
 ]
 
@@ -2376,7 +2427,32 @@ def load_rate_port():
     return PORTS['rc_ref']
 
 
+def rate_port_case(name):
+    """rc_ref.py --h264: Table A-1 as the spec's text prints it, the model from its curves; and the answers it prints are the
+    ones tests/h264_rate.tcyr asserts."""
+    if not ONLY.search(name):
+        return None
+    r = subprocess.run([sys.executable, '-P', os.path.join(ROOT, 'scripts', 'refs', 'rc_ref.py'), '--h264'], capture_output=True,
+                       text=True, timeout=300)
+    if r.returncode != 0:
+        return ('rate', name, 'REGRESSED', 'rc_ref.py --h264 exits %d: %s' % (r.returncode, r.stderr[-200:]))
+    if 'NOT CHECKED' in r.stdout:
+        return ('rate', name, 'SKIPPED', 'no build/h264-spec/h264-202606.txt (Table A-1 is read from the spec)')
+    with open(os.path.join(ROOT, 'tests', 'h264_rate.tcyr')) as f:
+        suite = f.read()
+    lost = [d for d in re.findall(r'digest (\d{4,})', r.stdout) if d not in suite]
+    scales = [m for m in re.findall(r'scales (-?\d+) (-?\d+), off', r.stdout) if '%s, %s,' % m not in suite]
+    if lost or scales:
+        return ('rate', name, 'REGRESSED', 'the suite asserts other answers than the port prints: %s' % (lost + scales))
+    return ('rate', name, 'MATCHED', 'Table A-1 as the spec prints it, the model as its curves give it, the suite\'s answers the port\'s')
+
+
 PORTS = {}
+# What a rate-controlled case's encoder takes from the global allocator once its references have settled (bytes): the working
+# memory of more attempts, or larger ones, than any picture before. Nothing in the cases not named.
+RATE_KEPT = {
+    'r-vbr-scenes': 65552, 'r-cbr-key': 65552, 'r-cbr-scenes': 65552, 'r-level31-burst': 3357208,
+}
 SCENES = (('CI1_FT_B', 96, 64), ('CVWP1_TOSHIBA_E', 96, 64), ('HCBP2_HHI_A', 80, 48))   # three clips and a corner of each
 
 
@@ -2483,7 +2559,7 @@ def hrd_rules(stream, level, mbs, num, den):
 # one macroblock wide or high, every one with settings of its own: which decisions, how many references, key frames at an
 # interval or forced, the QP and its step, the loop filter, the frame rate, and in every fourth rate control in one of its
 # modes. The draws are fixed by the seed; each setting meets every width and every height. A case is judged as enc's and
-# rate's are, but for a pinned quality.
+# rate's are, its pinned quality too.
 # ---------------------------------------------------------------------------
 MATRIX_W = (2, 4, 14, 16, 18, 30, 32, 34, 62, 98, 130, 354)
 MATRIX_H = (2, 6, 16, 18, 48, 50, 66, 290)
@@ -2497,21 +2573,21 @@ def matrix_cases():
     rng = random.Random(907)
     for i, w in enumerate(MATRIX_W):
         for j, h in enumerate(MATRIX_H):
-            n = i * len(MATRIX_H) + j
             source = MATRIX_SOURCES[(i + j) % 5]
             if source.startswith('cut:') and (w > 352 or h > 288):
                 source = MATRIX_SOURCES[0]
-            decide = (63, 63, 15, 7, 31, 8, 24, 0, 63, 62, 57)[n % 11]
-            frames, refs = 3 + rng.randrange(4), (1, 1, 2, 3, 4, 8)[(i + 2 * j) % 6]
-            keyint, force = (0, 0, 2, 3)[(2 * i + j) % 4], (0, 0, 2)[(i + j) % 3]
-            on, a, b = ((1, 0, 0), (1, 0, 0), (0, 0, 0), (1, 6, 6), (1, -6, -6), (1, 3, -5))[(3 * i + j) % 6]
+            # (steps with no factor in common with a list's length: every entry at every width and at every height)
+            decide = (63, 15, 7, 31, 8, 24, 0, 62)[(3 * i + j) % 8]
+            frames, refs = 3 + rng.randrange(4), (1, 2, 3, 4, 8, 1)[(i + 5 * j) % 6]
+            keyint, force = (0, 0, 2, 3)[(i + 3 * j) % 4], (0, 0, 2)[(i + j) % 3]
+            on, a, b = ((1, 0, 0), (1, 0, 0), (0, 0, 0), (1, 6, 6), (1, -6, -6), (1, 3, -5))[(5 * i + j) % 6]
             num, den = ((0, 1), (25, 1), (30000, 1001), (60, 1), (120, 1), (240, 1), (1, 5))[(i + 3 * j) % 7]
             qp, step = rng.randrange(52), (0, 0, 5, 11)[rng.randrange(4)]
             opts = [num, den, on, a, b, keyint, force if force < frames else 0, refs, step]
             name = 'm-%dx%d' % (w, h)
-            if (i + j) % 4 == 3 and num:
+            if (i + j) % 4 == 3:
                 # a target of between a fiftieth and three bits a sample
-                bps = max(300, int(w * h * num / den * math.exp(rng.uniform(math.log(0.02), math.log(3)))))
+                bps = max(300, int(w * h * (num or 30) / den * math.exp(rng.uniform(math.log(0.02), math.log(3)))))
                 mode = (RC_VBR, RC_CBR, RC_CQ)[rng.randrange(3)]
                 opts[8] = opts[6] = 0
                 opts += [mode, bps] + ([rng.choice((100, 500, 3000))] * 2 if mode == RC_CBR else [0, 0]) + [0, 51, rng.randrange(2)]
@@ -2519,6 +2595,16 @@ def matrix_cases():
             else:
                 out.append((enc_case, ((name, source, w, h, frames, qp, decide, ' '.join(map(str, opts)), ''),)))
     return out
+
+
+def over_level(stream, level, mbs, num, den):
+    """How many access units take more than the level allows, as the encoder counts them (src/h264_rate.cyr)."""
+    lim, n = load_rate_port().H264Limits(level, mbs, num, den), 0
+    for whole, vcl, _, key in access_units(stream):
+        over = whole - vcl - (24 if key else 32)        # its parameter sets', their start codes with them
+        n += whole > lim.room(over)
+        lim.take(whole, over)
+    return n
 
 
 def rate_case(c):
@@ -2531,6 +2617,8 @@ def rate_case(c):
         port = load_rate_port()
         opts = [int(x) for x in more.split()]
         num, den, _, _, _, keyint, _, _, _, mode, bps, buf_ms, init_ms, qmin, qmax, left = opts
+        if num == 0:
+            num = 30   # (no rate given: 30 a second, den 1)
         aus = access_units(stream)
         bits = [au[0] for au in aus]
         if len(aus) != frames or [k for k, au in enumerate(aus) if au[3]] != keys:
@@ -2541,25 +2629,28 @@ def rate_case(c):
         gave, bares = {}, {int(k) for k in re.findall(r'^RC bare pic=(\d+)$', said, re.M)}
         for k, q, b in re.findall(r'^RC recode pic=(\d+) qp=(\d+) bits=(\d+)$', said, re.M):
             gave.setdefault(int(k), []).append((int(q), int(b)))
+        if not set(gave) | bares <= set(range(frames)):
+            return [], 'the driver tells of pictures the clip does not have: %s' % sorted((set(gave) | bares) - set(range(frames))), ''
         buf = (buf_ms, init_ms) if buf_ms else (6000, 4000)
         ctl = port.H264Controller(w, h, bps, num, den, qmin, qmax, left=frames if left else 0,
                                   mode={RC_VBR: port.VBR, RC_CBR: port.CBR, RC_CQ: port.CQ}[mode], buf_ms=buf[0], init_ms=buf[1],
                                   floor=qp, keyint=keyint if decide & 8 else 1)
         lim = port.H264Limits(idc, ((w + 15) // 16) * ((h + 15) // 16), num, den)
-        qps, why = port.h264_replay(ctl, lim, bits, [au[3] for au in aus], tuple(map(int, trial[0])), gave, bares)
+        qps, why = port.h264_replay(ctl, lim, bits, [au[0] - au[1] - (24 if au[3] else 32) for au in aus], [au[3] for au in aus], tuple(map(int, trial[0])), gave, bares)
         if why:
             return qps, 'the controller replayed: ' + why, ''
         if over:
             return qps, '%d pictures over the level with a target set' % over, ''
-        # (a key frame over the level may take QP 51 whatever the range)
-        out = [(k, q) for k, q in enumerate(qps) if not qmin <= q <= qmax and not (q == 51 and k in keys)]
+        # (past the range only a picture that its top did not make fit)
+        out = [(k, q) for k, q in enumerate(qps) if q < qmin or (q > qmax and qmax not in [g[0] for g in gave.get(k, [])])]
         if out or (mode == RC_CQ and min(qps) < min(qp, qmax)):
             return qps, 'QPs outside what they may be: %s, the least %d' % (out[:5], min(qps)), ''
-        lowest = None
+        lowest, late = None, []
         if mode == RC_CBR:
             full, size = bps * buf[1] // 1000, bps * buf[0] // 1000
             for k, b in enumerate(bits):
                 lowest = full - b if lowest is None else min(lowest, full - b)
+                late += [(k, b, full)] if b > full else []
                 # (but by a key frame no QP makes small enough, and a bare picture while the channel makes that up)
                 if b > full and not (k in keys and qps[k] == qmax) and k not in bares:
                     return qps, 'picture %d takes %d bits of the %d in the buffer' % (k, b, full), ''
@@ -2567,27 +2658,47 @@ def rate_case(c):
         miss = 100.0 * (sum(bits) * num / den / frames / bps - 1)
         if most is not None and abs(miss) > most:
             return qps, '%.2f%% off the target of %d bits a second' % (miss, bps), ''
-        happened = {'recode': bool(gave), 'bare': bool(bares), 'top': max(qps) == qmax, 'bottom': min(qps) == qmin,
+        happened = {'recode': bool(gave), 'bare': bool(bares), 'top': max(qps) == qmax, 'past': max(qps) > qmax,
+                    'keycode': any(k in gave for k in keys),
+                    'keylate': any(qps[k] == qmax and b > r for k, b, r in late if k in keys), 'bottom': min(qps) == qmin,
                     'floor': qps.count(qp) > frames // 2 and miss < 0,
-                    'mincr': any(b > 0.9 * lim.next and lim.next < lim.cpb for b in [x for g in gave.values() for _, x in g])}
+                    'mincr': any(b > 0.9 * lim.next and lim.next < lim.size[0] for b in [x for g in gave.values() for _, x in g])}
         for what in must.split():
             if not happened[what]:
                 return qps, 'nothing of what the case exists for (%s): given up %s, bare %s, QPs %s' % (
                     what, gave, sorted(bares), qps), ''
-        if not bares:
-            # the same pictures at the same QPs, no target but the level it asks for
+        # The same pictures at the same QPs, no target but the level it asks for, are the same bytes, up to the first bare
+        # one. And what no stream shows is measured, not believed: the trial, and attempts given up (the first and last
+        # picture's that have any, and four between), each coded for itself behind the pictures kept before it.
+        whole = min(bares, default=frames)
+        rec = os.path.join(wd, 'build', 'h264-enc-recon.yuv')
+        os.rename(rec, rec + '.kept')
+
+        def coded(at):
             with open(os.path.join(wd, 'build', 'h264-enc.qps'), 'wb') as f:
-                f.write(bytes(qps))
+                f.write(bytes(at))
             with open(os.path.join(wd, 'build', 'h264-enc.cfg'), 'w') as f:
-                f.write('%d %d %d -2 %d %s\n' % (w, h, frames, decide, ' '.join(map(str, opts[:9] + [0, bps]))))
-            rec = os.path.join(wd, 'build', 'h264-enc-recon.yuv')
-            os.rename(rec, rec + '.kept')
+                f.write('%d %d %d -2 %d %s\n' % (w, h, len(at), decide, ' '.join(map(str, opts[:9] + [0, bps]))))
+            with open(os.path.join(wd, 'build', 'h264-enc.yuv'), 'wb') as f:
+                f.write(src[:len(at) * (w * h * 3 // 2)])
             r = subprocess.run([ENC_PROG], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
             with open(os.path.join(wd, 'build', 'h264-enc.264'), 'rb') as f:
-                same = r.returncode == 0 and f.read() == stream
+                return f.read() if r.returncode == 0 else b''
+        try:
+            kept = sum(bits[:whole]) // 8
+            if whole and coded(qps[:whole]) != stream[:kept]:
+                return qps, 'coded at the same QPs with no target the stream is another', ''
+            given = [(k, q, b) for k in sorted(gave) if k <= whole for q, b in gave[k]]
+            given = [given[i * (len(given) - 1) // 5] for i in range(6)] if len(given) > 6 else given
+            for k, q, b in [(0, *map(int, trial[0]))] + given:
+                got = access_units(coded(qps[:k] + [q]))
+                if len(got) != k + 1 or got[k][0] != b:
+                    return qps, 'picture %d coded at %d takes %d bits, not the %d the driver tells' % (
+                        k, q, got[k][0] if len(got) > k else -1, b), ''
+        finally:
+            with open(os.path.join(wd, 'build', 'h264-enc.yuv'), 'wb') as f:
+                f.write(src)
             os.rename(rec + '.kept', rec)
-            if not same:
-                return qps, 'coded at the same QPs with no target the stream is another (exit %d)' % r.returncode, ''
         return qps, None, '%+.2f%% off %d kb/s, QP %d..%d, %d given up, %d bare%s; ' % (
             miss, bps // 1000, min(qps), max(qps), sum(map(len, gave.values())), len(bares),
             '' if lowest is None else ', the buffer at %d bits at least' % lowest)
@@ -2598,12 +2709,13 @@ def rate_case(c):
 # an encoder that took a megabyte a picture and kept it would run out, whatever it said of itself (0.9.5's review: the
 # driver's own count, kept=, was believed). Where a pin is too small for a sound change, the case says the encoder fails.
 ENC_MEMORY = {
-    'e-every-qp': 18.9, 'e-p-every-qp': 18.9, 'e-p-flat': 19.0, 'e-p-keyint': 18.8, 'e-p-long': 19.1,
-    'e-p-refs4-keyint': 18.9, 'e-p-refs8-force4': 19.3, 'e-p-refs8-keyint3': 19.3, 'e-p-cycle': 18.8,
-    'r-vbr-foreman': 17.8, 'r-vbr-mobile': 17.8, 'r-vbr-untold': 15.4, 'r-vbr-scenes': 17.8, 'r-vbr-keyint': 17.8,
-    'r-vbr-refs3': 20.6, 'r-vbr-intra': 20.0, 'r-vbr-range': 20.7, 'r-vbr-plenty': 20.7, 'r-cbr': 17.8,
-    'r-cbr-scenes': 17.8, 'r-cbr-starved': 18.9, 'r-cbr-keyint': 17.8, 'r-cq': 18.9, 'r-cq-bound': 18.9,
-    'r-level1-noise': 19.6, 'r-level1-grey': 19.6, 'r-level31-burst': 27.3,
+    'r-cbr-short': 20.4, 'r-level1-tight': 20.1, 'e-every-qp': 18.9, 'e-p-every-qp': 18.9, 'e-p-flat': 19.0,
+    'e-p-keyint': 18.8, 'e-p-long': 19.1, 'e-p-refs4-keyint': 18.9, 'e-p-refs8-force4': 19.3,
+    'e-p-refs8-keyint3': 19.3, 'e-p-cycle': 18.8, 'r-vbr-foreman': 17.8, 'r-vbr-mobile': 17.8, 'r-vbr-untold': 15.4,
+    'r-vbr-scenes': 17.8, 'r-vbr-keyint': 17.8, 'r-vbr-refs3': 20.6, 'r-vbr-intra': 20.0, 'r-vbr-range': 20.7,
+    'r-vbr-plenty': 20.7, 'r-cbr': 17.8, 'r-cbr-scenes': 17.8, 'r-cbr-starved': 18.9, 'r-cbr-keyint': 17.8,
+    'r-cq': 18.9, 'r-cq-bound': 18.9, 'r-level1-noise': 19.6, 'r-level1-grey': 19.6, 'r-level31-burst': 27.3,
+    'r-cbr-key': 18.9, 'r-cbr-key-top': 18.9, 'r-level1-cq': 19.6, 'r-level1-cbr': 19.6, 'r-level1-first': 21.0,
 }
 
 
@@ -2743,9 +2855,12 @@ def enc_case(c, rated=None):
         if nkeys != len(keys):
             return (sec, name, 'REGRESSED', 'the encoder says %d key frames, of %s' % (nkeys, keys))
         # the level's limits on bits (A.3.1 c, d, i, j): a fixed QP does not promise them, and says when it breaks them
+        # (and its count is the one its own stream gives)
         wrong = hrd_rules(stream, idc, ((w + 15) // 16) * ((h + 15) // 16), num or 30, den)
-        if idc != max(told['level_idc']) or (wrong and over == 0):
-            return (sec, name, 'REGRESSED', 'level %d, %d pictures over it by the encoder\'s count: %s' % (idc, over, wrong))
+        count = over_level(stream, idc, ((w + 15) // 16) * ((h + 15) // 16), num or 30, den)
+        if idc != max(told['level_idc']) or (wrong and over == 0) or over != count:
+            return (sec, name, 'REGRESSED', 'level %d, %d pictures over it by the encoder\'s count, %d by the stream: %s' % (
+                idc, over, count, wrong))
         qps = [((qp + k * step) if qp >= 0 else k) % 52 for k in range(frames)]
         note = ''
         if rated:
@@ -2790,14 +2905,14 @@ def enc_case(c, rated=None):
         if err != [sse_y, sse_u, sse_v]:
             return (sec, name, 'REGRESSED', 'the encoder says its squared errors are %s; they are %s' % (
                 [sse_y, sse_u, sse_v], err))
-        if name not in ENC_QUALITY and sec != 'matrix':
+        if name not in ENC_QUALITY:
             return (sec, name, 'REGRESSED', 'cannot judge: no pinned quality (%d bytes, %.2f dB, %.2f dB)' % (
                 nbytes, psnr, cpsnr))
-        pb, py, pc = ENC_QUALITY.get(name, (nbytes, psnr, cpsnr))   # (the matrix asks for no quality)
+        pb, py, pc = ENC_QUALITY[name]
         if nbytes > pb * 1.03 or psnr < py - 0.2 or cpsnr < pc - 0.2:
             return (sec, name, 'REGRESSED', '%d bytes, luma %.2f dB, chroma %.2f dB; it was %d, %.2f, %.2f' % (
                 nbytes, psnr, cpsnr, pb, py, pc))
-        if kept != 0 and qp >= 0 and told_more[8] == 0 and not rated:
+        if (kept != 0 and qp >= 0 and told_more[8] == 0 and not rated) or (rated and kept > RATE_KEPT.get(name, 0)):
             return (sec, name, 'REGRESSED', '%d bytes taken from the global allocator once it should have settled' % kept)
         return (sec, name, 'MATCHED', note + '%d frames, %d bytes, %.2f dB, chroma %.2f; i16 %d i4 %d pcm %d%s: %s the '
                 'reconstruction' % (frames, nbytes, psnr, cpsnr, n16, n4, npcm,
@@ -3189,7 +3304,7 @@ def run_job(i):
         return fn(*args)
     except Exception as ex:   # noqa: BLE001 — the harness reports, never hides, a broken case
         name = args[0] if isinstance(args[0], str) else args[0].name if hasattr(args[0], 'name') else args[0][0]
-        sec = {enc_case: 'enc', rate_case: 'rate', port_case: 'enc', bd_case: 'bd', gen_case: 'gen', invalid_case: 'invalid'}.get(fn) or args[1]
+        sec = {enc_case: 'enc', rate_case: 'rate', rate_port_case: 'rate', port_case: 'enc', bd_case: 'bd', gen_case: 'gen', invalid_case: 'invalid'}.get(fn) or args[1]
         sec = 'matrix' if name.startswith('m-') else sec
         return (sec, name, 'REGRESSED', 'cannot judge: %s: %s' % (type(ex).__name__, ex))
 
@@ -3220,7 +3335,7 @@ def main():
     if 'bd' in SECTIONS:
         jobs += [(bd_case, c) for c in BD_CASES]   # (first: the longest cases)
     if 'rate' in SECTIONS:
-        jobs += [(rate_case, (c,)) for c in RATE_CASES]
+        jobs += [(rate_case, (c,)) for c in RATE_CASES] + [(rate_port_case, ('r-port',))]
     if 'matrix' in SECTIONS:
         jobs += matrix_cases()
     if 'enc' in SECTIONS:
