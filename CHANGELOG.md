@@ -14,14 +14,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   version 1 are what HM reads: every bin with the arithmetic decoder's range before and after it, every level, mode, QP and
   PCM sample. What comes out stands in records a CTU at a time, for 0.10.2 to make pictures of. No picture is decoded yet.
 - What no encoder writes is `H265_ERR_BAD_DATA` (57): a level or QP outside its range, a bit that is to be another, data
-  behind a segment's end, a slice that leaves its row of CTBs under wavefronts, a segment that does not follow the one
-  before it.
+  behind a segment's end, a slice that leaves its row of CTBs under wavefronts or its tile (6.3.1), a segment that does
+  not follow the one before it.
+- **Two fresh reviews of that** found no conforming slice read wrongly (5,600 streams of one reviewer's own, x265's, the
+  whole suite), no crash and no hang from a stream's bytes, and these, all repaired, each with a test: a stream of growing
+  pictures took memory without bound, 1.74 GB for 2,501 bytes (57 MB now: ADR 0002's rule); a CTU that ends in an error
+  counted as read; data cut short could be called wrong instead; a segment that failed kept a good one behind it out; and
+  a slice that breaks the tiles' rule (6.3.1) was read.
 - `make conformance-h265` has two sections more: `data`, the above over the 147 streams, and `random`, 400 random streams
   of small pictures with what those do not have (tiles and wavefronts at once, levels at both ends of 16 bits, and more).
 - `scripts/refs/h265_data_ref.py`: a port of 7.3.8, 7.4.9 and 9.3 written from the standard's text, its tables read out of
   it, which reads slice data and, over an encoder (9.3.5), writes it at random. HM confirms it on every I slice of the
-  suite, 180 million words, and on every stream it writes. The suites' known answers are its.
-- `tests/h265_data.fcyr` fuzzes the slice data of 210 small whole pictures; `tests/h265.fcyr` reads the I slices of its streams too.
+  suite, 188 million words, and on every stream it writes. The suites' known answers are its.
+- `tests/h265_data.fcyr` fuzzes the slice data of 203 small whole pictures; `tests/h265.fcyr` reads the I slices of its streams too.
 
 ## [0.10.0] - 2026-12-28
 

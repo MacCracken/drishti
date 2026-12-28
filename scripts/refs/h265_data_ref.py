@@ -546,12 +546,23 @@ class Picture:
             tile_first = ts == 0 or self.tile[ts] != self.tile[ts - 1]
             row_first = x == 0 or self.tile[ts] != self.tile[self.rs_to_ts[rs - 1]]
             if first:
-                mid = not row_first
+                mid, inside, crossed = not row_first, not tile_first, False
                 self.mid = self.mid if dependent else mid
+                self.inside = self.inside if dependent else inside
+                self.had = (self.had[0] or mid, self.had[1] or inside) if dependent else (False, False)
+                cols = self.pps.get('num_tile_columns_minus1') + 1
+                self.saw('start tile', min(self.tile[ts] % cols, 3), min(self.tile[ts] // cols, 3))
+            elif tile_first:   # 6.3.1
+                if self.inside or inside:
+                    raise Bad('a %s goes on into another tile' % ('slice' if self.inside else 'segment'))
+                crossed = True
             if self.sync and row_first and self.mid:   # 7.4.3.3.1
                 raise Bad('a slice goes on into another row of CTBs')
             if self.sync and row_first and mid:
                 raise Bad('a segment goes on into another row of CTBs')
+            if not first:   # what goes on behind a dependent segment that began inside a row, or a tile
+                self.saw('goes on', bool(self.sync and row_first), tile_first, self.had)
+            self.saw('over tiles', bool(dependent), tile_first, first, self.tile[self.rs_to_ts[slice_addr]] != self.tile[ts])
             if first or tile_first or (self.sync and row_first):   # 9.3.1, 9.3.2.1
                 right = x + 1 < self.wc and self.tile[self.rs_to_ts[rs + 1]] == self.tile[ts]
                 self.saw('start', first, bool(dependent), tile_first, bool(self.sync and row_first), right, slice_qp < 0, slice_qp > 30)
@@ -581,6 +592,8 @@ class Picture:
             end = c.terminate(int(ts + 1 == stop) if stop else None)
             ts += 1
             if end:
+                if crossed and ts < len(self.ts_to_rs) and self.tile[ts] == self.tile[ts - 1]:   # 6.3.1
+                    raise Bad('a segment ends inside a tile it did not begin in')
                 self.saw('end', self.at_bit(c), bool(self.pps.get('dependent_slice_segments_enabled_flag')))
                 break
             if ts >= len(self.ts_to_rs):
@@ -1301,7 +1314,8 @@ def draw_segments(r, pic):
     n = len(pic.ts_to_rs)
     dep_ok = pic.pps.get('dependent_slice_segments_enabled_flag')
     tile_starts = [ts for ts in range(n) if ts == 0 or pic.tile[ts] != pic.tile[ts - 1]]
-    whole = r.random() < 0.4
+    how = r.random()   # below 0.3: segments of whole tiles; below 0.6: slices of whole tiles, dependent segments within them
+    whole, within = how < 0.3, 0.3 <= how < 0.6 and dep_ok
     odds = r.choice((0, 0.05, 0.2, 0.6))
     out = []
     row_from = slice_from = None   # a segment, or a slice, that began inside a row
@@ -1312,6 +1326,8 @@ def draw_segments(r, pic):
         cut, own = ts == 0 or r.random() < odds, not dep_ok or r.random() < 0.5 or ts == 0
         if whole and len(tile_starts) > 1:
             cut = ts == 0 or (start and r.random() < 0.5)
+        elif within and len(tile_starts) > 1:
+            cut, own = cut or start, ts == 0 or (start and r.random() < 0.4)
         elif start and len(tile_starts) > 1:
             cut, own = True, True
         if pic.sync and row:
@@ -1556,6 +1572,8 @@ def contexts():
 FAULTS = {'delta low': r'CuQpDeltaVal -27', 'delta high': r'CuQpDeltaVal 26', 'delta low, 10 bits': r'CuQpDeltaVal -33',
           'delta high, 10 bits': r'CuQpDeltaVal 32', 'delta far': r'CuQpDeltaVal -?1000', 'level high': r'TransCoeffLevel 32768',
           'level low': r'TransCoeffLevel -32769', 'level far': r'TransCoeffLevel', 'pcm alignment': r'alignment',
+          'tile of a slice': r'a slice goes on into another tile', 'tile of a segment': r'a segment goes on into another tile',
+          'end in a tile': r'a segment ends inside a tile',
           'subset': r'end_of_subset_one_bit', 'no end': r'no end', 'row of a segment': r'a segment', 'row of a slice': r'a slice'}
 
 
@@ -1574,12 +1592,21 @@ def faulty():
                 continue
             if row != bool(pic.sync) and (row or fault == 'no end') or (fault == 'row of a segment' and not sets[2].get('dependent_slice_segments_enabled_flag')):
                 continue
+            tile, n = fault.startswith('tile'), len(pic.ts_to_rs)
+            stop, tiled = n, len(set(pic.tile)) > 1
+            if (tile or fault == 'end in a tile') and (not tiled or pic.sync):
+                continue
+            if tile and (pic.tile[0] != pic.tile[1] or (fault.endswith('segment') and not sets[2].get('dependent_slice_segments_enabled_flag'))):
+                continue
+            if fault == 'end in a tile':   # behind the first CTB of the second tile, which has more
+                stop = pic.tile.index(1) + 1
+                if stop == n or pic.tile[stop] != 1:
+                    continue
             c = Writer(tables, r, {'pcm_flag': 0.5})
-            n = len(pic.ts_to_rs)
-            start = 1 if row and pic.wc > 1 else 0
+            start = 1 if (row and pic.wc > 1) or tile else 0
             pic.slice_addr[0] = 0
             before = None
-            if fault == 'row of a segment':   # a dependent one, behind a first of one CTU
+            if fault in ('row of a segment', 'tile of a segment'):   # a dependent one, behind a first of one CTU
                 before = Writer(tables, r, {'pcm_flag': 0.5})
                 try:
                     pic.segment(before, 0, 0, 0, 26, 0, 0, stop=1)
@@ -1590,10 +1617,10 @@ def faulty():
                 continue
             head = pic.ts_to_rs[start], 0 if before else pic.ts_to_rs[start], int(bool(before)), 26, 0, 0
             try:
-                pic.segment(c, *head, stop=n + 1 if fault == 'no end' else n)
+                pic.segment(c, *head, stop=n + 1 if fault == 'no end' else stop)
             except Bad:   # (as the Reader will)
                 pass
-            for _ in range(24):   # (what a decoder that saw nothing would go on with)
+            for _ in range(0 if fault == 'end in a tile' else 24):   # (what a decoder that saw nothing would go on with)
                 c.bypass('coeff_sign_flag')
             data = c.data()
             try:

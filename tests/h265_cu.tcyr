@@ -99,12 +99,12 @@ fn test_damage(): i64 {
             var exact = dr_alloc(n);   # (the guard stands behind its last byte)
             dr_copy(exact, R_Rbsp, n);
             var e = data_again(exact, n, &ok);
-            if ((e != DR_ERR_TRUNCATED) && (e != H265_ERR_BAD_DATA)) { bad = bad + 1; }
+            if (e != DR_ERR_TRUNCATED) { bad = bad + 1; }   # (never what the zeros behind the end say)
             if (h265_sd_ctu(R_Sd) != e) { bad = bad + 1; }   # (and it stays)
             cuts = cuts + 1;
             n = n + 1;
         }
-        assert_eq(bad, 0, "data cut short are refused, wherever");
+        assert_eq(bad, 0, "data cut short are DR_ERR_TRUNCATED, wherever");
         # every bit turned, one at a time: whatever the data say then, the records are sound and the end is one of these
         bad = 0;
         n = from * 8;
@@ -241,6 +241,32 @@ fn test_faulty(): i64 {
     hx_add("67fff13d46e8fbffeafeafffd5fc0bcbbbfcb3b3316c9fa34204385ceffe13d1d4424b13ebfdaddd5cfffdafe2435163a4e4");
     hx_add("3d05e47941c1ebbf23452c8cfd5c3d38a8e400294c341b2b0e69a0572f0b0e43c65431fafe84281200");
     bad_data(0, 0, 0, "pcm alignment");
+    # tile of a slice: seed 101, a slice goes on into another tile
+    hx_add("01040800000090000000000078a0883137f54b0920");
+    bad_sps();
+    hx_add("e060ecc6982a2048");
+    bad_pps();
+    hx_add("5cc5e31ce48e33d3cf8050f9be");
+    bad_data(1, 1, 0, "tile of a slice");
+    # tile of a segment: seed 293, a segment goes on into another tile
+    hx_add("01040800000090000000000078a0421937faf171d240");
+    bad_sps();
+    hx_add("e160e6c28180954480");
+    bad_pps();
+    hx_add("c2e05e77b012f0fc170470460dff43a5af8f5f11654088b77f6096beef34e95a231aa091253f1ba0a3b793d856f50c701039");
+    hx_add("d843a0d22e31d64f06784f0d607602a36f6bd95b4c0cf20c5fef18b7ae12e3f85849f462d0df4444637df1d613c1f75c808e");
+    hx_add("fff84f663fe0dc2eb89fea90a9b06cf35afec5b0ea7e2409d74f04b6e6c59c728825e7de9d4fb0eabbc20fbbb0c5ced78692");
+    hx_add("575d71bf9c09e018e3945f9af2d5292d4dc4b3a71aecf3da882a8b03ea2611a5fa7bf4fefe80");
+    bad_before();
+    hx_add("39999ebb665ca0a4d27fe7de60fe0c01578d927c");
+    bad_data(2, 0, 1, "tile of a segment");
+    # end in a tile: seed 229, a segment ends inside a tile it did not begin in
+    hx_add("01040800000090000000000078a062117f54a8409704");
+    bad_sps();
+    hx_add("e178383212e120");
+    bad_pps();
+    hx_add("d7ea0b684132bfffefbe94bffff41ee6c09f12cf2d0bcd1f9f794da0d352b71af5ffe2f1e41affffeffebf83f17f2523cd80");
+    bad_data(0, 0, 0, "end in a tile");
     # subset: seed 197, end_of_subset_one_bit
     hx_add("01040800000090000000000078a088297fabca48");
     bad_sps();
@@ -313,6 +339,16 @@ fn test_segments(): i64 {
     assert_eq(again(Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "a segment sent twice begins inside what was read");
     assert_eq(load64(d + H265SD_DONE), done, "and nothing of it is");
     assert_eq(h265_sd_ctu(d), H265_ERR_BAD_DATA, "nor when asked again");
+    # one that fails does not keep a good one out, wherever it had got to: the second with a byte too many, then as it
+    # is
+    assert_eq(run_stream(1), DR_OK, "the picture again, up to the second's data");
+    var many = alloc(Hold_N + 1);
+    dr_copy(many, Hold_Rb, Hold_N);
+    store8(many + Hold_N, 1);
+    assert_eq(again(Hold, many, Hold_N + 1), H265_ERR_BAD_DATA, "the second with a byte too many");
+    assert_eq(load64(d + H265SD_NEXT), before, "the next may begin where it began");
+    assert_eq(again(Hold, Hold_Rb, Hold_N), DR_OK, "and the second as it was sent does");
+    assert_eq(load64(d + H265SD_DONE), done, "no CTB counted twice");
     # the first one lost: a slice of its own is read, and the count says that not all is there
     assert_eq(run_stream(0), DR_OK, "the same up to the first");
     var first = R_Prev;
@@ -352,14 +388,24 @@ fn test_segments(): i64 {
     assert(none, "with no CTB in any slice");
     R_Len = 0;
     # two segments, the second dependent
-    # (seed 291)
+    # (seed 77)
     hx_add("0000000140010c01ffff040800000300900000030000030078f02400000001420101040800000300900000030000030078a0");
-    hx_add("42113fd6b092000000014401e1731a385090000000012601af8098e3558aa2922b3f436c2d480000000126013ea59b67308b");
-    hx_add("9960");
+    hx_add("c86497eae82480000000014401e160b7a1430409000000012601ac0950fe290e13e68dca4ffa80c9dc8d174ed51afdb559d7");
+    hx_add("64e0f5ecbf963b27efe4e61da7fff73e8e3ede4815e712ab7a6876032ff665a4688851800000000126013e7484cbba");
     assert_eq(run_stream(1), DR_OK, "a picture of several segments, up to the second's data");
     hold();
     assert_eq(load64(Hold + H265SH_DEPENDENT), 1, "which is dependent");
+    before = load64(d + H265SD_DONE);
+    assert_eq(load64(R_Act + H265ACT_COLS) * load64(R_Act + H265ACT_ROWS), 1, "(one tile: addresses are places)");
     assert_eq(again(Hold, Hold_Rb, Hold_N), DR_OK, "it is read behind the first");
+    # one left alone in the middle: nothing depends on where it had got to
+    assert_eq(run_stream(0), DR_OK, "the same up to the first");
+    assert_eq(h265_sd_begin(d, R_Act, R_Prev, R_Rbsp, R_Size), DR_OK, "the first begins");
+    assert_eq(h265_sd_ctu(d) | (load64(d + H265SD_NEXT) - 1), DR_OK, "and one CTU of it is read");
+    var there = load64(Hold + H265SH_ADDR);
+    store64(Hold + H265SH_ADDR, 1);
+    assert_eq(h265_sd_begin(d, R_Act, Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "a dependent one at the second CTB");
+    store64(Hold + H265SH_ADDR, there);
     assert_eq(run_stream(0), DR_OK, "the same up to the first");
     assert_eq(h265_sd_begin(d, R_Act, R_Prev, R_Rbsp, R_Size), DR_OK, "the first begins");
     assert_eq(again(Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "and is not read: the second has nothing to go on from");
@@ -373,8 +419,10 @@ fn test_segments(): i64 {
     store8(longer + R_Size, 0);
     store8(longer + R_Size + 1, 1);
     assert_eq(data_again(longer, R_Size + 2, &ok), H265_ERR_BAD_DATA, "the first with a byte too many");
-    var second = h265_act_ts(R_Act, load64(Hold + H265SH_ADDR));
-    assert_eq(load64(d + H265SD_NEXT), second, "though the second's place is next");
+    assert_eq(load64(d + H265SD_NEXT), 0, "is a segment that is to come again");
+    assert_eq(load64(d + H265SD_DONE), before - 1, "its last CTU, whose end was not one, is not counted");
+    var none_yet = load32(load64(d + H265SD_SLICE) + ((before - 1) * 4));
+    assert_eq(none_yet, 4294967295, "and its CTB is in no slice");
     assert_eq(again(Hold, Hold_Rb, Hold_N), H265_ERR_BAD_DATA, "nor behind one that failed at its end");
     assert_eq(data_again(R_Rbsp, R_Size, &ok), DR_OK, "the first read once more");
     assert_eq(again(Hold, Hold_Rb, Hold_N), DR_OK, "and the second");
@@ -382,7 +430,114 @@ fn test_segments(): i64 {
     return 0;
 }
 
+# Where a segment begins: in which tile of a picture of 5x5 CTBs in 3x3 tiles, and whether inside one, for each address;
+# what is so of a dependent segment is not of its slice, which began with the picture
+fn test_places(): i64 {
+    var d = h265_sd_new();
+    var act = h265_act_new();
+    store64(act + H265ACT_W, 5);
+    store64(act + H265ACT_H, 5);
+    store64(act + H265ACT_COLS, 3);
+    store64(act + H265ACT_ROWS, 3);
+    store64(act + H265ACT_COL_BD, 0 | (1 << 16) | (3 << 32) | (5 << 48));   # four of 16 bits
+    store64(act + H265ACT_ROW_BD, 0 | (2 << 16) | (3 << 32) | (5 << 48));
+    dr_fill(R_Sh, 0, H265SH_SIZE);
+    store64(R_Sh + H265SH_TYPE, H265_SLICE_I);
+    store64(R_Sh + H265SH_FIRST, 1);
+    assert_eq(h265_sd_begin(d, act, R_Sh, R_Buf, 0), DR_OK, "the picture begins");
+    store64(R_Sh + H265SH_FIRST, 0);
+    var col = "01122";   # by x and by y, the tile; and 1 where that is not its first CTB
+    var row = "00122";
+    var in_col = "00101";
+    var in_row = "01001";
+    var addr = 0;
+    var ok = 1;
+    while (addr < 25) {
+        var x = addr % 5;
+        var y = addr / 5;
+        var mid = load8(in_col + x) - 48;
+        var inside = mid | (load8(in_row + y) - 48);
+        store64(R_Sh + H265SH_ADDR, addr);
+        var dependent = 0;
+        while (dependent < 2) {
+            store64(R_Sh + H265SH_DEPENDENT, dependent);
+            store64(d + H265SD_NEXT, h265_act_ts(act, addr));
+            store64(d + H265SD_DS_OK, 1);
+            store64(d + H265SD_MID_ROW, 0);
+            store64(d + H265SD_TILE_SLICE, 0);
+            ok = ok && (h265_sd_begin(d, act, R_Sh, R_Buf, 0) == DR_OK);
+            ok = ok && (load64(d + H265SD_X) == x) && (load64(d + H265SD_Y) == y);
+            ok = ok && (load64(d + H265SD_TX) == (load8(col + x) - 48));
+            ok = ok && (load64(d + H265SD_TY) == (load8(row + y) - 48));
+            ok = ok && (load64(d + H265SD_MID_SEG) == mid) && (load64(d + H265SD_TILE_SEG) == inside);
+            ok = ok && (load64(d + H265SD_MID_ROW) == (mid * (1 - dependent)));
+            ok = ok && (load64(d + H265SD_TILE_SLICE) == (inside * (1 - dependent)));
+            dependent = dependent + 1;
+        }
+        addr = addr + 1;
+    }
+    assert(ok, "the tile of each address, and what of it a slice and its dependent segment begin inside");
+    return 0;
+}
+
 # ---- Memory ----
+# Pictures that grow by a row of CTBs each, to the largest there is: what they leave behind is bounded by what the
+# last one takes (ADR 0002)
+fn test_growth(): i64 {
+    var d = h265_sd_new();
+    var act = h265_act_new();
+    store64(act + H265ACT_W, 1024);   # CTBs: 16384 samples in CTBs of 16
+    var used = alloc_used();
+    var h = 1;
+    var e = DR_OK;
+    while (h <= 1024) {
+        store64(act + H265ACT_H, h);
+        e = e | h265_sd_picture(d, act);
+        h = h + 1;
+    }
+    assert_eq(e, DR_OK, "a picture of every height");
+    assert_eq(load64(d + H265SD_CTBS), H265SD_MOST_CTBS, "room for the largest, and no more");
+    assert((alloc_used() - used) < (2 * H265SD_MOST_CTBS * (H265SAO_SIZE + 4)), "for less than two of the largest");
+    # a record that never had a picture, nor its sets
+    store64(R_Sh + H265SH_FIRST, 0);
+    var none = h265_sd_begin(h265_sd_new(), h265_act_new(), R_Sh, R_Buf, 4);
+    assert_eq(none, H265_ERR_BAD_DATA, "a segment of no picture");
+    return 0;
+}
+
+# The widest picture there is, one row of CTBs, over data of zeros: every CTU is read, and no segment ends
+fn test_widest(): i64 {
+    take(0);
+    assert_eq(run_stream(0), DR_OK, "a small stream's sets");
+    var ctb = load64(R_Act + H265ACT_SPS + H265SPS_CTB);
+    var wide = DR_FRAME_MAX_DIM >> ctb;
+    store64(R_Act + H265ACT_SPS + H265SPS_W, DR_FRAME_MAX_DIM);
+    store64(R_Act + H265ACT_SPS + H265SPS_H, 1 << ctb);
+    store64(R_Act + H265ACT_W, wide);
+    store64(R_Act + H265ACT_H, 1);
+    store16(R_Act + H265ACT_COL_BD + 2, wide);
+    store16(R_Act + H265ACT_ROW_BD + 2, 1);
+    store64(R_Prev + H265SH_DATA, 0);
+    dr_alloc_set_guard(1);
+    var d = h265_sd_new();
+    var zeros = dr_alloc(65536);
+    dr_fill(zeros, 0, 65536);
+    var e = h265_sd_begin(d, R_Act, R_Prev, zeros, 65536);
+    var sound = 1;
+    while (e == DR_OK) {
+        e = h265_sd_ctu(d);
+        sound = sound && (h265w_sound(d) != 0);
+    }
+    var past = 0;
+    assert_eq(e, H265_ERR_BAD_DATA, "the picture ends and the segment does not");
+    assert_eq(load64(d + H265SD_DONE), wide - 1, "at the last CTB of the row");
+    assert(sound, "sound records");
+    assert_eq(dr_alloc_guard_check(&past), 0, "and nothing written behind the grids");
+    dr_alloc_set_guard(0);
+    R_Len = 0;
+    return 0;
+}
+
 fn oom_op(arg): i64 {
     var d = h265_sd_new();
     if (d == 0) { return DR_ERR_OOM; }
@@ -393,7 +548,7 @@ fn test_memory(): i64 {
     assert_eq(run_stream(0), DR_OK, "a small stream up to its data");
     var n = 0;
     assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "every allocation failed is DR_ERR_OOM");
-    assert(n >= 8, "the record, its arrays, the engine and the picture's grids");
+    assert_eq(n, 7, "the record, its four arrays, the engine, and the picture's grids in one");
     # a picture that could not begin is none: its next segment does not run over grids that are too small
     var d = h265_sd_new();
     assert_eq(h265_sd_ctu(d), DR_ERR_BOUNDS, "a new record has no segment");
@@ -459,7 +614,10 @@ fn main(): i64 {
     test_faulty();
     test_group("segments behind each other");
     test_segments();
+    test_places();
     test_group("memory");
+    test_growth();
+    test_widest();
     test_memory();
     var r = assert_summary();
     if (r > 100) { return 100; }

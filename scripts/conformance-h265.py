@@ -21,8 +21,9 @@ SECTIONS:
            port, and show in HM's log where a later picture refers to one.)
   data     every stream: the data of each segment of its I slices (0.10.1) against HM's, word by word: every bin with the
            arithmetic decoder's range before and after it (one build of the driver has them traced), and out of the build
-           a decoder in use has what they come to, every SAO parameter, transform unit, level, prediction mode, QpY and
-           PCM sample (tests/h265/words.cyr); and the data end where the slice segment does.
+           a decoder in use has what they come to, every SAO parameter that is sent, transform unit, level, prediction
+           mode, QpY and PCM sample (tests/h265/words.cyr); and the data end where the slice segment does. (What a CTB
+           takes from another's SAO is not in HM's trace: tests/h265_cu.tcyr holds it to the other's.)
   random   the same over 400 random streams of small pictures, ten a case, for what the suite's do not have: made by a port
            of the slice data's syntax (scripts/refs/h265_data_ref.py) that says itself what they hold, and so does HM.
   scope    every stream of the later versions: each slice segment is refused, by the name of the first reason of

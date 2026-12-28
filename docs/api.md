@@ -5,7 +5,8 @@ and H.264 and to encode them. Every function named here is a plain Cyrius functi
 comment on each one is the full contract, and this page points at it. The four loops below are compiled and run by
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
 
-H.265, VP8 and VP9 are later arcs (0.10.x, 0.11.x): they read headers, and decode no picture yet. What follows is shared by both families
+H.265, VP8 and VP9 are later arcs (0.10.x, 0.11.x): they read headers (H.265's I slices to their last bit), and decode no
+picture yet. What follows is shared by both families
 unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 [encoder](#encoding-av1-srcav1_enccyr), and [H.264's](#decoding-h264-srch264_deccyr) [two](#encoding-h264-srch264_enccyr).
 
