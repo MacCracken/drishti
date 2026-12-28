@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Verify version consistency across VERSION, cyrius.cyml, CHANGELOG.md, README.md.
+# Verify version consistency across VERSION, cyrius.cyml, CHANGELOG.md, README.md, and that the workflows install the
+# toolchain cyrius.cyml pins.
 # `version = "${file:VERSION}"` in the manifest means VERSION is the single
 # source of truth — the check below enforces that downstream references
-# (CHANGELOG header, README badge) agree.
+# (CHANGELOG header, README's status heading) agree.
 #
 # Wired into `make test-all` so drift cannot escape CI.
 # Adapted from chitra/scripts/version-check.sh.
@@ -31,12 +32,12 @@ if ! grep -q "^## \[$FILE_VERSION\]" CHANGELOG.md; then
     fail=1
 fi
 
-if [ -f README.md ] && grep -q "^Version:" README.md; then
-    README_VERSION=$(grep '^Version:' README.md | head -1 | awk '{print $2}')
-    if [ "$README_VERSION" != "$FILE_VERSION" ]; then
-        echo "  FAIL: README.md Version ($README_VERSION) != VERSION ($FILE_VERSION)"
-        fail=1
-    fi
+# README's status heading, "## Status — X.Y.Z: ..." (until 0.9.8 a "Version:" line was looked for, which README did
+# not have, and its absence passed)
+README_VERSION=$(sed -n 's/^## Status — \([0-9][0-9.]*\).*/\1/p' README.md | head -1)
+if [ "$README_VERSION" != "$FILE_VERSION" ]; then
+    echo "  FAIL: README.md's status heading says '$README_VERSION', not $FILE_VERSION"
+    fail=1
 fi
 
 # drishti_version() in src/drishti.cyr packs MAJOR*1000000 + MINOR*1000 + PATCH,
@@ -60,8 +61,24 @@ elif [ "$PACKED" != "$CODE_PACKED" ]; then
     fail=1
 fi
 
+# The toolchain's installer comes from the tag cyrius.cyml pins, read there at run time: not from cyrius's main, which
+# changes without a commit here (it had, 0.9.8), and with no version written in a workflow.
+for f in .github/workflows/ci.yml .github/workflows/release.yml; do
+    if ! grep -qF '/MacCracken/cyrius/$CYRIUS_VERSION/scripts/install.sh' "$f"; then
+        echo "  FAIL: $f does not fetch the installer of the toolchain cyrius.cyml pins"
+        fail=1
+    fi
+done
+STRAY=$(grep -rnE 'MacCracken/cyrius/|CYRIUS_VERSION=' .github/workflows | grep -vF \
+    -e '/MacCracken/cyrius/$CYRIUS_VERSION/' -e 'CYRIUS_VERSION="$(grep ' -e 'CYRIUS_VERSION="$CYRIUS_VERSION"' || true)
+if [ -n "$STRAY" ]; then
+    echo "  FAIL: a workflow takes the toolchain from elsewhere than the tag cyrius.cyml pins:"
+    echo "$STRAY"
+    fail=1
+fi
+
 if [ $fail -eq 0 ]; then
-    echo "  OK: version $FILE_VERSION consistent across VERSION, cyrius.cyml, CHANGELOG.md, drishti_version()"
+    echo "  OK: version $FILE_VERSION in VERSION, cyrius.cyml, CHANGELOG.md, README.md and drishti_version()"
 fi
 
 exit $fail

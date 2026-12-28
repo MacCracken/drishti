@@ -7,7 +7,8 @@ program reliably: 0.8.12's optimization rounds and its report measure with this.
   scripts/icount.py CWD PROGRAM [OUT]  ->  prints "instr=<n> cycles=<n> cpu=<s> rc=<rc>"
 
 The program runs in CWD with no arguments (drishti's benchmark programs read build/bench-input.* there); its stdout
-and stderr go to OUT, or nowhere. Linux on x86-64 (perf_event_open is syscall 298 there).
+and stderr go to OUT, or nowhere. Exit 0 iff the program's own exit was 0: a count of a run that failed measures
+nothing. Linux on x86-64 (perf_event_open is syscall 298 there).
 """
 import ctypes, os, struct, sys
 
@@ -55,3 +56,4 @@ def run(cwd, prog, out=None):
 if __name__ == '__main__':
     i, c, cpu, rc = run(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
     print('instr=%d cycles=%d cpu=%.3f rc=%d' % (i, c, cpu, rc))
+    sys.exit(1 if rc else 0)

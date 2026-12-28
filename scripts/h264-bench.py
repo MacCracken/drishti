@@ -156,7 +156,7 @@ def decode():
         print('| %s, %s, %d pictures | %s | %.2f s (%.0f pictures/s) | %.3f s | %s | %.1fx | %s |' % (
             what, size, pics, '{:,}'.format(len(stream)), t, pics / t, tf, '%.3f s' % to if to else '', t / tf,
             '%.1fx' % (t / to) if to else ''), flush=True)
-    vecs = [v.name for v in gate.load_manifest() if v.expect in ('all', 'first 40')]
+    vecs = [v.name for v in gate.load_manifest() if v.in_scope]   # (one drishti refuses ends the run)
     with ProcessPoolExecutor(JOBS) as ex:
         got = list(ex.map(vector, vecs))
     t, tf = sum(g[1] for g in got), sum(g[2] for g in got)
@@ -254,16 +254,17 @@ def target():
 
 
 def main():
+    # (first: the work directory, deleted next, has the word in its name)
+    if ONLY not in ('', 'decode', 'encode', 'target'):
+        raise SystemExit('h264-bench: BENCH_ONLY is decode, encode or target, not %r' % ONLY)
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
     os.chdir(ROOT)
     for prog, out in (('bench-h264', DEC), ('bench-h264-enc', ENC)):
         timed(['cyrius', 'build', 'programs/%s.cyr' % prog, out], ROOT, 1)
-    parts = [p for p in (decode, encode, target) if ONLY in ('', p.__name__)]
-    if not parts:
-        raise SystemExit('h264-bench: BENCH_ONLY is decode, encode or target')
-    for part in parts:
-        part()
+    for part in (decode, encode, target):
+        if ONLY in ('', part.__name__):
+            part()
     shutil.rmtree(WORK, ignore_errors=True)
     return 0
 

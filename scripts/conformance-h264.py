@@ -80,8 +80,8 @@ works in a fresh directory.
 
 EXIT: 0 = every case ran and matched; 1 = a regression or an unjudgeable case;
 2 = no regression, but something was skipped (no network for a vector, no
-x264 / ffmpeg / openh264). H264_CONF_ALLOW_SKIP=1 accepts a partial run (exit 0,
-printed INCOMPLETE).
+x264 / ffmpeg / openh264, not the standard's text: scripts/h264-spec-text.py).
+H264_CONF_ALLOW_SKIP=1 accepts a partial run (exit 0, printed INCOMPLETE).
 
 ENVIRONMENT:
   H264_CONF_ONLY      a regex: run only the cases whose name matches
@@ -92,6 +92,7 @@ ENVIRONMENT:
   H264_CONF_KEEP=1    keep the work directories (build/h264-conformance/)
   H264_CONF_JVT_BASE  where the JVT folders are fetched from (the ITU site by default)
 """
+import fcntl
 import hashlib
 import importlib.util
 import math
@@ -1076,6 +1077,9 @@ def refs_case(v, wd, stream):
     why = FFTRACE_EXCEPTIONS.get(v.name) or REFS_FF_EXCEPTIONS.get(v.name)
     if why:
         return ('refs', v.name, 'MATCHED', detail + ' (no ffmpeg reading: ' + why + ')')
+    if shutil.which('ffmpeg') is None:
+        # (here, not at the start: what differs from the port is a regression, ffmpeg or none)
+        return ('refs', v.name, 'SKIPPED', 'no ffmpeg (the port agrees: %s)' % detail)
     sp = os.path.join(wd, 'build', 'h264-input.264')
     mine = state_changes(port)
     verdict = refs_against_ffmpeg(v, port, ours, mine, state_changes(ff_mmco_states(sp)))
@@ -1229,28 +1233,53 @@ def sha256_file(path):
 
 def fetch(v):
     """The vector's zip, verified against its pinned sha256: (path, None), or
-    (None, 'skip: ...') when it cannot be fetched, or (None, 'bad: ...')."""
+    (None, 'skip: ...') when it cannot be fetched, or (None, 'bad: ...').
+
+    Cases side by side want the same zip (three of alphaconformanceG's stand next to each other in the manifest), and so
+    may another run of the gate: one process at a time downloads a file, under a lock of the file's own, and those that
+    waited find it there (0.9.8: they wrote one .part between them). A whole file is only read, so a cache that needs
+    nothing is not written to."""
     path = os.path.join(VDIR, v.zip)
-    if os.path.exists(path):
-        if sha256_file(path) == v.sha256:
-            return path, None
-        os.remove(path)
-    os.makedirs(VDIR, exist_ok=True)
-    part = path + '.part'
-    url = '%s/%s/%s' % (JVT_BASE, v.folder, v.zip)
-    got = None
-    for attempt in range(2):   # one retry: a transfer can come back damaged with curl reporting success
-        r = subprocess.run(['curl', '-sf', '--max-time', '900', '-o', part, url], stdin=subprocess.DEVNULL)
-        if r.returncode != 0 or not os.path.exists(part):
-            if os.path.exists(part):
-                os.remove(part)
-            return None, 'skip: cannot fetch ' + url
-        got = sha256_file(part)
-        if got == v.sha256:
-            os.replace(part, path)
-            return path, None
-        os.remove(part)
-    return None, 'bad: %s has sha256 %s twice, the manifest pins %s' % (v.zip, got, v.sha256)
+    if os.path.exists(path) and sha256_file(path) == v.sha256:
+        return path, None
+    locks = os.path.join(VDIR, '.locks')   # (they stay: to delete one is to take it from under who waits for it)
+    os.makedirs(locks, exist_ok=True)
+    with open(os.path.join(locks, v.zip), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.exists(path):
+            if sha256_file(path) == v.sha256:
+                return path, None
+            os.remove(path)
+        for old in os.listdir(VDIR):       # what an interrupted download left: nobody else holds this file's lock
+            if old.startswith(v.zip + '.part'):
+                os.remove(os.path.join(VDIR, old))
+        return download(v, path)
+
+
+def download(v, path):
+    """fetch, once the file's lock is held and the file is not there."""
+    if shutil.which('curl') is None:
+        return None, 'skip: no curl to fetch %s with' % v.zip
+    part = '%s.part.%d' % (path, os.getpid())
+    # (a "?" in the manifest: its maker was not told which folder the zip came from. In a URL it starts a query, and a
+    # server answers that with its index, not with a zip)
+    for folder in (v.folder,) if v.folder != '?' else ('AVCv1', 'FRExt'):
+        url = '%s/%s/%s' % (JVT_BASE, folder, v.zip)
+        got = None
+        for attempt in range(2):   # one retry: a transfer can come back damaged with curl reporting success
+            r = subprocess.run(['curl', '-sf', '--max-time', '900', '-o', part, url], stdin=subprocess.DEVNULL)
+            if r.returncode != 0 or not os.path.exists(part):
+                if os.path.exists(part):
+                    os.remove(part)
+                break
+            got = sha256_file(part)
+            if got == v.sha256:
+                os.replace(part, path)
+                return path, None
+            os.remove(part)
+        else:
+            return None, 'bad: %s has sha256 %s twice, the manifest pins %s' % (v.zip, got, v.sha256)
+    return None, 'skip: cannot fetch ' + url
 
 
 def run_drishti(wd, stream_bytes, trace, loop=False, sound=False, rewrite=False):
@@ -1467,6 +1496,8 @@ def jvt_case(v, section):
         if section == 'fftrace' and v.name in FFTRACE_EXCEPTIONS:
             return None
         if section == 'fftrace':
+            if shutil.which('ffmpeg') is None:
+                return (section, v.name, 'SKIPPED', 'no ffmpeg')
             # ffmpeg's reading of every header (its CBS parser), for every vector: a second reference beside the
             # vector's own trace, and the only one for the vectors that ship none
             sp = os.path.join(wd, 'stream.264')
@@ -1484,8 +1515,8 @@ def jvt_case(v, section):
                 return (section, v.name, 'REGRESSED', err)
             # every unit drishti parses must parse: headers, and the slice data of the slices it reads
             failed = [l for l in r.stdout.splitlines() if 'FAILED' in l]
-            if failed:
-                return (section, v.name, 'REGRESSED', failed[0])
+            if failed or r.returncode != 0:
+                return (section, v.name, 'REGRESSED', failed[0] if failed else 'trace run exit %d' % r.returncode)
             why = unparsed(v, os.path.join(wd, 'd', 'build', 'h264-trace.txt'))
             if why:
                 return (section, v.name, 'REGRESSED', why)
@@ -1870,8 +1901,8 @@ def gen_case(c):
             return ('gen', name, 'REGRESSED', 'the stream lacks the property the case exists for: %s' % stream_facts(ff))
         tw = os.path.join(wd, 'trace')
         r, err = run_drishti(tw, stream, True)
-        if r is None:
-            return ('gen', name, 'REGRESSED', err)
+        if r is None or r.returncode != 0:
+            return ('gen', name, 'REGRESSED', err or 'trace run exit %d' % r.returncode)
         ours = ours_elements(os.path.join(tw, 'build', 'h264-trace.txt'))
         for el, v in has:
             with open(os.path.join(tw, 'build', 'h264-trace.txt'), encoding='utf-8') as f:
@@ -2380,6 +2411,20 @@ def ffmpeg_complaints(said):
     return '\n'.join(out)
 
 
+def spec_text(sec, name):
+    """None when the standard's text, from which the ports read their tables, is there and is the pinned one; or the
+    verdict on a case that needs it (scripts/h264-spec-text.py makes it)."""
+    spec = importlib.util.spec_from_file_location('h264_spec_text', os.path.join(ROOT, 'scripts', 'h264-spec-text.py'))
+    text = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(text)
+    why = text.missing()
+    if why is None:
+        return None
+    if why[0] == 'missing':
+        return (sec, name, 'SKIPPED', why[1])
+    return (sec, name, 'REGRESSED', 'cannot judge: ' + why[1])
+
+
 def load_port():
     """scripts/refs/h264_enc_ref.py, the second encoder."""
     spec = importlib.util.spec_from_file_location('h264_enc_ref', os.path.join(ROOT, 'scripts', 'refs', 'h264_enc_ref.py'))
@@ -2455,12 +2500,15 @@ def rate_port_case(name):
     ones tests/h264_rate.tcyr asserts."""
     if not ONLY.search(name):
         return None
+    why = spec_text('rate', name)   # (Table A-1 is read from the spec)
+    if why:
+        return why
     r = subprocess.run([sys.executable, '-P', os.path.join(ROOT, 'scripts', 'refs', 'rc_ref.py'), '--h264'], capture_output=True,
                        text=True, timeout=300)
     if r.returncode != 0:
         return ('rate', name, 'REGRESSED', 'rc_ref.py --h264 exits %d: %s' % (r.returncode, r.stderr[-200:]))
     if 'NOT CHECKED' in r.stdout:
-        return ('rate', name, 'SKIPPED', 'no build/h264-spec/h264-202606.txt (Table A-1 is read from the spec)')
+        return ('rate', name, 'REGRESSED', 'cannot judge: rc_ref.py --h264 did not read Table A-1')
     with open(os.path.join(ROOT, 'tests', 'h264_rate.tcyr')) as f:
         suite = f.read()
     lost = [d for d in re.findall(r'digest (\d{4,})', r.stdout) if d not in suite]
@@ -2762,8 +2810,9 @@ def enc_case(c, rated=None):
         if source.startswith('raw:'):
             shutil.copy(os.path.join(ROOT, 'tests', 'h264', 'enc', source[4:] + '.yuv'), yuv)
         elif source.startswith('moving:'):
-            if not os.path.exists(SPEC_TEXT):
-                return (sec, name, 'SKIPPED', 'no build/h264-spec/h264-202606.txt (the port reads its tables from the spec)')
+            why = spec_text(sec, name)   # (the port reads its tables from the spec)
+            if why:
+                return why
             seed, kind, vx, vy, split = map(int, source[7:].split())
             with open(yuv, 'wb') as f:
                 for pic in load_port().moving(seed, w // 16, h // 16, kind, frames, vx, vy, split):
@@ -2840,8 +2889,8 @@ def enc_case(c, rated=None):
         ff = ff_trace_elements(r.stderr)
         tw = os.path.join(wd, 'trace')
         r, err = run_drishti(tw, stream, True)
-        if r is None:
-            return (sec, name, 'REGRESSED', err)
+        if r is None or r.returncode != 0:
+            return (sec, name, 'REGRESSED', err or 'trace run exit %d' % r.returncode)
         trace = os.path.join(tw, 'build', 'h264-trace.txt')
         if not ff or ours_elements(trace) != ff:
             return (sec, name, 'REGRESSED', 'ffmpeg reads other headers than drishti')
@@ -2965,7 +3014,6 @@ PORT_P_CASES = [
     ('pp-cvwp1-jumps', 'CVWP1_TOSHIBA_E', 60, 1, 208, 64, 20, 1, 12, (1, -3, 4)),
     ('pp-hcbp2-jumps', 'HCBP2_HHI_A', 90, 1, 144, 128, 18, 2, 24, (0, 0, 0)),
 ]
-SPEC_TEXT = os.path.join(ROOT, 'build', 'h264-spec', 'h264-202606.txt')
 
 # ---------------------------------------------------------------------------
 # Compression against openh264's encoder (0.9.5): ( name, clip, P pictures or intra ones, references, the BD-rates it had:
@@ -3058,8 +3106,9 @@ def bd_case(name, clip, inter, refs):
 def port_case(name, vec, k, x, y, qp, step=1, n=1, w=96, h=80, refs=1, dq=0, db=(1, 0, 0), force=0):
     if not ONLY.search(name):
         return None
-    if not os.path.exists(SPEC_TEXT):
-        return ('enc', name, 'SKIPPED', 'no build/h264-spec/h264-202606.txt (the port reads its tables from the spec)')
+    why = spec_text('enc', name)   # (the port reads its tables from the spec)
+    if why:
+        return why
     v = next(v for v in load_manifest() if v.name == vec)
     path, why = fetch(v)
     if path is None:
@@ -3340,8 +3389,14 @@ def main():
     if unknown:
         print('h264 conformance: no section %s (there are %s)' % (', '.join(sorted(unknown)), ', '.join(ALL_SECTIONS)))
         return 1
+    if os.environ.get('H264_CONF_MEMORY', '') not in ('', 'all'):   # (another word would run the short section, unsaid)
+        print('h264 conformance: H264_CONF_MEMORY is all or nothing, not %s' % os.environ['H264_CONF_MEMORY'])
+        return 1
     os.chdir(ROOT)
     os.makedirs(WORK, exist_ok=True)
+    for prog in (PROG, ENC_PROG):   # (a build that says it is done and writes nothing must not leave the last one's)
+        if os.path.exists(prog):
+            os.remove(prog)
     b = subprocess.run(['cyrius', 'build', 'programs/h264-conformance.cyr', PROG], capture_output=True, text=True)
     if b.returncode != 0:
         print('h264 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
@@ -3383,20 +3438,25 @@ def main():
         sec, name, verdict, detail = res
         counts[verdict] += 1
         print('%-9s %-7s %-34s %s' % (verdict, sec, name, detail))
-    # whole sections have the cases they are known to have (one with a skip cannot be counted: it ends 2 below)
+    # whole sections have the cases they are known to have, each once, whatever was skipped (a case is known to be one
+    # before it is skipped, but for a vector that could not be fetched: a section with a skip may have more, not fewer)
     if not ONLY.pattern:
         for sec in [x for x in ALL_SECTIONS if x in SECTIONS]:
             mine = [res for res in results if res is not None and res[0] == sec]
-            if len(mine) != CASES[sec] and not any(res[2] == 'SKIPPED' for res in mine):
+            skipped = any(res[2] == 'SKIPPED' for res in mine)
+            if len({res[1] for res in mine}) < CASES[sec] or (len(mine) != CASES[sec] and not skipped):
                 counts['REGRESSED'] += 1
-                print('REGRESSED %-7s the section ran %d cases, not its %d' % (sec, len(mine), CASES[sec]))
+                print('REGRESSED %-7s the section ran %d cases, %d by name, not its %d' % (
+                    sec, len(mine), len({res[1] for res in mine}), CASES[sec]))
             if sec == 'rewrite' and all(res[2] == 'MATCHED' for res in mine):
                 got = {k: sum(int(re.search(r'\b%s=(\d+)' % k, res[3]).group(1)) for res in mine) for k in REWRITE_TOTALS}
                 if got != REWRITE_TOTALS:
                     counts['REGRESSED'] += 1
                     print('REGRESSED rewrite the section compared %s, not %s' % (got, REWRITE_TOTALS))
-    print('h264 conformance: %d matched, %d REGRESSED, %d skipped' % (
-        counts['MATCHED'], counts['REGRESSED'], counts['SKIPPED']))
+    part = [] if SECTIONS == set(ALL_SECTIONS) else ['sections ' + ','.join(x for x in ALL_SECTIONS if x in SECTIONS)]
+    part += ['H264_CONF_ONLY=' + ONLY.pattern] if ONLY.pattern else []
+    print('h264 conformance: %d matched, %d REGRESSED, %d skipped%s' % (
+        counts['MATCHED'], counts['REGRESSED'], counts['SKIPPED'], ' (' + ', '.join(part) + ' alone)' if part else ''))
     if counts['MATCHED'] == 0 and counts['REGRESSED'] == 0 and counts['SKIPPED'] > 0:
         print('h264 conformance: EVERY CASE WAS SKIPPED: nothing was judged')
         return 2

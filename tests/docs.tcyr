@@ -1,0 +1,773 @@
+# tests/docs.tcyr — what the documents tell a caller to do, done (0.9.8).
+#
+# Two pages hold code a consumer copies: docs/guides/getting-started.md (its walkthroughs) and docs/api.md (the four
+# loops that decode and encode AV1 and H.264). Code in a page is compiled by nobody: the guide's H.264 walkthrough left
+# the NAL unit's header byte in the SPS it parsed, and a caller who followed it got a wrong size and no error.
+#   * THE CODE IS THE PAGE'S. Every ```cyrius block of the two pages stands in this file, line for line, blanks at the
+#     start of a line aside: test_blocks reads both and compares. A block changed in one place only is red here, and so
+#     is a new one that this file does not hold.
+#   * IT WORKS. Each runs on streams with a known answer, the size of an SPS that gives another size, and no error, to a
+#     caller who leaves the header byte in.
+#   * THE FIGURES of api.md's paragraph on damage, counted again: how many single flipped bits of a small stream's
+#     picture data are refused, and how many give other pictures without an error; and that a lost picture that is no
+#     reference, or one an IDR picture's no_output_of_prior_pics_flag drops, goes unsaid.
+# KNOWN ANSWERS. The digests are over the samples in output order, d = ( 31 d + sample + index ) mod 2^31: the H.264
+# ones tests/h264/seeds/seeds.tsv's (two decoders agreed), the AV1 one of aomdec's output (tests/caller_heap.tcyr has
+# it too). The pictures of 62 x 8 are x264's (--profile baseline --level 4 --keyint 60 --qp 34, its SEI unit taken
+# out), on which ffmpeg and openh264 agree. Of the flips this file counts as shown without an error ffmpeg, told to stop
+# at any error, gave the same pictures for each of the 193 given to it, and aomdec and dav1d for each of 106 (0.9.8).
+include "src/main.cyr"
+
+enum DocConst {
+    DOC_FILE = 262144;    # bytes: the longest file read
+    DOC_RANGES = 64;      # slices or tile groups of one stream, at most
+}
+var Doc_D = 0;        # the digest of what was consumed
+var Doc_N = 0;        # samples in it
+var Doc_Pics = 0;     # pictures in it
+
+fn doc_start(): i64 { Doc_D = 0; Doc_N = 0; Doc_Pics = 0; return 0; }
+# the caller's part of the pages' loops: a picture into the digest
+fn consume(f): i64 {
+    var p = 0;
+    while (p < dr_frame_num_planes(f)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                Doc_D = ((Doc_D * 31) + dr_frame_get(f, p, x, y) + Doc_N) % 2147483648;
+                Doc_N = Doc_N + 1;
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    Doc_Pics = Doc_Pics + 1;
+    return 0;
+}
+
+# ================================================================
+# docs/guides/getting-started.md
+# ================================================================
+# The codec of an IVF file (DR_FOURCC_AV01, _VP80, _VP90 or any other), its picture size, and its frames, counted: the
+# header's own count is advisory. 0, with a DR_ERR_* code at out_err, for a file that lies or is cut short.
+fn ivf_info(buf, len, out_w, out_h, out_frames, out_err): i64 {
+    var r = dr_ivf_reader_init(buf, len, out_err);              # the 32-byte DKIF header
+    if (r == 0) { return 0; }
+    var hdr = dr_ivf_reader_hdr(r);
+    store64(out_w, dr_ivf_hdr_width(hdr));
+    store64(out_h, dr_ivf_hdr_height(hdr));
+    var frames = 0; var payload = 0; var size = 0; var pts = 0;
+    var rc = dr_ivf_next_frame(r, &payload, &size, &pts);       # a 12-byte header, then size bytes at payload
+    while (rc == DR_OK) {
+        frames = frames + 1;
+        rc = dr_ivf_next_frame(r, &payload, &size, &pts);
+    }
+    if (rc != DR_IVF_END) { store64(out_err, rc); return 0; }
+    store64(out_frames, frames);
+    return dr_ivf_hdr_fourcc(hdr);
+}
+
+# 1, with the display size of an Annex B stream's first SPS, or 0 with a DR_ERR_* or H264_ERR_* code at out_err.
+fn stream_size(buf, len, out_w, out_h, out_err): i64 {
+    var scan = h264_scan_init(buf, len);                        # the NAL units, between 3- and 4-byte start codes
+    if (scan == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+    var nal = 0; var nal_len = 0; var ref_idc = 0; var type = 0;
+    var rc = h264_scan_next(scan, &nal, &nal_len);
+    while (rc == DR_OK) {
+        rc = h264_nal_hdr_parse(nal, nal_len, &ref_idc, &type);
+        if ((rc == DR_OK) && (type == H264_NAL_SPS)) {
+            # nal[0] is the NAL unit's header byte: the SPS begins after it (7.3.1), and its emulation prevention
+            # bytes come out before it is read. Left in, that byte gives some streams a wrong size and no error.
+            var rbsp = 0; var rbsp_len = 0;
+            rc = h264_rbsp_extract(nal + 1, nal_len - 1, &rbsp, &rbsp_len);
+            if (rc != DR_OK) { store64(out_err, rc); return 0; }
+            var sps = h264_sps_parse(rbsp, rbsp_len, out_err);
+            if (sps == 0) { return 0; }
+            store64(out_w, h264_sps_width(sps));                # cropped
+            store64(out_h, h264_sps_height(sps));
+            return 1;
+        }
+        if (rc == DR_OK) { rc = h264_scan_next(scan, &nal, &nal_len); }
+    }
+    if (rc == H264_NAL_END) { rc = H264_ERR_MISSING_PS; }       # no SPS in it
+    store64(out_err, rc);
+    return 0;
+}
+
+# Decode what buf[0..have) holds of an Annex B stream, `last` 1 when nothing follows. Returns the bytes used: move
+# the others to the front and read on behind them. h264_decoder_err(dec) says whether the stream stopped.
+fn feed(dec, buf, have, last): i64 {
+    var end = have;
+    if (last == 0) {
+        end = have - 3;                                         # the last 00 00 01: the unit after it may go on
+        while ((end > 0) && ((load8(buf + end) != 0) || (load8(buf + end + 1) != 0) || (load8(buf + end + 2) != 1))) {
+            end = end - 1;
+        }
+    }
+    var at = 0; var used = 0; var rc = DR_OK;
+    while ((rc == DR_OK) && (at < end)) {
+        rc = h264_decoder_push_annexb(dec, buf + at, end - at, &used);
+        at = at + used;                                         # it stops where a picture is ready: take it, go on
+        take(dec);
+    }
+    if (last) { h264_decoder_flush(dec); take(dec); }           # the pictures still waiting
+    return at;
+}
+fn take(dec): i64 {
+    var pic = h264_decoder_output(dec);
+    while (pic != 0) { consume(pic); pic = h264_decoder_output(dec); }
+    return 0;
+}
+
+# ================================================================
+# docs/api.md
+# ================================================================
+fn doc_av1_decode(file, file_len): i64 {
+    var err = 0;
+    var dec = av1_decoder_new(0);                      # 0: a fresh decoder with its own reference state
+    var r = dr_ivf_reader_init(file, file_len, &err);
+    var tu = 0; var tu_len = 0; var pts = 0;
+    while (dr_ivf_next_frame(r, &tu, &tu_len, &pts) == DR_OK) {
+        var pic = av1_decoder_decode(dec, tu, tu_len, &err);
+        if (err != DR_OK) { break; }                   # refused: the error is latched (av1_decoder_error)
+        if (pic != 0) { consume(pic); }                # 0 with DR_OK: this unit showed no picture
+    }
+    return av1_decoder_error(dec);
+}
+fn doc_av1_encode(pictures: *i64, count): i64 {
+    var err = 0;
+    # qindex 100, blocks from 8x8, 64x64 superblocks, every decision
+    var enc = av1_encoder_new(100, AV1ENC_BLOCK_8X8, 0, 33554431, &err);
+    var k = 0;                                         # pictures: an array of count DrFrames (i64)
+    while (k < count) {
+        var tu_len = 0; var recon = 0;
+        var tu = av1_encoder_encode(enc, pictures[k], &tu_len, &recon, &err);
+        if (tu == 0) { break; }                        # err says why; a failure while coding is sticky
+        write_temporal_unit(tu, tu_len);               # tu and recon are valid until the next call
+        k = k + 1;
+    }
+    return err;
+}
+fn doc_h264_decode(buf, len): i64 {
+    var err = 0;
+    var dec = h264_decoder_new();
+    var at = 0; var used = 0; var rc = DR_OK;
+    while ((rc == DR_OK) && (at < len)) {              # buf[0..len): an Annex B byte stream, or whole NAL units of one
+        rc = h264_decoder_push_annexb(dec, buf + at, len - at, &used);
+        at = at + used;                                # it stops where pictures are ready: take them, then go on
+        var pic = h264_decoder_output(dec);
+        while (pic != 0) { consume(pic); pic = h264_decoder_output(dec); }
+    }
+    h264_decoder_flush(dec);                           # the stream ends: the last picture finishes, the others come
+    var last = h264_decoder_output(dec);
+    while (last != 0) { consume(last); last = h264_decoder_output(dec); }
+    return rc;
+}
+fn doc_h264_encode(pictures: *i64, count): i64 {
+    var err = 0;
+    var enc = h264_encoder_new(26, H264ENC_DECIDE_ALL, &err);     # QP 26, every decision
+    h264_encoder_set_frame_rate(enc, 30, 1);                       # before the first picture
+    h264_encoder_set_key_interval(enc, 120);
+    h264_encoder_set_bitrate(enc, 2000000);                        # a target: leave both lines out for a fixed QP
+    h264_encoder_set_rc(enc, H264ENC_RC_VBR);
+    var k = 0;                                                     # pictures: an array of count DrFrames (i64)
+    while (k < count) {
+        var au_len = 0; var recon = 0;
+        var au = h264_encoder_encode(enc, pictures[k], &au_len, &recon, &err);
+        if (au == 0) { break; }                                    # err says why; a failure while coding is sticky
+        write_access_unit(au, au_len);                             # au and recon are valid until the next call
+        k = k + 1;
+    }
+    return err;
+}
+
+# ================================================================
+# THE CODE IS THE PAGE'S
+# ================================================================
+# src[0..n) into dst without the blanks that begin a line (the api's loops stand inside functions here); its length
+fn doc_squeeze(src, n, dst): i64 {
+    var o = 0;
+    var i = 0;
+    var bol = 1;
+    while (i < n) {
+        var c = load8(src + i);
+        if ((bol == 0) || (c != 32)) { store8(dst + o, c); o = o + 1; bol = c == 10; }
+        i = i + 1;
+    }
+    return o;
+}
+fn doc_at(hay, n, from, needle, m): i64 {   # where needle[0..m) begins in hay[from..n), or -1
+    while ((from + m) <= n) {
+        if (load8(hay + from) == load8(needle)) {
+            if (memeq(hay + from, needle, m)) { return from; }
+        }
+        from = from + 1;
+    }
+    return 0 - 1;
+}
+var Doc_Src = 0;      # this file, squeezed
+var Doc_SrcN = 0;
+var Doc_Missing = 0;  # blocks this file does not hold
+# the page's Cyrius blocks: how many, each looked for in this file
+fn doc_blocks(path): i64 {
+    var page = alloc(DOC_FILE);
+    var n = file_read_all(path, page, DOC_FILE);
+    var block = alloc(DOC_FILE);
+    var open = "\n```cyrius\n";
+    var close = "\n```\n";
+    var k = 0;
+    var at = doc_at(page, n, 0, open, strlen(open));
+    while (at >= 0) {
+        at = at + strlen(open);
+        var end = doc_at(page, n, at, close, strlen(close)) + 1;   # (its last line's newline kept)
+        if (end <= at) { Doc_Missing = Doc_Missing + 1; return k; }
+        var m = doc_squeeze(page + at, end - at, block);
+        k = k + 1;
+        if (doc_at(Doc_Src, Doc_SrcN, 0, block, m) < 0) {
+            Doc_Missing = Doc_Missing + 1;
+            print("not in tests/docs.tcyr as the page has it: ", 43);
+            print(path, strlen(path));
+            print(", block ", 8);
+            print_num(k);
+            print("\n", 1);
+        }
+        at = doc_at(page, n, end - 1, open, strlen(open));
+    }
+    return k;
+}
+fn test_blocks() {
+    var raw = alloc(DOC_FILE);
+    Doc_Src = alloc(DOC_FILE);
+    Doc_SrcN = doc_squeeze(raw, file_read_all("tests/docs.tcyr", raw, DOC_FILE), Doc_Src);
+    assert_gt(Doc_SrcN, 10000, "this file read");
+    assert_eq(doc_blocks("docs/guides/getting-started.md"), 3, "the guide's walkthroughs");
+    assert_eq(doc_blocks("docs/api.md"), 4, "the api's four loops");
+    assert_eq(Doc_Missing, 0, "every block of the pages is the code this file runs");
+    return 0;
+}
+# the guide's other two blocks: its make targets are the Makefile's, its tag is this version's
+fn test_blocks_not_cyrius() {
+    var page = alloc(DOC_FILE);
+    var n = file_read_all("docs/guides/getting-started.md", page, DOC_FILE);
+    var mk = alloc(DOC_FILE);
+    var mn = file_read_all("Makefile", mk, DOC_FILE);
+    var name = alloc(256);
+    var known = 0;
+    var unknown = 0;
+    var end = doc_at(page, n, 0, "\n```\n", 5);
+    var at = doc_at(page, n, 0, "\nmake ", 6);
+    while ((at >= 0) && (at < end)) {
+        store8(name, 10);
+        var m = 1;
+        while (load8(page + at + 5 + m) > 32) { store8(name + m, load8(page + at + 5 + m)); m = m + 1; }
+        store8(name + m, 58);   # "\nTARGET:"
+        if (doc_at(mk, mn, 0, name, m + 1) >= 0) { known = known + 1; } else { unknown = unknown + 1; }
+        at = doc_at(page, n, at + 1, "\nmake ", 6);
+    }
+    assert_eq(known, 5, "the guide's make targets");
+    assert_eq(unknown, 0, "each one the Makefile's");
+    var v = alloc(64);
+    var vn = file_read_all("VERSION", v, 63);
+    while ((vn > 0) && (load8(v + vn - 1) <= 32)) { vn = vn - 1; }
+    var tag = "\ntag = \"";
+    var t = doc_at(page, n, 0, tag, strlen(tag)) + strlen(tag);
+    assert(memeq(page + t, v, vn) && (load8(page + t + vn) == 34), "the tag the guide names is VERSION's");
+    return 0;
+}
+
+# ================================================================
+# IT WORKS
+# ================================================================
+var Doc_Hex = 0;      # [256] bytes the calls of doc_hex since the last doc_hex_done spelled
+var Doc_HexN = 0;
+fn doc_hexval(c): i64 { if (c >= 97) { return c - 87; } return c - 48; }
+fn doc_hex(hex): i64 {
+    if (Doc_HexN == 0) { Doc_Hex = alloc(256); }
+    var i = 0;
+    while (i < strlen(hex)) {
+        store8(Doc_Hex + Doc_HexN, (doc_hexval(load8(hex + i)) << 4) + doc_hexval(load8(hex + i + 1)));
+        Doc_HexN = Doc_HexN + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+fn doc_hex_done(out_len): i64 {
+    store64(out_len, Doc_HexN);
+    Doc_HexN = 0;
+    return Doc_Hex;
+}
+fn doc_read(path, out_len): i64 {
+    var b = alloc(DOC_FILE);
+    store64(out_len, file_read_all(path, b, DOC_FILE));
+    return b;
+}
+fn test_ivf_info() {
+    var n = 0;
+    var w = 0; var h = 0; var k = 0; var e = 0;
+    var f = doc_read("tests/repro/inter-6frame.ivf", &n);
+    assert_eq(ivf_info(f, n, &w, &h, &k, &e), DR_FOURCC_AV01, "an IVF file: its codec");
+    assert((w == 64) && (h == 64) && (k == 6) && (e == DR_OK), "64 x 64, six frames");
+    assert_eq(ivf_info(f, n - 1, &w, &h, &k, &e), 0, "cut short: no codec");
+    assert_eq(e, DR_ERR_TRUNCATED, "and why");
+    assert_eq(ivf_info(f + 1, n - 1, &w, &h, &k, &e), 0, "no IVF file");
+    assert_eq(e, DR_ERR_BAD_HEADER, "and why");
+    return 0;
+}
+# x264, Baseline at level 4, 62 x 8, three pictures (KNOWN ANSWERS, above)
+fn doc_small(out_len): i64 {
+    doc_hex("0000016742c028d904fa97011000000300100000030328f183248000000168cb8084b20000016588843fe1f087e1a834");
+    doc_hex("20541f8a78d001880004812176e493b7240e4235c1d0980e4235c1d098ffffc15e6f89710112b593373266e63301c48c");
+    doc_hex("000405530600008074716b5881622058f0fff82bcdf18c400080b5ac3cc5730f315ce0000001419a39e58000000141");
+    doc_hex("9a547960");
+    return doc_hex_done(out_len);
+}
+fn doc_put(dst, s): i64 { memcpy(dst, s, strlen(s)); return strlen(s); }
+# seed k of tests/h264/seeds/seeds.tsv (name, pictures, w, h, digest): its path at `path`, the numbers at v[0..4)
+fn doc_seed(tsv, n, k, path, v): i64 {
+    var i = 0;
+    while (i < n) {
+        if ((load8(tsv + i) != 35) && (load8(tsv + i) != 10)) {
+            if (k == 0) {
+                var p = doc_put(path, "tests/h264/seeds/");
+                while (load8(tsv + i) != 9) { store8(path + p, load8(tsv + i)); p = p + 1; i = i + 1; }
+                store8(path + p + doc_put(path + p, ".264"), 0);
+                var f = 0;
+                while (f < 4) {
+                    i = i + 1;
+                    var x = 0;
+                    while ((load8(tsv + i) >= 48) && (load8(tsv + i) <= 57)) {
+                        x = (x * 10) + (load8(tsv + i) - 48);
+                        i = i + 1;
+                    }
+                    store64(v + (f * 8), x);
+                    f = f + 1;
+                }
+                return 1;
+            }
+            k = k - 1;
+        }
+        while ((i < n) && (load8(tsv + i) != 10)) { i = i + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn test_stream_size() {
+    var n = 0;
+    var w = 0; var h = 0; var e = 0;
+    var s = doc_small(&n);
+    assert_eq(stream_size(s, n, &w, &h, &e), 1, "an H.264 stream: it has a size");
+    assert((w == 62) && (h == 8) && (e == DR_OK), "62 x 8, as x264 was given it");
+    # what makes this stream the witness: read from its header byte on, its SPS (25 bytes after the first start code)
+    # parses too, to another size
+    var rb = 0; var rn = 0;
+    h264_rbsp_extract(s + 3, 25, &rb, &rn);
+    var wrong = h264_sps_parse(rb, rn, &e);
+    assert((wrong != 0) && (e == DR_OK), "its header byte left in, this SPS parses without an error");
+    assert((h264_sps_width(wrong) != 62) || (h264_sps_height(wrong) != 8), "to another size");
+    assert_eq(stream_size(s + 28, n - 28, &w, &h, &e), 0, "a stream without an SPS");
+    assert_eq(e, H264_ERR_MISSING_PS, "and why");
+    assert_eq(stream_size(s + 4, 20, &w, &h, &e), 0, "no byte stream");
+    assert_eq(e, H264_ERR_NO_START_CODE, "and why");
+    var tsv = doc_read("tests/h264/seeds/seeds.tsv", &n);
+    var tn = n;
+    var path = alloc(256);
+    var v = alloc(32);
+    var k = 0;
+    var bad = 0;
+    while (doc_seed(tsv, tn, k, path, v)) {
+        var f = doc_read(path, &n);
+        if (stream_size(f, n, &w, &h, &e) == 0) { bad = bad + 1; }
+        if ((w != load64(v + 8)) || (h != load64(v + 16))) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_gt(k, 12, "the seeds, thirteen at least");
+    assert_eq(bad, 0, "each one's size is its YUV's");
+    return 0;
+}
+# a file given to feed() step bytes at a time
+fn doc_in_pieces(dec, file, n, step): i64 {
+    var buf = alloc(n);
+    var have = 0;
+    var at = 0;
+    while (at < n) {
+        var m = step;
+        if (m > (n - at)) { m = n - at; }
+        memcpy(buf + have, file + at, m);
+        have = have + m;
+        at = at + m;
+        var used = feed(dec, buf, have, at == n);
+        have = have - used;
+        var i = 0;
+        while (i < have) { store8(buf + i, load8(buf + used + i)); i = i + 1; }
+    }
+    return h264_decoder_err(dec);
+}
+fn doc_pieces_case(path, digest, name) {
+    var n = 0;
+    var f = doc_read(path, &n);
+    var dec = h264_decoder_new();
+    var bad = 0;
+    var step = 1;
+    while (step < (n * 3)) {   # 1, 3, 9 .. the whole
+        h264_decoder_reset(dec);
+        doc_start();
+        if ((doc_in_pieces(dec, f, n, step) != DR_OK) || (Doc_D != digest)) { bad = bad + 1; }
+        step = step * 3;
+    }
+    assert_eq(bad, 0, name);
+    return 0;
+}
+fn test_feed() {
+    doc_pieces_case("tests/h264/seeds/cavlc-p-slices.264", 1805805205, "slices, in pieces of 1 byte to all of them");
+    doc_pieces_case("tests/h264/seeds/cabac-b-pyramid.264", 593185954, "B pictures, in pieces");
+    doc_pieces_case("tests/h264/seeds/craft-a.264", 720671532, "I_PCM, in pieces");
+    var n = 0;
+    var s = doc_small(&n);
+    var dec = h264_decoder_new();
+    doc_start();
+    assert_eq(doc_in_pieces(dec, s, n, 10), DR_OK, "the 62 x 8 stream, in pieces");
+    assert((Doc_Pics == 3) && (Doc_D == 196642740), "x264's three pictures");
+    return 0;
+}
+# the parsers the guide names for the other families: x265's Main 10 parameter set, libvpx's first frames
+fn test_other_sizes() {
+    var n = 0; var e = 0;
+    var rb = 0; var rn = 0;
+    var f = doc_read("tests/repro/inter-6frame.ivf", &n);
+    var it = av1_obu_iter_init(f + 44, n - 44);   # (the IVF file's header, then its first frame's)
+    var type = 0; var off = 0; var size = 0;
+    while ((av1_obu_next(it, &type, &off, &size) == DR_OK) && (type != AV1_OBU_SEQUENCE_HEADER)) { size = 0; }
+    var seq = av1_seq_parse(f + 44 + off, size, &e);
+    assert((seq != 0) && (av1_seq_width(seq) == 64) && (av1_seq_height(seq) == 64), "AV1: 64 x 64");
+    doc_hex("00000142010102200000030090000003000003001ea0192069f6d96566924caf016808000003000800000300c840");
+    var u = doc_hex_done(&n);
+    var ab = h265_ab_init(u, n);
+    var nal = 0;
+    assert_eq(h265_ab_next(ab, &nal, &size), DR_OK, "H.265: a unit found");
+    h265_rbsp_extract(nal + 2, size - 2, &rb, &rn);
+    var sps = h265_sps_parse(rb, rn, &e);
+    assert((sps != 0) && (h265_sps_width(sps) == 200) && (h265_sps_height(sps) == 100), "H.265: 200 x 100, cropped");
+    doc_hex("1008009d012ab000900000070885858885848802020275d5c5f80fe24f2953d7e6bf88ffb0bfdcbe4269dfcafedaff21");
+    doc_hex("ff53fdb3dd03f0079c9e49f240f1efc63fa7ff5bfd64feabff37");
+    u = doc_hex_done(&n);
+    var h8 = vp8_parse_frame_hdr(u, n, &e);
+    assert((h8 != 0) && (vp8_hdr_width(h8) == 176) && (vp8_hdr_height(h8) == 144), "VP8: 176 x 144");
+    doc_hex("92498342000638031b031c120e0c290003b07fd59ff07bde7e3ed3f9be2fabe8db9fd6fa8f4de8bd5f4df4df13f370af");
+    u = doc_hex_done(&n);
+    var h9 = vp9_parse_uncompressed_header(u, n, &e);
+    assert((h9 != 0) && (vp9_hdr_width(h9) == 200) && (vp9_hdr_height(h9) == 100), "VP9: 200 x 100");
+    return 0;
+}
+
+# ---- the api's loops ----
+var Doc_Out = 0;      # what write_access_unit was given, end to end
+var Doc_OutN = 0;
+var Doc_Ivf = 0;      # and write_temporal_unit, as an IVF file
+var Doc_Units = 0;
+fn write_access_unit(au, len): i64 {
+    memcpy(Doc_Out + Doc_OutN, au, len);
+    Doc_OutN = Doc_OutN + len;
+    Doc_Units = Doc_Units + 1;
+    return 0;
+}
+fn write_temporal_unit(tu, len): i64 {
+    dr_ivf_write_frame(Doc_Ivf, tu, len, Doc_Units);
+    Doc_Units = Doc_Units + 1;
+    return 0;
+}
+# count pictures of w x h, a gradient and a square that moves two samples a picture
+fn doc_pictures(count, w, h): i64 {
+    var list = alloc(count * 8);
+    var e = 0;
+    var k = 0;
+    while (k < count) {
+        var f = dr_frame_new(w, h, 3, 1, 1, 8, 0, &e);
+        var p = 0;
+        while (p < 3) {
+            var y = 0;
+            while (y < dr_frame_plane_height(f, p)) {
+                var x = 0;
+                while (x < dr_frame_plane_width(f, p)) {
+                    var v = 60 + (x * 2) + y + (p * 20);
+                    if ((x >= (3 + (2 * k))) && (x < (9 + (2 * k))) && (y >= 4) && (y < 10)) { v = 200; }
+                    dr_frame_set(f, p, x, y, v);
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            p = p + 1;
+        }
+        store64(list + (k * 8), f);
+        k = k + 1;
+    }
+    return list;
+}
+fn test_api_loops() {
+    var n = 0;
+    var f = doc_read("tests/repro/inter-6frame.ivf", &n);
+    doc_start();
+    assert_eq(doc_av1_decode(f, n), DR_OK, "the AV1 decoding loop, to the end of the file");
+    assert((Doc_Pics == 6) && (Doc_D == 1932020429), "aomdec's six pictures");
+    f = doc_read("tests/h264/seeds/cabac-b-pyramid.264", &n);
+    doc_start();
+    assert_eq(doc_h264_decode(f, n), DR_OK, "the H.264 decoding loop, to the end of the stream");
+    assert((Doc_Pics == 7) && (Doc_D == 593185954), "the seven pictures two decoders agree on");
+    # each encoding loop, and what it wrote through the decoding one: the reconstructions the encoder returns
+    var pics = doc_pictures(3, 32, 16);
+    Doc_Ivf = dr_ivf_writer_init(DR_FOURCC_AV01, 32, 16, 1, 30);
+    Doc_Units = 0;
+    assert_eq(doc_av1_encode(pics, 3), DR_OK, "the AV1 encoding loop");
+    assert_eq(Doc_Units, 3, "three temporal units");
+    f = dr_ivf_writer_finish(Doc_Ivf, &n);
+    doc_start();
+    assert_eq(doc_av1_decode(f, n), DR_OK, "its file decodes");
+    var d = Doc_D;
+    var e = 0;
+    var enc = av1_encoder_new(100, AV1ENC_BLOCK_8X8, 0, 33554431, &e);
+    doc_start();
+    var k = 0;
+    var recon = 0;
+    while (k < 3) { av1_encoder_encode(enc, load64(pics + (k * 8)), &n, &recon, &e); consume(recon); k = k + 1; }
+    assert((Doc_Pics == 3) && (Doc_D == d), "to the encoder's three reconstructions");
+    Doc_Out = alloc(DOC_FILE);
+    Doc_OutN = 0;
+    Doc_Units = 0;
+    assert_eq(doc_h264_encode(pics, 3), DR_OK, "the H.264 encoding loop");
+    assert_eq(Doc_Units, 3, "three access units");
+    doc_start();
+    assert_eq(doc_h264_decode(Doc_Out, Doc_OutN), DR_OK, "its stream decodes");
+    d = Doc_D;
+    enc = h264_encoder_new(26, H264ENC_DECIDE_ALL, &e);
+    h264_encoder_set_frame_rate(enc, 30, 1);
+    h264_encoder_set_key_interval(enc, 120);
+    h264_encoder_set_bitrate(enc, 2000000);
+    h264_encoder_set_rc(enc, H264ENC_RC_VBR);
+    doc_start();
+    k = 0;
+    while (k < 3) { h264_encoder_encode(enc, load64(pics + (k * 8)), &n, &recon, &e); consume(recon); k = k + 1; }
+    assert((Doc_Pics == 3) && (Doc_D == d), "to the encoder's three reconstructions");
+    return 0;
+}
+
+# ================================================================
+# THE FIGURES: damage nothing says
+# ================================================================
+var Doc_At = 0;       # [DOC_RANGES] where each slice's or tile group's data begins in the file, in bytes
+var Doc_Len = 0;      # [DOC_RANGES] and how many bytes it is
+var Doc_Ranges = 0;
+var Doc_H264 = 0;     # one decoder of each, reset between streams
+var Doc_Av1 = 0;
+fn doc_range(at, len): i64 {
+    store64(Doc_At + (Doc_Ranges * 8), at);
+    store64(Doc_Len + (Doc_Ranges * 8), len);
+    Doc_Ranges = Doc_Ranges + 1;
+    return 0;
+}
+# a slice header read as the decoder will read it: its H264SliceHdr, and the unit's bytes it ends in at out_bytes
+fn doc_slice_header(nal, n, out_bytes): i64 {
+    var rb = 0; var rn = 0; var e = 0;
+    h264_rbsp_extract(nal + 1, n - 1, &rb, &rn);
+    var br = dr_br_init(rb, rn);
+    var sh = h264_slice_header_parse(br, load8(nal) & 31, (load8(nal) >> 5) & 3, h264_decoder_ps(Doc_H264), &e);
+    var want = (dr_br_bit_pos(br) + 7) >> 3;   # bytes of the RBSP; then the emulation prevention bytes among them
+    var i = 1;
+    var zeros = 0;
+    while (want > 0) {
+        var b = load8(nal + i);
+        if ((zeros < 2) || (b != 3)) { want = want - 1; }
+        if (b == 0) { zeros = zeros + 1; } else { zeros = 0; }
+        i = i + 1;
+    }
+    store64(out_bytes, i);
+    return sh;
+}
+# decode an H.264 stream whole, its pictures consumed; with find 1 the ranges of its slice data are noted
+fn doc_run_h264(f, n, find): i64 {
+    h264_decoder_reset(Doc_H264);
+    doc_start();
+    var s = h264_scan_init(f, n);
+    var nal = 0; var len = 0; var used = 0;
+    var rc = DR_OK;
+    while ((rc == DR_OK) && (h264_scan_next(s, &nal, &len) == DR_OK)) {
+        var t = load8(nal) & 31;
+        if (find && ((t == H264_NAL_SLICE) || (t == H264_NAL_IDR))) {
+            doc_slice_header(nal, len, &used);
+            doc_range(nal + used - f, len - used);
+        }
+        rc = h264_decoder_push(Doc_H264, nal, len);
+        take(Doc_H264);
+    }
+    h264_decoder_flush(Doc_H264);
+    take(Doc_H264);
+    return h264_decoder_err(Doc_H264);
+}
+fn doc_run_av1(f, n, find): i64 {
+    av1_decoder_reset(Doc_Av1);
+    doc_start();
+    var e = 0;
+    var r = dr_ivf_reader_init(f, n, &e);
+    var tu = 0; var len = 0; var pts = 0;
+    while (dr_ivf_next_frame(r, &tu, &len, &pts) == DR_OK) {
+        if (find) { doc_find_tiles(f, tu, len); }
+        var pic = av1_decoder_decode(Doc_Av1, tu, len, &e);
+        if (e != DR_OK) { return e; }
+        if (pic != 0) { consume(pic); }
+    }
+    return DR_OK;
+}
+fn doc_find_tiles(f, tu, len): i64 {   # (these streams code a frame a unit, in one frame OBU)
+    var it = av1_obu_iter_init(tu, len);
+    var seq = av1_decoder_seq(Doc_Av1);
+    var type = 0; var off = 0; var size = 0; var e = 0;
+    while (av1_obu_next(it, &type, &off, &size) == DR_OK) {
+        if (type == AV1_OBU_SEQUENCE_HEADER) { seq = av1_seq_parse(tu + off, size, &e); }
+        if (type == AV1_OBU_FRAME) {
+            var fh = av1_frame_parse_uncompressed_header(seq, av1_decoder_refs(Doc_Av1), 0, 0, tu + off, size, &e);
+            var hb = (av1_fh_bits_consumed(fh) + 7) >> 3;
+            doc_range(tu + off + hb - f, size - hb);
+        }
+    }
+    return 0;
+}
+fn doc_run(av1, f, n, find): i64 { if (av1) { return doc_run_av1(f, n, find); } return doc_run_h264(f, n, find); }
+# flips[k] of the picture data's bits, evenly spaced (0: every one), each in a stream otherwise whole: refused, other
+# pictures without an error, no change
+fn doc_flips(av1, path, flips, bits, refused, silent, same) {
+    var n = 0;
+    var f = doc_read(path, &n);
+    Doc_Ranges = 0;
+    assert_eq(doc_run(av1, f, n, 1), DR_OK, path);
+    var d = Doc_D;
+    var samples = Doc_N;
+    var total = 0;
+    var k = 0;
+    while (k < Doc_Ranges) { total = total + (load64(Doc_Len + (k * 8)) * 8); k = k + 1; }
+    assert_eq(total, bits, "bits of picture data");
+    if (flips == 0) { flips = total; }
+    var nr = 0; var ns = 0; var nn = 0;
+    k = 0;
+    while (k < flips) {
+        var b = (k * total) / flips;
+        var q = 0;
+        while (b >= (load64(Doc_Len + (q * 8)) * 8)) { b = b - (load64(Doc_Len + (q * 8)) * 8); q = q + 1; }
+        var a = f + load64(Doc_At + (q * 8)) + (b >> 3);
+        store8(a, load8(a) ^ (128 >> (b & 7)));
+        if (doc_run(av1, f, n, 0) != DR_OK) { nr = nr + 1; }
+        else { if ((Doc_D == d) && (Doc_N == samples)) { nn = nn + 1; } else { ns = ns + 1; } }
+        store8(a, load8(a) ^ (128 >> (b & 7)));
+        k = k + 1;
+    }
+    assert_eq(nr, refused, "flips refused, as docs/api.md says");
+    assert_eq(ns, silent, "flips that give other pictures without an error");
+    assert_eq(nn, same, "flips that change nothing");
+    return 0;
+}
+fn test_damage() {
+    doc_flips(0, "tests/h264/seeds/cavlc-p-layers.264", 0, 7752, 4851, 2890, 11);
+    doc_flips(0, "tests/h264/seeds/cabac-p-weighted.264", 0, 7384, 7311, 48, 25);
+    doc_flips(1, "tests/repro/inter-6frame.ivf", 400, 10344, 399, 1, 0);
+    doc_flips(1, "tests/repro/srmin-24x24.ivf", 400, 16008, 399, 1, 0);
+    return 0;
+}
+# a stream's pictures of nal_ref_idc 0 left out one at a time: no error, the others whole, one fewer
+fn test_lost_picture() {
+    var n = 0;
+    var f = doc_read("tests/h264/seeds/cabac-b-pyramid.264", &n);
+    var g = alloc(n);
+    assert_eq(doc_run_h264(f, n, 0), DR_OK, "a stream with B pictures");
+    var whole = Doc_Pics;
+    var s = h264_scan_init(f, n);
+    var nal = 0; var len = 0;
+    var lost = 0;
+    var unsaid = 0;
+    while (h264_scan_next(s, &nal, &len) == DR_OK) {
+        if (load8(nal) == H264_NAL_SLICE) {   # (nal_ref_idc 0: no reference; the stream has a slice a picture)
+            var at = nal - f;
+            memcpy(g, f, at - 3);
+            memcpy(g + at - 3, nal + len, n - (at + len));
+            lost = lost + 1;
+            if ((doc_run_h264(g, n - len - 3, 0) == DR_OK) && (Doc_Pics == (whole - 1))) { unsaid = unsaid + 1; }
+        }
+    }
+    assert_eq(lost, 3, "pictures that are no reference");
+    assert_eq(unsaid, lost, "the loss of any one goes unsaid");
+    return 0;
+}
+# C.4.4: a stream joined to itself, the second time's IDR picture with no_output_of_prior_pics_flag 1
+fn test_dropped_pictures() {
+    var n = 0;
+    var f = doc_read("tests/h264/seeds/cabac-b-pyramid.264", &n);
+    assert_eq(doc_run_h264(f, n, 0), DR_OK, "the stream alone");
+    var whole = Doc_Pics;
+    var two = alloc(n * 2);
+    memcpy(two, f, n);
+    memcpy(two + n, f, n);
+    assert_eq(doc_run_h264(two, n * 2, 0), DR_OK, "and joined to itself");
+    assert_eq(Doc_Pics, whole * 2, "every picture twice");
+    # the flag: the bit of the second IDR slice's header whose flip sets it and leaves the header's length
+    var s = h264_scan_init(two + n, n);
+    var nal = 0; var len = 0; var hb = 0; var hb2 = 0;
+    while ((h264_scan_next(s, &nal, &len) == DR_OK) && ((load8(nal) & 31) != H264_NAL_IDR)) { hb = 0; }
+    assert_eq(h264_sh_no_output_of_prior_pics(doc_slice_header(nal, len, &hb)), 0, "the flag is 0 as x264 writes it");
+    var b = 8;
+    var set = 0;
+    while ((set == 0) && (b < (hb * 8))) {
+        store8(nal + (b >> 3), load8(nal + (b >> 3)) ^ (128 >> (b & 7)));
+        var sh = doc_slice_header(nal, len, &hb2);
+        if ((sh != 0) && (hb == hb2)) {
+            set = (h264_sh_no_output_of_prior_pics(sh) == 1) && (h264_sh_frame_num(sh) == 0);
+        }
+        if (set == 0) { store8(nal + (b >> 3), load8(nal + (b >> 3)) ^ (128 >> (b & 7))); }
+        b = b + 1;
+    }
+    assert_eq(set, 1, "the flag set");
+    assert_eq(doc_run_h264(two, n * 2, 0), DR_OK, "decoded without an error");
+    assert((Doc_Pics < (whole * 2)) && (Doc_Pics >= whole), "the pictures that waited are gone");
+    # a flush before that slice
+    h264_decoder_reset(Doc_H264);
+    doc_start();
+    doc_h264_push(two, n);
+    h264_decoder_flush(Doc_H264);
+    take(Doc_H264);
+    doc_h264_push(two + n, n);
+    h264_decoder_flush(Doc_H264);
+    take(Doc_H264);
+    assert((h264_decoder_err(Doc_H264) == DR_OK) && (Doc_Pics == (whole * 2)), "flushed before it, none is");
+    return 0;
+}
+fn doc_h264_push(f, n): i64 {
+    var at = 0; var used = 0;
+    while ((at < n) && (h264_decoder_push_annexb(Doc_H264, f + at, n - at, &used) == DR_OK)) {
+        at = at + used;
+        take(Doc_H264);
+    }
+    return at;
+}
+
+fn main() {
+    alloc_init();
+    Doc_At = alloc(DOC_RANGES * 8);
+    Doc_Len = alloc(DOC_RANGES * 8);
+    Doc_H264 = h264_decoder_new();
+    Doc_Av1 = av1_decoder_new(0);
+    test_group("the pages' code is this file's");
+    test_blocks();
+    test_blocks_not_cyrius();
+    test_group("the guide's walkthroughs");
+    test_ivf_info();
+    test_stream_size();
+    test_feed();
+    test_other_sizes();
+    test_group("the api's four loops");
+    test_api_loops();
+    test_group("what no error says");
+    test_damage();
+    test_lost_picture();
+    test_dropped_pictures();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

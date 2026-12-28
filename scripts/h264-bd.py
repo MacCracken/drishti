@@ -173,6 +173,10 @@ def main():
     ap.add_argument('--refs', type=int, default=1, help="reference pictures, drishti's and x264's (openh264 uses one)")
     opt = ap.parse_args()
     decide = opt.decide if opt.decide is not None else 255 if opt.inter else 7
+    clips = INTER_CLIPS if opt.inter else CLIPS
+    names = [c for c in clips if re.search(opt.only, c)]
+    if not names:
+        raise SystemExit('h264-bd: --only %s matches no clip (there are %s)' % (opt.only, ', '.join(clips)))
     others = OTHERS if opt.base is None else ('base',) if opt.alone else ('base',) + OTHERS
     for t in ('ffmpeg', 'x264', 'h264enc'):
         if shutil.which(t) is None:
@@ -184,7 +188,6 @@ def main():
         b = subprocess.run(['cyrius', 'build', 'programs/h264-enc.cyr', PROG], cwd=ROOT, capture_output=True, text=True)
         if b.returncode:
             raise SystemExit('the encode driver does not build\n' + b.stdout[-1500:] + b.stderr[-1500:])
-    names = [c for c in (INTER_CLIPS if opt.inter else CLIPS) if re.search(opt.only, c)]
     made = {c: clip(c, opt.inter, work) for c in names}
     keys = [(c, e, q) for c in names for e in ('drishti',) + others for q in QPS]
     with ProcessPoolExecutor(opt.jobs) as ex:

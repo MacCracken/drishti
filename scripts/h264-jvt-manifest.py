@@ -27,6 +27,8 @@ THE EXPECTATION COLUMN is the ratchet for the decoder as it stands; this
 script seeds it from a decode run of drishti's program, and prints to stderr
 every vector whose refusal does not agree with the independent scope, for a
 person to resolve before the manifest is committed.
+
+Exit 0: every zip has its line; 1: a zip was left out (stderr says why), or there was none.
 """
 import hashlib
 import json
@@ -211,7 +213,10 @@ def readme_crcs():
 
 
 def main():
+    if len(sys.argv) != 3:
+        raise SystemExit(__doc__)
     zipdir, fetched = sys.argv[1], sys.argv[2]
+    lines, lost = 0, []   # the zips a line was printed for, and those left out
     crcs = readme_crcs()
     folder = {}
     with open(fetched) as f:
@@ -227,7 +232,8 @@ def main():
     print('# Made by scripts/h264-jvt-manifest.py, then reviewed by hand; edit the expect column as the decoder grows.')
     print('# Columns (tab-separated): name folder sha256 stream yuv trace width height expect scope')
     print('#   expect: all | first N | prefix N REASON | refuse REASON   (the ratchet: see conformance-h264.py)')
-    print('#   scope:  in, or the out-of-scope reasons (from ffprobe and the readme, not from drishti)')
+    print("#   scope:  in, or the out-of-scope reasons (from ffmpeg's header trace, the NAL types and the readme, "
+          'not drishti)')
     for zn in sorted(os.listdir(zipdir), key=str.lower):
         if not zn.endswith('.zip'):
             continue
@@ -252,6 +258,7 @@ def main():
             streams = [man['stream']]
         if len(streams) != 1:
             print('%s: bitstream ambiguous: %s' % (name, streams), file=sys.stderr)
+            lost.append(name)
             continue
         yuv, why = pick_yuv(names)
         if 'yuv' in man:
@@ -259,6 +266,7 @@ def main():
         if yuv is None:
             if [n for n in names if YUV_RX.search(n)]:
                 print('%s: %s' % (name, why), file=sys.stderr)
+                lost.append(name)
                 continue
             yuv = '-'   # no reference YUV in the zip: the gate can hold the vector to a refusal only
             print('%s: no reference YUV: held to a refusal only' % name, file=sys.stderr)
@@ -316,6 +324,9 @@ def main():
         h = man.get('h', fp.get('height', 0))
         digest = sha256(path)
         print('\t'.join([name, folder.get(zn, '?'), digest, streams[0], yuv, trace, str(w), str(h), expect, scope_s]))
+        lines += 1
+        if zn not in folder:
+            print('%s: %s does not say which folder it came from' % (name, fetched), file=sys.stderr)
         for extra in man.get('extra', []):
             (variant, xs, xy, xt, xw, xh, xscope) = extra[:7]
             first = extra[7] if len(extra) > 7 else None   # the stream codes the reference's first N frames only
@@ -335,7 +346,12 @@ def main():
                 xexpect = 'prefix %d %s' % (frames, reason)
             print('\t'.join([name + ':' + variant, folder.get(zn, '?'), digest, xs, xy, xt, str(xw), str(xh),
                              xexpect, xscope]))
+    if lost or lines == 0:
+        print('h264-jvt-manifest: NOT WHOLE: %d zips have their lines, left out: %s' % (
+            lines, ', '.join(lost) or 'none'), file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

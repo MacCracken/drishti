@@ -74,7 +74,8 @@ Measured against the same encoder without it (176x144, qindex 60 to 220, BD-rate
 | Butterfly | nothing tried: every stream byte for byte the same | nothing tried |
 
 **To the rate controller a cut kept as a key frame is the inter frame it chose a qindex for**: it codes again (CBR),
-learns and counts as one, and only the interval restarts there (`av1_rc_key_restart`). Learning those pictures as key
+learns and counts as one, and only the interval restarts there (`av1_rc_key_restart`, `dr_rc_key_restart` in
+`src/rc.cyr` since 0.9.7: ADR 0004's amendment). Learning those pictures as key
 frames instead took the cost of cuts out of the inter scale, which bite 5 measured carries it, and on the montage
 through CBR a target was missed by 5.35%; now by 2.50%.
 

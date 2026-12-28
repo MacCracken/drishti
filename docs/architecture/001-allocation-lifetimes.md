@@ -1,7 +1,8 @@
 # 001 — Inside a decoder or an encoder, `dr_alloc` memory dies at the next frame start
 
-**True since 0.8.5** for the streaming decoder ([ADR 0002](../adr/0002-decoder-memory-frame-arena-and-pool.md)), and
-**since 0.8.10** for the encoder ([ADR 0003](../adr/0003-encoder-memory-the-decoders-arena-and-pool.md)).
+**True since 0.8.5** for AV1's streaming decoder ([ADR 0002](../adr/0002-decoder-memory-frame-arena-and-pool.md)) and
+**since 0.8.10** for its encoder ([ADR 0003](../adr/0003-encoder-memory-the-decoders-arena-and-pool.md)); for H.264's,
+below, since 0.9.3 and 0.9.4. "The decoder" and "the encoder" are AV1's until then.
 
 While `av1_decoder_decode` runs, every `dr_alloc` is served from the decoder's frame arena (`dr_alloc_scope`). The
 arena is rewound when the next frame starts: a frame header (`FRAME_HEADER` or `FRAME`, outside large-scale tile
@@ -20,7 +21,7 @@ So a new allocation that must outlive its frame has to say so:
 | something the decoder keeps (a header) | a decoder-owned buffer (`av1_decoder_own_copy`) |
 | a frame | `dr_frame_new`: the decoder's pool owns it, and the decoder roots it if it must survive the next frame start |
 
-Three more things follow from this and are easy to break:
+Four more things follow from this and are easy to break:
 
 - **Read an OBU's header fields before the next `av1_obu_next`.** The record `av1_obu_iter_obu` returns is the
   iterator's own (0.8.12), refilled by every yield. `av1_decoder_decode_in` copies `ext`, `tid` and `sid` into locals
@@ -69,6 +70,17 @@ is served from the one of its two arenas that does not hold the last slice's hea
 `h264_decoder_flush` rewinds no arena, so it must allocate nothing that is not kept. It opens one all the same (0.9.6),
 so that what it keeps, the last picture's motion, grows where the decoder was made.
 
+**The H.264 encoder (0.9.4)** has one arena, rewound as each `h264_encoder_encode` starts, and one frame pool, swept then;
+the pool's roots are the source just given (which may be the last call's reconstruction) and the reference pictures held.
+So:
+
+| It is... | It lives |
+|---|---|
+| the bits, the NAL units, the access unit returned, and those of every attempt when rate control codes a picture again | until the next call |
+| the padded source, the reconstruction returned | until the next call, but for a reconstruction that is a reference |
+| the encoder's record, its parameter sets, the macroblock records, the last picture's vectors, the rate controller | as long as the encoder: made in `h264_encoder_new` or at the first picture |
+| a reference's filtered planes (`src/h264_me.cyr`) | as long as the encoder, taken when a picture first searches that many references |
+
 **How a mistake shows up.** `make conformance` poisons the arena at every reset: after it the whole arena reads 0xA5
 (the reset fills what was handed out since the last one; the rest still reads 0xA5 from that one). It then
 checks every output against its reference, including the memory-bound section, which feeds each committed
@@ -81,3 +93,9 @@ The same holds for the encoder: seven of its thirteen suites (`av1_enc`, `av1_en
 encoder kept past its next call reads 0xA5. Their streams must then still match the md5 anchors, and must still decode,
 in drishti, `aomdec` and dav1d, to the encoder's reconstruction. Run the encoder suites and `make conformance` after
 touching anything an encoder allocates.
+
+H.264's are held the same way. `make conformance-h264`'s `memory` section decodes 50 of the 102 vectors in scope, those
+of the smaller outputs (every one with `H264_CONF_MEMORY=all`), three times through one decoder, poisoned, and wants the
+reference's pictures and no new memory from the third; `programs/h264-enc.cyr` codes every `enc`, `rate` and `matrix` case poisoned.
+The two fuzz harnesses compare a poisoned run with a plain one, or run poisoned, and tests of `tests/h264_dec.tcyr`,
+`h264_enc`, `h264_enc_p` and `h264_rate` turn the poison on.

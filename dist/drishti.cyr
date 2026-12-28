@@ -41,7 +41,7 @@ include "lib/string.cyr"
 enum DrErrCode {
     DR_OK                = 0;   # no error
     DR_ERR_TRUNCATED     = 1;   # input ends before a field/payload completes
-    DR_ERR_BOUNDS        = 2;   # out-of-bounds read/seek, bad offset, misalignment
+    DR_ERR_BOUNDS        = 2;   # a bad argument (a null handle among them), or a value out of its range
     DR_ERR_FORBIDDEN_BIT = 3;   # forbidden/reserved bit set (e.g. H.264 7.4.1 forbidden_zero_bit)
     DR_ERR_BAD_LEB128    = 4;   # leb128 >8 bytes or value >32 bits (AV1 spec 4.10.5 conformance)
     DR_ERR_BAD_VLC       = 5;   # malformed variable-length code (uvlc / exp-Golomb overflow)
@@ -59,7 +59,7 @@ enum DrErrCode {
 enum DrSniffKind {
     DR_SNIFF_UNKNOWN = 0;   # neither IVF nor Annex-B
     DR_SNIFF_IVF     = 1;   # IVF container ("DKIF" magic)
-    DR_SNIFF_ANNEXB  = 2;   # raw Annex-B byte stream (00 00 01 / 00 00 00 01)
+    DR_SNIFF_ANNEXB  = 2;   # raw Annex-B byte stream (two zero bytes or more, then 01)
 }
 
 # ================================================================
@@ -126,6 +126,7 @@ var Dr_Alloc_Calls = 0;       # allocations asked for since the last dr_alloc_fa
 var Dr_Alloc_Arena = 0;       # the scope's DrArena (0 = no scope: the global allocator)
 var Dr_Alloc_Persist = 0;     # > 0: inside dr_persist_begin / end, dr_alloc bypasses the arena
 var Dr_Alloc_Poison = 0;      # 1: dr_arena_reset fills what it frees with 0xA5 first (a stale pointer reads garbage)
+var Dr_Alloc_Guard = 0;       # 1: every block is followed by a red zone (THE GUARD, below)
 var Dr_Alloc_Global = 0;      # bytes taken from the stdlib's heaps: an arena's chunks whole, all else block by block
 var Dr_Process_Ptr = 0;       # the next free byte of the process's chunk (dr_alloc_process), and its end
 var Dr_Process_End = 0;
@@ -219,6 +220,7 @@ fn dr_copy(dst, src, n): i64 {
 }
 # alloc(), counted
 fn dr_alloc_global(size): i64 {
+    if (Dr_Alloc_Guard != 0) { return dr_guard_block(DR_GUARD_HEAP, 0, size); }
     var p = alloc(size);
     if (p != 0) { Dr_Alloc_Global = Dr_Alloc_Global + ((size + 7) & (0 - 8)); }
     return p;
@@ -286,6 +288,7 @@ fn dr_alloc_keep(size): i64 {
 # trace's text) is a block of its own.
 fn dr_alloc_serve_process(size): i64 {
     if ((size <= 0) || (size > DR_ALLOC_MAX)) { return 0; }
+    if (Dr_Alloc_Guard != 0) { return dr_guard_block(DR_GUARD_PROCESS, 0, size); }
     var sz = (size + 7) & (0 - 8);
     var p = 0;
     if (sz >= DR_PROCESS_CHUNK) {
@@ -322,6 +325,225 @@ fn dr_alloc_scope(a): i64 {
 }
 fn dr_alloc_set_poison(on): i64 { Dr_Alloc_Poison = on; return 0; }
 fn dr_alloc_global_bytes(): i64 { return Dr_Alloc_Global; }
+
+# ================================================================
+# THE GUARD (0.9.8) — a test mode, beside dr_alloc_set_poison, for a block made too small. A write past its end lands
+# in whatever the allocator handed out next: nothing faults, and a suite sees it only when that block's content comes
+# out in an answer (four planted overruns passed every suite, the fuzzer and the gate sections run on them). With
+# dr_alloc_set_guard(1) every block drishti takes from then on, an arena's, a kept one or the process's, is followed by
+# a RED ZONE of DR_GUARD_BYTE, from the byte after the last one asked for. dr_alloc_guard_check(&size) looks at every
+# zone and answers with the number of the first block written past, its size at &size (blocks are numbered from 1 as
+# they are taken; the lowest of those found so far), or 0.
+#
+# THE ZONE IS AS WIDE AS AN EIGHTH OF ITS BLOCK, from DR_GUARD_MIN to DR_GUARD_MAX bytes: a write that strides over a
+# plane or a grid by its rows lands inside it when the block holds eight rows or more, where a word or two after the
+# block would be stepped over (docs/guides/verification.md, "A canary must span the blast radius").
+#
+# WHEN A BLOCK DIES ITS ZONE IS CHECKED: an arena's blocks at the reset or release that ends them, a pooled frame's
+# planes when the pool poisons or reuses them (dr_guard_refit, src/frame.cyr). A pooled frame laid out for a smaller
+# picture than its planes can hold has its zones moved up to that picture's last byte.
+#
+# WHAT IT DOES NOT SEE: a read past a block, unless what it reads there changes an answer (a zone reads
+# DR_GUARD_BYTE where fresh memory read 0); a write that jumps the zone; a write before a block, unless into the zone
+# of the one before; the unused end of a kept buffer grown for a larger picture; a buffer on the stack or in a module
+# global. Blocks taken before the mode went on have no zone.
+#
+# Turning the mode on or off forgets every zone. So must a test whose caller takes memory back from under drishti
+# (alloc_reset, a caller's scope), or the zones there are read as the caller left them. Off, an allocation costs one
+# load and test and takes what it always took; on, dr_alloc_global_bytes counts the zones too.
+# ================================================================
+enum DrGuardConst {
+    DR_GUARD_MIN  = 256;       # a zone's bytes at least, past the block's rounding to words
+    DR_GUARD_MAX  = 65536;     # ...and at most
+    DR_GUARD_BYTE = 0xDB;      # neither the poison (0xA5) nor a value the codecs fill with; as a pointer it faults
+    DR_GUARD_HEAP    = 0;      # where a block comes from: alloc()
+    DR_GUARD_ARENA   = 1;      # a DrArena
+    DR_GUARD_PROCESS = 2;      # the process's own
+    # a guarded block's record, DR_GREC_SIZE bytes; record 0 is none
+    DR_GREC_AT   = 0;     # the block (0: a free record)
+    DR_GREC_ASKED = 8;    # the bytes it was asked for, or was last laid out again for
+    DR_GREC_END  = 16;    # the end of its zone
+    DR_GREC_NUM  = 24;    # its number
+    DR_GREC_PREV = 32;    # the record of the block its arena handed out before it; of a free record, the next free one
+    DR_GREC_SIZE = 40;
+}
+var Dr_Guard_Rec = 0;       # the records (from the freelist heap: a caller's scope does not take them)
+var Dr_Guard_RecCap = 0;    # records there is room for
+var Dr_Guard_RecN = 1;      # records used so far, free ones among them
+var Dr_Guard_RecFree = 0;   # the first free record
+var Dr_Guard_Ar = 0;        # { arena, the record of its newest block }, 16 bytes an arena seen
+var Dr_Guard_ArCap = 0;
+var Dr_Guard_ArN = 0;
+var Dr_Guard_ArLast = 0;    # the one found last: a run of allocations is most often one arena's
+var Dr_Guard_Hint[256];     # 256 u64: by a block's address, the record dr_guard_refit last found it in
+var Dr_Guard_Num = 0;       # blocks guarded since the mode went on
+var Dr_Guard_Bad = 0;       # the number of the first block found written past, 0 none
+var Dr_Guard_BadSize = 0;   # ...and the bytes it was asked for
+fn dr_alloc_set_guard(on): i64 {
+    Dr_Alloc_Guard = on != 0;
+    Dr_Guard_RecN = 1;
+    Dr_Guard_RecFree = 0;
+    Dr_Guard_ArN = 0;
+    Dr_Guard_Num = 0;
+    Dr_Guard_Bad = 0;
+    Dr_Guard_BadSize = 0;
+    return 0;
+}
+fn dr_alloc_guard_check(out_size): i64 {
+    var i = 1;
+    while (i < Dr_Guard_RecN) {
+        var r = Dr_Guard_Rec + (i * DR_GREC_SIZE);
+        if (load64(r) != 0) { dr_guard_look(r); }
+        i = i + 1;
+    }
+    store64(out_size, Dr_Guard_BadSize);
+    return Dr_Guard_Bad;
+}
+# the bytes a block of size takes with its zone
+fn dr_guard_span(size): i64 {
+    var sz = (size + 7) & (0 - 8);
+    var z = (sz >> 3) & (0 - 8);
+    if (z < DR_GUARD_MIN) { z = DR_GUARD_MIN; }
+    if (z > DR_GUARD_MAX) { z = DR_GUARD_MAX; }
+    return sz + z;
+}
+# a table of n entries of `each` bytes made to hold one more (its address at p, its capacity at p_cap): 1, or 0 when
+# there is no memory
+fn dr_guard_room(p, p_cap, n, each): i64 {
+    if (n < load64(p_cap)) { return 1; }
+    var cap = (load64(p_cap) * 2) + 64;
+    var t = fl_alloc(cap * each);
+    if (t == 0) { return 0; }
+    if (load64(p) != 0) {
+        dr_copy(t, load64(p), n * each);
+        fl_free(load64(p));
+    }
+    store64(p, t);
+    store64(p_cap, cap);
+    return 1;
+}
+# arena a's word for the record of its newest block; 0 when there is no memory for one
+fn dr_guard_newest(a): i64 {
+    if (Dr_Guard_ArLast < Dr_Guard_ArN) {
+        if (load64(Dr_Guard_Ar + (Dr_Guard_ArLast * 16)) == a) { return Dr_Guard_Ar + (Dr_Guard_ArLast * 16) + 8; }
+    }
+    var i = 0;
+    while ((i < Dr_Guard_ArN) && (load64(Dr_Guard_Ar + (i * 16)) != a)) { i = i + 1; }
+    if (i == Dr_Guard_ArN) {
+        if (dr_guard_room(&Dr_Guard_Ar, &Dr_Guard_ArCap, i, 16) == 0) { return 0; }
+        store64(Dr_Guard_Ar + (i * 16), a);
+        store64(Dr_Guard_Ar + (i * 16) + 8, 0);
+        Dr_Guard_ArN = i + 1;
+    }
+    Dr_Guard_ArLast = i;
+    return Dr_Guard_Ar + (i * 16) + 8;
+}
+# the zone from `from` (any byte) to the word boundary end: laid, or 1 when it is whole
+fn dr_guard_lay(from, end): i64 {
+    while ((from & 7) != 0) { store8(from, DR_GUARD_BYTE); from = from + 1; }
+    return dr_fill(from, DR_GUARD_BYTE, end - from);
+}
+fn dr_guard_whole(from, end): i64 {
+    while ((from & 7) != 0) {
+        if (load8(from) != DR_GUARD_BYTE) { return 0; }
+        from = from + 1;
+    }
+    var w = DR_GUARD_BYTE * 0x0101010101010101;
+    while ((from + 64) <= end) {
+        if ((load64(from) != w) || (load64(from + 8) != w) || (load64(from + 16) != w) || (load64(from + 24) != w)
+          || (load64(from + 32) != w) || (load64(from + 40) != w) || (load64(from + 48) != w)
+          || (load64(from + 56) != w)) {
+            return 0;
+        }
+        from = from + 64;
+    }
+    while (from < end) {
+        if (load64(from) != w) { return 0; }
+        from = from + 8;
+    }
+    return 1;
+}
+# record r's zone looked at
+fn dr_guard_look(r): i64 {
+    if (dr_guard_whole(load64(r) + load64(r + DR_GREC_ASKED), load64(r + DR_GREC_END))) { return 1; }
+    if ((Dr_Guard_Bad == 0) || (load64(r + DR_GREC_NUM) < Dr_Guard_Bad)) {
+        Dr_Guard_Bad = load64(r + DR_GREC_NUM);
+        Dr_Guard_BadSize = load64(r + DR_GREC_ASKED);
+    }
+    return 0;
+}
+# a block of size bytes and its zone, from alloc(), arena a or the process's chunk; 0 as the allocator it is taken
+# from answers 0, and when there is no memory for its record
+fn dr_guard_block(from, a, size): i64 {
+    if ((size <= 0) || (size > DR_ALLOC_MAX)) { return 0; }
+    var newest = 0;
+    if (from == DR_GUARD_ARENA) {
+        newest = dr_guard_newest(a);
+        if (newest == 0) { return 0; }
+    }
+    if (Dr_Guard_RecFree == 0) {
+        if (dr_guard_room(&Dr_Guard_Rec, &Dr_Guard_RecCap, Dr_Guard_RecN, DR_GREC_SIZE) == 0) { return 0; }
+    }
+    var span = dr_guard_span(size);
+    var p = 0;
+    Dr_Alloc_Guard = 0;   # (block and zone are one plain request, and an arena's new chunk takes no zone of its own)
+    if (from == DR_GUARD_HEAP) { p = dr_alloc_global(span); }
+    if (from == DR_GUARD_ARENA) { p = dr_arena_alloc(a, span); }
+    if (from == DR_GUARD_PROCESS) { p = dr_alloc_serve_process(span); }
+    Dr_Alloc_Guard = 1;
+    if (p == 0) { return 0; }
+    var i = Dr_Guard_RecFree;
+    if (i != 0) { Dr_Guard_RecFree = load64(Dr_Guard_Rec + (i * DR_GREC_SIZE) + DR_GREC_PREV); }
+    else { i = Dr_Guard_RecN; Dr_Guard_RecN = i + 1; }
+    Dr_Guard_Num = Dr_Guard_Num + 1;
+    var r = Dr_Guard_Rec + (i * DR_GREC_SIZE);
+    store64(r, p);
+    store64(r + DR_GREC_ASKED, size);
+    store64(r + DR_GREC_END, p + span);
+    store64(r + DR_GREC_NUM, Dr_Guard_Num);
+    store64(r + DR_GREC_PREV, 0);
+    if (newest != 0) {
+        store64(r + DR_GREC_PREV, load64(newest));
+        store64(newest, i);
+    }
+    dr_guard_lay(p + size, p + span);
+    return p;
+}
+# arena a's blocks taken since mark m (0: all of them) are dead: each zone looked at, its record freed. A mark is the
+# end of the newest block's zone when it was made; one made before the mode went on is none's, and all go.
+fn dr_guard_release(a, m): i64 {
+    var newest = dr_guard_newest(a);
+    if (newest == 0) { return 0; }
+    var i = load64(newest);
+    while (i != 0) {
+        var r = Dr_Guard_Rec + (i * DR_GREC_SIZE);
+        if (load64(r + DR_GREC_END) == m) { break; }
+        dr_guard_look(r);
+        var prev = load64(r + DR_GREC_PREV);
+        store64(r, 0);
+        store64(r + DR_GREC_PREV, Dr_Guard_RecFree);
+        Dr_Guard_RecFree = i;
+        i = prev;
+    }
+    store64(newest, i);
+    return 0;
+}
+# the block p, given back and about to serve as one of size bytes, at most what it was made for: its zone looked at,
+# then laid again from its new last byte. A block without a zone is left alone.
+fn dr_guard_refit(p, size): i64 {
+    var hint = &Dr_Guard_Hint + (((p >> 4) & 255) * 8);
+    var i = load64(hint);
+    if ((i == 0) || (i >= Dr_Guard_RecN) || (load64(Dr_Guard_Rec + (i * DR_GREC_SIZE)) != p)) {
+        i = 1;
+        while ((i < Dr_Guard_RecN) && (load64(Dr_Guard_Rec + (i * DR_GREC_SIZE)) != p)) { i = i + 1; }
+        if (i == Dr_Guard_RecN) { return 0; }
+        store64(hint, i);
+    }
+    var r = Dr_Guard_Rec + (i * DR_GREC_SIZE);
+    dr_guard_look(r);
+    store64(r + DR_GREC_ASKED, size);
+    return dr_guard_lay(p + size, load64(r + DR_GREC_END));
+}
 
 # ================================================================
 # DrArena — a chain of chunks taken from the Allocator it was made in, bump-allocated. dr_arena_reset rewinds to the
@@ -388,6 +610,7 @@ fn dr_arena_grow(a, need): i64 {
 }
 fn dr_arena_alloc(a, size): i64 {
     if ((size <= 0) || (size > DR_ALLOC_MAX)) { return 0; }   # refused before the rounding below can wrap
+    if (Dr_Alloc_Guard != 0) { return dr_guard_block(DR_GUARD_ARENA, a, size); }
     var sz = (size + 7) & (0 - 8);
     var p = load64(a + DR_ARENA_PTR);
     if ((p == 0) || (sz > (load64(a + DR_ARENA_END) - p))) {
@@ -407,6 +630,7 @@ fn dr_arena_alloc(a, size): i64 {
 # candidate arena at every candidate.
 fn dr_arena_reset(a): i64 {
     if (a == 0) { return 0; }
+    if (Dr_Alloc_Guard != 0) { dr_guard_release(a, 0); }
     if (Dr_Alloc_Poison != 0) {
         var c = load64(a + DR_ARENA_FIRST);
         var cur = load64(a + DR_ARENA_CUR);
@@ -457,6 +681,7 @@ fn dr_arena_release(a, m): i64 {
         }
     }
     if (found == 0) { return 0; }
+    if (Dr_Alloc_Guard != 0) { dr_guard_release(a, m); }
     if (Dr_Alloc_Poison != 0) {
         if (c == cur) {
             dr_fill(m, 0xA5, ptr - m);
@@ -551,15 +776,16 @@ fn dr_err_detail(e): i64 {
 }
 
 # ================================================================
-# Error name lookup — returns a cstring (never null). Family-band
-# codes fall through to per-band names so an unmapped family code
-# still prints something meaningful.
+# Error name lookup — returns a cstring (never null), and says so to
+# the compiler: println of an ': i64' result prints a number, here an
+# address (0.9.8). Family-band codes fall through to per-band names so
+# an unmapped family code still prints something meaningful.
 # ================================================================
 
-fn dr_err_name(code): i64 {
+fn dr_err_name(code): cstring {
     if (code == DR_OK)                { return "ok"; }
     if (code == DR_ERR_TRUNCATED)     { return "truncated input"; }
-    if (code == DR_ERR_BOUNDS)        { return "out-of-bounds read"; }
+    if (code == DR_ERR_BOUNDS)        { return "bad argument or value out of range"; }
     if (code == DR_ERR_FORBIDDEN_BIT) { return "forbidden bit set"; }
     if (code == DR_ERR_BAD_LEB128)    { return "bad leb128"; }
     if (code == DR_ERR_BAD_VLC)       { return "bad variable-length code"; }
@@ -575,22 +801,14 @@ fn dr_err_name(code): i64 {
     return "unknown error";
 }
 
-# Print an error name to stderr (fd 2).
-fn dr_err_print_name(code): i64 {
-    var name = dr_err_name(code);
-    syscall(1, 2, name, strlen(name));
-    return 0;
-}
-
 # ================================================================
 # dr_sniff — classify a byte buffer as IVF / Annex-B / unknown.
 #
 # IVF:     bytes 0-3 == "DKIF" (needs len >= 4). Full header
 #          validation is dr_ivf_reader_init's job — sniff is cheap.
-# Annex-B: 4-byte start code 00 00 00 01 checked BEFORE the 3-byte
-#          00 00 01 (the 3-byte probe would match the 4-byte prefix
-#          bytes 0-2 = 00 00 00 and misreport). H.264 spec Annex B /
-#          H.265 Annex B byte-stream NAL unit syntax.
+# Annex-B: 00 00 01 with any number of zero bytes in front, the first
+#          of a stream's NAL units (H.264 B.1.1 and H.265 B.2.1: the
+#          leading_zero_8bits and the zero_byte, no part of the unit).
 # Every read is bounds-checked against len; never reads past buf+len.
 # ================================================================
 
@@ -601,16 +819,10 @@ fn dr_sniff(buf, len): i64 {
           && (load8(buf + 2) == 0x49) && (load8(buf + 3) == 0x46)) {
             return DR_SNIFF_IVF;
         }
-        if ((load8(buf) == 0) && (load8(buf + 1) == 0)
-          && (load8(buf + 2) == 0) && (load8(buf + 3) == 1)) {
-            return DR_SNIFF_ANNEXB;
-        }
     }
-    if (len >= 3) {
-        if ((load8(buf) == 0) && (load8(buf + 1) == 0) && (load8(buf + 2) == 1)) {
-            return DR_SNIFF_ANNEXB;
-        }
-    }
+    var z = 0;
+    while ((z < len) && (load8(buf + z) == 0)) { z = z + 1; }
+    if ((z >= 2) && (z < len) && (load8(buf + z) == 1)) { return DR_SNIFF_ANNEXB; }
     return DR_SNIFF_UNKNOWN;
 }
 
@@ -633,7 +845,7 @@ fn dr_sniff_fourcc(buf, len): i64 {
 
 # @public — drishti bit I/O: MSB-first bitreader/bitwriter + the shared
 # variable-length codes every video family parses (leb128, uvlc,
-# exp-Golomb ue(v)/se(v)) + little/big-endian byte helpers.
+# exp-Golomb ue(v)/se(v)) + little-endian byte helpers.
 #
 # FLAT module (no includes) — stdlib resolves via cyrius.cyml; wiring in
 # src/main.cyr. Depends on src/drishti.cyr (DR_ERR_* codes) only.
@@ -653,22 +865,22 @@ fn dr_sniff_fourcc(buf, len): i64 {
 #   +16: pos — bit cursor (bits consumed since buf[0] bit 7)
 #   +24: err — sticky error code (DR_OK until first fault)
 #
-# DrBw bitwriter layout (40 bytes, heap):
+# DrBw bitwriter layout (48 bytes, heap):
 #   +0:  buf — owned output buffer (auto-grows by doubling)
 #   +8:  cap — current capacity in BYTES
 #   +16: pos — bit cursor (bits written)
 #   +24: err — sticky error code
 #   +32: home — where it was made (dr_alloc_home), and where buf grows (dr_alloc_grow)
+#   +40: counts — 1 for a writer whose bits only are wanted (dr_bw_set_counts)
 
-# Hard cap on bitwriter growth: 1 GiB. A writer asked to exceed it
+# Hard cap on a bitwriter's bytes: 1 GiB. A writer asked for more
 # faults with DR_ERR_OVERSIZE instead of eating the machine.
 enum DrBwLimits {
     DR_BW_MAX_BYTES = 1073741824;   # 1 << 30
 }
 
 # ================================================================
-# Endian byte helpers — shared by ivf.cyr and the codec families.
-# LE for IVF/RIFF-style containers, BE for MP4/avcC-style boxes.
+# Little-endian byte helpers — IVF's fields (src/ivf.cyr).
 # Callers own the bounds check (these are raw pointer reads).
 # ================================================================
 
@@ -702,29 +914,6 @@ fn dr_wr_le32(p, v): i64 {
 fn dr_wr_le64(p, v): i64 {
     dr_wr_le32(p, v & 0xFFFFFFFF);
     dr_wr_le32(p + 4, (v >> 32) & 0xFFFFFFFF);
-    return 0;
-}
-
-fn dr_rd_be16(p): i64 {
-    return (load8(p) << 8) + load8(p + 1);
-}
-
-fn dr_rd_be32(p): i64 {
-    return (load8(p) << 24) + (load8(p + 1) << 16) + (load8(p + 2) << 8)
-    + load8(p + 3);
-}
-
-fn dr_wr_be16(p, v): i64 {
-    store8(p, (v >> 8) & 255);
-    store8(p + 1, v & 255);
-    return 0;
-}
-
-fn dr_wr_be32(p, v): i64 {
-    store8(p, (v >> 24) & 255);
-    store8(p + 1, (v >> 16) & 255);
-    store8(p + 2, (v >> 8) & 255);
-    store8(p + 3, v & 255);
     return 0;
 }
 
@@ -762,7 +951,9 @@ fn dr_br_set_err(br, code): i64 {
     return load64(br + 24);
 }
 
-# Bits remaining (0 when exhausted or after a fault froze the cursor).
+# Bits between the cursor and the buffer's end. A fault freezes the
+# cursor and leaves them counted, whatever they are: a loop that reads
+# while some are left must stop at dr_br_err as well.
 #inline
 fn dr_br_bits_left(br): i64 {
     return (load64(br + 8) << 3) - load64(br + 16);
@@ -1112,7 +1303,8 @@ fn dr_ns_read(br, n, out): i64 {
 
 # Create a bitwriter with an initial capacity hint in bytes (values
 # < 16 are rounded up to 16). The buffer auto-grows by doubling up to
-# DR_BW_MAX_BYTES. Returns the DrBw handle, or 0 on allocation failure.
+# DR_BW_MAX_BYTES. Returns the DrBw handle, or 0 on allocation failure
+# and for a hint past that limit.
 fn dr_bw_init(cap_hint): i64 {
     var cap = cap_hint;
     if (cap < 16) { cap = 16; }
@@ -1132,6 +1324,7 @@ fn dr_bw_init(cap_hint): i64 {
 
 # A writer whose bits only are wanted, never its bytes (counts 1): a caller that can work out how many bits it would
 # write may pass them over (dr_bw_pass) without writing them. What dr_bw_put_bit and _bits are given is written still.
+# dr_bw_reset leaves this set: a trial writer is told once and reused for every measurement.
 fn dr_bw_set_counts(bw, counts): i64 {
     store64(bw + 40, counts);
     return DR_OK;
@@ -1179,23 +1372,23 @@ fn dr_bw_buf(bw): i64 {
     return load64(bw);
 }
 
-# Internal: ensure room for extra_bits more bits, doubling the buffer.
-# Sets sticky DR_ERR_OVERSIZE past DR_BW_MAX_BYTES, DR_ERR_OOM on a
-# failed allocation. Returns DR_OK / error code.
+# Internal: ensure room for extra_bits more bits, doubling the buffer
+# (to DR_BW_MAX_BYTES where its double is more). Sets sticky
+# DR_ERR_OVERSIZE when the bytes needed are past DR_BW_MAX_BYTES,
+# DR_ERR_OOM on a failed allocation. Returns DR_OK / error code.
 fn dr_bw_ensure(bw, extra_bits): i64 {
     var e = load64(bw + 24);
     if (e != DR_OK) { return e; }
     var need_bytes = (load64(bw + 16) + extra_bits + 7) >> 3;
     var cap = load64(bw + 8);
     if (need_bytes <= cap) { return DR_OK; }
-    var new_cap = cap;
-    while (new_cap < need_bytes) {
-        new_cap = new_cap << 1;
-        if (new_cap > DR_BW_MAX_BYTES) {
-            store64(bw + 24, DR_ERR_OVERSIZE);
-            return DR_ERR_OVERSIZE;
-        }
+    if (need_bytes > DR_BW_MAX_BYTES) {
+        store64(bw + 24, DR_ERR_OVERSIZE);
+        return DR_ERR_OVERSIZE;
     }
+    var new_cap = cap;
+    while (new_cap < need_bytes) { new_cap = new_cap << 1; }
+    if (new_cap > DR_BW_MAX_BYTES) { new_cap = DR_BW_MAX_BYTES; }
     var new_buf = dr_alloc_grow(load64(bw + 32), new_cap);
     if (new_buf == 0) {
         store64(bw + 24, DR_ERR_OOM);
@@ -1631,6 +1824,8 @@ fn dr_ivf_writer_ensure(w, extra): i64 {
 
 # Create an IVF writer and emit the 32-byte header (version 0,
 # hdr_size 32, frame count 0 — patched by dr_ivf_writer_finish).
+# A pts counts ticks of tb_num / tb_den seconds: 1 and 30 for 30
+# pictures a second at pts 0, 1, 2 (the frame rate turned over).
 # Validates: width/height in [0, 65535], tb_num/tb_den in
 # [0, 0xFFFFFFFF] (u16/u32 fields — DR_ERR_BAD_HEADER otherwise).
 # fourcc is any u32 (use DR_FOURCC_*). Returns the DrIvfWriter, or 0
@@ -1788,6 +1983,15 @@ fn dr_clip1(x, bit_depth): i64 {
     return x;
 }
 
+# Clip3(lo, hi, x) — x held to lo .. hi (lo <= hi), its arguments in the order
+# the specs write them (H.264 5-8).
+#inline
+fn dr_clip3(lo, hi, x): i64 {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
 # Allocate a planar frame. width/height are luma dimensions (> 0);
 # num_planes is 1 (mono) or 3; subx/suby are 0/1 chroma subsampling
 # (ignored when mono); bit_depth is 8/10/12; border in
@@ -1922,8 +2126,9 @@ fn dr_frame_lay_plane(f, p, buf, width, height, alloc_w, alloc_h, subx, suby, bo
 # dr_frame_new / dr_frame_new_ext take from it: a frame no root holds whose plane buffers are large enough is laid
 # out again and zeroed (exactly what a fresh one would hold). When no free frame is large enough, an IDLE one with the
 # same plane count — neither taken nor held since DR_FPOOL_IDLE sweeps ago — is REGROWN if there is one (0.8.12; the
-# largest such): each plane buffer too small for the request is replaced by one of at least twice its capacity (the
-# old one is abandoned: the allocator cannot free it). Otherwise a new frame is kept (dr_alloc_keep) and registered.
+# largest such): each plane buffer too small for the request is replaced by one of at least twice its capacity, or as
+# large as the owner's largest frame needs (DR_FPOOL_MOST, 0.9.8), if that is less (the old one is abandoned: the
+# allocator cannot free it). Otherwise a new frame is kept (dr_alloc_keep) and registered.
 # Before 0.8.12 there was no regrowth: a stream of growing frames left every smaller frame free for ever and the pool
 # held the SUM of every size it had seen. Now a frame that has fallen out of use is recycled, so the entry count stays
 # near the most frames held at once and what growth abandons is a doubling series per entry, under twice the entry's
@@ -1940,7 +2145,8 @@ enum DrFramePoolOff {
     DR_FPOOL_CAP   = 8;    # the entry array's capacity
     DR_FPOOL_ENT   = 16;   # the entry array (DR_FPOOL_CAP * DR_FPENT_SIZE bytes)
     DR_FPOOL_GEN   = 24;   # the generation: sweeps since the pool was made
-    DR_FPOOL_SIZE  = 32;   # bytes
+    DR_FPOOL_MOST  = 32;   # the luma samples of the largest frame its owner will take (0: not told), for a regrowth
+    DR_FPOOL_SIZE  = 40;   # bytes
     DR_FPENT_FRAME = 0;
     DR_FPENT_INUSE = 8;
     DR_FPENT_BUF   = 16;   # [3]
@@ -1958,7 +2164,14 @@ fn dr_frame_pool_new(): i64 {
     store64(pool + DR_FPOOL_CAP, 16);
     store64(pool + DR_FPOOL_ENT, ent);
     store64(pool + DR_FPOOL_GEN, 0);
+    store64(pool + DR_FPOOL_MOST, 0);
     return pool;
+}
+# The owner's frames never have more than `samples` luma samples as allocated: a regrown plane stops at what that
+# frame's has instead of doubling past it (0.9.8). A frame that asks for more all the same gets it.
+fn dr_frame_pool_set_most(pool, samples): i64 {
+    store64(pool + DR_FPOOL_MOST, samples);
+    return DR_OK;
 }
 # make pool the active one (0: none); returns the previously active pool, to restore it
 fn dr_frame_pool_use(pool): i64 {
@@ -1998,6 +2211,9 @@ fn dr_frame_pool_poison_free(pool): i64 {
             var p = 0;
             while (p < 3) {
                 if (load64(e + DR_FPENT_BUF + (p * 8)) != 0) {
+                    if (Dr_Alloc_Guard != 0) {   # (the whole plane is poisoned: its red zone begins past all of it)
+                        dr_guard_refit(load64(e + DR_FPENT_BUF + (p * 8)), load64(e + DR_FPENT_BCAP + (p * 8)));
+                    }
                     dr_fill(load64(e + DR_FPENT_BUF + (p * 8)), 0xA5, load64(e + DR_FPENT_BCAP + (p * 8)));
                 }
                 p = p + 1;
@@ -2073,8 +2289,12 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
                 var need2 = dr_frame_plane_bytes(rp, alloc_w, alloc_h, subx, suby, border);
                 var old = load64(best + DR_FPENT_BCAP + (rp * 8));
                 if (old < need2) {
-                    # at least twice the old capacity; under the DrFrameLimits caps that is below 2 GiB
+                    # at least twice the old capacity, up to the owner's largest frame's (DR_FPOOL_MOST); under the
+                    # DrFrameLimits caps that is below 2 GiB
                     var nc = 2 * old;
+                    var most = load64(pool + DR_FPOOL_MOST) * 2;   # u16 samples
+                    if (rp > 0) { most = (most >> subx) >> suby; }
+                    if ((most > 0) && (nc > most)) { nc = most; }
                     if (nc < need2) { nc = need2; }
                     var nbuf = dr_alloc_keep(nc);   # u16 samples
                     if (nbuf == 0) { store64(out_err, DR_ERR_OOM); return 0; }
@@ -2097,6 +2317,10 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
         var bf = load64(best + DR_FPENT_FRAME);
         var bp = 0;
         while (bp < num_planes) {
+            if (Dr_Alloc_Guard != 0) {   # a plane larger than this picture needs: its red zone begins at its need
+                dr_guard_refit(load64(best + DR_FPENT_BUF + (bp * 8)),
+                  dr_frame_plane_bytes(bp, alloc_w, alloc_h, subx, suby, border));
+            }
             dr_frame_lay_plane(bf, bp, load64(best + DR_FPENT_BUF + (bp * 8)), width, height, alloc_w, alloc_h, subx,
               suby, border);
             bp = bp + 1;
@@ -3111,7 +3335,7 @@ fn av1_obu_byte_alignment_ok(buf, size, pos): i64 {
 
 # obu_type -> printable cstring (never null). Table from spec 6.2.2.
 # test seam (0.8.12): no caller in src/ or programs/; the suites read through it
-fn av1_obu_type_name(type): i64 {
+fn av1_obu_type_name(type): cstring {
     if (type == AV1_OBU_SEQUENCE_HEADER)        { return "sequence_header"; }
     if (type == AV1_OBU_TEMPORAL_DELIMITER)     { return "temporal_delimiter"; }
     if (type == AV1_OBU_FRAME_HEADER)           { return "frame_header"; }
@@ -4521,11 +4745,6 @@ fn av1_fh_gm_type(fh, ref): i64 { return load64(fh + AV1FH_GM_TYPE + ((ref - 1) 
 fn av1_fh_gm_param(fh, ref, idx): i64 { return load64(fh + AV1FH_GM_PARAMS + (((ref - 1) * 6 + idx) * 8)); }
 fn av1_fh_grain(fh): i64 { return fh + AV1FH_GRAIN; }   # the film_grain_params block (Av1FgOff)
 fn av1_fh_apply_grain(fh): i64 { return load64(fh + AV1FH_GRAIN + AV1FG_APPLY); }
-fn av1_fh_grain_seed(fh): i64 { return load64(fh + AV1FH_GRAIN + AV1FG_SEED); }
-fn av1_fh_update_grain(fh): i64 { return load64(fh + AV1FH_GRAIN + AV1FG_UPDATE); }
-fn av1_fh_num_y_points(fh): i64 { return load64(fh + AV1FH_GRAIN + AV1FG_NUM_Y); }
-fn av1_fh_num_cb_points(fh): i64 { return load64(fh + AV1FH_GRAIN + AV1FG_NUM_CB); }
-fn av1_fh_num_cr_points(fh): i64 { return load64(fh + AV1FH_GRAIN + AV1FG_NUM_CR); }
 fn av1_fh_bits_consumed(fh): i64 { return load64(fh + AV1FH_BITS_CONSUMED); }
 
 # ================================================================
@@ -6377,7 +6596,7 @@ fn av1_frame_update_refs(refs, s, fh): i64 {
 
 # frame_type -> printable cstring (never null). Table from spec 6.8.2.
 # test seam (0.8.12): no caller in src/ or programs/; the suites read through it
-fn av1_frame_type_name(frame_type): i64 {
+fn av1_frame_type_name(frame_type): cstring {
     if (frame_type == AV1_KEY_FRAME)        { return "key"; }
     if (frame_type == AV1_INTER_FRAME)      { return "inter"; }
     if (frame_type == AV1_INTRA_ONLY_FRAME) { return "intra_only"; }
@@ -32356,8 +32575,6 @@ fn av1_tg_start(tg): i64 { return load64(tg + AV1TG_TGSTART); }
 fn av1_tg_end(tg): i64 { return load64(tg + AV1TG_TGEND); }
 # test seam (0.8.12): no caller in src/ or programs/; the suites read through it
 fn av1_tg_num_tiles(tg): i64 { return load64(tg + AV1TG_NUMTILES); }
-# tiles carried by THIS group (tg_end - tg_start + 1).
-fn av1_tg_count(tg): i64 { return (load64(tg + AV1TG_TGEND) - load64(tg + AV1TG_TGSTART)) + 1; }
 fn av1_tg_tile_offset(tg, tile_num): i64 { return load64(load64(tg + AV1TG_OFFS) + (tile_num * 8)); }
 fn av1_tg_tile_size(tg, tile_num): i64 { return load64(load64(tg + AV1TG_SIZES) + (tile_num * 8)); }
 # tileRow / tileCol from TileNum (5.11.1): row-major over the TileCols x TileRows grid.
@@ -33235,12 +33452,18 @@ fn av1_decoder_new_in(dpb, bounded): i64 {
     store64(d + AV1DEC_IT, it);
     return d;
 }
+# NO DECODER (0.9.8). av1_decoder_new gives 0 when memory runs out, and every call answers that 0: DR_ERR_BOUNDS from
+# one that returns a code, av1_decoder_error among them, and 0 from every other. An accessor's field, or that 0:
+fn av1_decoder_field(dec, off): i64 {
+    if (dec == 0) { return 0; }
+    return load64(dec + off);
+}
 # Refuse any frame larger than max_pixels luma samples with DR_ERR_OVERSIZE, as dav1d's frame_size_limit does: a
 # stream that declares a huge frame cannot make the decoder allocate and clear it. Checked at every frame header
 # (UpscaledWidth x FrameHeight) and for every large-scale tile list's output frame. 0 (the default) is no limit beyond
 # DR_FRAME_MAX_DIM per side. A negative limit is DR_ERR_BOUNDS. Takes effect at the next frame header or tile list.
 fn av1_decoder_set_frame_size_limit(dec, max_pixels): i64 {
-    if (max_pixels < 0) { return DR_ERR_BOUNDS; }
+    if ((dec == 0) || (max_pixels < 0)) { return DR_ERR_BOUNDS; }
     store64(dec + AV1DEC_MAXPIX, max_pixels);
     return DR_OK;
 }
@@ -33262,6 +33485,7 @@ fn av1_decoder_over_limit_wh(dec, w, h): i64 {
 # many independent streams, reuses one decoder instead of building (and never freeing) one each time. Every frame it
 # returned is invalid after this. Returns DR_OK.
 fn av1_decoder_reset(dec): i64 {
+    if (dec == 0) { return DR_ERR_BOUNDS; }
     memset(load64(dec + AV1DEC_DPB), 0, AV1DPB_SIZE);
     memset(load64(dec + AV1DEC_REFS), 0, AV1REF_OWN);   # everything up to the slots' own buffers, which stay
     store64(dec + AV1DEC_SEQ, 0);
@@ -33288,14 +33512,21 @@ fn av1_decoder_reset(dec): i64 {
     return DR_OK;
 }
 # the decoder's memory, for a caller that bounds or reports it: the bytes its arena holds, and its pooled frames
-fn av1_decoder_arena_bytes(dec): i64 { return dr_arena_capacity(load64(dec + AV1DEC_ARENA)); }
-fn av1_decoder_pool_frames(dec): i64 { return dr_frame_pool_count(load64(dec + AV1DEC_POOL)); }
-fn av1_decoder_dpb(dec): i64 { return load64(dec + AV1DEC_DPB); }
-fn av1_decoder_refs(dec): i64 { return load64(dec + AV1DEC_REFS); }
-fn av1_decoder_seq(dec): i64 { return load64(dec + AV1DEC_SEQ); }
-fn av1_decoder_count(dec): i64 { return load64(dec + AV1DEC_COUNT); }
-fn av1_decoder_shown_count(dec): i64 { return load64(dec + AV1DEC_NSHOWN); }
-fn av1_decoder_error(dec): i64 { return load64(dec + AV1DEC_ERR); }
+fn av1_decoder_arena_bytes(dec): i64 { return dr_arena_capacity(av1_decoder_field(dec, AV1DEC_ARENA)); }
+fn av1_decoder_pool_frames(dec): i64 {
+    var pool = av1_decoder_field(dec, AV1DEC_POOL);
+    if (pool == 0) { return 0; }   # an unbounded decoder has none
+    return dr_frame_pool_count(pool);
+}
+fn av1_decoder_dpb(dec): i64 { return av1_decoder_field(dec, AV1DEC_DPB); }
+fn av1_decoder_refs(dec): i64 { return av1_decoder_field(dec, AV1DEC_REFS); }
+fn av1_decoder_seq(dec): i64 { return av1_decoder_field(dec, AV1DEC_SEQ); }
+fn av1_decoder_count(dec): i64 { return av1_decoder_field(dec, AV1DEC_COUNT); }
+fn av1_decoder_shown_count(dec): i64 { return av1_decoder_field(dec, AV1DEC_NSHOWN); }
+fn av1_decoder_error(dec): i64 {
+    if (dec == 0) { return DR_ERR_BOUNDS; }
+    return load64(dec + AV1DEC_ERR);
+}
 # Request operating point op (0..31) for scalable streams (6.4.1 note: "decoders may allow the operating point to be
 # explicitly signaled by external means"). Like choose_operating_point itself it takes effect at the next sequence
 # header, so set it before decoding; a stream without that many operating points gets operating point 0. Only the
@@ -33303,16 +33534,16 @@ fn av1_decoder_error(dec): i64 { return load64(dec + AV1DEC_ERR); }
 # frame it showed: given a whole temporal unit, the highest spatial layer in the operating point (7.18.1's note).
 # DR_ERR_BOUNDS for an op outside 0..31 (operating_points_cnt_minus_1 is f(5)).
 fn av1_decoder_set_operating_point(dec, op): i64 {
-    if ((op < 0) || (op > 31)) { return DR_ERR_BOUNDS; }
+    if ((dec == 0) || (op < 0) || (op > 31)) { return DR_ERR_BOUNDS; }
     store64(dec + AV1DEC_OPREQ, op);
     return DR_OK;
 }
 # The operating point chosen at the last sequence header, and its operating_point_idc (OperatingPointIdc).
-fn av1_decoder_operating_point(dec): i64 { return load64(dec + AV1DEC_OPSEL); }
-fn av1_decoder_operating_point_idc(dec): i64 { return load64(dec + AV1DEC_OPIDC); }
+fn av1_decoder_operating_point(dec): i64 { return av1_decoder_field(dec, AV1DEC_OPSEL); }
+fn av1_decoder_operating_point_idc(dec): i64 { return av1_decoder_field(dec, AV1DEC_OPIDC); }
 # the most recently decoded frame, shown or not (0 before the first) — what libaom's AV1_COPY_NEW_FRAME_IMAGE hands a
 # large-scale-tile application as an anchor.
-fn av1_decoder_last_decoded(dec): i64 { return load64(dec + AV1DEC_LAST); }
+fn av1_decoder_last_decoded(dec): i64 { return av1_decoder_field(dec, AV1DEC_LAST); }
 
 # 0 when the frame header fh may not come next: the sequence header changed (AV1DEC_SEQCHG) and fh cannot start the
 # new coded video sequence. 1 otherwise, clearing the flag when fh starts it. A key frame starts it, shown or hidden
@@ -33798,13 +34029,14 @@ fn av1_lst_uniform_tile_h4(fh): i64 {
 # Large scale tile mode on (1) / off (0) for a streaming decoder. In it, frame headers are camera headers and tile
 # list OBUs decode (av1_decoder_decode). The application supplies the anchors before the first tile list.
 fn av1_decoder_set_large_scale_tile(dec, on): i64 {
+    if (dec == 0) { return DR_ERR_BOUNDS; }
     store64(dec + AV1DEC_LST, on);
     return DR_OK;
 }
 # AnchorFrames[ idx ] = frame (idx 0..127, 6.11.2). The frame is borrowed, never modified. DR_ERR_BOUNDS for an idx
 # outside 0..127, DR_ERR_OOM.
 fn av1_decoder_set_anchor(dec, idx, frame): i64 {
-    if ((idx < 0) || (idx > 127)) { return DR_ERR_BOUNDS; }
+    if ((dec == 0) || (idx < 0) || (idx > 127)) { return DR_ERR_BOUNDS; }
     var a = load64(dec + AV1DEC_ANCH);
     if (a == 0) {
         var prev = dr_alloc_scope(load64(dec + AV1DEC_ARENA));   # it grows where the decoder was made
@@ -33820,10 +34052,10 @@ fn av1_decoder_set_anchor(dec, idx, frame): i64 {
 }
 # The last decoded tile list's shape, for writing its tiles out: tile count, TileWidth / TileHeight (samples), and
 # output_frame_width_in_tiles.
-fn av1_decoder_tile_list_count(dec): i64 { return load64(dec + AV1DEC_TL_N); }
-fn av1_decoder_tile_list_tile_w(dec): i64 { return load64(dec + AV1DEC_TL_TW); }
-fn av1_decoder_tile_list_tile_h(dec): i64 { return load64(dec + AV1DEC_TL_TH); }
-fn av1_decoder_tile_list_out_w(dec): i64 { return load64(dec + AV1DEC_TL_OW); }
+fn av1_decoder_tile_list_count(dec): i64 { return av1_decoder_field(dec, AV1DEC_TL_N); }
+fn av1_decoder_tile_list_tile_w(dec): i64 { return av1_decoder_field(dec, AV1DEC_TL_TW); }
+fn av1_decoder_tile_list_tile_h(dec): i64 { return av1_decoder_field(dec, AV1DEC_TL_TH); }
+fn av1_decoder_tile_list_out_w(dec): i64 { return av1_decoder_field(dec, AV1DEC_TL_OW); }
 
 # The large scale tile decoding process (7.3.1) for one tile list OBU, payload buf[0..sz): returns the output frame
 # ((output_frame_width_in_tiles) * TileWidth by (output_frame_height_in_tiles) * TileHeight; samples outside the
@@ -44116,34 +44348,23 @@ fn av1_encoder_new_in(base_q_idx, block_size, sb128, decide): i64 {
     var carena = dr_arena_new(1 << 16);  # 64 KiB chunks
     var rcs = av1_rc_new();
     if ((arena == 0) || (pool == 0) || (seqbuf == 0) || (barena == 0) || (carena == 0) || (rcs == 0)) { return 0; }
+    # no picture yet, no last frame's levels (the first search starts at 0), nothing for the accessors to report: a
+    # caller's scope (dr_alloc_here) may hand out memory used before
+    dr_fill(e, 0, AV1E_SIZE);
     store64(e + AV1E_ARENA, arena);
     store64(e + AV1E_POOL, pool);
     store64(e + AV1E_SEQBUF, seqbuf);
     store64(e + AV1E_BARENA, barena);
     store64(e + AV1E_CARENA, carena);
-    store64(e + AV1E_SEQ, 0);
     store64(e + AV1E_REFS, refs);
     store64(e + AV1E_DPB, dpb);
-    store64(e + AV1E_COUNT, 0);
     store64(e + AV1E_QIDX, base_q_idx);
     store64(e + AV1E_BSIZE, block_size);
     store64(e + AV1E_SB128, sb128);
     store64(e + AV1E_DECIDE, decide);
     store64(e + AV1E_ERR, DR_OK);
-    dr_fill(e + AV1E_LF, 0, 32);                     # no last frame: the first search starts at level 0
     store64(e + AV1E_RC, AV1ENC_RC_FIXED);
     store64(e + AV1E_RCS, rcs);
-    store64(e + AV1E_RECN, 0);
-    store64(e + AV1E_KEYINT, 0);
-    store64(e + AV1E_FORCE, 0);
-    store64(e + AV1E_KPOS, 0);
-    store64(e + AV1E_ISKEY, 0);
-    store64(e + AV1E_ICELLS, 0);
-    store64(e + AV1E_CELLS, 0);
-    store64(e + AV1E_CUT, 0);
-    dr_fill(e + AV1E_CUTV, 0, 32);
-    store64(e + AV1E_CUTQ, 0);
-    store64(e + AV1E_SCT, 0);
     return e;
 }
 # THE QINDEX OF EACH PICTURE (0.8.10). av1_encoder_set_qindex sets the encoder's qindex (0..255) for the pictures
@@ -44177,8 +44398,11 @@ fn av1_encoder_set_rc(e, mode): i64 {
     store64(e + AV1E_RC, mode);
     return DR_OK;
 }
-# 1 when the rate controller chooses each picture's qindex (AV1ENC_RC_VBR, _CBR, _CQ)
-fn av1_encoder_rc_on(e): i64 { return load64(e + AV1E_RC) >= AV1ENC_RC_VBR; }
+# 1 when the rate controller chooses each picture's qindex (AV1ENC_RC_VBR, _CBR, _CQ); 0 when not, or for no encoder
+fn av1_encoder_rc_on(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_RC) >= AV1ENC_RC_VBR;
+}
 # The rate controller's target and bounds (bite 3; src/rc.cyr): bps bits a second at fps_num / fps_den pictures
 # a second (1..2^40; each 1..2^20; at least one bit a picture); the qindex range it chooses in (0 <= qmin <= qmax <=
 # 255; [ 1, 255 ] until set, so no picture is coded lossless unless asked); the pictures still to come, the next one
@@ -44406,9 +44630,19 @@ fn av1_encoder_frame_qindex(e, s, k): i64 {
     }
     return q;
 }
-fn av1_encoder_count(e): i64 { return load64(e + AV1E_COUNT); }
-fn av1_encoder_refs(e): i64 { return load64(e + AV1E_REFS); }
-fn av1_encoder_dpb(e): i64 { return load64(e + AV1E_DPB); }
+# the pictures coded, the reference state and the reference frames; 0 for no encoder
+fn av1_encoder_count(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_COUNT);
+}
+fn av1_encoder_refs(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_REFS);
+}
+fn av1_encoder_dpb(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_DPB);
+}
 
 # The sequence header the encoder codes src's format with: av1_seq_init at its size, depth and subsampling (a
 # monochrome src as 4:2:0's), the superblock size, and filter intra on when the key frame's luma mode is decided (a
@@ -45556,7 +45790,7 @@ fn av1_encode_keyframe(src, base_q_idx, block_size, sb128, decide, out_len, out_
 }
 
 # The pictures srcs[0..count) (count >= 1 DrFrame pointers) encoded by one encoder as a standalone IVF file (DKIF,
-# AV01, the first picture's size, a 30 / 1 timebase, frame k at pts k), its length at *out_len; each picture's
+# AV01, the first picture's size, a 1 / 30 s timebase, frame k at pts k), its length at *out_len; each picture's
 # reconstruction at out_recons[k] when out_recons is not 0 (each a copy, the caller's for good: dr_frame_clone). 0 on
 # error, DR_ERR_* at *out_err (BOUNDS for count < 1, or no first picture: refused before the encoder is made).
 fn av1_encode_ivf(srcs, count, base_q_idx, block_size, sb128, decide, out_len, out_recons, out_err): i64 {
@@ -45568,9 +45802,6 @@ fn av1_encode_ivf(srcs, count, base_q_idx, block_size, sb128, decide, out_len, o
     if (e == 0) { return 0; }
     return av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err);
 }
-# av1_encode_ivf through an encoder the caller made and set up (av1_encoder_set_qindex, av1_encoder_set_rc): its next
-# count pictures, which should be its first (the file's header takes the first's size, and a decoder starts at a key
-# frame, which the first is).
 # 1 when every picture of a clip could be coded as far as its arguments go (0.8.12, the fresh review's REV-ENC-4):
 # present, every sample in its bit depth (av1_enc_samples_ok), and the format of the encoder's sequence once it has
 # one, else the first picture's. A picture refused after the first used to end the clip with the pictures before it
@@ -45602,28 +45833,15 @@ fn av1_enc_clip_ok(e, srcs, count): i64 {
     }
     return 1;
 }
-fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
-    store64(out_len, 0);
-    store64(out_err, DR_OK);
-    if ((e == 0) || (srcs == 0) || (count < 1)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
-    var first = load64(srcs);
-    if (av1_enc_clip_ok(e, srcs, count) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
-    var iw = dr_ivf_writer_init(DR_FOURCC_AV01, dr_frame_width(first), dr_frame_height(first), 30, 1);
-    if (iw == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-    # a rate controller not told the clip's length plans to its end (only a controller counts the pictures down)
-    var rcs = load64(e + AV1E_RCS);
-    var left = load64(rcs + DRRC_LEFT);
-    if (av1_encoder_rc_on(e) && (left == 0)) { dr_rc_set_left(rcs, count); }
+# the clip's pictures coded and written one by one into iw, and the file finished: the file, its length at *out_len, or
+# 0 with *out_err
+fn av1_enc_clip(e, iw, srcs, count, out_len, out_recons, out_err): i64 {
     var k = 0;
     while (k < count) {
         var n = 0;
         var recon = 0;
         var tu = av1_encoder_encode(e, load64(srcs + (k * 8)), &n, &recon, out_err);
-        if (tu == 0) {
-            # the first picture refused (not a sticky failure): nothing coded, and the controller not told (0.8.12)
-            if ((k == 0) && (load64(e + AV1E_ERR) == DR_OK)) { dr_rc_set_left(rcs, left); }
-            return 0;
-        }
+        if (tu == 0) { return 0; }
         if (out_recons != 0) {
             # the encoder's reconstruction lives until its next call (MEMORY above): the caller's is a copy
             var cp = dr_frame_clone(recon, out_err);
@@ -45635,11 +45853,46 @@ fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
         k = k + 1;
     }
     var buf = dr_ivf_writer_finish(iw, out_len);
-    if (buf == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+    if (buf == 0) { store64(out_err, DR_ERR_OOM); }
+    return buf;
+}
+# av1_encode_ivf through an encoder the caller made and set up (av1_encoder_set_qindex, av1_encoder_set_rc): its next
+# count pictures, of the format it has coded so far. A file stands alone, so its first picture is a key frame (0.9.8),
+# whatever the encoder coded before: an earlier clip, or part of one that failed.
+# A clip refused before a picture of it was coded leaves the encoder as it was. One that fails after that, for want of
+# memory, is lost whole, its coded pictures too: unless the failure latched (av1_encoder_encode), the encoder goes on
+# from there, the pictures to come as many as before the call, and the same call again codes the whole clip.
+fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
+    store64(out_len, 0);
+    store64(out_err, DR_OK);
+    if ((e == 0) || (srcs == 0) || (count < 1)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
+    var first = load64(srcs);
+    if (av1_enc_clip_ok(e, srcs, count) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
+    # the timebase, one picture's time in seconds: 1 / 30, or the frame rate a target was set with turned over
+    var rcs = load64(e + AV1E_RCS);
+    var tb_num = 1;
+    var tb_den = 30;
+    if (dr_rc_has_target(rcs)) {
+        tb_num = load64(rcs + DRRC_FPSD);
+        tb_den = load64(rcs + DRRC_FPSN);
+    }
+    var iw = dr_ivf_writer_init(DR_FOURCC_AV01, dr_frame_width(first), dr_frame_height(first), tb_num, tb_den);
+    if (iw == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+    var coded = load64(e + AV1E_COUNT);
+    var force = load64(e + AV1E_FORCE);
+    var left = load64(rcs + DRRC_LEFT);
+    if (coded != 0) { store64(e + AV1E_FORCE, 1); }   # (an encoder's first picture is a key frame anyway)
+    # a rate controller not told the clip's length plans to its end (at a qindex of the caller's nothing is planned)
+    if (av1_encoder_rc_on(e) && (left == 0)) { dr_rc_set_left(rcs, count); }
+    var buf = av1_enc_clip(e, iw, srcs, count, out_len, out_recons, out_err);
+    if (buf == 0) {
+        dr_rc_set_left(rcs, left);
+        if (load64(e + AV1E_COUNT) == coded) { store64(e + AV1E_FORCE, force); }
+    }
     return buf;
 }
 
-# av1_encode_keyframe as a standalone IVF file (DKIF, AV01, src's size, a 30 / 1 timebase, the one frame at pts 0).
+# av1_encode_keyframe as a standalone IVF file (DKIF, AV01, src's size, a 1 / 30 s timebase, the one frame at pts 0).
 fn av1_encode_keyframe_ivf(src, base_q_idx, block_size, sb128, decide, out_len, out_recon, out_err): i64 {
     store64(out_recon, 0);
     var one[8];   # 8 bytes: the one picture pointer
@@ -47781,30 +48034,6 @@ fn h264_nal_hdr_parse(nal, len, out_ref_idc, out_type): i64 {
     return DR_OK;
 }
 
-# Human-readable name for a Table 7-1 nal_unit_type (cstring, never null).
-fn h264_nal_type_name(t): i64 {
-    if (t == H264_NAL_SLICE)      { return "slice (non-IDR)"; }
-    if (t == H264_NAL_DPA)        { return "data partition A"; }
-    if (t == H264_NAL_DPB)        { return "data partition B"; }
-    if (t == H264_NAL_DPC)        { return "data partition C"; }
-    if (t == H264_NAL_IDR)        { return "IDR slice"; }
-    if (t == H264_NAL_SEI)        { return "SEI"; }
-    if (t == H264_NAL_SPS)        { return "SPS"; }
-    if (t == H264_NAL_PPS)        { return "PPS"; }
-    if (t == H264_NAL_AUD)        { return "access unit delimiter"; }
-    if (t == H264_NAL_EOSEQ)      { return "end of sequence"; }
-    if (t == H264_NAL_EOSTREAM)   { return "end of stream"; }
-    if (t == H264_NAL_FILLER)     { return "filler data"; }
-    if (t == H264_NAL_SPS_EXT)    { return "SPS extension"; }
-    if (t == H264_NAL_PREFIX)     { return "prefix NAL"; }
-    if (t == H264_NAL_SUBSET_SPS) { return "subset SPS"; }
-    if (t == H264_NAL_DPS)        { return "depth parameter set"; }
-    if (t == H264_NAL_AUX_SLICE)  { return "auxiliary slice"; }
-    if (t == H264_NAL_SLICE_EXT)  { return "slice extension"; }
-    if (t == H264_NAL_SLICE_3D)   { return "3D slice extension"; }
-    return "unspecified/reserved";
-}
-
 # ================================================================
 # RBSP <-> encapsulated payload — spec 7.3.1 / 7.4.1.1
 #
@@ -48368,6 +48597,7 @@ enum H264PsLimits {
     H264_PS_MAX_MAP_UNITS  = 1048576;   # 1024 x 1024 map units: the largest picture a DrFrame holds
     H264_PS_MAX_FS         = 139264;    # MaxFS of levels 6 - 6.2 (Table A-1): the largest frame any level admits
     H264_PS_MAX_DPB_MBS    = 696320;    # MaxDpbMbs of levels 6 - 6.2 (Table A-1): the most any level's DPB holds
+    H264_PS_LEVELS         = 19;        # Table A-1's rows but level 1b's (h264_level_row)
     H264_SPS_SIZE          = 568;       # bytes
     H264_HRD_SIZE          = 824;       # bytes
     H264_PPS_SIZE          = 192;       # bytes
@@ -48953,6 +49183,50 @@ fn h264_sps_parse(rbsp, len, out_err): i64 {
     return sps;
 }
 
+# ---- Table A-1, the limits of each level ---------------------------
+# Row k (0..18) into out[ 0..6 ] (i64): level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR, MaxCPB, MinCR. The one copy: the
+# decoder's picture buffer and the encoder's choice of level read it. Level 1b has no row: it differs from level 1 in
+# MaxBR and MaxCPB alone (128 and 350).
+fn h264_level_put(out, level, mbps, fs, dpb, br, cpb, cr): i64 {
+    dr_fill4(out, 0, level, mbps, fs, dpb);
+    store64(out + 32, br);
+    store64(out + 40, cpb);
+    store64(out + 48, cr);
+    return 0;
+}
+fn h264_level_row(k, out): i64 {
+    if (k == 0)  { return h264_level_put(out, 10, 1485, 99, 396, 64, 175, 2); }
+    if (k == 1)  { return h264_level_put(out, 11, 3000, 396, 900, 192, 500, 2); }
+    if (k == 2)  { return h264_level_put(out, 12, 6000, 396, 2376, 384, 1000, 2); }
+    if (k == 3)  { return h264_level_put(out, 13, 11880, 396, 2376, 768, 2000, 2); }
+    if (k == 4)  { return h264_level_put(out, 20, 11880, 396, 2376, 2000, 2000, 2); }
+    if (k == 5)  { return h264_level_put(out, 21, 19800, 792, 4752, 4000, 4000, 2); }
+    if (k == 6)  { return h264_level_put(out, 22, 20250, 1620, 8100, 4000, 4000, 2); }
+    if (k == 7)  { return h264_level_put(out, 30, 40500, 1620, 8100, 10000, 10000, 2); }
+    if (k == 8)  { return h264_level_put(out, 31, 108000, 3600, 18000, 14000, 14000, 4); }
+    if (k == 9)  { return h264_level_put(out, 32, 216000, 5120, 20480, 20000, 20000, 4); }
+    if (k == 10) { return h264_level_put(out, 40, 245760, 8192, 32768, 20000, 25000, 4); }
+    if (k == 11) { return h264_level_put(out, 41, 245760, 8192, 32768, 50000, 62500, 2); }
+    if (k == 12) { return h264_level_put(out, 42, 522240, 8704, 34816, 50000, 62500, 2); }
+    if (k == 13) { return h264_level_put(out, 50, 589824, 22080, 110400, 135000, 135000, 2); }
+    if (k == 14) { return h264_level_put(out, 51, 983040, 36864, 184320, 240000, 240000, 2); }
+    if (k == 15) { return h264_level_put(out, 52, 2073600, 36864, 184320, 240000, 240000, 2); }
+    if (k == 16) { return h264_level_put(out, 60, 4177920, 139264, 696320, 240000, 240000, 2); }
+    if (k == 17) { return h264_level_put(out, 61, 8355840, 139264, 696320, 480000, 480000, 2); }
+    return h264_level_put(out, 62, 16711680, 139264, 696320, 800000, 800000, 2);
+}
+# MaxDpbMbs of level_idc `level`, or 0 for one the table has no row for.
+fn h264_level_dpb_mbs(level): i64 {
+    var row[56];   # 56 bytes: h264_level_row's seven (i64)
+    var k = 0;
+    while (k < H264_PS_LEVELS) {
+        h264_level_row(k, &row);
+        if (load64(&row) == level) { return load64(&row + 24); }
+        k = k + 1;
+    }
+    return 0;
+}
+
 # ---- H264Sps accessors (raw spec fields + computed dims) -----------
 fn h264_sps_profile_idc(sps): i64 { return load64(sps); }
 fn h264_sps_constraint_flags(sps): i64 { return load64(sps + 8); }
@@ -49324,8 +49598,9 @@ enum H264SliceConst {
     H264_SLICE_SI = 4;
     H264_PS_STORE_SIZE = 4608;   # bytes: 32 + 256 pointers to the sets held, then to the buffers the store owns
     H264_PS_OWN = 2304;          # where the owned buffers' pointers start
-    H264_SPS_OWN_SIZE = 4752;    # bytes an SPS: the record, its H264Scaling, 255 offset_for_ref_frame, two H264Hrd
-    H264_PPS_OWN_SIZE = 688;     # bytes a PPS: the record, its H264Scaling
+    H264_SPS_OWN_SIZE = 4760;    # bytes an SPS: the record, its H264Scaling, 255 offset_for_ref_frame, two H264Hrd ...
+    H264_PPS_OWN_SIZE = 696;     # bytes a PPS: the record, its H264Scaling ... and last the sum of its content
+    H264_PS_SUM0 = 1469598103934665603;   # h264_ps_sum's start
     H264_SH_SIZE  = 320;         # bytes
     H264_PWT_SIZE = 4112;        # bytes
     H264_SH_MAX_RPLM = 32;       # entries per list: num_ref_idx_lX_active_minus1 + 1 <= 32 (7.4.3.1)
@@ -49367,8 +49642,60 @@ fn h264_ps_store_own(st, off, n): i64 {
     }
     return b;
 }
-# Keep a copy of the parsed SPS (PPS), with what it points at: its scaling lists, and an SPS's offset_for_ref_frame and
-# hrd_parameters( ).
+# The sum of the set with id `id` held: the same whenever a set of the same content is stored, and another when one
+# word of it differs (h264_ps_sum). 0 for none held.
+fn h264_ps_store_sps_sum(st, id): i64 {
+    var b = h264_ps_store_sps(st, id);
+    if (b == 0) { return 0; }
+    return load64(b + H264_SPS_OWN_SIZE - 8);
+}
+fn h264_ps_store_pps_sum(st, id): i64 {
+    var b = h264_ps_store_pps(st, id);
+    if (b == 0) { return 0; }
+    return load64(b + H264_PPS_OWN_SIZE - 8);
+}
+# FNV-1a over the 64-bit words of p[ 0..n ) (n a multiple of 8), from h on. A change of one word always changes it.
+fn h264_ps_sum(h, p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        h = (h ^ load64(p + i)) * 1099511628211;
+        i = i + 8;
+    }
+    return h;
+}
+# Store in the owned set b what its record points at by the word at `at`: `n` bytes from `from`, put at `to`. Returns
+# the set's sum with them taken in.
+fn h264_ps_store_part(b, at, to, from, n, h): i64 {
+    dr_copy(b + to, from, n);
+    store64(b + at, b + to);
+    return h264_ps_sum(h, b + to, n);
+}
+# Copy an SPS into b (H264_SPS_OWN_SIZE bytes), with what it points at (its scaling lists, offset_for_ref_frame and
+# hrd_parameters( )) and the sum of it all.
+fn h264_sps_copy(b, sps): i64 {
+    dr_copy(b, sps, H264_SPS_SIZE);
+    store64(b + 256, 0);   # the four pointers, whose parts follow; a flag or a count beside each says which there are
+    store64(b + 272, 0);
+    store64(b + 552, 0);
+    store64(b + 560, 0);
+    var h = h264_ps_sum(H264_PS_SUM0, b, H264_SPS_SIZE);
+    var to = H264_SPS_SIZE;
+    if (h264_sps_scaling(sps) != 0) { h = h264_ps_store_part(b, 272, to, h264_sps_scaling(sps), H264_SCALING_SIZE, h); }
+    to = to + H264_SCALING_SIZE;
+    # offset_for_ref_frame[ ], num_ref_frames_in_pic_order_cnt_cycle (<= 255) of them
+    if (load64(sps + 256) != 0) { h = h264_ps_store_part(b, 256, to, load64(sps + 256), load64(sps + 248) * 8, h); }
+    to = to + 2040;
+    var k = 0;   # the NAL and VCL hrd_parameters( ) (0.9.4), after the 255 offsets
+    while (k < 2) {
+        var hrd = load64(sps + 552 + (k * 8));
+        if (hrd != 0) { h = h264_ps_store_part(b, 552 + (k * 8), to, hrd, H264_HRD_SIZE, h); }
+        to = to + H264_HRD_SIZE;
+        k = k + 1;
+    }
+    store64(b + to, h);
+    return DR_OK;
+}
+# Keep a copy of the parsed SPS (PPS), with what it points at and its sum.
 # Returns DR_OK, DR_ERR_BOUNDS for an id no set has (an SPS's past 31, a PPS's past 255), or DR_ERR_OOM with the set
 # held before under its id still there.
 fn h264_ps_store_put_sps(st, sps): i64 {
@@ -49376,26 +49703,7 @@ fn h264_ps_store_put_sps(st, sps): i64 {
     var off = h264_sps_id(sps) * 8;
     var b = h264_ps_store_own(st, off, H264_SPS_OWN_SIZE);
     if (b == 0) { return DR_ERR_OOM; }
-    dr_copy(b, sps, H264_SPS_SIZE);
-    if (h264_sps_scaling(sps) != 0) {
-        dr_copy(b + H264_SPS_SIZE, h264_sps_scaling(sps), H264_SCALING_SIZE);
-        store64(b + 272, b + H264_SPS_SIZE);
-    }
-    var cyc = load64(sps + 256);   # offset_for_ref_frame[ ], num_ref_frames_in_pic_order_cnt_cycle (<= 255) of them
-    if (cyc != 0) {
-        dr_copy(b + H264_SPS_SIZE + H264_SCALING_SIZE, cyc, load64(sps + 248) * 8);
-        store64(b + 256, b + H264_SPS_SIZE + H264_SCALING_SIZE);
-    }
-    var h = 0;   # the NAL and VCL hrd_parameters( ) (0.9.4), after the 255 offsets
-    while (h < 2) {
-        var hrd = load64(sps + 552 + (h * 8));
-        if (hrd != 0) {
-            var at = b + H264_SPS_SIZE + H264_SCALING_SIZE + 2040 + (h * H264_HRD_SIZE);
-            dr_copy(at, hrd, H264_HRD_SIZE);
-            store64(b + 552 + (h * 8), at);
-        }
-        h = h + 1;
-    }
+    h264_sps_copy(b, sps);
     store64(st + off, b);
     return DR_OK;
 }
@@ -49405,10 +49713,12 @@ fn h264_ps_store_put_pps(st, pps): i64 {
     var b = h264_ps_store_own(st, off, H264_PPS_OWN_SIZE);
     if (b == 0) { return DR_ERR_OOM; }
     dr_copy(b, pps, H264_PPS_SIZE);
+    store64(b + 136, 0);
+    var h = h264_ps_sum(H264_PS_SUM0, b, H264_PPS_SIZE);
     if (h264_pps_scaling(pps) != 0) {
-        dr_copy(b + H264_PPS_SIZE, h264_pps_scaling(pps), H264_SCALING_SIZE);
-        store64(b + 136, b + H264_PPS_SIZE);
+        h = h264_ps_store_part(b, 136, H264_PPS_SIZE, h264_pps_scaling(pps), H264_SCALING_SIZE, h);
     }
+    store64(b + H264_PPS_SIZE + H264_SCALING_SIZE, h);
     store64(st + off, b);
     return DR_OK;
 }
@@ -49447,13 +49757,6 @@ fn h264_ps_store_add_pps(st, rbsp, len): i64 {
 fn h264_sh_fail(out_err, code): i64 {
     store64(out_err, code);
     return 0;
-}
-
-# Ceil( Log2( x ) ) for x >= 1.
-fn h264_sh_ceil_log2(x): i64 {
-    var b = 0;
-    while ((1 << b) < x) { b = b + 1; }
-    return b;
 }
 
 # ref_pic_list_modification() for one list (7.3.3.1): reads the
@@ -49579,6 +49882,7 @@ fn h264_sh_marking(br, sh, idr, max_ref): i64 {
     var ops = h264_sh_scratch();   # parsed here, copied out at their count below
     if (ops == 0) { return DR_ERR_OOM; }
     var n = 0;
+    var idx6 = 0 - 1;   # the current picture's long_term_frame_idx once an mmco 6 has given it one
     while (1) {
         var op = 0;
         rc = h264_tr_ue(br, "memory_management_control_operation", &op);
@@ -49616,6 +49920,13 @@ fn h264_sh_marking(br, sh, idr, max_ref): i64 {
             if (v > max_ref) { return H264_ERR_BAD_SLICE; }
             store64(ent + 24, v);
         }
+        # 7.4.3.3: a 5 "shall not follow" a 6, and no 2, 3 or 4 after a 6 shall mark the current picture unused: here
+        # a 4 that drops its index and a 3 that takes it (a 2 naming it finds no such picture when it is applied).
+        # What else the clause forbids, such as an operation given twice, decoders read alike, and it passes
+        if (idx6 >= 0) {
+            if ((op == 5) || ((op == 4) && (v <= idx6)) || ((op == 3) && (v == idx6))) { return H264_ERR_BAD_SLICE; }
+        }
+        if (op == 6) { idx6 = v; }
         n = n + 1;
     }
     store64(sh + 216, n);
@@ -49978,6 +50289,22 @@ fn h264_pwt_luma_denom(pwt): i64 { return load64(pwt); }
 fn h264_pwt_chroma_denom(pwt): i64 { return load64(pwt + 8); }
 # entry field f (0..7, see the layout) of list `list`, reference i
 fn h264_pwt_get(pwt, list, i, f): i64 { return load64(pwt + 16 + (((list * 32) + i) * 64) + (f * 8)); }
+
+# 1 when slices a and b of one picture carry the same dec_ref_pic_marking(), as 7.4.3.3 says all of a picture's shall:
+# the picture is marked by one of them, and output and ordered by another.
+fn h264_sh_same_marking(a, b): i64 {
+    var o = 192;   # no_output_of_prior_pics_flag, long_term_reference_flag, the adaptive flag, the count of operations
+    while (o <= 216) {
+        if (load64(a + o) != load64(b + o)) { return 0; }
+        o = o + 8;
+    }
+    var i = 0;
+    while (i < (h264_sh_mmco_count(a) * 32)) {
+        if (load64(load64(a + 224) + i) != load64(load64(b + 224) + i)) { return 0; }
+        i = i + 8;
+    }
+    return 1;
+}
 
 # 7.4.1.2.4: 1 when slice `sh` is the first of a new primary coded picture after
 # slice `prev` (0: none before it), under the SPS `sps` both use: frame_num,
@@ -50725,16 +51052,19 @@ fn h264_hdrw_sh_check(bw, sh, st, from, pwt, wp): i64 {
 # + TrailingOnes; 6..20 total_zeros for 4x4 blocks, tzVlcIndex 1..15; 21..23
 # for chroma DC 2x2 (tzVlcIndex 1..3); 24..30 for chroma DC 2x4 (1..7); 31..37
 # run_before for zerosLeft 1..6 and > 6. Each entry is code | (length << 20) |
-# (value << 32); a codeword is matched by peeking 16 bits (the longest is 16).
+# (value << 32); a codeword is matched by peeking 16 bits (the longest is 16):
+# one of 8 bits or fewer by its first 8 (h264_cavlc_first), a longer one by a
+# scan of its table (h264_cavlc_scan).
 #
 # THE REFUSALS (H264_ERR_BAD_MB unless noted): a codeword in no table
 # (DR_ERR_BAD_VLC); TotalCoeff above maxNumCoeff, or 16 when maxNumCoeff is 15
 # (9.2.1); total_zeros past the block (above endIdx - startIdx + 1 - TotalCoeff,
 # where a coefficient would land outside it); run_before above zerosLeft;
-# level_prefix above 31; a level outside the 8-bit range [-2^15, 2^15 - 1]
-# (8.5.12: -2^(7 + bitDepth) .. 2^(7 + bitDepth) - 1). A stream cut inside a
-# block is DR_ERR_TRUNCATED. Known answers: scripts/refs/h264_cavlc_ref.py
-# --answers, asserted by tests/h264_cavlc.tcyr.
+# level_prefix above 19 (9.2.2.1; every level past it lies outside the range
+# that follows); a level outside the 8-bit range [-2^15, 2^15 - 1] (8.5.12:
+# -2^(7 + bitDepth) .. 2^(7 + bitDepth) - 1). A stream cut inside a block is
+# DR_ERR_TRUNCATED. Known answers: scripts/refs/h264_cavlc_ref.py --answers,
+# asserted by tests/h264_cavlc.tcyr.
 #
 # THE WRITER (0.9.4, the encode lane): h264_cavlc_block_write codes one block, the exact inverse of h264_cavlc_block,
 # from the same tables looked up by value (the index +32 below). Every level the parser accepts has exactly one
@@ -50747,7 +51077,9 @@ fn h264_hdrw_sh_check(bw, sh, st, from, pwt, wp): i64 {
 # tables by value (the writer's: table id * H264_CAVLC_VALS + value -> code |
 # (length << 20), i64, 0 for a value the table does not code), +40 the
 # codeNum of each coded_block_pattern (Intra at cbp, Inter at 48 + cbp,
-# i64). Two kept 16-entry i64 scratch arrays hold one block's levels and
+# i64), +48 the first level (u16: table id * 256 + the 8 bits a codeword begins
+# with -> (length << 8) | value where a codeword of at most 8 bits begins so,
+# else 0). Two kept 16-entry i64 scratch arrays hold one block's levels and
 # runs (one block is read or written at a time).
 
 enum H264CavlcConst {
@@ -51033,7 +51365,7 @@ fn h264_cavlc_fill(): i64 {
 # call tries again).
 fn h264_cavlc_init(): i64 {
     if (H264_CAVLC_T != 0) { return DR_OK; }
-    var t = dr_alloc_process(48);
+    var t = dr_alloc_process(56);
     if (t == 0) { return DR_ERR_OOM; }
     var ents = dr_alloc_process(H264_CAVLC_MAX * 8);
     var idx = dr_alloc_process(H264_CAVLC_TABLES * 16);
@@ -51042,9 +51374,11 @@ fn h264_cavlc_init(): i64 {
     var rv = dr_alloc_process(16 * 8);
     var byval = dr_alloc_process(H264_CAVLC_TABLES * H264_CAVLC_VALS * 8);
     var cbpn = dr_alloc_process(96 * 8);
+    var first = dr_alloc_process(H264_CAVLC_TABLES * 512);
     if ((ents == 0) || (idx == 0) || (cbp == 0) || (lv == 0) || (rv == 0) || (byval == 0) || (cbpn == 0)) {
         return DR_ERR_OOM;
     }
+    if (first == 0) { return DR_ERR_OOM; }
     H264_CAVLC_LEVELS = lv;
     H264_CAVLC_RUNS = rv;
     dr_fill(idx, 0, H264_CAVLC_TABLES * 16);
@@ -51054,10 +51388,12 @@ fn h264_cavlc_init(): i64 {
     store64(t + 24, cbp);
     store64(t + 32, byval);
     store64(t + 40, cbpn);
+    store64(t + 48, first);
     H264_CAVLC_BUILD = t;
     h264_cavlc_fill();
     H264_CAVLC_T = t;
     h264_cavlc_by_value(t);
+    h264_cavlc_first(first);
     return DR_OK;
 }
 
@@ -51086,6 +51422,32 @@ fn h264_cavlc_by_value(t): i64 {
     return 0;
 }
 
+# The first level: each codeword of at most 8 bits filed under every byte that begins with it (a table is prefix-free,
+# so a byte begins with one at most).
+fn h264_cavlc_first(first): i64 {
+    dr_fill(first, 0, H264_CAVLC_TABLES * 512);
+    var id = 0;
+    while (id < H264_CAVLC_TABLES) {
+        var i = h264_cavlc_start(id);
+        var last = i + h264_cavlc_count(id);
+        while (i < last) {
+            var e = h264_cavlc_entry(i);
+            var len = (e >> 20) & 4095;
+            if (len <= 8) {
+                var k = (e & 1048575) << (8 - len);
+                var end = k + (1 << (8 - len));
+                while (k < end) {
+                    store16(first + (((id << 8) + k) << 1), (len << 8) | (e >> 32));
+                    k = k + 1;
+                }
+            }
+            i = i + 1;
+        }
+        id = id + 1;
+    }
+    return 0;
+}
+
 # Table `id`'s first entry index and its entry count.
 #inline
 fn h264_cavlc_start(id): i64 { return load64(load64(H264_CAVLC_T + 8) + (id * 16)); }
@@ -51098,8 +51460,17 @@ fn h264_cavlc_entry(i): i64 { return load64(load64(H264_CAVLC_T) + (i * 8)); }
 # none.
 fn h264_cavlc_vlc(br, id): i64 {
     if (dr_br_err(br) != DR_OK) { return 0 - 1; }
-    var rem = dr_br_bits_left(br);
     var peek = dr_br_peek_bits(br, 16);
+    var e = load16(load64(H264_CAVLC_T + 48) + (((id << 8) + (peek >> 8)) << 1));
+    if ((e != 0) && ((e >> 8) <= dr_br_bits_left(br))) {
+        dr_br_skip(br, e >> 8);
+        return e & 255;
+    }
+    return h264_cavlc_scan(br, id, peek);
+}
+# ...by a scan of the table: `peek` its next 16 bits, 0 past the reader's end.
+fn h264_cavlc_scan(br, id, peek): i64 {
+    var rem = dr_br_bits_left(br);
     var start = h264_cavlc_start(id);
     var n = h264_cavlc_count(id);
     var ents = load64(H264_CAVLC_T);
@@ -51171,11 +51542,12 @@ fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
     dr_fill(coeff, 0, max_num << 3);
     store64(out_tc, 0);
     var pos = dr_br_bit_pos(br);
+    var tr = H264_TR_ON;   # read once: a trace begins and ends between NAL units
     var tok = h264_cavlc_vlc(br, h264_cavlc_column(nc));
     if (tok < 0) { return dr_br_err(br); }
     var tc = tok >> 2;
     var t1 = tok & 3;
-    h264_cavlc_tr(pos, "coeff_token", tok);
+    if (tr) { h264_cavlc_tr(pos, "coeff_token", tok); }
     # TotalCoeff <= maxNumCoeff (9.2.1's "not 16 when maxNumCoeff is 15" is this bound for AC blocks)
     if (tc > max_num) { return H264_ERR_BAD_MB; }
     store64(out_tc, tc);
@@ -51190,7 +51562,7 @@ fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
             if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
             store64(level + (i * 8), 1 - (2 * f));
         } else {
-            var lpos = dr_br_bit_pos(br);
+            if (tr) { pos = dr_br_bit_pos(br); }
             # level_prefix (9.2.2.1): the leading zero bits before a 1
             var lp = 0;
             while (dr_br_read_bit(br) == 0) {
@@ -51218,7 +51590,7 @@ fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
             var v = 0;
             if ((code & 1) == 0) { v = (code + 2) >> 1; } else { v = (0 - code - 1) >>> 1; }
             if ((v < H264_CAVLC_LEVEL_MIN) || (v > H264_CAVLC_LEVEL_MAX)) { return H264_ERR_BAD_MB; }
-            h264_cavlc_tr(lpos, "coeff_level", v);
+            if (tr) { h264_cavlc_tr(pos, "coeff_level", v); }
             store64(level + (i * 8), v);
             if (suffix_len == 0) { suffix_len = 1; }
             var a = v;
@@ -51233,10 +51605,10 @@ fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
         var tid = H264_CAVLC_TZ4 + tc;
         if (max_num == 4) { tid = H264_CAVLC_TZ22 + tc; }
         if (max_num == 8) { tid = H264_CAVLC_TZ24 + tc; }
-        var zpos = dr_br_bit_pos(br);
+        if (tr) { pos = dr_br_bit_pos(br); }
         var tz = h264_cavlc_vlc(br, tid);
         if (tz < 0) { return dr_br_err(br); }
-        h264_cavlc_tr(zpos, "total_zeros", tz);
+        if (tr) { h264_cavlc_tr(pos, "total_zeros", tz); }
         if (tz > (span - tc)) { return H264_ERR_BAD_MB; }
         zeros_left = tz;
     }
@@ -51248,10 +51620,10 @@ fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
         if (zeros_left > 0) {
             var zl = zeros_left;
             if (zl > 7) { zl = 7; }
-            var rpos = dr_br_bit_pos(br);
+            if (tr) { pos = dr_br_bit_pos(br); }
             r = h264_cavlc_vlc(br, H264_CAVLC_RUN + zl);
             if (r < 0) { return dr_br_err(br); }
-            h264_cavlc_tr(rpos, "run_before", r);
+            if (tr) { h264_cavlc_tr(pos, "run_before", r); }
             if (r > zeros_left) { return H264_ERR_BAD_MB; }
         }
         store64(run + (i * 8), r);
@@ -52296,11 +52668,12 @@ fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n
     dr_fill(coeff, 0, max_num << 3);
     store64(out_n, 0);
     var pos = dr_br_bit_pos(br);
+    var tr = H264_TR_ON;   # read once: a trace begins and ends between NAL units
     if (max_num == 64) {
-        if (H264_TR_ON != 0) { h264_tr_mark("# cbf8x8"); }
+        if (tr) { h264_tr_mark("# cbf8x8"); }
     } else {
         var cbf = h264_cabac_decision(cab, 85 + (cat * 4) + cbf_inc);
-        h264_cabac_tr(pos, "coded_block_flag", cbf);
+        if (tr) { h264_cabac_tr(pos, "coded_block_flag", cbf); }
         if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
         if (cbf == 0) { return DR_OK; }
     }
@@ -52320,14 +52693,14 @@ fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n
             inc = linc & 255;
             linc = linc >> 8;
         }
-        pos = dr_br_bit_pos(br);
+        if (tr) { pos = dr_br_bit_pos(br); }
         var s = h264_cabac_decision(cab, so + inc);
-        h264_cabac_tr(pos, "significant_coeff_flag", s);
+        if (tr) { h264_cabac_tr(pos, "significant_coeff_flag", s); }
         store8(&sig + i, s);
         if (s != 0) {
-            pos = dr_br_bit_pos(br);
+            if (tr) { pos = dr_br_bit_pos(br); }
             var last = h264_cabac_decision(cab, lo + linc);
-            h264_cabac_tr(pos, "last_significant_coeff_flag", last);
+            if (tr) { h264_cabac_tr(pos, "last_significant_coeff_flag", last); }
             if (last != 0) { num = i + 1; }
         }
         i = i + 1;
@@ -52343,7 +52716,7 @@ fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n
     i = num - 1;
     while (i >= start_idx) {
         if (load8(&sig + i) != 0) {
-            pos = dr_br_bit_pos(br);
+            if (tr) { pos = dr_br_bit_pos(br); }
             var inc0 = 0;
             if (gt1 == 0) {
                 inc0 = 1 + eq1;
@@ -52372,10 +52745,12 @@ fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n
                     v = v + (h264_cabac_bypass(cab) << k);
                 }
             }
-            h264_cabac_tr(pos, "coeff_abs_level_minus1", v);
-            pos = dr_br_bit_pos(br);
+            if (tr) {
+                h264_cabac_tr(pos, "coeff_abs_level_minus1", v);
+                pos = dr_br_bit_pos(br);
+            }
             var sign = h264_cabac_bypass(cab);
-            h264_cabac_tr(pos, "coeff_sign_flag", sign);
+            if (tr) { h264_cabac_tr(pos, "coeff_sign_flag", sign); }
             if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
             # 8.5.12 at 8 bits: -2^15 .. 2^15 - 1
             if ((v + 1) > (32768 - (1 - sign))) { return H264_ERR_BAD_MB; }
@@ -52402,10 +52777,11 @@ fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n
 # (9.2.1), Intra4x4PredMode (8.3.1.1) and the macroblock QP (7.4.5, 7-37).
 # B slices and CABAC came with 0.9.2, transform_size_8x8_flag, Intra_8x8 and
 # LumaLevel8x8 with 0.9.3; the caller decides which slices reach this module
-# (h264_mb_parseable). Each inter partition's motion vector is derived as
-# its mvd is read (8.4.1: the neighbouring partitions of 6.4.11.7, the
-# median and directional predictions, P_Skip's 8.4.1.1; 0.9.1 bite 3), with
-# the id of the reference picture its index names in the slice's list.
+# (the decoder by h264_dec_scope, src/h264_dec.cyr). Each inter partition's
+# motion vector is derived as its mvd is read (8.4.1: the neighbouring
+# partitions of 6.4.11.7, the median and directional predictions, P_Skip's
+# 8.4.1.1; 0.9.1 bite 3), with the id of the reference picture its index names
+# in the slice's list.
 
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr (H264_ERR_BAD_MB),
@@ -52468,7 +52844,7 @@ fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n
 #   +272 the id of the reference picture of each 8x8 quarter (i64 each; -1 when the slice had no list, 0.9.1
 #        bite 3: the conformance driver's trace mode). Valid only where the quarter's derived prediction flag for the
 #        list is set (+480): a list it does not use holds 0 (the record is zeroed), which is also the first decoded
-#        picture's id, so every reader tests the flag first (h264_db_bs, h264_mv_col through the kept motion)
+#        picture's id, so every reader tests the flag first (h264_db_motion, h264_mv_col through the kept motion)
 #   +304 CABAC's flags (0.9.2): bit 0 the coded_block_flag of the Intra16x16DCLevel block, bits 1 and 2 of the Cb
 #        and Cr DC blocks, bit 3 mb_qp_delta != 0 (9.3.3.1.1.5, 9.3.3.1.1.9)
 #   B macroblocks (0.9.2 bite 3; P ones fill +316 too):
@@ -52688,22 +53064,22 @@ fn h264_mb_mv(mb, blk, comp): i64 { return (load16(mb + H264_MB_MV + (blk * 4) +
 fn h264_mb_refpic(mb, q): i64 { return load64(mb + H264_MB_REFPIC + (q * 8)); }
 #inline
 fn h264_mb_refpic1(mb, q): i64 { return load64(mb + H264_MB_REFPIC1 + (q * 8)); }
-# 1 when the macroblock is coded in an Inter prediction mode (P_Skip or a P macroblock type of Table 7-13).
 # list 1's ref_idx of quarter q, the prediction bits of quarter q (H264_MB_PRED), list 1's mvd of a 4x4 block
 fn h264_mb_ref1(mb, q): i64 { return load8(mb + H264_MB_REF1 + q); }
 fn h264_mb_pred(mb, q): i64 { return load8(mb + H264_MB_PRED + q); }
 fn h264_mb_mvd1(mb, blk, comp): i64 { return (load16(mb + H264_MB_MVD1 + (blk * 4) + (comp * 2)) ^ 32768) - 32768; }
-# 1 for a skipped macroblock: P_Skip or B_Skip (9.3.3.1.1's "mb_type equal to P_Skip or B_Skip")
+# the derived prediction flags of quarter q (bit 0 predFlagL0, bit 1 predFlagL1), list 1's mvL1 of a 4x4 block
 #inline
 fn h264_mb_pflag(mb, q): i64 { return load8(mb + H264_MB_PFLAG + q); }
 #inline
 fn h264_mb_mv1(mb, blk, comp): i64 { return (load16(mb + H264_MB_MV1 + (blk * 4) + (comp * 2)) ^ 32768) - 32768; }
+# 1 for a skipped macroblock: P_Skip or B_Skip (9.3.3.1.1's "mb_type equal to P_Skip or B_Skip")
 #inline
 fn h264_mb_skipped(mb): i64 {
     var k = load64(mb + 8);
     return (k == H264_MB_P_SKIP) || (k == H264_MB_B_SKIP);
 }
-
+# 1 when the macroblock is coded in an Inter prediction mode: P_Skip, B_Skip, or a type of Table 7-13 or 7-14
 #inline
 fn h264_mb_is_inter(mb): i64 {
     var k = load64(mb + 8);
@@ -52813,9 +53189,6 @@ fn h264_mb_nc(p, addr, blk, plane, slice): i64 {
 # ================================================================
 # CABAC: the ctxIdxInc its neighbours decide (9.3.3.1.1), frames without MBAFF
 # ================================================================
-
-# The engine of the slice being parsed, or 0 under CAVLC.
-fn h264_mb_cab(p): i64 { return load64(p + H264_PIC_CABON); }
 
 # 9.3.3.1.1.3, ctxIdxOffset 3 (an I slice's mb_type): condTermFlagN 0 when mbAddrN is not available or is I_NxN.
 fn h264_mbc_type_inc(p, addr, slice): i64 {
@@ -53231,19 +53604,16 @@ fn h264_mb_luma8x8(p, br, addr, slice, mb, i8, co): i64 {
     return DR_OK;
 }
 
+# residual() of the macroblock whose record mb is, into the picture's coefficients: the blocks its coded_block_pattern
+# codes, each one's TotalCoeff into the record (+80 .. +103) and the DC blocks' coded_block_flags (+304).
+# h264_mb_parse_sym has zeroed the record, so a block not coded holds 0.
 fn h264_mb_residual(p, br, addr, slice, mb, kind): i64 {
     var co = h264_pic_coef(p);
     var cbp_l = load64(mb + 24);
     var cbp_c = load64(mb + 32);
     var tc = 0;
     var rc = DR_OK;
-    var i = 0;
-    while (i < 16) { store8(mb + 80 + i, 0); i = i + 1; }
-    i = 0;
-    while (i < 8) { store8(mb + 96 + i, 0); i = i + 1; }
     dr_fill(co, 0, H264_COEF_PCMY);
-    var flags = load64(mb + H264_MB_CABAC) & 8;   # the DC blocks' flags are this residual's
-    store64(mb + H264_MB_CABAC, flags);
     if (kind == H264_MB_I16X16) {
         # Intra16x16DCLevel (ctxBlockCat 0)
         rc = h264_mb_block(p, br, addr, slice, 0, 0, 0, 0, 15, 16, co + H264_COEF_DC, &tc);
@@ -53570,14 +53940,14 @@ fn h264_mb_parse_sym(p, br, addr, slice, qp_pred, out_qp): i64 {
     if (it > 25) { return H264_ERR_BAD_MB; }
     if (it == 25) {
         # I_PCM: pcm_alignment_zero_bit until byte aligned, then 256 + 2 * 64
-        # samples of BitDepth 8 bits (7.3.5, 7.4.5). An alignment bit of 1 is
-        # refused, as cabac_alignment_one_bit's 0 is (0.9.2 cut: f(1), "a bit
-        # equal to 0")
+        # samples of BitDepth 8 bits (7.3.5). 7.4.5 has each alignment bit 0,
+        # but nothing depends on it, so its value is ignored (0.9.8): x264
+        # leaves 1s there under CABAC, in streams every other decoder here
+        # takes (docs/sources.md)
         store64(mb + 8, H264_MB_PCM);
         while (dr_br_is_aligned(br) == 0) {
-            var zb = h264_tr_flag(br, "pcm_alignment_zero_bit");
+            h264_tr_flag(br, "pcm_alignment_zero_bit");
             if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
-            if (zb != 0) { return H264_ERR_BAD_MB; }
         }
         var co = h264_pic_coef(p);
         var i = 0;
@@ -53770,8 +54140,7 @@ fn h264_mb_mvd_part(p, br, addr, slice, mb, x, y, w, h, list): i64 {
     return DR_OK;
 }
 
-# A P macroblock type (Table 7-13, mb_type 0..4): mb_pred() or sub_mb_pred() for list 0, then
-# coded_block_pattern (Table 9-4's Inter column) and, when it codes any, mb_qp_delta and residual().
+# A P macroblock type (Table 7-13, mb_type 0..4): mb_pred() or sub_mb_pred() for list 0, then h264_mb_inter_rest.
 fn h264_mb_parse_p(p, br, addr, slice, mb, mbt, qp_pred, out_qp): i64 {
     store64(mb + 8, H264_MB_P);
     store32(mb + H264_MB_PRED, 16843009);   # every quarter Pred_L0 (bit 0 of each byte: 0x01010101)
@@ -53872,8 +54241,16 @@ fn h264_mb_parse_p(p, br, addr, slice, mb, mbt, qp_pred, out_qp): i64 {
             i = i + 1;
         }
     }
-    if (load64(p + H264_PIC_CABON) != 0) {
-        rc = h264_mbc_cbp(p, load64(p + H264_PIC_CABON), addr, slice, mb);
+    return h264_mb_inter_rest(p, br, addr, slice, mb, H264_MB_P, qp_pred, out_qp);
+}
+
+# What a P and a B macroblock (`kind`) code after their motion (7.3.5): coded_block_pattern (Table 9-4's Inter column),
+# transform_size_8x8_flag where h264_mb_t8_coded has it, mb_qp_delta and residual().
+fn h264_mb_inter_rest(p, br, addr, slice, mb, kind, qp_pred, out_qp): i64 {
+    var cab = load64(p + H264_PIC_CABON);
+    var rc = DR_OK;
+    if (cab != 0) {
+        rc = h264_mbc_cbp(p, cab, addr, slice, mb);
     } else {
         rc = h264_mb_cbp(br, mb, 0);
     }
@@ -53882,7 +54259,7 @@ fn h264_mb_parse_p(p, br, addr, slice, mb, mbt, qp_pred, out_qp): i64 {
         rc = h264_mb_t8_read(p, br, addr, slice, mb);
         if (rc != DR_OK) { return rc; }
     }
-    return h264_mb_qp_residual(p, br, addr, slice, mb, H264_MB_P, qp_pred, out_qp);
+    return h264_mb_qp_residual(p, br, addr, slice, mb, kind, qp_pred, out_qp);
 }
 
 # ================================================================
@@ -54045,7 +54422,7 @@ fn h264_mv_ref_long(p, list, i): i64 {
 # mvL0 = ( DistScaleFactor * mvCol + 128 ) >> 8 and mvL1 = mvL0 - mvCol (8-197 - 8-202), or mvCol and 0 when
 # refIdxL0 names a long-term picture or the two pictures share a PicOrderCnt. Returns DR_OK, H264_ERR_BAD_REF (no
 # co-located motion, or refPicCol not in list 0: "RefPicList0 shall contain refPicCol"), or h264_mv_set's error.
-fn h264_mv_direct(p, addr, slice, mb, blocks, sp): i64 {
+fn h264_mv_direct(p, addr, mb, blocks, sp): i64 {
     var col[32];   # refIdxCol, mvCol x, y, refPicCol's id
     var spatial = load64(p + H264_PIC_DSPATIAL);
     var blk = 0;
@@ -54125,7 +54502,7 @@ fn h264_mv_b(p, addr, slice, mb): i64 {
     var mbt = load64(mb + 16);
     var rc = DR_OK;
     if (load64(p + H264_PIC_DSPATIAL) != 0) { h264_mv_spatial(p, addr, slice, &sp); }
-    if ((k == H264_MB_B_SKIP) || (mbt == 0)) { return h264_mv_direct(p, addr, slice, mb, 65535, &sp); }
+    if ((k == H264_MB_B_SKIP) || (mbt == 0)) { return h264_mv_direct(p, addr, mb, 65535, &sp); }
     var x = 0;
     while (x < 2) {
         var done = 0;
@@ -54163,7 +54540,7 @@ fn h264_mv_b(p, addr, slice, mb): i64 {
                 var spm = h264_mb_b_sub_pred(sub);
                 if (spm == 4) {
                     if (x == 0) {
-                        rc = h264_mv_direct(p, addr, slice, mb, h264_mv_blocks(ox, oy, 8, 8), &sp);
+                        rc = h264_mv_direct(p, addr, mb, h264_mv_blocks(ox, oy, 8, 8), &sp);
                         if (rc != DR_OK) { return rc; }
                     }
                     done = done | h264_mv_blocks(ox, oy, 8, 8);
@@ -54248,8 +54625,7 @@ fn h264_mb_b_set_pred(mb, qm, pm): i64 {
 # direct); 1..21 mb_pred() — ref_idx_l0 of each partition predicting from list 0 (when num_ref_idx_l0_active_minus1 is
 # past 0), ref_idx_l1 of each from list 1, then mvd_l0, then mvd_l1, in that order (7.3.5.1); 22 (B_8x8)
 # sub_mb_pred() — four sub_mb_type (Table 7-18), then the reference indices and mvds of the sub-macroblocks that
-# are not B_Direct_8x8, list 0's before list 1's (7.3.5.2); then coded_block_pattern (Table 9-4's Inter column),
-# mb_qp_delta and residual(). The motion vectors: h264_mv_b.
+# are not B_Direct_8x8, list 0's before list 1's (7.3.5.2); then h264_mb_inter_rest. The motion vectors: h264_mv_b.
 fn h264_mb_parse_b(p, br, addr, slice, mb, mbt, qp_pred, out_qp): i64 {
     store64(mb + 8, H264_MB_B);
     var cab = load64(p + H264_PIC_CABON);
@@ -54388,17 +54764,7 @@ fn h264_mb_parse_b(p, br, addr, slice, mb, mbt, qp_pred, out_qp): i64 {
         rc = h264_mv_b(p, addr, slice, mb);   # decode mode: the motion vectors (bite 4)
         if (rc != DR_OK) { return rc; }
     }
-    if (cab != 0) {
-        rc = h264_mbc_cbp(p, cab, addr, slice, mb);
-    } else {
-        rc = h264_mb_cbp(br, mb, 0);
-    }
-    if (rc != DR_OK) { return rc; }
-    if (h264_mb_t8_coded(p, mb)) {
-        rc = h264_mb_t8_read(p, br, addr, slice, mb);
-        if (rc != DR_OK) { return rc; }
-    }
-    return h264_mb_qp_residual(p, br, addr, slice, mb, H264_MB_B, qp_pred, out_qp);
+    return h264_mb_inter_rest(p, br, addr, slice, mb, H264_MB_B, qp_pred, out_qp);
 }
 
 # A macroblock skipped in a B slice (mb_skip_run, or mb_skip_flag 1): B_Skip, no syntax, its QPY the predicted one,
@@ -54439,7 +54805,9 @@ fn h264_mb_skip(p, addr, slice, qp): i64 {
 
 # 1 when this module parses the slice's data: an I, P or B slice under either
 # coder, either transform size (0.9.3), one slice group, a progressive 4:2:0
-# 8-bit sequence.
+# 8-bit sequence. For a caller of h264_slice_data that is no decoder (the
+# conformance driver's trace and rewrite modes); h264_decoder_push goes by
+# h264_dec_scope, which refuses lossless streams and redundant slices too.
 fn h264_mb_parseable(sps, pps, sh): i64 {
     var t = h264_sh_type(sh);
     if ((t != H264_SLICE_I) && (t != H264_SLICE_P) && (t != H264_SLICE_B)) { return 0; }   # (B: 0.9.2 bite 3)
@@ -54512,8 +54880,9 @@ fn h264_slice_begin(p, pps, sh): i64 {
     return slice;
 }
 
-# Parse slice_data() of a slice h264_mb_parseable accepts, from `br` (left by
-# the header at the data's first bit) over rbsp[0..len), into the picture `p`
+# Parse slice_data() of a slice whose parameters are in scope (h264_dec_scope,
+# or h264_mb_parseable for a parse without a decoder), from `br` (left by the
+# header at the data's first bit) over rbsp[0..len), into the picture `p`
 # (begun for this slice's picture), and reconstruct each macroblock into the
 # picture's frame when it has one (src/h264_recon.cyr; none in the
 # conformance driver's trace mode). `pps` is the slice's. Returns DR_OK,
@@ -54668,6 +55037,9 @@ fn h264_slice_data_cabac(p, br, sh, slice, stop): i64 {
 #   * a P_Skip whose motion is not the one 8.4.1.1 infers, or that claims anything coded.
 # The motion an inter macroblock would have (+136 on) is no part of an Intra one, and is not looked at; nor is list 1's
 # in a P one. A B macroblock, and any macroblock of a CABAC slice, is DR_ERR_UNSUPPORTED.
+#
+# THE FEWEST BITS each type may take here are what the encoder gives up a candidate by (h264_enc_decide, h264_enc_p_mb:
+# each floor stated where it is tested). Syntax that takes fewer, CABAC's or a new type's, needs floors of its own.
 #
 # FLAT module (no includes) — wiring in src/main.cyr, after src/h264_mb.cyr and src/h264_cavlc.cyr. Every symbol
 # carries the h264_ family prefix (h264_mbw_*).
@@ -55130,8 +55502,8 @@ fn h264_mbw_end(bw, run): i64 {
 # 4:2:0, 8 bits (the 0.9.x scope). src/h264_recon.cyr drives it, macroblock by macroblock.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr (DrFrame: a sample is a
-# u16, strides count samples), src/h264_deblock.cyr (h264_db_clip3) and the layout of the slice header's weight table
-# (src/h264_slice.cyr). Every symbol carries the h264_ family prefix (h264_mc_*).
+# u16, strides count samples; dr_clip3) and the layout of the slice header's weight table (src/h264_slice.cyr). Every
+# symbol carries the h264_ family prefix (h264_mc_*).
 #
 # FOUR SAMPLES AT A TIME (0.9.3 bite 5). A 64-bit word read from a row of samples holds four of them, each in a 16-bit
 # lane, and the spec's sums are done on the four at once. That is exact only while no lane borrows from or carries into
@@ -55194,8 +55566,8 @@ fn h264_mc_init(): i64 {
 # the plane, into the scratch's EDGE, H264_MC_WIDE bytes a row.
 fn h264_mc_edge(base, ss, pw, ph, x0, y0, cols, rows): i64 {
     var out = H264_MC_SCR + H264_MC_EDGE;
-    var from = h264_db_clip3(0, cols, 0 - x0);     # columns 0 .. from - 1 lie left of the plane,
-    var to = h264_db_clip3(from, cols, pw - x0);   # to .. cols - 1 right of it; those between are read as they are
+    var from = dr_clip3(0, cols, 0 - x0);     # columns 0 .. from - 1 lie left of the plane,
+    var to = dr_clip3(from, cols, pw - x0);   # to .. cols - 1 right of it; those between are read as they are
     var words = from + ((to - from) & (0 - 4));
     var d = out;
     while (rows > 0) {
@@ -55710,7 +56082,7 @@ fn h264_me_ref_build(r, f, w, h, id): i64 {
     var src = dr_frame_plane_ptr(f, 0);
     var y = 0 - H264_ME_PAD;
     while (y < (h + H264_ME_PAD)) {
-        h264_me_row(src + (h264_db_clip3(0, h - 1, y) * fs), g + (y * ss), w);
+        h264_me_row(src + (dr_clip3(0, h - 1, y) * fs), g + (y * ss), w);
         y = y + 1;
     }
     # from H264_ME_OUT outside: the filters read 2 samples before and 3 past (and whole words), all within the padding
@@ -55910,10 +56282,10 @@ fn h264_me_satd(a, as, b, bs, w, h, most): i64 {
 fn h264_me_window(m, mx, my, w, h, hmax, vmax): i64 {
     var hq = hmax * 4;
     var vq = vmax * 4;
-    store64(m + H264_ME_LX, h264_db_clip3(0 - hq, hq - 1, 0 - ((mx + H264_ME_OUT) * 4)));
-    store64(m + H264_ME_HX, h264_db_clip3(0 - hq, hq - 1, (((w - 16 - mx) + H264_ME_OUT) * 4) - 1));
-    store64(m + H264_ME_LY, h264_db_clip3(0 - vq, vq - 1, 0 - ((my + H264_ME_OUT) * 4)));
-    store64(m + H264_ME_HY, h264_db_clip3(0 - vq, vq - 1, (((h - 16 - my) + H264_ME_OUT) * 4) - 1));
+    store64(m + H264_ME_LX, dr_clip3(0 - hq, hq - 1, 0 - ((mx + H264_ME_OUT) * 4)));
+    store64(m + H264_ME_HX, dr_clip3(0 - hq, hq - 1, (((w - 16 - mx) + H264_ME_OUT) * 4) - 1));
+    store64(m + H264_ME_LY, dr_clip3(0 - vq, vq - 1, 0 - ((my + H264_ME_OUT) * 4)));
+    store64(m + H264_ME_HY, dr_clip3(0 - vq, vq - 1, (((h - 16 - my) + H264_ME_OUT) * 4) - 1));
     return 0;
 }
 #inline
@@ -56007,12 +56379,16 @@ fn h264_me_hex(m, cx, cy, dx, dy, px, py): i64 {
 
 # The nearest whole-sample vector to quarter-sample component v, kept within lo .. hi (quarter samples).
 fn h264_me_round(v, lo, hi): i64 {
-    return h264_db_clip3((lo + 3) >>> 2, hi >>> 2, (v + 2) >>> 2);
+    return dr_clip3((lo + 3) >>> 2, hi >>> 2, (v + 2) >>> 2);
 }
-#inline
+# A vector to start from, weighed at its nearest whole sample; not the best one so far again, which cannot beat itself
+# (the vectors handed over are often one).
 fn h264_me_start(m, x, y): i64 {
-    return h264_me_try(m, h264_me_round(x, load64(m + H264_ME_LX), load64(m + H264_ME_HX)),
-      h264_me_round(y, load64(m + H264_ME_LY), load64(m + H264_ME_HY)));
+    x = h264_me_round(x, load64(m + H264_ME_LX), load64(m + H264_ME_HX));
+    y = h264_me_round(y, load64(m + H264_ME_LY), load64(m + H264_ME_HY));
+    var one = load64(m + H264_ME_BC) != H264_ME_J_MAX;   # (there is a best)
+    if (one && (x == load64(m + H264_ME_BX)) && (y == load64(m + H264_ME_BY))) { return 0; }
+    return h264_me_try(m, x, y);
 }
 
 # Hand the search a vector to start from (quarter samples; past H264_ME_NBMAX of them, no more are taken).
@@ -57597,10 +57973,12 @@ fn h264_recon_mb(p, f, addr, slice, cqp_cb, cqp_cr): i64 {
 # f = round / 64 of a step: the rounding offset, 32 to the nearest level; less makes a wider dead zone, which costs
 # distortion and saves rate (JM's are 1/3 for Intra and 1/6 for Inter blocks, x264's 21/64 and 11/64).
 #
-# THE CAP: no level leaves here past +-H264_FQ_MAX = 2063. A.2.1 allows a Baseline stream level_prefix 15 at most
-# (9.2.2.1), which codes levelCode up to 30 + 4095 with suffixLength 0 or 1: 2063 is the largest magnitude codable at
-# any place of any block. Only a DC level ever meets it, Intra_16x16 luma's at QP 0 - 9 and chroma's at QPC 0 - 3; the
-# reconstruction follows the capped level.
+# THE CAP: no level the encoder codes is past +-H264_FQ_MAX = 2063. A.2.1 allows a Baseline stream level_prefix 15 at
+# most (9.2.2.1), which codes levelCode up to 30 + 4095 with suffixLength 0 or 1: 2063 is the largest magnitude codable
+# at any place of any block. Only a DC level ever meets it, Intra_16x16 luma's at QP 0 - 9 and chroma's at QPC 0 - 3, so
+# only the two DC quantisers hold their levels to it (h264_fq_level); the reconstruction follows the capped level.
+# h264_fq4 DOES NOT CAP: it is for residuals of 8-bit samples, each within +-255, whose levels end at 1632, 1507 and
+# 1469 at ( 0, 0 ), ( 0, 1 ) and ( 1, 1 ) (QP 0, any rounding offset). Coefficients no such residual has can give more.
 #
 # FLAT module (no includes) — wiring in src/main.cyr, after src/h264_recon.cyr (its zig-zag and normAdjust4x4 tables:
 # h264_recon_init must have run). Every symbol carries the h264_ family prefix (h264_ftx_* / h264_fq_*). Known answers:
@@ -57694,7 +58072,8 @@ fn h264_fq_put(x, f, sh, to): i64 {
     return x != 0;
 }
 
-# The 4x4 coefficients w (raster) at qP to levels in zig-zag order (8.5.6 inverted), rounding offset round / 64.
+# The 4x4 coefficients w (raster) at qP to levels in zig-zag order (8.5.6 inverted), rounding offset round / 64; w the
+# transform of a residual within +-255, whose levels need no cap (THE CAP, above).
 # first 0: all 16 at lev[ 0..15 ] (LumaLevel4x4); first 1: the 15 AC ones at lev[ 0..14 ] (Intra16x16ACLevel,
 # ChromaACLevel), lev[ 15 ] 0, w[ 0 ] left to the DC transform. Returns how many are not 0.
 fn h264_fq4(w, qp, round, first, lev): i64 {
@@ -57920,13 +58299,6 @@ fn h264_db_fill_tables(t): i64 {
     return 0;
 }
 
-#inline
-fn h264_db_clip3(lo, hi, x): i64 {
-    if (x < lo) { return lo; }
-    if (x > hi) { return hi; }
-    return x;
-}
-
 # 8.7.2.2 - 8.7.2.4 for n luma sets of samples, in place: at the first set's q0, `step` bytes from a
 # sample of a set to the next (q1 at at + step, p0 at at - step), `along` from a set to the next; bs 1 .. 4, the edge's
 # alpha and beta, tc0 for bs 1 .. 3.
@@ -58013,9 +58385,33 @@ fn h264_db_put(at, v): i64 {
 #inline
 fn h264_db_pos(t): i64 { return t & (((t >> 15) & H264_MC_ONE) * 32767); }
 
-# 8.7.2.3 (bS 1 .. 3) for the four luma sets of a segment of a horizontal edge at once, each row a word of four lanes;
-# ss bytes a row. | a - b | < k where a - b + k - 1 and b - a + k - 1 are both 0 or more: bit 15 of the two with 32768
-# added. x clipped to -c .. c is c - u, u what is left of 2 c - z, z of x + c, each no less than 0 (h264_db_pos).
+# FOUR SETS OF A HORIZONTAL EDGE AT ONCE (h264_db_luma4, h264_db_chroma4): each row a word of four lanes, rows ss bytes
+# apart.
+#
+# (8-460): bit 15 of the lane of each set that is filtered (its other bits are nothing). | a - b | < k where
+# a - b + k - 1 and b - a + k - 1 are both 0 or more: bit 15 of the two with 32768 added, so ka and kb are alpha and
+# beta with 32767 more in each lane.
+#inline
+fn h264_db_near(p1, p0, q0, q1, ka, kb): i64 {
+    ka = (p0 + ka - q0) & (q0 + ka - p0) & (p1 + kb - p0) & (p0 + kb - p1);
+    return ka & (q1 + kb - q0) & (q0 + kb - q1);
+}
+# p'0 and q'0 of 8.7.2.3 for the sets whose bit 15 is set in m (no other bit is), n tC in each lane: delta (8-467), made
+# with 1024 more, clipped to -tC .. tC, and the two sums' Clip1 (8-468, 8-469). x clipped to -c .. c is c - u, u what is
+# left of 2 c - z, z of x + c, each no less than 0 (h264_db_pos).
+fn h264_db_delta(at, ss, p1, p0, q0, q1, m, n): i64 {
+    m = (m >> 15) * 65535;
+    var x = (((q0 << 2) + p1 + (8196 * H264_MC_ONE) - (p0 << 2) - q1) >> 3) & (8191 * H264_MC_ONE);
+    var u = h264_db_pos((n << 1) + H264_MC_TOP - h264_db_pos(x + n + (31744 * H264_MC_ONE)));
+    x = h264_db_pos(p0 + n + H264_MC_TOP - u);
+    x = (x | (((x >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF;
+    store64(at - ss, p0 ^ ((p0 ^ x) & m));
+    x = h264_db_pos(q0 + u + H264_MC_TOP - n);
+    x = (x | (((x >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF;
+    store64(at, q0 ^ ((q0 ^ x) & m));
+    return 0;
+}
+# 8.7.2.3 (bS 1 .. 3) for a segment of luma, whose p1 and q1 move too.
 fn h264_db_luma4(at, ss, alpha, beta, tc0): i64 {
     var two = ss << 1;
     var p1 = load64(at - two);
@@ -58023,9 +58419,8 @@ fn h264_db_luma4(at, ss, alpha, beta, tc0): i64 {
     var q0 = load64(at);
     var q1 = load64(at + ss);
     var kb = (32767 + beta) * H264_MC_ONE;
-    var m = (32767 + alpha) * H264_MC_ONE;
-    m = ((p0 + m) - q0) & ((q0 + m) - p0) & ((p1 + kb) - p0) & ((p0 + kb) - p1) & H264_MC_TOP;
-    m = m & ((q1 + kb) - q0) & ((q0 + kb) - q1);   # (8-460): bit 15 of each set that is filtered
+    var m = h264_db_near(p1, p0, q0, q1, (32767 + alpha) * H264_MC_ONE, kb);
+    m = m & H264_MC_TOP;
     if (m == 0) { return 0; }
     var tc = tc0 * H264_MC_ONE;
     var n = tc;      # tC (8-465)
@@ -58049,20 +58444,27 @@ fn h264_db_luma4(at, ss, alpha, beta, tc0): i64 {
         u = h264_db_pos((tc << 1) + H264_MC_TOP - h264_db_pos(x + tc + (32256 * H264_MC_ONE)));
         store64(at + ss, q1 ^ ((q1 ^ (q1 + tc - u)) & (k * 65535)));
     }
-    # delta (8-467) with 1024 more, before its clip to -tC .. tC; then p'0 and q'0 (8-468, 8-469), Clip1
+    return h264_db_delta(at, ss, p1, p0, q0, q1, m, n);
+}
+# Four sets of chroma of one bS, 1 .. 4 (chromaStyleFilteringFlag 1: p1 and q1 stay, tC is tC0 + 1, 8-466).
+fn h264_db_chroma4(at, ss, bs, alpha, beta, tc0): i64 {
+    var p1 = load64(at - (ss << 1));
+    var p0 = load64(at - ss);
+    var q0 = load64(at);
+    var q1 = load64(at + ss);
+    var m = h264_db_near(p1, p0, q0, q1, (32767 + alpha) * H264_MC_ONE, (32767 + beta) * H264_MC_ONE);
+    m = m & H264_MC_TOP;
+    if (m == 0) { return 0; }
+    if (bs < 4) { return h264_db_delta(at, ss, p1, p0, q0, q1, m, (tc0 + 1) * H264_MC_ONE); }
     m = (m >> 15) * 65535;
-    x = (((q0 << 2) + p1 + (8196 * H264_MC_ONE) - (p0 << 2) - q1) >> 3) & (8191 * H264_MC_ONE);
-    u = h264_db_pos((n << 1) + H264_MC_TOP - h264_db_pos(x + n + (31744 * H264_MC_ONE)));
-    x = h264_db_pos(p0 + n + H264_MC_TOP - u);
-    x = (x | (((x >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF;
+    var x = (((p1 << 1) + p0 + q1 + (2 * H264_MC_ONE)) >> 2) & H264_MC_FF;   # (8-480)
     store64(at - ss, p0 ^ ((p0 ^ x) & m));
-    x = h264_db_pos(q0 + u + H264_MC_TOP - n);
-    x = (x | (((x >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF;
+    x = (((q1 << 1) + q0 + p1 + (2 * H264_MC_ONE)) >> 2) & H264_MC_FF;   # (8-487)
     store64(at, q0 ^ ((q0 ^ x) & m));
     return 0;
 }
 
-# The same for n sets of chroma (chromaStyleFilteringFlag 1: ChromaArrayType 1), whose p1 and q1 stay
+# As h264_db_luma for n sets of chroma (chromaStyleFilteringFlag 1: ChromaArrayType 1), whose p1 and q1 stay
 fn h264_db_chroma(at, step, along, n, bs, alpha, beta, tc0): i64 {
     while (n > 0) {
         var p0 = load16(at - step);
@@ -58099,8 +58501,8 @@ fn h264_db_chroma(at, step, along, n, bs, alpha, beta, tc0): i64 {
 # its four strengths (i64 each, h264_db_strengths), FilterOffsetA / B of q0's slice, qPp and qPq.
 fn h264_db_edge(at, step, along, chroma, bs, offa, offb, qpp, qpq): i64 {
     var qpav = (qpp + qpq + 1) >> 1;   # (8-453)
-    var ia = h264_db_clip3(0, 51, qpav + offa);   # (8-454)
-    var ib = h264_db_clip3(0, 51, qpav + offb);   # (8-455)
+    var ia = dr_clip3(0, 51, qpav + offa);   # (8-454)
+    var ib = dr_clip3(0, 51, qpav + offb);   # (8-455)
     var alpha = load64(H264_DB_TAB + H264_DB_ALPHA + (ia << 3));   # (8-456), BitDepth 8
     var beta = load64(H264_DB_TAB + H264_DB_BETA + (ib << 3));   # (8-457)
     if ((alpha == 0) || (beta == 0)) { return 0; }   # no difference is below 0: filterSamplesFlag 0 (8-460)
@@ -58117,7 +58519,12 @@ fn h264_db_edge(at, step, along, chroma, bs, offa, offb, qpp, qpq): i64 {
             var tc0 = 0;
             if (b < 4) { tc0 = load64(H264_DB_TAB + H264_DB_TC0 + ((((b - 1) * 52) + ia) << 3)); }   # (8-461)
             if (chroma) {
-                h264_db_chroma(at, step, along, n, b, alpha, beta, tc0);
+                if ((along == 2) && (n == 8)) {
+                    h264_db_chroma4(at, step, b, alpha, beta, tc0);
+                    h264_db_chroma4(at + 8, step, b, alpha, beta, tc0);
+                } else {
+                    h264_db_chroma(at, step, along, n, b, alpha, beta, tc0);
+                }
             } else {
                 if ((along == 2) && (b < 4)) {
                     h264_db_luma4(at, step, alpha, beta, tc0);
@@ -58158,31 +58565,11 @@ fn h264_db_far(a, b): i64 {
     return (d > 3) || ((d + 3) < 0);
 }
 
-# 1 when the luma transform block holding 4x4 block blk of mb contains non-zero transform coefficient levels: the 4x4
-# block, or with transform_size_8x8_flag the 8x8 one.
-#inline
-fn h264_db_coded(mb, blk): i64 {
-    if (h264_mb_t8(mb) != 0) { return h264_rc_coded8(mb, blk >> 2); }
-    return h264_mb_tc_luma(mb, blk) != 0;
-}
-
-# 8.7.2.1 for the luma samples p0 in 4x4 block bp of macroblock record mp and q0 in block bq of mq, on a macroblock
-# edge when mb_edge (frame macroblocks: mixedModeEdgeFlag 0). The partitions' reference pictures are compared as
+# 8.7.2.1 for the luma samples p0 in 4x4 block bp of Inter macroblock record mp and q0 in block bq of mq, whose
+# transform blocks hold no levels: 1 for motion apart, else 0. The partitions' reference pictures are compared as
 # pictures (NOTE 1: by id, whichever list or index names them), their number of motion vectors by the derived
-# prediction flags (NOTE 2); bS 1 for different pictures or counts, else for one motion vector each far apart, for two
+# prediction flags (NOTE 2); 1 for different pictures or counts, else for one motion vector each far apart, for two
 # different pictures the vectors of each picture compared, for one picture twice both pairings far apart.
-fn h264_db_bs(mp, bp, mq, bq, mb_edge): i64 {
-    if ((h264_mb_is_inter(mp) == 0) || (h264_mb_is_inter(mq) == 0)) {
-        if (mb_edge) { return 4; }
-        return 3;
-    }
-    return h264_db_bs_inter(mp, bp, mq, bq);
-}
-fn h264_db_bs_inter(mp, bp, mq, bq): i64 {
-    if (h264_db_coded(mp, bp) || h264_db_coded(mq, bq)) { return 2; }
-    return h264_db_motion(mp, bp, mq, bq);
-}
-# ...where neither side's transform block holds levels: 1 for motion apart, else 0
 fn h264_db_motion(mp, bp, mq, bq): i64 {
     var fp = load8(mp + H264_MB_PFLAG + (bp >> 2));
     var fq = load8(mq + H264_MB_PFLAG + (bq >> 2));
@@ -58217,9 +58604,10 @@ fn h264_db_motion(mp, bp, mq, bq): i64 {
     return (h264_db_far(a0, b0) || h264_db_far(a1, b1)) && (h264_db_far(a0, b1) || h264_db_far(a1, b0));
 }
 
-# The luma blocks of mb whose transform block holds non-zero levels (h264_db_coded), bit row * 4 + column: a TotalCoeff
-# (64 at most) and 127 have bit 7 set but for 0, and the product gathers the eight bytes' bits into its top byte; then
-# from luma4x4BlkIdx's order to rows.
+# The luma blocks of mb whose transform block holds non-zero transform coefficient levels (the 4x4 block, or with
+# transform_size_8x8_flag the 8x8 one it lies in: 8.7.2.1), bit row * 4 + column: a TotalCoeff (64 at most) and 127
+# have bit 7 set but for 0, and the product gathers the eight bytes' bits into its top byte; then from luma4x4BlkIdx's
+# order to rows.
 fn h264_db_nz(mb): i64 {
     var lo = load64(mb + 80);
     var hi = load64(mb + 88);
@@ -58300,20 +58688,20 @@ fn h264_db_mb(p, f, addr, left, top): i64 {
         still = h264_db_still(mq);
         if (still && (nz == 0)) { edges = 1; }
     }
-    # each plane's sample ( 0, 0 ) of the macroblock, bytes a row and qPq (i64)
-    var ats[24];   # 24 bytes each
-    var sss[24];
-    var qps[24];
-    var plane = 0;
-    while (plane < 3) {
-        var ss = dr_frame_plane_stride(f, plane) << 1;
-        var sh = 4 - (plane > 0);
-        var from = dr_frame_plane_ptr(f, plane) + (((addr / w) << sh) * ss) + ((addr % w) << (sh + 1));
-        store64(&ats + (plane << 3), from);
-        store64(&sss + (plane << 3), ss);
-        store64(&qps + (plane << 3), h264_db_qp(mq, plane, load64(p + 48 + (plane << 3))));
-        plane = plane + 1;
-    }
+    # luma's, Cb's and Cr's sample ( 0, 0 ) of the macroblock and qPq; bytes a row (Cr's are Cb's)
+    var ls = dr_frame_plane_stride(f, 0) << 1;
+    var cs = dr_frame_plane_stride(f, 1) << 1;
+    var lat = dr_frame_plane_ptr(f, 0) + (((addr / w) << 4) * ls) + ((addr % w) << 5);
+    var cat = (((addr / w) << 3) * cs) + ((addr % w) << 4);
+    var rat = dr_frame_plane_ptr(f, 2) + cat;
+    cat = dr_frame_plane_ptr(f, 1) + cat;
+    var lq = h264_db_qp(mq, 0, 0);
+    var cq = h264_db_qp(mq, 1, load64(p + 56));
+    var rq = h264_db_qp(mq, 1, load64(p + 64));
+    # from a sample of a set across an edge to the next: along the row for a vertical edge (its sets a row apart), a row
+    # down for a horizontal one (its sets a sample apart)
+    var lstep = 2;
+    var cstep = 2;
     var vertical = 1;
     while (vertical >= 0) {
         var mp = h264_pic_mb(p, addr - w);
@@ -58341,24 +58729,23 @@ fn h264_db_mb(p, f, addr, left, top): i64 {
                 any = h264_db_strengths(mp, mq, vertical, e, coded, still && (e != 0), &bs);
             }
             if (any) {
-                plane = 0;
-                while (plane < (3 - ((e & 1) << 1))) {
-                    var es = load64(&sss + (plane << 3));
-                    var at = load64(&ats + (plane << 3));
-                    var qpq = load64(&qps + (plane << 3));
-                    var qpp = qpq;
-                    if (e == 0) { qpp = h264_db_qp(mp, plane, load64(p + 48 + (plane << 3))); }
-                    var chroma = plane > 0;
-                    if (vertical) {
-                        h264_db_edge(at + ((e << (2 - chroma)) << 1), 2, es, chroma, &bs, offa, offb, qpp, qpq);
-                    } else {
-                        h264_db_edge(at + ((e << (2 - chroma)) * es), es, 2, chroma, &bs, offa, offb, qpp, qpq);
-                    }
-                    plane = plane + 1;
+                var qp = lq;
+                if (e == 0) { qp = h264_db_qp(mp, 0, 0); }
+                h264_db_edge(lat + ((e << 2) * lstep), lstep, (ls + 2) - lstep, 0, &bs, offa, offb, qp, lq);
+                if ((e & 1) == 0) {
+                    var at = (e << 1) * cstep;
+                    qp = cq;
+                    if (e == 0) { qp = h264_db_qp(mp, 1, load64(p + 56)); }
+                    h264_db_edge(cat + at, cstep, (cs + 2) - cstep, 1, &bs, offa, offb, qp, cq);
+                    qp = rq;
+                    if (e == 0) { qp = h264_db_qp(mp, 1, load64(p + 64)); }
+                    h264_db_edge(rat + at, cstep, (cs + 2) - cstep, 1, &bs, offa, offb, qp, rq);
                 }
             }
             e = e + by;
         }
+        lstep = ls;
+        cstep = cs;
         vertical = vertical - 1;
     }
     return 0;
@@ -58401,7 +58788,10 @@ fn h264_deblock_picture(p, f): i64 {
 # its fullness counting every picture held for output or for reference, the
 # "bumping" of C.4.5.3 (the smallest PicOrderCnt out first), C.4.4's output
 # or dropping (no_output_of_prior_pics_flag) at an IDR picture or an mmco 5,
-# and C.4.5.2's direct output of a non-reference picture. Each picture is
+# and C.4.5.2's direct output of a non-reference picture; what C.4 outputs is
+# HELD while max_num_reorder_frames says it may be too soon (h264_dpb_settle),
+# which puts right the order of a stream whose max_dec_frame_buffering is
+# smaller than it needs and changes no other's. Each picture is
 # handed out as a CROPPED view (7.4.2.1.1, frame_crop_*). Frames only: the
 # 0.9.x scope refuses fields (src/h264_dec.cyr).
 #
@@ -58421,6 +58811,8 @@ fn h264_deblock_picture(p, f): i64 {
 # MEMORY: the pictures come from the store's own DrFramePool. The DPB holds at
 # most Max( 1, size ) of them (size: max_dec_frame_buffering, coded in the SPS
 # or inferred by E.2.1, h264_dpb_size_of), plus the picture being decoded;
+# the pictures HELD beside them never take the whole past Table A-1's largest
+# MaxDpbMbs (h264_dpb_settle);
 # a bumped picture is ready and stays until handed out by h264_dpb_output; the
 # one handed out stays valid until the next h264_dpb_output, h264_dpb_start or
 # h264_dpb_flush. A caller of this store that never takes its output holds
@@ -58455,22 +58847,25 @@ fn h264_deblock_picture(p, f): i64 {
 #   +256 the next picture id (decoding order, "non-existing" frames counted)
 #   +280 RefPicList1 of a B slice: H264_DPB_LIST + 1 slot indices, as RefPicList0's; +288 its length (0.9.2 bite 3)
 #   +264 MaxFrameNum and +272 max_num_ref_frames of the last picture begun
+#   +296 the most pictures wait HELD and WAITING together while any is HELD (h264_dpb_settle), and +304 how many frames
+#        of the last picture's size Table A-1's largest MaxDpbMbs holds
 # Slot (H264_DPB_SLOT bytes): +0 frame (DrFrame; 0 for a "non-existing" frame), +8 view (the cropped DrFrame record,
 #   kept), +16 output state, +24 PicOrderCnt, +32 output sequence number, +40 reference marking (H264_REF_*),
 #   +48 FrameNum, +56 LongTermFrameIdx, +64 1 for a "non-existing" frame (8.2.5.2), +72 picture id, +80 the motion
 #   kept for B pictures' direct prediction (src/h264_mb.cyr h264_pic_save_motion's; kept, reused), +88 the macroblocks
 #   it has room for.
 # A slot is FREE when its output state is H264_SLOT_EMPTY and it is unused for reference. C.4's frame buffers are the
-# slots WAITING or marked for reference (the DPB fullness counts them); a READY or TAKEN picture has been output.
+# slots WAITING or marked for reference (the DPB fullness counts them); a HELD, READY or TAKEN picture has been output.
 
 enum H264DpbConst {
-    H264_DPB_SIZE = 296;   # bytes
+    H264_DPB_SIZE = 312;   # bytes
     H264_DPB_SLOT = 96;    # bytes
     H264_DPB_LIST = 32;    # RefPicList0 entries at most (num_ref_idx_l0_active_minus1 <= 31)
     H264_SLOT_EMPTY    = 0;   # not needed for output (nor with the caller)
     H264_SLOT_DECODING = 1;
     H264_SLOT_WAITING  = 2;   # decoded, needed for output, waiting to be bumped
     H264_SLOT_READY    = 3;   # bumped: output, in sequence order
+    H264_SLOT_HELD     = 5;   # bumped, but a picture still to come may precede it (h264_dpb_settle)
     H264_SLOT_TAKEN    = 4;   # handed out by h264_dpb_output
     H264_REF_UNUSED = 0;
     H264_REF_SHORT  = 1;      # "used for short-term reference"
@@ -58483,6 +58878,7 @@ fn h264_dpb_new(): i64 {
     dr_fill(dpb, 0, H264_DPB_SIZE);
     var pool = dr_frame_pool_new();
     if (pool == 0) { return 0; }
+    dr_frame_pool_set_most(pool, H264_PS_MAX_FS * 256);   # (the parser refuses a larger frame)
     store64(dpb, pool);
     store64(dpb + 40, 0 - 1);
     store64(dpb + 48, 0 - 1);
@@ -58497,7 +58893,6 @@ fn h264_dpb_new(): i64 {
 
 fn h264_dpb_slot(dpb, i): i64 { return load64(dpb + 8) + (i * H264_DPB_SLOT); }
 fn h264_dpb_pool(dpb): i64 { return load64(dpb); }
-fn h264_dpb_size(dpb): i64 { return load64(dpb + 24); }
 fn h264_dpb_cur_frame(dpb): i64 {
     var c = load64(dpb + 40);
     if (c < 0) { return 0; }
@@ -58507,7 +58902,6 @@ fn h264_dpb_has_cur(dpb): i64 { return load64(dpb + 40) >= 0; }
 fn h264_dpb_cur_last_first_mb(dpb): i64 { return load64(dpb + 168); }
 fn h264_dpb_set_last_first_mb(dpb, v): i64 { store64(dpb + 168, v); return 0; }
 fn h264_dpb_prev_ref_frame_num(dpb): i64 { return load64(dpb + 96); }
-fn h264_dpb_have_prev(dpb): i64 { return load64(dpb + 56); }
 fn h264_dpb_cap(dpb): i64 { return load64(dpb + 16); }
 # the id the next picture (or "non-existing" frame) takes: the pictures begun so far, in decoding order
 fn h264_dpb_next_id(dpb): i64 { return load64(dpb + 256); }
@@ -58607,30 +59001,32 @@ fn h264_dpb_count(dpb, state): i64 {
     return n;
 }
 
+# the macroblocks of the pictures ready for output, each of its own size
+fn h264_dpb_ready_mbs(dpb): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < load64(dpb + 16)) {
+        var s = h264_dpb_slot(dpb, i);
+        if ((load64(s + 16) == H264_SLOT_READY) && (load64(s) != 0)) {
+            n = n + ((dr_frame_width(load64(s)) * dr_frame_height(load64(s))) / 256);
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
 # MaxDpbFrames (A.3.1 item h) for a picture under `sps`: Min( MaxDpbMbs / ( PicWidthInMbs * FrameHeightInMbs ), 16 )
-# with MaxDpbMbs from Table A-1 (level 1b: level_idc 9, or 11 with constraint_set3_flag in profiles 66 / 77 / 88). An
-# unknown level_idc gets 16: the most a conforming stream may need, so the order is safe at the cost of memory.
+# with MaxDpbMbs from Table A-1 (h264_level_dpb_mbs). Level 1b, whose MaxDpbMbs is level 1's, is level_idc 9, or 11 with
+# constraint_set3_flag in profiles 66 / 77 / 88. An unknown level_idc gets the most any level holds: the order is safe,
+# at the cost of memory (0.9.3).
 fn h264_dpb_max_frames(sps): i64 {
     var lv = h264_sps_level_idc(sps);
     var prof = h264_sps_profile_idc(sps);
     var cs3 = (h264_sps_constraint_flags(sps) >> 3) & 1;   # bit i = constraint_set{i}_flag
-    var mbs = 0;
-    if ((lv == 9) || (lv == 10)) { mbs = 396; }
-    if (lv == 11) {
-        mbs = 900;
-        if ((cs3 != 0) && ((prof == 66) || (prof == 77) || (prof == 88))) { mbs = 396; }
-    }
-    if ((lv == 12) || (lv == 13) || (lv == 20)) { mbs = 2376; }
-    if (lv == 21) { mbs = 4752; }
-    if ((lv == 22) || (lv == 30)) { mbs = 8100; }
-    if (lv == 31) { mbs = 18000; }
-    if (lv == 32) { mbs = 20480; }
-    if ((lv == 40) || (lv == 41)) { mbs = 32768; }
-    if (lv == 42) { mbs = 34816; }
-    if (lv == 50) { mbs = 110400; }
-    if ((lv == 51) || (lv == 52)) { mbs = 184320; }
-    if ((lv == 60) || (lv == 61) || (lv == 62)) { mbs = 696320; }
-    if (mbs == 0) { mbs = H264_PS_MAX_DPB_MBS; }   # a level Table A-1 does not list: the most any level holds (0.9.3)
+    if ((lv == 11) && (cs3 != 0) && ((prof == 66) || (prof == 77) || (prof == 88))) { lv = 9; }
+    if (lv == 9) { lv = 10; }
+    var mbs = h264_level_dpb_mbs(lv);
+    if (mbs == 0) { mbs = H264_PS_MAX_DPB_MBS; }
     var w = h264_sps_pic_width_in_mbs_minus1(sps) + 1;
     var h = (2 - h264_sps_frame_mbs_only(sps)) * (h264_sps_pic_height_in_map_units_minus1(sps) + 1);
     var n = mbs / (w * h);
@@ -58774,29 +59170,82 @@ fn h264_dpb_poc_v(dpb, sps, sh, idr, ref, fnum, mmco5): i64 {
 # Output
 # ================================================================
 
-# C.4.5.3: the waiting picture with the smallest PicOrderCnt becomes ready, next in output order. 1, or 0 when none
-# waits.
-fn h264_dpb_bump(dpb): i64 {
+# The picture that is next in output order, the one with the smallest PicOrderCnt (C.4.5.3), of those WAITING, and of
+# those HELD too when `held`: its slot, or -1. Two frames of a sequence never share one (8.2.1). A stream that breaks
+# this, such as one whose encoder never sets pic_order_cnt_lsb, has its equal pictures out in decoding order (the
+# picture id), whatever slots they lie in.
+fn h264_dpb_next_out(dpb, held): i64 {
     var best = 0 - 1;
+    var b = 0;
     var i = 0;
     while (i < load64(dpb + 16)) {
         var s = h264_dpb_slot(dpb, i);
-        if (load64(s + 16) == H264_SLOT_WAITING) {
-            if ((best < 0) || (load64(s + 24) < load64(h264_dpb_slot(dpb, best) + 24))) { best = i; }
+        if ((load64(s + 16) == H264_SLOT_WAITING) || (held && (load64(s + 16) == H264_SLOT_HELD))) {
+            var before = best < 0;
+            if (before == 0) {
+                before = load64(s + 24) < load64(b + 24);
+                if (load64(s + 24) == load64(b + 24)) { before = load64(s + 72) < load64(b + 72); }
+            }
+            if (before) { best = i; b = s; }
         }
         i = i + 1;
     }
-    if (best < 0) { return 0; }
-    var b = h264_dpb_slot(dpb, best);
-    store64(b + 16, H264_SLOT_READY);
-    store64(b + 32, load64(dpb + 32));
+    return best;
+}
+
+# slot i's picture is ready, next in output order
+fn h264_dpb_ready(dpb, i): i64 {
+    var s = h264_dpb_slot(dpb, i);
+    store64(s + 16, H264_SLOT_READY);
+    store64(s + 32, load64(dpb + 32));
     store64(dpb + 32, load64(dpb + 32) + 1);
+    return 0;
+}
+
+# The pictures C.4 has output (HELD) become ready, but for those a picture still to come may precede. C.4.5.3 outputs a
+# picture when the DPB is full, on the strength of max_dec_frame_buffering. A stream may code that smaller than its
+# reordering needs, and its max_num_reorder_frames right: no picture follows more than that many in decoding order and
+# precedes them in output order (E.2.1), so while no more are HELD or WAITING, one still to come may be the next, and
+# the smallest stays. In a conforming stream every HELD picture precedes every WAITING one, so this delays pictures,
+# up to that many, and changes neither their order nor which come out: an IDR picture's no_output_of_prior_pics_flag
+# drops only the WAITING ones. Only a coded max_num_reorder_frames holds any (h264_dpb_start), and never so many that
+# the frames kept pass Table A-1's largest MaxDpbMbs (ADR 0002). ffmpeg releases its pictures by the same count.
+fn h264_dpb_settle(dpb): i64 {
+    var held = h264_dpb_count(dpb, H264_SLOT_HELD);
+    while (held > 0) {
+        var frames = 0;   # the frames kept: HELD, WAITING, or marked for reference
+        var i = 0;
+        while (i < load64(dpb + 16)) {
+            var s = h264_dpb_slot(dpb, i);
+            var st = load64(s + 16);
+            var keeps = (st == H264_SLOT_HELD) || (st == H264_SLOT_WAITING) || (load64(s + 40) != H264_REF_UNUSED);
+            if (keeps && (st != H264_SLOT_DECODING)) { frames = frames + 1; }
+            i = i + 1;
+        }
+        var wait = held + h264_dpb_count(dpb, H264_SLOT_WAITING);
+        if ((wait <= load64(dpb + 296)) && (frames <= load64(dpb + 304))) { return 0; }
+        h264_dpb_ready(dpb, h264_dpb_next_out(dpb, 1));
+        held = h264_dpb_count(dpb, H264_SLOT_HELD);
+    }
+    return 0;
+}
+
+# C.4.5.3: the waiting picture next in output order is output (HELD, or ready at once). 1, or 0 when none waits.
+fn h264_dpb_bump(dpb): i64 {
+    var best = h264_dpb_next_out(dpb, 0);
+    if (best < 0) { return 0; }
+    store64(h264_dpb_slot(dpb, best) + 16, H264_SLOT_HELD);
+    h264_dpb_settle(dpb);
     return 1;
 }
 
+# Every picture HELD or WAITING becomes ready, in output order.
 fn h264_dpb_bump_all(dpb): i64 {
-    var more = 1;
-    while (more != 0) { more = h264_dpb_bump(dpb); }
+    var i = h264_dpb_next_out(dpb, 1);
+    while (i >= 0) {
+        h264_dpb_ready(dpb, i);
+        i = h264_dpb_next_out(dpb, 1);
+    }
     return 0;
 }
 
@@ -58941,6 +59390,9 @@ fn h264_dpb_start(dpb, sps, with_frame): i64 {
     store64(dpb + 40, slot);
     store64(dpb + 24, h264_dpb_size_of(sps));
     store64(dpb + 224, h264_dpb_reorder_of(sps));
+    store64(dpb + 296, 0);
+    if (h264_sps_bitstream_restriction(sps) != 0) { store64(dpb + 296, h264_sps_max_num_reorder_frames(sps)); }
+    store64(dpb + 304, (H264_PS_MAX_DPB_MBS * 256) / (w * h));
     store64(dpb + 176, w / 16);
     store64(dpb + 184, h / 16);
     store64(dpb + 192, h264_dpb_size_of(sps));
@@ -58976,12 +59428,29 @@ fn h264_dpb_abandon(dpb): i64 {
 # Reference picture marking (8.2.5, frames) and C.4's storage
 # ================================================================
 
-# FrameNumWrap (8-27) of the short-term slot s while the current picture has frame_num cur_fn; for a frame, its
-# PicNum too (8-28)
+# FrameNumWrap (8-27) of the short-term slot s while the current picture has frame_num cur_fn; for a frame, its PicNum
+# too (8-28). (8-27) takes MaxFrameNum off a FrameNum above frame_num alone. This takes it off an equal one too, on
+# purpose, and so does h264_dpb_modify where (8-36) has the same test: 7.4.3 a) forbids a short-term frame of the
+# current frame_num, and in a stream that has one all the same (16 reference frames and MaxFrameNum 16) it is
+# MaxFrameNum frames old: the oldest there is, not the newest (0.9.8).
 fn h264_dpb_fnw(dpb, s, cur_fn): i64 {
     var f = load64(s + 48);
-    if (f > cur_fn) { return f - load64(dpb + 264); }
+    if (f >= cur_fn) { return f - load64(dpb + 264); }
     return f;
+}
+
+# A frame of FrameNum fnum is about to be marked short-term: another one that has it, which 7.4.3 a) forbids too, gives
+# way (unused for reference). It is MaxFrameNum frames older, and two frames of one PicNum could not be told apart.
+fn h264_dpb_drop_fnum(dpb, fnum): i64 {
+    var i = 0;
+    while (i < load64(dpb + 16)) {
+        var s = h264_dpb_slot(dpb, i);
+        if ((load64(s + 16) != H264_SLOT_DECODING) && (load64(s + 40) == H264_REF_SHORT)) {
+            if (load64(s + 48) == fnum) { store64(s + 40, H264_REF_UNUSED); }
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 # the slot (not the one decoding) marked short-term with PicNum pic_num under cur_fn, or -1
@@ -59117,8 +59586,8 @@ fn h264_dpb_mmco(dpb, sh, cur, cur_fn, out_long): i64 {
 
 # 8.2.5.1 for the current picture (slot cur) of a reference picture: an IDR picture unmarks every other one and is
 # marked short- or long-term (long_term_reference_flag); another runs its mmco commands or the sliding window and,
-# unless mmco 6 made it long-term, is marked short-term. Then at most Max( max_num_ref_frames, 1 ) reference frames
-# may remain. Returns DR_OK or H264_ERR_BAD_REF.
+# unless mmco 6 made it long-term, is marked short-term (h264_dpb_drop_fnum first). Then at most
+# Max( max_num_ref_frames, 1 ) reference frames may remain. Returns DR_OK or H264_ERR_BAD_REF.
 fn h264_dpb_mark(dpb, sh, cur): i64 {
     var sc = h264_dpb_slot(dpb, cur);
     var fnum = load64(dpb + 144);
@@ -59141,9 +59610,14 @@ fn h264_dpb_mark(dpb, sh, cur): i64 {
         }
         if (rc != DR_OK) { return rc; }
     }
-    if (long != 0) { store64(sc + 40, H264_REF_LONG); } else { store64(sc + 40, H264_REF_SHORT); }
+    if (load64(dpb + 112) != 0) { fnum = 0; }   # after an mmco 5 its frame_num is 0 (7.4.3)
+    if (long != 0) {
+        store64(sc + 40, H264_REF_LONG);
+    } else {
+        h264_dpb_drop_fnum(dpb, fnum);
+        store64(sc + 40, H264_REF_SHORT);
+    }
     store64(sc + 48, fnum);
-    if (load64(dpb + 112) != 0) { store64(sc + 48, 0); }   # after an mmco 5 its frame_num is 0 (7.4.3)
     var maxr = load64(dpb + 272);
     if (maxr < 1) { maxr = 1; }
     # the reference frames after marking: the others, and the current picture (still decoding, so not counted)
@@ -59209,6 +59683,7 @@ fn h264_dpb_finish(dpb, sh): i64 {
             return rc;
         }
         store64(s + 16, H264_SLOT_WAITING);
+        h264_dpb_settle(dpb);
         h264_dpb_trace_refs(dpb, 0);
         return DR_OK;
     }
@@ -59223,15 +59698,15 @@ fn h264_dpb_finish(dpb, sh): i64 {
             i = i + 1;
         }
         if (first != 0) {
-            store64(s + 16, H264_SLOT_READY);
-            store64(s + 32, load64(dpb + 32));
-            store64(dpb + 32, load64(dpb + 32) + 1);
+            store64(s + 16, H264_SLOT_HELD);
+            h264_dpb_settle(dpb);
             h264_dpb_trace_refs(dpb, 0);
             return DR_OK;
         }
         h264_dpb_bump(dpb);
     }
     store64(s + 16, H264_SLOT_WAITING);
+    h264_dpb_settle(dpb);
     h264_dpb_trace_refs(dpb, 0);
     return DR_OK;
 }
@@ -59261,6 +59736,7 @@ fn h264_dpb_gaps(dpb, sps, fnum): i64 {
     while (u != fnum) {
         var rc = h264_dpb_sliding(dpb, u);
         if (rc != DR_OK) { return rc; }
+        h264_dpb_drop_fnum(dpb, u);
         rc = h264_dpb_make_room(dpb);
         if (rc != DR_OK) { return rc; }
         var slot = h264_dpb_free_slot(dpb);
@@ -59464,7 +59940,7 @@ fn h264_dpb_modify(dpb, sh, x, list, n): i64 {
             }
             pred = nw;
             var pn = nw;
-            if (pn > cur_fn) { pn = pn - max_fn; }   # (8-36)
+            if (pn >= cur_fn) { pn = pn - max_fn; }   # (8-36), but >= (h264_dpb_fnw)
             var f = h264_dpb_find_short(dpb, pn, cur_fn);
             if (f < 0) { return H264_ERR_BAD_REF; }
             if (load64(h264_dpb_slot(dpb, f) + 64) != 0) { return H264_ERR_BAD_REF; }   # 8.2.5.2 c)
@@ -59486,8 +59962,8 @@ fn h264_dpb_modify(dpb, sh, x, list, n): i64 {
 # Into out[ 0.. ) the reference slots of `kind` (H264_REF_SHORT / _LONG) that 8.2.4.2.3 lists — the frames marked
 # so, not the picture being decoded, and under pic_order_cnt_type 0 no "non-existing" frame (its PicOrderCnt is not
 # inferred) — sorted by PicOrderCnt (short-term) or LongTermPicNum = LongTermFrameIdx (long-term), ascending, ties
-# by picture id (a conforming stream has none). Returns how many, or -1 past 40 (the marking keeps at most
-# max_num_ref_frames, 16, so never: out is a caller's 40 entries).
+# by picture id (h264_dpb_order_open says when one is refused). Returns how many, or -1 past 40 (the marking keeps at
+# most max_num_ref_frames, 16, so never: out is a caller's 40 entries).
 fn h264_dpb_gather(dpb, kind, poc0, out): i64 {
     var k = 0;
     var i = 0;
@@ -59519,13 +59995,39 @@ fn h264_dpb_gather(dpb, kind, poc0, out): i64 {
     return k;
 }
 
+# 1 when the PicOrderCnts leave the initial lists of the B slice sh open and the slice uses them: two of its short-term
+# frames st[ 0..ns ), sorted by h264_dpb_gather, have one PicOrderCnt, or one has the current picture's, cur. 8.2.1
+# allows neither, and 8.2.4.2.3 orders the frames by nothing else, so decoders then predict from different pictures.
+# There is no doubt with one such frame alone, nor when both lists have a modification for every entry (0.9.8).
+# "Non-existing" frames are not counted: nothing refers to them.
+fn h264_dpb_order_open(dpb, sh, st, ns, cur): i64 {
+    var full0 = h264_sh_rplm_count(sh, 0) > h264_sh_num_ref_l0_minus1(sh);
+    var full1 = h264_sh_rplm_count(sh, 1) > h264_sh_num_ref_l1_minus1(sh);
+    if (full0 && full1) { return 0; }
+    var n = 0;
+    var open = 0;
+    var last = 0;
+    var i = 0;
+    while (i < ns) {
+        var s = h264_dpb_slot(dpb, load64(st + (i * 8)));
+        if (load64(s + 64) == 0) {
+            if ((load64(s + 24) == cur) || ((n > 0) && (load64(s + 24) == last))) { open = 1; }
+            last = load64(s + 24);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return open && (n > 1);
+}
+
 # RefPicList0 (+240) and RefPicList1 (+280) of the B slice sh under sps (8.2.4.2.3, frames): list 0 the short-term
 # frames of PicOrderCnt below the current picture's, descending, then the rest ascending, then the long-term ones by
 # LongTermPicNum ascending; list 1 those above, ascending, then the rest descending, then the long-term ones; list 1
 # with its first two entries switched when it has more than one and equals list 0 (both as initialised, before they
 # are cut: JM and ffmpeg compare them so); each cut or padded with "no reference picture" to its
 # num_ref_idx_lX_active_minus1 + 1 (8.2.4.2), then modified (8.2.4.3). Returns DR_OK, or H264_ERR_BAD_REF: no
-# reference frame that exists (8.2.4.2.3), or a modification naming none.
+# reference frame that exists (8.2.4.2.3), a modification naming none, or an order the PicOrderCnts do not give
+# (h264_dpb_order_open).
 fn h264_dpb_lists_b(dpb, sps, sh): i64 {
     var st[320];   # bytes: up to 40 slot indices (i64), the short-term frames by PicOrderCnt
     var lt[320];   # the long-term ones by LongTermPicNum
@@ -59538,8 +60040,10 @@ fn h264_dpb_lists_b(dpb, sps, sh): i64 {
     if ((ns < 0) || (nl < 0) || ((ns + nl) == 0)) { return H264_ERR_BAD_REF; }
     var exists = nl;
     var cur = h264_dpb_cur_poc(dpb);
+    if (h264_dpb_order_open(dpb, sh, &st, ns, cur)) { return H264_ERR_BAD_REF; }
     # how many short-term frames lie below the current PicOrderCnt, and how many not above it (8.2.4.2.3's "remaining"
-    # holds a frame of the current PicOrderCnt in either list: a conforming stream has none)
+    # holds a frame of the current PicOrderCnt in either list: a conforming stream has none, and h264_dpb_order_open
+    # lets one alone through)
     var below = 0;
     var notabove = 0;
     var i = 0;
@@ -59689,6 +60193,8 @@ fn h264_dpb_reset(dpb): i64 {
     store64(dpb + 288, 0);
     store64(dpb + 264, 0);           # MaxFrameNum, max_num_ref_frames
     store64(dpb + 272, 0);
+    store64(dpb + 296, 0);           # h264_dpb_settle's two
+    store64(dpb + 304, 0);
     return 0;
 }
 
@@ -59716,36 +60222,30 @@ fn h264_dpb_cur_poc(dpb): i64 {
     return top;
 }
 
-# The end of a decode that stopped before the stream did (a refusal or a failure). A stop at an IDR picture or an
-# mmco 5 releases every waiting picture (C.4.4 outputs them all first); a stop whose picture's order is unknown
-# releases none. Otherwise only a waiting picture W shown before the picture X the decode stopped at can be released,
-# and W is in its place only if no picture the decoder never reached comes before it. `sound` 1 releases only what is
-# PROVEN in place: such a picture U would follow every waiting picture and X in decoding order and precede them in
-# output order, which E.2.1 allows only while their count is at most max_num_reorder_frames; so the smallest waiting
-# picture is released while the waiting pictures and X number more than that (and each released one leaves the
-# count). `sound` 0 releases every waiting picture shown before X, best effort: what the conformance gate judges,
-# frame by frame against JM's output, to see the leading pictures of streams drishti refuses part way (a picture
-# out of its place there fails the case).
+# The end of a decode that stopped before the stream did (a refusal or a failure). The pictures HELD, which C.4 has
+# output, are released first, with any WAITING one that precedes them. Then, a stop at an IDR picture or an mmco 5
+# releases every waiting picture (C.4.4 outputs them all first); a stop whose picture's order is unknown releases
+# none. Otherwise only a waiting picture W shown before the picture X the decode stopped at can be released, and W is
+# in its place only if no picture the decoder never reached comes before it. `sound` 1 releases only what is PROVEN in
+# place: such a picture U would follow every waiting picture and X, which may be the picture being decoded when a unit
+# after it failed, in decoding order and precede them in output order, which E.2.1 allows only while their count is at
+# most max_num_reorder_frames; so the smallest waiting picture is released while the waiting pictures and X number
+# more than that (and each released one leaves the count). `sound` 0 releases every waiting picture shown before X,
+# best effort: what the conformance gate judges, frame by frame against JM's output, to see the leading pictures of
+# streams drishti refuses part way (a picture out of its place there fails the case).
 fn h264_dpb_flush_stopped(dpb, sound): i64 {
     h264_dpb_release(dpb);
+    while (h264_dpb_count(dpb, H264_SLOT_HELD) > 0) { h264_dpb_ready(dpb, h264_dpb_next_out(dpb, 1)); }
     var kind = load64(dpb + 208);
     if (kind == 2) { return h264_dpb_bump_all(dpb); }
     if (kind != 1) { return 0; }
     var more = 1;
     while (more != 0) {
         more = 0;
-        var best = 0 - 1;
-        var i = 0;
-        while (i < load64(dpb + 16)) {
-            var s = h264_dpb_slot(dpb, i);
-            if (load64(s + 16) == H264_SLOT_WAITING) {
-                if ((best < 0) || (load64(s + 24) < load64(h264_dpb_slot(dpb, best) + 24))) { best = i; }
-            }
-            i = i + 1;
-        }
+        var best = h264_dpb_next_out(dpb, 0);
         var room = (h264_dpb_count(dpb, H264_SLOT_WAITING) + 1) > load64(dpb + 224);
         if ((best >= 0) && (load64(h264_dpb_slot(dpb, best) + 24) < load64(dpb + 216)) && ((sound == 0) || room)) {
-            h264_dpb_bump(dpb);
+            h264_dpb_ready(dpb, best);
             more = 1;
         }
     }
@@ -59791,17 +60291,18 @@ fn h264_dpb_flush_stopped(dpb, sound): i64 {
 #
 # MEMORY (0.9.3; ADR 0002's model): a decoder's memory is bounded by the pictures and units it has seen, however long
 # the stream, and one whose picture size stays the same settles at what that size needs. The pictures are pooled
-# (src/h264_dpb.cyr): no more of them held than Table A-1's largest MaxDpbMbs, the picture being decoded, and those
-# ready that the caller has not taken (capped: H264_DEC_MAX_READY). Sizes that GROW cost more than the largest alone:
-# a pool frame regrows to at least twice its planes, and a frame freed at the change is not regrown at once but has a
-# new one beside it (src/frame.cyr dr_frame_pool_take), so three growing sizes took 2.8 GB where the largest, 544 x 256
-# macroblocks, takes 1.0 (the 0.9.3 cut's review). h264_decoder_set_frame_size_limit bounds it all. A unit's working
-# memory — its RBSP, the bit reader, the parse of a header or a parameter set — comes from one of two arenas,
-# rewound in turn: only the last slice's header outlives its unit, and only until the next slice (its picture's
-# boundary and marking read it), so the arena without it is always free to rewind. What lives on is kept and reused:
-# the store's copy of each parameter set, one buffer an id (src/h264_slice.cyr), the macroblock records, the kept
-# motion and the level scales, each grown to at least twice its size. tests/h264_dec.tcyr holds it: a second pass of
-# a stream through one decoder takes nothing from the global allocator, with every arena poisoned at its rewind.
+# (src/h264_dpb.cyr): no more of them held, in the DPB or for its output order, than Table A-1's largest MaxDpbMbs,
+# the picture being decoded, and those ready that the caller has not taken (capped: H264_DEC_MAX_READY). Sizes that
+# GROW cost more than the largest alone: a pool frame regrows to at least twice its planes, up to the largest
+# picture's, and a frame freed at the change is not regrown at once but has a new one beside it (src/frame.cyr
+# dr_frame_pool_take): the worst stream found, eleven sizes, takes 5.07 GB where the largest of them, 544 x 256
+# macroblocks, takes 1.02 (0.9.8: bytes allocated; ADR 0002). h264_decoder_set_frame_size_limit bounds it all. A
+# unit's working memory — its RBSP, the bit reader, the parse of a header or a parameter set — comes from one of
+# two arenas, rewound in turn: only the last slice's header outlives its unit, and only until the next slice (its
+# picture's boundary and marking read it), so the arena without it is always free to rewind. What lives on is kept and
+# reused: the store's copy of each parameter set, one buffer an id (src/h264_slice.cyr), the macroblock records, the
+# kept motion and the level scales, each grown to at least twice its size. tests/h264_dec.tcyr holds it: a second pass
+# of a stream through one decoder takes nothing from the global allocator, with every arena poisoned at its rewind.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/bits.cyr, src/h264_nal.cyr, src/h264_trace.cyr,
@@ -59813,12 +60314,11 @@ fn h264_dpb_flush_stopped(dpb, sound): i64 {
 # 7.4.1.2.1 (parameter-set activation), A.2 (profiles: what each tool
 # belongs to).
 #
-# H264Decoder (H264_DEC_SIZE = 120 bytes, heap):
+# H264Decoder (H264_DEC_SIZE = 152 bytes, heap):
 #   +0:  ps      — the H264PsStore
 #   +8:  err     — sticky error (DR_OK until the first failed unit)
 #   +16: refusal — H264_REFUSE_* of the refused unit (0 = none)
-#   +24: units   — NAL units pushed
-#   +32: slices  — slice NAL units parsed
+#   +24, +32: the sums of the SPS's and the PPS's content the current picture's first slice was under (7.4.1.2.1)
 #   +40: last    — the last slice's H264SliceHdr (0 before the first)
 #   +48: pic     — the H264Pic the current picture's slices parse into
 #   +56: dpb     — the H264Dpb: picture order count, output (src/h264_dpb.cyr)
@@ -59828,8 +60328,14 @@ fn h264_dpb_flush_stopped(dpb, sound): i64 {
 #   +80: arenas  — two DrArenas (+80, +88) a unit's working memory comes from, +96 which one holds the last slice's
 #                  header (MEMORY, above)
 #   +104: ended  — 1 once the last slice's picture is over whatever comes next: a flush, or an end of sequence / end of
-#                  stream unit (7.4.1.2.3). The next slice begins a picture even when its header repeats that one's
+#                  stream unit (7.4.1.2.3). The next slice begins a picture even when its header repeats that one's. 2
+#                  after a unit that begins an access unit when no more of the picture follows (6 to 9): the next slice
+#                  begins a picture if it is at macroblock 0
 #   +112: limit  — the most luma samples a coded picture may have (h264_decoder_set_frame_size_limit; 0 no limit)
+#   +120, +128: usum, ulen — the sum (h264_dec_sum) and the bytes of the RBSP the picture's first slice came in, when
+#                  that holds macroblock 0
+#   +136: active — the SPS of the last picture begun (h264_decoder_sps): `kept`, or 0 before the first
+#   +144: kept   — a copy of it (H264_SPS_OWN_SIZE bytes): the store's is overwritten when its id is sent again
 
 enum H264Refuse {
     H264_REFUSE_NONE           = 0;
@@ -59842,11 +60348,11 @@ enum H264Refuse {
     H264_REFUSE_REDUNDANT      = 7;    # a redundant coded slice (redundant_pic_cnt > 0)
     H264_REFUSE_SP_SI          = 8;    # SP / SI slices (Extended)
     H264_REFUSE_DATA_PARTITION = 9;    # slice data partitions A / B / C (Extended)
-    H264_DEC_SIZE = 120;   # bytes
+    H264_DEC_SIZE = 152;   # bytes
     H264_DEC_MAX_READY = 64;   # pictures ready for output that a push still accepts beside (h264_decoder_push)
 }
 
-fn h264_refusal_name(r): i64 {
+fn h264_refusal_name(r): cstring {
     if (r == H264_REFUSE_NONE)           { return "none"; }
     if (r == H264_REFUSE_INTERLACED)     { return "interlaced"; }
     if (r == H264_REFUSE_BIT_DEPTH)      { return "bit-depth"; }
@@ -59882,6 +60388,10 @@ fn h264_decoder_new(): i64 {
     var refs = dr_alloc_keep((H264_DPB_LIST + 1) * H264_REF_ENT * 2);   # RefPicList0, then RefPicList1
     if (refs == 0) { return 0; }
     store64(d + 64, refs);
+    var kept = dr_alloc_keep(H264_SPS_OWN_SIZE);
+    if (kept == 0) { return 0; }
+    dr_fill(kept, 0, H264_SPS_OWN_SIZE);
+    store64(d + 144, kept);
     store64(d + 72, dr_alloc_keep(H264_SCAN_SIZE));
     store64(d + 80, dr_arena_new(4096));
     store64(d + 88, dr_arena_new(4096));
@@ -59890,15 +60400,16 @@ fn h264_decoder_new(): i64 {
 }
 
 # Forget the stream and begin again, as a decoder just made: no parameter sets, no pictures, no error or refusal. A
-# stopped decoder can be used again this way, and a player can seek with it. It keeps its memory (MEMORY, above) and
-# takes none; a picture h264_decoder_output handed out is no longer valid.
+# stopped decoder can be used again this way, and a player can seek with it: the SPS and PPS again, then units from an
+# IDR picture on (anything else first is H264_ERR_BAD_REF). It keeps its memory (MEMORY, above) and takes none; a
+# picture h264_decoder_output handed out is no longer valid.
 fn h264_decoder_reset(d): i64 {
-    store64(d + 8, DR_OK);
-    store64(d + 16, H264_REFUSE_NONE);
-    store64(d + 24, 0);
-    store64(d + 32, 0);
-    store64(d + 40, 0);
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    dr_fill(d + 8, 0, 40);   # err (DR_OK), refusal (H264_REFUSE_NONE) .. last
     store64(d + 104, 0);
+    store64(d + 120, 0);
+    store64(d + 128, 0);
+    store64(d + 136, 0);
     h264_ps_store_clear(load64(d));
     h264_dpb_reset(load64(d + 56));
     return DR_OK;
@@ -59908,18 +60419,42 @@ fn h264_decoder_reset(d): i64 {
 # begins one, before anything is allocated for it. 0: no limit but the standard's (H264_PS_MAX_FS), which a hostile
 # stream of a few hundred bytes can ask for, picture after picture. Kept by h264_decoder_reset.
 fn h264_decoder_set_frame_size_limit(d, samples): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
     store64(d + 112, samples);
     return DR_OK;
 }
 
-fn h264_decoder_err(d): i64 { return load64(d + 8); }
-fn h264_decoder_refusal(d): i64 { return load64(d + 16); }
-fn h264_decoder_units(d): i64 { return load64(d + 24); }
-fn h264_decoder_slices(d): i64 { return load64(d + 32); }
+# The decoder's error, DR_OK for none. With no decoder (h264_decoder_new gave 0) this and every call that returns a code
+# give DR_ERR_BOUNDS, and the others 0.
+fn h264_decoder_err(d): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    return load64(d + 8);
+}
+fn h264_decoder_refusal(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + 16);
+}
 # the last slice's header, or 0: valid until the SECOND unit pushed after it (its arena is rewound then)
-fn h264_decoder_last_slice(d): i64 { return load64(d + 40); }
-fn h264_decoder_ps(d): i64 { return load64(d); }
-fn h264_decoder_dpb(d): i64 { return load64(d + 56); }
+fn h264_decoder_last_slice(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + 40);
+}
+fn h264_decoder_ps(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d);
+}
+# The sequence parameter set active for the last slice decoded (7.4.1.2.1), 0 before the first: the picture sizes, the
+# frame rate, the aspect ratio and the colours the stream says it has, by the h264_sps_* accessors (src/h264_ps.cyr).
+# Output comes behind decoding, so at a change of sequence it can be ahead of the picture h264_decoder_output gave.
+# Valid until the next push.
+fn h264_decoder_sps(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + 136);
+}
+fn h264_decoder_dpb(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + 56);
+}
 
 fn h264_dec_fail(d, code): i64 {
     if (load64(d + 8) == DR_OK) { store64(d + 8, code); }
@@ -59961,23 +60496,28 @@ fn h264_dec_scope(sps, pps, sh): i64 {
 #                      the scope checked; then decoded
 #   partitions 2-4   — H264_REFUSE_DATA_PARTITION
 #   end of sequence / stream (10, 11) — the next slice begins a new picture
+#   SEI, SPS, PPS, access unit delimiter (6 to 9) — the next slice does when it holds macroblock 0
 #   everything else  — ignored: SEI, AUD, filler,
 #                      SPS extension and auxiliary slices (7.4.1.2.3: a decoder
 #                      may ignore them), and the MVC / SVC extension units
 #                      (14, 15, 20, 21) a base-spec decoder skips
 fn h264_decoder_push(d, nal, len): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
     var err = load64(d + 8);
     if (err != DR_OK) { return err; }
-    # pictures ready and not taken are the caller's to take: past H264_DEC_MAX_READY the decoder stops (DR_ERR_OVERSIZE)
-    # rather than hold every picture of a stream; and sooner when they are large (as many macroblocks as any level's
-    # DPB holds, which no single push can leave ready: 0.9.3)
-    var ready = h264_dpb_count(load64(d + 56), H264_SLOT_READY);
-    var mbs = h264_pic_width(load64(d + 48)) * h264_pic_height(load64(d + 48));
-    if ((ready >= H264_DEC_MAX_READY) || ((ready * mbs) >= H264_PS_MAX_DPB_MBS)) {
+    # pictures ready and not taken are the caller's to take: past H264_DEC_MAX_READY the decoder stops
+    # (DR_ERR_OVERSIZE) rather than hold every picture of a stream; and sooner when they are large: past the most
+    # macroblocks one push can leave ready, all an IDR picture finds held (no more than any level's DPB) and the
+    # picture its first slice finished. So a caller that takes its pictures after each access unit never meets it,
+    # whatever the sizes (0.9.8)
+    var dpb = load64(d + 56);
+    var most = H264_PS_MAX_DPB_MBS + H264_PS_MAX_FS;
+    if ((h264_dpb_count(dpb, H264_SLOT_READY) >= H264_DEC_MAX_READY) || (h264_dpb_ready_mbs(dpb) > most)) {
         return h264_dec_fail(d, DR_ERR_OVERSIZE);
     }
-    store64(d + 24, load64(d + 24) + 1);
-    h264_dpb_set_stop(load64(d + 56), 0, 0);   # a unit that fails before a slice header leaves the stop unknown
+    # a unit that fails before h264_dec_note_stop stops the decode inside the picture being decoded, or, when none is,
+    # where no order is known
+    h264_dpb_set_stop(dpb, h264_dpb_has_cur(dpb), h264_dpb_cur_poc(dpb));
     var ref_idc = 0;
     var ntype = 0;
     var rc = h264_nal_hdr_parse(nal, len, &ref_idc, &ntype);
@@ -59988,6 +60528,11 @@ fn h264_decoder_push(d, nal, len): i64 {
         return h264_dec_refuse(d, H264_REFUSE_DATA_PARTITION);
     }
     if ((ntype == H264_NAL_EOSEQ) || (ntype == H264_NAL_EOSTREAM)) { store64(d + 104, 1); }
+    # 7.4.1.2.3: the first of these after a picture's last slice starts an access unit, though the next slice header
+    # may repeat that picture's: streams of two encoders joined end to end, each beginning with idr_pic_id 0. One
+    # inside a picture breaks the clause, and the slices after it still are the picture's. (Of the other types the
+    # clause names, 14 stands before every slice of an SVC or MVC base layer, and 15 to 18 no base layer needs)
+    if ((ntype >= H264_NAL_SEI) && (ntype <= H264_NAL_AUD) && (load64(d + 104) == 0)) { store64(d + 104, 2); }
     if (parsed == 0) { return DR_OK; }
 
     # the unit's working memory: the arena that does not hold the last slice's header, rewound
@@ -59998,6 +60543,17 @@ fn h264_decoder_push(d, nal, len): i64 {
     rc = h264_dec_unit(d, nal, len, ntype, ref_idc, spare);
     dr_alloc_scope(scope);
     return rc;
+}
+
+# A sum of the n bytes at p: h264_ps_sum over the whole words, then the bytes left.
+fn h264_dec_sum(p, n): i64 {
+    var h = h264_ps_sum(H264_PS_SUM0, p, n & (0 - 8));
+    var i = n & (0 - 8);
+    while (i < n) {
+        h = (h ^ load8(p + i)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
 }
 
 # One SPS, PPS or slice NAL unit of h264_decoder_push, its working memory from the arena `spare` (MEMORY, above): the
@@ -60024,17 +60580,28 @@ fn h264_dec_unit(d, nal, len, ntype, ref_idc, spare): i64 {
     var e = 0;
     var sh = h264_slice_header_parse(br, ntype, ref_idc, st, &e);
     if (sh == 0) { return h264_dec_fail(d, e); }
-    store64(d + 32, load64(d + 32) + 1);
     var prev = load64(d + 40);   # (in the other arena: alive until the next unit rewinds it)
     store64(d + 40, sh);
     store64(d + 96, spare);
     var pps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
     var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
     var newpic = h264_sh_new_picture(prev, sh, sps);
-    if (load64(d + 104) != 0) { newpic = 1; }
+    if ((load64(d + 104) == 1) || ((load64(d + 104) == 2) && (h264_sh_first_mb(sh) == 0))) { newpic = 1; }
     store64(d + 104, 0);
     var dpb = load64(d + 56);
     var pic = load64(d + 48);
+    # A slice at macroblock 0 when the picture is whole is no more of it, though its header (7.4.1.2.4) says so: the
+    # next picture of a stream that breaks 7.4.3, IDR pictures of one idr_pic_id side by side, as an MP4 track may
+    # have with its parameter sets kept apart. But the picture's first slice unit sent again is not another picture.
+    # (Whether it is whole costs a look at each macroblock, and is asked once a picture: a slice that is not the next
+    # one's fails)
+    var sum = 0;
+    if (h264_sh_first_mb(sh) == 0) {
+        sum = h264_dec_sum(rb, rlen);
+        var again = (sum == load64(d + 120)) && (rlen == load64(d + 128));
+        if ((newpic == 0) && (again == 0)) { newpic = h264_pic_complete(pic); }
+    }
+    if (newpic) { store64(d + 120, sum); store64(d + 128, rlen); }
     if (newpic && h264_dpb_has_cur(dpb)) {
         # the previous picture is over: it must be whole
         if (h264_pic_complete(pic) == 0) { return h264_dec_fail(d, H264_ERR_MISSING_MB); }
@@ -60042,15 +60609,29 @@ fn h264_dec_unit(d, nal, len, ntype, ref_idc, spare): i64 {
         if (rc != DR_OK) { return rc; }
     }
     h264_dec_note_stop(d, sps, sh, newpic);
+    # 7.4.1.2.1: a parameter set received inside a picture with the active one's id shall have its content. The
+    # picture's scales and frame are the first slice's, so other content would decode it under two sets
+    var ssum = h264_ps_store_sps_sum(st, h264_pps_sps_id(pps));
+    var psum = h264_ps_store_pps_sum(st, h264_sh_pps_id(sh));
+    if (newpic) { store64(d + 24, ssum); store64(d + 32, psum); }
+    if ((ssum != load64(d + 24)) || (psum != load64(d + 32))) { return h264_dec_fail(d, H264_ERR_BAD_SLICE); }
     var why = h264_dec_scope(sps, pps, sh);
     if (why != H264_REFUSE_NONE) { return h264_dec_refuse(d, why); }
+    # 7.4.1.2.1: the first access unit of a coded video sequence is an IDR one. A stream entered elsewhere, at an open
+    # GOP's recovery point say, asks for pictures it never sent, and where its frame_num happened to fit, B pictures
+    # were shown from the wrong ones (0.9.8). Only a new decoder and one reset have had no slice
+    if ((prev == 0) && (h264_sh_nal_type(sh) != H264_NAL_IDR)) { return h264_dec_fail(d, H264_ERR_BAD_REF); }
     if (newpic) {
         rc = h264_dec_picture_start(d, sps, pps, sh);
         if (rc != DR_OK) { return rc; }
+        var kept = load64(d + 144);
+        if (load64(kept + H264_SPS_OWN_SIZE - 8) != ssum) { h264_sps_copy(kept, sps); }
+        store64(d + 136, kept);
     } else {
         # (a picture is being decoded: the first slice, and the one after a flush or an end unit, begin one)
         # arbitrary slice order: a slice starting before the previous one of its picture (A.2.2: not in Main / High)
         if (h264_sh_first_mb(sh) < h264_dpb_cur_last_first_mb(dpb)) { return h264_dec_refuse(d, H264_REFUSE_ASO); }
+        if (h264_sh_same_marking(prev, sh) == 0) { return h264_dec_fail(d, H264_ERR_BAD_SLICE); }   # (7.4.3.3)
     }
     h264_dpb_set_last_first_mb(dpb, h264_sh_first_mb(sh));
     rc = h264_dec_slice_refs(d, sps, sh);
@@ -60190,9 +60771,15 @@ fn h264_dec_picture_start(d, sps, pps, sh): i64 {
 
 # The next picture in output order (a cropped DrFrame of 16-bit samples) or 0 when none is ready; valid until the
 # next h264_decoder_output, push, flush or reset.
-fn h264_decoder_output(d): i64 { return h264_dpb_output(load64(d + 56)); }
+fn h264_decoder_output(d): i64 {
+    if (d == 0) { return 0; }
+    return h264_dpb_output(load64(d + 56));
+}
 # PicOrderCnt (8.2.1, relative to the last IDR picture or mmco 5) of the picture h264_decoder_output handed out last.
-fn h264_decoder_output_poc(d): i64 { return h264_dpb_out_poc(load64(d + 56)); }
+fn h264_decoder_output_poc(d): i64 {
+    if (d == 0) { return 0; }
+    return h264_dpb_out_poc(load64(d + 56));
+}
 
 # End of the stream: the picture being decoded finishes (it must be whole), and every picture waiting for output
 # becomes ready (take them with h264_decoder_output). After a refusal or a failure BEFORE the flush the unfinished
@@ -60209,6 +60796,7 @@ fn h264_decoder_flush(d): i64 { return h264_dec_flush(d, 1); }
 # the picture the decode stopped at — best effort, not proven in place. For the conformance gate, which judges each
 # such picture against JM's frame at its place (programs/h264-conformance.cyr); a player wants h264_decoder_flush.
 fn h264_dec_flush(d, sound): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
     var dpb = load64(d + 56);
     # finishing the last picture may keep a buffer for its motion: it grows where the decoder was made. Neither arena is
     # rewound, and nothing here is taken from one.
@@ -60230,7 +60818,10 @@ fn h264_dec_flush(d, sound): i64 {
     return load64(d + 8);
 }
 
-fn h264_decoder_pic(d): i64 { return load64(d + 48); }
+fn h264_decoder_pic(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + 48);
+}
 
 # Push the NAL units of an Annex-B byte stream buf[0..len) in order until one leaves a picture ready for output, or
 # the buffer ends: *out_used is the bytes pushed, so the caller takes its pictures (h264_decoder_output) and resumes
@@ -60241,6 +60832,7 @@ fn h264_decoder_pic(d): i64 { return load64(d + 48); }
 # decoder's sticky error.
 fn h264_decoder_push_annexb(d, buf, len, out_used): i64 {
     store64(out_used, 0);
+    if (d == 0) { return DR_ERR_BOUNDS; }
     if (len < 0) { return h264_dec_fail(d, DR_ERR_BOUNDS); }
     store64(out_used, len);
     var s = h264_scan_start(load64(d + 72), buf, len);
@@ -60330,7 +60922,7 @@ enum H264HrdOff {
     H264HRD_OVER   = 72;   # how many of them were larger than allowed
     H264HRD_SIZE   = 80;
 }
-# The limits of a stream at the level of Table A-1's row `row` (h264_enc_level_row's), of pictures of mbs macroblocks at
+# The limits of a stream at the level of Table A-1's row `row` (h264_level_row's), of pictures of mbs macroblocks at
 # num / den a second (each 1 .. 2^31 - 1).
 fn h264_hrd_set(h, row, mbs, num, den): i64 {
     var maxmbps = load64(row + 8);
@@ -60733,19 +61325,20 @@ fn h264_enc_p_bits(e, p, addr, slice, qp): i64 {
 }
 
 # Weigh the P record at addr, its motion set and predicted (H264ES_PY ...), against the best so far: its residual as
-# decided, then nothing coded. Returns the least J, kept when it is under `best`.
-fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best): i64 {
+# decided, then nothing coded; `least` the fewest bits its type takes (h264_enc_p_mb). Returns the least J, kept when it
+# is under `best`.
+fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best, least): i64 {
     var co = h264_pic_coef(p);
     var d0 = 0;
     var d0c = 0;
     dr_fill(co + H264_COEF_DC, 0, 128);
     var d = h264_enc_p_luma(e, p, addr, slice, mb, mx, my, qp, &d0);
     # whatever the chroma, neither can win
-    if ((h264_enc_cost(e, d, 1) >= best) && (h264_enc_cost(e, d0, 1) >= best)) { return best; }
+    if ((h264_enc_cost(e, d, least) >= best) && (h264_enc_cost(e, d0, least) >= best)) { return best; }
     d = d + h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, &d0c);
     var bits = 0;
-    # (either's bits are counted only when its error alone costs less than the best)
-    if (((h264_mb_cbp_luma(mb) + h264_mb_cbp_chroma(mb)) != 0) && (h264_enc_cost(e, d, 1) < best)) {
+    # (either's bits are counted only when its error and the fewest cost less than the best)
+    if (((h264_mb_cbp_luma(mb) + h264_mb_cbp_chroma(mb)) != 0) && (h264_enc_cost(e, d, least) < best)) {
         bits = h264_enc_p_bits(e, p, addr, slice, qp);
         if (bits != H264ENC_J_MAX) {
             var j = h264_enc_cost(e, d, bits + 1);
@@ -60755,7 +61348,7 @@ fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best): i64 {
     store64(mb + 24, 0);
     store64(mb + 32, 0);
     bits = H264ENC_J_MAX;
-    if (h264_enc_cost(e, d0 + d0c, 1) < best) { bits = h264_enc_p_bits(e, p, addr, slice, qp); }
+    if (h264_enc_cost(e, d0 + d0c, least) < best) { bits = h264_enc_p_bits(e, p, addr, slice, qp); }
     if (bits != H264ENC_J_MAX) {
         var j0 = h264_enc_cost(e, d0 + d0c, bits + 1);
         if (j0 < best) { best = j0; h264_enc_keep(e, mb, co); }
@@ -60939,16 +61532,19 @@ fn h264_enc_p_quarter(e, p, addr, slice, mb, done, q, left): i64 {
     while (sub < 4) {
         var sw = 8 - ((sub >> 1) * 4);
         var sh = 8 - ((sub & 1) * 4);
-        if ((64 / (sw * sh)) <= left) {
-            var j = lam * (h264_enc_ue(sub) + h264_enc_p_refbits(p, ref));
+        var pieces = 64 / (sw * sh);
+        if (pieces <= left) {
+            # sub_mb_type, ref_idx_l0 and an mvd_l0 of 2 bits a piece, the least there is, in whose place each search's
+            # cost comes: a cut that costs as much as the best before its last piece is given up there
+            var j = lam * (h264_enc_ue(sub) + h264_enc_p_refbits(p, ref) + (2 * pieces));
             var now = done;
             var oy = 0;
-            while (oy < 8) {
+            while ((oy < 8) && (j < best)) {
                 var ox = 0;
-                while (ox < 8) {
+                while ((ox < 8) && (j < best)) {
                     store64(m + H264_ME_NB, 0);
                     h264_me_hint(m, vx, vy);
-                    j = j + h264_enc_p_search(e, p, addr, slice, now, x + ox, y + oy, sw, sh, 0, 0, ref);
+                    j = j + h264_enc_p_search(e, p, addr, slice, now, x + ox, y + oy, sw, sh, 0, 0, ref) - (2 * lam);
                     h264_mv_set(p, mb, x + ox, y + oy, sw, sh, ref, load64(m + H264_ME_BX), load64(m + H264_ME_BY), 0);
                     now = now | h264_mv_blocks(x + ox, y + oy, sw, sh);
                     ox = ox + sw;
@@ -61029,7 +61625,9 @@ fn h264_enc_p_predict(e, p, mb, mx, my): i64 {
 }
 
 # P_Skip and the P types of the macroblock at addr, weighed in that order: the best one's cost, its record and levels
-# kept (h264_enc_keep).
+# kept (h264_enc_keep). A type is not searched when the best costs no more than its fewest bits would alone (as
+# h264_enc_decide has it): of all, coded_block_pattern 1 and mb_skip_run 1; of P_L0_16x16 mb_type 1 and mvd_l0 2; of the
+# halves mb_type 3 and mvd_l0 4; of P_8x8 and P_8x8ref0 mb_type 5, sub_mb_type 4 and mvd_l0 8 (ref_idx_l0 is more).
 fn h264_enc_p_mb(e, p, addr, slice, qp, run): i64 {
     var mb = h264_pic_mb(p, addr);
     var co = h264_pic_coef(p);
@@ -61055,12 +61653,15 @@ fn h264_enc_p_mb(e, p, addr, slice, qp, run): i64 {
     var last = 0;
     if ((load64(e + H264E_DECIDE) & H264ENC_DECIDE_PART) != 0) { last = 3; }
     var mbt = 0;
-    while (mbt <= last) {
+    var least = 5;
+    while ((mbt <= last) && (best > h264_enc_cost(e, 0, least))) {
         if (h264_enc_p_motion(e, p, addr, slice, mb, mbt, qp, budget)) {
             h264_enc_p_predict(e, p, mb, mx, my);
-            best = h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best);
+            best = h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best, least);
         }
         mbt = mbt + 1;
+        least = 9;
+        if (mbt == 3) { least = 19; }
     }
     return best;
 }
@@ -61190,7 +61791,7 @@ enum H264EncConst {
     H264ENC_BPS_MIN  = 300;         # the least target: a bit a picture at the highest frame rate,
     H264ENC_BPS_MAX  = 800000000;   # and the most: level 6.2's MaxBR
     H264ENC_RECODE_MAX = 8;         # the most attempts dr_rc_recode_q asks for; h264_enc_rated may add one at QP 51
-    H264ENC_ATTEMPTS = 10;          # the attempts given up there is room for
+    H264ENC_ATTEMPTS = 10;          # room for the attempts given up: those, the one before QP 51 and that at 51
     H264ENC_NO_HINT  = 65536;       # no vector's x
 }
 
@@ -61372,10 +61973,10 @@ fn h264_encoder_set_rc(e, mode): i64 {
 fn h264_encoder_set_bitrate(e, bps): i64 {
     if ((e == 0) || (bps < H264ENC_BPS_MIN) || (bps > H264ENC_BPS_MAX)) { return DR_ERR_BOUNDS; }
     if (load64(e + H264E_W) != 0) {
-        var row[56];   # 56 bytes: h264_enc_level_row's seven (i64)
+        var row[56];   # 56 bytes: h264_level_row's seven (i64)
         var k = 0;
-        h264_enc_level_row(0, &row);
-        while (load64(&row) != h264_encoder_level(e)) { k = k + 1; h264_enc_level_row(k, &row); }
+        h264_level_row(0, &row);
+        while (load64(&row) != h264_encoder_level(e)) { k = k + 1; h264_level_row(k, &row); }
         if (bps > (load64(&row + 32) * 1000)) { return DR_ERR_BOUNDS; }
     }
     store64(e + H264E_BPS, bps);
@@ -61542,45 +62143,15 @@ fn h264_encoder_mbs(e, k): i64 {
 # The parameter sets
 # ================================================================
 
-# Table A-1's row k (0..18) into out[ 0..6 ] (i64): level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR, MaxCPB, MinCR. Level 1b
-# is not used: it differs from level 1 in its bitrate and its buffer alone, and level 1.1 holds more of both.
-fn h264_enc_level_put(out, level, mbps, fs, dpb, br, cpb, cr): i64 {
-    dr_fill4(out, 0, level, mbps, fs, dpb);
-    store64(out + 32, br);
-    store64(out + 40, cpb);
-    store64(out + 48, cr);
-    return 0;
-}
-fn h264_enc_level_row(k, out): i64 {
-    if (k == 0)  { return h264_enc_level_put(out, 10, 1485, 99, 396, 64, 175, 2); }
-    if (k == 1)  { return h264_enc_level_put(out, 11, 3000, 396, 900, 192, 500, 2); }
-    if (k == 2)  { return h264_enc_level_put(out, 12, 6000, 396, 2376, 384, 1000, 2); }
-    if (k == 3)  { return h264_enc_level_put(out, 13, 11880, 396, 2376, 768, 2000, 2); }
-    if (k == 4)  { return h264_enc_level_put(out, 20, 11880, 396, 2376, 2000, 2000, 2); }
-    if (k == 5)  { return h264_enc_level_put(out, 21, 19800, 792, 4752, 4000, 4000, 2); }
-    if (k == 6)  { return h264_enc_level_put(out, 22, 20250, 1620, 8100, 4000, 4000, 2); }
-    if (k == 7)  { return h264_enc_level_put(out, 30, 40500, 1620, 8100, 10000, 10000, 2); }
-    if (k == 8)  { return h264_enc_level_put(out, 31, 108000, 3600, 18000, 14000, 14000, 4); }
-    if (k == 9)  { return h264_enc_level_put(out, 32, 216000, 5120, 20480, 20000, 20000, 4); }
-    if (k == 10) { return h264_enc_level_put(out, 40, 245760, 8192, 32768, 20000, 25000, 4); }
-    if (k == 11) { return h264_enc_level_put(out, 41, 245760, 8192, 32768, 50000, 62500, 2); }
-    if (k == 12) { return h264_enc_level_put(out, 42, 522240, 8704, 34816, 50000, 62500, 2); }
-    if (k == 13) { return h264_enc_level_put(out, 50, 589824, 22080, 110400, 135000, 135000, 2); }
-    if (k == 14) { return h264_enc_level_put(out, 51, 983040, 36864, 184320, 240000, 240000, 2); }
-    if (k == 15) { return h264_enc_level_put(out, 52, 2073600, 36864, 184320, 240000, 240000, 2); }
-    if (k == 16) { return h264_enc_level_put(out, 60, 4177920, 139264, 696320, 240000, 240000, 2); }
-    if (k == 17) { return h264_enc_level_put(out, 61, 8355840, 139264, 696320, 480000, 480000, 2); }
-    return h264_enc_level_put(out, 62, 16711680, 139264, 696320, 800000, 800000, 2);
-}
 # The lowest level_idc that holds frames of w x h macroblocks at num / den a second, and nref of them decoded (A.3.1):
 # w * h <= MaxFS, neither side past Sqrt( MaxFS * 8 ), the time between pictures at least Max( w * h / MaxMBPS, fR ),
 # fR 1 / 172 of a second and from level 6 on 1 / 300, nref * w * h <= MaxDpbMbs (max_dec_frame_buffering: item h), and
-# whose MaxBR is at least bps, the target bitrate (0: none; item i). Its row at out (h264_enc_level_row). 0 when none
+# whose MaxBR is at least bps, the target bitrate (0: none; item i). Its row at out (h264_level_row). 0 when none
 # does.
 fn h264_enc_level(w, h, num, den, nref, bps, row): i64 {
     var k = 0;
     while (k < 19) {
-        h264_enc_level_row(k, row);
+        h264_level_row(k, row);
         var fs = load64(row + 16);
         var most = 172;   # 1 / fR
         if (load64(row) >= 60) { most = 300; }
@@ -61617,7 +62188,7 @@ fn h264_enc_sps(e, rec, w, h): i64 {
     if (num == 0) { num = 30; den = 1; }
     var nref = 0;                                  # the reference pictures: none when every picture is an IDR one
     if ((load64(e + H264E_DECIDE) & H264ENC_DECIDE_P) != 0) { nref = load64(e + H264E_NREF); }
-    var row[56];   # 56 bytes: h264_enc_level_row's seven (i64)
+    var row[56];   # 56 bytes: h264_level_row's seven (i64)
     var level = h264_enc_level(wm, hm, num, den, nref, load64(e + H264E_BPS), &row);
     if (level == 0) { return DR_ERR_OVERSIZE; }
     h264_hrd_set(e + H264E_HRD, &row, wm * hm, num, den);
@@ -61971,8 +62542,9 @@ fn h264_enc_chroma_bits(p, addr, slice, mode, cc): i64 {
 }
 
 # Decide the chroma: the best of the modes tried (decide: all four; else DC), its levels kept at H264ES_CC. Writes
-# intra_chroma_pred_mode and CodedBlockPatternChroma into the record; returns the squared error.
-fn h264_enc_chroma_search(e, p, addr, slice, fl): i64 {
+# intra_chroma_pred_mode and CodedBlockPatternChroma into the record; returns the squared error, and at *out_bits the
+# bits of the mode and the levels.
+fn h264_enc_chroma_search(e, p, addr, slice, fl, out_bits): i64 {
     var s = load64(e + H264E_SCR);
     var co = h264_pic_coef(p);
     var mb = h264_pic_mb(p, addr);
@@ -61989,10 +62561,12 @@ fn h264_enc_chroma_search(e, p, addr, slice, fl): i64 {
         var cc = 0;
         var d = h264_enc_chroma(e, p, mx, my, fl, mode, qpc, &cc);
         if (d >= 0) {
-            var j = h264_enc_cost(e, d, h264_enc_chroma_bits(p, addr, slice, mode, cc));
+            var bits = h264_enc_chroma_bits(p, addr, slice, mode, cc);
+            var j = h264_enc_cost(e, d, bits);
             if (j < best) {
                 best = j;
                 best_d = d;
+                store64(out_bits, bits);
                 store64(mb + 56, mode);
                 store64(mb + 32, cc);
                 dr_copy(s + H264ES_CC, co + H264_COEF_CDC, 1088);   # both DC blocks, then the eight AC blocks
@@ -62006,7 +62580,7 @@ fn h264_enc_chroma_search(e, p, addr, slice, fl): i64 {
 
 # Intra_16x16 with mode `mode`: predicted, transformed, quantised, its levels into the picture's coefficients and its
 # syntax into the record. Returns the squared error, or -1 for a mode the neighbours do not allow or whose levels the
-# bitstream may not hold (h264_enc_fits), or once 256 times the error reaches `most`: the mode costs more than the best.
+# bitstream may not hold (h264_enc_fits), or once 256 times the error reaches `most`, what the best leaves it.
 fn h264_enc_i16(e, p, addr, fl, mode, most): i64 {
     var s = load64(e + H264E_SCR);
     var src = load64(e + H264E_SRC);
@@ -62146,8 +62720,8 @@ fn h264_enc_i4_block(e, p, addr, slice, blk, fl, out_sse): i64 {
 }
 
 # I_NxN with Intra_4x4: the sixteen blocks in order, each decided over the ones before it. Fills the record and the
-# coefficients; returns the squared error, or -1 once what its blocks cost at least reaches `limit`: the macroblock
-# costs that and more, so it cannot win.
+# coefficients; returns the squared error, or -1 once what its blocks cost at least, those to come a bit each for their
+# modes, reaches `limit`, what the best leaves them.
 fn h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, limit): i64 {
     var co = h264_pic_coef(p);
     var mb = h264_pic_mb(p, addr);
@@ -62163,7 +62737,7 @@ fn h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, limit): i64 {
     while (blk < 16) {
         var fl = h264_rc_flags4(blk, na >= 0, nb >= 0, nc >= 0, nd >= 0);
         cost = cost + h264_enc_i4_block(e, p, addr, slice, blk, fl, &sse);
-        if (cost >= limit) { return 0 - 1; }
+        if (h264_enc_cost(e, 0, 15 - blk) >= (limit - cost)) { return 0 - 1; }
         if (h264_mb_tc_luma(mb, blk) != 0) { cl = cl | (1 << (blk >> 2)); }
         blk = blk + 1;
     }
@@ -62206,9 +62780,14 @@ fn h264_enc_pcm(e, p, addr): i64 {
     return sse;
 }
 
-# Code the macroblock at addr: decide it, leave its record and levels as the parser would, and write it at bw. The
-# caller then reconstructs it (h264_slice_mb_done). DR_OK or the writer's error.
-fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
+# Decide the macroblock at addr, whose bits begin at bit `pos` of the slice: its record and levels are left as the
+# parser would leave them.
+#
+# WHAT CANNOT WIN IS NOT TRIED. A candidate replaces the best only when it costs strictly less, and however small its
+# error it costs lambda a bit for the fewest bits its syntax may take (as src/h264_mbw.cyr writes it: CAVLC, no 8x8
+# transform, one reference). So once the best costs no more than that, it stands: the Intra types here, the P ones in
+# h264_enc_p_mb.
+fn h264_enc_decide(e, p, addr, slice, qp, pos): i64 {
     var co = h264_pic_coef(p);
     var mb = h264_pic_mb(p, addr);
     var decide = load64(e + H264E_DECIDE);
@@ -62219,6 +62798,9 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     if (load64(p + H264_PIC_CLS) == H264_SLICE_P) {
         best = h264_enc_p_mb(e, p, addr, slice, qp, run);
         after = 1;
+        # Intra in a P slice, 9 bits: mb_type 5 (ue(v) of 6 at least), intra_chroma_pred_mode 1, mb_qp_delta 1, the
+        # coeff_token of Intra16x16DCLevel 1, mb_skip_run 1 (I_NxN: 5, 1, 1 and its sixteen modes)
+        if (best <= h264_enc_cost(e, 0, 9)) { return h264_enc_unkeep(e, mb, co); }
     }
     dr_fill(mb, 0, H264_MB_SIZE);
     store64(mb, 0 - 1);
@@ -62229,14 +62811,19 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     var nd = h264_rc_nb_cd(p, addr, 1, slice);
     var fl = h264_enc_flags(na, nb, nd);
     store64(mb + 8, H264_MB_I16X16);
-    var dc = h264_enc_chroma_search(e, p, addr, slice, fl);
+    var cbits = 0;
+    var dc = h264_enc_chroma_search(e, p, addr, slice, fl, &cbits);
     var first = 2;   # DC alone
     var last = 2;
     if ((decide & H264ENC_DECIDE_I16) != 0) { first = 0; last = 3; }
     var mode = first;
     while (mode <= last) {
-        var d = h264_enc_i16(e, p, addr, fl, mode, best - h264_enc_cost(e, dc, after));
-        if ((d >= 0) && (h264_enc_cost(e, d + dc, after) < best)) {   # (its bits are counted only when they can matter)
+        # the chroma's bits, mb_type with CodedBlockPatternLuma 0, mb_qp_delta 1, Intra16x16DCLevel's coeff_token 1
+        var least = cbits + h264_enc_ue(h264_enc_itype(p, 1 + mode + (4 * h264_mb_cbp_chroma(mb)))) + 2 + after;
+        var left = best - h264_enc_cost(e, dc, least);
+        var d = 0 - 1;
+        if (left > 0) { d = h264_enc_i16(e, p, addr, fl, mode, left); }
+        if (d >= 0) {
             var bits = h264_enc_mb_bits(e, p, addr, slice, qp);
             var j = h264_enc_cost(e, d + dc, bits + after);
             if ((bits <= H264ENC_MB_BITS_MAX) && (j < best)) {
@@ -62247,8 +62834,14 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
         mode = mode + 1;
     }
     if ((decide & H264ENC_DECIDE_I4) != 0) {
-        var d4 = h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, best);
-        if ((d4 >= 0) && (h264_enc_cost(e, d4 + dc, after) < best)) {
+        # the chroma's bits, mb_type, coded_block_pattern 1 and mb_qp_delta 1, or 5 where no luma level is coded
+        # (codeNum 3 or more: Table 9-4); the sixteen modes a bit each. h264_enc_i4 counts the modes and the levels
+        var least4 = cbits + h264_enc_ue(h264_enc_itype(p, 0)) + 2 + after;
+        var d4 = 0 - 1;
+        if (h264_enc_cost(e, dc, least4 + 3 + 16) < best) {
+            d4 = h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, best - h264_enc_cost(e, dc, least4));
+        }
+        if (d4 >= 0) {
             var b4 = h264_enc_mb_bits(e, p, addr, slice, qp);
             var j4 = h264_enc_cost(e, d4 + dc, b4 + after);
             if ((b4 <= H264ENC_MB_BITS_MAX) && (j4 < best)) {
@@ -62259,15 +62852,26 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     }
     # I_PCM: mb_type ue(v), 9 bits in either slice, pcm_alignment_zero_bits to the byte from where the macroblock begins
     # (in a P slice after its mb_skip_run), 384 samples
-    var pos = dr_bw_bit_pos(bw);
     if (after) { pos = pos + h264_enc_ue(run); }
     var pbits = 9 + ((0 - (pos + 9)) & 7) + 3072 + after;
     # (its samples are looked at only when its bits alone cost less than the best)
     var pcm = h264_enc_cost(e, 0, pbits) < best;
     if (pcm) { pcm = h264_enc_cost(e, h264_enc_pcm(e, p, addr), pbits) < best; }
     if (pcm == 0) { h264_enc_unkeep(e, mb, co); }
+    return 0;
+}
+
+# Code the macroblock at addr: decided, counted and written at bw. The caller then reconstructs it (h264_slice_mb_done).
+# DR_OK or the writer's error.
+fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
+    h264_enc_decide(e, p, addr, slice, qp, dr_bw_bit_pos(bw));
+    return h264_enc_mb_write(e, p, bw, addr, slice, qp);
+}
+# The record at addr counted by its kind (h264_encoder_mbs's k) and written.
+fn h264_enc_mb_write(e, p, bw, addr, slice, qp): i64 {
+    var mb = h264_pic_mb(p, addr);
     var kind = h264_mb_kind(mb);
-    var at = 0;                                    # h264_encoder_mbs's k
+    var at = 0;
     if (kind == H264_MB_I4X4) { at = 1; }
     if (kind == H264_MB_PCM) { at = 2; }
     if (kind == H264_MB_P_SKIP) { at = 3; }
@@ -62287,9 +62891,7 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
 fn h264_enc_mb_bare(e, p, bw, addr, slice, qp): i64 {
     var mb = h264_pic_mb(p, addr);
     dr_fill(h264_pic_coef(p), 0, H264_COEF_PCMY);
-    var at = 0;
     if (load64(p + H264_PIC_CLS) == H264_SLICE_P) {
-        at = 3;
         h264_enc_p_record(mb, 0, qp);
         store64(mb + 8, H264_MB_P_SKIP);
         store32(mb + H264_MB_PRED, 0);
@@ -62303,10 +62905,7 @@ fn h264_enc_mb_bare(e, p, bw, addr, slice, qp): i64 {
         store64(mb + 48, 2);                       # Intra_16x16_DC
         store64(mb + 16, h264_enc_itype(p, h264_mbw_i_type(mb)));
     }
-    store64(e + H264E_MVS, h264_enc_p_count(mb));
-    at = e + H264E_TALLY + (at * 8);
-    store64(at, load64(at) + 1);
-    return h264_mbw_mb(p, bw, addr, slice, qp, e + H264E_RUN);
+    return h264_enc_mb_write(e, p, bw, addr, slice, qp);
 }
 
 # ================================================================
@@ -62772,7 +63371,7 @@ var H265_AB_END = -1;
 # Family error names — the two minted band codes, falling through to
 # dr_err_name for everything else (core codes + band fallback).
 # ================================================================
-fn h265_err_name(code): i64 {
+fn h265_err_name(code): cstring {
     if (code == H265_ERR_TEMPORAL_ID0) { return "H.265: nuh_temporal_id_plus1 is zero"; }
     if (code == H265_ERR_RANGE)        { return "H.265: syntax element out of range"; }
     return dr_err_name(code);
@@ -62879,11 +63478,6 @@ fn h265_ab_init(buf, len): i64 {
 # Sticky error code (DR_OK if the scanner has never faulted).
 fn h265_ab_err(sc): i64 {
     return load64(sc + 24);
-}
-
-# Byte cursor position (start of the unconsumed region).
-fn h265_ab_pos(sc): i64 {
-    return load64(sc + 16);
 }
 
 # Advance to the next NAL unit. On DR_OK stores a ZERO-COPY pointer to

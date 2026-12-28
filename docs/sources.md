@@ -1,6 +1,6 @@
 # drishti — Sources
 
-> Last Updated: 2026-12-07
+> Last Updated: 2026-12-27
 
 The citation index for drishti's algorithmic and domain content. AGNOS
 codec crates carry a sources file so every nontrivial parse/coding step
@@ -120,7 +120,8 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 - **JM reference software** (ITU/ISO) — `ldecod` InterpretSPS/InterpretPPS; reference-decoder semantics cross-check.
 - **ffmpeg** — `libavcodec/h2645_parse.c`; start-code resync and 4-byte zero_byte attribution behavior cross-check.
 - **The spec edition in use from 0.9.0: ITU-T H.264 (V16) (06/2026)**, the in-force edition, fetched as a PDF from
-  itu.int into the gitignored `build/h264-spec/` and read as text (PyMuPDF). Sections added at 0.9.0: 7.2
+  itu.int into the gitignored `build/h264-spec/` and read as text (PyMuPDF; `make h264-spec-text` makes the text again
+  from the PDF, both held to their sha256). Sections added at 0.9.0: 7.2
   (`more_rbsp_data()`), 7.3.2.1.1 / 7.4.2.1.1 in full (`pic_order_cnt_type` 1 and its cycle, 7-12
   `ExpectedDeltaPerPicOrderCntCycle`), 7.3.2.1.1.1 (`scaling_list()` kept as coded), 7.3.2.2 / 7.4.2.2 in full (the
   slice group map types 0-6, the High tail), 7.3.3 / 7.4.3 (`slice_header()`, every field range, 7-32 `SliceQPY`, the
@@ -228,6 +229,19 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   clip of tb and td does not (one stream); it deblocks otherwise where P and B slices of one picture meet (12 of 60);
   it drops or reorders some pictures after gaps in frame_num (19 of 299). And GStreamer's Vulkan decoder changes its
   output when an explicit scaling list spells out the flat one, so it cannot judge scaling matrices: ffmpeg and JM do.
+  **ffmpeg's deblocking of long-term references** (the 0.9.8 audit, n9.1; seen in the output, its source not read): two
+  frames held as long-term, both with a LongTermFrameIdx at or above their number, count as one picture for bS. Between
+  two macroblocks predicted from one each ffmpeg then does not filter, where 8.7.2.1 (its NOTE 1: by the picture, not
+  the index) gives bS 1. Three pictures of 160x160 show it: an I_PCM IDR picture of luma 100; an I_PCM picture of 105
+  with mmco 4 ( 4 ), 3 ( 0, 3 ) and 6 ( 2 ); a P picture at QP 26, no residual, all P_L0_16x16, ref_idx 1 and 0 in
+  alternate columns. Across the first edge drishti, openh264 and the Vulkan decoder give 101 102 103 104, and ffmpeg,
+  with and without `-cpuflags 0`, 100 100 105 105. With the indices 0 and 1, 1 and 2, or 1 and 3 in place of 2 and 3
+  all four agree. In the audit's random streams 415 of 415 without such a pair were ffmpeg's to the sample, and 52 of
+  163 with one were not.
+  **ffmpeg's x86 SIMD path and scaling lists** (the same audit): of 7,123 random x264 streams four with scaling lists of
+  their own decode in it to other samples than in its C path, by 5 at most in the three kept (3 to 775 samples a stream);
+  `-cpuflags 0`, openh264 and drishti agree on those. So a stream on which drishti differs from ffmpeg alone wants a
+  second run with `-cpuflags 0` before anything else.
   ffmpeg's weighting itself (`h264_mb.c` mc_part_weighted, `h264_parse.c`
   ff_h264_pred_weight_table) follows 8.4.2.3: its bi-weighting folds the offsets in as ( ( o0 + o1 + 1 ) | 1 ) <<
   logWD before the shift, exactly equal to 8-276 — but its x86 SIMD path departs from its own C path (`-cpuflags 0`

@@ -20,10 +20,11 @@
 # output a case reads is deleted before that case produces it.
 #
 # EXIT CODES: 0 = every case ran and matched; 1 = a regression (or an unjudgeable case);
-# 2 = no regression, but at least one case was SKIPPED. The committed tests/repro/*.ivf cases
-# run anywhere; the generated + published corpus needs aomenc/aomdec/ffmpeg on PATH (and the
-# network for the published vectors, once). On a machine without them, opt in to a partial
-# run explicitly with CONFORMANCE_ALLOW_SKIP=1 (exit 0, still printed as INCOMPLETE).
+# 2 = no regression, but at least one case, or dav1d's word on one, was SKIPPED. The committed
+# tests/repro/*.ivf cases run anywhere; the generated + published corpus needs aomenc/aomdec/ffmpeg
+# and dav1d on PATH (and the network for the published vectors, once). On a machine without them, opt
+# in to a partial run explicitly with CONFORMANCE_ALLOW_SKIP=1 (exit 0, still printed as INCOMPLETE;
+# 2 all the same when every case was skipped).
 # CONFORMANCE_STRICT=1 is accepted and is now the default behaviour.
 #
 # Usage: scripts/conformance.sh                       (generate corpus + run)
@@ -187,6 +188,9 @@ av1-1-b8-02-allintra av1-1-b8-04-cdfupdate av1-1-b8-05-mv av1-1-b8-06-mfmv \
 av1-1-b8-16-intra_only-intrabc-extreme-dv av1-1-b8-22-svc-L1T2 av1-1-b8-22-svc-L2T1-2 av1-1-b8-22-svc-L2T2-2 \
 av1-1-b8-23-film_grain-50 av1-1-b10-23-film_grain-50 av1-1-b8-24-monochrome av1-1-b10-24-monochrome"
 PUBLISHED_COUNT=240
+# The steps a whole run has (CONFORMANCE_LIST=1 lists them; the section lines are not steps): a case that quietly stops
+# existing would otherwise leave a run that still says every case ran (0.9.8). Change it with the cases.
+CONF_STEPS=944
 # HIGH BIT DEPTH (0.8.3), kind_WxH, every frame hard. bNN = libaom at NN bits (4:2:0 / 4:4:4 / 4:2:2 / mono, superres +
 # LR, random resize at cpu-used 2, cpu-used 0, screen content, 128-SB, realtime, LOSSLESS, near-lossless quality);
 # r12* = rav1e, because libaom's aomenc cannot produce 12-bit 4:4:4 or 4:2:2. Each stream proves its bit depth and
@@ -248,15 +252,23 @@ conf_match() { [ -z "$CONF_ONLY" ] || [[ "$*" =~ $CONF_ONLY ]]; }
 C() { conf_step job "$@"; }
 M() { conf_step main "$@"; }
 B() { conf_step barrier "$@"; }
+# a step run, and held to have judged something: one that counts nothing, neither a match nor a failure nor a skip (an
+# md5 file emptied, a list gone empty), would pass unseen (0.9.8)
+conf_run() { # fn args...
+    local before=$((pass + fail + xfail + skip))
+    "$@"
+    [ $((pass + fail + xfail + skip)) -ne "$before" ] && return 0
+    echo "  $*: REGRESSED (it judged nothing)"; fail=$((fail+1))
+}
 conf_step() { # kind fn args...
     local kind="$1"; shift
     conf_match "$*" || return 0
     if [ "$CONF_LIST" = 1 ]; then echo "$*"; return 0; fi
     CONF_NRUN=$((CONF_NRUN + 1))
-    if [ "$CONF_JOBS" -eq 1 ]; then "$@"; return 0; fi
+    if [ "$CONF_JOBS" -eq 1 ]; then conf_run "$@"; return 0; fi
     case "$kind" in
         job | barrier) CONF_KIND=$kind; conf_spawn "$@" ;;
-        *) "$@" ;;
+        *) conf_run "$@" ;;
     esac
     return 0
 }
@@ -326,7 +338,7 @@ conf_job() { # k dir deps fn args...
         echo "  $*: SETUP FAILED (its case directory $CONF_D)"; fail=$((fail+1)); CONF_ENDED=1; exit 0
     fi
     WORK=build/conformance
-    "$@"
+    conf_run "$@"
     CONF_ENDED=1
 }
 conf_job_end() {
@@ -369,10 +381,16 @@ conf_flush() {
     while [ "$CONF_FLUSHED" -le "$CONF_SEQ" ] && [ -e "$CONF_OUT/$CONF_FLUSHED.done" ]; do
         s="$CONF_OUT/$CONF_FLUSHED"
         cat "$s" >&3
-        if [ -f "$s.cnt" ]; then
-            read -r a b c e < "$s.cnt"
-            pass=$((pass + a)); fail=$((fail + b)); xfail=$((xfail + c)); skip=$((skip + e))
-            skipped_names="$skipped_names$(cat "$s.skn")"
+        if [ $((CONF_FLUSHED % 2)) = 1 ]; then   # (a case; the even ones are this shell's own output between two)
+            a=""; b=""; c=""; e=""
+            { read -r a b c e < "$s.cnt"; } 2>/dev/null   # (none, or an empty one, when the disk is full)
+            if [[ "$a $b $c $e" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]]; then
+                pass=$((pass + a)); fail=$((fail + b)); xfail=$((xfail + c)); skip=$((skip + e))
+                skipped_names="$skipped_names$(cat "$s.skn")"
+            else
+                echo "  ${CONF_NAMES[$CONF_FLUSHED]:-case $CONF_FLUSHED}: REGRESSED (its counts are lost)" >&3
+                fail=$((fail+1))
+            fi
         fi
         CONF_FLUSHED=$((CONF_FLUSHED + 1))
     done
@@ -402,6 +420,12 @@ conf_generated() {
              END { for (n in f) print n "\t" f[n] }' | sort | cut -f2-
 }
 
+# 0 when dav1d is there to give a case its second opinion; else the case goes on with aomdec's word alone, and the
+# missing one is counted as skipped (0.9.8: it was dropped without a word)
+dav1d_here() { # name
+    command -v dav1d >/dev/null 2>&1 && return 0
+    skip_case "$1:dav1d" "dav1d not on PATH: aomdec's word alone"; return 1
+}
 skip_case() { # name reason
     skip=$((skip+1)); skipped_names="$skipped_names $1"
     echo "  $1: SKIPPED ($2)"
@@ -452,13 +476,17 @@ skip_external() { # reason
     done
 }
 # The verdict. Exit 0 ONLY when every case ran and matched.
-finish() {
-    [ "$CONF_LIST" = 1 ] && exit 0
+finish() { # whole: every section was reached, so the steps run are the ones there are
+    [ "$CONF_LIST" = 1 ] && { echo "conformance: CONFORMANCE_LIST=1: listed, nothing was run" >&2; exit 0; }
     if [ "$CONF_JOBS" -gt 1 ]; then
         conf_wait_all
         : > "$CONF_OUT/$CONF_SEQ.done"; conf_flush
         exec 1>&3 2>&4 3>&- 4>&- 9>&-
         trap - INT TERM
+    fi
+    if [ "${1:-}" = whole ] && [ -z "$CONF_ONLY" ] && [ "$CONF_NRUN" -ne "$CONF_STEPS" ]; then
+        echo "  harness: REGRESSED ($CONF_NRUN steps ran, not the $CONF_STEPS a run has: CONF_STEPS is their pin)"
+        fail=$((fail+1))
     fi
     echo "=== matched=$pass  known-gap=$xfail  REGRESSED=$fail  skipped=$skip ==="
     if [ -n "$CONF_ONLY" ] && [ "$CONF_NRUN" -eq 0 ]; then
@@ -474,6 +502,10 @@ finish() {
         echo "conformance: FAIL — a case regressed or could not be judged"
         exit 1
     fi
+    if [ $((pass + xfail)) -eq 0 ]; then
+        echo "conformance: EVERY CASE WAS SKIPPED: nothing was judged:$skipped_names"
+        exit 2
+    fi
     if [ "$skip" -gt 0 ]; then
         echo "conformance: INCOMPLETE — $skip case(s) did not run:$skipped_names"
         if [ "${CONFORMANCE_ALLOW_SKIP:-0}" = "1" ]; then
@@ -483,40 +515,53 @@ finish() {
         echo "  a case that did not run is not a pass; set CONFORMANCE_ALLOW_SKIP=1 to accept a partial run"
         exit 2
     fi
-    echo "conformance: OK — every case ran"
+    if [ -n "$CONF_ONLY" ]; then
+        echo "conformance: OK — $CONF_NRUN of $CONF_STEPS steps ran, those CONFORMANCE_ONLY=$CONF_ONLY matches"
+    else
+        echo "conformance: OK — every case ran"
+    fi
     exit 0
 }
 # Run drishti on one stream. The previous case's input AND outputs are deleted first, so a
 # failed copy can never leave the last case's stream (or its frames) in place to be scored
-# as this one. Returns 1 if the stream could not be put in place.
-run_drishti() { # ivf log
-    # the large-scale tile and operating point sidecars (build/conformance-input.lst / .op) are removed for every
-    # ordinary run: a leftover one would switch the next stream into large-scale tile mode or another operating point
+# as this one. Returns 1 if the stream could not be put in place, or if the program crashed: it exits 0 or 1 (a unit
+# refused, or without a frame) once it has walked the stream, and the frames it wrote before a crash are no pass (0.9.8:
+# with a segmentation fault planted at its end, every case still matched).
+run_harness() { # log
+    ./build/drishti-conformance >"$1" 2>&1
+    local rc=$?
+    [ "$rc" -le 1 ] && return 0
+    echo "  drishti-conformance: exit $rc, a crash"; return 1
+}
+clear_harness() { # its input, its sidecars and its outputs: a leftover .lst or .op would switch the next stream into
+    # large-scale tile mode or to another operating point
     rm -f build/conformance-input.ivf build/conformance-input.lst build/conformance-input.op build/conformance-input.loops \
       build/conformance-out-*.yuv
+}
+run_drishti() { # ivf log
+    clear_harness
     cp "$1" build/conformance-input.ivf 2>/dev/null || return 1
-    ./build/drishti-conformance >"$2" 2>&1
-    return 0
+    run_harness "$2"
 }
 # a scalable stream decoded at operating point op (0.8.4): only that point's layers' OBUs are decoded
 run_drishti_op() { # ivf op log
-    rm -f build/conformance-input.ivf build/conformance-input.lst build/conformance-input.op build/conformance-input.loops \
-      build/conformance-out-*.yuv
+    local rc
+    clear_harness
     cp "$1" build/conformance-input.ivf 2>/dev/null || return 1
     printf '%d\n' "$2" > build/conformance-input.op || return 1
-    ./build/drishti-conformance >"$3" 2>&1
+    run_harness "$3"; rc=$?
     rm -f build/conformance-input.op
-    return 0
+    return $rc
 }
 # a large-scale tile file (0.8.4): its first N temporal units are the anchor frames (N in the .lst sidecar)
 run_drishti_lst() { # ivf lst log
-    rm -f build/conformance-input.ivf build/conformance-input.lst build/conformance-input.op build/conformance-input.loops \
-      build/conformance-out-*.yuv
+    local rc
+    clear_harness
     cp "$1" build/conformance-input.ivf 2>/dev/null || return 1
     cp "$2" build/conformance-input.lst 2>/dev/null || return 1
-    ./build/drishti-conformance >"$3" 2>&1
+    run_harness "$3"; rc=$?
     rm -f build/conformance-input.lst
-    return 0
+    return $rc
 }
 
 # ---- COMMITTED REPRODUCERS (no libaom needed) ----
@@ -533,7 +578,7 @@ repro_case() { # name expect(match|xfail)
         echo "  repro $n: FIXTURE MISSING ($ivf / $md5f)"; fail=$((fail+1)); return
     fi
     mkdir -p build
-    run_drishti "$ivf" /dev/null || { echo "  repro $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+    run_drishti "$ivf" /dev/null || { echo "  repro $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     local got want
     got=$(md5sum build/conformance-out-1.yuv 2>/dev/null | cut -d' ' -f1)
     want=$(cat "$md5f")
@@ -547,6 +592,7 @@ repro_case() { # name expect(match|xfail)
 }
 
 if [ "$CONF_LIST" != 1 ]; then
+rm -f build/drishti-conformance build/drishti-vector-probe build/drishti-hdr-rewrite build/drishti-enc-check
 cyrius build programs/conformance.cyr build/drishti-conformance >/dev/null 2>&1 || {
     echo "conformance: harness build FAILED"; exit 1; }
 # the header probe proves a delta case's stream really carries deltas before it is scored.
@@ -584,8 +630,11 @@ repro_seq() { # name hard_n total_n
         echo "  repro $n: FIXTURE MISSING ($ivf / $md5f)"; fail=$((fail+1)); return
     fi
     mkdir -p build
-    run_drishti "$ivf" /dev/null || { echo "  repro $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+    run_drishti "$ivf" /dev/null || { echo "  repro $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     local line="  repro $n:"
+    if [ "$(grep -c . "$md5f")" -ne "$tot" ] || [ -e "build/conformance-out-$((tot + 1)).yuv" ]; then
+        line="$line REGRESSED($(grep -c . "$md5f") md5s for $tot frames, or a frame more)"; fail=$((fail+1))
+    fi
     local k=1
     while [ "$k" -le "$tot" ]; do
         local got want
@@ -692,8 +741,14 @@ repro_lst() { # name
     if [ ! -f "$ivf" ] || [ ! -f "$lst" ] || [ ! -f "$md5f" ]; then
         echo "  repro $n: FIXTURE MISSING ($ivf / $lst / $md5f)"; fail=$((fail+1)); return
     fi
-    run_drishti_lst "$ivf" "$lst" /dev/null || { echo "  repro $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
-    local line="  repro $n:" k=1 want got
+    mkdir -p "$WORK"
+    run_drishti_lst "$ivf" "$lst" "$WORK/repro-$n.log" || {
+        echo "  repro $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
+    local line="  repro $n:" k=1 want got nu
+    nu=$(grep -c '^frame [0-9]' "$WORK/repro-$n.log")
+    if [ "$nu" -ne "$(grep -c . "$md5f")" ]; then
+        line="$line REGRESSED($nu units, $(grep -c . "$md5f") lines of md5s)"; fail=$((fail+1))
+    fi
     while read -r want; do
         if [ "$want" = "-" ]; then
             if [ -e "build/conformance-out-$k.yuv" ]; then line="$line u$k=REGRESSED(output)"; fail=$((fail+1))
@@ -726,7 +781,7 @@ repro_svc() { # name
     ops=$(awk '{print $1}' "$md5f" | sort -nu)
     for op in $ops; do
         run_drishti_op "$ivf" "$op" "$WORK/repro-$n-op$op.log" || {
-            echo "  repro $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+            echo "  repro $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
         nu=$(grep -c '^frame [0-9]' "$WORK/repro-$n-op$op.log")
         line="$line op$op:"
         k=1
@@ -778,7 +833,7 @@ refused_case() { # name
     fi
     mkdir -p "$WORK"
     log="$WORK/refused-$n.log"
-    run_drishti "$ivf" "$log" || { echo "  refused $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+    run_drishti "$ivf" "$log" || { echo "  refused $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     local want=(); mapfile -t want < <(grep . "$exf")
     nu=$(grep -c '^frame [0-9]' "$log")
     if [ "$nu" -ne "${#want[@]}" ]; then
@@ -881,7 +936,7 @@ enccase() { # name = encKIND_WxH_qQ_bB[_s128][_dD]
     cp "$WORK/$n.src.yuv" build/enc-input.yuv
     echo "$w $h $bd $fmt $q $b $sb $dec" > build/enc-input.cfg
     out=$(timeout $((120 * CONF_TMUL)) ./build/drishti-enc-check 2>&1)
-    if ! echo "$out" | grep -q '^SUMMARY ok'; then
+    if [ $? -ne 0 ] || ! echo "$out" | grep -q '^SUMMARY ok'; then
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
     fi
     cp build/enc-out.ivf "$WORK/$n.ivf"
@@ -1276,7 +1331,7 @@ intercase() { # name = intKIND_WxH_qQ_bB_fF[_pan|_flip][_s128][_lrunits][_lrwien
         echo "$w $h $bd $fmt $q $b $sb $dec $fr $rcm" > build/enc-input.cfg
     fi
     out=$(timeout $((600 * CONF_TMUL)) ./build/drishti-enc-check 2>&1)
-    if ! echo "$out" | grep -q '^SUMMARY ok'; then
+    if [ $? -ne 0 ] || ! echo "$out" | grep -q '^SUMMARY ok'; then
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' '))"; fail=$((fail+1)); return
     fi
     cp build/enc-out.ivf "$WORK/$n.ivf"
@@ -1840,7 +1895,7 @@ encdimcase() { # name = edim_WxH_sbS_dD
     cp "$WORK/$n.src.yuv" build/enc-input.yuv
     echo "$w $h 8 1 100 3 $sb $dec $fr" > build/enc-input.cfg
     out=$(timeout $((1800 * CONF_TMUL)) ./build/drishti-enc-check 2>&1)
-    if ! echo "$out" | grep -q '^SUMMARY ok'; then
+    if [ $? -ne 0 ] || ! echo "$out" | grep -q '^SUMMARY ok'; then
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tr '\n' ' ' | cut -c1-300))"
         fail=$((fail+1)); return
     fi
@@ -1916,7 +1971,7 @@ keycase() {
     cp "$WORK/$n.src.yuv" build/enc-input.yuv
     echo "$w $h $bd $fmt $q $b $sb $dec $fr $rcm $((vbrk * 1000)) $bufms $initms $ki" > build/enc-input.cfg
     out=$(timeout $((1800 * CONF_TMUL)) ./build/drishti-enc-check 2>&1)
-    if ! echo "$out" | grep -q '^SUMMARY ok'; then
+    if [ $? -ne 0 ] || ! echo "$out" | grep -q '^SUMMARY ok'; then
         echo "  $n: REGRESSED (the encoder's own check: $(echo "$out" | tail -3 | tr '\n' ' '))"
         fail=$((fail+1)); return
     fi
@@ -2264,7 +2319,7 @@ rdcase() { # spec = rdKIND_WxH:MAX:DA:BA:DB:BB
             cp "$WORK/$n.src.yuv" build/enc-input.yuv
             echo "$w $h $bd $fmt $q $b 64 $d $fr" > build/enc-input.cfg
             out=$(timeout $((1200 * CONF_TMUL)) ./build/drishti-enc-check 2>&1)
-            if ! echo "$out" | grep -q '^SUMMARY ok'; then
+            if [ $? -ne 0 ] || ! echo "$out" | grep -q '^SUMMARY ok'; then
                 echo "  ${n}_q${q}_$which: REGRESSED (the encoder's own check)"; fail=$((fail+1)); return
             fi
             cp build/enc-out.ivf "$WORK/${n}_q${q}_$which.ivf"
@@ -2465,7 +2520,7 @@ memcase() { # name
     [ -f "$lst" ] && cp "$lst" build/conformance-input.lst
     echo "$MEM_PASSES" > build/conformance-input.loops
     log="$WORK/mem-$n.log"
-    ./build/drishti-conformance > "$log" 2>&1
+    run_harness "$log" || bad=1
     rm -f build/conformance-input.loops build/conformance-input.lst
     nl=$(grep -c '^frame [0-9]' "$log" || true)
     nu=$((nl / MEM_PASSES))
@@ -2580,7 +2635,7 @@ check() { # name expect(all|keyframe) frames_expected
         echo "  $name: SETUP FAILED (aomenc produced no stream)"; fail=$((fail+1)); return
     fi
     run_drishti "$WORK/$name.ivf" "$WORK/$name.log" || {
-        echo "  $name: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+        echo "  $name: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     rm -f "$WORK/$name.ref"
     aomdec --rawvideo -o "$WORK/$name.ref" "$WORK/$name.ivf" 2>/dev/null
     local refsz; refsz=$(stat -c %s "$WORK/$name.ref" 2>/dev/null || echo 0)
@@ -2660,30 +2715,47 @@ AOM_BASE="${CONFORMANCE_AOM_BASE:-https://storage.googleapis.com/aom-test-data}"
 PUBLISHED_XFAIL_FRAMES=""
 
 mkdir -p "$VDIR"
-# Downloads land under a .part name and are moved into place only when complete, so an
-# interrupted transfer cannot leave a truncated vector in the cache for every later run.
-fetch_vec() { # name -> 0 if available
-    [ -s "$VDIR/$1.ivf" ] && [ -s "$VDIR/$1.ivf.md5" ] && return 0
-    rm -f "$VDIR/$1.ivf" "$VDIR/$1.ivf.md5" "$VDIR/$1.ivf.part" "$VDIR/$1.ivf.md5.part"
-    curl -sf --max-time 120 -o "$VDIR/$1.ivf.part" "$AOM_BASE/$1.ivf" || {
-        rm -f "$VDIR/$1.ivf.part"; return 1; }
-    curl -sf --max-time 60 -o "$VDIR/$1.ivf.md5.part" "$AOM_BASE/$1.ivf.md5" || {
-        rm -f "$VDIR/$1.ivf.part" "$VDIR/$1.ivf.md5.part"; return 1; }
-    mv -f "$VDIR/$1.ivf.part" "$VDIR/$1.ivf" && mv -f "$VDIR/$1.ivf.md5.part" "$VDIR/$1.ivf.md5"
+# Downloads land under a .part name of the process that makes them and are moved into place only when complete, so an
+# interrupted transfer cannot leave a truncated vector in the cache for every later run. One process at a time fetches a
+# vector, under a lock of its own (0.9.8: two of them, in one run or two, wrote one .part between them, and what was
+# moved into place was neither's): those that waited find it there. A vector that is there is only read, so a cache that
+# needs nothing is not written to. The lock files stay: to delete one is to take it from under who waits for it.
+have() { local f; for f in "$@"; do [ -s "$f" ] || return 1; done; }
+fetch_once() { # function dir name file... -> 0 once dir holds the files, made there by "function name" if they are not
+    local get="$1" d="$2" n="$3" f; shift 3
+    local want=(); for f in "$@"; do want+=("$d/$f"); done
+    have "${want[@]}" && return 0
+    mkdir -p "$d/.locks" || return 1
+    ( flock 8 || exit 1
+      have "${want[@]}" || { "$get" "$n" && have "${want[@]}"; }
+    ) 8> "$d/.locks/$n"
+}
+fetch_file() { # url file max-seconds
+    local part="$2.part.$BASHPID"
+    [ -s "$2" ] && return 0
+    rm -f "${2:?}.part" "${2:?}.part".*   # what an interrupted download left: nobody else holds this file's lock
+    curl -sf --max-time "$3" -o "$part" "$1" && mv -f "$part" "$2" && return 0
+    rm -f "$part"; return 1
+}
+fetch_vec() { fetch_once fetch_vec_files "$VDIR" "$1" "$1.ivf" "$1.ivf.md5"; }   # name -> 0 if available
+fetch_vec_files() { # name
+    fetch_file "$AOM_BASE/$1.ivf" "$VDIR/$1.ivf" 120 && fetch_file "$AOM_BASE/$1.ivf.md5" "$VDIR/$1.ivf.md5" 60
 }
 # An .mkv-only published vector, put in the cache as the IVF + md5 pair check_published reads: the .mkv and its
-# .mkv.md5 are fetched (via .part names, as fetch_vec), the stream is remuxed LOSSLESSLY (ffmpeg -c copy: the
-# temporal units are carried byte for byte) and the md5 file is reused as is (one md5 per frame).
-fetch_mkv() { # name -> 0 if "$VDIR/name.ivf" and its md5 are available
-    [ -s "$VDIR/$1.ivf" ] && [ -s "$VDIR/$1.ivf.md5" ] && return 0
-    rm -f "${VDIR:?}/$1.mkv.part" "${VDIR:?}/$1.mkv.md5.part" "${VDIR:?}/$1.ivf.part"
-    curl -sf --max-time 120 -o "$VDIR/$1.mkv.part" "$AOM_BASE/$1.mkv" || { rm -f "${VDIR:?}/$1.mkv.part"; return 1; }
-    curl -sf --max-time 60 -o "$VDIR/$1.mkv.md5.part" "$AOM_BASE/$1.mkv.md5" || {
-        rm -f "${VDIR:?}/$1.mkv.part" "${VDIR:?}/$1.mkv.md5.part"; return 1; }
-    ffmpeg -loglevel error -y -i "$VDIR/$1.mkv.part" -c copy -f ivf "$VDIR/$1.ivf.part" 2>/dev/null || {
-        rm -f "${VDIR:?}/$1.mkv.part" "${VDIR:?}/$1.mkv.md5.part" "${VDIR:?}/$1.ivf.part"; return 1; }
-    mv -f "$VDIR/$1.mkv.md5.part" "$VDIR/$1.ivf.md5" && mv -f "$VDIR/$1.ivf.part" "$VDIR/$1.ivf"
-    rm -f "${VDIR:?}/$1.mkv.part"
+# .mkv.md5 are fetched, the stream is remuxed LOSSLESSLY (ffmpeg -c copy: the temporal units are carried byte for byte)
+# and the md5 file is reused as is (one md5 per frame).
+fetch_mkv() { fetch_once fetch_mkv_files "$VDIR" "$1" "$1.ivf" "$1.ivf.md5"; }   # name -> 0 if available
+fetch_mkv_files() { # name
+    local part="$VDIR/$1.ivf.part.$BASHPID"
+    fetch_file "$AOM_BASE/$1.mkv.md5" "$VDIR/$1.ivf.md5" 60 || return 1
+    [ -s "$VDIR/$1.ivf" ] && return 0
+    fetch_file "$AOM_BASE/$1.mkv" "$VDIR/$1.mkv" 120 || return 1
+    rm -f "${VDIR:?}/$1.ivf.part" "${VDIR:?}/$1.ivf.part".*
+    ffmpeg -loglevel error -y -i "$VDIR/$1.mkv" -c copy -f ivf "$part" < /dev/null 2>/dev/null \
+        && mv -f "$part" "$VDIR/$1.ivf"
+    local rc=$?
+    rm -f "$part" "${VDIR:?}/$1.mkv"
+    return $rc
 }
 # The md5 of frame k in the PUBLISHED convention. libaom's .md5 files checksum an I420 image even for a
 # MONOCHROME stream: the Y plane followed by two 4:2:0 chroma planes of the neutral value 1 << (BitDepth - 1)
@@ -2711,7 +2783,7 @@ check_published() { # name
         echo "  $name: SETUP FAILED (published md5 file holds no md5)"; fail=$((fail+1)); return
     fi
     run_drishti "$VDIR/$name.ivf" "$WORK/$name.log" || {
-        echo "  $name: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+        echo "  $name: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     local line="  $name:" k=1
     while [ "$k" -le "$nref" ]; do
         local ref got gap=0
@@ -2763,7 +2835,7 @@ sbrepro() { # sbsize expect(match|xfail)
     [ -s "$WORK/sb$sb.ivf" ] || { echo "  $n: SETUP FAILED (aomenc produced no stream)"
         fail=$((fail+1)); return; }
     run_drishti "$WORK/sb$sb.ivf" "$WORK/sb$sb.log" || {
-        echo "  $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+        echo "  $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     aomdec --rawvideo -o "$WORK/sb$sb.ref" "$WORK/sb$sb.ivf" 2>/dev/null
     [ -s "$WORK/sb$sb.ref" ] || { echo "  $n: SETUP FAILED (aomdec produced no reference)"
         fail=$((fail+1)); return; }
@@ -2799,7 +2871,7 @@ oddmi() { # w h sbsize
     [ -s "$WORK/$n.ivf" ] || { echo "  $n: SETUP FAILED (aomenc produced no stream)"
         fail=$((fail+1)); return; }
     run_drishti "$WORK/$n.ivf" "$WORK/$n.log" || {
-        echo "  $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+        echo "  $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     aomdec --rawvideo -o "$WORK/$n.ref" "$WORK/$n.ivf" 2>/dev/null
     [ -s "$WORK/$n.ref" ] || { echo "  $n: SETUP FAILED (aomdec produced no reference)"
         fail=$((fail+1)); return; }
@@ -2851,7 +2923,7 @@ deltacase() { # name = kind_WxH_sbN
         echo "  $n: SETUP FAILED (the stream carries no delta_lf — the case would prove nothing)"
         fail=$((fail+1)); return
     fi
-    run_drishti "$WORK/$n.ivf" "$WORK/$n.log" || { echo "  $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+    run_drishti "$WORK/$n.ivf" "$WORK/$n.log" || { echo "  $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     aomdec --rawvideo -o "$WORK/$n.ref" "$WORK/$n.ivf" 2>/dev/null
     local fs=$(( (w * h) + (2 * ((w + 1) / 2) * ((h + 1) / 2)) ))
     local refsz; refsz=$(stat -c %s "$WORK/$n.ref" 2>/dev/null || echo 0)
@@ -2903,9 +2975,9 @@ llcase() { # name = ll_WxH_sbN
         echo "  $n: SETUP FAILED (the keyframe is not mixed lossless, mask=${kmask:-none} — the case would prove nothing)"
         fail=$((fail+1)); return
     fi
-    run_drishti "$WORK/$n.ivf" "$WORK/$n.log" || { echo "  $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+    run_drishti "$WORK/$n.ivf" "$WORK/$n.log" || { echo "  $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     aomdec --rawvideo -o "$WORK/$n.ref" "$WORK/$n.ivf" 2>/dev/null
-    if command -v dav1d >/dev/null 2>&1; then
+    if dav1d_here "$n"; then
         dav1d -q -i "$WORK/$n.ivf" -o "$WORK/$n.dav1d.yuv" >/dev/null 2>&1
         if ! cmp -s "$WORK/$n.ref" "$WORK/$n.dav1d.yuv"; then
             echo "  $n: SETUP FAILED (dav1d disagrees with aomdec — the reference cannot be trusted)"
@@ -2943,9 +3015,9 @@ for c in $LL_CASES; do C llcase "$c"; done
 # stream carries the property it exists for, and refuses a reference dav1d disagrees with.
 seg_judge() { # n w h fr — decode, reference, dav1d guard, per-frame compare (every frame hard)
     local n="$1" w="$2" h="$3" fr="$4"
-    run_drishti "$WORK/$n.ivf" "$WORK/$n.log" || { echo "  $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+    run_drishti "$WORK/$n.ivf" "$WORK/$n.log" || { echo "  $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     aomdec --rawvideo -o "$WORK/$n.ref" "$WORK/$n.ivf" 2>/dev/null
-    if command -v dav1d >/dev/null 2>&1; then
+    if dav1d_here "$n"; then
         dav1d -q -i "$WORK/$n.ivf" -o "$WORK/$n.dav1d.yuv" >/dev/null 2>&1
         if ! cmp -s "$WORK/$n.ref" "$WORK/$n.dav1d.yuv"; then
             echo "  $n: SETUP FAILED (dav1d disagrees with aomdec — the reference cannot be trusted)"
@@ -3156,14 +3228,14 @@ gopcase() { # name = KIND_WxH
 vs_judge() { # n fr [nodav1d] — decode, per-frame reference, dav1d guard, per-frame compare (every frame hard)
     local n="$1" fr="$2" guard=1
     [ "${3:-}" = "nodav1d" ] && guard=0
-    run_drishti "$WORK/$n.ivf" "$WORK/$n.log" || { echo "  $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+    run_drishti "$WORK/$n.ivf" "$WORK/$n.log" || { echo "  $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     rm -f "${WORK:?}/$n.ref-"* "${WORK:?}/$n.ref" "${WORK:?}/$n.dav1d.yuv"
     aomdec --rawvideo -o "$WORK/$n.ref-%6.yuv" "$WORK/$n.ivf" 2>/dev/null
     local nref; nref=$(find "$WORK" -maxdepth 1 -name "$n.ref-*.yuv" | wc -l)
     if [ "$nref" -ne "$fr" ]; then
         echo "  $n: SETUP FAILED (aomdec wrote $nref frame(s), not $fr)"; fail=$((fail+1)); return
     fi
-    if [ "$guard" = "1" ] && command -v dav1d >/dev/null 2>&1; then
+    if [ "$guard" = "1" ] && dav1d_here "$n"; then
         dav1d -q -i "$WORK/$n.ivf" -o "$WORK/$n.dav1d.yuv" >/dev/null 2>&1
         local k=1
         while [ "$k" -le "$fr" ]; do cat "$WORK/$n.ref-$(printf %06d "$k").yuv"; k=$((k+1)); done > "$WORK/$n.ref"
@@ -3829,7 +3901,7 @@ lstcase() { # name = lst_WxH_LFWxLFH_bsB ; seed = position in LST_CASES
         echo "  $n: SETUP FAILED (lightfield_tile_list_decoder)"; fail=$((fail+1)); return; }
     printf '%d\n' "$nanch" > "$d/tl.lst"
     run_drishti_lst "$d/tl.ivf" "$d/tl.lst" "$d/drishti.log" || {
-        echo "  $n: SETUP FAILED (copy)"; fail=$((fail+1)); return; }
+        echo "  $n: SETUP FAILED (copy/crash)"; fail=$((fail+1)); return; }
     local line="  $n ($nanch anchors, $nl tile lists):" k=1 a b
     while [ "$k" -le "$nanch" ]; do
         a=$(md5sum "build/conformance-out-$k.yuv" 2>/dev/null | cut -d' ' -f1)
@@ -3858,7 +3930,7 @@ SVC_ENC="ref/aom-build/examples/svc_encoder_rtc"
 svc_judge() { # ivf op all tag
     local ivf="$1" op="$2" all="$3" tag="$4" r k u a b
     if ! run_drishti_op "$ivf" "$op" "$WORK/$tag.log"; then
-        svc_line="$svc_line op$op=SETUP-FAILED(copy)"; fail=$((fail+1)); return
+        svc_line="$svc_line op$op=SETUP-FAILED(copy/crash)"; fail=$((fail+1)); return
     fi
     rm -f "${WORK:?}/$tag.ref-"*.yuv "${WORK:?}/$tag.ref" "${WORK:?}/$tag.dav1d.yuv"
     aomdec --rawvideo --oppoint="$op" -o "$WORK/$tag.ref-%6.yuv" "$ivf" 2>/dev/null
@@ -3867,7 +3939,7 @@ svc_judge() { # ivf op all tag
         svc_line="$svc_line op$op=SETUP-FAILED(no aomdec output)"; fail=$((fail+1)); return
     fi
     cat "${refs[@]}" > "$WORK/$tag.ref"
-    if command -v dav1d >/dev/null 2>&1; then
+    if dav1d_here "$tag"; then
         dav1d -q --oppoint "$op" --alllayers "$all" -i "$ivf" -o "$WORK/$tag.dav1d.yuv" >/dev/null 2>&1
         if ! cmp -s "$WORK/$tag.ref" "$WORK/$tag.dav1d.yuv"; then
             svc_line="$svc_line op$op=SETUP-FAILED(dav1d disagrees with aomdec)"; fail=$((fail+1)); return
@@ -4192,14 +4264,9 @@ mkv_case() { # name
 }
 for v in $PUBLISHED_MKV; do C mkv_case "$v"; done
 
-# A libaom test-data file into $VDIR/invalid (via a .part name, as fetch_vec) -> 0 if available.
-fetch_invalid() { # file
-    local d="$VDIR/invalid"
-    mkdir -p "$d"
-    [ -s "$d/$1" ] && return 0
-    if curl -sf --max-time 60 -o "${d:?}/${1:?}.part" "$AOM_BASE/$1"; then mv -f "${d:?}/${1:?}.part" "${d:?}/${1:?}"
-    else rm -f "${d:?}/${1:?}.part"; return 1; fi
-}
+# A libaom test-data file into $VDIR/invalid, as fetch_vec does it -> 0 if available.
+fetch_invalid() { fetch_once fetch_invalid_files "$VDIR/invalid" "$1" "$1"; }   # file
+fetch_invalid_files() { fetch_file "$AOM_BASE/$1" "$VDIR/invalid/$1" 60; }   # file
 # One invalid stream. libaom's test reads it through IVFVideoSource, which ignores EVERY IVF header field; the real
 # aomdec and dav1d applications (and drishti's IVF reader) refuse most of these files at the container, on a fuzzed
 # fourcc, version or header size. To fuzz the DECODER the way libaom's test does, the stream runs from a copy with
@@ -4290,6 +4357,9 @@ hdr_tail() {
     hdr_group "published vectors" "${pubivf[@]}"
     mapfile -t genivf < <(conf_generated)
     hdr_group "generated this run" "${genivf[@]}"
+    if [ -z "$CONF_ONLY" ] && [ "$hdr_streams" -eq 0 ]; then   # (this run's sections made streams: none was found)
+        echo "  rewrite generated this run: REGRESSED (no stream)"; fail=$((fail+1))
+    fi
     if [ "${#pubivf[@]}" -gt 0 ]; then hdr_census
     else skip_case "rewrite_census" "no published vectors (the census needs the whole corpus)"; fi
 }
@@ -4323,4 +4393,4 @@ echo "--- the encoder's dimension sweep: 1x1 .. 257x31, both superblock sizes, d
 for c in $ENCDIM_CASES; do C encdimcase "$c"; done
 for c in $ENCFMT_CASES; do C intercase "$c"; done
 
-finish
+finish whole

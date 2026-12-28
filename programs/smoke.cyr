@@ -1,15 +1,87 @@
 # drishti smoke test — a CONSUMER of the dist bundle: it includes dist/drishti.cyr, as a
 # program linking drishti does, and proves the bundle compiles end-to-end, the stdlib
-# include chain resolves, and every codec family is reachable: one real operation per
-# family (parse or round-trip), exit 0 only if all five answer correctly. make build, make
-# test-all and CI build AND run it; `cyrius distlib --check` (make dist-check, CI) proves the
-# bundle is current with src/. Every suite in tests/ includes src/main.cyr, so this is the
-# one program that compiles the shipped bundle.
+# include chain resolves, and every codec family is reachable: exit 0 only if all five
+# answer correctly. AV1 and H.264 code small pictures and decode them again (a call to an
+# encoder and a decoder reaches nearly all of a family, so a module missing from the bundle
+# stops the build; before 0.9.8 no H.264 function was called here, and a bundle without
+# them passed); H.265 and VP8/VP9 one parse or round-trip. make build, make test-all and CI
+# build AND run it; scripts/dist-check.sh (make dist-check, CI) proves the bundle current with
+# src/ and whole. Every suite in tests/ includes src/main.cyr, so this is the one program
+# that compiles the shipped bundle.
 #
 # Build: cyrius build programs/smoke.cyr build/drishti-smoke
 # Run:   ./build/drishti-smoke   (exit 0 on success)
 
 include "dist/drishti.cyr"
+
+# a 16x16 4:2:0 picture with something in it, the k-th moved a sample to the left of the one before
+fn smoke_picture(k): i64 {
+    var err = 0;
+    var f = dr_frame_new(16, 16, 3, 1, 1, 8, 0, &err);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                dr_frame_set(f, p, x, y, 40 + (((((x + k) * (y + 3)) * 7) + (p * 50)) % 160));
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# 1 when a decoded 16x16 picture is the encoder's reconstruction, sample for sample
+fn smoke_same(a, b): i64 {
+    if ((a == 0) || (b == 0)) { return 0; }
+    if ((dr_frame_width(a) != 16) || (dr_frame_height(a) != 16) || (dr_frame_num_planes(a) != 3)) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var n = 16 >> (p != 0);
+        var i = 0;
+        while (i < (n * n)) {
+            if (dr_frame_get(a, p, i % n, i / n) != dr_frame_get(b, p, i % n, i / n)) { return 0; }
+            i = i + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+# a key frame of each, and for H.264 a P picture after it: coded, decoded, and the same as reconstructed
+fn smoke_av1(): i64 {
+    var err = 0;
+    var len = 0;
+    var recon = 0;
+    var enc = av1_encoder_new(100, AV1ENC_BLOCK_8X8, 0, 0, &err);
+    var dec = av1_decoder_new(0);
+    if ((enc == 0) || (dec == 0)) { return 0; }
+    var tu = av1_encoder_encode(enc, smoke_picture(0), &len, &recon, &err);
+    if (tu == 0) { return 0; }
+    return smoke_same(av1_decoder_decode(dec, tu, len, &err), recon);
+}
+fn smoke_h264(): i64 {
+    var err = 0;
+    var len = 0;
+    var recon = 0;
+    var used = 0;
+    var enc = h264_encoder_new(26, H264ENC_DECIDE_ALL, &err);
+    var dec = h264_decoder_new();
+    if ((enc == 0) || (dec == 0)) { return 0; }
+    var k = 0;
+    while (k < 2) {
+        var au = h264_encoder_encode(enc, smoke_picture(k), &len, &recon, &err);
+        if (au == 0) { return 0; }
+        if (h264_encoder_last_key(enc) != (k == 0)) { return 0; }
+        if (h264_decoder_push_annexb(dec, au, len, &used) != DR_OK) { return 0; }
+        h264_decoder_flush(dec);
+        if (smoke_same(h264_decoder_output(dec), recon) == 0) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
 
 fn main() {
     alloc_init();
@@ -26,14 +98,15 @@ fn main() {
     var lv = 0;
     if (dr_leb128_read(br, &lv) != DR_OK) { return 1; }
     if (lv != 300) { return 1; }
-    # av1: parse the canonical 2-byte temporal-delimiter OBU (12 00).
+    # av1: parse the canonical 2-byte temporal-delimiter OBU (12 00), then a key frame.
     var ob = alloc(2);
     store8(ob, 0x12);
     store8(ob + 1, 0x00);
     var e = 0;
     var obu = av1_obu_parse_header(ob, 2, &e);
     if ((obu == 0) || (e != DR_OK)) { return 2; }
-    # h264: exp-Golomb ue round-trip through the core writer/reader.
+    if (smoke_av1() == 0) { return 2; }
+    # h264: the core's exp-Golomb round-trip, then a key frame and a P picture.
     var hw = dr_bw_init(16);
     dr_ue_write(hw, 176);
     var hlen = dr_bw_flush(hw);
@@ -41,6 +114,7 @@ fn main() {
     var uv = 0;
     if (dr_ue_read(hr, &uv) != DR_OK) { return 3; }
     if (uv != 176) { return 3; }
+    if (smoke_h264() == 0) { return 3; }
     # h265: parse a two-byte SPS_NUT NAL header (type 33): 0x42 0x01.
     var nb = alloc(2);
     store8(nb, 0x42);

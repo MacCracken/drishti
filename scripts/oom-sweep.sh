@@ -22,8 +22,8 @@
 #       MD5         the stream's committed reference md5s (one line per unit, "-" for a unit with no output): the
 #                   fault-free baseline must match them, so "matches the baseline" means "matches the reference"
 #     Prints one "RESULT ..." line: NAME N=<allocations> sites=<n> runs=<n> then OOM=<n> and every other verdict
-#     count; for a broken k, a "BAD k verdict site" line (site via the site-tagged harness). Exit 0 iff every run was
-#     OOM (and the baseline matched).
+#     count; for a broken k, a "BAD k verdict site" line (site via the site-tagged harness). Exit 0 iff there were runs,
+#     every one was OOM, and the baseline matched (with MD5: every unit it shows has its md5, and one at least).
 #
 # Run from the repo root after drishti-conformance is built (make conformance does both).
 set -u
@@ -141,16 +141,20 @@ sweep() {
     done
     sort -n -o "$W/base.md5" "$W/base.md5"
     if [ -n "$md5" ]; then
-        # unit u's reference is line u of the md5 file; "-" = no output for that unit
-        local u=1 want got bad=0
-        while read -r want; do
+        # unit u's reference is line u of the md5 file; "-" = no output for that unit. Every unit that has an output
+        # must have been judged, and one at least (0.9.8: a missing or short file judged nothing, and passed)
+        local u=1 want got bad=0 judged=0
+        while read -r want || [ -n "$want" ]; do
             got=$(awk -v u="$u" '$1 == u { print $2 }' "$W/base.md5")
             if [ "$want" = "-" ]; then [ -z "$got" ] || bad=1
-            elif [ "$got" != "$want" ]; then bad=1; fi
+            else judged=$((judged + 1)); [ "$got" = "$want" ] || bad=1; fi
             u=$((u + 1))
-        done < "$md5"
-        if [ "$bad" != 0 ]; then echo "RESULT $name BASELINE-MISMATCH (the fault-free decode is not the reference)"
-            rm -rf "${W:?}"; return 1; fi
+        done < <(cat "$md5")
+        if [ "$bad" != 0 ] || [ "$judged" -lt 1 ] || [ "$judged" -ne "$(wc -l < "$W/base.md5")" ]; then
+            echo "RESULT $name BASELINE-MISMATCH (the fault-free decode is not the reference: $md5 holds $judged" \
+              "md5s, the decode shows $(wc -l < "$W/base.md5") units)"
+            rm -rf "${W:?}"; return 1
+        fi
     fi
     # the k list
     local sites=0
@@ -179,7 +183,8 @@ sweep() {
     if [ "$mode" = full ]; then echo "RESULT $name N=$n runs=$runs$summary"
     else echo "RESULT $name N=$n sites=$sites runs=$runs$summary"; fi
     local ok=0
-    if [ "$(grep -c ' OOM$' "$W/verdicts")" = "$runs" ]; then ok=1; fi
+    # (no allocation counted is no run at all: nothing was failed)
+    if [ "$runs" -ge 1 ] && [ "$(grep -c ' OOM$' "$W/verdicts")" = "$runs" ]; then ok=1; fi
     if [ "$ok" = 0 ] && [ -x "$OUT/conformance-sites" ]; then
         # name the site of (up to 8 of) the broken k's
         local line kk vv sid

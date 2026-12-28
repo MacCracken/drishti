@@ -48,6 +48,7 @@ JOBS = int(os.environ.get('BENCH_JOBS', '10'))
 ONLY = os.environ.get('BENCH_ONLY', '')
 QS = [40, 80, 120, 160, 200]
 DECIDE_ACC = 32243711
+CORPUS = 242   # libaom's published vectors: scripts/conformance.sh PUBLISHED and PUBLISHED_MKV
 REPEAT = 5   # runs of each fast decode or encode, the least CPU time kept
 
 failures = []
@@ -187,30 +188,41 @@ def bench_decode():
         print('  %-44s %8d bytes %3d frames  drishti %7.2f s  dav1d %6.3f s  aomdec %6.3f s  (%.0fx dav1d, %.0fx '
               'aomdec)' % (label, os.path.getsize(ivf), frames, res['drishti'], res['dav1d'], res['aomdec'],
                            res['drishti'] / res['dav1d'], res['drishti'] / res['aomdec']), flush=True)
-    # the published corpus: every vector, once each, summed over the vectors every decoder decodes
-    vecs = sorted(glob.glob(os.path.join(VDIR, '*.ivf')))
+    return rows, bench_corpus(sorted(glob.glob(os.path.join(VDIR, '*.ivf'))))
+
+
+def bench_corpus(vecs):
+    """The published corpus: every vector, once each, summed over those every decoder decodes. drishti decodes them all
+    (docs/api.md), so one it does not is a failure here; one dav1d or aomdec refuses is left out, and said."""
     tot = {'drishti': 0.0, 'dav1d': 0.0, 'aomdec': 0.0}
     nframes = 0
     used = 0
     skipped = []
+    if len(vecs) != CORPUS:
+        fail('the corpus: %d vectors in %s, not %d (make conformance fetches them)' % (len(vecs), VDIR, CORPUS))
     for v in vecs:
-        res, frames = time_decoders(v, os.path.basename(v)[:-4], 1)
-        if None in res.values():
-            skipped.append(os.path.basename(v)[:-4])
+        name = os.path.basename(v)[:-4]
+        res, frames = time_decoders(v, name, 1)
+        refused = [k for k in tot if res[k] is None]
+        if 'drishti' in refused:
+            fail('%s: %s did not decode it' % (name, ', '.join(refused)))
+            continue
+        if refused:
+            skipped.append('%s (%s)' % (name, ', '.join(refused)))
             continue
         used += 1
         nframes += frames
         for k in tot:
             tot[k] += res[k]
+    if used < CORPUS // 2:
+        fail('the corpus: only %d of %d vectors decoded by all three' % (used, CORPUS))
+        return used, len(vecs), nframes, tot, skipped
     print('  published corpus: %d of %d vectors, %d frames  drishti %.1f s  dav1d %.2f s  aomdec %.2f s  (%.0fx '
           'dav1d, %.0fx aomdec)' % (used, len(vecs), nframes, tot['drishti'], tot['dav1d'], tot['aomdec'],
                                     tot['drishti'] / tot['dav1d'], tot['drishti'] / tot['aomdec']), flush=True)
     if skipped:
-        print('  not counted (a decoder refused them without an operating point or as a whole): %s'
-              % ' '.join(skipped))
-    if used < len(vecs) // 2:
-        fail('the corpus: only %d of %d vectors decoded by all three' % (used, len(vecs)))
-    return rows, (used, len(vecs), nframes, tot, skipped)
+        print('  not counted (the decoder named failed on them): %s' % ', '.join(skipped))
+    return used, len(vecs), nframes, tot, skipped
 
 
 # ---------------------------------------------------------------------------------------------------------------------

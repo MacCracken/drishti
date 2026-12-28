@@ -2,7 +2,8 @@
 
 This is drishti's public surface as of 0.9.7: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
 and H.264 and to encode them. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source
-comment on each one is the full contract, and this page points at it.
+comment on each one is the full contract, and this page points at it. The four loops below are compiled and run by
+`tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
 
 H.265, VP8 and VP9 are later arcs (0.10.x, 0.11.x) whose parsers alone exist. What follows is shared by both families
 unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
@@ -50,7 +51,26 @@ unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
   format; mismatched frame ids; a `show_existing_frame` of a frame that is not showable (0.8.12). Where the two
   decoders disagree, drishti decodes as dav1d does: a golomb prefix longer than 20 bits, a motion vector of 1 << 14,
   a frame larger than the sequence's maximum. For H.264 `make conformance-h264` holds 520 mutated streams to ffmpeg told
-  to stop at any error. Neither decoder conceals: a damaged picture is an error, not a guess.
+  to stop at any error.
+- **Damage.** Neither decoder conceals: what breaks the syntax, a range or a rule drishti checks is an error, not a guess.
+  But a stream carries no checksum, and damage that leaves it decodable is decoded. One bit flipped in the coded picture
+  data of a small stream, a new decode for each (`tests/docs.tcyr` holds the figures):
+
+  | stream | flips | refused | other pictures, no error | no change |
+  |---|---|---|---|---|
+  | H.264, CAVLC, P slices (`cavlc-p-layers.264`): every bit | 7,752 | 4,851 | 2,890 | 11 |
+  | H.264, CABAC, P slices (`cabac-p-weighted.264`): every bit | 7,384 | 7,311 | 48 | 25 |
+  | AV1 (`inter-6frame.ivf`, `srmin-24x24.ivf`): 400 bits of each, evenly spaced | 800 | 798 | 2 | 0 |
+
+  (Every bit of the two AV1 streams, measured once: 106 of 26,352. CABAC with B slices is as CABAC with P: about 1 in
+  140.) It is the formats' doing: of the pictures shown without an error, ffmpeg told to stop at any error shows the same
+  for all 193 H.264 cases given to it, and `aomdec` and `dav1d` for all 106 of AV1.
+
+  **What the H.264 decoder cannot know of at all**: the loss of pictures that are not references, however many
+  (`frame_num` counts the others), of a whole number of MaxFrameNum reference pictures (16 at least), or of the stream's
+  last pictures; an order count changed to another that is free, an IDR picture's to one that is not 0; a parameter set
+  sent between two pictures that does not describe the slices after it; and a join of two encodes at a picture that is
+  not an IDR picture. A transport that loses or damages bytes must say so itself.
 - **Threads.** None, and not thread-safe: besides its tables, drishti keeps process-wide state (the arena and frame
   pool the current call allocates from, the encoder's trace counters), so every call into drishti comes from one
   thread at a time. Instances on that thread interleave freely: each decoder and encoder call switches to its own
@@ -123,7 +143,7 @@ The frame count in an IVF header is advisory: the reader reads to the end of the
 
 ## Decoding AV1 (`src/av1_dpb.cyr`)
 
-```
+```cyrius
 var err = 0;
 var dec = av1_decoder_new(0);                      # 0: a fresh decoder with its own reference state
 var r = dr_ivf_reader_init(file, file_len, &err);
@@ -159,11 +179,11 @@ times dav1d's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
 
 ## Encoding AV1 (`src/av1_enc.cyr`)
 
-```
+```cyrius
 var err = 0;
-var enc = av1_encoder_new(100, AV1ENC_BLOCK_8X8, 0, 33554431, &err);   # qindex 100, blocks from 8x8, 64x64
-                                                                        # superblocks, every decision
-var k = 0;
+# qindex 100, blocks from 8x8, 64x64 superblocks, every decision
+var enc = av1_encoder_new(100, AV1ENC_BLOCK_8X8, 0, 33554431, &err);
+var k = 0;                                         # pictures: an array of count DrFrames (i64)
 while (k < count) {
     var tu_len = 0; var recon = 0;
     var tu = av1_encoder_encode(enc, pictures[k], &tu_len, &recon, &err);
@@ -248,17 +268,17 @@ rav1e at its default speed and is within a few percent of `aomenc --good`, at 55
 
 ## Decoding H.264 (`src/h264_dec.cyr`)
 
-```
+```cyrius
 var err = 0;
 var dec = h264_decoder_new();
 var at = 0; var used = 0; var rc = DR_OK;
-while ((rc == DR_OK) && (at < len)) {              # buf[0..len): an Annex B byte stream, or any whole NAL units of one
+while ((rc == DR_OK) && (at < len)) {              # buf[0..len): an Annex B byte stream, or whole NAL units of one
     rc = h264_decoder_push_annexb(dec, buf + at, len - at, &used);
     at = at + used;                                # it stops where pictures are ready: take them, then go on
     var pic = h264_decoder_output(dec);
     while (pic != 0) { consume(pic); pic = h264_decoder_output(dec); }
 }
-h264_decoder_flush(dec);                           # the end of the stream: the last picture finishes, the waiting ones come
+h264_decoder_flush(dec);                           # the stream ends: the last picture finishes, the others come
 var last = h264_decoder_output(dec);
 while (last != 0) { consume(last); last = h264_decoder_output(dec); }
 ```
@@ -266,7 +286,7 @@ while (last != 0) { consume(last); last = h264_decoder_output(dec); }
 | function | |
 |---|---|
 | `h264_decoder_new()` | a streaming decoder, or 0 when memory runs out |
-| `h264_decoder_push_annexb(dec, buf, len, &used)` | the NAL units of an Annex B buffer in order, until one leaves a picture ready or the buffer ends: `used` is how far it came, always a whole unit. A buffer ends on a unit's end: a unit cut in two is two damaged ones |
+| `h264_decoder_push_annexb(dec, buf, len, &used)` | the NAL units of an Annex B buffer in order, until one leaves a picture ready or the buffer ends: `used` is how far it came, always a whole unit. A buffer ends on a unit's end: a unit cut in two is two damaged ones. Of input that arrives in pieces push what stands before the last start code, and keep the rest ([the guide's `feed`](guides/getting-started.md#walkthrough-h264-that-arrives-in-pieces)) |
 | `h264_decoder_push(dec, nal, len)` | one NAL unit, its header byte first, no start code, emulation prevention bytes still in (an MP4 sample's units, their length fields taken off; its parameter sets pushed first the same way) |
 | `h264_decoder_output(dec)` | the next picture in output order, cropped, or 0. Valid until the next `h264_decoder_output`, push, flush or reset |
 | `h264_decoder_output_poc(dec)` | its picture order count |
@@ -301,7 +321,7 @@ whose only IDR picture is its first can only be played from there. A flush keeps
 any picture.
 
 **When a picture comes.** In output order, by the standard's bumping (C.4.5.3): a picture is finished when the next one's
-first slice arrives, and comes out once the decoded picture buffer is full, at an IDR picture (or an mmco 5), or at a
+first slice arrives, and comes out once the buffer is full, at an IDR picture (or an mmco 5; but see below), or at a
 flush. So after n access units at least the first n - 1 - `max_dec_frame_buffering` pictures are out (n - 2 with one
 reference). Some streams code that number smaller than their reordering needs and `max_num_reorder_frames` right: where an
 SPS codes the second, a picture the buffer gives up waits until more than that many do (0.9.8), as in ffmpeg (count
@@ -326,16 +346,20 @@ most one push can leave (0.9.8): never one that takes them after each access uni
 (the MEMORY paragraph of `src/h264_dec.cyr`). A hostile stream of a few hundred bytes may ask for the standard's largest
 pictures: set a limit where that matters.
 
+**Pictures a stream drops.** An IDR picture whose `no_output_of_prior_pics_flag` is 1 drops the pictures still waiting
+when it comes, up to 16 of them, and nothing says so: C.4.4 has it so (ffmpeg shows them). A flush before its first slice
+keeps them.
+
 ## Encoding H.264 (`src/h264_enc.cyr`)
 
-```
+```cyrius
 var err = 0;
 var enc = h264_encoder_new(26, H264ENC_DECIDE_ALL, &err);     # QP 26, every decision
 h264_encoder_set_frame_rate(enc, 30, 1);                       # before the first picture
 h264_encoder_set_key_interval(enc, 120);
 h264_encoder_set_bitrate(enc, 2000000);                        # a target: leave both lines out for a fixed QP
 h264_encoder_set_rc(enc, H264ENC_RC_VBR);
-var k = 0;
+var k = 0;                                                     # pictures: an array of count DrFrames (i64)
 while (k < count) {
     var au_len = 0; var recon = 0;
     var au = h264_encoder_encode(enc, pictures[k], &au_len, &recon, &err);

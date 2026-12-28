@@ -77,5 +77,13 @@ keep in sync.
   freeze/docs 0.13.x). "A cut ships whatever bites landed" became one
   batch per release, and AV1's close-out is capped at a dozen releases
   (roadmap § *How releases are cut*).
+  *Amended 2026-12-27:* AV1 closed at 0.8.11, with one hardening release
+  after it, and H.264 at 0.9.7. H.264's charter, openh264's
+  replacement, is progressive 8-bit 4:2:0 at Constrained Baseline, Main
+  and High; what AV1 and H.264 leave out is listed in
+  [`after-v1.md`](../development/after-v1.md). The shared core gained
+  two modules on the terms above, once a second user was real:
+  `src/frame.cyr` and the rate controller, `src/rc.cyr` (ADR 0004's
+  amendment).
 - The registry's *Video Codec Projects* table collapses to a single
   `drishti` row (updated in agnosticos alongside this scaffold).

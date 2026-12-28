@@ -7,7 +7,8 @@
 # mutant is written to the worker's fuzz-cur.ivf (.264) before it is decoded, and one that fails an oracle to fuzz-bad.*,
 # so whatever kills a worker (a crash, a SIGALRM hang) or trips an oracle is on disk. A worker that does not end
 # cleanly keeps its directory and has its input copied to build/fuzz/found-<seed>.ivf. Exit 0 iff every one of the
-# WORKERS ended cleanly. `make fuzz` runs the same harness for a short fixed campaign; this is the long one.
+# WORKERS ended cleanly, its ITERATIONS mutants decoded. `make fuzz` runs the same harness for a short fixed campaign;
+# this is the long one.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -27,7 +28,10 @@ work() {
     ln -s "$ROOT/tests" "$d/tests"
     echo "$s $n 1" > "$d/fuzz.cfg"
     (cd "$d" && ../corpus-fuzz > log 2>&1); rc=$?
-    if [ "$rc" -eq 0 ] && ! grep -q FZBAD "$d/log"; then
+    if [ "$rc" -eq 0 ] && ! grep -q "corpus fuzz: $n mutants" "$d/log"; then
+        # (a harness that read no fuzz.cfg, or no seed, ends cleanly too: 0.9.8)
+        echo "worker seed=$s: DID NOT FUZZ (its log names no $n mutants: $d/log)"
+    elif [ "$rc" -eq 0 ] && ! grep -q FZBAD "$d/log"; then
         echo "worker seed=$s: ok ($(grep -o 'corpus fuzz: .*' "$d/log"))"; rm -rf "${d:?}"
     else
         local what="rc=$rc"; [ "$rc" -eq 142 ] && what="HANG (SIGALRM)"; [ "$rc" -eq 139 ] && what="CRASH (SIGSEGV)"

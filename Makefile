@@ -13,11 +13,14 @@
 #   make conformance-h264 — the H.264 gate: JVT vectors vs JM, other encoders' streams and drishti's own vs ffmpeg + openh264
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
-#   make dist-check     — dist/drishti.cyr is current with src/ (`cyrius distlib --check`; writes nothing)
+#   make dist-check     — dist/drishti.cyr is current with src/ and whole (scripts/dist-check.sh; writes nothing)
 #   make lint / fmt-check / vet  — quality gates (src, programs, every tests/ suite and harness)
 #   make version-check  — VERSION / cyrius.cyml / CHANGELOG / drishti_version() agree
-#   make test-all       — version-check + dist-check + dup-check + build (the dist consumer) + CPU tests + fuzz
-#   make clean          — scrub build/
+#   make tools-test     — the gates' own scripts, given the faults they guard against (no network, no vectors)
+#   make test-all       — version-check + dist-check + dup-check + tools-test + build (dist consumer) + tests + fuzz
+#   make h264-spec-text — build/h264-spec's text of the H.264 standard, from its PDF (what the gate's ports read)
+#   make clean          — delete what the targets above build and leave behind in build/; the caches stay
+#   make distclean      — delete build/ whole: the caches too, and whatever else was put there
 #
 # Adapted from chitra's Makefile (the codec-lib convention repo).
 
@@ -44,6 +47,7 @@ check-lib-wiring:
 .PHONY: build
 build: check-lib-wiring
 	@mkdir -p build
+	@rm -f build/drishti-smoke
 	@# an #inline the compiler drops (a body past 64 tokens, an attribute not above its fn) is a call again and only a
 	@# warning: the speed it was put there for is lost, so it fails the build
 	@out=$$($(CYRIUS) build programs/smoke.cyr build/drishti-smoke 2>&1); st=$$?; echo "$$out"; [ $$st -eq 0 ] || exit 1; \
@@ -106,6 +110,10 @@ conformance:
 conformance-h264:
 	@scripts/conformance-h264.py
 
+.PHONY: h264-spec-text
+h264-spec-text:
+	@scripts/h264-spec-text.py
+
 # What lint and fmt-check read: the library, the programs, and every suite, fuzz and bench harness in tests/
 # (the .fcyr / .bcyr harnesses were outside both gates until 0.8.12, and three had drifted from cyrius fmt).
 QUALITY_FILES = src/*.cyr programs/*.cyr tests/*.tcyr tests/*.fcyr tests/*.bcyr
@@ -123,7 +131,7 @@ lint:
 	@./scripts/dup-check.sh
 
 .PHONY: dup-check
-# a function or enum member defined twice in src/ (cyrius keeps the last definition, warn-only): 0.8.12
+# a function, global or enum member defined twice in src/ (cyrius keeps the last definition, and warns at most): 0.8.12
 dup-check:
 	@./scripts/dup-check.sh
 
@@ -151,19 +159,39 @@ vet:
 dist:
 	$(CYRIUS) distlib
 
-# dist/drishti.cyr must be what `make dist` would write from src/ now: non-zero, and nothing written, when it is
-# stale. (test-all ran `dist` until 0.8.12, which rewrote a stale bundle instead of reporting it.)
+# dist/drishti.cyr must be what `make dist` would write from src/ now, hold every module src/main.cyr wires, and define
+# every name it uses: non-zero, and nothing written, when it is stale or short. (test-all ran `dist` until 0.8.12, which
+# rewrote a stale bundle instead of reporting it; distlib alone passes one that lacks a module, 0.9.8.)
 .PHONY: dist-check
 dist-check:
-	$(CYRIUS) distlib --check
+	@CYRIUS="$(CYRIUS)" scripts/dist-check.sh
 
 .PHONY: version-check
 version-check:
 	@./scripts/version-check.sh
 
+# the scripts that guard the rest must go red when they should (scripts/tools-test.py; seconds): 0.9.8
+.PHONY: tools-test
+tools-test:
+	@./scripts/tools-test.py
+
 .PHONY: test-all
-test-all: version-check dist-check dup-check build test fuzz
+test-all: version-check dist-check dup-check tools-test build test fuzz
+
+# What the targets and the scripts make again: the programs, the work directories, the programs' fixed inputs and
+# outputs. By name, so that the rest of build/ stays: the vectors (build/vectors, build/h264-vectors: 2.9 GB of
+# downloads), the standards (build/h264-spec, build/spec-dl), what a fuzz campaign found (build/fuzz), measured points
+# (build/departures), and what a reviewer keeps there. (`clean` deleted build/ whole until 0.9.8.)
+BUILT = build/drishti-* build/tools-test.* build/bench build/h264-bench* build/h264-bd build/conformance build/oom \
+        build/h264-conformance build/conformance-input.* build/conformance-out-*.yuv build/enc-input.* \
+        build/enc-out.ivf build/hdr-rewrite-input.ivf build/hdr-rewrite.emit build/writer-*.ivf build/bench-input.* \
+        build/bench-out.ivf build/h264-input.* build/h264-out.yuv build/h264-trace.txt build/h264-rewrite.bin \
+        build/h264-enc.* build/h264-enc-recon.yuv
 
 .PHONY: clean
 clean:
-	rm -rf build/
+	rm -rf $(BUILT)
+
+.PHONY: distclean
+distclean:
+	rm -rf build

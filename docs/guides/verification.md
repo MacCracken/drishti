@@ -1,9 +1,9 @@
 # How drishti verifies a spec transcription
 
-A how-to for the loop used on every AV1 bite from 0.7.57 onward. It is not ceremony:
-each step below exists because skipping it shipped a real defect that the step then
-caught. The failures are named so you can judge the technique rather than take it on
-faith.
+A how-to for the loop used on every AV1 bite from 0.7.57 onward and on every H.264 one
+(0.9.x). It is not ceremony: each step below exists because skipping it shipped a real
+defect that the step then caught. The failures are named so you can judge the technique
+rather than take it on faith. Most examples are AV1's, where the loop was learned.
 
 The core problem: **a codec is a transcription, and a transcription can be
 self-consistently wrong.** Tests written from the same understanding as the code agree
@@ -11,10 +11,11 @@ with the code and prove nothing. Everything here is an attack on that.
 
 ## The loop
 
-1. **Derive from the spec, citing the section.** Fetch the actual spec text
-   (`AOMediaCodec/av1-spec`, raw.githubusercontent), quote the pseudocode in a comment,
-   cross-check against ≥2 implementations (dav1d + libaom). Never port from one.
-   Record the citation in [`docs/sources.md`](../sources.md).
+1. **Derive from the spec, citing the section.** Fetch the actual spec text (AV1:
+   `AOMediaCodec/av1-spec`, raw.githubusercontent; H.264: the ITU's PDF, which
+   `make h264-spec-text` turns into the text the ports read), quote it in a comment,
+   cross-check against ≥2 implementations (dav1d and libaom; JM, ffmpeg, openh264 and
+   x264). Never port from one. Record the citation in [`docs/sources.md`](../sources.md).
 2. **Write a spec-literal reference port** in `scripts/refs/` — transcribed from the
    spec *text*, never from the Cyrius. Generate the known answers from it. This is what
    makes the expected values an independent oracle instead of a restatement of the code.
@@ -24,12 +25,12 @@ with the code and prove nothing. Everything here is an attack on that.
    restore and confirm green + byte-identical. **A test you have not seen fail is not
    evidence.** This is the step that pays: it has caught more than the reviews.
 5. **Adversarial review** (a `Workflow` with refute-by-default verifiers).
-6. **Gate**: `make dist` first (`make build` compiles and runs the bundle), then `make dist-check build test fuzz lint
-   fmt-check version-check` — report per-gate exit
-   codes, never collapse to "green" while any is red.
+6. **Gate**: `make dist` first (`make build` compiles and runs the bundle), then `make test-all` (version-check,
+   dist-check, dup-check, tools-test, build, test, fuzz) and `make lint fmt-check vet`; and, for what touches a decoder
+   or an encoder, `make conformance` or `make conformance-h264`, whose judges are other people's decoders. Report
+   per-gate exit codes, never collapse to "green" while any is red.
 
 ```sh
-export CYRIUS_NO_WARN_PIN_DRIFT=1 CYRIUS_NO_WARN_SHADOW_LIB=1   # both warnings are benign
 python3 scripts/refs/nbctx_ref.py        # regenerate a port's known answers
 ```
 
@@ -117,7 +118,7 @@ collided with an existing leaf — no error. Convention: **leaf = `_sym` suffix,
 (`av1_read_compound_type_sym` / `av1_read_compound_type`).
 
 ```sh
-grep -hoE '^fn [a-z0-9_]+' src/*.cyr | sort | uniq -d     # must be empty
+make dup-check      # every function, global, constant and enum member of src/, once
 ```
 
 ### A symbol desync is not always a misparse — check buffer adjacency first
@@ -312,7 +313,19 @@ stuck at the first picture's was invisible.
 
 > **Do:** for each limit, print how near the inputs come to it, and keep one that reaches it. For each setting, a
 > compared sequence that changes it midway. Then delete the check and watch something go red. And mutate the *gate*: a
-> program that rewrites its own input, leaks, or reports numbers it made up must be refused.
+> program that rewrites its own input, leaks, or reports numbers it made up must be refused. `make tools-test` plants
+> such faults for the scripts that guard the rest (0.9.8): a case of its own for each way a gate was found to pass.
+
+### Code in a page is compiled by nobody
+
+The getting-started guide told a caller to strip an SPS's emulation prevention bytes and parse it, and did not say that
+the NAL unit's header byte comes off first. Left in, a High stream is refused, and a Baseline one at level 4 parses, to
+another size, with no error. No test could go red: none reads a page. The same page named a list of standard library
+modules a consumer had to declare, when `cyrius deps` had long read them from the bundle's own sidecar.
+
+> **Do:** put a page's code in the suite that runs it, and have the suite read the page (`tests/docs.tcyr`). Choose the
+> input on which the wrong reading passes silently, not one that fails loudly. A figure in a page is code too: count it
+> again in a test, or give the date it was measured.
 
 ### Instrument the reference, not just your own decoder
 
@@ -362,5 +375,5 @@ review**. Always verify the agents saw the code.
 
 A bite is done when: the spec section is cited; a committed port generates the known
 answers; every test has been **seen to fail** against a deliberate bug; the review's
-findings are resolved or refuted on the merits; and all six gates report their real exit
-codes, green.
+findings are resolved or refuted on the merits; and every gate of step 6 reports its real
+exit code, green.

@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_call:   # reusable: release.yml gates on this CI workflow
 
+# The toolchain's installer and the suites run with this token: they may read, and nothing more.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -17,11 +21,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (pinned — CVE-21)
+        with:
+          persist-credentials: false   # nothing here pushes: the token is not left where a script can read it
 
       - name: Install Cyrius toolchain
         # The cyrius.cyml [package].cyrius pin is the single source of
         # truth for the toolchain version — never hardcode it here. Read
-        # the pin and hand it to the canonical upstream installer, which
+        # the pin and hand it to the upstream installer of that same tag
+        # (main's changed under this workflow until 0.9.8: version-check.sh
+        # holds the URL to the pin), which
         # fetches + lays out $HOME/.cyrius/{bin,lib}. Do NOT hand-roll
         # curl+tar+cp — scripts/install.sh is the supported entry point
         # (matches patra / sigil).
@@ -31,7 +39,7 @@ jobs:
           echo "Installing Cyrius $CYRIUS_VERSION"
           # Download, then run: piped into sh, a failed download is an empty script that exits 0.
           curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
-            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+            "https://raw.githubusercontent.com/MacCracken/cyrius/$CYRIUS_VERSION/scripts/install.sh"
           CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
@@ -43,12 +51,17 @@ jobs:
         run: ./scripts/version-check.sh
 
       - name: No name defined twice
-        # a duplicate fn or enum member: cyrius keeps the last definition for every use, and only warns.
+        # a duplicate function, global or enum member: cyrius keeps the last definition, and warns at most.
         run: ./scripts/dup-check.sh
 
-      - name: Dist bundle is current
-        # dist/drishti.cyr is what `cyrius distlib` writes from src/ now (non-zero when stale).
-        run: cyrius distlib --check
+      - name: The checks' own test
+        # each script above and the gates' scripts, given the fault they guard against, must go red.
+        run: ./scripts/tools-test.py
+
+      - name: Dist bundle is current and whole
+        # dist/drishti.cyr is what `cyrius distlib` writes from src/ now, holds every module src/main.cyr wires, and
+        # defines every name it uses.
+        run: ./scripts/dist-check.sh
 
       - name: Build
         run: |

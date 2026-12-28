@@ -1,0 +1,603 @@
+#!/usr/bin/env -S python3 -I
+"""scripts/tools-test.py — the scripts that check drishti, checked (0.9.8).
+
+A gate that passes when it judged nothing is worse than none, and nothing else here runs the gates' own failure paths.
+Each case copies what it needs of the repository into a directory of its own, plants the fault a script is there to
+catch, and asks for the red: the exit code, and the words that say why. The sound tree must be green first, or the red
+would prove nothing. No case needs the network, a vector, ffmpeg or a compiler (a program the scripts call is a stub,
+first in PATH), so all of them run in CI, in seconds.
+
+Usage: scripts/tools-test.py [REGEX]     (make tools-test; only the cases whose name matches)
+Exit 0: every case held; 1 otherwise, or when no case matches.
+"""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+import types
+import zipfile
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+CASES = []
+
+
+def case(fn):
+    CASES.append(fn)
+    return fn
+
+
+def expect(ok, what):
+    if not ok:
+        raise AssertionError(what)
+
+
+class Tree:
+    """A directory with copies of some of the repository's files, and stubs of the programs its scripts call."""
+
+    def __init__(self, at, *paths):
+        self.at = at
+        for p in paths:
+            src, to = os.path.join(ROOT, p), os.path.join(at, p)
+            os.makedirs(os.path.dirname(to), exist_ok=True)
+            if os.path.isdir(src):
+                shutil.copytree(src, to)
+            else:
+                shutil.copy2(src, to)
+        self.bin = os.path.join(at, 'stub-bin')
+        os.makedirs(self.bin)
+
+    def path(self, *p):
+        return os.path.join(self.at, *p)
+
+    def read(self, p):
+        with open(self.path(p), encoding='utf-8') as f:
+            return f.read()
+
+    def write(self, p, text):
+        os.makedirs(os.path.dirname(self.path(p)), exist_ok=True)
+        with open(self.path(p), 'w', encoding='utf-8') as f:
+            f.write(text)
+
+    def edit(self, p, old, new):
+        """The file p with `old`, which it holds once, made `new`."""
+        s = self.read(p)
+        expect(s.count(old) == 1, '%s holds %r %d times, not once' % (p, old, s.count(old)))
+        self.write(p, s.replace(old, new))
+
+    def stub(self, name, body):
+        """A program `name`, first in PATH: a shell script."""
+        self.write(os.path.join('stub-bin', name), '#!/bin/sh\n' + body)
+        os.chmod(os.path.join(self.bin, name), 0o755)
+
+    def run(self, *cmd, env=None, timeout=120):
+        """( exit code, what it printed )."""
+        e = {k: v for k, v in os.environ.items() if not k.startswith(('H264_CONF_', 'CONFORMANCE_', 'BENCH_'))}
+        e.update(PATH=self.bin + os.pathsep + e['PATH'], **(env or {}))
+        r = subprocess.run(cmd, cwd=self.at, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout)
+        return r.returncode, r.stdout.decode('utf-8', 'replace')
+
+    def green(self, *cmd, **kw):
+        rc, out = self.run(*cmd, **kw)
+        expect(rc == 0, '%s exits %d on the sound tree: %s' % (cmd[0], rc, out[-600:]))
+        return out
+
+    def red(self, says, *cmd, **kw):
+        """cmd must fail, and say `says`."""
+        rc, out = self.run(*cmd, **kw)
+        expect(rc != 0, '%s exits 0: %s' % (cmd[0], out[-600:]))
+        expect(says in out, '%s fails without saying "%s": %s' % (cmd[0], says, out[-600:]))
+        return out
+
+
+# ---------------------------------------------------------------- an argument that is refused changes nothing
+@case
+def bench_only_checked_first(at):
+    """h264-bench.py's work directory has BENCH_ONLY in its name, and is deleted at the start (TIDY-5)."""
+    t = Tree(at, 'scripts')
+    t.stub('cyrius', 'exit 0\n')
+    t.write('build/victim/keep-me', '')
+    os.makedirs(t.path('build', 'h264-bench'))
+    for word in ('/../victim', 'decoed'):
+        t.red('BENCH_ONLY is', 'python3', '-I', 'scripts/h264-bench.py', env={'BENCH_ONLY': word})
+    expect(os.path.exists(t.path('build', 'victim', 'keep-me')), 'BENCH_ONLY=/../victim deleted a directory')
+    expect(sorted(os.listdir(t.path('build'))) == ['h264-bench', 'victim'], 'it left %s' % os.listdir(t.path('build')))
+
+
+@case
+def bd_no_clip(at):
+    """h264-bd.py --only with a name no clip has: said before anything is built (TIDY-5)."""
+    t = Tree(at, 'scripts')
+    t.stub('cyrius', 'touch built; exit 1\n')
+    for tool in ('ffmpeg', 'x264', 'h264enc'):
+        t.stub(tool, 'exit 1\n')
+    t.red('matches no clip', 'python3', '-I', 'scripts/h264-bd.py', '--only', 'nomatch')
+    expect(not os.path.exists(t.path('built')), 'it built the driver first')
+
+
+# ---------------------------------------------------------------- a name defined twice, a module left out
+@case
+def dup_check(at):
+    """dup-check.sh: a second function, global or enum member of one name, however it is written (TIDY-8)."""
+    t = Tree(at, 'scripts/dup-check.sh', 'src')
+    dup = ('bash', 'scripts/dup-check.sh')
+    out = t.green(*dup)
+    m = re.search(r'\((\d+) functions, (\d+) globals, (\d+) enum members', out)
+    expect(m and min(map(int, m.groups())) > 100, 'it read next to nothing: ' + out)
+    sound = t.read('src/ivf.cyr')
+    # (the first is as src/h264_trace.cyr has it, which the compiler lets pass without a word)
+    for name, more in (('H264_TR_LEN', 'var H264_TR_LEN = 0;'),
+                       ('H264_TR_LEN', 'private\nvar H264_TR_LEN = 0;'),
+                       ('H264_TR_LEN', 'public var H264_TR_LEN[4];'),
+                       ('H264_TR_LEN', 'var DR_X1 = 0; var H264_TR_LEN = 0;'),
+                       ('DR_ERR_OOM', 'var DR_ERR_OOM = 9;'),                      # an enum member of src/drishti.cyr
+                       ('DR_ERR_OOM', 'enum DrX { DR_X1 = 1; DR_ERR_OOM = 9; }'),
+                       ('DR_ERR_OOM', 'const DR_ERR_OOM = 9;'),
+                       ('drishti_version', 'fn drishti_version(): i64 { return 1; }'),
+                       ('DR_X1', 'fn dr_x(): i64 { return "}{\\"".len; }  # {\nvar DR_X1 = 1;\nvar DR_X1 = 1;')):
+        t.write('src/ivf.cyr', sound + '\n' + more + '\n')
+        t.red('  %s: ' % name, *dup)
+    t.write('src/ivf.cyr', sound + '\nfn dr_x(): i64 { var DR_ERR_OOM = 1; return 0; }\n')   # a local is no such thing
+    t.green(*dup)
+    t.write('src/ivf.cyr', sound + '\nfn dr_x(): i64 { return 0;\n')
+    t.red('do not balance', *dup)
+
+
+@case
+def dist_check(at):
+    """dist-check.sh: a module wired in src/main.cyr and not in cyrius.cyml, or out of order there, or in neither; a
+    stale bundle; one that uses names it does not define (TIDY-1)."""
+    t = Tree(at, 'scripts/dist-check.sh', 'src', 'cyrius.cyml')
+    sound = "echo '  current: dist/drishti.cyr'\n"
+    t.stub('cyrius', sound)
+    check = ('bash', 'scripts/dist-check.sh')
+    t.green(*check)
+    toml, wiring = t.read('cyrius.cyml'), t.read('src/main.cyr')
+    line = '    "src/h264_deblock.cyr",\n'
+    t.edit('cyrius.cyml', line, '')
+    t.red('< src/h264_deblock.cyr', *check)
+    before = '    "src/h264_ftx.cyr",\n'
+    t.write('cyrius.cyml', toml.replace(line, '').replace(before, line + before))
+    t.red('in the same order', *check)
+    t.write('cyrius.cyml', toml.replace(line, line * 2))
+    t.red('in the same order', *check)
+    t.write('cyrius.cyml', toml.replace(line, ''))
+    t.edit('src/main.cyr', 'include "src/h264_deblock.cyr"\n', '')
+    t.red('> src/h264_deblock.cyr', *check)
+    t.write('cyrius.cyml', toml)
+    t.write('src/main.cyr', wiring)
+    t.stub('cyrius', "echo 'warn: distlib: dist/.check-drishti.cyr: 3 name(s) still undefined after ...'\n" + sound)
+    t.red('a consumer cannot build with it', *check)
+    t.stub('cyrius', "echo '  STALE: dist/drishti.cyr'; exit 1\n")
+    t.red('did not find dist/drishti.cyr current', *check)
+    t.stub('cyrius', 'exit 0\n')
+    t.red('did not find dist/drishti.cyr current', *check)
+
+
+@case
+def version_check(at):
+    """version-check.sh: a version that one file has otherwise, and a workflow that installs another toolchain than the
+    pinned one (TIDY-3)."""
+    files = ('VERSION', 'cyrius.cyml', 'CHANGELOG.md', 'README.md', 'src/drishti.cyr', '.github/workflows')
+    t = Tree(at, 'scripts/version-check.sh', *files)
+    check = ('bash', 'scripts/version-check.sh')
+    t.green(*check)
+    now = t.read('VERSION').strip()
+    pinned = 'cyrius/$CYRIUS_VERSION/scripts'
+    for p, old, new, says in (
+            ('VERSION', now, now + '9', 'missing from CHANGELOG.md'),
+            ('CHANGELOG.md', '## [%s]' % now, '## [0.0.1]', 'missing from CHANGELOG.md'),
+            ('README.md', '## Status — ' + now, '## Status — 0.0.1', "README.md's status heading"),
+            ('README.md', '## Status — ' + now, '## News', "README.md's status heading"),
+            ('src/drishti.cyr', 'fn drishti_version(', 'fn drishti_edition(', 'could not read'),
+            ('.github/workflows/ci.yml', pinned, 'cyrius/main/scripts', 'takes the toolchain from elsewhere'),
+            ('.github/workflows/release.yml', pinned, 'cyrius/6.7.24/scripts', 'takes the toolchain from elsewhere'),
+            ('.github/workflows/release.yml', 'CYRIUS_VERSION="$CYRIUS_VERSION" sh', 'CYRIUS_VERSION=6.7.24 sh',
+             'takes the toolchain from elsewhere'),
+            ('.github/workflows/ci.yml', pinned, 'patra/main/scripts', 'does not fetch the installer')):
+        sound = t.read(p)
+        t.edit(p, old, new)
+        t.red(says, *check)
+        t.write(p, sound)
+    t.green(*check)
+
+
+@case
+def workflow_rights(at):
+    """.github/workflows: every workflow may only read, but for the release job; no checkout leaves its token behind;
+    every action is pinned to a commit (TIDY-3)."""
+    at = os.path.join(ROOT, '.github', 'workflows')
+    for f in sorted(os.listdir(at)):
+        with open(os.path.join(at, f), encoding='utf-8') as s:
+            text = re.sub(r'(?m)[ ]*(?:^|[ ])#.*$', '', s.read())
+        top, jobs = text.split('\njobs:\n')
+        expect(re.search(r'(?m)^permissions:\n  contents: read\n(?! )', top), f + ' does not open with contents: read')
+        writes = re.findall(r'(?m)^ +[a-z-]+: write(?:-all)?$', text)
+        release = jobs[jobs.index('\n  release:\n'):] if f == 'release.yml' else ''
+        expect(writes == (['      contents: write'] if release else []), '%s may write: %s' % (f, writes))
+        expect('permissions:\n      contents: write\n' in release or not release, 'the release job may not write')
+        uses = re.findall(r'(?m)^ +- uses: (\S+)$((?:\n {8,}.*)*)', jobs) + re.findall(r'(?m)^ {8}uses: (\S+)$()', jobs)
+        loose = [u for u, _ in uses if not re.search(r'@[0-9a-f]{40}$', u)]
+        expect(not loose, '%s: an action that is not pinned: %s' % (f, loose))
+        for u, more in uses:
+            if u.startswith('actions/checkout@'):
+                expect('persist-credentials: false' in more, f + ': a checkout keeps its token')
+
+
+# ---------------------------------------------------------------- a reference that is not there
+@case
+def oom_reference(at):
+    """oom-sweep.sh: the fault-free decode must equal every line of an md5 file that says something (TIDY-7)."""
+    t = Tree(at, 'scripts/oom-sweep.sh')
+    # a harness of two allocations and three units, the second without an output
+    t.write('build/drishti-conformance', '''#!/bin/sh
+k=$(cat build/conformance-input.oom)
+echo "oom: fail-at $k allocations 2"
+printf a > build/conformance-out-1.yuv
+if [ "$k" = 0 ]; then printf b > build/conformance-out-3.yuv; else echo "frame 2 DECODE-FAILED err=9"; exit 1; fi
+''')
+    os.chmod(t.path('build/drishti-conformance'), 0o755)
+    t.write('s.ivf', 'x')
+    a, b = '0cc175b9c0f1b6a831c399e269772661', '92eb5ffee6ae2fec3ad71c777531578f'   # md5 of 'a' and 'b'
+    sweep = ('bash', 'scripts/oom-sweep.sh', 'sweep', 's', 's.ivf', 'full', '')
+    for text in ('%s\n-\n%s\n' % (a, b), '%s\n-\n%s' % (a, b)):
+        t.write('s.md5', text)
+        expect('N=2 runs=2 OOM=2' in t.green(*sweep, 's.md5'), 'the sound sweep says something else')
+    for text in ('', '-\n', a + '\n', '%s\n-\n' % a, '%s\n-\n%s\n' % (a, a), '%s\n%s\n%s\n' % (a, b, b),
+                 '%s\n-\n%s\n%s\n' % (a, b, a)):
+        t.write('s.md5', text)
+        t.red('BASELINE-MISMATCH', *sweep, 's.md5')
+    t.write('s.md5', '%s\n-\n%s\n' % (a, b))
+    t.red('BASELINE-MISMATCH', *sweep, 'no-such.md5')
+    t.edit('build/drishti-conformance', 'allocations 2', 'allocations 0')   # no allocation to fail: nothing was tried
+    t.red('N=0 runs=0', *sweep, 's.md5')
+
+
+# ---------------------------------------------------------------- a table and the script that makes it
+@case
+def jvt_manifest_header(at):
+    """tests/h264/jvt.tsv opens with the lines its generator prints (TIDY-14)."""
+    t = Tree(at, 'scripts', 'tests/h264/jvt.tsv')
+    os.makedirs(t.path('zips'))
+    make = ('python3', '-I', 'scripts/h264-jvt-manifest.py', 'zips', '/dev/null')
+    printed = [line for line in t.red('NOT WHOLE: 0 zips', *make).splitlines() if line.startswith('#')]
+    head = [line for line in t.read('tests/h264/jvt.tsv').splitlines() if line.startswith('#')]
+    expect(printed == head, 'the generator prints %s' % [line for line in printed if line not in head])
+    # a zip it cannot tell the stream of is left out, and that is no success
+    with zipfile.ZipFile(t.path('zips', 'two.zip'), 'w') as z:
+        z.writestr('a.264', 'x')
+        z.writestr('b.264', 'x')
+    t.red('left out: two', *make)
+
+
+# ---------------------------------------------------------------- what cannot be made again
+@case
+def clean_spares_the_caches(at):
+    """make clean deletes what the build makes again, and leaves the vectors, the standards and what a person put in
+    build/; distclean deletes it all, but not what a link in it points to (TIDY-6)."""
+    t = Tree(at, 'Makefile')
+    kept = ['vectors/v.ivf', 'vectors/invalid/i.ivf', 'h264-vectors/v.zip', 'h264-spec/h264-202606.txt', 'spec-dl/a.md',
+            'fuzz/found-1.ivf', 'departures/cache.json', 'h264-review-093/tool.py', 'notes.log']
+    made = ['drishti-smoke', 'drishti-h264-enc', 'conformance/src.yuv', 'conformance/par/c1/x', 'conformance-input.ivf',
+            'conformance-out-1.yuv', 'h264-conformance/decode/x', 'h264-bd/1/x', 'h264-bench/x', 'h264-benchdecode/x',
+            'bench/x', 'oom/sites.txt', 'enc-out.ivf', 'h264-out.yuv', 'h264-enc.264', 'tools-test.x/y']
+    for p in kept + made:
+        t.write(os.path.join('build', p), '')
+    t.write('elsewhere/v.zip', '')
+    os.symlink('../elsewhere', t.path('build', 'link'))
+    t.green('make', 'clean')
+    lost = [p for p in kept if not os.path.exists(t.path('build', p))]
+    left = [p for p in made if os.path.exists(t.path('build', p))]
+    expect(not lost and not left, 'clean deleted %s and left %s' % (lost, left))
+    t.green('make', 'distclean')
+    expect(not os.path.exists(t.path('build')) and os.path.exists(t.path('elsewhere', 'v.zip')), 'distclean')
+
+
+@case
+def spec_text_pinned(at):
+    """h264-spec-text.py: a text that is not the pinned one is not used, nor made of another PDF; the gate's cases that
+    read it are skipped without it, and fail on another (TIDY-6)."""
+    t = Tree(at, 'scripts/h264-spec-text.py', 'scripts/conformance-h264.py', 'tests/h264/jvt.tsv')
+    make = ('python3', '-I', 'scripts/h264-spec-text.py')
+    t.red('https://www.itu.int/rec/T-REC-H.264', *make)
+    t.write('build/h264-spec/h264-202606.pdf', 'no pdf')
+    t.red('another edition', *make)
+    g = load('conformance-h264.py')
+    g.ROOT = at
+    case = ('p-x', 'BA1_Sony_D', 0, 0, 0, 40)
+    got = g.port_case(*case)
+    expect(got[2] == 'SKIPPED' and 'scripts/h264-spec-text.py' in got[3], 'without the text: %s' % (got,))
+    t.write('build/h264-spec/h264-202606.txt', 'half of it')
+    expect(g.port_case(*case)[2] == 'REGRESSED', 'with another text: %s' % (g.port_case(*case),))
+    expect(g.rate_port_case('r-x')[2] == 'REGRESSED', 'with another text: %s' % (g.rate_port_case('r-x'),))
+    t.red('another edition', *make)
+
+
+# ---------------------------------------------------------------- a run that did nothing
+@case
+def suites_assert(at):
+    """`cyrius test` passes a program that exits 0 and never calls assert_summary(), and one of skips alone: no suite
+    and no fuzz harness here is either. (One that calls it must have asserted something.)"""
+    suites = [f for f in sorted(os.listdir(os.path.join(ROOT, 'tests'))) if f.endswith(('.tcyr', '.fcyr'))]
+    expect(len(suites) > 50, 'tests/ holds %d suites' % len(suites))
+    for f in suites:
+        with open(os.path.join(ROOT, 'tests', f), encoding='utf-8') as s:
+            code = re.sub(r'#.*', '', s.read())
+        expect('assert_summary();' in code, 'tests/%s does not call assert_summary()' % f)
+        expect('assert_skip(' not in code, 'tests/%s skips' % f)
+
+
+@case
+def fuzz_campaign(at):
+    """fuzz-campaign.sh: a worker that ends cleanly and decoded other than the mutants it was told to."""
+    t = Tree(at, 'scripts/fuzz-campaign.sh')
+    os.makedirs(t.path('tests'))
+    t.stub('cyrius', 'cp harness.sh "$3"; chmod +x "$3"\n')
+    run = ('bash', 'scripts/fuzz-campaign.sh', '2', '30')
+    t.write('harness.sh', '#!/bin/sh\nread seed n save < fuzz.cfg; echo "corpus fuzz: $n mutants, 5 mutations"\n')
+    t.green(*run)
+    for body in ('', 'echo "corpus fuzz: 3 mutants, 5 mutations"', 'echo "corpus fuzz: 0 mutants"'):
+        t.write('harness.sh', '#!/bin/sh\n%s\n' % body)
+        t.red('0 of 2 workers ended cleanly', *run)
+    t.write('harness.sh', '#!/bin/sh\necho "FZBAD x"; echo "corpus fuzz: 30 mutants"\n')
+    t.red('FOUND', *run)
+
+
+# ---------------------------------------------------------------- a decoder that fails
+def load(name):
+    spec = importlib.util.spec_from_file_location('tested', os.path.join(ROOT, 'scripts', name))
+    mod = sys.modules['tested'] = importlib.util.module_from_spec(spec)   # (named, or its worker processes cannot be)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# a server that takes its time: the file of the URL's last part, from ./server, in four pieces; each call is in ./asked
+SLOW_CURL = '''while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; http*) url=$1 ;; esac; shift; done
+echo "$url" >> asked
+from="server/${url##*/}"
+[ -f "$from" ] || exit 22
+n=$(wc -c < "$from"); b=$((n / 4 + 1))
+: > "$out"
+for k in 0 1 2 3; do tail -c +$((k * b + 1)) "$from" | head -c $b >> "$out"; sleep 0.1; done
+'''
+
+
+@case
+def one_download_h264(at):
+    """conformance-h264.py: processes that want one zip at once download it once, and what an interrupted download left
+    goes; a cache that has it is not written to (TIDY-2)."""
+    t = Tree(at, 'scripts/conformance-h264.py', 'tests/h264/jvt.tsv')
+    t.stub('curl', SLOW_CURL)
+    t.write('server/v.zip', 'the zip' * 1000)
+    t.write('ask.py', '''
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('gate', 'scripts/conformance-h264.py')
+g = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+g.VDIR = 'cache'
+print(g.fetch(g.Vector(['v', sys.argv[1], sys.argv[2], '', '', '', '16', '16', 'all'])))
+''')
+    digest = hashlib.sha256(b'the zip' * 1000).hexdigest()
+    t.write('cache/v.zip.part', 'x')
+    t.write('cache/v.zip.part.1', 'x')
+    ask = 'python3 -I ask.py AVCv1 %s' % digest
+    out = t.green('sh', '-c', '%s & %s & %s & wait' % (ask, ask, ask))
+    expect(out.count("('cache/v.zip', None)") == 3, 'three asked, and got: ' + out)
+    expect(len(t.read('asked').split()) == 1, 'it was downloaded %d times' % len(t.read('asked').split()))
+    expect(sorted(os.listdir(t.path('cache'))) == ['.locks', 'v.zip'], 'left: %s' % os.listdir(t.path('cache')))
+    shutil.rmtree(t.path('cache', '.locks'))
+    t.green('sh', '-c', ask)
+    expect(os.listdir(t.path('cache')) == ['v.zip'], 'a cache that had the file was written to')
+    # damaged where it lies: fetched anew; not what is pinned, twice: said, and not kept; no folder named: the first
+    # that has it; not there: skipped
+    t.write('cache/v.zip', 'the zit')
+    expect("('cache/v.zip', None)" in t.green('sh', '-c', ask), 'a damaged zip in the cache')
+    out = t.green('python3', '-I', 'ask.py', 'AVCv1', '0' * 64)
+    expect("(None, 'bad: " in out, 'other bytes than the pinned: ' + out)
+    expect(not os.path.exists(t.path('cache', 'v.zip')), 'other bytes than the pinned were kept')
+    t.write('asked', '')
+    t.green('python3', '-I', 'ask.py', '?', digest)
+    expect(t.read('asked').endswith('/AVCv1/v.zip\n'), 'it asked for ' + t.read('asked'))
+    os.remove(t.path('cache', 'v.zip'))
+    os.remove(t.path('server', 'v.zip'))
+    expect("(None, 'skip: " in t.green('sh', '-c', ask), 'a zip that cannot be had')
+
+
+@case
+def one_download_av1(at):
+    """conformance.sh: the same of a published vector, its md5 file and an invalid stream (TIDY-2)."""
+    t = Tree(at, 'scripts/conformance.sh')
+    t.stub('curl', SLOW_CURL)
+    fns = re.findall(r'^(?:have|fetch_\w+)\(\) \{(?:.*\}(?:[ ]+#.*)?$|[^\n]*\n(?:.*\n)*?\})',
+                     t.read('scripts/conformance.sh'), re.M)
+    t.write('fetch.sh', 'set -u; VDIR=cache; AOM_BASE=http://x\n%s\n' % '\n'.join(fns))
+    t.write('server/v.ivf', 'the vector' * 1000)
+    t.write('server/v.ivf.md5', 'its md5')
+    t.write('cache/v.ivf.part', 'x')
+    t.write('cache/v.ivf.md5.part.1', 'x')
+    ask = '( . ./fetch.sh; %s && echo got )'
+    for want in ('fetch_vec v', 'fetch_invalid v.ivf'):
+        out = t.green('bash', '-c', ' & '.join([ask % want] * 3) + ' & wait')
+        expect(out == 'got\n' * 3, 'three asked for %s, and got: %s' % (want, out))
+    asked = t.read('asked').split()
+    expect(asked == ['http://x/v.ivf', 'http://x/v.ivf.md5', 'http://x/v.ivf'], 'they were downloaded so: %s' % asked)
+    expect(sorted(os.listdir(t.path('cache'))) == ['.locks', 'invalid', 'v.ivf', 'v.ivf.md5'],
+           'left: %s' % os.listdir(t.path('cache')))
+    for p in ('cache/v.ivf', 'cache/invalid/v.ivf'):
+        expect(t.read(p) == t.read('server/v.ivf'), p + ' is not what the server has')
+    os.remove(t.path('server', 'v.ivf.md5'))
+    os.remove(t.path('cache', 'v.ivf.md5'))
+    expect(t.run('bash', '-c', ask % 'fetch_vec v')[0] != 0, 'a vector without its md5 file was called available')
+
+
+@case
+def gate_av1_judges(at):
+    """conformance.sh: a program that crashes once its frames are written, a reference that says less than the stream or
+    nothing, a filter that matches no case, a run whose every case was skipped: none of them is a pass; and the steps it
+    has are the ones it is held to."""
+    t = Tree(at, 'scripts/conformance.sh', 'scripts/oom-sweep.sh', 'tests/repro')
+    t.stub('cyrius', 'mkdir -p build; cp harness.sh "$3"; chmod +x "$3"\n')
+    for tool in ('aomenc', 'aomdec', 'curl', 'ffmpeg'):
+        t.stub(tool, 'exit 1\n')
+    harness = '''#!/bin/sh
+for k in 1 2 3; do echo "frame $k decoded"; printf $k > build/conformance-out-$k.yuv; done
+'''
+    t.write('harness.sh', harness)
+    lines = [hashlib.md5(b'%d' % k).hexdigest() for k in (1, 2, 3)]
+    md5 = 'tests/repro/lst-256x256.md5'
+    t.write(md5, '\n'.join(lines) + '\n')
+    gate = ('bash', 'scripts/conformance.sh')
+    for jobs in ('1', '2'):
+        one = {'CONFORMANCE_ONLY': 'repro_lst lst-256x256', 'CONFORMANCE_JOBS': jobs}
+        t.write('harness.sh', harness)
+        t.write(md5, '\n'.join(lines) + '\n')
+        expect('matched=3 ' in t.green(*gate, env=one), 'the sound case')
+        t.write('harness.sh', harness + 'kill -SEGV $$\n')
+        t.red('a crash', *gate, env=one)
+        t.write('harness.sh', harness)
+        t.write(md5, '\n'.join(lines[:2]) + '\n')
+        t.red('3 units, 2 lines of md5s', *gate, env=one)
+        t.write('harness.sh', '#!/bin/sh\n')
+        t.write(md5, '')
+        t.red('it judged nothing', *gate, env=one)
+        t.red('matches no case', *gate, env=dict(one, CONFORMANCE_ONLY='no such case'))
+        one.update(CONFORMANCE_ONLY='size-16x16$', CONFORMANCE_ALLOW_SKIP='1')
+        out = t.red('nothing was judged', *gate, env=one)
+        expect('skipped=1 ' in out, 'a vector that cannot be had was not skipped')
+    # (a full disk: a case's counts, which the parallel run adds up from files, cannot be written)
+    t.edit('scripts/conformance.sh', '> "$CONF_OUT/$CONF_K.cnt"', '> /dev/full')
+    t.red('its counts are lost', *gate, env={'CONFORMANCE_ONLY': 'repro_lst lst-256x256', 'CONFORMANCE_JOBS': '2'})
+    steps = t.green(*gate, env={'CONFORMANCE_LIST': '1'}).splitlines()
+    steps = [line for line in steps if not line.startswith(('---', '===', 'conformance:'))]
+    pin = re.search(r'^CONF_STEPS=(\d+)$', t.read('scripts/conformance.sh'), re.M)
+    expect(len(steps) == int(pin[1]), 'a run has %d steps, CONF_STEPS says %s' % (len(steps), pin[1]))
+    expect(len(set(steps)) == len(steps), 'a step runs twice')
+
+
+@case
+def gate_h264_counts(at):
+    """conformance-h264.py: a whole section has its known cases, each once, a skip among them or not; a partial run says
+    that it is one; H264_CONF_MEMORY misspelled is refused."""
+    def run(verdict, allow=False, only=''):
+        g = load('conformance-h264.py')
+        g.WORK, g.PROG, g.ENC_PROG = at, os.path.join(at, 'prog'), os.path.join(at, 'enc')
+        g.SECTIONS, g.JOBS, g.ALLOW_SKIP, g.ONLY = {'decode'}, 2, allow, re.compile(only)
+        g.subprocess = types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(returncode=0))
+        names = [v.name for v in g.load_manifest()]
+        g.CASES['decode'] = len(names)
+        g.jvt_case = lambda v, sec: verdict(names.index(v.name), v.name)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = g.main()
+        return rc, out.getvalue()
+    sound = lambda k, name: ('decode', name, 'MATCHED', '')
+    rc, out = run(sound)
+    expect(rc == 0 and ' 0 REGRESSED, 0 skipped (sections decode alone)' in out, 'the sound run: ' + out[-300:])
+    rc, out = run(lambda k, name: sound(k, name) if k < 3 else None, only='x')
+    expect(rc == 0 and '3 matched' in out and 'H264_CONF_ONLY=x alone' in out, 'a filtered run: ' + out[-300:])
+    skip = lambda k, name: ('decode', name, 'SKIPPED', '') if k == 0 else sound(k, name)
+    expect(run(skip)[0] == 2 and run(skip, True)[0] == 0, 'a skip')
+    for what, verdict in (('a case lost', lambda k, name: sound(k, name) if k else None),
+                          ('a case lost beside a skip', lambda k, name: skip(k, name) if k != 5 else None),
+                          ('one case twice, another never', lambda k, name: sound(k, name if k else 'BA1_Sony_D'))):
+        expect(run(verdict, True)[0] == 1, what + ' passes')
+    expect(run(lambda k, name: ('decode', name, 'SKIPPED', ''), True)[0] == 2, 'a run of skips alone passes')
+    t = Tree(at, 'scripts/conformance-h264.py', 'tests/h264/jvt.tsv')
+    t.red('H264_CONF_MEMORY is all or nothing', 'python3', '-I', 'scripts/conformance-h264.py',
+          env={'H264_CONF_MEMORY': 'ALL'})
+
+
+@case
+def gate_without_ffmpeg(at):
+    """conformance-h264.py: with no ffmpeg an fftrace case is skipped, and a refs case once drishti's events are the
+    port's: one that differs from the port is a regression all the same (TIDY-4). With it, a driver that crashes is."""
+    g = load('conformance-h264.py')
+    g.WORK = at
+    g.shutil = types.SimpleNamespace(which=lambda tool: None, rmtree=shutil.rmtree)
+    zipped = os.path.join(at, 'v.zip')
+    with zipfile.ZipFile(zipped, 'w') as z:
+        z.writestr('v.264', b'\0\0\1\x67')
+    v = g.Vector(['v', 'AVCv1', '', 'v.264', '-', '-', '16', '16', 'all', 'in'])
+    g.fetch = lambda v: (zipped, None)
+    g.run_drishti = lambda wd, stream, trace: (types.SimpleNamespace(returncode=0, stdout=''), None)
+    g.ours_elements = lambda trace: [('profile_idc', 66)]
+    g.unparsed = lambda v, trace: None
+    port = [('refs', (0,), ()), ('list0', ('s0',))]
+    g.port_ref_events = lambda trace: port
+    g.ours_ref_events = lambda trace: port
+    expect(g.jvt_case(v, 'fftrace')[2:] == ('SKIPPED', 'no ffmpeg'), 'fftrace: %s' % (g.jvt_case(v, 'fftrace'),))
+    expect(g.jvt_case(v, 'refs')[2] == 'SKIPPED', 'refs: %s' % (g.jvt_case(v, 'refs'),))
+    g.ours_ref_events = lambda trace: port[:1]
+    expect(g.jvt_case(v, 'refs')[2] == 'REGRESSED', 'refs, drishti not as the port: %s' % (g.jvt_case(v, 'refs'),))
+    # with it: the headers alike, and the driver crashed once it had written them
+    g.shutil.which = lambda tool: tool
+    g.subprocess = types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(stderr=''), DEVNULL=0)
+    g.ff_trace_elements = g.ours_elements
+
+    def driver(rc):
+        def run(wd, stream, trace):
+            os.makedirs(os.path.join(wd, 'build'), exist_ok=True)
+            open(os.path.join(wd, 'build', 'h264-trace.txt'), 'w').close()
+            return types.SimpleNamespace(returncode=rc, stdout=''), None
+        g.run_drishti = run
+        return g.jvt_case(v, 'fftrace')
+    expect(driver(0)[2] == 'MATCHED', 'fftrace: %s' % (driver(0),))
+    expect(driver(-11)[2] == 'REGRESSED', 'fftrace, the driver crashed: %s' % (driver(-11),))
+
+
+@case
+def bench_vector_lost(at):
+    """bench.py: a published vector drishti does not decode is a failure that names it, one another decoder refuses is
+    left out and named with it, and a cache of fewer vectors than there are is no corpus (TIDY-13)."""
+    vecs = ['/v/%03d.ivf' % k for k in range(242)]
+
+    def told(lost, vecs=vecs):
+        b = load('bench.py')
+        b.time_decoders = lambda ivf, name, repeat: (
+            {k: None if lost.get(name) == k else 1.0 for k in ('drishti', 'dav1d', 'aomdec')}, 2)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            used = b.bench_corpus(vecs)[0]
+        return b.failures, out.getvalue(), used
+    bad, out, used = told({})
+    expect(not bad and used == 242 and 'not counted' not in out, 'the sound corpus: %s' % bad)
+    bad, out, used = told({'007': 'drishti'})
+    expect(len(bad) == 1 and '007: drishti did not decode it' in bad[0], 'drishti lost a vector: %s' % bad)
+    bad, out, used = told({'007': 'dav1d'})
+    expect(not bad and used == 241 and '007 (dav1d)' in out, 'dav1d refused one: %s, %s' % (bad, out))
+    bad, out, used = told({}, vecs[:200])
+    expect(len(bad) == 1 and '200 vectors' in bad[0], 'a cache of 200 vectors: %s' % bad)
+    bad, out, used = told({}, [])
+    expect(len(bad) == 2, 'an empty cache: %s' % bad)
+
+
+def main():
+    only = re.compile(sys.argv[1] if len(sys.argv) > 1 else '')
+    todo = [c for c in CASES if only.search(c.__name__)]
+    if not todo:
+        print('tools-test: no case matches %s' % only.pattern)
+        return 1
+    os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
+    bad = 0
+    for c in todo:
+        with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build'), prefix='tools-test.') as at:
+            try:
+                c(at)
+                print('  %-28s ok' % c.__name__)
+            except AssertionError as ex:
+                bad += 1
+                print('  %-28s FAILED: %s' % (c.__name__, ex))
+            except Exception:   # noqa: BLE001 — a case that breaks is a case that did not hold
+                bad += 1
+                print('  %-28s FAILED:\n%s' % (c.__name__, traceback.format_exc()))
+    print('tools-test: %d of %d cases held' % (len(todo) - bad, len(todo)))
+    return 1 if bad else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

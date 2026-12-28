@@ -3,7 +3,7 @@
 and the residual block syntax transcribed from it, never from drishti's Cyrius.
 
 Source: ITU-T Rec. H.264 (V16) (06/2026), as text in build/h264-spec/h264-202606.txt
-(the PDF from itu.int, extracted with PyMuPDF; gitignored, required here):
+(scripts/h264-spec-text.py makes it from the PDF; gitignored, required here):
   Table 7-11   macroblock types for I slices
   Table 9-4(a) coded_block_pattern from codeNum, ChromaArrayType 1 or 2 (me(v), 9.1.2)
   Table 9-5    coeff_token -> TotalCoeff, TrailingOnes, six columns by nC (9.2.1)
@@ -80,7 +80,7 @@ SPEC = os.path.join(ROOT, 'build', 'h264-spec', 'h264-202606.txt')
 # ---------------------------------------------------------------------------
 def spec_lines():
     if not os.path.exists(SPEC):
-        sys.exit('h264_cavlc_ref: %s is required (the H.264 PDF as text; see docs/sources.md)' % SPEC)
+        sys.exit('h264_cavlc_ref: %s is required (scripts/h264-spec-text.py makes it from the PDF)' % SPEC)
     return open(SPEC, encoding='utf-8').read().split('\n')
 
 

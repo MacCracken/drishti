@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """H.264 CABAC (ITU-T H.264 clause 9.3), spec-literal, for drishti's known answers.
 
-Every table is read from the spec's own text (build/h264-spec/h264-202606.txt, extracted from the PDF):
+Every table is read from the spec's own text (build/h264-spec/h264-202606.txt, scripts/h264-spec-text.py):
   Tables 9-12 .. 9-33   m and n of every context variable (9.3.1.1), per initialisation type: I (and SI) slices,
                         cabac_init_idc 0, 1, 2
   Table 9-36            the bin strings of mb_type in I slices (9.3.2.5)

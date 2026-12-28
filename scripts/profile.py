@@ -13,7 +13,7 @@ Build the program with its map first:   CYRIUS_SYMS=build/x.syms cyrius build pr
 Prints, over every sample: SELF (the function the program was in) and TOTAL (the function anywhere on the stack,
 counted once a sample), each as a share of all samples; with --callers FN, who called FN in the samples it was in.
 A function's first instruction (before its push) is charged to the function, its caller not yet on the chain; that
-is one instruction in thousands. The program's own exit code is returned.
+is one instruction in thousands. The program's own exit code is returned, or 1 for a program too short to be sampled.
 """
 import bisect
 import ctypes
@@ -144,7 +144,7 @@ def main(argv):
     rc = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
     print('profile: %d samples over %.1f s, exit %d' % (samples, wall, rc))
     if samples == 0:
-        return rc
+        return rc or 1   # (over before the first sample: nothing was measured)
     print('%-7s %-7s %s' % ('self%', 'total%', 'function (by self)'))
     for f, n in sorted(self_n.items(), key=lambda kv: -kv[1])[:top]:
         print('%6.2f  %6.2f  %s' % (100.0 * n / samples, 100.0 * total_n.get(f, 0) / samples, f))
