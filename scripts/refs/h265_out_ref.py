@@ -33,7 +33,8 @@ def load(name, *path):
 data = load('h265_data_ref', 'scripts', 'refs', 'h265_data_ref.py')
 pics = load('h265_pic_ref', 'scripts', 'refs', 'h265_pic_ref.py')
 ps = pics.ps
-TRAIL_N, TRAIL_R, BLA_W_LP, IDR_W_RADL, IDR_N_LP, CRA, EOS = 0, 1, 16, 19, 20, 21, 36
+TRAIL_N, TRAIL_R, RADL_N, RADL_R, RASL_N, RASL_R = 0, 1, 6, 7, 8, 9
+BLA_W_LP, IDR_W_RADL, IDR_N_LP, CRA, EOS = 16, 19, 20, 21, 36
 
 
 class Buffer:
@@ -90,20 +91,31 @@ def draw_order(r):
     """[(NAL unit type, PicOrderCntVal, pic_output_flag, no_output_of_prior_pics_flag, the order counts kept for reference)],
     None an end of sequence unit; and an SPS's numbers"""
     size = r.randint(1, 6)
-    sps = dict(dpb=size, reorder=r.randint(0, size - 1), latency_plus1=r.choice((0, 0, 1, 2, 3, 5)), bits=r.randint(4, 6))
+    sps = dict(dpb=size, reorder=r.randint(0, size - 1), latency_plus1=r.choice((0, 0, 1, 2, 3, 5)), bits=r.randint(4, 6), below=[])
+    for _ in range(r.choice((0, 0, 1, 2))):   # sub-layers below the highest, whose numbers do not count
+        d = r.randint(1, size)
+        size = min(size, d)
+        sps['below'].insert(0, (d, r.randint(0, min(d - 1, sps['below'][0][1] if sps['below'] else sps['reorder'])), r.choice((0, 1, 4))))
+    size = sps['dpb']
     out, hidden = [], r.random() < 0.3
     for k in range(r.randint(2, 5)):
         kind = r.choice((IDR_W_RADL, IDR_N_LP, CRA, CRA, BLA_W_LP))
         if k and (kind == CRA and r.random() < 0.6 or r.random() < 0.2):
             out.append(None)
-        poc = 0 if kind in (IDR_W_RADL, IDR_N_LP) else r.randint(0, 9)
+        lead = r.choice((0, 1, 2)) if kind in (CRA, BLA_W_LP) and r.random() < 0.6 else 0
+        poc = 0 if kind in (IDR_W_RADL, IDR_N_LP) else r.randint(lead, 9)
         first = k == 0 or kind != CRA or out[-1] is None
         if not first:   # (a CRA picture inside a sequence goes on with its order counts)
-            poc = max(p[1] for p in out if p) + r.randint(1, 3)
-            here = [p for p in out if p][-1:]
+            poc = max(p[1] for p in out if p) + lead + r.randint(1, 3)
         out.append((kind, poc, 1, int(k > 0 and r.random() < 0.3), []))
         marked = [poc]
         last = poc
+        rasl = r.random() < 0.7
+        for q in range(lead):   # leading pictures, shown before it: RASL ones are not decoded where it begins a sequence
+            kept = [p for p in marked if r.random() < 0.8][-(size - 1):] if size > 1 else []
+            out.append((r.choice((RASL_N, RASL_R) if rasl else (RADL_N, RADL_R)), last - lead + q, 1, 0, kept))
+            marked = kept + ([] if rasl and first else [last - lead + q])
+        marked = [p for p in marked if p == last]   # (8.3.2: what follows the IRAP picture both ways keeps none from before it)
         for _ in range(r.randint(0, 5)):
             group = list(range(last + 1, last + 1 + r.randint(1, 4)))
             last = group[-1]
@@ -121,7 +133,7 @@ def played(sps, order):
     it is out already, as in a stream whose SPS tells the truth). A picture is whole when the unit behind it comes, so what
     C.5.2.3 outputs then is that one's."""
     b, said, sequence, seen, right = Buffer(), [], -1, 0, True
-    fresh, before = True, 0   # before: the order count of prevTid0Pic
+    fresh, skips, before = True, True, 0   # before: the order count of prevTid0Pic
     done = lambda: None   # C.5.2.3 for the picture before
     for n, unit in enumerate(order + [None]):
         done()
@@ -131,6 +143,12 @@ def played(sps, order):
         else:
             kind, poc, output, no_prior, kept = unit
             no_rasl = 16 <= kind <= 23 and (kind != CRA or fresh)
+            if 16 <= kind <= 23:
+                skips = no_rasl
+            elif kind in (RASL_N, RASL_R) and skips:   # 8.1.3: neither decoded nor output
+                said.append(b.out[seen:])
+                seen = len(b.out)
+                continue
             sequence += no_rasl
             fresh = False
             most = 1 << sps['bits']   # 8.3.1: that the count is what a decoder makes of its lowest bits
@@ -140,7 +158,7 @@ def played(sps, order):
             elif poc % most > before % most and poc % most - before % most > most // 2:
                 msb -= most
             right = right and poc == (0 if no_rasl else msb) + poc % most
-            before = before if kind == TRAIL_N else poc
+            before = before if kind in (TRAIL_N, RADL_N, RADL_R, RASL_N, RASL_R) else poc
             right = right and not any(p['name'][0] == sequence and p['poc'] > poc for p in b.out)
             b.before(sps, kind, no_rasl, no_prior, kept)
             right = right and not any(p['name'][0] == sequence and p['poc'] > poc for p in b.out)
@@ -164,22 +182,34 @@ def coded(r, tables, sps, order):
 
     def sets():
         v, s, p = data.Set(), data.Set(), data.Set()
-        v.u(4, 'id', 0), v.u(2, 'base_layer', 3), v.u(6, 'layers', 0), v.u(3, 'sub_layers', 0), v.u(1, 'nesting', 1), v.u(16, 'reserved', 0xFFFF)
-        data.ptl(v)
-        v.u(1, 'ordering', 1), v.ue('dpb', 0), v.ue('reorder', 0), v.ue('latency', 0)
+        layers = sps['below'] + [(sps['dpb'], sps['reorder'], sps['latency_plus1'])]
+
+        def levels(s):   # profile_tier_level( ), nothing said of the sub-layers; then their picture buffers
+            data.ptl(s)
+            if len(layers) > 1:
+                s.u(16, 'sub_layer flags', 0)
+
+        def buffers(s):
+            s.u(1, 'ordering', 1)
+            for d, reorder, latency in layers:
+                s.ue('dpb', d - 1), s.ue('reorder', reorder), s.ue('latency', latency)
+        v.u(4, 'id', 0), v.u(2, 'base_layer', 3), v.u(6, 'layers', 0), v.u(3, 'sub_layers', len(layers) - 1), v.u(1, 'nesting', 1)
+        v.u(16, 'reserved', 0xFFFF)
+        levels(v)
+        buffers(v)
         v.u(6, 'max_layer_id', 0), v.ue('layer_sets', 0)
         timing(v, 'vps', clock[0])
         if clock[0][0]:
             v.ue('vps_num_hrd_parameters', 0)
         v.u(1, 'extension', 0)
-        s.u(4, 'vps', 0), s.u(3, 'sub_layers', 0), s.u(1, 'nesting', 1)
-        data.ptl(s)
+        s.u(4, 'vps', 0), s.u(3, 'sub_layers', len(layers) - 1), s.u(1, 'nesting', 1)
+        levels(s)
         s.ue('id', 0), s.ue('chroma_format_idc', 1), s.ue('pic_width_in_luma_samples', 16), s.ue('pic_height_in_luma_samples', 16)
         if s.u(1, 'conformance_window_flag', int(r.random() < 0.5)):
             for name in 'left right top bottom'.split():
                 s.ue(name, r.randint(0, 3))
         s.ue('bit_depth_luma_minus8', 0), s.ue('bit_depth_chroma_minus8', 0), s.ue('log2_max_pic_order_cnt_lsb_minus4', sps['bits'] - 4)
-        s.u(1, 'ordering', 1), s.ue('dpb', sps['dpb'] - 1), s.ue('reorder', sps['reorder']), s.ue('latency', sps['latency_plus1'])
+        buffers(s)
         for name, value in (('log2_min_luma_coding_block_size_minus3', 1), ('log2_diff_max_min_luma_coding_block_size', 0),
                             ('log2_min_luma_transform_block_size_minus2', 0), ('log2_diff_max_min_luma_transform_block_size', 2),
                             ('inter', 0), ('max_transform_hierarchy_depth_intra', 0)):

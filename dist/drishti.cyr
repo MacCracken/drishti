@@ -65365,8 +65365,8 @@ fn h265_sei_hash_read(br, size, out): i64 {
 # src/h265_slice.cyr (H265Act, H265Sh). Every symbol carries the h265_ prefix.
 #
 # HOW IT IS USED: h265_dpb_begin at a picture's first segment; of one that is decoded, h265_dpb_take for its frame, and
-# h265_dpb_finish once it is made (or h265_dpb_abandon); h265_dpb_output after each. Who wants the numbers alone calls
-# h265_dpb_begin alone.
+# h265_dpb_finish once it is made; h265_dpb_output after each. A picture that is not made in the end leaves the buffer
+# to h265_dpb_reset. Who wants the numbers alone calls h265_dpb_begin alone.
 #
 # OUTPUT (C.5.2): a picture waits in its slot from h265_dpb_finish until the "bumping" process outputs it, the smallest
 # order count first, when more wait than sps_max_num_reorder_pics, or one for longer than the SPS's latency, or the
@@ -65807,11 +65807,6 @@ fn h265_dpb_finish(d, output): i64 {
         store64(cur + H265PIC_LATENCY, 0);
     }
     while (h265_dpb_late(d) != 0) { h265_dpb_bump(d); }
-    return DR_OK;
-}
-# It is not to be: its slot is free.
-fn h265_dpb_abandon(d): i64 {
-    store64(h265_dpb_pic(d, load64(d + H265DPB_CUR)) + H265PIC_MARK, H265_MARK_NONE);
     return DR_OK;
 }
 
@@ -69022,7 +69017,6 @@ fn h265_dec_unit(d, nal, len, type, tid): i64 {
     if ((n > 0) && (load8(rb) > 127)) {
         e = h265_dec_finish(d);
         if (e != DR_OK) { return e; }
-        store64(d + H265DEC_LAST, 0);
     }
     return h265_dec_segment(d, rb, n, type, tid);
 }
@@ -69067,32 +69061,26 @@ fn h265_dec_begin(d, a, sh): i64 {
     if (load64(dpb + H265DPB_DROPPED) != 0) { return DR_OK; }
     var f = h265_dpb_take(dpb, a, &e);
     if (f != 0) { e = h265_recon_begin(load64(d + H265DEC_RC), a, f); }
-    if (e != DR_OK) {
-        h265_dpb_abandon(dpb);
-        return e;
-    }
+    if (e != DR_OK) { return e; }
     store64(d + H265DEC_ON, 1);
     return DR_OK;
 }
 
-# The picture being decoded, if there is one, is over: the filters, and its turn for output
+# The picture begun last is over, and no segment is one of it any more. If it was decoded: the filters, and its turn for
+# output.
 fn h265_dec_finish(d): i64 {
+    var sh = load64(d + H265DEC_LAST);
+    store64(d + H265DEC_LAST, 0);
     if (load64(d + H265DEC_ON) == 0) { return DR_OK; }
     store64(d + H265DEC_ON, 0);
     var dpb = load64(d + H265DEC_DPB);
     var sd = load64(d + H265DEC_SD);
     var rc = load64(d + H265DEC_RC);
-    var e = DR_OK;
-    if (load64(sd + H265SD_DONE) != load64(sd + H265SD_N)) { e = H265_ERR_MISSING_CTB; }
-    if (e == DR_OK) {
-        h265_deblock(rc);
-        e = h265_sao(rc);
-    }
-    if (e != DR_OK) {
-        h265_dpb_abandon(dpb);
-        return e;
-    }
-    return h265_dpb_finish(dpb, load64(load64(d + H265DEC_LAST) + H265SH_OUTPUT));
+    if (load64(sd + H265SD_DONE) != load64(sd + H265SD_N)) { return H265_ERR_MISSING_CTB; }
+    h265_deblock(rc);
+    var e = h265_sao(rc);
+    if (e != DR_OK) { return e; }
+    return h265_dpb_finish(dpb, load64(sh + H265SH_OUTPUT));
 }
 
 # The NAL units of a byte stream (Annex B), buf[ 0..len ), in order, until one leaves a picture ready or the buffer
@@ -69139,15 +69127,10 @@ fn h265_decoder_output_poc(d): i64 {
 # begins with an IRAP picture. After an error nothing more becomes ready. DR_OK or the decoder's error.
 fn h265_decoder_flush(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
+    if (load64(d + H265DEC_ERR) != DR_OK) { return load64(d + H265DEC_ERR); }
     var dpb = load64(d + H265DEC_DPB);
-    if (load64(d + H265DEC_ERR) != DR_OK) {
-        if (load64(d + H265DEC_ON) != 0) { h265_dpb_abandon(dpb); }
-        store64(d + H265DEC_ON, 0);
-        return load64(d + H265DEC_ERR);
-    }
     var e = h265_dec_finish(d);
     h265_dpb_end_of_sequence(dpb);
-    store64(d + H265DEC_LAST, 0);
     if (e != DR_OK) { return h265_dec_fail(d, e); }
     return h265_dpb_flush(dpb);
 }

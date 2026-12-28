@@ -31,8 +31,8 @@ they were.
   are decoded in, whose file is HM's. The streams of the later versions go through the streaming decoder as well.
 - `scripts/refs/h265_pic_ref.py`: a port of clause 8 for intra pictures, written from the standard's text; HM makes the
   same pictures in each state, 2,000 random ones and the first of each of 76 conformance streams.
-  `scripts/refs/h265_out_ref.py`: the same for C.5.2's output order, 600 random streams. The suites' known answers are theirs.
-- `tests/h265_dec.fcyr` fuzzes the decoder: 30,000 mutants of 156 small streams, their units changed, cut, dropped,
+  `scripts/refs/h265_out_ref.py`: the same for C.5.2's output order, 1,000 random streams. The suites' known answers are theirs.
+- `tests/h265_dec.fcyr` fuzzes the decoder: 30,000 mutants of 176 small streams, their units changed, cut, dropped,
   doubled or moved, with a guard behind every block of memory.
 
 ### Changed

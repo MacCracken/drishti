@@ -120,6 +120,7 @@ fn kat_order(seed, pictures, when, what, tick, scale): i64 {
     assert_eq(n, pictures, "as many pictures come out as the port says");
     assert_eq(w, when, "each behind the same unit, by its order count");
     assert_eq(x, what, "and with the samples it was made with");
+    assert_eq(h265_decoder_output_poc(D), 0, "no order count when none is out");
     assert_eq(h265_decoder_tick(D), tick, "the clock tick, of the SPS or the VPS");
     assert_eq(h265_decoder_time_scale(D), scale, "its time scale");
     T_Pictures = T_Pictures + n;
@@ -206,6 +207,20 @@ fn kat_picture(seed, constructed, deblocked, offset): i64 {
         push(1);
         push(2);
         assert_eq(push(4), H265_ERR_BAD_SLICE, "a segment whose picture never began");
+        h265_decoder_reset(D);
+        # nor is it one of a picture that is over: by a flush, or an end of sequence
+        k = 0;
+        while (k < U_N) { push(k); k = k + 1; }
+        h265_decoder_flush(D);
+        assert_neq(h265_decoder_output(D), 0, "the picture again");
+        assert_eq(push(4), H265_ERR_BAD_SLICE, "a segment behind the flush");
+        h265_decoder_reset(D);
+        k = 0;
+        while (k < U_N) { push(k); k = k + 1; }
+        var eos[8];   # bytes
+        store64(&eos, 0x0148);
+        assert_eq(h265_decoder_push(D, &eos, 2), DR_OK, "an end of sequence");
+        assert_eq(push(4), H265_ERR_BAD_SLICE, "a segment behind it");
         h265_decoder_reset(D);
     }
     return kept();
@@ -340,7 +355,8 @@ fn test_refusals(): i64 {
     assert_eq(h265_decoder_set_frame_size_limit(D, 0 - 1), DR_ERR_BOUNDS, "none below 0, the last stays");
     assert_eq(begin(), DR_OK, "and not more than 256");
     assert_eq(load64(D + H265DEC_LIMIT), 256, "which a reset leaves");
-    h265_decoder_set_frame_size_limit(D, 0);
+    assert_eq(h265_decoder_set_frame_size_limit(D, 0), DR_OK, "0 is no limit");
+    assert_eq(load64(D + H265DEC_LIMIT), 0, "again");
     return 0;
 }
 
@@ -385,6 +401,28 @@ fn test_units(): i64 {
     var used = 5;
     assert_eq(h265_decoder_push_annexb(D, u, 0 - 1, &used), DR_ERR_BOUNDS, "a buffer of less than nothing");
     assert_eq(used, 0, "of which nothing is used");
+    h265_decoder_reset(D);
+    assert_eq(h265_decoder_push_annexb(D, u, 0, &used), DR_OK, "an empty one");
+    assert_eq(used, 0, "is used up");
+    # a call ends behind the unit that leaves a picture ready: the second picture's, which ends the first
+    var buf = alloc(4096);
+    var n2 = 0;
+    var ends = 0;
+    var k = 0;
+    while (k < 6) {   # three sets, and the IDR picture three times
+        var j = F_First + k;
+        if (k > 2) { j = F_First + F_Len; }
+        store32(buf + n2, 0x01000000);
+        dr_copy(buf + n2 + 4, load64(U_At + (j * 8)), load64(U_Len + (j * 8)));
+        n2 = n2 + 4 + load64(U_Len + (j * 8));
+        if (k == 4) { ends = n2; }
+        k = k + 1;
+    }
+    assert_eq(h265_decoder_push_annexb(D, buf, n2, &used), DR_OK, "three pictures in a buffer");
+    assert_eq(used, ends, "as far as the first is ready");
+    assert_eq(drain(), 1, "which is there");
+    assert_eq(h265_decoder_push_annexb(D, buf + used, n2 - used, &used), DR_OK, "the rest of it");
+    assert_eq(drain(), 1, "the second");
     h265_decoder_reset(D);
     store64(u, 0x4040404040404040);
     e = h265_decoder_push_annexb(D, u, 8, &used);
@@ -491,7 +529,7 @@ fn main(): i64 {
     U_Len = alloc(65536);
     D = h265_decoder_new();
     assert_neq(D, 0, "a decoder");
-    assert_eq(orders_all(), 40, "the streams in another order");
+    assert_eq(orders_all(), 60, "the streams in another order");
     assert_eq(pictures_all(), 116, "the streams of a picture");
     test_joined();
     test_oom();
