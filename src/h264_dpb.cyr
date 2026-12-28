@@ -23,7 +23,8 @@
 # NOTE 2: an unintentional loss), a list modification or an mmco naming no
 # such picture (or a "non-existing" one), a P slice with no reference picture,
 # more reference frames than max_num_ref_frames, a DPB that bumping cannot
-# empty (every frame buffer a reference).
+# empty (every frame buffer a reference). So does a B slice whose lists depend
+# on two frames of one PicOrderCnt (h264_dpb_order_open).
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/frame.cyr (DrFrame, DrFramePool), src/h264_nal.cyr,
@@ -872,6 +873,8 @@ fn h264_dpb_finish(dpb, sh): i64 {
         if (bot < tmp) { tmp = bot; }
         top = top - tmp;
         bot = bot - tmp;
+        store64(dpb + 152, top);   # (h264_dpb_cur_poc's, for a stop at this picture sent again)
+        store64(dpb + 160, bot);
     }
     var poc = top;
     if (bot < poc) { poc = bot; }
@@ -1436,7 +1439,7 @@ fn h264_dpb_set_stop(dpb, kind, poc): i64 {
     return 0;
 }
 
-# PicOrderCnt of the picture being decoded (as h264_dpb_poc derived it).
+# PicOrderCnt of the picture being decoded (as h264_dpb_poc derived it), or of the one finished last.
 fn h264_dpb_cur_poc(dpb): i64 {
     var top = load64(dpb + 152);
     var bot = load64(dpb + 160);
@@ -1447,29 +1450,49 @@ fn h264_dpb_cur_poc(dpb): i64 {
 # The end of a decode that stopped before the stream did (a refusal or a failure). The pictures HELD, which C.4 has
 # output, are released first, with any WAITING one that precedes them. Then, a stop at an IDR picture or an mmco 5
 # releases every waiting picture (C.4.4 outputs them all first); a stop whose picture's order is unknown releases
-# none. Otherwise only a waiting picture W shown before the picture X the decode stopped at can be released, and W is
-# in its place only if no picture the decoder never reached comes before it. `sound` 1 releases only what is PROVEN in
-# place: such a picture U would follow every waiting picture and X, which may be the picture being decoded when a unit
-# after it failed, in decoding order and precede them in output order, which E.2.1 allows only while their count is at
-# most max_num_reorder_frames; so the smallest waiting picture is released while the waiting pictures and X number
-# more than that (and each released one leaves the count). `sound` 0 releases every waiting picture shown before X,
-# best effort: what the conformance gate judges, frame by frame against JM's output, to see the leading pictures of
-# streams drishti refuses part way (a picture out of its place there fails the case).
+# none; and one at a picture X only those shown before X.
+#
+# A picture of the store is shown before X when its PicOrderCnt is not above X's. Two pictures of a sequence never share
+# one (8.2.1), so a waiting picture of X's count is X's own, which its slice sent again has finished, and is not counted
+# as two; in a stream that breaks the clause it was decoded before X, and precedes it as h264_dpb_next_out has it.
+#
+# `sound` 1 releases only what is PROVEN in place. A waiting picture W is, if no picture the decoder never reached comes
+# before it: such a picture U would follow every picture WAITING or HELD and X, which may be the picture being decoded
+# when a unit after it failed, in decoding order and precede them in output order, which E.2.1 allows only while their
+# count is at most max_num_reorder_frames; so the smallest waiting picture is released while the pictures WAITING or
+# HELD and X number more than that (and each released one leaves the count). A HELD picture is proven as far as
+# max_dec_frame_buffering is true. One shown after X says that it is not: C.4 took it out too soon, so it stays, and is
+# no proof of a waiting one before it. One let out may still have a picture never reached before it.
+# `sound` 0 releases every HELD picture and every waiting one shown before X, best effort: what the conformance gate
+# judges, frame by frame against JM's output, to see the leading pictures of streams drishti refuses part way (a picture
+# out of its place there fails the case).
 fn h264_dpb_flush_stopped(dpb, sound): i64 {
     h264_dpb_release(dpb);
-    while (h264_dpb_count(dpb, H264_SLOT_HELD) > 0) { h264_dpb_ready(dpb, h264_dpb_next_out(dpb, 1)); }
     var kind = load64(dpb + 208);
+    var stop = load64(dpb + 216);
+    var held = 0;   # the HELD pictures to let out
+    var x = 1;   # X as a picture more than those of the store: 0 when it is one of them
+    var i = 0;
+    while (i < load64(dpb + 16)) {
+        var s = h264_dpb_slot(dpb, i);
+        var after = load64(s + 24) > stop;
+        if ((load64(s + 16) == H264_SLOT_HELD) && ((sound == 0) || (kind != 1) || (after == 0))) { held = held + 1; }
+        if ((load64(s + 16) == H264_SLOT_WAITING) && (load64(s + 24) == stop)) { x = 0; }
+        i = i + 1;
+    }
+    while (held > 0) {
+        var next = h264_dpb_next_out(dpb, 1);
+        if (load64(h264_dpb_slot(dpb, next) + 16) == H264_SLOT_HELD) { held = held - 1; }
+        h264_dpb_ready(dpb, next);
+    }
     if (kind == 2) { return h264_dpb_bump_all(dpb); }
     if (kind != 1) { return 0; }
-    var more = 1;
-    while (more != 0) {
-        more = 0;
-        var best = h264_dpb_next_out(dpb, 0);
-        var room = (h264_dpb_count(dpb, H264_SLOT_WAITING) + 1) > load64(dpb + 224);
-        if ((best >= 0) && (load64(h264_dpb_slot(dpb, best) + 24) < load64(dpb + 216)) && ((sound == 0) || room)) {
-            h264_dpb_ready(dpb, best);
-            more = 1;
-        }
+    var best = h264_dpb_next_out(dpb, 0);
+    while ((best >= 0) && (load64(h264_dpb_slot(dpb, best) + 24) <= stop)) {
+        var left = h264_dpb_count(dpb, H264_SLOT_WAITING) + h264_dpb_count(dpb, H264_SLOT_HELD);
+        if (sound && ((left + x) <= load64(dpb + 224))) { return 0; }
+        h264_dpb_ready(dpb, best);
+        best = h264_dpb_next_out(dpb, 0);
     }
     return 0;
 }

@@ -74,7 +74,7 @@
 #   +104: ended  — 1 once the last slice's picture is over whatever comes next: a flush, or an end of sequence / end of
 #                  stream unit (7.4.1.2.3). The next slice begins a picture even when its header repeats that one's. 2
 #                  after a unit that begins an access unit when no more of the picture follows (6 to 9): the next slice
-#                  begins a picture if it is at macroblock 0
+#                  begins a picture if it is at macroblock 0 and no redundant one
 #   +112: limit  — the most luma samples a coded picture may have (h264_decoder_set_frame_size_limit; 0 no limit)
 #   +120, +128: usum, ulen — the sum (h264_dec_sum) and the bytes of the RBSP the picture's first slice came in, when
 #                  that holds macroblock 0
@@ -161,9 +161,10 @@ fn h264_decoder_reset(d): i64 {
 
 # Refuse pictures of more than `samples` luma samples as coded (PicSizeInMbs * 256): DR_ERR_OVERSIZE at the slice that
 # begins one, before anything is allocated for it. 0: no limit but the standard's (H264_PS_MAX_FS), which a hostile
-# stream of a few hundred bytes can ask for, picture after picture. Kept by h264_decoder_reset.
+# stream of a few hundred bytes can ask for, picture after picture. A negative limit is DR_ERR_BOUNDS, the limit as it
+# was. Kept by h264_decoder_reset.
 fn h264_decoder_set_frame_size_limit(d, samples): i64 {
-    if (d == 0) { return DR_ERR_BOUNDS; }
+    if ((d == 0) || (samples < 0)) { return DR_ERR_BOUNDS; }
     store64(d + 112, samples);
     return DR_OK;
 }
@@ -240,8 +241,10 @@ fn h264_dec_scope(sps, pps, sh): i64 {
 #                      the scope checked; then decoded
 #   partitions 2-4   — H264_REFUSE_DATA_PARTITION
 #   end of sequence / stream (10, 11) — the next slice begins a new picture
-#   SEI, SPS, PPS, access unit delimiter (6 to 9) — the next slice does when it holds macroblock 0
-#   everything else  — ignored: SEI, AUD, filler,
+#   SEI, SPS, PPS, access unit delimiter (6 to 9) — the next slice does when it holds macroblock 0 and
+#                      is no redundant one
+#                      (an SEI message and a delimiter are not read otherwise)
+#   everything else  — ignored: filler,
 #                      SPS extension and auxiliary slices (7.4.1.2.3: a decoder
 #                      may ignore them), and the MVC / SVC extension units
 #                      (14, 15, 20, 21) a base-spec decoder skips
@@ -330,7 +333,9 @@ fn h264_dec_unit(d, nal, len, ntype, ref_idc, spare): i64 {
     var pps = h264_ps_store_pps(st, h264_sh_pps_id(sh));
     var sps = h264_ps_store_sps(st, h264_pps_sps_id(pps));
     var newpic = h264_sh_new_picture(prev, sh, sps);
-    if ((load64(d + 104) == 1) || ((load64(d + 104) == 2) && (h264_sh_first_mb(sh) == 0))) { newpic = 1; }
+    # a redundant coded slice begins no picture (7.4.1.2.3, 7.4.1.2.4: a primary coded picture's slices come first)
+    var first = (h264_sh_first_mb(sh) == 0) && (h264_sh_redundant_pic_cnt(sh) == 0);
+    if ((load64(d + 104) == 1) || ((load64(d + 104) == 2) && first)) { newpic = 1; }
     store64(d + 104, 0);
     var dpb = load64(d + 56);
     var pic = load64(d + 48);
@@ -340,7 +345,7 @@ fn h264_dec_unit(d, nal, len, ntype, ref_idc, spare): i64 {
     # (Whether it is whole costs a look at each macroblock, and is asked once a picture: a slice that is not the next
     # one's fails)
     var sum = 0;
-    if (h264_sh_first_mb(sh) == 0) {
+    if (first) {
         sum = h264_dec_sum(rb, rlen);
         var again = (sum == load64(d + 120)) && (rlen == load64(d + 128));
         if ((newpic == 0) && (again == 0)) { newpic = h264_pic_complete(pic); }
@@ -352,7 +357,7 @@ fn h264_dec_unit(d, nal, len, ntype, ref_idc, spare): i64 {
         rc = h264_dec_finish(d, prev);
         if (rc != DR_OK) { return rc; }
     }
-    h264_dec_note_stop(d, sps, sh, newpic);
+    h264_dec_note_stop(d, sps, sh, newpic, prev);
     # 7.4.1.2.1: a parameter set received inside a picture with the active one's id shall have its content. The
     # picture's scales and frame are the first slice's, so other content would decode it under two sets
     var ssum = h264_ps_store_sps_sum(st, h264_pps_sps_id(pps));
@@ -362,8 +367,9 @@ fn h264_dec_unit(d, nal, len, ntype, ref_idc, spare): i64 {
     var why = h264_dec_scope(sps, pps, sh);
     if (why != H264_REFUSE_NONE) { return h264_dec_refuse(d, why); }
     # 7.4.1.2.1: the first access unit of a coded video sequence is an IDR one. A stream entered elsewhere, at an open
-    # GOP's recovery point say, asks for pictures it never sent, and where its frame_num happened to fit, B pictures
-    # were shown from the wrong ones (0.9.8). Only a new decoder and one reset have had no slice
+    # GOP's recovery point say, may play right; but the references from before the entry are missing from its lists,
+    # and an index meant for one of them takes another picture, with no error (0.9.8). Only a new decoder and one reset
+    # have had no slice
     if ((prev == 0) && (h264_sh_nal_type(sh) != H264_NAL_IDR)) { return h264_dec_fail(d, H264_ERR_BAD_REF); }
     if (newpic) {
         rc = h264_dec_picture_start(d, sps, pps, sh);
@@ -455,20 +461,22 @@ fn h264_dec_slice_refs(d, sps, sh): i64 {
 # Should this slice stop the decode, where in output order it stopped (h264_dpb_flush_stopped): at a new picture,
 # every waiting picture for an IDR picture (unless no_output_of_prior_pics_flag: C.4.4 then drops what waits) or an
 # mmco 5, else that picture's PicOrderCnt (8.2.1; a field's is left unknown: drishti derives a frame's); within a
-# picture, the picture's own (an mmco 5 picture output every waiting one when it began, so none waits inside it).
-fn h264_dec_note_stop(d, sps, sh, newpic): i64 {
+# picture, the picture's own (an mmco 5 picture output every waiting one when it began, so none waits inside it), and so
+# at a new one whose header repeats that of the last, prev: the picture just finished, sent again. (Not at an IDR
+# picture: a stream may have two of one idr_pic_id side by side, h264_dec_unit)
+fn h264_dec_note_stop(d, sps, sh, newpic, prev): i64 {
     var dpb = load64(d + 56);
-    if (newpic) {
+    var idr = h264_sh_nal_type(sh) == H264_NAL_IDR;
+    if (newpic && (idr || h264_sh_new_picture(prev, sh, sps))) {
         if (h264_dpb_has_mmco5(sh)) { return h264_dpb_set_stop(dpb, 2, 0); }
-        if (h264_sh_nal_type(sh) == H264_NAL_IDR) {
+        if (idr) {
             if (h264_sh_no_output_of_prior_pics(sh) != 0) { return h264_dpb_set_stop(dpb, 0, 0); }
             return h264_dpb_set_stop(dpb, 2, 0);
         }
         if (h264_sps_frame_mbs_only(sps) == 0) { return h264_dpb_set_stop(dpb, 0, 0); }
         return h264_dpb_set_stop(dpb, 1, h264_dpb_poc(dpb, sps, sh));
     }
-    if (h264_dpb_has_cur(dpb)) { return h264_dpb_set_stop(dpb, 1, h264_dpb_cur_poc(dpb)); }
-    return h264_dpb_set_stop(dpb, 0, 0);
+    return h264_dpb_set_stop(dpb, 1, h264_dpb_cur_poc(dpb));
 }
 
 # The picture being decoded is whole: the deblocking filter over it (8.7, src/h264_deblock.cyr), then its reference

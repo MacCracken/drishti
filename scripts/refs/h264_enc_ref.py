@@ -1190,6 +1190,10 @@ P_RAW = [   # tests/h264/enc/<name>.yuv, wm, hm, pictures, QP and its step, deci
     ('floor-p5-16x48-q4-48', 1, 3, 2, 4, 44, 63), ('floor-p9-16x48-q3-45', 1, 3, 2, 3, 42, 63),
     ('floor-p19-16x48-q7-49', 1, 3, 2, 7, 42, 63), ('floor-i16-16x32-q6-43', 1, 2, 2, 6, 37, 63),
     ('floor-i4-32x32-q6-50', 2, 2, 2, 6, 44, 63),
+    # chroma 128 and in each 4x4 block one basis pattern of Cf, a multiple of it that quantises to a level by one
+    # rounding and QP and to none by another (Inter against Intra, QPC against QP): a macroblock whose chroma an encoder
+    # passes over by the wrong bound loses the level (0.9.8's review). A P picture's after a flat one, and a key one's
+    ('none-p-16x16-q39-22', 1, 1, 2, 39, 0, 63), ('none-i-16x16-q51-3', 1, 1, 1, 51, 0, 63),
 ]
 
 

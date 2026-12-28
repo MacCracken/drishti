@@ -230,9 +230,11 @@ def weighted_one_list(v, w, o, logWD):
 
 
 # weights / offsets / denominators to answer for: the defaults (identity), the ends of 7.4.3.2's ranges (-128 ..
-# 127), logWD 0 (no rounding) and 7, negative weights (the arithmetic shift), clipping at both ends
+# 127), logWD 0 (no rounding) and 7, negative weights (the arithmetic shift; -1 and -2 are next to the 0
+# from which h264_mc_weigh_one weights four samples at a time: 0.9.8), clipping at both ends
 WP_CASES = [(1, 0, 0), (32, 0, 5), (128 // 2, 0, 6), (-128, 127, 7), (127, -128, 7), (-3, 200, 0), (5, -9, 0),
-            (40, -7, 5), (-40, 255, 5), (13, 3, 3), (127, 127, 1), (-128, -128, 1), (0, 64, 4), (77, 0, 6)]
+            (40, -7, 5), (-40, 255, 5), (13, 3, 3), (127, 127, 1), (-128, -128, 1), (0, 64, 4), (77, 0, 6),
+            (-1, 10, 1), (-2, 10, 3)]
 
 
 def wp_answers():

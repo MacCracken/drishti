@@ -340,7 +340,9 @@ nothing between the pictures (an MP4 track whose parameter sets are kept apart, 
 sent twice, and refused. Push an access unit delimiter between samples where that can happen.
 
 **Errors stay.** A unit that fails or is refused stops the decoder: every later push returns the same code. A flush then
-gives the pictures proven to come before the stop, and `h264_decoder_reset` begins again. A caller that never takes its
+gives the pictures proven to come before the stop, by the stream's own `max_num_reorder_frames` and
+`max_dec_frame_buffering` (one that codes the second too small may lack a picture among them), and
+`h264_decoder_reset` begins again. A caller that never takes its
 pictures is stopped with `DR_ERR_OVERSIZE` when 64 are ready, or when those ready hold more than 835,584 macroblocks, the
 most one push can leave (0.9.8): never one that takes them after each access unit. Memory settles with the picture size
 (the MEMORY paragraph of `src/h264_dec.cyr`). A hostile stream of a few hundred bytes may ask for the standard's largest

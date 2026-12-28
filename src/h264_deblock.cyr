@@ -23,8 +23,10 @@
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
 # src/drishti.cyr, src/frame.cyr, src/h264_mb.cyr (the macroblock records:
-# slice, kind, QPY and the slice's filter settings) and src/h264_recon.cyr
-# (h264_rc_qpc, QPC of 8.5.8). Every symbol carries the h264_ family prefix
+# slice, kind, QPY and the slice's filter settings), src/h264_inter.cyr (four
+# samples in a word: H264_MC_ONE, _TOP and _FF, and h264_mc_clip, their Clip1)
+# and src/h264_recon.cyr (h264_rc_qpc, QPC of 8.5.8, and h264_rc_store, one
+# sample's Clip1). Every symbol carries the h264_ family prefix
 # (h264_deblock_* / h264_db_*).
 #
 # WHAT IS DERIVED ONCE (0.9.3 bite 5; every sample had derived it all): bS is
@@ -142,8 +144,8 @@ fn h264_db_luma(at, step, along, n, bs, alpha, beta, tc0): i64 {
                     v = (((q0 - p0) << 2) + (p1 - q1) + 4) >>> 3;   # (8-467)
                     if (v > tc) { v = tc; }
                     if ((v + tc) < 0) { v = 0 - tc; }
-                    h264_db_put(at - step, p0 + v);
-                    h264_db_put(at, q0 - v);
+                    h264_rc_store(at - step, p0 + v);   # (8-468)
+                    h264_rc_store(at, q0 - v);   # (8-469)
                 } else {   # 8.7.2.4
                     var strong = d < ((alpha >> 2) + 2);
                     if (strong && (ap < beta)) {   # (8-476)
@@ -171,14 +173,6 @@ fn h264_db_luma(at, step, along, n, bs, alpha, beta, tc0): i64 {
     return 0;
 }
 
-# v clipped to 0 .. 255 (Clip1 at 8 bits) and stored (8-468, 8-469)
-#inline
-fn h264_db_put(at, v): i64 {
-    if ((v >> 8) != 0) { v = 255 * (v > 0); }
-    store16(at, v);
-    return 0;
-}
-
 # The values of the lanes t holds as value + 32768 (four of 16 bits a word, src/h264_inter.cyr), 0 for a negative one.
 #inline
 fn h264_db_pos(t): i64 { return t & (((t >> 15) & H264_MC_ONE) * 32767); }
@@ -201,11 +195,9 @@ fn h264_db_delta(at, ss, p1, p0, q0, q1, m, n): i64 {
     m = (m >> 15) * 65535;
     var x = (((q0 << 2) + p1 + (8196 * H264_MC_ONE) - (p0 << 2) - q1) >> 3) & (8191 * H264_MC_ONE);
     var u = h264_db_pos((n << 1) + H264_MC_TOP - h264_db_pos(x + n + (31744 * H264_MC_ONE)));
-    x = h264_db_pos(p0 + n + H264_MC_TOP - u);
-    x = (x | (((x >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF;
+    x = h264_mc_clip(p0 + n + H264_MC_TOP - u);
     store64(at - ss, p0 ^ ((p0 ^ x) & m));
-    x = h264_db_pos(q0 + u + H264_MC_TOP - n);
-    x = (x | (((x >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF;
+    x = h264_mc_clip(q0 + u + H264_MC_TOP - n);
     store64(at, q0 ^ ((q0 ^ x) & m));
     return 0;
 }
@@ -281,8 +273,8 @@ fn h264_db_chroma(at, step, along, n, bs, alpha, beta, tc0): i64 {
                     var v = (((q0 - p0) << 2) + (p1 - q1) + 4) >>> 3;   # (8-467), tC = tC0 + 1 (8-466)
                     if (v > tc0) { v = tc0 + 1; }
                     if ((v + tc0) < 0) { v = 0 - tc0 - 1; }
-                    h264_db_put(at - step, p0 + v);
-                    h264_db_put(at, q0 - v);
+                    h264_rc_store(at - step, p0 + v);   # (8-468)
+                    h264_rc_store(at, q0 - v);   # (8-469)
                 } else {
                     store16(at - step, ((p1 << 1) + p0 + q1 + 2) >> 2);   # (8-480)
                     store16(at, ((q1 << 1) + q0 + p1 + 2) >> 2);   # (8-487)

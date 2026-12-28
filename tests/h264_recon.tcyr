@@ -3136,7 +3136,7 @@ fn wt_choice(pwt, wbi, iw1, pf, r0, r1, c, v0, v1): i64 {
 # scripts/refs/h264_inter_ref.py --wp, every sample value 0..255 by a position-weighted digest, for each component
 # (the luma weight and the Cb and Cr ones at their H264Pwt offsets, src/h264_slice.cyr) and the reference index 3
 # (an entry other than the first), over the identity, both ends of the weight and offset ranges, logWD 0 and 7,
-# negative weights and clipping at both ends.
+# negative weights (-1 and -2 too: from 0 on four samples are weighted at a time) and clipping at both ends.
 var Wp_Bad = 0;
 fn wpkat(w, o, ld, digest, a0, a128, a255): i64 {
     var pwt = alloc(H264_PWT_SIZE);
@@ -3181,7 +3181,27 @@ fn test_recon_wp() {
     wpkat(-128, -128, 1, 452919424, 0, 0, 0);
     wpkat(0, 64, 4, 327352448, 64, 64, 64);
     wpkat(77, 0, 6, 239787518, 0, 154, 255);
+    wpkat(-1, 10, 1, 567404384, 10, 0, 0);
+    wpkat(-2, 10, 3, 145334966, 10, 0, 0);
     assert_eq(Wp_Bad, 0, "weighted prediction: every value of every component as the port");
+    return 0;
+}
+# A block 2 samples wide, the chroma of a 4 x 4 one (0.9.8): its two columns are weighted, and the two samples beyond
+# them, which are another block's and may be decoded already, are not. Cb, weight 6, denominator 2, offset 1 (8-274):
+# ( ( v * 6 + 2 ) >> 2 ) + 1, in rows of eight samples counting up from 100
+fn test_recon_wp_narrow() {
+    var pwt = alloc(H264_PWT_SIZE);
+    dr_fill(pwt, 0, H264_PWT_SIZE);
+    store64(pwt + 8, 2);              # chroma_log2_weight_denom
+    store64(pwt + 16 + 32, 6);        # list 0, reference index 0, Cb: the weight and the offset
+    store64(pwt + 16 + 40, 1);
+    var b = alloc(32);                # bytes: two rows of eight samples
+    var i = 0;
+    while (i < 16) { store16(b + (i * 2), 100 + i); i = i + 1; }
+    h264_mc_weigh_one(b, 16, 2, 2, pwt, 0, 0, 1);
+    assert_eq((load16(b) * 1000) + load16(b + 2), 151153, "100 and 101: 602 >> 2 and 608 >> 2, and 1");
+    assert_eq((load16(b + 4) * 1000) + load16(b + 6), 102103, "the two beyond them as they were");
+    assert_eq((load16(b + 16) * 1000) + load16(b + 20), 163110, "the second row: 108 weighted, 110 as it was");
     return 0;
 }
 
@@ -3364,6 +3384,7 @@ fn main() {
     test_inter_edges();
     test_inter_blocks();
     test_recon_wp();
+    test_recon_wp_narrow();
     test_recon_bipred();
     test_recon_wbi();
     test_recon_weigh();

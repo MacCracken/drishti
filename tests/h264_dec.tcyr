@@ -50,6 +50,8 @@ var Cfg_Bfp = 0;        # PPS: bottom_field_pic_order_in_frame_present_flag
 var Cfg_PpsFmo = 0;     # PPS: two slice groups, dispersed (slice_group_map_type 1): refused, fmo
 var Cfg_PpsScaling = 0; # PPS: the High tail with pic_scaling_matrix_present_flag 1
 var Cfg_PpsId = 0;      # PPS: pic_parameter_set_id
+var Cfg_Red = 0;        # PPS: redundant_pic_cnt_present_flag (a slice then codes redundant_pic_cnt, Sl_Red)
+var Sl_Red = 0;
 var Cfg_Refs = 1;       # max_num_ref_frames
 var Cfg_Wp = 0;         # PPS: weighted_pred_flag (a P slice then codes pred_weight_table())
 var Cfg_Wbi = 0;        # PPS: weighted_bipred_idc (2, implicit: no table in the slice header)
@@ -123,7 +125,7 @@ fn fx_defaults(): i64 {
     Cfg_P1T2B = 0; Cfg_P1N = 0; Cfg_P1O0 = 0; Cfg_P1O1 = 0; Cfg_Wm1 = 1; Cfg_Hm1 = 0; Cfg_Gaps = 0; Cfg_Crop = 0;
     Cfg_CropL = 0; Cfg_CropR = 0; Cfg_CropT = 0; Cfg_CropB = 0; Cfg_MaxDec = 0 - 1; Cfg_Bfp = 0; Cfg_PpsScaling = 0;
     Cfg_PpsId = 0; Sl_Pps = 0; Cfg_Fmbs = 1; Cfg_Refs = 1; Cfg_Wp = 0; Cfg_Cip = 0; Sl_PData = 0; Sl_PRef = 0;
-    Cfg_Wbi = 0; Cfg_PpsFmo = 0; Cfg_Vui = 0;
+    Cfg_Wbi = 0; Cfg_PpsFmo = 0; Cfg_Vui = 0; Cfg_Red = 0; Sl_Red = 0;
     Sl_WpLd = 0; Sl_WpCd = 0; Sl_WpLf = 0; Sl_WpLw = 0; Sl_WpLo = 0; Sl_WpCf = 0;
     Sl_WpCbw = 0; Sl_WpCbo = 0; Sl_WpCrw = 0; Sl_WpCro = 0;
     Sl_AlphaDiv2 = 0; Sl_BetaDiv2 = 0;
@@ -236,7 +238,7 @@ fn fx_pps(out_len): i64 {
     dr_se_write(bw, Cfg_Cqp);             # chroma_qp_index_offset
     dr_bw_put_bit(bw, 1);                 # deblocking_filter_control_present_flag
     dr_bw_put_bit(bw, Cfg_Cip);           # constrained_intra_pred_flag
-    dr_bw_put_bit(bw, 0);                 # redundant_pic_cnt_present_flag
+    dr_bw_put_bit(bw, Cfg_Red);           # redundant_pic_cnt_present_flag
     if (Cfg_PpsScaling || Cfg_PpsTail) {
         dr_bw_put_bit(bw, 0);             # transform_8x8_mode_flag
         dr_bw_put_bit(bw, Cfg_PpsScaling);   # pic_scaling_matrix_present_flag
@@ -281,6 +283,7 @@ fn fx_slice(out_len): i64 {
         dr_se_write(bw, Sl_D0);           # delta_pic_order_cnt[ 0 ]
         if (Cfg_Bfp) { dr_se_write(bw, Sl_D1); }   # delta_pic_order_cnt[ 1 ]
     }
+    if (Cfg_Red) { dr_ue_write(bw, Sl_Red); }   # redundant_pic_cnt
     if (Sl_B) {
         dr_bw_put_bit(bw, Sl_BSpatial);   # direct_spatial_mv_pred_flag
         dr_bw_put_bit(bw, 0);             # num_ref_idx_active_override_flag
@@ -1234,6 +1237,36 @@ fn test_dpb_held() {
     return 0;
 }
 
+# an IDR picture and 23 non-reference pictures of rising order counts, 16 of them possibly out of order, `wide` x 136
+# macroblocks through `maxdec` frame buffers: the most HELD or WAITING at once. (fx_kept's are all references, which
+# count among the frames kept as that; one of these counts while it waits, and for no other reason)
+fn fx_kept_nonref(wide, maxdec): i64 {
+    fx_defaults();
+    Cfg_MaxDec = maxdec; Cfg_Reorder = 16; Cfg_Level = 62; Cfg_LsbM4 = 4; Cfg_Wm1 = wide - 1; Cfg_Hm1 = 135;
+    var sps = fx_sps_store();
+    var dpb = h264_dpb_new();
+    fx_rpic(dpb, sps, fx_rsh(0, 3, 1));
+    var most = 0;
+    var k = 1;
+    while (k < 24) {
+        var sh = fx_rsh(1, 0, 0);
+        store64(sh + 72, 2 * k);          # pic_order_cnt_lsb u(8)
+        h264_dpb_begin(dpb, sps, sh, 0);
+        h264_dpb_finish(dpb, sh);
+        var n = h264_dpb_count(dpb, H264_SLOT_HELD) + h264_dpb_count(dpb, H264_SLOT_WAITING);
+        if (n > most) { most = n; }
+        while (h264_dpb_output(dpb) != 0) { }
+        k = k + 1;
+    }
+    return most;
+}
+fn test_dpb_held_nonref() {
+    # Table A-1's largest MaxDpbMbs, 696,320, over the picture's macroblocks
+    assert_eq(fx_kept_nonref(1024, 5), 5, "1024 x 136 macroblocks: 696,320 / 139,264");
+    assert_eq(fx_kept_nonref(512, 6), 10, "512 x 136: 696,320 / 69,632");
+    return 0;
+}
+
 # ================================================================
 # The cropped view (7.4.2.1.1, CropUnitX = CropUnitY = 2)
 # ================================================================
@@ -1469,8 +1502,9 @@ fn fx_stop_case(lsb, idr, noout, mmco5): i64 {
 }
 fn test_dec_stop() {
     assert_eq(fx_stop_case(4, 0, 0, 0), 0x01, "stopped at POC 4: POC 0 out, 8 kept back");
-    # lsb 8 after (0, 8): POC 8, the second picture's own (not conforming: two pictures of one order): not before it
-    assert_eq(fx_stop_case(8, 0, 0, 0), 0x01, "stopped at POC 8: only 0 precedes it");
+    # lsb 8 after (0, 8): POC 8, the second picture's own (not conforming: two pictures of one order): decoded before
+    # it, so before it in output order too
+    assert_eq(fx_stop_case(8, 0, 0, 0), 0x0109, "stopped at a second POC 8: 0 and 8 out");
     assert_eq(fx_stop_case(12, 0, 0, 0), 0x0109, "stopped at POC 12: 0 and 8 out");
     # lsb 0 after (0, 8): 8 - 0 = 8 >= 8, Msb up a cycle (8-3): POC 16, both before it
     assert_eq(fx_stop_case(0, 0, 0, 0), 0x0109, "stopped at POC 16 (lsb 0 after (0, 8)): 0 and 8 out");
@@ -1528,12 +1562,14 @@ fn test_dec_stop() {
     h264_dec_flush(d, 0);
     assert_eq(fx_drain_pocs(d), 0xfd01, "stopped inside POC 2: -4 and 0 out");
     # ... and with no picture being decoded the stop is unknown: nothing out. (A flush ended the last one, and the
-    # next push fails; what the flush left waiting is put back by hand, as a flush leaves nothing)
+    # next push fails; what the flush left waiting is put back by hand, as a flush leaves nothing, and of POC -4: below
+    # the 0 that h264_dpb_cur_poc still gives, the last picture's)
     fx_defaults();
     d = fx_dec();
     fx_push_slice(d);
     h264_decoder_flush(d);
     store64(h264_dpb_slot(h264_decoder_dpb(d), 0) + 16, H264_SLOT_WAITING);
+    store64(h264_dpb_slot(h264_decoder_dpb(d), 0) + 24, 0 - 4);
     assert_eq(h264_decoder_push(d, bad, 2), DR_ERR_TRUNCATED, "a truncated SPS after a flush");
     h264_dec_flush(d, 0);
     assert_eq(fx_drain_pocs(d), 0, "stopped at no picture: nothing out");
@@ -1599,6 +1635,164 @@ fn test_dec_stop_unit() {
     assert_eq(fx_stop_unit(2, DR_ERR_TRUNCATED), 5, "an empty unit");
     assert_eq(fx_stop_unit(3, DR_ERR_UNSUPPORTED), 5, "a data partition, refused");
     assert_eq(fx_stop_unit(4, H264_ERR_BAD_REF), 5, "the sixth's marking names no picture");
+    return 0;
+}
+
+# The pictures of a stopped decode by their order (h264_dpb_flush_stopped; 0.9.8): a decoder of `refs` reference frames,
+# max_num_reorder_frames `reorder`, max_dec_frame_buffering `maxdec` and pic_order_cnt_lsb u(8), and a flat picture
+# of two macroblocks for it.
+fn fx_order_dec(refs, reorder, maxdec): i64 {
+    fx_defaults();
+    Cfg_LsbM4 = 4; Cfg_Refs = refs; Cfg_Reorder = reorder; Cfg_MaxDec = maxdec; Cfg_Red = 1;
+    Sl_Pcm = 0;
+    return fx_dec();
+}
+fn fx_order_pic(d, fnum, ref, lsb, flat): i64 {
+    Sl_Idr = fnum == 0; Sl_Fn = fnum; Sl_Ref = ref; Sl_Lsb = lsb; Sl_PcmFlat = flat;
+    return fx_push_slice(d);
+}
+# the pictures the flush gives after the stop (`sound` 1 h264_decoder_flush's, 0 best effort), by their values: two
+# decimal digits each, in order
+fn fx_order_out(d, sound): i64 {
+    var out = alloc(16);
+    h264_dec_flush(d, sound);
+    var n = fx_drain_flat(d, out);
+    var v = 0;
+    var k = 0;
+    while (k < n) { v = (v * 100) + load8(out + k); k = k + 1; }
+    return v;
+}
+fn test_stop_own() {
+    # an IDR picture (POC 0) and a reference picture of POC 8, two pictures of reordering, and the second's slice sent
+    # again with other bytes: a picture of its own by h264_dec_unit's rule, refused for its frame_num (7.4.3). Two
+    # pictures were coded, not three, so one of POC -4 may come yet and nothing is proven
+    var d = fx_order_dec(2, 2, 4);
+    fx_order_pic(d, 0, 3, 0, 20);
+    fx_order_pic(d, 1, 3, 8, 24);
+    assert_eq(fx_order_pic(d, 1, 3, 8, 60), H264_ERR_BAD_SLICE, "a reference picture's slice again, other bytes");
+    assert_eq(fx_order_out(d, 1), 0, "two pictures, two of reordering: nothing proven");
+    # ... with one of reordering both cannot follow a third: 0 is out, and 8 not
+    d = fx_order_dec(2, 1, 4);
+    fx_order_pic(d, 0, 3, 0, 20);
+    fx_order_pic(d, 1, 3, 8, 24);
+    fx_order_pic(d, 1, 3, 8, 60);
+    assert_eq(fx_order_out(d, 1), 20, "one of reordering: the first");
+    # ... and with none both
+    d = fx_order_dec(2, 0, 4);
+    fx_order_pic(d, 0, 3, 0, 20);
+    fx_order_pic(d, 1, 3, 8, 24);
+    fx_order_pic(d, 1, 3, 8, 60);
+    assert_eq(fx_order_out(d, 1), 2024, "none of reordering: both");
+    # a redundant coded slice of the second (redundant_pic_cnt 1): refused, and it begins no picture (7.4.1.2.4 is of
+    # primary coded pictures), so the second is still the one being decoded and only the IDR picture waits
+    d = fx_order_dec(2, 2, 2);
+    fx_order_pic(d, 0, 3, 0, 20);
+    fx_order_pic(d, 1, 3, 8, 24);
+    Sl_Red = 1;
+    assert_eq(fx_order_pic(d, 1, 3, 8, 60), DR_ERR_UNSUPPORTED, "a redundant slice");
+    assert_eq(h264_decoder_refusal(d), H264_REFUSE_REDUNDANT, "refused as one");
+    assert_eq(h264_dpb_has_cur(h264_decoder_dpb(d)), 1, "its picture is being decoded still");
+    assert_eq(h264_dpb_count(h264_decoder_dpb(d), H264_SLOT_WAITING), 1, "and does not wait");
+    assert_eq(fx_order_out(d, 1), 0, "nothing proven");
+    # ... nor after an access unit delimiter (which 7.4.1.2.3 has no place for there): the IDR picture's own, and not
+    # a second IDR picture's, which all before it would precede
+    d = fx_order_dec(1, 1, 2);
+    fx_order_pic(d, 0, 3, 0, 20);
+    var aud = alloc(2);
+    store8(aud, 0x09); store8(aud + 1, 0xf0);
+    assert_eq(h264_decoder_push(d, aud, 2), DR_OK, "a delimiter");
+    Sl_Red = 1;
+    assert_eq(fx_order_pic(d, 0, 3, 0, 60), DR_ERR_UNSUPPORTED, "an IDR picture's redundant slice");
+    assert_eq(fx_order_out(d, 1), 0, "one of reordering: the IDR picture is not proven");
+    # ... but a second IDR picture of the same header is no repeat: a stream of one picture and another behind it, which
+    # is refused, as interlaced. All before an IDR picture comes first (C.4.4)
+    d = fx_order_dec(1, 1, 2);
+    fx_order_pic(d, 0, 3, 0, 20);
+    Cfg_Fmbs = 0;
+    fx_push_ps(d);
+    assert_eq(fx_order_pic(d, 0, 3, 0, 60), DR_ERR_UNSUPPORTED, "the second stream");
+    assert_eq(fx_order_out(d, 1), 20, "the first stream's picture");
+    return 0;
+}
+# The pictures HELD at a stop come out, but not one the stop comes before: a stream whose max_dec_frame_buffering (1) is
+# too small for its `reorder` pictures of reordering. POC 0, 8, 4, then a picture of POC `lsb` cut short: C.4 has output
+# 0 and 8, and 4 waits
+fn fx_stop_held(reorder, lsb, sound): i64 {
+    var d = fx_order_dec(1, reorder, 1);
+    fx_order_pic(d, 0, 3, 0, 20);
+    fx_order_pic(d, 1, 3, 8, 28);
+    fx_order_pic(d, 2, 3, 4, 24);
+    Sl_N = 1;
+    assert_eq(fx_order_pic(d, 3, 0, lsb, 26), DR_OK, "the fourth picture, half of it");
+    var dpb = h264_decoder_dpb(d);
+    assert_eq(h264_dpb_count(dpb, H264_SLOT_HELD), reorder - 1, "HELD: 0 and 8 at 3 of reordering, 8 at 2");
+    assert_eq(h264_dpb_count(dpb, H264_SLOT_WAITING), 1, "4 waits");
+    var u = alloc(2);
+    store8(u, 0x68); store8(u + 1, 0x40);
+    assert_eq(h264_decoder_push(d, u, 2), DR_ERR_TRUNCATED, "a PPS cut short: the stop is at the fourth picture");
+    return fx_order_out(d, sound);
+}
+fn test_stop_held() {
+    assert_eq(fx_stop_held(3, 2, 1), 20, "stopped at 2: 0 out; 4 and 8 come after the stop");
+    assert_eq(fx_stop_held(3, 2, 0), 202428, "best effort: C.4's too");
+    # stopped at 6, which 8 comes after: C.4 took 8 out too soon, so that it did says nothing of 4. A picture of POC 2
+    # may come yet, with the three of 8, 4 and 6 before it in decoding order ...
+    assert_eq(fx_stop_held(3, 6, 1), 20, "stopped at 6: 0 out; one of 2 may come before 4");
+    # ... unless only two may
+    assert_eq(fx_stop_held(2, 6, 1), 2024, "two of reordering: 4 too");
+    return 0;
+}
+# A picture with an mmco 5 sent again with other bytes, `mark` 1 with its mmco 5 and 0 without: the stop is at the
+# picture just finished, whose PicOrderCnt its mmco 5 has made 0 (8.2.1), and not at one all the waiting pictures come
+# before. POC 0 and 8 are out when the mmco 5 picture begins (C.4.4)
+fn fx_stop_mmco5(reorder, mark): i64 {
+    var d = fx_order_dec(1, reorder, 2);
+    fx_order_pic(d, 0, 3, 0, 20);
+    fx_order_pic(d, 1, 3, 8, 24);
+    Cfg_Bfp = 1; Sl_DBot = 4;   # its bottom field after its top one: 0 and 4 once the mmco 5 is done
+    fx_push_pps(d);
+    Sl_Mmco5 = 1;
+    assert_eq(fx_order_pic(d, 2, 3, 16, 30), DR_OK, "the mmco 5 picture");
+    Sl_Mmco5 = mark;
+    assert_eq(fx_order_pic(d, 2, 3, 16, 60), H264_ERR_BAD_REF, "again: frame_num 2 after 0 (7.4.3)");
+    return fx_order_out(d, 1);
+}
+fn test_stop_mmco5() {
+    assert_eq(fx_stop_mmco5(1, 1), 2024, "one of reordering: a picture of POC -4 may come before it");
+    assert_eq(fx_stop_mmco5(1, 0), 2024, "the same, its mmco 5 left out the second time");
+    assert_eq(fx_stop_mmco5(0, 1), 202430, "none of reordering: it too");
+    return 0;
+}
+# six flat pictures, `step` order counts apart, max_num_reorder_frames `reorder`, `maxdec` frame buffers, then a PPS cut
+# short: how many pictures the flush gives, each at its place. Equal counts are in decoding order
+# (h264_dpb_next_out), so the five go before the sixth
+fn fx_stop_tie(step, reorder, maxdec): i64 {
+    fx_defaults();
+    Cfg_Reorder = reorder; Cfg_MaxDec = maxdec;
+    var d = fx_dec();
+    var out = alloc(16);
+    var k = 0;
+    while (k < 6) {
+        Sl_Idr = k == 0; Sl_Fn = k; Sl_Lsb = step * k; Sl_Pcm = 0; Sl_PcmFlat = 20 + k;
+        fx_push_slice(d);
+        k = k + 1;
+    }
+    var u = alloc(2);
+    store8(u, 0x68); store8(u + 1, 0x40);
+    h264_decoder_push(d, u, 2);
+    h264_decoder_flush(d);
+    var n = fx_drain_flat(d, out);
+    var ok = 0;
+    k = 0;
+    while (k < n) { ok = ok + (load8(out + k) == (20 + k)); k = k + 1; }
+    return ok;
+}
+fn test_stop_tie() {
+    assert_eq(fx_stop_tie(2, 0, 4), 5, "rising order counts: the five before the sixth");
+    assert_eq(fx_stop_tie(0, 0, 4), 5, "every order count 0: the five before the sixth");
+    # through one frame buffer with two pictures of reordering: C.4 has output four, the last of them HELD, and the
+    # fifth waits. It has the count of the picture the decode stopped at, so it is not taken for a second one: kept back
+    assert_eq(fx_stop_tie(0, 2, 1), 4, "every order count 0, HELD: the four C.4 has output");
     return 0;
 }
 
@@ -4073,6 +4267,8 @@ fn test_dec_size_limit() {
     fx_defaults();   # 2 x 1 macroblocks: 512 luma samples as coded
     var d = fx_dec();
     h264_decoder_set_frame_size_limit(d, 512);
+    # a negative limit is a bad argument, and the limit stays as it was
+    assert_eq(h264_decoder_set_frame_size_limit(d, 0 - 1), DR_ERR_BOUNDS, "a limit of -1");
     assert_eq(fx_push_slice(d), DR_OK, "512 of 512");
     h264_decoder_reset(d);
     Cfg_Wm1 = 2; Sl_N = 3;
@@ -7624,12 +7820,17 @@ fn main() {
     test_dpb_bumping();
     test_dpb_ties();
     test_dpb_held();
+    test_dpb_held_nonref();
     test_dpb_view();
     test_dec_pictures();
     test_dec_mmco5();
     test_dec_refusals();
     test_dec_stop();
     test_dec_stop_unit();
+    test_stop_own();
+    test_stop_held();
+    test_stop_mmco5();
+    test_stop_tie();
     test_dec_missing();
     test_dec_pcm();
     test_dec_frames_kept();

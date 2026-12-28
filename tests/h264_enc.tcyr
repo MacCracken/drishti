@@ -267,6 +267,72 @@ fn test_fits(): i64 {
     return 0;
 }
 
+# A block passed over because it is sure to quantise to nothing (h264_fq_none, 0.9.8) has no level by the rounding and
+# the QP of its own plane. A 16 x 16 key picture with every decision off, 128 but for plane `plane`, each row of whose
+# 4x4 blocks is r times row 1 of Cf, ( 2 1 -1 -2 ): predicted by DC from no neighbour, so 128, and transformed to
+# 4 * 10 * r at ( 0, 1 ) alone. Whether AC levels are coded.
+fn fx_none_coded(e, f, plane, qp, r): i64 {
+    var err = 0;
+    var w = dr_frame_plane_width(f, plane);
+    var i = 0;
+    while (i < (w * w)) {
+        var x = i & 3;
+        dr_frame_set(f, plane, i % w, i / w, 128 + (r * (2 - x - (x > 1))));
+        i = i + 1;
+    }
+    var len = 0;
+    h264_encoder_set_qp(e, qp);
+    if (h264_encoder_encode(e, f, &len, 0, &err) == 0) { return 0 - 1; }
+    var mb = h264_pic_mb(load64(e + H264E_PIC), 0);
+    if (h264_mb_kind(mb) != H264_MB_I16X16) { return 0 - 2; }
+    if (plane == 0) { return h264_mb_cbp_luma(mb) != 0; }
+    return h264_mb_cbp_chroma(mb) == 2;
+}
+# MF at ( 0, 1 ) for qP % 6 (h264_ftx.cyr's table, its own values here)
+fn fx_mf01(m): i64 {
+    if (m == 0) { return 8066; }
+    if (m == 1) { return 7490; }
+    if (m == 2) { return 6554; }
+    if (m == 3) { return 5825; }
+    if (m == 4) { return 5243; }
+    return 4559;
+}
+fn test_none() {
+    var err = 0;
+    var e = h264_encoder_new(26, 0, &err);
+    var plane = 0;
+    while (plane < 3) {
+        var f = dr_frame_new(16, 16, 3, 1, 1, 8, 0, &err);
+        var p = 0;
+        while (p < 3) {
+            var i = 0;
+            var w = dr_frame_plane_width(f, p);
+            while (i < (w * w)) { dr_frame_set(f, p, i % w, i / w, 128); i = i + 1; }
+            p = p + 1;
+        }
+        var bad = 0;
+        var ac = 0;
+        var qp = 24;
+        while (qp < 52) {
+            var q = qp;
+            if (plane > 0) { q = h264_rc_qpc(qp, 0); }
+            var sh = 15 + (q / 6);
+            var r = 1;
+            while (r <= 40) {   # the level: ( 40 r MF + f ) >> sh, f 21 / 64 of 1 << sh in an Intra macroblock
+                var level = ((40 * r * fx_mf01(q % 6)) + ((21 << sh) >> 6)) >> sh;
+                bad = bad + (fx_none_coded(e, f, plane, qp, r) != (level != 0));
+                ac = ac + (level != 0);
+                r = r + 1;
+            }
+            qp = qp + 1;
+        }
+        assert_eq(bad, 0, "AC levels coded where there are some, and nowhere else");
+        assert_eq((ac > 0) && (ac < 1120), 1, "of the 1,120 pictures some have them and some not");
+        plane = plane + 1;
+    }
+    return 0;
+}
+
 fn test_lambda(): i64 {
     var t = alloc(52 * 8);
     # h264_enc_ref.py --lambda: Round( 256 * 0.85 * 2^( ( QP - 12 ) / 3 ) ), QP 0..51
@@ -970,6 +1036,7 @@ fn main() {
     alloc_init();
     test_group("h264 encoder: its decisions, against the port");
     test_kats();
+    test_none();
     test_lambda();
     test_fits();
     test_group("h264 encoder: through drishti's decoder");
