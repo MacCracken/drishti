@@ -388,6 +388,8 @@ No behavior change — close the remaining v1.0 criteria:
   "What a caller is offered" in [After v1.0](#after-v10--what-the-closed-families-leave-out) are gone through before
   the freeze, not after: those that would change an existing call or its meaning are taken here or dropped; those that
   only add a call can wait for a 1.x minor.
+- **Then tarang.** The user ports it to drishti around this arc (2026-12-27): the first consumer, so the first real test
+  of the API. What it finds in the way of using it is repaired before the freeze is final.
 - **API freeze** — `docs/api.md`: every exported symbol documented,
   the stable 1.x surface declared, internals marked out-of-freeze;
   `STABILITY.md`.
