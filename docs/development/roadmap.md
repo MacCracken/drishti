@@ -502,9 +502,9 @@ shape of the code. Nothing below is promised or ordered beyond the sections; eac
 - **Encoder:** The decisions changed in mid-stream, and an encoder that keeps to a time budget (s); Two-pass rate
   control (m); Variable frame rate: timestamps in rate control and in the stream (m); A constant-quality mode (as
   x264's CRF) (m).
-- **What a caller is offered:** A codec instance taken back or started over for another clip (s); IVF read and
-  written as a stream (s); Names for the families' own error codes (s); Input in pieces: bytes as they arrive, cut
-  anywhere (s); What a stream is before decoding it, and being told when it changes (s); Quality and coding
+- **What a caller is offered:** A codec instance taken back or started over for another clip (s); Memory that
+  follows a change of picture size (s); IVF read and written as a stream (s); Names for the families' own error codes
+  (s); Input in pieces: bytes as they arrive, cut anywhere (s); What a stream is before decoding it, and being told when it changes (s); Quality and coding
   statistics from the encoders (PSNR, SSIM, bits by kind) (s); Where in the stream an error lies (s); Other sample
   layouts in and out: 8-bit planes, NV12 / P010, RGB, Y4M (m); Pictures held without a copy, and the caller's own
   buffers (m); What the decoder knows of each block: QP, modes, motion vectors, references (m); Callbacks: parts of

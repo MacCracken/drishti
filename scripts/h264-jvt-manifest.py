@@ -224,6 +224,8 @@ def main():
             p = line.split()
             if len(p) == 2:
                 folder[p[1]] = p[0]
+    for zn in crcs:
+        folder.setdefault(zn, 'AVCv1')   # the listing is that folder's
     import importlib.util
     spec = importlib.util.spec_from_file_location('conf', os.path.join(ROOT, 'scripts', 'conformance-h264.py'))
     conf = importlib.util.module_from_spec(spec)

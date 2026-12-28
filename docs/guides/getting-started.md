@@ -8,7 +8,7 @@ make build         # programs/smoke.cyr, a consumer of dist/drishti.cyr: every f
 make test          # every tests/*.tcyr suite
 make fuzz          # every tests/*.fcyr mutation harness
 make dist          # regenerate dist/drishti.cyr
-make dist-check    # dist/drishti.cyr is current with src/ (writes nothing)
+make dist-check    # dist/drishti.cyr is current with src/ and whole (writes nothing)
 ```
 
 ## Consuming drishti

@@ -109,7 +109,7 @@ make bench                                           # benchmarks (tests/*.bcyr)
 make bench-codecs                                    # drishti against dav1d, aomdec, aomenc, rav1e (docs/benchmarks.md)
 make bench-h264                                      # drishti against ffmpeg, x264, openh264 (docs/benchmarks.md)
 make dist                                            # regenerate dist/drishti.cyr
-make dist-check                                      # dist/drishti.cyr is current with src/ (writes nothing)
+make dist-check                                      # dist/drishti.cyr is current with src/ and whole (writes nothing)
 make conformance                                     # the external gate (needs aomenc/aomdec/ffmpeg/dav1d)
 CONFORMANCE_LIST=1 scripts/conformance.sh            # list every case's name, running nothing
 CONFORMANCE_ONLY='intercase .*_nat_' make conformance  # only the cases whose name matches (an extended regex)

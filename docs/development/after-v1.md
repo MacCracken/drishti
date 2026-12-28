@@ -4,9 +4,9 @@ The inventory behind [the roadmap's § After v1.0](roadmap.md#after-v10--what-th
 feature of AV1 and H.264, and of the library around them, that drishti does not have at 0.9.7. Made on 2026-12-27 by
 two readers of the code and the specs and a third who checked them. Nothing here is a bug, and nothing here is
 promised: it is the list to choose from. An item is small, medium or large by the shape of the code today, a
-judgement. File and line numbers are 0.9.7's (`0893f28`).
+judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed what some items say and added one.
 
-128 items: 51 AV1, 57 H.264, 20 of both and the library.
+129 items: 51 AV1, 57 H.264, 21 of both and the library.
 
 ## AV1
 
@@ -102,10 +102,9 @@ judgement. File and line numbers are 0.9.7's (`0893f28`).
   --content-light
 - **Timing in the stream** (small).
   Today: timing_info_present_flag is always 0, so the frame rate given to av1_encoder_set_bitrate serves rate control
-  only; no presentation times, no decoder model. The IVF helpers write a 30 / 1 timebase whatever the rate is
-  (src/av1_enc.cyr:6389). H.264's encoder states its rate in the VUI (h264_encoder_set_frame_rate,
+  and the IVF helpers' header (0.9.8) only; no presentation times, no decoder model, and nothing in the OBUs. H.264's encoder states its rate in the VUI (h264_encoder_set_frame_rate,
   src/h264_enc.cyr:320).
-  Worth: Raw OBU playback at the right speed, and an av1_encode_ivf file of a 24 or 60 fps clip.
+  Worth: Raw OBU playback at the right speed.
   Defined by: AV1 spec 5.5.3-5.5.5, 5.9.31
 - **Motion search beyond 64 samples** (small).
   Today: The search is clamped to 64 whole samples each way from the zero vector, predictors included
@@ -464,9 +463,10 @@ judgement. File and line numbers are 0.9.7's (`0893f28`).
   Defined by: No normative process; 8.2.5.2 (gaps in frame_num); openh264's ERROR_CON_* methods, ffmpeg's error
   resilience
 - **Random access where there is no IDR picture (recovery point, open GOP, gradual refresh)** (medium).
-  Today: Starting at a non-IDR I picture decodes that picture, but the first P or B picture naming a picture from
-  before the start fails H264_ERR_BAD_REF and stops the decoder (src/h264_dpb.cyr:1042, 1162). The recovery point SEI
-  message is ignored with the rest.
+  Today: A decode starts at an IDR picture and nowhere else (0.9.8): after h264_decoder_new or h264_decoder_reset a
+  first slice of another type is H264_ERR_BAD_REF. Until then a recovery point's I picture decoded, and what followed
+  failed or, when frame_num happened to fit, was predicted from the wrong pictures. The recovery point SEI message is
+  ignored with the rest. An x264 --open-gop stream with one IDR picture so plays from its start alone.
   Worth: Tuning into broadcast and seeking in open-GOP files (x264's --open-gop, Blu-ray), and joining streams coded
   with periodic intra refresh, which may hold no second IDR picture at all.
   Defined by: D.1.8 and D.2.8 (recovery_frame_cnt; NOTE 3: infer missing references as mid-grey pictures); ffmpeg
@@ -558,7 +558,9 @@ judgement. File and line numbers are 0.9.7's (`0893f28`).
   Today: The VUI is always written with the colour unspecified, no aspect ratio, no range flag and no chroma location
   (src/h264_enc.cyr:546-550), and there is no setter. The VUI writer already codes every one of them
   (src/h264_hdrw.cyr:245). No SEI: no mastering display, light level, frame packing, orientation or captions, and no
-  access unit delimiter.
+  access unit delimiter. A transcode of a 4:3, full-range source comes out with both unknown; the decoder hands them
+  over since 0.9.8 (h264_decoder_sps), so the setters are what is missing, for AV1's encoder too: to be gone through
+  before 0.13.x.
   Worth: Every consumer that writes files or streams: players show wrong colours or shape when it is missing. The VUI
   part is a few setters; MPEG-TS asks for the delimiter. openh264 has the VUI part.
   Defined by: E.1.1, E.2.1; D.1.6, D.1.26, D.1.27, D.1.29, D.1.31, D.1.32; 7.3.2.4; x264 (vui, mastering_display,
@@ -704,12 +706,14 @@ judgement. File and line numbers are 0.9.7's (`0893f28`).
   Worth: Players and conferencing: up to max_dec_frame_buffering + 1 pictures of delay that the stream says it does
   not need. The documented way round (a flush after each access unit) is right only for streams without reordering.
   Defined by: C.4.5.3 (bumping, today's rule), E.2.1 (max_num_reorder_frames), 7.4.1.2.3 (what begins an access unit);
-  openh264 and ffmpeg's low-delay mode
+  openh264 and ffmpeg's low-delay mode. (Since 0.9.8 the number also holds back a picture that a buffer size coded too
+  small gives up too soon; it never makes one come sooner.)
 - **What the stream says about its pictures: colour, range, aspect ratio, frame rate, profile and level** (small).
   Today: The VUI is parsed whole into the SPS record and has accessors (h264_sps_colour_primaries, _video_full_range,
   _sar_width, _time_scale: src/h264_ps.cyr), but the decoder never reads them, h264_decoder_output returns samples
-  alone, and docs/api.md names none of them nor h264_decoder_ps (src/h264_dec.cyr:165), the only way to the record.
-  Nothing ties a picture handed out late to the SPS it was coded under. AV1's av1_decoder_seq is documented.
+  alone. h264_decoder_sps(dec) gives the SPS of the last slice decoded, and docs/api.md names its accessors (0.9.8).
+  Left: output lags decoding, and nothing ties a picture handed out after a change of sequence to the SPS it was coded
+  under.
   Worth: Every consumer that shows a picture: without the matrix, range and aspect ratio it guesses the colours and
   the shape (full range against limited, BT.601 against BT.709).
   Defined by: E.1.1, E.2.1, 7.4.2.1.1; openh264's DECODER_OPTION_GET_SAR_INFO, _PROFILE, _LEVEL
@@ -782,20 +786,23 @@ judgement. File and line numbers are 0.9.7's (`0893f28`).
   Today: docs/api.md:266 says the base layer decodes, but the only witness is hand-made one-byte units of types 14,
   15, 19 and 20 being ignored (tests/h264_hdr.tcyr, test_dec_stream). No stream of the suite's MVC (20) and SVC (73)
   folders was fetched, nor of Professional_profiles (38): the manifest covers the main and FRExt folders alone.
+  0.9.8's audit decoded 16 of the MVC streams (14 equal to ffmpeg on every picture, 2 refused as interlaced) and 10
+  SVC layer streams (all equal); none is in the gate.
   Worth: Whoever plays a conferencing or 3D stream: the claim is untested. Pinning the three folders also shows each
   refusal on a real stream, as the 104 others are.
   Defined by: ITU-T H.264.1's MVC, SVC and Professional_profiles folders (build/h264-spec/readme.txt)
 - **JM's reference decoder built as a judge** (small).
   Today: Not built (it needs the maintainer's permission). B pictures are judged by one-thread ffmpeg and this
   machine's Vulkan decoder, since openh264 does not decode them all as the standard says; ffmpeg departs from the
-  standard in two known places. Level 6 streams of the encoder have ffmpeg and drishti alone.
+  standard in the places docs/sources.md lists. Level 6 streams of the encoder have ffmpeg and drishti alone.
   Worth: It settles the two disputed cases without one machine's hardware, and it is the judge that interlaced, 4:4:4,
   SP / SI and MVC work would need.
   Defined by: ITU-T H.264.2 (JM)
 - **Random whole-decoder streams, and order count types 1 and 2 with non-reference pictures, in the gate** (small).
   Today: The random stream generator that compared 3,099 streams with ffmpeg at 0.9.3 lies in the gitignored
-  build/h264-review-093/A and runs in no gate. pic_order_cnt_type 1 and 2 with non-reference pictures are held by unit
-  tests alone; no stream has them.
+  build/h264-review-093/A and runs in no gate; nor do those of 0.9.8's audit, which compared 7,123 x264 and 1,121
+  openh264 streams with ffmpeg and found one defect. pic_order_cnt_type 1 and 2 with non-reference pictures are held by
+  unit tests alone; no stream has them.
   Worth: A change to the decoder (interlace, depth, SIMD) is held today by a fixed corpus and mutated seeds; this
   catches what neither exercises.
   Defined by: 8.2.1.2, 8.2.1.3; the whole decoding process
@@ -848,6 +855,12 @@ judgement. File and line numbers are 0.9.7's (`0893f28`).
   Worth: A long-running service coding many clips grows without bound unless it wraps each in an allocator scope of
   its own (docs/api.md, Your heap).
   Defined by: Not in the specs
+- **Memory that follows a change of picture size** (small).
+  Today: A frame freed at a size change is not regrown at once and has a new one beside it, so a stream whose size
+  changes takes more than its largest size needs: five times in the worst H.264 stream found (5.07 GB against 1.02,
+  ADR 0002), under twice for AV1. (0.9.8's audit.)
+  Worth: Adaptive streaming, where the size changes every few seconds, on a machine with little memory.
+  Defined by: No clause
 - **IVF read and written as a stream** (small).
   Today: The reader takes a whole file in memory (dr_ivf_reader_init, src/ivf.cyr:138) and the writer builds the whole
   file in memory, up to 1 GiB (DR_IVF_MAX_TOTAL, src/ivf.cyr:60).
@@ -864,7 +877,8 @@ judgement. File and line numbers are 0.9.7's (`0893f28`).
   "a unit cut in two is two damaged ones" (docs/api.md:252). av1_decoder_decode wants whole OBUs: one cut short is an
   error that is latched (src/av1_dpb.cyr:680). Either way the decoder stops until a reset.
   Worth: Reading a raw stream from a pipe, a socket or a large file in blocks. Today every caller writes its own start
-  code search and buffer. The H.264 half is small, since h264_scan_* exists.
+  code search and buffer. The H.264 half is small, since h264_scan_* exists; docs/guides/getting-started.md has it as
+  code to copy (0.9.8).
   Defined by: H.264 B.1 (the byte stream), AV1 spec 5.3.1; ffmpeg's parsers join pieces
 - **What a stream is before decoding it, and being told when it changes** (small).
   Today: dr_sniff answers only IVF, Annex B or unknown (src/drishti.cyr:565-583). It cannot tell H.264 from H.265 in
@@ -886,8 +900,7 @@ judgement. File and line numbers are 0.9.7's (`0893f28`).
 - **Where in the stream an error lies** (small).
   Today: A failure is a bare code. docs/api.md's error record has a detail field, but drishti never fills it:
   dr_err_new is called nowhere in src except by dr_err (src/drishti.cyr:498-508). No byte offset, unit type or picture
-  number is given; H.264 counts the units pushed (h264_decoder_units, src/h264_dec.cyr:161, not documented), and AV1's
-  decoder does not report its position in the buffer. There is no log callback.
+  number is given, and AV1's decoder does not report its position in the buffer. There is no log callback.
   Worth: Whoever has to say why a file does not play. It belongs with the item on names for the families' error codes.
   Defined by: No clause; dav1d's logger and dav1d_get_decode_error_data_props, openh264's trace callback
 - **Other sample layouts in and out: 8-bit planes, NV12 / P010, RGB, Y4M** (medium).
@@ -938,13 +951,14 @@ judgement. File and line numbers are 0.9.7's (`0893f28`).
 - **Streams from hardware encoders and real devices** (small).
   Today: AV1's gate holds streams of libaom, rav1e and SVT-AV1; H.264's holds the JVT suite and encodes by x264 and
   openh264. No stream of a hardware encoder (NVENC, VAAPI, a phone, a camera) is in either gate: scripts name none.
+  0.9.8's audit decoded 10 of AMD's encoder and 31 files of ffmpeg's FATE suite as ffmpeg does, by hand.
   Worth: Players meet these streams most. They use other combinations of slices, parameter sets, reference marking and
   ignored units than the software encoders do. A few short pinned files for each family would do.
   Defined by: No clause
 - **Other platforms built and tested: aarch64 Linux, AGNOS, Windows, macOS** (medium).
   Today: CI runs on ubuntu-latest alone (.github/workflows/ci.yml:17), and all gates on x86-64 Linux. The toolchain
   has aarch64, Windows and AGNOS back ends. 0.9.6 repaired exits by a literal 60 found when a test was built for AGNOS
-  (CHANGELOG.md:158), but no gate builds for any of them.
+  (CHANGELOG.md:158), but no gate builds for any of them. Ten suites passed under qemu for aarch64 in 0.9.8's audit.
   Worth: drishti exists for AGNOS, and consumers run on it; phones and single-board computers are aarch64.
   Defined by: No clause; cyrius's cross targets
 - **The conformance gates in CI** (medium).
