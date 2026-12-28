@@ -114,6 +114,7 @@ fn dr_br_init(buf, len): i64 {
 }
 
 # Sticky error code (DR_OK if the reader has never faulted).
+#inline
 fn dr_br_err(br): i64 {
     return load64(br + 24);
 }
@@ -129,11 +130,13 @@ fn dr_br_set_err(br, code): i64 {
 }
 
 # Bits remaining (0 when exhausted or after a fault froze the cursor).
+#inline
 fn dr_br_bits_left(br): i64 {
     return (load64(br + 8) << 3) - load64(br + 16);
 }
 
 # Bit cursor: bits consumed so far.
+#inline
 fn dr_br_bit_pos(br): i64 {
     return load64(br + 16);
 }
@@ -155,6 +158,21 @@ fn dr_br_read_bit(br): i64 {
     var byte = load8(load64(br) + (pos >> 3));
     store64(br + 16, pos + 1);
     return (byte >> (7 - (pos & 7))) & 1;
+}
+
+# v with the next n bits (1 <= n <= 8) shifted in below it: what n calls of dr_br_read_bit would give, the end of the
+# buffer and a faulted reader included, in one look at two bytes where they are there. (CABAC's renormalization.)
+fn dr_br_shift_in(br, v, n): i64 {
+    var pos = load64(br + 16);
+    var at = pos >> 3;
+    if ((load64(br + 24) == DR_OK) && ((at + 2) <= load64(br + 8))) {
+        var w = load16(load64(br) + at);   # little-endian: the first byte is the low one
+        store64(br + 16, pos + n);
+        w = ((w & 255) << 8) | (w >> 8);
+        return (v << n) | ((w >> (16 - (pos & 7) - n)) & ((1 << n) - 1));
+    }
+    while (n > 0) { v = (v << 1) | dr_br_read_bit(br); n = n - 1; }
+    return v;
 }
 
 # Read n bits (0 <= n <= 32), MSB-first, returned right-aligned.
@@ -192,6 +210,12 @@ fn dr_br_peek_bits(br, n): i64 {
     # five bytes from the cursor's byte hold any 32-bit window (at most 7 + 32 = 39 bits)
     var v = 0;
     var k = 0;
+    if ((byte + 5) <= len) {   # all five there: four as one little-endian word, turned round
+        v = load32(buf + byte);
+        v = ((v & 0x00FF00FF) << 8) | ((v >> 8) & 0x00FF00FF);
+        v = ((v & 65535) << 24) | ((v >> 16) << 8) | load8(buf + byte + 4);
+        k = 5;
+    }
     while (k < 5) {
         var b = 0;
         if ((byte + k) < len) { b = load8(buf + byte + k); }
@@ -462,14 +486,29 @@ fn dr_bw_init(cap_hint): i64 {
     if (cap > DR_BW_MAX_BYTES) { return 0; }
     var buf = dr_alloc(cap);
     if (buf == 0) { return 0; }
-    var bw = dr_alloc(40);
+    var bw = dr_alloc(48);
     if (bw == 0) { return 0; }
     store64(bw + 32, dr_alloc_home());
     store64(bw, buf);
     store64(bw + 8, cap);
     store64(bw + 16, 0);
     store64(bw + 24, DR_OK);
+    store64(bw + 40, 0);
     return bw;
+}
+
+# A writer whose bits only are wanted, never its bytes (counts 1): a caller that can work out how many bits it would
+# write may pass them over (dr_bw_pass) without writing them. What dr_bw_put_bit and _bits are given is written still.
+fn dr_bw_set_counts(bw, counts): i64 {
+    store64(bw + 40, counts);
+    return DR_OK;
+}
+fn dr_bw_counts(bw): i64 { return load64(bw + 40); }
+# n bits passed over: the cursor moved, whatever is there left as it is. For a writer that only counts.
+fn dr_bw_pass(bw, n): i64 {
+    var rc = dr_bw_ensure(bw, n);
+    if (rc == DR_OK) { store64(bw + 16, load64(bw + 16) + n); }
+    return rc;
 }
 
 # Sticky error code (DR_OK if the writer has never faulted).

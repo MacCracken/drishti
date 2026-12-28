@@ -29,6 +29,7 @@ enum H264FtxConst {
     H264_FQ_SH4 = 15;        # the shift past MF of a 4x4 coefficient, before + qP / 6
     H264_FQ_SHC = 16;        # ...of a chroma DC one
     H264_FQ_SHY = 17;        # ...of an Intra_16x16 luma DC one
+    H264_FQ_NONE_MAX = 4611686018427387904;   # 2^62
     H264_FQ_TAB_SIZE = 768;  # bytes: MF[ m 0..5 ][ 16 ], raster (i64)
 }
 
@@ -103,34 +104,79 @@ fn h264_fq_level(w, mf, f, sh): i64 {
     return v;
 }
 
+# The coefficient at w quantised as h264_fq_level does, by the MF at mf, to the level at `to`: 1 when it is not 0.
+#inline
+fn h264_fq_put(x, f, sh, to): i64 {
+    if (x < 0) { x = 0 - ((f - x) >> sh); } else { x = (x + f) >> sh; }
+    store64(to, x);
+    return x != 0;
+}
+
 # The 4x4 coefficients w (raster) at qP to levels in zig-zag order (8.5.6 inverted), rounding offset round / 64.
 # first 0: all 16 at lev[ 0..15 ] (LumaLevel4x4); first 1: the 15 AC ones at lev[ 0..14 ] (Intra16x16ACLevel,
 # ChromaACLevel), lev[ 15 ] 0, w[ 0 ] left to the DC transform. Returns how many are not 0.
 fn h264_fq4(w, qp, round, first, lev): i64 {
     var sh = H264_FQ_SH4 + (qp / 6);
     var f = (round << sh) >> 6;
-    var mf = H264_FQ_TAB + ((qp % 6) * 128);
-    var zz = H264_RC_TAB + H264_RC_ZZ;
+    var mf = H264_FQ_TAB + ((qp % 6) << 7);
+    var to = lev - (first << 3);   # where level 0 would go
     var nz = 0;
-    var k = first;
-    var to = lev;
-    while (k < 16) {   # (h264_fq_level, in place)
-        var pos = load64(zz + (k * 8)) * 8;
-        var c = load64(w + pos);
-        var a = c;
-        if (c < 0) { a = 0 - c; }
-        var v = ((a * load64(mf + pos)) + f) >> sh;
-        if (v != 0) {
-            nz = nz + 1;
-            if (v > H264_FQ_MAX) { v = H264_FQ_MAX; }
-            if (c < 0) { v = 0 - v; }
-        }
-        store64(to, v);
-        to = to + 8;
-        k = k + 1;
-    }
-    if (first) { store64(lev + 120, 0); }
+    if (first) { store64(lev + 120, 0); } else { nz = h264_fq_put(load64(w) * load64(mf), f, sh, to); }
+    # Table 8-13's order written out: the raster place of each of the levels 1 .. 15
+    nz = nz + h264_fq_put(load64(w + 8) * load64(mf + 8), f, sh, to + 8);
+    nz = nz + h264_fq_put(load64(w + 32) * load64(mf + 32), f, sh, to + 16);
+    nz = nz + h264_fq_put(load64(w + 64) * load64(mf + 64), f, sh, to + 24);
+    nz = nz + h264_fq_put(load64(w + 40) * load64(mf + 40), f, sh, to + 32);
+    nz = nz + h264_fq_put(load64(w + 16) * load64(mf + 16), f, sh, to + 40);
+    nz = nz + h264_fq_put(load64(w + 24) * load64(mf + 24), f, sh, to + 48);
+    nz = nz + h264_fq_put(load64(w + 48) * load64(mf + 48), f, sh, to + 56);
+    nz = nz + h264_fq_put(load64(w + 72) * load64(mf + 72), f, sh, to + 64);
+    nz = nz + h264_fq_put(load64(w + 96) * load64(mf + 96), f, sh, to + 72);
+    nz = nz + h264_fq_put(load64(w + 104) * load64(mf + 104), f, sh, to + 80);
+    nz = nz + h264_fq_put(load64(w + 80) * load64(mf + 80), f, sh, to + 88);
+    nz = nz + h264_fq_put(load64(w + 56) * load64(mf + 56), f, sh, to + 96);
+    nz = nz + h264_fq_put(load64(w + 88) * load64(mf + 88), f, sh, to + 104);
+    nz = nz + h264_fq_put(load64(w + 112) * load64(mf + 112), f, sh, to + 112);
+    nz = nz + h264_fq_put(load64(w + 120) * load64(mf + 120), f, sh, to + 120);
     return nz;
+}
+
+# The most squared error a 4x4 residual may have and still be certain to quantise to nothing (h264_fq4 at qP and round):
+# by Cauchy and Schwarz W_ij ^ 2 is at most that error times n, the squares of row i of Cf summed times those of row j
+# (rows 0 and 2: 4, rows 1 and 3: 10), and a level is not 0 only from the least t = | W | with t * MF + f >= 1 << sh.
+fn h264_fq_none(qp, round): i64 {
+    var sh = H264_FQ_SH4 + (qp / 6);
+    var f = (round << sh) >> 6;
+    var least = H264_FQ_NONE_MAX;
+    var n = 16;
+    var at = H264_FQ_TAB + ((qp % 6) << 7);   # MF at ( 0, 0 ), ( 0, 1 ) and ( 1, 1 ): n 16, 40 and 100
+    while (n <= 100) {
+        var mf = load64(at);
+        var t = ((1 << sh) - f + mf - 1) / mf;
+        t = ((t * t) - 1) / n;
+        if (t < least) { least = t; }
+        if (n == 16) { n = 40; at = at + 8; } else { n = n + 60; at = at + 32; }
+    }
+    return least;
+}
+
+# A residual x whose AC coefficients alone are wanted as levels (a macroblock's blocks with a DC transform of their
+# own), `d` its squared error and `none` h264_fq_none's at this qP: x[ 0 ] becomes W_00, the 15 levels go to lev (lev[
+# 15 ] 0). Returns how many are not 0.
+fn h264_fq_ac(x, d, none, qp, round, lev): i64 {
+    if (d > none) {
+        h264_ftx4(x, x);
+        return h264_fq4(x, qp, round, 1, lev);
+    }
+    var dc = 0;   # W_00, the sum: all that is left to know
+    var at = x;
+    while (at < (x + 128)) {
+        dc = dc + load64(at) + load64(at + 8) + load64(at + 16) + load64(at + 24);
+        at = at + 32;
+    }
+    store64(x, dc);
+    dr_fill(lev, 0, 128);
+    return 0;
 }
 
 # The Intra_16x16 luma DC: dc[ i * 4 + j ] the 16 blocks' W_00 (block at column j, row i of blocks), transformed in

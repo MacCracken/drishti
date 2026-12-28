@@ -1,0 +1,99 @@
+# tests/h264_words.tcyr (0.9.8): the word-at-a-time forms against the ones they stand for.
+include "src/main.cyr"
+
+var Wt_X = 7;
+fn wt_rnd(n): i64 { Wt_X = ((Wt_X * 1103515245) + 12345) & 2147483647; return (Wt_X >> 8) % n; }
+
+# dr_br_shift_in is n calls of dr_br_read_bit: every place of a short buffer, its end and past it, and a faulted reader
+fn test_shift_in(): i64 {
+    var b[24];
+    var i = 0;
+    while (i < 24) { store8(&b + i, wt_rnd(256)); i = i + 1; }
+    var bad = 0;
+    var len = 0;
+    while (len < 6) {
+        var n = 1;
+        while (n < 9) {
+            var at = 0;
+            while (at <= (len * 8)) {
+                var fault = 0;
+                while (fault < 2) {
+                    var x = dr_br_init(&b, len);
+                    var y = dr_br_init(&b, len);
+                    dr_br_skip(x, at);
+                    dr_br_skip(y, at);
+                    if (fault) { dr_br_set_err(x, DR_ERR_BAD_VLC); dr_br_set_err(y, DR_ERR_BAD_VLC); }
+                    var v = 5;
+                    var k = 0;
+                    while (k < n) { v = (v << 1) | dr_br_read_bit(y); k = k + 1; }
+                    if (dr_br_shift_in(x, 5, n) != v) { bad = bad + 1; }
+                    if ((dr_br_bit_pos(x) != dr_br_bit_pos(y)) || (dr_br_err(x) != dr_br_err(y))) { bad = bad + 1; }
+                    fault = fault + 1;
+                }
+                at = at + 1;
+            }
+            n = n + 1;
+        }
+        len = len + 1;
+    }
+    return assert_eq(bad, 0, "dr_br_shift_in is dr_br_read_bit n times");
+}
+
+# h264_db_still: 0 as soon as one vector, picture or flag of either list differs
+fn test_still(): i64 {
+    var mb = alloc(H264_MB_SIZE);
+    var bad = 0;
+    var k = 0;
+    while (k < 45) {
+        dr_fill(mb, 0, H264_MB_SIZE);
+        store64(mb + 8, H264_MB_B);
+        var i = 0;
+        while (i < 16) { store32(mb + H264_MB_MV + (i * 4), 65541); store32(mb + H264_MB_MV1 + (i * 4), 9); i = i + 1; }
+        i = 0;
+        while (i < 4) {
+            store64(mb + H264_MB_REFPIC + (i * 8), 3);
+            store64(mb + H264_MB_REFPIC1 + (i * 8), 4);
+            store8(mb + H264_MB_PFLAG + i, 3);
+            i = i + 1;
+        }
+        if (k < 32) { store32(mb + H264_MB_MV + ((k >> 4) * 176) + ((k & 15) * 4), 77); }
+        if ((k >= 32) && (k < 40)) { store64(mb + H264_MB_REFPIC + (((k >> 2) & 1) * 176) + ((k & 3) * 8), 8); }
+        if ((k >= 40) && (k < 44)) { store8(mb + H264_MB_PFLAG + (k & 3), 1); }
+        if (h264_db_still(mb) != (k == 44)) { bad = bad + 1; }
+        k = k + 1;
+    }
+    return assert_eq(bad, 0, "h264_db_still sees each vector, picture and flag");
+}
+
+# h264_db_nz is h264_db_coded of the sixteen blocks
+fn test_nz(): i64 {
+    var mb = alloc(H264_MB_SIZE);
+    var bad = 0;
+    var k = 0;
+    while (k < 2000) {
+        dr_fill(mb, 0, H264_MB_SIZE);
+        var i = 0;
+        while (i < 16) { if (wt_rnd(3) == 0) { store8(mb + 80 + i, 1 + wt_rnd(64)); } i = i + 1; }
+        store8(mb + H264_MB_T8, k & 1);
+        var m = h264_db_nz(mb);
+        i = 0;
+        while (i < 16) {
+            if (((m >> (h264_blk_y(i) + (h264_blk_x(i) >> 2))) & 1) != h264_db_coded(mb, i)) { bad = bad + 1; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return assert_eq(bad, 0, "h264_db_nz is h264_db_coded of each block");
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_shift_in();
+    test_still();
+    test_nz();
+    var r = assert_summary();
+    if (r > 100) { return 100; }
+    return r;
+}
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

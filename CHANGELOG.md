@@ -10,6 +10,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   in about a dozen batches, its closeout audit among them, its range extensions after v1.0; and everything AV1 and H.264
   do not have is there too, 128 items by name, each worked out in `docs/development/after-v1.md` with what drishti does
   today. The list was made from the code, not from what the documents admitted: 43 of the items were written nowhere.
+- **H.264 decodes in 35% to 38% fewer instructions, and encodes in 26% to 31% fewer** (0.9.8 bite 2), every picture and
+  every stream byte for byte the same; AV1's decoder, through the shared core, in 5% to 7% fewer. Counted by
+  `scripts/icount.py` on CIF clips: x264 Baseline 2.08 to 1.28 billion for 60 pictures, High 2.81 to 1.84; encoding with
+  every tool 6.41 to 4.72 for 4 pictures, intra alone 3.10 to 2.20 for 3. In eight parts, each measured alone:
+  - the deblocking filter finds a macroblock's strengths from masks, and filters four luma samples at once across
+    horizontal edges;
+  - motion compensation takes a block that lies in the picture as it lies, at whole-sample vectors too, and finds the
+    clamped columns once a block; explicit weights that change nothing are not applied, the others go four samples at once;
+  - `dr_fill` and `dr_copy` go 64 bytes a turn, and CABAC renormalizes in one step;
+  - intra prediction and the 8x8 transform go row by row, and skip the rows without levels;
+  - the encoder counts a trial's bits without writing them, does not transform a block sure to quantise to nothing, and
+    leaves a candidate as soon as what it has spent costs more than the best (the same choice, sooner);
+  - the motion search's SATD and averages go four lanes a word;
+  - 45 small functions are marked `#inline`, which the toolchain honours on functions with branches since 6.7.23.
 
 ## [0.9.7] - 2026-12-27
 

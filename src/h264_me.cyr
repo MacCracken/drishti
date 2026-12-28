@@ -39,10 +39,10 @@ enum H264MeConst {
     H264_ME_SEN = 4096;     # se(v)'s codeNums whose length is kept in a table
     H264_ME_J_MAX = 4611686018427387904;   # 2^62: no candidate yet
     H264_ME_FAR = 1073741824;              # 2^30: a centre no ring is near
-    H264_ME_BIAS = 0x0400040004000400;     # 1024 in each lane: more than half the magnitude a 4-sample sum reaches
+    H264_ME_BIAS = 0x0400040010001000;     # h264_me_satd's biases: 4096 in lanes 0 and 1, 1024 in lanes 2 and 3
+    H264_ME_UP0 = 0x6800580068005800;      # ... and what makes them 32768 in each lane of its last sums
     H264_ME_100 = 0x0100010001000100;
     H264_ME_L32 = 0x00000000FFFFFFFF;
-    H264_ME_H32 = 0xFFFFFFFF00000000;
 }
 
 # H264MeRef (H264_MER_SIZE bytes, kept): one reference picture's four planes
@@ -96,6 +96,7 @@ fn h264_me_init(): i64 {
 }
 
 # The bits of se(v) (9.1.1: codeNum 2 |v| - ( v > 0 ), ue(v)).
+#inline
 fn h264_me_se(v): i64 {
     var k = 0 - (2 * v);
     if (v > 0) { k = (2 * v) - 1; }
@@ -197,19 +198,20 @@ fn h264_me_at(r, xq, yq, w, h, avg, out_ss): i64 {
             if (yf == 2) { one = g + (3 * pb); }   # i, k: j, and h or m
         }
     }
-    var y = 0;
     var to = avg;
-    var n = w * 2;
-    while (y < h) {
-        var x = 0;
-        while (x < n) {
-            store64(to + x, ((load64(one + x) + load64(two + x) + H264_MC_ONE) >> 1) & H264_MC_FF);
-            x = x + 8;
+    while (h > 0) {   # (w is 4, 8 or 16)
+        store64(to, ((load64(one) + load64(two) + H264_MC_ONE) >> 1) & H264_MC_FF);
+        if (w > 4) {
+            store64(to + 8, ((load64(one + 8) + load64(two + 8) + H264_MC_ONE) >> 1) & H264_MC_FF);
+            if (w > 8) {
+                store64(to + 16, ((load64(one + 16) + load64(two + 16) + H264_MC_ONE) >> 1) & H264_MC_FF);
+                store64(to + 24, ((load64(one + 24) + load64(two + 24) + H264_MC_ONE) >> 1) & H264_MC_FF);
+            }
         }
         one = one + ss;
         two = two + ss;
         to = to + H264_MC_ROW;
-        y = y + 1;
+        h = h - 1;
     }
     store64(out_ss, H264_MC_ROW);
     return avg;
@@ -270,67 +272,72 @@ fn h264_me_sad(a, as, b, bs, w, h, most): i64 {
 # The sum of absolute transformed differences of two w x h blocks (as h264_me_sad's): of each 4x4 block the 16 sums H d
 # H, H the 4x4 matrix of +-1 (Hadamard's), their magnitudes; the total halved, rounded down.
 #
-# THE MAGNITUDES of four packed signed lanes (a word whose value is the sum of v_k * 2^( 16 k )): where a lane is
-# negative, so is its bit 15, and adding its 0xFFFF both takes 1 and gives back what it borrowed from the lane above;
-# then every bit of it is turned. s, the 0xFFFF of the negative lanes, makes |v| = ( v + s ) ^ s.
+# FOUR LANES OF 16 BITS a word, each the value and a bias that keeps it positive wherever lanes are taken apart. One
+# bias, added to the first row's differences, goes through every butterfly: the four sums down the columns have 4096 in
+# lanes 0 and 1 and 1024 in 2 and 3 (values within +-1020), so lanes 0, 1 plus and less lanes 2, 3 have 5120 and 3072
+# (+-2040), and the last sums and differences 10240 or 6144, and 0.
+#
+# THE MAGNITUDES. The 16 sums of a block add up to 16 times its first difference d00 (every other sample is added as
+# often as it is taken away), so the sum of their magnitudes, twice the positive ones' less all, is twice ( the positive
+# ones' sum - 8 d00 ): half of it is that. A lane holding v + 32768 has bit 15 set where v >= 0, the rest then v.
 fn h264_me_satd(a, as, b, bs, w, h, most): i64 {
+    var as2 = as << 1;
+    var bs2 = bs << 1;
+    var as3 = as2 + as;
+    var bs3 = bs2 + bs;
     var sum = 0;
-    var y = 0;
-    var wide = w * 2;
-    while (y < h) {
-        var x = 0;
-        while (x < wide) {
-            var pa = a + x;
-            var pb = b + x;
-            # the four rows' differences, each four packed lanes; then down the columns
-            var d0 = load64(pa) - load64(pb);
-            var d1 = load64(pa + as) - load64(pb + bs);
-            pa = pa + (2 * as);
-            pb = pb + (2 * bs);
-            var d2 = load64(pa) - load64(pb);
-            var d3 = load64(pa + as) - load64(pb + bs);
+    while (h > 0) {
+        var pos = 0;     # the positive sums, a lane 4080 at most in each of 4 words of each of 4 blocks: 65280
+        var first = 0;   # in lane 0 the blocks' d00
+        var x = w;
+        while (x > 0) {
+            # the four rows' differences; then down the columns
+            var d0 = (load64(a) - load64(b)) + H264_ME_BIAS;
+            var d1 = load64(a + as) - load64(b + bs);
+            var d2 = load64(a + as2) - load64(b + bs2);
+            var d3 = load64(a + as3) - load64(b + bs3);
+            first = first + d0;
             var s0 = d0 + d1;
             var s1 = d0 - d1;
             var s2 = d2 + d3;
             var s3 = d2 - d3;
-            d0 = s0 + s2 + H264_ME_BIAS;   # each lane within +-1020, now 4 .. 2044: no borrow left between them
-            d1 = s1 + s3 + H264_ME_BIAS;
-            d2 = (s0 - s2) + H264_ME_BIAS;
-            d3 = (s1 - s3) + H264_ME_BIAS;
-            # columns 0 and 2, and 1 and 3, of rows two by two; their sums and differences
+            d0 = s0 + s2;
+            d1 = s1 + s3;
+            d2 = s0 - s2;
+            d3 = s1 - s3;
+            # lanes 0 and 1 of two rows, and 2 and 3; their sums and differences
+            s0 = ((d0 << 32) >> 32) | (d1 << 32);
+            s1 = (d0 >> 32) | ((d1 >> 32) << 32);
+            s2 = ((d2 << 32) >> 32) | (d3 << 32);
+            s3 = (d2 >> 32) | ((d3 >> 32) << 32);
+            d0 = s0 + s1;
+            d1 = s0 - s1;
+            d2 = s2 + s3;
+            d3 = s2 - s3;
+            # the even lanes of a sum and a difference, and the odd ones
             s0 = (d0 & H264_MC_LO) | ((d1 & H264_MC_LO) << 16);
             s1 = ((d0 >> 16) & H264_MC_LO) | (d1 & (H264_MC_LO << 16));
             s2 = (d2 & H264_MC_LO) | ((d3 & H264_MC_LO) << 16);
             s3 = ((d2 >> 16) & H264_MC_LO) | (d3 & (H264_MC_LO << 16));
-            d0 = s0 + s1;                          # 2 biases in each lane
-            d1 = (s0 - s1) + (2 * H264_ME_BIAS);   # none, and 2 put back
-            d2 = s2 + s3;
-            d3 = (s2 - s3) + (2 * H264_ME_BIAS);
-            # the low halves hold columns 0 and 1's of two rows, the high ones 2 and 3's
-            s0 = (d0 & H264_ME_L32) | (d2 << 32);
-            s1 = (d0 >> 32) | (d2 & H264_ME_H32);
-            s2 = (d1 & H264_ME_L32) | (d3 << 32);
-            s3 = (d1 >> 32) | (d3 & H264_ME_H32);
-            d0 = (s0 + s1) - (4 * H264_ME_BIAS);
-            d1 = s0 - s1;
-            d2 = (s2 + s3) - (4 * H264_ME_BIAS);
-            d3 = s2 - s3;
-            s0 = ((d0 >> 15) & H264_MC_ONE) * 65535;
-            s1 = ((d1 >> 15) & H264_MC_ONE) * 65535;
-            s2 = ((d2 >> 15) & H264_MC_ONE) * 65535;
-            s3 = ((d3 >> 15) & H264_MC_ONE) * 65535;
-            # each magnitude 4080 at most: the four words' lanes sum within 16 bits
-            d0 = ((d0 + s0) ^ s0) + ((d1 + s1) ^ s1) + ((d2 + s2) ^ s2) + ((d3 + s3) ^ s3);
-            d0 = (d0 & H264_MC_LO) + ((d0 >> 16) & H264_MC_LO);
-            sum = sum + (d0 & H264_ME_L32) + (d0 >> 32);
-            x = x + 8;
+            d0 = s0 + s1 + H264_ME_UP0;
+            d1 = (s0 - s1) + H264_MC_TOP;
+            d2 = s2 + s3 + H264_ME_UP0;
+            d3 = (s2 - s3) + H264_MC_TOP;
+            pos = pos + (d0 & (((d0 >> 15) & H264_MC_ONE) * 32767)) + (d1 & (((d1 >> 15) & H264_MC_ONE) * 32767));
+            pos = pos + (d2 & (((d2 >> 15) & H264_MC_ONE) * 32767)) + (d3 & (((d3 >> 15) & H264_MC_ONE) * 32767));
+            a = a + 8;
+            b = b + 8;
+            x = x - 4;
         }
-        if ((sum >> 1) >= most) { return sum >> 1; }
-        a = a + (4 * as);
-        b = b + (4 * bs);
-        y = y + 4;
+        pos = (pos & H264_MC_LO) + ((pos >> 16) & H264_MC_LO);
+        first = (((first - (w << 10)) & 65535) ^ 32768) - 32768;   # its bias off: a block 4096
+        sum = sum + (pos & H264_ME_L32) + (pos >> 32) - (first << 3);
+        if (sum >= most) { return sum; }
+        a = a + (as << 2) - (w << 1);
+        b = b + (bs << 2) - (w << 1);
+        h = h - 4;
     }
-    return sum >> 1;
+    return sum;
 }
 
 # ================================================================
@@ -349,12 +356,14 @@ fn h264_me_window(m, mx, my, w, h, hmax, vmax): i64 {
     store64(m + H264_ME_HY, h264_db_clip3(0 - vq, vq - 1, (((h - 16 - my) + H264_ME_OUT) * 4) - 1));
     return 0;
 }
+#inline
 fn h264_me_inside(m, x, y): i64 {
     return (x >= load64(m + H264_ME_LX)) && (x <= load64(m + H264_ME_HX)) && (y >= load64(m + H264_ME_LY))
     && (y <= load64(m + H264_ME_HY));
 }
 
 # lambda times the bits of the vector ( x, y )'s difference from the predicted one.
+#inline
 fn h264_me_rate(m, x, y): i64 {
     return load64(m + H264_ME_LAM) * (h264_me_se(x - load64(m + H264_ME_PX)) + h264_me_se(y - load64(m + H264_ME_PY)));
 }
@@ -440,6 +449,7 @@ fn h264_me_hex(m, cx, cy, dx, dy, px, py): i64 {
 fn h264_me_round(v, lo, hi): i64 {
     return h264_db_clip3((lo + 3) >>> 2, hi >>> 2, (v + 2) >>> 2);
 }
+#inline
 fn h264_me_start(m, x, y): i64 {
     return h264_me_try(m, h264_me_round(x, load64(m + H264_ME_LX), load64(m + H264_ME_HX)),
       h264_me_round(y, load64(m + H264_ME_LY), load64(m + H264_ME_HY)));

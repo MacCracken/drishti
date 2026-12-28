@@ -147,15 +147,24 @@ fn h264_enc_p_luma(e, p, addr, slice, mb, mx, my, qp, out_d0): i64 {
             var best_d = d0;
             var best_bits = none;
             var tc = 0;
-            h264_ftx4(x4, x4);
-            var nz = h264_fq4(x4, qp, H264ENC_ROUND_INTER, 0, lev);
+            var nz = 0;
+            if (d0 > load64(e + H264E_NONE + 8)) {
+                h264_ftx4(x4, x4);
+                nz = h264_fq4(x4, qp, H264ENC_ROUND_INTER, 0, lev);
+            } else {
+                dr_fill(lev, 0, 128);   # (h264_fq_none: no level is left)
+            }
             if (nz != 0) {
                 var keep = h264_enc_fits(lev, qp, 0);
                 if (keep) {
                     var b = h264_cavlc_block_write(0, nc, 0, 15, 16, lev, &tc);
-                    h264_rc_resid(lev, qp, 0, r, flat);
-                    var d = h264_enc_p_sse(at, ss, pred, 32, r);
-                    keep = h264_enc_cost(e, d, b) < h264_enc_cost(e, d0, none);
+                    var d = 0;
+                    keep = h264_enc_cost(e, 0, b) < h264_enc_cost(e, d0, none);   # (the bits alone may cost more)
+                    if (keep) {
+                        h264_rc_resid(lev, qp, 0, r, flat);
+                        d = h264_enc_p_sse(at, ss, pred, 32, r);
+                        keep = h264_enc_cost(e, d, b) < h264_enc_cost(e, d0, none);
+                    }
                     if (keep) { best_d = d; best_bits = b; any = 1; }
                 }
                 if (keep == 0) { tc = 0; dr_fill(lev, 0, 128); }
@@ -220,6 +229,8 @@ fn h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, out_d0): i64 {
     var any_ac = 0;
     var any_dc = 0;
     var c = 0;
+    var d0b[32];     # 32 bytes: a component's four blocks' part of d0 (i64),
+    var ac[32];      # and how many AC levels each has
     while (c < 2) {
         var ss = dr_frame_plane_stride(src, 1 + c) * 2;
         var from = dr_frame_plane_ptr(src, 1 + c) + ((my >> 1) * ss) + mx;
@@ -230,10 +241,14 @@ fn h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, out_d0): i64 {
             var top = (b >> 1) * 4;
             var left = (b & 1) * 8;   # (bytes)
             var w = s + H264ES_W;
-            d0 = d0 + h264_enc_p_residual(from + (top * ss) + left, ss, base + (top * 16) + left, 16, w);
-            h264_ftx4(w, w);
+            var db = h264_enc_p_residual(from + (top * ss) + left, ss, base + (top * 16) + left, 16, w);
+            var nz = h264_fq_ac(w, db, load64(e + H264E_NONE + 24), qpc, H264ENC_ROUND_INTER,
+              co + H264_COEF_CAC + (((c * 4) + b) * 128));
             store64(s + H264ES_DC + (b * 8), load64(w));
-            any_ac = any_ac + h264_fq4(w, qpc, H264ENC_ROUND_INTER, 1, co + H264_COEF_CAC + (((c * 4) + b) * 128));
+            store64(&d0b + (b * 8), db);
+            store64(&ac + (b * 8), nz);
+            d0 = d0 + db;
+            any_ac = any_ac + nz;
             b = b + 1;
         }
         any_dc = any_dc + h264_fq_chroma_dc(s + H264ES_DC, qpc, H264ENC_ROUND_INTER, cdc);
@@ -243,13 +258,22 @@ fn h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, out_d0): i64 {
             var offy = (b >> 1) * 4;
             var at = from + (offy * ss) + ((b & 1) * 8);
             var pred = base + (offy * 16) + ((b & 1) * 8);
-            dr_fill(lev, 0, 128);
-            store64(lev, load64(s + H264ES_DC + (b * 8)));
-            h264_rc_resid(lev, qpc, 1, s + H264ES_R, flat);
-            d1 = d1 + h264_enc_p_sse(at, ss, pred, 16, s + H264ES_R);
-            dr_copy(lev + 8, co + H264_COEF_CAC + (((c * 4) + b) * 128), 120);
-            h264_rc_resid(lev, qpc, 1, s + H264ES_R, flat);
-            d2 = d2 + h264_enc_p_sse(at, ss, pred, 16, s + H264ES_R);
+            var dv = load64(s + H264ES_DC + (b * 8));
+            var dd = load64(&d0b + (b * 8));   # the block's error with its DC alone: d0's when that is 0
+            if (dv != 0) {
+                dr_fill(lev, 0, 128);
+                store64(lev, dv);
+                h264_rc_resid(lev, qpc, 1, s + H264ES_R, flat);
+                dd = h264_enc_p_sse(at, ss, pred, 16, s + H264ES_R);
+            }
+            d1 = d1 + dd;
+            if (load64(&ac + (b * 8)) != 0) {   # (without AC levels the error with all is the DC's)
+                store64(lev, dv);
+                dr_copy(lev + 8, co + H264_COEF_CAC + (((c * 4) + b) * 128), 120);
+                h264_rc_resid(lev, qpc, 1, s + H264ES_R, flat);
+                dd = h264_enc_p_sse(at, ss, pred, 16, s + H264ES_R);
+            }
+            d2 = d2 + dd;
             b = b + 1;
         }
         c = c + 1;
@@ -325,9 +349,12 @@ fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best): i64 {
     var d0c = 0;
     dr_fill(co + H264_COEF_DC, 0, 128);
     var d = h264_enc_p_luma(e, p, addr, slice, mb, mx, my, qp, &d0);
+    # whatever the chroma, neither can win
+    if ((h264_enc_cost(e, d, 1) >= best) && (h264_enc_cost(e, d0, 1) >= best)) { return best; }
     d = d + h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, &d0c);
     var bits = 0;
-    if ((h264_mb_cbp_luma(mb) + h264_mb_cbp_chroma(mb)) != 0) {
+    # (either's bits are counted only when its error alone costs less than the best)
+    if (((h264_mb_cbp_luma(mb) + h264_mb_cbp_chroma(mb)) != 0) && (h264_enc_cost(e, d, 1) < best)) {
         bits = h264_enc_p_bits(e, p, addr, slice, qp);
         if (bits != H264ENC_J_MAX) {
             var j = h264_enc_cost(e, d, bits + 1);
@@ -336,7 +363,8 @@ fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best): i64 {
     }
     store64(mb + 24, 0);
     store64(mb + 32, 0);
-    bits = h264_enc_p_bits(e, p, addr, slice, qp);
+    bits = H264ENC_J_MAX;
+    if (h264_enc_cost(e, d0 + d0c, 1) < best) { bits = h264_enc_p_bits(e, p, addr, slice, qp); }
     if (bits != H264ENC_J_MAX) {
         var j0 = h264_enc_cost(e, d0 + d0c, bits + 1);
         if (j0 < best) { best = j0; h264_enc_keep(e, mb, co); }

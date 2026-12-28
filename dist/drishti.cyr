@@ -142,14 +142,22 @@ fn dr_alloc_inject(): i64 {
 # the arena zeroes every allocation and a reference slot copies every block it saves, megabytes a frame, so the
 # word loop is what keeps the memory bound cheap. dst / src should be 8-aligned (every allocation is).
 fn dr_fill(dst, byte, n): i64 {
-    var w = byte & 255;
-    w = w | (w << 8);
-    w = w | (w << 16);
-    w = w | (w << 32);
-    var i = 0;
-    var nw = n & (0 - 8);
-    while (i < nw) { store64(dst + i, w); i = i + 8; }
-    while (i < n) { store8(dst + i, byte); i = i + 1; }
+    var w = (byte & 255) * 0x0101010101010101;
+    var p = dst;
+    while (n >= 64) {   # eight words a turn: most of a word by word loop is the loop
+        store64(p, w);
+        store64(p + 8, w);
+        store64(p + 16, w);
+        store64(p + 24, w);
+        store64(p + 32, w);
+        store64(p + 40, w);
+        store64(p + 48, w);
+        store64(p + 56, w);
+        p = p + 64;
+        n = n - 64;
+    }
+    while (n >= 8) { store64(p, w); p = p + 8; n = n - 8; }
+    while (n > 0) { store8(p, w); p = p + 1; n = n - 1; }
     return dst;
 }
 # Table fills: store v0 .. v(N-1) as i64 at t[off .. off + N) (dr_fill19: at p[0 .. 19), the caller's offset in the
@@ -191,10 +199,22 @@ fn dr_fill22(t, off, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11,
     return 0;
 }
 fn dr_copy(dst, src, n): i64 {
-    var i = 0;
-    var nw = n & (0 - 8);
-    while (i < nw) { store64(dst + i, load64(src + i)); i = i + 8; }
-    while (i < n) { store8(dst + i, load8(src + i)); i = i + 1; }
+    var p = dst;
+    while (n >= 64) {   # as dr_fill; in order, so that a dst below an overlapping src is right as before
+        store64(p, load64(src));
+        store64(p + 8, load64(src + 8));
+        store64(p + 16, load64(src + 16));
+        store64(p + 24, load64(src + 24));
+        store64(p + 32, load64(src + 32));
+        store64(p + 40, load64(src + 40));
+        store64(p + 48, load64(src + 48));
+        store64(p + 56, load64(src + 56));
+        p = p + 64;
+        src = src + 64;
+        n = n - 64;
+    }
+    while (n >= 8) { store64(p, load64(src)); p = p + 8; src = src + 8; n = n - 8; }
+    while (n > 0) { store8(p, load8(src)); p = p + 1; src = src + 1; n = n - 1; }
     return dst;
 }
 # alloc(), counted
@@ -727,6 +747,7 @@ fn dr_br_init(buf, len): i64 {
 }
 
 # Sticky error code (DR_OK if the reader has never faulted).
+#inline
 fn dr_br_err(br): i64 {
     return load64(br + 24);
 }
@@ -742,11 +763,13 @@ fn dr_br_set_err(br, code): i64 {
 }
 
 # Bits remaining (0 when exhausted or after a fault froze the cursor).
+#inline
 fn dr_br_bits_left(br): i64 {
     return (load64(br + 8) << 3) - load64(br + 16);
 }
 
 # Bit cursor: bits consumed so far.
+#inline
 fn dr_br_bit_pos(br): i64 {
     return load64(br + 16);
 }
@@ -768,6 +791,21 @@ fn dr_br_read_bit(br): i64 {
     var byte = load8(load64(br) + (pos >> 3));
     store64(br + 16, pos + 1);
     return (byte >> (7 - (pos & 7))) & 1;
+}
+
+# v with the next n bits (1 <= n <= 8) shifted in below it: what n calls of dr_br_read_bit would give, the end of the
+# buffer and a faulted reader included, in one look at two bytes where they are there. (CABAC's renormalization.)
+fn dr_br_shift_in(br, v, n): i64 {
+    var pos = load64(br + 16);
+    var at = pos >> 3;
+    if ((load64(br + 24) == DR_OK) && ((at + 2) <= load64(br + 8))) {
+        var w = load16(load64(br) + at);   # little-endian: the first byte is the low one
+        store64(br + 16, pos + n);
+        w = ((w & 255) << 8) | (w >> 8);
+        return (v << n) | ((w >> (16 - (pos & 7) - n)) & ((1 << n) - 1));
+    }
+    while (n > 0) { v = (v << 1) | dr_br_read_bit(br); n = n - 1; }
+    return v;
 }
 
 # Read n bits (0 <= n <= 32), MSB-first, returned right-aligned.
@@ -805,6 +843,12 @@ fn dr_br_peek_bits(br, n): i64 {
     # five bytes from the cursor's byte hold any 32-bit window (at most 7 + 32 = 39 bits)
     var v = 0;
     var k = 0;
+    if ((byte + 5) <= len) {   # all five there: four as one little-endian word, turned round
+        v = load32(buf + byte);
+        v = ((v & 0x00FF00FF) << 8) | ((v >> 8) & 0x00FF00FF);
+        v = ((v & 65535) << 24) | ((v >> 16) << 8) | load8(buf + byte + 4);
+        k = 5;
+    }
     while (k < 5) {
         var b = 0;
         if ((byte + k) < len) { b = load8(buf + byte + k); }
@@ -1075,14 +1119,29 @@ fn dr_bw_init(cap_hint): i64 {
     if (cap > DR_BW_MAX_BYTES) { return 0; }
     var buf = dr_alloc(cap);
     if (buf == 0) { return 0; }
-    var bw = dr_alloc(40);
+    var bw = dr_alloc(48);
     if (bw == 0) { return 0; }
     store64(bw + 32, dr_alloc_home());
     store64(bw, buf);
     store64(bw + 8, cap);
     store64(bw + 16, 0);
     store64(bw + 24, DR_OK);
+    store64(bw + 40, 0);
     return bw;
+}
+
+# A writer whose bits only are wanted, never its bytes (counts 1): a caller that can work out how many bits it would
+# write may pass them over (dr_bw_pass) without writing them. What dr_bw_put_bit and _bits are given is written still.
+fn dr_bw_set_counts(bw, counts): i64 {
+    store64(bw + 40, counts);
+    return DR_OK;
+}
+fn dr_bw_counts(bw): i64 { return load64(bw + 40); }
+# n bits passed over: the cursor moved, whatever is there left as it is. For a writer that only counts.
+fn dr_bw_pass(bw, n): i64 {
+    var rc = dr_bw_ensure(bw, n);
+    if (rc == DR_OK) { store64(bw + 16, load64(bw + 16) + n); }
+    return rc;
 }
 
 # Sticky error code (DR_OK if the writer has never faulted).
@@ -1721,6 +1780,7 @@ enum DrFrameOff {
 
 # Clip1(x) — clamp a reconstructed sample to the valid range for a bit
 # depth: Clip3(0, (1<<BitDepth)-1, x). The workhorse of reconstruction.
+#inline
 fn dr_clip1(x, bit_depth): i64 {
     var hi = (1 << bit_depth) - 1;
     if (x < 0) { return 0; }
@@ -2086,9 +2146,11 @@ fn dr_frame_height(f): i64 { return load64(f + DR_FRAME_HEIGHT); }
 fn dr_frame_subx(f): i64 { return load64(f + DR_FRAME_SUBX); }
 fn dr_frame_suby(f): i64 { return load64(f + DR_FRAME_SUBY); }
 fn dr_frame_border(f): i64 { return load64(f + DR_FRAME_BORDER); }
+#inline
 fn dr_frame_plane_ptr(f, p): i64 { return load64(f + DR_FRAME_PLANE_PTR + (p * 8)); }
 fn dr_frame_plane_width(f, p): i64 { return load64(f + DR_FRAME_PLANE_W + (p * 8)); }
 fn dr_frame_plane_height(f, p): i64 { return load64(f + DR_FRAME_PLANE_H + (p * 8)); }
+#inline
 fn dr_frame_plane_stride(f, p): i64 { return load64(f + DR_FRAME_PLANE_STRIDE + (p * 8)); }
 # The ALLOCATED plane extent, which a codec may legitimately write beyond the VISIBLE one:
 # prediction covers a block's nominal extent, and the band between the two is read back by
@@ -51025,6 +51087,7 @@ fn h264_cavlc_by_value(t): i64 {
 }
 
 # Table `id`'s first entry index and its entry count.
+#inline
 fn h264_cavlc_start(id): i64 { return load64(load64(H264_CAVLC_T + 8) + (id * 16)); }
 fn h264_cavlc_count(id): i64 { return load64(load64(H264_CAVLC_T + 8) + (id * 16) + 8); }
 fn h264_cavlc_entry(i): i64 { return load64(load64(H264_CAVLC_T) + (i * 8)); }
@@ -51105,7 +51168,7 @@ fn h264_cavlc_tr(pos, name, v): i64 {
 # its level_prefix), total_zeros and run_before — the elements JM's trace prints.
 fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
     var i = 0;
-    while (i < max_num) { store64(coeff + (i * 8), 0); i = i + 1; }
+    dr_fill(coeff, 0, max_num << 3);
     store64(out_tc, 0);
     var pos = dr_br_bit_pos(br);
     var tok = h264_cavlc_vlc(br, h264_cavlc_column(nc));
@@ -51211,6 +51274,7 @@ fn h264_cavlc_block(br, nc, start_idx, end_idx, max_num, coeff, out_tc): i64 {
 # ================================================================
 
 # The codeword of `value` in table `id`: code | (length << 20), or 0 when the table codes no such value.
+#inline
 fn h264_cavlc_code_of(id, value): i64 {
     if ((value < 0) || (value >= H264_CAVLC_VALS)) { return 0; }
     return load64(load64(H264_CAVLC_T + 32) + (((id * H264_CAVLC_VALS) + value) * 8));
@@ -51226,6 +51290,7 @@ fn h264_cavlc_cbp_code(cbp, intra): i64 {
 
 # Write (bw != 0) or only measure (bw 0) the codeword of `value` in table `id`. Returns its length in bits, or
 # -DR_ERR_BOUNDS when the table has none.
+#inline
 fn h264_cavlc_put_vlc(bw, id, value): i64 {
     var c = h264_cavlc_code_of(id, value);
     if (c == 0) { return 0 - DR_ERR_BOUNDS; }
@@ -51296,25 +51361,30 @@ fn h264_cavlc_block_write(bw, nc, start_idx, end_idx, max_num, coeff, out_tc): i
     var run = H264_CAVLC_RUNS;       # runVal[ 16 ]: the zeros just below each level
     var tc = 0;
     var t1 = 0;
-    var ones = 1;                    # 1 while every level so far is +-1
-    var zeros = 0;                   # the zeros below the last level found
-    var total_zeros = 0;
-    var i = end_idx;
-    while (i >= start_idx) {
-        var v = load64(coeff + (i * 8));
-        if (v == 0) {
-            if (tc > 0) { zeros = zeros + 1; total_zeros = total_zeros + 1; }
-        } else {
-            if ((v < H264_CAVLC_LEVEL_MIN) || (v > H264_CAVLC_LEVEL_MAX)) { return 0 - DR_ERR_BOUNDS; }
-            if (tc > 0) { store64(run + ((tc - 1) * 8), zeros); }
-            zeros = 0;
-            store64(level + (tc * 8), v);
-            if ((v != 1) && (v != (0 - 1))) { ones = 0; }
-            if ((ones != 0) && (t1 < 3)) { t1 = t1 + 1; }
+    var low = coeff + (start_idx << 3);
+    var at = coeff + (end_idx << 3);
+    # the zeros above the last level, four at a time
+    while (((at - 24) >= low) && ((load64(at) | load64(at - 8) | load64(at - 16) | load64(at - 24)) == 0)) {
+        at = at - 32;
+    }
+    while ((at >= low) && (load64(at) == 0)) { at = at - 8; }
+    var total_zeros = 0;             # (what lies at `at` and below, less the levels there)
+    if (at >= low) { total_zeros = ((at - low) >> 3) + 1; }
+    var top = at;                    # the level before the one looked for
+    while (at >= low) {
+        var v = load64(at);
+        if (v != 0) {
+            if (((v + 32768) >> 16) != 0) { return 0 - DR_ERR_BOUNDS; }   # H264_CAVLC_LEVEL_MIN .. _MAX
+            if (tc > 0) { store64(run + (tc << 3) - 8, ((top - at) >> 3) - 1); }
+            top = at;
+            store64(level + (tc << 3), v);
+            if ((t1 == tc) && (t1 < 3) && ((v == 1) || ((v + 1) == 0))) { t1 = t1 + 1; }   # +-1 like every one before
             tc = tc + 1;
         }
-        i = i - 1;
+        at = at - 8;
     }
+    total_zeros = total_zeros - tc;
+    var i = 0;
     store64(out_tc, tc);
     var bits = h264_cavlc_put_vlc(bw, h264_cavlc_column(nc), (tc * 4) + t1);
     if (bits < 0) { return bits; }
@@ -51758,6 +51828,7 @@ fn h264_cabac_new(): i64 {
 }
 
 # m (which 0) or n (1) of ctxIdx `ctx` for initialisation type `t`, from the table.
+#inline
 fn h264_cabac_mn(ctx, t, which): i64 {
     var v = (load64(H264_CABAC_MN + (ctx * 8)) >> ((16 * t) + (8 * which))) & 255;
     return (v ^ 128) - 128;
@@ -51816,15 +51887,11 @@ fn h264_cabac_offset(cab): i64 { return load64(cab + 8); }
 
 # 9.3.3.2.2: while codIRange < 256, double it and shift one bit into codIOffset.
 fn h264_cabac_renorm(cab, range, off): i64 {
-    var br = load64(cab + 16);
-    var r = range;
-    var o = off;
-    while (r < 256) {
-        r = r << 1;
-        o = (o << 1) | dr_br_read_bit(br);
-    }
-    store64(cab, r);
-    store64(cab + 8, o);
+    var n = 0;   # 7 at most: a range is 2 or more
+    while (range < 256) { range = range << 1; n = n + 1; }
+    if (n != 0) { off = dr_br_shift_in(load64(cab + 16), off, n); }
+    store64(cab, range);
+    store64(cab + 8, off);
     return 0;
 }
 
@@ -51832,27 +51899,28 @@ fn h264_cabac_renorm(cab, range, off): i64 {
 # (9.3.3.2.1.1). Returns the bin; a reader error is left sticky on the reader.
 fn h264_cabac_decision(cab, ctx): i64 {
     var cp = cab + H264_CABAC_CTX + ctx;
-    var sv = load8(cp);
-    var s = sv >> 1;
-    var mps = sv & 1;
+    var sv = load8(cp);   # pStateIdx * 2 + valMPS
     var range = load64(cab);
     var off = load64(cab + 8);
-    var e = load64(H264_CABAC_ST + (s * 8));
-    var lps = (e >> (((range >> 6) & 3) * 8)) & 255;   # rangeTabLPS[ pStateIdx ][ qCodIRangeIdx ] (9-25, 9-26)
+    var e = load64(H264_CABAC_ST + ((sv >> 1) << 3));
+    var lps = (e >> (((range >> 6) & 3) << 3)) & 255;   # rangeTabLPS[ pStateIdx ][ qCodIRangeIdx ] (9-25, 9-26)
+    var bin = sv & 1;
     range = range - lps;
-    var bin = mps;
-    if (off >= range) {
-        bin = 1 - mps;
-        off = off - range;
-        range = lps;
-        if (s == 0) { mps = 1 - mps; }
-        s = (e >> 32) & 255;   # transIdxLPS
-    } else {
-        s = (e >> 40) & 255;   # transIdxMPS
+    if (off < range) {
+        store8(cp, ((e >> 39) & 510) | bin);   # transIdxMPS * 2 + valMPS
+        if (range >= 256) { store64(cab, range); return bin; }
+        # renormalized by one bit: a codIRange of 256 or more less its codIRangeLPS is 128 at least
+        store64(cab, range << 1);
+        store64(cab + 8, dr_br_shift_in(load64(cab + 16), off, 1));
+        return bin;
     }
-    store8(cp, (s * 2) + mps);
-    h264_cabac_renorm(cab, range, off);
-    return bin;
+    # valMPS turns where pStateIdx is 0
+    store8(cp, ((e >> 31) & 510) | (bin ^ (sv < 2)));   # transIdxLPS
+    var n = 0;
+    while (lps < 256) { lps = lps << 1; n = n + 1; }
+    store64(cab, lps);
+    store64(cab + 8, dr_br_shift_in(load64(cab + 16), off - range, n));
+    return 1 - bin;
 }
 
 # DecodeBypass (9.3.3.2.3).
@@ -51882,6 +51950,7 @@ fn h264_cabac_terminate(cab): i64 {
 }
 
 # The trace of one element decoded from bit `pos` on.
+#inline
 fn h264_cabac_tr(pos, name, v): i64 {
     if (H264_TR_ON != 0) { h264_tr_emit(H264_TR_BASE + pos, name, v); }
     return 0;
@@ -52224,7 +52293,7 @@ fn h264_cabac_block_ctx(cat, which): i64 {
 fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n): i64 {
     var br = load64(cab + 16);
     var i = 0;
-    while (i < max_num) { store64(coeff + (i * 8), 0); i = i + 1; }
+    dr_fill(coeff, 0, max_num << 3);
     store64(out_n, 0);
     var pos = dr_br_bit_pos(br);
     if (max_num == 64) {
@@ -52235,9 +52304,9 @@ fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n
         if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
         if (cbf == 0) { return DR_OK; }
     }
-    var sig[64];   # significant_coeff_flag[ 0..63 ] (64 bytes: one per coefficient, maxNumCoeff at most 64)
-    i = 0;
-    while (i < max_num) { store8(&sig + i, 0); i = i + 1; }
+    # significant_coeff_flag[ 0..63 ] (64 bytes: one per coefficient, maxNumCoeff at most 64), set from start_idx to
+    # num - 1, the last one, by the loop below and after it, and read there alone
+    var sig[64];
     var so = h264_cabac_block_ctx(cat, 0);
     var lo = h264_cabac_block_ctx(cat, 1);
     var num = end_idx + 1;
@@ -52538,8 +52607,10 @@ fn h264_pic_begin(p, sps): i64 {
     return DR_OK;
 }
 
+#inline
 fn h264_pic_width(p): i64 { return load64(p); }
 fn h264_pic_height(p): i64 { return load64(p + 8); }
+#inline
 fn h264_pic_mb(p, addr): i64 { return load64(p + 16) + (addr * H264_MB_SIZE); }
 fn h264_pic_coef(p): i64 { return load64(p + 40); }
 fn h264_pic_slices(p): i64 { return load64(p + 24); }
@@ -52589,25 +52660,33 @@ fn h264_pic_complete(p): i64 {
 }
 
 fn h264_mb_slice(mb): i64 { return load64(mb); }
+#inline
 fn h264_mb_kind(mb): i64 { return load64(mb + 8); }
 fn h264_mb_type(mb): i64 { return load64(mb + 16); }
 fn h264_mb_cbp_luma(mb): i64 { return load64(mb + 24); }
 fn h264_mb_cbp_chroma(mb): i64 { return load64(mb + 32); }
+#inline
 fn h264_mb_qp(mb): i64 { return load64(mb + 40); }
 fn h264_mb_i16_mode(mb): i64 { return load64(mb + 48); }
 fn h264_mb_chroma_mode(mb): i64 { return load64(mb + 56); }
 fn h264_mb_i4_mode(mb, blk): i64 { return load8(mb + 64 + blk); }
+#inline
 fn h264_mb_tc_luma(mb, blk): i64 { return load8(mb + 80 + blk); }
+#inline
 fn h264_mb_t8(mb): i64 { return load8(mb + H264_MB_T8); }   # transform_size_8x8_flag
 fn h264_mb_tc_chroma(mb, c, blk): i64 { return load8(mb + 96 + (c * 4) + blk); }
+#inline
 fn h264_mb_ref(mb, q): i64 { return load8(mb + H264_MB_REF + q); }
 fn h264_mb_sub(mb, q): i64 { return load8(mb + H264_MB_SUB + q); }
 # mvd_l0 component `comp` (0 x, 1 y) of 4x4 block `blk`, sign-extended from its 16 bits.
 fn h264_mb_mvd(mb, blk, comp): i64 { return (load16(mb + H264_MB_MVD + (blk * 4) + (comp * 2)) ^ 32768) - 32768; }
 # mvL0 component `comp` of 4x4 block `blk` (8.4.1), sign-extended.
+#inline
 fn h264_mb_mv(mb, blk, comp): i64 { return (load16(mb + H264_MB_MV + (blk * 4) + (comp * 2)) ^ 32768) - 32768; }
 # the id of the reference picture 8x8 quarter q is predicted from
+#inline
 fn h264_mb_refpic(mb, q): i64 { return load64(mb + H264_MB_REFPIC + (q * 8)); }
+#inline
 fn h264_mb_refpic1(mb, q): i64 { return load64(mb + H264_MB_REFPIC1 + (q * 8)); }
 # 1 when the macroblock is coded in an Inter prediction mode (P_Skip or a P macroblock type of Table 7-13).
 # list 1's ref_idx of quarter q, the prediction bits of quarter q (H264_MB_PRED), list 1's mvd of a 4x4 block
@@ -52615,13 +52694,17 @@ fn h264_mb_ref1(mb, q): i64 { return load8(mb + H264_MB_REF1 + q); }
 fn h264_mb_pred(mb, q): i64 { return load8(mb + H264_MB_PRED + q); }
 fn h264_mb_mvd1(mb, blk, comp): i64 { return (load16(mb + H264_MB_MVD1 + (blk * 4) + (comp * 2)) ^ 32768) - 32768; }
 # 1 for a skipped macroblock: P_Skip or B_Skip (9.3.3.1.1's "mb_type equal to P_Skip or B_Skip")
+#inline
 fn h264_mb_pflag(mb, q): i64 { return load8(mb + H264_MB_PFLAG + q); }
+#inline
 fn h264_mb_mv1(mb, blk, comp): i64 { return (load16(mb + H264_MB_MV1 + (blk * 4) + (comp * 2)) ^ 32768) - 32768; }
+#inline
 fn h264_mb_skipped(mb): i64 {
     var k = load64(mb + 8);
     return (k == H264_MB_P_SKIP) || (k == H264_MB_B_SKIP);
 }
 
+#inline
 fn h264_mb_is_inter(mb): i64 {
     var k = load64(mb + 8);
     return (k == H264_MB_P_SKIP) || (k == H264_MB_P) || (k == H264_MB_B_SKIP) || (k == H264_MB_B);
@@ -52648,9 +52731,12 @@ fn h264_mb_neighbour(p, addr, which, slice): i64 {
 }
 
 # 6.4.3's inverse 4x4 luma block scan: the block's x (which 0) or y (1) in samples.
+#inline
 fn h264_blk_x(blk): i64 { return ((blk & 4) << 1) + ((blk & 1) << 2); }
+#inline
 fn h264_blk_y(blk): i64 { return ((blk & 8) >> 0) + ((blk & 2) << 1); }
 # 6.4.13.1: the 4x4 luma block holding luma location ( x, y ) of a macroblock.
+#inline
 fn h264_blk_at(x, y): i64 {
     return (8 * (y >> 3)) + (4 * (x >> 3)) + (2 * ((y & 7) >> 2)) + ((x & 7) >> 2);
 }
@@ -52690,6 +52776,7 @@ fn h264_mb_nb_chroma(p, addr, blk, which, slice, out_mb): i64 {
 # nN of 9.2.1 step 6 for the block (n_mb, n_blk) of plane `plane` (0 luma, 1 Cb,
 # 2 Cr): an I_PCM macroblock counts 16; any other the block's TotalCoeff (0
 # where its coded_block_pattern bit left it uncoded).
+#inline
 fn h264_mb_nn(p, n_mb, n_blk, plane): i64 {
     var mb = h264_pic_mb(p, n_mb);
     if (load64(mb + 8) == H264_MB_PCM) { return 16; }
@@ -52946,6 +53033,7 @@ fn h264_mbc_cbp(p, cab, addr, slice, mb): i64 {
 # 9.3.3.1.1.9's condTermFlagN, for a neighbouring macroblock n (-1 not available), whether its transform block
 # transBlockN is available, and that block's coded_block_flag: 1 for n not available and the current macroblock
 # Intra (`intra`), 0 for it Inter; 1 for an I_PCM n; 0 for no transBlockN; else the flag.
+#inline
 fn h264_mbc_cbf_term(p, n, avail, flag, intra): i64 {
     if (n < 0) { return intra; }
     if (load64(h264_pic_mb(p, n) + 8) == H264_MB_PCM) { return 1; }
@@ -52954,6 +53042,7 @@ fn h264_mbc_cbf_term(p, n, avail, flag, intra): i64 {
 }
 
 # 1 when macroblock n codes transform blocks: available, neither P_Skip nor I_PCM.
+#inline
 fn h264_mbc_codes(p, n): i64 {
     if (n < 0) { return 0; }
     var mb = h264_pic_mb(p, n);
@@ -53029,6 +53118,7 @@ fn h264_mb_block(p, br, addr, slice, cat, blk, c, start_idx, end_idx, max_num, c
 # ================================================================
 
 # intraMxMPredModeN for the neighbour (n_mb, n_blk) of 8.3.1.1 step 3, when dcPredModePredictedFlag is 0.
+#inline
 fn h264_mb_pred_mode_n(p, n_mb, n_blk): i64 {
     var mb = h264_pic_mb(p, n_mb);
     if (load64(mb + 8) != H264_MB_I4X4) { return 2; }
@@ -53939,6 +54029,7 @@ fn h264_mv_ref_poc(p, list, i): i64 {
     if (list == 1) { refs = load64(p + H264_PIC_REFS1); }
     return load64(refs + (i * H264_REF_ENT) + 16);
 }
+#inline
 fn h264_mv_ref_long(p, list, i): i64 {
     var refs = load64(p + H264_PIC_REFS);
     if (list == 1) { refs = load64(p + H264_PIC_REFS1); }
@@ -54591,6 +54682,11 @@ fn h264_mbw_block(p, bw, addr, slice, cat, blk, c, start_idx, end_idx, max_num, 
     var nc = 0 - 1;
     if (cat < 3) { nc = h264_mb_nc(p, addr, blk, 0, slice); }
     if (cat == 4) { nc = h264_mb_nc(p, addr, blk, c + 1, slice); }
+    if ((bw != 0) && dr_bw_counts(bw)) {   # (a trial: the block's bits are enough)
+        var n = h264_cavlc_block_write(0, nc, start_idx, end_idx, max_num, coeff, out_tc);
+        if (n > 0) { dr_bw_pass(bw, n); }
+        return n;
+    }
     return h264_cavlc_block_write(bw, nc, start_idx, end_idx, max_num, coeff, out_tc);
 }
 
@@ -55050,9 +55146,9 @@ fn h264_mbw_end(bw, run): i64 {
 # scripts/refs/h264_inter_ref.py --check runs this arithmetic over every value of both ranges; tests/h264_recon.tcyr
 # holds the functions to that port at the extremes too (reference pictures of 0 and 255 that reach both ends).
 #
-# THE CLIP. A lane v = t + K (K the bias left, t the value): ( v | 0x8000 ) - K leaves bit 15 set where t >= 0, t below
-# it; a lane whose bit 15 is clear becomes 0; then t < 512, so bit 8 set means t > 255, and the lane's low byte is
-# filled with ones before everything above it is masked away.
+# THE CLIP. A lane v = t + K (K the bias left, t the value): v + 0x8000 - K has bit 15 set where t >= 0, t below it; a
+# lane whose bit 15 is clear becomes 0; then t < 512, so bit 8 set means t > 255, and the lane's low byte is filled with
+# ones before everything above it is masked away.
 #
 # READING PAST A BLOCK: the filters read whole words, up to three samples past the columns they need, so a block is
 # filtered straight from the reference only when that fits inside the picture; otherwise, and wherever the vector
@@ -55063,8 +55159,8 @@ enum H264McConst {
     H264_MC_TOP  = 0x8000800080008000;   # bit 15 of each lane
     H264_MC_FF   = 0x00FF00FF00FF00FF;
     H264_MC_7FF  = 0x07FF07FF07FF07FF;
-    H264_MC_80   = 0x0050005000500050;   # the 6-tap bias left after >> 5
-    H264_MC_336  = 0x0150015001500150;   # j's after >> 10
+    H264_MC_80   = 0x7FB07FB07FB07FB0;   # 32768 less the 6-tap bias left after >> 5, 80
+    H264_MC_336  = 0x7EB07EB07EB07EB0;   # ... less j's after >> 10, 336
     H264_MC_BIAS = 0x0A000A000A000A00;   # 2560
     H264_MC_B16  = 0x0A100A100A100A10;   # 2560 + 16
     H264_MC_LO   = 0x0000FFFF0000FFFF;   # the even lanes, as 32-bit ones
@@ -55098,18 +55194,37 @@ fn h264_mc_init(): i64 {
 # the plane, into the scratch's EDGE, H264_MC_WIDE bytes a row.
 fn h264_mc_edge(base, ss, pw, ph, x0, y0, cols, rows): i64 {
     var out = H264_MC_SCR + H264_MC_EDGE;
-    var r = 0;
-    while (r < rows) {
-        var row = base + (h264_db_clip3(0, ph - 1, y0 + r) * ss);
-        var to = out + (r * H264_MC_WIDE);
+    var from = h264_db_clip3(0, cols, 0 - x0);     # columns 0 .. from - 1 lie left of the plane,
+    var to = h264_db_clip3(from, cols, pw - x0);   # to .. cols - 1 right of it; those between are read as they are
+    var words = from + ((to - from) & (0 - 4));
+    var d = out;
+    while (rows > 0) {
+        var y = y0;
+        if (y < 0) { y = 0; }
+        if (y >= ph) { y = ph - 1; }
+        var row = base + (y * ss);
         var c = 0;
-        while (c < cols) {
-            store16(to + (c * 2), load16(row + (h264_db_clip3(0, pw - 1, x0 + c) * 2)));
-            c = c + 1;
+        var v = load16(row);
+        while (c < from) { store16(d + (c << 1), v); c = c + 1; }
+        var s = row + (x0 << 1);
+        while (c < words) { store64(d + (c << 1), load64(s + (c << 1))); c = c + 4; }
+        while (c < to) { store16(d + (c << 1), load16(s + (c << 1))); c = c + 1; }
+        if (c < cols) {
+            v = load16(row + (pw << 1) - 2);
+            while (c < cols) { store16(d + (c << 1), v); c = c + 1; }
         }
-        r = r + 1;
+        d = d + H264_MC_WIDE;
+        y0 = y0 + 1;
+        rows = rows - 1;
     }
     return out;
+}
+
+# THE CLIP (above) of four lanes holding t + 32768
+#inline
+fn h264_mc_clip(v): i64 {
+    v = v & (((v >> 15) & H264_MC_ONE) * 0x7FFF);
+    return (v | (((v >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF;
 }
 
 # w x h samples copied (w a multiple of 4, or 2: a chroma block of a 4x4 luma one)
@@ -55156,23 +55271,21 @@ fn h264_mc_avg(dst, ds, src, ss, w, h): i64 {
 # b (8-241, 8-243): the half samples right of w x h integer samples, src the first of them (s is the b of the row
 # below, 8-248: src a row on)
 fn h264_mc_h(src, ss, dst, ds, w, h): i64 {
-    var y = 0;
-    while (y < h) {
+    while (h > 0) {
         var s = src;
         var d = dst;
-        var e = dst + (w * 2);
-        while (d < e) {
-            var v = load64(s - 4) + load64(s + 6) + (20 * (load64(s) + load64(s + 2))) + H264_MC_B16;
-            v = ((v - (5 * (load64(s - 2) + load64(s + 4)))) >> 5) & H264_MC_7FF;
-            v = (v | H264_MC_TOP) - H264_MC_80;
-            v = v & (((v >> 15) & H264_MC_ONE) * 0x7FFF);
-            store64(d, (v | (((v >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF);
+        var n = w;
+        while (n > 0) {
+            var v = load64(s - 4) + load64(s + 6) + ((load64(s) + load64(s + 2)) * 20) + H264_MC_B16;
+            v = ((v - ((load64(s - 2) + load64(s + 4)) * 5)) >> 5) & H264_MC_7FF;
+            store64(d, h264_mc_clip(v + H264_MC_80));
             s = s + 8;
             d = d + 8;
+            n = n - 4;
         }
         src = src + ss;
         dst = dst + ds;
-        y = y + 1;
+        h = h - 1;
     }
     return 0;
 }
@@ -55180,24 +55293,23 @@ fn h264_mc_h(src, ss, dst, ds, w, h): i64 {
 # h (8-242, 8-244): the half samples below w x h integer samples (m is the h of the column right, 8-249: src a sample
 # on)
 fn h264_mc_v(src, ss, dst, ds, w, h): i64 {
-    var y = 0;
-    var s2 = ss * 2;
-    while (y < h) {
+    var s2 = ss << 1;
+    var s3 = s2 + ss;
+    while (h > 0) {
         var s = src;
         var d = dst;
-        var e = dst + (w * 2);
-        while (d < e) {
-            var v = load64(s - s2) + load64(s + s2 + ss) + (20 * (load64(s) + load64(s + ss))) + H264_MC_B16;
-            v = ((v - (5 * (load64(s - ss) + load64(s + s2)))) >> 5) & H264_MC_7FF;
-            v = (v | H264_MC_TOP) - H264_MC_80;
-            v = v & (((v >> 15) & H264_MC_ONE) * 0x7FFF);
-            store64(d, (v | (((v >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF);
+        var n = w;
+        while (n > 0) {
+            var v = load64(s - s2) + load64(s + s3) + ((load64(s) + load64(s + ss)) * 20) + H264_MC_B16;
+            v = ((v - ((load64(s - ss) + load64(s + s2)) * 5)) >> 5) & H264_MC_7FF;
+            store64(d, h264_mc_clip(v + H264_MC_80));
             s = s + 8;
             d = d + 8;
+            n = n - 4;
         }
         src = src + ss;
         dst = dst + ds;
-        y = y + 1;
+        h = h - 1;
     }
     return 0;
 }
@@ -55206,38 +55318,38 @@ fn h264_mc_v(src, ss, dst, ds, w, h): i64 {
 # rounding, no clip), then the filter across them.
 fn h264_mc_j(src, ss, dst, ds, w, h): i64 {
     var j1 = H264_MC_SCR + H264_MC_J1;
-    var s2 = ss * 2;
-    var y = 0;
-    while (y < h) {
+    var s2 = ss << 1;
+    var s3 = s2 + ss;
+    while (h > 0) {
         var s = src - 4;
         var t = j1;
-        var te = j1 + (w * 2) + 10;
-        while (t < te) {
-            var a = load64(s - s2) + load64(s + s2 + ss) + (20 * (load64(s) + load64(s + ss))) + H264_MC_BIAS;
-            store64(t, a - (5 * (load64(s - ss) + load64(s + s2))));
+        var n = w + 5;
+        while (n > 0) {
+            var a = load64(s - s2) + load64(s + s3) + ((load64(s) + load64(s + ss)) * 20) + H264_MC_BIAS;
+            store64(t, a - ((load64(s - ss) + load64(s + s2)) * 5));
             s = s + 8;
             t = t + 8;
+            n = n - 4;
         }
         t = j1 + 4;   # column 0
         var d = dst;
-        var e = dst + (w * 2);
-        while (d < e) {
+        n = w;
+        while (n > 0) {
             var af = load64(t - 4) + load64(t + 6);   # (each at most 2 * 13270: within its lane)
             var cd = load64(t) + load64(t + 2);
             var be = load64(t - 2) + load64(t + 4);
-            var v = (af & H264_MC_LO) + (20 * (cd & H264_MC_LO)) + H264_MC_JK - (5 * (be & H264_MC_LO));
-            var o = ((af >> 16) & H264_MC_LO) + (20 * ((cd >> 16) & H264_MC_LO)) + H264_MC_JK;
-            o = o - (5 * ((be >> 16) & H264_MC_LO));
+            var v = (af & H264_MC_LO) + ((cd & H264_MC_LO) * 20) + H264_MC_JK - ((be & H264_MC_LO) * 5);
+            var o = ((af >> 16) & H264_MC_LO) + (((cd >> 16) & H264_MC_LO) * 20) + H264_MC_JK;
+            o = o - (((be >> 16) & H264_MC_LO) * 5);
             v = ((v >> 10) & H264_MC_3FF) | (((o >> 10) & H264_MC_3FF) << 16);
-            v = (v | H264_MC_TOP) - H264_MC_336;
-            v = v & (((v >> 15) & H264_MC_ONE) * 0x7FFF);
-            store64(d, (v | (((v >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF);
+            store64(d, h264_mc_clip(v + H264_MC_336));
             t = t + 8;
             d = d + 8;
+            n = n - 4;
         }
         src = src + ss;
         dst = dst + ds;
-        y = y + 1;
+        h = h - 1;
     }
     return 0;
 }
@@ -55251,6 +55363,9 @@ fn h264_mc_luma(ref, pw, ph, xa, ya, w, h, mvx, mvy, dst, ds): i64 {
     var yf = mvy & 3;   # (8-226)
     var ss = dr_frame_plane_stride(ref, 0) * 2;
     var src = dr_frame_plane_ptr(ref, 0);
+    if (((xf | yf) == 0) && (xi >= 0) && (yi >= 0) && ((xi + w) <= pw) && ((yi + h) <= ph)) {
+        return h264_mc_copy(src + (yi * ss) + (xi << 1), ss, dst, ds, w, h);   # G, inside the picture
+    }
     if ((xi >= 2) && (yi >= 2) && ((xi + w + 6) <= pw) && ((yi + h + 3) <= ph)) {
         src = src + (yi * ss) + (xi * 2);
     } else {
@@ -55296,6 +55411,9 @@ fn h264_mc_chroma(ref, plane, cw, ch, xc, yc, w, h, mvx, mvy, dst, ds): i64 {
     var yf = mvy & 7;   # (8-230)
     var ss = dr_frame_plane_stride(ref, plane) * 2;
     var src = dr_frame_plane_ptr(ref, plane);
+    if (((xf | yf) == 0) && (xi >= 0) && (yi >= 0) && ((xi + w) <= cw) && ((yi + h) <= ch)) {
+        return h264_mc_copy(src + (yi * ss) + (xi << 1), ss, dst, ds, w, h);
+    }
     if ((xi >= 0) && (yi >= 0) && ((xi + w) < cw) && ((yi + h) < ch)) {
         src = src + (yi * ss) + (xi * 2);
     } else {
@@ -55348,7 +55466,28 @@ fn h264_mc_weigh_one(dst, ds, w, h, pwt, list, ri, c): i64 {
     }
     var round = 0;
     if (logwd >= 1) { round = 1 << (logwd - 1); }
+    if ((wt == (1 << logwd)) && (o == 0)) { return 0; }   # (7.4.3.2's inferred weights: v again)
     var y = 0;
+    if ((wt >= 0) && (wt < 128) && (w != 2)) {   # four at a time: v * w + 2^( logWD - 1 ) is 0 .. 32449, a lane
+        var mask = (65535 >> logwd) * H264_MC_ONE;
+        round = round * H264_MC_ONE;
+        o = (o + 32768) * H264_MC_ONE;   # an offset is -128 .. 127
+        while (y < h) {
+            var n = 0;
+            while (n < (w << 1)) {
+                var q = (((load64(dst + n) * wt) + round) >> logwd) & mask;
+                # t = the value less its excess past 255, both no less than 0
+                q = q + o;
+                q = q & (((q >> 15) & H264_MC_ONE) * 0x7FFF);
+                var e = ((255 + 32768) * H264_MC_ONE) - q;
+                store64(dst + n, (255 * H264_MC_ONE) - (e & (((e >> 15) & H264_MC_ONE) * 0x7FFF)));
+                n = n + 8;
+            }
+            dst = dst + ds;
+            y = y + 1;
+        }
+        return 0;
+    }
     while (y < h) {
         var x = 0;
         while (x < (w * 2)) {
@@ -55460,10 +55599,10 @@ enum H264MeConst {
     H264_ME_SEN = 4096;     # se(v)'s codeNums whose length is kept in a table
     H264_ME_J_MAX = 4611686018427387904;   # 2^62: no candidate yet
     H264_ME_FAR = 1073741824;              # 2^30: a centre no ring is near
-    H264_ME_BIAS = 0x0400040004000400;     # 1024 in each lane: more than half the magnitude a 4-sample sum reaches
+    H264_ME_BIAS = 0x0400040010001000;     # h264_me_satd's biases: 4096 in lanes 0 and 1, 1024 in lanes 2 and 3
+    H264_ME_UP0 = 0x6800580068005800;      # ... and what makes them 32768 in each lane of its last sums
     H264_ME_100 = 0x0100010001000100;
     H264_ME_L32 = 0x00000000FFFFFFFF;
-    H264_ME_H32 = 0xFFFFFFFF00000000;
 }
 
 # H264MeRef (H264_MER_SIZE bytes, kept): one reference picture's four planes
@@ -55517,6 +55656,7 @@ fn h264_me_init(): i64 {
 }
 
 # The bits of se(v) (9.1.1: codeNum 2 |v| - ( v > 0 ), ue(v)).
+#inline
 fn h264_me_se(v): i64 {
     var k = 0 - (2 * v);
     if (v > 0) { k = (2 * v) - 1; }
@@ -55618,19 +55758,20 @@ fn h264_me_at(r, xq, yq, w, h, avg, out_ss): i64 {
             if (yf == 2) { one = g + (3 * pb); }   # i, k: j, and h or m
         }
     }
-    var y = 0;
     var to = avg;
-    var n = w * 2;
-    while (y < h) {
-        var x = 0;
-        while (x < n) {
-            store64(to + x, ((load64(one + x) + load64(two + x) + H264_MC_ONE) >> 1) & H264_MC_FF);
-            x = x + 8;
+    while (h > 0) {   # (w is 4, 8 or 16)
+        store64(to, ((load64(one) + load64(two) + H264_MC_ONE) >> 1) & H264_MC_FF);
+        if (w > 4) {
+            store64(to + 8, ((load64(one + 8) + load64(two + 8) + H264_MC_ONE) >> 1) & H264_MC_FF);
+            if (w > 8) {
+                store64(to + 16, ((load64(one + 16) + load64(two + 16) + H264_MC_ONE) >> 1) & H264_MC_FF);
+                store64(to + 24, ((load64(one + 24) + load64(two + 24) + H264_MC_ONE) >> 1) & H264_MC_FF);
+            }
         }
         one = one + ss;
         two = two + ss;
         to = to + H264_MC_ROW;
-        y = y + 1;
+        h = h - 1;
     }
     store64(out_ss, H264_MC_ROW);
     return avg;
@@ -55691,67 +55832,72 @@ fn h264_me_sad(a, as, b, bs, w, h, most): i64 {
 # The sum of absolute transformed differences of two w x h blocks (as h264_me_sad's): of each 4x4 block the 16 sums H d
 # H, H the 4x4 matrix of +-1 (Hadamard's), their magnitudes; the total halved, rounded down.
 #
-# THE MAGNITUDES of four packed signed lanes (a word whose value is the sum of v_k * 2^( 16 k )): where a lane is
-# negative, so is its bit 15, and adding its 0xFFFF both takes 1 and gives back what it borrowed from the lane above;
-# then every bit of it is turned. s, the 0xFFFF of the negative lanes, makes |v| = ( v + s ) ^ s.
+# FOUR LANES OF 16 BITS a word, each the value and a bias that keeps it positive wherever lanes are taken apart. One
+# bias, added to the first row's differences, goes through every butterfly: the four sums down the columns have 4096 in
+# lanes 0 and 1 and 1024 in 2 and 3 (values within +-1020), so lanes 0, 1 plus and less lanes 2, 3 have 5120 and 3072
+# (+-2040), and the last sums and differences 10240 or 6144, and 0.
+#
+# THE MAGNITUDES. The 16 sums of a block add up to 16 times its first difference d00 (every other sample is added as
+# often as it is taken away), so the sum of their magnitudes, twice the positive ones' less all, is twice ( the positive
+# ones' sum - 8 d00 ): half of it is that. A lane holding v + 32768 has bit 15 set where v >= 0, the rest then v.
 fn h264_me_satd(a, as, b, bs, w, h, most): i64 {
+    var as2 = as << 1;
+    var bs2 = bs << 1;
+    var as3 = as2 + as;
+    var bs3 = bs2 + bs;
     var sum = 0;
-    var y = 0;
-    var wide = w * 2;
-    while (y < h) {
-        var x = 0;
-        while (x < wide) {
-            var pa = a + x;
-            var pb = b + x;
-            # the four rows' differences, each four packed lanes; then down the columns
-            var d0 = load64(pa) - load64(pb);
-            var d1 = load64(pa + as) - load64(pb + bs);
-            pa = pa + (2 * as);
-            pb = pb + (2 * bs);
-            var d2 = load64(pa) - load64(pb);
-            var d3 = load64(pa + as) - load64(pb + bs);
+    while (h > 0) {
+        var pos = 0;     # the positive sums, a lane 4080 at most in each of 4 words of each of 4 blocks: 65280
+        var first = 0;   # in lane 0 the blocks' d00
+        var x = w;
+        while (x > 0) {
+            # the four rows' differences; then down the columns
+            var d0 = (load64(a) - load64(b)) + H264_ME_BIAS;
+            var d1 = load64(a + as) - load64(b + bs);
+            var d2 = load64(a + as2) - load64(b + bs2);
+            var d3 = load64(a + as3) - load64(b + bs3);
+            first = first + d0;
             var s0 = d0 + d1;
             var s1 = d0 - d1;
             var s2 = d2 + d3;
             var s3 = d2 - d3;
-            d0 = s0 + s2 + H264_ME_BIAS;   # each lane within +-1020, now 4 .. 2044: no borrow left between them
-            d1 = s1 + s3 + H264_ME_BIAS;
-            d2 = (s0 - s2) + H264_ME_BIAS;
-            d3 = (s1 - s3) + H264_ME_BIAS;
-            # columns 0 and 2, and 1 and 3, of rows two by two; their sums and differences
+            d0 = s0 + s2;
+            d1 = s1 + s3;
+            d2 = s0 - s2;
+            d3 = s1 - s3;
+            # lanes 0 and 1 of two rows, and 2 and 3; their sums and differences
+            s0 = ((d0 << 32) >> 32) | (d1 << 32);
+            s1 = (d0 >> 32) | ((d1 >> 32) << 32);
+            s2 = ((d2 << 32) >> 32) | (d3 << 32);
+            s3 = (d2 >> 32) | ((d3 >> 32) << 32);
+            d0 = s0 + s1;
+            d1 = s0 - s1;
+            d2 = s2 + s3;
+            d3 = s2 - s3;
+            # the even lanes of a sum and a difference, and the odd ones
             s0 = (d0 & H264_MC_LO) | ((d1 & H264_MC_LO) << 16);
             s1 = ((d0 >> 16) & H264_MC_LO) | (d1 & (H264_MC_LO << 16));
             s2 = (d2 & H264_MC_LO) | ((d3 & H264_MC_LO) << 16);
             s3 = ((d2 >> 16) & H264_MC_LO) | (d3 & (H264_MC_LO << 16));
-            d0 = s0 + s1;                          # 2 biases in each lane
-            d1 = (s0 - s1) + (2 * H264_ME_BIAS);   # none, and 2 put back
-            d2 = s2 + s3;
-            d3 = (s2 - s3) + (2 * H264_ME_BIAS);
-            # the low halves hold columns 0 and 1's of two rows, the high ones 2 and 3's
-            s0 = (d0 & H264_ME_L32) | (d2 << 32);
-            s1 = (d0 >> 32) | (d2 & H264_ME_H32);
-            s2 = (d1 & H264_ME_L32) | (d3 << 32);
-            s3 = (d1 >> 32) | (d3 & H264_ME_H32);
-            d0 = (s0 + s1) - (4 * H264_ME_BIAS);
-            d1 = s0 - s1;
-            d2 = (s2 + s3) - (4 * H264_ME_BIAS);
-            d3 = s2 - s3;
-            s0 = ((d0 >> 15) & H264_MC_ONE) * 65535;
-            s1 = ((d1 >> 15) & H264_MC_ONE) * 65535;
-            s2 = ((d2 >> 15) & H264_MC_ONE) * 65535;
-            s3 = ((d3 >> 15) & H264_MC_ONE) * 65535;
-            # each magnitude 4080 at most: the four words' lanes sum within 16 bits
-            d0 = ((d0 + s0) ^ s0) + ((d1 + s1) ^ s1) + ((d2 + s2) ^ s2) + ((d3 + s3) ^ s3);
-            d0 = (d0 & H264_MC_LO) + ((d0 >> 16) & H264_MC_LO);
-            sum = sum + (d0 & H264_ME_L32) + (d0 >> 32);
-            x = x + 8;
+            d0 = s0 + s1 + H264_ME_UP0;
+            d1 = (s0 - s1) + H264_MC_TOP;
+            d2 = s2 + s3 + H264_ME_UP0;
+            d3 = (s2 - s3) + H264_MC_TOP;
+            pos = pos + (d0 & (((d0 >> 15) & H264_MC_ONE) * 32767)) + (d1 & (((d1 >> 15) & H264_MC_ONE) * 32767));
+            pos = pos + (d2 & (((d2 >> 15) & H264_MC_ONE) * 32767)) + (d3 & (((d3 >> 15) & H264_MC_ONE) * 32767));
+            a = a + 8;
+            b = b + 8;
+            x = x - 4;
         }
-        if ((sum >> 1) >= most) { return sum >> 1; }
-        a = a + (4 * as);
-        b = b + (4 * bs);
-        y = y + 4;
+        pos = (pos & H264_MC_LO) + ((pos >> 16) & H264_MC_LO);
+        first = (((first - (w << 10)) & 65535) ^ 32768) - 32768;   # its bias off: a block 4096
+        sum = sum + (pos & H264_ME_L32) + (pos >> 32) - (first << 3);
+        if (sum >= most) { return sum; }
+        a = a + (as << 2) - (w << 1);
+        b = b + (bs << 2) - (w << 1);
+        h = h - 4;
     }
-    return sum >> 1;
+    return sum;
 }
 
 # ================================================================
@@ -55770,12 +55916,14 @@ fn h264_me_window(m, mx, my, w, h, hmax, vmax): i64 {
     store64(m + H264_ME_HY, h264_db_clip3(0 - vq, vq - 1, (((h - 16 - my) + H264_ME_OUT) * 4) - 1));
     return 0;
 }
+#inline
 fn h264_me_inside(m, x, y): i64 {
     return (x >= load64(m + H264_ME_LX)) && (x <= load64(m + H264_ME_HX)) && (y >= load64(m + H264_ME_LY))
     && (y <= load64(m + H264_ME_HY));
 }
 
 # lambda times the bits of the vector ( x, y )'s difference from the predicted one.
+#inline
 fn h264_me_rate(m, x, y): i64 {
     return load64(m + H264_ME_LAM) * (h264_me_se(x - load64(m + H264_ME_PX)) + h264_me_se(y - load64(m + H264_ME_PY)));
 }
@@ -55861,6 +56009,7 @@ fn h264_me_hex(m, cx, cy, dx, dy, px, py): i64 {
 fn h264_me_round(v, lo, hi): i64 {
     return h264_db_clip3((lo + 3) >>> 2, hi >>> 2, (v + 2) >>> 2);
 }
+#inline
 fn h264_me_start(m, x, y): i64 {
     return h264_me_try(m, h264_me_round(x, load64(m + H264_ME_LX), load64(m + H264_ME_HX)),
       h264_me_round(y, load64(m + H264_ME_LY), load64(m + H264_ME_HY)));
@@ -56252,6 +56401,7 @@ fn h264_rc_scales(p): i64 {
 }
 
 # QPC (8.5.8) for luma QP qpy and the component's offset, 8 bits (QpBdOffsetC 0).
+#inline
 fn h264_rc_qpc(qpy, off): i64 {
     var qpi = qpy + off;
     if (qpi < 0) { qpi = 0; }
@@ -56263,7 +56413,9 @@ fn h264_rc_qpc(qpy, off): i64 {
 # Prediction (8.3)
 # ================================================================
 
+#inline
 fn h264_rc_top(p, x): i64 { return load64(p + ((1 + x) * 8)); }
+#inline
 fn h264_rc_left(p, lb, y): i64 {
     if (y < 0) { return load64(p); }
     return load64(p + ((lb + y) * 8));
@@ -56561,6 +56713,7 @@ fn h264_rc_filter8(p, flags, q): i64 {
 }
 
 # a and c of three neighbouring samples weighted ( 1, 2, 1 ), rounded (the directional modes' filter)
+#inline
 fn h264_rc_121(a, b, c): i64 { return (a + (2 * b) + c + 2) >> 2; }
 
 # Intra_8x8 (8.3.2.2.2 - 8.3.2.2.10): pred8x8L[ x, y ] at out[ y * 8 + x ] for Intra8x8PredMode `mode` from P (25
@@ -56594,89 +56747,112 @@ fn h264_rc_pred8(p, flags, mode, q, out): i64 {
         if ((has_t == 0) && has_l) { dc = (sl + 4) >> 3; }   # (8-92)
         if (has_t && (has_l == 0)) { dc = (st + 4) >> 3; }   # (8-93)
     }
-    # the corner's value of modes 4, 5 and 6 (8-99, 8-102, 8-106)
-    var corner = 0;
-    if (all3) { corner = h264_rc_121(h264_rc_left(q, 17, 0), load64(q), h264_rc_top(q, 0)); }
+    if (mode == 0) { return h264_rc_rows8(q + 8, 0, out); }   # (8-89)
     var y = 0;
-    while (y < 8) {
-        var x = 0;
-        while (x < 8) {
-            var v = dc;
-            if (mode == 0) { v = h264_rc_top(q, x); }        # (8-89)
-            if (mode == 1) { v = h264_rc_left(q, 17, y); }   # (8-90)
-            if (mode == 3) {
-                if ((x + y) == 14) {   # (8-95)
-                    v = (h264_rc_top(q, 14) + (3 * h264_rc_top(q, 15)) + 2) >> 2;
-                } else {   # (8-96)
-                    v = h264_rc_121(h264_rc_top(q, x + y), h264_rc_top(q, x + y + 1), h264_rc_top(q, x + y + 2));
-                }
-            }
-            if (mode == 4) {
-                v = corner;
-                if (x > y) {   # (8-97)
-                    v = h264_rc_121(h264_rc_top(q, x - y - 2), h264_rc_top(q, x - y - 1), h264_rc_top(q, x - y));
-                }
-                if (x < y) {   # (8-98)
-                    v = h264_rc_121(h264_rc_left(q, 17, y - x - 2), h264_rc_left(q, 17, y - x - 1),
-                      h264_rc_left(q, 17, y - x));
-                }
-            }
-            if (mode == 5) {
-                var zvr = (2 * x) - y;
-                var a = x - (y >> 1);
-                v = corner;
-                if ((zvr >= 0) && ((zvr & 1) == 0)) {   # (8-100)
-                    v = (h264_rc_top(q, a - 1) + h264_rc_top(q, a) + 1) >> 1;
-                }
-                if ((zvr >= 0) && ((zvr & 1) == 1)) {   # (8-101)
-                    v = h264_rc_121(h264_rc_top(q, a - 2), h264_rc_top(q, a - 1), h264_rc_top(q, a));
-                }
-                if (zvr < (0 - 1)) {   # (8-103)
-                    var b = y - (2 * x);
-                    v = h264_rc_121(h264_rc_left(q, 17, b - 1), h264_rc_left(q, 17, b - 2), h264_rc_left(q, 17, b - 3));
-                }
-            }
-            if (mode == 6) {
-                var zhd = (2 * y) - x;
-                var e = y - (x >> 1);
-                v = corner;
-                if ((zhd >= 0) && ((zhd & 1) == 0)) {   # (8-104)
-                    v = (h264_rc_left(q, 17, e - 1) + h264_rc_left(q, 17, e) + 1) >> 1;
-                }
-                if ((zhd >= 0) && ((zhd & 1) == 1)) {   # (8-105)
-                    v = h264_rc_121(h264_rc_left(q, 17, e - 2), h264_rc_left(q, 17, e - 1), h264_rc_left(q, 17, e));
-                }
-                if (zhd < (0 - 1)) {   # (8-107)
-                    var g = x - (2 * y);
-                    v = h264_rc_121(h264_rc_top(q, g - 1), h264_rc_top(q, g - 2), h264_rc_top(q, g - 3));
-                }
-            }
-            if (mode == 7) {
-                var h = x + (y >> 1);
-                if ((y & 1) == 0) {   # (8-108)
-                    v = (h264_rc_top(q, h) + h264_rc_top(q, h + 1) + 1) >> 1;
-                } else {   # (8-109)
-                    v = h264_rc_121(h264_rc_top(q, h), h264_rc_top(q, h + 1), h264_rc_top(q, h + 2));
-                }
-            }
-            if (mode == 8) {
-                var zhu = x + (2 * y);
-                var u = y + (x >> 1);
-                v = h264_rc_left(q, 17, 7);   # (8-113)
-                if ((zhu <= 12) && ((zhu & 1) == 0)) {   # (8-110)
-                    v = (h264_rc_left(q, 17, u) + h264_rc_left(q, 17, u + 1) + 1) >> 1;
-                }
-                if ((zhu <= 11) && ((zhu & 1) == 1)) {   # (8-111)
-                    v = h264_rc_121(h264_rc_left(q, 17, u), h264_rc_left(q, 17, u + 1), h264_rc_left(q, 17, u + 2));
-                }
-                if (zhu == 13) {   # (8-112)
-                    v = (h264_rc_left(q, 17, 6) + (3 * h264_rc_left(q, 17, 7)) + 2) >> 2;
-                }
-            }
-            store64(out + (((y * 8) + x) * 8), v);
-            x = x + 1;
+    if (mode <= 2) {   # (8-90), DC
+        while (y < 8) {
+            if (mode == 1) { dc = h264_rc_left(q, 17, y); }
+            dr_fill4(out, y << 3, dc, dc, dc, dc);
+            dr_fill4(out, (y << 3) + 4, dc, dc, dc, dc);
+            y = y + 1;
         }
+        return DR_OK;
+    }
+    # The directional modes: the samples along a line in the mode's direction are alike, so each line's value is made
+    # once, and a row is eight of them in a line, or the row above it moved along.
+    var z[320];   # 320 bytes: 40 i64
+    var v = 0;
+    if (mode == 3) {   # by x + y: (8-96), (8-95) at 14
+        while (y < 14) {
+            store64(&z + (y << 3), h264_rc_121(h264_rc_top(q, y), h264_rc_top(q, y + 1), h264_rc_top(q, y + 2)));
+            y = y + 1;
+        }
+        store64(&z + 112, (h264_rc_top(q, 14) + (h264_rc_top(q, 15) * 3) + 2) >> 2);
+        return h264_rc_rows8(&z, 8, out);
+    }
+    if (mode == 7) {   # Vertical_Left: even rows the two-tap values (8-108), odd rows the three-tap (8-109), a sample
+        # on every other row
+        while (y < 11) {
+            v = h264_rc_top(q, y) + h264_rc_top(q, y + 1);
+            store64(&z + (y << 3), (v + 1) >> 1);
+            store64(&z + 160 + (y << 3), (v + h264_rc_top(q, y + 1) + h264_rc_top(q, y + 2) + 2) >> 2);
+            y = y + 1;
+        }
+        y = 0;
+        while (y < 8) {
+            dr_copy(out + (y << 6), &z + ((y & 1) * 160) + ((y >> 1) << 3), 64);
+            y = y + 1;
+        }
+        return DR_OK;
+    }
+    if (mode == 8) {   # Horizontal_Up, by zHU = x + 2 * y: (8-110) even, (8-111) odd up to 11, (8-112) at 13, (8-113)
+        while (y < 7) {
+            v = h264_rc_left(q, 17, y) + h264_rc_left(q, 17, y + 1);
+            store64(&z + (y << 4), (v + 1) >> 1);
+            if (y < 6) { v = v + h264_rc_left(q, 17, y + 1) + h264_rc_left(q, 17, y + 2); }
+            if (y == 6) { v = v + (h264_rc_left(q, 17, 7) << 1); }
+            store64(&z + (y << 4) + 8, (v + 2) >> 2);
+            y = y + 1;
+        }
+        y = 14;
+        while (y < 22) { store64(&z + (y << 3), h264_rc_left(q, 17, 7)); y = y + 1; }
+        return h264_rc_rows8(&z, 16, out);
+    }
+    # Modes 4, 5 and 6 go round the corner: s the 17 samples p'[ -1, 7 ] .. p'[ -1, 0 ], p'[ -1, -1 ], p'[ 0, -1 ] ..
+    # p'[ 7, -1 ] in line, c3 the three-tap value about each but the ends, c2 the two-tap value of each and the next.
+    var s[136];   # 136 bytes each: 17 i64
+    var c3[136];
+    var c2[136];
+    while (y < 8) { store64(&s + (y << 3), h264_rc_left(q, 17, 7 - y)); y = y + 1; }
+    store64(&s + 64, load64(q));
+    dr_copy(&s + 72, q + 8, 64);
+    y = 1;
+    while (y < 16) {
+        v = load64(&s + (y << 3)) + load64(&s + (y << 3) + 8);
+        store64(&c2 + (y << 3), (v + 1) >> 1);
+        store64(&c3 + (y << 3), (v + load64(&s + (y << 3) - 8) + load64(&s + (y << 3)) + 2) >> 2);
         y = y + 1;
+    }
+    store64(&c2, (load64(&s) + load64(&s + 8) + 1) >> 1);
+    y = 0;
+    if (mode == 4) {   # by x - y (8-97 - 8-99): the corner at 8
+        while (y < 8) { dr_copy(out + (y << 6), &c3 + ((8 - y) << 3), 64); y = y + 1; }
+        return DR_OK;
+    }
+    if (mode == 5) {   # Vertical_Right: rows 0 and 1 (8-100, 8-101 with 8-102), each later one the row two above it
+        # moved a sample right, with a sample of the left side, (8-103), before it
+        dr_copy(out, &c2 + 64, 64);
+        dr_copy(out + 64, &c3 + 64, 64);
+        y = 2;
+        while (y < 8) {
+            store64(out + (y << 6), load64(&c3 + ((9 - y) << 3)));
+            dr_copy(out + (y << 6) + 8, out + ((y - 2) << 6), 56);
+            y = y + 1;
+        }
+        return DR_OK;
+    }
+    # Horizontal_Down (8-104 - 8-107): each row's first two samples are the left side's, the others the row above moved
+    # two samples right; row 0's go on along the top
+    store64(out, load64(&c2 + 56));
+    dr_copy(out + 8, &c3 + 64, 56);
+    y = 1;
+    while (y < 8) {
+        store64(out + (y << 6), load64(&c2 + ((7 - y) << 3)));
+        store64(out + (y << 6) + 8, load64(&c3 + ((8 - y) << 3)));
+        dr_copy(out + (y << 6) + 16, out + ((y - 1) << 6), 48);
+        y = y + 1;
+    }
+    return DR_OK;
+}
+
+# Eight rows of eight i64 to out, each from `at`, which moves on by `on` bytes a row.
+fn h264_rc_rows8(at, on, out): i64 {
+    var y = 8;
+    while (y > 0) {
+        dr_copy(out, at, 64);
+        out = out + 64;
+        at = at + on;
+        y = y - 1;
     }
     return DR_OK;
 }
@@ -56727,29 +56903,56 @@ fn h264_rc_itx8(a, step): i64 {
 # bytes: [ m ][ 64 ]), to the residual r[ i * 8 + j ].
 fn h264_rc_resid8(lst, qp, r, ls8): i64 {
     var qd = qp / 6;
-    var ls = ls8 + ((qp % 6) * 512);
+    var ls = ls8 + ((qp % 6) << 9);
     var zz = H264_RC_TAB + H264_RC_ZZ8;
+    var rows = 0;   # bit i: row i holds a coefficient past the first (a row of zeros transforms to zeros)
+    dr_fill(r, 0, 512);
     var k = 0;
-    while (k < 64) {
-        var c = load64(lst + (k * 8));
-        var pos = load64(zz + (k * 8)) * 8;
-        var d = 0;
-        if (c != 0) {
-            if (qp >= 36) {
-                d = (c * load64(ls + pos)) << (qd - 6);   # (8-356)
-            } else {
-                d = ((c * load64(ls + pos)) + (1 << (5 - qd))) >>> (6 - qd);   # (8-357)
+    while (k < 512) {
+        if ((load64(lst + k) | load64(lst + k + 8) | load64(lst + k + 16) | load64(lst + k + 24)) == 0) {
+            k = k + 32;
+        } else {
+            var end = k + 32;
+            while (k < end) {
+                var c = load64(lst + k);
+                if (c != 0) {
+                    var pos = load64(zz + k);
+                    if (k != 0) { rows = rows | (1 << (pos >> 3)); }
+                    c = c * load64(ls + (pos << 3));
+                    if (qp >= 36) {
+                        c = c << (qd - 6);   # (8-356)
+                    } else {
+                        c = (c + (1 << (5 - qd))) >>> (6 - qd);   # (8-357)
+                    }
+                    store64(r + (pos << 3), c);
+                }
+                k = k + 8;
             }
         }
-        store64(r + pos, d);
-        k = k + 1;
+    }
+    # (8-382)'s 32, which the first coefficient carries into every sample
+    k = 0;
+    store64(r, load64(r) + 32);
+    if (rows == 0) {   # it alone
+        var v = load64(r) >>> 6;
+        while (k < 64) { dr_fill4(r, k, v, v, v, v); k = k + 4; }
+        return 0;
+    }
+    rows = rows | 1;
+    while (rows != 0) {
+        if ((rows & 1) != 0) { h264_rc_itx8(r + k, 8); }
+        rows = rows >> 1;
+        k = k + 64;
     }
     k = 0;
-    while (k < 8) { h264_rc_itx8(r + (k * 64), 8); k = k + 1; }   # rows
-    k = 0;
-    while (k < 8) { h264_rc_itx8(r + (k * 8), 64); k = k + 1; }   # columns
-    k = 0;
-    while (k < 64) { store64(r + (k * 8), (load64(r + (k * 8)) + 32) >>> 6); k = k + 1; }
+    while (k < 64) { h264_rc_itx8(r + k, 64); k = k + 8; }   # columns
+    k = 32;
+    while (k > 0) {
+        store64(r, load64(r) >>> 6);
+        store64(r + 8, load64(r + 8) >>> 6);
+        r = r + 16;
+        k = k - 1;
+    }
     return 0;
 }
 
@@ -56982,22 +57185,42 @@ fn h264_rc_gather(f, plane, bx, by, n, ntop, lb, flags, p): i64 {
     return 0;
 }
 
+# Clip1( v ) (8 bits) stored as the sample at `at`
+#inline
+fn h264_rc_store(at, v): i64 {
+    if ((v >> 8) != 0) { v = 255 * (v > 0); }
+    store16(at, v);
+    return 0;
+}
+
 # u = Clip1( pred + r ) for an n x n block at plane origin ( bx, by ): pred[ y * pw + x ] (pred at the block) of a
 # prediction pw wide, r[ y * n + x ] when r != 0 else no residual.
 fn h264_rc_put(f, plane, bx, by, n, pred, pw, r): i64 {
-    var base = dr_frame_plane_ptr(f, plane);
-    var stride = dr_frame_plane_stride(f, plane);
-    var y = 0;
-    while (y < n) {
-        var row = base + ((((by + y) * stride) + bx) * 2);
+    var ss = dr_frame_plane_stride(f, plane) << 1;
+    var row = dr_frame_plane_ptr(f, plane) + (by * ss) + (bx << 1);
+    var y = n;
+    while (y > 0) {
         var x = 0;
-        while (x < n) {
-            var v = load64(pred + (((y * pw) + x) * 8));
-            if (r != 0) { v = v + load64(r + (((y * n) + x) * 8)); }
-            store16(row + (x * 2), dr_clip1(v, 8));
-            x = x + 1;
+        while (x < n) {   # four samples at a time (n is 4 or 8)
+            var at = row + (x << 1);
+            var q = pred + (x << 3);
+            if (r != 0) {
+                h264_rc_store(at, load64(q) + load64(r));
+                h264_rc_store(at + 2, load64(q + 8) + load64(r + 8));
+                h264_rc_store(at + 4, load64(q + 16) + load64(r + 16));
+                h264_rc_store(at + 6, load64(q + 24) + load64(r + 24));
+                r = r + 32;
+            } else {
+                h264_rc_store(at, load64(q));
+                h264_rc_store(at + 2, load64(q + 8));
+                h264_rc_store(at + 4, load64(q + 16));
+                h264_rc_store(at + 6, load64(q + 24));
+            }
+            x = x + 4;
         }
-        y = y + 1;
+        row = row + ss;
+        pred = pred + (pw << 3);
+        y = y - 1;
     }
     return 0;
 }
@@ -57005,22 +57228,23 @@ fn h264_rc_put(f, plane, bx, by, n, pred, pw, r): i64 {
 # The n x n residual r (4 or 8) added to the samples at ( bx, by ) of plane `plane` of frame f, where the prediction
 # lies: uij of 8.5.14.
 fn h264_rc_add(f, plane, bx, by, n, r): i64 {
-    var ss = dr_frame_plane_stride(f, plane) * 2;
-    var row = dr_frame_plane_ptr(f, plane) + (by * ss) + (bx * 2);
-    var y = 0;
-    while (y < n) {
-        var x = 0;
-        while (x < n) {
-            var v = load16(row + (x * 2)) + load64(r + (x * 8));
-            if ((v >> 8) != 0) {   # Clip1
-                if (v < 0) { v = 0; } else { v = 255; }
-            }
-            store16(row + (x * 2), v);
-            x = x + 1;
+    var ss = dr_frame_plane_stride(f, plane) << 1;
+    var row = dr_frame_plane_ptr(f, plane) + (by * ss) + (bx << 1);
+    var y = n;
+    while (y > 0) {
+        var at = row;
+        var x = n;
+        while (x > 0) {
+            h264_rc_store(at, load16(at) + load64(r));
+            h264_rc_store(at + 2, load16(at + 2) + load64(r + 8));
+            h264_rc_store(at + 4, load16(at + 4) + load64(r + 16));
+            h264_rc_store(at + 6, load16(at + 6) + load64(r + 24));
+            at = at + 8;
+            r = r + 32;
+            x = x - 4;
         }
         row = row + ss;
-        r = r + (n * 8);
-        y = y + 1;
+        y = y - 1;
     }
     return 0;
 }
@@ -57387,6 +57611,7 @@ enum H264FtxConst {
     H264_FQ_SH4 = 15;        # the shift past MF of a 4x4 coefficient, before + qP / 6
     H264_FQ_SHC = 16;        # ...of a chroma DC one
     H264_FQ_SHY = 17;        # ...of an Intra_16x16 luma DC one
+    H264_FQ_NONE_MAX = 4611686018427387904;   # 2^62
     H264_FQ_TAB_SIZE = 768;  # bytes: MF[ m 0..5 ][ 16 ], raster (i64)
 }
 
@@ -57461,34 +57686,79 @@ fn h264_fq_level(w, mf, f, sh): i64 {
     return v;
 }
 
+# The coefficient at w quantised as h264_fq_level does, by the MF at mf, to the level at `to`: 1 when it is not 0.
+#inline
+fn h264_fq_put(x, f, sh, to): i64 {
+    if (x < 0) { x = 0 - ((f - x) >> sh); } else { x = (x + f) >> sh; }
+    store64(to, x);
+    return x != 0;
+}
+
 # The 4x4 coefficients w (raster) at qP to levels in zig-zag order (8.5.6 inverted), rounding offset round / 64.
 # first 0: all 16 at lev[ 0..15 ] (LumaLevel4x4); first 1: the 15 AC ones at lev[ 0..14 ] (Intra16x16ACLevel,
 # ChromaACLevel), lev[ 15 ] 0, w[ 0 ] left to the DC transform. Returns how many are not 0.
 fn h264_fq4(w, qp, round, first, lev): i64 {
     var sh = H264_FQ_SH4 + (qp / 6);
     var f = (round << sh) >> 6;
-    var mf = H264_FQ_TAB + ((qp % 6) * 128);
-    var zz = H264_RC_TAB + H264_RC_ZZ;
+    var mf = H264_FQ_TAB + ((qp % 6) << 7);
+    var to = lev - (first << 3);   # where level 0 would go
     var nz = 0;
-    var k = first;
-    var to = lev;
-    while (k < 16) {   # (h264_fq_level, in place)
-        var pos = load64(zz + (k * 8)) * 8;
-        var c = load64(w + pos);
-        var a = c;
-        if (c < 0) { a = 0 - c; }
-        var v = ((a * load64(mf + pos)) + f) >> sh;
-        if (v != 0) {
-            nz = nz + 1;
-            if (v > H264_FQ_MAX) { v = H264_FQ_MAX; }
-            if (c < 0) { v = 0 - v; }
-        }
-        store64(to, v);
-        to = to + 8;
-        k = k + 1;
-    }
-    if (first) { store64(lev + 120, 0); }
+    if (first) { store64(lev + 120, 0); } else { nz = h264_fq_put(load64(w) * load64(mf), f, sh, to); }
+    # Table 8-13's order written out: the raster place of each of the levels 1 .. 15
+    nz = nz + h264_fq_put(load64(w + 8) * load64(mf + 8), f, sh, to + 8);
+    nz = nz + h264_fq_put(load64(w + 32) * load64(mf + 32), f, sh, to + 16);
+    nz = nz + h264_fq_put(load64(w + 64) * load64(mf + 64), f, sh, to + 24);
+    nz = nz + h264_fq_put(load64(w + 40) * load64(mf + 40), f, sh, to + 32);
+    nz = nz + h264_fq_put(load64(w + 16) * load64(mf + 16), f, sh, to + 40);
+    nz = nz + h264_fq_put(load64(w + 24) * load64(mf + 24), f, sh, to + 48);
+    nz = nz + h264_fq_put(load64(w + 48) * load64(mf + 48), f, sh, to + 56);
+    nz = nz + h264_fq_put(load64(w + 72) * load64(mf + 72), f, sh, to + 64);
+    nz = nz + h264_fq_put(load64(w + 96) * load64(mf + 96), f, sh, to + 72);
+    nz = nz + h264_fq_put(load64(w + 104) * load64(mf + 104), f, sh, to + 80);
+    nz = nz + h264_fq_put(load64(w + 80) * load64(mf + 80), f, sh, to + 88);
+    nz = nz + h264_fq_put(load64(w + 56) * load64(mf + 56), f, sh, to + 96);
+    nz = nz + h264_fq_put(load64(w + 88) * load64(mf + 88), f, sh, to + 104);
+    nz = nz + h264_fq_put(load64(w + 112) * load64(mf + 112), f, sh, to + 112);
+    nz = nz + h264_fq_put(load64(w + 120) * load64(mf + 120), f, sh, to + 120);
     return nz;
+}
+
+# The most squared error a 4x4 residual may have and still be certain to quantise to nothing (h264_fq4 at qP and round):
+# by Cauchy and Schwarz W_ij ^ 2 is at most that error times n, the squares of row i of Cf summed times those of row j
+# (rows 0 and 2: 4, rows 1 and 3: 10), and a level is not 0 only from the least t = | W | with t * MF + f >= 1 << sh.
+fn h264_fq_none(qp, round): i64 {
+    var sh = H264_FQ_SH4 + (qp / 6);
+    var f = (round << sh) >> 6;
+    var least = H264_FQ_NONE_MAX;
+    var n = 16;
+    var at = H264_FQ_TAB + ((qp % 6) << 7);   # MF at ( 0, 0 ), ( 0, 1 ) and ( 1, 1 ): n 16, 40 and 100
+    while (n <= 100) {
+        var mf = load64(at);
+        var t = ((1 << sh) - f + mf - 1) / mf;
+        t = ((t * t) - 1) / n;
+        if (t < least) { least = t; }
+        if (n == 16) { n = 40; at = at + 8; } else { n = n + 60; at = at + 32; }
+    }
+    return least;
+}
+
+# A residual x whose AC coefficients alone are wanted as levels (a macroblock's blocks with a DC transform of their
+# own), `d` its squared error and `none` h264_fq_none's at this qP: x[ 0 ] becomes W_00, the 15 levels go to lev (lev[
+# 15 ] 0). Returns how many are not 0.
+fn h264_fq_ac(x, d, none, qp, round, lev): i64 {
+    if (d > none) {
+        h264_ftx4(x, x);
+        return h264_fq4(x, qp, round, 1, lev);
+    }
+    var dc = 0;   # W_00, the sum: all that is left to know
+    var at = x;
+    while (at < (x + 128)) {
+        dc = dc + load64(at) + load64(at + 8) + load64(at + 16) + load64(at + 24);
+        at = at + 32;
+    }
+    store64(x, dc);
+    dr_fill(lev, 0, 128);
+    return 0;
 }
 
 # The Intra_16x16 luma DC: dc[ i * 4 + j ] the 16 blocks' W_00 (block at column j, row i of blocks), transformed in
@@ -57650,32 +57920,33 @@ fn h264_db_fill_tables(t): i64 {
     return 0;
 }
 
+#inline
 fn h264_db_clip3(lo, hi, x): i64 {
     if (x < lo) { return lo; }
     if (x > hi) { return hi; }
     return x;
 }
 
-# 8.7.2.2 - 8.7.2.4 for the four luma sets of samples of a segment, in place: at the first set's q0, `step` bytes from a
+# 8.7.2.2 - 8.7.2.4 for n luma sets of samples, in place: at the first set's q0, `step` bytes from a
 # sample of a set to the next (q1 at at + step, p0 at at - step), `along` from a set to the next; bs 1 .. 4, the edge's
 # alpha and beta, tc0 for bs 1 .. 3.
-fn h264_db_luma(at, step, along, bs, alpha, beta, tc0): i64 {
-    var end = at + (4 * along);
-    while (at != end) {
+fn h264_db_luma(at, step, along, n, bs, alpha, beta, tc0): i64 {
+    var two = step << 1;
+    while (n > 0) {
         var p0 = load16(at - step);
         var q0 = load16(at);
         var d = p0 - q0;
         if (d < 0) { d = 0 - d; }
         if (d < alpha) {   # (8-460)
-            var p1 = load16(at - (2 * step));
+            var p1 = load16(at - two);
             var q1 = load16(at + step);
             var dp = p1 - p0;
             if (dp < 0) { dp = 0 - dp; }
             var dq = q1 - q0;
             if (dq < 0) { dq = 0 - dq; }
             if ((dp < beta) && (dq < beta)) {
-                var p2 = load16(at - (3 * step));
-                var q2 = load16(at + (2 * step));
+                var p2 = load16(at - two - step);
+                var q2 = load16(at + two);
                 var ap = p2 - p0;   # (8-463)
                 if (ap < 0) { ap = 0 - ap; }
                 var aq = q2 - q0;   # (8-464)
@@ -57683,61 +57954,123 @@ fn h264_db_luma(at, step, along, bs, alpha, beta, tc0): i64 {
                 if (bs < 4) {   # 8.7.2.3
                     var mid = (p0 + q0 + 1) >> 1;
                     var tc = tc0;   # (8-465)
+                    var v = 0;
                     if (ap < beta) {   # (8-470)
                         tc = tc + 1;
-                        store16(at - (2 * step), p1 + h264_db_clip3(0 - tc0, tc0, (p2 + mid - (p1 << 1)) >>> 1));
+                        v = (p2 + mid - (p1 << 1)) >>> 1;
+                        if (v > tc0) { v = tc0; }
+                        if ((v + tc0) < 0) { v = 0 - tc0; }
+                        store16(at - two, p1 + v);
                     }
                     if (aq < beta) {   # (8-472)
                         tc = tc + 1;
-                        store16(at + step, q1 + h264_db_clip3(0 - tc0, tc0, (q2 + mid - (q1 << 1)) >>> 1));
+                        v = (q2 + mid - (q1 << 1)) >>> 1;
+                        if (v > tc0) { v = tc0; }
+                        if ((v + tc0) < 0) { v = 0 - tc0; }
+                        store16(at + step, q1 + v);
                     }
-                    h264_db_delta(at, step, p0, p1, q0, q1, tc);
+                    v = (((q0 - p0) << 2) + (p1 - q1) + 4) >>> 3;   # (8-467)
+                    if (v > tc) { v = tc; }
+                    if ((v + tc) < 0) { v = 0 - tc; }
+                    h264_db_put(at - step, p0 + v);
+                    h264_db_put(at, q0 - v);
                 } else {   # 8.7.2.4
                     var strong = d < ((alpha >> 2) + 2);
                     if (strong && (ap < beta)) {   # (8-476)
-                        var p3 = load16(at - (4 * step));
-                        store16(at - step, (p2 + (2 * (p1 + p0 + q0)) + q1 + 4) >> 3);   # (8-477)
-                        store16(at - (2 * step), (p2 + p1 + p0 + q0 + 2) >> 2);   # (8-478)
-                        store16(at - (3 * step), ((2 * p3) + (3 * p2) + p1 + p0 + q0 + 4) >> 3);   # (8-479)
+                        var p3 = load16(at - (two << 1));
+                        store16(at - step, (p2 + ((p1 + p0 + q0) << 1) + q1 + 4) >> 3);   # (8-477)
+                        store16(at - two, (p2 + p1 + p0 + q0 + 2) >> 2);   # (8-478)
+                        store16(at - two - step, ((p3 << 1) + (p2 * 3) + p1 + p0 + q0 + 4) >> 3);   # (8-479)
                     } else {
-                        store16(at - step, ((2 * p1) + p0 + q1 + 2) >> 2);   # (8-480)
+                        store16(at - step, ((p1 << 1) + p0 + q1 + 2) >> 2);   # (8-480)
                     }
                     if (strong && (aq < beta)) {   # (8-483)
-                        var q3 = load16(at + (3 * step));
-                        store16(at, (p1 + (2 * (p0 + q0 + q1)) + q2 + 4) >> 3);   # (8-484)
+                        var q3 = load16(at + two + step);
+                        store16(at, (p1 + ((p0 + q0 + q1) << 1) + q2 + 4) >> 3);   # (8-484)
                         store16(at + step, (p0 + q0 + q1 + q2 + 2) >> 2);   # (8-485)
-                        store16(at + (2 * step), ((2 * q3) + (3 * q2) + q1 + q0 + p0 + 4) >> 3);   # (8-486)
+                        store16(at + two, ((q3 << 1) + (q2 * 3) + q1 + q0 + p0 + 4) >> 3);   # (8-486)
                     } else {
-                        store16(at, ((2 * q1) + q0 + p1 + 2) >> 2);   # (8-487)
+                        store16(at, ((q1 << 1) + q0 + p1 + 2) >> 2);   # (8-487)
                     }
                 }
             }
         }
         at = at + along;
+        n = n - 1;
     }
     return 0;
 }
 
-# p'0 and q'0 of 8.7.2.3 (8-467 - 8-469), tC known
-fn h264_db_delta(at, step, p0, p1, q0, q1, tc): i64 {
-    var delta = (((q0 - p0) << 2) + (p1 - q1) + 4) >>> 3;   # (8-467)
-    if (delta > tc) { delta = tc; }
-    if (delta < (0 - tc)) { delta = 0 - tc; }
-    store16(at - step, dr_clip1(p0 + delta, 8));   # (8-468)
-    store16(at, dr_clip1(q0 - delta, 8));   # (8-469)
+# v clipped to 0 .. 255 (Clip1 at 8 bits) and stored (8-468, 8-469)
+#inline
+fn h264_db_put(at, v): i64 {
+    if ((v >> 8) != 0) { v = 255 * (v > 0); }
+    store16(at, v);
     return 0;
 }
 
-# The same for the two sets of a chroma segment (chromaStyleFilteringFlag 1: ChromaArrayType 1), whose p1 and q1 stay
-fn h264_db_chroma(at, step, along, bs, alpha, beta, tc0): i64 {
-    var end = at + (2 * along);
-    while (at != end) {
+# The values of the lanes t holds as value + 32768 (four of 16 bits a word, src/h264_inter.cyr), 0 for a negative one.
+#inline
+fn h264_db_pos(t): i64 { return t & (((t >> 15) & H264_MC_ONE) * 32767); }
+
+# 8.7.2.3 (bS 1 .. 3) for the four luma sets of a segment of a horizontal edge at once, each row a word of four lanes;
+# ss bytes a row. | a - b | < k where a - b + k - 1 and b - a + k - 1 are both 0 or more: bit 15 of the two with 32768
+# added. x clipped to -c .. c is c - u, u what is left of 2 c - z, z of x + c, each no less than 0 (h264_db_pos).
+fn h264_db_luma4(at, ss, alpha, beta, tc0): i64 {
+    var two = ss << 1;
+    var p1 = load64(at - two);
+    var p0 = load64(at - ss);
+    var q0 = load64(at);
+    var q1 = load64(at + ss);
+    var kb = (32767 + beta) * H264_MC_ONE;
+    var m = (32767 + alpha) * H264_MC_ONE;
+    m = ((p0 + m) - q0) & ((q0 + m) - p0) & ((p1 + kb) - p0) & ((p0 + kb) - p1) & H264_MC_TOP;
+    m = m & ((q1 + kb) - q0) & ((q0 + kb) - q1);   # (8-460): bit 15 of each set that is filtered
+    if (m == 0) { return 0; }
+    var tc = tc0 * H264_MC_ONE;
+    var n = tc;      # tC (8-465)
+    var mid = ((p0 + q0 + H264_MC_ONE) >> 1) & H264_MC_FF;
+    var x = load64(at - two - ss);   # p2, then q2
+    var k = ((x + kb) - p0) & ((p0 + kb) - x) & m;   # ap < beta (8-463)
+    var u = 0;
+    if (k != 0) {   # (8-470): ( p2 + mid - 2 p1 ) >> 1 made with 512 more
+        k = k >> 15;
+        n = n + k;
+        x = ((x + mid + (1024 * H264_MC_ONE) - (p1 << 1)) >> 1) & (32767 * H264_MC_ONE);
+        u = h264_db_pos((tc << 1) + H264_MC_TOP - h264_db_pos(x + tc + (32256 * H264_MC_ONE)));
+        store64(at - two, p1 ^ ((p1 ^ (p1 + tc - u)) & (k * 65535)));
+    }
+    x = load64(at + two);
+    k = ((x + kb) - q0) & ((q0 + kb) - x) & m;   # aq < beta (8-464)
+    if (k != 0) {   # (8-472)
+        k = k >> 15;
+        n = n + k;
+        x = ((x + mid + (1024 * H264_MC_ONE) - (q1 << 1)) >> 1) & (32767 * H264_MC_ONE);
+        u = h264_db_pos((tc << 1) + H264_MC_TOP - h264_db_pos(x + tc + (32256 * H264_MC_ONE)));
+        store64(at + ss, q1 ^ ((q1 ^ (q1 + tc - u)) & (k * 65535)));
+    }
+    # delta (8-467) with 1024 more, before its clip to -tC .. tC; then p'0 and q'0 (8-468, 8-469), Clip1
+    m = (m >> 15) * 65535;
+    x = (((q0 << 2) + p1 + (8196 * H264_MC_ONE) - (p0 << 2) - q1) >> 3) & (8191 * H264_MC_ONE);
+    u = h264_db_pos((n << 1) + H264_MC_TOP - h264_db_pos(x + n + (31744 * H264_MC_ONE)));
+    x = h264_db_pos(p0 + n + H264_MC_TOP - u);
+    x = (x | (((x >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF;
+    store64(at - ss, p0 ^ ((p0 ^ x) & m));
+    x = h264_db_pos(q0 + u + H264_MC_TOP - n);
+    x = (x | (((x >> 8) & H264_MC_ONE) * 255)) & H264_MC_FF;
+    store64(at, q0 ^ ((q0 ^ x) & m));
+    return 0;
+}
+
+# The same for n sets of chroma (chromaStyleFilteringFlag 1: ChromaArrayType 1), whose p1 and q1 stay
+fn h264_db_chroma(at, step, along, n, bs, alpha, beta, tc0): i64 {
+    while (n > 0) {
         var p0 = load16(at - step);
         var q0 = load16(at);
         var d = p0 - q0;
         if (d < 0) { d = 0 - d; }
         if (d < alpha) {   # (8-460)
-            var p1 = load16(at - (2 * step));
+            var p1 = load16(at - (step << 1));
             var q1 = load16(at + step);
             var dp = p1 - p0;
             if (dp < 0) { dp = 0 - dp; }
@@ -57745,14 +58078,19 @@ fn h264_db_chroma(at, step, along, bs, alpha, beta, tc0): i64 {
             if (dq < 0) { dq = 0 - dq; }
             if ((dp < beta) && (dq < beta)) {
                 if (bs < 4) {
-                    h264_db_delta(at, step, p0, p1, q0, q1, tc0 + 1);   # (8-466)
+                    var v = (((q0 - p0) << 2) + (p1 - q1) + 4) >>> 3;   # (8-467), tC = tC0 + 1 (8-466)
+                    if (v > tc0) { v = tc0 + 1; }
+                    if ((v + tc0) < 0) { v = 0 - tc0 - 1; }
+                    h264_db_put(at - step, p0 + v);
+                    h264_db_put(at, q0 - v);
                 } else {
-                    store16(at - step, ((2 * p1) + p0 + q1 + 2) >> 2);   # (8-480)
-                    store16(at, ((2 * q1) + q0 + p1 + 2) >> 2);   # (8-487)
+                    store16(at - step, ((p1 << 1) + p0 + q1 + 2) >> 2);   # (8-480)
+                    store16(at, ((q1 << 1) + q0 + p1 + 2) >> 2);   # (8-487)
                 }
             }
         }
         at = at + along;
+        n = n - 1;
     }
     return 0;
 }
@@ -57763,27 +58101,46 @@ fn h264_db_edge(at, step, along, chroma, bs, offa, offb, qpp, qpq): i64 {
     var qpav = (qpp + qpq + 1) >> 1;   # (8-453)
     var ia = h264_db_clip3(0, 51, qpav + offa);   # (8-454)
     var ib = h264_db_clip3(0, 51, qpav + offb);   # (8-455)
-    var alpha = load64(H264_DB_TAB + H264_DB_ALPHA + (ia * 8));   # (8-456), BitDepth 8
-    var beta = load64(H264_DB_TAB + H264_DB_BETA + (ib * 8));   # (8-457)
+    var alpha = load64(H264_DB_TAB + H264_DB_ALPHA + (ia << 3));   # (8-456), BitDepth 8
+    var beta = load64(H264_DB_TAB + H264_DB_BETA + (ib << 3));   # (8-457)
     if ((alpha == 0) || (beta == 0)) { return 0; }   # no difference is below 0: filterSamplesFlag 0 (8-460)
-    var k = 0;
-    while (k < 4) {
-        var b = load64(bs + (k * 8));
+    var n = 4 >> chroma;   # sets a segment
+    var b = load64(bs);
+    var k = 4;             # segments
+    if ((b == load64(bs + 8)) && (b == load64(bs + 16)) && (b == load64(bs + 24))) {   # all alike: one of them
+        k = 1;
+        n = n << 2;
+    }
+    while (k > 0) {
+        b = load64(bs);
         if (b != 0) {
             var tc0 = 0;
-            if (b < 4) { tc0 = load64(H264_DB_TAB + H264_DB_TC0 + ((((b - 1) * 52) + ia) * 8)); }   # (8-461)
+            if (b < 4) { tc0 = load64(H264_DB_TAB + H264_DB_TC0 + ((((b - 1) * 52) + ia) << 3)); }   # (8-461)
             if (chroma) {
-                h264_db_chroma(at + (2 * k * along), step, along, b, alpha, beta, tc0);
+                h264_db_chroma(at, step, along, n, b, alpha, beta, tc0);
             } else {
-                h264_db_luma(at + (4 * k * along), step, along, b, alpha, beta, tc0);
+                if ((along == 2) && (b < 4)) {
+                    h264_db_luma4(at, step, alpha, beta, tc0);
+                    if (n == 16) {
+                        h264_db_luma4(at + 8, step, alpha, beta, tc0);
+                        h264_db_luma4(at + 16, step, alpha, beta, tc0);
+                        h264_db_luma4(at + 24, step, alpha, beta, tc0);
+                    }
+                } else {
+                    h264_db_luma(at, step, along, n, b, alpha, beta, tc0);
+                }
             }
         }
-        k = k + 1;
+        at = at + (n * along);
+        bs = bs + 8;
+        k = k - 1;
     }
     return 0;
 }
 
-# qPz of 8.7.2 for macroblock record mb: luma QPY (0 for I_PCM); chroma the QPC of that QPY with offset `off`.
+# qPz of 8.7.2 for macroblock record mb: luma QPY (0 for I_PCM); chroma (not 0) the QPC of that QPY with offset `off`,
+# the picture's chroma_qp_index_offset for plane 1 and second_chroma_qp_index_offset for plane 2 (at its + 56 and + 64).
+#inline
 fn h264_db_qp(mb, chroma, off): i64 {
     var qpy = h264_mb_qp(mb);
     if (h264_mb_kind(mb) == H264_MB_PCM) { qpy = 0; }
@@ -57791,20 +58148,19 @@ fn h264_db_qp(mb, chroma, off): i64 {
     return h264_rc_qpc(qpy, off);
 }
 
-# 1 when list lp's motion vector of block bp of mp and list lq's of block bq of mq differ by 4 or more (quarter
-# samples) in either component (8.7.2.1).
-fn h264_db_mvfar(mp, bp, lp, mq, bq, lq): i64 {
-    var a = load32(mp + H264_MB_MV + (lp * (H264_MB_MV1 - H264_MB_MV)) + (bp * 4));
-    var b = load32(mq + H264_MB_MV + (lq * (H264_MB_MV1 - H264_MB_MV)) + (bq * 4));
+# 1 when motion vectors a and b (x then y, 16 bits each) differ by 4 or more (quarter samples) in either component
+# (8.7.2.1).
+fn h264_db_far(a, b): i64 {
     if (a == b) { return 0; }
     var d = ((a & 65535) ^ 32768) - ((b & 65535) ^ 32768);   # x apart (both offset by 32768, sign removed)
-    if ((d >= 4) || (d <= (0 - 4))) { return 1; }
+    if ((d > 3) || ((d + 3) < 0)) { return 1; }
     d = ((a >> 16) ^ 32768) - ((b >> 16) ^ 32768);   # y
-    return (d >= 4) || (d <= (0 - 4));
+    return (d > 3) || ((d + 3) < 0);
 }
 
 # 1 when the luma transform block holding 4x4 block blk of mb contains non-zero transform coefficient levels: the 4x4
 # block, or with transform_size_8x8_flag the 8x8 one.
+#inline
 fn h264_db_coded(mb, blk): i64 {
     if (h264_mb_t8(mb) != 0) { return h264_rc_coded8(mb, blk >> 2); }
     return h264_mb_tc_luma(mb, blk) != 0;
@@ -57824,63 +58180,110 @@ fn h264_db_bs(mp, bp, mq, bq, mb_edge): i64 {
 }
 fn h264_db_bs_inter(mp, bp, mq, bq): i64 {
     if (h264_db_coded(mp, bp) || h264_db_coded(mq, bq)) { return 2; }
-    var fp = h264_mb_pflag(mp, bp >> 2);
-    var fq = h264_mb_pflag(mq, bq >> 2);
+    return h264_db_motion(mp, bp, mq, bq);
+}
+# ...where neither side's transform block holds levels: 1 for motion apart, else 0
+fn h264_db_motion(mp, bp, mq, bq): i64 {
+    var fp = load8(mp + H264_MB_PFLAG + (bp >> 2));
+    var fq = load8(mq + H264_MB_PFLAG + (bq >> 2));
+    var rp = mp + ((bp >> 2) << 3);   # the quarter's reference pictures at + H264_MB_REFPIC, _REFPIC1
+    var rq = mq + ((bq >> 2) << 3);
+    mp = mp + (bp << 2);              # the block's vectors at + H264_MB_MV, _MV1
+    mq = mq + (bq << 2);
+    if ((fp == 1) && (fq == 1)) {   # list 0 alone on both sides
+        if (load64(rp + H264_MB_REFPIC) != load64(rq + H264_MB_REFPIC)) { return 1; }
+        return h264_db_far(load32(mp + H264_MB_MV), load32(mq + H264_MB_MV));
+    }
     if (((fp & 1) + (fp >> 1)) != ((fq & 1) + (fq >> 1))) { return 1; }
-    var p0 = h264_mb_refpic(mp, bp >> 2);
-    var p1 = h264_mb_refpic1(mp, bp >> 2);
-    var q0 = h264_mb_refpic(mq, bq >> 2);
-    var q1 = h264_mb_refpic1(mq, bq >> 2);
-    if (fp != 3) {   # one motion vector each
-        var lp = fp >> 1;   # its list: 0 for predFlagL0, 1 for predFlagL1 alone
-        var lq = fq >> 1;
-        var rp = p0;
-        if (lp == 1) { rp = p1; }
-        var rq = q0;
-        if (lq == 1) { rq = q1; }
-        if (rp != rq) { return 1; }
-        return h264_db_mvfar(mp, bp, lp, mq, bq, lq);
+    var p0 = load64(rp + H264_MB_REFPIC);
+    var p1 = load64(rp + H264_MB_REFPIC1);
+    var q0 = load64(rq + H264_MB_REFPIC);
+    var q1 = load64(rq + H264_MB_REFPIC1);
+    var a0 = load32(mp + H264_MB_MV);
+    var a1 = load32(mp + H264_MB_MV1);
+    var b0 = load32(mq + H264_MB_MV);
+    var b1 = load32(mq + H264_MB_MV1);
+    if (fp != 3) {   # one motion vector each, of list 1 where predFlagL0 is 0
+        if ((fp >> 1) != 0) { p0 = p1; a0 = a1; }
+        if ((fq >> 1) != 0) { q0 = q1; b0 = b1; }
+        if (p0 != q0) { return 1; }
+        return h264_db_far(a0, b0);
     }
     if (((p0 != q0) || (p1 != q1)) && ((p0 != q1) || (p1 != q0))) { return 1; }
     if (p0 != p1) {
-        if (p0 == q0) { return h264_db_mvfar(mp, bp, 0, mq, bq, 0) || h264_db_mvfar(mp, bp, 1, mq, bq, 1); }
-        return h264_db_mvfar(mp, bp, 0, mq, bq, 1) || h264_db_mvfar(mp, bp, 1, mq, bq, 0);
+        if (p0 == q0) { return h264_db_far(a0, b0) || h264_db_far(a1, b1); }
+        return h264_db_far(a0, b1) || h264_db_far(a1, b0);
     }
-    return (h264_db_mvfar(mp, bp, 0, mq, bq, 0) || h264_db_mvfar(mp, bp, 1, mq, bq, 1)) &&
-    (h264_db_mvfar(mp, bp, 0, mq, bq, 1) || h264_db_mvfar(mp, bp, 1, mq, bq, 0));
+    return (h264_db_far(a0, b0) || h264_db_far(a1, b1)) && (h264_db_far(a0, b1) || h264_db_far(a1, b0));
 }
 
-# The bS of the four segments of edge e (0 .. 3: the luma samples 4 * e) of macroblock mq into out (i64 each), mp the
-# macroblock of its p0 samples: mq itself but at e 0. Vertical edges run down the macroblock (segment k at row 4 * k),
-# horizontal ones across it. Returns whether any is not 0.
-fn h264_db_strengths(mp, mq, vertical, e, out): i64 {
-    var any = 0;
+# The luma blocks of mb whose transform block holds non-zero levels (h264_db_coded), bit row * 4 + column: a TotalCoeff
+# (64 at most) and 127 have bit 7 set but for 0, and the product gathers the eight bytes' bits into its top byte; then
+# from luma4x4BlkIdx's order to rows.
+fn h264_db_nz(mb): i64 {
+    var lo = load64(mb + 80);
+    var hi = load64(mb + 88);
+    if ((lo | hi) == 0) { return 0; }
+    lo = (((lo + 0x7F7F7F7F7F7F7F7F) >> 7) & 0x0101010101010101) * 0x0102040810204080;
+    hi = (((hi + 0x7F7F7F7F7F7F7F7F) >> 7) & 0x0101010101010101) * 0x0102040810204080;
+    var m = (lo >> 56) | ((hi >> 56) << 8);
+    if (h264_mb_t8(mb) != 0) { m = ((m | (m >> 1) | (m >> 2) | (m >> 3)) & 0x1111) * 15; }
+    return (m & 0xC3C3) | ((m & 0x0C0C) << 2) | ((m & 0x3030) >> 2);
+}
+
+# 1 when all of mb predicts from the same pictures with the same vectors: no motion apart inside it.
+fn h264_db_still(mb): i64 {
     var k = 0;
-    if ((h264_mb_is_inter(mp) == 0) || (h264_mb_is_inter(mq) == 0)) {
-        any = 3 + (e == 0);
-        while (k < 4) { store64(out + (k * 8), any); k = k + 1; }
-        return 1;
+    while (k < (H264_MB_MV1 - H264_MB_MV + 1)) {   # list 0, then list 1
+        var v = load64(mb + H264_MB_MV + k);
+        if ((v >> 32) != (v & 0xFFFFFFFF)) { return 0; }
+        var at = mb + H264_MB_MV + k;
+        if ((v != load64(at + 8)) || (v != load64(at + 16)) || (v != load64(at + 24))) { return 0; }
+        if ((v != load64(at + 32)) || (v != load64(at + 40)) || (v != load64(at + 48))) { return 0; }
+        if (v != load64(at + 56)) { return 0; }
+        at = at + (H264_MB_REFPIC - H264_MB_MV);
+        v = load64(at);
+        if ((v != load64(at + 8)) || (v != load64(at + 16)) || (v != load64(at + 24))) { return 0; }
+        k = k + (H264_MB_MV1 - H264_MB_MV);
     }
-    while (k < 4) {
-        var aq = (e * 4) + k;   # H264_DB_BLK's entry of q0's block: row e, column k
-        var ap = (((e + 3) & 3) * 4) + k;   # and of p0's, the row (column) before it
-        if (vertical) {
-            aq = (k * 4) + e;
-            ap = (k * 4) + ((e + 3) & 3);
+    return load32(mb + H264_MB_PFLAG) == (load8(mb + H264_MB_PFLAG) * 0x01010101);
+}
+
+# The bS of the four segments of edge e (0 .. 3: the luma samples 4 * e) of the Inter macroblock mq into out (i64 each),
+# mp the Inter macroblock of its p0 samples: mq itself but at e 0. Vertical edges run down the macroblock (segment k at
+# row 4 * k), horizontal ones across it. `coded` has q0's block's bit (row * 4 + column) set where either side's
+# transform block holds levels; still 1: no motion apart across it. Returns whether any is not 0.
+fn h264_db_strengths(mp, mq, vertical, e, coded, still, out): i64 {
+    var any = 0;
+    var aq = e << 2;   # H264_DB_BLK's entry of q0's block: row e, column k
+    var ap = ((e + 3) & 3) << 2;   # and of p0's, the row (column) before it
+    var next = 1;
+    if (vertical) {
+        aq = e;
+        ap = (e + 3) & 3;
+        next = 4;
+    }
+    var k = 4;
+    while (k > 0) {
+        var b = ((coded >> aq) & 1) << 1;
+        if ((b | still) == 0) {
+            b = h264_db_motion(mp, (H264_DB_BLK >> (ap << 2)) & 15, mq, (H264_DB_BLK >> (aq << 2)) & 15);
         }
-        var b = h264_db_bs_inter(mp, (H264_DB_BLK >> (ap * 4)) & 15, mq, (H264_DB_BLK >> (aq * 4)) & 15);
-        store64(out + (k * 8), b);
+        store64(out, b);
         any = any | b;
-        k = k + 1;
+        out = out + 8;
+        aq = aq + next;
+        ap = ap + next;
+        k = k - 1;
     }
-    return any != 0;
+    return any;
 }
 
 # 8.7 for macroblock addr of picture p in frame f, its left and top macroblock edges when left / top: the vertical edges
 # then the horizontal ones, left to right and top to bottom, each in the three planes (whose samples are apart, so a
 # plane's own edges are still in the spec's order). With transform_size_8x8_flag luma edges 1 and 3 are no transform
 # edges; chroma (4:2:0) has the edges of luma 0 and 2 alone, at its samples 0 and 4, with the bS of the luma sample at
-# twice a chroma one's place (8.7.2). A P_Skip macroblock has one vector and no coefficients: no bS inside it but 0.
+# twice a chroma one's place (8.7.2). A macroblock of one motion and no levels, as P_Skip, has no bS inside it but 0.
 fn h264_db_mb(p, f, addr, left, top): i64 {
     var bs[32];   # 32 bytes: an edge's four strengths (i64)
     var w = h264_pic_width(p);
@@ -57889,30 +58292,67 @@ fn h264_db_mb(p, f, addr, left, top): i64 {
     var offb = load64(mq + H264_MB_DB_OFFB);
     var by = 1 + (h264_mb_t8(mq) != 0);   # from a luma edge to the next
     var edges = 4;
-    if (h264_mb_kind(mq) == H264_MB_P_SKIP) { edges = 1; }
+    var intra = h264_mb_is_inter(mq) == 0;
+    var nz = 0;
+    var still = 0;
+    if (intra == 0) {
+        nz = h264_db_nz(mq);
+        still = h264_db_still(mq);
+        if (still && (nz == 0)) { edges = 1; }
+    }
+    # each plane's sample ( 0, 0 ) of the macroblock, bytes a row and qPq (i64)
+    var ats[24];   # 24 bytes each
+    var sss[24];
+    var qps[24];
+    var plane = 0;
+    while (plane < 3) {
+        var ss = dr_frame_plane_stride(f, plane) << 1;
+        var sh = 4 - (plane > 0);
+        var from = dr_frame_plane_ptr(f, plane) + (((addr / w) << sh) * ss) + ((addr % w) << (sh + 1));
+        store64(&ats + (plane << 3), from);
+        store64(&sss + (plane << 3), ss);
+        store64(&qps + (plane << 3), h264_db_qp(mq, plane, load64(p + 48 + (plane << 3))));
+        plane = plane + 1;
+    }
     var vertical = 1;
     while (vertical >= 0) {
         var mp = h264_pic_mb(p, addr - w);
         if (vertical) { mp = h264_pic_mb(p, addr - 1); }
         var e = 0;
-        if ((vertical && (left == 0)) || ((vertical == 0) && (top == 0))) { e = by; }
+        var in4 = 0;       # the left (top) macroblock edge has an Intra side: bS 4
+        var coded = nz | (nz << 4);
+        if (vertical) { coded = nz | ((nz << 1) & 0xEEEE); }
+        if ((vertical && (left == 0)) || ((vertical == 0) && (top == 0))) {
+            e = by;
+        } else {
+            in4 = intra || (h264_mb_is_inter(mp) == 0);
+            if (in4 == 0) {
+                var np = h264_db_nz(mp);
+                if (vertical) { coded = coded | ((np >> 3) & 0x1111); } else { coded = coded | (np >> 12); }
+            }
+        }
         while (e < edges) {
-            if (e != 0) { mp = mq; }
-            if (h264_db_strengths(mp, mq, vertical, e, &bs)) {
-                var plane = 0;
-                while (plane < (3 - (2 * (e & 1)))) {
-                    var off = load64(p + 56);   # chroma_qp_index_offset
-                    if (plane == 2) { off = load64(p + 64); }   # second_chroma_qp_index_offset
+            var any = 0;
+            if (e != 0) { mp = mq; in4 = intra; }
+            if (in4) {
+                any = 3 + (e == 0);
+                store64(&bs, any); store64(&bs + 8, any); store64(&bs + 16, any); store64(&bs + 24, any);
+            } else {
+                any = h264_db_strengths(mp, mq, vertical, e, coded, still && (e != 0), &bs);
+            }
+            if (any) {
+                plane = 0;
+                while (plane < (3 - ((e & 1) << 1))) {
+                    var es = load64(&sss + (plane << 3));
+                    var at = load64(&ats + (plane << 3));
+                    var qpq = load64(&qps + (plane << 3));
+                    var qpp = qpq;
+                    if (e == 0) { qpp = h264_db_qp(mp, plane, load64(p + 48 + (plane << 3))); }
                     var chroma = plane > 0;
-                    var unit = 16 >> chroma;
-                    var ss = dr_frame_plane_stride(f, plane) * 2;
-                    var at = dr_frame_plane_ptr(f, plane) + (((addr / w) * unit) * ss) + (((addr % w) * unit) * 2);
-                    var qpq = h264_db_qp(mq, chroma, off);
-                    var qpp = h264_db_qp(mp, chroma, off);
                     if (vertical) {
-                        h264_db_edge(at + ((e * (unit >> 2)) * 2), 2, ss, chroma, &bs, offa, offb, qpp, qpq);
+                        h264_db_edge(at + ((e << (2 - chroma)) << 1), 2, es, chroma, &bs, offa, offb, qpp, qpq);
                     } else {
-                        h264_db_edge(at + ((e * (unit >> 2)) * ss), ss, 2, chroma, &bs, offa, offb, qpp, qpq);
+                        h264_db_edge(at + ((e << (2 - chroma)) * es), es, 2, chroma, &bs, offa, offb, qpp, qpq);
                     }
                     plane = plane + 1;
                 }
@@ -60098,15 +60538,24 @@ fn h264_enc_p_luma(e, p, addr, slice, mb, mx, my, qp, out_d0): i64 {
             var best_d = d0;
             var best_bits = none;
             var tc = 0;
-            h264_ftx4(x4, x4);
-            var nz = h264_fq4(x4, qp, H264ENC_ROUND_INTER, 0, lev);
+            var nz = 0;
+            if (d0 > load64(e + H264E_NONE + 8)) {
+                h264_ftx4(x4, x4);
+                nz = h264_fq4(x4, qp, H264ENC_ROUND_INTER, 0, lev);
+            } else {
+                dr_fill(lev, 0, 128);   # (h264_fq_none: no level is left)
+            }
             if (nz != 0) {
                 var keep = h264_enc_fits(lev, qp, 0);
                 if (keep) {
                     var b = h264_cavlc_block_write(0, nc, 0, 15, 16, lev, &tc);
-                    h264_rc_resid(lev, qp, 0, r, flat);
-                    var d = h264_enc_p_sse(at, ss, pred, 32, r);
-                    keep = h264_enc_cost(e, d, b) < h264_enc_cost(e, d0, none);
+                    var d = 0;
+                    keep = h264_enc_cost(e, 0, b) < h264_enc_cost(e, d0, none);   # (the bits alone may cost more)
+                    if (keep) {
+                        h264_rc_resid(lev, qp, 0, r, flat);
+                        d = h264_enc_p_sse(at, ss, pred, 32, r);
+                        keep = h264_enc_cost(e, d, b) < h264_enc_cost(e, d0, none);
+                    }
                     if (keep) { best_d = d; best_bits = b; any = 1; }
                 }
                 if (keep == 0) { tc = 0; dr_fill(lev, 0, 128); }
@@ -60171,6 +60620,8 @@ fn h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, out_d0): i64 {
     var any_ac = 0;
     var any_dc = 0;
     var c = 0;
+    var d0b[32];     # 32 bytes: a component's four blocks' part of d0 (i64),
+    var ac[32];      # and how many AC levels each has
     while (c < 2) {
         var ss = dr_frame_plane_stride(src, 1 + c) * 2;
         var from = dr_frame_plane_ptr(src, 1 + c) + ((my >> 1) * ss) + mx;
@@ -60181,10 +60632,14 @@ fn h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, out_d0): i64 {
             var top = (b >> 1) * 4;
             var left = (b & 1) * 8;   # (bytes)
             var w = s + H264ES_W;
-            d0 = d0 + h264_enc_p_residual(from + (top * ss) + left, ss, base + (top * 16) + left, 16, w);
-            h264_ftx4(w, w);
+            var db = h264_enc_p_residual(from + (top * ss) + left, ss, base + (top * 16) + left, 16, w);
+            var nz = h264_fq_ac(w, db, load64(e + H264E_NONE + 24), qpc, H264ENC_ROUND_INTER,
+              co + H264_COEF_CAC + (((c * 4) + b) * 128));
             store64(s + H264ES_DC + (b * 8), load64(w));
-            any_ac = any_ac + h264_fq4(w, qpc, H264ENC_ROUND_INTER, 1, co + H264_COEF_CAC + (((c * 4) + b) * 128));
+            store64(&d0b + (b * 8), db);
+            store64(&ac + (b * 8), nz);
+            d0 = d0 + db;
+            any_ac = any_ac + nz;
             b = b + 1;
         }
         any_dc = any_dc + h264_fq_chroma_dc(s + H264ES_DC, qpc, H264ENC_ROUND_INTER, cdc);
@@ -60194,13 +60649,22 @@ fn h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, out_d0): i64 {
             var offy = (b >> 1) * 4;
             var at = from + (offy * ss) + ((b & 1) * 8);
             var pred = base + (offy * 16) + ((b & 1) * 8);
-            dr_fill(lev, 0, 128);
-            store64(lev, load64(s + H264ES_DC + (b * 8)));
-            h264_rc_resid(lev, qpc, 1, s + H264ES_R, flat);
-            d1 = d1 + h264_enc_p_sse(at, ss, pred, 16, s + H264ES_R);
-            dr_copy(lev + 8, co + H264_COEF_CAC + (((c * 4) + b) * 128), 120);
-            h264_rc_resid(lev, qpc, 1, s + H264ES_R, flat);
-            d2 = d2 + h264_enc_p_sse(at, ss, pred, 16, s + H264ES_R);
+            var dv = load64(s + H264ES_DC + (b * 8));
+            var dd = load64(&d0b + (b * 8));   # the block's error with its DC alone: d0's when that is 0
+            if (dv != 0) {
+                dr_fill(lev, 0, 128);
+                store64(lev, dv);
+                h264_rc_resid(lev, qpc, 1, s + H264ES_R, flat);
+                dd = h264_enc_p_sse(at, ss, pred, 16, s + H264ES_R);
+            }
+            d1 = d1 + dd;
+            if (load64(&ac + (b * 8)) != 0) {   # (without AC levels the error with all is the DC's)
+                store64(lev, dv);
+                dr_copy(lev + 8, co + H264_COEF_CAC + (((c * 4) + b) * 128), 120);
+                h264_rc_resid(lev, qpc, 1, s + H264ES_R, flat);
+                dd = h264_enc_p_sse(at, ss, pred, 16, s + H264ES_R);
+            }
+            d2 = d2 + dd;
             b = b + 1;
         }
         c = c + 1;
@@ -60276,9 +60740,12 @@ fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best): i64 {
     var d0c = 0;
     dr_fill(co + H264_COEF_DC, 0, 128);
     var d = h264_enc_p_luma(e, p, addr, slice, mb, mx, my, qp, &d0);
+    # whatever the chroma, neither can win
+    if ((h264_enc_cost(e, d, 1) >= best) && (h264_enc_cost(e, d0, 1) >= best)) { return best; }
     d = d + h264_enc_p_chroma(e, p, addr, slice, mb, mx, my, qp, &d0c);
     var bits = 0;
-    if ((h264_mb_cbp_luma(mb) + h264_mb_cbp_chroma(mb)) != 0) {
+    # (either's bits are counted only when its error alone costs less than the best)
+    if (((h264_mb_cbp_luma(mb) + h264_mb_cbp_chroma(mb)) != 0) && (h264_enc_cost(e, d, 1) < best)) {
         bits = h264_enc_p_bits(e, p, addr, slice, qp);
         if (bits != H264ENC_J_MAX) {
             var j = h264_enc_cost(e, d, bits + 1);
@@ -60287,7 +60754,8 @@ fn h264_enc_p_weigh(e, p, addr, slice, mb, mx, my, qp, best): i64 {
     }
     store64(mb + 24, 0);
     store64(mb + 32, 0);
-    bits = h264_enc_p_bits(e, p, addr, slice, qp);
+    bits = H264ENC_J_MAX;
+    if (h264_enc_cost(e, d0 + d0c, 1) < best) { bits = h264_enc_p_bits(e, p, addr, slice, qp); }
     if (bits != H264ENC_J_MAX) {
         var j0 = h264_enc_cost(e, d0 + d0c, bits + 1);
         if (j0 < best) { best = j0; h264_enc_keep(e, mb, co); }
@@ -60781,7 +61249,8 @@ enum H264EncOff {
     H264E_HINTN  = 704;    # x H264ENC_NO_HINT for a macroblock without one; the macroblocks there is room for
     H264E_MVK    = 712;    # an attempt's last macroblock's vectors: H264E_MVS once it is the one kept
     H264E_HEADS  = 720;    # the bits of a key frame's parameter sets and their start codes (h264_enc_heads)
-    H264E_SIZE   = 728;
+    H264E_NONE   = 728;    # h264_fq_none (i64 each): a luma block's in an Intra macroblock, in an Inter one; a chroma
+    H264E_SIZE   = 760;    # one's (at QPC) likewise
 }
 # a reference picture held (H264ER_SIZE bytes)
 enum H264EncRef {
@@ -61294,6 +61763,7 @@ fn h264_enc_lambda_me(qp): i64 {
     store64(&row + 40, 98603578);
     return ((load64(&row + ((qp % 6) * 8)) << (qp / 6)) + 524288) >> 20;
 }
+#inline
 fn h264_enc_cost(e, dist, bits): i64 { return (dist << 8) + (load64(e + H264E_LAM) * bits); }
 
 # The residual of the 4x4 block at plane origin ( x, y ): x4[ i * 4 + j ] = source - pred, pred a prediction pw wide at
@@ -61466,10 +61936,10 @@ fn h264_enc_chroma(e, p, mx, my, fl, mode, qpc, out_cc): i64 {
             bx = (b & 1) * 4;
             by = (b >> 1) * 4;
             var w = s + H264ES_W + (b * 128);
-            h264_enc_residual(src, 1 + c, mx + bx, my + by, pred + (((by * 8) + bx) * 8), 8, w);
-            h264_ftx4(w, w);
+            var d = h264_enc_residual(src, 1 + c, mx + bx, my + by, pred + (((by * 8) + bx) * 8), 8, w);
+            any_ac = any_ac + h264_fq_ac(w, d, load64(e + H264E_NONE + 16), qpc, H264ENC_ROUND_INTRA,
+              co + H264_COEF_CAC + (((c * 4) + b) * 128));
             store64(s + H264ES_DC + (b * 8), load64(w));
-            any_ac = any_ac + h264_fq4(w, qpc, H264ENC_ROUND_INTRA, 1, co + H264_COEF_CAC + (((c * 4) + b) * 128));
             b = b + 1;
         }
         any_dc = any_dc + h264_fq_chroma_dc(s + H264ES_DC, qpc, H264ENC_ROUND_INTRA, co + H264_COEF_CDC + (c * 32));
@@ -61536,8 +62006,8 @@ fn h264_enc_chroma_search(e, p, addr, slice, fl): i64 {
 
 # Intra_16x16 with mode `mode`: predicted, transformed, quantised, its levels into the picture's coefficients and its
 # syntax into the record. Returns the squared error, or -1 for a mode the neighbours do not allow or whose levels the
-# bitstream may not hold (h264_enc_fits).
-fn h264_enc_i16(e, p, addr, fl, mode): i64 {
+# bitstream may not hold (h264_enc_fits), or once 256 times the error reaches `most`: the mode costs more than the best.
+fn h264_enc_i16(e, p, addr, fl, mode, most): i64 {
     var s = load64(e + H264E_SCR);
     var src = load64(e + H264E_SRC);
     var co = h264_pic_coef(p);
@@ -61558,10 +62028,9 @@ fn h264_enc_i16(e, p, addr, fl, mode): i64 {
         bx = h264_blk_x(b);
         by = h264_blk_y(b);
         var wt = s + H264ES_W;
-        h264_enc_residual(src, 0, mx + bx, my + by, pred + (((by * 16) + bx) * 8), 16, wt);
-        h264_ftx4(wt, wt);
+        var d = h264_enc_residual(src, 0, mx + bx, my + by, pred + (((by * 16) + bx) * 8), 16, wt);
+        any = any + h264_fq_ac(wt, d, load64(e + H264E_NONE), qp, H264ENC_ROUND_INTRA, co + (b * 128));
         store64(s + H264ES_DC + ((by + (bx >> 2)) * 8), load64(wt));   # Figure 8-6: row yO / 4, column xO / 4
-        any = any + h264_fq4(wt, qp, H264ENC_ROUND_INTRA, 1, co + (b * 128));
         b = b + 1;
     }
     h264_fq_luma_dc(s + H264ES_DC, qp, H264ENC_ROUND_INTRA, co + H264_COEF_DC);
@@ -61582,6 +62051,7 @@ fn h264_enc_i16(e, p, addr, fl, mode): i64 {
         if (h264_enc_fits(lev, qp, 1) == 0) { return 0 - 1; }
         h264_rc_resid(lev, qp, 1, s + H264ES_R, flat);
         sse = sse + h264_enc_sse4(src, 0, mx + bx, my + by, pred + (((by * 16) + bx) * 8), 16, s + H264ES_R);
+        if ((sse << 8) >= most) { return 0 - 1; }
         b = b + 1;
     }
     return sse;
@@ -61617,9 +62087,10 @@ fn h264_enc_i4_block(e, p, addr, slice, blk, fl, out_sse): i64 {
     var flat = H264_RC_TAB + H264_RC_FLAT;
     var mode = 0;
     while (mode < 9) {
-        if (h264_rc_pred4(s + H264ES_P, fl, mode, cur) == DR_OK) {
-            var mbits = 4;
-            if (mode == mpm) { mbits = 1; }
+        var mbits = 4;
+        if (mode == mpm) { mbits = 1; }
+        # (a block takes a bit at least past its mode's: a mode whose bits alone cost the best's is not looked at)
+        if ((h264_enc_cost(e, 0, mbits + 1) < best) && (h264_rc_pred4(s + H264ES_P, fl, mode, cur) == DR_OK)) {
             var won = 0;
             var d = h264_enc_residual(src, 0, x, y, cur, 4, s + H264ES_X);
             var j = h264_enc_cost(e, d, mbits + none);
@@ -61630,13 +62101,19 @@ fn h264_enc_i4_block(e, p, addr, slice, blk, fl, out_sse): i64 {
                 best_d = d;
                 won = 1;
             }
-            h264_ftx4(s + H264ES_X, s + H264ES_X);
-            var nz = h264_fq4(s + H264ES_X, qp, H264ENC_ROUND_INTRA, 0, cur + 128);
+            var nz = 0;
+            if (d > load64(e + H264E_NONE)) {   # (else no level is left: h264_fq_none)
+                h264_ftx4(s + H264ES_X, s + H264ES_X);
+                nz = h264_fq4(s + H264ES_X, qp, H264ENC_ROUND_INTRA, 0, cur + 128);
+            }
             if ((nz != 0) && h264_enc_fits(cur + 128, qp, 0)) {
                 var bits = h264_cavlc_block_write(0, nc, 0, 15, 16, cur + 128, &tc);
-                h264_rc_resid(cur + 128, qp, 0, cur + 256, flat);
-                d = h264_enc_sse4(src, 0, x, y, cur, 4, cur + 256);
-                j = h264_enc_cost(e, d, mbits + bits);
+                j = h264_enc_cost(e, 0, mbits + bits);   # (the error only when the bits leave room for it)
+                if (j < best) {
+                    h264_rc_resid(cur + 128, qp, 0, cur + 256, flat);
+                    d = h264_enc_sse4(src, 0, x, y, cur, 4, cur + 256);
+                    j = j + (d << 8);
+                }
                 if (j < best) {
                     best = j;
                     best_mode = mode;
@@ -61758,8 +62235,8 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     if ((decide & H264ENC_DECIDE_I16) != 0) { first = 0; last = 3; }
     var mode = first;
     while (mode <= last) {
-        var d = h264_enc_i16(e, p, addr, fl, mode);
-        if (d >= 0) {
+        var d = h264_enc_i16(e, p, addr, fl, mode, best - h264_enc_cost(e, dc, after));
+        if ((d >= 0) && (h264_enc_cost(e, d + dc, after) < best)) {   # (its bits are counted only when they can matter)
             var bits = h264_enc_mb_bits(e, p, addr, slice, qp);
             var j = h264_enc_cost(e, d + dc, bits + after);
             if ((bits <= H264ENC_MB_BITS_MAX) && (j < best)) {
@@ -61771,7 +62248,7 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     }
     if ((decide & H264ENC_DECIDE_I4) != 0) {
         var d4 = h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, best);
-        if (d4 >= 0) {
+        if ((d4 >= 0) && (h264_enc_cost(e, d4 + dc, after) < best)) {
             var b4 = h264_enc_mb_bits(e, p, addr, slice, qp);
             var j4 = h264_enc_cost(e, d4 + dc, b4 + after);
             if ((b4 <= H264ENC_MB_BITS_MAX) && (j4 < best)) {
@@ -61782,11 +62259,13 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     }
     # I_PCM: mb_type ue(v), 9 bits in either slice, pcm_alignment_zero_bits to the byte from where the macroblock begins
     # (in a P slice after its mb_skip_run), 384 samples
-    var dp = h264_enc_pcm(e, p, addr);
     var pos = dr_bw_bit_pos(bw);
     if (after) { pos = pos + h264_enc_ue(run); }
-    var align = (0 - (pos + 9)) & 7;
-    if (h264_enc_cost(e, dp, 9 + align + 3072 + after) >= best) { h264_enc_unkeep(e, mb, co); }
+    var pbits = 9 + ((0 - (pos + 9)) & 7) + 3072 + after;
+    # (its samples are looked at only when its bits alone cost less than the best)
+    var pcm = h264_enc_cost(e, 0, pbits) < best;
+    if (pcm) { pcm = h264_enc_cost(e, h264_enc_pcm(e, p, addr), pbits) < best; }
+    if (pcm == 0) { h264_enc_unkeep(e, mb, co); }
     var kind = h264_mb_kind(mb);
     var at = 0;                                    # h264_encoder_mbs's k
     if (kind == H264_MB_I4X4) { at = 1; }
@@ -61937,6 +62416,7 @@ fn h264_enc_picture(e, src, w, h, out_au, out_len, out_recon): i64 {
     var bw = dr_bw_init(4096);
     var trial = dr_bw_init(8192);
     if ((sh == 0) || (bw == 0) || (trial == 0)) { return DR_ERR_OOM; }
+    dr_bw_set_counts(trial, 1);   # what a candidate takes is asked of it, never what it wrote
     store64(e + H264E_TRY, trial);
     var bare = 0;
     store64(e + H264E_RECN, 0);
@@ -61976,6 +62456,10 @@ fn h264_enc_attempt(e, sh, bw, qp, key, bare, out_au, out_len): i64 {
     dr_fill(e + H264E_TALLY, 0, H264ENC_KINDS * 8);
     store64(e + H264E_LAM, h264_enc_lambda(qp, key));
     store64(e + H264E_LAMM, h264_enc_lambda_me(qp));
+    store64(e + H264E_NONE, h264_fq_none(qp, H264ENC_ROUND_INTRA));
+    store64(e + H264E_NONE + 8, h264_fq_none(qp, H264ENC_ROUND_INTER));
+    store64(e + H264E_NONE + 16, h264_fq_none(h264_rc_qpc(qp, 0), H264ENC_ROUND_INTRA));
+    store64(e + H264E_NONE + 24, h264_fq_none(h264_rc_qpc(qp, 0), H264ENC_ROUND_INTER));
     dr_bw_reset(bw);
     h264_enc_sh(e, sh, qp, key);
     rc = h264_slice_header_write(bw, sh, st);

@@ -394,6 +394,7 @@ fn h264_cabac_new(): i64 {
 }
 
 # m (which 0) or n (1) of ctxIdx `ctx` for initialisation type `t`, from the table.
+#inline
 fn h264_cabac_mn(ctx, t, which): i64 {
     var v = (load64(H264_CABAC_MN + (ctx * 8)) >> ((16 * t) + (8 * which))) & 255;
     return (v ^ 128) - 128;
@@ -452,15 +453,11 @@ fn h264_cabac_offset(cab): i64 { return load64(cab + 8); }
 
 # 9.3.3.2.2: while codIRange < 256, double it and shift one bit into codIOffset.
 fn h264_cabac_renorm(cab, range, off): i64 {
-    var br = load64(cab + 16);
-    var r = range;
-    var o = off;
-    while (r < 256) {
-        r = r << 1;
-        o = (o << 1) | dr_br_read_bit(br);
-    }
-    store64(cab, r);
-    store64(cab + 8, o);
+    var n = 0;   # 7 at most: a range is 2 or more
+    while (range < 256) { range = range << 1; n = n + 1; }
+    if (n != 0) { off = dr_br_shift_in(load64(cab + 16), off, n); }
+    store64(cab, range);
+    store64(cab + 8, off);
     return 0;
 }
 
@@ -468,27 +465,28 @@ fn h264_cabac_renorm(cab, range, off): i64 {
 # (9.3.3.2.1.1). Returns the bin; a reader error is left sticky on the reader.
 fn h264_cabac_decision(cab, ctx): i64 {
     var cp = cab + H264_CABAC_CTX + ctx;
-    var sv = load8(cp);
-    var s = sv >> 1;
-    var mps = sv & 1;
+    var sv = load8(cp);   # pStateIdx * 2 + valMPS
     var range = load64(cab);
     var off = load64(cab + 8);
-    var e = load64(H264_CABAC_ST + (s * 8));
-    var lps = (e >> (((range >> 6) & 3) * 8)) & 255;   # rangeTabLPS[ pStateIdx ][ qCodIRangeIdx ] (9-25, 9-26)
+    var e = load64(H264_CABAC_ST + ((sv >> 1) << 3));
+    var lps = (e >> (((range >> 6) & 3) << 3)) & 255;   # rangeTabLPS[ pStateIdx ][ qCodIRangeIdx ] (9-25, 9-26)
+    var bin = sv & 1;
     range = range - lps;
-    var bin = mps;
-    if (off >= range) {
-        bin = 1 - mps;
-        off = off - range;
-        range = lps;
-        if (s == 0) { mps = 1 - mps; }
-        s = (e >> 32) & 255;   # transIdxLPS
-    } else {
-        s = (e >> 40) & 255;   # transIdxMPS
+    if (off < range) {
+        store8(cp, ((e >> 39) & 510) | bin);   # transIdxMPS * 2 + valMPS
+        if (range >= 256) { store64(cab, range); return bin; }
+        # renormalized by one bit: a codIRange of 256 or more less its codIRangeLPS is 128 at least
+        store64(cab, range << 1);
+        store64(cab + 8, dr_br_shift_in(load64(cab + 16), off, 1));
+        return bin;
     }
-    store8(cp, (s * 2) + mps);
-    h264_cabac_renorm(cab, range, off);
-    return bin;
+    # valMPS turns where pStateIdx is 0
+    store8(cp, ((e >> 31) & 510) | (bin ^ (sv < 2)));   # transIdxLPS
+    var n = 0;
+    while (lps < 256) { lps = lps << 1; n = n + 1; }
+    store64(cab, lps);
+    store64(cab + 8, dr_br_shift_in(load64(cab + 16), off - range, n));
+    return 1 - bin;
 }
 
 # DecodeBypass (9.3.3.2.3).
@@ -518,6 +516,7 @@ fn h264_cabac_terminate(cab): i64 {
 }
 
 # The trace of one element decoded from bit `pos` on.
+#inline
 fn h264_cabac_tr(pos, name, v): i64 {
     if (H264_TR_ON != 0) { h264_tr_emit(H264_TR_BASE + pos, name, v); }
     return 0;
@@ -860,7 +859,7 @@ fn h264_cabac_block_ctx(cat, which): i64 {
 fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n): i64 {
     var br = load64(cab + 16);
     var i = 0;
-    while (i < max_num) { store64(coeff + (i * 8), 0); i = i + 1; }
+    dr_fill(coeff, 0, max_num << 3);
     store64(out_n, 0);
     var pos = dr_br_bit_pos(br);
     if (max_num == 64) {
@@ -871,9 +870,9 @@ fn h264_cabac_block(cab, cat, cbf_inc, start_idx, end_idx, max_num, coeff, out_n
         if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
         if (cbf == 0) { return DR_OK; }
     }
-    var sig[64];   # significant_coeff_flag[ 0..63 ] (64 bytes: one per coefficient, maxNumCoeff at most 64)
-    i = 0;
-    while (i < max_num) { store8(&sig + i, 0); i = i + 1; }
+    # significant_coeff_flag[ 0..63 ] (64 bytes: one per coefficient, maxNumCoeff at most 64), set from start_idx to
+    # num - 1, the last one, by the loop below and after it, and read there alone
+    var sig[64];
     var so = h264_cabac_block_ctx(cat, 0);
     var lo = h264_cabac_block_ctx(cat, 1);
     var num = end_idx + 1;

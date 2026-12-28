@@ -152,7 +152,8 @@ enum H264EncOff {
     H264E_HINTN  = 704;    # x H264ENC_NO_HINT for a macroblock without one; the macroblocks there is room for
     H264E_MVK    = 712;    # an attempt's last macroblock's vectors: H264E_MVS once it is the one kept
     H264E_HEADS  = 720;    # the bits of a key frame's parameter sets and their start codes (h264_enc_heads)
-    H264E_SIZE   = 728;
+    H264E_NONE   = 728;    # h264_fq_none (i64 each): a luma block's in an Intra macroblock, in an Inter one; a chroma
+    H264E_SIZE   = 760;    # one's (at QPC) likewise
 }
 # a reference picture held (H264ER_SIZE bytes)
 enum H264EncRef {
@@ -665,6 +666,7 @@ fn h264_enc_lambda_me(qp): i64 {
     store64(&row + 40, 98603578);
     return ((load64(&row + ((qp % 6) * 8)) << (qp / 6)) + 524288) >> 20;
 }
+#inline
 fn h264_enc_cost(e, dist, bits): i64 { return (dist << 8) + (load64(e + H264E_LAM) * bits); }
 
 # The residual of the 4x4 block at plane origin ( x, y ): x4[ i * 4 + j ] = source - pred, pred a prediction pw wide at
@@ -837,10 +839,10 @@ fn h264_enc_chroma(e, p, mx, my, fl, mode, qpc, out_cc): i64 {
             bx = (b & 1) * 4;
             by = (b >> 1) * 4;
             var w = s + H264ES_W + (b * 128);
-            h264_enc_residual(src, 1 + c, mx + bx, my + by, pred + (((by * 8) + bx) * 8), 8, w);
-            h264_ftx4(w, w);
+            var d = h264_enc_residual(src, 1 + c, mx + bx, my + by, pred + (((by * 8) + bx) * 8), 8, w);
+            any_ac = any_ac + h264_fq_ac(w, d, load64(e + H264E_NONE + 16), qpc, H264ENC_ROUND_INTRA,
+              co + H264_COEF_CAC + (((c * 4) + b) * 128));
             store64(s + H264ES_DC + (b * 8), load64(w));
-            any_ac = any_ac + h264_fq4(w, qpc, H264ENC_ROUND_INTRA, 1, co + H264_COEF_CAC + (((c * 4) + b) * 128));
             b = b + 1;
         }
         any_dc = any_dc + h264_fq_chroma_dc(s + H264ES_DC, qpc, H264ENC_ROUND_INTRA, co + H264_COEF_CDC + (c * 32));
@@ -907,8 +909,8 @@ fn h264_enc_chroma_search(e, p, addr, slice, fl): i64 {
 
 # Intra_16x16 with mode `mode`: predicted, transformed, quantised, its levels into the picture's coefficients and its
 # syntax into the record. Returns the squared error, or -1 for a mode the neighbours do not allow or whose levels the
-# bitstream may not hold (h264_enc_fits).
-fn h264_enc_i16(e, p, addr, fl, mode): i64 {
+# bitstream may not hold (h264_enc_fits), or once 256 times the error reaches `most`: the mode costs more than the best.
+fn h264_enc_i16(e, p, addr, fl, mode, most): i64 {
     var s = load64(e + H264E_SCR);
     var src = load64(e + H264E_SRC);
     var co = h264_pic_coef(p);
@@ -929,10 +931,9 @@ fn h264_enc_i16(e, p, addr, fl, mode): i64 {
         bx = h264_blk_x(b);
         by = h264_blk_y(b);
         var wt = s + H264ES_W;
-        h264_enc_residual(src, 0, mx + bx, my + by, pred + (((by * 16) + bx) * 8), 16, wt);
-        h264_ftx4(wt, wt);
+        var d = h264_enc_residual(src, 0, mx + bx, my + by, pred + (((by * 16) + bx) * 8), 16, wt);
+        any = any + h264_fq_ac(wt, d, load64(e + H264E_NONE), qp, H264ENC_ROUND_INTRA, co + (b * 128));
         store64(s + H264ES_DC + ((by + (bx >> 2)) * 8), load64(wt));   # Figure 8-6: row yO / 4, column xO / 4
-        any = any + h264_fq4(wt, qp, H264ENC_ROUND_INTRA, 1, co + (b * 128));
         b = b + 1;
     }
     h264_fq_luma_dc(s + H264ES_DC, qp, H264ENC_ROUND_INTRA, co + H264_COEF_DC);
@@ -953,6 +954,7 @@ fn h264_enc_i16(e, p, addr, fl, mode): i64 {
         if (h264_enc_fits(lev, qp, 1) == 0) { return 0 - 1; }
         h264_rc_resid(lev, qp, 1, s + H264ES_R, flat);
         sse = sse + h264_enc_sse4(src, 0, mx + bx, my + by, pred + (((by * 16) + bx) * 8), 16, s + H264ES_R);
+        if ((sse << 8) >= most) { return 0 - 1; }
         b = b + 1;
     }
     return sse;
@@ -988,9 +990,10 @@ fn h264_enc_i4_block(e, p, addr, slice, blk, fl, out_sse): i64 {
     var flat = H264_RC_TAB + H264_RC_FLAT;
     var mode = 0;
     while (mode < 9) {
-        if (h264_rc_pred4(s + H264ES_P, fl, mode, cur) == DR_OK) {
-            var mbits = 4;
-            if (mode == mpm) { mbits = 1; }
+        var mbits = 4;
+        if (mode == mpm) { mbits = 1; }
+        # (a block takes a bit at least past its mode's: a mode whose bits alone cost the best's is not looked at)
+        if ((h264_enc_cost(e, 0, mbits + 1) < best) && (h264_rc_pred4(s + H264ES_P, fl, mode, cur) == DR_OK)) {
             var won = 0;
             var d = h264_enc_residual(src, 0, x, y, cur, 4, s + H264ES_X);
             var j = h264_enc_cost(e, d, mbits + none);
@@ -1001,13 +1004,19 @@ fn h264_enc_i4_block(e, p, addr, slice, blk, fl, out_sse): i64 {
                 best_d = d;
                 won = 1;
             }
-            h264_ftx4(s + H264ES_X, s + H264ES_X);
-            var nz = h264_fq4(s + H264ES_X, qp, H264ENC_ROUND_INTRA, 0, cur + 128);
+            var nz = 0;
+            if (d > load64(e + H264E_NONE)) {   # (else no level is left: h264_fq_none)
+                h264_ftx4(s + H264ES_X, s + H264ES_X);
+                nz = h264_fq4(s + H264ES_X, qp, H264ENC_ROUND_INTRA, 0, cur + 128);
+            }
             if ((nz != 0) && h264_enc_fits(cur + 128, qp, 0)) {
                 var bits = h264_cavlc_block_write(0, nc, 0, 15, 16, cur + 128, &tc);
-                h264_rc_resid(cur + 128, qp, 0, cur + 256, flat);
-                d = h264_enc_sse4(src, 0, x, y, cur, 4, cur + 256);
-                j = h264_enc_cost(e, d, mbits + bits);
+                j = h264_enc_cost(e, 0, mbits + bits);   # (the error only when the bits leave room for it)
+                if (j < best) {
+                    h264_rc_resid(cur + 128, qp, 0, cur + 256, flat);
+                    d = h264_enc_sse4(src, 0, x, y, cur, 4, cur + 256);
+                    j = j + (d << 8);
+                }
                 if (j < best) {
                     best = j;
                     best_mode = mode;
@@ -1129,8 +1138,8 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     if ((decide & H264ENC_DECIDE_I16) != 0) { first = 0; last = 3; }
     var mode = first;
     while (mode <= last) {
-        var d = h264_enc_i16(e, p, addr, fl, mode);
-        if (d >= 0) {
+        var d = h264_enc_i16(e, p, addr, fl, mode, best - h264_enc_cost(e, dc, after));
+        if ((d >= 0) && (h264_enc_cost(e, d + dc, after) < best)) {   # (its bits are counted only when they can matter)
             var bits = h264_enc_mb_bits(e, p, addr, slice, qp);
             var j = h264_enc_cost(e, d + dc, bits + after);
             if ((bits <= H264ENC_MB_BITS_MAX) && (j < best)) {
@@ -1142,7 +1151,7 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     }
     if ((decide & H264ENC_DECIDE_I4) != 0) {
         var d4 = h264_enc_i4(e, p, addr, slice, na, nb, nc, nd, best);
-        if (d4 >= 0) {
+        if ((d4 >= 0) && (h264_enc_cost(e, d4 + dc, after) < best)) {
             var b4 = h264_enc_mb_bits(e, p, addr, slice, qp);
             var j4 = h264_enc_cost(e, d4 + dc, b4 + after);
             if ((b4 <= H264ENC_MB_BITS_MAX) && (j4 < best)) {
@@ -1153,11 +1162,13 @@ fn h264_enc_mb(e, p, bw, addr, slice, qp): i64 {
     }
     # I_PCM: mb_type ue(v), 9 bits in either slice, pcm_alignment_zero_bits to the byte from where the macroblock begins
     # (in a P slice after its mb_skip_run), 384 samples
-    var dp = h264_enc_pcm(e, p, addr);
     var pos = dr_bw_bit_pos(bw);
     if (after) { pos = pos + h264_enc_ue(run); }
-    var align = (0 - (pos + 9)) & 7;
-    if (h264_enc_cost(e, dp, 9 + align + 3072 + after) >= best) { h264_enc_unkeep(e, mb, co); }
+    var pbits = 9 + ((0 - (pos + 9)) & 7) + 3072 + after;
+    # (its samples are looked at only when its bits alone cost less than the best)
+    var pcm = h264_enc_cost(e, 0, pbits) < best;
+    if (pcm) { pcm = h264_enc_cost(e, h264_enc_pcm(e, p, addr), pbits) < best; }
+    if (pcm == 0) { h264_enc_unkeep(e, mb, co); }
     var kind = h264_mb_kind(mb);
     var at = 0;                                    # h264_encoder_mbs's k
     if (kind == H264_MB_I4X4) { at = 1; }
@@ -1308,6 +1319,7 @@ fn h264_enc_picture(e, src, w, h, out_au, out_len, out_recon): i64 {
     var bw = dr_bw_init(4096);
     var trial = dr_bw_init(8192);
     if ((sh == 0) || (bw == 0) || (trial == 0)) { return DR_ERR_OOM; }
+    dr_bw_set_counts(trial, 1);   # what a candidate takes is asked of it, never what it wrote
     store64(e + H264E_TRY, trial);
     var bare = 0;
     store64(e + H264E_RECN, 0);
@@ -1347,6 +1359,10 @@ fn h264_enc_attempt(e, sh, bw, qp, key, bare, out_au, out_len): i64 {
     dr_fill(e + H264E_TALLY, 0, H264ENC_KINDS * 8);
     store64(e + H264E_LAM, h264_enc_lambda(qp, key));
     store64(e + H264E_LAMM, h264_enc_lambda_me(qp));
+    store64(e + H264E_NONE, h264_fq_none(qp, H264ENC_ROUND_INTRA));
+    store64(e + H264E_NONE + 8, h264_fq_none(qp, H264ENC_ROUND_INTER));
+    store64(e + H264E_NONE + 16, h264_fq_none(h264_rc_qpc(qp, 0), H264ENC_ROUND_INTRA));
+    store64(e + H264E_NONE + 24, h264_fq_none(h264_rc_qpc(qp, 0), H264ENC_ROUND_INTER));
     dr_bw_reset(bw);
     h264_enc_sh(e, sh, qp, key);
     rc = h264_slice_header_write(bw, sh, st);
