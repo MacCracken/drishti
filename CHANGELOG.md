@@ -39,8 +39,9 @@ At a stream's first P or B slice the decoder stops and says `not-yet`: they are 
   reviewer's own, some 880 of x265's and HM's encoders, pictures to 16384 samples a side), no crash and no hang from a
   stream's bytes (240,000 pictures of any bins, 630,000 sessions of damaged streams), and these, all repaired, each with a
   test:
-  - behind an end of bitstream unit the pictures that still waited were dropped where the next picture was a CRA picture, as
-    behind an end of sequence; another bitstream follows it (7.4.3.7), and they come out now;
+  - behind an end of bitstream unit the pictures that still waited were dropped where the next picture was a CRA picture, or
+    an IDR or BLA picture that asks for it, as behind an end of sequence; another bitstream follows (7.4.3.7), and they
+    come out now;
   - a stream could ask for a buffer of 16 pictures of any size: 78 KB took 3.43 GB. More than any level's, 855,638,016
     luma samples, is `DR_ERR_OVERSIZE` (ADR 0002);
   - a picture sent twice, or one of an order count that a picture in the buffer has, was decoded; two SPSs of one

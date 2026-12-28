@@ -18,7 +18,11 @@ The reviews found no conforming picture made wrongly and no crash from a stream'
 bitstream, a buffer of any size at a stream's wish (78 KB took 3.43 GB), a picture sent twice decoded twice, and 51 of 323
 planted faults that no suite saw, most in the streaming decoder's rarer paths; and a gate that passed a decoder which called
 everything "not-yet". All repaired, each with a witness (CHANGELOG).
-- **Gates at the cut:** @GATES@
+- **Gates at the cut:** make test 88 suites, 57,576 assertions; fuzz 7,482 over twelve harnesses; `make conformance-h265`
+  1155 / 0 / 0 (hm 147, ff 147, refs 147, data 147, random 41, pictures 147, drawn 41, decode 147, order 21, scope 170);
+  `make conformance` 9311 / 0 / 0 / 0 and `make conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`), all whole on one
+  frozen copy of the final code; build / lint / fmt-check / vet / version-check / dist-check / tools-test exit 0; every
+  program builds.
 
 **0.10.1** — cut 2026-12-28. **H.265's I slices are read to their last bit, as HM reads them.** Bites, each committed as it
 landed: HM's slice data as words, and a port of the standard's text that reads such data and writes them at random
@@ -2319,14 +2323,14 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,485 assertions** over eleven harnesses (the container/VLC layer, the AV1 decode path, mutated
-  real streams of both families, AV1's header writers, both encoders, the H.264 / H.265 / VP8 / VP9 parsers, and
-  H.265's slice data), no
-  crash/hang, all exits known codes
+- `make fuzz` — **7,482 assertions** over twelve harnesses (the container/VLC layer, the AV1 decode path, mutated
+  real streams of both families, AV1's header writers, both encoders, the H.264 / H.265 / VP8 / VP9 parsers,
+  H.265's slice data and its streaming decoder), no crash/hang, all exits known codes. (The figures up to 0.10.1's 7,485
+  counted a line of each harness's runner as well.)
 - `make bench` — bitreader/VLC numbers in CHANGELOG
 - `make bench-codecs` — drishti against dav1d, aomdec, aomenc and rav1e: speed and compression
   ([`docs/benchmarks.md`](../benchmarks.md), 0.8.12)
-- `make fmt-check` — exit 0; `make lint` — exit 0, clean for **every** module (all 133
+- `make fmt-check` — exit 0; `make lint` — exit 0, clean for **every** module (all 203
   targets — `src/*.cyr`, `programs/*.cyr`, `tests/*.tcyr`, `tests/*.fcyr`, `tests/*.bcyr` — report 0 untracked
   deferrals + 0 warnings, and each parses: lint fails on lint's own exit status since 0.8.12), not just the AV1
   ones. No tracked lint deferrals are outstanding and no line of a lint target exceeds 120 chars. (An earlier note here named three "pre-existing deferrals" at
