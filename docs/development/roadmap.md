@@ -329,8 +329,7 @@ Everything else is refused on purpose, by name, with `DR_ERR_UNSUPPORTED`, as H.
 **Budget, the user's (2026-12-27):** about a dozen batches, the closeout audit (a P(-1) pass over the closed line)
 among them. The table holds ten and leaves two for what overruns.
 
-**DRAFT of 2026-12-28, not agreed yet.** The counts are measured: the 147 streams were fetched and probed, not
-estimated.
+**Agreed 2026-12-28.** The counts are measured: the 147 streams were fetched and probed, not estimated.
 
 **What "complete" means here, so it cannot drift.**
 - Every stream of the conformance suite for version 1 (ITU-T H.265.1, the JCT-VC folder `HEVC_v1`: 147 streams, 136 of
@@ -372,7 +371,7 @@ context ruins everything after it, and a picture cannot say where. Tiles, wavefr
 0.10.5 because 28 of the 8-bit streams use them and the other 108 decode without. Main 10 comes last, over kernels
 that are proven, but they are written for any depth to 10 from the first line.
 
-**Open, the user's:** the order and split of this table, and the bar of 0.10.8.
+**Open, the user's:** the bar of 0.10.8, when there is something to measure.
 
 **From 0.9.8's design review**, for whoever begins it:
 - Records are written with enums of offsets from the first line (as AV1's are), not with the raw numbers H.264's decoder
