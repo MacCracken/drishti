@@ -40,6 +40,8 @@ enum H265Mark {
 enum H265DpbConst {
     H265DPB_SLOTS      = 17;   # 16 pictures to refer to, the most a set may have, and the current one
     H265DPB_NO_PICTURE = -1;   # "no reference picture" in a list
+    H265DPB_MOST = 855638016;  # luma samples in all that a buffer may have: the largest of Table A.8's (level 7.2: six
+    # pictures of 142,606,336). A stream may ask for 16 of any size drishti takes, which no level lets it
     H265DPB_QUEUE_MOST = 96;   # the pictures output and not taken there is room for: h265_dpb_room says when to stop
 }
 
@@ -71,7 +73,7 @@ enum H265DpbRec {
     H265DPB_DROPPED  = 24;    # 1 when the last picture begun is not to be decoded
     H265DPB_CUR      = 32;    # the current picture's slot
     H265DPB_MISSING  = 40;    # how many pictures the current one refers to never came
-    H265DPB_SPS_SUM  = 48;    # the sum of the SPS the sequence is under (H265ACT_SPS_SUM)
+    H265DPB_SPS      = 48;    # a copy of the SPS the sequence is under, H265SPS_SIZE bytes
     H265DPB_BEFORE   = 56;    # the slots of RefPicSetStCurrBefore, StCurrAfter and LtCurr: how many, then 16 of them
     H265DPB_AFTER    = 192;
     H265DPB_LONG     = 328;
@@ -96,9 +98,12 @@ fn h265_dpb_new(): i64 {
     if (d == 0) { return 0; }
     var pool = dr_frame_pool_new();
     var queue = dr_alloc_keep(H265DPB_QUEUE_MOST * H265OUT_SIZE);
-    if ((pool == 0) || (queue == 0)) { return 0; }
+    var sps = dr_alloc_keep(H265SPS_SIZE);
+    if ((pool == 0) || (queue == 0) || (sps == 0)) { return 0; }
     store64(d + H265DPB_POOL, pool);
     store64(d + H265DPB_QUEUE, queue);
+    store64(d + H265DPB_SPS, sps);
+    h265_dpb_set_most(d, 0);
     h265_dpb_reset(d);
     return d;
 }
@@ -106,12 +111,39 @@ fn h265_dpb_new(): i64 {
 fn h265_dpb_reset(d): i64 {
     var pool = load64(d + H265DPB_POOL);
     var queue = load64(d + H265DPB_QUEUE);
+    var sps = load64(d + H265DPB_SPS);
     dr_fill(d, 0, H265DPB_SIZE);
+    store64(sps + H265SPS_BYTES, 0);   # (no SPS)
+    store64(d + H265DPB_SPS, sps);
     store64(d + H265DPB_POOL, pool);
     store64(d + H265DPB_QUEUE, queue);
     store64(d + H265DPB_FRESH, 1);
     store64(d + H265DPB_DROPPED, 1);
     return DR_OK;
+}
+# No picture will have more luma samples than `samples`, 0 for what the parsers take: frames that grow stop there
+# (dr_frame_pool_set_most).
+fn h265_dpb_set_most(d, samples): i64 {
+    if (samples == 0) { samples = DR_FRAME_MAX_DIM * DR_FRAME_MAX_DIM; }
+    return dr_frame_pool_set_most(load64(d + H265DPB_POOL), samples);
+}
+# 1 when the buffer the SPS at s asks for, of the highest sub-layer, holds no more samples than any level's may (A.4.2)
+fn h265_dpb_fits(s): i64 {
+    var held = load64(s + H265SPS_DPB_M1 + (load64(s + H265SPS_SUB_LAYERS_M1) * 8)) + 1;
+    return (load64(s + H265SPS_W) * load64(s + H265SPS_H) * held) <= H265DPB_MOST;
+}
+# 1 when the SPS at s says what the sequence's does, byte for byte: a sum of it could be met on purpose, and what a
+# reference picture's size is worth rests on this
+fn h265_dpb_same_sps(d, s): i64 {
+    var own = load64(d + H265DPB_SPS);
+    var n = load64(s + H265SPS_BYTES);
+    if (load64(own + H265SPS_BYTES) != n) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (load64(own + i) != load64(s + i)) { return 0; }
+        i = i + 8;
+    }
+    return 1;
 }
 # An end of sequence or of bitstream unit came: the next picture begins a sequence (7.4.2.4.4, 8.1.3).
 fn h265_dpb_end_of_sequence(d): i64 {
@@ -150,15 +182,12 @@ fn h265_dpb_put(d, at, slot): i64 {
 }
 
 # 8.3.2 for the picture of order count poc, whose first segment's header is sh: who may be referred to, and every mark.
-# DR_OK, or H265_ERR_BAD_SLICE when the picture would refer to one of its own order count, the marks then as they came
-# out.
 fn h265_dpb_rps(d, sh, poc, lsb_mask): i64 {
     var keep = 0;   # the slots in one of the five lists, at bit slot
     store64(d + H265DPB_MISSING, 0);
     store64(d + H265DPB_BEFORE, 0);
     store64(d + H265DPB_AFTER, 0);
     store64(d + H265DPB_LONG, 0);
-    var own = 0;
     var i = 0;
     while (i < load64(sh + H265SH_NUM_LT)) {   # the long-term pictures first: from short-term ones or long (8-6)
         var lt = load64(sh + H265SH_LT_POC + (i * 8));
@@ -169,10 +198,7 @@ fn h265_dpb_rps(d, sh, poc, lsb_mask): i64 {
         }
         var s = h265_dpb_find(d, lt, mask, 0);
         if (s >= 0) { keep = keep | (1 << s); }
-        if (((load64(sh + H265SH_LT_USED) >> i) & 1) != 0) {
-            h265_dpb_put(d, H265DPB_LONG, s);
-            if (s >= 0) { own = own | (load64(h265_dpb_pic(d, s) + H265PIC_POC) == poc); }
-        }
+        if (((load64(sh + H265SH_LT_USED) >> i) & 1) != 0) { h265_dpb_put(d, H265DPB_LONG, s); }
         i = i + 1;
     }
     i = 0;
@@ -190,7 +216,6 @@ fn h265_dpb_rps(d, sh, poc, lsb_mask): i64 {
         if (((keep >> i) & 1) == 0) { store64(h265_dpb_pic(d, i) + H265PIC_MARK, H265_MARK_NONE); }
         i = i + 1;
     }
-    if (own != 0) { return H265_ERR_BAD_SLICE; }
     return DR_OK;
 }
 # one side of the short-term set, n pictures deltas[ ] away: those used now into the set at `at`. The slots found.
@@ -211,8 +236,9 @@ fn h265_dpb_rps_side(d, poc, deltas, n, used, at): i64 {
 # picture). H265DPB_DROPPED is 1 for a picture that is not decoded: one before the first IRAP picture of the stream or
 # behind an end of sequence, and a RASL picture of an IRAP picture where decoding began (8.1.3); it changes nothing.
 # Then the pictures that make room for it are output (C.5.2.2).
-# DR_OK; H265_ERR_SPS_CHANGED: a picture within a sequence under another SPS than the sequence began with, by the sum of
-# its content; H265_ERR_BAD_SLICE: an order count past 32 bits (8.3.1), or h265_dpb_rps's. The picture is then dropped.
+# DR_OK; H265_ERR_SPS_CHANGED: a picture within a sequence under another SPS than the sequence began with, by its
+# content; H265_ERR_BAD_SLICE: an order count past 32 bits, or one that a picture still here has (8.3.1). The picture is
+# then dropped.
 fn h265_dpb_begin(d, a, sh): i64 {
     var t = load64(sh + H265SH_NAL_TYPE);
     var irap = h265_nal_is_irap(t);
@@ -226,7 +252,7 @@ fn h265_dpb_begin(d, a, sh): i64 {
         # NoRaslOutputFlag. A CRA picture under another SPS has it too: only such a picture may bring one (7.4.2.4.2),
         # and so streams joined end to end decode (HandleCraAsBlaFlag, 8.1.3)
         var alone = (t != H265_NAL_CRA_NUT) || (load64(d + H265DPB_FRESH) != 0);
-        alone = alone || (load64(d + H265DPB_SPS_SUM) != load64(a + H265ACT_SPS_SUM));
+        alone = alone || (h265_dpb_same_sps(d, a + H265ACT_SPS) == 0);
         store64(d + H265DPB_NO_RASL, alone);
         store64(d + H265DPB_FRESH, 0);
     }
@@ -238,14 +264,14 @@ fn h265_dpb_begin(d, a, sh): i64 {
     var poc = lsb;
     if ((irap != 0) && (no_rasl != 0)) {
         fresh = 1;
-        store64(d + H265DPB_SPS_SUM, load64(a + H265ACT_SPS_SUM));
+        dr_copy(load64(d + H265DPB_SPS), a + H265ACT_SPS, load64(a + H265ACT_SPS + H265SPS_BYTES));
         var i = 0;
         while (i < H265DPB_SLOTS) {
             store64(h265_dpb_pic(d, i) + H265PIC_MARK, H265_MARK_NONE);
             i = i + 1;
         }
     } else {
-        if (load64(d + H265DPB_SPS_SUM) != load64(a + H265ACT_SPS_SUM)) { return H265_ERR_SPS_CHANGED; }
+        if (h265_dpb_same_sps(d, a + H265ACT_SPS) == 0) { return H265_ERR_SPS_CHANGED; }
         var prev = load64(d + H265DPB_TID0_POC);
         var prev_lsb = prev & (most - 1);
         var msb = prev - prev_lsb;   # (8-1)
@@ -256,9 +282,16 @@ fn h265_dpb_begin(d, a, sh): i64 {
         }
         poc = msb + lsb;
         if ((poc < (0 - 2147483648)) || (poc > 2147483647)) { return H265_ERR_BAD_SLICE; }
+        # 8.3.1: no two pictures of a sequence have one order count. (Of those that are gone nothing is known.)
+        var k = 0;
+        while (k < H265DPB_SLOTS) {
+            if ((h265_dpb_free(d, k) == 0) && (load64(h265_dpb_pic(d, k) + H265PIC_POC) == poc)) {
+                return H265_ERR_BAD_SLICE;
+            }
+            k = k + 1;
+        }
     }
-    var e = h265_dpb_rps(d, sh, poc, most - 1);
-    if (e != DR_OK) { return e; }
+    h265_dpb_rps(d, sh, poc, most - 1);
     if ((load64(sh + H265SH_TID) == 0) && (h265_nal_is_slnr(t) == 0) && (h265_nal_is_rasl(t) == 0)
       && (h265_nal_is_radl(t) == 0)) {
         store64(d + H265DPB_TID0_POC, poc);
@@ -333,8 +366,8 @@ fn h265_dpb_waiting(d): i64 {
     return n;
 }
 
-# C.5.2.4: the waiting picture of the smallest order count is output. (Two that wait are of one sequence, but for the
-# moment before an IRAP picture has the first one's out, and have not the same.)
+# C.5.2.4: the waiting picture of the smallest order count is output. (Those that wait are of one sequence, and no two
+# have the same.)
 fn h265_dpb_bump(d): i64 {
     var best = 0;
     var i = 0;

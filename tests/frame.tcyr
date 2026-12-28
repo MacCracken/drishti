@@ -502,11 +502,22 @@ fn test_frame_pool_oom() {
     var n = 0;
     assert_eq(dr_alloc_sweep(&frame_pool_oom_op, 0, &n), 0, "a pooled frame take: every failure -> OOM");
     assert_eq(n, 2 + 4 + 3, "...the pool (2), a new entry (record + 3 planes), the regrowth (3 planes)");
-    # a regrowth that fails part-way leaves the entry as it was: its planes are replaced only once all three new ones
-    # are allocated (a half-regrown entry made the next take allocate fewer buffers, and the sweep above flaky)
+    # a regrowth that fails part-way keeps the planes it got: the entry is free as before, and the next one takes fewer
+    # (0.10.2; until then they were lost at every try)
     var pool = dr_frame_pool_new();
     var prev = dr_frame_pool_use(pool);
     var e = 0;
+    # nor does a new frame that fails part-way lose what it got: the next request, of any size, finds it (0.10.2)
+    dr_alloc_fail_at(4);   # the third plane
+    assert_eq(dr_frame_new(64, 64, 3, 1, 1, 8, 0, &e), 0, "a new frame whose last plane fails");
+    assert_eq(e, DR_ERR_OOM, "...is no frame");
+    assert_eq(dr_frame_pool_count(pool) * 10 + dr_frame_pool_in_use(pool), 10, "...but an entry nobody holds");
+    dr_alloc_fail_at(0);
+    var half = dr_frame_new(64, 64, 3, 1, 1, 8, 0, &e);
+    assert_neq(half, 0, "...and the next request");
+    assert_eq(dr_alloc_count(), 1, "...takes the one plane that is missing");
+    pool = dr_frame_pool_new();
+    dr_frame_pool_use(pool);
     var f = dr_frame_new(48, 32, 3, 1, 1, 8, 4, &e);
     dr_frame_pool_sweep(pool);
     dr_frame_pool_sweep(pool);   # idle
@@ -520,7 +531,7 @@ fn test_frame_pool_oom() {
     dr_frame_pool_sweep(pool);   # idle again
     dr_alloc_fail_at(0);
     assert_eq(dr_frame_new(96, 32, 3, 1, 1, 8, 4, &e), f, "a fault-free regrowth reuses the entry's frame record");
-    assert_eq(dr_alloc_count(), 3, "...and replaces all three planes (none was half-replaced)");
+    assert_eq(dr_alloc_count(), 2, "...and takes the two planes that were not got before");
     dr_frame_pool_use(prev);
     return 0;
 }
@@ -651,6 +662,11 @@ fn test_frame_view() {
     dr_frame_set(v, 0, 1, 0, 75);
     assert_eq(dr_frame_get(f, 0, 7, 4), 75, "the samples are the frame's");
     assert_eq(dr_frame_width(f), 32, "which is as it was");
+    var wide = dr_frame_new(16, 16, 3, 1, 0, 8, 0, &e);   # 4:2:2
+    dr_frame_set(wide, 1, 2, 6, 77);
+    dr_frame_view(v, wide, 4, 6, 8, 4);
+    assert_eq(dr_frame_get(v, 1, 0, 0), 77, "chroma of half the width alone: where it begins");
+    assert_eq(dr_frame_plane_width(v, 1) * 100 + dr_frame_plane_height(v, 1), 404, "its size");
     var mono = dr_frame_new(8, 8, 1, 0, 0, 8, 0, &e);
     dr_frame_set(mono, 0, 3, 3, 9);
     dr_frame_view(v, mono, 3, 3, 2, 2);

@@ -1437,6 +1437,9 @@ FULL = {
     'wide': (lambda p: p.ctb == 4 and p.min_cb == 3 and p.pcm and p.pcm_min == 3 and min(p.pcm_depth) > 5 and not p.sync
              and p.pps.get('dependent_slice_segments_enabled_flag'),
              dict(cbf_luma=0.03, cbf_chroma=0.03, split_cu_flag=0.2, pcm_flag=0.02)),
+    # tiles and slices that the sample adaptive offset crosses or not, side by side (h265_pic_ref.py)
+    'corners': (lambda p: p.wc > 2 and p.hc > 1 and p.sps.get('sample_adaptive_offset_enabled_flag') and p.pps.get('tiles_enabled_flag')
+                and p.pps.get('loop_filter_across_tiles_enabled_flag') and p.pps.get('pps_loop_filter_across_slices_enabled_flag'), {}),
 }
 
 
@@ -1448,10 +1451,9 @@ CALM = dict(cbf_luma=0.25, cbf_chroma=0.25, coded_sub_block_flag=0.1, sig_coeff_
 def drawn_stream(r, tables, small, full, make=None, x=None):
     make, x = make or Picture, x if make else None
     vps, sps, pps = draw_sets(r, small, full == 'wide', x)
-    pic = make(tables, sps, pps)
-    while full and not FULL[full][0](pic):
+    while full and not FULL[full][0](Picture(tables, sps, pps)):
         vps, sps, pps = draw_sets(r, small, full == 'wide', x)
-        pic = make(tables, sps, pps)
+    pic = make(tables, sps, pps)
     o = {'split_cu_flag': r.choice((0.3, 0.6, 0.9)), 'cbf_luma': r.choice((0.2, 0.6, 0.95)), 'cbf_chroma': r.choice((0.2, 0.6, 0.95)),
          'sig_coeff_flag': r.choice((0.1, 0.4, 0.9)), 'coded_sub_block_flag': r.choice((0.2, 0.7)), 'part_mode': r.choice((0.3, 0.7)),
          'split_transform_flag': r.choice((0.2, 0.6)), 'cu_transquant_bypass_flag': 0.3, 'sao_merge_flag': 0.3, 'sao_offset_abs': r.choice((0.5, 0.9, 0.97)),

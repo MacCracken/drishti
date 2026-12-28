@@ -515,10 +515,13 @@ class Decoded(data.Picture):
                 if kind == 1:
                     i = band[v >> (depth - 5)]
                 else:
-                    i = 2
+                    i, corner = 2, None
                     for dx, dy in self.t.pos[aux]:
                         xn, yn = x + dx, y + dy
                         why = self.across(x << k, y << k, xn << k, yn << k)
+                        if dx and dy and xn // n != rx and yn // n != ry and 0 <= xn < w and 0 <= yn < h:   # over a corner of the CTB
+                            sides = [self.across(x << k, y << k, a << k, b << k) is None for a, b in ((xn, y), (x, yn))]
+                            corner = dx, dy, why is None, *sides
                         if why:
                             i = 0
                             if x in (rx * n, rx * n + n - 1) or y in (ry * n, ry * n + n - 1):
@@ -530,6 +533,10 @@ class Decoded(data.Picture):
                 made[y][x] = clip3(0, top, v + val[i])
                 if val[i]:
                     self.show('offset', c, kind, i, not 0 <= v + val[i] <= top)
+                if kind == 2 and corner:   # and what the sample would be if the corner's CTB counted when it does not, or not when it does
+                    j = 2 + sum(sign(v - s[y + dy][x + dx]) for dx, dy in self.t.pos[aux])
+                    if val[{0: 1, 1: 2, 2: 0}.get(j, j)]:
+                        self.show('corner', *corner)
 
     def across(self, x, y, xn, yn):
         """why the sample at the luma location ( xn, yn ) is not compared with the one at ( x, y ), or None"""
@@ -592,10 +599,10 @@ def work():
     return WORK
 
 
-def random_one(seed, small=False):
+def random_one(seed, small=False, full=None):
     """(seed, why the port's picture is not HM's or None, luma samples)"""
     gate, tables = work()
-    stream, _, pic, _, _ = data.random_stream(seed, tables, small, None, Decoded)
+    stream, _, pic, _, _ = data.random_stream(seed, tables, small, full, Decoded)
     path = os.path.join(gate.WORK, 'picture-%d-%d' % (seed, os.getpid()))
     with open(path, 'wb') as f:
         f.write(stream)
@@ -827,9 +834,9 @@ def tables():
     print("beta': %s\ntC': %s" % (t.beta, t.tc))
 
 
-def small_one(seed):
+def small_one(seed, full=None):
     """(seed, the stream, what its picture shows, a sum over it in each state)"""
-    stream, _, pic, _, _ = data.random_stream(seed, WORK[1], True, None, Decoded)
+    stream, _, pic, _, _ = data.random_stream(seed, WORK[1], True, full, Decoded)
     sums = []
     for samples in pic.states():
         x = 7
@@ -837,6 +844,11 @@ def small_one(seed):
             x = ps.mix(x, int.from_bytes(hashlib.md5(b).digest()[:8], 'little'))
         sums.append(ps.signed(x))
     return seed, stream, pic.shown, sums
+
+
+# what no small stream of so many has: a corner of a CTB that is not compared across though both CTBs beside it are, for
+# the corner's slice comes later and says no, or is one CTB before; upper right, lower left, lower right (data.FULL)
+CORNERS = 1005, 1217, 330
 
 
 def suite(n):
@@ -850,7 +862,12 @@ def suite(n):
             chosen.append(best)
             left -= best[2]
         chosen.sort()
-        bad = [r for r in p.starmap(random_one, [(f[0], True) for f in chosen]) if r[1]]
+        few = p.starmap(small_one, [(seed, 'corners') for seed in CORNERS])
+        bad = [r for r in p.starmap(random_one, [(f[0], True) for f in chosen] + [(f[0], True, 'corners') for f in few]) if r[1]]
+    had = [{t[1:3] for t in f[2] if t[0] == 'corner' and t[3:] == (False, True, True)} for f in few]
+    if [d in h for d, h in zip(((1, -1), (-1, 1), (1, 1)), had)] != [True] * 3:
+        raise SystemExit('CORNERS are not what they were: %s' % had)
+    chosen += few
     if bad:   # (each is what HM makes of it, or there is no suite)
         raise SystemExit(bad)
     print(SUITE_HEAD % n)
@@ -865,7 +882,7 @@ def suite(n):
     for k in range((len(chosen) + 39) // 40):
         print('    pictures_%d();' % k)
     print('    return %d;   # how many\n}' % len(chosen))
-    print('%d streams have %d things; %d streams, %d bytes' % (n, len(want), len(chosen), sum(len(c[1]) for c in chosen)), file=sys.stderr)
+    print('%d streams have %d things; %d streams and %d more, %d bytes' % (n, len(want), len(chosen) - len(few), len(few), sum(len(c[1]) for c in chosen)), file=sys.stderr)
 
 
 SUITE_HEAD = '''# tests/h265/pictures.cyr — small random H.265 streams of one I picture each, for tests/h265_recon.tcyr (0.10.2). Made
@@ -873,7 +890,9 @@ SUITE_HEAD = '''# tests/h265/pictures.cyr — small random H.265 streams of one 
 # and made their pictures; HM makes the same in each state. They were chosen to have between them whatever so many
 # streams have: every mode with each block size, missing neighbours, both filters of them, scaling lists, transform
 # skip, I_PCM and lossless blocks beside filtered ones, each decision of the deblocking filter, borders of slices and
-# tiles with their filters on and off, both kinds of offset at each border, bit depths 8 to 10, QPs at both ends.
+# tiles with their filters on and off, both kinds of offset at each border and at each corner of a CTB, whatever the
+# two CTBs beside the corner are, bit depths 8 to 10, QPs at both ends. The last three were looked for: their pictures
+# have tiles, slices and corners that none of the others have.
 #
 # The including file has hx_add( hex ), which adds to a stream, and kat_picture( seed, constructed, deblocked, offset
 # ), which takes the stream so far: a sum over the hashes of its picture's components in each state.'''

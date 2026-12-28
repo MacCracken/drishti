@@ -781,6 +781,7 @@ def gate_h265_driver(at):
     with open(zipped, 'rb') as f:
         t.write('tests/h265/hevc_v1.tsv', 'v\t%s\tv.bit\t0\t9\t2\n' % hashlib.sha256(f.read()).hexdigest())
     t.write('tests/h265/beyond.tsv', '')
+    t.edit('scripts/conformance-h265.py', '\nDUE = 14 ', '\nDUE = 1 ')
     head = struct.pack('<4I', 0xFFFFFFFF, 0, 0, 2)
     for name, words in (('bins', head + b'\1\0\0\x10'), ('values', head + b'\2\0\0\x70')):
         with open(t.path(name), 'wb') as f:
@@ -804,6 +805,10 @@ def gate_h265_driver(at):
                              ('a build that writes nothing, the last one still there', dict(write=False), 'driver build FAILED')):
         compiler(**args)
         t.red(says, *gate, env=env)
+    # a manifest that asks for less than was asked when the release was made
+    compiler()
+    t.edit('tests/h265/hevc_v1.tsv', '\t2\n', '\t3\n')
+    t.red('the manifest has 0 streams', *gate, env=env)
     # a stream of a later version that decodes is held to all that one of the first is
     g, asked = load('conformance-h265.py'), []
     v = g.Beyond('RExt\tv\t0\tv.bit\tdecodes')
@@ -812,9 +817,11 @@ def gate_h265_driver(at):
     v.stream = lambda: (b'x', None)
     for out, hm, verdict in (((3, 'm', 0, 'none', None), 'm', 'MATCHED'), ((3, 'm', 0, 'none', None), 'n', 'REGRESSED'),
                              ((0, 'm', 0, 'none', None), 'm', 'REGRESSED'), ((1, 'm', 7, 'not-yet', None), 'n', 'MATCHED'),
+                             ((1, 'm', 7, 'not-yet', None), 'early', 'REGRESSED'),
                              ((1, 'm', 7, 'bit-depth', None), 'm', 'REGRESSED'), ((1, 'm', 57, 'none', None), 'm', 'REGRESSED'),
                              ((None,) * 4 + ('exit 1',), 'm', 'REGRESSED')):
         g.decoded, g.hm_file, asked[:] = lambda stream, wd: out, lambda stream, wd: (hm, None), []
+        g.stopped_early, g.BEGUN['pictures'] = lambda stream, wd: 'too early' if hm == 'early' else None, 2
         got = g.scope_case(v)
         expect(got[2] == verdict, 'a stream that decodes, %s where HM has %s: %s' % (out, hm, got))
         expect(asked == ['hm', 'ff', 'refs', 'data', 'pictures'], 'a stream that decodes: %s' % asked)
@@ -830,6 +837,8 @@ def gate_h265_pictures(at):
     ref = g.load('h265_pic_ref', 'scripts', 'refs', 'h265_pic_ref.py')
     g.WORK, g.HM_KEPT, g.HM = at, os.path.join(at, 'kept'), os.path.join(at, 'hm')
     g.PROG_PICTURES = os.path.join(at, 'driver')
+    out = {'decoded': (1, 'm', 0, 'none', None), 'hm': ('m', None)}   # the streaming decoder's file, and HM's
+    g.decoded, g.hm_file = lambda stream, wd: out['decoded'], lambda stream, wd: out['hm']
     open(g.HM, 'w').close()
     v = g.Vector('v\t0\tv.bit\t0\t9\t2')
     v.stream = lambda: (b'x', None)
@@ -887,6 +896,13 @@ def gate_h265_pictures(at):
             return told(sec='drawn', v=g.Seeds(0), **k)
         expect(drawn(mine=one, hm=one) == ('MATCHED', '10 pictures, 640 luma samples'), 'random pictures: %s' % (drawn(mine=one, hm=one),))
         expect(drawn(mine=one[:2] + [good[2]], hm=one)[0] == 'REGRESSED', "random pictures that are not HM's")
+        for what, how in (('another file', (1, 'n', 0, 'none', None)), ('no picture', (0, 'm', 0, 'none', None)),
+                          ('a refusal', (1, 'm', 7, 'not-yet', None)), ('a driver that fails', (None,) * 4 + ('exit 1',))):
+            out['decoded'] = how
+            expect(drawn(mine=one, hm=one)[0] == 'REGRESSED', 'random pictures, of which the streaming decoder makes ' + what)
+        out['decoded'], out['hm'] = (1, 'm', 0, 'none', None), (None, 'HM stopped')
+        expect(drawn(mine=one, hm=one)[0] == 'REGRESSED', 'random pictures whose file HM does not write')
+        out['hm'] = 'm', None
         made[1][2] = b'other'
         expect(drawn(mine=one, hm=one) == ('REGRESSED', 'seed 1: HM does not make the picture the port makes'), "HM's that are not the port's")
         expect(drawn(mine=[], hm=other)[0] == 'REGRESSED', 'random pictures that are none')
@@ -901,15 +917,18 @@ def gate_h265_pictures(at):
 @case
 def gate_h265_decode(at):
     """conformance-h265.py: a stream of this release matches by the MD5 of what the streaming decoder writes, and by nothing
-    else; one of a later release when it is refused as not decoded yet, and not when it is decoded in silence. The random
-    ones in another order: when it is HM's file."""
+    else; one of a later release when it is refused as not decoded yet where HM finds the first P or B slice, and not when it
+    is decoded in silence or refused elsewhere. The random ones in another order: when it is HM's file."""
     g = load('conformance-h265.py')
     ref = g.load('h265_out_ref', 'scripts', 'refs', 'h265_out_ref.py')
     g.WORK, g.PROG_DECODE, g.HM_PLAIN = at, os.path.join(at, 'driver'), os.path.join(at, 'hm')
     md5 = hashlib.md5(b'pictures').hexdigest()
 
-    def told(since=2, says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0):
-        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\necho SUMMARY pictures=3 error=%d refusal=%s\nexit %d' % (says, error, refusal, code)),
+    def told(since=2, says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0,
+             begun=3, poc=-4, read=((0, 0), (8, 0), (-4, 2), (4, 0))):
+        g.hm_every_picture = lambda stream, path: ([(*p, []) for p in read], None) if read is not None else (None, 'HM stopped')
+        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\necho SUMMARY pictures=3 error=%d refusal=%s begun=%d poc=%d\nexit %d' % (
+            says, error, refusal, begun, poc, code)),
                            (g.HM_PLAIN, 'printf %s > "$6"\nexit %d' % (hm, hm_code))):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)
@@ -927,6 +946,10 @@ def gate_h265_decode(at):
             ('a refusal', dict(error=7, refusal='not-yet'), 'refusal not-yet'),
             ('a driver that fails', dict(code=1), 'exit 1'),
             ('a later stream that decodes', dict(since=later), 'nobody has decoded it yet'),
+            ('a later stream refused in the picture before', dict(since=later, error=7, refusal='not-yet', begun=2), 'in picture 2, POC -4; the first'),
+            ('a later stream refused in another picture', dict(since=later, error=7, refusal='not-yet', poc=4), 'POC 4; the first'),
+            ('a later stream without P or B slices', dict(since=later, error=7, refusal='not-yet', read=((0, 0),)), 'HM finds no P or B slice'),
+            ('a later stream HM does not read', dict(since=later, error=7, refusal='not-yet', read=None), 'HM stopped'),
             ('a later stream refused for something else', dict(since=later, error=7, refusal='bit-depth'), 'bit-depth')):
         got = told(**args)
         expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
@@ -936,6 +959,13 @@ def gate_h265_decode(at):
         expect(told(sec='order') == ('MATCHED', '20 streams, 60 pictures'), 'random orders: %s' % (told(sec='order'),))
         for what, args in (('another order', dict(hm='erutcip')), ('an error', dict(error=57)), ('an HM that dies', dict(hm_code=1))):
             expect(told(sec='order', **args)[0] == 'REGRESSED', what)
+        # and they are 400 of their own, with all they had
+        g.ORDERED = 5
+        for what, make, had, verdict in (('400 streams', lambda seed: seed, lambda seed: {seed % 5}, 'MATCHED'),
+                                         ('one stream 400 times', lambda seed: 7, lambda seed: {seed % 5}, 'REGRESSED'),
+                                         ('streams that lack something', lambda seed: seed, lambda seed: {seed % 4}, 'REGRESSED')):
+            ref.drawn = lambda seed, tables: ([b'%d' % make(seed)], [], {}, 0, (0, 0), had(seed))
+            expect(g.order_case(g.Variety())[2] == verdict, what)
     finally:
         ref.data.SPEC, ref.pics.Tables, ref.drawn = spec, tables, drawn
 

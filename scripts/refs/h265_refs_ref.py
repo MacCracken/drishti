@@ -240,6 +240,9 @@ def chains():
                 lines = [after.picture(t, tid, u)]
             except AssertionError:   # (what no stream may hold: drawn again)
                 continue
+            begins = 16 <= t <= 20 or (t == 21 and refs.first)
+            if not after.drop and not begins and int(lines[0].split()[2]) in refs.dpb:
+                continue   # (8.3.1: a count that a picture before it in the sequence has)
             if not after.drop and u.get('slice_type') != I:
                 lines.append(after.lists(u))
             refs = after

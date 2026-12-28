@@ -6,8 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 **H.265 decodes its first pictures: those of I slices, bit for bit.** The 14 conformance streams of version 1 that have
 nothing else come out whole, to their published MD5; and every picture of I slices in all 147, 451 of them, is what HM,
-the reference decoder, makes of it as it is constructed, after the deblocking filter and after the sample adaptive offset. At a stream's first P or B slice the decoder stops and says `not-yet`: they are 0.10.3's. AV1 and H.264 are as
-they were.
+the reference decoder, makes of it as it is constructed, after the deblocking filter and after the sample adaptive offset.
+At a stream's first P or B slice the decoder stops and says `not-yet`: they are 0.10.3's. AV1 and H.264 are as they were.
 
 ### Added
 
@@ -15,7 +15,7 @@ they were.
   used: NAL units or a byte stream in, cropped pictures out in the standard's output order (C.5.2), the first error
   stays, null handles are errors, a limit on the picture's size, a reason for what it refuses. It decodes pictures of
   I slices of 8 to 10 bits, 4:2:0, with tiles, wavefronts and dependent slice segments, luma and chroma of one depth or
-  two; of a stream with layers the base layer. `h265_decoder_tick` and `h265_decoder_time_scale` give the picture rate,
+  two; of a stream with layers the base layer. `h265_decoder_tick` and `h265_decoder_time_scale` give the clock tick,
   the SPS's or else the VPS's (E.3.1).
 - **How a picture is made** (`src/h265_recon.cyr`): the 35 intra modes with what stands in for missing neighbours and both
   filters of them (`src/h265_intra.cyr`, 8.4.4.2); scaling lists, the transforms of 4 to 32 and the 4x4 DST, transform skip
@@ -26,17 +26,37 @@ they were.
   such a frame. `dr_frame_view` lays a part of a frame out as one of its own (H.264's picture buffer had it).
 - `H265_ERR_MISSING_CTB` (58): a picture is over, and not every CTU of it came.
 - `make conformance-h265` has four sections more: `pictures`, the above over the 147 streams in the three states;
-  `drawn`, 400 random pictures with what those lack, held to HM and to the port; `decode`, every stream through the
-  streaming decoder, to its published MD5 or to `not-yet`; `order`, 400 random streams shown in another order than they
-  are decoded in, whose file is HM's. The streams of the later versions go through the streaming decoder as well.
+  `drawn`, 400 random pictures with what those lack, held to HM and to the port, in the three states and through the
+  streaming decoder; `decode`, every stream through the streaming decoder, to its published MD5 or to `not-yet` in the
+  picture where HM finds the first P or B slice; `order`, 400 random streams, most shown in another order than they are
+  decoded in, whose file is HM's. The streams of the later versions go through the streaming decoder as well.
 - `scripts/refs/h265_pic_ref.py`: a port of clause 8 for intra pictures, written from the standard's text; HM makes the
   same pictures in each state, 2,000 random ones and the first of each of 76 conformance streams.
   `scripts/refs/h265_out_ref.py`: the same for C.5.2's output order, 1,000 random streams. The suites' known answers are theirs.
-- `tests/h265_dec.fcyr` fuzzes the decoder: 30,000 mutants of 176 small streams, their units changed, cut, dropped,
-  doubled or moved, with a guard behind every block of memory.
+- `tests/h265_dec.fcyr` fuzzes the decoder: 30,000 mutants of 201 small streams, their units changed, cut short, dropped,
+  sent twice or moved to the front, with a guard behind every block of memory.
+- **Three fresh reviews of the release** found no conforming picture of I slices made wrongly (about 7,000 streams of one
+  reviewer's own, some 880 of x265's and HM's encoders, pictures to 16384 samples a side), no crash and no hang from a
+  stream's bytes (240,000 pictures of any bins, 630,000 sessions of damaged streams), and these, all repaired, each with a
+  test:
+  - behind an end of bitstream unit the pictures that still waited were dropped where the next picture was a CRA picture, as
+    behind an end of sequence; another bitstream follows it (7.4.3.7), and they come out now;
+  - a stream could ask for a buffer of 16 pictures of any size: 78 KB took 3.43 GB. More than any level's, 855,638,016
+    luma samples, is `DR_ERR_OVERSIZE` (ADR 0002);
+  - a picture sent twice, or one of an order count that a picture in the buffer has, was decoded; two SPSs of one
+    checksum counted as one; a reset kept why the stream before was refused; an access unit delimiter did not end its picture;
+    planes were lost when a later one's allocation failed; and in a picture of many tiles each CTB's offset looked
+    at every tile;
+  - `h265_decoder_time_scale` over `h265_decoder_tick` was called the picture rate; it is the clock ticks a second;
+  - and evidence with holes: of 323 faults one reviewer planted 51 that mattered passed the suites, most in the streaming
+    decoder's rarer paths, some at the corners of CTBs under the sample adaptive offset; and the gate passed a decoder
+    that called everything `not-yet`, one stream 400 times, and a manifest that asked for less. The suites' streams have
+    those corners, sub-layers, order counts below 0 and past 255, and sets of any id now; the gate holds a refusal to its place.
 
 ### Changed
 
+- `dr_frame_new` out of a pool loses nothing when a plane's allocation fails: what it got stays with the pool, and the next
+  request finds it. AV1 and H.264 decode the same pictures in the same memory.
 - `ENTP_A_QUALCOMM_1`, wavefronts in I slices alone, is due with this release and decodes; it was 0.10.5's.
 
 ## [0.10.1] - 2026-12-28

@@ -2,13 +2,13 @@
 # under and what follows from them, what drishti refuses, and slice_segment_header( ) (7.3.6.1) whole, with
 # ref_pic_lists_modification( ) (7.3.6.2) and pred_weight_table( ) (7.3.6.3).
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc, dr_alloc_keep,
-# dr_sum64), src/bits.cyr, src/trace.cyr (the traced readers), src/frame.cyr (dr_clip3), src/h265_nal.cyr (H265_ERR_*,
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc, dr_alloc_keep),
+# src/bits.cyr, src/trace.cyr (the traced readers), src/frame.cyr (dr_clip3), src/h265_nal.cyr (H265_ERR_*,
 # the unit types) and src/h265_ps.cyr (the sets and their readers). Every symbol carries the h265_ prefix.
 #
 # WHERE A PICTURE BEGINS: at the slice segment whose first_slice_segment_in_pic_flag, its header's first bit, is 1
 # (7.4.2.4.5), and nowhere else. A unit of another kind ends no picture here, and a segment without that flag belongs
-# to the picture before it or to none.
+# to the picture before it or to none. (What an access unit delimiter ends is src/h265_dec.cyr's to say.)
 #
 # WHICH SETS A PICTURE HAS (7.4.2.4.2): those the store holds, under the ids its first segment names, when that segment
 # comes. They are copied into the picture's H265Act then, so that a set sent again before the picture's last segment
@@ -59,10 +59,9 @@ enum H265StoreRec {
     H265ST_HELD = 0;       # 80 pointers: the SPSs, then the PPSs; 0 where none came
     H265ST_OWN  = 640;     # the buffers, which outlive h265_ps_store_clear
     H265ST_ROOM = 1280;    # their bytes
-    H265ST_SUM  = 1920;    # dr_sum64 of each set held
-    H265ST_HOME = 2560;    # dr_alloc_keep_home's answer where the store was made
-    H265ST_TIME = 2568;    # vps_num_units_in_tick and vps_time_scale of each of the 16 VPSs: 0 where one has none
-    H265ST_SIZE = 2824;
+    H265ST_HOME = 1920;    # dr_alloc_keep_home's answer where the store was made
+    H265ST_TIME = 1928;    # vps_num_units_in_tick and vps_time_scale of each of the 16 VPSs: 0 where one has none
+    H265ST_SIZE = 2184;
     H265ST_PPS0 = 16;      # the first PPS's place
 }
 
@@ -99,7 +98,6 @@ fn h265_ps_store_put(st, k, rec, n, most): i64 {
         store64(st + H265ST_ROOM + (k * 8), room);
     }
     dr_copy(b, rec, n);
-    store64(st + H265ST_SUM + (k * 8), dr_sum64(DR_SUM_START, b, n));
     store64(st + H265ST_HELD + (k * 8), b);
     return DR_OK;
 }
@@ -146,7 +144,8 @@ fn h265_ps_store_add_pps(st, rbsp, len): i64 {
 # ================================================================
 enum H265ActRec {
     H265ACT_REFUSAL = 0;       # H265Refusal
-    H265ACT_SPS_SUM = 8;       # the sum of the SPS: another sequence's when it changes
+    H265ACT_TICK    = 8;       # vui_num_units_in_tick, and H265ACT_TIME_SCALE vui_time_scale: the SPS's, or those of
+    # the VPS it names, as E.3.1 infers them; 0 where neither says
     H265ACT_W       = 16;      # PicWidthInCtbsY
     H265ACT_H       = 24;      # PicHeightInCtbsY
     H265ACT_COLS    = 32;      # the tiles: columns and rows, 1 and 1 without
@@ -155,9 +154,8 @@ enum H265ActRec {
     H265ACT_PPS     = 20976;   # H265Pps
     H265ACT_COL_BD  = 26968;   # colBd[ 0..COLS ] (6-3), 16 bits each: where each column begins, in CTBs, and the end
     H265ACT_ROW_BD  = 29024;   # rowBd[ 0..ROWS ] (6-4)
-    H265ACT_TICK    = 31080;   # vui_num_units_in_tick and vui_time_scale: the SPS's, or those of the VPS it names, as
-    H265ACT_TIME_SCALE = 31088;   # E.3.1 infers them; 0 where neither says
-    H265ACT_SIZE    = 31096;
+    H265ACT_TIME_SCALE = 31080;
+    H265ACT_SIZE    = 31088;
 }
 
 fn h265_act_new(): i64 {
@@ -231,7 +229,6 @@ fn h265_act_begin(a, st, pps_id): i64 {
     h265_act_bounds(a + H265ACT_ROW_BD, rows, h, uniform, sent + ((cols - 1) * 2));
     dr_copy(a + H265ACT_SPS, s, load64(s + H265SPS_BYTES));
     dr_copy(a + H265ACT_PPS, p, load64(p + H265PPS_BYTES));
-    store64(a + H265ACT_SPS_SUM, load64(st + H265ST_SUM + (id * 8)));
     store64(a + H265ACT_W, w);
     store64(a + H265ACT_H, h);
     store64(a + H265ACT_COLS, cols);

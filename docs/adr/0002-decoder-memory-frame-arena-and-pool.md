@@ -109,6 +109,27 @@ sizes). It is bounded, but no figure here is a proven maximum.
 gate is `make conformance-h264`'s `memory` section and `fx_passes` in `tests/h264_dec.tcyr`: three passes through one
 decoder, poisoned, the third equal to the reference and taking no memory.
 
+## Amendment (0.10.2): the H.265 decoder
+
+`h265_decoder_*` follows the decision as H.264's does, and is simpler in one place: one arena, rewound at every unit,
+for a slice segment's header, which outlives its unit, has two buffers of its own that take turns.
+
+- **The buffer is held to the largest any level has.** A.4.2 gives a level's picture buffer by the picture's size: 6
+  pictures of the level's largest, or up to 16 smaller ones. The most luma samples that comes to is 855,638,016
+  (`H265DPB_MOST`; level 7.2, six pictures of 142,606,336), 2.57 GB of frames. A stream whose SPS asks for more is
+  `DR_ERR_OVERSIZE` before anything is taken. It is not held to its own level's, which streams understate. Before the
+  0.10.2 cut's review it was not held at all: 78 KB of stream took 3.43 GB.
+- **What a caller leaves counts too.** Pictures that are ready and not taken keep their frames, 17 of the largest size
+  at most, or 64 (`h265_dpb_room`); a push beyond that is `DR_ERR_OVERSIZE`.
+- **Growth is H.264's**, and so is its price: the grids, the filter's lines, the parameter sets' buffers and the pool's frames
+  grow to twice their size at least, up to the largest picture or the caller's limit
+  (`h265_decoder_set_frame_size_limit`). A stream whose pictures change size has taken 3.36 times what its largest alone
+  needs, the worst a random search over sizes found. That is no proven maximum.
+
+One picture of 16384x16384 takes 849 MB by itself, so here too the frame size limit is what bounds an untrusted stream.
+The witnesses are in `tests/h265_dec.tcyr`: every stream of the suite through one decoder twice, the second time
+poisoned, takes no memory, and every allocation fails in turn.
+
 The one-shot entry points: `av1_decode_frame` and `av1_decode_obus` take from the global allocator. `av1_decode_obus` is the streaming decoder's walk over `av1_decoder_new_unbounded`, a decoder with no arena or pool. `av1_decode_stream` builds a whole (bounded) decoder per call and abandons it. Each keeps everything it took, for good: they are for tests and one-off decodes.
 
 ## Amendment (0.9.6): a caller that moves the heap

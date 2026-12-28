@@ -19,7 +19,7 @@ Consumers pull the single-file bundle from a tag:
 ```toml
 [deps.drishti]
 git = "https://github.com/MacCracken/drishti.git"
-tag = "0.10.1"   # track the latest release tag
+tag = "0.10.2"   # track the latest release tag
 modules = ["dist/drishti.cyr"]
 ```
 

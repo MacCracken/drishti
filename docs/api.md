@@ -1,6 +1,6 @@
 # drishti — the API
 
-This is drishti's public surface as of 0.10.1: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
+This is drishti's public surface as of 0.10.2: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
 and H.264 and to encode them, and to decode H.265 as far as that goes. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source
 comment on each one is the full contract, and this page points at it. The five loops below are compiled and run by
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
@@ -54,7 +54,7 @@ unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
   decoders disagree, drishti decodes as dav1d does: a golomb prefix longer than 20 bits, a motion vector of 1 << 14,
   a frame larger than the sequence's maximum. For H.264 `make conformance-h264` holds 600 mutated streams to ffmpeg told
   to stop at any error.
-- **Damage.** Neither decoder conceals: what breaks the syntax, a range or a rule drishti checks is an error, not a guess.
+- **Damage.** No decoder here conceals: what breaks the syntax, a range or a rule drishti checks is an error, not a guess.
   But a stream carries no checksum, and damage that leaves it decodable is decoded. One bit flipped in the coded picture
   data of a small stream, a new decode for each (`tests/docs.tcyr` holds the figures):
 
@@ -457,13 +457,13 @@ while (last != 0) { consume(last); last = h265_decoder_output(dec); }
 | function | |
 |---|---|
 | `h265_decoder_new()` | a streaming decoder, or 0 when memory runs out |
-| `h265_decoder_push_annexb(dec, buf, len, &used)`, `h265_decoder_push(dec, nal, len)` | the units of a byte stream until one leaves a picture ready, or one unit, its two header bytes first: as H.264's |
+| `h265_decoder_push_annexb(dec, buf, len, &used)`, `h265_decoder_push(dec, nal, len)` | the units of a byte stream until one leaves a picture ready, or one unit, its two header bytes first: as H.264's. A picture is over, and may be output, when the next one's first slice segment comes, an access unit delimiter, an end of sequence or bitstream, or the flush; at the last two every picture that waits is |
 | `h265_decoder_output(dec)`, `h265_decoder_output_poc(dec)` | the next picture in output order (C.5.2), cropped, or 0, and its picture order count. Its samples are 16 bits wide whatever their depth, which `dr_frame_plane_depth(pic, p)` gives for each plane: 8 to 10 bits, and chroma's may be another than luma's |
 | `h265_decoder_flush(dec)` | the stream ends here. A stream pushed after it begins with an IRAP picture |
 | `h265_decoder_reset(dec)` | a decoder as new, with its memory and its size limit |
 | `h265_decoder_sps(dec)` | the sequence parameter set of the picture begun last, 0 before the first: `h265_sps_width(s)`, `h265_sps_height(s)`, `h265_sps_bit_depth_luma(s)` and `_chroma(s)` |
-| `h265_decoder_time_scale(dec)`, `h265_decoder_tick(dec)` | the first over the second is the pictures a second the stream says it has, from its SPS or its VPS; both 0 when neither says |
-| `h265_decoder_set_frame_size_limit(dec, samples)` | refuse a picture of more luma samples as coded, `DR_ERR_OVERSIZE`; 0, the default, for no limit but 16384 a side |
+| `h265_decoder_time_scale(dec)`, `h265_decoder_tick(dec)` | the first over the second is the clock ticks a second the stream counts by, from its SPS or its VPS; both 0 when neither says. That is the pictures a second of as good as every stream; one may say that a picture lasts several ticks (`elemental_duration_in_tc_minus1`, `vui_num_ticks_poc_diff_one_minus1`), which is not read |
+| `h265_decoder_set_frame_size_limit(dec, samples)` | refuse a picture of more luma samples as coded, `DR_ERR_OVERSIZE`; 0, the default, for no limit but 16384 a side. A stream that asks for a picture buffer larger than any level's (855,638,016 luma samples, 2.57 GB) is refused so whatever the limit |
 | `h265_decoder_err(dec)`, `h265_decoder_refusal(dec)`, `h265_err_name(e)`, `h265_refusal_name(r)` | what stopped it, and for `DR_ERR_UNSUPPORTED` which feature |
 
 **What it decodes**: 4:2:0 of 8 to 10 bits with the tools of Main, Main Still Picture and Main 10 that an I slice has,
@@ -471,7 +471,9 @@ tiles, wavefronts and dependent slice segments among them; of a stream with laye
 besides P and B slices, by name: `chroma-format`, `bit-depth` (above 10), `range-extension`, `screen-content`,
 `profile-space`. It goes by the tool, not by the profile. **A decode starts** at an IRAP picture (IDR, CRA or BLA); what
 comes before one is passed over without an error, and so are the leading pictures that refer to what was before it.
-**After an error** nothing more is decoded and nothing that waits comes out; what is ready does.
+**After an error** nothing more is decoded and nothing that waits comes out; what is ready does. It does not conceal: a
+picture whose slice segments did not all come is `H265_ERR_MISSING_CTB`, and one that is sent twice, or that has the
+order count of one still in the buffer, is `H265_ERR_BAD_SLICE`.
 
 ## Where the contracts live
 

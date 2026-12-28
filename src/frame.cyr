@@ -369,12 +369,9 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
             j = j + 1;
         }
         if (best != 0) {
-            # every new buffer first, committed only once all are allocated: a failed regrowth leaves the entry whole
-            var nb[24];    # 24 bytes: the new plane buffers (0 = the plane keeps its own)
-            var ncap[24];  # 24 bytes: their capacities
+            # (each new buffer is the entry's as soon as it is there: when a later one fails it is still kept, and the
+            # entry, larger in part, is free as before)
             var rp = 0;
-            while (rp < 3) { store64(&nb + (rp * 8), 0); rp = rp + 1; }
-            rp = 0;
             while (rp < num_planes) {
                 var need2 = dr_frame_plane_bytes(rp, alloc_w, alloc_h, subx, suby, border);
                 var old = load64(best + DR_FPENT_BCAP + (rp * 8));
@@ -388,16 +385,8 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
                     if (nc < need2) { nc = need2; }
                     var nbuf = dr_alloc_keep(nc);   # u16 samples
                     if (nbuf == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-                    store64(&nb + (rp * 8), nbuf);
-                    store64(&ncap + (rp * 8), nc);
-                }
-                rp = rp + 1;
-            }
-            rp = 0;
-            while (rp < num_planes) {
-                if (load64(&nb + (rp * 8)) != 0) {
-                    store64(best + DR_FPENT_BUF + (rp * 8), load64(&nb + (rp * 8)));
-                    store64(best + DR_FPENT_BCAP + (rp * 8), load64(&ncap + (rp * 8)));
+                    store64(best + DR_FPENT_BUF + (rp * 8), nbuf);
+                    store64(best + DR_FPENT_BCAP + (rp * 8), nc);
                 }
                 rp = rp + 1;
             }
@@ -433,6 +422,12 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
     if (f == 0) { store64(out_err, DR_ERR_OOM); return 0; }
     var ne = load64(pool + DR_FPOOL_ENT) + (load64(pool + DR_FPOOL_N) * DR_FPENT_SIZE);
     memset(ne, 0, DR_FPENT_SIZE);
+    # registered at once, so that a take that fails loses nothing (0.10.2; until then each lost the planes it had got):
+    # what there is of it is an entry nobody holds, idle from the first, which the next request of its kind regrows
+    dr_frame_lay_header(f, width, height, num_planes, subx, suby, bit_depth, border);
+    store64(ne + DR_FPENT_FRAME, f);
+    store64(ne + DR_FPENT_LAST, gen - DR_FPOOL_IDLE);
+    store64(pool + DR_FPOOL_N, load64(pool + DR_FPOOL_N) + 1);
     var q = 0;
     while (q < num_planes) {
         var nb = dr_frame_plane_bytes(q, alloc_w, alloc_h, subx, suby, border);
@@ -443,12 +438,8 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
         store64(ne + DR_FPENT_BCAP + (q * 8), nb);
         q = q + 1;
     }
-    dr_frame_lay_header(f, width, height, num_planes, subx, suby, bit_depth, border);
-    # registered only once whole, so a failed take leaves no half-built entry behind
-    store64(ne + DR_FPENT_FRAME, f);
     store64(ne + DR_FPENT_INUSE, 1);
     store64(ne + DR_FPENT_LAST, gen);
-    store64(pool + DR_FPOOL_N, load64(pool + DR_FPOOL_N) + 1);
     return f;
 }
 
