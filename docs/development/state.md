@@ -6,6 +6,22 @@
 
 ## Version
 
+**0.10.1** — cut 2026-12-28. **H.265's I slices are read to their last bit, as HM reads them.** Bites, each committed as it
+landed: HM's slice data as words, and a port of the standard's text that reads such data and writes them at random
+(`scripts/refs/h265_data_ref.py`); CABAC, residual coding and the slice segment data (`src/h265_cabac.cyr`,
+`src/h265_residual.cyr`, `src/h265_cu.cyr`) with two sections of the gate; and what three independent reviews found.
+**The outcome holds:** all 1,062 slice segments of I slices in the 147 streams, tiles, wavefronts and dependent segments
+among them, equal HM's reading in every bin with its range and in every level, mode, QpY, SAO parameter and PCM sample.
+The reviews found no conforming slice read wrongly and no crash from a stream's bytes, but memory without bound under
+pictures that grow, damage called by the wrong name or passed over, a gate that did not mind its driver's errors, and 27
+planted faults that no suite saw, most in what must be refused. All repaired, each with a witness. What comes out are
+records a CTU at a time; no picture is decoded yet: 0.10.2 makes the first.
+- **Gates at the cut:** make test 86 suites, 51,714 assertions; fuzz 7,485 over eleven harnesses; `make conformance-h265`
+  799 / 0 / 0 (hm 147, ff 147, refs 147, data 147, random 41, scope 170); `make conformance` 9311 / 0 / 0 / 0 and
+  `make conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`) on a copy with this version number, after which only
+  H.265's files, tests and documents changed; build / lint / fmt-check / vet / version-check / dist-check / tools-test
+  exit 0; every program builds.
+
 **0.10.0** — cut 2026-12-28. **H.265 begins: every header read, on a gate that cannot lie.** Six bites, each committed as
 it landed: the unit scanner, emulation prevention and trace moved to the core, for both families (`src/nal.cyr`,
 `src/trace.cyr`); the parameter sets whole (`src/h265_ps.cyr`); every slice segment header under the sets its picture has,
@@ -2280,8 +2296,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,457 assertions** over eight harnesses (the container/VLC layer, the AV1 decode path, mutated
-  real streams of both families, AV1's header writers, both encoders, and the H.264 / H.265 / VP8 / VP9 parsers), no
+- `make fuzz` — **7,485 assertions** over eleven harnesses (the container/VLC layer, the AV1 decode path, mutated
+  real streams of both families, AV1's header writers, both encoders, the H.264 / H.265 / VP8 / VP9 parsers, and
+  H.265's slice data), no
   crash/hang, all exits known codes
 - `make bench` — bitreader/VLC numbers in CHANGELOG
 - `make bench-codecs` — drishti against dav1d, aomdec, aomenc and rav1e: speed and compression
@@ -2513,14 +2530,20 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.10.1, the slices' data parsed to the last bit** (roadmap § 0.10.x, agreed 2026-12-28): CABAC with H.265's
-> contexts, the coding quadtree down to residual_coding( ), every bin and range of the suite's I slices held to HM's trace
-> (`scripts/refs/h265_hm.py trace`). Take these with you from 0.10.0: the driver and the gate are
-> `programs/h265-conformance.cyr` and `scripts/conformance-h265.py`; HM's quirks as a judge are written where the gate evens
-> them out; the suites share `tests/h265/writer.cyr`, a header writer with a knob a field; the reviewers' tools are in the
-> gitignored `build/h264-review-097/revA/rev` (random conforming headers from the text), `revB/rv` (random streams with a
-> model of 8.3) and `revC/_w` (planted faults, attacks on the gate). What AV1 and H.264 still lack is on the roadmap for after
-> v1.0 (`docs/development/after-v1.md`, 130 items).
+> **NOW: 0.10.2, first pixels: intra pictures bit-exact** (roadmap § 0.10.x, agreed 2026-12-28): the 35 intra modes with
+> their reference smoothing, the transforms and the scaling lists, deblocking, SAO, and the streaming API's skeleton. Take
+> these with you from 0.10.1: `src/h265_cu.cyr` hands over a CTU at a time (`h265_sd_begin`, `h265_sd_ctu`): `H265Cu` with
+> modes and QpY, `H265Tu` in the order they are decoded, their levels as words of place and value, `H265Sao` by CTB; the
+> driver calls it in `tests/h265/words.cyr` (`h265w_segment`), which is where to put a reconstruction beside it.
+> `scripts/refs/h265_data_ref.py` writes random streams with every tool an I slice has (`random_stream`): HM decodes them,
+> and is their judge, for ffmpeg and libde265 each depart from it on a quarter to a third of them, never the same way
+> (tiles, wavefronts, slices, SAO: `build/h265-plan/px.py`, gitignored). A segment that parses but runs over the next one
+> still keeps that one out: 0.10.7's. The driver and the gate are `programs/h265-conformance.cyr` and
+> `scripts/conformance-h265.py`; HM's quirks as a judge are written where the gate evens them out; the reviewers' tools are
+> in the gitignored `build/h265-review-101/` (`A`: streams the generator does not write, and every record field worked out
+> again; `B`: sequences of damaged pictures through one record, forced bins, growth) and, from 0.10.0,
+> `build/h264-review-097/`. What AV1 and H.264 still lack is on the roadmap for after v1.0
+> (`docs/development/after-v1.md`, 130 items).
 > H.264 closed at 0.9.7 (2026-12-27) and had its P(-1) pass at 0.9.8. Its tools are in the gitignored `build/p1-098/`:
 > `tools/f.py` and `g.py` print a finding with its verdict, `tools/ptest.sh` and `pfuzz.sh` run the suites and harnesses
 > in parallel, `measure.py` the instruction table (`final.json` is 0.9.8's), `audit/work` and `review/` the reviewers' own.

@@ -22,7 +22,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, 
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 the shared YUV frame buffer, and the encoders' rate controller.
 
-## Status — 0.10.0: AV1 and H.264 closed and audited, H.265 begun
+## Status — 0.10.1: AV1 and H.264 closed and audited, H.265 begun
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -81,9 +81,9 @@ fewer than openh264's (`scripts/h264-bd.py`; the gate measures it against openh2
 reachable target within 0.6% on steady footage, at 1.3 to 2.9 dB more than openh264 at the same bits
 ([`docs/benchmarks.md`](docs/benchmarks.md)). It is slow: 5.5 pictures a second at 352x288.
 
-**Gates at 0.10.0:** `make test` 84 suites, 51,002 assertions; `make fuzz` 7,468 assertions over ten
+**Gates at 0.10.1:** `make test` 86 suites, 51,714 assertions; `make fuzz` 7,485 assertions over eleven
 harnesses; `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263
-matched / 0 regressed / 0 skipped; `make conformance-h265` 611 matched / 0 regressed / 0 skipped.
+matched / 0 regressed / 0 skipped; `make conformance-h265` 799 matched / 0 regressed / 0 skipped.
 
 The other two families do not decode pictures yet:
 - **H.265** — every header is read and held to the reference decoder's reading: parameter sets, slice segment headers,
