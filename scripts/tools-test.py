@@ -240,6 +240,38 @@ def workflow_rights(at):
                 expect('persist-credentials: false' in more, f + ': a checkout keeps its token')
 
 
+# ---------------------------------------------------------------- each codec by itself
+@case
+def each_codec_by_itself(at):
+    """test-codec.py: every suite and harness is in one group, and CI has a job for each group; a suite that fails, or
+    asserts nothing, fails its group and is named, and the others run all the same."""
+    t = load('test-codec.py')
+    every = [f for f in os.listdir(os.path.join(ROOT, 'tests')) if f.endswith(('.tcyr', '.fcyr'))]
+    listed = [os.path.basename(f) for g in t.GROUPS for f in t.files(('tcyr', 'fcyr'), (g,))]
+    expect(sorted(listed) == sorted(every), 'in no group, or in two: %s' % (set(every) ^ set(listed) or 'a file twice'))
+    expect([t.group(f) for f in ('av1_enc.tcyr', 'h265.fcyr', 'av1.tcyr', 'av2_new.tcyr', 'bits.tcyr')]
+           == ['av1', 'h265', 'av1', 'core', 'core'], 'the groups')
+    with open(os.path.join(ROOT, '.github', 'workflows', 'ci.yml'), encoding='utf-8') as f:
+        ci = f.read()
+    parts = re.findall(r'(?m)^        part: \[(.*)\]$', ci)
+    expect(len(parts) == 1 and parts[0].split(', ') == ['checks'] + list(t.GROUPS), 'the jobs of CI: %s' % parts)
+    expect('run: make "test-$PART"\n' in ci and "if: matrix.part != 'checks'" in ci, 'CI does not run a part of its own')
+    tree = Tree(at, 'scripts/test-codec.py')
+    for f in ('av1_a.tcyr', 'av1_b.tcyr', 'av1_c.fcyr', 'h264.tcyr', 'odd.tcyr'):
+        tree.write('tests/' + f, '')
+    tree.stub('cyrius', 'echo "$2" >> ran; case "$2" in *_a.*) echo "0 passed, 1 failed (1 total)"; exit 1;; *odd*) exit 0;; esac\n'
+              'echo "3 passed, 0 failed (3 total)"\n')
+    run = lambda *a: ('python3', '-I', 'scripts/test-codec.py') + a
+    out = tree.red('1 failed: av1_a.tcyr', *run('av1'))
+    expect('6 assertions' in out and len(tree.read('ran').split()) == 3, 'the others of the group: ' + out)
+    expect('h264: 1 files, 3 assertions, 0 failed' in tree.green(*run('h264')), 'another codec is not held up')
+    tree.red('1 failed: odd.tcyr', *run('core'))
+    tree.red('h265 has nothing to run', *run('h265'))
+    tree.red('which of core, av1', *run('av2'))
+    tree.red('2 failed: ', *run('--suites', 'all'))
+    expect('1 files, 3 assertions' in tree.green(*run('--fuzz', 'all')), 'the harnesses alone')
+
+
 # ---------------------------------------------------------------- a reference that is not there
 @case
 def oom_reference(at):

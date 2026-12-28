@@ -1,8 +1,12 @@
-# tests/families.fcyr — fuzz harness for the parsers the next three arcs start from (0.8.12): the H.264 Annex-B
-# scanner, NAL header, EPB strip / insert, Annex-B composer, SPS and PPS, and (0.9.0) the H.264 decoder's
-# parameter-set store, slice header and scope refusals on whole Annex-B streams; the H.265 Annex-B scanner, NAL
-# header, EPB strip, VPS, SPS and PPS; the VP8 frame header (parser, builder and writer); the VP9 uncompressed
-# header; and the VP8/VP9 boolean coder, decoder and encoder.
+# tests/families/fuzz.cyr — the fuzzing of the header layers: one body, a harness for each codec, so that each is tested
+# by itself (0.10.0; one harness for all of them from 0.8.12 on):
+#   tests/h264_headers.fcyr   the Annex B scanner, the NAL unit header, emulation prevention out and in, SPS and PPS,
+#                             and whole small streams through the decoder: its store, slice headers and refusals
+#   tests/h265.fcyr           the same of H.265: VPS, SPS and PPS; and whole streams from the unit to the reference
+#                             lists: the store, the sets a picture is under, slice segment headers, the picture
+#                             buffer, hashes
+#   tests/vpx.fcyr            the VP8 frame header (parser, builder and writer), the VP9 uncompressed header, and the
+#                             boolean coder, decoder and encoder
 #
 # SEEDS: parameter sets and frame headers from real encoders, so mutations start inside the deep fields: libx264
 # (Constrained Baseline, High, High interlaced, High 4:4:4 10-bit), libx265 (Main, Main 10, RExt 4:4:4) and libvpx
@@ -33,8 +37,7 @@
 #   * the bool decoder's end of buffer: a decode of a flushed stream cut to L bytes that reports DR_OK has decoded
 #     every symbol right, and cleanliness is monotone in L.
 #
-# `make fuzz` runs it through `cyrius test`; it takes a few seconds.
-include "src/main.cyr"
+# Each harness includes src/main.cyr and this file, and calls fam_fuzz with its family.
 
 var Fam_Seed = 0x0812FA3117;
 fn fam_rand(): i64 {
@@ -120,12 +123,26 @@ enum FamKind {
     FAM_VBOOL    = 7;      # bool-coded bytes
     FAM_HEX_CAP  = 8192;   # the hex stage's size (0.9.3: a 1,499-byte seed overran its 1,024)
 }
+enum FamFamily {
+    FAM_OF_H264 = 0;
+    FAM_OF_H265 = 1;
+    FAM_OF_VPX  = 2;
+}
+var Fam_Family = 0;    # the one this harness fuzzes
+fn fam_of(kind): i64 {
+    if ((kind == FAM_H264_NAL) || (kind == FAM_H264_AB)) { return FAM_OF_H264; }
+    if ((kind == FAM_H265_NAL) || (kind == FAM_H265_AB)) { return FAM_OF_H265; }
+    return FAM_OF_VPX;
+}
+enum FamCounts {
+    FAM_MUTANTS = 1404;   # of each real seed
+}
 var Fam_NSeed = 0;
 var Fam_SeedBuf = 0;    # [96] seed pointers
 var Fam_SeedLen = 0;    # [96] seed lengths
 var Fam_SeedKind = 0;   # [96] FamKind
-fn fam_add(kind, buf, len): i64 {
-    if (Fam_NSeed >= 96) { return 0; }
+fn fam_add(kind, buf, len): i64 {   # a seed, where the kind is this harness's
+    if ((fam_of(kind) != Fam_Family) || (Fam_NSeed >= 96)) { return 0; }
     store64(Fam_SeedBuf + (Fam_NSeed * 8), buf);
     store64(Fam_SeedLen + (Fam_NSeed * 8), len);
     store64(Fam_SeedKind + (Fam_NSeed * 8), kind);
@@ -697,15 +714,32 @@ fn fam_h265_unit(c, nal, sz): i64 {
     store64(c + 48, sh);
     return x;
 }
-fn fam_h265_ab(buf, len): i64 {
-    var s = dr_annexb_init(buf, len);
-    var c = dr_alloc(56);   # (7 i64)
+var Fam_H265C = 0;     # what fam_h265_unit works on, and its picture buffer as it was new
+var Fam_H265New = 0;
+fn fam_h265_ctx(): i64 {
+    var c = dr_alloc_keep(56);   # (7 i64)
     store64(c, h265_ps_store_new());
     store64(c + 8, h265_act_new());
     store64(c + 16, h265_dpb_new());
-    store64(c + 24, dr_alloc(H265SH_SIZE));
-    store64(c + 32, dr_alloc(H265SH_SIZE));
-    store64(c + 40, dr_alloc(H265HASH_SIZE));
+    store64(c + 24, dr_alloc_keep(H265SH_SIZE));
+    store64(c + 32, dr_alloc_keep(H265SH_SIZE));
+    store64(c + 40, dr_alloc_keep(H265HASH_SIZE));
+    return c;
+}
+# These records are kept (the library's are, wherever they are made), so a set of them a run is memory that never comes
+# back: one serves all runs, with what the last run left in the records of the headers and the sets, which nothing may
+# read; at every 64th input new ones are made, for the red zones behind them.
+fn fam_h265_ab(buf, len): i64 {
+    var s = dr_annexb_init(buf, len);
+    if (Fam_H265C == 0) {
+        Fam_H265C = fam_h265_ctx();
+        Fam_H265New = dr_alloc_keep(H265DPB_SIZE);
+        dr_copy(Fam_H265New, load64(Fam_H265C + 16), H265DPB_SIZE);
+    }
+    var c = Fam_H265C;
+    if ((Fam_Iter & 63) == 0) { c = fam_h265_ctx(); }
+    h265_ps_store_clear(load64(c));
+    dr_copy(load64(c + 16), Fam_H265New, H265DPB_SIZE);
     store64(c + 48, 0);
     var x = 9;
     var calls = 0;
@@ -1113,7 +1147,40 @@ fn fam_vbool_cuts(): i64 {
 }
 
 # ================================================================
-fn test_families_fuzz() {
+fn fam_say(n, what): i64 {
+    print_num(n);
+    return print(what, strlen(what));
+}
+# `count` mutants of the streams with a few bits turned near the start of one unit: a set's or a header's fields, where
+# a bit anywhere mostly breaks the unit. Returns the next input's number.
+fn fam_aimed(it, count): i64 {
+    var end = it + count;
+    while (it < end) {
+        Fam_Iter = it;
+        it = it + 1;
+        var hi = fam_below(Fam_NSeed);
+        if (load64(Fam_SeedKind + (hi * 8)) != FAM_H265_AB) { continue; }
+        var hl = load64(Fam_SeedLen + (hi * 8));
+        var hb = alloc(hl);
+        dr_copy(hb, load64(Fam_SeedBuf + (hi * 8)), hl);
+        var turns = 1 + fam_below(3);
+        while (turns > 0) {
+            var from = fam_below(hl - 8);
+            while ((from > 0) && (((load8(hb + from) | load8(hb + from + 1)) != 0) || (load8(hb + from + 2) != 1))) {
+                from = from - 1;   # (back to a start code)
+            }
+            var where = from + 5 + fam_below(12);
+            if (fam_below(3) == 0) { where = where + fam_below(40); }
+            if (where < hl) { store8(hb + where, load8(hb + where) ^ (1 << fam_below(8))); }
+            turns = turns - 1;
+        }
+        fam_run(FAM_H265_AB, hb, hl);
+    }
+    return it;
+}
+# Everything of one family: its real seeds clean, mutants of them, structured headers, and for VP8 and VP9 the coder.
+fn fam_fuzz(family, nseeds): i64 {
+    Fam_Family = family;
     Fam_FMap = alloc(16);       # [2] u64
     Fam_FMapLen = alloc(16);    # [2] u64
     Fam_SeedBuf = alloc(96 * 8);
@@ -1265,7 +1332,6 @@ fn test_families_fuzz() {
     fam_hex_done(FAM_H264_AB);
     # 0.10.0: the first units of twelve H.265 conformance streams, each slice cut behind its header
     # (scripts/refs/h265_slice_ref.py seeds)
-    var h265_first = Fam_NSeed;
     # CAINIT_A_SHARP_4: its first 12 units
     fam_hex_part("00000140010c01ffff0160000003000003000003000003005a9490240000014201010160000003000003000003000003");
     fam_hex_part("005aa0068201e1fe59499246d861622aa4c4c32fb3ebcdf967d7851189cbb20000014401c1255811200000012601af19");
@@ -1420,7 +1486,7 @@ fn test_families_fuzz() {
     fam_hex_part("0040101fe00401ba01fe0040101fe0040101fe0040101fe004018730e985ac80");
     fam_hex_done(FAM_H265_AB);
     var nreal = Fam_NSeed;
-    assert_eq(nreal, 47, "47 seeds: 24 real headers, 2 Annex-B streams of them, 9 H.264 and 12 H.265 streams");
+    assert_eq(nreal, nseeds, "the family's seeds: real headers, and streams of them");
     # every clean seed parses (the parsers accept what the real encoders made)
     var i = 0;
     var seeds_ok = 1;
@@ -1431,18 +1497,19 @@ fn test_families_fuzz() {
         var e = 0;
         if ((k == FAM_VP8) && (vp8_parse_frame_hdr(b, l, &e) == 0)) { seeds_ok = 0; }
         if ((k == FAM_VP9) && (vp9_parse_uncompressed_header(b, l, &e) == 0)) { seeds_ok = 0; }
-        if (i == h265_first) { Fam_H265Slices = 0; Fam_H265Pics = 0; Fam_H265Hashes = 0; }
         fam_run(k, b, l);
         i = i + 1;
     }
-    assert_eq(seeds_ok, 1, "every real VP8 / VP9 seed parses");
-    assert_eq(Fam_H265Slices, 2 * 93, "every slice of the H.265 seeds parses, in both runs");
-    assert_eq(Fam_H265Pics, 2 * 78, "their pictures, but the RASL pictures where decoding begins");
-    assert_eq(Fam_H265Hashes, 2 * 53, "their picture hashes");
+    if (family == FAM_OF_VPX) { assert_eq(seeds_ok, 1, "every real VP8 / VP9 seed parses"); }
+    if (family == FAM_OF_H265) {
+        assert_eq(Fam_H265Slices, 2 * 93, "every slice of the seeds parses, in both runs");
+        assert_eq(Fam_H265Pics, 2 * 78, "their pictures, but the RASL pictures where decoding begins");
+        assert_eq(Fam_H265Hashes, 2 * 53, "their picture hashes");
+    }
     assert_eq(Fam_Bad, 0, "every real seed passes every oracle");
     # mutants of the real seeds
     var it = 0;
-    while (it < 66000) {   # (as many a seed as before the twelve of H.265)
+    while (it < (nreal * FAM_MUTANTS)) {
         Fam_Iter = it;
         var si = fam_below(nreal);
         var ml = 0;
@@ -1450,45 +1517,23 @@ fn test_families_fuzz() {
         fam_run(load64(Fam_SeedKind + (si * 8)), m, ml);
         it = it + 1;
     }
-    # H.265's streams once more, a few bits turned near the start of one unit: a set's or a header's fields, where a bit
-    # anywhere mostly breaks the unit
-    var aim = 0;
-    while (aim < 40000) {
-        Fam_Iter = it;
-        var hi = h265_first + fam_below(nreal - h265_first);
-        var hl = load64(Fam_SeedLen + (hi * 8));
-        var hb = alloc(hl);
-        dr_copy(hb, load64(Fam_SeedBuf + (hi * 8)), hl);
-        var turns = 1 + fam_below(3);
-        while (turns > 0) {
-            var from = fam_below(hl - 8);
-            while ((from > 0) && (((load8(hb + from) | load8(hb + from + 1)) != 0) || (load8(hb + from + 2) != 1))) {
-                from = from - 1;   # (back to a start code)
-            }
-            var where = from + 5 + fam_below(12);
-            if (fam_below(3) == 0) { where = where + fam_below(40); }
-            if (where < hl) { store8(hb + where, load8(hb + where) ^ (1 << fam_below(8))); }
-            turns = turns - 1;
-        }
-        fam_run(FAM_H265_AB, hb, hl);
-        aim = aim + 1;
-        it = it + 1;
-    }
+    if (family == FAM_OF_H265) { it = fam_aimed(it, 40000); }
     # structured headers, clean and mutated
     var accepted = 0;
     var st = 0;
-    while (st < 4000) {
+    while (st < 2000) {
         Fam_Iter = it;
         var sl = 0;
-        var c = st & 3;
         var sb = 0;
         var kind = FAM_H264_NAL;
-        if (c == 0) { sb = fam_struct_h264_sps(&sl); }
-        if (c == 1) { sb = fam_struct_h265_sps(&sl); kind = FAM_H265_NAL; }
-        if (c == 2) { sb = fam_struct_h265_pps(&sl); kind = FAM_H265_NAL; }
-        if (c == 3) { sb = fam_struct_vp9(&sl); kind = FAM_VP9; }
+        if (family == FAM_OF_H264) { sb = fam_struct_h264_sps(&sl); }
+        if (family == FAM_OF_H265) {
+            kind = FAM_H265_NAL;
+            if ((st & 1) == 0) { sb = fam_struct_h265_sps(&sl); } else { sb = fam_struct_h265_pps(&sl); }
+        }
+        if (family == FAM_OF_VPX) { sb = fam_struct_vp9(&sl); kind = FAM_VP9; }
         fam_run(kind, sb, sl);
-        if (c == 3) {
+        if (kind == FAM_VP9) {
             var e3 = 0;
             if (vp9_parse_uncompressed_header(sb, sl, &e3) != 0) { accepted = accepted + 1; }
         }
@@ -1498,50 +1543,35 @@ fn test_families_fuzz() {
         st = st + 1;
         it = it + 1;
     }
-    # the bool coder
-    var bc = 0;
-    while (bc < 1200) {
-        Fam_Iter = it;
-        fam_vbool_cuts();
-        bc = bc + 1;
-        it = it + 1;
+    if (family == FAM_OF_VPX) {
+        var bc = 0;
+        while (bc < 1200) {
+            Fam_Iter = it;
+            fam_vbool_cuts();
+            bc = bc + 1;
+            it = it + 1;
+        }
+        fam_say(accepted, " structured VP9 key frames accepted\n");
+        assert_gt(accepted, 10, "structured VP9 headers reach the accepted path");
     }
-    print("families fuzz: ", 15);
-    print_num(it);
-    print(" inputs, ", 9);
-    print_num(accepted);
-    print(" structured VP9 key frames accepted, ", 37);
-    print_num(Fam_H264Headers);
-    print(" H.264 slice headers parsed (", 29);
-    print_num(Fam_H264Refused);
-    print(" refused, ", 10);
-    print_num(Fam_H264Pics);
-    print(" pictures out), ", 16);
-    print_num(Fam_H265Slices);
-    print(" H.265 slice headers parsed (", 29);
-    print_num(Fam_H265Refused);
-    print(" refused, ", 10);
-    print_num(Fam_H265Pics);
-    print(" pictures), ", 12);
-    print_num(Fam_Bad);
-    print(" oracle failures\n", 17);
-    assert_gt(accepted, 10, "structured VP9 headers reach the accepted path");
-    assert_gt(Fam_H264Headers, 1000, "H.264 mutants reach the slice header and the scope checks");
-    assert_gt(Fam_H265Pics, 50000, "H.265 mutants reach the picture buffer");
-    assert_gt(Fam_H265Refused, 100, "and the scope checks");
-    assert_gt(Fam_H264Refused, 10, "H.264 mutants reach the scope refusals");
-    assert_gt(Fam_H264Pics, 150, "H.264 mutants reach the reconstruction, the deblocking filter and the output");
+    if (family == FAM_OF_H264) {
+        fam_say(Fam_H264Headers, " slice headers parsed\n");
+        fam_say(Fam_H264Refused, " refused\n");
+        fam_say(Fam_H264Pics, " pictures out\n");
+        assert_gt(Fam_H264Headers, 1000, "mutants reach the slice header and the scope checks");
+        assert_gt(Fam_H264Refused, 10, "the scope refusals");
+        assert_gt(Fam_H264Pics, 150, "the reconstruction, the deblocking filter and the output");
+    }
+    if (family == FAM_OF_H265) {
+        fam_say(Fam_H265Slices, " slice headers parsed\n");
+        fam_say(Fam_H265Refused, " refused\n");
+        fam_say(Fam_H265Pics, " pictures begun\n");
+        assert_gt(Fam_H265Pics, 50000, "mutants reach the picture buffer");
+        assert_gt(Fam_H265Refused, 100, "and the scope checks");
+    }
+    fam_say(it, " inputs\n");
+    fam_say(Fam_Bad, " oracle failures\n");
     assert_eq(Fam_Bad, 0,
       "no crash or hang; documented sticky codes; spans inside; records in range and the cap; round trips hold");
     return 0;
 }
-
-fn main() {
-    alloc_init();
-    test_group("H.264 / H.265 / VP8 / VP9 / bool coder fuzzing");
-    test_families_fuzz();
-    return assert_summary();
-}
-
-var exit_code = main();
-syscall(SYS_EXIT, exit_code);

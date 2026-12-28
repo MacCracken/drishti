@@ -8,7 +8,7 @@ what is inferred for an element that is not sent (7.4.7.1). Nothing here comes f
 
   h265_slice_ref.py real    the tables of test_real_slices( )
   h265_slice_ref.py seeds   the first units of twelve streams, each slice cut a few bytes behind its header: the seeds of
-                            H.265's streams in tests/families.fcyr
+                            H.265's streams in tests/families/fuzz.cyr (tests/h265.fcyr)
 """
 import importlib.util
 import multiprocessing

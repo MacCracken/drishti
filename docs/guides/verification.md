@@ -268,15 +268,15 @@ allocator it comes from: 0xDB from the first byte past the last one asked for, a
 64 KiB, so that a write striding by rows does not step over it. `dr_alloc_guard_check(&size)` looks at all of them and
 names the first block written past, by its number in the order they were taken, and its size; an arena's blocks are looked
 at as it rewinds, a pooled frame's as it is given back or laid out again. `tests/guard.tcyr` decodes and encodes with it
-on; the two H.264 fuzz harnesses look after every mutant and every configuration, `tests/families.fcyr` at every eighth
-input. To find the call behind a number, have a scratch copy's `dr_guard_block` store to address 0 when `Dr_Guard_Num`
+on; `tests/h264_corpus.fcyr` and `tests/h264_enc.fcyr` look after every mutant and every configuration, the harnesses of the
+header layers (`tests/families/fuzz.cyr`) at every eighth input. To find the call behind a number, have a scratch copy's `dr_guard_block` store to address 0 when `Dr_Guard_Num`
 reaches it, and walk the frame pointers of the crash against the compiler's symbol map (`CYRIUS_SYMS`), as
 `scripts/profile.py` does.
 
 It sees what the streams make drishti write. A buffer cut short is seen only when something comes near its end, so the
 suite's pictures grow in height alone, are far higher than wide and far wider than high, hold 16 references, code zeros
 and noise. At 0.9.8 each of the 367 places drishti takes a block was cut an eighth short, one at a time: 329 turned the
-suite or `tests/families.fcyr` red. The other 38 are mostly arrays sized for a limit no stream there comes near (room for
+suite or the header fuzzing red. The other 38 are mostly arrays sized for a limit no stream there comes near (room for
 33 list entries where a frame uses 17), records whose last fields those streams leave alone, and code only the encode
 lane's own suites call. The guard does not see reads, a stack buffer or a module global, or the unused end of a kept
 buffer made for a larger picture.

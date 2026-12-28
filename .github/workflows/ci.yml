@@ -16,9 +16,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
-    name: Build & Test
+  # A job for each part, all at once: what is checked without a codec, then each codec's suites and fuzz harnesses by
+  # themselves, so that none waits for another's nor is hidden by its failure (0.10.0; one job in a row until then).
+  # scripts/tools-test.py holds the list to scripts/test-codec.py's groups.
+  part:
+    name: ${{ matrix.part }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [checks, core, av1, h264, h265, vpx]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (pinned — CVE-21)
         with:
@@ -46,36 +54,36 @@ jobs:
       - name: Resolve dependencies
         run: cyrius deps
 
+      - name: Suites and fuzz harnesses
+        # tests/*.tcyr and tests/*.fcyr of this codec, side by side; core is what no codec's name begins
+        if: matrix.part != 'checks'
+        env:
+          PART: ${{ matrix.part }}
+        run: make "test-$PART"
+
       - name: Version check
+        if: matrix.part == 'checks'
         # VERSION, cyrius.cyml, CHANGELOG.md and drishti_version() agree.
         run: ./scripts/version-check.sh
 
       - name: No name defined twice
+        if: matrix.part == 'checks'
         # a duplicate function, global or enum member: cyrius keeps the last definition, and warns at most.
         run: ./scripts/dup-check.sh
 
       - name: The checks' own test
+        if: matrix.part == 'checks'
         # each script above and the gates' scripts, given the fault they guard against, must go red.
         run: ./scripts/tools-test.py
 
       - name: Dist bundle is current and whole
+        if: matrix.part == 'checks'
         # dist/drishti.cyr is what `cyrius distlib` writes from src/ now, holds every module src/main.cyr wires, and
         # defines every name it uses.
         run: ./scripts/dist-check.sh
 
       - name: Build and smoke (the dist bundle's consumer)
+        if: matrix.part == 'checks'
         # RUN it: smoke includes dist/drishti.cyr and exits non-zero unless every codec family answers. make build does,
         # and fails when the compiler dropped an #inline, which `cyrius build` only warns of.
         run: make build
-
-      - name: Test
-        # v5.6.28: bare `cyrius test` picks up the [build].test entry
-        # AND auto-discovers tests/*.tcyr — avoids the previous
-        # `cyrius test src/test.cyr` form that hard-failed when the
-        # stub didn't exist (Issue 1) and also wouldn't ever exercise
-        # tests/${proj}.tcyr.
-        run: cyrius test
-
-      - name: Fuzz
-        # The tests/*.fcyr harnesses (fixed seeds), which bare `cyrius test` does not discover.
-        run: make fuzz

@@ -370,6 +370,6 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 - **ffmpeg** — `libavcodec/vp8.c` / `vp9.c` header parsers — second
   cross-check of field order and the profile bit split (vp8.c warns
   "Unknown profile" on versions 4+ and decodes them bilinear; vp9.c
-  "YUV 4:2:0 not supported in profile %d"). `tests/families.fcyr` (0.8.12)
+  "YUV 4:2:0 not supported in profile %d"). `tests/families/fuzz.cyr` (0.8.12)
   seeds its fuzzing with headers of streams ffmpeg encodes from testsrc2
   through libx264, libx265, libvpx and libvpx-vp9, copied in as hex.

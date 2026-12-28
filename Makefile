@@ -6,6 +6,7 @@
 #
 # Quick reference:
 #   make test           — CPU-only tests (globs ALL tests/*.tcyr suites)
+#   make test-av1       — one codec's suites and fuzz harnesses: -core -av1 -h264 -h265 -vpx
 #   make build          — build and run programs/smoke.cyr, a consumer of dist/drishti.cyr; no #inline dropped
 #   make bench          — run tests/*.bcyr benchmarks
 #   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
@@ -62,13 +63,24 @@ build: check-lib-wiring
 	@echo "smoke: OK"
 
 .PHONY: test
-# Globs ALL tests/*.tcyr so codec-family suites (av1.tcyr, h264.tcyr, …)
-# are picked up automatically as they land; each is a standalone suite
-# with its own main(). Per-file loop so the first failing suite stops the
-# run. (The aggregate `cyrius test`'s exit code is non-zero on a failed
-# suite since 6.7.x, which CI's Test step relies on; it was 0 at 6.4.43.)
+# Every tests/*.tcyr, each a standalone suite with its own main(), side by side (TEST_JOBS at a time, the CPU count by
+# default); all of them run, whatever fails.
 test: check-lib-wiring
-	@for f in tests/*.tcyr; do $(CYRIUS) test "$$f" || exit 1; done
+	@scripts/test-codec.py --suites all
+
+# One codec by itself, its suites and its fuzz harnesses: what CI runs as a job each (0.10.0). core is what no codec's name
+# begins: the shared modules, and what drives several codecs.
+.PHONY: test-core test-av1 test-h264 test-h265 test-vpx
+test-core: check-lib-wiring
+	@scripts/test-codec.py core
+test-av1: check-lib-wiring
+	@scripts/test-codec.py av1
+test-h264: check-lib-wiring
+	@scripts/test-codec.py h264
+test-h265: check-lib-wiring
+	@scripts/test-codec.py h265
+test-vpx: check-lib-wiring
+	@scripts/test-codec.py vpx
 
 .PHONY: bench
 bench: check-lib-wiring
@@ -88,10 +100,10 @@ bench-h264:
 	@scripts/h264-bench.py
 
 .PHONY: fuzz
-# .fcyr harnesses are plain exit-0 programs — run them through
-# `cyrius test` (project-local convention; `cyrius fuzz` looks in fuzz/).
+# .fcyr harnesses are plain exit-0 programs — run through `cyrius test`
+# (project-local convention; `cyrius fuzz` looks in fuzz/).
 fuzz: check-lib-wiring
-	@for f in tests/*.fcyr; do $(CYRIUS) test "$$f" || exit 1; done
+	@scripts/test-codec.py --fuzz all
 
 # Decode streams drishti did NOT produce and compare pixels against libaom's own
 # decoder — the only gate here whose reference drishti cannot have colluded with.
