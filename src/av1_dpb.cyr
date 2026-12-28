@@ -298,12 +298,18 @@ fn av1_decoder_new_in(dpb, bounded): i64 {
     store64(d + AV1DEC_IT, it);
     return d;
 }
+# NO DECODER (0.9.8). av1_decoder_new gives 0 when memory runs out, and every call answers that 0: DR_ERR_BOUNDS from
+# one that returns a code, av1_decoder_error among them, and 0 from every other. An accessor's field, or that 0:
+fn av1_decoder_field(dec, off): i64 {
+    if (dec == 0) { return 0; }
+    return load64(dec + off);
+}
 # Refuse any frame larger than max_pixels luma samples with DR_ERR_OVERSIZE, as dav1d's frame_size_limit does: a
 # stream that declares a huge frame cannot make the decoder allocate and clear it. Checked at every frame header
 # (UpscaledWidth x FrameHeight) and for every large-scale tile list's output frame. 0 (the default) is no limit beyond
 # DR_FRAME_MAX_DIM per side. A negative limit is DR_ERR_BOUNDS. Takes effect at the next frame header or tile list.
 fn av1_decoder_set_frame_size_limit(dec, max_pixels): i64 {
-    if (max_pixels < 0) { return DR_ERR_BOUNDS; }
+    if ((dec == 0) || (max_pixels < 0)) { return DR_ERR_BOUNDS; }
     store64(dec + AV1DEC_MAXPIX, max_pixels);
     return DR_OK;
 }
@@ -325,6 +331,7 @@ fn av1_decoder_over_limit_wh(dec, w, h): i64 {
 # many independent streams, reuses one decoder instead of building (and never freeing) one each time. Every frame it
 # returned is invalid after this. Returns DR_OK.
 fn av1_decoder_reset(dec): i64 {
+    if (dec == 0) { return DR_ERR_BOUNDS; }
     memset(load64(dec + AV1DEC_DPB), 0, AV1DPB_SIZE);
     memset(load64(dec + AV1DEC_REFS), 0, AV1REF_OWN);   # everything up to the slots' own buffers, which stay
     store64(dec + AV1DEC_SEQ, 0);
@@ -351,14 +358,21 @@ fn av1_decoder_reset(dec): i64 {
     return DR_OK;
 }
 # the decoder's memory, for a caller that bounds or reports it: the bytes its arena holds, and its pooled frames
-fn av1_decoder_arena_bytes(dec): i64 { return dr_arena_capacity(load64(dec + AV1DEC_ARENA)); }
-fn av1_decoder_pool_frames(dec): i64 { return dr_frame_pool_count(load64(dec + AV1DEC_POOL)); }
-fn av1_decoder_dpb(dec): i64 { return load64(dec + AV1DEC_DPB); }
-fn av1_decoder_refs(dec): i64 { return load64(dec + AV1DEC_REFS); }
-fn av1_decoder_seq(dec): i64 { return load64(dec + AV1DEC_SEQ); }
-fn av1_decoder_count(dec): i64 { return load64(dec + AV1DEC_COUNT); }
-fn av1_decoder_shown_count(dec): i64 { return load64(dec + AV1DEC_NSHOWN); }
-fn av1_decoder_error(dec): i64 { return load64(dec + AV1DEC_ERR); }
+fn av1_decoder_arena_bytes(dec): i64 { return dr_arena_capacity(av1_decoder_field(dec, AV1DEC_ARENA)); }
+fn av1_decoder_pool_frames(dec): i64 {
+    var pool = av1_decoder_field(dec, AV1DEC_POOL);
+    if (pool == 0) { return 0; }   # an unbounded decoder has none
+    return dr_frame_pool_count(pool);
+}
+fn av1_decoder_dpb(dec): i64 { return av1_decoder_field(dec, AV1DEC_DPB); }
+fn av1_decoder_refs(dec): i64 { return av1_decoder_field(dec, AV1DEC_REFS); }
+fn av1_decoder_seq(dec): i64 { return av1_decoder_field(dec, AV1DEC_SEQ); }
+fn av1_decoder_count(dec): i64 { return av1_decoder_field(dec, AV1DEC_COUNT); }
+fn av1_decoder_shown_count(dec): i64 { return av1_decoder_field(dec, AV1DEC_NSHOWN); }
+fn av1_decoder_error(dec): i64 {
+    if (dec == 0) { return DR_ERR_BOUNDS; }
+    return load64(dec + AV1DEC_ERR);
+}
 # Request operating point op (0..31) for scalable streams (6.4.1 note: "decoders may allow the operating point to be
 # explicitly signaled by external means"). Like choose_operating_point itself it takes effect at the next sequence
 # header, so set it before decoding; a stream without that many operating points gets operating point 0. Only the
@@ -366,16 +380,16 @@ fn av1_decoder_error(dec): i64 { return load64(dec + AV1DEC_ERR); }
 # frame it showed: given a whole temporal unit, the highest spatial layer in the operating point (7.18.1's note).
 # DR_ERR_BOUNDS for an op outside 0..31 (operating_points_cnt_minus_1 is f(5)).
 fn av1_decoder_set_operating_point(dec, op): i64 {
-    if ((op < 0) || (op > 31)) { return DR_ERR_BOUNDS; }
+    if ((dec == 0) || (op < 0) || (op > 31)) { return DR_ERR_BOUNDS; }
     store64(dec + AV1DEC_OPREQ, op);
     return DR_OK;
 }
 # The operating point chosen at the last sequence header, and its operating_point_idc (OperatingPointIdc).
-fn av1_decoder_operating_point(dec): i64 { return load64(dec + AV1DEC_OPSEL); }
-fn av1_decoder_operating_point_idc(dec): i64 { return load64(dec + AV1DEC_OPIDC); }
+fn av1_decoder_operating_point(dec): i64 { return av1_decoder_field(dec, AV1DEC_OPSEL); }
+fn av1_decoder_operating_point_idc(dec): i64 { return av1_decoder_field(dec, AV1DEC_OPIDC); }
 # the most recently decoded frame, shown or not (0 before the first) — what libaom's AV1_COPY_NEW_FRAME_IMAGE hands a
 # large-scale-tile application as an anchor.
-fn av1_decoder_last_decoded(dec): i64 { return load64(dec + AV1DEC_LAST); }
+fn av1_decoder_last_decoded(dec): i64 { return av1_decoder_field(dec, AV1DEC_LAST); }
 
 # 0 when the frame header fh may not come next: the sequence header changed (AV1DEC_SEQCHG) and fh cannot start the
 # new coded video sequence. 1 otherwise, clearing the flag when fh starts it. A key frame starts it, shown or hidden

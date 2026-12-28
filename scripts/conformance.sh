@@ -829,7 +829,9 @@ WRITER_CASES="writer-420-64x64 writer-mono-128x64 writer-b10-420-128x128 writer-
 #  - at qindex 0, aomdec's output IS the source file, byte for byte.
 # So the stream means, to two decoders drishti had no hand in, exactly the picture the encoder says it coded. A case
 # that decides nothing must also be the 0.8.6 encoder's stream, byte for byte (tests/repro/enc-d0.md5, made by the
-# 0.8.6 binary); a decided case must be shown to have decided — the decoder reads more than one luma mode (decide 1),
+# 0.8.6 binary, as are the two sets below by theirs; 0.9.8 turned the timebase in the 32-byte file header over, 30 / 1
+# to 1 / 30, and the digests of those very files with bytes 16 to 23 so changed are what the three hold since: the
+# streams are the old ones); a decided case must be shown to have decided — the decoder reads more than one luma mode (decide 1),
 # more than one chroma mode (decide 2, with chroma), more than one luma transform size (decide 4, lossy), some luma
 # transform type other than DCT_DCT (decide 8, lossy) and more than one block size (decide 16) — or it would prove
 # nothing about the decisions.

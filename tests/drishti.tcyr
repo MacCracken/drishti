@@ -55,6 +55,9 @@ fn test_dr_err_no_detail() {
 fn test_dr_err_name() {
     assert(streq(dr_err_name(DR_OK), "ok"), "ok name");
     assert(streq(dr_err_name(DR_ERR_TRUNCATED), "truncated input"), "truncated name");
+    # an argument refused or a value past its range, which most calls that give this code mean by it (0.9.8, TIDY-14:
+    # it was "out-of-bounds read", which sends the reader of a log after a memory error)
+    assert(streq(dr_err_name(DR_ERR_BOUNDS), "bad argument or value out of range"), "bounds name");
     assert(streq(dr_err_name(DR_ERR_BAD_LEB128), "bad leb128"), "leb128 name");
     assert(streq(dr_err_name(DR_ERR_OVERSIZE), "oversize field"), "oversize name");
     # Family bands map to per-family fallbacks.
@@ -66,6 +69,46 @@ fn test_dr_err_name() {
     # Unknown code -> non-null fallback, never a null deref.
     assert(streq(dr_err_name(12345), "unknown error"), "unknown fallback");
     assert(streq(dr_err_name(98), "unknown error"), "reserved band unknown");
+    return 0;
+}
+
+# ================================================================
+# The text functions' results are cstrings to the compiler too (0.9.8, DIFF-5): println( f( x ) ) of an ': i64' result
+# is println_int's, and printed the string's address. Here stdout is a pipe while each prints, and the line read back.
+# ================================================================
+fn say_is(fds, want, what): i64 {
+    var line[64];   # 64 bytes
+    memset(&line, 0, 64);
+    sys_read(load32(fds), &line, 63);
+    var n = strlen(want);
+    assert_eq(load8(&line + n), 10, what);
+    store8(&line + n, 0);
+    assert(streq(&line, want), "...the words, not an address");
+    return 0;
+}
+fn test_names_print() {
+    var fds[8];   # 2 i32: the pipe's reading end, its writing end
+    assert_eq(sys_pipe(&fds), 0, "a pipe");
+    var out = sys_dup(1);
+    sys_dup2(load32(&fds + 4), 1);
+    println(dr_err_name(DR_ERR_UNSUPPORTED));
+    sys_dup2(out, 1);
+    say_is(&fds, "unsupported feature", "println(dr_err_name(..)): a line");
+    sys_dup2(load32(&fds + 4), 1);
+    println(av1_obu_type_name(AV1_OBU_SEQUENCE_HEADER));
+    sys_dup2(out, 1);
+    say_is(&fds, "sequence_header", "println(av1_obu_type_name(..))");
+    sys_dup2(load32(&fds + 4), 1);
+    println(av1_frame_type_name(AV1_SWITCH_FRAME));
+    sys_dup2(out, 1);
+    say_is(&fds, "switch", "println(av1_frame_type_name(..))");
+    sys_dup2(load32(&fds + 4), 1);
+    println(h265_err_name(H265_ERR_RANGE));
+    sys_dup2(out, 1);
+    say_is(&fds, "H.265: syntax element out of range", "println(h265_err_name(..))");
+    sys_close(out);
+    sys_close(load32(&fds));
+    sys_close(load32(&fds + 4));
     return 0;
 }
 
@@ -123,6 +166,69 @@ fn test_sniff_annexb() {
     return 0;
 }
 
+# Any number of zero bytes may stand before the first start code (H.264 B.1.1's leading_zero_8bits, H.265 B.2.1's),
+# and the decoders take them (0.9.8, CORE-5: from the third on, dr_sniff said UNKNOWN).
+fn test_sniff_leading_zeros() {
+    var b = alloc(64);
+    var found = 0;
+    var cut = 0;
+    var short = 0;
+    var other = 0;
+    var z = 0;
+    while (z < 40) {   # z zero bytes, then 00 00 01 67
+        memset(b, 0, 64);
+        store8(b + z + 2, 1);
+        store8(b + z + 3, 0x67);
+        if (dr_sniff(b, z + 4) == DR_SNIFF_ANNEXB) { found = found + 1; }
+        if (dr_sniff(b, z + 3) == DR_SNIFF_ANNEXB) { cut = cut + 1; }
+        if (dr_sniff(b, z + 2) == DR_SNIFF_UNKNOWN) { short = short + 1; }
+        store8(b + z + 2, 2);
+        if (dr_sniff(b, z + 4) == DR_SNIFF_UNKNOWN) { other = other + 1; }
+        z = z + 1;
+    }
+    assert_eq(found, 40, "0 to 39 zero bytes, then 00 00 01 67: Annex B");
+    assert_eq(cut, 40, "...ending at the 01: Annex B");
+    assert_eq(short, 40, "...ending before it: unknown");
+    assert_eq(other, 40, "...a 02 for the 01: unknown");
+    memset(b, 0, 64);
+    assert_eq(dr_sniff(b, 64), DR_SNIFF_UNKNOWN, "all zeros: unknown");
+    store8(b + 1, 1);
+    assert_eq(dr_sniff(b, 64), DR_SNIFF_UNKNOWN, "00 01, as a TrueType file begins: unknown");
+    store8(b, 1);
+    assert_eq(dr_sniff(b, 64), DR_SNIFF_UNKNOWN, "01 first: unknown");
+    return 0;
+}
+# n bytes at s copied to end at a page that cannot be read: a read past them stops the suite
+fn sniff_fence(s, n): i64 {
+    var m = syscall(9, 0, 8192, 3, 0x22, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, PRIVATE | ANONYMOUS)
+    if (m <= 0) { return 0; }
+    syscall(10, m + 4096, 4096, 0);                   # mprotect(the second page, PROT_NONE)
+    memcpy(m + 4096 - n, s, n);
+    return m + 4096 - n;
+}
+fn test_sniff_fenced() {
+    var ivf = alloc(12);
+    store32(ivf, DR_FOURCC_DKIF);
+    store32(ivf + 4, 32 << 16);   # version 0, a header of 32 bytes
+    store32(ivf + 8, DR_FOURCC_AV01);
+    var zeros = alloc(12);
+    memset(zeros, 0, 12);
+    var n = 0;
+    while (n <= 12) {
+        var p = sniff_fence(ivf, n);
+        assert(p != 0, "a buffer ending at an unreadable page");
+        var kind = DR_SNIFF_UNKNOWN;
+        if (n >= 4) { kind = DR_SNIFF_IVF; }
+        assert_eq(dr_sniff(p, n), kind, "the first n bytes of an IVF file: IVF from the fourth");
+        var fourcc = 0;
+        if (n == 12) { fourcc = DR_FOURCC_AV01; }
+        assert_eq(dr_sniff_fourcc(p, n), fourcc, "...its codec at the twelfth");
+        assert_eq(dr_sniff(sniff_fence(zeros, n), n), DR_SNIFF_UNKNOWN, "n zero bytes: unknown");
+        n = n + 1;
+    }
+    return 0;
+}
+
 # ================================================================
 # dr_sniff — rejections (short, near-miss, garbage)
 # ================================================================
@@ -156,6 +262,53 @@ fn test_fourcc_constants() {
     assert_eq(DR_FOURCC_AV01, 0x31305641, "AV01 packs LE");
     assert_eq(DR_FOURCC_VP80, 0x30385056, "VP80 packs LE");
     assert_eq(DR_FOURCC_VP90, 0x30395056, "VP90 packs LE");
+    return 0;
+}
+
+# ---- dr_fill and dr_copy, eight words a turn since 0.9.8, are the word by word loops they were: every length from -9
+# to 200 (none for one below 0), at every offset of a word, and for the copy with the source from 72 bytes below its
+# destination to 72 above: over what it has already written, where it overlaps, as before. All of the memory around is
+# compared. ----
+fn words_fill(dst, byte, n): i64 {
+    var w = (byte & 255) * 0x0101010101010101;
+    var i = 0;
+    while ((i + 8) <= n) { store64(dst + i, w); i = i + 8; }
+    while (i < n) { store8(dst + i, byte); i = i + 1; }
+    return dst;
+}
+fn words_copy(dst, src, n): i64 {
+    var i = 0;
+    while ((i + 8) <= n) { store64(dst + i, load64(src + i)); i = i + 8; }
+    while (i < n) { store8(dst + i, load8(src + i)); i = i + 1; }
+    return dst;
+}
+fn test_dr_words() {
+    var a = alloc(512);
+    var b = alloc(512);
+    var bad = 0;
+    var n = 0 - 9;
+    while (n <= 200) {
+        var at = 0;
+        while (at < 8) {
+            var d = 0 - 73;
+            while (d <= 72) {   # -73: the fill
+                var i = 0;
+                while (i < 512) { store8(a + i, (i * 37) ^ (i >> 3)); store8(b + i, (i * 37) ^ (i >> 3)); i = i + 1; }
+                if (d < (0 - 72)) {
+                    if (dr_fill(a + 100 + at, 0x1C3 + n, n) != (a + 100 + at)) { bad = bad + 1; }
+                    words_fill(b + 100 + at, 0x1C3 + n, n);
+                } else {
+                    if (dr_copy(a + 100 + at, a + 100 + at + d, n) != (a + 100 + at)) { bad = bad + 1; }
+                    words_copy(b + 100 + at, b + 100 + at + d, n);
+                }
+                if (memeq(a, b, 512) == 0) { bad = bad + 1; }
+                d = d + 1;
+            }
+            at = at + 1;
+        }
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "dr_fill and dr_copy are the loops they stand for");
     return 0;
 }
 
@@ -631,13 +784,18 @@ fn main() {
     test_dr_err_no_detail();
     test_group("dr_err_name");
     test_dr_err_name();
+    test_names_print();
     test_group("version");
     test_drishti_version();
     test_group("sniff");
     test_sniff_ivf();
     test_sniff_annexb();
+    test_sniff_leading_zeros();
     test_sniff_unknown();
+    test_sniff_fenced();
     test_fourcc_constants();
+    test_group("words");
+    test_dr_words();
     test_group("OOM fault injection");
     test_dr_alloc_inject();
     test_dr_alloc_sweep();

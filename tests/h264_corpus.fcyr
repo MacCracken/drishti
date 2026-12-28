@@ -20,6 +20,8 @@
 #   * every picture is inside the coded one, 4:2:0, its samples 8 bits;
 #   * the SAME outcome twice: once with everything the decoder frees poisoned (its arenas at each rewind, its pool's
 #     free frames), once without: a pointer into reclaimed memory reads different garbage in the two;
+#   * no block it takes is written past its end: a red zone follows each (dr_alloc_set_guard), looked at when an arena
+#     rewinds and, all of them, after each mutant;
 #   * a decoder survives anything: one decoder, h264_decoder_reset between runs, and the clean seeds it decodes again
 #     later still hold the digest of seeds.tsv, which two decoders drishti had no hand in agreed on.
 #
@@ -498,6 +500,7 @@ fn test_corpus_fuzz() {
     Fz_Sigs = alloc(4096 * 8);
     memset(Fz_Sigs, 0, 4096 * 8);
     Fz_Out = alloc(1048576);   # bytes: the saved mutant
+    dr_alloc_set_guard(1);
     Fz_Arena = dr_arena_new(1 << 16);
     fz_config();
     assert_eq(fz_load_all(), 13, "the 13 seeds of seeds.tsv load");
@@ -518,6 +521,8 @@ fn test_corpus_fuzz() {
     var bad0 = 0;
     var all_ok = 0;      # mutants that decoded to the end
     var shown = 0;       # pictures shown across all mutants (first runs)
+    var overrun = dr_alloc_guard_check(&seed_fail);   # the first block written past (the seeds', above), 0 none
+    var over_size = 0;
     while (it < Fz_Iters) {
         syscall(37, 60);   # alarm(60): a hang kills the run
         dr_arena_reset(Fz_Arena);
@@ -537,6 +542,17 @@ fn test_corpus_fuzz() {
         fz_unfence_all(Fz_MN);
         if ((Fz_Save != 0) && ((Fz_Bad > bad0) || (d1 != d2))) { fz_save("fuzz-bad.264"); }
         bad0 = Fz_Bad;
+        if (overrun == 0) {
+            overrun = dr_alloc_guard_check(&over_size);
+            if (overrun != 0) {
+                if (Fz_Save != 0) { fz_save("fuzz-bad.264"); }
+                print("FZBAD written past a block of ", 30);
+                print_num(over_size);
+                print(" bytes at iteration ", 20);
+                print_num(it);
+                print("\n", 1);
+            }
+        }
         if (d1 != d2) {
             differ = differ + 1;
             print("FZBAD poisoned and plain runs differ at iteration ", 50);
@@ -567,6 +583,7 @@ fn test_corpus_fuzz() {
     print(" pictures shown\n", 16);
     assert_eq(Fz_Bad, 0, "every error a documented, sticky code; every picture sane");
     assert_eq(differ, 0, "poisoned and plain runs agree on every mutant (no use of reclaimed memory)");
+    assert_eq(overrun, 0, "no block written past its end");
     assert_eq(reseed_bad, 0, "the same decoder still reproduces every clean seed");
     assert_gt(Fz_NPool, 4, "guidance: some mutants reached new outcomes");
     return 0;

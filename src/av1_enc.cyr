@@ -4894,34 +4894,23 @@ fn av1_encoder_new_in(base_q_idx, block_size, sb128, decide): i64 {
     var carena = dr_arena_new(1 << 16);  # 64 KiB chunks
     var rcs = av1_rc_new();
     if ((arena == 0) || (pool == 0) || (seqbuf == 0) || (barena == 0) || (carena == 0) || (rcs == 0)) { return 0; }
+    # no picture yet, no last frame's levels (the first search starts at 0), nothing for the accessors to report: a
+    # caller's scope (dr_alloc_here) may hand out memory used before
+    dr_fill(e, 0, AV1E_SIZE);
     store64(e + AV1E_ARENA, arena);
     store64(e + AV1E_POOL, pool);
     store64(e + AV1E_SEQBUF, seqbuf);
     store64(e + AV1E_BARENA, barena);
     store64(e + AV1E_CARENA, carena);
-    store64(e + AV1E_SEQ, 0);
     store64(e + AV1E_REFS, refs);
     store64(e + AV1E_DPB, dpb);
-    store64(e + AV1E_COUNT, 0);
     store64(e + AV1E_QIDX, base_q_idx);
     store64(e + AV1E_BSIZE, block_size);
     store64(e + AV1E_SB128, sb128);
     store64(e + AV1E_DECIDE, decide);
     store64(e + AV1E_ERR, DR_OK);
-    dr_fill(e + AV1E_LF, 0, 32);                     # no last frame: the first search starts at level 0
     store64(e + AV1E_RC, AV1ENC_RC_FIXED);
     store64(e + AV1E_RCS, rcs);
-    store64(e + AV1E_RECN, 0);
-    store64(e + AV1E_KEYINT, 0);
-    store64(e + AV1E_FORCE, 0);
-    store64(e + AV1E_KPOS, 0);
-    store64(e + AV1E_ISKEY, 0);
-    store64(e + AV1E_ICELLS, 0);
-    store64(e + AV1E_CELLS, 0);
-    store64(e + AV1E_CUT, 0);
-    dr_fill(e + AV1E_CUTV, 0, 32);
-    store64(e + AV1E_CUTQ, 0);
-    store64(e + AV1E_SCT, 0);
     return e;
 }
 # THE QINDEX OF EACH PICTURE (0.8.10). av1_encoder_set_qindex sets the encoder's qindex (0..255) for the pictures
@@ -4955,8 +4944,11 @@ fn av1_encoder_set_rc(e, mode): i64 {
     store64(e + AV1E_RC, mode);
     return DR_OK;
 }
-# 1 when the rate controller chooses each picture's qindex (AV1ENC_RC_VBR, _CBR, _CQ)
-fn av1_encoder_rc_on(e): i64 { return load64(e + AV1E_RC) >= AV1ENC_RC_VBR; }
+# 1 when the rate controller chooses each picture's qindex (AV1ENC_RC_VBR, _CBR, _CQ); 0 when not, or for no encoder
+fn av1_encoder_rc_on(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_RC) >= AV1ENC_RC_VBR;
+}
 # The rate controller's target and bounds (bite 3; src/rc.cyr): bps bits a second at fps_num / fps_den pictures
 # a second (1..2^40; each 1..2^20; at least one bit a picture); the qindex range it chooses in (0 <= qmin <= qmax <=
 # 255; [ 1, 255 ] until set, so no picture is coded lossless unless asked); the pictures still to come, the next one
@@ -5184,9 +5176,19 @@ fn av1_encoder_frame_qindex(e, s, k): i64 {
     }
     return q;
 }
-fn av1_encoder_count(e): i64 { return load64(e + AV1E_COUNT); }
-fn av1_encoder_refs(e): i64 { return load64(e + AV1E_REFS); }
-fn av1_encoder_dpb(e): i64 { return load64(e + AV1E_DPB); }
+# the pictures coded, the reference state and the reference frames; 0 for no encoder
+fn av1_encoder_count(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_COUNT);
+}
+fn av1_encoder_refs(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_REFS);
+}
+fn av1_encoder_dpb(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + AV1E_DPB);
+}
 
 # The sequence header the encoder codes src's format with: av1_seq_init at its size, depth and subsampling (a
 # monochrome src as 4:2:0's), the superblock size, and filter intra on when the key frame's luma mode is decided (a
@@ -6334,7 +6336,7 @@ fn av1_encode_keyframe(src, base_q_idx, block_size, sb128, decide, out_len, out_
 }
 
 # The pictures srcs[0..count) (count >= 1 DrFrame pointers) encoded by one encoder as a standalone IVF file (DKIF,
-# AV01, the first picture's size, a 30 / 1 timebase, frame k at pts k), its length at *out_len; each picture's
+# AV01, the first picture's size, a 1 / 30 s timebase, frame k at pts k), its length at *out_len; each picture's
 # reconstruction at out_recons[k] when out_recons is not 0 (each a copy, the caller's for good: dr_frame_clone). 0 on
 # error, DR_ERR_* at *out_err (BOUNDS for count < 1, or no first picture: refused before the encoder is made).
 fn av1_encode_ivf(srcs, count, base_q_idx, block_size, sb128, decide, out_len, out_recons, out_err): i64 {
@@ -6346,9 +6348,6 @@ fn av1_encode_ivf(srcs, count, base_q_idx, block_size, sb128, decide, out_len, o
     if (e == 0) { return 0; }
     return av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err);
 }
-# av1_encode_ivf through an encoder the caller made and set up (av1_encoder_set_qindex, av1_encoder_set_rc): its next
-# count pictures, which should be its first (the file's header takes the first's size, and a decoder starts at a key
-# frame, which the first is).
 # 1 when every picture of a clip could be coded as far as its arguments go (0.8.12, the fresh review's REV-ENC-4):
 # present, every sample in its bit depth (av1_enc_samples_ok), and the format of the encoder's sequence once it has
 # one, else the first picture's. A picture refused after the first used to end the clip with the pictures before it
@@ -6380,28 +6379,15 @@ fn av1_enc_clip_ok(e, srcs, count): i64 {
     }
     return 1;
 }
-fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
-    store64(out_len, 0);
-    store64(out_err, DR_OK);
-    if ((e == 0) || (srcs == 0) || (count < 1)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
-    var first = load64(srcs);
-    if (av1_enc_clip_ok(e, srcs, count) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
-    var iw = dr_ivf_writer_init(DR_FOURCC_AV01, dr_frame_width(first), dr_frame_height(first), 30, 1);
-    if (iw == 0) { store64(out_err, DR_ERR_OOM); return 0; }
-    # a rate controller not told the clip's length plans to its end (only a controller counts the pictures down)
-    var rcs = load64(e + AV1E_RCS);
-    var left = load64(rcs + DRRC_LEFT);
-    if (av1_encoder_rc_on(e) && (left == 0)) { dr_rc_set_left(rcs, count); }
+# the clip's pictures coded and written one by one into iw, and the file finished: the file, its length at *out_len, or
+# 0 with *out_err
+fn av1_enc_clip(e, iw, srcs, count, out_len, out_recons, out_err): i64 {
     var k = 0;
     while (k < count) {
         var n = 0;
         var recon = 0;
         var tu = av1_encoder_encode(e, load64(srcs + (k * 8)), &n, &recon, out_err);
-        if (tu == 0) {
-            # the first picture refused (not a sticky failure): nothing coded, and the controller not told (0.8.12)
-            if ((k == 0) && (load64(e + AV1E_ERR) == DR_OK)) { dr_rc_set_left(rcs, left); }
-            return 0;
-        }
+        if (tu == 0) { return 0; }
         if (out_recons != 0) {
             # the encoder's reconstruction lives until its next call (MEMORY above): the caller's is a copy
             var cp = dr_frame_clone(recon, out_err);
@@ -6413,11 +6399,46 @@ fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
         k = k + 1;
     }
     var buf = dr_ivf_writer_finish(iw, out_len);
-    if (buf == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+    if (buf == 0) { store64(out_err, DR_ERR_OOM); }
+    return buf;
+}
+# av1_encode_ivf through an encoder the caller made and set up (av1_encoder_set_qindex, av1_encoder_set_rc): its next
+# count pictures, of the format it has coded so far. A file stands alone, so its first picture is a key frame (0.9.8),
+# whatever the encoder coded before: an earlier clip, or part of one that failed.
+# A clip refused before a picture of it was coded leaves the encoder as it was. One that fails after that, for want of
+# memory, is lost whole, its coded pictures too: unless the failure latched (av1_encoder_encode), the encoder goes on
+# from there, the pictures to come as many as before the call, and the same call again codes the whole clip.
+fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
+    store64(out_len, 0);
+    store64(out_err, DR_OK);
+    if ((e == 0) || (srcs == 0) || (count < 1)) { store64(out_err, DR_ERR_BOUNDS); return 0; }
+    var first = load64(srcs);
+    if (av1_enc_clip_ok(e, srcs, count) == 0) { store64(out_err, DR_ERR_BOUNDS); return 0; }
+    # the timebase, one picture's time in seconds: 1 / 30, or the frame rate a target was set with turned over
+    var rcs = load64(e + AV1E_RCS);
+    var tb_num = 1;
+    var tb_den = 30;
+    if (dr_rc_has_target(rcs)) {
+        tb_num = load64(rcs + DRRC_FPSD);
+        tb_den = load64(rcs + DRRC_FPSN);
+    }
+    var iw = dr_ivf_writer_init(DR_FOURCC_AV01, dr_frame_width(first), dr_frame_height(first), tb_num, tb_den);
+    if (iw == 0) { store64(out_err, DR_ERR_OOM); return 0; }
+    var coded = load64(e + AV1E_COUNT);
+    var force = load64(e + AV1E_FORCE);
+    var left = load64(rcs + DRRC_LEFT);
+    if (coded != 0) { store64(e + AV1E_FORCE, 1); }   # (an encoder's first picture is a key frame anyway)
+    # a rate controller not told the clip's length plans to its end (at a qindex of the caller's nothing is planned)
+    if (av1_encoder_rc_on(e) && (left == 0)) { dr_rc_set_left(rcs, count); }
+    var buf = av1_enc_clip(e, iw, srcs, count, out_len, out_recons, out_err);
+    if (buf == 0) {
+        dr_rc_set_left(rcs, left);
+        if (load64(e + AV1E_COUNT) == coded) { store64(e + AV1E_FORCE, force); }
+    }
     return buf;
 }
 
-# av1_encode_keyframe as a standalone IVF file (DKIF, AV01, src's size, a 30 / 1 timebase, the one frame at pts 0).
+# av1_encode_keyframe as a standalone IVF file (DKIF, AV01, src's size, a 1 / 30 s timebase, the one frame at pts 0).
 fn av1_encode_keyframe_ivf(src, base_q_idx, block_size, sb128, decide, out_len, out_recon, out_err): i64 {
     store64(out_recon, 0);
     var one[8];   # 8 bytes: the one picture pointer

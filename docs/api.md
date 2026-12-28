@@ -13,8 +13,9 @@ unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 - **Linking.** Include `dist/drishti.cyr`, and call `alloc_init()` (the Cyrius standard library's) once before
   anything else. drishti builds its own tables on first use; `av1_tables_init()` builds them all up front when a
   caller wants an out-of-memory failure reported there rather than at the first frame.
-- **Values.** Every function returns an `i64`. A handle (decoder, encoder, frame, IVF reader) is a pointer, and 0
-  means none.
+- **Values.** Every function returns an `i64`, but the two that give a text, `dr_err_name` and `h264_refusal_name`:
+  theirs is a `cstring`, so that `println(dr_err_name(rc))` prints the words (0.9.8). A handle (decoder, encoder, frame,
+  IVF reader) is a pointer, and 0 means none.
 - **Errors.** A function that makes something returns it, or 0 with a `DR_ERR_*` code at `*out_err`. A function
   that does something returns `DR_OK` (0) or the code. The codes (`src/drishti.cyr`):
 
@@ -32,8 +33,14 @@ unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
   | `DR_ERR_OOM` | 9 | an allocation failed |
   | `DR_ERR_OTHER` | 99 | anything else |
 
+  A null decoder or encoder, what the four `_new` functions give when they fail, is refused and never followed (0.9.8):
+  every call on one that returns a code returns `DR_ERR_BOUNDS`, the error accessors (`av1_decoder_error`,
+  `h264_decoder_err`, `h264_encoder_err`) included; one that makes something gives 0, with that code at `*out_err` where
+  it has one; every other accessor gives 0. Frames, IVF readers and writers are not checked so.
+
   Each family has its own band of codes for errors that only it reports (`AV1_ERR_*`, `H264_ERR_*`); the bands are
-  listed in `src/drishti.cyr`.
+  listed in `src/drishti.cyr`. `dr_err_name(code)` is a code's name for a log, never 0: "unsupported feature" for 7,
+  "AV1 error" and the like for a family's own.
 - **Hostile input.** Every byte of a stream is checked before it is used. A stream that lies about a size, is
   truncated, or declares a huge frame is refused with an error, and never read out of bounds, crashed on or looped
   on. `make conformance` decodes libaom's invalid-stream corpus unit for unit as libaom does (one stream, where libaom
@@ -94,6 +101,13 @@ suby = 0`, 4:4:4 is both 0.
 Samples are stored as little-endian `u16`: `load16(dr_frame_plane_ptr(f, p) + ((y * stride) + x) * 2)`. A frame
 side past `DR_FRAME_MAX_DIM` (16384) is `DR_ERR_OVERSIZE`; a border past `DR_FRAME_MAX_BORDER` (256) is `DR_ERR_BOUNDS`.
 
+## What a file is (`src/drishti.cyr`)
+
+| function | |
+|---|---|
+| `dr_sniff(buf, len)` | `DR_SNIFF_IVF` for an IVF file (its first four bytes), `DR_SNIFF_ANNEXB` for an Annex B byte stream, H.264's or H.265's (a start code after any number of zero bytes), else `DR_SNIFF_UNKNOWN`. It looks at the front of the buffer only: a start code says nothing about what follows it |
+| `dr_sniff_fourcc(buf, len)` | an IVF file's codec, its bytes 8 to 11 as a little-endian number: `DR_FOURCC_AV01`, `DR_FOURCC_VP80`, `DR_FOURCC_VP90` or any other; 0 for no IVF file, or one of under 12 bytes. `DR_FOURCC_AV01` is what `dr_ivf_writer_init` takes for AV1 |
+
 ## IVF (`src/ivf.cyr`)
 
 IVF is the container libaom's and libvpx's tools read and write: a 32-byte header, then each frame (for AV1, one
@@ -103,7 +117,7 @@ temporal unit) behind a 12-byte header.
 |---|---|
 | `dr_ivf_reader_init(buf, len, &err)` | a reader over a whole file in memory; `dr_ivf_reader_hdr(r)` is its header (`dr_ivf_hdr_width`, `_height`, `_fourcc`, `_tb_num`, `_tb_den`) |
 | `dr_ivf_next_frame(r, &payload, &size, &pts)` | the next frame's payload, borrowed from the reader's buffer: `DR_OK`; `DR_IVF_END` (−1) at a clean end of the file; or a sticky error (`dr_ivf_reader_err(r)`: `DR_ERR_TRUNCATED`, `DR_ERR_OVERSIZE`) |
-| `dr_ivf_writer_init(fourcc, w, h, tb_num, tb_den)`, `dr_ivf_write_frame(w, payload, size, pts)`, `dr_ivf_writer_finish(w, &len)` | a file built in memory |
+| `dr_ivf_writer_init(fourcc, w, h, tb_num, tb_den)`, `dr_ivf_write_frame(w, payload, size, pts)`, `dr_ivf_writer_finish(w, &len)` | a file built in memory; a `pts` counts ticks of `tb_num / tb_den` seconds: 1 and 30 for 30 pictures a second |
 
 The frame count in an IVF header is advisory: the reader reads to the end of the buffer.
 
@@ -202,7 +216,7 @@ picture any conforming decoder outputs for it.
 | `av1_encoder_set_bitrate(enc, bps, fps_num, fps_den)`, `av1_encoder_set_q_range(enc, qmin, qmax)`, `av1_encoder_set_frames_left(enc, n)` | the rate controller's target (`bps` bits a second at `fps_num / fps_den` pictures a second, each 1..2^20; the bits a picture, `bps * fps_den / fps_num`, from 1 to 2^40, else `DR_ERR_BOUNDS` with the encoder as it was), its qindex range, and the pictures to come |
 | `av1_encoder_set_buffer(enc, size_ms, initial_ms)` | CBR's buffer (6000 and 4000 until set) |
 | `av1_encoder_set_key_interval(enc, n)`, `av1_encoder_force_key(enc)`, `av1_encoder_last_key(enc)` | key frames: an interval (0, none after the first), one forced, and whether the last picture was one (a container's sync sample) |
-| `av1_encode_ivf(srcs, count, q, block_size, sb128, decide, &len, recons, &err)`, `av1_encoder_encode_ivf(enc, srcs, count, &len, recons, &err)` | a whole clip as a standalone IVF file |
+| `av1_encode_ivf(srcs, count, q, block_size, sb128, decide, &len, recons, &err)`, `av1_encoder_encode_ivf(enc, srcs, count, &len, recons, &err)` | a whole clip as a standalone IVF file, picture k at pts k: 30 pictures a second, or the frame rate given to `av1_encoder_set_bitrate` |
 | `av1_encode_keyframe(src, q, block_size, sb128, decide, &len, &recon, &err)`, `av1_encode_keyframe_ivf(...)` | one picture as a key frame |
 | `av1_encoder_count(enc)`, `av1_encoder_rc_trial(...)`, `av1_encoder_rc_recodes(enc)`, `av1_encoder_rc_recode(...)`, `av1_encoder_cut_trial(...)`, `av1_encoder_ibc_trial(...)`, `av1_encoder_intra_cells(...)` | what the encoder did that no stream shows: the rate controller's trial and recodes, a scene cut's and intra block copy's two attempts |
 
@@ -213,6 +227,9 @@ includes what `av1_encoder_rc_recodes` / `av1_encoder_rc_recode`, `av1_encoder_l
 report about the last picture coded, and a retry codes the picture as if the refused call had not been made.
 `av1_encoder_encode_ivf` checks every picture of a clip first (present, in its bit depth, in the format), so a clip it
 refuses for its pictures leaves the encoder as it was, its rate controller not left told the clip's length (0.8.12).
+Its first picture is a key frame whatever the encoder coded before, so every clip through one encoder is a file a
+decoder opens (0.9.8). A clip that runs out of memory after pictures of it were coded is lost whole; unless the error
+latched, the encoder goes on: the pictures to come are as many as before the call, and the same call again codes the clip.
 A failure while coding a picture is sticky: that call and every later one return it.
 
 Each one-shot call (`av1_encode_keyframe`, `av1_encode_ivf`, `av1_encode_keyframe_ivf`) makes an encoder of its own,
@@ -378,7 +395,7 @@ openh264's encoder and 4% to 12% fewer than x264 at `medium`, at 75 times x264's
 
 | topic | file |
 |---|---|
-| error codes, the allocator, `drishti_version` | `src/drishti.cyr` |
+| error codes and their names, what a file is, the allocator, `drishti_version` | `src/drishti.cyr` |
 | frames | `src/frame.cyr` |
 | IVF | `src/ivf.cyr` |
 | the streaming decoder, its memory | `src/av1_dpb.cyr` (MEMORY), ADR 0002 |

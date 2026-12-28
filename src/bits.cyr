@@ -1,6 +1,6 @@
 # @public — drishti bit I/O: MSB-first bitreader/bitwriter + the shared
 # variable-length codes every video family parses (leb128, uvlc,
-# exp-Golomb ue(v)/se(v)) + little/big-endian byte helpers.
+# exp-Golomb ue(v)/se(v)) + little-endian byte helpers.
 #
 # FLAT module (no includes) — stdlib resolves via cyrius.cyml; wiring in
 # src/main.cyr. Depends on src/drishti.cyr (DR_ERR_* codes) only.
@@ -20,22 +20,22 @@
 #   +16: pos — bit cursor (bits consumed since buf[0] bit 7)
 #   +24: err — sticky error code (DR_OK until first fault)
 #
-# DrBw bitwriter layout (40 bytes, heap):
+# DrBw bitwriter layout (48 bytes, heap):
 #   +0:  buf — owned output buffer (auto-grows by doubling)
 #   +8:  cap — current capacity in BYTES
 #   +16: pos — bit cursor (bits written)
 #   +24: err — sticky error code
 #   +32: home — where it was made (dr_alloc_home), and where buf grows (dr_alloc_grow)
+#   +40: counts — 1 when only its bit count is wanted (dr_bw_set_counts)
 
-# Hard cap on bitwriter growth: 1 GiB. A writer asked to exceed it
+# Hard cap on a bitwriter's bytes: 1 GiB. A writer asked for more
 # faults with DR_ERR_OVERSIZE instead of eating the machine.
 enum DrBwLimits {
     DR_BW_MAX_BYTES = 1073741824;   # 1 << 30
 }
 
 # ================================================================
-# Endian byte helpers — shared by ivf.cyr and the codec families.
-# LE for IVF/RIFF-style containers, BE for MP4/avcC-style boxes.
+# Little-endian byte helpers — IVF's fields (src/ivf.cyr).
 # Callers own the bounds check (these are raw pointer reads).
 # ================================================================
 
@@ -69,29 +69,6 @@ fn dr_wr_le32(p, v): i64 {
 fn dr_wr_le64(p, v): i64 {
     dr_wr_le32(p, v & 0xFFFFFFFF);
     dr_wr_le32(p + 4, (v >> 32) & 0xFFFFFFFF);
-    return 0;
-}
-
-fn dr_rd_be16(p): i64 {
-    return (load8(p) << 8) + load8(p + 1);
-}
-
-fn dr_rd_be32(p): i64 {
-    return (load8(p) << 24) + (load8(p + 1) << 16) + (load8(p + 2) << 8)
-    + load8(p + 3);
-}
-
-fn dr_wr_be16(p, v): i64 {
-    store8(p, (v >> 8) & 255);
-    store8(p + 1, v & 255);
-    return 0;
-}
-
-fn dr_wr_be32(p, v): i64 {
-    store8(p, (v >> 24) & 255);
-    store8(p + 1, (v >> 16) & 255);
-    store8(p + 2, (v >> 8) & 255);
-    store8(p + 3, v & 255);
     return 0;
 }
 
@@ -129,7 +106,9 @@ fn dr_br_set_err(br, code): i64 {
     return load64(br + 24);
 }
 
-# Bits remaining (0 when exhausted or after a fault froze the cursor).
+# Bits between the cursor and the buffer's end. A fault freezes the
+# cursor and leaves them counted, whatever they are: a loop that reads
+# while some are left must stop at dr_br_err as well.
 #inline
 fn dr_br_bits_left(br): i64 {
     return (load64(br + 8) << 3) - load64(br + 16);
@@ -479,7 +458,8 @@ fn dr_ns_read(br, n, out): i64 {
 
 # Create a bitwriter with an initial capacity hint in bytes (values
 # < 16 are rounded up to 16). The buffer auto-grows by doubling up to
-# DR_BW_MAX_BYTES. Returns the DrBw handle, or 0 on allocation failure.
+# DR_BW_MAX_BYTES. Returns the DrBw handle, or 0 on allocation failure
+# and for a hint past that limit.
 fn dr_bw_init(cap_hint): i64 {
     var cap = cap_hint;
     if (cap < 16) { cap = 16; }
@@ -546,23 +526,23 @@ fn dr_bw_buf(bw): i64 {
     return load64(bw);
 }
 
-# Internal: ensure room for extra_bits more bits, doubling the buffer.
-# Sets sticky DR_ERR_OVERSIZE past DR_BW_MAX_BYTES, DR_ERR_OOM on a
-# failed allocation. Returns DR_OK / error code.
+# Internal: ensure room for extra_bits more bits, doubling the buffer
+# (to DR_BW_MAX_BYTES where its double is more). Sets sticky
+# DR_ERR_OVERSIZE when the bytes needed are past DR_BW_MAX_BYTES,
+# DR_ERR_OOM on a failed allocation. Returns DR_OK / error code.
 fn dr_bw_ensure(bw, extra_bits): i64 {
     var e = load64(bw + 24);
     if (e != DR_OK) { return e; }
     var need_bytes = (load64(bw + 16) + extra_bits + 7) >> 3;
     var cap = load64(bw + 8);
     if (need_bytes <= cap) { return DR_OK; }
-    var new_cap = cap;
-    while (new_cap < need_bytes) {
-        new_cap = new_cap << 1;
-        if (new_cap > DR_BW_MAX_BYTES) {
-            store64(bw + 24, DR_ERR_OVERSIZE);
-            return DR_ERR_OVERSIZE;
-        }
+    if (need_bytes > DR_BW_MAX_BYTES) {
+        store64(bw + 24, DR_ERR_OVERSIZE);
+        return DR_ERR_OVERSIZE;
     }
+    var new_cap = cap;
+    while (new_cap < need_bytes) { new_cap = new_cap << 1; }
+    if (new_cap > DR_BW_MAX_BYTES) { new_cap = DR_BW_MAX_BYTES; }
     var new_buf = dr_alloc_grow(load64(bw + 32), new_cap);
     if (new_buf == 0) {
         store64(bw + 24, DR_ERR_OOM);

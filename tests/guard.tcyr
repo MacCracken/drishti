@@ -1,0 +1,869 @@
+# tests/guard.tcyr — no block drishti takes is written past its end (0.9.8).
+#
+# A buffer made too small shows in nothing drishti returns: the write lands in the next block, and is seen only when
+# that block's content comes out in an answer. The 0.9.8 audit planted four such faults in the H.264 lane (its TEST-1)
+# that every suite, the fuzzer and the gate sections run on them passed. Here the decoders and encoders run with a red
+# zone after every block (dr_alloc_set_guard: THE GUARD, src/drishti.cyr), an arena's, a kept one and the process's
+# own, and every zone is looked at after every call:
+#   * the mode itself: what it sees and where, what it leaves as it was;
+#   * H.264 decoding: the 13 seeds of tests/h264/seeds; pictures that grow in height alone; 16 references, 17 list
+#     entries with a modification in both lists; a slice of 66 mmcos;
+#   * H.264 encoding: every tool, one reference to eight, every rate control, samples that make the longest units;
+#   * AV1 decoding: the committed reproducers (every format and depth, layers, large-scale tile), one decoder each and
+#     then one for all; pictures that grow in height alone;
+#   * AV1 encoding: every decision, in every format, at 8 to 12 bits, on pictures far higher than wide and far wider
+#     than high, on screen content, in blocks of 128 x 128, lossless noise;
+#   * the buffers sized from a length: emulation prevention at its worst, writers past their first buffer, frames of
+#     odd sizes written to their last allocated sample.
+# The answers are held too, for what is READ past a block: a zone reads 0xDB where fresh memory read 0. The digests are
+# seeds.tsv's (H.264) and those of aomdec --rawvideo's output (AV1): d = (d * 31 + sample + n) mod 2^31. Memory is
+# poisoned throughout (dr_alloc_set_poison).
+#
+# A buffer cut short is seen only when a stream here comes near its end: give a new one a stream that does.
+include "src/main.cyr"
+
+enum GdConst { GD_FILE = 65536; }
+var Gd_Buf: i64[8192];   # GD_FILE bytes: the stream being decoded
+var Gd_D = 0;            # the digest
+var Gd_N = 0;            # the samples in it
+
+# every zone looked at: 1 when all are whole. The first broken one is reported once, with its block's number (counted
+# from the mode's going on) and size, and the zones are forgotten, so that what comes after answers for itself.
+var Gd_Bad = 0;          # 1 once a zone was found broken since gd_start
+fn gd_look(): i64 {
+    var size = 0;
+    var n = dr_alloc_guard_check(&size);
+    if (n == 0) { return 1; }
+    print("  written past: block ", 22);
+    print_num(n);
+    print(" of ", 4);
+    print_num(size);
+    println(" bytes");
+    Gd_Bad = 1;
+    dr_alloc_set_guard(1);
+    return 0;
+}
+fn gd_start(): i64 {
+    Gd_D = 0;
+    Gd_N = 0;
+    Gd_Bad = 0;
+    return 0;
+}
+# the end of a case: nothing written past, and the mode was on for it (blocks were taken and guarded)
+fn gd_whole(blocks, what): i64 {
+    gd_look();
+    assert_eq(Gd_Bad, 0, what);
+    if (Gd_Bad == 0) { assert_gt(Dr_Guard_Num, blocks, "...with blocks guarded meanwhile"); }
+    return 0;
+}
+fn gd_add(v): i64 {
+    Gd_D = ((Gd_D * 31) + v + Gd_N) % 2147483648;
+    Gd_N = Gd_N + 1;
+    return 0;
+}
+fn gd_frame(f): i64 {
+    var p = 0;
+    while (p < dr_frame_num_planes(f)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) { gd_add(dr_frame_get(f, p, x, y)); x = x + 1; }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+# the visible samples of two frames, equal
+fn gd_same(a, b): i64 {
+    if ((a == 0) || (b == 0)) { return 0; }
+    if (dr_frame_num_planes(a) != dr_frame_num_planes(b)) { return 0; }
+    var p = 0;
+    while (p < dr_frame_num_planes(a)) {
+        if ((dr_frame_plane_width(a, p) != dr_frame_plane_width(b, p))
+          || (dr_frame_plane_height(a, p) != dr_frame_plane_height(b, p))) {
+            return 0;
+        }
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+
+# ================================================================
+# The mode itself
+# ================================================================
+# one byte written at p + at, and put back: 1 when the check named block n of size bytes, 0 when it saw nothing
+fn gd_poke(p, at, n, size): i64 {
+    var old = load8(p + at);
+    store8(p + at, 0);
+    var s = 0;
+    var got = dr_alloc_guard_check(&s);
+    store8(p + at, old);
+    Dr_Guard_Bad = 0;
+    Dr_Guard_BadSize = 0;
+    if (got == 0) { return 0; }
+    return (got == n) && (s == size);
+}
+fn t_mode(): i64 {
+    test_group("the mode: a byte written past a block names it");
+    var e = 0;
+    var pool0 = dr_frame_pool_new();
+    dr_frame_pool_use(pool0);
+    var f0 = dr_frame_new(16, 16, 1, 0, 0, 8, 0, &e);
+    dr_frame_pool_sweep(pool0);
+    dr_alloc_set_guard(1);
+    var s = 0;
+    assert_eq(dr_alloc_guard_check(&s), 0, "nothing taken, nothing broken");
+    assert_eq(dr_frame_new(16, 8, 1, 0, 0, 8, 0, &e), f0, "a pooled frame made before the mode went on, taken again");
+    dr_frame_pool_use(0);
+    assert_eq(Dr_Guard_Num + dr_alloc_guard_check(&s), 0, "...has no zone, and needs none");
+    var kept = dr_alloc_keep(100);          # block 1
+    var proc = dr_alloc_process(13);        # 2
+    var a = dr_arena_new(4096);             # 3
+    var x = dr_arena_alloc(a, 24);          # 4
+    var y = dr_arena_alloc(a, 5000);        # 5: a chunk of its own
+    var big = dr_alloc(80000);              # 6
+    var huge = dr_alloc(1000000);           # 7
+    assert_eq(Dr_Guard_Num, 7, "seven blocks");
+    assert_eq(dr_alloc_guard_check(&s), 0, "all whole");
+    assert_eq(load64(kept) | load64(proc) | load64(x) | load64(y) | load64(y + 4992) | load8(proc + 12), 0,
+      "each reads zero, as it does without the mode");
+    assert_eq(gd_poke(kept, 99, 1, 100), 0, "its last byte is its own");
+    assert_eq(gd_poke(kept, 100, 1, 100), 1, "a kept block: the first byte past it");
+    assert_eq(gd_poke(kept, 103, 1, 100), 1, "...the last of what rounds it up to words");
+    assert_eq(gd_poke(kept, 104 + 255, 1, 100), 1, "...and 255 past that");
+    assert_eq(gd_poke(proc, 13, 2, 13), 1, "one of the process's");
+    assert_eq(gd_poke(x, 24, 4, 24), 1, "an arena's");
+    assert_eq(gd_poke(x, 24 + 255, 4, 24), 1, "...to the end of its zone");
+    assert_eq(gd_poke(y, 5000, 5, 5000), 1, "...and in a chunk of its own");
+    assert_eq(gd_poke(big, 80000 + 9999, 6, 80000), 1, "a large one: an eighth of it past it");
+    assert_eq(gd_poke(huge, 1000000 + 65535, 7, 1000000), 1, "...64 KiB at most");
+    # two broken: the lower number, whichever was looked at first
+    store8(huge + 1000000, 0);
+    dr_alloc_guard_check(&s);
+    store8(x + 24, 0);
+    assert_eq(dr_alloc_guard_check(&s), 4, "of two, the one taken first");
+    assert_eq(s, 24, "...and its size");
+    store8(x + 24, DR_GUARD_BYTE);
+    store8(huge + 1000000, DR_GUARD_BYTE);
+    assert_eq(dr_alloc_guard_check(&s), 4, "...remembered though the zone is whole again");
+
+    test_group("the mode: an arena's blocks are looked at when they die");
+    dr_alloc_set_guard(1);
+    var b1 = dr_arena_alloc(a, 40);         # 1, after the blocks of before, whose zones are forgotten
+    var m = dr_arena_mark(a);
+    var b2 = dr_arena_alloc(a, 48);         # 2
+    var b3 = dr_arena_alloc(a, 6000);       # 3: the next chunk
+    store8(b3 + 6000, 1);
+    dr_arena_release(a, m);
+    store8(b3 + 6000, DR_GUARD_BYTE);
+    assert_eq(dr_alloc_guard_check(&s), 3, "a release finds the block it ends");
+    assert_eq(s, 6000, "...its size");
+    dr_alloc_set_guard(1);
+    b1 = dr_arena_alloc(a, 40);             # 1
+    m = dr_arena_mark(a);
+    b2 = dr_arena_alloc(a, 48);             # 2
+    dr_arena_release(a, m);
+    b2 = dr_arena_alloc(a, 48);             # 3, where 2 was
+    store8(b1 + 40, 1);
+    dr_arena_release(a, m);
+    assert_eq(Dr_Guard_Bad, 0, "a block before the mark is not looked at...");
+    assert_eq(dr_alloc_guard_check(&s), 1, "...but is still held: the check finds it");
+    dr_alloc_set_guard(1);
+    b1 = dr_arena_alloc(a, 40);
+    b2 = dr_arena_alloc(a, 48);
+    store8(b1 + 40, 1);
+    dr_arena_reset(a);
+    assert_eq(dr_alloc_guard_check(&s), 1, "a reset looks at all of them");
+    dr_alloc_set_guard(1);
+    b1 = dr_arena_alloc(a, 40);
+    dr_arena_reset(a);
+    b2 = dr_arena_alloc(a, 4000);           # over the first one's zone
+    dr_fill(b2, 1, 4000);
+    assert_eq(dr_alloc_guard_check(&s), 0, "and forgets them: their memory is others'");
+    # two arenas in turn: each release ends its own arena's
+    dr_alloc_set_guard(1);
+    var c = dr_arena_new(4096);             # 1
+    var c1 = dr_arena_alloc(c, 16);         # 2
+    var a1 = dr_arena_alloc(a, 16);         # 3
+    var c2 = dr_arena_alloc(c, 16);         # 4
+    dr_arena_reset(a);
+    store8(c1 + 16, 1);
+    store8(a1 + 16, 1);
+    assert_eq(dr_alloc_guard_check(&s), 2, "the other arena's blocks stay");
+    store8(c1 + 16, DR_GUARD_BYTE);
+    store8(c2 + 16, 1);
+    Dr_Guard_Bad = 0;
+    assert_eq(dr_alloc_guard_check(&s), 4, "...both");
+    # a mark made before the mode went on
+    dr_alloc_set_guard(0);
+    dr_arena_alloc(a, 16);
+    m = dr_arena_mark(a);
+    dr_alloc_set_guard(1);
+    a1 = dr_arena_alloc(a, 16);
+    store8(a1 + 16, 1);
+    dr_arena_release(a, m);
+    assert_eq(dr_alloc_guard_check(&s), 1, "a release to a mark made before the mode went on looks at all since");
+
+    test_group("the mode: a pooled frame");
+    dr_alloc_set_guard(1);
+    var pool = dr_frame_pool_new();         # 1, 2
+    dr_frame_pool_use(pool);
+    var f = dr_frame_new(64, 64, 1, 0, 0, 8, 0, &e);   # 3 the record, 4 its plane, 8192 bytes
+    var pl = dr_frame_plane_ptr(f, 0);
+    dr_frame_pool_sweep(pool);
+    assert_eq(dr_frame_new(64, 32, 1, 0, 0, 8, 0, &e), f, "given back and taken again for half the height");
+    assert_eq(gd_poke(pl, 4095, 4, 4096), 0, "the plane is 4096 bytes now");
+    assert_eq(gd_poke(pl, 4096, 4, 4096), 1, "...a byte past them is seen, inside the block it was made as");
+    assert_eq(gd_poke(pl, 8192 + 1023, 4, 4096), 1, "...to the end of the zone it was made with");
+    store8(pl + 4096, 0);
+    dr_frame_pool_sweep(pool);
+    assert_eq(dr_frame_new(64, 64, 1, 0, 0, 8, 0, &e), f, "taken again at the full height");
+    assert_eq(dr_alloc_guard_check(&s), 4, "which looks at the zone first");
+    dr_alloc_set_guard(1);
+    f = dr_frame_new(64, 80, 1, 0, 0, 8, 0, &e);       # 1 the record, 2 its plane, 10240 bytes
+    pl = dr_frame_plane_ptr(f, 0);
+    store8(pl + 10240, 0);
+    dr_frame_pool_sweep(pool);
+    dr_alloc_set_poison(1);
+    dr_frame_pool_poison_free(pool);
+    assert_eq(dr_alloc_guard_check(&s), 2, "so does the poisoning of what was given back");
+    Dr_Guard_Bad = 0;
+    assert_eq(dr_alloc_guard_check(&s), 0, "...which leaves the zone whole");
+    assert_eq(load8(pl + 10239), 0xA5, "...past a plane poisoned to its last byte");
+    dr_alloc_set_poison(0);
+    dr_frame_pool_use(0);
+
+    test_group("the mode: refusals, and off");
+    assert_eq(dr_alloc(0) | dr_alloc(0 - 8) | dr_alloc(9223372036854775807) | dr_alloc(DR_ALLOC_MAX + 1), 0,
+      "a size the allocator refuses is refused");
+    assert_eq(dr_arena_alloc(a, 9223372036854775807) | dr_alloc_process(0 - 1), 0, "...the arena's and the process's");
+    dr_alloc_fail_at(2);
+    var n1 = dr_alloc(8);
+    var n2 = dr_alloc(8);
+    dr_alloc_fail_at(0);
+    assert_eq((n1 != 0) && (n2 == 0), 1, "an injected failure still fails, at its count");
+    dr_alloc_set_guard(0);
+    var g = dr_alloc_global_bytes();
+    var o1 = dr_alloc(100);
+    var o2 = dr_alloc(8);
+    assert_eq(o2 - o1, 104, "off: one block after another");
+    assert_eq(dr_alloc_global_bytes() - g, 112, "...taking what they always took");
+    o1 = dr_arena_alloc(c, 100);
+    o2 = dr_arena_alloc(c, 8);
+    assert_eq(o2 - o1, 104, "...an arena's too");
+    store8(o1 + 100, 1);
+    assert_eq(dr_alloc_guard_check(&s), 0, "...and nothing is looked at");
+    return 0;
+}
+
+# ================================================================
+# H.264
+# ================================================================
+# n bytes of Annex B through decoder d, every zone looked at after every call; DR_OK or the error
+fn gd_h264_push(d, buf, n): i64 {
+    var off = 0;
+    while (off < n) {
+        var used = 0;
+        var rc = h264_decoder_push_annexb(d, buf + off, n - off, &used);
+        gd_look();
+        if (rc != DR_OK) { return rc; }
+        off = off + used;
+        gd_h264_out(d);
+    }
+    return DR_OK;
+}
+fn gd_h264_out(d): i64 {
+    var n = 0;
+    var f = h264_decoder_output(d);
+    while (f != 0) {
+        gd_frame(f);
+        n = n + 1;
+        f = h264_decoder_output(d);
+    }
+    return n;
+}
+fn gd_h264_seed(name, digest): i64 {
+    var b0 = Dr_Guard_Num;
+    gd_start();
+    var n = file_read_all(name, &Gd_Buf, GD_FILE);
+    var d = h264_decoder_new();
+    assert_eq(gd_h264_push(d, &Gd_Buf, n), DR_OK, name);
+    assert_eq(h264_decoder_flush(d), DR_OK, "...to its end");
+    gd_h264_out(d);
+    assert_eq(Gd_D, digest, "...the pictures two other decoders agree on");
+    return gd_whole(b0, "...nothing written past a block");
+}
+fn t_h264_seeds(): i64 {
+    test_group("H.264: the committed seeds");
+    gd_h264_seed("tests/h264/seeds/cavlc-i.264", 1008568640);
+    gd_h264_seed("tests/h264/seeds/cavlc-p-slices.264", 1805805205);
+    gd_h264_seed("tests/h264/seeds/cavlc-p-ltr.264", 2063897300);
+    gd_h264_seed("tests/h264/seeds/cavlc-p-layers.264", 884455196);
+    gd_h264_seed("tests/h264/seeds/cabac-p-weighted.264", 1615424932);
+    gd_h264_seed("tests/h264/seeds/cabac-b-pyramid.264", 593185954);
+    gd_h264_seed("tests/h264/seeds/cavlc-b-spatial.264", 1357612904);
+    gd_h264_seed("tests/h264/seeds/high-cabac-b-cqm.264", 1334565430);
+    gd_h264_seed("tests/h264/seeds/high-cavlc-p-crop.264", 1473027448);
+    gd_h264_seed("tests/h264/seeds/high-cabac-i.264", 2026605222);
+    gd_h264_seed("tests/h264/seeds/craft-a.264", 720671532);
+    gd_h264_seed("tests/h264/seeds/craft-b-w1.264", 71862742);
+    gd_h264_seed("tests/h264/seeds/craft-b-lt.264", 608277684);
+    # one again with the trace on, whose text grows from 64 bytes
+    h264_tr_enable(64);
+    gd_h264_seed("tests/h264/seeds/cabac-p-weighted.264", 1615424932);
+    assert_gt(h264_tr_len(), 100000, "...the trace of it");
+    h264_tr_disable();
+    return 0;
+}
+
+# ---- crafted units: one macroblock pictures, 16 references ----
+fn gd_unit(d, ref_idc, ntype, bw): i64 {
+    dr_bw_put_bit(bw, 1);   # rbsp_stop_one_bit, then zero padding
+    var n = dr_bw_flush(bw);
+    var out = 0;
+    var len = 0;
+    if (h264_annexb_wrap(ref_idc, ntype, dr_bw_buf(bw), n, 1, &out, &len) != DR_OK) { return 0 - 1; }
+    var rc = h264_decoder_push(d, out + 4, len - 4);   # (past the 4-byte start code)
+    gd_look();
+    return rc;
+}
+fn gd_sps(d): i64 {
+    var bw = dr_bw_init(16);
+    dr_bw_put_bits(bw, 77, 8);     # profile_idc: Main
+    dr_bw_put_bits(bw, 0, 8);      # constraint_set flags, reserved_zero_2bits
+    dr_bw_put_bits(bw, 40, 8);     # level_idc 4
+    dr_ue_write(bw, 0);            # seq_parameter_set_id
+    dr_ue_write(bw, 1);            # log2_max_frame_num_minus4: frame_num u(5)
+    dr_ue_write(bw, 0);            # pic_order_cnt_type
+    dr_ue_write(bw, 4);            # log2_max_pic_order_cnt_lsb_minus4: u(8)
+    dr_ue_write(bw, 16);           # max_num_ref_frames
+    dr_bw_put_bit(bw, 0);          # gaps_in_frame_num_value_allowed_flag
+    dr_ue_write(bw, 0);            # pic_width_in_mbs_minus1
+    dr_ue_write(bw, 0);            # pic_height_in_map_units_minus1
+    dr_bw_put_bits(bw, 6, 3);      # frame_mbs_only_flag 1, direct_8x8_inference_flag 1, frame_cropping_flag 0
+    dr_bw_put_bit(bw, 0);          # vui_parameters_present_flag
+    return gd_unit(d, 3, H264_NAL_SPS, bw);
+}
+fn gd_pps(d): i64 {
+    var bw = dr_bw_init(16);
+    dr_ue_write(bw, 0);            # pic_parameter_set_id
+    dr_ue_write(bw, 0);            # seq_parameter_set_id
+    dr_bw_put_bits(bw, 0, 2);      # entropy_coding_mode_flag, bottom_field_pic_order_in_frame_present_flag
+    dr_ue_write(bw, 0);            # num_slice_groups_minus1
+    dr_ue_write(bw, 0);            # num_ref_idx_l0_default_active_minus1
+    dr_ue_write(bw, 0);            # num_ref_idx_l1_default_active_minus1
+    dr_bw_put_bits(bw, 0, 3);      # weighted_pred_flag, weighted_bipred_idc
+    dr_se_write(bw, 0);            # pic_init_qp_minus26
+    dr_se_write(bw, 0);            # pic_init_qs_minus26
+    dr_se_write(bw, 0);            # chroma_qp_index_offset
+    dr_bw_put_bits(bw, 0, 3);      # deblocking control, constrained_intra_pred_flag, redundant_pic_cnt_present_flag
+    return gd_unit(d, 3, H264_NAL_PPS, bw);
+}
+# picture k of the coded order, slice_type 7 (an IDR picture), 5 (P, a reference) or 6 (B, not one), 16 references
+# active in each list; mods modifications a list, each naming the picture before (or after) the last one named; mmcos
+# memory_management_control_operation 4, each with max_long_term_frame_idx_plus1 16
+fn gd_slice(d, k, type, poc, mods, mmcos): i64 {
+    var bw = dr_bw_init(16);
+    dr_ue_write(bw, 0);                     # first_mb_in_slice
+    dr_ue_write(bw, type);                  # slice_type
+    dr_ue_write(bw, 0);                     # pic_parameter_set_id
+    dr_bw_put_bits(bw, k, 5);               # frame_num
+    if (type == 7) { dr_ue_write(bw, 0); }  # idr_pic_id
+    dr_bw_put_bits(bw, poc, 8);             # pic_order_cnt_lsb
+    if (type == 6) { dr_bw_put_bit(bw, 1); }   # direct_spatial_mv_pred_flag
+    if (type != 7) {
+        dr_bw_put_bit(bw, 1);               # num_ref_idx_active_override_flag
+        dr_ue_write(bw, 15);                # num_ref_idx_l0_active_minus1
+        if (type == 6) { dr_ue_write(bw, 15); }   # num_ref_idx_l1_active_minus1
+        var l = 0;
+        while (l < (1 + (type == 6))) {
+            dr_bw_put_bit(bw, mods > 0);    # ref_pic_list_modification_flag_lX
+            var i = 0;
+            while (i < mods) {
+                dr_ue_write(bw, 0);         # modification_of_pic_nums_idc: subtract
+                dr_ue_write(bw, 0);         # abs_diff_pic_num_minus1
+                i = i + 1;
+            }
+            if (mods > 0) { dr_ue_write(bw, 3); }   # modification_of_pic_nums_idc: the end
+            l = l + 1;
+        }
+    }
+    if (type == 7) { dr_bw_put_bits(bw, 0, 2); }   # no_output_of_prior_pics_flag, long_term_reference_flag
+    if (type == 5) {
+        dr_bw_put_bit(bw, mmcos > 0);       # adaptive_ref_pic_marking_mode_flag
+        var j = 0;
+        while (j < mmcos) {
+            dr_ue_write(bw, 4);             # memory_management_control_operation 4
+            dr_ue_write(bw, 16);            # max_long_term_frame_idx_plus1
+            j = j + 1;
+        }
+        if (mmcos > 0) { dr_ue_write(bw, 0); }   # memory_management_control_operation 0: the end
+    }
+    dr_se_write(bw, 0);                     # slice_qp_delta
+    if (type == 7) {
+        dr_ue_write(bw, 3);                 # mb_type I_16x16_2_0_0 (DC, nothing coded but the luma DC block)
+        dr_ue_write(bw, 0);                 # intra_chroma_pred_mode
+        dr_se_write(bw, 0);                 # mb_qp_delta
+        dr_bw_put_bit(bw, 1);               # coeff_token: no coefficient
+        return gd_unit(d, 3, H264_NAL_IDR, bw);
+    }
+    dr_ue_write(bw, 1);                     # mb_skip_run: the picture
+    if (type == 5) { return gd_unit(d, 2, H264_NAL_SLICE, bw); }
+    return gd_unit(d, 0, H264_NAL_SLICE, bw);
+}
+fn t_h264_crafted(): i64 {
+    test_group("H.264: 16 references, their lists 17 long while modified; 66 mmcos");
+    var b0 = Dr_Guard_Num;
+    gd_start();
+    var d = h264_decoder_new();
+    assert_eq(gd_sps(d) | gd_pps(d), DR_OK, "the parameter sets");
+    var rc = gd_slice(d, 0, 7, 0, 0, 0);
+    var k = 1;
+    while (k < 16) { rc = rc | gd_slice(d, k, 5, k * 4, 0, 0); k = k + 1; }
+    assert_eq(rc, DR_OK, "16 reference pictures");
+    assert_eq(h264_dpb_count_refs(h264_decoder_dpb(d), H264_REF_SHORT) >= 15, 1, "...kept");
+    assert_eq(gd_slice(d, 16, 5, 64, 16, 0), DR_OK, "a P slice, 16 active, 16 modifications");
+    assert_eq(h264_dpb_list0_len(h264_decoder_dpb(d)), 16, "...its list");
+    assert_eq(gd_slice(d, 17, 6, 34, 16, 0), DR_OK, "a B slice, 16 active and 16 modifications a list");
+    assert_eq(h264_dpb_list1_len(h264_decoder_dpb(d)), 16, "...its second list");
+    assert_eq(gd_slice(d, 17, 5, 68, 0, 66), DR_OK, "a P slice of 66 mmcos");
+    assert_eq(gd_slice(d, 18, 5, 72, 0, 67), H264_ERR_BAD_SLICE, "...and of 67: refused");
+    gd_h264_out(d);
+    assert_eq(Gd_N % 384, 0, "whole pictures come out");
+    return gd_whole(b0, "nothing written past a block");
+}
+
+# ---- encoding ----
+var Gd_Seed = 1;
+fn gd_rand(): i64 {
+    Gd_Seed = ((Gd_Seed * 1103515245) + 12345) & 0x7FFFFFFF;
+    return Gd_Seed >> 8;
+}
+enum GdKind { GD_NOISE = 0; GD_ZERO = 1; GD_MOVE = 2; GD_BLOCKS = 3; GD_SCREEN = 4; }
+# picture k, w x h: noise; zeros; a texture moving 3 samples right and 1 down a picture with a square of noise over
+# it; flat rectangles of few colours, repeating every 24 samples; two colours without order, the same 64 rows down (what
+# intra block copy is for)
+fn gd_pic(w, h, np, subx, suby, bd, kind, k): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, np, subx, suby, bd, 0, &e);
+    var top = (1 << bd) - 1;
+    var p = 0;
+    while (p < np) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var v = 0;
+                if (kind == GD_NOISE) { v = gd_rand() & top; }
+                if (kind == GD_MOVE) {
+                    var u = x + 300 - (k * 3);
+                    var t = y + 100 - k;
+                    v = (((u * u) >> 3) + ((t * t) >> 2) + (p * 40) + ((u * t) >> 4)) & top;
+                    if ((x >= (8 + k)) && (x < (18 + k)) && (y >= 6) && (y < 16)) { v = gd_rand() & top; }
+                }
+                if (kind == GD_BLOCKS) {
+                    v = ((((x % 24) >> 3) * 5) + (((y % 24) >> 3) * 3) + (p * 7)) % 6;
+                    v = (v * top) / 5;
+                }
+                if (kind == GD_SCREEN) {
+                    v = (((x * 73856093) ^ ((y & (63 >> (suby * (p > 0)))) * 19349663)) * 2654435761) & 0xFFFFFFFF;
+                    v = ((v >> 16) & 1) * (top - 30);
+                }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return f;
+}
+# n pictures through encoder e and its stream through decoder d, picture for picture the reconstruction
+fn gd_h264_run(e, d, w, h, kind, n): i64 {
+    var err = 0;
+    var k = 0;
+    while (k < n) {
+        var src = gd_pic(w, h, 3, 1, 1, 8, kind, k);
+        var len = 0;
+        var rec = 0;
+        var au = h264_encoder_encode(e, src, &len, &rec, &err);
+        gd_look();
+        if (au == 0) { return 0 - err; }
+        var used = 0;
+        var at = 0;
+        while (at < len) {
+            if (h264_decoder_push_annexb(d, au + at, len - at, &used) != DR_OK) { return 0 - 1000; }
+            gd_look();
+            at = at + used;
+        }
+        if (h264_decoder_flush(d) != DR_OK) { return 0 - 1001; }
+        if (gd_same(h264_decoder_output(d), rec) == 0) { return 0 - 1002; }
+        gd_look();
+        k = k + 1;
+    }
+    return n;
+}
+fn gd_h264_enc(w, h, qp, decide, refs, kind, n, rc, what): i64 {
+    var b0 = Dr_Guard_Num;
+    gd_start();
+    var err = 0;
+    var e = h264_encoder_new(qp, decide, &err);
+    h264_encoder_set_refs(e, refs);
+    if (rc != H264ENC_RC_FIXED) {
+        h264_encoder_set_bitrate(e, 60000);
+        h264_encoder_set_buffer(e, 300, 200);
+        h264_encoder_set_frames_left(e, n);
+        h264_encoder_set_rc(e, rc);
+    }
+    assert_eq(gd_h264_run(e, h264_decoder_new(), w, h, kind, n), n, what);
+    return gd_whole(b0, "...nothing written past a block");
+}
+fn t_h264_enc(): i64 {
+    test_group("H.264: encoded, and decoded again");
+    gd_h264_enc(34, 50, 0, H264ENC_DECIDE_ALL, 3, GD_NOISE, 4, H264ENC_RC_FIXED, "noise at QP 0: the longest units");
+    gd_h264_enc(48, 32, 0, 0, 1, GD_NOISE, 2, H264ENC_RC_FIXED, "...deciding nothing");
+    gd_h264_enc(130, 18, 27, H264ENC_DECIDE_ALL, 8, GD_MOVE, 11, H264ENC_RC_FIXED, "motion, eight references");
+    gd_h264_enc(2, 34, 20, H264ENC_DECIDE_ALL, 2, GD_MOVE, 5, H264ENC_RC_FIXED, "two samples wide");
+    gd_h264_enc(32, 32, 10, H264ENC_DECIDE_ALL, 1, GD_ZERO, 2, H264ENC_RC_FIXED, "zeros");
+    gd_h264_enc(64, 48, 30, H264ENC_DECIDE_ALL, 2, GD_MOVE, 6, H264ENC_RC_VBR, "VBR");
+    gd_h264_enc(64, 48, 30, H264ENC_DECIDE_ALL, 2, GD_NOISE, 5, H264ENC_RC_CBR, "CBR, pictures coded again");
+    gd_h264_enc(64, 48, 24, H264ENC_DECIDE_ALL, 2, GD_MOVE, 5, H264ENC_RC_CQ, "CQ");
+    return 0;
+}
+# one decoder, streams of pictures of the same width and more and more rows (and one narrower and higher still), then
+# small again: each a new sequence. What it keeps for a picture is sized to macroblocks, columns or rows, as each says.
+fn t_h264_grow(): i64 {
+    test_group("H.264: one decoder, pictures that grow in height alone");
+    var b0 = Dr_Guard_Num;
+    gd_start();
+    var err = 0;
+    var d = h264_decoder_new();
+    var i = 0;
+    var ok = 0;
+    while (i < 6) {
+        var w = 32;
+        var h = 16 << i;                   # 16, 32, 64, 128 rows
+        if (i == 4) { w = 16; h = 320; }   # half as wide, 20 macroblocks high
+        if (i == 5) { w = 320; h = 16; }   # ...and across
+        var e = h264_encoder_new(30, H264ENC_DECIDE_ALL, &err);
+        ok = ok + (gd_h264_run(e, d, w, h, GD_MOVE, 3) == 3);
+        i = i + 1;
+    }
+    assert_eq(ok, 6, "six sizes, each decoded to its reconstruction");
+    assert_eq(gd_h264_run(h264_encoder_new(30, H264ENC_DECIDE_ALL, &err), d, 32, 16, GD_MOVE, 3), 3,
+      "the first again, in what the others left");
+    return gd_whole(b0, "nothing written past a block");
+}
+
+# ================================================================
+# AV1
+# ================================================================
+var Gd_Dec = 0;   # the decoder every stream goes through, or 0: a new one each
+fn gd_av1_seed(name, digest): i64 {
+    var b0 = Dr_Guard_Num;
+    gd_start();
+    var n = file_read_all(name, &Gd_Buf, GD_FILE);
+    var e = 0;
+    var r = dr_ivf_reader_init(&Gd_Buf, n, &e);
+    var dec = Gd_Dec;
+    if (dec == 0) { dec = av1_decoder_new(0); }
+    var pp = 0;
+    var ps = 0;
+    var pt = 0;
+    var bad = 0;
+    while (dr_ivf_next_frame(r, &pp, &ps, &pt) == DR_OK) {
+        var f = av1_decoder_decode(dec, pp, ps, &e);
+        gd_look();
+        if (e != DR_OK) { bad = bad + 1; }
+        if (f != 0) { gd_frame(f); }
+    }
+    assert_eq(bad, 0, name);
+    assert_eq(Gd_D, digest, "...aomdec's pictures");
+    return gd_whole(b0, "...nothing written past a block");
+}
+# (small to large: through one decoder, each takes what the one before left and grows it)
+fn gd_av1_seeds(): i64 {
+    gd_av1_seed("tests/repro/srmin-16x16.ivf", 1736915949);
+    gd_av1_seed("tests/repro/srmin-24x24.ivf", 670256888);
+    gd_av1_seed("tests/repro/fg-b10-422-72x40.ivf", 485402641);
+    gd_av1_seed("tests/repro/inter-6frame.ivf", 1932020429);
+    gd_av1_seed("tests/repro/fmt-422-72x56.ivf", 763127299);
+    gd_av1_seed("tests/repro/fmt-444-72x56.ivf", 385891694);
+    gd_av1_seed("tests/repro/fmt-b10-420-72x56.ivf", 839958812);
+    gd_av1_seed("tests/repro/fmt-b12-444-72x56.ivf", 1036849585);
+    gd_av1_seed("tests/repro/fg-lag-96x64.ivf", 473922616);
+    gd_av1_seed("tests/repro/fg-reload-96x64.ivf", 437328095);
+    gd_av1_seed("tests/repro/jnt-ctx-96x64.ivf", 1286598679);
+    gd_av1_seed("tests/repro/qm-ll-96x64.ivf", 1285172010);
+    gd_av1_seed("tests/repro/roi-skip-96x64.ivf", 212281134);
+    gd_av1_seed("tests/repro/svc-l2t3-layers-96x64.ivf", 360548532);
+    gd_av1_seed("tests/repro/obmc-edge-96x80.ivf", 179354668);
+    gd_av1_seed("tests/repro/qm-iq-128x96.ivf", 2109286823);
+    gd_av1_seed("tests/repro/svc-l2t3-128x96.ivf", 513245117);
+    gd_av1_seed("tests/repro/oddmi-inter-136x96.ivf", 122560231);
+    gd_av1_seed("tests/repro/oddmi-inter-160x136.ivf", 272457398);
+    gd_av1_seed("tests/repro/roi-skip-160x136.ivf", 1202639884);
+    gd_av1_seed("tests/repro/e2d-160x160.ivf", 1032753295);
+    gd_av1_seed("tests/repro/e2d-192x160.ivf", 1977698631);
+    gd_av1_seed("tests/repro/ibc-odd-349x197.ivf", 233128399);
+    gd_av1_seed("tests/repro/ibc-sb128-352x288.ivf", 711118452);
+    gd_av1_seed("tests/repro/ibc-b10-352x288.ivf", 252658185);
+    return 0;
+}
+fn t_av1_seeds(): i64 {
+    test_group("AV1: the committed reproducers");
+    gd_av1_seeds();
+    test_group("...and all of them through one decoder");
+    Gd_Dec = av1_decoder_new(0);
+    gd_av1_seeds();
+    Gd_Dec = 0;
+    return 0;
+}
+# a large-scale tile file (its first four pictures the anchors, then a camera header and tile lists), and a monochrome
+# one, which aomdec writes with chroma planes drishti has not: held to what the mode off gives. That these pictures
+# are aomdec's is make conformance's.
+fn gd_av1_run(name, anchors): i64 {
+    gd_start();
+    var n = file_read_all(name, &Gd_Buf, GD_FILE);
+    var e = 0;
+    var r = dr_ivf_reader_init(&Gd_Buf, n, &e);
+    var dec = av1_decoder_new(0);
+    var pp = 0;
+    var ps = 0;
+    var pt = 0;
+    var k = 0;
+    while (dr_ivf_next_frame(r, &pp, &ps, &pt) == DR_OK) {
+        var f = av1_decoder_decode(dec, pp, ps, &e);
+        gd_look();
+        if (e != DR_OK) { return 0 - e; }
+        if (f != 0) { gd_frame(f); }
+        if (k < anchors) { av1_decoder_set_anchor(dec, k, av1_decoder_last_decoded(dec)); }
+        k = k + 1;
+        if ((k == anchors) && (anchors > 0)) { av1_decoder_set_large_scale_tile(dec, 1); }
+    }
+    return Gd_D;
+}
+fn t_av1_twice(): i64 {
+    test_group("AV1: large-scale tile, monochrome");
+    var b0 = Dr_Guard_Num;
+    var on[32];   # 4 i64: the digests
+    var i = 0;
+    while (i < 4) {
+        store64(&on + (i * 8), gd_av1_run(gd_twice_name(i), 4 * (i < 2)));
+        assert_gt(Gd_N, 4000, gd_twice_name(i));
+        gd_whole(b0, "...nothing written past a block");
+        i = i + 1;
+    }
+    # (last: the zones of the tables and scratch every case above shares are forgotten here)
+    dr_alloc_set_guard(0);
+    i = 0;
+    while (i < 4) {
+        assert_eq(gd_av1_run(gd_twice_name(i), 4 * (i < 2)), load64(&on + (i * 8)), gd_twice_name(i));
+        assert_gt(load64(&on + (i * 8)), 0, "...the same pictures without the mode");
+        i = i + 1;
+    }
+    return 0;
+}
+fn gd_twice_name(i): i64 {
+    if (i == 0) { return "tests/repro/lst-256x256.ivf"; }
+    if (i == 1) { return "tests/repro/lst-384x256.ivf"; }
+    if (i == 2) { return "tests/repro/fmt-mono-72x56.ivf"; }
+    return "tests/repro/fmt-b12-mono-72x56.ivf";
+}
+
+# n pictures through an encoder and each unit through a decoder, Gd_Dec or a new one: its picture the reconstruction
+fn gd_av1_enc(w, h, np, subx, suby, bd, block, sb128, q, decide, kind, n, bps, what): i64 {
+    var b0 = Dr_Guard_Num;
+    gd_start();
+    var err = 0;
+    var e = av1_encoder_new(q, block, sb128, decide, &err);
+    if (bps > 0) {
+        av1_encoder_set_bitrate(e, bps, 30, 1);
+        av1_encoder_set_buffer(e, 200, 100);
+        av1_encoder_set_rc(e, AV1ENC_RC_CBR);
+    }
+    var d = Gd_Dec;
+    if (d == 0) { d = av1_decoder_new(0); }
+    var ok = 0;
+    var k = 0;
+    while (k < n) {
+        var src = gd_pic(w, h, np, subx, suby, bd, kind, k);
+        var len = 0;
+        var rec = 0;
+        var tu = av1_encoder_encode(e, src, &len, &rec, &err);
+        gd_look();
+        if (tu != 0) {
+            var out = av1_decoder_decode(d, tu, len, &err);
+            gd_look();
+            ok = ok + ((err == DR_OK) && (gd_same(out, rec) == 1));
+        }
+        k = k + 1;
+    }
+    assert_eq(ok, n, what);
+    return gd_whole(b0, "...nothing written past a block");
+}
+# one decoder, pictures that grow in height alone, then narrower and higher still, then small again
+fn t_av1_grow(): i64 {
+    test_group("AV1: one decoder, pictures that grow in height alone");
+    var some = AV1ENC_DECIDE_YMODE | AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_LOOP_FILTER | AV1ENC_DECIDE_CDEF
+    | AV1ENC_DECIDE_LOOP_RESTORATION;
+    Gd_Dec = av1_decoder_new(0);
+    var i = 0;
+    while (i < 7) {
+        var w = 64;
+        var h = 16 << i;                   # 16, 32, 64, 128 rows
+        if (i == 4) { w = 24; h = 264; }
+        if (i == 5) { w = 264; h = 24; }
+        if (i == 6) { h = 16; }
+        gd_av1_enc(w, h, 3, 1, 1, 8, AV1ENC_BLOCK_16X16, 0, 120, some, GD_MOVE, 3, 0, "three pictures");
+        i = i + 1;
+    }
+    Gd_Dec = 0;
+    return 0;
+}
+fn t_av1_enc(): i64 {
+    test_group("AV1: encoded, and decoded again");
+    var all = (AV1ENC_DECIDE_GM * 2) - 1;
+    var filters = AV1ENC_DECIDE_LOOP_FILTER | AV1ENC_DECIDE_CDEF | AV1ENC_DECIDE_LOOP_RESTORATION
+    | AV1ENC_DECIDE_WIENER;
+    var pairs = AV1ENC_DECIDE_MOTION | AV1ENC_DECIDE_REFS | AV1ENC_DECIDE_COMPOUND | AV1ENC_DECIDE_COMPOUND_TYPE
+    | AV1ENC_DECIDE_FILTER | AV1ENC_DECIDE_MOTION_MODE | AV1ENC_DECIDE_WARP_REFINE;
+    gd_av1_enc(64, 48, 3, 1, 1, 8, AV1ENC_BLOCK_8X8, 0, 110, all, GD_MOVE, 3, 0, "every decision, 4:2:0");
+    gd_av1_enc(72, 40, 3, 0, 0, 10, AV1ENC_BLOCK_8X8, 0, 60, all, GD_MOVE, 2, 0, "...4:4:4, 10 bits");
+    gd_av1_enc(34, 70, 1, 1, 1, 12, AV1ENC_BLOCK_8X8, 0, 90, all, GD_MOVE, 2, 0, "...monochrome, 12 bits");
+    # (past what the 32 cells a row of contexts is padded with would hide of columns taken for rows)
+    gd_av1_enc(16, 280, 3, 1, 1, 8, AV1ENC_BLOCK_8X8, 0, 200, all, GD_MOVE, 2, 0, "...far higher than wide");
+    gd_av1_enc(280, 16, 3, 1, 1, 8, AV1ENC_BLOCK_8X8, 0, 200, all, GD_MOVE, 2, 0, "...far wider than high");
+    gd_av1_enc(136, 72, 3, 1, 1, 8, AV1ENC_BLOCK_16X16, 1, 120, all, GD_MOVE, 2, 0, "...128 x 128 superblocks");
+    gd_av1_enc(96, 64, 3, 1, 1, 8, AV1ENC_BLOCK_8X8, 0, 80, all, GD_BLOCKS, 2, 0, "...few colours, repeating");
+    gd_av1_enc(64, 136, 3, 1, 1, 8, AV1ENC_BLOCK_8X8, 0, 80, all, GD_SCREEN, 1, 0, "...one picture copied into itself");
+    gd_av1_enc(64, 64, 3, 0, 0, 12, AV1ENC_BLOCK_64X64, 0, 60, all, GD_SCREEN, 2, 0, "...one block, 4:4:4, 12 bits");
+    gd_av1_enc(256, 128, 3, 1, 1, 8, AV1ENC_BLOCK_128X128, 1, 120, pairs, GD_MOVE, 3, 0, "pairs, 128 x 128 blocks");
+    gd_av1_enc(264, 264, 3, 1, 1, 8, AV1ENC_BLOCK_64X64, 0, 150, filters, GD_MOVE, 1, 0, "the filters, 25 superblocks");
+    gd_av1_enc(66, 66, 3, 1, 0, 8, AV1ENC_BLOCK_8X8, 0, 0, 0, GD_NOISE, 2, 0, "lossless noise, 4:2:2: long units");
+    gd_av1_enc(64, 64, 3, 0, 0, 8, AV1ENC_BLOCK_64X64, 0, 0, 0, GD_NOISE, 2, 0, "...4:4:4, one block of 4x4s");
+    gd_av1_enc(64, 64, 3, 1, 1, 8, AV1ENC_BLOCK_16X16, 0, 100, 31 | 32 | 64, GD_MOVE, 5, 90000, "CBR");
+    return 0;
+}
+
+# ================================================================
+# What is sized from a length
+# ================================================================
+fn t_lengths(): i64 {
+    test_group("buffers sized from a length");
+    var b0 = Dr_Guard_Num;
+    gd_start();
+    var src = dr_alloc(4096);
+    var out = 0;
+    var n = 0;
+    var i = 0;
+    var ok = 0;
+    # emulation prevention (7.4.1): of zeros alone, a 0x03 after every two
+    while (i <= 300) {
+        h264_epb_insert(src, i, &out, &n);
+        var extra = i / 2;   # one after every two zeros, the last pair's at the very end
+        ok = ok + (n == (i + extra));
+        gd_look();
+        i = i + 1;
+    }
+    assert_eq(ok, 301, "zeros, 0 to 300 of them, with their emulation prevention");
+    # and back: an extracted payload is as long as its NAL unit when there is nothing to drop
+    dr_fill(src, 0x11, 4096);
+    h264_rbsp_extract(src, 255, &out, &n);
+    assert_eq(n, 255, "H.264: nothing to drop");
+    h265_rbsp_extract(src, 255, &out, &n);
+    assert_eq(n, 255, "H.265: nothing to drop");
+    h264_annexb_wrap(3, 7, src, 60, 1, &out, &n);
+    assert_eq(n, 65, "a unit with its start code");
+    gd_whole(b0, "...nothing written past a block");
+
+    # the writers that grow, past several of their buffers, a byte or a few bits at a time
+    b0 = Dr_Guard_Num;
+    var w = dr_bw_init(16);
+    i = 0;
+    while (i < 1000) {
+        dr_bw_put_bits(w, i, 1 + (i % 57));
+        if ((i % 8) == 0) { gd_look(); }
+        i = i + 1;
+    }
+    dr_bw_flush(w);
+    var iv = dr_ivf_writer_init(DR_FOURCC_AV01, 64, 48, 1, 30);
+    i = 0;
+    while (i < 80) { dr_ivf_write_frame(iv, src, i * 3, i); gd_look(); i = i + 1; }
+    dr_ivf_writer_finish(iv, &n);
+    var vb = vbool_enc_init(16);
+    var sy = av1_sym_enc_init(64, 1);
+    av1_sym_enc_log_start(sy, 64);
+    i = 0;
+    while (i < 1000) {
+        vbool_enc_literal(vb, i, 8);
+        av1_sym_encode_literal(sy, i & 255, 8);
+        if ((i % 8) == 0) { gd_look(); }
+        i = i + 1;
+    }
+    vbool_enc_flush(vb);
+    av1_sym_enc_finish(sy, &n);
+    gd_whole(b0, "the writers");
+
+    # frames of odd sizes in every format, written to their last allocated sample, the border's; the clone of one
+    b0 = Dr_Guard_Num;
+    var e = 0;
+    var k = 0;
+    while (k < 16) {
+        var bo = (k >> 3) * 4;
+        var f = dr_frame_new_ext(33 - (k & 1), 35, 33 + (k & 1), 35 + ((k >> 1) & 1), 1 + (2 * (k > 0)), k & 1,
+          (k >> 2) & 1, 10, bo, &e);
+        var p = 0;
+        while (p < dr_frame_num_planes(f)) {
+            var y = 0 - bo;
+            while (y < (dr_frame_plane_alloc_h(f, p) + bo)) {
+                var x = 0 - bo;
+                while (x < (dr_frame_plane_alloc_w(f, p) + bo)) { dr_frame_set(f, p, x, y, 1); x = x + 1; }
+                y = y + 1;
+            }
+            p = p + 1;
+        }
+        dr_frame_clone(f, &e);
+        k = k + 1;
+    }
+    gd_whole(b0, "frames of odd sizes, written to their last sample");
+    # a pool of 70 frames held at once: its list of them grows from 16 to 32, 64 and 128
+    b0 = Dr_Guard_Num;
+    var pool = dr_frame_pool_new();
+    dr_frame_pool_use(pool);
+    k = 0;
+    while (k < 70) { dr_frame_new(16, 16, 1, 0, 0, 8, 0, &e); k = k + 1; }
+    dr_frame_pool_use(0);
+    assert_eq(dr_frame_pool_in_use(pool), 70, "70 pooled frames held");
+    return gd_whole(b0, "...nothing written past a block");
+}
+
+fn main(): i64 {
+    alloc_init();
+    t_mode();
+    dr_alloc_set_guard(1);
+    dr_alloc_set_poison(1);
+    t_h264_seeds();
+    t_h264_crafted();
+    t_h264_enc();
+    t_h264_grow();
+    t_av1_seeds();
+    t_av1_grow();
+    t_av1_enc();
+    t_lengths();
+    t_av1_twice();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

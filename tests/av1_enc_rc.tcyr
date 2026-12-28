@@ -1151,7 +1151,7 @@ fn test_rc_vbr_length() {
     assert_eq(load64(load64(e + AV1E_RCS) + DRRC_LEFT), 96, "...which keeps the caller's count: 96 left");
     e = av1_encoder_new(120, AV1ENC_BLOCK_16X16, 0, 0, &err);
     assert(av1_encoder_encode_ivf(e, Rct_Srcs, 4, &len, 0, &err) != 0, "...and through a FIXED encoder");
-    assert_eq(load64(load64(e + AV1E_RCS) + DRRC_LEFT), 0, "...which tells its controller nothing (none counts down)");
+    assert_eq(load64(load64(e + AV1E_RCS) + DRRC_LEFT), 0, "...which tells its controller nothing");
     var q = 7;
     var b = 7;
     assert_eq(av1_encoder_rc_trial(0, &q, &b), DR_ERR_BOUNDS, "rc_trial: no encoder");
@@ -1420,6 +1420,168 @@ fn test_rc_refused_keeps() {
     assert_eq(err, DR_ERR_OOM, "...OOM");
     rct_recodes_same(e, n, q, b, "...the attempts as they were");
 }
+# THE FILE'S CLOCK (0.9.8, CORE-1): picture k is at pts k, in units of the header's timebase, which was written upside
+# down: 30 / 1, a picture every 30 seconds. It is 1 / 30, or the controller's frame rate once it has a target; bytes 16
+# to 19 hold the rate and 20 to 23 the scale (src/ivf.cyr), checked as bytes too, for a reader's swap would hide the
+# writer's.
+fn rct_clock(buf, len, num, den, what): i64 {
+    var err = 0;
+    assert(buf != 0, what);
+    if (buf == 0) { return 0; }
+    var r = dr_ivf_reader_init(buf, len, &err);
+    assert_eq(dr_ivf_hdr_tb_num(dr_ivf_reader_hdr(r)), num, "...the timebase's numerator");
+    assert_eq(dr_ivf_hdr_tb_den(dr_ivf_reader_hdr(r)), den, "...and denominator");
+    assert_eq(dr_rd_le32(buf + 16), den, "...the rate at bytes 16 to 19");
+    assert_eq(dr_rd_le32(buf + 20), num, "...the scale at 20 to 23");
+    var p = 0;
+    var n = 0;
+    var pts = 0;
+    var k = 0;
+    while (dr_ivf_next_frame(r, &p, &n, &pts) == DR_OK) {
+        if (pts != k) { assert_eq(pts, k, "...picture k at pts k"); }
+        k = k + 1;
+    }
+    return k;
+}
+fn test_rc_ivf_clock() {
+    rct_seq(32, 16, 3, 1, 1, 8, 2);
+    var err = 0;
+    var n = 0;
+    var rec = 0;
+    var b = av1_encode_ivf(Rct_Srcs, 2, 100, AV1ENC_BLOCK_16X16, 0, 0, &n, 0, &err);
+    assert_eq(rct_clock(b, n, 1, 30, "av1_encode_ivf: 30 pictures a second"), 2, "...two pictures");
+    b = av1_encode_keyframe_ivf(load64(Rct_Srcs), 100, AV1ENC_BLOCK_16X16, 0, 0, &n, &rec, &err);
+    assert_eq(rct_clock(b, n, 1, 30, "av1_encode_keyframe_ivf: the same"), 1, "...one picture");
+    var e = av1_encoder_new(100, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    assert_eq(av1_encoder_set_bitrate(e, 100000, 60, 1), DR_OK, "a target at 60 pictures a second");
+    b = av1_encoder_encode_ivf(e, Rct_Srcs, 2, &n, 0, &err);
+    rct_clock(b, n, 1, 60, "...the file's rate, at a qindex of the caller's too");
+    e = av1_encoder_new(100, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    av1_encoder_set_bitrate(e, 100000, 30000, 1001);
+    av1_encoder_set_rc(e, AV1ENC_RC_VBR);
+    b = av1_encoder_encode_ivf(e, Rct_Srcs, 2, &n, 0, &err);
+    rct_clock(b, n, 1001, 30000, "30000 / 1001 through the controller");
+}
+
+# A CLIP STANDS ALONE (0.9.8, CORE-2). av1_encoder_encode_ivf codes a file a decoder opens whatever its encoder coded
+# before: its first picture is a key frame with the sequence header in front, for a second clip as for a clip coded
+# again after memory ran out part way through one. Until then such a retry gave DR_OK and a file that began at an inter
+# frame, planned over the pictures the failed call had left. The three places an allocation fails after pictures were
+# coded with nothing latched: the copy of a reconstruction, the file's growth, the next picture's frame header.
+enum RctClip { RCT_CLN = 4; }   # pictures a clip here holds
+# 1 when the file is RCT_CLN pictures, a key frame of a sequence first, each decoding to recs' reconstruction
+fn rct_clip_ok(buf, len, recs): i64 {
+    var err = 0;
+    if (buf == 0) { return 0; }
+    var r = dr_ivf_reader_init(buf, len, &err);
+    var dec = av1_decoder_new(0);
+    var p = 0;
+    var n = 0;
+    var pts = 0;
+    var k = 0;
+    while (dr_ivf_next_frame(r, &p, &n, &pts) == DR_OK) {
+        if ((k == 0) && (rct_seq_first(p, n) == 0)) { return 0; }
+        var f = av1_decoder_decode(dec, p, n, &err);
+        if ((f == 0) || (rct_same(f, load64(recs + (k * 8))) == 0)) { return 0; }
+        k = k + 1;
+    }
+    return k == RCT_CLN;
+}
+# a VBR encoder that decides nothing, told left pictures are to come
+fn rct_clip_enc(left): i64 {
+    var err = 0;
+    var e = av1_encoder_new(60, AV1ENC_BLOCK_8X8, 0, 0, &err);
+    av1_encoder_set_bitrate(e, 200000, 30, 1);
+    av1_encoder_set_rc(e, AV1ENC_RC_VBR);
+    av1_encoder_set_frames_left(e, left);
+    return e;
+}
+fn rct_left(e): i64 { return load64(load64(e + AV1E_RCS) + DRRC_LEFT); }
+# the allocations av1_encoder_encode_ivf makes, up to and with the one named: 0 the copy of the third picture, 1 the
+# growth of the file, 2 the third picture's frame header. Counted over the same calls made one by one, all but the
+# frame header's, the first of its call.
+fn rct_clip_at(which): i64 {
+    var err = 0;
+    var e = rct_clip_enc(RCT_CLN);
+    dr_alloc_fail_at(0);
+    var w = dr_ivf_writer_init(DR_FOURCC_AV01, 32, 32, 1, 30);
+    var k = 0;
+    while (k < RCT_CLN) {
+        var len = 0;
+        var rec = 0;
+        if ((which == 2) && (k == 2)) { return dr_alloc_count() + 1; }
+        var tu = av1_encoder_encode(e, load64(Rct_Srcs + (k * 8)), &len, &rec, &err);
+        if ((which == 0) && (k == 2)) { return dr_alloc_count() + 1; }
+        dr_frame_clone(rec, &err);
+        var was = dr_alloc_count();
+        dr_ivf_write_frame(w, tu, len, k);
+        if ((which == 1) && (dr_alloc_count() != was)) { return dr_alloc_count(); }
+        k = k + 1;
+    }
+    return 0;
+}
+fn test_rc_ivf_alone() {
+    rct_seq(32, 32, 3, 1, 1, 8, RCT_CLN);
+    var recs = dr_alloc(RCT_CLN * 8);   # RCT_CLN DrFrame pointers
+    var err = 0;
+    var n = 0;
+    var e = rct_clip_enc(0);
+    var b = av1_encoder_encode_ivf(e, Rct_Srcs, RCT_CLN, &n, recs, &err);
+    assert(rct_clip_ok(b, n, recs), "a clip: a key frame first, each picture its reconstruction");
+    b = av1_encoder_encode_ivf(e, Rct_Srcs, RCT_CLN, &n, recs, &err);
+    assert(rct_clip_ok(b, n, recs), "a second clip through the same encoder: as much");
+    assert_eq(av1_encoder_count(e), 2 * RCT_CLN, "...eight pictures coded");
+    # refused before its first picture is coded, a clip leaves no key frame asked for and no length told
+    dr_alloc_fail_at(3);   # the writer's two, then the frame header's first
+    b = av1_encoder_encode_ivf(e, Rct_Srcs, RCT_CLN, &n, recs, &err);
+    dr_alloc_fail_at(0);
+    assert_eq(err, DR_ERR_OOM, "a third clip, out of memory at its first picture");
+    assert_eq(load64(e + AV1E_ERR), DR_OK, "...not latched");
+    assert_eq(av1_encoder_count(e), 2 * RCT_CLN, "...nothing coded");
+    assert_eq(rct_left(e), 0, "...the controller not told a length");
+    assert_eq(rct_enc(e, 0), DR_OK, "a picture after it");
+    assert_eq(av1_encoder_last_key(e), 0, "...an inter frame: no key frame was left asked for");
+    av1_encoder_force_key(e);
+    dr_alloc_fail_at(3);
+    av1_encoder_encode_ivf(e, Rct_Srcs, RCT_CLN, &n, recs, &err);
+    dr_alloc_fail_at(0);
+    rct_enc(e, 1);
+    assert_eq(av1_encoder_last_key(e), 1, "...and one the caller asked for is still");
+    var which = 0;
+    while (which < 3) {
+        var at = rct_clip_at(which);
+        assert(at > 0, "an allocation after pictures were coded");
+        var left = 0;
+        while (left <= 100) {   # untold, and told 100 pictures are to come
+            e = rct_clip_enc(left);
+            dr_alloc_fail_at(at);
+            b = av1_encoder_encode_ivf(e, Rct_Srcs, RCT_CLN, &n, recs, &err);
+            dr_alloc_fail_at(0);
+            assert_eq(b, 0, "...failing: no file");
+            assert_eq(err, DR_ERR_OOM, "...OOM");
+            assert_eq(n, 0, "...length 0");
+            assert_eq(load64(e + AV1E_ERR), DR_OK, "...not latched");
+            assert_gt(av1_encoder_count(e), 0, "...pictures coded, and lost");
+            assert_eq(rct_left(e), left, "...as many to come as before the call");
+            b = av1_encoder_encode_ivf(e, Rct_Srcs, RCT_CLN, &n, recs, &err);
+            assert(rct_clip_ok(b, n, recs), "...the same call again: a clip a decoder opens");
+            left = left + 100;
+        }
+        which = which + 1;
+    }
+    # a first picture no frame header can be made for (5000 samples wide is two tiles): refused, not latched, and the
+    # controller not left told the clip's length (0.8.12's repair, which no test held: CORE-8)
+    var wide = dr_frame_new(5000, 16, 3, 1, 1, 8, 0, &err);
+    var srcs = dr_alloc(3 * 8);   # 3 DrFrame pointers
+    var k = 0;
+    while (k < 3) { store64(srcs + (k * 8), wide); k = k + 1; }
+    e = rct_clip_enc(0);
+    assert_eq(av1_encoder_encode_ivf(e, srcs, 3, &n, 0, &err), 0, "a clip 5000 samples wide: refused");
+    assert_eq(err, DR_ERR_UNSUPPORTED, "...UNSUPPORTED");
+    assert_eq(load64(e + AV1E_ERR), DR_OK, "...not latched");
+    assert_eq(rct_left(e), 0, "...the controller not told a length");
+}
+
 # av1_encoder_encode_ivf tells a controller not told the clip's length its count (bite 3). When its first picture is
 # refused (a 4:4:0 picture: no AV1 format), nothing was coded, and the controller is not left told either: the
 # encoder codes the next clip byte for byte as one that never saw the refusal
@@ -1675,6 +1837,28 @@ fn test_rc_fresh() {
     assert_eq(dr_rc_fullness(r), 50000, "CBR again: its buffer as it starts");
 }
 
+# NO ENCODER (0.9.8, CORE-4): every call answers a 0 for the handle, DR_ERR_BOUNDS from one that returns a code and 0
+# from any other; av1_encoder_count and av1_encoder_rc_on read address 0 before
+fn test_rc_no_encoder() {
+    var err = 0;
+    var n = 0;
+    var rec = 0;
+    var c = 1;
+    assert_eq(av1_encoder_count(0), 0, "no encoder: count");
+    assert_eq(av1_encoder_rc_on(0), 0, "...rc_on");
+    assert_eq(av1_encoder_refs(0), 0, "...refs");
+    assert_eq(av1_encoder_dpb(0), 0, "...dpb");
+    assert_eq(av1_encoder_rc_recodes(0), 0, "...rc_recodes");
+    assert_eq(av1_encoder_last_key(0), 0, "...last_key");
+    assert_eq(av1_encoder_last_ibc(0), 0, "...last_ibc");
+    assert_eq(av1_encoder_intra_cells(0, &c), 0, "...intra_cells");
+    assert_eq(c, 0, "...of none");
+    assert_eq(av1_encoder_force_key(0), DR_ERR_BOUNDS, "...force_key");
+    assert_eq(av1_encoder_set_key_interval(0, 5), DR_ERR_BOUNDS, "...set_key_interval");
+    assert_eq(av1_encoder_encode(0, load64(Rct_Srcs), &n, &rec, &err), 0, "...encode");
+    assert_eq(err, DR_ERR_BOUNDS, "...and why");
+}
+
 fn main() {
     alloc_init();
     # an encoder's output and working memory die at its next call (0.8.10): a pointer kept past it reads 0xA5
@@ -1702,6 +1886,7 @@ fn main() {
     test_group("the setters' refusals, the default byte for byte, av1_encoder_encode_ivf");
     test_rc_refusals();
     test_rc_default();
+    test_rc_no_encoder();
     test_group("bite 3, the fixed point: scripts/refs/rc_ref.py's known answers");
     test_rc_exp2_factors();
     test_rc_fixed_points();
@@ -1732,6 +1917,9 @@ fn main() {
     test_group("0.8.12 P(-1): a refused picture leaves the last one's recodes; a refused clip leaves no length told");
     test_rc_refused_keeps();
     test_rc_ivf_refused();
+    test_group("0.9.8: a clip's file: its clock, and a file of its own whatever its encoder coded before");
+    test_rc_ivf_clock();
+    test_rc_ivf_alone();
     test_group("0.8.12 P(-1): the budget stays representable: at most 2^40 bits a picture, OFF within 2^60");
     test_rc_budget_bounds();
     test_group("0.8.12 P(-1): the memory bound with the 0.8.10 decisions, CBR and a key frame interval");

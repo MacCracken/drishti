@@ -14,7 +14,8 @@
 #   * the writers that grow (bits, IVF, the boolean coder, AV1's symbol coder), written to inside such scopes: every
 #     byte read back is the one written;
 #   * an instance or a writer made inside a scope is that scope's: it takes nothing from the global heap, also when it
-#     is called after the scope has closed.
+#     is called after the scope has closed;
+#   * an encoder made there reads nothing of what the memory held before.
 # KNOWN ANSWERS. The AV1 digests are of aomdec's output (aomdec --rawvideo) for the same stream, the H.264 ones those of
 # tests/h264/seeds/seeds.tsv (two decoders agreed), all over the samples in stream order, d = (d * 31 + sample + n) mod
 # 2^31. The encoders' digests are of the bytes 0.9.5 wrote, built by cyrius 6.7.18.
@@ -506,6 +507,36 @@ fn t_sixteen(): i64 {
     assert_eq(alloc_pop(), 0 - 1, "and there is no other");
     return 0;
 }
+# An encoder answers for no picture before its first one, in memory a caller has used before as in fresh memory (0.9.8,
+# CORE-3: what its constructor left unset, the intra block copy's record and after, was read as it lay).
+fn t_unused(): i64 {
+    test_group("an encoder made where the memory was another's, asked before its first picture");
+    hp_open();
+    hp_close();   # every byte of the scope's memory 0xA5
+    assert_eq(hp_open(), 0, "a scope opens over it");
+    var err = 0;
+    var e = av1_encoder_new(100, AV1ENC_BLOCK_16X16, 0, 0, &err);
+    assert(e != 0, "an encoder");
+    var q = 1;
+    var nb = 1;
+    var ns = 1;
+    var ib = 1;
+    var is = 1;
+    assert_eq(av1_encoder_last_ibc(e), 0, "no key frame with intra block copy");
+    assert_eq(av1_encoder_ibc_trial(e, &q, &nb, &ns, &ib, &is), 0, "no trial of it");
+    assert_eq(q | nb | ns | ib | is, 0, "...and zeros for its figures");
+    assert_eq(av1_encoder_cut_trial(e, &q, &nb, &ns, &ib, &is), 0, "no scene cut's");
+    assert_eq(av1_encoder_intra_cells(e, &q), 0, "no cells coded intra");
+    assert_eq(q, 0, "...of none");
+    assert_eq(av1_encoder_last_key(e) | av1_encoder_count(e), 0, "no key frame, no picture");
+    assert_eq(av1_encoder_rc_recodes(e), 0, "nothing coded again");
+    var k = AV1E_IBC;
+    var bad = 0;
+    while (k < AV1E_SIZE) { bad = bad | load64(e + k); k = k + 8; }
+    assert_eq(bad, 0, "nothing of what was there before");
+    hp_close();
+    return 0;
+}
 fn t_reset(): i64 {
     test_group("after alloc_reset");
     alloc_reset();
@@ -525,6 +556,7 @@ fn main() {
     t_nested();
     t_writers();
     t_sixteen();
+    t_unused();
     t_reset();
     return assert_summary();
 }

@@ -29,7 +29,7 @@
 enum DrErrCode {
     DR_OK                = 0;   # no error
     DR_ERR_TRUNCATED     = 1;   # input ends before a field/payload completes
-    DR_ERR_BOUNDS        = 2;   # out-of-bounds read/seek, bad offset, misalignment
+    DR_ERR_BOUNDS        = 2;   # a bad argument (a null handle among them), or a value out of its range
     DR_ERR_FORBIDDEN_BIT = 3;   # forbidden/reserved bit set (e.g. H.264 7.4.1 forbidden_zero_bit)
     DR_ERR_BAD_LEB128    = 4;   # leb128 >8 bytes or value >32 bits (AV1 spec 4.10.5 conformance)
     DR_ERR_BAD_VLC       = 5;   # malformed variable-length code (uvlc / exp-Golomb overflow)
@@ -47,7 +47,7 @@ enum DrErrCode {
 enum DrSniffKind {
     DR_SNIFF_UNKNOWN = 0;   # neither IVF nor Annex-B
     DR_SNIFF_IVF     = 1;   # IVF container ("DKIF" magic)
-    DR_SNIFF_ANNEXB  = 2;   # raw Annex-B byte stream (00 00 01 / 00 00 00 01)
+    DR_SNIFF_ANNEXB  = 2;   # raw Annex-B byte stream (two zero bytes or more, then 01)
 }
 
 # ================================================================
@@ -114,6 +114,7 @@ var Dr_Alloc_Calls = 0;       # allocations asked for since the last dr_alloc_fa
 var Dr_Alloc_Arena = 0;       # the scope's DrArena (0 = no scope: the global allocator)
 var Dr_Alloc_Persist = 0;     # > 0: inside dr_persist_begin / end, dr_alloc bypasses the arena
 var Dr_Alloc_Poison = 0;      # 1: dr_arena_reset fills what it frees with 0xA5 first (a stale pointer reads garbage)
+var Dr_Alloc_Guard = 0;       # 1: every block is followed by a red zone (THE GUARD, below)
 var Dr_Alloc_Global = 0;      # bytes taken from the stdlib's heaps: an arena's chunks whole, all else block by block
 var Dr_Process_Ptr = 0;       # the next free byte of the process's chunk (dr_alloc_process), and its end
 var Dr_Process_End = 0;
@@ -207,6 +208,7 @@ fn dr_copy(dst, src, n): i64 {
 }
 # alloc(), counted
 fn dr_alloc_global(size): i64 {
+    if (Dr_Alloc_Guard != 0) { return dr_guard_block(DR_GUARD_HEAP, 0, size); }
     var p = alloc(size);
     if (p != 0) { Dr_Alloc_Global = Dr_Alloc_Global + ((size + 7) & (0 - 8)); }
     return p;
@@ -274,6 +276,7 @@ fn dr_alloc_keep(size): i64 {
 # trace's text) is a block of its own.
 fn dr_alloc_serve_process(size): i64 {
     if ((size <= 0) || (size > DR_ALLOC_MAX)) { return 0; }
+    if (Dr_Alloc_Guard != 0) { return dr_guard_block(DR_GUARD_PROCESS, 0, size); }
     var sz = (size + 7) & (0 - 8);
     var p = 0;
     if (sz >= DR_PROCESS_CHUNK) {
@@ -310,6 +313,225 @@ fn dr_alloc_scope(a): i64 {
 }
 fn dr_alloc_set_poison(on): i64 { Dr_Alloc_Poison = on; return 0; }
 fn dr_alloc_global_bytes(): i64 { return Dr_Alloc_Global; }
+
+# ================================================================
+# THE GUARD (0.9.8) — a test mode, beside dr_alloc_set_poison, for a block made too small. A write past its end lands
+# in whatever the allocator handed out next: nothing faults, and a suite sees it only when that block's content comes
+# out in an answer (four planted overruns passed every suite, the fuzzer and the gate sections run on them). With
+# dr_alloc_set_guard(1) every block drishti takes from then on, an arena's, a kept one or the process's, is followed by
+# a RED ZONE of DR_GUARD_BYTE, from the byte after the last one asked for. dr_alloc_guard_check(&size) looks at every
+# zone and answers with the number of the first block written past, its size at &size (blocks are numbered from 1 as
+# they are taken; the lowest of those found so far), or 0.
+#
+# THE ZONE IS AS WIDE AS AN EIGHTH OF ITS BLOCK, from DR_GUARD_MIN to DR_GUARD_MAX bytes: a write that strides over a
+# plane or a grid by its rows lands inside it when the block holds eight rows or more, where a word or two after the
+# block would be stepped over (docs/guides/verification.md, "A canary must span the blast radius").
+#
+# WHEN A BLOCK DIES ITS ZONE IS CHECKED: an arena's blocks at the reset or release that ends them, a pooled frame's
+# planes when the pool poisons or reuses them (dr_guard_refit, src/frame.cyr). A pooled frame laid out for a smaller
+# picture than its planes can hold has its zones moved up to that picture's last byte.
+#
+# WHAT IT DOES NOT SEE: a read past a block, unless what it reads there changes an answer (a zone reads
+# DR_GUARD_BYTE where fresh memory read 0); a write that jumps the zone; a write before a block, unless into the zone
+# of the one before; the unused end of a kept buffer grown for a larger picture; a buffer on the stack or in a module
+# global. Blocks taken before the mode went on have no zone.
+#
+# Turning the mode on or off forgets every zone. So must a test whose caller takes memory back from under drishti
+# (alloc_reset, a caller's scope), or the zones there are read as the caller left them. Off, an allocation costs one
+# load and test and takes what it always took; on, dr_alloc_global_bytes counts the zones too.
+# ================================================================
+enum DrGuardConst {
+    DR_GUARD_MIN  = 256;       # a zone's bytes at least, past the block's rounding to words
+    DR_GUARD_MAX  = 65536;     # ...and at most
+    DR_GUARD_BYTE = 0xDB;      # neither the poison (0xA5) nor a value the codecs fill with; as a pointer it faults
+    DR_GUARD_HEAP    = 0;      # where a block comes from: alloc()
+    DR_GUARD_ARENA   = 1;      # a DrArena
+    DR_GUARD_PROCESS = 2;      # the process's own
+    # a guarded block's record, DR_GREC_SIZE bytes; record 0 is none
+    DR_GREC_AT   = 0;     # the block (0: a free record)
+    DR_GREC_ASKED = 8;    # the bytes it was asked for, or was last laid out again for
+    DR_GREC_END  = 16;    # the end of its zone
+    DR_GREC_NUM  = 24;    # its number
+    DR_GREC_PREV = 32;    # the record of the block its arena handed out before it; of a free record, the next free one
+    DR_GREC_SIZE = 40;
+}
+var Dr_Guard_Rec = 0;       # the records (from the freelist heap: a caller's scope does not take them)
+var Dr_Guard_RecCap = 0;    # records there is room for
+var Dr_Guard_RecN = 1;      # records used so far, free ones among them
+var Dr_Guard_RecFree = 0;   # the first free record
+var Dr_Guard_Ar = 0;        # { arena, the record of its newest block }, 16 bytes an arena seen
+var Dr_Guard_ArCap = 0;
+var Dr_Guard_ArN = 0;
+var Dr_Guard_ArLast = 0;    # the one found last: a run of allocations is most often one arena's
+var Dr_Guard_Hint[256];     # 256 u64: by a block's address, the record dr_guard_refit last found it in
+var Dr_Guard_Num = 0;       # blocks guarded since the mode went on
+var Dr_Guard_Bad = 0;       # the number of the first block found written past, 0 none
+var Dr_Guard_BadSize = 0;   # ...and the bytes it was asked for
+fn dr_alloc_set_guard(on): i64 {
+    Dr_Alloc_Guard = on != 0;
+    Dr_Guard_RecN = 1;
+    Dr_Guard_RecFree = 0;
+    Dr_Guard_ArN = 0;
+    Dr_Guard_Num = 0;
+    Dr_Guard_Bad = 0;
+    Dr_Guard_BadSize = 0;
+    return 0;
+}
+fn dr_alloc_guard_check(out_size): i64 {
+    var i = 1;
+    while (i < Dr_Guard_RecN) {
+        var r = Dr_Guard_Rec + (i * DR_GREC_SIZE);
+        if (load64(r) != 0) { dr_guard_look(r); }
+        i = i + 1;
+    }
+    store64(out_size, Dr_Guard_BadSize);
+    return Dr_Guard_Bad;
+}
+# the bytes a block of size takes with its zone
+fn dr_guard_span(size): i64 {
+    var sz = (size + 7) & (0 - 8);
+    var z = (sz >> 3) & (0 - 8);
+    if (z < DR_GUARD_MIN) { z = DR_GUARD_MIN; }
+    if (z > DR_GUARD_MAX) { z = DR_GUARD_MAX; }
+    return sz + z;
+}
+# a table of n entries of `each` bytes made to hold one more (its address at p, its capacity at p_cap): 1, or 0 when
+# there is no memory
+fn dr_guard_room(p, p_cap, n, each): i64 {
+    if (n < load64(p_cap)) { return 1; }
+    var cap = (load64(p_cap) * 2) + 64;
+    var t = fl_alloc(cap * each);
+    if (t == 0) { return 0; }
+    if (load64(p) != 0) {
+        dr_copy(t, load64(p), n * each);
+        fl_free(load64(p));
+    }
+    store64(p, t);
+    store64(p_cap, cap);
+    return 1;
+}
+# arena a's word for the record of its newest block; 0 when there is no memory for one
+fn dr_guard_newest(a): i64 {
+    if (Dr_Guard_ArLast < Dr_Guard_ArN) {
+        if (load64(Dr_Guard_Ar + (Dr_Guard_ArLast * 16)) == a) { return Dr_Guard_Ar + (Dr_Guard_ArLast * 16) + 8; }
+    }
+    var i = 0;
+    while ((i < Dr_Guard_ArN) && (load64(Dr_Guard_Ar + (i * 16)) != a)) { i = i + 1; }
+    if (i == Dr_Guard_ArN) {
+        if (dr_guard_room(&Dr_Guard_Ar, &Dr_Guard_ArCap, i, 16) == 0) { return 0; }
+        store64(Dr_Guard_Ar + (i * 16), a);
+        store64(Dr_Guard_Ar + (i * 16) + 8, 0);
+        Dr_Guard_ArN = i + 1;
+    }
+    Dr_Guard_ArLast = i;
+    return Dr_Guard_Ar + (i * 16) + 8;
+}
+# the zone from `from` (any byte) to the word boundary end: laid, or 1 when it is whole
+fn dr_guard_lay(from, end): i64 {
+    while ((from & 7) != 0) { store8(from, DR_GUARD_BYTE); from = from + 1; }
+    return dr_fill(from, DR_GUARD_BYTE, end - from);
+}
+fn dr_guard_whole(from, end): i64 {
+    while ((from & 7) != 0) {
+        if (load8(from) != DR_GUARD_BYTE) { return 0; }
+        from = from + 1;
+    }
+    var w = DR_GUARD_BYTE * 0x0101010101010101;
+    while ((from + 64) <= end) {
+        if ((load64(from) != w) || (load64(from + 8) != w) || (load64(from + 16) != w) || (load64(from + 24) != w)
+          || (load64(from + 32) != w) || (load64(from + 40) != w) || (load64(from + 48) != w)
+          || (load64(from + 56) != w)) {
+            return 0;
+        }
+        from = from + 64;
+    }
+    while (from < end) {
+        if (load64(from) != w) { return 0; }
+        from = from + 8;
+    }
+    return 1;
+}
+# record r's zone looked at
+fn dr_guard_look(r): i64 {
+    if (dr_guard_whole(load64(r) + load64(r + DR_GREC_ASKED), load64(r + DR_GREC_END))) { return 1; }
+    if ((Dr_Guard_Bad == 0) || (load64(r + DR_GREC_NUM) < Dr_Guard_Bad)) {
+        Dr_Guard_Bad = load64(r + DR_GREC_NUM);
+        Dr_Guard_BadSize = load64(r + DR_GREC_ASKED);
+    }
+    return 0;
+}
+# a block of size bytes and its zone, from alloc(), arena a or the process's chunk; 0 as the allocator it is taken
+# from answers 0, and when there is no memory for its record
+fn dr_guard_block(from, a, size): i64 {
+    if ((size <= 0) || (size > DR_ALLOC_MAX)) { return 0; }
+    var newest = 0;
+    if (from == DR_GUARD_ARENA) {
+        newest = dr_guard_newest(a);
+        if (newest == 0) { return 0; }
+    }
+    if (Dr_Guard_RecFree == 0) {
+        if (dr_guard_room(&Dr_Guard_Rec, &Dr_Guard_RecCap, Dr_Guard_RecN, DR_GREC_SIZE) == 0) { return 0; }
+    }
+    var span = dr_guard_span(size);
+    var p = 0;
+    Dr_Alloc_Guard = 0;   # (block and zone are one plain request, and an arena's new chunk takes no zone of its own)
+    if (from == DR_GUARD_HEAP) { p = dr_alloc_global(span); }
+    if (from == DR_GUARD_ARENA) { p = dr_arena_alloc(a, span); }
+    if (from == DR_GUARD_PROCESS) { p = dr_alloc_serve_process(span); }
+    Dr_Alloc_Guard = 1;
+    if (p == 0) { return 0; }
+    var i = Dr_Guard_RecFree;
+    if (i != 0) { Dr_Guard_RecFree = load64(Dr_Guard_Rec + (i * DR_GREC_SIZE) + DR_GREC_PREV); }
+    else { i = Dr_Guard_RecN; Dr_Guard_RecN = i + 1; }
+    Dr_Guard_Num = Dr_Guard_Num + 1;
+    var r = Dr_Guard_Rec + (i * DR_GREC_SIZE);
+    store64(r, p);
+    store64(r + DR_GREC_ASKED, size);
+    store64(r + DR_GREC_END, p + span);
+    store64(r + DR_GREC_NUM, Dr_Guard_Num);
+    store64(r + DR_GREC_PREV, 0);
+    if (newest != 0) {
+        store64(r + DR_GREC_PREV, load64(newest));
+        store64(newest, i);
+    }
+    dr_guard_lay(p + size, p + span);
+    return p;
+}
+# arena a's blocks taken since mark m (0: all of them) are dead: each zone looked at, its record freed. A mark is the
+# end of the newest block's zone when it was made; one made before the mode went on is none's, and all go.
+fn dr_guard_release(a, m): i64 {
+    var newest = dr_guard_newest(a);
+    if (newest == 0) { return 0; }
+    var i = load64(newest);
+    while (i != 0) {
+        var r = Dr_Guard_Rec + (i * DR_GREC_SIZE);
+        if (load64(r + DR_GREC_END) == m) { break; }
+        dr_guard_look(r);
+        var prev = load64(r + DR_GREC_PREV);
+        store64(r, 0);
+        store64(r + DR_GREC_PREV, Dr_Guard_RecFree);
+        Dr_Guard_RecFree = i;
+        i = prev;
+    }
+    store64(newest, i);
+    return 0;
+}
+# the block p, given back and about to serve as one of size bytes, at most what it was made for: its zone looked at,
+# then laid again from its new last byte. A block without a zone is left alone.
+fn dr_guard_refit(p, size): i64 {
+    var hint = &Dr_Guard_Hint + (((p >> 4) & 255) * 8);
+    var i = load64(hint);
+    if ((i == 0) || (i >= Dr_Guard_RecN) || (load64(Dr_Guard_Rec + (i * DR_GREC_SIZE)) != p)) {
+        i = 1;
+        while ((i < Dr_Guard_RecN) && (load64(Dr_Guard_Rec + (i * DR_GREC_SIZE)) != p)) { i = i + 1; }
+        if (i == Dr_Guard_RecN) { return 0; }
+        store64(hint, i);
+    }
+    var r = Dr_Guard_Rec + (i * DR_GREC_SIZE);
+    dr_guard_look(r);
+    store64(r + DR_GREC_ASKED, size);
+    return dr_guard_lay(p + size, load64(r + DR_GREC_END));
+}
 
 # ================================================================
 # DrArena — a chain of chunks taken from the Allocator it was made in, bump-allocated. dr_arena_reset rewinds to the
@@ -376,6 +598,7 @@ fn dr_arena_grow(a, need): i64 {
 }
 fn dr_arena_alloc(a, size): i64 {
     if ((size <= 0) || (size > DR_ALLOC_MAX)) { return 0; }   # refused before the rounding below can wrap
+    if (Dr_Alloc_Guard != 0) { return dr_guard_block(DR_GUARD_ARENA, a, size); }
     var sz = (size + 7) & (0 - 8);
     var p = load64(a + DR_ARENA_PTR);
     if ((p == 0) || (sz > (load64(a + DR_ARENA_END) - p))) {
@@ -395,6 +618,7 @@ fn dr_arena_alloc(a, size): i64 {
 # candidate arena at every candidate.
 fn dr_arena_reset(a): i64 {
     if (a == 0) { return 0; }
+    if (Dr_Alloc_Guard != 0) { dr_guard_release(a, 0); }
     if (Dr_Alloc_Poison != 0) {
         var c = load64(a + DR_ARENA_FIRST);
         var cur = load64(a + DR_ARENA_CUR);
@@ -445,6 +669,7 @@ fn dr_arena_release(a, m): i64 {
         }
     }
     if (found == 0) { return 0; }
+    if (Dr_Alloc_Guard != 0) { dr_guard_release(a, m); }
     if (Dr_Alloc_Poison != 0) {
         if (c == cur) {
             dr_fill(m, 0xA5, ptr - m);
@@ -539,15 +764,16 @@ fn dr_err_detail(e): i64 {
 }
 
 # ================================================================
-# Error name lookup — returns a cstring (never null). Family-band
-# codes fall through to per-band names so an unmapped family code
-# still prints something meaningful.
+# Error name lookup — returns a cstring (never null), and says so to
+# the compiler: println of an ': i64' result prints a number, here an
+# address (0.9.8). Family-band codes fall through to per-band names so
+# an unmapped family code still prints something meaningful.
 # ================================================================
 
-fn dr_err_name(code): i64 {
+fn dr_err_name(code): cstring {
     if (code == DR_OK)                { return "ok"; }
     if (code == DR_ERR_TRUNCATED)     { return "truncated input"; }
-    if (code == DR_ERR_BOUNDS)        { return "out-of-bounds read"; }
+    if (code == DR_ERR_BOUNDS)        { return "bad argument or value out of range"; }
     if (code == DR_ERR_FORBIDDEN_BIT) { return "forbidden bit set"; }
     if (code == DR_ERR_BAD_LEB128)    { return "bad leb128"; }
     if (code == DR_ERR_BAD_VLC)       { return "bad variable-length code"; }
@@ -563,22 +789,14 @@ fn dr_err_name(code): i64 {
     return "unknown error";
 }
 
-# Print an error name to stderr (fd 2).
-fn dr_err_print_name(code): i64 {
-    var name = dr_err_name(code);
-    syscall(1, 2, name, strlen(name));
-    return 0;
-}
-
 # ================================================================
 # dr_sniff — classify a byte buffer as IVF / Annex-B / unknown.
 #
 # IVF:     bytes 0-3 == "DKIF" (needs len >= 4). Full header
 #          validation is dr_ivf_reader_init's job — sniff is cheap.
-# Annex-B: 4-byte start code 00 00 00 01 checked BEFORE the 3-byte
-#          00 00 01 (the 3-byte probe would match the 4-byte prefix
-#          bytes 0-2 = 00 00 00 and misreport). H.264 spec Annex B /
-#          H.265 Annex B byte-stream NAL unit syntax.
+# Annex-B: 00 00 01 with any number of zero bytes in front, the first
+#          of a stream's NAL units (H.264 B.1.1 and H.265 B.2.1: the
+#          leading_zero_8bits and the zero_byte, no part of the unit).
 # Every read is bounds-checked against len; never reads past buf+len.
 # ================================================================
 
@@ -589,16 +807,10 @@ fn dr_sniff(buf, len): i64 {
           && (load8(buf + 2) == 0x49) && (load8(buf + 3) == 0x46)) {
             return DR_SNIFF_IVF;
         }
-        if ((load8(buf) == 0) && (load8(buf + 1) == 0)
-          && (load8(buf + 2) == 0) && (load8(buf + 3) == 1)) {
-            return DR_SNIFF_ANNEXB;
-        }
     }
-    if (len >= 3) {
-        if ((load8(buf) == 0) && (load8(buf + 1) == 0) && (load8(buf + 2) == 1)) {
-            return DR_SNIFF_ANNEXB;
-        }
-    }
+    var z = 0;
+    while ((z < len) && (load8(buf + z) == 0)) { z = z + 1; }
+    if ((z >= 2) && (z < len) && (load8(buf + z) == 1)) { return DR_SNIFF_ANNEXB; }
     return DR_SNIFF_UNKNOWN;
 }
 
