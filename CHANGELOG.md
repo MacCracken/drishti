@@ -2,7 +2,11 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.10.1] - 2026-12-28
+
+**H.265's I slices are read to their last bit.** Every slice segment of every I slice in the 147 conformance streams of
+version 1 is what HM, the reference decoder, reads: each bin of CABAC with the range before and after it, and all that
+the bins come to. No picture is decoded yet. AV1 and H.264 are as they were.
 
 ### Added
 
@@ -16,17 +20,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - What no encoder writes is `H265_ERR_BAD_DATA` (57): a level or QP outside its range, a bit that is to be another, data
   behind a segment's end, a slice that leaves its row of CTBs under wavefronts or its tile (6.3.1), a segment that does
   not follow the one before it.
-- **Two fresh reviews of that** found no conforming slice read wrongly (5,600 streams of one reviewer's own, x265's, the
-  whole suite), no crash and no hang from a stream's bytes, and these, all repaired, each with a test: a stream of growing
-  pictures took memory without bound, 1.74 GB for 2,501 bytes (57 MB now: ADR 0002's rule); a CTU that ends in an error
-  counted as read; data cut short could be called wrong instead; a segment that failed kept a good one behind it out; and
-  a slice that breaks the tiles' rule (6.3.1) was read.
+- **Three fresh reviews of the release** found no conforming slice read wrongly (5,600 streams of one reviewer's own,
+  x265's, the whole suite), no crash and no hang from a stream's bytes, and these, all repaired, each with a test:
+  - a stream of growing pictures took memory without bound, 1.74 GB for 2,501 bytes (57 MB now: ADR 0002's rule), and
+    a failed allocation lost some at every try;
+  - a CTU that ends in an error counted as read; data cut short could be called wrong instead; a segment that failed kept
+    a good one behind it out; a slice that breaks the tiles' rule (6.3.1) was read; a caller's segment of no picture
+    divided by zero;
+  - and evidence with holes: of 402 faults one reviewer planted, 27 that mattered passed the suites, most of them in what
+    must be refused, and the gate passed a driver that said it had refused segments. The suites hold every bit of 32
+    streams turned to what the port says of it now, error and CTUs read; 25 faulty streams have one thing wrong each and
+    nothing else; the gate wants no error from the driver, 400 different random streams, and is itself tested on both.
 - `make conformance-h265` has two sections more: `data`, the above over the 147 streams, and `random`, 400 random streams
-  of small pictures with what those do not have (tiles and wavefronts at once, levels at both ends of 16 bits, and more).
+  of small pictures with what those do not have (tiles and wavefronts at once, a QpY below 0, and more).
 - `scripts/refs/h265_data_ref.py`: a port of 7.3.8, 7.4.9 and 9.3 written from the standard's text, its tables read out of
   it, which reads slice data and, over an encoder (9.3.5), writes it at random. HM confirms it on every I slice of the
   suite, 188 million words, and on every stream it writes. The suites' known answers are its.
-- `tests/h265_data.fcyr` fuzzes the slice data of 203 small whole pictures; `tests/h265.fcyr` reads the I slices of its streams too.
+- `tests/h265_data.fcyr` fuzzes the slice data of 205 small whole pictures; `tests/h265.fcyr` reads the I slices of its streams too.
 
 ## [0.10.0] - 2026-12-28
 

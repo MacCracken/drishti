@@ -14,10 +14,13 @@ include "tests/h265/streams.cyr"
 
 var Streams = 0;
 var Merged = 0;
-var Fullest = 0;      # the most levels a stream's last CTU has
+var Most_Levels = 0;  # the most of each that a stream's last CTU has
+var Most_Cu = 0;
+var Most_Tu = 0;
 var Small = 0;        # streams of one segment and few bytes, copied: what the damage is done to
 var N_Small = 0;
-enum CuConst { SMALL_ROOM = 1024; SMALL_MOST = 32; }
+enum CuConst { SMALL_ROOM = 1024; SMALL_MOST = 32; }   # (each: its bytes' number, its own, and 16 behind that the
+# bytes)
 
 # a CTB's SAO taken from another is that one's
 fn merges_hold(d): i64 {
@@ -41,25 +44,28 @@ fn merges_hold(d): i64 {
     return ok;
 }
 
-fn kat_stream(seed, bins, values): i64 {
+fn kat_stream(number, bins, values): i64 {
     var e = run_stream(0 - 1);
     if ((e != DR_OK) || (run_sum() != values)) {
         assert_eq(e, DR_OK, "a random stream parses");
         assert_eq(run_sum(), values, "and its values are those it was written with");
-        assert_eq(seed, 0 - 1, "(the stream's seed)");
+        assert_eq(number, 0 - 9, "(the stream's number)");
     }
     var d = R_Sd;
     var n = load64(d + H265SD_N);
     if ((load64(d + H265SD_DONE) != n) || (load64(d + H265SD_NEXT) != n) || (merges_hold(d) == 0)) {
-        assert_eq(seed, 0 - 1, "every CTB is read, and merged SAO is its neighbour's (else: the stream's seed)");
+        assert_eq(number, 0 - 9, "every CTB is read, and merged SAO is its neighbour's (else: the stream's number)");
     }
     if ((N_Small < SMALL_MOST) && (R_Len < 220) && (load64(R_Prev + H265SH_FIRST) != 0)) {
         var p = Small + (N_Small * SMALL_ROOM);
         store64(p, R_Len);
-        dr_copy(p + 8, R_Buf, R_Len);
+        store64(p + 8, number);
+        dr_copy(p + 16, R_Buf, R_Len);
         N_Small = N_Small + 1;
     }
-    if (load64(d + H265SD_NLEVEL) > Fullest) { Fullest = load64(d + H265SD_NLEVEL); }
+    if (load64(d + H265SD_NLEVEL) > Most_Levels) { Most_Levels = load64(d + H265SD_NLEVEL); }
+    if (load64(d + H265SD_NCU) > Most_Cu) { Most_Cu = load64(d + H265SD_NCU); }
+    if (load64(d + H265SD_NTU) > Most_Tu) { Most_Tu = load64(d + H265SD_NTU); }
     Streams = Streams + 1;
     R_Len = 0;
     return 0;
@@ -67,7 +73,7 @@ fn kat_stream(seed, bins, values): i64 {
 fn take(k): i64 {   # small stream k is R_Buf's
     var p = Small + (k * SMALL_ROOM);
     R_Len = load64(p);
-    dr_copy(R_Buf, p + 8, R_Len);
+    dr_copy(R_Buf, p + 16, R_Len);
     return 0;
 }
 
@@ -81,10 +87,35 @@ fn data_again(rbsp, n, ok): i64 {
     }
     return e;
 }
+# Every bit of small stream `number` turned, one at a time: another picture or an error, by the port the same, and the
+# same number of CTUs before it; whatever the data say the records are sound
+var Flips = 0;
+fn kat_flips(number, want): i64 {
+    var k = 0;
+    while ((k < N_Small) && (load64(Small + (k * SMALL_ROOM) + 8) != number)) { k = k + 1; }
+    assert(k < N_Small, "a small stream of that number");
+    if (k == N_Small) { return 0; }
+    take(k);
+    assert_eq(run_stream(0), DR_OK, "a small stream up to its data");
+    var turned = dr_alloc(R_Size);
+    var x = 7;
+    var ok = 1;
+    var n = load64(R_Prev + H265SH_DATA) * 8;
+    while (n < (R_Size * 8)) {
+        dr_copy(turned, R_Rbsp, R_Size);
+        store8(turned + (n >> 3), load8(turned + (n >> 3)) ^ (128 >> (n & 7)));
+        var e = data_again(turned, R_Size, &ok);
+        x = mix(mix(x, e), load64(R_Sd + H265SD_DONE));
+        Flips = Flips + 1;
+        n = n + 1;
+    }
+    assert_eq(x, want, "a bit turned gives what the standard gives");
+    assert_eq(ok, 1, "and sound records");
+    return 0;
+}
 fn test_damage(): i64 {
     var k = 0;
     var cuts = 0;
-    var flips = 0;
     var past = 0;
     var copy = alloc(SMALL_ROOM);
     while (k < N_Small) {
@@ -105,18 +136,6 @@ fn test_damage(): i64 {
             n = n + 1;
         }
         assert_eq(bad, 0, "data cut short are DR_ERR_TRUNCATED, wherever");
-        # every bit turned, one at a time: whatever the data say then, the records are sound and the end is one of these
-        bad = 0;
-        n = from * 8;
-        while (n < (R_Size * 8)) {
-            dr_copy(copy, R_Rbsp, R_Size);
-            store8(copy + (n >> 3), load8(copy + (n >> 3)) ^ (128 >> (n & 7)));
-            var f = data_again(copy, R_Size, &ok);
-            if ((f != DR_OK) && (f != DR_ERR_TRUNCATED) && (f != H265_ERR_BAD_DATA)) { bad = bad + 1; }
-            flips = flips + 1;
-            n = n + 1;
-        }
-        assert_eq(bad, 0, "a bit turned is another picture or an error");
         assert_eq(ok, 1, "and every CTU's records are sound");
         # what stands behind the end: zeros are cabac_zero_words, anything else is no end
         dr_fill(copy, 0, SMALL_ROOM);
@@ -133,9 +152,42 @@ fn test_damage(): i64 {
         k = k + 1;
     }
     assert(cuts > 1000, "many cuts");
-    assert(flips > 8000, "and more turned bits");
+    assert_eq(flips_all(), N_Small, "and every small stream's bits turned");
+    assert(Flips > 15000, "one at a time");
     assert_eq(dr_alloc_guard_check(&past), 0, "nothing behind any block, of the parser's record and tables too");
     dr_alloc_set_guard(0);
+    R_Len = 0;
+    return 0;
+}
+
+# The same data 70000 bytes further on in their buffer say the same, PCM samples among them, whose place is told
+fn test_far(): i64 {
+    var k = 0;
+    var ok = 1;
+    var pcm = 0;
+    while (k < N_Small) {
+        take(k);
+        ok = ok && (run_stream(0) == DR_OK);
+        H265w_Len = 0;
+        ok = ok && (h265w_segment(R_Sd, R_Act, R_Prev, R_Rbsp, R_Size, 0, 0) == DR_OK);
+        var near = run_sum();
+        var far = alloc(70000 + R_Size);
+        dr_copy(far + 70000, R_Rbsp, R_Size);
+        store64(R_Prev + H265SH_DATA, load64(R_Prev + H265SH_DATA) + 70000);
+        H265w_Len = 0;
+        ok = ok && (h265w_segment(R_Sd, R_Act, R_Prev, far, 70000 + R_Size, 0, 0) == DR_OK);
+        ok = ok && (run_sum() == near);
+        var i = 0;
+        while (i < load64(R_Sd + H265SD_NCU)) {   # (of the last CTU)
+            var cu = load64(R_Sd + H265SD_CUS) + (i * H265CU_SIZE);
+            var is_pcm = (load32(cu + H265CU_FLAGS) & H265CU_IPCM) != 0;
+            if (is_pcm && (load32(cu + H265CU_PCM) > 70000)) { pcm = pcm + 1; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    assert(ok, "data behind 70000 other bytes");
+    assert(pcm > 0, "with I_PCM among them");
     R_Len = 0;
     return 0;
 }
@@ -171,7 +223,10 @@ fn bad_run(addr, slice_addr, dependent): i64 {
     R_Len = 0;
     return e;
 }
-fn bad_before(): i64 { assert_eq(bad_run(0, 0, 0), DR_OK, "the segment before"); return 0; }
+fn bad_before(addr, slice_addr, dependent): i64 {
+    assert_eq(bad_run(addr, slice_addr, dependent), DR_OK, "the segment before");
+    return 0;
+}
 fn bad_data(addr, slice_addr, dependent, what: cstring): i64 {
     assert_eq(bad_run(addr, slice_addr, dependent), H265_ERR_BAD_DATA, what);
     return 0;
@@ -233,40 +288,43 @@ fn test_faulty(): i64 {
     bad_pps();
     hx_add("916060ffffe83fff484b00");
     bad_data(0, 0, 0, "level far");
+    # offset: seed 1, ivlOffset 511
+    hx_add("01040800000090000000000078a01020793fe4e41065c1");
+    bad_sps();
+    hx_add("e060cce1214240");
+    bad_pps();
+    hx_add("ffff");
+    bad_data(0, 0, 0, "offset");
+    # offset behind pcm: seed 272, ivlOffset 511
+    hx_add("01040800000090000000000078a0620a5feeec40e924");
+    bad_sps();
+    hx_add("c17286850089");
+    bad_pps();
+    hx_add("a4f02b46cb4208f1e7a646872f74b5323b0fa4bff2bbe54736bfffff743200");
+    bad_data(0, 0, 0, "offset behind pcm");
+    # offset of a subset: seed 197, ivlOffset 511
+    hx_add("01040800000090000000000078a088297fabca48");
+    bad_sps();
+    hx_add("e17e9182b609");
+    bad_pps();
+    hx_add("6951d0ffff1b808e");
+    bad_data(0, 0, 0, "offset of a subset");
+    # pcm stop bit: seed 88, the last bit is no 1
+    hx_add("01040800000090000000000078a120a5feae844a9040");
+    bad_sps();
+    hx_add("c1741708855448");
+    bad_pps();
+    hx_add("67fff13d46e8fbffeafeafffd5fc0bcbbbfcb3b3316c9fa34204385ceffe13d1d4424b13ebfdaddd5cfffdafe2435163a4e4");
+    hx_add("3d05e47941c1eba023452c8cfd5c3d38a8e400294c341b2b0e69a0572f0b0e43c65431fafe80");
+    bad_data(0, 0, 0, "pcm stop bit");
     # pcm alignment: seed 88, alignment
     hx_add("01040800000090000000000078a120a5feae844a9040");
     bad_sps();
     hx_add("c1741708855448");
     bad_pps();
     hx_add("67fff13d46e8fbffeafeafffd5fc0bcbbbfcb3b3316c9fa34204385ceffe13d1d4424b13ebfdaddd5cfffdafe2435163a4e4");
-    hx_add("3d05e47941c1ebbf23452c8cfd5c3d38a8e400294c341b2b0e69a0572f0b0e43c65431fafe84281200");
+    hx_add("3d05e47941c1ebbf23452c8cfd5c3d38a8e400294c341b2b0e69a0572f0b0e43c65431fafe80");
     bad_data(0, 0, 0, "pcm alignment");
-    # tile of a slice: seed 101, a slice goes on into another tile
-    hx_add("01040800000090000000000078a0883137f54b0920");
-    bad_sps();
-    hx_add("e060ecc6982a2048");
-    bad_pps();
-    hx_add("5cc5e31ce48e33d3cf8050f9be");
-    bad_data(1, 1, 0, "tile of a slice");
-    # tile of a segment: seed 293, a segment goes on into another tile
-    hx_add("01040800000090000000000078a0421937faf171d240");
-    bad_sps();
-    hx_add("e160e6c28180954480");
-    bad_pps();
-    hx_add("c2e05e77b012f0fc170470460dff43a5af8f5f11654088b77f6096beef34e95a231aa091253f1ba0a3b793d856f50c701039");
-    hx_add("d843a0d22e31d64f06784f0d607602a36f6bd95b4c0cf20c5fef18b7ae12e3f85849f462d0df4444637df1d613c1f75c808e");
-    hx_add("fff84f663fe0dc2eb89fea90a9b06cf35afec5b0ea7e2409d74f04b6e6c59c728825e7de9d4fb0eabbc20fbbb0c5ced78692");
-    hx_add("575d71bf9c09e018e3945f9af2d5292d4dc4b3a71aecf3da882a8b03ea2611a5fa7bf4fefe80");
-    bad_before();
-    hx_add("39999ebb665ca0a4d27fe7de60fe0c01578d927c");
-    bad_data(2, 0, 1, "tile of a segment");
-    # end in a tile: seed 229, a segment ends inside a tile it did not begin in
-    hx_add("01040800000090000000000078a062117f54a8409704");
-    bad_sps();
-    hx_add("e178383212e120");
-    bad_pps();
-    hx_add("d7ea0b684132bfffefbe94bffff41ee6c09f12cf2d0bcd1f9f794da0d352b71af5ffe2f1e41affffeffebf83f17f2523cd80");
-    bad_data(0, 0, 0, "end in a tile");
     # subset: seed 197, end_of_subset_one_bit
     hx_add("01040800000090000000000078a088297fabca48");
     bad_sps();
@@ -274,6 +332,34 @@ fn test_faulty(): i64 {
     bad_pps();
     hx_add("69467ca8");
     bad_data(0, 0, 0, "subset");
+    # subset stop bit: seed 126, the last bit is no 1
+    hx_add("01040800000090000000000078a02080813fc927371741");
+    bad_sps();
+    hx_add("c161eb080546a412");
+    bad_pps();
+    hx_add("abb7e09d8ddcd6b63b37fe");
+    bad_data(0, 0, 0, "subset stop bit");
+    # subset alignment: seed 126, alignment
+    hx_add("01040800000090000000000078a02080813fc927371741");
+    bad_sps();
+    hx_add("c161eb080546a412");
+    bad_pps();
+    hx_add("abb7e09d8ddfd6b63b37fe");
+    bad_data(0, 0, 0, "subset alignment");
+    # end stop bit: seed 487, the last bit is no 1
+    hx_add("01040800000090000000000078a020810497c96a8a08");
+    bad_sps();
+    hx_add("c06702458a12");
+    bad_pps();
+    hx_add("b079fe19acf0");
+    bad_data(0, 0, 0, "end stop bit");
+    # end alignment: seed 487, alignment
+    hx_add("01040800000090000000000078a020810497c96a8a08");
+    bad_sps();
+    hx_add("c06702458a12");
+    bad_pps();
+    hx_add("b079fe19acff");
+    bad_data(0, 0, 0, "end alignment");
     # no end: seed 126, no end of the segment
     hx_add("01040800000090000000000078a02080813fc927371741");
     bad_sps();
@@ -281,23 +367,62 @@ fn test_faulty(): i64 {
     bad_pps();
     hx_add("abb7e09d8dded6b63b36f120d0");
     bad_data(0, 0, 0, "no end");
-    # row of a segment: seed 164, a segment goes on into another row of CTBs
-    hx_add("01040800000090000000000078a0208217faaa2920");
+    # tile of a slice: seed 495, a slice goes on into another tile
+    hx_add("01040800000090000000000078a0883135f5bb3385c9");
     bad_sps();
-    hx_add("e078150a06b448");
+    hx_add("e1741808054509");
     bad_pps();
-    hx_add("bf8cc47077d62f951e72259bd0ab5f6a5136ff9ea276d98cc1dbcbc4e6a21cfddeb42f4ed845e7e5b510c0e75d8ffda7d0d4");
-    hx_add("e581b0627ff85f5b7645b3640dcfa5ebbe");
-    bad_before();
-    hx_add("f45cdff1be8ac0451052");
-    bad_data(1, 0, 1, "row of a segment");
-    # row of a slice: seed 113, a slice goes on into another row of CTBs
-    hx_add("01040800000090000000000078a0208215fd57147541");
+    hx_add("5034a8160014");
+    bad_data(1, 1, 0, "tile of a slice");
+    # tile of a slice, later: seed 209, a slice goes on into another tile
+    hx_add("01040800000090000000000078a0620c5febca48");
     bad_sps();
-    hx_add("e17b1c24358240");
+    hx_add("e170150c84996090");
     bad_pps();
-    hx_add("8201f86bf2bf125010b3b6");
+    hx_add("66c89520bb75c9d990ea57cacec632aee2cca7e0175f1fff1cce7ba7d531e0");
+    bad_before(1, 1, 0);
+    hx_add("9347fe5e89677ffa4e4a6fe48687fa27ee8e941fe72033e183901c4e7c629877f893b9f4315cbd");
+    bad_data(2, 1, 1, "tile of a slice, later");
+    # tile of a segment: seed 495, a segment goes on into another tile
+    hx_add("01040800000090000000000078a0883135f5bb3385c9");
+    bad_sps();
+    hx_add("e1741808054509");
+    bad_pps();
+    hx_add("5034b8");
+    bad_before(0, 0, 0);
+    hx_add("f000a77ec07520646f71bfd021847c");
+    bad_data(1, 0, 1, "tile of a segment");
+    # end in a tile: seed 471, a segment ends inside a tile it did not begin in
+    hx_add("01040800000090000000000078a042084dfd52a082");
+    bad_sps();
+    hx_add("c067b0b3095448");
+    bad_pps();
+    hx_add("8e7900496afe3e1b39a856388eb0a7a110c24bbf6117dd7ff55f2510b6606fc257c64269c0");
+    bad_data(0, 0, 0, "end in a tile");
+    # row of a slice: seed 572, a slice goes on into another row of CTBs
+    hx_add("01040800000090000000000078a0620417f493ca08");
+    bad_sps();
+    hx_add("e060900e180848");
+    bad_pps();
+    hx_add("fa75792ac61bd56ea4a3202857b0");
     bad_data(1, 1, 0, "row of a slice");
+    # row of a slice, later: seed 572, a slice goes on into another row of CTBs
+    hx_add("01040800000090000000000078a0620417f493ca08");
+    bad_sps();
+    hx_add("e060900e180848");
+    bad_pps();
+    hx_add("fa75792ac61bd56ea4a360");
+    bad_before(1, 1, 0);
+    bad_data(2, 1, 1, "row of a slice, later");
+    # row of a segment: seed 184, a segment goes on into another row of CTBs
+    hx_add("01040800000090000000000078a0420c4dfd52a3845410");
+    bad_sps();
+    hx_add("e07f0c941090");
+    bad_pps();
+    hx_add("b6e485255abe065461e77da45fe35f043ef20248ddff161133291507caf5efc5f7cbaf02999f");
+    bad_before(0, 0, 0);
+    hx_add("07ae50d3e446a4ca2ad138f7ff6df493a65c0af2c01586f98043e9b9");
+    bad_data(1, 0, 1, "row of a segment");
     return 0;
 }
 
@@ -324,10 +449,10 @@ fn test_segments(): i64 {
     var d = R_Sd;
     var ok = 1;
     # two segments, the second its own slice
-    # (h265_data_ref.py: small stream of seed 87)
+    # (h265_data_ref.py: small stream of seed 326)
     hx_add("0000000140010c01ffff040800000300900000030000030078f02400000001420101040800000300900000030000030078a0");
-    hx_add("42117f55c208000000014401c17051c00480000000012601af09d02da771f8abeb80000000012601360d608c065bbfc25fff");
-    hx_add("e0");
+    hx_add("42085fd52a134541000000014401c17b0b0c097890000000012601ac39c03dc58bb14abf3e0000000126012b04cc8bb5c7d5");
+    hx_add("863c8092f7eaba155e413ffb5d5ef611a729768fe3ec858a79757c0ee9c0");
     assert_eq(run_stream(1), DR_OK, "a picture of several slices, up to the second's data");
     hold();
     assert_eq(load64(Hold + H265SH_DEPENDENT), 0, "which is not dependent");
@@ -349,6 +474,7 @@ fn test_segments(): i64 {
     assert_eq(load64(d + H265SD_NEXT), before, "the next may begin where it began");
     assert_eq(again(Hold, Hold_Rb, Hold_N), DR_OK, "and the second as it was sent does");
     assert_eq(load64(d + H265SD_DONE), done, "no CTB counted twice");
+    assert((done - before) > 1, "(it had read some)");
     # the first one lost: a slice of its own is read, and the count says that not all is there
     assert_eq(run_stream(0), DR_OK, "the same up to the first");
     var first = R_Prev;
@@ -362,6 +488,11 @@ fn test_segments(): i64 {
     assert_eq(h265_sd_begin(d, R_Act, first, R_Rbsp, R_Size), DR_ERR_UNSUPPORTED, "a P slice is not read (0.10.3)");
     assert_eq(load64(d + H265SD_DONE) + load64(d + H265SD_NEXT), 0, "but the picture has begun");
     assert_eq(h265_sd_ctu(d), DR_ERR_UNSUPPORTED, "and its CTUs are not there");
+    store64(Hold + H265SH_TYPE, H265_SLICE_P);
+    store64(Hold + H265SH_DEPENDENT, 1);
+    assert_eq(h265_sd_begin(d, R_Act, Hold, Hold_Rb, Hold_N), DR_ERR_UNSUPPORTED, "nor a dependent segment's");
+    store64(Hold + H265SH_TYPE, H265_SLICE_I);
+    store64(Hold + H265SH_DEPENDENT, 0);
     store64(first + H265SH_TYPE, H265_SLICE_I);
     assert_eq(again(Hold, Hold_Rb, Hold_N), DR_OK, "an I slice behind it is read");
     assert_eq(h265_sd_ctu(d), DR_ERR_BOUNDS, "no CTU behind a segment's last");
@@ -444,7 +575,13 @@ fn test_places(): i64 {
     dr_fill(R_Sh, 0, H265SH_SIZE);
     store64(R_Sh + H265SH_TYPE, H265_SLICE_I);
     store64(R_Sh + H265SH_FIRST, 1);
-    assert_eq(h265_sd_begin(d, act, R_Sh, R_Buf, 0), DR_OK, "the picture begins");
+    assert_eq(h265_sd_begin(d, act, R_Sh, R_Buf, 0), DR_OK, "a picture begins");
+    dr_fill(load64(d + H265SD_SLICE), 0, 25 * 4);
+    assert_eq(h265_sd_begin(d, act, R_Sh, R_Buf, 0), DR_OK, "and another");
+    var none = 1;
+    var i = 0;
+    while (i < 25) { none = none && (load32(load64(d + H265SD_SLICE) + (i * 4)) == 4294967295); i = i + 1; }
+    assert(none, "none of its CTBs is in a slice of the last one's");
     store64(R_Sh + H265SH_FIRST, 0);
     var col = "01122";   # by x and by y, the tile; and 1 where that is not its first CTB
     var row = "00122";
@@ -488,7 +625,7 @@ fn test_growth(): i64 {
     var act = h265_act_new();
     store64(act + H265ACT_W, 1024);   # CTBs: 16384 samples in CTBs of 16
     var used = alloc_used();
-    var h = 1;
+    var h = 3;   # (3, 6, 12 rows of CTBs and on: twice 768 is more than there are)
     var e = DR_OK;
     while (h <= 1024) {
         store64(act + H265ACT_H, h);
@@ -497,7 +634,8 @@ fn test_growth(): i64 {
     }
     assert_eq(e, DR_OK, "a picture of every height");
     assert_eq(load64(d + H265SD_CTBS), H265SD_MOST_CTBS, "room for the largest, and no more");
-    assert((alloc_used() - used) < (2 * H265SD_MOST_CTBS * (H265SAO_SIZE + 4)), "for less than two of the largest");
+    # the blocks before the last add up to less than twice the one before it, and that is smaller than the largest
+    assert((alloc_used() - used) < (3 * H265SD_MOST_CTBS * (H265SAO_SIZE + 4)), "for less than three of the largest");
     # a record that never had a picture, nor its sets
     store64(R_Sh + H265SH_FIRST, 0);
     var none = h265_sd_begin(h265_sd_new(), h265_act_new(), R_Sh, R_Buf, 4);
@@ -534,6 +672,28 @@ fn test_widest(): i64 {
     assert(sound, "sound records");
     assert_eq(dr_alloc_guard_check(&past), 0, "and nothing written behind the grids");
     dr_alloc_set_guard(0);
+    # and the one with the most CTBs: a slice that begins at one past the 65536th
+    wide = DR_FRAME_MAX_DIM >> 4;
+    store64(R_Act + H265ACT_SPS + H265SPS_H, DR_FRAME_MAX_DIM);
+    store64(R_Act + H265ACT_SPS + H265SPS_CTB, 4);
+    store64(R_Act + H265ACT_SPS + H265SPS_MIN_CB, 4);
+    store64(R_Act + H265ACT_SPS + H265SPS_PCM, 0);
+    store64(R_Act + H265ACT_PPS + H265PPS_CU_QP_DEPTH, 0);
+    store64(R_Act + H265ACT_W, wide);
+    store64(R_Act + H265ACT_H, wide);
+    store16(R_Act + H265ACT_COL_BD + 2, wide);
+    store16(R_Act + H265ACT_ROW_BD + 2, wide);
+    store64(R_Prev + H265SH_ADDR, 70000);
+    store64(R_Prev + H265SH_SLICE_ADDR, 70000);
+    assert_eq(h265_sd_begin(d, R_Act, R_Prev, zeros, 65536), DR_OK, "a slice at CTB 70000");
+    e = h265_sd_ctu(d);
+    e = e | h265_sd_ctu(d);
+    assert_eq(e, DR_OK, "two CTUs of it");
+    var grid = load64(d + H265SD_SLICE);
+    assert_eq(load32(grid + (70001 * 4)), 70000, "are in that slice, by its whole address");
+    var cu = load64(d + H265SD_CUS);
+    assert_eq(load32(cu + H265CU_X), (70001 % wide) * 16, "at their places");
+    assert_eq(load32(cu + H265CU_Y), (70001 / wide) * 16, "in the picture");
     R_Len = 0;
     return 0;
 }
@@ -607,9 +767,12 @@ fn main(): i64 {
     assert_eq(Streams, n, "all of the streams were there");
     assert_eq(Merged, 3, "SAO taken from the left and from above among them");
     assert_eq(N_Small, SMALL_MOST, "and small ones to damage");
-    assert_eq(Fullest, H265SD_MOST_LEVELS, "and a CTU with all the levels one can have");
+    assert_eq(Most_Levels, H265SD_MOST_LEVELS, "a CTU with all the levels one can have");
+    assert_eq(Most_Cu, H265SD_MOST_CU, "one with all the coding units");
+    assert_eq(Most_Tu, H265SD_MOST_TU, "and all the transform units");
     test_group("damaged data");
     test_damage();
+    test_far();
     test_group("what the standard forbids, one thing at a time");
     test_faulty();
     test_group("segments behind each other");

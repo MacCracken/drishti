@@ -17,6 +17,7 @@ import io
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -702,7 +703,8 @@ def gate_h265_scope(at):
 @case
 def gate_h265_data(at):
     """conformance-h265.py: the sections of the slices' data match when every word of every I slice's segment is HM's, and
-    not when one differs, a segment is missing, or either build of the driver fails; HM that does not read is no judge."""
+    not when one differs or a segment is missing, or when the driver could not be judged (gate_h265_driver has it run); HM
+    that does not read is no judge."""
     g = load('conformance-h265.py')
     ref = g.load('h265_data_ref', 'scripts', 'refs', 'h265_data_ref.py')
     g.WORK, g.HM_KEPT, g.HM = at, os.path.join(at, 'kept'), os.path.join(at, 'hm')
@@ -759,6 +761,72 @@ def gate_h265_data(at):
     expect(random_(**one) == ('REGRESSED', 'seed 1: HM does not read what was written'), 'written: %s' % (random_(**one),))
     ref.SPEC = os.path.join(at, 'none')
     expect(random_(**one)[0] == 'SKIPPED', 'without the standard')
+
+
+@case
+def gate_h265_driver(at):
+    """conformance-h265.py, from the command line, over one stream whose HM, compiler and driver are stubs: green when all
+    say the same, red when either build of the driver fails, says that something did not parse, is not there, is the
+    other build again, or was left there by an earlier run."""
+    t = Tree(at, 'scripts')
+    os.makedirs(t.path('build/h265-vectors/HEVC_v1'))
+    zipped = t.path('build/h265-vectors/HEVC_v1/v.zip')
+    with zipfile.ZipFile(zipped, 'w') as z:
+        z.writestr('v.bit', b'\0\0\1\x26\1x')
+    with open(zipped, 'rb') as f:
+        t.write('tests/h265/hevc_v1.tsv', 'v\t%s\tv.bit\t0\t9\t2\n' % hashlib.sha256(f.read()).hexdigest())
+    t.write('tests/h265/beyond.tsv', '')
+    head = struct.pack('<4I', 0xFFFFFFFF, 0, 0, 2)
+    for name, words in (('bins', head + b'\1\0\0\x10'), ('values', head + b'\2\0\0\x70')):
+        with open(t.path(name), 'wb') as f:
+            f.write(words)
+    t.write('ref/hm/bin/TAppDecoderAnalyserStatic', '#!/bin/sh\ncp %s "$HM_DATA"; cp %s "$HM_VALUES"\n' % (t.path('bins'), t.path('values')))
+    os.chmod(t.path('ref/hm/bin/TAppDecoderAnalyserStatic'), 0o755)
+
+    def compiler(bins='bins', errors=0, code=0, write=True):   # what `cyrius build` makes: a driver that knows its answer
+        body = ('kind=values; for a; do [ "$a" = H265_TRACE_BINS ] && kind=%s; out=$a; done\n' % bins)
+        if write:
+            body += ('printf \'#!/bin/sh\\ncp %s/%%s build/h265-data.bin\\necho SUMMARY nals=1 ctus=1 errors=%d\\nexit %d\\n\' $kind > $out\n'
+                     'chmod +x $out\n' % (t.at, errors, code))
+        t.stub('cyrius', body + 'exit 0\n')
+    gate = ('python3', '-I', 'scripts/conformance-h265.py')
+    env = {'H265_CONF_SECTIONS': 'data', 'H265_CONF_ONLY': '^v$'}
+    compiler()
+    expect('1 matched, 0 REGRESSED' in t.green(*gate, env=env), 'the sound run')
+    for what, args, says in (('a driver that fails', dict(code=1), 'ended with exit 1'),
+                             ('a segment that does not parse', dict(errors=1), 'errors=1'),
+                             ('the define that does not take', dict(bins='values'), 'bins: word 0'),
+                             ('a build that writes nothing, the last one still there', dict(write=False), 'driver build FAILED')):
+        compiler(**args)
+        t.red(says, *gate, env=env)
+    # a stream of a later version that decodes is held to all that one of the first is
+    g, asked = load('conformance-h265.py'), []
+    v = g.Beyond('RExt\tv\t0\tv.bit\tdecodes')
+    whole, g.case = g.case, lambda v, sec: asked.append(sec) or (sec, v.name, 'MATCHED', '')
+    g.done = lambda *a: (a[0], a[1].name, 'MATCHED', a[2])
+    g.scope_case(v)
+    expect(asked == ['hm', 'ff', 'refs', 'data'], 'a stream that decodes: %s' % asked)
+    g.case = whole
+
+
+@case
+def gate_h265_variety(at):
+    """conformance-h265.py: random streams that are one stream, or that lack what they had, are no pass."""
+    g = load('conformance-h265.py')
+    ref = g.load('h265_data_ref', 'scripts', 'refs', 'h265_data_ref.py')
+    spec, tables, stream = ref.SPEC, ref.Tables, ref.random_stream
+    ref.SPEC, ref.Tables = __file__, lambda: None
+
+    def told(make):
+        ref.random_stream = lambda seed, tables: (b'%d' % make(seed), [], types.SimpleNamespace(seen={(make(seed), i) for i in range(9)}), None, None)
+        return g.random_case(g.Variety())[2]
+    try:
+        expect(told(lambda seed: seed) == 'MATCHED', '400 streams of their own')
+        expect(told(lambda seed: 7) == 'REGRESSED', 'one stream 400 times passes')
+        g.THINGS = 3601
+        expect(told(lambda seed: seed) == 'REGRESSED', 'streams that lack something pass')
+    finally:
+        ref.SPEC, ref.Tables, ref.random_stream = spec, tables, stream
 
 
 @case

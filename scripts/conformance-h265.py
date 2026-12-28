@@ -25,14 +25,15 @@ SECTIONS:
            mode, QpY and PCM sample (tests/h265/words.cyr); and the data end where the slice segment does. (What a CTB
            takes from another's SAO is not in HM's trace: tests/h265_cu.tcyr holds it to the other's.)
   random   the same over 400 random streams of small pictures, ten a case, for what the suite's do not have: made by a port
-           of the slice data's syntax (scripts/refs/h265_data_ref.py) that says itself what they hold, and so does HM.
+           of the slice data's syntax (scripts/refs/h265_data_ref.py) that says itself what they hold, and so does HM. One
+           case more holds the streams to be 400 different ones, with all that they had when the figure was written down.
   scope    every stream of the later versions: each slice segment is refused, by the name of the first reason of
            `refusal` that its SPS and PPS give as ffmpeg reads them, and the names are the table's; or, where the table
            says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff and refs hold for it, and
            "nothing" (no picture in the base layer) that none was found.
 What is compared: every VPS, SPS and PPS, every slice segment's header, every picture hash and the I slices' data, whole.
 
-A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random 40, scope 170, each ends MATCHED, REGRESSED or
+A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random 41, scope 170, each ends MATCHED, REGRESSED or
 SKIPPED, and one that could not be judged is REGRESSED. Nothing is scored from an earlier run's files but HM's header
 elements, log and sums of the slice data's words, kept under build/h265-hm by the sum of the stream and of the HM that
 read it.
@@ -82,8 +83,9 @@ HM_KEPT = os.path.join(ROOT, 'build', 'h265-hm')
 MANIFEST = os.path.join(ROOT, 'tests', 'h265', 'hevc_v1.tsv')
 BEYOND = os.path.join(ROOT, 'tests', 'h265', 'beyond.tsv')
 URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/%s/%s.zip'
-CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'data': 147, 'random': 40, 'scope': 170}
-SEEDS = 10   # random streams a case
+CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'data': 147, 'random': 41, 'scope': 170}
+SEEDS = 10   # random streams a case, of all but the last
+THINGS = 1469   # what the 400 have between them, as the port counts it (random_stream's Picture.seen): at least so much
 TIMEOUT = 600   # seconds a program may take over one stream
 
 # HM's and ffmpeg's names for what the standard calls otherwise
@@ -311,7 +313,7 @@ def our_words(stream, wd):
     for prog in (PROG, PROG_BINS):
         r = subprocess.run([prog], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
         said = r.stdout.strip().split('\n')[-1]
-        if r.returncode != 0 or not re.match(r'SUMMARY nals=\d+ .*errors=\d+$', said):
+        if r.returncode != 0 or not re.match(r'SUMMARY nals=\d+ .*errors=0$', said):   # (a segment refused is no segment read)
             return None, None, '%s ended with exit %d: %s' % (os.path.basename(prog), r.returncode, said[-160:])
         with open(os.path.join(wd, 'build', 'h265-data.bin'), 'rb') as f:
             out.append(ref.split(f.read()))
@@ -383,11 +385,26 @@ class Seeds:
         self.name = 'random-%d' % self.first
 
 
+class Variety:
+    """what all of the random streams are between them"""
+    folder, name = 'random', 'random-variety'
+
+
 def random_case(v):
     ref = sys.modules['h265_data_ref']
     if not os.path.exists(ref.SPEC):
         return ('random', v.name, 'SKIPPED', "no text of the standard (scripts/refs/h265_hm.py says what it is)")
     tables, words, segs = ref.Tables(), 0, 0
+    if isinstance(v, Variety):
+        sums, things = set(), set()
+        for seed in range(1, 1 + (CASES['random'] - 1) * SEEDS):
+            stream, _, pic, _, _ = ref.random_stream(seed, tables)
+            sums.add(hashlib.sha256(stream).digest())
+            things |= pic.seen
+        n = (CASES['random'] - 1) * SEEDS
+        if len(sums) != n or len(things) < THINGS:
+            return ('random', v.name, 'REGRESSED', '%d different streams of %d, with %d things of %d' % (len(sums), n, len(things), THINGS))
+        return ('random', v.name, 'MATCHED', '%d different streams, %d things' % (n, len(things)))
     for seed in range(v.first, v.first + SEEDS):
         stream, written, _, _, _ = ref.random_stream(seed, tables)
         wd = os.path.join(WORK, 'random-' + v.name)
@@ -834,7 +851,8 @@ def main():
     vectors = [v for v in manifest() if re.search(only, v.name)]
     vectors.sort(key=lambda v: -v.size)   # the longest first: the last to end is then a short one
     beyond = [v for v in manifest(BEYOND, Beyond) if re.search(only, v.name)]
-    of = {'scope': beyond, 'random': [v for v in map(Seeds, range(CASES['random'])) if re.search(only, v.name)]}
+    drawn = [Variety()] + [Seeds(k) for k in range(CASES['random'] - 1)]   # (the longest first)
+    of = {'scope': beyond, 'random': [v for v in drawn if re.search(only, v.name)]}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of.get(s, vectors)]
     results = lib.run(jobs, int(os.environ.get('H265_CONF_JOBS', str(os.cpu_count() or 4))))
     partial = None

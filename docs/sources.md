@@ -324,7 +324,12 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   text leaves out that a slice segment which is not dependent begins with initialized context variables: Figure 9-3 has it.
 - **HM 20.0**, the reference decoder (BSD, https://vcgit.hhi.fraunhofer.de/jvet/HM) — the arc's judge, built from a
   pinned commit in the gitignored `ref/` by `scripts/refs/h265_hm.py`, with a trace of every bin and header element, and
-  of what the slices' data come to (levels, modes, QpY, SAO, PCM samples).
+  of what the slices' data come to (levels, modes, QpY, SAO, PCM samples). What it does not say of them (0.10.1): which
+  context variable a bin has, only its element and the range, which the variable decides; the SAO a CTB takes from
+  another's; the context variables of P and B slices, whose initial values rest on the tables' text until 0.10.3; and what
+  is to be refused, which rests on the port. (Asked by a reviewer about 957 streams with a bit turned, HM reads the 541
+  drishti accepts alike and stops at 409 of the 416 it refuses; in the other seven ivlOffset is 511 or a PCM alignment
+  bit 1, which HM does not look at.)
   Nothing of it is in this repository. It decodes all 147 streams of the suite to their published MD5. Where it is no
   judge: a predicted reference picture set with an entry of difference 0, which (7-61) and (7-62) leave out and HM counts
   among the pictures behind (no stream of the suite has one); extended precision; screen content.

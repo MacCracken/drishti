@@ -371,19 +371,22 @@ fn h265_sd_start(d, a, cb, x, y, x0, x1, y0): i64 {
     if (from != 0) { h265_cabac_sync(cb, from); } else { h265_cabac_contexts(cb, 0, qp); }
     if (fresh != 0) { store64(d + H265SD_QP, qp); }   # 8.6.1: qPY_PREV at the first quantization group of a slice, a
     # tile, a row of CTBs under wavefronts; that of a dependent segment goes on from the segment before
-    if (h265_cabac_start(cb, load64(d + H265SD_AT)) != DR_OK) { h265_sd_bad(d); }
-    # 7.4.3.3.1: under wavefronts a slice that begins inside a row of CTBs ends in it, and so does a segment
-    if ((x == x0) && (load64(d + H265SD_SYNC) != 0)) {
-        if ((load64(d + H265SD_MID_ROW) | load64(d + H265SD_MID_SEG)) != 0) { h265_sd_bad(d); }
+    # 7.4.3.3.1: under wavefronts a slice that begins inside a row of CTBs ends in it, and so does a segment. 6.3.1: a
+    # slice, and a segment, lies within one tile or is made of whole ones, so one that goes on into a tile began at the
+    # first CTB of one; and a segment that did ends at the last (h265_sd_next). That a slice of several segments ends so
+    # too is not asked: its end is known by the slice behind it, which is not to blame.
+    if (x == x0) {
+        var astray = 0;
+        if (load64(d + H265SD_SYNC) != 0) { astray = load64(d + H265SD_MID_ROW) | load64(d + H265SD_MID_SEG); }
+        if (y == y0) { astray = astray | load64(d + H265SD_TILE_SLICE) | load64(d + H265SD_TILE_SEG); }
+        if (astray != 0) { h265_sd_fail(d, H265_ERR_BAD_DATA); }
     }
+    if (h265_cabac_start(cb, load64(d + H265SD_AT)) != DR_OK) { h265_sd_bad(d); }
     store64(d + H265SD_AT, 0 - 1);
     return DR_OK;
 }
 
-# Behind a CTU: end_of_slice_segment_flag, the place of the next one, and end_of_subset_one_bit where a substream ends.
-# 6.3.1: a slice, and a segment, lies within one tile or is made of whole ones. So one that goes on into another tile
-# began at the first CTB of its own, and a segment that did ends at the last of one. (That a slice of several segments
-# ends so too is not asked: its end is known by the slice behind it, which is not to blame.)
+# Behind a CTU: end_of_slice_segment_flag, the place of the next one, and end_of_subset_one_bit where a substream ends
 fn h265_sd_next(d, a, cb, x, y, col, row): i64 {
     var at = 0;
     var tile_ends = ((x + 1) == load16(col + 2)) && ((y + 1) == load16(row + 2));
@@ -410,7 +413,6 @@ fn h265_sd_next(d, a, cb, x, y, col, row): i64 {
         y = y + 1;
         subset = load64(d + H265SD_SYNC);
         if (tile_ends != 0) {
-            if ((load64(d + H265SD_TILE_SEG) | load64(d + H265SD_TILE_SLICE)) != 0) { return h265_sd_bad(d); }
             store64(d + H265SD_TILES, 1);
             subset = 1;
             var tx = load64(d + H265SD_TX) + 1;

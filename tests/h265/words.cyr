@@ -172,10 +172,16 @@ fn h265w_sound(d): i64 {
         if ((load64(cu + H265CU_QP) < (0 - load64(d + H265SD_QP_BD))) || (load64(cu + H265CU_QP) > 51)) { return 0; }
         if ((f & H265CU_INTRA) == 0) { return 0; }
         var area = 0;
+        var chroma = 0;
         var i = 0;
         while (i < load32(cu + H265CU_TUS)) {
             var tu = load64(d + H265SD_TUS) + (tus * H265TU_SIZE);
             area = area + (1 << (2 * load32(tu + H265TU_LOG2)));
+            if ((load32(tu + H265TU_FLAGS) & H265TU_CHROMA) != 0) {   # half the side, 4 at least
+                var c = load32(tu + H265TU_LOG2) - 1;
+                if (c < 2) { c = 2; }
+                chroma = chroma + (1 << (2 * c));
+            }
             if ((load32(tu + H265TU_CU) != k) || (load32(tu + H265TU_AT) != levels)) { return 0; }
             if (load32(tu + H265TU_MODE_Y) > 34) { return 0; }
             levels = levels + load32(tu + H265TU_N) + load32(tu + H265TU_N + 4) + load32(tu + H265TU_N + 8);
@@ -184,8 +190,9 @@ fn h265w_sound(d): i64 {
         }
         if ((f & H265CU_IPCM) != 0) {
             if (load32(cu + H265CU_TUS) != 0) { return 0; }
-        } else {   # the transform units cover the coding unit
-            if ((area != (1 << (2 * log2))) || (load32(cu + H265CU_MODE_C) > 34)) { return 0; }
+        } else {   # the transform units cover the coding unit, and their chroma blocks its chroma
+            if ((area != (1 << (2 * log2))) || (chroma != (area >> 2))) { return 0; }
+            if (load32(cu + H265CU_MODE_C) > 34) { return 0; }
         }
         k = k + 1;
     }
@@ -230,7 +237,7 @@ fn h265w_bins(): i64 {
 
 # The data of the I slice's segment sh, in rbsp[ 0..len ): the words of its values, or of its bins with `bins` (which
 # wants the trace: dr_tr_enable). `out`: a function called behind each CTU to take the words so far, or 0; one that
-# answers 0 ends the segment. DR_OK, or why the data do not parse.
+# answers 0 ends the segment. DR_OK, or why the data do not parse; DR_ERR_OTHER when a CTU's records are not sound.
 fn h265w_segment(d, a, sh, rbsp, len, bins, out): i64 {
     dr_tr_clear();
     DR_TR_ON = bins;
@@ -238,6 +245,7 @@ fn h265w_segment(d, a, sh, rbsp, len, bins, out): i64 {
     while ((e == DR_OK) && (load64(d + H265SD_ENDED) == 0)) {
         var rs = (load64(d + H265SD_Y) * load64(d + H265SD_WC)) + load64(d + H265SD_X);
         e = h265_sd_ctu(d);
+        if (h265w_sound(d) == 0) { e = DR_ERR_OTHER; }
         if (bins != 0) { h265w_bins(); } else { h265w_values(d, rs); }
         if (out != 0) {
             if (fncall0(out) == 0) { e = DR_ERR_OTHER; }

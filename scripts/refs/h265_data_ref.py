@@ -228,6 +228,8 @@ class Unjudged(Exception):
 # 9.3.4.3 and 9.3.5: the arithmetic decoder and encoder, over the same context variables
 # ---------------------------------------------------------------------------
 class Reader:
+    fault = None
+
     def __init__(self, tables, data):
         self.t, self.data, self.pos, self.end = tables, data, 0, 8 * len(data)
         self.words, self.values = [], []
@@ -241,7 +243,7 @@ class Reader:
             self.pos += 1
         return v
 
-    def start(self):   # 9.3.2.6
+    def start(self, what=''):   # 9.3.2.6
         self.range, self.offset = 510, self.read_bits(9)
         if self.offset >= 510:
             raise Bad('ivlOffset %d' % self.offset)
@@ -274,7 +276,7 @@ class Reader:
         self.words.append((3 << 28) | v)
         return v
 
-    def terminate(self, want=None):   # 9.3.4.3.5
+    def terminate(self, want=None, what=''):   # 9.3.4.3.5
         before = self.range
         self.range -= 2
         v = int(self.offset >= self.range)
@@ -282,7 +284,14 @@ class Reader:
         while not v and self.range < 256:
             self.range <<= 1
             self.offset = (self.offset << 1) | self.read_bits(1)
+        if v and not (self.data[(self.pos - 1) >> 3] >> (7 - ((self.pos - 1) & 7))) & 1:
+            raise Bad('the last bit is no 1')
         return v
+
+    def finish(self):   # rbsp_slice_segment_trailing_bits( ) behind its stop bit, which was the engine's last
+        self.align()
+        if any(self.data[self.pos >> 3:]):
+            raise Bad('data behind the end')
 
     def align(self, v=0):   # to the next byte, over bits of 0
         if self.pos & 7 and self.read_bits(8 - (self.pos & 7)):
@@ -312,8 +321,12 @@ class Writer:
     def __init__(self, tables, rng, odds):
         self.t, self.rng, self.odds, self.bits, self.asked = tables, rng, odds, [], []
         self.words, self.values = [], []
+        self.fault = None   # what it does against the standard (faulty)
 
-    def start(self):   # 9.3.5.2
+    def start(self, what=''):   # 9.3.5.2
+        if self.fault == 'offset' + what:
+            self.bits += [1] * 16
+            raise Bad('ivlOffset 511')
         self.low, self.range, self.first, self.outstanding = 0, 510, True, 0
         self.words.append(2 << 28)
 
@@ -374,7 +387,7 @@ class Writer:
         self.words.append((3 << 28) | v)
         return v
 
-    def terminate(self, want):   # 9.3.5.6
+    def terminate(self, want, what=''):   # 9.3.5.6
         before = self.range
         self.range -= 2
         if want:
@@ -383,7 +396,7 @@ class Writer:
             after = 2
             self.renorm()
             self.put((self.low >> 9) & 1)
-            self.bits += [(self.low >> 8) & 1, 1]
+            self.bits += [(self.low >> 8) & 1, int(self.fault != what + ' stop bit')]
         else:
             after = self.range
             self.renorm()
@@ -399,8 +412,11 @@ class Writer:
         self.words.append((4 << 28) | v)
         return v
 
+    def finish(self):
+        pass
+
     def data(self):
-        self.align()
+        self.align(int(self.fault == 'end alignment'))
         return bytes(int(''.join(map(str, self.bits[i:i + 8])), 2) for i in range(0, len(self.bits), 8))
 
 
@@ -466,7 +482,6 @@ class Picture:
         self.mode_y = [1] * (m4[0] * m4[1])
         self.is_pcm = [0] * (m4[0] * m4[1])
         self.seen = set()   # what the data had, for the choice of a suite's streams
-        self.fault = None   # what a Writer does against the standard (faulty)
         self.qp_y = [0] * (m4[0] * m4[1])
 
     def saw(self, *what):
@@ -538,7 +553,7 @@ class Picture:
         c = self.c = coder
         self.address, self.addr, self.slice_qp, self.sao_on, self.init_type = address, slice_addr, slice_qp, (sao_y, sao_c), 0
         ts = self.rs_to_ts[address]
-        first, self.ends = True, []
+        first, self.ends, self.done, self.closed = True, [], 0, False   # done: the CTUs read, each with what ends it
         while True:
             rs = self.ts_to_rs[ts]
             self.slice_addr[rs] = slice_addr
@@ -579,7 +594,7 @@ class Picture:
                     self.ctx = self.copy(self.ds)
                 else:
                     self.ctx = self.contexts()
-                c.start()
+                c.start('' if first else ' of a subset')
             if tile_first or (self.sync and row_first) or (first and not dependent):   # 8.6.1, step 1
                 self.prev_qp = slice_qp
             first = False
@@ -589,11 +604,14 @@ class Picture:
             self.quadtree(x << self.ctb, y << self.ctb, self.ctb, 0)
             if self.sync and (rs % self.wc == 1 or (rs > 1 and self.tile[ts] != self.tile[self.rs_to_ts[rs - 2]])):
                 self.wpp = self.copy(self.ctx)   # 9.3.1
-            end = c.terminate(int(ts + 1 == stop) if stop else None)
+            end = c.terminate(int(ts + 1 == stop) if stop else None, 'end')
             ts += 1
             if end:
+                self.closed = True
+                c.finish()
                 if crossed and ts < len(self.ts_to_rs) and self.tile[ts] == self.tile[ts - 1]:   # 6.3.1
                     raise Bad('a segment ends inside a tile it did not begin in')
+                self.done += 1
                 self.saw('end', self.at_bit(c), bool(self.pps.get('dependent_slice_segments_enabled_flag')))
                 break
             if ts >= len(self.ts_to_rs):
@@ -601,11 +619,12 @@ class Picture:
             rs = self.ts_to_rs[ts]
             if self.tile[ts] != self.tile[ts - 1] or (self.sync and (
                     rs % self.wc == 0 or self.tile[ts] != self.tile[self.rs_to_ts[rs - 1]])):
-                if not c.terminate(0 if self.fault == 'subset' else 1):
+                if not c.terminate(0 if c.fault == 'subset' else 1, 'subset'):
                     raise Bad('end_of_subset_one_bit')
                 self.saw('subset', self.at_bit(c))
-                c.align()   # byte_alignment( ): its bit of 1 was the engine's last (9.3.4.3.5)
+                c.align(int(c.fault == 'subset alignment'))   # byte_alignment( ): its bit of 1 was the engine's last (9.3.4.3.5)
                 self.ends.append(len(c.bits) // 8 if isinstance(c, Writer) else c.pos // 8)
+            self.done += 1
         if self.pps.get('dependent_slice_segments_enabled_flag'):
             self.ds = self.copy(self.ctx)
         return ts
@@ -717,15 +736,15 @@ class Picture:
         self.fill(self.ct_depth, x0, y0, size, depth)
         pcm = 0
         if not part and self.pcm and self.pcm_min <= log2 <= self.pcm_max:
-            pcm = c.terminate(int(c.rng.random() < c.odds.get('pcm_flag', 0.2)) if isinstance(c, Writer) else None)
+            pcm = c.terminate(int(c.rng.random() < c.odds.get('pcm_flag', 0.2)) if isinstance(c, Writer) else None, 'pcm')
         self.fill(self.is_pcm, x0, y0, size, pcm)
         if pcm:
             self.saw('pcm', log2, self.at_bit(c))
             self.saw('pcm depth', self.pcm_depth)
-            c.align(1 if self.fault == 'pcm alignment' else 0)
+            c.align(int(c.fault == 'pcm alignment'))
             luma = [c.sample(self.pcm_depth[0]) for _ in range(size * size)]
             chroma = [c.sample(self.pcm_depth[1]) for _ in range(size * size // 2)]
-            c.start()   # 9.3.1
+            c.start(' behind pcm')   # 9.3.1
             self.fill(self.mode_y, x0, y0, size, 1)
             sums = [sum((i + 1) * v for i, v in enumerate(q)) & 0xFFFFFFFF for q in (luma, chroma)]
         else:
@@ -823,6 +842,7 @@ class Picture:
         if log2 > 2:
             cb = self.bin('cbf_chroma', depth) if cb else 0
             cr = self.bin('cbf_chroma', depth) if cr else 0
+            self.saw('cbf', depth, cb, cr)
         if split:
             half = 1 << (log2 - 1)
             for k, (x, y) in enumerate(((x0, y0), (x0 + half, y0), (x0, y0 + half), (x0 + half, y0 + half))):
@@ -857,7 +877,7 @@ class Picture:
         low, high = -(26 + self.qp_bd // 2), 25 + self.qp_bd // 2
         if isinstance(self.c, Writer):
             d = self.c.rng.choice((low, high, self.c.rng.randint(low, high), self.c.rng.randint(-7, 7), 0))
-            d = {'delta low': low - 1, 'delta high': high + 1, 'delta far': 1000}.get((self.fault or '').split(',')[0], d)
+            d = {'delta low': low - 1, 'delta high': high + 1, 'delta far': 1000}.get((self.c.fault or '').split(',')[0], d)
             self.c.plan(qp_delta_bins(abs(d)) + ([int(d < 0)] if d else []))
         v = 0
         while v < 5 and self.bin('cu_qp_delta_abs', int(v > 0)):
@@ -1001,7 +1021,7 @@ class Picture:
             v = r.choice((r.randint(0, 3), r.randint(0, 40), r.randint(0, 40), r.randint(0, 600), r.randint(0, 600), r.choice((most, most - 1, most - 1, r.randint(0, most))))) if r.random() < 0.95 else r.randint(0, 40)
             if self.c.odds.get('dense'):
                 v = 0
-            v = {'level high': most, 'level low': most + 1, 'level far': 1 << 23}.get(self.fault, v)
+            v = {'level high': most, 'level low': most + 1, 'level far': 1 << 23}.get(self.c.fault, v)
             self.c.plan(remaining_bins(v, rice))
         v = 0
         while v < 4 and self.by('coeff_abs_level_remaining'):
@@ -1232,7 +1252,7 @@ def ptl(s):
     s.u(4, 'source_flags', 9), s.u(32, 'reserved', 0), s.u(12, 'reserved', 0), s.u(8, 'general_level_idc', 120)
 
 
-def draw_sets(r, small=False):
+def draw_sets(r, small=False, wide=False):
     """a VPS, an SPS and a PPS of a small picture, with whatever the I slices of Main 10 may have"""
     vps, sps, pps = Set(), Set(), Set()
     vps.u(4, 'id', 0), vps.u(2, 'base_layer', 3), vps.u(6, 'layers', 0), vps.u(3, 'sub_layers', 0), vps.u(1, 'nesting', 1)
@@ -1251,6 +1271,8 @@ def draw_sets(r, small=False):
     w, h = (unit * r.randint(1, max(1, most // unit)) for _ in range(2))
     if both:
         w, h = 16 * r.randint(3, 5), 16 * r.randint(2, 3)
+    if wide:
+        w, h = 272, 272
     depth = r.choice(((8, 8), (8, 8), (8, 8), (10, 10), (9, 9), (10, 9), (8, 10), (10, 8)))
     sps.u(4, 'vps', 0), sps.u(3, 'sub_layers', 0), sps.u(1, 'nesting', 1)
     ptl(sps)
@@ -1344,31 +1366,45 @@ def draw_segments(r, pic):
     return out
 
 
-def random_stream(seed, tables, small=False, dense=False):
+def random_stream(seed, tables, small=False, full=None):
     """(the byte stream, [(address, its Writer, SliceQpY, SAO flags, SliceAddrRs, dependent, data)], Picture, SPS, PPS)"""
     for go in range(100):   # (one with a level of 32768 in it is drawn again)
         try:
-            return drawn_stream(random.Random(seed * 1000 + go), tables, small, dense)
+            return drawn_stream(random.Random(seed * 1000 + go), tables, small, full)
         except Bad:
             pass
     raise SystemExit('seed %d: no stream' % seed)
 
 
-def drawn_stream(r, tables, small, dense):
-    vps, sps, pps = draw_sets(r, small)
+# streams that are as full as can be, or large: the sets they want, and their odds, 1 and more for always, below 0 for never
+FULL = {
+    # one CTU of 64x64, every sample with a level of 1, in transform blocks as large as they come
+    'levels': (lambda p: p.ctb == 6 and p.w == p.h == 64 and p.max_tb == 5 and p.pps.get('sign_data_hiding_enabled_flag'),
+               dict({n: 2 for n in ('cbf_luma', 'cbf_chroma', 'coded_sub_block_flag', 'sig_coeff_flag', 'last_sig_coeff_x_prefix',
+                                    'last_sig_coeff_y_prefix', 'last_sig_coeff_suffix')},
+                    dense=1, pcm_flag=-1, coeff_abs_level_greater1_flag=-1, split_cu_flag=-1, split_transform_flag=-1)),
+    # one CTU of 64 coding units, each of four transform units
+    'units': (lambda p: p.ctb == 6 and p.w == p.h == 64 and p.min_cb == 3,
+              dict(split_cu_flag=2, part_mode=-1, pcm_flag=-1, cbf_luma=0.1, cbf_chroma=0.1)),
+    # 289 CTUs in many slices: places past 255 samples, slices that begin past CTB 255, PCM samples past byte 1023
+    'wide': (lambda p: p.ctb == 4 and p.min_cb == 3 and p.pcm and p.pcm_min == 3 and min(p.pcm_depth) > 5 and not p.sync
+             and p.pps.get('dependent_slice_segments_enabled_flag'),
+             dict(cbf_luma=0.03, cbf_chroma=0.03, split_cu_flag=0.2, pcm_flag=0.02)),
+}
+
+
+def drawn_stream(r, tables, small, full):
+    vps, sps, pps = draw_sets(r, small, full == 'wide')
     pic = Picture(tables, sps, pps)
-    while dense and (pic.ctb < 6 or pic.w != 64 or pic.h != 64 or not pps.get('sign_data_hiding_enabled_flag')):
-        vps, sps, pps = draw_sets(r, small)
+    while full and not FULL[full][0](pic):
+        vps, sps, pps = draw_sets(r, small, full == 'wide')
         pic = Picture(tables, sps, pps)
     o = {'split_cu_flag': r.choice((0.3, 0.6, 0.9)), 'cbf_luma': r.choice((0.2, 0.6, 0.95)), 'cbf_chroma': r.choice((0.2, 0.6, 0.95)),
          'sig_coeff_flag': r.choice((0.1, 0.4, 0.9)), 'coded_sub_block_flag': r.choice((0.2, 0.7)), 'part_mode': r.choice((0.3, 0.7)),
          'split_transform_flag': r.choice((0.2, 0.6)), 'cu_transquant_bypass_flag': 0.3, 'sao_merge_flag': 0.3, 'sao_offset_abs': r.choice((0.5, 0.9, 0.97)),
          'coeff_abs_level_greater1_flag': r.choice((0.2, 0.6, 0.95)), 'coeff_abs_level_greater2_flag': r.choice((0.3, 0.8)),
          'last_sig_coeff_x_prefix': r.choice((0.4, 0.75, 0.95)), 'last_sig_coeff_y_prefix': r.choice((0.4, 0.75, 0.95)), 'pcm_flag': 0.3}
-    if dense:   # every sample has a level, of 1: a CTU of 64x64 with all it can hold
-        o = {'dense': 1, 'pcm_flag': 0, 'coeff_abs_level_greater1_flag': 0.0}
-        o.update({n: 1.1 for n in ('cbf_luma', 'cbf_chroma', 'coded_sub_block_flag', 'sig_coeff_flag', 'last_sig_coeff_x_prefix',
-                                   'last_sig_coeff_y_prefix', 'last_sig_coeff_suffix')})
+    o.update(FULL[full][1] if full else {})
     units = [b'\x40\x01' + vps.trailing(), b'\x42\x01' + sps.trailing(), b'\x44\x01' + pps.trailing()]
     begin = draw_segments(r, pic)
     out, bits, own = [], 0, None
@@ -1410,13 +1446,13 @@ def drawn_stream(r, tables, small, dense):
     return b''.join(b'\0\0\0\1' + u[:2] + prevented(u[2:]) for u in units), out, pic, sps, pps
 
 
-def random_one(seed, small=False, dense=False):
+def random_one(seed, small=False, full=None):
     """what HM and the port's own Reader make of a random stream; (seed, why not or None, words)"""
     if not WORK:
         WORK.extend((load('h265_slice_ref', 'scripts', 'refs', 'h265_slice_ref.py').gate, None, None, Tables()))
         os.makedirs(WORK[0].WORK, exist_ok=True)
     gate, tables = WORK[0], WORK[3]
-    stream, segs, pic, sps, pps = random_stream(seed, tables, small, dense)
+    stream, segs, pic, sps, pps = random_stream(seed, tables, small, full)
     path = os.path.join(gate.WORK, 'random-%d' % seed)
     with open(path, 'wb') as f:
         f.write(stream)
@@ -1501,8 +1537,8 @@ def emit():
 # ---------------------------------------------------------------------------
 # The suites' streams: of many small random ones as few as have, between them, all that any of them has
 # ---------------------------------------------------------------------------
-def small_one(seed, dense=False):
-    stream, segs, pic, _, _ = random_stream(seed, WORK[3], True, dense)
+def small_one(seed, full=None):
+    stream, segs, pic, _, _ = random_stream(seed, WORK[3], True, full)
     return seed, stream, pic.seen, segs
 
 
@@ -1513,7 +1549,28 @@ def summed(ref, words):
     return ref.signed(x)
 
 
-DENSE = 5   # the seed of the stream that is as full as one can be
+FULL_SEEDS = {'levels': 5, 'units': 1, 'wide': 1}
+FLIPPED = 32    # the small streams whose every bit is turned: those of one segment and fewer than 220 bytes, from the first on
+UNREAD, WRONG = 1, 57   # DR_ERR_TRUNCATED, H265_ERR_BAD_DATA
+
+
+def flips(seed):
+    """a sum over what a decoder makes of a small stream's data with each of their bits turned: DR_OK or the error, and
+    how many CTUs it read first"""
+    ref = load('h265_ps_ref', 'scripts', 'refs', 'h265_ps_ref.py')
+    _, segs, _, sps, pps = random_stream(seed, WORK[3], True)
+    (address, _, qp, sao, addr, dependent, data), = segs
+    x = 7
+    for bit in range(8 * len(data)):
+        turned = bytearray(data)
+        turned[bit >> 3] ^= 128 >> (bit & 7)
+        pic, said = Picture(WORK[3], sps, pps), 0
+        try:
+            pic.segment(Reader(WORK[3], bytes(turned)), address, addr, dependent, qp, sao[0], sao[1])
+        except Bad as e:
+            said = UNREAD if str(e) == 'past the end' else WRONG
+        x = ref.mix(ref.mix(x, said), pic.done)
+    return seed, ref.signed(x)
 
 
 def suite(n):
@@ -1529,27 +1586,35 @@ def suite(n):
             best = max(found, key=lambda f: (len(f[2] & left) / (len(f[1]) + 60), -f[0]))
             chosen.append(best)
             left -= best[2]
-        bad = [r for r in pool.starmap(random_one, [(f[0], True) for f in chosen]) + [random_one(DENSE, True, True)] if r[1]]
-    chosen.append(small_one(DENSE, True))
-    chosen[-1] = (0,) + chosen[-1][1:]
+        chosen = [(('seed %d' % f[0]), f[0], f) for f in sorted(chosen)]
+        full = [(what, -1 - i, small_one(seed, what)) for i, (what, seed) in enumerate(FULL_SEEDS.items())]
+        asked = [(f[0], True) for _, _, f in chosen] + [(seed, True, what) for what, seed in FULL_SEEDS.items()]
+        bad = [r for r in pool.starmap(random_one, asked) if r[1]]
+        turned = pool.map(flips, [k for _, k, f in chosen if len(f[1]) < 220 and len(f[3]) == 1][:FLIPPED], chunksize=1)
     if bad:   # (each is what HM reads, or there is no suite)
         raise SystemExit(bad)
-    print(SUITE_HEAD)
-    for i, (seed, stream, _, segs) in enumerate(sorted(chosen)):
+    print(SUITE_HEAD % n)
+    every = full + chosen
+    for i, (what, number, (_, stream, _, segs)) in enumerate(every):
         if i % 40 == 0:
             print('%sfn streams_%d(): i64 {' % ('    return 0;\n}\n' if i else '', i // 40))
         words = [w for s in segs for w in [s[0]] + s[1].words]
         values = [w for s in segs for w in [s[0]] + s[1].values]
-        print('    # %s: %d segments, %d bins' % ('seed %d' % seed if seed else 'every sample a level', len(segs), len(words) - len(segs)))
+        print('    # %s: %d segments, %d bins' % (what, len(segs), len(words) - len(segs)))
         h = stream.hex()
         for k in range(0, len(h), 100):
             print('    hx_add("%s");' % h[k:k + 100])
-        print('    kat_stream(%d, %d, %d);' % (seed, summed(ref, words), summed(ref, values)))
+        print('    kat_stream(%d, %d, %d);' % (number, summed(ref, words), summed(ref, values)))
     print('    return 0;\n}\nfn streams_all(): i64 {')
-    for k in range((len(chosen) + 39) // 40):
+    for k in range((len(every) + 39) // 40):
         print('    streams_%d();' % k)
-    print('    return %d;   # how many\n}' % len(chosen))
-    print('%d streams, %d bytes' % (len(chosen), sum(len(c[1]) for c in chosen)), file=sys.stderr)
+    print('    return %d;   # how many\n}' % len(every))
+    print('# every bit of a small stream\'s data turned, one at a time: a sum over the error and the CTUs read before it')
+    print('fn flips_all(): i64 {')
+    for seed, x in turned:
+        print('    kat_flips(%d, %d);' % (seed, x))
+    print('    return %d;\n}' % len(turned))
+    print('%d streams, %d bytes' % (len(every), sum(len(c[2][1]) for c in every)), file=sys.stderr)
 
 
 def contexts():
@@ -1568,95 +1633,109 @@ def contexts():
         print('    kat_contexts(%d, %d);' % (kind, ref.signed(x)))
 
 
-# what is written, and what the Reader says of it
+# what a Writer does against the standard, and what the Reader says of it
 FAULTS = {'delta low': r'CuQpDeltaVal -27', 'delta high': r'CuQpDeltaVal 26', 'delta low, 10 bits': r'CuQpDeltaVal -33',
           'delta high, 10 bits': r'CuQpDeltaVal 32', 'delta far': r'CuQpDeltaVal -?1000', 'level high': r'TransCoeffLevel 32768',
-          'level low': r'TransCoeffLevel -32769', 'level far': r'TransCoeffLevel', 'pcm alignment': r'alignment',
-          'tile of a slice': r'a slice goes on into another tile', 'tile of a segment': r'a segment goes on into another tile',
-          'end in a tile': r'a segment ends inside a tile',
-          'subset': r'end_of_subset_one_bit', 'no end': r'no end', 'row of a segment': r'a segment', 'row of a slice': r'a slice'}
+          'level low': r'TransCoeffLevel -32769', 'level far': r'TransCoeffLevel', 'offset': r'ivlOffset', 'offset behind pcm': r'ivlOffset',
+          'offset of a subset': r'ivlOffset', 'pcm stop bit': r'the last bit', 'pcm alignment': r'alignment',
+          'subset': r'end_of_subset_one_bit', 'subset stop bit': r'the last bit', 'subset alignment': r'alignment',
+          'end stop bit': r'the last bit', 'end alignment': r'alignment', 'no end': r'no end', 'tile of a slice': r'a slice goes on into another tile',
+          'tile of a slice, later': r'a slice goes on into another tile', 'tile of a segment': r'a segment goes on into another tile',
+          'end in a tile': r'a segment ends inside a tile', 'row of a slice': r'a slice goes on into another row',
+          'row of a slice, later': r'a slice goes on into another row', 'row of a segment': r'a segment goes on into another row'}
+
+
+def faulty_segments(fault, pic, dep_ok):
+    """[(first CTU, dependent, the CTU behind the last)] in the tile scan for a fault, the fault in the last; None where
+    the picture is not one for it"""
+    n, tiles = len(pic.ts_to_rs), len(set(pic.tile))
+    if fault.endswith('10 bits') and pic.depth[0] != 10 or 'segment' in fault + ('segment' if 'later' in fault else '') and not dep_ok:
+        return None
+    second = pic.tile.index(1) if tiles > 1 else n   # where the second tile begins
+    if fault.startswith('row'):
+        if not pic.sync or tiles > 1 or pic.wc < 2 or pic.hc < 2:
+            return None
+        second = pic.wc   # (or the second row)
+    elif fault.startswith(('tile', 'end in')):
+        if pic.sync or tiles < 2 or second < 2 or (fault == 'end in a tile' and pic.tile[second + 1:second + 2] != [1]):
+            return None
+    elif 'subset' in fault:
+        if not pic.sync and tiles < 2:
+            return None
+    elif fault == 'no end':
+        return None if pic.sync else [(0, 0, n + 1)]
+    if fault == 'end in a tile':
+        return [(0, 0, second + 1)]
+    if fault in ('row of a slice', 'tile of a slice'):
+        return [(1, 0, n)]
+    if 'later' in fault:   # the slice began inside, its first segment ends in time, and a second goes on
+        return [(1, 0, second), (second, 1, n)]
+    if fault in ('row of a segment', 'tile of a segment'):
+        return [(0, 0, 1), (1, 1, n)]
+    return [(0, 0, n)]
 
 
 def faulty():
-    """for each fault a small stream of one, as calls for tests/h265_cu.tcyr: the port's own Reader finds it"""
+    """for each fault a small stream of one, as calls for tests/h265_cu.tcyr: the port's own Reader finds it. Where the
+    fault does not end the writing the rest is as it should be, so that nothing else is wrong; where it does, some bins
+    follow, for what a decoder that saw nothing would go on with"""
     tables = Tables()
     for fault, reason in FAULTS.items():
         best, said = None, []
-        for seed in range(1, 400):
+        for seed in range(1, 700):
             r = random.Random(seed)
             sets = draw_sets(r, True)
-            pic = Picture(tables, sets[1], sets[2])
-            pic.fault = fault
-            row = fault.startswith('row')
-            if fault.endswith('10 bits') and pic.depth[0] != 10:
+            pic, again = (Picture(tables, sets[1], sets[2]) for _ in range(2))
+            plan = faulty_segments(fault, pic, sets[2].get('dependent_slice_segments_enabled_flag'))
+            if plan is None:
                 continue
-            if row != bool(pic.sync) and (row or fault == 'no end') or (fault == 'row of a segment' and not sets[2].get('dependent_slice_segments_enabled_flag')):
-                continue
-            tile, n = fault.startswith('tile'), len(pic.ts_to_rs)
-            stop, tiled = n, len(set(pic.tile)) > 1
-            if (tile or fault == 'end in a tile') and (not tiled or pic.sync):
-                continue
-            if tile and (pic.tile[0] != pic.tile[1] or (fault.endswith('segment') and not sets[2].get('dependent_slice_segments_enabled_flag'))):
-                continue
-            if fault == 'end in a tile':   # behind the first CTB of the second tile, which has more
-                stop = pic.tile.index(1) + 1
-                if stop == n or pic.tile[stop] != 1:
-                    continue
-            c = Writer(tables, r, {'pcm_flag': 0.5})
-            start = 1 if (row and pic.wc > 1) or tile else 0
-            pic.slice_addr[0] = 0
-            before = None
-            if fault in ('row of a segment', 'tile of a segment'):   # a dependent one, behind a first of one CTU
-                before = Writer(tables, r, {'pcm_flag': 0.5})
+            datas, why = [], None
+            own = pic.ts_to_rs[plan[0][0]]
+            for k, (ts, dependent, stop) in enumerate(plan):
+                head = pic.ts_to_rs[ts], own, dependent, 26, 0, 0
+                c = Writer(tables, r, {'pcm_flag': 0.5})
+                c.fault = fault if k == len(plan) - 1 else None
                 try:
-                    pic.segment(before, 0, 0, 0, 26, 0, 0, stop=1)
-                except Bad:   # (a level of 32768 drawn)
-                    continue
-                before = before.data()
-            if start and pic.tile[0] != pic.tile[1]:   # (a tile of one column: nothing begins inside a row of it)
-                continue
-            head = pic.ts_to_rs[start], 0 if before else pic.ts_to_rs[start], int(bool(before)), 26, 0, 0
-            try:
-                pic.segment(c, *head, stop=n + 1 if fault == 'no end' else stop)
-            except Bad:   # (as the Reader will)
-                pass
-            for _ in range(0 if fault == 'end in a tile' else 24):   # (what a decoder that saw nothing would go on with)
-                c.bypass('coeff_sign_flag')
-            data = c.data()
-            try:
-                again = Picture(tables, sets[1], sets[2])
-                if before:
-                    again.segment(Reader(tables, before), 0, 0, 0, 26, 0, 0)
-                again.segment(Reader(tables, data), *head)
-                continue
-            except Bad as e:
-                why = str(e)
+                    pic.segment(c, *head, stop=stop)
+                except Bad:   # (as the Reader will)
+                    for _ in range(24 if hasattr(c, 'low') and not pic.closed else 0):
+                        c.bypass('coeff_sign_flag')
+                datas.append((head, c.data()))
+                try:
+                    again.segment(Reader(tables, datas[-1][1]), *head)
+                except Bad as e:
+                    why = str(e)
+                    break
             said.append(why)
-            if not re.match(reason, why) or (best and len(best[1]) <= len(data)):
+            size = sum(len(d) for _, d in datas)
+            if why is None or len(datas) < len(plan) or not re.match(reason, why) or (best and best[0] <= size):
                 continue
-            best = seed, data, sets, before, head, why
+            best = size, seed, sets, datas, why
         if best is None:
             raise SystemExit('%s: no stream of it, only %s' % (fault, said))
-        seed, data, sets, before, head, why = best
+        _, seed, sets, datas, why = best
         print('    # %s: seed %d, %s' % (fault, seed, why))
-        for what, b in (('sps', sets[1].trailing()), ('pps', sets[2].trailing()), ('before', before), ('data', data)):
-            if b is None:
-                continue
+        parts = [('sps', sets[1].trailing(), ''), ('pps', sets[2].trailing(), '')]
+        parts += [('before', d, '%d, %d, %d' % h[:3]) for h, d in datas[:-1]]
+        parts.append(('data', datas[-1][1], '%d, %d, %d, "%s"' % (datas[-1][0][:3] + (fault,))))
+        for what, b, args in parts:
             h = b.hex()
             for k in range(0, len(h), 100):
                 print('    hx_add("%s");' % h[k:k + 100])
-            print('    bad_%s(%s);' % (what, '%d, %d, %d, "%s"' % (head[0], head[1], head[2], fault) if what == 'data' else ''))
+            print('    bad_%s(%s);' % (what, args))
 
 
 SUITE_HEAD = '''# tests/h265/streams.cyr — small random H.265 streams of one I picture each, for tests/h265_cabac.tcyr,
-# tests/h265_cu.tcyr and tests/h265_data.fcyr (0.10.1). Made by `scripts/refs/h265_data_ref.py suite N`, unchanged: a
+# tests/h265_cu.tcyr and tests/h265_data.fcyr (0.10.1). Made by `scripts/refs/h265_data_ref.py suite %d`, unchanged: a
 # port of the slice data's syntax written from the standard's text drew and encoded them; HM reads each as written.
-# They were chosen to have between them whatever N such streams have: every context variable of an I slice with both
+# They were chosen to have between them whatever so many streams have: every context variable of an I slice with both
 # values, block sizes and scans, tiles, wavefronts, dependent segments, I_PCM, lossless blocks, bit depths 8 to 10,
-# levels to 16 bits, QPs at both ends. The first, number 0, is one CTU of 64x64 with a level at every sample.
+# levels to 16 bits, QPs at both ends. The first three are full: a CTU of 64x64 with a level at every sample, one of 64
+# coding units and 256 transform units, and a picture of 289 CTUs.
 #
-# The including file has hx_add( hex ), which adds to a stream, and kat_stream( seed, bins, values ), which takes the
-# stream so far: a sum over each segment's address and words, of its bins and of its values (tests/h265/words.cyr).'''
+# The including file has hx_add( hex ), which adds to a stream, and kat_stream( number, bins, values ), which takes the
+# stream so far: a sum over each segment's address and words, of its bins and of its values (tests/h265/words.cyr). Who
+# calls flips_all has kat_flips( number, sum ).'''
 
 
 if __name__ == '__main__':
