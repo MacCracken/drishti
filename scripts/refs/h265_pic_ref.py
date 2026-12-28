@@ -17,6 +17,7 @@ hangs what the clauses make of the elements.
   h265_pic_ref.py suite N             of N small random streams as few as have all that any of them has, for
                                       tests/h265/pictures.cyr: each with a sum over its picture in each state
 """
+import array
 import hashlib
 import importlib.util
 import multiprocessing
@@ -25,8 +26,6 @@ import random
 import re
 import subprocess
 import sys
-
-import numpy as np
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 
@@ -94,9 +93,9 @@ class Tables(data.Tables):
         assert sorted(self.angle) == list(range(2, 35)) and sorted(self.inv_angle) == list(range(11, 26))
         left, right = matrix(lines, r'transMatrixCol0to15 =', 32), matrix(lines, r'transMatrixCol16to31 =', 32)
         # as printed: a row for each n, m along it (8-319), (8-321): transMatrix[ m ][ n ] is dct[ n ][ m ]
-        self.dct = np.array([a + b for a, b in zip(left, right)], dtype=np.int64)
-        self.dst = np.array(matrix(lines, r'transMatrix = *$', 4), dtype=np.int64)
-        assert self.dct.shape == (32, 32) and self.dst.shape == (4, 4)
+        self.dct = [a + b for a, b in zip(left, right)]
+        self.dst = matrix(lines, r'transMatrix = *$', 4)
+        assert [len(x) for x in self.dct] == [32] * 32 and [len(x) for x in self.dst] == [4] * 4
         t = rows_of(between(lines, 'Table 8-10 – ', r'8\.6\.2'), 'qPi', 'QpC')
         assert t['qPi'][0] == '< 30' and t['QpC'][0] == '= qPi' and t['QpC'][-1] == '= qPi − 6' and t['qPi'][-1] == '> 43'
         self.qpc = {int(a): int(b) for a, b in zip(t['qPi'][1:-1], t['QpC'][1:-1])}
@@ -210,29 +209,37 @@ LOW, HIGH = -(1 << 15), (1 << 15) - 1
 
 def scaled(level, n, qp, depth, factor):   # 8.6.3
     shift = depth + (n.bit_length() - 1) + 10 - 15
-    d = np.zeros((n, n), dtype=np.int64)
+    d = [[0] * n for _ in range(n)]
     for (y, x), v in level.items():
         m = factor[y][x] if factor else 16
-        d[y, x] = clip3(LOW, HIGH, (((v * m * LEVEL_SCALE[qp % 6]) << (qp // 6)) + (1 << (shift - 1))) >> shift)
+        d[y][x] = clip3(LOW, HIGH, (((v * m * LEVEL_SCALE[qp % 6]) << (qp // 6)) + (1 << (shift - 1))) >> shift)
     return d
+
+
+def transformed(m, x):   # 8.6.4.2: (8-315), (8-317): m[ j ] the coefficients of the j-th input, for a size whose rows of transMatrix they are
+    y = [0] * len(x)
+    for j, v in enumerate(x):
+        if v:
+            y = [a + v * b for a, b in zip(y, m[j])]
+    return y
 
 
 def residual(t, level, n, qp, depth, factor, skip, bypass, dst):
     """r, as rows"""
     if bypass:
-        r = np.zeros((n, n), dtype=np.int64)
-        for at, v in level.items():
-            r[at] = v
+        r = [[0] * n for _ in range(n)]
+        for (y, x), v in level.items():
+            r[y][x] = v
         return r
     d = scaled(level, n, qp, depth, factor)
     if skip:
-        r = d << (5 + n.bit_length() - 1)   # (8-298)
+        r = [[v << (5 + n.bit_length() - 1) for v in row] for row in d]   # (8-298)
     else:
-        m = t.dst if dst else t.dct[::32 // n, :n]   # (8-317): row j * 32 / nTbS
-        g = np.clip((m.T @ d + 64) >> 7, LOW, HIGH)   # (8-314): each column of d
-        r = g @ m   # each row of g
+        m = t.dst if dst else [row[:n] for row in t.dct[::32 // n]]   # (8-317): transMatrix[ i ][ j * 32 / nTbS ]
+        g = [[clip3(LOW, HIGH, (v + 64) >> 7) for v in transformed(m, column)] for column in zip(*d)]   # (8-314), by columns
+        r = [transformed(m, row) for row in zip(*g)]
     shift = 20 - depth
-    return (r + (1 << (shift - 1))) >> shift   # (8-299)
+    return [[(v + (1 << (shift - 1))) >> shift for v in row] for row in r]   # (8-299)
 
 
 def scaling_factors(lists, dc):   # (7-44) to (7-49), as rows, for matrixId 0 to 5
@@ -384,7 +391,7 @@ class Decoded(data.Picture):
         for y in range(n):   # 8.6.7
             row = s[yt + y]
             for x in range(n):
-                v = pred[y][x] + (int(res[y, x]) if res is not None else 0)
+                v = pred[y][x] + (res[y][x] if res is not None else 0)
                 row[xt + x] = clip3(0, (1 << depth) - 1, v)
 
     # -- 8.7.2 ----------------------------------------------------------------
@@ -393,6 +400,9 @@ class Decoded(data.Picture):
 
     def tile_at(self, x, y):
         return self.tile[self.rs_to_ts[(y >> self.ctb) * self.wc + (x >> self.ctb)]]
+
+    def tile_place(self, x, y):
+        return divmod(self.tile_at(x, y), self.pps.get('num_tile_columns_minus1') + 1)[::-1]
 
     def unfiltered(self, x, y):   # a sample of the luma location ( x, y ) that no in-loop filter changes
         at = (y >> 2) * self.w4 + (x >> 2)
@@ -531,7 +541,7 @@ class Decoded(data.Picture):
             if not self.heads[later]['across']:
                 return 'slice', later == a
         if not self.pps.get('loop_filter_across_tiles_enabled_flag', 1) and self.tile_at(x, y) != self.tile_at(xn, yn):
-            return 'tile'
+            return 'tile', *(sum(b <= v for b in (1, 2)) if v else 0 for v in self.tile_place(max(x, xn), max(y, yn))), xn - x, yn - y
         return None
 
     # -- the three states ------------------------------------------------------
@@ -545,7 +555,7 @@ class Decoded(data.Picture):
 
     def samples_now(self):
         """each component's samples as D.3.20 arranges them"""
-        return [b''.join(np.array(s, dtype='<u1' if self.depth[c > 0] == 8 else '<u2').tobytes() for s in [self.s[c]]) for c in range(3)]
+        return [b''.join(array.array('B' if self.depth[c > 0] == 8 else 'H', row).tobytes() for row in self.s[c]) for c in range(3)]
 
 
 def hm_pictures(hm, path):
@@ -632,7 +642,7 @@ def summed(rows):
     x = 7
     for row in rows:
         for v in row:
-            x = ps.mix(x, int(v))
+            x = ps.mix(x, v)
     return ps.signed(x)
 
 
@@ -692,7 +702,7 @@ def kernels():
                         if (y, c) not in level:   # (0 too: a level that is none)
                             level[y, c] = v
                     res = residual(t, level, n, qp, depth, factor, name == 'SKIP', name == 'BYPASS', name == 'DST')
-                    x = ps.mix(x, summed([[clip3(0, (1 << depth) - 1, pred[y][c] + int(res[y, c])) for c in range(n)] for y in range(n)]) & 0xFFFFFFFF)
+                    x = ps.mix(x, summed([[clip3(0, (1 << depth) - 1, pred[y][c] + res[y][c]) for c in range(n)] for y in range(n)]) & 0xFFFFFFFF)
                 print('    kat_residual(%d, H265R_%s, %d, %d, %d);' % (seed, name, log2, depth, ps.signed(x)))
     print('    # h265_db_luma and h265_db_chroma: 400 edges each, both ways, with any thresholds')
     for depth in (8, 9, 10):
@@ -758,6 +768,39 @@ def kernels():
                     made[y][c] = clip3(0, top, v + off[i])
             x = ps.mix(x, summed(made) & 0xFFFFFFFF)
         print('    kat_offsets(%d, %d, %d);' % (seed, depth, ps.signed(x)))
+    print('    # blocks of one level, the first: 600 of 4x4 at each depth')
+    for depth in (8, 9, 10):
+        seed += 1
+        r, x = Draw(seed), 7
+        for _ in range(600):
+            qp, v, pred = r(52 + 6 * (depth - 8)), r(61) - 30, r(1 << depth)
+            res = residual(t, {(0, 0): v}, 4, qp, depth, None, False, False, False)
+            x = ps.mix(x, clip3(0, (1 << depth) - 1, pred + res[3][3]))
+        print('    kat_first(%d, %d, %d);' % (seed, depth, ps.signed(x)))
+    print('    # the two filters of 32x32: 300 rows of neighbours at each depth, straight but for the middle samples')
+    for depth in (8, 9, 10):
+        seed += 1
+        r, x, top = Draw(seed), 7, (1 << depth) - 1
+        for _ in range(300):
+            a, c, b, limit = r(top + 1), r(top + 1), r(top + 1), 1 << (depth - 5)
+            q = [a] * 32 + [(a + c) >> 1] + [c] * 63 + [(b + c) >> 1] + [b] * 32
+            for i, (e, m) in enumerate(((a, 32), (b, 96))):   # 2 * the middle sample is so far from the sum of the ends
+                far = (limit + r(5) - 2) * (1 - 2 * r(2)) if r(3) else r(2 * limit) - limit
+                q[m] = clip3(0, top, (e + c - far) >> 1)
+                q[m - 1] = q[m + 1] = r(top + 1)
+            p = {((-1, 63 - i) if i <= 64 else (i - 65, -1)): v for i, v in enumerate(q)}
+            f, _ = filtered(p, 32, 0, 0, 1, depth)
+            x = ps.mix(x, summed([[f[-1, 63 - i] for i in range(64)], [f[-1, -1]], [f[i, -1] for i in range(64)]]) & 0xFFFFFFFF)
+        print('    kat_strong(%d, %d, %d);' % (seed, depth, ps.signed(x)))
+    print('    # 7.4.5: ScalingFactor of every size and matrixId out of lists of any values')
+    seed += 1
+    r, x = Draw(seed), 7
+    lists = [[[1 + r(255) for _ in range(64)] for _ in range(6)] for _ in range(4)]
+    f = scaling_factors(lists, [[1 + r(255) for _ in range(6)] for _ in range(2)])
+    for size in range(4):
+        for m in range(6) if size < 3 else (0, 3):
+            x = ps.mix(x, summed(f[size, m]) & 0xFFFFFFFF)
+    print('    kat_factors(%d, %d);' % (seed, ps.signed(x)))
     print('    # Tables 8-12 and 8-10')
     print('    kat_tables(%d, %d);' % (summed([t.beta, t.tc]), summed([[qp if qp < 30 else qp - 6 if qp > 43 else t.qpc[qp] for qp in range(-24, 58)]])))
 
@@ -765,7 +808,7 @@ def kernels():
 def tables():
     """that the tables as src/ has them are the standard's"""
     t = Tables()
-    first = [int(v) for v in t.dct[:, 0]]
+    first = [row[0] for row in t.dct]
 
     def cosine(m, n):
         i = ((2 * m + 1) * n) & 127
@@ -818,22 +861,22 @@ def suite(n):
         for k in range(0, len(h), 100):
             print('    hx_add("%s");' % h[k:k + 100])
         print('    kat_picture(%d, %d, %d, %d);' % (seed, *sums))
-    print('    return 0;\n}\nfn pictures_all(): i64 {')
+    print('    return 0;\n}\nfn pictures_first(): i64 { return pictures_0(); }   # some of them\nfn pictures_all(): i64 {')
     for k in range((len(chosen) + 39) // 40):
         print('    pictures_%d();' % k)
     print('    return %d;   # how many\n}' % len(chosen))
     print('%d streams have %d things; %d streams, %d bytes' % (n, len(want), len(chosen), sum(len(c[1]) for c in chosen)), file=sys.stderr)
 
 
-SUITE_HEAD = '''# tests/h265/pictures.cyr — small random H.265 streams of one I picture each, for tests/h265_recon.tcyr (0.10.2). Made by
-# `scripts/refs/h265_pic_ref.py suite %d`, unchanged: a port of clause 8 written from the standard's text drew them and
-# made their pictures; HM makes the same in each state. They were chosen to have between them whatever so many streams
-# have: every mode with each block size, missing neighbours, both filters of them, scaling lists, transform skip, I_PCM
-# and lossless blocks beside filtered ones, each decision of the deblocking filter, borders of slices and tiles with
-# their filters on and off, both kinds of offset at each border, bit depths 8 to 10, QPs at both ends.
+SUITE_HEAD = '''# tests/h265/pictures.cyr — small random H.265 streams of one I picture each, for tests/h265_recon.tcyr (0.10.2). Made
+# by `scripts/refs/h265_pic_ref.py suite %d`, unchanged: a port of clause 8 written from the standard's text drew them
+# and made their pictures; HM makes the same in each state. They were chosen to have between them whatever so many
+# streams have: every mode with each block size, missing neighbours, both filters of them, scaling lists, transform
+# skip, I_PCM and lossless blocks beside filtered ones, each decision of the deblocking filter, borders of slices and
+# tiles with their filters on and off, both kinds of offset at each border, bit depths 8 to 10, QPs at both ends.
 #
-# The including file has hx_add( hex ), which adds to a stream, and kat_picture( seed, constructed, deblocked, offset ),
-# which takes the stream so far: a sum over the hashes of its picture's components in each state.'''
+# The including file has hx_add( hex ), which adds to a stream, and kat_picture( seed, constructed, deblocked, offset
+# ), which takes the stream so far: a sum over the hashes of its picture's components in each state.'''
 
 
 MOST = 416 * 240   # luma samples of a picture that `check` decodes

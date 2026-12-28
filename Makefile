@@ -206,7 +206,8 @@ BUILT = build/drishti-* build/tools-test.* build/bench build/h264-bench* build/h
         build/h264-conformance build/conformance-input.* build/conformance-out-*.yuv build/enc-input.* \
         build/enc-out.ivf build/hdr-rewrite-input.ivf build/hdr-rewrite.emit build/writer-*.ivf build/bench-input.* \
         build/bench-out.ivf build/h264-input.* build/h264-out.yuv build/h264-trace.txt build/h264-rewrite.bin \
-        build/h264-enc.* build/h264-enc-recon.yuv build/h265-conformance build/h265-input.265 build/h265-trace.txt
+        build/h264-enc.* build/h264-enc-recon.yuv build/h265-conformance build/h265-input.265 build/h265-trace.txt \
+        build/h265-data.bin build/h265-pictures.txt build/h265-out.yuv
 
 .PHONY: clean
 clean:

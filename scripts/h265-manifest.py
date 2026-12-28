@@ -15,7 +15,7 @@ Columns, tab-separated:
   md5      of every output picture, in output order, cropped, Y Cb Cr, one byte a sample at 8 bits and two above
   bytes    the length of that output
   from     the 0.10.x release that must decode it: 2 I slices alone, 3 P and B with short-term pictures, 4 every tool of
-           the references, 5 tiles, wavefronts and dependent slices, 6 more than 8 bits (roadmap, § 0.10.x)
+           the references, 5 P and B with tiles, wavefronts and dependent slices, 6 more than 8 bits (roadmap, § 0.10.x)
 
 beyond: DIR holds a directory for each of the folders RExt (49 zips), SCC (15), MV-HEVC (9), SHVC (70) and 3D-HEVC (27)
 beside HEVC_v1. Columns: folder, name, sha256, member, and
@@ -46,10 +46,10 @@ REFS = ('long_term_ref_pics_present_flag', 'lists_modification_present_flag', 'w
 def release(name, heads, types, depths):
     if depths != {8}:
         return 6
-    if any(1 in heads.get(k, ()) for k in PARALLEL):
-        return 5
     if heads.get('slice_type') == {2}:
         return 2
+    if any(1 in heads.get(k, ()) for k in PARALLEL):
+        return 5
     if any(1 in heads.get(k, ()) for k in REFS) or types & {16, 17, 18} or name.split('_')[0] in REFERENCES:
         return 4
     return 3

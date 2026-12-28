@@ -1,0 +1,510 @@
+# tests/h265_dec.tcyr — the H.265 streaming decoder (src/h265_dec.cyr, with the frames and the output of
+# src/h265_dpb.cyr, 0.10.2): random streams whose pictures are shown in another order than they are decoded in, against
+# a port of C.5.2 that HM agrees with (tests/h265/orders.cyr), and streams of a picture each, of any size and depth,
+# against the port of clause 8 (tests/h265/pictures.cyr), through one decoder one after another; what it refuses and
+# why; where it stops; what it leaves out; its memory. Every block it takes has a guard behind it (dr_alloc_set_guard).
+
+include "src/main.cyr"
+include "tests/h265/md5.cyr"
+
+var D = 0;          # the decoder
+var S_Buf = 0;      # a stream, and its bytes
+var S_Len = 0;
+var U_At = 0;       # its units: where each begins, and its bytes
+var U_Len = 0;
+var U_N = 0;
+var S_All = 0;      # every stream so far, one behind another, and what came out of all
+var S_AllLen = 0;
+var T_Pictures = 0;
+var T_What = 0;
+var T_Quick = 0;    # so many streams, but one, are run and held to nothing but their end; 1: none is run. 0: each is
+# held
+
+fn mix(x, v): i64 { return (x * 1000003) ^ v; }
+fn hx_nibble(c): i64 {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+fn hx_add(s: cstring): i64 {
+    var i = 0;
+    while (load8(s + i) != 0) {
+        store8(S_Buf + S_Len, (hx_nibble(load8(s + i)) << 4) | hx_nibble(load8(s + i + 1)));
+        S_Len = S_Len + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+# the stream's units
+fn units(): i64 {
+    var scan = alloc(DR_ANNEXB_SIZE);
+    dr_annexb_start(scan, S_Buf, S_Len);
+    U_N = 0;
+    while (dr_annexb_next(scan, U_At + (U_N * 8), U_Len + (U_N * 8)) == DR_OK) { U_N = U_N + 1; }
+    return U_N;
+}
+fn push(k): i64 { return h265_decoder_push(D, load64(U_At + (k * 8)), load64(U_Len + (k * 8))); }
+fn unit_type(k): i64 { return (load8(load64(U_At + (k * 8))) >> 1) & 63; }
+
+# a picture's MD5, its first eight bytes: of all three planes as one, or a sum over each one's
+fn md5_samples(f, p): i64 {
+    var y = 0;
+    while (y < dr_frame_plane_height(f, p)) {
+        var x = 0;
+        while (x < dr_frame_plane_width(f, p)) {
+            var v = dr_frame_get(f, p, x, y);
+            md5_byte(v & 255);
+            if (dr_frame_plane_depth(f, p) > 8) { md5_byte(v >> 8); }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+fn md5_whole(f): i64 {
+    var hash[16];   # bytes
+    md5_begin();
+    md5_samples(f, 0);
+    md5_samples(f, 1);
+    md5_samples(f, 2);
+    md5_end(&hash);
+    return load64(&hash);
+}
+fn md5_each(f): i64 {
+    var x = 7;
+    var p = 0;
+    while (p < 3) {
+        var hash[16];   # bytes
+        md5_begin();
+        md5_samples(f, p);
+        md5_end(&hash);
+        x = mix(x, load64(&hash));
+        p = p + 1;
+    }
+    return x;
+}
+
+# ---- C.5.2, unit by unit, and the same stream as a buffer ----
+fn kept(): i64 {   # the stream joins the others
+    dr_copy(S_All + S_AllLen, S_Buf, S_Len + 8);
+    S_AllLen = S_AllLen + S_Len;
+    S_Len = 0;
+    return 0;
+}
+fn kat_order(seed, pictures, when, what, tick, scale): i64 {
+    if (T_Quick != 0) {
+        S_Len = 0;
+        return 0;
+    }
+    units();
+    var w = 7;
+    var x = 7;
+    var n = 0;
+    var k = 0;
+    var bad = 0;
+    var f = 0;
+    while (k <= U_N) {
+        var e = DR_OK;
+        if (k < U_N) { e = push(k); } else { e = h265_decoder_flush(D); }
+        if (e != DR_OK) { bad = e; }
+        f = h265_decoder_output(D);
+        while (f != 0) {
+            w = mix(mix(w, k), h265_decoder_output_poc(D));
+            x = mix(x, md5_whole(f));
+            n = n + 1;
+            f = h265_decoder_output(D);
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, DR_OK, "every unit of the stream is taken");
+    if (n != pictures) { println(seed); }
+    assert_eq(n, pictures, "as many pictures come out as the port says");
+    assert_eq(w, when, "each behind the same unit, by its order count");
+    assert_eq(x, what, "and with the samples it was made with");
+    assert_eq(h265_decoder_tick(D), tick, "the clock tick, of the SPS or the VPS");
+    assert_eq(h265_decoder_time_scale(D), scale, "its time scale");
+    T_Pictures = T_Pictures + n;
+    # the same out of a buffer: a call ends where a picture is ready
+    var at = 0;
+    x = 7;
+    n = 0;
+    while (at < S_Len) {
+        var used = 0;
+        if (h265_decoder_push_annexb(D, S_Buf + at, S_Len - at, &used) != DR_OK) { bad = 1; }
+        if (used <= 0) { bad = 2; }
+        if ((load64(h265_decoder_dpb(D) + H265DPB_READY) == 0) && (used != (S_Len - at))) { bad = 3; }
+        at = at + used;
+        f = h265_decoder_output(D);
+        while (f != 0) {
+            x = mix(x, md5_whole(f));
+            n = n + 1;
+            f = h265_decoder_output(D);
+        }
+        if (bad != 0) { at = S_Len; }
+    }
+    h265_decoder_flush(D);
+    f = h265_decoder_output(D);
+    while (f != 0) {
+        x = mix(x, md5_whole(f));
+        n = n + 1;
+        f = h265_decoder_output(D);
+    }
+    assert_eq(bad, 0, "the buffer is used up, a picture at a time");
+    assert_eq(n, pictures, "the same pictures come out of it");
+    assert_eq(x, what, "the same samples");
+    return kept();
+}
+include "tests/h265/orders.cyr"
+
+# ---- whole pictures, and what a missing segment does ----
+fn kat_picture(seed, constructed, deblocked, offset): i64 {
+    if (T_Quick == 1) {
+        S_Len = 0;
+        return 0;
+    }
+    units();
+    var k = 0;
+    var e = DR_OK;
+    while (k < U_N) {
+        if (e == DR_OK) { e = push(k); }
+        k = k + 1;
+    }
+    if (e == DR_OK) { e = h265_decoder_flush(D); }
+    if (T_Quick != 0) {
+        while (h265_decoder_output(D) != 0) { e = e + 0; }
+        S_Len = 0;
+        T_Quick = T_Quick - 1;
+        return e;
+    }
+    assert_eq(e, DR_OK, "every unit of the stream is taken");
+    var f = h265_decoder_output(D);
+    assert_neq(f, 0, "its picture comes out");
+    if (f != 0) {
+        assert_eq(md5_each(f), offset, "as the port makes it");
+        var s = h265_decoder_sps(D);
+        assert_eq(dr_frame_width(f), h265_sps_width(s), "of the SPS's width");
+        assert_eq(dr_frame_height(f), h265_sps_height(s), "and height");
+        assert_eq(dr_frame_plane_depth(f, 0), h265_sps_bit_depth_luma(s), "its luma's depth");
+        assert_eq(dr_frame_plane_depth(f, 2), h265_sps_bit_depth_chroma(s), "its chroma's");
+    }
+    assert_eq(h265_decoder_output(D), 0, "and nothing else");
+    assert_eq(h265_decoder_output_poc(D), 0, "of which there is no order count");
+    T_Pictures = T_Pictures + 1;
+    # without its last segment
+    if (U_N > 4) {
+        k = 0;
+        while (k < (U_N - 1)) {
+            push(k);
+            k = k + 1;
+        }
+        assert_eq(h265_decoder_err(D), DR_OK, "a segment that is not there is no error yet");
+        assert_eq(h265_decoder_flush(D), H265_ERR_MISSING_CTB, "but the picture is incomplete");
+        assert_eq(h265_decoder_output(D), 0, "and does not come out");
+        assert_eq(push(0), H265_ERR_MISSING_CTB, "the error stays");
+        assert_eq(h265_decoder_flush(D), H265_ERR_MISSING_CTB, "for a flush too");
+        assert_eq(h265_decoder_reset(D), DR_OK, "until a reset");
+        # without its first: a segment of no picture
+        push(1);
+        push(2);
+        assert_eq(push(4), H265_ERR_BAD_SLICE, "a segment whose picture never began");
+        h265_decoder_reset(D);
+    }
+    return kept();
+}
+include "tests/h265/pictures.cyr"
+
+# ---- one buffer of all of it, and memory ----
+fn all_once(): i64 {
+    var at = 0;
+    var x = 7;
+    T_What = 0;
+    while (at < S_AllLen) {
+        var used = 0;
+        var e = h265_decoder_push_annexb(D, S_All + at, S_AllLen - at, &used);
+        if (e != DR_OK) { return 0 - e; }
+        at = at + used;
+        var f = h265_decoder_output(D);
+        while (f != 0) {
+            x = mix(x, md5_whole(f));
+            T_What = T_What + 1;
+            f = h265_decoder_output(D);
+        }
+    }
+    h265_decoder_flush(D);
+    var g = h265_decoder_output(D);
+    while (g != 0) {
+        x = mix(x, md5_whole(g));
+        T_What = T_What + 1;
+        g = h265_decoder_output(D);
+    }
+    return x;
+}
+fn test_joined(): i64 {
+    var x = all_once();
+    assert_eq(T_What, T_Pictures, "streams joined end to end, of every size and depth: every picture comes out");
+    var before = dr_alloc_global_bytes();
+    dr_alloc_set_poison(1);
+    assert_eq(all_once(), x, "the same pictures again, with all that is given back poisoned");
+    dr_alloc_set_poison(0);
+    assert_eq(dr_alloc_global_bytes() - before, 0, "and no memory taken for them");
+    return 0;
+}
+
+# ---- by hand: headers of TRAIL_R pictures for the last stream of orders.cyr ----
+var H = 0;
+fn hb(v, n): i64 { return dr_bw_put_bits(H, v, n); }
+# a P slice of the picture behind order count 0, of an SPS whose log2 of MaxPicOrderCntLsb is `bits`
+fn p_slice(bits): i64 {
+    H = dr_bw_init(64);
+    hb(0x0201, 16);                 # TRAIL_R, TemporalId 0
+    hb(3, 2);                       # first_slice_segment_in_pic_flag, slice_pic_parameter_set_id 0
+    hb(2, 3);                       # slice_type 1: P
+    hb(1, 1);                       # pic_output_flag
+    hb(1, bits);                    # slice_pic_order_cnt_lsb
+    hb(0, 1);                       # short_term_ref_pic_set_sps_flag; then st_ref_pic_set( 0 )
+    hb(2, 3);                       # num_negative_pics 1
+    hb(1, 1);                       # num_positive_pics 0
+    hb(3, 2);                       # delta_poc_s0_minus1 0, used_by_curr_pic_s0_flag 1
+    hb(0, 1);                       # num_ref_idx_active_override_flag
+    hb(1, 1);                       # five_minus_max_num_merge_cand 0
+    hb(1, 1);                       # slice_qp_delta 0
+    hb(1, 1);                       # alignment_bit_equal_to_one
+    return dr_bw_bytes(H);
+}
+var F_First = 0;    # the first stream of orders.cyr that begins with an IDR picture: its parameter sets and that
+# picture
+var F_Len = 0;
+var F_Bits = 0;
+fn first_idr(): i64 {
+    S_Buf = S_All;
+    S_Len = S_AllLen;
+    units();
+    var k = 0;
+    while ((unit_type(k) != H265_NAL_IDR_W_RADL) && (unit_type(k) != H265_NAL_IDR_N_LP)) { k = k + 1; }
+    # back to its sets
+    var s = k;
+    while (unit_type(s) != H265_NAL_VPS_NUT) { s = s - 1; }
+    F_First = s;
+    F_Len = k - s;
+    return 0;
+}
+# the sets and the pictures up to the IDR picture into the decoder, begun again
+fn begin(): i64 {
+    h265_decoder_reset(D);
+    var k = 0;
+    while (k < 3) { push(F_First + k); k = k + 1; }
+    return push(F_First + F_Len);
+}
+fn drain(): i64 {
+    var n = 0;
+    while (h265_decoder_output(D) != 0) { n = n + 1; }
+    return n;
+}
+
+fn test_refusals(): i64 {
+    begin();
+    assert_eq(h265_decoder_err(D), DR_OK, "an IDR picture of an I slice");
+    var bits = load64(h265_decoder_sps(D) + H265SPS_POC_BITS);
+    var n = p_slice(bits);
+    assert_eq(h265_decoder_push(D, dr_bw_buf(H), n), DR_ERR_UNSUPPORTED, "a P slice is not decoded yet");
+    assert_eq(h265_decoder_refusal(D), H265_REFUSE_NOT_YET, "and says so");
+    assert_streq(h265_refusal_name(h265_decoder_refusal(D)), "not-yet", "by name");
+    assert_eq(h265_decoder_flush(D), DR_ERR_UNSUPPORTED, "the flush says it again");
+    h265_decoder_reset(D);
+    assert_eq(h265_decoder_refusal(D), H265_REFUSE_NONE, "a reset forgets it");
+    assert_eq(h265_decoder_sps(D), 0, "and the sets");
+    # chroma_format_idc, "010" at bit 105 of the SPS's RBSP, made "011": 4:2:2
+    var sps = load64(U_At + ((F_First + 1) * 8));
+    var at = 2;
+    var left = 13;
+    var zeros = 0;
+    while (left > 0) {   # over the emulation prevention bytes
+        if ((zeros >= 2) && (load8(sps + at) == 3)) {
+            zeros = 0;
+        } else {
+            if (load8(sps + at) == 0) { zeros = zeros + 1; } else { zeros = 0; }
+            left = left - 1;
+        }
+        at = at + 1;
+    }
+    store8(sps + at, load8(sps + at) ^ 16);
+    assert_eq(begin(), DR_ERR_UNSUPPORTED, "4:2:2 is not decoded");
+    assert_eq(h265_decoder_refusal(D), H265_REFUSE_CHROMA_FORMAT, "for its chroma format");
+    assert_eq(push(F_First), DR_ERR_UNSUPPORTED, "nor is anything behind it");
+    assert_eq(h265_decoder_refusal(D), H265_REFUSE_CHROMA_FORMAT, "for the first reason still");
+    store8(sps + at, load8(sps + at) ^ 16);
+    # the limit on a picture's size
+    assert_eq(h265_decoder_set_frame_size_limit(D, 255), DR_OK, "a limit");
+    assert_eq(begin(), DR_ERR_OVERSIZE, "a picture of 256 samples is more than 255");
+    assert_eq(h265_decoder_refusal(D), H265_REFUSE_NONE, "which is no refusal");
+    assert_eq(h265_decoder_set_frame_size_limit(D, 256), DR_OK, "another");
+    assert_eq(h265_decoder_set_frame_size_limit(D, 0 - 1), DR_ERR_BOUNDS, "none below 0, the last stays");
+    assert_eq(begin(), DR_OK, "and not more than 256");
+    assert_eq(load64(D + H265DEC_LIMIT), 256, "which a reset leaves");
+    h265_decoder_set_frame_size_limit(D, 0);
+    return 0;
+}
+
+# what is passed over, and what is not
+fn test_units(): i64 {
+    h265_decoder_reset(D);
+    var u = alloc(16);
+    var n = p_slice(4);
+    assert_eq(h265_decoder_push(D, dr_bw_buf(H), n), DR_OK, "a picture before the first IRAP picture is passed over");
+    assert_eq(h265_decoder_flush(D), DR_OK, "with nothing to flush");
+    assert_eq(drain(), 0, "and nothing out");
+    store64(u, 0xFFFFFFFFFFFF0144);   # a PPS of nuh_layer_id 32: its first byte 0x45, the second 0x01
+    store8(u, 0x45);
+    assert_eq(h265_decoder_push(D, u, 8), DR_OK, "units of other layers are not read");
+    store8(u, 41 << 1);
+    assert_eq(h265_decoder_push(D, u, 8), DR_OK, "nor those of reserved types");
+    store8(u, 22 << 1);
+    assert_eq(h265_decoder_push(D, u, 8), DR_OK, "of slices neither");
+    store8(u, 32 << 1);
+    assert_eq(h265_decoder_push(D, u, 8), DR_OK, "a VPS that does not parse is passed over");
+    store8(u, 34 << 1);
+    store64(u + 2, 0);
+    var e = h265_decoder_push(D, u, 8);
+    assert_neq(e, DR_OK, "a PPS that does not is an error");
+    assert_eq(h265_decoder_err(D), e, "the decoder's");
+    assert_eq(begin(), DR_OK, "until a reset");
+    drain();
+    h265_decoder_reset(D);
+    store64(u, 0);
+    assert_eq(h265_decoder_push(D, u, 2), H265_ERR_TEMPORAL_ID0, "a unit's header that is wrong");
+    h265_decoder_reset(D);
+    assert_eq(h265_decoder_push(D, u, 1), DR_ERR_TRUNCATED, "or cut short");
+    h265_decoder_reset(D);
+    assert_eq(push(F_First + F_Len), H265_ERR_MISSING_PS, "a picture without its sets");
+    h265_decoder_reset(D);
+    # an IRAP picture where a sequence has ended: its order counts begin again
+    begin();
+    store64(u, 0x0148);   # end of sequence
+    assert_eq(h265_decoder_push(D, u, 2), DR_OK, "an end of sequence");
+    assert_eq(load64(h265_decoder_dpb(D) + H265DPB_FRESH), 1, "after which one begins");
+    h265_decoder_reset(D);
+    var used = 5;
+    assert_eq(h265_decoder_push_annexb(D, u, 0 - 1, &used), DR_ERR_BOUNDS, "a buffer of less than nothing");
+    assert_eq(used, 0, "of which nothing is used");
+    h265_decoder_reset(D);
+    store64(u, 0x4040404040404040);
+    e = h265_decoder_push_annexb(D, u, 8, &used);
+    assert_neq(e, DR_OK, "a buffer without a unit");
+    assert_eq(h265_decoder_err(D), e, "stops the decoder");
+    h265_decoder_reset(D);
+    return 0;
+}
+
+# a caller that leaves its pictures where they are
+fn test_backlog(): i64 {
+    begin();
+    var k = 1;
+    while ((k < 100) && (h265_decoder_err(D) == DR_OK)) {
+        push(F_First + F_Len);
+        k = k + 1;
+    }
+    assert_eq(h265_decoder_err(D), DR_ERR_OVERSIZE, "pictures ready and not taken end the decoding");
+    # each push finishes the picture before it: after k of them k - 1 are ready. It stops at the first with 18 there, 17
+    # being what one unit can leave
+    assert_eq(k, 20, "at 18 of the largest size");
+    assert_eq(drain(), 18, "which are there to be taken");
+    # small pictures behind a large one: 64
+    h265_decoder_reset(D);
+    store64(h265_decoder_dpb(D) + H265DPB_LARGEST, 65536);
+    k = 0;
+    while (k < 3) { push(F_First + k); k = k + 1; }
+    k = 0;
+    while ((k < 100) && (h265_decoder_err(D) == DR_OK)) {
+        push(F_First + F_Len);
+        k = k + 1;
+    }
+    assert_eq(k, 66, "at 64 of a smaller one");
+    assert_eq(drain(), 64, "and those are there");
+    h265_decoder_reset(D);
+    return 0;
+}
+
+fn test_null(): i64 {
+    var used = 7;
+    assert_eq(h265_decoder_push(0, S_All, 8), DR_ERR_BOUNDS, "no decoder: push");
+    assert_eq(h265_decoder_push_annexb(0, S_All, 8, &used), DR_ERR_BOUNDS, "push_annexb");
+    assert_eq(used, 0, "nothing used");
+    assert_eq(h265_decoder_flush(0), DR_ERR_BOUNDS, "flush");
+    assert_eq(h265_decoder_reset(0), DR_ERR_BOUNDS, "reset");
+    assert_eq(h265_decoder_err(0), DR_ERR_BOUNDS, "err");
+    assert_eq(h265_decoder_set_frame_size_limit(0, 5), DR_ERR_BOUNDS, "the limit");
+    var all = h265_decoder_output(0) | h265_decoder_output_poc(0) | h265_decoder_sps(0) | h265_decoder_dpb(0);
+    assert_eq(all, 0, "and nothing to give");
+    assert_eq(h265_decoder_refusal(0) | h265_decoder_tick(0) | h265_decoder_time_scale(0), 0, "of any kind");
+    var fresh = h265_decoder_new();
+    all = h265_decoder_output(fresh) | h265_decoder_sps(fresh) | h265_decoder_tick(fresh) | h265_decoder_err(fresh);
+    assert_eq(all, 0, "one just made");
+    all = h265_decoder_time_scale(fresh) | h265_decoder_refusal(fresh) | h265_decoder_output_poc(fresh);
+    assert_eq(all, 0, "has nothing either");
+    assert_eq(h265_decoder_flush(fresh), DR_OK, "and may be flushed");
+    return 0;
+}
+
+# every allocation failed in turn: an error, no crash, and nothing made of it
+fn test_oom(): i64 {
+    var k = 1;
+    var made = 0;
+    var failed = 0;
+    var other = 0;
+    var old = D;
+    S_Len = 0;
+    while ((made < 2) && (k < 400)) {
+        dr_alloc_fail_at(k);
+        D = h265_decoder_new();
+        var hit = dr_alloc_count() >= k;
+        if (D == 0) {
+            if (hit == 0) { other = other + 1; }
+            failed = failed + 1;
+        } else {
+            T_Quick = 6;
+            pictures_first();
+            T_Quick = 0;
+            hit = dr_alloc_count() >= k;
+            var e = h265_decoder_err(D);
+            if (hit == 0) {
+                made = made + 1;
+                if (e != DR_OK) { other = other + 1; }
+            } else {
+                failed = failed + 1;
+                if (e != DR_ERR_OOM) { other = other + 1; }
+            }
+        }
+        dr_alloc_fail_at(0);
+        k = k + 1;
+    }
+    D = old;
+    assert_eq(other, 0, "each failure is DR_ERR_OOM, or no decoder");
+    assert_eq((failed > 20) && (made == 2), 1, "and there were some, until none was left");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_guard(1);
+    S_Buf = alloc(1048576);
+    S_All = alloc(1048576);
+    U_At = alloc(65536);
+    U_Len = alloc(65536);
+    D = h265_decoder_new();
+    assert_neq(D, 0, "a decoder");
+    assert_eq(orders_all(), 40, "the streams in another order");
+    assert_eq(pictures_all(), 116, "the streams of a picture");
+    test_joined();
+    test_oom();
+    first_idr();
+    test_refusals();
+    test_units();
+    test_backlog();
+    test_null();
+    var size = 0;
+    assert_eq(dr_alloc_guard_check(&size), 0, "nothing was written past a block");
+    var failed = assert_summary();
+    if (failed > 0) { return 1; }
+    return 0;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

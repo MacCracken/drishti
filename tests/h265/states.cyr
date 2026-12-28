@@ -1,0 +1,114 @@
+# tests/h265/states.cyr — the pictures of I slices of an H.265 stream made one by one, each by itself, in the three
+# states they go through: as constructed, after the deblocking filter, and after the sample adaptive offset. For the
+# gate's driver (programs/h265-pictures.cyr) and the suites, which hold them to HM's or to a port's of the standard's
+# text. A picture that has P or B slices is left out, and so is one whose data do not parse. The including program has
+# src/main.cyr.
+
+var P_Store = 0;
+var P_Act = 0;
+var P_Dpb = 0;
+var P_Sd = 0;
+var P_Rc = 0;
+var P_Sh = 0;        # two H265Sh, taken in turns
+var P_Prev = 0;      # the segment before in the picture
+var P_Frame = 0;
+var P_Poc = 0;
+var P_On = 0;        # 1: a picture is being made
+var P_Out = 0;       # called with the state, 0 to 2, when the picture P_Frame, of order count P_Poc, is in it
+var P_Made = 0;      # the pictures made
+var P_Err = 0;       # the first error a unit had, DR_OK for none
+
+fn states_init(): i64 {
+    P_Store = h265_ps_store_new();
+    P_Act = h265_act_new();
+    P_Dpb = h265_dpb_new();
+    P_Sd = h265_sd_new();
+    P_Rc = h265_recon_new(P_Sd);
+    P_Sh = alloc(2 * H265SH_SIZE);
+    return P_Rc != 0;
+}
+# the picture is over: the filters, if all of it is there
+fn states_end(): i64 {
+    if (P_On == 0) { return 0; }
+    P_On = 0;
+    if (load64(P_Sd + H265SD_DONE) != load64(P_Sd + H265SD_N)) { return 0; }
+    P_Made = P_Made + 1;
+    fncall1(P_Out, 0);
+    h265_deblock(P_Rc);
+    fncall1(P_Out, 1);
+    h265_sao(P_Rc);
+    fncall1(P_Out, 2);
+    return 0;
+}
+fn states_slice(rb, n, type, tid): i64 {
+    var sh = P_Sh;
+    if (P_Prev == P_Sh) { sh = P_Sh + H265SH_SIZE; }
+    if ((n > 0) && (load8(rb) > 127)) { states_end(); }   # first_slice_segment_in_pic_flag: before the sets change
+    var e = h265_sh_parse(rb, n, type, tid, P_Store, P_Act, P_Prev, sh);
+    if (load64(sh + H265SH_FIRST) != 0) { P_Prev = 0; }
+    if (e != DR_OK) { return e; }
+    P_Prev = sh;
+    if (load64(sh + H265SH_FIRST) != 0) {
+        e = h265_dpb_begin(P_Dpb, P_Act, sh);
+        if (e != DR_OK) { return e; }
+        P_On = load64(P_Dpb + H265DPB_DROPPED) == 0;
+        if (P_On != 0) {
+            P_Poc = load64(h265_dpb_pic(P_Dpb, load64(P_Dpb + H265DPB_CUR)) + H265PIC_POC);
+            var w = load64(P_Act + H265ACT_SPS + H265SPS_W);
+            var h = load64(P_Act + H265ACT_SPS + H265SPS_H);
+            var same = P_Frame != 0;
+            if (same != 0) { same = (dr_frame_width(P_Frame) == w) && (dr_frame_height(P_Frame) == h); }
+            if (same == 0) {
+                dr_persist_begin();   # (it outlives the unit, whose arena is open)
+                P_Frame = dr_frame_new(w, h, 3, 1, 1, 10, 0, &e);
+                dr_persist_end();
+            }
+            if (P_Frame == 0) { return e; }
+            e = h265_recon_begin(P_Rc, P_Act, P_Frame);
+            if (e != DR_OK) { return e; }
+        }
+    }
+    if (load64(sh + H265SH_TYPE) != H265_SLICE_I) { P_On = 0; }
+    if (P_On == 0) { return DR_OK; }
+    e = h265_sd_begin(P_Sd, P_Act, sh, rb, n);
+    h265_recon_slice(P_Rc, sh);
+    while ((e == DR_OK) && (load64(P_Sd + H265SD_ENDED) == 0)) { e = h265_recon_ctu(P_Rc); }
+    if (e != DR_OK) { P_On = 0; }
+    return e;
+}
+# The stream buf[ 0..len ): `out` is called for each of its pictures of I slices in each state. How many there were.
+fn states_run(buf, len, out): i64 {
+    P_Out = out;
+    P_Made = 0;
+    P_Err = DR_OK;
+    P_Prev = 0;
+    P_On = 0;
+    h265_ps_store_clear(P_Store);
+    h265_dpb_end_of_sequence(P_Dpb);
+    var arena = dr_arena_new(1048576);
+    var before = dr_alloc_scope(arena);
+    var scan = alloc(DR_ANNEXB_SIZE);
+    dr_annexb_start(scan, buf, len);
+    var nal = 0;
+    var size = 0;
+    while (dr_annexb_next(scan, &nal, &size) == DR_OK) {
+        var type = 0;
+        var layer = 0;
+        var tid = 0;
+        var rb = 0;
+        var n = 0;
+        dr_arena_reset(arena);
+        var e = h265_nal_hdr_parse(nal, size, &type, &layer, &tid);
+        if ((e == DR_OK) && (layer == 0)) {
+            e = dr_rbsp_extract(nal + 2, size - 2, &rb, &n);
+            if ((type == H265_NAL_EOS_NUT) || (type == H265_NAL_EOB_NUT)) { h265_dpb_end_of_sequence(P_Dpb); }
+            if (type == H265_NAL_SPS_NUT) { e = h265_ps_store_add_sps(P_Store, rb, n); }
+            if (type == H265_NAL_PPS_NUT) { e = h265_ps_store_add_pps(P_Store, rb, n); }
+            if ((e == DR_OK) && (h265_nal_is_slice(type) != 0)) { e = states_slice(rb, n, type, tid); }
+        }
+        if ((e != DR_OK) && (P_Err == DR_OK)) { P_Err = e; }
+    }
+    states_end();
+    dr_alloc_scope(before);
+    return P_Made;
+}

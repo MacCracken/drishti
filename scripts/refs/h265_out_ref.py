@@ -1,0 +1,324 @@
+#!/usr/bin/env -S python3 -P
+"""The output order of H.265's decoded picture buffer, spec-literal (ITU-T H.265 (V11) (01/2026): C.5.2.2 to C.5.2.4, with
+8.3.1 and 8.3.2 as scripts/refs/h265_refs_ref.py has them), for drishti's known answers (0.10.2): over streams of small
+pictures of I slices, decoded in another order than they are shown in, of several sequences, some of whose pictures are
+kept for reference, are not for output (pic_output_flag), or go unseen (no_output_of_prior_pics_flag). Nothing comes from
+HM or from drishti's sources; the streams' slice data are drawn by h265_data_ref.py.
+
+  h265_out_ref.py random FIRST N   N random streams: what HM writes, picture by picture, is what the port says is output
+  h265_out_ref.py suite N          the first N, for tests/h265/orders.cyr: with a sum over which pictures each unit leaves
+                                   ready for output, by their order counts
+"""
+import hashlib
+import importlib.util
+import multiprocessing
+import os
+import random
+import subprocess
+import sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+
+
+def load(name, *path):
+    if name in sys.modules:
+        return sys.modules[name]
+    sp = importlib.util.spec_from_file_location(name, os.path.join(ROOT, *path))
+    m = importlib.util.module_from_spec(sp)
+    sys.modules[name] = m
+    sp.loader.exec_module(m)
+    return m
+
+
+data = load('h265_data_ref', 'scripts', 'refs', 'h265_data_ref.py')
+pics = load('h265_pic_ref', 'scripts', 'refs', 'h265_pic_ref.py')
+ps = pics.ps
+TRAIL_N, TRAIL_R, BLA_W_LP, IDR_W_RADL, IDR_N_LP, CRA, EOS = 0, 1, 16, 19, 20, 21, 36
+
+
+class Buffer:
+    """C.5.2: the decoded pictures, each { poc, ref, wait, count }, and the order counts output so far"""
+
+    def __init__(self):
+        self.pics, self.out = [], []
+
+    def bump(self):   # C.5.2.4
+        first = min((p for p in self.pics if p['wait']), key=lambda p: p['poc'])
+        self.out.append(first)
+        first['wait'] = False
+        self.clear()
+
+    def clear(self):
+        self.pics = [p for p in self.pics if p['wait'] or p['ref']]
+
+    def late(self, sps):
+        waiting = [p for p in self.pics if p['wait']]
+        most = sps['reorder'] + sps['latency_plus1'] - 1   # (7-9)
+        return len(waiting) > sps['reorder'] or (sps['latency_plus1'] and any(p['count'] >= most for p in waiting))
+
+    def before(self, sps, kind, no_rasl, no_prior, kept):   # C.5.2.2; kept: the order counts of the picture's RPS
+        irap = 16 <= kind <= 23
+        for p in self.pics:   # 8.3.2
+            p['ref'] = p['ref'] and p['poc'] in kept and not (irap and no_rasl)
+        if irap and no_rasl:
+            if kind == CRA or no_prior:
+                self.pics = []
+            else:
+                self.clear()
+                while self.pics:
+                    self.bump()
+            return
+        self.clear()
+        while any(p['wait'] for p in self.pics) and (self.late(sps) or len(self.pics) >= sps['dpb']):
+            self.bump()
+
+    def after(self, sps, poc, output, name):   # C.5.2.3
+        if output:
+            for p in self.pics:
+                if p['wait'] and p['poc'] > poc:
+                    p['count'] += 1
+        self.pics.append(dict(poc=poc, ref=True, wait=bool(output), count=0, name=name))
+        while self.late(sps):
+            self.bump()
+
+    def flush(self):
+        while any(p['wait'] for p in self.pics):
+            self.bump()
+
+
+def draw_order(r):
+    """[(NAL unit type, PicOrderCntVal, pic_output_flag, no_output_of_prior_pics_flag, the order counts kept for reference)],
+    None an end of sequence unit; and an SPS's numbers"""
+    size = r.randint(1, 6)
+    sps = dict(dpb=size, reorder=r.randint(0, size - 1), latency_plus1=r.choice((0, 0, 1, 2, 3, 5)), bits=r.randint(4, 6))
+    out, hidden = [], r.random() < 0.3
+    for k in range(r.randint(2, 5)):
+        kind = r.choice((IDR_W_RADL, IDR_N_LP, CRA, CRA, BLA_W_LP))
+        if k and (kind == CRA and r.random() < 0.6 or r.random() < 0.2):
+            out.append(None)
+        poc = 0 if kind in (IDR_W_RADL, IDR_N_LP) else r.randint(0, 9)
+        first = k == 0 or kind != CRA or out[-1] is None
+        if not first:   # (a CRA picture inside a sequence goes on with its order counts)
+            poc = max(p[1] for p in out if p) + r.randint(1, 3)
+            here = [p for p in out if p][-1:]
+        out.append((kind, poc, 1, int(k > 0 and r.random() < 0.3), []))
+        marked = [poc]
+        last = poc
+        for _ in range(r.randint(0, 5)):
+            group = list(range(last + 1, last + 1 + r.randint(1, 4)))
+            last = group[-1]
+            decoded = [group.pop()]
+            r.shuffle(group)
+            for poc in decoded + group:
+                kept = [p for p in marked if r.random() < 0.6][-(size - 1):] if size > 1 else []
+                out.append((r.choice((TRAIL_N, TRAIL_R)), poc, int(not hidden or r.random() < 0.7), 0, kept))
+                marked = kept + [poc]
+    return sps, out
+
+
+def played(sps, order):
+    """(what each unit leaves output, by the index of its picture, and the end; whether no picture comes when one that follows
+    it is out already, as in a stream whose SPS tells the truth). A picture is whole when the unit behind it comes, so what
+    C.5.2.3 outputs then is that one's."""
+    b, said, sequence, seen, right = Buffer(), [], -1, 0, True
+    fresh, before = True, 0   # before: the order count of prevTid0Pic
+    done = lambda: None   # C.5.2.3 for the picture before
+    for n, unit in enumerate(order + [None]):
+        done()
+        done = lambda: None
+        if unit is None:
+            fresh = True
+        else:
+            kind, poc, output, no_prior, kept = unit
+            no_rasl = 16 <= kind <= 23 and (kind != CRA or fresh)
+            sequence += no_rasl
+            fresh = False
+            most = 1 << sps['bits']   # 8.3.1: that the count is what a decoder makes of its lowest bits
+            msb = before - before % most
+            if poc % most < before % most and before % most - poc % most >= most // 2:
+                msb += most
+            elif poc % most > before % most and poc % most - before % most > most // 2:
+                msb -= most
+            right = right and poc == (0 if no_rasl else msb) + poc % most
+            before = before if kind == TRAIL_N else poc
+            right = right and not any(p['name'][0] == sequence and p['poc'] > poc for p in b.out)
+            b.before(sps, kind, no_rasl, no_prior, kept)
+            right = right and not any(p['name'][0] == sequence and p['poc'] > poc for p in b.out)
+            done = lambda poc=poc, output=output, name=(sequence, n): b.after(sps, poc, output, name)
+        if n == len(order):
+            b.flush()
+        said.append(b.out[seen:])
+        seen = len(b.out)
+    names = [(p['name'][0], p['poc']) for p in b.out]
+    assert not right or names == sorted(names)
+    return said, right
+
+
+def coded(r, tables, sps, order):
+    """(the units of a stream of this order, the MD5 of each picture, the bytes of one, the clock tick and its time scale)"""
+    clock = [(r.randint(1, 1 << 30), r.randint(1, 1 << 30)) if r.random() < 0.5 else (0, 0) for _ in 'vs']   # the VPS's, the SPS's
+
+    def timing(s, name, t):
+        if s.u(1, name + '_timing_info_present_flag', int(t[0] > 0)):
+            s.u(32, name + '_num_units_in_tick', t[0]), s.u(32, name + '_time_scale', t[1]), s.u(1, 'poc_proportional', 0)
+
+    def sets():
+        v, s, p = data.Set(), data.Set(), data.Set()
+        v.u(4, 'id', 0), v.u(2, 'base_layer', 3), v.u(6, 'layers', 0), v.u(3, 'sub_layers', 0), v.u(1, 'nesting', 1), v.u(16, 'reserved', 0xFFFF)
+        data.ptl(v)
+        v.u(1, 'ordering', 1), v.ue('dpb', 0), v.ue('reorder', 0), v.ue('latency', 0)
+        v.u(6, 'max_layer_id', 0), v.ue('layer_sets', 0)
+        timing(v, 'vps', clock[0])
+        if clock[0][0]:
+            v.ue('vps_num_hrd_parameters', 0)
+        v.u(1, 'extension', 0)
+        s.u(4, 'vps', 0), s.u(3, 'sub_layers', 0), s.u(1, 'nesting', 1)
+        data.ptl(s)
+        s.ue('id', 0), s.ue('chroma_format_idc', 1), s.ue('pic_width_in_luma_samples', 16), s.ue('pic_height_in_luma_samples', 16)
+        if s.u(1, 'conformance_window_flag', int(r.random() < 0.5)):
+            for name in 'left right top bottom'.split():
+                s.ue(name, r.randint(0, 3))
+        s.ue('bit_depth_luma_minus8', 0), s.ue('bit_depth_chroma_minus8', 0), s.ue('log2_max_pic_order_cnt_lsb_minus4', sps['bits'] - 4)
+        s.u(1, 'ordering', 1), s.ue('dpb', sps['dpb'] - 1), s.ue('reorder', sps['reorder']), s.ue('latency', sps['latency_plus1'])
+        for name, value in (('log2_min_luma_coding_block_size_minus3', 1), ('log2_diff_max_min_luma_coding_block_size', 0),
+                            ('log2_min_luma_transform_block_size_minus2', 0), ('log2_diff_max_min_luma_transform_block_size', 2),
+                            ('inter', 0), ('max_transform_hierarchy_depth_intra', 0)):
+            s.ue(name, value)
+        s.u(1, 'scaling_list_enabled_flag', 0), s.u(1, 'amp', 0), s.u(1, 'sao', 0), s.u(1, 'pcm_enabled_flag', 0)
+        s.ue('num_short_term_ref_pic_sets', 0), s.u(1, 'long_term', 0), s.u(1, 'tmvp', 0), s.u(1, 'strong_intra_smoothing_enabled_flag', 0)
+        if s.u(1, 'vui_parameters_present_flag', int(clock[1][0] > 0)):   # (E.2.1: nothing but the timing)
+            s.u(8, 'none', 0)
+            timing(s, 'vui', clock[1])
+            s.u(1, 'vui_hrd_parameters_present_flag', 0), s.u(1, 'bitstream_restriction_flag', 0)
+        s.u(1, 'extension', 0)
+        p.ue('id', 0), p.ue('sps', 0), p.u(1, 'dependent', 0), p.u(1, 'output_flag_present_flag', 1), p.u(3, 'extra', 0), p.u(1, 'hiding', 0)
+        p.u(1, 'cabac_init', 0), p.ue('l0', 0), p.ue('l1', 0), p.se('init_qp_minus26', 0), p.u(1, 'constrained', 0), p.u(1, 'skip', 0)
+        p.u(1, 'cu_qp', 0), p.se('cb', 0), p.se('cr', 0), p.u(1, 'slice_chroma', 0), p.u(2, 'weighted', 0), p.u(1, 'bypass', 0)
+        p.u(1, 'tiles_enabled_flag', 0), p.u(1, 'sync', 0), p.u(1, 'across', 0), p.u(1, 'control', 0), p.u(1, 'lists', 0), p.u(1, 'mod', 0)
+        p.ue('merge', 0), p.u(1, 'header_extension', 0), p.u(1, 'extension', 0)
+        return v, s, p
+    v, s, p = sets()
+    units, md5 = [b'\x40\x01' + v.trailing(), b'\x42\x01' + s.trailing(), b'\x44\x01' + p.trailing()], {}
+    left, right, top, bottom = (2 * s.get(n) for n in 'left right top bottom'.split())
+    for n, unit in enumerate(order):
+        if unit is None:
+            units.append(bytes([EOS << 1, 1]))
+            continue
+        kind, poc, output, no_prior, kept = unit
+        h = data.Set()
+        h.u(1, 'first_slice_segment_in_pic_flag', 1)
+        if 16 <= kind <= 23:
+            h.u(1, 'no_output_of_prior_pics_flag', no_prior)
+        h.ue('pps', 0), h.ue('slice_type', data.I), h.u(1, 'pic_output_flag', output)
+        if kind not in (IDR_W_RADL, IDR_N_LP):
+            h.u(sps['bits'], 'slice_pic_order_cnt_lsb', poc % (1 << sps['bits'])), h.u(1, 'short_term_ref_pic_set_sps_flag', 0)
+            below, above = sorted((q for q in kept if q < poc), reverse=True), sorted(q for q in kept if q > poc)
+            h.ue('num_negative_pics', len(below)), h.ue('num_positive_pics', len(above))   # (st_ref_pic_set( 0 ): 7.3.7)
+            for side, sign in ((below, -1), (above, 1)):
+                at = poc
+                for q in side:
+                    h.ue('delta_poc_minus1', sign * (q - at) - 1), h.u(1, 'used_by_curr_pic_flag', 0)
+                    at = q
+        h.se('slice_qp_delta', 0)
+        pic = pics.Decoded(tables, s, p)
+        pic.begin_slice(0, h)
+        c = data.Writer(tables, r, dict(cbf_luma=0.5, sig_coeff_flag=0.1, coded_sub_block_flag=0.1, last_sig_coeff_x_prefix=0.3,
+                                        last_sig_coeff_y_prefix=0.3, remaining=2, coeff_abs_level_greater1_flag=0.2))
+        pic.segment(c, 0, 0, 0, 26, 0, 0, stop=1)
+        units.append(bytes([kind << 1, 1]) + h.trailing() + c.data())
+        pic.deblock()
+        luma, chroma = (b''.join(bytes(row[left // k:(16 - right) // k]) for q in planes for row in q[top // k:(16 - bottom) // k])
+                        for k, planes in ((1, pic.s[:1]), (2, pic.s[1:])))
+        md5[n] = hashlib.md5(luma + chroma).hexdigest()
+    return [u[:2] + data.prevented(u[2:]) for u in units], md5, (16 - left - right) * (16 - top - bottom) * 3 // 2, clock[clock[1][0] > 0]
+
+
+def drawn(seed, tables):
+    """a random stream whose pictures come out in the order of their counts: (units, [the pictures each leaves output], MD5s, bytes a
+    picture)"""
+    r = random.Random('order %d' % seed)
+    while True:
+        sps, order = draw_order(r)
+        said, right = played(sps, order)
+        if right and len(order) > 4 and any(said) and order[-1][0] < 16:   # (HM leaves out an IRAP picture that ends the stream)
+            break
+    units, md5, size, clock = coded(r, tables, sps, order)
+    return units, [[], [], []] + said, md5, size, clock
+
+
+WORK = []
+
+
+def random_one(seed):
+    gate, tables = pics.work()
+    units, said, md5, size, _ = drawn(seed, tables)
+    path = os.path.join(gate.WORK, 'order-%d' % seed)
+    with open(path, 'wb') as f:
+        f.write(b''.join(b'\0\0\0\1' + u for u in units))
+    r = subprocess.run([gate.HM_PLAIN, '-b', path, '-o', path + '.yuv', '-d', '0'], capture_output=True, stdin=subprocess.DEVNULL)
+    out = b''
+    for name in (path + '.yuv', path):
+        if os.path.exists(name):
+            with open(name, 'rb') as f:
+                out = f.read() if name != path else out
+            os.remove(name)
+    want = [md5[p['name'][1]] for q in said for p in q]
+    have = [hashlib.md5(out[i:i + size]).hexdigest() for i in range(0, len(out), size)]
+    names = {v: k for k, v in md5.items()}
+    return seed, None if want == have and r.returncode == 0 else 'output %s, HM %s (exit %d)' % (
+        [names[x] for x in want], [names.get(x, '?') for x in have], r.returncode), len(want)
+
+
+def randoms(first, n):
+    bad = shown = 0
+    with pics.pool() as p:
+        for seed, why, k in p.imap_unordered(random_one, range(first, first + n)):
+            shown += k
+            if why:
+                bad += 1
+                print('seed %d: %s' % (seed, why), flush=True)
+    print('%d random streams, %d pictures output: %s' % (n, shown, '%d BAD' % bad if bad else 'all as HM writes them'))
+    return not bad
+
+
+HEAD = '''# tests/h265/orders.cyr — random H.265 streams of small pictures of I slices, decoded in another order than they are
+# shown in, for tests/h265_dec.tcyr (0.10.2). Made by `scripts/refs/h265_out_ref.py suite %d`, unchanged: which
+# pictures each unit leaves ready for output is what a port of C.5.2 says, and HM writes the same pictures in the same
+# order.
+#
+# The including file has hx_add( hex ), which adds to a stream, and kat_order( seed, pictures, when, what, tick, scale
+# ), which takes the stream so far: how many pictures come out, a sum over the number of the unit behind which each
+# does and its order count, one over the pictures' MD5s, cropped, Y, Cb and Cr as one, and vui_num_units_in_tick and
+# vui_time_scale, the SPS's or else the VPS's (E.3.1), 0 without either.'''
+
+
+def suite(n):
+    _, tables = pics.work()
+    with pics.pool() as p:
+        bad = [r for r in p.map(random_one, range(1, n + 1)) if r[1]]
+    if bad:
+        raise SystemExit(bad)
+    print(HEAD % n)
+    print('fn orders_all(): i64 {')
+    for seed in range(1, n + 1):
+        units, said, md5, _, clock = drawn(seed, tables)
+        h = b''.join(b'\0\0\1' + u for u in units).hex()
+        for k in range(0, len(h), 100):
+            print('    hx_add("%s");' % h[k:k + 100])
+        when = what = 7
+        for k, q in enumerate(said):
+            for p in q:
+                when = ps.mix(ps.mix(when, k), p['poc'])
+                what = ps.mix(what, int.from_bytes(bytes.fromhex(md5[p['name'][1]])[:8], 'little'))
+        print('    kat_order(%d, %d, %d, %d, %d, %d);' % (seed, sum(map(len, said)), ps.signed(when), ps.signed(what), *clock))
+    print('    return %d;   # how many\n}' % n)
+
+
+if __name__ == '__main__':
+    a = sys.argv[1:]
+    if a[:1] == ['suite'] and len(a) == 2:
+        suite(int(a[1]))
+        sys.exit(0)
+    if a[:1] == ['random'] and len(a) == 3:
+        sys.exit(0 if randoms(int(a[1]), int(a[2])) else 1)
+    raise SystemExit(__doc__)

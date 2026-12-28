@@ -1,0 +1,215 @@
+# tests/h265_dec.fcyr — the H.265 streaming decoder fuzzed (0.10.2): small whole streams (tests/h265/pictures.cyr, one
+# picture each, with every tool an I slice has; tests/h265/orders.cyr, several, shown in another order), their units
+# turned about, cut, left out, sent twice or in another order, through one decoder. What must hold: no crash and no
+# hang; nothing written past a block (dr_alloc_set_guard); an error that is documented, that stays, and that a reset
+# ends; pictures of the size and the depths they say, every sample within them; and the same outcome a second time,
+# whatever the memory held (dr_alloc_set_poison).
+include "src/main.cyr"
+
+enum DecFuzz {
+    DECF_MUTANTS = 30000;
+    DECF_ROOM    = 65536;   # bytes a stream may have, and a mutant
+    DECF_UNITS   = 512;
+}
+var D = 0;
+var Seeds = 0;      # where each begins in Bytes, and at the end where the last one ends
+var N = 0;
+var Bytes = 0;
+var At = 0;
+var M = 0;          # the mutant
+var M_Len = 0;
+var U = 0;          # units of the stream at hand: where, how long
+var V = 0;
+var U_N = 0;
+var X = 0;          # the draw
+var Bad = 0;
+var Said = 0;       # the first thing that did not hold, by its number
+var Out = 0;        # pictures out, and streams that ended in an error
+var Failed = 0;
+
+fn below(n): i64 {
+    X = ((X * 6364136223846793005) + 1442695040888963407);
+    return (X >> 33) % n;
+}
+fn hx_nibble(c): i64 {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+fn hx_add(s: cstring): i64 {
+    var i = 0;
+    while (load8(s + i) != 0) {
+        store8(Bytes + At, (hx_nibble(load8(s + i)) << 4) | hx_nibble(load8(s + i + 1)));
+        At = At + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+fn seed_done(): i64 {
+    N = N + 1;
+    store64(Seeds + (N * 8), At);
+    return 0;
+}
+fn kat_picture(seed, a, b, c): i64 { return seed_done(); }
+fn kat_order(seed, pictures, when, what, tick, scale): i64 { return seed_done(); }
+include "tests/h265/pictures.cyr"
+include "tests/h265/orders.cyr"
+
+fn wrong(what): i64 {
+    Bad = Bad + 1;
+    if (Said == 0) { Said = what; }
+    return 0;
+}
+fn units(p, n): i64 {
+    var scan = alloc(DR_ANNEXB_SIZE);
+    dr_annexb_start(scan, p, n);
+    U_N = 0;
+    while ((U_N < DECF_UNITS) && (dr_annexb_next(scan, U + (U_N * 8), V + (U_N * 8)) == DR_OK)) { U_N = U_N + 1; }
+    return U_N;
+}
+fn put(p, n): i64 {
+    if ((M_Len + n + 4) > DECF_ROOM) { return 0; }
+    store32(M + M_Len, 0x01000000);   # 00 00 00 01
+    dr_copy(M + M_Len + 4, p, n);
+    M_Len = M_Len + n + 4;
+    return 0;
+}
+# a mutant of seed s: its units, one to three things done to them
+fn mutate(s): i64 {
+    units(Bytes + load64(Seeds + (s * 8)), load64(Seeds + (s * 8) + 8) - load64(Seeds + (s * 8)));
+    var skip = 0 - 1;
+    var twice = 0 - 1;
+    var early = 0 - 1;
+    var op = below(8);
+    if (op == 0) { skip = below(U_N); }
+    if (op == 1) { twice = below(U_N); }
+    if (op == 2) { early = below(U_N); }
+    M_Len = 0;
+    if (early >= 0) { put(load64(U + (early * 8)), load64(V + (early * 8))); }
+    var k = 0;
+    while (k < U_N) {
+        if (k != skip) { put(load64(U + (k * 8)), load64(V + (k * 8))); }
+        if (k == twice) { put(load64(U + (k * 8)), load64(V + (k * 8))); }
+        k = k + 1;
+    }
+    if (op < 2) { return 0; }
+    var turns = 1 + below(3);
+    while (turns > 0) {
+        var at = below(M_Len);
+        op = below(6);
+        if (op < 3) { store8(M + at, load8(M + at) ^ (1 << below(8))); }
+        if (op == 3) { store8(M + at, below(256)); }
+        if (op == 4) {
+            var run = 1 + below(10);
+            var v = 255 * below(2);
+            while ((run > 0) && (at < M_Len)) { store8(M + at, v); at = at + 1; run = run - 1; }
+        }
+        if ((op == 5) && (below(4) == 0) && (at > 8)) { M_Len = at; }
+        turns = turns - 1;
+    }
+    return 0;
+}
+
+fn known(e): i64 { return ((e > 0) && (e < 16)) || ((e >= H265_ERR_TEMPORAL_ID0) && (e <= H265_ERR_MISSING_CTB)); }
+# the pictures that are ready, into the sum x
+fn drained(x): i64 {
+    var f = h265_decoder_output(D);
+    while (f != 0) {
+        Out = Out + 1;
+        var p = 0;
+        while (p < 3) {
+            var w = dr_frame_plane_width(f, p);
+            var h = dr_frame_plane_height(f, p);
+            var depth = dr_frame_plane_depth(f, p);
+            if ((w < 1) || (h < 1) || (depth < 8) || (depth > 10)) { wrong(1); return x; }
+            var y = 0;
+            while (y < h) {
+                var row = dr_frame_plane_ptr(f, p) + (y * dr_frame_plane_stride(f, p) * 2);
+                var i = 0;
+                while (i < w) {
+                    var v = load16(row + (i * 2));
+                    if ((v >> depth) != 0) { wrong(2); }
+                    x = (x * 1000003) ^ v;
+                    i = i + 1;
+                }
+                y = y + 1;
+            }
+            p = p + 1;
+        }
+        x = (x * 31) ^ h265_decoder_output_poc(D);
+        f = h265_decoder_output(D);
+    }
+    return x;
+}
+# the mutant through the decoder: a sum over all that came of it
+fn run(): i64 {
+    h265_decoder_reset(D);
+    units(M, M_Len);
+    var x = 7;
+    var e = DR_OK;
+    var now = DR_OK;
+    var k = 0;
+    while (k < U_N) {
+        now = h265_decoder_push(D, load64(U + (k * 8)), load64(V + (k * 8)));
+        if ((e != DR_OK) && (now != e)) { wrong(3); }
+        if ((now != DR_OK) && (known(now) == 0)) { wrong(4); }
+        if (now != h265_decoder_err(D)) { wrong(5); }
+        e = now;
+        x = drained((x * 31) ^ now);
+        k = k + 1;
+    }
+    now = h265_decoder_flush(D);
+    if ((e != DR_OK) && (now != e)) { wrong(6); }
+    if ((now != DR_OK) && (known(now) == 0)) { wrong(7); }
+    if ((h265_decoder_refusal(D) != 0) != (now == DR_ERR_UNSUPPORTED)) { wrong(8); }
+    if (now != DR_OK) { Failed = Failed + 1; }
+    return drained((x * 31) ^ now);
+}
+
+fn main(): i64 {
+    alloc_init();
+    test_group("the H.265 streaming decoder, fuzzed");
+    dr_alloc_set_guard(1);
+    Bytes = alloc(1048576);
+    Seeds = alloc(8192);
+    store64(Seeds, 0);
+    M = alloc(DECF_ROOM + 16);
+    U = alloc(DECF_UNITS * 8);
+    V = alloc(DECF_UNITS * 8);
+    D = h265_decoder_new();
+    pictures_all();
+    orders_all();
+    var s = 0;
+    while (s < N) {
+        M_Len = load64(Seeds + (s * 8) + 8) - load64(Seeds + (s * 8));
+        dr_copy(M, Bytes + load64(Seeds + (s * 8)), M_Len);
+        run();
+        s = s + 1;
+    }
+    assert_eq(Failed, 0, "the streams as they are decode whole");
+    assert_gt(Out, N, "to a picture each, and more");
+    X = 20261228;
+    var it = 0;
+    var again = 0;
+    Out = 0;
+    while (it < DECF_MUTANTS) {
+        mutate(below(N));
+        var x = run();
+        if ((it % 7) == 0) {
+            dr_alloc_set_poison(1);
+            var y = run();
+            dr_alloc_set_poison(0);
+            if (x != y) { again = again + 1; }
+        }
+        it = it + 1;
+    }
+    assert_eq(Bad, 0, "what must hold does, for every mutant");
+    assert_eq(Said, 0, "(the first that does not)");
+    assert_eq(again, 0, "and the same comes of it twice");
+    assert_gt(Out, DECF_MUTANTS / 4, "pictures came out");
+    assert_gt(Failed, DECF_MUTANTS / 4, "and errors");
+    var size = 0;
+    assert_eq(dr_alloc_guard_check(&size), 0, "nothing was written past a block");
+    return assert_summary();
+}
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

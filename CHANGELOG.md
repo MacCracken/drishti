@@ -2,6 +2,43 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.2] - 2026-12-28
+
+**H.265 decodes its first pictures: those of I slices, bit for bit.** The 14 conformance streams of version 1 that have
+nothing else come out whole, to their published MD5; and every picture of I slices in all 147, 451 of them, is what HM,
+the reference decoder, makes of it as it is constructed, after the deblocking filter and after the sample adaptive offset. At a stream's first P or B slice the decoder stops and says `not-yet`: they are 0.10.3's. AV1 and H.264 are as
+they were.
+
+### Added
+
+- **A streaming decoder for H.265** (`src/h265_dec.cyr`, `h265_decoder_*`; [`docs/api.md`](docs/api.md)), as H.264's is
+  used: NAL units or a byte stream in, cropped pictures out in the standard's output order (C.5.2), the first error
+  stays, null handles are errors, a limit on the picture's size, a reason for what it refuses. It decodes pictures of
+  I slices of 8 to 10 bits, 4:2:0, with tiles, wavefronts and dependent slice segments, luma and chroma of one depth or
+  two; of a stream with layers the base layer. `h265_decoder_tick` and `h265_decoder_time_scale` give the picture rate,
+  the SPS's or else the VPS's (E.3.1).
+- **How a picture is made** (`src/h265_recon.cyr`): the 35 intra modes with what stands in for missing neighbours and both
+  filters of them (`src/h265_intra.cyr`, 8.4.4.2); scaling lists, the transforms of 4 to 32 and the 4x4 DST, transform skip
+  and lossless blocks (`src/h265_itx.cyr`, 8.6); I_PCM; the deblocking filter (`src/h265_deblock.cyr`, 8.7.2) and the sample
+  adaptive offset (`src/h265_sao.cyr`, 8.7.3), over the borders of slices and tiles or not as the stream says. Pictures with
+  tiles and pictures of 10 bits were 0.10.5's and 0.10.6's; for I slices they are done.
+- A frame's planes may have two bit depths: `dr_frame_plane_depth(frame, plane)`, `dr_frame_set_depths`; no encoder takes
+  such a frame. `dr_frame_view` lays a part of a frame out as one of its own (H.264's picture buffer had it).
+- `H265_ERR_MISSING_CTB` (58): a picture is over, and not every CTU of it came.
+- `make conformance-h265` has four sections more: `pictures`, the above over the 147 streams in the three states;
+  `drawn`, 400 random pictures with what those lack, held to HM and to the port; `decode`, every stream through the
+  streaming decoder, to its published MD5 or to `not-yet`; `order`, 400 random streams shown in another order than they
+  are decoded in, whose file is HM's. The streams of the later versions go through the streaming decoder as well.
+- `scripts/refs/h265_pic_ref.py`: a port of clause 8 for intra pictures, written from the standard's text; HM makes the
+  same pictures in each state, 2,000 random ones and the first of each of 76 conformance streams.
+  `scripts/refs/h265_out_ref.py`: the same for C.5.2's output order, 600 random streams. The suites' known answers are theirs.
+- `tests/h265_dec.fcyr` fuzzes the decoder: 30,000 mutants of 156 small streams, their units changed, cut, dropped,
+  doubled or moved, with a guard behind every block of memory.
+
+### Changed
+
+- `ENTP_A_QUALCOMM_1`, wavefronts in I slices alone, is due with this release and decodes; it was 0.10.5's.
+
 ## [0.10.1] - 2026-12-28
 
 **H.265's I slices are read to their last bit.** Every slice segment of every I slice in the 147 conformance streams of

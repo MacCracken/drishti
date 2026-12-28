@@ -1,0 +1,298 @@
+# @public — drishti H.265/HEVC scaling and transformation (8.6.2 to 8.6.4, 8.6.7; 0.10.2): the levels of a transform
+# block (src/h265_residual.cyr) made residual samples, and those added to the prediction where it stands in the picture.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc_process),
+# src/frame.cyr (dr_clip3), src/h265_ps.cyr (H265Sl, a set's scaling lists) and src/h265_residual.cyr (h265_scan). Every
+# symbol carries the h265_ prefix.
+#
+# WHAT IS THE SAME AS THE TEXT'S MATRIX MULTIPLICATION, and done instead: (8-317) for a size is that for half the size
+# over the even coefficients, and a sum over the odd ones that the two halves of the output add and subtract (the rows
+# of transMatrix are even or odd about their middle). Coefficients that are 0 add nothing and are stepped over: a
+# column without any is not transformed, and of the others no more is read than up to the last row, and the last column,
+# that has one. A block with the first coefficient alone is one value all over.
+#
+# WHAT IS EXACT: every sum is of 64 bits, so nothing is lost before the clips of (8-309) and (8-314).
+#
+# Of the range extensions nothing is here: no rotation, RDPCM, cross-component prediction or extended precision, and
+# transform_skip_flag in blocks of 4x4 alone (h265_refusal_of).
+#
+# Spec, ITU-T H.265 (V11) (01/2026).
+
+# How a block's levels become residual samples
+enum H265Residual {
+    H265R_DCT    = 0;   # trType 0
+    H265R_DST    = 1;   # trType 1: luma blocks of 4x4 of intra coding units
+    H265R_SKIP   = 2;   # transform_skip_flag
+    H265R_BYPASS = 3;   # cu_transquant_bypass_flag
+}
+# What the transforms work in: H265IW_SIZE bytes, zeros at first, which the levels' owner keeps
+enum H265ItxWork {
+    H265IW_D    = 0;       # d[ ][ ] of (8-309), by rows, i64: zeros between calls
+    H265IW_G    = 8192;    # g[ ][ ] of (8-314)
+    H265IW_SIZE = 16384;
+}
+# ScalingFactor[ sizeId ][ matrixId ] (7.4.5), a byte each by rows: H265SF_SIZE bytes; where each size's six begin
+enum H265ScalingFactor {
+    H265SF_4    = 0;
+    H265SF_8    = 96;
+    H265SF_16   = 480;
+    H265SF_32   = 2016;    # matrixId 0 and 3 alone are filled: chroma has no blocks of 32x32 in 4:2:0
+    H265SF_SIZE = 8160;
+}
+
+var H265_IT = 0;   # of the process, made once: transMatrix of (8-318), [ n ][ m ] for m to 15, i64: a row a coefficient
+
+# The rows are cosines: transMatrix[ m ][ n ] is that of ( 2 * m + 1 ) * n / 64 half turns, for which the standard has
+# 32 numbers, those of m = 0
+fn h265_itx_init(): i64 {
+    if (H265_IT != 0) { return DR_OK; }
+    var t = dr_alloc_process(4096);
+    if (t == 0) { return DR_ERR_OOM; }
+    var c[32];   # bytes: transMatrix[ 0 ][ 0..31 ]
+    store64(&c, 0x555758595A5A5A40);
+    store64(&c + 8, 0x4346494B4E505253);
+    store64(&c + 16, 0x262B2E3236393D40);
+    store64(&c + 24, 0x04090D1216191F24);
+    var n = 0;
+    while (n < 32) {
+        var m = 0;
+        while (m < 16) {
+            var i = (((2 * m) + 1) * n) & 127;
+            if (i > 64) { i = 128 - i; }
+            var v = 0;
+            if (i < 32) { v = load8(&c + i); }
+            if (i > 32) { v = 0 - load8(&c + 64 - i); }
+            store64(t + (((n * 16) + m) * 8), v);
+            m = m + 1;
+        }
+        n = n + 1;
+    }
+    H265_IT = t;
+    return DR_OK;
+}
+
+# 7.4.5: the scaling factors of every size and matrixId out of the scaling lists sl, into out
+fn h265_scaling_factors(sl, out): i64 {
+    var scan[64];   # bytes: x | y << 4 of the i-th value of a list
+    var at = out;
+    var size = 0;
+    while (size < 4) {
+        var side = 8;
+        if (size == 0) { side = 4; }
+        h265_scan(&scan, side, 0, 4);
+        var k = 0;   # each value stands for 1 << k factors a side
+        if (size > 1) { k = size - 1; }
+        var log2 = 2 + size;
+        var m = 0;
+        while (m < 6) {
+            var list = sl + H265SL_LIST + (size * 384) + (m * 64);
+            if ((size < 3) || (m == 0) || (m == 3)) {
+                var i = 0;
+                while (i < (side * side)) {
+                    var v = load8(list + i);
+                    var to = at + ((load8(&scan + i) >> 4) << (k + log2)) + ((load8(&scan + i) & 15) << k);
+                    var y = 0;
+                    while (y < (1 << k)) {
+                        var x = 0;
+                        while (x < (1 << k)) {
+                            store8(to + x, v);
+                            x = x + 1;
+                        }
+                        to = to + (1 << log2);
+                        y = y + 1;
+                    }
+                    i = i + 1;
+                }
+                if (size > 1) { store8(at, load8(sl + H265SL_DC + ((size - 2) * 6) + m)); }   # (7-47), (7-49)
+            }
+            at = at + (1 << (2 * log2));
+            m = m + 1;
+        }
+        size = size + 1;
+    }
+    return DR_OK;
+}
+# where those of blocks of side 1 << log2 and matrixId m begin
+fn h265_scaling_at(factors, log2, m): i64 {
+    var at = H265SF_4;
+    if (log2 == 3) { at = H265SF_8; }
+    if (log2 == 4) { at = H265SF_16; }
+    if (log2 == 5) { at = H265SF_32; }
+    return factors + at + (m << (2 * log2));
+}
+
+# ================================================================
+# 8.6.4.2: one dimension
+# ================================================================
+# trType 0: the 1 << log2 outputs of the coefficients at x, `step` bytes apart, of which those from the n-th on are 0
+# (and are not read), into y, i64 each
+fn h265_idct(x, step, log2, n, y): i64 {
+    var quarter = step << (log2 - 2);
+    var a = load64(x) << 6;
+    var b = 0;
+    var c = 0;
+    var d = 0;
+    if (n > (1 << (log2 - 2))) {
+        b = load64(x + quarter);
+        if (n > (2 << (log2 - 2))) {
+            c = load64(x + (2 * quarter)) << 6;
+            if (n > (3 << (log2 - 2))) { d = load64(x + (3 * quarter)); }
+        }
+    }
+    var e = (83 * b) + (36 * d);
+    var f = (36 * b) - (83 * d);
+    store64(y, a + c + e);
+    store64(y + 8, a - c + f);
+    store64(y + 16, a - c - f);
+    store64(y + 24, a + c - e);
+    var o[128];   # bytes: 16 i64
+    var l = 3;
+    while (l <= log2) {   # from the outputs of half the size to those of 1 << l
+        var half = 1 << (l - 1);
+        var k = 0;
+        while (k < half) {
+            store64(&o + (k * 8), 0);
+            k = k + 1;
+        }
+        var j = 1;
+        while ((j < (2 * half)) && ((j << (log2 - l)) < n)) {
+            var v = load64(x + ((step * j) << (log2 - l)));
+            if (v != 0) {
+                var row = H265_IT + ((j << (5 - l)) * 128);
+                k = 0;
+                while (k < (half * 8)) {
+                    store64(&o + k, load64(&o + k) + (v * load64(row + k)));
+                    k = k + 8;
+                }
+            }
+            j = j + 2;
+        }
+        k = 0;
+        while (k < half) {
+            a = load64(y + (k * 8));
+            b = load64(&o + (k * 8));
+            store64(y + (k * 8), a + b);
+            store64(y + (((2 * half) - 1 - k) * 8), a - b);
+            k = k + 1;
+        }
+        l = l + 1;
+    }
+    return DR_OK;
+}
+# trType 1 (8-315), (8-316)
+fn h265_idst(x, step, y): i64 {
+    var a = load64(x);
+    var b = load64(x + step) * 74;
+    var c = load64(x + (2 * step));
+    var d = load64(x + (3 * step));
+    store64(y, (29 * a) + b + (84 * c) + (55 * d));
+    store64(y + 8, (55 * a) + b - (29 * c) - (84 * d));
+    store64(y + 16, 74 * (a - c + d));
+    store64(y + 24, (84 * a) - b + (55 * c) - (29 * d));
+    return DR_OK;
+}
+
+# ================================================================
+# 8.6.2: a block
+# ================================================================
+# The residual samples of a transform block added to the prediction that stands in the picture (8-325). at: its first
+# sample, 16 bits each, `stride` bytes from a row to the next. log2: its side's. depth: the component's bits. kind: an
+# H265Residual. levels: its n levels, 1 or more, as h265_residual leaves them. qp: qP of 8.6.2. factors: the block's
+# scaling factors, 0 for 16 everywhere (scaling_list_enabled_flag 0). work: H265IW_SIZE bytes.
+fn h265_residual_add(at, stride, log2, depth, kind, levels, n, qp, factors, work): i64 {
+    var top = (1 << depth) - 1;
+    var mask = (1 << log2) - 1;
+    var end = levels + (n * 4);
+    if (kind == H265R_BYPASS) {
+        while (levels < end) {
+            var b = load32(levels);
+            var to = at + (((b & 65535) >> log2) * stride) + ((b & mask) * 2);
+            store16(to, dr_clip3(0, top, load16(to) + ((b << 32) >>> 48)));
+            levels = levels + 4;
+        }
+        return DR_OK;
+    }
+    var scale = ((0x484039332D28 >> ((qp % 6) * 8)) & 255) << (qp / 6);   # levelScale[ ]: 40, 45, 51, 57, 64, 72
+    var shift = depth + log2 - 5;   # bdShift of (8-301)
+    var round = 1 << (shift - 1);
+    var out = 20 - depth;           # bdShift of (8-295)
+    var half = 1 << (out - 1);
+    var d = work + H265IW_D;
+    var cols = 0;   # the last column and row that have a coefficient
+    var rows = 0;
+    var from = levels;
+    while (levels < end) {
+        var w = load32(levels);
+        var place = w & 65535;
+        var m = 16;
+        if (factors != 0) { m = load8(factors + place); }
+        var v = dr_clip3(0 - 32768, 32767, ((((w << 32) >>> 48) * m * scale) + round) >>> shift);   # (8-309)
+        if (kind == H265R_SKIP) {
+            var s = at + ((place >> log2) * stride) + ((place & mask) * 2);
+            store16(s, dr_clip3(0, top, load16(s) + (((v << (5 + log2)) + half) >>> out)));   # (8-298), (8-299)
+        } else {
+            store64(d + (place * 8), v);
+            if ((place & mask) > cols) { cols = place & mask; }
+            if ((place >> log2) > rows) { rows = place >> log2; }
+        }
+        levels = levels + 4;
+    }
+    if (kind == H265R_SKIP) { return DR_OK; }
+    var line[256];   # bytes: 32 i64
+    var g = work + H265IW_G;
+    var x = 0;
+    var y = 0;
+    var size = 1 << log2;
+    if ((cols == 0) && (rows == 0) && (kind == H265R_DCT)) {   # g is one value, and so is r
+        var all = (((((load64(d) << 6) + 64) >>> 7) << 6) + half) >>> out;
+        store64(d, 0);
+        while (y < size) {
+            x = 0;
+            while (x < (size * 2)) {
+                store16(at + x, dr_clip3(0, top, load16(at + x) + all));
+                x = x + 2;
+            }
+            at = at + stride;
+            y = y + 1;
+        }
+        return DR_OK;
+    }
+    while (x <= cols) {   # step 1, and (8-314)
+        if (kind == H265R_DST) { h265_idst(d + (x * 8), 32, &line); }
+        else { h265_idct(d + (x * 8), 8 << log2, log2, rows + 1, &line); }
+        y = 0;
+        while (y < size) {
+            store64(g + (((y << log2) + x) * 8), dr_clip3(0 - 32768, 32767, (load64(&line + (y * 8)) + 64) >>> 7));
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    if (kind == H265R_DST) {   # (which reads all four)
+        while (x < 4) {
+            y = 0;
+            while (y < 4) {
+                store64(g + (((y * 4) + x) * 8), 0);
+                y = y + 1;
+            }
+            x = x + 1;
+        }
+    }
+    while (from < end) {
+        store64(d + ((load32(from) & 65535) * 8), 0);
+        from = from + 4;
+    }
+    y = 0;
+    while (y < size) {   # step 3, (8-299) and (8-325)
+        if (kind == H265R_DST) { h265_idst(g + (y * 32), 8, &line); }
+        else { h265_idct(g + ((y << log2) * 8), 8, log2, cols + 1, &line); }
+        x = 0;
+        while (x < size) {
+            var r = (load64(&line + (x * 8)) + half) >>> out;
+            store16(at + (x * 2), dr_clip3(0, top, load16(at + (x * 2)) + r));
+            x = x + 1;
+        }
+        at = at + stride;
+        y = y + 1;
+    }
+    return DR_OK;
+}

@@ -1,0 +1,437 @@
+# @public — drishti H.265/HEVC picture construction (8.4.1, 8.4.4.1, 8.6.1, 8.6.7; 0.10.2): the coding tree units of a
+# slice segment made samples as they are parsed, and what the in-loop filters will want to know of them kept.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr (DrFrame, dr_clip3),
+# src/h265_ps.cyr, src/h265_slice.cyr (H265Act, H265Sh), src/h265_cu.cyr (the parser and its records),
+# src/h265_itx.cyr and src/h265_intra.cyr. Every symbol carries the h265_ prefix.
+#
+# HOW IT IS USED: h265_recon_begin with a picture's sets and its frame, for each of its segments h265_sd_begin and
+# h265_recon_slice, then h265_recon_ctu until H265SD_ENDED is 1 or it fails; and when all CTBs are there h265_deblock
+# (src/h265_deblock.cyr) and h265_sao (src/h265_sao.cyr). I slices, as the parser.
+#
+# WHO IS AVAILABLE (6.4.1) for the prediction of a block: what comes before it in z-scan order, in its slice and tile.
+# Of the CTBs around its own that is asked once a CTU. In the CTB the samples to the left of a block and above it always
+# are; those below on the left, or above on the right, lie in one block of its size, which is there whole or not at
+# all, by its place in the z-scan; where the picture ends inside it, up to there.
+# constrained_intra_pred_flag changes nothing in a picture whose every coding unit is intra.
+#
+# WHAT IS KEPT FOR THE FILTERS, by blocks of 8x8 luma samples: QpY, and whether no filter may change the samples; and
+# the strength bS of each four samples of an edge on that grid: 2 where there is an edge to filter, both of whose sides
+# are intra (8.7.2.4), and 0 where there is none. The slice's own settings by CTB.
+#
+# Spec, ITU-T H.265 (V11) (01/2026).
+
+enum H265ReconRec {
+    H265RC_SD      = 0;     # the parser (H265Sd): its records and grids are read
+    H265RC_ACT     = 8;     # the picture's H265Act
+    H265RC_W8      = 16;    # the picture in blocks of 8x8 luma samples
+    H265RC_PLANE   = 24;    # [3]: the first sample of each component, and the bytes from a row to the next
+    H265RC_STRIDE  = 48;    # [3]
+    H265RC_DEPTH   = 72;    # [2]: BitDepthY, BitDepthC
+    H265RC_H8      = 88;
+    H265RC_LINES_N = 96;    # the bytes of H265RC_LINES
+    # the grids, one block:
+    H265RC_ROOM    = 104;   # how many blocks of 8x8 there is room for
+    H265RC_QPS     = 112;   # QpY + 64 of each block of 8x8, a byte
+    H265RC_KEEP    = 120;   # 1 where no in-loop filter changes the samples: lossless, or PCM the SPS says to leave
+    H265RC_VER     = 128;   # bS of the vertical edge at the left of a block of 8x8, of each four rows: [ y / 4 ][ x / 8
+    # ]
+    H265RC_HOR     = 136;   # of the horizontal edge above it, of each four columns: [ y / 8 ][ x / 4 ]
+    H265RC_CTBS    = 144;   # H265Ctb of each CTB, 4 bytes
+    H265RC_HOME    = 152;   # dr_alloc_keep_home's answer where the record was made
+    # of the slice:
+    H265RC_CB_QP   = 160;   # pps_cb_qp_offset + slice_cb_qp_offset, and Cr's
+    H265RC_CR_QP   = 168;
+    H265RC_CTB     = 176;   # the H265Ctb of its CTBs, as 32 bits
+    # of the CTU: 1 where the CTB on that side is in the same slice and tile
+    H265RC_LEFT    = 184;
+    H265RC_UP      = 192;
+    H265RC_UP_LEFT = 200;
+    H265RC_UP_RIGHT = 208;
+    H265RC_EDGE_X  = 216;   # bS of the edges along its left and upper side: 2, or 0 where they are not filtered
+    H265RC_EDGE_Y  = 224;
+    # of the coding unit: qP of 8.6.2 for each component
+    H265RC_QP      = 232;   # [3]
+    H265RC_FACTORS = 256;   # the picture's scaling factors, H265SF_SIZE bytes, and whether it has any
+    H265RC_SCALING = 264;
+    H265RC_WORK    = 272;   # H265IW_SIZE bytes
+    H265RC_LINES   = 280;   # what h265_sao keeps of the picture as deblocked
+    H265RC_SIZE    = 288;
+}
+# What the filters want of a CTB's slice, a byte each
+enum H265CtbRec {
+    H265CTB_FLAGS = 0;   # H265CtbFlag
+    H265CTB_BETA  = 1;   # slice_beta_offset_div2 + 6, slice_tc_offset_div2 + 6
+    H265CTB_TC    = 2;
+}
+enum H265CtbFlag {
+    H265CTB_DEBLOCK = 1;   # slice_deblocking_filter_disabled_flag 0
+    H265CTB_ACROSS  = 2;   # slice_loop_filter_across_slices_enabled_flag
+    H265CTB_KEEPS   = 4;   # the CTB has a block that no filter changes
+}
+
+# The record, kept, for the parser d; 0 out of memory.
+fn h265_recon_new(d): i64 {
+    if (h265_itx_init() != DR_OK) { return 0; }
+    var rc = dr_alloc_keep(H265RC_SIZE);
+    if (rc == 0) { return 0; }
+    dr_fill(rc, 0, H265RC_SIZE);
+    var work = dr_alloc_keep(H265IW_SIZE);
+    var factors = dr_alloc_keep(H265SF_SIZE);
+    if ((work == 0) || (factors == 0)) { return 0; }
+    dr_fill(work, 0, H265IW_SIZE);
+    dr_fill(factors, 0, H265SF_SIZE);
+    store64(rc + H265RC_SD, d);
+    store64(rc + H265RC_WORK, work);
+    store64(rc + H265RC_FACTORS, factors);
+    store64(rc + H265RC_HOME, dr_alloc_keep_home());
+    return rc;
+}
+
+# A picture begins, under the sets a, in frame f (its coded size, 4:2:0). DR_OK or DR_ERR_OOM. The grids grow as the
+# parser's do.
+fn h265_recon_begin(rc, a, f): i64 {
+    var s = a + H265ACT_SPS;
+    var w8 = load64(s + H265SPS_W) >> 3;
+    var h8 = load64(s + H265SPS_H) >> 3;
+    var n = w8 * h8;
+    if (n > load64(rc + H265RC_ROOM)) {
+        var room = 2 * load64(rc + H265RC_ROOM);
+        var most = (DR_FRAME_MAX_DIM >> 3) * (DR_FRAME_MAX_DIM >> 3);
+        if (room > most) { room = most; }
+        if (room < n) { room = n; }
+        # (a CTB is four blocks of 8x8 or more, but the last of a row or column may be less than one: as many as blocks)
+        var g = dr_alloc_grow(load64(rc + H265RC_HOME), room * 10);
+        if (g == 0) { return DR_ERR_OOM; }
+        store64(rc + H265RC_CTBS, g);
+        store64(rc + H265RC_QPS, g + (room * 4));
+        store64(rc + H265RC_KEEP, g + (room * 5));
+        store64(rc + H265RC_VER, g + (room * 6));
+        store64(rc + H265RC_HOR, g + (room * 8));
+        store64(rc + H265RC_ROOM, room);
+    }
+    dr_fill(load64(rc + H265RC_KEEP), 0, n);
+    dr_fill(load64(rc + H265RC_VER), 0, n * 2);
+    dr_fill(load64(rc + H265RC_HOR), 0, n * 2);
+    store64(rc + H265RC_ACT, a);
+    store64(rc + H265RC_W8, w8);
+    store64(rc + H265RC_H8, h8);
+    var c = 0;
+    while (c < 3) {
+        store64(rc + H265RC_PLANE + (c * 8), dr_frame_plane_ptr(f, c));
+        store64(rc + H265RC_STRIDE + (c * 8), dr_frame_plane_stride(f, c) * 2);
+        c = c + 1;
+    }
+    store64(rc + H265RC_DEPTH, load64(s + H265SPS_DEPTH_Y));
+    store64(rc + H265RC_DEPTH + 8, load64(s + H265SPS_DEPTH_C));
+    store64(rc + H265RC_SCALING, load64(s + H265SPS_SCALING));
+    if (load64(s + H265SPS_SCALING) != 0) {   # the PPS's lists, or the SPS's, or the default ones, which it holds then
+        var sl = s + H265SPS_SL;
+        if (load64(a + H265ACT_PPS + H265PPS_SCALING) != 0) { sl = a + H265ACT_PPS + H265PPS_SL; }
+        h265_scaling_factors(sl, load64(rc + H265RC_FACTORS));
+    }
+    return DR_OK;
+}
+
+# The slice segment that h265_sd_begin took, of header sh
+fn h265_recon_slice(rc, sh): i64 {
+    var p = load64(rc + H265RC_ACT) + H265ACT_PPS;
+    store64(rc + H265RC_CB_QP, load64(p + H265PPS_CB_QP) + load64(sh + H265SH_CB_QP));
+    store64(rc + H265RC_CR_QP, load64(p + H265PPS_CR_QP) + load64(sh + H265SH_CR_QP));
+    var v = ((load64(sh + H265SH_BETA) + 6) << 8) | ((load64(sh + H265SH_TC) + 6) << 16);
+    if (load64(sh + H265SH_DBF_OFF) == 0) { v = v | H265CTB_DEBLOCK; }
+    if (load64(sh + H265SH_ACROSS) != 0) { v = v | H265CTB_ACROSS; }
+    store64(rc + H265RC_CTB, v);
+    return DR_OK;
+}
+
+# ================================================================
+# A CTU
+# ================================================================
+# The segment's next CTU parsed (h265_sd_ctu) and made samples: DR_OK or the parser's error, the CTB's samples then as
+# they were.
+fn h265_recon_ctu(rc): i64 {
+    var d = load64(rc + H265RC_SD);
+    var a = load64(rc + H265RC_ACT);
+    var x = load64(d + H265SD_X);
+    var y = load64(d + H265SD_Y);
+    var x0 = load16(a + H265ACT_COL_BD + (load64(d + H265SD_TX) * 2));   # the tile's columns, and its first row
+    var x1 = load16(a + H265ACT_COL_BD + (load64(d + H265SD_TX) * 2) + 2);
+    var y0 = load16(a + H265ACT_ROW_BD + (load64(d + H265SD_TY) * 2));
+    var e = h265_sd_ctu(d);
+    if (e != DR_OK) { return e; }
+    var wc = load64(d + H265SD_WC);
+    var here = load64(d + H265SD_SLICE) + (((y * wc) + x) * 4);
+    var addr = load32(here);
+    var left = 0;
+    var up = 0;
+    var up_left = 0;
+    var up_right = 0;
+    if (x > x0) { left = load32(here - 4) == addr; }
+    if (y > y0) {
+        up = load32(here - (wc * 4)) == addr;
+        if (x > x0) { up_left = load32(here - (wc * 4) - 4) == addr; }
+        if ((x + 1) < x1) { up_right = load32(here - (wc * 4) + 4) == addr; }
+    }
+    store64(rc + H265RC_LEFT, left);
+    store64(rc + H265RC_UP, up);
+    store64(rc + H265RC_UP_LEFT, up_left);
+    store64(rc + H265RC_UP_RIGHT, up_right);
+    # 8.7.2.1: which of its left and upper edges are filtered: none in a slice without the filter
+    var v = load64(rc + H265RC_CTB);
+    var tiles = load64(a + H265ACT_PPS + H265PPS_ACROSS_TILES);
+    var ex = 0;
+    var ey = 0;
+    if ((v & H265CTB_DEBLOCK) != 0) {
+        if (x > 0) {
+            ex = 2;
+            if ((x == x0) && (tiles == 0)) { ex = 0; }
+            if ((load32(here - 4) != addr) && ((v & H265CTB_ACROSS) == 0)) { ex = 0; }
+        }
+        if (y > 0) {
+            ey = 2;
+            if ((y == y0) && (tiles == 0)) { ey = 0; }
+            if ((load32(here - (wc * 4)) != addr) && ((v & H265CTB_ACROSS) == 0)) { ey = 0; }
+        }
+    }
+    store64(rc + H265RC_EDGE_X, ex);
+    store64(rc + H265RC_EDGE_Y, ey);
+    store32(load64(rc + H265RC_CTBS) + (((y * wc) + x) * 4), v);
+    var cu = load64(d + H265SD_CUS);
+    var end = cu + (load64(d + H265SD_NCU) * H265CU_SIZE);
+    while (cu < end) {
+        h265_recon_unit(rc, d, cu, ((y * wc) + x) * 4);
+        cu = cu + H265CU_SIZE;
+    }
+    return DR_OK;
+}
+
+# QpC of Table 8-10 (ChromaArrayType 1)
+fn h265_qpc(qpi): i64 {
+    if (qpi < 30) { return qpi; }
+    if (qpi > 43) { return qpi - 6; }
+    return 29 + ((0x88776655443210 >> ((qpi - 30) * 4)) & 15);
+}
+
+# A coding unit of an I slice. ctb: where its CTB's H265Ctb is.
+fn h265_recon_unit(rc, d, cu, ctb): i64 {
+    var x = load32(cu + H265CU_X);
+    var y = load32(cu + H265CU_Y);
+    var log2 = load32(cu + H265CU_LOG2);
+    var flags = load32(cu + H265CU_FLAGS);
+    var qp = load64(cu + H265CU_QP);
+    var a = load64(rc + H265RC_ACT);
+    # 8.6.1: Qp'Y, Qp'Cb and Qp'Cr
+    var bd = 6 * (load64(rc + H265RC_DEPTH + 8) - 8);
+    store64(rc + H265RC_QP, qp + (6 * (load64(rc + H265RC_DEPTH) - 8)));
+    store64(rc + H265RC_QP + 8, h265_qpc(dr_clip3(0 - bd, 57, qp + load64(rc + H265RC_CB_QP))) + bd);
+    store64(rc + H265RC_QP + 16, h265_qpc(dr_clip3(0 - bd, 57, qp + load64(rc + H265RC_CR_QP))) + bd);
+    var w8 = load64(rc + H265RC_W8);
+    var at = ((y >> 3) * w8) + (x >> 3);
+    var n = 1 << (log2 - 3);
+    var keep = (flags & H265CU_BYPASS) != 0;
+    if (((flags & H265CU_IPCM) != 0) && (load64(a + H265ACT_SPS + H265SPS_PCM_NO_FILTER) != 0)) { keep = 1; }
+    var i = 0;
+    while (i < n) {
+        dr_fill(load64(rc + H265RC_QPS) + at + (i * w8), qp + 64, n);
+        if (keep != 0) { dr_fill(load64(rc + H265RC_KEEP) + at + (i * w8), 1, n); }
+        i = i + 1;
+    }
+    if (keep != 0) {
+        ctb = load64(rc + H265RC_CTBS) + ctb;
+        store8(ctb, load8(ctb) | H265CTB_KEEPS);
+    }
+    if ((flags & H265CU_IPCM) != 0) {
+        h265_recon_edges(rc, x, y, log2);
+        return h265_recon_pcm(rc, d, cu, x, y, log2);
+    }
+    var tu = load64(d + H265SD_TUS) + (load32(cu + H265CU_TU) * H265TU_SIZE);
+    var end = tu + (load32(cu + H265CU_TUS) * H265TU_SIZE);
+    while (tu < end) {
+        h265_recon_edges(rc, load32(tu + H265TU_X), load32(tu + H265TU_Y), load32(tu + H265TU_LOG2));
+        h265_recon_tu(rc, d, tu, flags, load32(cu + H265CU_MODE_C));
+        tu = tu + H265TU_SIZE;
+    }
+    return DR_OK;
+}
+
+# 8.7.2.2, 8.7.2.4: the left and upper edge of a transform block at x, y, or of a coding unit without any, where they
+# lie on the grid of 8x8 samples: bS 2, or on the CTB's own edge what holds for that. (The edges of a coding unit's
+# prediction blocks are edges of its transform blocks: PART_NxN splits both.)
+fn h265_recon_edges(rc, x, y, log2): i64 {
+    if ((load64(rc + H265RC_CTB) & H265CTB_DEBLOCK) == 0) { return DR_OK; }
+    var inside = (1 << load64(load64(rc + H265RC_SD) + H265SD_CTB)) - 1;
+    var w8 = load64(rc + H265RC_W8);
+    var n = 1 << (log2 - 2);
+    var bs = 2;
+    if ((x & 7) == 0) {
+        if ((x & inside) == 0) { bs = load64(rc + H265RC_EDGE_X); }
+        var v = load64(rc + H265RC_VER) + ((y >> 2) * w8) + (x >> 3);
+        var i = 0;
+        while (i < n) {
+            store8(v, bs);
+            v = v + w8;
+            i = i + 1;
+        }
+    }
+    if ((y & 7) == 0) {
+        bs = 2;
+        if ((y & inside) == 0) { bs = load64(rc + H265RC_EDGE_Y); }
+        dr_fill(load64(rc + H265RC_HOR) + ((y >> 3) * w8 * 2) + (x >> 2), bs, n);
+    }
+    return DR_OK;
+}
+
+# (8-12), and the same for chroma: pcm_sample( ), out of the RBSP
+fn h265_recon_pcm(rc, d, cu, x, y, log2): i64 {
+    var s = load64(rc + H265RC_ACT) + H265ACT_SPS;
+    var from = load64(d + H265SD_RBSP) + load32(cu + H265CU_PCM);
+    var bit = 0;
+    var c = 0;
+    while (c < 3) {
+        var bits = load64(s + H265SPS_PCM_DEPTH_Y);
+        var up = load64(rc + H265RC_DEPTH) - bits;
+        var n = 1 << log2;
+        if (c > 0) {
+            bits = load64(s + H265SPS_PCM_DEPTH_C);
+            up = load64(rc + H265RC_DEPTH + 8) - bits;
+            n = n >> 1;
+        }
+        if (c == 1) {
+            x = x >> 1;
+            y = y >> 1;
+        }
+        var stride = load64(rc + H265RC_STRIDE + (c * 8));
+        var to = load64(rc + H265RC_PLANE + (c * 8)) + (y * stride) + (x * 2);
+        var j = 0;
+        while (j < n) {
+            var i = 0;
+            while (i < n) {
+                # a sample lies within two bytes: of 9 bits it begins at any bit, of 10 at an even one
+                var v = load8(from + (bit >> 3)) << 8;
+                if (((bit & 7) + bits) > 8) { v = v | load8(from + (bit >> 3) + 1); }
+                store16(to + (i * 2), ((v >> (16 - (bit & 7) - bits)) & ((1 << bits) - 1)) << up);
+                bit = bit + bits;
+                i = i + 1;
+            }
+            to = to + stride;
+            j = j + 1;
+        }
+        c = c + 1;
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# A transform unit: each of its blocks predicted, and its residual samples added (8.4.4.1, 8.6.7)
+# ================================================================
+fn h265_recon_tu(rc, d, tu, cu_flags, mode_c): i64 {
+    var x = load32(tu + H265TU_X);
+    var y = load32(tu + H265TU_Y);
+    var log2 = load32(tu + H265TU_LOG2);
+    var flags = load32(tu + H265TU_FLAGS);
+    var levels = load64(d + H265SD_LEVELS) + (load32(tu + H265TU_AT) * 4);
+    var n = load32(tu + H265TU_N);
+    var kind = H265R_DCT;
+    if (log2 == 2) { kind = H265R_DST; }
+    if ((flags & H265TU_SKIP_Y) != 0) { kind = H265R_SKIP; }
+    if ((cu_flags & H265CU_BYPASS) != 0) { kind = H265R_BYPASS; }
+    h265_recon_block(rc, d, 0, x, y, log2, load32(tu + H265TU_MODE_Y), kind, levels, n);
+    if ((flags & H265TU_CHROMA) == 0) { return DR_OK; }
+    if (log2 == 2) {   # the chroma of all four blocks of 4x4
+        x = x & (0 - 8);
+        y = y & (0 - 8);
+        log2 = 3;
+    }
+    var c = 1;
+    while (c < 3) {
+        levels = levels + (n * 4);
+        n = load32(tu + H265TU_N + (c * 4));
+        kind = H265R_DCT;
+        if ((flags & (H265TU_SKIP_Y << c)) != 0) { kind = H265R_SKIP; }
+        if ((cu_flags & H265CU_BYPASS) != 0) { kind = H265R_BYPASS; }
+        h265_recon_block(rc, d, c, x, y, log2, mode_c, kind, levels, n);
+        c = c + 1;
+    }
+    return DR_OK;
+}
+
+# MinTbAddrZs within a CTB of the block of 4x4 at x, y (6-10): their bits taken in turns
+fn h265_zscan4(x, y): i64 {
+    var v = ((x >> 2) & 15) | (((y >> 2) & 15) << 8);
+    v = (v | (v << 2)) & 0x3333;
+    v = (v | (v << 1)) & 0x5555;
+    return (v & 255) | ((v >> 8) << 1);
+}
+
+# Which of the neighbours of a block are available, for h265_intra_refs in units of 4 luma samples: the block covers
+# `size` luma samples a side, 8 to 64 for the chroma blocks of half of that.
+fn h265_recon_there(rc, d, x, y, size): i64 {
+    var inside = (1 << load64(d + H265SD_CTB)) - 1;
+    var xi = x & inside;
+    var yi = y & inside;
+    var k = size >> 2;       # units a side of the block
+    var all = (1 << k) - 1;
+    var there = 0;
+    var ok = 1;
+    if (xi == 0) { ok = load64(rc + H265RC_LEFT); }
+    if (ok != 0) {
+        there = all << k;
+        # below on the left: the block there, as far as the picture goes
+        if (((yi + size) <= inside) && ((xi == 0) || (h265_zscan4(x - size, y + size) < h265_zscan4(x, y)))) {
+            var rows = (load64(d + H265SD_H) - y - size) >> 2;
+            if (rows > k) { rows = k; }
+            there = there | ((all << (k - rows)) & all);
+        }
+    }
+    var up = 1;
+    if (yi == 0) { up = load64(rc + H265RC_UP); }
+    if (up != 0) { there = there | (all << ((2 * k) + 1)); }
+    # above on the right
+    var right = xi + size;
+    var far = 0;
+    if (yi == 0) {
+        far = load64(rc + H265RC_UP);
+        if (right > inside) { far = load64(rc + H265RC_UP_RIGHT); }
+    } else {
+        if (right <= inside) { far = h265_zscan4(x + size, y - size) < h265_zscan4(x, y); }
+    }
+    if (far != 0) {
+        var cols = (load64(d + H265SD_W) - x - size) >> 2;
+        if (cols > k) { cols = k; }
+        there = there | (((1 << cols) - 1) << ((3 * k) + 1));
+    }
+    var corner = 1;
+    if (xi == 0) {
+        corner = load64(rc + H265RC_LEFT);
+        if (yi == 0) { corner = load64(rc + H265RC_UP_LEFT); }
+    } else {
+        if (yi == 0) { corner = load64(rc + H265RC_UP); }
+    }
+    return there | (corner << (2 * k));
+}
+
+# One block: of colour component c, over 1 << log2 luma samples a side at x, y
+fn h265_recon_block(rc, d, c, x, y, log2, mode, kind, levels, n): i64 {
+    var there = h265_recon_there(rc, d, x, y, 1 << log2);
+    var depth = load64(rc + H265RC_DEPTH);
+    var unit = 4;
+    var strong = 0;
+    if (c > 0) {
+        x = x >> 1;
+        y = y >> 1;
+        log2 = log2 - 1;
+        depth = load64(rc + H265RC_DEPTH + 8);
+        unit = 2;
+    } else {
+        strong = load64(load64(rc + H265RC_ACT) + H265ACT_SPS + H265SPS_STRONG);
+    }
+    var stride = load64(rc + H265RC_STRIDE + (c * 8));
+    var at = load64(rc + H265RC_PLANE + (c * 8)) + (y * stride) + (x * 2);
+    h265_intra_block(at, stride, log2, mode, c == 0, unit, there, depth, strong);
+    if (n == 0) { return DR_OK; }
+    var factors = 0;
+    if (load64(rc + H265RC_SCALING) != 0) { factors = h265_scaling_at(load64(rc + H265RC_FACTORS), log2, c); }
+    return h265_residual_add(at, stride, log2, depth, kind, levels, n, load64(rc + H265RC_QP + (c * 8)), factors,
+      load64(rc + H265RC_WORK));
+}

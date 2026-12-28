@@ -1,0 +1,235 @@
+# @public — drishti H.265/HEVC sample adaptive offset (8.7.3; 0.10.2): a picture's samples moved by what each CTB says,
+# once the whole picture is deblocked.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr (dr_clip3),
+# src/h265_ps.cyr, src/h265_slice.cyr (H265Act, h265_act_ts), src/h265_cu.cyr (H265Sao, the slices' addresses) and
+# src/h265_recon.cyr. Every symbol carries the h265_ prefix.
+#
+# WHAT IS COMPARED WITH WHAT: a sample with its neighbours as the deblocking filter left them, whatever was done to
+# these. So a row of CTBs is kept as it was before it is changed, with the row of samples above it, which was changed
+# with the CTBs above, and the one below (H265RC_LINES). What no filter may change is put back from there.
+#
+# WHERE A NEIGHBOUR DOES NOT COUNT (edge offset: the sample is then left alone): outside the picture; in another tile,
+# loop_filter_across_tiles_enabled_flag 0; in another slice, where of the two slices the later one's
+# slice_loop_filter_across_slices_enabled_flag is 0. All of that is asked of the eight CTBs around one.
+#
+# Spec, ITU-T H.265 (V11) (01/2026).
+
+# Whether the samples of CTB ( rx, ry ) may be compared with those of the one beside it, dx and dy away
+fn h265_sao_across(rc, rx, ry, dx, dy): i64 {
+    if ((dx | dy) == 0) { return 1; }
+    var a = load64(rc + H265RC_ACT);
+    var wc = load64(a + H265ACT_W);
+    var x = rx + dx;
+    var y = ry + dy;
+    if ((x < 0) || (y < 0) || (x >= wc) || (y >= load64(a + H265ACT_H))) { return 0; }
+    var here = (ry * wc) + rx;
+    var there = (y * wc) + x;
+    var slices = load64(load64(rc + H265RC_SD) + H265SD_SLICE);
+    if (load32(slices + (here * 4)) != load32(slices + (there * 4))) {
+        var later = here;
+        if (h265_act_ts(a, there) > h265_act_ts(a, here)) { later = there; }
+        if ((load8(load64(rc + H265RC_CTBS) + (later * 4)) & H265CTB_ACROSS) == 0) { return 0; }
+    }
+    if (load64(a + H265ACT_PPS + H265PPS_ACROSS_TILES) == 0) {
+        var i = 1;   # a tile's border between the two
+        var b = 0;
+        while (i < load64(a + H265ACT_COLS)) {
+            b = load16(a + H265ACT_COL_BD + (i * 2));
+            if ((rx < b) != (x < b)) { return 0; }
+            i = i + 1;
+        }
+        i = 1;
+        while (i < load64(a + H265ACT_ROWS)) {
+            b = load16(a + H265ACT_ROW_BD + (i * 2));
+            if ((ry < b) != (y < b)) { return 0; }
+            i = i + 1;
+        }
+    }
+    return 1;
+}
+
+# SaoOffsetVal[ 1..4 ] of the 8 bytes o (H265Sao): the i-th from 0 on
+fn h265_sao_offset(o, i): i64 { return (load8(o + H265SAO_OFFSET + i) ^ 128) - 128; }
+
+# SaoTypeIdx 1 for the w x h samples at `from`, as deblocked, into `to`
+fn h265_sao_band(from, to, step_from, step_to, w, h, o, depth): i64 {
+    var band[256];   # bytes: 32 i64, what is added to a sample of each band (8-414), (8-415)
+    var i = 0;
+    while (i < 32) {
+        store64(&band + (i * 8), 0);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        store64(&band + (((load8(o + H265SAO_AUX) + i) & 31) * 8), h265_sao_offset(o, i));
+        i = i + 1;
+    }
+    var top = (1 << depth) - 1;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < (w * 2)) {
+            var v = load16(from + x);
+            store16(to + x, dr_clip3(0, top, v + load64(&band + ((v >> (depth - 5)) * 8))));
+            x = x + 2;
+        }
+        from = from + step_from;
+        to = to + step_to;
+        y = y + 1;
+    }
+    return DR_OK;
+}
+
+# SaoTypeIdx 2. may: 9 bytes, h265_sao_across of the CTBs around this one by rows, dx and dy from -1 to 1
+fn h265_sao_edge(from, to, step_from, step_to, w, h, o, depth, may): i64 {
+    var class = load8(o + H265SAO_AUX);
+    var dx = 0 - 1;   # Table 8-13: the first of the two neighbours; the other lies opposite
+    var dy = 0 - 1;
+    if (class == 0) { dy = 0; }
+    if (class == 1) { dx = 0; }
+    if (class == 3) { dx = 1; }
+    var first = (dy * step_from) + (dx * 2);
+    var add[40];   # bytes: 5 i64, what is added by edgeIdx before (8-412)
+    store64(&add, h265_sao_offset(o, 0));
+    store64(&add + 8, h265_sao_offset(o, 1));
+    store64(&add + 16, 0);
+    store64(&add + 24, h265_sao_offset(o, 2));
+    store64(&add + 32, h265_sao_offset(o, 3));
+    var top = (1 << depth) - 1;
+    var y = 0;
+    while (y < h) {
+        var ya = 0;   # the rows of CTBs the two neighbours are in, -1 to 1
+        var yb = 0;
+        if (dy != 0) {
+            if (y == 0) { ya = 0 - 1; }
+            if (y == (h - 1)) { yb = 1; }
+        }
+        var x = 0;
+        while (x < w) {
+            var xa = 0;
+            var xb = 0;
+            if (x == 0) {
+                if (dx < 0) { xa = 0 - 1; }
+                if (dx > 0) { xb = 0 - 1; }
+            }
+            if (x == (w - 1)) {
+                if (dx < 0) { xb = 1; }
+                if (dx > 0) { xa = 1; }
+            }
+            if ((load8(may + 4 + (ya * 3) + xa) & load8(may + 4 + (yb * 3) + xb)) != 0) {
+                var at = from + (x * 2);
+                var v = load16(at);
+                var a = load16(at + first);
+                var b = load16(at - first);
+                var i = 2 + (v > a) - (v < a) + (v > b) - (v < b);   # (8-411)
+                store16(to + (x * 2), dr_clip3(0, top, v + load64(&add + (i * 8))));
+            }
+            x = x + 1;
+        }
+        from = from + step_from;
+        to = to + step_to;
+        y = y + 1;
+    }
+    return DR_OK;
+}
+
+# 8.7.3.2 for the CTB ( rx, ry ) of component c. from: its samples as deblocked, step_from bytes a row.
+fn h265_sao_ctb(rc, c, rx, ry, from, step_from): i64 {
+    var a = load64(rc + H265RC_ACT);
+    var rs = (ry * load64(a + H265ACT_W)) + rx;
+    var o = load64(load64(rc + H265RC_SD) + H265SD_SAO) + (rs * H265SAO_SIZE) + (c * 8);
+    var type = load8(o + H265SAO_TYPE);
+    if (type == 0) { return DR_OK; }
+    var k = c > 0;
+    var log2 = load64(a + H265ACT_SPS + H265SPS_CTB) - k;
+    var w = (load64(a + H265ACT_SPS + H265SPS_W) >> k) - (rx << log2);
+    var h = (load64(a + H265ACT_SPS + H265SPS_H) >> k) - (ry << log2);
+    if (w > (1 << log2)) { w = 1 << log2; }
+    if (h > (1 << log2)) { h = 1 << log2; }
+    var step = load64(rc + H265RC_STRIDE + (c * 8));
+    var to = load64(rc + H265RC_PLANE + (c * 8)) + ((ry << log2) * step) + ((rx << log2) * 2);
+    var depth = load64(rc + H265RC_DEPTH + (k * 8));
+    if (type == 1) {
+        h265_sao_band(from, to, step_from, step, w, h, o, depth);
+    } else {
+        var may[16];   # bytes
+        var i = 0;
+        while (i < 9) {
+            store8(&may + i, h265_sao_across(rc, rx, ry, (i % 3) - 1, (i / 3) - 1));
+            i = i + 1;
+        }
+        h265_sao_edge(from, to, step_from, step, w, h, o, depth, &may);
+    }
+    if ((load8(load64(rc + H265RC_CTBS) + (rs * 4)) & H265CTB_KEEPS) == 0) { return DR_OK; }
+    var n = 8 >> k;   # the blocks of 8x8 luma samples that stay as they were
+    var w8 = load64(rc + H265RC_W8);
+    var keep = load64(rc + H265RC_KEEP) + (((ry << log2) / n) * w8) + ((rx << log2) / n);
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            if (load8(keep + (x / n)) != 0) {
+                var j = 0;
+                while (j < n) {
+                    dr_copy(to + ((y + j) * step) + (x * 2), from + ((y + j) * step_from) + (x * 2), n * 2);
+                    j = j + 1;
+                }
+            }
+            x = x + n;
+        }
+        keep = keep + w8;
+        y = y + n;
+    }
+    return DR_OK;
+}
+
+# 8.7.3: the picture, deblocked. DR_OK or DR_ERR_OOM.
+fn h265_sao(rc): i64 {
+    var a = load64(rc + H265RC_ACT);
+    var s = a + H265ACT_SPS;
+    if (load64(s + H265SPS_SAO) == 0) { return DR_OK; }
+    var wc = load64(a + H265ACT_W);
+    var c = 0;
+    # a row of CTBs of luma, a row of samples above it and one below
+    var need = (load64(s + H265SPS_W) * 2) * ((1 << load64(s + H265SPS_CTB)) + 2);
+    if (need > load64(rc + H265RC_LINES_N)) {
+        var room = 2 * load64(rc + H265RC_LINES_N);
+        var most = (DR_FRAME_MAX_DIM * 2) * 66;
+        if (room > most) { room = most; }
+        if (room < need) { room = need; }
+        var b = dr_alloc_grow(load64(rc + H265RC_HOME), room);
+        if (b == 0) { return DR_ERR_OOM; }
+        store64(rc + H265RC_LINES, b);
+        store64(rc + H265RC_LINES_N, room);
+    }
+    while (c < 3) {
+        var k = c > 0;
+        var n = 1 << (load64(s + H265SPS_CTB) - k);
+        var w = load64(s + H265SPS_W) >> k;
+        var h = load64(s + H265SPS_H) >> k;
+        var step = load64(rc + H265RC_STRIDE + (c * 8));
+        var line = w * 2;
+        var lines = load64(rc + H265RC_LINES);   # the row above; then this row of CTBs
+        var from = load64(rc + H265RC_PLANE + (c * 8));
+        var ry = 0;
+        while ((ry * n) < h) {
+            var rows = h - (ry * n);   # this row of CTBs', and one below where there is one
+            if (rows > (n + 1)) { rows = n + 1; }
+            if (ry > 0) { dr_copy(lines, lines + (n * line), line); }
+            var y = 0;
+            while (y < rows) {
+                dr_copy(lines + ((y + 1) * line), from + (((ry * n) + y) * step), line);
+                y = y + 1;
+            }
+            var rx = 0;
+            while (rx < wc) {
+                h265_sao_ctb(rc, c, rx, ry, lines + line + ((rx * n) * 2), line);
+                rx = rx + 1;
+            }
+            ry = ry + 1;
+        }
+        c = c + 1;
+    }
+    return DR_OK;
+}

@@ -1,10 +1,25 @@
-# @public — drishti H.265/HEVC decoded picture buffer, as numbers (0.10.0): each picture's order count (8.3.1), which
+# @public — drishti H.265/HEVC decoded picture buffer: as numbers (0.10.0) each picture's order count (8.3.1), which
 # pictures it and those behind it may refer to (the reference picture set, 8.3.2), each slice's two reference picture
-# lists (8.3.4), and which pictures are not decoded at all (8.1.3). The samples and the output come with the pictures.
+# lists (8.3.4), and which pictures are not decoded at all (8.1.3); and the pictures themselves (0.10.2): their frames,
+# and their output in order (C.5.2).
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc), src/h265_nal.cyr
-# (the unit types), src/h265_ps.cyr (H265RPS_*) and src/h265_slice.cyr (H265Act, H265Sh). Every symbol carries the
-# h265_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc_keep),
+# src/frame.cyr (DrFrame, DrFramePool), src/h265_nal.cyr (the unit types), src/h265_ps.cyr (H265RPS_*) and
+# src/h265_slice.cyr (H265Act, H265Sh). Every symbol carries the h265_ prefix.
+#
+# HOW IT IS USED: h265_dpb_begin at a picture's first segment; of one that is decoded, h265_dpb_take for its frame, and
+# h265_dpb_finish once it is made (or h265_dpb_abandon); h265_dpb_output after each. Who wants the numbers alone calls
+# h265_dpb_begin alone.
+#
+# OUTPUT (C.5.2): a picture waits in its slot from h265_dpb_finish until the "bumping" process outputs it, the smallest
+# order count first, when more wait than sps_max_num_reorder_pics, or one for longer than the SPS's latency, or the
+# buffer is full (sps_max_dec_pic_buffering_minus1), each of the highest sub-layer. An IRAP picture that begins a
+# sequence has all the others out first; or dropped, where it says so (no_output_of_prior_pics_flag) or is a CRA
+# picture behind an end of sequence. What is output stands in a queue, whatever becomes of its slot, until the caller
+# has taken it.
+#
+# MEMORY: the frames are the pool's. No more of them are held than the 17 slots', the queue's and the one the caller
+# took last.
 #
 # WHAT HOLDS after h265_dpb_begin gave DR_OK and the picture is not dropped: every slot a list names holds a picture
 # marked as a reference, of the same sequence and so of the same SPS, and its order count is not the current picture's,
@@ -14,7 +29,7 @@
 # Not here: the pictures 8.3.3 makes for a BLA or CRA picture's missing references. Only RASL pictures refer to them,
 # which are then not decoded.
 #
-# Spec, ITU-T H.265 (V11) (01/2026): 8.1.3, 8.3.1, 8.3.2, 8.3.4, 7.4.2.2 (the picture types), 7.4.2.4.2.
+# Spec, ITU-T H.265 (V11) (01/2026): 8.1.3, 8.3.1, 8.3.2, 8.3.4, 7.4.2.2 (the picture types), 7.4.2.4.2, C.5.2.
 
 enum H265Mark {
     H265_MARK_NONE  = 0;   # unused for reference
@@ -25,13 +40,28 @@ enum H265Mark {
 enum H265DpbConst {
     H265DPB_SLOTS      = 17;   # 16 pictures to refer to, the most a set may have, and the current one
     H265DPB_NO_PICTURE = -1;   # "no reference picture" in a list
+    H265DPB_QUEUE_MOST = 96;   # the pictures output and not taken there is room for: h265_dpb_room says when to stop
 }
 
-# A slot: a picture and its mark. An unmarked one is free.
+# A slot: a picture and its mark. One that is neither marked nor waits for output is free.
 enum H265PicRec {
-    H265PIC_POC  = 0;     # PicOrderCntVal
-    H265PIC_MARK = 8;     # H265Mark
-    H265PIC_SIZE = 16;
+    H265PIC_POC     = 0;     # PicOrderCntVal
+    H265PIC_MARK    = 8;     # H265Mark
+    H265PIC_WAITS   = 16;    # 1: "needed for output"
+    H265PIC_LATENCY = 24;    # PicLatencyCount
+    H265PIC_FRAME   = 32;    # its DrFrame, of the coded size
+    H265PIC_LEFT    = 40;    # the conformance window in it, in luma samples
+    H265PIC_TOP     = 48;
+    H265PIC_W       = 56;
+    H265PIC_H       = 64;
+    H265PIC_SIZE    = 72;
+}
+# A picture that is output, until the next one is taken
+enum H265OutRec {
+    H265OUT_FRAME = 0;    # the pool's frame, and the picture's order count
+    H265OUT_POC   = 8;
+    H265OUT_VIEW  = 16;   # its cropped view, a DrFrame record in place
+    H265OUT_SIZE  = 224;
 }
 
 enum H265DpbRec {
@@ -47,17 +77,41 @@ enum H265DpbRec {
     H265DPB_LONG     = 328;
     H265DPB_LIST0    = 464;   # the slots of RefPicList0[ 0..15 ] and RefPicList1[ 0..15 ] (8.3.4)
     H265DPB_LIST1    = 592;
-    H265DPB_PICS     = 720;   # H265DPB_SLOTS slots
-    H265DPB_SIZE     = 992;
+    H265DPB_POOL     = 720;   # the DrFramePool
+    H265DPB_QUEUE    = 728;   # H265DPB_QUEUE_MOST H265Out, in a ring: the first one not taken, and how many there are
+    H265DPB_FIRST    = 736;
+    H265DPB_READY    = 744;
+    H265DPB_TAKEN    = 752;   # the H265Out the caller has, 0 for none; it stands before the first
+    H265DPB_LARGEST  = 760;   # the luma samples of the largest picture begun
+    H265DPB_REORDER  = 768;   # of the sequence's highest sub-layer: sps_max_num_reorder_pics, SpsMaxLatencyPictures
+    # (-1:
+    H265DPB_WAIT     = 776;   # no limit), sps_max_dec_pic_buffering_minus1 + 1
+    H265DPB_ROOM     = 784;
+    H265DPB_PICS     = 792;   # H265DPB_SLOTS slots
+    H265DPB_SIZE     = 2016;
 }
 
 fn h265_dpb_new(): i64 {
     var d = dr_alloc_keep(H265DPB_SIZE);
     if (d == 0) { return 0; }
+    var pool = dr_frame_pool_new();
+    var queue = dr_alloc_keep(H265DPB_QUEUE_MOST * H265OUT_SIZE);
+    if ((pool == 0) || (queue == 0)) { return 0; }
+    store64(d + H265DPB_POOL, pool);
+    store64(d + H265DPB_QUEUE, queue);
+    h265_dpb_reset(d);
+    return d;
+}
+# As one just made, but for its memory: no picture is held, and none the caller has is valid.
+fn h265_dpb_reset(d): i64 {
+    var pool = load64(d + H265DPB_POOL);
+    var queue = load64(d + H265DPB_QUEUE);
     dr_fill(d, 0, H265DPB_SIZE);
+    store64(d + H265DPB_POOL, pool);
+    store64(d + H265DPB_QUEUE, queue);
     store64(d + H265DPB_FRESH, 1);
     store64(d + H265DPB_DROPPED, 1);
-    return d;
+    return DR_OK;
 }
 # An end of sequence or of bitstream unit came: the next picture begins a sequence (7.4.2.4.4, 8.1.3).
 fn h265_dpb_end_of_sequence(d): i64 {
@@ -156,13 +210,19 @@ fn h265_dpb_rps_side(d, poc, deltas, n, used, at): i64 {
 # its slot (H265DPB_CUR, marked a short-term reference picture as it is once decoded: nothing asks before the next
 # picture). H265DPB_DROPPED is 1 for a picture that is not decoded: one before the first IRAP picture of the stream or
 # behind an end of sequence, and a RASL picture of an IRAP picture where decoding began (8.1.3); it changes nothing.
+# Then the pictures that make room for it are output (C.5.2.2).
 # DR_OK; H265_ERR_SPS_CHANGED: a picture within a sequence under another SPS than the sequence began with, by the sum of
 # its content; H265_ERR_BAD_SLICE: an order count past 32 bits (8.3.1), or h265_dpb_rps's. The picture is then dropped.
 fn h265_dpb_begin(d, a, sh): i64 {
     var t = load64(sh + H265SH_NAL_TYPE);
     var irap = h265_nal_is_irap(t);
     store64(d + H265DPB_DROPPED, 1);
+    var fresh = 0;   # that the picture begins a sequence, and its NoOutputOfPriorPicsFlag
+    var no_prior = 0;
     if (irap != 0) {
+        # C.5.2.2: a CRA picture drops what waits, whatever its flag; but not one that begins a sequence here for its
+        # SPS alone, at a place where the standard knows no end of one: the stream before it ended whole
+        no_prior = load64(sh + H265SH_NO_PRIOR) | ((t == H265_NAL_CRA_NUT) && (load64(d + H265DPB_FRESH) != 0));
         # NoRaslOutputFlag. A CRA picture under another SPS has it too: only such a picture may bring one (7.4.2.4.2),
         # and so streams joined end to end decode (HandleCraAsBlaFlag, 8.1.3)
         var alone = (t != H265_NAL_CRA_NUT) || (load64(d + H265DPB_FRESH) != 0);
@@ -177,6 +237,7 @@ fn h265_dpb_begin(d, a, sh): i64 {
     var lsb = load64(sh + H265SH_POC_LSB);
     var poc = lsb;
     if ((irap != 0) && (no_rasl != 0)) {
+        fresh = 1;
         store64(d + H265DPB_SPS_SUM, load64(a + H265ACT_SPS_SUM));
         var i = 0;
         while (i < H265DPB_SLOTS) {
@@ -202,9 +263,12 @@ fn h265_dpb_begin(d, a, sh): i64 {
       && (h265_nal_is_radl(t) == 0)) {
         store64(d + H265DPB_TID0_POC, poc);
     }
-    var s = 0;   # (16 slots at most are marked: a set and the long-term pictures are no more together)
-    while (load64(h265_dpb_pic(d, s) + H265PIC_MARK) != H265_MARK_NONE) { s = s + 1; }
+    h265_dpb_make_room(d, a, fresh, no_prior);
+    var s = 0;   # (16 slots at most are marked: a set and the long-term pictures are no more together; and when any
+    # waits beside them the buffer, of 16 at most, is not full)
+    while (h265_dpb_free(d, s) == 0) { s = s + 1; }
     store64(h265_dpb_pic(d, s) + H265PIC_POC, poc);
+    store64(h265_dpb_pic(d, s) + H265PIC_FRAME, 0);
     store64(h265_dpb_pic(d, s) + H265PIC_MARK, H265_MARK_SHORT);
     store64(d + H265DPB_CUR, s);
     store64(d + H265DPB_DROPPED, 0);
@@ -240,4 +304,189 @@ fn h265_dpb_list(d, sh, x, first, second): i64 {
         i = i + 1;
     }
     return DR_OK;
+}
+
+# ================================================================
+# The pictures: their frames, and their output (C.5.2)
+# ================================================================
+fn h265_dpb_free(d, slot): i64 {
+    var p = h265_dpb_pic(d, slot);
+    return (load64(p + H265PIC_MARK) == H265_MARK_NONE) && (load64(p + H265PIC_WAITS) == 0);
+}
+# how many slots are not, and how many pictures wait
+fn h265_dpb_fullness(d): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < H265DPB_SLOTS) {
+        n = n + (h265_dpb_free(d, i) == 0);
+        i = i + 1;
+    }
+    return n;
+}
+fn h265_dpb_waiting(d): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < H265DPB_SLOTS) {
+        n = n + load64(h265_dpb_pic(d, i) + H265PIC_WAITS);
+        i = i + 1;
+    }
+    return n;
+}
+
+# C.5.2.4: the waiting picture of the smallest order count is output. (Two that wait are of one sequence, but for the
+# moment before an IRAP picture has the first one's out, and have not the same.)
+fn h265_dpb_bump(d): i64 {
+    var best = 0;
+    var i = 0;
+    while (i < H265DPB_SLOTS) {
+        var p = h265_dpb_pic(d, i);
+        if (load64(p + H265PIC_WAITS) != 0) {
+            if ((best == 0) || (load64(p + H265PIC_POC) < load64(best + H265PIC_POC))) { best = p; }
+        }
+        i = i + 1;
+    }
+    if (best == 0) { return DR_OK; }
+    store64(best + H265PIC_WAITS, 0);
+    var n = load64(d + H265DPB_READY);
+    if (n == H265DPB_QUEUE_MOST) { return DR_OK; }   # (h265_dpb_room holds it below that)
+    var o = load64(d + H265DPB_QUEUE) + (((load64(d + H265DPB_FIRST) + n) % H265DPB_QUEUE_MOST) * H265OUT_SIZE);
+    store64(o + H265OUT_FRAME, load64(best + H265PIC_FRAME));
+    store64(o + H265OUT_POC, load64(best + H265PIC_POC));
+    dr_frame_view(o + H265OUT_VIEW, load64(best + H265PIC_FRAME), load64(best + H265PIC_LEFT),
+      load64(best + H265PIC_TOP), load64(best + H265PIC_W), load64(best + H265PIC_H));
+    store64(d + H265DPB_READY, n + 1);
+    return DR_OK;
+}
+# Every waiting picture is output: the stream's end.
+fn h265_dpb_flush(d): i64 {
+    while (h265_dpb_waiting(d) > 0) { h265_dpb_bump(d); }
+    return DR_OK;
+}
+# 1 while the pictures that wait are more than may, or one waits for longer than it may
+fn h265_dpb_late(d): i64 {
+    if (h265_dpb_waiting(d) > load64(d + H265DPB_REORDER)) { return 1; }
+    var most = load64(d + H265DPB_WAIT);
+    var i = 0;
+    while ((i < H265DPB_SLOTS) && (most >= 0)) {
+        var p = h265_dpb_pic(d, i);
+        if ((load64(p + H265PIC_WAITS) != 0) && (load64(p + H265PIC_LATENCY) >= most)) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+# C.5.2.2, for a picture under the sets a, whose reference picture set is known. fresh: it is an IRAP picture with
+# NoRaslOutputFlag 1; no_prior: its NoOutputOfPriorPicsFlag.
+fn h265_dpb_make_room(d, a, fresh, no_prior): i64 {
+    if (fresh != 0) {
+        var i = 0;
+        while ((i < H265DPB_SLOTS) && (no_prior != 0)) {
+            store64(h265_dpb_pic(d, i) + H265PIC_WAITS, 0);
+            i = i + 1;
+        }
+        h265_dpb_flush(d);
+    }
+    var s = a + H265ACT_SPS;
+    var top = load64(s + H265SPS_SUB_LAYERS_M1) * 8;   # HighestTid: all sub-layers are decoded
+    var wait = load64(s + H265SPS_LATENCY_P1 + top);
+    if (wait == 0) { wait = 0 - 1; } else { wait = load64(s + H265SPS_REORDER + top) + wait - 1; }   # (7-9)
+    store64(d + H265DPB_REORDER, load64(s + H265SPS_REORDER + top));
+    store64(d + H265DPB_WAIT, wait);
+    store64(d + H265DPB_ROOM, load64(s + H265SPS_DPB_M1 + top) + 1);
+    var most = load64(d + H265DPB_ROOM);
+    while ((h265_dpb_waiting(d) > 0) && ((h265_dpb_late(d) != 0) || (h265_dpb_fullness(d) >= most))) {
+        h265_dpb_bump(d);
+    }
+    return DR_OK;
+}
+
+# The frame of the picture begun last, under the sets a: of its coded size, 4:2:0, out of the pool. 0 with why at
+# out_err: dr_frame_new's.
+fn h265_dpb_take(d, a, out_err): i64 {
+    var pool = load64(d + H265DPB_POOL);
+    var s = a + H265ACT_SPS;
+    var cur = h265_dpb_pic(d, load64(d + H265DPB_CUR));
+    dr_frame_pool_sweep(pool);
+    var i = 0;
+    while (i < H265DPB_SLOTS) {
+        if (h265_dpb_free(d, i) == 0) { dr_frame_pool_root(pool, load64(h265_dpb_pic(d, i) + H265PIC_FRAME)); }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < load64(d + H265DPB_READY)) {
+        var at = (load64(d + H265DPB_FIRST) + i) % H265DPB_QUEUE_MOST;
+        dr_frame_pool_root(pool, load64(load64(d + H265DPB_QUEUE) + (at * H265OUT_SIZE) + H265OUT_FRAME));
+        i = i + 1;
+    }
+    if (load64(d + H265DPB_TAKEN) != 0) { dr_frame_pool_root(pool, load64(load64(d + H265DPB_TAKEN) + H265OUT_FRAME)); }
+    dr_frame_pool_poison_free(pool);   # (a diagnostic, off but under dr_alloc_set_poison)
+    var w = load64(s + H265SPS_W);
+    var h = load64(s + H265SPS_H);
+    if ((w * h) > load64(d + H265DPB_LARGEST)) { store64(d + H265DPB_LARGEST, w * h); }
+    var before = dr_frame_pool_use(pool);
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 0, out_err);
+    dr_frame_pool_use(before);
+    if (f == 0) { return 0; }
+    dr_frame_set_depths(f, load64(s + H265SPS_DEPTH_Y), load64(s + H265SPS_DEPTH_C));
+    store64(cur + H265PIC_FRAME, f);
+    store64(cur + H265PIC_LEFT, 2 * load64(s + H265SPS_WIN_L));   # SubWidthC and SubHeightC are 2
+    store64(cur + H265PIC_TOP, 2 * load64(s + H265SPS_WIN_T));
+    store64(cur + H265PIC_W, load64(s + H265SPS_OUT_W));
+    store64(cur + H265PIC_H, load64(s + H265SPS_OUT_H));
+    return f;
+}
+# The picture begun last is made: C.5.2.3. output: its PicOutputFlag.
+fn h265_dpb_finish(d, output): i64 {
+    var cur = h265_dpb_pic(d, load64(d + H265DPB_CUR));
+    if (output != 0) {
+        var i = 0;
+        while (i < H265DPB_SLOTS) {
+            var p = h265_dpb_pic(d, i);
+            if ((load64(p + H265PIC_WAITS) != 0) && (load64(p + H265PIC_POC) > load64(cur + H265PIC_POC))) {
+                store64(p + H265PIC_LATENCY, load64(p + H265PIC_LATENCY) + 1);
+            }
+            i = i + 1;
+        }
+        store64(cur + H265PIC_WAITS, 1);
+        store64(cur + H265PIC_LATENCY, 0);
+    }
+    while (h265_dpb_late(d) != 0) { h265_dpb_bump(d); }
+    return DR_OK;
+}
+# It is not to be: its slot is free.
+fn h265_dpb_abandon(d): i64 {
+    store64(h265_dpb_pic(d, load64(d + H265DPB_CUR)) + H265PIC_MARK, H265_MARK_NONE);
+    return DR_OK;
+}
+
+# The next picture in output order as its cropped DrFrame, or 0 when none is ready; valid until the next
+# h265_dpb_output, h265_dpb_take or h265_dpb_reset.
+fn h265_dpb_output(d): i64 {
+    store64(d + H265DPB_TAKEN, 0);
+    if (load64(d + H265DPB_READY) == 0) { return 0; }
+    var o = load64(d + H265DPB_QUEUE) + (load64(d + H265DPB_FIRST) * H265OUT_SIZE);
+    store64(d + H265DPB_FIRST, (load64(d + H265DPB_FIRST) + 1) % H265DPB_QUEUE_MOST);
+    store64(d + H265DPB_READY, load64(d + H265DPB_READY) - 1);
+    store64(d + H265DPB_TAKEN, o);
+    return o + H265OUT_VIEW;
+}
+# the order count of the picture taken last, 0 when none is
+fn h265_dpb_out_poc(d): i64 {
+    if (load64(d + H265DPB_TAKEN) == 0) { return 0; }
+    return load64(load64(d + H265DPB_TAKEN) + H265OUT_POC);
+}
+# 1 while more pictures may be decoded with what the caller has not taken: fewer than 64 pictures, and no more samples
+# than one unit can leave ready, 17 of the largest picture so far. (A caller that takes its pictures after each unit has
+# none here.) A unit adds 17 at most, so the queue holds them.
+fn h265_dpb_room(d): i64 {
+    var n = load64(d + H265DPB_READY);
+    if (n >= 64) { return 0; }
+    var samples = 0;
+    var i = 0;
+    while (i < n) {
+        var at = (load64(d + H265DPB_FIRST) + i) % H265DPB_QUEUE_MOST;
+        var f = load64(load64(d + H265DPB_QUEUE) + (at * H265OUT_SIZE) + H265OUT_FRAME);
+        samples = samples + (dr_frame_width(f) * dr_frame_height(f));
+        i = i + 1;
+    }
+    return samples <= (17 * load64(d + H265DPB_LARGEST));
 }

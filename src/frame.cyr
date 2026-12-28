@@ -46,7 +46,7 @@ enum DrFrameLimits {
 
 enum DrFrameOff {
     DR_FRAME_NUM_PLANES   = 0;
-    DR_FRAME_BIT_DEPTH    = 8;
+    DR_FRAME_BIT_DEPTH    = 8;    # of luma; of chroma: DR_FRAME_DEPTH_C
     DR_FRAME_WIDTH        = 16;   # luma width
     DR_FRAME_HEIGHT       = 24;   # luma height
     DR_FRAME_SUBX         = 32;   # subsampling_x (chroma)
@@ -58,7 +58,8 @@ enum DrFrameOff {
     DR_FRAME_PLANE_STRIDE = 128;  # [3] strides (samples)  -> 152
     DR_FRAME_PLANE_AW     = 152;  # [3] ALLOCATED plane widths  -> 176
     DR_FRAME_PLANE_AH     = 176;  # [3] ALLOCATED plane heights -> 200
-    DR_FRAME_SIZE         = 200;
+    DR_FRAME_DEPTH_C      = 200;  # chroma's bit depth: luma's, but in an H.265 stream that has them apart
+    DR_FRAME_SIZE         = 208;
 }
 
 # Clip1(x) — clamp a reconstructed sample to the valid range for a bit
@@ -174,6 +175,7 @@ fn dr_frame_plane_bytes(p, alloc_w, alloc_h, subx, suby, border): i64 {
 fn dr_frame_lay_header(f, width, height, num_planes, subx, suby, bit_depth, border): i64 {
     store64(f + DR_FRAME_NUM_PLANES, num_planes);
     store64(f + DR_FRAME_BIT_DEPTH, bit_depth);
+    store64(f + DR_FRAME_DEPTH_C, bit_depth);
     store64(f + DR_FRAME_WIDTH, width);
     store64(f + DR_FRAME_HEIGHT, height);
     store64(f + DR_FRAME_SUBX, subx);
@@ -453,6 +455,20 @@ fn dr_frame_pool_take(pool, width, height, alloc_w, alloc_h, num_planes, subx, s
 # ---- accessors ----
 fn dr_frame_num_planes(f): i64 { return load64(f + DR_FRAME_NUM_PLANES); }
 fn dr_frame_bit_depth(f): i64 { return load64(f + DR_FRAME_BIT_DEPTH); }
+# The bit depth of plane p. H.265 codes any from 8 bits on, and may code chroma with another than luma (0.10.2); every
+# other family's planes have the one dr_frame_bit_depth gives.
+fn dr_frame_plane_depth(f, p): i64 {
+    if (p > 0) { return load64(f + DR_FRAME_DEPTH_C); }
+    return load64(f + DR_FRAME_BIT_DEPTH);
+}
+# What the samples of f are, once it is made: any depth from 8 to 12 bits, for luma and for chroma. DR_OK or
+# DR_ERR_BOUNDS, f then as it was.
+fn dr_frame_set_depths(f, luma, chroma): i64 {
+    if ((luma < 8) || (luma > 12) || (chroma < 8) || (chroma > 12)) { return DR_ERR_BOUNDS; }
+    store64(f + DR_FRAME_BIT_DEPTH, luma);
+    store64(f + DR_FRAME_DEPTH_C, chroma);
+    return DR_OK;
+}
 fn dr_frame_width(f): i64 { return load64(f + DR_FRAME_WIDTH); }
 fn dr_frame_height(f): i64 { return load64(f + DR_FRAME_HEIGHT); }
 fn dr_frame_subx(f): i64 { return load64(f + DR_FRAME_SUBX); }
@@ -471,13 +487,41 @@ fn dr_frame_plane_stride(f, p): i64 { return load64(f + DR_FRAME_PLANE_STRIDE + 
 fn dr_frame_plane_alloc_w(f, p): i64 { return load64(f + DR_FRAME_PLANE_AW + (p * 8)); }
 fn dr_frame_plane_alloc_h(f, p): i64 { return load64(f + DR_FRAME_PLANE_AH + (p * 8)); }
 
+# Lay the w x h luma samples of f from ( left, top ) on, and the chroma over them, into the record v (DR_FRAME_SIZE
+# bytes) as a frame of its own: the same samples, its origin moved and its extent cut (0.10.2; H.264's picture buffer
+# had it). Where a plane is subsampled the four are even.
+fn dr_frame_view(v, f, left, top, w, h): i64 {
+    dr_copy(v, f, DR_FRAME_SIZE);
+    store64(v + DR_FRAME_WIDTH, w);
+    store64(v + DR_FRAME_HEIGHT, h);
+    var p = 0;
+    while (p < dr_frame_num_planes(f)) {
+        var sx = 0;
+        var sy = 0;
+        if (p > 0) {
+            sx = dr_frame_subx(f);
+            sy = dr_frame_suby(f);
+        }
+        var stride = dr_frame_plane_stride(f, p);
+        var at = (((top >> sy) * stride) + (left >> sx)) * 2;
+        store64(v + DR_FRAME_PLANE_PTR + (p * 8), dr_frame_plane_ptr(f, p) + at);
+        store64(v + DR_FRAME_PLANE_W + (p * 8), w >> sx);
+        store64(v + DR_FRAME_PLANE_H + (p * 8), h >> sy);
+        store64(v + DR_FRAME_PLANE_AW + (p * 8), w >> sx);
+        store64(v + DR_FRAME_PLANE_AH + (p * 8), h >> sy);
+        p = p + 1;
+    }
+    return DR_OK;
+}
+
 # A new frame in f's format (size, planes, subsampling, depth, border) holding f's VISIBLE samples (0.8.10) — the copy
 # a caller keeps of a frame whose owner reuses it: a streaming encoder's reconstruction is valid until its next call.
 # It comes from the active frame pool, if any (dr_frame_new). 0 with *out_err as dr_frame_new gives it.
 fn dr_frame_clone(f, out_err): i64 {
     var g = dr_frame_new(dr_frame_width(f), dr_frame_height(f), dr_frame_num_planes(f), dr_frame_subx(f),
-      dr_frame_suby(f), dr_frame_bit_depth(f), dr_frame_border(f), out_err);
+      dr_frame_suby(f), 8, dr_frame_border(f), out_err);
     if (g == 0) { return 0; }
+    dr_frame_set_depths(g, dr_frame_bit_depth(f), load64(f + DR_FRAME_DEPTH_C));
     var p = 0;
     while (p < dr_frame_num_planes(f)) {
         var y = 0;
@@ -544,10 +588,12 @@ fn dr_frame_fill(f, p, val): i64 {
 }
 
 # 1 when every visible sample of f fits its bit depth (a source an encoder is given: the samples are 16 bits wide, the
-# depth 8, 10 or 12), four samples at a time.
+# depth 8, 10 or 12), four samples at a time. 0 for a frame whose chroma has another depth than its luma: no encoder
+# here codes one.
 fn dr_frame_samples_ok(f): i64 {
     var np = dr_frame_num_planes(f);
     var bd = dr_frame_bit_depth(f);
+    if (dr_frame_plane_depth(f, 1) != bd) { return 0; }
     var over1 = 65535 - ((1 << bd) - 1);       # a sample's bits above the depth
     var over4 = over1 * 0x0001000100010001;    # ...in each of a word's four samples (no carry: over1 < 2^16)
     var p = 0;

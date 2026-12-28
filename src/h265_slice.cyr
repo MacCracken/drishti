@@ -32,6 +32,8 @@ enum H265Refusal {
     H265_REFUSE_RANGE_EXTENSION = 3;   # a tool of the range extensions switched on
     H265_REFUSE_SCREEN_CONTENT  = 4;   # a tool of the screen content extensions switched on
     H265_REFUSE_PROFILE_SPACE   = 5;   # general_profile_space not 0: another syntax, to be ignored (7.4.4)
+    H265_REFUSE_NOT_YET         = 6;   # P and B slices, which come with 0.10.3 (docs/development/roadmap.md): the
+    # decoder's own reason (src/h265_dec.cyr)
 }
 fn h265_refusal_name(r): cstring {
     if (r == H265_REFUSE_CHROMA_FORMAT) { return "chroma-format"; }
@@ -39,6 +41,7 @@ fn h265_refusal_name(r): cstring {
     if (r == H265_REFUSE_RANGE_EXTENSION) { return "range-extension"; }
     if (r == H265_REFUSE_SCREEN_CONTENT) { return "screen-content"; }
     if (r == H265_REFUSE_PROFILE_SPACE) { return "profile-space"; }
+    if (r == H265_REFUSE_NOT_YET) { return "not-yet"; }
     return "none";
 }
 
@@ -46,7 +49,8 @@ fn h265_refusal_name(r): cstring {
 # The store: the SPSs (ids 0 to 15) and PPSs (0 to 63) received so far. It owns what it holds: one kept buffer an id,
 # taken as large as the first set needs and once more, for the largest there may be, when a later one is larger, from
 # where the store itself came (dr_alloc_keep_home), whatever scope an add runs in. So a parsed set may die with its
-# unit, and sets sent again and again take nothing but what their parsing does. VPSs are parsed and not kept.
+# unit, and sets sent again and again take nothing but what their parsing does. Of a VPS the clock tick alone is kept
+# (0.10.2): it is all a decoder of one layer finds there that no SPS has to say.
 #
 # A set that is refused behind its id is still the last sent under it: the one held before is another's content, and is
 # held no more. What names it is told H265_ERR_MISSING_PS.
@@ -57,7 +61,8 @@ enum H265StoreRec {
     H265ST_ROOM = 1280;    # their bytes
     H265ST_SUM  = 1920;    # dr_sum64 of each set held
     H265ST_HOME = 2560;    # dr_alloc_keep_home's answer where the store was made
-    H265ST_SIZE = 2568;
+    H265ST_TIME = 2568;    # vps_num_units_in_tick and vps_time_scale of each of the 16 VPSs: 0 where one has none
+    H265ST_SIZE = 2824;
     H265ST_PPS0 = 16;      # the first PPS's place
 }
 
@@ -71,6 +76,7 @@ fn h265_ps_store_new(): i64 {
 # Forget every set; the buffers stay for those that come next.
 fn h265_ps_store_clear(st): i64 {
     dr_fill(st + H265ST_HELD, 0, H265ST_OWN);
+    dr_fill(st + H265ST_TIME, 0, 256);
     return DR_OK;
 }
 fn h265_ps_store_sps(st, id): i64 {
@@ -101,6 +107,16 @@ fn h265_ps_store_put(st, k, rec, n, most): i64 {
 # before it, or that there was no memory to read.
 fn h265_ps_store_drop(st, first, id): i64 {
     if (id >= 0) { store64(st + H265ST_HELD + ((first + id) * 8), 0); }
+    return DR_OK;
+}
+# A VPS's RBSP parsed, and its clock tick kept: DR_OK, or the parser's error, which changes nothing here
+fn h265_ps_store_add_vps(st, rbsp, len): i64 {
+    var e = 0;
+    var v = h265_vps_parse(rbsp, len, &e);
+    if (v == 0) { return e; }
+    var at = st + H265ST_TIME + (load64(v + H265VPS_ID) * 16);
+    store64(at, load64(v + H265VPS_TICK));
+    store64(at + 8, load64(v + H265VPS_TIME_SCALE));
     return DR_OK;
 }
 # A unit's RBSP parsed and kept: DR_OK, or the parser's error, with no set under its id then (h265_ps_store_drop).
@@ -139,7 +155,9 @@ enum H265ActRec {
     H265ACT_PPS     = 20976;   # H265Pps
     H265ACT_COL_BD  = 26968;   # colBd[ 0..COLS ] (6-3), 16 bits each: where each column begins, in CTBs, and the end
     H265ACT_ROW_BD  = 29024;   # rowBd[ 0..ROWS ] (6-4)
-    H265ACT_SIZE    = 31080;
+    H265ACT_TICK    = 31080;   # vui_num_units_in_tick and vui_time_scale: the SPS's, or those of the VPS it names, as
+    H265ACT_TIME_SCALE = 31088;   # E.3.1 infers them; 0 where neither says
+    H265ACT_SIZE    = 31096;
 }
 
 fn h265_act_new(): i64 {
@@ -218,6 +236,10 @@ fn h265_act_begin(a, st, pps_id): i64 {
     store64(a + H265ACT_H, h);
     store64(a + H265ACT_COLS, cols);
     store64(a + H265ACT_ROWS, rows);
+    var time = st + H265ST_TIME + (load64(s + H265SPS_VPS_ID) * 16);
+    if ((load64(s + H265SPS_TICK) != 0) && (load64(s + H265SPS_TIME_SCALE) != 0)) { time = s + H265SPS_TICK; }
+    store64(a + H265ACT_TICK, load64(time));
+    store64(a + H265ACT_TIME_SCALE, load64(time + 8));
     return DR_OK;
 }
 

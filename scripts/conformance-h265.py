@@ -27,15 +27,27 @@ SECTIONS:
   random   the same over 400 random streams of small pictures, ten a case, for what the suite's do not have: made by a port
            of the slice data's syntax (scripts/refs/h265_data_ref.py) that says itself what they hold, and so does HM. One
            case more holds the streams to be 400 different ones, with all that they had when the figure was written down.
+  pictures every stream: each of its pictures of I slices, one or more, made by itself (0.10.2; programs/h265-pictures.cyr)
+           against HM's, by the MD5 of each component, in the three states a picture goes through: as constructed, after
+           the deblocking filter, after the sample adaptive offset; and no unit fails.
+  drawn    the same over 400 random pictures, ten a case, by the port of clause 8 (scripts/refs/h265_pic_ref.py), whose
+           pictures they must be as well: with scaling lists, deblocking offsets and slices' own chroma QPs, tiles,
+           wavefronts and slices that filters cross or do not. One case more holds them to be different, with all they had.
+  decode   every stream through the streaming decoder (0.10.2; src/h265_dec.cyr, programs/h265-decode.cyr): those the
+           manifest's last column gives to this release or an earlier one come out whole, to the published MD5 of all
+           their pictures in output order; the others are refused where the first P or B slice comes, by the name "not-yet".
+  order    400 random streams of small pictures of I slices, twenty a case, which are decoded in another order than they are
+           shown in (scripts/refs/h265_out_ref.py): what the streaming decoder puts out is HM's file, picture for picture.
   scope    every stream of the later versions: each slice segment is refused, by the name of the first reason of
            `refusal` that its SPS and PPS give as ffmpeg reads them, and the names are the table's; or, where the table
-           says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff and refs hold for it, and
+           says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff, refs, data and pictures hold for it, and the
+           streaming decoder makes HM's file of it or stops with "not-yet"; and
            "nothing" (no picture in the base layer) that none was found.
 What is compared: every VPS, SPS and PPS, every slice segment's header, every picture hash and the I slices' data, whole.
 
-A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random 41, scope 170, each ends MATCHED, REGRESSED or
+A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random and drawn 41, order 20, scope 170, each ends MATCHED, REGRESSED or
 SKIPPED, and one that could not be judged is REGRESSED. Nothing is scored from an earlier run's files but HM's header
-elements, log and sums of the slice data's words, kept under build/h265-hm by the sum of the stream and of the HM that
+elements, log, pictures' hashes and sums of the slice data's words, kept under build/h265-hm by the sum of the stream and of the HM that
 read it.
 
 EXIT: 0 = every case ran and matched; 1 = a regression or an unjudgeable case; 2 = no regression, but something was
@@ -43,7 +55,7 @@ skipped (no network for a zip, no HM, no ffmpeg, no text of the standard for the
 
 ENVIRONMENT:
   H265_CONF_ONLY      a regex: run only the streams whose name matches
-  H265_CONF_SECTIONS  comma list of hm,ff,refs,data,random,scope (default all)
+  H265_CONF_SECTIONS  comma list of hm,ff,refs,data,random,pictures,drawn,decode,order,scope (default all)
   H265_CONF_JOBS      parallel cases (default: the CPU count)
   H265_CONF_VECTORS   where the zips are cached, a directory for each folder (default build/h265-vectors)
   H265_CONF_KEEP=1    keep the work directories (build/h265-conformance/)
@@ -76,6 +88,8 @@ lib = load('conflib', 'scripts', 'conflib.py')
 WORK = os.path.join(ROOT, 'build', 'h265-conformance')
 VDIR = os.environ.get('H265_CONF_VECTORS', os.path.join(ROOT, 'build', 'h265-vectors'))
 PROG = os.path.join(ROOT, 'build', 'drishti-h265-conformance')
+PROG_PICTURES = os.path.join(ROOT, 'build', 'drishti-h265-pictures')
+PROG_DECODE = os.path.join(ROOT, 'build', 'drishti-h265-decode')
 PROG_BINS = os.path.join(ROOT, 'build', 'drishti-h265-bins')   # the same with H265_TRACE_BINS
 HM = os.path.join(ROOT, 'ref', 'hm', 'bin', 'TAppDecoderAnalyserStatic')
 HM_PLAIN = os.path.join(ROOT, 'ref', 'hm', 'bin', 'TAppDecoderStatic')
@@ -83,9 +97,12 @@ HM_KEPT = os.path.join(ROOT, 'build', 'h265-hm')
 MANIFEST = os.path.join(ROOT, 'tests', 'h265', 'hevc_v1.tsv')
 BEYOND = os.path.join(ROOT, 'tests', 'h265', 'beyond.tsv')
 URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/%s/%s.zip'
-CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'data': 147, 'random': 41, 'scope': 170}
+CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'data': 147, 'random': 41, 'pictures': 147, 'drawn': 41, 'decode': 147,
+         'order': 20, 'scope': 170}
+RELEASE = 2    # 0.10.x: the streams up to this one's in the manifest's last column must decode
 SEEDS = 10   # random streams a case, of all but the last
 THINGS = 1469   # what the 400 have between them, as the port counts it (random_stream's Picture.seen): at least so much
+SHOWN = 814    # and what the 400 pictures of `drawn` have, as their port counts it (Decoded.shown)
 TIMEOUT = 600   # seconds a program may take over one stream
 
 # HM's and ffmpeg's names for what the standard calls otherwise
@@ -376,6 +393,179 @@ def data_case(v, stream, judged_, wd):
     return None, len(mine), sum(int(x.split(':')[0]) for m in mine for x in m[2:])
 
 
+STATES = 'constructed', 'deblocked', 'offset'
+
+
+def hm_pictures(stream, path):
+    """([[(PicOrderCntVal, state, MD5s) of each state] of each picture of I slices HM decodes], None) or (None, why not). The
+    stream lies at `path`."""
+    if not os.path.exists(HM):
+        return None, 'skip: no HM (scripts/refs/h265_hm.py build)'
+    ref = sys.modules['h265_pic_ref']
+    kept = os.path.join(HM_KEPT, hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12] + '.pics')
+    if not os.path.exists(kept):
+        try:
+            read = ref.hm_pictures(HM, path)
+        except ref.data.Unjudged as e:
+            return None, str(e)
+        os.makedirs(HM_KEPT, exist_ok=True)
+        part = kept + '.part.%d' % os.getpid()
+        with open(part, 'w') as f:
+            for poc, others, state, md5 in read:
+                f.write('%d %d %d %s\n' % (poc, others, state, ','.join(md5)))
+        os.replace(part, kept)
+    with open(kept) as f:
+        read = [x.split() for x in f]
+    if len(read) % 3 or any([x[2] for x in read[i:i + 3]] != ['0', '1', '2'] for i in range(0, len(read), 3)):
+        return None, 'HM does not have each picture in three states'
+    read = [read[i:i + 3] for i in range(0, len(read), 3)]
+    return [[(int(x[0]), int(x[2]), x[3]) for x in p] for p in read if p[0][1] == '0'], None
+
+
+def pictures_case(stream, judged_, wd):
+    """why the stream's pictures of I slices are not HM's, or None; and how many there were, as HM has them"""
+    shutil.rmtree(wd, ignore_errors=True)
+    os.makedirs(os.path.join(wd, 'build'))
+    with open(os.path.join(wd, 'build', 'h265-input.265'), 'wb') as f:
+        f.write(stream)
+    r = subprocess.run([PROG_PICTURES], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    said = r.stdout.strip().split('\n')[-1]
+    m = re.match(r'SUMMARY pictures=(\d+) error=0$', said)
+    if r.returncode != 0 or m is None:
+        return '%s ended with exit %d: %s' % (os.path.basename(PROG_PICTURES), r.returncode, said[-160:]), []
+    with open(os.path.join(wd, 'build', 'h265-pictures.txt')) as f:
+        mine = [x.split() for x in f]
+    mine = [(int(a), int(c), d) for a, _, c, d in mine]
+    path = os.path.join(wd, 'build', 'judged.265')
+    with open(path, 'wb') as f:
+        f.write(judged_)
+    hm, why = hm_pictures(judged_, path)
+    if hm is None:
+        return why, []
+    if len(mine) != 3 * int(m.group(1)) or int(m.group(1)) != len(hm):
+        return '%d pictures of I slices, drishti %d' % (len(hm), len(mine) // 3), []
+    for n, (a, b) in enumerate(zip([x for p in hm for x in p], mine)):
+        if a != b:
+            wrong = [c for c, x, y in zip(('Y', 'Cb', 'Cr'), a[2].split(','), b[2].split(',')) if x != y]
+            return 'picture %d of I slices, POC %d, %s: %s' % (n // 3, a[0], STATES[a[1]], ' and '.join(wrong) + ' differ' if a[:2] == b[:2]
+                                                               else 'drishti has POC %d' % b[0]), []
+    return None, hm
+
+
+def decoded(stream, wd):
+    """(how many pictures the streaming decoder puts out, their file's MD5, its error, the reason's name, None) or (None, .., why not)"""
+    shutil.rmtree(wd, ignore_errors=True)
+    os.makedirs(os.path.join(wd, 'build'))
+    with open(os.path.join(wd, 'build', 'h265-input.265'), 'wb') as f:
+        f.write(stream)
+    r = subprocess.run([PROG_DECODE], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    said = r.stdout.strip().split('\n')[-1]
+    m = re.match(r'SUMMARY pictures=(\d+) error=(\d+) refusal=(\S+)$', said)
+    if r.returncode != 0 or m is None:
+        return None, None, None, None, '%s ended with exit %d: %s' % (os.path.basename(PROG_DECODE), r.returncode, said[-160:])
+    md5 = hashlib.md5()
+    with open(os.path.join(wd, 'build', 'h265-out.yuv'), 'rb') as f:
+        for part in iter(lambda: f.read(1 << 20), b''):
+            md5.update(part)
+    return int(m.group(1)), md5.hexdigest(), int(m.group(2)), m.group(3), None
+
+
+def hm_file(stream, wd):
+    """(the MD5 of the file of pictures HM writes, None) or (None, why not)"""
+    if not os.path.exists(HM_PLAIN):
+        return None, 'skip: no HM (scripts/refs/h265_hm.py build)'
+    path = os.path.join(wd, 'build', 'judged')
+    with open(path + '.265', 'wb') as f:
+        f.write(stream)
+    r = subprocess.run([HM_PLAIN, '-b', path + '.265', '-d', '0', '-o', path + '.yuv'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    if r.returncode != 0 or not os.path.exists(path + '.yuv'):
+        return None, 'HM stopped with exit %d' % r.returncode
+    md5 = hashlib.md5()
+    with open(path + '.yuv', 'rb') as f:
+        for part in iter(lambda: f.read(1 << 20), b''):
+            md5.update(part)
+    return md5.hexdigest(), None
+
+
+UNSUPPORTED = 7   # DR_ERR_UNSUPPORTED
+
+
+def decode_case(v, stream):
+    n, md5, error, refusal, why = decoded(stream, os.path.join(WORK, 'decode-' + v.name))
+    if why is None and v.since > RELEASE:
+        if (error, refusal) == (UNSUPPORTED, 'not-yet'):
+            return done('decode', v, 'refused, not-yet: release 0.10.%d is to decode it' % v.since)
+        why = 'error %d, refusal %s: nobody has decoded it yet' % (error, refusal)
+    elif why is None and (error, refusal) != (0, 'none'):
+        why = 'error %d, refusal %s, behind %d pictures' % (error, refusal, n)
+    elif why is None and md5 != v.md5:
+        why = '%d pictures, MD5 %s, published %s' % (n, md5, v.md5)
+    if why is not None:
+        return ('decode', v.name, 'REGRESSED', why)
+    return done('decode', v, '%d pictures, the published MD5' % n)
+
+
+class Orders:
+    """twenty random streams"""
+    folder = 'order'
+
+    def __init__(self, k):
+        self.first = 1 + k * 20
+        self.name = 'order-%d' % self.first
+
+
+def order_case(v):
+    ref = sys.modules['h265_out_ref']
+    if not os.path.exists(ref.data.SPEC):
+        return ('order', v.name, 'SKIPPED', "no text of the standard (scripts/refs/h265_hm.py says what it is)")
+    tables, n = ref.pics.Tables(), 0
+    for seed in range(v.first, v.first + 20):
+        stream = b''.join(b'\0\0\0\1' + u for u in ref.drawn(seed, tables)[0])
+        wd = os.path.join(WORK, 'order-' + v.name)
+        k, md5, error, refusal, why = decoded(stream, wd)
+        if why is None and error:
+            why = 'error %d, refusal %s' % (error, refusal)
+        if why is None:
+            theirs, why = hm_file(stream, wd)
+            if why is None and (theirs != md5 or not k):
+                why = 'other pictures than HM writes, or in another order'
+        if why is not None:
+            return ('order', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', 'seed %d: %s' % (seed, why))
+        n += k
+    return done('order', v, '20 streams, %d pictures' % n)
+
+
+def drawn_case(v):
+    ref = sys.modules['h265_pic_ref']
+    if not os.path.exists(ref.data.SPEC):
+        return ('drawn', v.name, 'SKIPPED', "no text of the standard (scripts/refs/h265_hm.py says what it is)")
+    tables, samples = ref.Tables(), 0
+    if isinstance(v, Variety):
+        sums, shown, n = set(), set(), (CASES['drawn'] - 1) * SEEDS
+        for seed in range(1, 1 + n):
+            stream, _, pic, _, _ = ref.data.random_stream(seed, tables, False, None, ref.Decoded)
+            pic.states()
+            sums.add(hashlib.sha256(stream).digest())
+            shown |= pic.shown
+        if len(sums) != n or len(shown) < SHOWN:
+            return ('drawn', v.name, 'REGRESSED', '%d different streams of %d, with %d things of %d' % (len(sums), n, len(shown), SHOWN))
+        return ('drawn', v.name, 'MATCHED', '%d different streams, %d things' % (n, len(shown)))
+    for seed in range(v.first, v.first + SEEDS):
+        stream, _, pic, _, _ = ref.data.random_stream(seed, tables, False, None, ref.Decoded)
+        why, hm = pictures_case(stream, stream, os.path.join(WORK, 'drawn-' + v.name))
+        if why is None and len(hm) != 1:
+            why = 'HM has %d pictures' % len(hm)
+        if why is None:
+            said = [','.join(hashlib.md5(b).hexdigest() for b in state) for state in pic.states()]
+            if said != [x[2] for x in hm[0]]:
+                why = 'HM does not make the picture the port makes'
+        if why is not None:
+            return ('drawn', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', 'seed %d: %s' % (seed, why))
+        samples += pic.w * pic.h
+    return done('drawn', v, '%d pictures, %d luma samples' % (SEEDS, samples))
+
+
 class Seeds:
     """ten random streams"""
     folder = 'random'
@@ -553,6 +743,10 @@ def case(v, sec):
         return scope_case(v)
     if sec == 'random':
         return random_case(v)
+    if sec == 'drawn':
+        return drawn_case(v)
+    if sec == 'order':
+        return order_case(v)
     stream, why = v.stream()
     if stream is None:
         return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
@@ -563,6 +757,15 @@ def case(v, sec):
         if n == 0:
             return (sec, v.name, 'REGRESSED', 'cannot judge: no I slice')
         return done(sec, v, '%d segments, %d words' % (n, words))
+    if sec == 'decode':
+        return decode_case(v, stream)
+    if sec == 'pictures':
+        why, hm = pictures_case(stream, judged(v, stream), os.path.join(WORK, sec + '-' + v.name))
+        if why is None and not hm:
+            why = 'cannot judge: no picture of I slices'
+        if why is not None:
+            return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+        return done(sec, v, '%d pictures of I slices' % len(hm))
     mine, why = ours(v, stream, sec)
     if mine is None:
         return (sec, v.name, 'REGRESSED', why)
@@ -752,11 +955,27 @@ def refusals(stream, known):
 
 def scope_case(v):
     if v.expect == 'decodes':
-        for sec in ('hm', 'refs', 'data') if FF_NOT & {v.name, v.folder} else ('hm', 'ff', 'refs', 'data'):
+        said = []
+        for sec in ('hm', 'refs', 'data', 'pictures') if FF_NOT & {v.name, v.folder} else ('hm', 'ff', 'refs', 'data', 'pictures'):
             r = case(v, sec)
             if r[2] != 'MATCHED':
                 return ('scope', v.name, r[2], '%s: %s' % (sec, r[3]))
-        return done('scope', v, 'decodes: ' + r[3])
+            said.append(r[3])
+        stream, _ = v.stream()
+        wd = os.path.join(WORK, 'scope-' + v.name)
+        n, md5, error, refusal, why = decoded(stream, wd)
+        if why is None and (error, refusal) == (0, 'none'):
+            theirs, why = hm_file(judged(v, stream), wd)
+            if why is None and (md5 != theirs or not n):
+                why = 'the streaming decoder makes another file than HM'
+            said.append('%d pictures out' % n)
+        elif why is None and (error, refusal) != (UNSUPPORTED, 'not-yet'):
+            why = 'the streaming decoder: error %d, refusal %s' % (error, refusal)
+        else:
+            said.append('then not-yet')
+        if why is not None:
+            return ('scope', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+        return done('scope', v, 'decodes: ' + ', '.join(said[-3:]))
     stream, why = v.stream()
     if stream is None:
         return ('scope', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
@@ -767,6 +986,9 @@ def scope_case(v):
         odd = [u[0] for u in mine if u[2] is not None or (kind(u[0]) == 'slice' and not u[4])]
         if odd or any(kind((u[0] >> 1) & 63) == 'slice' for u in raw_units(judged(v, stream))):
             return ('scope', v.name, 'REGRESSED', 'units of the base layer: types %s' % odd)
+        n, _, error, refusal, why = decoded(stream, os.path.join(WORK, 'scope-' + v.name))
+        if why is not None or n or error:
+            return ('scope', v.name, 'REGRESSED', why or 'the streaming decoder: %d pictures, error %d' % (n, error))
         return done('scope', v, 'no picture in the base layer')
     known = sets_ff(judged(v, stream), os.path.join(WORK, 'scope-' + v.name, 'build', 'h265-input.265'))
     if known is None:
@@ -784,6 +1006,9 @@ def scope_case(v):
     reasons = ' '.join(dict.fromkeys(str(w) for _, w in said))
     if reasons != v.expect:
         return ('scope', v.name, 'REGRESSED', 'refused for %s, the table says %s' % (reasons, v.expect))
+    n, _, error, refusal, why = decoded(stream, os.path.join(WORK, 'scope-' + v.name))
+    if why is not None or (n, error, refusal) != (0, UNSUPPORTED, v.expect.split()[0]):
+        return ('scope', v.name, 'REGRESSED', why or 'the streaming decoder: %d pictures, error %d, refusal %s' % (n, error, refusal))
     return done('scope', v, '%d segments refused: %s' % (len(said), reasons))
 
 
@@ -837,22 +1062,27 @@ def main():
         return 1
     only = os.environ.get('H265_CONF_ONLY', '')
     os.makedirs(WORK, exist_ok=True)
-    for prog, how in ((PROG, []), (PROG_BINS, ['-D', 'H265_TRACE_BINS'])):
+    for prog, how, source in ((PROG, [], 'h265-conformance'), (PROG_BINS, ['-D', 'H265_TRACE_BINS'], 'h265-conformance'),
+                              (PROG_PICTURES, [], 'h265-pictures'), (PROG_DECODE, [], 'h265-decode')):
         if os.path.exists(prog):   # (a build that says it is done and writes nothing must not leave the last one's)
             os.remove(prog)
-        b = subprocess.run(['cyrius', 'build'] + how + ['programs/h265-conformance.cyr', prog], cwd=ROOT, capture_output=True,
+        b = subprocess.run(['cyrius', 'build'] + how + ['programs/%s.cyr' % source, prog], cwd=ROOT, capture_output=True,
                            text=True)
         if b.returncode != 0 or not os.path.exists(prog):
             print('h265 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
             return 1
     load('h265_data_ref', 'scripts', 'refs', 'h265_data_ref.py')
+    load('h265_pic_ref', 'scripts', 'refs', 'h265_pic_ref.py')
+    load('h265_out_ref', 'scripts', 'refs', 'h265_out_ref.py')
     load('h265_slice_ref', 'scripts', 'refs', 'h265_slice_ref.py')
     load('h265_refs_ref', 'scripts', 'refs', 'h265_refs_ref.py')
     vectors = [v for v in manifest() if re.search(only, v.name)]
     vectors.sort(key=lambda v: -v.size)   # the longest first: the last to end is then a short one
     beyond = [v for v in manifest(BEYOND, Beyond) if re.search(only, v.name)]
     drawn = [Variety()] + [Seeds(k) for k in range(CASES['random'] - 1)]   # (the longest first)
-    of = {'scope': beyond, 'random': [v for v in drawn if re.search(only, v.name)]}
+    drawn = [v for v in drawn if re.search(only, v.name)]
+    of = {'scope': beyond, 'random': drawn, 'drawn': drawn,
+          'order': [v for v in map(Orders, range(CASES['order'])) if re.search(only, v.name)]}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of.get(s, vectors)]
     results = lib.run(jobs, int(os.environ.get('H265_CONF_JOBS', str(os.cpu_count() or 4))))
     partial = None

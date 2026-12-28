@@ -1,0 +1,86 @@
+# drishti H.265 pictures driver (0.10.2) — for scripts/conformance-h265.py: every picture of I slices of an H.265 byte
+# stream drishti did NOT produce, each made by itself, for its hash to be held to that of HM, the reference decoder
+# (scripts/refs/h265_hm.py, HM_PICS), in each of the three states it goes through.
+#
+# I/O contract (fixed paths, relative to the working directory, which the harness makes one per case):
+#   IN   build/h265-input.265       the byte stream
+#   OUT  build/h265-pictures.txt    a line for each such picture and state, in decoding order: PicOrderCntVal, 0, the
+#   state
+#                                   (0 as constructed, 1 deblocked, 2 after the sample adaptive offset) and the MD5 of
+#                                   Y, Cb and Cr, as HM_PICS has it
+#   stdout: "SUMMARY pictures=N error=E", E the first error a unit had, 0 for none. Exit 0 when the file is whole.
+#
+# Build: cyrius build programs/h265-pictures.cyr build/drishti-h265-pictures
+
+include "src/main.cyr"
+include "tests/h265/md5.cyr"
+include "tests/h265/states.cyr"
+
+enum H265PicturesConst {
+    H265Q_MAX_INPUT = 268435456;   # 256 MiB
+}
+var H265q_Fd = 0;
+var H265q_Bad = 0;
+
+fn h265q_text(s: cstring): i64 { return dr_tr_text(s); }
+# the picture as it is now, in a line of the file
+fn h265q_state(state): i64 {
+    DR_TR_ON = 1;   # (off while the parsers run)
+    dr_tr_clear();
+    dr_tr_num(P_Poc);
+    h265q_text(" 0 ");
+    dr_tr_num(state);
+    var c = 0;
+    while (c < 3) {
+        var depth = load64(P_Act + H265ACT_SPS + H265SPS_DEPTH_Y);
+        if (c > 0) { depth = load64(P_Act + H265ACT_SPS + H265SPS_DEPTH_C); }
+        var hash[16];   # bytes
+        md5_plane(dr_frame_plane_ptr(P_Frame, c), dr_frame_plane_stride(P_Frame, c) * 2,
+          dr_frame_plane_width(P_Frame, c), dr_frame_plane_height(P_Frame, c), depth, &hash);
+        if (c == 0) { h265q_text(" "); } else { h265q_text(","); }
+        var i = 0;
+        while (i < 16) {
+            var two[8];   # bytes: two digits and a zero
+            store8(&two, load8("0123456789abcdef" + (load8(&hash + i) >> 4)));
+            store8(&two + 1, load8("0123456789abcdef" + (load8(&hash + i) & 15)));
+            store8(&two + 2, 0);
+            h265q_text(&two);
+            i = i + 1;
+        }
+        c = c + 1;
+    }
+    h265q_text("\n");
+    if (file_write(H265q_Fd, dr_tr_buf(), dr_tr_len()) != dr_tr_len()) { H265q_Bad = 1; }
+    DR_TR_ON = 0;
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var buf = alloc(H265Q_MAX_INPUT);
+    var len = file_read_all("build/h265-input.265", buf, H265Q_MAX_INPUT);
+    if (len <= 0) {
+        print("no input\n", 9);
+        return 2;
+    }
+    H265q_Fd = file_open("build/h265-pictures.txt", 577, 420);   # write, create, truncate; 0644
+    if ((H265q_Fd < 0) || (dr_tr_enable(65536, 16) != DR_OK) || (states_init() == 0)) {
+        print("no output\n", 10);
+        return 2;
+    }
+    DR_TR_ON = 0;
+    var n = states_run(buf, len, &h265q_state);
+    file_close(H265q_Fd);
+    DR_TR_ON = 1;
+    dr_tr_clear();
+    h265q_text("SUMMARY pictures=");
+    dr_tr_num(n);
+    h265q_text(" error=");
+    dr_tr_num(P_Err);
+    h265q_text("\n");
+    print(dr_tr_buf(), dr_tr_len());
+    if (H265q_Bad != 0) { return 2; }
+    return 0;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -1,0 +1,285 @@
+# @public — drishti H.265/HEVC intra sample prediction (8.4.4.2; 0.10.2): the neighbouring samples of a block with
+# those that are not available put in, their filter, and the 35 modes, each predicted where the block stands in the
+# picture.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_copy) and src/frame.cyr
+# (dr_clip3). Every symbol carries the h265_ prefix.
+#
+# THE NEIGHBOURS OF A BLOCK of side n are one row of 4 * n + 1 samples of 16 bits here, in the order 8.4.4.2.2 searches
+# them: from p[ -1 ][ 2 * n - 1 ], below the block on its left, up to the corner p[ -1 ][ -1 ], number 2 * n of the row,
+# and on to p[ 2 * n - 1 ][ -1 ], above it on its right. So that what is not available takes the sample before it, and
+# the filter of (8-41) to (8-45) is the same all along.
+#
+# WHO IS AVAILABLE is asked for by units of `unit` samples along that row (h265_intra_refs), one bit each from the left
+# below upwards, then a bit for the corner, then from left to right: 4 luma samples, or the 2 chroma samples over them,
+# is the smallest block there is.
+#
+# intra_smoothing_disabled_flag, implicit_rdpcm_enabled_flag and intra_boundary_filtering_disabled_flag are 0 for every
+# stream drishti decodes (h265_refusal_of), and what they change is not here.
+#
+# Spec, ITU-T H.265 (V11) (01/2026).
+
+enum H265IntraConst {
+    H265_INTRA_PLANAR = 0;
+    H265_INTRA_DC     = 1;
+    H265IP_ROW        = 264;   # bytes that hold a row of neighbours: 129 samples
+}
+
+# 8.4.4.2.1, 8.4.4.2.2: the neighbours of the block of side n whose first sample is at s, `stride` bytes from a row to
+# the next, into p. there: which units of `unit` samples are available for intra prediction, bit 0 the lowest on the
+# left. depth: the component's bits.
+fn h265_intra_refs(s, stride, n, unit, there, depth, p): i64 {
+    var units = (2 * n) / unit;   # a side
+    var i = 0;
+    if (there == 0) {
+        while (i <= (4 * n)) {
+            store16(p + (i * 2), 1 << (depth - 1));
+            i = i + 1;
+        }
+        return DR_OK;
+    }
+    var first = 0;
+    while (((there >> first) & 1) == 0) { first = first + 1; }
+    var v = 0;   # the sample before
+    if (first < units) {
+        v = load16(s + ((((2 * n) - 1) - (first * unit)) * stride) - 2);
+    } else {
+        v = load16(s - stride - 2);
+        if (first > units) { v = load16(s - stride + ((first - units - 1) * unit * 2)); }
+    }
+    var from = s + (((2 * n) - 1) * stride) - 2;
+    var to = p;
+    var k = 0;
+    var here = 0;
+    while (i < units) {
+        here = (there >> i) & 1;
+        k = 0;
+        while (k < unit) {
+            if (here != 0) { v = load16(from); }
+            store16(to, v);
+            from = from - stride;
+            to = to + 2;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    if (((there >> i) & 1) != 0) { v = load16(s - stride - 2); }
+    store16(to, v);
+    to = to + 2;
+    from = s - stride;
+    i = i + 1;
+    if ((there >> i) == ((1 << units) - 1)) { return dr_copy(to, from, n * 4); }
+    while (i <= (2 * units)) {
+        here = (there >> i) & 1;
+        k = 0;
+        while (k < unit) {
+            if (here != 0) { v = load16(from); }
+            store16(to, v);
+            from = from + 2;
+            to = to + 2;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
+# 8.4.4.2.3: whether the neighbours of a luma block of side n are filtered for `mode`
+fn h265_intra_filters(n, mode): i64 {
+    if ((mode == H265_INTRA_DC) || (n == 4)) { return 0; }
+    var a = mode - 26;
+    var b = mode - 10;
+    if (a < 0) { a = 0 - a; }
+    if (b < 0) { b = 0 - b; }
+    if (b < a) { a = b; }
+    var most = 0;   # intraHorVerDistThres[ nTbS ]
+    if (n == 8) { most = 7; }
+    if (n == 16) { most = 1; }
+    return a > most;
+}
+# The filtered row of p into f. strong: strong_intra_smoothing_enabled_flag.
+fn h265_intra_filter(p, n, strong, depth, f): i64 {
+    var last = 4 * n;
+    var a = load16(p);
+    var c = load16(p + (n * 4));
+    var b = load16(p + (last * 2));
+    var i = 1;
+    store16(f, a);
+    store16(f + (last * 2), b);
+    if ((strong != 0) && (n == 32)) {   # biIntFlag
+        var up = c + b - (2 * load16(p + (96 * 2)));     # p[ nTbS - 1 ][ -1 ]
+        var left = c + a - (2 * load16(p + (32 * 2)));   # p[ -1 ][ nTbS - 1 ]
+        if (up < 0) { up = 0 - up; }
+        if (left < 0) { left = 0 - left; }
+        var most = 1 << (depth - 5);
+        if ((up < most) && (left < most)) {   # (8-36) to (8-40)
+            while (i < 64) {
+                store16(f + (i * 2), ((i * c) + ((64 - i) * a) + 32) >> 6);
+                store16(f + ((64 + i) * 2), (((64 - i) * c) + (i * b) + 32) >> 6);
+                i = i + 1;
+            }
+            store16(f + (64 * 2), c);
+            return DR_OK;
+        }
+    }
+    b = load16(p + 2);
+    while (i < last) {   # (8-41), (8-42), (8-44)
+        c = load16(p + (i * 2) + 2);
+        store16(f + (i * 2), (a + (2 * b) + c + 2) >> 2);
+        a = b;
+        b = c;
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# The modes: predSamples of a block of side 1 << log2 into the picture at s, out of its neighbours p
+# ================================================================
+fn h265_intra_planar(s, stride, log2, p): i64 {   # 8.4.4.2.4
+    var n = 1 << log2;
+    var corner = p + (n * 4);
+    var right = load16(corner + ((n + 1) * 2));    # p[ nTbS ][ -1 ]
+    var below = load16(corner - ((n + 1) * 2));    # p[ -1 ][ nTbS ]
+    var y = 0;
+    while (y < n) {
+        var left = load16(corner - ((y + 1) * 2));
+        var x = 0;
+        while (x < n) {
+            var v = ((n - 1 - x) * left) + ((x + 1) * right) + ((n - 1 - y) * load16(corner + ((x + 1) * 2)));
+            store16(s + (x * 2), (v + ((y + 1) * below) + n) >> (log2 + 1));
+            x = x + 1;
+        }
+        s = s + stride;
+        y = y + 1;
+    }
+    return DR_OK;
+}
+fn h265_intra_dc(s, stride, log2, luma, p): i64 {   # 8.4.4.2.5
+    var n = 1 << log2;
+    var corner = p + (n * 4);
+    var dc = n;
+    var i = 1;
+    while (i <= n) {
+        dc = dc + load16(corner + (i * 2)) + load16(corner - (i * 2));
+        i = i + 1;
+    }
+    dc = dc >> (log2 + 1);
+    var four = dc * 0x0001000100010001;
+    var row = s;
+    i = 0;
+    while (i < n) {
+        var x = 0;
+        while (x < (n * 2)) {
+            store64(row + x, four);
+            x = x + 8;
+        }
+        row = row + stride;
+        i = i + 1;
+    }
+    if ((luma == 0) || (n == 32)) { return DR_OK; }
+    store16(s, (load16(corner - 2) + (2 * dc) + load16(corner + 2) + 2) >> 2);   # (8-48) to (8-50)
+    i = 1;
+    while (i < n) {
+        store16(s + (i * 2), (load16(corner + ((i + 1) * 2)) + (3 * dc) + 2) >> 2);
+        store16(s + (i * stride), (load16(corner - ((i + 1) * 2)) + (3 * dc) + 2) >> 2);
+        i = i + 1;
+    }
+    return DR_OK;
+}
+# 8.4.4.2.6. The modes from 18 on go by the row above the block, the others by the column to its left in the same way
+# with x and y changed over. `ahead`: from a sample of p to the next along that side; `down` and `along`: from a sample
+# of the block to the next away from that side and along it.
+fn h265_intra_angular(s, stride, log2, mode, luma, depth, p): i64 {
+    var n = 1 << log2;
+    var corner = p + (n * 4);
+    var ahead = 2;
+    var along = 2;
+    var down = stride;
+    var off = mode - 26;
+    if (mode < 18) {
+        ahead = 0 - 2;
+        along = stride;
+        down = 2;
+        off = 10 - mode;
+    }
+    var far = off;
+    if (off < 0) { far = 0 - off; }
+    var angle = 32;   # intraPredAngle (Table 8-5), without its sign
+    if (far < 8) { angle = (0x1A15110D09050200 >> (far * 8)) & 255; }
+    var side[134];   # bytes: ref[ -32..33 ], ref[ 0 ] at 64
+    var ref = &side + 64;
+    var i = 0;
+    var j = 0;
+    if (off < 0) {
+        while (i <= n) {   # (8-53), (8-61)
+            store16(ref + (i * 2), load16(corner + (i * ahead)));
+            i = i + 1;
+        }
+        var inverse = (8192 + (angle >> 1)) / angle;   # - invAngle (Table 8-6)
+        i = 1;
+        while (i <= ((n * angle) >> 5)) {   # (8-54), (8-62): from the other side
+            store16(ref - (i * 2), load16(corner - ((((i * inverse) + 128) >> 8) * ahead)));
+            i = i + 1;
+        }
+        angle = 0 - angle;
+        ahead = 2;
+    } else {
+        ref = corner;   # (8-53) with (8-55), (8-61) with (8-63)
+    }
+    i = 1;
+    var row = s;
+    while (i <= n) {
+        var idx = (i * angle) >>> 5;   # (8-56), (8-64)
+        var fact = (i * angle) & 31;
+        var from = ref + ((idx + 1) * ahead);
+        var to = row;
+        j = 0;
+        if (fact != 0) {   # (8-58), (8-66)
+            var a = load16(from);
+            while (j < n) {
+                from = from + ahead;
+                var b = load16(from);
+                store16(to, (((32 - fact) * a) + (fact * b) + 16) >> 5);
+                a = b;
+                to = to + along;
+                j = j + 1;
+            }
+        } else {
+            while (j < n) {
+                store16(to, load16(from));
+                from = from + ahead;
+                to = to + along;
+                j = j + 1;
+            }
+        }
+        row = row + down;
+        i = i + 1;
+    }
+    if ((off != 0) || (luma == 0) || (n == 32)) { return DR_OK; }
+    var c = load16(corner);   # (8-60), (8-68): the first sample of each line, by the side it does not go by
+    var base = load16(corner + ahead);
+    i = 1;
+    while (i <= n) {
+        store16(s, dr_clip3(0, (1 << depth) - 1, base + ((load16(corner - (i * ahead)) - c) >>> 1)));
+        s = s + down;
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
+# 8.4.4.2.1 for a block of colour component luma (1) or chroma (0): predSamples by `mode` where they stand
+fn h265_intra_block(s, stride, log2, mode, luma, unit, there, depth, strong): i64 {
+    var n = 1 << log2;
+    var row[264];    # bytes: H265IP_ROW
+    var other[264];
+    var p = &row;
+    h265_intra_refs(s, stride, n, unit, there, depth, p);
+    if ((luma != 0) && (h265_intra_filters(n, mode) != 0)) {
+        h265_intra_filter(p, n, strong, depth, &other);
+        p = &other;
+    }
+    if (mode == H265_INTRA_PLANAR) { return h265_intra_planar(s, stride, log2, p); }
+    if (mode == H265_INTRA_DC) { return h265_intra_dc(s, stride, log2, luma, p); }
+    return h265_intra_angular(s, stride, log2, mode, luma, depth, p);
+}

@@ -1,12 +1,12 @@
 # drishti — the API
 
 This is drishti's public surface as of 0.10.1: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
-and H.264 and to encode them. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source
-comment on each one is the full contract, and this page points at it. The four loops below are compiled and run by
+and H.264 and to encode them, and to decode H.265 as far as that goes. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source
+comment on each one is the full contract, and this page points at it. The five loops below are compiled and run by
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
 
-H.265, VP8 and VP9 are later arcs (0.10.x, 0.11.x): they read headers (H.265's I slices to their last bit), and decode no
-picture yet. What follows is shared by both families
+H.265 is under way (0.10.x) and decodes [pictures of I slices](#decoding-h265-srch265_deccyr); VP8 and VP9 (0.11.x) read
+headers and decode no picture yet. What follows is shared by all families
 unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 [encoder](#encoding-av1-srcav1_enccyr), and [H.264's](#decoding-h264-srch264_deccyr) [two](#encoding-h264-srch264_enccyr).
 
@@ -15,7 +15,7 @@ unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 - **Linking.** Include `dist/drishti.cyr`, and call `alloc_init()` (the Cyrius standard library's) once before
   anything else. drishti builds its own tables on first use; `av1_tables_init()` builds them all up front when a
   caller wants an out-of-memory failure reported there rather than at the first frame.
-- **Values.** Every function returns an `i64`, but the two that give a text, `dr_err_name` and `h264_refusal_name`:
+- **Values.** Every function returns an `i64`, but those that give a text, `dr_err_name`, `h264_refusal_name`, `h265_err_name` and `h265_refusal_name`:
   theirs is a `cstring`, so that `println(dr_err_name(rc))` prints the words (0.9.8). A handle (decoder, encoder, frame,
   IVF reader) is a pointer, and 0 means none.
 - **Errors.** A function that makes something returns it, or 0 with a `DR_ERR_*` code at `*out_err`. A function
@@ -35,13 +35,13 @@ unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
   | `DR_ERR_OOM` | 9 | an allocation failed |
   | `DR_ERR_OTHER` | 99 | anything else |
 
-  A null decoder or encoder, what the four `_new` functions give when they fail, is refused and never followed (0.9.8):
+  A null decoder or encoder, what the five `_new` functions give when they fail, is refused and never followed (0.9.8):
   every call on one that returns a code returns `DR_ERR_BOUNDS`, the error accessors (`av1_decoder_error`,
-  `h264_decoder_err`, `h264_encoder_err`) included; one that makes something gives 0, with that code at `*out_err` where
+  `h264_decoder_err`, `h264_encoder_err`, `h265_decoder_err`) included; one that makes something gives 0, with that code at `*out_err` where
   it has one; every other accessor gives 0, but `h264_encoder_last_qp`, which gives -1 as before a first picture (0 is a
   QP). Frames, IVF readers and writers are not checked so.
 
-  Each family has its own band of codes for errors that only it reports (`AV1_ERR_*`, `H264_ERR_*`); the bands are
+  Each family has its own band of codes for errors that only it reports (`AV1_ERR_*`, `H264_ERR_*`, `H265_ERR_*`); the bands are
   listed in `src/drishti.cyr`. `dr_err_name(code)` is a code's name for a log, never 0: "unsupported feature" for 7,
   "AV1 error" and the like for a family's own.
 - **Hostile input.** Every byte of a stream is checked before it is used. A stream that lies about a size, is
@@ -434,6 +434,45 @@ a transcode has to carry what `h264_decoder_sps` gives beside the stream (AV1's 
 `DR_ERR_OVERSIZE`; a failure while a picture is coded is sticky. At equal quality it needs about a quarter fewer bits than
 openh264's encoder and 4% to 12% fewer than x264 at `medium`, at 46 times x264's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
 
+## Decoding H.265 (`src/h265_dec.cyr`)
+
+New at 0.10.2, and not done: **pictures of I slices alone** so far. At the first P or B slice the decoder stops with
+`DR_ERR_UNSUPPORTED` and the reason `not-yet`; they come with 0.10.3
+([the roadmap](development/roadmap.md)). It is used as H.264's is:
+
+```cyrius
+var dec = h265_decoder_new();
+var at = 0; var used = 0; var rc = DR_OK;
+while ((rc == DR_OK) && (at < len)) {              # buf[0..len): an Annex B byte stream, or whole NAL units of one
+    rc = h265_decoder_push_annexb(dec, buf + at, len - at, &used);
+    at = at + used;
+    var pic = h265_decoder_output(dec);
+    while (pic != 0) { consume(pic); pic = h265_decoder_output(dec); }
+}
+h265_decoder_flush(dec);
+var last = h265_decoder_output(dec);
+while (last != 0) { consume(last); last = h265_decoder_output(dec); }
+```
+
+| function | |
+|---|---|
+| `h265_decoder_new()` | a streaming decoder, or 0 when memory runs out |
+| `h265_decoder_push_annexb(dec, buf, len, &used)`, `h265_decoder_push(dec, nal, len)` | the units of a byte stream until one leaves a picture ready, or one unit, its two header bytes first: as H.264's |
+| `h265_decoder_output(dec)`, `h265_decoder_output_poc(dec)` | the next picture in output order (C.5.2), cropped, or 0, and its picture order count. Its samples are 16 bits wide whatever their depth, which `dr_frame_plane_depth(pic, p)` gives for each plane: 8 to 10 bits, and chroma's may be another than luma's |
+| `h265_decoder_flush(dec)` | the stream ends here. A stream pushed after it begins with an IRAP picture |
+| `h265_decoder_reset(dec)` | a decoder as new, with its memory and its size limit |
+| `h265_decoder_sps(dec)` | the sequence parameter set of the picture begun last, 0 before the first: `h265_sps_width(s)`, `h265_sps_height(s)`, `h265_sps_bit_depth_luma(s)` and `_chroma(s)` |
+| `h265_decoder_time_scale(dec)`, `h265_decoder_tick(dec)` | the first over the second is the pictures a second the stream says it has, from its SPS or its VPS; both 0 when neither says |
+| `h265_decoder_set_frame_size_limit(dec, samples)` | refuse a picture of more luma samples as coded, `DR_ERR_OVERSIZE`; 0, the default, for no limit but 16384 a side |
+| `h265_decoder_err(dec)`, `h265_decoder_refusal(dec)`, `h265_err_name(e)`, `h265_refusal_name(r)` | what stopped it, and for `DR_ERR_UNSUPPORTED` which feature |
+
+**What it decodes**: 4:2:0 of 8 to 10 bits with the tools of Main, Main Still Picture and Main 10 that an I slice has,
+tiles, wavefronts and dependent slice segments among them; of a stream with layers the base layer. **What it refuses**
+besides P and B slices, by name: `chroma-format`, `bit-depth` (above 10), `range-extension`, `screen-content`,
+`profile-space`. It goes by the tool, not by the profile. **A decode starts** at an IRAP picture (IDR, CRA or BLA); what
+comes before one is passed over without an error, and so are the leading pictures that refer to what was before it.
+**After an error** nothing more is decoded and nothing that waits comes out; what is ready does.
+
 ## Where the contracts live
 
 | topic | file |
@@ -450,3 +489,5 @@ openh264's encoder and 4% to 12% fewer than x264 at `medium`, at 46 times x264's
 | H.264's encoder: what a stream may not hold, the costs, the stream, memory | `src/h264_enc.cyr`; `src/h264_enc_p.cyr`, `src/h264_me.cyr` (P pictures, the search) |
 | H.264's rate control and the level's limits on bits | `src/h264_rate.cyr`, ADR 0004 |
 | the parsers and writers of H.264's NAL units, parameter sets and slice headers | `src/h264_nal.cyr`, `src/h264_ps.cyr`, `src/h264_slice.cyr`, `src/h264_hdrw.cyr` |
+| H.265's decoder: scope, where a picture ends, errors, memory | `src/h265_dec.cyr`; `src/h265_dpb.cyr` (references, output order) |
+| how H.265's pictures are made | `src/h265_recon.cyr`; `src/h265_intra.cyr`, `src/h265_itx.cyr`, `src/h265_deblock.cyr`, `src/h265_sao.cyr` |

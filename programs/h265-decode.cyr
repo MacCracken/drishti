@@ -1,0 +1,112 @@
+# drishti H.265 decode driver (0.10.2) — an H.265 byte stream drishti did NOT produce through the streaming decoder
+# (src/h265_dec.cyr), for scripts/conformance-h265.py to hold its pictures to the stream's published MD5.
+#
+# I/O contract (fixed paths, relative to the working directory, which the harness makes one per case):
+#   IN   build/h265-input.265    the byte stream
+#   OUT  build/h265-out.yuv      every picture the decoder outputs, in its order: Y, Cb, Cr by rows, a sample of one
+#   byte
+#                                where luma and chroma have 8 bits, else each of two, the lowest first (HM's file)
+#   stdout: "SUMMARY pictures=N error=E refusal=R", E the decoder's error and R the name of its reason. Exit 0 when the
+#   file is whole, whatever E is.
+#
+# Build: cyrius build programs/h265-decode.cyr build/drishti-h265-decode
+
+include "src/main.cyr"
+
+enum H265DecodeConst {
+    H265D_MAX_INPUT = 268435456;   # 256 MiB
+}
+var H265d_Fd = 0;
+var H265d_Bad = 0;
+var H265d_Row = 0;     # a row of samples as they are written
+var H265d_Count = 0;
+
+fn h265d_write(p, n): i64 {
+    var at = 0;
+    while (at < n) {
+        var w = file_write(H265d_Fd, p + at, n - at);
+        if (w <= 0) {
+            H265d_Bad = 1;
+            return 0;
+        }
+        at = at + w;
+    }
+    return 0;
+}
+fn h265d_picture(f): i64 {
+    H265d_Count = H265d_Count + 1;
+    var wide = (dr_frame_plane_depth(f, 0) > 8) || (dr_frame_plane_depth(f, 1) > 8);
+    var c = 0;
+    while (c < 3) {
+        var w = dr_frame_plane_width(f, c);
+        var row = dr_frame_plane_ptr(f, c);
+        var y = 0;
+        while (y < dr_frame_plane_height(f, c)) {
+            if (wide != 0) {
+                h265d_write(row, w * 2);
+            } else {
+                var x = 0;
+                while (x < w) {
+                    store8(H265d_Row + x, load16(row + (x * 2)));
+                    x = x + 1;
+                }
+                h265d_write(H265d_Row, w);
+            }
+            row = row + (dr_frame_plane_stride(f, c) * 2);
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var buf = alloc(H265D_MAX_INPUT);
+    H265d_Row = alloc(DR_FRAME_MAX_DIM);
+    var len = file_read_all("build/h265-input.265", buf, H265D_MAX_INPUT);
+    if (len <= 0) {
+        print("no input\n", 9);
+        return 2;
+    }
+    H265d_Fd = file_open("build/h265-out.yuv", 577, 420);   # write, create, truncate; 0644
+    var d = h265_decoder_new();
+    if ((H265d_Fd < 0) || (d == 0) || (dr_tr_enable(4096, 16) != DR_OK)) {
+        print("no output\n", 10);
+        return 2;
+    }
+    DR_TR_ON = 0;
+    var at = 0;
+    var e = DR_OK;
+    while ((at < len) && (e == DR_OK)) {
+        var used = 0;
+        e = h265_decoder_push_annexb(d, buf + at, len - at, &used);
+        at = at + used;
+        var f = h265_decoder_output(d);
+        while (f != 0) {
+            h265d_picture(f);
+            f = h265_decoder_output(d);
+        }
+    }
+    h265_decoder_flush(d);
+    var g = h265_decoder_output(d);
+    while (g != 0) {
+        h265d_picture(g);
+        g = h265_decoder_output(d);
+    }
+    file_close(H265d_Fd);
+    DR_TR_ON = 1;
+    dr_tr_clear();
+    dr_tr_text("SUMMARY pictures=");
+    dr_tr_num(H265d_Count);
+    dr_tr_text(" error=");
+    dr_tr_num(h265_decoder_err(d));
+    dr_tr_text(" refusal=");
+    dr_tr_text(h265_refusal_name(h265_decoder_refusal(d)));
+    dr_tr_text("\n");
+    print(dr_tr_buf(), dr_tr_len());
+    if (H265d_Bad != 0) { return 2; }
+    return 0;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -1,0 +1,636 @@
+# tests/h265_recon.tcyr — src/h265_itx.cyr, src/h265_intra.cyr, src/h265_recon.cyr, src/h265_deblock.cyr and
+# src/h265_sao.cyr (0.10.2) against scripts/refs/h265_pic_ref.py, a port of the standard's clause 8 that HM agrees with:
+# each kernel over random blocks (`kernels`), and whole pictures of small random streams in their three states (`suite`,
+# tests/h265/pictures.cyr); and what the port does not say: that nothing is written beside a picture, and memory.
+
+include "src/main.cyr"
+include "tests/h265/md5.cyr"
+include "tests/h265/states.cyr"
+
+enum H265TestConst {
+    T_STRIDE = 256;      # samples a row of the test's own plane, and its rows
+    T_ROWS   = 200;
+    T_AT     = 66;       # where a block begins in it, each way
+    T_JUNK   = 51966;    # what stands where nothing may be read: no sample of 10 bits
+}
+var T_Plane = 0;
+var T_X = 0;             # the draw: x -> ( 1103515245 * x + 12345 ) mod 2^31
+var T_Factors = 0;
+var T_Levels = 0;
+var T_Seen = 0;
+var T_Work = 0;
+var T_Field = 0;
+
+fn r(n): i64 {
+    T_X = ((T_X * 1103515245) + 12345) & 0x7FFFFFFF;
+    return (T_X >> 8) % n;
+}
+fn mix(x, v): i64 { return (x * 1000003) ^ v; }
+fn at(x, y): i64 { return T_Plane + (((y * T_STRIDE) + x) * 2); }
+fn junk(): i64 {
+    var i = 0;
+    while (i < (T_STRIDE * T_ROWS)) {
+        store16(T_Plane + (i * 2), T_JUNK);
+        i = i + 1;
+    }
+    return 0;
+}
+# the sum of w x h samples from x, y, by rows
+fn sum_of(x, y, w, h): i64 {
+    var s = 7;
+    var j = 0;
+    while (j < h) {
+        var i = 0;
+        while (i < w) {
+            s = mix(s, load16(at(x + i, y + j)));
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    return s;
+}
+# n samples that wander, into out, 8 bytes each
+fn field(depth, noise, n, out): i64 {
+    var v = r(1 << depth);
+    var i = 0;
+    while (i < n) {
+        v = dr_clip3(0, (1 << depth) - 1, v + r((2 * noise) + 1) - noise);
+        store64(out + (i * 8), v);
+        i = i + 1;
+    }
+    return 0;
+}
+# how many samples of the plane but those of the w x h block at x, y and its neighbours are not what junk( ) left
+fn spilt(x, y, w, h, around): i64 {
+    var bad = 0;
+    var j = 0;
+    while (j < T_ROWS) {
+        var i = 0;
+        while (i < T_STRIDE) {
+            var own = (i >= (x - around)) && (i < (x + w + around)) && (j >= (y - around)) && (j < (y + h + around));
+            if ((own == 0) && (load16(at(i, j)) != T_JUNK)) { bad = bad + 1; }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    return bad;
+}
+
+# ---- 8.4.4.2 ----
+fn kat_intra(seed, log2, luma, depth, strong, want): i64 {
+    T_X = seed;
+    junk();
+    var n = 1 << log2;
+    var unit = 2;
+    if (luma != 0) { unit = 4; }
+    var units = (2 * n) / unit;
+    var x = 7;
+    var mode = 0;
+    while (mode < 35) {
+        var noise = 1 << depth;
+        var k = r(5);
+        if (k == 0) { noise = 0; }
+        if (k == 1) { noise = 1; }
+        if (k == 2) { noise = 3; }
+        if (k == 3) { noise = 40; }
+        field(depth, noise, (4 * n) + 1, T_Field);
+        var odds = (0x000832506464 >> (r(6) * 8)) & 255;   # 100, 100, 80, 50, 8, 0
+        var there = 0;
+        k = 0;
+        while (k <= (2 * units)) {
+            there = there | ((r(100) < odds) << k);
+            k = k + 1;
+        }
+        # the plane is junk but for the neighbours that are there
+        var i = 0;
+        while (i <= (4 * n)) {
+            var px = 0 - 1;
+            var py = (2 * n) - 1 - i;
+            k = i / unit;
+            if (i >= (2 * n)) {
+                px = i - (2 * n) - 1;
+                py = 0 - 1;
+                k = units;
+                if (i > (2 * n)) { k = units + 1 + (px / unit); }
+            }
+            var v = T_JUNK;
+            if (((there >> k) & 1) != 0) { v = load64(T_Field + (i * 8)); }
+            store16(at(T_AT + px, T_AT + py), v);
+            i = i + 1;
+        }
+        h265_intra_block(at(T_AT, T_AT), T_STRIDE * 2, log2, mode, luma, unit, there, depth, strong);
+        x = mix(x, sum_of(T_AT, T_AT, n, n) & 0xFFFFFFFF);
+        mode = mode + 1;
+    }
+    assert_eq(x, want, "35 modes as 8.4.4.2 has them");
+    var bad = spilt(T_AT, T_AT, 2 * n, 2 * n, 1);   # beside the neighbours, and beside the block between them
+    var k = 0;
+    while (k < (4 * n * n)) {
+        var i = k % (2 * n);
+        if ((i >= n) || (k >= (2 * n * n))) { bad = bad + (load16(at(T_AT + i, T_AT + (k / (2 * n)))) != T_JUNK); }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "and nothing written beside the block");
+    return 0;
+}
+
+# ---- 8.6.2 ----
+fn kat_residual(seed, kind, log2, depth, want): i64 {
+    T_X = seed;
+    junk();
+    var n = 1 << log2;
+    var x = 7;
+    var turn = 0;
+    while (turn < 24) {
+        var qp = r(52 + (6 * (depth - 8)));
+        var factors = 0;
+        var i = 0;
+        if (r(3) == 0) {
+            factors = T_Factors;
+            while (i < (n * n)) {
+                store8(factors + i, 1 + r(255));
+                i = i + 1;
+            }
+        }
+        i = 0;
+        while (i < (n * n)) {
+            store16(at(T_AT + (i % n), T_AT + (i / n)), r(1 << depth));
+            i = i + 1;
+        }
+        var span = 1 + r(n);
+        var count = 1;
+        if (turn > 3) { count = 1 + r(span * span); }
+        dr_fill(T_Seen, 0, 1024);
+        var got = 0;
+        while (count > 0) {
+            var py = r(span);
+            var px = r(span);
+            if (turn < 2) {
+                py = 0;
+                px = 0;
+            }
+            var big = 65535;
+            var k = r(4);
+            if (k == 0) { big = 2; }
+            if (k == 1) { big = 20; }
+            if (k == 2) { big = 600; }
+            var v = r(big + 1) - ((big + 1) >> 1);
+            var place = (py << log2) + px;
+            if (load8(T_Seen + place) == 0) {
+                store8(T_Seen + place, 1);
+                store32(T_Levels + (got * 4), place | ((v & 65535) << 16));
+                got = got + 1;
+            }
+            count = count - 1;
+        }
+        h265_residual_add(at(T_AT, T_AT), T_STRIDE * 2, log2, depth, kind, T_Levels, got, qp, factors, T_Work);
+        x = mix(x, sum_of(T_AT, T_AT, n, n) & 0xFFFFFFFF);
+        turn = turn + 1;
+    }
+    assert_eq(x, want, "24 blocks as 8.6.2 has them");
+    assert_eq(spilt(T_AT, T_AT, n, n, 0), 0, "and nothing written beside them");
+    var left = 0;
+    var i = 0;
+    while (i < H265IW_G) {
+        left = left | load64(T_Work + H265IW_D + i);
+        i = i + 8;
+    }
+    assert_eq(left, 0, "the transforms leave their coefficients at 0");
+    return 0;
+}
+
+# ---- 8.7.2.5 ----
+var T_Lines = 0;   # 4 lines of 8 samples, i64
+fn lay(hor): i64 {
+    var k = 0;
+    while (k < 32) {
+        var i = k & 7;
+        var j = k >> 3;
+        if (hor != 0) { store16(at(T_AT + j, T_AT + i), load64(T_Lines + (k * 8))); }
+        else { store16(at(T_AT + i, T_AT + j), load64(T_Lines + (k * 8))); }
+        k = k + 1;
+    }
+    return 0;
+}
+fn taken(hor): i64 {
+    var s = 7;
+    var k = 0;
+    while (k < 32) {
+        var i = k & 7;
+        var j = k >> 3;
+        if (hor != 0) { s = mix(s, load16(at(T_AT + j, T_AT + i))); }
+        else { s = mix(s, load16(at(T_AT + i, T_AT + j))); }
+        k = k + 1;
+    }
+    return s & 0xFFFFFFFF;
+}
+fn kat_edges(seed, depth, hor, want): i64 {
+    T_X = seed;
+    junk();
+    var top = (1 << depth) - 1;
+    var x = 7;
+    var turn = 0;
+    while (turn < 400) {
+        var q = r(52);
+        var beta = h265_db_beta(q) << (depth - 8);
+        var tq = q + r(3);
+        if (tq > 53) { tq = 53; }
+        var tc = h265_db_tc(tq) << (depth - 8);
+        var noise = ((0x0904020100 >> (r(5) * 8)) & 255) << (depth - 8);
+        var k = 0;
+        while (k < 4) {
+            field(depth, noise, 8, T_Lines + (k * 64));
+            k = k + 1;
+        }
+        if (r(3) != 0) {
+            k = 0;
+            var first[64];   # bytes: the first line
+            dr_copy(&first, T_Lines, 64);
+            while (k < 32) {
+                store64(T_Lines + (k * 8), dr_clip3(0, top, load64(&first + ((k & 7) * 8)) + r(noise + 1)));
+                k = k + 1;
+            }
+        }
+        var step = r(3);
+        step = step * r(12 << (depth - 8));
+        k = 0;
+        while (k < 32) {
+            if ((k & 7) > 3) { store64(T_Lines + (k * 8), dr_clip3(0, top, load64(T_Lines + (k * 8)) + step)); }
+            k = k + 1;
+        }
+        var keep_p = r(4) == 0;
+        var keep_q = r(4) == 0;
+        var across = 2;
+        var along = T_STRIDE * 2;
+        var q0 = at(T_AT + 4, T_AT);
+        if (hor != 0) {
+            across = T_STRIDE * 2;
+            along = 2;
+            q0 = at(T_AT, T_AT + 4);
+        }
+        lay(hor);
+        h265_db_luma(q0, across, along, beta, tc, keep_p, keep_q, top);
+        x = mix(x, taken(hor));
+        lay(hor);
+        h265_db_chroma(q0, across, along, tc, keep_p, keep_q, top);
+        x = mix(x, taken(hor));
+        turn = turn + 1;
+    }
+    assert_eq(x, want, "400 edges as 8.7.2.5 has them");
+    assert_eq(spilt(T_AT, T_AT, 8, 8, 0), 0, "and nothing beside them");
+    return 0;
+}
+
+# ---- 8.7.3.2 ----
+fn kat_offsets(seed, depth, want): i64 {
+    T_X = seed;
+    junk();
+    var x = 7;
+    var turn = 0;
+    while (turn < 200) {
+        var w = 4 + r(13);
+        var h = 4 + r(13);
+        var kind = 1 + r(2);
+        var noise = 1 << depth;
+        var k = r(4);
+        if (k == 0) { noise = 1; }
+        if (k == 1) { noise = 3; }
+        if (k == 2) { noise = 12; }
+        var j = 0;
+        var i = 0;
+        while (j < (h + 2)) {   # the samples from T_AT - 1 on, and the same again 80 rows below, where they are changed
+            field(depth, noise, w + 2, T_Field);
+            i = 0;
+            while (i < (w + 2)) {
+                store16(at(T_AT - 1 + i, T_AT - 1 + j), load64(T_Field + (i * 8)));
+                store16(at(T_AT - 1 + i, T_AT + 79 + j), load64(T_Field + (i * 8)));
+                i = i + 1;
+            }
+            j = j + 1;
+        }
+        var o[8];   # bytes: H265Sao's of a component
+        store64(&o, 0);
+        store8(&o + H265SAO_TYPE, kind);
+        if (kind == 1) { store8(&o + H265SAO_AUX, r(32)); } else { store8(&o + H265SAO_AUX, r(4)); }
+        var most = (1 << (depth - 5)) - 1;
+        i = 0;
+        while (i < 4) {
+            store8(&o + H265SAO_OFFSET + i, (r((2 * most) + 1) - most) & 255);
+            i = i + 1;
+        }
+        var may[16];   # bytes
+        i = 0;
+        while (i < 9) {
+            var yes = 1;
+            if (i != 4) { yes = r(4) > 0; }
+            store8(&may + i, yes);
+            i = i + 1;
+        }
+        var from = at(T_AT, T_AT);
+        var to = at(T_AT, T_AT + 80);
+        if (kind == 1) { h265_sao_band(from, to, T_STRIDE * 2, T_STRIDE * 2, w, h, &o, depth); }
+        else { h265_sao_edge(from, to, T_STRIDE * 2, T_STRIDE * 2, w, h, &o, depth, &may); }
+        x = mix(x, sum_of(T_AT - 1, T_AT + 79, w + 2, h + 2) & 0xFFFFFFFF);
+        turn = turn + 1;
+    }
+    assert_eq(x, want, "200 blocks as 8.7.3.2 has them");
+    return 0;
+}
+
+fn kat_first(seed, depth, want): i64 {
+    T_X = seed;
+    var x = 7;
+    var k = 0;
+    while (k < 600) {
+        var qp = r(52 + (6 * (depth - 8)));
+        var v = r(61) - 30;
+        var pred = r(1 << depth);
+        var i = 0;
+        while (i < 16) {
+            store16(at(T_AT + (i & 3), T_AT + (i >> 2)), pred);
+            i = i + 1;
+        }
+        store32(T_Levels, (v & 65535) << 16);
+        h265_residual_add(at(T_AT, T_AT), T_STRIDE * 2, 2, depth, H265R_DCT, T_Levels, 1, qp, 0, T_Work);
+        x = mix(x, load16(at(T_AT + 3, T_AT + 3)));
+        k = k + 1;
+    }
+    assert_eq(x, want, "600 blocks of the first level alone");
+    return 0;
+}
+fn kat_strong(seed, depth, want): i64 {
+    T_X = seed;
+    var x = 7;
+    var top = (1 << depth) - 1;
+    var limit = 1 << (depth - 5);
+    var turn = 0;
+    var p[264];   # bytes: 129 samples
+    var f[264];
+    while (turn < 300) {
+        var a = r(top + 1);
+        var c = r(top + 1);
+        var b = r(top + 1);
+        var i = 0;
+        while (i < 129) {
+            var v = c;
+            if (i < 32) { v = a; }
+            if (i > 96) { v = b; }
+            store16(&p + (i * 2), v);
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 2) {
+            var e = a;
+            if (i == 1) { e = b; }
+            var far = 0;
+            if (r(3) != 0) {
+                far = limit + r(5) - 2;
+                far = far * (1 - (2 * r(2)));
+            } else {
+                far = r(2 * limit) - limit;
+            }
+            var m = &p + ((32 + (i * 64)) * 2);
+            store16(m, dr_clip3(0, top, (e + c - far) >>> 1));
+            var near = r(top + 1);
+            store16(m - 2, near);
+            store16(m + 2, near);
+            i = i + 1;
+        }
+        h265_intra_filter(&p, 32, 1, depth, &f);
+        var s = 7;
+        i = 0;
+        while (i < 129) {   # each side from its lowest, and the corner between
+            if (i < 64) { s = mix(s, load16(&f + (i * 2))); }
+            if (i == 64) { s = mix(s, load16(&f + 128)); }
+            if (i > 64) { s = mix(s, load16(&f + (i * 2))); }
+            i = i + 1;
+        }
+        x = mix(x, s & 0xFFFFFFFF);
+        turn = turn + 1;
+    }
+    assert_eq(x, want, "8.4.4.2.3 about its limits");
+    return 0;
+}
+fn kat_factors(seed, want): i64 {
+    T_X = seed;
+    var sl = alloc(H265SL_SIZE);
+    var out = alloc(H265SF_SIZE);
+    var i = 0;
+    while (i < 1536) {   # 4 sizes, 6 matrices, 64 values
+        store8(sl + H265SL_LIST + i, 1 + r(255));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 12) {
+        store8(sl + H265SL_DC + i, 1 + r(255));
+        i = i + 1;
+    }
+    h265_scaling_factors(sl, out);
+    var x = 7;
+    var size = 0;
+    while (size < 4) {
+        var m = 0;
+        while (m < 6) {
+            if ((size < 3) || ((m % 3) == 0)) {
+                var s = 7;
+                var n = 1 << (2 * (size + 2));
+                i = 0;
+                while (i < n) {
+                    s = mix(s, load8(h265_scaling_at(out, size + 2, m) + i));
+                    i = i + 1;
+                }
+                x = mix(x, s & 0xFFFFFFFF);
+            }
+            m = m + 1;
+        }
+        size = size + 1;
+    }
+    assert_eq(x, want, "every scaling factor");
+    return 0;
+}
+fn kat_tables(thresholds, chroma): i64 {
+    var x = 7;
+    var i = 0;
+    while (i < 52) { x = mix(x, h265_db_beta(i)); i = i + 1; }
+    i = 0;
+    while (i < 54) { x = mix(x, h265_db_tc(i)); i = i + 1; }
+    assert_eq(x, thresholds, "Table 8-12");
+    x = 7;
+    i = 0 - 24;
+    while (i < 58) { x = mix(x, h265_qpc(i)); i = i + 1; }
+    assert_eq(x, chroma, "Table 8-10");
+    return 0;
+}
+
+fn test_kernels(): i64 {
+    # h265_intra_block: every mode of a block, each with neighbours of its own and any of them missing
+    kat_intra(1, 2, 1, 8, 1, 7388238741924030139);
+    kat_intra(2, 2, 1, 9, 1, 4113934869179582840);
+    kat_intra(3, 2, 1, 10, 1, -89521766310273428);
+    kat_intra(4, 2, 0, 8, 1, 1698980278718715967);
+    kat_intra(5, 2, 0, 9, 1, 8794211880633746030);
+    kat_intra(6, 2, 0, 10, 1, -5023764870710093521);
+    kat_intra(7, 3, 1, 8, 1, -4440101943830040340);
+    kat_intra(8, 3, 1, 9, 1, 2546064664670295350);
+    kat_intra(9, 3, 1, 10, 1, -1550978861510167638);
+    kat_intra(10, 3, 0, 8, 1, 6266900803119194575);
+    kat_intra(11, 3, 0, 9, 1, 4247792102514573585);
+    kat_intra(12, 3, 0, 10, 1, 1931309333421571578);
+    kat_intra(13, 4, 1, 8, 1, -3445762212666443296);
+    kat_intra(14, 4, 1, 9, 1, -8836467902678899076);
+    kat_intra(15, 4, 1, 10, 1, -115167403890118032);
+    kat_intra(16, 4, 0, 8, 1, -4522784539280826851);
+    kat_intra(17, 4, 0, 9, 1, -2349360926553697893);
+    kat_intra(18, 4, 0, 10, 1, 7363385358912260480);
+    kat_intra(19, 5, 1, 8, 0, 8573342812354435551);
+    kat_intra(20, 5, 1, 8, 1, -3720017524220811132);
+    kat_intra(21, 5, 1, 9, 0, -3871213042363793055);
+    kat_intra(22, 5, 1, 9, 1, 1907715311662489516);
+    kat_intra(23, 5, 1, 10, 0, -230055789748813451);
+    kat_intra(24, 5, 1, 10, 1, -3452741673058273755);
+    # h265_residual_add: blocks of 1 level to all of them, small and as large as they come, each kind
+    kat_residual(28, H265R_DCT, 2, 8, -5606850163300198327);
+    kat_residual(29, H265R_DCT, 2, 9, 2870295711193109632);
+    kat_residual(30, H265R_DCT, 2, 10, 3258798700202930795);
+    kat_residual(31, H265R_DCT, 3, 8, 121174335294859830);
+    kat_residual(32, H265R_DCT, 3, 9, -2724201883007247508);
+    kat_residual(33, H265R_DCT, 3, 10, 7532330450275594216);
+    kat_residual(34, H265R_DCT, 4, 8, 832895123812378211);
+    kat_residual(35, H265R_DCT, 4, 9, -6850120927429813558);
+    kat_residual(36, H265R_DCT, 4, 10, 5439638580040741481);
+    kat_residual(37, H265R_DCT, 5, 8, 8404758378219746261);
+    kat_residual(38, H265R_DCT, 5, 9, 723173204181782687);
+    kat_residual(39, H265R_DCT, 5, 10, 5459320369214906806);
+    kat_residual(40, H265R_DST, 2, 8, 5072977462535234732);
+    kat_residual(41, H265R_DST, 2, 9, -1634704569650574469);
+    kat_residual(42, H265R_DST, 2, 10, 560016802541427345);
+    kat_residual(43, H265R_SKIP, 2, 8, -1375760143530709710);
+    kat_residual(44, H265R_SKIP, 2, 9, 4481069772516214149);
+    kat_residual(45, H265R_SKIP, 2, 10, -5375333442627838402);
+    kat_residual(46, H265R_BYPASS, 2, 8, -101590757756152101);
+    kat_residual(47, H265R_BYPASS, 2, 9, 789436487180201318);
+    kat_residual(48, H265R_BYPASS, 2, 10, 6310484422215786256);
+    kat_residual(49, H265R_BYPASS, 3, 8, 4644133561710692167);
+    kat_residual(50, H265R_BYPASS, 3, 9, 1444491194757120120);
+    kat_residual(51, H265R_BYPASS, 3, 10, -3368017962687098429);
+    kat_residual(52, H265R_BYPASS, 4, 8, -264783037097778450);
+    kat_residual(53, H265R_BYPASS, 4, 9, -3140718817138967911);
+    kat_residual(54, H265R_BYPASS, 4, 10, -7671116286813141533);
+    kat_residual(55, H265R_BYPASS, 5, 8, -7214962404370479002);
+    kat_residual(56, H265R_BYPASS, 5, 9, -8879661338741278822);
+    kat_residual(57, H265R_BYPASS, 5, 10, -8326471886755882908);
+    # h265_db_luma and h265_db_chroma: 400 edges each, both ways, with any thresholds
+    kat_edges(58, 8, 0, 3885153378948842202);
+    kat_edges(59, 8, 1, 5486725902841170907);
+    kat_edges(60, 9, 0, -7399676200771724240);
+    kat_edges(61, 9, 1, -449171012048776674);
+    kat_edges(62, 10, 0, -141958568907199566);
+    kat_edges(63, 10, 1, 477223102535005092);
+    # h265_sao_edge and h265_sao_band: blocks of any size and offset, some of the CTBs around not to be compared with
+    kat_offsets(64, 8, -2604696360027567146);
+    kat_offsets(65, 9, -554928641573204205);
+    kat_offsets(66, 10, -2832136937118441744);
+    # blocks of one level, the first: 600 of 4x4 at each depth
+    kat_first(67, 8, -1556857974744612625);
+    kat_first(68, 9, 4332845883039398868);
+    kat_first(69, 10, 660227161719692142);
+    # the two filters of 32x32: 300 rows of neighbours at each depth, straight but for the middle samples
+    kat_strong(70, 8, -6301858769296426173);
+    kat_strong(71, 9, -2845239869895588808);
+    kat_strong(72, 10, -4301539386402553398);
+    # 7.4.5: ScalingFactor of every size and matrixId out of lists of any values
+    kat_factors(73, -5200714793621445842);
+    # Tables 8-12 and 8-10
+    kat_tables(-2426138461358919600, 3124401814576884793);
+    return 0;
+}
+
+# ---- whole pictures ----
+var S_Buf = 0;      # a stream, and its bytes
+var S_Len = 0;
+var S_Sum = 0;      # [3]: a sum over the picture in each state
+fn hx_nibble(c): i64 {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+fn hx_add(s: cstring): i64 {
+    var i = 0;
+    while (load8(s + i) != 0) {
+        store8(S_Buf + S_Len, (hx_nibble(load8(s + i)) << 4) | hx_nibble(load8(s + i + 1)));
+        S_Len = S_Len + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+fn state_sum(state): i64 {
+    var x = 7;
+    var c = 0;
+    while (c < 3) {
+        var depth = load64(P_Act + H265ACT_SPS + H265SPS_DEPTH_Y);
+        if (c > 0) { depth = load64(P_Act + H265ACT_SPS + H265SPS_DEPTH_C); }
+        var hash[16];   # bytes
+        md5_plane(dr_frame_plane_ptr(P_Frame, c), dr_frame_plane_stride(P_Frame, c) * 2,
+          dr_frame_plane_width(P_Frame, c), dr_frame_plane_height(P_Frame, c), depth, &hash);
+        x = mix(x, load64(&hash));
+        c = c + 1;
+    }
+    store64(S_Sum + (state * 8), x);
+    return 0;
+}
+fn kat_picture(seed, constructed, deblocked, offset): i64 {
+    dr_fill(S_Sum, 0, 24);
+    assert_eq(states_run(S_Buf, S_Len, &state_sum), 1, "the stream's picture is made");
+    assert_eq(P_Err, DR_OK, "and no unit of it fails");
+    assert_eq(load64(S_Sum), constructed, "the samples as they are constructed");
+    assert_eq(load64(S_Sum + 8), deblocked, "after the deblocking filter");
+    assert_eq(load64(S_Sum + 16), offset, "after the sample adaptive offset");
+    S_Len = 0;
+    return 0;
+}
+include "tests/h265/pictures.cyr"
+
+# RFC 1321's own answers: the hash the pictures are told by
+fn md5_of(s: cstring): i64 {
+    md5_begin();
+    var i = 0;
+    while (load8(s + i) != 0) { md5_byte(load8(s + i)); i = i + 1; }
+    var hash[16];
+    md5_end(&hash);
+    return load64(&hash) ^ load64(&hash + 8);
+}
+fn test_md5(): i64 {
+    assert_eq(md5_of(""), 8858853572222491965, "MD5 of nothing");
+    assert_eq(md5_of("message digest"), 6769551076107891115, "of a few bytes");
+    assert_eq(md5_of("1234567890123456789012345678901234567890123456789012345678901234567890"), -43211454281121806,
+      "of more than a block");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_guard(1);   # (a red zone behind every block src/ takes)
+    T_Plane = alloc(T_STRIDE * T_ROWS * 2);
+    T_Factors = alloc(1024);
+    T_Levels = alloc(4096);
+    T_Seen = alloc(1024);
+    T_Work = alloc(H265IW_SIZE);
+    dr_fill(T_Work, 0, H265IW_SIZE);
+    T_Field = alloc(1040);
+    T_Lines = alloc(256);
+    S_Buf = alloc(65536);
+    S_Sum = alloc(24);
+    assert_eq(h265_itx_init(), DR_OK, "the transform's table");
+    assert_eq(states_init(), 1, "the parser and its records");
+    test_md5();
+    junk();
+    test_kernels();
+    var n = pictures_all();
+    assert_eq(n, 116, "all the pictures");
+    var size = 0;
+    assert_eq(dr_alloc_guard_check(&size), 0, "nothing was written past a block");
+    var failed = assert_summary();
+    if (failed > 0) { return 1; }
+    return 0;
+}
+var exit_code = main();
+sys_exit_group(exit_code);
