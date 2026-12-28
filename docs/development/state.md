@@ -2459,9 +2459,12 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.10.0, H.265 begins** (roadmap § 0.10.x): decode only, replacing libde265. Plan its batches first, as 0.9.x's
-> were: the scope with the user, the corpus and its references, the gate before the decoder. H.264 is closed (0.9.7,
-> 2026-12-27; see the CHANGELOG and the Version block): eight releases, one of them toolchain and memory (0.9.6).
+> **NOW: 0.9.8, H.264's closeout** (roadmap § 0.9.x): a P(-1) pass over the closed line, the shared core and AV1's
+> changes since its own (0.8.12): audit, repairs with a witness each, measurement, a fresh review. **Then 0.10.0, H.265
+> begins** (§ 0.10.x): decode only, Main and Main 10, about a dozen batches with its closeout audit among them (the
+> user, 2026-12-27). Plan its table first: the corpus and its references, the gate before the decoder. What AV1 and
+> H.264 still lack is on the roadmap for after v1.0 (`docs/development/after-v1.md`, 128 items).
+> H.264 closed at 0.9.7 (2026-12-27).
 > H.264's figures and limits, for whoever returns to it:
 > The encoder's limits: one QP a picture, the same for key frames and P pictures (finer key frames measured at 0.9.7: no
 > gain on average); no HRD parameters or SEI in the stream; no lookahead; no scene cuts of its own (a picture of a new scene is a P picture of Intra
@@ -2525,7 +2528,7 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >
 > **WORK TO BE DONE — 2026-12-27.** In order:
 >
-> 1. **0.10.0** (above): H.265's arc planned with the user, then its first pictures.
+> 1. **0.9.8, then 0.10.0** (above).
 > 2. **CI:** check it after the user pushes (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`; job
 >    logs need the user). 0.8.12 added the steps `scripts/version-check.sh`, `scripts/dup-check.sh`, the dist check,
 >    the smoke run and `make fuzz`; none has run on the runner yet. 0.9.0 adds the H.264 suites (`h264_recon`,
@@ -2541,8 +2544,8 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 >    transforms, intra, the encoder's RD search; no function over 13% of decode by its own time).
 >    `scripts/profile.py` and `scripts/icount.py` are the instruments. SIMD and threads are not in any arc's charter
 >    yet.
-> 6. **The AV1 encoder's limits** (HONEST STATUS): display order with no lookahead, one tile, no primary reference
->    frame, inter frames at the largest transform, no block under 8x8. Whether any is taken up later is the user's.
+> 6. **What AV1 and H.264 lack**, the AV1 encoder's limits among it: on the roadmap for after v1.0, chosen from
+>    `docs/development/after-v1.md` with the user.
 >
 > **0.8.9 (cut 2026-12-03), bite by bite:** bite 1 = **intra blocks in inter frames** (128). Bite 2 = **the inter
 > partition search** (256). Bite 3 = **compound prediction** (512). Bite 4 = **the interpolation filter** (1024).

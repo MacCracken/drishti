@@ -4,6 +4,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The roadmap says what comes after v1.0** (0.9.8 bite 1, the user's decisions of 2026-12-27): H.265 is Main and Main 10
+  in about a dozen batches, its closeout audit among them, its range extensions after v1.0; and everything AV1 and H.264
+  do not have is there too, 128 items by name, each worked out in `docs/development/after-v1.md` with what drishti does
+  today. The list was made from the code, not from what the documents admitted: 43 of the items were written nowhere.
+
 ## [0.9.7] - 2026-12-27
 
 **H.264 closes: the encoder meets a target bitrate within its level's limits on bits.** What the arc set out to do is

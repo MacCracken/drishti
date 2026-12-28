@@ -285,11 +285,11 @@ Baseline (0.7.0): NAL layer + parameter sets. Batched per § *How releases are c
 the Constrained Baseline, Main and High profiles. Everything else is refused on purpose, documented, with
 `DR_ERR_UNSUPPORTED` at the parameter set or slice that first needs it: interlaced coding (field pictures, MBAFF),
 bit depths above 8, every chroma format but 4:2:0 (monochrome included), FMO, ASO and redundant slices, the Extended
-profile's SP / SI slices and data partitioning, and the MVC / SVC extensions. Encode is Constrained Baseline, as
-openh264's encoder is.
+profile's SP / SI slices and data partitioning, and the MVC / SVC extensions. Encode is Constrained Baseline,
+openh264's encoder's default (it can code CABAC, temporal layers and long-term references too: § After v1.0).
 
-**Budget, the user's (2026-12-15):** about a dozen batches, two dozen at most if needed. The table holds eight, one of
-them (0.9.6) with no H.264 work. A
+**Budget, the user's (2026-12-15):** about a dozen batches, two dozen at most if needed. The table holds nine: one
+(0.9.6) with no H.264 work, the last the closeout audit. A
 batch that overruns moves its overflow to a later one.
 
 **What "complete" means here, so it cannot drift.**
@@ -314,12 +314,20 @@ and length, an independent known answer for each parse step on the whole corpus.
 | **0.9.5** (released 2026-12-20) | **Inter frames others decode, measured against openh264's encoder**: P slices, with BD-rate against `h264enc` gated. | ~~The P macroblock writer~~ (bite 1: all 8,817 CAVLC P slices of the corpus written back bit for bit); ~~motion search, P_Skip, inter partitions, reference selection, RD mode decision~~ (bite 2: 30 more streams of the gate decode to the reconstruction in ffmpeg, openh264 and drishti, 50 sequences and six pieces of footage equal the independent Python encoder's bit for bit; 21.8% fewer bits than openh264 at its highest complexity, 6.9% fewer than x264 medium; the gate's `bd` section measures eleven BD-rates against `h264enc` and holds them); ~~the deblocking settings~~ (measured: no fixed pair of offsets is worth more than 0.15% over 0, 0, so they stay the caller's); the cut, three independent reviews, whose 17 unseen faults now each turn something red. |
 | **0.9.6** (2026-12-24, toolchain and memory; no H.264 work) | **drishti works inside a caller's allocation scope.** | cyrius 6.7.24; the lazily built tables out of a scope's reach, and decoders, encoders and writers growing where they were made (ADR 0002's amendment). H.264's close moved to 0.9.7. |
 | **0.9.7** (released 2026-12-27) | **H.264 CLOSES: a target bitrate hit, round-trip clean over the geometry matrix, documented, benchmarked, audited.** | ~~Rate control, with the level's limits on bits~~ (bite 1: AV1's controller becomes the core's, `src/rc.cyr`; bite 2: VBR, CBR and CQ over H.264's own fitted curves, each access unit within MaxBR, MaxCPB and MinCR, the gate's `rate` section replaying every QP and working Annex C's times out in exact fractions); ~~the encode-lane conformance matrix; encode fuzzing~~ (bite 3: 96 geometries, each with settings of its own; `tests/h264_enc.fcyr`); ~~`docs/api.md` for the H.264 surface; benchmarks against ffmpeg and openh264~~ (bite 4, x264 too); ~~the arc-end audit~~ (bite 5: four independent reviews, `docs/audit/2026-12-27-h264-arc-end.md`: no stream breaks the standard and no call crashes, but settings changed in mid-stream froze the picture or burst past CBR's buffer, a short buffer could stick at a fifth of its target, and the documents claimed more than was so; all repaired). |
+| **0.9.8** | **The closed line audited, hardened and repaired: a P(-1) pass, as 0.8.12 was AV1's.** | The first-party standard's hardening pass over all of `src/h264_*.cyr`, the shared core and AV1's changes since 0.8.12: find, refute, repair with a witness each, measure, review the repairs afresh (`docs/audit/`). What the two closed families still lack goes on this page: [After v1.0](#after-v10--what-the-closed-families-leave-out). |
 
 ## 0.10.x — H.265/HEVC → 100% (decode only; replaces libde265)
 
 Baseline (0.7.0): NAL layer + parameter sets. Encode is explicitly OUT
 of this family's charter (ADR 0001). Batched per § *How releases are
 cut*.
+
+**Scope, the user's decision (2026-12-27):** Main (its still pictures with it) and Main 10: 8 and 10 bits, 4:2:0.
+Everything else is refused on purpose, by name, with `DR_ERR_UNSUPPORTED`, as H.264's is. The range extensions (4:2:2,
+4:4:4, monochrome, 12 bits and more) come after v1.0: [below](#after-v10--what-the-closed-families-leave-out).
+
+**Budget, the user's (2026-12-27):** about a dozen batches, the closeout audit (a P(-1) pass over the closed line)
+among them. The steps below are the order of the work; the table of releases is written when the arc begins.
 
 - **slice plumbing** — slice_segment_header parse (7.3.6), remaining PPS
   tail (tiles / deblocking / scaling-list flags), CABAC engine + context
@@ -392,6 +400,111 @@ The clean cut once 0.8.x–0.13.x are all green: no code change from the
 last 0.13.x, all six v1.0 criteria met, `api.md` freeze in force for
 the 1.x line (minors add only). drishti becomes a v1.0+ crate and moves
 to the applications libs registry.
+
+## After v1.0 — what the closed families leave out
+
+The user's decision (2026-12-27): what AV1 and H.264 lack today, and H.265's range extensions, is on the roadmap to be
+taken up after v1.0. [`after-v1.md`](after-v1.md) is the inventory, item by item: what drishti does today (file and
+line), what the item is worth and to whom, and what defines it. Here are its names, (s)mall, (m)edium or (l)arge by the
+shape of the code. Nothing below is promised or ordered beyond the sections; each batch is chosen with the user, under
+§ *How releases are cut*. The small API items deserve a look before 0.13.x freezes the API.
+
+### H.265: the range extensions and what 0.10.x refuses
+
+- **Range extensions (RExt)**, the user's first: 4:2:2 and 4:4:4 chroma, monochrome, 12 bits and more, and their
+  coding tools (cross-component prediction, chroma QP offset lists, transform skip up to 32x32, implicit and
+  explicit RDPCM, extended precision, persistent Rice adaptation, CABAC bypass alignment); the still-picture and
+  intra profiles that use them (l)
+- Screen content coding (SCC): palette, intra block copy, adaptive colour transform (l)
+- Multilayer streams: MV-HEVC, SHVC, 3D-HEVC, beyond their base layer (l)
+
+### AV1
+
+- **Decoder:** All spatial layers of a scalable stream as output (s); The length-delimited stream format (Annex B),
+  read and written (s); Film grain as a choice: off, or its parameters handed over (s); A strict decoding mode, and
+  the audit's open decoding decisions (s); Going on after a damaged picture: resume at the next key frame, or
+  conceal (m); Decoding less on purpose: key frames or reference frames only, chosen tiles, loop filters skipped,
+  hidden frames shown (m); Pictures larger than 16384 samples a side (m).
+- **Encoder:** Temporal motion vectors (s); Skip mode (s); Extended partitions (HORZ_A / _B, VERT_A / _B, HORZ_4,
+  VERT_4) (s); A separate interpolation filter for each direction (the dual filter) (s); Chroma quantizer offsets
+  (s); Still-picture streams (s); What the stream says of its pictures: colour, range, chroma position, render size,
+  HDR metadata (s); Timing in the stream (s); Motion search beyond 64 samples (s); The whole motion vector candidate
+  list (s); Global motion beyond rotation and zoom (s); Whole-sample motion vectors for screen content (s); The loop
+  filters' finer controls (s); A least distance between key frames chosen at scene cuts (s); The remaining frame
+  header switches the encoder never uses (s); Rate control with look-ahead or two passes, a peak rate, frame
+  dropping (m); Probabilities and state carried from picture to picture (a primary reference frame) (m); Transform
+  size and type on inter frames (and on intra block copies) (m); Blocks under 8x8 (m); Several tiles, and pictures
+  past one tile's limit (m); Quantizer matrices (m); Superres, resized references, and a change of picture size
+  within a stream (m); Film grain coded as parameters (m); A level and tier the stream states and keeps (m);
+  Scalable encoding (temporal and spatial layers) (m); Intra-only frames, forward key frames, switch frames (m);
+  Resilience to loss: error-resilient inter frames, gradual intra refresh, several tile groups, redundant headers,
+  references of the caller's choice (m); Motion searched for the prediction it serves (OBMC, both halves of a
+  compound, wedges, each filter) (m); Large-scale tile encoding and tile lists (m); A coding structure with
+  look-ahead: hidden alt-ref pictures, a pyramid, backward references, temporal filtering (l); A quantizer for each
+  block: segmentation, delta-q, delta-lf, adaptive quantization, a caller's region map (l); Tuning for the eye (l).
+- **What a caller is offered:** Metadata OBUs handed to the caller (HDR light levels, mastering display, T.35 /
+  HDR10+, timecode, scalability) (s); Colour description, level and tier through the API (s); What a shown picture
+  is: render size, frame type, presentation time, layer (s); Every shown picture of a buffer (an output queue), and
+  a raw OBU file cut into temporal units (s); The codec configuration record (av1C), the codecs string, and unit
+  payloads fit for MP4 / WebM / AVIF (s); Encoder settings and reports H.264's encoder has (s); One-shot decode
+  calls that give their memory back (s).
+- **Speed:** Encoder speed levels, down to real time (l).
+- **Evidence:** The encoder over many sizes in every format, as H.264's matrix does (s); Allocation failures at the
+  decoder sites the gate does not reach (s); Large pictures and long clips (m); The Argon streams, and the syntax no
+  stream here reaches (the full list) (m).
+
+### H.264
+
+- **Decoder:** Progressive pictures in a stream that allows fields (frame_mbs_only_flag 0, no field or MBAFF picture
+  coded) (s); Monochrome (4:0:0) (s); Redundant coded slices, at least ignored (s); Auxiliary coded pictures (alpha)
+  (s); Pictures more than 16384 samples on a side (s); Decoding less on purpose: key pictures or reference pictures
+  only, the loop filter skipped (s); Bit depths above 8 (High 10, Progressive High 10, High 10 Intra) (m); 4:2:2
+  chroma (High 4:2:2, High 4:2:2 Intra) (m); Baseline's error-resilience tools: slice groups (FMO) and arbitrary
+  slice order (ASO) (m); The Extended profile: SP and SI slices, slice data partitioning (m); Concealment, and
+  carrying on after a damaged or lost unit (m); Random access where there is no IDR picture (recovery point, open
+  GOP, gradual refresh) (m); Film grain from the film grain characteristics SEI message (m); Interlaced: field
+  pictures and picture-adaptive frame/field (PAFF) (l); Interlaced: macroblock-adaptive frame/field coding (MBAFF)
+  (l); 4:4:4 (High 4:4:4 Predictive, High 4:4:4 Intra, CAVLC 4:4:4 Intra), separate colour planes and lossless
+  macroblocks (l); Multiview coding (MVC: Stereo High, Multiview High) (l); Scalable coding (SVC: spatial, quality
+  and temporal layers) (l).
+- **Encoder:** Scene cuts found by the encoder (s); Weighted prediction of P pictures (s); More than eight reference
+  pictures (s); A new size, frame rate or reference count in mid-stream (s); Pictures skipped to hold the bitrate
+  (s); A peak rate of its own for VBR (maximum bitrate and buffer apart from the target) (s); Colour, range, aspect
+  ratio and the display's side data in the stream (s); A mode for screen content (s); A more thorough motion search
+  (s); Parameter sets as the caller wants them: their ids, and whether they are repeated (s); CABAC (m); The 8x8
+  transform and Intra_8x8 (High profile) (m); Trellis quantisation (m); A QP for each macroblock: adaptive
+  quantisation, and the caller's own QP map (m); Long-term references, and recovery from loss without a key frame
+  (m); Several slices a picture: by count, by macroblocks, by bytes (m); Temporal layers and pictures that may be
+  dropped (m); Periodic intra refresh, and key pictures that are not IDR pictures (m); HRD parameters, buffering SEI
+  and filler for a strict CBR stream (m); Scaling matrices, a chroma QP offset, and psychovisual tuning (m); B
+  pictures (l); Lookahead and macroblock-tree rate allocation (l); Spatial layers and simulcast from one input (l);
+  Other formats: 4:2:2, 4:4:4, monochrome, 10 bits, lossless (l); Interlaced encoding (l).
+- **What a caller is offered:** Low-delay output by max_num_reorder_frames (s); What the stream says about its
+  pictures: colour, range, aspect ratio, frame rate, profile and level (s); A caller's timestamp carried through the
+  decoder (s); MP4's framing: length-prefixed units and the avcC record, both ways (s); A whole clip, or one
+  picture, in one call (s); A level or profile asked for by the caller (s); What a picture handed out is: key or
+  not, picture type, QP, reference or not (s); A whole clip or one picture decoded in one call (s); SEI messages
+  through the API (m).
+- **Speed:** Speed settings between fast and full (s).
+- **Evidence:** The base layer of a real MVC or SVC stream decoded in the gate (s); JM's reference decoder built as
+  a judge (s); Random whole-decoder streams, and order count types 1 and 2 with non-reference pictures, in the gate
+  (s); The encoder measured on large pictures, long clips and with the others' tools on (s).
+
+### Both, and the library around them
+
+- **Encoder:** The decisions changed in mid-stream, and an encoder that keeps to a time budget (s); Two-pass rate
+  control (m); Variable frame rate: timestamps in rate control and in the stream (m); A constant-quality mode (as
+  x264's CRF) (m).
+- **What a caller is offered:** A codec instance taken back or started over for another clip (s); IVF read and
+  written as a stream (s); Names for the families' own error codes (s); Input in pieces: bytes as they arrive, cut
+  anywhere (s); What a stream is before decoding it, and being told when it changes (s); Quality and coding
+  statistics from the encoders (PSNR, SSIM, bits by kind) (s); Where in the stream an error lies (s); Other sample
+  layouts in and out: 8-bit planes, NV12 / P010, RGB, Y4M (m); Pictures held without a copy, and the caller's own
+  buffers (m); What the decoder knows of each block: QP, modes, motion vectors, references (m); Callbacks: parts of
+  a picture as they are ready, progress, and a way to stop a call (m).
+- **Speed:** SIMD kernels (l); Threads: tiles, superblock rows, frames, and instances on different threads (l).
+- **Evidence:** Streams from hardware encoders and real devices (s); Other platforms built and tested: aarch64
+  Linux, AGNOS, Windows, macOS (m); The conformance gates in CI (m).
 
 ## Out of scope (for v1.0)
 
