@@ -4,7 +4,9 @@ hand in: HM, the reference decoder (scripts/refs/h265_hm.py builds it in ref/), 
 
 The streams are the 147 of the JCT-VC folder HEVC_v1 (ITU-T H.265.1, version 1), every one in drishti's scope:
 tests/h265/hevc_v1.tsv pins each zip, names the stream in it and the MD5 of its pictures, and says which 0.10.x release
-must decode it (scripts/h265-manifest.py made it, and says what each column is).
+must decode it. And the 170 of the later versions' folders, RExt, SCC, MV-HEVC, SHVC and 3D-HEVC: tests/h265/beyond.tsv
+says of each why drishti refuses it, or that it does not (scripts/h265-manifest.py made both, and says what each column
+is).
 
 SECTIONS:
   hm       every stream: each header element drishti reads (its trace, src/trace.cyr) against HM's own reading: the
@@ -15,9 +17,13 @@ SECTIONS:
            each slice's two lists (8.3.1, 8.3.2, 8.3.4), against a port of those clauses (scripts/refs/h265_refs_ref.py)
            over HM's reading of the headers; and the port against HM's own log: the pictures it decodes, in order, with
            their counts, sub-layers and lists.
+  scope    every stream of the later versions: each slice segment is refused, by the name of the first reason of
+           `refusal` that its SPS and PPS give as ffmpeg reads them, and the names are the table's; or, where the table
+           says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff and refs hold for it, and
+           "nothing" (no picture in the base layer) that none was found.
 What is compared: every VPS, SPS and PPS, every slice segment's header and every picture hash, whole.
 
-A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, each ends MATCHED, REGRESSED or
+A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, scope 170, each ends MATCHED, REGRESSED or
 SKIPPED, and one that could not be judged is REGRESSED. Nothing is scored from an earlier run's files but HM's header
 elements and log, kept under build/h265-hm by the sum of the stream and of the HM that read it.
 
@@ -26,9 +32,9 @@ skipped (no network for a zip, no HM, no ffmpeg). H265_CONF_ALLOW_SKIP=1 accepts
 
 ENVIRONMENT:
   H265_CONF_ONLY      a regex: run only the streams whose name matches
-  H265_CONF_SECTIONS  comma list of hm,ff,refs (default all)
+  H265_CONF_SECTIONS  comma list of hm,ff,refs,scope (default all)
   H265_CONF_JOBS      parallel cases (default: the CPU count)
-  H265_CONF_VECTORS   where the zips are cached (default build/h265-vectors/zips)
+  H265_CONF_VECTORS   where the zips are cached, a directory for each folder (default build/h265-vectors)
   H265_CONF_KEEP=1    keep the work directories (build/h265-conformance/)
 """
 import gzip
@@ -56,14 +62,15 @@ def load(name, *path):
 
 lib = load('conflib', 'scripts', 'conflib.py')
 WORK = os.path.join(ROOT, 'build', 'h265-conformance')
-VDIR = os.environ.get('H265_CONF_VECTORS', os.path.join(ROOT, 'build', 'h265-vectors', 'zips'))
+VDIR = os.environ.get('H265_CONF_VECTORS', os.path.join(ROOT, 'build', 'h265-vectors'))
 PROG = os.path.join(ROOT, 'build', 'drishti-h265-conformance')
 HM = os.path.join(ROOT, 'ref', 'hm', 'bin', 'TAppDecoderAnalyserStatic')
 HM_PLAIN = os.path.join(ROOT, 'ref', 'hm', 'bin', 'TAppDecoderStatic')
 HM_KEPT = os.path.join(ROOT, 'build', 'h265-hm')
 MANIFEST = os.path.join(ROOT, 'tests', 'h265', 'hevc_v1.tsv')
-URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/%s.zip'
-CASES = {'hm': 147, 'ff': 147, 'refs': 147}
+BEYOND = os.path.join(ROOT, 'tests', 'h265', 'beyond.tsv')
+URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/%s/%s.zip'
+CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'scope': 170}
 TIMEOUT = 600   # seconds a program may take over one stream
 
 # HM's and ffmpeg's names for what the standard calls otherwise
@@ -71,6 +78,7 @@ OTHER_NAMES = {
     'strong_intra_smoothing_enable_flag': 'strong_intra_smoothing_enabled_flag',
     'pcm_loop_filter_disable_flag': 'pcm_loop_filter_disabled_flag',
     'scaling_list_delta_coeff': 'scaling_list_delta_coef',
+    'general_reserved_zero_bit': 'general_inbld_flag',   # (its name where the profile has no layers)
     'chroma_offset_l0': 'delta_chroma_offset_l0',
     'chroma_offset_l1': 'delta_chroma_offset_l1',
 }
@@ -94,27 +102,44 @@ def kind(t):
 # the same units with the VPSs first, then the SPSs, then the PPSs, and drishti's are compared in that order
 FF_SORTED = {'RPS_C_ericsson_5', 'VPSSPSPPS_A_MainConcept_1'}
 ORDER = {'VPS': 0, 'SPS': 1, 'PPS': 2}
+# What ffmpeg does not read, and HM alone judges: the streams whose SPSs have an sps_3d_extension( ), the one whose SPS
+# has more pictures to reorder than its buffer holds, against 7.4.3.2.1, and the one of whose pps_multilayer_extension( )
+# it stops at a value
+FF_NOT = {'3D-HEVC', 'ADAPTRES_A_ERICSSON_1', 'SIM_B_IDCC_1'}
 # The stream whose unequal bit depths ffmpeg refuses: it reads its first parameter sets, and nothing behind them
 FF_SETS_ONLY = {'TSUNEQBD_A_MAIN10_Technicolor_2'}
 
 
 class Vector:
+    folder, size = 'HEVC_v1', 0
+
     def __init__(self, line):
         self.name, self.sha256, self.member, self.md5, size, since = line.rstrip('\n').split('\t')
-        self.bytes, self.since = int(size), int(since)
+        self.size, self.since = int(size), int(since)
 
     def stream(self):
         """(the byte stream, None) or (None, why not)"""
-        path, why = lib.fetch(VDIR, self.name + '.zip', self.sha256, URL % self.name)
+        path, why = lib.fetch(os.path.join(VDIR, self.folder), self.name + '.zip', self.sha256, URL % (self.folder, self.name))
         if path is None:
             return None, why
         with zipfile.ZipFile(path) as z:
             return z.read(self.member), None
 
 
-def manifest():
-    with open(MANIFEST) as f:
-        return [Vector(x) for x in f if not x.startswith('#')]
+LAYERED = ('MV-HEVC', 'SHVC', '3D-HEVC')
+
+
+class Beyond(Vector):
+    """a stream of a later version: `expect` is "decodes", "nothing" (no picture in its base layer), or the reasons its
+    slices are refused for, in a row"""
+
+    def __init__(self, line):
+        self.folder, self.name, self.sha256, self.member, self.expect = line.rstrip('\n').split('\t')
+
+
+def manifest(path=MANIFEST, row=Vector):
+    with open(path) as f:
+        return [row(x) for x in f if not x.startswith('#')]
 
 
 def joined(unit):
@@ -186,7 +211,7 @@ def hm_units(v, stream):
             if line == 'n\n':
                 out.append([])
                 continue
-            name, n, value = line.split()
+            name, n, value = line.rsplit(None, 2)   # (some of its names have spaces)
             name = name.split('[')[0]
             out[-1].append((OTHER_NAMES.get(name, name), int(n), int(value)))
     return out, None
@@ -229,7 +254,7 @@ def refs_case(v, stream, mine, theirs):
     log, n = [], 0
     for k, u in enumerate(raw_units(stream)):
         t, tid = (u[0] >> 1) & 63, (u[1] & 7) - 1
-        if (u[0] & 1) << 5 | u[1] >> 3:   # nuh_layer_id
+        if layer(u):
             continue
         e = []
         if kind(t) in ('SPS', 'PPS', 'slice'):
@@ -246,12 +271,17 @@ def refs_case(v, stream, mine, theirs):
                 log[-1] = log[-1][:2] + (w[3:w.index('l1')], w[w.index('l1') + 1:])
         if not port.drop and slices.I in [value for _, name, value in e if name == 'slice_type']:
             log[-1] = log[-1][:2] + ([], [])   # (HM's log has the lists of a picture's last slice)
-    hm, why = hm_log(v, stream)
+    hm, why = hm_log(v, judged(v, stream))
     if hm is None:
         return why, 0
     if hm != log:
         return 'picture %s' % first_difference(hm, log).replace('element ', '').replace('drishti', 'the port'), 0
     return None, n + len(log)
+
+
+def layer(u):
+    """nuh_layer_id"""
+    return (u[0] & 1) << 5 | u[1] >> 3
 
 
 def raw_units(stream):
@@ -343,7 +373,7 @@ def sets_first(stream):
 
 def ours(v, stream, sec):
     """drishti's reading: (a list of (NAL unit type, elements as (position, name, value), error or None, its lines on
-    reference pictures), None), or (None, why not); the stream lies at .../build/h265-input.265 of the case's directory"""
+    reference pictures, nuh_layer_id), None), or (None, why not); the stream lies at .../build/h265-input.265 of the case's directory"""
     wd = os.path.join(WORK, sec + '-' + v.name)
     shutil.rmtree(wd, ignore_errors=True)
     os.makedirs(os.path.join(wd, 'build'))
@@ -358,7 +388,7 @@ def ours(v, stream, sec):
     with open(os.path.join(wd, 'build', 'h265-trace.txt')) as f:
         for line in f:
             if line.startswith('# nal '):
-                out.append([int(line.split()[3]), [], None, []])
+                out.append([int(line.split()[3]), [], None, [], int(line.split()[4])])
             elif line.startswith('# error '):
                 out[-1][2] = int(line.split()[2])
             elif line.startswith('#'):
@@ -377,6 +407,8 @@ def first_difference(a, b):
 
 
 def case(v, sec):
+    if sec == 'scope':
+        return scope_case(v)
     stream, why = v.stream()
     if stream is None:
         return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
@@ -387,7 +419,7 @@ def case(v, sec):
     if failed:
         return (sec, v.name, 'REGRESSED', 'unit %d (type %d) does not parse: error %d' % failed[0])
     if sec == 'refs':
-        theirs, why = hm_units(v, stream)
+        theirs, why = hm_units(v, judged(v, stream))
         if theirs is not None:
             theirs = [u for u in hm_kinds(theirs) if u[0] in ('SPS', 'PPS', 'slice')]
             why, n = refs_case(v, stream, mine, theirs)
@@ -397,8 +429,10 @@ def case(v, sec):
             return (sec, v.name, 'REGRESSED', 'cannot judge: no picture')
         return done(sec, v, '%d lines' % n)
     mine = [(kind(u[0]), u[1]) for u in mine if kind(u[0]) and u[1]]
+    if v.folder in LAYERED:
+        mine = [u for u in mine if u[0] != 'VPS']
     if sec == 'hm':
-        theirs, why = hm_units(v, stream)
+        theirs, why = hm_units(v, judged(v, stream))
         if theirs is None:
             return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
         theirs = hm_kinds(theirs)
@@ -411,12 +445,20 @@ def case(v, sec):
             mine.sort(key=lambda u: ORDER.get(u[0], 3))
         if v.name in FF_SETS_ONLY:
             mine = [u for u in mine if u[0] in ORDER]
+        elif v.folder in LAYERED:
+            with open(path, 'wb') as f:
+                f.write(judged(v, stream))
         theirs = ff_units(path)
         if theirs is None:
             return (sec, v.name, 'SKIPPED', 'no ffmpeg')
         theirs = [(t, compared(t, positioned(u), 1)) for t, u in theirs]
+        if v.folder in LAYERED:   # (what sps_multilayer_extension( ) and pps_multilayer_extension( ) say is for layers)
+            theirs = [(t, to_extensions(u)) for t, u in theirs]
         theirs = [(t, u) for t, u in theirs if u]
         pairs = [(t, u, m[1], m[0]) for (t, u), m in zip(theirs, mine)]
+    if v.folder in LAYERED:   # (each has VPSs of its own: judged( ))
+        theirs = [u for u in theirs if u[0] != 'VPS']
+        pairs = [(t, u, m[1] if sec == 'ff' else measured(m[1], u), m[0]) for (t, u), m in zip(theirs, mine)]
     if len(theirs) != len(mine):
         return (sec, v.name, 'REGRESSED', '%d units, drishti %d' % (len(theirs), len(mine)))
     if not pairs:
@@ -429,6 +471,162 @@ def case(v, sec):
     return done(sec, v, '%d units, %d elements' % (len(pairs), n))
 
 
+RANGE_TOOLS = {
+    'SPS': ('transform_skip_rotation_enabled_flag', 'transform_skip_context_enabled_flag', 'implicit_rdpcm_enabled_flag',
+            'explicit_rdpcm_enabled_flag', 'extended_precision_processing_flag', 'intra_smoothing_disabled_flag',
+            'high_precision_offsets_enabled_flag', 'persistent_rice_adaptation_enabled_flag',
+            'cabac_bypass_alignment_enabled_flag'),
+    'PPS': ('log2_max_transform_skip_block_size_minus2', 'cross_component_prediction_enabled_flag',
+            'chroma_qp_offset_list_enabled_flag', 'log2_sao_offset_scale_luma', 'log2_sao_offset_scale_chroma')}
+
+
+def refusal(sps, pps):
+    """why a picture under these sets is outside Main, Main Still Picture and Main 10, None when it is not"""
+    if sps.get('sps_scc_extension_flag') or pps.get('pps_scc_extension_flag'):
+        return 'screen-content'
+    if sps.get('chroma_format_idc') != 1:
+        return 'chroma-format'
+    if max(sps.get('bit_depth_luma_minus8'), sps.get('bit_depth_chroma_minus8')) > 2:
+        return 'bit-depth'
+    if any(sps.get(x) for x in RANGE_TOOLS['SPS']) or any(pps.get(x) for x in RANGE_TOOLS['PPS']):
+        return 'range-extension'
+    return None
+
+
+def slice_pps(u):
+    """(first_slice_segment_in_pic_flag, slice_pic_parameter_set_id) of a slice segment's unit (7.3.6.1)"""
+    b = ''.join('%08d' % int(bin(x)[2:]) for x in u[2:10])
+    at = 2 if 16 <= (u[0] >> 1) & 63 < 24 else 1
+    zeros = b.index('1', at) - at
+    return b[0] == '1', int(b[at + zeros:at + 2 * zeros + 1], 2) - 1
+
+
+# a VPS of one layer and seven sub-layers, but for its id (Main; vps_extension_flag 0)
+PLAIN_VPS = bytes.fromhex('0c0cffff016000000300900000030000030078000015c090')
+
+
+def judged(v, stream):
+    """the stream as the judges are given it: of one with layers above the base the units of the base layer, whose
+    pictures are all a decoder of version 1 decodes (7.4.2.2), and a plain VPS for each, for HM and ffmpeg both stop at
+    extensions of the VPS they have no use for"""
+    if v.folder not in LAYERED:
+        return stream
+    out = []
+    for u in raw_units(stream):
+        if not layer(u):
+            if (u[0] >> 1) & 63 == 32:
+                u = u[:2] + bytes([(u[2] & 0xF0) | PLAIN_VPS[0]]) + PLAIN_VPS[1:]
+            out.append(b'\0\0\0\1' + u)
+    return b''.join(out)
+
+
+def sets_read(raw, path):
+    """{unit: its elements} of the SPSs and PPSs among raw's (kind, unit), as ffmpeg reads them from the file `path`, made
+    of these units; {} when it does not read each of them; None without ffmpeg"""
+    with open(path, 'wb') as f:
+        f.write(b''.join(b'\0\0\0\1' + u for _, u in raw))
+    read = ff_units(path)
+    if read is None:
+        return None
+    unit = sys.modules['h265_slice_ref'].Unit
+    read = [(k, unit([(p, name, value) for p, name, _, value in e])) for k, e in read if k in ('SPS', 'PPS')]
+    sets = [(k, u) for k, u in raw if k in ('SPS', 'PPS')]
+    if [k for k, _ in read] != [k for k, _ in sets]:
+        return {}
+    return {u: x for (_, u), (_, x) in zip(sets, read)}
+
+
+def sets_ff(stream, path):
+    """{unit: its elements} of a stream's SPSs and PPSs as ffmpeg reads them; None without ffmpeg, {} where it does not
+    read them all. Of a stream whose depth it does not decode it reads the sets before the first slice and no more: it
+    is given each stretch from sets to slices on its own then"""
+    raw = [(kind((u[0] >> 1) & 63), u) for u in raw_units(stream)]
+    read = sets_read(raw, path)
+    if read is None or read:
+        return read
+    at, lead = 0, []
+    for i in range(1, len(raw) + 1):
+        if i == len(raw) or (raw[i][0] in ORDER and raw[i - 1][0] not in ORDER):
+            now = raw[at:i]
+            if any(k == 'SPS' for k, _ in now):
+                lead = [x for x in now if x[0] in ('VPS', 'SPS')]
+            else:   # (PPSs of an SPS before)
+                now = lead + now
+            part = sets_read(now, path)
+            if not part and any(k in ('SPS', 'PPS') for k, _ in now):
+                return {}
+            read.update(part)
+            at = i
+    return read
+
+
+def sets_hm(v, stream):
+    """the same as HM reads them; {} where it does not"""
+    read, _ = hm_units(v, stream)
+    unit = sys.modules['h265_slice_ref'].Unit
+    read = [(k, unit([(0, name, value) for name, _, value in e])) for k, e in hm_kinds(read or []) if k in ('SPS', 'PPS')]
+    raw = [(kind((u[0] >> 1) & 63), u) for u in raw_units(stream)]
+    raw = [(k, u) for k, u in raw if k in ('SPS', 'PPS')]
+    if [k for k, _ in read] != [k for k, _ in raw]:
+        return {}
+    return {u: x for (_, u), (_, x) in zip(raw, read)}
+
+
+def refusals(stream, known):
+    """[(NAL unit type, why it is refused or None)] of each slice segment, `known` the reading of its SPSs and PPSs"""
+    raw = [(kind((u[0] >> 1) & 63), u) for u in raw_units(stream)]
+    out, spss, ppss, why = [], {}, {}, None
+    for k, u in raw:
+        if k == 'SPS':
+            spss[known[u].get('sps_seq_parameter_set_id')] = known[u]
+        elif k == 'PPS':
+            ppss[known[u].get('pps_pic_parameter_set_id')] = known[u]
+        elif k == 'slice':
+            first, pps = slice_pps(u)
+            if first:
+                pps = ppss[pps]
+                why = refusal(spss[pps.get('pps_seq_parameter_set_id')], pps)
+            out.append(((u[0] >> 1) & 63, why))
+    return out
+
+
+def scope_case(v):
+    if v.expect == 'decodes':
+        for sec in ('hm', 'refs') if FF_NOT & {v.name, v.folder} else ('hm', 'ff', 'refs'):
+            r = case(v, sec)
+            if r[2] != 'MATCHED':
+                return ('scope', v.name, r[2], '%s: %s' % (sec, r[3]))
+        return done('scope', v, 'decodes: ' + r[3])
+    stream, why = v.stream()
+    if stream is None:
+        return ('scope', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+    mine, why = ours(v, stream, 'scope')
+    if mine is None:
+        return ('scope', v.name, 'REGRESSED', why)
+    if v.expect == 'nothing':
+        odd = [u[0] for u in mine if u[2] is not None or (kind(u[0]) == 'slice' and not u[4])]
+        if odd or any(kind((u[0] >> 1) & 63) == 'slice' for u in raw_units(judged(v, stream))):
+            return ('scope', v.name, 'REGRESSED', 'units of the base layer: types %s' % odd)
+        return done('scope', v, 'no picture in the base layer')
+    known = sets_ff(judged(v, stream), os.path.join(WORK, 'scope-' + v.name, 'build', 'h265-input.265'))
+    if known is None:
+        return ('scope', v.name, 'SKIPPED', 'no ffmpeg')
+    if not known:
+        return ('scope', v.name, 'REGRESSED', 'cannot judge: ffmpeg does not read its parameter sets')
+    theirs = refusals(judged(v, stream), known)
+    failed = [(k, u[0], u[2]) for k, u in enumerate(mine) if u[2] is not None and kind(u[0]) != 'slice']
+    if failed:
+        return ('scope', v.name, 'REGRESSED', 'unit %d (type %d) does not parse: error %d' % failed[0])
+    said = [(u[0], u[3][0][len('# refused '):] if u[2] == 7 and len(u[3]) == 1 else None) for u in mine if kind(u[0]) == 'slice'
+            and not u[4]]
+    if not said or said != theirs:
+        return ('scope', v.name, 'REGRESSED', first_difference(theirs, said))
+    reasons = ' '.join(dict.fromkeys(str(w) for _, w in said))
+    if reasons != v.expect:
+        return ('scope', v.name, 'REGRESSED', 'refused for %s, the table says %s' % (reasons, v.expect))
+    return done('scope', v, '%d segments refused: %s' % (len(said), reasons))
+
+
 def done(sec, v, what):
     if os.environ.get('H265_CONF_KEEP') != '1':
         shutil.rmtree(os.path.join(WORK, sec + '-' + v.name), ignore_errors=True)
@@ -438,6 +636,12 @@ def done(sec, v, what):
 def compared(t, unit, at=0):
     """what of a unit of kind t is compared; an element's name stands at `at`"""
     return [e for e in unit if (e[at] in HASHES if t == 'SEI' else e[at] not in DROPPED)]
+
+
+def to_extensions(unit):
+    """a parameter set's elements (position, name, value) up to its extension flags"""
+    i = next((i for i, e in enumerate(unit) if re.match(r'[sp]ps_extension_4bits$', e[1])), len(unit))
+    return unit[:i + 1]
 
 
 def measured(unit, theirs):
@@ -482,8 +686,9 @@ def main():
     load('h265_slice_ref', 'scripts', 'refs', 'h265_slice_ref.py')
     load('h265_refs_ref', 'scripts', 'refs', 'h265_refs_ref.py')
     vectors = [v for v in manifest() if re.search(only, v.name)]
-    vectors.sort(key=lambda v: -v.bytes)   # the longest first: the last to end is then a short one
-    jobs = [(case, (v, s)) for s in CASES if s in sections for v in vectors]
+    vectors.sort(key=lambda v: -v.size)   # the longest first: the last to end is then a short one
+    beyond = [v for v in manifest(BEYOND, Beyond) if re.search(only, v.name)]
+    jobs = [(case, (v, s)) for s in CASES if s in sections for v in (beyond if s == 'scope' else vectors)]
     results = lib.run(jobs, int(os.environ.get('H265_CONF_JOBS', str(os.cpu_count() or 4))))
     partial = None
     if set(sections) != set(CASES):

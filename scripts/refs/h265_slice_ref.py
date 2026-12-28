@@ -7,6 +7,8 @@ pictures (7-52), NumPicTotalCurr (7-57), SliceQpY (7-54), MaxNumMergeCand (7-53)
 what is inferred for an element that is not sent (7.4.7.1). Nothing here comes from drishti's sources.
 
   h265_slice_ref.py real    the tables of test_real_slices( )
+  h265_slice_ref.py seeds   the first units of twelve streams, each slice cut a few bytes behind its header: the seeds of
+                            H.265's streams in tests/families.fcyr
 """
 import importlib.util
 import multiprocessing
@@ -267,8 +269,48 @@ def real():
     print('%d slices' % len(out), file=sys.stderr)
 
 
+# streams that between them have every unit type, dependent slices, entry points, uneven tiles, long-term pictures, weights, lists,
+# leading pictures, an end of sequence, HRD parameters and scaling lists: their first so many units
+SEEDS = {'NUT_A_ericsson_5': 30, 'RAP_B_Bossen_2': 24, 'ENTP_A_QUALCOMM_1': 12, 'LTRPSPS_A_Qualcomm_1': 20, 'WP_B_Toshiba_3': 14,
+         'PPS_A_qualcomm_7': 14, 'RPS_E_qualcomm_5': 20, 'HRD_A_Fujitsu_3': 14, 'DSLICE_A_HHI_5': 10, 'CAINIT_A_SHARP_4': 12, 'TILES_B_Cisco_1': 10, 'RPS_D_ericsson_6': 24}
+
+
+def seeds():
+    os.makedirs(gate.WORK, exist_ok=True)
+    for v in gate.manifest():
+        if v.name not in SEEDS:
+            continue
+        stream, why = v.stream()
+        if stream is None:
+            raise SystemExit(why)
+        path = os.path.join(gate.WORK, 'seeds-' + v.name)
+        with open(path, 'wb') as f:
+            f.write(stream)
+        heads = iter([e for k, e in gate.ff_units(path) if k == 'slice'])
+        os.remove(path)
+        out = b''
+        for u in gate.raw_units(stream)[:SEEDS[v.name]]:
+            if gate.kind((u[0] >> 1) & 63) == 'slice':
+                one = [e for e in next(heads) if e[1] == 'alignment_bit_equal_to_one'][-1][0]
+                want, zeros, i = (one + 8) // 8 + 3, 0, 0   # bytes, the prevention bytes not counted
+                while want and i < len(u):
+                    escape = zeros >= 2 and u[i] == 3
+                    zeros = zeros + 1 if u[i] == 0 else 0
+                    want -= not escape
+                    i += 1
+                u = u[:i] + b'\x80'
+            out += b'\0\0\1' + u
+        print('    # %s: its first %d units' % (v.name, SEEDS[v.name]))
+        h = out.hex()
+        for i in range(0, len(h), 96):
+            print('    fam_hex_part("%s");' % h[i:i + 96])
+        print('    fam_hex_done(FAM_H265_AB);')
+
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['real']:
         real()
+    elif sys.argv[1:] == ['seeds']:
+        seeds()
     else:
         raise SystemExit(__doc__)

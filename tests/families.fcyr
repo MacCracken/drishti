@@ -567,8 +567,145 @@ fn fam_h265_nal(buf, len): i64 {
     fam_check((rl >= 0) && (rl <= (len - 2)), "h265 RBSP no longer than its payload");
     return fam_mix(fam_mix_bytes(x, rb, rl), fam_h265_ps(rb, rl));
 }
+var Fam_H265Slices = 0;    # slice segment headers that parsed
+var Fam_H265Refused = 0;
+var Fam_H265Pics = 0;      # pictures begun and not dropped
+var Fam_H265Hashes = 0;
+# What must hold of a slice segment header that parsed, whatever the bytes were: every number a decoder will index or
+# loop by is inside what it goes over.
+fn fam_h265_header(sh, a, rl): i64 {
+    var ctbs = load64(a + H265ACT_W) * load64(a + H265ACT_H);
+    var ok = (load64(sh + H265SH_ADDR) >= 0) && (load64(sh + H265SH_ADDR) < ctbs);
+    ok = ok && (load64(sh + H265SH_SLICE_ADDR) >= 0) && (load64(sh + H265SH_SLICE_ADDR) < ctbs);
+    ok = ok && (load64(sh + H265SH_DATA) > 0) && (load64(sh + H265SH_DATA) <= rl);
+    var qp = load64(sh + H265SH_QP);
+    ok = ok && (qp <= 51) && (qp >= (0 - ((load64(a + H265ACT_SPS + H265SPS_DEPTH_Y) - 8) * 6)));
+    fam_check(ok, "an h265 slice segment inside its picture, its unit and the QPs");
+    var refs = load64(sh + H265SH_RPS + H265RPS_NEG) + load64(sh + H265SH_RPS + H265RPS_POS);
+    refs = refs + load64(sh + H265SH_NUM_LT);
+    var total = load64(sh + H265SH_TOTAL);
+    ok = (refs <= 15) && (total <= refs);
+    var x = 0;
+    while (x < 2) {
+        var n = load64(sh + H265SH_REFS0 + (x * 8));
+        ok = ok && (n >= 0) && (n <= 15) && ((n == 0) || (total > 0));
+        var i = 0;
+        while ((i < n) && (load64(sh + H265SH_MOD0 + (x * 8)) != 0)) {
+            ok = ok && (load8(sh + H265SH_LIST + (x * 16) + i) < total);
+            i = i + 1;
+        }
+        x = x + 1;
+    }
+    var inter = load64(sh + H265SH_TYPE) != H265_SLICE_I;
+    ok = ok && (inter == (load64(sh + H265SH_REFS0) > 0)) && ((load64(sh + H265SH_MERGE) > 0) == inter);
+    ok = ok && (load64(sh + H265SH_MERGE) <= 5);
+    var col = load64(sh + H265SH_REFS0);
+    if (load64(sh + H265SH_COL_L0) == 0) { col = load64(sh + H265SH_REFS1); }
+    ok = ok && ((inter == 0) || ((load64(sh + H265SH_COL_REF) >= 0) && (load64(sh + H265SH_COL_REF) < col)));
+    fam_check(ok, "an h265 slice's references inside their sets and lists");
+    var c = 0;
+    ok = (load16(a + H265ACT_COL_BD) == 0) && (load16(a + H265ACT_ROW_BD) == 0);
+    while (c < load64(a + H265ACT_COLS)) {
+        ok = ok && (load16(a + H265ACT_COL_BD + (c * 2)) < load16(a + H265ACT_COL_BD + (c * 2) + 2));
+        c = c + 1;
+    }
+    ok = ok && (load16(a + H265ACT_COL_BD + (c * 2)) == load64(a + H265ACT_W));
+    c = 0;
+    while (c < load64(a + H265ACT_ROWS)) {
+        ok = ok && (load16(a + H265ACT_ROW_BD + (c * 2)) < load16(a + H265ACT_ROW_BD + (c * 2) + 2));
+        c = c + 1;
+    }
+    ok = ok && (load16(a + H265ACT_ROW_BD + (c * 2)) == load64(a + H265ACT_H));
+    fam_check(ok, "h265 tiles that part the picture");
+    return fam_mix_bytes(qp, sh, H265SH_SIZE);
+}
+# What must hold of the picture buffer behind a slice's lists: no list names a free slot or a picture of the current
+# one's order count
+fn fam_h265_refs(d, sh): i64 {
+    var cur = load64(h265_dpb_pic(d, load64(d + H265DPB_CUR)) + H265PIC_POC);
+    var ok = (cur >= (0 - 2147483648)) && (cur <= 2147483647);
+    var x = 0;
+    while (x < 2) {
+        var i = 0;
+        while (i < load64(sh + H265SH_REFS0 + (x * 8))) {
+            var s = load64(d + H265DPB_LIST0 + (x * 128) + (i * 8));
+            if (s != H265DPB_NO_PICTURE) {
+                ok = ok && (s >= 0) && (s < H265DPB_SLOTS);
+                ok = ok && (load64(h265_dpb_pic(d, s) + H265PIC_MARK) != H265_MARK_NONE);
+                ok = ok && (load64(h265_dpb_pic(d, s) + H265PIC_POC) != cur);
+            }
+            i = i + 1;
+        }
+        x = x + 1;
+    }
+    fam_check(ok, "h265 lists of pictures that are there");
+    return fam_mix_bytes(7, d, H265DPB_SIZE);
+}
+# One unit of a stream as a decoder takes it: the parameter sets into the store, a slice under them, its picture into
+# the buffer, a picture's hash. c: the store, the H265Act, the buffer, two H265Sh, an H265Hash, and the segment before.
+fn fam_h265_unit(c, nal, sz): i64 {
+    var t = 0;
+    var ly = 0;
+    var tid = 0;
+    if ((h265_nal_hdr_parse(nal, sz, &t, &ly, &tid) != DR_OK) || (ly != 0)) { return 1; }
+    var rb = 0;
+    var rl = 0;
+    if (dr_rbsp_extract(nal + 2, sz - 2, &rb, &rl) != DR_OK) { return 2; }
+    var st = load64(c);
+    var a = load64(c + 8);
+    var d = load64(c + 16);
+    if (t == H265_NAL_SPS_NUT) { return h265_ps_store_add_sps(st, rb, rl); }
+    if (t == H265_NAL_PPS_NUT) { return h265_ps_store_add_pps(st, rb, rl); }
+    if ((t == H265_NAL_EOS_NUT) || (t == H265_NAL_EOB_NUT)) { return h265_dpb_end_of_sequence(d); }
+    if (t == H265_NAL_SUFFIX_SEI_NUT) {
+        var h = load64(c + 40);
+        var hc = h265_sei_hash(rb, rl, h);
+        fam_check((hc == DR_OK) || (hc == DR_ERR_TRUNCATED), "h265 SEI refusal is a documented code");
+        if (load64(h + H265HASH_TYPE) == H265_HASH_NONE) { return hc; }
+        Fam_H265Hashes = Fam_H265Hashes + 1;
+        fam_check((hc == DR_OK) && (load64(h + H265HASH_TYPE) <= H265_HASH_CHECKSUM), "an h265 hash is whole");
+        return fam_mix(hc, load64(h + H265HASH_VALUE));
+    }
+    if (h265_nal_is_slice(t) == 0) { return 3; }
+    var prev = load64(c + 48);
+    var sh = load64(c + 24);
+    if (sh == prev) { sh = load64(c + 32); }
+    var rc = h265_sh_parse(rb, rl, t, tid, st, a, prev, sh);
+    store64(c + 48, 0);
+    if (rc != DR_OK) {
+        fam_check((rc == DR_ERR_TRUNCATED) || (rc == DR_ERR_BAD_VLC) || (rc == H265_ERR_BAD_SLICE)
+          || (rc == H265_ERR_BAD_PPS) || (rc == H265_ERR_MISSING_PS) || (rc == DR_ERR_UNSUPPORTED),
+          "h265 slice refusal is a documented code");
+        fam_check((rc != DR_ERR_UNSUPPORTED) || (load64(a + H265ACT_REFUSAL) != H265_REFUSE_NONE),
+          "h265 refusal has a name");
+        Fam_H265Refused = Fam_H265Refused + (rc == DR_ERR_UNSUPPORTED);
+        return rc;
+    }
+    Fam_H265Slices = Fam_H265Slices + 1;
+    var x = fam_h265_header(sh, a, rl);
+    if (load64(sh + H265SH_FIRST) != 0) {
+        rc = h265_dpb_begin(d, a, sh);
+        fam_check((rc == DR_OK) || (rc == H265_ERR_BAD_SLICE), "h265 picture refusal is a documented code");
+        if (rc != DR_OK) { return rc; }
+        Fam_H265Pics = Fam_H265Pics + (load64(d + H265DPB_DROPPED) == 0);
+    }
+    if (load64(d + H265DPB_DROPPED) == 0) {
+        h265_dpb_lists(d, sh);
+        x = fam_mix(x, fam_h265_refs(d, sh));
+    }
+    store64(c + 48, sh);
+    return x;
+}
 fn fam_h265_ab(buf, len): i64 {
     var s = dr_annexb_init(buf, len);
+    var c = dr_alloc(56);   # (7 i64)
+    store64(c, h265_ps_store_new());
+    store64(c + 8, h265_act_new());
+    store64(c + 16, h265_dpb_new());
+    store64(c + 24, dr_alloc(H265SH_SIZE));
+    store64(c + 32, dr_alloc(H265SH_SIZE));
+    store64(c + 40, dr_alloc(H265HASH_SIZE));
+    store64(c + 48, 0);
     var x = 9;
     var calls = 0;
     var nal = 0;
@@ -580,6 +717,7 @@ fn fam_h265_ab(buf, len): i64 {
             fam_check((nal >= buf) && (sz >= 0) && ((nal + sz) <= (buf + len)), "h265 NAL span inside the buffer");
             x = fam_mix(fam_mix(x, nal - buf), sz);
             if (calls <= 4) { x = fam_mix(x, fam_h265_nal(nal, sz)); }
+            x = fam_mix(x, fam_h265_unit(c, nal, sz));
         } else {
             if (rc == DR_ANNEXB_END) {
                 fam_check(dr_annexb_next(s, &nal, &sz) == DR_ANNEXB_END, "h265 end of stream is repeatable");
@@ -1124,8 +1262,164 @@ fn test_families_fuzz() {
     fam_hex_part("7d5037db717e273fabbc86359f9d46fc809334c0cbfa2dcb47278657e974fd93de93c416ccb7d7bee370b520ea2e16b9");
     fam_hex_part("546823c67e5450300a466e");
     fam_hex_done(FAM_H264_AB);
+    # 0.10.0: the first units of twelve H.265 conformance streams, each slice cut behind its header
+    # (scripts/refs/h265_slice_ref.py seeds)
+    var h265_first = Fam_NSeed;
+    # CAINIT_A_SHARP_4: its first 12 units
+    fam_hex_part("00000140010c01ffff0160000003000003000003000003005a9490240000014201010160000003000003000003000003");
+    fam_hex_part("005aa0068201e1fe59499246d861622aa4c4c32fb3ebcdf967d7851189cbb20000014401c1255811200000012601af19");
+    fam_hex_part("80a25a21800000015001843100d35a7af2853def8d0e673d128c36bbb2678130b73c0bd6dcef1ce7276c259cbd9e4c8e");
+    fam_hex_part("80a3fe165a6b78ccfb63224538800000010201e118fe8ec053fe44800000015001843100872a2270d42bc8aa4606ca07");
+    fam_hex_part("04f13e671147d9aff3783ac08c5bdf306865456680530cdab1b414c4b5f8b06e293c7ee6800000010201e099c3086036");
+    fam_hex_part("ab0a80000001500184310021907fb04c32b97115a772cd86b1b216a48350579a6c488b9932c58dc4f94f6b7bf71d4fd7");
+    fam_hex_part("b756bb5f7bf6d94cc57bf1800000010201e05a830960d817078000000150018431001f806a2ab293f1997092688bbb34");
+    fam_hex_part("81bc5036d714b98f3a0aadff7e19aa7bb3ea7d1c695029906018bce807c38bff8d52800000010001e033830a60c27271");
+    fam_hex_part("80");
+    fam_hex_done(FAM_H265_AB);
+    # DSLICE_A_HHI_5: its first 10 units
+    fam_hex_part("00000140010c01ffff016000000300000300000300000300789490240000014201010160000003000003000003000003");
+    fam_hex_part("0078a003c08010e7f96526491b618588aa93130cbecfaf37e59f5e1446272ec80000014401e1a55811200000012601af");
+    fam_hex_part("1980a4491180000001260130f4640e1580000001260131e473d2af80000001260132d4def78c80000001260133c472bc");
+    fam_hex_part("6a80000001260134b4d5377c80000001260125a3c660f01a5680");
+    fam_hex_done(FAM_H265_AB);
+    # ENTP_A_QUALCOMM_1: its first 12 units
+    fam_hex_part("00000140010c01ffff0160000003000003000003000003007bf024000001420101016000000300000300000300000300");
+    fam_hex_part("7ba003c08010e7f97e491b67b6400000014401c190958497120000012601af192040fc8cef72ad5243aeb18000000150");
+    fam_hex_part("01843100ea26d532556e6b71b369b41def35af93295a5552a8152035a1cae2405a6902511d81ff340ac8a37d75f7782c");
+    fam_hex_part("a140cae3800000010201d80dc648103ed73c4daa4d806aec2f800000015001843100b6ddeb5d0e95dbe818e36489f986");
+    fam_hex_part("8824b476f28b239b7a640abed22c5c16b643819f87cef68c8b3043a792b0fac045fc800000010201d815c648103f143b");
+    fam_hex_part("8fa97680801dcb800000015001843100139d5e67c5c3d6465cc7992c4237b78f83d4cc10e0d48d7b53724b5a2f39b3b5");
+    fam_hex_part("204fe008184c4206cb95850db0dfc049800000010201d81dc648103f083beda9b38073cdcb8000000150018431007b39");
+    fam_hex_part("0a483baf24c9990d1081a311d48920b4daf91b0a36ad69511517a1d72e74516253f34ffd49c5b0154d89efcf50e68000");
+    fam_hex_part("00010201d825c648103ed43c37a8da80801dcb80");
+    fam_hex_done(FAM_H265_AB);
+    # HRD_A_Fujitsu_3: its first 14 units
+    fam_hex_part("00000140010c01ffff0160000003000003000003000003003f9702400000014201010160000003000003000003000003");
+    fam_hex_part("003fa00d080f1fe5979246d871792493f9e7f3cbffffff3f9fcfcfe778001f80041eb000cdfe603d88f62333ca5e0092");
+    fam_hex_part("402be014d0049300492015f00a680249900000014401c19097c0890000014e01810103800000014e01001180afc8afc8");
+    fam_hex_part("a8aea8aeafc8afc8a8aea8ae800000014e010108000003001040080583800000014e010601d0800000012601af26996a");
+    fam_hex_part("5c8000000126012779308c98038000000126012e793091789f8000000126013579308d6ffd800000015001840d0200c0");
+    fam_hex_part("e69b0025fc1b00350738800000014e010108000003001107884330800000010201e034fe4660f00b9c80");
+    fam_hex_done(FAM_H265_AB);
+    # LTRPSPS_A_Qualcomm_1: its first 20 units
+    fam_hex_part("00000140010c01ffff0160000003000003000003000003003f8c24090000014201010160000003000003000003000003");
+    fam_hex_part("003fa00d080f1fe58c26491b61a588aa93130cbecfaf37e59f5e1446272ee27008180c000080c080720000014401c1a5");
+    fam_hex_part("5813200000012601af19809b9e63800000010201e118ff91d8ec01d7800000010201e099f01843eefbee800000010201");
+    fam_hex_part("e05ae0184bf107cc800000010001e033e01853f0c536800000010001e074e03853f0c534800000010201e0d5e0384bf0");
+    fam_hex_part("e270800000010001e0b6e1e18530f098ff800000010001e0f7e2f67853f0c158800000010201e210fc84363b9f1a8080");
+    fam_hex_part("0000010201e19158c1610cfc8342800000010201e1525e8b4584b0f5b6c8800000010001e1335881614cf10177800000");
+    fam_hex_part("010001e1745e81e14c67f5b4800000010201e1d55881e12cf4c0b4800000010001e1b65e86458530f4a7558000000100");
+    fam_hex_part("01e1f75881e14c68031a80");
+    fam_hex_done(FAM_H265_AB);
+    # NUT_A_ericsson_5: its first 30 units
+    fam_hex_part("00000140010c04ffff01600000030080000003000003005a0000092c0900000142010401600000030080000003000003");
+    fam_hex_part("005a0000a00d080f165092e4b48b9007f080410000014401c008c603648000000140010c04ffff016000000300800000");
+    fam_hex_part("03000003005a0000092c0900000142010401600000030080000003000003005a0000a00d080f165092e4b48b9007f080");
+    fam_hex_part("410000014401c008c60364800000012801ae1080f96be28000000150018431004394310f75fc21a527e33d212f12a79d");
+    fam_hex_part("8e19839f6453d388734c2602df2ff4872689b930a0de77b124d790bd114e3661800000010001d05145671080f7c90180");
+    fam_hex_part("000001500184310022f850886c73abfa010c56edc16e42c2e3688bb252693d47feee1eec5462453c479e196daf7c687b");
+    fam_hex_part("0b59c99244cb3f67800000010201d0a1c505671080f7c928800000015001843100e097fb5ab54eaae5e13ee90d4e66c0");
+    fam_hex_part("1c7c548ac912f86a3566acb186e2205b466cf48f7e76ccf6082d372c2cdf631f36800000010402d0f09151515d7108fc");
+    fam_hex_part("b6df80000001500284310072c488769d5da92d1aa8cd2802d5cc6f99978591343130089d0912c2f43e5c522325d409b8");
+    fam_hex_part("ba58b42adb2d80c1271ccf800000010202d140b1415151597108f7877180000001500284310011ef4a87978b148a9572");
+    fam_hex_part("12bf2a17a11e8679712d15f4c765cbb37c07232ac4278dde772b292683f1acbf3c62e5a9cc9f800000010002d190d151");
+    fam_hex_part("415151497108f78797800000015002843100563ee07cf88d85670b40d8cc44950ef3a006fe4d2c1c7ed9926afb5374f4");
+    fam_hex_part("aa68fefe10a17630cb1fed567e2d9010cb45800000010202d1e0f141514151514d7108632ce280000001500284310071");
+    fam_hex_part("1eecc6e76acf3a7faf0471aaacd72954608e0687715f9e01abebda54a767b534351b9ce241030db9e7af9ba87db7b080");
+    fam_hex_part("0000010603d2304454545454505052491080fa4c5980000001500384310092622525744ad6e384186bdf55c14c5671c9");
+    fam_hex_part("6ddea3c37f50cd6ffd3e06a3ee4d880c1babda8528a4023c96dc06bfb381800000010802d2804c50505050505454565c");
+    fam_hex_part("42fa4c59800000015002843100719e08d4ebbefc633f9920baed23fd2686753577d0fa9caba66706b1177275dd5cde4a");
+    fam_hex_part("ab61e2d6116d4618162ec89f1b800000010a02d2d04c5050505050291515d7108073b4e28000000150028431004ee190");
+    fam_hex_part("da5bbdf9b6c1a738af4ca84e8f05725f135d6f6d03f468340ab576beef87161d7b5ff1f66887a0ff742ffbb592800000");
+    fam_hex_part("010002d3204c54505050280a454525c420f7648c80000001500284310085127435e7660b8eca17accc6f0bd08a794920");
+    fam_hex_part("c33c35b48f44ed460db9f4ba6d048e6262d0c7daca97b6d903b01f5190800000010003d3704c54545454501405052491");
+    fam_hex_part("08f78cb98000000150038431003cdcf8e12c0cf893948a1702e6a744f3ff0d9a8149e1bb94f74663a3d96b1dc6e02a68");
+    fam_hex_part("c7f62ce57060a352e250314fe880");
+    fam_hex_done(FAM_H265_AB);
+    # PPS_A_qualcomm_7: its first 14 units
+    fam_hex_part("00000140010c01ffff016000000300000300000300000300ba9490240000014201010160000003000003000003000003");
+    fam_hex_part("00baa0068201e1fe59499246d861622aa4c4c32fb3ebcdf967d7851189cbb20000014401c1a55b55c480000001440150");
+    fam_hex_part("6976d5e0880000014401706976d5e0880000014401241a59b55c2200000144012c1a5db4bc220000014401341a5db4bc");
+    fam_hex_part("2200000144013c1a5db57c4800000144011106956d2f1200000144011306976d2f088000000144011506976d2f120000");
+    fam_hex_part("0144011706976d2f1200000144011906976d5f12");
+    fam_hex_done(FAM_H265_AB);
+    # RAP_B_Bossen_2: its first 24 units
+    fam_hex_part("00000140010c01ffff016000000300000300000300000300ba9490240000014201010160000003000003000003000003");
+    fam_hex_part("00baa00e08040708c4e59492646d061622aa4c4c32fb3ebcdf967d7851189cbb200000014401c1a5581e480000012601");
+    fam_hex_part("ac679ff5a68000000150018431007ba9c38b4fea465b7a717283170820dce35a79871d289f46b16810f20685e71c1191");
+    fam_hex_part("5ccae78d5f024fcf71c022dc6017800000010201e118f91dc0775b2a800000015001843100df9a37934d5dc585d9e254");
+    fam_hex_part("0950067930724ac05c73dfef76eabeaee22186b152694478eb3814ecec06555fb2ce8950a2800000010201e0998610e0");
+    fam_hex_part("7d011b8000000150018431009f1f92bd037c22bbc79d6e32fe00a30ce7b738a9223c10550e7bc1eb11acddef81546a8a");
+    fam_hex_part("053aca1827e88714aceaed9e800000010201e05a8612e0978e24800000015001843100add3228bbaa4aff83bb9843383");
+    fam_hex_part("73b4a3d2696d822a24bcd96e52127ae7e89e16b0d53d4fd331b79a45d2c6a870cb9bd4800000010001e0339614e025a7");
+    fam_hex_part("32800000015001843100e940c7a1365464b22792b263bd715b2797bfa7fd87ad6e82ad2e1eed7855af7d17b8cd1637cb");
+    fam_hex_part("1407aa09eae368b61d27800000010001e0749e14e0e461d1800000015001843100e503b5dfec245bb65205b831edd10c");
+    fam_hex_part("c8b960acff48a1c3c40a4afb5e89a64e1a3790646fdeee478d054444bd2e4dbaee800000010201e0d59e12e067826380");
+    fam_hex_part("000001500184310015d36ba87774d3f17793a72f14d426a2ee230d5ea5b68219b619d383ce2c905b8f6dc70281fa83e0");
+    fam_hex_part("42399c978210c44a800000010001e0b69614e0ed1a2880000001500184310030908cdfd8cc3e7ca02f66b5132a223736");
+    fam_hex_part("db91a260aa1a485960e784a03efec5ab576616a569f4625fb93f7d8d5110af800000010001e0f79e14e0ea4312800000");
+    fam_hex_part("015001843100d6f842940ed2845f08109fbc5fe432bf4459434b7ca034c7086f10574a1136f1c2e82a7b35ce72a877d9");
+    fam_hex_part("f8c32fb4a4b7800000010201e210c84d8ee0763a878000000150018431005822f474092c115fc79e278ebf54e3cde04a");
+    fam_hex_part("0b04d870815408c8ccc3ad186afe43d91debc8666478a632da7a5cfafd37800000010201e1919610e078426980");
+    fam_hex_done(FAM_H265_AB);
+    # RPS_D_ericsson_6: its first 24 units
+    fam_hex_part("00000140010c02ffff01600000030080000003000003005a00000a502400000142010201600000030080000003000003");
+    fam_hex_part("005a0000a00d080f1650a592d222a8a9c50291a2a28280a0141429c803f84020800000014401c009c603648000000140");
+    fam_hex_part("010c02ffff01600000030080000003000003005a00000a502400000142010201600000030080000003000003005a0000");
+    fam_hex_part("a00d080f1650a592d222a8a9c50291a2a28280a0141429c803f84020800000014401c009c60364800000012801ae1080");
+    fam_hex_part("f96be28000000150018431004394310f75fc21a527e33d212f12a79d8e19839f6453d388734c2602df2ff4872689b930");
+    fam_hex_part("a0de77b124d790bd114e3661800000010201d050a2b38840f7c90180000001500184310022f850886c73abfa010c56ed");
+    fam_hex_part("c16e42c2e3688bb252693d47feee1eec5462453c479e196daf7c687b0b59c99244cb3f67800000010201d0a0e2a29388");
+    fam_hex_part("40f82e068000000150018431002ef9edf5a952b3d379eec38c97a164657795a7feb145fc1e67fada3169e8e179f7f1cc");
+    fam_hex_part("cebb59242bf3be1361791f0e6d800000010201d0f0e2a146e210fcc7438000000150018431000490eaa4994039897769");
+    fam_hex_part("ebcba492864f6a3f7f8ec582ebd34c342f73f6c463113fc674664f9fcc8feb212fa6efd5453e800000010201d14048a8");
+    fam_hex_part("a8532e21f7878c8000000150018431005d4fce73350180f89af9eb6bb60c0c89d11bebf77ec06c233ebd3eb45dca426f");
+    fam_hex_part("83b3f033d4e1da83eb833bcca90e343f800000010201d1979c42f7cfb5800000015001843100079702b1fc095a0d0639");
+    fam_hex_part("00f0de56a985e4f28db0f72a74e0973afc42e87bee54a67d11cf843b75b18a4144eed8ae694b800000010201d1e5dc42");
+    fam_hex_part("fd981680000001500184310002255e843dd453b33c3a8fc4097a8be83d7633f9b41b7285ed375f6a235bac1d46445376");
+    fam_hex_part("0be68fcede75390cdd3ed5c4800000010201d230a2b38840fa4c59800000015001843100854f1ce4b8f807ac1ae5dec8");
+    fam_hex_part("328e859f4c09c06bb32d19993d5deb0c8ddaab1dcb40911b0269184149c009d51bcedc0d800000010201d28447915108");
+    fam_hex_part("f764ce800000015001843100230d7bef260128f9610522fe1836987fb68617f40ae2c1ae18972c2f55ac2a634addd2fb");
+    fam_hex_part("a272768aea61a54bfbc1c21e80");
+    fam_hex_done(FAM_H265_AB);
+    # RPS_E_qualcomm_5: its first 20 units
+    fam_hex_part("00000140010c01ffff0160000003000003000003000003005a8404409000000142010101600000030000030000030000");
+    fam_hex_part("03005aa00d080f1fe584046491b618588aa93130cbecfaf37e59f5e1446272fe400000014401c1a55811200000012601");
+    fam_hex_part("af1980b3da51800000015001843100c00e8fb2f434659d395f0d126baec12af643d2d44fed21ba449dbc3fd8f0c51bfb");
+    fam_hex_part("1bb5b74b730a97a8466d245e0d8b0a800000010201e0a297fe4760f14d1b800000015001843100d52fb658c7fb8e343e");
+    fam_hex_part("781bb8d1f70ca15c0c40d336035642eb335436e040b37e9fd5f53bcbafe0d8ac19b52948d07860800000010201e103b9");
+    fam_hex_part("7ed843fef2d1800000015001843100d2dc6ebbcab483020e0553f517a0d250670536233cac006ea9db10ce196f865aaf");
+    fam_hex_part("382f24b9b1e7b5e11dce065c3b3145800000010201e0c35969ef84b0feb0c880000001500184310061bf7972c1532fb8");
+    fam_hex_part("0eb004388aacfe7580cbdf9e168c24de8769b59844f7a9a85cf2c637b203a559c97f6a53cb71e33a800000010201e022");
+    fam_hex_part("264ebc5853f73f65800000015001843100bd885f50634f530e78e8df3b7b216d9bf4969e9ee574f877d733bb476c9c9c");
+    fam_hex_part("ff18c63680046894fa7621ddd3f4fbfdd8800000010201e0e15793fc7853fd8236800000015001843100f6fc0cf3a21e");
+    fam_hex_part("9a2506a20d9a35527b90d68d5e29050be7933c8cd5167530ad8e795a25feaef1f18e156b0292db667786800000010201");
+    fam_hex_part("e0432fbffe584bfcaa71800000015001843100caadff40f9bb9d6322056b2af85d2fc1bda97d69af1337743b7d2310bc");
+    fam_hex_part("61fe7809c2a929affe2817fcf0de3dba28a698800000010201e06109fbfa05b1614cf74c1c800000015001843100f31c");
+    fam_hex_part("9aa970cd471d15aaa496081ace9ff61288187d5a50f0390a0579dce9f404dc11484944adca048a7714bf124358868000");
+    fam_hex_part("00010201e08109aebec1602b9e14c0fcb1fe80");
+    fam_hex_done(FAM_H265_AB);
+    # TILES_B_Cisco_1: its first 10 units
+    fam_hex_part("00000140010c01ffff0140000003000003000003000003007b9302400000014201010140000003000003000003000003");
+    fam_hex_part("007ba003c08010e5964e491b04b9200000014401c0616184528828a610d3a08104800000012601af80eb53ef80000001");
+    fam_hex_part("26012047c0dd058c80000001260120e7c0eb53ef80000001260121374370a9d577fc8000000126012f07c0d53e2e8000");
+    fam_hex_part("000126012f47c0f186268000000126012fe7436433f380c780");
+    fam_hex_done(FAM_H265_AB);
+    # WP_B_Toshiba_3: its first 14 units
+    fam_hex_part("00000140010c01ffff0160000003000003000003000003003c9490240000014201010160000003000003000003000003");
+    fam_hex_part("003ca00d080f1fe59499246d861622aa4c4c32fb3ebcdf967d7851189cbb200000014401c1a55b11200000012601af0e");
+    fam_hex_part("60bf0edc80000001500184310098d1678594dbde5d3a793074db73d49eff17da4a36aed3304a5638c773d5d04fb1b44e");
+    fam_hex_part("f03dda50fa59745a344e934a04800000010201e118fe0813055c1750e6deee9b800000015001843100de5f2a351aae8a");
+    fam_hex_part("ce8f64060e4e47213bdcd1bb10b95302331a730d36bc01e78f2f5874b2ee22dcea7e47b66c921f8c41800000010201e0");
+    fam_hex_part("9981430322278730363487800000015001843100b3f35603b1f3e617ae148545e88b1372f0a85efad61b134a1039d088");
+    fam_hex_part("68aa6a6aca0a43ec536ad8ee747377d65c204c72800000010201e05a812972e4c204c8587378cc008000000150018431");
+    fam_hex_part("001a52ed1840717933164b31bb9d823c4b2e1b902b5cacb0c607db721718ee566edbb0ecfa78c556e653dc3ea85228a6");
+    fam_hex_part("7c800000010001e0338529812221cc7881c5800000015001843100105631945ba617dd8343d5bf3b71cee0ef6486eaba");
+    fam_hex_part("f9bb8e002b3658afc329d1ebe5cad97bdf029f25753215735a6585800000010001e074855301fe0040101fe0040101fe");
+    fam_hex_part("0040101fe00401ba01fe0040101fe0040101fe0040101fe004018730e985ac80");
+    fam_hex_done(FAM_H265_AB);
     var nreal = Fam_NSeed;
-    assert_eq(nreal, 35, "35 seeds: 24 real headers, 2 Annex-B streams of them, nine real H.264 streams");
+    assert_eq(nreal, 47, "47 seeds: 24 real headers, 2 Annex-B streams of them, 9 H.264 and 12 H.265 streams");
     # every clean seed parses (the parsers accept what the real encoders made)
     var i = 0;
     var seeds_ok = 1;
@@ -1136,19 +1430,47 @@ fn test_families_fuzz() {
         var e = 0;
         if ((k == FAM_VP8) && (vp8_parse_frame_hdr(b, l, &e) == 0)) { seeds_ok = 0; }
         if ((k == FAM_VP9) && (vp9_parse_uncompressed_header(b, l, &e) == 0)) { seeds_ok = 0; }
+        if (i == h265_first) { Fam_H265Slices = 0; Fam_H265Pics = 0; Fam_H265Hashes = 0; }
         fam_run(k, b, l);
         i = i + 1;
     }
     assert_eq(seeds_ok, 1, "every real VP8 / VP9 seed parses");
+    assert_eq(Fam_H265Slices, 2 * 93, "every slice of the H.265 seeds parses, in both runs");
+    assert_eq(Fam_H265Pics, 2 * 78, "their pictures, but the RASL pictures where decoding begins");
+    assert_eq(Fam_H265Hashes, 2 * 53, "their picture hashes");
     assert_eq(Fam_Bad, 0, "every real seed passes every oracle");
     # mutants of the real seeds
     var it = 0;
-    while (it < 50000) {
+    while (it < 66000) {   # (as many a seed as before the twelve of H.265)
         Fam_Iter = it;
         var si = fam_below(nreal);
         var ml = 0;
         var m = fam_mutate(load64(Fam_SeedBuf + (si * 8)), load64(Fam_SeedLen + (si * 8)), &ml);
         fam_run(load64(Fam_SeedKind + (si * 8)), m, ml);
+        it = it + 1;
+    }
+    # H.265's streams once more, a few bits turned near the start of one unit: a set's or a header's fields, where a bit
+    # anywhere mostly breaks the unit
+    var aim = 0;
+    while (aim < 40000) {
+        Fam_Iter = it;
+        var hi = h265_first + fam_below(nreal - h265_first);
+        var hl = load64(Fam_SeedLen + (hi * 8));
+        var hb = alloc(hl);
+        dr_copy(hb, load64(Fam_SeedBuf + (hi * 8)), hl);
+        var turns = 1 + fam_below(3);
+        while (turns > 0) {
+            var from = fam_below(hl - 8);
+            while ((from > 0) && (((load8(hb + from) | load8(hb + from + 1)) != 0) || (load8(hb + from + 2) != 1))) {
+                from = from - 1;   # (back to a start code)
+            }
+            var where = from + 5 + fam_below(12);
+            if (fam_below(3) == 0) { where = where + fam_below(40); }
+            if (where < hl) { store8(hb + where, load8(hb + where) ^ (1 << fam_below(8))); }
+            turns = turns - 1;
+        }
+        fam_run(FAM_H265_AB, hb, hl);
+        aim = aim + 1;
         it = it + 1;
     }
     # structured headers, clean and mutated
@@ -1194,10 +1516,18 @@ fn test_families_fuzz() {
     print(" refused, ", 10);
     print_num(Fam_H264Pics);
     print(" pictures out), ", 16);
+    print_num(Fam_H265Slices);
+    print(" H.265 slice headers parsed (", 29);
+    print_num(Fam_H265Refused);
+    print(" refused, ", 10);
+    print_num(Fam_H265Pics);
+    print(" pictures), ", 12);
     print_num(Fam_Bad);
     print(" oracle failures\n", 17);
     assert_gt(accepted, 10, "structured VP9 headers reach the accepted path");
     assert_gt(Fam_H264Headers, 1000, "H.264 mutants reach the slice header and the scope checks");
+    assert_gt(Fam_H265Pics, 50000, "H.265 mutants reach the picture buffer");
+    assert_gt(Fam_H265Refused, 100, "and the scope checks");
     assert_gt(Fam_H264Refused, 10, "H.264 mutants reach the scope refusals");
     assert_gt(Fam_H264Pics, 150, "H.264 mutants reach the reconstruction, the deblocking filter and the output");
     assert_eq(Fam_Bad, 0,

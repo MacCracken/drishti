@@ -111,8 +111,8 @@ conformance:
 conformance-h264:
 	@scripts/conformance-h264.py
 
-# The H.265 arc's gate (0.10.0): the 147 JCT-VC conformance streams, 124 MB fetched into build/h265-vectors/zips by their
-# pinned sums, against HM, the reference decoder (scripts/refs/h265_hm.py build: half a minute, once), and ffmpeg.
+# The H.265 arc's gate (0.10.0): the 147 JCT-VC conformance streams of version 1 and the 170 of the later versions,
+# 250 MB fetched into build/h265-vectors by their pinned sums, against HM, the reference decoder (scripts/refs/h265_hm.py build: half a minute, once), and ffmpeg.
 # Same exit codes; H265_CONF_ONLY / _SECTIONS / _JOBS / _ALLOW_SKIP as documented in the script.
 .PHONY: conformance-h265
 conformance-h265:

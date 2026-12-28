@@ -21,6 +21,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   RASL pictures where decoding begins and whatever comes before a stream's first random access point (8.1.3). As numbers
   still: the samples come next. Over the 147 streams they equal a port of those clauses written from the standard's text,
   and the port equals HM's own log, picture by picture.
+- **The streams of H.265's later versions are refused by name, or read** (bite 5): of the 170 of the range extension,
+  screen content, multiview, scalable and 3D suites, 68 are refused for the reason their parameter sets give as ffmpeg
+  reads them, 98 are held to HM on their base layer, two have no picture there, and two range extension streams turn out
+  to use Main's tools alone. `tests/families.fcyr` drives whole H.265 streams, from the unit to the reference lists.
 - **`make conformance-h265`** (`scripts/conformance-h265.py`): the gate of the 0.10.x arc, over the 147 streams of the
   JCT-VC suite for version 1, each pinned by its sum in `tests/h265/hevc_v1.tsv` with the MD5 of its pictures, which HM
   confirms for all of them.

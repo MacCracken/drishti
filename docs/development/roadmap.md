@@ -336,9 +336,10 @@ among them. The table holds ten and leaves two for what overruns.
   8 bits and 11 of Main 10, 9,228 pictures) decodes bit-exactly to its published MD5, every picture in output
   order. All of them are in scope: there is no known-gap list at the end.
 - x265 encodes of every in-scope shape decode bit-exactly wherever ffmpeg and libde265 agree.
-- The range extension streams (`RExt`, 49), screen content and the layers above the base of MV-HEVC, SHVC and 3D-HEVC
-  streams are refused or passed over by name; the base layer decodes where it is Main or Main 10 (units with
-  nuh_layer_id above 0 are ignored, 7.4.2.2).
+- Every stream of the later versions' folders (170: `RExt` 49, `SCC` 15, `MV-HEVC` 9, `SHVC` 70, `3D-HEVC` 27) is
+  refused by name or decodes, and `tests/h265/beyond.tsv` says which: 68 are refused; of the other layered ones the base
+  layer decodes (units with nuh_layer_id above 0 are ignored, 7.4.2.2), but for two that have none; and two `RExt`
+  streams, `GENERAL_8b_420` and `GENERAL_10b_420`, are of Main's tools alone and decode like any other.
 - The decoder is fuzzed, fault-injected and memory-bounded, `docs/api.md` covers it, `docs/benchmarks.md` measures it.
 
 **The references.** The standard is ITU-T H.265 (V11) (01/2026), read as H.264's is, from the gitignored

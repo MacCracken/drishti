@@ -64210,6 +64210,8 @@ fn h265_sps_blocks(br, s, sub_m1): i64 {
         # MaxDpbSize is 16 at most (A.4.2). A reordering past the buffer, or a count below the lower sub-layer's, breaks
         # 7.4.3.2.1 and nothing here: the output process takes what it is told
         store64(s + H265SPS_DPB_M1 + (i * 8), h265_ue(br, "sps_max_dec_pic_buffering_minus1", 15, H265_ERR_BAD_SPS));
+        # (not held to sps_max_dec_pic_buffering_minus1, as 7.4.3.2.1 wants: a stream of the SHVC suite is not, and HM
+        # takes it; the output waits for no more pictures than the buffer has)
         store64(s + H265SPS_REORDER + (i * 8), h265_ue(br, "sps_max_num_reorder_pics", 15, H265_ERR_BAD_SPS));
         var late = h265_ue(br, "sps_max_latency_increase_plus1", H265_UE_ANY, H265_ERR_BAD_SPS);
         store64(s + H265SPS_LATENCY_P1 + (i * 8), late);
@@ -65016,7 +65018,7 @@ fn h265_sh_tail(br, sh, a): i64 {
 #
 # DR_OK; DR_ERR_TRUNCATED, DR_ERR_BAD_VLC; h265_act_begin's; H265_ERR_BAD_SLICE: a value outside its range (7.4.7), a
 # segment that says otherwise than those before it in its picture (7.4.7.1), or one of a picture whose first segment
-# never came;
+# never came (DR_ERR_UNSUPPORTED again where that picture is refused);
 # DR_ERR_OOM, DR_ERR_BOUNDS (a negative len). sh is only whole with DR_OK.
 fn h265_sh_parse(rbsp, len, nal_type, tid, st, a, prev, sh): i64 {
     var e = 0;
@@ -65036,6 +65038,7 @@ fn h265_sh_parse(rbsp, len, nal_type, tid, st, a, prev, sh): i64 {
     var dependent = 0;
     var addr = 0;
     if (first == 0) {
+        if ((prev == 0) && (load64(a + H265ACT_REFUSAL) != H265_REFUSE_NONE)) { return DR_ERR_UNSUPPORTED; }
         if ((prev == 0) || (load64(p + H265PPS_ID) != pps_id)) { return H265_ERR_BAD_SLICE; }
         if (load64(p + H265PPS_DEPENDENT) != 0) { dependent = dr_tr_flag(br, "dependent_slice_segment_flag"); }
         var ctbs = load64(a + H265ACT_W) * load64(a + H265ACT_H);
@@ -65103,8 +65106,9 @@ enum H265SeiType {
 }
 enum H265HashRec {
     H265HASH_TYPE  = 0;    # H265HashType
-    H265HASH_VALUE = 8;    # Y, Cb, Cr, 16 bytes each: picture_md5 as sent, or the CRC or the checksum as an i64
-    H265HASH_SIZE  = 56;
+    H265HASH_COUNT = 8;    # how many components have one: 3, or 1 of a monochrome picture
+    H265HASH_VALUE = 16;   # Y, Cb, Cr, 16 bytes each: picture_md5 as sent, or the CRC or the checksum as an i64
+    H265HASH_SIZE  = 64;
 }
 
 # payloadType or payloadSize: 255 for each byte 0xFF, and the byte behind them
@@ -65120,7 +65124,7 @@ fn h265_sei_number(br): i64 {
 
 # The picture hash in the RBSP of a suffix SEI unit (H265_NAL_SUFFIX_SEI_NUT), rbsp[0..len), into the H265Hash at out.
 # DR_OK, its type H265_HASH_NONE when there is none or one of a reserved type, which D.3.20 has decoders ignore;
-# DR_ERR_TRUNCATED when a message ends before its size says, or a hash before its last component, the type
+# DR_ERR_TRUNCATED when a message ends before its size says, or a hash before its first component does, the type
 # H265_HASH_NONE; DR_ERR_BOUNDS (a negative len), DR_ERR_OOM.
 fn h265_sei_hash(rbsp, len, out): i64 {
     store64(out + H265HASH_TYPE, H265_HASH_NONE);
@@ -65144,9 +65148,12 @@ fn h265_sei_hash_read(br, size, out): i64 {
     var each = 16;
     if (type == H265_HASH_CRC) { each = 2; }
     if (type == H265_HASH_CHECKSUM) { each = 4; }
-    if (size < (1 + (3 * each))) { return DR_ERR_TRUNCATED; }
+    var count = 3;   # by the message's size: no SPS is asked here
+    if (size < (1 + (3 * each))) { count = 1; }
+    if (size < (1 + (count * each))) { return DR_ERR_TRUNCATED; }
+    store64(out + H265HASH_COUNT, count);
     var c = 0;
-    while (c < 3) {
+    while (c < count) {
         var to = out + H265HASH_VALUE + (c * 16);
         if (type == H265_HASH_MD5) {
             var i = 0;

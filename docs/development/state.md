@@ -2225,7 +2225,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
   (`tests/h265/hevc_v1.tsv`, cached in the gitignored `build/h265-vectors/`), every parameter set, slice segment header
   and picture hash element by element against HM's trace (`hm`) and ffmpeg's (`ff`); every order count, reference mark
-  and list against `scripts/refs/h265_refs_ref.py`, and that against HM's log (`refs`). Seconds, once HM's readings are
+  and list against `scripts/refs/h265_refs_ref.py`, and that against HM's log (`refs`); and the 170 streams of the later
+  versions (`tests/h265/beyond.tsv`), refused by the name ffmpeg's reading gives or read like the others (`scope`).
+  Seconds, once HM's readings are
   kept in `build/h265-hm/`. `H265_CONF_ONLY`, `_SECTIONS`, `_JOBS`. Exit 0 / 1 / 2.
 - `make conformance-h264` (0.9.0) — the H.264 arc's gate: the JVT vectors (`tests/h264/jvt.tsv`, cached in the
   gitignored `build/h264-vectors/`, fetched and sha256-checked by the script) against their own syntax traces,
