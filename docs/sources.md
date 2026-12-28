@@ -312,11 +312,22 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 
 ## H.265/HEVC
 
-- **ITU-T Rec. H.265 (HEVC)** — authoritative. Sections used at 0.7.0: 7.3.1.2 / 7.4.2.2 (two-byte NAL unit header semantics), Table 7-1 (nal_unit_type), Annex B B.2.2 (byte-stream NAL unit decoding), 7.3.1.1 / 7.4.2 (emulation_prevention_three_byte), 7.3.3 / 7.4.4 (profile_tier_level incl. the 43+1 reserved constraint tail), 7.3.2.1 / 7.4.3.1 (VPS), 7.3.2.2 / 7.4.3.2.1 (SPS + conformance-window crop math), 7.3.2.3 / 7.4.3.3.1 (PPS), Table 6-1 (SubWidthC / SubHeightC), A.4.1 / A.4.2 + Table A.8 (level limits: 16888 per side at level 6.x; drishti caps at DR_FRAME_MAX_DIM = 16384 since 0.8.12), 7.4.3.3.1 diff_cu_qp_delta_depth (the loosest bound without the SPS is 3: CtbLog2SizeY <= 6 in every Annex-A profile; ffmpeg `hevc/ps.c` and libde265 `pps.cc` check it against the SPS).
-- **libde265** (`nal.cc`, `nal-parser.cc`, `vps.cc`, `sps.cc`, `pps.cc`) — cross-check for NAL header layout, EPB behavior (incl. trailing-EPB strip), and parameter-set field ordering. The library this family replaces.
-- **ffmpeg** (`libavcodec/h2645_parse.c`, `hevc_ps.c`, `hevc_parse.c`) — second cross-check for Annex-B scanning and PS parsing; drishti is deliberately stricter (rejects non-zero bytes before start codes instead of resyncing).
-- **HM reference model** — planned conformance-vector source for the 0.10.x battery (not yet consumed).
-- Real-stream sanity anchor: parameter-set headers pack to the canonical on-wire bytes `40 01` (VPS) / `42 01` (SPS) / `44 01` (PPS), asserted in the suite.
+- **ITU-T Rec. H.265 (V11) (01/2026)** — authoritative; free of charge from https://www.itu.int/rec/T-REC-H.265, kept
+  in the gitignored `build/h265-spec/` as the PDF and its text (`scripts/refs/h265_hm.py` says how). Clause numbers
+  moved between editions (the picture hash SEI message is D.3.20 here, rangeTabLps Table 9-52): cite this one. Read so
+  far: 7.3.1.2 / 7.4.2.2 (the unit's header), Annex B, 7.3.1.1 / 7.4.2.1, 7.3.2.1 to 7.3.2.3 with 7.4.3.1 to 7.4.3.3
+  (VPS, SPS, PPS, the range extensions), 7.3.3 / 7.4.4, 7.3.4 / 7.4.5 with Tables 7-5 and 7-6, 7.3.7 / 7.4.8, E.2 and
+  E.3, Table 6-1, A.3 and A.4.
+- **HM 20.0**, the reference decoder (BSD, https://vcgit.hhi.fraunhofer.de/jvet/HM) — the arc's judge, built from a
+  pinned commit in the gitignored `ref/` by `scripts/refs/h265_hm.py`, with a trace of every bin and header element.
+  Nothing of it is in this repository. It decodes all 147 streams of the suite to their published MD5.
+- **The conformance streams** of ITU-T H.265.1, version 1: the JCT-VC folder `HEVC_v1`, 147 zips pinned in
+  `tests/h265/hevc_v1.tsv` (`scripts/h265-manifest.py`).
+- **ffmpeg** (`trace_headers`, its CBS parser) — a second reading of every header, independent of HM, with bit
+  positions; it wants each PPS behind the SPS it names, which 7.4.2.4.2 does not ask (two streams are given to it in
+  that order). As a decoder it reproduces 145 of the 147, and refuses unequal luma and chroma depths.
+- **libde265** — the library this family replaces; reproduces 138 of the 147 (of the others, its own hash check fails
+  on `SLIST_A` and `SLIST_C`).
 
 ## VP8/VP9
 

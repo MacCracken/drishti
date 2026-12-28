@@ -6,6 +6,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **H.265's parameter sets are read whole** (0.10.0 bite 2, `src/h265_ps.cyr`): the VPS, the SPS and the PPS with their
+  scaling lists, short-term reference picture sets, VUI, HRD parameters and range extensions; until now they stopped at
+  the picture's size. Every element of every set of the 147 conformance streams is what HM reads and, bit position
+  included, what ffmpeg reads: 401,554 elements compared.
+- **`make conformance-h265`** (`scripts/conformance-h265.py`): the gate of the 0.10.x arc, over the 147 streams of the
+  JCT-VC suite for version 1, each pinned by its sum in `tests/h265/hevc_v1.tsv` with the MD5 of its pictures, which HM
+  confirms for all of them.
 - `scripts/refs/h265_hm.py` builds HM 20.0, the H.265 reference decoder, in the gitignored `ref/`, and traces every bin
   it decodes: the judge of the 0.10.x arc. Nothing of HM is in the repository.
 
@@ -18,6 +25,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `h264_tr_*`, whose `dr_tr_enable` takes the bits before the parsers' reach (8 in H.264, 16 in H.265).
   - A buffer with something in it and no start code is `DR_ERR_BAD_HEADER`; `H264_ERR_NO_START_CODE` is gone. One of
     zeros alone is a clean end.
+  - `H265_ERR_RANGE` is `H265_ERR_BAD_VPS`, `_BAD_SPS` or `_BAD_PPS`, by the set. `h265_ptl_parse` is gone: a
+    profile_tier_level( ) is read in place, in the set that has it.
   - H.265 had a second scanner, which refused a stream with a byte that is not zero before its first start code, and
     left one or two zeros at the end of the last unit. The shared one passes the first over, as ffmpeg does, and takes
     the zeros off: no unit ends in one (7.4.2.1).

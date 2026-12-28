@@ -2208,8 +2208,8 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h264_rate.cyr` | `h264_` (`h264_rate_*`, `h264_hrd_*`) | rate control, H.264's part (0.9.7): the QPs' steps, the model fitted to H.264's rate curves, and the level's limits on bits (A.3.1 c, d, i, j) as a leaky bucket |
 | `src/h264_enc_p.cyr` | `h264_` (`h264_enc_p_*`) | the encoder's P macroblocks (0.9.5): P_Skip, 16x16, 16x8, 8x16 and 8x8 with its quarters cut, each partition's vector and reference searched, the type by rate and distortion, the Inter residual decided block by block, quarter by quarter, then as a whole; the level's limits on motion vectors |
 | `src/h264_enc.cyr` | `h264_` (`h264_encoder_*` / `h264_enc_*`) | the encoder (0.9.4): pictures in, an Annex B access unit and the reconstruction out; Constrained Baseline, every picture IDR, or (0.9.5, H264ENC_DECIDE_P) P pictures between key frames; Intra_16x16, Intra_4x4, chroma modes and I_PCM by rate and distortion (H264ENC_DECIDE_*); memory bounded by an arena and a frame pool (ADR 0003) |
-| `src/h265_nal.cyr` | `h265_` | strict Annex-B scan, 2-byte NAL hdr, RBSP extract |
-| `src/h265_ps.cyr` | `h265_` | PTL, VPS/SPS/PPS + crop math + the DR_FRAME_MAX_DIM cap |
+| `src/h265_nal.cyr` | `h265_` | the two-byte NAL unit header, the unit types, the family's error band (50-69) |
+| `src/h265_ps.cyr` | `h265_` | VPS, SPS and PPS whole (0.10.0): profile_tier_level, scaling lists, short-term reference picture sets, VUI, HRD, range extensions; held to HM and ffmpeg over the 147 streams |
 | `src/vpx_bool.cyr` | `vbool_` | RFC 6386 boolean coder, decoder + encoder; the end of buffer at VP9 9.2's BoolMaxBits |
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |

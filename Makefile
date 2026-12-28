@@ -11,6 +11,7 @@
 #   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
 #   make bench-h264     — drishti against ffmpeg, x264 and openh264 (docs/benchmarks.md)
 #   make conformance-h264 — the H.264 gate: JVT vectors vs JM, other encoders' streams and drishti's own vs ffmpeg + openh264
+#   make conformance-h265 — the H.265 gate: the 147 streams of HEVC_v1 vs HM and ffmpeg (0.10.x: what of them decodes so far)
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
 #   make dist-check     — dist/drishti.cyr is current with src/ and whole (scripts/dist-check.sh; writes nothing)
@@ -109,6 +110,13 @@ conformance:
 .PHONY: conformance-h264
 conformance-h264:
 	@scripts/conformance-h264.py
+
+# The H.265 arc's gate (0.10.0): the 147 JCT-VC conformance streams, 124 MB fetched into build/h265-vectors/zips by their
+# pinned sums, against HM, the reference decoder (scripts/refs/h265_hm.py build: half a minute, once), and ffmpeg.
+# Same exit codes; H265_CONF_ONLY / _SECTIONS / _JOBS / _ALLOW_SKIP as documented in the script.
+.PHONY: conformance-h265
+conformance-h265:
+	@scripts/conformance-h265.py
 
 .PHONY: h264-spec-text
 h264-spec-text:

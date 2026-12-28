@@ -1,0 +1,340 @@
+#!/usr/bin/env -S python3 -I
+"""drishti H.265 conformance gate (0.10.0): H.265 streams drishti did NOT produce, judged by decoders drishti had no
+hand in: HM, the reference decoder (scripts/refs/h265_hm.py builds it in ref/), and ffmpeg.
+
+The streams are the 147 of the JCT-VC folder HEVC_v1 (ITU-T H.265.1, version 1), every one in drishti's scope:
+tests/h265/hevc_v1.tsv pins each zip, names the stream in it and the MD5 of its pictures, and says which 0.10.x release
+must decode it (scripts/h265-manifest.py made it, and says what each column is).
+
+SECTIONS:
+  hm       every stream: each header element drishti reads (its trace, src/trace.cyr) against HM's own reading: the
+           same units, and in each the same elements in the same order, names, values and lengths in bits.
+  ff       every stream: the same against ffmpeg's trace_headers (its CBS parser), a second reading independent of HM,
+           which also gives each element's bit position in its unit.
+What is compared: the VPS, the SPS and the PPS, whole.
+
+A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, each ends MATCHED, REGRESSED or
+SKIPPED, and one that could not be judged is REGRESSED. Nothing is scored from an earlier run's files but HM's header
+elements, kept under build/h265-hm by the sum of the stream and of the HM that read it.
+
+EXIT: 0 = every case ran and matched; 1 = a regression or an unjudgeable case; 2 = no regression, but something was
+skipped (no network for a zip, no HM, no ffmpeg). H265_CONF_ALLOW_SKIP=1 accepts a partial run (exit 0).
+
+ENVIRONMENT:
+  H265_CONF_ONLY      a regex: run only the streams whose name matches
+  H265_CONF_SECTIONS  comma list of hm,ff (default all)
+  H265_CONF_JOBS      parallel cases (default: the CPU count)
+  H265_CONF_VECTORS   where the zips are cached (default build/h265-vectors/zips)
+  H265_CONF_KEEP=1    keep the work directories (build/h265-conformance/)
+"""
+import gzip
+import hashlib
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+
+
+def load(name, *path):
+    sp = importlib.util.spec_from_file_location(name, os.path.join(ROOT, *path))
+    m = importlib.util.module_from_spec(sp)
+    sys.modules[name] = m   # (the worker processes look a function up by its module)
+    sp.loader.exec_module(m)
+    return m
+
+
+lib = load('conflib', 'scripts', 'conflib.py')
+WORK = os.path.join(ROOT, 'build', 'h265-conformance')
+VDIR = os.environ.get('H265_CONF_VECTORS', os.path.join(ROOT, 'build', 'h265-vectors', 'zips'))
+PROG = os.path.join(ROOT, 'build', 'drishti-h265-conformance')
+HM = os.path.join(ROOT, 'ref', 'hm', 'bin', 'TAppDecoderAnalyserStatic')
+HM_KEPT = os.path.join(ROOT, 'build', 'h265-hm')
+MANIFEST = os.path.join(ROOT, 'tests', 'h265', 'hevc_v1.tsv')
+URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/%s.zip'
+CASES = {'hm': 147, 'ff': 147}
+TIMEOUT = 600   # seconds a program may take over one stream
+
+# HM's and ffmpeg's names for what the standard calls otherwise
+OTHER_NAMES = {
+    'strong_intra_smoothing_enable_flag': 'strong_intra_smoothing_enabled_flag',
+    'pcm_loop_filter_disable_flag': 'pcm_loop_filter_disabled_flag',
+    'scaling_list_delta_coeff': 'scaling_list_delta_coef',
+}
+# not compared: the end of a unit, and what no decoder of this version reads (7.4.3.2.1, 7.4.3.3.1)
+DROPPED = {'rbsp_stop_one_bit', 'rbsp_alignment_zero_bit', 'sps_extension_data_flag', 'pps_extension_data_flag',
+           'extension_data'}
+SETS = {'vps_video_parameter_set_id': 32, 'sps_video_parameter_set_id': 33, 'pps_pic_parameter_set_id': 34}
+FF_UNITS = {'Video Parameter Set': 32, 'Sequence Parameter Set': 33, 'Picture Parameter Set': 34}
+# Streams with a PPS before the SPS it names, which 7.4.2.4.2 allows and ffmpeg's trace_headers does not take: it is given
+# the same units with the VPSs first, then the SPSs, then the PPSs, and drishti's are compared in that order
+FF_SORTED = {'RPS_C_ericsson_5', 'VPSSPSPPS_A_MainConcept_1'}
+
+
+class Vector:
+    def __init__(self, line):
+        self.name, self.sha256, self.member, self.md5, size, since = line.rstrip('\n').split('\t')
+        self.bytes, self.since = int(size), int(since)
+
+    def stream(self):
+        """(the byte stream, None) or (None, why not)"""
+        path, why = lib.fetch(VDIR, self.name + '.zip', self.sha256, URL % self.name)
+        if path is None:
+            return None, why
+        with zipfile.ZipFile(path) as z:
+            return z.read(self.member), None
+
+
+def manifest():
+    with open(MANIFEST) as f:
+        return [Vector(x) for x in f if not x.startswith('#')]
+
+
+def joined(unit):
+    """A unit's elements (name, length, value) with the 43 bits behind frame_only_constraint_flag as one element: which
+    names they bear depends on the profile, and each decoder cuts them its own way (7.3.3)."""
+    out, i = [], 0
+    while i < len(unit):
+        out.append(unit[i])
+        m = re.match(r'(general|sub_layer)_frame_only_constraint_flag$', unit[i][0])
+        i += 1
+        if m:
+            v = n = 0
+            while n < 43 and i < len(unit):
+                v, n, i = (v << unit[i][1]) | unit[i][2], n + unit[i][1], i + 1
+            out.append((m.group(1) + '_constraint_43bits', n, v))
+    return out
+
+
+def extension_bits(unit):
+    """HM reads sps_extension_4bits and the two flags before it as six flags of one name"""
+    out, six = [], 0
+    for name, n, v in unit:
+        m = re.match(r'(sps|pps)_extension_6bits$', name)
+        if m is None:
+            out.append((name, n, v))
+        elif six < 2:
+            out.append((m.group(1) + ('_3d_extension_flag', '_scc_extension_flag')[six], 1, v))
+        elif six == 2:
+            out.append((m.group(1) + '_extension_4bits', 1, v))
+        else:
+            out[-1] = (out[-1][0], out[-1][1] + 1, (out[-1][2] << 1) | v)
+        six = six + 1 if m else 0
+    return out
+
+
+def hm_units(v, stream):
+    """(the units HM read, each a list of (name, length, value), None) or (None, why not)"""
+    if not os.path.exists(HM):
+        return None, 'skip: no HM (scripts/refs/h265_hm.py build)'
+    key = hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12]
+    kept = os.path.join(HM_KEPT, key + '.gz')
+    if not os.path.exists(kept):
+        wd = os.path.join(WORK, 'hm-' + v.name)
+        shutil.rmtree(wd, ignore_errors=True)
+        os.makedirs(wd)
+        os.makedirs(HM_KEPT, exist_ok=True)
+        with open(os.path.join(wd, 's.265'), 'wb') as f:
+            f.write(stream)
+        fifo = os.path.join(wd, 'bins')
+        os.mkfifo(fifo)
+        p = subprocess.Popen([HM, '-b', os.path.join(wd, 's.265'), '-d', '0'], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env={'HM_BINS': fifo})
+        part = kept + '.part.%d' % os.getpid()
+        with open(fifo) as f, gzip.open(part, 'wt', compresslevel=1) as g:
+            for line in f:
+                if line[0] == 'h':
+                    g.write(line[2:])
+                elif line.startswith('e 3 '):   # NAL_UNIT_HEADER_BITS: a unit begins
+                    g.write('n\n')
+        if p.wait(timeout=TIMEOUT) != 0:
+            os.remove(part)
+            return None, 'HM stopped with exit %d' % p.returncode
+        os.replace(part, kept)
+        if os.environ.get('H265_CONF_KEEP') != '1':
+            shutil.rmtree(wd, ignore_errors=True)
+    out = []
+    with gzip.open(kept, 'rt') as f:
+        for line in f:
+            if line == 'n\n':
+                out.append([])
+                continue
+            name, n, value = line.split()
+            name = name.split('[')[0]
+            out[-1].append((OTHER_NAMES.get(name, name), int(n), int(value)))
+    return out, None
+
+
+def ff_units(path):
+    """ffmpeg's reading: a list of (NAL unit type, elements as (position, name, length, value)), None without ffmpeg.
+    Its Extradata block, where the demuxer repeats the first parameter sets, counts only where no packet follows: of a
+    stream it does not decode (TSUNEQBD_A) it reads that much."""
+    try:
+        r = subprocess.run(['ffmpeg', '-hide_banner', '-v', 'debug', '-f', 'hevc', '-i', path, '-c', 'copy', '-bsf:v',
+                            'trace_headers', '-f', 'null', '-'], capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL,
+                           timeout=TIMEOUT)
+    except FileNotFoundError:
+        return None
+    out, preamble, extradata, unit = [], [], False, None
+    for line in r.stderr.splitlines():
+        m = re.match(r'^\[trace_headers @ [^\]]+\] (.*)$', line)
+        if m is None:
+            continue
+        body = m.group(1).strip()
+        e = re.match(r'^(\d+)\s+(\S+)\s+([01]+)\s+=\s+(-?\d+)$', body)
+        if e is None:
+            if body == 'Extradata':
+                extradata = True
+            elif body.startswith('Packet:'):
+                extradata = False
+            unit = None
+            if body in FF_UNITS:
+                unit = []
+                (preamble if extradata else out).append((FF_UNITS[body], unit))
+        elif unit is not None and int(e.group(1)) >= 16:   # (the unit's header is not in drishti's trace)
+            name = e.group(2).split('[')[0]
+            unit.append((int(e.group(1)), OTHER_NAMES.get(name, name), len(e.group(3)), int(e.group(4))))
+    return out or preamble
+
+
+def sets_first(stream):
+    """the stream with its VPSs first, then its SPSs, then its PPSs, then the rest"""
+    units = [u.rstrip(b'\0') for u in stream.split(b'\0\0\1')[1:]]
+    units.sort(key=lambda u: {32: 0, 33: 1, 34: 2}.get((u[0] >> 1) & 63, 3))
+    return b''.join(b'\0\0\0\1' + u for u in units)
+
+
+def ours(v, stream, sec):
+    """drishti's reading: (a list of (NAL unit type, elements as (position, name, value), error or None), None), or
+    (None, why not); the stream lies at .../build/h265-input.265 of the case's directory"""
+    wd = os.path.join(WORK, sec + '-' + v.name)
+    shutil.rmtree(wd, ignore_errors=True)
+    os.makedirs(os.path.join(wd, 'build'))
+    with open(os.path.join(wd, 'build', 'h265-input.265'), 'wb') as f:
+        f.write(stream)
+    r = subprocess.run([PROG], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    said = r.stdout.strip().split('\n')[-1]
+    m = re.match(r'SUMMARY nals=(\d+) .*errors=(\d+)$', said)
+    if r.returncode != 0 or m is None:
+        return None, 'the driver ended with exit %d: %s' % (r.returncode, said[-160:])
+    out = []
+    with open(os.path.join(wd, 'build', 'h265-trace.txt')) as f:
+        for line in f:
+            if line.startswith('# nal '):
+                out.append([int(line.split()[3]), [], None])
+            elif line.startswith('# error '):
+                out[-1][2] = int(line.split()[2])
+            else:
+                pos, name, value = line.split()
+                out[-1][1].append((int(pos), name, int(value)))
+    if len(out) != int(m.group(1)) or sum(u[2] is not None for u in out) != int(m.group(2)):
+        return None, 'the trace has %d units, the driver says %s' % (len(out), said)
+    return out, None
+
+
+def first_difference(a, b):
+    i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    return 'element %d: %s, drishti %s' % (i, a[i] if i < len(a) else 'no more', b[i] if i < len(b) else 'no more')
+
+
+def case(v, sec):
+    stream, why = v.stream()
+    if stream is None:
+        return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+    mine, why = ours(v, stream, sec)
+    if mine is None:
+        return (sec, v.name, 'REGRESSED', why)
+    failed = [(k, u[0], u[2]) for k, u in enumerate(mine) if u[2] is not None]
+    if failed:
+        return (sec, v.name, 'REGRESSED', 'unit %d (type %d) does not parse: error %d' % failed[0])
+    mine = [u for u in mine if u[0] in SETS.values()]
+    if sec == 'hm':
+        theirs, why = hm_units(v, stream)
+        if theirs is None:
+            return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+        theirs = [(SETS[u[0][0]], [e for e in extension_bits(joined(u)) if e[0] not in DROPPED])
+                  for u in theirs if u and u[0][0] in SETS]
+        pairs = [(t, u, measured(m[1], u), m[0]) for (t, u), m in zip(theirs, mine)]
+    else:
+        path = os.path.join(WORK, sec + '-' + v.name, 'build', 'h265-input.265')
+        if v.name in FF_SORTED:
+            with open(path, 'wb') as f:
+                f.write(sets_first(stream))
+            mine.sort(key=lambda u: u[0])
+        theirs = ff_units(path)
+        if theirs is None:
+            return (sec, v.name, 'SKIPPED', 'no ffmpeg')
+        theirs = [(t, positioned(u)) for t, u in theirs]
+        pairs = [(t, u, m[1], m[0]) for (t, u), m in zip(theirs, mine)]
+    if len(theirs) != len(mine):
+        return (sec, v.name, 'REGRESSED', '%d parameter sets, drishti %d' % (len(theirs), len(mine)))
+    if not pairs:
+        return (sec, v.name, 'REGRESSED', 'cannot judge: no parameter set')
+    n = 0
+    for k, (t, u, m, mt) in enumerate(pairs):
+        if t != mt or u != m:
+            return (sec, v.name, 'REGRESSED', 'parameter set %d (type %d, drishti %d), %s' % (k, t, mt, first_difference(u, m)))
+        n += len(u)
+    if os.environ.get('H265_CONF_KEEP') != '1':
+        shutil.rmtree(os.path.join(WORK, sec + '-' + v.name), ignore_errors=True)
+    return (sec, v.name, 'MATCHED', '%d parameter sets, %d elements' % (len(pairs), n))
+
+
+def measured(unit, theirs):
+    """drishti's elements (position, name, value) as HM's are, (name, length, value): a length is the way to the next
+    position. Nothing stands behind the last to measure it by: it is given the length HM's has."""
+    ends = [e[0] for e in unit[1:]] + ([unit[-1][0] + theirs[-1][1]] if unit and theirs else [0])
+    return [(name, end - pos, value) for (pos, name, value), end in zip(unit, ends)]
+
+
+def positioned(unit):
+    """ffmpeg's elements as drishti's trace has them: (position, name, value), the 43 bits joined, the end left out"""
+    out, i = [], 0
+    while i < len(unit):
+        pos, name, n, v = unit[i]
+        i += 1
+        if name in DROPPED:
+            continue
+        out.append((pos, name, v))
+        m = re.match(r'(general|sub_layer)_frame_only_constraint_flag$', name)
+        if m and i < len(unit):
+            at, v, n = unit[i][0], 0, 0
+            while n < 43 and i < len(unit):
+                v, n, i = (v << unit[i][2]) | unit[i][3], n + unit[i][2], i + 1
+            out.append((at, m.group(1) + '_constraint_43bits', v))
+    return out
+
+
+def main():
+    sections = os.environ.get('H265_CONF_SECTIONS', ','.join(CASES)).split(',')
+    unknown = [s for s in sections if s not in CASES]
+    if unknown:
+        print('h265 conformance: no section %s (there are %s)' % (', '.join(unknown), ', '.join(CASES)))
+        return 1
+    only = os.environ.get('H265_CONF_ONLY', '')
+    os.makedirs(WORK, exist_ok=True)
+    if os.path.exists(PROG):   # (a build that says it is done and writes nothing must not leave the last one's)
+        os.remove(PROG)
+    b = subprocess.run(['cyrius', 'build', 'programs/h265-conformance.cyr', PROG], cwd=ROOT, capture_output=True, text=True)
+    if b.returncode != 0 or not os.path.exists(PROG):
+        print('h265 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
+        return 1
+    vectors = [v for v in manifest() if re.search(only, v.name)]
+    vectors.sort(key=lambda v: -v.bytes)   # the longest first: the last to end is then a short one
+    jobs = [(case, (v, s)) for s in CASES if s in sections for v in vectors]
+    results = lib.run(jobs, int(os.environ.get('H265_CONF_JOBS', str(os.cpu_count() or 4))))
+    partial = None
+    if set(sections) != set(CASES):
+        partial = 'sections ' + ','.join(sections)
+    if only:
+        partial = 'H265_CONF_ONLY=' + only
+    return lib.verdict('h265 conformance', results, {s: CASES[s] for s in sections}, partial,
+                       os.environ.get('H265_CONF_ALLOW_SKIP') == '1')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

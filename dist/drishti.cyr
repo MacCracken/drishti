@@ -63250,13 +63250,10 @@ fn h264_enc_unit(sps, pps, bw, key, out_au, out_len): i64 {
 # core DR_ERR_* codes; only codec-specific failures are minted here.
 # ================================================================
 enum H265Err {
-    # nuh_temporal_id_plus1 == 0 — spec 7.4.2.2: "nuh_temporal_id_plus1
-    # shall not be equal to 0" (TemporalId = nuh_temporal_id_plus1 - 1
-    # would underflow).
-    H265_ERR_TEMPORAL_ID0 = 50;
-    # A syntax element decoded outside its spec-mandated range
-    # (7.4.3.x "shall be in the range of ..." constraints).
-    H265_ERR_RANGE        = 51;
+    H265_ERR_TEMPORAL_ID0 = 50;   # nuh_temporal_id_plus1 is 0 (7.4.2.2: shall not be)
+    H265_ERR_BAD_VPS      = 51;   # a VPS value outside its range (7.4.3.1)
+    H265_ERR_BAD_SPS      = 52;   # an SPS value outside its range (7.4.3.2, 7.4.5, 7.4.8, E.3)
+    H265_ERR_BAD_PPS      = 53;   # a PPS value outside its range (7.4.3.3, 7.4.5)
 }
 
 # ================================================================
@@ -63298,7 +63295,9 @@ enum H265NalType {
 # ================================================================
 fn h265_err_name(code): cstring {
     if (code == H265_ERR_TEMPORAL_ID0) { return "H.265: nuh_temporal_id_plus1 is zero"; }
-    if (code == H265_ERR_RANGE)        { return "H.265: syntax element out of range"; }
+    if (code == H265_ERR_BAD_VPS)      { return "H.265: VPS value out of range"; }
+    if (code == H265_ERR_BAD_SPS)      { return "H.265: SPS value out of range"; }
+    if (code == H265_ERR_BAD_PPS)      { return "H.265: PPS value out of range"; }
     return dr_err_name(code);
 }
 
@@ -63364,615 +63363,1105 @@ fn h265_nal_hdr_parse(buf, len, out_type, out_layer, out_tid): i64 {
 
 # --- h265_ps.cyr ---
 
-# @public — drishti H.265/HEVC parameter sets: profile_tier_level,
-# minimal VPS, SPS through the sizing block (with computed display
-# dimensions), minimal PPS. DECODE-ONLY charter (replaces libde265).
+# @public — drishti H.265/HEVC parameter sets, whole (0.10.0): the video, sequence and picture parameter sets with the
+# structures they hold: profile_tier_level, scaling lists, short-term reference picture sets, the VUI, the HRD
+# parameters and the range extensions. DECODE-ONLY charter (replaces libde265).
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on
-# src/drishti.cyr (DR_ERR_*), src/bits.cyr (DrBr + dr_ue/dr_se,
-# dr_br_set_err), src/frame.cyr (DR_FRAME_MAX_DIM, the dimension cap)
-# and src/h265_nal.cyr (H265_ERR_* band codes). Every symbol carries the
-# h265_ prefix (dist/drishti.cyr is one file, one namespace).
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc, dr_fill,
+# dr_copy), src/bits.cyr (DrBr), src/trace.cyr (the traced readers), src/frame.cyr (DR_FRAME_MAX_DIM) and
+# src/h265_nal.cyr (the error band). Every symbol carries the h265_ prefix.
 #
-# All parse entry points take an RBSP buffer — the NAL payload AFTER
-# the two-byte header, with emulation-prevention bytes already
-# stripped (h265_nal_hdr_parse + dr_rbsp_extract feed this module).
+# Input is the RBSP behind the unit's two-byte header (h265_nal_hdr_parse, dr_rbsp_extract). Every element is read by a
+# traced reader under its name in the standard (dr_tr_enable( cap, 16 )), so a parse can be held to HM's.
 #
-# Derived from ITU-T Rec. H.265 (section numbers cited inline);
-# cross-checked against libde265 (vps.cc / sps.cc / pps.cc) and ffmpeg
-# (libavcodec/hevc_ps.c).
+# HOW A PARSE FAILS. A reader that has failed reads 0 from then on and keeps its first error, so a parser reads on and
+# asks once at the end; a value outside its range is such an error too (h265_ue, h265_se). What bounds a loop is in
+# range by then, or 0. Nothing is written before it is known to have room.
 #
-# Spec map:
-#   7.3.3    profile_tier_level()      7.4.4    its semantics
-#   7.3.2.1  video_parameter_set_rbsp  7.4.3.1  its semantics
-#   7.3.2.2  seq_parameter_set_rbsp    7.4.3.2.1 its semantics
-#   7.3.2.3  pic_parameter_set_rbsp    7.4.3.3.1 its semantics
-#   Table 6-1  SubWidthC / SubHeightC per chroma_format_idc
-#   A.4.1/A.4.2  level limits (the dimension cap, see h265_sps_parse)
+# What needs another set is not checked here: a PPS may come before its SPS, and an SPS before its VPS (7.4.2.4.2).
 #
-# Reserved-vs-forbidden policy: RESERVED fields (the PTL 43+1 tail —
-# constraint flags for Annex-A extension profiles — vps_reserved_
-# 0xffff_16bits, reserved_zero_2bits) are CAPTURED, never rejected:
-# the spec directs decoders to ignore their values for forward
-# compatibility. Range constraints ("shall be in the range of ...")
-# ARE enforced: violations return H265_ERR_RANGE.
+# Spec, ITU-T H.265 (V11) (01/2026):
+#   7.3.2.1, 7.4.3.1  video_parameter_set_rbsp( )       7.3.3, 7.4.4  profile_tier_level( )
+#   7.3.2.2, 7.4.3.2  seq_parameter_set_rbsp( )         7.3.4, 7.4.5  scaling_list_data( )
+#   7.3.2.3, 7.4.3.3  pic_parameter_set_rbsp( )         7.3.7, 7.4.8  st_ref_pic_set( )
+#   E.2.1, E.2.2, E.2.3  vui_parameters( ), hrd_parameters( ), sub_layer_hrd_parameters( )
+# Reserved bits and the extensions this version does not know are read past or left unread, as each clause tells a
+# decoder.
 
 # ================================================================
-# profile_tier_level — spec 7.3.3 (general block, profilePresentFlag):
-#
-#   general_profile_space                    u(2)
-#   general_tier_flag                        u(1)
-#   general_profile_idc                      u(5)
-#   general_profile_compatibility_flag[32]   u(1) each
-#   general_progressive_source_flag          u(1)
-#   general_interlaced_source_flag           u(1)
-#   general_non_packed_constraint_flag       u(1)
-#   general_frame_only_constraint_flag       u(1)
-#   43 bits — extension-profile constraint flags (max_12bit ... ) or
-#             general_reserved_zero_43bits, profile-dependent (7.4.4);
-#             captured raw, never validated
-#   1 bit  — general_inbld_flag or general_reserved_zero_bit (7.4.4)
-#   general_level_idc                        u(8)
-#   sub_layer_profile_present_flag[i]        u(1)   i in [0, mslm1)
-#   sub_layer_level_present_flag[i]          u(1)   i in [0, mslm1)
-#   if (mslm1 > 0) reserved_zero_2bits[i]    u(2)   i in [mslm1, 8)
-#   per sub-layer: profile block (88 bits) if profile-present,
-#                  sub_layer_level_idc u(8) if level-present
-#
-# Sub-layer PTL values are parsed for ALIGNMENT (the bit cursor must
-# land exactly at the end of the structure) and discarded at 0.7.0.
-#
-# H265Ptl layout (96 bytes, heap) — all fields widened to i64:
-#   +0:  profile_space           +8:  tier_flag
-#   +16: profile_idc             +24: compat_flags (32-bit raw;
-#                                     flag[j] = bit (31 - j))
-#   +32: progressive_source_flag +40: interlaced_source_flag
-#   +48: non_packed_flag         +56: frame_only_flag
-#   +64: constraint_43 (raw 43-bit tail, MSB-first)
-#   +72: inbld_flag              +80: level_idc
-#   +88: max_sub_layers_minus1 (as parsed against)
+# The records. Every field is an i64 but where a unit is given.
 # ================================================================
 
-# Parse profile_tier_level from a DrBr positioned at its first bit.
-# profile_present is profilePresentFlag; max_sub_layers_minus1 must be
-# in [0, 6] (7.4.3.1 / 7.4.3.2.1 bound both callers). Returns the
-# H265Ptl handle, or 0 with the fault latched in the reader's sticky
-# error: DR_ERR_TRUNCATED (bits run out), H265_ERR_RANGE (bad
-# max_sub_layers_minus1), DR_ERR_OOM.
-fn h265_ptl_parse(br, profile_present, max_sub_layers_minus1): i64 {
-    if (dr_br_err(br) != DR_OK) { return 0; }
-    if ((max_sub_layers_minus1 < 0) || (max_sub_layers_minus1 > 6)) {
-        dr_br_set_err(br, H265_ERR_RANGE);
+# H265Ptl: the general part of a profile_tier_level( ); the sub-layers' parts are read and not kept
+enum H265PtlRec {
+    H265PTL_SPACE       = 0;
+    H265PTL_TIER        = 8;
+    H265PTL_PROFILE     = 16;
+    H265PTL_COMPAT      = 24;    # general_profile_compatibility_flag[ j ] at bit 31 - j
+    H265PTL_PROGRESSIVE = 32;
+    H265PTL_INTERLACED  = 40;
+    H265PTL_NON_PACKED  = 48;
+    H265PTL_FRAME_ONLY  = 56;
+    H265PTL_CONSTRAINTS = 64;    # the 43 bits behind it, the first of them highest: flags of the later profiles
+    H265PTL_INBLD       = 72;
+    H265PTL_LEVEL       = 80;    # 30 times the level
+    H265PTL_SUB_LAYERS  = 88;    # maxNumSubLayersMinus1, as it was called with
+    H265PTL_SIZE        = 96;
+}
+
+# H265Vps. A decoder of one layer takes nothing from it: every value that matters stands in the SPS too.
+enum H265VpsRec {
+    H265VPS_ID              = 0;
+    H265VPS_BASE_INTERNAL   = 8;
+    H265VPS_BASE_AVAILABLE  = 16;
+    H265VPS_MAX_LAYERS_M1   = 24;
+    H265VPS_SUB_LAYERS_M1   = 32;
+    H265VPS_NESTING         = 40;
+    H265VPS_RESERVED        = 48;    # vps_reserved_0xffff_16bits, whatever it is
+    H265VPS_PTL             = 56;    # H265Ptl, in place
+    H265VPS_SIZE            = 152;
+}
+
+# H265Rps: a short-term reference picture set as (7-61) to (7-66) leave it: S0 the pictures before the current one, S1
+# those behind it, each from the nearest on. Their differences of PicOrderCnt, and which the current picture uses.
+enum H265RpsRec {
+    H265RPS_NEG    = 0;      # NumNegativePics
+    H265RPS_POS    = 8;      # NumPositivePics
+    H265RPS_USED0  = 16;     # UsedByCurrPicS0[ i ] at bit i
+    H265RPS_USED1  = 24;     # UsedByCurrPicS1[ i ] at bit i
+    H265RPS_DELTA0 = 32;     # DeltaPocS0[ 0..15 ]
+    H265RPS_DELTA1 = 160;    # DeltaPocS1[ 0..15 ]
+    H265RPS_SIZE   = 288;
+}
+
+# H265Sl: ScalingList[ sizeId ][ matrixId ][ i ] (7.3.4), a byte each in the order they are coded (the up-right diagonal
+# scan), 64 a list though those of 4x4 use 16; then the DC of the 16x16 and 32x32 ones.
+enum H265SlRec {
+    H265SL_LIST = 0;         # + sizeId * 384 + matrixId * 64 + i
+    H265SL_DC   = 1536;      # scaling_list_dc_coef_minus8 + 8: + ( sizeId - 2 ) * 6 + matrixId
+    H265SL_SIZE = 1552;
+}
+
+enum H265SpsRec {
+    H265SPS_BYTES           = 0;     # the bytes of the record in use: H265SPS_SETS + NUM_SETS * H265RPS_SIZE
+    H265SPS_VPS_ID          = 8;
+    H265SPS_SUB_LAYERS_M1   = 16;
+    H265SPS_NESTING         = 24;
+    H265SPS_ID              = 32;
+    H265SPS_CHROMA          = 40;    # chroma_format_idc
+    H265SPS_SEPARATE        = 48;    # separate_colour_plane_flag
+    H265SPS_W               = 56;    # pic_width_in_luma_samples
+    H265SPS_H               = 64;
+    H265SPS_WIN_L           = 72;    # conf_win_*_offset, in chroma samples
+    H265SPS_WIN_R           = 80;
+    H265SPS_WIN_T           = 88;
+    H265SPS_WIN_B           = 96;
+    H265SPS_DEPTH_Y         = 104;   # BitDepthY
+    H265SPS_DEPTH_C         = 112;   # BitDepthC
+    H265SPS_POC_BITS        = 120;   # log2_max_pic_order_cnt_lsb_minus4 + 4
+    H265SPS_OUT_W           = 128;   # the cropped picture, in luma samples
+    H265SPS_OUT_H           = 136;
+    H265SPS_DPB_M1          = 144;   # sps_max_dec_pic_buffering_minus1[ 0..6 ]
+    H265SPS_REORDER         = 200;   # sps_max_num_reorder_pics[ 0..6 ]
+    H265SPS_LATENCY_P1      = 256;   # sps_max_latency_increase_plus1[ 0..6 ]
+    H265SPS_MIN_CB          = 312;   # MinCbLog2SizeY
+    H265SPS_CTB             = 320;   # CtbLog2SizeY
+    H265SPS_MIN_TB          = 328;   # MinTbLog2SizeY
+    H265SPS_MAX_TB          = 336;   # MaxTbLog2SizeY
+    H265SPS_DEPTH_INTER     = 344;   # max_transform_hierarchy_depth_inter
+    H265SPS_DEPTH_INTRA     = 352;
+    H265SPS_SCALING         = 360;   # scaling_list_enabled_flag
+    H265SPS_AMP             = 368;
+    H265SPS_SAO             = 376;
+    H265SPS_PCM             = 384;   # pcm_enabled_flag
+    H265SPS_PCM_DEPTH_Y     = 392;   # PcmBitDepthY
+    H265SPS_PCM_DEPTH_C     = 400;
+    H265SPS_PCM_MIN         = 408;   # Log2MinIpcmCbSizeY
+    H265SPS_PCM_MAX         = 416;   # Log2MaxIpcmCbSizeY
+    H265SPS_PCM_NO_FILTER   = 424;   # pcm_loop_filter_disabled_flag
+    H265SPS_NUM_SETS        = 432;   # num_short_term_ref_pic_sets
+    H265SPS_LONG_TERM       = 440;   # long_term_ref_pics_present_flag
+    H265SPS_NUM_LT          = 448;   # num_long_term_ref_pics_sps
+    H265SPS_LT_USED         = 456;   # used_by_curr_pic_lt_sps_flag[ i ] at bit i
+    H265SPS_LT_POC          = 464;   # lt_ref_pic_poc_lsb_sps[ 0..31 ]
+    H265SPS_TMVP            = 720;   # sps_temporal_mvp_enabled_flag
+    H265SPS_STRONG          = 728;   # strong_intra_smoothing_enabled_flag
+    H265SPS_VUI             = 736;   # vui_parameters_present_flag
+    H265SPS_SAR_W           = 744;   # the sample aspect ratio, Table E.1 looked up; 0 : 0 where the stream does not say
+    H265SPS_SAR_H           = 752;
+    H265SPS_FULL_RANGE      = 760;   # video_full_range_flag
+    H265SPS_PRIMARIES       = 768;   # colour_primaries, transfer_characteristics, matrix_coeffs: 2 is unspecified
+    H265SPS_TRANSFER        = 776;
+    H265SPS_MATRIX          = 784;
+    H265SPS_CHROMA_LOC      = 792;   # chroma_sample_loc_type_top_field
+    H265SPS_FIELD_SEQ       = 800;   # field_seq_flag
+    H265SPS_TICK            = 808;   # vui_num_units_in_tick, 0 without timing
+    H265SPS_TIME_SCALE      = 816;   # vui_time_scale
+    H265SPS_EXT             = 824;   # the 8 bits behind sps_extension_present_flag: range 128, multilayer 64, 3D 32,
+    # screen content 16, 4 bits this version does not know
+    H265SPS_RANGE           = 832;   # sps_range_extension( )'s nine flags, transform_skip_rotation_enabled_flag 256 to
+    # cabac_bypass_alignment_enabled_flag 1
+    H265SPS_PTL             = 840;   # H265Ptl, in place
+    H265SPS_SL              = 936;   # H265Sl, in place: the lists of the stream or, SCALING without them, Table 7-5's
+    H265SPS_SETS            = 2488;  # H265Rps[ NUM_SETS ]
+    H265SPS_SIZE            = 20920; # with 64 of them
+}
+
+enum H265PpsRec {
+    H265PPS_BYTES           = 0;     # the bytes of the record in use: H265PPS_TILES + 2 * ( the widths and heights )
+    H265PPS_ID              = 8;
+    H265PPS_SPS_ID          = 16;
+    H265PPS_DEPENDENT       = 24;    # dependent_slice_segments_enabled_flag
+    H265PPS_OUTPUT_FLAG     = 32;    # output_flag_present_flag
+    H265PPS_EXTRA_BITS      = 40;    # num_extra_slice_header_bits
+    H265PPS_SIGN_HIDING     = 48;
+    H265PPS_CABAC_INIT      = 56;    # cabac_init_present_flag
+    H265PPS_REFS0_M1        = 64;    # num_ref_idx_l0_default_active_minus1
+    H265PPS_REFS1_M1        = 72;
+    H265PPS_INIT_QP_M26     = 80;    # signed
+    H265PPS_CONSTRAINED     = 88;    # constrained_intra_pred_flag
+    H265PPS_TSKIP           = 96;    # transform_skip_enabled_flag
+    H265PPS_CU_QP           = 104;   # cu_qp_delta_enabled_flag
+    H265PPS_CU_QP_DEPTH     = 112;   # diff_cu_qp_delta_depth
+    H265PPS_CB_QP           = 120;   # pps_cb_qp_offset, signed
+    H265PPS_CR_QP           = 128;
+    H265PPS_SLICE_CHROMA_QP = 136;   # pps_slice_chroma_qp_offsets_present_flag
+    H265PPS_WP              = 144;   # weighted_pred_flag
+    H265PPS_WP_BI           = 152;
+    H265PPS_BYPASS          = 160;   # transquant_bypass_enabled_flag
+    H265PPS_TILES_ON        = 168;   # tiles_enabled_flag
+    H265PPS_SYNC            = 176;   # entropy_coding_sync_enabled_flag
+    H265PPS_COLS_M1         = 184;   # num_tile_columns_minus1
+    H265PPS_ROWS_M1         = 192;
+    H265PPS_UNIFORM         = 200;   # uniform_spacing_flag
+    H265PPS_ACROSS_TILES    = 208;   # loop_filter_across_tiles_enabled_flag
+    H265PPS_ACROSS_SLICES   = 216;   # pps_loop_filter_across_slices_enabled_flag
+    H265PPS_DBF_OVERRIDE    = 224;   # deblocking_filter_override_enabled_flag
+    H265PPS_DBF_OFF         = 232;   # pps_deblocking_filter_disabled_flag
+    H265PPS_BETA            = 240;   # pps_beta_offset_div2, signed
+    H265PPS_TC              = 248;
+    H265PPS_SCALING         = 256;   # pps_scaling_list_data_present_flag
+    H265PPS_LISTS_MOD       = 264;   # lists_modification_present_flag
+    H265PPS_PAR_MERGE       = 272;   # Log2ParMrgLevel
+    H265PPS_HDR_EXT         = 280;   # slice_segment_header_extension_present_flag
+    H265PPS_EXT             = 288;   # as H265SPS_EXT
+    H265PPS_TSKIP_MAX       = 296;   # Log2MaxTransformSkipSize
+    H265PPS_CROSS           = 304;   # cross_component_prediction_enabled_flag
+    H265PPS_CHROMA_QP_LIST  = 312;   # chroma_qp_offset_list_enabled_flag
+    H265PPS_SAO_SHIFT_Y     = 320;   # log2_sao_offset_scale_luma
+    H265PPS_SAO_SHIFT_C     = 328;
+    H265PPS_SL              = 336;   # H265Sl, in place, where SCALING is 1
+    H265PPS_TILES           = 1888;  # column_width_minus1[ 0..COLS_M1 ), then row_height_minus1[ 0..ROWS_M1 ), 16 bits
+    # each; where UNIFORM is 1, none
+    H265PPS_MAX_TILES       = 1024;  # columns, and rows: a picture of DR_FRAME_MAX_DIM samples has no more CTBs a side
+    H265PPS_SIZE            = 5984;
+}
+
+# ================================================================
+# Readers
+# ================================================================
+
+enum H265Ue {
+    H265_UE_ANY = 4294967294;   # 2^32 - 2, the most a ue(v) can say: no limit
+}
+# ue(v) of at most `most`, else `code` is the reader's error. 0 once it has one. Where a value outside its range harms
+# nothing here (the VUI, the HRD parameters, what only a VPS says), it is no reason to refuse a stream: H265_UE_ANY.
+fn h265_ue(br, name, most, code): i64 {
+    var v = 0;
+    if (dr_tr_ue(br, name, &v) != DR_OK) { return 0; }
+    if (v > most) {
+        dr_br_set_err(br, code);
         return 0;
     }
-    var ptl = dr_alloc(96);
-    if (ptl == 0) {
-        dr_br_set_err(br, DR_ERR_OOM);
+    return v;
+}
+# se(v) between least and most
+fn h265_se(br, name, least, most, code): i64 {
+    var v = 0;
+    if (dr_tr_se(br, name, &v) != DR_OK) { return 0; }
+    if ((v < least) || (v > most)) {
+        dr_br_set_err(br, code);
         return 0;
     }
-    store64(ptl, 0);
-    store64(ptl + 8, 0);
-    store64(ptl + 16, 0);
-    store64(ptl + 24, 0);
-    store64(ptl + 32, 0);
-    store64(ptl + 40, 0);
-    store64(ptl + 48, 0);
-    store64(ptl + 56, 0);
-    store64(ptl + 64, 0);
-    store64(ptl + 72, 0);
-    store64(ptl + 80, 0);
-    store64(ptl + 88, max_sub_layers_minus1);
-    if (profile_present) {
-        store64(ptl, dr_br_read_bits(br, 2));        # general_profile_space
-        store64(ptl + 8, dr_br_read_bits(br, 1));    # general_tier_flag
-        store64(ptl + 16, dr_br_read_bits(br, 5));   # general_profile_idc
-        # 32 compatibility flags as one MSB-first word: flag[0] lands
-        # in bit 31, flag[j] in bit (31 - j).
-        store64(ptl + 24, dr_br_read_bits(br, 32));
-        store64(ptl + 32, dr_br_read_bits(br, 1));   # progressive_source
-        store64(ptl + 40, dr_br_read_bits(br, 1));   # interlaced_source
-        store64(ptl + 48, dr_br_read_bits(br, 1));   # non_packed_constraint
-        store64(ptl + 56, dr_br_read_bits(br, 1));   # frame_only_constraint
-        # 43-bit tail — dr_br_read_bits caps at 32, so 32 + 11.
-        var hi = dr_br_read_bits(br, 32);
-        var lo = dr_br_read_bits(br, 11);
-        store64(ptl + 64, (hi << 11) + lo);
-        store64(ptl + 72, dr_br_read_bits(br, 1));   # inbld / reserved bit
+    return v;
+}
+# A reader over rbsp[0..len), or 0 with the reason at *out_err.
+fn h265_reader(rbsp, len, out_err): i64 {
+    store64(out_err, DR_OK);
+    var br = dr_br_init(rbsp, len);
+    if (br == 0) {
+        store64(out_err, DR_ERR_OOM);
+        if (len < 0) { store64(out_err, DR_ERR_BOUNDS); }
     }
-    store64(ptl + 80, dr_br_read_bits(br, 8));       # general_level_idc
-    # Sub-layer presence flags + alignment + (discarded) payloads.
-    # sub_layer_*_present_flag[i] pairs pack into one word: profile-
-    # present in bit (2i + 1), level-present in bit (2i) of the read.
-    var present = 0;
-    if (max_sub_layers_minus1 > 0) {
-        present = dr_br_read_bits(br, max_sub_layers_minus1 * 2);
-        # reserved_zero_2bits[i] for i in [mslm1, 8) — captured to
-        # keep alignment, value ignored (reserved; 7.3.3).
-        dr_br_read_bits(br, (8 - max_sub_layers_minus1) * 2);
+    return br;
+}
+
+# ================================================================
+# profile_tier_level( 1, sub_m1 ) (7.3.3) into the H265Ptl at p. The 43 bits behind general_frame_only_constraint_flag
+# mean one thing or another by the profile, and their number does not: they are read as one.
+# ================================================================
+fn h265_ptl_read(br, p, sub_m1): i64 {
+    store64(p + H265PTL_SUB_LAYERS, sub_m1);
+    store64(p + H265PTL_SPACE, dr_tr_u(br, 2, "general_profile_space"));
+    store64(p + H265PTL_TIER, dr_tr_flag(br, "general_tier_flag"));
+    store64(p + H265PTL_PROFILE, dr_tr_u(br, 5, "general_profile_idc"));
+    var compat = 0;
+    var j = 0;
+    while (j < 32) {
+        compat = (compat << 1) | dr_tr_flag(br, "general_profile_compatibility_flag");
+        j = j + 1;
+    }
+    store64(p + H265PTL_COMPAT, compat);
+    store64(p + H265PTL_PROGRESSIVE, dr_tr_flag(br, "general_progressive_source_flag"));
+    store64(p + H265PTL_INTERLACED, dr_tr_flag(br, "general_interlaced_source_flag"));
+    store64(p + H265PTL_NON_PACKED, dr_tr_flag(br, "general_non_packed_constraint_flag"));
+    store64(p + H265PTL_FRAME_ONLY, dr_tr_flag(br, "general_frame_only_constraint_flag"));
+    store64(p + H265PTL_CONSTRAINTS, h265_ptl_43(br, "general_constraint_43bits"));
+    store64(p + H265PTL_INBLD, dr_tr_flag(br, "general_inbld_flag"));
+    store64(p + H265PTL_LEVEL, dr_tr_u(br, 8, "general_level_idc"));
+    var profiles = 0;   # sub_layer_profile_present_flag[ i ] at bit i
+    var levels = 0;
+    var i = 0;
+    while (i < sub_m1) {
+        profiles = profiles | (dr_tr_flag(br, "sub_layer_profile_present_flag") << i);
+        levels = levels | (dr_tr_flag(br, "sub_layer_level_present_flag") << i);
+        i = i + 1;
+    }
+    if (sub_m1 > 0) {
+        while (i < 8) {
+            dr_tr_u(br, 2, "reserved_zero_2bits");
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while (i < sub_m1) {
+        if (((profiles >> i) & 1) != 0) {
+            dr_tr_u(br, 2, "sub_layer_profile_space");
+            dr_tr_flag(br, "sub_layer_tier_flag");
+            dr_tr_u(br, 5, "sub_layer_profile_idc");
+            j = 0;
+            while (j < 32) {
+                dr_tr_flag(br, "sub_layer_profile_compatibility_flag");
+                j = j + 1;
+            }
+            dr_tr_flag(br, "sub_layer_progressive_source_flag");
+            dr_tr_flag(br, "sub_layer_interlaced_source_flag");
+            dr_tr_flag(br, "sub_layer_non_packed_constraint_flag");
+            dr_tr_flag(br, "sub_layer_frame_only_constraint_flag");
+            h265_ptl_43(br, "sub_layer_constraint_43bits");
+            dr_tr_flag(br, "sub_layer_inbld_flag");
+        }
+        if (((levels >> i) & 1) != 0) { dr_tr_u(br, 8, "sub_layer_level_idc"); }
+        i = i + 1;
+    }
+    return DR_OK;
+}
+fn h265_ptl_43(br, name): i64 {
+    var pos = dr_br_bit_pos(br);
+    var v = dr_br_read_bits(br, 32) << 11;
+    v = v | dr_br_read_bits(br, 11);
+    if ((DR_TR_ON != 0) && (dr_br_err(br) == DR_OK)) { dr_tr_emit(DR_TR_BASE + pos, name, v); }
+    return v;
+}
+
+fn h265_ptl_profile_space(p): i64 { return load64(p + H265PTL_SPACE); }
+fn h265_ptl_tier_flag(p): i64 { return load64(p + H265PTL_TIER); }
+fn h265_ptl_profile_idc(p): i64 { return load64(p + H265PTL_PROFILE); }
+fn h265_ptl_compat_flags(p): i64 { return load64(p + H265PTL_COMPAT); }
+# general_profile_compatibility_flag[ j ], 0 for a j that is none
+fn h265_ptl_compat_flag(p, j): i64 {
+    if ((j < 0) || (j > 31)) { return 0; }
+    return (load64(p + H265PTL_COMPAT) >> (31 - j)) & 1;
+}
+fn h265_ptl_progressive_source(p): i64 { return load64(p + H265PTL_PROGRESSIVE); }
+fn h265_ptl_interlaced_source(p): i64 { return load64(p + H265PTL_INTERLACED); }
+fn h265_ptl_non_packed(p): i64 { return load64(p + H265PTL_NON_PACKED); }
+fn h265_ptl_frame_only(p): i64 { return load64(p + H265PTL_FRAME_ONLY); }
+fn h265_ptl_constraint_bits(p): i64 { return load64(p + H265PTL_CONSTRAINTS); }
+fn h265_ptl_inbld(p): i64 { return load64(p + H265PTL_INBLD); }
+fn h265_ptl_level_idc(p): i64 { return load64(p + H265PTL_LEVEL); }
+fn h265_ptl_max_sub_layers_minus1(p): i64 { return load64(p + H265PTL_SUB_LAYERS); }
+
+# ================================================================
+# hrd_parameters( common, sub_m1 ) (E.2.2), read and not kept: buffering is a player's business. `had` is what the last
+# one's common part said, for one without its own (vps cprms_present_flag 0): 1 nal_hrd_parameters_present_flag,
+# 2 vcl_hrd_parameters_present_flag, 4 sub_pic_hrd_params_present_flag. Returns this one's.
+# ================================================================
+fn h265_hrd_read(br, common, sub_m1, had, code): i64 {
+    if (common != 0) {
+        had = dr_tr_flag(br, "nal_hrd_parameters_present_flag");
+        had = had | (dr_tr_flag(br, "vcl_hrd_parameters_present_flag") << 1);
+        if (had != 0) {
+            var sub = dr_tr_flag(br, "sub_pic_hrd_params_present_flag");
+            if (sub != 0) {
+                dr_tr_u(br, 8, "tick_divisor_minus2");
+                dr_tr_u(br, 5, "du_cpb_removal_delay_increment_length_minus1");
+                dr_tr_flag(br, "sub_pic_cpb_params_in_pic_timing_sei_flag");
+                dr_tr_u(br, 5, "dpb_output_delay_du_length_minus1");
+            }
+            dr_tr_u(br, 4, "bit_rate_scale");
+            dr_tr_u(br, 4, "cpb_size_scale");
+            if (sub != 0) { dr_tr_u(br, 4, "cpb_size_du_scale"); }
+            dr_tr_u(br, 5, "initial_cpb_removal_delay_length_minus1");
+            dr_tr_u(br, 5, "au_cpb_removal_delay_length_minus1");
+            dr_tr_u(br, 5, "dpb_output_delay_length_minus1");
+            had = had | (sub << 2);
+        }
     }
     var i = 0;
-    while (i < max_sub_layers_minus1) {
-        var shift = (max_sub_layers_minus1 - 1 - i) * 2;
-        if ((present >> (shift + 1)) & 1) {
-            # sub_layer profile block: 2+1+5+32+4+43+1 = 88 bits,
-            # same shape as the general block (7.3.3). Discarded.
-            dr_br_read_bits(br, 32);
-            dr_br_read_bits(br, 32);
-            dr_br_read_bits(br, 24);
+    while (i <= sub_m1) {
+        var fixed = dr_tr_flag(br, "fixed_pic_rate_general_flag");
+        if (fixed == 0) { fixed = dr_tr_flag(br, "fixed_pic_rate_within_cvs_flag"); }
+        var low_delay = 0;
+        if (fixed != 0) {
+            h265_ue(br, "elemental_duration_in_tc_minus1", H265_UE_ANY, code);
+        } else {
+            low_delay = dr_tr_flag(br, "low_delay_hrd_flag");
         }
-        if ((present >> shift) & 1) {
-            dr_br_read_bits(br, 8);   # sub_layer_level_idc[i]
+        var cpbs = 1;
+        if (low_delay == 0) { cpbs = h265_ue(br, "cpb_cnt_minus1", 31, code) + 1; }
+        var kinds = (had & 1) + ((had >> 1) & 1);
+        while (kinds > 0) {   # sub_layer_hrd_parameters( i ), the NAL's, then the VCL's (E.2.3)
+            var k = 0;
+            while (k < cpbs) {
+                h265_ue(br, "bit_rate_value_minus1", H265_UE_ANY, code);
+                h265_ue(br, "cpb_size_value_minus1", H265_UE_ANY, code);
+                if ((had & 4) != 0) {
+                    h265_ue(br, "cpb_size_du_value_minus1", H265_UE_ANY, code);
+                    h265_ue(br, "bit_rate_du_value_minus1", H265_UE_ANY, code);
+                }
+                dr_tr_flag(br, "cbr_flag");
+                k = k + 1;
+            }
+            kinds = kinds - 1;
         }
         i = i + 1;
     }
-    if (dr_br_err(br) != DR_OK) { return 0; }
-    return ptl;
+    return had;
 }
 
-fn h265_ptl_profile_space(ptl): i64 { return load64(ptl); }
-fn h265_ptl_tier_flag(ptl): i64 { return load64(ptl + 8); }
-fn h265_ptl_profile_idc(ptl): i64 { return load64(ptl + 16); }
-fn h265_ptl_compat_flags(ptl): i64 { return load64(ptl + 24); }
-
-# general_profile_compatibility_flag[j] (7.3.3), j in [0, 31];
-# out-of-range j returns 0.
-fn h265_ptl_compat_flag(ptl, j): i64 {
-    if ((j < 0) || (j > 31)) { return 0; }
-    return (load64(ptl + 24) >> (31 - j)) & 1;
-}
-
-fn h265_ptl_progressive_source(ptl): i64 { return load64(ptl + 32); }
-fn h265_ptl_interlaced_source(ptl): i64 { return load64(ptl + 40); }
-fn h265_ptl_non_packed(ptl): i64 { return load64(ptl + 48); }
-fn h265_ptl_frame_only(ptl): i64 { return load64(ptl + 56); }
-fn h265_ptl_constraint_bits(ptl): i64 { return load64(ptl + 64); }
-fn h265_ptl_inbld(ptl): i64 { return load64(ptl + 72); }
-fn h265_ptl_level_idc(ptl): i64 { return load64(ptl + 80); }
-fn h265_ptl_max_sub_layers_minus1(ptl): i64 { return load64(ptl + 88); }
-
 # ================================================================
-# VPS (minimal) — spec 7.3.2.1 video_parameter_set_rbsp() prefix:
-#
-#   vps_video_parameter_set_id     u(4)
-#   vps_base_layer_internal_flag   u(1)
-#   vps_base_layer_available_flag  u(1)
-#   vps_max_layers_minus1          u(6)
-#   vps_max_sub_layers_minus1      u(3)   — [0, 6] (7.4.3.1)
-#   vps_temporal_id_nesting_flag   u(1)
-#   vps_reserved_0xffff_16bits     u(16)  — captured, never rejected
-#                                    (7.4.3.1: decoders ignore value)
-#   profile_tier_level(1, vps_max_sub_layers_minus1)
-#   ... (sub-layer ordering info et seq. — out of the 0.7.0 cut)
-#
-# H265Vps layout (64 bytes, heap):
-#   +0:  vps_id                   +8:  base_layer_internal_flag
-#   +16: base_layer_available_flag +24: max_layers_minus1
-#   +32: max_sub_layers_minus1    +40: temporal_id_nesting_flag
-#   +48: reserved_0xffff_16bits   +56: H265Ptl handle
+# VPS (7.3.2.1): the H265Vps, or 0 with the reason at *out_err: DR_ERR_TRUNCATED, DR_ERR_BAD_VLC, H265_ERR_BAD_VPS,
+# DR_ERR_OOM, DR_ERR_BOUNDS (a negative len). An extension is left unread, as 7.4.3.1 tells a decoder of one layer.
 # ================================================================
-
-# Parse the minimal VPS prefix from rbsp[0..len) (EPB-stripped, header
-# excluded). Returns the H265Vps handle, or 0 with the code at
-# *out_err: DR_ERR_TRUNCATED, H265_ERR_RANGE (vps_max_sub_layers_
-# minus1 > 6), DR_ERR_OOM, DR_ERR_BOUNDS (negative len).
 fn h265_vps_parse(rbsp, len, out_err): i64 {
-    store64(out_err, DR_OK);
-    var br = dr_br_init(rbsp, len);
-    if (br == 0) {
-        if (len < 0) { store64(out_err, DR_ERR_BOUNDS); } else { store64(out_err, DR_ERR_OOM); }
-        return 0;
-    }
-    var vps_id = dr_br_read_bits(br, 4);       # vps_video_parameter_set_id
-    var bl_int = dr_br_read_bits(br, 1);       # vps_base_layer_internal_flag
-    var bl_avail = dr_br_read_bits(br, 1);     # vps_base_layer_available_flag
-    var max_layers_m1 = dr_br_read_bits(br, 6);   # vps_max_layers_minus1
-    var max_sub_m1 = dr_br_read_bits(br, 3);   # vps_max_sub_layers_minus1
-    var nesting = dr_br_read_bits(br, 1);      # vps_temporal_id_nesting_flag
-    var reserved = dr_br_read_bits(br, 16);    # vps_reserved_0xffff_16bits
-    if (dr_br_err(br) != DR_OK) {
-        store64(out_err, dr_br_err(br));
-        return 0;
-    }
-    # 7.4.3.1: vps_max_sub_layers_minus1 shall be in [0, 6].
-    if (max_sub_m1 > 6) {
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    var ptl = h265_ptl_parse(br, 1, max_sub_m1);
-    if (ptl == 0) {
-        store64(out_err, dr_br_err(br));
-        return 0;
-    }
-    var vps = dr_alloc(64);
-    if (vps == 0) {
+    var br = h265_reader(rbsp, len, out_err);
+    if (br == 0) { return 0; }
+    var v = dr_alloc(H265VPS_SIZE);
+    if (v == 0) {
         store64(out_err, DR_ERR_OOM);
         return 0;
     }
-    store64(vps, vps_id);
-    store64(vps + 8, bl_int);
-    store64(vps + 16, bl_avail);
-    store64(vps + 24, max_layers_m1);
-    store64(vps + 32, max_sub_m1);
-    store64(vps + 40, nesting);
-    store64(vps + 48, reserved);
-    store64(vps + 56, ptl);
-    return vps;
-}
-
-fn h265_vps_id(v): i64 { return load64(v); }
-fn h265_vps_base_layer_internal(v): i64 { return load64(v + 8); }
-fn h265_vps_base_layer_available(v): i64 { return load64(v + 16); }
-fn h265_vps_max_layers_minus1(v): i64 { return load64(v + 24); }
-fn h265_vps_max_sub_layers_minus1(v): i64 { return load64(v + 32); }
-fn h265_vps_temporal_id_nesting(v): i64 { return load64(v + 40); }
-fn h265_vps_reserved_0xffff(v): i64 { return load64(v + 48); }
-fn h265_vps_ptl(v): i64 { return load64(v + 56); }
-
-# ================================================================
-# SPS through the sizing block — spec 7.3.2.2 seq_parameter_set_rbsp()
-# prefix:
-#
-#   sps_video_parameter_set_id           u(4)
-#   sps_max_sub_layers_minus1            u(3)   — [0, 6]
-#   sps_temporal_id_nesting_flag         u(1)
-#   profile_tier_level(1, sps_max_sub_layers_minus1)
-#   sps_seq_parameter_set_id             ue(v)  — [0, 15]
-#   chroma_format_idc                    ue(v)  — [0, 3]
-#   if (chroma_format_idc == 3)
-#     separate_colour_plane_flag         u(1)
-#   pic_width_in_luma_samples            ue(v)  — != 0
-#   pic_height_in_luma_samples           ue(v)  — != 0
-#   conformance_window_flag              u(1)
-#   if (conformance_window_flag)
-#     conf_win_{left,right,top,bottom}_offset  ue(v) x4
-#   bit_depth_luma_minus8                ue(v)  — [0, 8]
-#   bit_depth_chroma_minus8              ue(v)  — [0, 8]
-#   log2_max_pic_order_cnt_lsb_minus4    ue(v)  — [0, 12]
-#   --- 0.7.0 stops cleanly here (sizing block complete) ---
-#
-# Computed output dimensions (7.4.3.2.1, Table 6-1): the conformance
-# cropping window is expressed in chroma units —
-#   width  = pic_width  - SubWidthC  * (conf_win_left + conf_win_right)
-#   height = pic_height - SubHeightC * (conf_win_top  + conf_win_bottom)
-# SubWidthC/SubHeightC: idc 0 (mono) -> 1,1; 1 (4:2:0) -> 2,2;
-# 2 (4:2:2) -> 2,1; 3 (4:4:4) -> 1,1 (also 1,1 when separate_colour_
-# plane_flag == 1: ChromaArrayType == 0, Table 6-1).
-#
-# H265Sps layout (144 bytes, heap):
-#   +0:   vps_id                    +8:   max_sub_layers_minus1
-#   +16:  temporal_id_nesting_flag  +24:  H265Ptl handle
-#   +32:  sps_id                    +40:  chroma_format_idc
-#   +48:  separate_colour_plane_flag
-#   +56:  pic_width_in_luma_samples +64:  pic_height_in_luma_samples
-#   +72:  conf_win_left_offset      +80:  conf_win_right_offset
-#   +88:  conf_win_top_offset       +96:  conf_win_bottom_offset
-#   +104: bit_depth_luma  (BitDepthY  = minus8 + 8, 7.4.3.2.1)
-#   +112: bit_depth_chroma (BitDepthC = minus8 + 8)
-#   +120: log2_max_pic_order_cnt_lsb (minus4 + 4, range [4, 16])
-#   +128: width  (computed cropped display width)
-#   +136: height (computed cropped display height)
-# ================================================================
-
-# Parse the SPS sizing prefix from rbsp[0..len) (EPB-stripped, header
-# excluded). Returns the H265Sps handle, or 0 with the code at
-# *out_err:
-#   DR_ERR_TRUNCATED — bits run out mid-field
-#   DR_ERR_BAD_VLC   — malformed exp-Golomb (> 31 leading zeros)
-#   H265_ERR_RANGE   — a "shall be in the range" constraint violated
-#                      (7.4.3.2.1), incl. zero dimensions and a
-#                      cropping window that consumes the whole picture
-#   DR_ERR_OVERSIZE  — width/height > DR_FRAME_MAX_DIM (16384): a
-#                      picture no DrFrame can hold
-#   DR_ERR_OOM / DR_ERR_BOUNDS (negative len)
-fn h265_sps_parse(rbsp, len, out_err): i64 {
-    store64(out_err, DR_OK);
-    var br = dr_br_init(rbsp, len);
-    if (br == 0) {
-        if (len < 0) { store64(out_err, DR_ERR_BOUNDS); } else { store64(out_err, DR_ERR_OOM); }
-        return 0;
+    store64(v + H265VPS_ID, dr_tr_u(br, 4, "vps_video_parameter_set_id"));
+    store64(v + H265VPS_BASE_INTERNAL, dr_tr_flag(br, "vps_base_layer_internal_flag"));
+    store64(v + H265VPS_BASE_AVAILABLE, dr_tr_flag(br, "vps_base_layer_available_flag"));
+    store64(v + H265VPS_MAX_LAYERS_M1, dr_tr_u(br, 6, "vps_max_layers_minus1"));
+    var sub_m1 = dr_tr_u(br, 3, "vps_max_sub_layers_minus1");
+    if (sub_m1 > 6) {
+        dr_br_set_err(br, H265_ERR_BAD_VPS);
+        sub_m1 = 0;
     }
-    var vps_id = dr_br_read_bits(br, 4);      # sps_video_parameter_set_id
-    var max_sub_m1 = dr_br_read_bits(br, 3);  # sps_max_sub_layers_minus1
-    var nesting = dr_br_read_bits(br, 1);     # sps_temporal_id_nesting_flag
-    if (dr_br_err(br) != DR_OK) {
-        store64(out_err, dr_br_err(br));
-        return 0;
+    store64(v + H265VPS_SUB_LAYERS_M1, sub_m1);
+    store64(v + H265VPS_NESTING, dr_tr_flag(br, "vps_temporal_id_nesting_flag"));
+    store64(v + H265VPS_RESERVED, dr_tr_u(br, 16, "vps_reserved_0xffff_16bits"));
+    h265_ptl_read(br, v + H265VPS_PTL, sub_m1);
+    var i = sub_m1;
+    if (dr_tr_flag(br, "vps_sub_layer_ordering_info_present_flag") != 0) { i = 0; }
+    while (i <= sub_m1) {
+        h265_ue(br, "vps_max_dec_pic_buffering_minus1", H265_UE_ANY, H265_ERR_BAD_VPS);
+        h265_ue(br, "vps_max_num_reorder_pics", H265_UE_ANY, H265_ERR_BAD_VPS);
+        h265_ue(br, "vps_max_latency_increase_plus1", H265_UE_ANY, H265_ERR_BAD_VPS);
+        i = i + 1;
     }
-    # 7.4.3.2.1: sps_max_sub_layers_minus1 shall be in [0, 6].
-    if (max_sub_m1 > 6) {
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
+    var layers = dr_tr_u(br, 6, "vps_max_layer_id") + 1;
+    var sets = h265_ue(br, "vps_num_layer_sets_minus1", 1023, H265_ERR_BAD_VPS);
+    i = sets * layers;   # layer_id_included_flag[ 1..sets ][ 0..vps_max_layer_id ]
+    while ((i > 0) && (dr_br_err(br) == DR_OK)) {
+        dr_tr_flag(br, "layer_id_included_flag");
+        i = i - 1;
     }
-    var ptl = h265_ptl_parse(br, 1, max_sub_m1);
-    if (ptl == 0) {
-        store64(out_err, dr_br_err(br));
-        return 0;
-    }
-    var sps_id = 0;
-    var rc = dr_ue_read(br, &sps_id);         # sps_seq_parameter_set_id
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    if (sps_id > 15) {                        # 7.4.3.2.1: [0, 15]
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    var chroma = 0;
-    rc = dr_ue_read(br, &chroma);             # chroma_format_idc
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    if (chroma > 3) {                         # 7.4.3.2.1: [0, 3]
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    var sep_plane = 0;
-    if (chroma == 3) {
-        sep_plane = dr_br_read_bits(br, 1);   # separate_colour_plane_flag
-    }
-    var pic_w = 0;
-    rc = dr_ue_read(br, &pic_w);              # pic_width_in_luma_samples
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    var pic_h = 0;
-    rc = dr_ue_read(br, &pic_h);              # pic_height_in_luma_samples
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    # 7.4.3.2.1: shall not be equal to 0.
-    if ((pic_w == 0) || (pic_h == 0)) {
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    # Dimension cap, before any dimension math: a side above
-    # DR_FRAME_MAX_DIM (16384, src/frame.cyr) is a picture no DrFrame
-    # can hold. A.4.2 / Table A.8 admit up to Sqrt(MaxLumaPs * 8) =
-    # Sqrt(35651584 * 8) = 16888 per side at level 6.x: drishti refuses
-    # the extreme aspect ratios past 16384 by design.
-    if ((pic_w > DR_FRAME_MAX_DIM) || (pic_h > DR_FRAME_MAX_DIM)) {
-        store64(out_err, DR_ERR_OVERSIZE);
-        return 0;
-    }
-    var win_l = 0;
-    var win_r = 0;
-    var win_t = 0;
-    var win_b = 0;
-    var conf_win = dr_br_read_bits(br, 1);    # conformance_window_flag
-    if (conf_win) {
-        rc = dr_ue_read(br, &win_l);          # conf_win_left_offset
-        if (rc != DR_OK) { store64(out_err, rc); return 0; }
-        rc = dr_ue_read(br, &win_r);          # conf_win_right_offset
-        if (rc != DR_OK) { store64(out_err, rc); return 0; }
-        rc = dr_ue_read(br, &win_t);          # conf_win_top_offset
-        if (rc != DR_OK) { store64(out_err, rc); return 0; }
-        rc = dr_ue_read(br, &win_b);          # conf_win_bottom_offset
-        if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    }
-    var bd_luma_m8 = 0;
-    rc = dr_ue_read(br, &bd_luma_m8);         # bit_depth_luma_minus8
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    var bd_chroma_m8 = 0;
-    rc = dr_ue_read(br, &bd_chroma_m8);       # bit_depth_chroma_minus8
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    var log2_poc_m4 = 0;
-    rc = dr_ue_read(br, &log2_poc_m4);        # log2_max_pic_order_cnt_lsb_minus4
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    if (dr_br_err(br) != DR_OK) {
-        # Catches the unchecked separate_colour_plane_flag /
-        # conformance_window_flag single-bit reads.
-        store64(out_err, dr_br_err(br));
-        return 0;
-    }
-    # 7.4.3.2.1 ranges.
-    if ((bd_luma_m8 > 8) || (bd_chroma_m8 > 8)) {    # [0, 8]
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    if (log2_poc_m4 > 12) {                          # [0, 12]
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    # Table 6-1: SubWidthC / SubHeightC. separate_colour_plane == 1
-    # means ChromaArrayType == 0 -> treated as monochrome (1, 1).
-    var sub_w = 1;
-    var sub_h = 1;
-    if (sep_plane == 0) {
-        if (chroma == 1) { sub_w = 2; sub_h = 2; }   # 4:2:0
-        if (chroma == 2) { sub_w = 2; sub_h = 1; }   # 4:2:2
-    }
-    # 7.4.3.2.1: the cropping window shall not consume the picture —
-    # SubWidthC*(left+right) < pic_width, SubHeightC*(top+bottom) <
-    # pic_height.
-    var crop_w = sub_w * (win_l + win_r);
-    var crop_h = sub_h * (win_t + win_b);
-    if ((crop_w >= pic_w) || (crop_h >= pic_h)) {
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    var sps = dr_alloc(144);
-    if (sps == 0) {
-        store64(out_err, DR_ERR_OOM);
-        return 0;
-    }
-    store64(sps, vps_id);
-    store64(sps + 8, max_sub_m1);
-    store64(sps + 16, nesting);
-    store64(sps + 24, ptl);
-    store64(sps + 32, sps_id);
-    store64(sps + 40, chroma);
-    store64(sps + 48, sep_plane);
-    store64(sps + 56, pic_w);
-    store64(sps + 64, pic_h);
-    store64(sps + 72, win_l);
-    store64(sps + 80, win_r);
-    store64(sps + 88, win_t);
-    store64(sps + 96, win_b);
-    store64(sps + 104, bd_luma_m8 + 8);      # BitDepthY (7.4.3.2.1)
-    store64(sps + 112, bd_chroma_m8 + 8);    # BitDepthC
-    store64(sps + 120, log2_poc_m4 + 4);     # MaxPicOrderCntLsb = 2^this
-    store64(sps + 128, pic_w - crop_w);      # cropped display width
-    store64(sps + 136, pic_h - crop_h);      # cropped display height
-    return sps;
-}
-
-fn h265_sps_vps_id(s): i64 { return load64(s); }
-fn h265_sps_max_sub_layers_minus1(s): i64 { return load64(s + 8); }
-fn h265_sps_temporal_id_nesting(s): i64 { return load64(s + 16); }
-fn h265_sps_ptl(s): i64 { return load64(s + 24); }
-fn h265_sps_id(s): i64 { return load64(s + 32); }
-fn h265_sps_chroma_format_idc(s): i64 { return load64(s + 40); }
-fn h265_sps_separate_colour_plane(s): i64 { return load64(s + 48); }
-fn h265_sps_pic_width(s): i64 { return load64(s + 56); }
-fn h265_sps_pic_height(s): i64 { return load64(s + 64); }
-fn h265_sps_conf_win_left(s): i64 { return load64(s + 72); }
-fn h265_sps_conf_win_right(s): i64 { return load64(s + 80); }
-fn h265_sps_conf_win_top(s): i64 { return load64(s + 88); }
-fn h265_sps_conf_win_bottom(s): i64 { return load64(s + 96); }
-fn h265_sps_bit_depth_luma(s): i64 { return load64(s + 104); }
-fn h265_sps_bit_depth_chroma(s): i64 { return load64(s + 112); }
-fn h265_sps_log2_max_poc_lsb(s): i64 { return load64(s + 120); }
-fn h265_sps_width(s): i64 { return load64(s + 128); }
-fn h265_sps_height(s): i64 { return load64(s + 136); }
-
-# ================================================================
-# PPS (minimal) — spec 7.3.2.3 pic_parameter_set_rbsp() prefix:
-#
-#   pps_pic_parameter_set_id               ue(v) — [0, 63]
-#   pps_seq_parameter_set_id               ue(v) — [0, 15]
-#   dependent_slice_segments_enabled_flag  u(1)
-#   output_flag_present_flag               u(1)
-#   num_extra_slice_header_bits            u(3)  — reserved > 2;
-#                                            captured, not rejected
-#   sign_data_hiding_enabled_flag          u(1)
-#   cabac_init_present_flag                u(1)
-#   num_ref_idx_l0_default_active_minus1   ue(v) — [0, 14]
-#   num_ref_idx_l1_default_active_minus1   ue(v) — [0, 14]
-#   init_qp_minus26                        se(v) — [-(26+QpBdOffsetY), 25];
-#                                            QpBdOffsetY unknown at PPS
-#                                            time, checked at loosest
-#                                            bound [-74, 25] (bd 16)
-#   constrained_intra_pred_flag            u(1)
-#   transform_skip_enabled_flag            u(1)
-#   cu_qp_delta_enabled_flag               u(1)
-#   if (cu_qp_delta_enabled_flag)
-#     diff_cu_qp_delta_depth               ue(v) — [0, log2_diff_max_
-#                                            min_luma_coding_block_size];
-#                                            SPS unknown at PPS time,
-#                                            checked at loosest bound
-#                                            [0, 3]; inferred 0 if absent
-#   --- 0.7.0 stops cleanly here ---
-#
-# H265Pps layout (112 bytes, heap):
-#   +0:   pps_id                    +8:   sps_id
-#   +16:  dependent_slice_segments_enabled
-#   +24:  output_flag_present       +32:  num_extra_slice_header_bits
-#   +40:  sign_data_hiding_enabled  +48:  cabac_init_present
-#   +56:  num_ref_idx_l0_default_active_minus1
-#   +64:  num_ref_idx_l1_default_active_minus1
-#   +72:  init_qp_minus26 (SIGNED)  +80:  constrained_intra_pred
-#   +88:  transform_skip_enabled    +96:  cu_qp_delta_enabled
-#   +104: diff_cu_qp_delta_depth (0 when flag off, 7.4.3.3.1)
-# ================================================================
-
-# Parse the minimal PPS prefix from rbsp[0..len) (EPB-stripped, header
-# excluded). Returns the H265Pps handle, or 0 with the code at
-# *out_err: DR_ERR_TRUNCATED, DR_ERR_BAD_VLC, H265_ERR_RANGE,
-# DR_ERR_OOM, DR_ERR_BOUNDS (negative len).
-fn h265_pps_parse(rbsp, len, out_err): i64 {
-    store64(out_err, DR_OK);
-    var br = dr_br_init(rbsp, len);
-    if (br == 0) {
-        if (len < 0) { store64(out_err, DR_ERR_BOUNDS); } else { store64(out_err, DR_ERR_OOM); }
-        return 0;
-    }
-    var pps_id = 0;
-    var rc = dr_ue_read(br, &pps_id);         # pps_pic_parameter_set_id
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    if (pps_id > 63) {                        # 7.4.3.3.1: [0, 63]
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    var sps_id = 0;
-    rc = dr_ue_read(br, &sps_id);             # pps_seq_parameter_set_id
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    if (sps_id > 15) {                        # 7.4.3.3.1: [0, 15]
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    var dep_slices = dr_br_read_bits(br, 1);  # dependent_slice_segments_enabled_flag
-    var out_flag = dr_br_read_bits(br, 1);    # output_flag_present_flag
-    var extra_bits = dr_br_read_bits(br, 3);  # num_extra_slice_header_bits
-    var sdh = dr_br_read_bits(br, 1);         # sign_data_hiding_enabled_flag
-    var cabac_init = dr_br_read_bits(br, 1);  # cabac_init_present_flag
-    var l0 = 0;
-    rc = dr_ue_read(br, &l0);                 # num_ref_idx_l0_default_active_minus1
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    var l1 = 0;
-    rc = dr_ue_read(br, &l1);                 # num_ref_idx_l1_default_active_minus1
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    if ((l0 > 14) || (l1 > 14)) {             # 7.4.3.3.1: [0, 14]
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    var init_qp = 0;
-    rc = dr_se_read(br, &init_qp);            # init_qp_minus26
-    if (rc != DR_OK) { store64(out_err, rc); return 0; }
-    # 7.4.3.3.1: [-(26 + QpBdOffsetY), 25]; QpBdOffsetY = 6 *
-    # bit_depth_luma_minus8 <= 48, so the loosest legal bound is -74.
-    if ((init_qp < (0 - 74)) || (init_qp > 25)) {
-        store64(out_err, H265_ERR_RANGE);
-        return 0;
-    }
-    var cip = dr_br_read_bits(br, 1);         # constrained_intra_pred_flag
-    var tskip = dr_br_read_bits(br, 1);       # transform_skip_enabled_flag
-    var cu_qp = dr_br_read_bits(br, 1);       # cu_qp_delta_enabled_flag
-    var diff_depth = 0;
-    if (dr_br_err(br) != DR_OK) {
-        # Catches truncation in the seven unchecked flag reads above.
-        store64(out_err, dr_br_err(br));
-        return 0;
-    }
-    if (cu_qp) {
-        rc = dr_ue_read(br, &diff_depth);     # diff_cu_qp_delta_depth
-        if (rc != DR_OK) { store64(out_err, rc); return 0; }
-        # 7.4.3.3.1: [0, log2_diff_max_min_luma_coding_block_size].
-        # CtbLog2SizeY <= 6 (every Annex-A profile; ffmpeg and libde265
-        # refuse larger CTBs) and MinCbLog2SizeY >= 3, so the loosest
-        # legal bound is 3; the exact one needs the SPS (slice time).
-        if (diff_depth > 3) {
-            store64(out_err, H265_ERR_RANGE);
-            return 0;
+    if (dr_tr_flag(br, "vps_timing_info_present_flag") != 0) {
+        dr_tr_u(br, 32, "vps_num_units_in_tick");
+        dr_tr_u(br, 32, "vps_time_scale");
+        if (dr_tr_flag(br, "vps_poc_proportional_to_timing_flag") != 0) {
+            h265_ue(br, "vps_num_ticks_poc_diff_one_minus1", H265_UE_ANY, H265_ERR_BAD_VPS);
+        }
+        var hrds = h265_ue(br, "vps_num_hrd_parameters", sets + 1, H265_ERR_BAD_VPS);
+        var had = 0;
+        i = 0;
+        while ((i < hrds) && (dr_br_err(br) == DR_OK)) {
+            h265_ue(br, "hrd_layer_set_idx", sets, H265_ERR_BAD_VPS);
+            var common = 1;
+            if (i > 0) { common = dr_tr_flag(br, "cprms_present_flag"); }
+            had = h265_hrd_read(br, common, sub_m1, had, H265_ERR_BAD_VPS);
+            i = i + 1;
         }
     }
-    var pps = dr_alloc(112);
-    if (pps == 0) {
+    dr_tr_flag(br, "vps_extension_flag");
+    store64(out_err, dr_br_err(br));
+    if (dr_br_err(br) != DR_OK) { return 0; }
+    return v;
+}
+
+fn h265_vps_id(v): i64 { return load64(v + H265VPS_ID); }
+fn h265_vps_base_layer_internal(v): i64 { return load64(v + H265VPS_BASE_INTERNAL); }
+fn h265_vps_base_layer_available(v): i64 { return load64(v + H265VPS_BASE_AVAILABLE); }
+fn h265_vps_max_layers_minus1(v): i64 { return load64(v + H265VPS_MAX_LAYERS_M1); }
+fn h265_vps_max_sub_layers_minus1(v): i64 { return load64(v + H265VPS_SUB_LAYERS_M1); }
+fn h265_vps_temporal_id_nesting(v): i64 { return load64(v + H265VPS_NESTING); }
+fn h265_vps_reserved_0xffff(v): i64 { return load64(v + H265VPS_RESERVED); }
+fn h265_vps_ptl(v): i64 { return v + H265VPS_PTL; }
+
+# ================================================================
+# scaling_list_data( ) (7.3.4)
+# ================================================================
+
+# Table 7-6, the values of i = 0..63 as they are coded, for the 8x8 to 32x32 lists: Intra (matrixId 0 to 2), Inter;
+# made by scripts/refs/h265_ps_ref.py from the standard's text
+fn h265_sl_default_8x8(dst, inter): i64 {
+    if (inter == 0) {
+        store64(dst, 1157442765409226768);
+        store64(dst + 8, 1301839432756826128);
+        store64(dst + 16, 1446523072656052753);
+        store64(dst + 24, 1735598999086502933);
+        store64(dst + 32, 2169355241078003224);
+        store64(dst + 40, 2243675655899781403);
+        store64(dst + 48, 3904379161206662173);
+        store64(dst + 56, 8311490149687045942);
+    } else {
+        store64(dst, 1157442765409226768);
+        store64(dst + 8, 1301840532285231120);
+        store64(dst + 16, 1446803448137912850);
+        store64(dst + 24, 1736164148046468116);
+        store64(dst + 32, 1808504320935073816);
+        store64(dst + 40, 2025524839465949465);
+        store64(dst + 48, 2965938255773638940);
+        store64(dst + 56, 6577304078961223977);
+    }
+    return DR_OK;
+}
+# ScalingList[ sizeId ][ matrixId ] at its default (Tables 7-5 and 7-6), DC 16
+fn h265_sl_default(sl, size, matrix): i64 {
+    var dst = sl + H265SL_LIST + (size * 384) + (matrix * 64);
+    if (size == 0) { dr_fill(dst, 16, 64); } else { h265_sl_default_8x8(dst, matrix > 2); }
+    if (size > 1) { store8(sl + H265SL_DC + ((size - 2) * 6) + matrix, 16); }
+    return DR_OK;
+}
+fn h265_sl_defaults(sl): i64 {
+    var i = 0;
+    while (i < 24) {
+        h265_sl_default(sl, i / 6, i % 6);
+        i = i + 1;
+    }
+    return DR_OK;
+}
+# scaling_list_data( ) into the H265Sl at sl. 32x32 lists are coded for luma alone (matrixId 0 and 3); the others hold
+# the default, for chroma has 32x32 blocks in 4:4:4 only.
+fn h265_sl_read(br, sl, code): i64 {
+    h265_sl_defaults(sl);
+    var size = 0;
+    while (size < 4) {
+        var step = 1;
+        if (size == 3) { step = 3; }
+        var num = 64;
+        if (size == 0) { num = 16; }
+        var matrix = 0;
+        while (matrix < 6) {
+            var dst = sl + H265SL_LIST + (size * 384) + (matrix * 64);
+            var dc = sl + H265SL_DC + ((size - 2) * 6) + matrix;   # (for size 2 and 3)
+            if (dr_tr_flag(br, "scaling_list_pred_mode_flag") == 0) {
+                var back = h265_ue(br, "scaling_list_pred_matrix_id_delta", matrix / step, code) * step;
+                if (back == 0) {
+                    h265_sl_default(sl, size, matrix);
+                } else {   # (7-42), (7-43)
+                    dr_copy(dst, dst - (back * 64), 64);
+                    if (size > 1) { store8(dc, load8(dc - back)); }
+                }
+            } else {
+                var next = 8;
+                if (size > 1) {
+                    next = h265_se(br, "scaling_list_dc_coef_minus8", 0 - 7, 247, code) + 8;
+                    store8(dc, next);
+                }
+                var i = 0;
+                while (i < num) {
+                    next = (next + h265_se(br, "scaling_list_delta_coef", 0 - 128, 127, code) + 256) & 255;
+                    if (next == 0) { dr_br_set_err(br, code); }   # 7.4.5: greater than 0
+                    store8(dst + i, next);
+                    i = i + 1;
+                }
+            }
+            matrix = matrix + step;
+        }
+        size = size + 1;
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# st_ref_pic_set( idx ) (7.3.7) into the H265Rps at dst. sets: the num sets of the SPS, of which those below idx are
+# there; idx == num for a slice header's own. most: sps_max_dec_pic_buffering_minus1 of the highest sub-layer, which
+# bounds a set's pictures (7.4.8), 15 at most.
+# ================================================================
+fn h265_rps_read(br, dst, idx, num, sets, most, code): i64 {
+    dr_fill(dst, 0, H265RPS_SIZE);
+    var pred = 0;
+    if (idx != 0) { pred = dr_tr_flag(br, "inter_ref_pic_set_prediction_flag"); }
+    if (pred != 0) { return h265_rps_predict(br, dst, idx, num, sets, most, code); }
+    var neg = h265_ue(br, "num_negative_pics", most, code);
+    var pos = h265_ue(br, "num_positive_pics", most - neg, code);
+    store64(dst + H265RPS_NEG, neg);
+    store64(dst + H265RPS_POS, pos);
+    var i = 0;
+    var d = 0;
+    var used = 0;
+    while (i < neg) {   # (7-65), (7-67)
+        d = d - (h265_ue(br, "delta_poc_s0_minus1", 32767, code) + 1);
+        used = used | (dr_tr_flag(br, "used_by_curr_pic_s0_flag") << i);
+        store64(dst + H265RPS_DELTA0 + (i * 8), d);
+        i = i + 1;
+    }
+    store64(dst + H265RPS_USED0, used);
+    i = 0;
+    d = 0;
+    used = 0;
+    while (i < pos) {   # (7-66), (7-68)
+        d = d + h265_ue(br, "delta_poc_s1_minus1", 32767, code) + 1;
+        used = used | (dr_tr_flag(br, "used_by_curr_pic_s1_flag") << i);
+        store64(dst + H265RPS_DELTA1 + (i * 8), d);
+        i = i + 1;
+    }
+    store64(dst + H265RPS_USED1, used);
+    return DR_OK;
+}
+
+# One entry of a predicted set: difference d, used or not, appended to the side it belongs to (S0 below 0, S1 above;
+# 0 is the current picture itself). `side` is the one being made. Returns the side's new count: 16 at most, for the
+# source has 15 pictures at most and is itself one more.
+fn h265_rps_add(dst, side, n, d, used): i64 {
+    if (((side == 0) && (d < 0)) || ((side == 1) && (d > 0))) {
+        store64(dst + H265RPS_DELTA0 + (side * 128) + (n * 8), d);
+        store64(dst + H265RPS_USED0 + (side * 8), load64(dst + H265RPS_USED0 + (side * 8)) | (used << n));
+        return n + 1;
+    }
+    return n;
+}
+
+# The set predicted from another (7-59) to (7-62). The source's entries j are its S0's, then its S1's, then the source
+# picture itself (j = NumDeltaPocs, difference 0). In S0's order, which goes away from the current picture: the source's
+# S1 from its far end, the source picture, its S0; in S1's the mirror image.
+fn h265_rps_predict(br, dst, idx, num, sets, most, code): i64 {
+    var back = 1;
+    if (idx == num) { back = h265_ue(br, "delta_idx_minus1", idx - 1, code) + 1; }
+    var ref = sets + ((idx - back) * H265RPS_SIZE);
+    var sign = dr_tr_flag(br, "delta_rps_sign");
+    var delta = h265_ue(br, "abs_delta_rps_minus1", 32767, code) + 1;
+    if (sign != 0) { delta = 0 - delta; }
+    var rn = load64(ref + H265RPS_NEG);
+    var rp = load64(ref + H265RPS_POS);
+    var used = 0;   # used_by_curr_pic_flag[ j ], use_delta_flag[ j ] at bit j
+    var keep = 0;
+    var j = 0;
+    while (j <= (rn + rp)) {
+        if (dr_tr_flag(br, "used_by_curr_pic_flag") != 0) {
+            used = used | (1 << j);
+            keep = keep | (1 << j);
+        } else {
+            keep = keep | (dr_tr_flag(br, "use_delta_flag") << j);
+        }
+        j = j + 1;
+    }
+    var side = 0;
+    var total = 0;
+    while (side < 2) {
+        var far = rp;    # the source's other side, gone through from its far end
+        var fd = ref + H265RPS_DELTA1;
+        var fb = rn;     # its entries' first j
+        var near = rn;
+        var nd = ref + H265RPS_DELTA0;
+        var nb = 0;
+        if (side == 1) {
+            far = rn;
+            fd = ref + H265RPS_DELTA0;
+            fb = 0;
+            near = rp;
+            nd = ref + H265RPS_DELTA1;
+            nb = rn;
+        }
+        var n = 0;
+        j = far - 1;
+        while (j >= 0) {
+            if (((keep >> (fb + j)) & 1) != 0) {
+                n = h265_rps_add(dst, side, n, load64(fd + (j * 8)) + delta, (used >> (fb + j)) & 1);
+            }
+            j = j - 1;
+        }
+        if (((keep >> (rn + rp)) & 1) != 0) {
+            n = h265_rps_add(dst, side, n, delta, (used >> (rn + rp)) & 1);
+        }
+        j = 0;
+        while (j < near) {
+            if (((keep >> (nb + j)) & 1) != 0) {
+                n = h265_rps_add(dst, side, n, load64(nd + (j * 8)) + delta, (used >> (nb + j)) & 1);
+            }
+            j = j + 1;
+        }
+        total = total + n;
+        store64(dst + H265RPS_NEG + (side * 8), n);
+        side = side + 1;
+    }
+    if (total > most) {   # 7.4.8
+        store64(dst + H265RPS_NEG, 0);
+        store64(dst + H265RPS_POS, 0);
+        dr_br_set_err(br, code);
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# vui_parameters( ) (E.2.1) into the SPS s
+# ================================================================
+
+# Table E.1: the ratio of aspect_ratio_idc 1 to 16, width at bits 8 and up, height below; 0 for another
+fn h265_sar_of(idc): i64 {
+    if (idc == 1) { return (1 << 8) | 1; }
+    if (idc == 2) { return (12 << 8) | 11; }
+    if (idc == 3) { return (10 << 8) | 11; }
+    if (idc == 4) { return (16 << 8) | 11; }
+    if (idc == 5) { return (40 << 8) | 33; }
+    if (idc == 6) { return (24 << 8) | 11; }
+    if (idc == 7) { return (20 << 8) | 11; }
+    if (idc == 8) { return (32 << 8) | 11; }
+    if (idc == 9) { return (80 << 8) | 33; }
+    if (idc == 10) { return (18 << 8) | 11; }
+    if (idc == 11) { return (15 << 8) | 11; }
+    if (idc == 12) { return (64 << 8) | 33; }
+    if (idc == 13) { return (160 << 8) | 99; }
+    if (idc == 14) { return (4 << 8) | 3; }
+    if (idc == 15) { return (3 << 8) | 2; }
+    if (idc == 16) { return (2 << 8) | 1; }
+    return 0;
+}
+
+fn h265_vui_read(br, s): i64 {
+    if (dr_tr_flag(br, "aspect_ratio_info_present_flag") != 0) {
+        var idc = dr_tr_u(br, 8, "aspect_ratio_idc");
+        if (idc == 255) {   # EXTENDED_SAR
+            store64(s + H265SPS_SAR_W, dr_tr_u(br, 16, "sar_width"));
+            store64(s + H265SPS_SAR_H, dr_tr_u(br, 16, "sar_height"));
+        } else {
+            store64(s + H265SPS_SAR_W, h265_sar_of(idc) >> 8);
+            store64(s + H265SPS_SAR_H, h265_sar_of(idc) & 255);
+        }
+    }
+    if (dr_tr_flag(br, "overscan_info_present_flag") != 0) { dr_tr_flag(br, "overscan_appropriate_flag"); }
+    if (dr_tr_flag(br, "video_signal_type_present_flag") != 0) {
+        dr_tr_u(br, 3, "video_format");
+        store64(s + H265SPS_FULL_RANGE, dr_tr_flag(br, "video_full_range_flag"));
+        if (dr_tr_flag(br, "colour_description_present_flag") != 0) {
+            store64(s + H265SPS_PRIMARIES, dr_tr_u(br, 8, "colour_primaries"));
+            store64(s + H265SPS_TRANSFER, dr_tr_u(br, 8, "transfer_characteristics"));
+            store64(s + H265SPS_MATRIX, dr_tr_u(br, 8, "matrix_coeffs"));
+        }
+    }
+    if (dr_tr_flag(br, "chroma_loc_info_present_flag") != 0) {
+        store64(s + H265SPS_CHROMA_LOC, h265_ue(br, "chroma_sample_loc_type_top_field", H265_UE_ANY, H265_ERR_BAD_SPS));
+        h265_ue(br, "chroma_sample_loc_type_bottom_field", H265_UE_ANY, H265_ERR_BAD_SPS);
+    }
+    dr_tr_flag(br, "neutral_chroma_indication_flag");
+    store64(s + H265SPS_FIELD_SEQ, dr_tr_flag(br, "field_seq_flag"));
+    dr_tr_flag(br, "frame_field_info_present_flag");
+    if (dr_tr_flag(br, "default_display_window_flag") != 0) {
+        h265_ue(br, "def_disp_win_left_offset", H265_UE_ANY, H265_ERR_BAD_SPS);
+        h265_ue(br, "def_disp_win_right_offset", H265_UE_ANY, H265_ERR_BAD_SPS);
+        h265_ue(br, "def_disp_win_top_offset", H265_UE_ANY, H265_ERR_BAD_SPS);
+        h265_ue(br, "def_disp_win_bottom_offset", H265_UE_ANY, H265_ERR_BAD_SPS);
+    }
+    if (dr_tr_flag(br, "vui_timing_info_present_flag") != 0) {
+        store64(s + H265SPS_TICK, dr_tr_u(br, 32, "vui_num_units_in_tick"));
+        store64(s + H265SPS_TIME_SCALE, dr_tr_u(br, 32, "vui_time_scale"));
+        if (dr_tr_flag(br, "vui_poc_proportional_to_timing_flag") != 0) {
+            h265_ue(br, "vui_num_ticks_poc_diff_one_minus1", H265_UE_ANY, H265_ERR_BAD_SPS);
+        }
+        if (dr_tr_flag(br, "vui_hrd_parameters_present_flag") != 0) {
+            h265_hrd_read(br, 1, load64(s + H265SPS_SUB_LAYERS_M1), 0, H265_ERR_BAD_SPS);
+        }
+    }
+    if (dr_tr_flag(br, "bitstream_restriction_flag") != 0) {
+        dr_tr_flag(br, "tiles_fixed_structure_flag");
+        dr_tr_flag(br, "motion_vectors_over_pic_boundaries_flag");
+        dr_tr_flag(br, "restricted_ref_pic_lists_flag");
+        h265_ue(br, "min_spatial_segmentation_idc", H265_UE_ANY, H265_ERR_BAD_SPS);
+        h265_ue(br, "max_bytes_per_pic_denom", H265_UE_ANY, H265_ERR_BAD_SPS);
+        h265_ue(br, "max_bits_per_min_cu_denom", H265_UE_ANY, H265_ERR_BAD_SPS);
+        h265_ue(br, "log2_max_mv_length_horizontal", H265_UE_ANY, H265_ERR_BAD_SPS);
+        h265_ue(br, "log2_max_mv_length_vertical", H265_UE_ANY, H265_ERR_BAD_SPS);
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# SPS (7.3.2.2): the H265Sps, or 0 with the reason at *out_err: DR_ERR_TRUNCATED, DR_ERR_BAD_VLC, H265_ERR_BAD_SPS
+# (a value outside what 7.4.3.2 or, for the CTB's size, A.3 allows), DR_ERR_OVERSIZE (a side past DR_FRAME_MAX_DIM,
+# 16384: Table A.8 goes to 16888 at level 6), DR_ERR_OOM, DR_ERR_BOUNDS (a negative len).
+#
+# The screen content and 3D extensions are left unread: a stream that has them is refused by what H265SPS_EXT says.
+# ================================================================
+fn h265_sps_parse(rbsp, len, out_err): i64 {
+    var br = h265_reader(rbsp, len, out_err);
+    if (br == 0) { return 0; }
+    var s = dr_alloc(H265SPS_SIZE);
+    if (s == 0) {
         store64(out_err, DR_ERR_OOM);
         return 0;
     }
-    store64(pps, pps_id);
-    store64(pps + 8, sps_id);
-    store64(pps + 16, dep_slices);
-    store64(pps + 24, out_flag);
-    store64(pps + 32, extra_bits);
-    store64(pps + 40, sdh);
-    store64(pps + 48, cabac_init);
-    store64(pps + 56, l0);
-    store64(pps + 64, l1);
-    store64(pps + 72, init_qp);
-    store64(pps + 80, cip);
-    store64(pps + 88, tskip);
-    store64(pps + 96, cu_qp);
-    store64(pps + 104, diff_depth);
-    return pps;
+    dr_fill(s, 0, H265SPS_SETS);
+    store64(s + H265SPS_PRIMARIES, 2);
+    store64(s + H265SPS_TRANSFER, 2);
+    store64(s + H265SPS_MATRIX, 2);
+    store64(s + H265SPS_VPS_ID, dr_tr_u(br, 4, "sps_video_parameter_set_id"));
+    var sub_m1 = dr_tr_u(br, 3, "sps_max_sub_layers_minus1");
+    if (sub_m1 > 6) {
+        dr_br_set_err(br, H265_ERR_BAD_SPS);
+        sub_m1 = 0;
+    }
+    store64(s + H265SPS_SUB_LAYERS_M1, sub_m1);
+    store64(s + H265SPS_NESTING, dr_tr_flag(br, "sps_temporal_id_nesting_flag"));
+    h265_ptl_read(br, s + H265SPS_PTL, sub_m1);
+    store64(s + H265SPS_ID, h265_ue(br, "sps_seq_parameter_set_id", 15, H265_ERR_BAD_SPS));
+    h265_sps_size(br, s);
+    h265_sps_blocks(br, s, sub_m1);
+    if (dr_br_err(br) == DR_OK) { h265_sps_sets(br, s, sub_m1); }
+    store64(s + H265SPS_TMVP, dr_tr_flag(br, "sps_temporal_mvp_enabled_flag"));
+    store64(s + H265SPS_STRONG, dr_tr_flag(br, "strong_intra_smoothing_enabled_flag"));
+    if (dr_tr_flag(br, "vui_parameters_present_flag") != 0) {
+        store64(s + H265SPS_VUI, 1);
+        h265_vui_read(br, s);
+    }
+    if (dr_tr_flag(br, "sps_extension_present_flag") != 0) {
+        var ext = dr_tr_flag(br, "sps_range_extension_flag") << 7;
+        ext = ext | (dr_tr_flag(br, "sps_multilayer_extension_flag") << 6);
+        ext = ext | (dr_tr_flag(br, "sps_3d_extension_flag") << 5);
+        ext = ext | (dr_tr_flag(br, "sps_scc_extension_flag") << 4);
+        ext = ext | dr_tr_u(br, 4, "sps_extension_4bits");
+        store64(s + H265SPS_EXT, ext);
+        if ((ext & 128) != 0) { store64(s + H265SPS_RANGE, h265_sps_range(br)); }
+    }
+    store64(out_err, dr_br_err(br));
+    if (dr_br_err(br) != DR_OK) { return 0; }
+    return s;
 }
 
-fn h265_pps_id(p): i64 { return load64(p); }
-fn h265_pps_sps_id(p): i64 { return load64(p + 8); }
-fn h265_pps_dependent_slice_segments(p): i64 { return load64(p + 16); }
-fn h265_pps_output_flag_present(p): i64 { return load64(p + 24); }
-fn h265_pps_num_extra_slice_header_bits(p): i64 { return load64(p + 32); }
-fn h265_pps_sign_data_hiding(p): i64 { return load64(p + 40); }
-fn h265_pps_cabac_init_present(p): i64 { return load64(p + 48); }
-fn h265_pps_num_ref_idx_l0_minus1(p): i64 { return load64(p + 56); }
-fn h265_pps_num_ref_idx_l1_minus1(p): i64 { return load64(p + 64); }
-fn h265_pps_init_qp_minus26(p): i64 { return load64(p + 72); }
-fn h265_pps_constrained_intra_pred(p): i64 { return load64(p + 80); }
-fn h265_pps_transform_skip(p): i64 { return load64(p + 88); }
-fn h265_pps_cu_qp_delta_enabled(p): i64 { return load64(p + 96); }
-fn h265_pps_diff_cu_qp_delta_depth(p): i64 { return load64(p + 104); }
+# From chroma_format_idc to log2_max_pic_order_cnt_lsb_minus4: the picture and its samples
+fn h265_sps_size(br, s): i64 {
+    var chroma = h265_ue(br, "chroma_format_idc", 3, H265_ERR_BAD_SPS);
+    store64(s + H265SPS_CHROMA, chroma);
+    var separate = 0;
+    if (chroma == 3) { separate = dr_tr_flag(br, "separate_colour_plane_flag"); }
+    store64(s + H265SPS_SEPARATE, separate);
+    var w = h265_ue(br, "pic_width_in_luma_samples", DR_FRAME_MAX_DIM, DR_ERR_OVERSIZE);
+    var h = h265_ue(br, "pic_height_in_luma_samples", DR_FRAME_MAX_DIM, DR_ERR_OVERSIZE);
+    store64(s + H265SPS_W, w);
+    store64(s + H265SPS_H, h);
+    var l = 0;
+    var r = 0;
+    var t = 0;
+    var b = 0;
+    if (dr_tr_flag(br, "conformance_window_flag") != 0) {
+        l = h265_ue(br, "conf_win_left_offset", DR_FRAME_MAX_DIM, H265_ERR_BAD_SPS);
+        r = h265_ue(br, "conf_win_right_offset", DR_FRAME_MAX_DIM, H265_ERR_BAD_SPS);
+        t = h265_ue(br, "conf_win_top_offset", DR_FRAME_MAX_DIM, H265_ERR_BAD_SPS);
+        b = h265_ue(br, "conf_win_bottom_offset", DR_FRAME_MAX_DIM, H265_ERR_BAD_SPS);
+    }
+    store64(s + H265SPS_WIN_L, l);
+    store64(s + H265SPS_WIN_R, r);
+    store64(s + H265SPS_WIN_T, t);
+    store64(s + H265SPS_WIN_B, b);
+    store64(s + H265SPS_DEPTH_Y, h265_ue(br, "bit_depth_luma_minus8", 8, H265_ERR_BAD_SPS) + 8);
+    store64(s + H265SPS_DEPTH_C, h265_ue(br, "bit_depth_chroma_minus8", 8, H265_ERR_BAD_SPS) + 8);
+    store64(s + H265SPS_POC_BITS, h265_ue(br, "log2_max_pic_order_cnt_lsb_minus4", 12, H265_ERR_BAD_SPS) + 4);
+    var sw = 0;   # SubWidthC, SubHeightC as shifts (Table 6-1)
+    var sh = 0;
+    if ((chroma == 1) || (chroma == 2)) { sw = 1; }
+    if (chroma == 1) { sh = 1; }
+    w = w - ((l + r) << sw);
+    h = h - ((t + b) << sh);
+    if ((w <= 0) || (h <= 0)) { dr_br_set_err(br, H265_ERR_BAD_SPS); }   # not even a sample (7.4.3.2.1)
+    store64(s + H265SPS_OUT_W, w);
+    store64(s + H265SPS_OUT_H, h);
+    return DR_OK;
+}
+
+# From sps_sub_layer_ordering_info_present_flag to pcm_loop_filter_disabled_flag: the picture buffer and the blocks
+fn h265_sps_blocks(br, s, sub_m1): i64 {
+    var all = dr_tr_flag(br, "sps_sub_layer_ordering_info_present_flag");
+    var i = sub_m1;
+    if (all != 0) { i = 0; }
+    while (i <= sub_m1) {
+        # MaxDpbSize is 16 at most (A.4.2). A reordering past the buffer, or a count below the lower sub-layer's, breaks
+        # 7.4.3.2.1 and nothing here: the output process takes what it is told
+        store64(s + H265SPS_DPB_M1 + (i * 8), h265_ue(br, "sps_max_dec_pic_buffering_minus1", 15, H265_ERR_BAD_SPS));
+        store64(s + H265SPS_REORDER + (i * 8), h265_ue(br, "sps_max_num_reorder_pics", 15, H265_ERR_BAD_SPS));
+        var late = h265_ue(br, "sps_max_latency_increase_plus1", H265_UE_ANY, H265_ERR_BAD_SPS);
+        store64(s + H265SPS_LATENCY_P1 + (i * 8), late);
+        i = i + 1;
+    }
+    if (all == 0) {   # inferred: the highest sub-layer's
+        i = 0;
+        while (i < sub_m1) {
+            store64(s + H265SPS_DPB_M1 + (i * 8), load64(s + H265SPS_DPB_M1 + (sub_m1 * 8)));
+            store64(s + H265SPS_REORDER + (i * 8), load64(s + H265SPS_REORDER + (sub_m1 * 8)));
+            store64(s + H265SPS_LATENCY_P1 + (i * 8), load64(s + H265SPS_LATENCY_P1 + (sub_m1 * 8)));
+            i = i + 1;
+        }
+    }
+    var min_cb = h265_ue(br, "log2_min_luma_coding_block_size_minus3", 3, H265_ERR_BAD_SPS) + 3;
+    var ctb = min_cb + h265_ue(br, "log2_diff_max_min_luma_coding_block_size", 3, H265_ERR_BAD_SPS);
+    var min_tb = h265_ue(br, "log2_min_luma_transform_block_size_minus2", 3, H265_ERR_BAD_SPS) + 2;
+    var max_tb = min_tb + h265_ue(br, "log2_diff_max_min_luma_transform_block_size", 3, H265_ERR_BAD_SPS);
+    var top = ctb;   # Min( CtbLog2SizeY, 5 )
+    if (top > 5) { top = 5; }
+    if ((ctb < 4) || (ctb > 6)) { dr_br_set_err(br, H265_ERR_BAD_SPS); }   # A.3.2, A.3.3
+    if ((min_tb >= min_cb) || (max_tb > top)) { dr_br_set_err(br, H265_ERR_BAD_SPS); }
+    var cb = (1 << min_cb) - 1;   # the picture is whole minimum coding blocks (7.4.3.2.1)
+    if (((load64(s + H265SPS_W) | load64(s + H265SPS_H)) & cb) != 0) { dr_br_set_err(br, H265_ERR_BAD_SPS); }
+    if (dr_br_err(br) != DR_OK) { return DR_OK; }
+    store64(s + H265SPS_MIN_CB, min_cb);
+    store64(s + H265SPS_CTB, ctb);
+    store64(s + H265SPS_MIN_TB, min_tb);
+    store64(s + H265SPS_MAX_TB, max_tb);
+    var deep = ctb - min_tb;
+    store64(s + H265SPS_DEPTH_INTER, h265_ue(br, "max_transform_hierarchy_depth_inter", deep, H265_ERR_BAD_SPS));
+    store64(s + H265SPS_DEPTH_INTRA, h265_ue(br, "max_transform_hierarchy_depth_intra", deep, H265_ERR_BAD_SPS));
+    if (dr_tr_flag(br, "scaling_list_enabled_flag") != 0) {
+        store64(s + H265SPS_SCALING, 1);
+        if (dr_tr_flag(br, "sps_scaling_list_data_present_flag") != 0) {
+            h265_sl_read(br, s + H265SPS_SL, H265_ERR_BAD_SPS);
+        } else {
+            h265_sl_defaults(s + H265SPS_SL);
+        }
+    }
+    store64(s + H265SPS_AMP, dr_tr_flag(br, "amp_enabled_flag"));
+    store64(s + H265SPS_SAO, dr_tr_flag(br, "sample_adaptive_offset_enabled_flag"));
+    if (dr_tr_flag(br, "pcm_enabled_flag") != 0) {
+        store64(s + H265SPS_PCM, 1);
+        var py = dr_tr_u(br, 4, "pcm_sample_bit_depth_luma_minus1") + 1;
+        var pc = dr_tr_u(br, 4, "pcm_sample_bit_depth_chroma_minus1") + 1;
+        if (py > load64(s + H265SPS_DEPTH_Y)) { dr_br_set_err(br, H265_ERR_BAD_SPS); }
+        if ((pc > load64(s + H265SPS_DEPTH_C)) && (load64(s + H265SPS_CHROMA) != 0)) {   # (without chroma: ignored)
+            dr_br_set_err(br, H265_ERR_BAD_SPS);
+        }
+        var lo = h265_ue(br, "log2_min_pcm_luma_coding_block_size_minus3", 2, H265_ERR_BAD_SPS) + 3;
+        var hi = lo + h265_ue(br, "log2_diff_max_min_pcm_luma_coding_block_size", 2, H265_ERR_BAD_SPS);
+        var least = min_cb;
+        if (least > 5) { least = 5; }
+        if ((lo < least) || (hi > top)) { dr_br_set_err(br, H265_ERR_BAD_SPS); }
+        store64(s + H265SPS_PCM_DEPTH_Y, py);
+        store64(s + H265SPS_PCM_DEPTH_C, pc);
+        store64(s + H265SPS_PCM_MIN, lo);
+        store64(s + H265SPS_PCM_MAX, hi);
+        store64(s + H265SPS_PCM_NO_FILTER, dr_tr_flag(br, "pcm_loop_filter_disabled_flag"));
+    }
+    return DR_OK;
+}
+
+# From num_short_term_ref_pic_sets to the long-term pictures
+fn h265_sps_sets(br, s, sub_m1): i64 {
+    var most = load64(s + H265SPS_DPB_M1 + (sub_m1 * 8));
+    var num = h265_ue(br, "num_short_term_ref_pic_sets", 64, H265_ERR_BAD_SPS);
+    store64(s + H265SPS_NUM_SETS, num);
+    store64(s + H265SPS_BYTES, H265SPS_SETS + (num * H265RPS_SIZE));
+    var sets = s + H265SPS_SETS;
+    var i = 0;
+    while (i < num) {
+        h265_rps_read(br, sets + (i * H265RPS_SIZE), i, num, sets, most, H265_ERR_BAD_SPS);
+        i = i + 1;
+    }
+    if (dr_tr_flag(br, "long_term_ref_pics_present_flag") != 0) {
+        store64(s + H265SPS_LONG_TERM, 1);
+        var lts = h265_ue(br, "num_long_term_ref_pics_sps", 32, H265_ERR_BAD_SPS);
+        store64(s + H265SPS_NUM_LT, lts);
+        var used = 0;
+        i = 0;
+        while (i < lts) {
+            store64(s + H265SPS_LT_POC + (i * 8), dr_tr_u(br, load64(s + H265SPS_POC_BITS), "lt_ref_pic_poc_lsb_sps"));
+            used = used | (dr_tr_flag(br, "used_by_curr_pic_lt_sps_flag") << i);
+            i = i + 1;
+        }
+        store64(s + H265SPS_LT_USED, used);
+    }
+    return DR_OK;
+}
+
+# sps_range_extension( ) (7.3.2.2.2): its flags as one number, the first of them highest
+fn h265_sps_range(br): i64 {
+    var v = dr_tr_flag(br, "transform_skip_rotation_enabled_flag");
+    v = (v << 1) | dr_tr_flag(br, "transform_skip_context_enabled_flag");
+    v = (v << 1) | dr_tr_flag(br, "implicit_rdpcm_enabled_flag");
+    v = (v << 1) | dr_tr_flag(br, "explicit_rdpcm_enabled_flag");
+    v = (v << 1) | dr_tr_flag(br, "extended_precision_processing_flag");
+    v = (v << 1) | dr_tr_flag(br, "intra_smoothing_disabled_flag");
+    v = (v << 1) | dr_tr_flag(br, "high_precision_offsets_enabled_flag");
+    v = (v << 1) | dr_tr_flag(br, "persistent_rice_adaptation_enabled_flag");
+    return (v << 1) | dr_tr_flag(br, "cabac_bypass_alignment_enabled_flag");
+}
+
+fn h265_sps_vps_id(s): i64 { return load64(s + H265SPS_VPS_ID); }
+fn h265_sps_max_sub_layers_minus1(s): i64 { return load64(s + H265SPS_SUB_LAYERS_M1); }
+fn h265_sps_temporal_id_nesting(s): i64 { return load64(s + H265SPS_NESTING); }
+fn h265_sps_ptl(s): i64 { return s + H265SPS_PTL; }
+fn h265_sps_id(s): i64 { return load64(s + H265SPS_ID); }
+fn h265_sps_chroma_format_idc(s): i64 { return load64(s + H265SPS_CHROMA); }
+fn h265_sps_separate_colour_plane(s): i64 { return load64(s + H265SPS_SEPARATE); }
+fn h265_sps_pic_width(s): i64 { return load64(s + H265SPS_W); }
+fn h265_sps_pic_height(s): i64 { return load64(s + H265SPS_H); }
+fn h265_sps_conf_win_left(s): i64 { return load64(s + H265SPS_WIN_L); }
+fn h265_sps_conf_win_right(s): i64 { return load64(s + H265SPS_WIN_R); }
+fn h265_sps_conf_win_top(s): i64 { return load64(s + H265SPS_WIN_T); }
+fn h265_sps_conf_win_bottom(s): i64 { return load64(s + H265SPS_WIN_B); }
+fn h265_sps_bit_depth_luma(s): i64 { return load64(s + H265SPS_DEPTH_Y); }
+fn h265_sps_bit_depth_chroma(s): i64 { return load64(s + H265SPS_DEPTH_C); }
+fn h265_sps_log2_max_poc_lsb(s): i64 { return load64(s + H265SPS_POC_BITS); }
+fn h265_sps_width(s): i64 { return load64(s + H265SPS_OUT_W); }
+fn h265_sps_height(s): i64 { return load64(s + H265SPS_OUT_H); }
+
+# ================================================================
+# PPS (7.3.2.3): the H265Pps, or 0 with the reason at *out_err: DR_ERR_TRUNCATED, DR_ERR_BAD_VLC, H265_ERR_BAD_PPS,
+# DR_ERR_OOM, DR_ERR_BOUNDS (a negative len). What depends on the SPS is held to the loosest any SPS allows, and to
+# the SPS itself when a picture activates both. Extensions are read and left as an SPS's.
+# ================================================================
+fn h265_pps_parse(rbsp, len, out_err): i64 {
+    var br = h265_reader(rbsp, len, out_err);
+    if (br == 0) { return 0; }
+    var p = dr_alloc(H265PPS_SIZE);
+    if (p == 0) {
+        store64(out_err, DR_ERR_OOM);
+        return 0;
+    }
+    dr_fill(p, 0, H265PPS_TILES);
+    store64(p + H265PPS_ID, h265_ue(br, "pps_pic_parameter_set_id", 63, H265_ERR_BAD_PPS));
+    store64(p + H265PPS_SPS_ID, h265_ue(br, "pps_seq_parameter_set_id", 15, H265_ERR_BAD_PPS));
+    store64(p + H265PPS_DEPENDENT, dr_tr_flag(br, "dependent_slice_segments_enabled_flag"));
+    store64(p + H265PPS_OUTPUT_FLAG, dr_tr_flag(br, "output_flag_present_flag"));
+    store64(p + H265PPS_EXTRA_BITS, dr_tr_u(br, 3, "num_extra_slice_header_bits"));   # any value (7.4.3.3.1)
+    store64(p + H265PPS_SIGN_HIDING, dr_tr_flag(br, "sign_data_hiding_enabled_flag"));
+    store64(p + H265PPS_CABAC_INIT, dr_tr_flag(br, "cabac_init_present_flag"));
+    store64(p + H265PPS_REFS0_M1, h265_ue(br, "num_ref_idx_l0_default_active_minus1", 14, H265_ERR_BAD_PPS));
+    store64(p + H265PPS_REFS1_M1, h265_ue(br, "num_ref_idx_l1_default_active_minus1", 14, H265_ERR_BAD_PPS));
+    # from -( 26 + QpBdOffsetY ), which is 48 at most
+    store64(p + H265PPS_INIT_QP_M26, h265_se(br, "init_qp_minus26", 0 - 74, 25, H265_ERR_BAD_PPS));
+    store64(p + H265PPS_CONSTRAINED, dr_tr_flag(br, "constrained_intra_pred_flag"));
+    store64(p + H265PPS_TSKIP, dr_tr_flag(br, "transform_skip_enabled_flag"));
+    if (dr_tr_flag(br, "cu_qp_delta_enabled_flag") != 0) {
+        store64(p + H265PPS_CU_QP, 1);
+        store64(p + H265PPS_CU_QP_DEPTH, h265_ue(br, "diff_cu_qp_delta_depth", 3, H265_ERR_BAD_PPS));
+    }
+    store64(p + H265PPS_CB_QP, h265_se(br, "pps_cb_qp_offset", 0 - 12, 12, H265_ERR_BAD_PPS));
+    store64(p + H265PPS_CR_QP, h265_se(br, "pps_cr_qp_offset", 0 - 12, 12, H265_ERR_BAD_PPS));
+    store64(p + H265PPS_SLICE_CHROMA_QP, dr_tr_flag(br, "pps_slice_chroma_qp_offsets_present_flag"));
+    store64(p + H265PPS_WP, dr_tr_flag(br, "weighted_pred_flag"));
+    store64(p + H265PPS_WP_BI, dr_tr_flag(br, "weighted_bipred_flag"));
+    store64(p + H265PPS_BYPASS, dr_tr_flag(br, "transquant_bypass_enabled_flag"));
+    store64(p + H265PPS_TILES_ON, dr_tr_flag(br, "tiles_enabled_flag"));
+    store64(p + H265PPS_SYNC, dr_tr_flag(br, "entropy_coding_sync_enabled_flag"));
+    store64(p + H265PPS_UNIFORM, 1);
+    store64(p + H265PPS_ACROSS_TILES, 1);
+    store64(p + H265PPS_BYTES, H265PPS_TILES);
+    if (load64(p + H265PPS_TILES_ON) != 0) { h265_pps_tiles(br, p); }
+    store64(p + H265PPS_ACROSS_SLICES, dr_tr_flag(br, "pps_loop_filter_across_slices_enabled_flag"));
+    if (dr_tr_flag(br, "deblocking_filter_control_present_flag") != 0) {
+        store64(p + H265PPS_DBF_OVERRIDE, dr_tr_flag(br, "deblocking_filter_override_enabled_flag"));
+        store64(p + H265PPS_DBF_OFF, dr_tr_flag(br, "pps_deblocking_filter_disabled_flag"));
+        if (load64(p + H265PPS_DBF_OFF) == 0) {
+            store64(p + H265PPS_BETA, h265_se(br, "pps_beta_offset_div2", 0 - 6, 6, H265_ERR_BAD_PPS));
+            store64(p + H265PPS_TC, h265_se(br, "pps_tc_offset_div2", 0 - 6, 6, H265_ERR_BAD_PPS));
+        }
+    }
+    if (dr_tr_flag(br, "pps_scaling_list_data_present_flag") != 0) {
+        store64(p + H265PPS_SCALING, 1);
+        h265_sl_read(br, p + H265PPS_SL, H265_ERR_BAD_PPS);
+    }
+    store64(p + H265PPS_LISTS_MOD, dr_tr_flag(br, "lists_modification_present_flag"));
+    store64(p + H265PPS_PAR_MERGE, h265_ue(br, "log2_parallel_merge_level_minus2", 4, H265_ERR_BAD_PPS) + 2);
+    store64(p + H265PPS_HDR_EXT, dr_tr_flag(br, "slice_segment_header_extension_present_flag"));
+    store64(p + H265PPS_TSKIP_MAX, 2);
+    if (dr_tr_flag(br, "pps_extension_present_flag") != 0) {
+        var ext = dr_tr_flag(br, "pps_range_extension_flag") << 7;
+        ext = ext | (dr_tr_flag(br, "pps_multilayer_extension_flag") << 6);
+        ext = ext | (dr_tr_flag(br, "pps_3d_extension_flag") << 5);
+        ext = ext | (dr_tr_flag(br, "pps_scc_extension_flag") << 4);
+        ext = ext | dr_tr_u(br, 4, "pps_extension_4bits");
+        store64(p + H265PPS_EXT, ext);
+        if ((ext & 128) != 0) { h265_pps_range(br, p); }
+    }
+    store64(out_err, dr_br_err(br));
+    if (dr_br_err(br) != DR_OK) { return 0; }
+    return p;
+}
+
+fn h265_pps_tiles(br, p): i64 {
+    var cols = h265_ue(br, "num_tile_columns_minus1", H265PPS_MAX_TILES - 1, H265_ERR_BAD_PPS);
+    var rows = h265_ue(br, "num_tile_rows_minus1", H265PPS_MAX_TILES - 1, H265_ERR_BAD_PPS);
+    store64(p + H265PPS_COLS_M1, cols);
+    store64(p + H265PPS_ROWS_M1, rows);
+    var uniform = dr_tr_flag(br, "uniform_spacing_flag");
+    store64(p + H265PPS_UNIFORM, uniform);
+    if (uniform == 0) {
+        var at = p + H265PPS_TILES;
+        var i = 0;
+        while (i < cols) {
+            store16(at, h265_ue(br, "column_width_minus1", H265PPS_MAX_TILES - 1, H265_ERR_BAD_PPS));
+            at = at + 2;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < rows) {
+            store16(at, h265_ue(br, "row_height_minus1", H265PPS_MAX_TILES - 1, H265_ERR_BAD_PPS));
+            at = at + 2;
+            i = i + 1;
+        }
+        store64(p + H265PPS_BYTES, H265PPS_TILES + ((cols + rows) * 2));
+    }
+    store64(p + H265PPS_ACROSS_TILES, dr_tr_flag(br, "loop_filter_across_tiles_enabled_flag"));
+    return DR_OK;
+}
+
+# pps_range_extension( ) (7.3.2.3.2)
+fn h265_pps_range(br, p): i64 {
+    if (load64(p + H265PPS_TSKIP) != 0) {
+        var top = h265_ue(br, "log2_max_transform_skip_block_size_minus2", 3, H265_ERR_BAD_PPS) + 2;
+        store64(p + H265PPS_TSKIP_MAX, top);
+    }
+    store64(p + H265PPS_CROSS, dr_tr_flag(br, "cross_component_prediction_enabled_flag"));
+    if (dr_tr_flag(br, "chroma_qp_offset_list_enabled_flag") != 0) {
+        store64(p + H265PPS_CHROMA_QP_LIST, 1);
+        h265_ue(br, "diff_cu_chroma_qp_offset_depth", 3, H265_ERR_BAD_PPS);
+        var i = h265_ue(br, "chroma_qp_offset_list_len_minus1", 5, H265_ERR_BAD_PPS);
+        while (i >= 0) {
+            h265_se(br, "cb_qp_offset_list", 0 - 12, 12, H265_ERR_BAD_PPS);
+            h265_se(br, "cr_qp_offset_list", 0 - 12, 12, H265_ERR_BAD_PPS);
+            i = i - 1;
+        }
+    }
+    store64(p + H265PPS_SAO_SHIFT_Y, h265_ue(br, "log2_sao_offset_scale_luma", 6, H265_ERR_BAD_PPS));
+    store64(p + H265PPS_SAO_SHIFT_C, h265_ue(br, "log2_sao_offset_scale_chroma", 6, H265_ERR_BAD_PPS));
+    return DR_OK;
+}
+
+fn h265_pps_id(p): i64 { return load64(p + H265PPS_ID); }
+fn h265_pps_sps_id(p): i64 { return load64(p + H265PPS_SPS_ID); }
+fn h265_pps_dependent_slice_segments(p): i64 { return load64(p + H265PPS_DEPENDENT); }
+fn h265_pps_output_flag_present(p): i64 { return load64(p + H265PPS_OUTPUT_FLAG); }
+fn h265_pps_num_extra_slice_header_bits(p): i64 { return load64(p + H265PPS_EXTRA_BITS); }
+fn h265_pps_sign_data_hiding(p): i64 { return load64(p + H265PPS_SIGN_HIDING); }
+fn h265_pps_cabac_init_present(p): i64 { return load64(p + H265PPS_CABAC_INIT); }
+fn h265_pps_num_ref_idx_l0_minus1(p): i64 { return load64(p + H265PPS_REFS0_M1); }
+fn h265_pps_num_ref_idx_l1_minus1(p): i64 { return load64(p + H265PPS_REFS1_M1); }
+fn h265_pps_init_qp_minus26(p): i64 { return load64(p + H265PPS_INIT_QP_M26); }
+fn h265_pps_constrained_intra_pred(p): i64 { return load64(p + H265PPS_CONSTRAINED); }
+fn h265_pps_transform_skip(p): i64 { return load64(p + H265PPS_TSKIP); }
+fn h265_pps_cu_qp_delta_enabled(p): i64 { return load64(p + H265PPS_CU_QP); }
+fn h265_pps_diff_cu_qp_delta_depth(p): i64 { return load64(p + H265PPS_CU_QP_DEPTH); }
 
 # --- vpx_bool.cyr ---
 

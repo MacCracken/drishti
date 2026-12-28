@@ -1,0 +1,136 @@
+# drishti H.265 conformance driver — read an H.265 Annex B byte stream drishti did NOT produce, for
+# scripts/conformance-h265.py to judge against HM, the reference decoder (scripts/refs/h265_hm.py), and ffmpeg.
+#
+# I/O contract (fixed paths, relative to the working directory, which the harness makes one per case):
+#   IN   build/h265-input.265     the byte stream
+#   OUT  build/h265-trace.txt     every syntax element the header parsers read (src/trace.cyr: "position name value"),
+#                                 one "# nal K TYPE LAYER TID" line before each NAL unit's, "# error CODE" behind a
+#                                 unit that did not parse
+#   stdout: a SUMMARY line, last: "SUMMARY nals=N vps=N sps=N pps=N errors=N". Exit 0 when the trace is whole.
+#
+# It parses every parameter set of the stream and carries on past a unit that fails: it checks the parsers.
+#
+# Build: cyrius build programs/h265-conformance.cyr build/drishti-h265-conformance
+
+include "src/main.cyr"
+
+enum H265ConfConst {
+    H265C_MAX_INPUT = 268435456;   # 256 MiB: the largest stream of HEVC_v1 is 10 MB
+    H265C_FLUSH     = 1048576;     # the trace is written out once it holds this many bytes
+}
+
+var H265c_Units = 0;
+var H265c_Vps = 0;
+var H265c_Sps = 0;
+var H265c_Pps = 0;
+var H265c_Errors = 0;
+
+fn h265c_say(s): i64 { return print(s, strlen(s)); }
+fn h265c_field(name, n): i64 {
+    dr_tr_clear();
+    dr_tr_text(name);
+    dr_tr_num(n);
+    return print(dr_tr_buf(), dr_tr_len());
+}
+
+# the trace so far to the file, when there is much of it or `all` is wanted; 0 when it could not be written
+fn h265c_flush(fd, all): i64 {
+    var n = dr_tr_len();
+    if ((n < H265C_FLUSH) && (all == 0)) { return 1; }
+    var at = 0;
+    while (at < n) {
+        var w = file_write(fd, dr_tr_buf() + at, n - at);
+        if (w <= 0) { return 0; }
+        at = at + w;
+    }
+    dr_tr_clear();
+    return 1;
+}
+
+fn h265c_fail(e): i64 {
+    H265c_Errors = H265c_Errors + 1;
+    dr_tr_text("# error ");
+    dr_tr_num(e);
+    dr_tr_text("\n");
+    return 0;
+}
+
+fn h265c_unit(k, nal, size): i64 {
+    var type = 0;
+    var layer = 0;
+    var tid = 0;
+    var e = h265_nal_hdr_parse(nal, size, &type, &layer, &tid);
+    dr_tr_text("# nal ");
+    dr_tr_num(k);
+    dr_tr_text(" ");
+    dr_tr_num(type);
+    dr_tr_text(" ");
+    dr_tr_num(layer);
+    dr_tr_text(" ");
+    dr_tr_num(tid);
+    dr_tr_text("\n");
+    if (e != DR_OK) { return h265c_fail(e); }
+    if (layer != 0) { return 0; }   # 7.4.2.2: ignored
+    var rb = 0;
+    var n = 0;
+    e = dr_rbsp_extract(nal + 2, size - 2, &rb, &n);
+    if (e != DR_OK) { return h265c_fail(e); }
+    if (type == H265_NAL_VPS_NUT) {
+        H265c_Vps = H265c_Vps + 1;
+        h265_vps_parse(rb, n, &e);
+    }
+    if (type == H265_NAL_SPS_NUT) {
+        H265c_Sps = H265c_Sps + 1;
+        h265_sps_parse(rb, n, &e);
+    }
+    if (type == H265_NAL_PPS_NUT) {
+        H265c_Pps = H265c_Pps + 1;
+        h265_pps_parse(rb, n, &e);
+    }
+    if (e != DR_OK) { h265c_fail(e); }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var buf = alloc(H265C_MAX_INPUT);
+    var len = file_read_all("build/h265-input.265", buf, H265C_MAX_INPUT);
+    if (len <= 0) {
+        h265c_say("no input\n");
+        return 2;
+    }
+    var fd = file_open("build/h265-trace.txt", 577, 420);   # write, create, truncate; 0644
+    if ((fd < 0) || (dr_tr_enable(H265C_FLUSH * 2, 16) != DR_OK)) {
+        h265c_say("no trace file\n");
+        return 2;
+    }
+    var arena = dr_arena_new(1048576);
+    dr_alloc_scope(arena);
+    var scan = alloc(DR_ANNEXB_SIZE);
+    dr_annexb_start(scan, buf, len);
+    var nal = 0;
+    var size = 0;
+    var rc = dr_annexb_next(scan, &nal, &size);
+    while (rc == DR_OK) {
+        h265c_unit(H265c_Units, nal, size);
+        H265c_Units = H265c_Units + 1;
+        dr_arena_reset(arena);
+        if (h265c_flush(fd, 0) == 0) { return 2; }
+        rc = dr_annexb_next(scan, &nal, &size);
+    }
+    if ((dr_tr_err() != DR_OK) || (h265c_flush(fd, 1) == 0)) {
+        h265c_say("trace cut\n");
+        return 2;
+    }
+    file_close(fd);
+    h265c_field("SUMMARY nals=", H265c_Units);
+    h265c_field(" vps=", H265c_Vps);
+    h265c_field(" sps=", H265c_Sps);
+    h265c_field(" pps=", H265c_Pps);
+    h265c_field(" errors=", H265c_Errors);
+    h265c_say("\n");
+    if (rc != DR_ANNEXB_END) { return 1; }
+    return 0;
+}
+var exit_code = main();
+sys_exit_group(exit_code);
