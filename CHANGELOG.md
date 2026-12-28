@@ -2,7 +2,13 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-28
+
+**H.265 begins: every header read, on a gate that cannot lie.** Six bites. Every parameter set, slice segment header and
+picture hash of the 147 conformance streams of version 1 is what HM, the reference decoder, reads and what ffmpeg reads
+where it goes that far; every order count, reference set and list is a spec-literal port's, and the port HM's own log
+picture by picture; each of the 170 streams of the later versions is refused by name or read, but for two that have no
+picture in their base layer. No picture is decoded yet. AV1 and H.264 are as they were, but for the names that moved.
 
 ### Added
 
@@ -44,7 +50,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The streams of H.265's later versions are refused by name, or read** (bite 5): of the 170 of the range extension,
   screen content, multiview, scalable and 3D suites, 68 are refused for the reason their parameter sets give as ffmpeg
   reads them, 98 are held to HM on their base layer, two have no picture there, and two range extension streams turn out
-  to use Main's tools alone. `tests/families.fcyr` drives whole H.265 streams, from the unit to the reference lists.
+  to use Main's tools alone. `tests/h265.fcyr` drives whole H.265 streams, from the unit to the reference lists.
 - **`make conformance-h265`** (`scripts/conformance-h265.py`): the gate of the 0.10.x arc, over the 147 streams of the
   JCT-VC suite for version 1, each pinned by its sum in `tests/h265/hevc_v1.tsv` with the MD5 of its pictures, which HM
   confirms for all of them.
@@ -53,6 +59,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Each codec is tested by itself.** `make test-av1`, `-h264`, `-h265`, `-vpx` and `-core` run one codec's suites and
+  fuzz harnesses, side by side (`scripts/test-codec.py`), and CI has a job for each beside one for the checks, where one
+  job ran everything in a row: at four at a time AV1's 59 files take 56 seconds, core's 24 and the other codecs' about ten
+  or less, and none waits for another's or is hidden by its failure. `make test` and `make fuzz` run side by side too, and to the end. The
+  harness that fuzzed the headers of all codecs, `tests/families.fcyr`, is one for each: `tests/h264_headers.fcyr`,
+  `tests/h265.fcyr` and `tests/vpx.fcyr`, over `tests/families/fuzz.cyr`.
 - **What H.264 and H.265 share is the core's** (0.10.0 bite 1): the Annex B scanner and the emulation prevention
   (`src/nal.cyr`) and the syntax trace (`src/trace.cyr`). New names, no old ones kept: `dr_annexb_init`, `_start`,
   `_next`, `_err`, `_pos`, `_count`, `_find` and `DR_ANNEXB_END` for `h264_scan_*`, `h264_find_start_code`, `h265_ab_*`

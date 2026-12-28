@@ -7,6 +7,7 @@ cyrius deps        # resolve stdlib deps into lib/
 make build         # programs/smoke.cyr, a consumer of dist/drishti.cyr: every family answers
 make test          # every tests/*.tcyr suite
 make fuzz          # every tests/*.fcyr mutation harness
+make test-h264     # one codec by itself, both kinds: -core -av1 -h264 -h265 -vpx
 make dist          # regenerate dist/drishti.cyr
 make dist-check    # dist/drishti.cyr is current with src/ and whole (writes nothing)
 ```
@@ -18,7 +19,7 @@ Consumers pull the single-file bundle from a tag:
 ```toml
 [deps.drishti]
 git = "https://github.com/MacCracken/drishti.git"
-tag = "0.9.8"   # track the latest release tag
+tag = "0.10.0"   # track the latest release tag
 modules = ["dist/drishti.cyr"]
 ```
 

@@ -6,6 +6,23 @@
 
 ## Version
 
+**0.10.0** — cut 2026-12-28. **H.265 begins: every header read, on a gate that cannot lie.** Six bites, each committed as
+it landed: the unit scanner, emulation prevention and trace moved to the core, for both families (`src/nal.cyr`,
+`src/trace.cyr`); the parameter sets whole (`src/h265_ps.cyr`); every slice segment header under the sets its picture has,
+and the picture hash (`src/h265_slice.cyr`, `src/h265_sei.cyr`); order counts, reference picture sets and lists as numbers
+(`src/h265_dpb.cyr`); the 170 streams of the later versions, 68 refused by name; and what three independent reviews found.
+**The outcome holds:** 1,473,536 header elements of the 147 streams of version 1 equal HM's reading and ffmpeg's as far as
+that goes, and the reference logic equals a port written from the standard, itself equal to HM's log of 9,235 pictures. The
+reviews found no element read wrongly and no crash from a stream's bytes, but conforming streams refused whole (a Main
+stream with an idle screen content extension, a predicted reference set past the picture buffer), streams read under the
+wrong sets, state that a caller could lose, and 20 planted faults that no test saw. All repaired, each with a witness.
+No picture is decoded yet: 0.10.1 parses the slices' data, 0.10.2 shows the first. **CI tests each codec by itself** (the
+user's wish, 2026-12-28): a job each for core, AV1, H.264, H.265 and VP8/VP9 beside one for the checks.
+- **Gates at the cut:** make test 84 suites, 51,002 assertions; fuzz 7,468 over ten harnesses; `make conformance` 9311 / 0 / 0 / 0;
+  `make conformance-h264` 1263 / 0 / 0 with every in-scope vector in bounded memory (`H264_CONF_MEMORY=all`);
+  `make conformance-h265` 611 / 0 / 0 (hm 147, ff 147, refs 147, scope 170). All whole, on the final code; bench / build / lint /
+  fmt-check / vet / version-check / dist-check / dup-check / tools-test exit 0; every program builds.
+
 **0.9.8** — cut 2026-12-28. **The closed line audited, repaired and made faster: H.264's P(-1) pass, as 0.8.12 was
 AV1's.** Nine bites, each committed as it landed: the roadmap past v1.0; eight exact speed changes; the repairs of 84
 audit findings in four lanes (the decoder, the encoder with the macroblock layer, the core with AV1's changes, the tools
@@ -2222,6 +2239,8 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 
 ## Gates
 
+- `make test-core`, `-av1`, `-h264`, `-h265`, `-vpx` (0.10.0) — one codec's suites and fuzz harnesses, side by side
+  (`scripts/test-codec.py`; `TEST_JOBS`); CI's jobs. `make test` and `make fuzz` are all the suites and all the harnesses.
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
   (`tests/h265/hevc_v1.tsv`, cached in the gitignored `build/h265-vectors/`), every parameter set, slice segment header
   and picture hash element by element against HM's trace (`hm`) and ffmpeg's (`ff`); every order count, reference mark
@@ -2489,10 +2508,14 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.10.0, H.265 begins** (roadmap § 0.10.x): decode only, Main and Main 10, about a dozen batches with its
-> closeout audit among them (the user, 2026-12-27). Plan its table first, with the user: the corpus and its references,
-> the gate before the decoder; the section lists what 0.9.8's design review would have it do otherwise. What AV1 and
-> H.264 still lack is on the roadmap for after v1.0 (`docs/development/after-v1.md`, 130 items).
+> **NOW: 0.10.1, the slices' data parsed to the last bit** (roadmap § 0.10.x, agreed 2026-12-28): CABAC with H.265's
+> contexts, the coding quadtree down to residual_coding( ), every bin and range of the suite's I slices held to HM's trace
+> (`scripts/refs/h265_hm.py trace`). Take these with you from 0.10.0: the driver and the gate are
+> `programs/h265-conformance.cyr` and `scripts/conformance-h265.py`; HM's quirks as a judge are written where the gate evens
+> them out; the suites share `tests/h265/writer.cyr`, a header writer with a knob a field; the reviewers' tools are in the
+> gitignored `build/h264-review-097/revA/rev` (random conforming headers from the text), `revB/rv` (random streams with a
+> model of 8.3) and `revC/_w` (planted faults, attacks on the gate). What AV1 and H.264 still lack is on the roadmap for after
+> v1.0 (`docs/development/after-v1.md`, 130 items).
 > H.264 closed at 0.9.7 (2026-12-27) and had its P(-1) pass at 0.9.8. Its tools are in the gitignored `build/p1-098/`:
 > `tools/f.py` and `g.py` print a finding with its verdict, `tools/ptest.sh` and `pfuzz.sh` run the suites and harnesses
 > in parallel, `measure.py` the instruction table (`final.json` is 0.9.8's), `audit/work` and `review/` the reviewers' own.
@@ -2556,13 +2579,11 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > `h264_decoder_set_frame_size_limit`. Bite 5 = **speed**: P pictures decode in 10.3 times fewer instructions, B in
 > 8.3, intra in 1.7 (the deblocking filter cost more than inter prediction). Bite 6 = the cut.
 >
-> **WORK TO BE DONE — 2026-12-27.** In order:
+> **WORK TO BE DONE — 2026-12-28.** In order:
 >
-> 1. **0.10.0** (above).
+> 1. **0.10.1** (above).
 > 2. **CI:** check it after the user pushes (`curl` the Actions API: `/repos/MacCracken/drishti/actions/runs`; job
->    logs need the user). 0.9.8 changes the workflows, which have been read and their steps run here, not on the runner:
->    the installer comes from the pinned toolchain's tag, `make build` and `scripts/tools-test.py` are steps, the token
->    may only read. The gates need the corpora and stay off CI.
+>    logs need the user). The gates need the corpora and stay off CI.
 > 3. **The user's decisions the audit left open** (`docs/audit/2026-12-12-audit.md` § Open): `av1_decode_stream`'s
 >    per-call decoder (PARSE-12); 5.6's temporal delimiter forgetting a pending frame header; one process-wide encoder
 >    for the one-shot calls (ENC-4's option a); libaom's "Invalid value of current_frame_id", not probed against dav1d.

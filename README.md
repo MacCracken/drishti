@@ -10,7 +10,7 @@ repo, codec families as flat modules behind a single distlib bundle.
 |--------|-------|----------|---------|
 | **AV1** | decode + encode | dav1d + rav1e | 44 × `src/av1_*.cyr` — **closed at 0.8.11, audited and optimized at 0.8.12.** **`make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped** over both lanes. Decode: every gated frame bit-exact against libaom's `aomdec` (its lightfield decoder for tile lists), with dav1d as a tie-break. Encode: every picture and clip drishti codes decodes in `aomdec` and dav1d to exactly drishti's reconstruction |
 | **H.264/AVC** | decode + encode | openh264 | 19 × `src/h264_*.cyr` — **Closed at 0.9.7, audited and optimized at 0.9.8. Decode: Constrained Baseline, Main and High bit-exact to JM. Encode: Constrained Baseline key frames and P pictures, 21.8% fewer bits than openh264's, to a target bitrate within the level's limits.** **`make conformance-h264` 1263 matched / 0 regressed / 0 skipped**: every JVT conformance vector's headers held to its own trace and to ffmpeg's; the CAVLC and CABAC slices (I, P and B) symbol by symbol to JM's decoder traces; every progressive vector's reference marking and both lists to a spec-literal port and to ffmpeg; all 102 in-scope streams bit-exact to JM's output, every other vector refused with its reason; 59 x264 / openh264 encodes where two decoders agree; 600 invalid streams held to ffmpeg; every header and CAVLC I and P slice of the corpus written back bit for bit; 205 streams of drishti's encoder, 96 geometries and 49 with a target among them, decoded to its reconstruction by ffmpeg, openh264 and drishti; its compression measured against openh264's |
-| **H.265/HEVC** | decode only | libde265 | 5 × `src/h265_*.cyr` — every header read (0.10.0, in progress): parameter sets, slice segment headers and picture hashes of the 147 conformance streams equal to the reference decoder's reading (`make conformance-h265`) |
+| **H.265/HEVC** | decode only | libde265 | 5 × `src/h265_*.cyr` — every header read (0.10.0), pictures to come: parameter sets, slice segment headers and picture hashes of the 147 conformance streams equal to the reference decoder's reading (`make conformance-h265`) |
 | **VP8/VP9** | decode + encode | libvpx | `src/vpx_bool.cyr`, `src/vp8.cyr`, `src/vp9.cyr` — bitstream/header layer |
 
 The API a consumer calls, AV1 and H.264, decode and encode: [`docs/api.md`](docs/api.md). How fast it is:
@@ -22,7 +22,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, 
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 the shared YUV frame buffer, and the encoders' rate controller.
 
-## Status — 0.9.8: AV1 and H.264 closed and audited
+## Status — 0.10.0: AV1 and H.264 closed and audited, H.265 begun
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -81,22 +81,22 @@ fewer than openh264's (`scripts/h264-bd.py`; the gate measures it against openh2
 reachable target within 0.6% on steady footage, at 1.3 to 2.9 dB more than openh264 at the same bits
 ([`docs/benchmarks.md`](docs/benchmarks.md)). It is slow: 5.5 pictures a second at 352x288.
 
-**Gates at 0.9.8:** `make test` 81 suites, 48,630 assertions; `make fuzz` 7,457 assertions over eight
+**Gates at 0.10.0:** `make test` 84 suites, 51,002 assertions; `make fuzz` 7,468 assertions over ten
 harnesses; `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263
-matched / 0 regressed / 0 skipped.
+matched / 0 regressed / 0 skipped; `make conformance-h265` 611 matched / 0 regressed / 0 skipped.
 
 The other two families do not decode pictures yet:
 - **H.265** — every header is read and held to the reference decoder's reading: parameter sets, slice segment headers,
   picture hashes; order counts, reference picture sets and reference lists as numbers; what is out of scope refused by
   name;
-- **VP8/VP9** — at the 0.7.0 baseline, the bitstream and header layer: the RFC 6386 boolean arithmetic coder (decoder and encoder, bounds-hardened), VP8 frame framing and
-  a byte-exact writer, the VP9 uncompressed header.
+- **VP8/VP9** — at the 0.7.0 baseline, the bitstream and header layer: the RFC 6386 boolean arithmetic coder (decoder
+  and encoder, bounds-hardened), VP8 frame framing and a byte-exact writer, the VP9 uncompressed header.
 
 The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0.7.x** (a conformance-clean decoder)
 and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
 audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.7: first pictures, Constrained Baseline, Main and
 High, which finished the decoder, then the encoder's intra pictures, its P pictures, a toolchain and memory repair, and
-rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 and **0.11.x** VP8/VP9, a
+rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header) and **0.11.x** VP8/VP9, a
 cross-family **audit** arc (0.12.x) and a **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full
 plan: [`docs/development/roadmap.md`](docs/development/roadmap.md).
 
@@ -107,6 +107,7 @@ cyrius deps                                          # resolve stdlib deps into 
 make build                                           # build and run programs/smoke.cyr, a consumer of dist/drishti.cyr
 make test                                            # every tests/*.tcyr suite
 make fuzz                                            # fuzz harness (tests/*.fcyr)
+make test-h265                                       # one codec alone: -core -av1 -h264 -h265 -vpx
 make bench                                           # benchmarks (tests/*.bcyr)
 make bench-codecs                                    # drishti against dav1d, aomdec, aomenc, rav1e (docs/benchmarks.md)
 make bench-h264                                      # drishti against ffmpeg, x264, openh264 (docs/benchmarks.md)
@@ -138,8 +139,8 @@ via a `[deps.drishti]` entry pointing at a git tag.
   errors throughout. Fuzzed: the container and VLC layer (`tests/drishti.fcyr`), the AV1 decode path
   (`tests/av1_decode.fcyr`, and mutated real streams in `tests/av1_corpus.fcyr`), the H.264 decoder (mutated real
   streams in `tests/h264_corpus.fcyr`), the header writers
-  (`tests/av1_hdrw.fcyr`), both encoders (`tests/av1_enc.fcyr`, `tests/h264_enc.fcyr`) and every family's header
-  parsers (`tests/families.fcyr`). Fault-injected since 0.8.5: any allocation can be
+  (`tests/av1_hdrw.fcyr`), both encoders (`tests/av1_enc.fcyr`, `tests/h264_enc.fcyr`) and the header parsers of
+  H.264, H.265 and VP8/VP9 (`tests/h264_headers.fcyr`, `tests/h265.fcyr`, `tests/vpx.fcyr`). Fault-injected since 0.8.5: any allocation can be
   made to fail, and the call must stop with `DR_ERR_OOM` (`scripts/oom-sweep.sh`, `dr_alloc_sweep`). Memory-bounded:
   a streaming decoder or encoder serves each frame from an arena and a frame pool, so a long stream settles at a
   fixed footprint ([ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md),

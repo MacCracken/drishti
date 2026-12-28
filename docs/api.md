@@ -1,6 +1,6 @@
 # drishti — the API
 
-This is drishti's public surface as of 0.9.8: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
+This is drishti's public surface as of 0.10.0: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
 and H.264 and to encode them. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source
 comment on each one is the full contract, and this page points at it. The four loops below are compiled and run by
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
