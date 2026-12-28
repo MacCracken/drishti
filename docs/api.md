@@ -1,6 +1,6 @@
 # drishti — the API
 
-This is drishti's public surface as of 0.9.7: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
+This is drishti's public surface as of 0.9.8: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
 and H.264 and to encode them. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source
 comment on each one is the full contract, and this page points at it. The four loops below are compiled and run by
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
@@ -429,7 +429,7 @@ new scene is a P picture of Intra macroblocks until `h264_encoder_force_key`), l
 several slices or threads. It says nothing of the sample aspect ratio, the range or the colours, and has no setter for them:
 a transcode has to carry what `h264_decoder_sps` gives beside the stream (AV1's encoder is the same). Refused calls leave the encoder as it was, `DR_ERR_BOUNDS`; a picture no level holds is
 `DR_ERR_OVERSIZE`; a failure while a picture is coded is sticky. At equal quality it needs about a quarter fewer bits than
-openh264's encoder and 4% to 12% fewer than x264 at `medium`, at 75 times x264's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
+openh264's encoder and 4% to 12% fewer than x264 at `medium`, at 46 times x264's CPU time ([`docs/benchmarks.md`](benchmarks.md)).
 
 ## Where the contracts live
 

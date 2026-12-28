@@ -151,29 +151,31 @@ The clips are small because drishti's encoder is slow. They are the acceptance g
 `ACC_CASES`): natural pictures (libaom's published `av1-1-b8-02-allintra`, trees against the sky, the first six of
 39 scaled to 176x144) and ffmpeg's testsrc2 panned, six pictures at 176x144.
 
-## H.264 (0.9.7)
+## H.264 (0.9.8)
 
 Measured by [`scripts/h264-bench.py`](../scripts/h264-bench.py), which anyone can re-run: three minutes, one part at a
 time with `BENCH_ONLY=decode`, `encode` or `target`. It needs ffmpeg, x264, openh264's `h264enc` and `h264dec`, and the
 JVT vectors that `make conformance-h264` fetches. The programs it times are
 [`programs/bench-h264.cyr`](../programs/bench-h264.cyr) and [`programs/bench-h264-enc.cyr`](../programs/bench-h264-enc.cyr).
 
-**The short version:** decoding takes 5 to 9 times ffmpeg's CPU time and 12 times openh264's, 280 to 300 pictures a second
+**The short version:** decoding takes 3.5 to 5 times ffmpeg's CPU time and 7 times openh264's, 440 to 575 pictures a second
 at 352x288. The encoder needs fewer bits than openh264 and x264 `medium` for the same quality, and meets a bitrate as
-exactly as openh264 does, at some 75 times x264 `medium`'s CPU time and 270 times openh264's: 3.4 pictures a second.
+exactly as openh264 does, at some 46 times x264 `medium`'s CPU time and 160 times openh264's: 5.5 pictures a second.
 
-Measured 2026-12-27 on an AMD Ryzen 7 5800H (8 cores, 16 threads) with ffmpeg 9.1, x264 0.165 r3222 and openh264 2.7.0,
-other work running beside it (a load of 10 to 12 on 16 threads). One thread each.
+Measured 2026-12-28 on an AMD Ryzen 7 5800H (8 cores, 16 threads) with ffmpeg 9.1, x264 0.165 r3222 and openh264 2.7.0,
+other work running beside it (a load of 4 to 7 on 16 threads). One thread each. 0.9.7 took 100.6 s for the JVT vectors
+and 107.1 s for the encodes, under more load; by instructions, which no load changes, 0.9.8 takes 35% to 40% fewer to
+decode clips like these and 29% to 52% fewer to encode them, for the same bytes (CHANGELOG).
 
 ### Decode
 
 | stream | bytes | drishti | ffmpeg | openh264 | drishti / ffmpeg | drishti / openh264 |
 |---|---:|---:|---:|---:|---:|---:|
-| foreman, 352x288, 200 pictures, x264 Baseline | 265,655 | 0.67 s (299 pictures/s) | 0.113 s | 0.057 s | 5.9x | 11.8x |
-| the same, x264 High (B pictures, CABAC, 8x8) | 239,757 | 0.90 s (221 pictures/s) | 0.136 s | | 6.6x | |
-| the same, openh264 at QP 28 | 356,736 | 0.71 s (280 pictures/s) | 0.140 s | 0.059 s | 5.1x | 12.1x |
-| testsrc2, 1280x720, 60 pictures, x264 High | 505,714 | 1.58 s (38 pictures/s) | 0.168 s | | 9.4x | |
-| the 102 in-scope JVT vectors, 14,569 pictures, one process each | | 100.6 s | 18.8 s | | 5.3x | |
+| foreman, 352x288, 200 pictures, x264 Baseline | 265,655 | 0.35 s (575 pictures/s) | 0.100 s | 0.051 s | 3.5x | 6.9x |
+| the same, x264 High (B pictures, CABAC, 8x8) | 239,757 | 0.46 s (438 pictures/s) | 0.119 s | | 3.8x | |
+| the same, openh264 at QP 28 | 356,736 | 0.38 s (530 pictures/s) | 0.102 s | 0.054 s | 3.7x | 6.9x |
+| testsrc2, 1280x720, 60 pictures, x264 High | 505,714 | 0.80 s (75 pictures/s) | 0.154 s | | 5.2x | |
+| the 102 in-scope JVT vectors, 14,569 pictures, one process each | | 54.5 s | 16.6 s | | 3.3x | |
 
 drishti decoded each of the four made streams to ffmpeg's pictures, byte for byte. openh264 is not timed where there are B
 pictures, which it does not all decode as the standard says (`docs/sources.md`).
@@ -187,13 +189,13 @@ equal luma PSNR (BD-rate, negative: fewer).
 
 | encoder | CPU | pictures/s | foreman | mobile | mobile2 |
 |---|---:|---:|---:|---:|---:|
-| drishti, deciding everything (`H264ENC_DECIDE_ALL`) | 107.05 s | 3.4 | | | |
-| drishti, whole-macroblock motion alone (8) | 20.57 s | 17.5 | −20.47% | −11.08% | −21.38% |
-| x264 `medium`, Baseline | 1.44 s | 250.0 | **−11.68%** | **−3.54%** | **−4.90%** |
-| x264 `veryfast`, Baseline | 0.45 s | 802.3 | −22.46% | −10.01% | −16.27% |
-| x264 `ultrafast`, Baseline | 0.23 s | 1535.9 | −67.42% | −60.74% | −72.76% |
-| openh264, complexity 2 (its highest) | 0.40 s | 904.7 | **−29.79%** | **−20.23%** | **−26.03%** |
-| openh264, complexity 0 | 0.36 s | 999.4 | −31.06% | −20.76% | −27.37% |
+| drishti, deciding everything (`H264ENC_DECIDE_ALL`) | 65.83 s | 5.5 | | | |
+| drishti, whole-macroblock motion alone (8) | 12.73 s | 28.3 | −20.47% | −11.08% | −21.38% |
+| x264 `medium`, Baseline | 1.42 s | 252.6 | **−11.68%** | **−3.54%** | **−4.90%** |
+| x264 `veryfast`, Baseline | 0.52 s | 698.4 | −22.46% | −10.01% | −16.27% |
+| x264 `ultrafast`, Baseline | 0.27 s | 1330.3 | −67.42% | −60.74% | −72.76% |
+| openh264, complexity 2 (its highest) | 0.42 s | 855.7 | **−29.79%** | **−20.23%** | **−26.03%** |
+| openh264, complexity 0 | 0.36 s | 1000.3 | −31.06% | −20.76% | −27.37% |
 
 The three figures against openh264 at complexity 2 are the gate's, to the hundredth.
 
@@ -218,7 +220,8 @@ strengths (lookahead, the macroblock tree, adaptive quantisation) are off here o
 ### Why the encoder is slow
 
 It has no SIMD and no threads, and it weighs every candidate by the bits the writer itself counts and the samples the
-decoder itself would show: four partitions of each P macroblock, every Intra mode, each with its real residual. That is where
-the compression comes from. The shortcuts that skip some were measured at 0.9.5 and cost 0.6% to 2.4% in bits; they were left
-out.
+decoder itself would show: four partitions of each P macroblock, every Intra mode, each with its real residual. That is
+where the compression comes from. Since 0.9.8 it leaves out a candidate that could not win even without any error, which
+changes no stream. The shortcuts that skip some that could were measured at 0.9.5 and cost 0.6% to 2.4% in bits; they
+were left out.
 

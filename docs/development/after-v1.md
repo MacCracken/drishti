@@ -6,7 +6,7 @@ two readers of the code and the specs and a third who checked them. Nothing here
 promised: it is the list to choose from. An item is small, medium or large by the shape of the code today, a
 judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed what some items say and added one.
 
-129 items: 51 AV1, 57 H.264, 21 of both and the library.
+130 items: 51 AV1, 57 H.264, 22 of both and the library.
 
 ## AV1
 
@@ -282,7 +282,8 @@ judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed 
   and itut_t35 to the picture
 - **Colour description, level and tier through the API** (small).
   Today: color_primaries, transfer_characteristics, seq_level_idx and seq_tier are parsed and kept in the sequence
-  record (src/av1_seq.cyr:200-201, :350) but have no accessor. Matrix coefficients, colour range and chroma position
+  record (src/av1_seq.cyr:200-201, :350) but have no accessor; nor have its time_scale and
+  num_units_in_display_tick. Matrix coefficients, colour range and chroma position
   have one (:457-495) that docs/api.md does not name; it offers only av1_decoder_seq(dec).
   Worth: Every player and converter to RGB: BT.601, 709 and 2020, PQ and HLG, full and limited range all look alike to
   a consumer today.
@@ -312,8 +313,10 @@ judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed 
   Defined by: AV1 Codec ISO Media File Format Binding (av1C; it says temporal delimiters should be left out of
   samples); AVIF
 - **Encoder settings and reports H.264's encoder has** (small).
-  Today: No accessor for the sticky error, the last picture's qindex, or its blocks by kind, and no setter for how
-  many references are searched or how often GOLDEN is refreshed (16, fixed: src/av1_enc.cyr:86). H.264 has
+  Today: The frame rate is an argument of av1_encoder_set_bitrate and has no setter of its own, so a clip at a fixed
+  quality states its rate through a target it does not want. No accessor for the sticky error, the last picture's
+  qindex, or its blocks by kind, and no setter for how many references are searched or how often GOLDEN is refreshed
+  (16, fixed: src/av1_enc.cyr:86). H.264 has
   h264_encoder_err, _last_qp, _mbs and _set_refs (src/h264_enc.cyr:340, :381, :438, :369).
   Worth: A consumer driving both families the same way; without the last qindex it cannot see what rate control did
   except by parsing the stream.
@@ -417,7 +420,7 @@ judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed 
   Today: No option: every slice pushed is decoded and every picture deblocked (h264_dec_finish calls
   h264_deblock_picture always, src/h264_dec.cyr). The only settings are the frame size limit and reset. A caller can
   leave out units with nal_ref_idc 0 itself, but docs/api.md does not say so.
-  Worth: Thumbnails, scrubbing, and keeping up on a slow machine: 1280x720 decodes at 38 pictures a second on one core
+  Worth: Thumbnails, scrubbing, and keeping up on a slow machine: 1280x720 decodes at 75 pictures a second on one core
   (docs/benchmarks.md:175). The AV1 list has this item, H.264's does not.
   Defined by: 7.4.1 (nal_ref_idc 0 pictures are never referred to); ffmpeg's skip_frame and skip_loop_filter
 - **Bit depths above 8 (High 10, Progressive High 10, High 10 Intra)** (medium).
@@ -464,9 +467,11 @@ judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed 
   resilience
 - **Random access where there is no IDR picture (recovery point, open GOP, gradual refresh)** (medium).
   Today: A decode starts at an IDR picture and nowhere else (0.9.8): after h264_decoder_new or h264_decoder_reset a
-  first slice of another type is H264_ERR_BAD_REF. Until then a recovery point's I picture decoded, and what followed
-  failed or, when frame_num happened to fit, was predicted from the wrong pictures. The recovery point SEI message is
-  ignored with the rest. An x264 --open-gop stream with one IDR picture so plays from its start alone.
+  first slice of another type is H264_ERR_BAD_REF. Until then a later I picture decoded, and so did what followed when
+  it needed nothing from before the entry; where a B picture's lists lacked such a frame, an index meant for it took
+  another picture, a wrong one with no error. The recovery point SEI message is ignored with the rest. An x264
+  --open-gop stream with one IDR picture so plays from its start alone. Doing it rightly means refusing or filling
+  what refers to pictures from before the entry, B lists and marking commands among them.
   Worth: Tuning into broadcast and seeking in open-GOP files (x264's --open-gop, Blu-ray), and joining streams coded
   with periodic intra refresh, which may hold no second IDR picture at all.
   Defined by: D.1.8 and D.2.8 (recovery_frame_cnt; NOTE 3: infer missing references as mid-grey pictures); ffmpeg
@@ -772,11 +777,11 @@ judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed 
 ### Speed
 
 - **Speed settings between fast and full** (small).
-  Today: Six decide bits (src/h264_enc.cyr:76-82) give in practice two speeds: whole-macroblock motion alone, 17.5
-  pictures a second at 352x288, and everything, 3.4 (docs/benchmarks.md:190-191). Intra choices are tried in full on
-  every macroblock of a P picture. The shortcuts measured at 0.9.5 were left out and are not offered.
-  Worth: Anything near real time: openh264 at its highest complexity codes 905 pictures a second on the same clips,
-  x264 medium 250. The shortcuts' prices are known: +0.9% for early P_Skip, +0.8% to 2.4% for partitions only where
+  Today: Six decide bits (src/h264_enc.cyr:76-82) give in practice two speeds: whole-macroblock motion alone, 28.3
+  pictures a second at 352x288, and everything, 5.5 (docs/benchmarks.md). Intra choices are left out only where
+  they could not cost less (0.9.8; the stream is the same). The shortcuts measured at 0.9.5 were left out and are not offered.
+  Worth: Anything near real time: openh264 at its highest complexity codes 856 pictures a second on the same clips,
+  x264 medium 253. The shortcuts' prices are known: +0.9% for early P_Skip, +0.8% to 2.4% for partitions only where
   8x8 wins, +0.6% to 1.8% for Intra only where its SATD comes near (CHANGELOG.md:260-261).
   Defined by: Encoder's choice; x264's ten presets, openh264's three complexities
 
@@ -855,6 +860,14 @@ judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed 
   Worth: A long-running service coding many clips grows without bound unless it wraps each in an allocator scope of
   its own (docs/api.md, Your heap).
   Defined by: Not in the specs
+- **The same names for the same things in both families** (small).
+  Today: av1_decoder_error beside h264_decoder_err and h264_encoder_err; AV1ENC_DECIDE_ALL is the five key-frame
+  decisions (31) where H264ENC_DECIDE_ALL is everything, and everything has no name for AV1 (33554431);
+  av1_decoder_new takes a reference state that callers pass as 0, h264_decoder_new takes nothing; dr_ivf_writer_init
+  gives 0 without a reason where dr_ivf_reader_init has an error out. (0.9.8's review.)
+  Worth: A consumer learns one pattern, not two. Renaming is free until 0.13.x and a break after it, so this is gone
+  through before the freeze.
+  Defined by: No clause; docs/api.md's own conventions
 - **Memory that follows a change of picture size** (small).
   Today: A frame freed at a size change is not regrown at once and has a new one beside it, so a stream whose size
   changes takes more than its largest size needs: five times in the worst H.264 stream found (5.07 GB against 1.02,
@@ -936,8 +949,8 @@ judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed 
 
 - **SIMD kernels** (large).
   Today: None: every kernel in both families is scalar.
-  Worth: The largest part of the gap on one thread: AV1 decode at 36 to 40 times dav1d, H.264 decode at 5 to 9 times
-  ffmpeg and 12 times openh264 (docs/benchmarks.md).
+  Worth: The largest part of the gap on one thread: AV1 decode at 36 to 40 times dav1d, H.264 decode at 3.5 to 5
+  times ffmpeg and 7 times openh264 (docs/benchmarks.md).
   Defined by: Bit-exact to the scalar code; dav1d's, libaom's and openh264's kernels as reference
 - **Threads: tiles, superblock rows, frames, and instances on different threads** (large).
   Today: None, and not thread-safe either: the current arena and frame pool are process-wide, so two decoders cannot

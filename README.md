@@ -9,7 +9,7 @@ repo, codec families as flat modules behind a single distlib bundle.
 | Family | Lanes | Replaces | Modules |
 |--------|-------|----------|---------|
 | **AV1** | decode + encode | dav1d + rav1e | 44 × `src/av1_*.cyr` — **closed at 0.8.11, audited and optimized at 0.8.12.** **`make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped** over both lanes. Decode: every gated frame bit-exact against libaom's `aomdec` (its lightfield decoder for tile lists), with dav1d as a tie-break. Encode: every picture and clip drishti codes decodes in `aomdec` and dav1d to exactly drishti's reconstruction |
-| **H.264/AVC** | decode + encode | openh264 | 19 × `src/h264_*.cyr` — **Closed (0.9.7). Decode: Constrained Baseline, Main and High bit-exact to JM. Encode: Constrained Baseline key frames and P pictures, 21.8% fewer bits than openh264's, to a target bitrate within the level's limits.** **`make conformance-h264` 1257 matched / 0 regressed / 0 skipped**: every JVT conformance vector's headers held to its own trace and to ffmpeg's; the CAVLC and CABAC slices (I, P and B) symbol by symbol to JM's decoder traces; every progressive vector's reference marking and both lists to a spec-literal port and to ffmpeg; all 102 in-scope streams bit-exact to JM's output, every other vector refused with its reason; 57 x264 / openh264 encodes where two decoders agree; 520 invalid streams held to ffmpeg; every header and CAVLC I and P slice of the corpus written back bit for bit; 203 streams of drishti's encoder, 96 geometries and 49 with a target among them, decoded to its reconstruction by ffmpeg, openh264 and drishti; its compression measured against openh264's |
+| **H.264/AVC** | decode + encode | openh264 | 19 × `src/h264_*.cyr` — **Closed at 0.9.7, audited and optimized at 0.9.8. Decode: Constrained Baseline, Main and High bit-exact to JM. Encode: Constrained Baseline key frames and P pictures, 21.8% fewer bits than openh264's, to a target bitrate within the level's limits.** **`make conformance-h264` 1263 matched / 0 regressed / 0 skipped**: every JVT conformance vector's headers held to its own trace and to ffmpeg's; the CAVLC and CABAC slices (I, P and B) symbol by symbol to JM's decoder traces; every progressive vector's reference marking and both lists to a spec-literal port and to ffmpeg; all 102 in-scope streams bit-exact to JM's output, every other vector refused with its reason; 59 x264 / openh264 encodes where two decoders agree; 600 invalid streams held to ffmpeg; every header and CAVLC I and P slice of the corpus written back bit for bit; 205 streams of drishti's encoder, 96 geometries and 49 with a target among them, decoded to its reconstruction by ffmpeg, openh264 and drishti; its compression measured against openh264's |
 | **H.265/HEVC** | decode only | libde265 | `src/h265_nal.cyr`, `src/h265_ps.cyr` — bitstream/header layer |
 | **VP8/VP9** | decode + encode | libvpx | `src/vpx_bool.cyr`, `src/vp8.cyr`, `src/vp9.cyr` — bitstream/header layer |
 
@@ -21,7 +21,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/ivf.cyr`, `src/frame.cyr`, 
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 the shared YUV frame buffer, and the encoders' rate controller.
 
-## Status — 0.9.7: AV1 and H.264 closed
+## Status — 0.9.8: AV1 and H.264 closed and audited
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -65,8 +65,8 @@ conformance-h264` against the JVT conformance suite of ITU-T H.264.1 (JM's trace
 port and ffmpeg for its reference pictures, and against x264 and openh264 encodes where two decoders agree (ffmpeg
 with openh264, or for B pictures with GStreamer's Vulkan decoder): every in-scope vector of the suite decodes every
 frame bit-exact to JM. Its memory is bounded however long the stream, it is fuzzed with mutated real streams and
-fault-injected, and it is scalar and single-threaded: on 640x368 x264 streams it takes 6 to 9 times ffmpeg's CPU time
-on one thread.
+fault-injected, and it is scalar and single-threaded: it takes 3.5 to 5 times ffmpeg's CPU time on one
+thread.
 
 **Its encoder** (`h264_encoder_*`) codes Constrained Baseline, at a fixed QP or to a target bitrate (0.9.7: over the
 clip, through a buffer, or above a quality floor, each picture within its level's limits on bits): key frames, and between
@@ -78,10 +78,10 @@ clips at equal quality it needs 21.8% fewer bits than openh264 at its highest co
 `medium`, all three with one reference (28.1% and 5.7% fewer with three, openh264 still with one); its intra pictures 3.6%
 fewer than openh264's (`scripts/h264-bd.py`; the gate measures it against openh264 every time). It meets a
 reachable target within 0.6% on steady footage, at 1.3 to 2.9 dB more than openh264 at the same bits
-([`docs/benchmarks.md`](docs/benchmarks.md)). It is slow: 3.4 pictures a second at 352x288.
+([`docs/benchmarks.md`](docs/benchmarks.md)). It is slow: 5.5 pictures a second at 352x288.
 
-**Gates at 0.9.7:** `make test` 78 suites, 47,014 assertions; `make fuzz` 7,456 assertions over eight
-harnesses; `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1257
+**Gates at 0.9.8:** `make test` 81 suites, 48,630 assertions; `make fuzz` 7,457 assertions over eight
+harnesses; `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263
 matched / 0 regressed / 0 skipped.
 
 The other two families are at their 0.7.0 baseline, the bitstream and header layer:
@@ -94,7 +94,7 @@ The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0
 and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
 audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.7: first pictures, Constrained Baseline, Main and
 High, which finished the decoder, then the encoder's intra pictures, its P pictures, a toolchain and memory repair, and
-rate control, which closed it), then **0.10.x** H.265 and **0.11.x** VP8/VP9, a
+rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 and **0.11.x** VP8/VP9, a
 cross-family **audit** arc (0.12.x) and a **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full
 plan: [`docs/development/roadmap.md`](docs/development/roadmap.md).
 

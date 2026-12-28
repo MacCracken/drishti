@@ -38,7 +38,7 @@ item. These rules exist so no arc does that again.
 |-----|-------|--------|---------|----------|
 | **0.7.x** | **AV1** | decode conformance-clean on the gate — **closed** | — | 0.7.0–0.7.131 (history) |
 | **0.8.x** | **AV1** | decode + encode → 100% — **closed** | replaces dav1d + rav1e | 0.8.0–0.8.11, then 0.8.12 (the P(-1) pass, the user's decision) |
-| **0.9.x** | **H.264/AVC** | decode + encode → openh264 parity (progressive 8-bit 4:2:0, Constrained Baseline / Main / High) | replaces openh264 | 0.9.0 (released 2026-12-15: CAVLC intra pictures) – (about a dozen batches, two dozen at most: the user's budget) |
+| **0.9.x** | **H.264/AVC** | decode + encode → openh264 parity (progressive 8-bit 4:2:0, Constrained Baseline / Main / High) — **closed** | replaces openh264 | 0.9.0–0.9.7, then 0.9.8 (the P(-1) pass, the user's decision) |
 | **0.10.x** | **H.265/HEVC** | decode → 100% | replaces libde265 (encode out of charter) | — |
 | **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | — |
 | **0.12.x** | **Audit** | cross-family security + correctness | find → adversarially verify → harden | — |
@@ -314,7 +314,7 @@ and length, an independent known answer for each parse step on the whole corpus.
 | **0.9.5** (released 2026-12-20) | **Inter frames others decode, measured against openh264's encoder**: P slices, with BD-rate against `h264enc` gated. | ~~The P macroblock writer~~ (bite 1: all 8,817 CAVLC P slices of the corpus written back bit for bit); ~~motion search, P_Skip, inter partitions, reference selection, RD mode decision~~ (bite 2: 30 more streams of the gate decode to the reconstruction in ffmpeg, openh264 and drishti, 50 sequences and six pieces of footage equal the independent Python encoder's bit for bit; 21.8% fewer bits than openh264 at its highest complexity, 6.9% fewer than x264 medium; the gate's `bd` section measures eleven BD-rates against `h264enc` and holds them); ~~the deblocking settings~~ (measured: no fixed pair of offsets is worth more than 0.15% over 0, 0, so they stay the caller's); the cut, three independent reviews, whose 17 unseen faults now each turn something red. |
 | **0.9.6** (2026-12-24, toolchain and memory; no H.264 work) | **drishti works inside a caller's allocation scope.** | cyrius 6.7.24; the lazily built tables out of a scope's reach, and decoders, encoders and writers growing where they were made (ADR 0002's amendment). H.264's close moved to 0.9.7. |
 | **0.9.7** (released 2026-12-27) | **H.264 CLOSES: a target bitrate hit, round-trip clean over the geometry matrix, documented, benchmarked, audited.** | ~~Rate control, with the level's limits on bits~~ (bite 1: AV1's controller becomes the core's, `src/rc.cyr`; bite 2: VBR, CBR and CQ over H.264's own fitted curves, each access unit within MaxBR, MaxCPB and MinCR, the gate's `rate` section replaying every QP and working Annex C's times out in exact fractions); ~~the encode-lane conformance matrix; encode fuzzing~~ (bite 3: 96 geometries, each with settings of its own; `tests/h264_enc.fcyr`); ~~`docs/api.md` for the H.264 surface; benchmarks against ffmpeg and openh264~~ (bite 4, x264 too); ~~the arc-end audit~~ (bite 5: four independent reviews, `docs/audit/2026-12-27-h264-arc-end.md`: no stream breaks the standard and no call crashes, but settings changed in mid-stream froze the picture or burst past CBR's buffer, a short buffer could stick at a fifth of its target, and the documents claimed more than was so; all repaired). |
-| **0.9.8** | **The closed line audited, hardened and repaired: a P(-1) pass, as 0.8.12 was AV1's.** | The first-party standard's hardening pass over all of `src/h264_*.cyr`, the shared core and AV1's changes since 0.8.12: find, refute, repair with a witness each, measure, review the repairs afresh (`docs/audit/`). What the two closed families still lack goes on this page: [After v1.0](#after-v10--what-the-closed-families-leave-out). |
+| **0.9.8** (released 2026-12-28) | **The closed line audited, hardened and repaired: a P(-1) pass, as 0.8.12 was AV1's.** | ~~The first-party standard's hardening pass over all of `src/h264_*.cyr`, the shared core and AV1's changes since 0.8.12: find, refute, repair with a witness each, measure, review the repairs afresh~~ (done: 84 findings and 50 of the fresh review, `docs/audit/2026-12-28-h264-p1-audit.md`; H.264 decodes in 35% to 40% fewer instructions and encodes in 29% to 52% fewer, the same bytes). ~~What the two closed families still lack goes on this page~~ (done: [After v1.0](#after-v10--what-the-closed-families-leave-out)). |
 
 ## 0.10.x — H.265/HEVC → 100% (decode only; replaces libde265)
 
@@ -328,6 +328,15 @@ Everything else is refused on purpose, by name, with `DR_ERR_UNSUPPORTED`, as H.
 
 **Budget, the user's (2026-12-27):** about a dozen batches, the closeout audit (a P(-1) pass over the closed line)
 among them. The steps below are the order of the work; the table of releases is written when the arc begins.
+
+**From 0.9.8's design review**, for whoever begins it:
+- Records are written with enums of offsets from the first line (as AV1's are), not with the raw numbers H.264's decoder
+  half has; the rules for where a picture begins stand in one place, a slice sent twice among them.
+- What H.265 needs that lies in an `h264_` file moves to the core when H.265 first calls it, and not before: taking the
+  emulation prevention bytes out (the two families' functions do the same), the cropped view (`h264_dpb_view`), a
+  parameter set's own copy and the sum of its content, the gather of a block clamped into the picture
+  (`h264_mc_edge`), the syntax trace. The two byte-stream scanners are not the same: H.265's refuses garbage before a
+  start code and keeps zeros at the end, so choose first.
 
 - **slice plumbing** — slice_segment_header parse (7.3.6), remaining PPS
   tail (tiles / deblocking / scaling-list flags), CABAC engine + context
@@ -502,8 +511,8 @@ shape of the code. Nothing below is promised or ordered beyond the sections; eac
 - **Encoder:** The decisions changed in mid-stream, and an encoder that keeps to a time budget (s); Two-pass rate
   control (m); Variable frame rate: timestamps in rate control and in the stream (m); A constant-quality mode (as
   x264's CRF) (m).
-- **What a caller is offered:** A codec instance taken back or started over for another clip (s); Memory that
-  follows a change of picture size (s); IVF read and written as a stream (s); Names for the families' own error codes
+- **What a caller is offered:** A codec instance taken back or started over for another clip (s); The same
+  names for the same things in both families (s); Memory that follows a change of picture size (s); IVF read and written as a stream (s); Names for the families' own error codes
   (s); Input in pieces: bytes as they arrive, cut anywhere (s); What a stream is before decoding it, and being told when it changes (s); Quality and coding
   statistics from the encoders (PSNR, SSIM, bits by kind) (s); Where in the stream an error lies (s); Other sample
   layouts in and out: 8-bit planes, NV12 / P010, RGB, Y4M (m); Pictures held without a copy, and the caller's own

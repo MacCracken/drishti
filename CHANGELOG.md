@@ -2,11 +2,12 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.9.8] - 2026-12-28
 
 **The P(-1) pass over H.264, closed at 0.9.7, and over the shared core**: ten auditors, independent checkers of each
-finding, a second look at what they had left out; 84 findings, and what became of each is in
-`docs/audit/2026-12-28-h264-p1-audit.md`. Every repair has a test that fails without it.
+finding, a second look at what they had left out; 84 findings, then six fresh reviewers of the whole release and what
+they found. What became of each is in `docs/audit/2026-12-28-h264-p1-audit.md`. Every repair of the library's code has a
+test that fails without it; the repairs of scripts and documents that no test holds are named there.
 
 ### Added
 
@@ -16,47 +17,57 @@ finding, a second look at what they had left out; 84 findings, and what became o
 - `docs/api.md` says where an H.264 decode may start and how to seek, that streams may be joined end to end, what
   becomes of an order count the standard forbids, and what damage no decoder can see. It documents `dr_sniff` and
   `dr_sniff_fourcc` (what a file is: IVF and its codec, or an Annex B byte stream) and `dr_err_name`.
+- `av1_encoder_encode`, `av1_encode_keyframe` and `av1_encode_keyframe_ivf` take 0 for a reconstruction nobody wants, as
+  H.264's encoder does; it crashed.
 - `dr_clip3( lo, hi, x )`, the specifications' Clip3, beside `dr_clip1` in the core.
 - **The code in the documents is compiled and run** (`tests/docs.tcyr`): every Cyrius block of
   `docs/guides/getting-started.md` and `docs/api.md`, on streams with known answers. The guide shows how to decode H.264
   that arrives in pieces; `docs/examples/README.md` names the programs and suites to start from.
-- **A test mode that shows a write past the end of any block drishti takes** (`dr_alloc_set_guard`; not part of the API):
-  a red zone after each one, checked. `tests/guard.tcyr` runs both codecs both ways in it, and the fuzz harnesses of
-  H.264, H.265, VP8 and VP9 use it. Of the 367 places drishti takes memory, a block made an eighth too small is noticed
-  at 329. No write past a block was found in the library.
+- **A test mode that shows a write past the end of any block drishti takes** (`dr_alloc_set_guard`; not part of the
+  API): a red zone after each one, checked. `tests/guard.tcyr` runs both codecs both ways in it, and the fuzz harnesses
+  of H.264, H.265, VP8 and VP9 use it. Of the 367 places drishti takes memory, a block made an eighth too small is
+  noticed at 329. No write past a block was found in the library.
 - **`make tools-test`** (in `make test-all` and CI): the scripts that check drishti are given the faults they are there
   to catch. `scripts/h264-spec-text.py` (`make h264-spec-text`) makes the text of the H.264 standard, which the gate's
   second encoder reads its tables from, out of the ITU's PDF. `make distclean` deletes `build/` whole.
-- Tests for rules nothing held: over 300 assertions for the H.264 decoder, its macroblock layer, the encoder's limits
-  and exits, and the core. In all 500 faults or so were planted to find them.
+- Tests for rules nothing held, in the H.264 decoder, its macroblock layer, the encoder's limits and exits, and the
+  core: 1,600 assertions more than 0.9.7's, three suites more. Over 1,300 faults were planted to find them.
 
 ### Changed
 
 - **H.264 decodes in 35% to 40% fewer instructions, and encodes in 29% to 52% fewer**, every picture and every stream
-  byte for byte the same; AV1's decoder, through the shared core, in 5% to 7% fewer. Counted by `scripts/icount.py` on
-  CIF clips: x264 Baseline 2.08 to 1.24 billion for 60 pictures, High 2.81 to 1.81; encoding with every tool 6.41 to
-  4.23 for 4 pictures, to a bitrate 7.72 to 3.69 for 5. High rates gain more: a 2.5 MB CAVLC stream of 50 pictures
-  takes 18% off on top. The parts, each measured alone:
-  - the deblocking filter finds a macroblock's strengths from masks, and filters four samples at once across horizontal
-    edges;
+  byte for byte the same; AV1's decoder, through the shared core, in 3% to 5% fewer. Counted by `scripts/icount.py` on
+  CIF clips at ordinary rates: x264 Baseline 2.08 to 1.24 billion for 60 pictures, High 2.81 to 1.81; encoding with
+  every tool 6.41 to 4.23 for 4 pictures, to a bitrate 7.72 to 3.69 for 5. At high rates CAVLC gains as much (a 2.5 MB
+  stream of 50 pictures, 10.36 to 6.27 billion) and CABAC about a quarter (the same clip, 11.33 to 8.42). The parts,
+  each measured alone:
+  - the deblocking filter finds a macroblock's strengths from masks, and filters most horizontal edges four samples at
+    once;
   - motion compensation takes a block that lies in the picture as it lies, and finds the clamped columns once a block;
-    explicit weights that change nothing are not applied, the others go four samples at once;
+    explicit weights from one list that change nothing are not applied, and most others from one list go four samples at
+    once;
   - `dr_fill` and `dr_copy` go 64 bytes a turn, CABAC renormalizes in one step, and most CAVLC codewords are found with
     one table look-up;
   - intra prediction and the 8x8 transform go row by row, and skip the rows without levels;
   - the encoder counts a trial's bits without writing them, does not transform a block sure to quantise to nothing,
     does not try a macroblock type that could not cost less than the best even with no error at all, and leaves a
     candidate once it costs more;
-  - the motion search's SATD and averages go four lanes a word;
-  - small functions are marked `#inline`, and `make build` fails when the compiler drops one.
+  - the motion search's SATD adds up the positive sums alone, and its averages are unrolled;
+  - small functions are marked `#inline`, and `make build`, which CI runs now, fails when the compiler drops one.
 - **A new H.264 decoder, or one reset, must begin with an IDR picture.** Any other first slice is `H264_ERR_BAD_REF`.
-  Before, a stream entered at an open GOP's recovery point could show a wrong picture first.
+  Before, a stream entered at another I picture (a scene cut's, or an open GOP's) decoded; where a B picture after it
+  wanted a reference from before the entry, wrong pictures came with no error, or it stopped. Many such streams played
+  right, and must be entered at an IDR picture now; entry elsewhere, done rightly, is on the list for after v1.0.
+- H.264: where an SPS codes `max_num_reorder_frames`, a picture may come up to that many access units later than it did,
+  in streams that were in order before too; never later than `docs/api.md` says. It is what puts in order the streams
+  whose buffer is coded too small.
 - H.264: slices of one picture whose reference marking differs, a slice that continues a picture under a changed SPS or
   PPS, and a marking that would undo the current picture's own long-term mark are refused (`H264_ERR_BAD_SLICE`); so is
-  a B slice whose lists depend on two frames of one order count (`H264_ERR_BAD_REF`). Each gave wrong pictures with no
-  error. The same parameter set sent again inside a picture is still accepted.
+  a B slice whose lists depend on two frames of one order count (`H264_ERR_BAD_REF`). Each could give wrong pictures
+  with no error. The same parameter set sent again inside a picture is still accepted.
 - **A null decoder or encoder is refused, not followed**, in both families: `DR_ERR_BOUNDS` from every call that returns
-  a code, `av1_decoder_error(0)` and `h264_decoder_err(0)` among them, and 0 from every other accessor. Most decoder
+  a code, `av1_decoder_error(0)` and `h264_decoder_err(0)` among them, and 0 from every other accessor but
+  `h264_encoder_last_qp`, which gives -1 as before a first picture. Most decoder
   calls crashed on the 0 that a constructor gives when memory runs out.
 - `dr_err_name`, `h264_refusal_name`, `av1_obu_type_name`, `av1_frame_type_name` and `h265_err_name` are declared to
   return a `cstring`: `println(dr_err_name(rc))` prints the words, where it printed an address. `DR_ERR_BOUNDS` is named
@@ -73,7 +84,7 @@ finding, a second look at what they had left out; 84 findings, and what became o
   cyrius's main branch, and only the release job may write to the repository.
 - **The roadmap says what comes after v1.0** (the user's decisions of 2026-12-27): H.265 is Main and Main 10 in about a
   dozen batches, its closeout audit among them, its range extensions after v1.0; and everything AV1 and H.264 do not
-  have is there too, 129 items by name, each worked out in `docs/development/after-v1.md` with what drishti does today.
+  have is there too, 130 items by name, each worked out in `docs/development/after-v1.md` with what drishti does today.
   The API may change freely until 0.13.x, where it freezes.
 
 ### Fixed
@@ -87,13 +98,16 @@ finding, a second look at what they had left out; 84 findings, and what became o
 - **H.264 streams with an I_PCM macroblock under CABAC as x264 writes it decode.** x264 leaves a 1 among the
   `pcm_alignment_zero_bit`s (seen with `--tune psnr` at a low QP), and the whole stream was refused. The bits carry
   nothing, and ffmpeg, openh264 and a hardware decoder read past them.
-- **H.264 streams of two encoders joined end to end decode.** They stopped at the join, with no picture shown, when both
-  began with the same `idr_pic_id`. IDR pictures side by side with one `idr_pic_id` and nothing between them, as an MP4
-  track may have, decode too.
+- **H.264 streams joined end to end decode.** They stopped at the join when the first ended on an IDR picture whose
+  slice header the second's first one repeats, as two one-picture streams do. IDR pictures side by side with one
+  `idr_pic_id` and nothing between them, as an MP4 track may have, decode too.
 - H.264: 8K streams, and a switch from small pictures to large ones, no longer stop with `DR_ERR_OVERSIZE` at the second
   slice of an IDR picture when the pictures are taken after each access unit.
 - H.264: after an error, the flush gives every picture proven to come before it, whatever unit failed. With one slice of
-  picture 30 lost from an x264 stream it gave 26 pictures; it gives 30.
+  picture 30 lost from an x264 stream it gave 26 pictures; it gives 30. A picture whose slice came again is no longer
+  counted as two, and where `max_dec_frame_buffering` is coded too small nothing comes that follows the stop.
+- `h264_decoder_set_frame_size_limit` refuses a negative limit (`DR_ERR_BOUNDS`), as AV1's does; every picture was
+  refused after one.
 - H.264: a stream whose pictures all have one order count, as from an encoder that never sets it, is shown in decoding
   order and no longer scrambled; one whose `max_dec_frame_buffering` is too small for its reordering but whose
   `max_num_reorder_frames` is right is shown in order; one that keeps 16 reference frames with a `frame_num` of 4 bits,
@@ -101,6 +115,7 @@ finding, a second look at what they had left out; 84 findings, and what became o
 - `av1_encoder_last_ibc` and `av1_encoder_ibc_trial` give 0 before the first picture also when the encoder was made in
   memory a caller had used before; `dr_sniff` knows an Annex B stream with any number of zero bytes in front, as the
   decoders do; a bit writer grows to 1 GiB whatever its first size was.
+- `docs/api.md`'s AV1 decoding loop, copied as it stood, crashed on a file whose IVF header is refused.
 - The getting-started guide's H.264 walkthrough gave some streams a wrong size and no error: it did not say to take the
   NAL unit's header byte off before parsing the SPS.
 - **The gates passed runs they should have failed.** A bundle without any H.264 function passed every check on the
@@ -113,10 +128,10 @@ finding, a second look at what they had left out; 84 findings, and what became o
 ### Removed
 
 - Functions only tests called, or nothing did: `h264_decoder_units`, `h264_decoder_slices`, `h264_nal_type_name`,
-  `h264_dpb_size`, `h264_dpb_have_prev`, `h264_sh_ceil_log2`, `h264_mb_cab`, `h264_db_bs`, `dr_err_print_name`,
-  `dr_rd_be16`, `dr_rd_be32`, `dr_wr_be16`, `dr_wr_be32`, `av1_tg_count`, `av1_fh_grain_seed`, `av1_fh_update_grain`,
-  `av1_fh_num_y_points`, `av1_fh_num_cb_points`, `av1_fh_num_cr_points`, `h265_ab_pos`; and `h264_db_clip3`
-  (`dr_clip3`).
+  `h264_dpb_size`, `h264_dpb_have_prev`, `h264_sh_ceil_log2`, `h264_mb_cab`, `h264_mb_refpic1`, `h264_db_bs`,
+  `dr_err_print_name`, `dr_rd_be16`, `dr_rd_be32`, `dr_wr_be16`, `dr_wr_be32`, `av1_tg_count`, `av1_fh_grain_seed`,
+  `av1_fh_update_grain`, `av1_fh_num_y_points`, `av1_fh_num_cb_points`, `av1_fh_num_cr_points`, `h265_ab_pos`; and
+  `h264_db_clip3` (`dr_clip3`).
 
 ## [0.9.7] - 2026-12-27
 
