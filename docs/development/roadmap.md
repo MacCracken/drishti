@@ -383,6 +383,11 @@ adversarially verify reachability → harden):
 
 No behavior change — close the remaining v1.0 criteria:
 
+- **First, what the API still needs.** The freeze here is the 1.x API (the user, 2026-12-27). There are no consumers yet,
+  so until it any call may change or go, and an audit's repair need not keep a bad contract. So the small items under
+  "What a caller is offered" in [After v1.0](#after-v10--what-the-closed-families-leave-out) are gone through before
+  the freeze, not after: those that would change an existing call or its meaning are taken here or dropped; those that
+  only add a call can wait for a 1.x minor.
 - **API freeze** — `docs/api.md`: every exported symbol documented,
   the stable 1.x surface declared, internals marked out-of-freeze;
   `STABILITY.md`.
@@ -407,7 +412,7 @@ The user's decision (2026-12-27): what AV1 and H.264 lack today, and H.265's ran
 taken up after v1.0. [`after-v1.md`](after-v1.md) is the inventory, item by item: what drishti does today (file and
 line), what the item is worth and to whom, and what defines it. Here are its names, (s)mall, (m)edium or (l)arge by the
 shape of the code. Nothing below is promised or ordered beyond the sections; each batch is chosen with the user, under
-§ *How releases are cut*. The small API items deserve a look before 0.13.x freezes the API.
+§ *How releases are cut*. The small API items are gone through before 0.13.x freezes the API.
 
 ### H.265: the range extensions and what 0.10.x refuses
 
