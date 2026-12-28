@@ -6,9 +6,11 @@
 #   OUT  build/h265-trace.txt     every syntax element the header parsers read (src/trace.cyr: "position name value"),
 #                                 one "# nal K TYPE LAYER TID" line before each NAL unit's, "# error CODE" behind a
 #                                 unit that did not parse
-#   stdout: a SUMMARY line, last: "SUMMARY nals=N vps=N sps=N pps=N errors=N". Exit 0 when the trace is whole.
+#   stdout: a SUMMARY line, last: "SUMMARY nals=N vps=N sps=N pps=N slices=N hashes=N errors=N". Exit 0 when the trace
+#   is whole.
 #
-# It parses every parameter set of the stream and carries on past a unit that fails: it checks the parsers.
+# It parses every parameter set, slice segment header and picture hash of the stream and carries on past a unit that
+# fails: it checks the parsers.
 #
 # Build: cyrius build programs/h265-conformance.cyr build/drishti-h265-conformance
 
@@ -23,7 +25,15 @@ var H265c_Units = 0;
 var H265c_Vps = 0;
 var H265c_Sps = 0;
 var H265c_Pps = 0;
+var H265c_Slices = 0;
+var H265c_Hashes = 0;
 var H265c_Errors = 0;
+var H265c_Store = 0;
+var H265c_Act = 0;
+var H265c_Hash = 0;
+var H265c_Sh = 0;      # two H265Sh, taken in turns
+var H265c_Turn = 0;
+var H265c_Prev = 0;    # the segment before in the same picture, 0 for none
 
 fn h265c_say(s): i64 { return print(s, strlen(s)); }
 fn h265c_field(name, n): i64 {
@@ -55,6 +65,18 @@ fn h265c_fail(e): i64 {
     return 0;
 }
 
+# a slice segment; the one before it in its picture is kept, for the segments that build on it
+fn h265c_slice(rb, n, type, tid): i64 {
+    H265c_Slices = H265c_Slices + 1;
+    var sh = H265c_Sh + (H265c_Turn * H265SH_SIZE);
+    var e = h265_sh_parse(rb, n, type, tid, H265c_Store, H265c_Act, H265c_Prev, sh);
+    H265c_Prev = 0;
+    if (e != DR_OK) { return h265c_fail(e); }
+    H265c_Prev = sh;
+    H265c_Turn = 1 - H265c_Turn;
+    return 0;
+}
+
 fn h265c_unit(k, nal, size): i64 {
     var type = 0;
     var layer = 0;
@@ -75,17 +97,22 @@ fn h265c_unit(k, nal, size): i64 {
     var n = 0;
     e = dr_rbsp_extract(nal + 2, size - 2, &rb, &n);
     if (e != DR_OK) { return h265c_fail(e); }
+    if (h265_nal_is_slice(type) != 0) { return h265c_slice(rb, n, type, tid); }
+    if (type == H265_NAL_SUFFIX_SEI_NUT) {
+        e = h265_sei_hash(rb, n, H265c_Hash);
+        if (load64(H265c_Hash + H265HASH_TYPE) != H265_HASH_NONE) { H265c_Hashes = H265c_Hashes + 1; }
+    }
     if (type == H265_NAL_VPS_NUT) {
         H265c_Vps = H265c_Vps + 1;
         h265_vps_parse(rb, n, &e);
     }
     if (type == H265_NAL_SPS_NUT) {
         H265c_Sps = H265c_Sps + 1;
-        h265_sps_parse(rb, n, &e);
+        e = h265_ps_store_add_sps(H265c_Store, rb, n);
     }
     if (type == H265_NAL_PPS_NUT) {
         H265c_Pps = H265c_Pps + 1;
-        h265_pps_parse(rb, n, &e);
+        e = h265_ps_store_add_pps(H265c_Store, rb, n);
     }
     if (e != DR_OK) { h265c_fail(e); }
     return 0;
@@ -104,6 +131,10 @@ fn main(): i64 {
         h265c_say("no trace file\n");
         return 2;
     }
+    H265c_Store = h265_ps_store_new();
+    H265c_Act = h265_act_new();
+    H265c_Hash = alloc(H265HASH_SIZE);
+    H265c_Sh = alloc(2 * H265SH_SIZE);
     var arena = dr_arena_new(1048576);
     dr_alloc_scope(arena);
     var scan = alloc(DR_ANNEXB_SIZE);
@@ -127,6 +158,8 @@ fn main(): i64 {
     h265c_field(" vps=", H265c_Vps);
     h265c_field(" sps=", H265c_Sps);
     h265c_field(" pps=", H265c_Pps);
+    h265c_field(" slices=", H265c_Slices);
+    h265c_field(" hashes=", H265c_Hashes);
     h265c_field(" errors=", H265c_Errors);
     h265c_say("\n");
     if (rc != DR_ANNEXB_END) { return 1; }

@@ -218,6 +218,25 @@ fn dr_copy(dst, src, n): i64 {
     while (n > 0) { store8(p, load8(src)); p = p + 1; src = src + 1; n = n - 1; }
     return dst;
 }
+
+# A sum of the content of p[ 0..n ): FNV-1a over its 64-bit words, then over the bytes left, from h on (DR_SUM_START,
+# or the sum of what came before). A change of one word always changes it. For telling what was sent again from what
+# is new; it keeps out nobody who means to match it.
+enum DrSum {
+    DR_SUM_START = 1469598103934665603;
+}
+fn dr_sum64(h, p, n): i64 {
+    var i = 0;
+    while ((i + 8) <= n) {
+        h = (h ^ load64(p + i)) * 1099511628211;
+        i = i + 8;
+    }
+    while (i < n) {
+        h = (h ^ load8(p + i)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
 # alloc(), counted
 fn dr_alloc_global(size): i64 {
     if (Dr_Alloc_Guard != 0) { return dr_guard_block(DR_GUARD_HEAP, 0, size); }
@@ -49516,7 +49535,6 @@ enum H264SliceConst {
     H264_PS_OWN = 2304;          # where the owned buffers' pointers start
     H264_SPS_OWN_SIZE = 4760;    # bytes an SPS: the record, its H264Scaling, 255 offset_for_ref_frame, two H264Hrd ...
     H264_PPS_OWN_SIZE = 696;     # bytes a PPS: the record, its H264Scaling ... and last the sum of its content
-    H264_PS_SUM0 = 1469598103934665603;   # h264_ps_sum's start
     H264_SH_SIZE  = 320;         # bytes
     H264_PWT_SIZE = 4112;        # bytes
     H264_SH_MAX_RPLM = 32;       # entries per list: num_ref_idx_lX_active_minus1 + 1 <= 32 (7.4.3.1)
@@ -49559,7 +49577,7 @@ fn h264_ps_store_own(st, off, n): i64 {
     return b;
 }
 # The sum of the set with id `id` held: the same whenever a set of the same content is stored, and another when one
-# word of it differs (h264_ps_sum). 0 for none held.
+# word of it differs (dr_sum64). 0 for none held.
 fn h264_ps_store_sps_sum(st, id): i64 {
     var b = h264_ps_store_sps(st, id);
     if (b == 0) { return 0; }
@@ -49570,21 +49588,12 @@ fn h264_ps_store_pps_sum(st, id): i64 {
     if (b == 0) { return 0; }
     return load64(b + H264_PPS_OWN_SIZE - 8);
 }
-# FNV-1a over the 64-bit words of p[ 0..n ) (n a multiple of 8), from h on. A change of one word always changes it.
-fn h264_ps_sum(h, p, n): i64 {
-    var i = 0;
-    while (i < n) {
-        h = (h ^ load64(p + i)) * 1099511628211;
-        i = i + 8;
-    }
-    return h;
-}
 # Store in the owned set b what its record points at by the word at `at`: `n` bytes from `from`, put at `to`. Returns
 # the set's sum with them taken in.
 fn h264_ps_store_part(b, at, to, from, n, h): i64 {
     dr_copy(b + to, from, n);
     store64(b + at, b + to);
-    return h264_ps_sum(h, b + to, n);
+    return dr_sum64(h, b + to, n);
 }
 # Copy an SPS into b (H264_SPS_OWN_SIZE bytes), with what it points at (its scaling lists, offset_for_ref_frame and
 # hrd_parameters( )) and the sum of it all.
@@ -49594,7 +49603,7 @@ fn h264_sps_copy(b, sps): i64 {
     store64(b + 272, 0);
     store64(b + 552, 0);
     store64(b + 560, 0);
-    var h = h264_ps_sum(H264_PS_SUM0, b, H264_SPS_SIZE);
+    var h = dr_sum64(DR_SUM_START, b, H264_SPS_SIZE);
     var to = H264_SPS_SIZE;
     if (h264_sps_scaling(sps) != 0) { h = h264_ps_store_part(b, 272, to, h264_sps_scaling(sps), H264_SCALING_SIZE, h); }
     to = to + H264_SCALING_SIZE;
@@ -49630,7 +49639,7 @@ fn h264_ps_store_put_pps(st, pps): i64 {
     if (b == 0) { return DR_ERR_OOM; }
     dr_copy(b, pps, H264_PPS_SIZE);
     store64(b + 136, 0);
-    var h = h264_ps_sum(H264_PS_SUM0, b, H264_PPS_SIZE);
+    var h = dr_sum64(DR_SUM_START, b, H264_PPS_SIZE);
     if (h264_pps_scaling(pps) != 0) {
         h = h264_ps_store_part(b, 136, H264_PPS_SIZE, h264_pps_scaling(pps), H264_SCALING_SIZE, h);
     }
@@ -60262,7 +60271,7 @@ fn h264_dpb_flush_stopped(dpb, sound): i64 {
 #                  after a unit that begins an access unit when no more of the picture follows (6 to 9): the next slice
 #                  begins a picture if it is at macroblock 0 and no redundant one
 #   +112: limit  — the most luma samples a coded picture may have (h264_decoder_set_frame_size_limit; 0 no limit)
-#   +120, +128: usum, ulen — the sum (h264_dec_sum) and the bytes of the RBSP the picture's first slice came in, when
+#   +120, +128: usum, ulen — the sum (dr_sum64) and the bytes of the RBSP the picture's first slice came in, when
 #                  that holds macroblock 0
 #   +136: active — the SPS of the last picture begun (h264_decoder_sps): `kept`, or 0 before the first
 #   +144: kept   — a copy of it (H264_SPS_OWN_SIZE bytes): the store's is overwritten when its id is sent again
@@ -60478,17 +60487,6 @@ fn h264_decoder_push(d, nal, len): i64 {
     return rc;
 }
 
-# A sum of the n bytes at p: h264_ps_sum over the whole words, then the bytes left.
-fn h264_dec_sum(p, n): i64 {
-    var h = h264_ps_sum(H264_PS_SUM0, p, n & (0 - 8));
-    var i = n & (0 - 8);
-    while (i < n) {
-        h = (h ^ load8(p + i)) * 1099511628211;
-        i = i + 1;
-    }
-    return h;
-}
-
 # One SPS, PPS or slice NAL unit of h264_decoder_push, its working memory from the arena `spare` (MEMORY, above): the
 # RBSP, the bit reader and a parameter set's parse (the store keeps its own copy) die with the next unit, a slice's
 # header with the next but one. Returns DR_OK or the decoder's sticky error.
@@ -60532,7 +60530,7 @@ fn h264_dec_unit(d, nal, len, ntype, ref_idc, spare): i64 {
     # one's fails)
     var sum = 0;
     if (first) {
-        sum = h264_dec_sum(rb, rlen);
+        sum = dr_sum64(DR_SUM_START, rb, rlen);
         var again = (sum == load64(d + 120)) && (rlen == load64(d + 128));
         if ((newpic == 0) && (again == 0)) { newpic = h264_pic_complete(pic); }
     }
@@ -63253,7 +63251,10 @@ enum H265Err {
     H265_ERR_TEMPORAL_ID0 = 50;   # nuh_temporal_id_plus1 is 0 (7.4.2.2: shall not be)
     H265_ERR_BAD_VPS      = 51;   # a VPS value outside its range (7.4.3.1)
     H265_ERR_BAD_SPS      = 52;   # an SPS value outside its range (7.4.3.2, 7.4.5, 7.4.8, E.3)
-    H265_ERR_BAD_PPS      = 53;   # a PPS value outside its range (7.4.3.3, 7.4.5)
+    H265_ERR_BAD_PPS      = 53;   # a PPS value outside its range (7.4.3.3, 7.4.5), or outside what its SPS allows
+    H265_ERR_BAD_SLICE    = 54;   # a slice segment header's value outside its range (7.4.7), or a segment that does not
+    # belong to the picture it stands in
+    H265_ERR_MISSING_PS   = 55;   # a slice names a PPS, or that an SPS, that never came
 }
 
 # ================================================================
@@ -63298,6 +63299,8 @@ fn h265_err_name(code): cstring {
     if (code == H265_ERR_BAD_VPS)      { return "H.265: VPS value out of range"; }
     if (code == H265_ERR_BAD_SPS)      { return "H.265: SPS value out of range"; }
     if (code == H265_ERR_BAD_PPS)      { return "H.265: PPS value out of range"; }
+    if (code == H265_ERR_BAD_SLICE)    { return "H.265: slice header out of range"; }
+    if (code == H265_ERR_MISSING_PS)   { return "H.265: parameter set missing"; }
     return dr_err_name(code);
 }
 
@@ -63309,6 +63312,12 @@ fn h265_err_name(code): cstring {
 fn h265_nal_is_vcl(t): i64 {
     if ((t >= 0) && (t <= 31)) { return 1; }
     return 0;
+}
+
+# A coded slice segment of a type this version defines (Table 7-1): TRAIL_N to RASL_R, BLA_W_LP to CRA_NUT. The VCL
+# types between and behind them are reserved, and a decoder ignores their units (7.4.2.2).
+fn h265_nal_is_slice(t): i64 {
+    return ((t >= H265_NAL_TRAIL_N) && (t <= H265_NAL_RASL_R)) || ((t >= H265_NAL_BLA_W_LP) && (t <= H265_NAL_CRA_NUT));
 }
 
 # IRAP picture: nal_unit_type in [BLA_W_LP, RSV_IRAP_VCL23] = [16, 23]
@@ -64462,6 +64471,702 @@ fn h265_pps_constrained_intra_pred(p): i64 { return load64(p + H265PPS_CONSTRAIN
 fn h265_pps_transform_skip(p): i64 { return load64(p + H265PPS_TSKIP); }
 fn h265_pps_cu_qp_delta_enabled(p): i64 { return load64(p + H265PPS_CU_QP); }
 fn h265_pps_diff_cu_qp_delta_depth(p): i64 { return load64(p + H265PPS_CU_QP_DEPTH); }
+
+# --- h265_slice.cyr ---
+
+# @public — drishti H.265/HEVC slices, their headers (0.10.0): the store of parameter sets, the sets a picture is under
+# and what follows from them, what drishti refuses, and slice_segment_header( ) (7.3.6.1) whole, with
+# ref_pic_lists_modification( ) (7.3.6.2) and pred_weight_table( ) (7.3.6.3).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc, dr_alloc_keep,
+# dr_sum64), src/bits.cyr, src/trace.cyr (the traced readers), src/frame.cyr (dr_clip3), src/h265_nal.cyr (H265_ERR_*,
+# the unit types) and src/h265_ps.cyr (the sets and their readers). Every symbol carries the h265_ prefix.
+#
+# WHERE A PICTURE BEGINS: at the slice segment whose first_slice_segment_in_pic_flag, its header's first bit, is 1
+# (7.4.2.4.5), and nowhere else. A unit of another kind ends no picture here, and a segment without that flag belongs
+# to the picture before it or to none.
+#
+# WHICH SETS A PICTURE HAS (7.4.2.4.2): those the store holds, under the ids its first segment names, when that segment
+# comes. They are copied into the picture's H265Act then, so that a set sent again before the picture's last segment
+# changes nothing in it; the next picture sees it.
+#
+# Spec, ITU-T H.265 (V11) (01/2026): 7.3.6.1 to 7.3.6.3, 7.4.7.1 to 7.4.7.3, 7.4.2.4.2, 6.5.1 (the tile scan's columns
+# and rows), A.3 (the profiles).
+
+enum H265SliceType {
+    H265_SLICE_B = 0;    # Table 7-7
+    H265_SLICE_P = 1;
+    H265_SLICE_I = 2;
+}
+
+# Why a stream is DR_ERR_UNSUPPORTED (h265_refusal_name). drishti decodes the Main, Main Still Picture and Main 10
+# profiles' tools: it goes by the tool, not by general_profile_idc.
+enum H265Refusal {
+    H265_REFUSE_NONE            = 0;
+    H265_REFUSE_CHROMA_FORMAT   = 1;   # 4:0:0, 4:2:2, 4:4:4, separate planes
+    H265_REFUSE_BIT_DEPTH       = 2;   # more than 10 bits
+    H265_REFUSE_RANGE_EXTENSION = 3;   # a tool of the range extensions switched on
+    H265_REFUSE_SCREEN_CONTENT  = 4;   # sps_scc_extension( ) or pps_scc_extension( ) there
+}
+fn h265_refusal_name(r): cstring {
+    if (r == H265_REFUSE_CHROMA_FORMAT) { return "chroma-format"; }
+    if (r == H265_REFUSE_BIT_DEPTH) { return "bit-depth"; }
+    if (r == H265_REFUSE_RANGE_EXTENSION) { return "range-extension"; }
+    if (r == H265_REFUSE_SCREEN_CONTENT) { return "screen-content"; }
+    return "none";
+}
+
+# ================================================================
+# The store: the SPSs (ids 0 to 15) and PPSs (0 to 63) received so far. It owns what it holds: one kept buffer an id,
+# taken as large as the first set needs and once more, for the largest there may be, when a later one is larger; so a
+# parsed set may die with its unit, and sets sent again and again take nothing. VPSs are parsed and not kept.
+# ================================================================
+enum H265StoreRec {
+    H265ST_HELD = 0;       # 80 pointers: the SPSs, then the PPSs; 0 where none came
+    H265ST_OWN  = 640;     # the buffers, which outlive h265_ps_store_clear
+    H265ST_ROOM = 1280;    # their bytes
+    H265ST_SUM  = 1920;    # dr_sum64 of each set held
+    H265ST_SIZE = 2560;
+    H265ST_PPS0 = 16;      # the first PPS's place
+}
+
+fn h265_ps_store_new(): i64 {
+    var st = dr_alloc(H265ST_SIZE);
+    if (st != 0) { dr_fill(st, 0, H265ST_SIZE); }
+    return st;
+}
+# Forget every set; the buffers stay for those that come next.
+fn h265_ps_store_clear(st): i64 {
+    dr_fill(st + H265ST_HELD, 0, H265ST_OWN);
+    return DR_OK;
+}
+fn h265_ps_store_sps(st, id): i64 {
+    if ((id < 0) || (id > 15)) { return 0; }
+    return load64(st + H265ST_HELD + (id * 8));
+}
+fn h265_ps_store_pps(st, id): i64 {
+    if ((id < 0) || (id > 63)) { return 0; }
+    return load64(st + H265ST_HELD + ((H265ST_PPS0 + id) * 8));
+}
+# the set `rec` of `n` bytes into place k, whose sets have `most` bytes at most
+fn h265_ps_store_put(st, k, rec, n, most): i64 {
+    var b = load64(st + H265ST_OWN + (k * 8));
+    var room = load64(st + H265ST_ROOM + (k * 8));
+    if (n > room) {
+        if (room != 0) { room = most; } else { room = n; }
+        b = dr_alloc_keep(room);
+        if (b == 0) { return DR_ERR_OOM; }   # (the set held before stays)
+        store64(st + H265ST_OWN + (k * 8), b);
+        store64(st + H265ST_ROOM + (k * 8), room);
+    }
+    dr_copy(b, rec, n);
+    store64(st + H265ST_SUM + (k * 8), dr_sum64(DR_SUM_START, b, n));
+    store64(st + H265ST_HELD + (k * 8), b);
+    return DR_OK;
+}
+# A unit's RBSP parsed and kept: DR_OK, or the parser's error with the set held before under its id still there.
+fn h265_ps_store_add_sps(st, rbsp, len): i64 {
+    var e = 0;
+    var s = h265_sps_parse(rbsp, len, &e);
+    if (s == 0) { return e; }
+    return h265_ps_store_put(st, load64(s + H265SPS_ID), s, load64(s + H265SPS_BYTES), H265SPS_SIZE);
+}
+fn h265_ps_store_add_pps(st, rbsp, len): i64 {
+    var e = 0;
+    var p = h265_pps_parse(rbsp, len, &e);
+    if (p == 0) { return e; }
+    return h265_ps_store_put(st, H265ST_PPS0 + load64(p + H265PPS_ID), p, load64(p + H265PPS_BYTES), H265PPS_SIZE);
+}
+
+# ================================================================
+# H265Act: the sets a picture is under, its own copies, and what follows from the two together
+# ================================================================
+enum H265ActRec {
+    H265ACT_REFUSAL = 0;       # H265Refusal
+    H265ACT_SPS_SUM = 8;       # the sum of the SPS: another sequence's when it changes
+    H265ACT_W       = 16;      # PicWidthInCtbsY
+    H265ACT_H       = 24;      # PicHeightInCtbsY
+    H265ACT_COLS    = 32;      # the tiles: columns and rows, 1 and 1 without
+    H265ACT_ROWS    = 40;
+    H265ACT_SPS     = 48;      # H265Sps
+    H265ACT_PPS     = 20968;   # H265Pps
+    H265ACT_COL_BD  = 26952;   # colBd[ 0..COLS ] (6-3), 16 bits each: where each column begins, in CTBs, and the end
+    H265ACT_ROW_BD  = 29008;   # rowBd[ 0..ROWS ] (6-4)
+    H265ACT_SIZE    = 31064;
+}
+
+fn h265_act_new(): i64 {
+    var a = dr_alloc(H265ACT_SIZE);
+    if (a != 0) { dr_fill(a, 0, H265ACT_SIZE); }
+    return a;
+}
+
+# What of the pair drishti does not decode, H265_REFUSE_NONE for nothing
+fn h265_refusal_of(sps, pps): i64 {
+    if (((load64(sps + H265SPS_EXT) | load64(pps + H265PPS_EXT)) & 16) != 0) { return H265_REFUSE_SCREEN_CONTENT; }
+    if (load64(sps + H265SPS_CHROMA) != 1) { return H265_REFUSE_CHROMA_FORMAT; }   # (separate planes are 4:4:4's)
+    if ((load64(sps + H265SPS_DEPTH_Y) > 10) || (load64(sps + H265SPS_DEPTH_C) > 10)) { return H265_REFUSE_BIT_DEPTH; }
+    if (load64(sps + H265SPS_RANGE) != 0) { return H265_REFUSE_RANGE_EXTENSION; }
+    if (load64(pps + H265PPS_TSKIP_MAX) != 2) { return H265_REFUSE_RANGE_EXTENSION; }
+    var tools = load64(pps + H265PPS_CROSS) | load64(pps + H265PPS_CHROMA_QP_LIST);
+    tools = tools | load64(pps + H265PPS_SAO_SHIFT_Y) | load64(pps + H265PPS_SAO_SHIFT_C);
+    if (tools != 0) { return H265_REFUSE_RANGE_EXTENSION; }
+    return H265_REFUSE_NONE;
+}
+
+# The bounds of n tiles over `size` CTBs into bd[ 0..n ], 16 bits each (6-3), (6-4): even, or the widths sent at `w`
+# and the rest for the last. 0 when they do not fit (7.4.3.3.1: every tile has a CTB).
+fn h265_act_bounds(bd, n, size, uniform, w): i64 {
+    if (n > size) { return 0; }
+    var at = 0;
+    var i = 0;
+    while (i < n) {
+        store16(bd + (i * 2), at);
+        if (uniform != 0) {
+            at = ((i + 1) * size) / n;
+        } else {
+            if (i < (n - 1)) { at = at + load16(w + (i * 2)) + 1; } else { at = size; }
+            if ((i < (n - 1)) && (at >= size)) { return 0; }
+        }
+        i = i + 1;
+    }
+    store16(bd + (n * 2), size);
+    return 1;
+}
+
+# The picture whose first segment names PPS pps_id: its sets out of the store into a, held to each other. DR_OK;
+# H265_ERR_MISSING_PS when the PPS or the SPS it names never came; H265_ERR_BAD_PPS when a value of the PPS is outside
+# what the SPS allows it (7.4.3.3.1); DR_ERR_UNSUPPORTED, H265ACT_REFUSAL saying why.
+fn h265_act_begin(a, st, pps_id): i64 {
+    store64(a + H265ACT_REFUSAL, H265_REFUSE_NONE);
+    var p = h265_ps_store_pps(st, pps_id);
+    if (p == 0) { return H265_ERR_MISSING_PS; }
+    var id = load64(p + H265PPS_SPS_ID);
+    var s = h265_ps_store_sps(st, id);
+    if (s == 0) { return H265_ERR_MISSING_PS; }
+    var why = h265_refusal_of(s, p);
+    store64(a + H265ACT_REFUSAL, why);
+    if (why != H265_REFUSE_NONE) { return DR_ERR_UNSUPPORTED; }
+    var ctb = load64(s + H265SPS_CTB);
+    var w = (load64(s + H265SPS_W) + (1 << ctb) - 1) >> ctb;   # (7-15), (7-17)
+    var h = (load64(s + H265SPS_H) + (1 << ctb) - 1) >> ctb;
+    var cols = load64(p + H265PPS_COLS_M1) + 1;
+    var rows = load64(p + H265PPS_ROWS_M1) + 1;
+    var uniform = load64(p + H265PPS_UNIFORM);
+    var sent = p + H265PPS_TILES;
+    if (h265_act_bounds(a + H265ACT_COL_BD, cols, w, uniform, sent) == 0) { return H265_ERR_BAD_PPS; }
+    sent = sent + ((cols - 1) * 2);
+    if (h265_act_bounds(a + H265ACT_ROW_BD, rows, h, uniform, sent) == 0) { return H265_ERR_BAD_PPS; }
+    var bd = (load64(s + H265SPS_DEPTH_Y) - 8) * 6;   # QpBdOffsetY
+    if ((load64(p + H265PPS_INIT_QP_M26) + 26 + bd) < 0) { return H265_ERR_BAD_PPS; }
+    if (load64(p + H265PPS_CU_QP_DEPTH) > (ctb - load64(s + H265SPS_MIN_CB))) { return H265_ERR_BAD_PPS; }
+    if (load64(p + H265PPS_PAR_MERGE) > ctb) { return H265_ERR_BAD_PPS; }
+    dr_copy(a + H265ACT_SPS, s, load64(s + H265SPS_BYTES));
+    dr_copy(a + H265ACT_PPS, p, load64(p + H265PPS_BYTES));
+    store64(a + H265ACT_SPS_SUM, load64(st + H265ST_SUM + (id * 8)));
+    store64(a + H265ACT_W, w);
+    store64(a + H265ACT_H, h);
+    store64(a + H265ACT_COLS, cols);
+    store64(a + H265ACT_ROWS, rows);
+    return DR_OK;
+}
+
+# ================================================================
+# H265Sh: a slice segment header. Every field is an i64 but where a unit is given; what the header does not send holds
+# what 7.4.7 infers for it.
+# ================================================================
+enum H265ShRec {
+    H265SH_FIRST       = 0;     # first_slice_segment_in_pic_flag
+    H265SH_NO_PRIOR    = 8;     # no_output_of_prior_pics_flag
+    H265SH_PPS_ID      = 16;
+    H265SH_DEPENDENT   = 24;    # dependent_slice_segment_flag: what follows but ADDR and ENTRIES is the slice's
+    H265SH_ADDR        = 32;    # slice_segment_address, in CTBs of the raster scan
+    H265SH_SLICE_ADDR  = 40;    # SliceAddrRs: the address of the slice's first, independent segment
+    H265SH_TYPE        = 48;    # H265SliceType
+    H265SH_OUTPUT      = 56;    # pic_output_flag
+    H265SH_POC_LSB     = 64;    # slice_pic_order_cnt_lsb
+    H265SH_RPS_IDX     = 72;    # CurrRpsIdx: num_short_term_ref_pic_sets for a set of its own
+    H265SH_NUM_LT      = 80;    # num_long_term_sps + num_long_term_pics
+    H265SH_LT_USED     = 88;    # UsedByCurrPicLt[ i ] at bit i
+    H265SH_LT_MSB      = 96;    # delta_poc_msb_present_flag[ i ] at bit i
+    H265SH_TMVP        = 104;   # slice_temporal_mvp_enabled_flag
+    H265SH_SAO_Y       = 112;
+    H265SH_SAO_C       = 120;
+    H265SH_REFS0       = 128;   # num_ref_idx_l0_active_minus1 + 1, 0 in an I slice
+    H265SH_REFS1       = 136;   # num_ref_idx_l1_active_minus1 + 1, 0 but in a B slice
+    H265SH_MOD0        = 144;   # ref_pic_list_modification_flag_l0
+    H265SH_MOD1        = 152;
+    H265SH_MVD_ZERO    = 160;   # mvd_l1_zero_flag
+    H265SH_CABAC_INIT  = 168;   # cabac_init_flag
+    H265SH_COL_L0      = 176;   # collocated_from_l0_flag
+    H265SH_COL_REF     = 184;   # collocated_ref_idx
+    H265SH_WP          = 192;   # 1 when pred_weight_table( ) is there: WEIGHTS holds it
+    H265SH_MERGE       = 200;   # MaxNumMergeCand
+    H265SH_QP          = 208;   # SliceQpY
+    H265SH_CB_QP       = 216;   # slice_cb_qp_offset
+    H265SH_CR_QP       = 224;
+    H265SH_DBF_OFF     = 232;   # slice_deblocking_filter_disabled_flag
+    H265SH_BETA        = 240;   # slice_beta_offset_div2
+    H265SH_TC          = 248;
+    H265SH_ACROSS      = 256;   # slice_loop_filter_across_slices_enabled_flag
+    H265SH_TOTAL       = 264;   # NumPicTotalCurr (7-57)
+    H265SH_NAL_TYPE    = 272;
+    H265SH_TID         = 280;   # TemporalId
+    H265SH_DATA        = 288;   # the byte of the RBSP where slice_segment_data( ) begins
+    H265SH_ENTRIES     = 296;   # num_entry_point_offsets. The offsets themselves are read past: a decoder that takes
+    # the substreams one behind the other finds each where the last one ends
+    H265SH_DENOM_Y     = 304;   # luma_log2_weight_denom
+    H265SH_DENOM_C     = 312;   # ChromaLog2WeightDenom
+    H265SH_RPS         = 320;   # H265Rps, in place: the picture's short-term set
+    H265SH_LT_POC      = 608;   # PocLsbLt[ 0..15 ]
+    H265SH_LT_CYCLE    = 736;   # DeltaPocMsbCycleLt[ 0..15 ]
+    H265SH_LIST        = 864;   # list_entry_l0[ 0..15 ], list_entry_l1[ 0..15 ], a byte each
+    H265SH_WEIGHTS     = 896;   # of list X, entry i at + ( X * 16 + i ) * 48: LumaWeightLX, luma_offset_lX,
+    # ChromaWeightLX and ChromaOffsetLX of Cb, then of Cr
+    H265SH_SIZE        = 2432;
+}
+
+# Ceil( Log2( n ) ), n >= 1: the bits of an index below n
+fn h265_index_bits(n): i64 {
+    var b = 0;
+    while ((1 << b) < n) { b = b + 1; }
+    return b;
+}
+
+# From short_term_ref_pic_set_sps_flag to the long-term pictures: what the picture may refer to
+fn h265_sh_refs(br, sh, s): i64 {
+    var num = load64(s + H265SPS_NUM_SETS);
+    var most = load64(s + H265SPS_DPB_M1 + (load64(s + H265SPS_SUB_LAYERS_M1) * 8));   # the highest sub-layer's
+    var rps = sh + H265SH_RPS;
+    var idx = num;
+    if (dr_tr_flag(br, "short_term_ref_pic_set_sps_flag") == 0) {
+        h265_rps_read(br, rps, num, num, s + H265SPS_SETS, most, H265_ERR_BAD_SLICE);
+    } else {
+        idx = 0;
+        if (num > 1) { idx = dr_tr_u(br, h265_index_bits(num), "short_term_ref_pic_set_idx"); }
+        if (idx >= num) {   # (num 0 among them: 7.4.7.1)
+            dr_br_set_err(br, H265_ERR_BAD_SLICE);
+            return DR_OK;
+        }
+        dr_copy(rps, s + H265SPS_SETS + (idx * H265RPS_SIZE), H265RPS_SIZE);
+    }
+    store64(sh + H265SH_RPS_IDX, idx);
+    if (load64(s + H265SPS_LONG_TERM) == 0) { return DR_OK; }
+    var known = load64(s + H265SPS_NUM_LT);
+    var room = most - load64(rps + H265RPS_NEG) - load64(rps + H265RPS_POS);
+    var from_sps = 0;
+    if (known > 0) { from_sps = h265_ue(br, "num_long_term_sps", known, H265_ERR_BAD_SLICE); }
+    if (from_sps > room) {
+        dr_br_set_err(br, H265_ERR_BAD_SLICE);
+        from_sps = 0;
+    }
+    var n = from_sps + h265_ue(br, "num_long_term_pics", room - from_sps, H265_ERR_BAD_SLICE);
+    var poc_bits = load64(s + H265SPS_POC_BITS);
+    var used = 0;
+    var msb = 0;
+    var cycle = 0;
+    var i = 0;
+    while (i < n) {
+        var poc = 0;
+        var u = 0;
+        if (i < from_sps) {
+            var k = 0;
+            if (known > 1) { k = dr_tr_u(br, h265_index_bits(known), "lt_idx_sps"); }
+            if (k >= known) {
+                dr_br_set_err(br, H265_ERR_BAD_SLICE);
+                k = 0;
+            }
+            poc = load64(s + H265SPS_LT_POC + (k * 8));
+            u = (load64(s + H265SPS_LT_USED) >> k) & 1;
+        } else {
+            poc = dr_tr_u(br, poc_bits, "poc_lsb_lt");
+            u = dr_tr_flag(br, "used_by_curr_pic_lt_flag");
+        }
+        used = used | (u << i);
+        var there = dr_tr_flag(br, "delta_poc_msb_present_flag");
+        msb = msb | (there << i);
+        var d = 0;
+        if (there != 0) { d = h265_ue(br, "delta_poc_msb_cycle_lt", 1 << (32 - poc_bits), H265_ERR_BAD_SLICE); }
+        if ((i == 0) || (i == from_sps)) { cycle = d; } else { cycle = cycle + d; }   # (7-52)
+        store64(sh + H265SH_LT_POC + (i * 8), poc);
+        store64(sh + H265SH_LT_CYCLE + (i * 8), cycle);
+        i = i + 1;
+    }
+    store64(sh + H265SH_NUM_LT, n);
+    store64(sh + H265SH_LT_USED, used);
+    store64(sh + H265SH_LT_MSB, msb);
+    return DR_OK;
+}
+
+# The bits set in v
+fn h265_ones(v): i64 {
+    var n = 0;
+    while (v != 0) {
+        v = v & (v - 1);
+        n = n + 1;
+    }
+    return n;
+}
+
+# ref_pic_lists_modification( ) (7.3.6.2)
+fn h265_sh_lists(br, sh): i64 {
+    var total = load64(sh + H265SH_TOTAL);
+    var bits = h265_index_bits(total);
+    var x = 0;
+    while (x < 2) {
+        var refs = load64(sh + H265SH_REFS0 + (x * 8));
+        if (refs > 0) {   # (list 1: a B slice's)
+            var flag = "ref_pic_list_modification_flag_l0";
+            var entry = "list_entry_l0";
+            if (x == 1) {
+                flag = "ref_pic_list_modification_flag_l1";
+                entry = "list_entry_l1";
+            }
+            if (dr_tr_flag(br, flag) != 0) {
+                store64(sh + H265SH_MOD0 + (x * 8), 1);
+                var i = 0;
+                while (i < refs) {
+                    var v = dr_tr_u(br, bits, entry);
+                    if (v >= total) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }
+                    store8(sh + H265SH_LIST + (x * 16) + i, v);
+                    i = i + 1;
+                }
+            }
+        }
+        x = x + 1;
+    }
+    return DR_OK;
+}
+
+# pred_weight_table( ) (7.3.6.3) of a picture in 4:2:0. A reference picture has another PicOrderCnt than the current one
+# (8.3.2), so every entry's flags are there.
+fn h265_sh_weights(br, sh): i64 {
+    store64(sh + H265SH_WP, 1);
+    var dy = h265_ue(br, "luma_log2_weight_denom", 7, H265_ERR_BAD_SLICE);
+    var dc = dy + h265_se(br, "delta_chroma_log2_weight_denom", 0 - dy, 7 - dy, H265_ERR_BAD_SLICE);
+    store64(sh + H265SH_DENOM_Y, dy);
+    store64(sh + H265SH_DENOM_C, dc);
+    h265_sh_weights_of(br, sh + H265SH_WEIGHTS, load64(sh + H265SH_REFS0), dy, dc, "luma_weight_l0_flag",
+      "chroma_weight_l0_flag", "delta_luma_weight_l0", "luma_offset_l0", "delta_chroma_weight_l0",
+      "delta_chroma_offset_l0");
+    h265_sh_weights_of(br, sh + H265SH_WEIGHTS + 768, load64(sh + H265SH_REFS1), dy, dc, "luma_weight_l1_flag",
+      "chroma_weight_l1_flag", "delta_luma_weight_l1", "luma_offset_l1", "delta_chroma_weight_l1",
+      "delta_chroma_offset_l1");
+    return DR_OK;
+}
+fn h265_sh_weights_of(br, w, refs, dy, dc, fy, fc, dwy, oy, dwc, oc): i64 {
+    var luma = 0;   # luma_weight_lX_flag[ i ] at bit i
+    var chroma = 0;
+    var i = 0;
+    while (i < refs) { luma = luma | (dr_tr_flag(br, fy) << i); i = i + 1; }
+    i = 0;
+    while (i < refs) { chroma = chroma | (dr_tr_flag(br, fc) << i); i = i + 1; }
+    i = 0;
+    while (i < refs) {
+        store64(w, 1 << dy);   # (and an offset of 0, as all of the record)
+        if (((luma >> i) & 1) != 0) {
+            store64(w, (1 << dy) + h265_se(br, dwy, 0 - 128, 127, H265_ERR_BAD_SLICE));
+            store64(w + 8, h265_se(br, oy, 0 - 128, 127, H265_ERR_BAD_SLICE));   # WpOffsetHalfRangeY 128
+        }
+        var j = 1;
+        while (j < 3) {   # Cb, Cr
+            store64(w + (j * 16), 1 << dc);
+            if (((chroma >> i) & 1) != 0) {
+                var cw = (1 << dc) + h265_se(br, dwc, 0 - 128, 127, H265_ERR_BAD_SLICE);
+                var d = h265_se(br, oc, 0 - 512, 511, H265_ERR_BAD_SLICE);
+                store64(w + (j * 16), cw);
+                store64(w + (j * 16) + 8, dr_clip3(0 - 128, 127, (128 + d) - ((128 * cw) >>> dc)));   # (7-58)
+            }
+            j = j + 1;
+        }
+        w = w + 48;
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
+# What only P and B slices have, from num_ref_idx_active_override_flag to five_minus_max_num_merge_cand
+fn h265_sh_inter(br, sh, p): i64 {
+    var b = load64(sh + H265SH_TYPE) == H265_SLICE_B;
+    var r0 = load64(p + H265PPS_REFS0_M1) + 1;
+    var r1 = load64(p + H265PPS_REFS1_M1) + 1;
+    if (dr_tr_flag(br, "num_ref_idx_active_override_flag") != 0) {
+        r0 = h265_ue(br, "num_ref_idx_l0_active_minus1", 14, H265_ERR_BAD_SLICE) + 1;
+        if (b) { r1 = h265_ue(br, "num_ref_idx_l1_active_minus1", 14, H265_ERR_BAD_SLICE) + 1; }
+    }
+    if (b == 0) { r1 = 0; }
+    store64(sh + H265SH_REFS0, r0);
+    store64(sh + H265SH_REFS1, r1);
+    var total = load64(sh + H265SH_TOTAL);
+    if (total == 0) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }   # 7.4.7.2: a P or B slice has a picture to refer to
+    if ((load64(p + H265PPS_LISTS_MOD) != 0) && (total > 1)) { h265_sh_lists(br, sh); }
+    if (b) { store64(sh + H265SH_MVD_ZERO, dr_tr_flag(br, "mvd_l1_zero_flag")); }
+    if (load64(p + H265PPS_CABAC_INIT) != 0) { store64(sh + H265SH_CABAC_INIT, dr_tr_flag(br, "cabac_init_flag")); }
+    var from0 = 1;
+    store64(sh + H265SH_COL_L0, 1);
+    if (load64(sh + H265SH_TMVP) != 0) {
+        if (b) { from0 = dr_tr_flag(br, "collocated_from_l0_flag"); }
+        store64(sh + H265SH_COL_L0, from0);
+        var last = r0 - 1;
+        if (from0 == 0) { last = r1 - 1; }
+        if (last > 0) { store64(sh + H265SH_COL_REF, h265_ue(br, "collocated_ref_idx", last, H265_ERR_BAD_SLICE)); }
+    }
+    var wp = load64(p + H265PPS_WP);
+    if (b) { wp = load64(p + H265PPS_WP_BI); }
+    if (wp != 0) { h265_sh_weights(br, sh); }
+    store64(sh + H265SH_MERGE, 5 - h265_ue(br, "five_minus_max_num_merge_cand", 4, H265_ERR_BAD_SLICE));   # (7-53)
+    return DR_OK;
+}
+
+# A slice's own part, from slice_reserved_flag to slice_loop_filter_across_slices_enabled_flag
+fn h265_sh_slice(br, sh, s, p): i64 {
+    var t = load64(sh + H265SH_NAL_TYPE);
+    var i = load64(p + H265PPS_EXTRA_BITS);
+    while (i > 0) {
+        dr_tr_flag(br, "slice_reserved_flag");
+        i = i - 1;
+    }
+    var type = h265_ue(br, "slice_type", 2, H265_ERR_BAD_SLICE);
+    if ((h265_nal_is_irap(t) != 0) && (type != H265_SLICE_I)) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }   # 7.4.7.1
+    store64(sh + H265SH_TYPE, type);
+    store64(sh + H265SH_OUTPUT, 1);
+    if (load64(p + H265PPS_OUTPUT_FLAG) != 0) { store64(sh + H265SH_OUTPUT, dr_tr_flag(br, "pic_output_flag")); }
+    if (h265_nal_is_idr(t) == 0) {
+        store64(sh + H265SH_POC_LSB, dr_tr_u(br, load64(s + H265SPS_POC_BITS), "slice_pic_order_cnt_lsb"));
+        h265_sh_refs(br, sh, s);
+        if (load64(s + H265SPS_TMVP) != 0) {
+            store64(sh + H265SH_TMVP, dr_tr_flag(br, "slice_temporal_mvp_enabled_flag"));
+        }
+    }
+    var rps = sh + H265SH_RPS;   # (7-57)
+    store64(sh + H265SH_TOTAL, h265_ones(load64(rps + H265RPS_USED0)) + h265_ones(load64(rps + H265RPS_USED1))
+      + h265_ones(load64(sh + H265SH_LT_USED)));
+    if (load64(s + H265SPS_SAO) != 0) {
+        store64(sh + H265SH_SAO_Y, dr_tr_flag(br, "slice_sao_luma_flag"));
+        store64(sh + H265SH_SAO_C, dr_tr_flag(br, "slice_sao_chroma_flag"));
+    }
+    if ((type != H265_SLICE_I) && (dr_br_err(br) == DR_OK)) { h265_sh_inter(br, sh, p); }
+    var bd = (load64(s + H265SPS_DEPTH_Y) - 8) * 6;   # QpBdOffsetY
+    var qp = 26 + load64(p + H265PPS_INIT_QP_M26);
+    store64(sh + H265SH_QP, qp + h265_se(br, "slice_qp_delta", 0 - bd - qp, 51 - qp, H265_ERR_BAD_SLICE));   # (7-54)
+    if (load64(p + H265PPS_SLICE_CHROMA_QP) != 0) {   # -12 to 12, and so with the PPS's
+        var cb = load64(p + H265PPS_CB_QP);
+        var cr = load64(p + H265PPS_CR_QP);
+        store64(sh + H265SH_CB_QP, h265_sh_chroma_qp(br, "slice_cb_qp_offset", cb));
+        store64(sh + H265SH_CR_QP, h265_sh_chroma_qp(br, "slice_cr_qp_offset", cr));
+    }
+    store64(sh + H265SH_DBF_OFF, load64(p + H265PPS_DBF_OFF));
+    store64(sh + H265SH_BETA, load64(p + H265PPS_BETA));
+    store64(sh + H265SH_TC, load64(p + H265PPS_TC));
+    var override = 0;
+    if (load64(p + H265PPS_DBF_OVERRIDE) != 0) { override = dr_tr_flag(br, "deblocking_filter_override_flag"); }
+    if (override != 0) {
+        store64(sh + H265SH_DBF_OFF, dr_tr_flag(br, "slice_deblocking_filter_disabled_flag"));
+        if (load64(sh + H265SH_DBF_OFF) == 0) {
+            store64(sh + H265SH_BETA, h265_se(br, "slice_beta_offset_div2", 0 - 6, 6, H265_ERR_BAD_SLICE));
+            store64(sh + H265SH_TC, h265_se(br, "slice_tc_offset_div2", 0 - 6, 6, H265_ERR_BAD_SLICE));
+        }
+    }
+    var across = load64(p + H265PPS_ACROSS_SLICES);
+    var filters = load64(sh + H265SH_SAO_Y) | load64(sh + H265SH_SAO_C) | (load64(sh + H265SH_DBF_OFF) == 0);
+    if ((across != 0) && (filters != 0)) { across = dr_tr_flag(br, "slice_loop_filter_across_slices_enabled_flag"); }
+    store64(sh + H265SH_ACROSS, across);
+    return DR_OK;
+}
+fn h265_sh_chroma_qp(br, name, pps_offset): i64 {
+    var v = h265_se(br, name, 0 - 12, 12, H265_ERR_BAD_SLICE);
+    if (((v + pps_offset) < (0 - 12)) || ((v + pps_offset) > 12)) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }
+    return v;
+}
+
+# The entry points and the extension, which no decoder of one thread needs, and the alignment (7.3.2.12)
+fn h265_sh_tail(br, sh, a): i64 {
+    var p = a + H265ACT_PPS;
+    var tiles = load64(p + H265PPS_TILES_ON);
+    var sync = load64(p + H265PPS_SYNC);
+    if ((tiles | sync) != 0) {
+        var most = load64(a + H265ACT_COLS) * load64(a + H265ACT_ROWS);   # 7.4.7.1
+        if (sync != 0) { most = load64(a + H265ACT_COLS) * load64(a + H265ACT_H); }
+        var n = h265_ue(br, "num_entry_point_offsets", most - 1, H265_ERR_BAD_SLICE);
+        store64(sh + H265SH_ENTRIES, n);
+        if (n > 0) {
+            var bits = h265_ue(br, "offset_len_minus1", 31, H265_ERR_BAD_SLICE) + 1;
+            while ((n > 0) && (dr_br_err(br) == DR_OK)) {
+                dr_tr_u(br, bits, "entry_point_offset_minus1");
+                n = n - 1;
+            }
+        }
+    }
+    if (load64(p + H265PPS_HDR_EXT) != 0) {
+        var ext = h265_ue(br, "slice_segment_header_extension_length", 256, H265_ERR_BAD_SLICE);
+        while (ext > 0) {
+            dr_tr_u(br, 8, "slice_segment_header_extension_data_byte");
+            ext = ext - 1;
+        }
+    }
+    if (dr_br_read_bit(br) == 0) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }   # alignment_bit_equal_to_one
+    store64(sh + H265SH_DATA, (dr_br_bit_pos(br) + 7) >> 3);
+    return DR_OK;
+}
+
+# The header of the slice segment in rbsp[0..len), of unit type nal_type (a slice's, 0 to 9 or 16 to 21) and temporal
+# sub-layer tid, into the H265Sh at sh. a: the picture's H265Act, made here from the store st at a picture's first
+# segment (what came before it must be done with its sets by then), only read at the others. prev: the segment before
+# this one in the same picture, 0 for none: a dependent segment is its slice's header but for what it says itself.
+#
+# DR_OK; DR_ERR_TRUNCATED, DR_ERR_BAD_VLC; h265_act_begin's; H265_ERR_BAD_SLICE: a value outside its range (7.4.7), a
+# segment that says otherwise than those before it in its picture (7.4.7.1), or one of a picture whose first segment
+# never came;
+# DR_ERR_OOM, DR_ERR_BOUNDS (a negative len). sh is only whole with DR_OK.
+fn h265_sh_parse(rbsp, len, nal_type, tid, st, a, prev, sh): i64 {
+    var e = 0;
+    var br = h265_reader(rbsp, len, &e);
+    if (br == 0) { return e; }
+    var first = dr_tr_flag(br, "first_slice_segment_in_pic_flag");
+    var no_prior = 0;
+    if (h265_nal_is_irap(nal_type) != 0) { no_prior = dr_tr_flag(br, "no_output_of_prior_pics_flag"); }
+    var pps_id = h265_ue(br, "slice_pic_parameter_set_id", 63, H265_ERR_BAD_SLICE);
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    if (first != 0) {
+        e = h265_act_begin(a, st, pps_id);
+        if (e != DR_OK) { return e; }
+    }
+    var s = a + H265ACT_SPS;
+    var p = a + H265ACT_PPS;
+    var dependent = 0;
+    var addr = 0;
+    if (first == 0) {
+        if ((prev == 0) || (load64(p + H265PPS_ID) != pps_id)) { return H265_ERR_BAD_SLICE; }
+        if (load64(p + H265PPS_DEPENDENT) != 0) { dependent = dr_tr_flag(br, "dependent_slice_segment_flag"); }
+        var ctbs = load64(a + H265ACT_W) * load64(a + H265ACT_H);
+        addr = dr_tr_u(br, h265_index_bits(ctbs), "slice_segment_address");
+        if ((addr == 0) || (addr >= ctbs)) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }   # 0 is the first segment's
+    }
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    if (dependent != 0) {
+        dr_copy(sh, prev, H265SH_SIZE);
+    } else {
+        dr_fill(sh, 0, H265SH_SIZE);
+        store64(sh + H265SH_SLICE_ADDR, addr);
+    }
+    store64(sh + H265SH_FIRST, first);
+    store64(sh + H265SH_NO_PRIOR, no_prior);
+    store64(sh + H265SH_PPS_ID, pps_id);
+    store64(sh + H265SH_DEPENDENT, dependent);
+    store64(sh + H265SH_ADDR, addr);
+    store64(sh + H265SH_NAL_TYPE, nal_type);
+    store64(sh + H265SH_TID, tid);
+    if (dependent == 0) { h265_sh_slice(br, sh, s, p); }
+    if ((first == 0) && (h265_sh_same_picture(sh, prev) == 0)) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }
+    h265_sh_tail(br, sh, a);
+    return dr_br_err(br);
+}
+
+# 1 when what 7.4.7.1 wants the same in every segment of a picture, and the kind of its unit (7.4.2.2), is the same in a
+# and b
+fn h265_sh_same_picture(a, b): i64 {
+    var d = load64(a + H265SH_NO_PRIOR) ^ load64(b + H265SH_NO_PRIOR);
+    d = d | (load64(a + H265SH_NAL_TYPE) ^ load64(b + H265SH_NAL_TYPE));
+    d = d | (load64(a + H265SH_TID) ^ load64(b + H265SH_TID));
+    var i = H265SH_OUTPUT;
+    while (i <= H265SH_TMVP) {   # pic_output_flag, the POC's bits, what is said of the RPS, the temporal MV flag
+        d = d | (load64(a + i) ^ load64(b + i));
+        i = i + 8;
+    }
+    i = H265SH_RPS;
+    while (i < H265SH_LIST) {   # the short-term set, and the long-term pictures behind it
+        d = d | (load64(a + i) ^ load64(b + i));
+        i = i + 8;
+    }
+    return d == 0;
+}
+
+# --- h265_sei.cyr ---
+
+# @public — drishti H.265/HEVC supplemental enhancement information (0.10.0): the one message a decoder of this version
+# acts on, the hash of the picture before it (decoded_picture_hash( ), D.2.20, D.3.20). Every other message is passed
+# over by its size (7.3.5).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*), src/bits.cyr and
+# src/trace.cyr (the traced readers). Every symbol carries the h265_ prefix.
+#
+# Spec, ITU-T H.265 (V11) (01/2026): 7.3.2.4, 7.3.5, D.2.20, D.3.20, Table D.10.
+
+enum H265HashType {   # Table D.10
+    H265_HASH_NONE     = -1;
+    H265_HASH_MD5      = 0;
+    H265_HASH_CRC      = 1;
+    H265_HASH_CHECKSUM = 2;
+}
+enum H265SeiType {
+    H265_SEI_PICTURE_HASH = 132;   # a suffix SEI message's payloadType; in a prefix SEI unit it is nothing
+}
+enum H265HashRec {
+    H265HASH_TYPE  = 0;    # H265HashType
+    H265HASH_VALUE = 8;    # Y, Cb, Cr, 16 bytes each: picture_md5 as sent, or the CRC or the checksum as an i64
+    H265HASH_SIZE  = 56;
+}
+
+# payloadType or payloadSize: 255 for each byte 0xFF, and the byte behind them
+fn h265_sei_number(br): i64 {
+    var v = 0;
+    var b = dr_br_read_bits(br, 8);
+    while (b == 255) {   # (a reader past its end reads 0)
+        v = v + 255;
+        b = dr_br_read_bits(br, 8);
+    }
+    return v + b;
+}
+
+# The picture hash in the RBSP of a suffix SEI unit (H265_NAL_SUFFIX_SEI_NUT), rbsp[0..len), into the H265Hash at out.
+# DR_OK, its type H265_HASH_NONE when there is none or one of a reserved type, which D.3.20 has decoders ignore;
+# DR_ERR_TRUNCATED when a message ends before its size says, or a hash before its last component, the type
+# H265_HASH_NONE; DR_ERR_BOUNDS (a negative len), DR_ERR_OOM.
+fn h265_sei_hash(rbsp, len, out): i64 {
+    store64(out + H265HASH_TYPE, H265_HASH_NONE);
+    var e = 0;
+    var br = h265_reader(rbsp, len, &e);
+    if (br == 0) { return e; }
+    while (dr_br_bits_left(br) > 8) {   # (the last byte holds the RBSP's trailing bits, which are no message)
+        var type = h265_sei_number(br);
+        var size = h265_sei_number(br);
+        if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+        if ((size * 8) > dr_br_bits_left(br)) { return DR_ERR_TRUNCATED; }
+        if (type == H265_SEI_PICTURE_HASH) { return h265_sei_hash_read(br, size, out); }
+        dr_br_skip(br, size * 8);
+    }
+    return DR_OK;
+}
+fn h265_sei_hash_read(br, size, out): i64 {
+    if (size == 0) { return DR_ERR_TRUNCATED; }
+    var type = dr_tr_u(br, 8, "hash_type");
+    if (type > H265_HASH_CHECKSUM) { return DR_OK; }
+    var each = 16;
+    if (type == H265_HASH_CRC) { each = 2; }
+    if (type == H265_HASH_CHECKSUM) { each = 4; }
+    if (size < (1 + (3 * each))) { return DR_ERR_TRUNCATED; }
+    var c = 0;
+    while (c < 3) {
+        var to = out + H265HASH_VALUE + (c * 16);
+        if (type == H265_HASH_MD5) {
+            var i = 0;
+            while (i < 16) {
+                store8(to + i, dr_tr_u(br, 8, "picture_md5"));
+                i = i + 1;
+            }
+        } else {
+            if (type == H265_HASH_CRC) {
+                store64(to, dr_tr_u(br, 16, "picture_crc"));
+            } else {
+                store64(to, dr_tr_u(br, 32, "picture_checksum"));
+            }
+            store64(to + 8, 0);
+        }
+        c = c + 1;
+    }
+    store64(out + H265HASH_TYPE, type);
+    return DR_OK;
+}
 
 # --- vpx_bool.cyr ---
 

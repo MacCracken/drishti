@@ -9,7 +9,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **H.265's parameter sets are read whole** (0.10.0 bite 2, `src/h265_ps.cyr`): the VPS, the SPS and the PPS with their
   scaling lists, short-term reference picture sets, VUI, HRD parameters and range extensions; until now they stopped at
   the picture's size. Every element of every set of the 147 conformance streams is what HM reads and, bit position
-  included, what ffmpeg reads: 401,554 elements compared.
+  included, what ffmpeg reads.
+- **And every slice segment's header** (bite 3, `src/h265_slice.cyr`), with list modification, weighted prediction's
+  tables, long-term pictures and entry points, under the sets a picture has when it begins: a set sent again before
+  its last segment changes nothing in it. The store of parameter sets takes no more memory for sets sent again. What
+  drishti will not decode is refused by name (`h265_refusal_name`): other chroma formats than 4:2:0, more than 10
+  bits, the range extensions' tools, screen content. **The picture hash** each stream may carry (`src/h265_sei.cyr`,
+  D.3.20) is read in its three kinds. With the parameter sets, 1,473,536 elements equal HM's reading.
 - **`make conformance-h265`** (`scripts/conformance-h265.py`): the gate of the 0.10.x arc, over the 147 streams of the
   JCT-VC suite for version 1, each pinned by its sum in `tests/h265/hevc_v1.tsv` with the MD5 of its pictures, which HM
   confirms for all of them.

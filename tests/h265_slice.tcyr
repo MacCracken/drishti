@@ -1,0 +1,1621 @@
+# tests/h265_slice.tcyr — H.265 slices up to their data (0.10.0): the store of parameter sets, the sets a picture is
+# under and what drishti refuses, the slice segment header whole (src/h265_slice.cyr), and the picture hash message
+# (src/h265_sei.cyr).
+#
+# Known answers from outside: slice segments of the conformance streams that hold every element, and both values of
+# every flag, that any slice of the 147 streams holds, with a sum over ffmpeg's reading of each and one over what the
+# standard derives from it, written out from its text (scripts/refs/h265_slice_ref.py). The writer of a header below,
+# with a knob a field, is for the limits: each at its edge, and past it.
+include "src/main.cyr"
+include "tests/h265/writer.cyr"
+
+var St = 0;        # the store, the picture's sets, and segment headers: the one before, the one read, one to compare
+var Act = 0;
+var Prev = 0;
+var Before = 0;
+var Sh = 0;
+fn setup(): i64 {
+    St = h265_ps_store_new();
+    Act = h265_act_new();
+    Before = alloc(H265SH_SIZE);
+    Sh = alloc(H265SH_SIZE);
+    return 0;
+}
+
+# ---- what a header's record holds, in the order of h265_slice_ref.py's derived( ) ----
+var Dv_X = 0;
+fn dv(v): i64 { Dv_X = mix(Dv_X, v); return 0; }
+fn dvf(sh, at): i64 { return dv(load64(sh + at)); }
+fn dv_weights(sh, x): i64 {
+    var n = load64(sh + H265SH_REFS0 + (x * 8)) * 6;
+    var i = 0;
+    while (i < n) { dvf(sh, H265SH_WEIGHTS + (x * 768) + (i * 8)); i = i + 1; }
+    return 0;
+}
+fn slice_values(sh): i64 {
+    Dv_X = 7;
+    dvf(sh, H265SH_ADDR); dvf(sh, H265SH_SLICE_ADDR); dvf(sh, H265SH_ENTRIES); dvf(sh, H265SH_DATA);
+    dvf(sh, H265SH_TYPE); dvf(sh, H265SH_OUTPUT); dvf(sh, H265SH_POC_LSB); dvf(sh, H265SH_RPS_IDX);
+    var r = sh + H265SH_RPS;
+    dvf(r, H265RPS_NEG); dvf(r, H265RPS_POS);
+    var i = 0;
+    while (i < load64(r + H265RPS_NEG)) {
+        dvf(r, H265RPS_DELTA0 + (i * 8));
+        dv((load64(r + H265RPS_USED0) >> i) & 1);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < load64(r + H265RPS_POS)) {
+        dvf(r, H265RPS_DELTA1 + (i * 8));
+        dv((load64(r + H265RPS_USED1) >> i) & 1);
+        i = i + 1;
+    }
+    dvf(sh, H265SH_NUM_LT);
+    i = 0;
+    while (i < load64(sh + H265SH_NUM_LT)) {
+        dvf(sh, H265SH_LT_POC + (i * 8));
+        dv((load64(sh + H265SH_LT_USED) >> i) & 1);
+        dv((load64(sh + H265SH_LT_MSB) >> i) & 1);
+        dvf(sh, H265SH_LT_CYCLE + (i * 8));
+        i = i + 1;
+    }
+    dvf(sh, H265SH_TMVP); dvf(sh, H265SH_SAO_Y); dvf(sh, H265SH_SAO_C); dvf(sh, H265SH_REFS0); dvf(sh, H265SH_REFS1);
+    var x = 0;
+    while (x < 2) {
+        dvf(sh, H265SH_MOD0 + (x * 8));
+        i = 0;
+        while ((load64(sh + H265SH_MOD0 + (x * 8)) != 0) && (i < load64(sh + H265SH_REFS0 + (x * 8)))) {
+            dv(load8(sh + H265SH_LIST + (x * 16) + i));
+            i = i + 1;
+        }
+        x = x + 1;
+    }
+    dvf(sh, H265SH_MVD_ZERO); dvf(sh, H265SH_CABAC_INIT); dvf(sh, H265SH_COL_L0); dvf(sh, H265SH_COL_REF);
+    dvf(sh, H265SH_MERGE); dvf(sh, H265SH_QP); dvf(sh, H265SH_CB_QP); dvf(sh, H265SH_CR_QP); dvf(sh, H265SH_DBF_OFF);
+    dvf(sh, H265SH_BETA); dvf(sh, H265SH_TC); dvf(sh, H265SH_ACROSS); dvf(sh, H265SH_TOTAL); dvf(sh, H265SH_WP);
+    if (load64(sh + H265SH_WP)) {
+        dvf(sh, H265SH_DENOM_Y); dvf(sh, H265SH_DENOM_C);
+        dv_weights(sh, 0);
+        dv_weights(sh, 1);
+    }
+    return Dv_X;
+}
+
+# ---- slices of real streams ----
+fn kat_sps(): i64 {
+    assert_eq(h265_ps_store_add_sps(St, Hx, Hx_Len), DR_OK, "the stream's SPS");
+    Prev = 0;
+    return 0;
+}
+fn kat_pps(): i64 { assert_eq(h265_ps_store_add_pps(St, Hx, Hx_Len), DR_OK, "its PPS"); return 0; }
+fn kat_before(t, tid): i64 {
+    assert_eq(h265_sh_parse(Hx, Hx_Len, t, tid, St, Act, Prev, Sh), DR_OK, "a segment before it in its picture");
+    dr_copy(Before, Sh, H265SH_SIZE);
+    Prev = Before;
+    return 0;
+}
+fn kat_slice(t, tid, want, want_values): i64 {
+    dr_tr_clear();
+    DR_TR_ON = 1;
+    var e = h265_sh_parse(Hx, Hx_Len, t, tid, St, Act, Prev, Sh);
+    dr_tr_disable();
+    assert_eq(e, DR_OK, "a slice segment of a conformance stream parses");
+    var x = 7;
+    var i = 0;
+    while (i < dr_tr_len()) { x = mix(x, load8(dr_tr_buf() + i)); i = i + 1; }
+    assert_eq(x, want, "every element is where and what ffmpeg reads");
+    assert_eq(slice_values(Sh), want_values, "and the record what the standard derives from them");
+    Fl_Bad = 0;
+    hostile(Hx_Len - 1, t, tid);
+    assert_eq(Fl_Bad, 0, "with any bit turned, what still parses is what its elements say");
+    return 0;
+}
+fn test_real_slices(): i64 {
+    # PPS_A_qualcomm_7
+    hx_begin();
+    hx_add("010160000000000000000000baa0068201e1fe59499246d861622aa4c4c32fb3ebcdf967d7851189cbb2");
+    kat_sps();
+    hx_begin();
+    hx_add("07f06976d5f088");
+    kat_pps();
+    hx_begin();
+    hx_add("83f9843c84d11333b1f1683628109c268ccec7c5a0d8a042709a8eb1b053dbec9d");
+    kat_slice(1, 0, -1796627323670413454, -6088813771364555849);
+    # RPS_E_qualcomm_5
+    hx_begin();
+    hx_add("0101600000000000000000005aa00d080f1fe584046491b618588aa93130cbecfaf37e59f5e1446272fe40");
+    kat_sps();
+    hx_begin();
+    hx_add("c1a5581120");
+    kat_pps();
+    hx_begin();
+    hx_add("e08109aebec1602b9e14c0fc");
+    kat_slice(1, 0, -2449305511183329615, 379690386676765307);
+    # SAODBLK_B_MainConcept_4
+    hx_begin();
+    hx_add("0101600000000000000000007ba007f200be7f96526af61a588aa93130cbecfaf37e59f5e1446272ed90");
+    kat_sps();
+    hx_begin();
+    hx_add("e1a57c66fec9");
+    kat_pps();
+    hx_begin();
+    hx_add("d7922cb0862af8b8");
+    kat_slice(1, 0, -4469849986942728421, 5498552497101654859);
+    # EXT_A_ericsson_4
+    hx_begin();
+    hx_add("0101600000008000000000005aa00d080f1652e4b48bd00770804201");
+    kat_sps();
+    hx_begin();
+    hx_add("c27180d9c020");
+    kat_pps();
+    hx_begin();
+    hx_add("a70800407fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    hx_add("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    hx_add("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    hx_add("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    hx_add("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    hx_add("ffffffffffffffffffffe0f9");
+    kat_slice(20, 0, 3104561829247556091, -6112001739137377868);
+    # RPLM_B_qualcomm_4
+    hx_begin();
+    hx_add("0101600000000000000000003ca00d080f1fe59499246d861622aa4c4c32fb3ebcdf967d7851189cbb20");
+    kat_sps();
+    hx_begin();
+    hx_add("c1a5581320");
+    kat_pps();
+    hx_begin();
+    hx_add("e0f79b98dc3d8040");
+    kat_before(0, 0);
+    hx_begin();
+    hx_add("6907bc533543d832");
+    kat_slice(0, 0, 3292512636911787884, 7456877051077007222);
+    # RPS_D_ericsson_6
+    hx_begin();
+    hx_add("0201600000008000000000005a0000a00d080f1650a592d222a8a9c50291a2a28280a0141429c803f8402080");
+    kat_sps();
+    hx_begin();
+    hx_add("c009c6036480");
+    kat_pps();
+    hx_begin();
+    hx_add("d5a048a01421419bbc1796f18e81d2442092");
+    kat_slice(1, 0, -5909481701717080190, -3902552975190419900);
+    # DBLK_B_SONY_3
+    hx_begin();
+    hx_add("01214000000000000000000078a0068201e1634d6493022a92f2ec80");
+    kat_sps();
+    hx_begin();
+    hx_add("c17018c012");
+    kat_pps();
+    hx_begin();
+    hx_add("ac38d4ac");
+    kat_slice(19, 0, 859434074689956127, 5874257700425888467);
+    # OPFLAG_A_Qualcomm_1
+    hx_begin();
+    hx_add("0101600000000000000000003fa00d080f1fe59499246d869622aa4c4c32fb3ebcdf967d7851189cbb64");
+    kat_sps();
+    hx_begin();
+    hx_add("d1a5581120");
+    kat_pps();
+    hx_begin();
+    hx_add("f1c8f0c218eb");
+    kat_slice(9, 0, 3201865359445710608, -5157265709028667284);
+    # SAODBLK_B_MainConcept_4
+    hx_begin();
+    hx_add("0101600000000000000000007ba007f200be7f96526af61a588aa93130cbecfaf37e59f5e1446272ed90");
+    kat_sps();
+    hx_begin();
+    hx_add("e1a57c66fec9");
+    kat_pps();
+    hx_begin();
+    hx_add("af0437c03f");
+    kat_before(19, 0);
+    hx_begin();
+    hx_add("21827821be3d");
+    kat_slice(19, 0, 847119168332491754, -8465894496522549848);
+    # LTRPSPS_A_Qualcomm_1
+    hx_begin();
+    hx_add("0101600000000000000000003fa00d080f1fe58c26491b61a588aa93130cbecfaf37e59f5e1446272ee27008180c000080c0");
+    hx_add("8072");
+    kat_sps();
+    hx_begin();
+    hx_add("c1a5581320");
+    kat_pps();
+    hx_begin();
+    hx_add("e3335881614cf3");
+    kat_slice(8, 0, 357192513477955666, -567451408971906277);
+    # DBLK_A_SONY_3
+    hx_begin();
+    hx_add("01214000000000000000000078a0068201e1634d6493022a92f2ec80");
+    kat_sps();
+    hx_begin();
+    hx_add("c17180c42120");
+    kat_pps();
+    hx_begin();
+    hx_add("d00024fcb0fc");
+    kat_before(1, 0);
+    hx_begin();
+    hx_add("5a200049f996e6");
+    kat_slice(1, 0, 6223636781802485607, -1668161215037889159);
+    # BUMPING_A_ericsson_1
+    hx_begin();
+    hx_add("0601600000008000000000005a0000a00d080f1659b3299cc5c96917200fe10082");
+    kat_sps();
+    hx_begin();
+    hx_add("c017180d92");
+    kat_pps();
+    hx_begin();
+    hx_add("ec21e108f9");
+    kat_slice(16, 0, -7932906855524060672, -5952163078954421155);
+    # POC_A_Bossen_3
+    hx_begin();
+    hx_add("010160000000b0000000000078a00d080f1737924ca080");
+    kat_sps();
+    hx_begin();
+    hx_add("c0718012");
+    kat_pps();
+    hx_begin();
+    hx_add("dcbb90");
+    kat_slice(7, 0, 8448863450426250968, -8033218855474330116);
+    # cip_B_NEC_3
+    hx_begin();
+    hx_add("0101600000000000000000003ca00d080f1fe5ae491d12e080");
+    kat_sps();
+    hx_begin();
+    hx_add("c0f981e480");
+    kat_pps();
+    hx_begin();
+    hx_add("ac2dc04a");
+    kat_slice(19, 0, 122440346906575830, -722537044514590016);
+    # OPFLAG_B_Qualcomm_1
+    hx_begin();
+    hx_add("0101600000000000000000005da0068201e1fe5f9246d9ed90");
+    kat_sps();
+    hx_begin();
+    hx_add("d190958112");
+    kat_pps();
+    hx_begin();
+    hx_add("d89ee330f0");
+    kat_slice(1, 0, -396617929653947665, 567974816181458834);
+    # DBLK_B_SONY_3
+    hx_begin();
+    hx_add("01214000000000000000000078a0068201e1634d6493022a92f2ec80");
+    kat_sps();
+    hx_begin();
+    hx_add("c17050b40120");
+    kat_pps();
+    hx_begin();
+    hx_add("d00074f0e270fb");
+    kat_slice(1, 0, -4224906889916142863, 6617184740289600588);
+    # NUT_A_ericsson_5
+    hx_begin();
+    hx_add("0401600000008000000000005a0000a00d080f165092e4b48b9007f08041");
+    kat_sps();
+    hx_begin();
+    hx_add("c008c6036480");
+    kat_pps();
+    hx_begin();
+    hx_add("af71e10895");
+    kat_slice(17, 0, -3654092024085131251, -798871964063596735);
+    # NUT_A_ericsson_5
+    hx_begin();
+    hx_add("0401600000008000000000005a0000a00d080f165092e4b48b9007f08041");
+    kat_sps();
+    hx_begin();
+    hx_add("c008c6036480");
+    kat_pps();
+    hx_begin();
+    hx_add("aed0e0c829842095");
+    kat_slice(21, 0, -1098445230121711558, -8219198219798472178);
+    # NUT_A_ericsson_5
+    hx_begin();
+    hx_add("0401600000008000000000005a0000a00d080f165092e4b48b9007f08041");
+    kat_sps();
+    hx_begin();
+    hx_add("c008c6036480");
+    kat_pps();
+    hx_begin();
+    hx_add("d5512151595108f7");
+    kat_slice(6, 1, -5639640413539589744, 3741690222536132948);
+    # NUT_A_ericsson_5
+    hx_begin();
+    hx_add("0401600000008000000000005a0000a00d080f165092e4b48b9007f08041");
+    kat_sps();
+    hx_begin();
+    hx_add("c008c6036480");
+    kat_pps();
+    hx_begin();
+    hx_add("afa8e0c829842097");
+    kat_slice(18, 0, -4235409636767105096, 8355400804973994948);
+    # NUT_A_ericsson_5
+    hx_begin();
+    hx_add("0401600000008000000000005a0000a00d080f165092e4b48b9007f08041");
+    kat_sps();
+    hx_begin();
+    hx_add("c008c6036480");
+    kat_pps();
+    hx_begin();
+    hx_add("d0f09151515d7108fc");
+    kat_slice(2, 1, 8785365028067439833, -5993534343314671582);
+    # TILES_B_Cisco_1
+    hx_begin();
+    hx_add("0101400000000000000000007ba003c08010e5964e491b04b920");
+    kat_sps();
+    hx_begin();
+    hx_add("c06161845284104185aae0810480");
+    kat_pps();
+    hx_begin();
+    hx_add("d018ff5be0");
+    kat_slice(1, 0, -7548694877758327877, -1333055988272363879);
+    # CAINIT_G_SHARP_3
+    hx_begin();
+    hx_add("0101600000000000000000005da0068201e1fe5979246d871792493f9e7f3cbffffff3f9fcfcfe7640");
+    kat_sps();
+    hx_begin();
+    hx_add("e190958112");
+    kat_pps();
+    hx_begin();
+    hx_add("af1980ae");
+    kat_before(19, 0);
+    hx_begin();
+    hx_add("30707d");
+    kat_slice(19, 0, -6051818350469495949, -1754226553445445644);
+    # NUT_A_ericsson_5
+    hx_begin();
+    hx_add("0401600000008000000000005a0000a00d080f165092e4b48b9007f08041");
+    kat_sps();
+    hx_begin();
+    hx_add("c008c6036480");
+    kat_pps();
+    hx_begin();
+    hx_add("d0c0840a0505054505654420f7");
+    kat_slice(9, 1, 4904711795354332508, -6656707353204680341);
+    # NUT_A_ericsson_5
+    hx_begin();
+    hx_add("0401600000008000000000005a0000a00d080f165092e4b48b9007f08041");
+    kat_sps();
+    hx_begin();
+    hx_add("c008c6036480");
+    kat_pps();
+    hx_begin();
+    hx_add("d2304454545454505052491080fa");
+    kat_slice(3, 2, 7311044588430026099, 3636925391711116677);
+    # NUT_A_ericsson_5
+    hx_begin();
+    hx_add("0401600000008000000000005a0000a00d080f165092e4b48b9007f08041");
+    kat_sps();
+    hx_begin();
+    hx_add("c008c6036480");
+    kat_pps();
+    hx_begin();
+    hx_add("d2804c50505050505454565c42fa");
+    kat_slice(4, 1, 7083766945530123, 6312725095937690063);
+    # NUT_A_ericsson_5
+    hx_begin();
+    hx_add("0401600000008000000000005a0000a00d080f165092e4b48b9007f08041");
+    kat_sps();
+    hx_begin();
+    hx_add("c008c6036480");
+    kat_pps();
+    hx_begin();
+    hx_add("d2d04c5050505050291515d7108073");
+    kat_slice(5, 1, 9013043863654386227, 79811861672361503);
+    # WP_A_Toshiba_3
+    hx_begin();
+    hx_add("0101600000000000000000003ca00d080f1fe5979246d871792493f9e7f3cbffffff3f9fcfcfe764");
+    kat_sps();
+    hx_begin();
+    hx_add("c19095a112");
+    kat_pps();
+    hx_begin();
+    hx_add("d00d3e10e78730f2");
+    kat_slice(1, 0, -6792640602974065463, 4641551049269302631);
+    # TMVP_A_MS_3
+    hx_begin();
+    hx_add("0101600000000000000000003ca00d080f1fe59499246d861622aa4c4c32fb3ebcdf967d7851189cbb20");
+    kat_sps();
+    hx_begin();
+    hx_add("c1a5581120");
+    kat_pps();
+    hx_begin();
+    hx_add("e21072128630f3");
+    kat_slice(1, 0, 6047703925965764685, -429651447873307076);
+    return 0;
+}
+
+# ---- the writer of a header: 7.3.6.1 to 7.3.6.3 from the syntax tables, over the sets of the S_ and P_ knobs ----
+var H_Nal = 1;          # nal_unit_type: TRAIL_R
+var H_Tid = 0;
+var H_First = 1;
+var H_NoPrior = 0;
+var H_Pps = 0;
+var H_Dep = 0;
+var H_Addr = 0;
+var H_Type = 2;
+var H_Output = 1;
+var H_Poc = 5;
+var H_Sps = 0;          # short_term_ref_pic_set_sps_flag, short_term_ref_pic_set_idx
+var H_Idx = 0;
+var H_Neg = 2;          # a set of its own: pictures before, behind, one apart; the first H_Used of each used
+var H_Pos = 1;
+var H_Used = 16;
+var H_LtSps = 0;        # long-term pictures of the SPS, all of index H_LtIdx, then the slice's own
+var H_LtIdx = 0;
+var H_LtOwn = 0;
+var H_LtUsed = 1;
+var H_Msb = 0;          # delta_poc_msb_present_flag, delta_poc_msb_cycle_lt of each
+var H_Cycle = 0;
+var H_Tmvp = 0;
+var H_SaoY = 0;
+var H_SaoC = 0;
+var H_Override = 0;
+var H_R0 = 0;           # num_ref_idx_l0_active_minus1
+var H_R1 = 0;
+var H_Mod = 0;          # both lists' flags, each entry H_Entry
+var H_Entry = 0;
+var H_MvdZero = 0;
+var H_CabacInit = 0;
+var H_ColL0 = 1;
+var H_ColRef = 0;
+var H_DenomY = 0;
+var H_DenomC = 0;       # delta_chroma_log2_weight_denom
+var H_WpY = 1;          # each luma_weight_lX_flag, then each chroma_weight_lX_flag
+var H_WpC = 1;
+var H_WY = 0;           # each delta_luma_weight_lX, luma_offset_lX, delta_chroma_weight_lX, delta_chroma_offset_lX
+var H_OY = 0;
+var H_WC = 0;
+var H_OC = 0;
+var H_Merge = 0;        # five_minus_max_num_merge_cand
+var H_Qp = 0;
+var H_Cb = 0;
+var H_Cr = 0;
+var H_DbfOv = 0;        # deblocking_filter_override_flag
+var H_DbfOff = 0;
+var H_Beta = 0;
+var H_Tc = 0;
+var H_Across = 1;
+var H_Points = 0;       # num_entry_point_offsets, each 0 in H_OffLen + 1 bits
+var H_OffLen = 0;
+var H_Ext = 0;          # slice_segment_header_extension_length
+var H_Align = 1;
+fn log2_up(n): i64 { var b = 0; while ((1 << b) < n) { b = b + 1; } return b; }
+fn w_weights(refs): i64 {
+    var i = 0;
+    while (i < refs) { wb(H_WpY, 1); i = i + 1; }
+    i = 0;
+    while (i < refs) { wb(H_WpC, 1); i = i + 1; }
+    i = 0;
+    while (i < refs) {
+        if (H_WpY) { wse(H_WY); wse(H_OY); }
+        if (H_WpC) { wse(H_WC); wse(H_OC); wse(H_WC); wse(H_OC); }
+        i = i + 1;
+    }
+    return 0;
+}
+fn w_refs(): i64 {   # the RPS: how many of its pictures are used by the current one
+    var total = 0;
+    wb(H_Poc, S_Poc + 4);
+    wb(H_Sps, 1);
+    var i = 0;
+    if (H_Sps) {
+        if (S_Sets > 1) { wb(H_Idx, log2_up(S_Sets)); }
+        if (H_Idx == 0) { total = S_Neg; }
+    } else {
+        if (S_Sets > 0) { wb(0, 1); }
+        wue(H_Neg);
+        wue(H_Pos);
+        while (i < H_Neg) { wue(0); wb(i < H_Used, 1); total = total + (i < H_Used); i = i + 1; }
+        i = 0;
+        while (i < H_Pos) { wue(0); wb(i < H_Used, 1); total = total + (i < H_Used); i = i + 1; }
+    }
+    if (S_Lts >= 0) {
+        if (S_Lts > 0) { wue(H_LtSps); }
+        wue(H_LtOwn);
+        i = 0;
+        while (i < (H_LtSps + H_LtOwn)) {
+            if (i < H_LtSps) {
+                if (S_Lts > 1) { wb(H_LtIdx, log2_up(S_Lts)); }
+                total = total + (H_LtIdx & 1);
+            } else {
+                wb(i + 1, S_Poc + 4);
+                wb(H_LtUsed, 1);
+                total = total + H_LtUsed;
+            }
+            wb(H_Msb, 1);
+            if (H_Msb) { wue(H_Cycle); }
+            i = i + 1;
+        }
+    }
+    if (S_Tmvp) { wb(H_Tmvp, 1); }
+    return total;
+}
+fn w_slice(): i64 {
+    var ctb = 3 + S_MinCb + S_DiffCb;
+    var ctbs = ((S_W + (1 << ctb) - 1) >> ctb) * ((S_H + (1 << ctb) - 1) >> ctb);
+    W = dr_bw_init(1024);
+    wb(H_First, 1);
+    if (H_Nal >= 16) { wb(H_NoPrior, 1); }
+    wue(H_Pps);
+    if (H_First == 0) {
+        if (P_Dependent) { wb(H_Dep, 1); }
+        wb(H_Addr, log2_up(ctbs));
+    }
+    var i = 0;
+    if (H_Dep == 0) {
+        while (i < P_Extra) { wb(1, 1); i = i + 1; }
+        wue(H_Type);
+        if (P_Output) { wb(H_Output, 1); }
+        var total = 0;
+        if ((H_Nal != 19) && (H_Nal != 20)) { total = w_refs(); }
+        if (S_Sao) { wb(H_SaoY, 1); wb(H_SaoC, 1); }
+        if (H_Type != 2) {
+            var b = H_Type == 0;
+            var r0 = P_L0 + 1;
+            var r1 = P_L1 + 1;
+            wb(H_Override, 1);
+            if (H_Override) {
+                wue(H_R0);
+                r0 = H_R0 + 1;
+                if (b) { wue(H_R1); r1 = H_R1 + 1; }
+            }
+            if (b == 0) { r1 = 0; }
+            if (P_Lists && (total > 1)) {
+                wb(H_Mod, 1);
+                while (H_Mod && (i < r0)) { wb(H_Entry, log2_up(total)); i = i + 1; }
+                i = 0;
+                if (b) { wb(H_Mod, 1); }
+                while (H_Mod && (i < r1)) { wb(H_Entry, log2_up(total)); i = i + 1; }
+            }
+            if (b) { wb(H_MvdZero, 1); }
+            if (P_CabacInit) { wb(H_CabacInit, 1); }
+            if (H_Tmvp) {
+                if (b) { wb(H_ColL0, 1); }
+                if ((H_ColL0 && (r0 > 1)) || ((H_ColL0 == 0) && (r1 > 1))) { wue(H_ColRef); }
+            }
+            if ((P_Wp && (H_Type == 1)) || (P_WpBi && b)) {
+                wue(H_DenomY);
+                wse(H_DenomC);
+                w_weights(r0);
+                w_weights(r1);
+            }
+            wue(H_Merge);
+        }
+        wse(H_Qp);
+        if (P_SliceChroma) { wse(H_Cb); wse(H_Cr); }
+        var off = P_DbfOff;
+        if (P_DbfOverride) { wb(H_DbfOv, 1); }
+        if (H_DbfOv) {
+            wb(H_DbfOff, 1);
+            off = H_DbfOff;
+            if (off == 0) { wse(H_Beta); wse(H_Tc); }
+        }
+        if (P_Across && (H_SaoY || H_SaoC || (off == 0))) { wb(H_Across, 1); }
+    }
+    if ((P_Cols >= 0) || P_Sync) {
+        wue(H_Points);
+        if (H_Points > 0) { wue(H_OffLen); }
+        i = 0;
+        while (i < H_Points) { wb(0, 1); wb(0, H_OffLen); i = i + 1; }
+    }
+    if (P_HdrExt) {
+        wue(H_Ext);
+        i = 0;
+        while (i < H_Ext) { wb(170, 8); i = i + 1; }
+    }
+    wb(H_Align, 1);
+    i = (0 - dr_bw_bit_pos(W)) & 7;
+    wb(0, i);
+    wb(0x55, 8);   # a byte of slice data
+    assert_eq(dr_bw_err(W), DR_OK, "the writer wrote it all");
+    return 0;
+}
+
+# ---- each field of a record held to the elements of the trace of the parse that made it ----
+fn fields_weights(sh, x, wy, oy, wc, oc, fy, fc): i64 {
+    var i = 0;
+    var ny = 0;
+    var nc = 0;
+    var w = sh + H265SH_WEIGHTS + (x * 768);
+    var one = 1 << load64(sh + H265SH_DENOM_C);
+    while (i < load64(sh + H265SH_REFS0 + (x * 8))) {
+        var lw = 1 << load64(sh + H265SH_DENOM_Y);
+        var lo = 0;
+        if (tr_nth(fy, i, 0)) { lw = lw + tr_nth(wy, ny, 0); lo = tr_nth(oy, ny, 0); ny = ny + 1; }
+        if ((load64(w) != lw) || (load64(w + 8) != lo)) { Fl_Bad = Fl_Bad + 1; }
+        var j = 0;
+        while (j < 2) {
+            var cw = one;
+            var co = 0;
+            if (tr_nth(fc, i, 0)) {
+                cw = one + tr_nth(wc, nc, 0);
+                var t = 128 * cw;   # (7-58), the shift as a division that rounds down
+                var q = t / one;
+                if ((q * one) > t) { q = q - 1; }
+                co = 128 + tr_nth(oc, nc, 0) - q;
+                if (co > 127) { co = 127; }
+                if (co < (0 - 128)) { co = 0 - 128; }
+                nc = nc + 1;
+            }
+            if ((load64(w + 16 + (j * 16)) != cw) || (load64(w + 24 + (j * 16)) != co)) { Fl_Bad = Fl_Bad + 1; }
+            j = j + 1;
+        }
+        w = w + 48;
+        i = i + 1;
+    }
+    return 0;
+}
+fn fields_slice(sh): i64 {
+    var p = Act + H265ACT_PPS;
+    var s = Act + H265ACT_SPS;
+    fld(sh + H265SH_FIRST, "first_slice_segment_in_pic_flag", 0, 0);
+    fld(sh + H265SH_NO_PRIOR, "no_output_of_prior_pics_flag", 0, 0);
+    fld(sh + H265SH_PPS_ID, "slice_pic_parameter_set_id", 0, 0);
+    fld(sh + H265SH_DEPENDENT, "dependent_slice_segment_flag", 0, 0);
+    fld(sh + H265SH_ADDR, "slice_segment_address", 0, 0);
+    fld(sh + H265SH_ENTRIES, "num_entry_point_offsets", 0, 0);
+    if (load64(sh + H265SH_DEPENDENT)) { return 0; }
+    fld(sh + H265SH_SLICE_ADDR, "slice_segment_address", 0, 0);
+    fld(sh + H265SH_TYPE, "slice_type", 0, 0);
+    fld(sh + H265SH_OUTPUT, "pic_output_flag", 0, 1);
+    fld(sh + H265SH_POC_LSB, "slice_pic_order_cnt_lsb", 0, 0);
+    fld(sh + H265SH_TMVP, "slice_temporal_mvp_enabled_flag", 0, 0);
+    fld(sh + H265SH_SAO_Y, "slice_sao_luma_flag", 0, 0);
+    fld(sh + H265SH_SAO_C, "slice_sao_chroma_flag", 0, 0);
+    var idx = 0;
+    if (tr_value("short_term_ref_pic_set_sps_flag", 1) == 0) { idx = load64(s + H265SPS_NUM_SETS); }
+    fld(sh + H265SH_RPS_IDX, "short_term_ref_pic_set_idx", 0, idx);
+    if (load64(sh + H265SH_NUM_LT) != (tr_value("num_long_term_sps", 0) + tr_value("num_long_term_pics", 0))) {
+        Fl_Bad = Fl_Bad + 1;
+    }
+    var type = load64(sh + H265SH_TYPE);
+    var inter = type != H265_SLICE_I;
+    var b = type == H265_SLICE_B;
+    fld(sh + H265SH_REFS0, "num_ref_idx_l0_active_minus1", 1, inter * (load64(p + H265PPS_REFS0_M1) + 1));
+    fld(sh + H265SH_REFS1, "num_ref_idx_l1_active_minus1", 1, b * (load64(p + H265PPS_REFS1_M1) + 1));
+    fld(sh + H265SH_MOD0, "ref_pic_list_modification_flag_l0", 0, 0);
+    fld(sh + H265SH_MOD1, "ref_pic_list_modification_flag_l1", 0, 0);
+    var i = 0;
+    while (i < 16) {
+        if (load8(sh + H265SH_LIST + i) != tr_nth("list_entry_l0", i, 0)) { Fl_Bad = Fl_Bad + 1; }
+        if (load8(sh + H265SH_LIST + 16 + i) != tr_nth("list_entry_l1", i, 0)) { Fl_Bad = Fl_Bad + 1; }
+        i = i + 1;
+    }
+    fld(sh + H265SH_MVD_ZERO, "mvd_l1_zero_flag", 0, 0);
+    fld(sh + H265SH_CABAC_INIT, "cabac_init_flag", 0, 0);
+    fld(sh + H265SH_COL_L0, "collocated_from_l0_flag", 0, inter);
+    fld(sh + H265SH_COL_REF, "collocated_ref_idx", 0, 0);
+    if (load64(sh + H265SH_MERGE) != (inter * (5 - tr_value("five_minus_max_num_merge_cand", 0)))) {
+        Fl_Bad = Fl_Bad + 1;
+    }
+    fld(sh + H265SH_QP, "slice_qp_delta", 26 + load64(p + H265PPS_INIT_QP_M26), 0);
+    fld(sh + H265SH_CB_QP, "slice_cb_qp_offset", 0, 0);
+    fld(sh + H265SH_CR_QP, "slice_cr_qp_offset", 0, 0);
+    fld(sh + H265SH_DBF_OFF, "slice_deblocking_filter_disabled_flag", 0, load64(p + H265PPS_DBF_OFF));
+    fld(sh + H265SH_BETA, "slice_beta_offset_div2", 0, load64(p + H265PPS_BETA));
+    fld(sh + H265SH_TC, "slice_tc_offset_div2", 0, load64(p + H265PPS_TC));
+    fld(sh + H265SH_ACROSS, "slice_loop_filter_across_slices_enabled_flag", 0, load64(p + H265PPS_ACROSS_SLICES));
+    fld(sh + H265SH_DENOM_Y, "luma_log2_weight_denom", 0, 0);
+    if (load64(sh + H265SH_WP) != (tr_value("luma_log2_weight_denom", 0 - 1) >= 0)) { Fl_Bad = Fl_Bad + 1; }
+    if (load64(sh + H265SH_WP)) {
+        fld(sh + H265SH_DENOM_C, "delta_chroma_log2_weight_denom", load64(sh + H265SH_DENOM_Y), 0);
+        fields_weights(sh, 0, "delta_luma_weight_l0", "luma_offset_l0", "delta_chroma_weight_l0",
+          "delta_chroma_offset_l0",
+          "luma_weight_l0_flag", "chroma_weight_l0_flag");
+        fields_weights(sh, 1, "delta_luma_weight_l1", "luma_offset_l1", "delta_chroma_weight_l1",
+          "delta_chroma_offset_l1",
+          "luma_weight_l1_flag", "chroma_weight_l1_flag");
+    }
+    return 0;
+}
+# rb[0..n) parsed into sh with the trace on, its record held to the trace
+fn parse_traced(rb, n, t, tid, sh): i64 {
+    dr_tr_clear();
+    DR_TR_ON = 1;
+    var e = h265_sh_parse(rb, n, t, tid, St, Act, Prev, sh);
+    dr_tr_disable();
+    if (e == DR_OK) { fields_slice(sh); }
+    return e;
+}
+
+# ---- one header of the writer ----
+fn store_sets(): i64 {   # the SPS and the PPS of the knobs, into the store
+    var n = 0;
+    var b = w_sps(&n);
+    assert_eq(h265_ps_store_add_sps(St, b, n), DR_OK, "the writer's SPS");
+    b = w_pps(&n);
+    assert_eq(h265_ps_store_add_pps(St, b, n), DR_OK, "the writer's PPS");
+    return 0;
+}
+fn slice(): i64 {   # DR_OK or the error of the header the knobs describe
+    w_slice();
+    Fl_Bad = 0;
+    var e = parse_traced(dr_bw_buf(W), dr_bw_bytes(W), H_Nal, H_Tid, Sh);
+    if (Fl_Bad != 0) { assert_eq(Fl_Bad, 0, "a field is not its element's value"); }
+    if (e == DR_OK) {
+        assert_eq(load8(dr_bw_buf(W) + load64(Sh + H265SH_DATA)), 0x55, "and the slice's data are behind it");
+    }
+    return e;
+}
+fn slice_at(at, v): i64 {
+    var keep = load64(at);
+    store64(at, v);
+    var e = slice();
+    store64(at, keep);
+    return e;
+}
+fn edge(at, good, bad, what): i64 {
+    assert_eq(slice_at(at, good), DR_OK, what);
+    assert_eq(slice_at(at, bad), H265_ERR_BAD_SLICE, what);
+    return 0;
+}
+fn set_at(at, v): i64 {   # a knob of the sets, for one header
+    var keep = load64(at);
+    store64(at, v);
+    store_sets();
+    var e = slice();
+    store64(at, keep);
+    return e;
+}
+fn set_edge(at, good, bad, want, what): i64 {
+    assert_eq(set_at(at, good), DR_OK, what);
+    assert_eq(set_at(at, bad), want, what);
+    return 0;
+}
+# a picture's first segment, kept as the one before the next
+fn begin_picture(): i64 {
+    Prev = 0;
+    H_First = 1;
+    assert_eq(slice(), DR_OK, "a picture's first segment");
+    dr_copy(Before, Sh, H265SH_SIZE);
+    Prev = Before;
+    H_First = 0;
+    return 0;
+}
+
+fn test_limits(): i64 {
+    store_sets();
+    Prev = 0;
+    edge(&H_Type, 2, 3, "slice_type 0 to 2");
+    H_Nal = 21;
+    edge(&H_Type, 2, 1, "an IRAP picture is of I slices");
+    H_Nal = 16;
+    edge(&H_Type, 2, 0, "(a BLA picture too)");
+    H_Nal = 9;
+    edge(&H_Type, 1, 3, "RASL_R is no IRAP picture");
+    H_Nal = 1;
+    edge(&H_Qp, 25, 26, "SliceQpY to 51");
+    edge(&H_Qp, 0 - 26, 0 - 27, "and from -QpBdOffsetY");
+    S_Dy = 2;
+    S_Dc = 2;
+    P_Qp = 3;
+    store_sets();
+    edge(&H_Qp, 0 - 41, 0 - 42, "which is -12 in 10 bits");
+    edge(&H_Qp, 22, 23, "SliceQpY from the PPS's");
+    P_Qp = 0;
+    S_Dy = 0;
+    S_Dc = 0;
+    P_SliceChroma = 1;
+    store_sets();
+    edge(&H_Cb, 12, 13, "slice_cb_qp_offset to 12");
+    edge(&H_Cr, 0 - 12, 0 - 13, "slice_cr_qp_offset from -12");
+    P_Cb = 5;
+    P_Cr = 0 - 5;
+    store_sets();
+    edge(&H_Cb, 7, 8, "to 12 with the PPS's");
+    edge(&H_Cr, 0 - 7, 0 - 8, "from -12 with it");
+    edge(&H_Cr, 12, 13, "and alone");
+    edge(&H_Cb, 0 - 12, 0 - 13, "whatever the two together are");
+    P_Cb = 0;
+    P_Cr = 0;
+    P_SliceChroma = 0;
+    P_Dbf = 1;
+    P_DbfOverride = 1;
+    P_Beta = 2;
+    P_Tc = 0 - 3;
+    store_sets();
+    assert_eq(slice(), DR_OK, "no override: the PPS's offsets");
+    H_DbfOv = 1;
+    edge(&H_Beta, 6, 7, "slice_beta_offset_div2 to 6");
+    edge(&H_Beta, 0 - 6, 0 - 7, "from -6");
+    edge(&H_Tc, 6, 7, "slice_tc_offset_div2 to 6");
+    edge(&H_Tc, 0 - 6, 0 - 7, "from -6");
+    H_DbfOff = 1;
+    assert_eq(slice(), DR_OK, "the filter off: no offset, and no flag for slice borders");
+    S_Sao = 1;
+    store_sets();
+    assert_eq(slice(), DR_OK, "nor without SAO");
+    H_SaoC = 1;
+    H_Across = 0;
+    assert_eq(slice(), DR_OK, "with it there is one");
+    H_SaoC = 0;
+    H_SaoY = 1;
+    assert_eq(slice(), DR_OK, "for luma's too");
+    P_Across = 0;
+    store_sets();
+    assert_eq(slice(), DR_OK, "but not where the PPS keeps them");
+    P_Across = 1;
+    H_Across = 1;
+    H_SaoY = 0;
+    S_Sao = 0;
+    H_DbfOff = 0;
+    H_DbfOv = 0;
+    P_DbfOff = 1;
+    store_sets();
+    assert_eq(slice(), DR_OK, "the PPS's filter off");
+    P_DbfOff = 0;
+    P_DbfOverride = 0;
+    P_Dbf = 0;
+    P_HdrExt = 1;
+    store_sets();
+    edge(&H_Ext, 256, 257, "256 bytes of extension");
+    P_HdrExt = 0;
+    P_Extra = 2;
+    P_Output = 1;
+    store_sets();
+    assert_eq(slice_at(&H_Output, 0), DR_OK, "pic_output_flag behind the reserved flags");
+    P_Extra = 0;
+    P_Output = 0;
+    store_sets();
+    edge(&H_Align, 1, 0, "alignment_bit_equal_to_one");
+    P_Id = 63;
+    store_sets();
+    assert_eq(slice_at(&H_Pps, 63), DR_OK, "slice_pic_parameter_set_id to 63");
+    assert_eq(slice_at(&H_Pps, 64), H265_ERR_BAD_SLICE, "and no more");
+    P_Id = 0;
+    return 0;
+}
+fn test_entry_points(): i64 {   # 7 by 4 CTBs
+    P_Cols = 1;
+    P_Rows = 1;
+    store_sets();
+    Prev = 0;
+    edge(&H_Points, 3, 4, "as many entry points as tiles, but one");
+    P_Sync = 1;
+    store_sets();
+    edge(&H_Points, 7, 8, "as rows of CTBs in the columns of tiles, but one");
+    P_Cols = 0 - 1;
+    store_sets();
+    edge(&H_Points, 3, 4, "as rows of CTBs, but one");
+    H_OffLen = 31;
+    assert_eq(slice_at(&H_Points, 1), DR_OK, "one alone");
+    H_OffLen = 0;
+    H_Points = 3;
+    edge(&H_OffLen, 31, 32, "offsets of 32 bits");
+    H_Points = 0;
+    P_Sync = 0;
+    P_Rows = 0;
+    store_sets();
+    return 0;
+}
+fn test_segments(): i64 {
+    P_Dependent = 1;
+    P_Output = 1;
+    S_Lts = 2;
+    S_Sets = 2;
+    S_Neg = 2;
+    store_sets();
+    H_LtOwn = 1;
+    H_Msb = 1;
+    H_Cycle = 3;
+    H_Type = 1;
+    begin_picture();
+    H_Addr = 1;
+    edge(&H_Addr, 27, 28, "slice_segment_address below 28 CTBs");
+    edge(&H_Addr, 1, 0, "and never 0");
+    # what every segment says like the first (7.4.7.1)
+    edge(&H_Output, 1, 0, "pic_output_flag");
+    edge(&H_Poc, 5, 6, "slice_pic_order_cnt_lsb");
+    edge(&H_Tmvp, 0, 1, "slice_temporal_mvp_enabled_flag");
+    edge(&H_Neg, 2, 1, "the short-term set");
+    edge(&H_Pos, 1, 0, "its other side");
+    edge(&H_Used, 16, 1, "which of it are used");
+    edge(&H_Sps, 0, 1, "the set's index");
+    edge(&H_LtOwn, 1, 0, "the long-term pictures");
+    edge(&H_LtUsed, 1, 0, "which are used");
+    edge(&H_Cycle, 3, 2, "their cycles");
+    edge(&H_Msb, 1, 0, "with or without");
+    edge(&H_Tid, 0, 1, "the unit's TemporalId");
+    edge(&H_Nal, 1, 0, "and its type");
+    assert_eq(slice_at(&H_Type, 0), DR_OK, "the slices' types are their own");
+    # a dependent segment is its slice but for what it says
+    H_Addr = 9;
+    H_Qp = 7;
+    H_Type = 0;
+    assert_eq(slice(), DR_OK, "a second slice");
+    var second = alloc(H265SH_SIZE);
+    dr_copy(second, Sh, H265SH_SIZE);
+    Prev = second;
+    H_Dep = 1;
+    H_Addr = 12;
+    assert_eq(slice(), DR_OK, "a dependent segment of it");
+    assert((load64(Sh + H265SH_ADDR) == 12) && (load64(Sh + H265SH_SLICE_ADDR) == 9), "SliceAddrRs is its slice's");
+    assert((load64(Sh + H265SH_QP) == 33) && (load64(Sh + H265SH_TYPE) == 0), "as are its values");
+    store64(Sh + H265SH_DEPENDENT, 0);
+    store64(Sh + H265SH_ADDR, 9);
+    store64(Sh + H265SH_DATA, load64(second + H265SH_DATA));
+    assert_eq(dr_sum64(DR_SUM_START, Sh, H265SH_SIZE), dr_sum64(DR_SUM_START, second, H265SH_SIZE), "all of them");
+    # a segment of no picture
+    Prev = 0;
+    assert_eq(slice(), H265_ERR_BAD_SLICE, "a dependent segment behind nothing");
+    H_Dep = 0;
+    assert_eq(slice(), H265_ERR_BAD_SLICE, "nor any that is not a picture's first");
+    Prev = second;
+    P_Id = 1;
+    store_sets();
+    P_Id = 0;
+    edge(&H_Pps, 0, 1, "every segment names the first one's PPS");
+    # an IRAP picture's flag
+    H_Type = 2;
+    H_Nal = 21;
+    begin_picture();
+    H_Addr = 4;
+    edge(&H_NoPrior, 0, 1, "no_output_of_prior_pics_flag");
+    H_NoPrior = 1;
+    H_Tid = 1;
+    begin_picture();
+    edge(&H_NoPrior, 1, 0, "set in all of them");
+    edge(&H_Tid, 1, 2, "a sub-layer above 0");
+    H_NoPrior = 0;
+    H_Tid = 0;
+    H_Nal = 1;
+    H_First = 1;
+    H_Addr = 0;
+    H_Qp = 0;
+    H_LtOwn = 0;
+    H_Msb = 0;
+    H_Cycle = 0;
+    P_Dependent = 0;
+    P_Output = 0;
+    S_Lts = 0 - 1;
+    S_Sets = 0;
+    S_Neg = 0;
+    Prev = 0;
+    return 0;
+}
+fn test_references(): i64 {
+    store_sets();
+    Prev = 0;
+    edge(&H_Neg, 3, 4, "as many pictures as the buffer has room for, but one: before");
+    edge(&H_Pos, 2, 3, "and behind");
+    S_Sub = 1;
+    store_sets();
+    edge(&H_Neg, 4, 5, "the highest sub-layer's room");
+    S_Sub = 0;
+    store_sets();
+    H_Sps = 1;
+    assert_eq(slice(), H265_ERR_BAD_SLICE, "no set in the SPS to name");
+    S_Sets = 1;
+    store_sets();
+    assert_eq(slice(), DR_OK, "one: its index is not sent");
+    S_Sets = 3;
+    store_sets();
+    edge(&H_Idx, 2, 3, "short_term_ref_pic_set_idx below 3");
+    S_Sets = 0;
+    H_Sps = 0;
+    # the long-term pictures: room for one beside three
+    S_Lts = 0;
+    store_sets();
+    edge(&H_LtOwn, 1, 2, "num_long_term_pics in the room left");
+    S_Lts = 3;
+    store_sets();
+    edge(&H_LtOwn, 1, 2, "with some in the SPS");
+    edge(&H_LtSps, 1, 2, "num_long_term_sps in it too");
+    H_Neg = 0;
+    H_Pos = 0;
+    edge(&H_LtSps, 3, 4, "and no more than the SPS has");
+    H_LtSps = 2;
+    edge(&H_LtOwn, 2, 3, "the two together");
+    edge(&H_LtIdx, 2, 3, "lt_idx_sps below 3");
+    H_Msb = 1;
+    edge(&H_Cycle, 16777216, 16777217, "delta_poc_msb_cycle_lt to 2^24 in 8 bits of POC");
+    H_LtIdx = 1;
+    H_LtOwn = 2;
+    H_Cycle = 5;
+    assert_eq(slice(), DR_OK, "two of the SPS and two of its own");
+    assert_eq(load64(Sh + H265SH_LT_CYCLE + 8), 10, "DeltaPocMsbCycleLt adds up");
+    assert_eq(load64(Sh + H265SH_LT_CYCLE + 16), 5, "anew from num_long_term_sps on");
+    assert_eq(load64(Sh + H265SH_LT_CYCLE + 24), 10, "and up again");
+    assert((load64(Sh + H265SH_LT_POC) == 3) && (load64(Sh + H265SH_LT_POC + 24) == 4), "PocLsbLt");
+    assert((load64(Sh + H265SH_LT_USED) == 15) && (load64(Sh + H265SH_LT_MSB) == 15), "all used, all with cycles");
+    assert_eq(load64(Sh + H265SH_TOTAL), 4, "NumPicTotalCurr counts them");
+    S_Poc = 12;
+    store_sets();
+    edge(&H_Cycle, 65536, 65537, "to 2^16 in 16 bits");
+    S_Poc = 4;
+    S_Lts = 2;
+    store_sets();
+    assert_eq(slice(), DR_OK, "two in the SPS: a bit of index");
+    assert_eq(load64(Sh + H265SH_LT_POC), 3, "the second");
+    S_Lts = 1;
+    store_sets();
+    H_LtSps = 1;
+    H_LtIdx = 0;
+    assert_eq(slice(), DR_OK, "one in the SPS: its index is not sent");
+    assert_eq(load64(Sh + H265SH_LT_USED), 6, "and it is not used");
+    H_LtSps = 0;
+    H_LtOwn = 0;
+    H_Msb = 0;
+    H_Cycle = 0;
+    S_Lts = 0 - 1;
+    store_sets();
+    # inter slices
+    assert_eq(slice_at(&H_Type, 1), H265_ERR_BAD_SLICE, "a P slice has a picture to refer to");
+    H_Neg = 2;
+    H_Pos = 1;
+    H_Used = 0;
+    assert_eq(slice_at(&H_Type, 0), H265_ERR_BAD_SLICE, "one that is used");
+    H_Used = 16;
+    H_Type = 0;
+    H_Override = 1;
+    edge(&H_R0, 14, 15, "15 entries in list 0");
+    edge(&H_R1, 14, 15, "15 in list 1");
+    H_Override = 0;
+    P_L0 = 2;
+    P_L1 = 1;
+    P_Lists = 1;
+    P_CabacInit = 1;
+    S_Tmvp = 1;
+    store_sets();
+    H_CabacInit = 1;
+    H_MvdZero = 1;
+    H_Mod = 1;
+    edge(&H_Entry, 2, 3, "a list entry below NumPicTotalCurr");
+    H_Type = 1;
+    edge(&H_Entry, 2, 3, "of list 0 alone in a P slice");
+    H_Type = 0;
+    H_Tmvp = 1;
+    edge(&H_ColRef, 2, 3, "collocated_ref_idx in list 0");
+    H_ColL0 = 0;
+    edge(&H_ColRef, 1, 2, "or in list 1");
+    P_L1 = 0;
+    store_sets();
+    assert_eq(slice(), DR_OK, "of one entry: no index is sent");
+    H_ColL0 = 1;
+    P_L0 = 0;
+    P_L1 = 1;
+    store_sets();
+    assert_eq(slice(), DR_OK, "nor for list 0");
+    H_Tmvp = 0;
+    H_Pos = 0;
+    H_Entry = 1;
+    assert_eq(slice(), DR_OK, "two pictures to refer to: a bit an entry");
+    assert_eq(load8(Sh + H265SH_LIST), 1, "the second");
+    H_Entry = 0;
+    H_Neg = 1;
+    assert_eq(slice(), DR_OK, "one picture to refer to: nothing to modify");
+    H_Neg = 2;
+    H_Pos = 1;
+    H_Mod = 0;
+    edge(&H_Merge, 4, 5, "MaxNumMergeCand from 1");
+    P_Lists = 0;
+    P_CabacInit = 0;
+    H_CabacInit = 0;
+    H_MvdZero = 0;
+    return 0;
+}
+fn test_weights(): i64 {   # one entry in list 0, two in list 1
+    P_WpBi = 1;
+    store_sets();
+    H_Type = 0;
+    edge(&H_DenomY, 7, 8, "luma_log2_weight_denom to 7");
+    H_DenomY = 3;
+    edge(&H_DenomC, 4, 5, "ChromaLog2WeightDenom to 7");
+    edge(&H_DenomC, 0 - 3, 0 - 4, "and from 0");
+    H_DenomC = 0 - 1;
+    edge(&H_DenomY, 7, 8, "luma's by itself");
+    H_DenomC = 0;
+    edge(&H_WY, 127, 128, "delta_luma_weight to 127");
+    edge(&H_WY, 0 - 128, 0 - 129, "from -128");
+    edge(&H_OY, 127, 128, "luma_offset to 127");
+    edge(&H_OY, 0 - 128, 0 - 129, "from -128");
+    edge(&H_WC, 127, 128, "delta_chroma_weight to 127");
+    edge(&H_WC, 0 - 128, 0 - 129, "from -128");
+    edge(&H_OC, 511, 512, "delta_chroma_offset to 511");
+    edge(&H_OC, 0 - 512, 0 - 513, "from -512");
+    H_WC = 0 - 11;
+    H_OC = 0 - 250;
+    assert_eq(slice(), DR_OK, "a weight below 0");
+    assert_eq(load64(Sh + H265SH_WEIGHTS + 24), 0 - 74, "(7-58): 128 - 250 - ( ( 128 * -3 ) >> 3 )");
+    H_WpY = 0;
+    assert_eq(slice(), DR_OK, "chroma's alone");
+    H_WpY = 1;
+    H_WpC = 0;
+    assert_eq(slice(), DR_OK, "luma's alone");
+    H_Type = 1;
+    assert_eq(slice(), DR_OK, "weighted_bipred_flag is not for P slices");
+    assert_eq(load64(Sh + H265SH_WP), 0, "no table");
+    P_WpBi = 0;
+    P_Wp = 1;
+    store_sets();
+    assert_eq(slice(), DR_OK, "weighted_pred_flag is");
+    assert_eq(load64(Sh + H265SH_WP), 1, "a table");
+    H_Type = 0;
+    assert_eq(slice(), DR_OK, "and not for B slices");
+    assert_eq(load64(Sh + H265SH_WP), 0, "none");
+    H_Type = 2;
+    P_Wp = 0;
+    P_L1 = 0;
+    H_WpC = 1;
+    H_WC = 0;
+    H_OC = 0;
+    H_DenomY = 0;
+    store_sets();
+    return 0;
+}
+
+# ---- the sets a picture is under ----
+fn bounds(at, n): i64 {   # the n + 1 bounds at `at` as one number, a digit each
+    var x = 0;
+    var i = 0;
+    while (i <= n) { x = (x * 16) + load16(Act + at + (i * 2)); i = i + 1; }
+    return x;
+}
+fn test_act(): i64 {   # 416 by 240: 7 by 4 CTBs of 64
+    store_sets();
+    Prev = 0;
+    assert_eq(slice(), DR_OK, "one tile");
+    assert((load64(Act + H265ACT_W) == 7) && (load64(Act + H265ACT_H) == 4), "7 by 4 CTBs");
+    assert((bounds(H265ACT_COL_BD, 1) == 0x07) && (bounds(H265ACT_ROW_BD, 1) == 0x04), "all of it");
+    assert((load64(Act + H265ACT_COLS) == 1) && (load64(Act + H265ACT_ROWS) == 1), "in one");
+    S_W = 448;
+    S_H = 256;
+    store_sets();
+    assert_eq(slice(), DR_OK, "a picture of whole CTBs");
+    assert((load64(Act + H265ACT_W) == 7) && (load64(Act + H265ACT_H) == 4), "7 by 4 again");
+    S_W = 416;
+    S_H = 240;
+    P_Cols = 2;
+    P_Rows = 2;
+    store_sets();
+    assert_eq(slice(), DR_OK, "even tiles");
+    assert_eq(bounds(H265ACT_COL_BD, 3), 0x0247, "colBd by (6-3): 2, 2 and 3 CTBs");
+    assert_eq(bounds(H265ACT_ROW_BD, 3), 0x0124, "rowBd by (6-4): 1, 1 and 2");
+    P_Uniform = 0;
+    P_ColW = 1;
+    store_sets();
+    assert_eq(slice(), DR_OK, "sent ones");
+    assert_eq(bounds(H265ACT_COL_BD, 3), 0x0257, "2, 3 and the rest");
+    assert_eq(bounds(H265ACT_ROW_BD, 3), 0x0134, "1, 2 and the rest");
+    assert_eq(set_at(&P_ColW, 2), H265_ERR_BAD_PPS, "3 and 4 leave no third column");
+    assert_eq(set_at(&S_W, 384), DR_OK, "2 and 3 of 6 leave one of a CTB");
+    P_ColW = 0;
+    set_edge(&P_RowH, 0, 1, H265_ERR_BAD_PPS, "rows that do");
+    P_Uniform = 1;
+    set_edge(&P_Cols, 6, 7, H265_ERR_BAD_PPS, "a CTB a column");
+    set_edge(&P_Rows, 3, 4, H265_ERR_BAD_PPS, "and a row");
+    P_Cols = 0 - 1;
+    P_Rows = 0;
+    H_Qp = 26;
+    set_edge(&P_Qp, 0 - 26, 0 - 27, H265_ERR_BAD_PPS, "init_qp_minus26 from -26 in 8 bits");
+    S_Dy = 1;
+    set_edge(&P_Qp, 0 - 32, 0 - 33, H265_ERR_BAD_PPS, "from -32 in 9");
+    S_Dy = 0;
+    H_Qp = 0;
+    P_CuQp = 1;
+    S_DiffCb = 2;
+    set_edge(&P_Depth, 2, 3, H265_ERR_BAD_PPS, "diff_cu_qp_delta_depth to the coding blocks' sizes");
+    P_CuQp = 0;
+    set_edge(&P_Merge, 3, 4, H265_ERR_BAD_PPS, "Log2ParMrgLevel to CtbLog2SizeY");
+    S_DiffCb = 3;
+    # which sets: those there at a picture's first segment
+    store_sets();
+    begin_picture();
+    var sum = load64(Act + H265ACT_SPS_SUM);
+    H_Addr = 1;
+    P_Qp = 4;
+    S_W = 832;
+    store_sets();
+    S_W = 416;   # (by which the writer counts an address's bits)
+    assert_eq(slice(), DR_OK, "sets sent again behind it");
+    assert((load64(Act + H265ACT_W) == 7) && (load64(Sh + H265SH_QP) == 26), "are not this picture's");
+    H_First = 1;
+    H_Addr = 0;
+    assert_eq(slice(), DR_OK, "the next picture");
+    assert((load64(Act + H265ACT_W) == 13) && (load64(Sh + H265SH_QP) == 30), "has them");
+    assert(load64(Act + H265ACT_SPS_SUM) != sum, "and is another sequence's");
+    P_Qp = 0;
+    store_sets();
+    assert_eq(slice(), DR_OK, "the first ones again");
+    assert_eq(load64(Act + H265ACT_SPS_SUM), sum, "are known again");
+    # sets that never came
+    assert_eq(slice_at(&H_Pps, 9), H265_ERR_MISSING_PS, "a PPS that never came");
+    P_Id = 2;
+    P_Sps = 5;
+    store_sets();
+    assert_eq(slice_at(&H_Pps, 2), H265_ERR_MISSING_PS, "an SPS that never came");
+    S_Id = 5;
+    store_sets();
+    assert_eq(slice_at(&H_Pps, 2), DR_OK, "behind the PPS that names it is soon enough");
+    var s = Act + H265ACT_SPS;
+    assert_eq(load64(Act + H265ACT_SPS_SUM), dr_sum64(DR_SUM_START, s, load64(s + H265SPS_BYTES)),
+      "the sum is this SPS's");
+    P_Id = 0;
+    P_Sps = 0;
+    S_Id = 0;
+    return 0;
+}
+fn refused(why, what): i64 {
+    store_sets();
+    assert_eq(slice(), DR_ERR_UNSUPPORTED, what);
+    assert_eq(load64(Act + H265ACT_REFUSAL), why, what);
+    return 0;
+}
+fn test_refusals(): i64 {
+    Prev = 0;
+    H_First = 1;
+    S_Chroma = 0;
+    refused(H265_REFUSE_CHROMA_FORMAT, "4:0:0");
+    S_Chroma = 2;
+    refused(H265_REFUSE_CHROMA_FORMAT, "4:2:2");
+    S_Chroma = 3;
+    refused(H265_REFUSE_CHROMA_FORMAT, "4:4:4");
+    S_Separate = 1;
+    refused(H265_REFUSE_CHROMA_FORMAT, "separate planes");
+    S_Separate = 0;
+    S_Chroma = 1;
+    S_Dy = 3;
+    refused(H265_REFUSE_BIT_DEPTH, "11 bits of luma");
+    S_Dy = 0;
+    S_Dc = 3;
+    refused(H265_REFUSE_BIT_DEPTH, "of chroma");
+    S_Dc = 0;
+    S_Ext = 16;
+    refused(H265_REFUSE_SCREEN_CONTENT, "sps_scc_extension( )");
+    S_Ext = 15;
+    store_sets();
+    assert_eq(slice(), DR_OK, "sps_extension_4bits is for the future: ignored");
+    S_Ext = 128;
+    var k = 0;
+    while (k < 9) {
+        S_Range = 1 << k;
+        refused(H265_REFUSE_RANGE_EXTENSION, "a tool of sps_range_extension( )");
+        k = k + 1;
+    }
+    S_Range = 0;
+    store_sets();
+    assert_eq(slice(), DR_OK, "one with every tool off is nothing");
+    S_Ext = 0 - 1;
+    P_Ext = 16;
+    refused(H265_REFUSE_SCREEN_CONTENT, "pps_scc_extension( )");
+    P_Ext = 128;
+    refused(H265_REFUSE_RANGE_EXTENSION, "cross_component_prediction_enabled_flag");
+    assert_eq(slice_at(&H_Pps, 9), H265_ERR_MISSING_PS, "a PPS that never came");
+    assert_eq(load64(Act + H265ACT_REFUSAL), H265_REFUSE_NONE, "is no refusal");
+    P_ExtCross = 0;
+    store_sets();
+    assert_eq(slice(), DR_OK, "pps_range_extension( ) with every tool off");
+    P_ExtLen = 0;
+    refused(H265_REFUSE_RANGE_EXTENSION, "chroma_qp_offset_list_enabled_flag");
+    P_ExtLen = 0 - 1;
+    P_Tskip = 1;
+    P_ExtSize = 1;
+    refused(H265_REFUSE_RANGE_EXTENSION, "larger transform skip blocks");
+    P_ExtSize = 0;
+    P_Tskip = 0;
+    P_Ext = 0 - 1;
+    store_sets();
+    assert_eq(slice(), DR_OK, "and none");
+    assert_eq(load64(Act + H265ACT_REFUSAL), H265_REFUSE_NONE, "nothing refused");
+    # the SAO shifts want more than 10 bits, which are refused before them: the sets are asked directly
+    var s = Act + H265ACT_SPS;
+    var p = Act + H265ACT_PPS;
+    store64(p + H265PPS_SAO_SHIFT_Y, 1);
+    assert_eq(h265_refusal_of(s, p), H265_REFUSE_RANGE_EXTENSION, "log2_sao_offset_scale_luma");
+    store64(p + H265PPS_SAO_SHIFT_Y, 0);
+    store64(p + H265PPS_SAO_SHIFT_C, 1);
+    assert_eq(h265_refusal_of(s, p), H265_REFUSE_RANGE_EXTENSION, "log2_sao_offset_scale_chroma");
+    store64(p + H265PPS_SAO_SHIFT_C, 0);
+    assert_streq(h265_refusal_name(H265_REFUSE_NONE), "none", "names");
+    assert_streq(h265_refusal_name(H265_REFUSE_CHROMA_FORMAT), "chroma-format", "names");
+    assert_streq(h265_refusal_name(H265_REFUSE_BIT_DEPTH), "bit-depth", "names");
+    assert_streq(h265_refusal_name(H265_REFUSE_RANGE_EXTENSION), "range-extension", "names");
+    assert_streq(h265_refusal_name(H265_REFUSE_SCREEN_CONTENT), "screen-content", "names");
+    return 0;
+}
+
+# ---- the store ----
+fn test_store(): i64 {
+    store_sets();
+    var s = h265_ps_store_sps(St, 0);
+    var p = h265_ps_store_pps(St, 0);
+    assert((s != 0) && (p != 0), "both held");
+    assert((h265_ps_store_sps(St, 0 - 1) == 0) && (h265_ps_store_sps(St, 16) == 0), "no SPS 16");
+    assert((h265_ps_store_pps(St, 0 - 1) == 0) && (h265_ps_store_pps(St, 64) == 0), "no PPS 64");
+    P_Id = 63;
+    S_Id = 15;
+    store_sets();
+    assert((h265_ps_store_sps(St, 15) != 0) && (h265_ps_store_pps(St, 63) != 0), "the last of each");
+    P_Id = 0;
+    S_Id = 0;
+    var n = 0;
+    var b = w_sps(&n);
+    assert_eq(h265_ps_store_add_sps(St, b, n - 3), DR_ERR_TRUNCATED, "an SPS cut short");
+    assert_eq(h265_ps_store_sps(St, 0), s, "leaves the one held");
+    b = w_pps(&n);
+    assert_eq(h265_ps_store_add_pps(St, b, 1), DR_ERR_TRUNCATED, "a PPS too");
+    assert_eq(h265_ps_store_pps(St, 0), p, "leaves the one held");
+    # a set sent again is copied where the last one was; a larger one gets room for the largest there is, once
+    S_W = 640;
+    P_Qp = 1;
+    store_sets();
+    assert((h265_ps_store_sps(St, 0) == s) && (h265_ps_store_pps(St, 0) == p), "sets of the same size: the same place");
+    assert((load64(s + H265SPS_W) == 640) && (load64(p + H265PPS_INIT_QP_M26) == 1), "with the new content");
+    S_Sets = 3;
+    P_Cols = 3;
+    P_Rows = 2;
+    P_Uniform = 0;
+    P_RowH = 4;
+    store_sets();
+    s = h265_ps_store_sps(St, 0);
+    p = h265_ps_store_pps(St, 0);
+    assert((load64(s + H265SPS_NUM_SETS) == 3) && (load16(p + H265PPS_TILES + 8) == 5), "larger ones, whole");
+    S_Sets = 64;
+    P_Cols = 6;
+    P_Rows = 3;
+    store_sets();
+    assert((h265_ps_store_sps(St, 0) == s) && (h265_ps_store_pps(St, 0) == p), "and larger again: no new place");
+    assert_eq(load64(s + H265SPS_NUM_SETS), 64, "with the new content");
+    var bad = 0;
+    P_Cols = 1;
+    while (P_Cols < 8) {   # what is held is what was parsed, to its last byte
+        store_sets();
+        b = w_pps(&n);
+        var e = 0;
+        var q = h265_pps_parse(b, n, &e);
+        var size = load64(q + H265PPS_BYTES);
+        bad = bad + (dr_sum64(DR_SUM_START, p, size) != dr_sum64(DR_SUM_START, q, size));
+        P_Cols = P_Cols + 1;
+    }
+    assert_eq(bad, 0, "whole, for 1 to 7 columns of tiles");
+    h265_ps_store_clear(St);
+    assert((h265_ps_store_sps(St, 0) == 0) && (h265_ps_store_pps(St, 0) == 0), "a store cleared holds none");
+    store_sets();
+    assert((h265_ps_store_sps(St, 0) == s) && (h265_ps_store_pps(St, 0) == p), "and keeps its room");
+    S_Sets = 0;
+    S_W = 416;
+    P_Qp = 0;
+    P_Cols = 0 - 1;
+    P_Rows = 0;
+    P_Uniform = 1;
+    P_RowH = 0;
+    store_sets();
+    return 0;
+}
+
+# ---- hostile units ----
+var Turned = 0;
+# every bit of the header, Hx's first n bytes, turned in its turn, and every length short of it
+fn hostile(n, t, tid): i64 {
+    var e = 0;
+    var i = 0;
+    var save = alloc(H265SH_SIZE);
+    while (i < (n * 8)) {
+        var at = Hx + (i >> 3);
+        store8(at, load8(at) ^ (128 >> (i & 7)));
+        e = parse_traced(Hx, Hx_Len, t, tid, save);
+        if (e == DR_OK) { Turned = Turned + 1; }
+        store8(at, load8(at) ^ (128 >> (i & 7)));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        e = h265_sh_parse(Hx, i, t, tid, St, Act, Prev, save);
+        if (e != DR_ERR_TRUNCATED) { Fl_Bad = Fl_Bad + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn hostile_case(what): i64 {
+    w_slice();
+    hx_begin();
+    Hx_Len = dr_bw_bytes(W) - 1;
+    dr_copy(Hx, dr_bw_buf(W), Hx_Len);
+    Fl_Bad = 0;
+    var was = Turned;
+    hostile(Hx_Len, H_Nal, H_Tid);
+    assert_eq(Fl_Bad, 0, what);
+    assert(Turned > was, "some of which still parse");
+    return 0;
+}
+fn test_hostile(): i64 {
+    P_L0 = 2;
+    P_L1 = 1;
+    P_Lists = 1;
+    P_CabacInit = 1;
+    P_WpBi = 1;
+    P_Dbf = 1;
+    P_DbfOverride = 1;
+    P_SliceChroma = 1;
+    P_Sync = 1;
+    P_HdrExt = 1;
+    S_Sao = 1;
+    S_Lts = 3;
+    S_Sets = 5;
+    S_Neg = 2;
+    store_sets();
+    Prev = 0;
+    H_Neg = 1;
+    H_Pos = 1;
+    H_LtSps = 1;
+    H_LtOwn = 1;
+    H_LtIdx = 1;
+    H_Msb = 1;
+    H_Cycle = 9;
+    H_Type = 0;
+    H_Mod = 1;
+    H_Entry = 1;
+    H_Tmvp = 1;
+    H_WY = 3;
+    H_OY = 0 - 5;
+    H_WC = 0 - 7;
+    H_OC = 11;
+    H_DenomY = 2;
+    H_Points = 2;
+    H_OffLen = 4;
+    H_Ext = 1;
+    H_DbfOv = 1;
+    H_Beta = 1;
+    H_Tc = 0 - 1;
+    H_Cb = 2;
+    H_Cr = 0 - 2;
+    hostile_case("a B slice with everything: no turned bit makes a field of another value than its element's");
+    H_Type = 1;
+    P_Wp = 1;
+    store_sets();
+    H_Sps = 1;
+    H_LtSps = 0;
+    hostile_case("a P slice's");
+    H_Nal = 20;
+    H_Type = 2;
+    H_Tmvp = 0;
+    hostile_case("an IDR picture's");
+    var sh = alloc(H265SH_SIZE);
+    assert_eq(h265_sh_parse(Hx, 0 - 1, 1, 0, St, Act, 0, sh), DR_ERR_BOUNDS, "a negative length");
+    assert_eq(dr_alloc_fail_at(1), 0, "no memory");
+    assert_eq(h265_sh_parse(Hx, Hx_Len, 1, 0, St, Act, 0, sh), DR_ERR_OOM, "for the reader");
+    dr_alloc_fail_at(0);
+    return 0;
+}
+
+# ---- allocations that fail: a store's, an H265Act's, a set's first and larger room ----
+fn oom_op(a): i64 {
+    if (h265_act_new() == 0) { return DR_ERR_OOM; }
+    var st = h265_ps_store_new();
+    if (st == 0) { return DR_ERR_OOM; }
+    var i = 0;
+    while (i < 4) {
+        var e = 0;
+        var at = load64(&O_Buf + (i * 8));
+        var n = load64(&O_Len + (i * 8));
+        if (i < 2) { e = h265_ps_store_add_sps(st, at, n); } else { e = h265_ps_store_add_pps(st, at, n); }
+        if (e != DR_OK) {
+            if ((i == 1) && (h265_ps_store_sps(st, 0) == 0)) { return DR_ERR_BOUNDS; }   # (the one held is lost)
+            return e;
+        }
+        i = i + 1;
+    }
+    return DR_OK;
+}
+var O_Buf[4];    # (4 i64)
+var O_Len[4];
+fn test_oom(): i64 {
+    store64(&O_Buf, w_sps(&O_Len));
+    S_Sets = 9;
+    store64(&O_Buf + 8, w_sps(&O_Len + 8));
+    S_Sets = 0;
+    store64(&O_Buf + 16, w_pps(&O_Len + 16));
+    P_Cols = 5;
+    P_Uniform = 0;
+    store64(&O_Buf + 24, w_pps(&O_Len + 24));
+    P_Cols = 0 - 1;
+    P_Uniform = 1;
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "every allocation failed is DR_ERR_OOM");
+    assert_eq(n, 14, "the two, and a reader, a record and a place for each set");
+    return 0;
+}
+
+# ---- the picture hash ----
+var Hash = 0;
+fn w_sei(before, type, size, hash_type, bytes): i64 {   # `before` bytes of another message first, then one of `type`
+    W = dr_bw_init(1024);
+    var i = 0;
+    if (before >= 0) {
+        wb(255, 8); wb(5, 8);   # payloadType 260
+        i = before;
+        while (i >= 255) { wb(255, 8); i = i - 255; }
+        wb(i, 8);
+        i = 0;
+        while (i < before) { wb(132, 8); i = i + 1; }
+    }
+    wb(type, 8);
+    wb(size, 8);
+    wb(hash_type, 8);
+    i = 0;
+    while (i < bytes) { wb(i + 1, 8); i = i + 1; }
+    wb(128, 8);
+    return h265_sei_hash(dr_bw_buf(W), dr_bw_bytes(W), Hash);
+}
+fn hash_type(): i64 { return load64(Hash + H265HASH_TYPE); }
+fn hash_word(c): i64 { return load64(Hash + H265HASH_VALUE + (c * 16)); }
+fn test_hash(): i64 {
+    Hash = alloc(H265HASH_SIZE + 16);
+    store64(Hash + H265HASH_SIZE, 77);
+    assert(H265_HASH_NONE < 0, "none is no type of the standard's");
+    assert_eq(w_sei(0 - 1, 132, 49, 0, 48), DR_OK, "an MD5 of each component");
+    assert_eq(hash_type(), H265_HASH_MD5, "is one");
+    assert((load8(Hash + 8) == 1) && (load8(Hash + 23) == 16), "Y's sixteen bytes");
+    assert((load8(Hash + 24) == 17) && (load8(Hash + 40) == 33) && (load8(Hash + 55) == 48), "Cb's and Cr's");
+    assert_eq(w_sei(0 - 1, 132, 7, 1, 6), DR_OK, "a CRC of each");
+    assert_eq(hash_type(), H265_HASH_CRC, "is one");
+    assert((hash_word(0) == 0x0102) && (hash_word(1) == 0x0304) && (hash_word(2) == 0x0506), "16 bits each");
+    assert_eq(w_sei(0 - 1, 132, 13, 2, 12), DR_OK, "a checksum of each");
+    assert_eq(hash_type(), H265_HASH_CHECKSUM, "is one");
+    assert((hash_word(0) == 0x01020304) && (hash_word(1) == 0x05060708) && (hash_word(2) == 0x090A0B0C),
+      "32 bits each");
+    assert_eq(load64(Hash + H265HASH_VALUE + 40), 0, "and no more");
+    assert_eq(w_sei(0 - 1, 132, 13, 3, 12), DR_OK, "a reserved type");
+    assert_eq(hash_type(), H265_HASH_NONE, "is ignored");
+    assert_eq(w_sei(0 - 1, 131, 13, 2, 12), DR_OK, "another message");
+    assert_eq(hash_type(), H265_HASH_NONE, "is none");
+    var n = 0;
+    while (n < 600) {
+        if ((w_sei(n, 132, 13, 2, 12) != DR_OK) || (hash_type() != H265_HASH_CHECKSUM) || (hash_word(0) != 0x01020304))
+        {
+            assert_eq(n, 0 - 1, "a hash behind a message of n bytes");
+        }
+        n = n + 85;
+    }
+    assert_eq(w_sei(0 - 1, 132, 12, 2, 12), DR_ERR_TRUNCATED, "a checksum's message a byte too small");
+    assert_eq(w_sei(0 - 1, 132, 6, 1, 12), DR_ERR_TRUNCATED, "a CRC's");
+    assert_eq(w_sei(0 - 1, 132, 48, 0, 60), DR_ERR_TRUNCATED, "an MD5's");
+    assert_eq(hash_type(), H265_HASH_NONE, "are none");
+    assert_eq(w_sei(0 - 1, 132, 0, 200, 5), DR_ERR_TRUNCATED, "and one of no byte");
+    assert_eq(load64(Hash + H265HASH_SIZE), 77, "nothing written behind the record");
+    assert_eq(w_sei(0 - 1, 132, 15, 2, 12), DR_ERR_TRUNCATED, "a message past its unit's end");
+    assert_eq(w_sei(0 - 1, 132, 14, 2, 12), DR_OK, "or up to it");
+    w_sei(0 - 1, 132, 49, 0, 48);
+    var bad = 0;
+    n = 2;
+    while (n < 51) {
+        bad = bad + (h265_sei_hash(dr_bw_buf(W), n, Hash) != DR_ERR_TRUNCATED) + (hash_type() != H265_HASH_NONE);
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "cut at every byte: cut short, and no hash");
+    assert_eq(h265_sei_hash(dr_bw_buf(W), 1, Hash), DR_OK, "a unit of nothing but its trailing bits");
+    assert_eq(h265_sei_hash(dr_bw_buf(W), 0 - 1, Hash), DR_ERR_BOUNDS, "a negative length");
+    dr_alloc_fail_at(1);
+    assert_eq(h265_sei_hash(dr_bw_buf(W), 5, Hash), DR_ERR_OOM, "no memory for the reader");
+    dr_alloc_fail_at(0);
+    var ff = alloc(300);
+    dr_fill(ff, 255, 300);
+    assert_eq(h265_sei_hash(ff, 300, Hash), DR_ERR_TRUNCATED, "a type that never ends");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    setup();
+    dr_tr_enable(262144, 16);
+    test_group("slices of the conformance streams");
+    test_real_slices();
+    test_group("limits");
+    test_limits();
+    test_entry_points();
+    test_segments();
+    test_references();
+    test_weights();
+    test_group("activation, refusals, the store");
+    test_act();
+    test_refusals();
+    test_store();
+    test_group("hostile units");
+    test_hostile();
+    test_oom();
+    test_group("the picture hash");
+    test_hash();
+    var r = assert_summary();
+    if (r > 100) { return 100; }
+    return r;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

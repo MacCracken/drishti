@@ -1,0 +1,298 @@
+# tests/h265/writer.cyr — what the H.265 suites share: bytes from hex, the trace read back, and writers of an SPS and a
+# PPS with a knob a field, written from the syntax tables (7.3.2.2, 7.3.2.3) and from nothing of src/.
+# An S_ or P_ knob holds the element of its name; a test sets it, writes, and sets it back.
+
+var Hx = 0;        # the bytes being gathered
+var Hx_Len = 0;
+fn hx_digit(c): i64 { if (c >= 97) { return c - 87; } return c - 48; }
+fn hx_begin(): i64 { Hx = alloc(4096); Hx_Len = 0; return 0; }
+fn hx_add(s): i64 {
+    var n = strlen(s);
+    var i = 0;
+    while (i < n) {
+        store8(Hx + Hx_Len, (hx_digit(load8(s + i)) << 4) | hx_digit(load8(s + i + 1)));
+        Hx_Len = Hx_Len + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+fn mix(x, v): i64 { return (x * 1000003) ^ v; }
+
+# ---- a record's fields held to the trace of the parse that made it ----
+var Fl_Bad = 0;
+var Fl_Seen = 0;
+# the value traced for the first element of that name, or `absent` when there is none
+fn tr_value(name, absent): i64 { return tr_nth(name, 0, absent); }
+# for the k-th (from 0) of that name
+fn tr_nth(name, k, absent): i64 {
+    var b = dr_tr_buf();
+    var end = b + dr_tr_len();
+    var n = strlen(name);
+    while (b < end) {
+        while (load8(b) != 32) { b = b + 1; }
+        b = b + 1;
+        var i = 0;
+        while ((i < n) && (load8(b + i) == load8(name + i))) { i = i + 1; }
+        var hit = (i == n) && (load8(b + n) == 32);
+        while (load8(b) != 32) { b = b + 1; }
+        b = b + 1;
+        var neg = load8(b) == 45;
+        if (neg) { b = b + 1; }
+        var v = 0;
+        while (load8(b) != 10) { v = (v * 10) + (load8(b) - 48); b = b + 1; }
+        b = b + 1;
+        if (hit) {
+            if (k == 0) { if (neg) { return 0 - v; } return v; }
+            k = k - 1;
+        }
+    }
+    return absent;
+}
+# the field at `at` holds element `name`'s value and `add`, or `absent` where the element is not sent
+fn fld(at, name, add, absent): i64 {
+    var none = 0 - 4611686018427387904;
+    var v = tr_value(name, none);
+    var want = absent;
+    if (v != none) { want = v + add; }
+    if (load64(at) != want) {
+        Fl_Bad = Fl_Bad + 1;
+        println(name);
+    }
+    Fl_Seen = Fl_Seen + 1;
+    return 0;
+}
+
+# ---- the writer ----
+var W = 0;
+fn wb(v, n): i64 { return dr_bw_put_bits(W, v, n); }
+fn wue(v): i64 { return dr_ue_write(W, v); }
+fn wse(v): i64 { return dr_se_write(W, v); }
+
+# profile_tier_level( 1, sub ): Main at level 3, no sub-layer data
+fn w_ptl(sub): i64 {
+    wb(1, 8);              # profile space 0, tier 0, profile_idc 1
+    wb(0x60000000, 32);    # compatible with 1 and 2
+    wb(9, 4);              # progressive, frame only
+    wb(0xA5000001, 32);    # 43 bits of constraints, then general_inbld_flag
+    wb(0x803, 12);
+    wb(90, 8);
+    var i = 0;
+    while (i < sub) { wb(0, 2); i = i + 1; }
+    if (sub > 0) { while (i < 8) { wb(0, 2); i = i + 1; } }
+    return 0;
+}
+
+# ---- SPS ----
+var S_Sub = 0;          # sps_max_sub_layers_minus1
+var S_Id = 0;
+var S_Chroma = 1;
+var S_Separate = 0;
+var S_W = 416;
+var S_H = 240;
+var S_Win = 0;          # conformance_window_flag, then its four offsets
+var S_WinL = 0;
+var S_WinR = 0;
+var S_WinT = 0;
+var S_WinB = 0;
+var S_Dy = 0;
+var S_Dc = 0;
+var S_Poc = 4;
+var S_All = 1;          # sps_sub_layer_ordering_info_present_flag
+var S_Dpb = 4;          # of sub-layer 0; each higher one has one more
+var S_Reorder = 2;
+var S_MinCb = 0;
+var S_DiffCb = 3;
+var S_MinTb = 0;
+var S_DiffTb = 3;
+var S_DepthInter = 1;
+var S_DepthIntra = 2;
+var S_Pcm = 0;          # pcm_enabled_flag, then its fields
+var S_PcmY = 7;
+var S_PcmC = 7;
+var S_PcmMin = 0;
+var S_PcmDiff = 2;
+var S_Scaling = 0;      # scaling_list_enabled_flag
+var S_Sets = 0;         # num_short_term_ref_pic_sets, the first of S_Neg pictures, the others of none
+var S_Neg = 0;
+var S_Lts = 0 - 1;      # num_long_term_ref_pics_sps; -1: long_term_ref_pics_present_flag 0
+var S_Vui = 0;          # 1: aspect_ratio_idc S_Sar and nothing more
+var S_Sar = 0;
+var S_Ext = 0 - 1;      # the eight extension bits; -1: sps_extension_present_flag 0
+var S_Sao = 0;          # sample_adaptive_offset_enabled_flag
+var S_Tmvp = 1;         # sps_temporal_mvp_enabled_flag
+var S_Range = 0;        # sps_range_extension( )'s nine flags
+fn w_sps(out_n): i64 {
+    W = dr_bw_init(256);
+    wb(0, 4);
+    wb(S_Sub, 3);
+    wb(1, 1);
+    w_ptl(S_Sub);
+    wue(S_Id);
+    wue(S_Chroma);
+    if (S_Chroma == 3) { wb(S_Separate, 1); }
+    wue(S_W);
+    wue(S_H);
+    wb(S_Win, 1);
+    if (S_Win) { wue(S_WinL); wue(S_WinR); wue(S_WinT); wue(S_WinB); }
+    wue(S_Dy);
+    wue(S_Dc);
+    wue(S_Poc);
+    wb(S_All, 1);
+    var i = S_Sub;
+    if (S_All) { i = 0; }
+    while (i <= S_Sub) { wue(S_Dpb + i); wue(S_Reorder + i); wue(7 + i); i = i + 1; }
+    wue(S_MinCb);
+    wue(S_DiffCb);
+    wue(S_MinTb);
+    wue(S_DiffTb);
+    wue(S_DepthInter);
+    wue(S_DepthIntra);
+    wb(S_Scaling, 1);
+    if (S_Scaling) { wb(0, 1); }
+    wb(1, 1);   # amp_enabled_flag
+    wb(S_Sao, 1);
+    wb(S_Pcm, 1);
+    if (S_Pcm) { wb(S_PcmY, 4); wb(S_PcmC, 4); wue(S_PcmMin); wue(S_PcmDiff); wb(1, 1); }
+    wue(S_Sets);
+    i = 0;
+    while (i < S_Sets) {
+        if (i > 0) { wb(0, 1); }
+        var pics = 0;
+        if (i == 0) { pics = S_Neg; }
+        wue(pics);
+        wue(0);
+        while (pics > 0) { wue(0); wb(1, 1); pics = pics - 1; }
+        i = i + 1;
+    }
+    wb(S_Lts >= 0, 1);
+    if (S_Lts >= 0) {
+        wue(S_Lts);
+        i = 0;
+        while (i < S_Lts) { wb(i * 3, S_Poc + 4); wb(i & 1, 1); i = i + 1; }
+    }
+    wb(S_Tmvp, 1);
+    wb(0, 1);   # strong_intra_smoothing_enabled_flag
+    wb(S_Vui, 1);
+    if (S_Vui) {
+        wb(1, 1);
+        wb(S_Sar, 8);
+        if (S_Sar == 255) { wb(1000, 16); wb(999, 16); }
+        wb(0, 9);   # no overscan, signal type, chroma location; no fields; no window, timing, restriction
+    }
+    wb(S_Ext >= 0, 1);
+    if (S_Ext >= 0) { wb(S_Ext, 8); if (S_Ext & 128) { wb(S_Range, 9); } }
+    wb(1, 1);
+    store64(out_n, dr_bw_bytes(W));
+    return dr_bw_buf(W);
+}
+
+# ---- PPS ----
+var P_Id = 0;
+var P_Sps = 0;
+var P_L0 = 0;
+var P_L1 = 0;
+var P_Qp = 0;
+var P_CuQp = 0;         # cu_qp_delta_enabled_flag
+var P_Depth = 0;
+var P_Cb = 0;
+var P_Cr = 0;
+var P_Tskip = 0;
+var P_Cols = 0 - 1;     # num_tile_columns_minus1; -1: tiles_enabled_flag 0
+var P_Rows = 0;
+var P_Uniform = 1;
+var P_ColW = 0;         # column_width_minus1 of each
+var P_RowH = 0;
+var P_Dbf = 0;          # deblocking_filter_control_present_flag, then the offsets
+var P_Beta = 0;
+var P_Tc = 0;
+var P_Merge = 0;
+var P_Dependent = 0;    # dependent_slice_segments_enabled_flag
+var P_Output = 0;       # output_flag_present_flag
+var P_Extra = 0;        # num_extra_slice_header_bits
+var P_CabacInit = 0;    # cabac_init_present_flag
+var P_SliceChroma = 0;  # pps_slice_chroma_qp_offsets_present_flag
+var P_Wp = 0;           # weighted_pred_flag
+var P_WpBi = 0;         # weighted_bipred_flag
+var P_Sync = 0;         # entropy_coding_sync_enabled_flag
+var P_Across = 1;       # pps_loop_filter_across_slices_enabled_flag
+var P_DbfOverride = 0;  # deblocking_filter_override_enabled_flag
+var P_DbfOff = 0;       # pps_deblocking_filter_disabled_flag
+var P_Lists = 0;        # lists_modification_present_flag
+var P_HdrExt = 0;       # slice_segment_header_extension_present_flag
+var P_Ext = 0 - 1;
+var P_ExtCross = 1;     # cross_component_prediction_enabled_flag
+var P_ExtSize = 0;      # pps_range_extension( )'s fields
+var P_ExtDepth = 0;
+var P_ExtLen = 0 - 1;   # chroma_qp_offset_list_len_minus1; -1: the list off
+var P_ExtCb = 0;
+var P_ExtCr = 0;
+var P_ExtSaoY = 0;
+var P_ExtSaoC = 0;
+fn w_pps(out_n): i64 {
+    W = dr_bw_init(256);
+    wue(P_Id);
+    wue(P_Sps);
+    wb(P_Dependent, 1);
+    wb(P_Output, 1);
+    wb(P_Extra, 3);
+    wb(0, 1);
+    wb(P_CabacInit, 1);
+    wue(P_L0);
+    wue(P_L1);
+    wse(P_Qp);
+    wb(0, 1);
+    wb(P_Tskip, 1);
+    wb(P_CuQp, 1);
+    if (P_CuQp) { wue(P_Depth); }
+    wse(P_Cb);
+    wse(P_Cr);
+    wb(P_SliceChroma, 1);
+    wb(P_Wp, 1);
+    wb(P_WpBi, 1);
+    wb(0, 1);
+    wb(P_Cols >= 0, 1);
+    wb(P_Sync, 1);
+    if (P_Cols >= 0) {
+        wue(P_Cols);
+        wue(P_Rows);
+        wb(P_Uniform, 1);
+        if (P_Uniform == 0) {
+            var i = 0;
+            while (i < P_Cols) { wue(P_ColW + i); i = i + 1; }
+            i = 0;
+            while (i < P_Rows) { wue(P_RowH + i); i = i + 1; }
+        }
+        wb(0, 1);
+    }
+    wb(P_Across, 1);
+    wb(P_Dbf, 1);
+    if (P_Dbf) {
+        wb(P_DbfOverride, 1);
+        wb(P_DbfOff, 1);
+        if (P_DbfOff == 0) { wse(P_Beta); wse(P_Tc); }
+    }
+    wb(0, 1);
+    wb(P_Lists, 1);
+    wue(P_Merge);
+    wb(P_HdrExt, 1);
+    wb(P_Ext >= 0, 1);
+    if (P_Ext >= 0) {
+        wb(P_Ext, 8);
+        if (P_Ext & 128) {
+            if (P_Tskip) { wue(P_ExtSize); }
+            wb(P_ExtCross, 1);
+            wb(P_ExtLen >= 0, 1);
+            if (P_ExtLen >= 0) {
+                wue(P_ExtDepth);
+                wue(P_ExtLen);
+                var k = 0;
+                while (k <= P_ExtLen) { wse(P_ExtCb); wse(P_ExtCr); k = k + 1; }
+            }
+            wue(P_ExtSaoY);
+            wue(P_ExtSaoC);
+        }
+    }
+    wb(1, 1);
+    store64(out_n, dr_bw_bytes(W));
+    return dr_bw_buf(W);
+}

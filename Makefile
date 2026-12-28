@@ -124,7 +124,7 @@ h264-spec-text:
 
 # What lint and fmt-check read: the library, the programs, and every suite, fuzz and bench harness in tests/
 # (the .fcyr / .bcyr harnesses were outside both gates until 0.8.12, and three had drifted from cyrius fmt).
-QUALITY_FILES = src/*.cyr programs/*.cyr tests/*.tcyr tests/*.fcyr tests/*.bcyr
+QUALITY_FILES = src/*.cyr programs/*.cyr tests/*.tcyr tests/*.fcyr tests/*.bcyr tests/*/*.cyr
 
 .PHONY: lint
 lint:

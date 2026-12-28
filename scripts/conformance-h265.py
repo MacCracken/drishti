@@ -11,7 +11,7 @@ SECTIONS:
            same units, and in each the same elements in the same order, names, values and lengths in bits.
   ff       every stream: the same against ffmpeg's trace_headers (its CBS parser), a second reading independent of HM,
            which also gives each element's bit position in its unit.
-What is compared: the VPS, the SPS and the PPS, whole.
+What is compared: every VPS, SPS and PPS, every slice segment's header and every picture hash, whole.
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, each ends MATCHED, REGRESSED or
 SKIPPED, and one that could not be judged is REGRESSED. Nothing is scored from an earlier run's files but HM's header
@@ -64,15 +64,31 @@ OTHER_NAMES = {
     'strong_intra_smoothing_enable_flag': 'strong_intra_smoothing_enabled_flag',
     'pcm_loop_filter_disable_flag': 'pcm_loop_filter_disabled_flag',
     'scaling_list_delta_coeff': 'scaling_list_delta_coef',
+    'chroma_offset_l0': 'delta_chroma_offset_l0',
+    'chroma_offset_l1': 'delta_chroma_offset_l1',
 }
+HASHES = {'hash_type', 'picture_md5', 'picture_crc', 'picture_checksum'}   # what is compared of an SEI unit
 # not compared: the end of a unit, and what no decoder of this version reads (7.4.3.2.1, 7.4.3.3.1)
 DROPPED = {'rbsp_stop_one_bit', 'rbsp_alignment_zero_bit', 'sps_extension_data_flag', 'pps_extension_data_flag',
-           'extension_data'}
-SETS = {'vps_video_parameter_set_id': 32, 'sps_video_parameter_set_id': 33, 'pps_pic_parameter_set_id': 34}
-FF_UNITS = {'Video Parameter Set': 32, 'Sequence Parameter Set': 33, 'Picture Parameter Set': 34}
+           'extension_data', 'alignment_bit_equal_to_one', 'alignment_bit_equal_to_zero'}
+# the kinds of unit, by the first element of HM's reading and by ffmpeg's title
+KINDS = {'vps_video_parameter_set_id': 'VPS', 'sps_video_parameter_set_id': 'SPS', 'pps_pic_parameter_set_id': 'PPS',
+         'first_slice_segment_in_pic_flag': 'slice', 'payload_type': 'SEI'}
+FF_KINDS = {'Video Parameter Set': 'VPS', 'Sequence Parameter Set': 'SPS', 'Picture Parameter Set': 'PPS',
+            'Slice Segment Header': 'slice', 'Suffix Supplemental Enhancement Information': 'SEI'}
+
+
+def kind(t):
+    """the kind of a unit of nal_unit_type t, None for what is not compared"""
+    return {32: 'VPS', 33: 'SPS', 34: 'PPS', 40: 'SEI'}.get(t, 'slice' if t < 10 or 16 <= t < 22 else None)
+
+
 # Streams with a PPS before the SPS it names, which 7.4.2.4.2 allows and ffmpeg's trace_headers does not take: it is given
 # the same units with the VPSs first, then the SPSs, then the PPSs, and drishti's are compared in that order
 FF_SORTED = {'RPS_C_ericsson_5', 'VPSSPSPPS_A_MainConcept_1'}
+ORDER = {'VPS': 0, 'SPS': 1, 'PPS': 2}
+# The stream whose unequal bit depths ffmpeg refuses: it reads its first parameter sets, and nothing behind them
+FF_SETS_ONLY = {'TSUNEQBD_A_MAIN10_Technicolor_2'}
 
 
 class Vector:
@@ -169,8 +185,43 @@ def hm_units(v, stream):
     return out, None
 
 
+def apart(unit):
+    """HM keeps some SEI units until it has read the slice they stand by, and reads them then: no unit begins there"""
+    i = next((i for i, e in enumerate(unit) if e[0] == 'payload_type'), 0)
+    return [unit[:i], unit[i:]] if i else [unit]
+
+
+def once(units):
+    """HM finds where a picture ends by the first segment of the next, and reads that one's header again: each first
+    segment but the stream's first is there twice, whole or as far as HM read it, then whole"""
+    out, begun, i = [], False, 0
+    while i < len(units):
+        if units[i][0] == 'slice' and units[i][1][0][2] == 1:
+            n = len(units[i][1])
+            if begun and i + 1 < len(units) and units[i + 1][1][:n] == units[i][1]:
+                i += 1
+            begun = True
+        out.append(units[i])
+        i += 1
+    return out
+
+
+def whole_hashes(unit):
+    """HM reads a picture's CRC and checksum a byte at a time"""
+    size = {'picture_crc': 2, 'picture_checksum': 4}.get(unit[1][0]) if len(unit) > 1 else None
+    if size is None:
+        return unit
+    out = unit[:1]
+    for i in range(1, len(unit), size):
+        v = 0
+        for e in unit[i:i + size]:
+            v = (v << 8) | e[2]
+        out.append((unit[i][0], 8 * len(unit[i:i + size]), v))
+    return out
+
+
 def ff_units(path):
-    """ffmpeg's reading: a list of (NAL unit type, elements as (position, name, length, value)), None without ffmpeg.
+    """ffmpeg's reading: a list of (kind, elements as (position, name, length, value)), None without ffmpeg.
     Its Extradata block, where the demuxer repeats the first parameter sets, counts only where no packet follows: of a
     stream it does not decode (TSUNEQBD_A) it reads that much."""
     try:
@@ -191,10 +242,12 @@ def ff_units(path):
                 extradata = True
             elif body.startswith('Packet:'):
                 extradata = False
+            if body == 'Decoded Picture Hash':   # (a title inside its SEI unit)
+                continue
             unit = None
-            if body in FF_UNITS:
+            if body in FF_KINDS:
                 unit = []
-                (preamble if extradata else out).append((FF_UNITS[body], unit))
+                (preamble if extradata else out).append((FF_KINDS[body], unit))
         elif unit is not None and int(e.group(1)) >= 16:   # (the unit's header is not in drishti's trace)
             name = e.group(2).split('[')[0]
             unit.append((int(e.group(1)), OTHER_NAMES.get(name, name), len(e.group(3)), int(e.group(4))))
@@ -204,7 +257,7 @@ def ff_units(path):
 def sets_first(stream):
     """the stream with its VPSs first, then its SPSs, then its PPSs, then the rest"""
     units = [u.rstrip(b'\0') for u in stream.split(b'\0\0\1')[1:]]
-    units.sort(key=lambda u: {32: 0, 33: 1, 34: 2}.get((u[0] >> 1) & 63, 3))
+    units.sort(key=lambda u: ORDER.get(kind((u[0] >> 1) & 63), 3))
     return b''.join(b'\0\0\0\1' + u for u in units)
 
 
@@ -251,37 +304,46 @@ def case(v, sec):
     failed = [(k, u[0], u[2]) for k, u in enumerate(mine) if u[2] is not None]
     if failed:
         return (sec, v.name, 'REGRESSED', 'unit %d (type %d) does not parse: error %d' % failed[0])
-    mine = [u for u in mine if u[0] in SETS.values()]
+    mine = [(kind(u[0]), u[1]) for u in mine if kind(u[0]) and u[1]]
     if sec == 'hm':
         theirs, why = hm_units(v, stream)
         if theirs is None:
             return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
-        theirs = [(SETS[u[0][0]], [e for e in extension_bits(joined(u)) if e[0] not in DROPPED])
-                  for u in theirs if u and u[0][0] in SETS]
+        theirs = [(KINDS[u[0][0]], u) for w in theirs for u in apart(w) if u and u[0][0] in KINDS]
+        theirs = [(t, compared(t, extension_bits(joined(u)))) for t, u in once(theirs)]
+        theirs = [(t, whole_hashes(u)) for t, u in theirs if u]
         pairs = [(t, u, measured(m[1], u), m[0]) for (t, u), m in zip(theirs, mine)]
     else:
         path = os.path.join(WORK, sec + '-' + v.name, 'build', 'h265-input.265')
         if v.name in FF_SORTED:
             with open(path, 'wb') as f:
                 f.write(sets_first(stream))
-            mine.sort(key=lambda u: u[0])
+            mine.sort(key=lambda u: ORDER.get(u[0], 3))
+        if v.name in FF_SETS_ONLY:
+            mine = [u for u in mine if u[0] in ORDER]
         theirs = ff_units(path)
         if theirs is None:
             return (sec, v.name, 'SKIPPED', 'no ffmpeg')
-        theirs = [(t, positioned(u)) for t, u in theirs]
+        theirs = [(t, compared(t, positioned(u), 1)) for t, u in theirs]
+        theirs = [(t, u) for t, u in theirs if u]
         pairs = [(t, u, m[1], m[0]) for (t, u), m in zip(theirs, mine)]
     if len(theirs) != len(mine):
-        return (sec, v.name, 'REGRESSED', '%d parameter sets, drishti %d' % (len(theirs), len(mine)))
+        return (sec, v.name, 'REGRESSED', '%d units, drishti %d' % (len(theirs), len(mine)))
     if not pairs:
-        return (sec, v.name, 'REGRESSED', 'cannot judge: no parameter set')
+        return (sec, v.name, 'REGRESSED', 'cannot judge: nothing to compare')
     n = 0
     for k, (t, u, m, mt) in enumerate(pairs):
         if t != mt or u != m:
-            return (sec, v.name, 'REGRESSED', 'parameter set %d (type %d, drishti %d), %s' % (k, t, mt, first_difference(u, m)))
+            return (sec, v.name, 'REGRESSED', 'unit %d (%s, drishti %s), %s' % (k, t, mt, first_difference(u, m)))
         n += len(u)
     if os.environ.get('H265_CONF_KEEP') != '1':
         shutil.rmtree(os.path.join(WORK, sec + '-' + v.name), ignore_errors=True)
-    return (sec, v.name, 'MATCHED', '%d parameter sets, %d elements' % (len(pairs), n))
+    return (sec, v.name, 'MATCHED', '%d units, %d elements' % (len(pairs), n))
+
+
+def compared(t, unit, at=0):
+    """what of a unit of kind t is compared; an element's name stands at `at`"""
+    return [e for e in unit if (e[at] in HASHES if t == 'SEI' else e[at] not in DROPPED)]
 
 
 def measured(unit, theirs):
