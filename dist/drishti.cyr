@@ -65648,9 +65648,8 @@ fn h265_dpb_begin(d, a, sh): i64 {
       && (h265_nal_is_radl(t) == 0)) {
         store64(d + H265DPB_TID0_POC, poc);
     }
-    h265_dpb_make_room(d, a, fresh, no_prior);
-    var s = 0;   # (16 slots at most are marked: a set and the long-term pictures are no more together; and when any
-    # waits beside them the buffer, of 16 at most, is not full)
+    h265_dpb_make_room(d, a, sh, poc, fresh, no_prior);
+    var s = 0;   # (15 slots at most are marked, and when any waits beside them 16 are taken at most: h265_dpb_full)
     while (h265_dpb_free(d, s) == 0) { s = s + 1; }
     store64(h265_dpb_pic(d, s) + H265PIC_POC, poc);
     store64(h265_dpb_pic(d, s) + H265PIC_FRAME, 0);
@@ -65718,9 +65717,9 @@ fn h265_dpb_waiting(d): i64 {
     return n;
 }
 
-# C.5.2.4: the waiting picture of the smallest order count is output. (Those that wait are of one sequence, and no two
+# The waiting picture of the smallest order count, 0 when none waits. (Those that wait are of one sequence, and no two
 # have the same.)
-fn h265_dpb_bump(d): i64 {
+fn h265_dpb_next(d): i64 {
     var best = 0;
     var i = 0;
     while (i < H265DPB_SLOTS) {
@@ -65730,6 +65729,11 @@ fn h265_dpb_bump(d): i64 {
         }
         i = i + 1;
     }
+    return best;
+}
+# C.5.2.4: it is output.
+fn h265_dpb_bump(d): i64 {
+    var best = h265_dpb_next(d);
     if (best == 0) { return DR_OK; }
     store64(best + H265PIC_WAITS, 0);
     var n = load64(d + H265DPB_READY);
@@ -65759,9 +65763,22 @@ fn h265_dpb_late(d): i64 {
     }
     return 0;
 }
-# C.5.2.2, for a picture under the sets a, whose reference picture set is known. fresh: it is an IRAP picture with
-# NoRaslOutputFlag 1; no_prior: its NoOutputOfPriorPicsFlag.
-fn h265_dpb_make_room(d, a, fresh, no_prior): i64 {
+# 1 when the buffer, in which a picture waits, is full for the one of order count poc; shown: its PicOutputFlag. That is
+# C.5.2.2's, but for one picture more where the next to go comes after this one. In a stream that keeps to its buffer
+# (C.4, 6) none does: pictures are output by their order counts. x265's with three temporal sub-layers and more hold one
+# picture more than their SPS says; by the letter they are shown out of order, which HM, ffmpeg and libde265 do not do.
+# H265DPB_SLOTS has a slot for it, and H265DPB_MOST holds with it.
+fn h265_dpb_full(d, s, poc, shown): i64 {
+    var most = load64(d + H265DPB_ROOM);
+    var n = h265_dpb_fullness(d);
+    if (n < most) { return 0; }
+    if ((n > most) || (shown == 0)) { return 1; }
+    if (load64(h265_dpb_next(d) + H265PIC_POC) < poc) { return 1; }
+    return (load64(s + H265SPS_W) * load64(s + H265SPS_H) * (most + 1)) > H265DPB_MOST;
+}
+# C.5.2.2, for the picture of order count poc and header sh under the sets a, whose reference picture set is known.
+# fresh: it is an IRAP picture with NoRaslOutputFlag 1; no_prior: its NoOutputOfPriorPicsFlag.
+fn h265_dpb_make_room(d, a, sh, poc, fresh, no_prior): i64 {
     if (fresh != 0) {
         var i = 0;
         while ((i < H265DPB_SLOTS) && (no_prior != 0)) {
@@ -65777,8 +65794,8 @@ fn h265_dpb_make_room(d, a, fresh, no_prior): i64 {
     store64(d + H265DPB_REORDER, load64(s + H265SPS_REORDER + top));
     store64(d + H265DPB_WAIT, wait);
     store64(d + H265DPB_ROOM, load64(s + H265SPS_DPB_M1 + top) + 1);
-    var most = load64(d + H265DPB_ROOM);
-    while ((h265_dpb_waiting(d) > 0) && ((h265_dpb_late(d) != 0) || (h265_dpb_fullness(d) >= most))) {
+    var shown = load64(sh + H265SH_OUTPUT);
+    while ((h265_dpb_waiting(d) > 0) && ((h265_dpb_late(d) != 0) || (h265_dpb_full(d, s, poc, shown) != 0))) {
         h265_dpb_bump(d);
     }
     return DR_OK;

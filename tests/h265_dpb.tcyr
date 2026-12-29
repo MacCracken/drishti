@@ -845,6 +845,112 @@ fn test_kept(): i64 {
     return 0;
 }
 
+# C.5.2.2 to C.5.2.4 where a stream holds a picture more than its SPS says, as x265's do with three temporal sub-layers:
+# none is output before one that comes before it, while one slot more is enough
+var Shown = 0;   # the order counts as they come out, each + 1, two digits a picture
+fn room_for(m1, reorder): i64 {   # a buffer of m1 pictures beside the current one, which are of 16x16
+    begin(8);
+    var s = A + H265ACT_SPS;
+    store64(s + H265SPS_DPB_M1, m1);
+    store64(s + H265SPS_REORDER, reorder);
+    store64(s + H265SPS_LATENCY_P1, 0);
+    store64(s + H265SPS_W, 16);
+    store64(s + H265SPS_H, 16);
+    store64(s + H265SPS_OUT_W, 16);
+    store64(s + H265SPS_OUT_H, 16);
+    store64(s + H265SPS_DEPTH_Y, 8);
+    store64(s + H265SPS_DEPTH_C, 8);
+    h265_dpb_set_most(D, 0);
+    Shown = 0;
+    return 0;
+}
+fn shown(): i64 {
+    while (h265_dpb_output(D) != 0) { Shown = (Shown * 100) + load64(load64(D + H265DPB_TAKEN) + H265OUT_POC) + 1; }
+    return Shown;
+}
+# the picture of count n that keeps those of counts a, b, c and d, -1 for none; it is output when out is 1. What is out
+# when it begins.
+fn play(n, a, b, c, d, out): i64 {
+    if (n == 0) { hdr(H265_NAL_IDR_W_RADL, 0, 0); } else { hdr(1, 0, n); }
+    store64(H + H265SH_OUTPUT, out);
+    if (a >= 0) { st(a - n, 0); }
+    if (b >= 0) { st(b - n, 0); }
+    if (c >= 0) { st(c - n, 0); }
+    if (d >= 0) { st(d - n, 0); }
+    assert_eq(h265_dpb_begin(D, A, H), DR_OK, "a picture begins");
+    var before = shown();
+    var e = DR_OK;
+    assert(h265_dpb_take(D, A, &e) != 0, "and has a frame");
+    h265_dpb_finish(D, out);
+    shown();
+    return before;
+}
+fn five(): i64 {   # 0, 4, 8, 12 are kept, 10 waits for 9 or 11
+    room_for(4, 2);
+    play(0, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 1);
+    play(4, 0, 0 - 1, 0 - 1, 0 - 1, 1);
+    play(8, 4, 0, 0 - 1, 0 - 1, 1);
+    play(12, 8, 4, 0, 0 - 1, 1);
+    play(10, 8, 4, 0, 12, 1);
+    assert_eq(Shown, 10509, "0, 4 and 8 are out");
+    return 0;
+}
+fn test_overfull(): i64 {
+    five();
+    assert_eq(play(9, 8, 4, 0, 12, 1), 10509, "10 does not go before 9");
+    h265_dpb_flush(D);
+    assert_eq(shown(), 10509101113, "0 4 8 9 10 12");
+    five();
+    assert_eq(play(11, 8, 4, 0, 12, 1), 1050911, "but before 11 it does");
+    five();
+    assert_eq(play(9, 8, 4, 0, 12, 0), 1050911, "and before a 9 that is not shown");
+    five();   # the largest buffer of all, with one picture more: six of 16384 x 8704
+    hdr(1, 0, 9);
+    var s = A + H265ACT_SPS;
+    store64(s + H265SPS_W, 16384);
+    store64(s + H265SPS_H, 8704);
+    assert_eq(h265_dpb_full(D, s, 9, 1), 0, "one more of six that fit");
+    store64(s + H265SPS_H, 8712);
+    assert_eq(h265_dpb_full(D, s, 9, 1), 1, "not when they do not");
+    room_for(1, 5);   # two pictures more are too many
+    play(0, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 1);
+    play(12, 0, 0 - 1, 0 - 1, 0 - 1, 1);
+    assert_eq(play(10, 0, 0 - 1, 0 - 1, 0 - 1, 1), 1, "0 goes, 12 may wait");
+    assert_eq(play(9, 0, 0 - 1, 0 - 1, 0 - 1, 1), 111, "10 may not wait as well");
+    h265_dpb_flush(D);
+    assert_eq(shown(), 1111013, "0 10 9 12");
+    room_for(15, 15);   # every slot taken: 15 kept, one more that waits, and the current one
+    var k = 0;
+    var j = 1;
+    var e = DR_OK;
+    while (k < 15) {
+        hdr((H265_NAL_IDR_W_RADL * (k == 0)) + (k != 0), 0, k);
+        j = 1;
+        while (j <= k) { st(0 - j, 0); j = j + 1; }
+        if (h265_dpb_begin(D, A, H) != DR_OK) { return assert_eq(k, 15, "15 pictures begin"); }
+        h265_dpb_take(D, A, &e);
+        h265_dpb_finish(D, 1);
+        k = k + 1;
+    }
+    hdr(1, 0, 40);
+    j = 1;
+    while (j <= 15) { st(0 - 25 - j, 0); j = j + 1; }
+    h265_dpb_begin(D, A, H);
+    h265_dpb_take(D, A, &e);
+    h265_dpb_finish(D, 1);
+    hdr(1, 0, 20);
+    store64(H + H265SH_OUTPUT, 1);
+    j = 1;
+    while (j <= 15) { st(0 - 5 - j, 0); j = j + 1; }
+    assert_eq(h265_dpb_begin(D, A, H), DR_OK, "a picture beside 16");
+    assert_eq(h265_dpb_fullness(D), 17, "in the last slot");
+    assert_eq(load64(D + H265DPB_SIZE + H265PIC_POC), 1, "and nothing behind it");
+    shown();
+    assert_eq(h265_dpb_waiting(D), 1, "40 waits for it");
+    dr_tr_clear();
+    return 0;
+}
+
 fn test_sequences(): i64 {   # one SPS a sequence, by its content
     begin(8);
     sps(5);
@@ -976,6 +1082,7 @@ fn main(): i64 {
     test_marks();
     test_lists();
     test_kept();
+    test_overfull();
     test_sequences();
     dr_alloc_fail_at(1);
     assert_eq(h265_dpb_new(), 0, "no memory for a buffer");

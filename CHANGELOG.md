@@ -32,6 +32,11 @@ in the standard, and is done. AV1 and H.264 are as they were.
 
 ### Changed
 
+- **x265's temporal layers come out in order.** With `--temporal-layers 3` and more x265 holds one picture more than its SPS
+  says, and C.5.2.2 to the letter shows a picture before the one that precedes it. drishti holds that one picture more, as
+  HM, ffmpeg and libde265 do in effect. A stream that keeps to its buffer is output as before, to the picture and the unit.
+- A picture that keeps more pictures for reference than its SPS asked for is `H265_ERR_BAD_SLICE` (C.4, 6). Until now one
+  whose set is predicted from another could keep 16 whatever the SPS said, and 7 KB of stream took 3.56 GB.
 - The reason `not-yet` is retired: nothing in scope is refused any more.
 - H.264's gathering of samples past a picture's edge is the core's now (`dr_frame_edge`), and H.265's too.
 
