@@ -360,7 +360,10 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   the other three agree with drishti: ffmpeg with lossless coding units (8 and 10 bits), libde265 with several slices, HM with
   fields, which it writes to its file as frames, x265 in three clips of 64x64, whose
   streams say other pictures than it made.
-  With SAO, wavefronts and no deblocking filter it waits for ever; those cases go without wavefronts.
+  With SAO, wavefronts and no deblocking filter it waits for ever; those cases go without wavefronts. The CRCs it sends of
+  pictures (`--hash 2`, D.3.20) are wrong in chroma where the picture is not whole CTBs: HM, libde265 and drishti say so
+  alike. libde265 in its turn finds right checksums of 10-bit pictures wrong. (Hashes: Python's MD5 and a port of (D-24)
+  and (D-25), `scripts/refs/h265_hash_ref.py`; HM finds the same 6,183 pictures of the suite right as drishti does.)
 
 ## VP8/VP9
 

@@ -49,7 +49,12 @@ enum H265DecoderRec {
     H265DEC_ARENA   = 96;    # a unit's working memory
     H265DEC_SCAN    = 104;   # what h265_decoder_push_annexb walks a buffer with
     H265DEC_MV      = 112;   # the pictures' motion
-    H265DEC_SIZE    = 120;
+    H265DEC_CHECK   = 120;   # 1: pictures are held to the hashes the stream has of them
+    H265DEC_CHECKED = 128;   # how many were
+    H265DEC_HASHER  = 136;   # what hashes are made with
+    H265DEC_HASH    = 144;   # the H265Hash of the picture being decoded, in place: its type H265_HASH_NONE until it
+    # comes
+    H265DEC_SIZE    = 208;
 }
 
 # A decoder, or 0 out of memory
@@ -64,6 +69,8 @@ fn h265_decoder_new(): i64 {
     store64(d + H265DEC_SH, dr_alloc_keep(2 * H265SH_SIZE));
     store64(d + H265DEC_ARENA, dr_arena_new(4096));
     store64(d + H265DEC_SCAN, dr_alloc_keep(DR_ANNEXB_SIZE));
+    store64(d + H265DEC_HASHER, h265_hash_new());
+    if (load64(d + H265DEC_HASHER) == 0) { return 0; }
     if ((load64(d + H265DEC_STORE) == 0) || (load64(d + H265DEC_ACT) == 0)) { return 0; }
     if (load64(d + H265DEC_DPB) == 0) { return 0; }
     if ((load64(d + H265DEC_SD) == 0) || (load64(d + H265DEC_SH) == 0)) { return 0; }
@@ -76,8 +83,8 @@ fn h265_decoder_new(): i64 {
 }
 # Forget the stream and begin again, as a decoder just made, with the memory it has: after an error, or to go on
 # elsewhere in the stream, with its parameter sets first and then units from an IRAP picture on. The frame size limit
-# and the highest sub-layer stay. A picture h265_decoder_output gave is no longer valid. DR_OK, or DR_ERR_BOUNDS without
-# a decoder.
+# and the highest sub-layer stay, and whether hashes are checked. A picture h265_decoder_output gave is no longer valid.
+# DR_OK, or DR_ERR_BOUNDS without a decoder.
 fn h265_decoder_reset(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     store64(d + H265DEC_ERR, DR_OK);
@@ -86,6 +93,7 @@ fn h265_decoder_reset(d): i64 {
     store64(d + H265DEC_LAST, 0);
     store64(d + H265DEC_ON, 0);
     store64(d + H265DEC_SEEN, 0);
+    store64(d + H265DEC_CHECKED, 0);
     h265_ps_store_clear(load64(d + H265DEC_STORE));
     return h265_dpb_reset(load64(d + H265DEC_DPB));
 }
@@ -106,6 +114,22 @@ fn h265_decoder_set_frame_size_limit(d, samples): i64 {
 fn h265_decoder_set_highest_tid(d, tid): i64 {
     if ((d == 0) || (tid < 0) || (tid > 6)) { return DR_ERR_BOUNDS; }
     return h265_dpb_set_highest(load64(d + H265DEC_DPB), tid);
+}
+
+# Hold every picture to the hash the stream has of it, on 1, or not, 0, the default (D.3.20: an SEI message behind the
+# picture, which an encoder writes or does not). One that is another picture is H265_ERR_PICTURE_HASH, and does not come
+# out: the decoder knows then that the stream is damaged where nothing else shows it. It costs a pass over the picture's
+# samples. From the next hash on; a reset leaves it.
+fn h265_decoder_set_check_hash(d, on): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    store64(d + H265DEC_CHECK, on != 0);
+    return DR_OK;
+}
+# How many pictures were held to a hash since the decoder was made or reset, and were the ones it is of: as many as were
+# decoded only when the stream has one for each
+fn h265_decoder_hashes_checked(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + H265DEC_CHECKED);
 }
 
 # The decoder's error, DR_OK for none. Without a decoder (h265_decoder_new gave 0) this and every call that returns a
@@ -176,7 +200,10 @@ fn h265_decoder_push(d, nal, len): i64 {
     if ((above != 0) && (type != H265_NAL_PPS_NUT)) { return DR_OK; }
     var ends = (type == H265_NAL_EOS_NUT) || (type == H265_NAL_EOB_NUT) || (type == H265_NAL_AUD_NUT);
     var set = (type == H265_NAL_VPS_NUT) || (type == H265_NAL_SPS_NUT) || (type == H265_NAL_PPS_NUT);
-    if ((ends == 0) && (set == 0) && (h265_nal_is_slice(type) == 0)) { return DR_OK; }
+    # a hash is of the picture before it, and one is enough
+    var hash = (type == H265_NAL_SUFFIX_SEI_NUT) && (load64(d + H265DEC_CHECK) != 0) && (load64(d + H265DEC_ON) != 0);
+    hash = hash && (load64(d + H265DEC_HASH + H265HASH_TYPE) == H265_HASH_NONE);
+    if ((ends == 0) && (set == 0) && (hash == 0) && (h265_nal_is_slice(type) == 0)) { return DR_OK; }
     # 8.1.3: what comes before the first IRAP picture, or that behind an end of sequence, is not decoded: nor read, for
     # its parameter sets may be from before the caller began
     var early = (load64(load64(d + H265DEC_DPB) + H265DPB_FRESH) != 0) && (h265_nal_is_irap(type) == 0);
@@ -197,7 +224,7 @@ fn h265_decoder_push(d, nal, len): i64 {
     if (e != DR_OK) { return h265_dec_fail(d, e); }
     return DR_OK;
 }
-# A parameter set, or a slice segment
+# A parameter set, a picture's hash, or a slice segment
 fn h265_dec_unit(d, nal, len, type, tid): i64 {
     var rb = 0;
     var n = 0;
@@ -210,6 +237,7 @@ fn h265_dec_unit(d, nal, len, type, tid): i64 {
     }
     if (type == H265_NAL_SPS_NUT) { return h265_ps_store_add_sps(st, rb, n); }
     if (type == H265_NAL_PPS_NUT) { return h265_ps_store_add_pps(st, rb, n); }
+    if (type == H265_NAL_SUFFIX_SEI_NUT) { return h265_sei_hash(rb, n, d + H265DEC_HASH); }
     # first_slice_segment_in_pic_flag is a segment's first bit: the picture before it is finished while its sets are
     # there
     if ((n > 0) && ((load8(rb) & 128) != 0)) {
@@ -266,6 +294,7 @@ fn h265_dec_begin(d, a, sh): i64 {
     if (e == DR_OK) { e = h265_recon_begin(load64(d + H265DEC_RC), a, f); }
     if (e != DR_OK) { return e; }
     store64(d + H265DEC_ON, 1);
+    store64(d + H265DEC_HASH + H265HASH_TYPE, H265_HASH_NONE);
     return DR_OK;
 }
 
@@ -283,6 +312,11 @@ fn h265_dec_finish(d): i64 {
     h265_deblock(rc);
     var e = h265_sao(rc);
     if (e != DR_OK) { return e; }
+    if (load64(d + H265DEC_HASH + H265HASH_TYPE) != H265_HASH_NONE) {
+        var f = load64(h265_dpb_pic(dpb, load64(dpb + H265DPB_CUR)) + H265PIC_FRAME);
+        if (h265_hash_holds(load64(d + H265DEC_HASHER), f, d + H265DEC_HASH) == 0) { return H265_ERR_PICTURE_HASH; }
+        store64(d + H265DEC_CHECKED, load64(d + H265DEC_CHECKED) + 1);
+    }
     return h265_dpb_finish(dpb, load64(sh + H265SH_OUTPUT));
 }
 

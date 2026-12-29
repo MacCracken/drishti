@@ -1,0 +1,270 @@
+# tests/h265_hash.tcyr — the hashes of H.265's pictures (src/h265_hash.cyr, D.3.20) and the decoder that holds pictures
+# to them (h265_decoder_set_check_hash; 0.10.5). Known answers from outside: Python's MD5 and a port of (D-24) and
+# (D-25) over planes that are drawn here as there (scripts/refs/h265_hash_ref.py), and streams of x265's whose hashes HM
+# finds right (tests/h265/hashed.cyr). By hand: hashes that are wrong, broken, sent twice, of no picture, or of a kind
+# no text has.
+include "src/main.cyr"
+
+var D = 0;
+var S_Buf = 0;
+var S_Len = 0;
+var U_At = 0;
+var U_Len = 0;
+var U_N = 0;
+var T_X = 91;     # the draw: x -> ( 1103515245 * x + 12345 ) mod 2^31
+var T_Hasher = 0;
+
+fn hx_nibble(c): i64 {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+fn hx_add(s: cstring): i64 {
+    var i = 0;
+    while (load8(s + i) != 0) {
+        store8(S_Buf + S_Len, (hx_nibble(load8(s + i)) << 4) | hx_nibble(load8(s + i + 1)));
+        S_Len = S_Len + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+fn units(): i64 {
+    var scan = alloc(DR_ANNEXB_SIZE);
+    dr_annexb_start(scan, S_Buf, S_Len);
+    U_N = 0;
+    while (dr_annexb_next(scan, U_At + (U_N * 8), U_Len + (U_N * 8)) == DR_OK) { U_N = U_N + 1; }
+    return U_N;
+}
+fn unit(k): i64 { return load64(U_At + (k * 8)); }
+fn type_of(k): i64 { return (load8(unit(k)) >> 1) & 63; }
+fn push(k): i64 { return h265_decoder_push(D, unit(k), load64(U_Len + (k * 8))); }
+
+# ---- a plane of w x h samples of `depth` bits, its rows 40 bytes further apart than they are long ----
+fn kat_plane(w, h, depth, md5_0, md5_1, crc, sum): i64 {
+    var stride = (w * 2) + 40;
+    var p = alloc(stride * h);
+    dr_fill(p, 0xEE, stride * h);
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            T_X = ((T_X * 1103515245) + 12345) & 0x7FFFFFFF;
+            store16(p + (y * stride) + (x * 2), (T_X >> 8) & ((1 << depth) - 1));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var made[16];   # bytes
+    h265_md5_plane(T_Hasher, p, stride, w, h, depth > 8, &made);
+    assert_eq(load64(&made), md5_0, "MD5, its first half");
+    assert_eq(load64(&made + 8), md5_1, "and its second");
+    assert_eq(h265_crc_plane(T_Hasher, p, stride, w, h, depth > 8), crc, "the CRC");
+    assert_eq(h265_checksum_plane(p, stride, w, h, depth > 8), sum, "the checksum");
+    return 0;
+}
+
+# ---- streams with a hash behind each picture ----
+# the whole stream; the first error, and how many pictures came out before it
+var R_Out = 0;
+fn played(): i64 {
+    h265_decoder_reset(D);
+    R_Out = 0;
+    var e = DR_OK;
+    var k = 0;
+    while (k < U_N) {
+        var now = push(k);
+        if (e == DR_OK) { e = now; }
+        while (h265_decoder_output(D) != 0) { R_Out = R_Out + 1; }
+        k = k + 1;
+    }
+    var end = h265_decoder_flush(D);
+    if (e == DR_OK) { e = end; }
+    while (h265_decoder_output(D) != 0) { R_Out = R_Out + 1; }
+    return e;
+}
+fn kat_hashed(type, pictures): i64 {
+    units();
+    assert_eq(h265_decoder_set_check_hash(D, 1), DR_OK, "hashes are checked");
+    assert_eq(played(), DR_OK, "every picture is its hash's");
+    assert_eq((R_Out * 100) + h265_decoder_hashes_checked(D), pictures * 101, "all come out, and were checked");
+    h265_decoder_set_check_hash(D, 0);
+    assert_eq(played(), DR_OK, "or not checked");
+    assert_eq((R_Out * 100) + h265_decoder_hashes_checked(D), pictures * 100, "none was");
+    # one bit of a hash turned, in each component's value: that picture is not it, and does not come out
+    var each = 16;
+    if (type == H265_HASH_CRC) { each = 2; }
+    if (type == H265_HASH_CHECKSUM) { each = 4; }
+    var seen = 0;
+    var k = 0;
+    while (k < U_N) {
+        if (type_of(k) == H265_NAL_SUFFIX_SEI_NUT) {
+            var at = unit(k) + 5 + (each * (seen % 3)) + (seen % each);   # the unit's header, type, size, hash_type
+            assert_eq(load8(unit(k) + 4), type, "the kind of hash");
+            store8(at, load8(at) ^ (1 << (seen * 2)));
+            h265_decoder_set_check_hash(D, 1);
+            assert_eq(played(), H265_ERR_PICTURE_HASH, "a picture that is not its hash's");
+            assert_eq(h265_decoder_hashes_checked(D), seen, "those decoded before it were");
+            assert_eq(h265_decoder_err(D), H265_ERR_PICTURE_HASH, "the error stays");
+            assert_eq(h265_decoder_refusal(D), H265_REFUSE_NONE, "and is no refusal");
+            assert_lt(R_Out, pictures, "and the picture stays where it is");
+            h265_decoder_set_check_hash(D, 0);
+            assert_eq(played(), DR_OK, "nobody asked");
+            assert_eq(R_Out, pictures, "and they all come out");
+            store8(at, load8(at) ^ (1 << (seen * 2)));
+            seen = seen + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(seen, pictures, "a hash behind each picture");
+    if (type == H265_HASH_MD5) { odd_hashes(pictures); }
+    S_Len = 0;
+    return 0;
+}
+# what may stand where a hash does
+fn odd_hashes(pictures): i64 {
+    h265_decoder_set_check_hash(D, 1);
+    var k = 0;
+    while (type_of(k) != H265_NAL_SUFFIX_SEI_NUT) { k = k + 1; }   # the first picture's
+    var sei = unit(k);
+    var len = load64(U_Len + (k * 8));
+    store8(sei + 4, 3);
+    assert_eq(played(), DR_OK, "a hash of a kind that no text has is ignored (D.3.20)");
+    assert_eq(h265_decoder_hashes_checked(D), pictures - 1, "and that picture not checked");
+    store8(sei + 4, 0);
+    store8(sei + 2, 131);
+    assert_eq(played(), DR_OK, "another message is no hash");
+    assert_eq(h265_decoder_hashes_checked(D), pictures - 1, "of anything");
+    store8(sei + 2, 132);
+    store64(U_Len + (k * 8), 12);
+    assert_eq(played(), DR_ERR_TRUNCATED, "a hash cut short is the stream's damage");
+    h265_decoder_set_check_hash(D, 0);
+    assert_eq(played(), DR_OK, "for who asks");
+    h265_decoder_set_check_hash(D, 1);
+    store64(U_Len + (k * 8), len);
+    store8(sei + 1, 0x09);
+    store8(sei, load8(sei) | 1);
+    assert_eq(played(), DR_OK, "one of another layer's picture");
+    assert_eq(h265_decoder_hashes_checked(D), pictures - 1, "is not this one's");
+    store8(sei + 1, 1);
+    store8(sei, load8(sei) & 254);
+    # two hashes of one picture: the first counts, as in HM
+    var again = alloc(len);
+    dr_copy(again, sei, len);
+    store8(again + 9, load8(again + 9) ^ 1);
+    h265_decoder_reset(D);
+    var i = 0;
+    while (i <= k) { push(i); i = i + 1; }
+    assert_eq(h265_decoder_push(D, again, len), DR_OK, "a second one, which is wrong");
+    assert_eq(push(k + 1), DR_OK, "does not count behind a right one");
+    assert_eq(h265_decoder_hashes_checked(D), 1, "the picture was checked by the first");
+    h265_decoder_reset(D);
+    i = 0;
+    while (i < k) { push(i); i = i + 1; }
+    h265_decoder_push(D, again, len);
+    push(k);
+    assert_eq(push(k + 1), H265_ERR_PICTURE_HASH, "nor a right one behind it");
+    # a hash where no picture is
+    h265_decoder_reset(D);
+    assert_eq(push(k), DR_OK, "a hash before any picture");
+    i = 0;
+    while (i < k) { push(i); i = i + 1; }
+    assert_eq(push(k + 1), DR_OK, "is none of the first");
+    assert_eq(h265_decoder_hashes_checked(D), 0, "which has none then");
+    # the choice made in mid-stream: from the next hash on
+    h265_decoder_set_check_hash(D, 0);
+    h265_decoder_reset(D);
+    i = 0;
+    while (i <= k) { push(i); i = i + 1; }
+    h265_decoder_set_check_hash(D, 1);
+    while (i < U_N) { push(i); i = i + 1; }
+    assert_eq(h265_decoder_flush(D), DR_OK, "to the end");
+    assert_eq(h265_decoder_hashes_checked(D), pictures - 1, "all but the first");
+    h265_decoder_reset(D);
+    assert_eq(h265_decoder_hashes_checked(D), 0, "a reset begins to count again");
+    assert_eq(load64(D + H265DEC_CHECK), 1, "and leaves the choice");
+    return 0;
+}
+include "tests/h265/hashed.cyr"
+
+# a frame of 9 bits in luma and 8 in chroma: each component by its own depth, to the last bit of each value
+fn test_depths(): i64 {
+    var err = 0;
+    var f = dr_frame_new(16, 8, 3, 1, 1, 8, 0, &err);
+    dr_frame_set_depths(f, 9, 8);
+    var said[64];   # bytes: an H265Hash
+    store64(&said + H265HASH_COUNT, 3);
+    var type = 0;
+    while (type < 3) {
+        store64(&said + H265HASH_TYPE, type);
+        var c = 0;
+        while (c < 3) {
+            var p = dr_frame_plane_ptr(f, c);
+            var stride = dr_frame_plane_stride(f, c) * 2;
+            var w = dr_frame_plane_width(f, c);
+            var h = dr_frame_plane_height(f, c);
+            store16(p + 6, 200 + c);
+            var at = &said + H265HASH_VALUE + (c * 16);
+            store64(at, 0);
+            store64(at + 8, 0);
+            if (type == H265_HASH_MD5) { h265_md5_plane(T_Hasher, p, stride, w, h, c == 0, at); }
+            if (type == H265_HASH_CRC) { store64(at, h265_crc_plane(T_Hasher, p, stride, w, h, c == 0)); }
+            if (type == H265_HASH_CHECKSUM) { store64(at, h265_checksum_plane(p, stride, w, h, c == 0)); }
+            c = c + 1;
+        }
+        assert_eq(h265_hash_holds(T_Hasher, f, &said), 1, "9 bits are two bytes, 8 are one");
+        c = 0;
+        while (c < 3) {
+            var one = dr_frame_plane_ptr(f, c) + 6;
+            store16(one, load16(one) ^ 1);
+            assert_eq(h265_hash_holds(T_Hasher, f, &said), 0, "one sample of a component");
+            store16(one, load16(one) ^ 1);
+            c = c + 1;
+        }
+        store64(&said + H265HASH_COUNT, 1);
+        store16(dr_frame_plane_ptr(f, 1), 77);
+        assert_eq(h265_hash_holds(T_Hasher, f, &said), 1, "a component without a hash is not asked");
+        store16(dr_frame_plane_ptr(f, 1), 0);
+        store64(&said + H265HASH_COUNT, 3);
+        type = type + 1;
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_guard(1);
+    S_Buf = alloc(65536);
+    U_At = alloc(4096);
+    U_Len = alloc(4096);
+    T_Hasher = h265_hash_new();
+    test_group("the three hashes of a plane");
+    kat_plane(4, 1, 8, 6840527097311765782, 1686903310158147132, 0x10AF, 0x0000018A);
+    kat_plane(4, 4, 8, -8202268331552913314, 8046621750529395093, 0x69C0, 0x000007E4);
+    kat_plane(8, 8, 10, -283951786042445600, -4570111764688955340, 0xA5A5, 0x00001B68);
+    kat_plane(12, 1, 8, 3082838924453030521, 3204623571078857762, 0xFA79, 0x0000060D);
+    kat_plane(28, 2, 8, 9196548865581457747, 8332488776466568858, 0x8B7C, 0x00001CFB);
+    kat_plane(60, 1, 8, 9181353547598236497, 3845566161347880477, 0xD277, 0x00001B65);
+    kat_plane(64, 1, 8, -1066018338750804737, -3711297641884724895, 0xBD30, 0x00001F8C);
+    kat_plane(28, 1, 9, 5694129172529730665, 3154314795620570688, 0x93D9, 0x00001283);
+    kat_plane(32, 1, 10, -4199066680992532233, -4614714617988662743, 0x2C0B, 0x000011EE);
+    kat_plane(64, 40, 8, 2694152471513639724, 2952864534126068156, 0x78AF, 0x0004F780);
+    kat_plane(520, 3, 10, -6514809796911343961, 9130596020144998374, 0x8EE6, 0x00060791);
+    kat_plane(4, 300, 9, 4274900958925881213, 5633093260255908411, 0xFBBB, 0x00046058);
+    kat_plane(264, 260, 8, -6529953854829509301, 6638946973449797488, 0x4447, 0x00850AAF);
+    kat_plane(300, 270, 10, -5565627862614728497, 3543130515631478334, 0x0176, 0x013A2313);
+    test_depths();
+    test_group("a decoder that checks them");
+    D = h265_decoder_new();
+    assert_eq(hashed_all(), 6, "the streams");
+    assert_eq(h265_decoder_set_check_hash(0, 1), DR_ERR_BOUNDS, "no decoder");
+    assert_eq(h265_decoder_hashes_checked(0), 0, "checks none");
+    dr_alloc_fail_at(1);
+    assert_eq(h265_hash_new(), 0, "no memory for the tables");
+    dr_alloc_fail_at(0);
+    var size = 0;
+    assert_eq(dr_alloc_guard_check(&size), 0, "nothing was written past a block");
+    var failed = assert_summary();
+    if (failed > 0) { return 1; }
+    return 0;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -63292,6 +63292,7 @@ enum H265Err {
     # that is to be another (9.3), a segment that does not follow the one before it
     H265_ERR_MISSING_CTB  = 58;   # a picture is over, and not every CTU of it came
     H265_ERR_MISSING_REF  = 59;   # a P or B slice refers to a picture that is not there
+    H265_ERR_PICTURE_HASH = 60;   # a picture is not the one its hash is of (D.3.20), where the caller has them checked
 }
 
 # ================================================================
@@ -63342,6 +63343,7 @@ fn h265_err_name(code): cstring {
     if (code == H265_ERR_BAD_DATA)     { return "H.265: slice data out of range"; }
     if (code == H265_ERR_MISSING_CTB)  { return "H.265: picture incomplete"; }
     if (code == H265_ERR_MISSING_REF)  { return "H.265: reference picture missing"; }
+    if (code == H265_ERR_PICTURE_HASH) { return "H.265: picture is not its hash's"; }
     return dr_err_name(code);
 }
 
@@ -65343,6 +65345,232 @@ fn h265_sei_hash_read(br, size, out): i64 {
     }
     store64(out + H265HASH_TYPE, type);
     return DR_OK;
+}
+
+# --- h265_hash.cyr ---
+
+# @public — drishti H.265/HEVC decoded picture hash (D.3.20; 0.10.5): the MD5, the CRC or the checksum of each component
+# of a picture as it is decoded, before cropping, against those the stream carries (src/h265_sei.cyr).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_alloc_keep), src/frame.cyr
+# (DrFrame) and src/h265_sei.cyr (H265Hash). Every symbol carries the h265_ prefix.
+#
+# WHAT IS HASHED (D-22): pictureData, a component's samples row by row, each its low byte, and behind that its high byte
+# where the component has more than 8 bits. A row has a multiple of four samples, for a picture's sides are multiples of
+# its smallest coding block's, 8 at least: so a word of four samples of 16 bits is four bytes of it, or all eight.
+#
+# Spec, ITU-T H.265 (V11) (01/2026), D.3.20; MD5 is IETF RFC 1321.
+
+enum H265HashWork {
+    H265HW_K     = 0;      # MD5's 64 constants, 32 bits each: floor( 2^32 * abs( sin( i + 1 ) ) ) (RFC 1321, 3.4)
+    H265HW_CRC   = 256;    # what the CRC's upper byte comes to eight bits later, for each of its values, 16 bits each
+    H265HW_BLOCK = 768;    # the 16 words MD5 takes at once
+    H265HW_HELD  = 832;    # how many of them there are
+    H265HW_STATE = 840;    # A, B, C, D
+    H265HW_SIZE  = 872;
+}
+
+fn h265_hash_k(h, i, a, b, c, d): i64 {
+    store32(h + H265HW_K + (i * 4), a);
+    store32(h + H265HW_K + (i * 4) + 4, b);
+    store32(h + H265HW_K + (i * 4) + 8, c);
+    store32(h + H265HW_K + (i * 4) + 12, d);
+    return 0;
+}
+# The working memory and its tables, or 0 out of memory
+fn h265_hash_new(): i64 {
+    var h = dr_alloc_keep(H265HW_SIZE);
+    if (h == 0) { return 0; }
+    h265_hash_k(h, 0, 0xD76AA478, 0xE8C7B756, 0x242070DB, 0xC1BDCEEE);
+    h265_hash_k(h, 4, 0xF57C0FAF, 0x4787C62A, 0xA8304613, 0xFD469501);
+    h265_hash_k(h, 8, 0x698098D8, 0x8B44F7AF, 0xFFFF5BB1, 0x895CD7BE);
+    h265_hash_k(h, 12, 0x6B901122, 0xFD987193, 0xA679438E, 0x49B40821);
+    h265_hash_k(h, 16, 0xF61E2562, 0xC040B340, 0x265E5A51, 0xE9B6C7AA);
+    h265_hash_k(h, 20, 0xD62F105D, 0x02441453, 0xD8A1E681, 0xE7D3FBC8);
+    h265_hash_k(h, 24, 0x21E1CDE6, 0xC33707D6, 0xF4D50D87, 0x455A14ED);
+    h265_hash_k(h, 28, 0xA9E3E905, 0xFCEFA3F8, 0x676F02D9, 0x8D2A4C8A);
+    h265_hash_k(h, 32, 0xFFFA3942, 0x8771F681, 0x6D9D6122, 0xFDE5380C);
+    h265_hash_k(h, 36, 0xA4BEEA44, 0x4BDECFA9, 0xF6BB4B60, 0xBEBFBC70);
+    h265_hash_k(h, 40, 0x289B7EC6, 0xEAA127FA, 0xD4EF3085, 0x04881D05);
+    h265_hash_k(h, 44, 0xD9D4D039, 0xE6DB99E5, 0x1FA27CF8, 0xC4AC5665);
+    h265_hash_k(h, 48, 0xF4292244, 0x432AFF97, 0xAB9423A7, 0xFC93A039);
+    h265_hash_k(h, 52, 0x655B59C3, 0x8F0CCC92, 0xFFEFF47D, 0x85845DD1);
+    h265_hash_k(h, 56, 0x6FA87E4F, 0xFE2CE6E0, 0xA3014314, 0x4E0811A1);
+    h265_hash_k(h, 60, 0xF7537E82, 0xBD3AF235, 0x2AD7D2BB, 0xEB86D391);
+    var i = 0;
+    while (i < 256) {   # (D-24) for eight bits of 0 behind the byte
+        var crc = i << 8;
+        var k = 0;
+        while (k < 8) {
+            crc = ((crc << 1) & 65535) ^ ((crc >> 15) * 0x1021);
+            k = k + 1;
+        }
+        store16(h + H265HW_CRC + (i * 2), crc);
+        i = i + 1;
+    }
+    return h;
+}
+
+# ================================================================
+# MD5 (RFC 1321)
+# ================================================================
+# The 16 words that are held, into the state (3.4)
+fn h265_md5_block(h): i64 {
+    var s = h + H265HW_STATE;
+    var a = load64(s);
+    var b = load64(s + 8);
+    var c = load64(s + 16);
+    var d = load64(s + 24);
+    var m = h + H265HW_BLOCK;
+    var i = 0;
+    while (i < 64) {
+        var f = 0;
+        var g = i;
+        var turns = 0;    # the round's four shifts, a byte each
+        if (i < 16) {
+            f = d ^ (b & (c ^ d));
+            turns = 0x16110C07;
+        } elif (i < 32) {
+            f = c ^ (d & (b ^ c));
+            g = (5 * i) + 1;
+            turns = 0x140E0905;
+        } elif (i < 48) {
+            f = b ^ c ^ d;
+            g = (3 * i) + 5;
+            turns = 0x17100B04;
+        } else {
+            f = c ^ (b | (d ^ 0xFFFFFFFF));
+            g = 7 * i;
+            turns = 0x150F0A06;
+        }
+        var t = (a + f + load32(h + H265HW_K + (i * 4)) + load32(m + ((g & 15) * 4))) & 0xFFFFFFFF;
+        var turn = (turns >> ((i & 3) * 8)) & 255;
+        a = d;
+        d = c;
+        c = b;
+        b = (b + ((t << turn) | (t >> (32 - turn)))) & 0xFFFFFFFF;
+        i = i + 1;
+    }
+    store64(s, (load64(s) + a) & 0xFFFFFFFF);
+    store64(s + 8, (load64(s + 8) + b) & 0xFFFFFFFF);
+    store64(s + 16, (load64(s + 16) + c) & 0xFFFFFFFF);
+    store64(s + 24, (load64(s + 24) + d) & 0xFFFFFFFF);
+    store64(h + H265HW_HELD, 0);
+    return 0;
+}
+fn h265_md5_word(h, w): i64 {
+    var n = load64(h + H265HW_HELD);
+    store32(h + H265HW_BLOCK + (n * 4), w);
+    store64(h + H265HW_HELD, n + 1);
+    if (n == 15) { h265_md5_block(h); }
+    return 0;
+}
+# digestVal (D-23) of the w x rows samples at p, `stride` bytes from a row to the next, as four words at out. wide: they
+# have more than 8 bits
+fn h265_md5_plane(h, p, stride, w, rows, wide, out): i64 {
+    var s = h + H265HW_STATE;
+    store64(s, 0x67452301);
+    store64(s + 8, 0xEFCDAB89);
+    store64(s + 16, 0x98BADCFE);
+    store64(s + 24, 0x10325476);
+    store64(h + H265HW_HELD, 0);
+    var y = 0;
+    while (y < rows) {
+        var x = 0;
+        while (x < (w * 2)) {
+            var v = load64(p + x);
+            if (wide != 0) {
+                h265_md5_word(h, v & 0xFFFFFFFF);
+                h265_md5_word(h, v >> 32);
+            } else {
+                h265_md5_word(h, (v & 255) | ((v >> 8) & 0xFF00) | ((v >> 16) & 0xFF0000) | ((v >> 24) & 0xFF000000));
+            }
+            x = x + 8;
+        }
+        p = p + stride;
+        y = y + 1;
+    }
+    # 3.1, 3.2: a bit of 1, bits of 0, and the length in bits
+    h265_md5_word(h, 128);
+    while (load64(h + H265HW_HELD) != 14) { h265_md5_word(h, 0); }
+    var bits = w * rows * 8 * (1 + (wide != 0));
+    h265_md5_word(h, bits & 0xFFFFFFFF);
+    h265_md5_word(h, bits >> 32);
+    var i = 0;
+    while (i < 4) {
+        store32(out + (i * 4), load64(s + (i * 8)));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# The CRC and the checksum
+# ================================================================
+# crcVal (D-24). A byte goes in below, and what leaves above comes back by the table: the sums are bit by bit without a
+# carry, so the two parts are apart.
+fn h265_crc_plane(h, p, stride, w, rows, wide): i64 {
+    var table = h + H265HW_CRC;
+    var crc = 65535;
+    var y = 0;
+    while (y < rows) {
+        var x = 0;
+        while (x < w) {
+            var v = load16(p + (x * 2));
+            crc = (((crc << 8) & 65535) | (v & 255)) ^ load16(table + ((crc >> 8) * 2));
+            if (wide != 0) { crc = (((crc << 8) & 65535) | (v >> 8)) ^ load16(table + ((crc >> 8) * 2)); }
+            x = x + 1;
+        }
+        p = p + stride;
+        y = y + 1;
+    }
+    crc = ((crc << 8) & 65535) ^ load16(table + ((crc >> 8) * 2));   # the two bytes of 0 behind the data
+    return ((crc << 8) & 65535) ^ load16(table + ((crc >> 8) * 2));
+}
+# checksumVal (D-25)
+fn h265_checksum_plane(p, stride, w, rows, wide): i64 {
+    var sum = 0;
+    var y = 0;
+    while (y < rows) {
+        var x = 0;
+        while (x < w) {
+            var mask = (x & 255) ^ (y & 255) ^ (x >> 8) ^ (y >> 8);
+            var v = load16(p + (x * 2));
+            sum = sum + ((v & 255) ^ mask);
+            if (wide != 0) { sum = sum + ((v >> 8) ^ mask); }
+            x = x + 1;
+        }
+        p = p + stride;
+        y = y + 1;
+    }
+    return sum & 0xFFFFFFFF;
+}
+
+# 1 when the picture in frame f is the one the H265Hash at `said` is of, by each component it has a hash for
+fn h265_hash_holds(h, f, said): i64 {
+    var type = load64(said + H265HASH_TYPE);
+    var c = 0;
+    while (c < load64(said + H265HASH_COUNT)) {
+        var p = dr_frame_plane_ptr(f, c);
+        var stride = dr_frame_plane_stride(f, c) * 2;
+        var w = dr_frame_plane_width(f, c);
+        var rows = dr_frame_plane_height(f, c);
+        var wide = dr_frame_plane_depth(f, c) > 8;
+        var want = said + H265HASH_VALUE + (c * 16);
+        if (type == H265_HASH_MD5) {
+            var made[16];   # bytes
+            h265_md5_plane(h, p, stride, w, rows, wide, &made);
+            if ((load64(&made) != load64(want)) || (load64(&made + 8) != load64(want + 8))) { return 0; }
+        }
+        if (type == H265_HASH_CRC) {
+            if (h265_crc_plane(h, p, stride, w, rows, wide) != load64(want)) { return 0; }
+        }
+        if (type == H265_HASH_CHECKSUM) {
+            if (h265_checksum_plane(p, stride, w, rows, wide) != load64(want)) { return 0; }
+        }
+        c = c + 1;
+    }
+    return 1;
 }
 
 # --- h265_dpb.cyr ---
@@ -70283,7 +70511,12 @@ enum H265DecoderRec {
     H265DEC_ARENA   = 96;    # a unit's working memory
     H265DEC_SCAN    = 104;   # what h265_decoder_push_annexb walks a buffer with
     H265DEC_MV      = 112;   # the pictures' motion
-    H265DEC_SIZE    = 120;
+    H265DEC_CHECK   = 120;   # 1: pictures are held to the hashes the stream has of them
+    H265DEC_CHECKED = 128;   # how many were
+    H265DEC_HASHER  = 136;   # what hashes are made with
+    H265DEC_HASH    = 144;   # the H265Hash of the picture being decoded, in place: its type H265_HASH_NONE until it
+    # comes
+    H265DEC_SIZE    = 208;
 }
 
 # A decoder, or 0 out of memory
@@ -70298,6 +70531,8 @@ fn h265_decoder_new(): i64 {
     store64(d + H265DEC_SH, dr_alloc_keep(2 * H265SH_SIZE));
     store64(d + H265DEC_ARENA, dr_arena_new(4096));
     store64(d + H265DEC_SCAN, dr_alloc_keep(DR_ANNEXB_SIZE));
+    store64(d + H265DEC_HASHER, h265_hash_new());
+    if (load64(d + H265DEC_HASHER) == 0) { return 0; }
     if ((load64(d + H265DEC_STORE) == 0) || (load64(d + H265DEC_ACT) == 0)) { return 0; }
     if (load64(d + H265DEC_DPB) == 0) { return 0; }
     if ((load64(d + H265DEC_SD) == 0) || (load64(d + H265DEC_SH) == 0)) { return 0; }
@@ -70310,8 +70545,8 @@ fn h265_decoder_new(): i64 {
 }
 # Forget the stream and begin again, as a decoder just made, with the memory it has: after an error, or to go on
 # elsewhere in the stream, with its parameter sets first and then units from an IRAP picture on. The frame size limit
-# and the highest sub-layer stay. A picture h265_decoder_output gave is no longer valid. DR_OK, or DR_ERR_BOUNDS without
-# a decoder.
+# and the highest sub-layer stay, and whether hashes are checked. A picture h265_decoder_output gave is no longer valid.
+# DR_OK, or DR_ERR_BOUNDS without a decoder.
 fn h265_decoder_reset(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     store64(d + H265DEC_ERR, DR_OK);
@@ -70320,6 +70555,7 @@ fn h265_decoder_reset(d): i64 {
     store64(d + H265DEC_LAST, 0);
     store64(d + H265DEC_ON, 0);
     store64(d + H265DEC_SEEN, 0);
+    store64(d + H265DEC_CHECKED, 0);
     h265_ps_store_clear(load64(d + H265DEC_STORE));
     return h265_dpb_reset(load64(d + H265DEC_DPB));
 }
@@ -70340,6 +70576,22 @@ fn h265_decoder_set_frame_size_limit(d, samples): i64 {
 fn h265_decoder_set_highest_tid(d, tid): i64 {
     if ((d == 0) || (tid < 0) || (tid > 6)) { return DR_ERR_BOUNDS; }
     return h265_dpb_set_highest(load64(d + H265DEC_DPB), tid);
+}
+
+# Hold every picture to the hash the stream has of it, on 1, or not, 0, the default (D.3.20: an SEI message behind the
+# picture, which an encoder writes or does not). One that is another picture is H265_ERR_PICTURE_HASH, and does not come
+# out: the decoder knows then that the stream is damaged where nothing else shows it. It costs a pass over the picture's
+# samples. From the next hash on; a reset leaves it.
+fn h265_decoder_set_check_hash(d, on): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    store64(d + H265DEC_CHECK, on != 0);
+    return DR_OK;
+}
+# How many pictures were held to a hash since the decoder was made or reset, and were the ones it is of: as many as were
+# decoded only when the stream has one for each
+fn h265_decoder_hashes_checked(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + H265DEC_CHECKED);
 }
 
 # The decoder's error, DR_OK for none. Without a decoder (h265_decoder_new gave 0) this and every call that returns a
@@ -70410,7 +70662,10 @@ fn h265_decoder_push(d, nal, len): i64 {
     if ((above != 0) && (type != H265_NAL_PPS_NUT)) { return DR_OK; }
     var ends = (type == H265_NAL_EOS_NUT) || (type == H265_NAL_EOB_NUT) || (type == H265_NAL_AUD_NUT);
     var set = (type == H265_NAL_VPS_NUT) || (type == H265_NAL_SPS_NUT) || (type == H265_NAL_PPS_NUT);
-    if ((ends == 0) && (set == 0) && (h265_nal_is_slice(type) == 0)) { return DR_OK; }
+    # a hash is of the picture before it, and one is enough
+    var hash = (type == H265_NAL_SUFFIX_SEI_NUT) && (load64(d + H265DEC_CHECK) != 0) && (load64(d + H265DEC_ON) != 0);
+    hash = hash && (load64(d + H265DEC_HASH + H265HASH_TYPE) == H265_HASH_NONE);
+    if ((ends == 0) && (set == 0) && (hash == 0) && (h265_nal_is_slice(type) == 0)) { return DR_OK; }
     # 8.1.3: what comes before the first IRAP picture, or that behind an end of sequence, is not decoded: nor read, for
     # its parameter sets may be from before the caller began
     var early = (load64(load64(d + H265DEC_DPB) + H265DPB_FRESH) != 0) && (h265_nal_is_irap(type) == 0);
@@ -70431,7 +70686,7 @@ fn h265_decoder_push(d, nal, len): i64 {
     if (e != DR_OK) { return h265_dec_fail(d, e); }
     return DR_OK;
 }
-# A parameter set, or a slice segment
+# A parameter set, a picture's hash, or a slice segment
 fn h265_dec_unit(d, nal, len, type, tid): i64 {
     var rb = 0;
     var n = 0;
@@ -70444,6 +70699,7 @@ fn h265_dec_unit(d, nal, len, type, tid): i64 {
     }
     if (type == H265_NAL_SPS_NUT) { return h265_ps_store_add_sps(st, rb, n); }
     if (type == H265_NAL_PPS_NUT) { return h265_ps_store_add_pps(st, rb, n); }
+    if (type == H265_NAL_SUFFIX_SEI_NUT) { return h265_sei_hash(rb, n, d + H265DEC_HASH); }
     # first_slice_segment_in_pic_flag is a segment's first bit: the picture before it is finished while its sets are
     # there
     if ((n > 0) && ((load8(rb) & 128) != 0)) {
@@ -70500,6 +70756,7 @@ fn h265_dec_begin(d, a, sh): i64 {
     if (e == DR_OK) { e = h265_recon_begin(load64(d + H265DEC_RC), a, f); }
     if (e != DR_OK) { return e; }
     store64(d + H265DEC_ON, 1);
+    store64(d + H265DEC_HASH + H265HASH_TYPE, H265_HASH_NONE);
     return DR_OK;
 }
 
@@ -70517,6 +70774,11 @@ fn h265_dec_finish(d): i64 {
     h265_deblock(rc);
     var e = h265_sao(rc);
     if (e != DR_OK) { return e; }
+    if (load64(d + H265DEC_HASH + H265HASH_TYPE) != H265_HASH_NONE) {
+        var f = load64(h265_dpb_pic(dpb, load64(dpb + H265DPB_CUR)) + H265PIC_FRAME);
+        if (h265_hash_holds(load64(d + H265DEC_HASHER), f, d + H265DEC_HASH) == 0) { return H265_ERR_PICTURE_HASH; }
+        store64(d + H265DEC_CHECKED, load64(d + H265DEC_CHECKED) + 1);
+    }
     return h265_dpb_finish(dpb, load64(sh + H265SH_OUTPUT));
 }
 

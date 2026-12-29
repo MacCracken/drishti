@@ -925,20 +925,25 @@ def gate_h265_decode(at):
     ones in another order: when it is HM's file."""
     g = load('conformance-h265.py')
     ref = g.load('h265_out_ref', 'scripts', 'refs', 'h265_out_ref.py')
-    g.WORK, g.PROG_DECODE, g.HM_PLAIN = at, os.path.join(at, 'driver'), os.path.join(at, 'hm')
+    g.WORK, g.PROG_DECODE, g.HM_PLAIN, g.HM_KEPT = at, os.path.join(at, 'driver'), os.path.join(at, 'hm'), os.path.join(at, 'kept')
     md5 = hashlib.md5(b'pictures').hexdigest()
 
-    def told(says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0):
-        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\necho SUMMARY pictures=3 error=%d refusal=%s\nexit %d' % (says, error, refusal, code)),
-                           (g.HM_PLAIN, 'printf %s > "$6"\nexit %d' % (hm, hm_code))):
+    def told(says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0, held=2, right=2, late=''):
+        """held: how many pictures the driver holds to a hash when it is asked; right: how many HM does; late: what else it does then"""
+        asked = 'n=0; e=%d\n[ -e build/h265-check ] && { n=%d; %s\n}\n' % (error, held, late or ':')
+        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\n%secho SUMMARY pictures=3 error=$e refusal=%s hashes=$n\nexit %d' % (says, asked, refusal, code)),
+                           (g.HM_PLAIN, '[ "$6" ] && printf %s > "$6"\necho "%s[MD5:12,34,56,(***ERROR***)]"\nexit %d' % (hm, '[MD5:12,34,56,(OK)]' * right, hm_code))):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)
             os.chmod(name, 0o755)
         v = g.Orders(0) if sec == 'order' else g.Vector('v\t0\tv.bit\t%s\t9\t1' % md5)
         v.stream = lambda: (b'x', None)
         return g.case(v, sec)[2:]
-    expect(told() == ('MATCHED', '3 pictures, the published MD5'), 'the sound reading: %s' % (told(),))
+    expect(told() == ('MATCHED', '3 pictures, the published MD5, 2 held to a hash'), 'the sound reading: %s' % (told(),))
+    expect(told(held=0, right=0)[0] == 'MATCHED', 'a stream without hashes')
     for what, args, says in (
+            ('a hash that is not checked', dict(held=1), '[1] checked, HM finds 2 right'), ('one too many', dict(held=3), '[3] checked'),
+            ('a picture that its hash says is another', dict(late='e=60'), "60, 'none'"), ('other pictures then', dict(late='printf other > build/h265-out.yuv'), 'with hashes'),
             ('another picture', dict(says='others'), 'published'),
             ('an error', dict(error=57), 'error 57'),
             ('a refusal', dict(error=7, refusal='bit-depth'), 'refusal bit-depth'),
@@ -975,7 +980,7 @@ def gate_h265_layers(at):
     unit = lambda t, tid: b'\0\0\1' + bytes([t << 1, tid + 1, 0x80])
 
     def told(asks='[ -e build/h265-highest ] && t=$(cat build/h265-highest)', hm='t=$8', error=0, layers=3, highest=1, tids=(0, 2, 1), code=0):
-        for name, body in ((g.PROG_DECODE, 't=2\n%s\nprintf %%s$t p > build/h265-out.yuv\necho SUMMARY pictures=$((t+1)) error=%d refusal=none' % (asks, error)),
+        for name, body in ((g.PROG_DECODE, 't=2\n%s\nprintf %%s$t p > build/h265-out.yuv\necho SUMMARY pictures=$((t+1)) error=%d refusal=none hashes=0' % (asks, error)),
                            (g.HM_PLAIN, 't=2\n%s\nprintf %%s$t p > "$6"\nexit %d' % (hm, code))):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)
