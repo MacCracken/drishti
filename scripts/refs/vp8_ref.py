@@ -107,6 +107,10 @@ class Reader:
         self.at += 1
         return self.data[self.at - 1] if self.at <= len(self.data) else 0
 
+    def past(self):
+        """whether a bit from behind the data has come in: more shifts than VP9's BoolMaxBits (its 9.2.1), 8 * sz - 8"""
+        return 8 * (self.at - 2) + self.count > 8 * len(self.data) - 8
+
     def bool(self, p, name=None):
         split = 1 + (((self.range - 1) * p) >> 8)
         bit = int(self.value >= split << 8)
@@ -638,6 +642,63 @@ def read(data, s=None):
                 p += size
             return out
         yield [total(b.said, b.who) for b in s.frame(key, size, Reader(f[at:first], 0), tokens)]
+
+
+def outcomes(data, tables):
+    """of each frame of an IVF file of damaged ones what a decoder is to do that conceals nothing: 'decoded', 'passed' for one with no
+    key frame before it, or 'refused', and then the ones up to the next key frame are passed"""
+    s, on = Stream(tables), False
+    for f in ivf_frames(data):
+        tag = int.from_bytes(f[:3], 'little')
+        key, size, at, s.version = not tag & 1, None, 3, tag >> 1 & 7
+        first = (10 if key else 3) + (tag >> 5)
+        good = len(f) >= 3 and s.version < 4 and first <= len(f)
+        if key and good:
+            size, at = tuple(int.from_bytes(f[i:i + 2], 'little') & 0x3fff for i in (6, 8)), 10
+            good = f[3:6] == b'\x9d\x01\x2a' and min(size) > 0
+        if good and not key and not on:
+            yield 'passed'
+            continue
+        if good:
+            lies = []
+
+            def tokens(n):
+                p, out = first + 3 * (n - 1), []
+                for i in range(n):
+                    size = int.from_bytes(f[first + 3 * i:first + 3 * i + 3], 'little') if i < n - 1 else len(f) - p
+                    if size <= 0 or p + size > len(f):
+                        lies.append(i)
+                    out.append(Reader(f[p:p + max(size, 0)], i + 1))
+                    p += size
+                return out
+            good = not any(b.past() for b in s.frame(key, size, Reader(f[at:first], 0), tokens)) and not lies and 3 not in (s.copy_gf, s.copy_arf)
+        on = good
+        yield 'decoded' if good else 'refused'
+
+
+def damaged(data, others, r):
+    """a file with one to three of its frames damaged, or gone, or another file's in its place; small pictures stay small"""
+    fs = list(map(bytearray, ivf_frames(data)))
+    for _ in range(r.randint(1, 3)):
+        f, how = r.choice(fs), r.choice(('bit', 'bit', 'bit', 'start', 'start', 'cut', 'gone', 'again', 'other', 'byte'))
+        if how in ('bit', 'start'):
+            i = r.randrange(8 * min(len(f), 14 if how == 'start' else len(f)))
+            f[i >> 3] ^= 1 << (i & 7)
+        elif how == 'byte':
+            f[r.randrange(len(f))] = r.choice((0, 1, 127, 128, 255))
+        elif how == 'cut':
+            del f[r.randrange(1, len(f) + 1):]
+        elif how == 'gone' and len(fs) > 1:
+            fs.remove(f)
+        elif how == 'again':
+            fs.insert(fs.index(f), bytearray(f))
+        elif how == 'other':
+            fs[fs.index(f)] = bytearray(r.choice(list(ivf_frames(r.choice(others)))))
+    for f in fs:   # (a picture of 16383 lines is `large`'s, and slow here)
+        if len(f) > 9 and not f[0] & 1:
+            f[7] &= 0xc0
+            f[9] &= 0xc0
+    return ivf(fs, int.from_bytes(data[12:14], 'little'), int.from_bytes(data[14:16], 'little'))
 
 
 # ---------------------------------------------------------------- streams drawn at random

@@ -1,9 +1,9 @@
 # tests/docs.tcyr — what the documents tell a caller to do, done (0.9.8).
 #
-# Two pages hold code a consumer copies: docs/guides/getting-started.md (its walkthroughs) and docs/api.md (the five
-# loops that decode and encode AV1 and H.264, and decode H.265). Code in a page is compiled by nobody: the guide's H.264
-# walkthrough left the NAL unit's header byte in the SPS it parsed, and a caller who followed it got a wrong size and no
-# error.
+# Two pages hold code a consumer copies: docs/guides/getting-started.md (its walkthroughs) and docs/api.md (the six
+# loops that decode and encode AV1 and H.264, and decode H.265 and VP8). Code in a page is compiled by nobody: the
+# guide's H.264 walkthrough left the NAL unit's header byte in the SPS it parsed, and a caller who followed it got a
+# wrong size and no error.
 #   * THE CODE IS THE PAGE'S. Every ```cyrius block of the two pages stands in this file, line for line, blanks at the
 #     start of a line aside: test_blocks reads both and compares. A block changed in one place only is red here, and so
 #     is a new one that this file does not hold.
@@ -188,6 +188,18 @@ fn doc_h265_decode(buf, len): i64 {
     while (last != 0) { consume(last); last = h265_decoder_output(dec); }
     return rc;
 }
+fn doc_vp8_decode(file, file_len): i64 {
+    var err = 0;
+    var dec = vp8_decoder_new();
+    var r = dr_ivf_reader_init(file, file_len, &err);  # 0: no IVF file, or a header that lies; err says why
+    var frame = 0; var frame_len = 0; var pts = 0;
+    while ((r != 0) && (dr_ivf_next_frame(r, &frame, &frame_len, &pts) == DR_OK)) {
+        var pic = vp8_decoder_decode(dec, frame, frame_len, &err);
+        if (vp8_decoder_err(dec) != DR_OK) { break; }  # refused: the error stays until vp8_decoder_reset
+        if (pic != 0) { consume(pic); }                # 0 with DR_OK: this frame shows no picture
+    }
+    return vp8_decoder_err(dec);
+}
 fn doc_h264_encode(pictures: *i64, count): i64 {
     var err = 0;
     var enc = h264_encoder_new(26, H264ENC_DECIDE_ALL, &err);     # QP 26, every decision
@@ -266,7 +278,7 @@ fn test_blocks() {
     Doc_SrcN = doc_squeeze(raw, file_read_all("tests/docs.tcyr", raw, DOC_FILE), Doc_Src);
     assert_gt(Doc_SrcN, 10000, "this file read");
     assert_eq(doc_blocks("docs/guides/getting-started.md"), 3, "the guide's walkthroughs");
-    assert_eq(doc_blocks("docs/api.md"), 5, "the api's five loops");
+    assert_eq(doc_blocks("docs/api.md"), 6, "the api's six loops");
     assert_eq(Doc_Missing, 0, "every block of the pages is the code this file runs");
     return 0;
 }
@@ -606,6 +618,10 @@ fn test_api_loops() {
     assert_eq(Doc_D, 625154512, "as HM makes them");
     # three pictures of it that no decode can begin with: what a flush alone says, the loop says
     assert_eq(doc_h265_decode(f + 84, 40), H265_ERR_NO_IRAP, "a stream without an IRAP picture, by the loop");
+    f = doc_read("tests/vp8/seeds/altref.ivf", &n);
+    doc_start();
+    assert_eq(doc_vp8_decode(f, n), DR_OK, "the VP8 decoding loop, to the end of the file");
+    assert((Doc_Pics == 24) && (Doc_D == 1071933743), "24 pictures of 25 frames, as libvpx and ffmpeg make them");
     # each encoding loop, and what it wrote through the decoding one: the reconstructions the encoder returns
     var pics = doc_pictures(3, 32, 16);
     Doc_Ivf = dr_ivf_writer_init(DR_FOURCC_AV01, 32, 16, 1, 30);
@@ -652,6 +668,7 @@ var Doc_Ranges = 0;
 var Doc_H264 = 0;     # one decoder of each, reset between streams
 var Doc_Av1 = 0;
 var Doc_H265 = 0;
+var Doc_Vp8 = 0;
 fn doc_range(at, len): i64 {
     store64(Doc_At + (Doc_Ranges * 8), at);
     store64(Doc_Len + (Doc_Ranges * 8), len);
@@ -743,9 +760,26 @@ fn doc_run_h265(f, n, find, check): i64 {
     while (last != 0) { consume(last); last = h265_decoder_output(Doc_H265); }
     return rc;
 }
-# of: 0 H.264, 1 AV1, 2 H.265, 3 H.265 with its hashes checked
+# VP8's: what is noted is all of a frame behind its tag, and behind a key frame's start code and size
+fn doc_run_vp8(f, n, find): i64 {
+    vp8_decoder_reset(Doc_Vp8);
+    doc_start();
+    var e = 0;
+    var r = dr_ivf_reader_init(f, n, &e);
+    var frame = 0; var len = 0; var pts = 0;
+    while (dr_ivf_next_frame(r, &frame, &len, &pts) == DR_OK) {
+        var head = 3 + (7 * (1 - (load8(frame) & 1)));
+        if (find) { doc_range(frame + head - f, len - head); }
+        var pic = vp8_decoder_decode(Doc_Vp8, frame, len, &e);
+        if (e != DR_OK) { return e; }
+        if (pic != 0) { consume(pic); }
+    }
+    return DR_OK;
+}
+# of: 0 H.264, 1 AV1, 2 H.265, 3 H.265 with its hashes checked, 4 VP8
 fn doc_run(of, f, n, find): i64 {
     if (of == 1) { return doc_run_av1(f, n, find); }
+    if (of == 4) { return doc_run_vp8(f, n, find); }
     if (of > 1) { return doc_run_h265(f, n, find, of - 2); }
     return doc_run_h264(f, n, find);
 }
@@ -950,6 +984,7 @@ fn test_damage() {
     doc_flips(0, "tests/h264/seeds/cabac-p-weighted.264", 0, 7384, 7311, 48, 25);
     doc_flips(2, "tests/h265/seeds/p-refs-amp.265", 0, 11560, 11476, 62, 22);
     doc_flips(3, "tests/h265/seeds/p-refs-amp.265", 0, 11560, 11538, 0, 22);
+    doc_flips(4, "tests/vp8/seeds/golden.ivf", 4000, 39024, 1187, 2789, 24);
     doc_flips(1, "tests/repro/inter-6frame.ivf", 400, 10344, 399, 1, 0);
     doc_flips(1, "tests/repro/srmin-24x24.ivf", 400, 16008, 399, 1, 0);
     return 0;
@@ -1177,6 +1212,7 @@ fn main() {
     Doc_H264 = h264_decoder_new();
     Doc_Av1 = av1_decoder_new(0);
     Doc_H265 = h265_decoder_new();
+    Doc_Vp8 = vp8_decoder_new();
     test_group("the pages' code is this file's");
     test_blocks();
     test_blocks_not_cyrius();

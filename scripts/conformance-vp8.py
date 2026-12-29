@@ -13,10 +13,12 @@ SECTIONS:
            one libvpx reads there, and so is every frame, whole macroblocks of it, those that are not shown too, and the golden, the
            altref and the last picture behind it.
   random   2,000 streams of small pictures, fifty a case, drawn by a port of the RFC's decoding process (scripts/refs/vp8_ref.py) for what
-           the 62 do not have: the port says which bools it wrote, and drishti and libvpx read those; the pictures are libvpx's as above and
-           ffmpeg's. Where one of these two is known to read something otherwise than the RFC's own decoder (`said` in the port says what
+           the 62 do not have: the port says which bools it wrote, and drishti and libvpx read those; the pictures are libvpx's, as in `bools`,
+           and ffmpeg's. Where one of these two is known to read something otherwise than the RFC's own decoder (`said` in the port says what
            and why) the other alone judges. One case more counts what the port saw happen in all of them, and how many nobody judges: no
            more and no less than when the figures were written down.
+  damaged  the 14 streams of tests/vp8/seeds, each 60 times with bits turned and frames cut, lost or exchanged: the port says which
+           frames are to be refused, and drishti refuses those and no other; what it decodes, put together again, is judged as in `random`.
   large    the same of 12 streams whose pictures are up to 16,383 samples wide or high, two a case.
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): each ends MATCHED, REGRESSED or SKIPPED, and one that could not be judged is
@@ -27,7 +29,7 @@ a stream, no ffmpeg, no libvpx, no text of the RFC). VP8_CONF_ALLOW_SKIP=1 accep
 
 ENVIRONMENT:
   VP8_CONF_ONLY      a regex: run only the cases whose name matches
-  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,large (default all)
+  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large (default all)
   VP8_CONF_JOBS      parallel cases (default: the CPU count)
   VP8_CONF_KEEP=1    keep the work directories (build/vp8-conformance/)
 """
@@ -35,6 +37,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -58,13 +61,15 @@ lib = load('conflib', 'scripts', 'conflib.py')
 ref = load('vp8_ref', 'scripts', 'refs', 'vp8_ref.py')
 vpx = load('vpx_ref', 'scripts', 'refs', 'vpx_ref.py')
 WORK = os.path.join(ROOT, 'build', 'vp8-conformance')
+SEEDS_AT = os.path.join(ROOT, 'tests', 'vp8', 'seeds')
 VDIR = os.path.join(ROOT, 'build', 'vpx-vectors')
 PROG = os.path.join(ROOT, 'build', 'drishti-vp8-conformance')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'large': 6}
+CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6}
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
+HURT = 60        # damaged streams a case
 THINGS = 562     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
 NOBODY = 121     # and how many of them both judges are known to read otherwise
 TIMEOUT = 300    # seconds a program may take over one stream
@@ -198,6 +203,72 @@ def bools_case(v, wd):
     return True, '%d frames, %d bools' % (sum(x.startswith('F ') for x in theirs), n)
 
 
+def judged(wd, stream, alone, said, asked):
+    """None when each of the two judges that is not in `alone` makes of the stream what drishti's driver `said`, or what differs"""
+    at = os.path.join(wd, 'judged.ivf')
+    with open(at, 'wb') as f:
+        f.write(stream)
+    lines, sums, _ = said
+    theirs = traced(wd, at)
+    if 'libvpx' in alone:   # (its pictures are others, and the bools the same)
+        lines, theirs = ([x for x in y or () if x.startswith('b ')] for y in (lines, theirs))
+    else:
+        asked['libvpx'] += 1
+    bad = 'it does not decode' if theirs is None else first_difference(lines, theirs)
+    if bad:
+        return 'libvpx, %s' % bad
+    if 'ffmpeg' not in alone:
+        asked['ffmpeg'] += 1
+        theirs = by_ffmpeg(at)
+        if theirs != sums:
+            return 'ffmpeg has %d pictures, drishti %d, the first other one %s' % (
+                len(theirs), len(sums), [i for i, (a, b) in enumerate(zip(sums, theirs)) if a != b][:1])
+    return None
+
+
+def damaged_case(v, wd):
+    tables, asked, did = ref.Tables(), {'libvpx': 0, 'ffmpeg': 0}, dict.fromkeys(('decoded', 'passed', 'refused'), 0)
+    others = []
+    for name in sorted(os.listdir(SEEDS_AT)):
+        if name.endswith('.ivf'):
+            with open(os.path.join(SEEDS_AT, name), 'rb') as f:
+                others.append(f.read())
+    with open(os.path.join(SEEDS_AT, v.name + '.ivf'), 'rb') as f:
+        whole = f.read()
+    for k in range(HURT):
+        stream = ref.damaged(whole, others, random.Random('%s %d' % (v.name, k)))
+        got, why = driven(PROG_BOOLS, wd, stream)
+        if got is None:
+            return 'mutant %d: %s' % (k, why)
+        want = list(ref.outcomes(stream, tables))
+        said = [{'F': 'decoded', 'E': 'passed' if x.endswith(' 71') else 'refused'}[x[0]] for x in got[0] if x[0] in 'FE']
+        if said != want:
+            return 'mutant %d: its frames are %s and not %s' % (k, said, want)
+        for x in want:
+            did[x] += 1
+        good = [f for f, x in zip(ref.ivf_frames(stream), want) if x == 'decoded']
+        if not good:
+            continue
+        clean, s, alone = ref.ivf(good, 64, 64), ref.Stream(tables), set()
+        wrote = []
+        for f, b in zip(good, ref.read(clean, s)):
+            wrote += b
+            alone |= ref.said(s, not f[0] & 1)
+        said, why = driven(PROG_BOOLS, wd, clean)
+        bad = why or first_difference([x for x in said[0] if x.startswith('b ')], wrote)
+        if bad:
+            return 'mutant %d: drishti and the port, %s' % (k, bad)
+        if [x for x in got[0] if x[0] in 'bp'] != [x for x in said[0] if x[0] in 'bp']:
+            return 'mutant %d: other frames than without those it refuses' % k
+        bad = judged(wd, clean, alone, said, asked)
+        if bad:
+            return 'mutant %d: %s' % (k, bad)
+    if not all(did.values()) or not all(asked.values()):
+        return 'not every kind of frame was there: %s, %s' % (did, asked)
+    return True, '%d frames decoded, %d refused, %d passed over; of %d streams libvpx judged %d and ffmpeg %d' % (
+        did['decoded'], did['refused'], did['passed'], HURT, asked['libvpx'], asked['ffmpeg'])
+
+
 def random_case(v, wd):
     tables, frames, asked = ref.Tables(), 0, {'libvpx': 0, 'ffmpeg': 0}
     seen, nobody, sums_ = set(), 0, set()
@@ -206,33 +277,16 @@ def random_case(v, wd):
         seen |= saw
         nobody += len(alone) == 2
         sums_.add(hashlib.sha256(stream).hexdigest())
-        at = os.path.join(wd, 'drawn.ivf')
-        with open(at, 'wb') as f:
-            f.write(stream)
         got, why = driven(PROG_BOOLS, wd, stream)
         if got is None:
             return 'seed %d: %s' % (seed, why)
-        lines, sums, _ = got
-        wrote = [x for frame in wrote for x in frame]
-        theirs = traced(wd, at)
-        if theirs is None:
-            return 'seed %d: libvpx does not decode it' % seed
-        for who, said in (('drishti', lines), ('libvpx', theirs)):
-            bad = first_difference([x for x in said if x.startswith('b ')], wrote)
-            if bad:
-                return 'seed %d: %s and the port, %s' % (seed, who, bad)
-        if 'libvpx' not in alone:
-            asked['libvpx'] += 1
-            bad = first_difference(lines, theirs)
-            if bad:
-                return 'seed %d: libvpx, %s' % (seed, bad)
-        if 'ffmpeg' not in alone:
-            asked['ffmpeg'] += 1
-            theirs = by_ffmpeg(at)
-            if theirs != sums:
-                return 'seed %d: ffmpeg has %d pictures, drishti %d, the first other one %s' % (
-                    seed, len(theirs), len(sums), [i for i, (a, b) in enumerate(zip(sums, theirs)) if a != b][:1])
-        frames += sum(x.startswith('F ') for x in lines)
+        bad = first_difference([x for x in got[0] if x.startswith('b ')], [x for frame in wrote for x in frame])
+        if bad:
+            return 'seed %d: drishti and the port, %s' % (seed, bad)
+        bad = judged(wd, stream, alone, got, asked)
+        if bad:
+            return 'seed %d: %s' % (seed, bad)
+        frames += sum(x.startswith('F ') for x in got[0])
     with open(os.path.join(WORK, 'had-' + v.name), 'w') as f:   # (for `variety`)
         json.dump([sorted(map(repr, seen)), nobody, sorted(sums_)], f)
     return True, '%d frames of %d streams, judged by libvpx %d and by ffmpeg %d' % (frames, len(v.seeds), asked['libvpx'], asked['ffmpeg'])
@@ -263,8 +317,8 @@ def tables_case(v, wd):
     return True, '%d lines' % len(want.splitlines())
 
 
-RUN = {'tables': tables_case, 'decode': decode_case, 'bools': bools_case, 'random': random_case, 'large': random_case}
-NEED = {'bools': ('libvpx',), 'random': ('libvpx', 'ffmpeg', 'rfc'), 'large': ('libvpx', 'ffmpeg', 'rfc'), 'tables': ('rfc',), 'decode': ()}
+RUN = {'tables': tables_case, 'decode': decode_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case}
+NEED = {'bools': ('libvpx',), 'damaged': ('libvpx', 'ffmpeg', 'rfc'), 'random': ('libvpx', 'ffmpeg', 'rfc'), 'large': ('libvpx', 'ffmpeg', 'rfc'), 'tables': ('rfc',), 'decode': ()}
 
 
 def case(v, sec):
@@ -306,7 +360,7 @@ def main():
         return 1
     draws = [Seeds('random', k, SEEDS) for k in range(CASES['random'] - 1)]
     of = {'tables': [Whole('rfc6386')], 'decode': manifest(), 'bools': manifest(),
-          'random': draws,
+          'random': draws, 'damaged': [Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [Seeds('large', k, LARGE) for k in range(CASES['large'])]}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
     for v in draws:

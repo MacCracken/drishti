@@ -367,14 +367,39 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 
 ## VP8/VP9
 
-- **RFC 6386 — "VP8 Data Format and Decoding Guide"** — authoritative
-  for VP8, and code-as-spec (it carries the reference implementation).
-  Sections used at 0.7.0: 7.1 (range-subdivision theory), 7.3
-  (bool_decoder / bool_encoder / read_literal / flush_bool_encoder /
-  add_one_to_output — ported verbatim, then bounds-hardened), 9.1
-  (uncompressed data chunk: frame tag, start code, dimensions; the
-  version table, 0-3 defined, "Other: Reserved for future use"), 9.x sign-magnitude coding
-  of signed header fields (e.g. 9.6 delta_q).
+- **RFC 6386, "VP8 Data Format and Decoding Guide"** (November 2011) — authoritative for VP8: prose, and the source of a decoder
+  (dixie, section 20), of which the RFC says that the source is to be considered correct where the two differ. Kept in the
+  gitignored `build/vpx-spec/` as text, from https://www.rfc-editor.org/rfc/rfc6386.txt, pinned by `scripts/refs/vp8_ref.py`,
+  which reads its tables out of it. Read: all of it but the encoder's advice; 7 (the bool coder, both ways), 9 and 19 (headers), 8, 11, 16, 17 (modes,
+  vectors), 13 (coefficients), 14 (dequantization, transforms), 12 and 18 (prediction), 15 (the loop filter), and 20 for
+  what the prose leaves open:
+  - `segment_feature_mode` 1 is absolute (19.2; the prose of 9.3 has it the other way round);
+  - a delta of the loop filter whose flag is 0 stays what it was (9.4: the flag says whether the value is updated; dixie sets
+    it to 0, libvpx and ffmpeg keep it);
+  - the segment's quantizer index and the deltas of 9.6 are added up and then cut to 0..127, once; the filter's level is cut to 0..63
+    behind the segment's part and again behind the deltas;
+  - a segment map stays until another is sent, and a key frame that sends none begins with zeros;
+  - where golden is to become altref and altref golden, altref changes first;
+  - the transforms' numbers are 16 bits wide and wrap.
+- **libvpx 1.17.0** (BSD, https://chromium.googlesource.com/webm/libvpx) — the arc's judge, built from a pinned commit in the gitignored
+  `ref/` by `scripts/refs/vpx_ref.py`: once without SIMD, with its encoder, and once with a trace of every bool with its
+  probability, and of every frame's pictures whole. Nothing of it is in this repository. Its test streams (62 of VP8,
+  `tests/vp8/vectors.tsv`) have an MD5 for every picture. Where it is no judge: it cuts a segment's quantizer index to
+  0..127 before it adds the deltas of 9.6; in version 3 it leaves chroma as it was where a vector, rounded, points just outside its
+  border, so that samples of an older picture stay. It reads zeros behind the end of a partition, shows the picture and
+  calls it corrupted: drishti refuses it. A frame of no bytes is an
+  invalid parameter to it; ffmpeg passes it over, and so does drishti.
+- **ffmpeg** (n9.1, its own decoder, `libavcodec/vp8.c`) — a second judge, independent of libvpx. Where it is none: it cuts the filter's
+  level once, behind all the deltas; it keeps the segment map over a key frame, and loses it with a frame that has no
+  segments; it exchanges golden and altref; its SIMD transforms do not wrap. (Its command line, not its decoder,
+  converts the samples' range when a key frame changes `clamping_type`: ask it for the decoder's pictures with one
+  such value a file.) In each of these libvpx and the RFC's decoder agree, and in libvpx's two ffmpeg and the RFC's: no stream needs
+  drishti's word alone but one that has both kinds (`said` in `scripts/refs/vp8_ref.py`; the gate counts them, 121 of 2,000 random streams).
+- Read of libvpx beside its results: `vp8/decoder/dboolhuff.h` (`vp8dx_decode_bool`, `vp8dx_bool_error`: the end of the
+  buffer), `vp8/encoder/boolhuff.c` (carries), `vp8/vp8_dx_iface.c` (`vp8_peek_si_internal`: a dimension of 0 is a
+  corrupt frame), `vp8/decoder/decodeframe.c` (partitions that are empty or not all there), `vp8/common/alloccommon.c`
+  (`vp8_setup_version`: versions 4-7 decoded as 0; ffmpeg warns and decodes them bilinear; drishti refuses them, for 9.1 gives
+  them no meaning).
 - **"VP9 Bitstream & Decoding Process Specification"** v0.7
   (Grange / de Rivaz / Hunt, Google) — authoritative for VP9. Sections
   used: 6.2 uncompressed_header(), 6.2.1 frame_sync_code(), 6.2.2
@@ -383,24 +408,10 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   conformance rule (never 4:2:0 when profile_low_bit is 1), 9.2 bool
   decoding (the same arithmetic as VP8's — one implementation serves
   both; 9.2.1 / 9.2.2's BoolMaxBits sets the end of the buffer, 0.8.12).
-- **libvpx** — `vp8/decoder/dboolhuff.h` (`vp8dx_decode_bool`),
-  `vp8/encoder/boolhuff.c` (`vp8_encode_bool`),
-  `vp9/decoder/vp9_decodeframe.c` (`read_uncompressed_header`,
-  `read_bitdepth_colorspace_sampling`) — cross-check for the coder
-  arithmetic, carry propagation, and the VP9 header rejection set
-  ("4:4:4 color not supported in profile 0 or 2", "4:2:0 color not
-  supported in profile 1 or 3"); `vpx_dsp/bitreader.h`
-  (`vpx_reader_has_error`) and `vp8/decoder/dboolhuff.h`
-  (`vp8dx_bool_error`) for the end of the buffer; `vp8/vp8_dx_iface.c`
-  (`vp8_peek_si_internal`: zero dimensions are a corrupt frame),
-  `vp8/decoder/decodeframe.c` ("Corrupt partition 0 length"),
-  `vp8/common/alloccommon.c` (`vp8_setup_version`: versions 4-7 decoded
-  as 0; drishti refuses them), `vp9/encoder/vp9_encoder.c`
-  (`vp9_level_defs`: 16832 per side at levels 6-6.2; drishti caps at
-  16384). The library this family replaces.
-- **ffmpeg** — `libavcodec/vp8.c` / `vp9.c` header parsers — second
-  cross-check of field order and the profile bit split (vp8.c warns
-  "Unknown profile" on versions 4+ and decodes them bilinear; vp9.c
-  "YUV 4:2:0 not supported in profile %d"). `tests/families/fuzz.cyr` (0.8.12)
-  seeds its fuzzing with headers of streams ffmpeg encodes from testsrc2
+- **libvpx**, of VP9 so far (0.7.0): `vp9/decoder/vp9_decodeframe.c` (`read_uncompressed_header`,
+  `read_bitdepth_colorspace_sampling`: the header rejection set, "4:4:4 color not supported in profile 0 or 2", "4:2:0
+  color not supported in profile 1 or 3"), `vpx_dsp/bitreader.h` (`vpx_reader_has_error`), `vp9/encoder/vp9_encoder.c`
+  (`vp9_level_defs`: 16832 per side at levels 6-6.2; drishti caps at 16384).
+- **ffmpeg**, of VP9 so far: `libavcodec/vp9.c` ("YUV 4:2:0 not supported in profile %d"), field order and the profile's
+  bit split. `tests/families/fuzz.cyr` (0.8.12) seeds its fuzzing with headers of streams ffmpeg encodes from testsrc2
   through libx264, libx265, libvpx and libvpx-vp9, copied in as hex.
