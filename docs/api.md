@@ -295,7 +295,7 @@ while (last != 0) { consume(last); last = h264_decoder_output(dec); }
 | `h264_decoder_new()` | a streaming decoder, or 0 when memory runs out |
 | `h264_decoder_push_annexb(dec, buf, len, &used)` | the NAL units of an Annex B buffer in order, until one leaves a picture ready or the buffer ends: `used` is how far it came, always a whole unit. A buffer ends on a unit's end: a unit cut in two is two damaged ones. Of input that arrives in pieces push what stands before the last start code, and keep the rest ([the guide's `feed`](guides/getting-started.md#walkthrough-h264-that-arrives-in-pieces)) |
 | `h264_decoder_push(dec, nal, len)` | one NAL unit, its header byte first, no start code, emulation prevention bytes still in (an MP4 sample's units, their length fields taken off; its parameter sets pushed first the same way) |
-| `h264_decoder_output(dec)` | the next picture in output order, cropped, or 0. Valid until the next `h264_decoder_output`, push, flush or reset |
+| `h264_decoder_output(dec)` | the next picture in output order, cropped, or 0. Valid until the next `h264_decoder_output`, push, flush or reset. Not to be written to: later pictures may be predicted from it |
 | `h264_decoder_output_poc(dec)` | its picture order count |
 | `h264_decoder_flush(dec)` | the stream ends here: the last picture is finished and every waiting one is ready. After it a new stream may be pushed |
 | `h264_decoder_reset(dec)` | a decoder as new, for a seek or after an error, keeping its memory and its size limit. It forgets the parameter sets too: see Where a decode starts |
@@ -457,12 +457,12 @@ while (last != 0) { consume(last); last = h265_decoder_output(dec); }
 |---|---|
 | `h265_decoder_new()` | a streaming decoder, or 0 when memory runs out |
 | `h265_decoder_push_annexb(dec, buf, len, &used)`, `h265_decoder_push(dec, nal, len)` | the units of a byte stream until one leaves a picture ready, or one unit, its two header bytes first: as H.264's. A picture is over, and may be output, when the next one's first slice segment comes, an access unit delimiter, an end of sequence or bitstream, or the flush; at the last two every picture that waits is |
-| `h265_decoder_output(dec)`, `h265_decoder_output_poc(dec)` | the next picture in output order (C.5.2), cropped, or 0, and its picture order count. Its samples are 16 bits wide whatever their depth, which `dr_frame_plane_depth(pic, p)` gives for each plane: 8 to 10 bits, and chroma's may be another than luma's |
+| `h265_decoder_output(dec)`, `h265_decoder_output_poc(dec)` | the next picture in output order (C.5.2), cropped, or 0, and its picture order count. Its samples are 16 bits wide whatever their depth, which `dr_frame_plane_depth(pic, p)` gives for each plane: 8 to 10 bits, and chroma's may be another than luma's. Valid until the next `h265_decoder_output`, push, flush or reset. Read it, do not write to it: later pictures may be predicted from its samples, which are not copied |
 | `h265_decoder_flush(dec)` | the stream ends here. A stream pushed after it begins with an IRAP picture |
 | `h265_decoder_reset(dec)` | a decoder as new, with its memory and its size limit |
 | `h265_decoder_sps(dec)` | the sequence parameter set of the picture begun last, 0 before the first: `h265_sps_width(s)`, `h265_sps_height(s)`, `h265_sps_bit_depth_luma(s)` and `_chroma(s)` |
 | `h265_decoder_time_scale(dec)`, `h265_decoder_tick(dec)` | the first over the second is the clock ticks a second the stream counts by, from its SPS or its VPS; both 0 when neither says. That is the pictures a second of as good as every stream; one may say that a picture lasts several ticks (`elemental_duration_in_tc_minus1`, `vui_num_ticks_poc_diff_one_minus1`), which is not read |
-| `h265_decoder_set_frame_size_limit(dec, samples)` | refuse a picture of more luma samples as coded, `DR_ERR_OVERSIZE`; 0, the default, for no limit but 16384 a side. A stream that asks for a picture buffer larger than any level's (855,638,016 luma samples, 2.57 GB) is refused so whatever the limit |
+| `h265_decoder_set_frame_size_limit(dec, samples)` | refuse a picture of more luma samples as coded, `DR_ERR_OVERSIZE`; 0, the default, for no limit but 16384 a side. A stream that asks for a picture buffer larger than any level's (855,638,016 luma samples, 2.57 GB) is refused so whatever the limit, and one whose pictures keep more than it asked for is `H265_ERR_BAD_SLICE` |
 | `h265_decoder_err(dec)`, `h265_decoder_refusal(dec)`, `h265_err_name(e)`, `h265_refusal_name(r)` | what stopped it, and for `DR_ERR_UNSUPPORTED` which feature |
 
 **What it decodes**: 4:2:0 of 8 to 10 bits with the tools of Main, Main Still Picture and Main 10, tiles, wavefronts and

@@ -740,6 +740,47 @@ fn test_memory(): i64 {
     return 0;
 }
 
+# ---- 7.4.9.9: a vector difference is of 16 bits. Its bins behind the first two are all bypass ones, whose arithmetic
+# codeword, the range being 510, is 510 times the bins as a number, in 9 bits more than there are bins ----
+# lMvd of n bins; the error is left in R_Sd's record
+fn difference(bins, n): i64 {
+    var data[16];   # bytes
+    dr_fill(&data, 0, 16);
+    var v = (510 * bins) << (64 - 9 - n);
+    var i = 0;
+    while (i < 8) {
+        store8(&data + i, (v >> (56 - (8 * i))) & 255);
+        i = i + 1;
+    }
+    var cb = load64(R_Sd + H265SD_CABAC);
+    store64(R_Sd + H265SD_ERR, DR_OK);
+    h265_cabac_data(cb, &data, 16);
+    assert_eq(h265_cabac_start(cb, 0), DR_OK, "an offset below 510");
+    return h265_sd_mvd_rest(R_Sd, cb, 2);
+}
+fn test_differences(): i64 {
+    # EG1: m ones, a zero, m + 1 bits, and the sign. 2 + 2 + 4 + .. + 2^m + those bits
+    assert_eq(difference(0, 3), 2, "2: 0 0 0");
+    assert_eq(difference(1, 3), 0 - 2, "-2: 0 0 1");
+    assert_eq(difference(0x15, 5), 0 - 6, "-6: 1 0 10 1");
+    # 13 ones, a zero, 14 ones: 2 + 16382 + 16383
+    assert_eq(difference(((((8191 << 1) << 14) | 16383) << 1), 29), 32767, "32767 is the largest");
+    assert_eq(load64(R_Sd + H265SD_ERR), DR_OK, "and fine");
+    assert_eq(difference((((((8191 << 1) << 14) | 16383) << 1) | 1), 29), 0 - 32767, "so is -32767");
+    # 14 ones, a zero, 15 bits: 2 + 32766 + those
+    var far = ((16383 << 1) << 15) << 1;
+    assert_eq(difference(far | 1, 31), 0 - 32768, "-32768 is the smallest");
+    assert_eq(load64(R_Sd + H265SD_ERR), DR_OK, "and fine");
+    assert_eq(difference(far, 31), 0, "32768 is none");
+    assert_eq(load64(R_Sd + H265SD_ERR), H265_ERR_BAD_DATA, "but refused");
+    assert_eq(difference(far | 3, 31), 0, "nor is -32769");
+    assert_eq(load64(R_Sd + H265SD_ERR), H265_ERR_BAD_DATA, "refused");
+    assert_eq(difference(0x3FFFFFFFFFFF, 46), 0, "nor what an endless row of ones says");
+    assert_eq(load64(R_Sd + H265SD_ERR), H265_ERR_BAD_DATA, "refused");
+    store64(R_Sd + H265SD_ERR, DR_OK);
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     assert_eq(dr_tr_enable(4096, 16), DR_OK, "a trace, which stays empty");
@@ -763,6 +804,7 @@ fn main(): i64 {
     test_far();
     test_group("what the standard forbids, one thing at a time");
     test_faulty();
+    test_differences();
     test_group("segments behind each other");
     test_segments();
     test_places();

@@ -17,6 +17,7 @@ fn sps(n): i64 {   # the picture's SPS is the n-th: its first bytes say so
     return 0;
 }
 fn begin(bits): i64 {   # a new buffer, with what looks like one more picture behind its end, which nothing may touch
+    store64(A + H265ACT_SPS + H265SPS_DPB_M1, 15);   # (which holds as many pictures as any may)
     D = alloc(H265DPB_SIZE + H265PIC_SIZE);
     dr_copy(D, h265_dpb_new(), H265DPB_SIZE);
     store64(D + H265DPB_SIZE + H265PIC_POC, 1);
@@ -796,6 +797,54 @@ fn test_marks(): i64 {
     return 0;
 }
 
+# C.4, 6: the pictures kept beside the current one are no more than the SPS's buffer has room for, of the highest
+# sub-layer. A set that is predicted may name more (7.4.8 bounds none of those); what counts is what is there.
+fn kept(room, n): i64 {   # the 7th picture of a buffer for `room` pictures beside it, of which each keeps the n before
+    # it
+    begin(8);
+    store64(A + H265ACT_SPS + H265SPS_DPB_M1, 15 - room);
+    store64(A + H265ACT_SPS + H265SPS_SUB_LAYERS_M1, 2);
+    store64(A + H265ACT_SPS + H265SPS_DPB_M1 + 16, room);
+    var e = poc(H265_NAL_IDR_W_RADL, 0, 0);
+    var k = 1;
+    while ((k < 7) && (e >= 0)) {
+        hdr(1, 0, k);
+        var j = 1;
+        while ((j <= n) && (j <= k)) { st(0 - j, j & 1); j = j + 1; }
+        e = h265_dpb_begin(D, A, H);
+        if (e != DR_OK) { e = 0 - k; }   # which of them is refused
+        k = k + 1;
+    }
+    store64(A + H265ACT_SPS + H265SPS_SUB_LAYERS_M1, 0);
+    return e;
+}
+fn test_kept(): i64 {
+    assert_eq(kept(3, 3), 0, "as many as there is room for");
+    assert_eq(kept(3, 4), 0 - 4, "one more is refused when it is there");
+    assert_eq(load64(D + H265DPB_DROPPED), 1, "and the picture dropped");
+    assert_eq(kept(0, 1), 0 - 1, "a buffer of one picture keeps none");
+    assert_eq(kept(0, 0), 0, "and needs none");
+    assert_eq(kept(15, 15), 0, "the largest");
+    begin(8);
+    store64(A + H265ACT_SPS + H265SPS_DPB_M1, 2);
+    poc(H265_NAL_IDR_W_RADL, 0, 0);
+    hdr(1, 0, 1);
+    st(0 - 1, 1);
+    go();
+    hdr(1, 0, 2);
+    st(0 - 1, 1);
+    st(0 - 2, 0);
+    st(0 - 3, 0);
+    assert_eq(go(), DR_OK, "one that never was does not count");
+    hdr(1, 0, 3);
+    st(0 - 1, 0);
+    st(0 - 2, 0);
+    lt(0, 0, 0, 0);
+    assert_eq(go(), H265_ERR_BAD_SLICE, "a long-term one does, and one not used now");
+    dr_tr_clear();
+    return 0;
+}
+
 fn test_sequences(): i64 {   # one SPS a sequence, by its content
     begin(8);
     sps(5);
@@ -926,6 +975,7 @@ fn main(): i64 {
     test_group("marks and lists");
     test_marks();
     test_lists();
+    test_kept();
     test_sequences();
     dr_alloc_fail_at(1);
     assert_eq(h265_dpb_new(), 0, "no memory for a buffer");

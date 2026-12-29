@@ -6,6 +6,16 @@
 
 ## Version
 
+**0.10.3** — cut 2026-12-28. **H.265 decodes Main and Main 10 whole: all 147 conformance streams of version 1, bit for bit.**
+Bites, each committed as it landed: HM's P and B slices as numbers, every bin, vector and picture, and a port of the
+standard's text that writes such streams at random (`scripts/refs/h265_inter_ref.py`); the slices' data (`src/h265_cu.cyr`),
+their motion (`src/h265_mv.cyr`) and their prediction (`src/h265_inter.cyr`), with the gate comparing every slice and picture;
+what planted faults showed of the evidence; and what three independent reviews found. **The outcome holds, and more:** 85
+streams were due and 147 decode, for what 0.10.4 to 0.10.6 were to add is written in the same clauses. A reference picture
+that is not in the buffer is an error (`H265_ERR_MISSING_REF`), and nothing is made up for it.
+@SREVIEW@
+- **Gates at the cut:** @SGATES@
+
 **0.10.2** — cut 2026-12-28. **H.265 decodes its first pictures: those of I slices, bit for bit.** Bites, each committed as it
 landed: HM's pictures in the three states they go through, and a port of clause 8 that makes the same
 (`scripts/refs/h265_pic_ref.py`); the pictures (`src/h265_intra.cyr`, `src/h265_itx.cyr`, `src/h265_recon.cyr`,
@@ -2560,24 +2570,23 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.10.3, inter pictures: 85 streams bit-exact** (roadmap § 0.10.x): P and B slices, merge and AMVP with the
-> temporal candidate, asymmetric partitions, interpolation. Take these with you from 0.10.2: `src/h265_recon.cyr` makes a
-> CTU's records samples behind `h265_sd_ctu` (`h265_recon_ctu`), and every place that knows only intra units says so: bS is
-> 2 or 0 (`h265_recon_edges`: `h265_db_edge` takes 1 already), the neighbours' bits of `h265_recon_there` are where
-> constrained_intra_pred takes some away (`h265_intra_refs` has any pattern of them tested), the scaling factors of
-> matrixId 3 to 5 are made and unused, an inter block of 4x4 luma is the DCT's. `src/h265_dpb.cyr` has frames, marks and
-> output in one slot: a list's entry is a slot, its frame H265PIC_FRAME; frames have no border, so motion compensation
-> gathers at the picture's edge as H.264's does (`h264_mc_edge`, the core's when H.265 calls it) or they get one. HM judges
-> pictures by their MD5 in three states (`HM_PICS`, `scripts/refs/h265_hm.py`), P and B pictures as well: the gate leaves
-> those out today (`pictures` in `scripts/conformance-h265.py`), and `RELEASE` and `DUE` there say
-> which streams must decode, and how many. A reference picture that is not in the buffer is only counted today
-> (`H265DPB_MISSING`, read by nobody: no I slice asks): what 8.3.3 makes up for it, or an error, is 0.10.3's to decide.
-> The ports are `scripts/refs/h265_pic_ref.py` (clause 8 over the parse of `h265_data_ref.py`) and `h265_out_ref.py` (C.5.2). A
-> segment that parses but runs over the next one still keeps that one out, and after an error nothing that waits comes
-> out: 0.10.7's. HM's quirks as a judge are written where the gate evens them out; the reviewers' tools are in the
-> gitignored `build/h265-review-102/`, `build/h265-review-101/` and, from 0.10.0, `build/h264-review-097/`. Measured in
-> passing, on I slices: 2 to 2.3 times libde265's CPU time without its SIMD. What AV1 and H.264 still lack is on the
-> roadmap for after v1.0 (`docs/development/after-v1.md`, 130 items).
+> **NOW: H.265 from decoding to done** (roadmap § 0.10.x). Every stream of the suite decodes, so what 0.10.4 to 0.10.6 have
+> left is small: a choice of the highest temporal sub-layer, and a matrix of x265 encodes in the gate (282 of them were tried by
+> hand and are right; ffmpeg alone is no judge of them, docs/sources.md). What the next releases
+> are is the user's to say; the proposal is to take that together with 0.10.7's hardening. Take these with you from 0.10.3.
+> A CTU goes through three stages that know nothing of each other: its data become records (`h265_sd_ctu`; no bin depends on
+> a vector), the records get their vectors (`h265_mv_ctu`), and the samples follow (`h265_recon_ctu`, which calls
+> `src/h265_inter.cyr`). A picture's motion is two grids of 4x4 blocks, one for the decoder, and what a later picture may ask
+> for is copied to its slot's own store of 16x16 blocks. For hardening: a segment that parses but runs over the next one still
+> keeps that one out, and after an error nothing that waits comes out; the picture hash is read and never compared; the memory
+> bound has a figure but no proof (ADR 0002). For speed: not measured since 0.10.2, when I slices took 2 to 2.3 times
+> libde265's CPU time without its SIMD; inter prediction works on four samples of 16 bits in a word (`h265_mc_filter`).
+> The ports: `scripts/refs/h265_inter_ref.py` over `h265_pic_ref.py` (clause 8) and `h265_data_ref.py` (the parse), and
+> `h265_out_ref.py` (C.5.2); the first one's `suite N` makes `tests/h265/moves.cyr`, whose streams are chosen by what the port
+> saw happen in them (`saw`, `show`), so a case that no suite reaches is best closed there: record it, and make the suite
+> again. HM's quirks as a judge are written where the gate evens them out; the reviewers' tools are in the gitignored
+> `build/h265-review-103/`, `-102/` and `-101/` and, from 0.10.0, `build/h264-review-097/`. What AV1 and H.264 still lack is
+> on the roadmap for after v1.0 (`docs/development/after-v1.md`, 130 items).
 > H.264 closed at 0.9.7 (2026-12-27) and had its P(-1) pass at 0.9.8. Its tools are in the gitignored `build/p1-098/`:
 > `tools/f.py` and `g.py` print a finding with its verdict, `tools/ptest.sh` and `pfuzz.sh` run the suites and harnesses
 > in parallel, `measure.py` the instruction table (`final.json` is 0.9.8's), `audit/work` and `review/` the reviewers' own.

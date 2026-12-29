@@ -335,8 +335,9 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   bit 1, which HM does not look at.) Of the pictures it gives the MD5 as constructed, deblocked and offset (0.10.2). Of a
   stream's file it is a judge but for an IRAP picture that ends the stream with NoOutputOfPriorPicsFlag 1, which it leaves
   out itself. It passes over end of bitstream units, and begins a waiting picture's latency count again where C.5.2.3 only
-  adds to it: there the text decides (7.4.3.7, C.5.2.2), and drishti outputs what HM's file leaves out. ffmpeg and libde265 each make other pictures than HM of a quarter to a third of the random streams (tiles,
-  wavefronts, slices and SAO together), never the same ones: for those HM is the only judge beside the port.
+  adds to it: there the text decides (7.4.3.7, C.5.2.2), and drishti outputs what HM's file leaves out. ffmpeg and
+  libde265 each make other pictures than HM of a quarter to a third of the random streams (tiles, wavefronts, slices and
+  SAO together), never the same ones: for those HM is the only judge beside the port.
   Nothing of it is in this repository. It decodes all 147 streams of the suite to their published MD5. Where it is no
   judge: a predicted reference picture set with an entry of difference 0, which (7-61) and (7-62) leave out and HM counts
   among the pictures behind (no stream of the suite has one); extended precision; screen content.
@@ -345,7 +346,10 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   `MV-HEVC`, `SHVC` and `3D-HEVC`: 170 zips in `tests/h265/beyond.tsv`, with what becomes of each.
 - **ffmpeg** (`trace_headers`, its CBS parser) — a second reading of every header, independent of HM, with bit
   positions; it wants each PPS behind the SPS it names, which 7.4.2.4.2 does not ask (two streams are given to it in
-  that order). As a decoder it reproduces 145 of the 147, and refuses unequal luma and chroma depths.
+  that order). As a decoder it reproduces 145 of the 147, and refuses unequal luma and chroma depths. Of 282 small streams
+  x265 made (four presets, twelve sets of options, three sizes, 8 and 10 bits; 0.10.3) its pictures are drishti's in 281;
+  in the other, of constrained intra prediction with lossless coding units and transform skip, nine chroma samples are not
+  (n9.1, without SIMD too), and HM and libde265 have drishti's.
 - **libde265** — the library this family replaces; reproduces 138 of the 147 (of the others, its own hash check fails
   on `SLIST_A` and `SLIST_C`).
 

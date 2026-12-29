@@ -63960,7 +63960,7 @@ fn h265_sl_read(br, sl, code): i64 {
 # there; idx == num for a slice header's own. most: sps_max_dec_pic_buffering_minus1 of the highest sub-layer, 15 at
 # most, which bounds the pictures of a set that is sent (7.4.8). The text bounds no predicted one, and an SPS may hold
 # such that no picture could use: 16 pictures is what is kept of it, as many as HM's sets have room for, and a set of
-# more is an error.
+# more is an error. What a picture keeps by such a set is bounded where it begins (h265_dpb_begin).
 # ================================================================
 fn h265_rps_read(br, dst, idx, num, sets, most, code): i64 {
     dr_fill(dst, 0, H265RPS_SIZE);
@@ -65531,6 +65531,7 @@ fn h265_dpb_put(d, at, slot): i64 {
 }
 
 # 8.3.2 for the picture of order count poc, whose first segment's header is sh: who may be referred to, and every mark.
+# How many pictures stay marked.
 fn h265_dpb_rps(d, sh, poc, lsb_mask): i64 {
     var keep = 0;   # the slots in one of the five lists, at bit slot
     store64(d + H265DPB_MISSING, 0);
@@ -65565,7 +65566,7 @@ fn h265_dpb_rps(d, sh, poc, lsb_mask): i64 {
         if (((keep >> i) & 1) == 0) { store64(h265_dpb_pic(d, i) + H265PIC_MARK, H265_MARK_NONE); }
         i = i + 1;
     }
-    return DR_OK;
+    return h265_ones(keep);
 }
 # one side of the short-term set, n pictures deltas[ ] away: those used now into the set at `at`. The slots found.
 fn h265_dpb_rps_side(d, poc, deltas, n, used, at): i64 {
@@ -65586,8 +65587,9 @@ fn h265_dpb_rps_side(d, poc, deltas, n, used, at): i64 {
 # behind an end of sequence, and a RASL picture of an IRAP picture where decoding began (8.1.3); it changes nothing.
 # Then the pictures that make room for it are output (C.5.2.2).
 # DR_OK; H265_ERR_SPS_CHANGED: a picture within a sequence under another SPS than the sequence began with, by its
-# content; H265_ERR_BAD_SLICE: an order count past 32 bits, or one that a picture still here has (8.3.1). The picture is
-# then dropped.
+# content; H265_ERR_BAD_SLICE: an order count past 32 bits, or one that a picture still here has (8.3.1), or more
+# pictures kept for reference than the SPS's buffer holds beside this one (C.4, 6): only a predicted set can ask for
+# them, 7.4.8 bounds the others, and h265_dpb_fits rests on it. The picture is then dropped.
 fn h265_dpb_begin(d, a, sh): i64 {
     var t = load64(sh + H265SH_NAL_TYPE);
     var irap = h265_nal_is_irap(t);
@@ -65640,7 +65642,8 @@ fn h265_dpb_begin(d, a, sh): i64 {
             k = k + 1;
         }
     }
-    h265_dpb_rps(d, sh, poc, most - 1);
+    var held = load64(a + H265ACT_SPS + H265SPS_DPB_M1 + (load64(a + H265ACT_SPS + H265SPS_SUB_LAYERS_M1) * 8));
+    if (h265_dpb_rps(d, sh, poc, most - 1) > held) { return H265_ERR_BAD_SLICE; }
     if ((load64(sh + H265SH_TID) == 0) && (h265_nal_is_slnr(t) == 0) && (h265_nal_is_rasl(t) == 0)
       && (h265_nal_is_radl(t) == 0)) {
         store64(d + H265DPB_TID0_POC, poc);
@@ -69115,26 +69118,30 @@ fn h265_mc_unit(work, f, x, y, w, h, f0, f1, v, sh, r0, r1): i64 {
 
 # --- h265_recon.cyr ---
 
-# @public — drishti H.265/HEVC picture construction (8.4.1, 8.4.4.1, 8.6.1, 8.6.7; 0.10.2): the coding tree units of a
-# slice segment made samples as they are parsed, and what the in-loop filters will want to know of them kept.
+# @public — drishti H.265/HEVC picture construction (8.4.1, 8.4.4.1, 8.6.1, 8.6.7; 0.10.2, inter units 0.10.3): the
+# coding tree units of a slice segment made samples as they are parsed, and what the in-loop filters will want to know
+# of them kept.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr (DrFrame, dr_clip3),
 # src/h265_ps.cyr, src/h265_slice.cyr (H265Act, H265Sh), src/h265_cu.cyr (the parser and its records),
-# src/h265_itx.cyr and src/h265_intra.cyr. Every symbol carries the h265_ prefix.
+# src/h265_itx.cyr, src/h265_intra.cyr, src/h265_mv.cyr and src/h265_inter.cyr. Every symbol carries the h265_ prefix.
 #
 # HOW IT IS USED: h265_recon_begin with a picture's sets and its frame, for each of its segments h265_sd_begin and
 # h265_recon_slice, then h265_recon_ctu until H265SD_ENDED is 1 or it fails; and when all CTBs are there h265_deblock
-# (src/h265_deblock.cyr) and h265_sao (src/h265_sao.cyr). I slices, as the parser.
+# (src/h265_deblock.cyr) and h265_sao (src/h265_sao.cyr). In a P or B slice h265_recon_ctu has
+# h265_mv_ctu (src/h265_mv.cyr) give the units their vectors first, and predicts them by h265_mc_unit
+# (src/h265_inter.cyr).
 #
 # WHO IS AVAILABLE (6.4.1) for the prediction of a block: what comes before it in z-scan order, in its slice and tile.
 # Of the CTBs around its own that is asked once a CTU. In the CTB the samples to the left of a block and above it always
 # are; those below on the left, or above on the right, lie in one block of its size, which is there whole or not at
 # all, by its place in the z-scan; where the picture ends inside it, up to there.
-# constrained_intra_pred_flag changes nothing in a picture whose every coding unit is intra.
+# With constrained_intra_pred_flag the samples of inter units do not count either, 4x4 by 4x4 (h265_recon_apart).
 #
 # WHAT IS KEPT FOR THE FILTERS, by blocks of 8x8 luma samples: QpY, and whether no filter may change the samples; and
-# the strength bS of each four samples of an edge on that grid: 2 where there is an edge to filter, both of whose sides
-# are intra (8.7.2.4), and 0 where there is none. The slice's own settings by CTB.
+# the strength bS of each four samples of an edge on that grid (8.7.2.4): 2 where a side is intra; 1 between transform
+# units of which one has luma levels, or prediction units whose motion differs; 0 where there is no edge to filter. The
+# slice's own settings by CTB.
 #
 # Spec, ITU-T H.265 (V11) (01/2026).
 
@@ -70483,7 +70490,7 @@ fn h265_decoder_push_annexb(d, buf, len, out_used): i64 {
 
 # The next picture in output order, or 0 when none is ready: a DrFrame of the conformance window's size, 4:2:0, its
 # samples 16 bits wide, their depths dr_frame_plane_depth's. Valid until the next call that takes the decoder but for
-# h265_decoder_output_poc and those that only read it.
+# h265_decoder_output_poc and those that only read it, and only to be read: later pictures may refer to its samples.
 fn h265_decoder_output(d): i64 {
     if (d == 0) { return 0; }
     return h265_dpb_output(load64(d + H265DEC_DPB));

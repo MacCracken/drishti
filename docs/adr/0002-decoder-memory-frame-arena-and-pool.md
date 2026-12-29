@@ -126,7 +126,17 @@ for a slice segment's header, which outlives its unit, has two buffers of its ow
   (`h265_decoder_set_frame_size_limit`). A stream whose pictures change size has taken 3.36 times what its largest alone
   needs, the worst a random search over sizes found. That is no proven maximum.
 
-One picture of 16384x16384 takes 849 MB by itself, so here too the frame size limit is what bounds an untrusted stream.
+**With P and B slices (0.10.3)** three things are kept beside the frames: the motion of the picture being decoded, 12
+bytes for 4x4 luma samples; what the edges between its units need, 14 bytes for 8x8 with what was there before; and
+for each picture a later one may take vectors from, 16 bytes for 16x16, in its slot (`H265MV_STORES`, none where the
+SPS has no temporal prediction). Measured on 1024x1024 and more: 4.1 bytes a luma sample for a decoder with one
+picture, and 3.06 for each further one it holds, 3 of them the frame; 53 bytes a luma sample with all 17. The search
+over sizes was repeated and found 3.21 times. The bound above was not one until this release: a picture whose
+reference picture set is predicted from another could keep 16 pictures whatever the SPS had asked for, and 7 KB of
+8192x8192 took 3.56 GB. What a picture keeps is now held to what the SPS asked for (C.4, 6; `h265_dpb_begin`): the
+same stream ends at its second picture, at 271 MB.
+
+One picture of 16384x16384 takes 1.08 GB by itself (849 MB in 0.10.2), so here too the frame size limit is what bounds an untrusted stream.
 The witnesses are in `tests/h265_dec.tcyr`: every stream of the suite through one decoder twice, the second time
 poisoned, takes no memory, and every allocation fails in turn.
 

@@ -23,7 +23,7 @@ in the standard, and is done. AV1 and H.264 are as they were.
   one, and nothing is made up for it.
 - `scripts/refs/h265_inter_ref.py`: a port of these clauses from the standard's text. HM agrees with it on 3,400 random
   streams of I, P and B slices: every bin, every vector, every picture in its three states. The suites' known answers are its:
-  `tests/h265_mv.tcyr`, `tests/h265_inter.tcyr`, 103 small streams in `tests/h265/moves.cyr`, which the streaming decoder's
+  `tests/h265_mv.tcyr`, `tests/h265_inter.tcyr`, 115 small streams in `tests/h265/moves.cyr`, which the streaming decoder's
   suite and both fuzz harnesses take as well.
 - `make conformance-h265`: `data` compares every slice, `pictures` every picture, `decode` every stream to its published MD5,
   `scope` the base layers of the later versions' streams to HM's file; and `moves` is new: 400 random streams of P and B
