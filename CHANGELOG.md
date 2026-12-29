@@ -2,6 +2,34 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.4] - 2026-12-28
+
+**H.265 beyond what its conformance suite asks: a caller chooses how many temporal layers to decode, and x265's streams are in
+the gate.** What 0.10.4 to 0.10.6 of the first plan had left when 0.10.3 was done. AV1 and H.264 are as they were.
+
+### Added
+
+- `h265_decoder_set_highest_tid(dec, tid)`: decode the temporal sub-layers 0 to `tid` alone, for fewer pictures at less work.
+  The others' units are passed over (8.1.1, clause 10), and the picture buffer goes by the numbers the SPS gives for those
+  that are left: how many pictures it holds, how long one waits. A choice takes effect where the next sequence begins; 6,
+  the default, is all of them.
+- `make conformance-h265`: section `layers`, every stream whose pictures are of several sub-layers, ten of version 1 and ten base
+  layers of the later versions, decoded up to each but its highest: 42 choices, each HM's file for the same one. Section
+  `order` asks its 400 random streams for every lower choice as well.
+- Section `x265`: 164 clips encoded on the spot by x265, each preset at ten sizes, its tools one by one, temporal layers and
+  each lower choice of them, 8 and 10 bits. Right is what most of HM, ffmpeg, libde265 and x265's own reconstruction make of a
+  stream, for each of the four is alone somewhere ([`docs/sources.md`](docs/sources.md)); drishti is with the others every
+  time.
+- `scripts/refs/h265_out_ref.py` draws sub-layers with numbers of their own, properly nested, and says for each choice what comes
+  out behind which unit; HM agrees over 4,000 random streams. The suite has 44 such choices (`tests/h265/orders.cyr`), and the
+  decoder's fuzz harness makes others in mid-stream.
+- `tests/h265/hevc_v1.tsv` and `beyond.tsv` say how many sub-layers a stream has.
+- **What an independent review found**, over some 5,000 comparisons of random streams with HM and libde265 and 96,000 fuzzed
+  sessions under changing choices: no wrong picture while one choice stands, no crash, no memory past the bound. But a choice
+  raised in mid-stream could decode with an old PPS and say nothing, for those of the sub-layers passed over were passed
+  over as well: every PPS is kept now, which the standard makes safe (7.4.7.1), and nothing need be sent again. Six planted
+  faults that no suite saw are seen; 22 of the `x265` clips were others at every run, and are not.
+
 ## [0.10.3] - 2026-12-28
 
 **H.265 decodes Main and Main 10 whole: all 147 conformance streams of version 1, bit for bit.** P and B slices with every

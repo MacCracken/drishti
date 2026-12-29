@@ -50,7 +50,7 @@ SECTIONS:
            them, and has a block that goes wrong by each of the port's WRONG rules.
   x265     164 clips encoded here by x265 (0.10.4): each preset at ten sizes, its tools one by one, temporal layers and
            each lower choice of them, 8 and 10 bits. What drishti makes is what most of four others do, HM, ffmpeg,
-           libde265 and x265's own reconstruction, of whom one may be alone; and the stream has what it is there for.
+           libde265 and x265's own reconstruction, of whom one may be alone; and the stream has what it is there for, where a header says so.
   scope    every stream of the later versions: each slice segment is refused, by the name of the first reason of
            `refusal` that its SPS and PPS give as ffmpeg reads them, and the names are the table's; or, where the table
            says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff, refs, data and pictures hold for it, and the
@@ -556,14 +556,16 @@ def layers_case(v):
 # x265's streams (0.10.4): clips of ffmpeg's sources encoded here, one thread each so that a stream is the same every time
 # ---------------------------------------------------------------------------
 SOURCES = {'test': 'testsrc2=s={0}:r=25', 'zoom': 'mandelbrot=s={0}:r=25', 'life': 'life=s={0}:mold=10:r=25:ratio=0.3:seed=7:death_color=#C83232:life_color=#00ff00',
-           'fade': 'testsrc2=s={0}:r=25,fade=out:2:12', 'flat': 'gradients=s={0}:r=25:seed=3:speed=0.02'}
+           'fade': 'testsrc2=s={0}:r=25,fade=out:2:12', 'flat': 'gradients=s={0}:r=25:seed=3:speed=0.02:c0=red:c1=blue'}   # (its colours are random but where they are given)
 PRESETS = 'ultrafast superfast veryfast faster fast medium slow slower veryslow placebo'.split()
 
 
 def encodes():
     """[(name, source, size, frames, depth, x265's options, what the stream must have)]: an element of a parameter set or slice
-    segment header with its value, as ffmpeg's trace_headers names it, nal:TYPE or tid:TEMPORALID. A case whose stream has it not
-    is no case of what it is for."""
+    segment header with its value, as ffmpeg's trace_headers names it, nal:TYPE or tid:TEMPORALID; or, behind a !, what it must
+    not have. A case whose stream fails it is no case of what it is for. A stream of no options fails it as well, but for what x265
+    does by itself (wavefronts, weights, IDR pictures alone in a short clip); where no header says whether an option was followed
+    there is none."""
     out = []
     sizes = '64x64 66x66 90x68 130x74 176x144 208x120 258x130 322x182 416x240 640x96'.split()   # (whole CTBs, and cropped ones)
     for k, preset in enumerate(PRESETS):
@@ -581,16 +583,16 @@ def encodes():
             ('no-smoothing', '--no-strong-intra-smoothing', 'strong_intra_smoothing_enabled_flag=0'), ('tskip', '--tskip --qp 20', 'transform_skip_enabled_flag=1'),
             ('cu-lossless', '--cu-lossless --qp 12', 'transquant_bypass_enabled_flag=1'), ('lossless', '--lossless', 'transquant_bypass_enabled_flag=1'),
             ('scaling', '--scaling-list default', 'scaling_list_enabled_flag=1'), ('no-sao', '--no-sao', 'sample_adaptive_offset_enabled_flag=0'),
-            ('sao-raw', '--sao --sao-non-deblock --no-wpp', 'sample_adaptive_offset_enabled_flag=1'), ('no-deblock', '--no-deblock --no-wpp', 'pps_deblocking_filter_disabled_flag=1'),   # (with SAO and wavefronts these two leave x265 4.4 waiting for ever)
+            ('sao-raw', '--sao --sao-non-deblock --no-wpp', ''), ('no-deblock', '--no-deblock --no-wpp', 'pps_deblocking_filter_disabled_flag=1'),   # (with SAO and wavefronts these two leave x265 4.4 waiting for ever)
             ('deblock-up', '--deblock 6:6', 'pps_beta_offset_div2=6'), ('deblock-down', '--deblock -6:-6', 'pps_tc_offset_div2=-6'),
             ('chroma-qp', '--cbqpoffs 12 --crqpoffs -12', 'pps_cb_qp_offset=12'), ('aq', '--aq-mode 3 --aq-strength 3 --qg-size 8', 'diff_cu_qp_delta_depth=3'),
-            ('vbv', '--bitrate 200 --vbv-maxrate 200 --vbv-bufsize 100', 'cu_qp_delta_enabled_flag=1'), ('qp0', '--qp 0', 'sps_max_sub_layers_minus1=0'),
-            ('qp51', '--qp 51', 'sps_max_sub_layers_minus1=0'), ('wpp', '--wpp --ctu 16', 'entropy_coding_sync_enabled_flag=1'),
-            ('open-gop', '--open-gop --keyint 5 --min-keyint 1 --bframes 3', 'nal:21'), ('radl', '--radl 2 --keyint 6 --min-keyint 6 --no-open-gop --bframes 3', 'nal:19'),
-            ('closed-gop', '--no-open-gop --keyint 5 --min-keyint 1 --bframes 2', 'nal:20'), ('refresh', '--intra-refresh --keyint 6 --bframes 0', 'nal:1'),
-            ('poc-bits', '--log2-max-poc-lsb 4', 'log2_max_pic_order_cnt_lsb_minus4=2'), ('b16', '--bframes 16 --b-adapt 0', 'sps_max_num_reorder_pics=2'),
+            ('vbv', '--bitrate 200 --vbv-maxrate 200 --vbv-bufsize 100', ''), ('qp0', '--qp 0', 'slice_qp_delta=-26'),
+            ('qp51', '--qp 51', 'slice_qp_delta=25'), ('wpp', '--wpp --ctu 16', 'entropy_coding_sync_enabled_flag=1'),
+            ('open-gop', '--open-gop --keyint 5 --min-keyint 1 --bframes 3', 'nal:21'), ('idr-w-radl', '--radl 2 --keyint 6 --min-keyint 6 --no-open-gop --bframes 3', 'nal:19'),
+            ('closed-gop', '--no-open-gop --keyint 5 --min-keyint 1 --bframes 2', '!nal:21'), ('refresh', '--intra-refresh --keyint 6 --bframes 0', ''),
+            ('poc-bits', '--log2-max-poc-lsb 4', 'log2_max_pic_order_cnt_lsb_minus4=2'), ('b16', '--bframes 16 --b-adapt 0', ''),
             ('b-flat', '--bframes 4 --b-adapt 0 --b-pyramid 0', 'sps_max_num_reorder_pics=1'), ('p', '--bframes 0', 'sps_max_num_reorder_pics=0'),
-            ('intra', '--keyint 1', 'slice_type=2'), ('hrd', '--hrd --aud --repeat-headers --bitrate 200 --vbv-maxrate 200 --vbv-bufsize 200 --keyint 5', 'nal:35'),
+            ('intra', '--keyint 1', '!slice_type=1'), ('hrd', '--hrd --aud --repeat-headers --bitrate 200 --vbv-maxrate 200 --vbv-bufsize 200 --keyint 5', 'vui_hrd_parameters_present_flag=1'),
             ('ends', '--eos --eob --repeat-headers --keyint 5 --min-keyint 5', 'nal:36'), ('fields', '--field --interlace tff', 'field_seq_flag=1')):
         out.append((name, 'test', '208x128', 14, 8, options, has))
     for name, source, size, depth, options, has in (
@@ -600,7 +602,7 @@ def encodes():
             ('scaling-10', 'zoom', '176x144', 10, '--scaling-list default --qp 34', 'scaling_list_enabled_flag=1'), ('chroma-qp-10', 'life', '176x144', 10, '--cbqpoffs -12 --crqpoffs 12', 'pps_cr_qp_offset=12'),
             ('cu-lossless-10', 'life', '130x74', 10, '--cu-lossless --qp 10', 'transquant_bypass_enabled_flag=1'), ('wpp-10', 'zoom', '322x182', 10, '--wpp --ctu 32', 'entropy_coding_sync_enabled_flag=1'),
             ('slices', 'test', '322x258', 8, '--slices 3 --ctu 32', 'first_slice_segment_in_pic_flag=0'), ('slices-wpp', 'zoom', '322x258', 8, '--slices 2 --wpp --ctu 16', 'first_slice_segment_in_pic_flag=0'),
-            ('smooth', 'flat', '322x182', 8, '--strong-intra-smoothing --qp 34', 'strong_intra_smoothing_enabled_flag=1'), ('smooth-10', 'flat', '322x182', 10, '--strong-intra-smoothing --qp 34', 'strong_intra_smoothing_enabled_flag=1')):
+            ('smooth', 'flat', '322x182', 8, '--strong-intra-smoothing --qp 34', ''), ('smooth-10', 'flat', '322x182', 10, '--strong-intra-smoothing --qp 34', '')):
         out.append((name, source, size, 14, depth, options, has))
     for layers, options in ((2, '--bframes 1 --b-pyramid 1'), (2, '--bframes 3 --b-pyramid 1'), (2, '--bframes 4 --b-pyramid 0'), (3, '--bframes 3'), (3, '--bframes 7 --b-adapt 0'),
                             (4, '--bframes 7 --b-adapt 0'), (4, '--bframes 7 --b-adapt 0 --open-gop --keyint 16'), (5, '--bframes 15 --b-adapt 0')):
@@ -671,8 +673,8 @@ def x265_case(v):
     slices = [((u[0] >> 1) & 63, (u[1] & 7) - 1) for u in raw_units(stream)]
     had = {'nal:%d' % t for t, _ in slices} | {'tid:%d' % t for k, t in slices if k < 32}
     had |= {'%s=%d' % (name, value) for _, unit in ff_units(os.path.join(wd, 's.265')) for _, name, _, value in unit}
-    if v.has and v.has not in had:
-        return ('x265', v.name, 'REGRESSED', 'cannot judge: the stream has no ' + v.has)
+    if v.has and (v.has.lstrip('!') in had) == (v.has[0] == '!'):
+        return ('x265', v.name, 'REGRESSED', 'cannot judge: the stream has %s%s' % ('' if v.has[0] == '!' else 'no ', v.has.lstrip('!')))
     top, said, pictures = max(t for k, t in slices if k < 32), [], 0
     for highest in [None] + list(range(top)):
         theirs = readings(v, wd, stream, highest)

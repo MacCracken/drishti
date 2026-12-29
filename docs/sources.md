@@ -358,7 +358,8 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 - **x265 4.4** — an encoder that is not HM's: the gate encodes 164 clips by it (`x265`, 0.10.4) and takes for right what
   most of HM, ffmpeg, libde265 and x265's own reconstruction make of each. Every one of the four is alone somewhere, and
   the other three agree with drishti: ffmpeg with lossless coding units (8 and 10 bits), libde265 with several slices, HM with
-  fields, which it writes to its file as frames, x265 in one clip of 64x64, whose stream says another picture than it made.
+  fields, which it writes to its file as frames, x265 in three clips of 64x64, whose
+  streams say other pictures than it made.
   With SAO, wavefronts and no deblocking filter it waits for ever; those cases go without wavefronts.
 
 ## VP8/VP9

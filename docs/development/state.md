@@ -6,6 +6,15 @@
 
 ## Version
 
+**0.10.4** — cut 2026-12-28. **H.265 beyond what its suite asks.** Bites, each committed as it landed: a caller's choice of the
+highest temporal sub-layer (`h265_decoder_set_highest_tid`), judged by HM's option `-t` over 42 choices of 20 conformance streams
+and 4,000 random ones; x265's streams in the gate, 164 clips encoded on the spot and held to what most of four outside
+readings make of them; and what an independent review found. **The outcome holds.**
+The review found no wrong picture while one choice stands and no crash. It found that a choice raised in mid-stream could meet
+an old PPS in silence (every PPS is kept now, whatever its sub-layer), six planted faults no suite saw, and 22 clips of the
+new section that were others at every run. All repaired (CHANGELOG).
+- **Gates at the cut:** @SGATES@
+
 **0.10.3** — cut 2026-12-28. **H.265 decodes Main and Main 10 whole: all 147 conformance streams of version 1, bit for bit.**
 Bites, each committed as it landed: HM's P and B slices as numbers, every bin, vector and picture, and a port of the
 standard's text that writes such streams at random (`scripts/refs/h265_inter_ref.py`); the slices' data (`src/h265_cu.cyr`),
@@ -2280,7 +2289,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h265_ps.cyr` | `h265_` | VPS, SPS and PPS whole (0.10.0): profile_tier_level, scaling lists, short-term reference picture sets, VUI, HRD, range extensions; held to HM and ffmpeg over the 147 streams |
 | `src/h265_slice.cyr` | `h265_` (`h265_ps_store_*` / `h265_act_*` / `h265_sh_*`) | the parameter-set store, the sets a picture is under with its tiles (6.5.1) and what is refused by name, `slice_segment_header()` (7.3.6) whole (0.10.0) |
 | `src/h265_sei.cyr` | `h265_` (`h265_sei_*`) | the decoded picture hash message (D.3.20): MD5, CRC or checksum of each component (0.10.0) |
-| `src/h265_dpb.cyr` | `h265_` (`h265_dpb_*`) | the decoded picture buffer: as numbers (0.10.0) picture order count (8.3.1), the reference picture set and every mark (8.3.2), both reference picture lists (8.3.4), RASL and other pictures not decoded (8.1.3); since 0.10.2 the frames, pooled, and C.5.2's output order, cropped |
+| `src/h265_dpb.cyr` | `h265_` (`h265_dpb_*`) | the decoded picture buffer: as numbers (0.10.0) picture order count (8.3.1), the reference picture set and every mark (8.3.2), both reference picture lists (8.3.4), RASL and other pictures not decoded (8.1.3); since 0.10.2 the frames, pooled, and C.5.2's output order, cropped; the highest sub-layer decoded and its numbers (0.10.4) |
 | `src/h265_cabac.cyr` | `h265_` (`h265_cabac_*`) | CABAC (0.10.1): the context variables, their initialisation, storage and synchronization (9.3.2), and the arithmetic decoder, which reads ahead 16 to 47 bits; `H265_TRACE_BINS` has every bin traced |
 | `src/h265_residual.cyr` | `h265_` (`h265_residual*`) | residual_coding( ) (7.3.8.11; 0.10.1): a transform block's levels, as words of place and value, with sign data hiding |
 | `src/h265_cu.cyr` | `h265_` (`h265_sd_*`) | slice_segment_data( ) (7.3.8; 0.10.1, P and B slices 0.10.3), a CTU at a time, with tiles, wavefronts and dependent segments: SAO, coding units with their modes, I_PCM and QpY, transform units, as records |
@@ -2291,7 +2300,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h265_recon.cyr` | `h265_` (`h265_recon_*`) | a CTU's records made samples (8.4.4.1; 0.10.2, inter units 0.10.3): who is available, the chroma QPs, I_PCM, prediction and transform units; and what the filters want to know of it: bS 0 to 2, QpY, what is left alone, each slice's settings |
 | `src/h265_deblock.cyr` | `h265_` (`h265_db_*`, `h265_deblock`) | the deblocking filter of a whole picture (8.7.2; 0.10.2): luma's strong and weak filters, chroma's, over the borders of slices and tiles as they say |
 | `src/h265_sao.cyr` | `h265_` (`h265_sao*`) | the sample adaptive offset (8.7.3; 0.10.2), a row of CTBs at a time out of a copy of it: bands, and edges with the neighbours that do not count |
-| `src/h265_dec.cyr` | `h265_` (`h265_decoder_*`) | the streaming decoder (0.10.2): NAL units or a byte stream in, pictures out in output order; what it refuses and why |
+| `src/h265_dec.cyr` | `h265_` (`h265_decoder_*`) | the streaming decoder (0.10.2): NAL units or a byte stream in, pictures out in output order, of all temporal sub-layers or the lower ones a caller asks for (0.10.4); what it refuses and why |
 | `src/vpx_bool.cyr` | `vbool_` | RFC 6386 boolean coder, decoder + encoder; the end of buffer at VP9 9.2's BoolMaxBits |
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
@@ -2312,9 +2321,11 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   every picture as constructed, deblocked and offset against HM's (`pictures`, 0.10.2), and 400 random ones against HM's and
   `scripts/refs/h265_pic_ref.py`'s (`drawn`); every stream through the streaming decoder, to its published MD5 (`decode`),
   and 400 random ones in another order than they are shown in, to HM's file (`order`); 400 random streams of P and B
-  slices in all of these, against HM and `scripts/refs/h265_inter_ref.py` (`moves`, 0.10.3); and the 170 streams of the later versions (`tests/h265/beyond.tsv`),
+  slices in all of these, against HM and `scripts/refs/h265_inter_ref.py` (`moves`, 0.10.3); 20 streams up to each temporal sub-layer
+  below their highest, to HM's file for the same choice (`layers`, 0.10.4); 164 clips encoded by x265 on the spot, to what
+  most of HM, ffmpeg, libde265 and x265's own reconstruction make of them (`x265`, 0.10.4); and the 170 streams of the later versions (`tests/h265/beyond.tsv`),
   refused by the name ffmpeg's reading gives or read and decoded like the others (`scope`). It builds the driver twice,
-  once with `-D H265_TRACE_BINS`: the values are those of the build without. About three minutes on 16 threads, once HM's
+  once with `-D H265_TRACE_BINS`: the values are those of the build without. About five minutes on 16 threads, once HM's
   readings are kept in `build/h265-hm/`. `H265_CONF_ONLY`, `_SECTIONS`, `_JOBS`. Exit 0 / 1 / 2.
 - `make conformance-h264` (0.9.0) — the H.264 arc's gate: the JVT vectors (`tests/h264/jvt.tsv`, cached in the
   gitignored `build/h264-vectors/`, fetched and sha256-checked by the script) against their own syntax traces,
@@ -2577,13 +2588,13 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.10.4, what the suite does not ask** (roadmap § 0.10.x, renumbered by the user 2026-12-28: then 0.10.5 hardening,
-> 0.10.6 speed, 0.10.7 the closeout). Two things. **The highest temporal sub-layer to decode**, a caller's choice: today it is
-> every one, and `src/h265_dpb.cyr` says so in three places that take the SPS's numbers of the highest (`h265_dpb_fits`,
-> `h265_dpb_begin`, `h265_dpb_make_room`); units above it are passed over; HM judges it (`-t`). **A matrix of x265 encodes in the
-> gate**: `build/h265-plan/x265.py` and `x265tl.py` (gitignored) tried some 2,400 by hand. ffmpeg alone is no judge of them, and
-> x265's own streams are not all sound: with temporal layers they overrun their picture buffer, some say a wrong reorder
-> count, and two slices in two rows of CTBs give headers that nobody reads (docs/sources.md). Take these with you from 0.10.3.
+> **NOW: 0.10.5, the H.265 decoder is hardened** (roadmap § 0.10.x; then 0.10.6 speed, 0.10.7 the closeout). What is there to
+> begin with: the reviews of 0.10.2 and 0.10.3 ran some 400,000 mutated or guarded sessions and found bounds, not crashes; their
+> fuzzers are in `build/h265-review-103/B` (gitignored). What is not there: mutated streams against ffmpeg and libde265, the
+> flush after a stop, the picture hash compared on request, a proof of the memory bound. Take these with you from 0.10.4: the
+> choice of the highest sub-layer is two numbers in the picture buffer (`H265DPB_WANTED`, `H265DPB_HIGHEST`), and one becomes
+> the other only where a sequence begins; the gate's `x265` section takes 23 seconds and any row of `encodes()` is one case
+> more. From 0.10.3:
 > A CTU goes through three stages that know nothing of each other: its data become records (`h265_sd_ctu`; no bin depends on
 > a vector), the records get their vectors (`h265_mv_ctu`), and the samples follow (`h265_recon_ctu`, which calls
 > `src/h265_inter.cyr`). A picture's motion is two grids of 4x4 blocks, one for the decoder, and what a later picture may ask

@@ -1022,13 +1022,14 @@ def gate_h265_x265(at):
         expect(told() == ('MATCHED', '3 pictures'), 'the sound reading: %s' % (told(),))
         expect(told(votes='abaa') == ('MATCHED', '3 pictures (libde265 makes others)'), 'one alone: %s' % (told(votes='abaa'),))
         expect(told(votes='aa-a')[0] == 'MATCHED', 'one that makes nothing')
+        expect(told(has='!amp=0')[0] == told(has='')[0] == 'MATCHED', 'one without what it must not have')
         expect(told(tids=(0, 1, 2)) == ('MATCHED', '5 pictures, 2 choices of the sub-layer'), 'sub-layers: %s' % (told(tids=(0, 1, 2)),))
         for what, args, says in (
                 ('other pictures', dict(mine='b'), 'other pictures than HM'), ('those of the one alone', dict(votes='abaa', mine='b'), 'than HM, ffmpeg'),
                 ('an error', dict(error=57), 'error 57'), ('two against two', dict(votes='aabb'), 'cannot judge'), ('no two alike', dict(votes='abcd'), 'cannot judge'),
                 ('nobody makes any', dict(votes='----'), 'cannot judge'), ('others of a sub-layer', dict(tids=(0, 1), mine_low='b'), 'up to sub-layer 0'),
                 ('two who differ on a sub-layer', dict(tids=(0, 1), low='ab'), 'cannot judge'), ('a stream without its tool', dict(has='amp=0'), 'has no amp=0'),
-                ('without its sub-layer', dict(has='tid:1'), 'has no tid:1'), ('no stream', dict(why='x265 made no stream'), 'made no stream')):
+                ('without its sub-layer', dict(has='tid:1'), 'has no tid:1'), ('one with what it must not have', dict(has='!amp=1'), 'has amp=1'), ('no stream', dict(why='x265 made no stream'), 'made no stream')):
             got = told(**args)
             expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
         for tool in ('x265', 'ffmpeg', 'dec265', 'TAppDecoderStatic'):

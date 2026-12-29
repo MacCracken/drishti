@@ -22,7 +22,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, 
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 the shared YUV frame buffer, and the encoders' rate controller.
 
-## Status — 0.10.3: AV1 and H.264 closed and audited, H.265 decodes Main and Main 10
+## Status — 0.10.4: AV1 and H.264 closed and audited, H.265 decodes Main and Main 10
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -88,7 +88,9 @@ matched / 0 regressed / 0 skipped; `make conformance-h265` 1176 matched / 0 regr
 The other two families are not done:
 - **H.265** — Main and Main 10 decode (8 to 10 bits, 4:2:0), every conformance stream of version 1 bit-exact: I, P and B
   slices with every tool of the two profiles, tiles, wavefronts and dependent slice segments, long-term references and
-  weighted prediction, through a streaming decoder (`h265_decoder_*`); of a stream with layers the base layer. What is
+  weighted prediction, through a streaming decoder (`h265_decoder_*`), all its temporal sub-layers or as many as the
+  caller asks for; of a stream with layers the base layer. 164 clips of x265's decode to what most of HM, ffmpeg, libde265 and
+  x265 itself make of them. What is
   out of scope is refused by name. It is not hardened as the other two are, not made fast, and not audited yet;
 - **VP8/VP9** — at the 0.7.0 baseline, the bitstream and header layer: the RFC 6386 boolean arithmetic coder (decoder
   and encoder, bounds-hardened), VP8 frame framing and a byte-exact writer, the VP9 uncompressed header.
@@ -97,7 +99,7 @@ The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0
 and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
 audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.7: first pictures, Constrained Baseline, Main and
 High, which finished the decoder, then the encoder's intra pictures, its P pictures, a toolchain and memory repair, and
-rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10) and **0.11.x** VP8/VP9, a
+rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams) and **0.11.x** VP8/VP9, a
 cross-family **audit** arc (0.12.x) and a **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full
 plan: [`docs/development/roadmap.md`](docs/development/roadmap.md).
 

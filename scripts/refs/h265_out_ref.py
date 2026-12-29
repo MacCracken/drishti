@@ -389,7 +389,7 @@ HEAD = '''# tests/h265/orders.cyr — random H.265 streams of small pictures of 
 # vui_time_scale, the SPS's or else the VPS's (E.3.1), 0 without either. Behind it kat_ended( pictures, when, what ):
 # the same if each end of sequence unit of the stream is an end of bitstream unit (7.4.3.7); and for a stream of several
 # sub-layers kat_lower( highest, pictures, when, what ), the same when none above `highest` is decoded (0.10.4).
-# orders_plain adds a stream of two pictures under the plainest sets, orders_layers one of two sequences with two
+# orders_plain adds a stream of two pictures under the plainest sets, orders_layers one of two sequences of two
 # sub-layers, orders_skipped and orders_second one each that has P slices: they say of how many units.'''
 
 
@@ -441,7 +441,8 @@ def suite(n):
              [(IDR_W_RADL, 0, 1, 0, [], 0), (TRAIL_R, 1, 1, 0, [0], 0)], 32, {(1, 1)}),
             ('plain', 'an IDR picture and a trailing picture of 16x16, under sets numbered 0, not cropped and without a clock',
              [(IDR_W_RADL, 0, 1, 0, [], 0), (TRAIL_R, 1, 1, 0, [0], 0)], 16, ()),
-            ('layers', 'an IDR picture and one of sub-layer 1 behind it, twice', [idr, above, idr, above], 16, ())):
+            ('layers', 'an IDR picture, one of sub-layer 1, a CRA picture of the same sequence, one of sub-layer 1; and a sequence of two',
+             [idr, above, (CRA, 3, 1, 0, [], 0), (TRAIL_R, 4, 1, 0, [3], 1), idr, above], 16, ())):
         numbers = dict(sps, below=[(2, 0, 0)]) if name == 'layers' else sps
         units = coded(random.Random(name), tables, numbers, order, width, inter, name in ('plain', 'layers'))[0]
         print('# %s\nfn orders_%s(): i64 {' % (what, name))

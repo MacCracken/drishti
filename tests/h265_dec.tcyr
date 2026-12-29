@@ -593,59 +593,97 @@ fn all_out(): i64 {   # how many pictures come out by the stream's end
 fn test_highest(): i64 {
     S_Buf = alloc(4096);
     S_Len = 0;
-    assert_eq(orders_layers(), 7, "three sets, and two pictures of two sequences each, the second of sub-layer 1");
+    # 3 IDR, 4 of sub-layer 1, 5 CRA inside the sequence, 6 of sub-layer 1; 7 IDR, 8 of sub-layer 1
+    assert_eq(orders_layers(), 9, "three sets, and pictures of two sequences, every other one of sub-layer 1");
     units();
     h265_decoder_reset(D);
     var dpb = h265_decoder_dpb(D);
     assert_eq(load64(h265_decoder_dpb(h265_decoder_new()) + H265DPB_HIGHEST), 6, "all of them, when nobody says");
-    pushes(0, 7);
+    pushes(0, 9);
     assert_eq(h265_sps_max_sub_layers_minus1(h265_decoder_sps(D)), 1, "a stream of two sub-layers");
-    assert_eq(all_out(), 4, "all its pictures");
+    assert_eq(all_out(), 6, "all its pictures");
     assert_eq(h265_decoder_set_highest_tid(D, 0 - 1), DR_ERR_BOUNDS, "none below 0");
     assert_eq(h265_decoder_set_highest_tid(D, 7), DR_ERR_BOUNDS, "or above 6");
     assert_eq(h265_decoder_set_highest_tid(0, 1), DR_ERR_BOUNDS, "or without a decoder");
     assert_eq(load64(dpb + H265DPB_WANTED), 6, "and the old one stays");
     h265_decoder_reset(D);
     assert_eq(h265_decoder_set_highest_tid(D, 0), DR_OK, "the lowest alone");
-    assert_eq(pushes(0, 7), DR_OK, "from the first picture on");
-    assert_eq(all_out(), 2, "its pictures");
+    assert_eq(pushes(0, 9), DR_OK, "from the first picture on");
+    assert_eq(all_out(), 3, "its pictures");
     h265_decoder_reset(D);
-    pushes(0, 7);
-    assert_eq(all_out(), 2, "a reset leaves the choice");
+    pushes(0, 9);
+    assert_eq(all_out(), 3, "a reset leaves the choice");
+    # lowered within a sequence: that one goes on as it began, over a CRA picture too
     h265_decoder_set_highest_tid(D, 6);
     h265_decoder_reset(D);
     pushes(0, 4);
     h265_decoder_set_highest_tid(D, 0);
-    assert_eq(load64(dpb + H265DPB_ROOM), 3, "within a sequence");
-    pushes(4, 7);
+    pushes(4, 6);
+    assert_eq(load64(dpb + H265DPB_ROOM), 3, "within a sequence its buffer stays");
+    assert_eq(load64(dpb + H265DPB_HIGHEST), 6, "and what is decoded of it");
+    pushes(6, 9);
     assert_eq(load64(dpb + H265DPB_ROOM), 2, "a choice waits for the next");
-    assert_eq(all_out(), 3, "whose second picture alone is left out");
+    assert_eq(all_out(), 5, "whose second picture alone is left out");
+    # raised: the same the other way
     h265_decoder_reset(D);
     pushes(0, 4);
     h265_decoder_set_highest_tid(D, 1);
     pushes(4, 7);
-    assert_eq(all_out(), 3, "and one that is raised, too: the first sequence's is");
-    assert_eq(load64(dpb + H265DPB_ROOM), 3, "with the buffer of both");
+    assert_eq(load64(dpb + H265DPB_ROOM), 2, "within a sequence");
+    pushes(7, 9);
+    assert_eq(load64(dpb + H265DPB_ROOM), 3, "and behind it");
+    assert_eq(all_out(), 4, "the first sequence's two are passed over, the second's is not");
+    # raised to a sub-layer whose buffer is too large: it is that one's size which counts
+    h265_decoder_set_highest_tid(D, 0);
+    h265_decoder_reset(D);
+    pushes(0, 4);
+    h265_decoder_set_highest_tid(D, 1);
+    var s = h265_ps_store_sps(load64(D + H265DEC_STORE), h265_sps_id(h265_decoder_sps(D)));
+    store64(s + H265SPS_W, 16384);
+    store64(s + H265SPS_H, 16384);
+    store64(s + H265SPS_DPB_M1, 0);
+    store64(s + H265SPS_DPB_M1 + 8, 3);
+    var before = dr_alloc_global_bytes();
+    assert_eq(push(7), DR_ERR_OVERSIZE, "four pictures of 16384x16384, where one would do for the choice before");
+    assert_eq(dr_alloc_global_bytes() - before, 0, "nothing is taken for them");
+    h265_decoder_reset(D);
     # behind a flush at once, for what follows begins a sequence
+    pushes(0, 9);
+    all_out();
     h265_decoder_set_highest_tid(D, 0);
     assert_eq(load64(dpb + H265DPB_HIGHEST), 0, "at once behind the stream's end");
-    # a parameter set of sub-layer 1 is no unit of a stream without it
+    # a PPS of a sub-layer that is not decoded is kept, for a choice that is raised later
     var pps = load64(U_At + 16);
+    var len = load64(U_Len + 16);
     store8(pps + 1, 2);
-    h265_decoder_reset(D);
-    assert_eq(pushes(0, 4), H265_ERR_MISSING_PS, "a PPS of sub-layer 1 is passed over");
-    store8(pps + 1, 1);
     h265_decoder_reset(D);
     pushes(0, 4);
     h265_decoder_set_highest_tid(D, 1);
-    store8(pps + 1, 2);
-    h265_ps_store_clear(load64(D + H265DEC_STORE));   # (as if the stream before had other sets)
-    pushes(0, 3);
-    assert_eq(pushes(5, 7), DR_OK, "but behind a raise it is kept for the picture the choice begins with");
-    store8(pps + 1, 1);
-    # nor is a delimiter
-    h265_decoder_reset(D);
+    assert_eq(pushes(4, 9), DR_OK, "one that came before the choice was raised");
+    assert_eq(all_out(), 4, "is there for the pictures of its own sub-layer");
+    # one that is broken is no error of a stream it is no part of, and leaves nothing under its number
     h265_decoder_set_highest_tid(D, 0);
+    h265_decoder_reset(D);
+    pushes(0, 3);
+    store64(U_Len + 16, 3);
+    assert_eq(push(2), DR_OK, "a broken one above the choice");
+    assert_eq(push(3), H265_ERR_MISSING_PS, "takes the one before with it");
+    store8(pps + 1, 1);
+    h265_decoder_reset(D);
+    assert_neq(pushes(0, 3), DR_OK, "one that is of the choice is the stream's error");
+    store64(U_Len + 16, len);
+    # but memory that runs out is the decoder's error, whose set ever it was for
+    var other = h265_decoder_new();
+    h265_decoder_set_highest_tid(other, 0);
+    h265_decoder_push(other, load64(U_At), load64(U_Len));
+    h265_decoder_push(other, load64(U_At + 8), load64(U_Len + 8));
+    store8(pps + 1, 2);
+    dr_alloc_fail_at(1);
+    assert_eq(h265_decoder_push(other, pps, len), DR_ERR_OOM, "no memory for a PPS above the choice");
+    dr_alloc_fail_at(0);
+    store8(pps + 1, 1);
+    # nor is a delimiter of a higher sub-layer the end of a picture
+    h265_decoder_reset(D);
     pushes(0, 4);
     var aud[8];   # bytes
     store64(&aud, 0x500246);
