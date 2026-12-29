@@ -11,6 +11,7 @@
 #   make bench          — run tests/*.bcyr benchmarks
 #   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
 #   make bench-h264     — drishti against ffmpeg, x264 and openh264 (docs/benchmarks.md)
+#   make bench-h265     — drishti's H.265 decoder against libde265 and ffmpeg, and its bar (docs/benchmarks.md)
 #   make conformance-h264 — the H.264 gate: JVT vectors vs JM, other encoders' streams and drishti's own vs ffmpeg + openh264
 #   make conformance-h265 — the H.265 gate: the 147 streams of HEVC_v1 vs HM and ffmpeg (0.10.x: what of them decodes so far)
 #   make fuzz           — run tests/*.fcyr mutation harnesses
@@ -98,6 +99,10 @@ bench-codecs:
 # build/h264-vectors (make conformance-h264 fetches them); BENCH_ONLY=decode|encode|target for one part
 bench-h264:
 	@scripts/h264-bench.py
+
+.PHONY: bench-h265
+bench-h265:
+	@scripts/h265-bench.py
 
 .PHONY: fuzz
 # .fcyr harnesses are plain exit-0 programs — run through `cyrius test`

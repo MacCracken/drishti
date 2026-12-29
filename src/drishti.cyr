@@ -113,7 +113,9 @@ var Dr_Alloc_Fail_Left = 0;   # 0 = off; else the countdown to the failing call
 var Dr_Alloc_Calls = 0;       # allocations asked for since the last dr_alloc_fail_at
 var Dr_Alloc_Arena = 0;       # the scope's DrArena (0 = no scope: the global allocator)
 var Dr_Alloc_Persist = 0;     # > 0: inside dr_persist_begin / end, dr_alloc bypasses the arena
-var Dr_Alloc_Poison = 0;      # 1: dr_arena_reset fills what it frees with 0xA5 first (a stale pointer reads garbage)
+# 1: dr_arena_reset fills what it frees with 0xA5 first (a stale pointer reads garbage), and so is what is taken to be
+# kept (dr_alloc_fresh)
+var Dr_Alloc_Poison = 0;
 var Dr_Alloc_Guard = 0;       # 1: every block is followed by a red zone (THE GUARD, below)
 var Dr_Alloc_Global = 0;      # bytes taken from the stdlib's heaps: an arena's chunks whole, all else block by block
 var Dr_Process_Ptr = 0;       # the next free byte of the process's chunk (dr_alloc_process), and its end
@@ -248,6 +250,12 @@ fn dr_alloc_from(home, size): i64 {
     if (opened == 0) { alloc_pop(); }
     return p;
 }
+# what an instance keeps, `size` bytes at p or 0: the global heap gives zeros and a caller's own memory anything, so
+# with poisoning on it is garbage, for who counts on zeros
+fn dr_alloc_fresh(p, size): i64 {
+    if ((Dr_Alloc_Poison != 0) && (p != 0)) { dr_fill(p, 0xA5, size); }
+    return p;
+}
 # the Allocator of what is kept now: the one the instance at work was made in, or with none at work alloc()'s
 fn dr_alloc_keep_home(): i64 {
     if (Dr_Alloc_Arena == 0) { return dr_alloc_here(); }
@@ -272,7 +280,7 @@ fn dr_alloc(size): i64 {
 # from (home: dr_alloc_home's answer when it was made), whatever has been opened or closed since
 fn dr_alloc_serve_grow(home, size): i64 {
     if (home < 0) { return dr_arena_alloc(0 - home, size); }
-    return dr_alloc_from(home, size);
+    return dr_alloc_fresh(dr_alloc_from(home, size), size);
 }
 fn dr_alloc_grow(home, size): i64 {
     if (dr_alloc_inject() != 0) { return 0; }
@@ -281,7 +289,7 @@ fn dr_alloc_grow(home, size): i64 {
 # an allocation that outlives the current frame, an instance's own: never from an arena
 fn dr_alloc_keep(size): i64 {
     if (dr_alloc_inject() != 0) { return 0; }
-    return dr_alloc_serve(size, 1);
+    return dr_alloc_fresh(dr_alloc_serve(size, 1), size);
 }
 # an allocation that outlives everything, the process's own: what is built once, on first use, and kept in a module
 # global. From the freelist heap (lib/freelist.cyr), zeroed as alloc()'s blocks are; until 0.9.6 it was dr_alloc_keep's,

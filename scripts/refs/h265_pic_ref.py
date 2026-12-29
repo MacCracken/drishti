@@ -771,6 +771,35 @@ def kernels():
                         made[k][4] = clip3(0, top, q0 - d)
                 x = ps.mix(x, summed(made) & 0xFFFFFFFF)
             print('    kat_edges(%d, %d, %d, %d);' % (seed, depth, hor, ps.signed(x)))
+    print('    # h265_db_luma at its thresholds: the first or the last line just within one, at it and past it')
+    for depth in (8, 9, 10):
+        for hor in (0, 1):
+            r, x, up, top = Draw(900 + 2 * depth + hor), 7, depth - 8, (1 << depth) - 1
+            for _ in range(600):
+                noise = (1 + r(3)) << up
+                first = field(r, depth, noise, 8)
+                lines = [[clip3(0, top, v + r(noise + 1)) for v in first] for _ in range(4)]
+                p3, p2, p1, p0, q0, q1, q2, q3 = lines[3 * r(2)]
+                bent, long, over = abs(p2 - 2 * p1 + p0) + abs(q2 - 2 * q1 + q0), abs(p3 - p0) + abs(q0 - q3), abs(p0 - q0)
+                beta, tc, which = (90 + r(38)) << up, (12 + r(12)) << up, r(4)
+                if which == 0:
+                    beta = max(1, 8 * bent + 4 * r(3) - 4 + r(4))
+                if which == 1:
+                    beta = max(1, 8 * (long + r(3) - 1) + r(8))
+                if which == 2:
+                    tc = max(1, 2 * over // 5 + r(3))
+                if which == 3:
+                    beta = max(1, bent * 2 + r(5))
+                made = [q[:] for q in lines]
+                de, dep, deq = luma_decisions(lambda i, k: lines[k][4 + i], beta, tc)
+                for k in range(4 if de else 0):
+                    a, b = luma_sample(lines[k][3::-1], lines[k][4:], de, dep, deq, tc, top)
+                    for i, v in enumerate(a):
+                        made[k][3 - i] = v
+                    for i, v in enumerate(b):
+                        made[k][4 + i] = v
+                x = ps.mix(x, summed(made) & 0xFFFFFFFF)
+            print('    kat_limits(%d, %d, %d, %d);' % (900 + 2 * depth + hor, depth, hor, ps.signed(x)))
     print('    # h265_sao_edge and h265_sao_band: blocks of any size and offset, some of the CTBs around not to be compared with')
     for depth in (8, 9, 10):
         seed += 1

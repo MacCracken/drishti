@@ -112,6 +112,121 @@ fn slow_terminate(): i64 {
     return 0;
 }
 
+fn slow_bin(p): i64 {   # 9.3.4.3.2 with the context variable at p, by the engine's table of its states (test_tables)
+    var s = load8(p);
+    var row = load64(H265_CABAC_T + (s * 8));
+    var lps = (row >> (((S_Range >> 6) & 3) * 8)) & 255;
+    var bin = s & 1;
+    S_Range = S_Range - lps;
+    if (S_Offset >= S_Range) {
+        bin = 1 - bin;
+        S_Offset = S_Offset - S_Range;
+        S_Range = lps;
+        store8(p, (row >> 40) & 255);
+    } else { store8(p, (row >> 32) & 255); }
+    while (S_Range < 256) { S_Range = S_Range << 1; S_Offset = (S_Offset << 1) | slow_bit(); }
+    return bin;
+}
+# h265_cabac_run and h265_cabac_bin against it: the flags of the positions n to 1, and the engine behind them
+fn same_run(cb, model, c, row, n): i64 {
+    var got[32];   # bytes
+    var want[32];
+    dr_fill(&got, 0, 32);
+    dr_fill(&want, 0, 32);
+    store8(&want, 77);
+    store8(&got, 77);
+    var m = 1;   # (one position is there already)
+    var k = n;
+    while (k > 0) {
+        if (slow_bin(model + c + load8(row + k)) != 0) { store8(&want + m, k); m = m + 1; }
+        k = k - 1;
+    }
+    var same = h265_cabac_run(cb, c, row, n, &got, 1) == m;
+    while (k < 32) {
+        same = same && (load64(&got + k) == load64(&want + k));
+        k = k + 8;
+    }
+    same = same && (load64(cb + H265CB_RANGE) == S_Range) && (h265_cabac_pos(cb) == S_Pos);
+    same = same && ((load64(cb + H265CB_VALUE) >> load64(cb + H265CB_BITS)) == S_Offset);
+    return same && (load64(cb + H265CB_BITS) >= 16) && (dr_sum64(DR_SUM_START, cb + H265CB_CTX, H265CTX_COUNT)
+        == dr_sum64(DR_SUM_START, model, H265CTX_COUNT));
+}
+fn test_run(): i64 {
+    var cb = h265_cabac_new();
+    var buf = alloc(64);
+    var model = alloc(H265CB_BANK);
+    S_Buf = buf;
+    S_Len = 48;
+    h265_cabac_data(cb, buf, 48);
+    var row[16];   # bytes
+    var x = 99;
+    var all = 1;
+    var turn = 0;
+    while (turn < 400) {   # any data, more and more of it zeros; any states
+        var i = 0;
+        while (i < 64) {
+            x = (x * 1103515245) + 12345;
+            var b = (x >> 16) & 255;
+            if (((x >> 24) & 7) < (turn & 7)) { b = 0; }
+            store8(buf + i, b);
+            i = i + 1;
+        }
+        store8(buf, load8(buf) & 127);
+        dr_copy(model, cb + H265CB_CTX, H265CB_BANK);
+        i = 0;
+        while (i < H265CTX_COUNT) {
+            x = (x * 1103515245) + 12345;
+            store8(model + i, (x >> 16) % 124);
+            i = i + 1;
+        }
+        dr_copy(cb + H265CB_CTX, model, H265CB_BANK);
+        slow_start(0);
+        h265_cabac_start(cb, 0);
+        i = 1;
+        while (i < 16) {
+            store64(&row, x & 0x0707070707070707);
+            store64(&row + 8, (x >> 3) & 0x0707070707070707);
+            all = all && same_run(cb, model, turn % 60, &row, i);
+            all = all && (h265_cabac_bin(cb, i) == slow_bin(model + i));
+            i = i + 1;
+        }
+        turn = turn + 1;
+    }
+    assert(all, "a run of flags is as many bins of 9.3.4.3.2");
+    # ivlOffset at ivlCurrRange less the state's part, one below and one above, and nothing but zeros behind it
+    dr_fill(buf, 0, 64);
+    store64(&row, 0);
+    store64(&row + 8, 0);
+    var s = 0;
+    while (s < 124) {
+        var range = 256;
+        while (range < 511) {
+            var off = 0 - 1;
+            while (off < 2) {
+                var way = 0;
+                while (way < 2) {   # the run, and the one bin
+                    dr_fill(cb + H265CB_CTX, s, H265CB_BANK);
+                    dr_fill(model, s, H265CB_BANK);
+                    slow_start(0);
+                    h265_cabac_start(cb, 0);
+                    S_Range = range;
+                    S_Offset = range - ((load64(H265_CABAC_T + (s * 8)) >> (((range >> 6) & 3) * 8)) & 255) + off;
+                    store64(cb + H265CB_RANGE, S_Range);
+                    store64(cb + H265CB_VALUE, S_Offset << load64(cb + H265CB_BITS));
+                    if (way == 0) { all = all && same_run(cb, model, 5, &row, 1); }
+                    else { all = all && (h265_cabac_bin(cb, 5) == slow_bin(model + 5)); }
+                    way = way + 1;
+                }
+                off = off + 1;
+            }
+            range = range + 1;
+        }
+        s = s + 1;
+    }
+    assert(all, "at the border between the two, in every state and at every range");
+    return 0;
+}
+
 fn test_engine(): i64 {
     var cb = h265_cabac_new();
     var buf = alloc(64);
@@ -315,6 +430,7 @@ fn main(): i64 {
     test_contexts();
     test_group("the engine");
     test_engine();
+    test_run();
     test_finish();
     test_remaining();
     test_group("every bin of small random streams");

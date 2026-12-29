@@ -947,7 +947,7 @@ def gate_h265_decode(at):
     expect(told(held=0, right=0)[0] == 'MATCHED', 'a stream without hashes')
     for what, args, says in (
             ('a hash that is not checked', dict(held=1), '[1] checked, HM finds 2 right'), ('one too many', dict(held=3), '[3] checked'),
-            ('other pictures the second time', dict(twice='others'), 'the third time'), ('more memory for them', dict(more=8), '8 bytes more'),
+            ('other pictures the second time', dict(twice='others'), 'in memory full of garbage'), ('more memory for them', dict(more=8), '8 bytes more'),
             ('more than there may be', dict(memory=4000000), 'the most there may be'),
             ('a picture that says it was not checked', dict(says_held=2), '2 of 3 pictures say'),
             ('a picture that its hash says is another', dict(late='e=60'), "60, 'none'"), ('other pictures then', dict(late='printf other > build/h265-out.yuv'), 'with hashes'),

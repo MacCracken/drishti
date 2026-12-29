@@ -37,8 +37,8 @@ SECTIONS:
            counts them as well.
   decode   every stream through the streaming decoder (0.10.2; src/h265_dec.cyr, programs/h265-decode.cyr): it comes out
            whole, to the published MD5 of all its pictures in output order; and once more with each picture held to the hash the
-           stream has of it (0.10.5), as many as HM finds right; and by the same decoder twice more, what it frees poisoned,
-           the third time to the same pictures without a byte more of memory, all of it within ADR 0002's bound.
+           stream has of it (0.10.5), as many as HM finds right; and by a decoder made in memory full of garbage, what it
+           frees poisoned, to the same pictures; behind a reset without a byte more of memory, all of it within ADR 0002's bound.
   layers   every stream whose pictures are of several temporal sub-layers, the later versions' base layers among them, decoded up
            to each but its highest (0.10.4; h265_decoder_set_highest_tid): what comes out is HM's file for the same choice, and
            fewer pictures than of the whole.
@@ -937,12 +937,12 @@ def decode_case(v, stream):
         checked, wd = [], os.path.join(WORK, 'decode-' + v.name)
         again = decoded(stream, wd, None, checked, True)
         said, why = hm_said(v, judged(v, stream))
-        if why is None:   # and by the same decoder twice more, what it frees poisoned: the same pictures, and no more memory
+        if why is None:   # and by a decoder in memory full of garbage, what it frees poisoned: the same pictures; and no more memory
             value = lambda u, name: next(x for n_, _, x in u if n_ == name)
             sizes = [(value(u, 'pic_width_in_luma_samples'), value(u, 'pic_height_in_luma_samples')) for t, u in hm_kinds(hm_units(v, judged(v, stream))[0]) if t == 'SPS']
             bound = SAMPLE * max(w * h for w, h in sizes) + WIDE * max(w for w, _ in sizes) + UNIT * max(map(len, raw_units(stream)), default=0) + FIXED
             if file_md5(os.path.join(wd, 'build', 'h265-out2.yuv')) != md5 or SAID['more']:
-                why = 'the third time: other pictures, or %d bytes more' % SAID['more']
+                why = 'in memory full of garbage: other pictures, or %d bytes more behind a reset' % SAID['more']
             elif SAID['memory'] > bound:
                 why = '%d bytes of memory, where %d are the most there may be' % (SAID['memory'], bound)
         if why is None:
