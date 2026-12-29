@@ -116,6 +116,11 @@ fn kat_hashed(type, pictures): i64 {
     }
     assert_eq(seen, pictures, "a hash behind each picture");
     if (type == H265_HASH_MD5) { odd_hashes(pictures); }
+    if (O_Buf == 0) {
+        O_Buf = alloc(S_Len + 8);
+        O_Len = S_Len;
+        dr_copy(O_Buf, S_Buf, S_Len);
+    }
     S_Len = 0;
     return 0;
 }
@@ -260,6 +265,39 @@ fn test_depths(): i64 {
     return 0;
 }
 
+# ---- every allocation failed in turn, from the decoder's first to the last picture's hash ----
+var O_Buf = 0;
+var O_Len = 0;
+fn oom_op(arg): i64 {
+    D = h265_decoder_new();
+    if (D == 0) { return DR_ERR_OOM; }
+    h265_decoder_set_check_hash(D, 1);
+    var k = 0;
+    var e = DR_OK;
+    while (k < U_N) {
+        if (e == DR_OK) { e = push(k); }
+        if ((e == DR_OK) && (type_of(k) == H265_NAL_SUFFIX_SEI_NUT)) { e = push(k); }   # (its hash twice)
+        k = k + 1;
+    }
+    var end = h265_decoder_flush(D);
+    if (e == DR_OK) { e = end; }
+    if ((e != DR_OK) && (end != e)) { return DR_ERR_OTHER; }
+    while (h265_decoder_output(D) != 0) { k = k + 1; }
+    return e;
+}
+fn test_oom(): i64 {
+    dr_copy(S_Buf, O_Buf, O_Len);
+    S_Len = O_Len;
+    units();
+    var old = D;
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "each failure is DR_ERR_OOM, or no decoder");
+    assert_gt(n, 40, "and there were some");
+    D = old;
+    S_Len = 0;
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     dr_alloc_set_guard(1);
@@ -286,6 +324,7 @@ fn main(): i64 {
     test_group("a decoder that checks them");
     D = h265_decoder_new();
     assert_eq(hashed_all(), 6, "the streams");
+    test_oom();
     assert_eq(h265_decoder_set_check_hash(0, 1), DR_ERR_BOUNDS, "no decoder");
     assert_eq(h265_decoder_hashes_checked(0), 0, "checks none");
     dr_alloc_fail_at(1);

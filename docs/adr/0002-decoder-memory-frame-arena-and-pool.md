@@ -136,9 +136,37 @@ reference picture set is predicted from another could keep 16 pictures whatever 
 8192x8192 took 3.56 GB. What a picture keeps is now held to what the SPS asked for (C.4, 6; `h265_dpb_begin`): the
 same stream ends at its second picture, at 271 MB.
 
-One picture of 16384x16384 takes 1.08 GB by itself (849 MB in 0.10.2), so here too the frame size limit is what bounds an untrusted stream.
+One picture of 16384x16384 took 1.08 GB by itself (849 MB in 0.10.2), so here too the frame size limit is what bounds an
+untrusted stream.
 The witnesses are in `tests/h265_dec.tcyr`: every stream of the suite through one decoder twice, the second time
 poisoned, takes no memory, and every allocation fails in turn.
+
+**A bound with a proof (0.10.5).** Until now the H.265 decoder's memory had figures found by searching. For a caller
+that takes its pictures as they come it is less than 245 bytes a luma sample of the largest picture, 528 a sample of
+its width, four times the longest NAL unit, and 2 MB:
+
+- **19 frames at most.** The pool makes one only when no free frame fits and none is idle, that is when every frame is
+  held now, or was held or taken when the last picture began. What was held then is in the buffer's 17 slots (what
+  became ready since came out of them), and one more was taken: 18, and the new one.
+- **Each less than four of the largest picture's**, 3 bytes a sample, with all that its growth left behind. A buffer
+  is replaced only when it is smaller than a picture, by one at least twice its size: the last is less than twice the
+  largest picture, the one before it less than once, and those before that less than once together. 19 times 4 times 3
+  are 228 bytes a sample.
+- **The grids** grow by the same rule: 0.75 bytes a sample of vectors and references, 0.22 for the filters, a 16-byte
+  record for 16x16 samples in each slot, and 28 bytes a CTB, four times each: some 14 where a picture's sides are not
+  multiples of 16. The filter's lines are 132 bytes a sample of width, and a unit's working memory is as long as the
+  unit, both with the same factor. The parameter sets have two buffers each at most.
+
+The worst a search over patterns of sizes finds is 42 of the largest picture in frames, where the proof has 76
+(`test_bound` in `tests/h265_dpb.tcyr`); the 147 conformance streams take 4 to 56 bytes a sample, and none takes a
+byte more the third time through one decoder, what it frees poisoned (the gate's `decode`). A caller that leaves its
+pictures where they are is stopped at 64 of them, or at 17 of the largest size.
+
+**The largest picture is the caller's to say**, and where it does not it is the largest any level of the standard has,
+142,606,336 luma samples (level 7.2), as H.264's is its standard's; until 0.10.5 it was 16384x16384, which none has.
+By the bound that is 35 GB, and one picture of it takes 580 MB, for 14 KB of stream: a caller with untrusted streams
+sets `h265_decoder_set_frame_size_limit`. For 1920x1088 the bound is 515 MB; a stream of that size with 17 pictures
+takes 111 MB.
 
 The one-shot entry points: `av1_decode_frame` and `av1_decode_obus` take from the global allocator. `av1_decode_obus` is the streaming decoder's walk over `av1_decoder_new_unbounded`, a decoder with no arena or pool. `av1_decode_stream` builds a whole (bounded) decoder per call and abandons it. Each keeps everything it took, for good: they are for tests and one-off decodes.
 

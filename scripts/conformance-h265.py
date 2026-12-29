@@ -37,7 +37,8 @@ SECTIONS:
            counts them as well.
   decode   every stream through the streaming decoder (0.10.2; src/h265_dec.cyr, programs/h265-decode.cyr): it comes out
            whole, to the published MD5 of all its pictures in output order; and once more with each picture held to the hash the
-           stream has of it (0.10.5), as many as HM finds right.
+           stream has of it (0.10.5), as many as HM finds right; and by the same decoder twice more, what it frees poisoned,
+           the third time to the same pictures without a byte more of memory, all of it within ADR 0002's bound.
   layers   every stream whose pictures are of several temporal sub-layers, the later versions' base layers among them, decoded up
            to each but its highest (0.10.4; h265_decoder_set_highest_tid): what comes out is HM's file for the same choice, and
            fewer pictures than of the whole.
@@ -351,10 +352,11 @@ def refs_case(v, stream, mine, theirs):
     return None, n + len(log)
 
 
-def driven(prog, stream, wd, highest=None, check=False):
+def driven(prog, stream, wd, highest=None, check=False, again=False):
     """what a driver says of the stream (what it printed, its exit), in the case's directory wd, whose build/h265-input.265 is the
     stream. ffmpeg and HM may read that file behind it: a driver that changes it would have them judge something else. highest:
-    the highest temporal sub-layer it is asked for, where it is asked; check: whether it holds pictures to their hashes"""
+    the highest temporal sub-layer it is asked for, where it is asked; check: whether it holds pictures to their hashes; again: whether it decodes the
+    stream twice more behind it, by the same decoder"""
     path = os.path.join(wd, 'build', 'h265-input.265')
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if highest is not None:
@@ -362,6 +364,8 @@ def driven(prog, stream, wd, highest=None, check=False):
             f.write('%d' % highest)
     if check:
         open(os.path.join(wd, 'build', 'h265-check'), 'w').close()
+    if again:
+        open(os.path.join(wd, 'build', 'h265-again'), 'w').close()
     with open(path, 'wb') as f:
         f.write(stream)
     r = subprocess.run([prog], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
@@ -507,13 +511,13 @@ def pictures_case(stream, judged_, wd):
     return None, hm
 
 
-def decoded(stream, wd, highest=None, checked=None):
+def decoded(stream, wd, highest=None, checked=None, again=False):
     """(how many pictures the streaming decoder puts out, their file's MD5, its error, the reason's name, None) or (None, .., why not).
     checked: a list, where the pictures are to be held to the stream's hashes: how many were is added to it"""
     shutil.rmtree(wd, ignore_errors=True)
-    r = driven(PROG_DECODE, stream, wd, highest, checked is not None)
+    r = driven(PROG_DECODE, stream, wd, highest, checked is not None, again)
     said = r.stdout.strip().split('\n')[-1]
-    m = re.match(r'SUMMARY pictures=(\d+) error=(\d+) refusal=(\S+) hashes=(\d+) first=(\d+)$', said)
+    m = re.match(r'SUMMARY pictures=(\d+) error=(\d+) refusal=(\S+) hashes=(\d+) first=(\d+) memory=(\d+) more=(\d+)$', said)
     if r.returncode != 0 or m is None:
         return None, None, None, None, '%s ended with exit %d: %s' % (os.path.basename(PROG_DECODE), r.returncode, said[-160:])
     md5 = hashlib.md5()
@@ -522,7 +526,7 @@ def decoded(stream, wd, highest=None, checked=None):
             md5.update(part)
     if checked is not None:
         checked.append(int(m.group(4)))
-    FIRST[:] = [int(m.group(5))]
+    SAID.update(first=int(m.group(5)), memory=int(m.group(6)), more=int(m.group(7)))
     return int(m.group(1)), md5.hexdigest(), int(m.group(2)), m.group(3), None
 
 
@@ -866,7 +870,7 @@ def damaged_case(v):
             (n, _, error, _, why), out = drishti(b, asked)
             if why is not None:
                 return ('damaged', v.name, 'REGRESSED', 'mutant %d (%s): %s' % (k, what, why))
-            runs.append((out, error, FIRST[-1]))
+            runs.append((out, error, SAID['first']))
         kind_, why = damage(clean, *runs, *others(wd, path), size)
         if why is not None:
             return ('damaged', v.name, 'REGRESSED', 'mutant %d (%s): %s' % (k, what, why))
@@ -880,7 +884,10 @@ def damaged_case(v):
     return done('damaged', v, said)
 
 
-FIRST = []   # how many pictures came out before the flush, by run
+SAID = {}   # what else the driver said of its last run: how many pictures came out before the flush, the bytes the decoder took,
+# and how many more when it decoded the stream again
+SAMPLE, WIDE, UNIT, FIXED = 245, 528, 4, 1 << 21   # ADR 0002's bound (0.10.5): bytes a luma sample of the largest picture, a sample
+# of its width, a byte of the longest NAL unit, and besides
 
 
 def decode_case(v, stream):
@@ -890,16 +897,24 @@ def decode_case(v, stream):
     elif why is None and md5 != v.md5:
         why = '%d pictures, MD5 %s, published %s' % (n, md5, v.md5)
     if why is None:   # once more, each picture held to its hash (0.10.5): as many as HM finds right, and the same file
-        checked = []
-        again = decoded(stream, os.path.join(WORK, 'decode-' + v.name), None, checked)
+        checked, wd = [], os.path.join(WORK, 'decode-' + v.name)
+        again = decoded(stream, wd, None, checked, True)
         said, why = hm_said(v, judged(v, stream))
+        if why is None:   # and by the same decoder twice more, what it frees poisoned: the same pictures, and no more memory
+            value = lambda u, name: next(x for n_, _, x in u if n_ == name)
+            sizes = [(value(u, 'pic_width_in_luma_samples'), value(u, 'pic_height_in_luma_samples')) for t, u in hm_kinds(hm_units(v, judged(v, stream))[0]) if t == 'SPS']
+            bound = SAMPLE * max(w * h for w, h in sizes) + WIDE * max(w for w, _ in sizes) + UNIT * max(map(len, raw_units(stream)), default=0) + FIXED
+            if file_md5(os.path.join(wd, 'build', 'h265-out2.yuv')) != md5 or SAID['more']:
+                why = 'the third time: other pictures, or %d bytes more' % SAID['more']
+            elif SAID['memory'] > bound:
+                why = '%d bytes of memory, where %d are the most there may be' % (SAID['memory'], bound)
         if why is None:
             right = len(re.findall(r'\[(?:MD5|CRC|Checksum):[^\]]*\(OK\)\]', said))
             if again != (n, md5, 0, 'none', None) or checked != [right]:
                 why = 'with hashes: %s, %s checked, HM finds %d right' % (again, checked, right)
     if why is not None:
         return ('decode', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
-    return done('decode', v, '%d pictures, the published MD5, %d held to a hash' % (n, right))
+    return done('decode', v, '%d pictures, the published MD5, %d held to a hash, %.0f bytes a sample' % (n, right, SAID['memory'] / max(w * h for w, h in sizes)))
 
 
 class Orders:

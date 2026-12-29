@@ -5,12 +5,15 @@
 #   IN   build/h265-input.265    the byte stream
 #        build/h265-highest      if it is there: a digit, the highest temporal sub-layer to decode (0.10.4)
 #        build/h265-check        if it is there: the pictures are held to the stream's hashes (0.10.5)
+#        build/h265-again        if it is there: the stream twice more, each behind a reset, with all that the decoder
+#                                frees poisoned, the last time into build/h265-out2.yuv (0.10.5)
 #   OUT  build/h265-out.yuv      every picture the decoder outputs, in its order: Y, Cb, Cr by rows, a sample of one
 #   byte
 #                                where luma and chroma have 8 bits, else each of two, the lowest first (HM's file)
-#   stdout: "SUMMARY pictures=N error=E refusal=R hashes=H first=F", E the decoder's error, R the name of its reason, H
-#   how many pictures were held to a hash and F how many came out before the flush. Exit 0 when the file is whole,
-#   whatever E is.
+#   stdout: "SUMMARY pictures=N error=E refusal=R hashes=H first=F memory=M more=K", E the decoder's error, R the name
+#   of its reason, H how many pictures were held to a hash, F how many came out before the flush, M how many bytes the
+#   decoder took and K how many more the last time (a stream of several sizes may settle in two). Exit 0 when the file
+#   is whole, whatever E is.
 #
 # Build: cyrius build programs/h265-decode.cyr build/drishti-h265-decode
 
@@ -23,6 +26,7 @@ var H265d_Fd = 0;
 var H265d_Bad = 0;
 var H265d_Row = 0;     # a row of samples as they are written
 var H265d_Count = 0;
+var H265d_Mute = 0;    # 1: pictures are taken and not written
 
 fn h265d_write(p, n): i64 {
     var at = 0;
@@ -38,6 +42,7 @@ fn h265d_write(p, n): i64 {
 }
 fn h265d_picture(f): i64 {
     H265d_Count = H265d_Count + 1;
+    if (H265d_Mute != 0) { return 0; }
     var wide = (dr_frame_plane_depth(f, 0) > 8) || (dr_frame_plane_depth(f, 1) > 8);
     var c = 0;
     while (c < 3) {
@@ -63,30 +68,8 @@ fn h265d_picture(f): i64 {
     return 0;
 }
 
-fn main(): i64 {
-    alloc_init();
-    var buf = alloc(H265D_MAX_INPUT);
-    H265d_Row = alloc(DR_FRAME_MAX_DIM);
-    var len = file_read_all("build/h265-input.265", buf, H265D_MAX_INPUT);
-    if (len <= 0) {
-        print("no input\n", 9);
-        return 2;
-    }
-    H265d_Fd = file_open("build/h265-out.yuv", 577, 420);   # write, create, truncate; 0644
-    var d = h265_decoder_new();
-    if ((H265d_Fd < 0) || (d == 0) || (dr_tr_enable(4096, 16) != DR_OK)) {
-        print("no output\n", 10);
-        return 2;
-    }
-    DR_TR_ON = 0;
-    var tid[8];   # bytes
-    if (file_read_all("build/h265-highest", &tid, 8) > 0) {
-        if (h265_decoder_set_highest_tid(d, load8(&tid) - 48) != DR_OK) {
-            print("no such sub-layer\n", 18);
-            return 2;
-        }
-    }
-    if (file_exists("build/h265-check") != 0) { h265_decoder_set_check_hash(d, 1); }
+# the stream through d: how many pictures came out before the flush
+fn h265d_stream(d, buf, len): i64 {
     var at = 0;
     var e = DR_OK;
     while ((at < len) && (e == DR_OK)) {
@@ -106,19 +89,69 @@ fn main(): i64 {
         h265d_picture(g);
         g = h265_decoder_output(d);
     }
+    return first;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var buf = alloc(H265D_MAX_INPUT);
+    H265d_Row = alloc(DR_FRAME_MAX_DIM);
+    var len = file_read_all("build/h265-input.265", buf, H265D_MAX_INPUT);
+    if (len <= 0) {
+        print("no input\n", 9);
+        return 2;
+    }
+    H265d_Fd = file_open("build/h265-out.yuv", 577, 420);   # write, create, truncate; 0644
+    var before = dr_alloc_global_bytes();
+    var d = h265_decoder_new();
+    if ((H265d_Fd < 0) || (d == 0) || (dr_tr_enable(4096, 16) != DR_OK)) {
+        print("no output\n", 10);
+        return 2;
+    }
+    DR_TR_ON = 0;
+    var tid[8];   # bytes
+    if (file_read_all("build/h265-highest", &tid, 8) > 0) {
+        if (h265_decoder_set_highest_tid(d, load8(&tid) - 48) != DR_OK) {
+            print("no such sub-layer\n", 18);
+            return 2;
+        }
+    }
+    if (file_exists("build/h265-check") != 0) { h265_decoder_set_check_hash(d, 1); }
+    var first = h265d_stream(d, buf, len);
     file_close(H265d_Fd);
+    var memory = dr_alloc_global_bytes() - before;
+    var pictures = H265d_Count;
+    var hashes = h265_decoder_hashes_checked(d);
+    if (file_exists("build/h265-again") != 0) {
+        H265d_Fd = file_open("build/h265-out2.yuv", 577, 420);
+        if (H265d_Fd < 0) { return 2; }
+        dr_alloc_set_poison(1);
+        h265_decoder_reset(d);
+        H265d_Mute = 1;
+        h265d_stream(d, buf, len);
+        H265d_Mute = 0;
+        memory = dr_alloc_global_bytes() - before;
+        h265_decoder_reset(d);
+        h265d_stream(d, buf, len);
+        file_close(H265d_Fd);
+        dr_alloc_set_poison(0);
+    }
     DR_TR_ON = 1;
     dr_tr_clear();
     dr_tr_text("SUMMARY pictures=");
-    dr_tr_num(H265d_Count);
+    dr_tr_num(pictures);
     dr_tr_text(" error=");
     dr_tr_num(h265_decoder_err(d));
     dr_tr_text(" refusal=");
     dr_tr_text(h265_refusal_name(h265_decoder_refusal(d)));
     dr_tr_text(" hashes=");
-    dr_tr_num(h265_decoder_hashes_checked(d));
+    dr_tr_num(hashes);
     dr_tr_text(" first=");
     dr_tr_num(first);
+    dr_tr_text(" memory=");
+    dr_tr_num(memory);
+    dr_tr_text(" more=");
+    dr_tr_num(dr_alloc_global_bytes() - before - memory);
     dr_tr_text("\n");
     print(dr_tr_buf(), dr_tr_len());
     if (H265d_Bad != 0) { return 2; }
