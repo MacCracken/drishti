@@ -81,9 +81,9 @@ fewer than openh264's (`scripts/h264-bd.py`; the gate measures it against openh2
 reachable target within 0.6% on steady footage, at 1.3 to 2.9 dB more than openh264 at the same bits
 ([`docs/benchmarks.md`](docs/benchmarks.md)). It is slow: 5.5 pictures a second at 352x288.
 
-**Gates at 0.10.2:** `make test` 88 suites, 57,576 assertions; `make fuzz` 7,482 assertions over twelve
+**Gates at 0.10.3:** `make test` 90 suites, 59,506 assertions; `make fuzz` 7,483 assertions over twelve
 harnesses; `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263
-matched / 0 regressed / 0 skipped; `make conformance-h265` 1155 matched / 0 regressed / 0 skipped.
+matched / 0 regressed / 0 skipped; `make conformance-h265` 1176 matched / 0 regressed / 0 skipped.
 
 The other two families are not done:
 - **H.265** — Main and Main 10 decode (8 to 10 bits, 4:2:0), every conformance stream of version 1 bit-exact: I, P and B

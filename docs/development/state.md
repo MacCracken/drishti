@@ -17,7 +17,11 @@ The reviews found no conforming stream decoded wrongly and no crash. They found 
 KB took 3.56 GB; there since 0.10.2), x265 streams with three temporal layers shown out of order (they break C.4, and the
 other decoders order them), 22 of 393 planted faults that no suite saw, and five ways to have the gate pass a decoder it
 had not looked at. All repaired, each with a witness (CHANGELOG).
-- **Gates at the cut:** @SGATES@
+- **Gates at the cut:** make test 90 suites, 59,506 assertions; fuzz 7,483 over twelve harnesses; `make conformance-h265`
+  1176 / 0 / 0 (hm 147, ff 147, refs 147, data 147, random 41, pictures 147, drawn 41, decode 147, order 21, moves 21, scope
+  170); `make conformance` 9311 / 0 / 0 / 0 and `make conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`), each whole on a
+  frozen copy: AV1's from bite 5, behind which nothing of the library changed but a comment; H.264's from bite 6; H.265's from
+  the cut's own tree. build / lint / fmt-check / vet / version-check / dist-check / tools-test exit 0; every program builds.
 
 **0.10.2** — cut 2026-12-28. **H.265 decodes its first pictures: those of I slices, bit for bit.** Bites, each committed as it
 landed: HM's pictures in the three states they go through, and a port of clause 8 that makes the same

@@ -108,7 +108,7 @@ CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'data': 147, 'random': 41, 'pictures
          'order': 21, 'moves': 21, 'scope': 170}
 SEEDS = 10   # random streams a case, of all but the last
 THINGS = 1469   # what the 400 have between them, as the port counts it (random_stream's Picture.seen), no more and no less
-SHOWN = 884    # and what the 400 pictures of `drawn` have, as their port counts it (Decoded.shown)
+SHOWN = 863    # and what the 400 pictures of `drawn` have, as their port counts it (Decoded.shown)
 ORDERED = 67   # and what the 400 streams of `order` have (h265_out_ref's things)
 MOVED = 1097   # and the 400 of `moves`, of what P and B slices alone have (h265_inter_ref.OWN)
 TIMEOUT = 600   # seconds a program may take over one stream
