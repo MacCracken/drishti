@@ -13,10 +13,10 @@ SECTIONS:
            one libvpx reads there, and so is every frame, whole macroblocks of it, those that are not shown too, and the golden, the
            altref and the last picture behind it.
   random   2,000 streams of small pictures, fifty a case, drawn by a port of the RFC's decoding process (scripts/refs/vp8_ref.py) for what
-           the 62 do not have: the port says which bools it wrote, and drishti and libvpx read those; the pictures are libvpx's, as in `bools`,
-           and ffmpeg's. Where one of these two is known to read something otherwise than the RFC's own decoder (`said` in the port says what
-           and why) the other alone judges. One case more counts what the port saw happen in all of them, and how many nobody judges: no
-           more and no less than when the figures were written down.
+           the 62 do not have. The port says which bools it wrote and what the pictures are (scripts/refs/vp8_pic_ref.py): drishti has all of
+           those; libvpx has them too, as in `bools`, and ffmpeg has the pictures. Where one of these two is known to read something
+           otherwise than the RFC's own decoder (`said` in the port says what and why) it is not asked. One case more counts what the port saw
+           happen in all of them, and how many rest on the port alone: no more and no less than when the figures were written down.
   damaged  the 14 streams of tests/vp8/seeds, each 60 times with bits turned and frames cut, lost or exchanged: the port says which
            frames are to be refused, and drishti refuses those and no other; what it decodes, put together again, is judged as in `random`.
   large    the same of 12 streams whose pictures are up to 16,383 samples wide or high, two a case.
@@ -59,6 +59,7 @@ def load(name, *path):
 
 lib = load('conflib', 'scripts', 'conflib.py')
 ref = load('vp8_ref', 'scripts', 'refs', 'vp8_ref.py')
+pic = load('vp8_pic_ref', 'scripts', 'refs', 'vp8_pic_ref.py')
 vpx = load('vpx_ref', 'scripts', 'refs', 'vpx_ref.py')
 WORK = os.path.join(ROOT, 'build', 'vp8-conformance')
 SEEDS_AT = os.path.join(ROOT, 'tests', 'vp8', 'seeds')
@@ -70,8 +71,8 @@ CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'l
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 HURT = 60        # damaged streams a case
-THINGS = 562     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
-NOBODY = 121     # and how many of them both judges are known to read otherwise
+THINGS = 641     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
+PORT = 121       # and how many of them rest on it alone: libvpx and ffmpeg are both known to read them otherwise
 TIMEOUT = 300    # seconds a program may take over one stream
 
 
@@ -250,12 +251,12 @@ def damaged_case(v, wd):
         if not good:
             continue
         clean, s, alone = ref.ivf(good, 64, 64), ref.Stream(tables), set()
-        wrote = []
+        wrote, made = [], pic.Pictures(tables)
         for f, b in zip(good, ref.read(clean, s)):
-            wrote += b
+            wrote += b + [made.make(s, not f[0] & 1)]
             alone |= ref.said(s, not f[0] & 1)
         said, why = driven(PROG_BOOLS, wd, clean)
-        bad = why or first_difference([x for x in said[0] if x.startswith('b ')], wrote)
+        bad = why or first_difference([x for x in said[0] if x[0] in 'bp'], wrote)
         if bad:
             return 'mutant %d: drishti and the port, %s' % (k, bad)
         if [x for x in got[0] if x[0] in 'bp'] != [x for x in said[0] if x[0] in 'bp']:
@@ -280,7 +281,7 @@ def random_case(v, wd):
         got, why = driven(PROG_BOOLS, wd, stream)
         if got is None:
             return 'seed %d: %s' % (seed, why)
-        bad = first_difference([x for x in got[0] if x.startswith('b ')], [x for frame in wrote for x in frame])
+        bad = first_difference([x for x in got[0] if x[0] in 'bp'], [x for frame in wrote for x in frame])
         if bad:
             return 'seed %d: drishti and the port, %s' % (seed, bad)
         bad = judged(wd, stream, alone, got, asked)
@@ -294,17 +295,17 @@ def random_case(v, wd):
 
 def variety(cases):
     """what the random streams had between them, when all of them were judged"""
-    seen, nobody, streams = set(), 0, set()
+    seen, alone, streams = set(), 0, set()
     for v in cases:
         path = os.path.join(WORK, 'had-' + v.name)
         if not os.path.exists(path):
             return 'random', 'random-all', 'REGRESSED', 'not all of them were judged'
         with open(path) as f:
             a, b, c = json.load(f)
-        seen, nobody, streams = seen | set(a), nobody + b, streams | set(c)
-    got = '%d different streams, %d things in them, %d that nobody judges' % (len(streams), len(seen), nobody)
-    right = (len(streams), len(seen), nobody) == (len(cases) * SEEDS, THINGS, NOBODY)
-    return 'random', 'random-all', 'MATCHED' if right else 'REGRESSED', got if right else got + ', not %d, %d and %d' % (len(cases) * SEEDS, THINGS, NOBODY)
+        seen, alone, streams = seen | set(a), alone + b, streams | set(c)
+    got = '%d different streams, %d things in them, %d on the port alone' % (len(streams), len(seen), alone)
+    right = (len(streams), len(seen), alone) == (len(cases) * SEEDS, THINGS, PORT)
+    return 'random', 'random-all', 'MATCHED' if right else 'REGRESSED', got if right else got + ', not %d, %d and %d' % (len(cases) * SEEDS, THINGS, PORT)
 
 
 def tables_case(v, wd):

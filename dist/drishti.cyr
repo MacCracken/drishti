@@ -73923,7 +73923,7 @@ fn vp8_read_mb(s, b, m, above, left, corner, seg, x, y, cols, rows): i64 {
 enum Vp8Token {
     VP8TK_COEFS = 400;          # coefficients of a macroblock
     VP8TK_Y2    = 384;          # the first of Y2
-    VP8TK_ANY   = 0x2000000;    # some block has a token (bit 25); bits 0 to 24: block i has one behind its first place
+    VP8TK_ANY   = 0x1000000;    # some block has a token (bit 24); bits 0 to 23: block i has one behind its first place
 }
 
 # 14.1 with what the RFC's decoder does for Y2 and chroma (20.4, dequant_init): the six factors of quantizer index q
@@ -74041,7 +74041,6 @@ fn vp8_read_tokens(b, probs, above, left, y2, f, c): i64 {
         store8(above + 8, n > 0);
         store8(left + 8, n > 0);
         if (n > 0) { got = VP8TK_ANY; }
-        if (n > 1) { got = got | 0x1000000; }
         type = 0;
         first = 1;
     }
@@ -74776,14 +74775,17 @@ fn vp8_loop_picture(s, f, bytes, cols, rows): i64 {
 #
 # ERRORS stay (as src/h264_dec.cyr's and src/h265_dec.cyr's do): what comes behind one would be predicted from pictures
 # and read by probabilities that are not there. vp8_decoder_reset goes on from the next key frame, which needs nothing
-# from before it. A frame before the first key frame is VP8_ERR_NO_KEY_FRAME and is passed over: nothing stops.
+# from before it. A frame that is none, by its first bit, before the first key frame or behind a reset is
+# VP8_ERR_NO_KEY_FRAME and is passed over, damaged or not: nothing stops.
 #
 # DATA THAT END EARLY are an error, DR_ERR_TRUNCATED: a partition whose bools reach past its bytes. The RFC's decoder
 # reads zeros there; libvpx shows the picture and calls it corrupted. It is the one thing by which VP8 can say that
 # something was lost.
 #
-# MEMORY (ADR 0002): four frames, those of the last, golden and altref picture and the one that is made, out of a pool;
-# and for each macroblock two bytes, for each in a row 208.
+# MEMORY (ADR 0002): four frames, those of the last, golden and altref picture and the one that is made, out of a pool:
+# 12 bytes a luma sample of whole macroblocks; and for each macroblock two bytes, for each in a row 208. Where the
+# pictures change their size it is more, for a frame that must grow leaves its old planes behind, and at most five
+# times that: less than 60 bytes a sample of the largest picture there was.
 #
 # WHERE THE RFC SAYS NOTHING: a frame may ask for the golden picture to become the altref one and the altref one the
 # golden (9.7). The RFC's own decoder and libvpx copy to the altref picture first, so that both are the old golden one;
@@ -74798,7 +74800,7 @@ enum Vp8Dec {
     VP8D_POOL     = 8;      # the frames
     VP8D_ARENA    = 16;     # what one frame's headers take
     VP8D_BOOLS    = 24;     # nine bool decoders: the first partition's, then the token partitions'
-    VP8D_WORK     = 32;     # 25 blocks of coefficients, then VP8R_WORK bytes
+    VP8D_WORK     = 32;     # 25 blocks of coefficients, all 0 between macroblocks; then VP8R_WORK bytes
     VP8D_MBS      = 40;     # two rows of Vp8Mb, each one more than the picture is wide: what lies on its left
     VP8D_MBS_ROOM = 48;     # the bytes that are there
     VP8D_ABOVE    = 56;     # 16 bytes for each macroblock of a row: which blocks above have coefficients, 9 of them
@@ -74850,7 +74852,6 @@ fn vp8_decoder_reset(d): i64 {
     store64(d + VP8D_ERR, DR_OK);
     store64(d + VP8D_KEY, 0);
     dr_fill(d + VP8D_REFS, 0, 32);
-    dr_fill(load64(d + VP8D_WORK), 0, VP8TK_COEFS * 2);
     return DR_OK;
 }
 # Refuse pictures of more than `samples` luma samples: DR_ERR_OVERSIZE at their key frame, before anything is taken for
@@ -75105,14 +75106,15 @@ fn vp8_dec_refer(d): i64 {
     return 0;
 }
 
-# A frame of len bytes, 3 or more. DR_OK, its picture made and referred to; or an error
+# A frame of len bytes. DR_OK, its picture made and referred to; or an error
 fn vp8_dec_frame(d, buf, len): i64 {
+    if ((buf == 0) || (len < 0)) { return DR_ERR_BOUNDS; }
+    if (((load8(buf) & 1) != 0) && (load64(d + VP8D_REFS + 8) == 0)) { return VP8_ERR_NO_KEY_FRAME; }
     var e = DR_OK;
     var h = vp8_parse_frame_hdr(buf, len, &e);
     if (h == 0) { return e; }
     var s = load64(d + VP8D_STATE);
     var key = vp8_hdr_key_frame(h);
-    if ((key == 0) && (load64(d + VP8D_REFS + 8) == 0)) { return VP8_ERR_NO_KEY_FRAME; }
     if (key != 0) {
         e = vp8_dec_size(d, h);
         if (e != DR_OK) { return e; }

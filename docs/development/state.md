@@ -2376,9 +2376,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 - `make conformance-vp8` (0.11.0) — VP8's gate: the 62 streams libvpx's own suite decodes (`tests/vp8/vectors.tsv`, cached in
   the gitignored `build/vpx-vectors/`), each picture to its published MD5, in memory full of garbage too (`decode`); every
   bool of every partition with its probability, every frame, shown or not, and each reference picture against a traced libvpx
-  (`bools`; `scripts/refs/vpx_ref.py` builds it in `ref/`); 2,000 streams drawn by a port of the RFC's decoder, for what the 62
-  do not have, judged by libvpx and ffmpeg (`random`: `scripts/refs/vp8_ref.py`), and 12 of up to 16,383 samples a side
-  (`large`); the tables against the RFC's text (`tables`). A minute and a half.
+  (`bools`; `scripts/refs/vpx_ref.py` builds it in `ref/`); 2,000 streams drawn by a port of the RFC's text, for what the 62
+  do not have, bools and pictures held to the port, libvpx and ffmpeg (`random`: `scripts/refs/vp8_ref.py`, `vp8_pic_ref.py`);
+  840 damaged ones, of which the port says what is to be refused (`damaged`); 12 of up to 16,383 samples a side (`large`); the tables against the RFC's text (`tables`). A minute and a half.
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
   (`tests/h265/hevc_v1.tsv`, cached in the gitignored `build/h265-vectors/`), every parameter set, slice segment header
   and picture hash element by element against HM's trace (`hm`) and ffmpeg's (`ff`); every order count, reference mark

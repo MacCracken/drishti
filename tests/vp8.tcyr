@@ -1,11 +1,13 @@
 # tests/vp8.tcyr — VP8 decoded (src/vp8_*.cyr, 0.11.0), held to other people's decoders.
 #
-# The streams are small ones drawn at random by a port of RFC 6386's decoding process (scripts/refs/vp8_ref.py: what it
-# reads is made up as it asks for it), chosen so that all it saw happen in 6,000 of them happens here three times: every
-# mode at every edge, every token, vectors of every fraction in and far out of the picture, segments kept and reset,
-# every filter setting, numbers that do not fit in 16 bits, and pictures that change their size. Their bools are the
-# port's, and libvpx reads the same; their pictures are libvpx's or, where it is known to read something otherwise,
-# ffmpeg's. drishti's own decoder had no part in what is expected.
+# The streams are small ones drawn at random by a port of RFC 6386's decoding process (scripts/refs/vp8_ref.py: what
+# it reads is made up as it asks for it), chosen so that all it saw happen in 4,000 of them happens here three times:
+# every mode at every edge, every token, vectors of every fraction in and far out of the picture, segments kept and
+# reset, every filter setting, numbers that do not fit in 16 bits, samples cut at both ends, and pictures that change
+# their size. Their bools are the port's, and libvpx reads the same; their pictures are libvpx's or, where it is known
+# to read something otherwise, ffmpeg's. drishti's own decoder had no part in what is expected. And each partition of
+# a stream's first frame is cut: by as many bytes as no bool needs, by the port, and the frame decodes; by one more,
+# and it is an error.
 #define VBOOL_TRACE
 include "src/main.cyr"
 include "tests/vp8/drawn.cyr"
@@ -62,6 +64,7 @@ var Bytes = 0;   # of the pictures of the stream decoded last
 var Sum = 0;     # x over them
 var Frames = 0;
 var Bools = 0;
+var Cuts = 0;    # partitions cut
 fn decode(): i64 {
     var err = 0;
     var r = dr_ivf_reader_init(S_Buf, S_Len, &err);
@@ -89,6 +92,40 @@ fn decode(): i64 {
     }
     return DR_OK;
 }
+var T_Buf = 0;   # the first frame with a partition cut
+fn le24(p): i64 { return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16); }
+fn put24(p, v): i64 { store8(p, v); store8(p + 1, v >> 8); store8(p + 2, v >> 16); return 0; }
+# the first frame without the last c bytes of its partition i (0 the first): what the decoder says of it
+fn cut(i, c): i64 {
+    var f = S_Buf + 44;
+    var n = load32(S_Buf + 32);
+    dr_copy(T_Buf, f, n);
+    var parts = load64(load64(D + VP8D_STATE) + VP8S_PARTS);
+    var end = 10 + (le24(f) >> 5);          # where the partition ends
+    var sizes = end;
+    if (i == 0) { put24(T_Buf, (le24(f) & 31) | ((end - 10 - c) << 5)); }
+    else {
+        end = end + (3 * (parts - 1));
+        var k = 1;
+        while ((k < parts) && (k <= i)) { end = end + le24(f + sizes + (3 * (k - 1))); k = k + 1; }
+        if (i == parts) { end = n; }
+        else { put24(T_Buf + sizes + (3 * (i - 1)), le24(f + sizes + (3 * (i - 1))) - c); }
+    }
+    var at = end;
+    while (at < n) { store8(T_Buf + at - c, load8(f + at)); at = at + 1; }
+    vp8_decoder_reset(D);
+    dr_tr_clear();
+    var err = 0;
+    vp8_decoder_decode(D, T_Buf, n - c, &err);
+    return err;
+}
+fn vd_cut(i, spare): i64 {
+    if (i == 0) { vp8_decoder_reset(D); decode(); vp8_decoder_reset(D); }   # (how many partitions it has: cut() asks)
+    var ok = (cut(i, spare) == DR_OK) && (cut(i, spare + 1) == DR_ERR_TRUNCATED);
+    if (ok == 0) { assert_eq(i, 0 - 1, "a partition of so many bytes, and of one fewer"); }
+    Cuts = Cuts + 1;
+    return 0;
+}
 fn vd_stream(seed, frames, x, bytes, y): i64 {
     vp8_decoder_reset(D);
     if (decode() != DR_OK) { assert_eq(vp8_decoder_err(D), DR_OK, "it decodes"); }
@@ -102,6 +139,7 @@ fn vd_stream(seed, frames, x, bytes, y): i64 {
 fn main() {
     alloc_init();
     S_Buf = alloc(4096);
+    T_Buf = alloc(4096);
     S_Hex = alloc(256);
     var i = 0;
     while (i < 16) { store8(S_Hex + load8("0123456789abcdef" + i), i); i = i + 1; }
@@ -111,6 +149,7 @@ fn main() {
     test_group("streams drawn by the port, their bools and their pictures");
     var n = vd_streams();
     assert_gt(n, 40, "as many as there were");
+    assert_gt(Cuts, 2 * n, "and their partitions");
     return assert_summary();
 }
 

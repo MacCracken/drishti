@@ -1209,7 +1209,7 @@ def gate_vp8(at):
     libvpx['code'] = 0
 
     # streams drawn at random, and damaged ones: what the port says of each is made up here
-    port = {'alone': set(), 'wrote': [[x for x in good if x[0] == 'b']]}
+    port = {'alone': set(), 'wrote': [[x for x in good if x[0] in 'bp']]}
     ref.Tables, ref.drawn = lambda: None, lambda seed, tables, large=False: (b'%d' % seed, port['wrote'], port['alone'], {('a', seed)})
     ffmpeg = {'sums': sums}
     g.by_ffmpeg = lambda stream: ffmpeg['sums']
@@ -1226,7 +1226,8 @@ def gate_vp8(at):
     end = {'frames': ['decoded', 'passed', 'decoded', 'refused', 'decoded']}
     ref.damaged, ref.outcomes = lambda *a: b'x', lambda stream, tables: end['frames']
     ref.ivf_frames, ref.ivf, ref.Stream, ref.said = lambda b: [b'\0'] * 5, lambda *a: b'y', lambda t: None, lambda s, key: port['alone']
-    ref.read = lambda b, s: port['wrote']
+    ref.read = lambda b, s: [[x for x in y if x[0] == 'b'] for y in ([port['wrote'][0][i:i + 3] for i in (0, 3, 6)])]
+    g.pic.Pictures = lambda tables: types.SimpleNamespace(make=lambda s, key, n=iter(range(10 ** 6)): port['wrote'][0][2 + 3 * (next(n) % 3)])
     hurt = good[:4] + ['E 1 71'] + good[4:8] + ['E 3 1'] + good[8:]
     plain = g.driven   # (the damaged file is one stream, and what is left of it another)
     for sec in ('random', 'large', 'damaged'):
@@ -1240,9 +1241,10 @@ def gate_vp8(at):
         judged(sec, ff=sums[:1], says='ffmpeg has 1 pictures')
         judged(sec, ff=[sums[1], sums[1]], says='the first other one [0]')
         judged(sec, ff=[], alone=['ffmpeg'], says=none)
-        port['wrote'] = [['b 0 9 ff']]
-        judged(sec, says='drishti and the port')
-        port['wrote'] = [[x for x in good if x[0] == 'b']]
+        for wrong in ('b 0 9 ff', 'p 1 1 1 2'):   # (another bool, another picture)
+            port['wrote'] = [[wrong if x[0] == wrong[0] else x for x in good if x[0] in 'bp']]
+            judged(sec, says='drishti and the port')
+        port['wrote'] = [[x for x in good if x[0] in 'bp']]
     for frames in (['decoded'] * 5, ['decoded', 'refused', 'decoded', 'refused', 'decoded'], end['frames'][:4]):
         was, end['frames'] = end['frames'], frames
         judged('damaged', says='its frames are')
@@ -1252,7 +1254,7 @@ def gate_vp8(at):
     g.driven = plain
     # what they had between them: every one judged, and the figures as written down
     draws = [types.SimpleNamespace(name='r%d' % k, kind='random', seeds=range(k, k + 1)) for k in range(2)]
-    g.SEEDS, g.THINGS, g.NOBODY = 1, 2, 0
+    g.SEEDS, g.THINGS, g.PORT = 1, 2, 0
     libvpx['lines'], ffmpeg['sums'], port['alone'] = good, sums, set()
     driver()
     expect(g.variety(draws)[2] == 'REGRESSED', 'none of them judged')
@@ -1261,8 +1263,8 @@ def gate_vp8(at):
     expect(g.variety(draws)[2] == 'MATCHED', 'all of them: %s' % (g.variety(draws),))
     g.THINGS = 3
     expect(g.variety(draws)[2] == 'REGRESSED', 'a thing less than there was')
-    g.THINGS, g.NOBODY = 2, 1
-    expect(g.variety(draws)[2] == 'REGRESSED', 'another number that nobody judges')
+    g.THINGS, g.PORT = 2, 1
+    expect(g.variety(draws)[2] == 'REGRESSED', 'another number that rests on the port alone')
     ref.tables = lambda: 'x'
     expect(told('tables')[0] == 'REGRESSED', "tables that are not the RFC's")
     with open(os.path.join(ROOT, 'src', 'vp8_prob.cyr')) as f:

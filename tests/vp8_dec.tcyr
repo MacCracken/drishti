@@ -87,8 +87,8 @@ fn frame(): i64 {
     i = 1;
     while (i < parts) {
         store8(Buf + Len, F_Token);
-        store8(Buf + Len + 1, 0);
-        store8(Buf + Len + 2, 0);
+        store8(Buf + Len + 1, F_Token >> 8);
+        store8(Buf + Len + 2, F_Token >> 16);
         Len = Len + 3;
         i = i + 1;
     }
@@ -217,12 +217,22 @@ fn test_errors() {
     assert_eq(vp8_decoder_err(D), DR_ERR_TRUNCATED, "that stays");
     assert_eq(key(1), 0, "whatever comes");
     assert_eq(E, DR_ERR_TRUNCATED, "is not looked at");
+    vp8_decoder_reset(D);
+    key(1);
+    assert_eq(vp8_decoder_key_frame(D), 1, "a key frame decoded last");
     assert_eq(vp8_decoder_reset(D), DR_OK, "a reset");
+    assert_eq(vp8_decoder_key_frame(D), 0, "none is");
     fields();
     F_Key = 0; F_From = 1;
     frame();
     push();
     assert_eq(E, VP8_ERR_NO_KEY_FRAME, "forgets the pictures");
+    vp8_decoder_decode(D, Buf, 1, &E);
+    assert_eq(E, VP8_ERR_NO_KEY_FRAME, "an inter frame cut short is passed over there");
+    store8(Buf, load8(Buf) | 14);
+    push();
+    assert_eq(E, VP8_ERR_NO_KEY_FRAME, "and one of version 7");
+    assert_eq(vp8_decoder_err(D), DR_OK, "nothing stops for them");
     assert_eq(luma(key(1)), 127, "and the next key frame begins");
     # cut anywhere: an error, or bytes that no bool needed
     fields();
@@ -249,10 +259,20 @@ fn test_errors() {
     F_Token = 1; F_H = 16; F_Parts = 3;
     frame();
     assert_eq(luma(push()), 129, "eight of them for one row");
+    vp8_decoder_decode(D, Buf, Len - 1, &E);
+    assert_eq(E, DR_ERR_TRUNCATED, "the last of them empty, which no row needs");
+    vp8_decoder_reset(D);
     store8(Buf + Len - 8 - 21, 200);
     push();
     assert_eq(E, DR_ERR_TRUNCATED, "one that says it is longer than what is there");
     vp8_decoder_reset(D);
+    F_Parts = 1; F_Token = 66051;   # 0x010203: each byte of a size counts
+    n = frame();
+    assert_eq(luma(push()), 129, "partitions of 66,051 bytes");
+    vp8_decoder_decode(D, Buf, n - 66051, &E);
+    assert_eq(E, DR_ERR_TRUNCATED, "and nothing behind the first");
+    vp8_decoder_reset(D);
+    F_Token = 1;
     frame();
     store8(Buf, load8(Buf) | 8);
     push();
@@ -285,6 +305,13 @@ fn test_limits() {
     assert_eq((dr_frame_plane_width(f, 1) * 1000) + dr_frame_plane_height(f, 2), 17009, "chroma rounds up");
     assert_eq(vp8_decoder_set_frame_size_limit(D, 0 - 1), DR_ERR_BOUNDS, "a limit below 0");
     vp8_decoder_set_frame_size_limit(D, 0);
+    vp8_decoder_decode(D, 0, 10, &E);
+    assert_eq(E, DR_ERR_BOUNDS, "without a frame");
+    assert_eq(vp8_decoder_err(D), DR_ERR_BOUNDS, "it stops");
+    vp8_decoder_reset(D);
+    vp8_decoder_decode(D, Buf, 0 - 1, &E);
+    assert_eq(E, DR_ERR_BOUNDS, "with a length below 0");
+    vp8_decoder_reset(D);
     assert_eq(vp8_decoder_decode(0, Buf, Len, &E), 0, "without a decoder");
     assert_eq(E, DR_ERR_BOUNDS, "nothing is decoded");
     var refused = vp8_decoder_reset(0) + vp8_decoder_err(0) + vp8_decoder_set_frame_size_limit(0, 1);
@@ -310,6 +337,35 @@ fn sizes(decoded): i64 {
     }
     return DR_OK;
 }
+# what a new decoder takes for pictures of 320 lines, `from` to 640 samples wide in steps of 16, whose last, golden and
+# altref pictures are three others
+fn taken(from): i64 {
+    var d = D;
+    var bytes = 0;
+    var made = 0;
+    while (made < 2) {   # the frames decoded, then only made
+        var before = dr_alloc_global_bytes();
+        if (made == 0) { D = vp8_decoder_new(); }
+        var w = from;
+        while (w <= 640) {
+            var k = 0;
+            while (k < 5) {
+                fields();
+                F_W = w; F_H = 320;
+                if (k > 0) { F_Key = 0; F_From = 1; F_NewGf = k == 1; F_NewArf = k == 2; }
+                frame();
+                if (made == 0) { push(); if (E != DR_OK) { return 0; } }
+                k = k + 1;
+            }
+            w = w + 16;
+        }
+        before = dr_alloc_global_bytes() - before;
+        if (made == 0) { bytes = before; } else { bytes = bytes - before; }
+        made = made + 1;
+    }
+    D = d;
+    return bytes;
+}
 fn test_memory() {
     test_group("memory");
     vp8_decoder_reset(D);
@@ -323,6 +379,38 @@ fn test_memory() {
     before = dr_alloc_global_bytes();
     sizes(0);
     assert_eq(both, dr_alloc_global_bytes() - before, "once they have been there it takes nothing for them");
+    key(1);
+    before = dr_alloc_global_bytes();
+    var k = 0;
+    while (k < 300) { push(); k = k + 1; }
+    assert_eq(dr_alloc_global_bytes() - before, 0, "nor for the same frame 300 times");
+    # four pictures of 12 bytes a luma sample between them; and what sizes that change leave behind
+    var one = taken(640);
+    assert((one > (12 * 640 * 320)) && (one < ((12 * 640 * 320) + 32768)), "four pictures of one size");
+    var many = taken(16);
+    assert((many > one) && (many < (60 * 640 * 320)), "of forty sizes less than 60 bytes a sample of the largest");
+    # a frame the caller makes behind a call is the caller's, and none of the decoder's pool
+    var err = 0;
+    var had = dr_frame_pool_count(load64(D + VP8D_POOL));
+    dr_frame_new(16, 16, 3, 1, 1, 8, 0, &err);
+    assert_eq(dr_frame_pool_count(load64(D + VP8D_POOL)), had, "a caller's frame is not the decoder's");
+    # pictures a macroblock wider each time: what is kept for a row at least doubles when it grows
+    var room = load64(D + VP8D_MBS_ROOM);
+    var grown = 0;
+    k = 1;
+    while (k <= 200) {
+        fields();
+        F_W = 480 + (k * 16);
+        frame();
+        push();
+        if (load64(D + VP8D_MBS_ROOM) != room) {
+            grown = grown + 1;
+            if (load64(D + VP8D_MBS_ROOM) < (2 * room)) { grown = 100; }
+            room = load64(D + VP8D_MBS_ROOM);
+        }
+        k = k + 1;
+    }
+    assert((grown > 1) && (grown < 5), "it grows a few times for 200 sizes");
     return 0;
 }
 
@@ -357,7 +445,7 @@ fn test_oom() {
 
 fn main() {
     alloc_init();
-    Buf = alloc(65536);
+    Buf = alloc(262144);
     D = vp8_decoder_new();
     test_frames();
     test_references();

@@ -393,8 +393,9 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   level once, behind all the deltas; it keeps the segment map over a key frame, and loses it with a frame that has no
   segments; it exchanges golden and altref; its SIMD transforms do not wrap. (Its command line, not its decoder,
   converts the samples' range when a key frame changes `clamping_type`: ask it for the decoder's pictures with one
-  such value a file.) In each of these libvpx and the RFC's decoder agree, and in libvpx's two ffmpeg and the RFC's: no stream needs
-  drishti's word alone but one that has both kinds (`said` in `scripts/refs/vp8_ref.py`; the gate counts them, 121 of 2,000 random streams).
+  such value a file.) In each of these libvpx and the RFC's decoder agree, and in libvpx's two ffmpeg and the RFC's. A stream that
+  has both kinds, 121 of the gate's 2,000 random ones, rests on the port of the RFC's text alone (`said` in
+  `scripts/refs/vp8_ref.py`; the pictures: `vp8_pic_ref.py`), which makes the pictures of all the others as they do.
 - Read of libvpx beside its results: `vp8/decoder/dboolhuff.h` (`vp8dx_decode_bool`, `vp8dx_bool_error`: the end of the
   buffer), `vp8/encoder/boolhuff.c` (carries), `vp8/vp8_dx_iface.c` (`vp8_peek_si_internal`: a dimension of 0 is a
   corrupt frame), `vp8/decoder/decodeframe.c` (partitions that are empty or not all there), `vp8/common/alloccommon.c`

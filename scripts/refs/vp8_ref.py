@@ -4,7 +4,7 @@
   vp8_ref.py tables           the tables of src/vp8_prob.cyr, from the RFC's text; the gate holds the file to them
   vp8_ref.py read FILE        every bool of an IVF file, a sum for each decoder of each frame, as scripts/refs/vpx_ref.py has
                               libvpx say it: that this port reads as libvpx does
-  vp8_ref.py suite            tests/vp8/drawn.cyr: of 6,000 such streams as few as have between them all that the port saw
+  vp8_ref.py suite            tests/vp8/drawn.cyr: of 4,000 such streams as few as have between them all that the port saw
                               happen in any (`saw`), three times, and what libvpx or ffmpeg makes of them
   vp8_ref.py drawn SEED FILE  a stream drawn at random, which is a valid one: what the port reads is chosen as it asks for it
 
@@ -12,6 +12,7 @@ The text: build/vpx-spec/rfc6386.txt, https://www.rfc-editor.org/rfc/rfc6386.txt
 import collections
 import copy
 import hashlib
+import importlib.util
 import multiprocessing
 import os
 import random
@@ -23,6 +24,15 @@ import tempfile
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 SPEC = os.path.join(ROOT, 'build', 'vpx-spec', 'rfc6386.txt')
 SPEC_SHA256 = 'c044997ae5e26f74dc28569f8866937412b2783e887c96e0c09372af78be411c'
+
+
+def load(name):
+    if name in sys.modules:
+        return sys.modules[name]
+    sp = importlib.util.spec_from_file_location(name, os.path.join(ROOT, 'scripts', 'refs', name + '.py'))
+    m = sys.modules[name] = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(m)
+    return m
 
 
 def spec():
@@ -514,6 +524,7 @@ class Stream:
         t = self.t
 
         def of(table, q):
+            self.saw.add(('index', table is t.dc_q, self.seg, (q > 127) - (q < 0)))
             return table[min(max(q, 0), 127)]
         q, d = self.q, self.q_delta
         if self.seg:
@@ -553,6 +564,7 @@ class Stream:
             self.coded.append((kind, [v * factors[kind][i > 0] for i, v in enumerate(got[0])]))
             return got[1]
         self.saw.add(('skipped', m.skip, y2, above[8], left[8]))
+        m.seg, m.any, m.blocks, had = seg, False, [], len(self.coded)
         if m.skip:
             for o in (above, left):
                 o[:8] = [0] * 8
@@ -565,6 +577,8 @@ class Stream:
             a, v = (i & 3, i >> 2) if i < 16 else (4 + (i - 16 >> 2) * 2 + (i & 1), 4 + (i - 16 >> 2) * 2 + (i >> 1 & 1))
             kind = 2 if i > 15 else 0 if y2 else 3
             above[a] = left[v] = times(kind, self.block(b, kind, above[a] + left[v], int(kind == 0)))
+            m.any = m.any or above[a]
+        m.any, m.blocks = bool(m.any or y2 and above[8]), self.coded[had:]
 
     def narrow(self):
         """whether every number of the frame's transforms fits in 16 bits as it is"""
@@ -644,6 +658,19 @@ def read(data, s=None):
         yield [total(b.said, b.who) for b in s.frame(key, size, Reader(f[at:first], 0), tokens)]
 
 
+def spares(f, tables):
+    """of a key frame's partitions how many of the bytes at the end of each are not needed (Reader.past)"""
+    s, size, first = Stream(tables), tuple(int.from_bytes(f[i:i + 2], 'little') & 0x3fff for i in (6, 8)), 10 + (int.from_bytes(f[:3], 'little') >> 5)
+    s.version = f[0] >> 1 & 7
+
+    def tokens(n):
+        ends = [first + 3 * (n - 1)]
+        for i in range(n - 1):
+            ends.append(ends[-1] + int.from_bytes(f[first + 3 * i:first + 3 * i + 3], 'little'))
+        return [Reader(f[a:b], i + 1) for i, (a, b) in enumerate(zip(ends, ends[1:] + [len(f)]))]
+    return [len(b.data) - (8 * (b.at - 2) + b.count + 15) // 8 for b in s.frame(True, size, Reader(f[10:first], 0), tokens)]
+
+
 def outcomes(data, tables):
     """of each frame of an IVF file of damaged ones what a decoder is to do that conceals nothing: 'decoded', 'passed' for one with no
     key frame before it, or 'refused', and then the ones up to the next key frame are passed"""
@@ -656,7 +683,7 @@ def outcomes(data, tables):
         if key and good:
             size, at = tuple(int.from_bytes(f[i:i + 2], 'little') & 0x3fff for i in (6, 8)), 10
             good = f[3:6] == b'\x9d\x01\x2a' and min(size) > 0
-        if good and not key and not on:
+        if not key and not on:
             yield 'passed'
             continue
         if good:
@@ -805,8 +832,10 @@ class Drawn:
 
 
 def drawn(seed, tables, large=False):
-    """of small pictures, or of one side to the end of its 14 bits (9.1): (the IVF file, the sums of its bools by frame, which judges make other pictures of it)"""
+    """of small pictures, or of one side to the end of its 14 bits (9.1): (the IVF file, by frame the lines of vpx_ref.py for its bools and
+    its pictures, which judges make other pictures of it, what was seen in it)"""
     d, s = Drawn(seed), Stream(tables)
+    made = load('vp8_pic_ref').Pictures(tables)
     if large:
         side = d.r.choice((16383, 16368, 8193, d.r.randint(4096, 16383)))
         d.size = lambda: (side, d.r.randint(1, 16)) if seed & 1 else (d.r.randint(1, 16), side)
@@ -818,7 +847,7 @@ def drawn(seed, tables, large=False):
             size = d.size()
         f, b = d.frame(s, key, size)
         frames.append(f)
-        sums.append([total(x.said, x.who) for x in b])
+        sums.append([total(x.said, x.who) for x in b] + [made.make(s, key)])
     s.saw |= {('alone', a) for a in d.alone}
     return ivf(frames, *first), sums, d.alone, s.saw
 
@@ -826,7 +855,7 @@ def drawn(seed, tables, large=False):
 # ---------------------------------------------------------------- the suite tests/vp8.tcyr: tests/vp8/drawn.cyr
 
 MOST = 700    # bytes of a stream of the suite
-FROM = 6000   # seeds it is chosen among
+FROM = 4000   # seeds it is chosen among
 EACH = 3      # streams that have a thing, where so many do
 
 
@@ -876,18 +905,20 @@ def suite():
     out = ['# tests/vp8/drawn.cyr — made by scripts/refs/vp8_ref.py suite, which says what the streams are. Not to be edited.',
            '# vd_part( hex ) an IVF file, in parts; vd_stream( its seed, how many frames it has, x over the sums of their bools, how',
            '# many bytes the pictures it shows have, x over them ), x as in the lines of scripts/refs/vpx_ref.py. Who made the',
-           '# pictures: libvpx, or ffmpeg where libvpx is known to read something otherwise. %d things are in them.' % things, 'fn vd_streams(): i64 {']
+           '# pictures: libvpx, or ffmpeg where libvpx is known to read something otherwise. %d things are in them.' % things,
+           '# vd_cut( a partition of the first frame, how many of its last bytes no bool needs )', 'fn vd_streams(): i64 {']
     for seed in sorted(chosen):
         b, sums, alone, _ = drawn(seed, tables)
         x = 7
         for frame in sums:
-            for line in frame:
+            for line in frame[:-1]:
                 x = fold(x, int(line.split()[3], 16))
         y, p = 7, pictures(b, alone)
         for v in p:
             y = fold(y, v)
         h = b.hex()
         out += ['    vd_part("%s");' % h[i:i + 104] for i in range(0, len(h), 104)]
+        out += ['    vd_cut(%d, %d);' % x for x in enumerate(spares(next(ivf_frames(b)), tables))]
         out.append('    vd_stream(%d, %d, %d, %d, %d);' % (seed, len(sums), s64(x), len(p), s64(y)))
     return '\n'.join(out + ['    return %d;   # how many' % len(chosen), '}'])
 

@@ -599,16 +599,16 @@ while ((r != 0) && (dr_ivf_next_frame(r, &frame, &frame_len, &pts) == DR_OK)) {
 |---|---|
 | `vp8_decoder_new()` | a streaming decoder, or 0 when memory runs out |
 | `vp8_decoder_decode(dec, buf, len, &err)` | one frame, whole, as an IVF frame or a WebM or Matroska block holds it: its picture, or 0. 0 with `DR_OK` is a frame that shows none (an altref picture, which later ones refer to), or one of no bytes, which an encoder that drops frames leaves: go on showing the picture before it. 0 with `VP8_ERR_NO_KEY_FRAME` (71) is a frame that came before any key frame: it is passed over and nothing stops, so a decode may begin anywhere. Any other error stops the decoder, and every later call says it again until a reset. The picture is 8 bits, 4:2:0, valid until the next `vp8_decoder_decode` or `vp8_decoder_reset`; read it, do not write to it: later pictures are predicted from its samples |
-| `vp8_decoder_reset(dec)` | go on behind an error, or seek: the pictures are forgotten, and what comes is passed over (`VP8_ERR_NO_KEY_FRAME`) up to the next key frame. Memory and the size limit stay |
+| `vp8_decoder_reset(dec)` | go on behind an error, or seek: the pictures are forgotten, and what comes, damaged or not, is passed over (`VP8_ERR_NO_KEY_FRAME`) up to the next key frame. Memory and the size limit stay |
 | `vp8_decoder_err(dec)`, `vp8_err_name(e)` | what stopped it, `DR_OK` for nothing; and an error in words |
 | `vp8_decoder_key_frame(dec)` | 1 when the frame decoded last was a key frame. Of one not decoded yet, the lowest bit of its first byte says it: 0 for a key frame |
 | `vp8_decoder_scale_x(dec)`, `vp8_decoder_scale_y(dec)` | how the last key frame asks a player to scale its pictures up, across and down: 0 not at all, 1 by 5/4, 2 by 5/3, 3 by 2 (9.1). The decoder does not do it, nor does libvpx's |
-| `vp8_decoder_set_frame_size_limit(dec, samples)` | refuse a key frame of more luma samples, `DR_ERR_OVERSIZE`, before memory is taken for it; 0, the default, for what the format allows, 16383x16383. Set it for streams you do not trust: thirty bytes may ask for the largest, whose four pictures are 3.2 GB |
+| `vp8_decoder_set_frame_size_limit(dec, samples)` | refuse a key frame of more luma samples, `DR_ERR_OVERSIZE`, before memory is taken for it; 0, the default, for what the format allows, 16383x16383. Set it for streams you do not trust: thirty bytes may ask for the largest, whose four pictures are 3.2 GB. It bounds the decoder's memory: 12 bytes a luma sample of the picture in whole macroblocks for a stream of one size, less than 60 for any (a frame that has to grow leaves its old planes behind), and besides 2 for each macroblock and 208 for each of a row. And its time, for a picture costs by its samples and not by its bytes: a frame of 4 KB may ask for all of a 16383x16383 picture to be predicted anew, which takes seconds |
 
 A key frame may change the size of the pictures; those that come have their own (`dr_frame_width`). What stops the decoder:
 `DR_ERR_TRUNCATED` for a frame cut short (a partition that is not all there, or that ends before its macroblocks do),
-`VP8_ERR_BAD_START_CODE` (70), `DR_ERR_BAD_HEADER` for a size of 0, an unknown version (4 to 7) or a reference that is none, and
-`DR_ERR_OVERSIZE`. libvpx decodes a frame that ends early by reading zeros, shows it, and calls it corrupted.
+`VP8_ERR_BAD_START_CODE` (70), `DR_ERR_BAD_HEADER` for a size of 0 or a reference that is none, `DR_ERR_UNSUPPORTED` for a version that has no meaning
+(4 to 7), and `DR_ERR_OVERSIZE`. libvpx decodes a frame that ends early by reading zeros, shows it, and calls it corrupted.
 
 ## Where the contracts live
 
