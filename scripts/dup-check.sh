@@ -3,10 +3,13 @@
 # dist/drishti.cyr, whatever a file's `private` line says. Of two definitions of one name Cyrius takes the LAST for
 # every use, textually earlier ones included, and only warns; of two globals, or a global and an enum member, that
 # start with the same value it says nothing, and the two modules share one word. Exit 0 iff every function, global,
-# constant, enum member, enum and struct in src/*.cyr has a name of its own: they are one list here.
+# constant, enum member, enum and struct in src/*.cyr has a name of its own: they are one list here. And, where the rest
+# of the repository is there, iff each function is named at least once more in it (0.10.7: 24 were not).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 exec python3 -I - src/*.cyr <<'PY'
+import glob
+import os
 import re
 import sys
 
@@ -63,6 +66,19 @@ if twice:
     for n in twice:
         print('  %s: %s' % (n, ', '.join(names[n])))
     rc = 1
+if os.path.isdir('tests') and os.path.isdir('docs'):
+    said = {}
+    for path in sys.argv[1:] + [p for d in ('tests', 'programs', 'docs', 'scripts') for p in glob.glob(d + '/**/*.*', recursive=True)]:
+        if os.path.isfile(path) and path.endswith(('.cyr', '.tcyr', '.fcyr', '.bcyr', '.md', '.py', '.sh')):
+            with open(path, encoding='utf-8') as f:
+                for w in re.findall(r'[A-Za-z_]\w*', f.read()):
+                    said[w] = said.get(w, 0) + 1
+    alone = sorted(n for n, at in names.items() if at[0].startswith('fn ') and said[n] == 1)
+    if alone:
+        print('dup-check: functions that nothing in the repository names:')
+        for n in alone:
+            print('  %s: %s' % (n, names[n][0]))
+        rc = 1
 if not count.get('fn'):
     print('dup-check: no function read')
     rc = 1

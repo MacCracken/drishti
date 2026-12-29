@@ -59,6 +59,7 @@ WHAT `check` HOLDS, with nothing taken from HM: a decision's range must split in
 its quarter (read from the standard's text, build/h265-spec/h265-202601.txt: the PDF of ITU-T H.265 (V11) (01/2026), free
 of charge from https://www.itu.int/rec/T-REC-H.265, each page's text as PyMuPDF gives it behind a "<<<PAGE n>>>" line),
 and each range must be the last one renormalized: so no bin is missing from the trace and none is there twice."""
+import hashlib
 import os
 import re
 import subprocess
@@ -317,6 +318,17 @@ def program(name):
     return p
 
 
+def recipe():
+    """what the two programs are made of: the commit, and every line this script puts into it"""
+    return hashlib.sha256(repr((COMMIT, OPEN, PRINTS, BLOCKS)).encode()).hexdigest() + '\n'
+
+
+def current(at):
+    """whether the programs in the directory `at` are those `build` makes now"""
+    p = os.path.join(at, 'made-by')
+    return os.path.exists(p) and open(p).read() == recipe()
+
+
 def build():
     if not os.path.isdir(HM):
         run(['git', 'clone', '-q', '-c', 'advice.detachedHead=false', '--depth', '1', '--branch', TAG, URL, HM])
@@ -346,6 +358,8 @@ def build():
     run(['cmake', '-S', HM, '-B', BUILD, '-DCMAKE_BUILD_TYPE=Release'], stdout=subprocess.DEVNULL)
     jobs = os.environ.get('HM_JOBS', str(max(1, (os.cpu_count() or 2) // 2)))
     run(['nice', 'make', '-C', BUILD, '-j' + jobs, 'TAppDecoder', 'TAppDecoderAnalyser'], stdout=subprocess.DEVNULL)
+    with open(os.path.join(HM, 'bin', 'made-by'), 'w') as f:
+        f.write(recipe())
     print('h265_hm: built ' + ' and '.join(os.path.relpath(program(n), ROOT)
                                             for n in ('TAppDecoderStatic', 'TAppDecoderAnalyserStatic')))
 

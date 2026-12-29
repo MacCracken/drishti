@@ -427,9 +427,16 @@ class Inter(pics.Decoded):
             bs, why = int(straight and crossed), 'one picture twice, %d %d' % (straight, crossed)
         self.show('strength', transform, why, bs)
         self.edge = ('between', *self.between, bs, bool(self.coded[p] or self.coded[q])) if not transform else None
-        if self.edge and not bs:
+        if self.edge and not bs and (not self.edge[-1] or self.differs(x, y, hor)):
             self.show(*self.edge)
         return bs
+
+    def differs(self, x, y, hor):   # (levels beside an edge that is no transform edge: whether bS 1 would change a sample there)
+        rows = [self.s[0][j][:] for j in range(max(y - 4, 0), y + 4)]
+        super().luma_edge(x, y, hor, self.heads[self.slice_at(x, y)], 1)
+        now = self.s[0][max(y - 4, 0):y + 4]
+        self.s[0][max(y - 4, 0):y + 4] = rows
+        return now != rows
 
     def luma_edge(self, x, y, hor, head, bs):   # (an edge between prediction units alone counts for the suite where it changes a sample)
         rows = [self.s[0][j][max(x - 4, 0):x + 4] for j in range(max(y - 4, 0), y + 4)]
@@ -756,7 +763,9 @@ def small_one(seed):
             break
         before = p.poc if p.header.nal else before
     had = {t for p, _, _ in made for t in p.seen | p.shown if str(t[0]) in OWN}
-    return seed, stream_of(units), had, len(made), [pics.ps.signed(v) for v in sums]
+    # that a set names it all the same as one the picture may refer to: so the stream shows that it is gone (8.3.2, NOTE 4)
+    told = sums[-1] not in (0, 1) and any({**p.header.short, **p.header.long}.get(made[1][0].poc) for p, _, _ in made[2:])
+    return seed, stream_of(units), had, len(made), [pics.ps.signed(v) for v in sums], told
 
 
 MOVES = '''# tests/h265/moves.cyr — small random H.265 streams of an I picture and up to four pictures of I, P and B slices
@@ -774,7 +783,8 @@ MOVES = '''# tests/h265/moves.cyr — small random H.265 streams of an I picture
 # what they come to with every vector, over the hashes of its pictures' components in each state, in decoding order,
 # and over the last again with their order counts, in output order. without: that last sum when the second picture
 # never came; 1 when a later slice has it in a list, which is H265_ERR_MISSING_REF; 0 when it is not asked, for
-# there is no third or the order counts behind it would be others.'''
+# there is no third or the order counts behind it would be others. moves_told( seed ): that no list has it and a
+# reference picture set does, which shows that it is missing.'''
 
 
 def suite(n):
@@ -795,7 +805,7 @@ def suite(n):
     if bad:   # (each is what HM makes of it, or there is no suite)
         raise SystemExit([r[:2] for r in bad])
     print(MOVES % n)
-    for i, (seed, stream, _, k, sums) in enumerate(chosen):
+    for i, (seed, stream, _, k, sums, _) in enumerate(chosen):
         if i % 40 == 0:
             print('%sfn moves_%d(): i64 {' % ('    return 0;\n}\n' if i else '', i // 40))
         h = stream.hex()
@@ -806,6 +816,7 @@ def suite(n):
     for k in range((len(chosen) + 39) // 40):
         print('    moves_%d();' % k)
     print('    return %d;   # how many\n}' % len(chosen))
+    print('fn moves_told(seed): i64 { return %s; }' % ' || '.join('(seed == %d)' % f[0] for f in chosen if f[5]))
     print('%d streams have %d things; %d streams, %d bytes' % (n, len(want), len(chosen), sum(len(c[1]) for c in chosen)), file=sys.stderr)
 
 

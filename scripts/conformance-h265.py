@@ -50,7 +50,7 @@ SECTIONS:
            HM's and to the port's: with long-term pictures, lists changed and to 15 entries, weights, vectors to the ends of
            their range, constrained intra prediction, tiles, wavefronts, 8 to 10 bits. One case more counts
            them, and has a block that goes wrong by each of the port's WRONG rules.
-  x265     164 clips encoded here by x265 (0.10.4): each preset at ten sizes, its tools one by one, temporal layers and
+  x265     165 clips encoded here by x265 (0.10.4): each preset at ten sizes, its tools one by one, temporal layers and
            each lower choice of them, 8 and 10 bits. What drishti makes is what most of four others do, HM, ffmpeg,
            libde265 and x265's own reconstruction, of whom one may be alone; and the stream has what it is there for, where a header says so.
   damaged  1,020 mutants of 17 small streams that have a hash behind every picture (tests/h265/seeds, 0.10.5), sixty a case, with
@@ -67,7 +67,7 @@ SECTIONS:
            "nothing" (no picture in the base layer) that none was found, and the flush says H265_ERR_NO_IRAP.
 What is compared: every VPS, SPS and PPS, every slice segment's header and data, every picture hash, whole.
 
-A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random and drawn 41, layers 42, order and moves 21, x265 164, damaged 17, scope 170, each ends MATCHED, REGRESSED or
+A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random and drawn 41, layers 42, order and moves 21, x265 165, damaged 17, scope 170, each ends MATCHED, REGRESSED or
 SKIPPED, and one that could not be judged is REGRESSED. Nothing is scored from an earlier run's files but HM's header
 elements, log, pictures' hashes and sums of the slice data's words, kept under build/h265-hm by the sum of the stream and of the HM that
 read it.
@@ -85,6 +85,7 @@ ENVIRONMENT:
 import gzip
 import hashlib
 import importlib.util
+import inspect
 import os
 import random
 import re
@@ -121,12 +122,12 @@ MANIFEST = os.path.join(ROOT, 'tests', 'h265', 'hevc_v1.tsv')
 BEYOND = os.path.join(ROOT, 'tests', 'h265', 'beyond.tsv')
 URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/%s/%s.zip'
 CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'data': 147, 'random': 41, 'pictures': 147, 'drawn': 41, 'decode': 147,
-         'layers': 42, 'order': 21, 'moves': 21, 'x265': 164, 'damaged': 17, 'scope': 170}
+         'layers': 42, 'order': 21, 'moves': 21, 'x265': 165, 'damaged': 17, 'scope': 170}
 SEEDS = 10   # random streams a case, of all but the last
 THINGS = 1469   # what the 400 have between them, as the port counts it (random_stream's Picture.seen), no more and no less
 SHOWN = 863    # and what the 400 pictures of `drawn` have, as their port counts it (Decoded.shown)
 ORDERED = 87   # and what the 400 streams of `order` have (h265_out_ref's things)
-MOVED = 1097   # and the 400 of `moves`, of what P and B slices alone have (h265_inter_ref.OWN)
+MOVED = 1095   # and the 400 of `moves`, of what P and B slices alone have (h265_inter_ref.OWN)
 TIMEOUT = 600   # seconds a program may take over one stream
 UNSUPPORTED = 7   # DR_ERR_UNSUPPORTED
 
@@ -266,11 +267,16 @@ def hm_read(stream, kept):
     return None
 
 
+def reader(fn):
+    """of a kept file's name: the first digits of the sum of what makes the file of HM's output, so that another reader reads anew"""
+    return '-' + hashlib.sha256(inspect.getsource(fn).encode()).hexdigest()[:8]
+
+
 def hm_units(v, stream):
     """(the units HM read, each a list of (name, length, value), None) or (None, why not)"""
     if not os.path.exists(HM):
         return None, 'skip: no HM (scripts/refs/h265_hm.py build)'
-    key = hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12]
+    key = hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12] + reader(hm_read)
     kept = os.path.join(HM_KEPT, key + '.gz')
     if not os.path.exists(kept):
         with lib.held(HM_KEPT, key + '.gz'):   # (the sections of a stream want it at once)
@@ -296,6 +302,24 @@ def hm_log(v, stream):
         r'POC +(-?\d+) TId: (\d) \( .-SLICE, QP *-?\d+ \) \[DT[^]]*\] \[L0 ([-\d ]*)\] \[L1 ([-\d ]*)\]', said)], why
 
 
+def hm_says(stream, kept, wd):
+    """what HM prints of the stream, into the file `kept`; why not, or None"""
+    shutil.rmtree(wd, ignore_errors=True)
+    os.makedirs(wd)
+    with open(os.path.join(wd, 's.265'), 'wb') as f:
+        f.write(stream)
+    r = subprocess.run([HM_PLAIN, '-b', os.path.join(wd, 's.265'), '-d', '0'], capture_output=True, text=True,
+                       errors='replace', stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    shutil.rmtree(wd, ignore_errors=True)
+    if r.returncode != 0:
+        return 'HM stopped with exit %d' % r.returncode
+    part = kept + '.part.%d' % os.getpid()
+    with gzip.open(part, 'wt') as g:
+        g.write(r.stdout)
+    os.replace(part, kept)
+    return None
+
+
 def hm_said(v, stream):
     """(what HM prints of the stream, None) or (None, why not)"""
     if not os.path.exists(HM_PLAIN):
@@ -303,21 +327,10 @@ def hm_said(v, stream):
     key = hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM_PLAIN)[:12]
     kept = os.path.join(HM_KEPT, key + '.log.gz')
     if not os.path.exists(kept):
-        wd = os.path.join(WORK, 'log-' + v.name)
-        shutil.rmtree(wd, ignore_errors=True)
-        os.makedirs(wd)
-        os.makedirs(HM_KEPT, exist_ok=True)
-        with open(os.path.join(wd, 's.265'), 'wb') as f:
-            f.write(stream)
-        r = subprocess.run([HM_PLAIN, '-b', os.path.join(wd, 's.265'), '-d', '0'], capture_output=True, text=True,
-                           errors='replace', stdin=subprocess.DEVNULL, timeout=TIMEOUT)
-        if r.returncode != 0:
-            return None, 'HM stopped with exit %d' % r.returncode
-        part = kept + '.part.%d' % os.getpid()
-        with gzip.open(part, 'wt') as g:
-            g.write(r.stdout)
-        os.replace(part, kept)
-        shutil.rmtree(wd, ignore_errors=True)
+        with lib.held(HM_KEPT, key + '.log.gz'):   # (refs and decode want it at once)
+            why = None if os.path.exists(kept) else hm_says(stream, kept, os.path.join(WORK, 'log-' + v.name))
+        if why is not None:
+            return None, why
     with gzip.open(kept, 'rt') as f:
         return f.read(), None
 
@@ -467,7 +480,7 @@ def hm_pictures(stream, path):
     if not os.path.exists(HM):
         return None, 'skip: no HM (scripts/refs/h265_hm.py build)'
     ref = sys.modules['h265_pic_ref']
-    kept = os.path.join(HM_KEPT, hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12] + '.pics')
+    kept = os.path.join(HM_KEPT, hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12] + reader(ref.hm_pictures) + '.pics')
     if not os.path.exists(kept):
         try:
             read = ref.hm_pictures(HM, path)
@@ -635,6 +648,7 @@ def encodes():
             ('slices', 'test', '322x258', 8, '--slices 3 --ctu 32', 'first_slice_segment_in_pic_flag=0'), ('slices-wpp', 'zoom', '322x258', 8, '--slices 2 --wpp --ctu 16', 'first_slice_segment_in_pic_flag=0'),
             ('smooth', 'flat', '322x182', 8, '--strong-intra-smoothing --qp 34', ''), ('smooth-10', 'flat', '322x182', 10, '--strong-intra-smoothing --qp 34', '')):
         out.append((name, source, size, 14, depth, options, has))
+    out.append(('slices-wide', 'test', '1920x1080', 3, 8, '--slices 4 --ctu 16 --preset ultrafast --qp 40', 'slice_segment_address=6120'))   # (8160 CTBs: addresses of 13 bits)
     for layers, options in ((2, '--bframes 1 --b-pyramid 1'), (2, '--bframes 3 --b-pyramid 1'), (2, '--bframes 4 --b-pyramid 0'), (3, '--bframes 3'), (3, '--bframes 7 --b-adapt 0'),
                             (4, '--bframes 7 --b-adapt 0'), (4, '--bframes 7 --b-adapt 0 --open-gop --keyint 16'), (5, '--bframes 15 --b-adapt 0')):
         out.append(('layers%d-%s' % (layers, options.replace('--', '').replace(' ', '-')), 'test', '130x74', 34, 10 if layers % 2 else 8,
@@ -740,7 +754,7 @@ DAMAGE = {
     'open-gop': (12, 3, 17, 0, 28, 0, 60, '418aa5be467b'), 'sub-layers': (15, 0, 5, 0, 40, 0, 73, '73efcda5af4f'),
     'filters-10': (14, 0, 9, 0, 36, 1, 17, '27865ca32e77'), 'refresh': (15, 0, 9, 0, 35, 1, 61, 'e94e1a61b017'),
     'tiles': (9, 0, 9, 0, 42, 0, 0, '21b76232b561'), 'dependent': (13, 0, 4, 0, 43, 0, 0, '6d2fe70a3f16'),
-    'pcm-lists': (14, 2, 9, 0, 33, 2, 1, 'ecab6b4901af'), 'long-term': (4, 0, 5, 0, 51, 0, 0, '88a1089c65c4'),
+    'pcm-lists': (7, 0, 9, 0, 44, 0, 2, 'fcc4b146e28f'), 'long-term': (4, 0, 5, 0, 51, 0, 0, '88a1089c65c4'),
     'depths': (18, 0, 12, 0, 30, 0, 0, '0b26128605fe'),
 }
 
@@ -1604,6 +1618,14 @@ def main():
         if b.returncode != 0 or not os.path.exists(prog):
             print('h265 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
             return 1
+    hm = load('h265_hm', 'scripts', 'refs', 'h265_hm.py')
+    if os.path.exists(HM) and not hm.current(os.path.dirname(HM)):   # (a changed patch is not judged by the HM of the one before)
+        print('h265 conformance: ref/hm/bin is not the HM scripts/refs/h265_hm.py makes now: run `scripts/refs/h265_hm.py build`')
+        return 1
+    why = load('h265_spec_text', 'scripts', 'h265-spec-text.py').missing() if {'random', 'drawn', 'order', 'moves'} & set(sections) else None
+    if why and why[0] == 'bad':   # (the ports read their tables from it: another edition's are others, or none)
+        print('h265 conformance: ' + why[1])
+        return 1
     load('h265_data_ref', 'scripts', 'refs', 'h265_data_ref.py')
     load('h265_pic_ref', 'scripts', 'refs', 'h265_pic_ref.py')
     load('h265_out_ref', 'scripts', 'refs', 'h265_out_ref.py')

@@ -18,6 +18,8 @@ import hashlib
 import os
 import sys
 
+NAME, EDITION = 'h264', 'ITU-T H.264 (06/2026), from https://www.itu.int/rec/T-REC-H.264'   # (scripts/h265-spec-text.py sets its own)
+BEFORE = '\n'   # what stands before each page's line
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 DIR = os.path.join(ROOT, 'build', 'h264-spec')
 PDF = os.path.join(DIR, 'h264-202606.pdf')
@@ -34,41 +36,41 @@ def sha256(path):
 def missing():
     """What keeps the text from being used: None, or ( 'missing' or 'bad', why )."""
     if not os.path.exists(TEXT):
-        return 'missing', 'no build/h264-spec/h264-202606.txt: scripts/h264-spec-text.py makes it from the PDF'
+        return 'missing', 'no %s: scripts/%s-spec-text.py makes it from the PDF' % (os.path.relpath(TEXT, ROOT), NAME)
     if sha256(TEXT) != TEXT_SHA256:
-        return 'bad', 'build/h264-spec/h264-202606.txt is not the pinned text: scripts/h264-spec-text.py makes it anew'
+        return 'bad', '%s is not the pinned text: scripts/%s-spec-text.py makes it anew' % (os.path.relpath(TEXT, ROOT), NAME)
     return None
 
 
 def main():
     if missing() is None:
-        print('h264-spec-text: %s is there, and is the pinned text' % TEXT)
+        print('%s-spec-text: %s is there, and is the pinned text' % (NAME, TEXT))
         return 0
     pdf = sys.argv[1] if len(sys.argv) > 1 else PDF
     if not os.path.exists(pdf):
-        print('h264-spec-text: no %s (ITU-T H.264 (06/2026), from https://www.itu.int/rec/T-REC-H.264)' % pdf)
+        print('%s-spec-text: no %s (%s)' % (NAME, pdf, EDITION))
         return 1
     if sha256(pdf) != PDF_SHA256:
-        print('h264-spec-text: %s has sha256 %s, not %s: another edition, or a damaged download' % (
-            pdf, sha256(pdf), PDF_SHA256))
+        print('%s-spec-text: %s has sha256 %s, not %s: another edition, or a damaged download' % (
+            NAME, pdf, sha256(pdf), PDF_SHA256))
         return 1
     try:
         import fitz   # PyMuPDF
     except ImportError:
-        print('h264-spec-text: needs PyMuPDF (python3 -m pip install pymupdf)')
+        print('%s-spec-text: needs PyMuPDF (python3 -m pip install pymupdf)' % NAME)
         return 1
     with fitz.open(pdf) as doc:
-        text = ''.join('\n<<<PAGE %d>>>\n' % (k + 1) + page.get_text() for k, page in enumerate(doc)).encode()
+        text = ''.join(BEFORE + '<<<PAGE %d>>>\n' % (k + 1) + page.get_text() for k, page in enumerate(doc)).encode()
     if hashlib.sha256(text).hexdigest() != TEXT_SHA256:
-        print('h264-spec-text: this PyMuPDF (%s) takes the pages apart otherwise than 1.28.0, which made the pinned '
-              'text; nothing written' % fitz.VersionBind)
+        print('%s-spec-text: this PyMuPDF (%s) takes the pages apart otherwise than 1.28.0, which made the pinned '
+              'text; nothing written' % (NAME, fitz.VersionBind))
         return 1
     os.makedirs(DIR, exist_ok=True)
     part = '%s.part.%d' % (TEXT, os.getpid())
     with open(part, 'wb') as f:
         f.write(text)
     os.replace(part, TEXT)
-    print('h264-spec-text: %s, %d bytes' % (TEXT, len(text)))
+    print('%s-spec-text: %s, %d bytes' % (NAME, TEXT, len(text)))
     return 0
 
 

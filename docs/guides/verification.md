@@ -13,9 +13,9 @@ with the code and prove nothing. Everything here is an attack on that.
 
 1. **Derive from the spec, citing the section.** Fetch the actual spec text (AV1:
    `AOMediaCodec/av1-spec`, raw.githubusercontent; H.264: the ITU's PDF, which
-   `make h264-spec-text` turns into the text the ports read), quote it in a comment,
-   cross-check against ≥2 implementations (dav1d and libaom; JM, ffmpeg, openh264 and
-   x264). Never port from one. Record the citation in [`docs/sources.md`](../sources.md).
+   `make h264-spec-text` turns into the text the ports read; H.265: the same,
+   `make h265-spec-text`), quote it in a comment, cross-check against ≥2 implementations
+   (dav1d and libaom; JM, ffmpeg, openh264 and x264; HM, ffmpeg and libde265). Never port from one. Record the citation in [`docs/sources.md`](../sources.md).
 2. **Write a spec-literal reference port** in `scripts/refs/` — transcribed from the
    spec *text*, never from the Cyrius. Generate the known answers from it. This is what
    makes the expected values an independent oracle instead of a restatement of the code.
@@ -27,8 +27,8 @@ with the code and prove nothing. Everything here is an attack on that.
 5. **Adversarial review** (a `Workflow` with refute-by-default verifiers).
 6. **Gate**: `make dist` first (`make build` compiles and runs the bundle), then `make test-all` (version-check,
    dist-check, dup-check, tools-test, build, test, fuzz) and `make lint fmt-check vet`; and, for what touches a decoder
-   or an encoder, `make conformance` or `make conformance-h264`, whose judges are other people's decoders. Report
-   per-gate exit codes, never collapse to "green" while any is red.
+   or an encoder, `make conformance`, `make conformance-h264` or `make conformance-h265`, whose judges are other people's
+   decoders. Report per-gate exit codes, never collapse to "green" while any is red.
 
 ```sh
 python3 scripts/refs/nbctx_ref.py        # regenerate a port's known answers

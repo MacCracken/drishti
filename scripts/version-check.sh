@@ -40,6 +40,20 @@ if [ "$README_VERSION" != "$FILE_VERSION" ]; then
     fail=1
 fi
 
+# How many modules a family has, in README's table, and all of them, over state.md's list of them (0.10.7: one was a
+# release behind, the other two)
+for f in av1 h264 h265; do
+    if ! grep -qF "$(ls src/"$f"_*.cyr | wc -l) × \`src/${f}_*.cyr\`" README.md; then
+        echo "  FAIL: README.md's table does not say that there are $(ls src/"$f"_*.cyr | wc -l) src/${f}_*.cyr"
+        fail=1
+    fi
+done
+MODULES=$(sed -n '/^modules = \[/,/^\]/p' cyrius.cyml | grep -c '"src/')
+if ! grep -qF "## Source ($MODULES \`[lib]\` modules" docs/development/state.md; then
+    echo "  FAIL: docs/development/state.md's Source heading does not say $MODULES modules, as cyrius.cyml lists"
+    fail=1
+fi
+
 # drishti_version() in src/drishti.cyr packs MAJOR*1000000 + MINOR*1000 + PATCH,
 # each component 0..999 — keep it in lockstep with the VERSION file. (Widened at
 # 0.8.0: the old MAJOR*10000 + MINOR*100 + PATCH overflowed once PATCH hit 100.)

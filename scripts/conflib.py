@@ -72,7 +72,7 @@ def _run(i):
     fn, args = _JOBS[i]
     try:
         return fn(*args)
-    except Exception:
+    except (Exception, SystemExit):
         return ('?', ' '.join([fn.__name__] + [str(getattr(a, 'name', a)) for a in args]), 'REGRESSED', 'the case itself failed: ' + traceback.format_exc()[-300:])
 
 

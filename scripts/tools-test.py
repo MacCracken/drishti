@@ -159,6 +159,16 @@ def dup_check(at):
     t.green(*dup)
     t.write('src/ivf.cyr', sound + '\nfn dr_x(): i64 { return 0;\n')
     t.red('do not balance', *dup)
+    # and one that nothing names, where there is more than src to ask
+    t.write('src/ivf.cyr', sound)
+    for d in ('tests', 'programs', 'docs'):
+        os.symlink(os.path.join(ROOT, d), t.path(d))
+    for f in os.listdir(os.path.join(ROOT, 'scripts')):
+        if f != 'dup-check.sh':
+            os.symlink(os.path.join(ROOT, 'scripts', f), t.path('scripts', f))
+    t.green(*dup)
+    t.write('src/ivf.cyr', sound + '\nfn dr_nobody_' + 'asks(): i64 { return 0; }\n')
+    t.red('  dr_nobody_' + 'asks: fn src/ivf.cyr:', *dup)
 
 
 @case
@@ -196,7 +206,7 @@ def dist_check(at):
 def version_check(at):
     """version-check.sh: a version that one file has otherwise, and a workflow that installs another toolchain than the
     pinned one (TIDY-3)."""
-    files = ('VERSION', 'cyrius.cyml', 'CHANGELOG.md', 'README.md', 'src/drishti.cyr', '.github/workflows')
+    files = ('VERSION', 'cyrius.cyml', 'CHANGELOG.md', 'README.md', 'src', 'docs/development/state.md', '.github/workflows')
     t = Tree(at, 'scripts/version-check.sh', *files)
     check = ('bash', 'scripts/version-check.sh')
     t.green(*check)
@@ -207,6 +217,8 @@ def version_check(at):
             ('CHANGELOG.md', '## [%s]' % now, '## [0.0.1]', 'missing from CHANGELOG.md'),
             ('README.md', '## Status — ' + now, '## Status — 0.0.1', "README.md's status heading"),
             ('README.md', '## Status — ' + now, '## News', "README.md's status heading"),
+            ('README.md', ' × `src/h265_*.cyr`', '0 × `src/h265_*.cyr`', 'src/h265_*.cyr'),
+            ('cyrius.cyml', '"src/ivf.cyr",', '', "state.md's Source heading"),
             ('src/drishti.cyr', 'fn drishti_version(', 'fn drishti_edition(', 'could not read'),
             ('.github/workflows/ci.yml', pinned, 'cyrius/main/scripts', 'takes the toolchain from elsewhere'),
             ('.github/workflows/release.yml', pinned, 'cyrius/6.7.24/scripts', 'takes the toolchain from elsewhere'),
@@ -258,6 +270,7 @@ def each_codec_by_itself(at):
     parts = re.findall(r'(?m)^        part: \[(.*)\]$', ci)
     expect(len(parts) == 1 and parts[0].split(', ') == ['checks'] + list(t.GROUPS), 'the jobs of CI: %s' % parts)
     expect('run: make "test-$PART"\n' in ci and "if: matrix.part != 'checks'" in ci, 'CI does not run a part of its own')
+    expect('run: make programs\n' in ci and 'run: make lint fmt-check vet\n' in ci, 'CI does not compile the programs, or lint')
     tree = Tree(at, 'scripts/test-codec.py')
     for f in ('av1_a.tcyr', 'av1_b.tcyr', 'av1_c.fcyr', 'h264.tcyr', 'odd.tcyr'):
         tree.write('tests/' + f, '')
@@ -330,7 +343,9 @@ def clean_spares_the_caches(at):
             'fuzz/found-1.ivf', 'departures/cache.json', 'h264-review-093/tool.py', 'notes.log']
     made = ['drishti-smoke', 'drishti-h264-enc', 'conformance/src.yuv', 'conformance/par/c1/x', 'conformance-input.ivf',
             'conformance-out-1.yuv', 'h264-conformance/decode/x', 'h264-bd/1/x', 'h264-bench/x', 'h264-benchdecode/x',
-            'bench/x', 'oom/sites.txt', 'enc-out.ivf', 'h264-out.yuv', 'h264-enc.264', 'tools-test.x/y']
+            'bench/x', 'oom/sites.txt', 'enc-out.ivf', 'h264-out.yuv', 'h264-enc.264', 'tools-test.x/y'] + [
+        'h265-%s' % x for x in ('conformance/x', 'input.265', 'trace.txt', 'sums.txt', 'data.bin', 'pictures.txt', 'out.yuv', 'out2.yuv',
+                              'words', 'check', 'highest', 'again')]
     for p in kept + made:
         t.write(os.path.join('build', p), '')
     t.write('elsewhere/v.zip', '')
@@ -341,6 +356,17 @@ def clean_spares_the_caches(at):
     expect(not lost and not left, 'clean deleted %s and left %s' % (lost, left))
     t.green('make', 'distclean')
     expect(not os.path.exists(t.path('build')) and os.path.exists(t.path('elsewhere', 'v.zip')), 'distclean')
+
+
+@case
+def examples_name_each_family(at):
+    """docs/examples/README.md names a program that turns a stream of each family that decodes into pictures, by a link that
+    leads somewhere."""
+    with open(os.path.join(ROOT, 'docs', 'examples', 'README.md')) as f:
+        rows = re.findall(r'^\| an? (AV1|H\.26\d)[^|]*\| (?:raw pictures|a raw file a picture) \| \[`[^`]*`\]\(([^)]*)\)', f.read(), re.M)
+    expect([k for k, _ in rows] == ['AV1', 'H.264', 'H.265'], 'the families with a decoding program: %s' % rows)
+    lost = [p for _, p in rows if not os.path.exists(os.path.join(ROOT, 'docs', 'examples', p))]
+    expect(not lost, 'no such program: %s' % lost)
 
 
 @case
@@ -361,6 +387,64 @@ def spec_text_pinned(at):
     expect(g.port_case(*case)[2] == 'REGRESSED', 'with another text: %s' % (g.port_case(*case),))
     expect(g.rate_port_case('r-x')[2] == 'REGRESSED', 'with another text: %s' % (g.rate_port_case('r-x'),))
     t.red('another edition', *make)
+
+
+@case
+def spec_text_pinned_h265(at):
+    """h265-spec-text.py, the same of H.265's; and conformance-h265.py stops over another text before it judges by it."""
+    t = Tree(at, 'scripts/h264-spec-text.py', 'scripts/h265-spec-text.py')
+    make = ('python3', '-I', 'scripts/h265-spec-text.py')
+    t.red('https://www.itu.int/rec/T-REC-H.265', *make)
+    t.write('build/h265-spec/h265-202601.pdf', 'no pdf')
+    t.red('another edition', *make)
+    t.write('build/h265-spec/h265-202601.txt', 'half of it')
+    t.red('h265-spec-text: ', *make)
+    g = load('conformance-h265.py')
+    g.WORK, g.HM = at, os.path.join(at, 'no-hm')
+    g.PROG = g.PROG_BINS = g.PROG_PICTURES = g.PROG_DECODE = os.path.join(at, 'built')
+    g.subprocess = types.SimpleNamespace(run=lambda *a, **k: open(g.PROG, 'w').close() or types.SimpleNamespace(returncode=0, stdout='', stderr=''))
+    g.lib.run, whole, asked = lambda jobs, workers: asked.append(1) or [], g.lib.run, []
+    text = g.load('h265_spec_text', 'scripts', 'h265-spec-text.py').text
+    was, text.TEXT = text.TEXT, t.path('build/h265-spec/h265-202601.txt')
+    env = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('H265_CONF_')}
+    try:
+        for secs, stops in (('data,random', True), ('data', False)):
+            os.environ.update(H265_CONF_SECTIONS=secs, H265_CONF_ONLY='^(NUT_A|random-1$)')
+            asked[:] = []
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = g.main()
+            expect(stops == ('not the pinned text' in out.getvalue()) and stops != bool(asked) and code == 1, '%s over another text: %s' % (secs, out.getvalue()))
+    finally:
+        g.lib.run, text.TEXT = whole, was
+        for k in ('H265_CONF_SECTIONS', 'H265_CONF_ONLY'):
+            os.environ.pop(k, None)
+        os.environ.update(env)
+
+
+# ---------------------------------------------------------------- a port nobody can find
+@case
+def h265_ports_listed(at):
+    """scripts/refs/README.md says of each of H.265's ports what it covers and what asserts it. (AV1's older ones are not
+    all there.)"""
+    with open(os.path.join(ROOT, 'scripts', 'refs', 'README.md'), encoding='utf-8') as f:
+        rows = re.findall(r'(?m)^\| `(\w+\.py)` \|', f.read())
+    ports = [f for f in sorted(os.listdir(os.path.join(ROOT, 'scripts', 'refs'))) if re.fullmatch(r'h265_\w+_ref\.py', f)]
+    expect(len(ports) >= 8, 'scripts/refs holds %d ports of H.265' % len(ports))
+    lost = [f for f in ports if rows.count(f) != 1]
+    expect(not lost, 'without a row of their own in scripts/refs/README.md: ' + ', '.join(lost))
+
+
+@case
+def guides_name_each_gate(at):
+    """docs/guides: whoever changes a codec is told of every gate there is, by name."""
+    with open(os.path.join(ROOT, 'Makefile'), encoding='utf-8') as f:
+        gates = re.findall(r'(?m)^(conformance[a-z0-9-]*):', f.read())
+    expect(len(gates) >= 3, 'the Makefile has the gates %s' % gates)
+    for guide in ('verification.md', 'getting-started.md'):
+        with open(os.path.join(ROOT, 'docs', 'guides', guide), encoding='utf-8') as f:
+            text = f.read()
+        lost = [g for g in gates if '`make %s`' % g not in text]
+        expect(not lost, 'docs/guides/%s does not name %s' % (guide, ', '.join(lost)))
 
 
 # ---------------------------------------------------------------- a run that did nothing
@@ -784,6 +868,118 @@ def gate_h265_data(at):
 
 
 @case
+def gate_h265_refs(at):
+    """conformance-h265.py: the reference pictures match when drishti's marks and lists are the port's, and the port's pictures,
+    sub-layers and lists HM's log: one that is not, a picture more or less in the log, or an HM that dies is a regression."""
+    g = load('conformance-h265.py')
+    g.WORK, g.HM_KEPT, g.HM_PLAIN = at, os.path.join(at, 'kept'), os.path.join(at, 'hm')
+    was = {n: sys.modules.get(n) for n in ('h265_slice_ref', 'h265_refs_ref')}
+    v = g.Vector('v\t0\tv.bit\t0\t9\t1')
+    v.stream = lambda: (b'\0\0\1\x42\1s\0\0\1\x26\1i\0\0\1\x02\2p', None)   # an SPS, an IDR picture, one of sub-layer 1
+    port = [[], ['# pic 0 short long before after lt'], ['# pic 4 short 0 long before 0 after lt', '# lists l0 0 l1']]
+    log = [(0, 0, 'I', '', ''), (4, 1, 'P', '0 ', '')]
+
+    class Refs:
+        drop = False
+
+        def __init__(self, slices):
+            self.said = iter(port)
+
+        def unit(self, t, tid, u):
+            return next(self.said)
+    sys.modules['h265_slice_ref'] = types.SimpleNamespace(I=2, Unit=list)
+    sys.modules['h265_refs_ref'] = types.SimpleNamespace(Refs=Refs)
+    g.hm_units = lambda v, stream: ([[('sps_video_parameter_set_id', 4, 0)], [('first_slice_segment_in_pic_flag', 1, 1), ('slice_type', 3, 2)],
+                                     [('first_slice_segment_in_pic_flag', 1, 1), ('slice_type', 3, 1)]], None)
+
+    def told(mine=port, log=log, code=0):
+        shutil.rmtree(g.HM_KEPT, ignore_errors=True)
+        with open(g.HM_PLAIN, 'w') as f:
+            f.write('#!/bin/sh\n%s\nexit %d\n' % ('\n'.join("echo 'POC %4d TId: %d ( %s-SLICE, QP 30 ) [DT  0.001] [L0 %s] [L1 %s] '" % x for x in log), code))
+        os.chmod(g.HM_PLAIN, 0o755)
+        g.ours = lambda v, stream, sec: ([[t, [], None, lines, 0] for t, lines in zip((33, 19, 1), mine)], None)
+        return g.case(v, 'refs')[2:]
+    try:
+        expect(told() == ('MATCHED', '5 lines'), 'the sound reading: %s' % (told(),))
+        for what, args, says in (
+                ('another mark', dict(mine=port[:2] + [[port[2][0].replace('long', '0 long'), port[2][1]]]), 'unit 2: '),
+                ('another list', dict(mine=port[:2] + [[port[2][0], '# lists l0 0 0 l1']]), 'unit 2: '),
+                ('no picture where there is one', dict(mine=port[:1] + [[]] + port[2:]), 'unit 1: '),
+                ('an order count HM has otherwise', dict(log=[log[0], (5,) + log[1][1:]]), 'picture 1: '),
+                ('a sub-layer', dict(log=[log[0], (4, 0) + log[1][2:]]), 'picture 1: '),
+                ('a list', dict(log=[log[0], log[1][:3] + ('0 0 ', '')]), 'picture 1: '),
+                ('a picture HM does not have', dict(log=log[:1]), 'picture 1: no more'),
+                ('one the port does not have', dict(log=log + [(8, 0, 'P', '4 ', '')]), 'picture 2: '),
+                ('an HM that dies', dict(code=1), 'HM stopped')):
+            got = told(**args)
+            expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
+        os.remove(g.HM_PLAIN)
+        shutil.rmtree(g.HM_KEPT)
+        expect(g.case(v, 'refs')[2] == 'SKIPPED', 'without HM')
+    finally:
+        for n, m in was.items():
+            if m is None:
+                del sys.modules[n]
+            else:
+                sys.modules[n] = m
+
+
+@case
+def gate_h265_wiring(at):
+    """conformance-h265.py: what stands between a program and a verdict: how the three others are asked of a damaged stream, a hash
+    that one of the judges reads otherwise, a stream with nothing for drishti of which a picture comes out, and what the run's exit
+    says of a case that was skipped."""
+    g = load('conformance-h265.py')
+    t = Tree(at)
+    # what HM, ffmpeg and libde265 say of a mutant: each its own file, none of them the last mutant's, and HM's hashes counted
+    g.HM_PLAIN = os.path.join(t.bin, 'hm')
+    path, was = t.path('m.265'), os.environ['PATH']
+    os.environ['PATH'] = t.bin + os.pathsep + was
+    try:
+        t.stub('hm', 'printf h > "$6"; echo "[MD5:x,(***ERROR***)] Got multiple decoded picture hash [MD5:x,(OK)]"; exit 1\n')
+        t.stub('ffmpeg', 'for a; do o=$a; done; printf f > "$o"; echo complains >&2\n')
+        t.stub('dec265', 'printf d > "$3"\n')
+        expect(g.others(at, path) == ((b'h', 1, 2), (b'f', True), b'd'), 'the three: %s' % (g.others(at, path),))
+        for name in ('hm', 'ffmpeg', 'dec265'):
+            t.stub(name, 'exit 0\n')
+        expect(g.others(at, path) == ((b'', 0, 0), (b'', False), b''), 'the files of the mutant before: %s' % (g.others(at, path),))
+    finally:
+        os.environ['PATH'] = was
+    # a picture's hash is an element like another
+    sei = [('hash_type', 8, 0), ('picture_md5', 8, 7)]
+    for one, sec in ((dict(hm=lambda u: u + [[('payload_type', 8, 132)] + sei[:1] + [('picture_md5', 8, 8)]]), 0),
+                     (dict(ff=lambda u: u + [('SEI', [(16, *sei[0]), (24, 'picture_md5', 8, 8)])]), 1)):
+        got = judged_h265(at, mine=lambda u: u + [[40, [(16, 'hash_type', 0), (24, 'picture_md5', 7)], None, [], 0]], **one)[sec]
+        expect(got[0] == 'REGRESSED' and 'picture_md5' in got[1], 'a hash that is read otherwise: %s' % (got,))
+    # a stream whose base layer has no picture
+    g = load('conformance-h265.py')
+    g.WORK = at
+    v = g.Beyond('SHVC\tv\t0\tv.bit\tnothing\t0')
+    v.stream = lambda: (b'\0\0\1\x42\x09s', None)   # (an SPS of layer 1)
+    g.ours = lambda v, s, sec: ([[33, [], None, [], 1]], None)
+    for out, verdict in (((0, '', 62, 'none', None), 'MATCHED'), ((1, '', 62, 'none', None), 'REGRESSED'), ((0, '', 0, 'none', None), 'REGRESSED')):
+        g.decoded = lambda stream, wd: out
+        expect(g.scope_case(v)[2] == verdict, 'nothing in the base layer, of which comes %s' % (out,))
+    # the exit of a run one of whose cases was skipped
+    g.PROG = g.PROG_BINS = g.PROG_PICTURES = g.PROG_DECODE = os.path.join(at, 'built')
+    g.HM = os.path.join(at, 'no-hm')
+    g.subprocess = types.SimpleNamespace(run=lambda *a, **k: open(g.PROG, 'w').close() or types.SimpleNamespace(returncode=0, stdout='', stderr=''))
+    run, g.lib.run = g.lib.run, lambda jobs, workers: [('hm', 'a', 'MATCHED', ''), ('hm', 'b', 'SKIPPED', 'no HM')]
+    env = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('H265_CONF_')}
+    try:
+        for allow, want in ((None, 2), ('0', 2), ('1', 0)):
+            os.environ.update(H265_CONF_ONLY='^NUT_A', H265_CONF_SECTIONS='hm', **({} if allow is None else {'H265_CONF_ALLOW_SKIP': allow}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = g.main()
+            expect(code == want, 'a skip, H265_CONF_ALLOW_SKIP %s: exit %s' % (allow, code))
+    finally:
+        g.lib.run = run
+        for k in ('H265_CONF_ONLY', 'H265_CONF_SECTIONS', 'H265_CONF_ALLOW_SKIP'):
+            os.environ.pop(k, None)
+        os.environ.update(env)
+
+
+@case
 def gate_h265_driver(at):
     """conformance-h265.py, from the command line, over one stream whose HM, compiler and driver are stubs: green when all
     say the same, red when either build of the driver fails, says that something did not parse, is not there, is the
@@ -811,6 +1007,9 @@ def gate_h265_driver(at):
     gate = ('python3', '-I', 'scripts/conformance-h265.py')
     env = {'H265_CONF_SECTIONS': 'data', 'H265_CONF_ONLY': '^v$'}
     compiler()
+    t.write('ref/hm/bin/made-by', 'the lines of another h265_hm.py\n')
+    t.red('h265_hm.py build', *gate, env=env)
+    t.write('ref/hm/bin/made-by', load('refs/h265_hm.py').recipe())
     expect('1 matched, 0 REGRESSED' in t.green(*gate, env=env), 'the sound run')
     for what, args, says in (('a driver that fails', dict(code=1), 'ended with exit 1'),
                              ('a segment that does not parse', dict(errors=1), 'errors=1'),
@@ -1236,6 +1435,7 @@ def gate_h265_seeds(at):
     asked = []
     g.lib.run = lambda jobs, workers: asked.append(jobs) or []
     g.PROG = g.PROG_BINS = g.PROG_PICTURES = g.PROG_DECODE = os.path.join(at, 'built')
+    g.HM = os.path.join(at, 'no-hm')
     g.subprocess = types.SimpleNamespace(run=lambda *a, **k: open(g.PROG, 'w').close() or types.SimpleNamespace(returncode=0, stdout='', stderr=''))
     os.environ['H265_CONF_ONLY'] = 'variety'
     try:
@@ -1284,17 +1484,28 @@ spec = importlib.util.spec_from_file_location('gate', 'scripts/conformance-h265.
 g = sys.modules['gate'] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 os.makedirs(g.WORK, exist_ok=True)
-print(g.hm_units(types.SimpleNamespace(name='v'), b'x'))
+print(getattr(g, sys.argv[1] if len(sys.argv) > 1 else 'hm_units')(types.SimpleNamespace(name='v'), b'x'))
 ''')
     ask = 'python3 -I ask.py'
     out = t.green('sh', '-c', '%s & %s & %s & wait' % (ask, ask, ask), timeout=60)
     expect(out.count("([[('a', 1, 1), ('b', 2, 3)]], None)") == 3, 'three asked, and got: ' + out)
     expect(t.read('asked') == 'run\n', 'HM ran %d times' % t.read('asked').count('run'))
+    gate = t.read('scripts/conformance-h265.py')
+    t.write('scripts/conformance-h265.py', gate.replace("line[0] == 'h'", "line[:3] == 'h b'"))
+    out = t.green('sh', '-c', ask, timeout=60)
+    expect("([[('b', 2, 3)]], None)" in out, 'another reader is given what the one before kept: ' + out)
+    t.write('scripts/conformance-h265.py', gate)
+    expect(t.green('sh', '-c', ask, timeout=60).count("('a', 1, 1)") == 1 and t.read('asked') == 'run\n' * 2, 'the first again: HM ran %d times' % t.read('asked').count('run'))
+    t.write('ref/hm/bin/TAppDecoderStatic', '#!/bin/sh\necho run >> %s; sleep 0.3; echo POC\n' % t.path('logged'))   # (its log as well)
+    os.chmod(t.path('ref/hm/bin/TAppDecoderStatic'), 0o755)
+    out = t.green('sh', '-c', '%s & %s & %s & wait' % ((ask + ' hm_said',) * 3), timeout=60)
+    expect(out.count("('POC\\n', None)") == 3 and t.read('logged') == 'run\n', 'three asked for the log, HM ran %d times, and got: %s' % (t.read('logged').count('run'), out))
+    os.remove(t.path('build/h265-hm/' + next(x for x in os.listdir(t.path('build/h265-hm')) if x.endswith('.log.gz'))))
     t.write('ref/hm/bin/TAppDecoderAnalyserStatic', '#!/bin/sh\nprintf "e 3 16 0\\n" > "$HM_BINS"; kill -9 $$\n')
     out = t.green('sh', '-c', ask, timeout=60)   # (another HM, another key)
     expect('HM stopped with exit -9' in out, 'an HM that died: ' + out)
     left = [x for x in os.listdir(t.path('build/h265-hm')) if x != '.locks']
-    expect(len(left) == 1 and left[0].endswith('.gz'), 'left: %s' % left)
+    expect(len(left) == 2 and all(x.endswith('.gz') for x in left), 'left: %s' % left)
 
 
 @case
@@ -1316,11 +1527,12 @@ def verdict_of_nothing(at):
     expect(told([a], 'ONLY=a')[0] == 0 and '(ONLY=a alone)' in told([a], 'ONLY=a')[1], 'a filtered run')
     expect(told([a], 'sections s')[0] == 1, 'a section that is named, short of a case')
 
-    def broken(v, sec):
-        raise ValueError('x')
-    lib._JOBS[:] = [(broken, (types.SimpleNamespace(name='AMP_A'), 'hm'))]
-    r = lib._run(0)
-    expect(r[2] == 'REGRESSED' and 'AMP_A hm' in r[1], 'a case that throws: %s' % (r,))
+    for e in (ValueError('x'), SystemExit('x')):   # (a port that finds no table in the standard's text ends the second way)
+        def broken(v, sec):
+            raise e
+        lib._JOBS[:] = [(broken, (types.SimpleNamespace(name='AMP_A'), 'hm'))]
+        r = lib._run(0)
+        expect(r[2] == 'REGRESSED' and 'AMP_A hm' in r[1], 'a case that throws: %s' % (r,))
 
 
 @case

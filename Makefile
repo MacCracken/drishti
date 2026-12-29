@@ -13,7 +13,7 @@
 #   make bench-h264     — drishti against ffmpeg, x264 and openh264 (docs/benchmarks.md)
 #   make bench-h265     — drishti's H.265 decoder against libde265 and ffmpeg, and its bar (docs/benchmarks.md)
 #   make conformance-h264 — the H.264 gate: JVT vectors vs JM, other encoders' streams and drishti's own vs ffmpeg + openh264
-#   make conformance-h265 — the H.265 gate: the 147 streams of HEVC_v1 vs HM and ffmpeg (0.10.x: what of them decodes so far)
+#   make conformance-h265 — the H.265 gate: the 147 streams of HEVC_v1 vs HM and ffmpeg, and what else was made for it
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
 #   make dist-check     — dist/drishti.cyr is current with src/ and whole (scripts/dist-check.sh; writes nothing)
@@ -62,6 +62,15 @@ build: check-lib-wiring
 	@# bundle compiles and answers (dist-check, that it is current with src/).
 	@./build/drishti-smoke || { echo "smoke: FAILED"; exit 1; }
 	@echo "smoke: OK"
+
+.PHONY: programs
+# Every program and bench harness compiles. The gates' drivers call the library's internals, and CI has no vectors to run
+# a gate on: without this a changed signature breaks one unseen (0.10.7).
+programs: check-lib-wiring
+	@mkdir -p build
+	@fail=0; for f in programs/*.cyr tests/*.bcyr '-D H265_TRACE_BINS programs/h265-conformance.cyr'; do \
+		out=$$($(CYRIUS) build $$f build/drishti-program 2>&1) || { echo "$$out"; echo "programs: $$f does not build"; fail=1; }; \
+	done; [ $$fail -eq 0 ] && echo "programs: every one builds"
 
 .PHONY: test
 # Every tests/*.tcyr, each a standalone suite with its own main(), side by side (TEST_JOBS at a time, the CPU count by
@@ -135,9 +144,11 @@ conformance-h264:
 conformance-h265:
 	@scripts/conformance-h265.py
 
-.PHONY: h264-spec-text
+.PHONY: h264-spec-text h265-spec-text
 h264-spec-text:
 	@scripts/h264-spec-text.py
+h265-spec-text:
+	@scripts/h265-spec-text.py
 
 # What lint and fmt-check read: the library, the programs, and every suite, fuzz and bench harness in tests/
 # (the .fcyr / .bcyr harnesses were outside both gates until 0.8.12, and three had drifted from cyrius fmt).
@@ -212,7 +223,8 @@ BUILT = build/drishti-* build/tools-test.* build/bench build/h264-bench* build/h
         build/enc-out.ivf build/hdr-rewrite-input.ivf build/hdr-rewrite.emit build/writer-*.ivf build/bench-input.* \
         build/bench-out.ivf build/h264-input.* build/h264-out.yuv build/h264-trace.txt build/h264-rewrite.bin \
         build/h264-enc.* build/h264-enc-recon.yuv build/h265-conformance build/h265-input.265 build/h265-trace.txt \
-        build/h265-data.bin build/h265-pictures.txt build/h265-out.yuv
+        build/h265-sums.txt build/h265-data.bin build/h265-pictures.txt build/h265-out.yuv build/h265-out2.yuv \
+        build/h265-words build/h265-check build/h265-highest build/h265-again
 
 .PHONY: clean
 clean:

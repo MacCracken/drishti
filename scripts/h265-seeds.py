@@ -101,7 +101,8 @@ def hash_unit(tid, components, prevented):   # a suffix SEI unit with an MD5 for
 NEEDS = {
     'tiles': lambda s, p, seen: p.get('tiles_enabled_flag') and p.get('num_tile_columns_minus1') and p.get('loop_filter_across_tiles_enabled_flag', 1),
     'dependent': lambda s, p, seen: p.get('dependent_slice_segments_enabled_flag') and p.get('entropy_coding_sync_enabled_flag'),
-    'pcm-lists': lambda s, p, seen: s.get('pcm_enabled_flag') and s.get('scaling_list_enabled_flag') and p.get('transquant_bypass_enabled_flag'),
+    'pcm-lists': lambda s, p, seen: any(x[0] == 'pcm' for x in seen) and s.get('scaling_list_enabled_flag') and p.get('transquant_bypass_enabled_flag')
+    and s.get('bit_depth_luma_minus8') == s.get('bit_depth_chroma_minus8'),
     'long-term': lambda s, p, seen: any(x[0] == 'delta_poc_msb_cycle_lt' for x in seen) and any(x[:2] == ('col scaled', True) for x in seen),
     'depths': lambda s, p, seen: s.get('bit_depth_luma_minus8') != s.get('bit_depth_chroma_minus8'),
 }

@@ -151,7 +151,7 @@ What no code can say, a damaged stream that still decodes, is under **Damage** i
    up cold" block names the next task concretely; the arc plan is in
    [`../development/roadmap.md`](../development/roadmap.md).
 2. Derive from the spec; cite sections inline; cross-check ≥2 implementations (AV1: dav1d and
-   libaom; H.264: JM, ffmpeg, openh264, x264), never port from one; extend
+   libaom; H.264: JM, ffmpeg, openh264, x264; H.265: HM, ffmpeg, libde265), never port from one; extend
    [`../sources.md`](../sources.md).
 3. Write a **spec-literal reference port** in [`../../scripts/refs/`](../../scripts/refs/)
    — transcribed from the spec *text*, never from the Cyrius — and generate the known
@@ -168,8 +168,8 @@ What no code can say, a damaged stream that still decodes, is under **Damage** i
 7. `make dist` to regenerate the bundle, then gate: `make test-all` (version-check, dist-check, dup-check,
    tools-test, build, test, fuzz) and `make lint fmt-check vet`, reporting each exit code (`make build` compiles and
    runs the bundle's consumer, so the bundle must be current first). For whatever touches a decoder or an encoder, the
-   family's cases of `make conformance` or `make conformance-h264` too: `CONFORMANCE_ONLY` and `H264_CONF_ONLY` pick
-   them, and the whole gate runs at a release's cut.
+   family's cases of `make conformance`, `make conformance-h264` or `make conformance-h265` too: `CONFORMANCE_ONLY`,
+   `H264_CONF_ONLY` and `H265_CONF_ONLY` pick them, and the whole gate runs at a release's cut.
 8. Update CHANGELOG + `../development/state.md` + the roadmap.
 
 See [`../adr/template.md`](../adr/template.md) when a non-trivial

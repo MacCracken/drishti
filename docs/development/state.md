@@ -2248,7 +2248,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (80 `[lib]` modules, in `[lib]` dependency order)
+## Source (89 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2638,10 +2638,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > A CTU goes through three stages that know nothing of each other: its data become records (`h265_sd_ctu`; no bin depends on
 > a vector), the records get their vectors (`h265_mv_ctu`), and the samples follow (`h265_recon_ctu`, which calls
 > `src/h265_inter.cyr`). A picture's motion is two grids of 4x4 blocks, one for the decoder, and what a later picture may ask
-> for is copied to its slot's own store of 16x16 blocks. For hardening: a segment that parses but runs over the next one still
-> keeps that one out, and after an error nothing that waits comes out. (Whoever lets a picture go on behind an error must
-> clear its motion where a CTB is decoded again: intra units leave the grids as they are, for each CTB is decoded once.); the picture hash is read and never compared; the memory
-> bound has a figure but no proof (ADR 0002). > The ports: `scripts/refs/h265_inter_ref.py` over `h265_pic_ref.py` (clause 8) and `h265_data_ref.py` (the parse), and
+> for is copied to its slot's own store of 16x16 blocks. A segment that parses but runs over the next one still
+> keeps that one out. (Whoever lets a picture go on behind an error must
+> clear its motion where a CTB is decoded again: intra units leave the grids as they are, for each CTB is decoded once.)
+> The ports: `scripts/refs/h265_inter_ref.py` over `h265_pic_ref.py` (clause 8) and `h265_data_ref.py` (the parse), and
 > `h265_out_ref.py` (C.5.2); the first one's `suite N` makes `tests/h265/moves.cyr`, whose streams are chosen by what the port
 > saw happen in them (`saw`, `show`), so a case that no suite reaches is best closed there: record it, and make the suite
 > again. HM's quirks as a judge are written where the gate evens them out; the reviewers' tools are in the gitignored
