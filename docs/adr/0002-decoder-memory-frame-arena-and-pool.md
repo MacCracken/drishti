@@ -177,6 +177,21 @@ pictures takes 111 MB.
 
 The one-shot entry points: `av1_decode_frame` and `av1_decode_obus` take from the global allocator. `av1_decode_obus` is the streaming decoder's walk over `av1_decoder_new_unbounded`, a decoder with no arena or pool. `av1_decode_stream` builds a whole (bounded) decoder per call and abandons it. Each keeps everything it took, for good: they are for tests and one-off decodes.
 
+## Amendment (0.11.0): the VP8 decoder
+
+`vp8_decoder_*` follows the decision in its simplest form: an arena rewound at every frame, which only the frame tag's record
+comes from, and a frame pool. Its frames are not zeroed: one comes out, or is referred to, only when every macroblock of it
+was decoded.
+
+- **A stream of one size** takes four frames: the last, the golden and the altref picture and the one that is made, 12 bytes a
+  luma sample of whole macroblocks. With them go two bytes for each macroblock (the segment map, and what the loop filter
+  wants to know) and 208 for each in a row.
+- **Where the size changes** it is less than 60 bytes a sample of the largest picture. The pool never holds more than five frames:
+  when one is taken, four at most are held or were taken in this turn or the last, so that a fifth is idle. A frame that grows
+  at least doubles, and leaves its old planes behind: with them it comes to less than four of the largest pictures. The worst stream found,
+  164 frames in 64 KB, took 53 (0.11.0's review). `tests/vp8_dec.tcyr` holds both figures.
+- `vp8_decoder_set_frame_size_limit` bounds the largest picture, and so all of it.
+
 ## Amendment (0.9.6): a caller that moves the heap
 
 Kept memory came from `alloc()`, on the premise that `alloc()` is the global heap and lives as long as the process.

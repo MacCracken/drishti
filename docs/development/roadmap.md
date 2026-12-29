@@ -428,6 +428,8 @@ adversarially verify reachability → harden):
   a stream-derived size, every table index.
 - Fuzz-corpus expansion to the decode paths (0.7.0 fuzzed the header
   layer; now the full decoders get corpora).
+- A null buffer with a length: `av1_decoder_decode` and `vp8_decoder_decode` say `DR_ERR_BOUNDS`,
+  `h264_decoder_push_annexb` and `h265_decoder_push_annexb` read it (0.11.0's review). One rule for all.
 - Allocation audit — allocation confined to `*_init` / one-shot setup;
   hot decode/encode paths allocation-free.
 - The report: `docs/audit/YYYY-MM-DD-audit.md`, findings fixed/guarded,
