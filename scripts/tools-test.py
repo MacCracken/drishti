@@ -912,7 +912,7 @@ def gate_h265_pictures(at):
         expect(drawn(mine=one, hm=one) == ('REGRESSED', 'seed 1: HM does not make the picture the port makes'), "HM's that are not the port's")
         expect(drawn(mine=[], hm=[])[0] == 'REGRESSED', 'random pictures that are none')
         pic.shown = {(0,)}
-        expect(told(sec='drawn', v=g.Variety())[0] == 'REGRESSED', 'random pictures that lack what they had')
+        expect(told(sec='drawn', v=g.randoms(g.Seeds, 'drawn')[0])[0] == 'REGRESSED', 'random pictures that lack what they had')
         ref.data.SPEC = os.path.join(at, 'none')
         expect(drawn()[0] == 'SKIPPED', 'without the standard')
     finally:
@@ -957,7 +957,7 @@ def gate_h265_decode(at):
                                          ('one stream 400 times', lambda seed: 7, lambda seed: {seed % 5}, 'REGRESSED'),
                                          ('streams that lack something', lambda seed: seed, lambda seed: {seed % 4}, 'REGRESSED')):
             ref.drawn = lambda seed, tables: ([b'%d' % make(seed)], [], {}, 0, (0, 0), had(seed))
-            expect(g.order_case(g.Variety())[2] == verdict, what)
+            expect(g.order_case(g.randoms(g.Orders, 'order')[0])[2] == verdict, what)
     finally:
         ref.data.SPEC, ref.pics.Tables, ref.drawn = spec, tables, drawn
 
@@ -998,13 +998,21 @@ def gate_h265_moves(at):
                 ('an HM that dies', dict(hm=(None, 'HM stopped')), 'HM stopped')):
             got = told(**args)
             expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
-        g.MOVED = 2
-        expect(told(v=g.Variety())[0] == 'MATCHED', '400 streams of their own: %s' % (told(v=g.Variety()),))
-        g.MOVED = 3
-        expect(told(v=g.Variety())[0] == 'REGRESSED', 'streams that lack something pass')
-        g.MOVED = 2
+        counted = g.randoms(g.Moves, 'moves')[0]
+        pic.seen |= {('told apart', w) for w in ref.WRONG} | {('sao', k) for k in range(99)}   # (and what I slices have as well)
+        g.MOVED = 2 + len(ref.WRONG)
+        expect(told(v=counted)[0] == 'MATCHED', '400 streams of their own: %s' % (told(v=counted),))
+        for g.MOVED, what in ((1 + len(ref.WRONG), 'more'), (3 + len(ref.WRONG), 'less')):
+            expect(told(v=counted)[0] == 'REGRESSED', 'streams with %s than they had pass' % what)
+        g.MOVED = 2 + len(ref.WRONG)
+        pic.seen = (pic.seen - {('told apart', ref.WRONG[3])}) | {('merge', 2)}
+        got = told(v=counted)
+        expect(got[0] == 'REGRESSED' and ref.WRONG[3] in got[1], 'no block that goes wrong by a rule: %s' % (got,))
+        pic.seen = (pic.seen - {('merge', 2)}) | {('told apart', ref.WRONG[3])}
         ref.stream_of = lambda units: b'7'
-        expect(told(v=g.Variety())[0] == 'REGRESSED', 'one stream 400 times passes')
+        expect(told(v=counted)[0] == 'REGRESSED', 'one stream 400 times passes')
+        g.data_case = lambda v, a, b, wd: ('skip: no HM', 0, 0)
+        expect(g.case(g.Moves(0), 'moves')[2] == 'SKIPPED', 'without HM')
         ref.data.SPEC = os.path.join(at, 'none')
         expect(told()[0] == 'SKIPPED', 'without the standard')
     finally:
@@ -1021,14 +1029,78 @@ def gate_h265_variety(at):
 
     def told(make):
         ref.random_stream = lambda seed, tables: (b'%d' % make(seed), [], types.SimpleNamespace(seen={(make(seed), i) for i in range(9)}), None, None)
-        return g.random_case(g.Variety())[2]
+        return g.random_case(g.randoms(g.Seeds, 'random')[0])[2]
     try:
+        g.THINGS = 3600
         expect(told(lambda seed: seed) == 'MATCHED', '400 streams of their own')
         expect(told(lambda seed: 7) == 'REGRESSED', 'one stream 400 times passes')
-        g.THINGS = 3601
-        expect(told(lambda seed: seed) == 'REGRESSED', 'streams that lack something pass')
+        for g.THINGS, what in ((3601, 'less'), (3599, 'more')):
+            expect(told(lambda seed: seed) == 'REGRESSED', 'streams with %s than they had pass' % what)
     finally:
         ref.SPEC, ref.Tables, ref.random_stream = spec, tables, stream
+
+
+@case
+def gate_h265_seeds(at):
+    """conformance-h265.py: the cases of each section of random streams judge 400 different seeds between them, and those are what
+    its variety counts: cases that all have the same twenty are seen there. A run of what counts alone asks nothing of
+    drishti, and is no pass; nor is a driver that changes the stream it was given."""
+    g = load('conformance-h265.py')
+    for kind, sec, size in ((g.Moves, 'moves', 20), (g.Orders, 'order', 20), (g.Seeds, 'random', 10), (g.Seeds, 'drawn', 10)):
+        counted, *cases = g.randoms(kind, sec)
+        expect(len(cases) == g.CASES[sec] - 1 == 400 // size and all(len(c.seeds) == size for c in cases), '%s: %d cases' % (sec, len(cases)))
+        expect(sorted(s for c in cases for s in c.seeds) == list(range(1, 401)), sec + ': the seeds')
+        expect(sorted(counted.seeds) == list(range(1, 401)), sec + ': what is counted')
+        first = cases[0].seeds
+        for c in cases:
+            c.seeds = first
+        expect(sorted(set(g.Variety(cases).seeds)) == sorted(first), sec + ': the same seeds in every case are counted as if they were more')
+    g.WORK = at
+    for body, sound in (('true', True), ('echo more >> build/h265-input.265', False), ('rm build/h265-input.265; echo x > build/h265-input.265', False)):
+        with open(os.path.join(at, 'driver'), 'w') as f:
+            f.write('#!/bin/sh\n%s\n' % body)
+        os.chmod(os.path.join(at, 'driver'), 0o755)
+        try:
+            g.driven(os.path.join(at, 'driver'), b'stream', os.path.join(at, 'wd'))
+            passed = True
+        except ValueError:
+            passed = False
+        expect(passed == sound, 'a driver that does: ' + body)
+    asked = []
+    g.lib.run = lambda jobs, workers: asked.append(jobs) or []
+    g.PROG = g.PROG_BINS = g.PROG_PICTURES = g.PROG_DECODE = os.path.join(at, 'built')
+    g.subprocess = types.SimpleNamespace(run=lambda *a, **k: open(g.PROG, 'w').close() or types.SimpleNamespace(returncode=0, stdout='', stderr=''))
+    os.environ['H265_CONF_ONLY'] = 'variety'
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = g.main()
+    finally:
+        del os.environ['H265_CONF_ONLY']
+    expect(code == 1 and not asked and 'nothing of drishti' in out.getvalue(), 'a run of what counts alone: exit %s, %s' % (code, out.getvalue()))
+
+
+@case
+def gate_h265_kept(at):
+    """conformance-h265.py: what HM said of a stream is kept by the stream and by the HM: another HM is asked again, and another
+    stream has a place of its own."""
+    g = load('conformance-h265.py')
+    ref = g.load('h265_pic_ref', 'scripts', 'refs', 'h265_pic_ref.py')
+    g.WORK, g.HM_KEPT, g.HM = at, os.path.join(at, 'kept'), os.path.join(at, 'hm')
+    was, path = ref.hm_pictures, os.path.join(at, 's')
+    open(path, 'w').close()
+    try:
+        for n in (5, 6):
+            with open(g.HM, 'w') as f:
+                f.write('#!/bin/sh\nprintf "0 0 2 1:%d 1:%d\\n" > "$HM_SUMS"\n' % (n, n))
+            os.chmod(g.HM, 0o755)
+            ref.hm_pictures = lambda hm, path: [(n, 0, state, ['a']) for state in range(3)]
+            for stream in (b'x', b'y'):
+                expect(g.hm_sums(stream, path)[0] == [(0, 0, 2, '1:%d' % n, '1:%d' % n)], 'the sums of the HM before')
+                expect(g.hm_pictures(stream, path)[0][0][0] == n, 'the pictures of the HM before')
+        kept = [x.rsplit('.', 1)[-1] for x in os.listdir(g.HM_KEPT) if '.' in x[1:]]
+        expect(kept.count('sums') == 4 and len(kept) == 8, 'two streams read by two HMs, kept as: %s' % sorted(os.listdir(g.HM_KEPT)))
+    finally:
+        ref.hm_pictures = was
 
 
 @case
@@ -1075,6 +1147,7 @@ def verdict_of_nothing(at):
     expect(told([a, skip], None, True)[0] == 0 and 'INCOMPLETE' in told([a, skip], None, True)[1], 'a skip accepted')
     expect(told([('s', 'a', 'SKIPPED', ''), skip], None, True)[0] == 2, 'skips alone, accepted')
     expect(told([a], 'ONLY=a')[0] == 0 and '(ONLY=a alone)' in told([a], 'ONLY=a')[1], 'a filtered run')
+    expect(told([a], 'sections s')[0] == 1, 'a section that is named, short of a case')
 
     def broken(v, sec):
         raise ValueError('x')

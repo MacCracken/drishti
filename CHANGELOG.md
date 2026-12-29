@@ -23,15 +23,27 @@ in the standard, and is done. AV1 and H.264 are as they were.
   one, and nothing is made up for it.
 - `scripts/refs/h265_inter_ref.py`: a port of these clauses from the standard's text. HM agrees with it on 3,400 random
   streams of I, P and B slices: every bin, every vector, every picture in its three states. The suites' known answers are its:
-  `tests/h265_mv.tcyr`, `tests/h265_inter.tcyr`, 115 small streams in `tests/h265/moves.cyr`, which the streaming decoder's
+  `tests/h265_mv.tcyr`, `tests/h265_inter.tcyr`, 111 small streams in `tests/h265/moves.cyr`, which the streaming decoder's
   suite and both fuzz harnesses take as well.
 - `make conformance-h265`: `data` compares every slice, `pictures` every picture, `decode` every stream to its published MD5,
   `scope` the base layers of the later versions' streams to HM's file; and `moves` is new: 400 random streams of P and B
   slices in all of these.
-@CREVIEW@
+- **What was asked of it.** Of 5,039 faults planted in the four modules a suite saw 4,697; the others were read, and those that
+  change anything have a test now. Three independent reviews: *against the standard*, over 6,647 streams more (HM's encoder with
+  random decisions, x265, two hardware encoders, streams cut and joined, our writer), nearly all judged by HM: no conforming
+  stream came out wrong. *Of hostile input*, over 7,352 streams that HM judges, 147,000 against unreadable pages and
+  238,000 damaged or mixed sessions: no crash, no access outside a block, no endless loop, and one bound that was none
+  (below). *Of the evidence itself*, with 393 faults: 22 that the suites did not see, now all seen; and five ways to
+  have the gate pass a decoder it had not looked at, now closed.
+- The port goes by fourteen wrong rules as well as by the standard's and says which blocks tell them apart; of the suite's
+  streams one at least goes wrong by each, and so of the gate's 400. Its pictures are up to 240 apart, and some are
+  referred to by none.
 
 ### Changed
 
+- The H.265 gate counts the random streams it judges and no others, wants as many things between them as were written down and
+  no more, fails a driver that changes its input, and is no pass when only the ports were asked (`scripts/tools-test.py`
+  has a case for each).
 - **x265's temporal layers come out in order.** With `--temporal-layers 3` and more x265 holds one picture more than its SPS
   says, and C.5.2.2 to the letter shows a picture before the one that precedes it. drishti holds that one picture more, as
   HM, ffmpeg and libde265 do in effect. A stream that keeps to its buffer is output as before, to the picture and the unit.

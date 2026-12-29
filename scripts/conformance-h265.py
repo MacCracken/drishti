@@ -27,22 +27,24 @@ SECTIONS:
            from another's SAO is not in HM's trace: tests/h265_cu.tcyr holds it to the other's.)
   random   the same over 400 random streams of small pictures, ten a case, for what the suite's do not have: made by a port
            of the slice data's syntax (scripts/refs/h265_data_ref.py) that says itself what they hold, and so does HM. One
-           case more holds the streams to be 400 different ones, with all that they had when the figure was written down.
+           case more counts the streams the others judge: 400 different ones, with as many things between them as when the
+           figure was written down, no more and no less.
   pictures every stream: each of its pictures (0.10.2; P and B slices 0.10.3; programs/h265-pictures.cyr) against HM's, by the MD5 of each component, in the three states a picture goes through: as constructed, after
            the deblocking filter, after the sample adaptive offset; and no unit fails.
   drawn    the same over 400 random pictures, ten a case, by the port of clause 8 (scripts/refs/h265_pic_ref.py), whose
            pictures they must be as well: with scaling lists, deblocking offsets and slices' own chroma QPs, tiles,
            wavefronts and slices that filters cross or do not; and through the streaming decoder, to HM's file. One case more
-           holds them to be different, with all they had.
+           counts them as well.
   decode   every stream through the streaming decoder (0.10.2; src/h265_dec.cyr, programs/h265-decode.cyr): it comes out
            whole, to the published MD5 of all its pictures in output order.
   order    400 random streams of small pictures of I slices, twenty a case, most of which are decoded in another order than
            they are shown in (scripts/refs/h265_out_ref.py): what the streaming decoder puts out is HM's file, picture for
-           picture. One case more holds them to be different, with all they had.
+           picture. One case more counts them.
   moves    400 random streams of small pictures of I, P and B slices (0.10.3), twenty a case, by a port of the standard's
            inter prediction (scripts/refs/h265_inter_ref.py): data, pictures and the streaming decoder's file as above, to
            HM's and to the port's: with long-term pictures, lists changed and to 15 entries, weights, vectors to the ends of
-           their range, constrained intra prediction, tiles, wavefronts, 8 to 10 bits. One case more as before.
+           their range, constrained intra prediction, tiles, wavefronts, 8 to 10 bits. One case more counts
+           them, and has a block that goes wrong by each of the port's WRONG rules.
   scope    every stream of the later versions: each slice segment is refused, by the name of the first reason of
            `refusal` that its SPS and PPS give as ffmpeg reads them, and the names are the table's; or, where the table
            says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff, refs, data and pictures hold for it, and the
@@ -105,10 +107,10 @@ URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_con
 CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'data': 147, 'random': 41, 'pictures': 147, 'drawn': 41, 'decode': 147,
          'order': 21, 'moves': 21, 'scope': 170}
 SEEDS = 10   # random streams a case, of all but the last
-THINGS = 1469   # what the 400 have between them, as the port counts it (random_stream's Picture.seen): at least so much
-SHOWN = 863    # and what the 400 pictures of `drawn` have, as their port counts it (Decoded.shown)
+THINGS = 1469   # what the 400 have between them, as the port counts it (random_stream's Picture.seen), no more and no less
+SHOWN = 884    # and what the 400 pictures of `drawn` have, as their port counts it (Decoded.shown)
 ORDERED = 67   # and what the 400 streams of `order` have (h265_out_ref's things)
-MOVED = 1089   # and the 400 of `moves`, of what P and B slices alone have (h265_inter_ref.OWN)
+MOVED = 1097   # and the 400 of `moves`, of what P and B slices alone have (h265_inter_ref.OWN)
 TIMEOUT = 600   # seconds a program may take over one stream
 UNSUPPORTED = 7   # DR_ERR_UNSUPPORTED
 
@@ -325,17 +327,28 @@ def refs_case(v, stream, mine, theirs):
     return None, n + len(log)
 
 
+def driven(prog, stream, wd):
+    """what a driver says of the stream (what it printed, its exit), in the case's directory wd, whose build/h265-input.265 is the
+    stream. ffmpeg and HM may read that file behind it: a driver that changes it would have them judge something else."""
+    path = os.path.join(wd, 'build', 'h265-input.265')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f:
+        f.write(stream)
+    r = subprocess.run([prog], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    with open(path, 'rb') as f:
+        if f.read() != stream:
+            raise ValueError('%s changed the stream it was given' % os.path.basename(prog))
+    return r
+
+
 def our_sums(stream, wd):
     """what drishti makes of the slices' data, a line of HM_SUMS (h265_hm.py) for each segment of a decoded picture:
     ([(PicOrderCntVal, segment address, slice_type, the bins' count and sum, the values')], None) or (None, why not); the
     case's directory wd is made anew"""
     shutil.rmtree(wd, ignore_errors=True)
-    os.makedirs(os.path.join(wd, 'build'))
-    with open(os.path.join(wd, 'build', 'h265-input.265'), 'wb') as f:
-        f.write(stream)
     out = []
     for prog in (PROG_BINS, PROG):
-        r = subprocess.run([prog], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+        r = driven(prog, stream, wd)
         said = r.stdout.strip().split('\n')[-1]
         if r.returncode != 0 or not re.match(r'SUMMARY nals=\d+ .*errors=0$', said):   # (a segment refused is no segment read)
             return None, '%s ended with exit %d: %s' % (os.path.basename(prog), r.returncode, said[-160:])
@@ -440,10 +453,7 @@ def hm_pictures(stream, path):
 def pictures_case(stream, judged_, wd):
     """why the stream's pictures are not HM's, or None; and what they are, as HM has them"""
     shutil.rmtree(wd, ignore_errors=True)
-    os.makedirs(os.path.join(wd, 'build'))
-    with open(os.path.join(wd, 'build', 'h265-input.265'), 'wb') as f:
-        f.write(stream)
-    r = subprocess.run([PROG_PICTURES], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    r = driven(PROG_PICTURES, stream, wd)
     said = r.stdout.strip().split('\n')[-1]
     m = re.match(r'SUMMARY pictures=(\d+) error=0$', said)
     if r.returncode != 0 or m is None:
@@ -470,10 +480,7 @@ def pictures_case(stream, judged_, wd):
 def decoded(stream, wd):
     """(how many pictures the streaming decoder puts out, their file's MD5, its error, the reason's name, None) or (None, .., why not)"""
     shutil.rmtree(wd, ignore_errors=True)
-    os.makedirs(os.path.join(wd, 'build'))
-    with open(os.path.join(wd, 'build', 'h265-input.265'), 'wb') as f:
-        f.write(stream)
-    r = subprocess.run([PROG_DECODE], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    r = driven(PROG_DECODE, stream, wd)
     said = r.stdout.strip().split('\n')[-1]
     m = re.match(r'SUMMARY pictures=(\d+) error=(\d+) refusal=(\S+)$', said)
     if r.returncode != 0 or m is None:
@@ -519,8 +526,8 @@ class Orders:
     folder = 'order'
 
     def __init__(self, k):
-        self.first = 1 + k * 20
-        self.name = 'order-%d' % self.first
+        self.seeds = range(1 + k * 20, 1 + (k + 1) * 20)
+        self.name = 'order-%d' % self.seeds[0]
 
 
 def order_case(v):
@@ -530,14 +537,12 @@ def order_case(v):
     tables, n = ref.pics.Tables(), 0
     if isinstance(v, Variety):
         sums, had, most = set(), set(), (CASES['order'] - 1) * 20
-        for seed in range(1, 1 + most):
+        for seed in v.seeds:
             r = ref.drawn(seed, tables)
             sums.add(hashlib.sha256(b''.join(r[0])).digest())
             had |= r[5]
-        if len(sums) != most or len(had) < ORDERED:
-            return ('order', v.name, 'REGRESSED', '%d different streams of %d, with %d things of %d' % (len(sums), most, len(had), ORDERED))
-        return ('order', v.name, 'MATCHED', '%d different streams, %d things' % (most, len(had)))
-    for seed in range(v.first, v.first + 20):
+        return varied('order', v, sums, had, most, ORDERED)
+    for seed in v.seeds:
         stream = b''.join(b'\0\0\0\1' + u for u in ref.drawn(seed, tables)[0])
         wd = os.path.join(WORK, 'order-' + v.name)
         k, md5, error, refusal, why = decoded(stream, wd)
@@ -560,15 +565,13 @@ def drawn_case(v):
     tables, samples = ref.Tables(), 0
     if isinstance(v, Variety):
         sums, shown, n = set(), set(), (CASES['drawn'] - 1) * SEEDS
-        for seed in range(1, 1 + n):
+        for seed in v.seeds:
             stream, _, pic, _, _ = ref.data.random_stream(seed, tables, False, None, ref.Decoded)
             pic.states()
             sums.add(hashlib.sha256(stream).digest())
             shown |= pic.shown
-        if len(sums) != n or len(shown) < SHOWN:
-            return ('drawn', v.name, 'REGRESSED', '%d different streams of %d, with %d things of %d' % (len(sums), n, len(shown), SHOWN))
-        return ('drawn', v.name, 'MATCHED', '%d different streams, %d things' % (n, len(shown)))
-    for seed in range(v.first, v.first + SEEDS):
+        return varied('drawn', v, sums, shown, n, SHOWN)
+    for seed in v.seeds:
         stream, _, pic, _, _ = ref.data.random_stream(seed, tables, False, None, ref.Decoded)
         why, hm = pictures_case(stream, stream, os.path.join(WORK, 'drawn-' + v.name))
         if why is None and len(hm) != 1:
@@ -597,8 +600,8 @@ class Moves:
     folder = 'moves'
 
     def __init__(self, k):
-        self.first = 1 + k * 20
-        self.name = 'moves-%d' % self.first
+        self.seeds = range(1 + k * 20, 1 + (k + 1) * 20)
+        self.name = 'moves-%d' % self.seeds[0]
 
 
 def moves_case(v):
@@ -608,16 +611,14 @@ def moves_case(v):
     _, slices, _, tables = ref.work()
     if isinstance(v, Variety):
         sums, had, most = set(), set(), (CASES['moves'] - 1) * 20
-        for seed in range(1, 1 + most):
+        for seed in v.seeds:
             units, made, _, _ = ref.random_stream(seed, tables, slices)
             sums.add(hashlib.sha256(ref.stream_of(units)).digest())
             had |= {t for p, _, _ in made for t in p.seen | p.shown if str(t[0]) in ref.OWN}
-        if len(sums) != most or len(had) < MOVED:
-            return ('moves', v.name, 'REGRESSED', '%d different streams of %d, with %d things of %d' % (len(sums), most, len(had), MOVED))
-        return ('moves', v.name, 'MATCHED', '%d different streams, %d things' % (most, len(had)))
+        return varied('moves', v, sums, had, most, MOVED, [w for w in ref.WRONG if ('told apart', w) not in had])
     pictures = words = 0
     wd = os.path.join(WORK, 'moves-' + v.name)
-    for seed in range(v.first, v.first + 20):
+    for seed in v.seeds:
         units, made, _, _ = ref.random_stream(seed, tables, slices)
         stream = ref.stream_of(units)
         why, _, w = data_case(v, stream, stream, wd)
@@ -650,13 +651,31 @@ class Seeds:
     folder = 'random'
 
     def __init__(self, k):
-        self.first = 1 + k * SEEDS
-        self.name = 'random-%d' % self.first
+        self.seeds = range(1 + k * SEEDS, 1 + (k + 1) * SEEDS)
+        self.name = 'random-%d' % self.seeds[0]
 
 
 class Variety:
-    """what all of the random streams are between them"""
+    """what all of the random streams are between them: those that the other cases judge, and no others"""
     folder, name = 'random', 'random-variety'
+
+    def __init__(self, cases):
+        self.seeds = [seed for c in cases for seed in c.seeds]
+
+
+def randoms(kind, sec):
+    """the cases of a section of random streams, the longest first"""
+    cases = [kind(k) for k in range(CASES[sec] - 1)]
+    return [Variety(cases)] + cases
+
+
+def varied(sec, v, sums, had, streams, things, lack=()):
+    """the verdict of a section's variety: as many different streams as it says it judges, with as many things between them as
+    when the figure was written down. More are no better than less: then the streams are others, and it is to be looked at"""
+    what = '%d different streams of %d, %d things of %d' % (len(sums), streams, len(had), things)
+    if len(sums) != streams or len(had) != things or lack:
+        return (sec, v.name, 'REGRESSED', what + ''.join(', no block that goes wrong by "%s"' % x for x in lack))
+    return (sec, v.name, 'MATCHED', '%d different streams, %d things' % (streams, things))
 
 
 def random_case(v):
@@ -666,15 +685,12 @@ def random_case(v):
     tables, words, segs = ref.Tables(), 0, 0
     if isinstance(v, Variety):
         sums, things = set(), set()
-        for seed in range(1, 1 + (CASES['random'] - 1) * SEEDS):
+        for seed in v.seeds:
             stream, _, pic, _, _ = ref.random_stream(seed, tables)
             sums.add(hashlib.sha256(stream).digest())
             things |= pic.seen
-        n = (CASES['random'] - 1) * SEEDS
-        if len(sums) != n or len(things) < THINGS:
-            return ('random', v.name, 'REGRESSED', '%d different streams of %d, with %d things of %d' % (len(sums), n, len(things), THINGS))
-        return ('random', v.name, 'MATCHED', '%d different streams, %d things' % (n, len(things)))
-    for seed in range(v.first, v.first + SEEDS):
+        return varied('random', v, sums, things, (CASES['random'] - 1) * SEEDS, THINGS)
+    for seed in v.seeds:
         stream, written, _, _, _ = ref.random_stream(seed, tables)
         wd = os.path.join(WORK, 'random-' + v.name)
         why, n, w = data_case(v, stream, stream, wd)
@@ -785,10 +801,7 @@ def ours(v, stream, sec):
     reference pictures, nuh_layer_id), None), or (None, why not); the stream lies at .../build/h265-input.265 of the case's directory"""
     wd = os.path.join(WORK, sec + '-' + v.name)
     shutil.rmtree(wd, ignore_errors=True)
-    os.makedirs(os.path.join(wd, 'build'))
-    with open(os.path.join(wd, 'build', 'h265-input.265'), 'wb') as f:
-        f.write(stream)
-    r = subprocess.run([PROG], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    r = driven(PROG, stream, wd)
     said = r.stdout.strip().split('\n')[-1]
     m = re.match(r'SUMMARY nals=(\d+) .*errors=(\d+)$', said)
     if r.returncode != 0 or m is None:
@@ -1157,12 +1170,14 @@ def main():
     vectors = [v for v in manifest() if re.search(only, v.name)]
     vectors.sort(key=lambda v: -v.size)   # the longest first: the last to end is then a short one
     beyond = [v for v in manifest(BEYOND, Beyond) if re.search(only, v.name)]
-    drawn = [Variety()] + [Seeds(k) for k in range(CASES['random'] - 1)]   # (the longest first)
-    drawn = [v for v in drawn if re.search(only, v.name)]
+    drawn = [v for v in randoms(Seeds, 'random') if re.search(only, v.name)]
     of = {'scope': beyond, 'random': drawn, 'drawn': drawn,
-          'order': [v for v in [Variety()] + [Orders(k) for k in range(CASES['order'] - 1)] if re.search(only, v.name)],
-          'moves': [v for v in [Variety()] + [Moves(k) for k in range(CASES['moves'] - 1)] if re.search(only, v.name)]}
+          'order': [v for v in randoms(Orders, 'order') if re.search(only, v.name)],
+          'moves': [v for v in randoms(Moves, 'moves') if re.search(only, v.name)]}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of.get(s, vectors)]
+    if jobs and all(isinstance(v, Variety) for _, (v, _) in jobs):   # (they count the ports' streams)
+        print('h265 conformance: nothing of drishti is asked (%s)' % ', '.join(v.name for _, (v, _) in jobs))
+        return 1
     results = lib.run(jobs, int(os.environ.get('H265_CONF_JOBS', str(os.cpu_count() or 4))))
     partial = None
     if set(sections) != set(CASES):

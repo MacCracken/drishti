@@ -470,7 +470,8 @@ dependent slice segments among them, and every temporal sub-layer; of a stream w
 refuses**, by name: `chroma-format`, `bit-depth` (above 10), `range-extension`, `screen-content`,
 `profile-space`. It goes by the tool, not by the profile. **A decode starts** at an IRAP picture (IDR, CRA or BLA); what
 comes before one is passed over without an error, and so are the leading pictures that refer to what was before it.
-**After an error** nothing more is decoded and nothing that waits comes out; what is ready does. It does not conceal: a
+A stream that holds one picture more than its SPS says, as x265's with three temporal layers, comes out by its order
+counts all the same. **After an error** nothing more is decoded and nothing that waits comes out; what is ready does. It does not conceal: a
 picture whose slice segments did not all come is `H265_ERR_MISSING_CTB`, a P or B slice that refers to a picture that is
 not there `H265_ERR_MISSING_REF`, and one that is sent twice, or that has the
 order count of one still in the buffer, is `H265_ERR_BAD_SLICE`.

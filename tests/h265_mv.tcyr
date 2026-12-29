@@ -1,7 +1,9 @@
 # tests/h265_mv.tcyr — what P and B slices say (src/h265_cu.cyr) and where their blocks go (src/h265_mv.cyr), 0.10.3:
 # small random streams of several pictures (tests/h265/moves.cyr) against scripts/refs/h265_inter_ref.py, a port of the
 # standard's text that HM agrees with, bin for bin (H265_TRACE_BINS is defined here) and vector for vector; and by hand
-# what those do not have: a picture that is missing, memory, and data that are wrong.
+# what those have seldom or never: who is asked at every edge, one neighbour alone, Table 8-7 to its last entry,
+# pictures further apart than a byte says, and memory. What P and B slices may not say is in tests/h265_cu.tcyr, a
+# picture that is missing in tests/h265_dec.tcyr.
 #define H265_TRACE_BINS
 include "src/main.cyr"
 include "tests/h265/words.cyr"
@@ -23,7 +25,7 @@ fn again(): i64 {   # the stream from its beginning, as if nothing had come befo
     h265_dpb_reset(R_Dpb);
     return run_stream(0 - 1);
 }
-fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, output): i64 {
+fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, output, without): i64 {
     R_Bins = 0;
     var e = again();
     if (T_Quick != 0) {
@@ -33,7 +35,7 @@ fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, outpu
     }
     assert_eq(e, DR_OK, "a random stream of P and B slices parses");
     var x = sum_of_words();
-    if (x != values) { println(seed); }
+    if (x != values) { println_int(seed); }
     assert_eq(x, values, "its values, and each vector and reference index");
     R_Bins = 1;
     assert_eq(again(), DR_OK, "again");
@@ -269,6 +271,84 @@ fn test_alone(): i64 {
     return 0;
 }
 
+# ---- 8.5.3.2.4: the fifth merge candidate behind four, by the combIdx'th entry of Table 8-7 and no earlier one ----
+# code: of candidate i, in byte i, which vector of three it has in list 0 and, above it, in list 1, 0 for none. All go
+# to one picture, by an entry of the lists of their own, so that none is another's equal.
+var Mv = 0;
+fn mv_put(x4, y4, code, i): i64 {
+    var at = (y4 * 16) + x4;
+    var v = 0;
+    var refs = 0;
+    var x = 0;
+    while (x < 2) {
+        var n = (code >> ((i * 8) + (x * 4))) & 15;
+        if (n != 0) {
+            v = v | ((((((2 * n) - 1) << 16) | (2 * n))) << (x * 32));
+            refs = refs | ((i + 1) << (x * 8));
+        }
+        x = x + 1;
+    }
+    store64(load64(Mv + H265MV_VECTORS) + (at * 8), v);
+    store32(load64(Mv + H265MV_REFS) + (at * 4), refs | (5 << 16) | (5 << 24));
+    return 0;
+}
+fn mv_new(): i64 {
+    Mv = alloc(H265MV_SIZE);
+    dr_fill(Mv, 0, H265MV_SIZE);
+    var sd = alloc(H265SD_SIZE);
+    dr_fill(sd, 0, H265SD_SIZE);
+    store64(Mv + H265MV_SD, sd);
+    store64(Mv + H265MV_VECTORS, alloc(2048));
+    store64(Mv + H265MV_REFS, alloc(1024));
+    dr_fill(load64(Mv + H265MV_VECTORS), 0, 2048);
+    dr_fill(load64(Mv + H265MV_REFS), 0, 1024);
+    store64(Mv + H265MV_W4, 16);
+    store64(Mv + H265MV_H4, 16);
+    store64(Mv + H265MV_CTB, 6);
+    store64(Mv + H265MV_PAR, 2);
+    store64(Mv + H265MV_B, 1);
+    store64(Mv + H265MV_MERGE, 5);
+    store64(Mv + H265MV_ZEROS, 4);
+    dr_fill(Mv + H265MV_SLOTS, 5, 32);
+    return 0;
+}
+fn kat_combined(comb, code, refs, v): i64 {
+    store64(Mv + H265MV_XC, 16);   # a unit of 8x8 at 16, 16, and A1, B1, B0, A0
+    store64(Mv + H265MV_YC, 16);
+    store64(Mv + H265MV_NC, 8);
+    store64(Mv + H265MV_X, 16);
+    store64(Mv + H265MV_Y, 16);
+    store64(Mv + H265MV_W, 8);
+    store64(Mv + H265MV_H, 8);
+    store64(Mv + H265MV_K, 0);
+    mv_put(3, 5, code, 0);
+    mv_put(5, 3, code, 1);
+    mv_put(6, 3, code, 2);
+    mv_put(3, 6, code, 3);
+    h265_mv_merge(Mv, 0, 4);
+    if (load64(Mv + H265MV_CAND + 72) != refs) { println_int(comb); }
+    assert_eq(load64(Mv + H265MV_CAND + 72), refs, "the candidates Table 8-7 combines");
+    assert_eq(load64(Mv + H265MV_CAND + 64), v, "and their vectors");
+    return 0;
+}
+
+fn test_combined(): i64 {
+    mv_new();
+    kat_combined(0, 0x10102211, 0x201, 0x0003000400010002);   # the next that would do: 1
+    kat_combined(1, 0x10200211, 0x102, 0x0001000200030004);   # the next that would do: 2
+    kat_combined(2, 0x10221011, 0x301, 0x0003000400010002);   # the next that would do: 3
+    kat_combined(3, 0x10220110, 0x103, 0x0001000200030004);   # the next that would do: 4
+    kat_combined(4, 0x10212110, 0x302, 0x0003000400010002);   # the next that would do: 5
+    kat_combined(5, 0x20021001, 0x203, 0x0001000200030004);   # the next that would do: 6
+    kat_combined(6, 0x22101011, 0x401, 0x0003000400010002);   # the next that would do: 7
+    kat_combined(7, 0x22100110, 0x104, 0x0001000200030004);   # the next that would do: 8
+    kat_combined(8, 0x21102110, 0x402, 0x0003000400010002);   # the next that would do: 9
+    kat_combined(9, 0x01202010, 0x204, 0x0003000400010002);   # the next that would do: 11
+    kat_combined(10, 0x21211010, 0x403, 0x0003000400010002);   # the next that would do: 11
+    kat_combined(11, 0x01201010, 0x304, 0x0003000400010002);   # none other would do
+    return 0;
+}
+
 # ---- memory (ADR 0002) ----
 fn sized(a, w, h): i64 {
     store64(a + H265ACT_SPS + H265SPS_W, w);
@@ -323,8 +403,8 @@ fn main(): i64 {
     DR_TR_ON = 0;
     run_init();
     assert_eq(run_moves(), 1, "the motion's record");
-    assert_eq(moves_all(), 115, "the streams of P and B slices");
-    assert_eq(T_Streams, 115, "each held to the port");
+    assert_eq(moves_all(), 111, "the streams of P and B slices");
+    assert_eq(T_Streams, 111, "each held to the port");
     kat_scaled(-3880571282579070778);
     test_who();
     # all of them again, with no memory taken but what a stream's own sets and words want
@@ -336,6 +416,7 @@ fn main(): i64 {
     assert_eq(load64(R_Mv + H265MV_ROOM), before, "the grids are as large as they were");
     kat_far(63379534100364225);
     test_alone();
+    test_combined();
     test_growth();
     var size = 0;
     assert_eq(dr_alloc_guard_check(&size), 0, "nothing was written past a block");

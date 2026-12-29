@@ -349,7 +349,9 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   that order). As a decoder it reproduces 145 of the 147, and refuses unequal luma and chroma depths. Of 282 small streams
   x265 made (four presets, twelve sets of options, three sizes, 8 and 10 bits; 0.10.3) its pictures are drishti's in 281;
   in the other, of constrained intra prediction with lossless coding units and transform skip, nine chroma samples are not
-  (n9.1, without SIMD too), and HM and libde265 have drishti's.
+  (n9.1, without SIMD too), and HM and libde265 have drishti's. x265 with `--temporal-layers 3` and more writes
+  streams that hold more pictures than their SPS says; how they are ordered no text says, and drishti goes by what the
+  others do where they agree (`h265_dpb_full`).
 - **libde265** — the library this family replaces; reproduces 138 of the 147 (of the others, its own hash check fails
   on `SLIST_A` and `SLIST_C`).
 

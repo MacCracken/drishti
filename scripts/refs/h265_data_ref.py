@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -P
-"""Slice segment data of H.265's I slices, spec-literal (ITU-T H.265 (V11) (01/2026): 7.3.8, 7.4.9, 9.3, with 6.4.1, 6.5,
+"""Slice segment data of H.265, spec-literal (ITU-T H.265 (V11) (01/2026): 7.3.8, 7.4.9, 9.3, with 6.4.1, 6.5,
 8.4.2, 8.4.3 and 8.6.1 for what the parse needs or leaves), for drishti's known answers (0.10.1). The tables are read out
 of the standard's text (build/h265-spec, scripts/refs/h265_hm.py says how that is made); the syntax is written from its
 clauses, each under its number; nothing comes from HM, from another decoder or from drishti's sources.
@@ -1678,7 +1678,7 @@ def coded_picture(r, x, tables, pic, sps, pps, o, inter=None):
                 for v in sizes:
                     sh.u(n, 'entry_point_offset_minus1', v - 1)
         head = sh.trailing()
-        units.append((b'\x02\x01' if inter else b'\x26\x01') + head + data)
+        units.append((bytes([inter.nal << 1, 1]) if inter else b'\x26\x01') + head + data)
         out.append((address, c, own[1], own[2], own[0], int(dependent), data))
     return units, out
 

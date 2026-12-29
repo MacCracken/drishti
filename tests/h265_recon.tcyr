@@ -1,7 +1,8 @@
 # tests/h265_recon.tcyr — src/h265_itx.cyr, src/h265_intra.cyr, src/h265_recon.cyr, src/h265_deblock.cyr and
 # src/h265_sao.cyr (0.10.2) against scripts/refs/h265_pic_ref.py, a port of the standard's clause 8 that HM agrees with:
 # each kernel over random blocks (`kernels`), and whole pictures of small random streams in their three states (`suite`,
-# tests/h265/pictures.cyr); and what the port does not say: that nothing is written beside a picture, and memory.
+# tests/h265/pictures.cyr); and what the port does not say: that nothing is written beside a picture, and memory. The
+# strengths of edges between inter blocks by hand (8.7.2.4, 0.10.3).
 
 include "src/main.cyr"
 include "tests/h265/md5.cyr"
@@ -654,6 +655,59 @@ fn test_growth(): i64 {
     return 0;
 }
 
+# ---- 8.7.2.4: bS of two inter blocks beside each other, no levels in either ----
+var Rc = 0;
+var Mv = 0;
+fn vec(x, y): i64 { return (x & 65535) | ((y & 65535) << 16); }
+# slots: of p's two vectors, then of q's, a byte each, 255 for none
+fn kat_strength(p0, p1, q0, q1, v0, v1, u0, u1, want): i64 {
+    var a = 0;
+    var b = 0;
+    if (p0 >= 0) { a = 1 | (p0 << 16); } else { v0 = 0; }
+    if (p1 >= 0) { a = a | (2 << 8) | (p1 << 24); } else { v1 = 0; }
+    if (q0 >= 0) { b = 3 | (q0 << 16); } else { u0 = 0; }
+    if (q1 >= 0) { b = b | (4 << 8) | (q1 << 24); } else { u1 = 0; }
+    store32(load64(Mv + H265MV_REFS), a);
+    store32(load64(Mv + H265MV_REFS) + 4, b);
+    store64(load64(Mv + H265MV_VECTORS), v0 | (v1 << 32));
+    store64(load64(Mv + H265MV_VECTORS) + 8, u0 | (u1 << 32));
+    assert_eq(h265_recon_strength(Rc, 0, 1, 0), want, "bS by the pictures and the vectors");
+    assert_eq(h265_recon_strength(Rc, 1, 0, 0), want, "from either side");
+    return 0;
+}
+fn test_strengths(): i64 {
+    Mv = alloc(H265MV_SIZE);
+    dr_fill(Mv, 0, H265MV_SIZE);
+    store64(Mv + H265MV_VECTORS, alloc(16));
+    store64(Mv + H265MV_REFS, alloc(8));
+    Rc = alloc(H265RC_SIZE);
+    dr_fill(Rc, 0, H265RC_SIZE);
+    store64(Rc + H265RC_MV, Mv);
+    var none = 0 - 1;
+    var o = vec(0, 0);
+    kat_strength(none, none, 1, none, 0, 0, o, 0, 2);            # one side intra, or both
+    kat_strength(none, none, none, none, 0, 0, 0, 0, 2);
+    var far = vec(40, 0);
+    kat_strength(1, none, 1, none, o, 0, vec(3, 0 - 3), 0, 0);
+    kat_strength(1, none, 1, none, o, 0, vec(4, 0), 0, 1);
+    kat_strength(1, none, 1, none, o, 0, vec(0, 0 - 4), 0, 1);
+    kat_strength(1, none, none, 1, o, 0, 0, vec(3, 3), 0);       # one vector each, of another list
+    kat_strength(1, none, none, 0, o, 0, 0, o, 1);
+    kat_strength(0, none, 0, 0, o, 0, o, o, 1);                  # another number of vectors
+    kat_strength(1, 2, 2, 1, o, far, far, o, 0);                 # two pictures, crossed
+    kat_strength(1, 2, 2, 1, o, far, o, far, 1);
+    kat_strength(1, 2, 1, 2, o, far, vec(1, 1), far, 0);
+    kat_strength(1, 2, 1, 1, o, o, o, o, 1);                     # as many vectors, but not to the same pictures
+    kat_strength(1, 1, 1, 2, o, o, o, o, 1);
+    kat_strength(1, 1, 1, 1, o, far, o, far, 0);                 # one picture twice: straight,
+    kat_strength(1, 1, 1, 1, o, far, far, o, 0);                 # or crossed,
+    kat_strength(1, 1, 1, 1, o, far, o, o, 1);                   # or neither
+    kat_strength(1, 1, 1, 1, o, far, far, far, 1);
+    kat_strength(1, none, 1, none, vec(32767, 0), 0, vec(0 - 32768, 0), 0, 1);   # as far apart as can be
+    kat_strength(1, none, 1, none, vec(0, 0 - 32768), 0, vec(0, 32766), 0, 1);
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     dr_alloc_set_guard(1);   # (a red zone behind every block src/ takes)
@@ -675,6 +729,7 @@ fn main(): i64 {
     test_kernels();
     var n = pictures_all();
     assert_eq(n, 144, "all the pictures");
+    test_strengths();
     var size = 0;
     assert_eq(dr_alloc_guard_check(&size), 0, "nothing was written past a block");
     var failed = assert_summary();

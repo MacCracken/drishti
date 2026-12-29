@@ -47,8 +47,8 @@ Ref = collections.namedtuple('Ref', 'pic poc long')
 NO_MOTION = -1, (0, 0)   # refIdxLX -1, predFlagLX 0
 
 
-def scaled(mv, td, tb):   # (8-179) to (8-183)
-    td, tb = clip3(-128, 127, td), clip3(-128, 127, tb)
+def scaled(mv, td, tb, td_most=127, tb_most=127):   # (8-179) to (8-183)
+    td, tb = clip3(-td_most - 1, td_most, td), clip3(-tb_most - 1, tb_most, tb)
     n = 16384 + (abs(td) >> 1)
     tx = n // td if td > 0 else -(n // -td)   # ("/" cuts towards zero)
     f = clip3(-4096, 4095, (tb * tx + 32) >> 6)
@@ -103,12 +103,24 @@ def weighted(both, w, h, depth, table):
     return [[clip3(0, (1 << depth) - 1, made(i, j)) for i in range(w)] for j in range(h)]
 
 
-class Inter(pics.Decoded):
-    """a picture whose slices may be P and B slices. samples: whether they are made"""
+# Rules that are not the standard's, each of which some decoder could have. The motion of every block is derived by each as
+# well, and where that is another motion the picture has told the rule from the standard's (`told apart`): so of streams that
+# are chosen for what they have, some stream goes wrong by every one of them. (That B2 is asked when B0 and B1 say nothing is
+# too rare for it: tests/h265_mv.tcyr has a case by hand, and the entries of Table 8-7 behind the ninth.)
+WRONG = ('neighbour, DiffPicOrderCnt of its picture not cut', 'neighbour, of the wanted one not cut', 'collocated, of its picture not cut',
+         'collocated, of the wanted one not cut', 'NoBackwardPredFlag of list 0', 'NoBackwardPredFlag of the first entries',
+         'NoBackwardPredFlag of short-term pictures', 'NoBackwardPredFlag asked for the other list', 'long-term collocated scaled',
+         "collocated, the kind of list 0's picture", 'merge region of the coding unit', 'order count of prevTid0Pic',
+         'zero candidates by list 0', 'bottom right in the next row of CTBs')
 
-    def __init__(self, tables, sps, pps, poc, samples=True):
+
+class Inter(pics.Decoded):
+    """a picture whose slices may be P and B slices. samples: whether they are made. before: the order count of prevTid0Pic"""
+
+    def __init__(self, tables, sps, pps, poc, samples=True, before=0):
         super().__init__(tables, sps, pps)
         self.poc, self.samples_on = poc, samples
+        self.before, self.wrong, self.header = before, None, None   # wrong: the rule of WRONG gone by
         n = len(self.is_pcm)
         self.m = [None] * n        # of the blocks of 4x4: ( ( RefIdxL0, MvL0 ), ( RefIdxL1, MvL1 ) ), None in intra units
         self.edge = None
@@ -131,7 +143,13 @@ class Inter(pics.Decoded):
         if s['temporal']:   # 8.3.5
             s['from_l0'] = h.get('collocated_from_l0_flag', 1)
             s['col'] = lists[0 if kind == P or s['from_l0'] else 1][h.get('collocated_ref_idx')].pic
-        s['no_backward'] = all(r.poc <= self.poc for x in lists for r in x)
+        # (of a picture that is prevTid0Pic for those behind it the two are one, in a decoder that has them mixed up)
+        self.other_poc = self.before if self.header and not self.header.nal else self.poc
+        ahead = lambda refs, poc=self.poc: all(r.poc <= poc for r in refs)
+        s['no_backward'] = {None: ahead(lists[0] + lists[1]), 'NoBackwardPredFlag of list 0': ahead(lists[0]),
+                            'NoBackwardPredFlag of the first entries': ahead(lists[0][:1] + lists[1][:1]),
+                            'NoBackwardPredFlag of short-term pictures': ahead([r for x in lists for r in x if not r.long]),
+                            'order count of prevTid0Pic': ahead(lists[0] + lists[1], self.other_poc)}
 
     # -- 6.4.2 ----------------------------------------------------------------
     def at(self, x, y):
@@ -149,6 +167,23 @@ class Inter(pics.Decoded):
     # -- 8.5.3.2.1 --------------------------------------------------------------
     def motion(self, xc, yc, size, x, y, w, h, k, merge, idx, uses, mvd, refs, mvp):
         pb = xc, yc, size, x, y, w, h, k
+        m = self.derived(pb, merge, idx, mvd, refs, mvp)
+        seen = self.seen
+        for wrong in WRONG:
+            if ('told apart', wrong) not in seen:
+                self.wrong, self.seen = wrong, set()
+                if self.derived(pb, merge, idx, mvd, refs, mvp) != m:
+                    seen.add(('told apart', wrong))
+        self.wrong, self.seen = None, seen
+        self.parts[xc, yc] = self.part
+        for j in range(y >> 2, (y + h) >> 2):
+            at = j * self.w4 + (x >> 2)
+            self.m[at:at + (w >> 2)] = [m] * (w >> 2)
+        if self.samples_on:
+            self.predict(x, y, w, h, m)
+        return m
+
+    def derived(self, pb, merge, idx, mvd, refs, mvp):
         if merge:
             m = self.merged_motion(pb, idx)
         else:
@@ -162,12 +197,6 @@ class Inter(pics.Decoded):
                 self.saw('vector from', *self.came[mvp[i]])
                 self.saw('vector', tuple(a + b != c for a, b, c in zip(p, mvd[i], m[-1][1])))
             m = tuple(m)
-        self.parts[xc, yc] = self.part
-        for j in range(y >> 2, (y + h) >> 2):
-            at = j * self.w4 + (x >> 2)
-            self.m[at:at + (w >> 2)] = [m] * (w >> 2)
-        if self.samples_on:
-            self.predict(x, y, w, h, m)
         return m
 
     # -- 8.5.3.2.2 to 8.5.3.2.5 ---------------------------------------------------
@@ -178,7 +207,8 @@ class Inter(pics.Decoded):
             x, y, w, h, k = xc, yc, size, size, 0
             pb = xc, yc, size, x, y, w, h, k
         level = self.par_merge
-        same = lambda xn, yn: x >> level == xn >> level and y >> level == yn >> level
+        xr, yr = (xc, yc) if self.wrong == 'merge region of the coding unit' else (x, y)
+        same = lambda xn, yn: xr >> level == xn >> level and yr >> level == yn >> level
         found = {}
         for name, xn, yn, never in (('A1', x - 1, y + h - 1, of in (2, 6, 7) and k == 1), ('B1', x + w - 1, y - 1, of in (1, 4, 5) and k == 1),
                                     ('B0', x + w, y - 1, False), ('A0', x - 1, y + h, False), ('B2', x - 1, y - 1, False)):
@@ -210,7 +240,7 @@ class Inter(pics.Decoded):
                         self.saw('combined, alike')
                 if len(out) == most:
                     break
-        n = min(s['refs']) if s['kind'] == B else s['refs'][0]
+        n = min(s['refs']) if s['kind'] == B and self.wrong != 'zero candidates by list 0' else s['refs'][0]
         zero = 0
         while len(out) < most:   # 8.5.3.2.5
             r = zero if zero < n else 0
@@ -226,8 +256,10 @@ class Inter(pics.Decoded):
     # -- 8.5.3.2.6, 8.5.3.2.7 -----------------------------------------------------
     def predictors(self, pb, X, ref):
         xc, yc, size, x, y, w, h, k = pb
-        lists = self.slice['lists']
+        lists, wrong = self.slice['lists'], self.wrong
         want = lists[X][ref]
+        poc = self.other_poc if wrong == 'order count of prevTid0Pic' else self.poc
+        cut = tuple(1 << 40 if wrong == w else 127 for w in WRONG[:2])
 
         def exact(m):   # (8-171), (8-172)
             for i in (X, 1 - X):
@@ -239,9 +271,9 @@ class Inter(pics.Decoded):
             for i in (X, 1 - X):
                 if m[i][0] >= 0 and lists[i][m[i][0]].long == want.long:
                     r, v = lists[i][m[i][0]], m[i][1]
-                    if r.poc != want.poc and not r.long and not want.long:
+                    if r.poc != want.poc and not r.long and not want.long and poc != r.poc:   # (nor is it with the right one)
                         self.saw('scaled', self.poc < r.poc, self.poc < want.poc)
-                        return scaled(v, self.poc - r.poc, self.poc - want.poc)
+                        return scaled(v, poc - r.poc, poc - want.poc, *cut)
                     self.saw('not scaled', r.poc == want.poc, r.long)
                     return v
             return None
@@ -286,7 +318,7 @@ class Inter(pics.Decoded):
             return None
         xb, yb = x + w, y + h
         v = None
-        if y >> self.ctb == yb >> self.ctb and yb < self.h and xb < self.w:
+        if (y >> self.ctb == yb >> self.ctb or self.wrong == WRONG[-1]) and yb < self.h and xb < self.w:
             v = self.collocated(xb >> 4 << 4, yb >> 4 << 4, X, ref)
         self.saw('bottom right', v is not None, y >> self.ctb == yb >> self.ctb, yb < self.h, xb < self.w)
         if v is None:
@@ -294,7 +326,7 @@ class Inter(pics.Decoded):
         return v
 
     def collocated(self, xc, yc, X, ref):
-        s, col = self.slice, self.slice['col']
+        s, col, wrong = self.slice, self.slice['col'], self.wrong
         m = col.m[col.at(xc, yc)]
         if m is None:
             return None
@@ -303,15 +335,24 @@ class Inter(pics.Decoded):
         elif m[1][0] < 0:
             n = 0
         else:
-            n = X if s['no_backward'] else s['from_l0']
-            self.saw('col of two', s['no_backward'], n)
-        was, now = col.slices[col.slice_at(xc, yc)]['lists'][n][m[n][0]], s['lists'][X][ref]
-        if was.long != now.long:
+            forward = s['no_backward'].get(wrong, s['no_backward'][None])
+            n = X if forward else s['from_l0']
+            if wrong == 'NoBackwardPredFlag asked for the other list':
+                n = X if forward else 1 - s['from_l0']
+            self.saw('col of two', forward, n)
+        theirs = col.slices[col.slice_at(xc, yc)]['lists']
+        was, now = theirs[n][m[n][0]], s['lists'][X][ref]
+        long = was.long
+        if wrong == "collocated, the kind of list 0's picture":
+            long = m[0][0] >= 0 and theirs[0][m[0][0]].long
+        if long != now.long:
             self.saw('col of another kind', now.long)
             return None
-        cd, d = col.poc - was.poc, self.poc - now.poc
+        cd, d = col.poc - was.poc, (self.other_poc if wrong == 'order count of prevTid0Pic' else self.poc) - now.poc
         self.saw('col scaled', now.long, cd == d, cd > 0, d > 0)
-        return m[n][1] if now.long or cd == d else scaled(m[n][1], cd, d)
+        if (now.long and wrong != 'long-term collocated scaled') or cd == d or not cd:
+            return m[n][1]
+        return scaled(m[n][1], cd, d, *(1 << 40 if wrong == w else 127 for w in WRONG[2:4]))
 
     # -- 8.5.3.3 ------------------------------------------------------------------
     def predict(self, x, y, w, h, m):
@@ -404,10 +445,12 @@ class Inter(pics.Decoded):
 class Header:
     """what the slice headers of one picture have, drawn"""
 
-    def __init__(self, m, slices, pic, held):
-        """held: {PicOrderCntVal: (Inter, long)} of the pictures that may stay. m: where the draws come from"""
+    def __init__(self, m, slices, pic, held, past, nal):
+        """held: {PicOrderCntVal: (Inter, long)} of the pictures that may stay; past: all there were. m: where the draws come from"""
         self.m, self.slices, self.pic, self.sps, self.pps = m, slices, pic, pic.sps, pic.pps
-        poc = pic.poc
+        self.nal, self.asked, pic.header = nal, set(), self   # asked: who is in a list of a slice
+        poc, self.most = pic.poc, 1 << (self.sps.get('log2_max_pic_order_cnt_lsb_minus4') + 4)
+        self.cycles = lambda q: poc // self.most - q // self.most   # DeltaPocMsbCycleLt (7-52)
         stay = [q for q in held if m.random() < 0.85] or list(held)
         self.short, self.long = {}, {}   # PicOrderCntVal: used_by_curr_pic flag
         for q in stay:
@@ -422,6 +465,12 @@ class Header:
         before = sorted((q for q in self.short if q < poc), reverse=True)
         after = sorted(q for q in self.short if q > poc)
         self.sides, self.late = (before, after), sorted(self.long, key=lambda q: m.random())
+        two = {q for q in self.long if sum(p % self.most == q % self.most for p in past) > 1}   # 7.4.7.1: then the flag is 1
+        self.msb = {q for q in self.long if q in two or (self.cycles(q) >= 0 and m.random() < 0.3)}
+        if any(self.cycles(q) < 0 for q in two):
+            raise data.Bad('a long-term picture whose order count cannot be sent')
+        by_cycle = iter(sorted((q for q in self.late if q in self.msb), key=self.cycles))   # (each is sent as more than the one before)
+        self.late = [next(by_cycle) if q in self.msb else q for q in self.late]
         used = [[q for q in side if self.short[q]] for side in self.sides]
         lt = [q for q in self.late if self.long[q]]
         self.temp = used[0] + used[1] + lt, used[1] + used[0] + lt   # RefPicListTemp0 and 1, once round (8.3.4)
@@ -433,7 +482,7 @@ class Header:
         return self.kind
 
     def pictures(self, sh):
-        poc, most = self.pic.poc, 1 << (self.sps.get('log2_max_pic_order_cnt_lsb_minus4') + 4)
+        poc, most = self.pic.poc, self.most
         bits = most.bit_length() - 1
         sh.u(bits, 'slice_pic_order_cnt_lsb', poc % most), sh.u(1, 'short_term_ref_pic_set_sps_flag', 0)
         sh.ue('num_negative_pics', len(self.sides[0])), sh.ue('num_positive_pics', len(self.sides[1]))
@@ -447,7 +496,10 @@ class Header:
             cycle = 0
             for q in self.late:
                 sh.u(bits, 'poc_lsb_lt', q % most), sh.u(1, 'used_by_curr_pic_lt_flag', self.long[q])
-                sh.u(1, 'delta_poc_msb_present_flag', 0)
+                if sh.u(1, 'delta_poc_msb_present_flag', int(q in self.msb)):
+                    sh.ue('delta_poc_msb_cycle_lt', self.cycles(q) - cycle)
+                    cycle = self.cycles(q)
+                    self.pic.saw('delta_poc_msb_cycle_lt', min(cycle, 2))
         if self.sps.get('sps_temporal_mvp_enabled_flag'):
             sh.u(1, 'slice_temporal_mvp_enabled_flag', self.temporal)
 
@@ -472,6 +524,7 @@ class Header:
                     sh.u(bits, 'list_entry_l%d' % x, e)
             lists.append([temp[e] for e in entries] if entries else temp[:n[x]])
         self.lists = [[Ref(self.held[q][0], q, self.held[q][1]) for q in one] for one in lists] + [[]] * (not two)
+        self.asked |= {q for one in lists for q in one}
         if two:
             sh.u(1, 'mvd_l1_zero_flag', int(m.random() < 0.3))
         if pps.get('cabac_init_present_flag'):
@@ -533,22 +586,27 @@ def drawn_stream(name, tables, slices, small):
              rqt_root_cbf=m.choice((0.3, 0.7)), inter_pred_idc=0.5, ref_idx=0.6)
     if r.random() < 0.3:
         o.update(cbf_luma=0.7, cbf_chroma=0.7, sig_coeff_flag=0.4)
-    out, held, seen = [], {}, []
+    out, held, seen, before = [], {}, [], 0   # before: the order count of prevTid0Pic (8.3.1)
+    wide = m.random() < 0.4   # pictures up to 120 from the last instead of 6
     for n in range(m.choice((2, 3, 3, 4, 5))):
         poc = 0
         if n:
-            near = [q for q in range(max(0, max(seen) - 6), max(seen) + 5) if q not in seen]
+            near = [q for q in range(max(0, max(seen) - 6), max(seen) + 5) if q not in seen and abs(q - before) < 120]
+            if wide and m.random() < 0.7 or not near:
+                near = [q for q in range(max(0, before - 120), before + 121) if q not in seen and abs(q - before) > 60]
             poc = m.choice(near)
-        pic = Inter(tables, sps, pps, poc)
+        pic = Inter(tables, sps, pps, poc, before=before)
         header = None
         if n:
-            header = Header(m, slices, pic, held)
+            header = Header(m, slices, pic, held, seen, m.choice((1, 1, 1, 0)))   # TRAIL_R, or TRAIL_N, which none refers to
             held = header.held
+            pic.saw('picture', header.nal)
         more, said = data.coded_picture(r, x, tables, pic, sps, pps, o, header)
         units += more
         out.append((pic, said, pic.states()))
-        held = {**held, poc: (pic, False)}
         seen.append(poc)
+        if not n or header.nal:
+            held, before = {**held, poc: (pic, False)}, poc
         while len(held) > 4:
             del held[m.choice(sorted(held))]
     return units, out, sps, pps
@@ -656,7 +714,7 @@ OWN = {'mvd', 'mvd size', 'lists', 'ref index', 'merge', 'prediction', 'inter tr
        'strength', 'skip', 'col', 'col of two', 'col scaled', 'col of another kind', 'clipped', 'inter_pred_idc', 'bottom right',
        'predictors', 'temporal', 'root', 'equal', 'four', 'vector', 'scaled', 'not scaled', 'one of two', 'combined, alike',
        'cu_skip_flag', 'pred_mode_flag', 'part_mode', 'merge_flag', 'merge_idx', 'ref_idx', 'mvp_flag', 'rqt_root_cbf',
-       'abs_mvd_greater0_flag', 'abs_mvd_greater1_flag', 'inter qp', 'apart', 'vector from', 'between'}
+       'abs_mvd_greater0_flag', 'abs_mvd_greater1_flag', 'inter qp', 'apart', 'vector from', 'between', 'told apart', 'delta_poc_msb_cycle_lt', 'picture'}
 
 
 def small_one(seed):
@@ -680,28 +738,43 @@ def small_one(seed):
             for v in md5[p.poc, n]:
                 x = mix(x, v)
         sums.append(x)
-    x = 7
-    for poc in sorted(p.poc for p, _, _ in made):   # (one sequence, every picture of which is output)
-        x = mix(x, poc)
-        for v in md5[poc, 2]:
-            x = mix(x, v)
-    sums.append(x)
+    def shown(made):   # (one sequence, every picture of which is output)
+        x = 7
+        for poc in sorted(p.poc for p, _, _ in made):
+            x = mix(x, poc)
+            for v in md5[poc, 2]:
+                x = mix(x, v)
+        return x
+    sums += [shown(made), shown(made[:1] + made[2:]) if len(made) > 2 else 0]
+    before = 0
+    for p, _, _ in made[2:]:   # and without the second picture, when the order counts of the others stay (8.3.1)
+        if abs(p.poc - before) >= p.header.most // 2:
+            sums[-1] = 0
+            break
+        if made[1][0].poc in p.header.asked:
+            sums[-1] = 1
+            break
+        before = p.poc if p.header.nal else before
     had = {t for p, _, _ in made for t in p.seen | p.shown if str(t[0]) in OWN}
     return seed, stream_of(units), had, len(made), [pics.ps.signed(v) for v in sums]
 
 
-MOVES = '''# tests/h265/moves.cyr — small random H.265 streams of an I picture and up to four pictures of I, P and B slices behind
-# it, for tests/h265_mv.tcyr, tests/h265_inter.tcyr and the streaming decoder's suite and fuzzing (0.10.3). Made by
-# `scripts/refs/h265_inter_ref.py suite %d`, unchanged: a port of the standard's text drew them, moved their blocks and
-# made their pictures; HM reads each bin, each vector and makes each picture the same. They were chosen to have between
-# them whatever P and B slices have in so many streams: each PartMode and size, every merge candidate at every place and
-# what keeps one out, vectors predicted from each neighbour, scaled or not, temporal ones, long-term pictures, lists of 1
-# to 15 entries, each fraction, weights, each bS and why, intra units that may not look at inter ones, 8 to 10 bits.
+MOVES = '''# tests/h265/moves.cyr — small random H.265 streams of an I picture and up to four pictures of I, P and B slices
+# behind it, for tests/h265_mv.tcyr, tests/h265_inter.tcyr and the streaming decoder's suite and fuzzing (0.10.3).
+# Made by `scripts/refs/h265_inter_ref.py suite %d`, unchanged: a port of the standard's text drew them, moved their
+# blocks and made their pictures; HM reads each bin, each vector and makes each picture the same. They were chosen
+# to have between them whatever P and B slices have in so many streams: each PartMode and size, merge candidates of
+# every kind and what keeps one out, vectors predicted from each neighbour, scaled or not, temporal ones, long-term
+# pictures, lists of 1 to 15 entries, each fraction, weights, each bS and why, intra units that may not look at
+# inter ones, 8 to 10 bits. For each of the port's WRONG rules (h265_inter_ref.py) one has a block that the rule
+# moves elsewhere.
 #
 # The including file has hx_add( hex ), which adds to a stream, and kat_moves( seed, pictures, bins, values,
-# constructed, deblocked, offset, output ), which takes the stream so far: sums over its slices' bins, over what they
-# come to with every vector, over the hashes of its pictures' components in each state, in decoding order, and over the
-# last again with their order counts, in output order.'''
+# constructed, deblocked, offset, output, without ), which takes the stream so far: sums over its slices' bins, over
+# what they come to with every vector, over the hashes of its pictures' components in each state, in decoding order,
+# and over the last again with their order counts, in output order. without: that last sum when the second picture
+# never came; 1 when a later slice has it in a list, which is H265_ERR_MISSING_REF; 0 when it is not asked, for
+# there is no third or the order counts behind it would be others.'''
 
 
 def suite(n):
@@ -709,6 +782,9 @@ def suite(n):
     with pics.pool() as p:
         found = p.map(small_one, range(1, n + 1), chunksize=8)
         want = set().union(*(f[2] for f in found))
+        for wrong in WRONG:
+            if ('told apart', wrong) not in want:
+                raise SystemExit('no stream goes wrong by: ' + wrong)
         left, chosen = set(want), []
         while left:
             best = max(found, key=lambda f: (len(f[2] & left) / (len(f[1]) + 60), -f[0]))
@@ -725,7 +801,7 @@ def suite(n):
         h = stream.hex()
         for a in range(0, len(h), 100):
             print('    hx_add("%s");' % h[a:a + 100])
-        print('    kat_moves(%d, %d, %d, %d,\n      %d, %d, %d, %d);' % (seed, k, *sums))
+        print('    kat_moves(%d, %d, %d, %d,\n      %d, %d, %d, %d, %d);' % (seed, k, *sums))
     print('    return 0;\n}\nfn moves_first(): i64 { return moves_0(); }   # some of them\nfn moves_all(): i64 {')
     for k in range((len(chosen) + 39) // 40):
         print('    moves_%d();' % k)

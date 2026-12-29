@@ -149,7 +149,7 @@ fn kat_order(seed, pictures, when, what, tick, scale): i64 {
     assert_eq(h265_decoder_flush(D), DR_OK, "a stream's end");
     taken(U_N);
     assert_eq(R_Bad, DR_OK, "every unit of the stream is taken");
-    if (R_N != pictures) { println(seed); }
+    if (R_N != pictures) { println_int(seed); }
     assert_eq(R_N, pictures, "as many pictures come out as the port says");
     assert_eq(R_When, when, "each behind the same unit, by its order count");
     assert_eq(R_What, what, "and with the samples it was made with");
@@ -359,8 +359,29 @@ fn drain_all(): i64 {
     S_Len = 0;
     return 0;
 }
-var T_Lost = 0;      # streams that miss the picture taken out of them
-fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, output): i64 {
+var T_Lost = 0;      # streams that miss the picture taken out of them, and those that do not
+var T_Whole = 0;
+# a sum over what comes out, order counts and samples; how many pictures at n
+fn moves_sum(n): i64 {
+    var x = 7;
+    var f = h265_decoder_output(D);
+    while (f != 0) {
+        x = mix(x, h265_decoder_output_poc(D));
+        var p = 0;
+        while (p < 3) {
+            var hash[16];   # bytes
+            md5_begin();
+            md5_samples(f, p);
+            md5_end(&hash);
+            x = mix(x, load64(&hash));
+            p = p + 1;
+        }
+        store64(n, load64(n) + 1);
+        f = h265_decoder_output(D);
+    }
+    return x;
+}
+fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, output, without): i64 {
     if (T_Quick == 1) {
         S_Len = 0;
         return 0;
@@ -379,28 +400,17 @@ fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, outpu
         return e;
     }
     assert_eq(e, DR_OK, "a stream of P and B slices is taken");
-    var x = 7;
     var n = 0;
-    var f = h265_decoder_output(D);
-    while (f != 0) {
-        x = mix(x, h265_decoder_output_poc(D));
-        var p = 0;
-        while (p < 3) {
-            var hash[16];   # bytes
-            md5_begin();
-            md5_samples(f, p);
-            md5_end(&hash);
-            x = mix(x, load64(&hash));
-            p = p + 1;
-        }
-        n = n + 1;
-        f = h265_decoder_output(D);
-    }
-    if (x != output) { println(seed); }
+    var x = moves_sum(&n);
+    if (x != output) { println_int(seed); }
     assert_eq(n, pictures, "every picture of it");
     assert_eq(x, output, "as the port makes them, in output order");
     T_Pictures = T_Pictures + n;
-    # without its second picture: those that do not refer to it are as they were, one that does is an error
+    # without its second picture: those that do not refer to it are as they were, and one that does is an error
+    if (without == 0) {
+        h265_decoder_reset(D);
+        return kept();
+    }
     h265_decoder_reset(D);
     var nth = 0;
     k = 0;
@@ -410,10 +420,20 @@ fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, outpu
         if ((nth != 2) && (e == DR_OK)) { e = push(k); }
         k = k + 1;
     }
-    if (e != DR_OK) {
+    if (without == 1) {
+        if (e != H265_ERR_MISSING_REF) { println_int(seed); }
         assert_eq(e, H265_ERR_MISSING_REF, "a slice whose list has a picture that never came");
         assert_eq(h265_decoder_refusal(D), H265_REFUSE_NONE, "which is broken, and not refused");
         T_Lost = T_Lost + 1;
+    } else {
+        assert_eq(e, DR_OK, "where no list has it none is missed");
+        assert_eq(h265_decoder_flush(D), DR_OK, "to the end");
+        n = 0;
+        x = moves_sum(&n);
+        if (x != without) { println_int(seed); }
+        assert_eq(n, pictures - 1, "the others come out");
+        assert_eq(x, without, "as they were");
+        T_Whole = T_Whole + 1;
     }
     h265_decoder_reset(D);
     return kept();
@@ -998,8 +1018,8 @@ fn main(): i64 {
     assert_gt(T_Left, 60, "(pictures that waited when an error came)");
     assert_gt(T_Kept, 10, "(pictures that an end of bitstream saves from being dropped)");
     assert_eq(pictures_all(), 144, "the streams of a picture");
-    assert_eq(moves_all(), 115, "the streams of P and B slices");
-    assert_gt(T_Lost, 40, "(of which so many miss their second picture)");
+    assert_eq(moves_all(), 111, "the streams of P and B slices");
+    assert_eq((T_Lost * 1000) + T_Whole, 55034, "(of which so many miss their second picture, and so many do not)");
     test_joined();
     test_oom();
     test_forged_sps();

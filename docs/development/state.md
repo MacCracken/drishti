@@ -13,7 +13,10 @@ their motion (`src/h265_mv.cyr`) and their prediction (`src/h265_inter.cyr`), wi
 what planted faults showed of the evidence; and what three independent reviews found. **The outcome holds, and more:** 85
 streams were due and 147 decode, for what 0.10.4 to 0.10.6 were to add is written in the same clauses. A reference picture
 that is not in the buffer is an error (`H265_ERR_MISSING_REF`), and nothing is made up for it.
-@SREVIEW@
+The reviews found no conforming stream decoded wrongly and no crash. They found a bound on the picture buffer that was none (7
+KB took 3.56 GB; there since 0.10.2), x265 streams with three temporal layers shown out of order (they break C.4, and the
+other decoders order them), 22 of 393 planted faults that no suite saw, and five ways to have the gate pass a decoder it
+had not looked at. All repaired, each with a witness (CHANGELOG).
 - **Gates at the cut:** @SGATES@
 
 **0.10.2** — cut 2026-12-28. **H.265 decodes its first pictures: those of I slices, bit for bit.** Bites, each committed as it
@@ -2578,7 +2581,8 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > a vector), the records get their vectors (`h265_mv_ctu`), and the samples follow (`h265_recon_ctu`, which calls
 > `src/h265_inter.cyr`). A picture's motion is two grids of 4x4 blocks, one for the decoder, and what a later picture may ask
 > for is copied to its slot's own store of 16x16 blocks. For hardening: a segment that parses but runs over the next one still
-> keeps that one out, and after an error nothing that waits comes out; the picture hash is read and never compared; the memory
+> keeps that one out, and after an error nothing that waits comes out. (Whoever lets a picture go on behind an error must
+> clear its motion where a CTB is decoded again: intra units leave the grids as they are, for each CTB is decoded once.); the picture hash is read and never compared; the memory
 > bound has a figure but no proof (ADR 0002). For speed: not measured since 0.10.2, when I slices took 2 to 2.3 times
 > libde265's CPU time without its SIMD; inter prediction works on four samples of 16 bits in a word (`h265_mc_filter`).
 > The ports: `scripts/refs/h265_inter_ref.py` over `h265_pic_ref.py` (clause 8) and `h265_data_ref.py` (the parse), and
