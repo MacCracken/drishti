@@ -48,6 +48,9 @@ SECTIONS:
            HM's and to the port's: with long-term pictures, lists changed and to 15 entries, weights, vectors to the ends of
            their range, constrained intra prediction, tiles, wavefronts, 8 to 10 bits. One case more counts
            them, and has a block that goes wrong by each of the port's WRONG rules.
+  x265     164 clips encoded here by x265 (0.10.4): each preset at ten sizes, its tools one by one, temporal layers and
+           each lower choice of them, 8 and 10 bits. What drishti makes is what most of four others do, HM, ffmpeg,
+           libde265 and x265's own reconstruction, of whom one may be alone; and the stream has what it is there for.
   scope    every stream of the later versions: each slice segment is refused, by the name of the first reason of
            `refusal` that its SPS and PPS give as ffmpeg reads them, and the names are the table's; or, where the table
            says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff, refs, data and pictures hold for it, and the
@@ -55,17 +58,17 @@ SECTIONS:
            "nothing" (no picture in the base layer) that none was found.
 What is compared: every VPS, SPS and PPS, every slice segment's header and data, every picture hash, whole.
 
-A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random and drawn 41, layers 42, order and moves 21, scope 170, each ends MATCHED, REGRESSED or
+A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random and drawn 41, layers 42, order and moves 21, x265 164, scope 170, each ends MATCHED, REGRESSED or
 SKIPPED, and one that could not be judged is REGRESSED. Nothing is scored from an earlier run's files but HM's header
 elements, log, pictures' hashes and sums of the slice data's words, kept under build/h265-hm by the sum of the stream and of the HM that
 read it.
 
 EXIT: 0 = every case ran and matched; 1 = a regression or an unjudgeable case; 2 = no regression, but something was
-skipped (no network for a zip, no HM, no ffmpeg, no text of the standard for the random streams). H265_CONF_ALLOW_SKIP=1 accepts a partial run (exit 0).
+skipped (no network for a zip, no HM, no ffmpeg, x265 or dec265, no text of the standard for the random streams). H265_CONF_ALLOW_SKIP=1 accepts a partial run (exit 0).
 
 ENVIRONMENT:
   H265_CONF_ONLY      a regex: run only the streams whose name matches
-  H265_CONF_SECTIONS  comma list of hm,ff,refs,data,random,pictures,drawn,decode,layers,order,moves,scope (default all)
+  H265_CONF_SECTIONS  comma list of hm,ff,refs,data,random,pictures,drawn,decode,layers,order,moves,x265,scope (default all)
   H265_CONF_JOBS      parallel cases (default: the CPU count)
   H265_CONF_VECTORS   where the zips are cached, a directory for each folder (default build/h265-vectors)
   H265_CONF_KEEP=1    keep the work directories (build/h265-conformance/)
@@ -108,7 +111,7 @@ MANIFEST = os.path.join(ROOT, 'tests', 'h265', 'hevc_v1.tsv')
 BEYOND = os.path.join(ROOT, 'tests', 'h265', 'beyond.tsv')
 URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/%s/%s.zip'
 CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'data': 147, 'random': 41, 'pictures': 147, 'drawn': 41, 'decode': 147,
-         'layers': 42, 'order': 21, 'moves': 21, 'scope': 170}
+         'layers': 42, 'order': 21, 'moves': 21, 'x265': 164, 'scope': 170}
 SEEDS = 10   # random streams a case, of all but the last
 THINGS = 1469   # what the 400 have between them, as the port counts it (random_stream's Picture.seen), no more and no less
 SHOWN = 863    # and what the 400 pictures of `drawn` have, as their port counts it (Decoded.shown)
@@ -549,6 +552,144 @@ def layers_case(v):
     return done('layers', v, '%d pictures of %d' % (n, whole))
 
 
+# ---------------------------------------------------------------------------
+# x265's streams (0.10.4): clips of ffmpeg's sources encoded here, one thread each so that a stream is the same every time
+# ---------------------------------------------------------------------------
+SOURCES = {'test': 'testsrc2=s={0}:r=25', 'zoom': 'mandelbrot=s={0}:r=25', 'life': 'life=s={0}:mold=10:r=25:ratio=0.3:seed=7:death_color=#C83232:life_color=#00ff00',
+           'fade': 'testsrc2=s={0}:r=25,fade=out:2:12', 'flat': 'gradients=s={0}:r=25:seed=3:speed=0.02'}
+PRESETS = 'ultrafast superfast veryfast faster fast medium slow slower veryslow placebo'.split()
+
+
+def encodes():
+    """[(name, source, size, frames, depth, x265's options, what the stream must have)]: an element of a parameter set or slice
+    segment header with its value, as ffmpeg's trace_headers names it, nal:TYPE or tid:TEMPORALID. A case whose stream has it not
+    is no case of what it is for."""
+    out = []
+    sizes = '64x64 66x66 90x68 130x74 176x144 208x120 258x130 322x182 416x240 640x96'.split()   # (whole CTBs, and cropped ones)
+    for k, preset in enumerate(PRESETS):
+        for n, size in enumerate(sizes):
+            depth, crf = (8, 10)[(k + n) % 2], (16, 24, 30, 38)[(k + 3 * n) % 4]
+            out.append(('%s-%s-%d' % (preset, size, depth), list(SOURCES)[(k + n) % 5], size, 14, depth, '--preset %s --crf %d' % (preset, crf), ''))
+    for name, options, has in (
+            ('amp', '--rect --amp --limit-modes', 'amp_enabled_flag=1'), ('tu-depth', '--tu-intra-depth 4 --tu-inter-depth 4', 'max_transform_hierarchy_depth_inter=3'),
+            ('ctu16', '--ctu 16 --max-tu-size 16', 'log2_diff_max_min_luma_coding_block_size=1'), ('ctu32', '--ctu 32', 'log2_diff_max_min_luma_coding_block_size=2'),
+            ('cu16', '--min-cu-size 16', 'log2_min_luma_coding_block_size_minus3=1'), ('cu32', '--min-cu-size 32 --qg-size 32', 'log2_min_luma_coding_block_size_minus3=2'),
+            ('tu4', '--max-tu-size 4 --ctu 16', 'log2_diff_max_min_luma_transform_block_size=0'), ('tu8', '--max-tu-size 8', 'log2_diff_max_min_luma_transform_block_size=1'),
+            ('refs', '--ref 6 --bframes 0 --subme 4', 'num_negative_pics=6'), ('merge1', '--max-merge 1', 'five_minus_max_num_merge_cand=4'),
+            ('merge5', '--max-merge 5 --early-skip', 'five_minus_max_num_merge_cand=0'), ('no-tmvp', '--no-temporal-mvp', 'sps_temporal_mvp_enabled_flag=0'),
+            ('constrained-intra', '--constrained-intra', 'constrained_intra_pred_flag=1'), ('no-hiding', '--no-signhide', 'sign_data_hiding_enabled_flag=0'),
+            ('no-smoothing', '--no-strong-intra-smoothing', 'strong_intra_smoothing_enabled_flag=0'), ('tskip', '--tskip --qp 20', 'transform_skip_enabled_flag=1'),
+            ('cu-lossless', '--cu-lossless --qp 12', 'transquant_bypass_enabled_flag=1'), ('lossless', '--lossless', 'transquant_bypass_enabled_flag=1'),
+            ('scaling', '--scaling-list default', 'scaling_list_enabled_flag=1'), ('no-sao', '--no-sao', 'sample_adaptive_offset_enabled_flag=0'),
+            ('sao-raw', '--sao --sao-non-deblock --no-wpp', 'sample_adaptive_offset_enabled_flag=1'), ('no-deblock', '--no-deblock --no-wpp', 'pps_deblocking_filter_disabled_flag=1'),   # (with SAO and wavefronts these two leave x265 4.4 waiting for ever)
+            ('deblock-up', '--deblock 6:6', 'pps_beta_offset_div2=6'), ('deblock-down', '--deblock -6:-6', 'pps_tc_offset_div2=-6'),
+            ('chroma-qp', '--cbqpoffs 12 --crqpoffs -12', 'pps_cb_qp_offset=12'), ('aq', '--aq-mode 3 --aq-strength 3 --qg-size 8', 'diff_cu_qp_delta_depth=3'),
+            ('vbv', '--bitrate 200 --vbv-maxrate 200 --vbv-bufsize 100', 'cu_qp_delta_enabled_flag=1'), ('qp0', '--qp 0', 'sps_max_sub_layers_minus1=0'),
+            ('qp51', '--qp 51', 'sps_max_sub_layers_minus1=0'), ('wpp', '--wpp --ctu 16', 'entropy_coding_sync_enabled_flag=1'),
+            ('open-gop', '--open-gop --keyint 5 --min-keyint 1 --bframes 3', 'nal:21'), ('radl', '--radl 2 --keyint 6 --min-keyint 6 --no-open-gop --bframes 3', 'nal:19'),
+            ('closed-gop', '--no-open-gop --keyint 5 --min-keyint 1 --bframes 2', 'nal:20'), ('refresh', '--intra-refresh --keyint 6 --bframes 0', 'nal:1'),
+            ('poc-bits', '--log2-max-poc-lsb 4', 'log2_max_pic_order_cnt_lsb_minus4=2'), ('b16', '--bframes 16 --b-adapt 0', 'sps_max_num_reorder_pics=2'),
+            ('b-flat', '--bframes 4 --b-adapt 0 --b-pyramid 0', 'sps_max_num_reorder_pics=1'), ('p', '--bframes 0', 'sps_max_num_reorder_pics=0'),
+            ('intra', '--keyint 1', 'slice_type=2'), ('hrd', '--hrd --aud --repeat-headers --bitrate 200 --vbv-maxrate 200 --vbv-bufsize 200 --keyint 5', 'nal:35'),
+            ('ends', '--eos --eob --repeat-headers --keyint 5 --min-keyint 5', 'nal:36'), ('fields', '--field --interlace tff', 'field_seq_flag=1')):
+        out.append((name, 'test', '208x128', 14, 8, options, has))
+    for name, source, size, depth, options, has in (
+            ('weightp', 'fade', '208x120', 8, '--weightp --bframes 0', 'luma_weight_l0_flag=1'), ('weightp-10', 'fade', '176x144', 10, '--weightp --bframes 0', 'luma_weight_l0_flag=1'),
+            ('weightb', 'fade', '208x120', 8, '--weightb --weightp --bframes 3', 'weighted_bipred_flag=1'), ('weightb-10', 'fade', '176x144', 10, '--weightb --weightp --bframes 3', 'weighted_bipred_flag=1'),
+            ('lossless-10', 'life', '130x74', 10, '--lossless', 'transquant_bypass_enabled_flag=1'), ('tskip-10', 'life', '130x74', 10, '--tskip --qp 16', 'transform_skip_enabled_flag=1'),
+            ('scaling-10', 'zoom', '176x144', 10, '--scaling-list default --qp 34', 'scaling_list_enabled_flag=1'), ('chroma-qp-10', 'life', '176x144', 10, '--cbqpoffs -12 --crqpoffs 12', 'pps_cr_qp_offset=12'),
+            ('cu-lossless-10', 'life', '130x74', 10, '--cu-lossless --qp 10', 'transquant_bypass_enabled_flag=1'), ('wpp-10', 'zoom', '322x182', 10, '--wpp --ctu 32', 'entropy_coding_sync_enabled_flag=1'),
+            ('slices', 'test', '322x258', 8, '--slices 3 --ctu 32', 'first_slice_segment_in_pic_flag=0'), ('slices-wpp', 'zoom', '322x258', 8, '--slices 2 --wpp --ctu 16', 'first_slice_segment_in_pic_flag=0'),
+            ('smooth', 'flat', '322x182', 8, '--strong-intra-smoothing --qp 34', 'strong_intra_smoothing_enabled_flag=1'), ('smooth-10', 'flat', '322x182', 10, '--strong-intra-smoothing --qp 34', 'strong_intra_smoothing_enabled_flag=1')):
+        out.append((name, source, size, 14, depth, options, has))
+    for layers, options in ((2, '--bframes 1 --b-pyramid 1'), (2, '--bframes 3 --b-pyramid 1'), (2, '--bframes 4 --b-pyramid 0'), (3, '--bframes 3'), (3, '--bframes 7 --b-adapt 0'),
+                            (4, '--bframes 7 --b-adapt 0'), (4, '--bframes 7 --b-adapt 0 --open-gop --keyint 16'), (5, '--bframes 15 --b-adapt 0')):
+        out.append(('layers%d-%s' % (layers, options.replace('--', '').replace(' ', '-')), 'test', '130x74', 34, 10 if layers % 2 else 8,
+                    '--temporal-layers %d %s' % (layers, options), 'tid:%d' % (layers - 1)))
+    return out
+
+
+class Encoded:
+    folder = 'x265'
+
+    def __init__(self, row):
+        self.name, self.source, self.size, self.frames, self.depth, self.options, self.has = row
+
+
+def encoded(v, wd):
+    """v's stream at wd/s.265 and x265's own reconstruction at wd/x265.yuv: None, or why not"""
+    pix = 'yuv420p' if v.depth == 8 else 'yuv420p10le'
+    at = lambda x: os.path.join(wd, x)
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', SOURCES[v.source].format(v.size), '-frames:v', str(v.frames), '-pix_fmt', pix, '-f', 'rawvideo', at('i.yuv')],
+                       capture_output=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    if r.returncode:
+        return 'ffmpeg makes no clip'
+    r = subprocess.run(['x265', '--input', at('i.yuv'), '--input-res', v.size, '--fps', '25', '--input-depth', str(v.depth), '-D', str(v.depth), '--pools', '1', '--frame-threads', '1',
+                        *v.options.split(), '-r', at('x265.yuv'), '-o', at('s.265')], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    if r.returncode or not os.path.exists(at('s.265')):
+        return 'x265 made no stream: ' + ' '.join(r.stderr.split())[-160:]
+    return None
+
+
+def file_md5(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'md5').hexdigest()
+
+
+def readings(v, wd, stream, highest):
+    """{decoder: the MD5 of the file it makes of the stream, all of it or (highest) up to a sub-layer}: ffmpeg has no such choice,
+    nor has x265's reconstruction"""
+    at, out = lambda x: os.path.join(wd, x), {}
+    out['HM'] = hm_file(stream, wd, -1 if highest is None else highest)[0]
+    subprocess.run(['dec265', '-q', '-o', at('de.yuv')] + ([] if highest is None else ['-T', str(highest)]) + [at('s.265')], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    out['libde265'] = file_md5(at('de.yuv'))
+    if highest is None:
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-threads', '1', '-i', at('s.265'), '-fps_mode', 'passthrough', '-f', 'rawvideo', at('ff.yuv')], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+        out['ffmpeg'], out["x265's own"] = file_md5(at('ff.yuv')), file_md5(at('x265.yuv'))
+    for x in ('de.yuv', 'ff.yuv'):
+        if os.path.exists(at(x)):
+            os.remove(at(x))
+    return out
+
+
+def x265_case(v):
+    for tool in ('x265', 'ffmpeg', 'dec265', HM_PLAIN):
+        if shutil.which(tool) is None:
+            return ('x265', v.name, 'SKIPPED', 'no ' + os.path.basename(tool))
+    wd = os.path.join(WORK, 'x265-' + v.name)
+    shutil.rmtree(wd, ignore_errors=True)
+    os.makedirs(os.path.join(wd, 'build'))
+    why = encoded(v, wd)
+    if why is not None:
+        return ('x265', v.name, 'REGRESSED', 'cannot judge: ' + why)
+    with open(os.path.join(wd, 's.265'), 'rb') as f:
+        stream = f.read()
+    slices = [((u[0] >> 1) & 63, (u[1] & 7) - 1) for u in raw_units(stream)]
+    had = {'nal:%d' % t for t, _ in slices} | {'tid:%d' % t for k, t in slices if k < 32}
+    had |= {'%s=%d' % (name, value) for _, unit in ff_units(os.path.join(wd, 's.265')) for _, name, _, value in unit}
+    if v.has and v.has not in had:
+        return ('x265', v.name, 'REGRESSED', 'cannot judge: the stream has no ' + v.has)
+    top, said, pictures = max(t for k, t in slices if k < 32), [], 0
+    for highest in [None] + list(range(top)):
+        theirs = readings(v, wd, stream, highest)
+        best = max(set(theirs.values()) - {None}, key=list(theirs.values()).count, default=None)
+        apart = [k for k, x in theirs.items() if x != best]
+        if best is None or len(theirs) - len(apart) < (3 if highest is None else 2):
+            return ('x265', v.name, 'REGRESSED', 'cannot judge: %s make %s' % (', '.join(theirs), [str(x)[:8] for x in theirs.values()]))
+        n, md5, error, refusal, why = decoded(stream, os.path.join(wd, 'drishti'), highest)
+        if why is None and (error or md5 != best):
+            why = 'error %d, refusal %s, %d pictures' % (error, refusal, n) if error else 'other pictures than ' + ', '.join(k for k in theirs if k not in apart)
+        if why is not None:
+            return ('x265', v.name, 'REGRESSED', why + ('' if highest is None else ', up to sub-layer %d' % highest))
+        pictures += n
+        said += apart
+    return done('x265', v, '%d pictures%s%s' % (pictures, ', %d choices of the sub-layer' % top if top else '', ' (%s makes others)' % ', '.join(said) if said else ''))
+
+
 def decode_case(v, stream):
     n, md5, error, refusal, why = decoded(stream, os.path.join(WORK, 'decode-' + v.name))
     if why is None and (error, refusal) != (0, 'none'):
@@ -882,6 +1023,8 @@ def case(v, sec):
         return moves_case(v)
     if sec == 'layers':
         return layers_case(v)
+    if sec == 'x265':
+        return x265_case(v)
     stream, why = v.stream()
     if stream is None:
         return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
@@ -1215,7 +1358,7 @@ def main():
     beyond = [v for v in manifest(BEYOND, Beyond) if re.search(only, v.name)]
     drawn = [v for v in randoms(Seeds, 'random') if re.search(only, v.name)]
     lower = [Lower(v, t) for v in vectors + [b for b in beyond if b.expect == 'decodes'] for t in range(v.layers - 1)]
-    of = {'layers': lower, 'scope': beyond, 'random': drawn, 'drawn': drawn,
+    of = {'layers': lower, 'x265': [v for v in map(Encoded, encodes()) if re.search(only, v.name)], 'scope': beyond, 'random': drawn, 'drawn': drawn,
           'order': [v for v in randoms(Orders, 'order') if re.search(only, v.name)],
           'moves': [v for v in randoms(Moves, 'moves') if re.search(only, v.name)]}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of.get(s, vectors)]

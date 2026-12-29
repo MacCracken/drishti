@@ -999,6 +999,48 @@ def gate_h265_layers(at):
 
 
 @case
+def gate_h265_x265(at):
+    """conformance-h265.py: an x265 stream matches when drishti's file is what three of the four others make of it, and up to a lower
+    sub-layer what HM and libde265 both do: it says who is alone, and where nobody is most there is no verdict. A stream without
+    what it is for, or none, is no pass. The cases have names of their own, and are as many as the section says."""
+    g = load('conformance-h265.py')
+    g.WORK, was = at, g.shutil.which
+    unit = lambda t, tid: b'\0\0\1' + bytes([t << 1, tid + 1, 0x80])
+
+    def told(has='amp=1', tids=(0,), votes='aaaa', low='aa', mine='a', mine_low='a', error=0, why=None, gone=None):
+        def encoded(v, wd):
+            with open(os.path.join(wd, 's.265'), 'wb') as f:
+                f.write(unit(33, 0) + b''.join(unit(1, t) for t in tids))
+            return why
+        names = 'HM', 'libde265', 'ffmpeg', "x265's own"
+        g.encoded, g.ff_units = encoded, lambda path: [('SPS', [(20, 'amp', 1, 1)])]
+        g.readings = lambda v, wd, stream, highest: {n: None if x == '-' else x for n, x in zip(names, votes if highest is None else low)}
+        g.decoded = lambda stream, wd, highest=None: (3 if highest is None else 1, mine if highest is None else mine_low, error, 'none', None)
+        g.shutil.which = lambda tool: None if os.path.basename(tool) == gone else tool
+        return g.case(g.Encoded(('v', 'test', '64x64', 3, 8, '', has)), 'x265')[2:]
+    try:
+        expect(told() == ('MATCHED', '3 pictures'), 'the sound reading: %s' % (told(),))
+        expect(told(votes='abaa') == ('MATCHED', '3 pictures (libde265 makes others)'), 'one alone: %s' % (told(votes='abaa'),))
+        expect(told(votes='aa-a')[0] == 'MATCHED', 'one that makes nothing')
+        expect(told(tids=(0, 1, 2)) == ('MATCHED', '5 pictures, 2 choices of the sub-layer'), 'sub-layers: %s' % (told(tids=(0, 1, 2)),))
+        for what, args, says in (
+                ('other pictures', dict(mine='b'), 'other pictures than HM'), ('those of the one alone', dict(votes='abaa', mine='b'), 'than HM, ffmpeg'),
+                ('an error', dict(error=57), 'error 57'), ('two against two', dict(votes='aabb'), 'cannot judge'), ('no two alike', dict(votes='abcd'), 'cannot judge'),
+                ('nobody makes any', dict(votes='----'), 'cannot judge'), ('others of a sub-layer', dict(tids=(0, 1), mine_low='b'), 'up to sub-layer 0'),
+                ('two who differ on a sub-layer', dict(tids=(0, 1), low='ab'), 'cannot judge'), ('a stream without its tool', dict(has='amp=0'), 'has no amp=0'),
+                ('without its sub-layer', dict(has='tid:1'), 'has no tid:1'), ('no stream', dict(why='x265 made no stream'), 'made no stream')):
+            got = told(**args)
+            expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
+        for tool in ('x265', 'ffmpeg', 'dec265', 'TAppDecoderStatic'):
+            expect(told(gone=tool) == ('SKIPPED', 'no ' + tool), 'without ' + tool)
+    finally:
+        g.shutil.which = was
+    rows = g.encodes()
+    expect(len(rows) == len({r[0] for r in rows}) == g.CASES['x265'], 'the cases: %d' % len(rows))
+    expect({r[5].split()[1] for r in rows if r[5].startswith('--preset')} == set(g.PRESETS) and all(r[4] in (8, 10) for r in rows), 'presets and depths')
+
+
+@case
 def gate_h265_moves(at):
     """conformance-h265.py: a random stream of P and B slices matches when drishti's data, pictures and file are HM's, and HM's
     data and pictures are the port's: any of the five that is not is a regression; and the streams are different ones."""
