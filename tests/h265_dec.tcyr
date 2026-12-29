@@ -177,15 +177,21 @@ fn kat_order(seed, pictures, when, what, tick, scale): i64 {
     assert_eq(bad, 0, "the buffer is used up, a picture at a time");
     assert_eq(R_N, pictures, "the same pictures come out of it");
     assert_eq(R_What, what, "the same samples");
-    # an error behind the last unit: what waits stays where it is
+    # an error behind the last unit: what is ready is the stream's beginning, and a flush gives what waited, every
+    # picture of a stream that is whole
     by_units();
     T_Left = T_Left + (pictures - R_N);
     var none[8];   # bytes: a unit's header of nuh_temporal_id_plus1 0
     store64(&none, 0);
     assert_eq(h265_decoder_push(D, &none, 2), H265_ERR_TEMPORAL_ID0, "a unit that is wrong");
     assert_eq(h265_decoder_err(D), H265_ERR_TEMPORAL_ID0, "is the decoder's error");
+    assert_eq(h265_decoder_output(D), 0, "nothing more is ready by it");
     assert_eq(h265_decoder_flush(D), H265_ERR_TEMPORAL_ID0, "which the flush says again");
-    assert_eq(h265_decoder_output(D), 0, "and what waited does not come out");
+    taken(U_N);
+    assert_eq(R_N, pictures, "and what waited comes out");
+    assert_eq(R_What, what, "in its order");
+    assert_eq(h265_decoder_flush(D), H265_ERR_TEMPORAL_ID0, "another flush");
+    assert_eq(h265_decoder_output(D), 0, "has no more");
     return h265_decoder_reset(D);
 }
 # the same stream with each end of sequence one of the bitstream: then all that wait come out there, and none is dropped
@@ -399,6 +405,65 @@ fn moves_sum(n): i64 {
     }
     return x;
 }
+# ---- a stream that is cut short in the middle of a unit: every picture that was whole comes out, as it was ----
+var C_Poc = 0;       # the whole stream's pictures as they come out: their order counts and a sum over their samples
+var C_Sum = 0;
+var C_N = 0;
+var T_Cut = 0;       # pictures that streams cut short gave
+fn listed(): i64 {
+    C_N = 0;
+    var f = h265_decoder_output(D);
+    while (f != 0) {
+        store64(C_Poc + (C_N * 8), h265_decoder_output_poc(D));
+        store64(C_Sum + (C_N * 8), md5_whole(f));
+        C_N = C_N + 1;
+        f = h265_decoder_output(D);
+    }
+    return C_N;
+}
+fn cut_short(seed): i64 {
+    if (C_Poc == 0) {
+        C_Poc = alloc(512);
+        C_Sum = alloc(512);
+    }
+    h265_decoder_reset(D);
+    var k = 0;
+    while (k < U_N) { push(k); k = k + 1; }
+    h265_decoder_flush(D);
+    var n = listed();
+    var cut = 4 + (seed % (U_N - 4));   # behind the sets and the first slice segment
+    # how many pictures are whole before it: each begins with a unit whose first bit is 1
+    var whole = 0;
+    k = 3;
+    while (k <= cut) {
+        if ((unit_type(k) < 32) && (load8(load64(U_At + (k * 8)) + 2) > 127)) { whole = whole + 1; }
+        k = k + 1;
+    }
+    whole = whole - 1;
+    h265_decoder_reset(D);
+    k = 0;
+    while (k < cut) { push(k); k = k + 1; }
+    var len = load64(U_Len + (cut * 8));
+    h265_decoder_push(D, load64(U_At + (cut * 8)), len - 1 - (len >> 2));
+    assert_neq(h265_decoder_flush(D), DR_OK, "a stream cut short is an error");
+    var i = 0;
+    var got = 0;
+    var bad = 0;
+    var f = h265_decoder_output(D);
+    while (f != 0) {
+        var sum = md5_whole(f);
+        while ((i < n) && (load64(C_Poc + (i * 8)) != h265_decoder_output_poc(D))) { i = i + 1; }
+        if (i == n) { bad = bad + 1; } else { bad = bad + (load64(C_Sum + (i * 8)) != sum); }
+        got = got + 1;
+        f = h265_decoder_output(D);
+    }
+    if ((bad != 0) || (got != whole)) { println_int(seed); }
+    assert_eq(bad, 0, "each picture is one of the stream's, in its order");
+    assert_eq(got, whole, "as many as were whole");
+    T_Cut = T_Cut + got;
+    return 0;
+}
+
 fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, output, without): i64 {
     if (T_Quick == 1) {
         S_Len = 0;
@@ -424,6 +489,7 @@ fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, outpu
     assert_eq(n, pictures, "every picture of it");
     assert_eq(x, output, "as the port makes them, in output order");
     T_Pictures = T_Pictures + n;
+    cut_short(seed);
     # without its second picture: those that do not refer to it are as they were, and one that does is an error
     if (without == 0) {
         h265_decoder_reset(D);
@@ -715,7 +781,7 @@ fn test_refusals(): i64 {
     assert_eq(push(F_First), DR_ERR_UNSUPPORTED, "nor is anything behind it");
     assert_eq(h265_decoder_refusal(D), H265_REFUSE_CHROMA_FORMAT, "for the first reason still");
     chroma_format(F_First + 1);
-    # the same behind a picture that was decoded: the name is its own, and nothing that waits comes out
+    # the same behind two pictures that were decoded: the name is its own, and they come out
     begin();
     push(F_First + F_Len + 1);
     var ready = drain();
@@ -726,7 +792,7 @@ fn test_refusals(): i64 {
     assert_eq(h265_decoder_refusal(D), H265_REFUSE_CHROMA_FORMAT, "by its name");
     ready = ready + drain();
     h265_decoder_flush(D);
-    assert_eq(drain(), 0, "a flush brings nothing more");
+    assert_eq(ready + drain(), 2, "a flush brings what waited");
     chroma_format(F_First + 1);
     # P slices: of a picture that is not decoded, and of one whose first is an I slice
     S_Buf = alloc(4096);
@@ -761,7 +827,8 @@ fn test_refusals(): i64 {
     assert_eq(h265_decoder_err(D), DR_OK, "the first picture, and half of the second");
     assert_eq(h265_decoder_output(D), 0, "neither ready yet");
     assert_eq(h265_decoder_flush(D), H265_ERR_MISSING_CTB, "a flush there finds the second incomplete");
-    assert_eq(h265_decoder_output(D), 0, "and the first, which waited, stays");
+    assert_neq(h265_decoder_output(D), 0, "and the first, which waited, comes out");
+    assert_eq(h265_decoder_output(D), 0, "but not the second");
     h265_decoder_reset(D);
     first_idr(0);
     # a buffer of more samples than any level's: 16 pictures of 8192x8192, where 12 are allowed
@@ -1175,6 +1242,7 @@ fn main(): i64 {
     assert_eq(pictures_all(), 144, "the streams of a picture");
     assert_eq(moves_all(), 111, "the streams of P and B slices");
     assert_eq((T_Lost * 1000) + T_Whole, 55034, "(of which so many miss their second picture, and so many do not)");
+    assert_gt(T_Cut, 150, "(pictures out of streams that were cut short)");
     test_joined();
     test_oom();
     test_forged_sps();

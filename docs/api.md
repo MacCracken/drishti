@@ -458,7 +458,7 @@ while (last != 0) { consume(last); last = h265_decoder_output(dec); }
 | `h265_decoder_new()` | a streaming decoder, or 0 when memory runs out |
 | `h265_decoder_push_annexb(dec, buf, len, &used)`, `h265_decoder_push(dec, nal, len)` | the units of a byte stream until one leaves a picture ready, or one unit, its two header bytes first: as H.264's. A picture is over, and may be output, when the next one's first slice segment comes, an access unit delimiter, an end of sequence or bitstream, or the flush; at the last two every picture that waits is |
 | `h265_decoder_output(dec)`, `h265_decoder_output_poc(dec)` | the next picture in output order (C.5.2), cropped, or 0, and its picture order count. Its samples are 16 bits wide whatever their depth, which `dr_frame_plane_depth(pic, p)` gives for each plane: 8 to 10 bits, and chroma's may be another than luma's. Valid until the next `h265_decoder_output`, push, flush or reset. Read it, do not write to it: later pictures may be predicted from its samples, which are not copied |
-| `h265_decoder_flush(dec)` | the stream ends here. A stream pushed after it begins with an IRAP picture |
+| `h265_decoder_flush(dec)` | the stream ends here: the last picture is finished, and every one that waits is ready. A stream pushed after it begins with an IRAP picture |
 | `h265_decoder_reset(dec)` | a decoder as new, with its memory and its size limit |
 | `h265_decoder_sps(dec)` | the sequence parameter set of the picture begun last, 0 before the first: `h265_sps_width(s)`, `h265_sps_height(s)`, `h265_sps_bit_depth_luma(s)` and `_chroma(s)` |
 | `h265_decoder_time_scale(dec)`, `h265_decoder_tick(dec)` | the first over the second is the clock ticks a second the stream counts by, from its SPS or its VPS; both 0 when neither says. That is the pictures a second of as good as every stream; one may say that a picture lasts several ticks (`elemental_duration_in_tc_minus1`, `vui_num_ticks_poc_diff_one_minus1`), which is not read |
@@ -473,7 +473,10 @@ refuses**, by name: `chroma-format`, `bit-depth` (above 10), `range-extension`, 
 `profile-space`. It goes by the tool, not by the profile. **A decode starts** at an IRAP picture (IDR, CRA or BLA); what
 comes before one is passed over without an error, and so are the leading pictures that refer to what was before it.
 A stream that holds one picture more than its SPS says, as x265's with three temporal layers, comes out by its order
-counts all the same. **After an error** nothing more is decoded and nothing that waits comes out; what is ready does. It does not conceal: a
+counts all the same. **After an error** nothing more is decoded. What is ready then are the stream's first pictures in output order, none left
+out. A flush returns the error again and adds the whole pictures that still waited for their turn, in order: before them, or
+between them, pictures that the stop lost may be missing, and who wants the unbroken beginning alone takes what is ready and
+does not flush. So a stream that is cut short gives every picture it has whole. It does not conceal: a
 picture whose slice segments did not all come is `H265_ERR_MISSING_CTB`, a P or B slice that refers to a picture that is
 not there `H265_ERR_MISSING_REF`, and one that is sent twice, or that has the
 order count of one still in the buffer, is `H265_ERR_BAD_SLICE`.
