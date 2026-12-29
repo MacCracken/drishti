@@ -374,15 +374,6 @@ hardening, so that all of it is hardened, and the hardening before speed, so tha
 0.10.4, and hardening, speed and the closeout, which were 0.10.7 to 0.10.9, are 0.10.5 to 0.10.7. Entries of CHANGELOG and
 `state.md` up to 0.10.3 count as the first table did (references 0.10.4, tiles and wavefronts 0.10.5, Main 10 0.10.6).
 
-**From 0.9.8's design review**, for whoever begins it:
-- Records are written with enums of offsets from the first line (as AV1's are), not with the raw numbers H.264's decoder
-  half has; the rules for where a picture begins stand in one place, a slice sent twice among them.
-- What H.265 needs that lies in an `h264_` file moves to the core when H.265 first calls it, and not before: taking the
-  emulation prevention bytes out (the two families' functions do the same), the cropped view (`h264_dpb_view`), a
-  parameter set's own copy and the sum of its content, the gather of a block clamped into the picture
-  (`h264_mc_edge`), the syntax trace. The two byte-stream scanners are not the same: H.265's refuses garbage before a
-  start code and keeps zeros at the end, so choose first.
-
 ## 0.11.x — VP8/VP9 → 100% (decode + encode; replaces libvpx)
 
 Baseline (0.7.0): the boolean coder (decode + encode) + frame headers.
@@ -452,20 +443,26 @@ to the applications libs registry.
 
 ## After v1.0 — what the closed families leave out
 
-The user's decision (2026-12-27): what AV1 and H.264 lack today, and H.265's range extensions, is on the roadmap to be
+The user's decision (2026-12-27): what AV1, H.264 and H.265 lack, its range extensions first, is on the roadmap to be
 taken up after v1.0. [`after-v1.md`](after-v1.md) is the inventory, item by item: what drishti does today (file and
 line), what the item is worth and to whom, and what defines it. Here are its names, (s)mall, (m)edium or (l)arge by the
 shape of the code. Nothing below is promised or ordered beyond the sections; each batch is chosen with the user, under
 § *How releases are cut*. The small API items are gone through before 0.13.x freezes the API.
 
-### H.265: the range extensions and what 0.10.x refuses
+### H.265
 
-- **Range extensions (RExt)**, the user's first: 4:2:2 and 4:4:4 chroma, monochrome, 12 bits and more, and their
-  coding tools (cross-component prediction, chroma QP offset lists, transform skip up to 32x32, implicit and
-  explicit RDPCM, extended precision, persistent Rice adaptation, CABAC bypass alignment); the still-picture and
-  intra profiles that use them (l)
-- Screen content coding (SCC): palette, intra block copy, adaptive colour transform (l)
-- Multilayer streams: MV-HEVC, SHVC, 3D-HEVC, beyond their base layer (l)
+- **Decoder:** **Range extensions (RExt)**, the user's first: 4:2:2 and 4:4:4 chroma, 12 bits and more, and their coding
+  tools (cross-component prediction, chroma QP offset lists, transform skip up to 32x32, implicit and explicit RDPCM,
+  extended precision, persistent Rice adaptation, CABAC bypass alignment), the still-picture and intra profiles that use
+  them (l); Monochrome alone (m); Screen content coding (SCC): palette, intra block copy, adaptive colour transform (l);
+  Upper layers: MV-HEVC, SHVC, 3D-HEVC, alpha (l); Making up what is missing: a lost reference picture, a lost part of one
+  (m); Decoding less on purpose: IRAP or reference pictures alone, no deblocking, no SAO (s); Pictures more than 16384
+  samples on a side (s); The default display window (s); Fields joined to frames, and which of the two a field is (m).
+- **What a caller is offered:** What a picture that comes out is: its type, TemporalId, QP, and its own SPS (s); MP4's
+  framing: length-prefixed units and the hvcC record (s); SEI messages by type (m); Pictures held without a copy, or put
+  into the caller's memory; 8-bit planes (m).
+- **Speed:** SIMD kernels, and threads: wavefronts, tiles, frames (l).
+- **Evidence:** Streams of hardware encoders and devices in the gate, and a part of the gate in CI (m).
 
 ### AV1
 
@@ -539,7 +536,7 @@ shape of the code. Nothing below is promised or ordered beyond the sections; eac
   a judge (s); Random whole-decoder streams, and order count types 1 and 2 with non-reference pictures, in the gate
   (s); The encoder measured on large pictures, long clips and with the others' tools on (s).
 
-### Both, and the library around them
+### All, and the library around them
 
 - **Encoder:** The decisions changed in mid-stream, and an encoder that keeps to a time budget (s); Two-pass rate
   control (m); Variable frame rate: timestamps in rate control and in the stream (m); A constant-quality mode (as

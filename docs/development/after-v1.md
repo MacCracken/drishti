@@ -1,12 +1,14 @@
 # drishti — what the closed families leave out
 
 The inventory behind [the roadmap's § After v1.0](roadmap.md#after-v10--what-the-closed-families-leave-out): every
-feature of AV1 and H.264, and of the library around them, that drishti does not have at 0.9.7. Made on 2026-12-27 by
+feature of AV1 and H.264, and of the library around them, that drishti does not have at 0.9.7, and of H.265 at 0.10.7.
+Made on 2026-12-27 by
 two readers of the code and the specs and a third who checked them. Nothing here is a bug, and nothing here is
 promised: it is the list to choose from. An item is small, medium or large by the shape of the code today, a
-judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed what some items say and added one.
+judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed what some items say and added one, and
+0.10.7's added H.265's.
 
-130 items: 51 AV1, 57 H.264, 22 of both and the library.
+145 items: 51 AV1, 57 H.264, 15 H.265, 22 of all and the library.
 
 ## AV1
 
@@ -819,7 +821,94 @@ judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed 
   High as people run it.
   Defined by: No clause; scripts/h264-bd.py, scripts/h264-bench.py
 
-## Both families, and the library
+## H.265
+
+Added by 0.10.7's audit (2026-12-29), against libde265 1.1.3, which this family replaces, and ffmpeg 9.1's hevc decoder;
+file and line numbers are 0.10.7's. An encoder is out of the family's charter (ADR 0001), and so is not an item.
+
+### Decoder
+
+- **Range extensions: 4:2:2 and 4:4:4 chroma, 12 bits and more, and their coding tools** (large).
+  Today: Refused by name at the first slice that needs one (`chroma-format`, `bit-depth`, `range-extension`:
+  h265_refusal_of, src/h265_slice.cyr:165). Of the 49 streams of that kind in the scope section 2 decode, which use
+  none of it.
+  Worth: Editing and archive formats, screen sharing; the user's first choice for after v1.0.
+  Defined by: 7.3.2.2.2, 7.3.2.3.2, A.3.5; libde265 decodes them in part, ffmpeg whole
+- **Monochrome (4:0:0) alone** (medium).
+  Today: Refused as `chroma-format`, though a DrFrame can hold one plane.
+  Worth: Alpha and depth pictures, and HEIF, which codes them so. The least of the range extensions.
+  Defined by: 6.2, 7.3.8.8, A.3.5
+- **Screen content coding: palette, intra block copy, adaptive colour transform** (large).
+  Today: Refused as `screen-content`: 15 streams of the scope section.
+  Worth: Remote desktops. Few encoders write it.
+  Defined by: 7.3.8.13, 8.6.1, 8.6.8, A.3.7
+- **Upper layers: a second view (MV-HEVC), a larger picture (SHVC), depth, alpha as an auxiliary layer** (large).
+  Today: Units above layer 0 are passed over (h265_dec_ignores, src/h265_dec.cyr:227), and the caller is not told that
+  there were any. The base layer decodes.
+  Worth: Stereo video, and the alpha that phones' and Apple's encoders write.
+  Defined by: Annexes F to I; ffmpeg's view_ids
+- **Making up what is missing: a lost reference picture, a lost part of one** (medium).
+  Today: A list that has a picture which is not there is H265_ERR_MISSING_REF (src/h265_mv.cyr:153), a picture that is
+  not whole H265_ERR_MISSING_CTB; the caller resumes at the next IRAP picture (h265_decoder_resume).
+  Worth: A player that would rather show something. A policy choice, and may be refused for good.
+  Defined by: 8.3.3 for BLA and CRA pictures alone; libde265 makes one up and warns (de265_get_warning)
+- **Decoding less on purpose: IRAP or reference pictures alone, no deblocking, no sample adaptive offset** (small).
+  Today: Temporal sub-layers can be left out (h265_decoder_set_highest_tid); every picture that is decoded is filtered.
+  Worth: Thumbnails, scrubbing, slow machines.
+  Defined by: libde265's DISABLE_DEBLOCKING and DISABLE_SAO parameters; ffmpeg's skip_frame and skip_loop_filter
+- **Pictures more than 16384 samples on a side** (small).
+  Today: DR_ERR_OVERSIZE at the SPS (src/h265_ps.cyr:815), by the one cap every family's frames have.
+  Worth: Little: levels 6 to 6.2 allow 16,888, 6.3 25,328, and 7 to 7.2 33,776; streams that long and narrow are rare.
+  Defined by: A.4.1
+- **The default display window** (small).
+  Today: Read and dropped (src/h265_ps.cyr:717). The conformance window is cropped to.
+  Worth: Little; encoders seldom write one, and players mostly do not follow it.
+  Defined by: E.2.1, E.3.1; ffmpeg's apply_defdispwin
+- **Fields joined to frames, and which of the two a field is** (medium).
+  Today: Each field comes out as a picture of half the height, and h265_sps_field_seq says that they are fields. Which
+  is the top one stands in the picture timing SEI message, which is not read.
+  Worth: Broadcast streams.
+  Defined by: D.2.3, D.3.3 (pic_struct); HM writes frames
+
+### What a caller is offered
+
+- **What a picture that comes out is: IRAP or not, its type, TemporalId, QP, and the SPS it was coded under** (small).
+  Today: Its order count, the caller's tag, and whether a hash held it. h265_decoder_sps is that of the picture begun
+  last, which at a change of sequence is ahead of the one that comes out.
+  Worth: Players at a change of colours or size; analysis.
+  Defined by: libde265's de265_get_image_NAL_header, de265_get_image_full_range_flag and the three beside it
+- **MP4's framing: length-prefixed units and the hvcC record** (small).
+  Today: The caller takes the length fields off and pushes the record's parameter sets first.
+  Worth: Every file that is not a bare byte stream. H.264's list has the same item.
+  Defined by: ISO/IEC 14496-15; `dec265 -n`
+- **SEI messages by type: mastering display, content light level, the alternative transfer, T.35 (captions, HDR10+),
+  time codes, orientation, film grain; and Dolby Vision's units of type 62** (medium).
+  Today: Every message but the picture's hash is passed over (src/h265_dec.cyr, h265_decoder_push).
+  Worth: HDR that is tone-mapped as its maker meant.
+  Defined by: Annex D; ffmpeg gives them as side data
+- **Pictures held without a copy, or put into the caller's memory; 8-bit planes** (medium).
+  Today: A picture is valid until the next call and 16 bits a sample; dr_frame_copy keeps it. (The common list has the
+  same of all families.)
+  Worth: A player's memory traffic.
+  Defined by: libde265's de265_set_image_allocation_functions, and its 8-bit planes
+
+### Speed
+
+- **SIMD kernels, and threads: wavefronts, tiles, frames** (large).
+  Today: None; docs/benchmarks.md has what that costs against libde265 with SIMD and ffmpeg. H.265's wavefronts and
+  tiles are made for threads.
+  Worth: 4K in real time.
+  Defined by: 6.5.1, 9.3.2.2 (WPP); libde265's de265_start_worker_threads
+
+### Evidence
+
+- **Streams of hardware encoders and of devices in the gate, and a part of the gate in CI** (medium).
+  Today: The gate has the published streams, x265's and the port's; 0.10.7's audit gave the decoder 762 streams of one
+  GPU's encoder once, by hand. CI has the suites and the fuzzers alone.
+  Worth: Other makers' encoders are where other habits show.
+  Defined by: No clause
+
+## All families, and the library
 
 ### Encoder
 

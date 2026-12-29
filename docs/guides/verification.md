@@ -15,7 +15,9 @@ with the code and prove nothing. Everything here is an attack on that.
    `AOMediaCodec/av1-spec`, raw.githubusercontent; H.264: the ITU's PDF, which
    `make h264-spec-text` turns into the text the ports read; H.265: the same,
    `make h265-spec-text`), quote it in a comment, cross-check against ≥2 implementations
-   (dav1d and libaom; JM, ffmpeg, openh264 and x264; HM, ffmpeg and libde265). Never port from one. Record the citation in [`docs/sources.md`](../sources.md).
+   (dav1d and libaom; JM, ffmpeg, openh264 and x264; HM, which
+   `scripts/refs/h265_hm.py build` makes, ffmpeg and libde265). Never port from one.
+   Record the citation in [`docs/sources.md`](../sources.md).
 2. **Write a spec-literal reference port** in `scripts/refs/` — transcribed from the
    spec *text*, never from the Cyrius. Generate the known answers from it. This is what
    makes the expected values an independent oracle instead of a restatement of the code.

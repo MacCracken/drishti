@@ -123,6 +123,8 @@ make conformance                                     # the external gate (needs 
 CONFORMANCE_LIST=1 scripts/conformance.sh            # list every case's name, running nothing
 CONFORMANCE_ONLY='intercase .*_nat_' make conformance  # only the cases whose name matches (an extended regex)
 CONFORMANCE_JOBS=1 make conformance                  # one case at a time (default: one per core)
+make conformance-h264                                # H.264's gate (needs ffmpeg, x264, openh264; H264_CONF_ONLY picks cases)
+make conformance-h265                                # H.265's (needs HM, ffmpeg, x265, libde265; H265_CONF_ONLY, _SECTIONS)
 ```
 
 `make conformance` runs its cases side by side, each in a directory of its own,
@@ -146,14 +148,15 @@ via a `[deps.drishti]` entry pointing at a git tag.
   (`tests/av1_decode.fcyr`, and mutated real streams in `tests/av1_corpus.fcyr`), the H.264 decoder (mutated real
   streams in `tests/h264_corpus.fcyr`), the header writers
   (`tests/av1_hdrw.fcyr`), both encoders (`tests/av1_enc.fcyr`, `tests/h264_enc.fcyr`) and the header parsers of
-  H.264, H.265 and VP8/VP9 (`tests/h264_headers.fcyr`, `tests/h265.fcyr`, `tests/vpx.fcyr`), and H.265's slice data and decoder (`tests/h265_data.fcyr`, `tests/h265_dec.fcyr`). Fault-injected since 0.8.5: any allocation can be
-  made to fail, and the call must stop with `DR_ERR_OOM` (`scripts/oom-sweep.sh`, `dr_alloc_sweep`). Memory-bounded:
+  H.264, H.265 and VP8/VP9 (`tests/h264_headers.fcyr`, `tests/h265.fcyr`, `tests/vpx.fcyr`), and H.265's slice data and
+  decoder (`tests/h265_data.fcyr`, `tests/h265_dec.fcyr`, and mutated real streams in `tests/h265_corpus.fcyr`).
+  Fault-injected since 0.8.5: any allocation can be made to fail, and the call must stop with `DR_ERR_OOM` (`scripts/oom-sweep.sh`, `dr_alloc_sweep`). Memory-bounded:
   a streaming decoder or encoder serves each frame from an arena and a frame pool, so a long stream settles at a
   fixed footprint ([ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md),
   [ADR 0003](docs/adr/0003-encoder-memory-the-decoders-arena-and-pool.md)); what a call returns is valid until the
   next call on the same instance. A caller with untrusted streams should also set the largest frame it will accept
-  (`av1_decoder_set_frame_size_limit`, `h264_decoder_set_frame_size_limit`): a few hundred bytes may otherwise ask for
-  the largest picture the format allows.
+  (`av1_decoder_set_frame_size_limit`, `h264_decoder_set_frame_size_limit`, `h265_decoder_set_frame_size_limit`): a few
+  hundred bytes may otherwise ask for the largest picture the format allows.
 
 ## License
 

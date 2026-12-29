@@ -569,7 +569,8 @@ fn h264_decoder_pic(d): i64 {
 # at buf + *out_used (the next unit's start code; len once the buffer is done, the zero bytes B.1 allows after a unit
 # included). On an error that is where a caller goes on who resets the decoder: behind the unit that failed, or, where a
 # slice showed that macroblocks of the picture before it are missing, behind that picture's last slice; and len for a
-# decoder that had stopped before, or a buffer without a start code. A picture P_Skip codes can cost a few bytes, so a
+# decoder that had stopped before, a buffer that begins within a unit that was cut, or one without a start code. A
+# picture P_Skip codes can cost a few bytes, so a
 # whole stream pushed at once would hold every picture until the call returned (the 0.9.1 review: 1.2 GB from a 10 KB
 # stream). A buffer of zero bytes alone carries no unit and is no error. Returns DR_OK, the scan's error, DR_ERR_BOUNDS
 # (a negative len, nothing used), or the decoder's sticky error.
@@ -579,6 +580,9 @@ fn h264_decoder_push_annexb(d, buf, len, out_used): i64 {
     if (len < 0) { return h264_dec_fail(d, DR_ERR_BOUNDS); }
     store64(out_used, len);
     if (load64(d + 8) != DR_OK) { return load64(d + 8); }   # (stopped: none of it is looked at)
+    if (h264_dpb_has_cur(load64(d + 56)) && (dr_annexb_cut(buf, len) != 0)) {   # behind a picture's slice
+        return h264_dec_fail(d, DR_ERR_BAD_HEADER);
+    }
     var over = 0;   # behind the last slice: where the next access unit begins
     var s = dr_annexb_start(load64(d + 72), buf, len);
     while (1) {
@@ -587,6 +591,7 @@ fn h264_decoder_push_annexb(d, buf, len, out_used): i64 {
         var rc = dr_annexb_next(s, &nal, &nsize);
         if (rc == DR_ANNEXB_END) { return load64(d + 8); }
         if (rc != DR_OK) { return h264_dec_fail(d, rc); }   # no start code in the buffer
+        if ((nsize == 0) && (dr_annexb_pos(s) < len)) { continue; }   # (two start codes with nothing between them)
         rc = h264_decoder_push(d, nal, nsize);
         var type = 0;
         if (nsize > 0) { type = load8(nal) & 31; }

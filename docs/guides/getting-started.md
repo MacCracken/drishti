@@ -30,8 +30,8 @@ allocation scopes that release added (since 0.9.6), and an older compiler refuse
 6.7.23 or newer is better: an older one warns that it ignores 29 `#inline` marks, and what it builds decodes the same
 pictures in more instructions (7% to 9% more with 6.7.22, 60% to 67% with 6.7.19).
 
-**[`docs/api.md`](../api.md) is the contract**: the calls that decode and encode AV1 and H.264, each with its loop, the
-frames and errors they give, and how long what they return is valid. Call `alloc_init()` once before any of them. What
+**[`docs/api.md`](../api.md) is the contract**: the calls that decode and encode AV1 and H.264, and decode H.265, each
+with its loop, the frames and errors they give, and how long what they return is valid. Call `alloc_init()` once before any of them. What
 follows here is a few small jobs around those loops. Every block of Cyrius below, and every one of api.md, is compiled
 and run by `tests/docs.tcyr`, which reads it out of the page: change both together.
 
@@ -129,8 +129,8 @@ fn take(dec): i64 {
 
 The other families answer the same question with a parser each, given the unit and not the file: AV1 `av1_seq_parse` over
 a sequence header OBU's payload (`av1_obu_iter_init` and `av1_obu_next` walk the OBUs; `av1_seq_width` and `_height` are
-the largest frame the sequence allows), H.265 `h265_sps_parse` (`dr_annexb_init` and `dr_annexb_next` find the units, whose
-header is two bytes: `dr_rbsp_extract(nal + 2, ...)`), VP8 `vp8_parse_frame_hdr` and VP9 `vp9_parse_uncompressed_header`
+the largest frame the sequence allows), H.265 `h265_sps_parse` (`dr_annexb_init` and `dr_annexb_next` find the units,
+`h265_nal_hdr_parse` gives their types, `H265_NAL_SPS_NUT` this one's, and the header is two bytes: `dr_rbsp_extract(nal + 2, ...)`), VP8 `vp8_parse_frame_hdr` and VP9 `vp9_parse_uncompressed_header`
 over a frame's data. `tests/docs.tcyr` calls each.
 
 ## Error discipline

@@ -618,6 +618,7 @@ var Doc_Len = 0;      # [DOC_RANGES] and how many bytes it is
 var Doc_Ranges = 0;
 var Doc_H264 = 0;     # one decoder of each, reset between streams
 var Doc_Av1 = 0;
+var Doc_H265 = 0;
 fn doc_range(at, len): i64 {
     store64(Doc_At + (Doc_Ranges * 8), at);
     store64(Doc_Len + (Doc_Ranges * 8), len);
@@ -690,14 +691,38 @@ fn doc_find_tiles(f, tu, len): i64 {   # (these streams code a frame a unit, in 
     }
     return 0;
 }
-fn doc_run(av1, f, n, find): i64 { if (av1) { return doc_run_av1(f, n, find); } return doc_run_h264(f, n, find); }
+# H.265's, the hashes checked or not: what is noted is all of a slice segment behind its unit's header
+fn doc_run_h265(f, n, find, check): i64 {
+    h265_decoder_reset(Doc_H265);
+    h265_decoder_set_check_hash(Doc_H265, check);
+    doc_start();
+    var s = dr_annexb_init(f, n);
+    var nal = 0; var len = 0;
+    var rc = DR_OK;
+    while ((rc == DR_OK) && (dr_annexb_next(s, &nal, &len) == DR_OK)) {
+        if (find && ((load8(nal) >> 1) < 32)) { doc_range(nal + 2 - f, len - 2); }
+        rc = h265_decoder_push(Doc_H265, nal, len);
+        var pic = h265_decoder_output(Doc_H265);
+        while (pic != 0) { consume(pic); pic = h265_decoder_output(Doc_H265); }
+    }
+    rc = h265_decoder_flush(Doc_H265);
+    var last = h265_decoder_output(Doc_H265);
+    while (last != 0) { consume(last); last = h265_decoder_output(Doc_H265); }
+    return rc;
+}
+# of: 0 H.264, 1 AV1, 2 H.265, 3 H.265 with its hashes checked
+fn doc_run(of, f, n, find): i64 {
+    if (of == 1) { return doc_run_av1(f, n, find); }
+    if (of > 1) { return doc_run_h265(f, n, find, of - 2); }
+    return doc_run_h264(f, n, find);
+}
 # flips[k] of the picture data's bits, evenly spaced (0: every one), each in a stream otherwise whole: refused, other
 # pictures without an error, no change
-fn doc_flips(av1, path, flips, bits, refused, silent, same) {
+fn doc_flips(of, path, flips, bits, refused, silent, same) {
     var n = 0;
     var f = doc_read(path, &n);
     Doc_Ranges = 0;
-    assert_eq(doc_run(av1, f, n, 1), DR_OK, path);
+    assert_eq(doc_run(of, f, n, 1), DR_OK, path);
     var d = Doc_D;
     var samples = Doc_N;
     var total = 0;
@@ -713,7 +738,7 @@ fn doc_flips(av1, path, flips, bits, refused, silent, same) {
         while (b >= (load64(Doc_Len + (q * 8)) * 8)) { b = b - (load64(Doc_Len + (q * 8)) * 8); q = q + 1; }
         var a = f + load64(Doc_At + (q * 8)) + (b >> 3);
         store8(a, load8(a) ^ (128 >> (b & 7)));
-        if (doc_run(av1, f, n, 0) != DR_OK) { nr = nr + 1; }
+        if (doc_run(of, f, n, 0) != DR_OK) { nr = nr + 1; }
         else { if ((Doc_D == d) && (Doc_N == samples)) { nn = nn + 1; } else { ns = ns + 1; } }
         store8(a, load8(a) ^ (128 >> (b & 7)));
         k = k + 1;
@@ -723,9 +748,54 @@ fn doc_flips(av1, path, flips, bits, refused, silent, same) {
     assert_eq(nn, same, "flips that change nothing");
     return 0;
 }
+# H.265: a seek as the page has it, back to the first IRAP picture of a stream whose parameter sets are not those that
+# came last. `sets` 1: they are pushed again
+fn doc_seek(dec, f, n, sets): i64 {
+    h265_decoder_flush(dec);
+    while (h265_decoder_output(dec) != 0) { }
+    doc_start();
+    var s = dr_annexb_init(f, n);
+    var nal = 0; var len = 0; var on = 0; var type = 0; var layer = 0; var tid = 0; var rc = DR_OK;
+    while ((rc == DR_OK) && (dr_annexb_next(s, &nal, &len) == DR_OK)) {
+        rc = h265_nal_hdr_parse(nal, len, &type, &layer, &tid);
+        var set = (type == H265_NAL_VPS_NUT) || (type == H265_NAL_SPS_NUT) || (type == H265_NAL_PPS_NUT);
+        if (h265_nal_is_irap(type) != 0) { on = 1; }
+        if ((on == 1) || (set && (sets == 1))) { rc = h265_decoder_push(dec, nal, len); }
+        var pic = h265_decoder_output(dec);
+        while (pic != 0) { consume(pic); pic = h265_decoder_output(dec); }
+    }
+    if (rc == DR_OK) { rc = h265_decoder_flush(dec); }
+    var last = h265_decoder_output(dec);
+    while (last != 0) { consume(last); last = h265_decoder_output(dec); }
+    return rc;
+}
+fn test_h265_seek() {
+    var n = 0; var m = 0; var used = 0;
+    var f = doc_read("tests/h265/seeds/scaling.265", &n);
+    var g = doc_read("tests/h265/seeds/weights-10.265", &m);
+    doc_start();
+    doc_h265_decode(f, n);
+    var whole = Doc_D; var pics = Doc_Pics;
+    var dec = h265_decoder_new();
+    var at = 0;
+    while (at < m) {
+        h265_decoder_push_annexb(dec, g + at, m - at, &used);
+        at = at + used;
+        while (h265_decoder_output(dec) != 0) { }
+    }
+    assert_eq(doc_seek(dec, f, n, 1), DR_OK, "a seek into the stream before, its sets first");
+    assert_eq(Doc_Pics, pics, "every picture");
+    assert_eq(Doc_D, whole, "and the right ones");
+    h265_decoder_reset(dec);
+    h265_decoder_push_annexb(dec, g, m, &used);
+    assert_neq(doc_seek(dec, f, n, 0), DR_OK, "without them it is decoded under the other's");
+    return 0;
+}
 fn test_damage() {
     doc_flips(0, "tests/h264/seeds/cavlc-p-layers.264", 0, 7752, 4851, 2890, 11);
     doc_flips(0, "tests/h264/seeds/cabac-p-weighted.264", 0, 7384, 7311, 48, 25);
+    doc_flips(2, "tests/h265/seeds/p-refs-amp.265", 0, 11560, 11476, 62, 22);
+    doc_flips(3, "tests/h265/seeds/p-refs-amp.265", 0, 11560, 11538, 0, 22);
     doc_flips(1, "tests/repro/inter-6frame.ivf", 400, 10344, 399, 1, 0);
     doc_flips(1, "tests/repro/srmin-24x24.ivf", 400, 16008, 399, 1, 0);
     return 0;
@@ -952,6 +1022,7 @@ fn main() {
     Doc_Len = alloc(DOC_RANGES * 8);
     Doc_H264 = h264_decoder_new();
     Doc_Av1 = av1_decoder_new(0);
+    Doc_H265 = h265_decoder_new();
     test_group("the pages' code is this file's");
     test_blocks();
     test_blocks_not_cyrius();
@@ -963,6 +1034,7 @@ fn main() {
     test_group("the api's five loops");
     test_api_loops();
     test_group("what no error says");
+    test_h265_seek();
     test_damage();
     test_lost_picture();
     test_delay();
