@@ -66443,6 +66443,63 @@ fn h265_cabac_bin(cb, c): i64 {
     return bin;
 }
 
+# DecodeDecision again and again, for sig_coeff_flag of the positions n down to 1 of a sub-block (7.3.8.11), context
+# variable c + row[ position ]: those of 1 to at[ ] from the m-th on, a byte each. How many at[ ] has then.
+fn h265_cabac_run(cb, c, row, n, at, m): i64 {
+    var range = load64(cb + H265CB_RANGE);
+    var v = load64(cb + H265CB_VALUE);
+    var bits = load64(cb + H265CB_BITS);
+    c = cb + H265CB_CTX + c;
+    while (n > 0) {
+        var p = c + load8(row + n);
+        var bin = load8(p);
+        var e = load64(H265_CABAC_T + (bin << 3));
+        var lps = (e >> ((range >> 3) & 24)) & 255;
+        bin = bin & 1;
+        #ifdef H265_TRACE_BINS
+        var before = range;
+        #endif
+        range = range - lps;
+        var cut = range << bits;
+        if (v < cut) {
+            store8(p, e >> 32);
+            #ifdef H265_TRACE_BINS
+            dr_tr_word((1 << 28) | ((p - cb - H265CB_CTX) << 19) | (before << 10) | (range << 1) | bin);
+            #endif
+            if (range < 256) {
+                range = range << 1;
+                bits = bits - 1;
+            }
+        } else {
+            store8(p, e >> 40);
+            bin = 1 - bin;
+            #ifdef H265_TRACE_BINS
+            dr_tr_word((1 << 28) | ((p - cb - H265CB_CTX) << 19) | (before << 10) | (lps << 1) | bin);
+            #endif
+            v = v - cut;
+            p = load8(H265_CABAC_SHIFT + lps);
+            range = lps << p;
+            bits = bits - p;
+        }
+        if (bits < 16) {
+            store64(cb + H265CB_VALUE, v);
+            store64(cb + H265CB_BITS, bits);
+            h265_cabac_refill(cb);
+            v = load64(cb + H265CB_VALUE);
+            bits = load64(cb + H265CB_BITS);
+        }
+        if (bin != 0) {
+            store8(at + m, n);
+            m = m + 1;
+        }
+        n = n - 1;
+    }
+    store64(cb + H265CB_RANGE, range);
+    store64(cb + H265CB_VALUE, v);
+    store64(cb + H265CB_BITS, bits);
+    return m;
+}
+
 # DecodeBypass (9.3.4.3.4)
 fn h265_cabac_bypass(cb): i64 {
     var n = load64(cb + H265CB_BITS) - 1;
@@ -66685,8 +66742,12 @@ fn h265_residual(cb, log2, chroma, scan, hiding, out): i64 {
     # coded_sub_block_flag, [ yS + 1 ][ xS + 1 ] bytes of zeros but where one is 1: the row below and the column to the
     # right of the block are there and stay 0
     var coded[96];   # bytes
-    var k = 0;
-    while (k < 96) { store64(&coded + k, 0); k = k + 8; }
+    store64(&coded, 0);
+    store64(&coded + 8, 0);
+    var k = 16;
+    if (log2 > 2) {
+        while (k < 96) { store64(&coded + k, 0); k = k + 8; }
+    }
     var sig_c = H265CTX_SIG_COEFF_FLAG + (27 * chroma);
     var g1_c = H265CTX_COEFF_ABS_LEVEL_GREATER1_FLAG + (16 * chroma);
     var g2_c = H265CTX_COEFF_ABS_LEVEL_GREATER2_FLAG + (4 * chroma);
@@ -66730,12 +66791,9 @@ fn h265_residual(cb, log2, chroma, scan, hiding, out): i64 {
                     if (i > 0) { c = c + 3; }
                 }
             }
-            while (n > 0) {
-                if (h265_cabac_bin(cb, c + load8(row + n)) != 0) {
-                    store8(&at + m, n);
-                    m = m + 1;
-                }
-                n = n - 1;
+            if (n > 0) {
+                m = h265_cabac_run(cb, c, row, n, &at, m);
+                n = 0;
             }
             if (n == 0) {   # the sub-block's first position: inferred when it is all there can be (7.4.9.11)
                 var dc = 1;
@@ -68960,6 +69018,17 @@ fn h265_intra_refs(s, stride, n, unit, there, depth, p): i64 {
         }
         return DR_OK;
     }
+    if (there == ((1 << ((2 * units) + 1)) - 1)) {   # all of them, as most blocks have
+        var c = s + (((2 * n) - 1) * stride) - 2;
+        var t = p;
+        while (i <= (2 * n)) {
+            store16(t, load16(c));
+            c = c - stride;
+            t = t + 2;
+            i = i + 1;
+        }
+        return dr_copy(t, s - stride, n * 4);
+    }
     var first = 0;
     while (((there >> first) & 1) == 0) { first = first + 1; }
     var v = 0;   # the sample before
@@ -69027,7 +69096,6 @@ fn h265_intra_filter(p, n, strong, depth, f): i64 {
     var b = load16(p + (last * 2));
     var i = 1;
     store16(f, a);
-    store16(f + (last * 2), b);
     if ((strong != 0) && (n == 32)) {   # biIntFlag
         var up = c + b - (2 * load16(p + (96 * 2)));     # p[ nTbS - 1 ][ -1 ]
         var left = c + a - (2 * load16(p + (32 * 2)));   # p[ -1 ][ nTbS - 1 ]
@@ -69041,17 +69109,17 @@ fn h265_intra_filter(p, n, strong, depth, f): i64 {
                 i = i + 1;
             }
             store16(f + (64 * 2), c);
+            store16(f + (last * 2), b);
             return DR_OK;
         }
     }
-    b = load16(p + 2);
-    while (i < last) {   # (8-41), (8-42), (8-44)
-        c = load16(p + (i * 2) + 2);
-        store16(f + (i * 2), (a + (2 * b) + c + 2) >> 2);
-        a = b;
-        b = c;
-        i = i + 1;
+    while (i < last) {   # (8-41), (8-42), (8-44), four at a time: the last is `b` again below
+        var at = p + (i * 2);
+        var v = load64(at - 2) + (2 * load64(at)) + load64(at + 2) + (2 * H265I_FOUR);
+        store64(f + (i * 2), (v >> 2) & (16383 * H265I_FOUR));
+        i = i + 4;
     }
+    store16(f + (last * 2), b);
     return DR_OK;
 }
 
@@ -69063,14 +69131,20 @@ fn h265_intra_planar(s, stride, log2, p): i64 {   # 8.4.4.2.4
     var corner = p + (n * 4);
     var right = load16(corner + ((n + 1) * 2));    # p[ nTbS ][ -1 ]
     var below = load16(corner - ((n + 1) * 2));    # p[ -1 ][ nTbS ]
+    # four samples at a time: the sum of four products is 64 * 1023 + 32 at most, a lane of 16 bits
+    var mask = (65535 >> (log2 + 1)) * H265I_FOUR;
+    var sides = ((n - 1) * H265I_FOUR) - 0x0003000200010000;   # n - 1 - x, x + 1
     var y = 0;
     while (y < n) {
         var left = load16(corner - ((y + 1) * 2));
+        var v = (left * sides) + (right * 0x0004000300020001) + ((((y + 1) * below) + n) * H265I_FOUR);
+        var on = ((right - left) * 4) * H265I_FOUR;   # from four samples to the next
+        var up = n - 1 - y;
         var x = 0;
-        while (x < n) {
-            var v = ((n - 1 - x) * left) + ((x + 1) * right) + ((n - 1 - y) * load16(corner + ((x + 1) * 2)));
-            store16(s + (x * 2), (v + ((y + 1) * below) + n) >> (log2 + 1));
-            x = x + 1;
+        while (x < (n * 2)) {
+            store64(s + x, ((v + (up * load64(corner + 2 + x))) >> (log2 + 1)) & mask);
+            v = v + on;
+            x = x + 8;
         }
         s = s + stride;
         y = y + 1;
@@ -69110,29 +69184,23 @@ fn h265_intra_dc(s, stride, log2, luma, p): i64 {   # 8.4.4.2.5
     return DR_OK;
 }
 # 8.4.4.2.6. The modes from 18 on go by the row above the block, the others by the column to its left in the same way
-# with x and y changed over. `ahead`: from a sample of p to the next along that side; `down` and `along`: from a sample
-# of the block to the next away from that side and along it.
+# with x and y changed over: those are made as rows, and laid down as columns, four by four.
 fn h265_intra_angular(s, stride, log2, mode, luma, depth, p): i64 {
     var n = 1 << log2;
     var corner = p + (n * 4);
-    var ahead = 2;
-    var along = 2;
-    var down = stride;
+    var ahead = 2;   # from a sample of p to the next along the side it goes by
     var off = mode - 26;
     if (mode < 18) {
         ahead = 0 - 2;
-        along = stride;
-        down = 2;
         off = 10 - mode;
     }
     var far = off;
     if (off < 0) { far = 0 - off; }
     var angle = 32;   # intraPredAngle (Table 8-5), without its sign
     if (far < 8) { angle = (0x1A15110D09050200 >> (far * 8)) & 255; }
-    var side[134];   # bytes: ref[ -32..33 ], ref[ 0 ] at 64
+    var side[208];   # bytes: ref[ -32..71 ], ref[ 0 ] at 64: 64 of the block's, and what is read behind them
     var ref = &side + 64;
     var i = 0;
-    var j = 0;
     if (off < 0) {
         while (i <= n) {   # (8-53), (8-61)
             store16(ref + (i * 2), load16(corner + (i * ahead)));
@@ -69145,47 +69213,87 @@ fn h265_intra_angular(s, stride, log2, mode, luma, depth, p): i64 {
             i = i + 1;
         }
         angle = 0 - angle;
-        ahead = 2;
     } else {
-        ref = corner;   # (8-53) with (8-55), (8-61) with (8-63)
+        if (mode < 18) {   # (8-61) with (8-63), and so that it goes upwards in memory
+            while (i <= (2 * n)) {
+                store16(ref + (i * 2), load16(corner - (i * 2)));
+                i = i + 1;
+            }
+        } else { ref = corner; }   # (8-53) with (8-55)
+    }
+    var made[2048];   # bytes: 32 rows of 32
+    var row = s;
+    var step = stride;
+    if (mode < 18) {
+        row = &made;
+        step = 64;
     }
     i = 1;
-    var row = s;
     while (i <= n) {
-        var idx = (i * angle) >>> 5;   # (8-56), (8-64)
+        var from = ref + ((((i * angle) >>> 5) + 1) * 2);   # (8-56), (8-64)
         var fact = (i * angle) & 31;
-        var from = ref + ((idx + 1) * ahead);
+        var end = from + (n * 2);
         var to = row;
-        j = 0;
         if (fact != 0) {   # (8-58), (8-66)
-            var a = load16(from);
-            while (j < n) {
-                from = from + ahead;
-                var b = load16(from);
-                store16(to, (((32 - fact) * a) + (fact * b) + 16) >> 5);
-                a = b;
-                to = to + along;
-                j = j + 1;
+            var rest = 32 - fact;
+            while (from < end) {
+                store64(to, (((rest * load64(from)) + (fact * load64(from + 2)) + (16 * H265I_FOUR)) >> 5)
+                  & (2047 * H265I_FOUR));
+                from = from + 8;
+                to = to + 8;
             }
         } else {
-            while (j < n) {
-                store16(to, load16(from));
-                from = from + ahead;
-                to = to + along;
-                j = j + 1;
+            while (from < end) {
+                store64(to, load64(from));
+                from = from + 8;
+                to = to + 8;
             }
         }
-        row = row + down;
+        row = row + step;
         i = i + 1;
     }
+    if (mode < 18) { h265_intra_turn(&made, s, stride, n); }
     if ((off != 0) || (luma == 0) || (n == 32)) { return DR_OK; }
     var c = load16(corner);   # (8-60), (8-68): the first sample of each line, by the side it does not go by
     var base = load16(corner + ahead);
+    step = stride;
+    if (mode < 18) { step = 2; }
     i = 1;
     while (i <= n) {
         store16(s, dr_clip3(0, (1 << depth) - 1, base + ((load16(corner - (i * ahead)) - c) >>> 1)));
-        s = s + down;
+        s = s + step;
         i = i + 1;
+    }
+    return DR_OK;
+}
+# The n x n samples at m, 64 bytes a row, into the block at s with its rows as columns
+fn h265_intra_turn(m, s, stride, n): i64 {
+    var x = 0;
+    while (x < n) {
+        var to = s + (x * 2);
+        var y = 0;
+        while (y < n) {
+            var from = m + (x * 64) + (y * 2);
+            var a = load64(from);
+            var b = load64(from + 64);
+            var c = load64(from + 128);
+            var d = load64(from + 192);
+            # two by two, and then those pairs
+            var e = (a & 0x0000FFFF0000FFFF) | ((b & 0x0000FFFF0000FFFF) << 16);
+            a = ((a >> 16) & 0x0000FFFF0000FFFF) | (b & 0xFFFF0000FFFF0000);
+            b = (c & 0x0000FFFF0000FFFF) | ((d & 0x0000FFFF0000FFFF) << 16);
+            c = ((c >> 16) & 0x0000FFFF0000FFFF) | (d & 0xFFFF0000FFFF0000);
+            store64(to, (e & 0xFFFFFFFF) | (b << 32));
+            to = to + stride;
+            store64(to, (a & 0xFFFFFFFF) | (c << 32));
+            to = to + stride;
+            store64(to, (e >> 32) | (b & 0xFFFFFFFF00000000));
+            to = to + stride;
+            store64(to, (a >> 32) | (c & 0xFFFFFFFF00000000));
+            to = to + stride;
+            y = y + 4;
+        }
+        x = x + 4;
     }
     return DR_OK;
 }
@@ -69221,9 +69329,9 @@ fn h265_intra_block(s, stride, log2, mode, luma, unit, there, depth, strong): i6
 # 22506; and of the second filter over such v, -16880 .. 33247. So each is kept as v + H265MC_BIAS in 16 bits without a
 # sign, 7696 .. 57823, and nothing is ever lost.
 #
-# FOUR SAMPLES AT A TIME. A 64-bit word holds four samples in lanes of 16 bits. Where a sum may be more, its even and its
-# odd lanes are summed apart, in lanes of 32. A filter's taps have a sum of 64, so the bias goes through it as it is:
-# over biased samples ( sum of c * ( v + BIAS ) ) >> 6 is ( sum of c * v ) >> 6 and BIAS.
+# FOUR SAMPLES AT A TIME. A 64-bit word holds four samples in lanes of 16 bits. Where a sum may be more, its even and
+# its odd lanes are summed apart, in lanes of 32. A filter's taps have a sum of 64, so the bias goes through it as it
+# is: over biased samples ( sum of c * ( v + BIAS ) ) >> 6 is ( sum of c * v ) >> 6 and BIAS.
 #
 # READING PAST A BLOCK. Whole words are read, up to two samples further than the taps go. A block is filtered straight
 # out of the reference where all of that is in the picture; elsewhere dr_frame_edge gathers it first, each coordinate
@@ -69399,7 +69507,7 @@ fn h265_mc_rows(s, ss, t, w, h, f, add, shift): i64 {
     }
     return DR_OK;
 }
-# down the columns, any depth, and over what the rows left
+# down the columns, any depth
 fn h265_mc_cols(s, ss, t, w, h, f, add, shift): i64 {
     add = add * H265MC_TWO;
     var mask = 65535 * H265MC_TWO;
@@ -69450,6 +69558,107 @@ fn h265_mc_cols(s, ss, t, w, h, f, add, shift): i64 {
                 o = o + H265MC_ROW;
             }
             part = part + 1;
+        }
+        s = s + 8;
+        t = t + 8;
+        w = w - 4;
+    }
+    return DR_OK;
+}
+
+# down the columns of what the rows left in the working memory, the block's first row at s: two rows a turn, the even
+# lanes and then the odd ones
+fn h265_mc_cols2(s, t, w, h, f): i64 {
+    s = s - (3 * H265MC_ROW);
+    while (w > 0) {
+        var by = 0;
+        while (by < 32) {
+            var p = s;
+            var v0 = (load64(p) >> by) & H265MC_LANES;
+            var v1 = (load64(p + H265MC_ROW) >> by) & H265MC_LANES;
+            var v2 = (load64(p + (2 * H265MC_ROW)) >> by) & H265MC_LANES;
+            var v3 = (load64(p + (3 * H265MC_ROW)) >> by) & H265MC_LANES;
+            var v4 = (load64(p + (4 * H265MC_ROW)) >> by) & H265MC_LANES;
+            var v5 = (load64(p + (5 * H265MC_ROW)) >> by) & H265MC_LANES;
+            var v6 = (load64(p + (6 * H265MC_ROW)) >> by) & H265MC_LANES;
+            var v7 = 0;
+            var v8 = 0;
+            var a = 0;
+            var b = 0;
+            p = p + (7 * H265MC_ROW);
+            var o = t;
+            var end = t + (h * H265MC_ROW);
+            if (f == 2) {
+                while (o < end) {
+                    v7 = (load64(p) >> by) & H265MC_LANES;
+                    v8 = (load64(p + H265MC_ROW) >> by) & H265MC_LANES;
+                    a = ((v3 + v4) * 40) - ((v2 + v5) * 11) + ((v1 + v6) << 2) - v0 - v7;
+                    b = ((v4 + v5) * 40) - ((v3 + v6) * 11) + ((v2 + v7) << 2) - v1 - v8;
+                    if (by == 0) {
+                        store64(o, (a >> 6) & H265MC_LANES);
+                        store64(o + H265MC_ROW, (b >> 6) & H265MC_LANES);
+                    } else {
+                        store64(o, load64(o) | ((a << 10) & (0 - 1 - H265MC_LANES)));
+                        store64(o + H265MC_ROW, load64(o + H265MC_ROW) | ((b << 10) & (0 - 1 - H265MC_LANES)));
+                    }
+                    v0 = v2;
+                    v1 = v3;
+                    v2 = v4;
+                    v3 = v5;
+                    v4 = v6;
+                    v5 = v7;
+                    v6 = v8;
+                    p = p + (2 * H265MC_ROW);
+                    o = o + (2 * H265MC_ROW);
+                }
+            }
+            if (f == 1) {
+                while (o < end) {
+                    v7 = (load64(p) >> by) & H265MC_LANES;
+                    v8 = (load64(p + H265MC_ROW) >> by) & H265MC_LANES;
+                    a = (v3 * 58) + (v4 * 17) - (v2 * 10) - (v5 * 5) + (v1 << 2) + v6 - v0;
+                    b = (v4 * 58) + (v5 * 17) - (v3 * 10) - (v6 * 5) + (v2 << 2) + v7 - v1;
+                    if (by == 0) {
+                        store64(o, (a >> 6) & H265MC_LANES);
+                        store64(o + H265MC_ROW, (b >> 6) & H265MC_LANES);
+                    } else {
+                        store64(o, load64(o) | ((a << 10) & (0 - 1 - H265MC_LANES)));
+                        store64(o + H265MC_ROW, load64(o + H265MC_ROW) | ((b << 10) & (0 - 1 - H265MC_LANES)));
+                    }
+                    v0 = v2;
+                    v1 = v3;
+                    v2 = v4;
+                    v3 = v5;
+                    v4 = v6;
+                    v5 = v7;
+                    v6 = v8;
+                    p = p + (2 * H265MC_ROW);
+                    o = o + (2 * H265MC_ROW);
+                }
+            }
+            while (o < end) {
+                v7 = (load64(p) >> by) & H265MC_LANES;
+                v8 = (load64(p + H265MC_ROW) >> by) & H265MC_LANES;
+                a = (v4 * 58) + (v3 * 17) - (v5 * 10) - (v2 * 5) + (v6 << 2) + v1 - v7;
+                b = (v5 * 58) + (v4 * 17) - (v6 * 10) - (v3 * 5) + (v7 << 2) + v2 - v8;
+                if (by == 0) {
+                    store64(o, (a >> 6) & H265MC_LANES);
+                    store64(o + H265MC_ROW, (b >> 6) & H265MC_LANES);
+                } else {
+                    store64(o, load64(o) | ((a << 10) & (0 - 1 - H265MC_LANES)));
+                    store64(o + H265MC_ROW, load64(o + H265MC_ROW) | ((b << 10) & (0 - 1 - H265MC_LANES)));
+                }
+                v0 = v2;
+                v1 = v3;
+                v2 = v4;
+                v3 = v5;
+                v4 = v6;
+                v5 = v7;
+                v6 = v8;
+                p = p + (2 * H265MC_ROW);
+                o = o + (2 * H265MC_ROW);
+            }
+            by = by + 16;
         }
         s = s + 8;
         t = t + 8;
@@ -69663,7 +69872,7 @@ fn h265_mc_block(work, f, c, x, y, w, h, mx, my, t, out, os): i64 {
         if (cut == 0) { h265_mc_rows8(s - (3 * ss), ss, mid, w, h + 7, mx); } else {
             h265_mc_rows(s - (3 * ss), ss, mid, w, h + 7, mx, add, cut);
         }
-        return h265_mc_cols(mid + (3 * H265MC_ROW), H265MC_ROW, t, w, h, my, 0, 6);
+        return h265_mc_cols2(mid + (3 * H265MC_ROW), t, w, h, my);
     }
     if (cut == 0) { return h265_mc_rows8(s, ss, t, w, h, mx); }
     return h265_mc_rows(s, ss, t, w, h, mx, add, cut);
@@ -69680,23 +69889,44 @@ fn h265_mc_put(p, q, t, ts, w, h, depth): i64 {
     var mask = (65535 >> shift) * H265MC_FOUR;
     var over = (65535 - top) * H265MC_FOUR;   # no bit of it is in four samples that need no cut
     bias = bias * H265MC_FOUR;
-    w = w * 2;
+    var rest = w & 3;   # two samples behind the last whole word
+    w = (w - rest) * 2;
     while (h > 0) {
-        var x = 0;
-        while (x < w) {
-            var v = load64(p + x);
-            if (q != 0) {
-                var u = load64(q + x);
-                v = (v & u) + (((v ^ u) >> 1) & 0x7FFF7FFF7FFF7FFF);
+        var a = p;
+        var o = t;
+        var end = t + w;
+        var v = 0;
+        if (q != 0) {
+            var b = q;
+            var u = 0;
+            while (o < end) {
+                v = load64(a);
+                u = load64(b);
+                v = ((((v & u) + (((v ^ u) >> 1) & (32767 * H265MC_FOUR)) + round) >> shift) & mask) - bias;
+                if ((v & over) != 0) { v = h265_clip4(v + bias, low, top); }
+                store64(o, v);
+                a = a + 8;
+                b = b + 8;
+                o = o + 8;
             }
-            v = ((v + round) >> shift) & mask;
-            var z = v - bias;
-            if ((z & over) != 0) { z = h265_clip4(v, low, top); }
-            if ((x + 8) <= w) { store64(t + x, z); } else { store32(t + x, z); }
-            x = x + 8;
+            if (rest != 0) {
+                v = load32(a);
+                u = load32(b);
+                v = ((((v & u) + (((v ^ u) >> 1) & (32767 * H265MC_FOUR)) + round) >> shift) & mask);
+                store32(o, h265_clip4(v, low, top));
+            }
+            q = q + H265MC_ROW;
+        } else {
+            while (o < end) {
+                v = (((load64(a) + round) >> shift) & mask) - bias;
+                if ((v & over) != 0) { v = h265_clip4(v + bias, low, top); }
+                store64(o, v);
+                a = a + 8;
+                o = o + 8;
+            }
+            if (rest != 0) { store32(o, h265_clip4(((load32(a) + round) >> shift) & mask, low, top)); }
         }
         p = p + H265MC_ROW;
-        if (q != 0) { q = q + H265MC_ROW; }
         t = t + ts;
         h = h - 1;
     }
@@ -69869,7 +70099,10 @@ enum H265ReconRec {
     H265RC_FRAME   = 312;   # the picture's frame
     H265RC_SH      = 320;   # the slice's header, for its weights
     H265RC_APART   = 328;   # constrained_intra_pred_flag: intra blocks take no sample of an inter unit
-    H265RC_SIZE    = 336;
+    H265RC_DB_KEY  = 336;   # the thresholds h265_db_edge used last, beta' and tC', and what they were for; 0: none
+    H265RC_DB_BETA = 344;
+    H265RC_DB_TC   = 352;
+    H265RC_SIZE    = 360;
 }
 # What the filters want of a CTB's slice, a byte each
 enum H265CtbRec {
@@ -70698,8 +70931,16 @@ fn h265_db_edge(rc, x, y, hor, bs): i64 {
     var ctb = load64(a + H265ACT_SPS + H265SPS_CTB);
     ctb = load64(rc + H265RC_CTBS) + ((((y >> ctb) * load64(a + H265ACT_W)) + (x >> ctb)) * 4);
     var tc_off = (load8(ctb + H265CTB_TC) - 6) * 2;
-    var beta = h265_db_beta(dr_clip3(0, 51, qp + ((load8(ctb + H265CTB_BETA) - 6) * 2)));   # (8-348)
-    var tc = h265_db_tc(dr_clip3(0, 53, qp + (2 * (bs - 1)) + tc_off));   # (8-350)
+    # what the thresholds go by, and those of the edge before, which mostly has the same
+    var key = (qp + 128) | (bs << 8) | (load8(ctb + H265CTB_TC) << 16) | (load8(ctb + H265CTB_BETA) << 24);
+    if (key != load64(rc + H265RC_DB_KEY)) {
+        store64(rc + H265RC_DB_KEY, key);
+        store64(rc + H265RC_DB_BETA,
+          h265_db_beta(dr_clip3(0, 51, qp + ((load8(ctb + H265CTB_BETA) - 6) * 2))));   # (8-348)
+        store64(rc + H265RC_DB_TC, h265_db_tc(dr_clip3(0, 53, qp + (2 * (bs - 1)) + tc_off)));   # (8-350)
+    }
+    var beta = load64(rc + H265RC_DB_BETA);
+    var tc = load64(rc + H265RC_DB_TC);
     var depth = load64(rc + H265RC_DEPTH);
     var step = 2;
     var along = load64(rc + H265RC_STRIDE);

@@ -287,6 +287,63 @@ fn h265_cabac_bin(cb, c): i64 {
     return bin;
 }
 
+# DecodeDecision again and again, for sig_coeff_flag of the positions n down to 1 of a sub-block (7.3.8.11), context
+# variable c + row[ position ]: those of 1 to at[ ] from the m-th on, a byte each. How many at[ ] has then.
+fn h265_cabac_run(cb, c, row, n, at, m): i64 {
+    var range = load64(cb + H265CB_RANGE);
+    var v = load64(cb + H265CB_VALUE);
+    var bits = load64(cb + H265CB_BITS);
+    c = cb + H265CB_CTX + c;
+    while (n > 0) {
+        var p = c + load8(row + n);
+        var bin = load8(p);
+        var e = load64(H265_CABAC_T + (bin << 3));
+        var lps = (e >> ((range >> 3) & 24)) & 255;
+        bin = bin & 1;
+        #ifdef H265_TRACE_BINS
+        var before = range;
+        #endif
+        range = range - lps;
+        var cut = range << bits;
+        if (v < cut) {
+            store8(p, e >> 32);
+            #ifdef H265_TRACE_BINS
+            dr_tr_word((1 << 28) | ((p - cb - H265CB_CTX) << 19) | (before << 10) | (range << 1) | bin);
+            #endif
+            if (range < 256) {
+                range = range << 1;
+                bits = bits - 1;
+            }
+        } else {
+            store8(p, e >> 40);
+            bin = 1 - bin;
+            #ifdef H265_TRACE_BINS
+            dr_tr_word((1 << 28) | ((p - cb - H265CB_CTX) << 19) | (before << 10) | (lps << 1) | bin);
+            #endif
+            v = v - cut;
+            p = load8(H265_CABAC_SHIFT + lps);
+            range = lps << p;
+            bits = bits - p;
+        }
+        if (bits < 16) {
+            store64(cb + H265CB_VALUE, v);
+            store64(cb + H265CB_BITS, bits);
+            h265_cabac_refill(cb);
+            v = load64(cb + H265CB_VALUE);
+            bits = load64(cb + H265CB_BITS);
+        }
+        if (bin != 0) {
+            store8(at + m, n);
+            m = m + 1;
+        }
+        n = n - 1;
+    }
+    store64(cb + H265CB_RANGE, range);
+    store64(cb + H265CB_VALUE, v);
+    store64(cb + H265CB_BITS, bits);
+    return m;
+}
+
 # DecodeBypass (9.3.4.3.4)
 fn h265_cabac_bypass(cb): i64 {
     var n = load64(cb + H265CB_BITS) - 1;

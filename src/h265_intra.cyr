@@ -38,6 +38,17 @@ fn h265_intra_refs(s, stride, n, unit, there, depth, p): i64 {
         }
         return DR_OK;
     }
+    if (there == ((1 << ((2 * units) + 1)) - 1)) {   # all of them, as most blocks have
+        var c = s + (((2 * n) - 1) * stride) - 2;
+        var t = p;
+        while (i <= (2 * n)) {
+            store16(t, load16(c));
+            c = c - stride;
+            t = t + 2;
+            i = i + 1;
+        }
+        return dr_copy(t, s - stride, n * 4);
+    }
     var first = 0;
     while (((there >> first) & 1) == 0) { first = first + 1; }
     var v = 0;   # the sample before
@@ -105,7 +116,6 @@ fn h265_intra_filter(p, n, strong, depth, f): i64 {
     var b = load16(p + (last * 2));
     var i = 1;
     store16(f, a);
-    store16(f + (last * 2), b);
     if ((strong != 0) && (n == 32)) {   # biIntFlag
         var up = c + b - (2 * load16(p + (96 * 2)));     # p[ nTbS - 1 ][ -1 ]
         var left = c + a - (2 * load16(p + (32 * 2)));   # p[ -1 ][ nTbS - 1 ]
@@ -119,17 +129,17 @@ fn h265_intra_filter(p, n, strong, depth, f): i64 {
                 i = i + 1;
             }
             store16(f + (64 * 2), c);
+            store16(f + (last * 2), b);
             return DR_OK;
         }
     }
-    b = load16(p + 2);
-    while (i < last) {   # (8-41), (8-42), (8-44)
-        c = load16(p + (i * 2) + 2);
-        store16(f + (i * 2), (a + (2 * b) + c + 2) >> 2);
-        a = b;
-        b = c;
-        i = i + 1;
+    while (i < last) {   # (8-41), (8-42), (8-44), four at a time: the last is `b` again below
+        var at = p + (i * 2);
+        var v = load64(at - 2) + (2 * load64(at)) + load64(at + 2) + (2 * H265I_FOUR);
+        store64(f + (i * 2), (v >> 2) & (16383 * H265I_FOUR));
+        i = i + 4;
     }
+    store16(f + (last * 2), b);
     return DR_OK;
 }
 
@@ -141,14 +151,20 @@ fn h265_intra_planar(s, stride, log2, p): i64 {   # 8.4.4.2.4
     var corner = p + (n * 4);
     var right = load16(corner + ((n + 1) * 2));    # p[ nTbS ][ -1 ]
     var below = load16(corner - ((n + 1) * 2));    # p[ -1 ][ nTbS ]
+    # four samples at a time: the sum of four products is 64 * 1023 + 32 at most, a lane of 16 bits
+    var mask = (65535 >> (log2 + 1)) * H265I_FOUR;
+    var sides = ((n - 1) * H265I_FOUR) - 0x0003000200010000;   # n - 1 - x, x + 1
     var y = 0;
     while (y < n) {
         var left = load16(corner - ((y + 1) * 2));
+        var v = (left * sides) + (right * 0x0004000300020001) + ((((y + 1) * below) + n) * H265I_FOUR);
+        var on = ((right - left) * 4) * H265I_FOUR;   # from four samples to the next
+        var up = n - 1 - y;
         var x = 0;
-        while (x < n) {
-            var v = ((n - 1 - x) * left) + ((x + 1) * right) + ((n - 1 - y) * load16(corner + ((x + 1) * 2)));
-            store16(s + (x * 2), (v + ((y + 1) * below) + n) >> (log2 + 1));
-            x = x + 1;
+        while (x < (n * 2)) {
+            store64(s + x, ((v + (up * load64(corner + 2 + x))) >> (log2 + 1)) & mask);
+            v = v + on;
+            x = x + 8;
         }
         s = s + stride;
         y = y + 1;
@@ -188,29 +204,23 @@ fn h265_intra_dc(s, stride, log2, luma, p): i64 {   # 8.4.4.2.5
     return DR_OK;
 }
 # 8.4.4.2.6. The modes from 18 on go by the row above the block, the others by the column to its left in the same way
-# with x and y changed over. `ahead`: from a sample of p to the next along that side; `down` and `along`: from a sample
-# of the block to the next away from that side and along it.
+# with x and y changed over: those are made as rows, and laid down as columns, four by four.
 fn h265_intra_angular(s, stride, log2, mode, luma, depth, p): i64 {
     var n = 1 << log2;
     var corner = p + (n * 4);
-    var ahead = 2;
-    var along = 2;
-    var down = stride;
+    var ahead = 2;   # from a sample of p to the next along the side it goes by
     var off = mode - 26;
     if (mode < 18) {
         ahead = 0 - 2;
-        along = stride;
-        down = 2;
         off = 10 - mode;
     }
     var far = off;
     if (off < 0) { far = 0 - off; }
     var angle = 32;   # intraPredAngle (Table 8-5), without its sign
     if (far < 8) { angle = (0x1A15110D09050200 >> (far * 8)) & 255; }
-    var side[134];   # bytes: ref[ -32..33 ], ref[ 0 ] at 64
+    var side[208];   # bytes: ref[ -32..71 ], ref[ 0 ] at 64: 64 of the block's, and what is read behind them
     var ref = &side + 64;
     var i = 0;
-    var j = 0;
     if (off < 0) {
         while (i <= n) {   # (8-53), (8-61)
             store16(ref + (i * 2), load16(corner + (i * ahead)));
@@ -223,47 +233,87 @@ fn h265_intra_angular(s, stride, log2, mode, luma, depth, p): i64 {
             i = i + 1;
         }
         angle = 0 - angle;
-        ahead = 2;
     } else {
-        ref = corner;   # (8-53) with (8-55), (8-61) with (8-63)
+        if (mode < 18) {   # (8-61) with (8-63), and so that it goes upwards in memory
+            while (i <= (2 * n)) {
+                store16(ref + (i * 2), load16(corner - (i * 2)));
+                i = i + 1;
+            }
+        } else { ref = corner; }   # (8-53) with (8-55)
+    }
+    var made[2048];   # bytes: 32 rows of 32
+    var row = s;
+    var step = stride;
+    if (mode < 18) {
+        row = &made;
+        step = 64;
     }
     i = 1;
-    var row = s;
     while (i <= n) {
-        var idx = (i * angle) >>> 5;   # (8-56), (8-64)
+        var from = ref + ((((i * angle) >>> 5) + 1) * 2);   # (8-56), (8-64)
         var fact = (i * angle) & 31;
-        var from = ref + ((idx + 1) * ahead);
+        var end = from + (n * 2);
         var to = row;
-        j = 0;
         if (fact != 0) {   # (8-58), (8-66)
-            var a = load16(from);
-            while (j < n) {
-                from = from + ahead;
-                var b = load16(from);
-                store16(to, (((32 - fact) * a) + (fact * b) + 16) >> 5);
-                a = b;
-                to = to + along;
-                j = j + 1;
+            var rest = 32 - fact;
+            while (from < end) {
+                store64(to, (((rest * load64(from)) + (fact * load64(from + 2)) + (16 * H265I_FOUR)) >> 5)
+                  & (2047 * H265I_FOUR));
+                from = from + 8;
+                to = to + 8;
             }
         } else {
-            while (j < n) {
-                store16(to, load16(from));
-                from = from + ahead;
-                to = to + along;
-                j = j + 1;
+            while (from < end) {
+                store64(to, load64(from));
+                from = from + 8;
+                to = to + 8;
             }
         }
-        row = row + down;
+        row = row + step;
         i = i + 1;
     }
+    if (mode < 18) { h265_intra_turn(&made, s, stride, n); }
     if ((off != 0) || (luma == 0) || (n == 32)) { return DR_OK; }
     var c = load16(corner);   # (8-60), (8-68): the first sample of each line, by the side it does not go by
     var base = load16(corner + ahead);
+    step = stride;
+    if (mode < 18) { step = 2; }
     i = 1;
     while (i <= n) {
         store16(s, dr_clip3(0, (1 << depth) - 1, base + ((load16(corner - (i * ahead)) - c) >>> 1)));
-        s = s + down;
+        s = s + step;
         i = i + 1;
+    }
+    return DR_OK;
+}
+# The n x n samples at m, 64 bytes a row, into the block at s with its rows as columns
+fn h265_intra_turn(m, s, stride, n): i64 {
+    var x = 0;
+    while (x < n) {
+        var to = s + (x * 2);
+        var y = 0;
+        while (y < n) {
+            var from = m + (x * 64) + (y * 2);
+            var a = load64(from);
+            var b = load64(from + 64);
+            var c = load64(from + 128);
+            var d = load64(from + 192);
+            # two by two, and then those pairs
+            var e = (a & 0x0000FFFF0000FFFF) | ((b & 0x0000FFFF0000FFFF) << 16);
+            a = ((a >> 16) & 0x0000FFFF0000FFFF) | (b & 0xFFFF0000FFFF0000);
+            b = (c & 0x0000FFFF0000FFFF) | ((d & 0x0000FFFF0000FFFF) << 16);
+            c = ((c >> 16) & 0x0000FFFF0000FFFF) | (d & 0xFFFF0000FFFF0000);
+            store64(to, (e & 0xFFFFFFFF) | (b << 32));
+            to = to + stride;
+            store64(to, (a & 0xFFFFFFFF) | (c << 32));
+            to = to + stride;
+            store64(to, (e >> 32) | (b & 0xFFFFFFFF00000000));
+            to = to + stride;
+            store64(to, (a >> 32) | (c & 0xFFFFFFFF00000000));
+            to = to + stride;
+            y = y + 4;
+        }
+        x = x + 4;
     }
     return DR_OK;
 }
