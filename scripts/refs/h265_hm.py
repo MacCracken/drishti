@@ -40,7 +40,14 @@ HM_VALUES=OUT, what they come to:
   7  a coding unit, once it is read: log2CbSize in bits 24 to 27, bit 23 MODE_INTRA, 20 to 22 PartMode, 19
      cu_transquant_bypass_flag, 18 pcm_flag, 0 to 7 QpY; its place in luma samples as above; of an intra one
      IntraPredModeY of its four quarters, a byte each, then IntraPredModeC; with pcm_flag instead of
-     these the sum of i * pcm_sample_luma[ i - 1 ], and that of i * pcm_sample_chroma[ i - 1 ], i from 1 on
+     these the sum of i * pcm_sample_luma[ i - 1 ], and that of i * pcm_sample_chroma[ i - 1 ], i from 1 on. In P and B
+     slices (0.10.3) bit 17 is cu_skip_flag, and behind an inter one come its prediction units:
+  9  a prediction unit: nPbW in bits 0 to 7, nPbH in 8 to 15, bit 16 merge_flag, 17 to 19 merge_idx, 20 and 21 predFlagL0 and
+     predFlagL1; its place as above; and for each list it uses, but with merge_flag the first: MvdLX, refIdxLX in bits 0 to 7
+     with mvp_lX_flag in 8, mvLX: a vector is two words, x and y, of 16 bits each (so that none is F's)
+HM_SUMS=OUT (0.10.3): instead of the words a line for each segment, as text: PicOrderCntVal, slice_segment_address,
+slice_type, then of the bins and of the values how many words and, in hexadecimal, x over them: 7 at first, and with each word w
+x * 1000003 ^ w in 64 bits
 
 THE PICTURES (0.10.2; HM_PICS=OUT): a line for each picture and each of the three states it goes through, in the order they
 are decoded in:
@@ -102,15 +109,47 @@ inline FILE *dr_data_file(int which)   // 0 the bins, 1 the values
   }
   return f[which];
 }
+struct DrSums   // of the segment at hand: how many words of each kind, and a sum over them
+{
+  FILE *f;
+  bool on;
+  int poc, address, type;
+  unsigned long long n[2], x[2];
+  DrSums() : f(0), on(false)
+  {
+    const char *name = getenv("HM_SUMS");
+    if (name) { f = fopen(name, "w"); }
+  }
+  void done()
+  {
+    if (f && on) { fprintf(f, "%%d %%d %%d %%llu:%%016llx %%llu:%%016llx\\n", poc, address, type, n[0], x[0], n[1], x[1]); }
+    on = false;
+  }
+  ~DrSums() { done(); if (f) { fclose(f); } }
+};
+inline DrSums &dr_sums() { static DrSums s; return s; }
+inline bool dr_data_on(int which) { return dr_data_file(which) || dr_sums().f; }
 inline void dr_word(int which, unsigned w)
 {
+  DrSums &s = dr_sums();
+  if (s.f) { s.n[which]++; s.x[which] = (s.x[which] * 1000003ull) ^ w; }
   FILE *f = dr_data_file(which);
   if (!f) { return; }
   for (int i = 0; i < 4; i++) { putc_unlocked((w >> (8 * i)) & 255, f); }
 }
+inline void dr_segment(int poc, int address, int type)
+{
+  DrSums &s = dr_sums();
+  s.done();
+  for (int i = 0; i < 2; i++) { dr_word(i, ~0u); dr_word(i, poc); dr_word(i, address); dr_word(i, type); }
+  s.on = true;
+  s.poc = poc; s.address = address; s.type = type;
+  s.n[0] = s.n[1] = 0;
+  s.x[0] = s.x[1] = 7;
+}
 inline void dr_data_ep(int type, int n, int v)   // bypass bins, the first the highest; what lies between substreams is left out
 {
-  if (!dr_data_file(0)) { return; }
+  if (!dr_data_on(0)) { return; }
   if (type == STATS__CABAC_PCM_CODE_BITS) { dr_word(0, (4u << 28) | unsigned(v)); return; }
   if (type == STATS__CABAC_PCM_ALIGN_BITS || type == STATS__BYTE_ALIGNMENT_BITS || type == STATS__TRAILING_BITS || type < STATS__CABAC_INITIALISATION) { return; }
   for (int i = n - 1; i >= 0; i--) { dr_word(0, (3u << 28) | ((unsigned(v) >> i) & 1)); }
@@ -165,7 +204,7 @@ static void dr_picture(TComPic *pic, int state)
     ('source/Lib/TLibDecoder/TDecCu.cpp', '#include "TDecCu.h"\n', INCLUDE),
     ('source/Lib/TLibDecoder/TDecEntropy.cpp', '#include "TDecEntropy.h"\n', INCLUDE),
     ('source/Lib/TLibDecoder/TDecSlice.cpp', '  m_pcEntropyDecoder->resetEntropy      (pcSlice);\n',
-     '  for (int i = 0; i < 2; i++) { dr_word(i, ~0u); dr_word(i, pcPic->getPOC()); dr_word(i, startCtuRsAddr); dr_word(i, pcSlice->getSliceType()); }\n'),
+     '  dr_segment(pcPic->getPOC(), startCtuRsAddr, pcSlice->getSliceType());\n'),
     ('source/Lib/TLibDecoder/TDecSlice.cpp', '    m_pcCuDecoder->decodeCtu     ( pCtu, isLastCtuOfSliceSegment );\n',
      '''    if (pcSlice->getSPS()->getUseSAO())
     {
@@ -185,7 +224,7 @@ static void dr_picture(TComPic *pic, int state)
     ('source/Lib/TLibDecoder/TDecSbac.cpp',
      '''#if ENVIRONMENT_VARIABLE_DEBUG_AND_TEST
   printSBACCoeffData(uiPosLastX,''',
-     '''  if (dr_data_file(1))
+     '''  if (dr_data_on(1))
   {
     unsigned n = 0, l = 0;
     while ((1u << l) < uiWidth) { l++; }
@@ -197,20 +236,21 @@ static void dr_picture(TComPic *pic, int state)
   }
 '''),
     ('source/Lib/TLibDecoder/TDecEntropy.cpp', '    // transform_unit begin\n    UInt cbf[MAX_NUM_COMPONENT]={0,0,0};\n',
-     '''    if (dr_data_file(1))
+     '''    if (dr_data_on(1))
     {
       dr_word(1, (8u << 28) | (uiLog2TrafoSize << 16) | (pcCU->isIntra(uiAbsPartIdx) ? unsigned(pcCU->getIntraDir(CHANNEL_TYPE_LUMA, uiAbsPartIdx)) : 0));
       dr_word(1, (pcCU->getCUPelX() + g_auiRasterToPelX[g_auiZscanToRaster[uiAbsPartIdx]]) | ((pcCU->getCUPelY() + g_auiRasterToPelY[g_auiZscanToRaster[uiAbsPartIdx]]) << 16));
     }
 '''),
     ('source/Lib/TLibDecoder/TDecCu.cpp', '  isLastCtuOfSliceSegment = xDecodeSliceEnd( pcCU, uiAbsPartIdx );\n',
-     '''  if (dr_data_file(1))
+     '''  if (dr_data_on(1))
   {
     const bool intra = pcCU->isIntra(uiAbsPartIdx);
     unsigned l = 0;
     while ((1u << l) < pcCU->getWidth(uiAbsPartIdx)) { l++; }
     dr_word(1, (7u << 28) | (l << 24) | (unsigned(intra) << 23) | (unsigned(pcCU->getPartitionSize(uiAbsPartIdx)) << 20)
-      | (unsigned(pcCU->getCUTransquantBypass(uiAbsPartIdx)) << 19) | (unsigned(pcCU->getIPCMFlag(uiAbsPartIdx)) << 18) | (unsigned(pcCU->getQP(uiAbsPartIdx)) & 255));
+      | (unsigned(pcCU->getCUTransquantBypass(uiAbsPartIdx)) << 19) | (unsigned(pcCU->getIPCMFlag(uiAbsPartIdx)) << 18) | (unsigned(pcCU->getQP(uiAbsPartIdx)) & 255)
+      | (intra ? 0u : unsigned(pcCU->isSkipped(uiAbsPartIdx)) << 17));
     dr_word(1, (pcCU->getCUPelX() + g_auiRasterToPelX[g_auiZscanToRaster[uiAbsPartIdx]]) | ((pcCU->getCUPelY() + g_auiRasterToPelY[g_auiZscanToRaster[uiAbsPartIdx]]) << 16));
     if (intra)
     {
@@ -235,6 +275,27 @@ static void dr_picture(TComPic *pic, int state)
       {
         dr_word(1, w);
         dr_word(1, c == DM_CHROMA_IDX ? w & 255 : c);
+      }
+    }
+    for (int k = 0; !intra && k < (pcCU->getPartitionSize(uiAbsPartIdx) == SIZE_2Nx2N ? 1 : pcCU->getPartitionSize(uiAbsPartIdx) == SIZE_NxN ? 4 : 2); k++)
+    {
+      Int pw = 0, ph = 0;
+      UInt at = 0;
+      TComDataCU *sub = m_ppcCU[uiDepth];
+      sub->copySubCU(pcCU, uiAbsPartIdx);
+      sub->getPartIndexAndSize(k, at, pw, ph);
+      at += uiAbsPartIdx;
+      const unsigned dir = pcCU->getInterDir(at);
+      dr_word(1, (9u << 28) | unsigned(pw) | (unsigned(ph) << 8) | (unsigned(pcCU->getMergeFlag(at)) << 16) | ((pcCU->getMergeFlag(at) ? unsigned(pcCU->getMergeIndex(at)) : 0u) << 17) | (dir << 20));
+      dr_word(1, (pcCU->getCUPelX() + g_auiRasterToPelX[g_auiZscanToRaster[at]]) | ((pcCU->getCUPelY() + g_auiRasterToPelY[g_auiZscanToRaster[at]]) << 16));
+      for (int x = 0; x < 2; x++)
+      {
+        if (!((dir >> x) & 1)) { continue; }
+        const TComCUMvField *m = pcCU->getCUMvField(RefPicList(x));
+        if (!pcCU->getMergeFlag(at)) { dr_word(1, unsigned(m->getMvd(at).getHor() & 65535)); dr_word(1, unsigned(m->getMvd(at).getVer() & 65535)); }
+        dr_word(1, unsigned(m->getRefIdx(at)) | ((pcCU->getMergeFlag(at) ? 0u : unsigned(pcCU->getMVPIdx(RefPicList(x), at))) << 8));
+        dr_word(1, unsigned(m->getMv(at).getHor() & 65535));
+        dr_word(1, unsigned(m->getMv(at).getVer() & 65535));
       }
     }
   }

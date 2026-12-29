@@ -206,7 +206,9 @@ def scan_order(log2, idx):
 SCAN = {(l, i): scan_order(l, i) for l in range(4) for i in range(3)}
 
 # the element classes of HM's trace ("# N NAME" at its head)
-CLASS = {'cu_transquant_bypass_flag': 5, 'split_cu_flag': 10, 'part_mode': 11, 'prev_intra_luma_pred_flag': 13, 'mpm_idx': 13,
+CLASS = {'cu_skip_flag': 6, 'merge_flag': 7, 'merge_idx': 8, 'mvp_flag': 9, 'pred_mode_flag': 12, 'inter_pred_idc': 14,
+         'ref_idx': 15, 'abs_mvd_greater0_flag': 16, 'abs_mvd_greater1_flag': 16, 'rqt_root_cbf': 19,
+         'cu_transquant_bypass_flag': 5, 'split_cu_flag': 10, 'part_mode': 11, 'prev_intra_luma_pred_flag': 13, 'mpm_idx': 13,
          'rem_intra_luma_pred_mode': 13, 'intra_chroma_pred_mode': 13, 'split_transform_flag': 18, 'cu_qp_delta_abs': 20,
          'cu_qp_delta_sign_flag': 20, 'cbf_chroma': 22, 'cbf_luma': 22, 'transform_skip_flag_luma': 24,
          'transform_skip_flag_chroma': 24, 'last_sig_coeff_x_prefix': 25, 'last_sig_coeff_y_prefix': 25,
@@ -437,6 +439,15 @@ def egk(v, k):   # 9.3.3.3
     return out + [(v >> i) & 1 for i in range(k - 1, -1, -1)]
 
 
+def mvd_bins(v):   # mvd_coding( ), 7.3.8.9
+    a = [abs(x) for x in v]
+    out = [int(x > 0) for x in a] + [int(x > 1) for x in a if x > 0]
+    for x, y in zip(a, v):
+        out += egk(x - 2, 1) if x > 1 else []
+        out += [int(y < 0)] if x else []
+    return out
+
+
 def qp_delta_bins(v):   # 9.3.3.10
     return tr(min(v, 5), 5) + (egk(v - 5, 0) if v >= 5 else [])
 
@@ -483,12 +494,23 @@ class Picture:
         self.ct_depth = [0] * (m4[0] * m4[1])   # by blocks of 4x4
         self.mode_y = [1] * (m4[0] * m4[1])
         self.is_pcm = [0] * (m4[0] * m4[1])
+        self.is_inter = [0] * (m4[0] * m4[1])   # CuPredMode MODE_INTER or MODE_SKIP
+        self.is_skip = [0] * (m4[0] * m4[1])
+        self.slices = {}   # of each P or B slice, by its SliceAddrRs, what the syntax of its data asks
         self.seen = set()   # what the data had, for the choice of a suite's streams
         self.sao_ctb = [None] * n   # {cIdx: (SaoTypeIdx, sao_band_position or SaoEoClass, SaoOffsetVal[ 1..4 ])} of a CTB read
         self.qp_y = [0] * (m4[0] * m4[1])
 
     def begin_slice(self, address, header):
-        """the slice whose SliceAddrRs is `address` has this header: what its pictures want of it"""
+        """the slice whose SliceAddrRs is `address` has this header: what its data and its picture want of it"""
+        kind = header.get('slice_type')
+        if kind != I:
+            init = header.get('cabac_init_flag')
+            self.slices[address] = dict(
+                kind=kind, init=(2 if init else 1) if kind == P else (1 if init else 2),   # (9-7)
+                merge=5 - header.get('five_minus_max_num_merge_cand'), zero=header.get('mvd_l1_zero_flag'),
+                refs=[header.get('num_ref_idx_l%d_active_minus1' % x, self.pps.get('num_ref_idx_l%d_default_active_minus1' % x)) + 1
+                      if x == 0 or kind == B else 0 for x in (0, 1)])
 
     def saw(self, *what):
         self.seen.add(what)
@@ -554,10 +576,11 @@ class Picture:
 
     # -- 7.3.8.1 ------------------------------------------------------------
     def segment(self, coder, address, slice_addr, dependent, slice_qp, sao_y, sao_c, stop=None):
-        """slice_segment_data( ) of an I slice's segment. stop: the address in the tile scan behind its last CTU, for a
-        Writer. Gives that address; the segment's words are coder.words and coder.values, the ends of its substreams self.ends."""
+        """slice_segment_data( ) of a segment, of an I slice if begin_slice said nothing else of it. stop: the address in the
+        tile scan behind its last CTU, for a Writer. Gives that address; the segment's words are coder.words and coder.values, the ends of its substreams self.ends."""
         c = self.c = coder
-        self.address, self.addr, self.slice_qp, self.sao_on, self.init_type = address, slice_addr, slice_qp, (sao_y, sao_c), 0
+        self.slice = self.slices.get(slice_addr) or dict(kind=I, init=0)
+        self.address, self.addr, self.slice_qp, self.sao_on, self.init_type = address, slice_addr, slice_qp, (sao_y, sao_c), self.slice['init']
         ts = self.rs_to_ts[address]
         first, self.ends, self.done, self.closed = True, [], 0, False   # done: the CTUs read, each with what ends it
         while True:
@@ -740,10 +763,21 @@ class Picture:
     def unit(self, x0, y0, log2, depth):
         c, size = self.c, 1 << log2
         self.bypass = self.bin('cu_transquant_bypass_flag') if self.pps.get('transquant_bypass_enabled_flag') else 0
+        skip, self.intra = 0, 1
+        if self.slice['kind'] != I:
+            inc = sum(bool(self.available(x0, y0, xn, yn) and self.is_skip[(yn >> 2) * self.w4 + (xn >> 2)])
+                      for xn, yn in ((x0 - 1, y0), (x0, y0 - 1)))   # 9.3.4.2.2
+            skip = self.bin('cu_skip_flag', inc)
+            self.saw('skip', skip, inc, self.available(x0, y0, x0 - 1, y0), self.available(x0, y0, x0, y0 - 1))
+            self.intra = 0 if skip else self.bin('pred_mode_flag')
+        self.fill(self.is_skip, x0, y0, size, skip)
+        self.fill(self.is_inter, x0, y0, size, 1 - self.intra)
+        self.fill(self.ct_depth, x0, y0, size, depth)
+        if not self.intra:
+            return self.inter_unit(x0, y0, log2, depth, skip)
         part = 0   # PART_2Nx2N; PART_NxN is 3 (Table 7-10)
         if log2 == self.min_cb and not self.bin('part_mode'):   # Table 9-45: "1", "0"
             part = 3
-        self.fill(self.ct_depth, x0, y0, size, depth)
         pcm = 0
         if not part and self.pcm and self.pcm_min <= log2 <= self.pcm_max:
             pcm = c.terminate(int(c.rng.random() < c.odds.get('pcm_flag', 0.2)) if isinstance(c, Writer) else None, 'pcm')
@@ -796,6 +830,112 @@ class Picture:
         c.values += [(7 << 28) | (log2 << 24) | (1 << 23) | (part << 20) | (self.bypass << 19) | (pcm << 18) | (qp & 255),
                     x0 | (y0 << 16)] + sums
 
+    # -- the rest of 7.3.8.5 for CuPredMode MODE_INTER and MODE_SKIP, and 7.3.8.6 ------------
+    def inter_unit(self, x0, y0, log2, depth, skip):
+        c, size, part = self.c, 1 << log2, 0
+        if not skip:   # Table 9-45
+            if not self.bin('part_mode', 0):
+                part = 1 if self.bin('part_mode', 1) else 2
+                if log2 == self.min_cb:
+                    if log2 > 3 and part == 2 and not self.bin('part_mode', 2):
+                        part = 3
+                elif self.sps.get('amp_enabled_flag') and not self.bin('part_mode', 3):
+                    part = 2 * part + 2 + self.by('part_mode')
+            self.saw('part', part, log2 == self.min_cb, log2)
+        self.part, self.max_depth, self.split_first = part, self.sps.get('max_transform_hierarchy_depth_inter'), False
+        self.fill(self.is_pcm, x0, y0, size, 0)
+        self.fill(self.mode_y, x0, y0, size, 1)   # (8.4.2: candIntraPredModeX is INTRA_DC beside it)
+        half, less = size // 2, size // 4
+        at = {0: [(0, 0, size, size)], 1: [(0, 0, size, half), (0, half, size, half)], 2: [(0, 0, half, size), (half, 0, half, size)],
+              3: [(x, y, half, half) for y in (0, half) for x in (0, half)],
+              4: [(0, 0, size, less), (0, less, size, size - less)], 5: [(0, 0, size, size - less), (0, size - less, size, less)],
+              6: [(0, 0, less, size), (less, 0, size - less, size)], 7: [(0, 0, size - less, size), (size - less, 0, less, size)]}[part]
+        words = []
+        for k, (x, y, w, h) in enumerate(at):
+            words += self.prediction_unit(x0, y0, size, x0 + x, y0 + y, w, h, k, skip, depth)
+        self.unit_qp(x0, y0, size)
+        tree = not skip and (1 if part == 0 and self.merged else self.bin('rqt_root_cbf'))
+        self.saw('root', part == 0 and self.merged, tree)
+        if tree:
+            self.cu = x0, y0, size
+            self.transform_tree(x0, y0, x0, y0, log2, 0, 0, 1, 1)
+        qp = self.qp_y[(y0 >> 2) * self.w4 + (x0 >> 2)]
+        self.saw('inter qp', skip, bool(tree), self.pps.get('cu_qp_delta_enabled_flag') and self.qp_coded and self.qp_delta != 0)
+        self.prev_qp = qp
+        c.values += [(7 << 28) | (log2 << 24) | (part << 20) | (self.bypass << 19) | (skip << 17) | (qp & 255), x0 | (y0 << 16)] + words
+
+    def prediction_unit(self, xc, yc, size, x, y, w, h, k, skip, depth):
+        s = self.slice
+        merge = 1 if skip else self.bin('merge_flag')
+        idx, uses, mvd, refs, mvp = 0, 0, [(0, 0), (0, 0)], [-1, -1], [0, 0]
+        if merge:
+            if s['merge'] > 1 and self.bin('merge_idx'):   # TR
+                idx = 1
+                while idx < s['merge'] - 1 and self.by('merge_idx'):
+                    idx += 1
+        else:
+            uses = 1   # predFlagL0 in bit 0, predFlagL1 in bit 1
+            if s['kind'] == B:   # Table 9-47
+                if w + h != 12 and self.bin('inter_pred_idc', depth):
+                    uses = 3
+                else:
+                    uses = 1 + self.bin('inter_pred_idc', 4)
+            for i in (0, 1):
+                if not uses >> i & 1:
+                    continue
+                refs[i] = 0
+                while refs[i] < s['refs'][i] - 1:   # TR
+                    if not (self.bin('ref_idx', refs[i]) if refs[i] < 2 else self.by('ref_idx')):
+                        break
+                    refs[i] += 1
+                if not (i == 1 and s['zero'] and uses == 3):
+                    mvd[i] = self.mvd()
+                mvp[i] = self.bin('mvp_flag')
+        self.merged = merge
+        self.saw('prediction', w, h, merge, idx, uses)
+        self.saw('lists', s['kind'], *(min(n, 4) for n in s['refs']))
+        for i, v in enumerate(refs):
+            self.saw('ref index', i, min(v, 4), v == s['refs'][i] - 1, bool(s['zero'] and uses == 3))
+        said = self.motion(xc, yc, size, x, y, w, h, k, merge, idx, uses, mvd, refs, mvp)   # 8.5.3.2: ( refIdxLX, mvLX ) for X 0 and 1
+        uses = sum((r >= 0) << i for i, (r, _) in enumerate(said))
+        word = lambda v: [v[0] & 0xFFFF, v[1] & 0xFFFF]
+        out = [(9 << 28) | w | (h << 8) | (merge << 16) | (idx << 17) | (uses << 20), x | (y << 16)]
+        for i, (r, mv) in enumerate(said):
+            if r >= 0:
+                out += ([] if merge else word(mvd[i])) + [r | (mvp[i] << 8)] + word(mv)
+        return out
+
+    def mvd(self):   # 7.3.8.9, 7.4.9.9
+        if isinstance(self.c, Writer):
+            self.c.plan(mvd_bins(self.draw_mvd()))
+        more = [self.bin('abs_mvd_greater0_flag') for _ in range(2)]
+        two = [self.bin('abs_mvd_greater1_flag') if g else 0 for g in more]
+        out = []
+        for g, t in zip(more, two):
+            v = g
+            if t:   # EG1
+                k, v = 1, 2
+                while self.by('abs_mvd_minus2'):
+                    v += 1 << k
+                    k += 1
+                    if k > 31:
+                        raise Bad('abs_mvd_minus2')
+                v += self.by('abs_mvd_minus2', k)
+            if g and self.by('mvd_sign_flag'):
+                v = -v
+            if not -32768 <= v <= 32767:
+                raise Bad('MvdLX %d' % v)
+            out.append(v)
+        self.saw('mvd', *((v > 0) - (v < 0) for v in out))
+        for i, v in enumerate(out):
+            self.saw('mvd size', i, len(bin(abs(v))) - 2, v in (-32768, 32767))
+        return tuple(out)
+
+    def draw_mvd(self):
+        r = self.c.rng
+        far = r.choice((0, 1, 4, 16, 40, 40, 200))
+        return tuple(r.choice((-32768, 32767, 20000)) if far == 200 and r.random() < 0.3 else r.randint(-far, far) for _ in range(2))
+
     def luma_mode(self, x, y, flag, k):   # 8.4.2
         cand = []
         for xn, yn in ((x - 1, y), (x, y - 1)):
@@ -845,10 +985,13 @@ class Picture:
     # -- 7.3.8.8 ------------------------------------------------------------
     def transform_tree(self, x0, y0, xb, yb, log2, depth, blk, cb, cr):
         """cb, cr: cbf_cb and cbf_cr at ( xBase, yBase ), one deeper in the tree than this one"""
-        if self.min_tb < log2 <= self.max_tb and depth < self.max_depth and not (self.split_first and depth == 0):
+        whole = not self.intra and self.max_depth == 0 and self.part != 0 and depth == 0   # interSplitFlag, 7.4.9.8
+        if not self.intra:
+            self.saw('inter tree', whole, log2, depth, self.max_depth)
+        if self.min_tb < log2 <= self.max_tb and depth < self.max_depth and not (self.split_first and depth == 0) and not whole:
             split = self.bin('split_transform_flag', 5 - log2)
         else:
-            split = int(log2 > self.max_tb or (self.split_first and depth == 0))   # (interSplitFlag: no I slice)
+            split = int(log2 > self.max_tb or (self.split_first and depth == 0) or whole)
             self.saw('no split_transform_flag', log2, log2 > self.max_tb, log2 > self.min_tb, depth < self.max_depth, depth == 0)
         if log2 > 2:
             cb = self.bin('cbf_chroma', depth) if cb else 0
@@ -859,11 +1002,14 @@ class Picture:
             for k, (x, y) in enumerate(((x0, y0), (x0 + half, y0), (x0, y0 + half), (x0 + half, y0 + half))):
                 self.transform_tree(x, y, x0, y0, log2 - 1, depth + 1, k, cb, cr)
         else:
-            self.transform_unit(x0, y0, xb, yb, log2, self.bin('cbf_luma', int(depth == 0)), blk, cb, cr)
+            luma = 1
+            if self.intra or depth or cb or cr:
+                luma = self.bin('cbf_luma', int(depth == 0))
+            self.transform_unit(x0, y0, xb, yb, log2, luma, blk, cb, cr)
 
     # -- 7.3.8.10 -----------------------------------------------------------
     def transform_unit(self, x0, y0, xb, yb, log2, luma, blk, cb, cr):
-        self.c.values += [(8 << 28) | (log2 << 16) | self.mode_y[(y0 >> 2) * self.w4 + (x0 >> 2)], x0 | (y0 << 16)]
+        self.c.values += [(8 << 28) | (log2 << 16) | (self.mode_y[(y0 >> 2) * self.w4 + (x0 >> 2)] if self.intra else 0), x0 | (y0 << 16)]
         self.saw('unit', log2, luma, cb, cr, blk == 3, self.pps.get('cu_qp_delta_enabled_flag') and self.qp_coded)
         if not (luma or cb or cr):   # (of a luma block of 4x4 the chroma of all four: cbfDepthC, xC, yC)
             return
@@ -928,7 +1074,7 @@ class Picture:
                 n = (v >> 1) - 1
                 last[i] = (1 << n) * (2 + (v & 1)) + self.by('last_sig_coeff_suffix', n)
         scan = 0   # 7.4.9.11
-        if log2 == 2 or (log2 == 3 and not chroma):
+        if self.intra and (log2 == 2 or (log2 == 3 and not chroma)):
             mode = self.mode_c if chroma else self.mode_y[(y0 >> 2) * self.w4 + (x0 >> 2)]
             scan = 2 if 6 <= mode <= 14 else 1 if 22 <= mode <= 30 else 0
         if scan == 2:
@@ -1290,14 +1436,15 @@ def draw_deblocking(x, s, name):
             s.se('%s_%s_offset_div2' % (name, what), x.choice((0, 6, -6, x.randint(-6, 6))))
 
 
-def draw_sets(r, small=False, wide=False, x=None):
+def draw_sets(r, small=False, wide=False, x=None, m=None):
     """a VPS, an SPS and a PPS of a small picture, with whatever the I slices of Main 10 may have. x: where the draws come from
-    of what only the pictures depend on; without it there is none of that"""
+    of what only the pictures depend on; m: of what P and B slices have; without it there is none of that"""
     vps, sps, pps = Set(), Set(), Set()
     vps.u(4, 'id', 0), vps.u(2, 'base_layer', 3), vps.u(6, 'layers', 0), vps.u(3, 'sub_layers', 0), vps.u(1, 'nesting', 1)
     vps.u(16, 'reserved', 0xFFFF)
     ptl(vps)
-    vps.u(1, 'ordering', 1), vps.ue('dpb', 0), vps.ue('reorder', 0), vps.ue('latency', 0)
+    held = 5 if m else 0   # pictures beside the current one
+    vps.u(1, 'ordering', 1), vps.ue('dpb', held), vps.ue('reorder', held), vps.ue('latency', 0)
     vps.u(6, 'max_layer_id', 0), vps.ue('layer_sets', 0), vps.u(1, 'timing', 0), vps.u(1, 'extension', 0)
     both = r.random() < 0.12   # wavefronts within tiles that have a tile to their left: hardly ever drawn otherwise
     ctb = 4 if both else r.choice((4, 4, 5, 5, 6, 6, 6))
@@ -1318,15 +1465,16 @@ def draw_sets(r, small=False, wide=False, x=None):
     sps.ue('sps_seq_parameter_set_id', 0), sps.ue('chroma_format_idc', 1)
     sps.ue('pic_width_in_luma_samples', w), sps.ue('pic_height_in_luma_samples', h), sps.u(1, 'conformance_window_flag', 0)
     sps.ue('bit_depth_luma_minus8', depth[0] - 8), sps.ue('bit_depth_chroma_minus8', depth[1] - 8)
-    sps.ue('log2_max_pic_order_cnt_lsb_minus4', 0), sps.u(1, 'ordering', 1), sps.ue('dpb', 0), sps.ue('reorder', 0), sps.ue('latency', 0)
+    sps.ue('log2_max_pic_order_cnt_lsb_minus4', 4 if m else 0), sps.u(1, 'ordering', 1)
+    sps.ue('dpb', held), sps.ue('reorder', held), sps.ue('latency', 0)
     sps.ue('log2_min_luma_coding_block_size_minus3', min_cb - 3), sps.ue('log2_diff_max_min_luma_coding_block_size', ctb - min_cb)
     sps.ue('log2_min_luma_transform_block_size_minus2', min_tb - 2)
     sps.ue('log2_diff_max_min_luma_transform_block_size', max_tb - min_tb)
-    sps.ue('max_transform_hierarchy_depth_inter', 0), sps.ue('max_transform_hierarchy_depth_intra', r.randint(0, ctb - min_tb))
+    sps.ue('max_transform_hierarchy_depth_inter', m.randint(0, ctb - min_tb) if m else 0), sps.ue('max_transform_hierarchy_depth_intra', r.randint(0, ctb - min_tb))
     if sps.u(1, 'scaling_list_enabled_flag', int(bool(x) and x.random() < 0.5)):
         if sps.u(1, 'sps_scaling_list_data_present_flag', int(x.random() < 0.6)):
             draw_lists(x, sps)
-    sps.u(1, 'amp_enabled_flag', 0)
+    sps.u(1, 'amp_enabled_flag', m.getrandbits(1) if m else 0)
     sps.u(1, 'sample_adaptive_offset_enabled_flag', int(r.random() < 0.6))
     if sps.u(1, 'pcm_enabled_flag', int(r.random() < 0.4)):
         sps.u(4, 'pcm_sample_bit_depth_luma_minus1', r.randint(0, depth[0] - 1))
@@ -1335,22 +1483,28 @@ def draw_sets(r, small=False, wide=False, x=None):
         high = r.randint(low, min(ctb, 5))
         sps.ue('log2_min_pcm_luma_coding_block_size_minus3', low - 3), sps.ue('log2_diff_max_min_pcm_luma_coding_block_size', high - low)
         sps.u(1, 'pcm_loop_filter_disabled_flag', r.getrandbits(1))
-    sps.ue('num_short_term_ref_pic_sets', 0), sps.u(1, 'long_term_ref_pics_present_flag', 0)
-    sps.u(1, 'sps_temporal_mvp_enabled_flag', 0), sps.u(1, 'strong_intra_smoothing_enabled_flag', r.getrandbits(1))
+    sps.ue('num_short_term_ref_pic_sets', 0)
+    if sps.u(1, 'long_term_ref_pics_present_flag', int(bool(m) and m.random() < 0.4)):
+        sps.ue('num_long_term_ref_pics_sps', 0)
+    sps.u(1, 'sps_temporal_mvp_enabled_flag', int(bool(m) and m.random() < 0.8)), sps.u(1, 'strong_intra_smoothing_enabled_flag', r.getrandbits(1))
     sps.u(1, 'vui_parameters_present_flag', 0), sps.u(1, 'sps_extension_present_flag', 0)
 
     wc, hc = -(-w >> ctb), -(-h >> ctb)
     pps.ue('pps_pic_parameter_set_id', 0), pps.ue('pps_seq_parameter_set_id', 0)
     pps.u(1, 'dependent_slice_segments_enabled_flag', int(r.random() < 0.5)), pps.u(1, 'output_flag_present_flag', 0)
     pps.u(3, 'num_extra_slice_header_bits', 0), pps.u(1, 'sign_data_hiding_enabled_flag', int(r.random() < 0.6))
-    pps.u(1, 'cabac_init_present_flag', 0), pps.ue('l0', 0), pps.ue('l1', 0)
+    pps.u(1, 'cabac_init_present_flag', m.getrandbits(1) if m else 0)
+    for n in ('num_ref_idx_l0_default_active_minus1', 'num_ref_idx_l1_default_active_minus1'):
+        pps.ue(n, m.randint(0, 3) if m else 0)
     bd = 6 * (depth[0] - 8)
     pps.se('init_qp_minus26', r.choice((0, r.randint(-(26 + bd), 25)))), pps.u(1, 'constrained_intra_pred_flag', r.getrandbits(1))
     pps.u(1, 'transform_skip_enabled_flag', r.getrandbits(1))
     if pps.u(1, 'cu_qp_delta_enabled_flag', int(r.random() < 0.6)):
         pps.ue('diff_cu_qp_delta_depth', r.randint(0, ctb - min_cb))
     pps.se('pps_cb_qp_offset', r.randint(-12, 12)), pps.se('pps_cr_qp_offset', r.randint(-12, 12))
-    pps.u(1, 'pps_slice_chroma_qp_offsets_present_flag', int(bool(x) and x.random() < 0.5)), pps.u(2, 'weighted', 0)
+    pps.u(1, 'pps_slice_chroma_qp_offsets_present_flag', int(bool(x) and x.random() < 0.5))
+    for n in ('weighted_pred_flag', 'weighted_bipred_flag'):
+        pps.u(1, n, int(bool(m) and m.random() < 0.35))
     pps.u(1, 'transquant_bypass_enabled_flag', int(r.random() < 0.4))
     tiles = int(both or (wc * hc > 1 and r.random() < 0.4))
     pps.u(1, 'tiles_enabled_flag', tiles), pps.u(1, 'entropy_coding_sync_enabled_flag', int(both or r.random() < 0.35))
@@ -1371,7 +1525,8 @@ def draw_sets(r, small=False, wide=False, x=None):
         draw_deblocking(x, pps, 'pps')
     if pps.u(1, 'pps_scaling_list_data_present_flag', int(bool(x) and x.random() < 0.4)):
         draw_lists(x, pps)
-    pps.u(1, 'lists_modification_present_flag', 0), pps.ue('log2_parallel_merge_level_minus2', 0)
+    pps.u(1, 'lists_modification_present_flag', m.getrandbits(1) if m else 0)
+    pps.ue('log2_parallel_merge_level_minus2', m.choice((0, 0, 0, m.randint(0, ctb - 2))) if m else 0)
     pps.u(1, 'slice_segment_header_extension_present_flag', 0), pps.u(1, 'pps_extension_present_flag', 0)
     return vps, sps, pps
 
@@ -1462,23 +1617,37 @@ def drawn_stream(r, tables, small, full, make=None, x=None):
     o.update(FULL[full][1] if full else {})
     o.update(CALM if x and x.random() < 0.7 else {})
     units = [b'\x40\x01' + vps.trailing(), b'\x42\x01' + sps.trailing(), b'\x44\x01' + pps.trailing()]
-    begin = draw_segments(r, pic)
+    more, out = coded_picture(r, x, tables, pic, sps, pps, o)
+    units += more
+    return b''.join(b'\0\0\0\1' + u[:2] + prevented(u[2:]) for u in units), out, pic, sps, pps
+
+
+def coded_picture(r, x, tables, pic, sps, pps, o, inter=None):
+    """(the NAL units of a picture, what random_stream says of its segments). o: the odds of its bins. inter: what the headers of
+    its slices have if it is no IDR picture (h265_inter_ref.py)"""
+    units, begin = [], draw_segments(r, pic)
     out, bits, own = [], 0, None
     while (1 << bits) < pic.wc * pic.hc:
         bits += 1
     for (ts, dependent), nxt in zip(begin, begin[1:] + [(len(pic.ts_to_rs), 0)]):
         address = pic.ts_to_rs[ts]
         sh = Set()
-        sh.u(1, 'first_slice_segment_in_pic_flag', int(ts == 0)), sh.u(1, 'no_output_of_prior_pics_flag', 0)
+        sh.u(1, 'first_slice_segment_in_pic_flag', int(ts == 0))
+        if not inter:
+            sh.u(1, 'no_output_of_prior_pics_flag', 0)
         sh.ue('slice_pic_parameter_set_id', 0)
         if ts:
             if pps.get('dependent_slice_segments_enabled_flag'):
                 sh.u(1, 'dependent_slice_segment_flag', int(dependent))
             sh.u(bits, 'slice_segment_address', address)
         if not dependent:
-            sh.ue('slice_type', I)
+            sh.ue('slice_type', inter.slice_type() if inter else I)
+            if inter:
+                inter.pictures(sh)
             sao = [sh.u(1, n, int(r.random() < 0.7)) if sps.get('sample_adaptive_offset_enabled_flag') else 0
                    for n in ('slice_sao_luma_flag', 'slice_sao_chroma_flag')]
+            if inter:
+                inter.prediction(sh)
             base = 26 + pps.get('init_qp_minus26')
             qp = base + sh.se('slice_qp_delta', r.choice((0, r.randint(-pic.qp_bd - base, 51 - base))))
             if pps.get('pps_slice_chroma_qp_offsets_present_flag'):
@@ -1492,7 +1661,10 @@ def drawn_stream(r, tables, small, full, make=None, x=None):
             if pps.get('pps_loop_filter_across_slices_enabled_flag') and (sao[0] or sao[1] or not off):
                 sh.u(1, 'slice_loop_filter_across_slices_enabled_flag', r.getrandbits(1))
             own = address, qp, sao
-            pic.begin_slice(address, sh)
+            if inter:
+                inter.begin(address, sh)
+            else:
+                pic.begin_slice(address, sh)
         c = Writer(tables, r, o)
         pic.segment(c, address, own[0], dependent, own[1], own[2][0], own[2][1], stop=nxt[0])
         data = c.data()
@@ -1506,9 +1678,9 @@ def drawn_stream(r, tables, small, full, make=None, x=None):
                 for v in sizes:
                     sh.u(n, 'entry_point_offset_minus1', v - 1)
         head = sh.trailing()
-        units.append(b'\x26\x01' + head + data)
+        units.append((b'\x02\x01' if inter else b'\x26\x01') + head + data)
         out.append((address, c, own[1], own[2], own[0], int(dependent), data))
-    return b''.join(b'\0\0\0\1' + u[:2] + prevented(u[2:]) for u in units), out, pic, sps, pps
+    return units, out
 
 
 def random_one(seed, small=False, full=None):

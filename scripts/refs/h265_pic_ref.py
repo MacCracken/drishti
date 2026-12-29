@@ -324,6 +324,7 @@ class Decoded(data.Picture):
         return self.zs_of[at]
 
     def begin_slice(self, address, h):
+        super().begin_slice(address, h)
         g, p = h.get, self.pps.get
         off = g('slice_deblocking_filter_disabled_flag', p('pps_deblocking_filter_disabled_flag'))
         self.heads[address] = dict(
@@ -354,21 +355,29 @@ class Decoded(data.Picture):
         self.blocks = {}
         super().transform_unit(x0, y0, xb, yb, log2, luma, blk, cb, cr)
         self.cus[-1][3].append((x0, y0, log2))
-        self.intra_block(x0, y0, log2, 0, self.mode_y[(y0 >> 2) * self.w4 + (x0 >> 2)])
+        self.block_made(x0, y0, log2, 0, self.mode_y[(y0 >> 2) * self.w4 + (x0 >> 2)])
         if log2 > 2 or blk == 3:
             if log2 == 2:
                 x0, y0, log2 = xb, yb, 3
             for c in (1, 2):
-                self.intra_block(x0 // 2, y0 // 2, log2 - 1, c, self.mode_c)
+                self.block_made(x0 // 2, y0 // 2, log2 - 1, c, self.intra and self.mode_c)
+
+    def block_made(self, xt, yt, log2, c_idx, mode):   # (h265_inter_ref.py has the blocks of inter coding units)
+        self.intra_block(xt, yt, log2, c_idx, mode)
 
     # -- 8.4.4.1, for a block that is not split -------------------------------
     def intra_block(self, xt, yt, log2, c_idx, mode):
         n, k, depth = 1 << log2, int(c_idx > 0), self.depth[c_idx > 0]
         s, p = self.s[c_idx], {}
         xy, yy = xt << k, yt << k
+        constrained = self.pps.get('constrained_intra_pred_flag')
         for x, y in [(-1, y) for y in range(-1, 2 * n)] + [(x, -1) for x in range(2 * n)]:   # 8.4.4.2.1
             xn, yn = xt + x, yt + y
-            p[x, y] = s[yn][xn] if self.available(xy, yy, xn << k, yn << k) else None   # (CuPredMode is MODE_INTRA everywhere)
+            p[x, y] = s[yn][xn] if self.available(xy, yy, xn << k, yn << k) and not (
+                constrained and self.is_inter[(yn << k >> 2) * self.w4 + (xn << k >> 2)]) else None
+        if constrained:   # what is left out, and what is there although the block's unit is beside an inter one
+            kept = [bool(p[a]) or p[a] == 0 for a in p]
+            self.show('apart', log2, k, all(kept), any(kept), any(self.is_inter))
         there = [p[a] is not None for a in ((-1, 2 * n - 1), (-1, n), (-1, 0), (-1, -1), (0, -1), (n, -1), (2 * n - 1, -1))]
         self.show('neighbours', log2, k, tuple(there))
         p = substituted(p, n, depth)
@@ -376,7 +385,11 @@ class Decoded(data.Picture):
         if c_idx == 0:
             p, did = filtered(p, n, mode, c_idx, self.sps.get('strong_intra_smoothing_enabled_flag'), depth)
         self.show('intra', log2, k, mode, did)
-        pred = predicted(self.t, p, n, mode, c_idx, depth)
+        self.constructed(xt, yt, log2, c_idx, predicted(self.t, p, n, mode, c_idx, depth))
+
+    def constructed(self, xt, yt, log2, c_idx, pred):   # 8.6.2 and 8.6.7: the residual samples added to the predicted ones
+        n, k, depth, s = 1 << log2, int(c_idx > 0), self.depth[c_idx > 0], self.s[c_idx]
+        xy, yy = xt << k, yt << k
         res = None
         if c_idx in self.blocks:
             skip, level = self.blocks[c_idx]
@@ -385,7 +398,8 @@ class Decoded(data.Picture):
                 qp = clip3(-6 * (depth - 8), 57, qp + self.heads[self.addr]['qp'][c_idx])
                 qp = qp if qp < 30 else qp - 6 if qp > 43 else self.t.qpc[qp]
             qp += 6 * (depth - 8)
-            res = residual(self.t, level, n, qp, depth, self.factors and self.factors[log2 - 2, c_idx], skip, self.bypass, n == 4 and c_idx == 0)
+            res = residual(self.t, level, n, qp, depth, self.factors and self.factors[log2 - 2, c_idx + 3 * (not self.intra)], skip, self.bypass,
+                           self.intra and n == 4 and c_idx == 0)
             self.show('residual', log2, k, skip, self.bypass, 'dc' if set(level) == {(0, 0)} else 'more')
             self.show('qP', c_idx, qp)
         for y in range(n):   # 8.6.7
@@ -427,27 +441,35 @@ class Decoded(data.Picture):
                     if tiles or slices:
                         self.show('border', hor, tiles, slices, edge, self.heads[self.slice_at(xn, yn)]['off'])
                 flags = set()   # edgeFlags, for each four samples along the edges: where on the edge they begin
-                for x, y, log2t in tus or [(x0, y0, log2)]:   # (the edges of prediction blocks are edges of transform blocks here)
+                for x, y, log2t in tus or [(x0, y0, log2)]:
                     if (y == y0 if hor else x == x0) and not edge:
                         continue
                     for i in range(0, 1 << log2t, 4):
                         flags.add((x + i, y) if hor else (x, y + i))
-                for x, y in sorted(flags, key=lambda a: a[::-1] if hor else a):
-                    if (y if hor else x) % 8 == 0:   # (bS is 2: both sides are intra)
-                        self.luma_edge(x, y, hor, head)
-                        if (y if hor else x) % 16 == 0 and (x if hor else y) % 8 == 0:
+                for x, y in sorted(flags | self.prediction_edges(x0, y0, log2, hor), key=lambda a: a[::-1] if hor else a):
+                    if (y if hor else x) % 8 == 0:
+                        bs = self.strength(x, y, hor, (x, y) in flags)
+                        if bs:
+                            self.luma_edge(x, y, hor, head, bs)
+                        if bs == 2 and (y if hor else x) % 16 == 0:   # (four samples of luma, two of chroma)
                             for c in (1, 2):
                                 self.chroma_edge(x // 2, y // 2, hor, c, head)
+
+    def prediction_edges(self, x0, y0, log2, hor):   # 8.7.2.3: PartMode is PART_2Nx2N, or an edge is a transform block's as well
+        return set()
+
+    def strength(self, x, y, hor, transform):   # 8.7.2.4: where every coding unit is intra
+        return 2
 
     def edge_qp(self, x, y, hor):
         xp, yp = (x, y - 1) if hor else (x - 1, y)
         return (self.qp_y[(y >> 2) * self.w4 + (x >> 2)] + self.qp_y[(yp >> 2) * self.w4 + (xp >> 2)] + 1) >> 1
 
-    def luma_edge(self, x, y, hor, head):
+    def luma_edge(self, x, y, hor, head, bs):
         s, depth = self.s[0], self.depth[0]
         qp = self.edge_qp(x, y, hor)   # (8-347)
         beta = self.t.beta[clip3(0, 51, qp + (head['beta'] << 1))] << (depth - 8)
-        tc = self.t.tc[clip3(0, 53, qp + 2 * (2 - 1) + (head['tc'] << 1))] << (depth - 8)
+        tc = self.t.tc[clip3(0, 53, qp + 2 * (bs - 1) + (head['tc'] << 1))] << (depth - 8)
         at = (lambda i, k: (y + i, x + k)) if hor else (lambda i, k: (y + k, x + i))
 
         def get(i, k):
@@ -477,7 +499,7 @@ class Decoded(data.Picture):
         at = (lambda i, k: (y + i, x + k)) if hor else (lambda i, k: (y + k, x + i))
         yy, xx = at(-1, 0)
         keep = self.unfiltered(2 * xx, 2 * yy), self.unfiltered(2 * x, 2 * y)
-        for k in range(4):
+        for k in range(2):
             p1, p0, q0, q1 = (s[a][b] for a, b in (at(i, k) for i in (-2, -1, 0, 1)))
             d = clip3(-tc, tc, (((q0 - p0) << 2) + p1 - q1 + 4) >> 3)
             self.show('chroma line', hor, sign(d), abs(d) == tc, bool(keep[0]), bool(keep[1]))
