@@ -40,7 +40,7 @@ item. These rules exist so no arc does that again.
 | **0.8.x** | **AV1** | decode + encode → 100% — **closed** | replaces dav1d + rav1e | 0.8.0–0.8.11, then 0.8.12 (the P(-1) pass, the user's decision) |
 | **0.9.x** | **H.264/AVC** | decode + encode → openh264 parity (progressive 8-bit 4:2:0, Constrained Baseline / Main / High) — **closed** | replaces openh264 | 0.9.0–0.9.7, then 0.9.8 (the P(-1) pass, the user's decision) |
 | **0.10.x** | **H.265/HEVC** | decode → 100% (Main and Main 10) — **closed** | replaces libde265 (encode out of charter) | 0.10.0–0.10.7, the last the P(-1) pass |
-| **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | — |
+| **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | planned: 0.11.0–0.11.10, the last the P(-1) pass |
 | **0.12.x** | **Audit** | cross-family security + correctness | find → adversarially verify → harden | — |
 | **0.13.x** | **Freeze + docs** | API freeze, benchmarks, consumer | no behavior change | — |
 | **1.0.0** | **Close-out** | clean cut, all criteria green | — | one |
@@ -376,24 +376,45 @@ hardening, so that all of it is hardened, and the hardening before speed, so tha
 
 ## 0.11.x — VP8/VP9 → 100% (decode + encode; replaces libvpx)
 
-Baseline (0.7.0): the boolean coder (decode + encode) + frame headers.
-Batched per § *How releases are cut*.
+Baseline (0.7.0): the boolean coder (decode + encode), VP8's frame tag, VP9's uncompressed header. Batched per § *How releases
+are cut*. **Planned and agreed with the user 2026-12-29.**
 
-- **VP8 keyframe decode — MILESTONE** — header partition (mode/prob
-  decode), token/residual decode, dequant, inverse WHT/DCT, intra
-  prediction, loop filter: first pixels (RFC 6386 §§10-15).
-- **VP8 inter** — MV decode (§17), motion compensation (§18),
-  golden/altref reference state.
-- **VP9 keyframe decode** — superblock partition trees, tree probs,
-  transforms (VP9 spec §§8-9).
-- **VP9 inter + loop filter**.
-- **conformance** — libvpx test-vector sweep, fuzz hardening.
-- **ENCODE lane** — VP8 keyframe encoder first (RFC 6386's reference
-  code makes VP8 the natural encode entry), growing from the 0.7.0
-  bool-encoder + frame-tag-writer seeds; gate = own-decoder round-trip,
-  then libvpx cross-decode.
-- **VP8/VP9 100%** = decode conformance-clean + encode round-trip-clean
-  → close 0.11.x.
+**Scope, the user's decision (2026-12-29).** Decode: all of both formats: VP8's four versions; VP9's profiles 0 to 3 (8, 10 and
+12 bits; 4:2:0, 4:2:2, 4:4:0, 4:4:4), references of another size, layered streams. Encode: VP8, and VP9's profile 0 (8 bits,
+4:2:0); the other profiles go to [after v1.0](after-v1.md).
+
+**What "complete" means here, so it cannot drift.**
+- DECODE: each of libvpx's own 376 test streams (62 of VP8, 1,932 pictures; 314 of VP9, 4,876 pictures) gives the MD5 published
+  for every one of its pictures. All of them are in scope: there is no known-gap list at the end. So do vpxenc's streams of
+  every setting, wherever libvpx and ffmpeg agree; the 33 invalid streams end in an error or in pictures, never in a crash.
+- ENCODE: libvpx and ffmpeg decode what drishti emits to drishti's reconstruction, at every size, and it hits a target bitrate.
+  How good it has to be against vpxenc is set with the user at 0.11.8, when it can be measured.
+- Both decoders are fuzzed, fault-injected and memory-bounded; `docs/api.md` covers them, `docs/benchmarks.md` measures them.
+
+**The references.** RFC 6386 is VP8's standard (code as specification); the "VP9 Bitstream & Decoding Process Specification" v0.7
+(2017-02-22) is VP9's. Both, and the streams (35 MB, each held to the sum in libvpx's `test/test-data.sha1`), are in the
+gitignored `build/`. The judges, probed 2026-12-29, not estimated:
+- **libvpx 1.17.0** (`vpxdec`): all 376. Built here by a script in the gitignored `ref/` as well (the user's decision; nothing of
+  it is in the repository): with a trace of every bool it reads, a known answer for each step of the parse; and without
+  SIMD, the yardstick for speed.
+- **ffmpeg's own decoders**, which share nothing with it: all 376.
+
+| Release | Outcome (the acceptance test) | Batched work |
+|---|---|---|
+| **0.11.0** | **VP8 decodes: 62 of 62 streams to the MD5 of every picture**, and every bool is the one libvpx reads. | **The gate first** (`make conformance-vp8`), suites and CI jobs of VP8's own (each codec by itself). Then all of RFC 6386: the frame header, segments, probabilities, modes and vectors, tokens with their partitions; the two transforms, prediction in versions 0 to 3, both loop filters, the golden and altref pictures; the streaming decoder (`vp8_decoder_*`). |
+| **0.11.1** | **Every VP9 header, and every bool of the tiles, read as libvpx reads them.** | Superframes, both headers, the probabilities with their adaptation (8.4), partitions, modes, vectors with their candidates, segments, coefficients. `make conformance-vp9`. |
+| **0.11.2** | **VP9's key and intra-only pictures are bit-exact**, in every profile. | The transforms of 4 to 32 and the lossless one, ten intra modes, the loop filter, tiles, 10 and 12 bits, the other chroma formats. |
+| **0.11.3** | **VP9 decodes: 314 of 314 streams to the MD5 of every picture.** | Prediction by one and two pictures, the four filters, references of another size, hidden and repeated pictures, layered streams; pictures wider than 16,384 samples (one stream is of 20,400). |
+| **0.11.4** | **Both decoders are hardened and fast enough to use.** The bar, the user's (2026-12-29): at most 1.5 times libvpx's CPU time without its SIMD. | Damaged and joined streams judged by both others, corpus fuzzers, allocation failures, the memory bound with a proof; vpxenc's streams of every setting; `make bench-vpx`. |
+| **0.11.5** | **drishti emits VP8 that others decode**: key frames and inter pictures, to its reconstruction. | The writers, the forward transforms, motion search, decisions by rate and distortion. |
+| **0.11.6** | **VP9 key frames that others decode.** | VP9's writers, forward transforms, partition search. |
+| **0.11.7** | **VP9 inter pictures that others decode.** | Motion search over its block sizes, prediction by two pictures, hidden altref pictures in superframes. |
+| **0.11.8** | **Both hit a target bitrate, and are measured against vpxenc.** | Rate control on `src/rc.cyr`; quality, and the bar for it, with the user. |
+| **0.11.9** | **The family closes**: round-trip clean over every geometry and setting, documented, benchmarked. | The matrix, encode fuzzing, `docs/api.md`, `docs/benchmarks.md`, what is left out in `after-v1.md`. |
+| **0.11.10** | **The P(-1) pass over both lines.** | As 0.8.12, 0.9.8 and 0.10.7 were. |
+
+**Why in this order.** Both decoders come before both encoders, so that players have them by the middle of the arc, and so that
+hardening and speed are done once for the two. VP8 comes first: it is the smaller, and VP9 stands on the same coder.
 
 ## 0.12.x — Audit phase (cross-family)
 

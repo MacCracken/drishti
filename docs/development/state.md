@@ -2644,8 +2644,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.11.x, VP8 and VP9** (roadmap § 0.11.x), whose list there is from before the arcs before it: its table of releases,
-> scope and judges is to be planned with the user first, as 0.9.x's and 0.10.x's were. H.265 closed at 0.10.7 with its P(-1)
+> **NOW: 0.11.0, VP8 decodes** (roadmap § 0.11.x, agreed with the user 2026-12-29: eleven releases, both decoders before both
+> encoders). Its streams, standards and a probe of what they use are in the gitignored `build/vpx-vectors/`, `build/vpx-spec/`
+> and `build/vpx-plan/`. H.265 closed at 0.10.7 with its P(-1)
 > pass; what the auditors and reviewers made, each finding with its probe and its verdict, is in the gitignored
 > `build/p1-0107/` (`audit/md`, `audit/work/<ID>`, `review/verdicts.md`, `review/work`). From 0.10.7: what the decoder does
 > where a stream is not whole is one set of rules, and to change one means to change its row
