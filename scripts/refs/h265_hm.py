@@ -355,10 +355,13 @@ def build():
         path = os.path.join(HM, name)
         if open(path, encoding='latin-1').read() != text:   # (left alone when it is so: nothing to build again)
             open(path, 'w', encoding='latin-1').write(text)
+    mark = os.path.join(HM, 'bin', 'made-by')
+    if os.path.exists(mark):   # (a build that breaks off leaves programs that nobody vouches for)
+        os.remove(mark)
     run(['cmake', '-S', HM, '-B', BUILD, '-DCMAKE_BUILD_TYPE=Release'], stdout=subprocess.DEVNULL)
     jobs = os.environ.get('HM_JOBS', str(max(1, (os.cpu_count() or 2) // 2)))
     run(['nice', 'make', '-C', BUILD, '-j' + jobs, 'TAppDecoder', 'TAppDecoderAnalyser'], stdout=subprocess.DEVNULL)
-    with open(os.path.join(HM, 'bin', 'made-by'), 'w') as f:
+    with open(mark, 'w') as f:
         f.write(recipe())
     print('h265_hm: built ' + ' and '.join(os.path.relpath(program(n), ROOT)
                                             for n in ('TAppDecoderStatic', 'TAppDecoderAnalyserStatic')))

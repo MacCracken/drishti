@@ -947,6 +947,21 @@ fn left_out(): i64 {
     pushes(0, 5);
     assert_eq(pushes(6, U_N), DR_OK, "nor is its second slice alone");
     assert_eq(all_out(), 2, "for the picture before it is over there");
+    # 7.4.2.2: of the BLA pictures BLA_W_LP alone may have RASL pictures. One behind another's was another picture
+    var bla = H265_NAL_BLA_W_LP;
+    while (bla <= H265_NAL_BLA_N_LP) {
+        store8(load64(U_At + (3 * 8)), bla << 1);
+        store8(load64(U_At + (4 * 8)), bla << 1);
+        h265_decoder_reset(D);
+        assert_eq(pushes(0, U_N), DR_OK, "a RASL picture behind a BLA picture is not decoded");
+        var lost = DR_OK;
+        if (bla > H265_NAL_BLA_W_LP) { lost = H265_ERR_PICTURE_LOST; }
+        assert_eq(h265_decoder_flush(D), lost, "and is one that is lost where there can be none");
+        drain();
+        bla = bla + 1;
+    }
+    store8(load64(U_At + (3 * 8)), H265_NAL_CRA_NUT << 1);
+    store8(load64(U_At + (4 * 8)), H265_NAL_CRA_NUT << 1);
     # tags
     h265_decoder_reset(D);
     assert_eq(h265_decoder_output_tag(D), 0, "no picture, no number");
@@ -1398,10 +1413,32 @@ fn test_units(): i64 {
         assert_eq(h265_decoder_err(D), DR_OK, "two pictures");
         e = h265_decoder_push_annexb(D, buf + ends + 4 - k, n2 + 7 - ends - 4 + k, &used);
         if (k == 3) { assert_eq(e, DR_OK, "a buffer that begins with 00 00 01"); }
-        else { assert_eq(e, DR_ERR_BAD_HEADER, "one that begins inside it"); }
+        else {
+            assert_eq(e, DR_ERR_BAD_HEADER, "one that begins inside it");
+            assert_eq(used, n2 - (ends + 4 - k), "of which the rest of that unit is used, and no more");
+            h265_decoder_reset(D);
+            h265_decoder_push_annexb(D, buf, ends, &used);
+            drain();
+            h265_decoder_push_annexb(D, buf + used, ends - used, &used);
+            drain();
+            e = h265_decoder_push_annexb(D, buf + ends + 4 - k, n2 - ends - 4 + k, &used);
+            assert_eq(e, DR_ERR_BAD_HEADER, "or one with no start code in it");
+            assert_eq(used, n2 - ends - 4 + k, "of which all is used");
+        }
         h265_decoder_reset(D);
         k = k + 1;
     }
+    # behind an end of sequence as well, where an IRAP picture that is cut so would be lost without a word
+    h265_decoder_push_annexb(D, buf, ends, &used);
+    drain();
+    h265_decoder_push_annexb(D, buf + used, ends - used, &used);
+    store64(u, 0x0148);
+    h265_decoder_push(D, u, 2);
+    drain();
+    e = h265_decoder_push_annexb(D, buf + ends + 2, n2 + 5 - ends, &used);
+    assert_eq(e, DR_ERR_BAD_HEADER, "or behind an end of sequence");
+    assert_eq(used, n2 - ends - 2, "...of which no more is used either");
+    h265_decoder_reset(D);
     begin();
     store64(u, 0x0100000001400000);   # 00 00 40 01, and a whole access unit delimiter
     store64(u + 8, 0x500146);

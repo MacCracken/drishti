@@ -313,7 +313,7 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 ## H.265/HEVC
 
 - **ITU-T Rec. H.265 (V11) (01/2026)** — authoritative; free of charge from https://www.itu.int/rec/T-REC-H.265, kept
-  in the gitignored `build/h265-spec/` as the PDF and its text (`scripts/refs/h265_hm.py` says how). Clause numbers
+  in the gitignored `build/h265-spec/` as the PDF and its text (`make h265-spec-text` makes and pins it). Clause numbers
   moved between editions (the picture hash SEI message is D.3.20 here, rangeTabLps Table 9-52): cite this one. Read so
   far: 7.3.1.2 / 7.4.2.2 (the unit's header), Annex B, 7.3.1.1 / 7.4.2.1, 7.4.2.4 (which sets a picture is under, the
   order of units), 7.3.2.1 to 7.3.2.3 with 7.4.3.1 to 7.4.3.3 (VPS, SPS, PPS, the range and screen content extensions),
@@ -361,8 +361,8 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   fields, which it writes to its file as frames, x265 in three clips of 64x64, whose
   streams say other pictures than it made.
   With SAO, wavefronts and no deblocking filter it waits for ever; those cases go without wavefronts. The CRCs it sends of
-  pictures (`--hash 2`, D.3.20) are wrong in chroma where the picture is not whole CTBs: HM, libde265 and drishti say so
-  alike. libde265 in its turn finds right checksums of 10-bit pictures wrong. (Hashes: Python's MD5 and a port of (D-24)
+  pictures (`--hash 2`, D.3.20) are wrong in chroma where the picture has more than one row of CTBs: HM, libde265 and
+  drishti say so alike. libde265 in its turn finds right checksums of 10-bit pictures wrong. (Hashes: Python's MD5 and a port of (D-24)
   and (D-25), `scripts/refs/h265_hash_ref.py`; HM finds the same 6,183 pictures of the suite right as drishti does.)
 
 ## VP8/VP9

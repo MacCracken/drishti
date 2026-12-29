@@ -126,17 +126,17 @@ suby = 0`, 4:4:4 is both 0.
 | `dr_frame_fill(f, p, v)` | every visible sample of plane `p` (not the border) |
 | `dr_frame_plane_depth(f, p)` | plane `p`'s bits a sample: H.265 may code chroma with another depth than luma, which is `dr_frame_bit_depth`'s |
 | `dr_frame_clone(f, &err)` | a copy of the visible samples in a new frame, the caller's for good |
-| `dr_frame_copy(g, f)` | `f`'s visible samples and depths into `g`, a frame you have, which takes no memory (0.10.7): a player makes as many as it holds pictures, once. `DR_ERR_BOUNDS`, and `g` as it was, when its size, planes or subsampling are others |
+| `dr_frame_copy(g, f)` | `f`'s visible samples and depths into `g`, a frame you have, which takes no memory (0.10.7): a player makes as many as it holds pictures, once. `DR_ERR_BOUNDS`, and `g` as it was, when its size, planes or subsampling are others: where sizes take turns, keep the frames of each for its return, for a new one is taken for good |
 
 Samples are stored as little-endian `u16`: `load16(dr_frame_plane_ptr(f, p) + ((y * stride) + x) * 2)`. A frame
 side past `DR_FRAME_MAX_DIM` (16384) is `DR_ERR_OVERSIZE`; a border past `DR_FRAME_MAX_BORDER` (256) is `DR_ERR_BOUNDS`.
 
-## What a file is (`src/drishti.cyr`)
+## What a file is (`src/drishti.cyr`, `src/nal.cyr`)
 
 | function | |
 |---|---|
 | `dr_sniff(buf, len)` | `DR_SNIFF_IVF` for an IVF file (its first four bytes), `DR_SNIFF_ANNEXB` for an Annex B byte stream, H.264's or H.265's (a start code after any number of zero bytes), else `DR_SNIFF_UNKNOWN`. It looks at the front of the buffer only: a start code says nothing about what follows it |
-| `dr_annexb_init(buf, len)`, `dr_annexb_next(scan, &unit, &size)`, `dr_annexb_err(scan)` | the NAL units of an Annex B byte stream, H.264's or H.265's: `DR_OK` and a unit inside `buf`, its header first, less the zeros behind it; `DR_ANNEXB_END` when there is no more; `DR_ERR_BAD_HEADER` for a buffer with something in it and no start code. What stands before the first start code is passed over |
+| `dr_annexb_init(buf, len)`, `dr_annexb_next(scan, &unit, &size)`, `dr_annexb_err(scan)` | the NAL units of an Annex B byte stream, H.264's or H.265's: `DR_OK` and a unit inside `buf`, its header first, less the zeros behind it, or of 0 bytes where two start codes have nothing between them (pass over that one, as the decoders do); `DR_ANNEXB_END` when there is no more; `DR_ERR_BAD_HEADER` for a buffer with something in it and no start code. What stands before the first start code is passed over |
 | `dr_rbsp_extract(buf, len, &rbsp, &rbsp_len)` | a unit's bytes behind its header (1 byte in H.264, 2 in H.265) without the emulation prevention, in a new buffer: what the parsers take |
 | `dr_sniff_fourcc(buf, len)` | an IVF file's codec, its bytes 8 to 11 as a little-endian number: `DR_FOURCC_AV01`, `DR_FOURCC_VP80`, `DR_FOURCC_VP90` or any other; 0 for no IVF file, or one of under 12 bytes. `DR_FOURCC_AV01` is what `dr_ivf_writer_init` takes for AV1 |
 
@@ -300,7 +300,7 @@ while (last != 0) { consume(last); last = h264_decoder_output(dec); }
 | function | |
 |---|---|
 | `h264_decoder_new()` | a streaming decoder, or 0 when memory runs out |
-| `h264_decoder_push_annexb(dec, buf, len, &used)` | the NAL units of an Annex B buffer in order, until one leaves a picture ready, one fails, or the buffer ends: `used` is how far it came, always a whole unit, and on an error (0.10.7) where to go on after a reset: behind the unit that failed, or, where a slice showed macroblocks of the picture before it to be missing, behind that picture. A buffer ends on a unit's end: a unit cut in two is two damaged ones. Of input that arrives in pieces push what stands before the last start code, and keep the rest ([the guide's `feed`](guides/getting-started.md#walkthrough-h264-that-arrives-in-pieces)) |
+| `h264_decoder_push_annexb(dec, buf, len, &used)` | the NAL units of an Annex B buffer in order, until one leaves a picture ready, one fails, or the buffer ends: `used` is how far it came, always a whole unit, and on an error (0.10.7) where to go on after a reset: behind the unit that failed, or, where a slice showed macroblocks of the picture before it to be missing, behind that picture. A buffer ends on a unit's end: a unit cut in two is two damaged ones, and a buffer that begins with the rest of one, or inside a start code, is an error behind a picture's slice (`DR_ERR_BAD_HEADER`, 0.10.7; until then that rest was passed over in silence). Two start codes with nothing between them are none. Of input that arrives in pieces push what stands before the last start code, and keep the rest ([the guide's `feed`](guides/getting-started.md#walkthrough-h264-that-arrives-in-pieces)) |
 | `h264_decoder_push(dec, nal, len)` | one NAL unit, its header byte first, no start code, emulation prevention bytes still in (an MP4 sample's units, their length fields taken off; its parameter sets pushed first the same way) |
 | `h264_decoder_output(dec)` | the next picture in output order, cropped, or 0. Valid until the next `h264_decoder_output`, push, flush or reset. Not to be written to: later pictures may be predicted from it |
 | `h264_decoder_output_poc(dec)` | its picture order count |
@@ -366,8 +366,9 @@ other bytes, a slice at macroblock 0 after a whole picture is taken for another 
 **Errors stay.** A unit that fails or is refused stops the decoder: every later push returns the same code. A flush then
 gives the pictures proven to come before the stop, by the stream's own `max_num_reorder_frames` and
 `max_dec_frame_buffering` (one that codes the second too small may lack a picture among them), and
-`h264_decoder_reset` begins again. A caller that never takes its
-pictures is stopped with `DR_ERR_OVERSIZE` when 64 are ready, or when those ready hold more than 835,584 macroblocks, the
+`h264_decoder_reset` begins again. With `h264_decoder_push`, go on with the next unit; but behind `H264_ERR_MISSING_MB` push
+the same slice once more, its parameter sets first: it is the next picture's first, and was not decoded. A caller that never
+takes its pictures is stopped with `DR_ERR_OVERSIZE` when 64 are ready, or when those ready hold more than 835,584 macroblocks, the
 most one push can leave (0.9.8): never one that takes them after each access unit. Memory settles with the picture size
 (the MEMORY paragraph of `src/h264_dec.cyr`). A hostile stream of a few hundred bytes may ask for the standard's largest
 pictures: set a limit where that matters.
@@ -463,9 +464,9 @@ while (last != 0) { consume(last); last = h265_decoder_output(dec); }
 | function | |
 |---|---|
 | `h265_decoder_new()` | a streaming decoder, or 0 when memory runs out |
-| `h265_decoder_push_annexb(dec, buf, len, &used)` | the NAL units of an Annex B buffer in order, until one leaves a picture ready, one fails, or the buffer ends: `used` is how far it came, and on an error where to go on ([below](#where-an-h265-stream-does-not-come-whole)). A buffer ends where a unit does, and the next begins with a start code: one that was cut within a unit, or within a start code, is an error. Of input that arrives in pieces push what stands before the last start code, and keep the rest, as [the guide's `feed`](guides/getting-started.md#walkthrough-h264-that-arrives-in-pieces) does |
+| `h265_decoder_push_annexb(dec, buf, len, &used)` | the NAL units of an Annex B buffer in order, until one leaves a picture ready, one fails, or the buffer ends: `used` is how far it came, and on an error where to go on ([below](#where-an-h265-stream-does-not-come-whole)). A buffer ends where a unit does, and the next begins with a start code: one that was cut within a unit, or within a start code, is an error, but not before a decode has begun (at the start, behind a flush): there what stands in front of the first start code is passed over, the first picture with it when its own was cut. Of input that arrives in pieces push what stands before the last start code, and keep the rest, as [the guide's `feed`](guides/getting-started.md#walkthrough-h264-that-arrives-in-pieces) does |
 | `h265_decoder_push(dec, nal, len)` | one NAL unit, its two header bytes first, no start code, emulation prevention bytes still in (an MP4 sample's units, their length fields taken off; the track's parameter sets first, the same way) |
-| `h265_decoder_output(dec)`, `h265_decoder_output_poc(dec)` | the next picture in output order (C.5.2), cropped, or 0, and its picture order count. Call it after each push until it gives 0. Its samples are 16 bits wide whatever their depth, which `dr_frame_plane_depth(pic, p)` gives for each plane: 8 to 10 bits, and chroma's may be another than luma's. Valid until the next `h265_decoder_output`, push, flush, resume or reset. Read it, do not write to it: later pictures may be predicted from its samples, which are not copied |
+| `h265_decoder_output(dec)`, `h265_decoder_output_poc(dec)` | the next picture in output order (C.5.2), cropped, or 0, and its picture order count. Call it after each push until it gives 0: a caller that leaves its pictures there is stopped, `DR_ERR_OVERSIZE`, when 64 are ready or those ready hold more samples than 17 of the largest (18 of one size), so to pause stop pushing. Its samples are 16 bits wide whatever their depth, which `dr_frame_plane_depth(pic, p)` gives for each plane: 8 to 10 bits, and chroma's may be another than luma's. Valid until the next `h265_decoder_output`, push, flush, resume or reset. Read it, do not write to it: later pictures may be predicted from its samples, which are not copied |
 | `h265_decoder_set_tag(dec, tag)`, `h265_decoder_output_tag(dec)` | a number of yours, a sample's time say, for each picture that begins from then on, and that of the picture `h265_decoder_output` gave last (0.10.7); 0 at first and behind a reset. Push a sample at a time, each under its tag: the pictures of one buffer have the same. Go by it and not by counting: a picture may be decoded and never come out, or never be decoded (leading pictures where a decode starts, `pic_output_flag` 0, `no_output_of_prior_pics_flag`, those that wait when an end of sequence comes before a CRA picture, a sub-layer not asked for) |
 | `h265_decoder_end_picture(dec)` | the picture pushed last is whole: it is finished at once and not when the next one begins, and the stream goes on (0.10.7) |
 | `h265_decoder_flush(dec)` | the stream ends here: the last picture is finished, and every one that waits is ready. What is pushed after it begins with an IRAP picture; the parameter sets stay. It returns the decoder's error, or what `h265_decoder_passed` says |
@@ -476,7 +477,7 @@ while (last != 0) { consume(last); last = h265_decoder_output(dec); }
 | `h265_decoder_time_scale(dec)`, `h265_decoder_tick(dec)` | the first over the second is the clock ticks a second the stream counts by, from its SPS or its VPS; both 0 when neither says. That is the pictures a second of as good as every stream; one may say that a picture lasts several ticks (`elemental_duration_in_tc_minus1`, `vui_num_ticks_poc_diff_one_minus1`), which is not read |
 | `h265_decoder_set_frame_size_limit(dec, samples)` | refuse a picture of more luma samples as coded, `DR_ERR_OVERSIZE`; 0, the default, for 142,606,336, the largest of any level that has a limit (7.2); a stream of level 8.5 may be larger, and wants a higher one. Whatever the limit, a picture of more than 16384 samples on a side (`DR_FRAME_MAX_DIM`) is `DR_ERR_OVERSIZE` at its SPS, though levels 6 and up allow more (A.4.1: 16,888 at 6 to 6.2, 25,328 at 6.3, 33,776 at 7 to 7.2). It bounds the decoder's memory: less than 245 bytes for each sample of it, 528 for each of a row, four times the longest NAL unit, and 2 MB, for a caller that takes its pictures after each push until there are none ([ADR 0002](adr/0002-decoder-memory-frame-arena-and-pool.md)); 1920x1088 is 523 MB at the very worst and 111 MB with a full buffer. Set it for streams you do not trust: a few KB may ask for the largest picture. It bounds the time as well: a picture costs by its samples, whatever its bytes: a skipped one of 1920x1088 is some 20 bytes and a thirtieth of a second, or, of units of 8x8 with SAO and weights, under 300 bytes and two to three times that; at the default limit 450 bytes take two seconds. A stream that asks for a picture buffer larger than any level's (855,638,016 luma samples, 2.57 GB) is refused so whatever the limit, and one whose pictures keep more than it asked for is `H265_ERR_BAD_SLICE` |
 | `h265_decoder_set_highest_tid(dec, tid)` | decode the temporal sub-layers 0 to `tid` alone (HighestTid), for fewer pictures at less work; 6, the default, for all. A stream has `h265_sps_max_sub_layers_minus1(s) + 1` of them, by its SPS. A lower choice holds from the next picture that begins (0.10.7), a higher one from the next sequence, at once before the first picture and behind a flush: in a stream of open GOPs, whose CRA pictures begin none, flush in front of an IRAP picture to go back up. A reset leaves it. `DR_ERR_BOUNDS` outside 0 to 6 |
-| `h265_decoder_set_check_hash(dec, on)`, `h265_decoder_output_checked(dec)`, `h265_decoder_hashes_checked(dec)` | on 1, hold every picture to the hash its encoder sent behind it, if it did (an MD5, a CRC or a checksum a component, D.3.20); 0, the default, does not look. A picture that is another is `H265_ERR_PICTURE_HASH` and does not come out: damage that nothing else in the stream shows. Whether the picture `h265_decoder_output` gave last was held to one: 0 when the stream has none of it, so ask before you rely on it. And how many were since the last reset, some of which may never come out. When an error comes before the last picture's hash, in a stream that had some, a flush leaves that picture out. Two different ones of a kind behind one picture are the same error: another picture was lost between them. A reset leaves the choice. x265 4.4 writes wrong CRCs (`--hash 2`) in chroma for pictures of more than one row of CTBs, and at times wrong hashes of every kind: for P and B pictures that are a single CTB (64x64 and smaller), and with scaling lists from a file. Decode a stream of its that gives `H265_ERR_PICTURE_HASH` again without the check before you call it damaged |
+| `h265_decoder_set_check_hash(dec, on)`, `h265_decoder_output_checked(dec)`, `h265_decoder_hashes_checked(dec)` | on 1, hold every picture to the hash its encoder sent behind it, if it did (an MD5, a CRC or a checksum a component, D.3.20); 0, the default, does not look. A picture that is another is `H265_ERR_PICTURE_HASH` and does not come out: damage that nothing else in the stream shows. Whether the picture `h265_decoder_output` gave last was held to one: 0 when the stream has none of it, so ask before you rely on it. And how many were since the last reset, some of which may never come out. When an error comes before the last picture's hash, in a stream that had some, a flush leaves that picture out. Two different ones of a kind behind one picture are the same error: another picture was lost between them. A reset leaves the choice. x265 4.4 writes wrong CRCs (`--hash 2`) in chroma for pictures of more than one row of CTBs, and at times wrong hashes of every kind: for P and B pictures one CTB wide (64 samples or fewer), and with scaling lists from a file. Decode a stream of its that gives `H265_ERR_PICTURE_HASH` again without the check before you call it damaged |
 | `h265_decoder_err(dec)`, `h265_decoder_refusal(dec)`, `h265_err_name(e)`, `h265_refusal_name(r)` | what stopped it, and for `DR_ERR_UNSUPPORTED` which feature |
 
 | of an SPS `s` | |
@@ -513,19 +514,23 @@ late; or at an access unit delimiter, an end of sequence or bitstream, or the fl
 its suffix SEI units with it, and then `h265_decoder_end_picture`: it is finished at once, and of a stream without reordering it
 comes out. (A hash that is pushed behind that call is `H265_ERR_PICTURE_HASH` when hashes are checked, a slice segment
 `H265_ERR_BAD_SLICE`.) Do not flush for this, as one may in H.264: here a flush ends the stream, its references are gone, and every
-picture behind it is passed over up to an IRAP picture, which only the next flush says (`H265_ERR_NO_IRAP`).
+picture behind it is passed over up to an IRAP picture: `h265_decoder_passed` and the next flush say so (`H265_ERR_NO_IRAP`)
+until that one comes, and nothing does from then on.
 
-**To seek**, flush and drop what that gives; push again the VPS, SPS and PPS units that stand last before the picture in the
-stream, for those the decoder has are the ones that came last, which may be another part's; then push the units from an IRAP
-picture on. What finds them: `dr_annexb_init`, `dr_annexb_next` and `h265_nal_hdr_parse(nal, len, &type, &layer, &tid)`;
+**To seek**, call `h265_decoder_resume`: the pictures are forgotten, and an error if one had stopped the decoder. (A flush does
+not do for it: a picture that has begun and has slices to come is incomplete there, `H265_ERR_MISSING_CTB`, and that stays, as
+any error from before does.) Push again the VPS, SPS and PPS units that stand last before the picture in the stream, for those
+the decoder has are the ones that came last, which may be another part's; then push the units from an IRAP picture on. What
+finds them: `dr_annexb_init`, `dr_annexb_next` and `h265_nal_hdr_parse(nal, len, &type, &layer, &tid)`;
 `H265_NAL_VPS_NUT`, `H265_NAL_SPS_NUT`, `H265_NAL_PPS_NUT`; `h265_nal_is_irap(type)` with layer 0, and the highest bit of a slice
 segment's third byte for a picture's first.
 
 ### Where an H.265 stream does not come whole
 
 What comes out, what says that something is missing, and whether the decoder goes on (0.10.7). *Said* is what `h265_decoder_passed`
-gives from then on and the next flush returns, once: it stops nothing. An error comes from the push, and stays. Whatever comes
-out is right, but in the rows in *italics*, where only the hashes tell (`h265_decoder_set_check_hash`).
+gives from then on and the next flush returns, once: it stops nothing. An error comes from the push, or from the flush when it is
+the last picture's, and stays. Whatever comes out is right, but in the rows in *italics*, where only the hashes tell
+(`h265_decoder_set_check_hash`): ask for them where runs of pictures may be lost.
 
 | the stream | what comes | said, or the error |
 |---|---|---|
@@ -541,12 +546,13 @@ out is right, but in the rows in *italics*, where only the hashes tell (`h265_de
 | at any other picture, if only its clock or its level differs: it is another stream's | what was before | error: `H265_ERR_SPS_CHANGED` |
 | **Two streams joined** at an IRAP picture, no end of sequence between | all of the first, then the second as where a decode begins | said, if RASL pictures were left out: `H265_ERR_PICTURE_LOST` |
 | *joined at a CRA picture under the same SPS, ahead of all that was shown, and pictures of the order counts it needs are there* | *everything, the RASL pictures made of the other stream's* | *nothing* |
+| *joined at one whose RADL pictures are not ahead of all that was shown, though it is; or that has the order count of a picture kept and never shown* | *everything, but the two streams' pictures in one order, by their counts; or what was before, when two have the same* | *nothing; or error: `H265_ERR_BAD_SLICE`* |
 | **A picture is lost** that no other refers to | the others | nothing: no stream shows it |
 | that a leading (RASL) picture refers to, one of its own kind too | the others, without that CRA picture's RASL pictures from there on | said: `H265_ERR_PICTURE_LOST` |
 | that a later picture might have referred to (its reference picture set has it), and does not | the others | said: `H265_ERR_PICTURE_LOST` |
-| that a later picture refers to | those before that one | error: `H265_ERR_MISSING_REF` |
-| *an IDR picture directly behind a picture of the same order count is lost, or as many pictures as an order count goes round (16 under 4 bits)* | *the others, those that refer to one that is gone made of the one that is there* | *nothing* |
-| *a parameter set that was sent again under its number, with another content, is lost* | *the others, read by the old one* | *nothing, or what its slices then do not make sense as: `H265_ERR_BAD_DATA`, `H265_ERR_MISSING_CTB`* |
+| that a later picture refers to | those before that one | error: `H265_ERR_MISSING_REF`; behind an IDR picture that is lost also `H265_ERR_BAD_SLICE`, when the next one's order count is still in the buffer |
+| *an IDR or BLA picture is lost with so many others that those behind find pictures of the order counts they refer to in the sequence before: in closed groups of one length about as many as a group has, from almost any place but a group's start; or an IDR picture alone, directly behind a picture of the same order count; or, in any stream, as many pictures as an order count goes round (16 under 4 bits)* | *the others, those that refer to one that is gone made of the one that is there, and not always in order* | *nothing, or an error later* |
+| *a parameter set that was sent again under its number, with another content, is lost* | *the others, read by the old one* | *nothing, or what its slices then do not make sense as: `H265_ERR_BAD_DATA` or `H265_ERR_BAD_SLICE` mostly* |
 | a slice segment of a picture | those before that one | error: `H265_ERR_MISSING_CTB`, or the header's |
 | a parameter set inside a sequence, under a number that is not there | what was before | error: `H265_ERR_MISSING_PS` |
 | **The highest sub-layer** is lowered | from the next picture on none above it | nothing |
@@ -557,11 +563,16 @@ out is right, but in the rows in *italics*, where only the hashes tell (`h265_de
 that the stream shows is missing. A flush returns the error again and adds the whole pictures that still waited for their turn,
 in order: before them, or between them, pictures that the stop lost may be missing, and who wants the unbroken beginning alone
 takes what is ready and does not flush. So a stream that is cut short gives every picture it has whole. Nothing is concealed: a
-picture that is sent twice, or that has the order count of one still in the buffer, is `H265_ERR_BAD_SLICE`.
+picture that has the order count of one still in the buffer is `H265_ERR_BAD_SLICE` (a RASL picture is left out, with those
+behind it, and said: `H265_ERR_PICTURE_LOST`). So is most of what is sent twice. But an IDR or BLA picture begins a sequence
+again and comes out twice, and so does a picture that no other refers to once it has left the buffer: nothing is said. (A CRA
+picture does so too, without its RASL pictures, if it has any, which is said.)
 
 **To go on behind an error**: flush, and take what comes; `h265_decoder_resume`; then push from `used` on, which is behind the unit
-that failed, or behind the picture that a later unit showed to be damaged (so it may be 0). The decoder begins at the next IRAP
-picture, with the parameter sets it has.
+that failed, or behind the picture that a later unit showed to be damaged (so it may be 0). With `h265_decoder_push` go on with
+the next unit, but behind `H265_ERR_MISSING_CTB` and `H265_ERR_PICTURE_HASH` push the same one once more: it may be the next
+picture's first, an IRAP picture's say, which showed this of the one before it and was not read; any other is passed over then.
+The decoder begins at the next IRAP picture, with the parameter sets it has.
 
 ## Where the contracts live
 

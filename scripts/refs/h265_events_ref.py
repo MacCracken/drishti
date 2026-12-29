@@ -113,12 +113,21 @@ c s0 0-12 14-18 = 0-12 17-18 = LOST
 i s0 0-13 15-18 = 0-13 = MISSING_REF
 i s0 0-13 15-17 = 0-13 = LOST
 c s0 5-13 15-17 = 8-13 = LOST
+i s0 0-1 10-18 = 0 9-11 4 13-18 = 
 c s0 5-10 k11 12-18 = 8 10-18 = LOST
 i s0 5-10 k11 12-18 = 5-8 10-18 = LOST
 c s0 0-4 y15 5-18 = 0-4 = MISSING_PS
 c s0 0-4 y15 5-13 u s0 14-18 = 0-1 17-18 = MISSING_PS
 c s0 0 2-4 f u 5-18 = 0 8-18 = MISSING_REF
 c s0 0 2-4 u 5-18 = 8-18 = MISSING_REF
+# a picture that is sent twice
+c s0 0-5 5-18 = 0-4 8 8-18 = LOST
+d s0 0-5 5-18 = 0-4 8 5-18 = 
+i s0 0-5 5-18 = 0-4 8 5-18 = 
+t s0 0-5 5-18 = 0-4 8 = BAD_SLICE
+c s0 0-6 6-18 = 0-4 6 8-18 = LOST
+d s0 0-6 6-18 = 0-4 6 8 = BAD_SLICE
+c s0 0-3 3-18 = 0-2 4 = BAD_SLICE
 # the sub-layers
 {icdt} h0 s0 0-18 = 0 2 4 6 8 10 12-13 15 17-18 = 
 c s0 0-4 h0 5-18 = 0-4 6 8 10 12-13 15 17-18 = 

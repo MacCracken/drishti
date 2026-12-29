@@ -219,6 +219,7 @@ def version_check(at):
             ('README.md', '## Status — ' + now, '## News', "README.md's status heading"),
             ('README.md', ' × `src/h265_*.cyr`', '0 × `src/h265_*.cyr`', 'src/h265_*.cyr'),
             ('cyrius.cyml', '"src/ivf.cyr",', '', "state.md's Source heading"),
+            ('docs/development/state.md', '| `src/ivf.cyr`', '| `src/fvi.cyr`', "state.md's Source table"),
             ('src/drishti.cyr', 'fn drishti_version(', 'fn drishti_edition(', 'could not read'),
             ('.github/workflows/ci.yml', pinned, 'cyrius/main/scripts', 'takes the toolchain from elsewhere'),
             ('.github/workflows/release.yml', pinned, 'cyrius/6.7.24/scripts', 'takes the toolchain from elsewhere'),
@@ -271,6 +272,9 @@ def each_codec_by_itself(at):
     expect(len(parts) == 1 and parts[0].split(', ') == ['checks'] + list(t.GROUPS), 'the jobs of CI: %s' % parts)
     expect('run: make "test-$PART"\n' in ci and "if: matrix.part != 'checks'" in ci, 'CI does not run a part of its own')
     expect('run: make programs\n' in ci and 'run: make lint fmt-check vet\n' in ci, 'CI does not compile the programs, or lint')
+    steps = re.split(r'(?m)^      - (?=name|uses)', ci)[1:]   # a step whose part there is not is skipped, and the job green
+    odd = [x.split('\n')[0] for x in steps if re.search(r'(?m)^        if: ', x) and not re.search(r"(?m)^        if: matrix\.part (==|!=) 'checks'$", x)]
+    expect(not odd, 'steps of no part of CI: %s' % odd)
     tree = Tree(at, 'scripts/test-codec.py')
     for f in ('av1_a.tcyr', 'av1_b.tcyr', 'av1_c.fcyr', 'h264.tcyr', 'odd.tcyr'):
         tree.write('tests/' + f, '')
@@ -288,6 +292,20 @@ def each_codec_by_itself(at):
 
 
 # ---------------------------------------------------------------- a reference that is not there
+@case
+def programs_compile(at):
+    """make programs, which nothing else of CI does: red when a program, a bench or the gate's traced build does not compile, and
+    it says which."""
+    t = Tree(at, 'Makefile')
+    for f in ('programs/a.cyr', 'programs/h265-conformance.cyr', 'tests/b.bcyr'):
+        t.write(f, '')
+    t.stub('cyrius', 'case "$*" in *"$BREAK"*) echo no; exit 1;; esac\n')
+    make = ('make', 'programs', 'CYRIUS=cyrius')
+    t.green(*make, env={'BREAK': 'nothing'})
+    for f in ('programs/a.cyr', 'tests/b.bcyr', '-D H265_TRACE_BINS programs/h265-conformance.cyr'):
+        t.red('programs: %s does not build' % f, *make, env={'BREAK': f})
+
+
 @case
 def oom_reference(at):
     """oom-sweep.sh: the fault-free decode must equal every line of an md5 file that says something (TIDY-7)."""
@@ -1007,9 +1025,16 @@ def gate_h265_driver(at):
     gate = ('python3', '-I', 'scripts/conformance-h265.py')
     env = {'H265_CONF_SECTIONS': 'data', 'H265_CONF_ONLY': '^v$'}
     compiler()
+    t.red('h265_hm.py build', *gate, env=env)   # (an HM of before there was a mark)
     t.write('ref/hm/bin/made-by', 'the lines of another h265_hm.py\n')
     t.red('h265_hm.py build', *gate, env=env)
     t.write('ref/hm/bin/made-by', load('refs/h265_hm.py').recipe())
+    hm = load('refs/h265_hm.py')   # (and the mark is of all that is put into HM)
+    for part in ('COMMIT', 'OPEN', 'PRINTS', 'BLOCKS'):
+        whole, was = hm.recipe(), getattr(hm, part)
+        setattr(hm, part, was[:-1])
+        expect(hm.recipe() != whole, 'another %s, and the same mark' % part)
+        setattr(hm, part, was)
     expect('1 matched, 0 REGRESSED' in t.green(*gate, env=env), 'the sound run')
     for what, args, says in (('a driver that fails', dict(code=1), 'ended with exit 1'),
                              ('a segment that does not parse', dict(errors=1), 'errors=1'),
@@ -1466,6 +1491,17 @@ def gate_h265_kept(at):
                 expect(g.hm_pictures(stream, path)[0][0][0] == n, 'the pictures of the HM before')
         kept = [x.rsplit('.', 1)[-1] for x in os.listdir(g.HM_KEPT) if '.' in x[1:]]
         expect(kept.count('sums') == 4 and len(kept) == 8, 'two streams read by two HMs, kept as: %s' % sorted(os.listdir(g.HM_KEPT)))
+        # the gate's own hand in the file: one that writes otherwise is not given what this one kept
+        t = Tree(os.path.join(at, 'other'), 'scripts/conformance-h265.py')
+        t.edit('scripts/conformance-h265.py', "' % (poc, others, state", "' % (poc + 1, others, state")
+        spec = importlib.util.spec_from_file_location('other_gate', t.path('scripts/conformance-h265.py'))
+        o = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(o)
+        o.HM_KEPT, o.HM = g.HM_KEPT, g.HM
+        expect(o.hm_pictures(b'x', path)[0][0][0] == 7, 'another writer is given what the one before kept')
+        expect(g.hm_pictures(b'x', path)[0][0][0] == 6, 'and the first what the other did')
+        ref.hm_pictures = lambda hm, path: [(9, 0, state, ['a']) for state in range(3)]   # and the port that reads HM's lines
+        expect(g.hm_pictures(b'x', path)[0][0][0] == 9, 'another reader is given what the one before kept')
     finally:
         ref.hm_pictures = was
 

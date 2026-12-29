@@ -4,7 +4,7 @@ Code to start from, all of it run by a gate, so none of it is kept here a second
 
 | what | where | run by |
 |---|---|---|
-| a program that links the bundle as a consumer does, codes a picture or two of AV1 and H.264 and decodes them again | [`programs/smoke.cyr`](../../programs/smoke.cyr) | `make build` |
+| a program that links the bundle as a consumer does, codes a picture or two of AV1 and H.264 and decodes them again, and decodes two pictures of H.265 | [`programs/smoke.cyr`](../../programs/smoke.cyr) | `make build` |
 | the loops of [`docs/api.md`](../api.md), which decode and encode each family, and the walkthroughs of [the guide](../guides/getting-started.md): a file's codec and size, H.264 input in pieces | [`tests/docs.tcyr`](../../tests/docs.tcyr) | `cyrius test tests/docs.tcyr` |
 
 Five programs do a whole job on files, at fixed paths under the directory they are run in (`build/`); the comment at the

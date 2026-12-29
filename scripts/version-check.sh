@@ -54,6 +54,13 @@ if ! grep -qF "## Source ($MODULES \`[lib]\` modules" docs/development/state.md;
     fail=1
 fi
 
+# and the rows of that list stand in the manifest's order, as it says
+listed() { sed -n "s/$1/\\1/p" "$2"; }
+if [ "$(listed '^| `src\/\([a-z0-9_]*\)\.cyr`.*' docs/development/state.md)" != "$(listed '^ *"src\/\([a-z0-9_]*\)\.cyr".*' cyrius.cyml)" ]; then
+    echo "  FAIL: docs/development/state.md's Source table is not in the order of cyrius.cyml's modules"
+    fail=1
+fi
+
 # drishti_version() in src/drishti.cyr packs MAJOR*1000000 + MINOR*1000 + PATCH,
 # each component 0..999 — keep it in lockstep with the VERSION file. (Widened at
 # 0.8.0: the old MAJOR*10000 + MINOR*100 + PATCH overflowed once PATCH hit 100.)

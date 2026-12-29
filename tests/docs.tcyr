@@ -78,6 +78,7 @@ fn stream_size(buf, len, out_w, out_h, out_err): i64 {
     var nal = 0; var nal_len = 0; var ref_idc = 0; var type = 0;
     var rc = dr_annexb_next(scan, &nal, &nal_len);
     while (rc == DR_OK) {
+        if (nal_len == 0) { rc = dr_annexb_next(scan, &nal, &nal_len); continue; }   # two start codes, no unit between
         rc = h264_nal_hdr_parse(nal, nal_len, &ref_idc, &type);
         if ((rc == DR_OK) && (type == H264_NAL_SPS)) {
             # nal[0] is the NAL unit's header byte: the SPS begins after it (7.3.1), and its emulation prevention
@@ -104,8 +105,11 @@ fn feed(dec, buf, have, last): i64 {
     var end = have;
     if (last == 0) {
         end = have - 3;                                         # the last 00 00 01: the unit after it may go on
-        while ((end > 0) && ((load8(buf + end) != 0) || (load8(buf + end + 1) != 0) || (load8(buf + end + 2) != 1))) {
-            end = end - 1;
+        while ((end > 0) && (starts(buf, end) == 0)) { end = end - 1; }
+        var z = end;                                            # of several with nothing between them the first
+        while ((z > 0) && ((load8(buf + z - 1) == 0) || (starts(buf, z - 3) != 0))) {
+            z = z - 1;
+            if (load8(buf + z) == 1) { end = z - 2; }
         }
     }
     var at = 0; var used = 0; var rc = DR_OK;
@@ -121,6 +125,9 @@ fn take(dec): i64 {
     var pic = h264_decoder_output(dec);
     while (pic != 0) { consume(pic); pic = h264_decoder_output(dec); }
     return 0;
+}
+fn starts(buf, at): i64 {
+    return (at >= 0) && (load8(buf + at) == 0) && (load8(buf + at + 1) == 0) && (load8(buf + at + 2) == 1);
 }
 
 # ================================================================
@@ -382,6 +389,11 @@ fn test_stream_size() {
     var wrong = h264_sps_parse(rb, rn, &e);
     assert((wrong != 0) && (e == DR_OK), "its header byte left in, this SPS parses without an error");
     assert((h264_sps_width(wrong) != 62) || (h264_sps_height(wrong) != 8), "to another size");
+    var more = alloc(n + 3);   # bytes
+    store32(more, 0x010000);
+    dr_copy(more + 3, s, n);
+    assert_eq(stream_size(more, n + 3, &w, &h, &e), 1, "a start code too many in front: no unit is between two");
+    assert((w == 62) && (h == 8), "and the size is the same");
     assert_eq(stream_size(s + 28, n - 28, &w, &h, &e), 0, "a stream without an SPS");
     assert_eq(e, H264_ERR_MISSING_PS, "and why");
     assert_eq(stream_size(s + 4, 20, &w, &h, &e), 0, "no byte stream");
@@ -459,6 +471,27 @@ fn test_feed() {
     doc_start();
     assert_eq(doc_in_pieces(dec, s, n, 10), DR_OK, "the 62 x 8 stream, in pieces");
     assert((Doc_Pics == 3) && (Doc_D == 196642740), "x264's three pictures");
+    # a start code too many before each unit, of three bytes and of four: it decodes in one piece, and so in many
+    var f = doc_read("tests/h264/seeds/cabac-b-pyramid.264", &n);
+    var g = alloc(n * 2);
+    var m = 0;
+    var scan = dr_annexb_init(f, n);
+    var nal = 0; var len = 0;
+    while (dr_annexb_next(scan, &nal, &len) == DR_OK) {
+        store64(g + m, 0x01000001000000);   # 00 00 00 01 00 00 01
+        if ((len & 1) != 0) { store64(g + m, 0x01000000010000); }   # 00 00 01 00 00 00 01
+        memcpy(g + m + 7, nal, len);
+        m = m + 7 + len;
+    }
+    var bad = 0;
+    var step = 1;
+    while (step < (m * 3)) {
+        h264_decoder_reset(dec);
+        doc_start();
+        if ((doc_in_pieces(dec, g, m, step) != DR_OK) || (Doc_D != 593185954)) { bad = bad + 1; }
+        step = step * 3;
+    }
+    assert_eq(bad, 0, "two start codes with nothing between them, in pieces");
     return 0;
 }
 # the parsers the guide names for the other families: x265's Main 10 parameter set, libvpx's first frames
@@ -751,8 +784,7 @@ fn doc_flips(of, path, flips, bits, refused, silent, same) {
 # H.265: a seek as the page has it, back to the first IRAP picture of a stream whose parameter sets are not those that
 # came last. `sets` 1: they are pushed again
 fn doc_seek(dec, f, n, sets): i64 {
-    h265_decoder_flush(dec);
-    while (h265_decoder_output(dec) != 0) { }
+    h265_decoder_resume(dec);
     doc_start();
     var s = dr_annexb_init(f, n);
     var nal = 0; var len = 0; var on = 0; var type = 0; var layer = 0; var tid = 0; var rc = DR_OK;
@@ -789,6 +821,128 @@ fn test_h265_seek() {
     h265_decoder_reset(dec);
     h265_decoder_push_annexb(dec, g, m, &used);
     assert_neq(doc_seek(dec, f, n, 0), DR_OK, "without them it is decoded under the other's");
+    # from where the page's loop stands: the next picture has begun when one is ready, and has a second slice to come
+    g = doc_read("tests/h265/seeds/slices.265", &m);
+    h265_decoder_reset(dec);
+    at = 0;
+    while (h265_decoder_output(dec) == 0) {
+        h265_decoder_push_annexb(dec, g + at, m - at, &used);
+        at = at + used;
+    }
+    assert_eq(doc_seek(dec, f, n, 1), DR_OK, "a seek out of a picture that has begun");
+    assert((Doc_Pics == pics) && (Doc_D == whole), "every picture, and the right ones");
+    # and of a decoder that an error stopped
+    h265_decoder_push_annexb(dec, g, m, &used);
+    assert_neq(h265_decoder_push(dec, g, 1), DR_OK, "a unit of one byte");
+    assert_eq(doc_seek(dec, f, n, 1), DR_OK, "a seek of a decoder that had stopped");
+    assert((Doc_Pics == pics) && (Doc_D == whole), "every picture, and the right ones");
+    return 0;
+}
+# H.264: units pushed one by one behind an error, as the page has it: a stream of several slices a picture twice, of
+# which the last slice of the first copy is lost. The slice that shows it is the first of the second copy's IDR picture.
+# `again` 0: the caller goes on with the unit behind it
+fn doc_go_on_264(dec, f, n, again): i64 {
+    h264_decoder_reset(dec);
+    doc_start();
+    var last = 0;   # the last slice of the stream
+    var nal = 0; var len = 0;
+    var s = dr_annexb_init(f, n);
+    while (dr_annexb_next(s, &nal, &len) == DR_OK) { if ((load8(nal) & 31) < 6) { last = nal; } }
+    var stopped = 0;
+    var copy = 0;
+    while (copy < 2) {
+        s = dr_annexb_init(f, n);
+        while (dr_annexb_next(s, &nal, &len) == DR_OK) {
+            if ((copy == 0) && (nal == last)) { continue; }
+            var rc = h264_decoder_push(dec, nal, len);
+            if (rc != DR_OK) {
+                stopped = stopped + 1;
+                h264_decoder_flush(dec);
+            }
+            var pic = h264_decoder_output(dec);
+            while (pic != 0) { consume(pic); pic = h264_decoder_output(dec); }
+            if (rc != DR_OK) {
+                h264_decoder_reset(dec);
+                doc_sets_264(dec, f, n);
+                if ((again == 1) && (rc == H264_ERR_MISSING_MB)) { h264_decoder_push(dec, nal, len); }
+            }
+        }
+        copy = copy + 1;
+    }
+    h264_decoder_flush(dec);
+    var rest = h264_decoder_output(dec);
+    while (rest != 0) { consume(rest); rest = h264_decoder_output(dec); }
+    return stopped;
+}
+fn doc_sets_264(dec, f, n) {
+    var nal = 0; var len = 0;
+    var s = dr_annexb_init(f, n);
+    while (dr_annexb_next(s, &nal, &len) == DR_OK) {
+        var type = load8(nal) & 31;
+        if ((type == H264_NAL_SPS) || (type == H264_NAL_PPS)) { h264_decoder_push(dec, nal, len); }
+    }
+    return 0;
+}
+fn test_h264_go_on() {
+    var n = 0;
+    var f = doc_read("tests/h264/seeds/cavlc-p-slices.264", &n);
+    doc_start();
+    doc_h264_decode(f, n);
+    var pics = Doc_Pics;
+    var dec = h264_decoder_new();
+    assert_eq(doc_go_on_264(dec, f, n, 1), 1, "one error, the slice that showed it pushed once more");
+    assert_eq(Doc_Pics, (2 * pics) - 1, "all pictures but the damaged one");
+    doc_go_on_264(dec, f, n, 0);
+    assert_neq(Doc_Pics, (2 * pics) - 1, "with the next unit the second copy's IDR picture is gone");
+    return 0;
+}
+# H.265: units pushed one by one behind an error, as the page has it: a stream of two slices a picture twice, of which
+# the last slice before the second copy is lost. The unit that shows it is the first of the copy's IDR picture. `again`
+# 0: the caller goes on with the unit behind it
+fn doc_go_on(dec, f, n, again): i64 {
+    h265_decoder_reset(dec);
+    doc_start();
+    var last = 0;   # the last slice segment of the stream
+    var nal = 0; var len = 0;
+    var s = dr_annexb_init(f, n);
+    while (dr_annexb_next(s, &nal, &len) == DR_OK) { if ((load8(nal) >> 1) < 32) { last = nal; } }
+    var copy = 0;
+    var stopped = 0;
+    while (copy < 2) {
+        s = dr_annexb_init(f, n);
+        while (dr_annexb_next(s, &nal, &len) == DR_OK) {
+            var turn = (copy == 0) && (nal == last);   # (lost)
+            while (turn < 1) {
+                var rc = h265_decoder_push(dec, nal, len);
+                turn = 1;
+                if (rc != DR_OK) {
+                    stopped = stopped + 1;
+                    h265_decoder_flush(dec);
+                    if ((again == 1) && ((rc == H265_ERR_MISSING_CTB) || (rc == H265_ERR_PICTURE_HASH))) { turn = 0; }
+                }
+                var pic = h265_decoder_output(dec);
+                while (pic != 0) { consume(pic); pic = h265_decoder_output(dec); }
+                if (rc != DR_OK) { h265_decoder_resume(dec); }
+            }
+        }
+        copy = copy + 1;
+    }
+    h265_decoder_flush(dec);
+    var rest = h265_decoder_output(dec);
+    while (rest != 0) { consume(rest); rest = h265_decoder_output(dec); }
+    return stopped;
+}
+fn test_h265_go_on() {
+    var n = 0;
+    var f = doc_read("tests/h265/seeds/slices.265", &n);
+    doc_start();
+    doc_h265_decode(f, n);
+    var pics = Doc_Pics;
+    var dec = h265_decoder_new();
+    assert_eq(doc_go_on(dec, f, n, 1), 1, "one error, the unit that showed it pushed once more");
+    assert_eq(Doc_Pics, (2 * pics) - 1, "all pictures but the damaged one");
+    doc_go_on(dec, f, n, 0);
+    assert_eq(Doc_Pics, pics - 1, "with the next unit the second copy is gone");
     return 0;
 }
 fn test_damage() {
@@ -1035,6 +1189,8 @@ fn main() {
     test_api_loops();
     test_group("what no error says");
     test_h265_seek();
+    test_h264_go_on();
+    test_h265_go_on();
     test_damage();
     test_lost_picture();
     test_delay();

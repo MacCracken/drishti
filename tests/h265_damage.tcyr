@@ -652,6 +652,105 @@ fn test_upper_layer(): i64 {
     return 0;
 }
 
+# what is said while nothing is decoded, and of what no decoder reads
+fn test_said_before(): i64 {
+    test_group("units that are none of the base layer's pictures");
+    seed("tests/h265/seeds/p-refs-amp.265");
+    var u[8];   # bytes
+    afresh(0, 6);
+    store64(&u, 0x500946);   # an access unit delimiter of layer 1
+    assert_eq(give(&u, 3), DR_OK, "another layer's unit");
+    assert_eq(h265_decoder_passed(D), DR_OK, "that is no slice: no picture was passed over");
+    store64(&u, 0x500047);   # one of layer 32, nuh_temporal_id_plus1 0
+    assert_eq(give(&u, 3), DR_OK, "nuh_layer_id has its highest bit in the first byte");
+    var type = 48;
+    while (type < 64) {   # unspecified ones, as RTP's payload headers have them
+        store64(&u, 0x500000 | (type << 1));
+        assert_eq(give(&u, 3), DR_OK, "a unit of an unspecified type, whatever its TemporalId (7.4.2.2)");
+        type = type + 1;
+    }
+    # why nothing begins: the base layer's picture had no sets, whatever comes of layer 1 behind it
+    var k = 0;
+    while (first_slice(k) == 0) { k = k + 1; }
+    push(k);
+    assert_eq(h265_decoder_passed(D), H265_ERR_MISSING_PS, "a picture without its sets");
+    store8(unit(k) + 1, load8(unit(k) + 1) | 8);
+    push(k);
+    store8(unit(k) + 1, load8(unit(k) + 1) & 247);
+    assert_eq(h265_decoder_passed(D), H265_ERR_MISSING_PS, "stays that beside one of layer 1");
+    # and beside a picture that is lost behind it: the first is said
+    k = 0;
+    while (k < U_N) { push(k); k = k + 1; }
+    k = U_N - 1;
+    while (type_of(k) > 31) { k = k - 1; }
+    store8(unit(k), load8(unit(k)) | 16);
+    push(k);
+    store8(unit(k), load8(unit(k)) & 239);
+    assert_eq(load64(h265_decoder_dpb(D) + H265DPB_LOST), 1, "(the last picture again, as a RASL picture)");
+    assert_eq(h265_decoder_passed(D), H265_ERR_MISSING_PS, "what a decode began without, before what it lost");
+    assert_eq(h265_decoder_flush(D), H265_ERR_MISSING_PS, "the flush too");
+    # a picture of a sub-layer above the lowest, where nothing has begun
+    afresh(0, 6);
+    k = U_N - 1;
+    while (type_of(k) > 31) { k = k - 1; }
+    store8(unit(k) + 1, load8(unit(k) + 1) + 1);
+    push(k);
+    store8(unit(k) + 1, load8(unit(k) + 1) - 1);
+    assert_eq(h265_decoder_passed(D), H265_ERR_NO_IRAP, "is passed over as the others are, and said");
+    # an error behind a picture's end, and on: a hash is no picture's then
+    afresh(1, 6);
+    k = 0;
+    while (first_slice(k) == 0) { push(k); k = k + 1; }
+    push(k);
+    aud(0);
+    store64(&u, 0x000144);   # a PPS that is cut
+    assert_neq(give(&u, 3), DR_OK, "a PPS that cannot be read, behind a delimiter");
+    h265_decoder_resume(D);
+    while (type_of(k) != H265_NAL_SUFFIX_SEI_NUT) { k = k + 1; }
+    assert_eq(push(k), DR_OK, "a hash behind a resume is of a picture that is forgotten");
+    return 0;
+}
+
+# `used` behind an error that a delimiter or a hash shows: behind that unit
+fn test_used_behind(): i64 {
+    test_group("where the unit that failed is no slice");
+    var b = alloc(65536);
+    var way = 0;
+    while (way < 2) {
+        seed("tests/h265/seeds/slices.265");
+        afresh(1, 6);
+        var n = 0;
+        var k = 0;
+        var end = 0;
+        while (end == 0) {
+            store32(b + n, 0x01000000);
+            dr_copy(b + n + 4, unit(k), load64(U_Len + (k * 8)));
+            n = n + 4 + load64(U_Len + (k * 8));
+            if ((way == 0) && first_slice(k)) {   # a delimiter in place of its second slice
+                store32(b + n, 0x01000000);
+                store32(b + n + 4, 0x500146);
+                n = n + 7;
+                end = n;
+            }
+            if ((way == 1) && (type_of(k) == H265_NAL_SUFFIX_SEI_NUT)) {   # another hash than its picture's
+                store8(b + n - 3, load8(b + n - 3) ^ 1);
+                store32(b + n, 0x01000000);
+                store32(b + n + 4, 0x500146);
+                n = n + 7;
+                end = n;
+            }
+            k = k + 1;
+        }
+        var used = 0;
+        var why = H265_ERR_MISSING_CTB;
+        if (way == 1) { why = H265_ERR_PICTURE_HASH; }
+        assert_eq(h265_decoder_push_annexb(D, b, n, &used), why, "a picture that is not whole, or not its hash's");
+        assert_eq(used, end, "the delimiter found it, and is used");
+        way = way + 1;
+    }
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     dr_alloc_set_poison(1);   # (from the first: what a decoder keeps is garbage until it is written)
@@ -677,6 +776,8 @@ fn main(): i64 {
     test_end_picture();
     test_engine_fenced();
     test_upper_layer();
+    test_said_before();
+    test_used_behind();
     var failed = assert_summary();
     if (failed > 100) { return 100; }
     return failed;

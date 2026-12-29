@@ -28,7 +28,7 @@ with the code and prove nothing. Everything here is an attack on that.
    evidence.** This is the step that pays: it has caught more than the reviews.
 5. **Adversarial review** (a `Workflow` with refute-by-default verifiers).
 6. **Gate**: `make dist` first (`make build` compiles and runs the bundle), then `make test-all` (version-check,
-   dist-check, dup-check, tools-test, build, test, fuzz) and `make lint fmt-check vet`; and, for what touches a decoder
+   dist-check, dup-check, tools-test, build, programs, test, fuzz) and `make lint fmt-check vet`; and, for what touches a decoder
    or an encoder, `make conformance`, `make conformance-h264` or `make conformance-h265`, whose judges are other people's
    decoders. Report per-gate exit codes, never collapse to "green" while any is red.
 

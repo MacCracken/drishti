@@ -27,8 +27,8 @@ modules = ["dist/drishti.cyr"]
 bundle needs (`dist/drishti.deps` names them: `alloc`, `freelist`, `string`); your own `[deps].stdlib` lists what your
 program uses besides. The bundle carries all four families. It needs cyrius 6.7.19 or newer: drishti calls the
 allocation scopes that release added (since 0.9.6), and an older compiler refuses it for an undefined `alloc_pop`.
-6.7.23 or newer is better: an older one warns that it ignores 29 `#inline` marks, and what it builds decodes the same
-pictures in more instructions (7% to 9% more with 6.7.22, 60% to 67% with 6.7.19).
+6.7.23 or newer is better: an older one warns that it ignores some thirty `#inline` marks, and what it builds decodes the
+same pictures in more instructions (2% to 9% more with 6.7.22, about 60% to 70% with 6.7.19).
 
 **[`docs/api.md`](../api.md) is the contract**: the calls that decode and encode AV1 and H.264, and decode H.265, each
 with its loop, the frames and errors they give, and how long what they return is valid. Call `alloc_init()` once before any of them. What
@@ -72,6 +72,7 @@ fn stream_size(buf, len, out_w, out_h, out_err): i64 {
     var nal = 0; var nal_len = 0; var ref_idc = 0; var type = 0;
     var rc = dr_annexb_next(scan, &nal, &nal_len);
     while (rc == DR_OK) {
+        if (nal_len == 0) { rc = dr_annexb_next(scan, &nal, &nal_len); continue; }   # two start codes, no unit between
         rc = h264_nal_hdr_parse(nal, nal_len, &ref_idc, &type);
         if ((rc == DR_OK) && (type == H264_NAL_SPS)) {
             # nal[0] is the NAL unit's header byte: the SPS begins after it (7.3.1), and its emulation prevention
@@ -105,8 +106,11 @@ fn feed(dec, buf, have, last): i64 {
     var end = have;
     if (last == 0) {
         end = have - 3;                                         # the last 00 00 01: the unit after it may go on
-        while ((end > 0) && ((load8(buf + end) != 0) || (load8(buf + end + 1) != 0) || (load8(buf + end + 2) != 1))) {
-            end = end - 1;
+        while ((end > 0) && (starts(buf, end) == 0)) { end = end - 1; }
+        var z = end;                                            # of several with nothing between them the first
+        while ((z > 0) && ((load8(buf + z - 1) == 0) || (starts(buf, z - 3) != 0))) {
+            z = z - 1;
+            if (load8(buf + z) == 1) { end = z - 2; }
         }
     }
     var at = 0; var used = 0; var rc = DR_OK;
@@ -122,6 +126,9 @@ fn take(dec): i64 {
     var pic = h264_decoder_output(dec);
     while (pic != 0) { consume(pic); pic = h264_decoder_output(dec); }
     return 0;
+}
+fn starts(buf, at): i64 {
+    return (at >= 0) && (load8(buf + at) == 0) && (load8(buf + at + 1) == 0) && (load8(buf + at + 2) == 1);
 }
 ```
 
@@ -166,7 +173,7 @@ What no code can say, a damaged stream that still decodes, is under **Damage** i
 6. Run an adversarial review (a `Workflow` of refute-by-default slices) for anything
    non-trivial.
 7. `make dist` to regenerate the bundle, then gate: `make test-all` (version-check, dist-check, dup-check,
-   tools-test, build, test, fuzz) and `make lint fmt-check vet`, reporting each exit code (`make build` compiles and
+   tools-test, build, programs, test, fuzz) and `make lint fmt-check vet`, reporting each exit code (`make build` compiles and
    runs the bundle's consumer, so the bundle must be current first). For whatever touches a decoder or an encoder, the
    family's cases of `make conformance`, `make conformance-h264` or `make conformance-h265` too: `CONFORMANCE_ONLY`,
    `H264_CONF_ONLY` and `H265_CONF_ONLY` pick them, and the whole gate runs at a release's cut.

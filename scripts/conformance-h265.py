@@ -267,9 +267,9 @@ def hm_read(stream, kept):
     return None
 
 
-def reader(fn):
+def reader(*fns):
     """of a kept file's name: the first digits of the sum of what makes the file of HM's output, so that another reader reads anew"""
-    return '-' + hashlib.sha256(inspect.getsource(fn).encode()).hexdigest()[:8]
+    return '-' + hashlib.sha256(''.join(map(inspect.getsource, fns)).encode()).hexdigest()[:8]
 
 
 def hm_units(v, stream):
@@ -480,7 +480,7 @@ def hm_pictures(stream, path):
     if not os.path.exists(HM):
         return None, 'skip: no HM (scripts/refs/h265_hm.py build)'
     ref = sys.modules['h265_pic_ref']
-    kept = os.path.join(HM_KEPT, hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12] + reader(ref.hm_pictures) + '.pics')
+    kept = os.path.join(HM_KEPT, hashlib.sha256(stream).hexdigest()[:24] + '-' + lib.sha256_file(HM)[:12] + reader(ref.hm_pictures, hm_pictures) + '.pics')
     if not os.path.exists(kept):
         try:
             read = ref.hm_pictures(HM, path)

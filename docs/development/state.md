@@ -2331,9 +2331,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h265_residual.cyr` | `h265_` (`h265_residual*`) | residual_coding( ) (7.3.8.11; 0.10.1): a transform block's levels, as words of place and value, with sign data hiding |
 | `src/h265_cu.cyr` | `h265_` (`h265_sd_*`) | slice_segment_data( ) (7.3.8; 0.10.1, P and B slices 0.10.3), a CTU at a time, with tiles, wavefronts and dependent segments: SAO, coding units with their modes, I_PCM and QpY, transform units, as records |
 | `src/h265_mv.cyr` | `h265_` (`h265_mv_*`) | motion vectors and reference indices (8.5.3.2; 0.10.3): merge mode, vector prediction, the collocated picture, and the motion a picture keeps for the units, the filter and the pictures behind it |
-| `src/h265_inter.cyr` | `h265_` (`h265_mc_*`) | inter sample prediction (8.5.3.3; 0.10.3): 8 taps for luma, 4 for chroma, four samples at a time, rounding, averages and weights |
 | `src/h265_itx.cyr` | `h265_` (`h265_residual_add`, `h265_idct`, `h265_scaling_*`) | scaling factors (7.4.5), scaling and the inverse transforms of 4 to 32, the DST, transform skip and lossless blocks, added to the prediction (8.6.2 to 8.6.4, 8.6.7; 0.10.2) |
 | `src/h265_intra.cyr` | `h265_` (`h265_intra_*`) | intra sample prediction (8.4.4.2; 0.10.2): the neighbours with what is missing put in, their two filters, planar, DC and the 33 angles |
+| `src/h265_inter.cyr` | `h265_` (`h265_mc_*`) | inter sample prediction (8.5.3.3; 0.10.3): 8 taps for luma, 4 for chroma, four samples at a time, rounding, averages and weights |
 | `src/h265_recon.cyr` | `h265_` (`h265_recon_*`) | a CTU's records made samples (8.4.4.1; 0.10.2, inter units 0.10.3): who is available, the chroma QPs, I_PCM, prediction and transform units; and what the filters want to know of it: bS 0 to 2, QpY, what is left alone, each slice's settings |
 | `src/h265_deblock.cyr` | `h265_` (`h265_db_*`, `h265_deblock`) | the deblocking filter of a whole picture (8.7.2; 0.10.2): luma's strong and weak filters, chroma's, over the borders of slices and tiles as they say |
 | `src/h265_sao.cyr` | `h265_` (`h265_sao*`) | the sample adaptive offset (8.7.3; 0.10.2), a row of CTBs at a time out of a copy of it: bands, and edges with the neighbours that do not count |
@@ -2359,7 +2359,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `scripts/refs/h265_pic_ref.py`'s (`drawn`); every stream through the streaming decoder, to its published MD5 (`decode`),
   and 400 random ones in another order than they are shown in, to HM's file (`order`); 400 random streams of P and B
   slices in all of these, against HM and `scripts/refs/h265_inter_ref.py` (`moves`, 0.10.3); 20 streams up to each temporal sub-layer
-  below their highest, to HM's file for the same choice (`layers`, 0.10.4); 164 clips encoded by x265 on the spot, to what
+  below their highest, to HM's file for the same choice (`layers`, 0.10.4); 165 clips encoded by x265 on the spot, to what
   most of HM, ffmpeg, libde265 and x265's own reconstruction make of them (`x265`, 0.10.4); 1,020 damaged streams beside HM,
   ffmpeg and libde265 (`damaged`, 0.10.5); and the 170 streams of the later versions (`tests/h265/beyond.tsv`),
   refused by the name ffmpeg's reading gives or read and decoded like the others (`scope`). It builds the driver twice,
@@ -2385,14 +2385,14 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   Since 0.9.7 `rate` holds 18 streams coded with a target (every QP to a second controller's, the same bytes at the same
   QPs without one, the target, the level's limits on bits by Annex C's times) and `matrix` 96 geometries, each with
   settings of its own. At 0.9.8: 1263 cases with the memory section whole.
-- `make build` — the smoke codes and decodes AV1 and H.264 through `dist/drishti.cyr` and reads one header each of the
-  others, exit 0; a dropped `#inline` fails it (0.9.8)
+- `make build` — the smoke codes and decodes AV1 and H.264 through `dist/drishti.cyr`, decodes H.265 (0.10.7) and reads one
+  header each of VP8 and VP9, exit 0; a dropped `#inline` fails it (0.9.8)
 - `make tools-test` (0.9.8) — the scripts that judge drishti, each given the faults it is there to catch
 - `make test` — per-suite counts are NOT duplicated here; the current totals live in the newest version entry above, which is refreshed every cut (run `make test` for the current
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,482 assertions** over twelve harnesses (the container/VLC layer, the AV1 decode path, mutated
+- `make fuzz` — **7,482 assertions** over thirteen harnesses (the container/VLC layer, the AV1 decode path, mutated
   real streams of both families, AV1's header writers, both encoders, the H.264 / H.265 / VP8 / VP9 parsers,
   H.265's slice data and its streaming decoder), no crash/hang, all exits known codes. (The figures up to 0.10.1's 7,485
   counted a line of each harness's runner as well.)
@@ -2409,7 +2409,8 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   consumer-style build; `make dist-check` (0.8.12) runs `cyrius distlib --check`, which refused the stale copy
   committed with 0.8.11's bite 5, and `programs/smoke.cyr` compiles and runs the bundle itself
 - `make dup-check` (0.8.12, also run by `make lint`) — `scripts/dup-check.sh`: no function, enum member or global (0.9.8) is
-  defined twice in `src/` (cyrius keeps the last definition with only a warning)
+  defined twice in `src/` (cyrius keeps the last definition with only a warning), and no function is there that nothing
+  in the repository names (0.10.7)
 - **adversarial spec reviews** — field-by-field cross-checks against the
   AV1 spec markdown: the frame-header parser (12 slices → 1 confirmed
   critical, the tile-count overflow, fixed + regressed), the symbol
@@ -2633,8 +2634,9 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > `diff.cyr`, `build/h265-review-106`), and by `make bench-h265` for its speed. From 0.10.5: the decoder's
 > state beside the picture's is flags in `src/h265_dec.cyr` (ENDED, PASSED, CLOSED, OTHERS), each cleared where its comment says; a
 > picture that has begun counts none of its CTBs until its first segment's data are begun (H265SD_DONE -1), and the flush
-> rests on that. From 0.10.4: the choice of the highest sub-layer is two numbers in the picture buffer (`H265DPB_WANTED`,
-> `H265DPB_HIGHEST`). From 0.10.3:
+> rests on that. From 0.10.4: the choice of the highest sub-layer is three numbers in the picture buffer (0.10.7): what the
+> caller asks for, what the sequence began with, whose buffer it has, and what is decoded (`H265DPB_WANTED`, `_HIGHEST`,
+> `_DECODED`). From 0.10.3:
 > A CTU goes through three stages that know nothing of each other: its data become records (`h265_sd_ctu`; no bin depends on
 > a vector), the records get their vectors (`h265_mv_ctu`), and the samples follow (`h265_recon_ctu`, which calls
 > `src/h265_inter.cyr`). A picture's motion is two grids of 4x4 blocks, one for the decoder, and what a later picture may ask
@@ -2645,8 +2647,8 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > `h265_out_ref.py` (C.5.2); the first one's `suite N` makes `tests/h265/moves.cyr`, whose streams are chosen by what the port
 > saw happen in them (`saw`, `show`), so a case that no suite reaches is best closed there: record it, and make the suite
 > again. HM's quirks as a judge are written where the gate evens them out; the reviewers' tools are in the gitignored
-> `build/h265-review-103/`, `-102/` and `-101/` and, from 0.10.0, `build/h264-review-097/`. What AV1 and H.264 still lack is
-> on the roadmap for after v1.0 (`docs/development/after-v1.md`, 130 items).
+> `build/h265-review-103/`, `-102/` and `-101/` and, from 0.10.0, `build/h264-review-097/`. What the three codecs still lack
+> is on the roadmap for after v1.0 (`docs/development/after-v1.md`, which counts it).
 > H.264 closed at 0.9.7 (2026-12-27) and had its P(-1) pass at 0.9.8. Its tools are in the gitignored `build/p1-098/`:
 > `tools/f.py` and `g.py` print a finding with its verdict, `tools/ptest.sh` and `pfuzz.sh` run the suites and harnesses
 > in parallel, `measure.py` the instruction table (`final.json` is 0.9.8's), `audit/work` and `review/` the reviewers' own.

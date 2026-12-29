@@ -1683,6 +1683,15 @@ fn dr_annexb_cut(buf, len): i64 {
     return (zeros < len) && ((zeros < 2) || (load8(buf + zeros) != 1));
 }
 
+# Behind the rest of that unit, which is where to go on: the first start code of buf[ 0..len ), or len for none. More
+# than 0 for a buffer that dr_annexb_cut says is cut.
+fn dr_annexb_behind(buf, len): i64 {
+    var sc_len = 0;
+    var at = dr_annexb_find(buf, len, 0, &sc_len);
+    if (at < 0) { return len; }
+    return at;
+}
+
 fn dr_annexb_err(s): i64 { return load64(s + DR_ANNEXB_ERR); }
 fn dr_annexb_pos(s): i64 { return load64(s + DR_ANNEXB_POS); }
 fn dr_annexb_count(s): i64 { return load64(s + DR_ANNEXB_COUNT); }
@@ -60836,10 +60845,10 @@ fn h264_decoder_pic(d): i64 {
 # Push the NAL units of an Annex-B byte stream buf[0..len) in order until one leaves a picture ready for output, or
 # the buffer ends: *out_used is the bytes pushed, so the caller takes its pictures (h264_decoder_output) and resumes
 # at buf + *out_used (the next unit's start code; len once the buffer is done, the zero bytes B.1 allows after a unit
-# included). On an error that is where a caller goes on who resets the decoder: behind the unit that failed, or, where a
-# slice showed that macroblocks of the picture before it are missing, behind that picture's last slice; and len for a
-# decoder that had stopped before, a buffer that begins within a unit that was cut, or one without a start code. A
-# picture P_Skip codes can cost a few bytes, so a
+# included). On an error that is where a caller goes on who resets the decoder: behind the unit that failed, be it the
+# rest of one that was cut, with which the buffer begins; or, where a slice showed that macroblocks of the picture
+# before it are missing, behind that picture's last slice; and len for a decoder that had stopped before, or a buffer
+# without a start code. A picture P_Skip codes can cost a few bytes, so a
 # whole stream pushed at once would hold every picture until the call returned (the 0.9.1 review: 1.2 GB from a 10 KB
 # stream). A buffer of zero bytes alone carries no unit and is no error. Returns DR_OK, the scan's error, DR_ERR_BOUNDS
 # (a negative len, nothing used), or the decoder's sticky error.
@@ -60850,6 +60859,7 @@ fn h264_decoder_push_annexb(d, buf, len, out_used): i64 {
     store64(out_used, len);
     if (load64(d + 8) != DR_OK) { return load64(d + 8); }   # (stopped: none of it is looked at)
     if (h264_dpb_has_cur(load64(d + 56)) && (dr_annexb_cut(buf, len) != 0)) {   # behind a picture's slice
+        store64(out_used, dr_annexb_behind(buf, len));
         return h264_dec_fail(d, DR_ERR_BAD_HEADER);
     }
     var over = 0;   # behind the last slice: where the next access unit begins
@@ -63497,7 +63507,8 @@ fn h265_nal_hdr_parse(buf, len, out_type, out_layer, out_tid): i64 {
 #
 # HOW A PARSE FAILS. A reader that has failed reads 0 from then on and keeps its first error, so a parser reads on and
 # asks once at the end; a value outside its range is such an error too (h265_ue, h265_se). What bounds a loop is in
-# range by then, or 0. Nothing is written before it is known to have room.
+# range by then, or 0; the one count that may be anything (cpb_cnt_minus1, h265_hrd_read) bounds a loop that ends with
+# the reader's error too. Nothing is written before it is known to have room.
 #
 # What needs another set is not checked here: a PPS may come before its SPS, and an SPS before its VPS (7.4.2.4.2).
 #
@@ -71853,8 +71864,9 @@ fn h265_sao(rc): i64 {
 #
 # MEMORY: a decoder's is bounded by the pictures it has seen, not by the stream's length (ADR 0002): the frames are
 # pooled, and a stream whose buffer would hold more samples than any level's is DR_ERR_OVERSIZE (src/h265_dpb.cyr,
-# H265DPB_MOST); the parameter sets, the grids and the filter's lines are kept and reused, each grown to at
-# least twice its size, and what one unit needs is in an arena that the next one rewinds.
+# H265DPB_MOST); the grids and the filter's lines are kept and reused, each grown to at least twice its size, and a
+# parameter set's place at most once, to the largest there may be (h265_ps_store_put); and what one unit needs is in an
+# arena that the next one rewinds.
 #
 # Spec, ITU-T H.265 (V11) (01/2026): 7.4.2.2, 7.4.2.4, 8.1.3, C.5.2.
 
@@ -72052,7 +72064,9 @@ fn h265_dec_ignores(type, layer): i64 {
 }
 # One NAL unit, nal[ 0..len ): its two header bytes and its payload, emulation prevention bytes still in (what
 # dr_annexb_next yields). DR_OK, or the decoder's error, which stays: DR_ERR_OVERSIZE also when the caller leaves the
-# pictures that are ready where they are (h265_dpb_room).
+# pictures that are ready where they are (h265_dpb_room). Who goes on behind an error (h265_decoder_resume) pushes the
+# next unit; but behind H265_ERR_MISSING_CTB and H265_ERR_PICTURE_HASH this one again, for it may be the first of the
+# next picture, which was not read.
 fn h265_decoder_push(d, nal, len): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     if (load64(d + H265DEC_ERR) != DR_OK) { return load64(d + H265DEC_ERR); }
@@ -72272,9 +72286,9 @@ fn h265_dec_finish(d): i64 {
         var f = load64(h265_dpb_pic(dpb, load64(dpb + H265DPB_CUR)) + H265PIC_FRAME);
         if (h265_hash_holds(load64(d + H265DEC_HASHER), f, d + H265DEC_HASH) == 0) { return H265_ERR_PICTURE_HASH; }
         store64(d + H265DEC_CHECKED, load64(d + H265DEC_CHECKED) + 1);
-    } else {
+    } elif ((load64(d + H265DEC_CHECK) != 0) && (load64(d + H265DEC_CHECKED) > 0)) {
         # an error came where its hash would be, in a stream that has them: nobody knows what it is
-        if ((load64(d + H265DEC_ERR) != DR_OK) && (load64(d + H265DEC_CHECKED) > 0)) { output = 0; }
+        if (load64(d + H265DEC_ERR) != DR_OK) { output = 0; }
     }
     return h265_dpb_finish(dpb, output, held);
 }
@@ -72290,18 +72304,22 @@ fn h265_decoder_end_picture(d): i64 {
 
 # The NAL units of a byte stream (Annex B), buf[ 0..len ), in order, until one leaves a picture ready or the buffer
 # ends: *out_used is how many bytes that took. So the caller takes its pictures and calls again with what is left. A
-# buffer ends where a unit does. DR_OK, or the decoder's error: *out_used is then where a caller goes on who resets
-# the decoder, behind the unit that failed, or, where a slice segment showed that the picture before it is not whole
-# or not its hash's, behind that picture's last unit, for what stands from there on belongs to the next one and was
-# not decoded. All of the buffer is used of a decoder that had stopped before, and where there is no start code, the
-# scanner's error, which stays then too. DR_ERR_BOUNDS, which stays as well, for a negative len.
+# buffer ends where a unit does. DR_OK, or the decoder's error: *out_used is then where a caller goes on who takes the
+# decoder up again (h265_decoder_resume): behind the unit that failed, be it the rest of one that was cut, with which
+# the buffer begins; or, where a slice segment showed that the picture before it is not whole or not its hash's, behind
+# that picture's last unit, for what stands from there on belongs to the next one and was not decoded. All of the
+# buffer is used of a decoder that had stopped before, and where there is no start code, the scanner's error, which
+# stays then too. DR_ERR_BOUNDS, which stays as well, for a negative len.
 fn h265_decoder_push_annexb(d, buf, len, out_used): i64 {
     store64(out_used, 0);
     if (d == 0) { return DR_ERR_BOUNDS; }
     if (len < 0) { return h265_dec_fail(d, DR_ERR_BOUNDS); }
     store64(out_used, len);
     if (load64(d + H265DEC_ERR) != DR_OK) { return load64(d + H265DEC_ERR); }   # (stopped: none of it is looked at)
-    if ((load64(load64(d + H265DEC_DPB) + H265DPB_FRESH) == 0) && (dr_annexb_cut(buf, len) != 0)) {   # in a sequence
+    # (in a sequence, or behind its end; but a stream may begin with anything)
+    var inside = (load64(load64(d + H265DEC_DPB) + H265DPB_FRESH) == 0) || (load64(d + H265DEC_ENDED) != 0);
+    if (inside && (dr_annexb_cut(buf, len) != 0)) {
+        store64(out_used, dr_annexb_behind(buf, len));
         return h265_dec_fail(d, DR_ERR_BAD_HEADER);
     }
     var over = 0;   # behind the last unit that is a picture's: where the next access unit begins

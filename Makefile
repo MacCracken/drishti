@@ -20,7 +20,8 @@
 #   make lint / fmt-check / vet  — quality gates (src, programs, every tests/ suite and harness)
 #   make version-check  — VERSION / cyrius.cyml / CHANGELOG / drishti_version() agree
 #   make tools-test     — the gates' own scripts, given the faults they guard against (no network, no vectors)
-#   make test-all       — version-check + dist-check + dup-check + tools-test + build (dist consumer) + tests + fuzz
+#   make programs       — every program and bench harness compiles, the gates' drivers among them
+#   make test-all       — version-check + dist-check + dup-check + tools-test + build (dist consumer) + programs + tests + fuzz
 #   make h264-spec-text — build/h264-spec's text of the H.264 standard, from its PDF (what the gate's ports read)
 #   make clean          — delete what the targets above build and leave behind in build/; the caches stay
 #   make distclean      — delete build/ whole: the caches too, and whatever else was put there
@@ -212,7 +213,7 @@ tools-test:
 	@./scripts/tools-test.py
 
 .PHONY: test-all
-test-all: version-check dist-check dup-check tools-test build test fuzz
+test-all: version-check dist-check dup-check tools-test build programs test fuzz
 
 # What the targets and the scripts make again: the programs, the work directories, the programs' fixed inputs and
 # outputs. By name, so that the rest of build/ stays: the vectors (build/vectors, build/h264-vectors: 2.9 GB of

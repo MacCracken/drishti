@@ -903,8 +903,8 @@ file and line numbers are 0.10.7's. An encoder is out of the family's charter (A
 ### Evidence
 
 - **Streams of hardware encoders and of devices in the gate, and a part of the gate in CI** (medium).
-  Today: The gate has the published streams, x265's and the port's; 0.10.7's audit gave the decoder 762 streams of one
-  GPU's encoder once, by hand. CI has the suites and the fuzzers alone.
+  Today: The gate has the published streams, x265's and the port's; 0.10.7's audit gave the decoder more than 750
+  streams of one GPU's encoder once, by hand. CI has the suites and the fuzzers alone.
   Worth: Other makers' encoders are where other habits show.
   Defined by: No clause
 
