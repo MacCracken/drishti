@@ -116,7 +116,7 @@ cyrius deps                                          # resolve stdlib deps into 
 make build                                           # build and run programs/smoke.cyr, a consumer of dist/drishti.cyr
 make test                                            # every tests/*.tcyr suite
 make fuzz                                            # fuzz harness (tests/*.fcyr)
-make test-h265                                       # one codec alone: -core -av1 -h264 -h265 -vpx
+make test-h265                                       # one codec alone: -core -av1 -h264 -h265 -vp8 -vp9
 make bench                                           # benchmarks (tests/*.bcyr)
 make bench-codecs                                    # drishti against dav1d, aomdec, aomenc, rav1e (docs/benchmarks.md)
 make bench-h264                                      # drishti against ffmpeg, x264, openh264 (docs/benchmarks.md)

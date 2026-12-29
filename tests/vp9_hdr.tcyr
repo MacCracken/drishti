@@ -1,0 +1,315 @@
+# tests/vp9_hdr.tcyr — VP9's uncompressed header (VP9 6.2 to 6.2.4, 7.2): key frames, the show_existing_frame short cut,
+# the render size, and what is refused: a bad marker or sync code, reserved bits, RGB in profile 0, 4:2:0 in profiles 1
+# and 3, more than 16384 samples a side, truncation. The vectors are built by hand from the text, every field said.
+include "src/main.cyr"
+
+# Zero-fill n bytes at b (alloc() does not guarantee zeroed memory).
+fn fx_zero(b, n) {
+    var i = 0;
+    while (i < n) {
+        store8(b + i, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn fx_vp9_key(out_len): i64 {
+    var b = alloc(9);
+    store8(b, 0x82);        # marker/profile/flags byte (above)
+    store8(b + 1, 0x49);    # frame_sync_code (6.2.1)
+    store8(b + 2, 0x83);
+    store8(b + 3, 0x42);
+    store8(b + 4, 0x20);    # cs=001, range=0, w[0:3]=0000
+    store8(b + 5, 0x0A);    # w[4:11] = 00001010
+    store8(b + 6, 0xF0);    # w[12:15]=1111, h[0:3]=0000
+    store8(b + 7, 0x08);    # h[4:11] = 00001000
+    store8(b + 8, 0xF0);    # h[12:15]=1111, rdiff=0, pad 000
+    store64(out_len, 9);
+    return b;
+}
+
+fn fx_vp9_key_render(out_len): i64 {
+    var b = alloc(13);
+    store8(b, 0x82);
+    store8(b + 1, 0x49);
+    store8(b + 2, 0x83);
+    store8(b + 3, 0x42);
+    store8(b + 4, 0x20);    # cs=001, range=0, w[0:3]
+    store8(b + 5, 0x0A);    # w[4:11]
+    store8(b + 6, 0xF0);    # w[12:15], h[0:3]
+    store8(b + 7, 0x08);    # h[4:11]
+    store8(b + 8, 0xF8);    # h[12:15]=1111, rdiff=1, rw[0:2]=000
+    store8(b + 9, 0x09);    # rw[3:10] = 00001001
+    store8(b + 10, 0xF8);   # rw[11:15]=11111, rh[0:2]=000
+    store8(b + 11, 0x07);   # rh[3:10] = 00000111
+    store8(b + 12, 0x78);   # rh[11:15]=01111, pad 000
+    store64(out_len, 13);
+    return b;
+}
+
+fn test_vp9_parse_keyframe() {
+    var flen = 0;
+    var b = fx_vp9_key(&flen);
+    var e = 0;
+    var h = vp9_parse_uncompressed_header(b, flen, &e);
+    assert(h != 0, "keyframe header parses");
+    assert_eq(e, DR_OK, "no error");
+    assert_eq(vp9_hdr_profile(h), 0, "profile 0");
+    assert_eq(vp9_hdr_show_existing(h), 0, "not show_existing");
+    assert_eq(vp9_hdr_frame_type(h), VP9_KEY_FRAME, "KEY_FRAME (7.2)");
+    assert_eq(vp9_hdr_show_frame(h), 1, "show_frame 1");
+    assert_eq(vp9_hdr_error_resilient(h), 0, "error_resilient 0");
+    assert_eq(vp9_hdr_bit_depth(h), 8, "profile 0 is 8-bit (6.2.2)");
+    assert_eq(vp9_hdr_color_space(h), VP9_CS_BT_601, "color_space BT.601");
+    assert_eq(vp9_hdr_color_range(h), 0, "studio range");
+    assert_eq(vp9_hdr_subsampling_x(h), 1, "profile 0 implies 4:2:0 (x)");
+    assert_eq(vp9_hdr_subsampling_y(h), 1, "profile 0 implies 4:2:0 (y)");
+    assert_eq(vp9_hdr_width(h), 176, "width 176 (minus_1 field)");
+    assert_eq(vp9_hdr_height(h), 144, "height 144 (minus_1 field)");
+    assert_eq(vp9_hdr_render_width(h), 176, "render width defaults to frame (6.2.4)");
+    assert_eq(vp9_hdr_render_height(h), 144, "render height defaults to frame");
+    assert_eq(vp9_hdr_bits_consumed(h), 69, "parse stopped after render_size");
+    return 0;
+}
+
+fn test_vp9_parse_render_size() {
+    var flen = 0;
+    var b = fx_vp9_key_render(&flen);
+    var e = 0;
+    var h = vp9_parse_uncompressed_header(b, flen, &e);
+    assert(h != 0, "render-size header parses");
+    assert_eq(e, DR_OK, "no error");
+    assert_eq(vp9_hdr_width(h), 176, "frame width unchanged");
+    assert_eq(vp9_hdr_height(h), 144, "frame height unchanged");
+    assert_eq(vp9_hdr_render_width(h), 320, "explicit render width (6.2.4)");
+    assert_eq(vp9_hdr_render_height(h), 240, "explicit render height");
+    assert_eq(vp9_hdr_bits_consumed(h), 101, "explicit render size adds 32 bits");
+    return 0;
+}
+
+fn test_vp9_parse_show_existing() {
+    # marker 10, profile 00, show_existing 1, map_idx 011 -> 1000 1011.
+    var b = alloc(1);
+    store8(b, 0x8B);
+    var e = 0;
+    var h = vp9_parse_uncompressed_header(b, 1, &e);
+    assert(h != 0, "show_existing header parses");
+    assert_eq(e, DR_OK, "no error");
+    assert_eq(vp9_hdr_show_existing(h), 1, "show_existing set");
+    assert_eq(vp9_hdr_show_map_idx(h), 3, "frame_to_show_map_idx 3");
+    assert_eq(vp9_hdr_bits_consumed(h), 8, "short-circuit after map idx");
+    assert_eq(vp9_hdr_width(h), 0, "no dimensions on the short-circuit");
+    return 0;
+}
+
+fn test_vp9_faults() {
+    var e = 0;
+    # frame_marker != 2 (6.2): 0x42 = 01...
+    var bm = alloc(1);
+    store8(bm, 0x42);
+    assert_eq(vp9_parse_uncompressed_header(bm, 1, &e), 0, "marker 1 rejected");
+    assert_eq(e, VP9_ERR_BAD_MARKER, "marker error is the family code");
+    # profile 3 reserved_zero set (6.2): bits 1,0,1,1,1 -> 1011 1xxx.
+    var bp = alloc(1);
+    store8(bp, 0xB8);
+    assert_eq(vp9_parse_uncompressed_header(bp, 1, &e), 0, "profile-3 reserved bit rejected");
+    assert_eq(e, DR_ERR_FORBIDDEN_BIT, "reserved-bit code");
+    # frame_sync_code corrupt (6.2.1): 49 83 43.
+    var bs = alloc(4);
+    store8(bs, 0x82);
+    store8(bs + 1, 0x49);
+    store8(bs + 2, 0x83);
+    store8(bs + 3, 0x43);
+    assert_eq(vp9_parse_uncompressed_header(bs, 4, &e), 0, "bad sync rejected");
+    assert_eq(e, VP9_ERR_BAD_SYNC, "sync error is the family code");
+    # CS_RGB in profile 0 (6.2.2 has no such path; libvpx rejects):
+    # byte 4 = cs 111 ... -> 1110 0000.
+    var br = alloc(5);
+    store8(br, 0x82);
+    store8(br + 1, 0x49);
+    store8(br + 2, 0x83);
+    store8(br + 3, 0x42);
+    store8(br + 4, 0xE0);
+    assert_eq(vp9_parse_uncompressed_header(br, 5, &e), 0, "RGB in profile 0 rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "conformance-violation code");
+    # Truncations: empty, mid-sync, and mid-frame-size cuts.
+    var flen = 0;
+    var bk = fx_vp9_key(&flen);
+    assert_eq(vp9_parse_uncompressed_header(bk, 0, &e), 0, "empty buffer rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "empty-buffer code");
+    assert_eq(vp9_parse_uncompressed_header(bk, 3, &e), 0, "cut inside sync rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "mid-sync truncation code");
+    assert_eq(vp9_parse_uncompressed_header(bk, 6, &e), 0, "cut inside frame_size rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "mid-frame-size truncation code");
+    # Negative length.
+    assert_eq(vp9_parse_uncompressed_header(bk, 0 - 1, &e), 0, "negative len rejected");
+    assert_eq(e, DR_ERR_BOUNDS, "negative-len code");
+    return 0;
+}
+
+fn fx_vp9_bw_key(profile, cs, ssx, ssy, wm1, hm1, out_len): i64 {
+    var bw = dr_bw_init(16);
+    dr_bw_put_bits(bw, 2, 2);                 # frame_marker
+    dr_bw_put_bit(bw, profile & 1);           # profile_low_bit
+    dr_bw_put_bit(bw, profile >> 1);          # profile_high_bit
+    if (profile == 3) { dr_bw_put_bit(bw, 0); }   # reserved_zero
+    dr_bw_put_bit(bw, 0);                     # show_existing_frame
+    dr_bw_put_bit(bw, 0);                     # frame_type = KEY_FRAME
+    dr_bw_put_bit(bw, 1);                     # show_frame
+    dr_bw_put_bit(bw, 0);                     # error_resilient_mode
+    dr_bw_put_bits(bw, 0x49, 8);              # frame_sync_code
+    dr_bw_put_bits(bw, 0x83, 8);
+    dr_bw_put_bits(bw, 0x42, 8);
+    if (profile >= 2) { dr_bw_put_bit(bw, 0); }   # ten_or_twelve_bit
+    dr_bw_put_bits(bw, cs, 3);                # color_space
+    if (cs != VP9_CS_RGB) {
+        dr_bw_put_bit(bw, 0);                 # color_range (studio)
+        if ((profile == 1) || (profile == 3)) {
+            dr_bw_put_bit(bw, ssx);           # subsampling_x
+            dr_bw_put_bit(bw, ssy);           # subsampling_y
+            dr_bw_put_bit(bw, 0);             # reserved_zero
+        }
+    }
+    dr_bw_put_bits(bw, wm1, 16);              # frame_width_minus_1
+    dr_bw_put_bits(bw, hm1, 16);              # frame_height_minus_1
+    dr_bw_put_bit(bw, 0);                     # render_and_frame_size_different
+    store64(out_len, dr_bw_flush(bw));
+    return dr_bw_buf(bw);
+}
+
+# 1 when a DrFrame of w x h (3 planes, 4:2:0, 8-bit, no border) can be
+# allocated, 0 when dr_frame_new refuses it as DR_ERR_OVERSIZE.
+fn fx_vpx_frame_fits(w, h): i64 {
+    var e = 0;
+    if (dr_frame_new(w, h, 3, 1, 1, 8, 0, &e) != 0) { return 1; }
+    assert_eq(e, DR_ERR_OVERSIZE, "the only refusal is the dimension cap");
+    return 0;
+}
+
+fn test_vp9_bw_crosscheck() {
+    var hl = 0;
+    var hand = fx_vp9_key(&hl);
+    var bl = 0;
+    var built = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 175, 143, &bl);
+    assert_eq(bl, hl, "writer-built header has the hand-packed length");
+    var same = 1;
+    var i = 0;
+    while (i < hl) {
+        if (load8(built + i) != load8(hand + i)) { same = 0; }
+        i = i + 1;
+    }
+    assert_eq(same, 1, "writer-built header is byte-identical to fx_vp9_key");
+    return 0;
+}
+
+fn test_vp9_subsampling_profiles() {
+    # 7.2.2: "It is a requirement of bitstream conformance that either
+    # subsampling_x is equal to 0 or subsampling_y is equal to 0 when
+    # profile_low_bit is equal to 1" — 4:2:0 belongs to profiles 0/2.
+    # libvpx: "4:2:0 color not supported in profile 1 or 3"; ffmpeg:
+    # "YUV 4:2:0 not supported in profile %d".
+    var e = 0;
+    var l = 0;
+    var b = fx_vp9_bw_key(1, VP9_CS_BT_601, 1, 1, 63, 63, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "profile 1 4:2:0 rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "profile 1 4:2:0 -> bad header");
+    b = fx_vp9_bw_key(3, VP9_CS_BT_601, 1, 1, 63, 63, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "profile 3 4:2:0 rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "profile 3 4:2:0 -> bad header");
+    # The three formats the rule leaves profiles 1/3, each axis alone.
+    b = fx_vp9_bw_key(1, VP9_CS_BT_601, 1, 0, 63, 63, &l);
+    var h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "profile 1 4:2:2 parses");
+    assert_eq(e, DR_OK, "4:2:2 ok");
+    assert_eq(vp9_hdr_subsampling_x(h), 1, "4:2:2 ssx 1");
+    assert_eq(vp9_hdr_subsampling_y(h), 0, "4:2:2 ssy 0");
+    b = fx_vp9_bw_key(1, VP9_CS_BT_601, 0, 1, 63, 63, &l);
+    h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "profile 1 4:4:0 parses");
+    assert_eq(vp9_hdr_subsampling_x(h), 0, "4:4:0 ssx 0");
+    assert_eq(vp9_hdr_subsampling_y(h), 1, "4:4:0 ssy 1");
+    b = fx_vp9_bw_key(3, VP9_CS_BT_601, 1, 0, 63, 63, &l);
+    h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "profile 3 4:2:2 parses");
+    assert_eq(vp9_hdr_bit_depth(h), 10, "profile 3, ten_or_twelve_bit 0 -> 10-bit");
+    assert_eq(vp9_hdr_width(h), 64, "profile 3 header parsed through frame_size");
+    b = fx_vp9_bw_key(1, VP9_CS_BT_601, 0, 0, 63, 63, &l);
+    assert(vp9_parse_uncompressed_header(b, l, &e) != 0, "profile 1 4:4:4 parses");
+    # Profiles 0/2 imply 4:2:0 (no subsampling bits): still fine.
+    b = fx_vp9_bw_key(2, VP9_CS_BT_601, 0, 0, 63, 63, &l);
+    h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "profile 2 parses");
+    assert_eq(vp9_hdr_subsampling_x(h), 1, "profile 2 implies 4:2:0");
+    return 0;
+}
+
+fn test_vp9_dimension_cap() {
+    # frame_size() codes 16-bit minus_1 fields (up to 65536 per side).
+    # drishti's frame cap is DR_FRAME_MAX_DIM = 16384 per side; the
+    # parser refuses above it with DR_ERR_OVERSIZE, so a header parses
+    # iff dr_frame_new can hold its frame. Each axis at the last valid
+    # (16384) and first invalid (16385) size, the other axis at 16.
+    var e = 0;
+    var l = 0;
+    var b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 16383, 15, &l);
+    var h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "16384 wide parses");
+    assert_eq(vp9_hdr_width(h), 16384, "width 16384");
+    assert_eq(fx_vpx_frame_fits(16384, 16), 1, "...and a DrFrame holds it");
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 16384, 15, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "16385 wide refused");
+    assert_eq(e, DR_ERR_OVERSIZE, "16385 wide -> oversize");
+    assert_eq(fx_vpx_frame_fits(16385, 16), 0, "...as dr_frame_new refuses it");
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 15, 16383, &l);
+    h = vp9_parse_uncompressed_header(b, l, &e);
+    assert(h != 0, "16384 tall parses");
+    assert_eq(vp9_hdr_height(h), 16384, "height 16384");
+    assert_eq(fx_vpx_frame_fits(16, 16384), 1, "...and a DrFrame holds it");
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 15, 16384, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "16385 tall refused");
+    assert_eq(e, DR_ERR_OVERSIZE, "16385 tall -> oversize");
+    assert_eq(fx_vpx_frame_fits(16, 16385), 0, "...as dr_frame_new refuses it");
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 65535, 65535, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "65536 x 65536 refused");
+    assert_eq(e, DR_ERR_OVERSIZE, "the 16-bit maximum -> oversize");
+    # A truncation inside frame_size stays a truncation, not oversize.
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 65535, 65535, &l);
+    assert_eq(vp9_parse_uncompressed_header(b, 6, &e), 0, "cut inside frame_size");
+    assert_eq(e, DR_ERR_TRUNCATED, "cut inside frame_size -> truncated");
+    return 0;
+}
+
+# every allocation it makes can fail
+fn vp9_hdr_oom_op(a): i64 {
+    var l = 0;
+    var e = 0;
+    var b = fx_vp9_key(&l);   # fixtures are raw allocations, never failed
+    if (vp9_parse_uncompressed_header(b, l, &e) == 0) { return e; }
+    return DR_OK;
+}
+fn test_vp9_hdr_oom() {
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&vp9_hdr_oom_op, 0, &n), 0, "every failure is DR_ERR_OOM");
+    assert_gt(n, 1, "...over every allocation it makes");
+    assert_eq(VP9_ERR_BAD_MARKER, 75, "VP9's codes begin at 75");
+    assert_eq(VP9_ERR_BAD_SYNC, 76, "the sync code's is 76");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("vp9 parse");
+    test_vp9_parse_keyframe();
+    test_vp9_parse_render_size();
+    test_vp9_parse_show_existing();
+    test_vp9_faults();
+    test_vp9_bw_crosscheck();
+    test_vp9_subsampling_profiles();
+    test_vp9_dimension_cap();
+    test_group("out of memory, and the codes");
+    test_vp9_hdr_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

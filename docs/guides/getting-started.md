@@ -7,7 +7,7 @@ cyrius deps        # resolve stdlib deps into lib/
 make build         # programs/smoke.cyr, a consumer of dist/drishti.cyr: every family answers
 make test          # every tests/*.tcyr suite
 make fuzz          # every tests/*.fcyr mutation harness
-make test-h264     # one codec by itself, both kinds: -core -av1 -h264 -h265 -vpx
+make test-h264     # one codec by itself, both kinds: -core -av1 -h264 -h265 -vp8 -vp9
 make dist          # regenerate dist/drishti.cyr
 make dist-check    # dist/drishti.cyr is current with src/ and whole (writes nothing)
 ```

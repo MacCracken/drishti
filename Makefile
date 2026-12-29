@@ -6,7 +6,7 @@
 #
 # Quick reference:
 #   make test           — CPU-only tests (globs ALL tests/*.tcyr suites)
-#   make test-av1       — one codec's suites and fuzz harnesses: -core -av1 -h264 -h265 -vpx
+#   make test-av1       — one codec's suites and fuzz harnesses: -core -av1 -h264 -h265 -vp8 -vp9
 #   make build          — build and run programs/smoke.cyr, a consumer of dist/drishti.cyr; no #inline dropped
 #   make bench          — run tests/*.bcyr benchmarks
 #   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
@@ -14,6 +14,7 @@
 #   make bench-h265     — drishti's H.265 decoder against libde265 and ffmpeg, and its bar (docs/benchmarks.md)
 #   make conformance-h264 — the H.264 gate: JVT vectors vs JM, other encoders' streams and drishti's own vs ffmpeg + openh264
 #   make conformance-h265 — the H.265 gate: the 147 streams of HEVC_v1 vs HM and ffmpeg, and what else was made for it
+#   make conformance-vp8 — the VP8 gate: libvpx's 62 streams, and 2,000 drawn ones, vs libvpx and ffmpeg
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
 #   make dist-check     — dist/drishti.cyr is current with src/ and whole (scripts/dist-check.sh; writes nothing)
@@ -69,7 +70,8 @@ build: check-lib-wiring
 # a gate on: without this a changed signature breaks one unseen (0.10.7).
 programs: check-lib-wiring
 	@mkdir -p build
-	@fail=0; for f in programs/*.cyr tests/*.bcyr '-D H265_TRACE_BINS programs/h265-conformance.cyr'; do \
+	@fail=0; for f in programs/*.cyr tests/*.bcyr '-D H265_TRACE_BINS programs/h265-conformance.cyr' \
+		'-D VBOOL_TRACE programs/vp8-conformance.cyr'; do \
 		out=$$($(CYRIUS) build $$f build/drishti-program 2>&1) || { echo "$$out"; echo "programs: $$f does not build"; fail=1; }; \
 	done; [ $$fail -eq 0 ] && echo "programs: every one builds"
 
@@ -81,7 +83,7 @@ test: check-lib-wiring
 
 # One codec by itself, its suites and its fuzz harnesses: what CI runs as a job each (0.10.0). core is what no codec's name
 # begins: the shared modules, and what drives several codecs.
-.PHONY: test-core test-av1 test-h264 test-h265 test-vpx
+.PHONY: test-core test-av1 test-h264 test-h265 test-vp8 test-vp9
 test-core: check-lib-wiring
 	@scripts/test-codec.py core
 test-av1: check-lib-wiring
@@ -90,8 +92,10 @@ test-h264: check-lib-wiring
 	@scripts/test-codec.py h264
 test-h265: check-lib-wiring
 	@scripts/test-codec.py h265
-test-vpx: check-lib-wiring
-	@scripts/test-codec.py vpx
+test-vp8: check-lib-wiring
+	@scripts/test-codec.py vp8
+test-vp9: check-lib-wiring
+	@scripts/test-codec.py vp9
 
 .PHONY: bench
 bench: check-lib-wiring
@@ -144,6 +148,13 @@ conformance-h264:
 .PHONY: conformance-h265
 conformance-h265:
 	@scripts/conformance-h265.py
+
+# VP8's gate (0.11.0): the 62 streams libvpx's own suite decodes, 4 MB fetched into build/vpx-vectors by their pinned sums, and 2,012
+# drawn from the RFC's text (build/vpx-spec/rfc6386.txt), against libvpx (scripts/refs/vpx_ref.py build: a minute, once) and
+# ffmpeg. Same exit codes; VP8_CONF_ONLY / _SECTIONS / _JOBS / _ALLOW_SKIP as documented in the script.
+.PHONY: conformance-vp8
+conformance-vp8:
+	@scripts/conformance-vp8.py
 
 .PHONY: h264-spec-text h265-spec-text
 h264-spec-text:
@@ -225,7 +236,8 @@ BUILT = build/drishti-* build/tools-test.* build/bench build/h264-bench* build/h
         build/bench-out.ivf build/h264-input.* build/h264-out.yuv build/h264-trace.txt build/h264-rewrite.bin \
         build/h264-enc.* build/h264-enc-recon.yuv build/h265-conformance build/h265-input.265 build/h265-trace.txt \
         build/h265-sums.txt build/h265-data.bin build/h265-pictures.txt build/h265-out.yuv build/h265-out2.yuv \
-        build/h265-words build/h265-check build/h265-highest build/h265-again
+        build/h265-words build/h265-check build/h265-highest build/h265-again build/vp8-conformance build/vp8-input.ivf \
+        build/vp8-out.yuv build/vp8-frames.txt build/vp8-bools.bin build/vp8-poison build/vp8-words
 
 .PHONY: clean
 clean:

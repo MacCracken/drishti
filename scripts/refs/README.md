@@ -1,7 +1,7 @@
 # Spec-literal reference ports
 
-Python ports transcribed **directly from the spec text** (AV1's, from 0.9.0 H.264's and from 0.10.0 H.265's), never from
-drishti's Cyrius. They generate the known answers and digests the Cyrius suites assert against, so
+Python ports transcribed **directly from the spec text** (AV1's, from 0.9.0 H.264's, from 0.10.0 H.265's and from
+0.11.0 VP8's), never from drishti's Cyrius. They generate the known answers and digests the Cyrius suites assert against, so
 the ground truth stays *independent* of the code under test — a self-consistent bug in
 drishti cannot make a test pass, because the expected values did not come from drishti.
 
@@ -17,6 +17,9 @@ file and section, so it can be re-derived and re-checked against the spec indepe
 `h265_hm.py` is not a port: it builds HM, the H.265 reference decoder, in the gitignored `ref/` and traces every bin it
 decodes (its docstring says how the trace reads and what holds it). It judges the port and drishti; nothing is copied
 from it.
+
+`vpx_ref.py` is not one either: it builds libvpx in `ref/`, once as it is without SIMD and once with a trace of every bool and
+of every frame's pictures. `make conformance-vp8` holds drishti and the port below to it.
 
 | Port | Covers | Asserted by |
 |------|--------|-------------|
@@ -124,3 +127,4 @@ matched every one.) So a lost port is a retype, not an unverifiable claim.
 What committing them buys is cheapness and explicitness: a port pins *which* pseudocode a
 test's constants came from, makes regeneration a command instead of an exercise, and keeps
 the derivation reviewable next to the code. That is worth a few kilobytes.
+| `vp8_ref.py` | all of a VP8 frame that is read (RFC 6386 9, 10, 11, 13, 16, 17, 19), the tables out of the RFC's text, the transforms (14); and it draws streams, by asking itself for what it reads. `said` lists where libvpx or ffmpeg read something otherwise than the RFC's own decoder | `src/vp8_prob.cyr` (`tables`), `tests/vp8.tcyr` (`suite`: 67 streams with the sums of their bools, and the pictures libvpx or ffmpeg make of them), `make conformance-vp8` (`random`, `large`), `tests/vp8/seeds` (four of them) |

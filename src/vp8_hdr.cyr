@@ -1,0 +1,192 @@
+# @public — drishti VP8: the frame header behind the frame tag (RFC 6386 9.2 to 9.11, 19.2), and what of it a decoder
+# keeps from one frame to the next (0.11.0).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_fill, dr_copy),
+# src/vpx_bool.cyr (the bool decoder) and src/vp8_prob.cyr (the tables, the probabilities). Every symbol carries the
+# vp8_ prefix.
+#
+# WHAT STAYS (Vp8State): the segments' numbers and which macroblock is in which (9.3; the map is the decoder's), the
+# loop filter's deltas (9.4), and the probabilities (13.4, 16.1, 17.2). A key frame begins them anew. All else is said
+# by every frame.
+#
+# WHERE THE RFC SAYS TWO THINGS. segment_feature_mode is 1 for absolute values (19.2; 9.3's prose has it the other way
+# round). A loop filter delta without its flag keeps its value (9.4's "if the particular value is updated"; the RFC's
+# own decoder sets it to 0). In both libvpx and ffmpeg do as is done here.
+#
+# color_space (9.2) and clamping_type change nothing of what is decoded: samples are always cut to 0..255, which for a
+# stream that promises they need not be is the same.
+
+enum Vp8State {
+    VP8S_KEY       = 0;      # of the frame tag (9.1): 1 for a key frame,
+    VP8S_VERSION   = 8;      # 0 to 3,
+    VP8S_COLOR     = 16;     # and of the last key frame color_space
+    VP8S_CLAMP     = 24;     # and clamping_type (9.2)
+    VP8S_SEG       = 32;     # segmentation_enabled (9.3)
+    VP8S_SEG_MAP   = 40;     # update_mb_segmentation_map, 0 without segments
+    VP8S_SEG_ABS   = 48;     # segment_feature_mode: 1 values, 0 what is added to the frame's
+    VP8S_SEG_Q     = 56;     # quantizer_update_value [ 4 ], with its sign
+    VP8S_SEG_LF    = 88;     # lf_update_value [ 4 ]
+    VP8S_SEG_PROB  = 120;    # segment_prob [ 3 ]
+    VP8S_SIMPLE    = 144;    # filter_type (9.4): 1 the simple filter
+    VP8S_LEVEL     = 152;    # loop_filter_level
+    VP8S_SHARP     = 160;    # sharpness_level
+    VP8S_ADJUST    = 168;    # loop_filter_adj_enable
+    VP8S_LF_REF    = 176;    # its deltas [ 4 ] by the reference: 0 none (intra), 1 last, 2 golden, 3 altref
+    VP8S_LF_MODE   = 208;    # ...and [ 4 ] by the mode: B_PRED, zero, a vector for all, split
+    VP8S_PARTS     = 240;    # how many token partitions: 1, 2, 4 or 8 (9.5)
+    VP8S_Q         = 248;    # y_ac_qi (9.6)
+    VP8S_Q_DELTA   = 256;    # y_dc, y2_dc, y2_ac, uv_dc, uv_ac [ 5 ]: what each index is off it
+    VP8S_NEW_GF    = 296;    # refresh_golden_frame (9.7)
+    VP8S_NEW_ARF   = 304;    # refresh_alternate_frame
+    VP8S_COPY_GF   = 312;    # copy_buffer_to_golden: 0 none, 1 last, 2 altref
+    VP8S_COPY_ARF  = 320;    # copy_buffer_to_alternate: 0 none, 1 last, 2 golden
+    VP8S_SIGN      = 328;    # ref_frame_sign_bias [ 4 ], by the reference as above
+    VP8S_KEEP      = 360;    # refresh_entropy_probs (9.11)
+    VP8S_NEW_LAST  = 368;    # refresh_last (9.8)
+    VP8S_SKIP      = 376;    # mb_no_skip_coeff (9.10): macroblocks say whether they have coefficients
+    VP8S_P_SKIP    = 384;    # prob_skip_false
+    VP8S_P_INTRA   = 392;    # prob_intra
+    VP8S_P_LAST    = 400;    # prob_last
+    VP8S_P_GF      = 408;    # prob_gf
+    VP8S_PROBS     = 416;    # the probabilities (VP8P_*), VP8P_SIZE bytes,
+    VP8S_SAVED     = 1520;   # and what they go back to behind a frame that does not keep its own
+    VP8S_SIZE      = 2624;
+}
+
+# flag? L( n ), its sign : 0 (9.3, 9.4, 9.6)
+fn vp8_read_maybe(b, n): i64 {
+    if (vbool_dec_bool(b, 128) == 0) { return 0; }
+    return vbool_dec_signed(b, n);
+}
+
+# What a key frame begins anew (9.3, 9.4, 9.7, 9.11, 13.4)
+fn vp8_state_key(s): i64 {
+    var version = load64(s + VP8S_VERSION);
+    dr_fill(s, 0, VP8S_SIZE);
+    store64(s + VP8S_KEY, 1);
+    store64(s + VP8S_VERSION, version);
+    store64(s + VP8S_NEW_GF, 1);
+    store64(s + VP8S_NEW_ARF, 1);
+    return vp8_probs_default(s + VP8S_PROBS);
+}
+
+# update_segmentation( ) (9.3)
+fn vp8_read_segments(s, b): i64 {
+    store64(s + VP8S_SEG_MAP, vbool_dec_bool(b, 128));
+    var data = vbool_dec_bool(b, 128);
+    var i = 0;
+    if (data != 0) {
+        store64(s + VP8S_SEG_ABS, vbool_dec_bool(b, 128));
+        while (i < 4) { store64(s + VP8S_SEG_Q + (i * 8), vp8_read_maybe(b, 7)); i = i + 1; }
+        i = 0;
+        while (i < 4) { store64(s + VP8S_SEG_LF + (i * 8), vp8_read_maybe(b, 6)); i = i + 1; }
+    }
+    if (load64(s + VP8S_SEG_MAP) != 0) {
+        i = 0;
+        while (i < 3) {
+            var p = 255;
+            if (vbool_dec_bool(b, 128) != 0) { p = vbool_dec_literal(b, 8); }
+            store64(s + VP8S_SEG_PROB + (i * 8), p);
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# mb_lf_adjustments( ) (9.4)
+fn vp8_read_adjustments(s, b): i64 {
+    store64(s + VP8S_ADJUST, vbool_dec_bool(b, 128));
+    if (load64(s + VP8S_ADJUST) == 0) { return 0; }
+    if (vbool_dec_bool(b, 128) == 0) { return 0; }
+    var i = 0;
+    while (i < 8) {   # LF_REF [ 4 ], then LF_MODE [ 4 ] behind it
+        if (vbool_dec_bool(b, 128) != 0) { store64(s + VP8S_LF_REF + (i * 8), vbool_dec_signed(b, 6)); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# token_prob_update( ) (13.4)
+fn vp8_read_coef_probs(p, b): i64 {
+    var odds = VP8_T + VP8T_COEF_UPDATE;
+    var i = 0;
+    while (i < 1056) {
+        if (vbool_dec_bool(b, load8(odds + i)) != 0) { store8(p + VP8P_COEF + i, vbool_dec_literal(b, 8)); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The rest of an inter frame's header (9.10): who the macroblocks are predicted from, how, and their vectors (17.2)
+fn vp8_read_inter_probs(s, b): i64 {
+    var p = s + VP8S_PROBS;
+    store64(s + VP8S_P_INTRA, vbool_dec_literal(b, 8));
+    store64(s + VP8S_P_LAST, vbool_dec_literal(b, 8));
+    store64(s + VP8S_P_GF, vbool_dec_literal(b, 8));
+    var i = 0;
+    if (vbool_dec_bool(b, 128) != 0) {
+        while (i < 4) { store8(p + VP8P_YMODE + i, vbool_dec_literal(b, 8)); i = i + 1; }
+    }
+    i = 0;
+    if (vbool_dec_bool(b, 128) != 0) {
+        while (i < 3) { store8(p + VP8P_UV + i, vbool_dec_literal(b, 8)); i = i + 1; }
+    }
+    i = 0;
+    while (i < 38) {
+        if (vbool_dec_bool(b, load8(VP8_T + VP8T_MV_UPDATE + i)) != 0) {
+            var x = vbool_dec_literal(b, 7);
+            if (x == 0) { x = 1; } else { x = x << 1; }
+            store8(p + VP8P_MV + i, x);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The frame header (19.2), by the bool decoder b of the first partition; KEY and VERSION are the tag's. DR_OK, or b's
+# error. The probabilities are the frame's own behind it; who does not keep them copies SAVED back when it is decoded
+# (vp8_state_end).
+fn vp8_read_header(s, b): i64 {
+    var key = load64(s + VP8S_KEY);
+    if (key != 0) {
+        vp8_state_key(s);
+        store64(s + VP8S_COLOR, vbool_dec_bool(b, 128));
+        store64(s + VP8S_CLAMP, vbool_dec_bool(b, 128));
+    }
+    store64(s + VP8S_SEG, vbool_dec_bool(b, 128));
+    store64(s + VP8S_SEG_MAP, 0);
+    if (load64(s + VP8S_SEG) != 0) { vp8_read_segments(s, b); }
+    store64(s + VP8S_SIMPLE, vbool_dec_bool(b, 128));
+    store64(s + VP8S_LEVEL, vbool_dec_literal(b, 6));
+    store64(s + VP8S_SHARP, vbool_dec_literal(b, 3));
+    vp8_read_adjustments(s, b);
+    store64(s + VP8S_PARTS, 1 << vbool_dec_literal(b, 2));
+    store64(s + VP8S_Q, vbool_dec_literal(b, 7));
+    var i = 0;
+    while (i < 5) { store64(s + VP8S_Q_DELTA + (i * 8), vp8_read_maybe(b, 4)); i = i + 1; }
+    if (key == 0) {
+        store64(s + VP8S_NEW_GF, vbool_dec_bool(b, 128));
+        store64(s + VP8S_NEW_ARF, vbool_dec_bool(b, 128));
+        store64(s + VP8S_COPY_GF, 0);
+        store64(s + VP8S_COPY_ARF, 0);
+        if (load64(s + VP8S_NEW_GF) == 0) { store64(s + VP8S_COPY_GF, vbool_dec_literal(b, 2)); }
+        if (load64(s + VP8S_NEW_ARF) == 0) { store64(s + VP8S_COPY_ARF, vbool_dec_literal(b, 2)); }
+        store64(s + VP8S_SIGN + 16, vbool_dec_bool(b, 128));
+        store64(s + VP8S_SIGN + 24, vbool_dec_bool(b, 128));
+    }
+    store64(s + VP8S_KEEP, vbool_dec_bool(b, 128));
+    if (load64(s + VP8S_KEEP) == 0) { dr_copy(s + VP8S_SAVED, s + VP8S_PROBS, VP8P_SIZE); }
+    store64(s + VP8S_NEW_LAST, 1);
+    if (key == 0) { store64(s + VP8S_NEW_LAST, vbool_dec_bool(b, 128)); }
+    vp8_read_coef_probs(s + VP8S_PROBS, b);
+    store64(s + VP8S_SKIP, vbool_dec_bool(b, 128));
+    if (load64(s + VP8S_SKIP) != 0) { store64(s + VP8S_P_SKIP, vbool_dec_literal(b, 8)); }
+    if (key == 0) { vp8_read_inter_probs(s, b); }
+    return vbool_dec_err(b);
+}
+
+# The frame is decoded: the probabilities the next one begins with (9.11)
+fn vp8_state_end(s): i64 {
+    if (load64(s + VP8S_KEEP) == 0) { dr_copy(s + VP8S_PROBS, s + VP8S_SAVED, VP8P_SIZE); }
+    return 0;
+}

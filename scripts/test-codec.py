@@ -2,7 +2,7 @@
 """scripts/test-codec.py: the suites and fuzz harnesses of one codec, or of all, side by side (0.10.0). CI runs a job for
 each codec with it (.github/workflows/ci.yml), so that one codec's tests neither wait for another's nor hide them.
 
-  scripts/test-codec.py GROUP...            core, av1, h264, h265, vpx, or all       (make test-av1, ...)
+  scripts/test-codec.py GROUP...            core, av1, h264, h265, vp8, vp9, or all  (make test-av1, ...)
   scripts/test-codec.py --suites GROUP...   tests/*.tcyr alone                       (make test)
   scripts/test-codec.py --fuzz GROUP...     tests/*.fcyr alone                       (make fuzz)
   scripts/test-codec.py --list GROUP...     say which, run nothing
@@ -20,7 +20,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-CODECS = ('av1', 'h264', 'h265', 'vpx')
+CODECS = ('av1', 'h264', 'h265', 'vp8', 'vp9')
 GROUPS = ('core',) + CODECS
 
 

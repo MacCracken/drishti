@@ -2265,7 +2265,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (89 `[lib]` modules, in `[lib]` dependency order)
+## Source (96 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2355,17 +2355,30 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h265_deblock.cyr` | `h265_` (`h265_db_*`, `h265_deblock`) | the deblocking filter of a whole picture (8.7.2; 0.10.2): luma's strong and weak filters, chroma's, over the borders of slices and tiles as they say |
 | `src/h265_sao.cyr` | `h265_` (`h265_sao*`) | the sample adaptive offset (8.7.3; 0.10.2), a row of CTBs at a time out of a copy of it: bands, and edges with the neighbours that do not count |
 | `src/h265_dec.cyr` | `h265_` (`h265_decoder_*`) | the streaming decoder (0.10.2): NAL units or a byte stream in, pictures out in output order, of all temporal sub-layers or the lower ones a caller asks for (0.10.4); what it refuses and why |
-| `src/vpx_bool.cyr` | `vbool_` | RFC 6386 boolean coder, decoder + encoder; the end of buffer at VP9 9.2's BoolMaxBits |
-| `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
+| `src/vpx_bool.cyr` | `vbool_` | the boolean coder VP8 and VP9 share (RFC 6386 7.3, VP9 9.2), decoder and encoder; the decoder reads ahead 8 bytes (0.11.0), its end of buffer at VP9 9.2's BoolMaxBits; `VBOOL_TRACE` has every bool traced |
+| `src/vp8.cyr` | `vp8_` | the frame tag and a key frame's start (9.1): parsed, built, written |
+| `src/vp8_prob.cyr` | `vp8_` (`VP8P_*`, `VP8T_*`) | the RFC's tables (0.11.0), written by `scripts/refs/vp8_ref.py` out of its text, and the probabilities a stream carries from frame to frame |
+| `src/vp8_hdr.cyr` | `vp8_` (`Vp8State`) | the frame header (9.2 to 9.11, 19.2; 0.11.0): segments, the filter's deltas, quantizer indices, what is refreshed and copied, the probabilities; and what of it lasts |
+| `src/vp8_mode.cyr` | `vp8_` (`Vp8Mb`) | a macroblock's segment, prediction modes, reference and vectors (8, 11, 16, 17; 0.11.0) |
+| `src/vp8_token.cyr` | `vp8_` | the coefficients (13; 0.11.0), dequantized (14.1) as they are read |
+| `src/vp8_recon.cyr` | `vp8_` | the transforms (14), intra prediction (12), inter prediction by six taps or two (18; 0.11.0), four samples at a time |
+| `src/vp8_loop.cyr` | `vp8_` | the loop filter (15; 0.11.0), simple and normal, over a whole picture |
+| `src/vp8_dec.cyr` | `vp8_` (`vp8_decoder_*`) | the streaming decoder (0.11.0): a frame's bytes in, its picture out; golden and altref pictures, memory bounded by a frame pool |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 89 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 96 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
 
-- `make test-core`, `-av1`, `-h264`, `-h265`, `-vpx` (0.10.0) — one codec's suites and fuzz harnesses, side by side
+- `make test-core`, `-av1`, `-h264`, `-h265`, `-vp8`, `-vp9` (0.10.0) — one codec's suites and fuzz harnesses, side by side
   (`scripts/test-codec.py`; `TEST_JOBS`); CI's jobs. `make test` and `make fuzz` are all the suites and all the harnesses.
+- `make conformance-vp8` (0.11.0) — VP8's gate: the 62 streams libvpx's own suite decodes (`tests/vp8/vectors.tsv`, cached in
+  the gitignored `build/vpx-vectors/`), each picture to its published MD5, in memory full of garbage too (`decode`); every
+  bool of every partition with its probability, every frame, shown or not, and each reference picture against a traced libvpx
+  (`bools`; `scripts/refs/vpx_ref.py` builds it in `ref/`); 2,000 streams drawn by a port of the RFC's decoder, for what the 62
+  do not have, judged by libvpx and ffmpeg (`random`: `scripts/refs/vp8_ref.py`), and 12 of up to 16,383 samples a side
+  (`large`); the tables against the RFC's text (`tables`). A minute and a half.
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
   (`tests/h265/hevc_v1.tsv`, cached in the gitignored `build/h265-vectors/`), every parameter set, slice segment header
   and picture hash element by element against HM's trace (`hm`) and ffmpeg's (`ff`); every order count, reference mark

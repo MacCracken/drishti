@@ -1,0 +1,372 @@
+# tests/vp8_dec.tcyr — VP8's streaming decoder (src/vp8_dec.cyr, 0.11.0) where a stream is not as it should be, and what
+# it promises a caller: which errors stop it and which do not, where it goes on, the size limit, its memory, and what
+# becomes of it when there is none.
+#
+# The frames are made here, field by field from RFC 6386 19.2, by the bool encoder: pictures of a few macroblocks
+# without coefficients. What a whole stream decodes to is tests/vp8.tcyr's.
+include "src/main.cyr"
+
+# ---- a frame: its header's fields, and the macroblocks
+var F_Key = 1;
+var F_Show = 1;
+var F_Version = 0;
+var F_W = 16;
+var F_H = 16;
+var F_Parts = 0;      # log2 of the token partitions
+var F_CopyGf = 0;     # copy_buffer_to_golden, _alternate; refresh_last; whether golden and altref are refreshed
+var F_CopyArf = 0;
+var F_NewLast = 1;
+var F_NewGf = 0;
+var F_NewArf = 0;
+var F_From = 0;       # what an inter frame's macroblocks are predicted from: 0 none (intra), 1 last, 2 golden, 3 altref
+var F_Mode = 0;       # an intra macroblock's: 0 DC_PRED, 1 V_PRED, 2 H_PRED
+var F_Token = 1;      # bytes of each token partition, but 0: none
+fn fields(): i64 {
+    F_Key = 1; F_Show = 1; F_Version = 0; F_W = 16; F_H = 16; F_Parts = 0;
+    F_CopyGf = 0; F_CopyArf = 0; F_NewLast = 1; F_NewGf = 0; F_NewArf = 0; F_From = 0; F_Mode = 0; F_Token = 1;
+    return 0;
+}
+
+var Buf = 0;    # the frame made last, and its bytes
+var Len = 0;
+fn frame(): i64 {
+    var e = vbool_enc_init(256);
+    if (F_Key != 0) { vbool_enc_literal(e, 0, 2); }          # color_space, clamping_type
+    vbool_enc_literal(e, 0, 1);                              # segmentation_enabled
+    vbool_enc_literal(e, 0, 10);                             # filter_type, loop_filter_level, sharpness_level
+    vbool_enc_literal(e, 0, 1);                              # loop_filter_adj_enable
+    vbool_enc_literal(e, F_Parts, 2);                        # log2_nbr_of_dct_partitions
+    vbool_enc_literal(e, 20, 7);                             # y_ac_qi
+    vbool_enc_literal(e, 0, 5);                              # no deltas
+    if (F_Key == 0) {
+        vbool_enc_literal(e, F_NewGf, 1);
+        vbool_enc_literal(e, F_NewArf, 1);
+        if (F_NewGf == 0) { vbool_enc_literal(e, F_CopyGf, 2); }
+        if (F_NewArf == 0) { vbool_enc_literal(e, F_CopyArf, 2); }
+        vbool_enc_literal(e, 0, 2);                          # sign_bias
+    }
+    vbool_enc_literal(e, 1, 1);                              # refresh_entropy_probs
+    if (F_Key == 0) { vbool_enc_literal(e, F_NewLast, 1); }
+    var i = 0;
+    while (i < 1056) { vbool_enc_bool(e, load8(VP8_T + VP8T_COEF_UPDATE + i), 0); i = i + 1; }
+    vbool_enc_literal(e, 1, 1);                              # mb_no_skip_coeff
+    vbool_enc_literal(e, 128, 8);                            # prob_skip_false
+    if (F_Key == 0) {
+        vbool_enc_literal(e, 128, 8);                        # prob_intra, prob_last, prob_gf
+        vbool_enc_literal(e, 128, 8);
+        vbool_enc_literal(e, 128, 8);
+        vbool_enc_literal(e, 0, 2);                          # neither mode probability changes
+        i = 0;
+        while (i < 38) { vbool_enc_bool(e, load8(VP8_T + VP8T_MV_UPDATE + i), 0); i = i + 1; }
+    }
+    var n = ((F_W + 15) >> 4) * ((F_H + 15) >> 4);
+    i = 0;
+    while (i < n) {
+        vbool_enc_bool(e, 128, 1);                           # mb_skip_coeff
+        if (F_Key == 0) { vbool_enc_bool(e, 128, F_From > 0); }
+        if (F_From == 0) { macroblock(e); }
+        else {
+            vbool_enc_bool(e, 128, F_From > 1);
+            if (F_From > 1) { vbool_enc_bool(e, 128, F_From - 2); }
+            # mv_zero, the first of mv_ref_tree: a neighbour without a vector counts 2, one above on the left 1 (16.3)
+            var cols = (F_W + 15) >> 4;
+            var above = 2 * (i >= cols);
+            var left = 2 * ((i % cols) > 0);
+            vbool_enc_bool(e, vp8_mode_odds(above + left + ((above * left) > 0), 0), 0);
+        }
+        i = i + 1;
+    }
+    var first = vbool_enc_flush(e);
+    var h = vp8_hdr_new(F_Key, F_Version, F_Show, first, F_W, F_H, 1, 2, &i);
+    var hl = 0;
+    var tag = vp8_write_frame_hdr(h, &hl);
+    dr_copy(Buf, tag, hl);
+    dr_copy(Buf + hl, vbool_enc_buf(e), first);
+    Len = hl + first;
+    var parts = 1 << F_Parts;
+    i = 1;
+    while (i < parts) {
+        store8(Buf + Len, F_Token);
+        store8(Buf + Len + 1, 0);
+        store8(Buf + Len + 2, 0);
+        Len = Len + 3;
+        i = i + 1;
+    }
+    dr_fill(Buf + Len, 0, parts * F_Token);
+    Len = Len + (parts * F_Token);
+    return Len;
+}
+# an intra macroblock: F_Mode for luma, DC_PRED for chroma
+fn macroblock(e): i64 {
+    if (F_Key != 0) {   # kf_ymode_tree
+        vbool_enc_bool(e, 145, 1);
+        vbool_enc_bool(e, 156, F_Mode == 2);
+        if (F_Mode == 2) { vbool_enc_bool(e, 128, 0); } else { vbool_enc_bool(e, 163, F_Mode); }
+        vbool_enc_bool(e, 142, 0);
+    } else {            # ymode_tree
+        vbool_enc_bool(e, 112, F_Mode > 0);
+        if (F_Mode > 0) {
+            vbool_enc_bool(e, 86, 0);
+            vbool_enc_bool(e, 140, F_Mode - 1);
+        }
+        vbool_enc_bool(e, 162, 0);
+    }
+    return 0;
+}
+
+var D = 0;
+var E = 0;
+fn push(): i64 { return vp8_decoder_decode(D, Buf, Len, &E); }
+# a key frame whose picture is one value: 128 of DC_PRED, 127 of V_PRED, 129 of H_PRED
+fn key(mode): i64 {
+    fields();
+    F_Mode = mode;
+    frame();
+    return push();
+}
+fn luma(f): i64 {
+    if (f == 0) { return 0 - 1; }
+    return dr_frame_get(f, 0, 5, 5);
+}
+
+fn test_frames() {
+    test_group("frames in, pictures out");
+    fields();
+    F_Key = 0;
+    frame();
+    assert_eq(push(), 0, "an inter frame at the start has no picture");
+    assert_eq(E, VP8_ERR_NO_KEY_FRAME, "and is said");
+    assert_eq(vp8_decoder_err(D), DR_OK, "nothing stops for it");
+    assert_eq(luma(key(1)), 127, "a key frame");
+    assert_eq(E, DR_OK, "goes on from there");
+    assert_eq(vp8_decoder_key_frame(D), 1, "it is one");
+    assert_eq((vp8_decoder_scale_x(D) * 10) + vp8_decoder_scale_y(D), 12, "how it is to be scaled");
+    assert_eq(vp8_decoder_decode(D, Buf, 0, &E), 0, "a frame that an encoder left out");
+    assert_eq(E, DR_OK, "is no error");
+    fields();
+    F_Key = 0; F_From = 1;
+    frame();
+    var f = push();
+    assert_eq(luma(f), 127, "the last picture again");
+    assert_eq(vp8_decoder_key_frame(D), 0, "by an inter frame");
+    assert_eq((dr_frame_width(f) * 1000) + dr_frame_height(f), 16016, "of the key frame's size");
+    F_From = 0; F_Mode = 2; F_Show = 0; F_NewLast = 0; F_NewArf = 1;
+    frame();
+    assert_eq(push(), 0, "one that is not to be shown");
+    assert_eq(E, DR_OK, "is decoded");
+    fields();
+    F_Key = 0; F_From = 3;
+    frame();
+    assert_eq(luma(push()), 129, "and is there to refer to");
+    F_From = 2;
+    frame();
+    assert_eq(luma(push()), 127, "the golden picture is the key frame's");
+    return 0;
+}
+
+# 9.7: who becomes what, the altref picture first. Three pictures of three values, then each copy
+fn refs(gf, arf): i64 {
+    key(1);                                                   # all three 127
+    fields();
+    F_Key = 0; F_Mode = 0; F_NewLast = 0; F_NewGf = 1;        # golden 128
+    frame(); push();
+    F_Mode = 2; F_NewGf = 0; F_NewArf = 1;                    # altref 129
+    frame(); push();
+    fields();
+    F_Key = 0; F_From = 1; F_CopyGf = gf; F_CopyArf = arf;
+    frame(); push();
+    F_CopyGf = 0; F_CopyArf = 0; F_From = 2;
+    F_NewLast = 0;
+    frame();
+    var golden = luma(push());
+    F_From = 3;
+    frame();
+    return (golden * 1000) + luma(push());
+}
+fn test_references() {
+    test_group("the golden and the altref picture");
+    assert_eq(refs(0, 0), 128129, "as they were");
+    assert_eq(refs(1, 0), 127129, "golden the last one");
+    assert_eq(refs(2, 0), 129129, "golden the altref one");
+    assert_eq(refs(0, 1), 128127, "altref the last one");
+    assert_eq(refs(0, 2), 128128, "altref the golden one");
+    assert_eq(refs(2, 2), 128128, "both: the altref one is changed first");
+    assert_eq(refs(2, 1), 127127, "and so here");
+    assert_eq(refs(1, 2), 127128, "golden the last one, altref what golden was");
+    var k = 0;
+    while (k < 2) {
+        key(0);
+        fields();
+        F_Key = 0; F_From = 1;
+        if (k == 0) { F_CopyGf = 3; } else { F_CopyArf = 3; }
+        frame();
+        push();
+        assert_eq(E, DR_ERR_BAD_HEADER, "3 is no picture");
+        vp8_decoder_reset(D);
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn test_errors() {
+    test_group("errors stay, and a reset goes on");
+    key(0);
+    Len = 3;
+    assert_eq(push(), 0, "a key frame cut short");
+    assert_eq(E, DR_ERR_TRUNCATED, "is an error");
+    assert_eq(vp8_decoder_err(D), DR_ERR_TRUNCATED, "that stays");
+    assert_eq(key(1), 0, "whatever comes");
+    assert_eq(E, DR_ERR_TRUNCATED, "is not looked at");
+    assert_eq(vp8_decoder_reset(D), DR_OK, "a reset");
+    fields();
+    F_Key = 0; F_From = 1;
+    frame();
+    push();
+    assert_eq(E, VP8_ERR_NO_KEY_FRAME, "forgets the pictures");
+    assert_eq(luma(key(1)), 127, "and the next key frame begins");
+    # cut anywhere: an error, or bytes that no bool needed
+    fields();
+    F_W = 40; F_H = 40; F_Mode = 2; F_Parts = 1; F_Token = 4;
+    var n = frame();
+    var whole = 0;
+    var cut = 1;
+    while (cut < n) {
+        vp8_decoder_reset(D);
+        var f = vp8_decoder_decode(D, Buf, cut, &E);
+        if (E == DR_OK) {
+            whole = whole + 1;
+            if (luma(f) != 129) { assert_eq(luma(f), 129, "the picture all the same"); }
+        } elif (E != DR_ERR_TRUNCATED) { assert_eq(E, DR_ERR_TRUNCATED, "or it is truncated"); }
+        cut = cut + 1;
+    }
+    assert_eq(whole, 3, "the last partition's bytes but one are not needed");
+    vp8_decoder_reset(D);
+    F_Token = 0;
+    frame();
+    push();
+    assert_eq(E, DR_ERR_TRUNCATED, "a token partition of no bytes");
+    vp8_decoder_reset(D);
+    F_Token = 1; F_H = 16; F_Parts = 3;
+    frame();
+    assert_eq(luma(push()), 129, "eight of them for one row");
+    store8(Buf + Len - 8 - 21, 200);
+    push();
+    assert_eq(E, DR_ERR_TRUNCATED, "one that says it is longer than what is there");
+    vp8_decoder_reset(D);
+    frame();
+    store8(Buf, load8(Buf) | 8);
+    push();
+    assert_eq(E, DR_ERR_UNSUPPORTED, "version 4 and more");
+    vp8_decoder_reset(D);
+    frame();
+    store8(Buf + 3, 0);
+    push();
+    assert_eq(E, VP8_ERR_BAD_START_CODE, "no start code");
+    vp8_decoder_reset(D);
+    var name = vp8_err_name(VP8_ERR_NO_KEY_FRAME);
+    assert(streq(name, "VP8: no key frame yet"), "the codes have names");
+    assert(streq(vp8_err_name(VP8_ERR_BAD_START_CODE), "VP8: bad key frame start code"), "this one too");
+    assert(streq(vp8_err_name(DR_ERR_OVERSIZE), dr_err_name(DR_ERR_OVERSIZE)), "the core's as the core has them");
+    return 0;
+}
+
+fn test_limits() {
+    test_group("sizes, and no decoder");
+    fields();
+    F_W = 33; F_H = 17;
+    frame();
+    assert_eq(vp8_decoder_set_frame_size_limit(D, 560), DR_OK, "one sample fewer than the picture has");
+    push();
+    assert_eq(E, DR_ERR_OVERSIZE, "is too large");
+    vp8_decoder_reset(D);
+    vp8_decoder_set_frame_size_limit(D, 561);
+    var f = push();
+    assert_eq((dr_frame_width(f) * 1000) + dr_frame_height(f), 33017, "as many as it has is not");
+    assert_eq((dr_frame_plane_width(f, 1) * 1000) + dr_frame_plane_height(f, 2), 17009, "chroma rounds up");
+    assert_eq(vp8_decoder_set_frame_size_limit(D, 0 - 1), DR_ERR_BOUNDS, "a limit below 0");
+    vp8_decoder_set_frame_size_limit(D, 0);
+    assert_eq(vp8_decoder_decode(0, Buf, Len, &E), 0, "without a decoder");
+    assert_eq(E, DR_ERR_BOUNDS, "nothing is decoded");
+    var refused = vp8_decoder_reset(0) + vp8_decoder_err(0) + vp8_decoder_set_frame_size_limit(0, 1);
+    assert_eq(refused, 3 * DR_ERR_BOUNDS, "nor done");
+    assert_eq(vp8_decoder_key_frame(0) + vp8_decoder_scale_x(0) + vp8_decoder_scale_y(0), 0, "nor said");
+    return 0;
+}
+
+# a stream of sizes that go up and down; decoded 1: by D, else only made (the frames are made on the heap too)
+fn sizes(decoded): i64 {
+    var k = 0;
+    while (k < 12) {
+        fields();
+        F_W = 16 + (((k * 7) % 12) * 40);
+        F_H = 16 + (((k * 5) % 12) * 30);
+        frame();
+        if ((decoded == 1) && (push() == 0)) { return E; }
+        F_Key = 0; F_From = 1;
+        F_NewGf = k & 1;
+        frame();
+        if ((decoded == 1) && (push() == 0)) { return E; }
+        k = k + 1;
+    }
+    return DR_OK;
+}
+fn test_memory() {
+    test_group("memory");
+    vp8_decoder_reset(D);
+    assert_eq(sizes(1), DR_OK, "pictures of twelve sizes");
+    vp8_decoder_reset(D);
+    sizes(1);
+    var before = dr_alloc_global_bytes();
+    vp8_decoder_reset(D);
+    sizes(1);
+    var both = dr_alloc_global_bytes() - before;
+    before = dr_alloc_global_bytes();
+    sizes(0);
+    assert_eq(both, dr_alloc_global_bytes() - before, "once they have been there it takes nothing for them");
+    return 0;
+}
+
+var O_Key = 0;     # two frames for it, and how long they are
+var O_KeyLen = 0;
+var O_Inter = 0;
+var O_InterLen = 0;
+fn oom_op(a): i64 {
+    var e = 0;
+    var d = vp8_decoder_new();
+    if (d == 0) { return DR_ERR_OOM; }
+    if (vp8_decoder_decode(d, O_Key, O_KeyLen, &e) == 0) { return e; }
+    if (vp8_decoder_decode(d, O_Inter, O_InterLen, &e) == 0) { return e; }
+    return DR_OK;
+}
+fn test_oom() {
+    test_group("no memory");
+    O_Key = alloc(4096);
+    O_Inter = alloc(4096);
+    fields();
+    F_W = 40; F_H = 40;
+    O_KeyLen = frame();
+    dr_copy(O_Key, Buf, O_KeyLen);
+    F_Key = 0; F_From = 1;
+    O_InterLen = frame();
+    dr_copy(O_Inter, Buf, O_InterLen);
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "each allocation that fails is DR_ERR_OOM");
+    assert_gt(n, 15, "over all there are");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    Buf = alloc(65536);
+    D = vp8_decoder_new();
+    test_frames();
+    test_references();
+    test_errors();
+    test_limits();
+    test_memory();
+    test_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

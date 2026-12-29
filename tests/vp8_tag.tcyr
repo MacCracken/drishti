@@ -1,0 +1,252 @@
+# tests/vp8_tag.tcyr — VP8's frame tag and key frame header (RFC 6386 9.1): read, written, and refused. The vectors are
+# built by hand from the RFC, every field said.
+include "src/main.cyr"
+
+# Zero-fill n bytes at b (alloc() does not guarantee zeroed memory).
+fn fx_zero(b, n) {
+    var i = 0;
+    while (i < n) {
+        store8(b + i, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn fx_vp8_key(out_len): i64 {
+    var b = alloc(110);
+    fx_zero(b, 110);
+    store8(b, 0x92);        # tag byte 0
+    store8(b + 1, 0x0C);    # tag byte 1
+    store8(b + 2, 0x00);    # tag byte 2
+    store8(b + 3, 0x9d);    # start code (9.1)
+    store8(b + 4, 0x01);
+    store8(b + 5, 0x2a);
+    store8(b + 6, 0xB0);    # width word LE: 176 | 2<<14
+    store8(b + 7, 0x80);
+    store8(b + 8, 0x90);    # height word LE: 144 | 1<<14
+    store8(b + 9, 0x40);
+    store64(out_len, 110);
+    return b;
+}
+
+fn test_vp8_parse_keyframe() {
+    var flen = 0;
+    var b = fx_vp8_key(&flen);
+    var e = 0;
+    var h = vp8_parse_frame_hdr(b, flen, &e);
+    assert(h != 0, "keyframe header parses");
+    assert_eq(e, DR_OK, "no error");
+    assert_eq(vp8_hdr_key_frame(h), 1, "key frame (tag bit 0 inverted)");
+    assert_eq(vp8_hdr_version(h), 1, "version 1");
+    assert_eq(vp8_hdr_show_frame(h), 1, "show_frame 1");
+    assert_eq(vp8_hdr_part_size(h), 100, "first_part_size 100");
+    assert_eq(vp8_hdr_width(h), 176, "width 176");
+    assert_eq(vp8_hdr_height(h), 144, "height 144");
+    assert_eq(vp8_hdr_hscale(h), 2, "hscale 2");
+    assert_eq(vp8_hdr_vscale(h), 1, "vscale 1");
+    assert_eq(vp8_hdr_size(h), 10, "keyframe chunk is 10 bytes");
+    return 0;
+}
+
+fn test_vp8_parse_interframe() {
+    # Interframe tag: bit0 = 1 (NOT key), version 0, show 1, size 1:
+    # tmp = 1 | (1<<4) | (1<<5) = 49 -> bytes 31 00 00; chunk is 3
+    # bytes, no start code / dimensions; then the 1-byte partition (the
+    # smallest libvpx accepts: a 0-byte first partition is corrupt).
+    var b = alloc(4);
+    store8(b, 0x31);
+    store8(b + 1, 0x00);
+    store8(b + 2, 0x00);
+    store8(b + 3, 0x00);    # first partition: 1 byte
+    var e = 0;
+    var h = vp8_parse_frame_hdr(b, 4, &e);
+    assert(h != 0, "interframe header parses");
+    assert_eq(e, DR_OK, "no error");
+    assert_eq(vp8_hdr_key_frame(h), 0, "not a key frame");
+    assert_eq(vp8_hdr_show_frame(h), 1, "show_frame 1");
+    assert_eq(vp8_hdr_part_size(h), 1, "part_size 1");
+    assert_eq(vp8_hdr_width(h), 0, "no width on interframes");
+    assert_eq(vp8_hdr_size(h), 3, "interframe chunk is 3 bytes");
+    return 0;
+}
+
+fn test_vp8_faults() {
+    var e = 0;
+    # Truncation: shorter than the 3-byte tag.
+    var b2 = alloc(2);
+    fx_zero(b2, 2);
+    assert_eq(vp8_parse_frame_hdr(b2, 2, &e), 0, "2-byte buffer rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "tag truncation code");
+    # Negative length.
+    assert_eq(vp8_parse_frame_hdr(b2, 0 - 1, &e), 0, "negative len rejected");
+    assert_eq(e, DR_ERR_BOUNDS, "negative len code");
+    # Keyframe cut before the dimension block (len 9 < 10).
+    var flen = 0;
+    var bk = fx_vp8_key(&flen);
+    assert_eq(vp8_parse_frame_hdr(bk, 9, &e), 0, "cut keyframe rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "keyframe truncation code");
+    # Lying first_part_size: the 10 header bytes alone leave 0 bytes of
+    # partition but the tag claims 100 (9.1: partition follows the chunk).
+    assert_eq(vp8_parse_frame_hdr(bk, 10, &e), 0, "lying part_size rejected");
+    assert_eq(e, DR_ERR_TRUNCATED, "lying-size code");
+    # Corrupt start code (9.1 vet-via-sync-code).
+    var bs = fx_vp8_key(&flen);
+    store8(bs + 3, 0x9C);
+    assert_eq(vp8_parse_frame_hdr(bs, flen, &e), 0, "bad start code rejected");
+    assert_eq(e, VP8_ERR_BAD_START_CODE, "start-code error is the family code");
+    # Version above 3 (9.1 defines 0-3): tag tmp = 4<<1 = 8 -> 08 00 00.
+    var bv = alloc(3);
+    store8(bv, 0x08);
+    store8(bv + 1, 0x00);
+    store8(bv + 2, 0x00);
+    assert_eq(vp8_parse_frame_hdr(bv, 3, &e), 0, "version 4 rejected");
+    assert_eq(e, DR_ERR_UNSUPPORTED, "undefined-version code");
+    # A zero first-partition size: libvpx vp8_decode_frame refuses it
+    # ("Corrupt partition 0 length"). Interframe tag bit0 = 1, version 0,
+    # show 1, size 0: tmp = 1 | (1<<4) = 17 -> bytes 11 00 00.
+    var bz = alloc(3);
+    store8(bz, 0x11);
+    store8(bz + 1, 0x00);
+    store8(bz + 2, 0x00);
+    assert_eq(vp8_parse_frame_hdr(bz, 3, &e), 0, "0-byte first partition rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "zero partition size -> bad header");
+    # The same on a keyframe: tag 10 00 00 (key, version 0, show 1,
+    # size 0), start code, 16x16 (10 00 / 10 00).
+    var bkz = alloc(10);
+    store8(bkz, 0x10); store8(bkz + 1, 0x00); store8(bkz + 2, 0x00);
+    store8(bkz + 3, 0x9d); store8(bkz + 4, 0x01); store8(bkz + 5, 0x2a);
+    store8(bkz + 6, 0x10); store8(bkz + 7, 0x00);   # width 16, hscale 0
+    store8(bkz + 8, 0x10); store8(bkz + 9, 0x00);   # height 16, vscale 0
+    assert_eq(vp8_parse_frame_hdr(bkz, 10, &e), 0, "keyframe 0-byte partition rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "keyframe zero partition size -> bad header");
+    # Zero keyframe dimensions: libvpx vp8_peek_si_internal refuses
+    # !(w && h) as a corrupt frame. Tag 30 00 00 (key, version 0, show
+    # 1, size 1), start code, then the width/height words, then the
+    # 1-byte partition. Each axis at 0 (first invalid) and 1 (last
+    # valid), the other axis held at 1.
+    var bd = alloc(11);
+    store8(bd, 0x30); store8(bd + 1, 0x00); store8(bd + 2, 0x00);
+    store8(bd + 3, 0x9d); store8(bd + 4, 0x01); store8(bd + 5, 0x2a);
+    store8(bd + 6, 0x00); store8(bd + 7, 0x00);     # width 0
+    store8(bd + 8, 0x01); store8(bd + 9, 0x00);     # height 1
+    store8(bd + 10, 0x00);                          # partition byte
+    assert_eq(vp8_parse_frame_hdr(bd, 11, &e), 0, "width 0 keyframe rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "width 0 -> bad header");
+    store8(bd + 6, 0x00); store8(bd + 7, 0x40);     # width 0 under hscale 1
+    assert_eq(vp8_parse_frame_hdr(bd, 11, &e), 0, "width 0 with a scale code rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "the 14-bit width is what counts");
+    store8(bd + 6, 0x01); store8(bd + 7, 0x00);     # width 1
+    store8(bd + 8, 0x00); store8(bd + 9, 0x00);     # height 0
+    assert_eq(vp8_parse_frame_hdr(bd, 11, &e), 0, "height 0 keyframe rejected");
+    assert_eq(e, DR_ERR_BAD_HEADER, "height 0 -> bad header");
+    store8(bd + 8, 0x01);                           # height 1
+    var h1 = vp8_parse_frame_hdr(bd, 11, &e);
+    assert(h1 != 0, "1x1 keyframe with a 1-byte partition parses");
+    assert_eq(e, DR_OK, "1x1 -> ok");
+    assert_eq(vp8_hdr_width(h1), 1, "width 1");
+    assert_eq(vp8_hdr_height(h1), 1, "height 1");
+    return 0;
+}
+
+fn test_vp8_write_roundtrip() {
+    var e = 0;
+    var h = vp8_hdr_new(1, 1, 1, 100, 176, 144, 2, 1, &e);
+    assert(h != 0, "builder accepts valid keyframe fields");
+    assert_eq(e, DR_OK, "no build error");
+    var wlen = 0;
+    var w = vp8_write_frame_hdr(h, &wlen);
+    assert(w != 0, "writer emits");
+    assert_eq(wlen, 10, "keyframe chunk writes 10 bytes");
+    # Byte-exact against the hand-packed fixture (its first 10 bytes).
+    var flen = 0;
+    var fx = fx_vp8_key(&flen);
+    var same = 1;
+    var i = 0;
+    while (i < 10) {
+        if (load8(w + i) != load8(fx + i)) { same = 0; }
+        i = i + 1;
+    }
+    assert_eq(same, 1, "written bytes match the hand-packed vector");
+    # And parse-back over a buffer with the claimed partition present.
+    var full = alloc(110);
+    fx_zero(full, 110);
+    memcpy(full, w, 10);
+    var h2 = vp8_parse_frame_hdr(full, 110, &e);
+    assert(h2 != 0, "written header parses back");
+    assert_eq(vp8_hdr_width(h2), 176, "width survives the round-trip");
+    assert_eq(vp8_hdr_vscale(h2), 1, "vscale survives the round-trip");
+    # Interframe write: 3 bytes, matches the hand vector 31 00 00
+    # (test_vp8_parse_interframe: not key, version 0, show 1, size 1).
+    var hi = vp8_hdr_new(0, 0, 1, 1, 0, 0, 0, 0, &e);
+    assert(hi != 0, "interframe header builds (size 1, no dimensions)");
+    if (hi == 0) { return 0; }
+    var wi = vp8_write_frame_hdr(hi, &wlen);
+    assert_eq(wlen, 3, "interframe chunk writes 3 bytes");
+    assert_eq(load8(wi), 0x31, "interframe tag byte 0");
+    assert_eq(load8(wi + 1), 0x00, "interframe tag byte 1");
+    assert_eq(load8(wi + 2), 0x00, "interframe tag byte 2");
+    return 0;
+}
+
+fn test_vp8_builder_faults() {
+    var e = 0;
+    assert_eq(vp8_hdr_new(1, 5, 1, 1, 16, 16, 0, 0, &e), 0, "version 5 refused");
+    assert_eq(e, DR_ERR_UNSUPPORTED, "version bound code");
+    assert_eq(vp8_hdr_new(1, 0, 1, 1, 0x4000, 16, 0, 0, &e), 0, "width 2^14 refused");
+    assert_eq(e, DR_ERR_BOUNDS, "width bound code");
+    assert_eq(vp8_hdr_new(1, 0, 1, 0x80000, 16, 16, 0, 0, &e), 0, "part_size 2^19 refused");
+    assert_eq(e, DR_ERR_BOUNDS, "part_size bound code");
+    assert_eq(vp8_hdr_new(1, 0, 1, 1, 16, 16, 4, 0, &e), 0, "hscale 4 refused");
+    assert_eq(e, DR_ERR_BOUNDS, "hscale bound code");
+    # The builder refuses what the parser refuses (a written header must
+    # parse back): a zero first-partition size, zero keyframe dimensions.
+    assert_eq(vp8_hdr_new(0, 0, 1, 0, 0, 0, 0, 0, &e), 0, "part_size 0 refused");
+    assert_eq(e, DR_ERR_BOUNDS, "part_size 0 code");
+    assert_eq(vp8_hdr_new(1, 0, 1, 1, 0, 16, 0, 0, &e), 0, "keyframe width 0 refused");
+    assert_eq(e, DR_ERR_BOUNDS, "keyframe width 0 code");
+    assert_eq(vp8_hdr_new(1, 0, 1, 1, 16, 0, 0, 0, &e), 0, "keyframe height 0 refused");
+    assert_eq(e, DR_ERR_BOUNDS, "keyframe height 0 code");
+    var hb = vp8_hdr_new(1, 0, 1, 1, 1, 1, 0, 0, &e);
+    assert(hb != 0, "1x1 keyframe, 1-byte partition: the smallest builds");
+    assert_eq(e, DR_OK, "1x1 builds clean");
+    assert(vp8_hdr_new(0, 0, 1, 1, 0, 0, 0, 0, &e) != 0, "interframes carry no dimensions: 0x0 builds");
+    return 0;
+}
+
+# every allocation it makes can fail
+fn vp8_tag_oom_op(a): i64 {
+    var l = 0;
+    var e = 0;
+    var b = fx_vp8_key(&l);   # fixtures are raw allocations, never failed
+    if (vp8_parse_frame_hdr(b, l, &e) == 0) { return e; }
+    var h = vp8_hdr_new(1, 1, 1, 100, 176, 144, 2, 1, &e);
+    if (h == 0) { return e; }
+    var wl = 0;
+    if (vp8_write_frame_hdr(h, &wl) == 0) { return DR_ERR_OOM; }   # a valid header: 0 is its allocation failing
+    return DR_OK;
+}
+fn test_vp8_tag_oom() {
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&vp8_tag_oom_op, 0, &n), 0, "read, built and written: every failure is DR_ERR_OOM");
+    assert_gt(n, 2, "...over every allocation they make");
+    assert_eq(VP8_ERR_BAD_START_CODE, 70, "VP8's codes begin at 70");
+    assert_eq(VP8_ERR_NO_KEY_FRAME, 71, "and end below VP9's 75");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("vp8 parse");
+    test_vp8_parse_keyframe();
+    test_vp8_parse_interframe();
+    test_vp8_faults();
+    test_group("vp8 write");
+    test_vp8_write_roundtrip();
+    test_vp8_builder_faults();
+    test_group("out of memory, and the codes");
+    test_vp8_tag_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

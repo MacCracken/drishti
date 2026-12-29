@@ -1,0 +1,348 @@
+# tests/vpx_bool.tcyr — the boolean arithmetic coder that VP8 and VP9 share (RFC 6386 7.3; VP9 9.2), decoder and
+# encoder: round trips, hand-computed known answers, truncation and bounds faults, and the end of the buffer at VP9
+# 9.2's BoolMaxBits. What a VP8 stream's bools are is tests/vp8.tcyr's.
+include "src/main.cyr"
+
+# Zero-fill n bytes at b (alloc() does not guarantee zeroed memory).
+fn fx_zero(b, n) {
+    var i = 0;
+    while (i < n) {
+        store8(b + i, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn test_vbool_kat_empty_flush() {
+    # init_bool_encoder: range=255 bottom=0 bit_count=24. Flushing with
+    # nothing encoded: no carry (bit 8 of 0), v stays 0 -> exactly the
+    # 4 zero-padding bytes of flush_bool_encoder.
+    var e = vbool_enc_init(16);
+    assert(e != 0, "encoder allocates");
+    var n = vbool_enc_flush(e);
+    assert_eq(n, 4, "empty flush emits exactly 4 pad bytes");
+    var buf = vbool_enc_buf(e);
+    assert_eq(load8(buf), 0, "pad byte 0 is 0x00");
+    assert_eq(load8(buf + 1), 0, "pad byte 1 is 0x00");
+    assert_eq(load8(buf + 2), 0, "pad byte 2 is 0x00");
+    assert_eq(load8(buf + 3), 0, "pad byte 3 is 0x00");
+    assert_eq(vbool_enc_err(e), DR_OK, "no error");
+    return 0;
+}
+
+fn test_vbool_kat_single_one() {
+    # One bool=1 at prob 128: split = 1+((254*128)>>8) = 128;
+    # bottom=128, range=127 -> renorm once: range=254, bottom=256,
+    # bit_count=23. Flush: no carry (bit 9 of 256 = 0);
+    # v = 256<<7 = 32768; c = 23>>3 = 2 byte-shifts -> v = 0x80000000;
+    # emitted bytes: 80 00 00 00.
+    var e = vbool_enc_init(16);
+    assert_eq(vbool_enc_bool(e, 128, 1), DR_OK, "encode 1 @128 ok");
+    var n = vbool_enc_flush(e);
+    assert_eq(n, 4, "single bool flushes to 4 bytes");
+    var buf = vbool_enc_buf(e);
+    assert_eq(load8(buf), 0x80, "KAT byte 0 = 0x80");
+    assert_eq(load8(buf + 1), 0, "KAT byte 1 = 0x00");
+    assert_eq(load8(buf + 2), 0, "KAT byte 2 = 0x00");
+    assert_eq(load8(buf + 3), 0, "KAT byte 3 = 0x00");
+    # And the decoder reads the 1 back: value primes to 0x8000,
+    # split<<8 = 0x8000, value >= split<<8 -> 1.
+    var d = vbool_dec_init(buf, n);
+    assert_eq(vbool_dec_bool(d, 128), 1, "decoder reads the 1 back");
+    assert_eq(vbool_dec_err(d), DR_OK, "decode clean");
+    return 0;
+}
+
+fn test_vbool_roundtrip_bools() {
+    # 12 bools across skewed and midpoint probabilities: the decoder
+    # must reproduce the exact sequence with the same prob schedule.
+    var bits = alloc(12);
+    store8(bits, 1); store8(bits + 1, 0); store8(bits + 2, 1);
+    store8(bits + 3, 1); store8(bits + 4, 0); store8(bits + 5, 0);
+    store8(bits + 6, 1); store8(bits + 7, 0); store8(bits + 8, 1);
+    store8(bits + 9, 1); store8(bits + 10, 1); store8(bits + 11, 0);
+    var probs = alloc(12);
+    store8(probs, 1); store8(probs + 1, 64); store8(probs + 2, 128);
+    store8(probs + 3, 200); store8(probs + 4, 254); store8(probs + 5, 128);
+    store8(probs + 6, 30); store8(probs + 7, 30); store8(probs + 8, 240);
+    store8(probs + 9, 128); store8(probs + 10, 77); store8(probs + 11, 254);
+    var e = vbool_enc_init(16);
+    var i = 0;
+    while (i < 12) {
+        assert_eq(vbool_enc_bool(e, load8(probs + i), load8(bits + i)), DR_OK, "encode bool ok");
+        i = i + 1;
+    }
+    var n = vbool_enc_flush(e);
+    assert(n >= 4, "flushed stream is >= 4 bytes");
+    var d = vbool_dec_init(vbool_enc_buf(e), n);
+    i = 0;
+    while (i < 12) {
+        assert_eq(vbool_dec_bool(d, load8(probs + i)), load8(bits + i), "round-trip bool matches");
+        i = i + 1;
+    }
+    assert_eq(vbool_dec_err(d), DR_OK, "round-trip decode clean");
+    return 0;
+}
+
+fn test_vbool_roundtrip_literals() {
+    # read_literal/write_literal inverses, incl. the n=0 no-op, the
+    # n=32 boundary, and above-n bits being masked by the encoder.
+    var e = vbool_enc_init(16);
+    assert_eq(vbool_enc_literal(e, 0, 0), DR_OK, "n=0 literal is a no-op");
+    assert_eq(vbool_enc_literal(e, 5, 4), DR_OK, "4-bit literal");
+    assert_eq(vbool_enc_literal(e, 255, 8), DR_OK, "8-bit literal");
+    assert_eq(vbool_enc_literal(e, 12345, 19), DR_OK, "19-bit literal");
+    assert_eq(vbool_enc_literal(e, 4294967295, 32), DR_OK, "32-bit all-ones literal");
+    assert_eq(vbool_enc_literal(e, 0x1F0, 4), DR_OK, "bits above n are masked");
+    var n = vbool_enc_flush(e);
+    var d = vbool_dec_init(vbool_enc_buf(e), n);
+    assert_eq(vbool_dec_literal(d, 0), 0, "n=0 literal reads 0");
+    assert_eq(vbool_dec_literal(d, 4), 5, "4-bit literal round-trips");
+    assert_eq(vbool_dec_literal(d, 8), 255, "8-bit literal round-trips");
+    assert_eq(vbool_dec_literal(d, 19), 12345, "19-bit literal round-trips");
+    assert_eq(vbool_dec_literal(d, 32), 4294967295, "32-bit literal round-trips");
+    assert_eq(vbool_dec_literal(d, 4), 0, "masked literal kept only low n bits");
+    assert_eq(vbool_dec_err(d), DR_OK, "literal round-trip clean");
+    return 0;
+}
+
+fn test_vbool_roundtrip_signed() {
+    # Sign-magnitude signed values (RFC 6386 9.x, e.g. 9.6 delta_q):
+    # n-bit magnitude then sign bool, sign 1 = negative.
+    var e = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e, 5, 4), DR_OK, "encode +5");
+    assert_eq(vbool_enc_signed(e, 0 - 5, 4), DR_OK, "encode -5");
+    assert_eq(vbool_enc_signed(e, 0, 4), DR_OK, "encode 0");
+    assert_eq(vbool_enc_signed(e, 15, 4), DR_OK, "encode +15 (max 4-bit mag)");
+    assert_eq(vbool_enc_signed(e, 0 - 15, 4), DR_OK, "encode -15");
+    var n = vbool_enc_flush(e);
+    var d = vbool_dec_init(vbool_enc_buf(e), n);
+    assert_eq(vbool_dec_signed(d, 4), 5, "+5 round-trips");
+    assert_eq(vbool_dec_signed(d, 4), 0 - 5, "-5 round-trips");
+    assert_eq(vbool_dec_signed(d, 4), 0, "0 round-trips");
+    assert_eq(vbool_dec_signed(d, 4), 15, "+15 round-trips");
+    assert_eq(vbool_dec_signed(d, 4), 0 - 15, "-15 round-trips");
+    assert_eq(vbool_dec_err(d), DR_OK, "signed round-trip clean");
+    return 0;
+}
+
+fn test_vbool_roundtrip_bulk() {
+    # 100 8-bit literals — exercises encoder growth (output > the 16-byte
+    # hint) and sustained renormalization on both sides.
+    var e = vbool_enc_init(16);
+    var i = 0;
+    while (i < 100) {
+        assert_eq(vbool_enc_literal(e, (i * 37) & 255, 8), DR_OK, "bulk encode ok");
+        i = i + 1;
+    }
+    var n = vbool_enc_flush(e);
+    assert(n > 16, "bulk stream outgrew the capacity hint");
+    var d = vbool_dec_init(vbool_enc_buf(e), n);
+    var ok = 1;
+    i = 0;
+    while (i < 100) {
+        if (vbool_dec_literal(d, 8) != ((i * 37) & 255)) { ok = 0; }
+        i = i + 1;
+    }
+    assert_eq(ok, 1, "all 100 literals round-trip");
+    assert_eq(vbool_dec_err(d), DR_OK, "bulk decode clean");
+    return 0;
+}
+
+fn test_vbool_faults() {
+    # Encoder: prob out of range latches sticky DR_ERR_BOUNDS; later
+    # writes are no-ops preserving the first code; flush returns 0.
+    var e = vbool_enc_init(16);
+    assert_eq(vbool_enc_bool(e, 256, 1), DR_ERR_BOUNDS, "prob 256 rejected");
+    assert_eq(vbool_enc_err(e), DR_ERR_BOUNDS, "encoder error sticky");
+    assert_eq(vbool_enc_bool(e, 128, 1), DR_ERR_BOUNDS, "faulted encoder is a no-op");
+    assert_eq(vbool_enc_flush(e), 0, "faulted encoder flushes to 0");
+    # Encoder: literal n out of range; signed magnitude overflow.
+    var e2 = vbool_enc_init(16);
+    assert_eq(vbool_enc_literal(e2, 1, 33), DR_ERR_BOUNDS, "literal n=33 rejected");
+    var e3 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e3, 16, 4), DR_ERR_BOUNDS, "magnitude 16 overflows 4 bits");
+    var e4 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e4, 0 - 16, 4), DR_ERR_BOUNDS, "magnitude -16 overflows 4 bits");
+    # INT64_MIN: 0 - value wraps back to INT64_MIN, a negative
+    # "magnitude"; the range must be checked before negating.
+    var e5 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e5, 0 - 9223372036854775807 - 1, 4), DR_ERR_BOUNDS, "i64 min magnitude refused");
+    assert_eq(vbool_enc_err(e5), DR_ERR_BOUNDS, "...and latched");
+    # Both ends at n = 32 (|value| < 2^32) and n = 0 (only 0 fits).
+    var e6 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e6, 0 - 4294967295, 32), DR_OK, "-(2^32 - 1) fits 32 bits");
+    assert_eq(vbool_enc_signed(e6, 4294967295, 32), DR_OK, "2^32 - 1 fits 32 bits");
+    assert_eq(vbool_enc_signed(e6, 0, 0), DR_OK, "0 fits 0 bits");
+    var e7 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e7, 0 - 4294967296, 32), DR_ERR_BOUNDS, "-(2^32) overflows 32 bits");
+    var e8 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e8, 4294967296, 32), DR_ERR_BOUNDS, "2^32 overflows 32 bits");
+    var e9 = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e9, 0 - 1, 0), DR_ERR_BOUNDS, "-1 overflows 0 bits");
+    # Decoder: negative len refuses construction; prob/n bounds latch.
+    var b = alloc(4);
+    fx_zero(b, 4);
+    assert_eq(vbool_dec_init(b, 0 - 1), 0, "negative len refused");
+    var d = vbool_dec_init(b, 4);
+    assert_eq(vbool_dec_bool(d, 300), 0, "decoder prob 300 returns 0");
+    assert_eq(vbool_dec_err(d), DR_ERR_BOUNDS, "decoder error sticky");
+    var d2 = vbool_dec_init(b, 4);
+    assert_eq(vbool_dec_literal(d2, 33), 0, "decoder literal n=33 returns 0");
+    assert_eq(vbool_dec_err(d2), DR_ERR_BOUNDS, "decoder n-bound sticky");
+    return 0;
+}
+
+fn test_vbool_truncation() {
+    # A 0-byte buffer starts truncated: VP9 9.2.1 init_bool reads
+    # BoolValue = f(8), and libvpx's has_error is set at once.
+    var b = alloc(4);
+    fx_zero(b, 4);
+    var d0 = vbool_dec_init(b, 0);
+    assert_eq(vbool_dec_err(d0), DR_ERR_TRUNCATED, "0-byte stream starts truncated");
+    assert_eq(vbool_dec_bool(d0, 128), 0, "truncated decoder returns 0");
+    # A 1-byte buffer does NOT: its one byte fills the 8-bit algorithm
+    # window and BoolMaxBits = 8 * 1 - 8 = 0 (the RFC's second priming
+    # byte is lookahead, primed as zero). test_vbool_tight_partition
+    # drives one to its first shift.
+    var d1 = vbool_dec_init(b, 1);
+    assert_eq(vbool_dec_err(d1), DR_OK, "1-byte stream starts clean");
+    # Cutting a valid stream mid-way: decoding far past the cut must
+    # latch DR_ERR_TRUNCATED, never crash or hang; later reads return 0.
+    var e = vbool_enc_init(16);
+    var i = 0;
+    while (i < 100) {
+        vbool_enc_literal(e, (i * 37) & 255, 8);
+        i = i + 1;
+    }
+    var n = vbool_enc_flush(e);
+    var dcut = vbool_dec_init(vbool_enc_buf(e), n - 60);
+    i = 0;
+    while (i < 100) {
+        vbool_dec_literal(dcut, 8);
+        i = i + 1;
+    }
+    assert_eq(vbool_dec_err(dcut), DR_ERR_TRUNCATED, "cut stream latches TRUNCATED");
+    assert_eq(vbool_dec_literal(dcut, 8), 0, "post-fault reads return 0");
+    assert_eq(vbool_dec_err(dcut), DR_ERR_TRUNCATED, "first code preserved");
+    return 0;
+}
+
+# The 12 (prob, bit) symbols of the tight-partition vector, in order:
+#   (60,1) (10,1) (200,0) (10,0) (10,1) (250,1) (10,0) (250,1)
+#   (128,0) (10,1) (60,0) (128,1)
+# Their renormalisations total S = 24 shifts. The RFC encoder flushes
+# them to 49 d9 b4 ec 00; 24 = 8 * 4 - 8, so the first 4 bytes hold
+# every bit the decode consumes.
+fn fx_vbool_tight_syms(probs, bits) {
+    store8(probs, 60);  store8(bits, 1);
+    store8(probs + 1, 10);  store8(bits + 1, 1);
+    store8(probs + 2, 200); store8(bits + 2, 0);
+    store8(probs + 3, 10);  store8(bits + 3, 0);
+    store8(probs + 4, 10);  store8(bits + 4, 1);
+    store8(probs + 5, 250); store8(bits + 5, 1);
+    store8(probs + 6, 10);  store8(bits + 6, 0);
+    store8(probs + 7, 250); store8(bits + 7, 1);
+    store8(probs + 8, 128); store8(bits + 8, 0);
+    store8(probs + 9, 10);  store8(bits + 9, 1);
+    store8(probs + 10, 60); store8(bits + 10, 0);
+    store8(probs + 11, 128); store8(bits + 11, 1);
+    return 0;
+}
+
+# Decode the 12 tight-partition symbols from d; 1 if every bit matches.
+fn fx_vbool_tight_decode(d, probs, bits): i64 {
+    var ok = 1;
+    var i = 0;
+    while (i < 12) {
+        if (vbool_dec_bool(d, load8(probs + i)) != load8(bits + i)) { ok = 0; }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn test_vbool_tight_partition() {
+    var probs = alloc(12);   # bytes: one 8-bit probability per symbol
+    var bits = alloc(12);    # bytes: the encoded bit per symbol
+    fx_vbool_tight_syms(probs, bits);
+    var b = alloc(4);        # bytes: the tight partition
+    store8(b, 0x49); store8(b + 1, 0xD9); store8(b + 2, 0xB4); store8(b + 3, 0xEC);
+    # LAST VALID: S = 24 = 8 * 4 - 8 spends BoolMaxBits exactly.
+    var d = vbool_dec_init(b, 4);
+    assert_eq(fx_vbool_tight_decode(d, probs, bits), 1, "all 12 symbols decode from the tight 4 bytes");
+    assert_eq(vbool_dec_err(d), DR_OK, "S = 24 = 8*4 - 8: a tight partition is not truncated");
+    assert_eq(vbool_dec_pos(d), 4, "every byte shifted in, the position never past len");
+    # A 13th symbol at prob 191 takes no shift: S stays 24, still clean.
+    assert_eq(vbool_dec_bool(d, 191), 0, "no-shift 13th symbol decodes 0");
+    assert_eq(vbool_dec_err(d), DR_OK, "no shift, no truncation");
+    # FIRST INVALID: a 13th symbol at prob 95 takes exactly one shift,
+    # S = 25 = 8 * 4 - 7, which brings a bit from past the end into the
+    # algorithm window.
+    var d2 = vbool_dec_init(b, 4);
+    assert_eq(fx_vbool_tight_decode(d2, probs, bits), 1, "the 12 symbols again");
+    assert_eq(vbool_dec_bool(d2, 95), 0, "13th symbol decodes (resolved before renormalisation)");
+    assert_eq(vbool_dec_err(d2), DR_ERR_TRUNCATED, "S = 25 = 8*4 - 7: the first shift past the end latches");
+    assert_eq(vbool_dec_bool(d2, 128), 0, "later calls return 0");
+    # Cut one byte shorter, the same symbols run past BoolMaxBits = 16.
+    var d3 = vbool_dec_init(b, 3);
+    fx_vbool_tight_decode(d3, probs, bits);
+    assert_eq(vbool_dec_err(d3), DR_ERR_TRUNCATED, "3 bytes cannot hold 24 shifts");
+    # A 1-byte buffer 0xFF: BoolMaxBits = 0, so its first shift is its
+    # first error. value = 0xFF00, range 255:
+    #   prob 1:   split 1,   0xFF00 >= 0x100  -> 1, range 254, no shift
+    #   prob 1:   split 1,   0xFE00 >= 0x100  -> 1, range 253, no shift
+    #   prob 255: split 252, 0xFD00 - 0x100 = 0xFC00 >= 0xFC00 -> 1,
+    #             range 1 -> 7 shifts past the end
+    var one = alloc(1);      # bytes
+    store8(one, 0xFF);
+    var d4 = vbool_dec_init(one, 1);
+    assert_eq(vbool_dec_bool(d4, 1), 1, "1-byte: prob 1 decodes 1, no shift");
+    assert_eq(vbool_dec_bool(d4, 1), 1, "1-byte: again");
+    assert_eq(vbool_dec_err(d4), DR_OK, "S = 0 = 8*1 - 8: clean");
+    assert_eq(vbool_dec_bool(d4, 255), 1, "the latching call still returns its bool (1)");
+    assert_eq(vbool_dec_err(d4), DR_ERR_TRUNCATED, "its 7 shifts run past BoolMaxBits = 0");
+    assert_eq(vbool_dec_bool(d4, 1), 0, "later calls return 0");
+    assert_eq(vbool_dec_pos(d4), 1, "the position never passes len");
+    return 0;
+}
+
+# every allocation it makes can fail
+fn vbool_oom_op(a): i64 {
+    var b[32];   # bytes
+    fx_zero(&b, 32);
+    if (vbool_dec_init(&b, 32) == 0) { return DR_ERR_OOM; }
+    var enc = vbool_enc_init(16);
+    if (enc == 0) { return DR_ERR_OOM; }
+    var i = 0;
+    while (i < 200) { vbool_enc_literal(enc, i & 255, 8); i = i + 1; }
+    if (vbool_enc_flush(enc) == 0) { return vbool_enc_err(enc); }
+    return DR_OK;
+}
+fn test_vbool_oom() {
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&vbool_oom_op, 0, &n), 0, "the bool coders: every failure is DR_ERR_OOM");
+    assert_gt(n, 3, "...over every allocation they make");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("vbool known-answer");
+    test_vbool_kat_empty_flush();
+    test_vbool_kat_single_one();
+    test_group("vbool round-trips");
+    test_vbool_roundtrip_bools();
+    test_vbool_roundtrip_literals();
+    test_vbool_roundtrip_signed();
+    test_vbool_roundtrip_bulk();
+    test_group("vbool faults");
+    test_vbool_faults();
+    test_vbool_truncation();
+    test_vbool_tight_partition();
+    test_group("out of memory");
+    test_vbool_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

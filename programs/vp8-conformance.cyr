@@ -1,0 +1,213 @@
+# drishti VP8 conformance driver (0.11.0) — decode a VP8 file drishti did NOT produce, for scripts/conformance-vp8.py to
+# judge against the MD5s published for it, against libvpx (scripts/refs/vpx_ref.py) and against ffmpeg.
+#
+# I/O contract (fixed paths, relative to the working directory, which the harness makes one per case):
+#   IN   build/vp8-input.ivf    the stream, an IVF file
+#   OUT  build/vp8-out.yuv      the pictures that are shown, one behind the other: Y, U and V by rows, a byte a sample,
+#                               no padding
+#   OUT  build/vp8-frames.txt   for each frame what VPX_TRACE has of it (scripts/refs/vpx_ref.py): its line F, a line b
+#                               for each bool decoder where this program is built with VBOOL_TRACE, and its line p;
+#                               "E n CODE" for one that is not decoded
+#   OUT  build/vp8-bools.bin    with VBOOL_TRACE, where build/vp8-words is there when it begins: every bool, as
+#                               VPX_BOOLS has them, but in the order they are read
+#   stdout: a SUMMARY line, last: "SUMMARY frames=N pictures=N passed=N error=E", E what stopped the decoder. Exit 0
+#   when the files are whole.
+#
+# After an error it goes on as docs/api.md says: a reset, and what comes before the next key frame is passed over. With
+# build/vp8-poison there when it begins, all memory but the caller's is filled with garbage before it is used.
+#
+# Build: cyrius build programs/vp8-conformance.cyr build/drishti-vp8-conformance
+#        cyrius build -D VBOOL_TRACE programs/vp8-conformance.cyr build/drishti-vp8-bools
+
+include "src/main.cyr"
+
+enum Vp8cConst {
+    VP8C_MAX_INPUT = 268435456;   # 256 MiB
+    VP8C_FACTOR    = 1000003;
+}
+var Vp8c_Out = 0;
+var Vp8c_Frames = 0;
+var Vp8c_Words = 0;
+var Vp8c_Row = 0;      # a row of samples as bytes
+var Vp8c_Bad = 0;      # 1 when something could not be written
+
+fn vp8c_write(fd, p, n): i64 {
+    while (n > 0) {
+        var w = file_write(fd, p, n);
+        if (w <= 0) { Vp8c_Bad = 1; return 0; }
+        p = p + w;
+        n = n - w;
+    }
+    return 0;
+}
+fn vp8c_hex(x): i64 {
+    var i = 60;
+    while (i >= 0) {
+        dr_tr_putc(load8("0123456789abcdef" + ((x >> i) & 15)));
+        i = i - 4;
+    }
+    return 0;
+}
+fn vp8c_field(name: cstring, v): i64 {
+    dr_tr_text(name);
+    return dr_tr_num(v);
+}
+fn vp8c_flush(fd): i64 {
+    vp8c_write(fd, dr_tr_buf(), dr_tr_len());
+    dr_tr_clear();
+    return 0;
+}
+
+# x over the whole macroblocks of a picture, as vpx_ref.py's trace has it; 0 for none
+fn vp8c_sum(f): i64 {
+    var x = 7;
+    var c = 0;
+    while (c < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_alloc_h(f, c)) {
+            var p = dr_frame_plane_ptr(f, c) + (y * dr_frame_plane_stride(f, c) * 2);
+            var end = p + (dr_frame_plane_alloc_w(f, c) * 2);
+            while (p < end) { x = (x * VP8C_FACTOR) ^ load16(p); p = p + 2; }
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    return x;
+}
+# a line b for each decoder of the frame, out of the words in the trace, which it empties
+fn vp8c_bools(parts): i64 {
+    var x[72];   # bytes: 9 i64, and so the next
+    var n[72];
+    var i = 0;
+    while (i <= parts) { store64(&x + (i * 8), 7); store64(&n + (i * 8), 0); i = i + 1; }
+    var p = dr_tr_buf();
+    var end = p + dr_tr_len();
+    while (p < end) {
+        var w = load32(p);
+        var at = (w >> 9) * 8;
+        store64(&x + at, (load64(&x + at) * VP8C_FACTOR) ^ w);
+        store64(&n + at, load64(&n + at) + 1);
+        p = p + 4;
+    }
+    if (Vp8c_Words > 0) {
+        var ones = 0xFFFFFFFF;
+        vp8c_write(Vp8c_Words, &ones, 4);
+        vp8c_write(Vp8c_Words, dr_tr_buf(), dr_tr_len());
+    }
+    dr_tr_clear();
+    i = 0;
+    while (i <= parts) {
+        vp8c_field("b ", i);
+        vp8c_field(" ", load64(&n + (i * 8)));
+        dr_tr_text(" ");
+        vp8c_hex(load64(&x + (i * 8)));
+        dr_tr_text("\n");
+        i = i + 1;
+    }
+    return 0;
+}
+# the picture as it is shown
+fn vp8c_picture(f): i64 {
+    var c = 0;
+    while (c < 3) {
+        var w = dr_frame_plane_width(f, c);
+        var y = 0;
+        while (y < dr_frame_plane_height(f, c)) {
+            var p = dr_frame_plane_ptr(f, c) + (y * dr_frame_plane_stride(f, c) * 2);
+            var i = 0;
+            while (i < w) { store8(Vp8c_Row + i, load16(p + (i * 2))); i = i + 1; }
+            vp8c_write(Vp8c_Out, Vp8c_Row, w);
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    return 0;
+}
+
+fn vp8c_there(name: cstring): i64 {
+    var fd = file_open(name, 0, 0);
+    if (fd < 0) { return 0; }
+    file_close(fd);
+    return 1;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var buf = alloc(VP8C_MAX_INPUT);
+    Vp8c_Row = alloc(65536);
+    var len = file_read_all("build/vp8-input.ivf", buf, VP8C_MAX_INPUT);
+    var err = 0;
+    var r = 0;
+    if (len > 0) { r = dr_ivf_reader_init(buf, len, &err); }
+    if (r == 0) { print("no input\n", 9); return 2; }
+    if (vp8c_there("build/vp8-poison") != 0) { dr_alloc_set_poison(1); }
+    var d = vp8_decoder_new();
+    if ((d == 0) || (dr_tr_enable(1048576, 16) != DR_OK)) { print("no memory\n", 10); return 2; }
+    Vp8c_Out = file_open("build/vp8-out.yuv", 577, 420);   # write, create, truncate; 0644
+    Vp8c_Frames = file_open("build/vp8-frames.txt", 577, 420);
+    if (vp8c_there("build/vp8-words") != 0) { Vp8c_Words = file_open("build/vp8-bools.bin", 577, 420); }
+    if ((Vp8c_Out < 0) || (Vp8c_Frames < 0) || (Vp8c_Words < 0)) { print("no output\n", 10); return 2; }
+    var n = 0;
+    var pictures = 0;
+    var passed = 0;
+    var first = DR_OK;
+    var p = 0;
+    var size = 0;
+    var pts = 0;
+    while (dr_ivf_next_frame(r, &p, &size, &pts) == DR_OK) {
+        var e = DR_OK;
+        dr_tr_clear();
+        var f = vp8_decoder_decode(d, p, size, &e);
+        if (e == VP8_ERR_NO_KEY_FRAME) { passed = passed + 1; }
+        elif (e != DR_OK) {
+            if (first == DR_OK) { first = e; }
+            vp8_decoder_reset(d);
+        }
+        if (e != DR_OK) {
+            dr_tr_clear();
+            vp8c_field("E ", n);
+            vp8c_field(" ", e);
+            dr_tr_text("\n");
+            vp8c_flush(Vp8c_Frames);
+        } elif (size > 0) {
+            #ifdef VBOOL_TRACE
+            vp8c_bools(load64(load64(d + VP8D_STATE) + VP8S_PARTS));
+            #endif
+            var bools = dr_tr_len();   # (the line F goes in front of them, and is written first)
+            var at = 0;
+            vp8c_field("F ", n);
+            vp8c_field(" ", vp8_decoder_key_frame(d));
+            vp8c_field(" ", f != 0);
+            vp8c_field(" ", load64(load64(d + VP8D_STATE) + VP8S_VERSION));
+            vp8c_field(" ", load64(d + VP8D_W));
+            vp8c_field(" ", load64(d + VP8D_H));
+            dr_tr_text("\n");
+            vp8c_write(Vp8c_Frames, dr_tr_buf() + bools, dr_tr_len() - bools);
+            vp8c_write(Vp8c_Frames, dr_tr_buf(), bools);
+            dr_tr_clear();
+            dr_tr_text("p");
+            while (at < 4) {   # the new one, golden, altref, last
+                var k = at + 1;
+                if (at == 0) { k = 0; }
+                if (at == 3) { k = 1; }
+                dr_tr_text(" ");
+                vp8c_hex(vp8c_sum(load64(d + VP8D_REFS + (k * 8))));
+                at = at + 1;
+            }
+            dr_tr_text("\n");
+            vp8c_flush(Vp8c_Frames);
+        }
+        if (f != 0) { vp8c_picture(f); pictures = pictures + 1; }
+        n = n + 1;
+    }
+    vp8c_field("SUMMARY frames=", n);
+    vp8c_field(" pictures=", pictures);
+    vp8c_field(" passed=", passed);
+    vp8c_field(" error=", first);
+    dr_tr_text("\n");
+    print(dr_tr_buf(), dr_tr_len());
+    if ((Vp8c_Bad != 0) || (dr_tr_err() != DR_OK)) { return 2; }
+    return 0;
+}
+var code = main();
+sys_exit_group(code);

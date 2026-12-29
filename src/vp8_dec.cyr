@@ -1,0 +1,407 @@
+# @public — drishti VP8: the streaming decoder (RFC 6386; 0.11.0): a frame's bytes in, its picture out.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr (the frames and their
+# pool) and the whole of VP8 before it. Every symbol carries the vp8_ prefix.
+#
+# WHAT A FRAME IS: the payload of one IVF frame, or of one WebM or Matroska block. Each gives one picture, or none when
+# it is not to be shown (show_frame 0, 9.1): an altref frame, which later ones refer to. A frame of no bytes is one that
+# an encoder left out: nothing is decoded, and no picture comes.
+#
+# VERSIONS 0 to 3 decode (9.1); 4 to 7 have no meaning and are refused (src/vp8.cyr). The version is each frame's own.
+#
+# THE PICTURE is as large as the last key frame says (9.1), 8 bits, 4:2:0, a DrFrame. The upscaling that frame may ask
+# for is the player's (vp8_decoder_scale_x, _y): nothing is scaled here, nor in libvpx.
+#
+# ERRORS stay (as src/h264_dec.cyr's and src/h265_dec.cyr's do): what comes behind one would be predicted from pictures
+# and read by probabilities that are not there. vp8_decoder_reset goes on from the next key frame, which needs nothing
+# from before it. A frame before the first key frame is VP8_ERR_NO_KEY_FRAME and is passed over: nothing stops.
+#
+# DATA THAT END EARLY are an error, DR_ERR_TRUNCATED: a partition whose bools reach past its bytes. The RFC's decoder
+# reads zeros there; libvpx shows the picture and calls it corrupted. It is the one thing by which VP8 can say that
+# something was lost.
+#
+# MEMORY (ADR 0002): four frames, those of the last, golden and altref picture and the one that is made, out of a pool;
+# and for each macroblock two bytes, for each in a row 208.
+#
+# WHERE THE RFC SAYS NOTHING: a frame may ask for the golden picture to become the altref one and the altref one the
+# golden (9.7). The RFC's own decoder and libvpx copy to the altref picture first, so that both are the old golden one;
+# ffmpeg exchanges them. Here as in the first two.
+
+enum Vp8DecErr {
+    VP8_ERR_NO_KEY_FRAME = 71;   # an inter frame where no key frame has been decoded: passed over, and nothing stops
+}
+
+enum Vp8Dec {
+    VP8D_STATE    = 0;      # Vp8State
+    VP8D_POOL     = 8;      # the frames
+    VP8D_ARENA    = 16;     # what one frame's headers take
+    VP8D_BOOLS    = 24;     # nine bool decoders: the first partition's, then the token partitions'
+    VP8D_WORK     = 32;     # 25 blocks of coefficients, then VP8R_WORK bytes
+    VP8D_MBS      = 40;     # two rows of Vp8Mb, each one more than the picture is wide: what lies on its left
+    VP8D_MBS_ROOM = 48;     # the bytes that are there
+    VP8D_ABOVE    = 56;     # 16 bytes for each macroblock of a row: which blocks above have coefficients, 9 of them
+    VP8D_ABOVE_ROOM = 64;
+    VP8D_MAP      = 72;     # two bytes for each macroblock: the segment map, then vp8_loop_byte
+    VP8D_MAP_ROOM = 80;
+    VP8D_W        = 88;     # of the last key frame: the picture's size,
+    VP8D_H        = 96;
+    VP8D_SCALE_X  = 104;    # how it is to be upscaled (9.1),
+    VP8D_SCALE_Y  = 112;
+    VP8D_COLS     = 120;    # and its macroblocks
+    VP8D_ROWS     = 128;
+    VP8D_REFS     = 136;    # the pictures to refer to [ 4 ]: the one that is made, the last, golden, altref; 0 none
+    VP8D_ERR      = 168;    # what stopped it
+    VP8D_LIMIT    = 176;    # vp8_decoder_set_frame_size_limit
+    VP8D_FACTORS  = 184;    # the dequantization factors [ 4 ][ 6 ] of the segments
+    VP8D_KEY      = 376;    # 1 when the last frame decoded was a key frame
+    VP8D_SIZE     = 384;
+}
+
+# A decoder, or 0 out of memory
+fn vp8_decoder_new(): i64 {
+    if (vp8_tables() != DR_OK) { return 0; }
+    var d = dr_alloc_keep(VP8D_SIZE);
+    if (d == 0) { return 0; }
+    dr_fill(d, 0, VP8D_SIZE);
+    store64(d + VP8D_STATE, dr_alloc_keep(VP8S_SIZE));
+    store64(d + VP8D_POOL, dr_frame_pool_new());
+    store64(d + VP8D_ARENA, dr_arena_new(4096));
+    store64(d + VP8D_BOOLS, dr_alloc_keep(9 * VBOOL_SIZE));
+    store64(d + VP8D_WORK, dr_alloc_keep((VP8TK_COEFS * 2) + VP8R_WORK));
+    var i = 0;
+    while (i < 5) {
+        if (load64(d + (i * 8)) == 0) { return 0; }
+        i = i + 1;
+    }
+    dr_fill(load64(d + VP8D_STATE), 0, VP8S_SIZE);
+    dr_fill(load64(d + VP8D_WORK), 0, VP8TK_COEFS * 2);
+    i = 0;
+    while (i < 9) { store64(load64(d + VP8D_BOOLS) + (i * VBOOL_SIZE) + VBOOL_WHO, i); i = i + 1; }
+    # (a picture comes out, or is referred to, only once every macroblock of it is decoded)
+    dr_frame_pool_set_raw(load64(d + VP8D_POOL));
+    return d;
+}
+# Forget the stream and what stopped it: the next frame that is decoded is a key frame. Memory and the size limit stay.
+# DR_OK, or DR_ERR_BOUNDS without a decoder.
+fn vp8_decoder_reset(d): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    store64(d + VP8D_ERR, DR_OK);
+    store64(d + VP8D_KEY, 0);
+    dr_fill(d + VP8D_REFS, 0, 32);
+    dr_fill(load64(d + VP8D_WORK), 0, VP8TK_COEFS * 2);
+    return DR_OK;
+}
+# Refuse pictures of more than `samples` luma samples: DR_ERR_OVERSIZE at their key frame, before anything is taken for
+# one. 0, the default: what the format allows, 16383 x 16383. DR_ERR_BOUNDS for a negative limit, the old one as it was.
+fn vp8_decoder_set_frame_size_limit(d, samples): i64 {
+    if ((d == 0) || (samples < 0)) { return DR_ERR_BOUNDS; }
+    store64(d + VP8D_LIMIT, samples);
+    return DR_OK;
+}
+# What stopped it, DR_OK when nothing has
+fn vp8_decoder_err(d): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    return load64(d + VP8D_ERR);
+}
+# 1 when the last frame decoded was a key frame, at which a decode can begin
+fn vp8_decoder_key_frame(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP8D_KEY);
+}
+# How the last key frame asks for its pictures to be upscaled across and down (9.1): 0 not, 1 by 5/4, 2 by 5/3, 3 by 2
+fn vp8_decoder_scale_x(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP8D_SCALE_X);
+}
+# ...down
+fn vp8_decoder_scale_y(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP8D_SCALE_Y);
+}
+# What an error is, in words: this family's, and the shared ones
+fn vp8_err_name(e): cstring {
+    if (e == VP8_ERR_BAD_START_CODE) { return "VP8: bad key frame start code"; }
+    if (e == VP8_ERR_NO_KEY_FRAME) { return "VP8: no key frame yet"; }
+    return dr_err_name(e);
+}
+
+# Room for `need` bytes at the pointer d + at, whose size is behind it; twice what there was at least. DR_OK, DR_ERR_OOM
+fn vp8_dec_room(d, at, need): i64 {
+    var had = load64(d + at + 8);
+    if (had >= need) { return DR_OK; }
+    if (need < (2 * had)) { need = 2 * had; }
+    var p = dr_alloc_keep(need);
+    if (p == 0) { return DR_ERR_OOM; }
+    store64(d + at, p);
+    store64(d + at + 8, need);
+    return DR_OK;
+}
+# A key frame's size (9.1), and the memory it asks for
+fn vp8_dec_size(d, h): i64 {
+    var wide = vp8_hdr_width(h);
+    var high = vp8_hdr_height(h);
+    if ((load64(d + VP8D_LIMIT) != 0) && ((wide * high) > load64(d + VP8D_LIMIT))) { return DR_ERR_OVERSIZE; }
+    var cols = (wide + 15) >> 4;
+    var rows = (high + 15) >> 4;
+    var e = vp8_dec_room(d, VP8D_MBS, 2 * (cols + 1) * VP8MB_SIZE);
+    if (e == DR_OK) { e = vp8_dec_room(d, VP8D_ABOVE, cols * 16); }
+    if (e == DR_OK) { e = vp8_dec_room(d, VP8D_MAP, 2 * cols * rows); }
+    if (e != DR_OK) { return e; }
+    store64(d + VP8D_W, wide);
+    store64(d + VP8D_H, high);
+    store64(d + VP8D_SCALE_X, vp8_hdr_hscale(h));
+    store64(d + VP8D_SCALE_Y, vp8_hdr_vscale(h));
+    store64(d + VP8D_COLS, cols);
+    store64(d + VP8D_ROWS, rows);
+    return DR_OK;
+}
+# A frame of the picture's size, whole macroblocks of it, that none of the three hold. 0 with *out_err when there is
+# none
+fn vp8_dec_frame_take(d, out_err): i64 {
+    var pool = load64(d + VP8D_POOL);
+    dr_frame_pool_sweep(pool);
+    var i = 1;
+    while (i < 4) {
+        if (load64(d + VP8D_REFS + (i * 8)) != 0) { dr_frame_pool_root(pool, load64(d + VP8D_REFS + (i * 8))); }
+        i = i + 1;
+    }
+    dr_frame_pool_poison_free(pool);   # (a diagnostic, off but under dr_alloc_set_poison)
+    var before = dr_frame_pool_use(pool);
+    var f = dr_frame_new_ext(load64(d + VP8D_W), load64(d + VP8D_H), load64(d + VP8D_COLS) * 16,
+      load64(d + VP8D_ROWS) * 16, 3, 1, 1, 8, 0, out_err);
+    dr_frame_pool_use(before);
+    return f;
+}
+# The token partitions (9.5): their sizes, three bytes each but for the last, stand behind the first partition; p to
+# end is what is there. DR_OK, or DR_ERR_TRUNCATED when it is less than they say, or one is empty: no encoder writes
+# such, and libvpx and ffmpeg refuse it too.
+fn vp8_dec_partitions(d, p, end): i64 {
+    var n = load64(load64(d + VP8D_STATE) + VP8S_PARTS);
+    var at = p + (3 * (n - 1));
+    if (at > end) { return DR_ERR_TRUNCATED; }
+    var i = 0;
+    while (i < n) {
+        var size = end - at;
+        if (i < (n - 1)) {
+            size = load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16);
+            if (size > (end - at)) { return DR_ERR_TRUNCATED; }
+            p = p + 3;
+        }
+        if (size == 0) { return DR_ERR_TRUNCATED; }
+        vbool_dec_start(load64(d + VP8D_BOOLS) + ((i + 1) * VBOOL_SIZE), at, size);
+        at = at + size;
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
+# The samples of the macroblock m at x, y (in macroblocks) of the picture f, without their residue but for B_PRED, whose
+# blocks are predicted from it. c: its coefficients, got: VP8TK_*
+fn vp8_dec_predict(d, f, m, x, y, c, got): i64 {
+    var stride = dr_frame_plane_stride(f, 0) * 2;
+    var p = dr_frame_plane_ptr(f, 0) + (y * 16 * stride) + (x * 32);
+    var ss = dr_frame_plane_stride(f, 1) * 2;
+    var at = (y * 8 * ss) + (x * 16);
+    var u = dr_frame_plane_ptr(f, 1) + at;
+    var v = dr_frame_plane_ptr(f, 2) + at;
+    var mode = load8(m + VP8MB_YMODE);
+    var r = load8(m + VP8MB_REF);
+    if (r == 0) {
+        var up = y > 0;
+        var left = x > 0;
+        if (mode == VP8_B_PRED) {
+            var last = x == (load64(d + VP8D_COLS) - 1);
+            vp8_intra_subs(p, stride, m + VP8MB_BMODES, up, left, last, c, got);
+        } else { vp8_intra(p, stride, 16, mode, up, left); }
+        vp8_intra(u, ss, 8, load8(m + VP8MB_UVMODE), up, left);
+        return vp8_intra(v, ss, 8, load8(m + VP8MB_UVMODE), up, left);
+    }
+    var ref = load64(d + VP8D_REFS + (r * 8));
+    var y0 = dr_frame_plane_ptr(ref, 0);
+    var u0 = dr_frame_plane_ptr(ref, 1);
+    var v0 = dr_frame_plane_ptr(ref, 2);
+    var pw = load64(d + VP8D_COLS) * 16;
+    var ph = load64(d + VP8D_ROWS) * 16;
+    var cw = pw >> 1;
+    var ch = ph >> 1;
+    var version = load64(load64(d + VP8D_STATE) + VP8S_VERSION);
+    var work = load64(d + VP8D_WORK) + (VP8TK_COEFS * 2);
+    x = x * 16;
+    y = y * 16;
+    if (mode != VP8_SPLITMV) {
+        var mv = load32(m + VP8MB_MV);
+        vp8_predict(p, y0, stride, pw, ph, x, y, 16, 16, mv, version, work);
+        mv = vp8_uv_mv(mv, mv, mv, mv, version);
+        vp8_predict(u, u0, ss, cw, ch, x >> 1, y >> 1, 8, 8, mv, version, work);
+        return vp8_predict(v, v0, ss, cw, ch, x >> 1, y >> 1, 8, 8, mv, version, work);
+    }
+    var mvs = m + VP8MB_MVS;
+    var i = 0;
+    var across = 0;
+    var down = 0;
+    if (load8(m + VP8MB_PART) < 3) {   # quarters at the least have one vector
+        while (i < 4) {
+            across = (i & 1) * 8;
+            down = (i >> 1) * 8;
+            vp8_predict(p + (down * stride) + (across * 2), y0, stride, pw, ph, x + across, y + down, 8, 8,
+              load32(mvs + (down * 4) + across), version, work);
+            i = i + 1;
+        }
+    } else {
+        while (i < 16) {
+            across = (i & 3) * 4;
+            down = (i >> 2) * 4;
+            vp8_predict(p + (down * stride) + (across * 2), y0, stride, pw, ph, x + across, y + down, 4, 4,
+              load32(mvs + (i * 4)), version, work);
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while (i < 4) {
+        across = (i & 1) * 4;
+        down = (i >> 1) * 4;
+        var q = mvs + (down * 8) + (across * 2);   # the first of the four luma vectors over it
+        var w = vp8_uv_mv(load32(q), load32(q + 4), load32(q + 16), load32(q + 20), version);
+        at = (down * ss) + (across * 2);
+        vp8_predict(u + at, u0, ss, cw, ch, (x >> 1) + across, (y >> 1) + down, 4, 4, w, version, work);
+        vp8_predict(v + at, v0, ss, cw, ch, (x >> 1) + across, (y >> 1) + down, 4, 4, w, version, work);
+        i = i + 1;
+    }
+    return 0;
+}
+# ...and its residue on top (14.2, 14.5)
+fn vp8_dec_residue(f, m, x, y, c, got): i64 {
+    var mode = load8(m + VP8MB_YMODE);
+    var stride = dr_frame_plane_stride(f, 0) * 2;
+    if (mode != VP8_B_PRED) {
+        if (mode != VP8_SPLITMV) { vp8_inv_walsh(c + (VP8TK_Y2 * 2), c); }
+        vp8_residue(dr_frame_plane_ptr(f, 0) + (y * 16 * stride) + (x * 32), stride, 4, c, 0, got);
+    }
+    stride = dr_frame_plane_stride(f, 1) * 2;
+    var at = (y * 8 * stride) + (x * 16);
+    vp8_residue(dr_frame_plane_ptr(f, 1) + at, stride, 2, c, 16, got);
+    return vp8_residue(dr_frame_plane_ptr(f, 2) + at, stride, 2, c, 20, got);
+}
+
+# Row y of the picture f: read and made. DR_OK, or DR_ERR_TRUNCATED where a partition ended before it was
+fn vp8_dec_row(d, f, y): i64 {
+    var s = load64(d + VP8D_STATE);
+    var b = load64(d + VP8D_BOOLS);
+    var t = b + ((1 + (y & (load64(s + VP8S_PARTS) - 1))) * VBOOL_SIZE);
+    var cols = load64(d + VP8D_COLS);
+    var rows = load64(d + VP8D_ROWS);
+    var wide = (cols + 1) * VP8MB_SIZE;
+    var m = load64(d + VP8D_MBS) + ((y & 1) * wide) + VP8MB_SIZE;
+    var above = load64(d + VP8D_MBS) + ((1 - (y & 1)) * wide) + VP8MB_SIZE;
+    var has = load64(d + VP8D_ABOVE);
+    var map = load64(d + VP8D_MAP) + (y * cols);
+    var loops = map + (rows * cols);
+    var c = load64(d + VP8D_WORK);
+    var left[16];   # bytes: 9 of them, which blocks on the left have coefficients
+    store64(&left, 0);
+    store64(&left + 8, 0);
+    var x = 0;
+    while (x < cols) {
+        vp8_read_mb(s, b, m, above, m - VP8MB_SIZE, above - VP8MB_SIZE, map, x, y, cols, rows);
+        var mode = load8(m + VP8MB_YMODE);
+        var y2 = (mode != VP8_B_PRED) && (mode != VP8_SPLITMV);
+        var got = 0;
+        if (load8(m + VP8MB_SKIP) != 0) { vp8_no_tokens(has, &left, y2); }
+        else {
+            got = vp8_read_tokens(t, s + VP8S_PROBS + VP8P_COEF, has, &left, y2,
+              d + VP8D_FACTORS + (load8(map) * 48), c);
+        }
+        vp8_dec_predict(d, f, m, x, y, c, got);
+        if (got != 0) {
+            vp8_dec_residue(f, m, x, y, c, got);
+            dr_fill(c, 0, VP8TK_COEFS * 2);
+        }
+        store8(loops, vp8_loop_byte(s, m, load8(map), got));
+        m = m + VP8MB_SIZE;
+        above = above + VP8MB_SIZE;
+        has = has + 16;
+        map = map + 1;
+        loops = loops + 1;
+        x = x + 1;
+    }
+    if (vbool_dec_err(b) != DR_OK) { return vbool_dec_err(b); }
+    return vbool_dec_err(t);
+}
+
+# 9.7, 9.8: who refers to what behind the frame. A copy is of what was there before it, and the altref picture's comes
+# first.
+fn vp8_dec_refer(d): i64 {
+    var s = load64(d + VP8D_STATE);
+    var r = d + VP8D_REFS;
+    if (load64(s + VP8S_COPY_ARF) == 1) { store64(r + 24, load64(r + 8)); }
+    if (load64(s + VP8S_COPY_ARF) == 2) { store64(r + 24, load64(r + 16)); }
+    if (load64(s + VP8S_COPY_GF) == 1) { store64(r + 16, load64(r + 8)); }
+    if (load64(s + VP8S_COPY_GF) == 2) { store64(r + 16, load64(r + 24)); }
+    if (load64(s + VP8S_NEW_GF) != 0) { store64(r + 16, load64(r)); }
+    if (load64(s + VP8S_NEW_ARF) != 0) { store64(r + 24, load64(r)); }
+    if (load64(s + VP8S_NEW_LAST) != 0) { store64(r + 8, load64(r)); }
+    return 0;
+}
+
+# A frame of len bytes, 3 or more. DR_OK, its picture made and referred to; or an error
+fn vp8_dec_frame(d, buf, len): i64 {
+    var e = DR_OK;
+    var h = vp8_parse_frame_hdr(buf, len, &e);
+    if (h == 0) { return e; }
+    var s = load64(d + VP8D_STATE);
+    var key = vp8_hdr_key_frame(h);
+    if ((key == 0) && (load64(d + VP8D_REFS + 8) == 0)) { return VP8_ERR_NO_KEY_FRAME; }
+    if (key != 0) {
+        e = vp8_dec_size(d, h);
+        if (e != DR_OK) { return e; }
+        dr_fill(d + VP8D_REFS, 0, 32);
+    }
+    store64(s + VP8S_KEY, key);
+    store64(s + VP8S_VERSION, vp8_hdr_version(h));
+    var p = buf + vp8_hdr_size(h);
+    var b = load64(d + VP8D_BOOLS);
+    e = vp8_read_header(s, vbool_dec_start(b, p, vp8_hdr_part_size(h)));
+    if (e == DR_OK) { e = vp8_dec_partitions(d, p + vp8_hdr_part_size(h), buf + len); }
+    if (e != DR_OK) { return e; }
+    # (9.7: 3 is no picture; libvpx refuses it too)
+    if ((load64(s + VP8S_COPY_GF) == 3) || (load64(s + VP8S_COPY_ARF) == 3)) { return DR_ERR_BAD_HEADER; }
+    vp8_segment_factors(s, d + VP8D_FACTORS);
+    var f = vp8_dec_frame_take(d, &e);
+    if (f == 0) { return e; }
+    store64(d + VP8D_REFS, f);
+    var cols = load64(d + VP8D_COLS);
+    var rows = load64(d + VP8D_ROWS);
+    dr_fill(load64(d + VP8D_MBS), 0, 2 * (cols + 1) * VP8MB_SIZE);   # what lies outside is none of the last frame's
+    dr_fill(load64(d + VP8D_ABOVE), 0, cols * 16);
+    var y = 0;
+    while (y < rows) {
+        e = vp8_dec_row(d, f, y);
+        if (e != DR_OK) { return e; }
+        y = y + 1;
+    }
+    vp8_loop_picture(s, f, load64(d + VP8D_MAP) + (cols * rows), cols, rows);
+    vp8_state_end(s);
+    vp8_dec_refer(d);
+    store64(d + VP8D_KEY, key);
+    return DR_OK;
+}
+
+# One frame, buf[ 0..len ): its picture, or 0. *out_err: DR_OK, and 0 is a frame that shows none (show_frame 0, or no
+# bytes at all); VP8_ERR_NO_KEY_FRAME for one that was passed over; or what stopped the decoder, which every later call
+# says again until vp8_decoder_reset. The picture is valid until the next call that takes the decoder but for those that
+# only read it, and only to be read: later pictures are predicted from its samples.
+fn vp8_decoder_decode(d, buf, len, out_err): i64 {
+    store64(out_err, DR_ERR_BOUNDS);
+    if (d == 0) { return 0; }
+    store64(out_err, load64(d + VP8D_ERR));
+    if ((load64(d + VP8D_ERR) != DR_OK) || (len == 0)) { return 0; }
+    dr_arena_reset(load64(d + VP8D_ARENA));
+    var scope = dr_alloc_scope(load64(d + VP8D_ARENA));
+    var e = vp8_dec_frame(d, buf, len);
+    dr_alloc_scope(scope);
+    store64(out_err, e);
+    if (e == VP8_ERR_NO_KEY_FRAME) { return 0; }
+    store64(d + VP8D_ERR, e);
+    if ((e != DR_OK) || (((load8(buf) >> 4) & 1) == 0)) { return 0; }   # show_frame (9.1)
+    return load64(d + VP8D_REFS);
+}

@@ -1,0 +1,118 @@
+# tests/vp8.tcyr — VP8 decoded (src/vp8_*.cyr, 0.11.0), held to other people's decoders.
+#
+# The streams are small ones drawn at random by a port of RFC 6386's decoding process (scripts/refs/vp8_ref.py: what it
+# reads is made up as it asks for it), chosen so that all it saw happen in 6,000 of them happens here three times: every
+# mode at every edge, every token, vectors of every fraction in and far out of the picture, segments kept and reset,
+# every filter setting, numbers that do not fit in 16 bits, and pictures that change their size. Their bools are the
+# port's, and libvpx reads the same; their pictures are libvpx's or, where it is known to read something otherwise,
+# ffmpeg's. drishti's own decoder had no part in what is expected.
+#define VBOOL_TRACE
+include "src/main.cyr"
+include "tests/vp8/drawn.cyr"
+
+var D = 0;
+var S_Buf = 0;    # the stream's bytes
+var S_Len = 0;
+var S_Hex = 0;    # a digit's value by its character
+
+fn vd_part(hex: cstring): i64 {
+    var n = strlen(hex) >> 1;
+    var i = 0;
+    while (i < n) {
+        store8(S_Buf + S_Len + i, (load8(S_Hex + load8(hex + (i * 2))) << 4) | load8(S_Hex + load8(hex + (i * 2) + 1)));
+        i = i + 1;
+    }
+    S_Len = S_Len + n;
+    return 0;
+}
+fn fold(x, v): i64 { return (x * 1000003) ^ v; }
+
+# x over a frame's bools: of each decoder, and those one behind the other
+fn bools(x): i64 {
+    var parts = load64(load64(D + VP8D_STATE) + VP8S_PARTS);
+    var who = 0;
+    while (who <= parts) {
+        var sum = 7;
+        var p = dr_tr_buf();
+        var end = p + dr_tr_len();
+        while (p < end) {
+            if ((load32(p) >> 9) == who) { sum = fold(sum, load32(p)); }
+            p = p + 4;
+        }
+        x = fold(x, sum);
+        who = who + 1;
+    }
+    return x;
+}
+# x over the samples of a picture as it is shown
+fn picture(x, f): i64 {
+    var c = 0;
+    while (c < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, c)) {
+            var i = 0;
+            while (i < dr_frame_plane_width(f, c)) { x = fold(x, dr_frame_get(f, c, i, y)); i = i + 1; }
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    return x;
+}
+var Bytes = 0;   # of the pictures of the stream decoded last
+var Sum = 0;     # x over them
+var Frames = 0;
+var Bools = 0;
+fn decode(): i64 {
+    var err = 0;
+    var r = dr_ivf_reader_init(S_Buf, S_Len, &err);
+    Bytes = 0;
+    Sum = 7;
+    Frames = 0;
+    Bools = 7;
+    var p = 0;
+    var size = 0;
+    var pts = 0;
+    while (dr_ivf_next_frame(r, &p, &size, &pts) == DR_OK) {
+        dr_tr_clear();
+        var f = vp8_decoder_decode(D, p, size, &err);
+        if (err != DR_OK) { return err; }
+        Bools = bools(Bools);
+        Frames = Frames + 1;
+        if (f != 0) {
+            Sum = picture(Sum, f);
+            var c = 0;
+            while (c < 3) {
+                Bytes = Bytes + (dr_frame_plane_width(f, c) * dr_frame_plane_height(f, c));
+                c = c + 1;
+            }
+        }
+    }
+    return DR_OK;
+}
+fn vd_stream(seed, frames, x, bytes, y): i64 {
+    vp8_decoder_reset(D);
+    if (decode() != DR_OK) { assert_eq(vp8_decoder_err(D), DR_OK, "it decodes"); }
+    if ((Frames != frames) || (Bools != x)) { assert_eq(0 - seed, seed, "its frames, and every bool"); }
+    if ((Bytes != bytes) || (Sum != y)) { assert_eq(0 - seed, seed, "its pictures"); }
+    assert_eq((Bools == x) + (Sum == y), 2, "the stream of a seed");
+    S_Len = 0;
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    S_Buf = alloc(4096);
+    S_Hex = alloc(256);
+    var i = 0;
+    while (i < 16) { store8(S_Hex + load8("0123456789abcdef" + i), i); i = i + 1; }
+    dr_tr_enable(1048576, 16);
+    dr_alloc_set_poison(1);   # (nothing it takes is zeros by luck, before the decoder is made)
+    D = vp8_decoder_new();
+    test_group("streams drawn by the port, their bools and their pictures");
+    var n = vd_streams();
+    assert_gt(n, 40, "as many as there were");
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

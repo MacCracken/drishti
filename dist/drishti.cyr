@@ -72436,16 +72436,13 @@ fn h265_decoder_flush(d): i64 {
 # unchecked past the buffer):
 #   * Errors are STICKY (core DrBr/DrBw pattern): after the first fault
 #     every later op is a no-op returning 0 / the sticky code.
-#   * Decoder: the RFC primes value with two bytes, but only its top 8
-#     bits are the algorithm's; the low 8 are lookahead no decision has
-#     used. bits_left is 9.2's BoolMaxBits: 8 * len - 8 at init, one
-#     less per renormalization shift. A shift made with bits_left == 0
-#     brings a bit from past buf+len into the algorithm: it shifts in a
-#     zero AND latches DR_ERR_TRUNCATED, the point where libvpx's
+#   * Decoder: 9.2's BoolMaxBits is 8 * len - 8 at init, and each
+#     renormalization shift spends one. A shift made when none is left
+#     brings a bit from past buf+len into the algorithm: it is a zero, and
+#     DR_ERR_TRUNCATED is latched, the point where libvpx's
 #     vpx_reader_has_error / vp8dx_bool_error report an error (total
-#     shifts S > 8 * len - 8). A lookahead refill past the end only
-#     zero-fills, and a 1-byte buffer is legal (a 0-byte one starts
-#     truncated). The bool being decoded by the CURRENT call was
+#     shifts S > 8 * len - 8). A 1-byte buffer is legal (a 0-byte one
+#     starts truncated). The bool being decoded by the CURRENT call was
 #     already resolved before renormalization, so the current call
 #     still returns it; every LATER call returns 0.
 #     A properly flushed stream never latches while decoding exactly
@@ -72456,18 +72453,17 @@ fn h265_decoder_flush(d): i64 {
 #     to VBOOL_ENC_MAX_BYTES (DR_ERR_OVERSIZE past it, DR_ERR_OOM on a
 #     failed allocation).
 #
-# VboolDec decoder layout (64 bytes, heap):
-#   +0:  buf       — input byte buffer (BORROWED, caller keeps it alive)
-#   +8:  len       — buffer length in BYTES
-#   +16: pos       — index of the next byte to shift in (<= len)
-#   +24: value     — decoder window, at most 16 significant bits (RFC 7.3
-#                    primes it with two bytes: "raise to power of 16"):
-#                    8 algorithm bits over 8 bits of lookahead
-#   +32: range     — current range, 128 <= range <= 255 after renorm
-#   +40: bit_count — renorm shifts since the last byte fill (0..7)
-#   +48: err       — sticky error code (DR_OK until first fault)
-#   +56: bits_left — VP9 9.2 BoolMaxBits: input bits still to be
-#                    shifted into the algorithm's 8 (8 * len - 8 at init)
+# The decoder's window (0.11.0) is wider than the RFC's 16 bits: VALUE is the
+# input the algorithm has not used yet, its 8 bits and AHEAD more behind them,
+# read some bytes at a time. So the split is held against VALUE where the 8
+# bits stand, SPLIT << AHEAD, and a shift only takes from AHEAD. What the
+# window holds is always less than range << AHEAD.
+#
+# VBOOL_TRACE, defined where src/main.cyr is included from (the gate's driver,
+# the suites), has every bool written to the trace (src/trace.cyr) as a word:
+# bit 0 the bool, bits 1 to 8 its probability, 9 to 12 which decoder it is
+# (VBOOL_WHO), as scripts/refs/vpx_ref.py has libvpx write them. Without it no
+# line of that is compiled.
 #
 # VboolEnc encoder layout (64 bytes, heap):
 #   +0:  buf       — output buffer (OWNED, may move on growth — snapshot
@@ -72492,120 +72488,127 @@ enum VboolLimits {
 # Decoder — RFC 6386 7.3 bool_decoder
 # ================================================================
 
+enum VboolDec {
+    VBOOL_BUF   = 0;    # the input (BORROWED, the caller keeps it alive)
+    VBOOL_LEN   = 8;    # its bytes
+    VBOOL_POS   = 16;   # the next one to read, at most LEN
+    VBOOL_VALUE = 24;   # the window
+    VBOOL_RANGE = 32;   # 128 to 255 between calls
+    VBOOL_AHEAD = 40;   # the bits of the window behind the algorithm's 8: 0 or more between calls
+    VBOOL_ERR   = 48;   # the first fault, DR_OK before it
+    VBOOL_WHO   = 56;   # which decoder this is, for the trace
+    VBOOL_SIZE  = 64;
+}
+
 # Create a bool decoder over buf[0..len) (buffer BORROWED). Returns the
 # VboolDec handle, or 0 on negative len / allocation failure.
-# RFC 7.3 init_bool_decoder(): value is primed with TWO bytes; a missing
-# second byte is lookahead and primes as zero, so a 1-byte buffer is
-# legal (VP9 9.2.1 init_bool needs only BoolValue = f(8), and leaves
-# BoolMaxBits = 0). A 0-byte buffer has no algorithm byte: the decoder
-# is still constructed but starts with sticky DR_ERR_TRUNCATED (libvpx
-# has_error is set at once), so the caller sees a clean error, not
-# garbage bools.
 fn vbool_dec_init(buf, len): i64 {
     if (len < 0) { return 0; }
-    var d = dr_alloc(64);
+    var d = dr_alloc(VBOOL_SIZE);
     if (d == 0) { return 0; }
-    var value = 0;
-    var pos = 0;
-    var err = DR_OK;
-    if (len == 0) { err = DR_ERR_TRUNCATED; }
-    # "for (v = 0; v < 2; v++) value = (value << 8) | *input++"  (7.3)
-    var i = 0;
-    while (i < 2) {
-        value = value << 8;
-        if (pos < len) {
-            value = value + load8(buf + pos);
-            pos = pos + 1;
-        }
-        i = i + 1;
-    }
-    store64(d, buf);
-    store64(d + 8, len);
-    store64(d + 16, pos);
-    store64(d + 24, value);
-    store64(d + 32, 255);   # "initial range is full"  (7.3)
-    store64(d + 40, 0);     # bit_count = 0 (RFC 6386: no bits emitted at init)
-    store64(d + 48, err);
-    store64(d + 56, (len << 3) - 8);   # 9.2.1 "BoolMaxBits = 8 * sz - 8"
+    store64(d + VBOOL_WHO, 0);
+    return vbool_dec_start(d, buf, len);
+}
+# The same in a record that is there (0.11.0), len not negative. RFC 7.3
+# init_bool_decoder(): "initial range is full". A 0-byte buffer has no
+# algorithm byte: the decoder starts with sticky DR_ERR_TRUNCATED (libvpx
+# has_error is set at once), so the caller sees a clean error, not garbage
+# bools. A 1-byte one is legal (VP9 9.2.1 init_bool: BoolMaxBits is 0). d.
+fn vbool_dec_start(d, buf, len): i64 {
+    store64(d + VBOOL_BUF, buf);
+    store64(d + VBOOL_LEN, len);
+    store64(d + VBOOL_POS, 0);
+    store64(d + VBOOL_VALUE, 0);
+    store64(d + VBOOL_RANGE, 255);
+    store64(d + VBOOL_AHEAD, 0 - 8);
+    store64(d + VBOOL_ERR, DR_OK);
+    vbool_dec_refill(d);
     return d;
 }
 
-# Sticky error code (DR_OK if the decoder has never faulted).
-fn vbool_dec_err(d): i64 {
-    return load64(d + 48);
+# AHEAD is below 0: bytes into the window, as many as are there up to 48 bits.
+# Where none is, the algorithm has shifted past the end: DR_ERR_TRUNCATED, and
+# the window is all zeros from then on, so that every bool is 0.
+fn vbool_dec_refill(d): i64 {
+    var v = load64(d + VBOOL_VALUE);
+    var n = load64(d + VBOOL_AHEAD);
+    var p = load64(d + VBOOL_BUF) + load64(d + VBOOL_POS);
+    var end = load64(d + VBOOL_BUF) + load64(d + VBOOL_LEN);
+    if (p >= end) {
+        if (load64(d + VBOOL_ERR) == DR_OK) { store64(d + VBOOL_ERR, DR_ERR_TRUNCATED); }
+        store64(d + VBOOL_VALUE, 0);
+        store64(d + VBOOL_AHEAD, n + 48);
+        return 0;
+    }
+    while ((n < 40) && (p < end)) {
+        v = (v << 8) | load8(p);
+        p = p + 1;
+        n = n + 8;
+    }
+    store64(d + VBOOL_VALUE, v);
+    store64(d + VBOOL_AHEAD, n);
+    store64(d + VBOOL_POS, p - load64(d + VBOOL_BUF));
+    return 0;
 }
 
-# Bytes shifted in so far, the init-priming bytes included (at most
-# len: a refill past the end zero-fills without advancing).
+# Sticky error code (DR_OK if the decoder has never faulted).
+fn vbool_dec_err(d): i64 { return load64(d + VBOOL_ERR); }
+
+# Latch the fault e: no input is left, and every bool from here on is 0.
+fn vbool_dec_fail(d, e): i64 {
+    if (load64(d + VBOOL_ERR) == DR_OK) { store64(d + VBOOL_ERR, e); }
+    store64(d + VBOOL_VALUE, 0);
+    store64(d + VBOOL_POS, load64(d + VBOOL_LEN));
+    return 0;
+}
+
+# Bytes the RFC's decoder has shifted in so far, the two it is primed with
+# included (at most len): two and one for each eight shifts.
 fn vbool_dec_pos(d): i64 {
-    return load64(d + 16);
+    var len = load64(d + VBOOL_LEN);
+    if (load64(d + VBOOL_ERR) != DR_OK) { return len; }
+    var shifts = ((load64(d + VBOOL_POS) - 1) << 3) - load64(d + VBOOL_AHEAD);
+    var pos = 2 + (shifts >> 3);
+    if (pos > len) { return len; }
+    return pos;
 }
 
 # Decode one bool with the given 8-bit probability-of-zero (0..255).
-# RFC 6386 7.3 bool_decode(), verbatim arithmetic:
+# RFC 6386 7.3 bool_decode():
 #   split = 1 + (((range - 1) * prob) >> 8)
-#   value >= (split << 8)  ->  1: value -= split<<8; range -= split
-#   else                   ->  0: range = split
-#   then renormalize while range < 128: shift value/range left one bit,
-#   refilling one input byte into value's low bits every 8 shifts.
+#   value >= split  ->  1: value -= split; range -= split
+#   else            ->  0: range = split
+#   then renormalize while range < 128: shift value and range left one bit
 # prob outside [0,255] latches sticky DR_ERR_BOUNDS and returns 0. A
 # renorm shift with BoolMaxBits spent (9.2.2) latches sticky
-# DR_ERR_TRUNCATED; a refill past buf+len only zero-fills the
-# lookahead. The CURRENT call's bool was resolved before renorm and is
+# DR_ERR_TRUNCATED. The CURRENT call's bool was resolved before renorm and is
 # still returned (module-header policy); later calls return 0.
 fn vbool_dec_bool(d, prob): i64 {
-    if (load64(d + 48) != DR_OK) { return 0; }
-    if ((prob < 0) || (prob > 255)) {
-        store64(d + 48, DR_ERR_BOUNDS);
-        return 0;
-    }
-    var range = load64(d + 32);
-    var value = load64(d + 24);
+    if ((prob & (0 - 256)) != 0) { return vbool_dec_fail(d, DR_ERR_BOUNDS); }
+    var range = load64(d + VBOOL_RANGE);
+    var n = load64(d + VBOOL_AHEAD);
+    var v = load64(d + VBOOL_VALUE);
     var split = 1 + (((range - 1) * prob) >> 8);
-    var big_split = split << 8;   # "SPLIT = split << 8" — 16-bit scale
-    var ret = 0;
-    if (value >= big_split) {
-        ret = 1;                       # "encoded a one"
-        value = value - big_split;
-        range = range - split;
+    var cut = split << n;
+    var bit = 0;
+    if (v < cut) {
+        range = split;
     } else {
-        range = split;                 # "encoded a zero"
+        bit = 1;
+        range = range - split;
+        store64(d + VBOOL_VALUE, v - cut);
     }
-    # Renormalization (7.3). value stays < 2^16: before each shift
-    # range < 128 bounds value < range << 8 < 2^15.
-    var buf = load64(d);
-    var len = load64(d + 8);
-    var pos = load64(d + 16);
-    var bit_count = load64(d + 40);
-    var bits_left = load64(d + 56);
+    #ifdef VBOOL_TRACE
+    dr_tr_word(bit | (prob << 1) | (load64(d + VBOOL_WHO) << 9));
+    #endif
     while (range < 128) {
-        # 9.2.2: this shift moves one bit into the algorithm's 8. With
-        # BoolMaxBits spent it is a zero from past the end: truncation
-        # (libvpx: total shifts > 8 * len - 8).
-        if (bits_left > 0) {
-            bits_left = bits_left - 1;
-        } else {
-            store64(d + 48, DR_ERR_TRUNCATED);
-        }
-        value = value << 1;
         range = range << 1;
-        bit_count = bit_count + 1;
-        if (bit_count == 8) {          # "shift in new byte"
-            bit_count = 0;
-            if (pos < len) {
-                value = value + load8(buf + pos);
-                pos = pos + 1;
-            }
-            # Past the end: zero-fill (value's low 8 bits are already
-            # zero after the shifts). Lookahead only, not an error.
-        }
+        n = n - 1;
     }
-    store64(d + 16, pos);
-    store64(d + 24, value);
-    store64(d + 32, range);
-    store64(d + 40, bit_count);
-    store64(d + 56, bits_left);
-    return ret;
+    store64(d + VBOOL_RANGE, range);
+    store64(d + VBOOL_AHEAD, n);
+    if (n < 0) { vbool_dec_refill(d); }
+    return bit;
 }
 
 # Decode an n-bit unsigned literal (0 <= n <= 32), MSB-first, each bit
@@ -72615,11 +72618,8 @@ fn vbool_dec_bool(d, prob): i64 {
 # n outside [0,32] latches sticky DR_ERR_BOUNDS. n == 0 is a legal
 # no-op returning 0. Faulted decoders return 0.
 fn vbool_dec_literal(d, n): i64 {
-    if (load64(d + 48) != DR_OK) { return 0; }
-    if ((n < 0) || (n > 32)) {
-        store64(d + 48, DR_ERR_BOUNDS);
-        return 0;
-    }
+    if (load64(d + VBOOL_ERR) != DR_OK) { return 0; }
+    if ((n < 0) || (n > 32)) { return vbool_dec_fail(d, DR_ERR_BOUNDS); }
     var v = 0;
     var i = 0;
     while (i < n) {
@@ -72636,7 +72636,7 @@ fn vbool_dec_literal(d, n): i64 {
 fn vbool_dec_signed(d, n): i64 {
     var mag = vbool_dec_literal(d, n);
     var sign = vbool_dec_bool(d, 128);
-    if (load64(d + 48) != DR_OK) { return 0; }
+    if (load64(d + VBOOL_ERR) != DR_OK) { return 0; }
     if (sign) { return 0 - mag; }
     return mag;
 }
@@ -73155,6 +73155,2017 @@ fn vp8_write_frame_hdr(h, out_len): i64 {
     }
     store64(out_len, hdr_size);
     return buf;
+}
+
+# --- vp8_prob.cyr ---
+
+# @public — drishti VP8: the constant tables of RFC 6386 and the probabilities a frame is read with (0.11.0).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc_process, dr_fill4,
+# dr_copy). Every symbol carries the vp8_ prefix.
+#
+# THE TABLES are made once and stay for the process (VP8_T). Those of more than a few numbers are written by
+# scripts/refs/vp8_ref.py from the RFC's own text, and the gate holds this file to what it writes.
+#
+# THE PROBABILITIES a stream changes (VP8P_*) are one block of bytes, so that a frame which does not keep its changes
+# (refresh_entropy_probs 0, 9.11) copies it away and back.
+
+enum Vp8Tables {
+    VP8T_COEF        = 0;      # default_coeff_probs [ 4 ][ 8 ][ 3 ][ 11 ], bytes (13.5)
+    VP8T_COEF_UPDATE = 1056;   # coeff_update_probs, alike (13.4)
+    VP8T_KF_BMODE    = 2112;   # kf_bmode_prob [ above ][ left ][ 9 ], bytes (11.5)
+    VP8T_DC_Q        = 3040;   # dc_qlookup [ 128 ], 16 bits each (14.1)
+    VP8T_AC_Q        = 3296;   # ac_qlookup [ 128 ]
+    VP8T_MV          = 3552;   # default_mv_context [ 2 ][ 19 ], bytes (17.2)
+    VP8T_MV_UPDATE   = 3590;   # vp8_mv_update_probs, alike
+    VP8T_SIZE        = 3648;
+}
+var VP8_T = 0;
+
+# The probabilities a frame may change, bytes
+enum Vp8Probs {
+    VP8P_COEF  = 0;      # coeff_probs [ 4 ][ 8 ][ 3 ][ 11 ]
+    VP8P_MV    = 1056;   # mvc [ 2 ][ 19 ], row then column
+    VP8P_YMODE = 1094;   # ymode_prob [ 4 ]
+    VP8P_UV    = 1098;   # uv_mode_prob [ 3 ]
+    VP8P_SIZE  = 1104;
+}
+
+# vp8_ref.py tables {
+# default_coeff_probs (13.5): by block type, band, context and place in the tree
+fn vp8_fill_coef(t): i64 {
+    dr_fill4(t, 0, -9187201950435737472, -9187201950435737472, -9187201950435737472, -9187201950435737472);
+    dr_fill4(t, 4, -9161477228816958080, -3797998769241984, 7674275055974471139, -9151314641073413250);
+    dr_fill4(t, 8, -2095018284372885376, -1259400957263806465, -9187201836628910594, -2594156093688347058);
+    dr_fill4(t, 12, -864698030442381184, -7586172282905526017, -9187201948818014217, -9158372208619401856);
+    dr_fill4(t, 16, -1296317758275456, -6160783000842731535, -9151314640704310901, -7613274260144000);
+    dr_fill4(t, 20, -86692641403502593, -9187201950427384321, -9187201475850624817, -3170561181358194560);
+    dr_fill4(t, 24, -7493567015567720277, -9187201948297658372, -9159781782071561856, -12524191198707584);
+    dr_fill4(t, 28, 108227680456990914, -9187201950435705087, -9187201407097864064, -9187062312459009920);
+    dr_fill4(t, 32, -9187201950435737472, -6871723640054012986, -5990414030555145327, 3405849271136541872);
+    dr_fill4(t, 36, -2305945411307319150, -8763107915267712, -150151813994086145, 5872835204690730206);
+    dr_fill4(t, 40, -14925051334576797, -4190883228183068417, -3280481447860779790, -9187201630472844806);
+    dr_fill4(t, 44, -3244918663607526633, -1513219610894073857, -5589670273096843009, -9187061765028446223);
+    dr_fill4(t, 48, -17787908618310528, -292870308770053889, 6809583926613365211, -9151314722610749048);
+    dr_fill4(t, 52, -6792846958582660992, -453173061080791041, -9187201950428698369, -9187084974863315076);
+    dr_fill4(t, 56, -4468778862322352000, -7133279045373001773, -9187061765262999561, -7914285039781504);
+    dr_fill4(t, 60, -307261627487452929, 108227682075924931, -9187201403540473087, -9151314477146472320);
+    dr_fill4(t, 64, -5692117269014871936, -9187201950427389697, -4539680307662026243, -4470983655665139584);
+    dr_fill4(t, 68, 1245668608940898745, -1513306314705347157, -20313486057864832, -363565685210578689);
+    dr_fill4(t, 72, -7241646909272632877, -9151314701639433395, -2604492430161903488, -2651554201842168321);
+    dr_fill4(t, 76, -9187201950431918849, -1945595953155264955, -4677194186624, -6494330848244891520);
+    dr_fill4(t, 80, -9187201948299427847, -9187061764985156224, -2234201176768384, -4719631120084205313);
+    dr_fill4(t, 84, -9187201403154602460, -9187201407104221056, -8442597877972864, -9187201950435737472);
+    dr_fill4(t, 88, -9187201950427397897, -9187062310579961728, -8790603708250423168, -9187201950427381764);
+    dr_fill4(t, 92, -9187061764955646592, -9151493424833068928, -9187201950435737472, -9187201950435737472);
+    dr_fill4(t, 96, -9187201950435737472, -9187201950435737472, -9187201950435737472, -6855393723223303990);
+    dr_fill4(t, 100, -6203508210247159824, 3331960844260926648, -2810339691690730614, -594536745367764608);
+    dr_fill4(t, 104, -223933519565422689, 2846416254678325203, -21684891839585715, -4051279389147430657);
+    dr_fill4(t, 108, -4662777570696110855, -9151314588933703693, -5263675957381544168, -2595795538376851457);
+    dr_fill4(t, 112, -7596023907084075024, -9187154124677251870, -89306789724808064, -223402064607182881);
+    dr_fill4(t, 116, 8899254154166258636, -9157507146832162458, -5934350568916746112, -513971656050291713);
+    dr_fill4(t, 120, -9187201950430144257, -55061531676760, -3170578718632411008, 8719391642974420948);
+    dr_fill4(t, 124, -9187061765549785620, -14977560994345600, -1107797364858388261, 108227681757149602);
+    dr_fill4(t, 128, -9187201950435705087, -9187201407097995136, -71513883382087552, -9187201950435737472);
+    return 0;
+}
+# coeff_update_probs (13.4), laid out alike
+fn vp8_fill_coef_update(t): i64 {
+    dr_fill4(t, 0, -1, -1, -1, -1);
+    dr_fill4(t, 4, -610049, -859955531874305, -432345564227567617, -515);
+    dr_fill4(t, 8, -13069451265, -72362158758821889, -1, -3);
+    dr_fill4(t, 12, -1138166333441, -148618787703226369, -2, -16777473);
+    dr_fill4(t, 16, -289171558105089, -288230376151711745, -257, -1);
+    dr_fill4(t, 20, -72620543991349249, -1, -65797, -1099528404993);
+    dr_fill4(t, 24, -72057594037927937, -65539, -1099528406273, -4294967297);
+    dr_fill4(t, 28, -1, -1, -1, -1);
+    dr_fill4(t, 32, -1, -39, -578356504428545, -366198944700563713);
+    dr_fill4(t, 36, -1108101694735, -65537, -282711927291905, -1224979098644774913);
+    dr_fill4(t, 40, -65795, -4412407809, -288072046477313, -1);
+    dr_fill4(t, 44, -1, -8589934593, -74309393851613185, -1);
+    dr_fill4(t, 48, -1, -283673999966209, -216172782113783809, -1);
+    dr_fill4(t, 52, -1, -72339069014638593, -1, -3);
+    dr_fill4(t, 56, -1, -72057594037927937, -3, -1281);
+    dr_fill4(t, 60, -4294967297, -1, -1, -1);
+    dr_fill4(t, 64, -1, -1, -328774, -293587136806913);
+    dr_fill4(t, 68, -289356276058554369, -4295033357, -16908289, -283755604344833);
+    dr_fill4(t, 72, -288230376151711745, -16843267, -4311744513, -72340168526266369);
+    dr_fill4(t, 76, -1, -1, -4294967297, -72339069014638593);
+    dr_fill4(t, 80, -1, -257, -1, -72057594037927937);
+    dr_fill4(t, 84, -1, -1, -1, -1);
+    dr_fill4(t, 88, -1, -1, -1, -1);
+    dr_fill4(t, 92, -1, -1, -1, -1);
+    dr_fill4(t, 96, -1, -1, -1, -8);
+    dr_fill4(t, 100, -284777890447361, -74027918874902529, -519, -33685505);
+    dr_fill4(t, 104, -565187631382529, -216172782113783809, -16843778, -12901679105);
+    dr_fill4(t, 108, -144404359633960961, -1, -16842755, -1116691496961);
+    dr_fill4(t, 112, -291045125918818305, -2, -16908801, -567347999932417);
+    dr_fill4(t, 116, -216172782113783809, -259, -16777217, -844424930131969);
+    dr_fill4(t, 120, -1, -65543, -1099511627777, -1);
+    dr_fill4(t, 124, -3, -1281, -1, -1);
+    dr_fill4(t, 128, -1, -65537, -1, -1);
+    return 0;
+}
+# kf_bmode_prob (11.5): by the mode above, the mode on the left and the place in the tree
+fn vp8_fill_kf_bmode(t): i64 {
+    dr_fill4(t, 0, -7460088042507699993, 3348050832224655472, 5932736660410163014, -2690045107253044408);
+    dr_fill4(t, 4, 2741082009560224189, 1232422904613885355, 1763630987918650531, -6172957155476716720);
+    dr_fill4(t, 8, 5174109995256723246, 652125236019860543, 2113514648763912674, 7305552563972482064);
+    dr_fill4(t, 12, -7096999307243117206, 7180820565866520687, 663482153768074826, 5721941009123635634);
+    dr_fill4(t, 16, 5334251353295887116, -7127173295021876693, 8295406434978965057, 1095344668880951168);
+    dr_fill4(t, 20, -5208854911907850310, -4222659918429023979, -7596631011093243971, -5232853129268220374);
+    dr_fill4(t, 24, 3830097847700051317, 4083612758876772296, 5574644239597843234, 3121277335737742955);
+    dr_fill4(t, 28, 6531691342112499487, 2456659119736766562, 4617995124667426347, 7355806605056746667);
+    dr_fill4(t, 32, 5625627588112202884, 7332197950429943135, 4354750326353927971, 8003483560473010068);
+    dr_fill4(t, 36, 8657888479361724784, 779674432693741682, 115452055159860505, -6445744894672168397);
+    dr_fill4(t, 40, -7269303214717327915, 5642604411462364483, 2894033098738040592, 3737144385562961413);
+    dr_fill4(t, 44, 5915785702446469426, -5803638638152883587, 8170796744592088914, -9208964606384722587);
+    dr_fill4(t, 48, 7369864886744099665, 721162474822907193, 946079204332994406, 732209877648750969);
+    dr_fill4(t, 52, 7309957210619873859, 1928778142278357021, 1450956665742037561, 4936124566865212715);
+    dr_fill4(t, 56, -6477395467406009855, 5956356128649849894, -5450979254202590605, 1524513116985861691);
+    dr_fill4(t, 60, 3330885982039936884, 3397140417571985430, -5247483156386869233, 2310172914846077230);
+    dr_fill4(t, 64, 1693384741364974007, -4597204312070238848, 4283777726552147474, -2725742753859944371);
+    dr_fill4(t, 68, 5069435672150226441, 4122545293124774093, 2221864674004416624, -8782007777481123294);
+    dr_fill4(t, 72, 3143793740859842635, 2337960693939250995, 1081684425569206089, 7368772032840431105);
+    dr_fill4(t, 76, 8004890194374965077, 5054788930166967611, 4424331582129981820, 5026284499506439495);
+    dr_fill4(t, 80, 2728649722887030588, -789485627753091772, 3987253874771705515, -54033261012498882);
+    dr_fill4(t, 84, 7249147417441892280, -8621005420479097437, 2019396409368789020, 592225516098895877);
+    dr_fill4(t, 88, 4215497035078009873, 2916391068084868111, 2529199564517225124, 2268551436720092122);
+    dr_fill4(t, 92, -2264036003036094970, -1116029478913394899, 3894782806873673370, 1517762673499242432);
+    dr_fill4(t, 96, 1529188681709928539, 6184961914552752935, -6083764410343140070, 289544912079620882);
+    dr_fill4(t, 100, 913015291730666486, 5815382022171820058, -5740066980418996610, -8394626807716632269);
+    dr_fill4(t, 104, 1092466324492554870, 2635236940967177392, 5121748783942278675, -8497709757992857314);
+    dr_fill4(t, 108, 1885678073341027941, 5837187652409723534, -8171934269390700356, -4378329985100606188);
+    dr_fill4(t, 112, 402927744, 0, 0, 0);
+    return 0;
+}
+# dc_qlookup, then ac_qlookup (14.1), 16 bits each
+fn vp8_fill_q(t): i64 {
+    dr_fill4(t, 0, 1970350607106052, 2814792717369352, 3940705509310475, 4785147619573775);
+    dr_fill4(t, 4, 5629585434804242, 6192543978291221, 7036977498488855, 7881415313719321);
+    dr_fill4(t, 8, 9007332400693277, 10133249487667233, 10977687302897701, 12103604389871656);
+    dr_fill4(t, 12, 12948046500134956, 14073959292076079, 15199876379050035, 16325793466023991);
+    dr_fill4(t, 16, 17451710552997947, 18577627639971903, 19703544726945859, 20829461813919815);
+    dr_fill4(t, 20, 21673899629215819, 22799816716124238, 23925733803098194, 25051650890072150);
+    dr_fill4(t, 24, 27022005792211035, 28710881422737506, 30962711301587048, 33214545475534960);
+    dr_fill4(t, 28, 36029338192969850, 38281172366917762, 40814485812543626, 44192232778432660);
+    dr_fill4(t, 32, 1970350607106052, 3096267694080008, 4222184781053964, 5348101868027920);
+    dr_fill4(t, 36, 6474018955001876, 7599936041975832, 8725853128949788, 9851770215923744);
+    dr_fill4(t, 40, 10977687302897700, 12103604389871656, 13229521476845612, 14355438563819568);
+    dr_fill4(t, 44, 15481355650793524, 16888747714478136, 19140581888360510, 21392416062308422);
+    dr_fill4(t, 48, 23644250236256334, 25896084410204246, 28147918584152158, 30399752758100070);
+    dr_fill4(t, 52, 32651586932047982, 36029333897871479, 39407085158793347, 42784836419715215);
+    dr_fill4(t, 56, 46162587680637083, 49821813918269607, 54325482266099893, 58829150613995717);
+    dr_fill4(t, 60, 63332818961891541, 68962395806630117, 74310506264789241, 79940091699659021);
+    return 0;
+}
+# default_mv_context (17.2), row then column; then vp8_mv_update_probs
+fn vp8_fill_mv(t): i64 {
+    dr_fill4(t, 0, 2870644181903179938, -3552617402510245732, 8622929289450290927, 5368997195886791915);
+    dr_fill4(t, 4, -653586000050932588, -72340172838076931, -72907538017878274, -72340177284765698);
+    dr_fill4(t, 8, -288512954951860482, 4278124283, 0, 0);
+    return 0;
+}
+# }
+
+# The tables, once. DR_OK, or DR_ERR_OOM and none is kept: a later call tries again.
+fn vp8_tables(): i64 {
+    if (VP8_T != 0) { return DR_OK; }
+    var t = dr_alloc_process(VP8T_SIZE);
+    if (t == 0) { return DR_ERR_OOM; }
+    vp8_fill_coef(t + VP8T_COEF);
+    vp8_fill_coef_update(t + VP8T_COEF_UPDATE);
+    vp8_fill_kf_bmode(t + VP8T_KF_BMODE);
+    vp8_fill_q(t + VP8T_DC_Q);
+    var mv[96];   # bytes: the two of 38, and what the last word has behind them
+    vp8_fill_mv(&mv);
+    dr_copy(t + VP8T_MV, &mv, 76);
+    VP8_T = t;
+    return DR_OK;
+}
+
+# 13.4, 16.1, 17.2: what the probabilities are at the start of every key frame
+fn vp8_probs_default(p): i64 {
+    dr_copy(p + VP8P_COEF, VP8_T + VP8T_COEF, 1056);
+    dr_copy(p + VP8P_MV, VP8_T + VP8T_MV, 38);
+    store32(p + VP8P_YMODE, 112 | (86 << 8) | (140 << 16) | (37 << 24));   # ymode_prob
+    store32(p + VP8P_UV, 162 | (101 << 8) | (204 << 16));                  # uv_mode_prob
+    return 0;
+}
+
+# --- vp8_hdr.cyr ---
+
+# @public — drishti VP8: the frame header behind the frame tag (RFC 6386 9.2 to 9.11, 19.2), and what of it a decoder
+# keeps from one frame to the next (0.11.0).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_fill, dr_copy),
+# src/vpx_bool.cyr (the bool decoder) and src/vp8_prob.cyr (the tables, the probabilities). Every symbol carries the
+# vp8_ prefix.
+#
+# WHAT STAYS (Vp8State): the segments' numbers and which macroblock is in which (9.3; the map is the decoder's), the
+# loop filter's deltas (9.4), and the probabilities (13.4, 16.1, 17.2). A key frame begins them anew. All else is said
+# by every frame.
+#
+# WHERE THE RFC SAYS TWO THINGS. segment_feature_mode is 1 for absolute values (19.2; 9.3's prose has it the other way
+# round). A loop filter delta without its flag keeps its value (9.4's "if the particular value is updated"; the RFC's
+# own decoder sets it to 0). In both libvpx and ffmpeg do as is done here.
+#
+# color_space (9.2) and clamping_type change nothing of what is decoded: samples are always cut to 0..255, which for a
+# stream that promises they need not be is the same.
+
+enum Vp8State {
+    VP8S_KEY       = 0;      # of the frame tag (9.1): 1 for a key frame,
+    VP8S_VERSION   = 8;      # 0 to 3,
+    VP8S_COLOR     = 16;     # and of the last key frame color_space
+    VP8S_CLAMP     = 24;     # and clamping_type (9.2)
+    VP8S_SEG       = 32;     # segmentation_enabled (9.3)
+    VP8S_SEG_MAP   = 40;     # update_mb_segmentation_map, 0 without segments
+    VP8S_SEG_ABS   = 48;     # segment_feature_mode: 1 values, 0 what is added to the frame's
+    VP8S_SEG_Q     = 56;     # quantizer_update_value [ 4 ], with its sign
+    VP8S_SEG_LF    = 88;     # lf_update_value [ 4 ]
+    VP8S_SEG_PROB  = 120;    # segment_prob [ 3 ]
+    VP8S_SIMPLE    = 144;    # filter_type (9.4): 1 the simple filter
+    VP8S_LEVEL     = 152;    # loop_filter_level
+    VP8S_SHARP     = 160;    # sharpness_level
+    VP8S_ADJUST    = 168;    # loop_filter_adj_enable
+    VP8S_LF_REF    = 176;    # its deltas [ 4 ] by the reference: 0 none (intra), 1 last, 2 golden, 3 altref
+    VP8S_LF_MODE   = 208;    # ...and [ 4 ] by the mode: B_PRED, zero, a vector for all, split
+    VP8S_PARTS     = 240;    # how many token partitions: 1, 2, 4 or 8 (9.5)
+    VP8S_Q         = 248;    # y_ac_qi (9.6)
+    VP8S_Q_DELTA   = 256;    # y_dc, y2_dc, y2_ac, uv_dc, uv_ac [ 5 ]: what each index is off it
+    VP8S_NEW_GF    = 296;    # refresh_golden_frame (9.7)
+    VP8S_NEW_ARF   = 304;    # refresh_alternate_frame
+    VP8S_COPY_GF   = 312;    # copy_buffer_to_golden: 0 none, 1 last, 2 altref
+    VP8S_COPY_ARF  = 320;    # copy_buffer_to_alternate: 0 none, 1 last, 2 golden
+    VP8S_SIGN      = 328;    # ref_frame_sign_bias [ 4 ], by the reference as above
+    VP8S_KEEP      = 360;    # refresh_entropy_probs (9.11)
+    VP8S_NEW_LAST  = 368;    # refresh_last (9.8)
+    VP8S_SKIP      = 376;    # mb_no_skip_coeff (9.10): macroblocks say whether they have coefficients
+    VP8S_P_SKIP    = 384;    # prob_skip_false
+    VP8S_P_INTRA   = 392;    # prob_intra
+    VP8S_P_LAST    = 400;    # prob_last
+    VP8S_P_GF      = 408;    # prob_gf
+    VP8S_PROBS     = 416;    # the probabilities (VP8P_*), VP8P_SIZE bytes,
+    VP8S_SAVED     = 1520;   # and what they go back to behind a frame that does not keep its own
+    VP8S_SIZE      = 2624;
+}
+
+# flag? L( n ), its sign : 0 (9.3, 9.4, 9.6)
+fn vp8_read_maybe(b, n): i64 {
+    if (vbool_dec_bool(b, 128) == 0) { return 0; }
+    return vbool_dec_signed(b, n);
+}
+
+# What a key frame begins anew (9.3, 9.4, 9.7, 9.11, 13.4)
+fn vp8_state_key(s): i64 {
+    var version = load64(s + VP8S_VERSION);
+    dr_fill(s, 0, VP8S_SIZE);
+    store64(s + VP8S_KEY, 1);
+    store64(s + VP8S_VERSION, version);
+    store64(s + VP8S_NEW_GF, 1);
+    store64(s + VP8S_NEW_ARF, 1);
+    return vp8_probs_default(s + VP8S_PROBS);
+}
+
+# update_segmentation( ) (9.3)
+fn vp8_read_segments(s, b): i64 {
+    store64(s + VP8S_SEG_MAP, vbool_dec_bool(b, 128));
+    var data = vbool_dec_bool(b, 128);
+    var i = 0;
+    if (data != 0) {
+        store64(s + VP8S_SEG_ABS, vbool_dec_bool(b, 128));
+        while (i < 4) { store64(s + VP8S_SEG_Q + (i * 8), vp8_read_maybe(b, 7)); i = i + 1; }
+        i = 0;
+        while (i < 4) { store64(s + VP8S_SEG_LF + (i * 8), vp8_read_maybe(b, 6)); i = i + 1; }
+    }
+    if (load64(s + VP8S_SEG_MAP) != 0) {
+        i = 0;
+        while (i < 3) {
+            var p = 255;
+            if (vbool_dec_bool(b, 128) != 0) { p = vbool_dec_literal(b, 8); }
+            store64(s + VP8S_SEG_PROB + (i * 8), p);
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# mb_lf_adjustments( ) (9.4)
+fn vp8_read_adjustments(s, b): i64 {
+    store64(s + VP8S_ADJUST, vbool_dec_bool(b, 128));
+    if (load64(s + VP8S_ADJUST) == 0) { return 0; }
+    if (vbool_dec_bool(b, 128) == 0) { return 0; }
+    var i = 0;
+    while (i < 8) {   # LF_REF [ 4 ], then LF_MODE [ 4 ] behind it
+        if (vbool_dec_bool(b, 128) != 0) { store64(s + VP8S_LF_REF + (i * 8), vbool_dec_signed(b, 6)); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# token_prob_update( ) (13.4)
+fn vp8_read_coef_probs(p, b): i64 {
+    var odds = VP8_T + VP8T_COEF_UPDATE;
+    var i = 0;
+    while (i < 1056) {
+        if (vbool_dec_bool(b, load8(odds + i)) != 0) { store8(p + VP8P_COEF + i, vbool_dec_literal(b, 8)); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The rest of an inter frame's header (9.10): who the macroblocks are predicted from, how, and their vectors (17.2)
+fn vp8_read_inter_probs(s, b): i64 {
+    var p = s + VP8S_PROBS;
+    store64(s + VP8S_P_INTRA, vbool_dec_literal(b, 8));
+    store64(s + VP8S_P_LAST, vbool_dec_literal(b, 8));
+    store64(s + VP8S_P_GF, vbool_dec_literal(b, 8));
+    var i = 0;
+    if (vbool_dec_bool(b, 128) != 0) {
+        while (i < 4) { store8(p + VP8P_YMODE + i, vbool_dec_literal(b, 8)); i = i + 1; }
+    }
+    i = 0;
+    if (vbool_dec_bool(b, 128) != 0) {
+        while (i < 3) { store8(p + VP8P_UV + i, vbool_dec_literal(b, 8)); i = i + 1; }
+    }
+    i = 0;
+    while (i < 38) {
+        if (vbool_dec_bool(b, load8(VP8_T + VP8T_MV_UPDATE + i)) != 0) {
+            var x = vbool_dec_literal(b, 7);
+            if (x == 0) { x = 1; } else { x = x << 1; }
+            store8(p + VP8P_MV + i, x);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The frame header (19.2), by the bool decoder b of the first partition; KEY and VERSION are the tag's. DR_OK, or b's
+# error. The probabilities are the frame's own behind it; who does not keep them copies SAVED back when it is decoded
+# (vp8_state_end).
+fn vp8_read_header(s, b): i64 {
+    var key = load64(s + VP8S_KEY);
+    if (key != 0) {
+        vp8_state_key(s);
+        store64(s + VP8S_COLOR, vbool_dec_bool(b, 128));
+        store64(s + VP8S_CLAMP, vbool_dec_bool(b, 128));
+    }
+    store64(s + VP8S_SEG, vbool_dec_bool(b, 128));
+    store64(s + VP8S_SEG_MAP, 0);
+    if (load64(s + VP8S_SEG) != 0) { vp8_read_segments(s, b); }
+    store64(s + VP8S_SIMPLE, vbool_dec_bool(b, 128));
+    store64(s + VP8S_LEVEL, vbool_dec_literal(b, 6));
+    store64(s + VP8S_SHARP, vbool_dec_literal(b, 3));
+    vp8_read_adjustments(s, b);
+    store64(s + VP8S_PARTS, 1 << vbool_dec_literal(b, 2));
+    store64(s + VP8S_Q, vbool_dec_literal(b, 7));
+    var i = 0;
+    while (i < 5) { store64(s + VP8S_Q_DELTA + (i * 8), vp8_read_maybe(b, 4)); i = i + 1; }
+    if (key == 0) {
+        store64(s + VP8S_NEW_GF, vbool_dec_bool(b, 128));
+        store64(s + VP8S_NEW_ARF, vbool_dec_bool(b, 128));
+        store64(s + VP8S_COPY_GF, 0);
+        store64(s + VP8S_COPY_ARF, 0);
+        if (load64(s + VP8S_NEW_GF) == 0) { store64(s + VP8S_COPY_GF, vbool_dec_literal(b, 2)); }
+        if (load64(s + VP8S_NEW_ARF) == 0) { store64(s + VP8S_COPY_ARF, vbool_dec_literal(b, 2)); }
+        store64(s + VP8S_SIGN + 16, vbool_dec_bool(b, 128));
+        store64(s + VP8S_SIGN + 24, vbool_dec_bool(b, 128));
+    }
+    store64(s + VP8S_KEEP, vbool_dec_bool(b, 128));
+    if (load64(s + VP8S_KEEP) == 0) { dr_copy(s + VP8S_SAVED, s + VP8S_PROBS, VP8P_SIZE); }
+    store64(s + VP8S_NEW_LAST, 1);
+    if (key == 0) { store64(s + VP8S_NEW_LAST, vbool_dec_bool(b, 128)); }
+    vp8_read_coef_probs(s + VP8S_PROBS, b);
+    store64(s + VP8S_SKIP, vbool_dec_bool(b, 128));
+    if (load64(s + VP8S_SKIP) != 0) { store64(s + VP8S_P_SKIP, vbool_dec_literal(b, 8)); }
+    if (key == 0) { vp8_read_inter_probs(s, b); }
+    return vbool_dec_err(b);
+}
+
+# The frame is decoded: the probabilities the next one begins with (9.11)
+fn vp8_state_end(s): i64 {
+    if (load64(s + VP8S_KEEP) == 0) { dr_copy(s + VP8S_PROBS, s + VP8S_SAVED, VP8P_SIZE); }
+    return 0;
+}
+
+# --- vp8_mode.cyr ---
+
+# @public — drishti VP8: what the first partition says of each macroblock (RFC 6386 clauses 10, 11, 16 and 17; 19.3):
+# its segment, whether it has coefficients, its prediction modes, its reference and its motion vectors (0.11.0).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill), src/vpx_bool.cyr,
+# src/vp8_prob.cyr and src/vp8_hdr.cyr. Every symbol carries the vp8_ prefix.
+#
+# A MACROBLOCK'S RECORD (Vp8Mb) is read with those of the macroblocks above it, on its left and above on the left. So
+# the decoder keeps two rows of them, each with one more in front: what lies outside the frame is an intra macroblock of
+# DC_PRED without a vector, which is a record of zeros (11.3, 16.3).
+#
+# A VECTOR is held as 32 bits, row in the lower 16 and column in the upper, each signed, in quarters of a luma sample
+# times two, as the RFC's decoder has them (18.1: "the stored luma motion vectors are all doubled"). Each is a C int16
+# there and in libvpx, and wraps like one.
+#
+# A NEWMV vector is stored as the sum of the best one and what is read, not clamped: 18.1's prose has it clamped again,
+# but neither the RFC's own decoder nor libvpx stores that, and later macroblocks are read by what is stored. (libvpx
+# clamps it for the prediction alone, where it lies so far outside that the samples are the same.)
+
+enum Vp8Mode {
+    VP8_DC_PRED   = 0;   # intra_mbmode (11.2)
+    VP8_V_PRED    = 1;
+    VP8_H_PRED    = 2;
+    VP8_TM_PRED   = 3;
+    VP8_B_PRED    = 4;
+    VP8_NEARESTMV = 5;   # mv_ref (16.2)
+    VP8_NEARMV    = 6;
+    VP8_ZEROMV    = 7;
+    VP8_NEWMV     = 8;
+    VP8_SPLITMV   = 9;
+}
+enum Vp8Bmode {          # intra_bmode (11.2)
+    VP8_B_DC = 0;
+    VP8_B_TM = 1;
+    VP8_B_VE = 2;
+    VP8_B_HE = 3;
+    VP8_B_LD = 4;
+    VP8_B_RD = 5;
+    VP8_B_VR = 6;
+    VP8_B_VL = 7;
+    VP8_B_HD = 8;
+    VP8_B_HU = 9;
+}
+
+enum Vp8Mb {
+    VP8MB_YMODE  = 0;    # a byte: Vp8Mode
+    VP8MB_UVMODE = 1;    # a byte: the chroma mode of an intra macroblock
+    VP8MB_REF    = 2;    # a byte: 0 intra, 1 the last frame, 2 golden, 3 altref
+    VP8MB_SKIP   = 3;    # a byte: mb_skip_coeff
+    VP8MB_PART   = 4;    # a byte: of SPLITMV, MVpartition (16.4)
+    VP8MB_MV     = 8;    # its vector; of SPLITMV that of block 15
+    VP8MB_BMODES = 16;   # intra_bmode [ 16 ], bytes; on a key frame for every mode, what 11.3 takes it for
+    VP8MB_MVS    = 32;   # of SPLITMV the vectors [ 16 ], 32 bits each
+    VP8MB_SIZE   = 96;
+}
+
+# A vector's row and its column, and the vector of the two (32 bits: the row the low half)
+#inline
+fn vp8_mv_row(m): i64 { return (m << 48) >>> 48; }
+#inline
+fn vp8_mv_col(m): i64 { return (m << 32) >>> 48; }
+#inline
+fn vp8_mv(row, col): i64 { return (row & 65535) | ((col & 65535) << 16); }
+
+# ---- intra modes (11.2, 11.4, 16.1)
+
+# kf_ymode_tree with its fixed probabilities
+fn vp8_read_kf_ymode(b): i64 {
+    if (vbool_dec_bool(b, 145) == 0) { return VP8_B_PRED; }
+    if (vbool_dec_bool(b, 156) == 0) { return vbool_dec_bool(b, 163); }          # DC_PRED, V_PRED
+    return VP8_H_PRED + vbool_dec_bool(b, 128);                                  # H_PRED, TM_PRED
+}
+# ymode_tree by ymode_prob, at p
+fn vp8_read_ymode(b, p): i64 {
+    if (vbool_dec_bool(b, load8(p)) == 0) { return VP8_DC_PRED; }
+    if (vbool_dec_bool(b, load8(p + 1)) == 0) { return VP8_V_PRED + vbool_dec_bool(b, load8(p + 2)); }
+    return VP8_TM_PRED + vbool_dec_bool(b, load8(p + 3));                        # TM_PRED, B_PRED
+}
+# uv_mode_tree, three probabilities, 8 bits each from the lowest on
+fn vp8_read_uvmode(b, p): i64 {
+    if (vbool_dec_bool(b, p & 255) == 0) { return VP8_DC_PRED; }
+    if (vbool_dec_bool(b, (p >> 8) & 255) == 0) { return VP8_V_PRED; }
+    return VP8_H_PRED + vbool_dec_bool(b, (p >> 16) & 255);
+}
+# bmode_tree by the nine probabilities at p
+fn vp8_read_bmode(b, p): i64 {
+    if (vbool_dec_bool(b, load8(p)) == 0) { return VP8_B_DC; }
+    if (vbool_dec_bool(b, load8(p + 1)) == 0) { return VP8_B_TM; }
+    if (vbool_dec_bool(b, load8(p + 2)) == 0) { return VP8_B_VE; }
+    if (vbool_dec_bool(b, load8(p + 3)) == 0) {
+        if (vbool_dec_bool(b, load8(p + 4)) == 0) { return VP8_B_HE; }
+        return VP8_B_RD + vbool_dec_bool(b, load8(p + 5));                       # B_RD_PRED, B_VR_PRED
+    }
+    if (vbool_dec_bool(b, load8(p + 6)) == 0) { return VP8_B_LD; }
+    if (vbool_dec_bool(b, load8(p + 7)) == 0) { return VP8_B_VL; }
+    return VP8_B_HD + vbool_dec_bool(b, load8(p + 8));                           # B_HD_PRED, B_HU_PRED
+}
+
+# A key frame's macroblock: clause 11
+fn vp8_read_kf_modes(b, m, above, left): i64 {
+    var y = vp8_read_kf_ymode(b);
+    var modes = m + VP8MB_BMODES;
+    if (y == VP8_B_PRED) {
+        var up = above + VP8MB_BMODES + 12;
+        var i = 0;
+        while (i < 16) {
+            var l = 0;
+            if ((i & 3) == 0) { l = load8(left + VP8MB_BMODES + i + 3); } else { l = load8(modes + i - 1); }
+            store8(modes + i, vp8_read_bmode(b, VP8_T + VP8T_KF_BMODE + (((load8(up) * 10) + l) * 9)));
+            up = up + 1;
+            if (i == 3) { up = modes; }
+            i = i + 1;
+        }
+    } else {
+        var all = VP8_B_DC;   # 11.3: what a block of another mode counts as
+        if (y == VP8_V_PRED) { all = VP8_B_VE; }
+        if (y == VP8_H_PRED) { all = VP8_B_HE; }
+        if (y == VP8_TM_PRED) { all = VP8_B_TM; }
+        store64(modes, all * 0x0101010101010101);
+        store64(modes + 8, all * 0x0101010101010101);
+    }
+    store8(m + VP8MB_YMODE, y);
+    store8(m + VP8MB_UVMODE, vp8_read_uvmode(b, 142 | (114 << 8) | (183 << 16)));   # kf_uv_mode_prob
+    store8(m + VP8MB_REF, 0);
+    store32(m + VP8MB_MV, 0);
+    return 0;
+}
+# An intra macroblock of an inter frame: 16.1. probs: VP8P_*
+fn vp8_read_intra_modes(b, m, probs): i64 {
+    var y = vp8_read_ymode(b, probs + VP8P_YMODE);
+    if (y == VP8_B_PRED) {
+        var odds[16];   # bmode_prob, 9 bytes
+        store64(&odds, 120 | (90 << 8) | (79 << 16) | (133 << 24) | (87 << 32) | (85 << 40) | (80 << 48) | (111 << 56));
+        store8(&odds + 8, 151);
+        var i = 0;
+        while (i < 16) { store8(m + VP8MB_BMODES + i, vp8_read_bmode(b, &odds)); i = i + 1; }
+    }
+    store8(m + VP8MB_YMODE, y);
+    store8(m + VP8MB_UVMODE, vp8_read_uvmode(b, load32(probs + VP8P_UV)));
+    store8(m + VP8MB_REF, 0);
+    store32(m + VP8MB_MV, 0);
+    return 0;
+}
+
+# ---- vectors (clause 17)
+
+# read_mvcomponent, its value doubled. p: the component's 19 probabilities: is_short, sign, the tree of 0 to 7, the bits
+fn vp8_read_mv_part(b, p): i64 {
+    var a = 0;
+    var i = 0;
+    if (vbool_dec_bool(b, load8(p)) != 0) {
+        while (i < 3) { a = a + (vbool_dec_bool(b, load8(p + 9 + i)) << i); i = i + 1; }
+        i = 9;
+        while (i > 3) { a = a + (vbool_dec_bool(b, load8(p + 9 + i)) << i); i = i - 1; }
+        if ((a & 0xfff0) == 0) { a = a + 8; }        # (8 to 15: bit 3 is 1, and is not coded)
+        elif (vbool_dec_bool(b, load8(p + 12)) != 0) { a = a + 8; }
+    } else {
+        var node = 0;   # small_mvtree: three bools, each by those before it
+        var top = vbool_dec_bool(b, load8(p + 2));
+        if (top == 0) { node = p + 3; } else { node = p + 6; }
+        var mid = vbool_dec_bool(b, load8(node));
+        a = (top << 2) | (mid << 1) | vbool_dec_bool(b, load8(node + 1 + mid));
+    }
+    if (a == 0) { return 0; }
+    if (vbool_dec_bool(b, load8(p + 1)) != 0) { return 0 - (a << 1); }
+    return a << 1;
+}
+# read_mv, added to the vector `best`
+fn vp8_read_mv(b, p, best): i64 {
+    var row = vp8_read_mv_part(b, p);
+    var col = vp8_read_mv_part(b, p + 19);
+    return vp8_mv(vp8_mv_row(best) + row, vp8_mv_col(best) + col);
+}
+
+# vp8_clamp_mv (16.3): no more than a macroblock and what the filters need outside the frame. x, y: the macroblock's
+# place, of cols x rows
+fn vp8_clamp_mv(m, x, y, cols, rows): i64 {
+    var row = dr_clip3(0 - ((y + 1) << 7), (rows - y) << 7, vp8_mv_row(m));
+    var col = dr_clip3(0 - ((x + 1) << 7), (cols - x) << 7, vp8_mv_col(m));
+    return vp8_mv(row, col);
+}
+
+# vp8_find_near_mvs (16.3): near [ 4 ] the best vector, the nearest and the near one, not clamped yet; cnt [ 4 ] what
+# chooses the probabilities of mv_ref. i64 each. sign: ref_frame_sign_bias; r: this macroblock's reference
+fn vp8_find_near(above, left, corner, sign, r, near, cnt): i64 {
+    dr_fill(near, 0, 32);
+    dr_fill(cnt, 0, 32);
+    var at = 0;   # the last of near [ ] that is taken, and the counter that goes with it
+    var k = 0;
+    var weight = 2;
+    var q = above;
+    while (k < 3) {
+        var from = load8(q + VP8MB_REF);
+        if (from != 0) {
+            var v = load32(q + VP8MB_MV);
+            if (v == 0) {
+                store64(cnt, load64(cnt) + weight);
+            } else {
+                if (load64(sign + (from * 8)) != load64(sign + (r * 8))) {   # mv_bias
+                    v = vp8_mv(0 - vp8_mv_row(v), 0 - vp8_mv_col(v));
+                }
+                # (above comes first: it always is another than none)
+                if ((at == 0) || (v != load64(near + (at * 8)))) {
+                    at = at + 1;
+                    store64(near + (at * 8), v);
+                }
+                store64(cnt + (at * 8), load64(cnt + (at * 8)) + weight);
+            }
+        }
+        k = k + 1;
+        q = left;
+        if (k == 2) { q = corner; weight = 1; }
+    }
+    # three different ones: the last may be the first again
+    if ((load64(cnt + 24) != 0) && (load64(near + 24) == load64(near + 8))) { store64(cnt + 8, load64(cnt + 8) + 1); }
+    var split = ((load8(above + VP8MB_YMODE) == VP8_SPLITMV) + (load8(left + VP8MB_YMODE) == VP8_SPLITMV)) * 2;
+    store64(cnt + 24, split + (load8(corner + VP8MB_YMODE) == VP8_SPLITMV));
+    if (load64(cnt + 16) > load64(cnt + 8)) {
+        var c = load64(cnt + 8);
+        store64(cnt + 8, load64(cnt + 16));
+        store64(cnt + 16, c);
+        var n = load64(near + 8);
+        store64(near + 8, load64(near + 16));
+        store64(near + 16, n);
+    }
+    if (load64(cnt + 8) >= load64(cnt)) { store64(near, load64(near + 8)); }
+    return 0;
+}
+
+# vp8_mode_contexts (16.3): column i of row c
+fn vp8_mode_odds(c, i): i64 {
+    var row = 7 | (1 << 8) | (1 << 16) | (143 << 24);
+    if (c == 1) { row = 14 | (18 << 8) | (14 << 16) | (107 << 24); }
+    if (c == 2) { row = 135 | (64 << 8) | (57 << 16) | (68 << 24); }
+    if (c == 3) { row = 60 | (56 << 8) | (128 << 16) | (65 << 24); }
+    if (c == 4) { row = 159 | (134 << 8) | (128 << 16) | (34 << 24); }
+    if (c == 5) { row = 234 | (188 << 8) | (128 << 16) | (28 << 24); }
+    return (row >> (i * 8)) & 255;
+}
+
+# the vector of block i of the macroblock m, one of another than SPLITMV having the same for all (16.4)
+fn vp8_block_mv(m, i): i64 {
+    if (load8(m + VP8MB_YMODE) == VP8_SPLITMV) { return load32(m + VP8MB_MVS + (i * 4)); }
+    return load32(m + VP8MB_MV);
+}
+# sub_mv_ref_prob by vp8_mvCont of the vectors on the left and above (16.4): three probabilities, 8 bits each
+fn vp8_submv_odds(l, a): i64 {
+    if (l == a) {
+        if (l == 0) { return 208 | (1 << 8) | (1 << 16); }
+        return 223 | (1 << 8) | (34 << 16);
+    }
+    if (a == 0) { return 179 | (121 << 8) | (1 << 16); }
+    if (l == 0) { return 106 | (145 << 8) | (1 << 16); }
+    return 147 | (136 << 8) | (18 << 16);
+}
+# the first block of piece j of partition part (16.4: mv_top_bottom, mv_left_right, mv_quarters, MV_16)
+fn vp8_piece_block(part, j): i64 {
+    if (part == 0) { return j * 8; }
+    if (part == 1) { return j * 2; }
+    if (part == 2) { return ((j >> 1) * 8) + ((j & 1) * 2); }
+    return j;
+}
+# SPLITMV (16.4): its partition and the vectors, of which that of block 15 is the macroblock's
+fn vp8_read_split(b, m, above, left, probs, best): i64 {
+    var part = 3;
+    if (vbool_dec_bool(b, 110) != 0) {   # mvpartition_tree, mvpartition_probs
+        part = 2;
+        if (vbool_dec_bool(b, 111) != 0) { part = vbool_dec_bool(b, 150); }
+    }
+    store8(m + VP8MB_PART, part);
+    var mvs = m + VP8MB_MVS;
+    var pieces = 2;
+    var wide = 4;   # a piece's blocks across and down
+    var high = 4;
+    if (part == 0) { high = 2; }
+    if (part == 1) { wide = 2; }
+    if (part == 2) { pieces = 4; wide = 2; high = 2; }
+    if (part == 3) { pieces = 16; wide = 1; high = 1; }
+    var j = 0;
+    while (j < pieces) {
+        var k = vp8_piece_block(part, j);
+        var l = 0;
+        var a = 0;
+        if ((k & 3) == 0) { l = vp8_block_mv(left, k + 3); } else { l = load32(mvs + (k * 4) - 4); }
+        if (k < 4) { a = vp8_block_mv(above, k + 12); } else { a = load32(mvs + (k * 4) - 16); }
+        var odds = vp8_submv_odds(l, a);
+        var v = l;                                                       # LEFT4x4 (sub_mv_ref_tree)
+        if (vbool_dec_bool(b, odds & 255) != 0) {
+            v = a;                                                       # ABOVE4x4
+            if (vbool_dec_bool(b, (odds >> 8) & 255) != 0) {
+                v = 0;                                                   # ZERO4x4
+                if (vbool_dec_bool(b, odds >> 16) != 0) { v = vp8_read_mv(b, probs + VP8P_MV, best); }
+            }
+        }
+        var y = 0;
+        while (y < high) {
+            var x = 0;
+            while (x < wide) { store32(mvs + ((k + (y * 4) + x) * 4), v); x = x + 1; }
+            y = y + 1;
+        }
+        j = j + 1;
+    }
+    store32(m + VP8MB_MV, load32(mvs + 60));
+    return 0;
+}
+
+# A predicted macroblock (16.2 to 16.4), at x, y of cols x rows
+fn vp8_read_inter_modes(s, b, m, above, left, corner, x, y, cols, rows): i64 {
+    var r = 1;
+    if (vbool_dec_bool(b, load64(s + VP8S_P_LAST)) != 0) { r = 2 + vbool_dec_bool(b, load64(s + VP8S_P_GF)); }
+    store8(m + VP8MB_REF, r);
+    var near[32];   # bytes: 4 i64
+    var cnt[32];
+    vp8_find_near(above, left, corner, s + VP8S_SIGN, r, &near, &cnt);
+    var mode = VP8_ZEROMV;   # mv_ref_tree
+    var v = 0;
+    if (vbool_dec_bool(b, vp8_mode_odds(load64(&cnt), 0)) != 0) {
+        if (vbool_dec_bool(b, vp8_mode_odds(load64(&cnt + 8), 1)) == 0) {
+            mode = VP8_NEARESTMV;
+            v = vp8_clamp_mv(load64(&near + 8), x, y, cols, rows);
+        } elif (vbool_dec_bool(b, vp8_mode_odds(load64(&cnt + 16), 2)) == 0) {
+            mode = VP8_NEARMV;
+            v = vp8_clamp_mv(load64(&near + 16), x, y, cols, rows);
+        } else {
+            var best = vp8_clamp_mv(load64(&near), x, y, cols, rows);
+            if (vbool_dec_bool(b, vp8_mode_odds(load64(&cnt + 24), 3)) != 0) {
+                store8(m + VP8MB_YMODE, VP8_SPLITMV);
+                return vp8_read_split(b, m, above, left, s + VP8S_PROBS, best);
+            }
+            mode = VP8_NEWMV;
+            v = vp8_read_mv(b, s + VP8S_PROBS + VP8P_MV, best);
+        }
+    }
+    store8(m + VP8MB_YMODE, mode);
+    store32(m + VP8MB_MV, v);
+    return 0;
+}
+
+# macroblock_header( ) (19.3) of the macroblock at x, y of cols x rows into the record m, by the records above it and on
+# its left; seg: its byte of the segment map (clause 10), which a frame that does not send it leaves as it is, and a key
+# frame at 0
+fn vp8_read_mb(s, b, m, above, left, corner, seg, x, y, cols, rows): i64 {
+    if (load64(s + VP8S_SEG_MAP) != 0) {   # mb_segment_tree
+        var p = s + VP8S_SEG_PROB;
+        if (vbool_dec_bool(b, load64(p)) == 0) { store8(seg, vbool_dec_bool(b, load64(p + 8))); }
+        else { store8(seg, 2 + vbool_dec_bool(b, load64(p + 16))); }
+    } elif (load64(s + VP8S_KEY) != 0) { store8(seg, 0); }
+    var skip = 0;
+    if (load64(s + VP8S_SKIP) != 0) { skip = vbool_dec_bool(b, load64(s + VP8S_P_SKIP)); }
+    store8(m + VP8MB_SKIP, skip);
+    if (load64(s + VP8S_KEY) != 0) { return vp8_read_kf_modes(b, m, above, left); }
+    if (vbool_dec_bool(b, load64(s + VP8S_P_INTRA)) == 0) { return vp8_read_intra_modes(b, m, s + VP8S_PROBS); }
+    return vp8_read_inter_modes(s, b, m, above, left, corner, x, y, cols, rows);
+}
+
+# --- vp8_token.cyr ---
+
+# @public — drishti VP8: the quantized coefficients of a macroblock out of its token partition, dequantized (RFC 6386
+# clause 13 and 14.1; residual_data( ), 19.3; 0.11.0).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill), src/frame.cyr (dr_clip3),
+# src/vpx_bool.cyr, src/vp8_prob.cyr and src/vp8_hdr.cyr. Every symbol carries the vp8_ prefix.
+#
+# WHAT COMES OUT: 25 blocks of 16 coefficients of 16 bits each, by rows: 16 of luma, 4 of U, 4 of V, then Y2; and a word
+# that says what is in them, VP8TK_*. A product of a coefficient and its factor is stored in 16 bits and wraps there,
+# as 14.1 has it ("computed and stored using 16-bit signed integers").
+#
+# WHETHER A BLOCK HAS COEFFICIENTS, which the blocks beside it are read by (13.3), is whether its first token is not the
+# end of the block. 13.3 speaks of a coefficient that is not zero; the RFC's decoder and libvpx count tokens, and
+# differ from the prose for a block of zeros up to its last place, which no encoder codes.
+
+enum Vp8Token {
+    VP8TK_COEFS = 400;          # coefficients of a macroblock
+    VP8TK_Y2    = 384;          # the first of Y2
+    VP8TK_ANY   = 0x2000000;    # some block has a token (bit 25); bits 0 to 24: block i has one behind its first place
+}
+
+# 14.1 with what the RFC's decoder does for Y2 and chroma (20.4, dequant_init): the six factors of quantizer index q
+# into out, i64 each: Y dc, ac, Y2 dc, ac, chroma dc, ac
+fn vp8_factors(s, q, out): i64 {
+    var delta = s + VP8S_Q_DELTA;
+    var dc = VP8_T + VP8T_DC_Q;
+    var ac = VP8_T + VP8T_AC_Q;
+    store64(out, load16(dc + (dr_clip3(0, 127, q + load64(delta)) * 2)));
+    store64(out + 8, load16(ac + (dr_clip3(0, 127, q) * 2)));
+    store64(out + 16, load16(dc + (dr_clip3(0, 127, q + load64(delta + 8)) * 2)) * 2);
+    var y2 = (load16(ac + (dr_clip3(0, 127, q + load64(delta + 16)) * 2)) * 155) / 100;
+    if (y2 < 8) { y2 = 8; }
+    store64(out + 24, y2);
+    var uv = load16(dc + (dr_clip3(0, 127, q + load64(delta + 24)) * 2));
+    if (uv > 132) { uv = 132; }
+    store64(out + 32, uv);
+    store64(out + 40, load16(ac + (dr_clip3(0, 127, q + load64(delta + 32)) * 2)));
+    return 0;
+}
+# ...of each segment (9.3, 9.6) into out [ 4 ][ 6 ]; without segments they are all the frame's
+fn vp8_segment_factors(s, out): i64 {
+    var i = 0;
+    while (i < 4) {
+        var q = load64(s + VP8S_Q);
+        if (load64(s + VP8S_SEG) != 0) {
+            if (load64(s + VP8S_SEG_ABS) != 0) { q = 0; }
+            q = q + load64(s + VP8S_SEG_Q + (i * 8));
+        }
+        vp8_factors(s, q, out + (i * 48));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# DCTextra (13.2): the bits behind dct_cat1 to dct_cat6, cat 0 to 5, on top of the range's first value
+fn vp8_read_extra(b, cat): i64 {
+    if (cat == 0) { return 5 + vbool_dec_bool(b, 159); }
+    if (cat == 1) {
+        var high = vbool_dec_bool(b, 165);
+        return 7 + (high << 1) + vbool_dec_bool(b, 145);
+    }
+    var p = 173 | (148 << 8) | (140 << 16);   # Pcat3
+    var v = 0;
+    var n = 3;
+    if (cat == 3) { p = 176 | (155 << 8) | (140 << 16) | (135 << 24); n = 4; }
+    if (cat == 4) { p = 180 | (157 << 8) | (141 << 16) | (134 << 24) | (130 << 32); n = 5; }
+    if (cat == 5) {   # Pcat6: eleven, the first three here
+        v = vbool_dec_bool(b, 254);
+        v = (v << 1) + vbool_dec_bool(b, 254);
+        v = (v << 1) + vbool_dec_bool(b, 243);
+        p = 230 | (196 << 8) | (177 << 16) | (153 << 24) | (140 << 32) | (133 << 40) | (130 << 48) | (129 << 56);
+        n = 8;
+    }
+    while (n > 0) {
+        v = (v << 1) + vbool_dec_bool(b, p & 255);
+        p = p >> 8;
+        n = n - 1;
+    }
+    return v + 3 + (2 << cat);   # 11, 19, 35, 67
+}
+
+# residual_block( ) (13.2, 13.3): a block's coefficients into c, those before `first` not coded. probs: of its type
+# [ 8 ][ 3 ][ 11 ]; ctx: how many of the blocks above and on the left have some; dc, ac: its factors. The place behind
+# the last token, 0 when there is none
+fn vp8_read_block(b, probs, ctx, first, dc, ac, c): i64 {
+    var bands = 0x7666666665463210;   # coeff_bands and zigzag, 4 bits a place
+    var zigzag = -92414186874371056;
+    var i = first;
+    var p = probs + (((i * 3) + ctx) * 11);   # (places 0 and 1 are of bands 0 and 1)
+    if (vbool_dec_bool(b, load8(p)) == 0) { return 0; }   # dct_eob
+    while (1) {
+        if (vbool_dec_bool(b, load8(p + 1)) == 0) {       # DCT_0: no end behind it
+            i = i + 1;
+            if (i == 16) { return 16; }
+            p = probs + (((bands >> (i * 4)) & 15) * 33);
+            continue;
+        }
+        var v = 1;
+        var next = 11;
+        if (vbool_dec_bool(b, load8(p + 2)) != 0) {
+            next = 22;
+            if (vbool_dec_bool(b, load8(p + 3)) == 0) {
+                v = 2;
+                if (vbool_dec_bool(b, load8(p + 4)) != 0) { v = 3 + vbool_dec_bool(b, load8(p + 5)); }
+            } elif (vbool_dec_bool(b, load8(p + 6)) == 0) {
+                v = vp8_read_extra(b, vbool_dec_bool(b, load8(p + 7)));
+            } else {
+                var high = vbool_dec_bool(b, load8(p + 8));
+                v = vp8_read_extra(b, 2 + (high << 1) + vbool_dec_bool(b, load8(p + 9 + high)));
+            }
+        }
+        if (vbool_dec_bool(b, 128) != 0) { v = 0 - v; }
+        if (i == 0) { v = v * dc; } else { v = v * ac; }
+        store16(c + (((zigzag >> (i * 4)) & 15) * 2), v);
+        i = i + 1;
+        if (i == 16) { return 16; }
+        p = probs + (((bands >> (i * 4)) & 15) * 33) + next;
+        if (vbool_dec_bool(b, load8(p)) == 0) { return i; }
+    }
+    return 0;
+}
+
+# residual_data( ) (19.3) of a macroblock that has some. above, left: 9 bytes each, whether the blocks that border on it
+# have coefficients: 4 of Y, 2 of U, 2 of V, 1 of the last macroblock with a Y2 (13.3); they say it of this one behind
+# the call. y2: 1 where it has a Y2 block; f: its six factors; c: the coefficients, all 0 before. VP8TK_* of it
+fn vp8_read_tokens(b, probs, above, left, y2, f, c): i64 {
+    var got = 0;
+    var type = 3;
+    var first = 0;
+    var n = 0;
+    if (y2 != 0) {
+        n = vp8_read_block(b, probs + 264, load8(above + 8) + load8(left + 8), 0, load64(f + 16), load64(f + 24),
+          c + (VP8TK_Y2 * 2));
+        store8(above + 8, n > 0);
+        store8(left + 8, n > 0);
+        if (n > 0) { got = VP8TK_ANY; }
+        if (n > 1) { got = got | 0x1000000; }
+        type = 0;
+        first = 1;
+    }
+    var odds = probs + (type * 264);
+    var dc = load64(f);
+    var ac = load64(f + 8);
+    var i = 0;
+    while (i < 24) {
+        var a = above + (i & 3);
+        var l = left + (i >> 2);
+        if (i >= 16) {   # U at 4 and 5, V at 6 and 7
+            if (i == 16) { odds = probs + 528; first = 0; dc = load64(f + 32); ac = load64(f + 40); }
+            a = above + 4 + ((i >> 1) & 2) + (i & 1);
+            l = left + 4 + ((i >> 1) & 2) + ((i >> 1) & 1);
+        }
+        n = vp8_read_block(b, odds, load8(a) + load8(l), first, dc, ac, c + (i * 32));
+        store8(a, n > 0);
+        store8(l, n > 0);
+        if (n > 0) { got = got | VP8TK_ANY; }
+        if (n > 1) { got = got | (1 << i); }
+        i = i + 1;
+    }
+    return got;
+}
+# A macroblock without coefficients (13.1): its borders say so, but that of Y2 only if it had one
+fn vp8_no_tokens(above, left, y2): i64 {
+    store64(above, 0);
+    store64(left, 0);
+    if (y2 != 0) { store8(above + 8, 0); store8(left + 8, 0); }
+    return 0;
+}
+
+# --- vp8_recon.cyr ---
+
+# @public — drishti VP8: a macroblock's samples (RFC 6386 clauses 12, 14 and 18; 0.11.0): the two inverse transforms,
+# intra prediction, prediction from another picture by whole, six-tap and bilinear vectors, and the residue on top.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_copy, dr_fill), src/frame.cyr
+# (dr_clip3, dr_frame_edge), src/vp8_mode.cyr and src/vp8_token.cyr. Every symbol carries the vp8_ prefix.
+#
+# SAMPLES are 16 bits wide in a picture's planes, 0 to 255 here, and four of them are predicted at a time as one word of
+# four lanes. The six-tap filter's sum is kept above 0 in each lane by what is added to it and taken off again behind
+# the shift, so that no lane borrows from the next: at most 255 * 160 + 64 + 8192 below 65536, at least 8192 + 64 less
+# 255 * 32.
+#
+# WHAT LIES OUTSIDE. Intra prediction (12.2, 12.3): the row above the frame is 127 with the sample on its left, the
+# column on its left 129; but a DC of a whole macroblock averages only what is there, 128 if nothing is. The four
+# samples above and to the right of a macroblock serve its blocks 3, 7, 11 and 15 alike, and at the right edge are the
+# last sample of the row above it, four times. Prediction from another picture: that picture's samples repeat outside it
+# without end (18.1), where "it" is the whole macroblocks, also those cut off for display.
+#
+# THE ORDER. A picture is made whole before the loop filter runs (clause 15): intra prediction reads samples that are
+# not filtered.
+
+enum Vp8Recon {
+    VP8R_ONES  = 0x0001000100010001;
+    VP8R_BYTES = 0x00FF00FF00FF00FF;
+    VP8R_SIGNS = 0x7FFF7FFF7FFF7FFF;   # all bits but each lane's top one
+    VP8R_WORK  = 2048;                 # bytes of working memory for a prediction: two blocks of 24 x 21 samples
+    VP8R_ACROSS = 48;                  # bytes from a row to the next in it
+}
+
+# ---- the transforms (14.3, 14.4)
+
+# a number of 16 bits, signed
+#inline
+fn vp8_s16(v): i64 { return (v << 48) >>> 48; }
+
+# vp8_short_inv_walsh4x4_c: the 16 coefficients of Y2 at w become the first of each of the 16 blocks of luma at c
+fn vp8_inv_walsh(w, c): i64 {
+    var t[128];   # bytes: 16 i64
+    var i = 0;
+    while (i < 4) {
+        var s = w + (i * 2);
+        var x0 = vp8_s16(load16(s));
+        var x1 = vp8_s16(load16(s + 8));
+        var x2 = vp8_s16(load16(s + 16));
+        var x3 = vp8_s16(load16(s + 24));
+        var o = &t + (i * 8);
+        store64(o, vp8_s16(x0 + x3 + x1 + x2));   # (each is stored in 16 bits)
+        store64(o + 32, vp8_s16(x1 - x2 + x0 - x3));
+        store64(o + 64, vp8_s16(x0 + x3 - x1 - x2));
+        store64(o + 96, vp8_s16(x0 - x3 - x1 + x2));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        var r = &t + (i * 32);
+        var a = load64(r) + load64(r + 24);
+        var b = load64(r + 8) + load64(r + 16);
+        var e = load64(r + 8) - load64(r + 16);
+        var d = load64(r) - load64(r + 24);
+        var to = c + (i * 128);
+        store16(to, (a + b + 3) >>> 3);
+        store16(to + 32, (e + d + 3) >>> 3);
+        store16(to + 64, (a - b + 3) >>> 3);
+        store16(to + 96, (d - e + 3) >>> 3);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# a sample and a residue, cut to 0..255 (14.5)
+fn vp8_add(p, r): i64 {
+    var v = load16(p) + r;
+    if ((v & (0 - 256)) != 0) {
+        if (v < 0) { v = 0; } else { v = 255; }
+    }
+    store16(p, v);
+    return 0;
+}
+# short_idct4x4llm_c: the block of coefficients c, onto the samples at p, `stride` bytes from a row to the next
+fn vp8_idct_add(p, stride, c): i64 {
+    var t[128];   # bytes: 16 i64
+    var i = 0;
+    while (i < 4) {
+        var s = c + (i * 2);
+        var x0 = vp8_s16(load16(s));
+        var x1 = vp8_s16(load16(s + 8));
+        var x2 = vp8_s16(load16(s + 16));
+        var x3 = vp8_s16(load16(s + 24));
+        var c1 = ((x1 * 35468) >>> 16) - (x3 + ((x3 * 20091) >>> 16));
+        var d1 = x1 + ((x1 * 20091) >>> 16) + ((x3 * 35468) >>> 16);
+        var o = &t + (i * 8);
+        store64(o, vp8_s16(x0 + x2 + d1));   # (each is stored in 16 bits)
+        store64(o + 32, vp8_s16(x0 - x2 + c1));
+        store64(o + 64, vp8_s16(x0 - x2 - c1));
+        store64(o + 96, vp8_s16(x0 + x2 - d1));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        var r = &t + (i * 32);
+        var y0 = load64(r);
+        var y1 = load64(r + 8);
+        var y2 = load64(r + 16);
+        var y3 = load64(r + 24);
+        var e1 = ((y1 * 35468) >>> 16) - (y3 + ((y3 * 20091) >>> 16));
+        var f1 = y1 + ((y1 * 20091) >>> 16) + ((y3 * 35468) >>> 16);
+        vp8_add(p, (y0 + y2 + f1 + 4) >>> 3);
+        vp8_add(p + 2, (y0 - y2 + e1 + 4) >>> 3);
+        vp8_add(p + 4, (y0 - y2 - e1 + 4) >>> 3);
+        vp8_add(p + 6, (y0 + y2 - f1 + 4) >>> 3);
+        p = p + stride;
+        i = i + 1;
+    }
+    return 0;
+}
+# The same for a block whose first coefficient alone is not 0: every residue is ( dc + 4 ) >> 3
+fn vp8_dc_add(p, stride, dc): i64 {
+    var r = (dc + 4) >>> 3;
+    if (r == 0) { return 0; }
+    var i = 0;
+    while (i < 4) {
+        vp8_add(p, r);
+        vp8_add(p + 2, r);
+        vp8_add(p + 4, r);
+        vp8_add(p + 6, r);
+        p = p + stride;
+        i = i + 1;
+    }
+    return 0;
+}
+# n x n blocks of residue, the first of which is number i of the macroblock, onto the samples at p. got: VP8TK_*
+fn vp8_residue(p, stride, n, c, i, got): i64 {
+    var y = 0;
+    while (y < n) {
+        var x = 0;
+        while (x < n) {
+            var b = c + (i * 32);
+            if (((got >> i) & 1) != 0) { vp8_idct_add(p + (x * 8), stride, b); }
+            else { vp8_dc_add(p + (x * 8), stride, vp8_s16(load16(b))); }
+            x = x + 1;
+            i = i + 1;
+        }
+        p = p + (stride * 4);
+        y = y + 1;
+    }
+    return 0;
+}
+
+# ---- intra prediction (clause 12)
+
+# An n x n block, 16 of luma or 8 of chroma, by one of the four modes for the whole of it (12.2). up, left: 1 where
+# there is a macroblock above and on the left
+fn vp8_intra(p, stride, n, mode, up, left): i64 {
+    var above = p - stride;
+    var y = 0;
+    var x = 0;
+    # beyond an edge TM_PRED is what is left of L + A - P: the other of the two
+    if (mode == VP8_TM_PRED) {
+        if (up == 0) { mode = VP8_H_PRED; }
+        elif (left == 0) { mode = VP8_V_PRED; }
+    }
+    if (mode == VP8_TM_PRED) {
+        var corner = load16(above - 2);
+        while (y < n) {
+            var d = load16(p - 2) - corner;
+            x = 0;
+            while (x < n) {
+                var v = load16(above + (x * 2)) + d;
+                if ((v & (0 - 256)) != 0) {
+                    if (v < 0) { v = 0; } else { v = 255; }
+                }
+                store16(p + (x * 2), v);
+                x = x + 1;
+            }
+            p = p + stride;
+            y = y + 1;
+        }
+        return 0;
+    }
+    if ((mode == VP8_V_PRED) && (up != 0)) {
+        while (y < n) {
+            x = 0;
+            while (x < n) { store64(p + (x * 2), load64(above + (x * 2))); x = x + 4; }
+            p = p + stride;
+            y = y + 1;
+        }
+        return 0;
+    }
+    var w = 127 * VP8R_ONES;
+    if (mode == VP8_DC_PRED) {
+        var sum = 0;
+        var count = 0;
+        if (up != 0) {
+            while (x < n) { sum = sum + load16(above + (x * 2)); x = x + 1; }
+            count = n;
+        }
+        if (left != 0) {
+            while (y < n) { sum = sum + load16(p - 2 + (y * stride)); y = y + 1; }
+            count = count + n;
+        }
+        w = 128 * VP8R_ONES;
+        if (count != 0) { w = ((sum + (count >> 1)) / count) * VP8R_ONES; }
+        y = 0;
+    }
+    if (mode == VP8_H_PRED) { w = 129 * VP8R_ONES; }
+    var each = (mode == VP8_H_PRED) && (left != 0);
+    while (y < n) {
+        if (each) { w = load16(p - 2) * VP8R_ONES; }
+        x = 0;
+        while (x < n) { store64(p + (x * 2), w); x = x + 4; }
+        p = p + stride;
+        y = y + 1;
+    }
+    return 0;
+}
+
+# Averages along a row of samples at e, from its number k on: of two (avg2p) and of three around each (avg3p), four of
+# them as a word
+fn vp8_avg2(e, k): i64 {
+    var s = e + (k * 2);
+    return ((load64(s) + load64(s + 2) + VP8R_ONES) >> 1) & VP8R_BYTES;
+}
+# ...of three: (a + 2b + c + 2) >> 2
+fn vp8_avg3(e, k): i64 {
+    var s = e + (k * 2);
+    return ((load64(s - 2) + (load64(s) << 1) + load64(s + 2) + (2 * VP8R_ONES)) >> 2) & VP8R_BYTES;
+}
+
+# subblock_intra_predict (12.3). e: the samples around the block, 16 bits each: L[ 3 ] to L[ 0 ], P, A[ 0 ] to A[ 7 ]
+# (the RFC's E is its first nine), then A[ 7 ] twice more; and one of L[ 3 ] in front of e
+fn vp8_intra_sub(p, stride, mode, e): i64 {
+    var r0 = 0;
+    var r1 = 0;
+    var r2 = 0;
+    var r3 = 0;
+    var i = 0;
+    if (mode == VP8_B_DC) {
+        var sum = 4;
+        while (i < 4) { sum = sum + load16(e + (i * 2)) + load16(e + 10 + (i * 2)); i = i + 1; }
+        r0 = (sum >> 3) * VP8R_ONES;
+        r1 = r0;
+        r2 = r0;
+        r3 = r0;
+    } elif (mode == VP8_B_TM) {
+        while (i < 4) {
+            var d = load16(e + 6 - (i * 2)) - load16(e + 8);
+            var x = 0;
+            while (x < 4) {
+                store16(p + (x * 2), dr_clip3(0, 255, load16(e + 10 + (x * 2)) + d));
+                x = x + 1;
+            }
+            p = p + stride;
+            i = i + 1;
+        }
+        return 0;
+    } elif (mode == VP8_B_VE) {
+        r0 = vp8_avg3(e, 5);
+        r1 = r0;
+        r2 = r0;
+        r3 = r0;
+    } elif (mode == VP8_B_HE) {
+        var h = vp8_avg3(e, 0);   # of L[ 3 ], L[ 2 ], L[ 1 ], L[ 0 ]
+        r0 = (h >> 48) * VP8R_ONES;
+        r1 = ((h >> 32) & 255) * VP8R_ONES;
+        r2 = ((h >> 16) & 255) * VP8R_ONES;
+        r3 = (h & 255) * VP8R_ONES;
+    } elif (mode == VP8_B_LD) {
+        r0 = vp8_avg3(e, 6);
+        r1 = vp8_avg3(e, 7);
+        r2 = vp8_avg3(e, 8);
+        r3 = vp8_avg3(e, 9);
+    } elif (mode == VP8_B_RD) {
+        r0 = vp8_avg3(e, 4);
+        r1 = vp8_avg3(e, 3);
+        r2 = vp8_avg3(e, 2);
+        r3 = vp8_avg3(e, 1);
+    } elif (mode == VP8_B_VR) {
+        r0 = vp8_avg2(e, 4);
+        r1 = vp8_avg3(e, 4);
+        r2 = (r0 << 16) | (vp8_avg3(e, 3) & 255);
+        r3 = (r1 << 16) | (vp8_avg3(e, 2) & 255);
+    } elif (mode == VP8_B_VL) {
+        r0 = vp8_avg2(e, 5);
+        r1 = vp8_avg3(e, 6);
+        r2 = (r0 >> 16) | (vp8_avg3(e, 10) << 48);
+        r3 = (r1 >> 16) | (vp8_avg3(e, 11) << 48);
+    } elif (mode == VP8_B_HD) {
+        var a = vp8_avg2(e, 0);
+        var b = vp8_avg3(e, 1);   # and the averages of two and of three take turns
+        var c = vp8_avg3(e, 4);
+        r3 = (a & 65535) | ((b & 65535) << 16) | ((a & 0xFFFF0000) << 16) | ((b & 0xFFFF0000) << 32);
+        a = a >> 16;
+        b = b >> 16;
+        r2 = (a & 65535) | ((b & 65535) << 16) | ((a & 0xFFFF0000) << 16) | ((b & 0xFFFF0000) << 32);
+        a = a >> 16;
+        b = b >> 16;
+        r1 = (a & 65535) | ((b & 65535) << 16) | ((a & 0xFFFF0000) << 16) | ((b & 0xFFFF0000) << 32);
+        r0 = (a >> 16) | (c << 16);
+    } else {   # B_HU_PRED
+        var l0 = load16(e + 6);
+        var l1 = load16(e + 4);
+        var l2 = load16(e + 2);
+        var l3 = load16(e);
+        var u2 = (l1 + l2 + 1) >> 1;
+        var u3 = (l1 + (2 * l2) + l3 + 2) >> 2;
+        var u4 = (l2 + l3 + 1) >> 1;
+        var u5 = (l2 + (3 * l3) + 2) >> 2;
+        r0 = ((l0 + l1 + 1) >> 1) | (((l0 + (2 * l1) + l2 + 2) >> 2) << 16) | (u2 << 32) | (u3 << 48);
+        r1 = u2 | (u3 << 16) | (u4 << 32) | (u5 << 48);
+        r2 = u4 | (u5 << 16) | (l3 << 32) | (l3 << 48);
+        r3 = l3 * VP8R_ONES;
+    }
+    store64(p, r0);
+    store64(p + stride, r1);
+    store64(p + (2 * stride), r2);
+    store64(p + (3 * stride), r3);
+    return 0;
+}
+
+# B_PRED: the 16 blocks one behind the other, each with its residue before the next is predicted. up, left: as above;
+# last: 1 in the last column. modes: intra_bmode [ 16 ], bytes
+fn vp8_intra_subs(p, stride, modes, up, left, last, c, got): i64 {
+    var row[36];   # bytes: one sample in front of e, e's 15
+    var e = &row + 2;
+    # above and to the right of the macroblock
+    var beyond = 127 * VP8R_ONES;
+    if (up != 0) {
+        if (last != 0) { beyond = load16(p - stride + 30) * VP8R_ONES; } else { beyond = load64(p - stride + 32); }
+    }
+    var i = 0;
+    while (i < 16) {
+        var s = p + ((i & 3) * 8);
+        var there = (up != 0) || (i > 3);
+        if ((left != 0) || ((i & 3) != 0)) {
+            store16(e, load16(s + (3 * stride) - 2));
+            store16(e + 2, load16(s + (2 * stride) - 2));
+            store16(e + 4, load16(s + stride - 2));
+            store16(e + 6, load16(s - 2));
+            if (there) { store16(e + 8, load16(s - stride - 2)); }
+        } else {
+            store64(e, 129 * VP8R_ONES);
+            store16(e + 8, 129);
+        }
+        store16(e - 2, load16(e));
+        if (there) { store64(e + 10, load64(s - stride)); }
+        else { store16(e + 8, 127); store64(e + 10, 127 * VP8R_ONES); }
+        if ((i & 3) == 3) { store64(e + 18, beyond); }
+        elif (there) { store64(e + 18, load64(s - stride + 8)); }
+        else { store64(e + 18, 127 * VP8R_ONES); }
+        store16(e + 26, load16(e + 24));
+        vp8_intra_sub(s, stride, load8(modes + i), e);
+        if (((got >> i) & 1) != 0) { vp8_idct_add(s, stride, c + (i * 32)); }
+        else { vp8_dc_add(s, stride, vp8_s16(load16(c + (i * 32)))); }
+        if ((i & 3) == 3) { p = p + (stride * 4); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ---- prediction from another picture (clause 18)
+
+# The taps of the six-tap filter for a displacement of m eighths (18.3), a byte each, without their signs: the second
+# and the fifth are taken off
+fn vp8_taps(m): i64 {
+    if (m == 1) { return (6 << 8) | (123 << 16) | (12 << 24) | (1 << 32); }
+    if (m == 2) { return 2 | (11 << 8) | (108 << 16) | (36 << 24) | (8 << 32) | (1 << 40); }
+    if (m == 3) { return (9 << 8) | (93 << 16) | (50 << 24) | (6 << 32); }
+    if (m == 4) { return 3 | (16 << 8) | (77 << 16) | (77 << 24) | (16 << 32) | (3 << 40); }
+    if (m == 5) { return (6 << 8) | (50 << 16) | (93 << 24) | (9 << 32); }
+    if (m == 6) { return 1 | (8 << 8) | (36 << 16) | (108 << 24) | (11 << 32) | (2 << 40); }
+    return (1 << 8) | (12 << 16) | (123 << 24) | (6 << 32);
+}
+# four samples of 64 + 0..255, some of them outside that, as 0..255
+fn vp8_cut(y): i64 {
+    var out = 0;
+    var i = 0;
+    while (i < 64) {
+        out = out | (dr_clip3(0, 255, ((y >> i) & 65535) - 64) << i);
+        i = i + 16;
+    }
+    return out;
+}
+# One pass of the six-tap filter over w x h samples (w a multiple of 4): from s, `from` bytes a row, `step` bytes from a
+# sample to the next one it filters over, to d
+fn vp8_six(d, to, s, from, step, w, h, m): i64 {
+    var taps = vp8_taps(m);
+    var t0 = taps & 255;
+    var t1 = (taps >> 8) & 255;
+    var t2 = (taps >> 16) & 255;
+    var t3 = (taps >> 24) & 255;
+    var t4 = (taps >> 32) & 255;
+    var t5 = taps >> 40;
+    var wide = w * 2;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < wide) {
+            var q = s + x;
+            var v = (load64(q) * t2) + (load64(q + step) * t3) + (8256 * VP8R_ONES);   # 8192 + 64
+            v = v - (load64(q - step) * t1) - (load64(q + (2 * step)) * t4);
+            if (t0 != 0) { v = v + (load64(q - (2 * step)) * t0) + (load64(q + (3 * step)) * t5); }
+            v = (v >> 7) & 0x01FF01FF01FF01FF;
+            # bit 15 of a lane: is it 64 or more, and is it 320 or more
+            var low = v + (0x7FC0 * VP8R_ONES);
+            var high = v + (0x7EC0 * VP8R_ONES);
+            if (((low & (high ^ (0 - 1))) | VP8R_SIGNS) == (0 - 1)) { v = v - (64 * VP8R_ONES); }
+            else { v = vp8_cut(v); }
+            store64(d + x, v);
+            x = x + 8;
+        }
+        s = s + from;
+        d = d + to;
+        y = y + 1;
+    }
+    return 0;
+}
+# ...and of the bilinear one
+fn vp8_two(d, to, s, from, step, w, h, m): i64 {
+    var b = m * 16;
+    var a = 128 - b;
+    var wide = w * 2;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < wide) {
+            var v = (load64(s + x) * a) + (load64(s + x + step) * b) + (64 * VP8R_ONES);
+            store64(d + x, (v >> 7) & VP8R_BYTES);
+            x = x + 8;
+        }
+        s = s + from;
+        d = d + to;
+        y = y + 1;
+    }
+    return 0;
+}
+
+# w x h samples at x, y of a plane, w a multiple of 4, predicted by the vector v from the same plane of another picture,
+# ref: into to, both `stride` bytes a row; the plane has pw x ph samples. version: of the frame, 0 for six taps. work:
+# VP8R_WORK bytes
+fn vp8_predict(to, ref, stride, pw, ph, x, y, w, h, v, version, work): i64 {
+    var col = vp8_mv_col(v);
+    var row = vp8_mv_row(v);
+    var mx = col & 7;
+    var my = row & 7;
+    x = x + (col >>> 3);
+    y = y + (row >>> 3);
+    var s = ref + (y * stride) + (x * 2);
+    var from = stride;
+    # what the filters read around the block: two samples before it and three behind it
+    if ((x < 2) || (y < 2) || ((x + w + 3) > pw) || ((y + h + 3) > ph)) {
+        dr_frame_edge(ref, stride, pw, ph, x - 2, y - 2, w + 5, h + 5, work, VP8R_ACROSS);
+        s = work + (2 * VP8R_ACROSS) + 4;
+        from = VP8R_ACROSS;
+    }
+    if ((mx | my) == 0) {
+        while (h > 0) {
+            var k = 0;
+            while (k < (w * 2)) { store64(to + k, load64(s + k)); k = k + 8; }
+            to = to + stride;
+            s = s + from;
+            h = h - 1;
+        }
+        return 0;
+    }
+    if (version != 0) {
+        if (my == 0) { return vp8_two(to, stride, s, from, 2, w, h, mx); }
+        if (mx != 0) {
+            vp8_two(work + 1024, VP8R_ACROSS, s, from, 2, w, h + 1, mx);
+            s = work + 1024;
+            from = VP8R_ACROSS;
+        }
+        return vp8_two(to, stride, s, from, from, w, h, my);
+    }
+    if (my == 0) { return vp8_six(to, stride, s, from, 2, w, h, mx); }
+    if (mx != 0) {
+        vp8_six(work + 1024, VP8R_ACROSS, s - (2 * from), from, 2, w, h + 5, mx);
+        s = work + 1024 + (2 * VP8R_ACROSS);
+        from = VP8R_ACROSS;
+    }
+    return vp8_six(to, stride, s, from, from, w, h, my);
+}
+
+# avg (18.1): the mean of four vectors' parts, whose sum is s, of a chroma block
+fn vp8_uv_part(s): i64 {
+    if (s >= 0) { return (s + 4) >> 3; }
+    return 0 - ((4 - s) >> 3);
+}
+# ...the vector of a chroma block by the luma vectors a to d; whole samples alone in version 3
+fn vp8_uv_mv(a, b, c, d, version): i64 {
+    var row = vp8_uv_part(vp8_mv_row(a) + vp8_mv_row(b) + vp8_mv_row(c) + vp8_mv_row(d));
+    var col = vp8_uv_part(vp8_mv_col(a) + vp8_mv_col(b) + vp8_mv_col(c) + vp8_mv_col(d));
+    if (version == 3) { row = row & (0 - 8); col = col & (0 - 8); }
+    return vp8_mv(row, col);
+}
+
+# --- vp8_loop.cyr ---
+
+# @public — drishti VP8: the loop filter (RFC 6386 clause 15; 0.11.0): the simple filter and the normal one, over a
+# whole picture once it is made.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (the planes, dr_clip3), src/vp8_mode.cyr
+# and src/vp8_hdr.cyr. Every symbol carries the vp8_ prefix.
+#
+# WHAT THE FILTER NEEDS of a macroblock is a byte (vp8_loop_byte): its level, 0 to 63, and whether its inner edges are
+# filtered. So the records of the modes need not stay until the picture is made.
+#
+# THE NUMBERS. The RFC filters samples less 128, cut to -128..127. The differences are the same without the 128, and a
+# sum so cut and brought back is the sum cut to 0..255; so nothing is subtracted here.
+#
+# A frame whose own loop_filter_level is 0 is not filtered at all, whatever its segments say (clause 15).
+
+enum Vp8Loop {
+    VP8L_LEVEL = 63;
+    VP8L_INNER = 64;
+}
+
+# The level of a macroblock (9.3, 9.4, and calculate_filter_parameters in 20.6, for the prose gives no formula): the
+# frame's or its segment's, then what its reference and its mode add, cut to 0..63 behind each
+fn vp8_loop_level(s, m, seg): i64 {
+    var level = load64(s + VP8S_LEVEL);
+    if (load64(s + VP8S_SEG) != 0) {
+        if (load64(s + VP8S_SEG_ABS) != 0) { level = 0; }
+        level = dr_clip3(0, 63, level + load64(s + VP8S_SEG_LF + (seg * 8)));
+    }
+    if (load64(s + VP8S_ADJUST) == 0) { return level; }
+    var r = load8(m + VP8MB_REF);
+    var mode = load8(m + VP8MB_YMODE);
+    level = level + load64(s + VP8S_LF_REF + (r * 8));
+    if (r == 0) {
+        if (mode == VP8_B_PRED) { level = level + load64(s + VP8S_LF_MODE); }
+    } elif (mode == VP8_ZEROMV) { level = level + load64(s + VP8S_LF_MODE + 8); }
+    elif (mode == VP8_SPLITMV) { level = level + load64(s + VP8S_LF_MODE + 24); }
+    else { level = level + load64(s + VP8S_LF_MODE + 16); }
+    return dr_clip3(0, 63, level);
+}
+# VP8L_* of the macroblock m of segment seg; any: 1 when a coefficient of it was coded (15.1: without one the edges
+# inside it are left alone, but for B_PRED and SPLITMV)
+fn vp8_loop_byte(s, m, seg, any): i64 {
+    var mode = load8(m + VP8MB_YMODE);
+    var level = vp8_loop_level(s, m, seg);
+    if ((any != 0) || (mode == VP8_B_PRED) || (mode == VP8_SPLITMV)) { return level | VP8L_INNER; }
+    return level;
+}
+
+# |x|
+fn vp8_abs(x): i64 {
+    if (x < 0) { return 0 - x; }
+    return x;
+}
+# common_adjust (15.2) with the outer taps, or without them: the two samples at the edge, p their second. What was
+# taken off it
+fn vp8_adjust(p, step, outer): i64 {
+    var p0 = load16(p - step);
+    var q0 = load16(p);
+    var a = 3 * (q0 - p0);
+    if (outer != 0) { a = a + dr_clip3(0 - 128, 127, load16(p - (2 * step)) - load16(p + step)); }
+    a = dr_clip3(0 - 128, 127, a);
+    var b = dr_clip3(0 - 128, 127, a + 3) >>> 3;
+    a = dr_clip3(0 - 128, 127, a + 4) >>> 3;
+    store16(p, dr_clip3(0, 255, q0 - a));
+    store16(p - step, dr_clip3(0, 255, p0 + b));
+    return a;
+}
+# simple_segment (15.2) for the 16 places along an edge of luma. p: the first sample behind the edge; step: bytes across
+# the edge, along: bytes along it
+fn vp8_loop_simple(p, step, along, limit): i64 {
+    var i = 0;
+    while (i < 16) {
+        var d = vp8_abs(load16(p - step) - load16(p)) * 2;
+        if ((d + (vp8_abs(load16(p - (2 * step)) - load16(p + step)) >> 1)) <= limit) { vp8_adjust(p, step, 1); }
+        p = p + along;
+        i = i + 1;
+    }
+    return 0;
+}
+# The normal filter (15.3) for n places along an edge: MBfilter between macroblocks (whole 1), subblock_filter inside
+# one
+fn vp8_loop_normal(p, step, along, n, whole, limit, inner, hev): i64 {
+    while (n > 0) {
+        var p1 = load16(p - (2 * step));
+        var p0 = load16(p - step);
+        var q0 = load16(p);
+        var q1 = load16(p + step);
+        var p2 = load16(p - (3 * step));
+        var q2 = load16(p + (2 * step));
+        # filter_yes
+        var no = ((vp8_abs(p0 - q0) * 2) + (vp8_abs(p1 - q1) >> 1)) > limit;
+        no = no || (vp8_abs(p2 - p1) > inner) || (vp8_abs(p1 - p0) > inner);
+        no = no || (vp8_abs(q2 - q1) > inner) || (vp8_abs(q1 - q0) > inner);
+        no = no || (vp8_abs(load16(p - (4 * step)) - p2) > inner) || (vp8_abs(load16(p + (3 * step)) - q2) > inner);
+        if (no == 0) {
+            var high = (vp8_abs(p1 - p0) > hev) || (vp8_abs(q1 - q0) > hev);
+            if (high) {
+                vp8_adjust(p, step, 1);
+            } elif (whole == 0) {
+                var a = (vp8_adjust(p, step, 0) + 1) >>> 1;
+                store16(p + step, dr_clip3(0, 255, q1 - a));
+                store16(p - (2 * step), dr_clip3(0, 255, p1 + a));
+            } else {
+                var w = dr_clip3(0 - 128, 127, dr_clip3(0 - 128, 127, p1 - q1) + (3 * (q0 - p0)));
+                var b = ((27 * w) + 63) >>> 7;   # (27 * 128 / 128 at most: the RFC's cut does nothing)
+                store16(p, dr_clip3(0, 255, q0 - b));
+                store16(p - step, dr_clip3(0, 255, p0 + b));
+                b = ((18 * w) + 63) >>> 7;
+                store16(p + step, dr_clip3(0, 255, q1 - b));
+                store16(p - (2 * step), dr_clip3(0, 255, p1 + b));
+                b = ((9 * w) + 63) >>> 7;
+                store16(p + (2 * step), dr_clip3(0, 255, q2 - b));
+                store16(p - (3 * step), dr_clip3(0, 255, p2 + b));
+            }
+        }
+        p = p + along;
+        n = n - 1;
+    }
+    return 0;
+}
+
+# One macroblock (15.1), at x, y in macroblocks: its left edge, the ones inside it from left to right, its upper edge,
+# the ones inside from top to bottom. f: the picture
+fn vp8_loop_mb(s, f, x, y, byte): i64 {
+    var level = byte & VP8L_LEVEL;
+    if (level == 0) { return 0; }
+    # 15.4
+    var sharp = load64(s + VP8S_SHARP);
+    var inner = level;
+    if (sharp != 0) {
+        if (sharp > 4) { inner = inner >> 2; } else { inner = inner >> 1; }
+        if (inner > (9 - sharp)) { inner = 9 - sharp; }
+    }
+    if (inner == 0) { inner = 1; }
+    var hev = (level >= 15) + (level >= 40);
+    if ((load64(s + VP8S_KEY) == 0) && (level >= 20)) { hev = hev + 1; }
+    var edge = ((level + 2) * 2) + inner;
+    var sub = (level * 2) + inner;
+    var simple = load64(s + VP8S_SIMPLE);
+    var c = 0;
+    while (c < 3) {
+        var stride = dr_frame_plane_stride(f, c) * 2;
+        var n = 16;
+        if (c > 0) { n = 8; }
+        var p = dr_frame_plane_ptr(f, c) + (y * n * stride) + (x * n * 2);
+        var dir = 0;
+        while (dir < 2) {
+            var step = 2;
+            var along = stride;
+            var there = x > 0;
+            if (dir == 1) { step = stride; along = 2; there = y > 0; }
+            if (there) {
+                if (simple != 0) { vp8_loop_simple(p, step, along, edge); }
+                else { vp8_loop_normal(p, step, along, n, 1, edge, inner, hev); }
+            }
+            if ((byte & VP8L_INNER) != 0) {
+                var i = 4;
+                while (i < n) {
+                    if (simple != 0) { vp8_loop_simple(p + (i * step), step, along, sub); }
+                    else { vp8_loop_normal(p + (i * step), step, along, n, 0, sub, inner, hev); }
+                    i = i + 4;
+                }
+            }
+            dir = dir + 1;
+        }
+        if (simple != 0) { return 0; }   # (luma alone)
+        c = c + 1;
+    }
+    return 0;
+}
+
+# The whole picture f of cols x rows macroblocks; bytes: vp8_loop_byte of each
+fn vp8_loop_picture(s, f, bytes, cols, rows): i64 {
+    if (load64(s + VP8S_LEVEL) == 0) { return 0; }
+    var y = 0;
+    while (y < rows) {
+        var x = 0;
+        while (x < cols) {
+            vp8_loop_mb(s, f, x, y, load8(bytes));
+            bytes = bytes + 1;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
+# --- vp8_dec.cyr ---
+
+# @public — drishti VP8: the streaming decoder (RFC 6386; 0.11.0): a frame's bytes in, its picture out.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr (the frames and their
+# pool) and the whole of VP8 before it. Every symbol carries the vp8_ prefix.
+#
+# WHAT A FRAME IS: the payload of one IVF frame, or of one WebM or Matroska block. Each gives one picture, or none when
+# it is not to be shown (show_frame 0, 9.1): an altref frame, which later ones refer to. A frame of no bytes is one that
+# an encoder left out: nothing is decoded, and no picture comes.
+#
+# VERSIONS 0 to 3 decode (9.1); 4 to 7 have no meaning and are refused (src/vp8.cyr). The version is each frame's own.
+#
+# THE PICTURE is as large as the last key frame says (9.1), 8 bits, 4:2:0, a DrFrame. The upscaling that frame may ask
+# for is the player's (vp8_decoder_scale_x, _y): nothing is scaled here, nor in libvpx.
+#
+# ERRORS stay (as src/h264_dec.cyr's and src/h265_dec.cyr's do): what comes behind one would be predicted from pictures
+# and read by probabilities that are not there. vp8_decoder_reset goes on from the next key frame, which needs nothing
+# from before it. A frame before the first key frame is VP8_ERR_NO_KEY_FRAME and is passed over: nothing stops.
+#
+# DATA THAT END EARLY are an error, DR_ERR_TRUNCATED: a partition whose bools reach past its bytes. The RFC's decoder
+# reads zeros there; libvpx shows the picture and calls it corrupted. It is the one thing by which VP8 can say that
+# something was lost.
+#
+# MEMORY (ADR 0002): four frames, those of the last, golden and altref picture and the one that is made, out of a pool;
+# and for each macroblock two bytes, for each in a row 208.
+#
+# WHERE THE RFC SAYS NOTHING: a frame may ask for the golden picture to become the altref one and the altref one the
+# golden (9.7). The RFC's own decoder and libvpx copy to the altref picture first, so that both are the old golden one;
+# ffmpeg exchanges them. Here as in the first two.
+
+enum Vp8DecErr {
+    VP8_ERR_NO_KEY_FRAME = 71;   # an inter frame where no key frame has been decoded: passed over, and nothing stops
+}
+
+enum Vp8Dec {
+    VP8D_STATE    = 0;      # Vp8State
+    VP8D_POOL     = 8;      # the frames
+    VP8D_ARENA    = 16;     # what one frame's headers take
+    VP8D_BOOLS    = 24;     # nine bool decoders: the first partition's, then the token partitions'
+    VP8D_WORK     = 32;     # 25 blocks of coefficients, then VP8R_WORK bytes
+    VP8D_MBS      = 40;     # two rows of Vp8Mb, each one more than the picture is wide: what lies on its left
+    VP8D_MBS_ROOM = 48;     # the bytes that are there
+    VP8D_ABOVE    = 56;     # 16 bytes for each macroblock of a row: which blocks above have coefficients, 9 of them
+    VP8D_ABOVE_ROOM = 64;
+    VP8D_MAP      = 72;     # two bytes for each macroblock: the segment map, then vp8_loop_byte
+    VP8D_MAP_ROOM = 80;
+    VP8D_W        = 88;     # of the last key frame: the picture's size,
+    VP8D_H        = 96;
+    VP8D_SCALE_X  = 104;    # how it is to be upscaled (9.1),
+    VP8D_SCALE_Y  = 112;
+    VP8D_COLS     = 120;    # and its macroblocks
+    VP8D_ROWS     = 128;
+    VP8D_REFS     = 136;    # the pictures to refer to [ 4 ]: the one that is made, the last, golden, altref; 0 none
+    VP8D_ERR      = 168;    # what stopped it
+    VP8D_LIMIT    = 176;    # vp8_decoder_set_frame_size_limit
+    VP8D_FACTORS  = 184;    # the dequantization factors [ 4 ][ 6 ] of the segments
+    VP8D_KEY      = 376;    # 1 when the last frame decoded was a key frame
+    VP8D_SIZE     = 384;
+}
+
+# A decoder, or 0 out of memory
+fn vp8_decoder_new(): i64 {
+    if (vp8_tables() != DR_OK) { return 0; }
+    var d = dr_alloc_keep(VP8D_SIZE);
+    if (d == 0) { return 0; }
+    dr_fill(d, 0, VP8D_SIZE);
+    store64(d + VP8D_STATE, dr_alloc_keep(VP8S_SIZE));
+    store64(d + VP8D_POOL, dr_frame_pool_new());
+    store64(d + VP8D_ARENA, dr_arena_new(4096));
+    store64(d + VP8D_BOOLS, dr_alloc_keep(9 * VBOOL_SIZE));
+    store64(d + VP8D_WORK, dr_alloc_keep((VP8TK_COEFS * 2) + VP8R_WORK));
+    var i = 0;
+    while (i < 5) {
+        if (load64(d + (i * 8)) == 0) { return 0; }
+        i = i + 1;
+    }
+    dr_fill(load64(d + VP8D_STATE), 0, VP8S_SIZE);
+    dr_fill(load64(d + VP8D_WORK), 0, VP8TK_COEFS * 2);
+    i = 0;
+    while (i < 9) { store64(load64(d + VP8D_BOOLS) + (i * VBOOL_SIZE) + VBOOL_WHO, i); i = i + 1; }
+    # (a picture comes out, or is referred to, only once every macroblock of it is decoded)
+    dr_frame_pool_set_raw(load64(d + VP8D_POOL));
+    return d;
+}
+# Forget the stream and what stopped it: the next frame that is decoded is a key frame. Memory and the size limit stay.
+# DR_OK, or DR_ERR_BOUNDS without a decoder.
+fn vp8_decoder_reset(d): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    store64(d + VP8D_ERR, DR_OK);
+    store64(d + VP8D_KEY, 0);
+    dr_fill(d + VP8D_REFS, 0, 32);
+    dr_fill(load64(d + VP8D_WORK), 0, VP8TK_COEFS * 2);
+    return DR_OK;
+}
+# Refuse pictures of more than `samples` luma samples: DR_ERR_OVERSIZE at their key frame, before anything is taken for
+# one. 0, the default: what the format allows, 16383 x 16383. DR_ERR_BOUNDS for a negative limit, the old one as it was.
+fn vp8_decoder_set_frame_size_limit(d, samples): i64 {
+    if ((d == 0) || (samples < 0)) { return DR_ERR_BOUNDS; }
+    store64(d + VP8D_LIMIT, samples);
+    return DR_OK;
+}
+# What stopped it, DR_OK when nothing has
+fn vp8_decoder_err(d): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    return load64(d + VP8D_ERR);
+}
+# 1 when the last frame decoded was a key frame, at which a decode can begin
+fn vp8_decoder_key_frame(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP8D_KEY);
+}
+# How the last key frame asks for its pictures to be upscaled across and down (9.1): 0 not, 1 by 5/4, 2 by 5/3, 3 by 2
+fn vp8_decoder_scale_x(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP8D_SCALE_X);
+}
+# ...down
+fn vp8_decoder_scale_y(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP8D_SCALE_Y);
+}
+# What an error is, in words: this family's, and the shared ones
+fn vp8_err_name(e): cstring {
+    if (e == VP8_ERR_BAD_START_CODE) { return "VP8: bad key frame start code"; }
+    if (e == VP8_ERR_NO_KEY_FRAME) { return "VP8: no key frame yet"; }
+    return dr_err_name(e);
+}
+
+# Room for `need` bytes at the pointer d + at, whose size is behind it; twice what there was at least. DR_OK, DR_ERR_OOM
+fn vp8_dec_room(d, at, need): i64 {
+    var had = load64(d + at + 8);
+    if (had >= need) { return DR_OK; }
+    if (need < (2 * had)) { need = 2 * had; }
+    var p = dr_alloc_keep(need);
+    if (p == 0) { return DR_ERR_OOM; }
+    store64(d + at, p);
+    store64(d + at + 8, need);
+    return DR_OK;
+}
+# A key frame's size (9.1), and the memory it asks for
+fn vp8_dec_size(d, h): i64 {
+    var wide = vp8_hdr_width(h);
+    var high = vp8_hdr_height(h);
+    if ((load64(d + VP8D_LIMIT) != 0) && ((wide * high) > load64(d + VP8D_LIMIT))) { return DR_ERR_OVERSIZE; }
+    var cols = (wide + 15) >> 4;
+    var rows = (high + 15) >> 4;
+    var e = vp8_dec_room(d, VP8D_MBS, 2 * (cols + 1) * VP8MB_SIZE);
+    if (e == DR_OK) { e = vp8_dec_room(d, VP8D_ABOVE, cols * 16); }
+    if (e == DR_OK) { e = vp8_dec_room(d, VP8D_MAP, 2 * cols * rows); }
+    if (e != DR_OK) { return e; }
+    store64(d + VP8D_W, wide);
+    store64(d + VP8D_H, high);
+    store64(d + VP8D_SCALE_X, vp8_hdr_hscale(h));
+    store64(d + VP8D_SCALE_Y, vp8_hdr_vscale(h));
+    store64(d + VP8D_COLS, cols);
+    store64(d + VP8D_ROWS, rows);
+    return DR_OK;
+}
+# A frame of the picture's size, whole macroblocks of it, that none of the three hold. 0 with *out_err when there is
+# none
+fn vp8_dec_frame_take(d, out_err): i64 {
+    var pool = load64(d + VP8D_POOL);
+    dr_frame_pool_sweep(pool);
+    var i = 1;
+    while (i < 4) {
+        if (load64(d + VP8D_REFS + (i * 8)) != 0) { dr_frame_pool_root(pool, load64(d + VP8D_REFS + (i * 8))); }
+        i = i + 1;
+    }
+    dr_frame_pool_poison_free(pool);   # (a diagnostic, off but under dr_alloc_set_poison)
+    var before = dr_frame_pool_use(pool);
+    var f = dr_frame_new_ext(load64(d + VP8D_W), load64(d + VP8D_H), load64(d + VP8D_COLS) * 16,
+      load64(d + VP8D_ROWS) * 16, 3, 1, 1, 8, 0, out_err);
+    dr_frame_pool_use(before);
+    return f;
+}
+# The token partitions (9.5): their sizes, three bytes each but for the last, stand behind the first partition; p to
+# end is what is there. DR_OK, or DR_ERR_TRUNCATED when it is less than they say, or one is empty: no encoder writes
+# such, and libvpx and ffmpeg refuse it too.
+fn vp8_dec_partitions(d, p, end): i64 {
+    var n = load64(load64(d + VP8D_STATE) + VP8S_PARTS);
+    var at = p + (3 * (n - 1));
+    if (at > end) { return DR_ERR_TRUNCATED; }
+    var i = 0;
+    while (i < n) {
+        var size = end - at;
+        if (i < (n - 1)) {
+            size = load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16);
+            if (size > (end - at)) { return DR_ERR_TRUNCATED; }
+            p = p + 3;
+        }
+        if (size == 0) { return DR_ERR_TRUNCATED; }
+        vbool_dec_start(load64(d + VP8D_BOOLS) + ((i + 1) * VBOOL_SIZE), at, size);
+        at = at + size;
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
+# The samples of the macroblock m at x, y (in macroblocks) of the picture f, without their residue but for B_PRED, whose
+# blocks are predicted from it. c: its coefficients, got: VP8TK_*
+fn vp8_dec_predict(d, f, m, x, y, c, got): i64 {
+    var stride = dr_frame_plane_stride(f, 0) * 2;
+    var p = dr_frame_plane_ptr(f, 0) + (y * 16 * stride) + (x * 32);
+    var ss = dr_frame_plane_stride(f, 1) * 2;
+    var at = (y * 8 * ss) + (x * 16);
+    var u = dr_frame_plane_ptr(f, 1) + at;
+    var v = dr_frame_plane_ptr(f, 2) + at;
+    var mode = load8(m + VP8MB_YMODE);
+    var r = load8(m + VP8MB_REF);
+    if (r == 0) {
+        var up = y > 0;
+        var left = x > 0;
+        if (mode == VP8_B_PRED) {
+            var last = x == (load64(d + VP8D_COLS) - 1);
+            vp8_intra_subs(p, stride, m + VP8MB_BMODES, up, left, last, c, got);
+        } else { vp8_intra(p, stride, 16, mode, up, left); }
+        vp8_intra(u, ss, 8, load8(m + VP8MB_UVMODE), up, left);
+        return vp8_intra(v, ss, 8, load8(m + VP8MB_UVMODE), up, left);
+    }
+    var ref = load64(d + VP8D_REFS + (r * 8));
+    var y0 = dr_frame_plane_ptr(ref, 0);
+    var u0 = dr_frame_plane_ptr(ref, 1);
+    var v0 = dr_frame_plane_ptr(ref, 2);
+    var pw = load64(d + VP8D_COLS) * 16;
+    var ph = load64(d + VP8D_ROWS) * 16;
+    var cw = pw >> 1;
+    var ch = ph >> 1;
+    var version = load64(load64(d + VP8D_STATE) + VP8S_VERSION);
+    var work = load64(d + VP8D_WORK) + (VP8TK_COEFS * 2);
+    x = x * 16;
+    y = y * 16;
+    if (mode != VP8_SPLITMV) {
+        var mv = load32(m + VP8MB_MV);
+        vp8_predict(p, y0, stride, pw, ph, x, y, 16, 16, mv, version, work);
+        mv = vp8_uv_mv(mv, mv, mv, mv, version);
+        vp8_predict(u, u0, ss, cw, ch, x >> 1, y >> 1, 8, 8, mv, version, work);
+        return vp8_predict(v, v0, ss, cw, ch, x >> 1, y >> 1, 8, 8, mv, version, work);
+    }
+    var mvs = m + VP8MB_MVS;
+    var i = 0;
+    var across = 0;
+    var down = 0;
+    if (load8(m + VP8MB_PART) < 3) {   # quarters at the least have one vector
+        while (i < 4) {
+            across = (i & 1) * 8;
+            down = (i >> 1) * 8;
+            vp8_predict(p + (down * stride) + (across * 2), y0, stride, pw, ph, x + across, y + down, 8, 8,
+              load32(mvs + (down * 4) + across), version, work);
+            i = i + 1;
+        }
+    } else {
+        while (i < 16) {
+            across = (i & 3) * 4;
+            down = (i >> 2) * 4;
+            vp8_predict(p + (down * stride) + (across * 2), y0, stride, pw, ph, x + across, y + down, 4, 4,
+              load32(mvs + (i * 4)), version, work);
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while (i < 4) {
+        across = (i & 1) * 4;
+        down = (i >> 1) * 4;
+        var q = mvs + (down * 8) + (across * 2);   # the first of the four luma vectors over it
+        var w = vp8_uv_mv(load32(q), load32(q + 4), load32(q + 16), load32(q + 20), version);
+        at = (down * ss) + (across * 2);
+        vp8_predict(u + at, u0, ss, cw, ch, (x >> 1) + across, (y >> 1) + down, 4, 4, w, version, work);
+        vp8_predict(v + at, v0, ss, cw, ch, (x >> 1) + across, (y >> 1) + down, 4, 4, w, version, work);
+        i = i + 1;
+    }
+    return 0;
+}
+# ...and its residue on top (14.2, 14.5)
+fn vp8_dec_residue(f, m, x, y, c, got): i64 {
+    var mode = load8(m + VP8MB_YMODE);
+    var stride = dr_frame_plane_stride(f, 0) * 2;
+    if (mode != VP8_B_PRED) {
+        if (mode != VP8_SPLITMV) { vp8_inv_walsh(c + (VP8TK_Y2 * 2), c); }
+        vp8_residue(dr_frame_plane_ptr(f, 0) + (y * 16 * stride) + (x * 32), stride, 4, c, 0, got);
+    }
+    stride = dr_frame_plane_stride(f, 1) * 2;
+    var at = (y * 8 * stride) + (x * 16);
+    vp8_residue(dr_frame_plane_ptr(f, 1) + at, stride, 2, c, 16, got);
+    return vp8_residue(dr_frame_plane_ptr(f, 2) + at, stride, 2, c, 20, got);
+}
+
+# Row y of the picture f: read and made. DR_OK, or DR_ERR_TRUNCATED where a partition ended before it was
+fn vp8_dec_row(d, f, y): i64 {
+    var s = load64(d + VP8D_STATE);
+    var b = load64(d + VP8D_BOOLS);
+    var t = b + ((1 + (y & (load64(s + VP8S_PARTS) - 1))) * VBOOL_SIZE);
+    var cols = load64(d + VP8D_COLS);
+    var rows = load64(d + VP8D_ROWS);
+    var wide = (cols + 1) * VP8MB_SIZE;
+    var m = load64(d + VP8D_MBS) + ((y & 1) * wide) + VP8MB_SIZE;
+    var above = load64(d + VP8D_MBS) + ((1 - (y & 1)) * wide) + VP8MB_SIZE;
+    var has = load64(d + VP8D_ABOVE);
+    var map = load64(d + VP8D_MAP) + (y * cols);
+    var loops = map + (rows * cols);
+    var c = load64(d + VP8D_WORK);
+    var left[16];   # bytes: 9 of them, which blocks on the left have coefficients
+    store64(&left, 0);
+    store64(&left + 8, 0);
+    var x = 0;
+    while (x < cols) {
+        vp8_read_mb(s, b, m, above, m - VP8MB_SIZE, above - VP8MB_SIZE, map, x, y, cols, rows);
+        var mode = load8(m + VP8MB_YMODE);
+        var y2 = (mode != VP8_B_PRED) && (mode != VP8_SPLITMV);
+        var got = 0;
+        if (load8(m + VP8MB_SKIP) != 0) { vp8_no_tokens(has, &left, y2); }
+        else {
+            got = vp8_read_tokens(t, s + VP8S_PROBS + VP8P_COEF, has, &left, y2,
+              d + VP8D_FACTORS + (load8(map) * 48), c);
+        }
+        vp8_dec_predict(d, f, m, x, y, c, got);
+        if (got != 0) {
+            vp8_dec_residue(f, m, x, y, c, got);
+            dr_fill(c, 0, VP8TK_COEFS * 2);
+        }
+        store8(loops, vp8_loop_byte(s, m, load8(map), got));
+        m = m + VP8MB_SIZE;
+        above = above + VP8MB_SIZE;
+        has = has + 16;
+        map = map + 1;
+        loops = loops + 1;
+        x = x + 1;
+    }
+    if (vbool_dec_err(b) != DR_OK) { return vbool_dec_err(b); }
+    return vbool_dec_err(t);
+}
+
+# 9.7, 9.8: who refers to what behind the frame. A copy is of what was there before it, and the altref picture's comes
+# first.
+fn vp8_dec_refer(d): i64 {
+    var s = load64(d + VP8D_STATE);
+    var r = d + VP8D_REFS;
+    if (load64(s + VP8S_COPY_ARF) == 1) { store64(r + 24, load64(r + 8)); }
+    if (load64(s + VP8S_COPY_ARF) == 2) { store64(r + 24, load64(r + 16)); }
+    if (load64(s + VP8S_COPY_GF) == 1) { store64(r + 16, load64(r + 8)); }
+    if (load64(s + VP8S_COPY_GF) == 2) { store64(r + 16, load64(r + 24)); }
+    if (load64(s + VP8S_NEW_GF) != 0) { store64(r + 16, load64(r)); }
+    if (load64(s + VP8S_NEW_ARF) != 0) { store64(r + 24, load64(r)); }
+    if (load64(s + VP8S_NEW_LAST) != 0) { store64(r + 8, load64(r)); }
+    return 0;
+}
+
+# A frame of len bytes, 3 or more. DR_OK, its picture made and referred to; or an error
+fn vp8_dec_frame(d, buf, len): i64 {
+    var e = DR_OK;
+    var h = vp8_parse_frame_hdr(buf, len, &e);
+    if (h == 0) { return e; }
+    var s = load64(d + VP8D_STATE);
+    var key = vp8_hdr_key_frame(h);
+    if ((key == 0) && (load64(d + VP8D_REFS + 8) == 0)) { return VP8_ERR_NO_KEY_FRAME; }
+    if (key != 0) {
+        e = vp8_dec_size(d, h);
+        if (e != DR_OK) { return e; }
+        dr_fill(d + VP8D_REFS, 0, 32);
+    }
+    store64(s + VP8S_KEY, key);
+    store64(s + VP8S_VERSION, vp8_hdr_version(h));
+    var p = buf + vp8_hdr_size(h);
+    var b = load64(d + VP8D_BOOLS);
+    e = vp8_read_header(s, vbool_dec_start(b, p, vp8_hdr_part_size(h)));
+    if (e == DR_OK) { e = vp8_dec_partitions(d, p + vp8_hdr_part_size(h), buf + len); }
+    if (e != DR_OK) { return e; }
+    # (9.7: 3 is no picture; libvpx refuses it too)
+    if ((load64(s + VP8S_COPY_GF) == 3) || (load64(s + VP8S_COPY_ARF) == 3)) { return DR_ERR_BAD_HEADER; }
+    vp8_segment_factors(s, d + VP8D_FACTORS);
+    var f = vp8_dec_frame_take(d, &e);
+    if (f == 0) { return e; }
+    store64(d + VP8D_REFS, f);
+    var cols = load64(d + VP8D_COLS);
+    var rows = load64(d + VP8D_ROWS);
+    dr_fill(load64(d + VP8D_MBS), 0, 2 * (cols + 1) * VP8MB_SIZE);   # what lies outside is none of the last frame's
+    dr_fill(load64(d + VP8D_ABOVE), 0, cols * 16);
+    var y = 0;
+    while (y < rows) {
+        e = vp8_dec_row(d, f, y);
+        if (e != DR_OK) { return e; }
+        y = y + 1;
+    }
+    vp8_loop_picture(s, f, load64(d + VP8D_MAP) + (cols * rows), cols, rows);
+    vp8_state_end(s);
+    vp8_dec_refer(d);
+    store64(d + VP8D_KEY, key);
+    return DR_OK;
+}
+
+# One frame, buf[ 0..len ): its picture, or 0. *out_err: DR_OK, and 0 is a frame that shows none (show_frame 0, or no
+# bytes at all); VP8_ERR_NO_KEY_FRAME for one that was passed over; or what stopped the decoder, which every later call
+# says again until vp8_decoder_reset. The picture is valid until the next call that takes the decoder but for those that
+# only read it, and only to be read: later pictures are predicted from its samples.
+fn vp8_decoder_decode(d, buf, len, out_err): i64 {
+    store64(out_err, DR_ERR_BOUNDS);
+    if (d == 0) { return 0; }
+    store64(out_err, load64(d + VP8D_ERR));
+    if ((load64(d + VP8D_ERR) != DR_OK) || (len == 0)) { return 0; }
+    dr_arena_reset(load64(d + VP8D_ARENA));
+    var scope = dr_alloc_scope(load64(d + VP8D_ARENA));
+    var e = vp8_dec_frame(d, buf, len);
+    dr_alloc_scope(scope);
+    store64(out_err, e);
+    if (e == VP8_ERR_NO_KEY_FRAME) { return 0; }
+    store64(d + VP8D_ERR, e);
+    if ((e != DR_OK) || (((load8(buf) >> 4) & 1) == 0)) { return 0; }   # show_frame (9.1)
+    return load64(d + VP8D_REFS);
 }
 
 # --- vp9.cyr ---

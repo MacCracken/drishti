@@ -1,0 +1,353 @@
+# @public — drishti VP8: what the first partition says of each macroblock (RFC 6386 clauses 10, 11, 16 and 17; 19.3):
+# its segment, whether it has coefficients, its prediction modes, its reference and its motion vectors (0.11.0).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill), src/vpx_bool.cyr,
+# src/vp8_prob.cyr and src/vp8_hdr.cyr. Every symbol carries the vp8_ prefix.
+#
+# A MACROBLOCK'S RECORD (Vp8Mb) is read with those of the macroblocks above it, on its left and above on the left. So
+# the decoder keeps two rows of them, each with one more in front: what lies outside the frame is an intra macroblock of
+# DC_PRED without a vector, which is a record of zeros (11.3, 16.3).
+#
+# A VECTOR is held as 32 bits, row in the lower 16 and column in the upper, each signed, in quarters of a luma sample
+# times two, as the RFC's decoder has them (18.1: "the stored luma motion vectors are all doubled"). Each is a C int16
+# there and in libvpx, and wraps like one.
+#
+# A NEWMV vector is stored as the sum of the best one and what is read, not clamped: 18.1's prose has it clamped again,
+# but neither the RFC's own decoder nor libvpx stores that, and later macroblocks are read by what is stored. (libvpx
+# clamps it for the prediction alone, where it lies so far outside that the samples are the same.)
+
+enum Vp8Mode {
+    VP8_DC_PRED   = 0;   # intra_mbmode (11.2)
+    VP8_V_PRED    = 1;
+    VP8_H_PRED    = 2;
+    VP8_TM_PRED   = 3;
+    VP8_B_PRED    = 4;
+    VP8_NEARESTMV = 5;   # mv_ref (16.2)
+    VP8_NEARMV    = 6;
+    VP8_ZEROMV    = 7;
+    VP8_NEWMV     = 8;
+    VP8_SPLITMV   = 9;
+}
+enum Vp8Bmode {          # intra_bmode (11.2)
+    VP8_B_DC = 0;
+    VP8_B_TM = 1;
+    VP8_B_VE = 2;
+    VP8_B_HE = 3;
+    VP8_B_LD = 4;
+    VP8_B_RD = 5;
+    VP8_B_VR = 6;
+    VP8_B_VL = 7;
+    VP8_B_HD = 8;
+    VP8_B_HU = 9;
+}
+
+enum Vp8Mb {
+    VP8MB_YMODE  = 0;    # a byte: Vp8Mode
+    VP8MB_UVMODE = 1;    # a byte: the chroma mode of an intra macroblock
+    VP8MB_REF    = 2;    # a byte: 0 intra, 1 the last frame, 2 golden, 3 altref
+    VP8MB_SKIP   = 3;    # a byte: mb_skip_coeff
+    VP8MB_PART   = 4;    # a byte: of SPLITMV, MVpartition (16.4)
+    VP8MB_MV     = 8;    # its vector; of SPLITMV that of block 15
+    VP8MB_BMODES = 16;   # intra_bmode [ 16 ], bytes; on a key frame for every mode, what 11.3 takes it for
+    VP8MB_MVS    = 32;   # of SPLITMV the vectors [ 16 ], 32 bits each
+    VP8MB_SIZE   = 96;
+}
+
+# A vector's row and its column, and the vector of the two (32 bits: the row the low half)
+#inline
+fn vp8_mv_row(m): i64 { return (m << 48) >>> 48; }
+#inline
+fn vp8_mv_col(m): i64 { return (m << 32) >>> 48; }
+#inline
+fn vp8_mv(row, col): i64 { return (row & 65535) | ((col & 65535) << 16); }
+
+# ---- intra modes (11.2, 11.4, 16.1)
+
+# kf_ymode_tree with its fixed probabilities
+fn vp8_read_kf_ymode(b): i64 {
+    if (vbool_dec_bool(b, 145) == 0) { return VP8_B_PRED; }
+    if (vbool_dec_bool(b, 156) == 0) { return vbool_dec_bool(b, 163); }          # DC_PRED, V_PRED
+    return VP8_H_PRED + vbool_dec_bool(b, 128);                                  # H_PRED, TM_PRED
+}
+# ymode_tree by ymode_prob, at p
+fn vp8_read_ymode(b, p): i64 {
+    if (vbool_dec_bool(b, load8(p)) == 0) { return VP8_DC_PRED; }
+    if (vbool_dec_bool(b, load8(p + 1)) == 0) { return VP8_V_PRED + vbool_dec_bool(b, load8(p + 2)); }
+    return VP8_TM_PRED + vbool_dec_bool(b, load8(p + 3));                        # TM_PRED, B_PRED
+}
+# uv_mode_tree, three probabilities, 8 bits each from the lowest on
+fn vp8_read_uvmode(b, p): i64 {
+    if (vbool_dec_bool(b, p & 255) == 0) { return VP8_DC_PRED; }
+    if (vbool_dec_bool(b, (p >> 8) & 255) == 0) { return VP8_V_PRED; }
+    return VP8_H_PRED + vbool_dec_bool(b, (p >> 16) & 255);
+}
+# bmode_tree by the nine probabilities at p
+fn vp8_read_bmode(b, p): i64 {
+    if (vbool_dec_bool(b, load8(p)) == 0) { return VP8_B_DC; }
+    if (vbool_dec_bool(b, load8(p + 1)) == 0) { return VP8_B_TM; }
+    if (vbool_dec_bool(b, load8(p + 2)) == 0) { return VP8_B_VE; }
+    if (vbool_dec_bool(b, load8(p + 3)) == 0) {
+        if (vbool_dec_bool(b, load8(p + 4)) == 0) { return VP8_B_HE; }
+        return VP8_B_RD + vbool_dec_bool(b, load8(p + 5));                       # B_RD_PRED, B_VR_PRED
+    }
+    if (vbool_dec_bool(b, load8(p + 6)) == 0) { return VP8_B_LD; }
+    if (vbool_dec_bool(b, load8(p + 7)) == 0) { return VP8_B_VL; }
+    return VP8_B_HD + vbool_dec_bool(b, load8(p + 8));                           # B_HD_PRED, B_HU_PRED
+}
+
+# A key frame's macroblock: clause 11
+fn vp8_read_kf_modes(b, m, above, left): i64 {
+    var y = vp8_read_kf_ymode(b);
+    var modes = m + VP8MB_BMODES;
+    if (y == VP8_B_PRED) {
+        var up = above + VP8MB_BMODES + 12;
+        var i = 0;
+        while (i < 16) {
+            var l = 0;
+            if ((i & 3) == 0) { l = load8(left + VP8MB_BMODES + i + 3); } else { l = load8(modes + i - 1); }
+            store8(modes + i, vp8_read_bmode(b, VP8_T + VP8T_KF_BMODE + (((load8(up) * 10) + l) * 9)));
+            up = up + 1;
+            if (i == 3) { up = modes; }
+            i = i + 1;
+        }
+    } else {
+        var all = VP8_B_DC;   # 11.3: what a block of another mode counts as
+        if (y == VP8_V_PRED) { all = VP8_B_VE; }
+        if (y == VP8_H_PRED) { all = VP8_B_HE; }
+        if (y == VP8_TM_PRED) { all = VP8_B_TM; }
+        store64(modes, all * 0x0101010101010101);
+        store64(modes + 8, all * 0x0101010101010101);
+    }
+    store8(m + VP8MB_YMODE, y);
+    store8(m + VP8MB_UVMODE, vp8_read_uvmode(b, 142 | (114 << 8) | (183 << 16)));   # kf_uv_mode_prob
+    store8(m + VP8MB_REF, 0);
+    store32(m + VP8MB_MV, 0);
+    return 0;
+}
+# An intra macroblock of an inter frame: 16.1. probs: VP8P_*
+fn vp8_read_intra_modes(b, m, probs): i64 {
+    var y = vp8_read_ymode(b, probs + VP8P_YMODE);
+    if (y == VP8_B_PRED) {
+        var odds[16];   # bmode_prob, 9 bytes
+        store64(&odds, 120 | (90 << 8) | (79 << 16) | (133 << 24) | (87 << 32) | (85 << 40) | (80 << 48) | (111 << 56));
+        store8(&odds + 8, 151);
+        var i = 0;
+        while (i < 16) { store8(m + VP8MB_BMODES + i, vp8_read_bmode(b, &odds)); i = i + 1; }
+    }
+    store8(m + VP8MB_YMODE, y);
+    store8(m + VP8MB_UVMODE, vp8_read_uvmode(b, load32(probs + VP8P_UV)));
+    store8(m + VP8MB_REF, 0);
+    store32(m + VP8MB_MV, 0);
+    return 0;
+}
+
+# ---- vectors (clause 17)
+
+# read_mvcomponent, its value doubled. p: the component's 19 probabilities: is_short, sign, the tree of 0 to 7, the bits
+fn vp8_read_mv_part(b, p): i64 {
+    var a = 0;
+    var i = 0;
+    if (vbool_dec_bool(b, load8(p)) != 0) {
+        while (i < 3) { a = a + (vbool_dec_bool(b, load8(p + 9 + i)) << i); i = i + 1; }
+        i = 9;
+        while (i > 3) { a = a + (vbool_dec_bool(b, load8(p + 9 + i)) << i); i = i - 1; }
+        if ((a & 0xfff0) == 0) { a = a + 8; }        # (8 to 15: bit 3 is 1, and is not coded)
+        elif (vbool_dec_bool(b, load8(p + 12)) != 0) { a = a + 8; }
+    } else {
+        var node = 0;   # small_mvtree: three bools, each by those before it
+        var top = vbool_dec_bool(b, load8(p + 2));
+        if (top == 0) { node = p + 3; } else { node = p + 6; }
+        var mid = vbool_dec_bool(b, load8(node));
+        a = (top << 2) | (mid << 1) | vbool_dec_bool(b, load8(node + 1 + mid));
+    }
+    if (a == 0) { return 0; }
+    if (vbool_dec_bool(b, load8(p + 1)) != 0) { return 0 - (a << 1); }
+    return a << 1;
+}
+# read_mv, added to the vector `best`
+fn vp8_read_mv(b, p, best): i64 {
+    var row = vp8_read_mv_part(b, p);
+    var col = vp8_read_mv_part(b, p + 19);
+    return vp8_mv(vp8_mv_row(best) + row, vp8_mv_col(best) + col);
+}
+
+# vp8_clamp_mv (16.3): no more than a macroblock and what the filters need outside the frame. x, y: the macroblock's
+# place, of cols x rows
+fn vp8_clamp_mv(m, x, y, cols, rows): i64 {
+    var row = dr_clip3(0 - ((y + 1) << 7), (rows - y) << 7, vp8_mv_row(m));
+    var col = dr_clip3(0 - ((x + 1) << 7), (cols - x) << 7, vp8_mv_col(m));
+    return vp8_mv(row, col);
+}
+
+# vp8_find_near_mvs (16.3): near [ 4 ] the best vector, the nearest and the near one, not clamped yet; cnt [ 4 ] what
+# chooses the probabilities of mv_ref. i64 each. sign: ref_frame_sign_bias; r: this macroblock's reference
+fn vp8_find_near(above, left, corner, sign, r, near, cnt): i64 {
+    dr_fill(near, 0, 32);
+    dr_fill(cnt, 0, 32);
+    var at = 0;   # the last of near [ ] that is taken, and the counter that goes with it
+    var k = 0;
+    var weight = 2;
+    var q = above;
+    while (k < 3) {
+        var from = load8(q + VP8MB_REF);
+        if (from != 0) {
+            var v = load32(q + VP8MB_MV);
+            if (v == 0) {
+                store64(cnt, load64(cnt) + weight);
+            } else {
+                if (load64(sign + (from * 8)) != load64(sign + (r * 8))) {   # mv_bias
+                    v = vp8_mv(0 - vp8_mv_row(v), 0 - vp8_mv_col(v));
+                }
+                # (above comes first: it always is another than none)
+                if ((at == 0) || (v != load64(near + (at * 8)))) {
+                    at = at + 1;
+                    store64(near + (at * 8), v);
+                }
+                store64(cnt + (at * 8), load64(cnt + (at * 8)) + weight);
+            }
+        }
+        k = k + 1;
+        q = left;
+        if (k == 2) { q = corner; weight = 1; }
+    }
+    # three different ones: the last may be the first again
+    if ((load64(cnt + 24) != 0) && (load64(near + 24) == load64(near + 8))) { store64(cnt + 8, load64(cnt + 8) + 1); }
+    var split = ((load8(above + VP8MB_YMODE) == VP8_SPLITMV) + (load8(left + VP8MB_YMODE) == VP8_SPLITMV)) * 2;
+    store64(cnt + 24, split + (load8(corner + VP8MB_YMODE) == VP8_SPLITMV));
+    if (load64(cnt + 16) > load64(cnt + 8)) {
+        var c = load64(cnt + 8);
+        store64(cnt + 8, load64(cnt + 16));
+        store64(cnt + 16, c);
+        var n = load64(near + 8);
+        store64(near + 8, load64(near + 16));
+        store64(near + 16, n);
+    }
+    if (load64(cnt + 8) >= load64(cnt)) { store64(near, load64(near + 8)); }
+    return 0;
+}
+
+# vp8_mode_contexts (16.3): column i of row c
+fn vp8_mode_odds(c, i): i64 {
+    var row = 7 | (1 << 8) | (1 << 16) | (143 << 24);
+    if (c == 1) { row = 14 | (18 << 8) | (14 << 16) | (107 << 24); }
+    if (c == 2) { row = 135 | (64 << 8) | (57 << 16) | (68 << 24); }
+    if (c == 3) { row = 60 | (56 << 8) | (128 << 16) | (65 << 24); }
+    if (c == 4) { row = 159 | (134 << 8) | (128 << 16) | (34 << 24); }
+    if (c == 5) { row = 234 | (188 << 8) | (128 << 16) | (28 << 24); }
+    return (row >> (i * 8)) & 255;
+}
+
+# the vector of block i of the macroblock m, one of another than SPLITMV having the same for all (16.4)
+fn vp8_block_mv(m, i): i64 {
+    if (load8(m + VP8MB_YMODE) == VP8_SPLITMV) { return load32(m + VP8MB_MVS + (i * 4)); }
+    return load32(m + VP8MB_MV);
+}
+# sub_mv_ref_prob by vp8_mvCont of the vectors on the left and above (16.4): three probabilities, 8 bits each
+fn vp8_submv_odds(l, a): i64 {
+    if (l == a) {
+        if (l == 0) { return 208 | (1 << 8) | (1 << 16); }
+        return 223 | (1 << 8) | (34 << 16);
+    }
+    if (a == 0) { return 179 | (121 << 8) | (1 << 16); }
+    if (l == 0) { return 106 | (145 << 8) | (1 << 16); }
+    return 147 | (136 << 8) | (18 << 16);
+}
+# the first block of piece j of partition part (16.4: mv_top_bottom, mv_left_right, mv_quarters, MV_16)
+fn vp8_piece_block(part, j): i64 {
+    if (part == 0) { return j * 8; }
+    if (part == 1) { return j * 2; }
+    if (part == 2) { return ((j >> 1) * 8) + ((j & 1) * 2); }
+    return j;
+}
+# SPLITMV (16.4): its partition and the vectors, of which that of block 15 is the macroblock's
+fn vp8_read_split(b, m, above, left, probs, best): i64 {
+    var part = 3;
+    if (vbool_dec_bool(b, 110) != 0) {   # mvpartition_tree, mvpartition_probs
+        part = 2;
+        if (vbool_dec_bool(b, 111) != 0) { part = vbool_dec_bool(b, 150); }
+    }
+    store8(m + VP8MB_PART, part);
+    var mvs = m + VP8MB_MVS;
+    var pieces = 2;
+    var wide = 4;   # a piece's blocks across and down
+    var high = 4;
+    if (part == 0) { high = 2; }
+    if (part == 1) { wide = 2; }
+    if (part == 2) { pieces = 4; wide = 2; high = 2; }
+    if (part == 3) { pieces = 16; wide = 1; high = 1; }
+    var j = 0;
+    while (j < pieces) {
+        var k = vp8_piece_block(part, j);
+        var l = 0;
+        var a = 0;
+        if ((k & 3) == 0) { l = vp8_block_mv(left, k + 3); } else { l = load32(mvs + (k * 4) - 4); }
+        if (k < 4) { a = vp8_block_mv(above, k + 12); } else { a = load32(mvs + (k * 4) - 16); }
+        var odds = vp8_submv_odds(l, a);
+        var v = l;                                                       # LEFT4x4 (sub_mv_ref_tree)
+        if (vbool_dec_bool(b, odds & 255) != 0) {
+            v = a;                                                       # ABOVE4x4
+            if (vbool_dec_bool(b, (odds >> 8) & 255) != 0) {
+                v = 0;                                                   # ZERO4x4
+                if (vbool_dec_bool(b, odds >> 16) != 0) { v = vp8_read_mv(b, probs + VP8P_MV, best); }
+            }
+        }
+        var y = 0;
+        while (y < high) {
+            var x = 0;
+            while (x < wide) { store32(mvs + ((k + (y * 4) + x) * 4), v); x = x + 1; }
+            y = y + 1;
+        }
+        j = j + 1;
+    }
+    store32(m + VP8MB_MV, load32(mvs + 60));
+    return 0;
+}
+
+# A predicted macroblock (16.2 to 16.4), at x, y of cols x rows
+fn vp8_read_inter_modes(s, b, m, above, left, corner, x, y, cols, rows): i64 {
+    var r = 1;
+    if (vbool_dec_bool(b, load64(s + VP8S_P_LAST)) != 0) { r = 2 + vbool_dec_bool(b, load64(s + VP8S_P_GF)); }
+    store8(m + VP8MB_REF, r);
+    var near[32];   # bytes: 4 i64
+    var cnt[32];
+    vp8_find_near(above, left, corner, s + VP8S_SIGN, r, &near, &cnt);
+    var mode = VP8_ZEROMV;   # mv_ref_tree
+    var v = 0;
+    if (vbool_dec_bool(b, vp8_mode_odds(load64(&cnt), 0)) != 0) {
+        if (vbool_dec_bool(b, vp8_mode_odds(load64(&cnt + 8), 1)) == 0) {
+            mode = VP8_NEARESTMV;
+            v = vp8_clamp_mv(load64(&near + 8), x, y, cols, rows);
+        } elif (vbool_dec_bool(b, vp8_mode_odds(load64(&cnt + 16), 2)) == 0) {
+            mode = VP8_NEARMV;
+            v = vp8_clamp_mv(load64(&near + 16), x, y, cols, rows);
+        } else {
+            var best = vp8_clamp_mv(load64(&near), x, y, cols, rows);
+            if (vbool_dec_bool(b, vp8_mode_odds(load64(&cnt + 24), 3)) != 0) {
+                store8(m + VP8MB_YMODE, VP8_SPLITMV);
+                return vp8_read_split(b, m, above, left, s + VP8S_PROBS, best);
+            }
+            mode = VP8_NEWMV;
+            v = vp8_read_mv(b, s + VP8S_PROBS + VP8P_MV, best);
+        }
+    }
+    store8(m + VP8MB_YMODE, mode);
+    store32(m + VP8MB_MV, v);
+    return 0;
+}
+
+# macroblock_header( ) (19.3) of the macroblock at x, y of cols x rows into the record m, by the records above it and on
+# its left; seg: its byte of the segment map (clause 10), which a frame that does not send it leaves as it is, and a key
+# frame at 0
+fn vp8_read_mb(s, b, m, above, left, corner, seg, x, y, cols, rows): i64 {
+    if (load64(s + VP8S_SEG_MAP) != 0) {   # mb_segment_tree
+        var p = s + VP8S_SEG_PROB;
+        if (vbool_dec_bool(b, load64(p)) == 0) { store8(seg, vbool_dec_bool(b, load64(p + 8))); }
+        else { store8(seg, 2 + vbool_dec_bool(b, load64(p + 16))); }
+    } elif (load64(s + VP8S_KEY) != 0) { store8(seg, 0); }
+    var skip = 0;
+    if (load64(s + VP8S_SKIP) != 0) { skip = vbool_dec_bool(b, load64(s + VP8S_P_SKIP)); }
+    store8(m + VP8MB_SKIP, skip);
+    if (load64(s + VP8S_KEY) != 0) { return vp8_read_kf_modes(b, m, above, left); }
+    if (vbool_dec_bool(b, load64(s + VP8S_P_INTRA)) == 0) { return vp8_read_intra_modes(b, m, s + VP8S_PROBS); }
+    return vp8_read_inter_modes(s, b, m, above, left, corner, x, y, cols, rows);
+}
