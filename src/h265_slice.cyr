@@ -220,7 +220,8 @@ fn h265_act_begin(a, st, pps_id): i64 {
     if (h265_act_bounds(0, rows, h, uniform, sent + ((cols - 1) * 2)) == 0) { return H265_ERR_BAD_PPS; }
     var bd = (load64(s + H265SPS_DEPTH_Y) - 8) * 6;   # QpBdOffsetY
     if ((load64(p + H265PPS_INIT_QP_M26) + 26 + bd) < 0) { return H265_ERR_BAD_PPS; }
-    if (load64(p + H265PPS_CU_QP_DEPTH) > (ctb - load64(s + H265SPS_MIN_CB))) { return H265_ERR_BAD_PPS; }
+    # (diff_cu_qp_delta_depth past log2_diff_max_min_luma_coding_block_size is let pass: x265 4.4 writes it with
+    # --qp --fovea-delta --min-cu-size 32. A quantization group smaller than a coding block is that block, 8.6.1)
     if (load64(p + H265PPS_PAR_MERGE) > ctb) { return H265_ERR_BAD_PPS; }
     h265_act_bounds(a + H265ACT_COL_BD, cols, w, uniform, sent);
     h265_act_bounds(a + H265ACT_ROW_BD, rows, h, uniform, sent + ((cols - 1) * 2));
@@ -426,14 +427,16 @@ fn h265_sh_weights(br, sh): i64 {
     var dc = dy + h265_se(br, "delta_chroma_log2_weight_denom", 0 - dy, 7 - dy, H265_ERR_BAD_SLICE);
     store64(sh + H265SH_DENOM_Y, dy);
     store64(sh + H265SH_DENOM_C, dc);
-    h265_sh_weights_of(br, sh + H265SH_WEIGHTS, load64(sh + H265SH_REFS0), dy, dc, "luma_weight_l0_flag",
+    var flags = h265_sh_weights_of(br, sh + H265SH_WEIGHTS, load64(sh + H265SH_REFS0), dy, dc, "luma_weight_l0_flag",
       "chroma_weight_l0_flag", "delta_luma_weight_l0", "luma_offset_l0", "delta_chroma_weight_l0",
       "delta_chroma_offset_l0");
-    h265_sh_weights_of(br, sh + H265SH_WEIGHTS + 768, load64(sh + H265SH_REFS1), dy, dc, "luma_weight_l1_flag",
-      "chroma_weight_l1_flag", "delta_luma_weight_l1", "luma_offset_l1", "delta_chroma_weight_l1",
-      "delta_chroma_offset_l1");
+    flags = flags + h265_sh_weights_of(br, sh + H265SH_WEIGHTS + 768, load64(sh + H265SH_REFS1), dy, dc,
+      "luma_weight_l1_flag", "chroma_weight_l1_flag", "delta_luma_weight_l1", "luma_offset_l1",
+      "delta_chroma_weight_l1", "delta_chroma_offset_l1");
+    if (flags > 24) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }   # 7.4.7.3
     return DR_OK;
 }
+# A list's; its sumWeightLXFlags (7.4.7.3)
 fn h265_sh_weights_of(br, w, refs, dy, dc, fy, fc, dwy, oy, dwc, oc): i64 {
     var luma = 0;   # luma_weight_lX_flag[ i ] at bit i
     var chroma = 0;
@@ -462,7 +465,7 @@ fn h265_sh_weights_of(br, w, refs, dy, dc, fy, fc, dwy, oy, dwc, oc): i64 {
         w = w + 48;
         i = i + 1;
     }
-    return DR_OK;
+    return h265_ones(luma) + (2 * h265_ones(chroma));
 }
 
 # What only P and B slices have, from num_ref_idx_active_override_flag to five_minus_max_num_merge_cand
@@ -478,7 +481,7 @@ fn h265_sh_inter(br, sh, p): i64 {
     store64(sh + H265SH_REFS0, r0);
     store64(sh + H265SH_REFS1, r1);
     var total = load64(sh + H265SH_TOTAL);
-    if (total == 0) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }   # 7.4.7.2: a P or B slice has a picture to refer to
+    if (total == 0) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }   # 8.3.2: a P or B slice has a picture to refer to
     if ((load64(p + H265PPS_LISTS_MOD) != 0) && (total > 1)) { h265_sh_lists(br, sh); }
     if (b) { store64(sh + H265SH_MVD_ZERO, dr_tr_flag(br, "mvd_l1_zero_flag")); }
     if (load64(p + H265PPS_CABAC_INIT) != 0) { store64(sh + H265SH_CABAC_INIT, dr_tr_flag(br, "cabac_init_flag")); }

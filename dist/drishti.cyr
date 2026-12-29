@@ -63324,8 +63324,8 @@ enum H265Err {
     H265_ERR_MISSING_CTB  = 58;   # a picture is over, and not every CTU of it came
     H265_ERR_MISSING_REF  = 59;   # a list of a P or B slice has a picture that is not there
     H265_ERR_PICTURE_HASH = 60;   # a picture is not the one its hash is of (D.3.20), where the caller has them checked
-    H265_ERR_TEMPORAL_ID  = 61;   # a parameter set, an IRAP picture or an end of sequence of a sub-layer above the
-    # lowest (7.4.2.2: TemporalId shall be 0)
+    H265_ERR_TEMPORAL_ID  = 61;   # a VPS or SPS, an IRAP picture, or an end of sequence or bitstream of a sub-layer
+    # above the lowest (7.4.2.2: TemporalId shall be 0; a PPS may be of any)
     H265_ERR_NO_IRAP      = 62;   # a stream is over and had pictures, but none a decode can begin with
     H265_ERR_PICTURE_LOST = 63;   # a stream shows that a picture of it is missing (8.3.2, NOTE 4), which none of those
     # that came out needed, or has leading pictures that were left out for one. This one, the one before it and
@@ -63761,19 +63761,13 @@ fn h265_ptl_43(br, name): i64 {
     return v;
 }
 
-fn h265_ptl_profile_space(p): i64 { return load64(p + H265PTL_SPACE); }
 fn h265_ptl_tier_flag(p): i64 { return load64(p + H265PTL_TIER); }
 fn h265_ptl_profile_idc(p): i64 { return load64(p + H265PTL_PROFILE); }
-fn h265_ptl_compat_flags(p): i64 { return load64(p + H265PTL_COMPAT); }
 # general_profile_compatibility_flag[ j ], 0 for a j that is none
 fn h265_ptl_compat_flag(p, j): i64 {
     if ((j < 0) || (j > 31)) { return 0; }
     return (load64(p + H265PTL_COMPAT) >> (31 - j)) & 1;
 }
-fn h265_ptl_progressive_source(p): i64 { return load64(p + H265PTL_PROGRESSIVE); }
-fn h265_ptl_interlaced_source(p): i64 { return load64(p + H265PTL_INTERLACED); }
-fn h265_ptl_non_packed(p): i64 { return load64(p + H265PTL_NON_PACKED); }
-fn h265_ptl_frame_only(p): i64 { return load64(p + H265PTL_FRAME_ONLY); }
 fn h265_ptl_constraint_bits(p): i64 { return load64(p + H265PTL_CONSTRAINTS); }
 fn h265_ptl_inbld(p): i64 { return load64(p + H265PTL_INBLD); }
 fn h265_ptl_level_idc(p): i64 { return load64(p + H265PTL_LEVEL); }
@@ -63816,11 +63810,11 @@ fn h265_hrd_read(br, common, sub_m1, had, code): i64 {
             low_delay = dr_tr_flag(br, "low_delay_hrd_flag");
         }
         var cpbs = 1;
-        if (low_delay == 0) { cpbs = h265_ue(br, "cpb_cnt_minus1", 31, code) + 1; }
+        if (low_delay == 0) { cpbs = h265_ue(br, "cpb_cnt_minus1", H265_UE_ANY, code) + 1; }   # (31 at most, E.3.2)
         var kinds = (had & 1) + ((had >> 1) & 1);
         while (kinds > 0) {   # sub_layer_hrd_parameters( i ), the NAL's, then the VCL's (E.2.3)
             var k = 0;
-            while (k < cpbs) {
+            while ((k < cpbs) && (dr_br_err(br) == DR_OK)) {
                 h265_ue(br, "bit_rate_value_minus1", H265_UE_ANY, code);
                 h265_ue(br, "cpb_size_value_minus1", H265_UE_ANY, code);
                 if ((had & 4) != 0) {
@@ -63903,11 +63897,7 @@ fn h265_vps_parse(rbsp, len, out_err): i64 {
 }
 
 fn h265_vps_id(v): i64 { return load64(v + H265VPS_ID); }
-fn h265_vps_base_layer_internal(v): i64 { return load64(v + H265VPS_BASE_INTERNAL); }
-fn h265_vps_base_layer_available(v): i64 { return load64(v + H265VPS_BASE_AVAILABLE); }
-fn h265_vps_max_layers_minus1(v): i64 { return load64(v + H265VPS_MAX_LAYERS_M1); }
 fn h265_vps_max_sub_layers_minus1(v): i64 { return load64(v + H265VPS_SUB_LAYERS_M1); }
-fn h265_vps_temporal_id_nesting(v): i64 { return load64(v + H265VPS_NESTING); }
 fn h265_vps_reserved_0xffff(v): i64 { return load64(v + H265VPS_RESERVED); }
 fn h265_vps_ptl(v): i64 { return v + H265VPS_PTL; }
 
@@ -64177,7 +64167,10 @@ fn h265_vui_read(br, s): i64 {
     dr_tr_flag(br, "neutral_chroma_indication_flag");
     store64(s + H265SPS_FIELD_SEQ, dr_tr_flag(br, "field_seq_flag"));
     dr_tr_flag(br, "frame_field_info_present_flag");
-    if (dr_tr_flag(br, "default_display_window_flag") != 0) {
+    # An encoder that knows no default display window writes its timing here, which reads as a window whose left offset
+    # has 15 leading zeros or more for a tick below 131072: 32,767 at the least, wider than any picture (E.3.1:
+    # SubWidthC * ( leftOffset + rightOffset ) is less than its width, DR_FRAME_MAX_DIM at most). There is none then
+    if ((dr_br_peek_bits(br, 16) != 0x8000) && (dr_tr_flag(br, "default_display_window_flag") != 0)) {
         h265_ue(br, "def_disp_win_left_offset", H265_UE_ANY, H265_ERR_BAD_SPS);
         h265_ue(br, "def_disp_win_right_offset", H265_UE_ANY, H265_ERR_BAD_SPS);
         h265_ue(br, "def_disp_win_top_offset", H265_UE_ANY, H265_ERR_BAD_SPS);
@@ -64436,24 +64429,29 @@ fn h265_sps_scc(br, behind_3d): i64 {
     return v | dr_tr_flag(br, "intra_boundary_filtering_disabled_flag");
 }
 
-fn h265_sps_vps_id(s): i64 { return load64(s + H265SPS_VPS_ID); }
 fn h265_sps_max_sub_layers_minus1(s): i64 { return load64(s + H265SPS_SUB_LAYERS_M1); }
-fn h265_sps_temporal_id_nesting(s): i64 { return load64(s + H265SPS_NESTING); }
 fn h265_sps_ptl(s): i64 { return s + H265SPS_PTL; }
 fn h265_sps_id(s): i64 { return load64(s + H265SPS_ID); }
 fn h265_sps_chroma_format_idc(s): i64 { return load64(s + H265SPS_CHROMA); }
 fn h265_sps_separate_colour_plane(s): i64 { return load64(s + H265SPS_SEPARATE); }
 fn h265_sps_pic_width(s): i64 { return load64(s + H265SPS_W); }
 fn h265_sps_pic_height(s): i64 { return load64(s + H265SPS_H); }
-fn h265_sps_conf_win_left(s): i64 { return load64(s + H265SPS_WIN_L); }
-fn h265_sps_conf_win_right(s): i64 { return load64(s + H265SPS_WIN_R); }
-fn h265_sps_conf_win_top(s): i64 { return load64(s + H265SPS_WIN_T); }
-fn h265_sps_conf_win_bottom(s): i64 { return load64(s + H265SPS_WIN_B); }
 fn h265_sps_bit_depth_luma(s): i64 { return load64(s + H265SPS_DEPTH_Y); }
 fn h265_sps_bit_depth_chroma(s): i64 { return load64(s + H265SPS_DEPTH_C); }
 fn h265_sps_log2_max_poc_lsb(s): i64 { return load64(s + H265SPS_POC_BITS); }
 fn h265_sps_width(s): i64 { return load64(s + H265SPS_OUT_W); }
 fn h265_sps_height(s): i64 { return load64(s + H265SPS_OUT_H); }
+# What the VUI says of the samples: the shape of one (Table E.1 looked up, 0 and 0 where it does not say), the range (1
+# full), the colours by Tables E.3 to E.5 (2: unspecified), chroma's place (Figure E.1), and 1 where each picture is a
+# field of its own (field_seq_flag)
+fn h265_sps_sar_width(s): i64 { return load64(s + H265SPS_SAR_W); }
+fn h265_sps_sar_height(s): i64 { return load64(s + H265SPS_SAR_H); }
+fn h265_sps_video_full_range(s): i64 { return load64(s + H265SPS_FULL_RANGE); }
+fn h265_sps_colour_primaries(s): i64 { return load64(s + H265SPS_PRIMARIES); }
+fn h265_sps_transfer_characteristics(s): i64 { return load64(s + H265SPS_TRANSFER); }
+fn h265_sps_matrix_coefficients(s): i64 { return load64(s + H265SPS_MATRIX); }
+fn h265_sps_chroma_sample_loc(s): i64 { return load64(s + H265SPS_CHROMA_LOC); }
+fn h265_sps_field_seq(s): i64 { return load64(s + H265SPS_FIELD_SEQ); }
 
 # ================================================================
 # PPS (7.3.2.3): the H265Pps, or 0 with the reason at *out_err: DR_ERR_TRUNCATED, DR_ERR_BAD_VLC, H265_ERR_BAD_PPS,
@@ -64597,16 +64595,9 @@ fn h265_pps_scc(br, behind): i64 {
 
 fn h265_pps_id(p): i64 { return load64(p + H265PPS_ID); }
 fn h265_pps_sps_id(p): i64 { return load64(p + H265PPS_SPS_ID); }
-fn h265_pps_dependent_slice_segments(p): i64 { return load64(p + H265PPS_DEPENDENT); }
-fn h265_pps_output_flag_present(p): i64 { return load64(p + H265PPS_OUTPUT_FLAG); }
-fn h265_pps_num_extra_slice_header_bits(p): i64 { return load64(p + H265PPS_EXTRA_BITS); }
-fn h265_pps_sign_data_hiding(p): i64 { return load64(p + H265PPS_SIGN_HIDING); }
-fn h265_pps_cabac_init_present(p): i64 { return load64(p + H265PPS_CABAC_INIT); }
 fn h265_pps_num_ref_idx_l0_minus1(p): i64 { return load64(p + H265PPS_REFS0_M1); }
 fn h265_pps_num_ref_idx_l1_minus1(p): i64 { return load64(p + H265PPS_REFS1_M1); }
 fn h265_pps_init_qp_minus26(p): i64 { return load64(p + H265PPS_INIT_QP_M26); }
-fn h265_pps_constrained_intra_pred(p): i64 { return load64(p + H265PPS_CONSTRAINED); }
-fn h265_pps_transform_skip(p): i64 { return load64(p + H265PPS_TSKIP); }
 fn h265_pps_cu_qp_delta_enabled(p): i64 { return load64(p + H265PPS_CU_QP); }
 fn h265_pps_diff_cu_qp_delta_depth(p): i64 { return load64(p + H265PPS_CU_QP_DEPTH); }
 
@@ -64834,7 +64825,8 @@ fn h265_act_begin(a, st, pps_id): i64 {
     if (h265_act_bounds(0, rows, h, uniform, sent + ((cols - 1) * 2)) == 0) { return H265_ERR_BAD_PPS; }
     var bd = (load64(s + H265SPS_DEPTH_Y) - 8) * 6;   # QpBdOffsetY
     if ((load64(p + H265PPS_INIT_QP_M26) + 26 + bd) < 0) { return H265_ERR_BAD_PPS; }
-    if (load64(p + H265PPS_CU_QP_DEPTH) > (ctb - load64(s + H265SPS_MIN_CB))) { return H265_ERR_BAD_PPS; }
+    # (diff_cu_qp_delta_depth past log2_diff_max_min_luma_coding_block_size is let pass: x265 4.4 writes it with
+    # --qp --fovea-delta --min-cu-size 32. A quantization group smaller than a coding block is that block, 8.6.1)
     if (load64(p + H265PPS_PAR_MERGE) > ctb) { return H265_ERR_BAD_PPS; }
     h265_act_bounds(a + H265ACT_COL_BD, cols, w, uniform, sent);
     h265_act_bounds(a + H265ACT_ROW_BD, rows, h, uniform, sent + ((cols - 1) * 2));
@@ -65040,14 +65032,16 @@ fn h265_sh_weights(br, sh): i64 {
     var dc = dy + h265_se(br, "delta_chroma_log2_weight_denom", 0 - dy, 7 - dy, H265_ERR_BAD_SLICE);
     store64(sh + H265SH_DENOM_Y, dy);
     store64(sh + H265SH_DENOM_C, dc);
-    h265_sh_weights_of(br, sh + H265SH_WEIGHTS, load64(sh + H265SH_REFS0), dy, dc, "luma_weight_l0_flag",
+    var flags = h265_sh_weights_of(br, sh + H265SH_WEIGHTS, load64(sh + H265SH_REFS0), dy, dc, "luma_weight_l0_flag",
       "chroma_weight_l0_flag", "delta_luma_weight_l0", "luma_offset_l0", "delta_chroma_weight_l0",
       "delta_chroma_offset_l0");
-    h265_sh_weights_of(br, sh + H265SH_WEIGHTS + 768, load64(sh + H265SH_REFS1), dy, dc, "luma_weight_l1_flag",
-      "chroma_weight_l1_flag", "delta_luma_weight_l1", "luma_offset_l1", "delta_chroma_weight_l1",
-      "delta_chroma_offset_l1");
+    flags = flags + h265_sh_weights_of(br, sh + H265SH_WEIGHTS + 768, load64(sh + H265SH_REFS1), dy, dc,
+      "luma_weight_l1_flag", "chroma_weight_l1_flag", "delta_luma_weight_l1", "luma_offset_l1",
+      "delta_chroma_weight_l1", "delta_chroma_offset_l1");
+    if (flags > 24) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }   # 7.4.7.3
     return DR_OK;
 }
+# A list's; its sumWeightLXFlags (7.4.7.3)
 fn h265_sh_weights_of(br, w, refs, dy, dc, fy, fc, dwy, oy, dwc, oc): i64 {
     var luma = 0;   # luma_weight_lX_flag[ i ] at bit i
     var chroma = 0;
@@ -65076,7 +65070,7 @@ fn h265_sh_weights_of(br, w, refs, dy, dc, fy, fc, dwy, oy, dwc, oc): i64 {
         w = w + 48;
         i = i + 1;
     }
-    return DR_OK;
+    return h265_ones(luma) + (2 * h265_ones(chroma));
 }
 
 # What only P and B slices have, from num_ref_idx_active_override_flag to five_minus_max_num_merge_cand
@@ -65092,7 +65086,7 @@ fn h265_sh_inter(br, sh, p): i64 {
     store64(sh + H265SH_REFS0, r0);
     store64(sh + H265SH_REFS1, r1);
     var total = load64(sh + H265SH_TOTAL);
-    if (total == 0) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }   # 7.4.7.2: a P or B slice has a picture to refer to
+    if (total == 0) { dr_br_set_err(br, H265_ERR_BAD_SLICE); }   # 8.3.2: a P or B slice has a picture to refer to
     if ((load64(p + H265PPS_LISTS_MOD) != 0) && (total > 1)) { h265_sh_lists(br, sh); }
     if (b) { store64(sh + H265SH_MVD_ZERO, dr_tr_flag(br, "mvd_l1_zero_flag")); }
     if (load64(p + H265PPS_CABAC_INIT) != 0) { store64(sh + H265SH_CABAC_INIT, dr_tr_flag(br, "cabac_init_flag")); }
@@ -66048,7 +66042,7 @@ fn h265_dpb_list(d, sh, x, first, second): i64 {
     var total = n1 + n2 + load64(d + H265DPB_LONG);   # NumPicTotalCurr
     var refs = load64(sh + H265SH_REFS0 + (x * 8));
     var i = 0;
-    if ((total == 0) || (load64(d + H265DPB_DROPPED) != 0)) {   # (a P or B slice that parsed has a total: 7.4.7.2)
+    if ((total == 0) || (load64(d + H265DPB_DROPPED) != 0)) {   # (a P or B slice that parsed has a total: 8.3.2)
         while (i < refs) {
             store64(d + H265DPB_LIST0 + (x * 128) + (i * 8), H265DPB_NO_PICTURE);
             i = i + 1;
@@ -68143,9 +68137,9 @@ enum H265MvRec {
     H265MV_PAR      = 104;   # Log2ParMrgLevel
     # of the slice:
     H265MV_B        = 112;   # 1 for a B slice
-    H265MV_MERGE    = 120;   # MaxNumMergeCand
     H265MV_ZEROS    = 128;   # numRefIdx (8.5.3.2.5)
-    H265MV_COL      = 136;   # the collocated picture's store, 0 without slice_temporal_mvp_enabled_flag
+    H265MV_COL      = 136;   # the collocated picture's store, 0 until a slice says which, or without
+    # slice_temporal_mvp_enabled_flag
     H265MV_COL_LIST = 144;   # collocated_from_l0_flag
     H265MV_FORWARD  = 152;   # NoBackwardPredFlag (8.3.5)
     H265MV_POCS     = 160;   # [32]: the order counts of RefPicList0[ 0..15 ], RefPicList1[ 0..15 ]
@@ -68220,6 +68214,7 @@ fn h265_mv_picture(mv, a): i64 {
         dr_fill(load64(store), 0, n * H265KEPT_SIZE);
     }
     store64(mv + H265MV_KEEPS, keeps);
+    store64(mv + H265MV_COL, 0);   # (until a slice says which)
     store64(mv + H265MV_OWN, load64(store));
     store64(mv + H265MV_W16, w16);
     store64(mv + H265MV_W4, w4);
@@ -68237,9 +68232,10 @@ fn h265_mv_room(had, n, side): i64 {
     return room;
 }
 
-# A P or B slice of the picture begins, of header sh: its lists (h265_dpb_lists), its collocated picture (8.3.5). DR_OK,
-# or H265_ERR_MISSING_REF where a list has a picture that is not in the buffer: a stream whose pictures all came has
-# none (8.3.2, but for RASL pictures, which are not decoded then).
+# A P or B slice of the picture begins, of header sh: its lists (h265_dpb_lists), its collocated picture (8.3.5). DR_OK;
+# H265_ERR_BAD_SLICE where that is another picture than an earlier slice's; or H265_ERR_MISSING_REF where a list has a
+# picture that is not in the buffer: a stream whose pictures all came has none (8.3.2, but for RASL pictures, which are
+# not decoded then).
 fn h265_mv_slice(mv, sh): i64 {
     var dpb = load64(mv + H265MV_DPB);
     h265_dpb_lists(dpb, sh);
@@ -68265,16 +68261,17 @@ fn h265_mv_slice(mv, sh): i64 {
     var zeros = load64(sh + H265SH_REFS0);
     if ((b != 0) && (load64(sh + H265SH_REFS1) < zeros)) { zeros = load64(sh + H265SH_REFS1); }
     store64(mv + H265MV_B, b);
-    store64(mv + H265MV_MERGE, load64(sh + H265SH_MERGE));
     store64(mv + H265MV_ZEROS, zeros);
     store64(mv + H265MV_FORWARD, forward);
     store64(mv + H265MV_COL_LIST, load64(sh + H265SH_COL_L0));
-    store64(mv + H265MV_COL, 0);
-    if (load64(sh + H265SH_TMVP) != 0) {
+    if (load64(sh + H265SH_TMVP) != 0) {   # (the same in every slice of a picture, h265_sh_same_picture)
         var from = H265DPB_LIST0;
         if (load64(sh + H265SH_COL_L0) == 0) { from = H265DPB_LIST1; }
         var col = load64(dpb + from + (load64(sh + H265SH_COL_REF) * 8));
-        store64(mv + H265MV_COL, load64(mv + H265MV_STORES + (col * 16)));
+        var kept = load64(mv + H265MV_STORES + (col * 16));
+        # 7.4.7.1: for all P and B slices of a picture the collocated picture is one
+        if ((load64(mv + H265MV_COL) != 0) && (load64(mv + H265MV_COL) != kept)) { return H265_ERR_BAD_SLICE; }
+        store64(mv + H265MV_COL, kept);
     }
     return DR_OK;
 }
@@ -68450,9 +68447,8 @@ fn h265_mv_merge(mv, part, want): i64 {
         n = h265_mv_cand(mv, n, c0 | (c1 << 32), refs);
         if (n > want) { return DR_OK; }
     }
-    var most = load64(mv + H265MV_MERGE);
     var orig = n;
-    if ((b != 0) && (orig > 1) && (orig < most)) {   # 8.5.3.2.4
+    if (b != 0) {   # 8.5.3.2.4; one candidate makes no pair, and n <= want < MaxNumMergeCand here
         var comb = 0;
         while (comb < (orig * (orig - 1))) {
             var l0 = mv + H265MV_CAND + (((0x323130212010 >> (comb * 4)) & 15) * 16);   # Table 8-7
@@ -69147,7 +69143,7 @@ fn h265_intra_refs(s, stride, n, unit, there, depth, p): i64 {
         }
         return DR_OK;
     }
-    if (there == ((1 << ((2 * units) + 1)) - 1)) {   # all of them, as most blocks have
+    if (there == ((1 << ((2 * units) + 1)) - 1)) {   # all of them, as fewer than a third of the blocks have
         var c = s + (((2 * n) - 1) * stride) - 2;
         var t = p;
         while (i <= (2 * n)) {

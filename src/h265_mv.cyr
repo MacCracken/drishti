@@ -41,9 +41,9 @@ enum H265MvRec {
     H265MV_PAR      = 104;   # Log2ParMrgLevel
     # of the slice:
     H265MV_B        = 112;   # 1 for a B slice
-    H265MV_MERGE    = 120;   # MaxNumMergeCand
     H265MV_ZEROS    = 128;   # numRefIdx (8.5.3.2.5)
-    H265MV_COL      = 136;   # the collocated picture's store, 0 without slice_temporal_mvp_enabled_flag
+    H265MV_COL      = 136;   # the collocated picture's store, 0 until a slice says which, or without
+    # slice_temporal_mvp_enabled_flag
     H265MV_COL_LIST = 144;   # collocated_from_l0_flag
     H265MV_FORWARD  = 152;   # NoBackwardPredFlag (8.3.5)
     H265MV_POCS     = 160;   # [32]: the order counts of RefPicList0[ 0..15 ], RefPicList1[ 0..15 ]
@@ -118,6 +118,7 @@ fn h265_mv_picture(mv, a): i64 {
         dr_fill(load64(store), 0, n * H265KEPT_SIZE);
     }
     store64(mv + H265MV_KEEPS, keeps);
+    store64(mv + H265MV_COL, 0);   # (until a slice says which)
     store64(mv + H265MV_OWN, load64(store));
     store64(mv + H265MV_W16, w16);
     store64(mv + H265MV_W4, w4);
@@ -135,9 +136,10 @@ fn h265_mv_room(had, n, side): i64 {
     return room;
 }
 
-# A P or B slice of the picture begins, of header sh: its lists (h265_dpb_lists), its collocated picture (8.3.5). DR_OK,
-# or H265_ERR_MISSING_REF where a list has a picture that is not in the buffer: a stream whose pictures all came has
-# none (8.3.2, but for RASL pictures, which are not decoded then).
+# A P or B slice of the picture begins, of header sh: its lists (h265_dpb_lists), its collocated picture (8.3.5). DR_OK;
+# H265_ERR_BAD_SLICE where that is another picture than an earlier slice's; or H265_ERR_MISSING_REF where a list has a
+# picture that is not in the buffer: a stream whose pictures all came has none (8.3.2, but for RASL pictures, which are
+# not decoded then).
 fn h265_mv_slice(mv, sh): i64 {
     var dpb = load64(mv + H265MV_DPB);
     h265_dpb_lists(dpb, sh);
@@ -163,16 +165,17 @@ fn h265_mv_slice(mv, sh): i64 {
     var zeros = load64(sh + H265SH_REFS0);
     if ((b != 0) && (load64(sh + H265SH_REFS1) < zeros)) { zeros = load64(sh + H265SH_REFS1); }
     store64(mv + H265MV_B, b);
-    store64(mv + H265MV_MERGE, load64(sh + H265SH_MERGE));
     store64(mv + H265MV_ZEROS, zeros);
     store64(mv + H265MV_FORWARD, forward);
     store64(mv + H265MV_COL_LIST, load64(sh + H265SH_COL_L0));
-    store64(mv + H265MV_COL, 0);
-    if (load64(sh + H265SH_TMVP) != 0) {
+    if (load64(sh + H265SH_TMVP) != 0) {   # (the same in every slice of a picture, h265_sh_same_picture)
         var from = H265DPB_LIST0;
         if (load64(sh + H265SH_COL_L0) == 0) { from = H265DPB_LIST1; }
         var col = load64(dpb + from + (load64(sh + H265SH_COL_REF) * 8));
-        store64(mv + H265MV_COL, load64(mv + H265MV_STORES + (col * 16)));
+        var kept = load64(mv + H265MV_STORES + (col * 16));
+        # 7.4.7.1: for all P and B slices of a picture the collocated picture is one
+        if ((load64(mv + H265MV_COL) != 0) && (load64(mv + H265MV_COL) != kept)) { return H265_ERR_BAD_SLICE; }
+        store64(mv + H265MV_COL, kept);
     }
     return DR_OK;
 }
@@ -348,9 +351,8 @@ fn h265_mv_merge(mv, part, want): i64 {
         n = h265_mv_cand(mv, n, c0 | (c1 << 32), refs);
         if (n > want) { return DR_OK; }
     }
-    var most = load64(mv + H265MV_MERGE);
     var orig = n;
-    if ((b != 0) && (orig > 1) && (orig < most)) {   # 8.5.3.2.4
+    if (b != 0) {   # 8.5.3.2.4; one candidate makes no pair, and n <= want < MaxNumMergeCand here
         var comb = 0;
         while (comb < (orig * (orig - 1))) {
             var l0 = mv + H265MV_CAND + (((0x323130212010 >> (comb * 4)) & 15) * 16);   # Table 8-7
