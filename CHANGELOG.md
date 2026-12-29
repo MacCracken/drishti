@@ -2,6 +2,75 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.7] - 2026-12-29
+
+**H.265 closes.** The P(-1) pass over the line: ten surfaces audited, each finding refuted, repaired or left with its reason,
+what changes the decoder's answers with a test that fails without it, and the repairs reviewed afresh ([the
+report](docs/audit/2026-12-29-h265-p1-audit.md)). No wrong picture of a conforming stream was found, and no crash. What was
+wrong lay where a stream does not come whole, and is repaired. H.265 decodes in 13% fewer instructions, every picture the
+same: over the 147 conformance streams it takes as much CPU time as libde265 without its SIMD
+([`docs/benchmarks.md`](docs/benchmarks.md)).
+
+### Added
+
+- For a caller of H.265's decoder:
+  - `h265_decoder_set_tag(dec, tag)`, `h265_decoder_output_tag(dec)`: a number of the caller's, a sample's time say, for each
+    picture. Without it every picture behind a seek into an open GOP took another one's time;
+  - `h265_decoder_resume(dec)`: go on behind an error with the parameter sets kept, where a reset forgets them;
+  - `h265_decoder_passed(dec)`: what is missing though nothing stopped the decoder, and the flush returns it once. New is
+    `H265_ERR_PICTURE_LOST` (63): the stream shows that a picture is missing which none of those that came needed;
+  - `h265_decoder_end_picture(dec)`: the picture pushed last is whole and comes out now, for low delay. (A flush ends the
+    stream in H.265, and is no way to have that);
+  - `h265_sps_sar_width`, `_sar_height`, `_video_full_range`, `_colour_primaries`, `_transfer_characteristics`,
+    `_matrix_coefficients`, `_chroma_sample_loc`, `_field_seq`.
+- `dr_frame_copy(g, f)`: a picture kept in a frame the caller has, without taking memory for each.
+- `docs/api.md`: a table of what comes out and what is said where an H.265 stream does not come whole, held by
+  `tests/h265_events.tcyr`, but for a lost slice (`tests/h265_damage.tcyr`), a lost parameter set of a number sent before
+  (`tests/h265_told.tcyr`) and joins at a CRA picture with RADL pictures, which no suite plays; what each strict rule is kept
+  for, held by `tests/h265_told.tcyr`; how to seek.
+- `docs/development/after-v1.md`: what H.265 leaves out, 15 items.
+- `make h265-spec-text` makes the standard's text from its PDF and holds it to its sum; `make programs` compiles every program;
+  `make test-all` and CI run it, and CI lint, fmt-check and vet. `scripts/h265-told.py` makes the streams of `tests/h265/told`.
+
+### Changed
+
+- **Where an H.265 decode begins, is joined, loses something or changes** follows one set of rules. An IRAP picture whose
+  parameter sets are not there is passed over at the start (it stopped the decoder). A lost picture that the stream shows
+  and that none of those that come needed, and the leading pictures left out for a lost one, cost no other picture and are said;
+  one that a later picture refers to is `H265_ERR_MISSING_REF`, as before. Pieces of open-GOP streams joined with nothing
+  between them come out one behind the other. A CRA picture whose SPS differs in its short-term reference picture sets alone
+  goes on with the sequence, as x265 `--multi-pass-opt-rps` needs.
+- **`used` of `h265_decoder_push_annexb` and `h264_decoder_push_annexb` on an error** is where to go on: behind the unit that
+  failed, or behind the picture that a later unit showed to be damaged. It was the whole buffer. Who pushes unit by unit pushes
+  the one that showed that once more (`docs/api.md`).
+- A lower highest sub-layer chosen in mid-stream holds from the next picture, where it waited for the next sequence.
+- A buffer that begins inside a unit or a start code is `DR_ERR_BAD_HEADER` once a picture has begun (a picture could be lost in
+  silence), and `used` is where the next unit begins. Two start codes with nothing between them are passed over. Both in H.264
+  too, but for a buffer directly behind a flush, where the rest is still passed over.
+- `h265_decoder_reset` forgets the caller's tag; nothing else of it changed.
+- H.265's frames are not zeroed: a picture comes out, or is referred to, only when every CTU of it was decoded (ADR 0002).
+- Fewer instructions, counted by `scripts/icount.py` over 0.10.6's twelve streams, 231 to 202 billion: weights of 1 take the
+  unweighted path, which x265's default needs for every P picture; two whole vectors are averaged as samples; a block at an
+  edge is gathered only when its filter reads past it; larger transforms, levels, SAO, deblocking and motion each do less for
+  the same. Holding pictures to their MD5 costs 60% less.
+
+### Fixed
+
+- Slices of one picture that take their temporal motion from different pictures are `H265_ERR_BAD_SLICE` (7.4.7.1); they gave
+  wrong pictures without an error. So is a weight table of more than 24 flags (7.4.7.3).
+- A VUI without its default display window flag, a picture parameter set of x265's `--fovea-delta`, HRD parameters with more
+  than 32 schedules and units a decoder is to ignore no longer stop the decoder.
+- Where streams are joined at a CRA picture whose `no_output_of_prior_pics_flag` is 1, the end of the first comes out.
+- Behind an error, a caller who has switched the check of the hashes off again gets the last whole picture, as one who never
+  asked.
+- The gate reads HM anew when its own reader changed, and refuses an HM or a text of the standard that is not the one its
+  scripts make. Rules that no test held have one now, and the seed for I_PCM has some.
+
+### Removed
+
+- 23 functions `h265_ptl_*`, `h265_vps_*`, `h265_sps_*`, `h265_pps_*` that nothing called or documented. `make dup-check`
+  finds such now.
+
 ## [0.10.6] - 2026-12-29
 
 **H.265 decodes in about half the time**, every picture the same. Over the 147 conformance streams it takes 1.3 times

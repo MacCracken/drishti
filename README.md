@@ -10,7 +10,7 @@ repo, codec families as flat modules behind a single distlib bundle.
 |--------|-------|----------|---------|
 | **AV1** | decode + encode | dav1d + rav1e | 44 × `src/av1_*.cyr` — **closed at 0.8.11, audited and optimized at 0.8.12.** **`make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped** over both lanes. Decode: every gated frame bit-exact against libaom's `aomdec` (its lightfield decoder for tile lists), with dav1d as a tie-break. Encode: every picture and clip drishti codes decodes in `aomdec` and dav1d to exactly drishti's reconstruction |
 | **H.264/AVC** | decode + encode | openh264 | 18 × `src/h264_*.cyr` — **Closed at 0.9.7, audited and optimized at 0.9.8. Decode: Constrained Baseline, Main and High bit-exact to JM. Encode: Constrained Baseline key frames and P pictures, 21.8% fewer bits than openh264's, to a target bitrate within the level's limits.** **`make conformance-h264` 1263 matched / 0 regressed / 0 skipped**: every JVT conformance vector's headers held to its own trace and to ffmpeg's; the CAVLC and CABAC slices (I, P and B) symbol by symbol to JM's decoder traces; every progressive vector's reference marking and both lists to a spec-literal port and to ffmpeg; all 102 in-scope streams bit-exact to JM's output, every other vector refused with its reason; 59 x264 / openh264 encodes where two decoders agree; 600 invalid streams held to ffmpeg; every header and CAVLC I and P slice of the corpus written back bit for bit; 205 streams of drishti's encoder, 96 geometries and 49 with a target among them, decoded to its reconstruction by ffmpeg, openh264 and drishti; its compression measured against openh264's |
-| **H.265/HEVC** | decode only | libde265 | 17 × `src/h265_*.cyr` — **Main and Main 10 decode since 0.10.3**: all 147 conformance streams of version 1 come out to their published MD5, and the reference decoder reads every bin and vector of their 51,189 slice segments and makes every picture, as constructed, deblocked and offset, the same (`make conformance-h265`). Hardened at 0.10.5, made faster at 0.10.6. The audit is to come |
+| **H.265/HEVC** | decode only | libde265 | 17 × `src/h265_*.cyr` — **Closed and audited at 0.10.7. Main and Main 10 decode**: all 147 conformance streams of version 1 come out to their published MD5, and the reference decoder reads every bin and vector of their 51,189 slice segments and makes every picture, as constructed, deblocked and offset, the same (`make conformance-h265`). Hardened, and as fast as libde265 is without SIMD |
 | **VP8/VP9** | decode + encode | libvpx | `src/vpx_bool.cyr`, `src/vp8.cyr`, `src/vp9.cyr` — bitstream/header layer |
 
 The API a consumer calls, AV1 and H.264, decode and encode, and H.265's decoder: [`docs/api.md`](docs/api.md). How fast it is:
@@ -22,7 +22,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, 
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 the shared YUV frame buffer, and the encoders' rate controller.
 
-## Status — 0.10.6: AV1 and H.264 closed and audited, H.265 decodes Main and Main 10
+## Status — 0.10.7: AV1, H.264 and H.265 closed and audited
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -81,19 +81,23 @@ fewer than openh264's (`scripts/h264-bd.py`; the gate measures it against openh2
 reachable target within 0.6% on steady footage, at 1.3 to 2.9 dB more than openh264 at the same bits
 ([`docs/benchmarks.md`](docs/benchmarks.md)). It is slow: 5.5 pictures a second at 352x288.
 
-**Gates at 0.10.6:** `make test` 92 suites, 132,513 assertions; `make fuzz` 7,492 assertions over thirteen
-harnesses; `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263
-matched / 0 regressed / 0 skipped; `make conformance-h265` 1399 matched / 0 regressed / 0 skipped.
+**H.265, decode.** Main and Main 10 decode (8 to 10 bits, 4:2:0), every conformance stream of version 1 bit-exact: I,
+P and B slices with every tool of the two profiles, tiles, wavefronts and dependent slice segments, long-term
+references and weighted prediction, through a streaming decoder (`h265_decoder_*`), all its temporal sub-layers or as
+many as the caller asks for; of a stream with layers the base layer. 165 clips of x265's decode to what most of HM,
+ffmpeg, libde265 and x265 itself make of them. What is out of scope is refused by name. It is hardened: fuzzed from
+real seeds, its memory bounded by a proof, 1,020 damaged streams judged by three other decoders, and pictures held to
+the hashes a stream carries when the caller asks. What comes of a stream that is cut, joined or has lost something
+stands in a table that a suite plays ([`docs/api.md`](docs/api.md#where-an-h265-stream-does-not-come-whole)). It takes
+as much CPU time as libde265 without its SIMD ([`docs/benchmarks.md`](docs/benchmarks.md)). There is no encoder:
+H.265's is out of drishti's charter. 0.10.7 is its P(-1) pass: 129 findings in the audit and in the fresh review of
+its repairs, 5 of them refuted ([the report](docs/audit/2026-12-29-h265-p1-audit.md)).
 
-The other two families are not done:
-- **H.265** — Main and Main 10 decode (8 to 10 bits, 4:2:0), every conformance stream of version 1 bit-exact: I, P and B
-  slices with every tool of the two profiles, tiles, wavefronts and dependent slice segments, long-term references and
-  weighted prediction, through a streaming decoder (`h265_decoder_*`), all its temporal sub-layers or as many as the
-  caller asks for; of a stream with layers the base layer. 165 clips of x265's decode to what most of HM, ffmpeg, libde265 and
-  x265 itself make of them. What is
-  out of scope is refused by name. It is hardened: fuzzed from real seeds, its memory bounded by a proof, 1,020 damaged
-  streams judged by three other decoders, and pictures held to the hashes a stream carries when the caller asks. It
-  takes about 1.3 times libde265's CPU time without SIMD (`docs/benchmarks.md`). It is not audited yet;
+**Gates at 0.10.7:** `make test` 95 suites, 136,446 assertions; `make fuzz` 7,494 assertions over thirteen
+harnesses; `make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263
+matched / 0 regressed / 0 skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped.
+
+The last family is not done:
 - **VP8/VP9** — at the 0.7.0 baseline, the bitstream and header layer: the RFC 6386 boolean arithmetic coder (decoder
   and encoder, bounds-hardened), VP8 frame framing and a byte-exact writer, the VP9 uncompressed header.
 
@@ -101,7 +105,7 @@ The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0
 and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
 audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.7: first pictures, Constrained Baseline, Main and
 High, which finished the decoder, then the encoder's intra pictures, its P pictures, a toolchain and memory repair, and
-rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams; 0.10.5: hardened; 0.10.6: faster) and **0.11.x** VP8/VP9, a
+rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams; 0.10.5: hardened; 0.10.6: twice as fast; 0.10.7: its P(-1) audit and optimization pass, which closed it), then **0.11.x** VP8/VP9, a
 cross-family **audit** arc (0.12.x) and a **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full
 plan: [`docs/development/roadmap.md`](docs/development/roadmap.md).
 
@@ -116,7 +120,7 @@ make test-h265                                       # one codec alone: -core -a
 make bench                                           # benchmarks (tests/*.bcyr)
 make bench-codecs                                    # drishti against dav1d, aomdec, aomenc, rav1e (docs/benchmarks.md)
 make bench-h264                                      # drishti against ffmpeg, x264, openh264 (docs/benchmarks.md)
-make bench-h265                                      # drishti against libde265 and ffmpeg, and the bar of 0.10.6
+make bench-h265                                      # drishti against libde265 and ffmpeg, and its bar
 make dist                                            # regenerate dist/drishti.cyr
 make dist-check                                      # dist/drishti.cyr is current with src/ and whole (writes nothing)
 make conformance                                     # the external gate (needs aomenc/aomdec/ffmpeg/dav1d)

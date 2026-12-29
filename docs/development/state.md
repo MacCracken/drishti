@@ -6,6 +6,23 @@
 
 ## Version
 
+**0.10.7** — cut 2026-12-29. **H.265 closes: the P(-1) pass over the line** ([the report](../audit/2026-12-29-h265-p1-audit.md)).
+Bites, each committed as it landed: where a stream does not come whole; header and motion rules; speed; the gate, the suites and
+CI; the pages; and what the fresh review of all that found. **The outcome holds.**
+- **What was found.** 96 findings by twelve auditors and their refuters: 8 of medium weight, 83 low, 5 refuted. No wrong picture
+  of a conforming stream and no crash. A seek gave pictures other pictures' times, one damaged slice could cost the rest of a
+  stream, joined pieces stopped the decoder or came out in the wrong order. One set of rules replaces five auditors' repairs that
+  undid one another: a table in `docs/api.md`, played by `tests/h265_events.tcyr`.
+- **What the fresh review found.** 33 more, four of medium weight, two of them this pass's own doing: a new error that threw
+  away the rest of the caller's buffer, and an H.264 suite left red by the last bite but one. All repaired. Five wishes for
+  leniency were refuted by streams whose only sign of a loss is the strict rule (`tests/h265_told.tcyr`, and
+  `tests/h265_events.tcyr` for another SPS inside a sequence): look there before making a rule milder.
+- **Speed.** 231 to 202 billion instructions for 0.10.6's twelve streams; 1.01 to 1.05 times libde265's CPU time without its SIMD.
+- **Gates at the cut:** make test 95 suites, 136,446 assertions; fuzz 7,494 over thirteen harnesses; `make conformance-h265`
+  1400 / 0 / 0; `make conformance` 9311 / 0 / 0 / 0 and `make conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`), all
+  whole on a frozen copy of the final code; `make bench-h265` 1.01 of the 1.5 there may be; build / programs / lint /
+  fmt-check / vet / version-check / dist-check / dup-check / tools-test exit 0.
+
 **0.10.6** — cut 2026-12-29. **H.265 in half the time.** Bites, each committed as it landed: the sample arithmetic of inter
 prediction, the transform and the loop filters, four samples at a time; intra prediction, the coefficients and the second filter
 pass; and what an independent review and planted faults found. Over the 147 streams 1.3 times libde265's CPU time without
@@ -2230,7 +2247,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   6.6.20 at 0.7.131, 6.7.9 at 0.8.0, 6.7.18 at 0.8.1, 6.7.24 at 0.9.6. From
   6.7.10 on, a moved pin with a stale `lib/` STOPS the build (`cyrius lib
   sync --full` fixes it), and a wrong argument count is a hard compile
-  error. Since 0.9.8 49 small functions are marked `#inline`; 29 of the marks
+  error. 55 small functions are marked `#inline` (since 0.9.8); 31 of the marks
   are honoured from 6.7.23 on, and an older toolchain warns and runs slower.
   Since 0.9.6 drishti calls 6.7.19's allocation scopes (`alloc_push`, `alloc_pop`, and the
   stdlib's own `_alloc_scope`), so the bundle needs 6.7.19 or newer. Under
@@ -2392,15 +2409,15 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,482 assertions** over thirteen harnesses (the container/VLC layer, the AV1 decode path, mutated
-  real streams of both families, AV1's header writers, both encoders, the H.264 / H.265 / VP8 / VP9 parsers,
+- `make fuzz` — **7,494 assertions** over thirteen harnesses (the container/VLC layer, the AV1 decode path, mutated
+  real streams of AV1, H.264 and H.265, AV1's header writers, both encoders, the H.264 / H.265 / VP8 / VP9 parsers,
   H.265's slice data and its streaming decoder), no crash/hang, all exits known codes. (The figures up to 0.10.1's 7,485
   counted a line of each harness's runner as well.)
 - `make bench` — bitreader/VLC numbers in CHANGELOG
 - `make bench-codecs` — drishti against dav1d, aomdec, aomenc and rav1e: speed and compression
   ([`docs/benchmarks.md`](../benchmarks.md), 0.8.12)
-- `make fmt-check` — exit 0; `make lint` — exit 0, clean for **every** module (all 203
-  targets — `src/*.cyr`, `programs/*.cyr`, `tests/*.tcyr`, `tests/*.fcyr`, `tests/*.bcyr` — report 0 untracked
+- `make fmt-check` — exit 0; `make lint` — exit 0, clean for **every** module (all 227
+  targets — `src/*.cyr`, `programs/*.cyr`, `tests/*.tcyr`, `tests/*.fcyr`, `tests/*.bcyr`, `tests/*/*.cyr` — report 0 untracked
   deferrals + 0 warnings, and each parses: lint fails on lint's own exit status since 0.8.12), not just the AV1
   ones. No tracked lint deferrals are outstanding and no line of a lint target exceeds 120 chars. (An earlier note here named three "pre-existing deferrals" at
   `h264_ps.cyr:59` / `vpx_bool.cyr:104` / `tests/av1_frame.tcyr:55` — none is a deferral or a
@@ -2627,16 +2644,24 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.10.7, H.265 closes: the P(-1) pass over the line** (roadmap § 0.10.x), as 0.9.8 was H.264's: ten surfaces audited,
-> each finding refuted or repaired with a witness, the repairs reviewed afresh, `docs/audit/`. From 0.10.6: in packed code a lane whose result is
+> **NOW: 0.11.x, VP8 and VP9** (roadmap § 0.11.x), whose list there is from before the arcs before it: its table of releases,
+> scope and judges is to be planned with the user first, as 0.9.x's and 0.10.x's were. H.265 closed at 0.10.7 with its P(-1)
+> pass; what the auditors and reviewers made, each finding with its probe and its verdict, is in the gitignored
+> `build/p1-0107/` (`audit/md`, `audit/work/<ID>`, `review/verdicts.md`, `review/work`). From 0.10.7: what the decoder does
+> where a stream is not whole is one set of rules, and to change one means to change its row
+> (`scripts/refs/h265_events_ref.py`) and the table of `docs/api.md` with it; what is missing without an error is said by
+> h265_decoder_passed: H265DEC_PASSED while no picture could begin (no IRAP picture, or one without its sets), H265DPB_LOST in
+> the picture buffer for a lost picture and the leading pictures left out for one; an error is for what a picture that comes
+> needs, and for one that is not whole. The frames of H.265 are not zeroed (`dr_frame_pool_set_raw`), which rests on no
+> picture coming out or being referred to before all its CTUs are there. From 0.10.6: in packed code a lane whose result is
 > thrown away still carries into the next, so what is read must be bounded even where it does not count; each kernel's ranges
 > stand by its code. A change to one is held by the old function against the new over random and extreme blocks (the review's
-> `diff.cyr`, `build/h265-review-106`), and by `make bench-h265` for its speed. From 0.10.5: the decoder's
-> state beside the picture's is flags in `src/h265_dec.cyr` (ENDED, PASSED, CLOSED, OTHERS), each cleared where its comment says; a
-> picture that has begun counts none of its CTBs until its first segment's data are begun (H265SD_DONE -1), and the flush
-> rests on that. From 0.10.4: the choice of the highest sub-layer is three numbers in the picture buffer (0.10.7): what the
-> caller asks for, what the sequence began with, whose buffer it has, and what is decoded (`H265DPB_WANTED`, `_HIGHEST`,
-> `_DECODED`). From 0.10.3:
+> `diff.cyr`, `build/h265-review-106`), and by `make bench-h265` for its speed. From 0.10.5: the decoder's state beside the
+> picture's is flags in `src/h265_dec.cyr` (ENDED, PASSED, CLOSED, OTHERS), each cleared where its comment says; a picture
+> that has begun counts none of its CTBs until its first segment's data are begun (H265SD_DONE -1), and the flush rests on
+> that. From 0.10.4: the choice of the highest sub-layer is three numbers in the picture buffer (0.10.7): what the caller asks
+> for, what the sequence began with, whose buffer it has, and what is decoded (`H265DPB_WANTED`, `_HIGHEST`, `_DECODED`). From
+> 0.10.3:
 > A CTU goes through three stages that know nothing of each other: its data become records (`h265_sd_ctu`; no bin depends on
 > a vector), the records get their vectors (`h265_mv_ctu`), and the samples follow (`h265_recon_ctu`, which calls
 > `src/h265_inter.cyr`). A picture's motion is two grids of 4x4 blocks, one for the decoder, and what a later picture may ask

@@ -843,7 +843,7 @@ file and line numbers are 0.10.7's. An encoder is out of the family's charter (A
   Worth: Remote desktops. Few encoders write it.
   Defined by: 7.3.8.13, 8.6.1, 8.6.8, A.3.7
 - **Upper layers: a second view (MV-HEVC), a larger picture (SHVC), depth, alpha as an auxiliary layer** (large).
-  Today: Units above layer 0 are passed over (h265_dec_ignores, src/h265_dec.cyr:227), and the caller is not told that
+  Today: Units above layer 0 are passed over (h265_dec_ignores, src/h265_dec.cyr:228), and the caller is not told that
   there were any. The base layer decodes.
   Worth: Stereo video, and the alpha that phones' and Apple's encoders write.
   Defined by: Annexes F to I; ffmpeg's view_ids
@@ -857,11 +857,11 @@ file and line numbers are 0.10.7's. An encoder is out of the family's charter (A
   Worth: Thumbnails, scrubbing, slow machines.
   Defined by: libde265's DISABLE_DEBLOCKING and DISABLE_SAO parameters; ffmpeg's skip_frame and skip_loop_filter
 - **Pictures more than 16384 samples on a side** (small).
-  Today: DR_ERR_OVERSIZE at the SPS (src/h265_ps.cyr:815), by the one cap every family's frames have.
+  Today: DR_ERR_OVERSIZE at the SPS (src/h265_ps.cyr:816), by the one cap every family's frames have.
   Worth: Little: levels 6 to 6.2 allow 16,888, 6.3 25,328, and 7 to 7.2 33,776; streams that long and narrow are rare.
   Defined by: A.4.1
 - **The default display window** (small).
-  Today: Read and dropped (src/h265_ps.cyr:717). The conformance window is cropped to.
+  Today: Read and dropped (src/h265_ps.cyr:718). The conformance window is cropped to.
   Worth: Little; encoders seldom write one, and players mostly do not follow it.
   Defined by: E.2.1, E.3.1; ffmpeg's apply_defdispwin
 - **Fields joined to frames, and which of the two a field is** (medium).

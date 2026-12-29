@@ -39,7 +39,7 @@ item. These rules exist so no arc does that again.
 | **0.7.x** | **AV1** | decode conformance-clean on the gate — **closed** | — | 0.7.0–0.7.131 (history) |
 | **0.8.x** | **AV1** | decode + encode → 100% — **closed** | replaces dav1d + rav1e | 0.8.0–0.8.11, then 0.8.12 (the P(-1) pass, the user's decision) |
 | **0.9.x** | **H.264/AVC** | decode + encode → openh264 parity (progressive 8-bit 4:2:0, Constrained Baseline / Main / High) — **closed** | replaces openh264 | 0.9.0–0.9.7, then 0.9.8 (the P(-1) pass, the user's decision) |
-| **0.10.x** | **H.265/HEVC** | decode → 100% | replaces libde265 (encode out of charter) | 0.10.6 (every stream of version 1 decodes, and x265's; hardened; 1.3 times libde265 without SIMD), in progress |
+| **0.10.x** | **H.265/HEVC** | decode → 100% (Main and Main 10) — **closed** | replaces libde265 (encode out of charter) | 0.10.0–0.10.7, the last the P(-1) pass |
 | **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | — |
 | **0.12.x** | **Audit** | cross-family security + correctness | find → adversarially verify → harden | — |
 | **0.13.x** | **Freeze + docs** | API freeze, benchmarks, consumer | no behavior change | — |
@@ -62,9 +62,9 @@ Every arc after AV1 moved one minor later when AV1's close-out moved into 0.8.x 
 - [ ] Security audit pass (`docs/audit/YYYY-MM-DD-audit.md`) — arc 0.12.x
 - [ ] Public API frozen — `docs/api.md`, every exported symbol
       documented and tested — arc 0.13.x (AV1's surface documented
-      since 0.8.11, H.264's since 0.9.7)
+      since 0.8.11, H.264's since 0.9.7, H.265's since 0.10.2)
 - [ ] Benchmarks captured (`docs/benchmarks.md`) — arc 0.13.x (AV1's
-      since 0.8.11, H.264's since 0.9.7)
+      since 0.8.11, H.264's since 0.9.7, H.265's since 0.10.6)
 - [ ] At least one downstream consumer green (tarang / tazama / jalwa /
       aethersafta) — arc 0.13.x
 - [ ] CHANGELOG complete from 0.7.0 onward
@@ -364,7 +364,7 @@ among them. The table holds eight since 2026-12-28 and leaves four for what over
 | **0.10.4** (cut 2026-12-28) | **What the suite does not ask.** A caller says which temporal sub-layer is the highest to decode, and what comes out is HM's for each of the 42 lower choices the conformance streams have. x265's streams decode bit-exactly: 164 clips, each as most of HM, ffmpeg, libde265 and x265's own reconstruction have it. | HighestTid through the decoder, its picture buffer and output (8.1.1, clause 10, C.5.2.2): `h265_decoder_set_highest_tid`; the gate's section `layers`, and every lower choice of the 400 random orders. The gate's section `x265`: every preset at ten sizes, the tools one by one, temporal layers with each choice, 8 and 10 bits. |
 | **0.10.5** (cut 2026-12-28) | **The decoder is hardened.** No crash, no unbounded work or memory; what is damaged is an error wherever the stream can show it. | The picture hash checked on request (D.3.20), the first family whose decoder can know a wrong picture; a flush behind a stop gives the whole pictures that waited; errors for what a damaged stream shows besides (7.4.2.2, 7.4.2.4.4). A corpus fuzzer with 17 real seeds; 1,020 damaged streams judged by HM, ffmpeg and libde265 (the gate's `damaged`); allocation failures one by one. ADR 0002's memory bound with a proof, held by every conformance stream. |
 | **0.10.6** (cut 2026-12-29) | **Fast enough to use, and measured.** The bar, the user's (2026-12-28): at most 1.5 times libde265's CPU time without its SIMD (`dec265 --noaccel`) over the 147 streams, one thread. It takes 1.3. (Proposed was three times, which 0.10.5 met: 2.24.) | Exact changes alone: half the instructions, every picture the same. Four samples a word in the filters, the transform, SAO, deblocking and intra prediction; `scripts/h265-bench.py`, which holds the bar; `docs/benchmarks.md`. |
-| **0.10.7** | **H.265 closes: the P(-1) pass over the line.** | Ten surfaces audited, each finding refuted or repaired with a witness, the repairs reviewed afresh (`docs/audit/`); what is left goes on this page. |
+| **0.10.7** (cut 2026-12-29) | **H.265 closes: the P(-1) pass over the line.** No wrong picture of a conforming stream and no crash was found. What comes of a stream that is not whole follows one set of rules, stated in a table and played by a suite. It takes as much CPU time as libde265 without its SIMD. | Ten surfaces and two gaps audited, 96 findings, 5 of them refuted; the repairs reviewed afresh, 33 more ([the report](../audit/2026-12-29-h265-p1-audit.md)). Calls for a player: tags, a resume behind an error, a picture's end, what was passed over. 13% fewer instructions. What the family leaves out: [`after-v1.md`](after-v1.md), 15 items. |
 
 **Why in this order.** Parsing comes a release before pixels because CABAC is H.265's only entropy coder: one wrong
 context ruins everything after it, and a picture cannot say where. What the decoder is still to do comes before the

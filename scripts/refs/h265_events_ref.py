@@ -17,7 +17,7 @@ A second stream of the kind c has the places 20..38 and the names 20..38 (a join
 
 A ROW: a kind; what is done, in words: s<n> the parameter sets, the SPS as variation n has it; v<n> its VPS and SPS alone and q<n> its PPS;
 y<n> none of them, but the pictures behind it are coded under them; <a>-<b> or <a> the pictures at these places of the stream of the kind, and
-x<a>-<b> the same, a CRA picture's no_output_of_prior_pics_flag 1; k<a> the same of one trailing picture, a bit of whose
+x<a>-<b> the same, an IDR or CRA picture's no_output_of_prior_pics_flag 1; k<a> the same of one trailing picture, a bit of whose
 nal_unit_type is turned: a RASL picture; e an end of sequence unit;
 f a flush, r a reset, u a resume; h<n> the highest sub-layer; o a sequence of 4:4:4, of names 40 and 41; then the names of the pictures that come
 out; and what is said, in order: a push's error (once), a flush's code that is not its error's, the flush at the end last.
@@ -76,6 +76,7 @@ t 5-13 = none = NO_IRAP
 c s0 0-4 r 5-13 f s0 14-18 = 0 17-18 = MISSING_PS
 c s0 0-4 e 5-18 = 0-1 8-18 = 
 i s0 0-4 e 5-18 = 0-18 = 
+i s0 0-4 x5-18 = 0-1 5-18 = 
 t s0 0-4 e 5-18 = 0-4 = BAD_SLICE
 # an SPS that differs, X in its place
 c s0 0-4 s0 5-18 = 0-18 = 
@@ -313,7 +314,7 @@ def main(how):
                 s = dict(PLAIN, **VARY[n][1])
                 ops += [(200, the(u)) for u in ([] if what == 'y' else sets(s, 'vq' if what == 's' else what))]
             elif what in ('', 'x'):   # (x: no_output_of_prior_pics_flag 1)
-                ops += [(base[kind][k][0], the(picture(tables, s, base[kind][k], int(what == 'x' and base[kind][k][1] == CRA)))) for k in range(n, last + 1)]
+                ops += [(base[kind][k][0], the(picture(tables, s, base[kind][k], int(what == 'x' and base[kind][k][1] in (IDR, CRA))))) for k in range(n, last + 1)]
                 sizes.update({base[kind][k][0]: (s['w'] - 2 * s['window']) * 24 for k in range(n, last + 1)})
             elif what == 'k':   # (TRAIL_N or TRAIL_R made RASL_N or RASL_R)
                 u = picture(tables, s, base[kind][n])
