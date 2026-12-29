@@ -351,7 +351,8 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   in the other, of constrained intra prediction with lossless coding units and transform skip, nine chroma samples are not
   (n9.1, without SIMD too), and HM and libde265 have drishti's. x265 with `--temporal-layers 3` and more writes
   streams that hold more pictures than their SPS says; how they are ordered no text says, and drishti goes by what the
-  others do where they agree (`h265_dpb_full`).
+  others do where they agree (`h265_dpb_full`). With `--slices 2` in a picture of two rows of CTBs it writes slice headers
+  that HM stops at, ffmpeg reads past the end of, and drishti refuses.
 - **libde265** — the library this family replaces; reproduces 138 of the 147 (of the others, its own hash check fails
   on `SLIST_A` and `SLIST_C`).
 

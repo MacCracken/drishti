@@ -2577,10 +2577,13 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: H.265 from decoding to done** (roadmap § 0.10.x). Every stream of the suite decodes, so what 0.10.4 to 0.10.6 have
-> left is small: a choice of the highest temporal sub-layer, and a matrix of x265 encodes in the gate (282 of them were tried by
-> hand and are right; ffmpeg alone is no judge of them, docs/sources.md). What the next releases
-> are is the user's to say; the proposal is to take that together with 0.10.7's hardening. Take these with you from 0.10.3.
+> **NOW: 0.10.4, what the suite does not ask** (roadmap § 0.10.x, renumbered by the user 2026-12-28: then 0.10.5 hardening,
+> 0.10.6 speed, 0.10.7 the closeout). Two things. **The highest temporal sub-layer to decode**, a caller's choice: today it is
+> every one, and `src/h265_dpb.cyr` says so in three places that take the SPS's numbers of the highest (`h265_dpb_fits`,
+> `h265_dpb_begin`, `h265_dpb_make_room`); units above it are passed over; HM judges it (`-t`). **A matrix of x265 encodes in the
+> gate**: `build/h265-plan/x265.py` and `x265tl.py` (gitignored) tried some 2,400 by hand. ffmpeg alone is no judge of them, and
+> x265's own streams are not all sound: with temporal layers they overrun their picture buffer, some say a wrong reorder
+> count, and two slices in two rows of CTBs give headers that nobody reads (docs/sources.md). Take these with you from 0.10.3.
 > A CTU goes through three stages that know nothing of each other: its data become records (`h265_sd_ctu`; no bin depends on
 > a vector), the records get their vectors (`h265_mv_ctu`), and the samples follow (`h265_recon_ctu`, which calls
 > `src/h265_inter.cyr`). A picture's motion is two grids of 4x4 blocks, one for the decoder, and what a later picture may ask
