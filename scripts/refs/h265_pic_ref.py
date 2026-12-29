@@ -375,9 +375,13 @@ class Decoded(data.Picture):
             xn, yn = xt + x, yt + y
             p[x, y] = s[yn][xn] if self.available(xy, yy, xn << k, yn << k) and not (
                 constrained and self.is_inter[(yn << k >> 2) * self.w4 + (xn << k >> 2)]) else None
-        if constrained:   # what is left out, and what is there although the block's unit is beside an inter one
-            kept = [bool(p[a]) or p[a] == 0 for a in p]
-            self.show('apart', log2, k, all(kept), any(kept), any(self.is_inter))
+        if constrained and any(self.is_inter):   # of each side: whether all, some or none of its samples count
+            for side, at in (('below', [(-1, y) for y in range(n, 2 * n)]), ('left', [(-1, y) for y in range(n)]), ('corner', [(-1, -1)]),
+                             ('above', [(x, -1) for x in range(n)]), ('right', [(x, -1) for x in range(n, 2 * n)])):
+                there = [p[a] is not None for a in at]
+                cut = [self.available(xy, yy, (xt + x) << k, (yt + y) << k) for x, y in at]   # (what would without the flag)
+                self.show('apart', log2, k, side, sum(there) and (2 if all(there) else 1), sum(cut) and (2 if all(cut) else 1),
+                          there[0], there[-1])
         there = [p[a] is not None for a in ((-1, 2 * n - 1), (-1, n), (-1, 0), (-1, -1), (0, -1), (n, -1), (2 * n - 1, -1))]
         self.show('neighbours', log2, k, tuple(there))
         p = substituted(p, n, depth)

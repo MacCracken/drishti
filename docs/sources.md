@@ -321,14 +321,16 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   D.2.20 / D.3.20 (the picture hash), E.2 and E.3, Table 6-1 and 6.5.1 (the tile scan), 8.1.3 and 8.3.1 to 8.3.4 (order
   counts, reference pictures), C.5.2, A.3 and A.4; and for the slices' data (0.10.1) 7.3.8 / 7.4.9, 9.3 with Tables 9-4 to
   9-53, 6.4.1 (availability), 6.5.2 to 6.5.5 (the scans), 8.4.2, 8.4.3 and 8.6.1 (the intra modes, QpY); and for their
-  pictures (0.10.2) 8.4.1, 8.4.4 but for palettes, 8.6.2 to 8.6.4, 8.6.7, 8.7 and C.5.2. Of 9.3.2.1 the
+  pictures (0.10.2) 8.4.1, 8.4.4 but for palettes, 8.6.2 to 8.6.4, 8.6.7, 8.7 and C.5.2; and for P and B slices (0.10.3)
+  7.3.8.6, 7.3.8.9, 7.4.7.3, 8.3.5, 6.4.2 and 8.5. Of 9.3.2.1 the
   text leaves out that a slice segment which is not dependent begins with initialized context variables: Figure 9-3 has it.
 - **HM 20.0**, the reference decoder (BSD, https://vcgit.hhi.fraunhofer.de/jvet/HM) — the arc's judge, built from a
   pinned commit in the gitignored `ref/` by `scripts/refs/h265_hm.py`, with a trace of every bin and header element, and
   of what the slices' data come to (levels, modes, QpY, SAO, PCM samples). What it does not say of them (0.10.1): which
   context variable a bin has, only its element and the range, which the variable decides; the SAO a CTB takes from
-  another's; the context variables of P and B slices, whose initial values rest on the tables' text until 0.10.3; and what
-  is to be refused, which rests on the port. (Asked by a reviewer about 957 streams with a bit turned, HM reads the 541
+  another's; and what
+  is to be refused, which rests on the port. Of P and B slices it says every bin and every prediction unit's vectors as well
+  (0.10.3), and reads more than the standard allows (lists of 16 entries). (Asked by a reviewer about 957 streams with a bit turned, HM reads the 541
   drishti accepts alike and stops at 409 of the 416 it refuses; in the other seven ivlOffset is 511 or a PCM alignment
   bit 1, which HM does not look at.) Of the pictures it gives the MD5 as constructed, deblocked and offset (0.10.2). Of a
   stream's file it is a judge but for an IRAP picture that ends the stream with NoOutputOfPriorPicsFlag 1, which it leaves

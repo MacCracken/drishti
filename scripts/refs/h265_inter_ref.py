@@ -111,6 +111,7 @@ class Inter(pics.Decoded):
         self.poc, self.samples_on = poc, samples
         n = len(self.is_pcm)
         self.m = [None] * n        # of the blocks of 4x4: ( ( RefIdxL0, MvL0 ), ( RefIdxL1, MvL1 ) ), None in intra units
+        self.edge = None
         self.coded = [0] * n       # in a luma transform block with a level that is not 0
         self.parts = {}            # PartMode of the inter coding units, by their place
         self.par_merge = pps.get('log2_parallel_merge_level_minus2') + 2
@@ -158,6 +159,7 @@ class Inter(pics.Decoded):
                     continue
                 p = self.predictors(pb, i, refs[i])[mvp[i]]
                 m.append((refs[i], tuple(wrapped(a + b) for a, b in zip(p, mvd[i]))))
+                self.saw('vector from', *self.came[mvp[i]])
                 self.saw('vector', tuple(a + b != c for a, b, c in zip(p, mvd[i], m[-1][1])))
             m = tuple(m)
         self.parts[xc, yc] = self.part
@@ -245,24 +247,37 @@ class Inter(pics.Decoded):
             return None
         a01 = [self.motion_at(pb, x - 1, y + h), self.motion_at(pb, x - 1, y + h - 1)]
         b012 = [self.motion_at(pb, xn, yn) for xn, yn in ((x + w, y - 1), (x + w - 1, y - 1), (x - 1, y - 1))]
-        first = lambda of, ms: next((v for v in (of(m) for m in ms if m is not None) if v is not None), None)
+        beside = any(m is not None for m in a01)
+        came = [None, None]
+
+        def first(of, ms):
+            for k, m in enumerate(ms):
+                v = None if m is None else of(m)
+                if v is not None:
+                    # (which neighbour, of which list, and whether its vector goes to another picture)
+                    came[len(ms) - 2] = 'AB'[len(ms) - 2], k, m[X][0] >= 0, exact(m) is None, beside
+                    return v
+            return None
         a = first(exact, a01)
         if a is None:
             a = first(other, a01)
         b = first(exact, b012)
         if not any(m is not None for m in a01):   # isScaledFlagLX 0
             if b is not None:
-                a = b
+                a, came[0] = b, came[1]
             b = first(other, b012)
         out = [v for v in (a, b) if v is not None]
+        self.came = [w for v, w in zip((a, b), came) if v is not None]
         if len(out) == 2 and out[0] == out[1]:
-            out.pop()
+            out.pop(), self.came.pop()
         self.saw('predictors', a is not None, b is not None, a == b, any(m is not None for m in a01))
         if len(out) < 2:
             c = self.temporal(x, y, w, h, X, ref)
             self.saw('temporal', len(out), c is not None)
             if c is not None:
                 out.append(c)
+                self.came.append(('temporal', len(out)))
+        self.came += [('zero', len(out))] * 2
         return (out + [(0, 0)] * 2)[:2]
 
     # -- 8.5.3.2.8, 8.5.3.2.9 -----------------------------------------------------
@@ -338,6 +353,7 @@ class Inter(pics.Decoded):
     # -- 8.7.2.3, 8.7.2.4 --------------------------------------------------------------
     def prediction_edges(self, x0, y0, log2, hor):
         part, n = self.parts.get((x0, y0), 0), 1 << log2
+        self.between = part, log2
         cut = {1: (1, 2), 4: (1, 1), 5: (1, 3), 2: (0, 2), 6: (0, 1), 7: (0, 3)}.get(part, (hor, 2) if part == 3 else None)
         if cut is None or cut[0] != hor:
             return set()
@@ -369,7 +385,17 @@ class Inter(pics.Decoded):
             crossed = far(a[0][1], b[1][1]) or far(a[1][1], b[0][1])
             bs, why = int(straight and crossed), 'one picture twice, %d %d' % (straight, crossed)
         self.show('strength', transform, why, bs)
+        self.edge = ('between', *self.between, bs, bool(self.coded[p] or self.coded[q])) if not transform else None
+        if self.edge and not bs:
+            self.show(*self.edge)
         return bs
+
+    def luma_edge(self, x, y, hor, head, bs):   # (an edge between prediction units alone counts for the suite where it changes a sample)
+        rows = [self.s[0][j][max(x - 4, 0):x + 4] for j in range(max(y - 4, 0), y + 4)]
+        super().luma_edge(x, y, hor, head, bs)
+        if self.edge and bs == 1 and rows != [self.s[0][j][max(x - 4, 0):x + 4] for j in range(max(y - 4, 0), y + 4)]:
+            self.show(*self.edge)
+        self.edge = None
 
 
 # ---------------------------------------------------------------------------
@@ -630,7 +656,7 @@ OWN = {'mvd', 'mvd size', 'lists', 'ref index', 'merge', 'prediction', 'inter tr
        'strength', 'skip', 'col', 'col of two', 'col scaled', 'col of another kind', 'clipped', 'inter_pred_idc', 'bottom right',
        'predictors', 'temporal', 'root', 'equal', 'four', 'vector', 'scaled', 'not scaled', 'one of two', 'combined, alike',
        'cu_skip_flag', 'pred_mode_flag', 'part_mode', 'merge_flag', 'merge_idx', 'ref_idx', 'mvp_flag', 'rqt_root_cbf',
-       'abs_mvd_greater0_flag', 'abs_mvd_greater1_flag', 'inter qp', 'apart'}
+       'abs_mvd_greater0_flag', 'abs_mvd_greater1_flag', 'inter qp', 'apart', 'vector from', 'between'}
 
 
 def small_one(seed):
@@ -742,6 +768,14 @@ def kernels():
                             x = pics.ps.mix(x, pics.summed(weighted(both, w >> k, h >> k, d, weigh and (
                                 table[k], [(table[2 + c + 3 * i][0], table[2 + c + 3 * i][1] << (d - 8)) for i, _ in both]))) & 0xFFFFFFFF)
                     print('    kat_unit(%d, %d, %d, %d, %d, %d, %d);' % (seed, *depth, uses, weigh, rough, pics.ps.signed(x)))
+    print('    # h265_mv_from, h265_mv_kept: vectors to pictures as far away as -128..127 and further')
+    r, x = pics.Draw(78), 7
+    for near in (1, 126, 127, 128, 129, 300, -1, -127, -128, -129, -130, -400):
+        for far in (2, 126, 127, 128, 200, 5000, -3, -127, -128, -129, -7000):
+            v = r(4000) - 2000, r(4000) - 2000
+            s = scaled(v, far, near) if far != near else v
+            x = pics.ps.mix(x, (s[0] & 0xFFFF) | (s[1] & 0xFFFF) << 16)
+    print('    kat_far(%d);' % pics.ps.signed(x))
     print('    # h265_mv_scaled: sums over many vectors at every distance')
     x = 7
     r = pics.Draw(77)

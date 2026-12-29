@@ -2,6 +2,39 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.3] - 2026-12-28
+
+**H.265 decodes Main and Main 10 whole: all 147 conformance streams of version 1, bit for bit.** P and B slices with every
+tool of the two profiles. The release was to bring 85 streams; what the next three were to add to them is one piece with it
+in the standard, and is done. AV1 and H.264 are as they were.
+
+### Added
+
+- **P and B slices' data** (`src/h265_cu.cyr`): skipped and inter coding units, the eight ways to part one, merge and
+  reference indices, vector differences, the transform tree of an inter unit. HM reads every bin of every slice segment in the
+  147 streams, 51,189 of them, the same, with the arithmetic decoder's range before and after it.
+- **Motion** (`src/h265_mv.cyr`, 8.5.3.2): merge mode with its spatial, temporal, combined and zero candidates and the
+  parallel merge level, the prediction of vectors out of neighbours or the collocated picture, long-term pictures. Every
+  vector and reference index is HM's.
+- **Inter prediction** (`src/h265_inter.cyr`, 8.5.3.3): luma to a quarter of a sample, chroma to an eighth, from one picture
+  or two, averaged or by explicit weights, 8 to 10 bits, past every edge of a picture; the deblocking filter's strengths 1
+  and 0; intra units that may not look at inter ones (constrained_intra_pred_flag).
+- `H265_ERR_MISSING_REF` (59): a P or B slice refers to a picture that is not in the buffer. No stream that came whole has
+  one, and nothing is made up for it.
+- `scripts/refs/h265_inter_ref.py`: a port of these clauses from the standard's text. HM agrees with it on 3,400 random
+  streams of I, P and B slices: every bin, every vector, every picture in its three states. The suites' known answers are its:
+  `tests/h265_mv.tcyr`, `tests/h265_inter.tcyr`, 103 small streams in `tests/h265/moves.cyr`, which the streaming decoder's
+  suite and both fuzz harnesses take as well.
+- `make conformance-h265`: `data` compares every slice, `pictures` every picture, `decode` every stream to its published MD5,
+  `scope` the base layers of the later versions' streams to HM's file; and `moves` is new: 400 random streams of P and B
+  slices in all of these.
+@CREVIEW@
+
+### Changed
+
+- The reason `not-yet` is retired: nothing in scope is refused any more.
+- H.264's gathering of samples past a picture's edge is the core's now (`dr_frame_edge`), and H.265's too.
+
 ## [0.10.2] - 2026-12-28
 
 **H.265 decodes its first pictures: those of I slices, bit for bit.** The 14 conformance streams of version 1 that have

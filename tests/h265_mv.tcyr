@@ -70,6 +70,252 @@ fn kat_scaled(want): i64 {
     return 0;
 }
 
+# ---- 6.4.1, 6.4.2: who is asked. The grids are full of motion, so that nothing but the rules says no ----
+# the prediction unit k of w x h at x, y in a coding unit of n at xc, yc asks about xn, yn: is it answered?
+fn asks(xc, yc, n, x, y, w, h, k, xn, yn): i64 {
+    store64(R_Mv + H265MV_XC, xc);
+    store64(R_Mv + H265MV_YC, yc);
+    store64(R_Mv + H265MV_NC, n);
+    store64(R_Mv + H265MV_X, x);
+    store64(R_Mv + H265MV_Y, y);
+    store64(R_Mv + H265MV_W, w);
+    store64(R_Mv + H265MV_H, h);
+    store64(R_Mv + H265MV_K, k);
+    var at = h265_mv_at(R_Mv, xn, yn);
+    if (at >= 0) { assert_eq(at, ((yn >> 2) * 40) + (xn >> 2), "the block over the place"); }
+    return at >= 0;
+}
+fn sides(left, up, up_left, up_right): i64 {
+    store64(R_Sd + H265SD_LEFT, left);
+    store64(R_Sd + H265SD_UP, up);
+    store64(R_Sd + H265SD_UP_LEFT, up_left);
+    store64(R_Sd + H265SD_UP_RIGHT, up_right);
+    return 0;
+}
+fn test_who(): i64 {
+    # a picture of 160 x 96 in CTBs of 32
+    var grid = alloc(960 * 4);
+    dr_fill(grid, 1, 960 * 4);
+    var before = load64(R_Mv + H265MV_REFS);
+    store64(R_Mv + H265MV_REFS, grid);
+    store64(R_Mv + H265MV_W4, 40);
+    store64(R_Mv + H265MV_H4, 24);
+    store64(R_Mv + H265MV_CTB, 5);
+    sides(1, 1, 1, 1);
+    # a unit of 16x16 at 48, 48, the last quarter of its CTB
+    assert_eq(asks(48, 48, 16, 48, 48, 16, 16, 0, 47, 63), 1, "the left one");
+    assert_eq(asks(48, 48, 16, 48, 48, 16, 16, 0, 47, 64), 0, "the CTB below is not decoded yet");
+    assert_eq(asks(48, 48, 16, 48, 48, 16, 16, 0, 63, 47), 1, "the upper one");
+    assert_eq(asks(48, 48, 16, 48, 48, 16, 16, 0, 64, 47), 0, "nor the CTB to the right");
+    assert_eq(asks(48, 48, 16, 48, 48, 16, 16, 0, 47, 47), 1, "the corner");
+    # at 48, 32: the second quarter
+    assert_eq(asks(48, 32, 16, 48, 32, 16, 16, 0, 47, 48), 0, "the third quarter is not there yet");
+    assert_eq(asks(48, 32, 16, 48, 32, 16, 16, 0, 47, 47), 1, "but the first");
+    assert_eq(asks(32, 48, 16, 32, 48, 16, 16, 0, 48, 47), 1, "to the third quarter the second is there");
+    assert_eq(asks(32, 32, 16, 32, 32, 16, 16, 0, 48, 31), 1, "above");
+    assert_eq(asks(48, 32, 16, 48, 32, 16, 16, 0, 64, 31), 1, "above to the right");
+    assert_eq(asks(32, 32, 32, 32, 32, 32, 32, 0, 31, 31), 1, "above to the left");
+    assert_eq(asks(32, 32, 32, 32, 32, 32, 32, 0, 31, 64), 0, "below to the left");
+    # each CTB beside it in another slice or tile
+    sides(0, 1, 1, 1);
+    assert_eq(asks(32, 32, 32, 32, 32, 32, 32, 0, 31, 63), 0, "not the left one's");
+    assert_eq(asks(32, 32, 32, 32, 32, 32, 32, 0, 63, 31), 1, "though the upper one's");
+    sides(1, 0, 1, 1);
+    assert_eq(asks(32, 32, 32, 32, 32, 32, 32, 0, 63, 31), 0, "not the upper one's");
+    assert_eq(asks(32, 32, 32, 32, 32, 32, 32, 0, 31, 63)
+      + asks(32, 32, 32, 32, 32, 32, 32, 0, 31, 31), 2, "but theirs");
+    sides(1, 1, 0, 1);
+    assert_eq(asks(32, 32, 32, 32, 32, 32, 32, 0, 31, 31), 0, "not the corner's");
+    assert_eq(asks(32, 32, 32, 32, 32, 32, 32, 0, 64, 31), 1, "but the other's");
+    sides(1, 1, 1, 0);
+    assert_eq(asks(32, 32, 32, 32, 32, 32, 32, 0, 64, 31), 0, "not the one's to the right");
+    assert_eq(asks(32, 32, 32, 32, 32, 32, 32, 0, 63, 31), 1, "but the upper one's");
+    sides(1, 1, 1, 1);
+    # the picture's edges
+    assert_eq(asks(0, 0, 32, 0, 0, 32, 32, 0, 0 - 1, 31)
+      + asks(0, 0, 32, 0, 0, 32, 32, 0, 31, 0 - 1), 0, "none outside");
+    assert_eq(asks(128, 32, 32, 128, 32, 32, 32, 0, 160, 31), 0, "to the right");
+    assert_eq(asks(128, 64, 32, 128, 64, 32, 32, 0, 127, 96), 0, "or below");
+    # within a coding unit of 32: 6.4.2
+    assert_eq(asks(32, 32, 32, 48, 32, 16, 16, 1, 47, 48), 0, "PART_NxN's second does not see its third");
+    assert_eq(asks(32, 32, 32, 48, 32, 16, 16, 1, 47, 47), 1, "but its first");
+    assert_eq(asks(32, 32, 32, 32, 48, 16, 16, 2, 48, 47), 1, "its third the second");
+    assert_eq(asks(32, 32, 32, 48, 48, 16, 16, 3, 47, 63), 1, "its fourth the third");
+    assert_eq(asks(32, 32, 32, 48, 32, 16, 32, 1, 47, 63), 1, "PART_Nx2N's second all of its first");
+    assert_eq(asks(32, 32, 32, 32, 48, 32, 16, 1, 63, 47), 1, "and PART_2NxN's");
+    assert_eq(asks(32, 32, 32, 40, 32, 24, 32, 1, 39, 63), 1, "and PART_nLx2N's");
+    # an intra unit has no motion
+    store32(grid + (((47 >> 2) * 40) + (47 >> 2)) * 4, 0);
+    assert_eq(asks(48, 48, 16, 48, 48, 16, 16, 0, 47, 47), 0, "an intra unit is not asked");
+    store64(R_Mv + H265MV_REFS, before);
+    return 0;
+}
+
+# ---- (8-182), (8-183), (8-208), (8-209): pictures further away than a byte says ----
+fn kat_far(want): i64 {
+    T_X = 78;
+    var near[96];   # bytes: 12 i64
+    var far[88];    # 11
+    store64(&near, 1);
+    store64(&near + 8, 126);
+    store64(&near + 16, 127);
+    store64(&near + 24, 128);
+    store64(&near + 32, 129);
+    store64(&near + 40, 300);
+    store64(&near + 48, 0 - 1);
+    store64(&near + 56, 0 - 127);
+    store64(&near + 64, 0 - 128);
+    store64(&near + 72, 0 - 129);
+    store64(&near + 80, 0 - 130);
+    store64(&near + 88, 0 - 400);
+    store64(&far, 2);
+    store64(&far + 8, 126);
+    store64(&far + 16, 127);
+    store64(&far + 24, 128);
+    store64(&far + 32, 200);
+    store64(&far + 40, 5000);
+    store64(&far + 48, 0 - 3);
+    store64(&far + 56, 0 - 127);
+    store64(&far + 64, 0 - 128);
+    store64(&far + 72, 0 - 129);
+    store64(&far + 80, 0 - 7000);
+    var refs = load64(R_Mv + H265MV_REFS);
+    var vectors = load64(R_Mv + H265MV_VECTORS);
+    var kept = alloc(H265KEPT_SIZE);
+    store64(R_Mv + H265MV_W4, 2);   # (one block of 8x8)
+    store64(R_Mv + H265MV_H4, 2);
+    store64(R_Mv + H265MV_W16, 1);
+    store64(R_Mv + H265MV_CTB, 4);
+    store64(R_Mv + H265MV_OWN, kept);
+    store64(R_Mv + H265MV_COL, kept);
+    store64(R_Mv + H265MV_FORWARD, 0);
+    dr_fill(R_Mv + H265MV_LONG, 0, 32);
+    store8(R_Mv + H265MV_SLOTS, 3);       # RefPicList0[ 0 ] is one picture, [ 1 ] another
+    store8(R_Mv + H265MV_SLOTS + 1, 4);
+    var x = 7;
+    var y = 7;
+    var i = 0;
+    while (i < 12) {
+        var j = 0;
+        while (j < 11) {
+            var a = r(4000) - 2000;
+            var b = r(4000) - 2000;
+            store64(vectors, (a & 65535) | ((b & 65535) << 16));
+            store32(refs, 2);   # the block goes to RefPicList0[ 1 ], and RefPicList0[ 0 ] is wanted
+            store64(R_Mv + H265MV_POC, 10000);
+            store64(R_Mv + H265MV_POCS, 10000 - load64(&near + (i * 8)));
+            store64(R_Mv + H265MV_POCS + 8, 10000 - load64(&far + (j * 8)));
+            x = mix(x, h265_mv_from(R_Mv, 0, 0, 0, 1));
+            # the same out of a collocated picture, whose order count is another
+            h265_mv_keep(R_Mv, 0, 0);
+            store64(R_Mv + H265MV_POC, 77);
+            store64(R_Mv + H265MV_POCS, 77 - load64(&near + (i * 8)));
+            y = mix(y, h265_mv_kept(R_Mv, 0, 0, 0, 0));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(x, want, "a neighbour's vector scaled over any distance");
+    assert_eq(y, want, "and a collocated one's");
+    # a long-term picture's is not scaled, and is none for a short-term one
+    store8(R_Mv + H265MV_LONG + 1, 1);
+    assert_eq(h265_mv_from(R_Mv, 0, 0, 0, 1), 0 - 1, "a long-term picture is no short-term one's");
+    store8(R_Mv + H265MV_LONG, 1);
+    assert_eq(h265_mv_from(R_Mv, 0, 0, 0, 1), load64(vectors), "between two of them a vector is as it is");
+    h265_mv_keep(R_Mv, 0, 0);
+    assert_eq(h265_mv_kept(R_Mv, 0, 0, 0, 0), load64(vectors), "a collocated one too");
+    store8(R_Mv + H265MV_LONG, 0);
+    assert_eq(h265_mv_kept(R_Mv, 0, 0, 0, 0), 0 - 1, "but not from one kind to the other");
+    return 0;
+}
+
+# ---- 8.5.3.2.7 by hand: one neighbour alone has motion, and it goes to another picture than is wanted ----
+# the vector predicted for a unit of 8x8 at 8, 8 when the block of 4x4 at bx, by, in blocks, is the only one that moves
+fn alone(bx, by, flag): i64 {
+    var refs = load64(R_Mv + H265MV_REFS);
+    dr_fill(refs, 0, 64);
+    store32(refs + (((by * 4) + bx) * 4), 2);
+    store64(load64(R_Mv + H265MV_VECTORS) + (((by * 4) + bx) * 8), 0x0010FFF0);   # -16, 16
+    return h265_mv_predicted(R_Mv, 0, 0, flag);
+}
+fn test_alone(): i64 {
+    store64(R_Mv + H265MV_W4, 4);   # a picture of 16x16, one CTB
+    store64(R_Mv + H265MV_H4, 4);
+    store64(R_Mv + H265MV_CTB, 4);
+    store64(R_Mv + H265MV_COL, 0);
+    sides(1, 1, 1, 1);
+    asks(8, 8, 8, 8, 8, 8, 8, 0, 0, 0);
+    dr_fill(R_Mv + H265MV_LONG, 0, 32);
+    store64(R_Mv + H265MV_POC, 10);
+    store64(R_Mv + H265MV_POCS, 8);       # wanted: 2 before
+    store64(R_Mv + H265MV_POCS + 8, 6);   # where the neighbour goes: 4 before
+    var half = 0x0008FFF8;                # -8, 8
+    assert_eq(alone(1, 3, 0), half, "A1, scaled");
+    assert_eq(alone(1, 3, 1), 0, "alone: the second is 0");
+    assert_eq(alone(3, 1, 0), half, "B1, scaled");
+    assert_eq(alone(3, 1, 1), 0, "alone");
+    assert_eq(alone(1, 1, 0), half, "B2, scaled");
+    assert_eq(alone(1, 1, 1), 0, "alone");
+    assert_eq(alone(0, 0, 0), 0, "one that is no neighbour");
+    # where the one to the left is there, B is not scaled
+    var refs = load64(R_Mv + H265MV_REFS);
+    dr_fill(refs, 0, 64);
+    store32(refs + (((3 * 4) + 1) * 4), 1);   # A1 goes where it is wanted
+    store64(load64(R_Mv + H265MV_VECTORS) + (((3 * 4) + 1) * 8), 0x00050003);
+    store32(refs + (((1 * 4) + 1) * 4), 2);
+    store64(load64(R_Mv + H265MV_VECTORS) + (((1 * 4) + 1) * 8), 0x0010FFF0);
+    assert_eq(h265_mv_predicted(R_Mv, 0, 0, 0), 0x00050003, "A1 as it is");
+    assert_eq(h265_mv_predicted(R_Mv, 0, 0, 1), 0, "and no B out of another picture");
+    return 0;
+}
+
+# ---- memory (ADR 0002) ----
+fn sized(a, w, h): i64 {
+    store64(a + H265ACT_SPS + H265SPS_W, w);
+    store64(a + H265ACT_SPS + H265SPS_H, h);
+    return h265_mv_picture(R_Mv, a);
+}
+fn oom_op(arg): i64 {
+    var mv = h265_mv_new(R_Sd, R_Dpb);
+    if (mv == 0) { return DR_ERR_OOM; }
+    return h265_mv_picture(mv, arg);
+}
+fn test_growth(): i64 {
+    var a = h265_act_new();
+    dr_fill(a, 0, 4096);
+    store64(a + H265ACT_SPS + H265SPS_TMVP, 1);
+    store64(R_Dpb + H265DPB_CUR, 5);
+    R_Mv = h265_mv_new(R_Sd, R_Dpb);
+    var store = R_Mv + H265MV_STORES + (5 * 16);
+    assert_eq(sized(a, 40, 24), DR_OK, "a picture of 40 x 24");
+    assert_eq(load64(R_Mv + H265MV_ROOM), 60, "its blocks of 4x4");
+    assert_eq(load64(store + 8), 6, "and of 16x16, those that lie over an edge too");
+    assert_eq(load64(R_Mv + H265MV_REFS) - load64(R_Mv + H265MV_VECTORS), 60 * 8, "the words behind the vectors");
+    assert_eq(load64(R_Mv + H265MV_OWN), load64(store), "the slot's store is the picture's");
+    assert_eq(load64(R_Mv + H265MV_W16), 3, "3 to a row");
+    var took = dr_alloc_global_bytes();
+    assert_eq(sized(a, 24, 40), DR_OK, "one of as many");
+    assert_eq(dr_alloc_global_bytes() - took, 0, "takes nothing");
+    assert_eq(sized(a, 48, 24), DR_OK, "one of a few more");
+    assert_eq(load64(R_Mv + H265MV_ROOM), 120, "has twice the room");
+    assert_eq(load64(store + 8), 6, "but where it needs none");
+    assert_eq(sized(a, 64, 24), DR_OK, "one more");
+    assert_eq(load64(store + 8), 12, "or there");
+    assert_eq(sized(a, 640, 480), DR_OK, "one of many more");
+    assert_eq((load64(R_Mv + H265MV_ROOM) * 10000) + load64(store + 8), 192001200, "what it needs");
+    assert_eq(h265_mv_room(9000000, 10, 4096), 16777216, "but no more than the largest picture's");
+    assert_eq(h265_mv_room(8388608, 10, 4096), 16777216, "(twice that is it)");
+    store64(a + H265ACT_SPS + H265SPS_TMVP, 0);
+    store64(R_Dpb + H265DPB_CUR, 6);
+    assert_eq(sized(a, 640, 480), DR_OK, "where no picture is collocated");
+    assert_eq(load64(R_Mv + H265MV_STORES + (6 * 16) + 8), 0, "no motion is kept");
+    store64(a + H265ACT_SPS + H265SPS_TMVP, 1);
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, a, &n), 0, "every allocation failed is DR_ERR_OOM");
+    assert_eq(n, 3, "the record, the grids, the slot's store");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     dr_alloc_set_guard(1);
@@ -77,9 +323,10 @@ fn main(): i64 {
     DR_TR_ON = 0;
     run_init();
     assert_eq(run_moves(), 1, "the motion's record");
-    assert_eq(moves_all(), 103, "the streams of P and B slices");
-    assert_eq(T_Streams, 103, "each held to the port");
+    assert_eq(moves_all(), 115, "the streams of P and B slices");
+    assert_eq(T_Streams, 115, "each held to the port");
     kat_scaled(-3880571282579070778);
+    test_who();
     # all of them again, with no memory taken but what a stream's own sets and words want
     T_Quick = 1;
     moves_all();
@@ -87,6 +334,9 @@ fn main(): i64 {
     var before = load64(R_Mv + H265MV_ROOM);
     moves_all();
     assert_eq(load64(R_Mv + H265MV_ROOM), before, "the grids are as large as they were");
+    kat_far(63379534100364225);
+    test_alone();
+    test_growth();
     var size = 0;
     assert_eq(dr_alloc_guard_check(&size), 0, "nothing was written past a block");
     var failed = assert_summary();

@@ -1,11 +1,11 @@
 # drishti — the API
 
-This is drishti's public surface as of 0.10.2: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
+This is drishti's public surface as of 0.10.3: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1
 and H.264 and to encode them, and to decode H.265 as far as that goes. Every function named here is a plain Cyrius function in `dist/drishti.cyr`. The source
 comment on each one is the full contract, and this page points at it. The five loops below are compiled and run by
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
 
-H.265 is under way (0.10.x) and decodes [pictures of I slices](#decoding-h265-srch265_deccyr); VP8 and VP9 (0.11.x) read
+H.265 [decodes](#decoding-h265-srch265_deccyr) (0.10.x: hardening, speed and the audit are to come); VP8 and VP9 (0.11.x) read
 headers and decode no picture yet. What follows is shared by all families
 unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 [encoder](#encoding-av1-srcav1_enccyr), and [H.264's](#decoding-h264-srch264_deccyr) [two](#encoding-h264-srch264_enccyr).
@@ -436,9 +436,8 @@ openh264's encoder and 4% to 12% fewer than x264 at `medium`, at 46 times x264's
 
 ## Decoding H.265 (`src/h265_dec.cyr`)
 
-New at 0.10.2, and not done: **pictures of I slices alone** so far. At the first P or B slice the decoder stops with
-`DR_ERR_UNSUPPORTED` and the reason `not-yet`; they come with 0.10.3
-([the roadmap](development/roadmap.md)). It is used as H.264's is:
+Main and Main 10 whole since 0.10.3: every conformance stream of version 1 comes out to its published MD5. What is to come
+is hardening, speed and an audit ([the roadmap](development/roadmap.md)). It is used as H.264's is:
 
 ```cyrius
 var dec = h265_decoder_new();
@@ -466,13 +465,14 @@ while (last != 0) { consume(last); last = h265_decoder_output(dec); }
 | `h265_decoder_set_frame_size_limit(dec, samples)` | refuse a picture of more luma samples as coded, `DR_ERR_OVERSIZE`; 0, the default, for no limit but 16384 a side. A stream that asks for a picture buffer larger than any level's (855,638,016 luma samples, 2.57 GB) is refused so whatever the limit |
 | `h265_decoder_err(dec)`, `h265_decoder_refusal(dec)`, `h265_err_name(e)`, `h265_refusal_name(r)` | what stopped it, and for `DR_ERR_UNSUPPORTED` which feature |
 
-**What it decodes**: 4:2:0 of 8 to 10 bits with the tools of Main, Main Still Picture and Main 10 that an I slice has,
-tiles, wavefronts and dependent slice segments among them; of a stream with layers the base layer. **What it refuses**
-besides P and B slices, by name: `chroma-format`, `bit-depth` (above 10), `range-extension`, `screen-content`,
+**What it decodes**: 4:2:0 of 8 to 10 bits with the tools of Main, Main Still Picture and Main 10, tiles, wavefronts and
+dependent slice segments among them, and every temporal sub-layer; of a stream with layers the base layer. **What it
+refuses**, by name: `chroma-format`, `bit-depth` (above 10), `range-extension`, `screen-content`,
 `profile-space`. It goes by the tool, not by the profile. **A decode starts** at an IRAP picture (IDR, CRA or BLA); what
 comes before one is passed over without an error, and so are the leading pictures that refer to what was before it.
 **After an error** nothing more is decoded and nothing that waits comes out; what is ready does. It does not conceal: a
-picture whose slice segments did not all come is `H265_ERR_MISSING_CTB`, and one that is sent twice, or that has the
+picture whose slice segments did not all come is `H265_ERR_MISSING_CTB`, a P or B slice that refers to a picture that is
+not there `H265_ERR_MISSING_REF`, and one that is sent twice, or that has the
 order count of one still in the buffer, is `H265_ERR_BAD_SLICE`.
 
 ## Where the contracts live

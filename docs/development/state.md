@@ -2266,18 +2266,20 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h265_dpb.cyr` | `h265_` (`h265_dpb_*`) | the decoded picture buffer: as numbers (0.10.0) picture order count (8.3.1), the reference picture set and every mark (8.3.2), both reference picture lists (8.3.4), RASL and other pictures not decoded (8.1.3); since 0.10.2 the frames, pooled, and C.5.2's output order, cropped |
 | `src/h265_cabac.cyr` | `h265_` (`h265_cabac_*`) | CABAC (0.10.1): the context variables, their initialisation, storage and synchronization (9.3.2), and the arithmetic decoder, which reads ahead 16 to 47 bits; `H265_TRACE_BINS` has every bin traced |
 | `src/h265_residual.cyr` | `h265_` (`h265_residual*`) | residual_coding( ) (7.3.8.11; 0.10.1): a transform block's levels, as words of place and value, with sign data hiding |
-| `src/h265_cu.cyr` | `h265_` (`h265_sd_*`) | slice_segment_data( ) of I slices (7.3.8; 0.10.1), a CTU at a time, with tiles, wavefronts and dependent segments: SAO, coding units with their modes, I_PCM and QpY, transform units, as records |
+| `src/h265_cu.cyr` | `h265_` (`h265_sd_*`) | slice_segment_data( ) (7.3.8; 0.10.1, P and B slices 0.10.3), a CTU at a time, with tiles, wavefronts and dependent segments: SAO, coding units with their modes, I_PCM and QpY, transform units, as records |
+| `src/h265_mv.cyr` | `h265_` (`h265_mv_*`) | motion vectors and reference indices (8.5.3.2; 0.10.3): merge mode, vector prediction, the collocated picture, and the motion a picture keeps for the units, the filter and the pictures behind it |
+| `src/h265_inter.cyr` | `h265_` (`h265_mc_*`) | inter sample prediction (8.5.3.3; 0.10.3): 8 taps for luma, 4 for chroma, four samples at a time, rounding, averages and weights |
 | `src/h265_itx.cyr` | `h265_` (`h265_residual_add`, `h265_idct`, `h265_scaling_*`) | scaling factors (7.4.5), scaling and the inverse transforms of 4 to 32, the DST, transform skip and lossless blocks, added to the prediction (8.6.2 to 8.6.4, 8.6.7; 0.10.2) |
 | `src/h265_intra.cyr` | `h265_` (`h265_intra_*`) | intra sample prediction (8.4.4.2; 0.10.2): the neighbours with what is missing put in, their two filters, planar, DC and the 33 angles |
-| `src/h265_recon.cyr` | `h265_` (`h265_recon_*`) | a CTU's records made samples (8.4.4.1; 0.10.2): who is available, the chroma QPs, I_PCM, transform units; and what the filters want to know of it: bS, QpY, what is left alone, each slice's settings |
+| `src/h265_recon.cyr` | `h265_` (`h265_recon_*`) | a CTU's records made samples (8.4.4.1; 0.10.2, inter units 0.10.3): who is available, the chroma QPs, I_PCM, prediction and transform units; and what the filters want to know of it: bS 0 to 2, QpY, what is left alone, each slice's settings |
 | `src/h265_deblock.cyr` | `h265_` (`h265_db_*`, `h265_deblock`) | the deblocking filter of a whole picture (8.7.2; 0.10.2): luma's strong and weak filters, chroma's, over the borders of slices and tiles as they say |
 | `src/h265_sao.cyr` | `h265_` (`h265_sao*`) | the sample adaptive offset (8.7.3; 0.10.2), a row of CTBs at a time out of a copy of it: bands, and edges with the neighbours that do not count |
-| `src/h265_dec.cyr` | `h265_` (`h265_decoder_*`) | the streaming decoder (0.10.2): NAL units or a byte stream in, pictures out in output order; what it refuses and why; I slices today |
+| `src/h265_dec.cyr` | `h265_` (`h265_decoder_*`) | the streaming decoder (0.10.2): NAL units or a byte stream in, pictures out in output order; what it refuses and why |
 | `src/vpx_bool.cyr` | `vbool_` | RFC 6386 boolean coder, decoder + encoder; the end of buffer at VP9 9.2's BoolMaxBits |
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 86 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 88 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2287,12 +2289,13 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
   (`tests/h265/hevc_v1.tsv`, cached in the gitignored `build/h265-vectors/`), every parameter set, slice segment header
   and picture hash element by element against HM's trace (`hm`) and ffmpeg's (`ff`); every order count, reference mark
-  and list against `scripts/refs/h265_refs_ref.py`, and that against HM's log (`refs`); the data of every I slice, bin by
-  bin with their ranges and value by value, against HM's (`data`, 0.10.1), and those of 400 random streams (`random`:
-  `scripts/refs/h265_data_ref.py` writes them); every picture of I slices as constructed, deblocked and offset against
-  HM's (`pictures`, 0.10.2), and 400 random ones against HM's and `scripts/refs/h265_pic_ref.py`'s (`drawn`); every stream
-  through the streaming decoder, to its published MD5 or to "not-yet" (`decode`), and 400 random ones in another order
-  than they are shown in, to HM's file (`order`); and the 170 streams of the later versions (`tests/h265/beyond.tsv`),
+  and list against `scripts/refs/h265_refs_ref.py`, and that against HM's log (`refs`); the data of every slice, their
+  bins with the ranges and what they come to with every vector, against HM's by a sum a segment (`data`, 0.10.1; P and B
+  slices 0.10.3), and those of 400 random streams of I slices (`random`: `scripts/refs/h265_data_ref.py` writes them);
+  every picture as constructed, deblocked and offset against HM's (`pictures`, 0.10.2), and 400 random ones against HM's and
+  `scripts/refs/h265_pic_ref.py`'s (`drawn`); every stream through the streaming decoder, to its published MD5 (`decode`),
+  and 400 random ones in another order than they are shown in, to HM's file (`order`); 400 random streams of P and B
+  slices in all of these, against HM and `scripts/refs/h265_inter_ref.py` (`moves`, 0.10.3); and the 170 streams of the later versions (`tests/h265/beyond.tsv`),
   refused by the name ffmpeg's reading gives or read and decoded like the others (`scope`). It builds the driver twice,
   once with `-D H265_TRACE_BINS`: the values are those of the build without. About three minutes on 16 threads, once HM's
   readings are kept in `build/h265-hm/`. `H265_CONF_ONLY`, `_SECTIONS`, `_JOBS`. Exit 0 / 1 / 2.

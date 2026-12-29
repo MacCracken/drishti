@@ -108,7 +108,7 @@ SEEDS = 10   # random streams a case, of all but the last
 THINGS = 1469   # what the 400 have between them, as the port counts it (random_stream's Picture.seen): at least so much
 SHOWN = 863    # and what the 400 pictures of `drawn` have, as their port counts it (Decoded.shown)
 ORDERED = 67   # and what the 400 streams of `order` have (h265_out_ref's things)
-MOVED = 964   # and the 400 of `moves`, of what P and B slices alone have (h265_inter_ref.OWN)
+MOVED = 1089   # and the 400 of `moves`, of what P and B slices alone have (h265_inter_ref.OWN)
 TIMEOUT = 600   # seconds a program may take over one stream
 UNSUPPORTED = 7   # DR_ERR_UNSUPPORTED
 
