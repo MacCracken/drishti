@@ -14,12 +14,14 @@ Columns, tab-separated:
   member   the byte stream in it
   md5      of every output picture, in output order, cropped, Y Cb Cr, one byte a sample at 8 bits and two above
   bytes    the length of that output
+  layers   how many temporal sub-layers the pictures of its base layer are of (0.10.4)
 
 beyond: DIR holds a directory for each of the folders RExt (49 zips), SCC (15), MV-HEVC (9), SHVC (70) and 3D-HEVC (27)
 beside HEVC_v1. Columns: folder, name, sha256, member, and
   expect   why drishti refuses its slices, by the gate's rule (`refusal`) over ffmpeg's reading of its parameter sets, or
            HM's where ffmpeg does not read them (FF_NOT);
-           "decodes": every slice of the base layer is of the tools of Main and Main 10; "nothing": it has none"""
+           "decodes": every slice of the base layer is of the tools of Main and Main 10; "nothing": it has none
+  layers   as above"""
 import hashlib
 import importlib.util
 import os
@@ -34,6 +36,12 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 _sp = importlib.util.spec_from_file_location('h265_hm', os.path.join(ROOT, 'scripts', 'refs', 'h265_hm.py'))
 hm = importlib.util.module_from_spec(_sp)
 _sp.loader.exec_module(hm)
+
+def layers(stream):
+    """how many temporal sub-layers the slice segments of nuh_layer_id 0 in a byte stream are of"""
+    heads = [h for h in re.findall(b'\0\0\1(..)', stream, re.S) if (h[0] >> 1) & 63 < 32 and not (h[0] & 1 or h[1] >> 3)]
+    return len({h[1] & 7 for h in heads})
+
 
 def one(path):
     name = os.path.basename(path)[:-4]
@@ -56,7 +64,7 @@ def one(path):
                 h.update(b)
         if h.hexdigest() not in said:
             raise SystemExit('%s: HM gives %s, the zip says %s' % (name, h.hexdigest(), sorted(said)))
-        return '\t'.join([name, hashlib.sha256(data).hexdigest(), members[0], h.hexdigest(), str(os.path.getsize(yuv))])
+        return '\t'.join([name, hashlib.sha256(data).hexdigest(), members[0], h.hexdigest(), str(os.path.getsize(yuv)), str(layers(stream))])
 
 
 FOLDERS = {'RExt': 49, 'SCC': 15, 'MV-HEVC': 9, 'SHVC': 70, '3D-HEVC': 27}
@@ -72,17 +80,17 @@ def beyond_one(arg):
             raise SystemExit('%s: streams %s of %s' % (name, members, z.namelist()))
         stream = z.read(members[0])
         row = '\t'.join([folder, name, hashlib.sha256(data).hexdigest(), members[0], ''])
-        v = gate.Beyond(row)
+        v = gate.Beyond(row + '\t0')
         base = gate.judged(v, stream)
         if not any(gate.kind((u[0] >> 1) & 63) == 'slice' for u in gate.raw_units(base)):
-            return row + 'nothing'
+            return row + 'nothing\t0'
         known = gate.sets_hm(v, base) if gate.FF_NOT & {folder, name} else gate.sets_ff(base, os.path.join(d, 's.265'))
         if not known:
             raise SystemExit('%s: its parameter sets are not read' % name)
         why = list(dict.fromkeys(str(w) for _, w in gate.refusals(base, known)))
         if (len(why) > 1 and 'None' in why):
             raise SystemExit('%s: %s' % (name, why))
-        return row + ('decodes' if why == ['None'] else ' '.join(why))
+        return row + ('decodes' if why == ['None'] else ' '.join(why)) + '\t%d' % layers(stream)
 
 
 def beyond(top):
@@ -100,7 +108,7 @@ def beyond(top):
         rows = list(ex.map(beyond_one, zips))
     print("# tests/h265/beyond.tsv — the conformance streams of H.265's later versions, which scripts/conformance-h265.py")
     print('# holds to their refusal (section scope). Made by scripts/h265-manifest.py beyond, which says what each column is.')
-    print('# folder\tname\tsha256\tmember\texpect')
+    print('# folder\tname\tsha256\tmember\texpect\tlayers')
     print('\n'.join(rows))
 
 
@@ -117,7 +125,7 @@ def main():
         rows = list(ex.map(one, zips))
     print('# tests/h265/hevc_v1.tsv — the H.265 conformance streams (ITU-T H.265.1, version 1) scripts/conformance-h265.py')
     print('# gates. Made by scripts/h265-manifest.py, which says what each column is.')
-    print('# name\tsha256\tmember\tmd5\tbytes')
+    print('# name\tsha256\tmember\tmd5\tbytes\tlayers')
     print('\n'.join(rows))
 
 

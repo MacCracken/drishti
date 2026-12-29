@@ -65434,12 +65434,14 @@ enum H265DpbRec {
     H265DPB_READY    = 744;
     H265DPB_TAKEN    = 752;   # the H265Out the caller has, 0 for none; it stands before the first
     H265DPB_LARGEST  = 760;   # the luma samples of the largest picture begun
-    H265DPB_REORDER  = 768;   # of the sequence's highest sub-layer: sps_max_num_reorder_pics, SpsMaxLatencyPictures
-    # (-1:
-    H265DPB_WAIT     = 776;   # no limit), sps_max_dec_pic_buffering_minus1 + 1
-    H265DPB_ROOM     = 784;
-    H265DPB_PICS     = 792;   # H265DPB_SLOTS slots
-    H265DPB_SIZE     = 2016;
+    H265DPB_REORDER  = 768;   # of the highest sub-layer decoded: sps_max_num_reorder_pics,
+    H265DPB_WAIT     = 776;   # SpsMaxLatencyPictures (-1: no limit),
+    H265DPB_ROOM     = 784;   # sps_max_dec_pic_buffering_minus1 + 1
+    H265DPB_WANTED   = 792;   # the highest sub-layer the caller asks for (h265_dpb_set_highest), and HighestTid, the
+    # one
+    H265DPB_HIGHEST  = 800;   # that is in effect: of the sequence
+    H265DPB_PICS     = 808;   # H265DPB_SLOTS slots
+    H265DPB_SIZE     = 2032;
 }
 
 fn h265_dpb_new(): i64 {
@@ -65452,16 +65454,21 @@ fn h265_dpb_new(): i64 {
     store64(d + H265DPB_POOL, pool);
     store64(d + H265DPB_QUEUE, queue);
     store64(d + H265DPB_SPS, sps);
+    store64(d + H265DPB_WANTED, 6);
     h265_dpb_set_most(d, 0);
     h265_dpb_reset(d);
     return d;
 }
-# As one just made, but for its memory: no picture is held, and none the caller has is valid.
+# As one just made, but for its memory and the sub-layer that is asked for: no picture is held, and none the caller has
+# is valid.
 fn h265_dpb_reset(d): i64 {
     var pool = load64(d + H265DPB_POOL);
     var queue = load64(d + H265DPB_QUEUE);
     var sps = load64(d + H265DPB_SPS);
+    var wanted = load64(d + H265DPB_WANTED);
     dr_fill(d, 0, H265DPB_SIZE);
+    store64(d + H265DPB_WANTED, wanted);
+    store64(d + H265DPB_HIGHEST, wanted);
     store64(sps + H265SPS_BYTES, 0);   # (no SPS)
     store64(d + H265DPB_SPS, sps);
     store64(d + H265DPB_POOL, pool);
@@ -65476,9 +65483,24 @@ fn h265_dpb_set_most(d, samples): i64 {
     if (samples == 0) { samples = DR_FRAME_MAX_DIM * DR_FRAME_MAX_DIM; }
     return dr_frame_pool_set_most(load64(d + H265DPB_POOL), samples);
 }
-# 1 when the buffer the SPS at s asks for, of the highest sub-layer, holds no more samples than any level's may (A.4.2)
-fn h265_dpb_fits(s): i64 {
-    var held = load64(s + H265SPS_DPB_M1 + (load64(s + H265SPS_SUB_LAYERS_M1) * 8)) + 1;
+# HighestTid (8.1.1): of units whose TemporalId is above `tid`, 0..6, the caller wants none (clause 10 takes them out),
+# and the buffer is the smaller one that is said to do for the rest. It holds from the next sequence on, which is at
+# once where none has begun: within one the pictures that are there are not those the other choice would have left.
+fn h265_dpb_set_highest(d, tid): i64 {
+    store64(d + H265DPB_WANTED, tid);
+    if (load64(d + H265DPB_FRESH) != 0) { store64(d + H265DPB_HIGHEST, tid); }
+    return DR_OK;
+}
+# where in the three arrays of the SPS at s the numbers of the highest sub-layer decoded stand
+fn h265_dpb_top(d, s): i64 {
+    var top = load64(s + H265SPS_SUB_LAYERS_M1);
+    if (top > load64(d + H265DPB_HIGHEST)) { top = load64(d + H265DPB_HIGHEST); }
+    return top * 8;
+}
+# 1 when the buffer the SPS at s asks for, of the highest sub-layer decoded, holds no more samples than any level's may
+# (A.4.2)
+fn h265_dpb_fits(d, s): i64 {
+    var held = load64(s + H265SPS_DPB_M1 + h265_dpb_top(d, s)) + 1;
     return (load64(s + H265SPS_W) * load64(s + H265SPS_H) * held) <= H265DPB_MOST;
 }
 # 1 when the SPS at s says what the sequence's does, byte for byte: a sum of it could be met on purpose, and what a
@@ -65589,7 +65611,8 @@ fn h265_dpb_rps_side(d, poc, deltas, n, used, at): i64 {
 # DR_OK; H265_ERR_SPS_CHANGED: a picture within a sequence under another SPS than the sequence began with, by its
 # content; H265_ERR_BAD_SLICE: an order count past 32 bits, or one that a picture still here has (8.3.1), or more
 # pictures kept for reference than the SPS's buffer holds beside this one (C.4, 6): only a predicted set can ask for
-# them, 7.4.8 bounds the others, and h265_dpb_fits rests on it. The picture is then dropped.
+# them, 7.4.8 bounds the others, and h265_dpb_fits rests on it; DR_ERR_OVERSIZE: a sequence begins whose buffer is
+# larger than any level's (h265_dpb_fits). The picture is then dropped.
 fn h265_dpb_begin(d, a, sh): i64 {
     var t = load64(sh + H265SH_NAL_TYPE);
     var irap = h265_nal_is_irap(t);
@@ -65615,6 +65638,8 @@ fn h265_dpb_begin(d, a, sh): i64 {
     var poc = lsb;
     if ((irap != 0) && (no_rasl != 0)) {
         fresh = 1;
+        store64(d + H265DPB_HIGHEST, load64(d + H265DPB_WANTED));
+        if (h265_dpb_fits(d, a + H265ACT_SPS) == 0) { return DR_ERR_OVERSIZE; }
         dr_copy(load64(d + H265DPB_SPS), a + H265ACT_SPS, load64(a + H265ACT_SPS + H265SPS_BYTES));
         var i = 0;
         while (i < H265DPB_SLOTS) {
@@ -65642,7 +65667,7 @@ fn h265_dpb_begin(d, a, sh): i64 {
             k = k + 1;
         }
     }
-    var held = load64(a + H265ACT_SPS + H265SPS_DPB_M1 + (load64(a + H265ACT_SPS + H265SPS_SUB_LAYERS_M1) * 8));
+    var held = load64(a + H265ACT_SPS + H265SPS_DPB_M1 + h265_dpb_top(d, a + H265ACT_SPS));
     if (h265_dpb_rps(d, sh, poc, most - 1) > held) { return H265_ERR_BAD_SLICE; }
     if ((load64(sh + H265SH_TID) == 0) && (h265_nal_is_slnr(t) == 0) && (h265_nal_is_rasl(t) == 0)
       && (h265_nal_is_radl(t) == 0)) {
@@ -65788,7 +65813,7 @@ fn h265_dpb_make_room(d, a, sh, poc, fresh, no_prior): i64 {
         h265_dpb_flush(d);
     }
     var s = a + H265ACT_SPS;
-    var top = load64(s + H265SPS_SUB_LAYERS_M1) * 8;   # HighestTid: all sub-layers are decoded
+    var top = h265_dpb_top(d, s);
     var wait = load64(s + H265SPS_LATENCY_P1 + top);
     if (wait == 0) { wait = 0 - 1; } else { wait = load64(s + H265SPS_REORDER + top) + wait - 1; }   # (7-9)
     store64(d + H265DPB_REORDER, load64(s + H265SPS_REORDER + top));
@@ -70284,7 +70309,8 @@ fn h265_decoder_new(): i64 {
 }
 # Forget the stream and begin again, as a decoder just made, with the memory it has: after an error, or to go on
 # elsewhere in the stream, with its parameter sets first and then units from an IRAP picture on. The frame size limit
-# stays. A picture h265_decoder_output gave is no longer valid. DR_OK, or DR_ERR_BOUNDS without a decoder.
+# and the highest sub-layer stay. A picture h265_decoder_output gave is no longer valid. DR_OK, or DR_ERR_BOUNDS without
+# a decoder.
 fn h265_decoder_reset(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     store64(d + H265DEC_ERR, DR_OK);
@@ -70303,6 +70329,18 @@ fn h265_decoder_set_frame_size_limit(d, samples): i64 {
     if ((d == 0) || (samples < 0)) { return DR_ERR_BOUNDS; }
     store64(d + H265DEC_LIMIT, samples);
     return h265_dpb_set_most(load64(d + H265DEC_DPB), samples);
+}
+
+# Decode the temporal sub-layers 0..tid alone (HighestTid, 8.1.1), 6 for all of them, which is the default: units of a
+# higher TemporalId are passed over, and the pictures wait for output as the stream says they need to without those. How
+# many sub-layers a stream has is in its SPS, h265_sps_max_sub_layers_minus1( h265_decoder_sps( ) ) + 1; of one with
+# fewer all are decoded. It takes effect where the next sequence begins (at once before the first picture and behind a
+# flush), and a reset leaves it. The parameter sets of units passed over are not known: when tid is raised in mid-stream
+# the stream must send those of the higher sub-layers again. DR_ERR_BOUNDS for a tid outside 0..6, the old one as it
+# was.
+fn h265_decoder_set_highest_tid(d, tid): i64 {
+    if ((d == 0) || (tid < 0) || (tid > 6)) { return DR_ERR_BOUNDS; }
+    return h265_dpb_set_highest(load64(d + H265DEC_DPB), tid);
 }
 
 # The decoder's error, DR_OK for none. Without a decoder (h265_decoder_new gave 0) this and every call that returns a
@@ -70367,6 +70405,11 @@ fn h265_decoder_push(d, nal, len): i64 {
     var e = h265_nal_hdr_parse(nal, len, &type, &layer, &tid);
     if (e != DR_OK) { return h265_dec_fail(d, e); }
     if (layer != 0) { return DR_OK; }   # 7.4.2.2
+    # clause 10. (A parameter set that stands before the picture a raised HighestTid begins with is kept for it.)
+    var highest = load64(load64(d + H265DEC_DPB) + H265DPB_HIGHEST);
+    var wanted = load64(load64(d + H265DEC_DPB) + H265DPB_WANTED);
+    if ((type == H265_NAL_PPS_NUT) && (wanted > highest)) { highest = wanted; }
+    if (tid > highest) { return DR_OK; }
     var ends = (type == H265_NAL_EOS_NUT) || (type == H265_NAL_EOB_NUT) || (type == H265_NAL_AUD_NUT);
     var set = (type == H265_NAL_VPS_NUT) || (type == H265_NAL_SPS_NUT) || (type == H265_NAL_PPS_NUT);
     if ((ends == 0) && (set == 0) && (h265_nal_is_slice(type) == 0)) { return DR_OK; }
@@ -70449,7 +70492,6 @@ fn h265_dec_begin(d, a, sh): i64 {
     var s = a + H265ACT_SPS;
     var samples = load64(s + H265SPS_W) * load64(s + H265SPS_H);
     if ((most != 0) && (samples > most)) { return DR_ERR_OVERSIZE; }
-    if (h265_dpb_fits(s) == 0) { return DR_ERR_OVERSIZE; }
     var dpb = load64(d + H265DEC_DPB);
     var e = h265_dpb_begin(dpb, a, sh);
     if (e != DR_OK) { return e; }

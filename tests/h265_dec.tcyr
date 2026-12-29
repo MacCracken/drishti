@@ -104,6 +104,7 @@ fn kept(): i64 {   # the stream joins the others
     S_Len = 0;
     return 0;
 }
+var T_Lower = 0;    # how many streams were decoded without their upper sub-layers
 var R_All = 0;      # how many pictures the stream has as it is
 var R_N = 0;        # what by_units saw: how many pictures, behind which units and by what order counts, their samples,
 # and
@@ -203,6 +204,23 @@ fn kat_ended(pictures, when, what): i64 {
     T_Kept = T_Kept + R_N;
     renamed(H265_NAL_EOB_NUT, H265_NAL_EOS_NUT);
     return kept();
+}
+# the stream before once more (it is the last of all of them), when no sub-layer above `highest` is decoded
+fn kat_lower(highest, pictures, when, what): i64 {
+    if (T_Quick != 0) { return 0; }
+    assert_eq(h265_decoder_set_highest_tid(D, highest), DR_OK, "a sub-layer above which nothing is decoded");
+    by_units();
+    h265_decoder_flush(D);
+    taken(U_N);
+    if ((R_Bad != DR_OK) || (R_N != pictures) || (R_When != when)) { println_int((U_N * 10) + highest); }
+    assert_eq(R_Bad, DR_OK, "the stream without those above it");
+    assert_eq(R_N, pictures, "every picture of the others");
+    assert_eq(R_When, when, "each as soon as its own numbers say");
+    assert_eq(R_What, what, "the pictures they are");
+    h265_decoder_reset(D);
+    h265_decoder_set_highest_tid(D, 6);
+    T_Lower = T_Lower + 1;
+    return 0;
 }
 include "tests/h265/orders.cyr"
 
@@ -505,11 +523,22 @@ fn p_slice(bits): i64 {
     hb(1, 1);                       # alignment_bit_equal_to_one
     return dr_bw_bytes(H);
 }
-var F_First = 0;    # the first stream of orders.cyr that begins with an IDR picture, has an SPS of id 0 without
-# sub-layers (chroma_format) and a trailing picture behind the IDR picture: its parameter sets and that picture
+var F_First = 0;    # a stream that begins with an IDR picture and has a trailing picture behind it: its parameter
+# sets and that picture
 var F_Len = 0;
 var F_Bits = 0;
-fn first_idr(window): i64 {   # window: of a picture that is cropped, its SPS any
+fn first_idr(window): i64 {   # orders_plain; or, for window 1, the first of all the streams whose picture is cropped
+    if (window == 0) {
+        S_Buf = alloc(4096);
+        S_Len = 0;
+        assert_eq(orders_plain(), 5, "three sets, an IDR picture and another");
+        units();
+        F_First = 0;
+        F_Len = 3;
+        F_Pps = 0;
+        h265_decoder_reset(D);
+        return 0;
+    }
     S_Buf = S_All;
     S_Len = S_AllLen;
     units();
@@ -525,9 +554,7 @@ fn first_idr(window): i64 {   # window: of a picture that is cropped, its SPS an
             push(k + 2);
             push(k + 3);
             var s = h265_decoder_sps(D);
-            var cropped = (h265_sps_width(s) * h265_sps_height(s)) < 200;
-            var plain = (load64(s + H265SPS_ID) == 0) && (load64(s + H265SPS_SUB_LAYERS_M1) == 0);
-            if ((cropped == window) && ((plain | window) != 0)) { F_Len = 3; }
+            if ((h265_sps_width(s) * h265_sps_height(s)) < 200) { F_Len = 3; }
             F_First = k;
             F_Pps = load64(load64(D + H265DEC_ACT) + H265ACT_PPS + H265PPS_ID);
         }
@@ -548,6 +575,88 @@ fn drain(): i64 {
     var n = 0;
     while (h265_decoder_output(D) != 0) { n = n + 1; }
     return n;
+}
+
+# ---- the highest sub-layer to decode (8.1.1): where a choice takes effect ----
+fn pushes(k, n): i64 {   # the units k..n-1
+    var e = DR_OK;
+    while (k < n) {
+        if (e == DR_OK) { e = push(k); }
+        k = k + 1;
+    }
+    return e;
+}
+fn all_out(): i64 {   # how many pictures come out by the stream's end
+    assert_eq(h265_decoder_flush(D), DR_OK, "the stream's end");
+    return drain();
+}
+fn test_highest(): i64 {
+    S_Buf = alloc(4096);
+    S_Len = 0;
+    assert_eq(orders_layers(), 7, "three sets, and two pictures of two sequences each, the second of sub-layer 1");
+    units();
+    h265_decoder_reset(D);
+    var dpb = h265_decoder_dpb(D);
+    assert_eq(load64(dpb + H265DPB_HIGHEST), 6, "all of them, when nobody says");
+    pushes(0, 7);
+    assert_eq(h265_sps_max_sub_layers_minus1(h265_decoder_sps(D)), 1, "a stream of two sub-layers");
+    assert_eq(all_out(), 4, "all its pictures");
+    assert_eq(h265_decoder_set_highest_tid(D, 0 - 1), DR_ERR_BOUNDS, "none below 0");
+    assert_eq(h265_decoder_set_highest_tid(D, 7), DR_ERR_BOUNDS, "or above 6");
+    assert_eq(h265_decoder_set_highest_tid(0, 1), DR_ERR_BOUNDS, "or without a decoder");
+    assert_eq(load64(dpb + H265DPB_WANTED), 6, "and the old one stays");
+    h265_decoder_reset(D);
+    assert_eq(h265_decoder_set_highest_tid(D, 0), DR_OK, "the lowest alone");
+    assert_eq(pushes(0, 7), DR_OK, "from the first picture on");
+    assert_eq(all_out(), 2, "its pictures");
+    h265_decoder_reset(D);
+    pushes(0, 7);
+    assert_eq(all_out(), 2, "a reset leaves the choice");
+    h265_decoder_set_highest_tid(D, 6);
+    h265_decoder_reset(D);
+    pushes(0, 4);
+    h265_decoder_set_highest_tid(D, 0);
+    assert_eq(load64(dpb + H265DPB_ROOM), 3, "within a sequence");
+    pushes(4, 7);
+    assert_eq(load64(dpb + H265DPB_ROOM), 2, "a choice waits for the next");
+    assert_eq(all_out(), 3, "whose second picture alone is left out");
+    h265_decoder_reset(D);
+    pushes(0, 4);
+    h265_decoder_set_highest_tid(D, 1);
+    pushes(4, 7);
+    assert_eq(all_out(), 3, "and one that is raised, too: the first sequence's is");
+    assert_eq(load64(dpb + H265DPB_ROOM), 3, "with the buffer of both");
+    # behind a flush at once, for what follows begins a sequence
+    h265_decoder_set_highest_tid(D, 0);
+    assert_eq(load64(dpb + H265DPB_HIGHEST), 0, "at once behind the stream's end");
+    # a parameter set of sub-layer 1 is no unit of a stream without it
+    var pps = load64(U_At + 16);
+    store8(pps + 1, 2);
+    h265_decoder_reset(D);
+    assert_eq(pushes(0, 4), H265_ERR_MISSING_PS, "a PPS of sub-layer 1 is passed over");
+    store8(pps + 1, 1);
+    h265_decoder_reset(D);
+    pushes(0, 4);
+    h265_decoder_set_highest_tid(D, 1);
+    store8(pps + 1, 2);
+    h265_ps_store_clear(load64(D + H265DEC_STORE));   # (as if the stream before had other sets)
+    pushes(0, 3);
+    assert_eq(pushes(5, 7), DR_OK, "but behind a raise it is kept for the picture the choice begins with");
+    store8(pps + 1, 1);
+    # nor is a delimiter
+    h265_decoder_reset(D);
+    h265_decoder_set_highest_tid(D, 0);
+    pushes(0, 4);
+    var aud[8];   # bytes
+    store64(&aud, 0x500246);
+    assert_eq(h265_decoder_push(D, &aud, 3), DR_OK, "a delimiter of sub-layer 1");
+    assert_eq(load64(D + H265DEC_ON), 1, "ends no picture");
+    store64(&aud, 0x500146);
+    assert_eq(h265_decoder_push(D, &aud, 3), DR_OK, "one of sub-layer 0");
+    assert_eq(load64(D + H265DEC_ON), 0, "does");
+    h265_decoder_set_highest_tid(D, 6);
+    h265_decoder_reset(D);
+    return 0;
 }
 
 fn test_refusals(): i64 {
@@ -604,7 +713,10 @@ fn test_refusals(): i64 {
     assert_eq(orders_second(), 7, "three sets and two pictures of two slices");
     units();
     by_units();
-    assert_neq(R_Bad, DR_OK, "a P slice whose data are none, behind an I slice of its picture");
+    assert_eq(R_Bad, DR_OK, "a P slice behind an I slice of its picture");
+    h265_decoder_flush(D);
+    taken(7);
+    assert_eq(R_N, 2, "and both pictures come out");
     h265_decoder_reset(D);
     k = 0;
     while (k < 6) { push(k); k = k + 1; }
@@ -621,15 +733,19 @@ fn test_refusals(): i64 {
     store64(s + H265SPS_H, 8192);
     store64(s + H265SPS_SUB_LAYERS_M1, 1);
     store64(s + H265SPS_DPB_M1 + 8, 11);
-    assert_eq(h265_dpb_fits(s), 1, "12 of them");
+    var dpb = h265_decoder_dpb(D);
+    assert_eq(h265_dpb_fits(dpb, s), 1, "12 of them");
     store64(s + H265SPS_DPB_M1 + 8, 12);
-    assert_eq(h265_dpb_fits(s), 0, "13, of the highest sub-layer");
+    assert_eq(h265_dpb_fits(dpb, s), 0, "13, of the highest sub-layer");
+    h265_decoder_set_highest_tid(D, 0);
+    assert_eq(h265_dpb_fits(dpb, s), 1, "but not when only the lowest is decoded");
+    h265_decoder_set_highest_tid(D, 6);
     store64(s + H265SPS_W, 855638016);
     store64(s + H265SPS_H, 1);
     store64(s + H265SPS_DPB_M1 + 8, 0);
-    assert_eq(h265_dpb_fits(s), 1, "all there may be");
+    assert_eq(h265_dpb_fits(dpb, s), 1, "all there may be");
     store64(s + H265SPS_W, 855638017);
-    assert_eq(h265_dpb_fits(s), 0, "and one more");
+    assert_eq(h265_dpb_fits(dpb, s), 0, "and one more");
     h265_decoder_reset(D);
     push(F_First);
     push(F_First + 1);
@@ -1014,8 +1130,9 @@ fn main(): i64 {
     U_Len = alloc(65536);
     D = h265_decoder_new();
     assert_neq(D, 0, "a decoder");
-    assert_eq(orders_all(), 57, "the streams in another order");
+    assert_eq(orders_all(), 70, "the streams in another order");
     assert_gt(T_Left, 60, "(pictures that waited when an error came)");
+    assert_eq(T_Lower, 44, "with fewer sub-layers as well");
     assert_gt(T_Kept, 10, "(pictures that an end of bitstream saves from being dropped)");
     assert_eq(pictures_all(), 144, "the streams of a picture");
     assert_eq(moves_all(), 111, "the streams of P and B slices");
@@ -1023,6 +1140,7 @@ fn main(): i64 {
     test_joined();
     test_oom();
     test_forged_sps();
+    test_highest();
     first_idr(0);
     test_refusals();
     test_units();

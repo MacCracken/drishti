@@ -37,9 +37,12 @@ SECTIONS:
            counts them as well.
   decode   every stream through the streaming decoder (0.10.2; src/h265_dec.cyr, programs/h265-decode.cyr): it comes out
            whole, to the published MD5 of all its pictures in output order.
+  layers   every stream whose pictures are of several temporal sub-layers, the later versions' base layers among them, decoded up
+           to each but its highest (0.10.4; h265_decoder_set_highest_tid): what comes out is HM's file for the same choice, and
+           fewer pictures than of the whole.
   order    400 random streams of small pictures of I slices, twenty a case, most of which are decoded in another order than
            they are shown in (scripts/refs/h265_out_ref.py): what the streaming decoder puts out is HM's file, picture for
-           picture. One case more counts them.
+           picture, and so for each lower choice of the highest sub-layer. One case more counts them.
   moves    400 random streams of small pictures of I, P and B slices (0.10.3), twenty a case, by a port of the standard's
            inter prediction (scripts/refs/h265_inter_ref.py): data, pictures and the streaming decoder's file as above, to
            HM's and to the port's: with long-term pictures, lists changed and to 15 entries, weights, vectors to the ends of
@@ -52,7 +55,7 @@ SECTIONS:
            "nothing" (no picture in the base layer) that none was found.
 What is compared: every VPS, SPS and PPS, every slice segment's header and data, every picture hash, whole.
 
-A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random and drawn 41, order and moves 21, scope 170, each ends MATCHED, REGRESSED or
+A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random and drawn 41, layers 42, order and moves 21, scope 170, each ends MATCHED, REGRESSED or
 SKIPPED, and one that could not be judged is REGRESSED. Nothing is scored from an earlier run's files but HM's header
 elements, log, pictures' hashes and sums of the slice data's words, kept under build/h265-hm by the sum of the stream and of the HM that
 read it.
@@ -62,7 +65,7 @@ skipped (no network for a zip, no HM, no ffmpeg, no text of the standard for the
 
 ENVIRONMENT:
   H265_CONF_ONLY      a regex: run only the streams whose name matches
-  H265_CONF_SECTIONS  comma list of hm,ff,refs,data,random,pictures,drawn,decode,order,moves,scope (default all)
+  H265_CONF_SECTIONS  comma list of hm,ff,refs,data,random,pictures,drawn,decode,layers,order,moves,scope (default all)
   H265_CONF_JOBS      parallel cases (default: the CPU count)
   H265_CONF_VECTORS   where the zips are cached, a directory for each folder (default build/h265-vectors)
   H265_CONF_KEEP=1    keep the work directories (build/h265-conformance/)
@@ -105,11 +108,11 @@ MANIFEST = os.path.join(ROOT, 'tests', 'h265', 'hevc_v1.tsv')
 BEYOND = os.path.join(ROOT, 'tests', 'h265', 'beyond.tsv')
 URL = 'https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/%s/%s.zip'
 CASES = {'hm': 147, 'ff': 147, 'refs': 147, 'data': 147, 'random': 41, 'pictures': 147, 'drawn': 41, 'decode': 147,
-         'order': 21, 'moves': 21, 'scope': 170}
+         'layers': 42, 'order': 21, 'moves': 21, 'scope': 170}
 SEEDS = 10   # random streams a case, of all but the last
 THINGS = 1469   # what the 400 have between them, as the port counts it (random_stream's Picture.seen), no more and no less
 SHOWN = 863    # and what the 400 pictures of `drawn` have, as their port counts it (Decoded.shown)
-ORDERED = 67   # and what the 400 streams of `order` have (h265_out_ref's things)
+ORDERED = 87   # and what the 400 streams of `order` have (h265_out_ref's things)
 MOVED = 1097   # and the 400 of `moves`, of what P and B slices alone have (h265_inter_ref.OWN)
 TIMEOUT = 600   # seconds a program may take over one stream
 UNSUPPORTED = 7   # DR_ERR_UNSUPPORTED
@@ -156,8 +159,8 @@ class Vector:
     folder, size = 'HEVC_v1', 0
 
     def __init__(self, line):
-        self.name, self.sha256, self.member, self.md5, size = line.rstrip('\n').split('\t')
-        self.size = int(size)
+        self.name, self.sha256, self.member, self.md5, size, layers = line.rstrip('\n').split('\t')
+        self.size, self.layers = int(size), int(layers)
 
     def stream(self):
         """(the byte stream, None) or (None, why not)"""
@@ -176,7 +179,15 @@ class Beyond(Vector):
     slices are refused for, in a row"""
 
     def __init__(self, line):
-        self.folder, self.name, self.sha256, self.member, self.expect = line.rstrip('\n').split('\t')
+        self.folder, self.name, self.sha256, self.member, self.expect, layers = line.rstrip('\n').split('\t')
+        self.layers = int(layers)
+
+
+class Lower:
+    """a stream decoded up to a temporal sub-layer below its highest"""
+
+    def __init__(self, v, highest):
+        self.of, self.highest, self.name, self.folder, self.size = v, highest, '%s-t%d' % (v.name, highest), v.folder, v.size
 
 
 def manifest(path=MANIFEST, row=Vector):
@@ -327,11 +338,15 @@ def refs_case(v, stream, mine, theirs):
     return None, n + len(log)
 
 
-def driven(prog, stream, wd):
+def driven(prog, stream, wd, highest=None):
     """what a driver says of the stream (what it printed, its exit), in the case's directory wd, whose build/h265-input.265 is the
-    stream. ffmpeg and HM may read that file behind it: a driver that changes it would have them judge something else."""
+    stream. ffmpeg and HM may read that file behind it: a driver that changes it would have them judge something else. highest:
+    the highest temporal sub-layer it is asked for, where it is asked"""
     path = os.path.join(wd, 'build', 'h265-input.265')
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if highest is not None:
+        with open(os.path.join(wd, 'build', 'h265-highest'), 'w') as f:
+            f.write('%d' % highest)
     with open(path, 'wb') as f:
         f.write(stream)
     r = subprocess.run([prog], cwd=wd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
@@ -477,10 +492,10 @@ def pictures_case(stream, judged_, wd):
     return None, hm
 
 
-def decoded(stream, wd):
+def decoded(stream, wd, highest=None):
     """(how many pictures the streaming decoder puts out, their file's MD5, its error, the reason's name, None) or (None, .., why not)"""
     shutil.rmtree(wd, ignore_errors=True)
-    r = driven(PROG_DECODE, stream, wd)
+    r = driven(PROG_DECODE, stream, wd, highest)
     said = r.stdout.strip().split('\n')[-1]
     m = re.match(r'SUMMARY pictures=(\d+) error=(\d+) refusal=(\S+)$', said)
     if r.returncode != 0 or m is None:
@@ -492,14 +507,14 @@ def decoded(stream, wd):
     return int(m.group(1)), md5.hexdigest(), int(m.group(2)), m.group(3), None
 
 
-def hm_file(stream, wd):
+def hm_file(stream, wd, highest=-1):
     """(the MD5 of the file of pictures HM writes, None) or (None, why not)"""
     if not os.path.exists(HM_PLAIN):
         return None, 'skip: no HM (scripts/refs/h265_hm.py build)'
     path = os.path.join(wd, 'build', 'judged')
     with open(path + '.265', 'wb') as f:
         f.write(stream)
-    r = subprocess.run([HM_PLAIN, '-b', path + '.265', '-d', '0', '-o', path + '.yuv'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    r = subprocess.run([HM_PLAIN, '-b', path + '.265', '-d', '0', '-o', path + '.yuv', '-t', str(highest)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        stdin=subprocess.DEVNULL, timeout=TIMEOUT)
     if r.returncode != 0 or not os.path.exists(path + '.yuv'):
         return None, 'HM stopped with exit %d' % r.returncode
@@ -508,6 +523,30 @@ def hm_file(stream, wd):
         for part in iter(lambda: f.read(1 << 20), b''):
             md5.update(part)
     return md5.hexdigest(), None
+
+
+def layers_case(v):
+    stream, why = v.of.stream()
+    if stream is None:
+        return ('layers', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+    tids = {(u[1] & 7) - 1 for u in raw_units(stream) if (u[0] >> 1) & 63 < 32 and not layer(u)}
+    if len(tids) != v.of.layers or v.highest >= max(tids):
+        return ('layers', v.name, 'REGRESSED', 'cannot judge: pictures of the sub-layers %s, the table has %d' % (sorted(tids), v.of.layers))
+    wd = os.path.join(WORK, 'layers-' + v.name)
+    n, md5, error, refusal, why = decoded(stream, wd, v.highest)
+    if why is None and (error, refusal) != (0, 'none'):
+        why = 'error %d, refusal %s, behind %d pictures' % (error, refusal, n)
+    if why is None:
+        theirs, why = hm_file(judged(v.of, stream), wd, v.highest)
+        if why is None and (md5 != theirs or not n):
+            why = 'other pictures than HM writes of it'
+    if why is None:   # (and they are fewer: a decoder and a judge that both pass the choice over would agree as well)
+        whole, _, _, _, why = decoded(stream, wd)
+        if why is None and whole <= n:
+            why = '%d pictures, and as many of all its sub-layers' % n
+    if why is not None:
+        return ('layers', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
+    return done('layers', v, '%d pictures of %d' % (n, whole))
 
 
 def decode_case(v, stream):
@@ -543,18 +582,20 @@ def order_case(v):
             had |= r[5]
         return varied('order', v, sums, had, most, ORDERED)
     for seed in v.seeds:
-        stream = b''.join(b'\0\0\0\1' + u for u in ref.drawn(seed, tables)[0])
+        r = ref.drawn(seed, tables)
+        stream = b''.join(b'\0\0\0\1' + u for u in r[0])
         wd = os.path.join(WORK, 'order-' + v.name)
-        k, md5, error, refusal, why = decoded(stream, wd)
-        if why is None and error:
-            why = 'error %d, refusal %s' % (error, refusal)
-        if why is None:
-            theirs, why = hm_file(stream, wd)
-            if why is None and (theirs != md5 or not k):
-                why = 'other pictures than HM writes, or in another order'
-        if why is not None:
-            return ('order', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', 'seed %d: %s' % (seed, why))
-        n += k
+        for highest in [None] + list(range(len(r[7]))):   # (r[7]: what the port says of each sub-layer below the highest)
+            k, md5, error, refusal, why = decoded(stream, wd, highest)
+            if why is None and error:
+                why = 'error %d, refusal %s' % (error, refusal)
+            if why is None:
+                theirs, why = hm_file(stream, wd, -1 if highest is None else highest)
+                if why is None and (theirs != md5 or not k):
+                    why = 'other pictures than HM writes, or in another order'
+            if why is not None:
+                return ('order', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', 'seed %d, highest sub-layer %s: %s' % (seed, highest, why))
+            n += k
     return done('order', v, '20 streams, %d pictures' % n)
 
 
@@ -839,6 +880,8 @@ def case(v, sec):
         return order_case(v)
     if sec == 'moves':
         return moves_case(v)
+    if sec == 'layers':
+        return layers_case(v)
     stream, why = v.stream()
     if stream is None:
         return (sec, v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
@@ -1171,7 +1214,8 @@ def main():
     vectors.sort(key=lambda v: -v.size)   # the longest first: the last to end is then a short one
     beyond = [v for v in manifest(BEYOND, Beyond) if re.search(only, v.name)]
     drawn = [v for v in randoms(Seeds, 'random') if re.search(only, v.name)]
-    of = {'scope': beyond, 'random': drawn, 'drawn': drawn,
+    lower = [Lower(v, t) for v in vectors + [b for b in beyond if b.expect == 'decodes'] for t in range(v.layers - 1)]
+    of = {'layers': lower, 'scope': beyond, 'random': drawn, 'drawn': drawn,
           'order': [v for v in randoms(Orders, 'order') if re.search(only, v.name)],
           'moves': [v for v in randoms(Moves, 'moves') if re.search(only, v.name)]}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of.get(s, vectors)]

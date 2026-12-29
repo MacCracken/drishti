@@ -76,7 +76,8 @@ fn h265_decoder_new(): i64 {
 }
 # Forget the stream and begin again, as a decoder just made, with the memory it has: after an error, or to go on
 # elsewhere in the stream, with its parameter sets first and then units from an IRAP picture on. The frame size limit
-# stays. A picture h265_decoder_output gave is no longer valid. DR_OK, or DR_ERR_BOUNDS without a decoder.
+# and the highest sub-layer stay. A picture h265_decoder_output gave is no longer valid. DR_OK, or DR_ERR_BOUNDS without
+# a decoder.
 fn h265_decoder_reset(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     store64(d + H265DEC_ERR, DR_OK);
@@ -95,6 +96,18 @@ fn h265_decoder_set_frame_size_limit(d, samples): i64 {
     if ((d == 0) || (samples < 0)) { return DR_ERR_BOUNDS; }
     store64(d + H265DEC_LIMIT, samples);
     return h265_dpb_set_most(load64(d + H265DEC_DPB), samples);
+}
+
+# Decode the temporal sub-layers 0..tid alone (HighestTid, 8.1.1), 6 for all of them, which is the default: units of a
+# higher TemporalId are passed over, and the pictures wait for output as the stream says they need to without those. How
+# many sub-layers a stream has is in its SPS, h265_sps_max_sub_layers_minus1( h265_decoder_sps( ) ) + 1; of one with
+# fewer all are decoded. It takes effect where the next sequence begins (at once before the first picture and behind a
+# flush), and a reset leaves it. The parameter sets of units passed over are not known: when tid is raised in mid-stream
+# the stream must send those of the higher sub-layers again. DR_ERR_BOUNDS for a tid outside 0..6, the old one as it
+# was.
+fn h265_decoder_set_highest_tid(d, tid): i64 {
+    if ((d == 0) || (tid < 0) || (tid > 6)) { return DR_ERR_BOUNDS; }
+    return h265_dpb_set_highest(load64(d + H265DEC_DPB), tid);
 }
 
 # The decoder's error, DR_OK for none. Without a decoder (h265_decoder_new gave 0) this and every call that returns a
@@ -159,6 +172,11 @@ fn h265_decoder_push(d, nal, len): i64 {
     var e = h265_nal_hdr_parse(nal, len, &type, &layer, &tid);
     if (e != DR_OK) { return h265_dec_fail(d, e); }
     if (layer != 0) { return DR_OK; }   # 7.4.2.2
+    # clause 10. (A parameter set that stands before the picture a raised HighestTid begins with is kept for it.)
+    var highest = load64(load64(d + H265DEC_DPB) + H265DPB_HIGHEST);
+    var wanted = load64(load64(d + H265DEC_DPB) + H265DPB_WANTED);
+    if ((type == H265_NAL_PPS_NUT) && (wanted > highest)) { highest = wanted; }
+    if (tid > highest) { return DR_OK; }
     var ends = (type == H265_NAL_EOS_NUT) || (type == H265_NAL_EOB_NUT) || (type == H265_NAL_AUD_NUT);
     var set = (type == H265_NAL_VPS_NUT) || (type == H265_NAL_SPS_NUT) || (type == H265_NAL_PPS_NUT);
     if ((ends == 0) && (set == 0) && (h265_nal_is_slice(type) == 0)) { return DR_OK; }
@@ -241,7 +259,6 @@ fn h265_dec_begin(d, a, sh): i64 {
     var s = a + H265ACT_SPS;
     var samples = load64(s + H265SPS_W) * load64(s + H265SPS_H);
     if ((most != 0) && (samples > most)) { return DR_ERR_OVERSIZE; }
-    if (h265_dpb_fits(s) == 0) { return DR_ERR_OVERSIZE; }
     var dpb = load64(d + H265DEC_DPB);
     var e = h265_dpb_begin(dpb, a, sh);
     if (e != DR_OK) { return e; }

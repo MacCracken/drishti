@@ -602,7 +602,7 @@ def judged_h265(at, hm=None, ff=None, mine=None, code=None):
     """the verdicts of conformance-h265.py's sections hm and ff on that stream, some reading of it changed"""
     g = load('conformance-h265.py')
     g.WORK = at
-    v = g.Vector('v\t0\tv.bit\t0\t9')
+    v = g.Vector('v\t0\tv.bit\t0\t9\t1')
     v.stream = lambda: (b'\0\0\1\x42\1x\0\0\1\x26\1x', None)
     whole = [list(SPS265), list(SLICE265)]
 
@@ -679,7 +679,7 @@ def gate_h265_scope(at):
 
     def told(expect_, chroma=2, said='chroma-format', error=7, out=(0, '', 7, 'chroma-format', None)):
         g.decoded = lambda stream, wd: out
-        v = g.Beyond('RExt\tv\t0\tv.bit\t%s' % expect_)
+        v = g.Beyond('RExt\tv\t0\tv.bit\t%s\t1' % expect_)
         v.stream = lambda: (stream, None)
         sps = unit([(0, 'sps_seq_parameter_set_id', 0), (0, 'chroma_format_idc', chroma)])
         known = dict(zip(g.raw_units(stream), (sps, unit([(0, 'pps_seq_parameter_set_id', 0)]))))
@@ -696,7 +696,7 @@ def gate_h265_scope(at):
     expect(told('screen-content') == 'REGRESSED', 'a table of another reason passes')
     expect(told('nothing') == 'REGRESSED', 'a table that says there is nothing passes')
     g.sets_ff = lambda stream, path: None
-    v = g.Beyond('RExt\tv\t0\tv.bit\tchroma-format')
+    v = g.Beyond('RExt\tv\t0\tv.bit\tchroma-format\t1')
     v.stream = lambda: (stream, None)
     expect(g.scope_case(v)[2] == 'SKIPPED', 'without ffmpeg')
     off = unit([(0, 'chroma_format_idc', 1), (0, 'sps_scc_extension_flag', 1), (0, 'palette_mode_enabled_flag', 0)])
@@ -711,7 +711,7 @@ def gate_h265_data(at):
     ref = g.load('h265_data_ref', 'scripts', 'refs', 'h265_data_ref.py')
     g.WORK, g.HM_KEPT, g.HM = at, os.path.join(at, 'kept'), os.path.join(at, 'hm')
     g.PROG, g.PROG_BINS = os.path.join(at, 'values'), os.path.join(at, 'bins')
-    v = g.Vector('v\t0\tv.bit\t0\t9')
+    v = g.Vector('v\t0\tv.bit\t0\t9\t1')
     v.stream = lambda: (b'x', None)
     good = [(-1, 0, ref.I, [2 << 28, 7], [5, 6]), (-1, 4, ref.P, [1], []), (0, 0, ref.B, [9], [8])]
 
@@ -793,7 +793,7 @@ def gate_h265_driver(at):
     with zipfile.ZipFile(zipped, 'w') as z:
         z.writestr('v.bit', b'\0\0\1\x26\1x')
     with open(zipped, 'rb') as f:
-        t.write('tests/h265/hevc_v1.tsv', 'v\t%s\tv.bit\t0\t9\n' % hashlib.sha256(f.read()).hexdigest())
+        t.write('tests/h265/hevc_v1.tsv', 'v\t%s\tv.bit\t0\t9\t1\n' % hashlib.sha256(f.read()).hexdigest())
     t.write('tests/h265/beyond.tsv', '')
     for name, text in (('bins', '0 0 2 1:0a\n'), ('values', '0 0 2 1:0b\n'), ('both', '0 0 2 1:0a 1:0b\n')):
         t.write(name, text)
@@ -818,7 +818,7 @@ def gate_h265_driver(at):
         t.red(says, *gate, env=env)
     # a stream of a later version that decodes is held to all that one of the first is
     g, asked = load('conformance-h265.py'), []
-    v = g.Beyond('RExt\tv\t0\tv.bit\tdecodes')
+    v = g.Beyond('RExt\tv\t0\tv.bit\tdecodes\t1')
     whole, g.case = g.case, lambda v, sec: asked.append(sec) or (sec, v.name, 'MATCHED', '')
     g.done = lambda *a: (a[0], a[1].name, 'MATCHED', a[2])
     v.stream = lambda: (b'x', None)
@@ -845,7 +845,7 @@ def gate_h265_pictures(at):
     out = {'decoded': (1, 'm', 0, 'none', None), 'hm': ('m', None)}   # the streaming decoder's file, and HM's
     g.decoded, g.hm_file = lambda stream, wd: out['decoded'], lambda stream, wd: out['hm']
     open(g.HM, 'w').close()
-    v = g.Vector('v\t0\tv.bit\t0\t9')
+    v = g.Vector('v\t0\tv.bit\t0\t9\t1')
     v.stream = lambda: (b'x', None)
     good = [(poc, poc // 4, state, ['%dy%d' % (poc, state), 'u', 'v']) for poc in (0, 4) for state in range(3)]
 
@@ -934,7 +934,7 @@ def gate_h265_decode(at):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)
             os.chmod(name, 0o755)
-        v = g.Orders(0) if sec == 'order' else g.Vector('v\t0\tv.bit\t%s\t9' % md5)
+        v = g.Orders(0) if sec == 'order' else g.Vector('v\t0\tv.bit\t%s\t9\t1' % md5)
         v.stream = lambda: (b'x', None)
         return g.case(v, sec)[2:]
     expect(told() == ('MATCHED', '3 pictures, the published MD5'), 'the sound reading: %s' % (told(),))
@@ -946,20 +946,56 @@ def gate_h265_decode(at):
         got = told(**args)
         expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
     spec, tables, drawn = ref.data.SPEC, ref.pics.Tables, ref.drawn
-    ref.data.SPEC, ref.pics.Tables, ref.drawn = __file__, lambda: None, lambda seed, tables: ([b'x'],)
+    ref.data.SPEC, ref.pics.Tables, ref.drawn = __file__, lambda: None, lambda seed, tables: ([b'x'], [], {}, 0, (0, 0), set(), [], [[]] * (seed % 2))
     try:
-        expect(told(sec='order') == ('MATCHED', '20 streams, 60 pictures'), 'random orders: %s' % (told(sec='order'),))
-        for what, args in (('another order', dict(hm='erutcip')), ('an error', dict(error=57)), ('an HM that dies', dict(hm_code=1))):
+        expect(told(sec='order') == ('MATCHED', '20 streams, 90 pictures'), 'random orders: %s' % (told(sec='order'),))
+        lower = 'pictures$([ -e build/h265-highest ] && cat build/h265-highest)', 'pictures$([ $8 -ge 0 ] && echo $8)'
+        expect(told(sec='order', says=lower[0], hm=lower[1])[0] == 'MATCHED', 'other pictures of a lower sub-layer, and HM has them')
+        for what, args in (('a lower sub-layer that drishti ignores', dict(hm=lower[1])), ('one that HM would', dict(says=lower[0])),
+                           ('another order', dict(hm='erutcip')), ('an error', dict(error=57)), ('an HM that dies', dict(hm_code=1))):
             expect(told(sec='order', **args)[0] == 'REGRESSED', what)
         # and they are 400 of their own, with all they had
         g.ORDERED = 5
         for what, make, had, verdict in (('400 streams', lambda seed: seed, lambda seed: {seed % 5}, 'MATCHED'),
                                          ('one stream 400 times', lambda seed: 7, lambda seed: {seed % 5}, 'REGRESSED'),
                                          ('streams that lack something', lambda seed: seed, lambda seed: {seed % 4}, 'REGRESSED')):
-            ref.drawn = lambda seed, tables: ([b'%d' % make(seed)], [], {}, 0, (0, 0), had(seed))
+            ref.drawn = lambda seed, tables: ([b'%d' % make(seed)], [], {}, 0, (0, 0), had(seed), [], [])
             expect(g.order_case(g.randoms(g.Orders, 'order')[0])[2] == verdict, what)
     finally:
         ref.data.SPEC, ref.pics.Tables, ref.drawn = spec, tables, drawn
+
+
+@case
+def gate_h265_layers(at):
+    """conformance-h265.py: a stream decoded up to a sub-layer below its highest matches when the file is HM's for the same choice
+    and has fewer pictures than the whole: not when drishti passes the choice over, or both do, or the table is wrong. The
+    table's streams give the section its cases."""
+    g = load('conformance-h265.py')
+    g.WORK, g.PROG_DECODE, g.HM_PLAIN = at, os.path.join(at, 'driver'), os.path.join(at, 'hm')
+    unit = lambda t, tid: b'\0\0\1' + bytes([t << 1, tid + 1, 0x80])
+
+    def told(asks='[ -e build/h265-highest ] && t=$(cat build/h265-highest)', hm='t=$8', error=0, layers=3, highest=1, tids=(0, 2, 1), code=0):
+        for name, body in ((g.PROG_DECODE, 't=2\n%s\nprintf %%s$t p > build/h265-out.yuv\necho SUMMARY pictures=$((t+1)) error=%d refusal=none' % (asks, error)),
+                           (g.HM_PLAIN, 't=2\n%s\nprintf %%s$t p > "$6"\nexit %d' % (hm, code))):
+            with open(name, 'w') as f:
+                f.write('#!/bin/sh\n%s\n' % body)
+            os.chmod(name, 0o755)
+        v = g.Lower(g.Vector('v\t0\tv.bit\t0\t9\t%d' % layers), highest)
+        v.of.stream = lambda: (unit(33, 0) + b''.join(unit(1, t) for t in tids), None)
+        return g.case(v, 'layers')[2:]
+    expect(told() == ('MATCHED', '2 pictures of 3'), 'the sound reading: %s' % (told(),))
+    expect(told(highest=0) == ('MATCHED', '1 pictures of 3'), 'the lowest')
+    for what, args, says in (
+            ('drishti passes it over', dict(asks=':'), 'other pictures than HM'),
+            ('both do', dict(asks=':', hm=':'), 'as many of all'),
+            ('an error', dict(error=57), 'error 57'),
+            ('an HM that dies', dict(code=1), 'HM stopped'),
+            ('fewer sub-layers than the table has', dict(tids=(0, 1)), 'cannot judge'),
+            ('the highest itself', dict(highest=2), 'cannot judge')):
+        got = told(**args)
+        expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
+    n = sum(v.layers - 1 for v in g.manifest() + [b for b in g.manifest(g.BEYOND, g.Beyond) if b.expect == 'decodes'])
+    expect(n == g.CASES['layers'] == 42, 'the tables have %d lower choices' % n)
 
 
 @case

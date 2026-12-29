@@ -2,7 +2,8 @@
 """The output order of H.265's decoded picture buffer, spec-literal (ITU-T H.265 (V11) (01/2026): C.5.2.2 to C.5.2.4, with
 8.3.1 and 8.3.2 as scripts/refs/h265_refs_ref.py has them), for drishti's known answers (0.10.2): over streams of small
 pictures of I slices, decoded in another order than they are shown in, of several sequences, some of whose pictures are
-kept for reference, are not for output (pic_output_flag), or go unseen (no_output_of_prior_pics_flag). Nothing comes from
+kept for reference, are not for output (pic_output_flag), or go unseen (no_output_of_prior_pics_flag); and, where they have
+temporal sub-layers, for each choice of the highest one to decode (8.1.1, clause 10; 0.10.4). Nothing comes from
 HM or from drishti's sources; the streams' slice data are drawn by h265_data_ref.py.
 
   h265_out_ref.py random FIRST N   N random streams: what HM writes, picture by picture, is what the port says is output
@@ -36,6 +37,13 @@ ps = pics.ps
 TRAIL_N, TRAIL_R, RADL_N, RADL_R, RASL_N, RASL_R = 0, 1, 6, 7, 8, 9
 BLA_W_LP, IDR_W_RADL, IDR_N_LP, CRA, EOS = 16, 19, 20, 21, 36
 EOB = 37
+
+
+class Still(pics.Decoded):
+    """a picture some of whose slices are P slices, of which nothing but the syntax counts: their blocks are not predicted"""
+
+    def motion(self, xc, yc, size, x, y, w, h, k, merge, idx, uses, mvd, refs, mvp):
+        return (max(refs[0], 0), (0, 0)), (-1, (0, 0))
 
 
 class Buffer:
@@ -97,7 +105,7 @@ def draw_order(r):
         d = r.randint(1, size)
         size = min(size, d)
         sps['below'].insert(0, (d, r.randint(0, min(d - 1, sps['below'][0][1] if sps['below'] else sps['reorder'])), r.choice((0, 1, 4))))
-    size = sps['dpb']
+    least = lower(sps, 0)['dpb'] - 1   # what a picture of sub-layer 0 may keep
     out, hidden = [], r.random() < 0.3
     for k in range(r.randint(2, 5)):
         kind = r.choice((IDR_W_RADL, IDR_N_LP, CRA, CRA, BLA_W_LP))
@@ -110,10 +118,10 @@ def draw_order(r):
             poc = max(p[1] for p in out if p) + lead + r.randint(1, 3)
         out.append((kind, poc, 1, int(k > 0 and r.random() < 0.3), [], 0))
         marked = [poc]
-        last = poc
+        last, of = poc, {}   # of: the TemporalId of those that have one above 0
         rasl = kind != IDR_W_RADL and r.random() < 0.7
         for q in range(lead):   # leading pictures, shown before it: RASL ones are not decoded where it begins a sequence
-            kept = [p for p in marked if r.random() < 0.8][-(size - 1):] if size > 1 else []
+            kept = [p for p in marked if r.random() < 0.8][-least:] if least else []
             out.append((r.choice((RASL_N, RASL_R) if rasl else (RADL_N, RADL_R)), last - lead + q, 1, 0, kept, 0))
             marked = kept + ([] if rasl and first else [last - lead + q])
         marked = [p for p in marked if p == last]   # (8.3.2: what follows the IRAP picture both ways keeps none from before it)
@@ -123,20 +131,35 @@ def draw_order(r):
             decoded = [group.pop()]
             r.shuffle(group)
             for poc in decoded + group:
-                kept = [p for p in marked if r.random() < 0.6][-(size - 1):] if size > 1 else []
-                out.append((r.choice((TRAIL_N, TRAIL_R)), poc, int(not hidden or r.random() < 0.7), 0, kept, r.randint(0, len(sps['below']))))
+                # (8.3.2: a set has none of a higher sub-layer; C.4, 6: and no more than there is room for without those)
+                of[poc] = tid = r.randint(0, len(sps['below']))
+                most = lower(sps, tid)['dpb'] - 1
+                kept = [p for p in marked if of.get(p, 0) <= tid and r.random() < 0.6][-most:] if most else []
+                out.append((r.choice((TRAIL_N, TRAIL_R)), poc, int(not hidden or r.random() < 0.7), 0, kept, tid))
                 marked = kept + [poc]
     return sps, out
 
 
-def played(sps, order):
+def lower(sps, tid):
+    """the numbers of an SPS when no sub-layer above tid is decoded"""
+    if tid >= len(sps['below']):
+        return sps
+    d, reorder, latency = sps['below'][tid]
+    return dict(sps, dpb=d, reorder=reorder, latency_plus1=latency)
+
+
+def played(sps, order, highest=6):
     """(what each unit leaves output, by the index of its picture, and the end; whether no picture comes when one that follows
     it is out already, as in a stream whose SPS tells the truth). A picture is whole when the unit behind it comes, so what
-    C.5.2.3 outputs then is that one's."""
+    C.5.2.3 outputs then is that one's. Units above the sub-layer `highest` are not there (clause 10)."""
+    sps = lower(sps, highest)
     b, said, sequence, seen, right = Buffer(), [], -1, 0, True
     fresh, skips, before = True, True, 0   # before: the order count of prevTid0Pic
     done = lambda: None   # C.5.2.3 for the picture before
     for n, unit in enumerate(order + [None]):
+        if unit not in (None, EOB) and unit[5] > highest:
+            said.append([])
+            continue
         done()
         done = lambda: None
         if unit in (None, EOB):
@@ -175,13 +198,16 @@ def played(sps, order):
     return said, right
 
 
-def coded(r, tables, sps, order, width=16, inter=()):
+def coded(r, tables, sps, order, width=16, inter=(), plain=False):
     """(the units of a stream of this order, the MD5 of each picture, the bytes of one, the clock tick and its time scale). width: a
-    picture's, 16 to a slice. inter: which slices are of type P, (picture, slice), their data anything"""
+    picture's, 16 to a slice. inter: which slices are of type P, (picture, slice), their data anything. plain: sets numbered 0, no
+    cropping and no clock"""
     clock = [(r.randint(1, 1 << 30), r.randint(1, 1 << 30)) if r.random() < 0.5 else (0, 0) for _ in 'vs']   # the VPS's, the SPS's
     if r.random() < 0.15:   # half of one, which E.3.1 forbids: as none
         clock[1] = clock[1][0], 0
     ids = r.randint(0, 15), r.randint(0, 15), r.randint(0, 63)   # of the VPS, the SPS and the PPS
+    if plain:
+        ids, clock = (0, 0, 0), [(0, 0), (0, 0)]
 
     def timing(s, name, t):
         if s.u(1, name + '_timing_info_present_flag', int(t[0] > 0)):
@@ -200,7 +226,7 @@ def coded(r, tables, sps, order, width=16, inter=()):
             s.u(1, 'ordering', 1)
             for d, reorder, latency in layers:
                 s.ue('dpb', d - 1), s.ue('reorder', reorder), s.ue('latency', latency)
-        v.u(4, 'id', ids[0]), v.u(2, 'base_layer', 3), v.u(6, 'layers', 0), v.u(3, 'sub_layers', len(layers) - 1), v.u(1, 'nesting', 1)
+        v.u(4, 'id', ids[0]), v.u(2, 'base_layer', 3), v.u(6, 'layers', 0), v.u(3, 'sub_layers', len(layers) - 1), v.u(1, 'nesting', int(len(layers) == 1))
         v.u(16, 'reserved', 0xFFFF)
         levels(v)
         buffers(v)
@@ -209,10 +235,10 @@ def coded(r, tables, sps, order, width=16, inter=()):
         if clock[0][0]:
             v.ue('vps_num_hrd_parameters', 0)
         v.u(1, 'extension', 0)
-        s.u(4, 'vps', ids[0]), s.u(3, 'sub_layers', len(layers) - 1), s.u(1, 'nesting', 1)
+        s.u(4, 'vps', ids[0]), s.u(3, 'sub_layers', len(layers) - 1), s.u(1, 'nesting', int(len(layers) == 1))
         levels(s)
         s.ue('id', ids[1]), s.ue('chroma_format_idc', 1), s.ue('pic_width_in_luma_samples', width), s.ue('pic_height_in_luma_samples', 16)
-        if s.u(1, 'conformance_window_flag', int(r.random() < 0.5)):
+        if s.u(1, 'conformance_window_flag', int(r.random() < 0.5 and not plain)):
             for name in 'left right top bottom'.split():
                 s.ue(name, r.randint(0, 3))
         s.ue('bit_depth_luma_minus8', 0), s.ue('bit_depth_chroma_minus8', 0), s.ue('log2_max_pic_order_cnt_lsb_minus4', sps['bits'] - 4)
@@ -242,7 +268,7 @@ def coded(r, tables, sps, order, width=16, inter=()):
             units.append(bytes([EOS << 1, 1]))
             continue
         kind, poc, output, no_prior, kept, tid = unit
-        pic = pics.Decoded(tables, s, p)
+        pic = (Still if inter else pics.Decoded)(tables, s, p)
         for i in range(width // 16):
             h, is_p = data.Set(), (n, i) in inter
             h.u(1, 'first_slice_segment_in_pic_flag', int(i == 0))
@@ -277,18 +303,31 @@ def coded(r, tables, sps, order, width=16, inter=()):
 
 
 def drawn(seed, tables):
-    """a random stream whose pictures come out in the order of their counts: (units, [the pictures each leaves output], MD5s, bytes a
-    picture, the clock, what it had, and what each unit leaves output if every end of sequence is one of the bitstream)"""
+    """a random stream whose pictures come out in the order of their counts, whatever the highest sub-layer decoded: (units, [the
+    pictures each leaves output], MD5s, bytes a picture, the clock, what it had, what each unit leaves output if every end of
+    sequence is one of the bitstream, and for each sub-layer but the highest what it leaves when none above is decoded)"""
     r = random.Random('order %d' % seed)
     while True:
         sps, order = draw_order(r)
         said, right = played(sps, order)
-        if right and len(order) > 4 and any(said) and order[-1][0] < 16:   # (HM leaves out an IRAP picture that ends the stream)
+        less = [played(sps, order, tid) for tid in range(len(sps['below']))]
+        ends = [next(u for u in reversed(order) if u and u[5] <= tid)[0] < 16 for tid in range(len(less) + 1)]
+        if right and len(order) > 4 and any(said) and order[-1] and all(ends) and all(r for _, r in less):   # (HM leaves out an IRAP picture that ends the stream)
             break
     units, md5, size, clock = coded(r, tables, sps, order)
     ended, right = played(sps, [EOB if unit is None else unit for unit in order])
     assert right
-    return units, [[], [], []] + said, md5, size, clock, things(sps, said, units), [[], [], []] + ended
+    less = [[[], [], []] + s for s, _ in less]
+    had = things(sps, said, units) | {('sub-layer alone', tid, len(less), sps['below'][tid][0] < sps['dpb'], sps['below'][tid][1] < sps['reorder'],
+                                       bool(sps['below'][tid][2])) for tid in range(len(less))}
+    had |= {('waits less', tid) for tid, s in enumerate(less) if [p['name'] for q in s for p in q] and sooner(said, s)}
+    return units, [[], [], []] + said, md5, size, clock, had, [[], [], []] + ended, less
+
+
+def sooner(said, less):
+    """whether a picture comes out behind an earlier unit when the sub-layers above are not decoded"""
+    at = [{p['name']: k for k, q in enumerate(s) for p in q} for s in (said, less[3:])]
+    return any(at[1][n] < at[0].get(n, 1 << 30) for n in at[1])   # (or does not come out at all: it still waited at a picture that drops those)
 
 
 def things(sps, said, units):
@@ -304,22 +343,26 @@ def things(sps, said, units):
 
 def random_one(seed):
     gate, tables = pics.work()
-    units, said, md5, size = drawn(seed, tables)[:4]
+    units, said, md5, size, *_, less = drawn(seed, tables)
     path = os.path.join(gate.WORK, 'order-%d' % seed)
     with open(path, 'wb') as f:
         f.write(b''.join(b'\0\0\0\1' + u for u in units))
-    r = subprocess.run([gate.HM_PLAIN, '-b', path, '-o', path + '.yuv', '-d', '0'], capture_output=True, stdin=subprocess.DEVNULL)
-    out = b''
-    for name in (path + '.yuv', path):
-        if os.path.exists(name):
-            with open(name, 'rb') as f:
-                out = f.read() if name != path else out
-            os.remove(name)
-    want = [md5[p['name'][1]] for q in said for p in q]
-    have = [hashlib.md5(out[i:i + size]).hexdigest() for i in range(0, len(out), size)]
-    names = {v: k for k, v in md5.items()}
-    return seed, None if want == have and r.returncode == 0 else 'output %s, HM %s (exit %d)' % (
-        [names[x] for x in want], [names.get(x, '?') for x in have], r.returncode), len(want)
+    why, count, names = None, 0, {v: k for k, v in md5.items()}
+    for tid, said in enumerate(less + [said]):
+        r = subprocess.run([gate.HM_PLAIN, '-b', path, '-o', path + '.yuv', '-d', '0', '-t', str(tid)], capture_output=True, stdin=subprocess.DEVNULL)
+        out = b''
+        if os.path.exists(path + '.yuv'):
+            with open(path + '.yuv', 'rb') as f:
+                out = f.read()
+            os.remove(path + '.yuv')
+        want = [md5[p['name'][1]] for q in said for p in q]
+        have = [hashlib.md5(out[i:i + size]).hexdigest() for i in range(0, len(out), size)]
+        if want != have or r.returncode:
+            why = why or 'highest sub-layer %d: output %s, HM %s (exit %d)' % (
+                tid, [names[x] for x in want], [names.get(x, '?') for x in have], r.returncode)
+        count += len(want)
+    os.remove(path)
+    return seed, why, count
 
 
 def randoms(first, n):
@@ -344,8 +387,10 @@ HEAD = '''# tests/h265/orders.cyr — random H.265 streams of small pictures of 
 # ), which takes the stream so far: how many pictures come out, a sum over the number of the unit behind which each
 # does and its order count, one over the pictures' MD5s, cropped, Y, Cb and Cr as one, and vui_num_units_in_tick and
 # vui_time_scale, the SPS's or else the VPS's (E.3.1), 0 without either. Behind it kat_ended( pictures, when, what ):
-# the same if each end of sequence unit of the stream is an end of bitstream unit (7.4.3.7). orders_skipped and
-# orders_second add a stream each that has P slices, and say of how many units.'''
+# the same if each end of sequence unit of the stream is an end of bitstream unit (7.4.3.7); and for a stream of several
+# sub-layers kat_lower( highest, pictures, when, what ), the same when none above `highest` is decoded (0.10.4).
+# orders_plain adds a stream of two pictures under the plainest sets, orders_layers one of two sequences with two
+# sub-layers, orders_skipped and orders_second one each that has P slices: they say of how many units.'''
 
 
 def things_of(seed):
@@ -370,12 +415,12 @@ def suite(n):
     print(HEAD % (n, FIRST))
     print('fn orders_all(): i64 {')
     for seed in seeds:
-        units, said, md5, _, clock, _, ended = drawn(seed, tables)
+        units, said, md5, _, clock, _, ended, less = drawn(seed, tables)
         h = b''.join(b'\0\0\1' + u for u in units).hex()
         for k in range(0, len(h), 100):
             print('    hx_add("%s");' % h[k:k + 100])
         sums = []
-        for how in (said, ended):
+        for how in (said, ended, *less):
             when = what = 7
             for k, q in enumerate(how):
                 for p in q:
@@ -384,14 +429,21 @@ def suite(n):
             sums.append((sum(map(len, how)), ps.signed(when), ps.signed(what)))
         print('    kat_order(%d, %d, %d, %d, %d, %d);' % (seed, *sums[0], *clock))
         print('    kat_ended(%d, %d, %d);' % sums[1])
+        for tid, s in enumerate(sums[2:]):
+            print('    kat_lower(%d, %d, %d, %d);' % (tid, *s))
     print('    return %d;   # how many\n}' % len(seeds))
     sps = dict(dpb=3, reorder=1, latency_plus1=0, bits=4, below=[])
+    idr, above = (IDR_W_RADL, 0, 1, 0, [], 0), (TRAIL_R, 1, 1, 0, [0], 1)
     for name, what, order, width, inter in (
             ('skipped', 'a CRA picture, a RASL picture of P slices, which is not decoded, and a trailing picture, of two slices each',
              [(CRA, 3, 1, 0, [], 0), (RASL_R, 2, 1, 0, [3], 0), (TRAIL_R, 4, 1, 0, [], 0)], 32, {(1, 0), (1, 1)}),
             ('second', 'an IDR picture of two I slices, and a trailing picture of an I slice and a P slice',
-             [(IDR_W_RADL, 0, 1, 0, [], 0), (TRAIL_R, 1, 1, 0, [0], 0)], 32, {(1, 1)})):
-        units = coded(random.Random(name), tables, sps, order, width, inter)[0]
+             [(IDR_W_RADL, 0, 1, 0, [], 0), (TRAIL_R, 1, 1, 0, [0], 0)], 32, {(1, 1)}),
+            ('plain', 'an IDR picture and a trailing picture of 16x16, under sets numbered 0, not cropped and without a clock',
+             [(IDR_W_RADL, 0, 1, 0, [], 0), (TRAIL_R, 1, 1, 0, [0], 0)], 16, ()),
+            ('layers', 'an IDR picture and one of sub-layer 1 behind it, twice', [idr, above, idr, above], 16, ())):
+        numbers = dict(sps, below=[(2, 0, 0)]) if name == 'layers' else sps
+        units = coded(random.Random(name), tables, numbers, order, width, inter, name in ('plain', 'layers'))[0]
         print('# %s\nfn orders_%s(): i64 {' % (what, name))
         h = b''.join(b'\0\0\1' + u for u in units).hex()
         for k in range(0, len(h), 100):
