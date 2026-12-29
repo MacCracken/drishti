@@ -1,7 +1,8 @@
 # tests/h265_dec.tcyr — the H.265 streaming decoder (src/h265_dec.cyr, with the frames and the output of
 # src/h265_dpb.cyr, 0.10.2): random streams whose pictures are shown in another order than they are decoded in, against
-# a port of C.5.2 that HM agrees with (tests/h265/orders.cyr), and streams of a picture each, of any size and depth,
-# against the port of clause 8 (tests/h265/pictures.cyr), through one decoder one after another; what it refuses and
+# a port of C.5.2 that HM agrees with (tests/h265/orders.cyr), streams of a picture each, of any size and depth, against
+# the port of clause 8 (tests/h265/pictures.cyr), and streams of P and B slices against the port of inter prediction
+# (tests/h265/moves.cyr, 0.10.3), through one decoder one after another; what it refuses and
 # why; where it stops; what it leaves out; its memory. Every block it takes has a guard behind it (dr_alloc_set_guard).
 
 include "src/main.cyr"
@@ -352,6 +353,63 @@ fn kat_picture(seed, constructed, deblocked, offset): i64 {
 }
 include "tests/h265/pictures.cyr"
 
+# ---- P and B slices, and a picture that does not come ----
+var T_Lost = 0;      # streams that miss the picture taken out of them
+fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, output): i64 {
+    if (T_Quick != 0) {
+        S_Len = 0;
+        return 0;
+    }
+    units();
+    var k = 0;
+    var e = DR_OK;
+    while (k < U_N) {
+        if (e == DR_OK) { e = push(k); }
+        k = k + 1;
+    }
+    if (e == DR_OK) { e = h265_decoder_flush(D); }
+    assert_eq(e, DR_OK, "a stream of P and B slices is taken");
+    var x = 7;
+    var n = 0;
+    var f = h265_decoder_output(D);
+    while (f != 0) {
+        x = mix(x, h265_decoder_output_poc(D));
+        var p = 0;
+        while (p < 3) {
+            var hash[16];   # bytes
+            md5_begin();
+            md5_samples(f, p);
+            md5_end(&hash);
+            x = mix(x, load64(&hash));
+            p = p + 1;
+        }
+        n = n + 1;
+        f = h265_decoder_output(D);
+    }
+    if (x != output) { println(seed); }
+    assert_eq(n, pictures, "every picture of it");
+    assert_eq(x, output, "as the port makes them, in output order");
+    T_Pictures = T_Pictures + n;
+    # without its second picture: those that do not refer to it are as they were, one that does is an error
+    h265_decoder_reset(D);
+    var nth = 0;
+    k = 0;
+    e = DR_OK;
+    while (k < U_N) {
+        if ((unit_type(k) < 32) && (load8(load64(U_At + (k * 8)) + 2) > 127)) { nth = nth + 1; }
+        if ((nth != 2) && (e == DR_OK)) { e = push(k); }
+        k = k + 1;
+    }
+    if (e != DR_OK) {
+        assert_eq(e, H265_ERR_MISSING_REF, "a slice whose list has a picture that never came");
+        assert_eq(h265_decoder_refusal(D), H265_REFUSE_NONE, "which is broken, and not refused");
+        T_Lost = T_Lost + 1;
+    }
+    h265_decoder_reset(D);
+    return kept();
+}
+include "tests/h265/moves.cyr"
+
 # ---- one buffer of all of it, and memory ----
 fn all_once(): i64 {
     var at = 0;
@@ -467,12 +525,12 @@ fn test_refusals(): i64 {
     assert_eq(h265_decoder_err(D), DR_OK, "an IDR picture of an I slice");
     var bits = load64(h265_decoder_sps(D) + H265SPS_POC_BITS);
     var n = p_slice(bits);
-    assert_eq(h265_decoder_push(D, dr_bw_buf(H), n), DR_ERR_UNSUPPORTED, "a P slice is not decoded yet");
-    assert_eq(h265_decoder_refusal(D), H265_REFUSE_NOT_YET, "and says so");
-    assert_streq(h265_refusal_name(h265_decoder_refusal(D)), "not-yet", "by name");
-    assert_eq(h265_decoder_flush(D), DR_ERR_UNSUPPORTED, "the flush says it again");
+    assert_eq(h265_decoder_push(D, dr_bw_buf(H), n), DR_ERR_TRUNCATED, "a P slice without its data");
+    assert_eq(h265_decoder_refusal(D), H265_REFUSE_NONE, "is no refusal");
+    assert_streq(h265_refusal_name(6), "none", "(6 was not-yet in 0.10.2, and is no reason now)");
+    assert_eq(h265_decoder_flush(D), DR_ERR_TRUNCATED, "the flush says it again");
     h265_decoder_reset(D);
-    assert_eq(h265_decoder_refusal(D), H265_REFUSE_NONE, "a reset forgets it");
+    assert_eq(h265_decoder_err(D), DR_OK, "a reset forgets it");
     assert_eq(h265_decoder_sps(D), 0, "and the sets");
     chroma_format(F_First + 1);
     assert_eq(begin(), DR_ERR_UNSUPPORTED, "4:2:2 is not decoded");
@@ -504,7 +562,6 @@ fn test_refusals(): i64 {
     h265_decoder_flush(D);
     taken(9);
     assert_eq(R_N, 2, "for it is not decoded, and the others are");
-    assert_eq(load64(D + H265DEC_BEGUN), 2, "as the decoder counts them");
     h265_decoder_reset(D);
     var k = 0;
     while (k < 6) { push(k); k = k + 1; }
@@ -517,9 +574,7 @@ fn test_refusals(): i64 {
     assert_eq(orders_second(), 7, "three sets and two pictures of two slices");
     units();
     by_units();
-    assert_eq(R_Bad, DR_ERR_UNSUPPORTED, "a P slice behind an I slice of its picture");
-    assert_eq(h265_decoder_refusal(D), H265_REFUSE_NOT_YET, "is not decoded yet either");
-    assert_eq(load64(D + H265DEC_BEGUN), 2, "in the second picture");
+    assert_neq(R_Bad, DR_OK, "a P slice whose data are none, behind an I slice of its picture");
     h265_decoder_reset(D);
     k = 0;
     while (k < 6) { push(k); k = k + 1; }
@@ -931,6 +986,8 @@ fn main(): i64 {
     assert_gt(T_Left, 60, "(pictures that waited when an error came)");
     assert_gt(T_Kept, 10, "(pictures that an end of bitstream saves from being dropped)");
     assert_eq(pictures_all(), 144, "the streams of a picture");
+    assert_eq(moves_all(), 103, "the streams of P and B slices");
+    assert_gt(T_Lost, 40, "(of which so many miss their second picture)");
     test_joined();
     test_oom();
     test_forged_sps();

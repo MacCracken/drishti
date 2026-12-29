@@ -1,0 +1,582 @@
+# @public — drishti H.265/HEVC motion vectors and reference indices (8.5.3.2; 0.10.3): the prediction units of a CTU, as
+# src/h265_cu.cyr leaves them, given mvL0, mvL1, refIdxL0 and refIdxL1: merge mode with its spatial, temporal, combined
+# and zero candidates and the parallel merge level, or the prediction of a vector out of the neighbours or the
+# collocated picture, and its difference. And the motion of the picture, for what comes after it: the units that follow,
+# the deblocking filter, and the pictures that take it for their collocated one.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_alloc_keep, dr_alloc_grow,
+# dr_fill), src/frame.cyr (dr_clip3, DR_FRAME_MAX_DIM), src/h265_nal.cyr, src/h265_ps.cyr, src/h265_slice.cyr (H265Act,
+# H265Sh), src/h265_dpb.cyr (the pictures, their lists) and src/h265_cu.cyr. Every symbol carries the h265_ prefix.
+#
+# HOW IT IS USED: h265_mv_picture where a picture begins, h265_mv_slice with the header of each P or B slice, and behind
+# each CTU of one (h265_sd_ctu) h265_mv_ctu.
+#
+# HOW MOTION IS KEPT. Of a block of 4x4 luma samples: 64 bits of vectors, mvL0's x in the lowest 16, then its y, mvL1's
+# x and y; and 32 bits that say to which pictures: a byte refIdxL0 + 1, a byte refIdxL1 + 1, 0 for a list that is not
+# used, whose vector is 0 then; then the pictures' slots in the buffer, a byte each. All 32 are 0 in an intra unit. So
+# two blocks have the same motion vectors and the same reference indices when both words are equal, and the same
+# pictures by the slots, whatever slices they are in.
+#
+# OF A COLLOCATED PICTURE only the motion at every 16th sample of every 16th row is asked for (8.5.3.2.8), and of its
+# reference picture only how far it was (DiffPicOrderCnt, cut to -128..127 as (8-208) has it) and of which kind: that is
+# what is kept for each slot. A vector is scaled unless the two distances are equal, before the cut; of two that are
+# equal only behind it both are 127 or both -128, and those scale by 256 / 256.
+#
+# Spec, ITU-T H.265 (V11) (01/2026): 6.4.1, 6.4.2, 8.3.5, 8.5.3.2.
+
+enum H265MvRec {
+    H265MV_SD       = 0;     # the parser, whose records and grids are read
+    H265MV_DPB      = 8;     # the picture buffer
+    H265MV_ROOM     = 16;    # how many blocks of 4x4 the grids have room for
+    H265MV_VECTORS  = 24;    # 64 bits a block of 4x4, by rows
+    H265MV_REFS     = 32;    # 32 bits a block
+    H265MV_W4       = 40;    # the blocks in a row, and rows
+    H265MV_H4       = 48;
+    H265MV_CTB      = 56;    # CtbLog2SizeY
+    H265MV_POC      = 64;    # PicOrderCntVal of the picture
+    H265MV_KEEPS    = 72;    # 1 where the picture's motion may be asked for later: sps_temporal_mvp_enabled_flag
+    H265MV_OWN      = 80;    # the slot's store: H265Kept[ ], by blocks of 16x16
+    H265MV_W16      = 88;    # blocks of 16x16 in a row
+    H265MV_HOME     = 96;    # dr_alloc_keep_home's answer where the record was made
+    H265MV_PAR      = 104;   # Log2ParMrgLevel
+    # of the slice:
+    H265MV_B        = 112;   # 1 for a B slice
+    H265MV_MERGE    = 120;   # MaxNumMergeCand
+    H265MV_ZEROS    = 128;   # numRefIdx (8.5.3.2.5)
+    H265MV_COL      = 136;   # the collocated picture's store, 0 without slice_temporal_mvp_enabled_flag
+    H265MV_COL_LIST = 144;   # collocated_from_l0_flag
+    H265MV_FORWARD  = 152;   # NoBackwardPredFlag (8.3.5)
+    H265MV_POCS     = 160;   # [32]: the order counts of RefPicList0[ 0..15 ], RefPicList1[ 0..15 ]
+    H265MV_SLOTS    = 416;   # [32]: their slots, a byte each
+    H265MV_LONG     = 448;   # [32]: 1 for a long-term picture, a byte each
+    # of the prediction unit: its coding unit's place and size, its own, and partIdx
+    H265MV_XC       = 480;
+    H265MV_YC       = 488;
+    H265MV_NC       = 496;
+    H265MV_X        = 504;
+    H265MV_Y        = 512;
+    H265MV_W        = 520;
+    H265MV_H        = 528;
+    H265MV_K        = 536;
+    # its candidates: 16 bytes each, the vectors, then the reference indices + 1 as in the grid
+    H265MV_CAND     = 544;   # [ 6 ]
+    H265MV_STORES   = 640;   # [ H265DPB_SLOTS ]: each slot's store, and how many blocks of 16x16 it has room for
+    H265MV_SIZE     = 912;
+}
+# Of a block of 16x16 of a picture that may be collocated: the vectors at its first sample, and of the picture each
+# goes to, 16 bits a list: the distance in bits 0 to 7, H265KEPT_USED, H265KEPT_LONG
+enum H265KeptRec {
+    H265KEPT_VECTORS = 0;
+    H265KEPT_REFS    = 8;
+    H265KEPT_SIZE    = 16;
+    H265KEPT_LONG    = 256;
+    H265KEPT_USED    = 512;
+}
+
+# The record, kept, for the parser d and the picture buffer dpb; 0 out of memory.
+fn h265_mv_new(d, dpb): i64 {
+    var mv = dr_alloc_keep(H265MV_SIZE);
+    if (mv == 0) { return 0; }
+    dr_fill(mv, 0, H265MV_SIZE);
+    store64(mv + H265MV_SD, d);
+    store64(mv + H265MV_DPB, dpb);
+    store64(mv + H265MV_HOME, dr_alloc_keep_home());
+    return mv;
+}
+
+# A picture begins, under the sets a, in the buffer's current slot (h265_dpb_begin): every block is intra until its unit
+# says otherwise. DR_OK or DR_ERR_OOM. The grids grow to twice their size at least, up to the largest picture's (ADR
+# 0002).
+fn h265_mv_picture(mv, a): i64 {
+    var s = a + H265ACT_SPS;
+    var w4 = load64(s + H265SPS_W) >> 2;
+    var h4 = load64(s + H265SPS_H) >> 2;
+    var n = w4 * h4;
+    if (n > load64(mv + H265MV_ROOM)) {
+        var room = h265_mv_room(load64(mv + H265MV_ROOM), n, DR_FRAME_MAX_DIM >> 2);
+        var g = dr_alloc_grow(load64(mv + H265MV_HOME), room * 12);
+        if (g == 0) { return DR_ERR_OOM; }
+        store64(mv + H265MV_VECTORS, g);
+        store64(mv + H265MV_REFS, g + (room * 8));
+        store64(mv + H265MV_ROOM, room);
+    }
+    dr_fill(load64(mv + H265MV_REFS), 0, n * 4);
+    var dpb = load64(mv + H265MV_DPB);
+    var slot = load64(dpb + H265DPB_CUR);
+    var store = mv + H265MV_STORES + (slot * 16);
+    var keeps = load64(s + H265SPS_TMVP);
+    var w16 = (load64(s + H265SPS_W) + 15) >> 4;
+    n = w16 * ((load64(s + H265SPS_H) + 15) >> 4);
+    if (keeps != 0) {
+        if (n > load64(store + 8)) {
+            var most = h265_mv_room(load64(store + 8), n, DR_FRAME_MAX_DIM >> 4);
+            var own = dr_alloc_grow(load64(mv + H265MV_HOME), most * H265KEPT_SIZE);
+            if (own == 0) { return DR_ERR_OOM; }
+            store64(store, own);
+            store64(store + 8, most);
+        }
+        dr_fill(load64(store), 0, n * H265KEPT_SIZE);
+    }
+    store64(mv + H265MV_KEEPS, keeps);
+    store64(mv + H265MV_OWN, load64(store));
+    store64(mv + H265MV_W16, w16);
+    store64(mv + H265MV_W4, w4);
+    store64(mv + H265MV_H4, h4);
+    store64(mv + H265MV_CTB, load64(s + H265SPS_CTB));
+    store64(mv + H265MV_PAR, load64(a + H265ACT_PPS + H265PPS_PAR_MERGE));
+    store64(mv + H265MV_POC, load64(h265_dpb_pic(dpb, slot) + H265PIC_POC));
+    return DR_OK;
+}
+# how many blocks to have room for: n, and twice what there was, but no more than a picture of `side` a side has
+fn h265_mv_room(had, n, side): i64 {
+    var room = 2 * had;
+    if (room > (side * side)) { room = side * side; }
+    if (room < n) { room = n; }
+    return room;
+}
+
+# A P or B slice of the picture begins, of header sh: its lists (h265_dpb_lists), its collocated picture (8.3.5). DR_OK,
+# or H265_ERR_MISSING_REF where a list has a picture that is not in the buffer: a stream whose pictures all came has
+# none (8.3.2, but for RASL pictures, which are not decoded then).
+fn h265_mv_slice(mv, sh): i64 {
+    var dpb = load64(mv + H265MV_DPB);
+    h265_dpb_lists(dpb, sh);
+    var poc = load64(mv + H265MV_POC);
+    var forward = 1;
+    var x = 0;
+    while (x < 2) {
+        var i = 0;
+        while (i < load64(sh + H265SH_REFS0 + (x * 8))) {
+            var slot = load64(dpb + H265DPB_LIST0 + (x * 128) + (i * 8));
+            if (slot < 0) { return H265_ERR_MISSING_REF; }
+            var pic = h265_dpb_pic(dpb, slot);
+            var k = (x * 16) + i;
+            store64(mv + H265MV_POCS + (k * 8), load64(pic + H265PIC_POC));
+            store8(mv + H265MV_SLOTS + k, slot);
+            store8(mv + H265MV_LONG + k, load64(pic + H265PIC_MARK) == H265_MARK_LONG);
+            if (load64(pic + H265PIC_POC) > poc) { forward = 0; }
+            i = i + 1;
+        }
+        x = x + 1;
+    }
+    var b = load64(sh + H265SH_TYPE) == H265_SLICE_B;
+    var zeros = load64(sh + H265SH_REFS0);
+    if ((b != 0) && (load64(sh + H265SH_REFS1) < zeros)) { zeros = load64(sh + H265SH_REFS1); }
+    store64(mv + H265MV_B, b);
+    store64(mv + H265MV_MERGE, load64(sh + H265SH_MERGE));
+    store64(mv + H265MV_ZEROS, zeros);
+    store64(mv + H265MV_FORWARD, forward);
+    store64(mv + H265MV_COL_LIST, load64(sh + H265SH_COL_L0));
+    store64(mv + H265MV_COL, 0);
+    if (load64(sh + H265SH_TMVP) != 0) {
+        var from = H265DPB_LIST0;
+        if (load64(sh + H265SH_COL_L0) == 0) { from = H265DPB_LIST1; }
+        var col = load64(dpb + from + (load64(sh + H265SH_COL_REF) * 8));
+        store64(mv + H265MV_COL, load64(mv + H265MV_STORES + (col * 16)));
+    }
+    return DR_OK;
+}
+
+# ================================================================
+# Who is asked: 6.4.1, 6.4.2
+# ================================================================
+# The block of 4x4 over the luma sample at xn, yn, as its place in the grids, where it is available to the prediction
+# unit and in an inter coding unit; else -1.
+fn h265_mv_at(mv, xn, yn): i64 {
+    var x4 = xn >> 2;   # (a negative xn is a large number here)
+    var y4 = yn >> 2;
+    var w4 = load64(mv + H265MV_W4);
+    if ((xn < 0) || (yn < 0) || (x4 >= w4) || (y4 >= load64(mv + H265MV_H4))) { return 0 - 1; }
+    var x = load64(mv + H265MV_X);
+    var y = load64(mv + H265MV_Y);
+    var dx = xn - load64(mv + H265MV_XC);
+    var dy = yn - load64(mv + H265MV_YC);
+    var n = load64(mv + H265MV_NC);
+    var ok = 1;
+    if ((dx >= 0) && (dy >= 0) && (dx < n) && (dy < n)) {   # in the same coding unit: a unit before this one, but for
+        # what PART_NxN's second would see of the third
+        var w = load64(mv + H265MV_W);
+        var h = load64(mv + H265MV_H);
+        if ((load64(mv + H265MV_K) == 1) && ((w << 1) == n) && ((h << 1) == n) && (dy >= h) && (dx < w)) { ok = 0; }
+    } else {
+        var ctb = load64(mv + H265MV_CTB);
+        var cx = (xn >> ctb) - (x >> ctb);
+        var cy = (yn >> ctb) - (y >> ctb);
+        var d = load64(mv + H265MV_SD);
+        if (cy == 0) {
+            if (cx == 0) {
+                ok = h265_zscan4(xn, yn) < h265_zscan4(x, y);
+            } else {
+                ok = 0;
+                if (cx < 0) { ok = load64(d + H265SD_LEFT); }
+            }
+        } else {
+            ok = 0;
+            if (cy < 0) {
+                ok = load64(d + H265SD_UP);
+                if (cx < 0) { ok = load64(d + H265SD_UP_LEFT); }
+                if (cx > 0) { ok = load64(d + H265SD_UP_RIGHT); }
+            }
+        }
+    }
+    if (ok == 0) { return 0 - 1; }
+    var at = (y4 * w4) + x4;
+    if (load32(load64(mv + H265MV_REFS) + (at * 4)) == 0) { return 0 - 1; }
+    return at;
+}
+
+# ================================================================
+# The collocated picture: 8.5.3.2.8, 8.5.3.2.9
+# ================================================================
+# A vector, two numbers of 16 bits, scaled by tb / td (8-179) to (8-183)
+fn h265_mv_scaled(v, td, tb): i64 {
+    if (td == tb) { return v; }
+    if (td == 0) { return v; }   # (no picture refers to one of its own order count)
+    var half = td;
+    if (half < 0) { half = 0 - half; }
+    var tx = (16384 + (half >> 1)) / td;
+    var f = dr_clip3(0 - 4096, 4095, ((tb * tx) + 32) >>> 6);
+    return h265_mv_part(f, v) | (h265_mv_part(f, v >> 16) << 16);
+}
+fn h265_mv_part(f, v): i64 {
+    v = f * (((v & 65535) ^ 32768) - 32768);
+    if (v < 0) { v = 0 - ((127 - v) >> 8); } else { v = (v + 127) >> 8; }
+    return dr_clip3(0 - 32768, 32767, v) & 65535;
+}
+# mvLXCol for list x's picture ref, out of the block of 16x16 over x1, y1, or -1 for none
+fn h265_mv_kept(mv, x1, y1, x, ref): i64 {
+    var c = load64(mv + H265MV_COL) + ((((y1 >> 4) * load64(mv + H265MV_W16)) + (x1 >> 4)) * H265KEPT_SIZE);
+    var refs = load64(c + H265KEPT_REFS);
+    if (refs == 0) { return 0 - 1; }
+    var n = 0;   # listCol
+    if ((refs & H265KEPT_USED) == 0) {
+        n = 1;
+    } elif ((refs & (H265KEPT_USED << 16)) != 0) {
+        n = load64(mv + H265MV_COL_LIST);
+        if (load64(mv + H265MV_FORWARD) != 0) { n = x; }
+    }
+    refs = (refs >> (n * 16)) & 65535;
+    var v = (load64(c + H265KEPT_VECTORS) >> (n * 32)) & 4294967295;
+    var k = (x * 16) + ref;
+    var long = load8(mv + H265MV_LONG + k);
+    if (long != ((refs & H265KEPT_LONG) != 0)) { return 0 - 1; }
+    if (long != 0) { return v; }
+    var td = ((refs & 255) ^ 128) - 128;
+    return h265_mv_scaled(v, td, dr_clip3(0 - 128, 127, load64(mv + H265MV_POC) - load64(mv + H265MV_POCS + (k * 8))));
+}
+fn h265_mv_temporal(mv, x, ref): i64 {
+    if (load64(mv + H265MV_COL) == 0) { return 0 - 1; }
+    var x0 = load64(mv + H265MV_X);
+    var y0 = load64(mv + H265MV_Y);
+    var x1 = x0 + load64(mv + H265MV_W);
+    var y1 = y0 + load64(mv + H265MV_H);
+    var ctb = load64(mv + H265MV_CTB);
+    if (((y0 >> ctb) == (y1 >> ctb)) && (y1 < (load64(mv + H265MV_H4) << 2)) && (x1 < (load64(mv + H265MV_W4) << 2))) {
+        var v = h265_mv_kept(mv, x1, y1, x, ref);
+        if (v >= 0) { return v; }
+    }
+    return h265_mv_kept(mv, (x0 + x1) >> 1, (y0 + y1) >> 1, x, ref);
+}
+
+# ================================================================
+# Merge mode: 8.5.3.2.2 to 8.5.3.2.5
+# ================================================================
+fn h265_mv_cand(mv, n, vectors, refs): i64 {
+    store64(mv + H265MV_CAND + (n * 16), vectors);
+    store64(mv + H265MV_CAND + (n * 16) + 8, refs);
+    return n + 1;
+}
+# The neighbour at xn, yn for the merge list: its place in the grids, or -1 where it is not available or in the unit's
+# own merge estimation region
+fn h265_mv_neighbour(mv, xn, yn): i64 {
+    var par = load64(mv + H265MV_PAR);
+    if (((load64(mv + H265MV_X) >> par) == (xn >> par)) && ((load64(mv + H265MV_Y) >> par) == (yn >> par))) {
+        return 0 - 1;
+    }
+    return h265_mv_at(mv, xn, yn);
+}
+# 1 when both places have the same motion vectors and reference indices; 0 when one is -1
+fn h265_mv_same(mv, a, b): i64 {
+    if ((a < 0) || (b < 0)) { return 0; }
+    var v = load64(mv + H265MV_VECTORS);
+    if (load64(v + (a * 8)) != load64(v + (b * 8))) { return 0; }
+    var r = load64(mv + H265MV_REFS);
+    return ((load32(r + (a * 4)) ^ load32(r + (b * 4))) & 65535) == 0;
+}
+fn h265_mv_take(mv, n, at): i64 {
+    return h265_mv_cand(mv, n, load64(load64(mv + H265MV_VECTORS) + (at * 8)),
+      load32(load64(mv + H265MV_REFS) + (at * 4)) & 65535);
+}
+# The candidate merge_idx `want` of the unit into H265MV_CAND's place `want`. part: PartMode. The list ends there: no
+# candidate depends on one behind it.
+fn h265_mv_merge(mv, part, want): i64 {
+    var x = load64(mv + H265MV_X);
+    var y = load64(mv + H265MV_Y);
+    var w = load64(mv + H265MV_W);
+    var h = load64(mv + H265MV_H);
+    var second = load64(mv + H265MV_K) == 1;
+    var n = 0;
+    var a1 = 0 - 1;
+    if ((second == 0) || ((part != 2) && (part < 6))) { a1 = h265_mv_neighbour(mv, x - 1, y + h - 1); }
+    if (a1 >= 0) { n = h265_mv_take(mv, n, a1); }
+    if (n > want) { return DR_OK; }
+    var b1 = 0 - 1;
+    if ((second == 0) || ((part != 1) && (part != 4) && (part != 5))) { b1 = h265_mv_neighbour(mv, x + w - 1, y - 1); }
+    if ((b1 >= 0) && (h265_mv_same(mv, a1, b1) == 0)) { n = h265_mv_take(mv, n, b1); }
+    if (n > want) { return DR_OK; }
+    var b0 = h265_mv_neighbour(mv, x + w, y - 1);
+    if ((b0 >= 0) && (h265_mv_same(mv, b1, b0) == 0)) { n = h265_mv_take(mv, n, b0); }
+    if (n > want) { return DR_OK; }
+    var a0 = h265_mv_neighbour(mv, x - 1, y + h);
+    if ((a0 >= 0) && (h265_mv_same(mv, a1, a0) == 0)) { n = h265_mv_take(mv, n, a0); }
+    if (n > want) { return DR_OK; }
+    if (n < 4) {
+        var b2 = h265_mv_neighbour(mv, x - 1, y - 1);
+        if ((b2 >= 0) && (h265_mv_same(mv, a1, b2) == 0) && (h265_mv_same(mv, b1, b2) == 0)) {
+            n = h265_mv_take(mv, n, b2);
+        }
+        if (n > want) { return DR_OK; }
+    }
+    var b = load64(mv + H265MV_B);
+    var c0 = h265_mv_temporal(mv, 0, 0);
+    var c1 = 0 - 1;
+    if (b != 0) { c1 = h265_mv_temporal(mv, 1, 0); }
+    if ((c0 >= 0) || (c1 >= 0)) {
+        var refs = 0;
+        if (c0 >= 0) { refs = 1; } else { c0 = 0; }
+        if (c1 >= 0) { refs = refs | 256; } else { c1 = 0; }
+        n = h265_mv_cand(mv, n, c0 | (c1 << 32), refs);
+        if (n > want) { return DR_OK; }
+    }
+    var most = load64(mv + H265MV_MERGE);
+    var orig = n;
+    if ((b != 0) && (orig > 1) && (orig < most)) {   # 8.5.3.2.4
+        var comb = 0;
+        while (comb < (orig * (orig - 1))) {
+            var l0 = mv + H265MV_CAND + (((0x323130212010 >> (comb * 4)) & 15) * 16);   # Table 8-7
+            var l1 = mv + H265MV_CAND + (((0x231303120201 >> (comb * 4)) & 15) * 16);
+            var r0 = load64(l0 + 8) & 255;
+            var r1 = load64(l1 + 8) >> 8;
+            if ((r0 != 0) && (r1 != 0)) {
+                var v0 = load64(l0) & 4294967295;
+                var v1 = load64(l1) >> 32;
+                if ((v0 != v1) || (load8(mv + H265MV_SLOTS + r0 - 1) != load8(mv + H265MV_SLOTS + 15 + r1))) {
+                    n = h265_mv_cand(mv, n, v0 | (v1 << 32), r0 | (r1 << 8));
+                    if (n > want) { return DR_OK; }
+                }
+            }
+            comb = comb + 1;
+        }
+    }
+    # 8.5.3.2.5: the zero candidate at place `want`
+    var zero = want - n;
+    if (zero >= load64(mv + H265MV_ZEROS)) { zero = 0; }
+    zero = zero + 1;
+    if (b != 0) { zero = zero | (zero << 8); }
+    return h265_mv_cand(mv, want, 0, zero);
+}
+
+# ================================================================
+# The prediction of a vector: 8.5.3.2.6, 8.5.3.2.7
+# ================================================================
+# What the block at place `at` (-1: none) gives for list x's picture ref: a vector to the same picture (scaling 0), or
+# to one of the same kind, scaled to its distance (scaling 1); -1 for none
+fn h265_mv_from(mv, at, x, ref, scaling): i64 {
+    if (at < 0) { return 0 - 1; }
+    var want = (x * 16) + ref;
+    var refs = load32(load64(mv + H265MV_REFS) + (at * 4));
+    var v = load64(load64(mv + H265MV_VECTORS) + (at * 8));
+    var i = 0;
+    while (i < 2) {
+        var r = (refs >> (x * 8)) & 255;
+        if (r != 0) {
+            var k = (x * 16) + r - 1;
+            var own = (v >> (x * 32)) & 4294967295;
+            if (scaling == 0) {
+                if (load8(mv + H265MV_SLOTS + k) == load8(mv + H265MV_SLOTS + want)) { return own; }
+            } elif (load8(mv + H265MV_LONG + k) == load8(mv + H265MV_LONG + want)) {
+                if (load8(mv + H265MV_LONG + k) != 0) { return own; }
+                var poc = load64(mv + H265MV_POC);
+                return h265_mv_scaled(own, dr_clip3(0 - 128, 127, poc - load64(mv + H265MV_POCS + (k * 8))),
+                  dr_clip3(0 - 128, 127, poc - load64(mv + H265MV_POCS + (want * 8))));
+            }
+        }
+        x = 1 - x;
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+# mvpLX for list x's picture ref, mvpListLX[ flag ]
+fn h265_mv_predicted(mv, x, ref, flag): i64 {
+    var x0 = load64(mv + H265MV_X);
+    var y0 = load64(mv + H265MV_Y);
+    var w = load64(mv + H265MV_W);
+    var h = load64(mv + H265MV_H);
+    var a0 = h265_mv_at(mv, x0 - 1, y0 + h);
+    var a1 = h265_mv_at(mv, x0 - 1, y0 + h - 1);
+    var a = h265_mv_from(mv, a0, x, ref, 0);
+    if (a < 0) { a = h265_mv_from(mv, a1, x, ref, 0); }
+    if (a < 0) { a = h265_mv_from(mv, a0, x, ref, 1); }
+    if (a < 0) { a = h265_mv_from(mv, a1, x, ref, 1); }
+    var left = (a0 >= 0) || (a1 >= 0);   # isScaledFlagLX
+    if ((a >= 0) && (flag == 0)) { return a; }
+    var b0 = h265_mv_at(mv, x0 + w, y0 - 1);
+    var b1 = h265_mv_at(mv, x0 + w - 1, y0 - 1);
+    var b2 = h265_mv_at(mv, x0 - 1, y0 - 1);
+    var b = h265_mv_from(mv, b0, x, ref, 0);
+    if (b < 0) { b = h265_mv_from(mv, b1, x, ref, 0); }
+    if (b < 0) { b = h265_mv_from(mv, b2, x, ref, 0); }
+    if (left == 0) {
+        if (b >= 0) { a = b; }
+        b = h265_mv_from(mv, b0, x, ref, 1);
+        if (b < 0) { b = h265_mv_from(mv, b1, x, ref, 1); }
+        if (b < 0) { b = h265_mv_from(mv, b2, x, ref, 1); }
+    }
+    # mvpListLX: A, B where it is another, then the temporal one, then zeros (8-170)
+    var n = 0;
+    if (a >= 0) {
+        if (flag == 0) { return a; }
+        n = 1;
+    }
+    if ((b >= 0) && ((a < 0) || (a != b))) {
+        if (n == flag) { return b; }
+        n = n + 1;
+    }
+    var c = h265_mv_temporal(mv, x, ref);
+    if (c >= 0) {
+        if (n == flag) { return c; }
+    }
+    return 0;
+}
+
+# ================================================================
+# A CTU
+# ================================================================
+# The motion of every prediction unit of the CTU the parser read last, of a P or B slice: into its H265Pu, the grids and
+# the slot's store.
+fn h265_mv_ctu(mv): i64 {
+    var d = load64(mv + H265MV_SD);
+    var cu = load64(d + H265SD_CUS);
+    var end = cu + (load64(d + H265SD_NCU) * H265CU_SIZE);
+    while (cu < end) {
+        var pu = load64(d + H265SD_PUS) + (load32(cu + H265CU_PU) * H265PU_SIZE);
+        var n = load32(cu + H265CU_PUS);
+        var k = 0;
+        while (k < n) {
+            h265_mv_unit(mv, cu, pu, k);
+            pu = pu + H265PU_SIZE;
+            k = k + 1;
+        }
+        cu = cu + H265CU_SIZE;
+    }
+    if (load64(mv + H265MV_KEEPS) != 0) { h265_mv_keep(mv, load32(load64(d + H265SD_CUS) + H265CU_X),
+          load32(load64(d + H265SD_CUS) + H265CU_Y)); }
+    return DR_OK;
+}
+fn h265_mv_unit(mv, cu, pu, k): i64 {
+    var x = load32(pu + H265PU_X);
+    var y = load32(pu + H265PU_Y);
+    var w = load32(pu + H265PU_W);
+    var h = load32(pu + H265PU_H);
+    var nc = 1 << load32(cu + H265CU_LOG2);
+    store64(mv + H265MV_XC, load32(cu + H265CU_X));
+    store64(mv + H265MV_YC, load32(cu + H265CU_Y));
+    store64(mv + H265MV_NC, nc);
+    store64(mv + H265MV_X, x);
+    store64(mv + H265MV_Y, y);
+    store64(mv + H265MV_W, w);
+    store64(mv + H265MV_H, h);
+    store64(mv + H265MV_K, k);
+    var v = 0;
+    var refs = 0;
+    var i = 0;
+    var flags = load32(pu + H265PU_FLAGS);
+    if ((flags & H265PU_MERGED) != 0) {
+        var part = load32(cu + H265CU_PART);
+        if ((nc == 8) && (load64(mv + H265MV_PAR) > 2)) {   # (8-110) to (8-113): one list for the coding unit
+            store64(mv + H265MV_X, load32(cu + H265CU_X));
+            store64(mv + H265MV_Y, load32(cu + H265CU_Y));
+            store64(mv + H265MV_W, 8);
+            store64(mv + H265MV_H, 8);
+            store64(mv + H265MV_K, 0);
+        }
+        var want = load32(pu + H265PU_MERGE);
+        h265_mv_merge(mv, part, want);
+        v = load64(mv + H265MV_CAND + (want * 16));
+        refs = load64(mv + H265MV_CAND + (want * 16) + 8);
+        if (((w + h) == 12) && ((refs & 255) != 0) && (refs > 255)) {   # (8-126), (8-127)
+            refs = refs & 255;
+            v = v & 4294967295;
+        }
+    } else {
+        refs = load32(pu + H265PU_REFS) & 65535;
+        var diff = load64(pu + H265PU_MVD);
+        while (i < 2) {
+            var r = (refs >> (i * 8)) & 255;
+            if (r != 0) {
+                var p = h265_mv_predicted(mv, i, r - 1, (flags >> (i + 1)) & 1);
+                var m = diff >> (i * 32);
+                var sum = ((p + m) & 65535) | ((((p >> 16) + (m >> 16)) & 65535) << 16);   # (8-94) to (8-97)
+                v = v | (sum << (i * 32));
+            }
+            i = i + 1;
+        }
+    }
+    store64(pu + H265PU_REFS, refs);
+    store64(pu + H265PU_MV, v);
+    # into the grids
+    var slots = 0;
+    if ((refs & 255) != 0) { slots = load8(mv + H265MV_SLOTS + (refs & 255) - 1) << 16; }
+    if (refs > 255) { slots = slots | (load8(mv + H265MV_SLOTS + 15 + (refs >> 8)) << 24); }
+    var word = refs | slots;
+    var w4 = load64(mv + H265MV_W4);
+    var at = ((y >> 2) * w4) + (x >> 2);
+    var vectors = load64(mv + H265MV_VECTORS) + (at * 8);
+    var words = load64(mv + H265MV_REFS) + (at * 4);
+    var j = h >> 2;
+    while (j > 0) {
+        i = w >> 2;
+        while (i > 0) {
+            i = i - 1;
+            store64(vectors + (i * 8), v);
+            store32(words + (i * 4), word);
+        }
+        vectors = vectors + (w4 * 8);
+        words = words + (w4 * 4);
+        j = j - 1;
+    }
+    return DR_OK;
+}
+# The motion at every 16th sample of the CTB at x, y into the slot's store
+fn h265_mv_keep(mv, x, y): i64 {
+    var w4 = load64(mv + H265MV_W4);
+    var w16 = load64(mv + H265MV_W16);
+    var size = 1 << load64(mv + H265MV_CTB);
+    var poc = load64(mv + H265MV_POC);
+    var j = y;
+    while ((j < (y + size)) && ((j >> 2) < load64(mv + H265MV_H4))) {
+        var i = x;
+        while ((i < (x + size)) && ((i >> 2) < w4)) {
+            var at = ((j >> 2) * w4) + (i >> 2);
+            var refs = load32(load64(mv + H265MV_REFS) + (at * 4));
+            var kept = 0;
+            var k = 0;
+            while (k < 2) {
+                var r = (refs >> (k * 8)) & 255;
+                if (r != 0) {
+                    var e = (k * 16) + r - 1;
+                    var td = dr_clip3(0 - 128, 127, poc - load64(mv + H265MV_POCS + (e * 8)));
+                    td = (td & 255) | H265KEPT_USED | (load8(mv + H265MV_LONG + e) * H265KEPT_LONG);
+                    kept = kept | (td << (k * 16));
+                }
+                k = k + 1;
+            }
+            var to = load64(mv + H265MV_OWN) + ((((j >> 4) * w16) + (i >> 4)) * H265KEPT_SIZE);
+            store64(to + H265KEPT_VECTORS, load64(load64(mv + H265MV_VECTORS) + (at * 8)));
+            store64(to + H265KEPT_REFS, kept);
+            i = i + 16;
+        }
+        j = j + 16;
+    }
+    return DR_OK;
+}

@@ -2,12 +2,14 @@
 #
 # WHAT IT DECODES is decided when a picture begins and its parameter sets are known: 4:2:0 of 8 to 10 bits with the
 # tools of the Main, Main Still Picture and Main 10 profiles, whatever profile the stream says it has. Everything else
-# is DR_ERR_UNSUPPORTED with a reason (h265_decoder_refusal, h265_refusal_name). TODAY it decodes pictures of I slices,
-# with tiles, wavefronts and dependent slice segments; at the first P or B slice it stops with the reason "not-yet"
-# (docs/development/roadmap.md, 0.10.3). Of a stream with layers it decodes the base layer (7.4.2.2).
+# is DR_ERR_UNSUPPORTED with a reason (h265_decoder_refusal, h265_refusal_name). Of a stream with layers it decodes the
+# base layer (7.4.2.2).
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/nal.cyr, src/frame.cyr and the
 # whole of H.265 before it. Every symbol carries the h265_ prefix (h265_decoder_* for a caller, h265_dec_* within).
+#
+# A PICTURE THAT IS MISSING: a P or B slice whose lists have a picture that is not in the buffer is
+# H265_ERR_MISSING_REF. No stream that came whole has one (8.3.2); nothing is made up for it.
 #
 # HOW IT IS USED: h265_decoder_new; h265_decoder_push with each NAL unit, or h265_decoder_push_annexb with a byte
 # stream; after each h265_decoder_output until it gives 0; at the end h265_decoder_flush and h265_decoder_output again.
@@ -46,7 +48,7 @@ enum H265DecoderRec {
     H265DEC_LIMIT   = 88;    # the most luma samples a picture may have, 0 for no limit but the parsers'
     H265DEC_ARENA   = 96;    # a unit's working memory
     H265DEC_SCAN    = 104;   # what h265_decoder_push_annexb walks a buffer with
-    H265DEC_BEGUN   = 112;   # how many pictures the decoder has begun to make, of this stream
+    H265DEC_MV      = 112;   # the pictures' motion
     H265DEC_SIZE    = 120;
 }
 
@@ -66,7 +68,9 @@ fn h265_decoder_new(): i64 {
     if (load64(d + H265DEC_DPB) == 0) { return 0; }
     if ((load64(d + H265DEC_SD) == 0) || (load64(d + H265DEC_SH) == 0)) { return 0; }
     if ((load64(d + H265DEC_ARENA) == 0) || (load64(d + H265DEC_SCAN) == 0)) { return 0; }
-    store64(d + H265DEC_RC, h265_recon_new(load64(d + H265DEC_SD)));
+    store64(d + H265DEC_MV, h265_mv_new(load64(d + H265DEC_SD), load64(d + H265DEC_DPB)));
+    if (load64(d + H265DEC_MV) == 0) { return 0; }
+    store64(d + H265DEC_RC, h265_recon_new(load64(d + H265DEC_SD), load64(d + H265DEC_MV)));
     if (load64(d + H265DEC_RC) == 0) { return 0; }
     return d;
 }
@@ -81,7 +85,6 @@ fn h265_decoder_reset(d): i64 {
     store64(d + H265DEC_LAST, 0);
     store64(d + H265DEC_ON, 0);
     store64(d + H265DEC_SEEN, 0);
-    store64(d + H265DEC_BEGUN, 0);
     h265_ps_store_clear(load64(d + H265DEC_STORE));
     return h265_dpb_reset(load64(d + H265DEC_DPB));
 }
@@ -216,7 +219,10 @@ fn h265_dec_segment(d, rb, n, type, tid): i64 {
         if (e != DR_OK) { return e; }
     }
     if (load64(d + H265DEC_ON) == 0) { return DR_OK; }   # of a picture that is not decoded
-    if (load64(sh + H265SH_TYPE) != H265_SLICE_I) { return h265_dec_refuse(d, H265_REFUSE_NOT_YET); }
+    if (load64(sh + H265SH_TYPE) != H265_SLICE_I) {
+        e = h265_mv_slice(load64(d + H265DEC_MV), sh);
+        if (e != DR_OK) { return e; }
+    }
     var sd = load64(d + H265DEC_SD);
     e = h265_sd_begin(sd, a, sh, rb, n);
     if (e != DR_OK) { return e; }
@@ -241,10 +247,10 @@ fn h265_dec_begin(d, a, sh): i64 {
     if (e != DR_OK) { return e; }
     if (load64(dpb + H265DPB_DROPPED) != 0) { return DR_OK; }
     var f = h265_dpb_take(dpb, a, &e);
-    if (f != 0) { e = h265_recon_begin(load64(d + H265DEC_RC), a, f); }
+    if (f != 0) { e = h265_mv_picture(load64(d + H265DEC_MV), a); }
+    if (e == DR_OK) { e = h265_recon_begin(load64(d + H265DEC_RC), a, f); }
     if (e != DR_OK) { return e; }
     store64(d + H265DEC_ON, 1);
-    store64(d + H265DEC_BEGUN, load64(d + H265DEC_BEGUN) + 1);
     return DR_OK;
 }
 

@@ -1,0 +1,309 @@
+# @public — drishti H.265/HEVC inter sample prediction (8.5.3.3; 0.10.3): a prediction unit's samples out of one or two
+# reference pictures: luma to a quarter of a sample by 8 taps, chroma to an eighth by 4, both ways or one, and their
+# rounding, average or explicit weights. 4:2:0, 8 to 10 bits.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_alloc_keep), src/frame.cyr
+# (DrFrame, dr_frame_edge, dr_clip3) and src/h265_slice.cyr (the weights' layout in H265Sh). Every symbol carries the
+# h265_ prefix (h265_mc_*).
+#
+# HOW A PREDICTED SAMPLE IS KEPT. The standard's predSamplesLX have 14 bits and a sign, and more than that where a
+# picture is made for it: with v the sum of a filter's taps over samples of 8 to 10 bits, cut to 14, v is -6138 ..
+# 22506; and of the second filter over such v, -16880 .. 33248. So each is kept as v + H265MC_BIAS in 16 bits without a
+# sign, 7696 .. 57824, and nothing is ever lost.
+#
+# FOUR SAMPLES AT A TIME. A 64-bit word holds four samples in lanes of 16 bits; its even and its odd lanes are summed
+# apart, in lanes of 32. A filter's taps have a sum of 64, so the bias goes through it as it is: over biased samples
+# ( sum of c * ( v + BIAS ) ) >> 6 is ( sum of c * v ) >> 6 and BIAS. The taps that are below 0 are summed apart and
+# taken off at the end, where each lane is above 0 again: so no lane borrows from its neighbour.
+#
+# READING PAST A BLOCK. Whole words are read, up to two samples further than the taps go. A block is filtered straight
+# out of the reference where all of that is in the picture; elsewhere dr_frame_edge gathers it first, each coordinate
+# cut to the picture's (8-222), (8-223), (8-239), (8-240).
+#
+# Spec, ITU-T H.265 (V11) (01/2026).
+
+enum H265McConst {
+    H265MC_BIAS  = 24576;
+    H265MC_LANES = 0x0000FFFF0000FFFF;   # the even lanes of a word, as two of 32 bits
+    H265MC_TWO   = 0x0000000100000001;   # 1 in each lane of 32, of 16
+    H265MC_FOUR  = 0x0001000100010001;
+    H265MC_TOP   = 0x8000800080008000;
+    # the working memory: samples of 16 bits
+    H265MC_EDGE  = 0;        # 76 columns by 71 rows gathered around a block: 64, 8 taps and what is read beside them
+    H265MC_EDGE_ROW = 152;   # bytes a row of it
+    H265MC_MID   = 10800;    # the rows the second filter takes: 64 columns by 71
+    H265MC_ROW   = 128;      # bytes a row of these three
+    H265MC_P0    = 19888;    # predSamplesL0, predSamplesL1: 64 by 64
+    H265MC_P1    = 28080;
+    H265MC_SIZE  = 36272;
+}
+
+# The working memory, kept; 0 out of memory
+fn h265_mc_new(): i64 { return dr_alloc_keep(H265MC_SIZE); }
+
+# The taps of a filter, by the fraction (8-224) to (8-261), without their signs: 8 of luma, a byte each from the sample
+# at -3 on, of which the first, the third, the sixth and the last are below 0; 4 of chroma from -1 on, of which the
+# first and the last are.
+fn h265_mc_taps(f): i64 {
+    if (f == 1) { return 0x000105113A0A0401; }
+    if (f == 2) { return 0x01040B28280B0401; }
+    return 0x01040A3A11050100;
+}
+fn h265_mc_taps4(f): i64 {
+    if (f == 1) { return 0x020A3A02; }
+    if (f == 2) { return 0x02103604; }
+    if (f == 3) { return 0x041C2E06; }
+    if (f == 4) { return 0x04242404; }
+    if (f == 5) { return 0x062E1C04; }
+    if (f == 6) { return 0x04361002; }
+    return 0x023A0A02;
+}
+
+# w x h samples at s (ss bytes a row) through 8 taps, `tap` bytes from one to the next, into t, biased: `add` is what
+# makes them so, and what is left is cut by `shift` bits. Whole words are written.
+fn h265_mc_filter(s, ss, tap, t, ts, w, h, taps, add, shift): i64 {
+    var c0 = taps & 255;
+    var c1 = (taps >> 8) & 255;
+    var c2 = (taps >> 16) & 255;
+    var c3 = (taps >> 24) & 255;
+    var c4 = (taps >> 32) & 255;
+    var c5 = (taps >> 40) & 255;
+    var c6 = (taps >> 48) & 255;
+    var c7 = taps >> 56;
+    add = add * H265MC_TWO;
+    var mask = 65535 * H265MC_TWO;
+    s = s - (3 * tap);
+    w = w * 2;
+    while (h > 0) {
+        var x = 0;
+        while (x < w) {
+            var p = s + x;
+            var v0 = load64(p);
+            var v1 = load64(p + tap);
+            p = p + (2 * tap);
+            var v2 = load64(p);
+            var v3 = load64(p + tap);
+            p = p + (2 * tap);
+            var v4 = load64(p);
+            var v5 = load64(p + tap);
+            p = p + (2 * tap);
+            var v6 = load64(p);
+            var v7 = load64(p + tap);
+            var even = add + ((v1 & H265MC_LANES) * c1) + ((v3 & H265MC_LANES) * c3) + ((v4 & H265MC_LANES) * c4)
+            + ((v6 & H265MC_LANES) * c6);
+            even = even - ((v0 & H265MC_LANES) * c0) - ((v2 & H265MC_LANES) * c2) - ((v5 & H265MC_LANES) * c5)
+            - ((v7 & H265MC_LANES) * c7);
+            var odd = add + (((v1 >> 16) & H265MC_LANES) * c1) + (((v3 >> 16) & H265MC_LANES) * c3)
+            + (((v4 >> 16) & H265MC_LANES) * c4) + (((v6 >> 16) & H265MC_LANES) * c6);
+            odd = odd - (((v0 >> 16) & H265MC_LANES) * c0) - (((v2 >> 16) & H265MC_LANES) * c2)
+            - (((v5 >> 16) & H265MC_LANES) * c5) - (((v7 >> 16) & H265MC_LANES) * c7);
+            store64(t + x, ((even >> shift) & mask) | (((odd >> shift) & mask) << 16));
+            x = x + 8;
+        }
+        s = s + ss;
+        t = t + ts;
+        h = h - 1;
+    }
+    return DR_OK;
+}
+# the same through 4 taps
+fn h265_mc_filter4(s, ss, tap, t, ts, w, h, taps, add, shift): i64 {
+    var c0 = taps & 255;
+    var c1 = (taps >> 8) & 255;
+    var c2 = (taps >> 16) & 255;
+    var c3 = taps >> 24;
+    add = add * H265MC_TWO;
+    var mask = 65535 * H265MC_TWO;
+    s = s - tap;
+    w = w * 2;
+    while (h > 0) {
+        var x = 0;
+        while (x < w) {
+            var p = s + x;
+            var v0 = load64(p);
+            var v1 = load64(p + tap);
+            p = p + (2 * tap);
+            var v2 = load64(p);
+            var v3 = load64(p + tap);
+            var even = add + ((v1 & H265MC_LANES) * c1) + ((v2 & H265MC_LANES) * c2);
+            even = even - ((v0 & H265MC_LANES) * c0) - ((v3 & H265MC_LANES) * c3);
+            var odd = add + (((v1 >> 16) & H265MC_LANES) * c1) + (((v2 >> 16) & H265MC_LANES) * c2);
+            odd = odd - (((v0 >> 16) & H265MC_LANES) * c0) - (((v3 >> 16) & H265MC_LANES) * c3);
+            store64(t + x, ((even >> shift) & mask) | (((odd >> shift) & mask) << 16));
+            x = x + 8;
+        }
+        s = s + ss;
+        t = t + ts;
+        h = h - 1;
+    }
+    return DR_OK;
+}
+
+# 8.5.3.3.3: the w x h samples of component c predicted from frame f for a block at x, y of that component, moved by the
+# vector mx, my, in quarters of a luma sample or eighths of a chroma one, into t (H265MC_ROW bytes a row), biased.
+# work: h265_mc_new's.
+fn h265_mc_block(work, f, c, x, y, w, h, mx, my, t): i64 {
+    var chroma = c > 0;
+    var bits = 2 + chroma;
+    x = x + (mx >>> bits);
+    y = y + (my >>> bits);
+    mx = mx & ((1 << bits) - 1);
+    my = my & ((1 << bits) - 1);
+    var ss = dr_frame_plane_stride(f, c) * 2;
+    var s = dr_frame_plane_ptr(f, c);
+    var pw = dr_frame_plane_width(f, c);
+    var ph = dr_frame_plane_height(f, c);
+    if ((x >= 3) && (y >= 3) && ((x + w + 6) <= pw) && ((y + h + 4) <= ph)) {
+        s = s + (y * ss) + (x * 2);
+    } else {
+        s = dr_frame_edge(s, ss, pw, ph, x - 3, y - 3, w + 12, h + 7, work + H265MC_EDGE, H265MC_EDGE_ROW);
+        s = s + (3 * H265MC_EDGE_ROW) + 6;
+        ss = H265MC_EDGE_ROW;
+    }
+    var depth = dr_frame_plane_depth(f, c);
+    var cut = depth - 8;   # shift1
+    if ((mx | my) == 0) {
+        var up = 14 - depth;   # shift3
+        while (h > 0) {
+            var i = 0;
+            while (i < (w * 2)) {
+                store64(t + i, (load64(s + i) << up) + (H265MC_BIAS * H265MC_FOUR));
+                i = i + 8;
+            }
+            s = s + ss;
+            t = t + H265MC_ROW;
+            h = h - 1;
+        }
+        return DR_OK;
+    }
+    var add = H265MC_BIAS << cut;
+    if (chroma != 0) {
+        if (my == 0) { return h265_mc_filter4(s, ss, 2, t, H265MC_ROW, w, h, h265_mc_taps4(mx), add, cut); }
+        if (mx == 0) { return h265_mc_filter4(s, ss, ss, t, H265MC_ROW, w, h, h265_mc_taps4(my), add, cut); }
+        var mid = work + H265MC_MID;
+        h265_mc_filter4(s - ss, ss, 2, mid, H265MC_ROW, w, h + 3, h265_mc_taps4(mx), add, cut);
+        return h265_mc_filter4(mid + H265MC_ROW, H265MC_ROW, H265MC_ROW, t, H265MC_ROW, w, h, h265_mc_taps4(my), 0, 6);
+    }
+    if (my == 0) { return h265_mc_filter(s, ss, 2, t, H265MC_ROW, w, h, h265_mc_taps(mx), add, cut); }
+    if (mx == 0) { return h265_mc_filter(s, ss, ss, t, H265MC_ROW, w, h, h265_mc_taps(my), add, cut); }
+    var rows = work + H265MC_MID;
+    h265_mc_filter(s - (3 * ss), ss, 2, rows, H265MC_ROW, w, h + 7, h265_mc_taps(mx), add, cut);
+    return h265_mc_filter(rows + (3 * H265MC_ROW), H265MC_ROW, H265MC_ROW, t, H265MC_ROW, w, h, h265_mc_taps(my), 0, 6);
+}
+
+# 8.5.3.3.4.2: the prediction samples of one block, q the other's or 0, rounded, cut to `depth` bits, and into the
+# picture at t (ts bytes a row)
+fn h265_mc_put(p, q, t, ts, w, h, depth): i64 {
+    var shift = 14 - depth;
+    var bias = H265MC_BIAS >> shift;
+    var top = (1 << depth) - 1;
+    # of a lane v + bias: v + 32768, whose bit 15 says that v is not below 0; and of such a v, v + 32767 - top, whose
+    # bit 15 says that it is above top
+    var low = (32768 - bias) * H265MC_FOUR;
+    var high = (32767 - top) * H265MC_FOUR;
+    top = top * H265MC_FOUR;
+    var round = (1 << (shift - 1)) * H265MC_FOUR;
+    var mask = (65535 >> shift) * H265MC_FOUR;
+    if (q != 0) { round = (1 << shift) * H265MC_TWO; }
+    w = w * 2;
+    var u = 0;
+    while (h > 0) {
+        var x = 0;
+        while (x < w) {
+            var v = load64(p + x);
+            if (q == 0) {
+                v = ((v + round) >> shift) & mask;
+            } else {
+                u = load64(q + x);
+                var odd = ((v >> 16) & H265MC_LANES) + ((u >> 16) & H265MC_LANES) + round;
+                v = (v & H265MC_LANES) + (u & H265MC_LANES) + round;
+                v = ((v >> (shift + 1)) & H265MC_LANES) | (((odd >> (shift + 1)) & H265MC_LANES) << 16);
+            }
+            v = v + low;
+            v = v & (((v >> 15) & H265MC_FOUR) * 32767);
+            u = (((v + high) >> 15) & H265MC_FOUR) * 65535;
+            v = (v & (u ^ (0 - 1))) | (top & u);
+            if ((x + 8) <= w) { store64(t + x, v); } else { store32(t + x, v); }
+            x = x + 8;
+        }
+        p = p + H265MC_ROW;
+        if (q != 0) { q = q + H265MC_ROW; }
+        t = t + ts;
+        h = h - 1;
+    }
+    return DR_OK;
+}
+
+# 8.5.3.3.4.3: the same by weights and offsets: w0, o0 for p, w1, o1 for q; denom: the denominators' logarithm
+fn h265_mc_weigh(p, q, t, ts, w, h, depth, denom, w0, o0, w1, o1): i64 {
+    var top = (1 << depth) - 1;
+    var log2wd = denom + 14 - depth;
+    o0 = o0 << (depth - 8);
+    o1 = o1 << (depth - 8);
+    while (h > 0) {
+        var x = 0;
+        while (x < w) {
+            var v = (load16(p + (x * 2)) - H265MC_BIAS) * w0;
+            if (q == 0) {
+                v = ((v + (1 << (log2wd - 1))) >>> log2wd) + o0;
+            } else {
+                v = v + ((load16(q + (x * 2)) - H265MC_BIAS) * w1) + ((o0 + o1 + 1) << log2wd);
+                v = v >>> (log2wd + 1);
+            }
+            store16(t + (x * 2), dr_clip3(0, top, v));
+            x = x + 1;
+        }
+        p = p + H265MC_ROW;
+        if (q != 0) { q = q + H265MC_ROW; }
+        t = t + ts;
+        h = h - 1;
+    }
+    return DR_OK;
+}
+
+# A prediction unit at x, y of w x h luma samples into the picture f. f0, f1: the frames it is predicted from, 0 for a
+# list it does not use; v: its vectors (H265PU_MV). sh: the slice's header where weights are sent, else 0, and r0, r1
+# the indices of f0 and f1 in its lists.
+fn h265_mc_unit(work, f, x, y, w, h, f0, f1, v, sh, r0, r1): i64 {
+    var x0 = ((v & 65535) ^ 32768) - 32768;
+    var y0 = (((v >> 16) & 65535) ^ 32768) - 32768;
+    var x1 = (((v >> 32) & 65535) ^ 32768) - 32768;
+    var y1 = ((v >> 48) ^ 32768) - 32768;
+    var c = 0;
+    while (c < 3) {
+        var p = 0;
+        var q = 0;
+        if (f0 != 0) {
+            p = work + H265MC_P0;
+            h265_mc_block(work, f0, c, x, y, w, h, x0, y0, p);
+        }
+        if (f1 != 0) {
+            q = work + H265MC_P1;
+            h265_mc_block(work, f1, c, x, y, w, h, x1, y1, q);
+        }
+        var ts = dr_frame_plane_stride(f, c) * 2;
+        var t = dr_frame_plane_ptr(f, c) + (y * ts) + (x * 2);
+        var depth = dr_frame_plane_depth(f, c);
+        if (sh == 0) {
+            if (p == 0) { h265_mc_put(q, 0, t, ts, w, h, depth); } else { h265_mc_put(p, q, t, ts, w, h, depth); }
+        } else {
+            var denom = load64(sh + H265SH_DENOM_Y);
+            if (c > 0) { denom = load64(sh + H265SH_DENOM_C); }
+            var a = sh + H265SH_WEIGHTS + (r0 * 48) + (c * 16);
+            var b = sh + H265SH_WEIGHTS + 768 + (r1 * 48) + (c * 16);
+            if (p == 0) {
+                h265_mc_weigh(q, 0, t, ts, w, h, depth, denom, load64(b), load64(b + 8), 0, 0);
+            } else {
+                h265_mc_weigh(p, q, t, ts, w, h, depth, denom, load64(a), load64(a + 8), load64(b), load64(b + 8));
+            }
+        }
+        if (c == 0) {
+            x = x >> 1;
+            y = y >> 1;
+            w = w >> 1;
+            h = h >> 1;
+        }
+        c = c + 1;
+    }
+    return DR_OK;
+}

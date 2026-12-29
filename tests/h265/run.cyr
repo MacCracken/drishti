@@ -12,6 +12,8 @@ var R_Prev = 0;     # the segment before in the picture
 var R_Rbsp = 0;     # the last segment's RBSP, and its bytes
 var R_Size = 0;
 var R_Bins = 0;     # 1: the words are the bins
+var R_Dpb = 0;      # the picture buffer and the motion, for streams with P and B slices; 0 for the others
+var R_Mv = 0;
 
 fn hx_nibble(c): i64 {
     if (c >= 97) { return c - 87; }
@@ -35,6 +37,12 @@ fn run_init(): i64 {
     h265w_init(65536);
     return 0;
 }
+# P and B slices may come
+fn run_moves(): i64 {
+    R_Dpb = h265_dpb_new();
+    R_Mv = h265_mv_new(R_Sd, R_Dpb);
+    return R_Mv != 0;
+}
 fn mix(x, v): i64 { return (x * 1000003) ^ v; }
 
 # One segment's header, and its data where `data` is 1: DR_OK, or the first that fails
@@ -48,7 +56,16 @@ fn run_segment(rb, n, type, tid, data): i64 {
     R_Size = n;
     if (data == 0) { return DR_OK; }
     h265w_word(load64(sh + H265SH_ADDR));
-    return h265w_segment(R_Sd, R_Act, sh, rb, n, R_Bins, 0);
+    if (R_Dpb == 0) { return h265w_segment(R_Sd, R_Act, sh, rb, n, R_Bins, 0); }
+    if (load64(sh + H265SH_FIRST) != 0) {
+        e = h265_dpb_begin(R_Dpb, R_Act, sh);
+        if (e == DR_OK) { e = h265_mv_picture(R_Mv, R_Act); }
+        if (e != DR_OK) { return e; }
+    }
+    if (load64(sh + H265SH_TYPE) == H265_SLICE_I) { return h265w_segment(R_Sd, R_Act, sh, rb, n, R_Bins, 0); }
+    e = h265_mv_slice(R_Mv, sh);
+    if (e != DR_OK) { return e; }
+    return h265w_moved(R_Sd, R_Mv, R_Act, sh, rb, n, R_Bins, 0);
 }
 # The stream R_Buf[ 0..R_Len ), up to its segment number `stop`, whose data are left to the caller (-1: whole). The
 # words are H265w_Buf's. DR_OK, or the first error.

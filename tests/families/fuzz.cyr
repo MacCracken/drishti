@@ -662,8 +662,8 @@ fn fam_h265_refs(d, sh): i64 {
     return fam_mix_bytes(7, d, H265DPB_SIZE);
 }
 # One unit of a stream as a decoder takes it: the parameter sets into the store, a slice under them, its picture into
-# the buffer, a picture's hash. c: the store, the H265Act, the buffer, two H265Sh, an H265Hash, the segment before, and
-# an H265Sd.
+# the buffer, a picture's hash. c: the store, the H265Act, the buffer, two H265Sh, an H265Hash, the segment before, an
+# H265Sd, an H265Mv, and 1 where that knows the picture.
 fn fam_h265_unit(c, nal, sz): i64 {
     var t = 0;
     var ly = 0;
@@ -710,33 +710,55 @@ fn fam_h265_unit(c, nal, sz): i64 {
           "h265 picture refusal is a documented code");
         if (rc != DR_OK) { return rc; }
         Fam_H265Pics = Fam_H265Pics + (load64(d + H265DPB_DROPPED) == 0);
+        # (motion for pictures that are not huge: at every 64th input the records are new)
+        store64(c + 72, 0);
+        if ((load64(a + H265ACT_SPS + H265SPS_W) * load64(a + H265ACT_SPS + H265SPS_H)) < 1048576) {
+            fam_check(h265_mv_picture(load64(c + 64), a) == DR_OK, "h265 motion has its memory");
+            store64(c + 72, 1);
+        }
     }
     store64(c + 48, sh);
     if (load64(d + H265DPB_DROPPED) != 0) { return x; }
     h265_dpb_lists(d, sh);
     x = fam_mix(x, fam_h265_refs(d, sh));
-    return fam_mix(x, fam_h265_data(load64(c + 56), a, sh, rb, rl));
+    var mv = 0;
+    if ((load64(sh + H265SH_TYPE) != H265_SLICE_I) && (load64(c + 72) != 0)) {
+        mv = load64(c + 64);
+        rc = h265_mv_slice(mv, sh);
+        fam_check((rc == DR_OK) || (rc == H265_ERR_MISSING_REF), "h265 missing picture is a documented code");
+        if (rc != DR_OK) { return fam_mix(x, rc); }
+    }
+    return fam_mix(x, fam_h265_data(load64(c + 56), mv, a, sh, rb, rl));
 }
-# The data of a slice segment: an I slice's are read a CTU at a time, and whatever they were each CTU's records are
-# sound
+# The data of a slice segment, read a CTU at a time, and whatever they were each CTU's records are sound; mv: the motion
+# of a P or B slice's units, or 0
 var Fam_H265Ctus = 0;
+var Fam_H265Moved = 0;    # CTUs of P and B slices whose units were moved
 var Fam_H265Whole = 0;    # segments read to their end
-fn fam_h265_data(sd, a, sh, rb, rl): i64 {
+fn fam_h265_data(sd, mv, a, sh, rb, rl): i64 {
     var rc = h265_sd_begin(sd, a, sh, rb, rl);
-    var inter = load64(sh + H265SH_TYPE) != H265_SLICE_I;
-    fam_check((rc == DR_OK) || (rc == H265_ERR_BAD_DATA) || (inter && (rc == DR_ERR_UNSUPPORTED)),
-      "h265 segment refusal is a documented code");
+    fam_check((rc == DR_OK) || (rc == H265_ERR_BAD_DATA), "h265 segment refusal is a documented code");
     var x = rc;
     var ctus = 0;
     var ok = 1;
     while ((rc == DR_OK) && (load64(sd + H265SD_ENDED) == 0)) {
         rc = h265_sd_ctu(sd);
         ok = ok && (h265w_sound(sd) != 0);
+        if ((mv != 0) && (rc == DR_OK)) {
+            h265_mv_ctu(mv);
+            ok = ok && (h265w_goes(sd) != 0);
+            var k = 0;
+            while (k < load64(sd + H265SD_NPU)) {
+                x = fam_mix(x, load64(load64(sd + H265SD_PUS) + (k * H265PU_SIZE) + H265PU_MV));
+                k = k + 1;
+            }
+            Fam_H265Moved = Fam_H265Moved + 1;
+        }
         x = fam_mix(x, (load64(sd + H265SD_NLEVEL) * 256) + load64(sd + H265SD_NTU));
         ctus = ctus + 1;
     }
     fam_check(ok, "h265 CTU records that are sound");
-    fam_check((rc == DR_OK) || (rc == H265_ERR_BAD_DATA) || (rc == DR_ERR_TRUNCATED) || (rc == DR_ERR_UNSUPPORTED),
+    fam_check((rc == DR_OK) || (rc == H265_ERR_BAD_DATA) || (rc == DR_ERR_TRUNCATED),
       "h265 slice data error is a documented code");
     fam_check((load64(sd + H265SD_ERR) == rc) && (ctus <= load64(sd + H265SD_N)),
       "h265 slice data end, and their error stays");
@@ -747,7 +769,7 @@ fn fam_h265_data(sd, a, sh, rb, rl): i64 {
 var Fam_H265C = 0;     # what fam_h265_unit works on, and its picture buffer as it was new
 var Fam_H265New = 0;
 fn fam_h265_ctx(): i64 {
-    var c = dr_alloc_keep(64);   # (8 i64)
+    var c = dr_alloc_keep(80);   # (10 i64)
     store64(c, h265_ps_store_new());
     store64(c + 8, h265_act_new());
     store64(c + 16, h265_dpb_new());
@@ -755,6 +777,8 @@ fn fam_h265_ctx(): i64 {
     store64(c + 32, dr_alloc_keep(H265SH_SIZE));
     store64(c + 40, dr_alloc_keep(H265HASH_SIZE));
     store64(c + 56, h265_sd_new());
+    store64(c + 64, h265_mv_new(load64(c + 56), load64(c + 16)));
+    store64(c + 72, 0);
     return c;
 }
 # These records are kept (the library's are, wherever they are made), so a set of them a run is memory that never comes

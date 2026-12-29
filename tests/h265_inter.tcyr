@@ -1,0 +1,253 @@
+# tests/h265_inter.tcyr — inter sample prediction and what comes of it (src/h265_inter.cyr, and the P and B slices' part
+# of src/h265_recon.cyr and src/h265_deblock.cyr), 0.10.3, against scripts/refs/h265_inter_ref.py, a port of the
+# standard's text that HM agrees with: blocks predicted out of drawn pictures (`kernels`), at every fraction, far past
+# every edge, out of samples as rough as can be; and the pictures of small random streams of P and B slices in their
+# three states (`suite`, tests/h265/moves.cyr).
+
+include "src/main.cyr"
+include "tests/h265/md5.cyr"
+include "tests/h265/states.cyr"
+
+var T_X = 0;             # the draw: x -> ( 1103515245 * x + 12345 ) mod 2^31
+var T_Work = 0;
+var T_Seen = 0;          # sums over the pictures, by state
+fn r(n): i64 {
+    T_X = ((T_X * 1103515245) + 12345) & 0x7FFFFFFF;
+    return (T_X >> 8) % n;
+}
+fn mix(x, v): i64 { return (x * 1000003) ^ v; }
+
+# ---- 8.5.3.3 ----
+fn drawn(depth_y, depth_c, rough): i64 {   # a picture of 40 x 36
+    var e = 0;
+    var f = dr_frame_new(40, 36, 3, 1, 1, 8, 0, &e);
+    dr_frame_set_depths(f, depth_y, depth_c);
+    var c = 0;
+    while (c < 3) {
+        var d = dr_frame_plane_depth(f, c);
+        var j = 0;
+        while (j < dr_frame_plane_height(f, c)) {
+            var v = r(1 << d);
+            var i = 0;
+            while (i < dr_frame_plane_width(f, c)) {
+                v = dr_clip3(0, (1 << d) - 1, v + r((2 << (d - 3)) + 1) - (1 << (d - 3)));
+                var s = v;
+                if (rough != 0) { s = ((1 << d) - 1) * (v >> (d - 1)); }
+                dr_frame_set(f, c, i, j, s);
+                i = i + 1;
+            }
+            j = j + 1;
+        }
+        c = c + 1;
+    }
+    return f;
+}
+fn vector(): i64 {
+    var span = 65536;
+    var less = 32768;
+    if (r(4) != 0) {
+        span = 400;
+        less = 200;
+    }
+    var x = r(span) - less;
+    var y = r(span) - less;
+    return (x & 65535) | ((y & 65535) << 16);
+}
+fn quarters(turn): i64 {
+    var x = (4 * r(5)) + (turn & 3);
+    var y = (4 * r(5)) + (turn >> 2);
+    return x | (y << 16);
+}
+fn kat_unit(seed, depth_y, depth_c, uses, weigh, rough, want): i64 {
+    T_X = seed;
+    var f0 = drawn(depth_y, depth_c, rough);
+    var f1 = drawn(depth_y, depth_c, rough);
+    var e = 0;
+    var to = dr_frame_new(40, 40, 3, 1, 1, 8, 0, &e);
+    dr_frame_set_depths(to, depth_y, depth_c);
+    var sh = alloc(H265SH_SIZE);
+    dr_fill(sh, 0, H265SH_SIZE);
+    var x = 7;
+    var spilt = 0;
+    var turn = 0;
+    while (turn < 64) {
+        var w = 4 * (1 + r(8));
+        var h = 4 * (1 + r(8));
+        var px = 4 * r(11 - (w / 4));
+        var py = 4 * r(10 - (h / 4));
+        var v0 = vector();
+        var v1 = vector();
+        if (turn < 16) {
+            v0 = quarters(turn);
+            v1 = quarters(turn);
+        }
+        store64(sh + H265SH_DENOM_Y, r(8));
+        store64(sh + H265SH_DENOM_C, r(8));
+        var k = 0;
+        while (k < 6) {   # of entry 3 of list 0, and entry 2 of list 1
+            var at = sh + H265SH_WEIGHTS + (3 * 48) + (k * 16);
+            if (k > 2) { at = sh + H265SH_WEIGHTS + 768 + (2 * 48) + ((k - 3) * 16); }
+            var g = r(256) - 128;
+            store64(at, g + (1 << r(8)));
+            store64(at + 8, r(256) - 128);
+            k = k + 1;
+        }
+        var c = 0;
+        var j = 0;
+        var i = 0;
+        while (c < 3) {
+            j = 0;
+            while (j < dr_frame_plane_height(to, c)) {
+                i = 0;
+                while (i < dr_frame_plane_width(to, c)) {
+                    dr_frame_set(to, c, i, j, 51966);
+                    i = i + 1;
+                }
+                j = j + 1;
+            }
+            c = c + 1;
+        }
+        var a = f0;
+        var b = f1;
+        if ((uses & 1) == 0) { a = 0; }
+        if ((uses & 2) == 0) { b = 0; }
+        var table = 0;
+        if (weigh != 0) { table = sh; }
+        h265_mc_unit(T_Work, to, px, py, w, h, a, b, v0 | (v1 << 32), table, 3, 2);
+        c = 0;
+        while (c < 3) {
+            var s = c > 0;
+            var sum = 7;
+            j = 0;
+            while (j < dr_frame_plane_height(to, c)) {
+                i = 0;
+                while (i < dr_frame_plane_width(to, c)) {
+                    var own = (i >= (px >> s)) && (i < ((px + w) >> s)) && (j >= (py >> s)) && (j < ((py + h) >> s));
+                    if (own != 0) {
+                        sum = mix(sum, dr_frame_get(to, c, i, j));
+                    } else {
+                        spilt = spilt + (dr_frame_get(to, c, i, j) != 51966);
+                    }
+                    i = i + 1;
+                }
+                j = j + 1;
+            }
+            x = mix(x, sum & 0xFFFFFFFF);
+            c = c + 1;
+        }
+        turn = turn + 1;
+    }
+    if (x != want) { println(seed); }
+    assert_eq(x, want, "64 blocks as 8.5.3.3 predicts them");
+    assert_eq(spilt, 0, "and nothing written beside them");
+    return 0;
+}
+
+# ---- whole pictures ----
+fn state_seen(state): i64 {
+    var c = 0;
+    while (c < 3) {
+        var hash[16];   # bytes
+        md5_plane(dr_frame_plane_ptr(P_Frame, c), dr_frame_plane_stride(P_Frame, c) * 2,
+          dr_frame_plane_width(P_Frame, c), dr_frame_plane_height(P_Frame, c), dr_frame_plane_depth(P_Frame, c), &hash);
+        store64(T_Seen + (state * 8), mix(load64(T_Seen + (state * 8)), load64(&hash)));
+        c = c + 1;
+    }
+    return 0;
+}
+var S_Buf = 0;
+var S_Len = 0;
+fn hx_nibble(c): i64 {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+fn hx_add(s: cstring): i64 {
+    var i = 0;
+    while (load8(s + i) != 0) {
+        store8(S_Buf + S_Len, (hx_nibble(load8(s + i)) << 4) | hx_nibble(load8(s + i + 1)));
+        S_Len = S_Len + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, output): i64 {
+    store64(T_Seen, 7);
+    store64(T_Seen + 8, 7);
+    store64(T_Seen + 16, 7);
+    h265_dpb_reset(P_Dpb);
+    var n = states_run(S_Buf, S_Len, &state_seen);
+    S_Len = 0;
+    if ((n != pictures) || (load64(T_Seen + 16) != offset)) { println(seed); }
+    assert_eq(P_Err, DR_OK, "a random stream of P and B slices");
+    assert_eq(n, pictures, "every picture of it");
+    assert_eq(load64(T_Seen), constructed, "as constructed");
+    assert_eq(load64(T_Seen + 8), deblocked, "deblocked");
+    assert_eq(load64(T_Seen + 16), offset, "and offset");
+    return 0;
+}
+include "tests/h265/moves.cyr"
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_guard(1);
+    T_Work = h265_mc_new();
+    T_Seen = alloc(24);
+    S_Buf = alloc(65536);
+    kat_unit(1001, 8, 8, 1, 0, 0, -1389435454574365079);
+    kat_unit(1002, 8, 8, 1, 0, 1, 3345520661697551135);
+    kat_unit(1003, 8, 8, 1, 1, 0, -1902297950013797159);
+    kat_unit(1004, 8, 8, 1, 1, 1, 4009626229431360398);
+    kat_unit(1005, 8, 8, 2, 0, 0, 3401556031424583184);
+    kat_unit(1006, 8, 8, 2, 0, 1, 2254712610456218137);
+    kat_unit(1007, 8, 8, 2, 1, 0, 2350510905146544664);
+    kat_unit(1008, 8, 8, 2, 1, 1, 3727373819255414582);
+    kat_unit(1009, 8, 8, 3, 0, 0, 7941478889872385992);
+    kat_unit(1010, 8, 8, 3, 0, 1, -1469642744218328471);
+    kat_unit(1011, 8, 8, 3, 1, 0, 2346430597409546784);
+    kat_unit(1012, 8, 8, 3, 1, 1, 1752180639027106374);
+    kat_unit(1013, 9, 9, 1, 0, 0, -5951700690610551233);
+    kat_unit(1014, 9, 9, 1, 0, 1, -117180172967875050);
+    kat_unit(1015, 9, 9, 1, 1, 0, 9144324291209817007);
+    kat_unit(1016, 9, 9, 1, 1, 1, -4246547133576280067);
+    kat_unit(1017, 9, 9, 2, 0, 0, 7887659516807449445);
+    kat_unit(1018, 9, 9, 2, 0, 1, 1132885511307939621);
+    kat_unit(1019, 9, 9, 2, 1, 0, -1779591023305970128);
+    kat_unit(1020, 9, 9, 2, 1, 1, 1914449162958455217);
+    kat_unit(1021, 9, 9, 3, 0, 0, -8247987591713224461);
+    kat_unit(1022, 9, 9, 3, 0, 1, -5420087063173684905);
+    kat_unit(1023, 9, 9, 3, 1, 0, -1631547153229030186);
+    kat_unit(1024, 9, 9, 3, 1, 1, 7263399264821963691);
+    kat_unit(1025, 10, 10, 1, 0, 0, -3378245194746952719);
+    kat_unit(1026, 10, 10, 1, 0, 1, 7252338327415831212);
+    kat_unit(1027, 10, 10, 1, 1, 0, -521468320827128999);
+    kat_unit(1028, 10, 10, 1, 1, 1, -5363003129666697579);
+    kat_unit(1029, 10, 10, 2, 0, 0, 8067768807847087369);
+    kat_unit(1030, 10, 10, 2, 0, 1, 2119827774925281500);
+    kat_unit(1031, 10, 10, 2, 1, 0, -7783965899356257962);
+    kat_unit(1032, 10, 10, 2, 1, 1, -6368194476690034288);
+    kat_unit(1033, 10, 10, 3, 0, 0, -8681570517991821959);
+    kat_unit(1034, 10, 10, 3, 0, 1, -3415144491324955118);
+    kat_unit(1035, 10, 10, 3, 1, 0, -5707527337232826306);
+    kat_unit(1036, 10, 10, 3, 1, 1, 5216849575984015112);
+    kat_unit(1037, 8, 10, 1, 0, 0, 1172967144715069992);
+    kat_unit(1038, 8, 10, 1, 0, 1, -7745141135356785869);
+    kat_unit(1039, 8, 10, 1, 1, 0, 7375876502870249771);
+    kat_unit(1040, 8, 10, 1, 1, 1, -8696678071473689130);
+    kat_unit(1041, 8, 10, 2, 0, 0, -5380065991369985830);
+    kat_unit(1042, 8, 10, 2, 0, 1, 2243430727749184643);
+    kat_unit(1043, 8, 10, 2, 1, 0, -8734298384691254590);
+    kat_unit(1044, 8, 10, 2, 1, 1, -1461576003129684473);
+    kat_unit(1045, 8, 10, 3, 0, 0, 282178064666111132);
+    kat_unit(1046, 8, 10, 3, 0, 1, -4986536073806832106);
+    kat_unit(1047, 8, 10, 3, 1, 0, -101937907833532017);
+    kat_unit(1048, 8, 10, 3, 1, 1, 5521477037495053815);
+    assert_eq(states_init(), 1, "the decoder's records");
+    assert_eq(moves_all(), 103, "the streams of P and B slices");
+    var size = 0;
+    assert_eq(dr_alloc_guard_check(&size), 0, "nothing was written past a block");
+    var failed = assert_summary();
+    if (failed > 0) { return 1; }
+    return 0;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

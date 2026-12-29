@@ -602,7 +602,7 @@ def judged_h265(at, hm=None, ff=None, mine=None, code=None):
     """the verdicts of conformance-h265.py's sections hm and ff on that stream, some reading of it changed"""
     g = load('conformance-h265.py')
     g.WORK = at
-    v = g.Vector('v\t0\tv.bit\t0\t9\t2')
+    v = g.Vector('v\t0\tv.bit\t0\t9')
     v.stream = lambda: (b'\0\0\1\x42\1x\0\0\1\x26\1x', None)
     whole = [list(SPS265), list(SLICE265)]
 
@@ -705,67 +705,81 @@ def gate_h265_scope(at):
 
 @case
 def gate_h265_data(at):
-    """conformance-h265.py: the sections of the slices' data match when every word of every I slice's segment is HM's, and
-    not when one differs or a segment is missing, or when the driver could not be judged (gate_h265_driver has it run); HM
-    that does not read is no judge."""
+    """conformance-h265.py: the sections of the slices' data match when the words of every segment are HM's, by their number and
+    sum, and not when one differs, which is then named, or a segment is missing, or either side could not be judged."""
     g = load('conformance-h265.py')
     ref = g.load('h265_data_ref', 'scripts', 'refs', 'h265_data_ref.py')
     g.WORK, g.HM_KEPT, g.HM = at, os.path.join(at, 'kept'), os.path.join(at, 'hm')
-    open(g.HM, 'w').close()
-    v = g.Vector('v\t0\tv.bit\t0\t9\t2')
+    g.PROG, g.PROG_BINS = os.path.join(at, 'values'), os.path.join(at, 'bins')
+    v = g.Vector('v\t0\tv.bit\t0\t9')
     v.stream = lambda: (b'x', None)
-    bins, values = [ref.packed([2 << 28, 7]), ref.packed([9])], [ref.packed([5, 6]), ref.packed([8])]
-    hm = [(-1, 0, ref.I, bins[0], values[0]), (-1, 4, ref.P, b'', b''), (0, 0, ref.I, bins[1], values[1])]
+    good = [(-1, 0, ref.I, [2 << 28, 7], [5, 6]), (-1, 4, ref.P, [1], []), (0, 0, ref.B, [9], [8])]
 
-    def told(theirs=hm, b=bins, x=values, why=None, segments=2, sec='data'):
+    def program(path, body):
+        with open(path, 'w') as f:
+            f.write('#!/bin/sh\n' + body)
+        os.chmod(path, 0o755)
+
+    def told(hm=good, mine=good, errors=0, code=0, hm_code=0, sec='data', v=v):
+        """each program writes its sums, and its words where they are asked for"""
         shutil.rmtree(g.HM_KEPT, ignore_errors=True)
-        heads = [(-1, 0, ref.I), (0, 0, ref.I)][:segments]
-
-        def ours_(stream, wd):
-            os.makedirs(os.path.join(wd, 'build'), exist_ok=True)
-            return ([h + (w,) for h, w in zip(heads, x)], [h + (w,) for h, w in zip(heads, b)], None) if not why else (None, None, why)
-
-        def words(hm_, path):
-            if isinstance(theirs, str):
-                raise ref.Unjudged(theirs)
-            return theirs
-        g.our_words, ref.hm_words = ours_, words
+        said = [[], []]
+        for side, segments in enumerate((hm, mine)):
+            for k in (3, 4):
+                name = os.path.join(at, 'words-%d-%d' % (side, k))
+                with open(name, 'wb') as f:
+                    for s_ in segments:
+                        f.write(ref.packed([0xFFFFFFFF] + [x & 0xFFFFFFFF for x in s_[:3]] + s_[k]))
+                with open(name + '.sums', 'w') as f:
+                    for s_ in segments:
+                        f.write(' '.join(map(str, s_[:3] + (tuple(map(g.summed, s_[3:])) if side == 0 else (g.summed(s_[k]),)))) + '\n')
+                said[side].append(name)
+        program(g.HM, '[ -n "$HM_SUMS" ] && cat %s.sums > "$HM_SUMS"\n[ -n "$HM_DATA" ] && cat %s > "$HM_DATA" && cat %s > "$HM_VALUES"\nexit %d\n'
+                % (said[0][0], *said[0], hm_code))
+        for path, name in ((g.PROG_BINS, said[1][0]), (g.PROG, said[1][1])):
+            program(path, 'cat %s.sums > build/h265-sums.txt\n[ -e build/h265-words ] && cat %s > build/h265-data.bin\n'
+                    'echo SUMMARY nals=1 errors=%d\nexit %d\n' % (name, name, errors, code))
         return g.case(v, sec)[2:]
-    expect(told() == ('MATCHED', '2 segments, 6 words'), 'the sound reading: %s' % (told(),))
+
+    def other(n, k, words):
+        return [x[:k] + (words,) + x[k + 1:] if i == n else x for i, x in enumerate(good)]
+    expect(told() == ('MATCHED', '3 segments, 7 words'), 'the sound reading: %s' % (told(),))
     for what, args, says in (
-            ('a bin', dict(b=[ref.packed([2 << 28, 8]), bins[1]]), 'bins: word 1 of 2'),
-            ('a value', dict(x=[values[0], ref.packed([7])]), 'values: word 0 of 1'),
-            ('a word less', dict(b=[bins[0][:4], bins[1]]), 'bins: word 1 of 1 (2)'),
-            ('a segment less', dict(segments=1), 'drishti no more'),
-            ('a segment more', dict(theirs=hm[:1]), 'no more, drishti'),
-            ('no I slice at all', dict(theirs=[], segments=0), 'cannot judge'),
-            ('a driver that fails', dict(why='exit 1'), 'exit 1'),
-            ('an HM that dies', dict(theirs='HM stopped'), 'HM stopped')):
+            ('a bin', dict(mine=other(0, 3, [2 << 28, 8])), 'POC -1, segment 0, bins: word 1 of 2'),
+            ('a value', dict(mine=other(2, 4, [7])), 'POC 0, segment 0, values: word 0 of 1'),
+            ('a word less', dict(mine=other(0, 3, [2 << 28])), 'bins: word 1 of 1 (2)'),
+            ('a word more, of 0', dict(mine=other(1, 4, [0])), 'POC -1, segment 4, values: word 0 of 1 (0)'),
+            ('a segment less', dict(mine=good[:2]), 'drishti no more'),
+            ('a segment more', dict(hm=good[:2]), 'no more, drishti'),
+            ('a slice of another type', dict(mine=[good[0], (-1, 4, ref.B, [1], []), good[2]]), 'segment 1: (-1, 4, 1), drishti (-1, 4, 0)'),
+            ('no slice at all', dict(hm=[], mine=[]), 'cannot judge'),
+            ('a segment that does not parse', dict(errors=1), 'errors=1'),
+            ('a driver that fails', dict(code=1), 'exit 1'),
+            ('an HM that dies', dict(hm_code=1), 'HM stopped')):
         got = told(**args)
         expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
     # (where HM's words begin: a mark of all ones, but not a PicOrderCntVal of -1, nor levels that look like one askew)
     raw = ref.packed([0xFFFFFFFF, 0xFFFFFFFF, 0, 2, 0xFFFF0001, 0x0001FFFF, 0xFFFFFFFF, 3, 0, 1])
-    expect([s[:3] for s in ref.split(raw)] == [(-1, 0, 2), (3, 0, 1)] and len(ref.split(raw)[0][3]) == 8, 'the segments')
-    os.remove(g.HM)
-    expect(told()[0] == 'SKIPPED', 'without HM: %s' % (told(),))
-    # the random streams: HM must read what was written, too
-    open(g.HM, 'w').close()
+    expect([x[:3] for x in ref.split(raw)] == [(-1, 0, 2), (3, 0, 1)] and len(ref.split(raw)[0][3]) == 8, 'the segments')
     was = ref.SPEC, ref.Tables, ref.random_stream
+    # the random streams: HM must read what was written, too
     ref.SPEC, ref.Tables = g.HM, lambda: None
     wrote = types.SimpleNamespace(words=[2 << 28, 7], values=[5, 6])
     ref.random_stream = lambda seed, tables: (b'%d' % seed, [(0, wrote)], None, None, None)
-    one = dict(theirs=[(0, 0, ref.I, bins[0], values[0])], segments=1)
+    one = [(0, 0, ref.I, [2 << 28, 7], [5, 6])]
 
-    def random_(**args):
-        told(**args)   # (sets the readings up)
-        g.our_words = (lambda f: lambda s, wd: tuple([(0,) + x[1:] for x in y] if y else y for y in f(s, wd)))(g.our_words)
-        return g.case(g.Seeds(0), 'random')[2:]
-    expect(random_(**one) == ('MATCHED', '10 segments, 40 words'), 'random streams: %s' % (random_(**one),))
-    wrote.values = [5, 7]
-    expect(random_(**one) == ('REGRESSED', 'seed 1: HM does not read what was written'), 'written: %s' % (random_(**one),))
-    ref.SPEC = os.path.join(at, 'none')
-    expect(random_(**one)[0] == 'SKIPPED', 'without the standard')
-    ref.SPEC, ref.Tables, ref.random_stream = was   # (the ports of the cases behind this one build on them)
+    def random_():
+        return told(hm=one, mine=one, sec='random', v=g.Seeds(0))
+    try:
+        expect(random_() == ('MATCHED', '10 segments, 40 words'), 'random streams: %s' % (random_(),))
+        wrote.values = [5, 7]
+        expect(random_() == ('REGRESSED', 'seed 1: HM does not read what was written'), 'written: %s' % (random_(),))
+        ref.SPEC = os.path.join(at, 'none')
+        expect(random_()[0] == 'SKIPPED', 'without the standard')
+    finally:
+        ref.SPEC, ref.Tables, ref.random_stream = was   # (the ports of the cases behind this one build on them)
+    g.HM = os.path.join(at, 'no-hm')
+    expect(g.case(v, 'data')[2] == 'SKIPPED', 'without HM')
 
 
 @case
@@ -779,20 +793,17 @@ def gate_h265_driver(at):
     with zipfile.ZipFile(zipped, 'w') as z:
         z.writestr('v.bit', b'\0\0\1\x26\1x')
     with open(zipped, 'rb') as f:
-        t.write('tests/h265/hevc_v1.tsv', 'v\t%s\tv.bit\t0\t9\t2\n' % hashlib.sha256(f.read()).hexdigest())
+        t.write('tests/h265/hevc_v1.tsv', 'v\t%s\tv.bit\t0\t9\n' % hashlib.sha256(f.read()).hexdigest())
     t.write('tests/h265/beyond.tsv', '')
-    t.edit('scripts/conformance-h265.py', '\nDUE = 14 ', '\nDUE = 1 ')
-    head = struct.pack('<4I', 0xFFFFFFFF, 0, 0, 2)
-    for name, words in (('bins', head + b'\1\0\0\x10'), ('values', head + b'\2\0\0\x70')):
-        with open(t.path(name), 'wb') as f:
-            f.write(words)
-    t.write('ref/hm/bin/TAppDecoderAnalyserStatic', '#!/bin/sh\ncp %s "$HM_DATA"; cp %s "$HM_VALUES"\n' % (t.path('bins'), t.path('values')))
+    for name, text in (('bins', '0 0 2 1:0a\n'), ('values', '0 0 2 1:0b\n'), ('both', '0 0 2 1:0a 1:0b\n')):
+        t.write(name, text)
+    t.write('ref/hm/bin/TAppDecoderAnalyserStatic', '#!/bin/sh\n[ -n "$HM_SUMS" ] && cp %s "$HM_SUMS"\nfor f in "$HM_DATA" "$HM_VALUES"; do [ -n "$f" ] && : > "$f"; done\nexit 0\n' % t.path('both'))
     os.chmod(t.path('ref/hm/bin/TAppDecoderAnalyserStatic'), 0o755)
 
     def compiler(bins='bins', errors=0, code=0, write=True):   # what `cyrius build` makes: a driver that knows its answer
         body = ('kind=values; for a; do [ "$a" = H265_TRACE_BINS ] && kind=%s; out=$a; done\n' % bins)
         if write:
-            body += ('printf \'#!/bin/sh\\ncp %s/%%s build/h265-data.bin\\necho SUMMARY nals=1 ctus=1 errors=%d\\nexit %d\\n\' $kind > $out\n'
+            body += ('printf \'#!/bin/sh\\ncp %s/%%s build/h265-sums.txt\\necho SUMMARY nals=1 ctus=1 errors=%d\\nexit %d\\n\' $kind > $out\n'
                      'chmod +x $out\n' % (t.at, errors, code))
         t.stub('cyrius', body + 'exit 0\n')
     gate = ('python3', '-I', 'scripts/conformance-h265.py')
@@ -801,14 +812,10 @@ def gate_h265_driver(at):
     expect('1 matched, 0 REGRESSED' in t.green(*gate, env=env), 'the sound run')
     for what, args, says in (('a driver that fails', dict(code=1), 'ended with exit 1'),
                              ('a segment that does not parse', dict(errors=1), 'errors=1'),
-                             ('the define that does not take', dict(bins='values'), 'bins: word 0'),
+                             ('the define that does not take', dict(bins='values'), 'v '),
                              ('a build that writes nothing, the last one still there', dict(write=False), 'driver build FAILED')):
         compiler(**args)
         t.red(says, *gate, env=env)
-    # a manifest that asks for less than was asked when the release was made
-    compiler()
-    t.edit('tests/h265/hevc_v1.tsv', '\t2\n', '\t3\n')
-    t.red('the manifest has 0 streams', *gate, env=env)
     # a stream of a later version that decodes is held to all that one of the first is
     g, asked = load('conformance-h265.py'), []
     v = g.Beyond('RExt\tv\t0\tv.bit\tdecodes')
@@ -816,12 +823,10 @@ def gate_h265_driver(at):
     g.done = lambda *a: (a[0], a[1].name, 'MATCHED', a[2])
     v.stream = lambda: (b'x', None)
     for out, hm, verdict in (((3, 'm', 0, 'none', None), 'm', 'MATCHED'), ((3, 'm', 0, 'none', None), 'n', 'REGRESSED'),
-                             ((0, 'm', 0, 'none', None), 'm', 'REGRESSED'), ((1, 'm', 7, 'not-yet', None), 'n', 'MATCHED'),
-                             ((1, 'm', 7, 'not-yet', None), 'early', 'REGRESSED'),
+                             ((0, 'm', 0, 'none', None), 'm', 'REGRESSED'),
                              ((1, 'm', 7, 'bit-depth', None), 'm', 'REGRESSED'), ((1, 'm', 57, 'none', None), 'm', 'REGRESSED'),
                              ((None,) * 4 + ('exit 1',), 'm', 'REGRESSED')):
         g.decoded, g.hm_file, asked[:] = lambda stream, wd: out, lambda stream, wd: (hm, None), []
-        g.stopped_early, g.BEGUN['pictures'] = lambda stream, wd: 'too early' if hm == 'early' else None, 2
         got = g.scope_case(v)
         expect(got[2] == verdict, 'a stream that decodes, %s where HM has %s: %s' % (out, hm, got))
         expect(asked == ['hm', 'ff', 'refs', 'data', 'pictures'], 'a stream that decodes: %s' % asked)
@@ -830,9 +835,9 @@ def gate_h265_driver(at):
 
 @case
 def gate_h265_pictures(at):
-    """conformance-h265.py: the pictures of I slices match when each is HM's in each of its states, and not when a component
-    of one differs in any, one is missing, a unit failed, the driver did, or there was none to judge; and the random ones
-    only when they are the port's as well."""
+    """conformance-h265.py: the pictures match when each is HM's in each of its states, and not when a component of one differs
+    in any, one is missing or of other slices, a unit failed, the driver did, or there was none to judge; and the random
+    ones only when they are the port's as well."""
     g = load('conformance-h265.py')
     ref = g.load('h265_pic_ref', 'scripts', 'refs', 'h265_pic_ref.py')
     g.WORK, g.HM_KEPT, g.HM = at, os.path.join(at, 'kept'), os.path.join(at, 'hm')
@@ -840,12 +845,11 @@ def gate_h265_pictures(at):
     out = {'decoded': (1, 'm', 0, 'none', None), 'hm': ('m', None)}   # the streaming decoder's file, and HM's
     g.decoded, g.hm_file = lambda stream, wd: out['decoded'], lambda stream, wd: out['hm']
     open(g.HM, 'w').close()
-    v = g.Vector('v\t0\tv.bit\t0\t9\t2')
+    v = g.Vector('v\t0\tv.bit\t0\t9')
     v.stream = lambda: (b'x', None)
-    good = [(poc, 0, state, ['%dy%d' % (poc, state), 'u', 'v']) for poc in (0, 4) for state in range(3)]
-    other = [(2, 1, state, ['p', 'p', 'p']) for state in range(3)]
+    good = [(poc, poc // 4, state, ['%dy%d' % (poc, state), 'u', 'v']) for poc in (0, 4) for state in range(3)]
 
-    def told(mine=good, hm=good[:3] + other + good[3:], error=0, code=0, count=None, sec='pictures', v=v):
+    def told(mine=good, hm=good[:3] + [(a, 9 * b, c, d) for a, b, c, d in good[3:]], error=0, code=0, count=None, sec='pictures', v=v):
         shutil.rmtree(g.HM_KEPT, ignore_errors=True)
         text = ''.join('%d %d %d %s\n' % (a, b, c, ','.join(d)) for a, b, c, d in mine)
         with open(g.PROG_PICTURES, 'w') as f:
@@ -859,23 +863,24 @@ def gate_h265_pictures(at):
             return hm
         ref.hm_pictures = pictures
         return g.case(v, sec)[2:]
-    expect(told() == ('MATCHED', '2 pictures of I slices'), 'the sound reading: %s' % (told(),))
+    expect(told() == ('MATCHED', '2 pictures'), 'the sound reading: %s' % (told(),))
 
     def wrong(k, c):
         out = [(a, b, s_, d[:]) for a, b, s_, d in good]
         out[k][3][c] = 'x'
         return out
     for what, args, says in (
-            ('luma as constructed', dict(mine=wrong(0, 0)), 'picture 0 of I slices, POC 0, constructed: Y differ'),
-            ('Cb as deblocked', dict(mine=wrong(4, 1)), 'picture 1 of I slices, POC 4, deblocked: Cb differ'),
+            ('luma as constructed', dict(mine=wrong(0, 0)), 'picture 0, POC 0, constructed: Y differ'),
+            ('Cb as deblocked', dict(mine=wrong(4, 1)), 'picture 1, POC 4, deblocked: Cb differ'),
             ('Cr as offset', dict(mine=wrong(5, 2)), 'POC 4, offset: Cr differ'),
-            ('a picture less', dict(mine=good[:3]), '2 pictures of I slices, drishti 1'),
-            ('a picture more', dict(hm=good[:3]), '1 pictures of I slices, drishti 2'),
+            ('a picture less', dict(mine=good[:3]), '2 pictures, drishti 1'),
+            ('a picture more', dict(hm=good[:3]), '1 pictures, drishti 2'),
             ('lines missing', dict(mine=good[:5], count=2), 'drishti 1'),
             ('another order', dict(mine=good[3:] + good[:3]), 'drishti has POC 4'),
+            ('P slices where HM has I slices', dict(mine=good[:3] + [(a, 0, c, d) for a, b, c, d in good[3:]]), 'drishti has POC 4'),
             ('a unit that fails', dict(error=57), 'error=57'),
             ('a driver that fails', dict(code=1), 'exit 1'),
-            ('no I slice at all', dict(mine=[], hm=other), 'cannot judge'),
+            ('no picture at all', dict(mine=[], hm=[]), 'cannot judge'),
             ('an HM that dies', dict(hm='HM stopped'), 'HM stopped'),
             ('an HM without a state', dict(hm=good[:2]), 'HM does not have each picture in three states')):
         got = told(**args)
@@ -897,7 +902,7 @@ def gate_h265_pictures(at):
         expect(drawn(mine=one, hm=one) == ('MATCHED', '10 pictures, 640 luma samples'), 'random pictures: %s' % (drawn(mine=one, hm=one),))
         expect(drawn(mine=one[:2] + [good[2]], hm=one)[0] == 'REGRESSED', "random pictures that are not HM's")
         for what, how in (('another file', (1, 'n', 0, 'none', None)), ('no picture', (0, 'm', 0, 'none', None)),
-                          ('a refusal', (1, 'm', 7, 'not-yet', None)), ('a driver that fails', (None,) * 4 + ('exit 1',))):
+                          ('a refusal', (1, 'm', 7, 'bit-depth', None)), ('a driver that fails', (None,) * 4 + ('exit 1',))):
             out['decoded'] = how
             expect(drawn(mine=one, hm=one)[0] == 'REGRESSED', 'random pictures, of which the streaming decoder makes ' + what)
         out['decoded'], out['hm'] = (1, 'm', 0, 'none', None), (None, 'HM stopped')
@@ -905,7 +910,7 @@ def gate_h265_pictures(at):
         out['hm'] = 'm', None
         made[1][2] = b'other'
         expect(drawn(mine=one, hm=one) == ('REGRESSED', 'seed 1: HM does not make the picture the port makes'), "HM's that are not the port's")
-        expect(drawn(mine=[], hm=other)[0] == 'REGRESSED', 'random pictures that are none')
+        expect(drawn(mine=[], hm=[])[0] == 'REGRESSED', 'random pictures that are none')
         pic.shown = {(0,)}
         expect(told(sec='drawn', v=g.Variety())[0] == 'REGRESSED', 'random pictures that lack what they had')
         ref.data.SPEC = os.path.join(at, 'none')
@@ -916,41 +921,28 @@ def gate_h265_pictures(at):
 
 @case
 def gate_h265_decode(at):
-    """conformance-h265.py: a stream of this release matches by the MD5 of what the streaming decoder writes, and by nothing
-    else; one of a later release when it is refused as not decoded yet where HM finds the first P or B slice, and not when it
-    is decoded in silence or refused elsewhere. The random ones in another order: when it is HM's file."""
+    """conformance-h265.py: a stream matches by the MD5 of what the streaming decoder writes, and by nothing else. The random
+    ones in another order: when it is HM's file."""
     g = load('conformance-h265.py')
     ref = g.load('h265_out_ref', 'scripts', 'refs', 'h265_out_ref.py')
     g.WORK, g.PROG_DECODE, g.HM_PLAIN = at, os.path.join(at, 'driver'), os.path.join(at, 'hm')
     md5 = hashlib.md5(b'pictures').hexdigest()
 
-    def told(since=2, says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0,
-             begun=3, poc=-4, read=((0, 0), (8, 0), (-4, 2), (4, 0))):
-        g.hm_every_picture = lambda stream, path: ([(*p, []) for p in read], None) if read is not None else (None, 'HM stopped')
-        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\necho SUMMARY pictures=3 error=%d refusal=%s begun=%d poc=%d\nexit %d' % (
-            says, error, refusal, begun, poc, code)),
+    def told(says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0):
+        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\necho SUMMARY pictures=3 error=%d refusal=%s\nexit %d' % (says, error, refusal, code)),
                            (g.HM_PLAIN, 'printf %s > "$6"\nexit %d' % (hm, hm_code))):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)
             os.chmod(name, 0o755)
-        v = g.Orders(0) if sec == 'order' else g.Vector('v\t0\tv.bit\t%s\t9\t%d' % (md5, since))
+        v = g.Orders(0) if sec == 'order' else g.Vector('v\t0\tv.bit\t%s\t9' % md5)
         v.stream = lambda: (b'x', None)
         return g.case(v, sec)[2:]
     expect(told() == ('MATCHED', '3 pictures, the published MD5'), 'the sound reading: %s' % (told(),))
-    later = g.RELEASE + 1
-    got = told(since=later, error=7, refusal='not-yet')
-    expect(got[0] == 'MATCHED' and 'refused, not-yet' in got[1], 'a later stream: %s' % (got,))
     for what, args, says in (
             ('another picture', dict(says='others'), 'published'),
             ('an error', dict(error=57), 'error 57'),
-            ('a refusal', dict(error=7, refusal='not-yet'), 'refusal not-yet'),
-            ('a driver that fails', dict(code=1), 'exit 1'),
-            ('a later stream that decodes', dict(since=later), 'nobody has decoded it yet'),
-            ('a later stream refused in the picture before', dict(since=later, error=7, refusal='not-yet', begun=2), 'in picture 2, POC -4; the first'),
-            ('a later stream refused in another picture', dict(since=later, error=7, refusal='not-yet', poc=4), 'POC 4; the first'),
-            ('a later stream without P or B slices', dict(since=later, error=7, refusal='not-yet', read=((0, 0),)), 'HM finds no P or B slice'),
-            ('a later stream HM does not read', dict(since=later, error=7, refusal='not-yet', read=None), 'HM stopped'),
-            ('a later stream refused for something else', dict(since=later, error=7, refusal='bit-depth'), 'bit-depth')):
+            ('a refusal', dict(error=7, refusal='bit-depth'), 'refusal bit-depth'),
+            ('a driver that fails', dict(code=1), 'exit 1')):
         got = told(**args)
         expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
     spec, tables, drawn = ref.data.SPEC, ref.pics.Tables, ref.drawn
@@ -968,6 +960,55 @@ def gate_h265_decode(at):
             expect(g.order_case(g.Variety())[2] == verdict, what)
     finally:
         ref.data.SPEC, ref.pics.Tables, ref.drawn = spec, tables, drawn
+
+
+@case
+def gate_h265_moves(at):
+    """conformance-h265.py: a random stream of P and B slices matches when drishti's data, pictures and file are HM's, and HM's
+    data and pictures are the port's: any of the five that is not is a regression; and the streams are different ones."""
+    g = load('conformance-h265.py')
+    ref = g.load('h265_inter_ref', 'scripts', 'refs', 'h265_inter_ref.py')
+    g.WORK = at
+    was = ref.data.SPEC, ref.work, ref.random_stream, ref.stream_of
+    ref.data.SPEC, ref.work = __file__, lambda: (None, None, None, None)
+    coder = types.SimpleNamespace(words=[1, 2], values=[3])
+    states = [[b'%d%d' % (n, c) for c in range(3)] for n in range(3)]
+    pic = types.SimpleNamespace(poc=4, seen={('merge', 1)}, shown={('strength', 1)})
+    ref.random_stream = lambda seed, *a: ([b'%d' % seed], [(pic, [(0, coder)], states)], None, None)
+    ref.stream_of = lambda units: units[0]
+    sums = [(4, 0, 1, g.summed([1, 2]), g.summed([3]))]
+    drawn = [(4, 1, [(4, n, ','.join(hashlib.md5(b).hexdigest() for b in state)) for n, state in enumerate(states)])]
+
+    def told(data=None, sums=sums, pictures=None, drawn=drawn, file=(1, 'm', 0, 'none', None), hm=('m', None), v=g.Moves(0)):
+        g.data_case = lambda v, a, b, wd: (data, 1, 3)
+        g.hm_sums = lambda stream, path: (sums, None)
+        g.pictures_case = lambda a, b, wd: (pictures, drawn)
+        g.decoded, g.hm_file = lambda stream, wd: file, lambda stream, wd: hm
+        return g.case(v, 'moves')[2:]
+    try:
+        expect(told() == ('MATCHED', '20 streams, 20 pictures, 60 words'), 'the sound reading: %s' % (told(),))
+        for what, args, says in (
+                ("drishti's data", dict(data='bins: word 1'), 'bins: word 1'),
+                ("HM's data, the port's not", dict(sums=[sums[0][:4] + (g.summed([4]),)]), 'moves a block elsewhere'),
+                ("drishti's pictures", dict(pictures='Y differ'), 'Y differ'),
+                ("HM's pictures, the port's not", dict(drawn=[(4, 1, [(4, n, 'x,y,z') for n in range(3)])]), 'the pictures the port makes'),
+                ('a picture less out', dict(file=(0, 'm', 0, 'none', None)), '0 pictures of 1'),
+                ('an error', dict(file=(1, 'm', 59, 'none', None)), 'error 59'),
+                ('another file', dict(hm=('n', None)), 'another file than HM'),
+                ('an HM that dies', dict(hm=(None, 'HM stopped')), 'HM stopped')):
+            got = told(**args)
+            expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
+        g.MOVED = 2
+        expect(told(v=g.Variety())[0] == 'MATCHED', '400 streams of their own: %s' % (told(v=g.Variety()),))
+        g.MOVED = 3
+        expect(told(v=g.Variety())[0] == 'REGRESSED', 'streams that lack something pass')
+        g.MOVED = 2
+        ref.stream_of = lambda units: b'7'
+        expect(told(v=g.Variety())[0] == 'REGRESSED', 'one stream 400 times passes')
+        ref.data.SPEC = os.path.join(at, 'none')
+        expect(told()[0] == 'SKIPPED', 'without the standard')
+    finally:
+        ref.data.SPEC, ref.work, ref.random_stream, ref.stream_of = was
 
 
 @case

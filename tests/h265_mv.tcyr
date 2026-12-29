@@ -1,0 +1,97 @@
+# tests/h265_mv.tcyr — what P and B slices say (src/h265_cu.cyr) and where their blocks go (src/h265_mv.cyr), 0.10.3:
+# small random streams of several pictures (tests/h265/moves.cyr) against scripts/refs/h265_inter_ref.py, a port of the
+# standard's text that HM agrees with, bin for bin (H265_TRACE_BINS is defined here) and vector for vector; and by hand
+# what those do not have: a picture that is missing, memory, and data that are wrong.
+#define H265_TRACE_BINS
+include "src/main.cyr"
+include "tests/h265/words.cyr"
+include "tests/h265/run.cyr"
+
+var T_Streams = 0;
+var T_Quick = 0;     # 1: the stream is run and held to nothing
+var T_Err = 0;
+fn sum_of_words(): i64 {
+    var x = 7;
+    var i = 0;
+    while (i < H265w_Len) {
+        x = mix(x, load32(H265w_Buf + i));
+        i = i + 4;
+    }
+    return x;
+}
+fn again(): i64 {   # the stream from its beginning, as if nothing had come before
+    h265_dpb_reset(R_Dpb);
+    return run_stream(0 - 1);
+}
+fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, output): i64 {
+    R_Bins = 0;
+    var e = again();
+    if (T_Quick != 0) {
+        if (T_Err == DR_OK) { T_Err = e; }
+        R_Len = 0;
+        return 0;
+    }
+    assert_eq(e, DR_OK, "a random stream of P and B slices parses");
+    var x = sum_of_words();
+    if (x != values) { println(seed); }
+    assert_eq(x, values, "its values, and each vector and reference index");
+    R_Bins = 1;
+    assert_eq(again(), DR_OK, "again");
+    assert_eq(sum_of_words(), bins, "every bin with its range");
+    T_Streams = T_Streams + 1;
+    R_Len = 0;
+    return 0;
+}
+include "tests/h265/moves.cyr"
+
+# ---- 8.5.3.2.7: a vector scaled ----
+var T_X = 0;
+fn r(n): i64 {
+    T_X = ((T_X * 1103515245) + 12345) & 0x7FFFFFFF;
+    return (T_X >> 8) % n;
+}
+fn kat_scaled(want): i64 {
+    T_X = 77;
+    var x = 7;
+    var td = 0 - 128;
+    while (td < 128) {
+        var k = 0;
+        while ((k < 12) && (td != 0)) {
+            var tb = r(256) - 128;
+            var a = r(65536) - 32768;
+            var b = r(65536) - 32768;
+            x = mix(x, h265_mv_scaled((a & 65535) | ((b & 65535) << 16), td, tb));
+            k = k + 1;
+        }
+        td = td + 1;
+    }
+    assert_eq(x, want, "vectors scaled by every distance");
+    assert_eq(h265_mv_scaled(0x12345678, 0, 5), 0x12345678, "but by none of 0, which no stream has");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_guard(1);
+    dr_tr_enable(4194304, 16);
+    DR_TR_ON = 0;
+    run_init();
+    assert_eq(run_moves(), 1, "the motion's record");
+    assert_eq(moves_all(), 103, "the streams of P and B slices");
+    assert_eq(T_Streams, 103, "each held to the port");
+    kat_scaled(-3880571282579070778);
+    # all of them again, with no memory taken but what a stream's own sets and words want
+    T_Quick = 1;
+    moves_all();
+    assert_eq(T_Err, DR_OK, "the same again");
+    var before = load64(R_Mv + H265MV_ROOM);
+    moves_all();
+    assert_eq(load64(R_Mv + H265MV_ROOM), before, "the grids are as large as they were");
+    var size = 0;
+    assert_eq(dr_alloc_guard_check(&size), 0, "nothing was written past a block");
+    var failed = assert_summary();
+    if (failed > 0) { return 1; }
+    return 0;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

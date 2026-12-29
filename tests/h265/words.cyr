@@ -7,6 +7,9 @@
 var H265w_Buf = 0;     # the words, 32 bits each, the bytes there are and those there is room for
 var H265w_Len = 0;
 var H265w_Room = 0;
+var H265w_Sums = 0;    # 1: words are counted and summed as HM_SUMS has it, and not kept
+var H265w_N = 0;
+var H265w_X = 0;
 var H265w_Dense = 0;   # 1024 i64: a transform block's levels by their place
 
 fn h265w_init(room): i64 {
@@ -18,6 +21,11 @@ fn h265w_init(room): i64 {
     return 0;
 }
 fn h265w_word(w): i64 {
+    if (H265w_Sums != 0) {
+        H265w_N = H265w_N + 1;
+        H265w_X = (H265w_X * 1000003) ^ (w & 4294967295);
+        return 0;
+    }
     if (H265w_Len == H265w_Room) {
         var b = alloc(H265w_Room * 2);
         dr_copy(b, H265w_Buf, H265w_Len);
@@ -119,6 +127,31 @@ fn h265w_pcm(d, cu): i64 {
     }
     return 0;
 }
+# a prediction unit, as h265_mv_ctu leaves it
+fn h265w_pu(pu): i64 {
+    var f = load32(pu + H265PU_FLAGS);
+    var merged = f & H265PU_MERGED;
+    var refs = load32(pu + H265PU_REFS);
+    var uses = ((refs & 255) != 0) | ((refs > 255) << 1);
+    h265w_word((9 << 28) | load32(pu + H265PU_W) | (load32(pu + H265PU_H) << 8) | (merged << 16)
+      | (load32(pu + H265PU_MERGE) << 17) | (uses << 20));
+    h265w_word(load32(pu + H265PU_X) | (load32(pu + H265PU_Y) << 16));
+    var x = 0;
+    while (x < 2) {
+        var r = (refs >> (x * 8)) & 255;
+        if (r != 0) {
+            if (merged == 0) {
+                h265w_word(load16(pu + H265PU_MVD + (x * 4)));
+                h265w_word(load16(pu + H265PU_MVD + (x * 4) + 2));
+            }
+            h265w_word((r - 1) | (((f >> (x + 1)) & 1) << 8));
+            h265w_word(load16(pu + H265PU_MV + (x * 4)));
+            h265w_word(load16(pu + H265PU_MV + (x * 4) + 2));
+        }
+        x = x + 1;
+    }
+    return 0;
+}
 # A CTU's, the one at address rs: its SAO, then each coding unit behind its transform units
 fn h265w_values(d, rs): i64 {
     h265w_sao(load64(d + H265SD_SAO) + (rs * H265SAO_SIZE));
@@ -138,6 +171,8 @@ fn h265w_values(d, rs): i64 {
         var f = load32(cu + H265CU_FLAGS);
         var v = (7 << 28) | (load32(cu + H265CU_LOG2) << 24) | (load64(cu + H265CU_QP) & 255);
         if ((f & H265CU_INTRA) != 0) { v = v | (1 << 23); }
+        if ((f & H265CU_SKIP) != 0) { v = v | (1 << 17); }
+        v = v | (load32(cu + H265CU_PART) << 20);
         if ((f & H265CU_NXN) != 0) { v = v | (3 << 20); }
         if ((f & H265CU_BYPASS) != 0) { v = v | (1 << 19); }
         if ((f & H265CU_IPCM) != 0) { v = v | (1 << 18); }
@@ -145,9 +180,15 @@ fn h265w_values(d, rs): i64 {
         h265w_word(load32(cu + H265CU_X) | (load32(cu + H265CU_Y) << 16));
         if ((f & H265CU_IPCM) != 0) {
             h265w_pcm(d, cu);
-        } else {
+        } elif ((f & H265CU_INTRA) != 0) {
             h265w_word(load32(cu + H265CU_MODES));
             h265w_word(load32(cu + H265CU_MODE_C));
+        } else {
+            var p = 0;
+            while (p < load32(cu + H265CU_PUS)) {
+                h265w_pu(load64(d + H265SD_PUS) + ((load32(cu + H265CU_PU) + p) * H265PU_SIZE));
+                p = p + 1;
+            }
         }
         k = k + 1;
     }
@@ -163,14 +204,37 @@ fn h265w_sound(d): i64 {
     if (load64(d + H265SD_NLEVEL) > H265SD_MOST_LEVELS) { return 0; }
     var k = 0;
     var tus = 0;
+    var pus = 0;
     var levels = 0;
+    if (load64(d + H265SD_NPU) > H265SD_MOST_PU) { return 0; }
     while (k < ncu) {
         var cu = load64(d + H265SD_CUS) + (k * H265CU_SIZE);
         var log2 = load32(cu + H265CU_LOG2);
         var f = load32(cu + H265CU_FLAGS);
         if (load32(cu + H265CU_TU) != tus) { return 0; }
         if ((load64(cu + H265CU_QP) < (0 - load64(d + H265SD_QP_BD))) || (load64(cu + H265CU_QP) > 51)) { return 0; }
-        if ((f & H265CU_INTRA) == 0) { return 0; }
+        var inter = (f & H265CU_INTRA) == 0;
+        if (load32(cu + H265CU_PU) != pus) { return 0; }
+        var covered = 0;   # the prediction units cover an inter unit, each inside it
+        var q = 0;
+        while (q < load32(cu + H265CU_PUS)) {
+            var pu = load64(d + H265SD_PUS) + (pus * H265PU_SIZE);
+            var px = load32(pu + H265PU_X) - load32(cu + H265CU_X);
+            var py = load32(pu + H265PU_Y) - load32(cu + H265CU_Y);
+            covered = covered + (load32(pu + H265PU_W) * load32(pu + H265PU_H));
+            if ((px < 0) || (py < 0) || ((px + load32(pu + H265PU_W)) > (1 << log2))) { return 0; }
+            if ((py + load32(pu + H265PU_H)) > (1 << log2)) { return 0; }
+            if (load32(pu + H265PU_MERGE) >= load64(d + H265SD_MERGE)) { return 0; }
+            var x = 0;
+            while (x < 2) {
+                if (load8(pu + H265PU_REFS + x) > load64(d + H265SD_REFS + (x * 8))) { return 0; }
+                x = x + 1;
+            }
+            pus = pus + 1;
+            q = q + 1;
+        }
+        if (covered != (inter << (2 * log2))) { return 0; }
+        if ((inter != 0) && (load64(d + H265SD_TYPE) == H265_SLICE_I)) { return 0; }
         var area = 0;
         var chroma = 0;
         var i = 0;
@@ -188,7 +252,7 @@ fn h265w_sound(d): i64 {
             tus = tus + 1;
             i = i + 1;
         }
-        if ((f & H265CU_IPCM) != 0) {
+        if (((f & (H265CU_IPCM | H265CU_SKIP)) != 0) || ((inter != 0) && (area == 0))) {
             if (load32(cu + H265CU_TUS) != 0) { return 0; }
         } else {   # the transform units cover the coding unit, and their chroma blocks its chroma
             if ((area != (1 << (2 * log2))) || (chroma != (area >> 2))) { return 0; }
@@ -196,7 +260,19 @@ fn h265w_sound(d): i64 {
         }
         k = k + 1;
     }
-    return (tus == ntu) && (levels == load64(d + H265SD_NLEVEL));
+    return (tus == ntu) && (pus == load64(d + H265SD_NPU)) && (levels == load64(d + H265SD_NLEVEL));
+}
+
+# and of its prediction units behind h265_mv_ctu: each goes to one picture or two, of those its slice has
+fn h265w_goes(d): i64 {
+    var k = 0;
+    while (k < load64(d + H265SD_NPU)) {
+        var refs = load32(load64(d + H265SD_PUS) + (k * H265PU_SIZE) + H265PU_REFS);
+        if ((refs == 0) || ((refs & 255) > load64(d + H265SD_REFS))) { return 0; }
+        if ((refs >> 8) > load64(d + H265SD_REFS + 8)) { return 0; }
+        k = k + 1;
+    }
+    return 1;
 }
 
 # ---- The bins: what the engine traced (H265_TRACE_BINS), the context variable's number made HM's class of its element
@@ -205,13 +281,19 @@ fn h265w_class(c): i64 {
     if (c < H265CTX_SPLIT_CU_FLAG) { return 32; }
     if (c < H265CTX_CU_TRANSQUANT_BYPASS_FLAG) { return 10; }
     if (c < H265CTX_CU_SKIP_FLAG) { return 5; }
-    if (c < H265CTX_PART_MODE) { return 0; }   # (0: of P and B slices alone)
+    if (c < H265CTX_PRED_MODE_FLAG) { return 6; }
+    if (c < H265CTX_PART_MODE) { return 12; }
     if (c < H265CTX_PREV_INTRA_LUMA_PRED_FLAG) { return 11; }
     if (c < H265CTX_RQT_ROOT_CBF) { return 13; }
-    if (c < H265CTX_SPLIT_TRANSFORM_FLAG) { return 0; }
+    if (c < H265CTX_MERGE_FLAG) { return 19; }
+    if (c < H265CTX_MERGE_IDX) { return 7; }
+    if (c < H265CTX_INTER_PRED_IDC) { return 8; }
+    if (c < H265CTX_REF_IDX) { return 14; }
+    if (c < H265CTX_MVP_FLAG) { return 15; }
+    if (c < H265CTX_SPLIT_TRANSFORM_FLAG) { return 9; }
     if (c < H265CTX_CBF_LUMA) { return 18; }
     if (c < H265CTX_ABS_MVD_GREATER0_FLAG) { return 22; }
-    if (c < H265CTX_CU_QP_DELTA_ABS) { return 0; }
+    if (c < H265CTX_CU_QP_DELTA_ABS) { return 16; }
     if (c < H265CTX_TRANSFORM_SKIP_FLAG_LUMA) { return 20; }
     if (c < H265CTX_LAST_SIG_COEFF_X_PREFIX) { return 24; }
     if (c < H265CTX_CODED_SUB_BLOCK_FLAG) { return 25; }
@@ -235,10 +317,12 @@ fn h265w_bins(): i64 {
     return 0;
 }
 
-# The data of the I slice's segment sh, in rbsp[ 0..len ): the words of its values, or of its bins with `bins` (which
-# wants the trace: dr_tr_enable). `out`: a function called behind each CTU to take the words so far, or 0; one that
+# The data of the slice segment sh, in rbsp[ 0..len ): the words of its values, or of its bins with `bins` (which wants
+# the trace: dr_tr_enable). mv: the H265Mv that knows the picture and the slice, for a P or B slice's vectors; 0 for an
+# I slice's. `out`: a function called behind each CTU to take the words so far, or 0; one that
 # answers 0 ends the segment. DR_OK, or why the data do not parse; DR_ERR_OTHER when a CTU's records are not sound.
-fn h265w_segment(d, a, sh, rbsp, len, bins, out): i64 {
+fn h265w_segment(d, a, sh, rbsp, len, bins, out): i64 { return h265w_moved(d, 0, a, sh, rbsp, len, bins, out); }
+fn h265w_moved(d, mv, a, sh, rbsp, len, bins, out): i64 {
     dr_tr_clear();
     DR_TR_ON = bins;
     var e = h265_sd_begin(d, a, sh, rbsp, len);
@@ -246,6 +330,10 @@ fn h265w_segment(d, a, sh, rbsp, len, bins, out): i64 {
         var rs = (load64(d + H265SD_Y) * load64(d + H265SD_WC)) + load64(d + H265SD_X);
         e = h265_sd_ctu(d);
         if (h265w_sound(d) == 0) { e = DR_ERR_OTHER; }
+        if ((mv != 0) && (e == DR_OK)) {
+            h265_mv_ctu(mv);
+            if (h265w_goes(d) == 0) { e = DR_ERR_OTHER; }
+        }
         if (bins != 0) { h265w_bins(); } else { h265w_values(d, rs); }
         if (out != 0) {
             if (fncall0(out) == 0) { e = DR_ERR_OTHER; }
