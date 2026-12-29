@@ -108,6 +108,9 @@ class Refs:
         named = set(lt_curr + lt_foll + st[0] + st[1] + st[2])
         self.dpb = {q: m for q, m in self.dpb.items() if q in named}
         self.curr = st[0], st[1], lt_curr
+        if t in (RASL_N, RASL_R) and None in st[0] + st[1] + lt_curr:   # (drishti's rule, 8.1.3's by other means: joined at its CRA)
+            self.drop, self.no_rasl_output = True, True
+            return '# dropped'
         out = '# pic %d' % poc
         for m in ('short', 'long'):
             out += ' ' + ' '.join([m] + [str(q) for q in sorted(self.dpb) if self.dpb[q] == m])

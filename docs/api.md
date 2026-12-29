@@ -448,7 +448,7 @@ while ((rc == DR_OK) && (at < len)) {              # buf[0..len): an Annex B byt
     var pic = h265_decoder_output(dec);
     while (pic != 0) { consume(pic); pic = h265_decoder_output(dec); }
 }
-h265_decoder_flush(dec);
+rc = h265_decoder_flush(dec);                      # what stopped it, or what the stream's end showed
 var last = h265_decoder_output(dec);
 while (last != 0) { consume(last); last = h265_decoder_output(dec); }
 ```

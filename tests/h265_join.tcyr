@@ -1,0 +1,112 @@
+# Streams joined at a CRA picture with nothing between them, under one SPS: as `ffmpeg -c copy` cuts and joins an open
+# GOP. The seed tests/h265/seeds/open-gop.265 from its CRA picture on (CRA, RASL_R, RASL_N, TRAIL_R, TRAIL_N), twice;
+# and behind its own first two pictures.
+include "lib/assert.cyr"
+include "src/main.cyr"
+
+var Jn_Seed = 0;
+var Jn_Buf = 0;
+var Jn_Sum = 0;
+var Jn_N = 0;
+fn jn_copy(at, nal, size): i64 {
+    store8(Jn_Buf + at, 0);
+    store8(Jn_Buf + at + 1, 0);
+    store8(Jn_Buf + at + 2, 1);
+    dr_copy(Jn_Buf + at + 3, nal, size);
+    return at + 3 + size;
+}
+# the seed's units from its CRA picture on, its parameter sets first, behind `at`; leading: 0 leaves the RASL pictures
+# out
+fn jn_part(at, len, leading): i64 {
+    var s = dr_annexb_start(alloc(DR_ANNEXB_SIZE), Jn_Seed, len);
+    var nal = 0;
+    var size = 0;
+    var on = 0;
+    var gone = 0;
+    while (dr_annexb_next(s, &nal, &size) == DR_OK) {
+        var t = (load8(nal) >> 1) & 63;
+        if (t == H265_NAL_CRA_NUT) { on = 1; }
+        if (t < 32) { gone = (leading == 0) && (h265_nal_is_rasl(t) != 0); }
+        if (((on != 0) && (gone == 0)) || ((t >= 32) && (t <= 34))) { at = jn_copy(at, nal, size); }
+    }
+    return at;
+}
+# the seed's parameter sets and first n pictures, each of one slice
+fn jn_head(at, len, n): i64 {
+    var s = dr_annexb_start(alloc(DR_ANNEXB_SIZE), Jn_Seed, len);
+    var nal = 0;
+    var size = 0;
+    var k = 0;
+    while (dr_annexb_next(s, &nal, &size) == DR_OK) {
+        var t = (load8(nal) >> 1) & 63;
+        k = k + (t < 32);
+        if (((t < 32) && (k <= n)) || ((t >= 32) && (t <= 34))) { at = jn_copy(at, nal, size); }
+    }
+    return at;
+}
+fn jn_take(d): i64 {
+    var f = h265_decoder_output(d);
+    while (f != 0) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, 0)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, 0)) {
+                Jn_Sum = (Jn_Sum * 1000003) + dr_frame_get(f, 0, x, y) + 1;
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        Jn_N = Jn_N + 1;
+        f = h265_decoder_output(d);
+    }
+    return 0;
+}
+# buf[ from..len ) through d, whose flush gives the code
+fn jn_run(d, from, len): i64 {
+    var used = 0;
+    var e = DR_OK;
+    while ((from < len) && (e == DR_OK)) {
+        e = h265_decoder_push_annexb(d, Jn_Buf + from, len - from, &used);
+        from = from + used;
+        jn_take(d);
+    }
+    e = h265_decoder_flush(d);
+    jn_take(d);
+    return e;
+}
+# the parts buf[ 0..one ) and buf[ one..two ) as they are, against themselves with a flush between them; said: what the
+# flush at the end gives
+fn jn_case(one, two, said, name): i64 {
+    Jn_Sum = 0;
+    Jn_N = 0;
+    var d = h265_decoder_new();
+    assert_eq(jn_run(d, 0, one), DR_OK, "the first part");
+    assert_eq(jn_run(d, one, two), DR_OK, "and the second, a flush between them");
+    var n = Jn_N;
+    var sum = Jn_Sum;
+    Jn_Sum = 0;
+    Jn_N = 0;
+    d = h265_decoder_new();
+    assert_eq(jn_run(d, 0, two), said, name);
+    assert_eq(h265_decoder_err(d), DR_OK, "nothing stopped it");
+    assert_eq(h265_decoder_flush(d), DR_OK, "what the flush says it says once");
+    assert_eq(Jn_N, n, "as many pictures as the parts have");
+    assert_eq(Jn_Sum, sum, "the parts' pictures, one part behind the other");
+    return 0;
+}
+fn main(): i64 {
+    alloc_init();
+    Jn_Seed = alloc(65536);
+    Jn_Buf = alloc(65536);
+    var len = file_read_all("tests/h265/seeds/open-gop.265", Jn_Seed, 65536);
+    assert(len > 0, "the seed");
+    var one = jn_part(0, len, 0);
+    jn_case(one, jn_part(one, len, 0), DR_OK, "joined at a CRA picture without leading pictures");
+    one = jn_part(0, len, 1);
+    jn_case(one, jn_part(one, len, 1), H265_ERR_PICTURE_LOST, "joined at a CRA picture with RASL pictures");
+    one = jn_head(0, len, 2);   # (the order counts go on: as if the two pictures between had been lost)
+    jn_case(one, jn_part(one, len, 1), H265_ERR_PICTURE_LOST, "joined further on in the same stream");
+    return assert_summary();
+}
+var exit_code = main();
+sys_exit_group(exit_code);

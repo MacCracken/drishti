@@ -390,7 +390,8 @@ HEAD = '''# tests/h265/orders.cyr — random H.265 streams of small pictures of 
 # the same if each end of sequence unit of the stream is an end of bitstream unit (7.4.3.7); and for a stream of several
 # sub-layers kat_lower( highest, pictures, when, what ), the same when none above `highest` is decoded (0.10.4).
 # orders_plain adds a stream of two pictures under the plainest sets, orders_layers one of two sequences of two
-# sub-layers, orders_skipped and orders_second one each that has P slices: they say of how many units.'''
+# sub-layers, orders_skipped and orders_second one each that has P slices, orders_hidden one with a picture that is not
+# shown ahead of a CRA picture: they say of how many units.'''
 
 
 def things_of(seed):
@@ -442,9 +443,12 @@ def suite(n):
             ('plain', 'an IDR picture and a trailing picture of 16x16, under sets numbered 0, not cropped and without a clock',
              [(IDR_W_RADL, 0, 1, 0, [], 0), (TRAIL_R, 1, 1, 0, [0], 0)], 16, ()),
             ('layers', 'an IDR picture, one of sub-layer 1, a CRA picture of the same sequence, one of sub-layer 1; and a sequence of two',
-             [idr, above, (CRA, 3, 1, 0, [], 0), (TRAIL_R, 4, 1, 0, [3], 1), idr, above], 16, ())):
-        numbers = dict(sps, below=[(2, 0, 0)]) if name == 'layers' else sps
-        units = coded(random.Random(name), tables, numbers, order, width, inter, name in ('plain', 'layers'))[0]
+             [idr, above, (CRA, 3, 1, 0, [], 0), (TRAIL_R, 4, 1, 0, [3], 1), idr, above], 16, ()),
+            ('hidden', 'pictures 0, 9 which is not shown, a CRA picture 7 of the same sequence (7.4.2.2), its RASL picture 5, and 12',
+             [(IDR_W_RADL, 0, 1, 0, [], 0), (TRAIL_R, 9, 0, 0, [0], 0), (CRA, 7, 1, 0, [9], 0), (RASL_R, 5, 1, 0, [7, 9], 0),
+              (TRAIL_R, 12, 1, 0, [7], 0)], 16, ())):
+        numbers = dict(sps, below=[(2, 0, 0)]) if name == 'layers' else dict(sps, bits=6) if name == 'hidden' else sps
+        units = coded(random.Random(name), tables, numbers, order, width, inter, name in ('plain', 'layers', 'hidden'))[0]
         print('# %s\nfn orders_%s(): i64 {' % (what, name))
         h = b''.join(b'\0\0\1' + u for u in units).hex()
         for k in range(0, len(h), 100):

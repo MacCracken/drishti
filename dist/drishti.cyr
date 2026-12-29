@@ -2862,13 +2862,13 @@ fn dr_frame_edge(base, ss, pw, ph, x0, y0, cols, rows, out, wide): i64 {
     return out;
 }
 
-# A new frame in f's format (size, planes, subsampling, depth, border) holding f's VISIBLE samples (0.8.10) — the copy
-# a caller keeps of a frame whose owner reuses it: a streaming encoder's reconstruction is valid until its next call.
-# It comes from the active frame pool, if any (dr_frame_new). 0 with *out_err as dr_frame_new gives it.
-fn dr_frame_clone(f, out_err): i64 {
-    var g = dr_frame_new(dr_frame_width(f), dr_frame_height(f), dr_frame_num_planes(f), dr_frame_subx(f),
-      dr_frame_suby(f), 8, dr_frame_border(f), out_err);
-    if (g == 0) { return 0; }
+# f's VISIBLE samples and depths into g, a frame of its size, planes and subsampling that the caller has: how a picture
+# is kept whose owner reuses it, without taking memory for each. DR_OK; DR_ERR_BOUNDS for another shape, g as it was.
+fn dr_frame_copy(g, f): i64 {
+    var same = (dr_frame_width(g) == dr_frame_width(f)) && (dr_frame_height(g) == dr_frame_height(f));
+    same = same && (dr_frame_num_planes(g) == dr_frame_num_planes(f));
+    same = same && (dr_frame_subx(g) == dr_frame_subx(f)) && (dr_frame_suby(g) == dr_frame_suby(f));
+    if (same == 0) { return DR_ERR_BOUNDS; }
     dr_frame_set_depths(g, dr_frame_bit_depth(f), load64(f + DR_FRAME_DEPTH_C));
     var p = 0;
     while (p < dr_frame_num_planes(f)) {
@@ -2880,6 +2880,16 @@ fn dr_frame_clone(f, out_err): i64 {
         }
         p = p + 1;
     }
+    return DR_OK;
+}
+# A new frame in f's format (size, planes, subsampling, depth, border) holding f's VISIBLE samples (0.8.10) — the copy
+# a caller keeps of a frame whose owner reuses it: a streaming encoder's reconstruction is valid until its next call.
+# It comes from the active frame pool, if any (dr_frame_new). 0 with *out_err as dr_frame_new gives it.
+fn dr_frame_clone(f, out_err): i64 {
+    var g = dr_frame_new(dr_frame_width(f), dr_frame_height(f), dr_frame_num_planes(f), dr_frame_subx(f),
+      dr_frame_suby(f), 8, dr_frame_border(f), out_err);
+    if (g == 0) { return 0; }
+    dr_frame_copy(g, f);
     return g;
 }
 
@@ -60802,15 +60812,19 @@ fn h264_decoder_pic(d): i64 {
 # Push the NAL units of an Annex-B byte stream buf[0..len) in order until one leaves a picture ready for output, or
 # the buffer ends: *out_used is the bytes pushed, so the caller takes its pictures (h264_decoder_output) and resumes
 # at buf + *out_used (the next unit's start code; len once the buffer is done, the zero bytes B.1 allows after a unit
-# included, or after an error). A picture P_Skip codes can cost a few bytes, so a whole stream pushed at once would hold
-# every picture until the call returned (the 0.9.1 review: 1.2 GB from a 10 KB stream). A buffer of zero bytes alone
-# carries no unit and is no error. Returns DR_OK, the scan's error, DR_ERR_BOUNDS (a negative len, nothing used), or the
-# decoder's sticky error.
+# included). On an error that is where a caller goes on who resets the decoder: behind the unit that failed, or, where a
+# slice showed that macroblocks of the picture before it are missing, behind that picture's last slice; and len for a
+# decoder that had stopped before, or a buffer without a start code. A picture P_Skip codes can cost a few bytes, so a
+# whole stream pushed at once would hold every picture until the call returned (the 0.9.1 review: 1.2 GB from a 10 KB
+# stream). A buffer of zero bytes alone carries no unit and is no error. Returns DR_OK, the scan's error, DR_ERR_BOUNDS
+# (a negative len, nothing used), or the decoder's sticky error.
 fn h264_decoder_push_annexb(d, buf, len, out_used): i64 {
     store64(out_used, 0);
     if (d == 0) { return DR_ERR_BOUNDS; }
     if (len < 0) { return h264_dec_fail(d, DR_ERR_BOUNDS); }
     store64(out_used, len);
+    if (load64(d + 8) != DR_OK) { return load64(d + 8); }   # (stopped: none of it is looked at)
+    var over = 0;   # behind the last slice: where the next access unit begins
     var s = dr_annexb_start(load64(d + 72), buf, len);
     while (1) {
         var nal = 0;
@@ -60819,7 +60833,16 @@ fn h264_decoder_push_annexb(d, buf, len, out_used): i64 {
         if (rc == DR_ANNEXB_END) { return load64(d + 8); }
         if (rc != DR_OK) { return h264_dec_fail(d, rc); }   # no start code in the buffer
         rc = h264_decoder_push(d, nal, nsize);
-        if (rc != DR_OK) { return rc; }
+        var type = 0;
+        if (nsize > 0) { type = load8(nal) & 31; }
+        var slice = (type == H264_NAL_SLICE) || (type == H264_NAL_IDR);
+        # (a slice that finds the picture before it short begins the next one, and has not been decoded)
+        var late = slice && (rc == H264_ERR_MISSING_MB);
+        if (((rc == DR_OK) && slice) || ((rc != DR_OK) && (late == 0))) { over = dr_annexb_pos(s); }
+        if (rc != DR_OK) {
+            store64(out_used, over);
+            return rc;
+        }
         if (h264_dpb_count(load64(d + 56), H264_SLOT_READY) > 0) {
             store64(out_used, dr_annexb_pos(s));
             return DR_OK;
@@ -63299,11 +63322,14 @@ enum H265Err {
     H265_ERR_BAD_DATA     = 57;   # slice segment data that no encoder writes: a value outside its range (7.4.9), a bit
     # that is to be another (9.3), a segment that does not follow the one before it
     H265_ERR_MISSING_CTB  = 58;   # a picture is over, and not every CTU of it came
-    H265_ERR_MISSING_REF  = 59;   # a P or B slice refers to a picture that is not there
+    H265_ERR_MISSING_REF  = 59;   # a list of a P or B slice has a picture that is not there
     H265_ERR_PICTURE_HASH = 60;   # a picture is not the one its hash is of (D.3.20), where the caller has them checked
     H265_ERR_TEMPORAL_ID  = 61;   # a parameter set, an IRAP picture or an end of sequence of a sub-layer above the
     # lowest (7.4.2.2: TemporalId shall be 0)
     H265_ERR_NO_IRAP      = 62;   # a stream is over and had pictures, but none a decode can begin with
+    H265_ERR_PICTURE_LOST = 63;   # a stream shows that a picture of it is missing (8.3.2, NOTE 4), which none of those
+    # that came out needed, or has leading pictures that were left out for one. This one, the one before it and
+    # H265_ERR_MISSING_PS where a decode would begin stop nothing: h265_decoder_passed and the flush say them, once
 }
 
 # ================================================================
@@ -63357,6 +63383,7 @@ fn h265_err_name(code): cstring {
     if (code == H265_ERR_PICTURE_HASH) { return "H.265: picture is not its hash's"; }
     if (code == H265_ERR_TEMPORAL_ID)  { return "H.265: TemporalId not zero where it shall be"; }
     if (code == H265_ERR_NO_IRAP)      { return "H.265: no picture to begin with"; }
+    if (code == H265_ERR_PICTURE_LOST) { return "H.265: a picture was lost"; }
     return dr_err_name(code);
 }
 
@@ -65650,7 +65677,8 @@ enum H265PicRec {
     H265PIC_W       = 56;
     H265PIC_H       = 64;
     H265PIC_HELD    = 72;    # 1: it was held to a hash the stream has of it, and is that picture
-    H265PIC_SIZE    = 80;
+    H265PIC_TAG     = 80;    # the caller's number for it (h265_decoder_set_tag)
+    H265PIC_SIZE    = 88;
 }
 # A picture that is output, until the next one is taken
 enum H265OutRec {
@@ -65658,12 +65686,28 @@ enum H265OutRec {
     H265OUT_POC   = 8;
     H265OUT_VIEW  = 16;   # its cropped view, a DrFrame record in place
     H265OUT_HELD  = 224;  # its H265PIC_HELD
-    H265OUT_SIZE  = 232;
+    H265OUT_TAG   = 232;  # and its H265PIC_TAG
+    H265OUT_SIZE  = 240;
+}
+
+# What becomes of the RASL pictures of the last IRAP picture
+enum H265Rasl {
+    H265_RASL_DECODED = 0;   # its NoRaslOutputFlag is 0
+    H265_RASL_LEFT    = 1;   # they are left out, as the standard has it (8.1.3): decoding began there
+    H265_RASL_LOST    = 2;   # they are left out, and one that comes is known to be missing (H265DPB_LOST): the stream
+    # does not say that it begins there; or none may come, and one that does was another picture, or another one's
+}
+
+# The parts of an SPS. A sequence has one, the same all through (7.4.2.4.2): where another comes, another stream began,
+# if only the clock or the level differs, and what is here is not what its pictures refer to
+enum H265SpsPart {
+    H265_SPS_PART_SETS  = 1;   # the short-term reference picture sets: a slice takes the one it names from its own SPS
+    H265_SPS_PART_REST  = 2;   # all else
 }
 
 enum H265DpbRec {
     H265DPB_FRESH    = 0;     # 1 where a sequence must begin: at first, and behind an end of sequence
-    H265DPB_NO_RASL  = 8;     # NoRaslOutputFlag of the last IRAP picture: its RASL pictures are not decoded
+    H265DPB_NO_RASL  = 8;     # an H265Rasl
     H265DPB_TID0_POC = 16;    # PicOrderCntVal of prevTid0Pic (8.3.1)
     H265DPB_DROPPED  = 24;    # 1 when the last picture begun is not to be decoded
     H265DPB_CUR      = 32;    # the current picture's slot
@@ -65683,11 +65727,13 @@ enum H265DpbRec {
     H265DPB_REORDER  = 768;   # of the highest sub-layer decoded: sps_max_num_reorder_pics,
     H265DPB_WAIT     = 776;   # SpsMaxLatencyPictures (-1: no limit),
     H265DPB_ROOM     = 784;   # sps_max_dec_pic_buffering_minus1 + 1
-    H265DPB_WANTED   = 792;   # the highest sub-layer the caller asks for (h265_dpb_set_highest), and HighestTid, the
-    # one
-    H265DPB_HIGHEST  = 800;   # that is in effect: of the sequence
-    H265DPB_PICS     = 808;   # H265DPB_SLOTS slots
-    H265DPB_SIZE     = 2168;
+    H265DPB_WANTED   = 792;   # the highest sub-layer the caller asks for (h265_dpb_set_highest); the one the sequence
+    H265DPB_HIGHEST  = 800;   # began with, whose buffer it has; and the highest that is decoded, that one or a lower
+    H265DPB_DECODED  = 808;   # one asked for since
+    H265DPB_SHOWN    = 816;   # the largest order count of the sequence's pictures that are to be shown
+    H265DPB_LOST     = 824;   # 1 once the stream showed that a picture is missing, until a flush has said so
+    H265DPB_PICS     = 832;   # H265DPB_SLOTS slots
+    H265DPB_SIZE     = 2328;
 }
 
 fn h265_dpb_new(): i64 {
@@ -65714,6 +65760,7 @@ fn h265_dpb_reset(d): i64 {
     dr_fill(d, 0, H265DPB_SIZE);
     store64(d + H265DPB_WANTED, wanted);
     store64(d + H265DPB_HIGHEST, wanted);
+    store64(d + H265DPB_DECODED, wanted);
     store64(sps + H265SPS_BYTES, 0);   # (no SPS)
     store64(d + H265DPB_SPS, sps);
     store64(d + H265DPB_POOL, pool);
@@ -65723,11 +65770,21 @@ fn h265_dpb_reset(d): i64 {
     return DR_OK;
 }
 # HighestTid (8.1.1): of units whose TemporalId is above `tid`, 0..6, the caller wants none (clause 10 takes them out),
-# and the buffer is the smaller one that is said to do for the rest. It holds from the next sequence on, which is at
-# once where none has begun: within one the pictures that are there are not those the other choice would have left.
+# and the buffer is the smaller one that is said to do for the rest. A lower one holds from the next picture on
+# (h265_dpb_lower), for no picture that is left refers to one of a higher sub-layer (8.3.2); but the buffer stays the
+# sequence's, which may keep such. A higher one waits for the next sequence: what its pictures refer to was not decoded.
 fn h265_dpb_set_highest(d, tid): i64 {
     store64(d + H265DPB_WANTED, tid);
-    if (load64(d + H265DPB_FRESH) != 0) { store64(d + H265DPB_HIGHEST, tid); }
+    if (load64(d + H265DPB_FRESH) != 0) {
+        store64(d + H265DPB_HIGHEST, tid);
+        store64(d + H265DPB_DECODED, tid);
+    }
+    return DR_OK;
+}
+# a picture begins, of whatever sub-layer
+fn h265_dpb_lower(d): i64 {
+    var tid = load64(d + H265DPB_WANTED);
+    if (tid < load64(d + H265DPB_DECODED)) { store64(d + H265DPB_DECODED, tid); }
     return DR_OK;
 }
 # where in the three arrays of the SPS at s the numbers of the highest sub-layer decoded stand
@@ -65742,18 +65799,25 @@ fn h265_dpb_fits(d, s): i64 {
     var held = load64(s + H265SPS_DPB_M1 + h265_dpb_top(d, s)) + 1;
     return (load64(s + H265SPS_W) * load64(s + H265SPS_H) * held) <= H265DPB_MOST;
 }
-# 1 when the SPS at s says what the sequence's does, byte for byte: a sum of it could be met on purpose, and what a
-# reference picture's size is worth rests on this
-fn h265_dpb_same_sps(d, s): i64 {
+# Which part of an SPS the word at byte `at` is of
+fn h265_dpb_sps_part(at): i64 {
+    # x265's two passes with --multi-pass-opt-rps and --repeat-headers have others at each CRA picture
+    if ((at >= H265SPS_SETS) || (at == H265SPS_NUM_SETS) || (at == H265SPS_BYTES)) { return H265_SPS_PART_SETS; }
+    return H265_SPS_PART_REST;
+}
+# The parts in which the SPS at s is not the sequence's, 0 for none. (Word for word: a sum of them could be met on
+# purpose, and what a reference picture's size is worth rests on this.)
+fn h265_dpb_sps_differs(d, s): i64 {
     var own = load64(d + H265DPB_SPS);
-    var n = load64(s + H265SPS_BYTES);
-    if (load64(own + H265SPS_BYTES) != n) { return 0; }
+    var n = load64(own + H265SPS_BYTES);
+    if (load64(s + H265SPS_BYTES) < n) { n = load64(s + H265SPS_BYTES); }   # (they differ then: the first word)
+    var parts = 0;
     var i = 0;
     while (i < n) {
-        if (load64(own + i) != load64(s + i)) { return 0; }
+        if (load64(own + i) != load64(s + i)) { parts = parts | h265_dpb_sps_part(i); }
         i = i + 8;
     }
-    return 1;
+    return parts;
 }
 # An end of sequence or of bitstream unit came: the next picture begins a sequence (7.4.2.4.4, 8.1.3).
 fn h265_dpb_end_of_sequence(d): i64 {
@@ -65842,15 +65906,47 @@ fn h265_dpb_rps_side(d, poc, deltas, n, used, at): i64 {
     return keep;
 }
 
+# PicOrderCntVal of a picture that begins no sequence (8.3.1)
+fn h265_dpb_poc(d, a, sh): i64 {
+    var most = 1 << load64(a + H265ACT_SPS + H265SPS_POC_BITS);   # MaxPicOrderCntLsb
+    var lsb = load64(sh + H265SH_POC_LSB);
+    var prev = load64(d + H265DPB_TID0_POC);
+    var prev_lsb = prev & (most - 1);
+    var msb = prev - prev_lsb;   # (8-1)
+    if ((lsb < prev_lsb) && ((prev_lsb - lsb) >= (most / 2))) {
+        msb = msb + most;
+    } elif ((lsb > prev_lsb) && ((lsb - prev_lsb) > (most / 2))) {
+        msb = msb - most;
+    }
+    return msb + lsb;
+}
+
+# 1 when a RASL picture that comes now is left out (8.1.3)
+fn h265_dpb_leaves(d): i64 {
+    if (load64(d + H265DPB_NO_RASL) == H265_RASL_LOST) { store64(d + H265DPB_LOST, 1); }
+    return load64(d + H265DPB_NO_RASL) != H265_RASL_DECODED;
+}
+# A RASL picture of a CRA picture inside a stream refers to one that is not here, or has the order count of one that is:
+# another stream may have been joined at that CRA picture, or a picture before it was lost, which nothing tells apart.
+# It is left out, and those behind it with it, as where decoding begins: what is here may be another stream's. No
+# picture that is not a RASL picture refers to one (7.4.2.2), so that all others are what they are.
+fn h265_dpb_leave_out(d): i64 {
+    store64(d + H265DPB_NO_RASL, H265_RASL_LOST);
+    store64(d + H265DPB_LOST, 1);
+    return DR_OK;
+}
+
 # A picture begins: its first segment's header sh, parsed under the sets in a. Its order count, the marks of all others,
 # its slot (H265DPB_CUR, marked a short-term reference picture as it is once decoded: nothing asks before the next
 # picture). H265DPB_DROPPED is 1 for a picture that is not decoded: one before the first IRAP picture of the stream or
-# behind an end of sequence, and a RASL picture of an IRAP picture where decoding began (8.1.3); it changes nothing.
+# behind an end of sequence, and a RASL picture of an IRAP picture where decoding began (8.1.3), or of one before which
+# something is missing (h265_dpb_leave_out); it changes nothing of the others' order.
 # Then the pictures that make room for it are output (C.5.2.2).
-# DR_OK; H265_ERR_SPS_CHANGED: a picture within a sequence under another SPS than the sequence began with, by its
-# content; H265_ERR_BAD_SLICE: an order count past 32 bits, or one that a picture still here has (8.3.1), or more
-# pictures kept for reference than the SPS's buffer holds beside this one (C.4, 6): only a predicted set can ask for
-# them, 7.4.8 bounds the others, and h265_dpb_fits rests on it; DR_ERR_OVERSIZE: a sequence begins whose buffer is
+# DR_OK; H265_ERR_SPS_CHANGED: a picture within a sequence, no IRAP picture, under an SPS that differs from the
+# sequence's; H265_ERR_BAD_SLICE: an order count past 32 bits, or one that a picture still here has (8.3.1), or
+# more pictures kept for reference than the SPS's buffer holds beside this one (C.4, 6): only a predicted set can ask
+# for them, 7.4.8 bounds the others, and h265_dpb_fits rests on it (it is also the one sign that an SPS was lost where
+# two encodes meet, and another's stands in for it); DR_ERR_OVERSIZE: a sequence begins whose buffer is
 # larger than any level's (h265_dpb_fits). The picture is then dropped.
 fn h265_dpb_begin(d, a, sh): i64 {
     var t = load64(sh + H265SH_NAL_TYPE);
@@ -65859,57 +65955,73 @@ fn h265_dpb_begin(d, a, sh): i64 {
     var fresh = 0;   # that the picture begins a sequence, and its NoOutputOfPriorPicsFlag
     var no_prior = 0;
     if (irap != 0) {
-        # C.5.2.2: a CRA picture drops what waits, whatever its flag; but not one that begins a sequence here for its
-        # SPS alone, at a place where the standard knows no end of one: the stream before it ended whole
-        no_prior = load64(sh + H265SH_NO_PRIOR) | ((t == H265_NAL_CRA_NUT) && (load64(d + H265DPB_FRESH) != 0));
-        # NoRaslOutputFlag. A CRA picture under another SPS has it too: only such a picture may bring one (7.4.2.4.2),
-        # and so streams joined end to end decode (HandleCraAsBlaFlag, 8.1.3)
-        var alone = (t != H265_NAL_CRA_NUT) || (load64(d + H265DPB_FRESH) != 0);
-        alone = alone || (h265_dpb_same_sps(d, a + H265ACT_SPS) == 0);
-        store64(d + H265DPB_NO_RASL, alone);
+        # C.5.2.2: a CRA picture drops what waits, whatever its flag; but not one that begins a sequence here at a place
+        # where the standard knows no end of one: the stream before it ended whole
+        no_prior = load64(sh + H265SH_NO_PRIOR);
+        if (t == H265_NAL_CRA_NUT) { no_prior = load64(d + H265DPB_FRESH); }
+        # NoRaslOutputFlag is 1 where the stream says that a sequence begins, and only two types may have RASL pictures
+        # there (7.4.2.2). A CRA picture inside one begins one too, and so streams joined end to end decode
+        # (HandleCraAsBlaFlag, 8.1.3), when its SPS is another: only such a picture may bring one (7.4.2.4.2), and where
+        # two encodes of one clip are joined its RASL pictures would find the wrong one's by their counts. Or when it is
+        # not ahead of all that is shown: every picture before it that is shown is shown before it (7.4.2.2)
+        var rasl = H265_RASL_DECODED;
+        if ((t != H265_NAL_CRA_NUT) || (load64(d + H265DPB_FRESH) != 0)) {
+            rasl = H265_RASL_LOST;
+            if ((t == H265_NAL_CRA_NUT) || (t == H265_NAL_BLA_W_LP)) { rasl = H265_RASL_LEFT; }
+        } elif ((h265_dpb_sps_differs(d, a + H265ACT_SPS) & H265_SPS_PART_REST) != 0) {
+            rasl = H265_RASL_LOST;
+        } elif (h265_dpb_poc(d, a, sh) <= load64(d + H265DPB_SHOWN)) {
+            rasl = H265_RASL_LOST;
+        }
+        store64(d + H265DPB_NO_RASL, rasl);
         store64(d + H265DPB_FRESH, 0);
     }
     if (load64(d + H265DPB_FRESH) != 0) { return DR_OK; }
+    if ((h265_nal_is_rasl(t) != 0) && (h265_dpb_leaves(d) != 0)) { return DR_OK; }
     var no_rasl = load64(d + H265DPB_NO_RASL);
-    if ((h265_nal_is_rasl(t) != 0) && (no_rasl != 0)) { return DR_OK; }
+    # (7.4.2.2: a leading picture stands before every trailing picture of its IRAP picture)
+    var trails = (irap == 0) && (h265_nal_is_rasl(t) == 0) && (h265_nal_is_radl(t) == 0);
+    if (trails && (no_rasl == H265_RASL_LEFT)) { store64(d + H265DPB_NO_RASL, H265_RASL_LOST); }
     var most = 1 << load64(a + H265ACT_SPS + H265SPS_POC_BITS);   # MaxPicOrderCntLsb
     var lsb = load64(sh + H265SH_POC_LSB);
     var poc = lsb;
     if ((irap != 0) && (no_rasl != 0)) {
         fresh = 1;
+        store64(d + H265DPB_SHOWN, 0 - 4294967296);   # (none: below every count)
         store64(d + H265DPB_HIGHEST, load64(d + H265DPB_WANTED));
+        store64(d + H265DPB_DECODED, load64(d + H265DPB_WANTED));
         if (h265_dpb_fits(d, a + H265ACT_SPS) == 0) { return DR_ERR_OVERSIZE; }
-        dr_copy(load64(d + H265DPB_SPS), a + H265ACT_SPS, load64(a + H265ACT_SPS + H265SPS_BYTES));
         var i = 0;
         while (i < H265DPB_SLOTS) {
             store64(h265_dpb_pic(d, i) + H265PIC_MARK, H265_MARK_NONE);
             i = i + 1;
         }
     } else {
-        if (h265_dpb_same_sps(d, a + H265ACT_SPS) == 0) { return H265_ERR_SPS_CHANGED; }
-        var prev = load64(d + H265DPB_TID0_POC);
-        var prev_lsb = prev & (most - 1);
-        var msb = prev - prev_lsb;   # (8-1)
-        if ((lsb < prev_lsb) && ((prev_lsb - lsb) >= (most / 2))) {
-            msb = msb + most;
-        } elif ((lsb > prev_lsb) && ((lsb - prev_lsb) > (most / 2))) {
-            msb = msb - most;
-        }
-        poc = msb + lsb;
+        if ((irap == 0) && (h265_dpb_sps_differs(d, a + H265ACT_SPS) != 0)) { return H265_ERR_SPS_CHANGED; }
+        poc = h265_dpb_poc(d, a, sh);
         if ((poc < (0 - 2147483648)) || (poc > 2147483647)) { return H265_ERR_BAD_SLICE; }
         # 8.3.1: no two pictures of a sequence have one order count. (Of those that are gone nothing is known.)
         var k = 0;
         while (k < H265DPB_SLOTS) {
             if ((h265_dpb_free(d, k) == 0) && (load64(h265_dpb_pic(d, k) + H265PIC_POC) == poc)) {
+                if (h265_nal_is_rasl(t) != 0) { return h265_dpb_leave_out(d); }
                 return H265_ERR_BAD_SLICE;
             }
             k = k + 1;
         }
     }
+    if (irap != 0) {   # (the sequence's now: no other picture brings one that differs)
+        dr_copy(load64(d + H265DPB_SPS), a + H265ACT_SPS, load64(a + H265ACT_SPS + H265SPS_BYTES));
+    }
     var held = load64(a + H265ACT_SPS + H265SPS_DPB_M1 + h265_dpb_top(d, a + H265ACT_SPS));
     if (h265_dpb_rps(d, sh, poc, most - 1) > held) { return H265_ERR_BAD_SLICE; }
-    if ((load64(sh + H265SH_TID) == 0) && (h265_nal_is_slnr(t) == 0) && (h265_nal_is_rasl(t) == 0)
-      && (h265_nal_is_radl(t) == 0)) {
+    # 8.3.2, NOTE 4: a picture this one may refer to never came. It is decoded as long as no list has that one
+    # (h265_mv_slice stops there). (An IRAP picture refers to none: what its set names is for the RASL pictures.)
+    if ((load64(d + H265DPB_MISSING) != 0) && (irap == 0)) {
+        if (h265_nal_is_rasl(t) != 0) { return h265_dpb_leave_out(d); }
+        store64(d + H265DPB_LOST, 1);
+    }
+    if ((load64(sh + H265SH_TID) == 0) && (h265_nal_is_slnr(t) == 0) && (trails || (irap != 0))) {
         store64(d + H265DPB_TID0_POC, poc);
     }
     h265_dpb_make_room(d, a, sh, poc, fresh, no_prior);
@@ -66006,6 +66118,7 @@ fn h265_dpb_bump(d): i64 {
     store64(o + H265OUT_FRAME, load64(best + H265PIC_FRAME));
     store64(o + H265OUT_POC, load64(best + H265PIC_POC));
     store64(o + H265OUT_HELD, load64(best + H265PIC_HELD));
+    store64(o + H265OUT_TAG, load64(best + H265PIC_TAG));
     dr_frame_view(o + H265OUT_VIEW, load64(best + H265PIC_FRAME), load64(best + H265PIC_LEFT),
       load64(best + H265PIC_TOP), load64(best + H265PIC_W), load64(best + H265PIC_H));
     store64(d + H265DPB_READY, n + 1);
@@ -66107,6 +66220,8 @@ fn h265_dpb_finish(d, output, held): i64 {
     var cur = h265_dpb_pic(d, load64(d + H265DPB_CUR));
     store64(cur + H265PIC_HELD, held);
     if (output != 0) {
+        var poc = load64(cur + H265PIC_POC);
+        if (poc > load64(d + H265DPB_SHOWN)) { store64(d + H265DPB_SHOWN, poc); }
         var i = 0;
         while (i < H265DPB_SLOTS) {
             var p = h265_dpb_pic(d, i);
@@ -66142,6 +66257,11 @@ fn h265_dpb_out_poc(d): i64 {
 fn h265_dpb_out_held(d): i64 {
     if (load64(d + H265DPB_TAKEN) == 0) { return 0; }
     return load64(load64(d + H265DPB_TAKEN) + H265OUT_HELD);
+}
+# the caller's number for it
+fn h265_dpb_out_tag(d): i64 {
+    if (load64(d + H265DPB_TAKEN) == 0) { return 0; }
+    return load64(load64(d + H265DPB_TAKEN) + H265OUT_TAG);
 }
 # 1 while more pictures may be decoded with what the caller has not taken: fewer than 64 pictures, and no more samples
 # than one unit can leave ready, 17 of the largest picture so far. (A caller that takes its pictures after each unit has
@@ -67350,8 +67470,9 @@ fn h265_sd_next(d, a, cb, x, y, col, row): i64 {
     if (h265_cabac_terminate(cb) != 0) {
         var e = h265_cabac_finish(cb, &at);
         if (e != DR_OK) { return h265_sd_fail(d, e); }
-        var rbsp = load64(d + H265SD_RBSP);   # rbsp_slice_segment_trailing_bits( ): zeros, cabac_zero_words, and
-        # nothing else
+        # rbsp_slice_segment_trailing_bits( ): zeros, cabac_zero_words, and nothing else. What stands here may be the
+        # next unit, whose start code was hit, and nothing else tells of that one
+        var rbsp = load64(d + H265SD_RBSP);
         var len = load64(d + H265SD_LEN);
         while (at < len) {
             if (load8(rbsp + at) != 0) { return h265_sd_fail(d, H265_ERR_BAD_DATA); }
@@ -71304,21 +71425,22 @@ fn h265_sao(rc): i64 {
 # whole of H.265 before it. Every symbol carries the h265_ prefix (h265_decoder_* for a caller, h265_dec_* within).
 #
 # A PICTURE THAT IS MISSING: a P or B slice whose lists have a picture that is not in the buffer is
-# H265_ERR_MISSING_REF. No stream that came whole has one (8.3.2); nothing is made up for it.
+# H265_ERR_MISSING_REF. No stream that came whole has one (8.3.2); nothing is made up for it. Where the stream shows
+# that one is missing and no list has it, the rest is decoded, and the flush says H265_ERR_PICTURE_LOST.
 #
 # HOW IT IS USED: h265_decoder_new; h265_decoder_push with each NAL unit, or h265_decoder_push_annexb with a byte
 # stream; after each h265_decoder_output until it gives 0; at the end h265_decoder_flush and h265_decoder_output again.
 #
-# WHERE A PICTURE ENDS: where the next one's first slice segment comes, or an access unit delimiter, an end of sequence
-# or bitstream, or the flush. Then it is filtered and may be output; at an end of bitstream and the flush all that wait
-# are. One whose CTUs
-# did not all come is H265_ERR_MISSING_CTB. Parameter sets and SEI units may stand between the segments of one
-# (7.4.2.4.4) and end none.
+# WHERE A PICTURE ENDS: where the next one's first slice segment comes, or an access unit delimiter, an end of
+# sequence or bitstream, h265_decoder_end_picture, or the flush. Then it is filtered and may be output; at an end of
+# bitstream and the flush all that wait are. One whose CTUs did not all come is H265_ERR_MISSING_CTB; a delimiter ends
+# such a one too, for of two IDR pictures that lost the halves that met nothing else tells. Parameter sets and SEI units
+# may stand between the segments of one (7.4.2.4.4) and end none.
 #
 # WHAT IS LEFT OUT without an error, as the standard has it: units of layers above the base and of reserved types, the
-# pictures before the first IRAP picture, and RASL pictures of one where decoding began (8.1.3). SEI messages are
-# not read, but for a picture's hash when the caller asks for it. A VPS that does not parse is passed over: all that is
-# taken from one is the clock tick.
+# pictures before the first IRAP picture that has its parameter sets, and RASL pictures of one where decoding began
+# (8.1.3). SEI messages are not read, but for a picture's hash when the caller asks for it. A VPS that does not parse is
+# passed over: all that is taken from one is the clock tick.
 #
 # THE FIRST ERROR STAYS, and nothing is decoded after it. What is ready for output then can be taken; a picture that was
 # waiting for its turn comes out at the flush alone, for one that was never decoded may belong before it.
@@ -71353,10 +71475,12 @@ enum H265DecoderRec {
     # comes
     H265DEC_ENDED   = 208;   # 1 when it was an end of sequence or bitstream, and no flush, that a sequence must begin
     # behind
-    H265DEC_PASSED  = 216;   # 1 when slices were passed over for want of an IRAP picture, and no picture has begun
+    H265DEC_PASSED  = 216;   # while no picture has begun, why slices were passed over: H265_ERR_NO_IRAP; or
+    # H265_ERR_MISSING_PS, which stays till the flush says it
     H265DEC_CLOSED  = 224;   # 1 behind a picture that a unit ended which is none of the next one's, until a slice comes
     H265DEC_OTHERS  = 232;   # 1 behind a slice segment of a sub-layer that is not asked for, until one that is comes
-    H265DEC_SIZE    = 240;
+    H265DEC_TAG     = 240;   # the caller's number for the pictures that begin from here on
+    H265DEC_SIZE    = 248;
 }
 
 # A decoder, or 0 out of memory
@@ -71383,11 +71507,11 @@ fn h265_decoder_new(): i64 {
     if (load64(d + H265DEC_RC) == 0) { return 0; }
     return d;
 }
-# Forget the stream and begin again, as a decoder just made, with the memory it has: after an error, or to go on
-# elsewhere in the stream, with its parameter sets first and then units from an IRAP picture on. The frame size limit
-# and the highest sub-layer stay, and whether hashes are checked. A picture h265_decoder_output gave is no longer valid.
-# DR_OK, or DR_ERR_BOUNDS without a decoder.
-fn h265_decoder_reset(d): i64 {
+# Go on in the same stream behind an error, from its next IRAP picture on: the error and every picture are forgotten (a
+# flush first gives those that waited), and the parameter sets stay, each until another of its id comes (7.4.2.4.2). A
+# picture h265_decoder_output gave is no longer valid. DR_OK, or DR_ERR_BOUNDS without a decoder. (That the stream has
+# hashes is not forgotten either: h265_dec_finish.)
+fn h265_decoder_resume(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     store64(d + H265DEC_ERR, DR_OK);
     store64(d + H265DEC_REFUSAL, H265_REFUSE_NONE);
@@ -71395,12 +71519,27 @@ fn h265_decoder_reset(d): i64 {
     store64(d + H265DEC_LAST, 0);
     store64(d + H265DEC_ON, 0);
     store64(d + H265DEC_SEEN, 0);
-    store64(d + H265DEC_CHECKED, 0);
     store64(d + H265DEC_ENDED, 0);
     store64(d + H265DEC_PASSED, 0);
     store64(d + H265DEC_CLOSED, 0);
-    h265_ps_store_clear(load64(d + H265DEC_STORE));
     return h265_dpb_reset(load64(d + H265DEC_DPB));
+}
+# Forget the stream, its parameter sets too, and begin another, as a decoder just made, with the memory it has. The
+# frame size limit and the highest sub-layer stay, and whether hashes are checked. Otherwise as h265_decoder_resume.
+fn h265_decoder_reset(d): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    h265_ps_store_clear(load64(d + H265DEC_STORE));
+    store64(d + H265DEC_TAG, 0);
+    store64(d + H265DEC_CHECKED, 0);
+    return h265_decoder_resume(d);
+}
+# A number of the caller's, a sample's time say, for each picture whose first slice segment is pushed from here on:
+# h265_decoder_output_tag gives it with the picture. 0 at first and behind a reset. (Order counts begin anew with each
+# sequence, and a picture may be decoded and never come out.)
+fn h265_decoder_set_tag(d, tag): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    store64(d + H265DEC_TAG, tag);
+    return DR_OK;
 }
 # Refuse pictures of more than `samples` luma samples as coded: DR_ERR_OVERSIZE where one begins, before anything is
 # taken for it. 0: the largest of any level that has a limit, 142,606,336 (level 7.2). DR_ERR_BOUNDS for a negative
@@ -71415,8 +71554,9 @@ fn h265_decoder_set_frame_size_limit(d, samples): i64 {
 # Decode the temporal sub-layers 0..tid alone (HighestTid, 8.1.1), 6 for all of them, which is the default: units of a
 # higher TemporalId are passed over, and the pictures wait for output as the stream says they need to without those. How
 # many sub-layers a stream has is in its SPS, h265_sps_max_sub_layers_minus1( h265_decoder_sps( ) ) + 1; of one with
-# fewer all are decoded. It takes effect where the next sequence begins (at once before the first picture and behind a
-# flush), and a reset leaves it. DR_ERR_BOUNDS for a tid outside 0..6, the old one as it was.
+# fewer all are decoded. A lower one than before holds from the next picture that begins on, a higher one where the next
+# sequence begins (at once before the first picture and behind a flush); a reset leaves it. DR_ERR_BOUNDS for a tid
+# outside 0..6, the old one as it was.
 fn h265_decoder_set_highest_tid(d, tid): i64 {
     if ((d == 0) || (tid < 0) || (tid > 6)) { return DR_ERR_BOUNDS; }
     return h265_dpb_set_highest(load64(d + H265DEC_DPB), tid);
@@ -71448,6 +71588,17 @@ fn h265_decoder_err(d): i64 {
 fn h265_decoder_refusal(d): i64 {
     if (d == 0) { return H265_REFUSE_NONE; }
     return load64(d + H265DEC_REFUSAL);
+}
+# What is missing though nothing stopped the decoder, before the flush says it, DR_OK for nothing. H265_ERR_NO_IRAP
+# while no picture came that a decode can begin with; H265_ERR_MISSING_PS from an IRAP picture on whose parameter sets
+# were not there (a caller who has them from elsewhere, an MP4 track's, pushes them first): the decoder begins at the
+# next that has them. H265_ERR_PICTURE_LOST: the stream shows that a picture is missing, or one of its leading pictures
+# was left out for that; no picture that comes needed it.
+fn h265_decoder_passed(d): i64 {
+    if (d == 0) { return DR_ERR_BOUNDS; }
+    if (load64(d + H265DEC_PASSED) != 0) { return load64(d + H265DEC_PASSED); }
+    if (load64(load64(d + H265DEC_DPB) + H265DPB_LOST) != 0) { return H265_ERR_PICTURE_LOST; }
+    return DR_OK;
 }
 # The sequence parameter set of the picture begun last, 0 before the first: read by the h265_sps_* functions
 # (src/h265_ps.cyr). Output comes behind decoding, so at a change of sequence it can be ahead of the picture
@@ -71487,6 +71638,12 @@ fn h265_dec_refuse(d, why): i64 {
 # ================================================================
 # Units
 # ================================================================
+# 1 for a unit that 7.4.2.2 has a decoder discard, whatever its TemporalId: of another layer than the base, or of a
+# reserved or unspecified type
+fn h265_dec_ignores(type, layer): i64 {
+    if (layer != 0) { return 1; }
+    return (h265_nal_is_slice(type) == 0) && ((type < H265_NAL_VPS_NUT) || (type > H265_NAL_SUFFIX_SEI_NUT));
+}
 # One NAL unit, nal[ 0..len ): its two header bytes and its payload, emulation prevention bytes still in (what
 # dr_annexb_next yields). DR_OK, or the decoder's error, which stays: DR_ERR_OVERSIZE also when the caller leaves the
 # pictures that are ready where they are (h265_dpb_room).
@@ -71498,15 +71655,31 @@ fn h265_decoder_push(d, nal, len): i64 {
     var layer = 0;
     var tid = 0;
     var e = h265_nal_hdr_parse(nal, len, &type, &layer, &tid);
+    if (e == H265_ERR_TEMPORAL_ID0) {   # (that is behind what says whether the unit is one to discard)
+        type = (load8(nal) >> 1) & 63;
+        layer = ((load8(nal) & 1) << 5) | (load8(nal + 1) >> 3);
+    }
+    if (((e == DR_OK) || (e == H265_ERR_TEMPORAL_ID0)) && (h265_dec_ignores(type, layer) != 0)) {
+        # (another layer's picture all the same: of a stream that has none of the base layer the flush says so. Behind
+        # an end of sequence of the base layer's there were some)
+        var none = (load64(load64(d + H265DEC_DPB) + H265DPB_FRESH) != 0) && (load64(d + H265DEC_ENDED) == 0);
+        none = none && (h265_nal_is_slice(type) != 0) && (load64(d + H265DEC_PASSED) == 0);
+        if (none) { store64(d + H265DEC_PASSED, H265_ERR_NO_IRAP); }
+        return DR_OK;
+    }
     if (e != DR_OK) { return h265_dec_fail(d, e); }
-    if (layer != 0) { return DR_OK; }   # 7.4.2.2
     # 7.4.2.2: these are of sub-layer 0, and nothing a choice of the highest may pass over
     var lowest = (type == H265_NAL_VPS_NUT) || (type == H265_NAL_SPS_NUT) || (h265_nal_is_irap(type) != 0);
     lowest = lowest || (type == H265_NAL_EOS_NUT) || (type == H265_NAL_EOB_NUT);
     if ((lowest != 0) && (tid != 0)) { return h265_dec_fail(d, H265_ERR_TEMPORAL_ID); }
     # clause 10. But a PPS of any sub-layer is kept, for a choice that is raised later: no picture that is decoded
     # refers to one above its own (7.4.7.1). VPSs and SPSs are all of sub-layer 0.
-    var above = tid > load64(load64(d + H265DEC_DPB) + H265DPB_HIGHEST);
+    # A lower choice than the sequence's holds from the first segment of a picture on (first_slice_segment_in_pic_flag
+    # is the first bit behind the header): the picture before it is decoded whole.
+    if ((h265_nal_is_slice(type) != 0) && (len > 2) && ((load8(nal + 2) & 128) != 0)) {
+        h265_dpb_lower(load64(d + H265DEC_DPB));
+    }
+    var above = tid > load64(load64(d + H265DEC_DPB) + H265DPB_DECODED);
     if ((above != 0) && (type != H265_NAL_PPS_NUT)) {
         if (h265_nal_is_slice(type) != 0) { store64(d + H265DEC_OTHERS, 1); }
         return DR_OK;
@@ -71529,7 +71702,14 @@ fn h265_decoder_push(d, nal, len): i64 {
     if ((ends == 0) && (set == 0) && (hash == 0) && (early != 0)) {
         # (behind an end of sequence there is nothing of before: a picture that begins none is damage, 7.4.2.4.4)
         if (load64(d + H265DEC_ENDED) != 0) { return h265_dec_fail(d, H265_ERR_BAD_SLICE); }
-        store64(d + H265DEC_PASSED, 1);
+        if (load64(d + H265DEC_PASSED) == 0) { store64(d + H265DEC_PASSED, H265_ERR_NO_IRAP); }
+        return DR_OK;
+    }
+    # 8.1.3: nor is a RASL picture where decoding began at its IRAP picture, for the same reason. No other picture has a
+    # segment of its type (7.4.2.2), so that the one before is over with any of its segments, the first or not.
+    if ((h265_nal_is_rasl(type) != 0) && (h265_dpb_leaves(load64(d + H265DEC_DPB)) != 0)) {
+        e = h265_dec_finish(d);
+        if (e != DR_OK) { return h265_dec_fail(d, e); }
         return DR_OK;
     }
     dr_arena_reset(load64(d + H265DEC_ARENA));
@@ -71563,6 +71743,8 @@ fn h265_dec_unit(d, nal, len, type, tid): i64 {
         if (h265_ps_store_add_vps(st, rb, n) == DR_ERR_OOM) { return DR_ERR_OOM; }
         return DR_OK;
     }
+    # (one that cannot be read is an error at once and not where a picture names it: it may be the one that changed,
+    # under a number that was hit too, and the old one is still there)
     if (type == H265_NAL_SPS_NUT) { return h265_ps_store_add_sps(st, rb, n); }
     if (type == H265_NAL_PPS_NUT) { return h265_ps_store_add_pps(st, rb, n); }
     if (type == H265_NAL_SUFFIX_SEI_NUT) { return h265_dec_hash(d, rb, n); }
@@ -71607,6 +71789,13 @@ fn h265_dec_segment(d, rb, n, type, tid): i64 {
     if (last == sh) { sh = sh + H265SH_SIZE; }
     var e = h265_sh_parse(rb, n, type, tid, load64(d + H265DEC_STORE), a, last, sh);
     if (e == DR_ERR_UNSUPPORTED) { return h265_dec_refuse(d, load64(a + H265ACT_REFUSAL)); }
+    # an IRAP picture whose parameter sets came before the caller began is passed over, as what stands before the first
+    # is: a caller hears of it by h265_decoder_passed, and from the flush
+    var joins = (load64(load64(d + H265DEC_DPB) + H265DPB_FRESH) != 0) && (load64(d + H265DEC_ENDED) == 0);
+    if ((e == H265_ERR_MISSING_PS) && (joins != 0)) {
+        store64(d + H265DEC_PASSED, e);
+        return DR_OK;
+    }
     if (e != DR_OK) { return e; }
     store64(d + H265DEC_LAST, sh);
     if (load64(sh + H265SH_FIRST) != 0) {
@@ -71647,10 +71836,12 @@ fn h265_dec_begin(d, a, sh): i64 {
     if (e == DR_OK) { e = h265_recon_begin(load64(d + H265DEC_RC), a, f); }
     if (e != DR_OK) { return e; }
     store64(d + H265DEC_ON, 1);
+    store64(h265_dpb_pic(dpb, load64(dpb + H265DPB_CUR)) + H265PIC_TAG, load64(d + H265DEC_TAG));
     # nothing of it is there until its first segment's data are begun, which may never be: what the parser counts is the
     # picture before's until then
     store64(load64(d + H265DEC_SD) + H265SD_DONE, 0 - 1);
-    store64(d + H265DEC_PASSED, 0);
+    # (the other the flush says)
+    if (load64(d + H265DEC_PASSED) == H265_ERR_NO_IRAP) { store64(d + H265DEC_PASSED, 0); }
     store64(d + H265DEC_HASH + H265HASH_TYPE, H265_HASH_NONE);
     return DR_OK;
 }
@@ -71682,15 +71873,37 @@ fn h265_dec_finish(d): i64 {
     return h265_dpb_finish(dpb, output, held);
 }
 
+# The caller knows that the picture pushed last is whole, its suffix SEI units with it: it is finished now, and comes
+# out if its turn has come, where else the next picture's first slice segment shows it. What follows goes on with the
+# stream, its references kept; behind h265_decoder_flush it would begin another. DR_OK, also where no picture is
+# unfinished, or the decoder's error.
+fn h265_decoder_end_picture(d): i64 {
+    var delimiter = 0x0146;   # an access unit delimiter's two header bytes: nal_unit_type 35, sub-layer 0 (7.3.1.2)
+    return h265_decoder_push(d, &delimiter, 2);
+}
+
 # The NAL units of a byte stream (Annex B), buf[ 0..len ), in order, until one leaves a picture ready or the buffer
 # ends: *out_used is how many bytes that took. So the caller takes its pictures and calls again with what is left. A
-# buffer ends where a unit does. DR_OK; the decoder's error, or the scanner's (no start code), which stays then too,
-# with all of the buffer used; DR_ERR_BOUNDS, which stays as well, for a negative len.
+# buffer ends where a unit does. DR_OK, or the decoder's error: *out_used is then where a caller goes on who resets
+# the decoder, behind the unit that failed, or, where a slice segment showed that the picture before it is not whole
+# or not its hash's, behind that picture's last unit, for what stands from there on belongs to the next one and was
+# not decoded. All of the buffer is used of a decoder that had stopped before, and where there is no start code, the
+# scanner's error, which stays then too. DR_ERR_BOUNDS, which stays as well, for a negative len.
 fn h265_decoder_push_annexb(d, buf, len, out_used): i64 {
     store64(out_used, 0);
     if (d == 0) { return DR_ERR_BOUNDS; }
     if (len < 0) { return h265_dec_fail(d, DR_ERR_BOUNDS); }
     store64(out_used, len);
+    if (load64(d + H265DEC_ERR) != DR_OK) { return load64(d + H265DEC_ERR); }   # (stopped: none of it is looked at)
+    # inside a sequence a buffer begins with a start code: what stands before one is the rest of a unit that was cut in
+    # two, and in the start code itself the whole of one, which nothing else would show
+    var zeros = 0;
+    while ((zeros < len) && (load8(buf + zeros) == 0)) { zeros = zeros + 1; }
+    var inside = load64(load64(d + H265DEC_DPB) + H265DPB_FRESH) == 0;
+    if ((inside != 0) && (zeros < len) && ((zeros < 2) || (load8(buf + zeros) != 1))) {
+        return h265_dec_fail(d, DR_ERR_BAD_HEADER);
+    }
+    var over = 0;   # behind the last unit that is a picture's: where the next access unit begins
     var s = dr_annexb_start(load64(d + H265DEC_SCAN), buf, len);
     while (1) {
         var nal = 0;
@@ -71698,8 +71911,18 @@ fn h265_decoder_push_annexb(d, buf, len, out_used): i64 {
         var e = dr_annexb_next(s, &nal, &size);
         if (e == DR_ANNEXB_END) { return h265_decoder_err(d); }
         if (e != DR_OK) { return h265_dec_fail(d, e); }
+        if ((size == 0) && (dr_annexb_pos(s) < len)) { continue; }   # (two start codes with nothing between them)
         e = h265_decoder_push(d, nal, size);
-        if (e != DR_OK) { return e; }
+        var type = H265_NAL_AUD_NUT;
+        if (size > 0) { type = (load8(nal) >> 1) & 63; }
+        var of_picture = (h265_nal_is_slice(type) != 0) || (type == H265_NAL_SUFFIX_SEI_NUT);
+        # (a slice segment that finds the picture before it at fault begins the next one, and has not been read)
+        var late = (h265_nal_is_slice(type) != 0) && ((e == H265_ERR_MISSING_CTB) || (e == H265_ERR_PICTURE_HASH));
+        if (((e == DR_OK) && of_picture) || ((e != DR_OK) && (late == 0))) { over = dr_annexb_pos(s); }
+        if (e != DR_OK) {
+            store64(out_used, over);
+            return e;
+        }
         if (load64(load64(d + H265DEC_DPB) + H265DPB_READY) > 0) {
             store64(out_used, dr_annexb_pos(s));
             return DR_OK;
@@ -71721,6 +71944,11 @@ fn h265_decoder_output_poc(d): i64 {
     if (d == 0) { return 0; }
     return h265_dpb_out_poc(load64(d + H265DEC_DPB));
 }
+# the number that was set when it began (h265_decoder_set_tag)
+fn h265_decoder_output_tag(d): i64 {
+    if (d == 0) { return 0; }
+    return h265_dpb_out_tag(load64(d + H265DEC_DPB));
+}
 # 1 when that picture was held to the hash the stream has of it, and is the one; 0 when there was none, or nobody asked
 # (h265_decoder_set_check_hash)
 fn h265_decoder_output_checked(d): i64 {
@@ -71734,20 +71962,21 @@ fn h265_decoder_output_checked(d): i64 {
 # is missing, and what a flush adds are the whole ones that still waited for their turn, in order, before or between
 # which others may be missing. A stream that is cut short gives all it has. The last picture is one of them when every
 # CTU of it came, but not when hashes are checked, the stream had some, and the error came before this one's.
-# H265_ERR_NO_IRAP: there were pictures, and all were passed over. That one is said once and does not stay.
+# Where nothing stopped the decoder, what h265_decoder_passed says until then: it is said once and does not stay.
 fn h265_decoder_flush(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     var dpb = load64(d + H265DEC_DPB);
     var e = h265_dec_finish(d);
     if (e != DR_OK) { h265_dec_fail(d, e); }   # (the first error stays)
-    var none = load64(d + H265DEC_PASSED);
+    var why = h265_decoder_passed(d);
     store64(d + H265DEC_PASSED, 0);
+    store64(dpb + H265DPB_LOST, 0);
     store64(d + H265DEC_CLOSED, 0);
     h265_dpb_end_of_sequence(dpb);
     store64(d + H265DEC_ENDED, 0);   # (what comes now may be another stream, joined anywhere)
     h265_dpb_flush(dpb);
-    if ((none != 0) && (load64(d + H265DEC_ERR) == DR_OK)) { return H265_ERR_NO_IRAP; }
-    return load64(d + H265DEC_ERR);
+    if (load64(d + H265DEC_ERR) != DR_OK) { return load64(d + H265DEC_ERR); }
+    return why;
 }
 
 # --- vpx_bool.cyr ---

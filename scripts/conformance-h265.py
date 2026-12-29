@@ -64,7 +64,7 @@ SECTIONS:
            `refusal` that its SPS and PPS give as ffmpeg reads them, and the names are the table's; or, where the table
            says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff, refs, data and pictures hold for it, and the
            streaming decoder makes HM's file of it; and
-           "nothing" (no picture in the base layer) that none was found.
+           "nothing" (no picture in the base layer) that none was found, and the flush says H265_ERR_NO_IRAP.
 What is compared: every VPS, SPS and PPS, every slice segment's header and data, every picture hash, whole.
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): a section has 147 cases, random and drawn 41, layers 42, order and moves 21, x265 164, damaged 17, scope 170, each ends MATCHED, REGRESSED or
@@ -733,15 +733,15 @@ MUTANTS = 60   # of each seed
 # where HM and ffmpeg both decode the seed's pictures and say nothing; how many pictures come out before the stops; and a sum of
 # what each mutant became, with which error and how many pictures, the hashes asked and not
 DAMAGE = {
-    'intra': (26, 1, 6, 0, 27, 0, 5, 'ee428d6fc9a7'), 'p-refs-amp': (11, 0, 10, 0, 38, 1, 73, '285b5b372b43'),
-    'b-pyramid': (13, 0, 4, 0, 43, 0, 37, '101aeb5ef8c6'), 'weights-10': (12, 0, 17, 0, 31, 0, 22, '2b90a1cb9749'),
-    'slices': (11, 0, 10, 0, 37, 2, 18, '358af5d1c99b'), 'wavefronts': (16, 0, 10, 0, 33, 1, 26, '8af1e5171fda'),
-    'lossless-tskip': (15, 0, 12, 0, 32, 1, 20, '2b586e6246a9'), 'scaling': (15, 0, 19, 0, 26, 0, 9, '863335b894f0'),
-    'open-gop': (12, 3, 17, 0, 28, 0, 60, '418aa5be467b'), 'sub-layers': (15, 1, 5, 0, 39, 0, 68, 'a56d0eb0f80a'),
-    'filters-10': (14, 1, 9, 0, 35, 1, 16, '8b3ffca17c83'), 'refresh': (14, 0, 9, 0, 36, 1, 58, '72098154800a'),
-    'tiles': (9, 0, 9, 0, 42, 0, 0, '21b76232b561'), 'dependent': (13, 0, 4, 0, 43, 0, 0, 'cf01a05138e5'),
-    'pcm-lists': (14, 2, 9, 0, 33, 2, 1, 'd33c56fc5585'), 'long-term': (4, 0, 5, 0, 51, 0, 0, 'f85eb93fe4b0'),
-    'depths': (18, 0, 11, 0, 31, 0, 0, '8c58ce7edd2f'),
+    'intra': (28, 1, 6, 0, 25, 0, 7, 'a89bcd742864'), 'p-refs-amp': (11, 0, 10, 0, 38, 1, 73, '285b5b372b43'),
+    'b-pyramid': (13, 0, 4, 0, 43, 0, 41, '3334221a794e'), 'weights-10': (12, 0, 17, 0, 31, 0, 22, '2b90a1cb9749'),
+    'slices': (11, 0, 10, 0, 37, 2, 18, '358af5d1c99b'), 'wavefronts': (17, 0, 10, 0, 32, 1, 24, 'c7a63b4bd04e'),
+    'lossless-tskip': (15, 0, 12, 0, 32, 1, 20, '646cd9c51592'), 'scaling': (15, 0, 19, 0, 26, 0, 9, '863335b894f0'),
+    'open-gop': (12, 3, 17, 0, 28, 0, 60, '418aa5be467b'), 'sub-layers': (15, 0, 5, 0, 40, 0, 73, '73efcda5af4f'),
+    'filters-10': (14, 0, 9, 0, 36, 1, 17, '27865ca32e77'), 'refresh': (15, 0, 9, 0, 35, 1, 61, 'e94e1a61b017'),
+    'tiles': (9, 0, 9, 0, 42, 0, 0, '21b76232b561'), 'dependent': (13, 0, 4, 0, 43, 0, 0, '6d2fe70a3f16'),
+    'pcm-lists': (14, 2, 9, 0, 33, 2, 1, 'ecab6b4901af'), 'long-term': (4, 0, 5, 0, 51, 0, 0, '88a1089c65c4'),
+    'depths': (18, 0, 12, 0, 30, 0, 0, '0b26128605fe'),
 }
 
 
@@ -1520,9 +1520,9 @@ def scope_case(v):
         if odd or any(kind((u[0] >> 1) & 63) == 'slice' for u in raw_units(judged(v, stream))):
             return ('scope', v.name, 'REGRESSED', 'units of the base layer: types %s' % odd)
         n, _, error, refusal, why = decoded(stream, os.path.join(WORK, 'scope-' + v.name))
-        if why is not None or n or error:
+        if why is not None or n or error != 62:   # (H265_ERR_NO_IRAP)
             return ('scope', v.name, 'REGRESSED', why or 'the streaming decoder: %d pictures, error %d' % (n, error))
-        return done('scope', v, 'no picture in the base layer')
+        return done('scope', v, 'no picture in the base layer, and the flush says so')
     known = sets_ff(judged(v, stream), os.path.join(WORK, 'scope-' + v.name, 'build', 'h265-input.265'))
     if known is None:
         return ('scope', v.name, 'SKIPPED', 'no ffmpeg')

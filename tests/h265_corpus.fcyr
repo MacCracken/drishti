@@ -31,10 +31,11 @@
 #   * a decoder survives anything: one decoder, h265_decoder_reset between runs, and the clean seeds it decodes again
 #     later still hold the digest of seeds.tsv, which HM and a second reader agreed on (libde265, or for the five drawn
 #     ones the port that made them), and their hashes;
-#   * hashes only take away: what comes out when they are checked, the flush's pictures too, comes out when they are
-#   not,
-#     in the same order;
+#   * hashes only take away: what comes out when they are checked, the flush's pictures too (but for a mutant that may
+#     drop some of those), comes out when they are not, in the same order;
 #   * a buffer gives what its units do, and the same error;
+#   * a caller that goes on behind each error (h265_decoder_resume) has the same outcome twice as well, one mutant in
+#     four;
 #   * the same units a second time take no memory (or, where sizes change, a third), and no more than 19 frames are
 #   made.
 #
@@ -383,7 +384,7 @@ fn fz_fail(what, n): i64 {
 }
 fn fz_known(e): i64 {
     if ((e >= DR_OK) && (e <= DR_ERR_OOM)) { return 1; }
-    if ((e >= H265_ERR_TEMPORAL_ID0) && (e <= H265_ERR_NO_IRAP)) { return 1; }
+    if ((e >= H265_ERR_TEMPORAL_ID0) && (e <= H265_ERR_PICTURE_LOST)) { return 1; }
     return 0;
 }
 # every picture ready: sane, and its samples into both digests; returns the running digest
@@ -429,6 +430,8 @@ fn fz_drain(d): i64 {
     }
     return d;
 }
+var Fz_Go = 0;       # 1: the caller goes on behind each error (h265_decoder_resume)
+var Fz_Gone = 0;     # how often it did
 # decode n units once (a mutant's, or a seed's); returns the run's digest, its results folded in
 fn fz_run(tus, lens, n, poison): i64 {
     dr_alloc_set_poison(poison);
@@ -458,6 +461,14 @@ fn fz_run(tus, lens, n, poison): i64 {
             }
             d = fz_drain(d);
             d = ((d * 131) + rc + 1) & 0xFFFFFFFFFFFF;
+            if ((rc != DR_OK) && (Fz_Go != 0)) {
+                if (h265_decoder_flush(Fz_Dec) != rc) { fz_fail("the flush lost the error", 24); }
+                d = fz_drain(d);
+                h265_decoder_resume(Fz_Dec);
+                rc = h265_decoder_err(Fz_Dec);
+                if (rc != DR_OK) { fz_fail("an error behind a resume", 24); }
+                Fz_Gone = Fz_Gone + 1;
+            }
         }
         store64(Fz_Codes + (i * 8), rc);
         i = i + 1;
@@ -573,7 +584,13 @@ fn fz_whole(side): i64 {
     while (at < off) {
         var used = 0;
         var now = h265_decoder_push_annexb(Fz_Dec, load64(Fz_FTu) + at, off - at, &used);
-        if ((used <= 0) || (used > (off - at))) { fz_fail("a call that uses nothing", 24); used = off - at; }
+        # (an error may be of the picture that the call before pushed last: then nothing of this one is used, and the
+        # next uses it all)
+        var none = (used == 0) && ((now == DR_OK) || (rc != DR_OK));
+        if ((used < 0) || (none != 0) || (used > (off - at))) {
+            fz_fail("a call that uses nothing", 24);
+            used = off - at;
+        }
         if ((rc != DR_OK) && (now != rc)) { fz_fail("not sticky over a buffer", 24); }
         if (fz_known(now) == 0) { fz_fail("unknown code over a buffer", 26); }
         rc = now;
@@ -610,6 +627,22 @@ fn fz_config(): i64 {
     return vi;
 }
 
+# 1 when a picture of the mutant may drop those that wait: a CRA picture behind an end of sequence unit, or an IRAP
+# picture whose no_output_of_prior_pics_flag, the second bit of its first slice segment, is 1
+fn fz_drops(): i64 {
+    var i = 0;
+    while (i < Fz_MN) {
+        var u = load64(Fz_MTu + (i * 8));
+        if (load64(Fz_MLen + (i * 8)) > 2) {
+            if ((h265_nal_is_irap((load8(u) >> 1) & 63) != 0) && ((load8(u + 2) & 64) != 0)) { return 1; }
+        }
+        if (load64(Fz_MLen + (i * 8)) > 0) {
+            if (((load8(u) >> 1) & 63) == H265_NAL_EOS_NUT) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
 fn test_corpus_fuzz() {
     Fz_SeedTu = alloc(32 * 8);
     Fz_SeedLen = alloc(32 * 8);
@@ -692,12 +725,17 @@ fn test_corpus_fuzz() {
         fz_keep();
         Fz_Choice = Fz_Choice ^ 1;
         fz_run(Fz_MTu, Fz_MLen, Fz_MN, 0);
+        # (the pictures that wait when a hash stops the one come out at its flush, and the other may drop them: C.5.2.2)
+        var drops = fz_drops();
         if ((Fz_Choice & 1) == 0) {
+            if (drops != 0) { Fz_KeptN = frames; }
             if (fz_within(Fz_Kept, Fz_KeptN, Fz_Own, Fz_Frames) == 0) {
                 fz_fail("a hash changes what comes out, flush and all", 44);
             }
         } else {
-            if (fz_within(Fz_Own, Fz_Frames, Fz_Kept, Fz_KeptN) == 0) {
+            var own = Fz_Frames;
+            if (drops != 0) { own = Fz_FirstN; }
+            if (fz_within(Fz_Own, own, Fz_Kept, Fz_KeptN) == 0) {
                 fz_fail("a hash changes what comes out, flush and all", 44);
             }
         }
@@ -723,6 +761,16 @@ fn test_corpus_fuzz() {
                 }
                 if (Fz_End != end2) { fz_fail("another error of the buffer than of its units", 45); }
             } else { fz_whole((it >> 2) & 1); }
+        }
+        if ((it & 3) == 1) {   # one that goes on behind every error, twice
+            Fz_Go = 1;
+            fz_fence_all(Fz_MTu, Fz_MLen, Fz_MN, 0);
+            var g1 = fz_run(Fz_FTu, Fz_MLen, Fz_MN, 1);
+            fz_unfence_all(Fz_MN);
+            if (g1 != fz_run(Fz_MTu, Fz_MLen, Fz_MN, 0)) {
+                fz_fail("behind a resume other pictures the second time", 46);
+            }
+            Fz_Go = 0;
         }
         if ((Fz_Save != 0) && ((Fz_Bad > bad0) || (d1 != d2))) { fz_save("fuzz-bad.265"); }
         var frames_made = dr_frame_pool_count(load64(h265_decoder_dpb(Fz_Dec) + H265DPB_POOL));
@@ -774,6 +822,7 @@ fn test_corpus_fuzz() {
     assert_eq(overrun, 0, "no block written past its end");
     assert_eq(reseed_bad, 0, "the same decoder still reproduces every clean seed");
     assert_gt(compared * 20, it, "the buffers were held to their units");
+    assert_gt(Fz_Gone * 20, it, "decodes went on behind errors");
     assert_gt(Fz_NPool, 4, "guidance: some mutants reached new outcomes");
     return 0;
 }

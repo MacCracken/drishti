@@ -526,8 +526,14 @@ fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, outpu
         h265_decoder_flush(D);
         assert_lt(known_ones(seed), pictures - 1, "but not the picture it is of");
     } else {
-        assert_eq(e, DR_OK, "where no list has it none is missed");
-        assert_eq(h265_decoder_flush(D), DR_OK, "to the end");
+        assert_eq(e, DR_OK, "where no list has it nothing stops");
+        # but in one of them a later picture may refer to it, by its reference picture set, and no list does
+        # (h265_inter_ref.py): the stream shows that it is missing (8.3.2, NOTE 4)
+        var said = DR_OK;
+        if (seed == 2716) { said = H265_ERR_PICTURE_LOST; }
+        assert_eq(h265_decoder_flush(D), said, "to the end, where what the stream shows is said");
+        assert_eq(h265_decoder_err(D), DR_OK, "and is no stop");
+        assert_eq(h265_decoder_flush(D), DR_OK, "nor said twice");
         n = 0;
         x = moves_sum(&n);
         if (x != without) { println_int(seed); }
@@ -673,7 +679,7 @@ fn all_out(): i64 {   # how many pictures come out by the stream's end
     return drain();
 }
 fn test_highest(): i64 {
-    S_Buf = alloc(4096);
+    S_Buf = alloc(65536 + 8);
     S_Len = 0;
     # 3 IDR, 4 of sub-layer 1, 5 CRA inside the sequence, 6 of sub-layer 1; 7 IDR, 8 of sub-layer 1
     assert_eq(orders_layers(), 9, "three sets, and pictures of two sequences, every other one of sub-layer 1");
@@ -695,17 +701,51 @@ fn test_highest(): i64 {
     h265_decoder_reset(D);
     pushes(0, 9);
     assert_eq(all_out(), 3, "a reset leaves the choice");
-    # lowered within a sequence: that one goes on as it began, over a CRA picture too
+    # lowered within a sequence: no picture above it begins any more, but the buffer stays, over a CRA picture too
     h265_decoder_set_highest_tid(D, 6);
     h265_decoder_reset(D);
     pushes(0, 4);
     h265_decoder_set_highest_tid(D, 0);
     pushes(4, 6);
     assert_eq(load64(dpb + H265DPB_ROOM), 3, "within a sequence its buffer stays");
-    assert_eq(load64(dpb + H265DPB_HIGHEST), 6, "and what is decoded of it");
     pushes(6, 9);
-    assert_eq(load64(dpb + H265DPB_ROOM), 2, "a choice waits for the next");
-    assert_eq(all_out(), 5, "whose second picture alone is left out");
+    assert_eq(load64(dpb + H265DPB_ROOM), 2, "and is the smaller one's in the next");
+    assert_eq(all_out(), 3, "the pictures of sub-layer 1 are left out from there on");
+    # and raised again: what the pictures of sub-layer 1 refer to may be among those left out
+    h265_decoder_set_highest_tid(D, 6);
+    h265_decoder_reset(D);
+    pushes(0, 4);
+    h265_decoder_set_highest_tid(D, 0);
+    pushes(4, 5);
+    h265_decoder_set_highest_tid(D, 1);
+    pushes(5, 9);
+    assert_eq(all_out(), 4, "none of them before the next sequence");
+    # in the middle of a picture above it: that one is decoded whole, and the next one of its sub-layer not at all
+    S_Len = file_read_all("tests/h265/seeds/slices.265", S_Buf, 65536);
+    units();
+    var u = U_N;
+    var pictures = 0;
+    while (pictures < 2) {   # the last two pictures into sub-layer 1
+        u = u - 1;
+        if (unit_type(u) < 32) {
+            pictures = pictures + (load8(load64(U_At + (u * 8)) + 2) >> 7);
+            store8(load64(U_At + (u * 8)) + 1, 2);
+        }
+    }
+    h265_decoder_set_highest_tid(D, 6);
+    h265_decoder_reset(D);
+    pushes(0, 3);
+    var two = h265_ps_store_sps(load64(D + H265DEC_STORE), 0);   # of two sub-layers, with one buffer
+    store64(two + H265SPS_SUB_LAYERS_M1, 1);
+    store64(two + H265SPS_DPB_M1 + 8, load64(two + H265SPS_DPB_M1));
+    store64(two + H265SPS_REORDER + 8, load64(two + H265SPS_REORDER));
+    pushes(3, u + 1);
+    h265_decoder_set_highest_tid(D, 0);
+    assert_eq(pushes(u + 1, U_N), DR_OK, "lowered behind a picture's first slice segment");
+    assert_eq(all_out(), 3, "it is whole, and the picture behind it alone is left out");
+    S_Len = 0;
+    orders_layers();
+    units();
     # raised: the same the other way
     h265_decoder_reset(D);
     pushes(0, 4);
@@ -749,7 +789,8 @@ fn test_highest(): i64 {
     pushes(0, 3);
     store64(U_Len + 16, 3);
     assert_eq(push(2), DR_OK, "a broken one above the choice");
-    assert_eq(push(3), H265_ERR_MISSING_PS, "takes the one before with it");
+    assert_eq(push(3), DR_OK, "takes the one before with it: a picture without its sets is passed over");
+    assert_eq(h265_decoder_flush(D), H265_ERR_MISSING_PS, "which the flush says");
     store8(pps + 1, 1);
     h265_decoder_reset(D);
     assert_neq(pushes(0, 3), DR_OK, "one that is of the choice is the stream's error");
@@ -837,7 +878,8 @@ fn test_order_of_units(): i64 {
         assert_eq(h265_decoder_flush(D), H265_ERR_NO_IRAP, "begins nothing");
         h265_decoder_reset(D);
         assert_eq(push(3), DR_OK, "nor behind a reset");
-        assert_eq(pushes(5, 6), H265_ERR_MISSING_PS, "(a whole one behind it is read)");
+        assert_eq(pushes(5, 6), DR_OK, "(a whole one behind it is read)");
+        assert_eq(h265_decoder_flush(D), H265_ERR_MISSING_PS, "(and has no sets)");
         h265_decoder_reset(D);
         store8(idr + 2, load8(idr + 2) ^ 128);
         pushes(0, 4);
@@ -877,6 +919,98 @@ fn test_order_of_units(): i64 {
         type = type + 1;
     }
     h265_decoder_reset(D);
+    return 0;
+}
+
+# what is not decoded is not read, a picture's number comes out with it, and a decode goes on behind an error. The units
+# are orders_skipped's: 0..2 the sets, and pictures of two slices each, 3 and 4 a CRA, 5 and 6 its RASL, 7 and 8 a
+# trailing one
+fn left_out(): i64 {
+    var one = load64(U_At + (5 * 8)) + 2;   # its RASL picture's slices behind their unit headers
+    var other = load64(U_At + (6 * 8)) + 2;
+    var was = load8(one);
+    var too = load8(other);
+    store8(one, 128);    # first_slice_segment_in_pic_flag 1, and no such PPS (nor any ue(v))
+    store8(other, 0);
+    h265_decoder_reset(D);
+    assert_eq(pushes(0, U_N), DR_OK, "a RASL picture where decoding began, under a set that is not there");
+    assert_eq(all_out(), 2, "is no matter, and nothing is missing");
+    store8(one, was);
+    store8(other, too);
+    h265_decoder_reset(D);
+    pushes(0, 5);
+    assert_eq(pushes(6, U_N), DR_OK, "nor is its second slice alone");
+    assert_eq(all_out(), 2, "for the picture before it is over there");
+    # tags
+    h265_decoder_reset(D);
+    assert_eq(h265_decoder_output_tag(D), 0, "no picture, no number");
+    pushes(0, 3);
+    var k = 3;
+    while (k < U_N) {
+        assert_eq(h265_decoder_set_tag(D, 0 - k), DR_OK, "a number for each slice");
+        push(k);
+        k = k + 1;
+    }
+    h265_decoder_flush(D);
+    assert_neq(h265_decoder_output(D), 0, "the CRA picture");
+    assert_eq(h265_decoder_output_tag(D), 0 - 3, "has its first slice's");
+    assert_neq(h265_decoder_output(D), 0, "the trailing picture");
+    assert_eq(h265_decoder_output_tag(D), 0 - 7, "has its own, and not that of the one that never comes");
+    assert_eq(h265_decoder_output(D), 0, "no more");
+    assert_eq(h265_decoder_output_tag(D), 0, "nor a number");
+    pushes(3, 5);
+    h265_decoder_flush(D);
+    h265_decoder_output(D);
+    assert_eq(h265_decoder_output_tag(D), 0 - 8, "the last one set stays, behind a flush too");
+    h265_decoder_resume(D);
+    pushes(3, 5);
+    h265_decoder_flush(D);
+    h265_decoder_output(D);
+    assert_eq(h265_decoder_output_tag(D), 0 - 8, "and behind an error");
+    h265_decoder_reset(D);
+    pushes(0, 5);
+    h265_decoder_flush(D);
+    h265_decoder_output(D);
+    assert_eq(h265_decoder_output_tag(D), 0, "a reset forgets it");
+    # behind an error: a stream whose sets came once, at its start
+    h265_decoder_reset(D);
+    pushes(0, 5);
+    one = load64(U_At + (7 * 8)) + 2;
+    was = load8(one);
+    store8(one, 128);
+    assert_neq(push(7), DR_OK, "a damaged header");
+    store8(one, was);
+    h265_decoder_flush(D);
+    assert_eq(drain(), 1, "what was whole");
+    assert_eq(h265_decoder_resume(D), DR_OK, "and on");
+    assert_eq(h265_decoder_err(D), DR_OK, "without the error");
+    assert_eq(h265_decoder_sps(D), 0, "or a picture");
+    assert_eq(pushes(7, 9), DR_OK, "to the next IRAP picture");
+    assert_eq(h265_decoder_flush(D), H265_ERR_NO_IRAP, "which has not come");
+    assert_eq(pushes(3, U_N), DR_OK, "there it is, under the sets there were");
+    assert_eq(all_out(), 2, "and what follows");
+    h265_decoder_reset(D);
+    assert_eq(pushes(3, U_N), DR_OK, "a reset forgets them, and the CRA picture is passed over");
+    assert_eq(h265_decoder_passed(D), H265_ERR_MISSING_PS, "for that");
+    h265_decoder_flush(D);
+    # an IDR picture has no RASL pictures (7.4.2.2), so that one behind it was another picture
+    S_Len = 0;
+    orders_plain();   # 0..2 the sets, 3 an IDR picture, 4 a trailing one
+    units();
+    var type = load64(U_At + (4 * 8));
+    was = load8(type);
+    k = H265_NAL_RASL_N;
+    while (k <= H265_NAL_RASL_R) {
+        store8(type, k << 1);
+        h265_decoder_reset(D);
+        assert_eq(pushes(0, 5), DR_OK, "a RASL picture of an IDR picture is not decoded");
+        assert_eq(h265_decoder_flush(D), H265_ERR_PICTURE_LOST, "but was one that is lost");
+        assert_eq(h265_decoder_err(D), DR_OK, "which stops nothing");
+        assert_eq(h265_decoder_flush(D), DR_OK, "and is said once");
+        assert_eq(drain(), 1, "the other");
+        k = k + 1;
+    }
+    store8(type, was);
     return 0;
 }
 
@@ -928,7 +1062,8 @@ fn test_refusals(): i64 {
     var aud[8];   # bytes
     store64(&aud, 0x500146);
     assert_eq(h265_decoder_push(D, &aud, 3), DR_OK, "an access unit delimiter behind one slice of the RASL picture");
-    assert_eq(push(6), H265_ERR_BAD_SLICE, "and its other slice is no picture's");
+    assert_eq(push(6), DR_OK, "and its other slice, which nobody reads");
+    left_out();
     S_Len = 0;
     h265_decoder_reset(D);
     assert_eq(orders_second(), 7, "three sets and two pictures of two slices");
@@ -946,6 +1081,30 @@ fn test_refusals(): i64 {
     assert_eq(h265_decoder_flush(D), H265_ERR_MISSING_CTB, "a flush there finds the second incomplete");
     assert_neq(h265_decoder_output(D), 0, "and the first, which waited, comes out");
     assert_eq(h265_decoder_output(D), 0, "but not the second");
+    h265_decoder_reset(D);
+    first_idr(0);
+    # 7.4.2.2: the pictures before a CRA picture that are shown are shown before it. One that is not shown may be
+    # ahead of it: the sequence goes on, and the CRA picture's RASL picture is decoded
+    S_Len = 0;
+    h265_decoder_reset(D);
+    assert_eq(orders_hidden(), 8, "three sets and five pictures");
+    units();
+    R_N = 0;
+    R_When = 0;
+    k = 0;
+    while (k < 9) {
+        if (k < 8) { push(k); } else { h265_decoder_flush(D); }
+        var f = h265_decoder_output(D);
+        while (f != 0) {
+            R_N = R_N + 1;
+            R_When = (R_When * 100) + h265_decoder_output_poc(D);
+            f = h265_decoder_output(D);
+        }
+        k = k + 1;
+    }
+    assert_eq(h265_decoder_err(D), DR_OK, "a picture that is not shown, ahead of the CRA picture behind it");
+    assert_eq(R_N, 4, "all that are shown come out, the RASL picture too");
+    assert_eq(R_When, 50712, "in order: 0, 5, 7, 12");
     h265_decoder_reset(D);
     first_idr(0);
     # a buffer of more samples than any level's: 16 pictures of 8192x8192, where 12 are allowed
@@ -1042,6 +1201,18 @@ fn test_units(): i64 {
     store64(u, 0xFFFFFFFFFFFF0144);   # a PPS of nuh_layer_id 32: its first byte 0x45, the second 0x01
     store8(u, 0x45);
     assert_eq(h265_decoder_push(D, u, 8), DR_OK, "units of other layers are not read");
+    # an SEI unit of nuh_layer_id 63 and nuh_temporal_id_plus1 0: "all data that follow the value 63" are ignored
+    store8(u, 0x4F);
+    store8(u + 1, 0xF8);
+    assert_eq(h265_decoder_push(D, u, 8), DR_OK, "nor is the rest of their headers");
+    store8(u, 41 << 1);
+    store8(u + 1, 0);
+    assert_eq(h265_decoder_push(D, u, 8), DR_OK, "nor units of a reserved type");
+    store8(u, 22 << 1);
+    store8(u + 1, 2);
+    assert_eq(h265_decoder_push(D, u, 8), DR_OK, "an IRAP picture's among them");
+    h265_decoder_reset(D);
+    store64(u, 0xFFFFFFFFFFFF0144);
     store8(u, 41 << 1);
     assert_eq(h265_decoder_push(D, u, 8), DR_OK, "nor those of reserved types");
     store8(u, 22 << 1);
@@ -1061,7 +1232,29 @@ fn test_units(): i64 {
     h265_decoder_reset(D);
     assert_eq(h265_decoder_push(D, u, 1), DR_ERR_TRUNCATED, "or cut short");
     h265_decoder_reset(D);
-    assert_eq(push(F_First + F_Len), H265_ERR_MISSING_PS, "a picture without its sets");
+    # a decode that begins between an IRAP picture's sets and the picture begins at the next one, as one that begins
+    # behind it does; and the flush says that pictures were passed over for that
+    assert_eq(push(F_First + F_Len), DR_OK, "a picture whose sets were before the caller began");
+    assert_eq(h265_decoder_passed(D), H265_ERR_MISSING_PS, "which is said at once to who asks");
+    assert_eq(pushes(F_First, F_First + F_Len + 1), DR_OK, "one that has them");
+    assert_eq(h265_decoder_flush(D), H265_ERR_MISSING_PS, "is decoded, and the flush says what was passed over");
+    assert_eq(drain(), 1, "one picture");
+    assert_eq(h265_decoder_flush(D), DR_OK, "once");
+    h265_decoder_reset(D);
+    push(F_First + F_Len);
+    assert_eq(h265_decoder_push(D, dr_bw_buf(H), n), DR_OK, "a trailing picture behind the one without sets");
+    assert_eq(h265_decoder_passed(D), H265_ERR_MISSING_PS, "is passed over for the same reason");
+    # inside a sequence, or behind its end in the stream, parameter sets that are not there were lost
+    h265_decoder_reset(D);
+    begin();
+    store64(u, 0x81800128);   # IDR_N_LP, the first segment of a picture of slice_pic_parameter_set_id 63
+    assert_eq(h265_decoder_push(D, u, 4), H265_ERR_MISSING_PS, "a PPS that never came is an error inside a sequence");
+    h265_decoder_reset(D);
+    begin();
+    store64(u, 0x0148);   # end of sequence
+    h265_decoder_push(D, u, 2);
+    store64(u, 0x81800128);
+    assert_eq(h265_decoder_push(D, u, 4), H265_ERR_MISSING_PS, "and where another begins behind it");
     h265_decoder_reset(D);
     # a picture sent twice (8.3.1: an order count is one picture's)
     begin();
@@ -1131,7 +1324,7 @@ fn test_units(): i64 {
     e = h265_decoder_push_annexb(D, u, 12, &used);
     assert_eq(dr_alloc_scope(before), mine, "the caller's allocations go where they went before the error");
     assert_neq(e, DR_OK, "a buffer with an SPS that is none");
-    assert_eq(used, 12, "is used up");
+    assert_eq(used, 6, "is used as far as that unit");
     store64(u, 0x4040404040404040);
     h265_decoder_push_annexb(D, u, 8, &used);
     assert_eq(h265_decoder_err(D), e, "the first error stays, whatever the next buffer is");
@@ -1155,6 +1348,46 @@ fn test_units(): i64 {
     assert_eq(drain(), 1, "which is there");
     assert_eq(h265_decoder_push_annexb(D, buf + used, n2 - used, &used), DR_OK, "the rest of it");
     assert_eq(drain(), 1, "the second");
+    h265_decoder_reset(D);
+    # a start code with nothing behind it but the next one is passed over; one that ends the buffer is a unit cut short
+    var more = alloc(4096);
+    dr_copy(more, buf, ends);
+    store64(more + ends, 0x0100000001000000);
+    dr_copy(more + ends + 8, buf + ends, n2 - ends);
+    assert_eq(h265_decoder_push_annexb(D, more, n2 + 8, &used), DR_OK, "two start codes too many");
+    drain();
+    assert_eq(h265_decoder_push_annexb(D, more + used, n2 + 8 - used, &used), DR_OK, "are no unit");
+    drain();
+    assert_eq(h265_decoder_flush(D), DR_OK, "nor an error");
+    assert_eq(drain(), 1, "and the last picture comes");
+    h265_decoder_reset(D);
+    h265_decoder_push_annexb(D, more, ends + 4, &used);
+    e = h265_decoder_push_annexb(D, more + used, ends + 4 - used, &used);
+    assert_eq(e, DR_ERR_TRUNCATED, "a buffer cut behind a start code");
+    h265_decoder_reset(D);
+    # a buffer that was cut inside a start code: the unit behind it would be passed over, and its picture with it
+    store64(buf + n2, 0x50014601000000);   # an access unit delimiter behind it, so that a start code follows
+    k = 1;
+    while (k < 4) {   # the picture's start code is 00 00 00 01: the second buffer begins with k bytes of it
+        h265_decoder_push_annexb(D, buf, ends, &used);
+        drain();
+        h265_decoder_push_annexb(D, buf + used, ends - used, &used);
+        drain();
+        assert_eq(h265_decoder_err(D), DR_OK, "two pictures");
+        e = h265_decoder_push_annexb(D, buf + ends + 4 - k, n2 + 7 - ends - 4 + k, &used);
+        if (k == 3) { assert_eq(e, DR_OK, "a buffer that begins with 00 00 01"); }
+        else { assert_eq(e, DR_ERR_BAD_HEADER, "one that begins inside it"); }
+        h265_decoder_reset(D);
+        k = k + 1;
+    }
+    begin();
+    store64(u, 0x0100000001400000);   # 00 00 40 01, and a whole access unit delimiter
+    store64(u + 8, 0x500146);
+    assert_eq(h265_decoder_push_annexb(D, u, 11, &used), DR_ERR_BAD_HEADER, "or begins with zeros and no start code");
+    h265_decoder_reset(D);
+    store8(u + 2, 0);
+    store8(u + 3, 64);
+    assert_eq(h265_decoder_push_annexb(D, u, 11, &used), DR_OK, "but a stream may begin with anything");
     h265_decoder_reset(D);
     store64(u, 0x4040404040404040);
     e = h265_decoder_push_annexb(D, u, 8, &used);
@@ -1301,6 +1534,9 @@ fn test_null(): i64 {
     assert_eq(used, 0, "nothing used");
     assert_eq(h265_decoder_flush(0), DR_ERR_BOUNDS, "flush");
     assert_eq(h265_decoder_reset(0), DR_ERR_BOUNDS, "reset");
+    assert_eq(h265_decoder_resume(0), DR_ERR_BOUNDS, "resume");
+    assert_eq(h265_decoder_set_tag(0, 1), DR_ERR_BOUNDS, "a number");
+    assert_eq(h265_decoder_output_tag(0), 0, "for no picture");
     assert_eq(h265_decoder_err(0), DR_ERR_BOUNDS, "err");
     assert_eq(h265_decoder_set_frame_size_limit(0, 5), DR_ERR_BOUNDS, "the limit");
     var all = h265_decoder_output(0) | h265_decoder_output_poc(0) | h265_decoder_sps(0) | h265_decoder_dpb(0);

@@ -452,12 +452,19 @@ fn test_buffer_error(): i64 {
             store64(unit(k) + 2, was ^ 0x00FF00FF00000000);
             afresh(0, 6);
             var at = 0;
+            var seen = told;
             while (at < S_Len) {
                 var used = 0;
                 var e = h265_decoder_push_annexb(D, S_Buf + at, S_Len - at, &used);
                 assert_eq(e, h265_decoder_err(D), "the call says what the decoder does");
                 if (e != DR_OK) {
-                    assert_eq(used, S_Len - at, "and the buffer is used up");
+                    if (told == seen) {
+                        var next = load32(S_Buf + at + used);
+                        var code = (next == 0x01000000) || ((next & 0xFFFFFF) == 0x010000);
+                        assert((used > 0) && (code || (used == (S_Len - at))), "and `used` is a unit's end");
+                    } else {
+                        assert_eq(used, S_Len - at, "the next one uses up the buffer: nothing in it is looked at");
+                    }
                     told = told + 1;
                 }
                 at = at + used;
@@ -468,6 +475,100 @@ fn test_buffer_error(): i64 {
         k = k + 1;
     }
     assert_gt(told, 2, "(errors)");
+    return 0;
+}
+
+# access units that come whole: h265_decoder_end_picture behind each finishes its picture, and takes nothing of the
+# stream
+fn test_end_picture(): i64 {
+    test_group("a picture that the caller says is whole");
+    var s = 0;
+    while (s < 3) {
+        if (s == 0) { seed("tests/h265/seeds/p-refs-amp.265"); }
+        if (s == 1) { seed("tests/h265/seeds/open-gop.265"); }
+        if (s == 2) { seed("tests/h265/seeds/slices.265"); }
+        afresh(1, 6);
+        var k = 0;
+        while (k < U_N) { push(k); k = k + 1; }
+        ended();
+        var whole = R_Out;
+        afresh(1, 6);
+        assert_eq(h265_decoder_end_picture(D), DR_OK, "before the first there is none to end");
+        var late = 0;   # how many pictures were not out behind their own access unit
+        var begun = 0;
+        k = 0;
+        while (k < U_N) {
+            push(k);
+            begun = begun + first_slice(k);
+            var over = (k + 1 == U_N) || first_slice(k + 1) || ((type_of(k + 1) > 31) && (type_of(k + 1) < 40));
+            over = over && (begun > 0);
+            if (over) {
+                assert_eq(h265_decoder_end_picture(D), DR_OK, "the access unit is whole");
+                take();
+                late = late + (begun - R_Out);
+            }
+            k = k + 1;
+        }
+        if (s == 0) { assert_eq(late, 0, "without reordering each picture is out behind its own access unit"); }
+        assert_eq(ended(), DR_OK, "to the stream's end");
+        assert_eq(R_Out, whole, "every picture comes");
+        assert_eq(h265_decoder_hashes_checked(D), whole, "and is the one its hash is of");
+        s = s + 1;
+    }
+    # too soon: between the two slices of a picture
+    afresh(0, 6);
+    var n = 0;
+    while (first_slice(n) == 0) { push(n); n = n + 1; }
+    push(n);
+    assert_eq(h265_decoder_end_picture(D), H265_ERR_MISSING_CTB, "a picture that is not whole");
+    assert_eq(h265_decoder_end_picture(0), DR_ERR_BOUNDS, "no decoder");
+    return 0;
+}
+
+# `used` behind an error is where a caller who resets goes on: three copies of a stream of two slices a picture, one
+# slice of the first left out. The other copies come whole, also when the picture that is short is the first copy's
+# last, which only the second's first segment shows
+fn test_go_on(): i64 {
+    test_group("behind an error, and on");
+    seed("tests/h265/seeds/slices.265");
+    var b = alloc(4 * 65536);
+    var out = 0;
+    while (out < U_N) {
+        if ((type_of(out) < 32) && (first_slice(out) == 0)) {
+            var n = 0;
+            var c = 0;
+            while (c < 3) {
+                var k = 0;
+                while (k < U_N) {
+                    if ((c != 0) || (k != out)) {
+                        store32(b + n, 0x01000000);
+                        dr_copy(b + n + 4, unit(k), load64(U_Len + (k * 8)));
+                        n = n + 4 + load64(U_Len + (k * 8));
+                    }
+                    k = k + 1;
+                }
+                c = c + 1;
+            }
+            afresh(0, 6);
+            var at = 0;
+            var errors = 0;
+            while (at < n) {
+                var used = 0;
+                if (h265_decoder_push_annexb(D, b + at, n - at, &used) != DR_OK) {
+                    errors = errors + 1;
+                    h265_decoder_reset(D);
+                    R_Out = 0;
+                }
+                at = at + used;
+                take();
+            }
+            h265_decoder_flush(D);
+            take();
+            assert_eq(errors, 1, "one error");
+            assert_eq(R_Out, 8, "and behind it every picture of the two copies that are whole");
+        }
+        out = out + 1;
+    }
     return 0;
 }
 
@@ -504,6 +605,53 @@ fn test_engine_fenced(): i64 {
     return 0;
 }
 
+# the slice segments of a layer above the base are passed over; where a stream has no others, the flush says that no
+# picture could begin
+fn test_upper_layer(): i64 {
+    test_group("pictures of an upper layer alone");
+    seed("tests/h265/seeds/p-refs-amp.265");
+    var both = 0;
+    var k = 0;
+    while (both < 2) {
+        afresh(0, 6);
+        k = 0;
+        while (k < U_N) {
+            if (type_of(k) < 32) {
+                if (both == 1) { push(k); }
+                store8(unit(k) + 1, load8(unit(k) + 1) | 8);   # nuh_layer_id 1
+                assert_eq(push(k), DR_OK, "a unit of layer 1 is no error");
+                store8(unit(k) + 1, load8(unit(k) + 1) & 247);
+            } else {
+                push(k);
+            }
+            k = k + 1;
+        }
+        if (both == 0) {
+            assert_eq(h265_decoder_flush(D), H265_ERR_NO_IRAP, "none of the base layer: said at the flush");
+            assert_eq(h265_decoder_err(D), DR_OK, "and does not stay");
+            assert_eq(h265_decoder_flush(D), DR_OK, "nor is it said twice");
+        } else {
+            assert_eq(h265_decoder_flush(D), DR_OK, "beside the base layer's nothing is said");
+        }
+        take();
+        assert_eq(R_Out, both * 5, "pictures");
+        both = both + 1;
+    }
+    # the last access unit: the base layer's end of sequence before the picture of layer 1
+    afresh(0, 6);
+    k = 0;
+    while (k < U_N) { push(k); k = k + 1; }
+    var eos[8];
+    store64(&eos, 0x0148);
+    give(&eos, 2);
+    k = U_N - 1;
+    while (type_of(k) > 31) { k = k - 1; }
+    store8(unit(k) + 1, load8(unit(k) + 1) | 8);
+    push(k);
+    assert_eq(h265_decoder_flush(D), DR_OK, "nor behind the base layer's end of sequence: it had pictures");
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     dr_alloc_set_poison(1);   # (from the first: what a decoder keeps is garbage until it is written)
@@ -525,7 +673,10 @@ fn main(): i64 {
     test_hash_and_flush();
     test_stop_at_an_end();
     test_buffer_error();
+    test_go_on();
+    test_end_picture();
     test_engine_fenced();
+    test_upper_layer();
     var failed = assert_summary();
     if (failed > 100) { return 100; }
     return failed;

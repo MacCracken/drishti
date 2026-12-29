@@ -1,0 +1,143 @@
+# tests/h265_events.tcyr — where an H.265 decode begins, is joined, loses something, gets another SPS or another
+# choice of the sub-layers (0.10.7): which pictures come out, in which order, and what the decoder says. The table is
+# docs/api.md's, the rows and their streams are scripts/refs/h265_events_ref.py's. Each picture is known by the number
+# the test set for it (h265_decoder_set_tag).
+include "src/main.cyr"
+
+enum EvConst { EV_UNITS = 1024; EV_ROOM = 65536; }
+var Ev_Buf = 0;    # the units, one behind the other
+var Ev_Len = 0;
+var Ev_At = 0;     # [EV_UNITS] each one's place and its bytes
+var Ev_Size = 0;
+var Ev_N = 0;
+var Ev_D = 0;
+var Ev_Out = 0;    # bytes: the pictures that came out, and what was said
+var Ev_OutN = 0;
+var Ev_Said = 0;
+var Ev_SaidN = 0;
+var Ev_Does = 0;   # bytes: what the row being read does, three a step
+var Ev_DoesN = 0;
+var Ev_Rows = 0;
+var Ev_Bad = 0;
+
+fn ev_nibble(c): i64 {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+fn ev_byte(s: cstring, i): i64 { return (ev_nibble(load8(s + (i * 2))) << 4) | ev_nibble(load8(s + (i * 2) + 1)); }
+fn ev_unit(s: cstring): i64 {
+    store64(Ev_At + (Ev_N * 8), Ev_Buf + Ev_Len);
+    var i = 0;
+    while (load8(s + (i * 2)) != 0) {
+        store8(Ev_Buf + Ev_Len, ev_byte(s, i));
+        Ev_Len = Ev_Len + 1;
+        i = i + 1;
+    }
+    store64(Ev_Size + (Ev_N * 8), i);
+    Ev_N = Ev_N + 1;
+    return 0;
+}
+fn ev_take(): i64 {
+    while (h265_decoder_output(Ev_D) != 0) {
+        store8(Ev_Out + Ev_OutN, h265_decoder_output_tag(Ev_D));
+        Ev_OutN = Ev_OutN + 1;
+    }
+    return 0;
+}
+fn ev_say(e): i64 {
+    store8(Ev_Said + Ev_SaidN, e);
+    Ev_SaidN = Ev_SaidN + 1;
+    return 0;
+}
+fn ev_flush(): i64 {
+    var stopped = h265_decoder_err(Ev_D);
+    var e = h265_decoder_flush(Ev_D);
+    if ((e != DR_OK) && (stopped == DR_OK)) { ev_say(e); }
+    if ((stopped != DR_OK) && (e != stopped)) { ev_say(e); }
+    ev_take();
+    return e;
+}
+fn ev_same(s: cstring, at, n): i64 {   # 1 when at[ 0..n ) are the bytes in s
+    var i = 0;
+    while (i < n) {
+        if (load8(s + (i * 2)) == 0) { return 0; }
+        if (load8(at + i) != ev_byte(s, i)) { return 0; }
+        i = i + 1;
+    }
+    return load8(s + (n * 2)) == 0;
+}
+# what the next row does, a part of it
+fn ev_does(s: cstring): i64 {
+    var i = 0;
+    while (load8(s + (i * 2)) != 0) {
+        store8(Ev_Does + Ev_DoesN, ev_byte(s, i));
+        Ev_DoesN = Ev_DoesN + 1;
+        i = i + 1;
+    }
+    return 0;
+}
+fn ev_row(name: cstring, out: cstring, says: cstring): i64 {
+    h265_decoder_reset(Ev_D);
+    h265_decoder_set_highest_tid(Ev_D, 6);
+    Ev_OutN = 0;
+    Ev_SaidN = 0;
+    var i = 0;
+    while (i < Ev_DoesN) {
+        var what = load8(Ev_Does + i);
+        var k = (load8(Ev_Does + i + 1) << 8) | load8(Ev_Does + i + 2);
+        if (what <= 200) {
+            h265_decoder_set_tag(Ev_D, what);
+            var stopped = h265_decoder_err(Ev_D);
+            var e = h265_decoder_push(Ev_D, load64(Ev_At + (k * 8)), load64(Ev_Size + (k * 8)));
+            if ((e != DR_OK) && (stopped == DR_OK)) { ev_say(e); }
+            ev_take();
+        }
+        if (what == 201) { ev_flush(); }
+        if (what == 202) { h265_decoder_reset(Ev_D); }
+        if (what == 203) { h265_decoder_resume(Ev_D); }
+        if (what == 204) { h265_decoder_set_highest_tid(Ev_D, k); }
+        i = i + 3;
+    }
+    # what the flush is to say of a decode that nothing stopped is said before it, too, to who asks
+    var asks = h265_decoder_err(Ev_D) == DR_OK;
+    var passed = h265_decoder_passed(Ev_D);
+    var e = ev_flush();
+    if (asks != 0) { assert_eq(e, passed, "h265_decoder_passed says what the flush will"); }
+    var right = ev_same(out, Ev_Out, Ev_OutN) && ev_same(says, Ev_Said, Ev_SaidN);
+    if (right == 0) {
+        Ev_Bad = Ev_Bad + 1;
+        println(name);
+        i = 0;
+        while (i < Ev_OutN) { print_num(load8(Ev_Out + i)); print(" ", 1); i = i + 1; }
+        print("| ", 2);
+        i = 0;
+        while (i < Ev_SaidN) { print_num(load8(Ev_Said + i)); print(" ", 1); i = i + 1; }
+        print("\n", 1);
+    }
+    assert_eq(right, 1, "the row's pictures, in its order, and what it says");
+    Ev_Rows = Ev_Rows + 1;
+    Ev_DoesN = 0;
+    return 0;
+}
+include "tests/h265/events.cyr"
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_poison(1);
+    Ev_Buf = alloc(EV_ROOM);
+    Ev_At = alloc(EV_UNITS * 8);
+    Ev_Size = alloc(EV_UNITS * 8);
+    Ev_Out = alloc(EV_ROOM);
+    Ev_Said = alloc(EV_ROOM);
+    Ev_Does = alloc(EV_ROOM);
+    Ev_D = h265_decoder_new();
+    test_group("a decode that begins, is joined, loses something or changes");
+    assert_eq(ev_units(), Ev_N, "the units");
+    assert_lt(Ev_Len, EV_ROOM, "which there is room for");
+    assert_eq(ev_rows(), Ev_Rows, "the rows");
+    var failed = assert_summary();
+    if (failed > 100) { return 100; }
+    return failed;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

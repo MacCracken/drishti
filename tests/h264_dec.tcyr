@@ -7649,9 +7649,70 @@ fn test_dec_reset_holding() {
     return 0;
 }
 
+# `used` behind an error is where a caller who resets goes on: three copies of a stream of two slices a picture, one
+# second slice of the first copy left out. The two others come whole, also when it is the first's last picture that is
+# short, which only the second's first slice shows
+fn test_go_on() {
+    var f = alloc(65536);
+    var n = file_read_all("tests/h264/seeds/cavlc-p-slices.264", f, 65536);
+    var s = alloc(DR_ANNEXB_SIZE);
+    var b = alloc(4 * 65536);
+    var d = h264_decoder_new();
+    var out = 0;
+    var runs = 0;
+    while (out < 12) {
+        var len = 0;
+        var c = 0;
+        var second = 0;
+        while (c < 3) {
+            dr_annexb_start(s, f, n);
+            var nal = 0;
+            var size = 0;
+            var k = 0;
+            while (dr_annexb_next(s, &nal, &size) == DR_OK) {
+                var of_two = ((load8(nal) & 31) < 6) && (load8(nal + 1) < 128);   # first_mb_in_slice above 0
+                if ((c == 0) && (k == out)) { second = of_two; }
+                if ((c != 0) || (k != out)) {
+                    store32(b + len, 0x01000000);
+                    dr_copy(b + len + 4, nal, size);
+                    len = len + 4 + size;
+                }
+                k = k + 1;
+            }
+            c = c + 1;
+        }
+        if (second != 0) {
+            h264_decoder_reset(d);
+            var at = 0;
+            var whole = 0;   # pictures of the last two copies: those behind the last IDR pictures that came
+            var of = 0;
+            while (at < len) {
+                var used = 0;
+                if (h264_decoder_push_annexb(d, b + at, len - at, &used) != DR_OK) { h264_decoder_reset(d); }
+                at = at + used;
+                while (h264_decoder_output(d) != 0) {
+                    if (h264_decoder_output_poc(d) == 0) { of = of + 1; }
+                    whole = whole + 1;
+                }
+            }
+            h264_decoder_flush(d);
+            while (h264_decoder_output(d) != 0) {
+                whole = whole + 1;
+                if (h264_decoder_output_poc(d) == 0) { of = of + 1; }
+            }
+            assert_gt(whole, 9, "every picture of the two copies that are whole");
+            assert_gt(of, 1, "each from its IDR picture on");
+            runs = runs + 1;
+        }
+        out = out + 1;
+    }
+    assert_eq(runs, 5, "each second slice left out in turn");
+    return 0;
+}
+
 # What docs/api.md says of errors and flushes: the first error stays, whatever is asked next; a failed push has used the
-# whole buffer; a last picture whose marking fails takes no other with it; a flush keeps the references, and with them
-# PrevRefFrameNum.
+# buffer as far as the unit that failed; a last picture whose marking fails takes no other with it; a flush keeps the
+# references, and with them PrevRefFrameNum.
 fn test_dec_errors_stay() {
     fx_defaults();
     Cfg_PpsFmo = 1;
@@ -7671,7 +7732,11 @@ fn test_dec_errors_stay() {
     Sl_Junk = 0;
     fx_annexb_slice();
     assert_eq(h264_decoder_push_annexb(d, Fx_Ab, Fx_AbLen, &used), DR_ERR_BAD_VLC, "a malformed slice");
-    assert_eq(used, Fx_AbLen, "all of the buffer used");
+    assert_eq(used, Fx_AbLen - 14, "the buffer used up to the slice behind it");
+    var on = used;
+    var rc = h264_decoder_push_annexb(d, Fx_Ab + on, Fx_AbLen - on, &used);
+    assert_eq(rc, DR_ERR_BAD_VLC, "the rest after it, without a reset");
+    assert_eq(used, Fx_AbLen - on, "is used up and not looked at");
     # a refused slice whose picture's start leaves another ready: the push says refused, and has used it all
     fx_defaults();
     Cfg_MaxDec = 0;
@@ -7687,7 +7752,7 @@ fn test_dec_errors_stay() {
     fx_annexb_slice();
     used = 0;
     assert_eq(h264_decoder_push_annexb(d, Fx_Ab, Fx_AbLen, &used), DR_ERR_UNSUPPORTED, "a refused slice");
-    assert_eq(used, Fx_AbLen, "all used");
+    assert_eq(used, Fx_AbLen / 2, "used as far as that slice");
     assert_eq(h264_dpb_count(h264_decoder_dpb(d), H264_SLOT_READY), 1, "with a picture ready");
     # the last picture's own marking fails (an mmco 1 naming no frame) as the flush finishes it: the one before it is
     # out
@@ -7907,6 +7972,7 @@ fn main() {
     test_dec_gap_in_used_slot();
     test_dec_reset_holding();
     test_dec_errors_stay();
+    test_go_on();
     test_dec_room();
     test_dec_oom();
     return assert_summary();

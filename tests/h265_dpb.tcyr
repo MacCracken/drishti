@@ -493,11 +493,11 @@ fn test_chains(): i64 {
     row("4 0 24 0 0 2 16 1 0 0 27 1 1 0 0 15 1 0 0 1 1 1 1 1 0 0 1 1 1 1 1 0 1 0 ");
     row("21 0 26 1 0 -10 1 1 24 1 0 0 2 0 0 0 0 ");
     row("9 1 21 0 1 3 1 0 1 1 0 0 0 ");
-    row("7 1 16 0 1 5 1 0 1 2 0 0 0 ");
-    row("1 0 19 1 1 -3 1 2 1 0 0 15 1 1 1 1 1 1 0 1 0 1 1 1 0 0 1 0 3 0 ");
-    row("7 0 17 1 1 -1 1 4 1 1 1 1 1 2 0 2 0 3 0 ");
-    row("4 0 1 3 0 -12 0 -16 0 -17 0 0 2 0 0 0 0 ");
-    chain_is(6815132334629738040);
+    row("7 1 21 0 0 0 2 0 0 0 0 ");
+    row("1 2 5 0 1 16 1 0 1 1 0 0 0 ");
+    row("1 1 4 0 1 1 1 0 0 1 0 15 0 ");
+    row("8 0 7 2 0 -2 1 -3 0 0 0 1 0 1 0 ");
+    chain_is(8568393307850333720);
     chain_begin(16);
     row("20 0 0 0 0 0 2 0 0 0 0 ");
     row("1 2 8 1 0 -8 0 1 54810 1 1 0 0 1 0 3 0 ");
@@ -974,6 +974,73 @@ fn test_overfull(): i64 {
     return 0;
 }
 
+# 7.4.2.2: each picture before a CRA picture that is shown is shown before it. One that is not (pic_output_flag 0) may
+# lie ahead of it, for its leading pictures to refer to; one that is, does where streams are joined
+# a picture of count 12, shown or not, then a CRA picture of count 8 that keeps it, and a RASL picture
+fn ahead(out): i64 {
+    room_for(4, 2);
+    play(0, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 1);
+    play(12, 0, 0 - 1, 0 - 1, 0 - 1, out);
+    hdr(H265_NAL_CRA_NUT, 0, 8);
+    st(4, 0);
+    assert_eq(h265_dpb_begin(D, A, H), DR_OK, "a CRA picture");
+    return poc(H265_NAL_RASL_N, 0, 7);
+}
+fn test_ahead(): i64 {
+    assert_eq(ahead(0), 7, "behind a picture ahead of it that is not shown a sequence goes on");
+    assert_eq(load64(D + H265DPB_LOST), 0, "in which nothing is missing");
+    assert_eq(ahead(1), 0 - 999, "behind one that is, another begins");
+    assert_eq(load64(D + H265DPB_LOST), 1, "whose RASL pictures are left out, which is known");
+    room_for(4, 2);   # 0, 12, 10: the largest counts, not the last
+    play(0, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 1);
+    play(12, 0, 0 - 1, 0 - 1, 0 - 1, 1);
+    play(10, 0, 12, 0 - 1, 0 - 1, 1);
+    hdr(H265_NAL_CRA_NUT, 0, 12);
+    st(0 - 2, 1);   # (as if it referred to 10, and behind that to 5: which is no matter of an IRAP picture)
+    st(0 - 7, 1);
+    assert_eq(h265_dpb_begin(D, A, H), DR_OK, "a CRA picture of the largest count itself");
+    assert_eq(load64(D + H265DPB_NO_RASL), H265_RASL_LOST, "begins another as well");
+    assert_eq(poc(1, 0, 13), 13, "from which on it counts");
+    hdr(H265_NAL_CRA_NUT, 0, 20);
+    st(0 - 9, 1);
+    assert_eq(h265_dpb_begin(D, A, H), DR_OK, "one ahead of all, which names a picture that is not there as used");
+    assert_eq(load64(D + H265DPB_NO_RASL) | load64(D + H265DPB_LOST), 0, "goes on, and has lost none");
+    # what a RASL picture says of what was before its CRA picture
+    var turn = 0;
+    while (turn < 2) {
+        room_for(4, 2);
+        play(0, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 1);
+        play(7, 0, 0 - 1, 0 - 1, 0 - 1, 1);
+        hdr(H265_NAL_CRA_NUT, 0, 8);
+        st(0 - 1, 0);
+        st(0 - 8, 0);
+        assert_eq(h265_dpb_begin(D, A, H), DR_OK, "a CRA picture that keeps both");
+        assert_eq(load64(D + H265DPB_NO_RASL), 0, "goes on with the sequence");
+        hdr(H265_NAL_RASL_R, 0, 7 - turn);
+        if (turn == 1) { st(0 - 1, 1); }   # (picture 5)
+        assert_eq(h265_dpb_begin(D, A, H), DR_OK, "a RASL picture whose count is there, or whose reference is not");
+        assert_eq(load64(D + H265DPB_DROPPED), 1, "is left out");
+        assert_eq(load64(D + H265DPB_LOST), 1, "and it is known that something is missing");
+        assert_eq(poc(H265_NAL_RASL_N, 0, 4), 0 - 999, "so is the next one, whatever it refers to");
+        assert_eq(poc(1, 0, 9), 9, "and what follows is decoded");
+        turn = turn + 1;
+    }
+    # a trailing picture that may refer to one that is not there is decoded: no list may have it
+    h265_dpb_reset(D);
+    poc(H265_NAL_IDR_W_RADL, 0, 0);
+    hdr(1, 0, 4);
+    st(0 - 2, 0);
+    h265_dpb_begin(D, A, H);
+    assert_eq(load64(D + H265DPB_LOST), 0, "a picture that others may refer to later says nothing");
+    hdr(1, 0, 8);
+    st(0 - 2, 1);
+    assert_eq(h265_dpb_begin(D, A, H), DR_OK, "one that it may refer to itself");
+    assert_eq(load64(D + H265DPB_DROPPED), 0, "stops nothing");
+    assert_eq(load64(D + H265DPB_LOST), 1, "and was lost");
+    dr_tr_clear();
+    return 0;
+}
+
 # ADR 0002: the frames a decoder ever takes, whatever sizes its sequences have, for a caller that takes its pictures
 # after each unit until there are none. No more than 19: one is made only when none is idle, that is when each is held,
 # or was when the last picture began, by 17 slots at most, or is that picture's. And each takes less than four times the
@@ -992,7 +1059,7 @@ fn sequence(w, h, room, n): i64 {
     store64(s + H265SPS_OUT_H, h);
     store64(s + H265SPS_DPB_M1, room);
     store64(s + H265SPS_REORDER, room);
-    store64(s + H265SPS_VPS_ID, w);        # (another SPS each time: h265_dpb_same_sps reads its first bytes)
+    store64(s + H265SPS_VPS_ID, w);        # (another SPS each time, by its number: h265_dpb_sps_word)
     var k = 0;
     while (k < n) {
         if (B_On != 0) { h265_dpb_finish(D, 1, 0); }
@@ -1061,6 +1128,117 @@ fn test_bound(): i64 {
     return 0;
 }
 
+# 7.4.2.4.2: a sequence has one SPS. What becomes of a trailing picture, and of a CRA picture with a RASL picture that
+# refers to one before it, under an SPS that differs from the sequence's in one word, each in turn
+fn differs(at, cra): i64 {   # 0: all is decoded; 1: the picture, or the RASL picture, is not
+    var s = A + H265ACT_SPS;
+    h265_dpb_reset(D);
+    assert_eq(poc(H265_NAL_IDR_N_LP, 0, 0), 0, "a sequence begins");
+    assert_eq(poc(1, 0, 4), 4, "and goes on");
+    store64(s + at, load64(s + at) ^ 1);
+    var out = 0;
+    if (cra == 0) {
+        hdr(1, 0, 5);
+        out = h265_dpb_begin(D, A, H) == H265_ERR_SPS_CHANGED;
+        if (out == 0) { assert_eq(poc_of(load64(D + H265DPB_CUR)), 5, "decoded"); }
+    } else {
+        hdr(H265_NAL_CRA_NUT, 0, 8);
+        st(0 - 4, 0);
+        assert_eq(h265_dpb_begin(D, A, H), DR_OK, "a CRA picture is decoded under any");
+        hdr(H265_NAL_RASL_N, 0, 6);
+        st(0 - 2, 1);
+        st(2, 0);
+        assert_eq(h265_dpb_begin(D, A, H), DR_OK, "its RASL picture");
+        out = load64(D + H265DPB_DROPPED);
+        assert_eq(load64(D + H265DPB_LOST), out, "is known to be missing when it is left out");
+        # what follows is under the new one, and one that is as the first was is another
+        assert_eq(poc(1, 0, 9), 9, "a trailing picture");
+    }
+    store64(s + at, load64(s + at) ^ 1);
+    return out;
+}
+fn words(w, at, n, v): i64 {
+    var i = 0;
+    while (i < n) { store8(w + (at / 8) + i, v); i = i + 1; }
+    return 0;
+}
+fn test_words(): i64 {
+    begin(8);
+    var s = A + H265ACT_SPS;
+    var n = H265SPS_SETS + H265RPS_SIZE;
+    dr_fill(s, 0, n);
+    poc_bits(8);
+    var i = 0;
+    while (i < 7) { store64(s + H265SPS_DPB_M1 + (i * 8), 6); i = i + 1; }
+    store64(s + H265SPS_BYTES, n);
+    var w = alloc(n / 8);   # what each may do: 0 nothing, 2 change at a CRA picture
+    dr_fill(w, 0, n / 8);
+    words(w, H265SPS_NUM_SETS, 1, 2);
+    words(w, H265SPS_SETS, H265RPS_SIZE / 8, 2);
+    var bad = 0;
+    var may = 0;
+    i = H265SPS_VPS_ID;
+    while (i < n) {
+        var v = load8(w + (i / 8));
+        if (differs(i, 0) == 0) { bad = bad + 1; println_int(i); }
+        if (differs(i, 1) != (v != 2)) { bad = bad + 1; println_int(i); }
+        may = may + (v != 0);
+        i = i + 8;
+    }
+    assert_eq(bad, 0, "each word of an SPS may do what it may, and no more");
+    assert_eq(may, 1 + (H265RPS_SIZE / 8), "so many may");
+    # the SPS of the test, for those behind it
+    dr_fill(s, 0, n);
+    poc_bits(8);
+    store64(s + H265SPS_DPB_M1, 15);
+    dr_tr_clear();
+    return 0;
+}
+# a sequence that begins at a CRA picture with nothing before it that says so (H265_RASL_LOST): the pictures that wait
+# come out, whatever its no_output_of_prior_pics_flag, which is of IDR and BLA pictures alone (7.4.7.1)
+fn test_joined(): i64 {
+    var flag = 0;
+    while (flag < 2) {
+        room_for(4, 2);
+        sps(5);
+        play(0, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 1);
+        play(4, 0, 0 - 1, 0 - 1, 0 - 1, 1);
+        sps(6);
+        hdr(H265_NAL_CRA_NUT, 0, 3);
+        store64(H + H265SH_NO_PRIOR, flag);
+        assert_eq(h265_dpb_begin(D, A, H), DR_OK, "a CRA picture of another stream");
+        assert_eq(shown(), 105, "and the one before it whole: 0 and 4");
+        room_for(4, 2);
+        play(0, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 1);
+        play(4, 0, 0 - 1, 0 - 1, 0 - 1, 1);
+        hdr(H265_NAL_IDR_N_LP, 0, 0);
+        store64(H + H265SH_NO_PRIOR, flag);
+        h265_dpb_begin(D, A, H);
+        assert_eq(shown(), 105 * (flag == 0), "an IDR picture's flag drops them");
+        flag = flag + 1;
+    }
+    # 7.4.2.2: leading pictures stand before the trailing ones. A RASL picture where decoding began is left out, and
+    # nothing is said of it, but one behind a trailing picture was another picture, or the CRA picture between was lost
+    begin(8);
+    assert_eq(poc(H265_NAL_CRA_NUT, 0, 40), 40, "decoding begins");
+    assert_eq(poc(H265_NAL_RASL_R, 0, 38), 0 - 999, "a RASL picture");
+    assert_eq(poc(H265_NAL_RADL_R, 0, 39), 39, "a RADL picture");
+    assert_eq(poc(H265_NAL_RASL_N, 0, 37), 0 - 999, "another RASL picture");
+    assert_eq(load64(D + H265DPB_LOST), 0, "nothing is missing");
+    assert_eq(poc(0, 0, 41), 41, "a trailing picture");
+    assert_eq(load64(D + H265DPB_LOST), 0, "nor yet");
+    assert_eq(poc(H265_NAL_RASL_N, 0, 42), 0 - 999, "a RASL picture behind it");
+    assert_eq(load64(D + H265DPB_LOST), 1, "was something else");
+    # (inside a sequence one is decoded wherever it stands: all it refers to is there)
+    h265_dpb_reset(D);
+    poc(H265_NAL_IDR_N_LP, 0, 0);
+    poc(H265_NAL_CRA_NUT, 0, 8);
+    poc(1, 0, 9);
+    assert_eq(poc(H265_NAL_RASL_N, 0, 7), 7, "a RASL picture behind a trailing one inside a sequence");
+    dr_tr_clear();
+    return 0;
+}
+
 fn test_sequences(): i64 {   # one SPS a sequence, by its content
     begin(8);
     sps(5);
@@ -1088,6 +1266,34 @@ fn test_sequences(): i64 {   # one SPS a sequence, by its content
     go();
     said("# pic 253 short long before after lt\n", "one under another begins a sequence");
     assert_eq(poc(H265_NAL_RASL_N, 0, 252), 0 - 999, "and its RASL pictures are not decoded");
+    dr_tr_clear();
+    # one that differs in its short-term reference picture sets alone, as x265's two passes write at each CRA picture
+    var s = A + H265ACT_SPS;
+    var set = s + H265SPS_SETS;
+    dr_fill(s, 0, H265SPS_SETS + H265RPS_SIZE);
+    poc_bits(8);
+    store64(s + H265SPS_DPB_M1, 15);
+    store64(s + H265SPS_BYTES, H265SPS_SETS + H265RPS_SIZE);
+    store64(s + H265SPS_NUM_SETS, 1);
+    store64(set + H265RPS_NEG, 1);
+    assert_eq(poc(H265_NAL_IDR_N_LP, 0, 0), 0, "a sequence whose SPS has a set");
+    assert_eq(poc(1, 0, 4), 4, "goes on");
+    store64(set + H265RPS_NEG, 2);
+    hdr(1, 0, 5);
+    assert_eq(go(), H265_ERR_SPS_CHANGED, "not under another set, but at a CRA picture");
+    assert_eq(poc(H265_NAL_CRA_NUT, 0, 252), 0 - 4, "which may bring one");
+    assert_eq(poc(H265_NAL_RASL_N, 0, 251), 0 - 5, "and its RASL pictures are decoded");
+    assert_eq(poc(1, 0, 254), 0 - 2, "what follows is under it");
+    store64(s + H265SPS_NUM_SETS, 0);
+    store64(s + H265SPS_BYTES, H265SPS_SETS);
+    assert_eq(poc(H265_NAL_CRA_NUT, 0, 253), 0 - 3, "or none");
+    store64(s + H265SPS_LONG_TERM, 1);
+    assert_eq(poc(H265_NAL_CRA_NUT, 0, 253), 253, "but nothing else: another sequence begins");
+    dr_fill(s, 0, H265SPS_SETS + H265RPS_SIZE);
+    poc_bits(8);
+    store64(s + H265SPS_DPB_M1, 15);
+    sps(7);
+    poc(H265_NAL_CRA_NUT, 0, 253);
     dr_tr_clear();
     # a slice's lists in a picture that is dropped
     hdr(H265_NAL_RASL_R, 0, 8);
@@ -1193,7 +1399,10 @@ fn main(): i64 {
     test_lists();
     test_kept();
     test_overfull();
+    test_ahead();
     test_bound();
+    test_words();
+    test_joined();
     test_sequences();
     dr_alloc_fail_at(1);
     assert_eq(h265_dpb_new(), 0, "no memory for a buffer");

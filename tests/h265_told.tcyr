@@ -1,0 +1,82 @@
+# tests/h265_told.tcyr — what a rule no sample rests on is kept for (0.10.7): each stream here lost something, HM,
+# ffmpeg or libde265 plays it with wrong pictures and no error, and one such rule is the only sign of it. The streams
+# are x265's, in tests/h265/told.
+include "src/main.cyr"
+
+var D = 0;
+var S_Buf = 0;
+var S_Len = 0;
+
+fn play(what: cstring, code): i64 {
+    h265_decoder_reset(D);
+    var used = 0;
+    var at = 0;
+    var e = DR_OK;
+    while ((at < S_Len) && (e == DR_OK)) {
+        e = h265_decoder_push_annexb(D, S_Buf + at, S_Len - at, &used);
+        at = at + used;
+        while (h265_decoder_output(D) != 0) { e = e | 0; }
+    }
+    if (e == DR_OK) { e = h265_decoder_flush(D); }
+    while (h265_decoder_output(D) != 0) { e = e | 0; }
+    assert_eq(e, code, what);
+    return 0;
+}
+fn from(name: cstring): i64 {
+    S_Len = file_read_all(name, S_Buf, 65536);
+    assert_gt(S_Len, 16, "the stream is there");
+    return 0;
+}
+# a start code hit: the unit behind becomes the tail of the one before. Between two slices, for each two of the seed's
+fn test_start_codes(): i64 {
+    test_group("a start code hit between two pictures: the second is in the first's tail");
+    var seed = alloc(65536);
+    var n = file_read_all("tests/h265/seeds/b-pyramid.265", seed, 65536);
+    var scan = alloc(DR_ANNEXB_SIZE);
+    var nal = 0;
+    var len = 0;
+    var hit = 0;
+    while (hit < 6) {
+        dr_annexb_start(scan, seed, n);
+        S_Len = 0;
+        var slices = 0;
+        while (dr_annexb_next(scan, &nal, &len) == DR_OK) {
+            var t = (load8(nal) >> 1) & 63;
+            if (t != H265_NAL_SUFFIX_SEI_NUT) {   # (no unit between the slices)
+                var code = 0x01000000;
+                if (t < 32) {
+                    if (slices == (hit + 1)) { code = 0x41000000; }
+                    slices = slices + 1;
+                }
+                store32(S_Buf + S_Len, code);
+                dr_copy(S_Buf + S_Len + 4, nal, len);
+                S_Len = S_Len + 4 + len;
+            }
+        }
+        play("is what stands behind the stop bit", H265_ERR_BAD_DATA);
+        hit = hit + 1;
+    }
+    return 0;
+}
+fn main(): i64 {
+    alloc_init();
+    S_Buf = alloc(65536);
+    D = h265_decoder_new();
+    test_start_codes();
+    test_group("the second slice of an IDR picture and the first of the next lost");
+    from("tests/h265/told/halves.265");
+    play("is told by the delimiter between them alone", H265_ERR_MISSING_CTB);
+    test_group("a PPS that changes under its number, hit so that it has another number");
+    from("tests/h265/told/pps.265");
+    play("is told by its own error alone: the old one is still there", H265_ERR_BAD_PPS);
+    test_group("the SPS of a second encode lost, the first's in its place");
+    from("tests/h265/told/buffer.265");
+    play("is told by its pictures keeping more than that one's buffer", H265_ERR_BAD_SLICE);
+    from("tests/h265/told/layers.265");
+    play("and by a sub-layer that one does not have", H265_ERR_BAD_SLICE);
+    var failed = assert_summary();
+    if (failed > 100) { return 100; }
+    return failed;
+}
+var exit_code = main();
+sys_exit_group(exit_code);
