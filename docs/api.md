@@ -608,7 +608,8 @@ while ((r != 0) && (dr_ivf_next_frame(r, &frame, &frame_len, &pts) == DR_OK)) {
 A key frame may change the size of the pictures; those that come have their own (`dr_frame_width`). What stops the decoder:
 `DR_ERR_TRUNCATED` for a frame cut short (a partition that is not all there, or that ends before its macroblocks do),
 `VP8_ERR_BAD_START_CODE` (70), `DR_ERR_BAD_HEADER` for a size of 0 or a reference that is none, `DR_ERR_UNSUPPORTED` for a version that has no meaning
-(4 to 7), and `DR_ERR_OVERSIZE`. libvpx decodes a frame that ends early by reading zeros, shows it, and calls it corrupted.
+(4 to 7), and `DR_ERR_OVERSIZE`. libvpx shows a frame that ends early, zeros or other data read for what is missing,
+and calls it corrupted when it was coefficients that ended.
 
 ## Where the contracts live
 

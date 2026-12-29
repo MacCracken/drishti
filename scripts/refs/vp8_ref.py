@@ -118,8 +118,8 @@ class Reader:
         return self.data[self.at - 1] if self.at <= len(self.data) else 0
 
     def past(self):
-        """whether a bit from behind the data has come in: more shifts than VP9's BoolMaxBits (its 9.2.1), 8 * sz - 8"""
-        return 8 * (self.at - 2) + self.count > 8 * len(self.data) - 8
+        """whether a bit from behind the data has come in: more shifts than VP9's BoolMaxBits (its 9.2.1), 8 * sz - 8; of no data, any"""
+        return bool(self.said) and 8 * (self.at - 2) + self.count > 8 * len(self.data) - 8
 
     def bool(self, p, name=None):
         split = 1 + (((self.range - 1) * p) >> 8)
@@ -527,8 +527,10 @@ class Stream:
             self.saw.add(('index', table is t.dc_q, self.seg, (q > 127) - (q < 0)))
             return table[min(max(q, 0), 127)]
         q, d = self.q, self.q_delta
-        if self.seg:
+        if self.seg:   # (cut before the deltas are added, as libvpx has it: docs/sources.md)
             q = self.seg_q[seg] + (0 if self.seg_abs else q)
+            self.saw.add(('segment index', self.seg_abs, (q > 127) - (q < 0), any(d)))
+            q = min(max(q, 0), 127)
         y = of(t.dc_q, q + d[0]), of(t.ac_q, q)
         return [y, (2 * of(t.dc_q, q + d[1]), max(of(t.ac_q, q + d[2]) * 155 // 100, 8)),
                 (min(of(t.dc_q, q + d[3]), 132), of(t.ac_q, q + d[4])), y]
@@ -603,6 +605,7 @@ class Stream:
             self.map = [[0] * self.cols for _ in range(self.rows)]
         self.header(first, key)
         parts = tokens(self.parts)
+        self.sizes = [len(p.data) for p in parts if hasattr(p, 'data')]   # (of a stream that is drawn there are none yet)
         self.mbs = [[None] * self.cols for _ in range(self.rows)]
         self.above = [[0] * 9 for _ in range(self.cols)]
         self.coded, self.skips = [], False
@@ -659,7 +662,8 @@ def read(data, s=None):
 
 
 def spares(f, tables):
-    """of a key frame's partitions how many of the bytes at the end of each are not needed (Reader.past)"""
+    """of each of a key frame's partitions that serves a row, and of the first: which it is, and how many of the bytes at its end are not
+    needed (Reader.past)"""
     s, size, first = Stream(tables), tuple(int.from_bytes(f[i:i + 2], 'little') & 0x3fff for i in (6, 8)), 10 + (int.from_bytes(f[:3], 'little') >> 5)
     s.version = f[0] >> 1 & 7
 
@@ -668,7 +672,8 @@ def spares(f, tables):
         for i in range(n - 1):
             ends.append(ends[-1] + int.from_bytes(f[first + 3 * i:first + 3 * i + 3], 'little'))
         return [Reader(f[a:b], i + 1) for i, (a, b) in enumerate(zip(ends, ends[1:] + [len(f)]))]
-    return [len(b.data) - (8 * (b.at - 2) + b.count + 15) // 8 for b in s.frame(True, size, Reader(f[10:first], 0), tokens)]
+    got = s.frame(True, size, Reader(f[10:first], 0), tokens)
+    return [(b.who, len(b.data) - (8 * (b.at - 2) + b.count + 15) // 8) for b in got[:s.rows + 1]]
 
 
 def outcomes(data, tables):
@@ -693,12 +698,13 @@ def outcomes(data, tables):
                 p, out = first + 3 * (n - 1), []
                 for i in range(n):
                     size = int.from_bytes(f[first + 3 * i:first + 3 * i + 3], 'little') if i < n - 1 else len(f) - p
-                    if size <= 0 or p + size > len(f):
+                    if size < 0 or p + size > len(f):
                         lies.append(i)
                     out.append(Reader(f[p:p + max(size, 0)], i + 1))
                     p += size
                 return out
-            good = not any(b.past() for b in s.frame(key, size, Reader(f[at:first], 0), tokens)) and not lies and 3 not in (s.copy_gf, s.copy_arf)
+            read_ = s.frame(key, size, Reader(f[at:first], 0), tokens)
+            good = not any(b.past() for b in read_) and not lies and 0 not in s.sizes[:s.rows] and 3 not in (s.copy_gf, s.copy_arf)
         on = good
         yield 'decoded' if good else 'refused'
 
@@ -731,14 +737,13 @@ def damaged(data, others, r):
 # ---------------------------------------------------------------- streams drawn at random
 
 def said(s, key):
-    """which of libvpx 1.17.0 and ffmpeg 9.1 make something else of the frame just read than the RFC's own decoder does, where its
-    prose does not say it"""
+    """which of libvpx 1.17.0 and ffmpeg 9.1 make something else of the frame just read than this port does (docs/sources.md says why)"""
     out = set()
     if s.seg:
         base = [v + (0 if s.seg_abs else s.q) for v in s.seg_q]
-        # libvpx cuts a segment's index to 0..127 before it adds the deltas of 9.6; the RFC's decoder and ffmpeg cut the sum
+        # libvpx cuts a segment's index to 0..127 before it adds the deltas of 9.6; the RFC's decoder and ffmpeg cut the sum alone
         if any(min(max(b + d, 0), 127) != min(max(min(max(b, 0), 127) + d, 0), 127) for b in base for d in s.q_delta):
-            out.add('libvpx')
+            out.add('ffmpeg')
         # ffmpeg cuts a level only once it has added the deltas of 9.4; the other two behind the segment's as well
         level = [v + (0 if s.seg_abs else s.level) for v in s.seg_lf]
         if s.level and s.adjust and any(v != min(max(v, 0), 63) for v in level):
@@ -748,6 +753,11 @@ def said(s, key):
         if not s.seg_map and (key or not s.seg_before):
             out.add('ffmpeg')
     s.seg_before = s.seg
+    # an empty token partition that no row needs: nothing to ffmpeg, and to libvpx only behind all that are not empty
+    if 0 in s.sizes:
+        out.add('ffmpeg')
+        if any(s.sizes[s.sizes.index(0):]):
+            out.add('libvpx')
     # where the golden picture is to become the altref one and that one another, the RFC's decoder and libvpx change the altref one
     # first; ffmpeg gives each what was there before the frame
     if s.copy_gf == 2 and s.copy_arf:
@@ -918,7 +928,7 @@ def suite():
             y = fold(y, v)
         h = b.hex()
         out += ['    vd_part("%s");' % h[i:i + 104] for i in range(0, len(h), 104)]
-        out += ['    vd_cut(%d, %d);' % x for x in enumerate(spares(next(ivf_frames(b)), tables))]
+        out += ['    vd_cut(%d, %d);' % x for x in spares(next(ivf_frames(b)), tables)]
         out.append('    vd_stream(%d, %d, %d, %d, %d);' % (seed, len(sums), s64(x), len(p), s64(y)))
     return '\n'.join(out + ['    return %d;   # how many' % len(chosen), '}'])
 

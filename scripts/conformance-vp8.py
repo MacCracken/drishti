@@ -71,8 +71,8 @@ CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'l
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 HURT = 60        # damaged streams a case
-THINGS = 641     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
-PORT = 121       # and how many of them rest on it alone: libvpx and ffmpeg are both known to read them otherwise
+THINGS = 651     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
+PORT = 2         # and how many of them rest on it alone: libvpx and ffmpeg are both known to read them otherwise
 TIMEOUT = 300    # seconds a program may take over one stream
 
 

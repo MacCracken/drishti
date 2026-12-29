@@ -376,26 +376,36 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   - `segment_feature_mode` 1 is absolute (19.2; the prose of 9.3 has it the other way round);
   - a delta of the loop filter whose flag is 0 stays what it was (9.4: the flag says whether the value is updated; dixie sets
     it to 0, libvpx and ffmpeg keep it);
-  - the segment's quantizer index and the deltas of 9.6 are added up and then cut to 0..127, once; the filter's level is cut to 0..63
-    behind the segment's part and again behind the deltas;
+  - the quantizer index of a segment is cut to 0..127 before the deltas of 9.6 are added, and each sum again. The RFC's
+    decoder and ffmpeg add first and cut once; libvpx does as here, **and so does its encoder**, whose pictures no other order
+    gives: with a map of regions at a low index, 60 pictures of testsrc2 come out at 56 dB so and at 40 dB the other way (0.11.0's
+    review). 14.1's prose ("clamping using the single index supplied by the override") allows both. It is a decision against the RFC's
+    source for the streams there are;
+  - the filter's level is cut to 0..63 behind the segment's part and again behind the deltas;
   - a segment map stays until another is sent, and a key frame that sends none begins with zeros;
   - where golden is to become altref and altref golden, altref changes first;
   - the transforms' numbers are 16 bits wide and wrap.
 - **libvpx 1.17.0** (BSD, https://chromium.googlesource.com/webm/libvpx) — the arc's judge, built from a pinned commit in the gitignored
   `ref/` by `scripts/refs/vpx_ref.py`: once without SIMD, with its encoder, and once with a trace of every bool with its
   probability, and of every frame's pictures whole. Nothing of it is in this repository. Its test streams (62 of VP8,
-  `tests/vp8/vectors.tsv`) have an MD5 for every picture. Where it is no judge: it cuts a segment's quantizer index to
-  0..127 before it adds the deltas of 9.6; in version 3 it leaves chroma as it was where a vector, rounded, points just outside its
-  border, so that samples of an older picture stay. It reads zeros behind the end of a partition, shows the picture and
-  calls it corrupted: drishti refuses it. A frame of no bytes is an
+  `tests/vp8/vectors.tsv`) have an MD5 for every picture. Where it is no judge: in version 3 it leaves chroma as it was where a vector, rounded, points just outside its
+  border, so that samples of an older picture stay. It reads zeros behind the end of a token partition, shows the picture and
+  calls it corrupted; behind the first partition's it reads on in what follows, and says nothing. drishti refuses both. An empty token
+  partition that serves no row is nothing to it when all behind it are empty too; drishti takes it anywhere. A frame of no bytes is an
   invalid parameter to it; ffmpeg passes it over, and so does drishti.
-- **ffmpeg** (n9.1, its own decoder, `libavcodec/vp8.c`) — a second judge, independent of libvpx. Where it is none: it cuts the filter's
-  level once, behind all the deltas; it keeps the segment map over a key frame, and loses it with a frame that has no
+- **ffmpeg** (n9.1, its own decoder, `libavcodec/vp8.c`) — a second judge, independent of libvpx. Where it is none: it cuts a
+  segment's quantizer index only with the deltas; it cuts the filter's level once, behind all the deltas; it refuses a frame with an
+  empty token partition; it keeps the segment map over a key frame, and loses it with a frame that has no
   segments; it exchanges golden and altref; its SIMD transforms do not wrap. (Its command line, not its decoder,
   converts the samples' range when a key frame changes `clamping_type`: ask it for the decoder's pictures with one
-  such value a file.) In each of these libvpx and the RFC's decoder agree, and in libvpx's two ffmpeg and the RFC's. A stream that
-  has both kinds, 121 of the gate's 2,000 random ones, rests on the port of the RFC's text alone (`said` in
+  such value a file.) In each of these but the first libvpx and the RFC's decoder agree. A stream that both
+  libvpx and ffmpeg read in their own way, 2 of the gate's 2,000 random ones, rest on the port of the RFC's text alone (`said` in
   `scripts/refs/vp8_ref.py`; the pictures: `vp8_pic_ref.py`), which makes the pictures of all the others as they do.
+- **The RFC's own decoder** (dixie), built from its text by 0.11.0's review and run beside drishti over 4,420 streams. It
+  departs from its own prose, and libvpx and ffmpeg from it, in: a macroblock's skip flag, which stays the last one's where a
+  frame has none; the factors, which stay where the deltas go back to 0 or the segments are switched off; the filter of a
+  version, taken only at a key frame of another size; `color_space` and `clamping_type` 1, which it refuses. With these repaired
+  every picture was drishti's, but for the segments' index above.
 - Read of libvpx beside its results: `vp8/decoder/dboolhuff.h` (`vp8dx_decode_bool`, `vp8dx_bool_error`: the end of the
   buffer), `vp8/encoder/boolhuff.c` (carries), `vp8/vp8_dx_iface.c` (`vp8_peek_si_internal`: a dimension of 0 is a
   corrupt frame), `vp8/decoder/decodeframe.c` (partitions that are empty or not all there), `vp8/common/alloccommon.c`

@@ -73944,14 +73944,20 @@ fn vp8_factors(s, q, out): i64 {
     store64(out + 40, load16(ac + (dr_clip3(0, 127, q + load64(delta + 32)) * 2)));
     return 0;
 }
-# ...of each segment (9.3, 9.6) into out [ 4 ][ 6 ]; without segments they are all the frame's
+# ...of each segment (9.3, 9.6) into out [ 4 ][ 6 ]; without segments they are all the frame's.
+#
+# WHERE THE RFC SAYS TWO THINGS. A segment's index may come to less than 0 or more than 127. 14.1 has its factors looked
+# up "with appropriate scaling and clamping using the single index supplied by the override"; the RFC's decoder adds the
+# deltas of 9.6 and cuts each sum, once, and so does ffmpeg. libvpx cuts the segment's index first, in its decoder and
+# in its encoder, which writes such streams (a map of regions at a low index has a delta for Y2): the pictures it
+# predicts from are made so, and any other order drifts from them, by 16 dB within 60 pictures. Here as in libvpx.
 fn vp8_segment_factors(s, out): i64 {
     var i = 0;
     while (i < 4) {
         var q = load64(s + VP8S_Q);
         if (load64(s + VP8S_SEG) != 0) {
             if (load64(s + VP8S_SEG_ABS) != 0) { q = 0; }
-            q = q + load64(s + VP8S_SEG_Q + (i * 8));
+            q = dr_clip3(0, 127, q + load64(s + VP8S_SEG_Q + (i * 8)));
         }
         vp8_factors(s, q, out + (i * 48));
         i = i + 1;
@@ -74779,7 +74785,8 @@ fn vp8_loop_picture(s, f, bytes, cols, rows): i64 {
 # VP8_ERR_NO_KEY_FRAME and is passed over, damaged or not: nothing stops.
 #
 # DATA THAT END EARLY are an error, DR_ERR_TRUNCATED: a partition whose bools reach past its bytes. The RFC's decoder
-# reads zeros there; libvpx shows the picture and calls it corrupted. It is the one thing by which VP8 can say that
+# reads zeros there. So does libvpx behind a token partition's end, shows the picture and calls it corrupted; behind the
+# first partition's it reads on in what follows, and says nothing. It is the one thing by which VP8 can say that
 # something was lost.
 #
 # MEMORY (ADR 0002): four frames, those of the last, golden and altref picture and the one that is made, out of a pool:
@@ -74936,8 +74943,9 @@ fn vp8_dec_frame_take(d, out_err): i64 {
     return f;
 }
 # The token partitions (9.5): their sizes, three bytes each but for the last, stand behind the first partition; p to
-# end is what is there. DR_OK, or DR_ERR_TRUNCATED when it is less than they say, or one is empty: no encoder writes
-# such, and libvpx and ffmpeg refuse it too.
+# end is what is there. DR_OK, or DR_ERR_TRUNCATED when it is less than they say. One may be empty where the
+# picture has too few rows for it to serve any (ffmpeg refuses it all the same); a row that it serves finds it at its
+# end, also when none of its macroblocks has coefficients.
 fn vp8_dec_partitions(d, p, end): i64 {
     var n = load64(load64(d + VP8D_STATE) + VP8S_PARTS);
     var at = p + (3 * (n - 1));
@@ -74950,7 +74958,6 @@ fn vp8_dec_partitions(d, p, end): i64 {
             if (size > (end - at)) { return DR_ERR_TRUNCATED; }
             p = p + 3;
         }
-        if (size == 0) { return DR_ERR_TRUNCATED; }
         vbool_dec_start(load64(d + VP8D_BOOLS) + ((i + 1) * VBOOL_SIZE), at, size);
         at = at + size;
         i = i + 1;
