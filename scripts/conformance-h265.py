@@ -517,7 +517,7 @@ def decoded(stream, wd, highest=None, checked=None, again=False):
     shutil.rmtree(wd, ignore_errors=True)
     r = driven(PROG_DECODE, stream, wd, highest, checked is not None, again)
     said = r.stdout.strip().split('\n')[-1]
-    m = re.match(r'SUMMARY pictures=(\d+) error=(\d+) refusal=(\S+) hashes=(\d+) first=(\d+) memory=(\d+) more=(\d+)$', said)
+    m = re.match(r'SUMMARY pictures=(\d+) error=(\d+) refusal=(\S+) hashes=(\d+) held=(\d+) first=(\d+) memory=(\d+) more=(\d+)$', said)
     if r.returncode != 0 or m is None:
         return None, None, None, None, '%s ended with exit %d: %s' % (os.path.basename(PROG_DECODE), r.returncode, said[-160:])
     md5 = hashlib.md5()
@@ -526,7 +526,7 @@ def decoded(stream, wd, highest=None, checked=None, again=False):
             md5.update(part)
     if checked is not None:
         checked.append(int(m.group(4)))
-    SAID.update(first=int(m.group(5)), memory=int(m.group(6)), more=int(m.group(7)))
+    SAID.update(held=int(m.group(5)), first=int(m.group(6)), memory=int(m.group(7)), more=int(m.group(8)))
     return int(m.group(1)), md5.hexdigest(), int(m.group(2)), m.group(3), None
 
 
@@ -721,12 +721,12 @@ MUTANTS = 60   # of each seed
 # whole, but a hash says that a picture is wrong; whole and to other pictures, which another decoder makes as well; stop; stop
 # where HM and ffmpeg both decode the seed's pictures and say nothing; and how many pictures come out before the stops
 DAMAGE = {
-    'intra': (26, 1, 6, 0, 27, 0, 5), 'p-refs-amp': (11, 0, 10, 0, 38, 1, 73), 'b-pyramid': (12, 0, 4, 0, 44, 0, 37),
-    'weights-10': (12, 0, 17, 0, 31, 0, 22), 'slices': (10, 0, 10, 0, 38, 2, 18), 'wavefronts': (15, 0, 10, 0, 34, 1, 26),
-    'lossless-tskip': (14, 0, 12, 0, 33, 1, 20), 'scaling': (14, 0, 19, 0, 27, 0, 9), 'open-gop': (12, 3, 17, 0, 28, 0, 60),
-    'sub-layers': (15, 1, 5, 0, 39, 0, 68), 'filters-10': (14, 1, 9, 0, 35, 1, 16), 'refresh': (13, 0, 9, 0, 37, 1, 58),
-    'tiles': (10, 0, 8, 0, 42, 0, 0), 'dependent': (13, 0, 4, 0, 43, 0, 0), 'pcm-lists': (14, 2, 9, 0, 33, 2, 1), 'long-term': (4, 0, 5, 0, 51, 0, 0),
-    'depths': (19, 0, 10, 0, 31, 0, 0),
+    'intra': (26, 1, 6, 0, 27, 0, 5), 'p-refs-amp': (11, 0, 10, 0, 38, 1, 73), 'b-pyramid': (13, 0, 4, 0, 43, 0, 37),
+    'weights-10': (12, 0, 17, 0, 31, 0, 22), 'slices': (11, 0, 10, 0, 37, 2, 18), 'wavefronts': (16, 0, 10, 0, 33, 1, 26),
+    'lossless-tskip': (15, 0, 12, 0, 32, 1, 20), 'scaling': (15, 0, 19, 0, 26, 0, 9), 'open-gop': (12, 3, 17, 0, 28, 0, 60),
+    'sub-layers': (15, 1, 5, 0, 39, 0, 68), 'filters-10': (14, 1, 9, 0, 35, 1, 16), 'refresh': (14, 0, 9, 0, 36, 1, 58),
+    'tiles': (9, 0, 9, 0, 42, 0, 0), 'dependent': (13, 0, 4, 0, 43, 0, 0), 'pcm-lists': (14, 2, 9, 0, 33, 2, 1), 'long-term': (4, 0, 5, 0, 51, 0, 0),
+    'depths': (18, 0, 11, 0, 31, 0, 0),
 }
 
 
@@ -912,6 +912,8 @@ def decode_case(v, stream):
             right = len(re.findall(r'\[(?:MD5|CRC|Checksum):[^\]]*\(OK\)\]', said))
             if again != (n, md5, 0, 'none', None) or checked != [right]:
                 why = 'with hashes: %s, %s checked, HM finds %d right' % (again, checked, right)
+            elif SAID['held'] != (n if right else 0):   # (each of these streams has one for every picture, or none at all)
+                why = '%d of %d pictures say that they were held to a hash' % (SAID['held'], n)
     if why is not None:
         return ('decode', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
     return done('decode', v, '%d pictures, the published MD5, %d held to a hash, %.0f bytes a sample' % (n, right, SAID['memory'] / max(w * h for w, h in sizes)))

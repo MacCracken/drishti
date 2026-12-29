@@ -930,11 +930,11 @@ def gate_h265_decode(at):
     g.WORK, g.PROG_DECODE, g.HM_PLAIN, g.HM_KEPT = at, os.path.join(at, 'driver'), os.path.join(at, 'hm'), os.path.join(at, 'kept')
     md5 = hashlib.md5(b'pictures').hexdigest()
 
-    def told(says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0, held=2, right=2, late='', twice='pictures', memory=900000, more=0):
+    def told(says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0, held=2, right=2, late='', twice='pictures', memory=900000, more=0, says_held=3):
         """held: how many pictures the driver holds to a hash when it is asked; right: how many HM does; late: what else it does then;
-        twice: its pictures of the stream the second time, and memory and more: what it takes for one and for that"""
+        twice: its pictures of the stream the second time, and memory and more: what it takes for one and for that; says_held: how many of the pictures it says were held to one"""
         asked = 'printf %s > build/h265-out2.yuv; n=0; e=%d\n[ -e build/h265-check ] && { n=%d; %s\n}\n' % (twice, error, held, late or ':')
-        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\n%secho SUMMARY pictures=3 error=$e refusal=%s hashes=$n first=1 memory=%d more=%d\nexit %d' % (says, asked, refusal, memory, more, code)),
+        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\n%secho SUMMARY pictures=3 error=$e refusal=%s hashes=$n held=%d first=1 memory=%d more=%d\nexit %d' % (says, asked, refusal, says_held if right else 0, memory, more, code)),
                            (g.HM_PLAIN, '[ "$6" ] && printf %s > "$6"\necho "%s[MD5:12,34,56,(***ERROR***)]"\nexit %d' % (hm, '[MD5:12,34,56,(OK)]' * right, hm_code))):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)
@@ -949,6 +949,7 @@ def gate_h265_decode(at):
             ('a hash that is not checked', dict(held=1), '[1] checked, HM finds 2 right'), ('one too many', dict(held=3), '[3] checked'),
             ('other pictures the second time', dict(twice='others'), 'the third time'), ('more memory for them', dict(more=8), '8 bytes more'),
             ('more than there may be', dict(memory=4000000), 'the most there may be'),
+            ('a picture that says it was not checked', dict(says_held=2), '2 of 3 pictures say'),
             ('a picture that its hash says is another', dict(late='e=60'), "60, 'none'"), ('other pictures then', dict(late='printf other > build/h265-out.yuv'), 'with hashes'),
             ('another picture', dict(says='others'), 'published'),
             ('an error', dict(error=57), 'error 57'),
@@ -986,7 +987,7 @@ def gate_h265_layers(at):
     unit = lambda t, tid: b'\0\0\1' + bytes([t << 1, tid + 1, 0x80])
 
     def told(asks='[ -e build/h265-highest ] && t=$(cat build/h265-highest)', hm='t=$8', error=0, layers=3, highest=1, tids=(0, 2, 1), code=0):
-        for name, body in ((g.PROG_DECODE, 't=2\n%s\nprintf %%s$t p > build/h265-out.yuv\necho SUMMARY pictures=$((t+1)) error=%d refusal=none hashes=0 first=0 memory=1 more=0' % (asks, error)),
+        for name, body in ((g.PROG_DECODE, 't=2\n%s\nprintf %%s$t p > build/h265-out.yuv\necho SUMMARY pictures=$((t+1)) error=%d refusal=none hashes=0 held=0 first=0 memory=1 more=0' % (asks, error)),
                            (g.HM_PLAIN, 't=2\n%s\nprintf %%s$t p > "$6"\nexit %d' % (hm, code))):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)

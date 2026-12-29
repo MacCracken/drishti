@@ -884,7 +884,6 @@ fn room_for(m1, reorder): i64 {   # a buffer of m1 pictures beside the current o
     store64(s + H265SPS_OUT_H, 16);
     store64(s + H265SPS_DEPTH_Y, 8);
     store64(s + H265SPS_DEPTH_C, 8);
-    h265_dpb_set_most(D, 0);
     Shown = 0;
     return 0;
 }
@@ -905,7 +904,7 @@ fn play(n, a, b, c, d, out): i64 {
     var before = shown();
     var e = DR_OK;
     assert(h265_dpb_take(D, A, &e) != 0, "and has a frame");
-    h265_dpb_finish(D, out);
+    h265_dpb_finish(D, out, 0);
     shown();
     return before;
 }
@@ -953,7 +952,7 @@ fn test_overfull(): i64 {
         while (j <= k) { st(0 - j, 0); j = j + 1; }
         if (h265_dpb_begin(D, A, H) != DR_OK) { return assert_eq(k, 15, "15 pictures begin"); }
         h265_dpb_take(D, A, &e);
-        h265_dpb_finish(D, 1);
+        h265_dpb_finish(D, 1, 0);
         k = k + 1;
     }
     hdr(1, 0, 40);
@@ -961,7 +960,7 @@ fn test_overfull(): i64 {
     while (j <= 15) { st(0 - 25 - j, 0); j = j + 1; }
     h265_dpb_begin(D, A, H);
     h265_dpb_take(D, A, &e);
-    h265_dpb_finish(D, 1);
+    h265_dpb_finish(D, 1, 0);
     hdr(1, 0, 20);
     store64(H + H265SH_OUTPUT, 1);
     j = 1;
@@ -975,13 +974,16 @@ fn test_overfull(): i64 {
     return 0;
 }
 
-# ADR 0002: the frames a decoder ever takes, whatever sizes its sequences have, for a caller that takes its pictures as
-# they come. No more than 19: one is made only when none is idle, that is when each is held, or was when the last
+# ADR 0002: the frames a decoder ever takes, whatever sizes its sequences have, for a caller that takes its pictures
+# after each unit until there are none. No more than 19: one is made only when none is idle, that is when each is held, or was when the last
 # picture began, by 17 slots at most, or is that picture's. And each takes less than four times the largest picture's
 # bytes, what its growth left behind included: it grows to twice its size at least, when it is smaller than a picture.
 var B_Most = 0;     # the worst found, in hundredths of the largest picture's bytes
 var B_Frames = 0;
-fn sequence(w, h, room, n): i64 {   # n pictures of w x h, each of which keeps as many as there is room for
+var B_On = 0;       # 1: a picture is begun and not finished
+# n pictures of w x h, each of which keeps as many as there is room for. As the decoder does it: the picture before is
+# finished, one begun and its frame taken in one unit, and then the caller takes what is ready
+fn sequence(w, h, room, n): i64 {
     var s = A + H265ACT_SPS;
     store64(s + H265SPS_W, w);
     store64(s + H265SPS_H, h);
@@ -992,6 +994,8 @@ fn sequence(w, h, room, n): i64 {   # n pictures of w x h, each of which keeps a
     store64(s + H265SPS_VPS_ID, w);        # (another SPS each time: h265_dpb_same_sps reads its first bytes)
     var k = 0;
     while (k < n) {
+        if (B_On != 0) { h265_dpb_finish(D, 1, 0); }
+        B_On = 1;
         if (k == 0) { hdr(H265_NAL_IDR_W_RADL, 0, 0); } else { hdr(1, 0, k); }
         store64(H + H265SH_OUTPUT, 1);
         var j = 1;
@@ -999,7 +1003,6 @@ fn sequence(w, h, room, n): i64 {   # n pictures of w x h, each of which keeps a
         assert_eq(h265_dpb_begin(D, A, H), DR_OK, "a picture begins");
         var e = DR_OK;
         assert(h265_dpb_take(D, A, &e) != 0, "and has a frame");
-        h265_dpb_finish(D, 1);
         while (h265_dpb_output(D) != 0) { Shown = 0; }
         k = k + 1;
     }
@@ -1008,6 +1011,7 @@ fn sequence(w, h, room, n): i64 {   # n pictures of w x h, each of which keeps a
 # 40 sequences of sizes by `how`, all with the same room or (-1) any
 fn sizes(how, room): i64 {
     room_for(0, 0);
+    B_On = 0;
     var before = dr_alloc_global_bytes();
     var largest = 0;
     var i = 0;
@@ -1016,7 +1020,12 @@ fn sizes(how, room): i64 {
         var h = 8 * (1 + ((i + 1) / 2));
         if (how == 1) { w = 8 << (i % 6); h = w + 8; }             # to a little more than twice
         if (how == 2) { w = 16; h = 16; if ((i & 1) != 0) { w = 256; h = 8 * (i + 1); } }   # small and large by turns
-        if (how > 2) {
+        if (how == 3) {                                            # each size twice, a little more the second time
+            w = (8 << ((i / 2) % 5)) + 8;
+            h = w;
+            if ((i & 1) != 0) { h = (2 * w) - 8; }
+        }
+        if (how > 3) {
             Draw = ((Draw * 1103515245) + 12345) & 0x7FFFFFFF;
             w = 8 << ((Draw >> 8) % 6);
             h = 8 * (1 + ((Draw >> 14) % 32));
@@ -1024,7 +1033,7 @@ fn sizes(how, room): i64 {
         var most = room;
         if (room < 0) { most = (Draw >> 20) & 15; }
         if ((w * h) > largest) { largest = w * h; }
-        sequence(w, h, most, most + 3);
+        sequence(w, h, most, most + 3 + ((Draw >> 9) % 30));
         i = i + 1;
     }
     var pool = load64(D + H265DPB_POOL);
@@ -1045,8 +1054,8 @@ fn test_bound(): i64 {
         sizes(how, 0 - 1);
         how = how + 1;
     }
-    assert_gt(B_Most, 4000, "(sizes that make it take more than forty of the largest picture, of 76)");
-    assert_eq(B_Frames, 17, "(and seventeen frames)");
+    assert_gt(B_Most, 5500, "(sizes that make it take more than 55 of the largest picture, of 76)");
+    assert_eq(B_Frames, 18, "(and eighteen frames)");
     dr_tr_clear();
     return 0;
 }

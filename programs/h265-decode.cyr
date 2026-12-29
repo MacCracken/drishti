@@ -10,8 +10,9 @@
 #   OUT  build/h265-out.yuv      every picture the decoder outputs, in its order: Y, Cb, Cr by rows, a sample of one
 #   byte
 #                                where luma and chroma have 8 bits, else each of two, the lowest first (HM's file)
-#   stdout: "SUMMARY pictures=N error=E refusal=R hashes=H first=F memory=M more=K", E the decoder's error, R the name
-#   of its reason, H how many pictures were held to a hash, F how many came out before the flush, M how many bytes the
+#   stdout: "SUMMARY pictures=N error=E refusal=R hashes=H held=C first=F memory=M more=K", E what the flush says, R the
+#   name of the decoder's reason, H how many pictures were held to a hash, C how many of the N, F how many came out
+#   before the flush, M how many bytes the
 #   decoder took and K how many more the last time (a stream of several sizes may settle in two). Exit 0 when the file
 #   is whole, whatever E is.
 #
@@ -26,6 +27,9 @@ var H265d_Fd = 0;
 var H265d_Bad = 0;
 var H265d_Row = 0;     # a row of samples as they are written
 var H265d_Count = 0;
+var H265d_Held = 0;    # how many of them were held to a hash
+var H265d_End = 0;     # what the flush says
+var H265d_D = 0;       # the decoder
 var H265d_Mute = 0;    # 1: pictures are taken and not written
 
 fn h265d_write(p, n): i64 {
@@ -42,6 +46,7 @@ fn h265d_write(p, n): i64 {
 }
 fn h265d_picture(f): i64 {
     H265d_Count = H265d_Count + 1;
+    H265d_Held = H265d_Held + h265_decoder_output_checked(H265d_D);
     if (H265d_Mute != 0) { return 0; }
     var wide = (dr_frame_plane_depth(f, 0) > 8) || (dr_frame_plane_depth(f, 1) > 8);
     var c = 0;
@@ -83,7 +88,7 @@ fn h265d_stream(d, buf, len): i64 {
         }
     }
     var first = H265d_Count;
-    h265_decoder_flush(d);
+    H265d_End = h265_decoder_flush(d);
     var g = h265_decoder_output(d);
     while (g != 0) {
         h265d_picture(g);
@@ -104,6 +109,7 @@ fn main(): i64 {
     H265d_Fd = file_open("build/h265-out.yuv", 577, 420);   # write, create, truncate; 0644
     var before = dr_alloc_global_bytes();
     var d = h265_decoder_new();
+    H265d_D = d;
     if ((H265d_Fd < 0) || (d == 0) || (dr_tr_enable(4096, 16) != DR_OK)) {
         print("no output\n", 10);
         return 2;
@@ -121,6 +127,7 @@ fn main(): i64 {
     file_close(H265d_Fd);
     var memory = dr_alloc_global_bytes() - before;
     var pictures = H265d_Count;
+    var held = H265d_Held;
     var hashes = h265_decoder_hashes_checked(d);
     if (file_exists("build/h265-again") != 0) {
         H265d_Fd = file_open("build/h265-out2.yuv", 577, 420);
@@ -141,11 +148,13 @@ fn main(): i64 {
     dr_tr_text("SUMMARY pictures=");
     dr_tr_num(pictures);
     dr_tr_text(" error=");
-    dr_tr_num(h265_decoder_err(d));
+    dr_tr_num(H265d_End);
     dr_tr_text(" refusal=");
     dr_tr_text(h265_refusal_name(h265_decoder_refusal(d)));
     dr_tr_text(" hashes=");
     dr_tr_num(hashes);
+    dr_tr_text(" held=");
+    dr_tr_num(held);
     dr_tr_text(" first=");
     dr_tr_num(first);
     dr_tr_text(" memory=");
