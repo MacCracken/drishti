@@ -13,7 +13,11 @@ readings make of them; and what an independent review found. **The outcome holds
 The review found no wrong picture while one choice stands and no crash. It found that a choice raised in mid-stream could meet
 an old PPS in silence (every PPS is kept now, whatever its sub-layer), six planted faults no suite saw, and 22 clips of the
 new section that were others at every run. All repaired (CHANGELOG).
-- **Gates at the cut:** @SGATES@
+- **Gates at the cut:** make test 90 suites, 60,006 assertions; fuzz 7,484 over twelve harnesses; `make conformance-h265`
+  1382 / 0 / 0 (hm 147, ff 147, refs 147, data 147, random 41, pictures 147, drawn 41, decode 147, layers 42, order 21, moves
+  21, x265 164, scope 170); `make conformance` 9311 / 0 / 0 / 0 and `make conformance-h264` 1263 / 0 / 0
+  (`H264_CONF_MEMORY=all`), all whole on frozen copies of the final code; build / lint / fmt-check / vet / version-check /
+  dist-check / tools-test exit 0; every program builds.
 
 **0.10.3** — cut 2026-12-28. **H.265 decodes Main and Main 10 whole: all 147 conformance streams of version 1, bit for bit.**
 Bites, each committed as it landed: HM's P and B slices as numbers, every bin, vector and picture, and a port of the
