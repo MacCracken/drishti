@@ -6,6 +6,20 @@
 
 ## Version
 
+**0.10.6** — cut 2026-12-29. **H.265 in half the time.** Bites, each committed as it landed: the sample arithmetic of inter
+prediction, the transform and the loop filters, four samples at a time; intra prediction, the coefficients and the second filter
+pass; and what an independent review and planted faults found. Over the 147 streams 1.3 times libde265's CPU time without
+SIMD, where 0.10.5 took 2.24 (the bar, the user's: 1.5). **The outcome holds.**
+- **What the review found.** One defect, of this release's own: packed SAO let a value that nobody wrote reach the sample beside
+  it, so that a decoder in a caller's used memory gave other pictures for 75 of 147 streams, without an error. Every check was
+  blind to it, for the global heap gives zeros: poisoning fills new kept memory now, and the gate decodes every stream so.
+  Beside it 190 million blocks, old functions against new, without a difference. Of 4,450 planted faults six showed something
+  no test saw; each has its test. Tools: `build/h265-review-106`.
+- **Gates at the cut:** make test 92 suites, 132,513 assertions; fuzz 7,492 over thirteen harnesses; `make conformance-h265`
+  1399 / 0 / 0, its `decode` in memory full of garbage too; `make conformance` 9311 / 0 / 0 / 0 and `make conformance-h264`
+  1263 / 0 / 0 (`H264_CONF_MEMORY=all`), all whole on a frozen copy of the final code; `make bench-h265` 1.27 of the 1.5 there
+  may be; build / lint / fmt-check / vet / version-check / dist-check / tools-test exit 0; every program builds.
+
 **0.10.5** — cut 2026-12-28. **The H.265 decoder is hardened.** Bites, each committed as it landed: pictures held to the hashes
 their stream has of them (`src/h265_hash.cyr`); a flush behind an error that gives the whole pictures that waited; seeds, a
 corpus fuzzer and damaged streams judged by three other decoders, which found a picture that came out of a flush with nothing
@@ -2612,10 +2626,11 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.10.6, H.265 fast enough to use, and measured** (roadmap § 0.10.x; then 0.10.7, the closeout). The bar is the user's to
-> set when there is something to measure: proposed is three times libde265's CPU time without its SIMD (`dec265 --noaccel`), one
-> thread. Nothing was measured since 0.10.2 (I slices, 2 to 2.3 times). `scripts/profile.py` and `icount.py` are H.264's and
-> AV1's tools for it; the gate's `pictures` and `decode` hold every picture while the code changes. From 0.10.5: the decoder's
+> **NOW: 0.10.7, H.265 closes: the P(-1) pass over the line** (roadmap § 0.10.x), as 0.9.8 was H.264's: ten surfaces audited,
+> each finding refuted or repaired with a witness, the repairs reviewed afresh, `docs/audit/`. From 0.10.6: in packed code a lane whose result is
+> thrown away still carries into the next, so what is read must be bounded even where it does not count; each kernel's ranges
+> stand by its code. A change to one is held by the old function against the new over random and extreme blocks (the review's
+> `diff.cyr`, `build/h265-review-106`), and by `make bench-h265` for its speed. From 0.10.5: the decoder's
 > state beside the picture's is flags in `src/h265_dec.cyr` (ENDED, PASSED, CLOSED, OTHERS), each cleared where its comment says; a
 > picture that has begun counts none of its CTBs until its first segment's data are begun (H265SD_DONE -1), and the flush
 > rests on that. From 0.10.4: the choice of the highest sub-layer is two numbers in the picture buffer (`H265DPB_WANTED`,
@@ -2626,9 +2641,7 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > for is copied to its slot's own store of 16x16 blocks. For hardening: a segment that parses but runs over the next one still
 > keeps that one out, and after an error nothing that waits comes out. (Whoever lets a picture go on behind an error must
 > clear its motion where a CTB is decoded again: intra units leave the grids as they are, for each CTB is decoded once.); the picture hash is read and never compared; the memory
-> bound has a figure but no proof (ADR 0002). For speed: not measured since 0.10.2, when I slices took 2 to 2.3 times
-> libde265's CPU time without its SIMD; inter prediction works on four samples of 16 bits in a word (`h265_mc_filter`).
-> The ports: `scripts/refs/h265_inter_ref.py` over `h265_pic_ref.py` (clause 8) and `h265_data_ref.py` (the parse), and
+> bound has a figure but no proof (ADR 0002). > The ports: `scripts/refs/h265_inter_ref.py` over `h265_pic_ref.py` (clause 8) and `h265_data_ref.py` (the parse), and
 > `h265_out_ref.py` (C.5.2); the first one's `suite N` makes `tests/h265/moves.cyr`, whose streams are chosen by what the port
 > saw happen in them (`saw`, `show`), so a case that no suite reaches is best closed there: record it, and make the suite
 > again. HM's quirks as a judge are written where the gate evens them out; the reviewers' tools are in the gitignored

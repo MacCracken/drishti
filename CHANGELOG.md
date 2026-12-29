@@ -2,6 +2,37 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.6] - 2026-12-29
+
+**H.265 decodes in about half the time**, every picture the same. Over the 147 conformance streams it takes 1.3 times
+libde265's CPU time without its SIMD, where 0.10.5 took 2.24, and 2.9 times ffmpeg's, where it took 5
+([`docs/benchmarks.md`](docs/benchmarks.md)). No interface changed; AV1 and H.264 are as they were.
+
+### Changed
+
+- Counted by `scripts/icount.py` on twelve conformance streams, 445 to 231 billion instructions: to 45% for 1080p with B
+  pictures, 60% at very high rates. Every change is exact, and what each keeps in its lanes stands by its code:
+  - inter prediction: sums over samples of 8 bits stay in lanes of 16 bits, so that four samples share a multiplication;
+    down the columns each row is read once; samples are cut to their range only where one needs it; a block whose vector is
+    whole is copied; explicit weights go four samples at a time;
+  - the inverse transform takes two columns, and then two rows, in one number, and its residual is added four samples at a
+    time;
+  - SAO, the deblocking of horizontal edges, and angular, planar and smoothing intra prediction go four samples at a time;
+  - the significance flags of a sub-block are decoded in one loop with the arithmetic decoder's state in hand.
+
+### Added
+
+- `scripts/h265-bench.py` (`make bench-h265`) and `programs/bench-h265.cyr`: the 147 streams against libde265 with and without
+  SIMD and ffmpeg. It fails when drishti takes more than 1.5 times libde265's time without SIMD, the bar of this release.
+- With poisoning on (`dr_alloc_set_poison`, a test mode) what is taken to be kept is garbage at first, and no longer the zeros
+  of the global heap. The suites and fuzzers of H.265 decode so, and `make conformance-h265` decodes every stream so once.
+
+### Fixed before the release, by an independent review
+
+- The packed SAO edge filter read a neighbour that does not count, which may be memory nobody wrote, and a value above 32767
+  there reached the sample beside it. A decoder made in a caller's own used memory gave other pictures for 75 of the 147
+  streams, without an error; no suite saw it, for the global heap gives zeros. No released version had it.
+
 ## [0.10.5] - 2026-12-28
 
 **The H.265 decoder is hardened.** What is damaged is an error wherever the stream shows it, a stream that is cut short gives

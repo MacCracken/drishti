@@ -1,6 +1,6 @@
 # drishti — benchmarks
 
-AV1's come first, then [H.264's](#h264-097).
+AV1's come first, then [H.264's](#h264-098) and [H.265's](#h265-0106).
 
 ## AV1 (0.8.12)
 
@@ -225,3 +225,36 @@ where the compression comes from. Since 0.9.8 it leaves out a candidate that cou
 changes no stream. The shortcuts that skip some that could were measured at 0.9.5 and cost 0.6% to 2.4% in bits; they
 were left out.
 
+## H.265 (0.10.6)
+
+Measured by [`scripts/h265-bench.py`](../scripts/h265-bench.py) (`make bench-h265`), which anyone can re-run: about a minute, with
+ffmpeg, libde265's `dec265` and the conformance streams that `make conformance-h265` fetches. The program it times is
+[`programs/bench-h265.cyr`](../programs/bench-h265.cyr). drishti decodes H.265 and does not encode it.
+
+**The short version:** drishti takes about 1.3 times the CPU time of libde265 without its SIMD, scalar code against scalar
+code; over twice that of libde265 with it, and 2.7 to 2.9 times ffmpeg's. At 1920x1080 that is 16 to 29 pictures a
+second on one thread.
+
+| stream | bytes | pictures | drishti | libde265, no SIMD | libde265 | ffmpeg | drishti over the first | over ffmpeg |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| AMP_D_Hisilicon_3 (1920x1080, B pictures) | 715,534 | 100 | 6.22 s (16/s) | 4.38 s | 2.18 s | 1.29 s | 1.42x | 4.82x |
+| PICSIZE_B_Bossen_1 (8440x1056, B pictures) | 337,246 | 10 | 1.68 s (6/s) | 1.28 s | 0.63 s | 0.45 s | 1.32x | 3.77x |
+| RPLM_A_qualcomm_4 (416x240, B pictures) | 206,075 | 300 | 0.55 s (545/s) | 0.43 s | 0.23 s | 0.20 s | 1.28x | 2.79x |
+| WP_MAIN10_B_Toshiba_3 (416x240, 10 bits, weights) | 36,263 | 256 | 0.47 s (549/s) | 0.27 s | 0.27 s | 0.13 s | 1.72x | 3.52x |
+| SAODBLK_B_MainConcept_4 (1016x760, 500 pictures) | 4,416,089 | 500 | 6.62 s (76/s) | 4.85 s | 3.26 s | 2.22 s | 1.36x | 2.99x |
+| ENTP_A_QUALCOMM_1 (1920x1080, intra slices, high rate) | 2,623,324 | 24 | 2.58 s (9/s) | 1.99 s | 1.51 s | 0.64 s | 1.29x | 4.05x |
+| DELTAQP_A_BRCM_4 (1920x1088, very high rate) | 9,487,729 | 96 | 4.78 s (20/s) | 3.54 s | 2.09 s | 1.32 s | 1.35x | 3.62x |
+| all 147 | 59,064,497 | 9203 | 97.09 s (95/s) | 76.64 s | 43.27 s | 33.92 s | 1.27x | 2.86x |
+
+Measured 2026-12-29 on an AMD Ryzen 7 5800H (8 cores, 16 threads) with libde265 1.1.3 and ffmpeg 9.1, four streams at
+a time beside other work (a load of 7 on 16 threads): the seconds move with that, the ratios little (over all streams
+1.17 to 1.28 in four runs; of a single short stream up to 2.1). By themselves on the machine 0.10.5 took 7.61
+s for the first stream and 0.10.6 takes 3.46 s.
+
+**The bar.** `make bench-h265` fails when drishti takes more than 1.5 times libde265's time without SIMD over all 147
+streams. 0.10.5 took 2.24.
+
+**By instructions**, which no load changes (`scripts/icount.py`), 0.10.6 takes 231 billion for twelve of the streams
+where 0.10.5 took 445: 45% of it for 1920x1080 with B pictures, 60% at very high rates, 73% for the smallest. On
+ordinary video two thirds of the time is inter prediction still, whose second filter alone is a fifth: what is left to
+gain there is SIMD's, which is planned for after v1.0.
