@@ -32,6 +32,8 @@ every picture, and every bool drishti reads of them is the one libvpx reads ther
 - The bool decoder VP8 and VP9 share reads its bytes several at a time and no longer one bit's shift at a time. What it
   returns, and where it says that data ended, is as before. `vbool_dec_start` begins one in a record that is there.
 - `make test-vpx` is now `make test-vp8` and `make test-vp9`; the suite of the coder they share is with the core's.
+- `scripts/tools-test.py` gives its cases a fixed list of the machine's programs and no others, so that one which comes to need
+  ffmpeg fails where ffmpeg is installed too, and not in CI alone.
 
 ## [0.10.7] - 2026-12-29
 

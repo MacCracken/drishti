@@ -5,7 +5,8 @@ A gate that passes when it judged nothing is worse than none, and nothing else h
 Each case copies what it needs of the repository into a directory of its own, plants the fault a script is there to
 catch, and asks for the red: the exit code, and the words that say why. The sound tree must be green first, or the red
 would prove nothing. No case needs the network, a vector, ffmpeg or a compiler (a program the scripts call is a stub,
-first in PATH), so all of them run in CI, in seconds.
+first in PATH), so all of them run in CI, in seconds; and none can come to need one unseen: PLAIN is all it is given of
+the machine's programs, here as there.
 
 Usage: scripts/tools-test.py [REGEX]     (make tools-test; only the cases whose name matches)
 Exit 0: every case held; 1 otherwise, or when no case matches.
@@ -28,6 +29,11 @@ import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 CASES = []
+# every program of the machine a case may call; what else there is to be is a stub of its own (0.11.0's first CI run:
+# a case that asked for ffmpeg held wherever one was installed)
+PLAIN = ('awk basename bash cat chmod cmp comm cp cut date diff dirname env expr find flock git grep head ln ls make '
+         'md5sum mkdir mkfifo mktemp mv nproc od printf python3 readlink realpath rm rmdir sed seq sh sha256sum sleep sort stat tail '
+         'tee test timeout touch tr true uname uniq wc xargs').split()
 
 
 def case(fn):
@@ -1153,6 +1159,8 @@ def gate_vp8(at):
     ref, vpx = g.ref, g.vpx
     g.WORK, g.PROG, g.PROG_BOOLS, vpx.TRACED = at, os.path.join(at, 'driver'), os.path.join(at, 'driver'), os.path.join(at, 'traced')
     ref.SPEC = os.path.join(at, 'rfc')
+    there = {'ffmpeg'}
+    g.shutil = types.SimpleNamespace(which=lambda tool: tool if tool in there else None, rmtree=shutil.rmtree)
     os.makedirs(vpx.TRACED)
     for name in (os.path.join(vpx.TRACED, 'vpxdec'), ref.SPEC, os.path.join(at, 'v')):
         open(name, 'w').close()
@@ -1276,6 +1284,11 @@ def gate_vp8(at):
         text = f.read()
     ref.tables = lambda: text[text.index('tables {\n') + 9:text.index('\n# }\n')]
     expect(told('tables')[0] == 'MATCHED', 'the tables as they are')
+    there.clear()
+    for sec in ('random', 'large', 'damaged'):
+        expect(told(sec) == ('SKIPPED', 'no ffmpeg'), '%s without ffmpeg: %s' % (sec, told(sec)))
+    expect(told('decode')[0] == told('bools')[0] == told('tables')[0] == 'MATCHED', 'what needs no ffmpeg')
+    there.add('ffmpeg')
     os.remove(ref.SPEC)
     expect(told('tables')[0] == told('random')[0] == told('damaged')[0] == 'SKIPPED', 'without the RFC')
     os.remove(os.path.join(vpx.TRACED, 'vpxdec'))
@@ -1810,6 +1823,19 @@ def bench_vector_lost(at):
     expect(len(bad) == 2, 'an empty cache: %s' % bad)
 
 
+def held(c):
+    with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build'), prefix='tools-test.') as at:
+        try:
+            c(at)
+            print('  %-28s ok' % c.__name__)
+            return True
+        except AssertionError as ex:
+            print('  %-28s FAILED: %s' % (c.__name__, ex))
+        except Exception:   # noqa: BLE001 — a case that breaks is a case that did not hold
+            print('  %-28s FAILED:\n%s' % (c.__name__, traceback.format_exc()))
+    return False
+
+
 def main():
     only = re.compile(sys.argv[1] if len(sys.argv) > 1 else '')
     todo = [c for c in CASES if only.search(c.__name__)]
@@ -1817,18 +1843,12 @@ def main():
         print('tools-test: no case matches %s' % only.pattern)
         return 1
     os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
-    bad = 0
-    for c in todo:
-        with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build'), prefix='tools-test.') as at:
-            try:
-                c(at)
-                print('  %-28s ok' % c.__name__)
-            except AssertionError as ex:
-                bad += 1
-                print('  %-28s FAILED: %s' % (c.__name__, ex))
-            except Exception:   # noqa: BLE001 — a case that breaks is a case that did not hold
-                bad += 1
-                print('  %-28s FAILED:\n%s' % (c.__name__, traceback.format_exc()))
+    with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build'), prefix='tools-test.') as plain:
+        for tool in PLAIN:
+            if shutil.which(tool):
+                os.symlink(shutil.which(tool), os.path.join(plain, tool))
+        os.environ['PATH'] = plain
+        bad = sum(not held(c) for c in todo)
     print('tools-test: %d of %d cases held' % (len(todo) - bad, len(todo)))
     return 1 if bad else 0
 
