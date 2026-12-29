@@ -1,0 +1,533 @@
+# tests/h265_damage.tcyr — what the streaming H.265 decoder makes of streams that are damaged, cut or joined, the hashes
+# of their pictures asked or not (0.10.5): the stop and the flush behind it, pictures that are passed over with their
+# hashes, what a flush and a reset forget. The streams are those of tests/h265/seeds, whose pictures HM and a second
+# reader agree on, and tests/h265/orders.cyr's.
+include "src/main.cyr"
+
+var D = 0;
+var S_Buf = 0;
+var S_Len = 0;
+var U_At = 0;     # [512] units
+var U_Len = 0;
+var U_N = 0;
+var R_Out = 0;    # pictures out of the last run
+var R_Err = 0;    # its first error
+
+fn seed(name: cstring): i64 {   # the stream in a file, into units
+    S_Len = file_read_all(name, S_Buf, 65536);
+    assert_gt(S_Len, 16, "the seed is there");
+    var scan = alloc(DR_ANNEXB_SIZE);
+    dr_annexb_start(scan, S_Buf, S_Len);
+    U_N = 0;
+    while (dr_annexb_next(scan, U_At + (U_N * 8), U_Len + (U_N * 8)) == DR_OK) { U_N = U_N + 1; }
+    return U_N;
+}
+fn unit(k): i64 { return load64(U_At + (k * 8)); }
+fn type_of(k): i64 { return (load8(unit(k)) >> 1) & 63; }
+fn tid_of(k): i64 { return (load8(unit(k) + 1) & 7) - 1; }
+fn take(): i64 {
+    while (h265_decoder_output(D) != 0) { R_Out = R_Out + 1; }
+    return 0;
+}
+fn give(p, n): i64 {
+    var e = h265_decoder_push(D, p, n);
+    if (R_Err == DR_OK) { R_Err = e; }
+    take();
+    return e;
+}
+fn push(k): i64 { return give(unit(k), load64(U_Len + (k * 8))); }
+fn aud(tid): i64 {   # an access unit delimiter of a sub-layer
+    var u[8];   # bytes
+    store64(&u, 0x500046 | ((tid + 1) << 8));
+    return give(&u, 3);
+}
+fn afresh(check, highest): i64 {
+    h265_decoder_reset(D);
+    h265_decoder_set_check_hash(D, check);
+    h265_decoder_set_highest_tid(D, highest);
+    h265_decoder_reset(D);
+    R_Out = 0;
+    R_Err = DR_OK;
+    return 0;
+}
+fn ended(): i64 {
+    var e = h265_decoder_flush(D);
+    if (R_Err == DR_OK) { R_Err = e; }
+    take();
+    return R_Err;
+}
+fn first_slice(k): i64 { return (type_of(k) < 32) && (load8(unit(k) + 2) > 127); }
+
+# hashes asked, and a choice of the sub-layer: each picture that is decoded is held to its own and none to that of
+# one that is passed over
+fn test_hash_and_choice(): i64 {
+    test_group("hashes of the sub-layers that are decoded");
+    seed("tests/h265/seeds/sub-layers.265");
+    var highest = 0;
+    var last = 0;
+    while (highest < 3) {
+        var with_aud = 0;
+        while (with_aud < 2) {
+            afresh(1, highest);
+            var k = 0;
+            while (k < U_N) {
+                if ((with_aud == 1) && first_slice(k)) { aud(tid_of(k)); }
+                push(k);
+                k = k + 1;
+            }
+            assert_eq(ended(), DR_OK, "a sound stream, whatever is chosen");
+            assert_eq(h265_decoder_hashes_checked(D), R_Out, "as many held to a hash as come out");
+            with_aud = with_aud + 1;
+        }
+        assert_gt(R_Out, last, "more pictures each time");
+        last = R_Out;
+        highest = highest + 1;
+    }
+    assert_eq(last, 9, "all of them");
+    # the hash of a picture that is decoded was lost: that of the next, which is passed over, is not taken for it
+    afresh(1, 0);
+    var i = 0;
+    var lost = 0;
+    while (i < U_N) {
+        if ((type_of(i) == H265_NAL_SUFFIX_SEI_NUT) && (tid_of(i) == 0)) { lost = lost + 1; } else { push(i); }
+        i = i + 1;
+    }
+    assert_eq(ended(), DR_OK, "no picture has another's hash");
+    assert_gt(lost, 1, "(the hashes of sub-layer 0 left out)");
+    assert_eq(h265_decoder_hashes_checked(D), 0, "none was held to one");
+    # nor is that of one that is not asked for, when its picture was lost and the other's hash too
+    afresh(1, 0);
+    i = 0;
+    while (i < U_N) {
+        if ((first_slice(i) == 0) || (tid_of(i) == 0)) {
+            if ((type_of(i) != H265_NAL_SUFFIX_SEI_NUT) || (tid_of(i) != 0)) { push(i); }
+        }
+        i = i + 1;
+    }
+    assert_eq(ended(), DR_OK, "a hash of a higher sub-layer, its picture not there");
+    assert_eq(h265_decoder_hashes_checked(D), 0, "is none of the picture before it");
+    return 0;
+}
+
+# a decode that starts at a CRA picture, whose RASL pictures are passed over with their hashes, a delimiter before each
+fn test_hash_of_leading(): i64 {
+    test_group("hashes of leading pictures that are not decoded");
+    seed("tests/h265/seeds/open-gop.265");
+    var start = 0;
+    var k = 0;
+    while (k < U_N) {
+        if ((type_of(k) == H265_NAL_CRA_NUT) && (start == 0)) { start = k; }
+        k = k + 1;
+    }
+    assert_gt(start, 0, "a CRA picture");
+    afresh(1, 6);
+    k = 0;
+    while (type_of(k) >= 32) { push(k); k = k + 1; }   # the parameter sets
+    k = start;
+    var rasl = 0;
+    while (k < U_N) {
+        if (first_slice(k)) { aud(tid_of(k)); }
+        rasl = rasl + h265_nal_is_rasl(type_of(k));
+        push(k);
+        k = k + 1;
+    }
+    assert_gt(rasl, 0, "(with RASL pictures)");
+    assert_eq(ended(), DR_OK, "a sound stream, joined at a CRA picture");
+    assert_gt(R_Out, 1, "its pictures");
+    assert_eq(h265_decoder_hashes_checked(D), R_Out, "each held to its hash");
+    return 0;
+}
+
+# a broadcast joined anywhere: a delimiter, and pictures that begin no sequence
+fn test_joined_at_a_delimiter(): i64 {
+    test_group("a stream joined in the middle, with delimiters");
+    seed("tests/h265/seeds/open-gop.265");
+    var check = 0;
+    while (check < 2) {
+        afresh(check, 6);
+        var k = 0;
+        while (type_of(k) >= 32) { push(k); k = k + 1; }
+        k = k + 1;   # not the IDR picture; its hash is there, behind a delimiter
+        aud(0);
+        while (k < U_N) {
+            if (first_slice(k) != 0) { aud(0); }
+            push(k);
+            k = k + 1;
+        }
+        assert_eq(ended(), DR_OK, "what comes before the first IRAP picture is passed over");
+        assert_gt(R_Out, 1, "and what follows is decoded");
+        check = check + 1;
+    }
+    return 0;
+}
+
+# what a flush and a reset forget
+fn test_forgotten(): i64 {
+    test_group("what a flush and a reset forget");
+    seed("tests/h265/seeds/p-refs-amp.265");
+    var sei = 0;
+    while (type_of(sei) != H265_NAL_SUFFIX_SEI_NUT) { sei = sei + 1; }
+    var end[8];   # bytes: an end of sequence
+    store64(&end, (H265_NAL_EOS_NUT << 1) | 0x0100);
+    afresh(1, 6);
+    var k = 0;
+    while (k <= sei) { push(k); k = k + 1; }
+    give(&end, 2);
+    assert_eq(ended(), DR_OK, "a stream that ends in an end of sequence");
+    assert_eq(push(sei), DR_OK, "behind the flush another is joined: a hash there is of a picture before it");
+    k = 0;
+    while (k <= sei) { push(k); k = k + 1; }
+    assert_eq(ended(), DR_OK, "and it decodes");
+    assert_eq(h265_decoder_hashes_checked(D), 2, "both held to theirs");
+    afresh(0, 6);
+    push(sei + 1);
+    h265_decoder_reset(D);
+    assert_eq(h265_decoder_flush(D), DR_OK, "a decoder that was reset has seen nothing");
+    return 0;
+}
+
+# the second hash of a picture is another in its last component alone; a picture that is not shown; hashes and memory
+fn test_second_hash(): i64 {
+    test_group("a second hash");
+    seed("tests/h265/seeds/p-refs-amp.265");
+    var sei = 0;
+    while (type_of(sei) != H265_NAL_SUFFIX_SEI_NUT) { sei = sei + 1; }
+    var len = load64(U_Len + (sei * 8));
+    var again = alloc(len);
+    var at = 5;
+    while (at < (5 + 48)) {
+        dr_copy(again, unit(sei), len);
+        store8(again + at, load8(again + at) ^ 4);
+        afresh(1, 6);
+        var k = 0;
+        while (k <= sei) { push(k); k = k + 1; }
+        assert_eq(give(again, len), H265_ERR_PICTURE_HASH, "one byte of any component");
+        at = at + 1;
+    }
+    # neither a hash that is sent again and again, nor one of no picture, nor an error, nor a reset takes memory
+    var before = 0;
+    var n = 0;
+    while (n < 20) {
+        if (n == 2) { before = dr_alloc_global_bytes(); }   # (what the first rounds took is reused)
+        afresh(1, 6);
+        var k = 0;
+        while (k <= sei) { push(k); k = k + 1; }
+        push(sei);
+        push(sei);
+        aud(0);
+        assert_eq(push(sei), H265_ERR_PICTURE_HASH, "one of no picture");
+        ended();
+        afresh(1, 6);
+        k = 0;
+        while (k < sei) { push(k); k = k + 1; }
+        give(unit(sei + 1), load64(U_Len + ((sei + 1) * 8)) >> 1);
+        ended();
+        n = n + 1;
+    }
+    assert_eq(dr_alloc_global_bytes() - before, 0, "none of it takes memory");
+    return 0;
+}
+
+# payloadType 132 is a hash in a suffix SEI unit alone (Table D.1; 7.3.5): in a prefix one it is a
+# message the standard does not have
+fn test_prefix(): i64 {
+    test_group("the same bytes in a prefix SEI unit");
+    seed("tests/h265/seeds/p-refs-amp.265");
+    var k = 0;
+    afresh(1, 6);
+    while (k < U_N) {
+        if (type_of(k) == H265_NAL_SUFFIX_SEI_NUT) {
+            store8(unit(k), H265_NAL_PREFIX_SEI_NUT << 1);
+            store8(unit(k) + 5, load8(unit(k) + 5) ^ 1);
+        }
+        push(k);
+        k = k + 1;
+    }
+    assert_eq(ended(), DR_OK, "is no hash");
+    assert_eq(h265_decoder_hashes_checked(D), 0, "of anything");
+    assert_eq(R_Out, 5, "and every picture comes out");
+    return 0;
+}
+
+# (D-25) is a sum of 32 bits: a picture of 8K has more. One row of 65536 samples of 16 bits, looked at 256 times
+fn test_large_sum(): i64 {
+    test_group("a checksum past 32 bits");
+    var p = alloc(131072);
+    var x = 0;
+    while (x < 65536) { store16(p + (x * 2), (x * 7) & 1023); x = x + 1; }
+    assert_eq(h265_checksum_plane(p, 0, 65536, 600, 1), 1437073408, "as (D-25) has it");
+    return 0;
+}
+
+# and an MD5 of a plane past 2^24 bits, as one of 1920x1088 of 10 bits is
+fn test_large_md5(): i64 {
+    var p = alloc(8192);
+    var x = 0;
+    while (x < 4096) { store16(p + (x * 2), (x * 7) & 1023); x = x + 1; }
+    var made[16];   # bytes
+    var h = h265_hash_new();
+    h265_md5_plane(h, p, 0, 4096, 300, 1, &made);
+    assert_eq(load64(&made), 2196602270141037119, "19,660,800 bits, by Python's MD5");
+    assert_eq(load64(&made + 8), -6083325323059591528, "and its second half");
+    return 0;
+}
+
+# a hash that stands between the segments of its picture is that picture's (it may not: D.3.20 has it behind them; what
+# is asked is that a damaged order is not taken for a sound picture)
+fn test_hash_between(): i64 {
+    test_group("a wrong hash between the segments");
+    seed("tests/h265/seeds/slices.265");
+    var sei = 0;
+    while (type_of(sei) != H265_NAL_SUFFIX_SEI_NUT) { sei = sei + 1; }
+    var len = load64(U_Len + (sei * 8));
+    var again = alloc(len);
+    dr_copy(again, unit(sei), len);
+    store8(again + 9, load8(again + 9) ^ 1);
+    afresh(1, 6);
+    var k = 0;
+    while (k < (sei - 1)) { push(k); k = k + 1; }
+    give(again, len);
+    push(sei - 1);
+    ended();
+    assert_eq(R_Err, H265_ERR_PICTURE_HASH, "is a wrong hash");
+    return 0;
+}
+
+# pictures that are not shown (pic_output_flag 0) are held to their hashes too: a wrong one behind each picture in turn
+# is told, shown or not
+var T_Hidden = 0;
+fn hx_nibble(c): i64 {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+fn hx_add(s: cstring): i64 {
+    var i = 0;
+    while (load8(s + i) != 0) {
+        store8(S_Buf + S_Len, (hx_nibble(load8(s + i)) << 4) | hx_nibble(load8(s + i + 1)));
+        S_Len = S_Len + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+fn kat_order(seed_, pictures, when, what, tick, scale): i64 {
+    var scan = alloc(DR_ANNEXB_SIZE);
+    dr_annexb_start(scan, S_Buf, S_Len);
+    U_N = 0;
+    while (dr_annexb_next(scan, U_At + (U_N * 8), U_Len + (U_N * 8)) == DR_OK) { U_N = U_N + 1; }
+    S_Len = 0;
+    var decoded = 0;
+    var k = 0;
+    afresh(0, 6);
+    while (k < U_N) {
+        push(k);
+        decoded = decoded + (first_slice(k) && (load64(D + H265DEC_ON) != 0));
+        k = k + 1;
+    }
+    if ((ended() != DR_OK) || (decoded <= R_Out)) { return 0; }   # (none is hidden)
+    var wrong[56];   # bytes: a suffix SEI unit with an MD5 of 0 for each component
+    dr_fill(&wrong, 0, 56);
+    store8(&wrong, H265_NAL_SUFFIX_SEI_NUT << 1);
+    store8(&wrong + 1, 1);
+    store8(&wrong + 2, 132);
+    store8(&wrong + 3, 49);
+    store8(&wrong + 53, 128);
+    var at = 0;
+    while (at < U_N) {
+        if (first_slice(at) != 0) {
+            afresh(1, 6);
+            k = 0;
+            while (k <= at) { push(k); k = k + 1; }
+            if ((tid_of(at) == 0) && (load64(D + H265DEC_ON) != 0)) {
+                give(&wrong, 54);
+                while (k < U_N) { push(k); k = k + 1; }
+                assert_eq(ended(), H265_ERR_PICTURE_HASH, "a wrong hash, shown or not");
+                T_Hidden = T_Hidden + 1;
+            }
+        }
+        at = at + 1;
+    }
+    return 0;
+}
+fn kat_ended(pictures, when, what): i64 { return 0; }
+fn kat_lower(highest, pictures, when, what): i64 { return 0; }
+include "tests/h265/orders.cyr"
+fn test_hidden(): i64 {
+    test_group("a hash of a picture that is not shown");
+    S_Len = 0;
+    orders_all();
+    assert_gt(T_Hidden, 20, "(so many pictures of streams that hide some)");
+    return 0;
+}
+
+# a stop for a hash, and a flush behind it: every picture that was decoded before the wrong one comes out, by its order
+# count, and that one does not
+fn test_hash_and_flush(): i64 {
+    test_group("a wrong hash, and a flush behind it");
+    seed("tests/h265/seeds/b-pyramid.265");
+    var k = 0;
+    var before = 0;    # pictures before the k-th unit's
+    while (k < U_N) {
+        if (type_of(k) == H265_NAL_SUFFIX_SEI_NUT) {
+            store8(unit(k) + 5, load8(unit(k) + 5) ^ 1);
+            afresh(1, 6);
+            var i = 0;
+            var poc = 0 - 1;
+            var n = 0;
+            var astray = 0;
+            while (i < U_N) {
+                h265_decoder_push(D, unit(i), load64(U_Len + (i * 8)));
+                while (h265_decoder_output(D) != 0) {
+                    astray = astray + (h265_decoder_output_poc(D) <= poc);
+                    poc = h265_decoder_output_poc(D);
+                    n = n + 1;
+                }
+                i = i + 1;
+            }
+            assert_eq(h265_decoder_flush(D), H265_ERR_PICTURE_HASH, "the picture is another");
+            while (h265_decoder_output(D) != 0) {
+                astray = astray + (h265_decoder_output_poc(D) <= poc);
+                poc = h265_decoder_output_poc(D);
+                n = n + 1;
+            }
+            assert_eq(n, before, "those before it come out, all of them, and it does not");
+            assert_eq(astray, 0, "in order");
+            store8(unit(k) + 5, load8(unit(k) + 5) ^ 1);
+            before = before + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(before, 7, "each picture in turn");
+    return 0;
+}
+
+# a picture that is another by its hash, and an end of bitstream or of sequence behind it: what waits is not ready by
+# that, for the lost one may belong before it
+fn test_stop_at_an_end(): i64 {
+    test_group("an end behind a picture that is lost");
+    seed("tests/h265/seeds/b-pyramid.265");
+    var k = 8;   # the third picture's hash, whose turn is before the second's
+    assert_eq(type_of(k), H265_NAL_SUFFIX_SEI_NUT, "a hash");
+    store8(unit(k) + 5, load8(unit(k) + 5) ^ 1);
+    var type = H265_NAL_AUD_NUT;
+    var i = 0;
+    var end[8];   # bytes
+    while (type <= H265_NAL_EOB_NUT) {
+        afresh(1, 6);
+        i = 0;
+        while (i <= k) { push(i); i = i + 1; }
+        assert_eq(R_Err, DR_OK, "until its end nothing is known");
+        var had = R_Out;
+        store64(&end, 0x500100 | (type << 1));
+        var n = 2;
+        if (type == H265_NAL_AUD_NUT) { n = 3; }
+        assert_eq(give(&end, n), H265_ERR_PICTURE_HASH, "then it is");
+        assert_eq(R_Out, had, "and nothing is ready by it");
+        ended();
+        assert_eq(R_Out, 2, "but at the flush the two that were whole");
+        type = type + 1;
+    }
+    # and where another error comes first, the flush holds the last picture to its hash all the same
+    afresh(1, 6);
+    i = 0;
+    while (i <= k) { push(i); i = i + 1; }
+    store64(&end, 0);
+    assert_eq(give(&end, 2), H265_ERR_TEMPORAL_ID0, "a unit that is wrong");
+    assert_eq(ended(), H265_ERR_TEMPORAL_ID0, "is the first error");
+    assert_eq(R_Out, 2, "the two that were whole, and not the one that is another");
+    store8(unit(k) + 5, load8(unit(k) + 5) ^ 1);
+    return 0;
+}
+
+# a buffer: a call says the decoder's error in the call it comes in, a picture ready or not, and then all of the buffer
+# is used
+fn test_buffer_error(): i64 {
+    test_group("an error in a buffer");
+    seed("tests/h265/seeds/p-refs-amp.265");
+    var k = 0;
+    var told = 0;
+    while (k < U_N) {
+        if (type_of(k) < 32) {
+            var len = load64(U_Len + (k * 8));
+            var was = load64(unit(k) + 2);
+            store64(unit(k) + 2, was ^ 0x00FF00FF00000000);
+            afresh(0, 6);
+            var at = 0;
+            while (at < S_Len) {
+                var used = 0;
+                var e = h265_decoder_push_annexb(D, S_Buf + at, S_Len - at, &used);
+                assert_eq(e, h265_decoder_err(D), "the call says what the decoder does");
+                if (e != DR_OK) {
+                    assert_eq(used, S_Len - at, "and the buffer is used up");
+                    told = told + 1;
+                }
+                at = at + used;
+                take();
+            }
+            store64(unit(k) + 2, was);
+        }
+        k = k + 1;
+    }
+    assert_gt(told, 2, "(errors)");
+    return 0;
+}
+
+# the engine reads nothing behind its data, which stand against a page that cannot be read (the fuzzers fence the unit;
+# the engine reads a copy of it, in the heap). A read behind them is a SIGSEGV here (x86_64
+# Linux)
+fn test_engine_fenced(): i64 {
+    test_group("the engine's data against a fence");
+    var m = syscall(9, 0, 8192, 3, 0x22, 0 - 1, 0);   # mmap
+    syscall(10, m + 4096, 4096, 0);                    # mprotect: the second page, PROT_NONE
+    var cb = h265_cabac_new();
+    var n = 1;
+    var ends = 0;
+    while (n < 40) {
+        var p = (m + 4096) - n;
+        var i = 0;
+        while (i < n) { store8(p + i, (i * 37) & 127); i = i + 1; }
+        h265_cabac_contexts(cb, 0, 30);
+        h265_cabac_data(cb, p, n);
+        h265_cabac_start(cb, 0);
+        i = 0;
+        while ((h265_cabac_over(cb) == 0) && (i < 100000)) {
+            h265_cabac_bin(cb, i & 7);
+            h265_cabac_bypass(cb);
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 64) { h265_cabac_bypass(cb); i = i + 1; }   # (a CTU may go on behind the end)
+        ends = ends + h265_cabac_over(cb);
+        n = n + 1;
+    }
+    assert_eq(ends, 39, "each is read to its end, and is over");
+    syscall(11, m, 8192);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_guard(1);
+    S_Buf = alloc(65536);
+    U_At = alloc(4096);
+    U_Len = alloc(4096);
+    D = h265_decoder_new();
+    test_hash_and_choice();
+    test_hash_of_leading();
+    test_joined_at_a_delimiter();
+    test_forgotten();
+    test_second_hash();
+    test_prefix();
+    test_large_sum();
+    test_large_md5();
+    test_hash_between();
+    test_hidden();
+    test_hash_and_flush();
+    test_stop_at_an_end();
+    test_buffer_error();
+    test_engine_fenced();
+    var failed = assert_summary();
+    if (failed > 100) { return 100; }
+    return failed;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

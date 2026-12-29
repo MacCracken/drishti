@@ -930,11 +930,11 @@ def gate_h265_decode(at):
     g.WORK, g.PROG_DECODE, g.HM_PLAIN, g.HM_KEPT = at, os.path.join(at, 'driver'), os.path.join(at, 'hm'), os.path.join(at, 'kept')
     md5 = hashlib.md5(b'pictures').hexdigest()
 
-    def told(says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0, held=2, right=2, late='', twice='pictures', memory=900000, more=0):
+    def told(says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0, held=2, right=2, late='', twice='pictures', memory=900000, more=0, says_held=3):
         """held: how many pictures the driver holds to a hash when it is asked; right: how many HM does; late: what else it does then;
-        twice: its pictures of the stream the second time, and memory and more: what it takes for one and for that"""
+        twice: its pictures of the stream the second time, and memory and more: what it takes for one and for that; says_held: how many of the pictures it says were held to one"""
         asked = 'printf %s > build/h265-out2.yuv; n=0; e=%d\n[ -e build/h265-check ] && { n=%d; %s\n}\n' % (twice, error, held, late or ':')
-        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\n%secho SUMMARY pictures=3 error=$e refusal=%s hashes=$n first=1 memory=%d more=%d\nexit %d' % (says, asked, refusal, memory, more, code)),
+        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\n%secho SUMMARY pictures=3 error=$e refusal=%s hashes=$n held=%d first=1 memory=%d more=%d\nexit %d' % (says, asked, refusal, says_held if right else 0, memory, more, code)),
                            (g.HM_PLAIN, '[ "$6" ] && printf %s > "$6"\necho "%s[MD5:12,34,56,(***ERROR***)]"\nexit %d' % (hm, '[MD5:12,34,56,(OK)]' * right, hm_code))):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)
@@ -949,6 +949,7 @@ def gate_h265_decode(at):
             ('a hash that is not checked', dict(held=1), '[1] checked, HM finds 2 right'), ('one too many', dict(held=3), '[3] checked'),
             ('other pictures the second time', dict(twice='others'), 'the third time'), ('more memory for them', dict(more=8), '8 bytes more'),
             ('more than there may be', dict(memory=4000000), 'the most there may be'),
+            ('a picture that says it was not checked', dict(says_held=2), '2 of 3 pictures say'),
             ('a picture that its hash says is another', dict(late='e=60'), "60, 'none'"), ('other pictures then', dict(late='printf other > build/h265-out.yuv'), 'with hashes'),
             ('another picture', dict(says='others'), 'published'),
             ('an error', dict(error=57), 'error 57'),
@@ -985,22 +986,26 @@ def gate_h265_layers(at):
     g.WORK, g.PROG_DECODE, g.HM_PLAIN = at, os.path.join(at, 'driver'), os.path.join(at, 'hm')
     unit = lambda t, tid: b'\0\0\1' + bytes([t << 1, tid + 1, 0x80])
 
-    def told(asks='[ -e build/h265-highest ] && t=$(cat build/h265-highest)', hm='t=$8', error=0, layers=3, highest=1, tids=(0, 2, 1), code=0):
-        for name, body in ((g.PROG_DECODE, 't=2\n%s\nprintf %%s$t p > build/h265-out.yuv\necho SUMMARY pictures=$((t+1)) error=%d refusal=none hashes=0 first=0 memory=1 more=0' % (asks, error)),
+    def told(asks='[ -e build/h265-highest ] && t=$(cat build/h265-highest)', hm='t=$8', error=0, layers=3, highest=1, tids=(0, 2, 1), code=0, held='$((t+1))', late=':', name_='v'):
+        """held: how many pictures drishti says were held to a hash when it is asked to; late: what else it does then"""
+        for name, body in ((g.PROG_DECODE, 't=2\ne=%d\n%s\nh=0\n[ -e build/h265-check ] && { h=%s; %s\n}\nprintf %%s$t p > build/h265-out.yuv\necho SUMMARY pictures=$((t+1)) error=$e refusal=none hashes=$h held=$h first=0 memory=1 more=0' % (error, asks, held, late)),
                            (g.HM_PLAIN, 't=2\n%s\nprintf %%s$t p > "$6"\nexit %d' % (hm, code))):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)
             os.chmod(name, 0o755)
-        v = g.Lower(g.Vector('v\t0\tv.bit\t0\t9\t%d' % layers), highest)
+        v = g.Lower(g.Vector('%s\t0\tv.bit\t0\t9\t%d' % (name_, layers)), highest)
         v.of.stream = lambda: (unit(33, 0) + b''.join(unit(1, t) for t in tids), None)
         return g.case(v, 'layers')[2:]
     expect(told() == ('MATCHED', '2 pictures of 3'), 'the sound reading: %s' % (told(),))
     expect(told(highest=0) == ('MATCHED', '1 pictures of 3'), 'the lowest')
+    expect(told(held='0', name_=min(g.UNHASHED))[0] == 'MATCHED', 'a stream without hashes')
     for what, args, says in (
             ('drishti passes it over', dict(asks=':'), 'other pictures than HM'),
             ('both do', dict(asks=':', hm=':'), 'as many of all'),
             ('an error', dict(error=57), 'error 57'),
             ('an HM that dies', dict(code=1), 'HM stopped'),
+            ('a picture without its hash', dict(held='1'), '1 of the pictures held'), ('a hash that is another picture\'s', dict(late='e=60'), '60, '),
+            ('other pictures with the hashes', dict(late='t=0'), 'with hashes'),
             ('fewer sub-layers than the table has', dict(tids=(0, 1)), 'cannot judge'),
             ('the highest itself', dict(highest=2), 'cannot judge')):
         got = told(**args)
@@ -1064,16 +1069,22 @@ def gate_h265_damaged(at):
             ('every picture', ((b'abcd', 0, 1),), 'right'), ('one that is not there', ((b'abd', 0, 1),), 'lost'),
             ('a wrong one, by its hash', ((b'abXd', 0, 1), (b'ab', 60, 1), (b'abXd', 1, 1)), 'hash'),
             ('or a hash that is broken', ((b'abcd', 0, 1), (b'ab', 1, 1)), 'hash'),
-            ('a wrong one without a hash, as in HM', ((b'abXd', 0, 1), None, (b'abXd', 0, 0)), 'others'),
+            ('a wrong one that HM makes too, and does not come out with the hashes asked', ((b'abXd', 0, 1), (b'abd', 0, 1), (b'abXd', 0, 0)), 'others'),
+            ('a stop, and what the flush adds', ((b'abd', 57, 1), (b'ab', 60, 1), (b'abX', -6, 0), (b'ab', True)), 'stops'),
             ('a stop', ((b'abc', 57, 2), None, (b'abX', -6, 0), (b'ab', True)), 'stops'),
             ('a stop where all others go on', ((b'ab', 54, 2),), 'strict'),
             ('a loss that HM does not see', ((b'abd', 0, 1), (b'ab', 60, 1), (b'abd', 0, 0)), 'hash')):
         expect(told(*args) == (kind, None), '%s: %s' % (what, told(*args)))
     for what, args, says in (
-            ('others come first', ((b'acb', 57, 2),), "nobody's first"), ('a picture of its own', ((b'abZ', 57, 2),), 'nobody else makes'),
-            ('one with the hashes asked', ((b'abcd', 0, 1), (b'abZ', 57, 2)), 'with the hashes asked'),
-            ('whole, to pictures of its own', ((b'abZd', 0, 1), (b'ab', 0, 1)), 'whole, to pictures'),
-            ('a hash that only HM finds wrong', ((b'abXd', 0, 1), None, (b'abXd', 1, 1)), 'drishti none'),
+            ('others come first', ((b'acb', 57, 2),), "nobody's first"), ('a picture of its own', ((b'abZ', 57, 3),), "nobody's first"),
+            ('one of its own at the flush', ((b'abZ', 57, 2),), "nobody's in this order"), ('the last first there', ((b'adc', 57, 1),), "nobody's in this order"),
+            ('one with the hashes asked', ((b'abcd', 0, 1), (b'abZ', 57, 2)), "not the seed's"),
+            ('a wrong one with them, that HM makes too', ((b'abXd', 0, 1), None, (b'abXd', 0, 0)), "not the seed's"),
+            ('one more with them', ((b'abc', 57, 1), (b'abcd', 57, 1)), 'add a picture'), ('another first one', ((b'abcd', 57, 2), (b'bcd', 57, 2)), 'change their order'),
+            ('another error with them', ((b'abc', 57, 1), (b'ab', 54, 1)), 'but 54'),
+            ('whole, to pictures of its own', ((b'abZd', 0, 1), (b'ab', 0, 1)), "nobody's in this order"),
+            ('whole, to some of another\'s, a wrong one among them', ((b'aXd', 0, 1), (b'ad', 0, 1), (b'abXd', 0, 0)), 'whole, to pictures'),
+            ('a hash that only HM finds wrong', ((b'abXd', 0, 1), (b'abd', 0, 1), (b'abXd', 1, 1)), 'drishti none'),
             ('one that HM finds right', ((b'abcd', 0, 1), (b'ab', 60, 1)), 'drishti does not'),
             ('another error for the asking', ((b'abcd', 0, 1), (b'ab', 57, 1)), 'error 57')):
         got = told(*args)
@@ -1085,13 +1096,21 @@ def gate_h265_damaged(at):
     expect(a[0] == a[1] and a[0] != b, 'a mutant is the same every time')
     g.WORK, was = at, g.shutil.which
     v = seeds[0]
-    clean = b'ab' * 8
-    g.others = lambda wd, path: ((clean, 0, 0), (clean, False), clean)
+    clean, theirs = b'ab' * 8, {}
+    g.others = lambda wd, path: ((theirs.get('HM', clean), 0, 0), (theirs.get('ffmpeg', clean), False), theirs.get('libde265', clean))
+    each = lambda *became: hashlib.sha256(repr([x for x in became for _ in range(60 // len(became))]).encode()).hexdigest()[:12]
+    all_right = each(('right', (2, 0, 1), (2, 0, 1)))
     g.shutil.which = lambda tool: tool
     try:
-        for out, error, now, verdict, says in ((clean, 0, (60, 0, 0, 0, 0, 0, 0), 'MATCHED', '60 mutants: 60 right'), (clean, 0, (59, 1, 0, 0, 0, 0, 0), 'REGRESSED', 'not as it was'),
-                                               (b'xy' * 8, 0, (0, 0, 0, 60, 0, 0, 0), 'REGRESSED', 'mutant 0')):
+        for out, error, now, verdict, says in ((clean, 0, (60, 0, 0, 0, 0, 0, 0, all_right), 'MATCHED', '60 mutants: 60 right'), (clean, 0, (59, 1, 0, 0, 0, 0, 0, all_right), 'REGRESSED', 'not as it was'),
+                                               (clean, 0, (60, 0, 0, 0, 0, 0, 0, each(('right', (2, 0, 1), (2, 0, 2)))), 'REGRESSED', 'not as it was'),
+                                               (b'xy' * 8, 0, (0, 0, 0, 60, 0, 0, 0, all_right), 'REGRESSED', 'mutant 0'),
+                                               (clean, 'HM', None, 'REGRESSED', 'cannot judge: HM'), (clean, 'ffmpeg', None, 'REGRESSED', 'cannot judge: ffmpeg'),
+                                               (clean, 'libde265', None, 'REGRESSED', 'cannot judge: libde265')):
             runs = []
+            theirs.clear()
+            if error:
+                theirs[error], error = b'', 0
 
             def decoded(b, wd, highest=None, checked=None):
                 os.makedirs(os.path.join(wd, 'build'), exist_ok=True)

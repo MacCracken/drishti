@@ -42,7 +42,7 @@ enum H265DpbConst {
     H265DPB_NO_PICTURE = -1;   # "no reference picture" in a list
     H265DPB_MOST = 855638016;  # luma samples in all that a buffer may have: the largest of Table A.8's (level 7.2: six
     # pictures of 142,606,336). A stream may ask for 16 of any size drishti takes, which no level lets it
-    H265DPB_PICTURE = 142606336;   # MaxLumaPs of Table A.8's highest levels, 7 to 7.2: no level has a larger picture
+    H265DPB_PICTURE = 142606336;   # MaxLumaPs of Table A.8's highest levels, 7 to 7.2. (Level 8.5 has no limit, A.4.1)
     H265DPB_QUEUE_MOST = 96;   # the pictures output and not taken there is room for: h265_dpb_room says when to stop
 }
 
@@ -57,14 +57,16 @@ enum H265PicRec {
     H265PIC_TOP     = 48;
     H265PIC_W       = 56;
     H265PIC_H       = 64;
-    H265PIC_SIZE    = 72;
+    H265PIC_HELD    = 72;    # 1: it was held to a hash the stream has of it, and is that picture
+    H265PIC_SIZE    = 80;
 }
 # A picture that is output, until the next one is taken
 enum H265OutRec {
     H265OUT_FRAME = 0;    # the pool's frame, and the picture's order count
     H265OUT_POC   = 8;
     H265OUT_VIEW  = 16;   # its cropped view, a DrFrame record in place
-    H265OUT_SIZE  = 224;
+    H265OUT_HELD  = 224;  # its H265PIC_HELD
+    H265OUT_SIZE  = 232;
 }
 
 enum H265DpbRec {
@@ -93,7 +95,7 @@ enum H265DpbRec {
     # one
     H265DPB_HIGHEST  = 800;   # that is in effect: of the sequence
     H265DPB_PICS     = 808;   # H265DPB_SLOTS slots
-    H265DPB_SIZE     = 2032;
+    H265DPB_SIZE     = 2168;
 }
 
 fn h265_dpb_new(): i64 {
@@ -107,7 +109,6 @@ fn h265_dpb_new(): i64 {
     store64(d + H265DPB_QUEUE, queue);
     store64(d + H265DPB_SPS, sps);
     store64(d + H265DPB_WANTED, 6);
-    h265_dpb_set_most(d, 0);
     h265_dpb_reset(d);
     return d;
 }
@@ -128,12 +129,6 @@ fn h265_dpb_reset(d): i64 {
     store64(d + H265DPB_FRESH, 1);
     store64(d + H265DPB_DROPPED, 1);
     return DR_OK;
-}
-# No picture will have more luma samples than `samples`, 0 for what the highest level allows: frames that grow stop
-# there (dr_frame_pool_set_most).
-fn h265_dpb_set_most(d, samples): i64 {
-    if (samples == 0) { samples = H265DPB_PICTURE; }
-    return dr_frame_pool_set_most(load64(d + H265DPB_POOL), samples);
 }
 # HighestTid (8.1.1): of units whose TemporalId is above `tid`, 0..6, the caller wants none (clause 10 takes them out),
 # and the buffer is the smaller one that is said to do for the rest. It holds from the next sequence on, which is at
@@ -418,6 +413,7 @@ fn h265_dpb_bump(d): i64 {
     var o = load64(d + H265DPB_QUEUE) + (((load64(d + H265DPB_FIRST) + n) % H265DPB_QUEUE_MOST) * H265OUT_SIZE);
     store64(o + H265OUT_FRAME, load64(best + H265PIC_FRAME));
     store64(o + H265OUT_POC, load64(best + H265PIC_POC));
+    store64(o + H265OUT_HELD, load64(best + H265PIC_HELD));
     dr_frame_view(o + H265OUT_VIEW, load64(best + H265PIC_FRAME), load64(best + H265PIC_LEFT),
       load64(best + H265PIC_TOP), load64(best + H265PIC_W), load64(best + H265PIC_H));
     store64(d + H265DPB_READY, n + 1);
@@ -514,9 +510,10 @@ fn h265_dpb_take(d, a, out_err): i64 {
     store64(cur + H265PIC_H, load64(s + H265SPS_OUT_H));
     return f;
 }
-# The picture begun last is made: C.5.2.3. output: its PicOutputFlag.
-fn h265_dpb_finish(d, output): i64 {
+# The picture begun last is made: C.5.2.3. output: its PicOutputFlag. held: 1 when it is the one its hash is of.
+fn h265_dpb_finish(d, output, held): i64 {
     var cur = h265_dpb_pic(d, load64(d + H265DPB_CUR));
+    store64(cur + H265PIC_HELD, held);
     if (output != 0) {
         var i = 0;
         while (i < H265DPB_SLOTS) {
@@ -548,6 +545,11 @@ fn h265_dpb_output(d): i64 {
 fn h265_dpb_out_poc(d): i64 {
     if (load64(d + H265DPB_TAKEN) == 0) { return 0; }
     return load64(load64(d + H265DPB_TAKEN) + H265OUT_POC);
+}
+# 1 when it was held to a hash
+fn h265_dpb_out_held(d): i64 {
+    if (load64(d + H265DPB_TAKEN) == 0) { return 0; }
+    return load64(load64(d + H265DPB_TAKEN) + H265OUT_HELD);
 }
 # 1 while more pictures may be decoded with what the caller has not taken: fewer than 64 pictures, and no more samples
 # than one unit can leave ready, 17 of the largest picture so far. (A caller that takes its pictures after each unit has

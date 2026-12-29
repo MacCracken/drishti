@@ -54,9 +54,12 @@ SECTIONS:
            each lower choice of them, 8 and 10 bits. What drishti makes is what most of four others do, HM, ffmpeg,
            libde265 and x265's own reconstruction, of whom one may be alone; and the stream has what it is there for, where a header says so.
   damaged  1,020 mutants of 17 small streams that have a hash behind every picture (tests/h265/seeds, 0.10.5), sixty a case, with
-           the hashes asked and not: what comes out before a stop is what the stream, HM, ffmpeg or libde265 begins with; a
-           stream that decodes whole has the right pictures, or a hash says so, or another decoder makes the same; and the
-           hashes that are wrong are those HM finds wrong. How many of each there are is written down (DAMAGE).
+           the hashes asked and not: what comes out before a stop is what the stream, HM, ffmpeg or libde265 begins with, and
+           what the flush adds is in the order of one of them; with the hashes asked nothing comes out but the stream's own
+           pictures, and nothing that does not without; a stream that decodes whole has the right ones, or a hash says so, or
+           another decoder makes the same; and where HM decodes the same whole and finds a hash wrong, or none, so does
+           drishti. The three are first asked for the stream as it is (APART: who does not decode which). What became of
+           each mutant is written down (DAMAGE).
   scope    every stream of the later versions: each slice segment is refused, by the name of the first reason of
            `refusal` that its SPS and PPS give as ffmpeg reads them, and the names are the table's; or, where the table
            says "decodes" (tools of Main and Main 10 alone, or a base layer of them), hm, ff, refs, data and pictures hold for it, and the
@@ -517,7 +520,7 @@ def decoded(stream, wd, highest=None, checked=None, again=False):
     shutil.rmtree(wd, ignore_errors=True)
     r = driven(PROG_DECODE, stream, wd, highest, checked is not None, again)
     said = r.stdout.strip().split('\n')[-1]
-    m = re.match(r'SUMMARY pictures=(\d+) error=(\d+) refusal=(\S+) hashes=(\d+) first=(\d+) memory=(\d+) more=(\d+)$', said)
+    m = re.match(r'SUMMARY pictures=(\d+) error=(\d+) refusal=(\S+) hashes=(\d+) held=(\d+) first=(\d+) memory=(\d+) more=(\d+)$', said)
     if r.returncode != 0 or m is None:
         return None, None, None, None, '%s ended with exit %d: %s' % (os.path.basename(PROG_DECODE), r.returncode, said[-160:])
     md5 = hashlib.md5()
@@ -526,7 +529,7 @@ def decoded(stream, wd, highest=None, checked=None, again=False):
             md5.update(part)
     if checked is not None:
         checked.append(int(m.group(4)))
-    SAID.update(first=int(m.group(5)), memory=int(m.group(6)), more=int(m.group(7)))
+    SAID.update(held=int(m.group(5)), first=int(m.group(6)), memory=int(m.group(7)), more=int(m.group(8)))
     return int(m.group(1)), md5.hexdigest(), int(m.group(2)), m.group(3), None
 
 
@@ -548,6 +551,9 @@ def hm_file(stream, wd, highest=-1):
     return md5.hexdigest(), None
 
 
+UNHASHED = {'AMP_A_Samsung_7', 'AMP_B_Samsung_7', 'SLLEV_A_VIDYO_1'}   # those of `layers` that have no hash of any picture
+
+
 def layers_case(v):
     stream, why = v.of.stream()
     if stream is None:
@@ -563,6 +569,11 @@ def layers_case(v):
         theirs, why = hm_file(judged(v.of, stream), wd, v.highest)
         if why is None and (md5 != theirs or not n):
             why = 'other pictures than HM writes of it'
+    if why is None:   # the hashes of those that are passed over are nobody's; every picture that comes out has its own (but for the few streams without)
+        checked = []
+        again = decoded(stream, wd, v.highest, checked)
+        if again != (n, md5, 0, 'none', None) or SAID['held'] != (0 if v.of.name in UNHASHED else n):
+            why = 'with hashes: %s, %d of the pictures held to one' % (again, SAID['held'])
     if why is None:   # (and they are fewer: a decoder and a judge that both pass the choice over would agree as well)
         whole, _, _, _, why = decoded(stream, wd)
         if why is None and whole <= n:
@@ -719,14 +730,18 @@ SEED_DIR = os.path.join(ROOT, 'tests', 'h265', 'seeds')
 MUTANTS = 60   # of each seed
 # what becomes of them, by the seed: how many decode whole and to the seed's pictures, all or (lost) but some that are not there;
 # whole, but a hash says that a picture is wrong; whole and to other pictures, which another decoder makes as well; stop; stop
-# where HM and ffmpeg both decode the seed's pictures and say nothing; and how many pictures come out before the stops
+# where HM and ffmpeg both decode the seed's pictures and say nothing; how many pictures come out before the stops; and a sum of
+# what each mutant became, with which error and how many pictures, the hashes asked and not
 DAMAGE = {
-    'intra': (26, 1, 6, 0, 27, 0, 5), 'p-refs-amp': (11, 0, 10, 0, 38, 1, 73), 'b-pyramid': (12, 0, 4, 0, 44, 0, 37),
-    'weights-10': (12, 0, 17, 0, 31, 0, 22), 'slices': (10, 0, 10, 0, 38, 2, 18), 'wavefronts': (15, 0, 10, 0, 34, 1, 26),
-    'lossless-tskip': (14, 0, 12, 0, 33, 1, 20), 'scaling': (14, 0, 19, 0, 27, 0, 9), 'open-gop': (12, 3, 17, 0, 28, 0, 60),
-    'sub-layers': (15, 1, 5, 0, 39, 0, 68), 'filters-10': (14, 1, 9, 0, 35, 1, 16), 'refresh': (13, 0, 9, 0, 37, 1, 58),
-    'tiles': (10, 0, 8, 0, 42, 0, 0), 'dependent': (13, 0, 4, 0, 43, 0, 0), 'pcm-lists': (14, 2, 9, 0, 33, 2, 1), 'long-term': (4, 0, 5, 0, 51, 0, 0),
-    'depths': (19, 0, 10, 0, 31, 0, 0),
+    'intra': (26, 1, 6, 0, 27, 0, 5, 'ee428d6fc9a7'), 'p-refs-amp': (11, 0, 10, 0, 38, 1, 73, '285b5b372b43'),
+    'b-pyramid': (13, 0, 4, 0, 43, 0, 37, '101aeb5ef8c6'), 'weights-10': (12, 0, 17, 0, 31, 0, 22, '2b90a1cb9749'),
+    'slices': (11, 0, 10, 0, 37, 2, 18, '358af5d1c99b'), 'wavefronts': (16, 0, 10, 0, 33, 1, 26, '8af1e5171fda'),
+    'lossless-tskip': (15, 0, 12, 0, 32, 1, 20, '2b586e6246a9'), 'scaling': (15, 0, 19, 0, 26, 0, 9, '863335b894f0'),
+    'open-gop': (12, 3, 17, 0, 28, 0, 60, '418aa5be467b'), 'sub-layers': (15, 1, 5, 0, 39, 0, 68, 'a56d0eb0f80a'),
+    'filters-10': (14, 1, 9, 0, 35, 1, 16, '8b3ffca17c83'), 'refresh': (14, 0, 9, 0, 36, 1, 58, '72098154800a'),
+    'tiles': (9, 0, 9, 0, 42, 0, 0, '21b76232b561'), 'dependent': (13, 0, 4, 0, 43, 0, 0, 'cf01a05138e5'),
+    'pcm-lists': (14, 2, 9, 0, 33, 2, 1, 'd33c56fc5585'), 'long-term': (4, 0, 5, 0, 51, 0, 0, 'f85eb93fe4b0'),
+    'depths': (18, 0, 11, 0, 31, 0, 0, '8c58ce7edd2f'),
 }
 
 
@@ -826,9 +841,14 @@ def damage(clean, plain, held, hm, ff, de, size):
     first = plain[0][:plain[2] * size]
     if not any(f[:len(first)] == first for f in files):
         return None, 'the %d pictures before the end or the stop are nobody\'s first' % plain[2]
-    everyones = set(p for f in files for p in pictures(f))
-    if not set(pictures(held[0])) <= everyones:
-        return None, 'a picture comes out, with the hashes asked, that nobody else makes'
+    if not any(within(pictures(plain[0]), pictures(f)) for f in files):   # (what a flush adds behind a stop among them)
+        return None, 'the pictures, those of the flush among them, are nobody\'s in this order'
+    if not set(pictures(held[0])) <= right:   # (each has its hash: no mutant here loses that and damages the picture as well)
+        return None, 'a picture comes out, with the hashes asked, that is not the seed\'s'
+    if not within(pictures(held[0]), pictures(plain[0])) or pictures(held[0])[:held[2]] != pictures(plain[0])[:held[2]]:
+        return None, 'the hashes asked add a picture, or change their order'
+    if plain[1] and held[1] not in (plain[1], 1, 60):
+        return None, 'error %d, but %d with the hashes asked' % (plain[1], held[1])
     if hm[1] in (0, 1) and hm[0] and plain[1] == 0 and hm[0] == plain[0]:   # both decode it whole, and alike
         if held[1] == 60 and hm[2] == 0 and plain[0] == clean:   # (of a picture that is not there drishti may see more)
             return None, 'every picture is right, and HM finds every hash so; drishti does not'
@@ -846,6 +866,16 @@ def damage(clean, plain, held, hm, ff, de, size):
     return ('others', None) if plain[0] in files[1:] else (None, 'whole, to pictures that nobody else makes')
 
 
+def within(some, all_):
+    """whether the pictures `some` are among all_, in its order"""
+    rest = iter(all_)
+    return all(any(x == y for y in rest) for x in some)
+
+
+# a seed, and who of the three makes other pictures of it, whole as it is: there the others judge
+APART = {('tiles', 'ffmpeg'), ('tiles', 'libde265'), ('dependent', 'ffmpeg'), ('long-term', 'ffmpeg'), ('long-term', 'libde265'), ('depths', 'ffmpeg')}
+
+
 def damaged_case(v):
     for tool in ('ffmpeg', 'dec265', HM_PLAIN):
         if shutil.which(tool) is None:
@@ -859,7 +889,13 @@ def damaged_case(v):
     (n, _, error, _, why), clean = drishti(stream, held)
     if why is not None or error or n != v.pictures or held[0] != n or len(clean) % n:
         return ('damaged', v.name, 'REGRESSED', 'the seed itself: %s pictures, error %s, %s held to a hash; %s' % (n, error, held, why))
-    size, got, before = len(clean) // n, dict.fromkeys(('right', 'lost', 'hash', 'others', 'stops', 'strict'), 0), 0
+    size, got, before, each = len(clean) // n, dict.fromkeys(('right', 'lost', 'hash', 'others', 'stops', 'strict'), 0), 0, []
+    with open(path, 'wb') as f:   # each of the three can judge: it makes the seed's pictures of the seed, or is known not to
+        f.write(stream)
+    hm, ff, de = others(wd, path)
+    for name, made in (('HM', hm[0]), ('ffmpeg', ff[0]), ('libde265', de)):
+        if (made != clean) != ((v.name, name) in APART):
+            return ('damaged', v.name, 'REGRESSED', 'cannot judge: %s makes %s pictures of the seed itself' % (name, 'other' if made != clean else 'the right'))
     for k in range(MUTANTS):
         us, what = mutant(random.Random('damage %s %d' % (v.name, k)), raw_units(stream))
         b = b''.join(b'\0\0\0\1' + bytes(u) for u in us)
@@ -876,9 +912,10 @@ def damaged_case(v):
             return ('damaged', v.name, 'REGRESSED', 'mutant %d (%s): %s' % (k, what, why))
         got[kind_] += 1
         before += runs[0][2] if runs[0][1] else 0
+        each.append((kind_, *((len(out) // size, error, first) for out, error, first in runs)))
     said = '%d mutants: %d right, %d but for pictures that are not there, %d wrong by a hash, %d as another has them; %d stop, %d of them alone, behind %d pictures' % (
         MUTANTS, got['right'], got['lost'], got['hash'], got['others'], got['stops'] + got['strict'], got['strict'], before)
-    now = (*got.values(), before)
+    now = (*got.values(), before, hashlib.sha256(repr(each).encode()).hexdigest()[:12])   # (which mutant became what, with what error)
     if now != DAMAGE.get(v.name):
         return ('damaged', v.name, 'REGRESSED', 'not as it was, %s but %s: %s' % (DAMAGE.get(v.name), now, said))
     return done('damaged', v, said)
@@ -912,6 +949,8 @@ def decode_case(v, stream):
             right = len(re.findall(r'\[(?:MD5|CRC|Checksum):[^\]]*\(OK\)\]', said))
             if again != (n, md5, 0, 'none', None) or checked != [right]:
                 why = 'with hashes: %s, %s checked, HM finds %d right' % (again, checked, right)
+            elif SAID['held'] != (n if right else 0):   # (each of these streams has one for every picture, or none at all)
+                why = '%d of %d pictures say that they were held to a hash' % (SAID['held'], n)
     if why is not None:
         return ('decode', v.name, 'SKIPPED' if why.startswith('skip') else 'REGRESSED', why)
     return done('decode', v, '%d pictures, the published MD5, %d held to a hash, %.0f bytes a sample' % (n, right, SAID['memory'] / max(w * h for w, h in sizes)))

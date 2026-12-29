@@ -124,6 +124,20 @@ fn kat_hashed(type, pictures): i64 {
     S_Len = 0;
     return 0;
 }
+fn pushes(from, to): i64 {
+    while (from < to) { push(from); from = from + 1; }
+    return 0;
+}
+var Held = 0;   # how many of them were held to a hash
+fn taken(): i64 {   # how many pictures are ready
+    var n = 0;
+    Held = 0;
+    while (h265_decoder_output(D) != 0) {
+        Held = Held + h265_decoder_output_checked(D);
+        n = n + 1;
+    }
+    return n;
+}
 # what may stand where a hash does
 fn odd_hashes(pictures): i64 {
     h265_decoder_set_check_hash(D, 1);
@@ -191,6 +205,24 @@ fn odd_hashes(pictures): i64 {
     h265_decoder_push(D, &aud, 3);
     assert_eq(push(k + 1), DR_OK, "the next picture");
     assert_eq(push(k + 2), DR_OK, "has its own");
+    # a RASL picture where the decode began is passed over, and its hash with it
+    h265_decoder_reset(D);
+    i = 0;
+    while (i <= k) { push(i); i = i + 1; }
+    h265_decoder_push(D, &aud, 3);
+    var was = load8(unit(k + 1));
+    store8(unit(k + 1), H265_NAL_RASL_R << 1);
+    assert_eq(push(k + 1), DR_OK, "a RASL picture behind the first IRAP picture");
+    assert_eq(load64(D + H265DEC_ON), 0, "is not decoded");
+    assert_eq(push(k + 2), DR_OK, "and its hash is of no matter");
+    store8(unit(k + 1), was);
+    # nor is one behind a flush, where another stream may be joined anywhere
+    h265_decoder_reset(D);
+    i = 0;
+    while (i < k) { push(i); i = i + 1; }
+    h265_decoder_push(D, &aud, 3);
+    h265_decoder_flush(D);
+    assert_eq(push(k), DR_OK, "a hash behind a flush");
     h265_decoder_reset(D);
     h265_decoder_set_check_hash(D, 0);
     i = 0;
@@ -198,6 +230,89 @@ fn odd_hashes(pictures): i64 {
     h265_decoder_push(D, &aud, 3);
     assert_eq(push(k), DR_OK, "nobody asked");
     h265_decoder_set_check_hash(D, 1);
+    # each picture says whether it was
+    h265_decoder_reset(D);
+    assert_eq(h265_decoder_output_checked(D), 0, "no picture was taken");
+    assert_eq(h265_decoder_output_checked(0), 0, "nor is there a decoder");
+    pushes(0, U_N);
+    h265_decoder_flush(D);
+    assert_eq(taken(), pictures, "every one that comes out");
+    assert_eq(Held, pictures, "was held to its hash");
+    assert_eq(h265_decoder_output_checked(D), 0, "and there is no more");
+    h265_decoder_reset(D);
+    store8(sei + 4, 3);
+    pushes(0, U_N);
+    store8(sei + 4, 0);
+    h265_decoder_flush(D);
+    h265_decoder_output(D);
+    assert_eq(h265_decoder_output_checked(D), 0, "not the first, which has none");
+    assert_eq(taken(), pictures - 1, "but the rest");
+    assert_eq(Held, pictures - 1, "were");
+    # a flush behind an error that came before the last picture's hash
+    var bad[8];   # bytes: a unit whose forbidden_zero_bit is set
+    store64(&bad, 0x0182);
+    h265_decoder_reset(D);
+    pushes(0, k + 3);
+    h265_decoder_push(D, &bad, 2);
+    h265_decoder_flush(D);
+    assert_eq(taken(), 2, "behind both hashes both come out");
+    assert_eq(Held, 2, "as what they are");
+    h265_decoder_reset(D);
+    pushes(0, k + 2);
+    assert_neq(h265_decoder_push(D, &bad, 2), DR_OK, "an error where the second's was to come");
+    h265_decoder_flush(D);
+    assert_eq(taken(), 1, "that one does not: nobody knows what it is");
+    h265_decoder_reset(D);
+    pushes(0, k + 2);
+    h265_decoder_flush(D);
+    assert_eq(taken(), 2, "without an error it does");
+    assert_eq(Held, 1, "and says that it was not");
+    h265_decoder_reset(D);
+    pushes(0, k);
+    h265_decoder_push(D, &bad, 2);
+    h265_decoder_flush(D);
+    assert_eq(taken(), 1, "and so it does in a stream that has shown no hash");
+    assert_eq(Held, 0, "to say so of");
+    h265_decoder_set_check_hash(D, 0);
+    h265_decoder_reset(D);
+    pushes(0, k + 2);
+    h265_decoder_push(D, &bad, 2);
+    h265_decoder_flush(D);
+    assert_eq(taken(), 2, "or when nobody asked");
+    h265_decoder_set_check_hash(D, 1);
+    # the hash of a picture that is passed over, in a unit that says it is of sub-layer 0
+    h265_decoder_set_highest_tid(D, 0);
+    h265_decoder_reset(D);
+    pushes(0, k + 1);
+    store8(unit(k + 1) + 1, 2);
+    assert_eq(push(k + 1), DR_OK, "a picture that is not asked for");
+    assert_eq(push(k + 2), DR_OK, "its hash is not the one's before it");
+    h265_decoder_reset(D);
+    pushes(0, k);
+    push(k + 1);
+    h265_decoder_reset(D);
+    pushes(0, k + 1);
+    assert_eq(h265_decoder_hashes_checked(D), 0, "(not before the picture ends)");
+    h265_decoder_push(D, &aud, 3);
+    assert_eq(h265_decoder_hashes_checked(D), 1, "behind a reset the first's is its own again");
+    pushes(k + 1, k + 2);
+    pushes(k + 3, k + 5);
+    h265_decoder_flush(D);
+    assert_eq(h265_decoder_err(D), H265_ERR_MISSING_REF, "(the third refers to the second)");
+    h265_decoder_reset(D);
+    pushes(0, k + 2);
+    push(k - 1);
+    assert_eq(push(k), DR_OK, "(the first picture again, behind one that is passed over)");
+    h265_decoder_push(D, &aud, 3);
+    assert_eq(h265_decoder_hashes_checked(D), 2, "and that of the next one that is asked for is");
+    store8(unit(k + 1) + 1, 1);
+    h265_decoder_set_highest_tid(D, 6);
+    h265_decoder_reset(D);
+    pushes(0, k + 1);
+    push(k - 1);
+    h265_decoder_flush(D);
+    assert_eq(taken(), 2, "a picture with its hash, and one without in its place");
+    assert_eq(Held, 1, "of which one was held to it");
     # a hash where no picture is
     h265_decoder_reset(D);
     assert_eq(push(k), DR_OK, "a hash before any picture");
@@ -256,9 +371,7 @@ fn test_depths(): i64 {
             c = c + 1;
         }
         store64(&said + H265HASH_COUNT, 1);
-        store16(dr_frame_plane_ptr(f, 1), 77);
-        assert_eq(h265_hash_holds(T_Hasher, f, &said), 1, "a component without a hash is not asked");
-        store16(dr_frame_plane_ptr(f, 1), 0);
+        assert_eq(h265_hash_holds(T_Hasher, f, &said), 0, "a hash of luma alone is none of a picture with chroma");
         store64(&said + H265HASH_COUNT, 3);
         type = type + 1;
     }

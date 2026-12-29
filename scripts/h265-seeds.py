@@ -36,7 +36,7 @@ SEEDS = [
     ('wavefronts', 4, '80x64', 8, P + '--bframes 1 --wpp --ctu 16 --qp 34 --hash 3', ''),
     ('lossless-tskip', 3, '32x32', 8, P + '--bframes 0 --cu-lossless --tskip --qp 22 --ctu 32 --hash 1', ''),
     ('scaling', 4, '64x64', 10, P + '--bframes 1 --scaling-list default --qp 30 --hash 1', ''),
-    ('open-gop', 9, '64x64', 8, '--keyint 4 --min-keyint 1 --open-gop --bframes 2 --b-adapt 0 --qp 38 --hash 1', ''),
+    ('open-gop', 9, '64x64', 8, '--keyint 6 --min-keyint 1 --open-gop --bframes 2 --b-adapt 0 --qp 38 --hash 1', ''),
     ('sub-layers', 9, '64x64', 8, P + '--bframes 3 --temporal-layers 3 --qp 38 --hash 1', ''),
     ('filters-10', 5, '64x64', 10, P + '--bframes 2 --sao --deblock 3:-3 --cbqpoffs 6 --crqpoffs -6 --aq-mode 2 --qg-size 16 --crf 34 --hash 3', ''),
     ('refresh', 5, '80x64', 8, '--intra-refresh --keyint 4 --bframes 0 --ctu 16 --constrained-intra --qp 34 --hash 1', ''),

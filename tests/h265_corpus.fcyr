@@ -1,11 +1,12 @@
 # tests/h265_corpus.fcyr — CORPUS-GUIDED fuzzing of the streaming H.265 decoder (0.10.5), as tests/av1_corpus.fcyr and
-# tests/h265_corpus.fcyr do for theirs (the fence, the guidance and the two runs of a mutant are those harnesses').
+# tests/h264_corpus.fcyr do for theirs (the fence, the guidance and the two runs of a mutant are those harnesses').
 #
 # The seeds are the 17 streams of tests/h265/seeds/ (scripts/h265-seeds.py), x265's and a port's: I, P and B slices,
 # asymmetric partitions, several and long-term references, weights, slices and dependent segments, tiles, wavefronts,
-# I_PCM, lossless blocks, transform skip, scaling lists, open GOPs, temporal sub-layers, 8 to 10 bits, cropping; and a
-# hash behind every picture. Every mutant goes through h265_decoder_push one NAL unit at a time, its pictures taken as
-# they come, then h265_decoder_flush; one in four also through h265_decoder_push_annexb, as one buffer.
+# I_PCM, lossless blocks, transform skip, scaling lists, an open GOP with leading pictures, temporal sub-layers, 8 to 10
+# bits, cropping; and a hash behind every picture. Every mutant goes through h265_decoder_push one NAL unit at a time,
+# its pictures taken as they come, then h265_decoder_flush; one in four also through h265_decoder_push_annexb, as one
+# buffer.
 #
 # MUTATIONS (1 to 3 per mutant): a bit flip; a byte set to an interesting value, weighted toward the first twelve of a
 # unit (its header, and the parameter set's or slice segment header's first fields); the unit's type, TemporalId or
@@ -28,8 +29,14 @@
 #   * no block it takes is written past its end: a red zone follows each (dr_alloc_set_guard), looked at when an arena
 #     rewinds and, all of them, after each mutant;
 #   * a decoder survives anything: one decoder, h265_decoder_reset between runs, and the clean seeds it decodes again
-#     later still hold the digest of seeds.tsv, which two decoders drishti had no hand in agreed on, and their hashes;
-#   * hashes only take away: what comes out when they are checked comes out when they are not, as far as it goes.
+#     later still hold the digest of seeds.tsv, which HM and a second reader agreed on (libde265, or for the five drawn
+#     ones the port that made them), and their hashes;
+#   * hashes only take away: what comes out when they are checked, the flush's pictures too, comes out when they are
+#   not,
+#     in the same order;
+#   * a buffer gives what its units do, and the same error;
+#   * the same units a second time take no memory (or, where sizes change, a third), and no more than 19 frames are
+#   made.
 #
 # `make fuzz` runs a short fixed campaign; `scripts/fuzz-campaign.sh` with FUZZ_HARNESS=h265 runs long ones (a
 # fuzz.cfg of "seed iterations save"; with save = 1 each mutant is written to fuzz-cur.265, as Annex B, before it is
@@ -329,6 +336,43 @@ var Fz_Choice = 0;       # the caller of this mutant: bit 0 hashes are checked, 
 var Fz_First = 0;        # the digest of the pictures that were ready before an error or the flush, one after another
 var Fz_FirstN = 0;
 var Fz_Trail = 0;        # [80] that digest after each picture
+var Fz_Own = 0;          # [80] a digest of each picture alone, with its order count: all of a run, those of the flush
+# among them
+var Fz_Kept = 0;         # [80] the same of another run
+var Fz_KeptN = 0;
+var Fz_End = 0;          # what the flush said behind a buffer
+fn fz_keep(): i64 {
+    dr_copy(Fz_Kept, Fz_Own, 640);
+    Fz_KeptN = Fz_Frames;
+    return 0;
+}
+# 1 when the pictures of `some` (n) are pictures of `all` (m), in its order
+fn fz_within(some, n, all, m): i64 {
+    if ((n > 80) || (m > 80)) { return 1; }
+    var i = 0;
+    var j = 0;
+    while (i < n) {
+        while ((j < m) && (load64(all + (j * 8)) != load64(some + (i * 8)))) { j = j + 1; }
+        if (j >= m) { return 0; }
+        i = i + 1;
+        j = j + 1;
+    }
+    return 1;
+}
+# the picture handed out lies inside the coded one it is of, whose frame the buffer's queue names
+fn fz_inside(f): i64 {
+    var o = load64(h265_decoder_dpb(Fz_Dec) + H265DPB_TAKEN);
+    var c = load64(o + H265OUT_FRAME);
+    var p = 0;
+    while (p < 3) {
+        var stride = dr_frame_plane_stride(c, p);
+        var at = (dr_frame_plane_ptr(f, p) - dr_frame_plane_ptr(c, p)) >> 1;
+        if ((at < 0) || (((at % stride) + dr_frame_plane_width(f, p)) > dr_frame_plane_width(c, p))) { return 0; }
+        if (((at / stride) + dr_frame_plane_height(f, p)) > dr_frame_plane_height(c, p)) { return 0; }
+        p = p + 1;
+    }
+    return 1;
+}
 var Fz_Bad = 0;          # oracle failures (kept going so a campaign reports them all)
 fn fz_fail(what, n): i64 {
     Fz_Bad = Fz_Bad + 1;
@@ -353,6 +397,8 @@ fn fz_drain(d): i64 {
             fz_fail("insane picture", 14);
             return d;
         }
+        if (fz_inside(f) == 0) { fz_fail("a picture outside the coded one", 31); }
+        var one = h265_decoder_output_poc(Fz_Dec) + 77;
         var over = 0;
         var p = 0;
         while (p < 3) {
@@ -365,6 +411,7 @@ fn fz_drain(d): i64 {
                     if ((v < 0) || (v > most)) { over = 1; }
                     Fz_Yuv = ((Fz_Yuv * 31) + v + Fz_YuvN) % 2147483648;
                     Fz_YuvN = Fz_YuvN + 1;
+                    one = (one * 1000003) ^ v;
                     x = x + 1;
                 }
                 y = y + 1;
@@ -373,7 +420,10 @@ fn fz_drain(d): i64 {
         }
         if (over != 0) { fz_fail("a sample past its depth", 23); }
         d = ((d * 131) + Fz_Yuv + (w * 65536) + h) & 0xFFFFFFFFFFFF;
-        if (Fz_Frames < 80) { store64(Fz_Trail + (Fz_Frames * 8), Fz_Yuv); }
+        if (Fz_Frames < 80) {
+            store64(Fz_Trail + (Fz_Frames * 8), Fz_Yuv);
+            store64(Fz_Own + (Fz_Frames * 8), one);
+        }
         Fz_Frames = Fz_Frames + 1;
         f = h265_decoder_output(Fz_Dec);
     }
@@ -478,6 +528,23 @@ fn fz_save(path): i64 {
     return off;
 }
 
+# 1 when the units as a byte stream are the same units again
+fn fz_plain_units(): i64 {
+    var i = 0;
+    while (i < Fz_MN) {
+        var b = load64(Fz_MTu + (i * 8));
+        var n = load64(Fz_MLen + (i * 8));
+        if (n < 2) { return 0; }
+        if (load8(b + n - 1) == 0) { return 0; }
+        var k = 0;
+        while ((k + 2) < n) {
+            if ((load8(b + k) == 0) && (load8(b + k + 1) == 0) && (load8(b + k + 2) < 3)) { return 0; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return Fz_MN > 0;
+}
 # the mutant as one buffer, fenced on one side, through h265_decoder_push_annexb: every call uses some of it, the error
 # stays, and what comes out is sane
 fn fz_whole(side): i64 {
@@ -497,6 +564,9 @@ fn fz_whole(side): i64 {
     h265_decoder_reset(Fz_Dec);
     h265_decoder_set_check_hash(Fz_Dec, Fz_Choice & 1);
     h265_decoder_set_highest_tid(Fz_Dec, 6);
+    Fz_Frames = 0;
+    Fz_Yuv = 0;
+    Fz_YuvN = 0;
     var at = 0;
     var d = 7;
     var rc = DR_OK;
@@ -512,6 +582,7 @@ fn fz_whole(side): i64 {
     }
     var frc = h265_decoder_flush(Fz_Dec);
     if ((rc != DR_OK) && (frc != rc)) { fz_fail("the flush lost the buffer's error", 33); }
+    Fz_End = frc;
     d = fz_drain(d);
     fz_unfence_all(1);
     return d;
@@ -562,6 +633,8 @@ fn test_corpus_fuzz() {
     fz_config();
     assert_eq(fz_load_all(), 17, "the 17 seeds of seeds.tsv load");
     Fz_Trail = alloc(80 * 8);
+    Fz_Own = alloc(80 * 8);
+    Fz_Kept = alloc(80 * 8);
     Fz_Dec = h265_decoder_new();
     h265_decoder_set_frame_size_limit(Fz_Dec, Fz_LIMIT);
     var seed_fail = 0;
@@ -579,6 +652,7 @@ fn test_corpus_fuzz() {
     var bad0 = 0;
     var all_ok = 0;      # mutants that decoded to the end
     var shown = 0;       # pictures shown across all mutants (first runs)
+    var compared = 0;    # those that went through as a buffer too, and were held to the run by units
     var silent = 0;      # those that did, and whose hashes say that a picture is wrong
     var overrun = dr_alloc_guard_check(&seed_fail);   # the first block written past (the seeds', above), 0 none
     var over_size = 0;
@@ -598,15 +672,33 @@ fn test_corpus_fuzz() {
         shown = shown + Fz_Frames;
         if (load64(Fz_Codes + (Fz_MN * 8)) == DR_OK) { all_ok = all_ok + 1; }
         fz_fence_all(Fz_MTu, Fz_MLen, Fz_MN, 1);
+        var bytes = dr_alloc_global_bytes();
         var d2 = fz_run(Fz_FTu, Fz_MLen, Fz_MN, 0);
+        if (dr_alloc_global_bytes() != bytes) {   # (sizes that change may take a second pass to settle; no more than
+            # that)
+            fz_run(Fz_FTu, Fz_MLen, Fz_MN, 0);
+            bytes = dr_alloc_global_bytes();
+            fz_run(Fz_FTu, Fz_MLen, Fz_MN, 0);
+            if (dr_alloc_global_bytes() != bytes) { fz_fail("the same units again take memory", 32); }
+        }
         fz_unfence_all(Fz_MN);
         # the same caller, who looks at hashes when it did not, or the reverse
         var frames = Fz_FirstN;
         var trail = 0;
         if ((frames > 0) && (frames <= 80)) { trail = load64(Fz_Trail + ((frames - 1) * 8)); }
         var end = load64(Fz_Codes + (Fz_MN * 8));
+        fz_keep();
         Fz_Choice = Fz_Choice ^ 1;
         fz_run(Fz_MTu, Fz_MLen, Fz_MN, 0);
+        if ((Fz_Choice & 1) == 0) {
+            if (fz_within(Fz_Kept, Fz_KeptN, Fz_Own, Fz_Frames) == 0) {
+                fz_fail("a hash changes what comes out, flush and all", 44);
+            }
+        } else {
+            if (fz_within(Fz_Own, Fz_Frames, Fz_Kept, Fz_KeptN) == 0) {
+                fz_fail("a hash changes what comes out, flush and all", 44);
+            }
+        }
         var frames2 = Fz_FirstN;
         var end2 = load64(Fz_Codes + (Fz_MN * 8));
         if ((Fz_Choice & 1) == 0) {   # (the first two were held to them)
@@ -619,8 +711,20 @@ fn test_corpus_fuzz() {
             if (frames2 > frames) { fz_fail("a hash adds a picture", 21); }
             silent = silent + ((end == DR_OK) && (end2 == H265_ERR_PICTURE_HASH));
         }
-        if ((it & 3) == 0) { fz_whole((it >> 2) & 1); }
+        if ((it & 3) == 0) {
+            if (((Fz_Choice & 2) == 0) && (fz_plain_units() != 0)) {
+                fz_keep();
+                fz_whole((it >> 2) & 1);
+                compared = compared + 1;
+                if ((Fz_Frames != Fz_KeptN) || (fz_within(Fz_Own, Fz_Frames, Fz_Kept, Fz_KeptN) == 0)) {
+                    fz_fail("other pictures of the buffer than of its units", 45);
+                }
+                if (Fz_End != end2) { fz_fail("another error of the buffer than of its units", 45); }
+            } else { fz_whole((it >> 2) & 1); }
+        }
         if ((Fz_Save != 0) && ((Fz_Bad > bad0) || (d1 != d2))) { fz_save("fuzz-bad.265"); }
+        var frames_made = dr_frame_pool_count(load64(h265_decoder_dpb(Fz_Dec) + H265DPB_POOL));
+        if (frames_made > 19) { fz_fail("more than 19 frames", 19); }
         bad0 = Fz_Bad;
         if (overrun == 0) {
             overrun = dr_alloc_guard_check(&over_size);
@@ -667,6 +771,7 @@ fn test_corpus_fuzz() {
     assert_eq(differ, 0, "poisoned and plain runs agree on every mutant (no use of reclaimed memory)");
     assert_eq(overrun, 0, "no block written past its end");
     assert_eq(reseed_bad, 0, "the same decoder still reproduces every clean seed");
+    assert_gt(compared * 20, it, "the buffers were held to their units");
     assert_gt(Fz_NPool, 4, "guidance: some mutants reached new outcomes");
     return 0;
 }

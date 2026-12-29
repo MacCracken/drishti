@@ -343,27 +343,33 @@ fn kat_picture(seed, constructed, deblocked, offset): i64 {
         h265_decoder_reset(D);
         push(1);
         push(2);
-        assert_eq(push(4), H265_ERR_BAD_SLICE, "a segment without its first is broken, and not refused for that");
+        assert_eq(push(4), DR_OK, "a segment without its first is passed over, and not refused for that");
         assert_eq(h265_decoder_refusal(D), H265_REFUSE_NONE, "with no reason");
         h265_decoder_reset(D);
         # without its first: a segment of no picture
         push(1);
         push(2);
-        assert_eq(push(4), H265_ERR_BAD_SLICE, "a segment whose picture never began");
+        assert_eq(push(4), DR_OK, "a segment whose picture never began");
+        assert_eq(h265_decoder_flush(D), H265_ERR_NO_IRAP, "is none");
+        assert_eq(h265_decoder_output(D), 0, "and nothing comes of it");
         h265_decoder_reset(D);
         k = 0;
         while (k < 4) { push(k); k = k + 1; }   # (the first segment, and then a reset)
         h265_decoder_reset(D);
         push(1);
         push(2);
-        assert_eq(push(4), H265_ERR_BAD_SLICE, "nor does one from before a reset count");
+        assert_eq(push(4), DR_OK, "nor does one from before a reset count");
+        assert_eq(h265_decoder_flush(D), H265_ERR_NO_IRAP, "which it would be a segment of");
+        assert_eq(h265_decoder_output(D), 0, "nothing again");
         h265_decoder_reset(D);
         # nor is it one of a picture that is over: by a flush, or an end of sequence
         k = 0;
         while (k < U_N) { push(k); k = k + 1; }
         h265_decoder_flush(D);
         assert_neq(h265_decoder_output(D), 0, "the picture again");
-        assert_eq(push(4), H265_ERR_BAD_SLICE, "a segment behind the flush");
+        assert_eq(push(4), DR_OK, "a segment behind the flush");
+        assert_eq(h265_decoder_flush(D), H265_ERR_NO_IRAP, "where another stream may be joined anywhere");
+        assert_eq(h265_decoder_output(D), 0, "and nothing comes of that");
         h265_decoder_reset(D);
         k = 0;
         while (k < U_N) { push(k); k = k + 1; }
@@ -820,6 +826,39 @@ fn test_order_of_units(): i64 {
         drain();
         assert_eq(push(4), DR_OK, "behind which another may be joined anywhere");
         assert_eq(h265_decoder_flush(D), H265_ERR_NO_IRAP, "but when it has no picture to begin with, that is said");
+        assert_eq(h265_decoder_flush(D), DR_OK, "once");
+        assert_eq(pushes(0, 4), DR_OK, "and what comes then is decoded");
+        assert_eq(h265_decoder_flush(D), DR_OK, "as ever");
+        assert_eq(drain(), 1, "one picture");
+        # the rest of an IRAP picture whose first segment was before the caller began
+        var idr = load64(U_At + 24);
+        store8(idr + 2, load8(idr + 2) ^ 128);
+        assert_eq(push(3), DR_OK, "a segment that is not the first");
+        assert_eq(h265_decoder_flush(D), H265_ERR_NO_IRAP, "begins nothing");
+        h265_decoder_reset(D);
+        assert_eq(push(3), DR_OK, "nor behind a reset");
+        assert_eq(pushes(5, 6), H265_ERR_MISSING_PS, "(a whole one behind it is read)");
+        h265_decoder_reset(D);
+        store8(idr + 2, load8(idr + 2) ^ 128);
+        pushes(0, 4);
+        h265_decoder_push(D, &end, 2);
+        store8(idr + 2, load8(idr + 2) ^ 128);
+        assert_eq(push(3), H265_ERR_BAD_SLICE, "behind an end of sequence it is damage");
+        store8(idr + 2, load8(idr + 2) ^ 128);
+        h265_decoder_reset(D);
+        assert_eq(h265_decoder_push(D, idr, 2), DR_ERR_TRUNCATED, "and one with nothing in it anywhere");
+        h265_decoder_reset(D);
+        store8(idr + 2, load8(idr + 2) ^ 128);
+        assert_eq(h265_decoder_push(D, idr, 2), DR_ERR_TRUNCATED, "whatever stands behind it");
+        store8(idr + 2, load8(idr + 2) ^ 128);
+        h265_decoder_reset(D);
+        push(4);
+        assert_eq(h265_decoder_push(D, idr, 1), DR_ERR_TRUNCATED, "an error behind a picture that is passed over");
+        assert_eq(h265_decoder_flush(D), DR_ERR_TRUNCATED, "is what a flush says");
+        h265_decoder_reset(D);
+        push(4);
+        h265_decoder_reset(D);
+        assert_eq(h265_decoder_flush(D), DR_OK, "a reset forgets what was passed over");
         h265_decoder_reset(D);
         push(4);
         pushes(0, 4);
@@ -951,8 +990,11 @@ fn test_refusals(): i64 {
     assert_eq(load64(D + H265DEC_LIMIT), 256, "which a reset leaves");
     assert_eq(h265_decoder_set_frame_size_limit(D, 0), DR_OK, "0 is no limit");
     assert_eq(load64(D + H265DEC_LIMIT), 0, "again");
+    # which is nothing to how frames grow: a limit set to each stream's size would have them grow by a little each time
     var pool = load64(h265_decoder_dpb(D) + H265DPB_POOL);
-    assert_eq(load64(pool + DR_FPOOL_MOST), 142606336, "a frame that grows stops at the highest level's largest");
+    h265_decoder_set_frame_size_limit(D, 1000);
+    assert_eq(load64(pool + DR_FPOOL_MOST), 0, "a frame that grows does so to twice its size");
+    h265_decoder_set_frame_size_limit(D, 0);
     # which is the limit where the caller sets none: 8 samples more in a row of 16384 are too many
     h265_decoder_reset(D);
     push(F_First);
@@ -963,12 +1005,9 @@ fn test_refusals(): i64 {
     store64(s + H265SPS_H, 8712);
     store64(s + H265SPS_DPB_M1, 0);
     before = dr_alloc_global_bytes();
-    assert_eq(push(F_First + F_Len), DR_ERR_OVERSIZE, "no level has a picture of 16384 x 8712");
+    assert_eq(push(F_First + F_Len), DR_ERR_OVERSIZE, "no level that has a limit has a picture of 16384 x 8712");
     assert_eq(dr_alloc_global_bytes() - before, 0, "nothing is taken for it");
     h265_decoder_reset(D);
-    h265_decoder_set_frame_size_limit(D, 1000);
-    assert_eq(load64(pool + DR_FPOOL_MOST), 1000, "or at the caller's");
-    h265_decoder_set_frame_size_limit(D, 0);
     return 0;
 }
 
@@ -1215,7 +1254,7 @@ fn test_buffer(): i64 {
     slot(d, 1, 0 - 9, 1, 0, f);
     slot(d, 2, 0 - 3, 0, 0, f);
     store64(d + H265DPB_CUR, 2);
-    h265_dpb_finish(d, 1);
+    h265_dpb_finish(d, 1, 0);
     assert_eq(load64(d + H265DPB_READY), 3, "5 has waited for -3, so -9, -3 and 5 come out");
     var g = h265_dpb_output(d);
     assert_eq(h265_dpb_out_poc(d), 0 - 9, "-9 first");
@@ -1227,12 +1266,12 @@ fn test_buffer(): i64 {
     slot(d, 0, 0 - 9, 1, 0, f);
     slot(d, 1, 70000, 0, 0, f);
     store64(d + H265DPB_CUR, 1);
-    h265_dpb_finish(d, 1);
+    h265_dpb_finish(d, 1, 0);
     assert_eq(load64(d + H265DPB_READY), 0, "-9 does not wait for 70000");
     assert_eq(load64(h265_dpb_pic(d, 0) + H265PIC_LATENCY), 0, "nor gets older");
     slot(d, 2, 65600, 0, 0, f);
     store64(d + H265DPB_CUR, 2);
-    h265_dpb_finish(d, 1);
+    h265_dpb_finish(d, 1, 0);
     assert_eq(load64(d + H265DPB_READY), 3, "but 70000 does for 65600");
     h265_dpb_output(d);
     h265_dpb_output(d);
@@ -1274,7 +1313,6 @@ fn test_null(): i64 {
     assert_eq(all, 0, "has nothing either");
     assert_eq(h265_decoder_flush(fresh), DR_OK, "and may be flushed");
     var pool = load64(h265_decoder_dpb(fresh) + H265DPB_POOL);
-    assert_eq(load64(pool + DR_FPOOL_MOST), 142606336, "its frames grow as far as the highest level lets a picture be");
     return 0;
 }
 
