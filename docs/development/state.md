@@ -6,6 +6,24 @@
 
 ## Version
 
+**0.10.5** — cut 2026-12-28. **The H.265 decoder is hardened.** Bites, each committed as it landed: pictures held to the hashes
+their stream has of them (`src/h265_hash.cyr`); a flush behind an error that gives the whole pictures that waited; seeds, a
+corpus fuzzer and damaged streams judged by three other decoders, which found a picture that came out of a flush with nothing
+in it, a bite old, and four kinds of damage that streams show and nobody said; a bound on memory that has a proof; and what
+two independent reviews found. **The outcome holds.**
+- **What the reviews found.** No crash, no access outside a block, no unfinished picture, in nearly 59,000 runs of damaged, joined
+  and misused streams. In the decoder: a memory bound that a caller could walk past by moving the size limit; a last picture
+  that came out unchecked behind an error; `H265_ERR_NO_IRAP` staying; a conforming level 8.5 stream refused with the words "no
+  level has one". In the evidence: 26 of 128 planted faults seen by nothing, four of them past `damaged`, which did not judge
+  what a flush adds; a seed named open-gop without a leading picture; a gate that passed with a libde265 that only exits. All
+  repaired, each with its test seen red. Tools: `build/h265-review-105/{A,B}`.
+- **Gates at the cut:** make test 92 suites, 132,474 assertions (70,454 of them one search for sizes that break the memory bound);
+  fuzz 7,492 over thirteen harnesses; `make conformance-h265` 1399 / 0 / 0 (hm 147, ff 147, refs 147, data 147, random 41,
+  pictures 147, drawn 41, decode 147, layers 42, order 21, moves 21, x265 164, damaged 17, scope 170); `make conformance`
+  9311 / 0 / 0 / 0 and `make conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`), all whole on a frozen copy of the
+  final code; build / lint / fmt-check / vet / version-check / dist-check / tools-test exit 0; every program builds. Besides,
+  120,000 mutants through the corpus fuzzer with its last oracles, and 350,000 before those.
+
 **0.10.4** — cut 2026-12-28. **H.265 beyond what its suite asks.** Bites, each committed as it landed: a caller's choice of the
 highest temporal sub-layer (`h265_decoder_set_highest_tid`), judged by HM's option `-t` over 42 choices of 20 conformance streams
 and 4,000 random ones; x265's streams in the gate, 164 clips encoded on the spot and held to what most of four outside
@@ -2293,6 +2311,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h265_ps.cyr` | `h265_` | VPS, SPS and PPS whole (0.10.0): profile_tier_level, scaling lists, short-term reference picture sets, VUI, HRD, range extensions; held to HM and ffmpeg over the 147 streams |
 | `src/h265_slice.cyr` | `h265_` (`h265_ps_store_*` / `h265_act_*` / `h265_sh_*`) | the parameter-set store, the sets a picture is under with its tiles (6.5.1) and what is refused by name, `slice_segment_header()` (7.3.6) whole (0.10.0) |
 | `src/h265_sei.cyr` | `h265_` (`h265_sei_*`) | the decoded picture hash message (D.3.20): MD5, CRC or checksum of each component (0.10.0) |
+| `src/h265_hash.cyr` | `h265_` (`h265_hash_*`, `h265_md5_*`, `h265_crc_plane`, `h265_checksum_plane`) | those three of a decoded picture's planes, and whether it is the one a hash is of (0.10.5) |
 | `src/h265_dpb.cyr` | `h265_` (`h265_dpb_*`) | the decoded picture buffer: as numbers (0.10.0) picture order count (8.3.1), the reference picture set and every mark (8.3.2), both reference picture lists (8.3.4), RASL and other pictures not decoded (8.1.3); since 0.10.2 the frames, pooled, and C.5.2's output order, cropped; the highest sub-layer decoded and its numbers (0.10.4) |
 | `src/h265_cabac.cyr` | `h265_` (`h265_cabac_*`) | CABAC (0.10.1): the context variables, their initialisation, storage and synchronization (9.3.2), and the arithmetic decoder, which reads ahead 16 to 47 bits; `H265_TRACE_BINS` has every bin traced |
 | `src/h265_residual.cyr` | `h265_` (`h265_residual*`) | residual_coding( ) (7.3.8.11; 0.10.1): a transform block's levels, as words of place and value, with sign data hiding |
@@ -2309,7 +2328,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp8.cyr` | `vp8_` | frame tag/keyframe header parse + builder + writer |
 | `src/vp9.cyr` | `vp9_` | uncompressed header parse |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 88 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 89 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2327,7 +2346,8 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   and 400 random ones in another order than they are shown in, to HM's file (`order`); 400 random streams of P and B
   slices in all of these, against HM and `scripts/refs/h265_inter_ref.py` (`moves`, 0.10.3); 20 streams up to each temporal sub-layer
   below their highest, to HM's file for the same choice (`layers`, 0.10.4); 164 clips encoded by x265 on the spot, to what
-  most of HM, ffmpeg, libde265 and x265's own reconstruction make of them (`x265`, 0.10.4); and the 170 streams of the later versions (`tests/h265/beyond.tsv`),
+  most of HM, ffmpeg, libde265 and x265's own reconstruction make of them (`x265`, 0.10.4); 1,020 damaged streams beside HM,
+  ffmpeg and libde265 (`damaged`, 0.10.5); and the 170 streams of the later versions (`tests/h265/beyond.tsv`),
   refused by the name ffmpeg's reading gives or read and decoded like the others (`scope`). It builds the driver twice,
   once with `-D H265_TRACE_BINS`: the values are those of the build without. About five minutes on 16 threads, once HM's
   readings are kept in `build/h265-hm/`. `H265_CONF_ONLY`, `_SECTIONS`, `_JOBS`. Exit 0 / 1 / 2.
@@ -2592,13 +2612,14 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.10.5, the H.265 decoder is hardened** (roadmap § 0.10.x; then 0.10.6 speed, 0.10.7 the closeout). What is there to
-> begin with: the reviews of 0.10.2 and 0.10.3 ran some 400,000 mutated or guarded sessions and found bounds, not crashes; their
-> fuzzers are in `build/h265-review-103/B` (gitignored). What is not there: mutated streams against ffmpeg and libde265, the
-> flush after a stop, the picture hash compared on request, a proof of the memory bound. Take these with you from 0.10.4: the
-> choice of the highest sub-layer is two numbers in the picture buffer (`H265DPB_WANTED`, `H265DPB_HIGHEST`), and one becomes
-> the other only where a sequence begins; the gate's `x265` section takes 23 seconds and any row of `encodes()` is one case
-> more. From 0.10.3:
+> **NOW: 0.10.6, H.265 fast enough to use, and measured** (roadmap § 0.10.x; then 0.10.7, the closeout). The bar is the user's to
+> set when there is something to measure: proposed is three times libde265's CPU time without its SIMD (`dec265 --noaccel`), one
+> thread. Nothing was measured since 0.10.2 (I slices, 2 to 2.3 times). `scripts/profile.py` and `icount.py` are H.264's and
+> AV1's tools for it; the gate's `pictures` and `decode` hold every picture while the code changes. From 0.10.5: the decoder's
+> state beside the picture's is flags in `src/h265_dec.cyr` (ENDED, PASSED, CLOSED, OTHERS), each cleared where its comment says; a
+> picture that has begun counts none of its CTBs until its first segment's data are begun (H265SD_DONE -1), and the flush
+> rests on that. From 0.10.4: the choice of the highest sub-layer is two numbers in the picture buffer (`H265DPB_WANTED`,
+> `H265DPB_HIGHEST`). From 0.10.3:
 > A CTU goes through three stages that know nothing of each other: its data become records (`h265_sd_ctu`; no bin depends on
 > a vector), the records get their vectors (`h265_mv_ctu`), and the samples follow (`h265_recon_ctu`, which calls
 > `src/h265_inter.cyr`). A picture's motion is two grids of 4x4 blocks, one for the decoder, and what a later picture may ask

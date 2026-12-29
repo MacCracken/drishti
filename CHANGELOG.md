@@ -2,6 +2,54 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.5] - 2026-12-28
+
+**The H.265 decoder is hardened.** What is damaged is an error wherever the stream shows it, a stream that is cut short gives
+every whole picture it has, and the decoder's memory has a bound with a proof. AV1 and H.264 are as they were.
+
+### Added
+
+- **Pictures held to their hashes**: `h265_decoder_set_check_hash(dec, 1)`, `h265_decoder_hashes_checked(dec)`
+  (`src/h265_hash.cyr`, D.3.20). Many encoders send an MD5, a CRC or a checksum behind each picture; one that is another
+  picture is `H265_ERR_PICTURE_HASH` (60) and does not come out, and `h265_decoder_output_checked(dec)` says of each that does
+  whether it was held to one. In the 102 conformance streams that have them drishti holds
+  6,183 pictures to theirs, as many as HM finds right.
+- `H265_ERR_TEMPORAL_ID` (61): a parameter set, an IRAP picture or an end of sequence above sub-layer 0. `H265_ERR_NO_IRAP`
+  (62), from a flush, which goes on: pictures came, but none a decode can begin with. A picture behind an end of sequence that begins
+  none is `H265_ERR_BAD_SLICE`. None of the 317 conformance streams has any of these.
+- `tests/h265_corpus.fcyr`: the decoder fuzzed from 17 small real streams (`tests/h265/seeds`, `scripts/h265-seeds.py`), guided,
+  fenced and poisoned, by a caller who asks for hashes or not and changes the highest sub-layer. `scripts/fuzz-campaign.sh`
+  runs it long (`FUZZ_HARNESS=h265`).
+- `make conformance-h265`: section `damaged`, 1,020 mutants of those streams that drishti, HM, ffmpeg and libde265 decode: what
+  comes out before a stop is what the stream or one of them begins with, and what the flush adds is in its order; with the
+  hashes asked nothing comes out but the stream's own pictures; a stream that decodes whole has the right ones, or a hash
+  says so. What became of each mutant is written down. Section `decode` holds every picture to its hash, decodes each stream
+  three times by one decoder, what it frees poisoned, and holds its memory to the bound.
+- `tests/h265_damage.tcyr`: a stop and the flush behind it with the hashes asked, pictures that are passed over with their
+  hashes, a stream joined at a delimiter, what a flush and a reset forget. Section `layers` asks the hashes too.
+
+### Fixed before the release, by two independent reviews
+
+- No crash, no access outside a block and no unfinished picture was found. The bound on memory did not hold for a caller that
+  sets the size limit to each stream's own size: frames grew by a little each time (632 bytes a sample over 64 streams).
+  They grow by their own rule now, whatever the limit.
+- With hashes asked, a picture whose hash an error kept from being read came out of the flush as if it were known. In a
+  stream that has hashes it does not now. A hash of luma alone counted as one of the whole picture.
+- `H265_ERR_NO_IRAP` stopped the decoder for good, so that a caller who flushes at each seek had to reset it.
+- The gate's `damaged` did not look at what a flush gives behind a stop: with four faults planted it still passed. 26 of 128
+  planted faults were seen by nothing; each has its test now.
+
+### Changed
+
+- **A flush behind an error gives the whole pictures that still waited**, in order, and the error again. What was ready
+  before are the stream's first pictures, none left out that the stream shows is missing, as ever. Until now a stream that was cut short lost up to as many
+  pictures at its end as it reorders.
+- **Memory** ([ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md)): for a caller that takes its pictures after each push less
+  than 245 bytes a luma sample of the largest picture, 528 a sample of its width, four times the longest NAL unit, and 2
+  MB. Where the caller sets no limit the largest picture is that of level 7.2, 142,606,336 samples, not 16384x16384.
+- A decode that begins within an IRAP picture passes over the rest of it, as it does what comes before the first one. It was
+  `H265_ERR_BAD_SLICE`.
+
 ## [0.10.4] - 2026-12-28
 
 **H.265 beyond what its conformance suite asks: a caller chooses how many temporal layers to decode, and x265's streams are in
