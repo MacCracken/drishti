@@ -54,7 +54,10 @@ enum H265DecoderRec {
     H265DEC_HASHER  = 136;   # what hashes are made with
     H265DEC_HASH    = 144;   # the H265Hash of the picture being decoded, in place: its type H265_HASH_NONE until it
     # comes
-    H265DEC_SIZE    = 208;
+    H265DEC_ENDED   = 208;   # 1 behind an end of sequence or bitstream, until a picture begins or the caller flushes
+    H265DEC_PASSED  = 216;   # 1 when slices were passed over for want of an IRAP picture, and no picture has begun
+    H265DEC_CLOSED  = 224;   # 1 behind a picture that a unit ended which is none of the next one's, until a slice comes
+    H265DEC_SIZE    = 232;
 }
 
 # A decoder, or 0 out of memory
@@ -94,6 +97,9 @@ fn h265_decoder_reset(d): i64 {
     store64(d + H265DEC_ON, 0);
     store64(d + H265DEC_SEEN, 0);
     store64(d + H265DEC_CHECKED, 0);
+    store64(d + H265DEC_ENDED, 0);
+    store64(d + H265DEC_PASSED, 0);
+    store64(d + H265DEC_CLOSED, 0);
     h265_ps_store_clear(load64(d + H265DEC_STORE));
     return h265_dpb_reset(load64(d + H265DEC_DPB));
 }
@@ -194,28 +200,42 @@ fn h265_decoder_push(d, nal, len): i64 {
     var e = h265_nal_hdr_parse(nal, len, &type, &layer, &tid);
     if (e != DR_OK) { return h265_dec_fail(d, e); }
     if (layer != 0) { return DR_OK; }   # 7.4.2.2
+    # 7.4.2.2: these are of sub-layer 0, and nothing a choice of the highest may pass over
+    var lowest = (type == H265_NAL_VPS_NUT) || (type == H265_NAL_SPS_NUT) || (h265_nal_is_irap(type) != 0);
+    lowest = lowest || (type == H265_NAL_EOS_NUT) || (type == H265_NAL_EOB_NUT);
+    if ((lowest != 0) && (tid != 0)) { return h265_dec_fail(d, H265_ERR_TEMPORAL_ID); }
     # clause 10. But a PPS of any sub-layer is kept, for a choice that is raised later: no picture that is decoded
     # refers to one above its own (7.4.7.1). VPSs and SPSs are all of sub-layer 0.
     var above = tid > load64(load64(d + H265DEC_DPB) + H265DPB_HIGHEST);
     if ((above != 0) && (type != H265_NAL_PPS_NUT)) { return DR_OK; }
     var ends = (type == H265_NAL_EOS_NUT) || (type == H265_NAL_EOB_NUT) || (type == H265_NAL_AUD_NUT);
     var set = (type == H265_NAL_VPS_NUT) || (type == H265_NAL_SPS_NUT) || (type == H265_NAL_PPS_NUT);
-    # a hash is of the picture before it, and one is enough
-    var hash = (type == H265_NAL_SUFFIX_SEI_NUT) && (load64(d + H265DEC_CHECK) != 0) && (load64(d + H265DEC_ON) != 0);
-    hash = hash && (load64(d + H265DEC_HASH + H265HASH_TYPE) == H265_HASH_NONE);
+    # a hash is of the picture before it
+    var hash = (type == H265_NAL_SUFFIX_SEI_NUT) && (load64(d + H265DEC_CHECK) != 0);
+    hash = hash && ((load64(d + H265DEC_ON) | load64(d + H265DEC_CLOSED)) != 0);
+    if (h265_nal_is_slice(type) != 0) { store64(d + H265DEC_CLOSED, 0); }
     if ((ends == 0) && (set == 0) && (hash == 0) && (h265_nal_is_slice(type) == 0)) { return DR_OK; }
     # 8.1.3: what comes before the first IRAP picture, or that behind an end of sequence, is not decoded: nor read, for
     # its parameter sets may be from before the caller began
     var early = (load64(load64(d + H265DEC_DPB) + H265DPB_FRESH) != 0) && (h265_nal_is_irap(type) == 0);
-    if ((ends == 0) && (set == 0) && (early != 0)) { return DR_OK; }
+    if ((ends == 0) && (set == 0) && (hash == 0) && (early != 0)) {
+        # (behind an end of sequence there is nothing of before: a picture that begins none is damage, 7.4.2.4.4)
+        if (load64(d + H265DEC_ENDED) != 0) { return h265_dec_fail(d, H265_ERR_BAD_SLICE); }
+        store64(d + H265DEC_PASSED, 1);
+        return DR_OK;
+    }
     dr_arena_reset(load64(d + H265DEC_ARENA));
     var scope = dr_alloc_scope(load64(d + H265DEC_ARENA));
     if (ends != 0) {
+        if (load64(d + H265DEC_ON) != 0) { store64(d + H265DEC_CLOSED, 1); }
         e = h265_dec_finish(d);
         # 7.4.3.7: what follows an end of bitstream is another one, whose first picture drops none of this one's
         # (C.5.2.2)
         if ((type == H265_NAL_EOB_NUT) && (e == DR_OK)) { h265_dpb_flush(load64(d + H265DEC_DPB)); }
-        if (type != H265_NAL_AUD_NUT) { h265_dpb_end_of_sequence(load64(d + H265DEC_DPB)); }
+        if (type != H265_NAL_AUD_NUT) {
+            h265_dpb_end_of_sequence(load64(d + H265DEC_DPB));
+            store64(d + H265DEC_ENDED, 1);
+        }
     } else {
         e = h265_dec_unit(d, nal, len, type, tid);
         if ((above != 0) && (e != DR_ERR_OOM)) { e = DR_OK; }   # (what is wrong with one that is not asked for: no set)
@@ -237,7 +257,7 @@ fn h265_dec_unit(d, nal, len, type, tid): i64 {
     }
     if (type == H265_NAL_SPS_NUT) { return h265_ps_store_add_sps(st, rb, n); }
     if (type == H265_NAL_PPS_NUT) { return h265_ps_store_add_pps(st, rb, n); }
-    if (type == H265_NAL_SUFFIX_SEI_NUT) { return h265_sei_hash(rb, n, d + H265DEC_HASH); }
+    if (type == H265_NAL_SUFFIX_SEI_NUT) { return h265_dec_hash(d, rb, n); }
     # first_slice_segment_in_pic_flag is a segment's first bit: the picture before it is finished while its sets are
     # there
     if ((n > 0) && ((load8(rb) & 128) != 0)) {
@@ -245,6 +265,30 @@ fn h265_dec_unit(d, nal, len, type, tid): i64 {
         if (e != DR_OK) { return e; }
     }
     return h265_dec_segment(d, rb, n, type, tid);
+}
+
+# A suffix SEI unit behind a picture: its hash, if it has one. A second one counts for nothing when it is of another
+# kind, but one of the same kind and another value is another picture's, which was lost, or damaged.
+fn h265_dec_hash(d, rb, n): i64 {
+    var own = d + H265DEC_HASH;
+    if (load64(d + H265DEC_ON) == 0) {   # its picture is not there: between a picture's end and this one was lost
+        var lone = dr_alloc(H265HASH_SIZE);
+        if (lone == 0) { return DR_ERR_OOM; }
+        var why = h265_sei_hash(rb, n, lone);
+        if ((why == DR_OK) && (load64(lone + H265HASH_TYPE) != H265_HASH_NONE)) { return H265_ERR_PICTURE_HASH; }
+        return why;
+    }
+    if (load64(own + H265HASH_TYPE) == H265_HASH_NONE) { return h265_sei_hash(rb, n, own); }
+    var again = dr_alloc(H265HASH_SIZE);
+    if (again == 0) { return DR_ERR_OOM; }
+    var e = h265_sei_hash(rb, n, again);
+    if ((e != DR_OK) || (load64(again + H265HASH_TYPE) != load64(own + H265HASH_TYPE))) { return e; }
+    var at = H265HASH_VALUE;
+    while (at < H265HASH_SIZE) {
+        if (load64(again + at) != load64(own + at)) { return H265_ERR_PICTURE_HASH; }
+        at = at + 8;
+    }
+    return DR_OK;
 }
 
 # A slice segment: its header, the picture it begins if it is the first, and its CTUs
@@ -294,6 +338,11 @@ fn h265_dec_begin(d, a, sh): i64 {
     if (e == DR_OK) { e = h265_recon_begin(load64(d + H265DEC_RC), a, f); }
     if (e != DR_OK) { return e; }
     store64(d + H265DEC_ON, 1);
+    # nothing of it is there until its first segment's data are begun, which may never be: what the parser counts is the
+    # picture before's until then
+    store64(load64(d + H265DEC_SD) + H265SD_DONE, 0 - 1);
+    store64(d + H265DEC_ENDED, 0);
+    store64(d + H265DEC_PASSED, 0);
     store64(d + H265DEC_HASH + H265HASH_TYPE, H265_HASH_NONE);
     return DR_OK;
 }
@@ -365,12 +414,17 @@ fn h265_decoder_output_poc(d): i64 {
 # So it is behind an error too: what was ready then are the stream's first pictures, none left out, and what a flush
 # adds are the whole ones that still waited for their turn, in order, before or between which others may be missing. A
 # stream that is cut short gives all it has. The last picture is one of them when every CTU of it came.
+# H265_ERR_NO_IRAP: there were pictures, and all were passed over.
 fn h265_decoder_flush(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     var dpb = load64(d + H265DEC_DPB);
     var e = h265_dec_finish(d);
+    if ((e == DR_OK) && (load64(d + H265DEC_PASSED) != 0)) { e = H265_ERR_NO_IRAP; }
     if (e != DR_OK) { h265_dec_fail(d, e); }   # (the first error stays)
+    store64(d + H265DEC_PASSED, 0);
+    store64(d + H265DEC_CLOSED, 0);
     h265_dpb_end_of_sequence(dpb);
+    store64(d + H265DEC_ENDED, 0);   # (what comes now may be another stream, joined anywhere)
     h265_dpb_flush(dpb);
     return load64(d + H265DEC_ERR);
 }

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # scripts/fuzz-campaign.sh WORKERS ITERATIONS [FIRST_SEED] — a long corpus-guided fuzzing campaign (0.8.5).
 #
-# FUZZ_HARNESS=av1 (the default) fuzzes the AV1 decoder, FUZZ_HARNESS=h264 the H.264 one (0.9.3).
+# FUZZ_HARNESS=av1 (the default) fuzzes the AV1 decoder, FUZZ_HARNESS=h264 the H.264 one (0.9.3), FUZZ_HARNESS=h265
+# the H.265 one (0.10.5).
 # Builds tests/<harness>_corpus.fcyr once and runs WORKERS copies in parallel, each in its own directory under
 # build/fuzz/ with a fuzz.cfg of "seed iterations 1": worker i fuzzes from seed FIRST_SEED + i. In save mode every
-# mutant is written to the worker's fuzz-cur.ivf (.264) before it is decoded, and one that fails an oracle to fuzz-bad.*,
+# mutant is written to the worker's fuzz-cur.ivf (.264, .265) before it is decoded, and one that fails an oracle to fuzz-bad.*,
 # so whatever kills a worker (a crash, a SIGALRM hang) or trips an oracle is on disk. A worker that does not end
 # cleanly keeps its directory and has its input copied to build/fuzz/found-<seed>.ivf. Exit 0 iff every one of the
 # WORKERS ended cleanly, its ITERATIONS mutants decoded. `make fuzz` runs the same harness for a short fixed campaign;
@@ -18,7 +19,7 @@ for a in "$W" "$N" "$S0"; do
 done
 mkdir -p build/fuzz
 H=${FUZZ_HARNESS:-av1}
-case "$H" in av1) EXT=ivf ;; h264) EXT=264 ;; *) echo "fuzz-campaign: no harness $H"; exit 2 ;; esac
+case "$H" in av1) EXT=ivf ;; h264) EXT=264 ;; h265) EXT=265 ;; *) echo "fuzz-campaign: no harness $H"; exit 2 ;; esac
 export EXT
 cyrius build "tests/${H}_corpus.fcyr" build/fuzz/corpus-fuzz > build/fuzz/build.log 2>&1 || {
     echo "fuzz-campaign: the harness did not build (build/fuzz/build.log)"; exit 2; }

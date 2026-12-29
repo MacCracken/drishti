@@ -15,6 +15,7 @@ import hashlib
 import importlib.util
 import io
 import os
+import random
 import re
 import shutil
 import struct
@@ -795,6 +796,7 @@ def gate_h265_driver(at):
     with open(zipped, 'rb') as f:
         t.write('tests/h265/hevc_v1.tsv', 'v\t%s\tv.bit\t0\t9\t1\n' % hashlib.sha256(f.read()).hexdigest())
     t.write('tests/h265/beyond.tsv', '')
+    t.write('tests/h265/seeds/seeds.tsv', '')
     for name, text in (('bins', '0 0 2 1:0a\n'), ('values', '0 0 2 1:0b\n'), ('both', '0 0 2 1:0a 1:0b\n')):
         t.write(name, text)
     t.write('ref/hm/bin/TAppDecoderAnalyserStatic', '#!/bin/sh\n[ -n "$HM_SUMS" ] && cp %s "$HM_SUMS"\nfor f in "$HM_DATA" "$HM_VALUES"; do [ -n "$f" ] && : > "$f"; done\nexit 0\n' % t.path('both'))
@@ -931,7 +933,7 @@ def gate_h265_decode(at):
     def told(says='pictures', error=0, refusal='none', code=0, sec='decode', hm='pictures', hm_code=0, held=2, right=2, late=''):
         """held: how many pictures the driver holds to a hash when it is asked; right: how many HM does; late: what else it does then"""
         asked = 'n=0; e=%d\n[ -e build/h265-check ] && { n=%d; %s\n}\n' % (error, held, late or ':')
-        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\n%secho SUMMARY pictures=3 error=$e refusal=%s hashes=$n\nexit %d' % (says, asked, refusal, code)),
+        for name, body in ((g.PROG_DECODE, 'printf %s > build/h265-out.yuv\n%secho SUMMARY pictures=3 error=$e refusal=%s hashes=$n first=1\nexit %d' % (says, asked, refusal, code)),
                            (g.HM_PLAIN, '[ "$6" ] && printf %s > "$6"\necho "%s[MD5:12,34,56,(***ERROR***)]"\nexit %d' % (hm, '[MD5:12,34,56,(OK)]' * right, hm_code))):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)
@@ -980,7 +982,7 @@ def gate_h265_layers(at):
     unit = lambda t, tid: b'\0\0\1' + bytes([t << 1, tid + 1, 0x80])
 
     def told(asks='[ -e build/h265-highest ] && t=$(cat build/h265-highest)', hm='t=$8', error=0, layers=3, highest=1, tids=(0, 2, 1), code=0):
-        for name, body in ((g.PROG_DECODE, 't=2\n%s\nprintf %%s$t p > build/h265-out.yuv\necho SUMMARY pictures=$((t+1)) error=%d refusal=none hashes=0' % (asks, error)),
+        for name, body in ((g.PROG_DECODE, 't=2\n%s\nprintf %%s$t p > build/h265-out.yuv\necho SUMMARY pictures=$((t+1)) error=%d refusal=none hashes=0 first=0' % (asks, error)),
                            (g.HM_PLAIN, 't=2\n%s\nprintf %%s$t p > "$6"\nexit %d' % (hm, code))):
             with open(name, 'w') as f:
                 f.write('#!/bin/sh\n%s\n' % body)
@@ -1044,6 +1046,64 @@ def gate_h265_x265(at):
     rows = g.encodes()
     expect(len(rows) == len({r[0] for r in rows}) == g.CASES['x265'], 'the cases: %d' % len(rows))
     expect({r[5].split()[1] for r in rows if r[5].startswith('--preset')} == set(g.PRESETS) and all(r[4] in (8, 10) for r in rows), 'presets and depths')
+
+
+@case
+def gate_h265_damaged(at):
+    """conformance-h265.py: what may become of a damaged stream, and what may not; a case is as many mutants as it says, and what
+    became of them is what is written down, for every seed. Pictures are letters here, a byte each."""
+    g = load('conformance-h265.py')
+
+    def told(plain, held=None, hm=(b'abcd', 0, 0), ff=(b'abcd', False), de=b'abcd'):
+        return g.damage(b'abcd', plain, held or plain, hm, ff, de, 1)
+    for what, args, kind in (
+            ('every picture', ((b'abcd', 0, 1),), 'right'), ('one that is not there', ((b'abd', 0, 1),), 'lost'),
+            ('a wrong one, by its hash', ((b'abXd', 0, 1), (b'ab', 60, 1), (b'abXd', 1, 1)), 'hash'),
+            ('or a hash that is broken', ((b'abcd', 0, 1), (b'ab', 1, 1)), 'hash'),
+            ('a wrong one without a hash, as in HM', ((b'abXd', 0, 1), None, (b'abXd', 0, 0)), 'others'),
+            ('a stop', ((b'abc', 57, 2), None, (b'abX', -6, 0), (b'ab', True)), 'stops'),
+            ('a stop where all others go on', ((b'ab', 54, 2),), 'strict'),
+            ('a loss that HM does not see', ((b'abd', 0, 1), (b'ab', 60, 1), (b'abd', 0, 0)), 'hash')):
+        expect(told(*args) == (kind, None), '%s: %s' % (what, told(*args)))
+    for what, args, says in (
+            ('others come first', ((b'acb', 57, 2),), "nobody's first"), ('a picture of its own', ((b'abZ', 57, 2),), 'nobody else makes'),
+            ('one with the hashes asked', ((b'abcd', 0, 1), (b'abZ', 57, 2)), 'with the hashes asked'),
+            ('whole, to pictures of its own', ((b'abZd', 0, 1), (b'ab', 0, 1)), 'whole, to pictures'),
+            ('a hash that only HM finds wrong', ((b'abXd', 0, 1), None, (b'abXd', 1, 1)), 'drishti none'),
+            ('one that HM finds right', ((b'abcd', 0, 1), (b'ab', 60, 1)), 'drishti does not'),
+            ('another error for the asking', ((b'abcd', 0, 1), (b'ab', 57, 1)), 'error 57')):
+        got = told(*args)
+        expect(got[0] is None and says in got[1], '%s: %s' % (what, got))
+    seeds = g.seeds()
+    expect(len(seeds) == g.CASES['damaged'] and {s.name for s in seeds} == set(g.DAMAGE), 'the seeds: %d' % len(seeds))
+    expect(all(sum(x[:6]) == g.MUTANTS for x in g.DAMAGE.values()), 'as many as there are mutants')
+    a, b = [g.mutant(random.Random(k), [b'abcdefgh'] * 4) for k in (5, 5)], g.mutant(random.Random(6), [b'abcdefgh'] * 4)
+    expect(a[0] == a[1] and a[0] != b, 'a mutant is the same every time')
+    g.WORK, was = at, g.shutil.which
+    v = seeds[0]
+    clean = b'ab' * 8
+    g.others = lambda wd, path: ((clean, 0, 0), (clean, False), clean)
+    g.shutil.which = lambda tool: tool
+    try:
+        for out, error, now, verdict, says in ((clean, 0, (60, 0, 0, 0, 0, 0, 0), 'MATCHED', '60 mutants: 60 right'), (clean, 0, (59, 1, 0, 0, 0, 0, 0), 'REGRESSED', 'not as it was'),
+                                               (b'xy' * 8, 0, (0, 0, 0, 60, 0, 0, 0), 'REGRESSED', 'mutant 0')):
+            runs = []
+
+            def decoded(b, wd, highest=None, checked=None):
+                os.makedirs(os.path.join(wd, 'build'), exist_ok=True)
+                runs.append(b)
+                with open(os.path.join(wd, 'build', 'h265-out.yuv'), 'wb') as f:
+                    f.write(clean if len(runs) == 1 else out)
+                if checked is not None:
+                    checked.append(v.pictures)
+                g.FIRST[:] = [1]
+                return v.pictures, 'm', error, 'none', None
+            g.decoded, g.DAMAGE[v.name] = decoded, now
+            got = g.case(v, 'damaged')[2:]
+            expect(got[0] == verdict and says in got[1], 'a case: %s' % (got,))
+            expect(verdict != 'MATCHED' or len(runs) == 121, 'how often drishti is asked: %d' % len(runs))
+    finally:
+        g.shutil.which = was
 
 
 @case

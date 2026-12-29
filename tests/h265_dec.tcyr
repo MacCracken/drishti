@@ -430,7 +430,7 @@ fn cut_short(seed): i64 {
     var k = 0;
     while (k < U_N) { push(k); k = k + 1; }
     h265_decoder_flush(D);
-    var n = listed();
+    listed();
     var cut = 4 + (seed % (U_N - 4));   # behind the sets and the first slice segment
     # how many pictures are whole before it: each begins with a unit whose first bit is 1
     var whole = 0;
@@ -446,6 +446,15 @@ fn cut_short(seed): i64 {
     var len = load64(U_Len + (cut * 8));
     h265_decoder_push(D, load64(U_At + (cut * 8)), len - 1 - (len >> 2));
     assert_neq(h265_decoder_flush(D), DR_OK, "a stream cut short is an error");
+    var got = known_ones(seed);
+    if (got != whole) { println_int(seed); }
+    assert_eq(got, whole, "as many as were whole");
+    T_Cut = T_Cut + got;
+    return 0;
+}
+# how many pictures come out, each of which must be one of the stream's (`listed`), in its order
+fn known_ones(seed): i64 {
+    var n = C_N;
     var i = 0;
     var got = 0;
     var bad = 0;
@@ -457,11 +466,9 @@ fn cut_short(seed): i64 {
         got = got + 1;
         f = h265_decoder_output(D);
     }
-    if ((bad != 0) || (got != whole)) { println_int(seed); }
+    if (bad != 0) { println_int(seed); }
     assert_eq(bad, 0, "each picture is one of the stream's, in its order");
-    assert_eq(got, whole, "as many as were whole");
-    T_Cut = T_Cut + got;
-    return 0;
+    return got;
 }
 
 fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, output, without): i64 {
@@ -509,6 +516,9 @@ fn kat_moves(seed, pictures, bins, values, constructed, deblocked, offset, outpu
         assert_eq(e, H265_ERR_MISSING_REF, "a slice whose list has a picture that never came");
         assert_eq(h265_decoder_refusal(D), H265_REFUSE_NONE, "which is broken, and not refused");
         T_Lost = T_Lost + 1;
+        # its picture had begun, and nothing of it was decoded: what comes out is what was whole before
+        h265_decoder_flush(D);
+        assert_lt(known_ones(seed), pictures - 1, "but not the picture it is of");
     } else {
         assert_eq(e, DR_OK, "where no list has it none is missed");
         assert_eq(h265_decoder_flush(D), DR_OK, "to the end");
@@ -763,6 +773,74 @@ fn test_highest(): i64 {
     return 0;
 }
 
+# ---- 7.4.2.2, 7.4.2.4.4: what is of sub-layer 0, and what may stand behind an end of sequence ----
+fn test_order_of_units(): i64 {
+    S_Buf = alloc(4096);
+    S_Len = 0;
+    orders_layers();   # 0..2 the sets, 3 IDR, 4 of sub-layer 1, 5 CRA, 6 of sub-layer 1; 7 IDR, 8 of sub-layer 1
+    units();
+    var highest = 6;
+    while (highest >= 0) {   # whatever the caller asks for
+        h265_decoder_set_highest_tid(D, highest);
+        var k = 0;
+        while (k < 8) {
+            if ((k < 2) || (k == 3) || (k == 5) || (k == 7)) {
+                h265_decoder_reset(D);
+                pushes(0, k);
+                store8(load64(U_At + (k * 8)) + 1, 2);
+                assert_eq(push(k), H265_ERR_TEMPORAL_ID, "a set or an IRAP picture of sub-layer 1");
+                store8(load64(U_At + (k * 8)) + 1, 1);
+            }
+            k = k + 1;
+        }
+        highest = highest - 6;
+    }
+    h265_decoder_set_highest_tid(D, 6);
+    var end[8];   # bytes
+    var type = H265_NAL_EOS_NUT;
+    while (type <= H265_NAL_EOB_NUT) {
+        h265_decoder_reset(D);
+        pushes(0, 4);
+        store64(&end, (type << 1) | 0x0200);
+        assert_eq(h265_decoder_push(D, &end, 2), H265_ERR_TEMPORAL_ID, "nor is an end of sequence");
+        store64(&end, (type << 1) | 0x0100);
+        h265_decoder_reset(D);
+        pushes(0, 4);
+        assert_eq(h265_decoder_push(D, &end, 2), DR_OK, "an end behind the first picture");
+        assert_eq(push(4), H265_ERR_BAD_SLICE, "and then a picture that begins no sequence");
+        assert_eq(h265_decoder_flush(D), H265_ERR_BAD_SLICE, "is damage");
+        assert_eq(drain(), 1, "behind a picture that was whole");
+        h265_decoder_reset(D);
+        pushes(0, 4);
+        h265_decoder_push(D, &end, 2);
+        assert_eq(pushes(5, 7), DR_OK, "an IRAP picture may stand there, and what follows it");
+        h265_decoder_push(D, &end, 2);
+        h265_decoder_push(D, &end, 2);
+        assert_eq(h265_decoder_flush(D), DR_OK, "or the stream's end");
+        drain();
+        assert_eq(push(4), DR_OK, "behind which another may be joined anywhere");
+        assert_eq(h265_decoder_flush(D), H265_ERR_NO_IRAP, "but when it has no picture to begin with, that is said");
+        h265_decoder_reset(D);
+        push(4);
+        pushes(0, 4);
+        assert_eq(h265_decoder_flush(D), DR_OK, "and not when one came");
+        drain();
+        assert_eq(h265_decoder_flush(D), DR_OK, "nor of nothing at all");
+        h265_decoder_reset(D);
+        h265_decoder_set_highest_tid(D, 0);
+        pushes(0, 4);
+        h265_decoder_push(D, &end, 2);
+        assert_eq(push(4), DR_OK, "one of a sub-layer that nobody asks for is not looked at");
+        h265_decoder_push(D, &end, 2);
+        h265_decoder_reset(D);
+        h265_decoder_set_highest_tid(D, 6);
+        assert_eq(push(4), DR_OK, "nor is anything behind a reset");
+        type = type + 1;
+    }
+    h265_decoder_reset(D);
+    return 0;
+}
+
 fn test_refusals(): i64 {
     begin();
     assert_eq(h265_decoder_err(D), DR_OK, "an IDR picture of an I slice");
@@ -906,8 +984,9 @@ fn test_units(): i64 {
     var u = alloc(16);
     var n = p_slice(4);
     assert_eq(h265_decoder_push(D, dr_bw_buf(H), n), DR_OK, "a picture before the first IRAP picture is passed over");
-    assert_eq(h265_decoder_flush(D), DR_OK, "with nothing to flush");
-    assert_eq(drain(), 0, "and nothing out");
+    assert_eq(h265_decoder_flush(D), H265_ERR_NO_IRAP, "which a flush says when there was none");
+    assert_eq(drain(), 0, "and nothing comes out");
+    h265_decoder_reset(D);
     store64(u, 0xFFFFFFFFFFFF0144);   # a PPS of nuh_layer_id 32: its first byte 0x45, the second 0x01
     store8(u, 0x45);
     assert_eq(h265_decoder_push(D, u, 8), DR_OK, "units of other layers are not read");
@@ -1247,6 +1326,7 @@ fn main(): i64 {
     test_oom();
     test_forged_sps();
     test_highest();
+    test_order_of_units();
     first_idr(0);
     test_refusals();
     test_units();
