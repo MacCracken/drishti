@@ -183,7 +183,8 @@ fn dr_frame_lay_header(f, width, height, num_planes, subx, suby, bit_depth, bord
     store64(f + DR_FRAME_BORDER, border);
     return 0;
 }
-# lay plane p out in buf (at least dr_frame_plane_bytes) and zero it
+# lay plane p out in buf (at least dr_frame_plane_bytes) and zero it, unless the active pool's owner writes every sample
+# (dr_frame_pool_set_raw)
 fn dr_frame_lay_plane(f, p, buf, width, height, alloc_w, alloc_h, subx, suby, border): i64 {
     var pw = width;
     var ph = height;
@@ -198,7 +199,7 @@ fn dr_frame_lay_plane(f, p, buf, width, height, alloc_w, alloc_h, subx, suby, bo
     # the stride spans the ALLOCATED extent; the reported plane dims below stay visible.
     var stride = apw + (2 * border);
     var rows = aph + (2 * border);
-    dr_fill(buf, 0, stride * rows * 2);
+    if ((Dr_Frame_Pool == 0) || (load64(Dr_Frame_Pool + DR_FPOOL_RAW) == 0)) { dr_fill(buf, 0, stride * rows * 2); }
     # origin = sample (0,0): skip `border` rows and `border` columns.
     store64(f + DR_FRAME_PLANE_PTR + (p * 8), buf + (((border * stride) + border) * 2));
     store64(f + DR_FRAME_PLANE_W + (p * 8), pw);
@@ -214,7 +215,9 @@ fn dr_frame_lay_plane(f, p, buf, width, height, alloc_w, alloc_h, subx, suby, bo
 # allocator cannot free, so a decoder that took a fresh frame (and a CDEF, a loop-restoration and an upscaled one)
 # for every coded frame grew memory by the frame size each time. While a pool is ACTIVE (dr_frame_pool_use),
 # dr_frame_new / dr_frame_new_ext take from it: a frame no root holds whose plane buffers are large enough is laid
-# out again and zeroed (exactly what a fresh one would hold). When no free frame is large enough, an IDLE one with the
+# out again and zeroed (exactly what a fresh one would hold), but for an owner that writes every sample of a frame
+# before one is read (dr_frame_pool_set_raw): it gets the frame as it lies. When no free frame is large enough, an
+# IDLE one with the
 # same plane count — neither taken nor held since DR_FPOOL_IDLE sweeps ago — is REGROWN if there is one (0.8.12; the
 # largest such): each plane buffer too small for the request is replaced by one of at least twice its capacity, or as
 # large as the owner's largest frame needs (DR_FPOOL_MOST, 0.9.8), if that is less (the old one is abandoned: the
@@ -236,7 +239,8 @@ enum DrFramePoolOff {
     DR_FPOOL_ENT   = 16;   # the entry array (DR_FPOOL_CAP * DR_FPENT_SIZE bytes)
     DR_FPOOL_GEN   = 24;   # the generation: sweeps since the pool was made
     DR_FPOOL_MOST  = 32;   # the luma samples of the largest frame its owner will take (0: not told), for a regrowth
-    DR_FPOOL_SIZE  = 40;   # bytes
+    DR_FPOOL_RAW   = 40;   # 1: its owner writes every sample of a frame before any is read, and gets it as it lies
+    DR_FPOOL_SIZE  = 48;   # bytes
     DR_FPENT_FRAME = 0;
     DR_FPENT_INUSE = 8;
     DR_FPENT_BUF   = 16;   # [3]
@@ -255,7 +259,13 @@ fn dr_frame_pool_new(): i64 {
     store64(pool + DR_FPOOL_ENT, ent);
     store64(pool + DR_FPOOL_GEN, 0);
     store64(pool + DR_FPOOL_MOST, 0);
+    store64(pool + DR_FPOOL_RAW, 0);
     return pool;
+}
+# The owner writes every sample of a frame it takes before one is read: its frames are not zeroed (0.10.7).
+fn dr_frame_pool_set_raw(pool): i64 {
+    store64(pool + DR_FPOOL_RAW, 1);
+    return DR_OK;
 }
 # The owner's frames never have more than `samples` luma samples as allocated: a regrown plane stops at what that
 # frame's has instead of doubling past it (0.9.8). A frame that asks for more all the same gets it.
@@ -291,7 +301,8 @@ fn dr_frame_pool_sweep(pool): i64 {
     return 0;
 }
 # with poisoning on (dr_alloc_set_poison), fill every FREE frame's planes with 0xA5: a stale pointer to a frame the
-# owner released then reads garbage instead of plausible old pixels (0.8.5; a reused frame is zeroed regardless)
+# owner released then reads garbage instead of plausible old pixels (0.8.5; a reused frame is zeroed regardless, but
+# for a raw pool's: what its owner fails to write is garbage then)
 fn dr_frame_pool_poison_free(pool): i64 {
     if (Dr_Alloc_Poison == 0) { return 0; }
     var i = 0;
@@ -448,6 +459,7 @@ fn dr_frame_num_planes(f): i64 { return load64(f + DR_FRAME_NUM_PLANES); }
 fn dr_frame_bit_depth(f): i64 { return load64(f + DR_FRAME_BIT_DEPTH); }
 # The bit depth of plane p. H.265 codes any from 8 bits on, and may code chroma with another than luma (0.10.2); every
 # other family's planes have the one dr_frame_bit_depth gives.
+#inline
 fn dr_frame_plane_depth(f, p): i64 {
     if (p > 0) { return load64(f + DR_FRAME_DEPTH_C); }
     return load64(f + DR_FRAME_BIT_DEPTH);
@@ -467,7 +479,9 @@ fn dr_frame_suby(f): i64 { return load64(f + DR_FRAME_SUBY); }
 fn dr_frame_border(f): i64 { return load64(f + DR_FRAME_BORDER); }
 #inline
 fn dr_frame_plane_ptr(f, p): i64 { return load64(f + DR_FRAME_PLANE_PTR + (p * 8)); }
+#inline
 fn dr_frame_plane_width(f, p): i64 { return load64(f + DR_FRAME_PLANE_W + (p * 8)); }
+#inline
 fn dr_frame_plane_height(f, p): i64 { return load64(f + DR_FRAME_PLANE_H + (p * 8)); }
 #inline
 fn dr_frame_plane_stride(f, p): i64 { return load64(f + DR_FRAME_PLANE_STRIDE + (p * 8)); }

@@ -30,7 +30,8 @@ frames from a pool it sweeps at every frame start, and keeps only what outlives 
 - **The frame pool.** While the pool is active, `dr_frame_new` takes from the decoder's `DrFramePool`. At each frame
   start the decoder sweeps it, then roots what it still holds: the eight reference slots, the last decoded and last
   shown frames, the anchors, and the grain output. A free frame whose plane buffers are large enough is laid out
-  again and zeroed.
+  again and zeroed; H.265's are not (0.10.7), for a picture of its is output or referred to only when every CTU of it
+  was decoded, which writes every sample.
 - **Kept memory.** What outlives a frame is allocated with `dr_alloc_keep` or inside
   `dr_persist_begin` / `dr_persist_end`.
 - **Slot copies.** A reference slot's saved blocks are the slot's own copies, made at the save. They used to be

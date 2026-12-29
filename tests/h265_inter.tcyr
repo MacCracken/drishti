@@ -24,6 +24,15 @@ fn drawn(depth_y, depth_c, rough): i64 {   # a picture of 40 x 36
     dr_frame_set_depths(f, depth_y, depth_c);
     var c = 0;
     while (c < 3) {
+        #ifdef CYRIUS_ARCH_X86
+        #ifdef CYRIUS_TARGET_LINUX
+        # a sample read past the plane faults
+        var bytes = dr_frame_plane_stride(f, c) * dr_frame_plane_height(f, c) * 2;
+        var m = syscall(9, 0, 8192, 3, 34, 0 - 1, 0);   # mmap; every plane here is less than a page
+        syscall(10, m + 4096, 4096, 0);                 # mprotect(the second page, PROT_NONE)
+        store64(f + DR_FRAME_PLANE_PTR + (c * 8), m + 4096 - bytes);
+        #endif
+        #endif
         var d = dr_frame_plane_depth(f, c);
         var j = 0;
         while (j < dr_frame_plane_height(f, c)) {
@@ -143,6 +152,127 @@ fn kat_unit(seed, depth_y, depth_c, uses, weigh, rough, want): i64 {
     return 0;
 }
 
+# (8-275) to (8-277) by hand over what h265_mc_block makes of each picture, where some of a unit's weights are 1 and
+# offsets 0, one side's or both, for one component or all: those a decoder may take for no weights at all
+fn test_plain_weights(): i64 {
+    T_X = 77;
+    var e = 0;
+    var to = dr_frame_new(40, 40, 3, 1, 1, 8, 0, &e);
+    var sh = alloc(H265SH_SIZE);
+    dr_fill(sh, 0, H265SH_SIZE);
+    var other = h265_mc_new();
+    var depth = 8;
+    var bad = 0;
+    while (depth < 11) {
+        var f0 = drawn(depth, 18 - depth, 0);
+        var f1 = drawn(depth, 18 - depth, 0);
+        dr_frame_set_depths(to, depth, 18 - depth);
+        var turn = 0;
+        while (turn < 240) {
+            var w = 4 * (1 + r(8));
+            var h = 4 * (1 + r(8));
+            var px = 4 * r(11 - (w / 4));
+            var py = 4 * r(10 - (h / 4));
+            var v0 = vector();
+            var v1 = vector();
+            if (r(2) != 0) { v0 = v0 & 0xFFF8FFF8; }   # no fraction in any component
+            if (r(2) != 0) { v1 = v1 & 0xFFF8FFF8; }
+            var uses = 1 + r(3);
+            store64(sh + H265SH_DENOM_Y, r(8));
+            store64(sh + H265SH_DENOM_C, r(8));
+            var k = 0;
+            while (k < 6) {
+                var at = sh + H265SH_WEIGHTS + (3 * 48) + (k * 16);
+                if (k > 2) { at = sh + H265SH_WEIGHTS + 768 + (2 * 48) + ((k - 3) * 16); }
+                var one = 1 << load64(sh + H265SH_DENOM_Y);
+                if ((k % 3) != 0) { one = 1 << load64(sh + H265SH_DENOM_C); }
+                store64(at, one);
+                store64(at + 8, 0);
+                var what = r(5);
+                if (what == 0) { store64(at, one + r(256) - 128); }
+                if (what == 1) { store64(at + 8, r(256) - 128); }
+                k = k + 1;
+            }
+            var a = f0;
+            var b = f1;
+            if ((uses & 1) == 0) { a = 0; }
+            if ((uses & 2) == 0) { b = 0; }
+            h265_mc_unit(T_Work, to, px, py, w, h, a, b, v0 | (v1 << 32), sh, 3, 2);
+            var c = 0;
+            while (c < 3) {
+                var s = c > 0;
+                var d = dr_frame_plane_depth(to, c);
+                var x0 = ((v0 & 65535) ^ 32768) - 32768;
+                var y0 = ((v0 >> 16) ^ 32768) - 32768;
+                var x1 = ((v1 & 65535) ^ 32768) - 32768;
+                var y1 = ((v1 >> 16) ^ 32768) - 32768;
+                h265_mc_block(other, f0, c, px >> s, py >> s, w >> s, h >> s, x0, y0, other + H265MC_P0, 0, 0, 0);
+                h265_mc_block(other, f1, c, px >> s, py >> s, w >> s, h >> s, x1, y1, other + H265MC_P1, 0, 0, 0);
+                var wd = load64(sh + H265SH_DENOM_Y + (s * (H265SH_DENOM_C - H265SH_DENOM_Y))) + 14 - d;
+                var g = sh + H265SH_WEIGHTS + (3 * 48) + (c * 16);
+                var q = sh + H265SH_WEIGHTS + 768 + (2 * 48) + (c * 16);
+                var j = 0;
+                while (j < (h >> s)) {
+                    var i = 0;
+                    while (i < (w >> s)) {
+                        var m = load16(other + H265MC_P0 + (j * H265MC_ROW) + (i * 2)) - H265MC_BIAS;
+                        var n = load16(other + H265MC_P1 + (j * H265MC_ROW) + (i * 2)) - H265MC_BIAS;
+                        var o0 = load64(g + 8) << (d - 8);
+                        var o1 = load64(q + 8) << (d - 8);
+                        var v = (((m * load64(g)) + (1 << (wd - 1))) >>> wd) + o0;
+                        if (uses == 2) { v = (((n * load64(q)) + (1 << (wd - 1))) >>> wd) + o1; }
+                        if (uses == 3) {
+                            v = ((m * load64(g)) + (n * load64(q)) + ((o0 + o1 + 1) << wd)) >>> (wd + 1);
+                        }
+                        bad = bad + (dr_frame_get(to, c, (px >> s) + i, (py >> s) + j) != dr_clip3(0, (1 << d) - 1, v));
+                        i = i + 1;
+                    }
+                    j = j + 1;
+                }
+                c = c + 1;
+            }
+            turn = turn + 1;
+        }
+        depth = depth + 1;
+    }
+    assert_eq(bad, 0, "720 units some of whose weights are 1 and offsets 0");
+    return 0;
+}
+
+# Each fraction with the block at each distance from the right and the lower edge, 8 samples of luma to none and one
+# past it: what is read beside a block ends in the plane or the plane's edge is gathered (drawn's planes end at a page
+# that faults)
+fn test_corner(): i64 {
+    var e = 0;
+    var to = dr_frame_new(40, 36, 3, 1, 1, 8, 0, &e);
+    var units = 0;
+    var depth = 8;
+    while (depth < 11) {
+        var f0 = drawn(depth, 18 - depth, 0);
+        var f1 = drawn(depth, 18 - depth, 0);
+        dr_frame_set_depths(to, depth, 18 - depth);
+        var w = 4;
+        while (w < 13) {
+            var y = 0;
+            while (y < 37) {
+                var x = 0;
+                while (x < 37) {
+                    var v = x | (y << 16);
+                    h265_mc_unit(T_Work, to, 32 - w, 20, w, 8, f0, 0, v, 0, 0, 0);
+                    h265_mc_unit(T_Work, to, 32 - w, 20, w, 8, f0, f1, v | (v << 32), 0, 0, 0);
+                    units = units + 2;
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            w = w + 4;
+        }
+        depth = depth + 1;
+    }
+    assert_eq(units, 24642, "each fraction at each distance from the picture's corner");
+    return 0;
+}
+
 # ---- whole pictures ----
 fn state_seen(state): i64 {
     var c = 0;
@@ -241,6 +371,8 @@ fn main(): i64 {
     kat_unit(1046, 8, 10, 3, 0, 1, -4986536073806832106);
     kat_unit(1047, 8, 10, 3, 1, 0, -101937907833532017);
     kat_unit(1048, 8, 10, 3, 1, 1, 5521477037495053815);
+    test_plain_weights();
+    test_corner();
     assert_eq(states_init(), 1, "the decoder's records");
     assert_eq(moves_all(), 111, "the streams of P and B slices");
     var size = 0;

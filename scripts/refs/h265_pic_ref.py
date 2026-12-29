@@ -805,7 +805,7 @@ def kernels():
         seed += 1
         r, x, top = Draw(seed), 7, (1 << depth) - 1
         for turn in range(200):
-            w, h, kind = 4 + r(13), 4 + r(13), 1 + r(2)
+            w, h, kind = 4 * (1 + r(16)), 4 + r(13), 1 + r(2)
             noise = (1, 3, 12, 1 << depth)[r(4)]
             q = [field(r, depth, noise, w + 2) for _ in range(h + 2)]   # with a sample more all round
             aux, most = r(32 if kind == 1 else 4), (1 << (depth - 5)) - 1

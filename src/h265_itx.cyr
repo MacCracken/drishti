@@ -49,32 +49,40 @@ enum H265ScalingFactor {
     H265SF_SIZE = 8160;
 }
 
-var H265_IT = 0;   # of the process, made once: transMatrix of (8-318), [ n ][ m ] for m to 15, i64: a row a coefficient
+var H265_IT = 0;   # of the process, made once, i64: of transMatrix (8-318) what the odd coefficients of a transform of
+# 16 and of 32 add to each output of its first half: [ m ][ i ] for coefficient 2 * i + 1, 8 by 8 and, behind them, 16
+# by 16
 
 # The rows are cosines: transMatrix[ m ][ n ] is that of ( 2 * m + 1 ) * n / 64 half turns, for which the standard has
 # 32 numbers, those of m = 0
 fn h265_itx_init(): i64 {
     if (H265_IT != 0) { return DR_OK; }
-    var t = dr_alloc_process(4096);
+    var t = dr_alloc_process((64 + 256) * 8);
     if (t == 0) { return DR_ERR_OOM; }
     var c[32];   # bytes: transMatrix[ 0 ][ 0..31 ]
     store64(&c, 0x555758595A5A5A40);
     store64(&c + 8, 0x4346494B4E505253);
     store64(&c + 16, 0x262B2E3236393D40);
     store64(&c + 24, 0x04090D1216191F24);
-    var n = 0;
-    while (n < 32) {
+    var to = t;
+    var size = 16;
+    while (size <= 32) {
         var m = 0;
-        while (m < 16) {
-            var i = (((2 * m) + 1) * n) & 127;
-            if (i > 64) { i = 128 - i; }
-            var v = 0;
-            if (i < 32) { v = load8(&c + i); }
-            if (i > 32) { v = 0 - load8(&c + 64 - i); }
-            store64(t + (((n * 16) + m) * 8), v);
+        while (m < (size / 2)) {
+            var n = 1;
+            while (n < size) {
+                var i = (((2 * m) + 1) * n * (32 / size)) & 127;
+                if (i > 64) { i = 128 - i; }
+                var v = 0;
+                if (i < 32) { v = load8(&c + i); }
+                if (i > 32) { v = 0 - load8(&c + 64 - i); }
+                store64(to, v);
+                to = to + 8;
+                n = n + 2;
+            }
             m = m + 1;
         }
-        n = n + 1;
+        size = size * 2;
     }
     H265_IT = t;
     return DR_OK;
@@ -191,54 +199,83 @@ fn h265_idct(x, step, log2, n, y): i64 {
     store64(y + 32, y3 - e);
     var o[128];   # bytes: 16 i64
     var l = 4;
+    var t = H265_IT;
     while (l <= log2) {   # from the outputs of half the size to those of 1 << l
-        var bytes = 4 << l;   # of half of them
-        var some = 0;
-        var j = 1;
-        while ((j << (log2 - l)) < n) {   # the odd ones by two
-            a = load64(x + ((step * j) << (log2 - l)));
-            b = 0;
-            if (((j + 2) << (log2 - l)) < n) { b = load64(x + ((step * (j + 2)) << (log2 - l))); }
-            if ((a | b) != 0) {
-                var row = H265_IT + ((j << (5 - l)) * 128);
-                var next = row + (256 << (5 - l));
-                var k = 0;
-                if (some == 0) {
-                    while (k < bytes) {
-                        store64(&o + k, (a * load64(row + k)) + (b * load64(next + k)));
-                        k = k + 8;
-                    }
-                } else {
-                    while (k < bytes) {
-                        store64(&o + k, load64(&o + k) + (a * load64(row + k)) + (b * load64(next + k)));
-                        k = k + 8;
-                    }
-                }
-                some = 1;
-            }
-            j = j + 4;
+        var row = 4 << l;                  # the bytes of half the outputs, and of a row of the table
+        var most = n >> (log2 - l);        # the odd coefficients go up to here,
+        if ((most << (log2 - l)) < n) { most = most + 1; }
+        most = most >> 1;                  # which are so many
+        var from = x + (step << (log2 - l));
+        var next = step << (log2 - l + 1);
+        var some = 0;                      # 1 once o has a sum
+        # four at a time, the last ones first, and the first four with what the even ones came to
+        var j = (most - 1) & (0 - 4);
+        while (j > 0) {
+            h265_idct_odd(from + (j * next), next, most - j, t + (j * 8), row, &o, some);
+            some = 1;
+            j = j - 4;
         }
-        var up = y;
-        var down = y + (2 * bytes) - 8;
-        var mid = y + bytes;
-        c = &o;
-        if (some == 0) {
-            while (up < mid) {
-                store64(down, load64(up));
-                up = up + 8;
-                down = down - 8;
-            }
-        }
-        while (up < mid) {
-            a = load64(up);
-            b = load64(c);
-            store64(up, a + b);
-            store64(down, a - b);
+        h265_idct_last(from, next, most, t, row, &o, some, y);
+        t = t + 512;
+        l = l + 1;
+    }
+    return DR_OK;
+}
+# What up to four odd coefficients at x, n of them there, add to the first half of the outputs: into o, or, with `some`,
+# onto it. t: the table's column of the first
+fn h265_idct_odd(x, next, n, t, row, o, some): i64 {
+    var a = load64(x);
+    var b = 0;
+    var c = 0;
+    var d = 0;
+    if (n > 1) { b = load64(x + next); }
+    if (n > 2) { c = load64(x + (2 * next)); }
+    if (n > 3) { d = load64(x + (3 * next)); }
+    var end = o + row;
+    while (o < end) {
+        var v = (a * load64(t)) + (b * load64(t + 8)) + (c * load64(t + 16)) + (d * load64(t + 24));
+        if (some != 0) { v = v + load64(o); }
+        store64(o, v);
+        t = t + row;
+        o = o + 8;
+    }
+    return DR_OK;
+}
+# The same for the first four, and both halves of the outputs, at y, out of the even ones' there
+fn h265_idct_last(x, next, n, t, row, o, some, y): i64 {
+    var up = y;
+    var down = y + (2 * row) - 8;
+    var v = 0;
+    var e = 0;
+    var end = y + row;
+    if (n == 0) {
+        while (up < end) {
+            store64(down, load64(up));
             up = up + 8;
             down = down - 8;
-            c = c + 8;
         }
-        l = l + 1;
+        return DR_OK;
+    }
+    var a = load64(x);
+    var b = 0;
+    var c = 0;
+    var d = 0;
+    if (n > 1) { b = load64(x + next); }
+    if (n > 2) { c = load64(x + (2 * next)); }
+    if (n > 3) { d = load64(x + (3 * next)); }
+    while (up < end) {
+        v = (a * load64(t)) + (b * load64(t + 8));
+        if (n > 2) { v = v + (c * load64(t + 16)) + (d * load64(t + 24)); }
+        if (some != 0) {
+            v = v + load64(o);
+            o = o + 8;
+        }
+        e = load64(up);
+        store64(up, e + v);
+        store64(down, e - v);
+        up = up + 8;
+        down = down - 8;
+        t = t + row;
     }
     return DR_OK;
 }
@@ -269,14 +306,16 @@ fn h265_clip4(v, low, top): i64 {
 }
 # (8-314) for a pair: each ( v + 64 ) >> 7, cut to 16 bits, with 32768 more, in lanes of 32 bits
 fn h265_itx_cut(v): i64 {
-    v = ((v + ((H265I_HALF + 64) * H265I_TWO)) >> 7) & (0x01FFFFFF * H265I_TWO);
-    v = v - (((H265I_HALF >> 7) - 32768) * H265I_TWO);
+    # H265I_HALF + 64; ( H265I_HALF >> 7 ) - 32768 is 0x7F8000. Written out: no product with H265I_TWO is folded
+    v = ((v + 0x4000004040000040) >> 7) & 0x01FFFFFF01FFFFFF;
+    v = v - 0x007F8000007F8000;
     if ((v & 0xFFFF0000FFFF0000) == 0) { return v; }
-    v = v + (((H265I_HALF >> 7) - 32768) * H265I_TWO);
-    var low = dr_clip3(0, 65535, (v & 0xFFFFFFFF) - ((H265I_HALF >> 7) - 32768));
-    return low | (dr_clip3(0, 65535, (v >> 32) - ((H265I_HALF >> 7) - 32768)) << 32);
+    v = v + 0x007F8000007F8000;
+    var low = dr_clip3(0, 65535, (v & 0xFFFFFFFF) - 0x7F8000);
+    return low | (dr_clip3(0, 65535, (v >> 32) - 0x7F8000) << 32);
 }
 # Four residual samples, each of 15 bits with 16384 more, added to the samples at p and cut to 0 .. top
+#inline
 fn h265_itx_put(p, r, top): i64 {
     var v = load64(p) + r;
     var z = v - (16384 * H265I_FOUR);
@@ -286,6 +325,12 @@ fn h265_itx_put(p, r, top): i64 {
     return store64(p, z);
 }
 
+# A level's word made a coefficient (8-309)
+fn h265_itx_scaled(w, factors, scale, round, shift): i64 {
+    var m = 16;
+    if (factors != 0) { m = load8(factors + (w & 65535)); }
+    return dr_clip3(0 - 32768, 32767, ((((w << 32) >>> 48) * m * scale) + round) >>> shift);
+}
 # The residual samples of a transform block added to the prediction that stands in the picture (8-325). at: its first
 # sample, 16 bits each, `stride` bytes from a row to the next. log2: its side's. depth: the component's bits. kind: an
 # H265Residual. levels: its n levels, 1 or more, as h265_residual leaves them. qp: qP of 8.6.2. factors: the block's
@@ -312,38 +357,52 @@ fn h265_residual_add(at, stride, log2, depth, kind, levels, n, qp, factors, work
     var cols = 0;   # the last column and row that have a coefficient
     var rows = 0;
     var from = levels;
+    if (kind == H265R_SKIP) {
+        while (levels < end) {
+            var k = load32(levels);
+            var u = h265_itx_scaled(k, factors, scale, round, shift);
+            k = k & 65535;
+            var s = at + ((k >> log2) * stride) + ((k & mask) * 2);
+            store16(s, dr_clip3(0, top, load16(s) + (((u << (5 + log2)) + half) >>> out)));   # (8-298), (8-299)
+            levels = levels + 4;
+        }
+        return DR_OK;
+    }
+    scale = scale * 16;
     while (levels < end) {
         var w = load32(levels);
-        var place = w & 65535;
-        var m = 16;
-        if (factors != 0) { m = load8(factors + place); }
-        var v = dr_clip3(0 - 32768, 32767, ((((w << 32) >>> 48) * m * scale) + round) >>> shift);   # (8-309)
-        if (kind == H265R_SKIP) {
-            var s = at + ((place >> log2) * stride) + ((place & mask) * 2);
-            store16(s, dr_clip3(0, top, load16(s) + (((v << (5 + log2)) + half) >>> out)));   # (8-298), (8-299)
-        } else {
-            var col = place & mask;
-            var pair = d + ((place >> log2) * 128) + ((col >> 1) * 8);
-            store64(pair, load64(pair) + (v << ((col & 1) * 32)));
-            if (col > cols) { cols = col; }
-            if ((place >> log2) > rows) { rows = place >> log2; }
-        }
+        var v = 0;
+        var row = (w & 65535) >> log2;
+        var col = w & mask;
+        if (factors == 0) {
+            v = ((((w << 32) >>> 48) * scale) + round) >>> shift;   # (8-309)
+            if (((v + 32768) & (0 - 65536)) != 0) { v = dr_clip3(0 - 32768, 32767, v); }
+        } else { v = h265_itx_scaled(w, factors, scale >> 4, round, shift); }
+        if (col > cols) { cols = col; }
+        if (row > rows) { rows = row; }
+        row = d + (row * 128) + ((col >> 1) * 8);
+        if ((col & 1) != 0) { v = v << 32; }
+        store64(row, load64(row) + v);
         levels = levels + 4;
     }
-    if (kind == H265R_SKIP) { return DR_OK; }
     var x = 0;
     var y = 0;
     var size = 1 << log2;
+    var over = (65535 - top) * H265I_FOUR;
     # a sample and its residual with 16384 more, which h265_itx_put cuts
     if ((cols == 0) && (rows == 0) && (kind == H265R_DCT)) {   # g is one value, and so is r
         var all = ((((((load64(d) << 6) + 64) >>> 7) << 6) + half) >>> out) + 16384;
         store64(d, 0);
         all = all * H265I_FOUR;
         while (y < size) {
-            x = 0;
-            while (x < (size * 2)) {
-                h265_itx_put(at + x, all, top);
-                x = x + 8;
+            var p = at;
+            var u = 0;
+            var stop = at + (size * 2);
+            while (p < stop) {
+                u = load64(p) + all;
+                if (((u - (16384 * H265I_FOUR)) & over) == 0) { store64(p, u - (16384 * H265I_FOUR)); }
+                else { store64(p, h265_clip4(u, 16384 * H265I_FOUR, top)); }
+                p = p + 8;
             }
             at = at + stride;
             y = y + 1;
@@ -379,38 +438,40 @@ fn h265_residual_add(at, stride, log2, depth, kind, levels, n, qp, factors, work
         store64(d + ((was >> log2) * 128) + (((was & mask) >> 1) * 8), 0);
         from = from + 4;
     }
-    var add = (H265I_HALF + half) * H265I_TWO;
-    var bias = ((H265I_HALF >> out) - 16384) * H265I_TWO;
-    var cut = (0xFFFFFFFF >> out) * H265I_TWO;
+    # step 3, (8-299) and (8-325). Each number with 16384 << out more is one of 15 bits in front of the `out` that go,
+    # or its residual is far more than a sample can be
+    var add = (half + (16384 << out)) * H265I_TWO;
+    var past = (0xFFFFFFFF - ((32768 << out) - 1)) * H265I_TWO;
     y = 0;
-    while (y < size) {   # step 3, (8-299) and (8-325)
+    while (y < size) {
         if (kind == H265R_DST) { h265_idst(g + (y * 128), 8, &line); }
         else { h265_idct(g + (y * 128), 8, log2, cols + 1, &line); }
-        x = 0;
-        while (x < size) {
-            var l = &line + (x * 8);
-            a = (((load64(l) + add) >> out) & cut) - bias;
-            b = (((load64(l + 8) + add) >> out) & cut) - bias;
-            var c = (((load64(l + 16) + add) >> out) & cut) - bias;
-            var e = (((load64(l + 24) + add) >> out) & cut) - bias;
-            var s2 = at + (x * 2);
-            if (((a | b | c | e) & 0xFFFF8000FFFF8000) == 0) {
-                a = a | (b << 16);
-                c = c | (e << 16);
+        var l = &line;
+        var s2 = at;
+        var last = at + (size * 2);
+        while (s2 < last) {
+            a = load64(l) + add;
+            b = load64(l + 8) + add;
+            var c = load64(l + 16) + add;
+            var e = load64(l + 24) + add;
+            if (((a | b | c | e) & past) == 0) {
+                a = ((a >> out) & (32767 * H265I_TWO)) | (((b >> out) & (32767 * H265I_TWO)) << 16);
+                c = ((c >> out) & (32767 * H265I_TWO)) | (((e >> out) & (32767 * H265I_TWO)) << 16);
                 h265_itx_put(s2, (a & 0xFFFFFFFF) | (c << 32), top);
                 h265_itx_put(s2 + stride, (a >> 32) | (c & 0xFFFFFFFF00000000), top);
-            } else {   # a residual that is far more than a sample can be
+            } else {
                 var i = 0;
-                while (i < 4) {
-                    a = ((load64(l + (i * 8)) + add) >> out) & cut;
-                    b = H265I_HALF >> out;
-                    c = s2 + (i * 2);
-                    store16(c, dr_clip3(0, top, load16(c) + (a & 0xFFFFFFFF) - b));
-                    store16(c + stride, dr_clip3(0, top, load16(c + stride) + (a >> 32) - b));
-                    i = i + 1;
+                while (i < 8) {
+                    a = load64(l + (i * 4)) + ((H265I_HALF + half) * H265I_TWO);
+                    c = s2 + i;
+                    store16(c, dr_clip3(0, top, load16(c) + ((a & 0xFFFFFFFF) >> out) - (H265I_HALF >> out)));
+                    store16(c + stride,
+                      dr_clip3(0, top, load16(c + stride) + (a >> (32 + out)) - (H265I_HALF >> out)));
+                    i = i + 2;
                 }
             }
-            x = x + 4;
+            l = l + 32;
+            s2 = s2 + 8;
         }
         at = at + (2 * stride);
         y = y + 2;

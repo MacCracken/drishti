@@ -3,8 +3,8 @@
 # rounding, average or explicit weights. 4:2:0, 8 to 10 bits.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_alloc_keep), src/frame.cyr
-# (DrFrame, dr_frame_edge, dr_clip3) and src/h265_slice.cyr (the weights' layout in H265Sh). Every symbol carries the
-# h265_ prefix (h265_mc_*).
+# (DrFrame, dr_frame_edge, dr_clip3), src/h265_slice.cyr (the weights' layout in H265Sh) and src/h265_itx.cyr
+# (H265I_TWO, H265I_FOUR, h265_clip4). Every symbol carries the h265_ prefix (h265_mc_*).
 #
 # HOW A PREDICTED SAMPLE IS KEPT. The standard's predSamplesLX have 14 bits and a sign, and more than that where a
 # picture is made for it: with v the sum of a filter's taps over samples of 8 to 10 bits, cut to 14, v is -6138 ..
@@ -24,16 +24,16 @@
 enum H265McConst {
     H265MC_BIAS  = 24576;
     H265MC_LANES = 0x0000FFFF0000FFFF;   # the even lanes of a word, as two of 32 bits
-    H265MC_TWO   = 0x0000000100000001;   # 1 in each lane of 32, of 16
-    H265MC_FOUR  = 0x0001000100010001;
     # the working memory: samples of 16 bits
     H265MC_EDGE  = 0;        # 76 columns by 71 rows gathered around a block: 64, 8 taps and what is read beside them
     H265MC_EDGE_ROW = 152;   # bytes a row of it
-    H265MC_MID   = 10800;    # the rows the second filter takes: 64 columns by 71
-    H265MC_ROW   = 128;      # bytes a row of these three
-    H265MC_P0    = 19888;    # predSamplesL0, predSamplesL1: 64 by 64
-    H265MC_P1    = 28080;
-    H265MC_SIZE  = 36272;
+    H265MC_MID   = 10800;    # the rows the second filter takes, 64 columns by 71, in words of two lanes of 32 bits: the
+    # even samples of four, and H265MC_ROW further the odd ones
+    H265MC_MID_ROW = 256;
+    H265MC_P0    = 28976;    # predSamplesL0, predSamplesL1: 64 by 64
+    H265MC_P1    = 37168;
+    H265MC_ROW   = 128;      # bytes a row of these two
+    H265MC_SIZE  = 45360;
 }
 
 # The working memory, kept; 0 out of memory
@@ -60,37 +60,57 @@ fn h265_mc_taps4(f): i64 {
 # Only a whole sum must be in its lane: a lane that borrows on the way gives back.
 
 # along the rows, 8 bits
-fn h265_mc_rows8(s, ss, t, w, h, f): i64 {
+fn h265_mc_rows8(s, ss, t, w, h, f, apart): i64 {
     w = w * 2;
+    var step = H265MC_ROW;
+    if (apart != 0) { step = H265MC_MID_ROW; }
     while (h > 0) {
         var p = s;
-        var end = s + w;
         var o = t;
+        var v = 0;
+        var end = s + w;
         if (f == 2) {
             while (p < end) {
-                store64(o, (H265MC_BIAS * H265MC_FOUR) + ((load64(p) + load64(p + 2)) * 40)
-                  - ((load64(p - 2) + load64(p + 4)) * 11) + ((load64(p - 4) + load64(p + 6)) << 2) - load64(p - 6)
-                  - load64(p + 8));
+                v = (H265MC_BIAS * H265I_FOUR) + ((load64(p) + load64(p + 2)) * 40)
+                + ((load64(p - 4) + load64(p + 6)) << 2)
+                - (((load64(p - 2) + load64(p + 4)) * 11) + load64(p - 6) + load64(p + 8));
+                if (apart == 0) { store64(o, v); }
+                else {
+                    store64(o, v & H265MC_LANES);
+                    store64(o + H265MC_ROW, (v >> 16) & H265MC_LANES);
+                }
                 p = p + 8;
                 o = o + 8;
             }
         }
         if (f == 1) {
             while (p < end) {
-                store64(o, (H265MC_BIAS * H265MC_FOUR) + (load64(p) * 58) + (load64(p + 2) * 17)
-                  - (load64(p - 2) * 10) - (load64(p + 4) * 5) + (load64(p - 4) << 2) + load64(p + 6) - load64(p - 6));
+                v = (H265MC_BIAS * H265I_FOUR) + (load64(p) * 58) + (load64(p + 2) * 17) + (load64(p - 4) << 2)
+                + load64(p + 6)
+                - ((load64(p - 2) * 10) + (load64(p + 4) * 5) + load64(p - 6));
+                if (apart == 0) { store64(o, v); }
+                else {
+                    store64(o, v & H265MC_LANES);
+                    store64(o + H265MC_ROW, (v >> 16) & H265MC_LANES);
+                }
                 p = p + 8;
                 o = o + 8;
             }
         }
         while (p < end) {
-            store64(o, (H265MC_BIAS * H265MC_FOUR) + (load64(p + 2) * 58) + (load64(p) * 17) - (load64(p + 4) * 10)
-              - (load64(p - 2) * 5) + (load64(p + 6) << 2) + load64(p - 4) - load64(p + 8));
+            v = (H265MC_BIAS * H265I_FOUR) + (load64(p + 2) * 58) + (load64(p) * 17) + (load64(p + 6) << 2)
+            + load64(p - 4)
+            - ((load64(p + 4) * 10) + (load64(p - 2) * 5) + load64(p + 8));
+            if (apart == 0) { store64(o, v); }
+            else {
+                store64(o, v & H265MC_LANES);
+                store64(o + H265MC_ROW, (v >> 16) & H265MC_LANES);
+            }
             p = p + 8;
             o = o + 8;
         }
         s = s + ss;
-        t = t + H265MC_ROW;
+        t = t + step;
         h = h - 1;
     }
     return DR_OK;
@@ -119,14 +139,14 @@ fn h265_mc_cols8(s, ss, t, w, h, f): i64 {
             p = p + ss;
             var v7 = load64(p);
             if (f == 2) {
-                store64(o, (H265MC_BIAS * H265MC_FOUR) + ((v3 + v4) * 40) - ((v2 + v5) * 11) + ((v1 + v6) << 2) - v0
+                store64(o, (H265MC_BIAS * H265I_FOUR) + ((v3 + v4) * 40) - ((v2 + v5) * 11) + ((v1 + v6) << 2) - v0
                   - v7);
             } else {
                 if (f == 1) {
-                    store64(o, (H265MC_BIAS * H265MC_FOUR) + (v3 * 58) + (v4 * 17) - (v2 * 10) - (v5 * 5) + (v1 << 2)
+                    store64(o, (H265MC_BIAS * H265I_FOUR) + (v3 * 58) + (v4 * 17) - (v2 * 10) - (v5 * 5) + (v1 << 2)
                       + v6 - v0);
                 } else {
-                    store64(o, (H265MC_BIAS * H265MC_FOUR) + (v4 * 58) + (v3 * 17) - (v5 * 10) - (v2 * 5) + (v6 << 2)
+                    store64(o, (H265MC_BIAS * H265I_FOUR) + (v4 * 58) + (v3 * 17) - (v5 * 10) - (v2 * 5) + (v6 << 2)
                       + v1 - v7);
                 }
             }
@@ -146,9 +166,11 @@ fn h265_mc_cols8(s, ss, t, w, h, f): i64 {
     return DR_OK;
 }
 # along the rows, any depth: the odd lanes of a word are the even ones of the word a sample further
-fn h265_mc_rows(s, ss, t, w, h, f, add, shift): i64 {
-    add = add * H265MC_TWO;
-    var mask = 65535 * H265MC_TWO;
+fn h265_mc_rows(s, ss, t, w, h, f, add, shift, apart): i64 {
+    var step = H265MC_ROW;
+    if (apart != 0) { step = H265MC_MID_ROW; }
+    add = add * H265I_TWO;
+    var mask = 65535 * H265I_TWO;
     w = w * 2;
     while (h > 0) {
         var p = s;
@@ -178,20 +200,24 @@ fn h265_mc_rows(s, ss, t, w, h, f, add, shift): i64 {
                     odd = add + (v5 * 58) + (v4 * 17) - (v6 * 10) - (v3 * 5) + (v7 << 2) + v2 - v8;
                 }
             }
-            store64(o, ((even >> shift) & mask) | (((odd >> shift) & mask) << 16));
+            if (apart == 0) { store64(o, ((even >> shift) & mask) | (((odd >> shift) & mask) << 16)); }
+            else {
+                store64(o, (even >> shift) & mask);
+                store64(o + H265MC_ROW, (odd >> shift) & mask);
+            }
             p = p + 8;
             o = o + 8;
         }
         s = s + ss;
-        t = t + H265MC_ROW;
+        t = t + step;
         h = h - 1;
     }
     return DR_OK;
 }
 # down the columns, any depth
 fn h265_mc_cols(s, ss, t, w, h, f, add, shift): i64 {
-    add = add * H265MC_TWO;
-    var mask = 65535 * H265MC_TWO;
+    add = add * H265I_TWO;
+    var mask = 65535 * H265I_TWO;
     s = s - (3 * ss);
     while (w > 0) {
         # the even lanes, then the odd ones: a pass over the rows for each
@@ -247,99 +273,46 @@ fn h265_mc_cols(s, ss, t, w, h, f, add, shift): i64 {
     return DR_OK;
 }
 
-# down the columns of what the rows left in the working memory, the block's first row at s: two rows a turn, the even
-# lanes and then the odd ones
+# down the columns of what the rows left in the working memory, the block's first row at s: the even lanes and the odd
+# ones, which stand apart there
 fn h265_mc_cols2(s, t, w, h, f): i64 {
-    s = s - (3 * H265MC_ROW);
+    s = s - (3 * H265MC_MID_ROW);
     while (w > 0) {
-        var by = 0;
-        while (by < 32) {
-            var p = s;
-            var v0 = (load64(p) >> by) & H265MC_LANES;
-            var v1 = (load64(p + H265MC_ROW) >> by) & H265MC_LANES;
-            var v2 = (load64(p + (2 * H265MC_ROW)) >> by) & H265MC_LANES;
-            var v3 = (load64(p + (3 * H265MC_ROW)) >> by) & H265MC_LANES;
-            var v4 = (load64(p + (4 * H265MC_ROW)) >> by) & H265MC_LANES;
-            var v5 = (load64(p + (5 * H265MC_ROW)) >> by) & H265MC_LANES;
-            var v6 = (load64(p + (6 * H265MC_ROW)) >> by) & H265MC_LANES;
-            var v7 = 0;
-            var v8 = 0;
-            var a = 0;
-            var b = 0;
-            p = p + (7 * H265MC_ROW);
-            var o = t;
-            var end = t + (h * H265MC_ROW);
-            if (f == 2) {
-                while (o < end) {
-                    v7 = (load64(p) >> by) & H265MC_LANES;
-                    v8 = (load64(p + H265MC_ROW) >> by) & H265MC_LANES;
-                    a = ((v3 + v4) * 40) - ((v2 + v5) * 11) + ((v1 + v6) << 2) - v0 - v7;
-                    b = ((v4 + v5) * 40) - ((v3 + v6) * 11) + ((v2 + v7) << 2) - v1 - v8;
-                    if (by == 0) {
-                        store64(o, (a >> 6) & H265MC_LANES);
-                        store64(o + H265MC_ROW, (b >> 6) & H265MC_LANES);
-                    } else {
-                        store64(o, load64(o) | ((a << 10) & (0 - 1 - H265MC_LANES)));
-                        store64(o + H265MC_ROW, load64(o + H265MC_ROW) | ((b << 10) & (0 - 1 - H265MC_LANES)));
-                    }
-                    v0 = v2;
-                    v1 = v3;
-                    v2 = v4;
-                    v3 = v5;
-                    v4 = v6;
-                    v5 = v7;
-                    v6 = v8;
-                    p = p + (2 * H265MC_ROW);
-                    o = o + (2 * H265MC_ROW);
-                }
-            }
-            if (f == 1) {
-                while (o < end) {
-                    v7 = (load64(p) >> by) & H265MC_LANES;
-                    v8 = (load64(p + H265MC_ROW) >> by) & H265MC_LANES;
-                    a = (v3 * 58) + (v4 * 17) - (v2 * 10) - (v5 * 5) + (v1 << 2) + v6 - v0;
-                    b = (v4 * 58) + (v5 * 17) - (v3 * 10) - (v6 * 5) + (v2 << 2) + v7 - v1;
-                    if (by == 0) {
-                        store64(o, (a >> 6) & H265MC_LANES);
-                        store64(o + H265MC_ROW, (b >> 6) & H265MC_LANES);
-                    } else {
-                        store64(o, load64(o) | ((a << 10) & (0 - 1 - H265MC_LANES)));
-                        store64(o + H265MC_ROW, load64(o + H265MC_ROW) | ((b << 10) & (0 - 1 - H265MC_LANES)));
-                    }
-                    v0 = v2;
-                    v1 = v3;
-                    v2 = v4;
-                    v3 = v5;
-                    v4 = v6;
-                    v5 = v7;
-                    v6 = v8;
-                    p = p + (2 * H265MC_ROW);
-                    o = o + (2 * H265MC_ROW);
-                }
-            }
+        var p = s;
+        var o = t;
+        var a = 0;
+        var b = 0;
+        var end = t + (h * H265MC_ROW);
+        if (f == 2) {
             while (o < end) {
-                v7 = (load64(p) >> by) & H265MC_LANES;
-                v8 = (load64(p + H265MC_ROW) >> by) & H265MC_LANES;
-                a = (v4 * 58) + (v3 * 17) - (v5 * 10) - (v2 * 5) + (v6 << 2) + v1 - v7;
-                b = (v5 * 58) + (v4 * 17) - (v6 * 10) - (v3 * 5) + (v7 << 2) + v2 - v8;
-                if (by == 0) {
-                    store64(o, (a >> 6) & H265MC_LANES);
-                    store64(o + H265MC_ROW, (b >> 6) & H265MC_LANES);
-                } else {
-                    store64(o, load64(o) | ((a << 10) & (0 - 1 - H265MC_LANES)));
-                    store64(o + H265MC_ROW, load64(o + H265MC_ROW) | ((b << 10) & (0 - 1 - H265MC_LANES)));
-                }
-                v0 = v2;
-                v1 = v3;
-                v2 = v4;
-                v3 = v5;
-                v4 = v6;
-                v5 = v7;
-                v6 = v8;
-                p = p + (2 * H265MC_ROW);
-                o = o + (2 * H265MC_ROW);
+                a = ((load64(p + 768) + load64(p + 1024)) * 40) + ((load64(p + 256) + load64(p + 1536)) << 2)
+                - (((load64(p + 512) + load64(p + 1280)) * 11) + load64(p) + load64(p + 1792));
+                b = ((load64(p + 896) + load64(p + 1152)) * 40) + ((load64(p + 384) + load64(p + 1664)) << 2)
+                - (((load64(p + 640) + load64(p + 1408)) * 11) + load64(p + 128) + load64(p + 1920));
+                store64(o, ((a >> 6) & H265MC_LANES) | ((b << 10) & 0xFFFF0000FFFF0000));
+                p = p + H265MC_MID_ROW;
+                o = o + H265MC_ROW;
             }
-            by = by + 16;
+        }
+        if (f == 1) {
+            while (o < end) {
+                a = (load64(p + 768) * 58) + (load64(p + 1024) * 17) + (load64(p + 256) << 2) + load64(p + 1536)
+                - ((load64(p + 512) * 10) + (load64(p + 1280) * 5) + load64(p));
+                b = (load64(p + 896) * 58) + (load64(p + 1152) * 17) + (load64(p + 384) << 2) + load64(p + 1664)
+                - ((load64(p + 640) * 10) + (load64(p + 1408) * 5) + load64(p + 128));
+                store64(o, ((a >> 6) & H265MC_LANES) | ((b << 10) & 0xFFFF0000FFFF0000));
+                p = p + H265MC_MID_ROW;
+                o = o + H265MC_ROW;
+            }
+        }
+        while (o < end) {
+            a = (load64(p + 1024) * 58) + (load64(p + 768) * 17) + (load64(p + 1536) << 2) + load64(p + 256)
+            - ((load64(p + 1280) * 10) + (load64(p + 512) * 5) + load64(p + 1792));
+            b = (load64(p + 1152) * 58) + (load64(p + 896) * 17) + (load64(p + 1664) << 2) + load64(p + 384)
+            - ((load64(p + 1408) * 10) + (load64(p + 640) * 5) + load64(p + 1920));
+            store64(o, ((a >> 6) & H265MC_LANES) | ((b << 10) & 0xFFFF0000FFFF0000));
+            p = p + H265MC_MID_ROW;
+            o = o + H265MC_ROW;
         }
         s = s + 8;
         t = t + 8;
@@ -349,24 +322,32 @@ fn h265_mc_cols2(s, t, w, h, f): i64 {
 }
 
 # Chroma's, the same four ways, by their taps
-fn h265_mc_rows8_c(s, ss, t, w, h, taps): i64 {
+fn h265_mc_rows8_c(s, ss, t, w, h, taps, apart): i64 {
     var c0 = taps & 255;
     var c1 = (taps >> 8) & 255;
     var c2 = (taps >> 16) & 255;
     var c3 = taps >> 24;
+    var step = H265MC_ROW;
+    if (apart != 0) { step = H265MC_MID_ROW; }
     w = w * 2;
     while (h > 0) {
         var p = s;
-        var end = s + w;
         var o = t;
+        var v = 0;
+        var end = s + w;
         while (p < end) {
-            store64(o, (H265MC_BIAS * H265MC_FOUR) + (load64(p) * c1) + (load64(p + 2) * c2) - (load64(p - 2) * c0)
-              - (load64(p + 4) * c3));
+            v = (H265MC_BIAS * H265I_FOUR) + (load64(p) * c1) + (load64(p + 2) * c2)
+            - ((load64(p - 2) * c0) + (load64(p + 4) * c3));
+            if (apart == 0) { store64(o, v); }
+            else {
+                store64(o, v & H265MC_LANES);
+                store64(o + H265MC_ROW, (v >> 16) & H265MC_LANES);
+            }
             p = p + 8;
             o = o + 8;
         }
         s = s + ss;
-        t = t + H265MC_ROW;
+        t = t + step;
         h = h - 1;
     }
     return DR_OK;
@@ -388,7 +369,7 @@ fn h265_mc_cols8_c(s, ss, t, w, h, taps): i64 {
         while (o < end) {
             p = p + ss;
             var v3 = load64(p);
-            store64(o, (H265MC_BIAS * H265MC_FOUR) + (v1 * c1) + (v2 * c2) - (v0 * c0) - (v3 * c3));
+            store64(o, (H265MC_BIAS * H265I_FOUR) + (v1 * c1) + (v2 * c2) - (v0 * c0) - (v3 * c3));
             v0 = v1;
             v1 = v2;
             v2 = v3;
@@ -400,13 +381,15 @@ fn h265_mc_cols8_c(s, ss, t, w, h, taps): i64 {
     }
     return DR_OK;
 }
-fn h265_mc_rows_c(s, ss, t, w, h, taps, add, shift): i64 {
+fn h265_mc_rows_c(s, ss, t, w, h, taps, add, shift, apart): i64 {
+    var step = H265MC_ROW;
+    if (apart != 0) { step = H265MC_MID_ROW; }
     var c0 = taps & 255;
     var c1 = (taps >> 8) & 255;
     var c2 = (taps >> 16) & 255;
     var c3 = taps >> 24;
-    add = add * H265MC_TWO;
-    var mask = 65535 * H265MC_TWO;
+    add = add * H265I_TWO;
+    var mask = 65535 * H265I_TWO;
     w = w * 2;
     while (h > 0) {
         var p = s;
@@ -420,12 +403,16 @@ fn h265_mc_rows_c(s, ss, t, w, h, taps, add, shift): i64 {
             var v4 = load64(p + 6) & H265MC_LANES;
             var even = add + (v1 * c1) + (v2 * c2) - (v0 * c0) - (v3 * c3);
             var odd = add + (v2 * c1) + (v3 * c2) - (v1 * c0) - (v4 * c3);
-            store64(o, ((even >> shift) & mask) | (((odd >> shift) & mask) << 16));
+            if (apart == 0) { store64(o, ((even >> shift) & mask) | (((odd >> shift) & mask) << 16)); }
+            else {
+                store64(o, (even >> shift) & mask);
+                store64(o + H265MC_ROW, (odd >> shift) & mask);
+            }
             p = p + 8;
             o = o + 8;
         }
         s = s + ss;
-        t = t + H265MC_ROW;
+        t = t + step;
         h = h - 1;
     }
     return DR_OK;
@@ -435,8 +422,8 @@ fn h265_mc_cols_c(s, ss, t, w, h, taps, add, shift): i64 {
     var c1 = (taps >> 8) & 255;
     var c2 = (taps >> 16) & 255;
     var c3 = taps >> 24;
-    add = add * H265MC_TWO;
-    var mask = 65535 * H265MC_TWO;
+    add = add * H265I_TWO;
+    var mask = 65535 * H265I_TWO;
     s = s - ss;
     while (w > 0) {
         var p = s;
@@ -476,11 +463,78 @@ fn h265_mc_cols_c(s, ss, t, w, h, taps, add, shift): i64 {
     return DR_OK;
 }
 
+# down the columns of what h265_mc_rows8_c or h265_mc_rows_c left apart in the working memory
+fn h265_mc_cols2_c(s, t, w, h, taps): i64 {
+    var c0 = taps & 255;
+    var c1 = (taps >> 8) & 255;
+    var c2 = (taps >> 16) & 255;
+    var c3 = taps >> 24;
+    s = s - H265MC_MID_ROW;
+    while (w > 0) {
+        var p = s;
+        var o = t;
+        var a = 0;
+        var b = 0;
+        var end = t + (h * H265MC_ROW);
+        while (o < end) {
+            a = (load64(p + 256) * c1) + (load64(p + 512) * c2) - ((load64(p) * c0) + (load64(p + 768) * c3));
+            b = (load64(p + 384) * c1) + (load64(p + 640) * c2) - ((load64(p + 128) * c0) + (load64(p + 896) * c3));
+            store64(o, ((a >> 6) & H265MC_LANES) | ((b << 10) & 0xFFFF0000FFFF0000));
+            p = p + H265MC_MID_ROW;
+            o = o + H265MC_ROW;
+        }
+        s = s + 8;
+        t = t + 8;
+        w = w - 4;
+    }
+    return DR_OK;
+}
+
+# w x h samples at s into the picture at t as they are; or, with `mean`, their mean with what stands there, rounded up:
+# what (8-262) comes to for two blocks without a filter
+fn h265_mc_whole(s, ss, t, ts, w, h, mean): i64 {
+    while (h > 0) {
+        var p = s;
+        var o = t;
+        var n = w;
+        if (mean != 0) {
+            while (n > 3) {
+                store64(o, ((load64(p) + load64(o) + H265I_FOUR) >> 1) & (2047 * H265I_FOUR));
+                p = p + 8;
+                o = o + 8;
+                n = n - 4;
+            }
+            if (n != 0) { store32(o, ((load32(p) + load32(o) + H265I_FOUR) >> 1) & (2047 * H265I_FOUR)); }
+        } else {
+            while (n > 15) {
+                store64(o, load64(p));
+                store64(o + 8, load64(p + 8));
+                store64(o + 16, load64(p + 16));
+                store64(o + 24, load64(p + 24));
+                p = p + 32;
+                o = o + 32;
+                n = n - 16;
+            }
+            while (n > 3) {
+                store64(o, load64(p));
+                p = p + 8;
+                o = o + 8;
+                n = n - 4;
+            }
+            if (n != 0) { store32(o, load32(p)); }
+        }
+        s = s + ss;
+        t = t + ts;
+        h = h - 1;
+    }
+    return DR_OK;
+}
+
 # 8.5.3.3.3: the w x h samples of component c predicted from frame f for a block at x, y of that component, moved by the
 # vector mx, my, in quarters of a luma sample or eighths of a chroma one, into t (H265MC_ROW bytes a row), biased.
 # work: h265_mc_new's. Or, where the vector has no fraction and `out` is not 0: the samples as they are, into the
-# picture at out (os bytes a row), and 1 is what it gives.
-fn h265_mc_block(work, f, c, x, y, w, h, mx, my, t, out, os): i64 {
+# picture at out (os bytes a row), or with `second` their mean with those that stand there, and 1 is what it gives.
+fn h265_mc_block(work, f, c, x, y, w, h, mx, my, t, out, os, second): i64 {
     var chroma = c > 0;
     var bits = 2 + chroma;
     x = x + (mx >>> bits);
@@ -491,36 +545,38 @@ fn h265_mc_block(work, f, c, x, y, w, h, mx, my, t, out, os): i64 {
     var s = dr_frame_plane_ptr(f, c);
     var pw = dr_frame_plane_width(f, c);
     var ph = dr_frame_plane_height(f, c);
-    if ((x >= 3) && (y >= 3) && ((x + w + 6) <= pw) && ((y + h + 4) <= ph)) {
+    var whole = (mx | my) == 0;
+    # what is read beside the block: to the left and above, to the right (whole words) and below
+    var left = 0;
+    var right = 3;
+    var above = 0;
+    if (mx != 0) {
+        left = 3;
+        right = 6;
+    }
+    if (my != 0) { above = 3; }
+    if ((whole != 0) && (out != 0)) { right = 0; }
+    var below = above + (above > 0);
+    if ((x >= left) && (y >= above) && ((x + w + right) <= pw) && ((y + h + below) <= ph)) {
         s = s + (y * ss) + (x * 2);
     } else {
-        s = dr_frame_edge(s, ss, pw, ph, x - 3, y - 3, w + 12, h + 7, work + H265MC_EDGE, H265MC_EDGE_ROW);
-        s = s + (3 * H265MC_EDGE_ROW) + 6;
+        s = dr_frame_edge(s, ss, pw, ph, x - left, y - above, left + w + right, above + h + below, work + H265MC_EDGE,
+          H265MC_EDGE_ROW);
+        s = s + (above * H265MC_EDGE_ROW) + (left * 2);
         ss = H265MC_EDGE_ROW;
     }
     var depth = dr_frame_plane_depth(f, c);
     var cut = depth - 8;   # shift1
-    if (((mx | my) == 0) && (out != 0)) {
-        w = w * 2;
-        while (h > 0) {
-            var k = 0;
-            while ((k + 8) <= w) {
-                store64(out + k, load64(s + k));
-                k = k + 8;
-            }
-            if (k < w) { store32(out + k, load32(s + k)); }
-            s = s + ss;
-            out = out + os;
-            h = h - 1;
-        }
+    if ((whole != 0) && (out != 0)) {
+        h265_mc_whole(s, ss, out, os, w, h, second);
         return 1;
     }
-    if ((mx | my) == 0) {
+    if (whole != 0) {
         var up = 14 - depth;   # shift3
         while (h > 0) {
             var i = 0;
             while (i < (w * 2)) {
-                store64(t + i, (load64(s + i) << up) + (H265MC_BIAS * H265MC_FOUR));
+                store64(t + i, (load64(s + i) << up) + (H265MC_BIAS * H265I_FOUR));
                 i = i + 8;
             }
             s = s + ss;
@@ -537,81 +593,85 @@ fn h265_mc_block(work, f, c, x, y, w, h, mx, my, t, out, os): i64 {
             return h265_mc_cols_c(s, ss, t, w, h, h265_mc_taps4(my), add, cut);
         }
         if (my != 0) {   # the rows first, into mid: one above the block and two below as well
-            if (cut == 0) { h265_mc_rows8_c(s - ss, ss, mid, w, h + 3, h265_mc_taps4(mx)); } else {
-                h265_mc_rows_c(s - ss, ss, mid, w, h + 3, h265_mc_taps4(mx), add, cut);
+            if (cut == 0) { h265_mc_rows8_c(s - ss, ss, mid, w, h + 3, h265_mc_taps4(mx), 1); } else {
+                h265_mc_rows_c(s - ss, ss, mid, w, h + 3, h265_mc_taps4(mx), add, cut, 1);
             }
-            return h265_mc_cols_c(mid + H265MC_ROW, H265MC_ROW, t, w, h, h265_mc_taps4(my), 0, 6);
+            return h265_mc_cols2_c(mid + H265MC_MID_ROW, t, w, h, h265_mc_taps4(my));
         }
-        if (cut == 0) { return h265_mc_rows8_c(s, ss, t, w, h, h265_mc_taps4(mx)); }
-        return h265_mc_rows_c(s, ss, t, w, h, h265_mc_taps4(mx), add, cut);
+        if (cut == 0) { return h265_mc_rows8_c(s, ss, t, w, h, h265_mc_taps4(mx), 0); }
+        return h265_mc_rows_c(s, ss, t, w, h, h265_mc_taps4(mx), add, cut, 0);
     }
     if (mx == 0) {
         if (cut == 0) { return h265_mc_cols8(s, ss, t, w, h, my); }
         return h265_mc_cols(s, ss, t, w, h, my, add, cut);
     }
     if (my != 0) {   # three above it and four below
-        if (cut == 0) { h265_mc_rows8(s - (3 * ss), ss, mid, w, h + 7, mx); } else {
-            h265_mc_rows(s - (3 * ss), ss, mid, w, h + 7, mx, add, cut);
+        if (cut == 0) { h265_mc_rows8(s - (3 * ss), ss, mid, w, h + 7, mx, 1); } else {
+            h265_mc_rows(s - (3 * ss), ss, mid, w, h + 7, mx, add, cut, 1);
         }
-        return h265_mc_cols2(mid + (3 * H265MC_ROW), t, w, h, my);
+        return h265_mc_cols2(mid + (3 * H265MC_MID_ROW), t, w, h, my);
     }
-    if (cut == 0) { return h265_mc_rows8(s, ss, t, w, h, mx); }
-    return h265_mc_rows(s, ss, t, w, h, mx, add, cut);
+    if (cut == 0) { return h265_mc_rows8(s, ss, t, w, h, mx, 0); }
+    return h265_mc_rows(s, ss, t, w, h, mx, add, cut, 0);
 }
 
-# 8.5.3.3.4.2: the prediction samples of one block, q the other's or 0, rounded, cut to `depth` bits, and into the
-# picture at t (ts bytes a row). Of two the half of their sum is taken first, which rounds to the same.
-fn h265_mc_put(p, q, t, ts, w, h, depth): i64 {
+# 8.5.3.3.4.2: the prediction samples of one block at p, or, with `both`, of it and of the one H265MC_P1 - H265MC_P0
+# behind it, rounded, cut to `depth` bits, and into the picture at t (ts bytes a row). Of two the half of their sum is
+# taken first, which rounds to the same. Of a rounded sum less the bias, 14 bits and no sign are a sample that needs no
+# cut: that is asked of four at once, and a lane below 0, which takes from the next one, says so itself.
+fn h265_mc_put(p, both, t, ts, w, h, depth): i64 {
+    var v = 0;
+    var u = 0;
+    var a = 0;
+    var o = 0;
+    var n = 0;
     var shift = 14 - depth;
-    var bias = H265MC_BIAS >> shift;
-    var top = (1 << depth) - 1;
-    var low = (32768 - bias) * H265MC_FOUR;
-    var round = (1 << (shift - 1)) * H265MC_FOUR;
-    var mask = (65535 >> shift) * H265MC_FOUR;
-    var over = (65535 - top) * H265MC_FOUR;   # no bit of it is in four samples that need no cut
-    bias = bias * H265MC_FOUR;
-    var rest = w & 3;   # two samples behind the last whole word
-    w = (w - rest) * 2;
+    var add = ((1 << (shift - 1)) - H265MC_BIAS) * H265I_FOUR;
+    var mask = ((1 << depth) - 1) * H265I_FOUR;
     while (h > 0) {
-        var a = p;
-        var o = t;
-        var end = t + w;
-        var v = 0;
-        if (q != 0) {
-            var b = q;
-            var u = 0;
-            while (o < end) {
+        a = p;
+        o = t;
+        n = w;
+        if (both != 0) {
+            while (n > 3) {
                 v = load64(a);
-                u = load64(b);
-                v = ((((v & u) + (((v ^ u) >> 1) & (32767 * H265MC_FOUR)) + round) >> shift) & mask) - bias;
-                if ((v & over) != 0) { v = h265_clip4(v + bias, low, top); }
-                store64(o, v);
-                a = a + 8;
-                b = b + 8;
-                o = o + 8;
-            }
-            if (rest != 0) {
-                v = load32(a);
-                u = load32(b);
-                v = ((((v & u) + (((v ^ u) >> 1) & (32767 * H265MC_FOUR)) + round) >> shift) & mask);
-                store32(o, h265_clip4(v, low, top));
-            }
-            q = q + H265MC_ROW;
-        } else {
-            while (o < end) {
-                v = (((load64(a) + round) >> shift) & mask) - bias;
-                if ((v & over) != 0) { v = h265_clip4(v + bias, low, top); }
-                store64(o, v);
+                u = load64(a + 8192);
+                v = (v & u) + (((v ^ u) >> 1) & 0x7FFF7FFF7FFF7FFF) + add;
+                if ((v & 0xC000C000C000C000) == 0) { store64(o, (v >> shift) & mask); }
+                else { store64(o, h265_mc_cut(v - add, shift)); }
                 a = a + 8;
                 o = o + 8;
+                n = n - 4;
             }
-            if (rest != 0) { store32(o, h265_clip4(((load32(a) + round) >> shift) & mask, low, top)); }
+        }
+        while (n > 3) {
+            v = load64(a) + add;
+            if ((v & 0xC000C000C000C000) == 0) { store64(o, (v >> shift) & mask); }
+            else { store64(o, h265_mc_cut(v - add, shift)); }
+            a = a + 8;
+            o = o + 8;
+            n = n - 4;
+        }
+        if (n != 0) {   # two samples
+            v = load64(a);
+            if (both != 0) {
+                u = load64(a + 8192);
+                v = (v & u) + (((v ^ u) >> 1) & 0x7FFF7FFF7FFF7FFF);
+            }
+            v = v + add;
+            if ((v & 0xC000C000) == 0) { store32(o, (v >> shift) & mask); }
+            else { store32(o, h265_mc_cut(v - add, shift)); }
         }
         p = p + H265MC_ROW;
         t = t + ts;
         h = h - 1;
     }
     return DR_OK;
+}
+# Four biased samples of 14 bits rounded by `shift` bits and cut to those that are left
+fn h265_mc_cut(v, shift): i64 {
+    return h265_clip4(((v + ((1 << (shift - 1)) * H265I_FOUR)) >> shift) & ((65535 >> shift) * H265I_FOUR),
+      (32768 - (H265MC_BIAS >> shift)) * H265I_FOUR, (1 << (14 - shift)) - 1);
 }
 
 # 8.5.3.3.4.3: the same by weights and offsets: w0, o0 for p, w1, o1 for q; denom: the denominators' logarithm. Both
@@ -628,10 +688,10 @@ fn h265_mc_weigh(p, q, t, ts, w, h, depth, denom, w0, o0, w1, o1): i64 {
         r = (((o0 + o1) << (depth - 8)) + 1) << shift;
         shift = shift + 1;
     }
-    var add = ((1 << 30) + r - (H265MC_BIAS * (w0 + w1))) * H265MC_TWO;
-    var bias = ((1 << 30) >> shift) * H265MC_TWO;
-    var mask = (0xFFFFFFFF >> shift) * H265MC_TWO;
-    var over = (0xFFFFFFFF - top) * H265MC_TWO;
+    var add = ((1 << 30) + r - (H265MC_BIAS * (w0 + w1))) * H265I_TWO;
+    var bias = ((1 << 30) >> shift) * H265I_TWO;
+    var mask = (0xFFFFFFFF >> shift) * H265I_TWO;
+    var over = (0xFFFFFFFF - top) * H265I_TWO;
     w = w * 2;
     while (h > 0) {
         var x = 0;
@@ -646,7 +706,7 @@ fn h265_mc_weigh(p, q, t, ts, w, h, depth, denom, w0, o0, w1, o1): i64 {
                 bias = bias & 0xFFFFFFFF;
                 v = dr_clip3(0, top, (even & 0xFFFFFFFF) - bias) | (dr_clip3(0, top, (even >> 32) - bias) << 32);
                 u = dr_clip3(0, top, (odd & 0xFFFFFFFF) - bias) | (dr_clip3(0, top, (odd >> 32) - bias) << 32);
-                bias = bias * H265MC_TWO;
+                bias = bias * H265I_TWO;
             }
             v = v | (u << 16);
             if ((x + 8) <= w) { store64(t + x, v); } else { store32(t + x, v); }
@@ -672,29 +732,43 @@ fn h265_mc_unit(work, f, x, y, w, h, f0, f1, v, sh, r0, r1): i64 {
     while (c < 3) {
         var ts = dr_frame_plane_stride(f, c) * 2;
         var t = dr_frame_plane_ptr(f, c) + (y * ts) + (x * 2);
-        var out = 0;   # one picture, and no weights: a whole vector's samples go straight there
-        if ((sh == 0) && ((f0 == 0) || (f1 == 0))) { out = t; }
+        # weights of 1 without offsets come to the same as none (8-262), (8-264): most of those an encoder sends
+        var plain = 1;
+        var denom = 0;
+        var a = 0;
+        var b = 0;
+        if (sh != 0) {
+            denom = load64(sh + H265SH_DENOM_Y + ((c > 0) * 8));
+            a = sh + H265SH_WEIGHTS + (r0 * 48) + (c * 16);
+            b = sh + H265SH_WEIGHTS + 768 + (r1 * 48) + (c * 16);
+            if ((f0 != 0) && ((load64(a) != (1 << denom)) || (load64(a + 8) != 0))) { plain = 0; }
+            if ((f1 != 0) && ((load64(b) != (1 << denom)) || (load64(b + 8) != 0))) { plain = 0; }
+        }
+        # without weights a whole vector's samples go straight there, and where both are whole the second's mean with
+        # them
+        var out = 0;
+        if (plain != 0) {
+            var part = 0x0003000300030003 + ((c > 0) * 0x0004000400040004);
+            if ((f0 == 0) || (f1 == 0) || ((v & part) == 0)) { out = t; }
+        }
         var p = 0;
         var q = 0;
         var done = 0;
         if (f0 != 0) {
             p = work + H265MC_P0;
-            done = h265_mc_block(work, f0, c, x, y, w, h, x0, y0, p, out, ts);
+            done = h265_mc_block(work, f0, c, x, y, w, h, x0, y0, p, out, ts, 0);
         }
         if (f1 != 0) {
             q = work + H265MC_P1;
-            done = h265_mc_block(work, f1, c, x, y, w, h, x1, y1, q, out, ts);
+            done = h265_mc_block(work, f1, c, x, y, w, h, x1, y1, q, out, ts, f0 != 0);
         }
         var depth = dr_frame_plane_depth(f, c);
-        if (sh == 0) {
+        if (plain != 0) {
             if (done != 1) {
-                if (p == 0) { h265_mc_put(q, 0, t, ts, w, h, depth); } else { h265_mc_put(p, q, t, ts, w, h, depth); }
+                if (p == 0) { p = q; }
+                h265_mc_put(p, (f0 != 0) && (f1 != 0), t, ts, w, h, depth);
             }
         } else {
-            var denom = load64(sh + H265SH_DENOM_Y);
-            if (c > 0) { denom = load64(sh + H265SH_DENOM_C); }
-            var a = sh + H265SH_WEIGHTS + (r0 * 48) + (c * 16);
-            var b = sh + H265SH_WEIGHTS + 768 + (r1 * 48) + (c * 16);
             if (p == 0) {
                 h265_mc_weigh(q, 0, t, ts, w, h, depth, denom, load64(b), load64(b + 8), 0, 0);
             } else {

@@ -344,6 +344,67 @@ fn h265_cabac_run(cb, c, row, n, at, m): i64 {
     return m;
 }
 
+# DecodeDecision for coeff_abs_level_greater1_flag of the n first levels of a sub-block, 1 to 8 (9.3.4.2.6): context
+# variable c + greater1Ctx, which is 1 at first, 0 behind a flag of 1, and else one more each time, up to 3. The k-th
+# flag at bit k.
+fn h265_cabac_greater1(cb, c, n): i64 {
+    var range = load64(cb + H265CB_RANGE);
+    var v = load64(cb + H265CB_VALUE);
+    var bits = load64(cb + H265CB_BITS);
+    var flags = 0;
+    var k = 0;
+    var at = 1;
+    c = cb + H265CB_CTX + c;
+    while (k < n) {
+        var p = c + at;
+        var bin = load8(p);
+        var e = load64(H265_CABAC_T + (bin << 3));
+        var lps = (e >> ((range >> 3) & 24)) & 255;
+        bin = bin & 1;
+        #ifdef H265_TRACE_BINS
+        var before = range;
+        #endif
+        range = range - lps;
+        var cut = range << bits;
+        if (v < cut) {
+            store8(p, e >> 32);
+            #ifdef H265_TRACE_BINS
+            dr_tr_word((1 << 28) | ((p - cb - H265CB_CTX) << 19) | (before << 10) | (range << 1) | bin);
+            #endif
+            if (range < 256) {
+                range = range << 1;
+                bits = bits - 1;
+            }
+        } else {
+            store8(p, e >> 40);
+            bin = 1 - bin;
+            #ifdef H265_TRACE_BINS
+            dr_tr_word((1 << 28) | ((p - cb - H265CB_CTX) << 19) | (before << 10) | (lps << 1) | bin);
+            #endif
+            v = v - cut;
+            p = load8(H265_CABAC_SHIFT + lps);
+            range = lps << p;
+            bits = bits - p;
+        }
+        if (bits < 16) {
+            store64(cb + H265CB_VALUE, v);
+            store64(cb + H265CB_BITS, bits);
+            h265_cabac_refill(cb);
+            v = load64(cb + H265CB_VALUE);
+            bits = load64(cb + H265CB_BITS);
+        }
+        if (bin != 0) {
+            flags = flags | (1 << k);
+            at = 0;
+        } elif ((at > 0) && (at < 3)) { at = at + 1; }
+        k = k + 1;
+    }
+    store64(cb + H265CB_RANGE, range);
+    store64(cb + H265CB_VALUE, v);
+    store64(cb + H265CB_BITS, bits);
+    return flags;
+}
+
 # DecodeBypass (9.3.4.3.4)
 fn h265_cabac_bypass(cb): i64 {
     var n = load64(cb + H265CB_BITS) - 1;
@@ -378,6 +439,25 @@ fn h265_cabac_bypass_n(cb, n): i64 {
     #endif
     if (left < 16) { h265_cabac_refill(cb); }
     return bins;
+}
+
+# The next 16 bins of DecodeBypass without reading them, and n of them read, 1 to 16: `next` is what the first gave
+fn h265_cabac_peek(cb): i64 {
+    return load64(cb + H265CB_VALUE) / (load64(cb + H265CB_RANGE) << (load64(cb + H265CB_BITS) - 16));
+}
+fn h265_cabac_take(cb, next, n): i64 {
+    var left = load64(cb + H265CB_BITS) - n;
+    next = next >> (16 - n);
+    store64(cb + H265CB_VALUE, load64(cb + H265CB_VALUE) - (next * (load64(cb + H265CB_RANGE) << left)));
+    store64(cb + H265CB_BITS, left);
+    #ifdef H265_TRACE_BINS
+    while (n > 0) {
+        n = n - 1;
+        dr_tr_word((3 << 28) | ((next >> n) & 1));
+    }
+    #endif
+    if (left < 16) { h265_cabac_refill(cb); }
+    return DR_OK;
 }
 
 # DecodeTerminate (9.3.4.3.5). After a 1 the engine is done: h265_cabac_finish.

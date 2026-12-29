@@ -1,9 +1,9 @@
 # @public — drishti H.265/HEVC deblocking filter (8.7.2; 0.10.2): a picture filtered in place once every one of its CTUs
 # is constructed: all its vertical edges, then all its horizontal ones.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (dr_clip3), src/h265_ps.cyr,
-# src/h265_slice.cyr (H265Act) and src/h265_recon.cyr (the grids it reads: bS, QpY, what is to be left alone, the
-# slices' settings). Every symbol carries the h265_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_OK), src/frame.cyr (dr_clip3),
+# src/h265_ps.cyr, src/h265_slice.cyr (H265Act), src/h265_itx.cyr (H265I_FOUR, h265_clip4) and src/h265_recon.cyr (the
+# grids it reads: bS, QpY, what is to be left alone, the slices' settings). Every symbol carries the h265_ prefix.
 #
 # WHAT IS FILTERED: the edges of transform and prediction blocks on the grid of 8x8 samples, luma's four samples at a
 # time, where bS is not 0; of chroma those where bS is 2, on the grid of 8x8 chroma samples. An edge changes no more
@@ -121,13 +121,14 @@ fn h265_db_luma(at, step, along, beta, tc, keep_p, keep_q, top): i64 {
 # is x + c + 32768.
 #inline
 fn h265_db_over(v): i64 { return v & (((v >> 15) & H265I_FOUR) * 32767); }
+#inline
 fn h265_db_left(v, c): i64 {
     v = h265_db_over(v);
-    return h265_db_over((2 * c) + (32768 * H265I_FOUR) - v);
+    return h265_db_over((2 * c) + 0x8000800080008000 - v);
 }
 # v, a sample of each line made anew, where it is no further than c from u, the old one
 #inline
-fn h265_db_within(v, u, c): i64 { return u + c - h265_db_left(v - u + c + (32768 * H265I_FOUR), c); }
+fn h265_db_within(v, u, c): i64 { return u + c - h265_db_left(v - u + c + 0x8000800080008000, c); }
 
 fn h265_db_luma4(at, step, beta, tc, keep_p, keep_q, top): i64 {
     var p1 = load64(at - (2 * step));
@@ -186,9 +187,9 @@ fn h265_db_luma4(at, step, beta, tc, keep_p, keep_q, top): i64 {
         }
     }
     # (8-395), 2048 more; m: the lines where it is less than 10 * tC either way
-    d = (((9 * (q0 - p0)) - (3 * (q1 - p1)) + (32776 * H265I_FOUR)) >> 4) & (4095 * H265I_FOUR);
+    d = (((9 * (q0 - p0)) - (3 * (q1 - p1)) + 0x8008800880088008) >> 4) & (4095 * H265I_FOUR);
     var ten = ((10 * tc) - 1) * H265I_FOUR;
-    var m = (d + ten + (30720 * H265I_FOUR)) & (ten + (34816 * H265I_FOUR) - d);
+    var m = (d + ten + (30720 * H265I_FOUR)) & (ten + 0x8800880088008800 - d);
     m = ((m >> 15) & H265I_FOUR) * 65535;
     if (m == 0) { return DR_OK; }
     d = c - h265_db_left(d + c + (30720 * H265I_FOUR), c);   # cut to -tC .. tC: a lane may be below 0
@@ -225,7 +226,7 @@ fn h265_db_chroma(at, step, along, tc, keep_p, keep_q, top): i64 {
         var a = load64(at - step);
         var b = load64(at);
         var c = tc * H265I_FOUR;
-        var v = ((b - a) << 2) + load64(at - (2 * step)) - load64(at + step) + (32772 * H265I_FOUR);   # (8-403)
+        var v = ((b - a) << 2) + load64(at - (2 * step)) - load64(at + step) + 0x8004800480048004;   # (8-403)
         v = c - h265_db_left(((v >> 3) & (8191 * H265I_FOUR)) + c + (28672 * H265I_FOUR), c);
         a = a + v;
         b = b - v;
@@ -250,8 +251,8 @@ fn h265_db_chroma(at, step, along, tc, keep_p, keep_q, top): i64 {
     return DR_OK;
 }
 
-# Four luma samples of an edge that is filtered, and the chroma over them. x, y: the luma sample q0,0. hor: 1 for a
-# horizontal edge. bs: its strength.
+# Eight luma samples of an edge between blocks of 8x8, and the chroma over them. x, y: the luma sample q0,0, on the
+# grid. hor: 1 for a horizontal edge. bs: the strengths of its two halves, a byte each, one of them not 0.
 fn h265_db_edge(rc, x, y, hor, bs): i64 {
     var w8 = load64(rc + H265RC_W8);
     var q = ((y >> 3) * w8) + (x >> 3);
@@ -266,16 +267,6 @@ fn h265_db_edge(rc, x, y, hor, bs): i64 {
     var ctb = load64(a + H265ACT_SPS + H265SPS_CTB);
     ctb = load64(rc + H265RC_CTBS) + ((((y >> ctb) * load64(a + H265ACT_W)) + (x >> ctb)) * 4);
     var tc_off = (load8(ctb + H265CTB_TC) - 6) * 2;
-    # what the thresholds go by, and those of the edge before, which mostly has the same
-    var key = (qp + 128) | (bs << 8) | (load8(ctb + H265CTB_TC) << 16) | (load8(ctb + H265CTB_BETA) << 24);
-    if (key != load64(rc + H265RC_DB_KEY)) {
-        store64(rc + H265RC_DB_KEY, key);
-        store64(rc + H265RC_DB_BETA,
-          h265_db_beta(dr_clip3(0, 51, qp + ((load8(ctb + H265CTB_BETA) - 6) * 2))));   # (8-348)
-        store64(rc + H265RC_DB_TC, h265_db_tc(dr_clip3(0, 53, qp + (2 * (bs - 1)) + tc_off)));   # (8-350)
-    }
-    var beta = load64(rc + H265RC_DB_BETA);
-    var tc = load64(rc + H265RC_DB_TC);
     var depth = load64(rc + H265RC_DEPTH);
     var step = 2;
     var along = load64(rc + H265RC_STRIDE);
@@ -284,11 +275,31 @@ fn h265_db_edge(rc, x, y, hor, bs): i64 {
         step = along;
         along = 2;
     }
-    if ((beta != 0) && (tc != 0)) {   # (where either is 0 nothing changes)
-        h265_db_luma(at, step, along, beta << (depth - 8), tc << (depth - 8), keep_p, keep_q, (1 << depth) - 1);
+    var key = 0;
+    var tc = 0;
+    var both = bs;
+    while (both != 0) {
+        var one = both & 255;
+        if (one != 0) {
+            # what the thresholds go by, the depth they are scaled to too, and those of the edge before, which mostly
+            # has the same
+            key = (qp + 128) | (one << 8) | (load16(ctb + H265CTB_BETA) << 16) | (depth << 32);
+            if (key != load64(rc + H265RC_DB_KEY)) {
+                store64(rc + H265RC_DB_KEY, key);
+                store64(rc + H265RC_DB_BETA,
+                  h265_db_beta(dr_clip3(0, 51, qp + ((load8(ctb + H265CTB_BETA) - 6) * 2))) << (depth - 8));   # (8-348)
+                store64(rc + H265RC_DB_TC,
+                  h265_db_tc(dr_clip3(0, 53, qp + (2 * (one - 1)) + tc_off)) << (depth - 8));   # (8-350)
+            }
+            tc = load64(rc + H265RC_DB_TC);
+            if ((tc != 0) && (load64(rc + H265RC_DB_BETA) != 0)) {   # (where either is 0 nothing changes)
+                h265_db_luma(at, step, along, load64(rc + H265RC_DB_BETA), tc, keep_p, keep_q, (1 << depth) - 1);
+            }
+        }
+        at = at + (4 * along);
+        both = both >> 8;
     }
-    if ((bs != 2) || (((x | y) & 7) != 0)) { return DR_OK; }
-    if (((hor == 0) && ((x & 15) != 0)) || ((hor != 0) && ((y & 15) != 0))) { return DR_OK; }
+    if (((bs & 255) != 2) || (((hor == 0) && ((x & 15) != 0)) || ((hor != 0) && ((y & 15) != 0)))) { return DR_OK; }
     depth = load64(rc + H265RC_DEPTH + 8);
     var c = 1;
     while (c < 3) {
@@ -313,32 +324,39 @@ fn h265_db_edge(rc, x, y, hor, bs): i64 {
 fn h265_deblock(rc): i64 {
     var w8 = load64(rc + H265RC_W8);
     var h8 = load64(rc + H265RC_H8);
-    var hor = 0;
-    while (hor < 2) {
-        var grid = load64(rc + H265RC_VER);
-        var cols = w8;
-        var rows = h8 * 2;
-        if (hor != 0) {
-            grid = load64(rc + H265RC_HOR);
-            cols = w8 * 2;
-            rows = h8;
-        }
-        var y = 0;
-        while (y < rows) {
-            var x = 0;
-            while (x < cols) {
-                if (((x + 8) <= cols) && (load64(grid + x) == 0)) {
-                    x = x + 8;
-                } else {
-                    var bs = load8(grid + x);
-                    if (bs != 0) { h265_db_edge(rc, x << (3 - hor), y << (2 + hor), hor, bs); }
-                    x = x + 1;
-                }
+    var ver = load64(rc + H265RC_VER);
+    var hor = load64(rc + H265RC_HOR);
+    var y = 0;
+    var x = 0;
+    var bs = 0;
+    while (y < h8) {
+        x = 0;
+        while (x < w8) {
+            if (((x + 8) <= w8) && ((load64(ver + x) | load64(ver + w8 + x)) == 0)) {
+                x = x + 8;
+            } else {
+                bs = load8(ver + x) | (load8(ver + w8 + x) << 8);
+                if (bs != 0) { h265_db_edge(rc, x << 3, y << 3, 0, bs); }
+                x = x + 1;
             }
-            grid = grid + cols;
-            y = y + 1;
         }
-        hor = hor + 1;
+        ver = ver + (2 * w8);
+        y = y + 1;
+    }
+    y = 0;
+    while (y < h8) {
+        x = 0;
+        while (x < w8) {
+            if (((x + 4) <= w8) && (load64(hor + (x * 2)) == 0)) {
+                x = x + 4;
+            } else {
+                bs = load16(hor + (x * 2));
+                if (bs != 0) { h265_db_edge(rc, x << 3, y << 3, 1, bs); }
+                x = x + 1;
+            }
+        }
+        hor = hor + (2 * w8);
+        y = y + 1;
     }
     return DR_OK;
 }

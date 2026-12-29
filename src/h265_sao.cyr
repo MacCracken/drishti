@@ -2,12 +2,13 @@
 # once the whole picture is deblocked.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr (dr_clip3),
-# src/h265_ps.cyr, src/h265_slice.cyr (H265Act), src/h265_cu.cyr (H265Sao, the slices' addresses) and
-# src/h265_recon.cyr. Every symbol carries the h265_ prefix.
+# src/h265_ps.cyr, src/h265_slice.cyr (H265Act), src/h265_cu.cyr (H265Sao, the slices' addresses), src/h265_itx.cyr
+# (H265I_FOUR, h265_clip4) and src/h265_recon.cyr. Every symbol carries the h265_ prefix.
 #
 # WHAT IS COMPARED WITH WHAT: a sample with its neighbours as the deblocking filter left them, whatever was done to
-# these. So a row of CTBs is kept as it was before it is changed, with the row of samples above it, which was changed
-# with the CTBs above, and the one below (H265RC_LINES). What no filter may change is put back from there.
+# these. So a row of CTBs one of which has an offset is kept as it was before it is changed, with the row of samples
+# above it, out of what was kept of the CTBs above, or of the picture where none of those was changed, and the one
+# below (H265RC_LINES). What no filter may change is put back from there.
 #
 # WHERE A NEIGHBOUR DOES NOT COUNT (edge offset: the sample is then left alone): outside the picture; in another tile,
 # loop_filter_across_tiles_enabled_flag 0; in another slice, where of the two slices the later one's
@@ -49,7 +50,8 @@ fn h265_sao_across(rc, rx, ry, dx, dy): i64 {
 # SaoOffsetVal[ 1..4 ] of the 8 bytes o (H265Sao): the i-th from 0 on
 fn h265_sao_offset(o, i): i64 { return (load8(o + H265SAO_OFFSET + i) ^ 128) - 128; }
 
-# SaoTypeIdx 1 for the w x h samples at `from`, as deblocked, into `to`
+# SaoTypeIdx 1 for the w x h samples at `from`, as deblocked, into `to`. w is a multiple of 4 here and in h265_sao_edge:
+# a picture is whole coding blocks of 8 luma samples or more (7.4.3.2.1), and words of four samples are written.
 fn h265_sao_band(from, to, step_from, step_to, w, h, o, depth): i64 {
     var band[256];   # bytes: 32 i64, what is added to a sample of each band (8-414), (8-415)
     var i = 0;
@@ -69,7 +71,7 @@ fn h265_sao_band(from, to, step_from, step_to, w, h, o, depth): i64 {
     var y = 0;
     while (y < h) {
         var x = 0;
-        while ((x + 8) <= w) {   # four at a time
+        while (x < w) {   # four at a time
             var v = load64(from + x);
             var u = v >> cut;
             v = v + load64(&band + (u & 248)) + (load64(&band + ((u >> 16) & 248)) << 16)
@@ -78,11 +80,6 @@ fn h265_sao_band(from, to, step_from, step_to, w, h, o, depth): i64 {
             store64(to + x, v);
             x = x + 8;
         }
-        while (x < w) {
-            var one = load16(from + x);
-            store16(to + x, dr_clip3(0, top, one + load64(&band + ((one >> cut) & 248))));
-            x = x + 2;
-        }
         from = from + step_from;
         to = to + step_to;
         y = y + 1;
@@ -90,6 +87,26 @@ fn h265_sao_band(from, to, step_from, step_to, w, h, o, depth): i64 {
     return DR_OK;
 }
 
+# What is added to two samples by their edgeIdx (8-411), 0 to 4 each: 64 i64, by the first's and 8 times the second's.
+# (SaoOffsetVal of edgeIdx 0, 1, 2, 3 and 4 before (8-412) is that of 1, 2, 0, 3 and 4.)
+fn h265_sao_pairs(o, pairs): i64 {
+    var one[40];   # bytes: 5 i64
+    store64(&one, h265_sao_offset(o, 0));
+    store64(&one + 8, h265_sao_offset(o, 1));
+    store64(&one + 16, 0);
+    store64(&one + 24, h265_sao_offset(o, 2));
+    store64(&one + 32, h265_sao_offset(o, 3));
+    var j = 0;
+    while (j < 40) {
+        var i = 0;
+        while (i < 40) {
+            store64(pairs + (j * 8) + i, load64(&one + i) + (load64(&one + j) << 16));
+            i = i + 8;
+        }
+        j = j + 8;
+    }
+    return DR_OK;
+}
 # SaoTypeIdx 2. may: 9 bytes, h265_sao_across of the CTBs around this one by rows, dx and dy from -1 to 1
 fn h265_sao_edge(from, to, step_from, step_to, w, h, o, depth, may): i64 {
     var class = load8(o + H265SAO_AUX);
@@ -99,15 +116,11 @@ fn h265_sao_edge(from, to, step_from, step_to, w, h, o, depth, may): i64 {
     if (class == 1) { dx = 0; }
     if (class == 3) { dx = 1; }
     var first = (dy * step_from) + (dx * 2);
-    # what is added by edgeIdx before (8-412): 0, 1, 3, 4
-    var c0 = h265_sao_offset(o, 0);
-    var c1 = h265_sao_offset(o, 1);
-    var c3 = h265_sao_offset(o, 2);
-    var c4 = h265_sao_offset(o, 3);
+    var pairs[512];   # bytes
+    h265_sao_pairs(o, &pairs);
     var top = (1 << depth) - 1;
     var over = (65535 - top) * H265I_FOUR;
-    var last = (w - 1) & (0 - 4);   # the last word's first sample, and its last sample's lane
-    var lane = ((w - 1) & 3) * 16;
+    var last = w - 4;   # the last word's first sample
     var y = 0;
     while (y < h) {
         var ya = may + 4;   # the rows of CTBs the two neighbours are in
@@ -130,37 +143,47 @@ fn h265_sao_edge(from, to, step_from, step_to, w, h, o, depth, may): i64 {
         }
         var x = 0;
         while (x < w) {
+            var p = from + (x * 2);
+            var v = 0;
+            var a = 0;
+            var b = 0;
+            var i = 0;
+            if ((x > 0) && (all != 0)) {   # the words between the first and the last, all of which may be changed
+                while (x < last) {
+                    v = load64(p);
+                    b = v + (32767 * H265I_FOUR);
+                    a = b - load64(p + first);
+                    b = b - load64(p - first);
+                    i = ((a >> 15) & H265I_FOUR) + (((a + H265I_FOUR) >> 15) & H265I_FOUR) + ((b >> 15) & H265I_FOUR)
+                    + (((b + H265I_FOUR) >> 15) & H265I_FOUR);
+                    if (i != (2 * H265I_FOUR)) {
+                        i = (i << 3) | (i >> 10);
+                        v = v + load64(&pairs + (i & 504)) + (load64(&pairs + ((i >> 32) & 504)) << 32);
+                        if ((v & over) != 0) { v = h265_clip4(v + (1024 * H265I_FOUR), 31744 * H265I_FOUR, top); }
+                        store64(to + (x * 2), v);
+                    }
+                    p = p + 8;
+                    x = x + 4;
+                }
+            }
             var m = all;
             if (x == 0) { m = (m & (0 - 65536)) | (one & 65535); }
-            if (x == last) {   # (and none behind it)
-                m = (m & ((65535 << lane) ^ (0 - 1))) | (end & (65535 << lane));
-                m = m & ((0 - 1) >> (48 - lane));
-            }
-            var at = from + (x * 2);
-            var v = load64(at);
-            var a = load64(at + first);
-            var b = load64(at - first);
+            if (x == last) { m = (m & 0x0000FFFFFFFFFFFF) | (end & (65535 << 48)); }
+            v = load64(p);
             # a neighbour that does not count may be memory that nobody wrote: without its bit 15 nothing goes from its
             # lane into the next
-            if (m != (0 - 1)) {
-                a = a & (32767 * H265I_FOUR);
-                b = b & (32767 * H265I_FOUR);
-            }
-            # (8-411): of two samples x and y, x - y + 32767 has its bit 15 where x is the greater
-            var i = (2 * H265I_FOUR) + (((v - a + (32767 * H265I_FOUR)) >> 15) & H265I_FOUR)
-            - (((a - v + (32767 * H265I_FOUR)) >> 15) & H265I_FOUR);
-            i = i + (((v - b + (32767 * H265I_FOUR)) >> 15) & H265I_FOUR)
-            - (((b - v + (32767 * H265I_FOUR)) >> 15) & H265I_FOUR);
+            b = v + (32767 * H265I_FOUR);
+            a = b - (load64(p + first) & (32767 * H265I_FOUR));
+            b = b - (load64(p - first) & (32767 * H265I_FOUR));
+            # (8-411): v - a + 32767 has its bit 15 where v is the greater, and one more has it where they are equal too
+            i = ((a >> 15) & H265I_FOUR) + (((a + H265I_FOUR) >> 15) & H265I_FOUR) + ((b >> 15) & H265I_FOUR)
+            + (((b + H265I_FOUR) >> 15) & H265I_FOUR);
             if ((m != 0) && (i != (2 * H265I_FOUR))) {
-                a = i & H265I_FOUR;                          # its bits: 1 and 3 have the lowest, 3 the next too, 4 the
-                # third
-                b = a & (i >> 1);
-                v = v + (b * c3) + ((a - b) * c1) + (((i >> 2) & H265I_FOUR) * c4)
-                + ((H265I_FOUR - ((i | (i >> 1) | (i >> 2)) & H265I_FOUR)) * c0);
+                i = (i << 3) | (i >> 10);
+                v = v + load64(&pairs + (i & 504)) + (load64(&pairs + ((i >> 32) & 504)) << 32);
                 if ((v & over) != 0) { v = h265_clip4(v + (1024 * H265I_FOUR), 31744 * H265I_FOUR, top); }
-                at = to + (x * 2);
-                if (m != (0 - 1)) { v = (v & m) | (load64(at) & (m ^ (0 - 1))); }
-                store64(at, v);
+                p = to + (x * 2);
+                store64(p, (v & m) | (load64(p) & (m ^ (0 - 1))));
             }
             x = x + 4;
         }
@@ -250,21 +273,34 @@ fn h265_sao(rc): i64 {
         var line = w * 2;
         var lines = load64(rc + H265RC_LINES);   # the row above; then this row of CTBs
         var from = load64(rc + H265RC_PLANE + (c * 8));
+        var o = load64(load64(rc + H265RC_SD) + H265SD_SAO) + (c * 8);
+        var kept = 0;   # 1 when the lines hold the row of CTBs above
         var ry = 0;
         while ((ry * n) < h) {
-            var rows = h - (ry * n);   # this row of CTBs', and one below where there is one
-            if (rows > (n + 1)) { rows = n + 1; }
-            if (ry > 0) { dr_copy(lines, lines + (n * line), line); }
-            var y = 0;
-            while (y < rows) {
-                dr_copy(lines + ((y + 1) * line), from + (((ry * n) + y) * step), line);
-                y = y + 1;
-            }
+            var any = 0;   # a row of CTBs none of which has an offset stays as it is, and need not be kept
             var rx = 0;
             while (rx < wc) {
-                h265_sao_ctb(rc, c, rx, ry, lines + line + ((rx * n) * 2), line);
+                any = any | load8(o + (rx * H265SAO_SIZE));
                 rx = rx + 1;
             }
+            o = o + (wc * H265SAO_SIZE);
+            if (any != 0) {
+                var rows = h - (ry * n);   # this row of CTBs', and one below where there is one
+                if (rows > (n + 1)) { rows = n + 1; }
+                if (kept != 0) { dr_copy(lines, lines + (n * line), line); }
+                elif (ry > 0) { dr_copy(lines, from + (((ry * n) - 1) * step), line); }
+                var y = 0;
+                while (y < rows) {
+                    dr_copy(lines + ((y + 1) * line), from + (((ry * n) + y) * step), line);
+                    y = y + 1;
+                }
+                rx = 0;
+                while (rx < wc) {
+                    h265_sao_ctb(rc, c, rx, ry, lines + line + ((rx * n) * 2), line);
+                    rx = rx + 1;
+                }
+            }
+            kept = any != 0;
             ry = ry + 1;
         }
         c = c + 1;
