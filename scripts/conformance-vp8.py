@@ -19,7 +19,8 @@ SECTIONS:
            happen in all of them, and how many rest on the port alone: no more and no less than when the figures were written down.
   damaged  the 14 streams of tests/vp8/seeds, each 60 times with bits turned and frames cut, lost or exchanged: the port says which
            frames are to be refused, and drishti refuses those and no other; what it decodes, put together again, is judged as in `random`.
-  large    the same of 12 streams whose pictures are up to 16,383 samples wide or high, two a case.
+  large    the same of 12 streams whose pictures are up to 16,383 samples wide or high, two a case; in some of them vectors add up until
+           16 bits do not hold them, and the section is red without.
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): each ends MATCHED, REGRESSED or SKIPPED, and one that could not be judged is
 REGRESSED.
@@ -71,8 +72,8 @@ CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'l
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 HURT = 60        # damaged streams a case
-THINGS = 651     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
-PORT = 2         # and how many of them rest on it alone: libvpx and ffmpeg are both known to read them otherwise
+THINGS = 637     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
+PORT = 1         # and how many of them rest on it alone: libvpx and ffmpeg are both known to read them otherwise
 TIMEOUT = 300    # seconds a program may take over one stream
 
 
@@ -126,7 +127,7 @@ def driven(prog, wd, stream, poison=False):
         open(os.path.join(build, 'vp8-poison'), 'w').close()
     r = subprocess.run([prog], cwd=wd, capture_output=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
     last = r.stdout.decode('latin-1').strip().splitlines()[-1:]
-    if r.returncode or not last or not last[0].startswith('SUMMARY'):
+    if r.returncode or not last or not last[0].startswith('SUMMARY used=%d ' % poison):   # (it says which memory it had)
         return None, 'the driver ended with exit %d: %s' % (r.returncode, last)
     with open(os.path.join(build, 'vp8-frames.txt')) as f:
         lines = f.read().splitlines()
@@ -211,11 +212,13 @@ def judged(wd, stream, alone, said, asked):
         f.write(stream)
     lines, sums, _ = said
     theirs = traced(wd, at)
+    if theirs is None:
+        return 'libvpx, it does not decode'
     if 'libvpx' in alone:   # (its pictures are others, and the bools the same)
-        lines, theirs = ([x for x in y or () if x.startswith('b ')] for y in (lines, theirs))
+        lines, theirs = ([x for x in y if x.startswith('b ')] for y in (lines, theirs))
     else:
         asked['libvpx'] += 1
-    bad = 'it does not decode' if theirs is None else first_difference(lines, theirs)
+    bad = first_difference(lines, theirs)
     if bad:
         return 'libvpx, %s' % bad
     if 'ffmpeg' not in alone:
@@ -272,11 +275,11 @@ def damaged_case(v, wd):
 
 def random_case(v, wd):
     tables, frames, asked = ref.Tables(), 0, {'libvpx': 0, 'ffmpeg': 0}
-    seen, nobody, sums_ = set(), 0, set()
+    seen, on_port, sums_ = set(), 0, set()
     for seed in v.seeds:
         stream, wrote, alone, saw = ref.drawn(seed, tables, v.kind == 'large')
         seen |= saw
-        nobody += len(alone) == 2
+        on_port += len(alone) == 2
         sums_.add(hashlib.sha256(stream).hexdigest())
         got, why = driven(PROG_BOOLS, wd, stream)
         if got is None:
@@ -289,8 +292,21 @@ def random_case(v, wd):
             return 'seed %d: %s' % (seed, bad)
         frames += sum(x.startswith('F ') for x in got[0])
     with open(os.path.join(WORK, 'had-' + v.name), 'w') as f:   # (for `variety`)
-        json.dump([sorted(map(repr, seen)), nobody, sorted(sums_)], f)
+        json.dump([sorted(map(repr, seen)), on_port, sorted(sums_)], f)
+    if not asked['libvpx']:   # (an excuse that leaves the port alone everywhere is too wide)
+        return 'libvpx judged none of them'
     return True, '%d frames of %d streams, judged by libvpx %d and by ffmpeg %d' % (frames, len(v.seeds), asked['libvpx'], asked['ffmpeg'])
+
+
+def wraps(cases):
+    """whether the large streams that were judged had what only they can have"""
+    for v in cases:
+        path = os.path.join(WORK, 'had-' + v.name)
+        if os.path.exists(path):
+            with open(path) as f:
+                if 'past 16 bits' in f.read():
+                    return True
+    return False
 
 
 def variety(cases):
@@ -364,13 +380,15 @@ def main():
           'random': draws, 'damaged': [Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [Seeds('large', k, LARGE) for k in range(CASES['large'])]}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
-    for v in draws:
+    for v in draws + of['large']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):
             os.remove(os.path.join(WORK, 'had-' + v.name))
     results = lib.run(jobs, int(os.environ.get('VP8_CONF_JOBS', str(os.cpu_count() or 4))))
     if 'random' in sections and re.search(only, 'random-all'):
         ran = [r for r in results if r[0] == 'random']
         results.append(('random', 'random-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else variety(draws))
+    if 'large' in sections and not only and any(r[0] == 'large' and r[2] == 'MATCHED' for r in results) and not wraps(of['large']):
+        results.append(('large', 'large-all', 'REGRESSED', 'no vector of theirs leaves 16 bits'))
     partial = 'sections ' + ','.join(sections) if set(sections) != set(CASES) else None
     if only:
         partial = 'VP8_CONF_ONLY=' + only + (', ' + partial if partial else '')

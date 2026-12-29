@@ -6,6 +6,30 @@
 
 ## Version
 
+**0.11.0** — cut 2026-12-29. **VP8 decodes: 62 of 62 streams to the MD5 of every picture**, and every one of their 36 million
+bools is the one libvpx reads. Bites, each committed as it landed: the decoder with what holds it to libvpx; the pages, the
+smoke test and the gate's own checks; and what planted faults and an independent review found. **The outcome holds.**
+- **How it is judged.** The 62 streams leave much out (the RFC has rules none of them needs), so a port of the RFC's decoder
+  (`scripts/refs/vp8_ref.py`, `vp8_pic_ref.py`) draws others: 2,000 small ones with 637 things between them, 12 of up to
+  16,383 samples a side, 840 damaged ones. The port makes every one's bools and pictures itself, and libvpx and ffmpeg judge
+  them too but where one is known to read something otherwise than the RFC's decoder (`docs/sources.md`): 1 of the 2,000 rests
+  on the port alone.
+- **What planted faults and three reviewers found.** No wrong picture of a stream the standard settles, and nothing unsafe in
+  1.1 x 10^10 checked accesses. A choice was wrong: where a segment's quantizer index leaves 0..127 the RFC's decoder and
+  ffmpeg cut it after the deltas, libvpx before, and libvpx's encoder writes such streams: they lost 16 dB. drishti does as
+  libvpx now, against the RFC's source. A damaged inter frame behind a reset stopped the decoder where the page has it passed
+  over; a frame whose unused token partitions are empty was refused; the memory was said to be four pictures, and is up to
+  five times that where sizes change. Of 4,424 planted faults 295 were seen by no suite, 20 of them faults of the cuts at the
+  ends of a range: `tests/vp8_recon.tcyr` holds those now, and `tests/vp8.tcyr` cuts every partition where the last byte that
+  counts is. The gate could pass without its run in used memory (the driver says now which it had) and let ffmpeg off for 173
+  of 219 streams it reads alike.
+- **Speed.** Neither measured nor worked on: that is 0.11.4's.
+- **Gates at the cut:** make test 100 suites, 136,781 assertions; fuzz 7,513 over sixteen harnesses; `make conformance-vp8`
+  186 / 0 / 0; `make conformance` 9311 / 0 / 0 / 0, `make conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`) and `make
+  conformance-h265` 1400 / 0 / 0, all three whole on a frozen copy from which the final code differs in VP8's own files and in
+  comments; VP8's five suites on aarch64 under qemu; build / programs / lint / fmt-check / vet / version-check / dist-check /
+  dup-check / tools-test exit 0.
+
 **0.10.7** — cut 2026-12-29. **H.265 closes: the P(-1) pass over the line** ([the report](../audit/2026-12-29-h265-p1-audit.md)).
 Bites, each committed as it landed: where a stream does not come whole; header and motion rules; speed; the gate, the suites and
 CI; the pages; and what the fresh review of all that found. **The outcome holds.**
@@ -2355,7 +2379,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h265_deblock.cyr` | `h265_` (`h265_db_*`, `h265_deblock`) | the deblocking filter of a whole picture (8.7.2; 0.10.2): luma's strong and weak filters, chroma's, over the borders of slices and tiles as they say |
 | `src/h265_sao.cyr` | `h265_` (`h265_sao*`) | the sample adaptive offset (8.7.3; 0.10.2), a row of CTBs at a time out of a copy of it: bands, and edges with the neighbours that do not count |
 | `src/h265_dec.cyr` | `h265_` (`h265_decoder_*`) | the streaming decoder (0.10.2): NAL units or a byte stream in, pictures out in output order, of all temporal sub-layers or the lower ones a caller asks for (0.10.4); what it refuses and why |
-| `src/vpx_bool.cyr` | `vbool_` | the boolean coder VP8 and VP9 share (RFC 6386 7.3, VP9 9.2), decoder and encoder; the decoder reads ahead 8 bytes (0.11.0), its end of buffer at VP9 9.2's BoolMaxBits; `VBOOL_TRACE` has every bool traced |
+| `src/vpx_bool.cyr` | `vbool_` | the boolean coder VP8 and VP9 share (RFC 6386 7.3, VP9 9.2), decoder and encoder; the decoder reads ahead up to 6 bytes (0.11.0), its end of buffer at VP9 9.2's BoolMaxBits; `VBOOL_TRACE` has every bool traced |
 | `src/vp8.cyr` | `vp8_` | the frame tag and a key frame's start (9.1): parsed, built, written |
 | `src/vp8_prob.cyr` | `vp8_` (`VP8P_*`, `VP8T_*`) | the RFC's tables (0.11.0), written by `scripts/refs/vp8_ref.py` out of its text, and the probabilities a stream carries from frame to frame |
 | `src/vp8_hdr.cyr` | `vp8_` (`Vp8State`) | the frame header (9.2 to 9.11, 19.2; 0.11.0): segments, the filter's deltas, quantizer indices, what is refreshed and copied, the probabilities; and what of it lasts |
@@ -2415,15 +2439,15 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   Since 0.9.7 `rate` holds 18 streams coded with a target (every QP to a second controller's, the same bytes at the same
   QPs without one, the target, the level's limits on bits by Annex C's times) and `matrix` 96 geometries, each with
   settings of its own. At 0.9.8: 1263 cases with the memory section whole.
-- `make build` — the smoke codes and decodes AV1 and H.264 through `dist/drishti.cyr`, decodes H.265 (0.10.7) and reads one
-  header each of VP8 and VP9, exit 0; a dropped `#inline` fails it (0.9.8)
+- `make build` — the smoke codes and decodes AV1 and H.264 through `dist/drishti.cyr`, decodes H.265 (0.10.7) and VP8
+  (0.11.0), and takes a number through the bool coder VP8 and VP9 share, exit 0; a dropped `#inline` fails it (0.9.8)
 - `make tools-test` (0.9.8) — the scripts that judge drishti, each given the faults it is there to catch
 - `make test` — per-suite counts are NOT duplicated here; the current totals live in the newest version entry above, which is refreshed every cut (run `make test` for the current
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,494 assertions** over thirteen harnesses (the container/VLC layer, the AV1 decode path, mutated
-  real streams of AV1, H.264 and H.265, AV1's header writers, both encoders, the H.264 / H.265 / VP8 / VP9 parsers,
+- `make fuzz` — **7,513 assertions** over sixteen harnesses (the container/VLC layer, the AV1 decode path, mutated
+  real streams of AV1, H.264, H.265 and VP8, AV1's header writers, both encoders, the H.264 / H.265 / VP8 / VP9 parsers,
   H.265's slice data and its streaming decoder), no crash/hang, all exits known codes. (The figures up to 0.10.1's 7,485
   counted a line of each harness's runner as well.)
 - `make bench` — bitreader/VLC numbers in CHANGELOG
@@ -2657,9 +2681,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.11.0, VP8 decodes** (roadmap § 0.11.x, agreed with the user 2026-12-29: eleven releases, both decoders before both
-> encoders). Its streams, standards and a probe of what they use are in the gitignored `build/vpx-vectors/`, `build/vpx-spec/`
-> and `build/vpx-plan/`. H.265 closed at 0.10.7 with its P(-1)
+> **NOW: 0.11.1, every VP9 header and every bool of its tiles** (roadmap § 0.11.x, agreed with the user 2026-12-29: eleven
+> releases, both decoders before both encoders). VP8 decodes since 0.11.0. The streams of both, their standards and a probe of
+> what they use are in the gitignored `build/vpx-vectors/`, `build/vpx-spec/` and `build/vpx-plan/`; libvpx is built and
+> traced by `scripts/refs/vpx_ref.py`, which has VP8's trace alone so far. H.265 closed at 0.10.7 with its P(-1)
 > pass; what the auditors and reviewers made, each finding with its probe and its verdict, is in the gitignored
 > `build/p1-0107/` (`audit/md`, `audit/work/<ID>`, `review/verdicts.md`, `review/work`). From 0.10.7: what the decoder does
 > where a stream is not whole is one set of rules, and to change one means to change its row

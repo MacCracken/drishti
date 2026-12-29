@@ -283,7 +283,7 @@ class Stream:
         self.t = tables
         self.w = self.h = 0
         self.saw = set()   # what has happened in the frames so far, for who chooses among streams
-        self.seg_before, self.version = 1, 0
+        self.seg_before, self.seg_ever, self.wrapped, self.version = 1, False, False, 0
 
     def key(self):
         t = self.t
@@ -380,9 +380,12 @@ class Stream:
         return -a if a and b.bool(p[1], 'mv_sign') else a
 
     def read_mv(self, b, best):   # its parts doubled, as the vectors are kept (18.1)
-        row = 2 * self.mv_part(b, self.mvp[:19])
-        col = 2 * self.mv_part(b, self.mvp[19:])
-        return s16(best[0] + row), s16(best[1] + col)
+        row = best[0] + 2 * self.mv_part(b, self.mvp[:19])
+        col = best[1] + 2 * self.mv_part(b, self.mvp[19:])
+        if (s16(row), s16(col)) != (row, col):
+            self.wrapped = True
+            self.saw.add('a vector past 16 bits')
+        return s16(row), s16(col)
 
     def near(self, m, above, left, corner):   # vp8_find_near_mvs, 16.3
         mvs, cnt, at = [(0, 0)] * 4, [0] * 4, 0
@@ -608,12 +611,15 @@ class Stream:
         self.sizes = [len(p.data) for p in parts if hasattr(p, 'data')]   # (of a stream that is drawn there are none yet)
         self.mbs = [[None] * self.cols for _ in range(self.rows)]
         self.above = [[0] * 9 for _ in range(self.cols)]
-        self.coded, self.skips = [], False
+        self.coded, self.skips, self.wrapped = [], False, False
         for y in range(self.rows):
             left = [0] * 9
             for x in range(self.cols):
                 m = self.macroblock(first, x, y, key)
                 self.residue(parts[y % self.parts], m, x, left, self.map[y][x])
+        if self.seg and not self.seg_map and any(   # (and it shows: by coefficients, or by the filter)
+                m.any and self.factors(m.seg) != self.factors(0) or self.level and self.seg_lf[m.seg] != self.seg_lf[0] for row in self.mbs for m in row):
+            self.saw.add(('a segment map stays', 'to a frame' if self.seg_before else 'over a frame without segments'))
         if self.saved:
             self.coef, self.mvp, self.ymode, self.uvmode = self.saved
         return [first] + parts
@@ -750,9 +756,12 @@ def said(s, key):
             out.add('ffmpeg')
         # the segment map stays until one is sent, or a key frame begins it anew. In ffmpeg it stays over a key frame, and goes
         # with a frame that has no segments
-        if not s.seg_map and (key or not s.seg_before):
+        if not s.seg_map and (key or not s.seg_before) and s.seg_ever:
             out.add('ffmpeg')
+        s.seg_ever = s.seg_ever or any(map(any, s.map))   # (until one has said other than 0, every map is the same)
     s.seg_before = s.seg
+    if s.wrapped:   # a vector past 16 bits is one of the other sign (its parts are 16 bits in the RFC's decoder and in libvpx)
+        out.add('ffmpeg')
     # an empty token partition that no row needs: nothing to ffmpeg, and to libvpx only behind all that are not empty
     if 0 in s.sizes:
         out.add('ffmpeg')
@@ -775,12 +784,12 @@ class Drawn:
 
     def __init__(self, seed):
         self.r = r = random.Random(seed)
-        self.alone = set()   # who reads something in it otherwise than the RFC's own decoder (`said` below)
+        self.alone = set()   # who reads something in it otherwise than this port (`said` above)
         self.version = r.choice((0, 0, 0, 1, 2, 3))
         self.versions = r.random() < 0.1   # every frame another
         self.tokens = r.choice(('few', 'few', 'few', 'drawn', 'drawn', 'drawn', 'none', 'half'))
         self.plain = r.random() < 0.85   # a frame that somebody is known to read otherwise is drawn again
-        self.motion = r.choice(('near', 'near', 'drawn', 'half'))
+        self.motion, self.way, self.at = r.choice(('near', 'near', 'drawn', 'half')), r.getrandbits(1), 0
         self.clamp = r.getrandbits(1)
         self.plan = {}
 
@@ -795,6 +804,14 @@ class Drawn:
             return int(r.random() < (0.35 if self.tokens == 'few' else 0.02))
         if name in ('token', 'extra') and self.tokens == 'half':
             return r.getrandbits(1)
+        if self.motion == 'far':   # every vector new, long, and the same way: they add up until 16 bits do not hold them
+            if name in ('inter', 'mv_long', 'mv_bit'):
+                return int(r.random() < 0.97)
+            if name == 'mv_sign':
+                return self.way
+            if name in ('mvref0', 'mvref'):   # MVREF: 1, 1, 1, 0
+                self.at = 1 if name == 'mvref0' else self.at + 1
+                return int(self.at < 4)
         if name == 'mv_long' and self.motion == 'near':
             return int(r.random() < 0.03)
         if name in ('mv_bit', 'mv_long') and self.motion == 'half':
@@ -848,6 +865,8 @@ def drawn(seed, tables, large=False):
     made = load('vp8_pic_ref').Pictures(tables)
     if large:
         side = d.r.choice((16383, 16368, 8193, d.r.randint(4096, 16383)))
+        if seed % 3 == 0:
+            d.motion, d.plain = 'far', False   # (ffmpeg has other pictures of these, and no drawing again helps)
         d.size = lambda: (side, d.r.randint(1, 16)) if seed & 1 else (d.r.randint(1, 16), side)
     size = first = d.size()
     frames, sums = [], []
@@ -859,7 +878,11 @@ def drawn(seed, tables, large=False):
         frames.append(f)
         sums.append([total(x.said, x.who) for x in b] + [made.make(s, key)])
     s.saw |= {('alone', a) for a in d.alone}
-    return ivf(frames, *first), sums, d.alone, s.saw
+    return ivf(frames, *first), sums, d.alone, {tuple(map(plain, x)) if isinstance(x, tuple) else x for x in s.saw}
+
+
+def plain(v):
+    return int(v) if isinstance(v, bool) else v
 
 
 # ---------------------------------------------------------------- the suite tests/vp8.tcyr: tests/vp8/drawn.cyr

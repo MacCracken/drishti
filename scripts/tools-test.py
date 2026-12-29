@@ -1161,12 +1161,12 @@ def gate_vp8(at):
     sums = [hashlib.md5(x).hexdigest() for x in pics]
     v = types.SimpleNamespace(name='v', kind='random', seeds=range(1), pictures=2, files=lambda: ((os.path.join(at, 'v'), sums), None))
 
-    def driver(lines=good, yuv=b''.join(pics), summary='SUMMARY frames=3 pictures=2 passed=0 error=0', code=0, used=None):
+    def driver(lines=good, yuv=b''.join(pics), summary='SUMMARY used=%d frames=3 pictures=2 passed=0 error=0', code=0, used=None, sees=True):
         with open(g.PROG, 'w') as f:
             f.write("#!/bin/sh\ncat > build/vp8-frames.txt <<'E'\n%s\nE\nprintf %%s '%s' > build/vp8-out.yuv\n" % ('\n'.join(lines), yuv.decode()))
             if used is not None:
                 f.write("[ -e build/vp8-poison ] && printf %%s '%s' > build/vp8-out.yuv\n" % used.decode())
-            f.write("echo '%s'\nexit %d\n" % (summary, code))
+            f.write("u=0; [ -e build/vp8-poison ] && u=%d\nprintf '%s\\n' $u\nexit %d\n" % (sees, summary, code))
         os.chmod(g.PROG, 0o755)
 
     def told(sec, **k):
@@ -1179,9 +1179,10 @@ def gate_vp8(at):
             ('a picture less', dict(lines=good[:8], yuv=pics[0]), '1 pictures of 2'),
             ('a picture cut short', dict(yuv=b'abcdefgABC'), 'cut short'),
             ('samples too many', dict(yuv=b'abcdefgABCDEFGh'), 'more pictures than its lines say'),
-            ('a stream that stops it', dict(summary='SUMMARY frames=3 pictures=2 passed=0 error=1'), 'error=1'),
-            ('a frame passed over', dict(summary='SUMMARY frames=3 pictures=2 passed=1 error=0'), 'passed=1'),
-            ('a driver that fails', dict(code=1), 'exit 1'), ('one that says nothing', dict(summary=''), 'exit 0')):
+            ('a stream that stops it', dict(summary='SUMMARY used=%d frames=3 pictures=2 passed=0 error=1'), 'error=1'),
+            ('a frame passed over', dict(summary='SUMMARY used=%d frames=3 pictures=2 passed=1 error=0'), 'passed=1'),
+            ('a driver that fails', dict(code=1), 'exit 1'), ('one that says nothing', dict(summary=''), 'exit 0'),
+            ('one that does not see that its memory is to be used', dict(sees=False), 'SUMMARY used=0')):
         got = told('decode', **k)
         expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
     v.pictures = 3
@@ -1236,10 +1237,14 @@ def gate_vp8(at):
         judged(sec)
         judged(sec, theirs=other, says='libvpx, line 4')
         none = 'not every kind' if sec == 'damaged' else None   # (there every judge is to have had something)
-        judged(sec, theirs=other, alone=['libvpx'], says=none)
+        judged(sec, theirs=other, alone=['libvpx'], says=none or 'libvpx judged none')
+        libvpx['code'] = 1
+        judged(sec, alone=['libvpx'], says='libvpx, it does not decode')
+        libvpx['code'] = 0
         judged(sec, theirs=other[:1] + ['b 0 9 1a'] + other[2:], alone=['libvpx'], says='libvpx, line 1')
         judged(sec, ff=sums[:1], says='ffmpeg has 1 pictures')
         judged(sec, ff=[sums[1], sums[1]], says='the first other one [0]')
+        judged(sec, ff=[], says='ffmpeg has 0 pictures')   # (one that says nothing agrees with nothing)
         judged(sec, ff=[], alone=['ffmpeg'], says=none)
         for wrong in ('b 0 9 ff', 'p 1 1 1 2'):   # (another bool, another picture)
             port['wrote'] = [[wrong if x[0] == wrong[0] else x for x in good if x[0] in 'bp']]
@@ -1293,7 +1298,7 @@ def gate_vp8_command(at):
         body = 'for a; do out=$a; done\n'
         if write:
             body += ("cat > $out <<'X'\n#!/bin/sh\necho 'F 0 1 1 0 3 1' > build/vp8-frames.txt\nprintf abcdefg > build/vp8-out.yuv\n"
-                     'echo SUMMARY frames=1 pictures=1 passed=0 error=0\nX\nchmod +x $out\n')
+                     'echo SUMMARY used=$([ -e build/vp8-poison ] && echo 1 || echo 0) frames=1 pictures=1 passed=0 error=0\nX\nchmod +x $out\n')
         t.stub('cyrius', body + 'exit %d\n' % code)
     gate, one = ('python3', '-I', 'scripts/conformance-vp8.py'), {'VP8_CONF_SECTIONS': 'decode', 'VP8_CONF_ONLY': '^v$'}
     compiler()
@@ -1306,6 +1311,48 @@ def gate_vp8_command(at):
     t.red('vpx_ref.py build', *gate, env=one)
     t.write('ref/libvpx-trace/made-by', load('refs/vpx_ref.py').recipe())
     t.green(*gate, env=one)
+    # all of the sections, each case a stub: the number of cases there are to be, and what the random ones had between them
+    g = load('conformance-vp8.py')
+    g.WORK, g.SEEDS_AT = t.path('build/work'), t.path('tests/vp8/seeds')
+    for n in range(14):
+        t.write('tests/vp8/seeds/s%d.ivf' % n, '')
+    g.subprocess = types.SimpleNamespace(run=lambda how, **k: (open(how[-1], 'w').close(), types.SimpleNamespace(returncode=0))[1], DEVNULL=0)
+    g.PROG, g.PROG_BOOLS, g.vpx.TRACED = t.path('build/p'), t.path('build/q'), t.path('build/none')
+    g.manifest = lambda: [types.SimpleNamespace(name='v%d' % n) for n in range(62)]
+    g.case = lambda v, sec: (sec, v.name, 'MATCHED', '')
+    g.lib.run = lambda jobs, n: [f(*a) for f, a in jobs]
+    had = []
+
+    def variety(cases):
+        had.append(len(cases))
+        return 'random', 'random-all', g.case(types.SimpleNamespace(name='all'), 'variety')[2], ''
+    g.variety, g.wraps = variety, lambda cases: True
+
+    def main(**env):
+        old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP8_CONF_')}
+        os.environ.update(env)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                return g.main()
+        finally:
+            for k in env:
+                del os.environ[k]
+            os.environ.update(old)
+    os.makedirs(g.WORK)
+    expect(main() == 0 and had == [40], 'every case there is: %s, %s' % (main(), had))
+    sound = g.case
+    for sec in ('tables', 'decode', 'bools', 'random', 'variety', 'damaged', 'large'):
+        g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
+        expect(main() == 1, 'a red one among %s' % sec)
+        g.case = sound
+    g.wraps = lambda cases: False
+    expect(main() == 1, 'large streams without a vector past 16 bits')
+    g.wraps = lambda cases: True
+    for sec, n in g.CASES.items():
+        g.CASES[sec] = n + 1
+        if sec not in ('random', 'large'):   # (these are made by the number)
+            expect(main() == 1, 'a case of %s fewer than there are to be' % sec)
+        g.CASES[sec] = n
     compiler(write=False)   # (the last build's program is still there)
     t.red('driver build FAILED', *gate, env=one)
     compiler(code=1)

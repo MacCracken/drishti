@@ -2,6 +2,37 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.0] - 2026-12-29
+
+**VP8 decodes.** The whole of RFC 6386: each of the 62 streams that libvpx's own suite decodes gives the MD5 published for
+every picture, and every bool drishti reads of them is the one libvpx reads there. AV1, H.264 and H.265 are as they were.
+
+### Added
+
+- **A streaming VP8 decoder**, `vp8_decoder_new`, `_decode`, `_reset`, `_err`, `_key_frame`, `_scale_x`, `_scale_y`,
+  `_set_frame_size_limit` and `vp8_err_name` ([`docs/api.md`](docs/api.md#decoding-vp8-srcvp8_deccyr)): a frame's bytes in,
+  its picture out. Versions 0 to 3, golden and altref pictures, hidden frames, segments, one to eight token partitions, both
+  loop filters, pictures of up to 16,383 samples a side, which may change their size at a key frame. A frame that is cut short
+  is an error, and no picture; one that comes before the first key frame is passed over (`VP8_ERR_NO_KEY_FRAME`, new). Seven
+  new modules, `src/vp8_*.cyr`.
+- **`make conformance-vp8`**, VP8's own gate: 186 cases in a minute or two, judged by libvpx and by ffmpeg's decoder. Beside the 62
+  streams there are 2,012 that a port of the RFC's text draws for what those do not have, up to the widest picture, and 840
+  damaged ones, of which the port says what is to be refused; it makes every picture of theirs too, and is the third judge.
+  `scripts/refs/vpx_ref.py` builds libvpx in the gitignored `ref/`, once with a trace of every bool; nothing of it is in the
+  repository.
+- Suites and fuzzers of VP8's own (`make test-vp8`; `FUZZ_HARNESS=vp8 scripts/fuzz-campaign.sh`), and a CI job for VP8 and one
+  for VP9, which had shared one.
+- `docs/sources.md` says what the RFC leaves open for VP8, what drishti does there, and where libvpx and ffmpeg each differ
+  from it. One of these is a decision against the RFC's source: the quantizer index of a segment is cut to its range before
+  the frame's deltas are added, as libvpx's decoder and its encoder do. The other order loses 16 dB on streams that encoder
+  writes with a map of regions.
+
+### Changed
+
+- The bool decoder VP8 and VP9 share reads its bytes several at a time and no longer one bit's shift at a time. What it
+  returns, and where it says that data ended, is as before. `vbool_dec_start` begins one in a record that is there.
+- `make test-vpx` is now `make test-vp8` and `make test-vp9`; the suite of the coder they share is with the core's.
+
 ## [0.10.7] - 2026-12-29
 
 **H.265 closes.** The P(-1) pass over the line: ten surfaces audited, each finding refuted, repaired or left with its reason,

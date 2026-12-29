@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vbool_end_ref.py — the VP8/VP9 boolean decoder's END OF BUFFER (0.8.12), spec-literal, for tests/vpx.tcyr.
+"""vbool_end_ref.py — the VP8/VP9 boolean decoder's END OF BUFFER (0.8.12), spec-literal, for tests/vpx_bool.tcyr.
 
 Transcribed from the TEXTS, never from drishti's Cyrius:
 
@@ -26,7 +26,7 @@ Transcribed from the TEXTS, never from drishti's Cyrius:
   the decode has "tried to decode bits after the end of stream", i.e. once the total renormalisation shift count S
   exceeds 8 * sz - 8 (sz == 0: at once).
 
-Every known answer tests/vpx.tcyr pins is ASSERTED here; 2000 random flushed streams are asserted to decode clean
+Every known answer tests/vpx_bool.tcyr pins is ASSERTED here; 2000 random flushed streams are asserted to decode clean
 with at least one bit of BoolMaxBits to spare (the module header's 8 * len - 8 >= S + 1).
 """
 import random

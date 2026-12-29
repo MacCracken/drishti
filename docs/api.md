@@ -15,7 +15,7 @@ its header come in 0.11.x. What follows is shared by all families unless it name
 - **Linking.** Include `dist/drishti.cyr`, and call `alloc_init()` (the Cyrius standard library's) once before
   anything else. drishti builds its own tables on first use; `av1_tables_init()` builds them all up front when a
   caller wants an out-of-memory failure reported there rather than at the first frame.
-- **Values.** Every function returns an `i64`, but those that give a text, `dr_err_name`, `h264_refusal_name`, `h265_err_name` and `h265_refusal_name`:
+- **Values.** Every function returns an `i64`, but those that give a text, `dr_err_name`, `h264_refusal_name`, `h265_err_name`, `h265_refusal_name` and `vp8_err_name`:
   theirs is a `cstring`, so that `println(dr_err_name(rc))` prints the words (0.9.8). A handle (decoder, encoder, frame,
   IVF reader) is a pointer, and 0 means none.
 - **Errors.** A function that makes something returns it, or 0 with a `DR_ERR_*` code at `*out_err`. A function
@@ -608,7 +608,7 @@ while ((r != 0) && (dr_ivf_next_frame(r, &frame, &frame_len, &pts) == DR_OK)) {
 A key frame may change the size of the pictures; those that come have their own (`dr_frame_width`). What stops the decoder:
 `DR_ERR_TRUNCATED` for a frame cut short (a partition that is not all there, or that ends before its macroblocks do),
 `VP8_ERR_BAD_START_CODE` (70), `DR_ERR_BAD_HEADER` for a size of 0 or a reference that is none, `DR_ERR_UNSUPPORTED` for a version that has no meaning
-(4 to 7), and `DR_ERR_OVERSIZE`. libvpx shows a frame that ends early, zeros or other data read for what is missing,
+(4 to 7), `DR_ERR_OVERSIZE`, `DR_ERR_OOM`, and `DR_ERR_BOUNDS` for a length below 0 or no buffer. libvpx shows a frame that ends early, zeros or other data read for what is missing,
 and calls it corrupted when it was coefficients that ended.
 
 ## Where the contracts live
