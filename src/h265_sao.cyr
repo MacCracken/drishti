@@ -63,12 +63,24 @@ fn h265_sao_band(from, to, step_from, step_to, w, h, o, depth): i64 {
         i = i + 1;
     }
     var top = (1 << depth) - 1;
+    var over = (65535 - top) * H265I_FOUR;
+    var cut = depth - 8;   # of a sample its band * 8
+    w = w * 2;
     var y = 0;
     while (y < h) {
         var x = 0;
-        while (x < (w * 2)) {
-            var v = load16(from + x);
-            store16(to + x, dr_clip3(0, top, v + load64(&band + ((v >> (depth - 5)) * 8))));
+        while ((x + 8) <= w) {   # four at a time
+            var v = load64(from + x);
+            var u = v >> cut;
+            v = v + load64(&band + (u & 248)) + (load64(&band + ((u >> 16) & 248)) << 16)
+            + (load64(&band + ((u >> 32) & 248)) << 32) + (load64(&band + ((u >> 48) & 248)) << 48);
+            if ((v & over) != 0) { v = h265_clip4(v + (1024 * H265I_FOUR), 31744 * H265I_FOUR, top); }
+            store64(to + x, v);
+            x = x + 8;
+        }
+        while (x < w) {
+            var one = load16(from + x);
+            store16(to + x, dr_clip3(0, top, one + load64(&band + ((one >> cut) & 248))));
             x = x + 2;
         }
         from = from + step_from;
@@ -87,42 +99,64 @@ fn h265_sao_edge(from, to, step_from, step_to, w, h, o, depth, may): i64 {
     if (class == 1) { dx = 0; }
     if (class == 3) { dx = 1; }
     var first = (dy * step_from) + (dx * 2);
-    var add[40];   # bytes: 5 i64, what is added by edgeIdx before (8-412)
-    store64(&add, h265_sao_offset(o, 0));
-    store64(&add + 8, h265_sao_offset(o, 1));
-    store64(&add + 16, 0);
-    store64(&add + 24, h265_sao_offset(o, 2));
-    store64(&add + 32, h265_sao_offset(o, 3));
+    # what is added by edgeIdx before (8-412): 0, 1, 3, 4
+    var c0 = h265_sao_offset(o, 0);
+    var c1 = h265_sao_offset(o, 1);
+    var c3 = h265_sao_offset(o, 2);
+    var c4 = h265_sao_offset(o, 3);
     var top = (1 << depth) - 1;
+    var over = (65535 - top) * H265I_FOUR;
+    var last = (w - 1) & (0 - 4);   # the last word's first sample, and its last sample's lane
+    var lane = ((w - 1) & 3) * 16;
     var y = 0;
     while (y < h) {
-        var ya = 0;   # the rows of CTBs the two neighbours are in, -1 to 1
-        var yb = 0;
+        var ya = may + 4;   # the rows of CTBs the two neighbours are in
+        var yb = ya;
         if (dy != 0) {
-            if (y == 0) { ya = 0 - 1; }
-            if (y == (h - 1)) { yb = 1; }
+            if (y == 0) { ya = ya - 3; }
+            if (y == (h - 1)) { yb = yb + 3; }
+        }
+        # which samples of a word may be changed: those between, the first, the last
+        var all = 0 - (load8(ya) & load8(yb));
+        var one = all;
+        var end = all;
+        if (dx != 0) {
+            one = 0 - (load8(ya + dx) & load8(yb));          # the first: a neighbour is in the CTB to the left
+            end = 0 - (load8(ya) & load8(yb - dx));          # the last: one is in that to the right
+            if (dx > 0) {
+                one = 0 - (load8(ya) & load8(yb - dx));
+                end = 0 - (load8(ya + dx) & load8(yb));
+            }
         }
         var x = 0;
         while (x < w) {
-            var xa = 0;
-            var xb = 0;
-            if (x == 0) {
-                if (dx < 0) { xa = 0 - 1; }
-                if (dx > 0) { xb = 0 - 1; }
+            var m = all;
+            if (x == 0) { m = (m & (0 - 65536)) | (one & 65535); }
+            if (x == last) {   # (and none behind it)
+                m = (m & ((65535 << lane) ^ (0 - 1))) | (end & (65535 << lane));
+                m = m & ((0 - 1) >> (48 - lane));
             }
-            if (x == (w - 1)) {
-                if (dx < 0) { xb = 1; }
-                if (dx > 0) { xa = 1; }
+            var at = from + (x * 2);
+            var v = load64(at);
+            var a = load64(at + first);
+            var b = load64(at - first);
+            # (8-411): of two samples x and y, x - y + 32767 has its bit 15 where x is the greater
+            var i = (2 * H265I_FOUR) + (((v - a + (32767 * H265I_FOUR)) >> 15) & H265I_FOUR)
+            - (((a - v + (32767 * H265I_FOUR)) >> 15) & H265I_FOUR);
+            i = i + (((v - b + (32767 * H265I_FOUR)) >> 15) & H265I_FOUR)
+            - (((b - v + (32767 * H265I_FOUR)) >> 15) & H265I_FOUR);
+            if ((m != 0) && (i != (2 * H265I_FOUR))) {
+                a = i & H265I_FOUR;                          # its bits: 1 and 3 have the lowest, 3 the next too, 4 the
+                # third
+                b = a & (i >> 1);
+                v = v + (b * c3) + ((a - b) * c1) + (((i >> 2) & H265I_FOUR) * c4)
+                + ((H265I_FOUR - ((i | (i >> 1) | (i >> 2)) & H265I_FOUR)) * c0);
+                if ((v & over) != 0) { v = h265_clip4(v + (1024 * H265I_FOUR), 31744 * H265I_FOUR, top); }
+                at = to + (x * 2);
+                if (m != (0 - 1)) { v = (v & m) | (load64(at) & (m ^ (0 - 1))); }
+                store64(at, v);
             }
-            if ((load8(may + 4 + (ya * 3) + xa) & load8(may + 4 + (yb * 3) + xb)) != 0) {
-                var at = from + (x * 2);
-                var v = load16(at);
-                var a = load16(at + first);
-                var b = load16(at - first);
-                var i = 2 + (v > a) - (v < a) + (v > b) - (v < b);   # (8-411)
-                store16(to + (x * 2), dr_clip3(0, top, v + load64(&add + (i * 8))));
-            }
-            x = x + 1;
+            x = x + 4;
         }
         from = from + step_from;
         to = to + step_to;
@@ -195,9 +229,10 @@ fn h265_sao(rc): i64 {
         var most = (DR_FRAME_MAX_DIM * 2) * 66;
         if (room > most) { room = most; }
         if (room < need) { room = need; }
-        var b = dr_alloc_grow(load64(rc + H265RC_HOME), room);
+        # (whole words are read: a sample before the first, and a few behind the last)
+        var b = dr_alloc_grow(load64(rc + H265RC_HOME), room + 16);
         if (b == 0) { return DR_ERR_OOM; }
-        store64(rc + H265RC_LINES, b);
+        store64(rc + H265RC_LINES, b + 8);
         store64(rc + H265RC_LINES_N, room);
     }
     while (c < 3) {

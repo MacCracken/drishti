@@ -29,90 +29,220 @@ fn h265_db_tc(q): i64 {
     return (0x18161412100E0D0B >> ((q - 46) * 8)) & 255;
 }
 
-fn h265_db_abs(v): i64 {
-    if (v < 0) { return 0 - v; }
-    return v;
-}
-# 8.7.2.5.6 for the samples of one line, q0 at `at` and `step` bytes from each to the next: dSam
-fn h265_db_flat(at, step, dpq, beta, tc): i64 {
-    var p0 = load16(at - step);
-    var q0 = load16(at);
-    if (dpq >= (beta >> 2)) { return 0; }
-    var d = h265_db_abs(load16(at - (4 * step)) - p0) + h265_db_abs(q0 - load16(at + (3 * step)));
-    return (d < (beta >> 3)) && (h265_db_abs(p0 - q0) < (((5 * tc) + 1) >> 1));
-}
+#inline
+fn h265_db_abs(v): i64 { return (v ^ (v >>> 63)) - (v >>> 63); }
+
 # 8.7.2.5.3, 8.7.2.5.4 and 8.7.2.5.7: four samples of a luma edge. at: q0,0; step: across the edge, along: to the next
-# line. keep_p, keep_q: 1 where that side stays as it is. top: the greatest sample.
+# line, one of which is 2. keep_p, keep_q: 1 where that side stays as it is. top: the greatest sample.
 fn h265_db_luma(at, step, along, beta, tc, keep_p, keep_q, top): i64 {
+    if (along == 2) { return h265_db_luma4(at, step, beta, tc, keep_p, keep_q, top); }
     var last = at + (3 * along);
-    var two = 2 * step;
-    var dp0 = h265_db_abs(load16(at - two - step) - (2 * load16(at - two)) + load16(at - step));
-    var dp3 = h265_db_abs(load16(last - two - step) - (2 * load16(last - two)) + load16(last - step));
-    var dq0 = h265_db_abs(load16(at + two) - (2 * load16(at + step)) + load16(at));
-    var dq3 = h265_db_abs(load16(last + two) - (2 * load16(last + step)) + load16(last));
+    var p0 = load16(at - 2);
+    var q0 = load16(at);
+    var dp0 = load16(at - 6) - (2 * load16(at - 4)) + p0;
+    var dq0 = load16(at + 4) - (2 * load16(at + 2)) + q0;
+    var p03 = load16(last - 2);
+    var q03 = load16(last);
+    var dp3 = load16(last - 6) - (2 * load16(last - 4)) + p03;
+    var dq3 = load16(last + 4) - (2 * load16(last + 2)) + q03;
+    dp0 = h265_db_abs(dp0);
+    dq0 = h265_db_abs(dq0);
+    dp3 = h265_db_abs(dp3);
+    dq3 = h265_db_abs(dq3);
     if ((dp0 + dp3 + dq0 + dq3) >= beta) { return DR_OK; }
+    var strong = 0;   # 8.7.2.5.6 for the first line and the last
+    if (((2 * (dp0 + dq0)) < (beta >> 2)) && ((2 * (dp3 + dq3)) < (beta >> 2))) {
+        var most = ((5 * tc) + 1) >> 1;
+        var d0 = load16(at - 8) - p0;
+        var d3 = q0 - load16(at + 6);
+        var e0 = load16(last - 8) - p03;
+        var e3 = q03 - load16(last + 6);
+        d0 = h265_db_abs(d0) + h265_db_abs(d3);
+        e0 = h265_db_abs(e0) + h265_db_abs(e3);
+        d3 = p0 - q0;
+        e3 = p03 - q03;
+        strong = (d0 < (beta >> 3)) && (h265_db_abs(d3) < most) && (e0 < (beta >> 3)) && (h265_db_abs(e3) < most);
+    }
     var side = (beta + (beta >> 1)) >> 3;
-    var dep = (dp0 + dp3) < side;
-    var deq = (dq0 + dq3) < side;
-    var strong = h265_db_flat(at, step, 2 * (dp0 + dq0), beta, tc);
-    if (strong != 0) { strong = h265_db_flat(last, step, 2 * (dp3 + dq3), beta, tc); }
-    var k = 0;
-    while (k < 4) {
-        var p0 = load16(at - step);
-        var p1 = load16(at - two);
-        var p2 = load16(at - two - step);
-        var q0 = load16(at);
-        var q1 = load16(at + step);
-        var q2 = load16(at + two);
+    var dep = ((dp0 + dp3) < side) && (keep_p == 0);
+    var deq = ((dq0 + dq3) < side) && (keep_q == 0);
+    var h = tc >> 1;
+    var t = 2 * tc;
+    while (at <= last) {
+        p0 = load16(at - 2);
+        var p1 = load16(at - 4);
+        var p2 = load16(at - 6);
+        q0 = load16(at);
+        var q1 = load16(at + 2);
+        var q2 = load16(at + 4);
         if (strong != 0) {   # (8-389) to (8-394)
-            var t = 2 * tc;
+            var sum = p0 + q0;
             if (keep_p == 0) {
-                var p3 = load16(at - (4 * step));
-                store16(at - step, dr_clip3(p0 - t, p0 + t, (p2 + (2 * (p1 + p0 + q0)) + q1 + 4) >> 3));
-                store16(at - two, dr_clip3(p1 - t, p1 + t, (p2 + p1 + p0 + q0 + 2) >> 2));
-                store16(at - two - step, dr_clip3(p2 - t, p2 + t, ((2 * p3) + (3 * p2) + p1 + p0 + q0 + 4) >> 3));
+                var p3 = load16(at - 8);
+                store16(at - 2, dr_clip3(p0 - t, p0 + t, (p2 + (2 * (p1 + sum)) + q1 + 4) >> 3));
+                store16(at - 4, dr_clip3(p1 - t, p1 + t, (p2 + p1 + sum + 2) >> 2));
+                store16(at - 6, dr_clip3(p2 - t, p2 + t, ((2 * p3) + (3 * p2) + p1 + sum + 4) >> 3));
             }
             if (keep_q == 0) {
-                var q3 = load16(at + (3 * step));
-                store16(at, dr_clip3(q0 - t, q0 + t, (p1 + (2 * (p0 + q0 + q1)) + q2 + 4) >> 3));
-                store16(at + step, dr_clip3(q1 - t, q1 + t, (p0 + q0 + q1 + q2 + 2) >> 2));
-                store16(at + two, dr_clip3(q2 - t, q2 + t, (p0 + q0 + q1 + (3 * q2) + (2 * q3) + 4) >> 3));
+                var q3 = load16(at + 6);
+                store16(at, dr_clip3(q0 - t, q0 + t, (p1 + (2 * (sum + q1)) + q2 + 4) >> 3));
+                store16(at + 2, dr_clip3(q1 - t, q1 + t, (sum + q1 + q2 + 2) >> 2));
+                store16(at + 4, dr_clip3(q2 - t, q2 + t, (sum + q1 + (3 * q2) + (2 * q3) + 4) >> 3));
             }
         } else {
             var d = ((9 * (q0 - p0)) - (3 * (q1 - p1)) + 8) >>> 4;   # (8-395)
-            if (h265_db_abs(d) < (tc * 10)) {
-                d = dr_clip3(0 - tc, tc, d);
-                var h = tc >> 1;
+            if ((d < (tc * 10)) && ((d + (tc * 10)) > 0)) {
+                if (d > tc) { d = tc; }
+                if ((d + tc) < 0) { d = 0 - tc; }
                 if (keep_p == 0) {
-                    store16(at - step, dr_clip3(0, top, p0 + d));
+                    store16(at - 2, dr_clip3(0, top, p0 + d));
                     if (dep != 0) {   # (8-399), (8-400)
-                        var dp = dr_clip3(0 - h, h, (((p2 + p0 + 1) >> 1) - p1 + d) >>> 1);
-                        store16(at - two, dr_clip3(0, top, p1 + dp));
+                        p2 = (((p2 + p0 + 1) >> 1) - p1 + d) >>> 1;
+                        store16(at - 4, dr_clip3(0, top, p1 + dr_clip3(0 - h, h, p2)));
                     }
                 }
                 if (keep_q == 0) {
                     store16(at, dr_clip3(0, top, q0 - d));
                     if (deq != 0) {   # (8-401), (8-402)
-                        var dq = dr_clip3(0 - h, h, (((q2 + q0 + 1) >> 1) - q1 - d) >>> 1);
-                        store16(at + step, dr_clip3(0, top, q1 + dq));
+                        q2 = (((q2 + q0 + 1) >> 1) - q1 - d) >>> 1;
+                        store16(at + 2, dr_clip3(0, top, q1 + dr_clip3(0 - h, h, q2)));
                     }
                 }
             }
         }
         at = at + along;
-        k = k + 1;
+    }
+    return DR_OK;
+}
+
+# FOUR LINES AT ONCE, of a horizontal edge: a row of them is a word, a sample a lane of 16 bits.
+#
+# x cut to -c .. c is c - u, where u is what 2 * c - z is above 0, and z what x + c is. v: x with 32768 - c less, that
+# is with c + 32768 more than x: h265_db_left gives u.
+#inline
+fn h265_db_over(v): i64 { return v & (((v >> 15) & H265I_FOUR) * 32767); }
+fn h265_db_left(v, c): i64 {
+    v = h265_db_over(v);
+    return h265_db_over((2 * c) + (32768 * H265I_FOUR) - v);
+}
+# v, a sample of each line made anew, where it is no further than c from u, the old one
+#inline
+fn h265_db_within(v, u, c): i64 { return u + c - h265_db_left(v - u + c + (32768 * H265I_FOUR), c); }
+
+fn h265_db_luma4(at, step, beta, tc, keep_p, keep_q, top): i64 {
+    var p1 = load64(at - (2 * step));
+    var p2 = load64(at - (3 * step));
+    var p0 = load64(at - step);
+    var q0 = load64(at);
+    var q1 = load64(at + step);
+    var q2 = load64(at + (2 * step));
+    var d = p2 + p0 - (2 * p1) + (8192 * H265I_FOUR);
+    var e = q2 + q0 - (2 * q1) + (8192 * H265I_FOUR);
+    var dp0 = (d & 65535) - 8192;
+    var dp3 = (d >> 48) - 8192;
+    var dq0 = (e & 65535) - 8192;
+    var dq3 = (e >> 48) - 8192;
+    dp0 = h265_db_abs(dp0);
+    dp3 = h265_db_abs(dp3);
+    dq0 = h265_db_abs(dq0);
+    dq3 = h265_db_abs(dq3);
+    if ((dp0 + dp3 + dq0 + dq3) >= beta) { return DR_OK; }
+    var c = tc * H265I_FOUR;
+    if (((2 * (dp0 + dq0)) < (beta >> 2)) && ((2 * (dp3 + dq3)) < (beta >> 2))) {   # 8.7.2.5.6, as above
+        var p3 = load64(at - (4 * step));
+        var q3 = load64(at + (3 * step));
+        var most = ((5 * tc) + 1) >> 1;
+        d = p3 - p0 + (8192 * H265I_FOUR);
+        e = q0 - q3 + (8192 * H265I_FOUR);
+        var a = (d & 65535) - 8192;
+        var b = (e & 65535) - 8192;
+        var strong = (h265_db_abs(a) + h265_db_abs(b)) < (beta >> 3);
+        a = (d >> 48) - 8192;
+        b = (e >> 48) - 8192;
+        strong = strong && ((h265_db_abs(a) + h265_db_abs(b)) < (beta >> 3));
+        d = p0 - q0 + (8192 * H265I_FOUR);
+        a = (d & 65535) - 8192;
+        b = (d >> 48) - 8192;
+        if ((strong != 0) && (h265_db_abs(a) < most) && (h265_db_abs(b) < most)) {   # (8-389) to (8-394)
+            c = 2 * c;
+            var sum = p0 + q0;
+            if (keep_p == 0) {
+                a = ((p2 + (2 * (p1 + sum)) + q1 + (4 * H265I_FOUR)) >> 3) & (8191 * H265I_FOUR);
+                store64(at - step, h265_db_within(a, p0, c));
+                a = ((p2 + p1 + sum + (2 * H265I_FOUR)) >> 2) & (16383 * H265I_FOUR);
+                store64(at - (2 * step), h265_db_within(a, p1, c));
+                a = (((2 * p3) + (3 * p2) + p1 + sum + (4 * H265I_FOUR)) >> 3) & (8191 * H265I_FOUR);
+                store64(at - (3 * step), h265_db_within(a, p2, c));
+            }
+            if (keep_q == 0) {
+                a = ((p1 + (2 * (sum + q1)) + q2 + (4 * H265I_FOUR)) >> 3) & (8191 * H265I_FOUR);
+                store64(at, h265_db_within(a, q0, c));
+                a = ((sum + q1 + q2 + (2 * H265I_FOUR)) >> 2) & (16383 * H265I_FOUR);
+                store64(at + step, h265_db_within(a, q1, c));
+                a = ((sum + q1 + (3 * q2) + (2 * q3) + (4 * H265I_FOUR)) >> 3) & (8191 * H265I_FOUR);
+                store64(at + (2 * step), h265_db_within(a, q2, c));
+            }
+            return DR_OK;
+        }
+    }
+    # (8-395), 2048 more; m: the lines where it is less than 10 * tC either way
+    d = (((9 * (q0 - p0)) - (3 * (q1 - p1)) + (32776 * H265I_FOUR)) >> 4) & (4095 * H265I_FOUR);
+    var ten = ((10 * tc) - 1) * H265I_FOUR;
+    var m = (d + ten + (30720 * H265I_FOUR)) & (ten + (34816 * H265I_FOUR) - d);
+    m = ((m >> 15) & H265I_FOUR) * 65535;
+    if (m == 0) { return DR_OK; }
+    d = c - h265_db_left(d + c + (30720 * H265I_FOUR), c);   # cut to -tC .. tC: a lane may be below 0
+    var over = (65535 - top) * H265I_FOUR;
+    var side = (beta + (beta >> 1)) >> 3;
+    c = (tc >> 1) * H265I_FOUR;
+    if (keep_p == 0) {
+        e = p0 + d;
+        if ((e & over) != 0) { e = h265_clip4(e + (1024 * H265I_FOUR), 31744 * H265I_FOUR, top); }
+        store64(at - step, p0 ^ ((p0 ^ e) & m));
+        if ((dp0 + dp3) < side) {   # (8-399), (8-400)
+            e = (((p2 + p0 + H265I_FOUR) >> 1) & (32767 * H265I_FOUR)) - p1 + d + (4096 * H265I_FOUR);
+            e = p1 + c - h265_db_left(((e >> 1) & (32767 * H265I_FOUR)) + c + (30720 * H265I_FOUR), c);
+            if ((e & over) != 0) { e = h265_clip4(e + (1024 * H265I_FOUR), 31744 * H265I_FOUR, top); }
+            store64(at - (2 * step), p1 ^ ((p1 ^ e) & m));
+        }
+    }
+    if (keep_q == 0) {
+        e = q0 - d;
+        if ((e & over) != 0) { e = h265_clip4(e + (1024 * H265I_FOUR), 31744 * H265I_FOUR, top); }
+        store64(at, q0 ^ ((q0 ^ e) & m));
+        if ((dq0 + dq3) < side) {   # (8-401), (8-402)
+            e = (((q2 + q0 + H265I_FOUR) >> 1) & (32767 * H265I_FOUR)) - q1 - d + (4096 * H265I_FOUR);
+            e = q1 + c - h265_db_left(((e >> 1) & (32767 * H265I_FOUR)) + c + (30720 * H265I_FOUR), c);
+            if ((e & over) != 0) { e = h265_clip4(e + (1024 * H265I_FOUR), 31744 * H265I_FOUR, top); }
+            store64(at + step, q1 ^ ((q1 ^ e) & m));
+        }
     }
     return DR_OK;
 }
 # 8.7.2.5.5, 8.7.2.5.8: four samples of a chroma edge
 fn h265_db_chroma(at, step, along, tc, keep_p, keep_q, top): i64 {
+    if (along == 2) {   # four lines at once, as luma's
+        var a = load64(at - step);
+        var b = load64(at);
+        var c = tc * H265I_FOUR;
+        var v = ((b - a) << 2) + load64(at - (2 * step)) - load64(at + step) + (32772 * H265I_FOUR);   # (8-403)
+        v = c - h265_db_left(((v >> 3) & (8191 * H265I_FOUR)) + c + (28672 * H265I_FOUR), c);
+        a = a + v;
+        b = b - v;
+        var over = (65535 - top) * H265I_FOUR;
+        if ((a & over) != 0) { a = h265_clip4(a + (1024 * H265I_FOUR), 31744 * H265I_FOUR, top); }
+        if ((b & over) != 0) { b = h265_clip4(b + (1024 * H265I_FOUR), 31744 * H265I_FOUR, top); }
+        if (keep_p == 0) { store64(at - step, a); }
+        if (keep_q == 0) { store64(at, b); }
+        return DR_OK;
+    }
     var k = 0;
     while (k < 4) {
-        var p0 = load16(at - step);
+        var p0 = load16(at - 2);
         var q0 = load16(at);
-        var d = (((q0 - p0) << 2) + load16(at - (2 * step)) - load16(at + step) + 4) >>> 3;   # (8-403)
+        var d = (((q0 - p0) << 2) + load16(at - 4) - load16(at + 2) + 4) >>> 3;   # (8-403)
         d = dr_clip3(0 - tc, tc, d);
-        if (keep_p == 0) { store16(at - step, dr_clip3(0, top, p0 + d)); }
+        if (keep_p == 0) { store16(at - 2, dr_clip3(0, top, p0 + d)); }
         if (keep_q == 0) { store16(at, dr_clip3(0, top, q0 - d)); }
         at = at + along;
         k = k + 1;
