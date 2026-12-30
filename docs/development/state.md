@@ -14,7 +14,7 @@ holds.** Inter frames are read and have no picture yet.
   found nothing to be read otherwise than it is written. It draws 2,000 streams with coefficients that fit (8.6.2), 3,864 intra
   pictures with every mode, size and neighbourhood, every transform and every way of the filter: drishti, libvpx and the port
   agree on all of them. `tests/vp9_recon.tcyr` asks each small function by itself, at the ends of its range.
-- **What planted faults found.** Of 3,042 in the four new files and @@DEC in the decoder's, @@UNSEEN were seen by no suite at
+- **What planted faults found.** Of 3,042 in the four new files and 1,016 in the decoder's, 215 were seen by no suite at
   first. Those that could matter are seen now: constants of the longest transforms, which a sample's cut had hidden; a filter's
   extremes; a row written below a square; chroma's edges where the frame ends in the middle of its eight samples. The last only
   shows in memory that looks like samples: beside the pattern a suite fills it with no edge is ever filtered.
