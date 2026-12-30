@@ -31,7 +31,11 @@ them to libvpx; what planted faults found; and what a fresh review found.
   picture, not 24 (0.11.4's); and sentences of the API's page that were short of the truth.
 - **Speed.** Not worked on (0.11.4), and measured roughly, in cycles beside other work: 1.9 to 2.6 times libvpx without SIMD on
   seven streams of the suite.
-GATES
+- **Gates at the cut:** make test 103 suites, 137,792 assertions; fuzz 7,524 over seventeen harnesses; `make conformance-vp9`
+  382 / 0 / 0 and `make conformance-vp8` 186 / 0 / 0; `make conformance` 9311 / 0 / 0 / 0, `make conformance-h264` 1263 / 0 / 0
+  (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0, all three whole on a frozen copy from which the final code
+  differs in VP9's own files and the version; 48,000 mutants of VP9's seeds; the changed suites on aarch64 under qemu; every step
+  of CI's `checks` job in a clean clone without a video tool in reach.
 
 **0.11.2** — cut 2026-12-29. **VP9's key and intra-only pictures are bit-exact**, in every profile: the 470 of libvpx's 314
 streams, shown or hidden, are libvpx's sample for sample, and each that a player gets has its published MD5. Bites, each committed as

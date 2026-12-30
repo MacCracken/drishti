@@ -107,7 +107,7 @@ damaged ones, and they to that port too. A stream is held to the standard's rule
 coded data, which others do not ask for: of the bits of small streams 90 in 100 are noticed when they are turned, where 42
 would be. Its speed and the bound of its memory are 0.11.4's.
 
-**Gates at 0.11.3:** `make test` 103 suites, 137,689 assertions; `make fuzz` 7,523 assertions over seventeen harnesses; `make
+**Gates at 0.11.3:** `make test` 103 suites, 137,792 assertions; `make fuzz` 7,524 assertions over seventeen harnesses; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
 skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 186 matched / 0 regressed / 0
 skipped; `make conformance-vp9` 382 matched / 0 regressed / 0 skipped.
