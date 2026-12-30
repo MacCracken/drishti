@@ -1609,6 +1609,7 @@ def contexts():
 
 BYTES = 900   # of a stream of the suite, at most
 FROM = 2000   # seeds it is chosen among
+TOO = 432     # and this one: that a candidate lies just right of the tile, and is none, changes a vector in it (few have that)
 
 
 def candidate(seed):
@@ -1637,7 +1638,10 @@ def suite():
     with multiprocessing.get_context('fork').Pool(max(1, (os.cpu_count() or 2) * 3 // 4)) as pool:
         got = [c for c in pool.imap(candidate, range(FROM), 20) if c[1] <= BYTES]
         want = {x for c in got for x in c[2]}
-        things, chosen = len(want), []
+        things, chosen = len(want), [TOO]
+        for c in [c for c in got if c[0] == TOO]:
+            got.remove(c)
+            want -= c[2]
         while want:
             best = max(got, key=lambda c: (len(want & c[2]) / (c[1] + 60), -c[0]))   # (60: what a stream costs besides)
             chosen.append(best[0])

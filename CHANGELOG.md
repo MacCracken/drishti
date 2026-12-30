@@ -2,6 +2,35 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.1] - 2026-12-29
+
+**VP9 is read.** Every header field and every bool of the tiles, with its probability, is the one libvpx reads, in each of the
+314 streams its own suite decodes, in all four profiles. No picture is made of it yet: those of key frames are 0.11.2's, all
+others 0.11.3's. AV1, H.264, H.265 and VP8 are as they were.
+
+### Added
+
+- **The reading of VP9**, seven new modules, `src/vp9_*.cyr`: the frames of a chunk (`vp9_superframe`, Annex B), both headers,
+  the probabilities with their adaptation (8.4), tiles, partitions, segments, modes, references of another size, vectors with
+  their candidates, coefficients with their factors. What reads a frame (`vp9_dec_*`) is not for callers yet.
+- **`make conformance-vp9`**, VP9's own gate: 372 cases in under two minutes. libvpx, built with a trace, says of each frame
+  every field, bool, coefficient, block, segment map and saved probability; drishti's lines are held to its. Beside the 314
+  streams there are 2,000 that a port of the standard's text draws for what those do not have, and 800 damaged ones, of which
+  the port says what is to be refused.
+- Suites of its own (`tests/vp9.tcyr`, `tests/vp9_dec.tcyr`) and a fuzzer from real seeds (`tests/vp9_corpus.fcyr`;
+  `FUZZ_HARNESS=vp9 scripts/fuzz-campaign.sh`).
+- `docs/sources.md` says where the standard's text is wrong or silent, and where libvpx and ffmpeg are laxer than it. One of
+  these is a decision: **behind the last bool of the compressed header and of every tile there is nothing but zeros**, as the
+  standard has it, or the frame is refused. libvpx and ffmpeg do not hold a stream to that. All of libvpx's streams keep to it,
+  and it is what tells damage: of 2,000 single bits turned 90% are refused with it, 40% without.
+
+### Changed
+
+- `vp9_parse_uncompressed_header` reads sizes of up to 65,536 samples a side, as the header has them; it refused more than
+  16,384 (`DR_ERR_OVERSIZE`), which is for a decoder to say.
+- The self-checks of the gates (`scripts/tools-test.py`) load the scripts anew for each case, so that none runs with what another
+  put in place of their functions.
+
 ## [0.11.0] - 2026-12-29
 
 **VP8 decodes.** The whole of RFC 6386: each of the 62 streams that libvpx's own suite decodes gives the MD5 published for

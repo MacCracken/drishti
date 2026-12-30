@@ -6,8 +6,8 @@ named here is a plain Cyrius function in `dist/drishti.cyr`. The source
 comment on each one is the full contract, and this page points at it. The six loops below are compiled and run by
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
 
-H.265 [decodes](#decoding-h265-srch265_deccyr), and so does [VP8](#decoding-vp8-srcvp8_deccyr); VP8's encoder and all of VP9 but
-its header come in 0.11.x. What follows is shared by all families unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
+H.265 [decodes](#decoding-h265-srch265_deccyr), and so does [VP8](#decoding-vp8-srcvp8_deccyr); VP8's encoder and VP9 come in
+0.11.x: a VP9 stream is read whole since 0.11.1, but nothing comes out yet, and its functions (`vp9_dec_*`) are not for callers. What follows is shared by all families unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 [encoder](#encoding-av1-srcav1_enccyr), and [H.264's](#decoding-h264-srch264_deccyr) [two](#encoding-h264-srch264_enccyr).
 
 ## Conventions

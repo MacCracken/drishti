@@ -40,7 +40,7 @@ item. These rules exist so no arc does that again.
 | **0.8.x** | **AV1** | decode + encode → 100% — **closed** | replaces dav1d + rav1e | 0.8.0–0.8.11, then 0.8.12 (the P(-1) pass, the user's decision) |
 | **0.9.x** | **H.264/AVC** | decode + encode → openh264 parity (progressive 8-bit 4:2:0, Constrained Baseline / Main / High) — **closed** | replaces openh264 | 0.9.0–0.9.7, then 0.9.8 (the P(-1) pass, the user's decision) |
 | **0.10.x** | **H.265/HEVC** | decode → 100% (Main and Main 10) — **closed** | replaces libde265 (encode out of charter) | 0.10.0–0.10.7, the last the P(-1) pass |
-| **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | 0.11.0 done (VP8 decodes); 0.11.1–0.11.10 planned, the last the P(-1) pass |
+| **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | 0.11.0 (VP8 decodes) and 0.11.1 (VP9 is read) done; 0.11.2–0.11.10 planned, the last the P(-1) pass |
 | **0.12.x** | **Audit** | cross-family security + correctness | find → adversarially verify → harden | — |
 | **0.13.x** | **Freeze + docs** | API freeze, benchmarks, consumer | no behavior change | — |
 | **1.0.0** | **Close-out** | clean cut, all criteria green | — | one |
@@ -402,7 +402,7 @@ gitignored `build/`. The judges, probed 2026-12-29, not estimated:
 | Release | Outcome (the acceptance test) | Batched work |
 |---|---|---|
 | **0.11.0** (cut 2026-12-29) | **VP8 decodes: 62 of 62 streams to the MD5 of every picture**, and every bool is the one libvpx reads. | **The gate first** (`make conformance-vp8`), suites and CI jobs of VP8's own (each codec by itself). Then all of RFC 6386: the frame header, segments, probabilities, modes and vectors, tokens with their partitions; the two transforms, prediction in versions 0 to 3, both loop filters, the golden and altref pictures; the streaming decoder (`vp8_decoder_*`). |
-| **0.11.1** | **Every VP9 header, and every bool of the tiles, read as libvpx reads them.** | Superframes, both headers, the probabilities with their adaptation (8.4), partitions, modes, vectors with their candidates, segments, coefficients. `make conformance-vp9`. |
+| **0.11.1** (cut 2026-12-29) | **Every VP9 header, and every bool of the tiles, read as libvpx reads them**: 314 of 314 streams, line for line. | Superframes, both headers, the probabilities with their adaptation (8.4), partitions, modes, vectors with their candidates, segments, coefficients. `make conformance-vp9`. |
 | **0.11.2** | **VP9's key and intra-only pictures are bit-exact**, in every profile. | The transforms of 4 to 32 and the lossless one, ten intra modes, the loop filter, tiles, 10 and 12 bits, the other chroma formats. |
 | **0.11.3** | **VP9 decodes: 314 of 314 streams to the MD5 of every picture.** | Prediction by one and two pictures, the four filters, references of another size, hidden and repeated pictures, layered streams; pictures wider than 16,384 samples (one stream is of 20,400). |
 | **0.11.4** | **Both decoders are hardened and fast enough to use.** The bar, the user's (2026-12-29): at most 1.5 times libvpx's CPU time without its SIMD. | Damaged and joined streams judged by both others, corpus fuzzers, allocation failures, the memory bound with a proof; vpxenc's streams of every setting; `make bench-vpx`. |
