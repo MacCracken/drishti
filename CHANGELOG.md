@@ -2,6 +2,27 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.3] - 2026-12-30
+
+**VP9 decodes.** Each of the 314 streams libvpx is tested with, in all four profiles, gives the MD5 published for every picture,
+through what a player calls. The pictures that nobody is shown are libvpx's too: 5,041 with the hidden and the repeated ones.
+
+### Added
+
+- **`vp9_decoder_*`**, VP9's streaming decoder: a chunk's bytes in, its picture out, as `vp8_decoder_*` is for VP8.
+  `vp9_decoder_decode` takes a frame or a superframe; hidden and repeated pictures, sizes that change at any frame, layered
+  streams (the largest layer comes out). `vp9_decoder_render_width`, `_render_height`, `_color_space` and `_full_range` say how
+  a picture asks to be shown. [`docs/api.md`](docs/api.md#decoding-vp9-srcvp9_deccyr) has it all, with a loop that is tested.
+- **Inter prediction** (`src/vp9_inter.cyr`, 8.5.2): one or two references, the four filters, references of another size from a
+  sixteenth to twice a frame's, in every chroma format and depth.
+- `make conformance-vp9` holds every picture to libvpx's trace and a player's to the published MD5s; the port of the standard's
+  text (`scripts/refs/vp9_pic_ref.py`) makes inter pictures too, 9,885 pictures of 2,000 drawn streams.
+
+### Changed
+
+- What of VP9's decoder was not for callers until now has the names of the other decoders: `vp9_dec_new`, `vp9_dec_reset`,
+  `vp9_dec_err` and `vp9_dec_set_limit` are `vp9_decoder_new`, `_reset`, `_err` and `_set_frame_size_limit`.
+
 ## [0.11.2] - 2026-12-29
 
 **VP9's key and intra-only pictures are bit-exact**, in all four profiles, 8 to 12 bits and every chroma format: the 470 that

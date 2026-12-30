@@ -48,6 +48,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
@@ -74,7 +75,8 @@ CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10}
 SEEDS = 50       # random streams a case, of all but the last
 HURT = 50        # damaged streams a case
 LARGE = 2        # large streams a case, of all but the last
-THINGS = 2172    # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
+LONG = 200       # pictures: a stream of more is a long one
+THINGS = 2179    # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
 TIMEOUT = 300    # seconds a program may take over one stream
 # why a frame is refused that libvpx reads: it hardly looks at what is behind the bools of a decoder, nor at whether the sizes of an index
 # are those of what is before it (docs/sources.md)
@@ -177,7 +179,11 @@ def bools_case(v, wd):
     with open(files[0], 'rb') as f:
         data = f.read()
     stream = ref.vp8.ivf(list(ref.chunks(data)), 16, 16)
-    theirs, code = traced(wd, files[0])
+    # (the few long ones, which the others would wait for, are decoded in both kinds of memory at the same time)
+    with ThreadPoolExecutor(3 if v.pictures > LONG else 1) as ex:
+        libvpx = ex.submit(traced, wd, files[0])
+        runs = [ex.submit(driven, os.path.join(wd, 'used' if poison else 'clean'), stream, poison) for poison in (False, True)]
+    theirs, code = libvpx.result()
     if code or not theirs:
         return 'libvpx does not decode it'
     shown = showing(data, theirs)
@@ -185,7 +191,7 @@ def bools_case(v, wd):
         return '%d pictures are shown, and there are %d MD5s' % (len(shown), len(files[1]))
     want = list(zip(shown, files[1]))
     for poison in (False, True):
-        got, why = driven(wd, stream, poison)
+        got, why = runs[poison].result()
         if got is None:
             return why
         bad = gate8.first_difference(got[0], theirs)
@@ -345,6 +351,14 @@ def case(v, sec):
     return sec, v.name, 'REGRESSED', got
 
 
+def weight(v, sec):
+    """how long a case takes, about, beside the others: a stream by its bytes, a case of the port's by what one of those is worth"""
+    at = os.path.join(gate8.VDIR, v.name)
+    if sec == 'bools':
+        return (os.path.getsize(at) if os.path.exists(at) else 0) + (v.pictures > LONG) * 10000000
+    return 300000
+
+
 def main():
     sections = os.environ.get('VP9_CONF_SECTIONS', ','.join(CASES)).split(',')
     unknown = [s for s in sections if s not in CASES]
@@ -369,7 +383,10 @@ def main():
     for v in draws + of['large']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):
             os.remove(os.path.join(WORK, 'had-' + v.name))
-    results = lib.run(jobs, int(os.environ.get('VP9_CONF_JOBS', str(os.cpu_count() or 4))))
+    # (the longest streams first, for the last of them alone would keep one processor; told in the list's order)
+    turn = sorted(range(len(jobs)), key=lambda i: -weight(*jobs[i][1]))
+    told = lib.run([jobs[i] for i in turn], int(os.environ.get('VP9_CONF_JOBS', str(os.cpu_count() or 4))))
+    results = [r for _, r in sorted(zip(turn, told), key=lambda x: x[0])]
     for sec in ('random', 'large'):
         if sec in sections and re.search(only, sec + '-all'):
             ran = [r for r in results if r[0] == sec]

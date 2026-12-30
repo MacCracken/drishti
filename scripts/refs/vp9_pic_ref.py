@@ -501,7 +501,14 @@ class Picture:
                 see(('vector cut', row != 2 * mv[0] >> sy, col != 2 * mv[1] >> sx))
             (px, xs), (py, ys) = scaled(x, col, sx, slot.w, s.w), scaled(y, row, sy, slot.h, s.h)
             last_x, last_y = (slot.w + sx >> sx) - 1, (slot.h + sy >> sy) - 1
-            preds.append(interpolated(slot.picture.planes[plane], last_x, last_y, px, py, xs, ys, w, h, s.t.filters[m.filter], s.depth))
+            def at(px, py):
+                return interpolated(slot.picture.planes[plane], last_x, last_y, px, py, xs, ys, w, h, s.t.filters[m.filter], s.depth)
+            preds.append(at(px, py))
+            if (xs, ys) != (16, 16):   # (in a picture of this one's size nothing is seen of a cut: all of the block is beyond an edge)
+                if row != 2 * mv[0] >> sy and at(px, scaled(y, 2 * mv[0] >> sy, sy, slot.h, s.h)[0]) != preds[-1]:
+                    see(('the cut shows', 'down', row < 2 * mv[0] >> sy, sy))
+                if col != 2 * mv[1] >> sx and at(scaled(x, 2 * mv[1] >> sx, sx, slot.w, s.w)[0], py) != preds[-1]:
+                    see(('the cut shows', 'across', col < 2 * mv[1] >> sx, sx))
             see(('moved', m.filter, bool(px & 15), bool(py & 15), xs == 16 and ys == 16, plane > 0, s.depth > 8))
             see(('from outside', px >> 4 < 3, py >> 4 < 3, (px + (w - 1) * xs >> 4) + 4 > last_x, (py + (h - 1) * ys >> 4) + 4 > last_y, xs == 16 and ys == 16))
             see(('step', xs, 0))
@@ -715,8 +722,9 @@ def leaf_levels(d):
 
 
 def leaf_inter(d):
-    """blocks out of planes that end anywhere around them, by every filter; three in four of samples that are the highest where a tap of
-    the block's first samples is above 0, and else 0, or the other way round: then the sums are as large as they can be"""
+    """blocks out of planes that end anywhere around them, by every filter; four in five of samples that are the highest where a tap of
+    the block's first samples is above 0, and else 0, or the other way round: then the sums are as large as they can be; or where the
+    taps of the first four together are, so that all four are cut at once"""
     every = other('vp9_ref').Tables().filters
     for _ in range(1600):
         depth, filters = 8 + 2 * d.below(3), every[d.below(4)]
@@ -726,16 +734,24 @@ def leaf_inter(d):
         pw, ph = 1 + d.below(2 * w + 12), 1 + d.below(2 * h + 12)
         xs = ys = 16
         if d.below(3) == 0:
-            xs = 1 + d.below(32)
-            ys = 1 + d.below(32) if d.below(4) else 16
+            one, close = d.below(4), d.below(2)   # (one way alone, or both; every step, or 15 to 17)
+            xs, ys = [(15 + d.below(3) if close else 1 + d.below(32)) if one != k else 16 for k in (1, 0)]
         px, py = d.below(16 * (pw + w + 16)) - 16 * (w + 8), d.below(16 * (ph + h + 16)) - 16 * (h + 8)
-        how, turned, top = d.below(4), d.below(2), (1 << depth) - 1
+        whole = d.below(6)   # (at whole samples one way, or both)
+        px, py = px & ~15 if whole in (0, 2) else px, py & ~15 if whole in (1, 2) else py
+        how, turned, top = d.below(5), d.below(2), (1 << depth) - 1
+        if how == 4:   # (the smooth filter near a whole sample is the one that can have four below 0 side by side)
+            filters, pw, xs = every[1], 2 * w + 12, 16
+            px = 16 * (3 + d.below(4)) + (1, 2, 14, 15)[d.below(4)]
         f = []
         for y in range(ph):
             f.append([])
             for x in range(pw):
-                a, b = filters[px & 15][x - (px >> 4) + 3 & 7] > 0, filters[py & 15][y - (py >> 4) + 3 & 7] > 0
-                f[-1].append(d.sample(depth) if how == 0 else top * ((a, b, a == b)[how - 1] ^ turned))
+                j, taps = x - (px >> 4) + 3, filters[px & 15]
+                a, b = taps[j & 7] > 0, filters[py & 15][y - (py >> 4) + 3 & 7] > 0
+                if how == 4:
+                    a = sum(taps[j - i] for i in range(4) if 0 <= j - i < 8) > 0
+                f[-1].append(d.sample(depth) if how == 0 else top * ((a, b, a == b, a)[how - 1] ^ turned))
         two, there = d.below(2), d.sample(depth)
         got = interpolated(f, pw - 1, ph - 1, px, py, xs, ys, w, h, filters, depth)
         for i, row in enumerate(got):
@@ -743,7 +759,27 @@ def leaf_inter(d):
                 d.fold((there ^ i + j & 3) + v + 1 >> 1 if two else v)
 
 
-LEAVES = (leaf_transforms, leaf_intra, leaf_loop, leaf_levels, leaf_lines, leaf_inter)
+def leaf_places(d):
+    """where a vector points: half of them near the ones that are cut, into references from a sixteenth of the frame's size to twice it"""
+    for _ in range(6000):
+        sub, size, n = d.below(2), 1 << d.below(4), 1 + d.below(300)
+        at, v = d.below(n), d.below(32767) - 16383
+        far, near = 64 + (size * 128 >> sub), d.below(4)
+        if near < 2:
+            v = ((-(at * 128 >> sub) - far, ((n - size - at) * 128 >> sub) + far - 16)[near] << sub) // 2 + d.below(7) - 3
+        v = kept(v, at, size, n, sub)
+        frame = 8 * n - d.below(8)
+        ref = 1 + d.below(2 * frame)
+        if 16 * ref < frame:
+            ref = frame
+        p, step = scaled((at * 8 >> sub) + 4 * d.below(2), v, sub, ref, frame)
+        for x in (v, v >> 16, p, p >> 16, p >> 48, step):
+            d.fold(x)
+        log = 1 + d.below(2)
+        d.fold(mean([d.below(41) - 20 for _ in range(1 << log)], 1 << log))
+
+
+LEAVES = (leaf_transforms, leaf_intra, leaf_loop, leaf_levels, leaf_lines, leaf_inter, leaf_places)
 
 
 def suite():

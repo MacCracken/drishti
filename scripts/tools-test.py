@@ -1393,7 +1393,7 @@ def gate_vp9(at):
     flat = [x for f in good for x in f]
     expect(g.showing(ivf, flat) == [0, 1, 2] and g.showing(ivf, [x.replace('F 1 0 1', 'F 1 0 0') for x in flat]) == [0, 2], 'the chunks that show a picture')
     md5 = [hashlib.md5(x).hexdigest() for x in (b'one', b'another', b'one')]
-    v = types.SimpleNamespace(name='v', seeds=range(2), files=lambda: ((os.path.join(at, 'v'), md5), None))
+    v = types.SimpleNamespace(name='v', seeds=range(2), pictures=3, files=lambda: ((os.path.join(at, 'v'), md5), None))
 
     def driver(lines=flat, summary='SUMMARY used=%d frames 3 passed 0 error 0 unlike 0', code=0, used=None, sees=True, yuv='oneanotherone',
                sizes=((0, 3), (1, 7), (2, 3))):
@@ -1563,7 +1563,7 @@ def gate_vp9_command(at):
             open(how[-1], 'w').close()
         return types.SimpleNamespace(returncode=built['code'], stdout='', stderr='')
     g.subprocess = types.SimpleNamespace(run=run, DEVNULL=0)
-    g.manifest = lambda: [types.SimpleNamespace(name='v%d' % n) for n in range(314)]
+    g.manifest = lambda: [types.SimpleNamespace(name='v%d' % n, pictures=n) for n in range(314)]
     g.case = lambda v, sec: (sec, v.name, 'MATCHED', '')
     g.lib.run = lambda jobs, n: [f(*a) for f, a in jobs]
     had = []

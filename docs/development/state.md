@@ -2474,11 +2474,11 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   840 damaged ones, of which the port says what is to be refused (`damaged`); 12 of up to 16,383 samples a side (`large`); the tables against the RFC's text (`tables`). A minute and a half.
 - `make conformance-vp9` (0.11.1) — VP9's gate: each of the 314 streams libvpx's own suite decodes
   (`tests/vp9/vectors.tsv`, cached as VP8's are), every header field, bool, coefficient, block, segment map and saved
-  probability held to a traced libvpx, and every key and intra-only picture, shown or not (0.11.2), those that are shown to
-  their published MD5 too, in memory full of garbage as well (`bools`); 2,000 streams drawn by a port of the
+  probability held to a traced libvpx, and every picture, shown or not (0.11.2, 0.11.3), those that a player gets to their
+  published MD5 too, in memory full of garbage as well (`bools`); 2,000 streams drawn by a port of the
   standard's text for what the 314 do not have, held to the port and libvpx (`random`: `scripts/refs/vp9_ref.py`,
   `vp9_pic_ref.py`); 18 with frames of up to 65,536 samples a side (`large`); 800 damaged ones, of which the port says what is to be refused, and libvpx with it but where it is known to be laxer
-  (`damaged`); the tables against the text (`tables`). Under two minutes.
+  (`damaged`); the tables against the text (`tables`). Five minutes.
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
   (`tests/h265/hevc_v1.tsv`, cached in the gitignored `build/h265-vectors/`), every parameter set, slice segment header
   and picture hash element by element against HM's trace (`hm`) and ffmpeg's (`ff`); every order count, reference mark
@@ -2757,12 +2757,13 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.11.3, VP9's inter pictures, and what a player calls** (roadmap § 0.11.x, agreed with the user 2026-12-29: eleven
-> releases, both decoders before both encoders). VP8 decodes since 0.11.0, VP9 is read since 0.11.1, and its key and intra-only
-> pictures are made since 0.11.2. The streams of both, their standards and a probe of what they use are in the gitignored
+> **NOW: 0.11.4, both decoders hardened and fast enough to use** (roadmap § 0.11.x, agreed with the user 2026-12-29: eleven
+> releases, both decoders before both encoders). VP8 decodes since 0.11.0 and VP9 since 0.11.3. The bar for speed is the user's:
+> at most 1.5 times libvpx's CPU time without its SIMD (`ref/libvpx-c`), where VP9 stands at 1.9 to 2.6 times on seven streams, by
+> cycles, and key frames alone at 3.3 to 3.8; VP8 has not been measured. The bound of VP9's memory is open where sizes change
+> (ADR 0002, 0.11.2). The streams of both, their standards and a probe of what they use are in the gitignored
 > `build/vpx-vectors/`, `build/vpx-spec/` and `build/vpx-plan/`; libvpx is built and traced by `scripts/refs/vpx_ref.py`, whose
-> trace has every picture, hidden ones and inter ones too. `vp9_residual` (`src/vp9_recon.cyr`) walks a block; `predict_inter`
-> comes in at the head of each plane. The slots have the pictures (`VP9SL_FRAME`), 0 for an inter frame so far. H.265 closed at 0.10.7 with its P(-1)
+> trace has every picture, hidden ones too. H.265 closed at 0.10.7 with its P(-1)
 > pass; what the auditors and reviewers made, each finding with its probe and its verdict, is in the gitignored
 > `build/p1-0107/` (`audit/md`, `audit/work/<ID>`, `review/verdicts.md`, `review/work`). From 0.10.7: what the decoder does
 > where a stream is not whole is one set of rules, and to change one means to change its row
