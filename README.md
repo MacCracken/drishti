@@ -106,10 +106,10 @@ streams, of 2,016 drawn by a port of the standard's text and of 800 damaged ones
 bool by bool. A stream is held to the standard's rule that nothing but zeros stands behind entropy coded data, which
 others do not ask for: of the bits of small streams 90 in 100 are noticed when they are turned, where 42 would be.
 
-**Gates at 0.11.0:** `make test` 100 suites, 136,781 assertions; `make fuzz` 7,513 assertions over sixteen harnesses; `make conformance` 9311 matched /
-0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0 skipped; `make
-conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 186 matched / 0 regressed / 0
-skipped.
+**Gates at 0.11.1:** `make test` 102 suites, 137,407 assertions; `make fuzz` 7,522 assertions over seventeen harnesses; `make
+conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
+skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 186 matched / 0 regressed / 0
+skipped; `make conformance-vp9` 381 matched / 0 regressed / 0 skipped.
 
 What is not done of the last family: VP9's pictures, and both encoders (VP8's has its bool coder and frame tag).
 

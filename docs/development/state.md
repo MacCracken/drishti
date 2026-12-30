@@ -31,7 +31,11 @@ picture yet.
   that are not key frames, and memory that runs out: the gate has a section `large` for the first, the suites the rest. The
   gate asks for the code of each refusal too now.
 - **Speed.** Neither measured nor worked on: that is 0.11.4's.
-- **Gates at the cut:** @@GATES
+- **Gates at the cut:** make test 102 suites, 137,407 assertions; fuzz 7,522 over seventeen harnesses; `make conformance-vp9`
+  381 / 0 / 0 and `make conformance-vp8` 186 / 0 / 0; `make conformance` 9311 / 0 / 0 / 0, `make conformance-h264` 1263 / 0 / 0
+  (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0, all three whole on a frozen copy from which the final code
+  differs in VP8's and VP9's own files and the version; 120,000 mutants of VP9's seeds; VP9's suites on aarch64 under qemu; every
+  step of CI's `checks` job in a clean clone without a video tool in reach.
 
 **0.11.0** — cut 2026-12-29. **VP8 decodes: 62 of 62 streams to the MD5 of every picture**, and every one of their 36 million
 bools is the one libvpx reads. Bites, each committed as it landed: the decoder with what holds it to libvpx; the pages, the
