@@ -386,8 +386,8 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   - where golden is to become altref and altref golden, altref changes first;
   - the transforms' numbers are 16 bits wide and wrap.
 - **libvpx 1.17.0** (BSD, https://chromium.googlesource.com/webm/libvpx) — the arc's judge, built from a pinned commit
-  in the gitignored `ref/` by `scripts/refs/vpx_ref.py`: once without SIMD, with its encoder, and once with a trace, for
-  VP8 so far, of every bool with its probability and of every frame's pictures whole. Nothing of it is in this
+  in the gitignored `ref/` by `scripts/refs/vpx_ref.py`: once without SIMD, with its encoder, and once with a trace, of
+  every bool with its probability and, for VP8, of every frame's pictures whole. Nothing of it is in this
   repository. Its test streams (62 of VP8, `tests/vp8/vectors.tsv`) have an MD5 for every picture. Where it is no judge:
   in version 3 it leaves chroma as it was where a vector, rounded, points just outside its border, so that samples of an
   older picture stay. It reads zeros behind the end of a token partition, shows the picture and calls it corrupted;
@@ -421,18 +421,25 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   - 9.3.2 has the probabilities of a partition the wrong way round: `kf_partition_probs` are those of intra frames;
   - 9.3.4 announces a special case for `more_coefs` and describes none. There is none: it is counted when it is read;
   - `mv_hp` and `mv_class0_hp` are counted where they are not read, as the 1 they then are (9.3, steps 1 and 2; libvpx too);
+  - Annex B.2.1 has the sizes in a superframe's index as f( SzBytes ), which by 9.1 would be so many bits, the highest first.
+    They are so many bytes, the lowest first, as libvpx and ffmpeg take them;
   - **behind the last bool of the compressed header and of every tile all is zero** (`exit_bool( )`, 9.2.3). drishti refuses a
     frame where it is not. **That is stricter than libvpx and ffmpeg**, a decision of 0.11.1: ffmpeg never looks, and
     libvpx takes what is behind a chunk's last tile for another frame, but not the up to eight bytes its reader has
-    already fetched. Each of the 12,437 decoders in libvpx's 314 streams keeps to it, and it is what tells damage: of
-    2,000 single bits turned in small streams 90% are refused with it and 40% without, where most of the others give
-    other data without a word (`vbool_dec_rest_is_zero` has the two places where it is asked);
-  - a chunk whose last byte looks like the end of a superframe index, without one, is one frame (B.4). libvpx refuses the
-    chunk and ffmpeg gave no picture of it;
+    already fetched. Each of the 12,437 decoders in libvpx's 314 streams keeps to it, libvpx's encoder cannot break it
+    (`vpx_stop_encode` writes 32 zeros and at most a byte of 0), and it is what tells damage: of 6,400 single bits turned
+    in the 16 small streams of `tests/vp9/seeds`, any bit of a stream as likely as another, 90% are refused with it and
+    42% without, where most of the others give other data without a word; with any frame as likely as another, 82% and
+    49% (0.11.1's review). What a hardware encoder leaves there nobody here has seen (`vbool_dec_rest_is_zero` has the two
+    places where it is asked);
+  - a chunk whose last byte looks like the end of a superframe index, without one, is one frame (B.4), although no frame
+    should end so (9.2.3). libvpx refuses the chunk and ffmpeg gave no picture of it;
   - an index that gives a frame no bytes, or more than are before it, is refused, all of the chunk; libvpx decodes the
     frames before the bad one;
   - bytes that are not zero behind a frame that is shown again are refused (6.1's `padding_bit`); libvpx takes them for
     another frame, ffmpeg does not look;
+  - a reference shall have the frame's profile and colour space (7.2) as well as its bit depth and subsampling. The last two
+    alone are asked for, as in libvpx: the others change nothing of what is read or predicted;
   - `feature_sign` 1 with absolute values "shall" not be (7.2.10) and is taken as it is, as in libvpx: the index is cut to
     0..255. Nor is it looked at whether the bits that fill the header's last byte are zero (6.1.1).
 - **libvpx**, of VP9: built and traced as for VP8 (`scripts/refs/vpx_ref.py`, THE TRACE of VP9): every field of the headers,
@@ -440,7 +447,12 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   it is drishti's for the 314 streams (`tests/vp9/vectors.tsv`) and 2,000 drawn ones. Read beside its results:
   `vp9/decoder/vp9_decodeframe.c`, `vp9_decodemv.c`, `vp9_detokenize.c`, `vp9_decoder.c` (what lasts from frame to frame; the
   superframe index), `vp9/vp9_dx_iface.c` (what of a chunk becomes a frame), `vpx_dsp/bitreader.h`
-  (`vpx_reader_has_error`: the end of the buffer), `vp9/encoder/vp9_encoder.c` (`vp9_level_defs`).
+  (`vpx_reader_has_error`: the end of the buffer), `vp9/encoder/vp9_encoder.c` (`vp9_level_defs`). Behind an error it keeps
+  the saved contexts and goes on at any intra-only frame, by probabilities that what was lost may have changed; drishti
+  goes on at one that begins its context anew, and passes over the others.
+- **ffmpeg** is no judge of an intra-only frame whose `frame_context_idx` is not 0 and which does not begin all contexts
+  anew: it gives other pictures than libvpx, where the standard (6.2 sets the index to 0), libvpx and drishti agree. With
+  that index 0 its pictures were libvpx's for 632 of 632 drawn streams (0.11.1's review).
 - **ffmpeg**, of VP9 so far: `libavcodec/vp9.c` ("YUV 4:2:0 not supported in profile %d"), field order and the profile's
   bit split. `tests/families/fuzz.cyr` (0.8.12) seeds its fuzzing with headers of streams ffmpeg encodes from testsrc2
   through libx264, libx265, libvpx and libvpx-vp9, copied in as hex.

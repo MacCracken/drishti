@@ -22,7 +22,7 @@ others 0.11.3's. AV1, H.264, H.265 and VP8 are as they were.
 - `docs/sources.md` says where the standard's text is wrong or silent, and where libvpx and ffmpeg are laxer than it. One of
   these is a decision: **behind the last bool of the compressed header and of every tile there is nothing but zeros**, as the
   standard has it, or the frame is refused. libvpx and ffmpeg do not hold a stream to that. All of libvpx's streams keep to it,
-  and it is what tells damage: of 2,000 single bits turned 90% are refused with it, 40% without.
+  and it is what tells damage: of 6,400 single bits turned in small streams 90% are refused with it, 42% without.
 
 ### Changed
 

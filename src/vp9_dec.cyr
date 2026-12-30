@@ -9,16 +9,19 @@
 # frame, or of one WebM or Matroska block.
 #
 # ERRORS stay, as in the other decoders: what comes behind one would be read by probabilities that are not there.
-# vp9_dec_reset goes on from the next frame that needs nothing from before it, a key frame or an intra-only one. What
-# comes before the first of these is VP9_ERR_NO_KEY_FRAME and is passed over: nothing stops.
+# vp9_dec_reset forgets the stream, and reading goes on from the next frame that needs nothing from before it: a key
+# frame, or an intra-only one that begins the context it is read with anew (reset_frame_context 3, or 2 and
+# frame_context_idx 0; or it is error resilient). What comes before the first of these is VP9_ERR_NO_KEY_FRAME and is
+# passed over: nothing stops. libvpx keeps the saved contexts over an error, and goes on at any intra-only frame, by
+# probabilities that the lost frames may have changed.
 #
 # DATA THAT END EARLY are DR_ERR_TRUNCATED, as in libvpx: a header, a tile or a decoder's bools that reach past their
 # bytes.
 #
 # DATA THAT END LATE are VP9_ERR_BAD_BOOLS: behind the last bool of the compressed header and of each tile there is
 # nothing but zeros (exit_bool( ), 9.2.3), and one bit turned in the middle seldom leaves it so. It is what tells most
-# damage: 90% of single bits turned are refused with it, 40% without. libvpx and ffmpeg do not hold a stream to it
-# (docs/sources.md); every stream of libvpx's own suite keeps to it.
+# damage: of the single bits of small streams nine in ten are refused with it when they are turned, four without.
+# libvpx and ffmpeg do not hold a stream to it (docs/sources.md); every stream of libvpx's own suite keeps to it.
 #
 # MEMORY (ADR 0002): what a frame says is kept for this one and the one before it, a record of 48 bytes and a pointer
 # for each 8x8 of each, with two maps of its segments: 114 bytes for 64 luma samples; 8 for each 8x8 across. Room that
@@ -331,7 +334,11 @@ fn vp9_dec_frame(d, buf, len): i64 {
     var size = load64(s + VP9S_HDR_SIZE);
     if (size > (buf + len - p)) { return DR_ERR_TRUNCATED; }
     var ctx = load64(s + VP9S_CTX);
-    if (((load64(s + VP9S_SAVED_ANY) >> ctx) & 1) == 0) { return VP9_ERR_NO_PROBS; }
+    if (((load64(s + VP9S_SAVED_ANY) >> ctx) & 1) == 0) {
+        if (load64(d + VP9D_ON) != 0) { return VP9_ERR_NO_PROBS; }
+        vp9_state_init(s);   # (an intra-only frame that is no beginning: as if it had not come)
+        return VP9_ERR_NO_KEY_FRAME;
+    }
     dr_copy(s + VP9S_PROBS, s + VP9S_SAVED + (ctx * VP9P_SIZE), VP9P_SIZE);
     dr_fill(s + VP9S_COUNTS, 0, VP9C_SIZE);
     var b = load64(d + VP9D_BOOLS);

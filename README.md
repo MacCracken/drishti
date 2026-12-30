@@ -22,7 +22,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, 
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 the shared YUV frame buffer, and the encoders' rate controller.
 
-## Status — 0.11.0: AV1, H.264 and H.265 closed and audited, VP8 decodes
+## Status — 0.11.1: AV1, H.264 and H.265 closed and audited, VP8 decodes, VP9 is read
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -104,7 +104,7 @@ probabilities with their adaptation, partitions, segments, modes, references, ve
 There is no picture yet, and nothing for a player to call: those are 0.11.2's and 0.11.3's. What is read of libvpx's 314
 streams, of 2,000 drawn by a port of the standard's text and of 800 damaged ones is held to libvpx and to that port,
 bool by bool. A stream is held to the standard's rule that nothing but zeros stands behind entropy coded data, which
-others do not ask for: 90 of 100 single bits turned are noticed so, where 40 would be.
+others do not ask for: of the bits of small streams 90 in 100 are noticed when they are turned, where 42 would be.
 
 **Gates at 0.11.0:** `make test` 100 suites, 136,781 assertions; `make fuzz` 7,513 assertions over sixteen harnesses; `make conformance` 9311 matched /
 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0 skipped; `make

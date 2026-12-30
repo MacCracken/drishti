@@ -14,7 +14,7 @@
 
 WHERE THE TEXT IS WRONG OR SILENT, and libvpx's trace says what is meant (docs/sources.md): the probabilities of a partition in an
 intra frame and in another are exchanged (9.3.2); a special case of more_coefs is announced and not described (9.3.4), and there is
-none: it is counted when it is read."""
+none: it is counted when it is read; the sizes in a superframe's index stand with their lowest byte first (Annex B.2.1)."""
 import hashlib
 import importlib.util
 import multiprocessing
@@ -187,6 +187,7 @@ class Refused(Exception):
 
 
 PADDING = 'padding that is not zero'
+NO_PROBS = 'probabilities that are not there'
 MOST = 1 << 18   # samples of a damaged frame that is read here
 
 
@@ -1132,7 +1133,7 @@ class Stream:
             self.saw.add(('shown again', self.shown))
             return
         if not self.saved[self.context]:
-            raise Refused('probabilities that are not there')
+            raise Refused(NO_PROBS)
         self.p = copied(self.saved[self.context])
         self.count = {name: shape(dims) for name, *dims in COUNTS}
         said = [bools(0, False)]
@@ -1804,7 +1805,8 @@ def begins(f):
 
 def outcomes(data, tables):
     """of each frame of an IVF file of damaged ones what a decoder is to do that conceals nothing: its lines; or ('passed', None) for
-    one that needs a frame before it where none was read, or ('refused', why), and then the ones up to the next that needs none are passed"""
+    one that needs a frame before it where none was read (an intra-only one too, by a context that no frame saved), or ('refused', why),
+    and then the ones up to the next that needs none are passed"""
     s, on, n = Stream(tables), False, 0
     for chunk in chunks(data):
         frames = superframe(chunk)
@@ -1821,7 +1823,7 @@ def outcomes(data, tables):
                     yield 'read', one_frame(s, f, n)
                     on = True
                 except Refused as x:
-                    yield 'refused', str(x)
+                    yield ('passed', None) if str(x) == NO_PROBS and not on else ('refused', str(x))
                     s, on = Stream(tables), False
             n += 1
 

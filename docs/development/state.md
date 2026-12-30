@@ -6,6 +6,26 @@
 
 ## Version
 
+**0.11.1** — cut 2026-12-29. **Every VP9 header, and every bool of the tiles, is read as libvpx reads them**: 314 of 314
+streams, line for line of a trace that has every header field, 313 million bools with their probabilities, every coefficient,
+what is said of each 8x8, the segment maps and the saved probabilities. Bites, each committed as it landed: the reading with
+what holds it to libvpx; what planted faults found; and what an independent review found. **The outcome holds.** There is no
+picture yet.
+- **How it is judged.** A port of the standard's text (`scripts/refs/vp9_ref.py`), written before the Cyrius and held to
+  libvpx on 313 of the streams (the last is too long for it), draws 2,000 others for what the 314 do not have: 1,459 things
+  between them, every format of the four profiles, up to 16 columns of tiles, references of another size, contexts begun anew
+  and left. drishti, libvpx and the port agree on every line of all of them, and drishti and libvpx on 1,149 streams of vpxenc's
+  with settings drawn at random.
+- **A decision.** Behind the last bool of a decoder the standard has nothing but zeros. libvpx and ffmpeg do not ask for it;
+  drishti does. Every stream of libvpx's suite keeps to it, and of 6,400 single bits turned 90% are refused with it and 42%
+  without. `docs/sources.md` has this and each other place where the text is wrong, silent or stricter than decoders are.
+- **What planted faults found.** Of 5,373 small ones 392 were seen by no suite. Those that could matter have tests now: wrong
+  headers at the decoder itself, tile columns where they change, references that differ in one thing of their format, vectors at
+  the ends of their range, every context of the references for every pair of neighbours. The rest change nothing.
+@@REVIEW
+- **Speed.** Neither measured nor worked on: that is 0.11.4's.
+- **Gates at the cut:** @@GATES
+
 **0.11.0** — cut 2026-12-29. **VP8 decodes: 62 of 62 streams to the MD5 of every picture**, and every one of their 36 million
 bools is the one libvpx reads. Bites, each committed as it landed: the decoder with what holds it to libvpx; the pages, the
 smoke test and the gate's own checks; and what planted faults and an independent review found. **The outcome holds.**
@@ -2694,10 +2714,13 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.11.1, every VP9 header and every bool of its tiles** (roadmap § 0.11.x, agreed with the user 2026-12-29: eleven
-> releases, both decoders before both encoders). VP8 decodes since 0.11.0. The streams of both, their standards and a probe of
-> what they use are in the gitignored `build/vpx-vectors/`, `build/vpx-spec/` and `build/vpx-plan/`; libvpx is built and
-> traced by `scripts/refs/vpx_ref.py`, which has VP8's trace alone so far. H.265 closed at 0.10.7 with its P(-1)
+> **NOW: 0.11.2, VP9's key and intra-only pictures** (roadmap § 0.11.x, agreed with the user 2026-12-29: eleven releases, both
+> decoders before both encoders). VP8 decodes since 0.11.0, VP9 is read since 0.11.1. The streams of both, their standards and a
+> probe of what they use are in the gitignored `build/vpx-vectors/`, `build/vpx-spec/` and `build/vpx-plan/`; libvpx is built
+> and traced by `scripts/refs/vpx_ref.py`. For who makes the pictures: `vp9_read_residual` (`src/vp9_token.cyr`) goes through a
+> block's transforms in the standard's order (6.4.21), with each one's coefficients, factors in, in `VP9TL_COEFS` until the next;
+> a block's record holds what prediction and the loop filter ask for, and the tile runs are one after another. The largest
+> published stream is 20,400 samples wide, more than a DrFrame has (`DR_FRAME_MAX_DIM`). H.265 closed at 0.10.7 with its P(-1)
 > pass; what the auditors and reviewers made, each finding with its probe and its verdict, is in the gitignored
 > `build/p1-0107/` (`audit/md`, `audit/work/<ID>`, `review/verdicts.md`, `review/work`). From 0.10.7: what the decoder does
 > where a stream is not whole is one set of rules, and to change one means to change its row
