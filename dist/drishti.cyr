@@ -79278,8 +79278,8 @@ fn vp9_loop_picture(s, f, grid): i64 {
 # vp9_decoder_reset forgets the stream, and reading goes on from the next frame that needs nothing from before it: a key
 # frame, or an intra-only one that begins the context it is read with anew (reset_frame_context 3, or 2 and
 # frame_context_idx 0; or it is error resilient). What comes before the first of these is VP9_ERR_NO_KEY_FRAME and is
-# passed over: nothing stops. libvpx keeps the saved contexts over an error, and goes on at any intra-only frame, by
-# probabilities that the lost frames may have changed.
+# passed over: nothing stops, unless it is an intra-only frame whose header is wrong. libvpx keeps the saved contexts
+# over an error, and goes on at any intra-only frame, by probabilities that the lost frames may have changed.
 #
 # DATA THAT END EARLY are DR_ERR_TRUNCATED, as in libvpx: a header, a tile or a decoder's bools that reach past their
 # bytes.
@@ -79315,7 +79315,7 @@ enum Vp9Dec {
     VP9D_POOL     = 112;    # the pictures
     VP9D_FRAME    = 120;    # that of the frame decoded last, or shown again; 0 where there is none
     VP9D_SHOWN    = 128;    # the picture that a chunk gave, held until the next one,
-    VP9D_SAYS     = 136;    # and how it is to be shown (vp9_says), kept when it is not held any more
+    VP9D_SAYS     = 136;    # and how the last one asks to be shown (vp9_says), kept when it is not held any more
     VP9D_KEY      = 144;    # 1 when there was a key frame in the last chunk
     VP9D_SIZE     = 152;
 }
@@ -79653,16 +79653,16 @@ fn vp9_dec_frame(d, buf, len): i64 {
         store64(d + VP9D_FRAME, load64(s + VP9S_SLOTS + (load64(s + VP9S_SHOWN) * VP9SL_SIZE) + VP9SL_FRAME));
         return DR_OK;
     }
-    e = vp9_dec_place(d);
-    if (e != DR_OK) { return e; }
-    var size = load64(s + VP9S_HDR_SIZE);
-    if (size > (buf + len - p)) { return DR_ERR_TRUNCATED; }
     var ctx = load64(s + VP9S_CTX);
     if (((load64(s + VP9S_SAVED_ANY) >> ctx) & 1) == 0) {
         if (load64(d + VP9D_ON) != 0) { return VP9_ERR_NO_PROBS; }
         vp9_state_init(s);   # (an intra-only frame that is no beginning: as if it had not come)
         return VP9_ERR_NO_KEY_FRAME;
     }
+    e = vp9_dec_place(d);
+    if (e != DR_OK) { return e; }
+    var size = load64(s + VP9S_HDR_SIZE);
+    if (size > (buf + len - p)) { return DR_ERR_TRUNCATED; }
     dr_copy(s + VP9S_PROBS, s + VP9S_SAVED + (ctx * VP9P_SIZE), VP9P_SIZE);
     dr_fill(s + VP9S_COUNTS, 0, VP9C_SIZE);
     var b = load64(d + VP9D_BOOLS);
@@ -79727,6 +79727,7 @@ fn vp9_decoder_decode(d, buf, len, out_err): i64 {
         return 0;
     }
     var s = load64(d + VP9D_STATE);
+    var says = load64(d + VP9D_SAYS);          # (a chunk that ends in an error gives no picture, and says nothing)
     var any = 0;
     var i = 0;
     while (i < n) {
@@ -79735,12 +79736,12 @@ fn vp9_decoder_decode(d, buf, len, out_err): i64 {
             any = 1;
             if (load64(s + VP9S_EXISTING) != 0) {
                 store64(d + VP9D_SHOWN, load64(d + VP9D_FRAME));
-                store64(d + VP9D_SAYS, load64(s + VP9S_SLOTS + (load64(s + VP9S_SHOWN) * VP9SL_SIZE) + VP9SL_SAYS));
+                says = load64(s + VP9S_SLOTS + (load64(s + VP9S_SHOWN) * VP9SL_SIZE) + VP9SL_SAYS);
             } else {
                 if (load64(s + VP9S_TYPE) == VP9_KEY_FRAME) { store64(d + VP9D_KEY, 1); }
                 if (load64(s + VP9S_SHOW) != 0) {
                     store64(d + VP9D_SHOWN, load64(d + VP9D_FRAME));
-                    store64(d + VP9D_SAYS, vp9_says(s));
+                    says = vp9_says(s);
                 }
             }
         } elif (e != VP9_ERR_NO_KEY_FRAME) {
@@ -79750,6 +79751,7 @@ fn vp9_decoder_decode(d, buf, len, out_err): i64 {
         i = i + 1;
     }
     if (any == 0) { store64(out_err, VP9_ERR_NO_KEY_FRAME); }
+    store64(d + VP9D_SAYS, says);
     return load64(d + VP9D_SHOWN);
 }
 # 1 when there was a key frame in the last chunk that had any bytes: a decode can begin at it

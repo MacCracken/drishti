@@ -726,11 +726,13 @@ def leaf_inter(d):
     the block's first samples is above 0, and else 0, or the other way round: then the sums are as large as they can be; or where the
     taps of the first four together are, so that all four are cut at once"""
     every = other('vp9_ref').Tables().filters
-    for _ in range(1600):
-        depth, filters = 8 + 2 * d.below(3), every[d.below(4)]
+    for i in range(1600):
+        depth, filters, most = 8 + 2 * d.below(3), every[d.below(4)], i % 40 == 39   # (most: all the working memory there is)
         w, h = 4 << d.below(3), 4 << d.below(3)
         if d.below(40) == 0:
             w, h = 64, 4 << d.below(5)
+        if most:
+            w = h = 64
         pw, ph = 1 + d.below(2 * w + 12), 1 + d.below(2 * h + 12)
         xs = ys = 16
         if d.below(3) == 0:
@@ -740,6 +742,8 @@ def leaf_inter(d):
         whole = d.below(6)   # (at whole samples one way, or both)
         px, py = px & ~15 if whole in (0, 2) else px, py & ~15 if whole in (1, 2) else py
         how, turned, top = d.below(5), d.below(2), (1 << depth) - 1
+        if most:
+            xs, ys, px, py, how = 32, 32, px | 15, py | 15, how & 3
         if how == 4:   # (the smooth filter near a whole sample is the one that can have four below 0 side by side)
             filters, pw, xs = every[1], 2 * w + 12, 16
             px = 16 * (3 + d.below(4)) + (1, 2, 14, 15)[d.below(4)]

@@ -189,8 +189,8 @@ The pictures come out of a pool, as VP8's do. Nine are held at most, those of th
 and the one that is made, each of two bytes a sample in whole superblocks of 64x64: where every frame has one size, 27 bytes for
 each luma sample in 4:2:0, 54 in 4:4:4. **Where sizes change it is more**: a picture that must grow is made twice as large as the
 old one at least, and leaves that behind. 40 intra-only frames, of 900x1024 and then of 1024x1024, left ten pictures in the pool of
-17 times the largest one's size together, and about 24 times that size had been taken (0.11.2's review). The bound, with a
-proof, is 0.11.4's.
+17 times the largest one's size together, and about 24 times that size had been taken (0.11.2's review); 60 of six sizes, each one
+superblock past the room there was, took 32.65 times the largest (0.11.3's review). The bound, with a proof, is 0.11.4's.
 
 A frame of a few bytes can ask for a picture of 2^28 samples, 800 MB, before its data turn out to be too short: who decodes what
 they do not trust says `vp9_decoder_set_frame_size_limit`. It counts the samples of the frame, and a picture is made in whole superblocks: one of

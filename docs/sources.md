@@ -444,7 +444,7 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
     room for (8 + BitDepth bits), which it says no stream shall have: libvpx's C code keeps 32 bits, its SIMD and ffmpeg
     16, and drishti all of it, so each makes another picture of such a stream, and there is none to hold drishti to;
   - Read for 0.11.3: 8.5.2 (inter prediction) and 8.10. It is right as written too: port, libvpx and drishti agreed at once, on
-  XX
+    every picture of the 314 streams and of the drawn ones, with references from a sixteenth of this frame's size to twice it. Two
     things in it look like slips and are not: the fraction of a chroma block's place in a scaled reference is taken of its place
     in luma (8.5.2.3), and the lower block of a small 4:2:2 one has the mean of the blocks 1 and 2 (8.5.2.1, which says so
     itself);

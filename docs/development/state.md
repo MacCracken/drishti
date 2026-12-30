@@ -6,6 +6,28 @@
 
 ## Version
 
+**0.11.3** — cut 2026-12-30. **VP9 decodes**: each of libvpx's 314 streams, in every profile, gives the MD5 published for every
+picture, through the function a player calls. Bites, each committed as it landed: the pictures and the decoder with what holds
+them to libvpx; what planted faults found; and what a fresh review found.
+- **What there is.** `src/vp9_inter.cyr` (8.5.2): one or two references, four filters of 8 taps, four samples at a time in a word,
+  references from a sixteenth to twice a frame's size. `vp9_decoder_*` (`src/vp9_dec.cyr`): a chunk in, its picture out, hidden,
+  repeated and layered ones as libvpx gives them, and what a picture says of how it is to be shown.
+- **How it is judged.** libvpx's trace has a sum of every picture, the hidden ones too: 5,041 of the 314 streams are its own.
+  The port of the standard makes inter pictures as well; nothing had to be read otherwise than it is written, and port, libvpx
+  and drishti agreed at the first try on the streams and on 9,885 pictures of 2,000 drawn ones, whose references come in every
+  step from 1 to 32 sixteenths. The gate's driver decodes each file a second time as a player does.
+- **What planted faults found.** Of 3,111 in the new module, the block walk, the decoder and the loop filter, 200 lived. Most
+  change nothing that can be seen; those that could matter are noticed now (four results below zero side by side in one word, a
+  reference scaled one way alone, a vector that is cut in a smaller reference, a shown slot's own size). The loop filter's rules
+  for inter blocks, which nobody could judge in 0.11.2, are held by the streams.
+- **A drawn stream that broke the standard.** One of the large ones differed from libvpx: a transform's value had no room
+  (8.6.2), and the standard has no picture of it. Large streams are drawn without pictures, so nobody had looked; they keep to
+  coefficients that fit now.
+REVIEW
+- **Speed.** Not worked on (0.11.4), and measured roughly, in cycles beside other work: 1.9 to 2.6 times libvpx without SIMD on
+  seven streams of the suite.
+GATES
+
 **0.11.2** — cut 2026-12-29. **VP9's key and intra-only pictures are bit-exact**, in every profile: the 470 of libvpx's 314
 streams, shown or hidden, are libvpx's sample for sample, and each that a player gets has its published MD5. Bites, each committed as
 it landed: the pictures with what holds them to libvpx; what planted faults found; and what a fresh review found. **The outcome
