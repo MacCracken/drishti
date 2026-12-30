@@ -59,6 +59,8 @@ class Line:
 
     def B(self, a, b, angle, flip):
         T = self.T
+        if angle & 31 == 16:   # (what a turn of 45 degrees may add up first, before one multiplication for both)
+            self.wide |= any(not -self.most <= v < self.most for v in (T[a] + T[b], T[a] - T[b]))
         x, y = T[a] * cos64(angle) - T[b] * sin64(angle), T[a] * sin64(angle) + T[b] * cos64(angle)
         if flip:
             x, y = y, x

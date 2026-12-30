@@ -102,8 +102,8 @@ and why. A frame cut short is an error, not a guess. Its speed has not been work
 **VP9, its key and intra-only pictures.** All of its syntax in the four profiles, 8 to 12 bits, every chroma format: superframes, both headers, the
 probabilities with their adaptation, partitions, segments, modes, references, vectors with their candidates, coefficients.
 Of frames that refer to no other the picture too: every transform, the ten intra modes, the loop filter. Inter pictures, and
-what a player calls, are 0.11.3's. What is read of libvpx's 314 streams, of 2,018 drawn by a port of the standard's text and of
-800 damaged ones is held to libvpx and to that port, bool by bool, and each of those pictures sample by sample. A stream is held to the standard's rule that nothing but zeros stands behind entropy coded data, which
+what a player calls, are 0.11.3's. What is read of libvpx's 314 streams is held to libvpx bool by bool, and each of those pictures
+sample by sample; so are 2,018 streams drawn by a port of the standard's text and 800 damaged ones, and they to that port too. A stream is held to the standard's rule that nothing but zeros stands behind entropy coded data, which
 others do not ask for: of the bits of small streams 90 in 100 are noticed when they are turned, where 42 would be.
 
 **Gates at 0.11.1:** `make test` 102 suites, 137,407 assertions; `make fuzz` 7,522 assertions over seventeen harnesses; `make

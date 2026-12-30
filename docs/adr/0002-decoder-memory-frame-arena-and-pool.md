@@ -179,11 +179,16 @@ The one-shot entry points: `av1_decode_frame` and `av1_decode_obus` take from th
 
 ## Amendment (0.11.2): VP9's pictures
 
-The pictures come out of a pool, as VP8's do: those of the eight slots that later frames may refer to (8.10) and the one that is
-made, nine at most, each of two bytes a sample in whole superblocks of 64x64. In 4:2:0 that is 27 bytes for each luma sample of
-the largest frame, in 4:4:4 54. A frame of a few bytes can ask for one of 2^28 samples, 800 MB, before its data turn out to be too
-short: who decodes what they do not trust says `vp9_dec_set_limit`. What a pool abandons where sizes change, and a proof of the
-bound, are 0.11.4's.
+The pictures come out of a pool, as VP8's do. Nine are held at most, those of the eight slots that later frames may refer to (8.10)
+and the one that is made, each of two bytes a sample in whole superblocks of 64x64: where every frame has one size, 27 bytes for
+each luma sample in 4:2:0, 54 in 4:4:4. **Where sizes change it is more**: a picture that must grow is made twice as large as the
+old one at least, and leaves that behind. 40 intra-only frames, of 900x1024 and then of 1024x1024, left ten pictures in the pool of
+17 times the largest one's size together, and about 24 times that size had been taken (0.11.2's review). The bound, with a
+proof, is 0.11.4's.
+
+A frame of a few bytes can ask for a picture of 2^28 samples, 800 MB, before its data turn out to be too short: who decodes what
+they do not trust says `vp9_dec_set_limit`. It counts the samples of the frame, and a picture is made in whole superblocks: one of
+65,536 x 1 samples takes as much as one of 65,536 x 64.
 
 ## Amendment (0.11.1): what is kept of a VP9 frame
 

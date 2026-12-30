@@ -6,8 +6,8 @@
 
 ## Version
 
-**0.11.2** — cut 2026-12-29. **VP9's key and intra-only pictures are bit-exact**, in every profile: the 475 of libvpx's 314
-streams, shown or hidden, are libvpx's sample for sample, and each that is shown has its published MD5. Bites, each committed as
+**0.11.2** — cut 2026-12-29. **VP9's key and intra-only pictures are bit-exact**, in every profile: the 470 of libvpx's 314
+streams, shown or hidden, are libvpx's sample for sample, and each that a player gets has its published MD5. Bites, each committed as
 it landed: the pictures with what holds them to libvpx; what planted faults found; and what a fresh review found. **The outcome
 holds.** Inter frames are read and have no picture yet.
 - **How it is judged.** A port of the standard's text (`scripts/refs/vp9_pic_ref.py`) makes each picture a sample at a time, and
@@ -18,7 +18,11 @@ holds.** Inter frames are read and have no picture yet.
   first. Those that could matter are seen now: constants of the longest transforms, which a sample's cut had hidden; a filter's
   extremes; a row written below a square; chroma's edges where the frame ends in the middle of its eight samples. The last only
   shows in memory that looks like samples: beside the pattern a suite fills it with no edge is ever filtered.
-@@REVIEW
+- **What a fresh review found.** No wrong picture in some 24,400 more, 842 of its streams vpxenc's of odd sizes, segments, filter
+  settings, every format and depth; nothing out of place in 319,000 pictures made with every load and store checked, of hostile
+  streams from 1x1 to 65,536 a side. What it did find: the pool's memory where sizes change is more than the ADR said, a limit
+  counts a frame's samples and not its superblocks' (both said there now, and 0.11.4's), a condition of the standard's on turns
+  of 45 degrees that the port did not ask for, and inexact words.
 - **Speed.** Not worked on (0.11.4): 3.3 to 3.8 times the cycles of libvpx without SIMD for key frames of 640x360.
 - **For 0.11.3**: the loop filter's rules for inter blocks (which level a mode has, edges without coefficients) are written and
   judged by nobody yet; the faults that wait for it are in the gitignored `build/vpx-tools/unseen-0112.txt`.

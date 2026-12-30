@@ -4,8 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.11.2] - 2026-12-29
 
-**VP9's key and intra-only pictures are bit-exact**, in all four profiles, 8 to 12 bits and every chroma format: the 475 that
-libvpx's 314 streams have, shown or hidden, are sample for sample libvpx's, and each that is shown has the MD5 published for it.
+**VP9's key and intra-only pictures are bit-exact**, in all four profiles, 8 to 12 bits and every chroma format: the 470 that
+libvpx's 314 streams have, shown or hidden, are sample for sample libvpx's, five of them shown a second time too, and each that
+a player gets has the MD5 published for it.
 Inter frames are read and have no picture yet (0.11.3), and there is still nothing for a player to call.
 
 ### Added
