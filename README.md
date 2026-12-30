@@ -22,7 +22,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, 
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 the shared YUV frame buffer, and the encoders' rate controller.
 
-## Status — 0.11.2: AV1, H.264 and H.265 closed and audited, VP8 and VP9 decode
+## Status — 0.11.3: AV1, H.264 and H.265 closed and audited, VP8 and VP9 decode
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -107,7 +107,7 @@ damaged ones, and they to that port too. A stream is held to the standard's rule
 coded data, which others do not ask for: of the bits of small streams 90 in 100 are noticed when they are turned, where 42
 would be. Its speed and the bound of its memory are 0.11.4's.
 
-**Gates at 0.11.2:** `make test` 103 suites, 137,689 assertions; `make fuzz` 7,523 assertions over seventeen harnesses; `make
+**Gates at 0.11.3:** `make test` 103 suites, 137,689 assertions; `make fuzz` 7,523 assertions over seventeen harnesses; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
 skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 186 matched / 0 regressed / 0
 skipped; `make conformance-vp9` 382 matched / 0 regressed / 0 skipped.

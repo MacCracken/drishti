@@ -23,7 +23,12 @@ them to libvpx; what planted faults found; and what a fresh review found.
 - **A drawn stream that broke the standard.** One of the large ones differed from libvpx: a transform's value had no room
   (8.6.2), and the standard has no picture of it. Large streams are drawn without pictures, so nobody had looked; they keep to
   coefficients that fit now.
-REVIEW
+- **What a fresh review found.** No wrong picture in some 30,000 more, of drawn streams with a new size at most frames, of 992 of
+  vpxenc's with its settings at random and of 74 layered ones, and nothing out of place in 10.9 billion checked loads and stores
+  of hostile streams. What it did find: three faults that no test would have noticed (how a hidden picture asks to be shown, the
+  key flag behind an intra-only frame, the last rows of the working memory), all three noticed now; a size said of a picture that
+  an error kept back, and an intra-only frame passed over only when it was whole, both repaired; the pool at 33 times the largest
+  picture, not 24 (0.11.4's); and sentences of the API's page that were short of the truth.
 - **Speed.** Not worked on (0.11.4), and measured roughly, in cycles beside other work: 1.9 to 2.6 times libvpx without SIMD on
   seven streams of the suite.
 GATES
