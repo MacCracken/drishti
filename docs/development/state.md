@@ -6,6 +6,24 @@
 
 ## Version
 
+**0.11.2** — cut 2026-12-29. **VP9's key and intra-only pictures are bit-exact**, in every profile: the 475 of libvpx's 314
+streams, shown or hidden, are libvpx's sample for sample, and each that is shown has its published MD5. Bites, each committed as
+it landed: the pictures with what holds them to libvpx; what planted faults found; and what a fresh review found. **The outcome
+holds.** Inter frames are read and have no picture yet.
+- **How it is judged.** A port of the standard's text (`scripts/refs/vp9_pic_ref.py`) makes each picture a sample at a time, and
+  found nothing to be read otherwise than it is written. It draws 2,000 streams with coefficients that fit (8.6.2), 3,864 intra
+  pictures with every mode, size and neighbourhood, every transform and every way of the filter: drishti, libvpx and the port
+  agree on all of them. `tests/vp9_recon.tcyr` asks each small function by itself, at the ends of its range.
+- **What planted faults found.** Of 3,042 in the four new files and @@DEC in the decoder's, @@UNSEEN were seen by no suite at
+  first. Those that could matter are seen now: constants of the longest transforms, which a sample's cut had hidden; a filter's
+  extremes; a row written below a square; chroma's edges where the frame ends in the middle of its eight samples. The last only
+  shows in memory that looks like samples: beside the pattern a suite fills it with no edge is ever filtered.
+@@REVIEW
+- **Speed.** Not worked on (0.11.4): 3.3 to 3.8 times the cycles of libvpx without SIMD for key frames of 640x360.
+- **For 0.11.3**: the loop filter's rules for inter blocks (which level a mode has, edges without coefficients) are written and
+  judged by nobody yet; the faults that wait for it are in the gitignored `build/vpx-tools/unseen-0112.txt`.
+- **Gates at the cut:** @@GATES
+
 **0.11.1** — cut 2026-12-29. **Every VP9 header, and every bool of the tiles, is read as libvpx reads them**: 314 of 314
 streams, line for line of a trace that has every header field, 313 million bools with their probabilities, every coefficient,
 what is said of each 8x8, the segment maps and the saved probabilities. Bites, each committed as it landed: the reading with
@@ -2730,13 +2748,12 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.11.2, VP9's key and intra-only pictures** (roadmap § 0.11.x, agreed with the user 2026-12-29: eleven releases, both
-> decoders before both encoders). VP8 decodes since 0.11.0, VP9 is read since 0.11.1. The streams of both, their standards and a
-> probe of what they use are in the gitignored `build/vpx-vectors/`, `build/vpx-spec/` and `build/vpx-plan/`; libvpx is built
-> and traced by `scripts/refs/vpx_ref.py`. For who makes the pictures: `vp9_read_residual` (`src/vp9_token.cyr`) goes through a
-> block's transforms in the standard's order (6.4.21), with each one's coefficients, factors in, in `VP9TL_COEFS` until the next;
-> a block's record holds what prediction and the loop filter ask for, and the tile runs are one after another. The largest
-> published stream is 20,400 samples wide, more than a DrFrame has (`DR_FRAME_MAX_DIM`). H.265 closed at 0.10.7 with its P(-1)
+> **NOW: 0.11.3, VP9's inter pictures, and what a player calls** (roadmap § 0.11.x, agreed with the user 2026-12-29: eleven
+> releases, both decoders before both encoders). VP8 decodes since 0.11.0, VP9 is read since 0.11.1, and its key and intra-only
+> pictures are made since 0.11.2. The streams of both, their standards and a probe of what they use are in the gitignored
+> `build/vpx-vectors/`, `build/vpx-spec/` and `build/vpx-plan/`; libvpx is built and traced by `scripts/refs/vpx_ref.py`, whose
+> trace has every picture, hidden ones and inter ones too. `vp9_residual` (`src/vp9_recon.cyr`) walks a block; `predict_inter`
+> comes in at the head of each plane. The slots have the pictures (`VP9SL_FRAME`), 0 for an inter frame so far. H.265 closed at 0.10.7 with its P(-1)
 > pass; what the auditors and reviewers made, each finding with its probe and its verdict, is in the gitignored
 > `build/p1-0107/` (`audit/md`, `audit/work/<ID>`, `review/verdicts.md`, `review/work`). From 0.10.7: what the decoder does
 > where a stream is not whole is one set of rules, and to change one means to change its row
