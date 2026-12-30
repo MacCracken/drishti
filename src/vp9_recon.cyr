@@ -1,12 +1,10 @@
-# @public — drishti VP9: a block's samples (residual( ), 6.4.21, with 8.5.1 and 8.6.2; 0.11.2): transform by transform
-# what is predicted from the picture as far as it is made, the coefficients read, and their residue on top.
+# @public — drishti VP9: a block's samples (residual( ), 6.4.21, with 8.5 and 8.6.2; 0.11.2): plane by plane what is
+# predicted of an inter block, all at once; then transform by transform what is predicted of an intra block from the
+# picture as far as it is made, the coefficients read, and their residue on top.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill), src/vpx_bool.cyr,
-# src/vp9_tab.cyr, src/vp9_hdr.cyr, src/vp9_mv.cyr (the block's record, the tile), src/vp9_token.cyr, src/vp9_itx.cyr
-# and src/vp9_intra.cyr. Every symbol carries the vp9_ prefix.
-#
-# WHERE THERE IS NO PICTURE (VP9TL_PLANES 0) the coefficients are read and dropped: an inter frame has none yet
-# (0.11.3).
+# src/vp9_tab.cyr, src/vp9_hdr.cyr, src/vp9_mv.cyr (the block's record, the tile), src/vp9_token.cyr, src/vp9_itx.cyr,
+# src/vp9_intra.cyr and src/vp9_inter.cyr. Every symbol carries the vp9_ prefix.
 #
 # A TRANSFORM may lie over the frame's lower or right edge, and its samples there are made and never asked for: a
 # picture has room for whole superblocks.
@@ -45,21 +43,21 @@ fn vp9_residual(t): i64 {
         var left = t + VP9TL_LEFT_NZ + (plane * 16) + (y0 & 15);
         var w = wide >> ssx;
         var h = high >> ssy;
-        var p = load64(t + VP9TL_PLANES + (plane * 8));
         var stride = load64(t + VP9TL_STRIDES + (plane * 8));
-        var predicts = (inter == 0) && (p != 0);
+        var p = load64(t + VP9TL_PLANES + (plane * 8)) + (y0 * 4 * stride) + (x0 * 8);
+        var in_w = ((load64(s + VP9S_COLS) * 2) >> ssx) - x0;   # what of the block is inside the frame, and beyond
+        var in_h = ((load64(s + VP9S_ROWS) * 2) >> ssy) - y0;
+        if (inter != 0) { vp9_inter(t, plane, x0 * 4, y0 * 4, w * 4, h * 4, in_w * 4, in_h * 4, p, stride); }
         if (skip != 0) {
             dr_fill(above, 0, w);
             dr_fill(left, 0, h);
-            if (predicts == 0) { plane = plane + 1; continue; }
+            if (inter != 0) { plane = plane + 1; continue; }
         }
         var step = 1 << tx;
         var n = 16 << (tx * 2);
         var at = ((tx * 4) + ((plane > 0) * 2) + inter) * 36;
-        var xs = ((load64(s + VP9S_COLS) * 2) >> ssx) - x0;   # what of the block is inside the frame, and beyond
-        var ys = ((load64(s + VP9S_ROWS) * 2) >> ssy) - y0;
-        var in_w = xs;
-        var in_h = ys;
+        var xs = in_w;
+        var ys = in_h;
         if (xs > w) { xs = w; }
         if (ys > h) { ys = h; }
         var scan = vp9_scan(tx, 0);
@@ -69,7 +67,6 @@ fn vp9_residual(t): i64 {
         if (plane > 0) { mode = load8(m + VP9MI_UVMODE); }
         var is_up = load64(t + VP9TL_UP) != 0;
         var is_left = load64(t + VP9TL_LEFT) != 0;
-        if (p != 0) { p = p + (y0 * 4 * stride) + (x0 * 8); }
         var y = 0;
         while (y < ys) {
             var x = 0;
@@ -77,7 +74,7 @@ fn vp9_residual(t): i64 {
                 if ((plane == 0) && (tx == 0) && (inter == 0)) {
                     mode = load8(m + VP9MI_SUB + ((y & 1) * 2) + (x & 1));
                 }
-                if (predicts != 0) {
+                if (inter == 0) {
                     vp9_intra(p + (x * 8), stride, mode, 4 * step, is_up || (y > 0), is_left || (x > 0),
                       (tx == 0) && ((x + 1) < w), (in_w - x) * 4, (in_h - y) * 4, depth);
                 }
@@ -93,15 +90,13 @@ fn vp9_residual(t): i64 {
                     vp9_set_nz(left + y, tx, some, ys - y);
                     if (some != 0) {
                         total = total + 1;
-                        if (p != 0) {
-                            vp9_itx_add(p + (x * 8), stride, coefs, tx + 2, load64(t + VP9TL_MOST), type, depth,
-                              load64(t + VP9TL_WORK));
-                        } else { dr_fill(coefs, 0, n * 4); }
+                        vp9_itx_add(p + (x * 8), stride, coefs, tx + 2, load64(t + VP9TL_MOST), type, depth,
+                          load64(t + VP9TL_WORK));
                     }
                 }
                 x = x + step;
             }
-            if (p != 0) { p = p + (step * 4 * stride); }
+            p = p + (step * 4 * stride);
             y = y + step;
         }
         plane = plane + 1;

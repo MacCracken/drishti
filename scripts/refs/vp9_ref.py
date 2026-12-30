@@ -7,7 +7,7 @@
   vp9_ref.py leaves           tests/vp9/leaves.cyr: the contexts of the references (9.3.2) for all that can be above and on the left
   vp9_ref.py drawn SEED FILE  a stream drawn at random, which is a valid one: what the port reads is chosen as it asks for it
   vp9_ref.py read FILE        what every frame of a file says, IVF or WebM, in the lines of scripts/refs/vpx_ref.py's trace: that this
-                              port reads as libvpx does (with the pictures of intra frames: scripts/refs/vp9_pic_ref.py read)
+                              port reads as libvpx does (with the pictures: scripts/refs/vp9_pic_ref.py read)
 
   vp9_ref.py text             build/vpx-spec/vp9-spec.txt, which all of these read: the words of the "VP9 Bitstream & Decoding
                               Process Specification" v0.7 of 2017-02-22, out of its PDF beside it, by PyMuPDF
@@ -113,6 +113,7 @@ class Tables:
         self.extra = shaped(array(t, 'extra_bits', 33), 11, 3)
         self.wide, self.high = array(t, 'num_4x4_blocks_wide_lookup', 13), array(t, 'num_4x4_blocks_high_lookup', 13)
         self.group = array(t, 'size_group_lookup', 13)
+        self.filters = shaped(array(t, 'subpel_filters', 4 * 16 * 8), 4, 16, 8)   # 8.5.2.4
         self.mode_2_counter = array(t, 'mode_2_counter', 14)
         self.dc_q = quantizers(t, 'dc_qlookup')   # 8.6.1
         self.ac_q = quantizers(t, 'ac_qlookup')
@@ -224,15 +225,18 @@ class Block:
 
 
 class Slot:
-    """what a frame that can be referred to is (8.10)"""
+    """what a frame that can be referred to is (8.10); picture: vp9_pic_ref.py's, or None"""
 
-    def __init__(self, w, h, ssx, ssy, depth, said=None):
-        self.w, self.h, self.format, self.said = w, h, (ssx, ssy, depth), said   # said: its picture's line p, where one was made
+    def __init__(self, w, h, ssx, ssy, depth, picture=None):
+        self.w, self.h, self.format, self.picture = w, h, (ssx, ssy, depth), picture
+
+    def __deepcopy__(self, _):   # (it stays as it is from here on)
+        return self
 
 
 class Stream:
     """the state from frame to frame, and the reading of one (6.1 to 6.5, 8.3, 8.4, 8.10, 9.3); pictures: vp9_pic_ref.py's module, which
-    makes the pictures of intra frames, or None"""
+    makes the pictures, or None"""
 
     def __init__(self, tables, pictures=None):
         self.t, self.pictures, self.picture = tables, pictures, None
@@ -1046,6 +1050,12 @@ class Stream:
             x0, y0 = m.col * 8 >> sx >> 2, m.row * 8 >> sy >> 2   # in fours of samples
             xs, ys = self.cols * 2 >> sx, self.rows * 2 >> sy
             above, left = self.above_nz[plane], self.left_nz[plane]
+            if inter and self.picture:
+                if m.size < B8:
+                    for i in range(w * h):
+                        self.picture.inter(m, plane, 4 * (x0 + i % w), 4 * (y0 + i // w), 4, 4, i)
+                else:
+                    self.picture.inter(m, plane, 4 * x0, 4 * y0, 4 * w, 4 * h, 0)
             index = 0
             for y in range(y0, y0 + h, step):
                 for x in range(x0, x0 + w, step):
@@ -1168,7 +1178,7 @@ class Stream:
         self.above_part, self.above_pred = [0] * (wide + 8), [0] * (wide + 8)
         self.grid = [[None] * self.cols for _ in range(self.rows)]
         self.segment_ids = [[0] * self.cols for _ in range(self.rows)]
-        self.picture = self.pictures.Picture(self) if self.pictures and self.intra else None
+        self.picture = self.pictures.Picture(self) if self.pictures else None
         n, sums = 1 << self.tile_cols + self.tile_rows, [None]
         for i in range(n):
             said.append(bools(i + 1, i == n - 1))
@@ -1198,12 +1208,13 @@ class Stream:
         self.prev = self.grid
         for i in range(8):
             if self.refresh >> i & 1:
-                self.slots[i] = Slot(self.w, self.h, self.ssx, self.ssy, self.depth, self.picture and self.picture.told())
+                self.slots[i] = Slot(self.w, self.h, self.ssx, self.ssy, self.depth, self.picture)
 
     def told(self):
         """the frame's lines, as vpx_ref.py's trace has them but for its number"""
         if self.existing:
-            return ['X %d' % self.shown] + [x for x in (self.slots[self.shown].said,) if x]
+            shown = self.slots[self.shown].picture
+            return ['X %d' % self.shown] + ([shown.told()] if shown else [])
         lines = list(self.lines)
         for i, b in enumerate(self.said):
             x = 7
@@ -1544,6 +1555,8 @@ class Drawn:
         for left in range(80, 0, -1):
             before = {k: vp8.copy.deepcopy(v) for k, v in vars(s).items() if k not in ('t', 'b', 'said', 'pictures', 'picture')}
             s.limit = r.choice((0.1, 0.5, 1, 1, 2, 4)) if left > 60 else 1   # (all in one place is 1: more may fit, or not)
+            if not s.pictures:   # (and nobody looks)
+                s.limit = min(s.limit, 1)
             self.format = format
             self.plan(first)
             self.found_at = 0
@@ -1742,6 +1755,7 @@ def tables():
     out += fill('vp9_fill_q', 'dc_qlookup of 8, 10 and 12 bits, then ac_qlookup (8.6.1), 16 bits each', vp8.le16([x for v in (t.dc_q, t.ac_q) for d in (8, 10, 12) for x in v[d]]))
     out += fill('vp9_fill_inv_map', 'inv_map_table (6.3.5)', t.inv_map)
     out += fill('vp9_fill_mv_ref', 'mv_ref_blocks (6.5.1): by the size of the block eight places, down and across, 8 bits each with their sign', [x & 255 for x in flat(t.mv_ref)])
+    out += fill('vp9_fill_filters', 'subpel_filters (8.5.2.4): by interp_filter and the sixteenth of a sample eight taps, 8 bits each, where -128 is 128', [x & 255 for x in flat(t.filters)])
     b = [x for _, v in TREES for x in leaves(v)]
     out += fill('vp9_fill_trees', 'the trees (9.3.1), one behind the other as Vp9Tables has them: a byte is the next node, or 128 and the value', b)
     return '\n'.join(out)

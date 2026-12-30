@@ -1,13 +1,13 @@
 # drishti — the API
 
 This is drishti's public surface: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1 and H.264 and to
-encode them, and to decode H.265 and VP8. A release in brackets is the one that brought what it stands behind. Every function
+encode them, and to decode H.265, VP8 and VP9. A release in brackets is the one that brought what it stands behind. Every function
 named here is a plain Cyrius function in `dist/drishti.cyr`. The source
-comment on each one is the full contract, and this page points at it. The six loops below are compiled and run by
+comment on each one is the full contract, and this page points at it. The seven loops below are compiled and run by
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
 
-H.265 [decodes](#decoding-h265-srch265_deccyr), and so does [VP8](#decoding-vp8-srcvp8_deccyr); VP8's encoder and VP9 come in
-0.11.x: of a VP9 stream only the pictures of key and intra-only frames are made so far (0.11.2), and its functions (`vp9_dec_*`) are not for callers yet. What follows is shared by all families unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
+H.265 [decodes](#decoding-h265-srch265_deccyr), and so do [VP8](#decoding-vp8-srcvp8_deccyr) and
+[VP9](#decoding-vp9-srcvp9_deccyr); the encoders of these two come later in 0.11.x. What follows is shared by all families unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 [encoder](#encoding-av1-srcav1_enccyr), and [H.264's](#decoding-h264-srch264_deccyr) [two](#encoding-h264-srch264_enccyr).
 
 ## Conventions
@@ -15,7 +15,7 @@ H.265 [decodes](#decoding-h265-srch265_deccyr), and so does [VP8](#decoding-vp8-
 - **Linking.** Include `dist/drishti.cyr`, and call `alloc_init()` (the Cyrius standard library's) once before
   anything else. drishti builds its own tables on first use; `av1_tables_init()` builds them all up front when a
   caller wants an out-of-memory failure reported there rather than at the first frame.
-- **Values.** Every function returns an `i64`, but those that give a text, `dr_err_name`, `h264_refusal_name`, `h265_err_name`, `h265_refusal_name` and `vp8_err_name`:
+- **Values.** Every function returns an `i64`, but those that give a text, `dr_err_name`, `h264_refusal_name`, `h265_err_name`, `h265_refusal_name`, `vp8_err_name` and `vp9_err_name`:
   theirs is a `cstring`, so that `println(dr_err_name(rc))` prints the words (0.9.8). A handle (decoder, encoder, frame,
   IVF reader) is a pointer, and 0 means none.
 - **Errors.** A function that makes something returns it, or 0 with a `DR_ERR_*` code at `*out_err`. A function
@@ -35,13 +35,13 @@ H.265 [decodes](#decoding-h265-srch265_deccyr), and so does [VP8](#decoding-vp8-
   | `DR_ERR_OOM` | 9 | an allocation failed |
   | `DR_ERR_OTHER` | 99 | anything else |
 
-  A null decoder or encoder, what the six `_new` functions give when they fail, is refused and never followed (0.9.8):
+  A null decoder or encoder, what the seven `_new` functions give when they fail, is refused and never followed (0.9.8):
   every call on one that returns a code returns `DR_ERR_BOUNDS`, the error accessors (`av1_decoder_error`,
-  `h264_decoder_err`, `h264_encoder_err`, `h265_decoder_err`, `vp8_decoder_err`) included; one that makes something gives 0, with that code at `*out_err` where
+  `h264_decoder_err`, `h264_encoder_err`, `h265_decoder_err`, `vp8_decoder_err`, `vp9_decoder_err`) included; one that makes something gives 0, with that code at `*out_err` where
   it has one; every other accessor gives 0, but `h264_encoder_last_qp`, which gives -1 as before a first picture (0 is a
   QP). Frames, IVF readers and writers are not checked so.
 
-  Each family has its own band of codes for errors that only it reports (`AV1_ERR_*`, `H264_ERR_*`, `H265_ERR_*`, `VP8_ERR_*`); the bands are
+  Each family has its own band of codes for errors that only it reports (`AV1_ERR_*`, `H264_ERR_*`, `H265_ERR_*`, `VP8_ERR_*`, `VP9_ERR_*`); the bands are
   listed in `src/drishti.cyr`. `dr_err_name(code)` is a code's name for a log, never 0: "unsupported feature" for 7,
   "AV1 error" and the like for a family's own.
 - **Hostile input.** Every byte of a stream is checked before it is used. A stream that lies about a size, is
@@ -55,7 +55,7 @@ H.265 [decodes](#decoding-h265-srch265_deccyr), and so does [VP8](#decoding-vp8-
   a frame larger than the sequence's maximum. For H.264 `make conformance-h264` holds 600 mutated streams to ffmpeg told
   to stop at any error, and for H.265 `make conformance-h265` 1,020 to HM, ffmpeg and libde265.
 - **Damage.** No decoder here conceals: what breaks the syntax, a range or a rule drishti checks is an error, not a guess.
-  But a stream of AV1, H.264 or VP8 carries no checksum, and damage that leaves it decodable is decoded. An H.265 stream may carry
+  But a stream of AV1, H.264, VP8 or VP9 carries no checksum, and damage that leaves it decodable is decoded. An H.265 stream may carry
   a hash of each picture, and `h265_decoder_set_check_hash` holds the pictures to it. One bit flipped in the coded picture
   data of a small stream, a new decode for each (`tests/docs.tcyr` holds the figures):
 
@@ -67,10 +67,11 @@ H.265 [decodes](#decoding-h265-srch265_deccyr), and so does [VP8](#decoding-vp8-
   | the same, its hashes asked for | 11,560 | 11,538 | 0 | 22 |
   | AV1 (`inter-6frame.ivf`, `srmin-24x24.ivf`): 400 bits of each, evenly spaced | 800 | 798 | 2 | 0 |
   | VP8 (`golden.ivf`): 4,000 bits, evenly spaced | 4,000 | 1,187 | 2,789 | 24 |
+  | VP9 (`inter.ivf`), its frames' headers too: 4,000 bits, evenly spaced | 4,000 | 3,909 | 45 | 46 |
 
   (Every bit of the two AV1 streams, measured once: 106 of 26,352. CABAC with B slices is as CABAC with P: about 1 in
   140. VP8 ends no slice with a bit that must be there, and has next to no value that is forbidden: seven flips in ten are said
-  by nothing.) It is the formats' doing: of the pictures shown without an error, ffmpeg told to stop at any error shows the same
+  by nothing. Of VP9's streams it goes by their size: over 16 small ones 90 bits in 100 are refused.) It is the formats' doing: of the pictures shown without an error, ffmpeg told to stop at any error shows the same
   for all 193 H.264 cases given to it, and `aomdec` and `dav1d` for all 106 of AV1. (A picture that is lost with its hash is
   not told by the hashes either.)
 
@@ -611,6 +612,49 @@ A key frame may change the size of the pictures; those that come have their own 
 (4 to 7), `DR_ERR_OVERSIZE`, `DR_ERR_OOM`, and `DR_ERR_BOUNDS` for a length below 0 or no buffer. libvpx shows a frame that ends early, zeros or other data read for what is missing,
 and calls it corrupted when it was coefficients that ended.
 
+## Decoding VP9 (`src/vp9_dec.cyr`)
+
+All of it (0.11.3), in the four profiles: 8, 10 and 12 bits, 4:2:0, 4:2:2, 4:4:0 and 4:4:4. Each of the 314 streams libvpx is
+tested with gives the MD5 published for every picture.
+
+```cyrius
+var err = 0;
+var dec = vp9_decoder_new();
+var r = dr_ivf_reader_init(file, file_len, &err);  # 0: no IVF file, or a header that lies; err says why
+var chunk = 0; var chunk_len = 0; var pts = 0;
+while ((r != 0) && (dr_ivf_next_frame(r, &chunk, &chunk_len, &pts) == DR_OK)) {
+    var pic = vp9_decoder_decode(dec, chunk, chunk_len, &err);
+    if (vp9_decoder_err(dec) != DR_OK) { break; }  # refused: the error stays until vp9_decoder_reset
+    if (pic != 0) { consume(pic); }                # 0 with DR_OK: nothing in this chunk is to be shown
+}
+```
+
+| function | |
+|---|---|
+| `vp9_decoder_new()` | a streaming decoder, or 0 when memory runs out |
+| `vp9_decoder_decode(dec, buf, len, &err)` | one chunk, whole, as an IVF frame or a WebM or Matroska block holds it: a frame, or several with an index behind them (a superframe, Annex B). Its picture, or 0. 0 with `DR_OK` is a chunk that shows none (an altref picture by itself, which later ones refer to), or one of no bytes: go on showing the picture before it. 0 with `VP9_ERR_NO_KEY_FRAME` (77) is a chunk that came before any frame a decode can begin with: it is passed over and nothing stops, so a decode may begin anywhere. Any other error stops the decoder, and every later call says it again until a reset. The picture has 8, 10 or 12 bits (`dr_frame_bit_depth`) and the stream's chroma format (`dr_frame_subx`, `_suby`), and is valid until the next `vp9_decoder_decode` or `vp9_decoder_reset`; read it, do not write to it: later pictures are predicted from its samples |
+| `vp9_decoder_reset(dec)` | go on behind an error, or seek: the pictures and the probabilities are forgotten, and what comes is passed over (`VP9_ERR_NO_KEY_FRAME`) up to the next key frame, or intra-only frame that begins its probabilities anew. Memory and the size limit stay |
+| `vp9_decoder_err(dec)`, `vp9_err_name(e)` | what stopped it, `DR_OK` for nothing; and an error in words |
+| `vp9_decoder_key_frame(dec)` | 1 when there was a key frame in the chunk decoded last: a decode can begin at it |
+| `vp9_decoder_render_width(dec)`, `vp9_decoder_render_height(dec)` | how large the picture that came last asks to be shown (6.2.4), which may be another size than it has: an encoder that lowers its resolution for a while says the old one here. The decoder scales nothing, nor does libvpx's |
+| `vp9_decoder_color_space(dec)`, `vp9_decoder_full_range(dec)` | that picture's colours, `VP9_CS_UNKNOWN` (0), `_BT_601`, `_BT_709`, `_SMPTE_170`, `_SMPTE_240`, `_BT_2020`, `_RESERVED`, `_RGB` (7); and 1 where its samples have the whole range |
+| `vp9_decoder_set_frame_size_limit(dec, samples)` | refuse a frame of more luma samples, `DR_ERR_OVERSIZE`, before memory is taken for it; 0, the default, for 2^28, 16384x16384 (a side may have 65,536). Set it for streams you do not trust: a few bytes may ask for the largest, 800 MB a picture. Up to ten pictures are held, each of two bytes a sample in whole superblocks of 64x64; where the size changes from frame to frame it is more, up to 24 times the largest picture as measured so far (0.11.4 is to bound it) |
+
+**Pictures change their size** at any frame, not at key frames alone, and those that come have their own (`dr_frame_width`).
+
+**Of the layers of a scalable stream** the largest comes out. They lie in one chunk, each a frame that is to be shown, and of a chunk
+the last such frame is given, as in libvpx (ffmpeg shows them all). Who wants the others gives the frames of the chunk one by
+one: `vp9_superframe(buf, len, &frames, &err)` says where they are, up to eight pairs of `i64`, where each begins and how many
+bytes it has.
+
+What stops the decoder: `DR_ERR_TRUNCATED` for a frame cut short, or an index of a superframe that lies; `VP9_ERR_BAD_BOOLS` (81) for
+entropy coded data that do not end as they must, which is what most damage comes to; `VP9_ERR_NO_REF` (78) and `VP9_ERR_BAD_REF`
+(79) for a reference that is not there, or has another format or a size that cannot be scaled to; `VP9_ERR_NO_PROBS` (80);
+`VP9_ERR_BAD_BLOCK` (82), `VP9_ERR_BAD_MV` (83); `VP9_ERR_BAD_MARKER` (75), `VP9_ERR_BAD_SYNC` (76), `DR_ERR_BAD_HEADER`,
+`DR_ERR_FORBIDDEN_BIT`; `DR_ERR_OVERSIZE`, `DR_ERR_OOM`, and `DR_ERR_BOUNDS` for a length below 0 or no buffer. In one thing drishti
+is stricter than libvpx and ffmpeg: nothing but zeros may stand behind the entropy coded data, as the standard has it (9.2.3,
+[`docs/sources.md`](sources.md)).
+
 ## Where the contracts live
 
 | topic | file |
@@ -631,4 +675,6 @@ and calls it corrupted when it was coefficients that ended.
 | how H.265's pictures are made | `src/h265_recon.cyr`; `src/h265_intra.cyr`, `src/h265_mv.cyr` (motion), `src/h265_inter.cyr` (prediction by it), `src/h265_itx.cyr`, `src/h265_deblock.cyr`, `src/h265_sao.cyr` |
 | the parsers of H.265's NAL units, parameter sets, slice headers and picture hashes, and of the slices' data | `src/h265_nal.cyr`, `src/h265_ps.cyr`, `src/h265_slice.cyr`, `src/h265_sei.cyr`, `src/h265_hash.cyr`; `src/h265_cu.cyr`, `src/h265_residual.cyr`, `src/h265_cabac.cyr` |
 | VP8's decoder: what a frame is, errors, memory | `src/vp8_dec.cyr`; `src/vp8.cyr` (a frame's first bytes), `src/vp8_hdr.cyr` (its header, and what lasts) |
+| VP9's decoder: what a chunk is, errors, memory | `src/vp9_dec.cyr`; `src/vp9_hdr.cyr` (superframes, the headers, and what lasts) |
+| how VP9's pictures are made | `src/vp9_mode.cyr`, `src/vp9_mv.cyr` (modes, vectors), `src/vp9_token.cyr` (coefficients), `src/vp9_recon.cyr` (a block's samples); `src/vp9_inter.cyr`, `src/vp9_intra.cyr`, `src/vp9_itx.cyr`, `src/vp9_loop.cyr`; `src/vpx_bool.cyr` |
 | how VP8's pictures are made | `src/vp8_mode.cyr` (modes and vectors), `src/vp8_token.cyr` (coefficients), `src/vp8_recon.cyr` (transforms, prediction), `src/vp8_loop.cyr` (the filter); `src/vpx_bool.cyr` |

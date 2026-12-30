@@ -1,14 +1,13 @@
 #!/usr/bin/env -S python3 -P
-"""scripts/refs/vp9_pic_ref.py: the pictures of VP9's intra frames (8.5.1, 8.6.2, 8.7, 8.8) from the standard's text, not from
-src/vp9_*.cyr (0.11.2).
+"""scripts/refs/vp9_pic_ref.py: the pictures of VP9 (8.5, 8.6.2, 8.7, 8.8) from the standard's text, not from src/vp9_*.cyr (0.11.2; those
+of inter frames 0.11.3).
 
-  vp9_pic_ref.py read FILE    what vp9_ref.py read says of every frame, with the line p of scripts/refs/vpx_ref.py's trace for each frame
-                              that is a picture by itself
+  vp9_pic_ref.py read FILE    what vp9_ref.py read says of every frame, with the line p of scripts/refs/vpx_ref.py's trace, its picture
   vp9_pic_ref.py suite        tests/vp9/pics.cyr: what each of the functions a picture is made of gives for numbers at the ends of their
                               ranges, which streams seldom have; tests/vp9_recon.tcyr asks drishti's for the same
 
-vp9_ref.py reads a frame and calls this where the standard has predict_intra( ) and reconstruct( ) (6.4.21), and when all of it is
-read; it makes the picture a sample at a time, as the text writes it: each transform by its butterflies, every filter by its own
+vp9_ref.py reads a frame and calls this where the standard has predict_inter( ), predict_intra( ) and reconstruct( ) (6.4.21), and when
+all of it is read; it makes the picture a sample at a time, as the text writes it: each transform by its butterflies, every filter by its own
 masks. What a value of a transform has no room for (8 + BitDepth bits, 8.6.2 and 8.7.1.1) no conforming stream has: `wide`."""
 import importlib.util
 import os
@@ -22,6 +21,15 @@ COS64 = (16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426, 15137, 14811, 1
 SINPI = (0, 5283, 9929, 13377, 15212)   # SINPI_k_9, 8.7.1.6
 DCT_DCT, ADST_DCT, DCT_ADST, ADST_ADST = range(4)
 WIDE = 'a value that the transform has no room for'
+
+
+def other(name):
+    """another of the ports, which stand beside this one"""
+    if name not in sys.modules:
+        sp = importlib.util.spec_from_file_location(name, os.path.join(ROOT, 'scripts', 'refs', name + '.py'))
+        sys.modules[name] = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(sys.modules[name])
+    return sys.modules[name]
 
 
 def round2(x, n):
@@ -324,6 +332,62 @@ def neighbours(f, x, y, size, last_x, last_y, have_left, have_above, on_right, d
     return above, [f[min(last_y, y + i)][x - 1] for i in range(size)] if have_left else [base + 1] * size, corner
 
 
+# ---------------------------------------------------------------- inter prediction (8.5.2)
+
+def mean(values, n):   # round_mv_comp_q2( ), round_mv_comp_q4( ), whose division is towards 0
+    v = sum(values)
+    return -((-v + n // 2) // n) if v < 0 else (v + n // 2) // n
+
+
+def chosen(mvs, block, small, sx, sy):   # 8.5.2.1; sx, sy: the subsampling of the plane
+    if not small or not sx and not sy:
+        of = (block,)
+    elif not sx:
+        of = (block, block + 2)
+    elif not sy:
+        of = (block, block + 1)
+    else:
+        of = (0, 1, 2, 3)
+    return tuple(mean([mvs[i][k] for i in of], len(of)) if len(of) > 1 else mvs[block][k] for k in (0, 1))
+
+
+def kept(v, at, size, n, sub):
+    """8.5.2.2 of one part of a vector: v in sixteenths of the plane's samples, cut; at, size, n: MiRow, the block's height and MiRows, or
+    those across"""
+    far = (4 + (size * 8 >> sub)) << 4   # INTERP_EXTEND, SUBPEL_BITS
+    return clip3((-(at * 8 * 16) >> sub) - far, ((n - size - at) * 8 * 16 >> sub) + far - 16, 2 * v >> sub)
+
+
+def scaled(at, v, sub, ref, size):
+    """8.5.2.3 of one dimension: where the block at `at` of its plane begins in the reference, and a sample's step, in sixteenths; ref,
+    size: the luma sides of the reference and of the frame"""
+    scale = (ref << 14) // size
+    base, luma = at * scale >> 14, at << sub
+    frac = (16 * luma * scale >> 14) & 15
+    return (base << 4) + (v * scale >> 14) + frac, 16 * scale >> 14
+
+
+def interpolated(f, last_x, last_y, x, y, xs, ys, w, h, filters, depth):
+    """8.5.2.4: w x h samples of the plane f from x, y on in steps of xs, ys; filters: subpel_filters[ interp_filter ]"""
+    top = (1 << depth) - 1
+
+    def through(taps, v):   # (a taps' row of 128 and zeros is the sample itself)
+        return clip3(0, top, round2(sum(a * b for a, b in zip(taps, v)), 7)) if taps[3] != 128 else v[3]
+    cols = [(filters[x + xs * c & 15], (x + xs * c >> 4) - (x >> 4)) for c in range(w)]
+    across = [clip3(0, last_x, (x >> 4) - 3 + i) for i in range(cols[-1][1] + 8)]
+    mid = []
+    for r in range(((h - 1) * ys + (y & 15) >> 4) + 8):   # (as many rows as are asked for below)
+        row = f[clip3(0, last_y, (y >> 4) + r - 3)]
+        row = [row[i] for i in across]
+        mid.append([through(taps, row[at:at + 8]) for taps, at in cols])
+    out = []
+    for r in range(h):
+        p = (y & 15) + ys * r
+        taps, rows = filters[p & 15], mid[p >> 4:(p >> 4) + 8]
+        out.append([through(taps, v) for v in zip(*rows)] if taps[3] != 128 else rows[3])
+    return out
+
+
 # ---------------------------------------------------------------- the loop filter of one line of samples (8.8.5)
 
 def strength(level, sharp):   # 8.8.4: limit, blimit, thresh
@@ -398,7 +462,7 @@ def levels(s):   # 8.8.1: LvlLookup[ segment ][ ref ][ mode ] of the stream s
 # ---------------------------------------------------------------- a picture
 
 class Picture:
-    """CurrFrame of an intra frame; s: the vp9_ref.Stream that reads it"""
+    """CurrFrame; s: the vp9_ref.Stream that reads it"""
 
     def __init__(self, s):
         self.s, self.wide, self.line = s, False, None
@@ -419,6 +483,37 @@ class Picture:
         s.saw.add(('predicted', mode, tx, bool(have_above), bool(have_left)))
         if have_above and x + size - 1 > last_x or have_left and y + size - 1 > last_y:
             s.saw.add(('predicted over the edge', mode, tx, x + size - 1 > last_x, y + size - 1 > last_y))
+
+    def inter(self, m, plane, x, y, w, h, block):   # 8.5.2: predict_inter( )
+        s, f, preds, see = self.s, self.planes[plane], [], self.s.saw.add
+        sx, sy = (s.ssx, s.ssy) if plane else (0, 0)
+        high, wide = (max(1, v[m.size] // 2) for v in (s.t.high, s.t.wide))
+        for j in range(1 + (m.ref[1] > 0)):
+            slot = s.slots[s.index[m.ref[j] - 1]]
+            self.wide |= slot.picture.wide
+            mv = chosen(m.mvs[j], block, m.size < 3, sx, sy)
+            row, col = kept(mv[0], m.row, high, s.rows, sy), kept(mv[1], m.col, wide, s.cols, sx)
+            if m.size < 3 and (sx or sy):
+                v = [m.mvs[j][i][k] for k in (0, 1) for i in (range(4) if sx and sy else (block, block + 2 - sx))]
+                n = len(v) // 2
+                see(('mean', n, sum(v[:n]) < 0, abs(sum(v[:n])) % n, sum(v[n:]) < 0, abs(sum(v[n:])) % n))
+            if (row, col) != (2 * mv[0] >> sy, 2 * mv[1] >> sx):
+                see(('vector cut', row != 2 * mv[0] >> sy, col != 2 * mv[1] >> sx))
+            (px, xs), (py, ys) = scaled(x, col, sx, slot.w, s.w), scaled(y, row, sy, slot.h, s.h)
+            last_x, last_y = (slot.w + sx >> sx) - 1, (slot.h + sy >> sy) - 1
+            preds.append(interpolated(slot.picture.planes[plane], last_x, last_y, px, py, xs, ys, w, h, s.t.filters[m.filter], s.depth))
+            see(('moved', m.filter, bool(px & 15), bool(py & 15), xs == 16 and ys == 16, plane > 0, s.depth > 8))
+            see(('from outside', px >> 4 < 3, py >> 4 < 3, (px + (w - 1) * xs >> 4) + 4 > last_x, (py + (h - 1) * ys >> 4) + 4 > last_y, xs == 16 and ys == 16))
+            see(('step', xs, 0))
+            see(('step', ys, 1))
+            for at, sub, a, b, down in ((x, sx, slot.w, s.w, 0), (y, sy, slot.h, s.h, 1)):
+                scale = (a << 14) // b
+                see(('the size', down, a != b, scale == 1 << 14, scale >> 10 == 16, sub and (at << 4) * scale >> 14 & 15 != (at << 5) * scale >> 14 & 15))
+            see(('sides', w, h, len(preds), xs == 16 and ys == 16))
+        if m.size < 3:
+            see(('of a small block', plane > 0, sx, sy, block))
+        for i in range(h):
+            f[y + i][x:x + w] = preds[0][i] if len(preds) == 1 else [a + b + 1 >> 1 for a, b in zip(preds[0][i], preds[1][i])]
 
     def reconstruct(self, plane, x, y, tx, coefs, kind):   # 8.6.2
         s, f, most = self.s, self.planes[plane], (1 << self.s.depth) - 1
@@ -619,7 +714,36 @@ def leaf_levels(d):
                     d.fold(v)
 
 
-LEAVES = (leaf_transforms, leaf_intra, leaf_loop, leaf_levels, leaf_lines)
+def leaf_inter(d):
+    """blocks out of planes that end anywhere around them, by every filter; three in four of samples that are the highest where a tap of
+    the block's first samples is above 0, and else 0, or the other way round: then the sums are as large as they can be"""
+    every = other('vp9_ref').Tables().filters
+    for _ in range(1600):
+        depth, filters = 8 + 2 * d.below(3), every[d.below(4)]
+        w, h = 4 << d.below(3), 4 << d.below(3)
+        if d.below(40) == 0:
+            w, h = 64, 4 << d.below(5)
+        pw, ph = 1 + d.below(2 * w + 12), 1 + d.below(2 * h + 12)
+        xs = ys = 16
+        if d.below(3) == 0:
+            xs = 1 + d.below(32)
+            ys = 1 + d.below(32) if d.below(4) else 16
+        px, py = d.below(16 * (pw + w + 16)) - 16 * (w + 8), d.below(16 * (ph + h + 16)) - 16 * (h + 8)
+        how, turned, top = d.below(4), d.below(2), (1 << depth) - 1
+        f = []
+        for y in range(ph):
+            f.append([])
+            for x in range(pw):
+                a, b = filters[px & 15][x - (px >> 4) + 3 & 7] > 0, filters[py & 15][y - (py >> 4) + 3 & 7] > 0
+                f[-1].append(d.sample(depth) if how == 0 else top * ((a, b, a == b)[how - 1] ^ turned))
+        two, there = d.below(2), d.sample(depth)
+        got = interpolated(f, pw - 1, ph - 1, px, py, xs, ys, w, h, filters, depth)
+        for i, row in enumerate(got):
+            for j, v in enumerate(row):
+                d.fold((there ^ i + j & 3) + v + 1 >> 1 if two else v)
+
+
+LEAVES = (leaf_transforms, leaf_intra, leaf_loop, leaf_levels, leaf_lines, leaf_inter)
 
 
 def suite():
@@ -635,9 +759,7 @@ def suite():
 
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == 'read':
-        sp = importlib.util.spec_from_file_location('vp9_ref', os.path.join(ROOT, 'scripts', 'refs', 'vp9_ref.py'))
-        ref = importlib.util.module_from_spec(sp)
-        sp.loader.exec_module(ref)
+        ref = other('vp9_ref')
         with open(sys.argv[2], 'rb') as file:
             for lines in ref.read(file.read(), ref.Stream(ref.Tables(), sys.modules['__main__'])):
                 print('\n'.join(lines))

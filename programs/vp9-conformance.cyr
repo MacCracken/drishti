@@ -1,16 +1,18 @@
 # drishti VP9 conformance driver (0.11.1) — decode a VP9 file drishti did NOT produce and say what is in it, for
 # scripts/conformance-vp9.py to hold to what libvpx (scripts/refs/vpx_ref.py) and a port of the standard
-# (scripts/refs/vp9_ref.py) say. The pictures are those of intra frames (0.11.2).
+# (scripts/refs/vp9_ref.py) say. The file is decoded twice side by side: a frame at a time, to say what is read of
+# each, and as a player does it, a chunk at a time by vp9_decoder_decode (0.11.3), which gives the pictures.
 #
 # I/O contract (fixed paths, relative to the working directory, which the harness makes one per case):
 #   IN   build/vp9-input.ivf    the stream, an IVF file
 #   OUT  build/vp9-frames.txt   for each frame what VPX_TRACE has of it (scripts/refs/vpx_ref.py), its lines F, h, s,
 #                               b, t, m and c, or X, and p where it has a picture; "E n CODE" for one that is not read
-#   OUT  build/vp9-out.yuv      the pictures that are to be shown and are there, as they are shown: Y, U and V by rows,
-#                               a byte a sample, or two of more than 8 bits, the lower first
-#   OUT  build/vp9-out.txt      for each its frame's number and how many bytes it has there
-#   stdout: a SUMMARY line, last: "SUMMARY used=U frames N passed N error E", U 1 when the memory it took was
-#   garbage, E what stopped the decoder. Exit 0 when the file is whole.
+#   OUT  build/vp9-out.yuv      the player's pictures, as they are shown: Y, U and V by rows, a byte a sample, or two
+#                               of more than 8 bits, the lower first
+#   OUT  build/vp9-out.txt      for each its chunk's number and how many bytes it has there
+#   stdout: a SUMMARY line, last: "SUMMARY used=U frames N passed N error E unlike N", U 1 when the memory it took was
+#   garbage, E what stopped the decoder, and in how many chunks before that the player had another picture than the last
+#   that was to be shown, or another error. Exit 0 when the file is whole.
 #
 # After an error it goes on as src/vp9_dec.cyr says: a reset, and what comes before the next frame that a decode can
 # begin with is passed over. With build/vp9-poison there when it begins, all memory but the caller's is filled with
@@ -39,7 +41,7 @@ fn vp9c_write(fd, p, n): i64 {
     }
     return 0;
 }
-# The picture f of frame n as it is shown, and its line in the list
+# The picture f of chunk n as it is shown, and its line in the list
 fn vp9c_picture(f, n): i64 {
     var bytes = 0;
     var c = 0;
@@ -85,8 +87,9 @@ fn main(): i64 {
     var used = vp9c_there("build/vp9-poison");
     if (used != 0) { dr_alloc_set_poison(1); }
     var fresh = dr_alloc_keep(64);
-    var d = vp9_dec_new();
-    if ((fresh == 0) || (d == 0) || (say_new() != DR_OK)) { print("no memory\n", 10); return 2; }
+    var d = vp9_decoder_new();
+    var player = vp9_decoder_new();
+    if ((fresh == 0) || (d == 0) || (player == 0) || (say_new() != DR_OK)) { print("no memory\n", 10); return 2; }
     used = load8(fresh + 63) == 0xA5;   # (what it says is what it had, not what it was asked for)
     Vp9c_Out = file_open("build/vp9-frames.txt", 577, 420);   # write, create, truncate; 0644
     Vp9c_Yuv = file_open("build/vp9-out.yuv", 577, 420);
@@ -99,8 +102,13 @@ fn main(): i64 {
     var p = 0;
     var size = 0;
     var pts = 0;
+    var chunks = 0;
+    var unlike = 0;
+    var last[128];     # bytes: the line p of the last picture of a chunk that is to be shown, and how long it is
     var frames[128];   # bytes: 8 pairs of i64
     while (dr_ivf_next_frame(r, &p, &size, &pts) == DR_OK) {
+        var len_p = 0;
+        var said = VP9_ERR_NO_KEY_FRAME;       # what is to come of the chunk
         var e = DR_OK;
         var many = vp9_superframe(p, size, &frames, &e);
         var i = 0;
@@ -110,17 +118,36 @@ fn main(): i64 {
             if (e == VP9_ERR_NO_KEY_FRAME) { passed = passed + 1; }
             elif (e != DR_OK) {
                 if (first == DR_OK) { first = e; }
-                vp9_dec_reset(d);
+                vp9_decoder_reset(d);
             }
             say_frame(d, n, e);
             vp9c_write(Vp9c_Out, Say_Buf, Say_Len);
             var s = load64(d + VP9D_STATE);
             var f = vp9_dec_picture(d);
-            if ((f != 0) && ((load64(s + VP9S_SHOW) != 0) || (load64(s + VP9S_EXISTING) != 0))) { vp9c_picture(f, n); }
+            if ((f != 0) && ((load64(s + VP9S_SHOW) != 0) || (load64(s + VP9S_EXISTING) != 0))) {
+                Say_Len = 0;
+                say_picture(f);
+                len_p = Say_Len;
+                dr_copy(&last, Say_Buf, len_p);
+            }
+            if (e != VP9_ERR_NO_KEY_FRAME) { said = e; }
             e = DR_OK;
             n = n + 1;
             i = i + 1;
         }
+        DR_TR_ON = 0;                          # (what the player reads is nobody's to say)
+        var out = vp9_decoder_decode(player, p, size, &e);
+        DR_TR_ON = 1;
+        Say_Len = 0;
+        if (out != 0) { say_picture(out); }
+        if (first == DR_OK) {
+            i = Say_Len == len_p;
+            while ((len_p > 0) && (i != 0)) { len_p = len_p - 1; i = load8(&last + len_p) == load8(Say_Buf + len_p); }
+            if ((i == 0) || ((e != said) && (size > 0))) { unlike = unlike + 1; }
+        }
+        if (out != 0) { vp9c_picture(out, chunks); }
+        if (vp9_decoder_err(player) != DR_OK) { vp9_decoder_reset(player); }
+        chunks = chunks + 1;
     }
     Say_Len = 0;
     say_text("SUMMARY used=");
@@ -132,6 +159,8 @@ fn main(): i64 {
     say_num(passed);
     say_text(" error");
     say_num(first);
+    say_text(" unlike");
+    say_num(unlike);
     say_text("\n");
     print(Say_Buf, Say_Len);
     if ((Vp9c_Bad != 0) || (dr_tr_err() != DR_OK)) { return 2; }

@@ -1,9 +1,11 @@
 # tests/vp9_recon.tcyr — the functions a VP9 picture is made of, by themselves (0.11.2): the inverse transforms, intra
-# prediction with what stands for samples that are not there, the loop filter, and the levels it is given.
+# prediction with what stands for samples that are not there, the loop filter, and the levels it is given; and
+# prediction out of another picture (0.11.3).
 #
 # WHY BESIDE tests/vp9.tcyr: streams seldom come to the ends of a range. Here the numbers are drawn from those ends:
 # coefficients that just fit, and of 32 bits; samples of 0 to 3 and the four highest of 8, 10 and 12 bits; frames that
-# end anywhere behind a square's first four samples; every level with every sharpness.
+# end anywhere behind a square's first four samples; every level with every sharpness; and samples that make the sum of
+# a filter's taps as large as it can be, out of pictures that end anywhere around a block.
 #
 # THE KNOWN ANSWERS are of scripts/refs/vp9_pic_ref.py, a port of the standard's text: a sum over all that comes out,
 # part by part (tests/vp9/pics.cyr). Both sides draw the same numbers in the same order; the number drawn last is held
@@ -270,6 +272,75 @@ fn levels(): i64 {
     }
     return part(3, "the levels of segments, references and modes");
 }
+fn inter(): i64 {
+    var room = alloc(160 * 400);
+    var o = alloc(66 * 160);
+    var work = alloc(VP9IP_WORK + 8);
+    var r = alloc(VP9RF_SIZE);
+    store64(work + VP9IP_WORK, 0x5A5A);
+    vp9_tables();
+    var i = 0;
+    while (i < 1600) {
+        var depth = 8 + (2 * below(3));
+        var filter = VP9_T + VP9T_FILTERS + (below(4) * 1024);
+        var w = 4 << below(3);
+        var h = 4 << below(3);
+        if (below(40) == 0) { w = 64; h = 4 << below(5); }
+        var pw = 1 + below((2 * w) + 12);
+        var ph = 1 + below((2 * h) + 12);
+        var xs = 16;
+        var ys = 16;
+        if (below(3) == 0) {
+            xs = 1 + below(32);
+            if (below(4) != 0) { ys = 1 + below(32); }
+        }
+        var px = below(16 * (pw + w + 16)) - (16 * (w + 8));
+        var py = below(16 * (ph + h + 16)) - (16 * (h + 8));
+        var how = below(4);
+        var turned = below(2);
+        var top = (1 << depth) - 1;
+        dr_fill(room, 0xEE, 160 * 400);        # (what is outside the picture may be read, and must not count)
+        var p = room + 1600 + 16;
+        var y = 0;
+        while (y < ph) {
+            var x = 0;
+            while (x < pw) {
+                var a = load64(filter + ((px & 15) * 64) + (((x - (px >>> 4) + 3) & 7) * 8)) > 0;
+                var b = load64(filter + ((py & 15) * 64) + (((y - (py >>> 4) + 3) & 7) * 8)) > 0;
+                if (how == 0) { a = sample(depth); }
+                elif (how == 1) { a = top * (a ^ turned); }
+                elif (how == 2) { a = top * (b ^ turned); }
+                else { a = top * ((a == b) ^ turned); }
+                store16(p + (y * 400) + (x * 2), a);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        var two = below(2);
+        var there = sample(depth);
+        y = 0;
+        while (y < 66) {
+            var k = 0;
+            while (k < 66) { store16(o + (y * 160) + (k * 2), there ^ ((k + y) & 3)); k = k + 1; }
+            y = y + 1;
+        }
+        store64(r + VP9RF_PLANES, p);
+        store64(r + VP9RF_STRIDES, 400);
+        store64(r + VP9RF_W, pw);
+        store64(r + VP9RF_H, ph);
+        vp9_mc(r, 0, px, py, xs, ys, w, h, filter, o, 160, two, depth, work);
+        y = 0;
+        while (y <= h) {
+            if (y < h) { fold_row(o + (y * 160), w); }
+            elif (load16(o + (y * 160)) != (there ^ (y & 3))) { S = 0; }
+            if (load16(o + (y * 160) + (w * 2)) != (there ^ ((w + y) & 3))) { S = 0; }   # (nor is any written beside)
+            y = y + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(load64(work + VP9IP_WORK), 0x5A5A, "nor behind the working memory");
+    return part(5, "every filter, out of a picture that ends anywhere, in every step, alone and as the second of two");
+}
 
 fn main() {
     alloc_init();
@@ -280,6 +351,7 @@ fn main() {
     loop();
     levels();
     lines();
+    inter();
     return assert_summary();
 }
 

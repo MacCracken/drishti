@@ -1,0 +1,373 @@
+# @public — drishti VP9: a block's samples out of one or two earlier pictures (8.5.2; 0.11.3): where its vector points,
+# in sixteenths of a sample, what lies there by one of four filters of 8 taps, also of a picture of another size, and
+# the mean of two.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (DrFrame, dr_frame_edge, dr_clip3),
+# src/vp9_tab.cyr, src/vp9_hdr.cyr and src/vp9_mv.cyr. Every symbol carries the vp9_ prefix.
+#
+# FOUR SAMPLES AT A TIME: a word of 64 bits holds four of them in lanes of 16. A filter's taps have a sum of 128, those
+# above 0 at most 182 together and those below at least -54. So of 8 bits a sum of taps over samples is -13770 ..
+# 46410, and with VP9IP_BIAS8 and what rounds it, it is a lane of 16 bits as it is. Of 10 and 12 bits it is -221130 ..
+# 745290: the even and the odd lanes are summed apart, in lanes of 32. Only a whole sum has to be in its lane: one that
+# borrows on the way gives back, and so a tap below 0 multiplies a word as any other.
+#
+# WHAT IS READ is no more than the taps ask for, and where that is not all inside the picture it is gathered first,
+# each coordinate cut to the picture's (dr_frame_edge). A width is a multiple of four samples, and so whole words are
+# read and written.
+#
+# BOTH FILTERS CUT WHAT THEY MAKE to a sample's range: across first, then down.
+#
+# A PICTURE OF ANOTHER SIZE (8.5.2.3) is walked in steps of 1 to 32 sixteenths, by a filter for each sample: up to
+# twice as large as this one, or a sixteenth. Where a block begins in it is cut to whole samples before the vector is
+# added, but for a fraction that is taken of the place in luma, for chroma too: so the standard has it, and libvpx.
+
+enum Vp9InterConst {
+    VP9IP_FOUR   = 0x0001000100010001;
+    VP9IP_LANES  = 0x0000FFFF0000FFFF;   # the even lanes of a word, as two of 32 bits
+    VP9IP_BIAS8  = 16384;                # 128 of what a sum is cut to
+    VP9IP_BIAS   = 262144;               # 2048 of it
+    # the working memory: samples of 16 bits
+    VP9IP_EDGE   = 0;        # what is gathered of a picture: 134 columns, (15 + 63 * 32) / 16 + 8, by as many rows
+    VP9IP_EDGE_ROW = 272;    # bytes a row of it
+    VP9IP_MID    = 36448;    # what the first filter leaves for the second: 64 columns by 134 rows
+    VP9IP_PRED   = 53600;    # the second prediction of two, 64 by 64
+    VP9IP_ROW    = 128;      # bytes a row of these two
+    VP9IP_WORK   = 61792;
+}
+# A picture that blocks refer to (VP9TL_REFS)
+enum Vp9Ref {
+    VP9RF_PLANES  = 0;       # [ 3 ]: where each plane begins,
+    VP9RF_STRIDES = 24;      # its bytes from a row to the next,
+    VP9RF_W       = 48;      # its width and height: lastX and lastY and 1
+    VP9RF_H       = 72;
+    VP9RF_XSCALE  = 96;      # xScale, yScale: how large it is beside this frame, 1 << 14 for the same size
+    VP9RF_YSCALE  = 104;
+    VP9RF_SIZE    = 112;
+}
+
+# What the three references of an inter frame are, for its blocks
+fn vp9_inter_refs(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var i = 0;
+    while (i < 3) {
+        var slot = vp9_slot(s, i);
+        var f = load64(slot + VP9SL_FRAME);
+        var r = t + VP9TL_REFS + (i * VP9RF_SIZE);
+        var p = 0;
+        while (p < 3) {
+            store64(r + VP9RF_PLANES + (p * 8), dr_frame_plane_ptr(f, p));
+            store64(r + VP9RF_STRIDES + (p * 8), dr_frame_plane_stride(f, p) * 2);
+            store64(r + VP9RF_W + (p * 8), dr_frame_plane_width(f, p));
+            store64(r + VP9RF_H + (p * 8), dr_frame_plane_height(f, p));
+            p = p + 1;
+        }
+        store64(r + VP9RF_XSCALE, (load64(slot + VP9SL_W) << 14) / load64(s + VP9S_W));
+        store64(r + VP9RF_YSCALE, (load64(slot + VP9SL_H) << 14) / load64(s + VP9S_H));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ================================================================ the filters
+
+# Four lanes cut to 0 .. top: each is a sample and `low` more, less than 8192
+fn vp9_clip4(v, low, top): i64 {
+    v = v + ((32768 - low) * VP9IP_FOUR);
+    v = v & (((v >> 15) & VP9IP_FOUR) * 32767);
+    return (v | ((((v + ((32767 - top) * VP9IP_FOUR)) >> 15) & VP9IP_FOUR) * 65535)) & (top * VP9IP_FOUR);
+}
+# w x h samples at s, ss bytes a row, to o, os a row, each by the eight samples from three before it on and the taps at
+# c. depth: BitDepth
+fn vp9_mc_across(s, ss, o, os, w, h, c, depth): i64 {
+    var c0 = load64(c);
+    var c1 = load64(c + 8);
+    var c2 = load64(c + 16);
+    var c3 = load64(c + 24);
+    var c4 = load64(c + 32);
+    var c5 = load64(c + 40);
+    var c6 = load64(c + 48);
+    var c7 = load64(c + 56);
+    var top = (1 << depth) - 1;
+    w = w * 2;
+    while (h > 0) {
+        var x = 0;
+        while (x < w) {
+            var p = s + x;
+            var z = 0;
+            if (depth == 8) {
+                z = (load64(p - 6) * c0) + (load64(p - 4) * c1) + (load64(p - 2) * c2) + (load64(p) * c3)
+                + (load64(p + 2) * c4) + (load64(p + 4) * c5) + (load64(p + 6) * c6) + (load64(p + 8) * c7);
+                z = ((z + ((VP9IP_BIAS8 + 64) * VP9IP_FOUR)) >> 7) & (511 * VP9IP_FOUR);
+                if (((z - (128 * VP9IP_FOUR)) & (0xFF00 * VP9IP_FOUR)) == 0) { z = z - (128 * VP9IP_FOUR); }
+                else { z = vp9_clip4(z, 128, 255); }
+            } else {
+                var a = load64(p - 6);
+                var b = load64(p - 4);
+                z = ((a & VP9IP_LANES) * c0) + ((b & VP9IP_LANES) * c1);
+                var y = (((a >> 16) & VP9IP_LANES) * c0) + (((b >> 16) & VP9IP_LANES) * c1);
+                a = load64(p - 2);
+                b = load64(p);
+                z = z + ((a & VP9IP_LANES) * c2) + ((b & VP9IP_LANES) * c3);
+                y = y + (((a >> 16) & VP9IP_LANES) * c2) + (((b >> 16) & VP9IP_LANES) * c3);
+                a = load64(p + 2);
+                b = load64(p + 4);
+                z = z + ((a & VP9IP_LANES) * c4) + ((b & VP9IP_LANES) * c5);
+                y = y + (((a >> 16) & VP9IP_LANES) * c4) + (((b >> 16) & VP9IP_LANES) * c5);
+                a = load64(p + 6);
+                b = load64(p + 8);
+                z = z + ((a & VP9IP_LANES) * c6) + ((b & VP9IP_LANES) * c7);
+                y = y + (((a >> 16) & VP9IP_LANES) * c6) + (((b >> 16) & VP9IP_LANES) * c7);
+                z = ((z + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+                y = ((y + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+                z = vp9_clip4(z | (y << 16), 2048, top);
+            }
+            store64(o + x, z);
+            x = x + 8;
+        }
+        s = s + ss;
+        o = o + os;
+        h = h - 1;
+    }
+    return 0;
+}
+# ...each by eight rows, of which the first is at s: of the row r of h those from ( y + r * step ) >> 4 on, by the taps
+# of its sixteenth among those of a filter at `filter`. y: 0 to 15; step: 16 where the picture has this one's size
+fn vp9_mc_down(s, ss, o, os, w, h, filter, y, step, depth): i64 {
+    var top = (1 << depth) - 1;
+    w = w * 2;
+    while (h > 0) {
+        var c = filter + ((y & 15) * 64);
+        var c0 = load64(c);
+        var c1 = load64(c + 8);
+        var c2 = load64(c + 16);
+        var c3 = load64(c + 24);
+        var c4 = load64(c + 32);
+        var c5 = load64(c + 40);
+        var c6 = load64(c + 48);
+        var c7 = load64(c + 56);
+        var row = s + ((y >> 4) * ss);
+        var end = row + w;
+        var q = o;
+        while (row < end) {
+            var p = row;
+            var z = load64(p) * c0;
+            if (depth == 8) {
+                p = p + ss;
+                z = z + (load64(p) * c1);
+                p = p + ss;
+                z = z + (load64(p) * c2);
+                p = p + ss;
+                z = z + (load64(p) * c3);
+                p = p + ss;
+                z = z + (load64(p) * c4);
+                p = p + ss;
+                z = z + (load64(p) * c5);
+                p = p + ss;
+                z = z + (load64(p) * c6) + (load64(p + ss) * c7);
+                z = ((z + ((VP9IP_BIAS8 + 64) * VP9IP_FOUR)) >> 7) & (511 * VP9IP_FOUR);
+                if (((z - (128 * VP9IP_FOUR)) & (0xFF00 * VP9IP_FOUR)) == 0) { z = z - (128 * VP9IP_FOUR); }
+                else { z = vp9_clip4(z, 128, 255); }
+            } else {
+                var a = load64(p);
+                var b = load64(p + ss);
+                p = p + (2 * ss);
+                z = ((a & VP9IP_LANES) * c0) + ((b & VP9IP_LANES) * c1);
+                var x = (((a >> 16) & VP9IP_LANES) * c0) + (((b >> 16) & VP9IP_LANES) * c1);
+                a = load64(p);
+                b = load64(p + ss);
+                p = p + (2 * ss);
+                z = z + ((a & VP9IP_LANES) * c2) + ((b & VP9IP_LANES) * c3);
+                x = x + (((a >> 16) & VP9IP_LANES) * c2) + (((b >> 16) & VP9IP_LANES) * c3);
+                a = load64(p);
+                b = load64(p + ss);
+                p = p + (2 * ss);
+                z = z + ((a & VP9IP_LANES) * c4) + ((b & VP9IP_LANES) * c5);
+                x = x + (((a >> 16) & VP9IP_LANES) * c4) + (((b >> 16) & VP9IP_LANES) * c5);
+                a = load64(p);
+                b = load64(p + ss);
+                z = z + ((a & VP9IP_LANES) * c6) + ((b & VP9IP_LANES) * c7);
+                x = x + (((a >> 16) & VP9IP_LANES) * c6) + (((b >> 16) & VP9IP_LANES) * c7);
+                z = ((z + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+                x = ((x + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+                z = vp9_clip4(z | (x << 16), 2048, top);
+            }
+            store64(q, z);
+            row = row + 8;
+            q = q + 8;
+        }
+        y = y + step;
+        o = o + os;
+        h = h - 1;
+    }
+    return 0;
+}
+# ...across a picture of another size, from the sixteenth x of the sample three behind s on, in steps of `step`
+fn vp9_mc_steps(s, ss, o, os, w, h, filter, x, step, depth): i64 {
+    var top = (1 << depth) - 1;
+    var c = 0;
+    while (c < w) {
+        var k = filter + ((x & 15) * 64);
+        var c0 = load64(k);
+        var c1 = load64(k + 8);
+        var c2 = load64(k + 16);
+        var c3 = load64(k + 24);
+        var c4 = load64(k + 32);
+        var c5 = load64(k + 40);
+        var c6 = load64(k + 48);
+        var c7 = load64(k + 56);
+        var p = s + ((x >> 4) * 2);
+        var q = o + (c * 2);
+        var end = p + (h * ss);
+        while (p < end) {
+            var a = load64(p);
+            var b = load64(p + 8);
+            var v = ((a & 65535) * c0) + (((a >> 16) & 65535) * c1) + (((a >> 32) & 65535) * c2) + ((a >> 48) * c3)
+            + ((b & 65535) * c4) + (((b >> 16) & 65535) * c5) + (((b >> 32) & 65535) * c6) + ((b >> 48) * c7);
+            v = (v + 64) >>> 7;
+            if (v < 0) { v = 0; }
+            if (v > top) { v = top; }
+            store16(q, v);
+            p = p + ss;
+            q = q + os;
+        }
+        x = x + step;
+        c = c + 1;
+    }
+    return 0;
+}
+# w x h samples as they are, or with `two` the mean of them and those that are there, a half up
+fn vp9_mc_put(s, ss, o, os, w, h, two): i64 {
+    w = w * 2;
+    while (h > 0) {
+        var x = 0;
+        if (two == 0) { while (x < w) { store64(o + x, load64(s + x)); x = x + 8; } }
+        while (x < w) {
+            store64(o + x, ((load64(o + x) + load64(s + x) + VP9IP_FOUR) >> 1) & (0x7FFF * VP9IP_FOUR));
+            x = x + 8;
+        }
+        s = s + ss;
+        o = o + os;
+        h = h - 1;
+    }
+    return 0;
+}
+
+# ================================================================ a prediction
+
+# 8.5.2.4: w x h samples of the plane `plane` of the reference r, from px, py on in steps of xs, ys, all in sixteenths,
+# by the filter at `filter`, to o, os bytes a row; with `two` the mean of them and what is there. work: VP9IP_WORK bytes
+fn vp9_mc(r, plane, px, py, xs, ys, w, h, filter, o, os, two, depth, work): i64 {
+    var x = px >>> 4;
+    var y = py >>> 4;
+    px = px & 15;
+    py = py & 15;
+    var scaled = (xs != 16) || (ys != 16);
+    var across = (scaled != 0) || (px != 0);
+    var down = (scaled != 0) || (py != 0);
+    var cols = w;
+    var rows = h;
+    if (across != 0) { x = x - 3; cols = (((w - 1) * xs) + px) >> 4; cols = cols + 8; }
+    if (down != 0) { y = y - 3; rows = (((h - 1) * ys) + py) >> 4; rows = rows + 8; }
+    var ss = load64(r + VP9RF_STRIDES + (plane * 8));
+    var base = load64(r + VP9RF_PLANES + (plane * 8));
+    var pw = load64(r + VP9RF_W + (plane * 8));
+    var ph = load64(r + VP9RF_H + (plane * 8));
+    var s = base + (y * ss) + (x * 2);
+    if ((x < 0) || (y < 0) || ((x + cols) > pw) || ((y + rows) > ph)) {
+        s = dr_frame_edge(base, ss, pw, ph, x, y, cols, rows, work + VP9IP_EDGE, VP9IP_EDGE_ROW);
+        ss = VP9IP_EDGE_ROW;
+    }
+    if ((across == 0) && (down == 0)) { return vp9_mc_put(s, ss, o, os, w, h, two); }
+    var to = o;
+    var step = os;
+    if (two != 0) { to = work + VP9IP_PRED; step = VP9IP_ROW; }
+    if (down == 0) { vp9_mc_across(s + 6, ss, to, step, w, h, filter + (px * 64), depth); }
+    else {
+        if (across != 0) {
+            if (scaled != 0) { vp9_mc_steps(s, ss, work + VP9IP_MID, VP9IP_ROW, w, rows, filter, px, xs, depth); }
+            else { vp9_mc_across(s + 6, ss, work + VP9IP_MID, VP9IP_ROW, w, rows, filter + (px * 64), depth); }
+            s = work + VP9IP_MID;
+            ss = VP9IP_ROW;
+        }
+        vp9_mc_down(s, ss, to, step, w, h, filter, py, ys, depth);
+    }
+    if (two != 0) { vp9_mc_put(to, step, o, os, w, h, 1); }
+    return 0;
+}
+
+# One part of a vector, in sixteenths of the plane's samples, cut where all of the block lies outside the frame
+# (8.5.2.2). v: in eighths of luma samples; at, size, n: MiRow, the block's height and MiRows, or MiCol, its width and
+# MiCols; sub: the plane's subsampling that way
+fn vp9_mv_kept(v, at, size, n, sub): i64 {
+    var far = (4 + ((size * 8) >> sub)) << 4;   # INTERP_EXTEND
+    return dr_clip3(0 - ((at * 128) >> sub) - far, (((n - size - at) * 128) >>> sub) + far - 16, (2 * v) >>> sub);
+}
+# The sum of the two or four values of chroma's vector over how many they are: half up, away from 0 (8.5.2.1). log: 1, 2
+fn vp9_mv_mean(v, log): i64 {
+    if (v < 0) { return 0 - (((0 - v) + log) >> log); }
+    return (v + log) >> log;
+}
+# A block's prediction in one plane (predict_inter( ), 6.4.21): of w x h samples from x, y on, of which in_w x in_h are
+# inside the frame, and no others are made. p: where the first of them stands in the picture, `stride` bytes a row
+fn vp9_inter(t, plane, x, y, w, h, in_w, in_h, p, stride): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var m = load64(t + VP9TL_MI);
+    var size = load64(t + VP9TL_SIZE);
+    var ssx = 0;
+    var ssy = 0;
+    if (plane > 0) { ssx = load64(s + VP9S_SSX); ssy = load64(s + VP9S_SSY); }
+    var filter = VP9_T + VP9T_FILTERS + (load8(m + VP9MI_FILTER) * 1024);
+    var across = 1;
+    var down = 1;
+    if (size < 3) { across = w >> 2; down = h >> 2; w = 4; h = 4; }   # each 4x4 by itself
+    else {
+        if (w > in_w) { w = in_w; }
+        if (h > in_h) { h = in_h; }
+    }
+    var list = 0;
+    while (list < 2) {
+        var ref = load8(m + VP9MI_REF + list);
+        if (ref == 0) { return 0; }
+        var r = t + VP9TL_REFS + ((ref - 1) * VP9RF_SIZE);
+        var xscale = load64(r + VP9RF_XSCALE);
+        var yscale = load64(r + VP9RF_YSCALE);
+        var mvs = m + VP9MI_MVS + (list * 4);
+        var block = 0;
+        while (block < (across * down)) {
+            var v = load32(mvs + (block * 8));
+            var row = vp9_mv_row(v);
+            var col = vp9_mv_col(v);
+            if ((size < 3) && ((ssx | ssy) != 0)) {   # 8.5.2.1
+                var k = 1;   # (so 4:2:2's lower block takes those of the blocks 1 and 2; and libvpx does)
+                if (ssx == 0) { k = 2; }
+                v = load32(mvs + ((block + k) * 8));
+                row = row + vp9_mv_row(v);
+                col = col + vp9_mv_col(v);
+                if ((ssx & ssy) != 0) {
+                    v = load32(mvs + 16);
+                    k = load32(mvs + 24);
+                    row = row + vp9_mv_row(v) + vp9_mv_row(k);
+                    col = col + vp9_mv_col(v) + vp9_mv_col(k);
+                }
+                row = vp9_mv_mean(row, ssx + ssy);
+                col = vp9_mv_mean(col, ssx + ssy);
+            }
+            row = vp9_mv_kept(row, load64(t + VP9TL_ROW), vp9_high8(size), load64(s + VP9S_ROWS), ssy);
+            col = vp9_mv_kept(col, load64(t + VP9TL_COL), vp9_wide8(size), load64(s + VP9S_COLS), ssx);
+            var bx = (block % across) * 4;
+            var by = (block / across) * 4;
+            var px = x + bx;
+            var py = y + by;
+            if ((xscale == 16384) && (yscale == 16384)) { px = (px << 4) + col; py = (py << 4) + row; }
+            else {   # 8.5.2.3
+                px = (((px * xscale) >> 14) << 4) + (((px * xscale) >> (10 - ssx)) & 15) + ((col * xscale) >>> 14);
+                py = (((py * yscale) >> 14) << 4) + (((py * yscale) >> (10 - ssy)) & 15) + ((row * yscale) >>> 14);
+            }
+            vp9_mc(r, plane, px, py, xscale >> 10, yscale >> 10, w, h, filter, p + (by * stride) + (bx * 2), stride,
+              list, load64(s + VP9S_DEPTH), load64(t + VP9TL_MC));
+            block = block + 1;
+        }
+        list = list + 1;
+    }
+    return 0;
+}

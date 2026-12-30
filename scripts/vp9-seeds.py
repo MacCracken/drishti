@@ -74,7 +74,7 @@ def held(name, stream, tables, need):
             f.write(stream)
         code = vpx.trace(at, VPX_TRACE=out)
         with open(out) as f:
-            theirs = gate.intra_alone(f.read().splitlines())
+            theirs = f.read().splitlines()
     if code or theirs != [x for f in frames for x in f]:
         raise SystemExit('vp9-seeds: libvpx reads %s otherwise than the port' % name)
     return frames

@@ -1,4 +1,4 @@
-# tests/vp9_corpus.fcyr — CORPUS-GUIDED fuzzing of the VP9 decoder (0.11.1; its pictures 0.11.2), as
+# tests/vp9_corpus.fcyr — CORPUS-GUIDED fuzzing of the VP9 decoder (0.11.1; its pictures 0.11.2 and 0.11.3), as
 # tests/vp8_corpus.fcyr does for VP8's (the fence, the guidance and the two runs of a mutant are that harness's).
 #
 # The seeds are the 16 streams of tests/vp9/seeds/ (scripts/vp9-seeds.py), vpxenc's and a port's: the four profiles,
@@ -20,8 +20,11 @@
 #     and the pictures):
 #     once with everything the decoder takes poisoned, once without: what nobody wrote reads different garbage;
 #   * no block it takes is written past its end: a red zone follows each (dr_alloc_set_guard);
-#   * a decoder survives anything: one decoder, vp9_dec_reset between runs and behind each error of a caller that goes
-#     on, one mutant in four; and the clean seeds it reads again later still give the x of seeds.tsv, which is libvpx's;
+#   * a decoder survives anything: one decoder, vp9_decoder_reset between runs and behind each error of a caller that
+#     goes on, one mutant in four; and the clean seeds it reads again later still give the x of seeds.tsv, which is
+#     libvpx's;
+#   * a player (vp9_decoder_decode), one mutant in four, has an error where the frames one by one have it, and never a
+#     picture with one;
 #   * the same chunks a second time take no memory (or, where sizes change, a third), and what it keeps is bounded.
 #
 # `make fuzz` runs a short fixed campaign; `scripts/fuzz-campaign.sh` with FUZZ_HARNESS=vp9 runs long ones (a fuzz.cfg
@@ -328,7 +331,7 @@ fn fz_known(e): i64 {
     if ((e >= DR_OK) && (e <= DR_ERR_OOM)) { return 1; }
     return (e >= VP9_ERR_BAD_MARKER) && (e <= VP9_ERR_BAD_MV);
 }
-var Fz_Go = 0;       # 1: the caller goes on behind each error (vp9_dec_reset)
+var Fz_Go = 0;       # 1: the caller goes on behind each error (vp9_decoder_reset)
 var Fz_Gone = 0;     # how often it did
 var Fz_Pictures = 0; # how many it had
 # the picture of the frame read last: what its header says, and samples that fit
@@ -377,7 +380,7 @@ fn fz_chunk(p, len): i64 {
         var f = vp9_dec_picture(Fz_Dec);
         if (f != 0) { if (e == DR_OK) { fz_picture(f); } else { fz_fail("a picture with an error", 23); } }
         if (e == VP9_ERR_NO_KEY_FRAME) {
-            if (vp9_dec_err(Fz_Dec) != DR_OK) { fz_fail("a frame passed over stops it", 28); }
+            if (vp9_decoder_err(Fz_Dec) != DR_OK) { fz_fail("a frame passed over stops it", 28); }
         } elif (e != DR_OK) {
             if (vp9_dec_read(Fz_Dec, p + at, size) != e) { fz_fail("not sticky", 10); }
             return e;
@@ -389,7 +392,7 @@ fn fz_chunk(p, len): i64 {
 # read n chunks once (a mutant's, or a seed's); returns the run's digest, its results folded in
 fn fz_run(tus, lens, n, poison): i64 {
     dr_alloc_set_poison(poison);
-    vp9_dec_reset(Fz_Dec);
+    vp9_decoder_reset(Fz_Dec);
     dr_tr_clear();
     Fz_Frames = 0;
     Fz_Sum = 7;
@@ -403,7 +406,7 @@ fn fz_run(tus, lens, n, poison): i64 {
             Fz_Sum = say_fold(Fz_Sum, Fz_Codes + (i * 8), 1);
             if ((e != DR_OK) && (e != VP9_ERR_NO_KEY_FRAME)) {
                 rc = e;
-                if (Fz_Go != 0) { vp9_dec_reset(Fz_Dec); rc = DR_OK; Fz_Gone = Fz_Gone + 1; }
+                if (Fz_Go != 0) { vp9_decoder_reset(Fz_Dec); rc = DR_OK; Fz_Gone = Fz_Gone + 1; }
             }
         } else { store64(Fz_Codes + (i * 8), rc); }
         i = i + 1;
@@ -412,12 +415,42 @@ fn fz_run(tus, lens, n, poison): i64 {
     dr_alloc_set_poison(0);
     return Fz_Sum;
 }
+var Fz_Played = 0;   # pictures that a player had
+# the n chunks as a player gives them, behind fz_run of the same: an error where that had one, and no picture with it
+fn fz_player(tus, lens, n): i64 {
+    vp9_decoder_reset(Fz_Dec);
+    dr_tr_clear();
+    var i = 0;
+    while (i < n) {
+        var e = DR_OK;
+        var len = load64(lens + (i * 8));
+        var f = vp9_decoder_decode(Fz_Dec, load64(tus + (i * 8)), len, &e);
+        var want = load64(Fz_Codes + (i * 8));
+        dr_tr_clear();
+        if (f != 0) {
+            Fz_Played = Fz_Played + 1;
+            if (e != DR_OK) { return fz_fail("a player's picture with an error", 32); }
+            if (vp9_decoder_render_width(Fz_Dec) == 0) { return fz_fail("a picture to be shown nowhere", 29); }
+        }
+        if (vp9_decoder_err(Fz_Dec) != DR_OK) {
+            if ((e != want) || (vp9_decoder_err(Fz_Dec) != e)) { return fz_fail("a player's error is another", 27); }
+            return 0;
+        }
+        # (what was passed over may have been behind a frame that was decoded, or an index that lies before any)
+        if ((want != DR_OK) && (e != want) && (want != VP9_ERR_NO_KEY_FRAME)) {
+            if (e != VP9_ERR_NO_KEY_FRAME) { return fz_fail("a player has no error", 21); }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
 # x over the lines alone, as seeds.tsv has it: a run of a seed has a result behind each chunk too
 fn fz_seed_ok(s, side): i64 {
     var n = load64(Fz_SeedN + (s * 8));
     fz_fence_all(load64(Fz_SeedTu + (s * 8)), load64(Fz_SeedLen + (s * 8)), n, side);
     dr_alloc_set_poison(side);
-    vp9_dec_reset(Fz_Dec);
+    vp9_decoder_reset(Fz_Dec);
     dr_tr_clear();
     Fz_Frames = 0;
     Fz_Sum = 7;
@@ -517,8 +550,8 @@ fn test_corpus_fuzz() {
     assert_eq(fz_load_all(), 16, "the 16 seeds of seeds.tsv load");
     say_new();
     dr_alloc_set_poison(1);   # (and what it keeps is garbage at first, not the zeros of the global heap)
-    Fz_Dec = vp9_dec_new();
-    vp9_dec_set_limit(Fz_Dec, Fz_LIMIT);
+    Fz_Dec = vp9_decoder_new();
+    vp9_decoder_set_frame_size_limit(Fz_Dec, Fz_LIMIT);
     var seed_fail = 0;
     var s = 0;
     while (s < Fz_NSeed) {
@@ -558,6 +591,7 @@ fn test_corpus_fuzz() {
             fz_run(Fz_FTu, Fz_MLen, Fz_MN, 0);
             if (dr_alloc_global_bytes() != bytes) { fz_fail("the same frames again take memory", 33); }
         }
+        if ((it & 3) == 1) { fz_player(Fz_FTu, Fz_MLen, Fz_MN); }
         fz_unfence_all(Fz_MN);
         if (d1 != d2) { differ = differ + 1; fz_fail("two runs differ", 15); }
         if ((Fz_Save != 0) && (Fz_Bad > bad)) { fz_save("fuzz-bad.ivf"); bad = Fz_Bad; }
@@ -572,7 +606,7 @@ fn test_corpus_fuzz() {
     print("corpus fuzz: ", 13); print_num(it); print(" mutants, ", 10); print_num(all_ok);
     print(" to the end, ", 13); print_num(shown);
     print(" frames, ", 9); print_num(Fz_NSigs); print(" outcomes, ", 11); print_num(Fz_Gone); print(" resets, ", 9);
-    print_num(Fz_Pictures); print(" pictures\n", 10);
+    print_num(Fz_Pictures); print(" pictures, ", 11); print_num(Fz_Played); print(" played\n", 8);
     assert_eq(differ, 0, "each mutant twice has one outcome");
     assert_eq(reseed_bad, 0, "the seeds in between are read as before");
     assert_eq(overrun, 0, "no block is written past its end");
@@ -580,6 +614,7 @@ fn test_corpus_fuzz() {
     assert_gt(Fz_NSigs, 50, "the mutants end in many ways");
     assert_gt(shown, Fz_Iters, "and frames are read");
     assert_gt(Fz_Pictures, Fz_Iters, "and pictures made");
+    assert_gt(Fz_Played, Fz_Iters / 4, "and a player has some");
     # 114 bytes for each 8x8 (src/vp9_dec.cyr), of a frame of the most samples a row of 8x8 more each way; doubled once
     assert(load64(Fz_Dec + VP9D_BLOCKS_ROOM) <= (2 * 114 * ((Fz_LIMIT / 64) + 65536)), "what it keeps is bounded");
     return 0;

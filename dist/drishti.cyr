@@ -75484,7 +75484,8 @@ enum Vp9Tables {
     VP9T_INV_MAP   = 25040;   # inv_map_table [ 255 ] (6.3.5)
     VP9T_MV_REF    = 25296;   # mv_ref_blocks [ 13 ][ 8 ][ 2 ], down and across, 8 bits with their sign (6.5.1)
     VP9T_TREES     = 25504;   # the trees (9.3.1), VP9TR_*
-    VP9T_SIZE      = 25600;
+    VP9T_FILTERS   = 25600;   # subpel_filters [ 4 ][ 16 ][ 8 ], i64: by interp_filter and the sixteenth (8.5.2.4)
+    VP9T_SIZE      = 29696;
 }
 # Where each tree begins in VP9T_TREES. A byte of one is the next node, or 128 and a value
 enum Vp9Trees {
@@ -75916,6 +75917,26 @@ fn vp9_fill_mv_ref(t): i64 {
     dr_fill4(t, 24, -70926196589526017, 504402058770644991, 0, 0);
     return 0;
 }
+# subpel_filters (8.5.2.4): by interp_filter and the sixteenth of a sample eight taps, 8 bits each, where -128 is 128
+fn vp9_fill_filters(t): i64 {
+    dr_fill4(t, 0, 2147483648, 559687908655360, 837907232719871, -70941471775980289);
+    dr_fill4(t, 4, -70662152973712129, -70665404381526529, -70386085612681729, -70388241837259009);
+    dr_fill4(t, 8, -70107823590275329, -70107780808309249, -70389217297955329, -70388083594230529);
+    dr_fill4(t, 12, -70667329667267329, -70664005530221569, -70942164942978560, 557993711960320);
+    dr_fill4(t, 16, 2147483648, 71214432904085501, 71215545283641086, 70936277919923966);
+    dr_fill4(t, 20, 70937390299545086, 70939602173951486, 70941809770167551, -1112477176627969);
+    dr_fill4(t, 24, -1110269597123329, -1108062017618689, -1105854438179840, -72878670703232000);
+    dr_fill4(t, 28, -72875363628876800, -72591685384340480, -72588386883142400, -144361203164906240);
+    dr_fill4(t, 32, 2147483648, 559687925302271, -70938216073329154, -142437215322044419);
+    dr_fill4(t, 36, -142158996031403524, -213656891523790084, -213378667971605764, -285156938979210244);
+    dr_fill4(t, 40, -284877620243788804, -284878676973384964, -285160109184841219, -285158975497828099);
+    dr_fill4(t, 44, -285437122059237634, -213939153837619714, -142440094694243329, -70938845100834560);
+    dr_fill4(t, 48, 2147483648, 36373004288, 70598524928, 104824045568);
+    dr_fill4(t, 52, 139049566208, 173275086848, 207500607488, 241726128128);
+    dr_fill4(t, 56, 275951648768, 310177169408, 344402690048, 378628210688);
+    dr_fill4(t, 60, 412853731328, 447079251968, 481304772608, 515530293248);
+    return 0;
+}
 # the trees (9.3.1), one behind the other as Vp9Tables has them: a byte is the next node, or 128 and the value
 fn vp9_fill_trees(t): i64 {
     dr_fill4(t, 0, 866950079465456256, 1191218059483024002, -8970602555629336698, -9115272408574065662);
@@ -75988,6 +76009,12 @@ fn vp9_tables(): i64 {
     vp9_fill_inv_map(t + VP9T_INV_MAP);
     vp9_fill_mv_ref(t + VP9T_MV_REF);
     vp9_fill_trees(t + VP9T_TREES);
+    vp9_fill_filters(&raw);
+    p = 0;
+    while (p < 512) {
+        store64(t + VP9T_FILTERS + (p * 8), 128 - ((128 - load8(&raw + p)) & 255));   # (-127 to 128)
+        p = p + 1;
+    }
     VP9_T = t;
     return DR_OK;
 }
@@ -76304,11 +76331,11 @@ enum Vp9Feature {
     VP9SF_SKIP = 3;    # SEG_LVL_SKIP
 }
 enum Vp9Slot {
-    VP9SL_THERE  = 0;    # 1 when a frame is there
+    VP9SL_FRAME  = 0;    # its picture, a DrFrame, or 0 when no frame is there
     VP9SL_W      = 8;    # RefFrameWidth, RefFrameHeight
     VP9SL_H      = 16;
     VP9SL_FORMAT = 24;   # its BitDepth, and bits 8 and 9 its subsampling
-    VP9SL_FRAME  = 32;   # its picture, a DrFrame, or 0 where none was made
+    VP9SL_SAYS   = 32;   # vp9_says
     VP9SL_SIZE   = 40;
 }
 
@@ -76742,17 +76769,23 @@ fn vp9_refresh_probs(s): i64 {
     if (load64(s + VP9S_REFRESH_CTX) != 0) { dr_copy(saved, p, VP9P_SIZE); }
     return 0;
 }
+# How the frame asks to be shown: renderWidth in the low 20 bits, renderHeight in the next, color_space from bit 40 on,
+# color_range in bit 43
+fn vp9_says(s): i64 {
+    return load64(s + VP9S_RENDER_W) | (load64(s + VP9S_RENDER_H) << 20) | (load64(s + VP9S_COLOR) << 40)
+    | (load64(s + VP9S_RANGE) << 43);
+}
 # 8.10: the slots that the frame goes into; f: its picture
 fn vp9_refresh_slots(s, f): i64 {
     var i = 0;
     while (i < 8) {
         if (((load64(s + VP9S_REFRESH) >> i) & 1) != 0) {
             var r = s + VP9S_SLOTS + (i * VP9SL_SIZE);
-            store64(r + VP9SL_THERE, 1);
             store64(r + VP9SL_W, load64(s + VP9S_W));
             store64(r + VP9SL_H, load64(s + VP9S_H));
             store64(r + VP9SL_FORMAT, vp9_format(s));
             store64(r + VP9SL_FRAME, f);
+            store64(r + VP9SL_SAYS, vp9_says(s));
         }
         i = i + 1;
     }
@@ -76828,10 +76861,12 @@ enum Vp9Tile {
     VP9TL_COEF_N    = 376;   # with VBOOL_TRACE, as scripts/refs/vpx_ref.py's line t: how many coefficients are not 0,
     VP9TL_COEF_SUM  = 384;   # and x over them
     VP9TL_MOST      = 392;   # of the transform read last, the bits that its coefficients' places have between them
-    VP9TL_PLANES    = 400;   # the picture that is made [ 3 ]: where each plane begins, 0 where none is,
+    VP9TL_PLANES    = 400;   # the picture that is made [ 3 ]: where each plane begins,
     VP9TL_STRIDES   = 424;   # [ 3 ] and its bytes from a row to the next
-    VP9TL_WORK      = 448;   # room for a transform (VP9X_WORK)
-    VP9TL_BYTES     = 456;
+    VP9TL_WORK      = 448;   # room for a transform (VP9X_WORK),
+    VP9TL_MC        = 456;   # and for a prediction (VP9IP_WORK)
+    VP9TL_REFS      = 464;   # the pictures an inter frame refers to [ 3 ], VP9RF_*: the last, golden and altref one
+    VP9TL_BYTES     = 800;
 }
 
 # The block sizes' sides in 8x8, a digit of 4 bits each from the smallest on: num_8x8_blocks_wide_lookup, _high (10.2)
@@ -78487,17 +78522,391 @@ fn vp9_intra(p, stride, mode, n, up, left, right, cols, rows, depth): i64 {
     return vp9_intra_corner(p, stride, n, mode, a, l);
 }
 
+# --- vp9_inter.cyr ---
+
+# @public — drishti VP9: a block's samples out of one or two earlier pictures (8.5.2; 0.11.3): where its vector points,
+# in sixteenths of a sample, what lies there by one of four filters of 8 taps, also of a picture of another size, and
+# the mean of two.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (DrFrame, dr_frame_edge, dr_clip3),
+# src/vp9_tab.cyr, src/vp9_hdr.cyr and src/vp9_mv.cyr. Every symbol carries the vp9_ prefix.
+#
+# FOUR SAMPLES AT A TIME: a word of 64 bits holds four of them in lanes of 16. A filter's taps have a sum of 128, those
+# above 0 at most 182 together and those below at least -54. So of 8 bits a sum of taps over samples is -13770 ..
+# 46410, and with VP9IP_BIAS8 and what rounds it, it is a lane of 16 bits as it is. Of 10 and 12 bits it is -221130 ..
+# 745290: the even and the odd lanes are summed apart, in lanes of 32. Only a whole sum has to be in its lane: one that
+# borrows on the way gives back, and so a tap below 0 multiplies a word as any other.
+#
+# WHAT IS READ is no more than the taps ask for, and where that is not all inside the picture it is gathered first,
+# each coordinate cut to the picture's (dr_frame_edge). A width is a multiple of four samples, and so whole words are
+# read and written.
+#
+# BOTH FILTERS CUT WHAT THEY MAKE to a sample's range: across first, then down.
+#
+# A PICTURE OF ANOTHER SIZE (8.5.2.3) is walked in steps of 1 to 32 sixteenths, by a filter for each sample: up to
+# twice as large as this one, or a sixteenth. Where a block begins in it is cut to whole samples before the vector is
+# added, but for a fraction that is taken of the place in luma, for chroma too: so the standard has it, and libvpx.
+
+enum Vp9InterConst {
+    VP9IP_FOUR   = 0x0001000100010001;
+    VP9IP_LANES  = 0x0000FFFF0000FFFF;   # the even lanes of a word, as two of 32 bits
+    VP9IP_BIAS8  = 16384;                # 128 of what a sum is cut to
+    VP9IP_BIAS   = 262144;               # 2048 of it
+    # the working memory: samples of 16 bits
+    VP9IP_EDGE   = 0;        # what is gathered of a picture: 134 columns, (15 + 63 * 32) / 16 + 8, by as many rows
+    VP9IP_EDGE_ROW = 272;    # bytes a row of it
+    VP9IP_MID    = 36448;    # what the first filter leaves for the second: 64 columns by 134 rows
+    VP9IP_PRED   = 53600;    # the second prediction of two, 64 by 64
+    VP9IP_ROW    = 128;      # bytes a row of these two
+    VP9IP_WORK   = 61792;
+}
+# A picture that blocks refer to (VP9TL_REFS)
+enum Vp9Ref {
+    VP9RF_PLANES  = 0;       # [ 3 ]: where each plane begins,
+    VP9RF_STRIDES = 24;      # its bytes from a row to the next,
+    VP9RF_W       = 48;      # its width and height: lastX and lastY and 1
+    VP9RF_H       = 72;
+    VP9RF_XSCALE  = 96;      # xScale, yScale: how large it is beside this frame, 1 << 14 for the same size
+    VP9RF_YSCALE  = 104;
+    VP9RF_SIZE    = 112;
+}
+
+# What the three references of an inter frame are, for its blocks
+fn vp9_inter_refs(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var i = 0;
+    while (i < 3) {
+        var slot = vp9_slot(s, i);
+        var f = load64(slot + VP9SL_FRAME);
+        var r = t + VP9TL_REFS + (i * VP9RF_SIZE);
+        var p = 0;
+        while (p < 3) {
+            store64(r + VP9RF_PLANES + (p * 8), dr_frame_plane_ptr(f, p));
+            store64(r + VP9RF_STRIDES + (p * 8), dr_frame_plane_stride(f, p) * 2);
+            store64(r + VP9RF_W + (p * 8), dr_frame_plane_width(f, p));
+            store64(r + VP9RF_H + (p * 8), dr_frame_plane_height(f, p));
+            p = p + 1;
+        }
+        store64(r + VP9RF_XSCALE, (load64(slot + VP9SL_W) << 14) / load64(s + VP9S_W));
+        store64(r + VP9RF_YSCALE, (load64(slot + VP9SL_H) << 14) / load64(s + VP9S_H));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ================================================================ the filters
+
+# Four lanes cut to 0 .. top: each is a sample and `low` more, less than 8192
+fn vp9_clip4(v, low, top): i64 {
+    v = v + ((32768 - low) * VP9IP_FOUR);
+    v = v & (((v >> 15) & VP9IP_FOUR) * 32767);
+    return (v | ((((v + ((32767 - top) * VP9IP_FOUR)) >> 15) & VP9IP_FOUR) * 65535)) & (top * VP9IP_FOUR);
+}
+# w x h samples at s, ss bytes a row, to o, os a row, each by the eight samples from three before it on and the taps at
+# c. depth: BitDepth
+fn vp9_mc_across(s, ss, o, os, w, h, c, depth): i64 {
+    var c0 = load64(c);
+    var c1 = load64(c + 8);
+    var c2 = load64(c + 16);
+    var c3 = load64(c + 24);
+    var c4 = load64(c + 32);
+    var c5 = load64(c + 40);
+    var c6 = load64(c + 48);
+    var c7 = load64(c + 56);
+    var top = (1 << depth) - 1;
+    w = w * 2;
+    while (h > 0) {
+        var x = 0;
+        while (x < w) {
+            var p = s + x;
+            var z = 0;
+            if (depth == 8) {
+                z = (load64(p - 6) * c0) + (load64(p - 4) * c1) + (load64(p - 2) * c2) + (load64(p) * c3)
+                + (load64(p + 2) * c4) + (load64(p + 4) * c5) + (load64(p + 6) * c6) + (load64(p + 8) * c7);
+                z = ((z + ((VP9IP_BIAS8 + 64) * VP9IP_FOUR)) >> 7) & (511 * VP9IP_FOUR);
+                if (((z - (128 * VP9IP_FOUR)) & (0xFF00 * VP9IP_FOUR)) == 0) { z = z - (128 * VP9IP_FOUR); }
+                else { z = vp9_clip4(z, 128, 255); }
+            } else {
+                var a = load64(p - 6);
+                var b = load64(p - 4);
+                z = ((a & VP9IP_LANES) * c0) + ((b & VP9IP_LANES) * c1);
+                var y = (((a >> 16) & VP9IP_LANES) * c0) + (((b >> 16) & VP9IP_LANES) * c1);
+                a = load64(p - 2);
+                b = load64(p);
+                z = z + ((a & VP9IP_LANES) * c2) + ((b & VP9IP_LANES) * c3);
+                y = y + (((a >> 16) & VP9IP_LANES) * c2) + (((b >> 16) & VP9IP_LANES) * c3);
+                a = load64(p + 2);
+                b = load64(p + 4);
+                z = z + ((a & VP9IP_LANES) * c4) + ((b & VP9IP_LANES) * c5);
+                y = y + (((a >> 16) & VP9IP_LANES) * c4) + (((b >> 16) & VP9IP_LANES) * c5);
+                a = load64(p + 6);
+                b = load64(p + 8);
+                z = z + ((a & VP9IP_LANES) * c6) + ((b & VP9IP_LANES) * c7);
+                y = y + (((a >> 16) & VP9IP_LANES) * c6) + (((b >> 16) & VP9IP_LANES) * c7);
+                z = ((z + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+                y = ((y + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+                z = vp9_clip4(z | (y << 16), 2048, top);
+            }
+            store64(o + x, z);
+            x = x + 8;
+        }
+        s = s + ss;
+        o = o + os;
+        h = h - 1;
+    }
+    return 0;
+}
+# ...each by eight rows, of which the first is at s: of the row r of h those from ( y + r * step ) >> 4 on, by the taps
+# of its sixteenth among those of a filter at `filter`. y: 0 to 15; step: 16 where the picture has this one's size
+fn vp9_mc_down(s, ss, o, os, w, h, filter, y, step, depth): i64 {
+    var top = (1 << depth) - 1;
+    w = w * 2;
+    while (h > 0) {
+        var c = filter + ((y & 15) * 64);
+        var c0 = load64(c);
+        var c1 = load64(c + 8);
+        var c2 = load64(c + 16);
+        var c3 = load64(c + 24);
+        var c4 = load64(c + 32);
+        var c5 = load64(c + 40);
+        var c6 = load64(c + 48);
+        var c7 = load64(c + 56);
+        var row = s + ((y >> 4) * ss);
+        var end = row + w;
+        var q = o;
+        while (row < end) {
+            var p = row;
+            var z = load64(p) * c0;
+            if (depth == 8) {
+                p = p + ss;
+                z = z + (load64(p) * c1);
+                p = p + ss;
+                z = z + (load64(p) * c2);
+                p = p + ss;
+                z = z + (load64(p) * c3);
+                p = p + ss;
+                z = z + (load64(p) * c4);
+                p = p + ss;
+                z = z + (load64(p) * c5);
+                p = p + ss;
+                z = z + (load64(p) * c6) + (load64(p + ss) * c7);
+                z = ((z + ((VP9IP_BIAS8 + 64) * VP9IP_FOUR)) >> 7) & (511 * VP9IP_FOUR);
+                if (((z - (128 * VP9IP_FOUR)) & (0xFF00 * VP9IP_FOUR)) == 0) { z = z - (128 * VP9IP_FOUR); }
+                else { z = vp9_clip4(z, 128, 255); }
+            } else {
+                var a = load64(p);
+                var b = load64(p + ss);
+                p = p + (2 * ss);
+                z = ((a & VP9IP_LANES) * c0) + ((b & VP9IP_LANES) * c1);
+                var x = (((a >> 16) & VP9IP_LANES) * c0) + (((b >> 16) & VP9IP_LANES) * c1);
+                a = load64(p);
+                b = load64(p + ss);
+                p = p + (2 * ss);
+                z = z + ((a & VP9IP_LANES) * c2) + ((b & VP9IP_LANES) * c3);
+                x = x + (((a >> 16) & VP9IP_LANES) * c2) + (((b >> 16) & VP9IP_LANES) * c3);
+                a = load64(p);
+                b = load64(p + ss);
+                p = p + (2 * ss);
+                z = z + ((a & VP9IP_LANES) * c4) + ((b & VP9IP_LANES) * c5);
+                x = x + (((a >> 16) & VP9IP_LANES) * c4) + (((b >> 16) & VP9IP_LANES) * c5);
+                a = load64(p);
+                b = load64(p + ss);
+                z = z + ((a & VP9IP_LANES) * c6) + ((b & VP9IP_LANES) * c7);
+                x = x + (((a >> 16) & VP9IP_LANES) * c6) + (((b >> 16) & VP9IP_LANES) * c7);
+                z = ((z + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+                x = ((x + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+                z = vp9_clip4(z | (x << 16), 2048, top);
+            }
+            store64(q, z);
+            row = row + 8;
+            q = q + 8;
+        }
+        y = y + step;
+        o = o + os;
+        h = h - 1;
+    }
+    return 0;
+}
+# ...across a picture of another size, from the sixteenth x of the sample three behind s on, in steps of `step`
+fn vp9_mc_steps(s, ss, o, os, w, h, filter, x, step, depth): i64 {
+    var top = (1 << depth) - 1;
+    var c = 0;
+    while (c < w) {
+        var k = filter + ((x & 15) * 64);
+        var c0 = load64(k);
+        var c1 = load64(k + 8);
+        var c2 = load64(k + 16);
+        var c3 = load64(k + 24);
+        var c4 = load64(k + 32);
+        var c5 = load64(k + 40);
+        var c6 = load64(k + 48);
+        var c7 = load64(k + 56);
+        var p = s + ((x >> 4) * 2);
+        var q = o + (c * 2);
+        var end = p + (h * ss);
+        while (p < end) {
+            var a = load64(p);
+            var b = load64(p + 8);
+            var v = ((a & 65535) * c0) + (((a >> 16) & 65535) * c1) + (((a >> 32) & 65535) * c2) + ((a >> 48) * c3)
+            + ((b & 65535) * c4) + (((b >> 16) & 65535) * c5) + (((b >> 32) & 65535) * c6) + ((b >> 48) * c7);
+            v = (v + 64) >>> 7;
+            if (v < 0) { v = 0; }
+            if (v > top) { v = top; }
+            store16(q, v);
+            p = p + ss;
+            q = q + os;
+        }
+        x = x + step;
+        c = c + 1;
+    }
+    return 0;
+}
+# w x h samples as they are, or with `two` the mean of them and those that are there, a half up
+fn vp9_mc_put(s, ss, o, os, w, h, two): i64 {
+    w = w * 2;
+    while (h > 0) {
+        var x = 0;
+        if (two == 0) { while (x < w) { store64(o + x, load64(s + x)); x = x + 8; } }
+        while (x < w) {
+            store64(o + x, ((load64(o + x) + load64(s + x) + VP9IP_FOUR) >> 1) & (0x7FFF * VP9IP_FOUR));
+            x = x + 8;
+        }
+        s = s + ss;
+        o = o + os;
+        h = h - 1;
+    }
+    return 0;
+}
+
+# ================================================================ a prediction
+
+# 8.5.2.4: w x h samples of the plane `plane` of the reference r, from px, py on in steps of xs, ys, all in sixteenths,
+# by the filter at `filter`, to o, os bytes a row; with `two` the mean of them and what is there. work: VP9IP_WORK bytes
+fn vp9_mc(r, plane, px, py, xs, ys, w, h, filter, o, os, two, depth, work): i64 {
+    var x = px >>> 4;
+    var y = py >>> 4;
+    px = px & 15;
+    py = py & 15;
+    var scaled = (xs != 16) || (ys != 16);
+    var across = (scaled != 0) || (px != 0);
+    var down = (scaled != 0) || (py != 0);
+    var cols = w;
+    var rows = h;
+    if (across != 0) { x = x - 3; cols = (((w - 1) * xs) + px) >> 4; cols = cols + 8; }
+    if (down != 0) { y = y - 3; rows = (((h - 1) * ys) + py) >> 4; rows = rows + 8; }
+    var ss = load64(r + VP9RF_STRIDES + (plane * 8));
+    var base = load64(r + VP9RF_PLANES + (plane * 8));
+    var pw = load64(r + VP9RF_W + (plane * 8));
+    var ph = load64(r + VP9RF_H + (plane * 8));
+    var s = base + (y * ss) + (x * 2);
+    if ((x < 0) || (y < 0) || ((x + cols) > pw) || ((y + rows) > ph)) {
+        s = dr_frame_edge(base, ss, pw, ph, x, y, cols, rows, work + VP9IP_EDGE, VP9IP_EDGE_ROW);
+        ss = VP9IP_EDGE_ROW;
+    }
+    if ((across == 0) && (down == 0)) { return vp9_mc_put(s, ss, o, os, w, h, two); }
+    var to = o;
+    var step = os;
+    if (two != 0) { to = work + VP9IP_PRED; step = VP9IP_ROW; }
+    if (down == 0) { vp9_mc_across(s + 6, ss, to, step, w, h, filter + (px * 64), depth); }
+    else {
+        if (across != 0) {
+            if (scaled != 0) { vp9_mc_steps(s, ss, work + VP9IP_MID, VP9IP_ROW, w, rows, filter, px, xs, depth); }
+            else { vp9_mc_across(s + 6, ss, work + VP9IP_MID, VP9IP_ROW, w, rows, filter + (px * 64), depth); }
+            s = work + VP9IP_MID;
+            ss = VP9IP_ROW;
+        }
+        vp9_mc_down(s, ss, to, step, w, h, filter, py, ys, depth);
+    }
+    if (two != 0) { vp9_mc_put(to, step, o, os, w, h, 1); }
+    return 0;
+}
+
+# One part of a vector, in sixteenths of the plane's samples, cut where all of the block lies outside the frame
+# (8.5.2.2). v: in eighths of luma samples; at, size, n: MiRow, the block's height and MiRows, or MiCol, its width and
+# MiCols; sub: the plane's subsampling that way
+fn vp9_mv_kept(v, at, size, n, sub): i64 {
+    var far = (4 + ((size * 8) >> sub)) << 4;   # INTERP_EXTEND
+    return dr_clip3(0 - ((at * 128) >> sub) - far, (((n - size - at) * 128) >>> sub) + far - 16, (2 * v) >>> sub);
+}
+# The sum of the two or four values of chroma's vector over how many they are: half up, away from 0 (8.5.2.1). log: 1, 2
+fn vp9_mv_mean(v, log): i64 {
+    if (v < 0) { return 0 - (((0 - v) + log) >> log); }
+    return (v + log) >> log;
+}
+# A block's prediction in one plane (predict_inter( ), 6.4.21): of w x h samples from x, y on, of which in_w x in_h are
+# inside the frame, and no others are made. p: where the first of them stands in the picture, `stride` bytes a row
+fn vp9_inter(t, plane, x, y, w, h, in_w, in_h, p, stride): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var m = load64(t + VP9TL_MI);
+    var size = load64(t + VP9TL_SIZE);
+    var ssx = 0;
+    var ssy = 0;
+    if (plane > 0) { ssx = load64(s + VP9S_SSX); ssy = load64(s + VP9S_SSY); }
+    var filter = VP9_T + VP9T_FILTERS + (load8(m + VP9MI_FILTER) * 1024);
+    var across = 1;
+    var down = 1;
+    if (size < 3) { across = w >> 2; down = h >> 2; w = 4; h = 4; }   # each 4x4 by itself
+    else {
+        if (w > in_w) { w = in_w; }
+        if (h > in_h) { h = in_h; }
+    }
+    var list = 0;
+    while (list < 2) {
+        var ref = load8(m + VP9MI_REF + list);
+        if (ref == 0) { return 0; }
+        var r = t + VP9TL_REFS + ((ref - 1) * VP9RF_SIZE);
+        var xscale = load64(r + VP9RF_XSCALE);
+        var yscale = load64(r + VP9RF_YSCALE);
+        var mvs = m + VP9MI_MVS + (list * 4);
+        var block = 0;
+        while (block < (across * down)) {
+            var v = load32(mvs + (block * 8));
+            var row = vp9_mv_row(v);
+            var col = vp9_mv_col(v);
+            if ((size < 3) && ((ssx | ssy) != 0)) {   # 8.5.2.1
+                var k = 1;   # (so 4:2:2's lower block takes those of the blocks 1 and 2; and libvpx does)
+                if (ssx == 0) { k = 2; }
+                v = load32(mvs + ((block + k) * 8));
+                row = row + vp9_mv_row(v);
+                col = col + vp9_mv_col(v);
+                if ((ssx & ssy) != 0) {
+                    v = load32(mvs + 16);
+                    k = load32(mvs + 24);
+                    row = row + vp9_mv_row(v) + vp9_mv_row(k);
+                    col = col + vp9_mv_col(v) + vp9_mv_col(k);
+                }
+                row = vp9_mv_mean(row, ssx + ssy);
+                col = vp9_mv_mean(col, ssx + ssy);
+            }
+            row = vp9_mv_kept(row, load64(t + VP9TL_ROW), vp9_high8(size), load64(s + VP9S_ROWS), ssy);
+            col = vp9_mv_kept(col, load64(t + VP9TL_COL), vp9_wide8(size), load64(s + VP9S_COLS), ssx);
+            var bx = (block % across) * 4;
+            var by = (block / across) * 4;
+            var px = x + bx;
+            var py = y + by;
+            if ((xscale == 16384) && (yscale == 16384)) { px = (px << 4) + col; py = (py << 4) + row; }
+            else {   # 8.5.2.3
+                px = (((px * xscale) >> 14) << 4) + (((px * xscale) >> (10 - ssx)) & 15) + ((col * xscale) >>> 14);
+                py = (((py * yscale) >> 14) << 4) + (((py * yscale) >> (10 - ssy)) & 15) + ((row * yscale) >>> 14);
+            }
+            vp9_mc(r, plane, px, py, xscale >> 10, yscale >> 10, w, h, filter, p + (by * stride) + (bx * 2), stride,
+              list, load64(s + VP9S_DEPTH), load64(t + VP9TL_MC));
+            block = block + 1;
+        }
+        list = list + 1;
+    }
+    return 0;
+}
+
 # --- vp9_recon.cyr ---
 
-# @public — drishti VP9: a block's samples (residual( ), 6.4.21, with 8.5.1 and 8.6.2; 0.11.2): transform by transform
-# what is predicted from the picture as far as it is made, the coefficients read, and their residue on top.
+# @public — drishti VP9: a block's samples (residual( ), 6.4.21, with 8.5 and 8.6.2; 0.11.2): plane by plane what is
+# predicted of an inter block, all at once; then transform by transform what is predicted of an intra block from the
+# picture as far as it is made, the coefficients read, and their residue on top.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill), src/vpx_bool.cyr,
-# src/vp9_tab.cyr, src/vp9_hdr.cyr, src/vp9_mv.cyr (the block's record, the tile), src/vp9_token.cyr, src/vp9_itx.cyr
-# and src/vp9_intra.cyr. Every symbol carries the vp9_ prefix.
-#
-# WHERE THERE IS NO PICTURE (VP9TL_PLANES 0) the coefficients are read and dropped: an inter frame has none yet
-# (0.11.3).
+# src/vp9_tab.cyr, src/vp9_hdr.cyr, src/vp9_mv.cyr (the block's record, the tile), src/vp9_token.cyr, src/vp9_itx.cyr,
+# src/vp9_intra.cyr and src/vp9_inter.cyr. Every symbol carries the vp9_ prefix.
 #
 # A TRANSFORM may lie over the frame's lower or right edge, and its samples there are made and never asked for: a
 # picture has room for whole superblocks.
@@ -78536,21 +78945,21 @@ fn vp9_residual(t): i64 {
         var left = t + VP9TL_LEFT_NZ + (plane * 16) + (y0 & 15);
         var w = wide >> ssx;
         var h = high >> ssy;
-        var p = load64(t + VP9TL_PLANES + (plane * 8));
         var stride = load64(t + VP9TL_STRIDES + (plane * 8));
-        var predicts = (inter == 0) && (p != 0);
+        var p = load64(t + VP9TL_PLANES + (plane * 8)) + (y0 * 4 * stride) + (x0 * 8);
+        var in_w = ((load64(s + VP9S_COLS) * 2) >> ssx) - x0;   # what of the block is inside the frame, and beyond
+        var in_h = ((load64(s + VP9S_ROWS) * 2) >> ssy) - y0;
+        if (inter != 0) { vp9_inter(t, plane, x0 * 4, y0 * 4, w * 4, h * 4, in_w * 4, in_h * 4, p, stride); }
         if (skip != 0) {
             dr_fill(above, 0, w);
             dr_fill(left, 0, h);
-            if (predicts == 0) { plane = plane + 1; continue; }
+            if (inter != 0) { plane = plane + 1; continue; }
         }
         var step = 1 << tx;
         var n = 16 << (tx * 2);
         var at = ((tx * 4) + ((plane > 0) * 2) + inter) * 36;
-        var xs = ((load64(s + VP9S_COLS) * 2) >> ssx) - x0;   # what of the block is inside the frame, and beyond
-        var ys = ((load64(s + VP9S_ROWS) * 2) >> ssy) - y0;
-        var in_w = xs;
-        var in_h = ys;
+        var xs = in_w;
+        var ys = in_h;
         if (xs > w) { xs = w; }
         if (ys > h) { ys = h; }
         var scan = vp9_scan(tx, 0);
@@ -78560,7 +78969,6 @@ fn vp9_residual(t): i64 {
         if (plane > 0) { mode = load8(m + VP9MI_UVMODE); }
         var is_up = load64(t + VP9TL_UP) != 0;
         var is_left = load64(t + VP9TL_LEFT) != 0;
-        if (p != 0) { p = p + (y0 * 4 * stride) + (x0 * 8); }
         var y = 0;
         while (y < ys) {
             var x = 0;
@@ -78568,7 +78976,7 @@ fn vp9_residual(t): i64 {
                 if ((plane == 0) && (tx == 0) && (inter == 0)) {
                     mode = load8(m + VP9MI_SUB + ((y & 1) * 2) + (x & 1));
                 }
-                if (predicts != 0) {
+                if (inter == 0) {
                     vp9_intra(p + (x * 8), stride, mode, 4 * step, is_up || (y > 0), is_left || (x > 0),
                       (tx == 0) && ((x + 1) < w), (in_w - x) * 4, (in_h - y) * 4, depth);
                 }
@@ -78584,15 +78992,13 @@ fn vp9_residual(t): i64 {
                     vp9_set_nz(left + y, tx, some, ys - y);
                     if (some != 0) {
                         total = total + 1;
-                        if (p != 0) {
-                            vp9_itx_add(p + (x * 8), stride, coefs, tx + 2, load64(t + VP9TL_MOST), type, depth,
-                              load64(t + VP9TL_WORK));
-                        } else { dr_fill(coefs, 0, n * 4); }
+                        vp9_itx_add(p + (x * 8), stride, coefs, tx + 2, load64(t + VP9TL_MOST), type, depth,
+                          load64(t + VP9TL_WORK));
                     }
                 }
                 x = x + step;
             }
-            if (p != 0) { p = p + (step * 4 * stride); }
+            p = p + (step * 4 * stride);
             y = y + step;
         }
         plane = plane + 1;
@@ -78854,18 +79260,22 @@ fn vp9_loop_picture(s, f, grid): i64 {
 
 # --- vp9_dec.cyr ---
 
-# @public — drishti VP9: a frame decoded: its headers, tiles, partitions and blocks (VP9 6.1, 6.4 to 6.4.4, 8.1;
-# 0.11.1), and the picture of one that refers to no other, a key frame or an intra-only one (0.11.2). An inter frame is
-# read and has no picture yet: that is 0.11.3's (docs/development/roadmap.md), and so is what a player calls.
+# @public — drishti VP9: the streaming decoder (0.11.3): a chunk's bytes in, its picture out; and a frame decoded: its
+# headers, tiles, partitions and blocks (VP9 6.1, 6.4 to 6.4.4, 8.1; 0.11.1), and its picture (0.11.2, 0.11.3).
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr, src/frame.cyr (the
 # pictures and their pool), src/vpx_bool.cyr and the whole of VP9 before it. Every symbol carries the vp9_ prefix.
 #
-# WHAT A FRAME IS: one of those vp9_superframe finds in a chunk (src/vp9_hdr.cyr), which is the payload of one IVF
-# frame, or of one WebM or Matroska block.
+# WHAT A CHUNK IS: the payload of one IVF frame, or of one WebM or Matroska block: a frame, or several with an index
+# behind them (a superframe, Annex B; vp9_superframe). It gives one picture, or none when none of them is to be shown:
+# an altref frame, which later ones refer to, comes with one that is, or by itself.
+#
+# WHERE MORE THAN ONE IS SHOWN, the last comes out: the layers of a scalable stream lie in one chunk, each larger than
+# the one before, and the largest is what they are for. libvpx has it so too; ffmpeg shows them all. Who wants the
+# others gives vp9_decoder_decode the frames of a chunk one by one, as vp9_superframe finds them.
 #
 # ERRORS stay, as in the other decoders: what comes behind one would be read by probabilities that are not there.
-# vp9_dec_reset forgets the stream, and reading goes on from the next frame that needs nothing from before it: a key
+# vp9_decoder_reset forgets the stream, and reading goes on from the next frame that needs nothing from before it: a key
 # frame, or an intra-only one that begins the context it is read with anew (reset_frame_context 3, or 2 and
 # frame_context_idx 0; or it is error resilient). What comes before the first of these is VP9_ERR_NO_KEY_FRAME and is
 # passed over: nothing stops. libvpx keeps the saved contexts over an error, and goes on at any intra-only frame, by
@@ -78882,16 +79292,17 @@ fn vp9_loop_picture(s, f, grid): i64 {
 # MEMORY (ADR 0002): what a frame says is kept for this one and the one before it, a record of 48 bytes and a pointer
 # for each 8x8 of each, with two maps of its segments: 114 bytes for 64 luma samples; 8 for each 8x8 across. Room that
 # has to grow leaves the old one behind, and is made twice as large at least. The pictures, two bytes a sample in whole
-# superblocks, come out of a pool: those of the eight slots and the one that is made.
+# superblocks, come out of a pool: those of the eight slots, the one that is made, and the one that is to come out.
 #
-# HOW LARGE: a side may have 65536 samples, and a frame 2^28 of them, unless vp9_dec_set_limit says less.
+# HOW LARGE: a side may have 65536 samples, and a frame 2^28 of them, unless vp9_decoder_set_frame_size_limit says less.
+# Pictures may change their size at any frame, and refer to others of another size.
 
 enum Vp9Dec {
     VP9D_STATE    = 0;      # Vp9State
     VP9D_TILE     = 8;      # Vp9Tile
     VP9D_BOOLS    = 16;     # the bool decoder: of the compressed header, then of each tile
     VP9D_ARENA    = 24;     # what one frame's headers take
-    VP9D_WORK     = 32;     # a block's coefficients, TokenCache, and what a transform works in
+    VP9D_WORK     = 32;     # a block's coefficients, TokenCache, and what a transform and a prediction work in
     VP9D_BLOCKS   = 40;     # two grids, two of the records (VP9TL_GRID, _MIS), then two segment maps
     VP9D_BLOCKS_ROOM = 48;  # the bytes that are there
     VP9D_ABOVE    = 56;     # what lies above a row of blocks (VP9TL_ABOVE_NZ and on)
@@ -78900,10 +79311,13 @@ enum Vp9Dec {
     VP9D_MAP_TURN = 80;     # and which of the maps is written next
     VP9D_ON       = 88;     # 1 behind the first key or intra-only frame
     VP9D_ERR      = 96;     # what stopped it
-    VP9D_LIMIT    = 104;    # vp9_dec_set_limit
+    VP9D_LIMIT    = 104;    # vp9_decoder_set_frame_size_limit
     VP9D_POOL     = 112;    # the pictures
     VP9D_FRAME    = 120;    # that of the frame decoded last, or shown again; 0 where there is none
-    VP9D_SIZE     = 128;
+    VP9D_SHOWN    = 128;    # the picture that a chunk gave, held until the next one,
+    VP9D_SAYS     = 136;    # and how it is to be shown (vp9_says), kept when it is not held any more
+    VP9D_KEY      = 144;    # 1 when there was a key frame in the last chunk
+    VP9D_SIZE     = 152;
 }
 # With VBOOL_TRACE the words of a tile's bools (src/vpx_bool.cyr) are followed by one with this bit and the tile's
 # number from 1 on, and four more: its bytes, how many coefficients are not 0, and x over them, the low 32 bits first
@@ -78915,7 +79329,7 @@ enum Vp9DecLimits {
 }
 
 # A decoder, or 0 out of memory
-fn vp9_dec_new(): i64 {
+fn vp9_decoder_new(): i64 {
     if (vp9_tables() != DR_OK) { return 0; }
     var d = dr_alloc_keep(VP9D_SIZE);
     if (d == 0) { return 0; }
@@ -78924,7 +79338,7 @@ fn vp9_dec_new(): i64 {
     store64(d + VP9D_TILE, dr_alloc_keep(VP9TL_BYTES));
     store64(d + VP9D_BOOLS, dr_alloc_keep(VBOOL_SIZE));
     store64(d + VP9D_ARENA, dr_arena_new(4096));
-    store64(d + VP9D_WORK, dr_alloc_keep(4096 + 1024 + VP9X_WORK));
+    store64(d + VP9D_WORK, dr_alloc_keep(4096 + 1024 + VP9X_WORK + VP9IP_WORK));
     store64(d + VP9D_POOL, dr_frame_pool_new());
     var i = 0;
     while (i < 5) {
@@ -78939,31 +79353,32 @@ fn vp9_dec_new(): i64 {
     return d;
 }
 # Forget the stream and what stopped it; memory and the limit stay. DR_ERR_BOUNDS without a decoder
-fn vp9_dec_reset(d): i64 {
+fn vp9_decoder_reset(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     vp9_state_init(load64(d + VP9D_STATE));   # (a block's coefficients are gone behind it, whatever stops the tile)
     store64(d + VP9D_ON, 0);
     store64(d + VP9D_FRAME, 0);
+    store64(d + VP9D_SHOWN, 0);
+    store64(d + VP9D_KEY, 0);
     store64(d + VP9D_ERR, DR_OK);
     return DR_OK;
 }
 # Refuse frames of more than `samples` luma samples: DR_ERR_OVERSIZE, before anything is taken for them. 0: as at first.
 # (A picture is made in whole superblocks: a frame one sample high takes as much as one of 64.)
-fn vp9_dec_set_limit(d, samples): i64 {
+fn vp9_decoder_set_frame_size_limit(d, samples): i64 {
     if ((d == 0) || (samples < 0)) { return DR_ERR_BOUNDS; }
     if ((samples == 0) || (samples > VP9_MAX_SAMPLES)) { samples = VP9_MAX_SAMPLES; }
     store64(d + VP9D_LIMIT, samples);
     return DR_OK;
 }
 # What stopped it, DR_OK when nothing has
-fn vp9_dec_err(d): i64 {
+fn vp9_decoder_err(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     return load64(d + VP9D_ERR);
 }
 
 # The picture of the frame read last, a DrFrame: of one that was decoded, whether it is to be shown or not, or of the
-# one that it shows again. 0 where there is none: behind an error, or of an inter frame (0.11.3). The next frame that is
-# read may overwrite it.
+# one that it shows again. 0 where there is none: behind an error. The next frame that is read may overwrite it.
 fn vp9_dec_picture(d): i64 {
     if (d == 0) { return 0; }
     return load64(d + VP9D_FRAME);
@@ -78994,12 +79409,10 @@ fn vp9_dec_room(d, at, need): i64 {
     store64(d + at + 8, need);
     return DR_OK;
 }
-# A picture for a frame of the size in the state that no slot holds, and where its planes are; none for an inter frame
+# A picture for a frame of the size in the state that no slot holds, and where its planes are
 fn vp9_dec_frame_take(d): i64 {
     var s = load64(d + VP9D_STATE);
     var t = load64(d + VP9D_TILE);
-    dr_fill(t + VP9TL_PLANES, 0, 24);
-    if (load64(s + VP9S_INTRA) == 0) { return DR_OK; }
     var pool = load64(d + VP9D_POOL);
     dr_frame_pool_sweep(pool);
     var i = 0;
@@ -79007,6 +79420,7 @@ fn vp9_dec_frame_take(d): i64 {
         dr_frame_pool_root(pool, load64(s + VP9S_SLOTS + (i * VP9SL_SIZE) + VP9SL_FRAME));
         i = i + 1;
     }
+    dr_frame_pool_root(pool, load64(d + VP9D_SHOWN));
     dr_frame_pool_poison_free(pool);   # (a diagnostic, off but under dr_alloc_set_poison)
     var before = dr_frame_pool_use(pool);
     var e = 0;
@@ -79059,6 +79473,7 @@ fn vp9_dec_place(d): i64 {
     store64(t + VP9TL_COEFS, load64(d + VP9D_WORK));
     store64(t + VP9TL_CACHE, load64(d + VP9D_WORK) + 4096);
     store64(t + VP9TL_WORK, load64(d + VP9D_WORK) + 4096 + 1024);
+    store64(t + VP9TL_MC, load64(d + VP9D_WORK) + 4096 + 1024 + VP9X_WORK);
     store64(t + VP9TL_ERR, DR_OK);
     return DR_OK;
 }
@@ -79261,10 +79676,11 @@ fn vp9_dec_frame(d, buf, len): i64 {
     if (e != DR_OK) { return e; }
     var t = load64(d + VP9D_TILE);
     vp9_make_factors(t);
+    if (load64(s + VP9S_INTRA) == 0) { vp9_inter_refs(t); }
     e = vp9_dec_tiles(d, p + size, buf + len);
     if (e != DR_OK) { store64(d + VP9D_FRAME, 0); return e; }
     var f = load64(d + VP9D_FRAME);
-    if (f != 0) { vp9_loop_picture(s, f, load64(t + VP9TL_GRID)); }
+    vp9_loop_picture(s, f, load64(t + VP9TL_GRID));
     vp9_refresh_probs(s);
     vp9_refresh_slots(s, f);
     store64(d + VP9D_TURN, 1 - load64(d + VP9D_TURN));
@@ -79273,7 +79689,7 @@ fn vp9_dec_frame(d, buf, len): i64 {
     return DR_OK;
 }
 # ...with what stopped the decoder before it: DR_OK, VP9_ERR_NO_KEY_FRAME for a frame that was passed over, or what
-# stopped it now, which every later call says again until vp9_dec_reset. A frame of no bytes is none, and nothing
+# stopped it now, which every later call says again until vp9_decoder_reset. A frame of no bytes is none, and nothing
 # happens.
 fn vp9_dec_read(d, buf, len): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
@@ -79285,4 +79701,80 @@ fn vp9_dec_read(d, buf, len): i64 {
     dr_alloc_scope(scope);
     if (e != VP9_ERR_NO_KEY_FRAME) { store64(d + VP9D_ERR, e); }
     return e;
+}
+
+# One chunk, buf[ 0..len ): its picture, or 0. *out_err: DR_OK, and 0 is a chunk that shows none (or has no bytes at
+# all); VP9_ERR_NO_KEY_FRAME for one of which nothing could be decoded, for it needs frames that never came: it is
+# passed over; or what stopped the decoder, which every later call says again until vp9_decoder_reset. The picture is
+# valid until the next call that takes the decoder but for those that only read it, and only to be read: later pictures
+# are predicted from its samples.
+fn vp9_decoder_decode(d, buf, len, out_err): i64 {
+    store64(out_err, DR_ERR_BOUNDS);
+    if (d == 0) { return 0; }
+    var e = load64(d + VP9D_ERR);
+    store64(out_err, e);
+    if ((e != DR_OK) || (len == 0)) { return 0; }
+    store64(d + VP9D_SHOWN, 0);
+    store64(d + VP9D_KEY, 0);
+    var frames[128];   # bytes: 8 pairs of i64
+    var n = vp9_superframe(buf, len, &frames, &e);
+    if (e != DR_OK) {
+        # (an index that lies: before the first frame that is decoded it is passed over like all else)
+        if ((e == DR_ERR_TRUNCATED) && (load64(d + VP9D_ON) == 0) && (vp9_begins(buf, len) == 0)) {
+            e = VP9_ERR_NO_KEY_FRAME;
+        } else { store64(d + VP9D_ERR, e); }
+        store64(out_err, e);
+        return 0;
+    }
+    var s = load64(d + VP9D_STATE);
+    var any = 0;
+    var i = 0;
+    while (i < n) {
+        e = vp9_dec_read(d, buf + load64(&frames + (i * 16)), load64(&frames + (i * 16) + 8));
+        if (e == DR_OK) {
+            any = 1;
+            if (load64(s + VP9S_EXISTING) != 0) {
+                store64(d + VP9D_SHOWN, load64(d + VP9D_FRAME));
+                store64(d + VP9D_SAYS, load64(s + VP9S_SLOTS + (load64(s + VP9S_SHOWN) * VP9SL_SIZE) + VP9SL_SAYS));
+            } else {
+                if (load64(s + VP9S_TYPE) == VP9_KEY_FRAME) { store64(d + VP9D_KEY, 1); }
+                if (load64(s + VP9S_SHOW) != 0) {
+                    store64(d + VP9D_SHOWN, load64(d + VP9D_FRAME));
+                    store64(d + VP9D_SAYS, vp9_says(s));
+                }
+            }
+        } elif (e != VP9_ERR_NO_KEY_FRAME) {
+            store64(d + VP9D_SHOWN, 0);
+            store64(out_err, e);
+            return 0;
+        }
+        i = i + 1;
+    }
+    if (any == 0) { store64(out_err, VP9_ERR_NO_KEY_FRAME); }
+    return load64(d + VP9D_SHOWN);
+}
+# 1 when there was a key frame in the last chunk that had any bytes: a decode can begin at it
+fn vp9_decoder_key_frame(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP9D_KEY);
+}
+# What the picture that came out last says of how it is to be shown (6.2.2, 6.2.4), 0 before the first: how wide and how
+# high, which may be another size than it has (nothing is scaled here, nor in libvpx),
+fn vp9_decoder_render_width(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP9D_SAYS) & 0xFFFFF;
+}
+fn vp9_decoder_render_height(d): i64 {
+    if (d == 0) { return 0; }
+    return (load64(d + VP9D_SAYS) >> 20) & 0xFFFFF;
+}
+# its colours, VP9_CS_* (src/vp9.cyr),
+fn vp9_decoder_color_space(d): i64 {
+    if (d == 0) { return 0; }
+    return (load64(d + VP9D_SAYS) >> 40) & 7;
+}
+# and 1 where its samples have the whole range, 0 where the studio's
+fn vp9_decoder_full_range(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP9D_SAYS) >> 43;
 }

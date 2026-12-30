@@ -177,6 +177,12 @@ pictures takes 111 MB.
 
 The one-shot entry points: `av1_decode_frame` and `av1_decode_obus` take from the global allocator. `av1_decode_obus` is the streaming decoder's walk over `av1_decoder_new_unbounded`, a decoder with no arena or pool. `av1_decode_stream` builds a whole (bounded) decoder per call and abandons it. Each keeps everything it took, for good: they are for tests and one-off decodes.
 
+## Amendment (0.11.3): the picture that comes out
+
+`vp9_decoder_decode` holds one picture more, the one that it gives of a chunk, until the next chunk: a hidden frame behind it may
+have taken it out of its slots. So ten are held at most, and where every frame has one size that is 30 bytes for each luma sample in
+4:2:0, 60 in 4:4:4. A prediction works in 60 KB, whatever the frame's size.
+
 ## Amendment (0.11.2): VP9's pictures
 
 The pictures come out of a pool, as VP8's do. Nine are held at most, those of the eight slots that later frames may refer to (8.10)
@@ -187,7 +193,7 @@ old one at least, and leaves that behind. 40 intra-only frames, of 900x1024 and 
 proof, is 0.11.4's.
 
 A frame of a few bytes can ask for a picture of 2^28 samples, 800 MB, before its data turn out to be too short: who decodes what
-they do not trust says `vp9_dec_set_limit`. It counts the samples of the frame, and a picture is made in whole superblocks: one of
+they do not trust says `vp9_decoder_set_frame_size_limit`. It counts the samples of the frame, and a picture is made in whole superblocks: one of
 65,536 x 1 samples takes as much as one of 65,536 x 64.
 
 ## Amendment (0.11.1): what is kept of a VP9 frame
@@ -197,7 +203,7 @@ candidates (8.10): a record of 48 bytes and a pointer for each 8x8 of both, and 
 samples; beside that 8 bytes for each 8x8 across, 27 KB of state and 5 KB for a block. The room grows with the largest frame, at
 least twofold, and leaves the old one behind, so that all of it is less than four times what the largest frame needs.
 `tests/vp9_dec.tcyr` holds the figures. A frame has at most 2^28 luma samples, 478 MB of this, or what
-`vp9_dec_set_limit` says.
+`vp9_decoder_set_frame_size_limit` says.
 
 ## Amendment (0.11.0): the VP8 decoder
 

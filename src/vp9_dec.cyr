@@ -1,15 +1,19 @@
-# @public — drishti VP9: a frame decoded: its headers, tiles, partitions and blocks (VP9 6.1, 6.4 to 6.4.4, 8.1;
-# 0.11.1), and the picture of one that refers to no other, a key frame or an intra-only one (0.11.2). An inter frame is
-# read and has no picture yet: that is 0.11.3's (docs/development/roadmap.md), and so is what a player calls.
+# @public — drishti VP9: the streaming decoder (0.11.3): a chunk's bytes in, its picture out; and a frame decoded: its
+# headers, tiles, partitions and blocks (VP9 6.1, 6.4 to 6.4.4, 8.1; 0.11.1), and its picture (0.11.2, 0.11.3).
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr, src/frame.cyr (the
 # pictures and their pool), src/vpx_bool.cyr and the whole of VP9 before it. Every symbol carries the vp9_ prefix.
 #
-# WHAT A FRAME IS: one of those vp9_superframe finds in a chunk (src/vp9_hdr.cyr), which is the payload of one IVF
-# frame, or of one WebM or Matroska block.
+# WHAT A CHUNK IS: the payload of one IVF frame, or of one WebM or Matroska block: a frame, or several with an index
+# behind them (a superframe, Annex B; vp9_superframe). It gives one picture, or none when none of them is to be shown:
+# an altref frame, which later ones refer to, comes with one that is, or by itself.
+#
+# WHERE MORE THAN ONE IS SHOWN, the last comes out: the layers of a scalable stream lie in one chunk, each larger than
+# the one before, and the largest is what they are for. libvpx has it so too; ffmpeg shows them all. Who wants the
+# others gives vp9_decoder_decode the frames of a chunk one by one, as vp9_superframe finds them.
 #
 # ERRORS stay, as in the other decoders: what comes behind one would be read by probabilities that are not there.
-# vp9_dec_reset forgets the stream, and reading goes on from the next frame that needs nothing from before it: a key
+# vp9_decoder_reset forgets the stream, and reading goes on from the next frame that needs nothing from before it: a key
 # frame, or an intra-only one that begins the context it is read with anew (reset_frame_context 3, or 2 and
 # frame_context_idx 0; or it is error resilient). What comes before the first of these is VP9_ERR_NO_KEY_FRAME and is
 # passed over: nothing stops. libvpx keeps the saved contexts over an error, and goes on at any intra-only frame, by
@@ -26,16 +30,17 @@
 # MEMORY (ADR 0002): what a frame says is kept for this one and the one before it, a record of 48 bytes and a pointer
 # for each 8x8 of each, with two maps of its segments: 114 bytes for 64 luma samples; 8 for each 8x8 across. Room that
 # has to grow leaves the old one behind, and is made twice as large at least. The pictures, two bytes a sample in whole
-# superblocks, come out of a pool: those of the eight slots and the one that is made.
+# superblocks, come out of a pool: those of the eight slots, the one that is made, and the one that is to come out.
 #
-# HOW LARGE: a side may have 65536 samples, and a frame 2^28 of them, unless vp9_dec_set_limit says less.
+# HOW LARGE: a side may have 65536 samples, and a frame 2^28 of them, unless vp9_decoder_set_frame_size_limit says less.
+# Pictures may change their size at any frame, and refer to others of another size.
 
 enum Vp9Dec {
     VP9D_STATE    = 0;      # Vp9State
     VP9D_TILE     = 8;      # Vp9Tile
     VP9D_BOOLS    = 16;     # the bool decoder: of the compressed header, then of each tile
     VP9D_ARENA    = 24;     # what one frame's headers take
-    VP9D_WORK     = 32;     # a block's coefficients, TokenCache, and what a transform works in
+    VP9D_WORK     = 32;     # a block's coefficients, TokenCache, and what a transform and a prediction work in
     VP9D_BLOCKS   = 40;     # two grids, two of the records (VP9TL_GRID, _MIS), then two segment maps
     VP9D_BLOCKS_ROOM = 48;  # the bytes that are there
     VP9D_ABOVE    = 56;     # what lies above a row of blocks (VP9TL_ABOVE_NZ and on)
@@ -44,10 +49,13 @@ enum Vp9Dec {
     VP9D_MAP_TURN = 80;     # and which of the maps is written next
     VP9D_ON       = 88;     # 1 behind the first key or intra-only frame
     VP9D_ERR      = 96;     # what stopped it
-    VP9D_LIMIT    = 104;    # vp9_dec_set_limit
+    VP9D_LIMIT    = 104;    # vp9_decoder_set_frame_size_limit
     VP9D_POOL     = 112;    # the pictures
     VP9D_FRAME    = 120;    # that of the frame decoded last, or shown again; 0 where there is none
-    VP9D_SIZE     = 128;
+    VP9D_SHOWN    = 128;    # the picture that a chunk gave, held until the next one,
+    VP9D_SAYS     = 136;    # and how it is to be shown (vp9_says), kept when it is not held any more
+    VP9D_KEY      = 144;    # 1 when there was a key frame in the last chunk
+    VP9D_SIZE     = 152;
 }
 # With VBOOL_TRACE the words of a tile's bools (src/vpx_bool.cyr) are followed by one with this bit and the tile's
 # number from 1 on, and four more: its bytes, how many coefficients are not 0, and x over them, the low 32 bits first
@@ -59,7 +67,7 @@ enum Vp9DecLimits {
 }
 
 # A decoder, or 0 out of memory
-fn vp9_dec_new(): i64 {
+fn vp9_decoder_new(): i64 {
     if (vp9_tables() != DR_OK) { return 0; }
     var d = dr_alloc_keep(VP9D_SIZE);
     if (d == 0) { return 0; }
@@ -68,7 +76,7 @@ fn vp9_dec_new(): i64 {
     store64(d + VP9D_TILE, dr_alloc_keep(VP9TL_BYTES));
     store64(d + VP9D_BOOLS, dr_alloc_keep(VBOOL_SIZE));
     store64(d + VP9D_ARENA, dr_arena_new(4096));
-    store64(d + VP9D_WORK, dr_alloc_keep(4096 + 1024 + VP9X_WORK));
+    store64(d + VP9D_WORK, dr_alloc_keep(4096 + 1024 + VP9X_WORK + VP9IP_WORK));
     store64(d + VP9D_POOL, dr_frame_pool_new());
     var i = 0;
     while (i < 5) {
@@ -83,31 +91,32 @@ fn vp9_dec_new(): i64 {
     return d;
 }
 # Forget the stream and what stopped it; memory and the limit stay. DR_ERR_BOUNDS without a decoder
-fn vp9_dec_reset(d): i64 {
+fn vp9_decoder_reset(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     vp9_state_init(load64(d + VP9D_STATE));   # (a block's coefficients are gone behind it, whatever stops the tile)
     store64(d + VP9D_ON, 0);
     store64(d + VP9D_FRAME, 0);
+    store64(d + VP9D_SHOWN, 0);
+    store64(d + VP9D_KEY, 0);
     store64(d + VP9D_ERR, DR_OK);
     return DR_OK;
 }
 # Refuse frames of more than `samples` luma samples: DR_ERR_OVERSIZE, before anything is taken for them. 0: as at first.
 # (A picture is made in whole superblocks: a frame one sample high takes as much as one of 64.)
-fn vp9_dec_set_limit(d, samples): i64 {
+fn vp9_decoder_set_frame_size_limit(d, samples): i64 {
     if ((d == 0) || (samples < 0)) { return DR_ERR_BOUNDS; }
     if ((samples == 0) || (samples > VP9_MAX_SAMPLES)) { samples = VP9_MAX_SAMPLES; }
     store64(d + VP9D_LIMIT, samples);
     return DR_OK;
 }
 # What stopped it, DR_OK when nothing has
-fn vp9_dec_err(d): i64 {
+fn vp9_decoder_err(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     return load64(d + VP9D_ERR);
 }
 
 # The picture of the frame read last, a DrFrame: of one that was decoded, whether it is to be shown or not, or of the
-# one that it shows again. 0 where there is none: behind an error, or of an inter frame (0.11.3). The next frame that is
-# read may overwrite it.
+# one that it shows again. 0 where there is none: behind an error. The next frame that is read may overwrite it.
 fn vp9_dec_picture(d): i64 {
     if (d == 0) { return 0; }
     return load64(d + VP9D_FRAME);
@@ -138,12 +147,10 @@ fn vp9_dec_room(d, at, need): i64 {
     store64(d + at + 8, need);
     return DR_OK;
 }
-# A picture for a frame of the size in the state that no slot holds, and where its planes are; none for an inter frame
+# A picture for a frame of the size in the state that no slot holds, and where its planes are
 fn vp9_dec_frame_take(d): i64 {
     var s = load64(d + VP9D_STATE);
     var t = load64(d + VP9D_TILE);
-    dr_fill(t + VP9TL_PLANES, 0, 24);
-    if (load64(s + VP9S_INTRA) == 0) { return DR_OK; }
     var pool = load64(d + VP9D_POOL);
     dr_frame_pool_sweep(pool);
     var i = 0;
@@ -151,6 +158,7 @@ fn vp9_dec_frame_take(d): i64 {
         dr_frame_pool_root(pool, load64(s + VP9S_SLOTS + (i * VP9SL_SIZE) + VP9SL_FRAME));
         i = i + 1;
     }
+    dr_frame_pool_root(pool, load64(d + VP9D_SHOWN));
     dr_frame_pool_poison_free(pool);   # (a diagnostic, off but under dr_alloc_set_poison)
     var before = dr_frame_pool_use(pool);
     var e = 0;
@@ -203,6 +211,7 @@ fn vp9_dec_place(d): i64 {
     store64(t + VP9TL_COEFS, load64(d + VP9D_WORK));
     store64(t + VP9TL_CACHE, load64(d + VP9D_WORK) + 4096);
     store64(t + VP9TL_WORK, load64(d + VP9D_WORK) + 4096 + 1024);
+    store64(t + VP9TL_MC, load64(d + VP9D_WORK) + 4096 + 1024 + VP9X_WORK);
     store64(t + VP9TL_ERR, DR_OK);
     return DR_OK;
 }
@@ -405,10 +414,11 @@ fn vp9_dec_frame(d, buf, len): i64 {
     if (e != DR_OK) { return e; }
     var t = load64(d + VP9D_TILE);
     vp9_make_factors(t);
+    if (load64(s + VP9S_INTRA) == 0) { vp9_inter_refs(t); }
     e = vp9_dec_tiles(d, p + size, buf + len);
     if (e != DR_OK) { store64(d + VP9D_FRAME, 0); return e; }
     var f = load64(d + VP9D_FRAME);
-    if (f != 0) { vp9_loop_picture(s, f, load64(t + VP9TL_GRID)); }
+    vp9_loop_picture(s, f, load64(t + VP9TL_GRID));
     vp9_refresh_probs(s);
     vp9_refresh_slots(s, f);
     store64(d + VP9D_TURN, 1 - load64(d + VP9D_TURN));
@@ -417,7 +427,7 @@ fn vp9_dec_frame(d, buf, len): i64 {
     return DR_OK;
 }
 # ...with what stopped the decoder before it: DR_OK, VP9_ERR_NO_KEY_FRAME for a frame that was passed over, or what
-# stopped it now, which every later call says again until vp9_dec_reset. A frame of no bytes is none, and nothing
+# stopped it now, which every later call says again until vp9_decoder_reset. A frame of no bytes is none, and nothing
 # happens.
 fn vp9_dec_read(d, buf, len): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
@@ -429,4 +439,80 @@ fn vp9_dec_read(d, buf, len): i64 {
     dr_alloc_scope(scope);
     if (e != VP9_ERR_NO_KEY_FRAME) { store64(d + VP9D_ERR, e); }
     return e;
+}
+
+# One chunk, buf[ 0..len ): its picture, or 0. *out_err: DR_OK, and 0 is a chunk that shows none (or has no bytes at
+# all); VP9_ERR_NO_KEY_FRAME for one of which nothing could be decoded, for it needs frames that never came: it is
+# passed over; or what stopped the decoder, which every later call says again until vp9_decoder_reset. The picture is
+# valid until the next call that takes the decoder but for those that only read it, and only to be read: later pictures
+# are predicted from its samples.
+fn vp9_decoder_decode(d, buf, len, out_err): i64 {
+    store64(out_err, DR_ERR_BOUNDS);
+    if (d == 0) { return 0; }
+    var e = load64(d + VP9D_ERR);
+    store64(out_err, e);
+    if ((e != DR_OK) || (len == 0)) { return 0; }
+    store64(d + VP9D_SHOWN, 0);
+    store64(d + VP9D_KEY, 0);
+    var frames[128];   # bytes: 8 pairs of i64
+    var n = vp9_superframe(buf, len, &frames, &e);
+    if (e != DR_OK) {
+        # (an index that lies: before the first frame that is decoded it is passed over like all else)
+        if ((e == DR_ERR_TRUNCATED) && (load64(d + VP9D_ON) == 0) && (vp9_begins(buf, len) == 0)) {
+            e = VP9_ERR_NO_KEY_FRAME;
+        } else { store64(d + VP9D_ERR, e); }
+        store64(out_err, e);
+        return 0;
+    }
+    var s = load64(d + VP9D_STATE);
+    var any = 0;
+    var i = 0;
+    while (i < n) {
+        e = vp9_dec_read(d, buf + load64(&frames + (i * 16)), load64(&frames + (i * 16) + 8));
+        if (e == DR_OK) {
+            any = 1;
+            if (load64(s + VP9S_EXISTING) != 0) {
+                store64(d + VP9D_SHOWN, load64(d + VP9D_FRAME));
+                store64(d + VP9D_SAYS, load64(s + VP9S_SLOTS + (load64(s + VP9S_SHOWN) * VP9SL_SIZE) + VP9SL_SAYS));
+            } else {
+                if (load64(s + VP9S_TYPE) == VP9_KEY_FRAME) { store64(d + VP9D_KEY, 1); }
+                if (load64(s + VP9S_SHOW) != 0) {
+                    store64(d + VP9D_SHOWN, load64(d + VP9D_FRAME));
+                    store64(d + VP9D_SAYS, vp9_says(s));
+                }
+            }
+        } elif (e != VP9_ERR_NO_KEY_FRAME) {
+            store64(d + VP9D_SHOWN, 0);
+            store64(out_err, e);
+            return 0;
+        }
+        i = i + 1;
+    }
+    if (any == 0) { store64(out_err, VP9_ERR_NO_KEY_FRAME); }
+    return load64(d + VP9D_SHOWN);
+}
+# 1 when there was a key frame in the last chunk that had any bytes: a decode can begin at it
+fn vp9_decoder_key_frame(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP9D_KEY);
+}
+# What the picture that came out last says of how it is to be shown (6.2.2, 6.2.4), 0 before the first: how wide and how
+# high, which may be another size than it has (nothing is scaled here, nor in libvpx),
+fn vp9_decoder_render_width(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP9D_SAYS) & 0xFFFFF;
+}
+fn vp9_decoder_render_height(d): i64 {
+    if (d == 0) { return 0; }
+    return (load64(d + VP9D_SAYS) >> 20) & 0xFFFFF;
+}
+# its colours, VP9_CS_* (src/vp9.cyr),
+fn vp9_decoder_color_space(d): i64 {
+    if (d == 0) { return 0; }
+    return (load64(d + VP9D_SAYS) >> 40) & 7;
+}
+# and 1 where its samples have the whole range, 0 where the studio's
+fn vp9_decoder_full_range(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP9D_SAYS) >> 43;
 }

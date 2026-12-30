@@ -2346,7 +2346,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (107 `[lib]` modules, in `[lib]` dependency order)
+## Source (108 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2454,11 +2454,12 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_token.cyr` | `vp9_` | the coefficients of a transform (6.4.24 to 6.4.26; 0.11.1), with their factors (8.6.1) as they are read |
 | `src/vp9_itx.cyr` | `vp9_` (`VP9X_*`) | the inverse transforms (8.7; 0.11.2): cosine of 4 to 32, sine of 4 to 16, Walsh-Hadamard, onto the picture |
 | `src/vp9_intra.cyr` | `vp9_` (`VP9I_*`) | intra prediction (8.5.1; 0.11.2): ten modes, and what stands for samples that are not there |
-| `src/vp9_recon.cyr` | `vp9_` | a block, transform by transform: predicted, its coefficients read, its residue added (6.4.21, 8.6.2; 0.11.2) |
+| `src/vp9_inter.cyr` | `vp9_` (`VP9IP_*`, `VP9RF_*`) | inter prediction (8.5.2; 0.11.3): where a vector points, four filters of 8 taps, references of another size, the mean of two |
+| `src/vp9_recon.cyr` | `vp9_` | a block: an inter one predicted, then transform by transform an intra one predicted, the coefficients read, their residue added (6.4.21, 8.6.2; 0.11.2) |
 | `src/vp9_loop.cyr` | `vp9_` | the loop filter over a whole picture (8.8; 0.11.2) |
-| `src/vp9_dec.cyr` | `vp9_` (`vp9_dec_*`) | a frame decoded: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1), the pictures of intra frames and which slot holds which (0.11.2). Nothing a player calls yet |
+| `src/vp9_dec.cyr` | `vp9_` (`vp9_decoder_*`) | the streaming decoder (0.11.3): a chunk in, its picture out; and under it a frame decoded: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1), its picture and which slot holds which (0.11.2) |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 107 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 108 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates

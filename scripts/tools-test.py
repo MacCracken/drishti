@@ -1375,7 +1375,7 @@ def gate_vp8_command(at):
 
 @case
 def gate_vp9(at):
-    """conformance-vp9.py: a stream matches when each of its lines is libvpx's and each picture there is has its MD5, in both kinds of memory; a
+    """conformance-vp9.py: a stream matches when each of its lines is libvpx's and a player's pictures have the MD5s, in both kinds of memory; a
     drawn one when both have the port's; and of a damaged one no more and no less is refused than the port says, and libvpx says so too but where it is known not to"""
     g = load('conformance-vp9.py')
     ref, vpx = g.ref, g.vpx
@@ -1389,15 +1389,14 @@ def gate_vp9(at):
         with open(name, 'wb') as f:
             f.write(b)
     good = [['F 0 1 1 0 8 8', 'h 0 0 0 8 0 0 1 1 1', 'b 0 9 5 0a', 'b 1 9 5 0b', 't 1 2 0c', 'm 0d 0e', 'c 1 2 3 4', 'p 5 6 7'],
-            ['F 1 0 1 0 8 8', 'h 0 0 0 8 0 0 1 1 2', 'b 0 9 5 1a', 'b 1 9 5 1b', 't 1 2 1c', 'm 1d 1e', 'c 1 2 3 5'], ['X 2 0', 'p 5 6 7']]
+            ['F 1 0 1 0 8 8', 'h 0 0 0 8 0 0 1 1 2', 'b 0 9 5 1a', 'b 1 9 5 1b', 't 1 2 1c', 'm 1d 1e', 'c 1 2 3 5', 'p 8 8 8'], ['X 2 0', 'p 5 6 7']]
     flat = [x for f in good for x in f]
-    whole = flat[:15] + ['p 8 8 8'] + flat[15:]   # (libvpx has the inter frame's picture too)
-    expect(g.intra_alone(whole) == flat, 'the pictures that are not there yet: %s' % g.intra_alone(whole))
-    expect(g.intra_alone([x.replace('X 2 0', 'X 2 1') for x in whole])[-1] == 'X 2 1', 'one that shows an inter frame again has none')
+    expect(g.showing(ivf, flat) == [0, 1, 2] and g.showing(ivf, [x.replace('F 1 0 1', 'F 1 0 0') for x in flat]) == [0, 2], 'the chunks that show a picture')
     md5 = [hashlib.md5(x).hexdigest() for x in (b'one', b'another', b'one')]
     v = types.SimpleNamespace(name='v', seeds=range(2), files=lambda: ((os.path.join(at, 'v'), md5), None))
 
-    def driver(lines=flat, summary='SUMMARY used=%d frames 3 passed 0 error 0', code=0, used=None, sees=True, yuv='oneone', sizes=((0, 3), (2, 3))):
+    def driver(lines=flat, summary='SUMMARY used=%d frames 3 passed 0 error 0 unlike 0', code=0, used=None, sees=True, yuv='oneanotherone',
+               sizes=((0, 3), (1, 7), (2, 3))):
         with open(g.PROG, 'w') as f:
             f.write("#!/bin/sh\ncat > build/vp9-frames.txt <<'E'\n%s\nE\n" % '\n'.join(lines))
             f.write("printf %%s '%s' > build/vp9-out.yuv\nprintf '%s' > build/vp9-out.txt\n" % (yuv, ''.join(' %d %d\\n' % x for x in sizes)))
@@ -1405,7 +1404,7 @@ def gate_vp9(at):
                 f.write("[ -e build/vp9-poison ] && cat > build/vp9-frames.txt <<'E'\n%s\nE\n" % '\n'.join(used))
             f.write("u=0; [ -e build/vp9-poison ] && u=%d\nprintf '%s\\n' $u\nexit %d\n" % (sees, summary, code))
         os.chmod(g.PROG, 0o755)
-    libvpx = {'lines': whole, 'code': 0}
+    libvpx = {'lines': flat, 'code': 0}
 
     def trace(stream, **out):
         if libvpx['lines'] is not None:
@@ -1417,15 +1416,19 @@ def gate_vp9(at):
     def told(sec, **k):
         driver(**k)
         return g.case(v, sec)[2:]
-    expect(told('bools') == ('MATCHED', '3 frames, 20 bools, 2 intra pictures, 2 of them published'), 'the sound reading: %s' % (told('bools'),))
+    expect(told('bools') == ('MATCHED', '3 frames, 20 bools, 3 pictures published'), 'the sound reading: %s' % (told('bools'),))
     for i in range(len(flat)):
         expect(told('bools', lines=flat[:i] + [flat[i] + '1'] + flat[i + 1:])[0] == 'REGRESSED', 'line %d is another' % i)
     for what, k, says in (
-            ('a frame less', dict(lines=flat[:8]), '8 lines, the other 17'), ('a picture that is another', dict(yuv='onetwo'), 'the picture of frame [2]'),
-            ('one that is not there', dict(yuv='one', sizes=((0, 3),)), 'the picture of frame [2]'), ('one that is cut', dict(yuv='onean'), 'cut short'),
-            ('one more than there are', dict(yuv='oneone1'), 'more pictures'), ('another line in used memory alone', dict(used=flat[:-1] + ['p 5 6 8']), 'in used memory'),
-            ('a stream that stops it', dict(summary='SUMMARY used=%d frames 3 passed 0 error 1'), 'error 1'),
-            ('a frame passed over', dict(summary='SUMMARY used=%d frames 3 passed 1 error 0'), 'passed 1'),
+            ('a frame less', dict(lines=flat[:8]), '8 lines, the other 18'), ('a picture that is another', dict(yuv='oneanothertwo'), 'the picture of chunk 2'),
+            ('one that is not there', dict(yuv='oneone', sizes=((0, 3), (2, 3))), 'the picture of chunk 1'), ('one that is cut', dict(yuv='onean'), 'cut short'),
+            ('the last not there', dict(yuv='oneanother', sizes=((0, 3), (1, 7))), 'the picture of chunk 2'),
+            ('one too many', dict(yuv='oneanotheroneone', sizes=((0, 3), (1, 7), (2, 3), (3, 3))), 'the picture of chunk 3'),
+            ('one of another chunk', dict(sizes=((0, 3), (1, 7), (3, 3))), 'the picture of chunk 2'),
+            ('a player that gets another', dict(summary='SUMMARY used=%d frames 3 passed 0 error 0 unlike 1'), 'a player gets another'),
+            ('one more than it lists', dict(yuv='oneanotherone1'), 'more pictures'), ('another line in used memory alone', dict(used=flat[:-1] + ['p 5 6 8']), 'in used memory'),
+            ('a stream that stops it', dict(summary='SUMMARY used=%d frames 3 passed 0 error 1 unlike 0'), 'error 1'),
+            ('a frame passed over', dict(summary='SUMMARY used=%d frames 3 passed 1 error 0 unlike 0'), 'passed 1'),
             ('a driver that fails', dict(code=1), 'exit 1'), ('one that says nothing', dict(summary=''), 'exit 0'),
             ('one that does not see that its memory is to be used', dict(sees=False), 'SUMMARY used=0')):
         got = told('bools', **k)
@@ -1433,26 +1436,28 @@ def gate_vp9(at):
     v.files = lambda: ((os.path.join(at, 'v'), md5[:2]), None)
     expect('3 pictures are shown, and there are 2 MD5s' in told('bools')[1], 'fewer MD5s than pictures')
     v.files = lambda: ((os.path.join(at, 'v'), md5), None)
-    for lines, code in ((whole, 1), (None, 0), ([], 0)):
+    for lines, code in ((flat, 1), (None, 0), ([], 0)):
         libvpx.update(lines=lines, code=code)
         expect(told('bools')[0] == 'REGRESSED', 'a libvpx that fails, or says nothing')
-    libvpx.update(lines=whole, code=0)
+    libvpx.update(lines=flat, code=0)
     v.files = lambda: (None, 'skip: no network')
     expect(told('bools') == ('SKIPPED', 'no network'), 'a stream that is not there')
     v.files = lambda: (None, 'another file')
     expect(told('bools') == ('REGRESSED', 'another file'), 'a stream that is another')
 
     ref.Tables, ref.drawn = lambda: None, lambda seed, tables, large: (
-        b'%d' % seed, [[x for x in f if x[0] != 'p'] for f in good] if large else good, {('large' if large else 'a', seed)})
+        ivf + b'%d' % seed, [[x for x in f if x[0] != 'p'] for f in good] if large else good, {('large' if large else 'a', seed)})
     v.kind = 'random'
     expect(told('random')[0] == 'MATCHED', 'drawn streams: %s' % (told('random'),))
+    got = told('random', sizes=((0, 3), (1, 7)), yuv='oneanother')
+    expect(got[0] == 'REGRESSED' and 'a player gets pictures of the chunks [0, 1]' in got[1], 'a picture a player does not get: %s' % (got,))
     other = flat[:10] + ['b 0 9 5 ff'] + flat[11:]
     got = told('random', lines=other)
     expect(got[0] == 'REGRESSED' and 'drishti and the port, line 11' in got[1], 'drishti reads another: %s' % (got,))
     libvpx['lines'] = other
     got = told('random')
     expect(got[0] == 'REGRESSED' and 'libvpx' in got[1], 'libvpx reads another: %s' % (got,))
-    libvpx.update(lines=whole, code=1)
+    libvpx.update(lines=flat, code=1)
     expect(told('random')[0] == 'REGRESSED', 'libvpx does not read it')
     libvpx['code'] = 0
     # what the drawn ones had between them
@@ -1515,15 +1520,15 @@ def gate_vp9(at):
     judged(theirs=[])
     ref.stray = lambda c: False
     end['frames'] = [('read', f) for f in good]
-    libvpx.update(lines=whole, code=0)
+    libvpx.update(lines=flat, code=0)
     expect(told('damaged')[0] == 'REGRESSED', 'nothing refused at all')
     mixed = iter([[('read', f) for f in good], [('read', good[0]), ('refused', 'why'), ('passed', None)]] * 9)
     ref.outcomes = lambda stream, tables, pictures: next(mixed)
     judged('its frames are')                                              # (one of the two is another, whichever the driver says)
     ref.outcomes = lambda stream, tables, pictures: [('read', f) for f in good]
     judged('another frame before number 3', lines=flat, theirs=good[0] + ['E 1'])
-    judged('libvpx refuses what drishti reads', lines=flat, theirs=whole + ['E 3'])
-    judged('libvpx refuses what drishti reads', lines=flat, theirs=whole, code=1)
+    judged('libvpx refuses what drishti reads', lines=flat, theirs=flat + ['E 3'])
+    judged('libvpx refuses what drishti reads', lines=flat, theirs=flat, code=1)
     with open(os.path.join(ROOT, 'src', 'vp9_tab.cyr')) as f:
         text = f.read()
     ref.tables = lambda: 'x'
@@ -1533,7 +1538,7 @@ def gate_vp9(at):
     os.remove(ref.SPEC)
     expect(told('tables')[0] == told('random')[0] == told('damaged')[0] == 'SKIPPED', 'without the text')
     v.files = lambda: ((os.path.join(at, 'v'), md5), None)
-    libvpx.update(lines=whole, code=0)
+    libvpx.update(lines=flat, code=0)
     expect(told('bools')[0] == 'MATCHED', 'which the streams do not need')
     os.remove(os.path.join(vpx.TRACED, 'vpxdec'))
     expect(told('bools')[0] == 'SKIPPED', 'without libvpx')
